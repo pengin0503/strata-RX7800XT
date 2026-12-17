@@ -44,6 +44,56 @@ function hasRunningJob(jobs) {
   }
   return false;
 }
+
+function clonePlainJson(value, depth = 0) {
+  if (value === null || typeof value !== 'object' || depth > 16) return value;
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i++) out[i] = clonePlainJson(value[i], depth + 1);
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return structuredClone(value);
+  const out = {};
+  for (const k in value) {
+    if (Object.prototype.hasOwnProperty.call(value, k)) out[k] = clonePlainJson(value[k], depth + 1);
+  }
+  return out;
+}
+
+function deepEqualJson(a, b, depth = 0) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object' || depth > 16) return false;
+  const aArr = Array.isArray(a);
+  if (aArr !== Array.isArray(b)) return false;
+  if (aArr) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!deepEqualJson(a[i], b[i], depth + 1)) return false;
+    return true;
+  }
+  let countA = 0;
+  for (const k in a) {
+    if (!Object.prototype.hasOwnProperty.call(a, k) || a[k] === undefined) continue;
+    countA++;
+    if (!Object.prototype.hasOwnProperty.call(b, k) || !deepEqualJson(a[k], b[k], depth + 1)) return false;
+  }
+  let countB = 0;
+  for (const k in b) {
+    if (Object.prototype.hasOwnProperty.call(b, k) && b[k] !== undefined) countB++;
+  }
+  return countA === countB;
+}
+
+function hasBusyRequestForModel(reqList, instances, model) {
+  if (!Array.isArray(reqList) || !reqList.length) return false;
+  for (let i = 0; i < reqList.length; i++) {
+    const r = reqList[i];
+    if (!r) continue;
+    const st = r.state;
+    if ((st === 'queued' || st === 'generating') && instances.get(r.instanceId)?.model === model) return true;
+  }
+  return false;
+}
 const INKLING_FAMILY = 'inkling-2-mini';
 const INKLING_DISK_PINS = {
   'SQ-20': [['Inkling-2-Mini-SQv2-20.strata', 19374768128], ['Inkling-2-Mini-SQ-20.strata', 19346685952]],
@@ -59,19 +109,40 @@ export const safeId = value => typeof value === 'string' && SAFE_ID_RE.test(valu
 export const retiredDeepSeek = config => RETIRED_DEEPSEEK_ARCH_RE.test(String(config?.arch ?? '')) || RETIRED_DEEPSEEK_EXE_RE.test(String(config?.exe ?? ''));
 
 export function withoutVisionFlag(args) {
-  const list = (Array.isArray(args) ? args : []).map(String), out = [];
-  for (let i = 0; i < list.length; i++) {
-    if (list[i] === '--vision') { if (i + 1 < list.length && PICTURE_WORDS.has(list[i + 1].toLowerCase())) i++; continue; }
-    out.push(list[i]);
+  if (!Array.isArray(args) || !args.length) return [];
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const cur = String(args[i]);
+    if (cur === '--vision') {
+      if (i + 1 < args.length && PICTURE_WORDS.has(String(args[i + 1]).toLowerCase())) i++;
+      continue;
+    }
+    out.push(cur);
   }
   return out;
 }
 
 export function savedKv(config, model, catalog) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) return undefined;
-  const family = catalog?.families?.find(f => (f.sizes ?? []).some(s => s.id === model))?.family;
+  let family;
+  const families = catalog?.families;
+  if (Array.isArray(families)) {
+    outer: for (let i = 0; i < families.length; i++) {
+      const sizes = families[i]?.sizes;
+      if (!Array.isArray(sizes)) continue;
+      for (let j = 0; j < sizes.length; j++) {
+        if (sizes[j]?.id === model) { family = families[i].family; break outer; }
+      }
+    }
+  }
   if (!SAVED_KV_FAMILIES.has(family) || (config.arch && config.arch !== 'qwen4exp')) return undefined;
-  for (const args of [config.args, config[USER_KEY]]) if (args !== undefined && (!Array.isArray(args) || args.some(a => typeof a !== 'string'))) return undefined;
+  const checkStrArr = arr => {
+    if (arr === undefined) return true;
+    if (!Array.isArray(arr)) return false;
+    for (let i = 0; i < arr.length; i++) if (typeof arr[i] !== 'string') return false;
+    return true;
+  };
+  if (!checkStrArr(config.args) || !checkStrArr(config[USER_KEY])) return undefined;
   const args = mergeUserArgs(config.args, captureUserArgs(config)), at = args.lastIndexOf('--kv'), value = at < 0 ? undefined : args[at + 1];
   return VALID_KV_VALUES.has(value) ? value : undefined;
 }
@@ -133,11 +204,11 @@ export function normalizeLoadArgs(args, port) {
     ...(args.lowRam !== undefined ? { lowRam: args.lowRam } : {}),
     ...(Array.isArray(args.gpus) ? { gpus: [...args.gpus] } : {}),
     ...(args.gpusFromRecommendation !== undefined ? { gpusFromRecommendation: args.gpusFromRecommendation } : {}),
-    ...(args.gpuRoles && typeof args.gpuRoles === 'object' ? { gpuRoles: structuredClone(args.gpuRoles) } : {}),
-    ...(Array.isArray(args.layerSplit) ? { layerSplit: [...args.layerSplit] } : {}),
+    ...(args.gpuRoles && typeof args.gpuRoles === 'object' ? { gpuRoles: clonePlainJson(args.gpuRoles) } : {}),
+    ...(Array.isArray(args.layerSplit) ? { layerSplit: args.layerSplit.slice() } : {}),
     ...(args.vision !== undefined ? { vision: args.vision } : {}),
     ...(args.resourceProfile !== undefined ? { resourceProfile: args.resourceProfile } : {}),
-    ...(args.values && typeof args.values === 'object' ? { values: structuredClone(args.values) } : {}),
+    ...(args.values && typeof args.values === 'object' ? { values: clonePlainJson(args.values) } : {}),
     ...(Number.isInteger(port) ? { port } : {}),
   };
 }
@@ -231,9 +302,30 @@ export function applyGpuSelection(cfg, args, config, snapshot, nativeEp) {
       if (cfg.layer_split !== 'auto' && cfg.layer_split.split(',').length !== count - 1) throw new Error('Choose one layer split point between each pair of GPUs.');
     }
   } else if (args.gpus !== undefined && !(args.gpusFromRecommendation && namedInFile)) {
-    const detected = new Set((snapshot.hardware?.gpus ?? []).map(g => g.index));
-    if (!Array.isArray(args.gpus) || !args.gpus.length || new Set(args.gpus).size !== args.gpus.length || args.gpus.some(g => !Number.isInteger(g) || !detected.has(g))) {
+    const hwGpus = snapshot.hardware?.gpus ?? [];
+    if (!Array.isArray(args.gpus) || !args.gpus.length) {
       throw new Error('Choose distinct detected GPUs. CPU-only text inference is not supported by this native adapter.');
+    }
+    if (args.gpus.length === 1) {
+      const g0 = args.gpus[0];
+      let found = false;
+      if (Number.isInteger(g0)) {
+        for (let i = 0; i < hwGpus.length; i++) if (hwGpus[i]?.index === g0) { found = true; break; }
+      }
+      if (!found) {
+        throw new Error('Choose distinct detected GPUs. CPU-only text inference is not supported by this native adapter.');
+      }
+    } else {
+      const detected = new Set();
+      for (let i = 0; i < hwGpus.length; i++) detected.add(hwGpus[i]?.index);
+      const seen = new Set();
+      for (let i = 0; i < args.gpus.length; i++) {
+        const g = args.gpus[i];
+        if (!Number.isInteger(g) || !detected.has(g) || seen.has(g)) {
+          throw new Error('Choose distinct detected GPUs. CPU-only text inference is not supported by this native adapter.');
+        }
+        seen.add(g);
+      }
     }
     cfg.gpu = args.gpus.length === 1 ? args.gpus[0] : args.gpus;
     for (let i = 0; i < GPU_LIST_CLEAR_KEYS.length; i++) delete cfg[GPU_LIST_CLEAR_KEYS[i]];
@@ -269,7 +361,13 @@ export function createPreferencesStore({ settingsPath, packaged, instances, getP
   }
   function modelPort() {
     const value = getPreferences().modelPort;
-    return { port: validModelPort(value) ? value : null, defaultPort: 18500, activePorts: [...instances.values()].map(i => i.port).filter(p => Number.isInteger(p)) };
+    const activePorts = [];
+    if (instances.size > 0) {
+      for (const i of instances.values()) {
+        if (Number.isInteger(i.port)) activePorts.push(i.port);
+      }
+    }
+    return { port: validModelPort(value) ? value : null, defaultPort: 18500, activePorts };
   }
   function saveModelPort(port) {
     if (port !== null && !validModelPort(port)) throw new Error('Choose a port between 1024 and 65535, or leave it empty for automatic.');
@@ -445,7 +543,11 @@ export function createModelConfigManager({
   function settings(model) {
     const snapshot = getSnapshot();
     const { entry, config } = record(model);
-    const values = Object.fromEntries(NATIVE_FIELDS.map(f => [f.id, config[f.id] ?? null]));
+    const values = {};
+    for (let i = 0; i < NATIVE_FIELDS.length; i++) {
+      const fid = NATIVE_FIELDS[i].id;
+      values[fid] = config[fid] ?? null;
+    }
     if (typeof values.aliases === 'string') values.aliases = values.aliases.split(',').map(v => v.trim()).filter(Boolean);
     values.sampling = config.sampling ?? {};
     values.args = config.args ?? [];
@@ -478,17 +580,16 @@ export function createModelConfigManager({
   function save(model, { values, mcp, base }) {
     if (hasRunningJob(jobs)) throw new Error('Finish the current operation before saving native settings.');
     const { path, config } = record(model);
-    if (busy(requests().filter(r => instances.get(r.instanceId)?.model === model))) throw new Error('Finish this model’s requests before saving its settings.');
+    if (hasBusyRequestForModel(requests(), instances, model)) throw new Error('Finish this model’s requests before saving its settings.');
     const patch = validateNativeSettings(values ?? {}), next = { ...config };
     let baseValues = null;
     try { if (base && typeof base === 'object' && !Array.isArray(base)) baseValues = validateNativeSettings(base); } catch { baseValues = null; }
     const isChanged = key => {
       if (!baseValues || !(key in baseValues)) return true;
-      if (patch[key] === baseValues[key]) return false;
-      return JSON.stringify(patch[key]) !== JSON.stringify(baseValues[key]);
+      return !deepEqualJson(patch[key], baseValues[key]);
     };
     for (const field of nativeFields()) {
-      if (field.supported === false && patch[field.id] != null && patch[field.id] !== config[field.id] && JSON.stringify(patch[field.id]) !== JSON.stringify(config[field.id])) {
+      if (field.supported === false && patch[field.id] != null && !deepEqualJson(patch[field.id], config[field.id])) {
         throw new Error(`${field.label} needs a newer native Strata installation. Update it in Settings → About.`);
       }
     }
@@ -743,7 +844,18 @@ export function createModelsFolderManager({
       }
       return false;
     };
-    const scan = value => Array.isArray(value) ? value.some(scan) : value && typeof value === 'object' ? Object.values(value).some(scan) : under(value);
+    const scan = value => {
+      if (typeof value === 'string') return under(value);
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) if (scan(value[i])) return true;
+        return false;
+      }
+      if (value && typeof value === 'object') {
+        for (const k in value) if (Object.prototype.hasOwnProperty.call(value, k) && scan(value[k])) return true;
+        return false;
+      }
+      return false;
+    };
     let names = [];
     try { names = readdirSync(folder); } catch { return aside; }
     for (const name of names) {

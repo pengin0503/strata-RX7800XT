@@ -270,17 +270,27 @@ bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned l
     handle = (unsigned long long) h;
     return true;
 }
+
+CUdeviceptr seg_va(CUdeviceptr va, size_t idx, int64_t seg_bytes) {
+    return va + (CUdeviceptr) ((uint64_t) idx * (uint64_t) seg_bytes);
+}
+
+bool vmm_query_device(int& dev) {
+    const Vmm& v = vmm();
+    int supported = 0;
+    CUdevice cu = 0;
+    return v.ok && cudaGetDevice(&dev) == cudaSuccess && v.device_get(&cu, dev) == CUDA_SUCCESS &&
+           v.attribute(&supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) == CUDA_SUCCESS &&
+           supported != 0;
+}
 }  // namespace
 #endif
 
 #if !defined(STRATA_EC_NO_VMM)
 // the driver and this GPU offer the virtual memory functions the segmented arena needs (the check open_segmented makes first)
 static bool segmented_supported() {
-    const Vmm& v = vmm();
-    int dev = 0, supported = 0;
-    CUdevice cu = 0;
-    return v.ok && cudaGetDevice(&dev) == cudaSuccess && v.device_get(&cu, dev) == CUDA_SUCCESS &&
-           v.attribute(&supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) == CUDA_SUCCESS && supported;
+    int dev = 0;
+    return vmm_query_device(dev);
 }
 #endif
 
@@ -291,11 +301,8 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
     return false;
 #else
     const Vmm& v = vmm();
-    int dev = 0, supported = 0;
-    CUdevice cu = 0;
-    if (!v.ok || cudaGetDevice(&dev) != cudaSuccess || v.device_get(&cu, dev) != CUDA_SUCCESS ||
-        v.attribute(&supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) != CUDA_SUCCESS ||
-        !supported) {
+    int dev = 0;
+    if (!vmm_query_device(dev)) {
         err = "ExpertCache: --vram-elastic needs the driver's virtual memory management, which this GPU or driver "
               "does not offer";
         return false;
@@ -328,13 +335,15 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
     }
     base_ = reinterpret_cast<uint8_t*>(va);
     reserved_ = total;
+    const size_t n_segs = (size_t) ((total + (uint64_t) seg_ - 1) / (uint64_t) seg_);
+    segs_.reserve(n_segs);
+    seg_size_.reserve(n_segs);
     for (uint64_t at = 0; at < total; at += (uint64_t) seg_) {
         segs_.push_back(0);
         seg_size_.push_back((int64_t) std::min<uint64_t>((uint64_t) seg_, total - at));
     }
     for (size_t i = 0; i < segs_.size(); ++i) {
-        if (!map_segment(v, dev, va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i],
-                         segs_[i])) {
+        if (!map_segment(v, dev, seg_va(va, i, seg_), (size_t) seg_size_[i], segs_[i])) {
             char buf[200];
             std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %zu of %zu (%.2f GiB) of the "
                           "segmented cache could not be allocated", i + 1, segs_.size(),
@@ -352,12 +361,12 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 void ExpertCache::release_segmented() {
 #if !defined(STRATA_EC_NO_VMM)
     const Vmm& v = vmm();
-    if (base_ != nullptr) cudaDeviceSynchronize();
+    if (base_ != nullptr && mapped_segs_ > 0) cudaDeviceSynchronize();
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
     for (size_t i = 0; i < segs_.size(); ++i)
         if (segs_[i] != 0) {
             // a handle past mapped_segs_ is one a shrink unmapped and the driver did not take back: released only
-            if (i < (size_t) mapped_segs_) v.unmap(va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i]);
+            if (i < (size_t) mapped_segs_) v.unmap(seg_va(va, i, seg_), (size_t) seg_size_[i]);
             v.release((CUmemGenericAllocationHandle) segs_[i]);
         }
     if (base_ != nullptr && reserved_ > 0) v.address_free(va, (size_t) reserved_);
@@ -420,7 +429,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         return ec_test::refuse_segment_call != nullptr && ec_test::refuse_segment_call(call, seg);
     };
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
-        const CUdeviceptr p = va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_);
+        const CUdeviceptr p = seg_va(va, (size_t) i, seg_);
         if (refused("unmap", i) || v.unmap(p, (size_t) seg_size_[(size_t) i]) != CUDA_SUCCESS) {
             err = "the driver refused to release an expert-cache segment";
             live_slots_ = slots_within(mapped_bytes());   // segment i is still mapped: [0, i] stay
@@ -448,6 +457,11 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
     (void) want_bytes;
     return false;
 #else
+    int64_t at = mapped_bytes();
+    if (mapped_segs_ >= (int64_t) segs_.size() || want_bytes <= at ||
+        seg_size_[(size_t) mapped_segs_] > want_bytes - at) {
+        return true;
+    }
     const Vmm& v = vmm();
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -456,7 +470,6 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
         return false;
     }
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
-    int64_t at = mapped_bytes();
     while (mapped_segs_ < (int64_t) segs_.size() && want_bytes >= at &&
            seg_size_[(size_t) mapped_segs_] <= want_bytes - at) {
         const size_t i = (size_t) mapped_segs_;
@@ -468,8 +481,7 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
             }
             segs_[i] = 0;
         }
-        if (!map_segment(v, dev, va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i],
-                         segs_[i])) {
+        if (!map_segment(v, dev, seg_va(va, i, seg_), (size_t) seg_size_[i], segs_[i])) {
             (void) cudaGetLastError();
             err = "the driver has no VRAM for another expert-cache segment";
             live_slots_ = slots_within(mapped_bytes());

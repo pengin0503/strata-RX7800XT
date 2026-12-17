@@ -73,12 +73,19 @@ const JSON_RESPONSE_HEADERS = Object.freeze({
 });
 const LINUX_ROCM_DEFAULT_ENTRIES = Object.freeze(Object.entries(LINUX_ROCM_RX7800XT_DEFAULTS));
 const OPTIN_PRESET_KEYS = Object.freeze(Object.keys(OPTIN_PRESETS));
+const EMPTY_OBJ = Object.freeze({});
+const RESOLVED_EMPTY_OBJ = Promise.resolve(EMPTY_OBJ);
+const EMPTY_SEARCH_PARAMS = new URLSearchParams();
+const EMPTY_URL = Object.freeze({ search: '', searchParams: EMPTY_SEARCH_PARAMS });
 
 function isLoopbackReq(req) {
-  const fwd = req?.headers?.['x-forwarded-for'] ?? req?.headers?.['forwarded'];
-  if (typeof fwd === 'string' && fwd.trim() !== '') return false;
-  const addr = req?.socket?.remoteAddress ?? req?.remoteAddress ?? '';
-  return LOOPBACK_ADDRS.has(String(addr));
+  const headers = req?.headers;
+  if (headers) {
+    const fwd = headers['x-forwarded-for'] ?? headers['forwarded'];
+    if (typeof fwd === 'string' && fwd.trim() !== '') return false;
+  }
+  const addr = req?.socket?.remoteAddress ?? req?.remoteAddress;
+  return typeof addr === 'string' ? LOOPBACK_ADDRS.has(addr) : false;
 }
 
 function sendJson(res, status, payload) {
@@ -147,12 +154,18 @@ function trackEarlyDisconnect(req, res) {
       return disconnected || Boolean(req?.aborted || res?.writableEnded || res?.destroyed || res?.closed);
     },
     cleanup() {
-      req?.off?.("close", mark);
-      req?.removeListener?.("close", mark);
-      req?.off?.("aborted", mark);
-      req?.removeListener?.("aborted", mark);
-      res?.off?.("close", mark);
-      res?.removeListener?.("close", mark);
+      if (typeof req?.off === 'function') {
+        req.off('close', mark);
+        req.off('aborted', mark);
+      } else if (typeof req?.removeListener === 'function') {
+        req.removeListener('close', mark);
+        req.removeListener('aborted', mark);
+      }
+      if (typeof res?.off === 'function') {
+        res.off('close', mark);
+      } else if (typeof res?.removeListener === 'function') {
+        res.removeListener('close', mark);
+      }
     },
   };
 }
@@ -543,13 +556,26 @@ export function createRx7800xtRouter({
       }
       const { source, sample } = await readHardwareTelemetry();
 
-      const q = url.searchParams;
-      const tMemC = parseOptionalNumber(q.get('tMemC') ?? q.get('t_mem_c'), sample.tMemC ?? sample.t_mem_c ?? null);
-      const consecutiveAmberSessions = Math.max(0, parseOptionalNumber(q.get('consecutiveAmberSessions'), sample.consecutiveAmberSessions ?? 0) ?? 0);
-      const gpuW = Math.max(0, parseOptionalNumber(q.get('gpuW') ?? q.get('tbp_watts'), sample.gpuW ?? sample.tbp_watts ?? 0) ?? 0);
-      const cpuW = Math.max(0, parseOptionalNumber(q.get('cpuW'), sample.cpuW ?? 0) ?? 0);
-      const decodeTokS = Math.max(0, parseOptionalNumber(q.get('decodeTokS') ?? q.get('tps'), sample.decodeTokS ?? sample.tps ?? 0) ?? 0);
-      const rawJpy = parseOptionalNumber(q.get('jpyPerKwh') ?? q.get('yenPerKwh'), sample.jpyPerKwh ?? DEFAULT_JPY_PER_KWH);
+      const hasQuery = url.search.length > 1;
+      const q = hasQuery ? url.searchParams : null;
+      const tMemC = hasQuery
+        ? parseOptionalNumber(q.get('tMemC') ?? q.get('t_mem_c'), sample.tMemC ?? sample.t_mem_c ?? null)
+        : (sample.tMemC ?? sample.t_mem_c ?? null);
+      const consecutiveAmberSessions = Math.max(0, (hasQuery
+        ? parseOptionalNumber(q.get('consecutiveAmberSessions'), sample.consecutiveAmberSessions ?? 0)
+        : (sample.consecutiveAmberSessions ?? 0)) ?? 0);
+      const gpuW = Math.max(0, (hasQuery
+        ? parseOptionalNumber(q.get('gpuW') ?? q.get('tbp_watts'), sample.gpuW ?? sample.tbp_watts ?? 0)
+        : (sample.gpuW ?? sample.tbp_watts ?? 0)) ?? 0);
+      const cpuW = Math.max(0, (hasQuery
+        ? parseOptionalNumber(q.get('cpuW'), sample.cpuW ?? 0)
+        : (sample.cpuW ?? 0)) ?? 0);
+      const decodeTokS = Math.max(0, (hasQuery
+        ? parseOptionalNumber(q.get('decodeTokS') ?? q.get('tps'), sample.decodeTokS ?? sample.tps ?? 0)
+        : (sample.decodeTokS ?? sample.tps ?? 0)) ?? 0);
+      const rawJpy = hasQuery
+        ? parseOptionalNumber(q.get('jpyPerKwh') ?? q.get('yenPerKwh'), sample.jpyPerKwh ?? DEFAULT_JPY_PER_KWH)
+        : (sample.jpyPerKwh ?? DEFAULT_JPY_PER_KWH);
       const jpyPerKwh = rawJpy !== null && rawJpy >= 0 ? rawJpy : DEFAULT_JPY_PER_KWH;
 
       const [tmemLadder, power] = await Promise.all([
@@ -659,8 +685,11 @@ export function createRx7800xtRouter({
         }
         if (sseReleased) return;
         sseReleased = true;
-        res.off?.('close', releaseSseClient);
-        res.removeListener?.('close', releaseSseClient);
+        if (typeof res.off === 'function') {
+          res.off('close', releaseSseClient);
+        } else {
+          res.removeListener?.('close', releaseSseClient);
+        }
         activeTelemetrySseClients = Math.max(0, activeTelemetrySseClients - 1);
       };
       if (stream.signal.aborted) {
@@ -731,12 +760,12 @@ export function createRx7800xtRouter({
         prefixCacheMetrics,
       ] = await Promise.all([
         typeof ultraTelemetryProvider === 'function'
-          ? Promise.resolve().then(() => ultraTelemetryProvider()).then(p => (p && typeof p === 'object' ? p : {})).catch(() => ({}))
-          : Promise.resolve({}),
+          ? Promise.resolve().then(() => ultraTelemetryProvider()).then(p => (p && typeof p === 'object' ? p : EMPTY_OBJ)).catch(() => EMPTY_OBJ)
+          : RESOLVED_EMPTY_OBJ,
         readHardwareTelemetry(),
         typeof healthProvider === 'function'
-          ? Promise.resolve().then(() => healthProvider()).then(h => (h && typeof h === 'object' ? h : {})).catch(() => ({}))
-          : Promise.resolve({}),
+          ? Promise.resolve().then(() => healthProvider()).then(h => (h && typeof h === 'object' ? h : EMPTY_OBJ)).catch(() => EMPTY_OBJ)
+          : RESOLVED_EMPTY_OBJ,
         ensureMultitaskGovernor()
           .then(({ governor }) => (governor && typeof governor.getSnapshot === 'function' ? governor.getSnapshot() : null))
           .catch(() => null),
@@ -747,25 +776,33 @@ export function createRx7800xtRouter({
 
       const ram = ramGuard.status();
 
-      const q = url.searchParams;
-      const totalRamGib = parseOptionalNumber(
-        q.get('totalRamGib') ?? q.get('totalRamGiB'),
+      const hasQuery = url.search.length > 1;
+      const q = hasQuery ? url.searchParams : null;
+      const qNum = (k1, k2, fallback) =>
+        hasQuery ? parseOptionalNumber(q.get(k1) ?? (k2 ? q.get(k2) : null), fallback) : fallback;
+      const qBool = (k, fallback) => (hasQuery ? parseOptionalBoolean(q.get(k), fallback) : fallback);
+
+      const totalRamGib = qNum(
+        'totalRamGib',
+        'totalRamGiB',
         providerSample.totalRamGib ?? providerSample.hostRamHeadroom?.totalRamGib ?? mod.KPI_TARGETS?.HOST_RAM_TOTAL_GIB ?? 32.0,
       );
-      const usedRamGib = parseOptionalNumber(
-        q.get('usedRamGib') ?? q.get('ramUsedGiB'),
+      const usedRamGib = qNum(
+        'usedRamGib',
+        'ramUsedGiB',
         providerSample.usedRamGib ?? providerSample.hostRamHeadroom?.usedRamGib ?? ram.usedGiB,
       );
       const fallbackFreeRamGib = Number.isFinite(totalRamGib) && Number.isFinite(usedRamGib)
         ? Number(Math.max(0, totalRamGib - usedRamGib).toFixed(2))
         : null;
-      const freeRamGib = parseOptionalNumber(
-        q.get('freeRamGib') ?? q.get('freeRamGiB'),
+      const freeRamGib = qNum(
+        'freeRamGib',
+        'freeRamGiB',
         providerSample.freeRamGib ?? providerSample.hostRamHeadroom?.freeRamGib ?? fallbackFreeRamGib,
       );
 
       const cacheHasSamples = prefixCacheMetrics && prefixCacheMetrics.requestsProcessed > 0;
-      const rawMissReason = q.get('missReasons') ?? q.get('missReason');
+      const rawMissReason = hasQuery ? (q.get('missReasons') ?? q.get('missReason')) : null;
       const missReasons = rawMissReason !== null
         ? (rawMissReason.includes(',') ? rawMissReason.split(',').map(s => s.trim()).filter(Boolean) : rawMissReason)
         : (providerSample.missReasons ?? providerSample.missReason ?? providerSample.cacheHit?.missReasons);
@@ -773,111 +810,131 @@ export function createRx7800xtRouter({
       const mergedSample = {
         ...providerSample,
         context: {
-          ...(providerSample.context && typeof providerSample.context === 'object' ? providerSample.context : {}),
-          configuredCtxTokens: parseOptionalNumber(
-            q.get('configuredCtxTokens') ?? q.get('ctxTokens'),
+          ...(providerSample.context && typeof providerSample.context === 'object' ? providerSample.context : EMPTY_OBJ),
+          configuredCtxTokens: qNum(
+            'configuredCtxTokens',
+            'ctxTokens',
             providerSample.context?.configuredCtxTokens ?? providerSample.configuredCtxTokens ?? providerSample.ctxTokens ?? null,
           ),
-          activeCtxTokens: parseOptionalNumber(
-            q.get('activeCtxTokens'),
+          activeCtxTokens: qNum(
+            'activeCtxTokens',
+            null,
             providerSample.context?.activeCtxTokens ?? providerSample.activeCtxTokens ?? null,
           ),
-          targetCtxTokens: parseOptionalNumber(
-            q.get('targetCtxTokens'),
+          targetCtxTokens: qNum(
+            'targetCtxTokens',
+            null,
             providerSample.context?.targetCtxTokens ?? providerSample.targetCtxTokens ?? null,
           ),
-          ssdWriteBytes: parseOptionalNumber(
-            q.get('ssdWriteBytes'),
+          ssdWriteBytes: qNum(
+            'ssdWriteBytes',
+            null,
             providerSample.context?.ssdWriteBytes ?? providerSample.ssdWriteBytes ?? 0,
           ),
-          ssdSpillEvents: parseOptionalNumber(
-            q.get('ssdSpillEvents'),
+          ssdSpillEvents: qNum(
+            'ssdSpillEvents',
+            null,
             providerSample.context?.ssdSpillEvents ?? providerSample.ssdSpillEvents ?? 0,
           ),
-          pagefileSpillMib: parseOptionalNumber(
-            q.get('pagefileSpillMib'),
+          pagefileSpillMib: qNum(
+            'pagefileSpillMib',
+            null,
             providerSample.context?.pagefileSpillMib ?? providerSample.pagefileSpillMib ?? 0,
           ),
-          zeroSsdMaintained: parseOptionalBoolean(
-            q.get('zeroSsdMaintained'),
+          zeroSsdMaintained: qBool(
+            'zeroSsdMaintained',
             providerSample.context?.zeroSsdMaintained ?? providerSample.zeroSsdMaintained ?? healthSample.zeroSsdOk,
           ),
-          ssdSwapActive: parseOptionalBoolean(
-            q.get('ssdSwapActive'),
+          ssdSwapActive: qBool(
+            'ssdSwapActive',
             providerSample.context?.ssdSwapActive ?? providerSample.ssdSwapActive,
           ),
         },
         cacheHit: {
-          ...(providerSample.cacheHit && typeof providerSample.cacheHit === 'object' ? providerSample.cacheHit : {}),
-          totalPromptTokens: parseOptionalNumber(
-            q.get('totalPromptTokens'),
+          ...(providerSample.cacheHit && typeof providerSample.cacheHit === 'object' ? providerSample.cacheHit : EMPTY_OBJ),
+          totalPromptTokens: qNum(
+            'totalPromptTokens',
+            null,
             providerSample.cacheHit?.totalPromptTokens ?? providerSample.totalPromptTokens ?? (cacheHasSamples ? prefixCacheMetrics.totalPromptTokens : null),
           ),
-          lcpMatchedTokens: parseOptionalNumber(
-            q.get('lcpMatchedTokens'),
+          lcpMatchedTokens: qNum(
+            'lcpMatchedTokens',
+            null,
             providerSample.cacheHit?.lcpMatchedTokens ?? providerSample.lcpMatchedTokens ?? (cacheHasSamples ? prefixCacheMetrics.totalMatchedTokens : null),
           ),
-          ...(missReasons !== undefined ? { missReasons } : {}),
+          ...(missReasons !== undefined ? { missReasons } : EMPTY_OBJ),
         },
         thinkingReduction: {
-          ...(providerSample.thinkingReduction && typeof providerSample.thinkingReduction === 'object' ? providerSample.thinkingReduction : {}),
-          baselineThinkingTokens: parseOptionalNumber(
-            q.get('baselineThinkingTokens'),
+          ...(providerSample.thinkingReduction && typeof providerSample.thinkingReduction === 'object' ? providerSample.thinkingReduction : EMPTY_OBJ),
+          baselineThinkingTokens: qNum(
+            'baselineThinkingTokens',
+            null,
             providerSample.thinkingReduction?.baselineThinkingTokens ?? providerSample.baselineThinkingTokens ?? null,
           ),
-          actualThinkingTokens: parseOptionalNumber(
-            q.get('actualThinkingTokens'),
+          actualThinkingTokens: qNum(
+            'actualThinkingTokens',
+            null,
             providerSample.thinkingReduction?.actualThinkingTokens ?? providerSample.actualThinkingTokens ?? null,
           ),
-          nrpSavedTokens: parseOptionalNumber(
-            q.get('nrpSavedTokens'),
+          nrpSavedTokens: qNum(
+            'nrpSavedTokens',
+            null,
             providerSample.thinkingReduction?.nrpSavedTokens ?? providerSample.nrpSavedTokens ?? null,
           ),
-          earlyExitCount: parseOptionalNumber(
-            q.get('earlyExitCount'),
+          earlyExitCount: qNum(
+            'earlyExitCount',
+            null,
             providerSample.thinkingReduction?.earlyExitCount ?? providerSample.earlyExitCount ?? 0,
           ),
-          qualityAlerts: parseOptionalNumber(
-            q.get('qualityAlerts'),
+          qualityAlerts: qNum(
+            'qualityAlerts',
+            null,
             providerSample.thinkingReduction?.qualityAlerts ?? providerSample.qualityAlerts ?? 0,
           ),
         },
         vramPacking: {
-          ...(providerSample.vramPacking && typeof providerSample.vramPacking === 'object' ? providerSample.vramPacking : {}),
-          vramUsedMib: parseOptionalNumber(
-            q.get('vramUsedMib') ?? q.get('vram_global_used_mib'),
+          ...(providerSample.vramPacking && typeof providerSample.vramPacking === 'object' ? providerSample.vramPacking : EMPTY_OBJ),
+          vramUsedMib: qNum(
+            'vramUsedMib',
+            'vram_global_used_mib',
             providerSample.vramPacking?.vramUsedMib ?? providerSample.vramUsedMib ?? hwSample.vram_global_used_mib ?? null,
           ),
-          vramUsedGib: parseOptionalNumber(
-            q.get('vramUsedGib'),
+          vramUsedGib: qNum(
+            'vramUsedGib',
+            null,
             providerSample.vramPacking?.vramUsedGib ?? providerSample.vramUsedGib ?? healthSample.vramUsedGib ?? null,
           ),
-          vramCapMib: parseOptionalNumber(
-            q.get('vramCapMib') ?? q.get('dxgi_budget_mib'),
+          vramCapMib: qNum(
+            'vramCapMib',
+            'dxgi_budget_mib',
             providerSample.vramPacking?.vramCapMib ?? providerSample.vramCapMib ?? hwSample.dxgi_budget_mib ?? VRAM_CAP_MIB,
           ),
-          residentExperts: parseOptionalNumber(
-            q.get('residentExperts'),
+          residentExperts: qNum(
+            'residentExperts',
+            null,
             providerSample.vramPacking?.residentExperts ?? providerSample.residentExperts ?? null,
           ),
-          totalExperts: parseOptionalNumber(
-            q.get('totalExperts'),
+          totalExperts: qNum(
+            'totalExperts',
+            null,
             providerSample.vramPacking?.totalExperts ?? providerSample.totalExperts ?? null,
           ),
-          expertResidencyRate: parseOptionalNumber(
-            q.get('expertResidencyRate'),
+          expertResidencyRate: qNum(
+            'expertResidencyRate',
+            null,
             providerSample.vramPacking?.expertResidencyRate ?? providerSample.expertResidencyRate ?? null,
           ),
-          expertResidencyPct: parseOptionalNumber(
-            q.get('expertResidencyPct'),
+          expertResidencyPct: qNum(
+            'expertResidencyPct',
+            null,
             providerSample.vramPacking?.expertResidencyPct ?? providerSample.expertResidencyPct ?? null,
           ),
           ...(Array.isArray(hwSample.secondary_gpus) && hwSample.secondary_gpus.length > 0
             ? { secondaryGpus: hwSample.secondary_gpus }
-            : {}),
+            : EMPTY_OBJ),
         },
         hostRamHeadroom: {
-          ...(providerSample.hostRamHeadroom && typeof providerSample.hostRamHeadroom === 'object' ? providerSample.hostRamHeadroom : {}),
+          ...(providerSample.hostRamHeadroom && typeof providerSample.hostRamHeadroom === 'object' ? providerSample.hostRamHeadroom : EMPTY_OBJ),
           totalRamGib,
           usedRamGib,
           freeRamGib,
@@ -1506,18 +1563,30 @@ export function createRx7800xtRouter({
     if (!isLoopbackReq(req)) {
       return sendJson(res, 403, { error: 'loopback_only' });
     }
+    const rawUrl = req.url || '/';
+    const rawMethod = req.method;
+    const method = rawMethod === 'GET' || rawMethod === 'POST'
+      ? rawMethod
+      : (rawMethod ? String(rawMethod).toUpperCase() : 'GET');
+    const routeTable = method === 'GET' ? getRoutes : (method === 'POST' ? postRoutes : null);
+
     let url;
-    try {
-      url = new URL(req.url || '/', 'http://127.0.0.1');
-    } catch {
-      return sendJson(res, 400, { error: 'invalid_url' });
+    let path;
+    let handler = routeTable ? routeTable.get(rawUrl) : undefined;
+    if (handler !== undefined) {
+      path = rawUrl;
+      url = EMPTY_URL;
+    } else {
+      try {
+        url = new URL(rawUrl, 'http://127.0.0.1');
+      } catch {
+        return sendJson(res, 400, { error: 'invalid_url' });
+      }
+      path = url.pathname;
+      handler = routeTable ? routeTable.get(path) : undefined;
     }
-    const path = url.pathname;
-    const method = String(req.method || 'GET').toUpperCase();
 
     try {
-      const routeTable = method === 'GET' ? getRoutes : (method === 'POST' ? postRoutes : null);
-      const handler = routeTable ? routeTable.get(path) : undefined;
       if (!handler) {
         return sendJson(res, 404, { error: 'not_found', path });
       }

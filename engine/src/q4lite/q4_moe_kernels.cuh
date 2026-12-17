@@ -7,6 +7,10 @@ namespace {
 
 namespace dk = strata::ling32::gpu::dev;
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "q4_moe_kernels.cuh requires RDNA3 Wave32");
+#endif
+
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 #define Q4_LDCG(p) (*reinterpret_cast<const volatile float*>(p))   // data of other blocks, read after their fence
 __device__ __forceinline__ float4 q4_ldcg4(const float* p) {
@@ -212,7 +216,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 if (t < ntok) {
-                    const float4* xp = reinterpret_cast<const float4*>(static_cast<const float*>(act[t]) + sb * 256 + idx0);
+                    const float4* xp = reinterpret_cast<const float4*>(static_cast<const float*>(act[t]) + static_cast<size_t>(sb) * 256 + idx0);
                     const float4 xa = xp[0], xb = xp[1];
                     const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
 #pragma unroll
@@ -228,7 +232,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 if (t < ntok) {
-                    const Q8Blk& xb = static_cast<const Q8Blk*>(act[t])[sb * 4 + g];
+                    const Q8Blk& xb = static_cast<const Q8Blk*>(act[t])[static_cast<size_t>(sb) * 4 + g];
                     const int x0 = *reinterpret_cast<const int*>(xb.qs + (lane & 7) * 8), x1 = *reinterpret_cast<const int*>(xb.qs + (lane & 7) * 8 + 4);
 #pragma unroll
                     for (int r = 0; r < RB; ++r) {
@@ -361,7 +365,9 @@ __global__ void Q4_MOE_LB_FUSED k_fused(const uint8_t* __restrict__ sec4, const 
     __shared__ alignas(16) float act_s[1024];
     __shared__ alignas(16) uint32_t s_tab[512];
     __shared__ alignas(16) int s_unit[2];
+    static_assert(sizeof(act_s) + sizeof(s_tab) + sizeof(s_unit) <= 65536u, "k_fused exceeds RDNA3 64 KiB LDS");
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5, nt = blockDim.x;
+    if (nw <= 0 || top_k <= 0 || D <= 0 || I <= 0) return;
     const int per_unit = nw * kFRB;
     const int rows1 = 2 * I, u1 = (rows1 + per_unit - 1) / per_unit, u2 = (D + per_unit - 1) / per_unit;
     const int n1 = top_k * u1, n2 = top_k * u2;
@@ -656,6 +662,9 @@ constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
     return 2 * TcStage<C>::kBytes + kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
 #endif
 }
+#if defined(STRATA_USE_HIP)
+static_assert(tc_smem_bytes<7>(1, 64, 0) <= 65536u, "tc_smem_bytes exceeds RDNA3 64 KiB LDS");
+#endif
 
 // x [n_groups * 64] floats -> hi / lo / mid fp16 [n_groups * 64] and isc [n_groups] (the inverse of the group's power-of-two scale).  One warp per 64-group.
 template <int MODE>
@@ -1030,8 +1039,10 @@ __global__ void Q4_MOE_LB_TC k_tc_dense(const uint8_t* __restrict__ W, int rows,
     return;
 #else
     extern __shared__ __align__(128) uint8_t smem[];
-    const int nsb = K >> 8, per = nsb / gridDim.z;
+    if (gridDim.z == 0) return;
     const int tok0 = blockIdx.y * TN;
+    if (tok0 >= N) return;
+    const int nsb = K >> 8, per = nsb / gridDim.z;
     tc_body<C, true, MODE, TN>(smem, W, rows, K, blockIdx.z * per, (blockIdx.z + 1) * per, nullptr, tok0, min(TN, N - tok0), 1, xh, xl, xm, xs, out + blockIdx.z * zstride, out_stride, e8p);
 #endif
 }

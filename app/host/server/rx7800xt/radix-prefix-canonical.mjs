@@ -28,13 +28,13 @@ export const DEFAULT_MAX_VIOLATIONS_PER_SESSION = 64;
 export const DEFAULT_MAX_PARTIAL_TAILS_PER_NODE = 32;
 
 export function parsePositiveInt(value, fallback) {
-  const n = Number(value);
+  const n = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(n) || n < 1) return fallback;
   return Math.floor(n);
 }
 
 export function parseNonNegativeInt(value, fallback = 0) {
-  const n = Number(value);
+  const n = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(n) || n < 0) return fallback;
   return Math.floor(n);
 }
@@ -53,8 +53,10 @@ const DIAGNOSTIC_LINE_RE =
 
 const CRLF_OR_CR_RE = /\r\n?/g;
 const EXCESS_NEWLINES_RE = /\n{3,}/g;
+// Reference segmentation grammar mirrored by the zero-substring scanner in deterministicTokenize.
 const DETERMINISTIC_TOKEN_RE =
   /[\u3040-\u30ff\u3400-\u9fff]|[A-Za-z0-9_]+|[^\sA-Za-z0-9_\u3040-\u30ff\u3400-\u9fff]+|\s+/g;
+
 
 function lexCompare(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -134,14 +136,102 @@ function canonicalizeValueInternal(value, sortSchemaRequired, parentKey, seen) {
   }
 }
 
-export function canonicalizeValue(value, options = {}) {
-  const { sortSchemaRequired = true, parentKey = '', _seen = null } =
-    options && typeof options === 'object' ? options : {};
-  return canonicalizeValueInternal(value, sortSchemaRequired, parentKey, _seen);
+function canonicalJsonStringifyInternal(value, sortSchemaRequired, parentKey, seen) {
+  if (value === null) return 'null';
+  const type = typeof value;
+  if (type === 'string') return JSON.stringify(value);
+  if (type === 'number') return Number.isFinite(value) ? String(value) : 'null';
+  if (type === 'boolean') return value ? 'true' : 'false';
+  if (type === 'bigint') return JSON.stringify(value.toString());
+  if (type !== 'object') return undefined;
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? JSON.stringify(value.toISOString()) : 'null';
+  }
+
+  const activeSeen = seen ?? new WeakSet();
+  if (activeSeen.has(value)) return '"[Circular]"';
+
+  if (Array.isArray(value)) {
+    const len = value.length;
+    if (len === 0) return '[]';
+    if (sortSchemaRequired && parentKey === 'required' && len > 1) {
+      let allRawStrings = true;
+      for (let i = 0; i < len; i++) {
+        if (typeof value[i] !== 'string') {
+          allRawStrings = false;
+          break;
+        }
+      }
+      if (allRawStrings) {
+        const sorted = value.slice().sort(lexCompare);
+        let out = '[';
+        for (let i = 0; i < len; i++) {
+          if (i > 0) out += ',';
+          out += JSON.stringify(sorted[i]);
+        }
+        return `${out}]`;
+      }
+      return JSON.stringify(canonicalizeValueInternal(value, sortSchemaRequired, parentKey, activeSeen));
+    }
+    activeSeen.add(value);
+    try {
+      let out = '[';
+      for (let i = 0; i < len; i++) {
+        if (i > 0) out += ',';
+        const elem = canonicalJsonStringifyInternal(value[i], sortSchemaRequired, '', activeSeen);
+        out += elem === undefined ? 'null' : elem;
+      }
+      return `${out}]`;
+    } finally {
+      activeSeen.delete(value);
+    }
+  }
+
+  const keys = Object.keys(value);
+  if (keys.length === 0) return '{}';
+  if (keys.length > 1) keys.sort(lexCompare);
+  activeSeen.add(value);
+  try {
+    let out = '{';
+    let first = true;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const v = value[key];
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+      const serialized = canonicalJsonStringifyInternal(v, sortSchemaRequired, key, activeSeen);
+      if (serialized === undefined) continue;
+      if (!first) out += ',';
+      first = false;
+      out += `${JSON.stringify(key)}:${serialized}`;
+    }
+    return `${out}}`;
+  } finally {
+    activeSeen.delete(value);
+  }
 }
 
-export function canonicalJsonStringify(value, options = {}) {
-  return JSON.stringify(canonicalizeValue(value, options));
+export function canonicalizeValue(value, options) {
+  if (options && typeof options === 'object') {
+    return canonicalizeValueInternal(
+      value,
+      options.sortSchemaRequired !== undefined ? options.sortSchemaRequired : true,
+      options.parentKey !== undefined ? options.parentKey : '',
+      options._seen !== undefined ? options._seen : null,
+    );
+  }
+  return canonicalizeValueInternal(value, true, '', null);
+}
+
+export function canonicalJsonStringify(value, options) {
+  if (options && typeof options === 'object') {
+    return canonicalJsonStringifyInternal(
+      value,
+      options.sortSchemaRequired !== undefined ? options.sortSchemaRequired : true,
+      options.parentKey !== undefined ? options.parentKey : '',
+      options._seen !== undefined ? options._seen : null,
+    );
+  }
+  return canonicalJsonStringifyInternal(value, true, '', null);
 }
 
 function extractToolName(tool) {
@@ -204,26 +294,31 @@ export function canonicalizeTools(tools = []) {
  * Extracts volatile metadata blocks (current time, `<environment_details>`, trace IDs, etc.)
  * from text and returns a clean immutable body plus the extracted items to defer to a trailing suffix.
  */
-export function extractAndDeferVolatileMetadata(text, options = {}) {
-  const { extraPatterns = [] } = options && typeof options === 'object' ? options : {};
+function applyVolatilePattern(text, re, extracted) {
+  re.lastIndex = 0;
+  const next = text.replace(re, (match) => {
+    const trimmed = match.trim();
+    if (trimmed.length > 0) extracted.push(trimmed);
+    return '';
+  });
+  re.lastIndex = 0;
+  return next;
+}
+
+export function extractAndDeferVolatileMetadata(text, options) {
+  const extraPatterns = options && typeof options === 'object' ? options.extraPatterns : null;
   const normalized = normalizeLineEndings(text);
   const extracted = [];
   let stable = normalized;
 
-  const applyPattern = (re) => {
-    re.lastIndex = 0;
-    stable = stable.replace(re, (match) => {
-      const trimmed = match.trim();
-      if (trimmed.length > 0) extracted.push(trimmed);
-      return '';
-    });
-    re.lastIndex = 0;
-  };
-
   const hasAngleBracket = stable.includes('<');
+  const hasHash = stable.includes('#');
+  const hasColon = stable.includes(':') || stable.includes('：');
   for (let i = 0; i < DEFAULT_VOLATILE_BLOCK_PATTERNS.length; i++) {
     if (i < 4 && !hasAngleBracket) continue;
-    applyPattern(DEFAULT_VOLATILE_BLOCK_PATTERNS[i]);
+    if (i === 4 && !hasHash) continue;
+    if (i === 5 && !hasColon) continue;
+    stable = applyVolatilePattern(stable, DEFAULT_VOLATILE_BLOCK_PATTERNS[i], extracted);
   }
 
   if (Array.isArray(extraPatterns) && extraPatterns.length > 0) {
@@ -233,7 +328,7 @@ export function extractAndDeferVolatileMetadata(text, options = {}) {
       const re = pattern.flags.includes('g')
         ? pattern
         : new RegExp(pattern.source, `${pattern.flags}g`);
-      applyPattern(re);
+      stable = applyVolatilePattern(stable, re, extracted);
     }
   }
 
@@ -277,19 +372,57 @@ export function canonicalizeSystemPrompt(systemPrompt, options = {}) {
  * supplies raw text instead of pre-tokenized token IDs.
  * Uses deterministic word/punctuation/CJK segmentation hashed to 32-bit unsigned token IDs.
  */
+function isJsWhitespace(c) {
+  if (c <= 0x20) return c === 0x20 || (c >= 0x09 && c <= 0x0d);
+  if (c < 0xa0) return false;
+  return (
+    c === 0xa0 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000 ||
+    c === 0xfeff
+  );
+}
+
+function classifyTokenChar(c) {
+  if ((c >= 0x3040 && c <= 0x30ff) || (c >= 0x3400 && c <= 0x9fff)) return 0; // CJK / Kana (single-char)
+  if (
+    (c >= 0x61 && c <= 0x7a) ||
+    (c >= 0x41 && c <= 0x5a) ||
+    (c >= 0x30 && c <= 0x39) ||
+    c === 0x5f
+  ) {
+    return 1; // [A-Za-z0-9_]
+  }
+  if (isJsWhitespace(c)) return 2; // \s
+  return 3; // punctuation / symbols / other
+}
+
 export function deterministicTokenize(text) {
   const normalized = normalizeLineEndings(text);
-  if (!normalized) return [];
-  const rawUnits = normalized.match(DETERMINISTIC_TOKEN_RE) ?? [];
-  const tokens = new Array(rawUnits.length);
-  for (let i = 0; i < rawUnits.length; i++) {
-    const str = rawUnits[i];
-    let h = 0x811c9dc5;
-    for (let j = 0; j < str.length; j++) {
-      h ^= str.charCodeAt(j);
-      h = Math.imul(h, 0x01000193) >>> 0;
+  const len = normalized.length;
+  if (len === 0) return [];
+  // Single-pass zero-substring FNV-1a scanner (byte-identical to regex segmentation).
+  const tokens = [];
+  let i = 0;
+  while (i < len) {
+    let c = normalized.charCodeAt(i);
+    const cls = classifyTokenChar(c);
+    let h = Math.imul(0x811c9dc5 ^ c, 0x01000193);
+    i += 1;
+    if (cls !== 0) {
+      while (i < len) {
+        c = normalized.charCodeAt(i);
+        if (classifyTokenChar(c) !== cls) break;
+        h = Math.imul(h ^ c, 0x01000193);
+        i += 1;
+      }
     }
-    tokens[i] = h;
+    tokens.push(h >>> 0);
   }
   return tokens;
 }
@@ -339,14 +472,14 @@ export function toRadixUnits(tokens, chunkSize = DEFAULT_CHUNK_SIZE) {
  * Preserves head lines, critical diagnostic/error lines, and tail lines within budget,
  * guaranteeing byte-identical output for identical inputs across re-evaluations.
  */
-export function compactToolOutputDeterministic(rawOutput, options = {}) {
-  const {
-    maxChars = 2048,
-    headLines = 12,
-    tailLines = 12,
-    maxDiagnosticLines = 24,
-    spoolPath = null,
-  } = options && typeof options === 'object' ? options : {};
+export function compactToolOutputDeterministic(rawOutput, options) {
+  const hasOpts = options && typeof options === 'object';
+  const maxChars = hasOpts && options.maxChars !== undefined ? options.maxChars : 2048;
+  const headLines = hasOpts && options.headLines !== undefined ? options.headLines : 12;
+  const tailLines = hasOpts && options.tailLines !== undefined ? options.tailLines : 12;
+  const maxDiagnosticLines =
+    hasOpts && options.maxDiagnosticLines !== undefined ? options.maxDiagnosticLines : 24;
+  const spoolPath = hasOpts && options.spoolPath !== undefined ? options.spoolPath : null;
   const normalized = normalizeLineEndings(rawOutput);
   const budget = Math.max(128, parsePositiveInt(maxChars, 2048));
   const safeHeadLines = parseNonNegativeInt(headLines, 12);
@@ -369,25 +502,30 @@ export function compactToolOutputDeterministic(rawOutput, options = {}) {
   const outParts = [];
   let prevIdx = -1;
 
-  const emitLine = (idx) => {
-    if (prevIdx !== -1 && idx > prevIdx + 1) {
-      outParts.push(`... [${idx - prevIdx - 1} lines omitted] ...`);
-    }
-    outParts.push(lines[idx]);
-    prevIdx = idx;
-  };
-
-  for (let i = 0; i < headCount; i++) emitLine(i);
+  for (let i = 0; i < headCount; i++) {
+    outParts.push(lines[i]);
+    prevIdx = i;
+  }
 
   let diagCount = 0;
   for (let i = headCount; i < tailStart; i++) {
     if (diagCount >= safeMaxDiag) break;
     if (DIAGNOSTIC_LINE_RE.test(lines[i])) {
-      emitLine(i);
+      if (prevIdx !== -1 && i > prevIdx + 1) {
+        outParts.push(`... [${i - prevIdx - 1} lines omitted] ...`);
+      }
+      outParts.push(lines[i]);
+      prevIdx = i;
       diagCount++;
     }
   }
-  for (let i = tailStart; i < lines.length; i++) emitLine(i);
+  for (let i = tailStart; i < lines.length; i++) {
+    if (prevIdx !== -1 && i > prevIdx + 1) {
+      outParts.push(`... [${i - prevIdx - 1} lines omitted] ...`);
+    }
+    outParts.push(lines[i]);
+    prevIdx = i;
+  }
 
   const footer = spoolPath
     ? `\n[compacted: ${lines.length} lines, sha256=${sha256Hex(normalized).slice(0, 12)}, spool=${spoolPath}]`
@@ -428,8 +566,8 @@ export class WriteOnceToolCompactor {
     this._bytesSaved = 0;
   }
 
-  compact(key, rawOutput, options = {}) {
-    const storeKey = String(key ?? '');
+  compact(key, rawOutput, options) {
+    const storeKey = typeof key === 'string' ? key : String(key ?? '');
     if (!storeKey) {
       throw new Error('WriteOnceToolCompactor.compact requires a non-empty key');
     }
@@ -445,7 +583,10 @@ export class WriteOnceToolCompactor {
       };
     }
 
-    const mergedOpts = { ...this._defaultOptions, ...options };
+    const mergedOpts =
+      options && typeof options === 'object'
+        ? { ...this._defaultOptions, ...options }
+        : this._defaultOptions;
     const result = compactToolOutputDeterministic(rawOutput, mergedOpts);
     const frozenBuffer = Buffer.from(result.text, 'utf8');
     const record = Object.freeze({
@@ -491,7 +632,9 @@ export class WriteOnceToolCompactor {
   verifyByteIdentical(key, candidateText) {
     const existing = this.get(key);
     if (!existing) return false;
-    const candidateBuf = Buffer.from(String(candidateText ?? ''), 'utf8');
+    const candidateStr = typeof candidateText === 'string' ? candidateText : String(candidateText ?? '');
+    if (existing.text === candidateStr) return true;
+    const candidateBuf = Buffer.from(candidateStr, 'utf8');
     return Buffer.compare(existing.buffer, candidateBuf) === 0;
   }
 
@@ -531,8 +674,9 @@ export class SessionPrefixGuard {
     this._blockedReasoningEffortChanges = 0;
   }
 
-  enforce(sessionId, payload = {}) {
-    const sid = String(sessionId ?? 'default').trim() || 'default';
+  enforce(sessionId, payload) {
+    const rawSid = typeof sessionId === 'string' ? sessionId : String(sessionId ?? 'default');
+    const sid = rawSid.trim() || 'default';
     let session = this._sessions.get(sid);
     if (session) {
       this._sessions.delete(sid);
@@ -548,12 +692,14 @@ export class SessionPrefixGuard {
         lockedReasoningEffort: null,
         turns: 0,
         violations: [],
+        violationHead: 0,
+        violationCount: 0,
       };
       this._sessions.set(sid, session);
     }
 
     const violations = [];
-    const out = { ...payload };
+    const out = payload && typeof payload === 'object' ? { ...payload } : {};
 
     // 1. Enforce preserve_thinking = true unconditionally
     const topPreserve = out.preserve_thinking;
@@ -578,13 +724,12 @@ export class SessionPrefixGuard {
     }
 
     // 2. Lock reasoning_effort on first turn and block mid-session changes
-    const hasRequestedEffort =
-      out.reasoning_effort !== undefined &&
-      out.reasoning_effort !== null &&
-      String(out.reasoning_effort).trim() !== '';
-    const requestedEffort = hasRequestedEffort
-      ? String(out.reasoning_effort).trim().toLowerCase()
-      : null;
+    const rawEffort = out.reasoning_effort;
+    let requestedEffort = null;
+    if (rawEffort !== undefined && rawEffort !== null) {
+      const trimmed = (typeof rawEffort === 'string' ? rawEffort : String(rawEffort)).trim();
+      if (trimmed.length > 0) requestedEffort = trimmed.toLowerCase();
+    }
 
     let reasoningEffortBlocked = false;
     if (session.lockedReasoningEffort === null) {
@@ -600,10 +745,15 @@ export class SessionPrefixGuard {
         requested: requestedEffort,
       };
       violations.push(violation);
-      if (session.violations.length >= this._maxViolationsPerSession) {
-        session.violations.shift();
+      const cap = this._maxViolationsPerSession;
+      if (session.violationCount < cap) {
+        session.violations.push(violation);
+        session.violationCount += 1;
+      } else {
+        session.violations[session.violationHead] = violation;
+        session.violationHead += 1;
+        if (session.violationHead === cap) session.violationHead = 0;
       }
-      session.violations.push(violation);
       out.reasoning_effort = session.lockedReasoningEffort;
 
       if (this._throwOnViolation) {
@@ -629,13 +779,25 @@ export class SessionPrefixGuard {
   }
 
   getSessionState(sessionId) {
-    const session = this._sessions.get(String(sessionId ?? 'default').trim() || 'default');
+    const rawSid = typeof sessionId === 'string' ? sessionId : String(sessionId ?? 'default');
+    const session = this._sessions.get(rawSid.trim() || 'default');
     if (!session) return null;
+    const count = session.violationCount;
+    const orderedViolations = new Array(count);
+    const head = session.violationHead;
+    const ring = session.violations;
+    if (head === 0) {
+      for (let i = 0; i < count; i++) orderedViolations[i] = ring[i];
+    } else {
+      const firstChunk = count - head;
+      for (let i = 0; i < firstChunk; i++) orderedViolations[i] = ring[head + i];
+      for (let i = 0; i < head; i++) orderedViolations[firstChunk + i] = ring[i];
+    }
     return {
       sessionId: session.sessionId,
       lockedReasoningEffort: session.lockedReasoningEffort,
       turns: session.turns,
-      violations: [...session.violations],
+      violations: orderedViolations,
     };
   }
 

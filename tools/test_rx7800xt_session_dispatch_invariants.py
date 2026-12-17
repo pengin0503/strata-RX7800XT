@@ -19,37 +19,30 @@ Checks:
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_env_hygiene,
+    extract_function_body as _extract_body,
+    read_repo_text,
+)
+
 SESSION_HPP = ROOT / "engine" / "include" / "strata" / "core" / "session.hpp"
 SESSION_CPP = ROOT / "engine" / "src" / "core" / "session.cpp"
 
 
 def extract_function_body(src: str, signature_prefix: str) -> str:
-    idx = src.find(signature_prefix)
-    if idx < 0:
-        raise AssertionError(f"Function signature not found: {signature_prefix}")
-    brace_start = src.find("{", idx)
-    if brace_start < 0:
-        raise AssertionError(f"Opening brace not found for: {signature_prefix}")
-    depth = 0
-    for i in range(brace_start, len(src)):
-        ch = src[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[brace_start + 1 : i]
-    raise AssertionError(f"Unclosed brace for: {signature_prefix}")
+    return _extract_body(src, signature_prefix, literal=True)
 
 
 class TestRx7800XtSessionDispatchInvariants(unittest.TestCase):
     def setUp(self) -> None:
-        self.hpp = SESSION_HPP.read_text(encoding="utf-8")
-        self.cpp = SESSION_CPP.read_text(encoding="utf-8")
+        self.hpp = read_repo_text(SESSION_HPP)
+        self.cpp = read_repo_text(SESSION_CPP)
 
     def test_session_dispatch_cache_defined_and_populated(self) -> None:
         self.assertIn("struct SessionDispatchCache", self.hpp)
@@ -170,15 +163,7 @@ class TestRx7800XtSessionDispatchInvariants(unittest.TestCase):
                         gdn_index += 1
 
     def test_session_loop_timing_accumulation_and_dynamic_env_hygiene(self) -> None:
-        for path, text in ((SESSION_HPP, self.hpp), (SESSION_CPP, self.cpp)):
-            self.assertIsNone(
-                re.search(r"\bstatic\s+(?:const\s+)?[^;]*\b(?:std::)?getenv\s*\(", text),
-                f"{path.name} must never cache getenv in a static local/global",
-            )
-            self.assertIsNone(
-                re.search(r"\b(?:std::)?atoi\s*\(\s*(?:std::)?getenv\s*\(", text),
-                f"{path.name} must never use raw atoi(getenv(...))",
-            )
+        assert_env_hygiene(self, {SESSION_HPP: self.hpp, SESSION_CPP: self.cpp})
 
         loop_body = extract_function_body(self.cpp, "bool session_loop(")
         env_pos = loop_body.find('session_env_flag_enabled("STRATA_SESSION_SKIP_TIMING")')

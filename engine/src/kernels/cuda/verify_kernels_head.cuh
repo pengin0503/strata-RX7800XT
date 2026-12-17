@@ -43,7 +43,7 @@ __global__ void __launch_bounds__(1024) row_top_prob_kernel(const float* __restr
         if (threadIdx.x == 0) probs[t] = 0.0f;
         return;
     }
-    const float* l = logits + (size_t) t * n_vocab;
+    const float* l = logits + (size_t) t * (size_t) n_vocab;
     const float m = l[id];
     float s = row_top_prob_accum(l, n_vocab, (int) threadIdx.x, m);
     s = vk_warp_sum_f32(s);
@@ -84,7 +84,7 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) mtp_select_kernel(const float* _
                                   int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p) {
     const int row = *row_dev;
     if (row < 0) return;
-    const float* s = R_src + (size_t) row * stride;
+    const float* s = R_src + (size_t) row * (size_t) stride;
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t step = (int64_t) gridDim.x * blockDim.x;
     if (((reinterpret_cast<uintptr_t>(R_dst) | reinterpret_cast<uintptr_t>(s)) & 15u) == 0u && stride >= 4) {
@@ -140,6 +140,7 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) copy_row_to_first_kernel(const i
 
 void copy_mtp_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n,
                            uint8_t* q, int64_t q_bytes, void* stream) {
+    if (!row_dev || (a_n <= 0 && b_n <= 0 && q_bytes < 4)) return;
     copy_row_to_first_kernel<<<16, 256, 0, (cudaStream_t) stream>>>(
         row_dev, a, a_n, b, b_n, reinterpret_cast<uint32_t*>(q), q_bytes / 4);
     check("copy_mtp_row_to_first");
@@ -147,6 +148,7 @@ void copy_mtp_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float*
 
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p) {
+    if (!R_src || !ids || !row_dev || !R_dst || !tok_dst || R_stride < 0) return;
     mtp_select_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
                                                             probs, out_p);
     check("mtp_select");
@@ -154,30 +156,35 @@ void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const 
 
 void mtp_publish_single(const int32_t* ids, int32_t* tok_dst, int32_t* out, int j, void* stream,
                         const float* probs, float* out_p) {
+    if (!ids || !tok_dst) return;
     mtp_publish_single_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ids, tok_dst, out, j, probs, out_p);
     check("mtp_publish_single");
 }
 
 void force_token(int32_t* tok, const int32_t* force, int j, void* stream) {
+    if (!tok || !force || j < 0) return;
     force_token_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(tok, force, j);
     check("force_token");
 }
 
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !ids || !table) return;
     const unsigned blocks = (unsigned) ((n + 63) / 64);
     map_ids_kernel<<<blocks, 64, 0, (cudaStream_t) stream>>>(ids, table, n);
     check("map_ids");
 }
 
 void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
-    if (n_rows <= 0 || n_vocab <= 0) return;
+    if (n_rows <= 0 || n_vocab <= 0 || !logits || !ids || !probs) return;
     row_top_prob_kernel<<<(unsigned) n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
     check("row_top_prob");
 }
 
 
 #if !defined(STRATA_HIP_GFX906)   // wave32 kernels (CUDA and RDNA HIP; wave64 gfx906 keeps the one-block kernels)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "verify_kernels_head.cuh requires Wave32 on non-gfx906 AMD GPUs (gfx1101)");
+#endif
 namespace {
 
 #if defined(__HIPCC__)
@@ -245,7 +252,7 @@ __device__ __forceinline__ void argmax_body(const float* __restrict__ logits, in
     unsigned* counter = &rows[row].counter;
     float* pv = rows[row].v;
     int* pi = rows[row].i;
-    const float* l = logits + (size_t) row * n;
+    const float* l = logits + (size_t) row * (size_t) n;
     int lo, hi;
     if constexpr (Guard) {
         const guarded_head::Plan layout{per_block, nb / guarded_head::stripes};
@@ -402,7 +409,7 @@ __device__ __forceinline__ void split_prob_body(const float* __restrict__ logits
         return;
     }
     float* parts = rows[row].parts;
-    const float* l = logits + (size_t) row * n_vocab;
+    const float* l = logits + (size_t) row * (size_t) n_vocab;
     const float m = l[id];
     const int vt = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     float s = row_top_prob_accum(l, n_vocab, vt, m);
@@ -638,11 +645,11 @@ draft_head2_pass2_kernel(const DraftHead2Row* __restrict__ rows, int n_blocks, i
 
 }  // namespace
 
-uint64_t argmax_rows_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(ArgRow); }
+uint64_t argmax_rows_scratch_bytes(int n_rows) { return n_rows > 0 ? (uint64_t) n_rows * sizeof(ArgRow) : 0ull; }
 
 void argmax_rows_val_idx(const float* logits, int n_rows, int n, int idx_offset, void* scratch, float* out_val,
                          int32_t* out_idx, void* stream) {
-    if (n_rows <= 0 || n <= 0) return;
+    if (n_rows <= 0 || n <= 0 || !logits || !scratch || !out_idx) return;
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     const int per_block = (n + nb - 1) / nb;
     argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
@@ -657,7 +664,7 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
 #if defined(STRATA_USE_HIP)
 void draft_mapped_argmax(const float* logits, int n_rows, int n, const int32_t* dvocab,
                           void* scratch, int32_t* out, void* stream) {
-    if (n_rows <= 0 || n <= 0) return;
+    if (n_rows <= 0 || n <= 0 || !logits || !dvocab || !scratch || !out) return;
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     draft_mapped_argmax_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
         logits, n, (n + nb - 1) / nb, (ArgRow*) scratch, dvocab, out);
@@ -692,18 +699,18 @@ bool try_guarded_argmax_rows(const float* logits, int n_rows, int n, void* scrat
 
 void argmax_merge_halves(const float* v0, const int32_t* i0, const float* v1, const int32_t* i1, int n_rows,
                          int32_t* out, void* stream) {
-    if (n_rows <= 0) return;
+    if (n_rows <= 0 || !v0 || !i0 || !v1 || !i1 || !out) return;
     const int blocks = (n_rows + 255) / 256;
     argmax_merge_halves_kernel<<<dim3((unsigned) blocks), 256, 0, (cudaStream_t) stream>>>(
         v0, i0, v1, i1, n_rows, out);
     check("argmax_merge_halves");
 }
 
-uint64_t row_top_prob_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(TopRow); }
+uint64_t row_top_prob_scratch_bytes(int n_rows) { return n_rows > 0 ? (uint64_t) n_rows * sizeof(TopRow) : 0ull; }
 
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* scratch,
                         void* stream) {
-    if (n_rows <= 0 || n_vocab <= 0) return;
+    if (n_rows <= 0 || n_vocab <= 0 || !logits || !ids || !probs || !scratch) return;
     row_top_prob_split_kernel<false><<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0, (cudaStream_t) stream>>>(
         logits, n_vocab, ids, probs, (TopRow*) scratch, nullptr);
     check("row_top_prob_split");
@@ -712,12 +719,14 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 #if defined(STRATA_USE_HIP)
 void mtp_pair_inputs(const int32_t* ids, const int32_t* base, int rows, int heads,
                      int32_t* tokens, int32_t* step, int32_t* pos, void* stream) {
+    if (rows <= 0 || heads <= 0 || !ids || !base || !tokens || !step || !pos) return;
     mtp_pair_inputs_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(MtpPairLayout{rows, heads}, ids, base, tokens, step, pos);
     check("mtp_pair_inputs");
 }
 
 void mtp_serial_inputs(const int32_t* ids, const int32_t* base_steps, int rows, int max_t, int heads,
                        int32_t* tokens, int32_t* step, int32_t* pos, void* stream) {
+    if (rows <= 0 || heads <= 0 || !ids || !base_steps || !tokens || !step || !pos) return;
     mtp_serial_inputs_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
         MtpSerialLayout{rows, max_t, heads}, ids, base_steps, tokens, step, pos);
     check("mtp_serial_inputs");
@@ -725,17 +734,18 @@ void mtp_serial_inputs(const int32_t* ids, const int32_t* base_steps, int rows, 
 
 void draft_top_prob_publish(const float* logits, int n_vocab, const int32_t* id, const int32_t* dvocab,
                             void* scratch, int32_t* tok, int32_t* out, float* out_p, void* stream) {
+    if (n_vocab <= 0 || !logits || !id || !dvocab || !scratch || !tok || !out || !out_p) return;
     draft_publish_kernel<<<kTopBlocks, 1024 / kTopBlocks, 0, (cudaStream_t) stream>>>(
         logits, n_vocab, id, out_p, (TopRow*) scratch, dvocab, tok, out);
     check("draft_top_prob_publish");
 }
 #endif
 
-uint64_t draft_head2_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(DraftHead2Row); }
+uint64_t draft_head2_scratch_bytes(int n_rows) { return n_rows > 0 ? (uint64_t) n_rows * sizeof(DraftHead2Row) : 0ull; }
 
 void draft_head2_argmax_prob(const float* logits, int n_rows, int n_vocab, const int32_t* dvocab, void* scratch,
                              int32_t* out_ids, float* out_probs, void* stream) {
-    if (n_rows <= 0 || n_vocab <= 0) return;
+    if (n_rows <= 0 || n_vocab <= 0 || !logits || !scratch || !out_ids) return;
     const int nb = std::min(kDraftHead2MaxBlocks, std::max(1, (n_vocab + 1023) / 1024));
     const int per_block = (n_vocab + nb - 1) / nb;
     cudaStream_t st = (cudaStream_t) stream;
@@ -797,7 +807,7 @@ namespace {
 // test is on the bits (exponent all ones), so --use_fast_math cannot fold it away.
 __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) logits_nonfinite_kernel(const float* __restrict__ logits, int n, int per_block, uint32_t* flags) {
     const int row = (int) blockIdx.y, b = (int) blockIdx.x;
-    const float* l = logits + (size_t) row * n;
+    const float* l = logits + (size_t) row * (size_t) n;
     const int lo = b * per_block, hi = min(n, lo + per_block);
     int bad = 0;
     if (((reinterpret_cast<uintptr_t>(l) & 15u) == 0u) && ((hi - lo) >= 4)) {
@@ -823,7 +833,7 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) logits_nonfinite_kernel(const fl
 }  // namespace
 
 void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream) {
-    if (n_rows <= 0 || n <= 0) return;
+    if (n_rows <= 0 || n <= 0 || !logits || !flags) return;
     const int per_block = (n + kNonfiniteBlocks - 1) / kNonfiniteBlocks;
     logits_nonfinite_kernel<<<dim3((unsigned) kNonfiniteBlocks, (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(
         logits, n, per_block, flags);
@@ -838,7 +848,7 @@ __global__ void __launch_bounds__(256) or_u32_rows_kernel(uint32_t* __restrict__
 }  // namespace
 
 void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !dst || !src) return;
     const int blocks = (n + 255) / 256;
     or_u32_rows_kernel<<<dim3((unsigned) blocks), 256, 0, (cudaStream_t) stream>>>(dst, src, n);
     check("or_u32_rows");
@@ -848,13 +858,17 @@ void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream) {
 inline bool is_rdna3_or_gfx12_head_device() {
     static std::atomic<int> arch[64]{};   // 0 unknown, 1 gfx11/gfx12 (RDNA3/RDNA4 Wave32), 2 other
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
     int st = arch[dev].load(std::memory_order_acquire);
     if (st == 0) {
         cudaDeviceProp p{};
         const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
                         (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
                          strata::kernels::gfx_arch_is_discrete_rdna3(p.gcnArchName));
+        if (!ok) (void) cudaGetLastError();
         st = ok ? 1 : 2;
         arch[dev].store(st, std::memory_order_release);
     }
@@ -883,22 +897,31 @@ bool argmax_rows_wanted() {
     const int env = env_tristate("STRATA_ARGMAX_ROWS");
     if (env >= 0) return env != 0 && multi_block_head_ops();
 #if defined(__HIPCC__)
-    return is_rdna3_or_gfx12_head_device() && multi_block_head_ops();
+    // Avoid querying is_rdna3_or_gfx12_head_device() twice when env overrides are unset.
+    if (env_tristate("STRATA_MULTI_BLOCK_ARGMAX") == 0) return false;
+    return is_rdna3_or_gfx12_head_device();
 #else
     // sm_80 to sm_89, and sm_7x with STRATA_ARGMAX_ROWS_SM70=1: sample_tokens' greedy pick there is the one-block kernel (sm_90+ has the cluster kernel)
     static std::atomic<int> cc_major[64]{};   // 0 unknown, >0 cached compute capability major, -1 error
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
     int major = cc_major[dev].load(std::memory_order_acquire);
     if (major == 0) {
         int m = 0;
-        major = (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && m > 0) ? m : -1;
+        if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && m > 0) {
+            major = m;
+        } else {
+            (void) cudaGetLastError();
+            major = -1;
+        }
         cc_major[dev].store(major, std::memory_order_release);
     }
     bool want = (major == 8);
     if (major == 7) {   // STRATA_ARGMAX_ROWS_SM70=1: opt-in on Volta (measured on sm_70 only)
-        const char* e = std::getenv("STRATA_ARGMAX_ROWS_SM70");
-        want = e != nullptr && std::atoi(e) != 0;
+        want = vk_parse_env_int("STRATA_ARGMAX_ROWS_SM70", 0) != 0;
     }
     return want && multi_block_head_ops();
 #endif
@@ -979,7 +1002,7 @@ lm_head_lora_proj_b_kernel(float* __restrict__ logits, const void* __restrict__ 
 void lm_head_lora_apply_gpu(const float* d_mixed, float* d_logits, const void* d_a, const void* d_b,
                             float* d_z, int T, int rank, int n_embd, int n_vocab, float eff_scale,
                             bool is_f16, void* stream) {
-    if (T <= 0 || rank <= 0 || n_embd <= 0 || n_vocab <= 0) return;
+    if (T <= 0 || rank <= 0 || n_embd <= 0 || n_vocab <= 0 || !d_mixed || !d_logits || !d_a || !d_b || !d_z) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const dim3 grid_a((unsigned) rank, (unsigned) T);
     const dim3 grid_b((unsigned) ((n_vocab + 255) / 256), (unsigned) T);

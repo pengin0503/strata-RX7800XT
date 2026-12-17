@@ -24,14 +24,11 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import math
 import os
-
-try:
-    from strata_control.atomic import replace as _atomic_replace
-except ImportError:
-    _atomic_replace = os.replace
 import queue
+import re
 import select
 import shutil
 import signal
@@ -44,6 +41,11 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from strata_control.atomic import replace as _atomic_replace
+except ImportError:
+    _atomic_replace = os.replace
 
 try:
     from strata_control.childenv import quiet_crash_env
@@ -99,6 +101,14 @@ CPU_FALLBACK_TRIGGERS: Tuple[str, ...] = (
     "not available",
 )
 
+# Hoisted hot-path constants and regexes.
+_CONFIG_VISION_MODES: frozenset[str] = frozenset(("gpu", "dynamic", "cpu"))
+_UNSET_VISION_ENV: Tuple[str, ...] = ("STRATA_DRIVE_TEMP",)
+_BAD_WIRE_CHARS_RE = re.compile(r"[ \r\n\0]")
+_PROC_SUPPRESS_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
+_EMPTY_PROTECT: frozenset[str] = frozenset()
+_COPY_CHUNK_BYTES: int = 1024 * 1024
+
 
 class EngineDiedError(RuntimeError):
     """Raised when the text engine process terminates or times out during ENC."""
@@ -144,28 +154,30 @@ class VisionDynamicLaunchPlan:
     unset_env: Tuple[str, ...]
 
 
+def _unlink_quiet(*paths: Path) -> None:
+    for p in paths:
+        with contextlib.suppress(OSError):
+            p.unlink(missing_ok=True)
+
+
+def _check_cancel(cancel: Optional[threading.Event]) -> None:
+    if cancel is not None and cancel.is_set():
+        raise ClientGoneError("client cancelled vision encode")
+
+
 def is_vision_dynamic_enabled(
     cfg: Optional[Mapping[str, Any]] = None,
     *,
     cli_vision: Optional[str] = None,
     opt_in: bool = DEFAULT_VISION_DYNAMIC_ENABLED,
 ) -> bool:
-    """Return True only when ``--vision dynamic`` is explicitly opted in.
-
-    Default is strictly OFF:
-    - ``cli_vision`` explicitly set to ``"dynamic"`` enables it.
-    - ``opt_in=True`` with ``cfg["vision"]["mode"] == "dynamic"`` (or top-level
-      ``cfg["mode"] == "dynamic"``) enables it.
-    - Any other combination (including ``cli_vision="yes"``, ``"gpu"``, ``"cpu"``,
-      ``"none"``, or ``opt_in=False`` with no explicit CLI flag) returns False.
-    """
+    """Return True only when ``--vision dynamic`` is explicitly opted in."""
     if cli_vision is not None:
         return cli_vision.strip().lower() == "dynamic"
-    if not opt_in:
+    if not opt_in or not isinstance(cfg, Mapping):
         return False
-    if not isinstance(cfg, Mapping):
-        return False
-    vision = cfg.get("vision") if isinstance(cfg.get("vision"), Mapping) else cfg
+    raw_vision = cfg.get("vision")
+    vision = raw_vision if isinstance(raw_vision, Mapping) else cfg
     return str(vision.get("mode", "")).strip().lower() == "dynamic"
 
 
@@ -177,11 +189,7 @@ def vision_label(cfg: Mapping[str, Any]) -> str:
 
 
 def vram_elastic_on(cfg: Mapping[str, Any]) -> bool:
-    """Return whether external VMM-based elastic VRAM is needed.
-
-    Dynamic Vision Loan borrows ExpertCache tail slots inside the engine without
-    VMM, so ``vision.mode == "dynamic"`` does NOT turn on ``vram_elastic``.
-    """
+    """Return whether external VMM-based elastic VRAM is needed."""
     v = cfg.get("vram_elastic")
     if isinstance(v, bool):
         return v
@@ -195,11 +203,7 @@ def vram_elastic_on(cfg: Mapping[str, Any]) -> bool:
 
 
 def vision_elastic_on(cfg: Mapping[str, Any]) -> bool:
-    """Return whether sidecar elastic vision start/stop is active.
-
-    Always False for ``vision.mode == "dynamic"`` (0 idle VRAM is handled
-    in-engine by Dynamic Vision Loan).
-    """
+    """Return whether sidecar elastic vision start/stop is active."""
     vision = cfg.get("vision")
     if not isinstance(vision, Mapping) or vision.get("mode") == "dynamic":
         return False
@@ -218,9 +222,6 @@ def resolve_vision_budget(
     if mode not in VISION_MODE_DEFAULTS:
         raise ValueError(f"Unsupported vision mode: {vision_mode!r}")
 
-    tier_key = "cpu" if mode == "cpu" else "gpu"
-    detail_arg = (asked_detail or "").strip().lower()
-
     if asked_tokens is not None:
         if asked_tokens <= 0:
             raise ValueError("asked_tokens must be positive when provided.")
@@ -233,9 +234,11 @@ def resolve_vision_budget(
             "cpu_min_tokens": cpu_min,
         }
 
+    detail_arg = (asked_detail or "").strip().lower()
     detail = detail_arg if detail_arg in VISION_DETAIL_TIERS else ("high" if ctx >= VISION_HIGH_MIN_CTX else "low")
-    max_tok, min_tok = VISION_DETAIL_TIERS[detail][tier_key]
-    cpu_max, cpu_min = VISION_DETAIL_TIERS[detail]["cpu"]
+    tier = VISION_DETAIL_TIERS[detail]
+    max_tok, min_tok = tier["cpu" if mode == "cpu" else "gpu"]
+    cpu_max, cpu_min = tier["cpu"]
     return {
         "detail": detail,
         "max_tokens": max_tok,
@@ -255,45 +258,39 @@ def build_vision_config(
 ) -> Dict[str, Any]:
     """Construct a vision config dict matching XeStrata ``build_vision_config``."""
     mode = (vision_mode or "none").strip().lower()
-    if mode not in ("gpu", "dynamic", "cpu"):
+    if mode not in _CONFIG_VISION_MODES:
         raise ValueError(f"build_vision_config requires 'gpu', 'dynamic', or 'cpu', got {vision_mode!r}")
 
-    eng = Path(engine_dir)
-    exe_path = str(eng / VISION_EXE_NAME)
+    exe_path = str(Path(engine_dir) / VISION_EXE_NAME)
+    out: Dict[str, Any] = {
+        "mmproj": str(mmproj),
+        "model": str(model_path),
+        "exe": exe_path,
+    }
     if mode == "cpu":
-        out: Dict[str, Any] = {
-            "mmproj": str(mmproj),
-            "model": str(model_path),
+        out["gpu"] = False
+        out["max_tokens"] = int(budget["cpu_max_tokens"])
+        if budget.get("cpu_min_tokens") is not None:
+            out["min_tokens"] = int(budget["cpu_min_tokens"])
+    else:
+        fallback: Dict[str, Any] = {
             "exe": exe_path,
             "gpu": False,
             "max_tokens": int(budget["cpu_max_tokens"]),
         }
         if budget.get("cpu_min_tokens") is not None:
-            out["min_tokens"] = int(budget["cpu_min_tokens"])
-        if budget.get("detail") is not None:
-            out["detail"] = budget["detail"]
-        return out
-
-    out = {
-        "mmproj": str(mmproj),
-        "model": str(model_path),
-        "exe": exe_path,
-        "gpu": True,
-        "gpu_pci": str((gpu or {}).get("pci", "")),
-        "max_tokens": int(budget["max_tokens"]),
-        "reserve_mib": VISION_MODE_DEFAULTS[mode]["reserve_mib"],
-        "fallback": {
-            "exe": exe_path,
-            "gpu": False,
-            "max_tokens": int(budget["cpu_max_tokens"]),
-        },
-    }
-    if budget.get("cpu_min_tokens") is not None:
-        out["fallback"]["min_tokens"] = int(budget["cpu_min_tokens"])
-    if mode == "dynamic":
-        out["mode"] = "dynamic"
-    if budget.get("min_tokens") is not None:
-        out["min_tokens"] = int(budget["min_tokens"])
+            fallback["min_tokens"] = int(budget["cpu_min_tokens"])
+        out.update(
+            gpu=True,
+            gpu_pci=str((gpu or {}).get("pci", "")),
+            max_tokens=int(budget["max_tokens"]),
+            reserve_mib=VISION_MODE_DEFAULTS[mode]["reserve_mib"],
+            fallback=fallback,
+        )
+        if mode == "dynamic":
+            out["mode"] = "dynamic"
+        if budget.get("min_tokens") is not None:
+            out["min_tokens"] = int(budget["min_tokens"])
     if budget.get("detail") is not None:
         out["detail"] = budget["detail"]
     return out
@@ -305,23 +302,13 @@ def build_rx7800xt_vision_env(
     base_env: Optional[Mapping[str, str]] = None,
     dynamic_enabled: bool = DEFAULT_VISION_DYNAMIC_ENABLED,
 ) -> Tuple[Dict[str, str], Tuple[str, ...]]:
-    """Build sanitized RX 7800 XT environment enforcing 0-SSD and precision invariants.
-
-    Always enforces:
-    - ``STRATA_HC_Q8=0``
-    - ``STRATA_KV_FP8=0``
-    - ``STRATA_DRIVE_TEMP`` unset (stripped from ``base_env`` and listed in ``unset_env``)
-    - ``STRATA_HIP_SAFE_CAP_MIB`` set to the OS profile's safe cap
-    - ``STRATA_VISION_VRAM_MARGIN_MIB=512``
-    - ``STRATA_VISION_DYNAMIC="1"`` only when ``dynamic_enabled=True``, else ``"0"``
-    """
+    """Build sanitized RX 7800 XT environment enforcing 0-SSD and precision invariants."""
     safe_cap_mib = get_safe_cap_mib(os_profile)
-    env: Dict[str, str] = {}
-    if base_env:
-        for k, v in base_env.items():
-            if k != "STRATA_DRIVE_TEMP":
-                env[str(k)] = str(v)
-
+    env: Dict[str, str] = (
+        {str(k): str(v) for k, v in base_env.items() if k != "STRATA_DRIVE_TEMP"}
+        if base_env
+        else {}
+    )
     env["STRATA_HC_Q8"] = "0"
     env["STRATA_KV_FP8"] = "0"
     env["STRATA_HIP_SAFE_CAP_MIB"] = str(safe_cap_mib)
@@ -330,14 +317,17 @@ def build_rx7800xt_vision_env(
 
     if os.name != "nt":
         rocm_path = env.get("ROCM_PATH") or os.environ.get("ROCM_PATH")
-        rocm_lib = os.path.join(rocm_path, "lib") if rocm_path else ("/opt/rocm/lib" if os.path.isdir("/opt/rocm/lib") else "")
+        rocm_lib = (
+            os.path.join(rocm_path, "lib")
+            if rocm_path
+            else ("/opt/rocm/lib" if os.path.isdir("/opt/rocm/lib") else "")
+        )
         if rocm_lib:
-            existing_ld = env.get("LD_LIBRARY_PATH", "")
-            ld_parts = [p for p in existing_ld.split(":") if p]
+            ld_parts = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
             if rocm_lib not in ld_parts:
-                env["LD_LIBRARY_PATH"] = ":".join([rocm_lib, *ld_parts])
+                env["LD_LIBRARY_PATH"] = ":".join((rocm_lib, *ld_parts))
 
-    return env, ("STRATA_DRIVE_TEMP",)
+    return env, _UNSET_VISION_ENV
 
 
 def resolve_dynamic_cli_flags(
@@ -348,64 +338,57 @@ def resolve_dynamic_cli_flags(
     os_profile: str = "ubuntu_2404_display",
     base_env: Optional[Mapping[str, str]] = None,
 ) -> VisionDynamicLaunchPlan:
-    """Resolve engine CLI flags and RX 7800 XT environment for ``--vision dynamic``.
-
-    Strictly opt-in: when dynamic vision is not explicitly enabled, no
-    ``--vision-mmproj`` / dynamic loan flags are appended and
-    ``STRATA_VISION_DYNAMIC=0`` is enforced.
-    """
+    """Resolve engine CLI flags and RX 7800 XT environment for ``--vision dynamic``."""
     canonical_profile = normalize_os_profile(os_profile)
     safe_cap_mib = OS_VRAM_CAPS_MIB[canonical_profile]
     usable_ceiling_mib = safe_cap_mib - VISION_VRAM_SAFETY_MARGIN_MIB
-    args = list(cfg.get("args") or [])
-    vision = cfg.get("vision") if isinstance(cfg.get("vision"), Mapping) else None
+    args = list(cfg.get("args") or ())
+    present = frozenset(args)
+    raw_vision = cfg.get("vision")
+    vision = raw_vision if isinstance(raw_vision, Mapping) else None
 
     dynamic_on = is_vision_dynamic_enabled(cfg, cli_vision=cli_vision, opt_in=opt_in)
 
     if dynamic_on:
         mode = "dynamic"
         reserve_mib = VISION_MODE_DEFAULTS["dynamic"]["reserve_mib"]  # 0 MiB idle
-        if "--vision" not in args:
+        if "--vision" not in present:
             args.append("--vision")
-        if vision is not None and vision.get("mmproj") and "--vision-mmproj" not in args:
-            mm = str(vision["mmproj"])
-            if not os.path.isabs(mm):
-                mm = os.path.abspath(os.path.join(str(cfg.get("cwd") or "."), mm))
-            args += ["--vision-mmproj", mm]
         if vision is not None:
+            if vision.get("mmproj") and "--vision-mmproj" not in present:
+                mm = str(vision["mmproj"])
+                if not os.path.isabs(mm):
+                    mm = os.path.abspath(os.path.join(str(cfg.get("cwd") or "."), mm))
+                args.extend(("--vision-mmproj", mm))
             mt = vision.get("max_tokens")
-            if isinstance(mt, int) and mt > 0 and "--vision-max-tokens" not in args:
-                args += ["--vision-max-tokens", str(mt)]
+            if isinstance(mt, int) and mt > 0 and "--vision-max-tokens" not in present:
+                args.extend(("--vision-max-tokens", str(mt)))
             mn = vision.get("min_tokens")
-            if isinstance(mn, int) and mn > 0 and "--vision-min-tokens" not in args:
-                args += ["--vision-min-tokens", str(mn)]
+            if isinstance(mn, int) and mn > 0 and "--vision-min-tokens" not in present:
+                args.extend(("--vision-min-tokens", str(mn)))
+    elif vision is None:
+        mode, reserve_mib = "none", 0
+    elif vision.get("gpu") is True and vision.get("mode") != "dynamic":
+        mode = "gpu"
+        reserve_mib = VISION_MODE_DEFAULTS["gpu"]["reserve_mib"]
+        if "--vision" not in present:
+            args.append("--vision")
+        if "--vram-reserve-mib" not in present:
+            args.extend(("--vram-reserve-mib", str(reserve_mib)))
+    elif vision.get("gpu") is False:
+        mode = "cpu"
+        reserve_mib = VISION_MODE_DEFAULTS["cpu"]["reserve_mib"]
+        if "--vision" not in present:
+            args.append("--vision")
     else:
-        if vision is None:
-            mode = "none"
-            reserve_mib = 0
-        elif vision.get("gpu") is True and vision.get("mode") != "dynamic":
-            mode = "gpu"
-            reserve_mib = VISION_MODE_DEFAULTS["gpu"]["reserve_mib"]
-            if "--vision" not in args:
-                args.append("--vision")
-            if "--vram-reserve-mib" not in args:
-                args += ["--vram-reserve-mib", str(reserve_mib)]
-        elif vision.get("gpu") is False:
-            mode = "cpu"
-            reserve_mib = VISION_MODE_DEFAULTS["cpu"]["reserve_mib"]
-            if "--vision" not in args:
-                args.append("--vision")
-        else:
-            # vision.mode == "dynamic" in cfg, but opt-in is OFF -> stay disabled.
-            mode = "off"
-            reserve_mib = 0
+        # vision.mode == "dynamic" in cfg, but opt-in is OFF -> stay disabled.
+        mode, reserve_mib = "off", 0
 
     env, unset_env = build_rx7800xt_vision_env(
         canonical_profile,
         base_env=base_env,
         dynamic_enabled=dynamic_on,
     )
-
     return VisionDynamicLaunchPlan(
         enabled=dynamic_on,
         mode=mode,
@@ -423,8 +406,6 @@ def estimate_vision_loan_mib(max_tokens: int, batch_size: int = 1) -> float:
     """Estimate transient GPU VRAM required by the in-engine vision encoder."""
     toks = max(256, int(max_tokens or 1024))
     n_imgs = max(1, int(batch_size))
-    # Encoder weights stay fixed (~900 MiB); activation scratch scales with max_tokens
-    # and mildly with batch size (images are encoded sequentially inside a single loan).
     scratch = (toks / 1024.0) * VISION_LOAN_SCRATCH_MIB_PER_1K_TOKENS + (n_imgs - 1) * 32.0
     return round(VISION_LOAN_BASE_MIB + scratch, 2)
 
@@ -436,7 +417,7 @@ def _is_finite_number(value: object) -> bool:
 def _close_proc_pipes(proc: Any) -> None:
     for pipe in (proc.stdin, proc.stdout, proc.stderr):
         if pipe is not None:
-            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            with contextlib.suppress(*_PROC_SUPPRESS_ERRORS):
                 pipe.close()
 
 
@@ -448,61 +429,58 @@ def evaluate_vram_loan(
     borrowable_tail_mib: float,
     margin_mib: int = VISION_VRAM_SAFETY_MARGIN_MIB,
 ) -> VisionLoanBudget:
-    """Decide whether a Dynamic Vision Loan fits inside the RX 7800 XT safe ceiling.
-
-    Ceiling is strictly ``OS_VRAM_CAPS_MIB[profile] - margin_mib`` (512 MiB).
-    Any loan shortfall beyond free headroom must be covered by borrowing
-    ExpertCache tail slots (which are refilled from RAM immediately after
-    encoding).  If the resident footprint already exceeds the safe ceiling or
-    borrowable tail slots are insufficient, ``can_loan`` is False with a
-    ``no_room: ...`` reason so the controller cleanly falls back to CPU.
-    """
-    for _name, _val in (
+    """Decide whether a Dynamic Vision Loan fits inside the RX 7800 XT safe ceiling."""
+    for name, val in (
         ("resident_vram_mib", resident_vram_mib),
         ("requested_loan_mib", requested_loan_mib),
         ("borrowable_tail_mib", borrowable_tail_mib),
         ("margin_mib", margin_mib),
     ):
-        if not _is_finite_number(_val):
-            raise ValueError(f"{_name} must be a finite number.")
-        if _val < 0:
+        if not _is_finite_number(val):
+            raise ValueError(f"{name} must be a finite number.")
+        if val < 0:
             raise ValueError("VRAM quantities must be non-negative.")
+
     canonical = normalize_os_profile(os_profile)
     safe_cap = OS_VRAM_CAPS_MIB[canonical]
-    usable_ceiling = safe_cap - int(margin_mib)
+    margin_int = int(margin_mib)
+    usable_ceiling = safe_cap - margin_int
+    resident = float(resident_vram_mib)
+    requested = float(requested_loan_mib)
+    borrowable = float(borrowable_tail_mib)
 
-    headroom = float(usable_ceiling) - float(resident_vram_mib)
+    headroom = float(usable_ceiling) - resident
     if headroom < 0.0:
-        borrowed, projected_peak, can_loan = 0.0, resident_vram_mib + requested_loan_mib, False
+        borrowed, projected_peak, can_loan = 0.0, resident + requested, False
         reason = (
-            f"no_room: resident VRAM ({resident_vram_mib:.1f} MiB) exceeds "
+            f"no_room: resident VRAM ({resident:.1f} MiB) exceeds "
             f"{canonical} safe ceiling ({usable_ceiling} MiB)"
         )
     else:
-        needed_borrow = max(0.0, float(requested_loan_mib) - headroom)
-        if needed_borrow > float(borrowable_tail_mib):
+        needed_borrow = max(0.0, requested - headroom)
+        if needed_borrow > borrowable:
             borrowed = 0.0
-            projected_peak = resident_vram_mib - borrowable_tail_mib + requested_loan_mib
+            projected_peak = resident - borrowable + requested
             can_loan = False
             reason = (
                 f"no_room: cannot borrow {needed_borrow:.1f} MiB from ExpertCache tail "
-                f"(only {borrowable_tail_mib:.1f} MiB borrowable under {canonical} "
+                f"(only {borrowable:.1f} MiB borrowable under {canonical} "
                 f"{usable_ceiling} MiB ceiling)"
             )
         else:
             borrowed = needed_borrow
-            projected_peak = float(resident_vram_mib) - needed_borrow + float(requested_loan_mib)
+            projected_peak = resident - needed_borrow + requested
             can_loan = True
             reason = "ok"
 
     return VisionLoanBudget(
         os_profile=canonical,
         safe_cap_mib=safe_cap,
-        margin_mib=int(margin_mib),
+        margin_mib=margin_int,
         usable_ceiling_mib=usable_ceiling,
-        resident_vram_mib=round(resident_vram_mib, 2),
-        requested_loan_mib=round(requested_loan_mib, 2),
-        borrowable_tail_mib=round(borrowable_tail_mib, 2),
+        resident_vram_mib=round(resident, 2),
+        requested_loan_mib=round(requested, 2),
+        borrowable_tail_mib=round(borrowable, 2),
         borrowed_tail_mib=round(borrowed, 2),
         projected_peak_mib=round(projected_peak, 2),
         can_loan=can_loan,
@@ -515,7 +493,7 @@ def format_svm1_manifest(handles: Sequence[str]) -> bytes:
     if not handles:
         raise ValueError("SVM1 manifest requires at least one media handle.")
     for h in handles:
-        if not h or any(c in h for c in " \r\n\0"):
+        if not h or _BAD_WIRE_CHARS_RE.search(h):
             raise ValueError(f"Invalid SVM1 media handle: {h!r}")
     return ("SVM1\n" + "\n".join(handles) + "\n").encode("ascii")
 
@@ -529,13 +507,12 @@ def write_concatenated_sve(target: Path, sources: Sequence[Path]) -> Path:
         with tmp.open("wb") as dst:
             for src in sources:
                 with Path(src).open("rb") as src_fh:
-                    shutil.copyfileobj(src_fh, dst, length=1024 * 1024)
+                    shutil.copyfileobj(src_fh, dst, length=_COPY_CHUNK_BYTES)
             dst.flush()
             os.fsync(dst.fileno())
         _atomic_replace(tmp, target)
     except BaseException:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
+        _unlink_quiet(tmp)
         raise
     return target
 
@@ -550,20 +527,15 @@ def encode_images_wire(
     min_tokens: int = 0,
     timeout: Optional[float] = VISION_ENCODE_TIMEOUT_S,
 ) -> List[str]:
-    """Send an ``ENC``/``ENCM``/``ENCB``/``ENCMB`` batch over an engine pipe.
-
-    Direct port of XeStrata ``StrataEngine.encode_images``:
-    - Validates paths contain no spaces or control characters.
-    - Returns one ``"OK <n> <nx> <ny> <ms>[ media=<handle>]"`` string per job.
-    - Raises ``ValueError`` on ``ENC ERR ...`` or ``ERR ...``.
-    - Raises ``EngineDiedError`` on closed pipe, EOF, or timeout.
-    """
+    """Send an ``ENC``/``ENCM``/``ENCB``/``ENCMB`` batch over an engine pipe."""
     if not jobs:
         return []
+    pair_strs: List[str] = []
     for img, out in jobs:
-        s = str(img) + str(out)
-        if " " in s or any(c in s for c in "\r\n\0"):
+        s_img, s_out = str(img), str(out)
+        if _BAD_WIRE_CHARS_RE.search(s_img) or _BAD_WIRE_CHARS_RE.search(s_out):
             raise ValueError("invalid image encode paths")
+        pair_strs.append(f"{s_img} {s_out}")
 
     if proc is None or getattr(proc, "stdin", None) is None:
         raise EngineDiedError("the engine is not running")
@@ -575,17 +547,17 @@ def encode_images_wire(
         head = f"{'ENCMB' if register else 'ENCB'} {int(max_tokens)} {int(min_tokens)}"
     else:
         head = "ENCM" if register else "ENC"
-    pairs = " ".join(f"{img} {out}" for img, out in jobs)
     try:
-        proc.stdin.write(f"{head} {pairs}\n")
+        proc.stdin.write(f"{head} {' '.join(pair_strs)}\n")
         proc.stdin.flush()
     except (OSError, ValueError) as exc:
         raise EngineDiedError("the engine pipe closed while sending ENC") from exc
 
-    eff_timeout = float(timeout) if _is_finite_number(timeout) else 60.0
-    deadline = time.monotonic() + max(10.0, eff_timeout) * max(1, len(jobs))
+    eff_timeout = float(timeout) if _is_finite_number(timeout) else VISION_ENCODE_TIMEOUT_S
+    deadline = time.monotonic() + max(10.0, eff_timeout) * len(jobs)
     replies: List[str] = []
-    while len(replies) < len(jobs):
+    expected = len(jobs)
+    while len(replies) < expected:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise EngineDiedError("the engine did not answer the ENC command")
@@ -607,8 +579,7 @@ def encode_images_wire(
 
 def _make_space_free_work_dir() -> Path:
     """Create a space-free temporary work directory without touching STRATA_DRIVE_TEMP."""
-    candidates: List[Optional[Path]] = [None, Path.cwd()]
-    for parent in candidates:
+    for parent in (None, Path.cwd()):
         try:
             d = Path(tempfile.mkdtemp(prefix="strata-vision-dyn-", dir=parent))
         except OSError:
@@ -625,13 +596,7 @@ def _default_popen(args: Sequence[str], **kwargs: Any) -> subprocess.Popen:
 
 
 class DynamicVisionController:
-    """Opt-in in-engine Dynamic Vision Loan controller for RX 7800 XT.
-
-    Ports XeStrata's ``EngineVision`` lifecycle (attach, epoch sync, batched
-    ``ENCM``/``ENCMB`` encoding, ``SVM1`` handle management, handle invalidation,
-    transparent ``SVM1`` -> ``SVE1`` fallback, and automatic CPU sidecar fallback)
-    while enforcing RX 7800 XT Dual-OS VRAM caps and 0-SSD invariants.
-    """
+    """Opt-in in-engine Dynamic Vision Loan controller for RX 7800 XT."""
 
     in_engine: bool = True
 
@@ -651,7 +616,6 @@ class DynamicVisionController:
         self.safe_cap_mib: int = OS_VRAM_CAPS_MIB[self.os_profile]
         self.usable_ceiling_mib: int = self.safe_cap_mib - VISION_VRAM_SAFETY_MARGIN_MIB
 
-        # Strictly opt-in: dynamic GPU loan activates only when opt_in=True and mode == "dynamic".
         self.enabled: bool = is_vision_dynamic_enabled(self.cfg, opt_in=opt_in)
         self.mode: str = "dynamic" if self.enabled else "off"
         self.elastic: bool = False
@@ -687,31 +651,32 @@ class DynamicVisionController:
         self.fallback_why: Optional[str] = None
         self.cpu_note: Optional[str] = None
 
-        # Embedding & SVM1 media-cache handle tables (LRU-bounded).
         self.max_cache_entries: int = max(1, int(max_cache_entries))
         self.cache: Dict[str, Tuple[Path, int]] = {}
         self._media_handles: Dict[str, str] = {}
         self._path_handles: Dict[str, str] = {}
 
-        # Loan lifecycle telemetry (0 MiB idle invariant).
         self.loan_state: str = "idle"
         self.active_loan_mib: float = 0.0
         self.loan_count: int = 0
         self.refill_count: int = 0
         self.last_loan_budget: Optional[VisionLoanBudget] = None
 
+    def _reset_epoch_state(self) -> None:
+        self._media_handles.clear()
+        self._path_handles.clear()
+        self.loan_state = "idle"
+        self.active_loan_mib = 0.0
+        self._dynamic_fallback = False
+
     def attach(self, engine: Any) -> None:
         """Attach a running text engine and reset per-epoch handle/fallback state."""
         with self.lock:
-            self._media_handles.clear()
-            self._path_handles.clear()
+            self._reset_epoch_state()
             self.engine = engine
             self._engine_proc = getattr(engine, "proc", None)
-            self._dynamic_fallback = False
             self.fallback_why = None
             self.cpu_note = None
-            self.loan_state = "idle"
-            self.active_loan_mib = 0.0
             if self.on_cpu:
                 self.close_sidecar()
                 self.on_cpu = False
@@ -723,33 +688,24 @@ class DynamicVisionController:
         """Explicitly unload/release vision resources and guarantee 0 idle VRAM."""
         with self.lock:
             self.close_sidecar()
-            self._media_handles.clear()
-            self._path_handles.clear()
-            self.loan_state = "idle"
-            self.active_loan_mib = 0.0
+            self._reset_epoch_state()
             self.engine = None
             self._engine_proc = None
-            self._dynamic_fallback = False
             self.on_cpu = False
 
     @staticmethod
     def _reap_process_group(proc: Any, timeout: float = 3.0) -> None:
         pid = getattr(proc, "pid", None)
-        if proc.poll() is None:
-            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-                if os.name != "nt" and isinstance(pid, int) and pid > 0:
-                    os.killpg(pid, signal.SIGTERM)
+        use_pg = os.name != "nt" and isinstance(pid, int) and pid > 0
+        for sig, method in ((signal.SIGTERM, "terminate"), (signal.SIGKILL, "kill")):
+            if proc.poll() is not None:
+                return
+            with contextlib.suppress(*_PROC_SUPPRESS_ERRORS):
+                if use_pg:
+                    os.killpg(pid, sig)
                 else:
-                    proc.terminate()
-            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-                proc.wait(timeout=timeout)
-        if proc.poll() is None:
-            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-                if os.name != "nt" and isinstance(pid, int) and pid > 0:
-                    os.killpg(pid, signal.SIGKILL)
-                else:
-                    proc.kill()
-            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                    getattr(proc, method)()
+            with contextlib.suppress(*_PROC_SUPPRESS_ERRORS):
                 proc.wait(timeout=timeout)
 
     @staticmethod
@@ -766,13 +722,11 @@ class DynamicVisionController:
                     if hasattr(select, "poll"):
                         poller = select.poll()
                         poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-                        events = poller.poll(int(eff_timeout * 1000.0))
-                        if not events:
-                            raise TimeoutError(f"CPU vision sidecar timed out after {eff_timeout:.1f}s")
+                        ready = bool(poller.poll(int(eff_timeout * 1000.0)))
                     else:
-                        ready, _, _ = select.select([fd], [], [], eff_timeout)
-                        if not ready:
-                            raise TimeoutError(f"CPU vision sidecar timed out after {eff_timeout:.1f}s")
+                        ready = bool(select.select([fd], [], [], eff_timeout)[0])
+                    if not ready:
+                        raise TimeoutError(f"CPU vision sidecar timed out after {eff_timeout:.1f}s")
         return str(stream.readline(max_bytes))
 
     def close_sidecar(self) -> None:
@@ -825,15 +779,15 @@ class DynamicVisionController:
             return self.enabled and self.engine is not None
 
     def effective_budget(self, detail: Optional[str] = None) -> Tuple[int, int]:
-        tier_key = "cpu" if self.on_cpu else "gpu"
-        if detail and detail.strip().lower() in VISION_DETAIL_TIERS:
-            return VISION_DETAIL_TIERS[detail.strip().lower()][tier_key]
+        if detail:
+            tier = VISION_DETAIL_TIERS.get(detail.strip().lower())
+            if tier is not None:
+                return tier["cpu" if self.on_cpu else "gpu"]
         return self.max_tokens, self.min_tokens
 
     def _cache_key(self, data: bytes, eff_max: int, eff_min: int, device: str) -> Tuple[str, str]:
         digest = hashlib.sha256(data).hexdigest()[:32]
-        stem = f"{digest}-{eff_max}-{eff_min}-{device}"
-        return f"{device}:{eff_max}:{eff_min}:{digest}", stem
+        return f"{device}:{eff_max}:{eff_min}:{digest}", f"{digest}-{eff_max}-{eff_min}-{device}"
 
     def _ensure_dir(self) -> None:
         if not self.dir.is_dir():
@@ -842,11 +796,17 @@ class DynamicVisionController:
             self._media_handles.clear()
             self._path_handles.clear()
 
+    def _touch_cache(self, key: str) -> Optional[Tuple[Path, int]]:
+        cached = self.cache.get(key)
+        if cached is not None and cached[0].is_file():
+            self.cache[key] = self.cache.pop(key)
+            return cached
+        return None
+
     def _cache_put(self, key: str, path: Path, n_tok: int, protect: set[str] | None = None) -> None:
-        if key in self.cache:
-            self.cache.pop(key)
+        self.cache.pop(key, None)
         self.cache[key] = (path, n_tok)
-        protected = protect or set()
+        protected = protect if protect is not None else _EMPTY_PROTECT
         while len(self.cache) > self.max_cache_entries:
             old_key = next((k for k in self.cache if k not in protected), None)
             if old_key is None:
@@ -854,8 +814,7 @@ class DynamicVisionController:
             old_path, _ = self.cache.pop(old_key)
             self._media_handles.pop(old_key, None)
             self._path_handles.pop(str(old_path), None)
-            with contextlib.suppress(OSError):
-                old_path.unlink(missing_ok=True)
+            _unlink_quiet(old_path)
 
     def _cpu_sidecar_args(self) -> List[str]:
         fb = self.fallback_cfg
@@ -864,19 +823,18 @@ class DynamicVisionController:
         exe = str(fb["exe"])
         args = [sys.executable, exe] if (os.name == "nt" and exe.lower().endswith(".py")) else [exe]
         if self.cfg.get("mmproj"):
-            args += ["--mmproj", str(self.cfg["mmproj"])]
+            args.extend(("--mmproj", str(self.cfg["mmproj"])))
         if self.cfg.get("model"):
-            args += ["--model", str(self.cfg["model"])]
+            args.extend(("--model", str(self.cfg["model"])))
         if self.cpu_max_tokens > 0:
-            args += ["--max-tokens", str(self.cpu_max_tokens)]
+            args.extend(("--max-tokens", str(self.cpu_max_tokens)))
         if self.cpu_min_tokens > 0:
-            args += ["--min-tokens", str(self.cpu_min_tokens)]
+            args.extend(("--min-tokens", str(self.cpu_min_tokens)))
         return args
 
     def _start_cpu_sidecar(self) -> None:
         self._ensure_dir()
         args = self._cpu_sidecar_args()
-        # Re-assert RX 7800 XT 0-SSD & precision invariants before spawning sidecar.
         spawn_env, _ = build_rx7800xt_vision_env(
             self.os_profile,
             base_env=self.env,
@@ -938,24 +896,22 @@ class DynamicVisionController:
         if self.proc is None or self.proc.stdin is None or self.proc.stdout is None:
             raise RuntimeError("CPU vision sidecar pipes are unavailable")
 
-        det_list = list(details) if details is not None else [None] * len(sources)
+        det_iter = details if details is not None else itertools.repeat(None)
         out_list: List[Tuple[Path, int]] = []
         new_tokens = 0
         added_keys: List[str] = []
         batch_keys: set[str] = set()
 
         try:
-            for src, det in zip(sources, det_list):
-                if cancel is not None and cancel.is_set():
-                    raise ClientGoneError("client cancelled vision encode")
+            for src, det in zip(sources, det_iter):
+                _check_cancel(cancel)
                 data = src if isinstance(src, bytes) else Path(src).read_bytes()
                 eff_max, eff_min = self.effective_budget(det)
                 key, stem = self._cache_key(data, eff_max, eff_min, "cpu")
                 batch_keys.add(key)
-                cached = self.cache.get(key)
-                if cached is not None and cached[0].is_file():
-                    self.cache[key] = self.cache.pop(key)
-                    out_list.append(self.cache[key])
+                cached = self._touch_cache(key)
+                if cached is not None:
+                    out_list.append(cached)
                     continue
 
                 tag = uuid.uuid4().hex[:8]
@@ -970,7 +926,9 @@ class DynamicVisionController:
                     try:
                         self.proc.stdin.write(cmd)
                         self.proc.stdin.flush()
-                        reply = self._readline_bounded(self.proc.stdout, timeout_s=VISION_ENCODE_TIMEOUT_S, max_bytes=65536).strip()
+                        reply = self._readline_bounded(
+                            self.proc.stdout, timeout_s=VISION_ENCODE_TIMEOUT_S, max_bytes=65536
+                        ).strip()
                     except (TimeoutError, OSError):
                         self.close_sidecar()
                         raise
@@ -991,10 +949,7 @@ class DynamicVisionController:
                         )
                     out_list.append((final_path, n_tok))
                 finally:
-                    with contextlib.suppress(OSError):
-                        img.unlink(missing_ok=True)
-                    with contextlib.suppress(OSError):
-                        part.unlink(missing_ok=True)
+                    _unlink_quiet(img, part)
         except ImageTokenLimitError:
             self._rollback_cache_keys(added_keys)
             raise
@@ -1006,8 +961,7 @@ class DynamicVisionController:
             self._media_handles.pop(k, None)
             if entry is not None:
                 self._path_handles.pop(str(entry[0]), None)
-                with contextlib.suppress(OSError):
-                    entry[0].unlink(missing_ok=True)
+                _unlink_quiet(entry[0])
 
     def manifest_handles(self, paths: Sequence[Path]) -> Optional[List[str]]:
         """Return ordered SVM1 media-cache handles for ``paths``, or None if any is missing."""
@@ -1026,14 +980,13 @@ class DynamicVisionController:
 
     def invalidate_handles(self, handles: Iterable[str]) -> None:
         """Drop stale SVM1 media-cache handles after eviction or cache miss."""
-        stale = set(handles)
+        stale = frozenset(handles)
+        if not stale:
+            return
         with self.lock:
-            for k, h in list(self._media_handles.items()):
-                if h in stale:
-                    del self._media_handles[k]
-            for p, h in list(self._path_handles.items()):
-                if h in stale:
-                    del self._path_handles[p]
+            for table in (self._media_handles, self._path_handles):
+                for k in [k for k, h in table.items() if h in stale]:
+                    del table[k]
 
     def handle_media_cache_miss(
         self,
@@ -1075,43 +1028,42 @@ class DynamicVisionController:
                     sources, cancel, details=details, max_new_tokens=max_new_tokens
                 )
 
-            det_list = list(details) if details is not None else [None] * len(sources)
-            items: List[Tuple[bytes, int, int, str, str]] = []
-            for src, det in zip(sources, det_list):
-                if cancel is not None and cancel.is_set():
-                    raise ClientGoneError("client cancelled vision encode")
-                data = src if isinstance(src, bytes) else Path(src).read_bytes()
-                eff_max, eff_min = self.effective_budget(det)
-                key, stem = self._cache_key(data, eff_max, eff_min, "gpu")
-                items.append((data, eff_max, eff_min, key, stem))
-
-            batch_keys: set[str] = {k for _, _, _, k, _ in items}
-            added_keys: List[str] = []
-            new_tokens = 0
+            det_iter = details if details is not None else itertools.repeat(None)
             self._sync_engine_epoch()
             self._ensure_dir()
+
+            item_keys: List[str] = []
+            batch_keys: set[str] = set()
             results: Dict[str, Tuple[Path, int]] = {}
             by_budget: Dict[Tuple[int, int], List[Tuple[str, str, bytes]]] = {}
             seen_todo: set[str] = set()
-            for data, eff_max, eff_min, key, stem in items:
-                cached = self.cache.get(key)
-                if cached is not None and cached[0].is_file():
-                    self.cache[key] = self.cache.pop(key)
-                    results[key] = self.cache[key]
-                elif key not in seen_todo:
+
+            for src, det in zip(sources, det_iter):
+                _check_cancel(cancel)
+                data = src if isinstance(src, bytes) else Path(src).read_bytes()
+                eff_max, eff_min = self.effective_budget(det)
+                key, stem = self._cache_key(data, eff_max, eff_min, "gpu")
+                item_keys.append(key)
+                batch_keys.add(key)
+                if key in results or key in seen_todo:
+                    continue
+                cached = self._touch_cache(key)
+                if cached is not None:
+                    results[key] = cached
+                else:
                     seen_todo.add(key)
                     by_budget.setdefault((eff_max, eff_min), []).append((key, stem, data))
 
+            added_keys: List[str] = []
+            new_tokens = 0
             info = getattr(self.engine, "info", None) or {}
             register = str(info.get("media_cache")) == "1"
             start_max, start_min = self.max_tokens, self.min_tokens
 
             try:
                 for (eff_max, eff_min), group in by_budget.items():
-                    if cancel is not None and cancel.is_set():
-                        raise ClientGoneError("client cancelled vision encode")
+                    _check_cancel(cancel)
 
-                    # RX 7800 XT pre-flight VRAM loan guard when VRAM telemetry is provided.
                     requested_loan = estimate_vision_loan_mib(eff_max, batch_size=len(group))
                     if resident_vram_mib is not None and borrowable_tail_mib is not None:
                         budget = evaluate_vram_loan(
@@ -1152,10 +1104,11 @@ class DynamicVisionController:
                             out = self.dir / f"{stem}.sve"
                             _atomic_replace(part, out)
                             self._cache_put(key, out, n, protect=batch_keys)
-                            handle = next((w[6:] for w in parts if w.startswith("media=")), None)
-                            if register and handle:
-                                self._media_handles[key] = handle
-                                self._path_handles[str(out)] = handle
+                            if register:
+                                handle = next((w[6:] for w in parts if w.startswith("media=")), None)
+                                if handle:
+                                    self._media_handles[key] = handle
+                                    self._path_handles[str(out)] = handle
                             added_keys.append(key)
                             new_tokens += n
                             if max_new_tokens is not None and new_tokens > max_new_tokens:
@@ -1164,15 +1117,11 @@ class DynamicVisionController:
                                 )
                             results[key] = (out, n)
                     finally:
-                        # Unconditionally return borrowed ExpertCache slots -> 0 idle VRAM.
                         self.loan_state = "idle"
                         self.active_loan_mib = 0.0
                         self.refill_count += 1
                         for img, part in jobs:
-                            with contextlib.suppress(OSError):
-                                img.unlink(missing_ok=True)
-                            with contextlib.suppress(OSError):
-                                part.unlink(missing_ok=True)
+                            _unlink_quiet(img, part)
             except ImageTokenLimitError:
                 self._rollback_cache_keys(added_keys)
                 raise
@@ -1185,4 +1134,4 @@ class DynamicVisionController:
                     )
                 raise ValueError("the image could not be read: " + msg) from None
 
-            return [results[k] for _, _, _, k, _ in items]
+            return [results[k] for k in item_keys]

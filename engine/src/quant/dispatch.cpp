@@ -34,18 +34,15 @@ inline bool dot_x4_disabled() noexcept {
     return env_flag_enabled("STRATA_QUANT_NO_DOT_X4");
 }
 
-// Verifies that `isa` is at or below `max_isa` and safely runnable on this CPU.
+// Resolves the effective ISA ceiling for this CPU.
 // On Zen 5 (Ryzen 7 9700X) with strict VNNI mode opted in, requires the full
 // AVX-512F/DQ/BW/VL + AVX-512 VNNI + AVX2 + BMI2 bundle before selecting Avx512,
 // otherwise cleanly falling back to Avx2 -> Avx1 -> Scalar.
-inline bool isa_runnable(Isa isa, Isa max_isa, bool strict_vnni) noexcept {
-    if (static_cast<int>(isa) > static_cast<int>(max_isa)) return false;
-    if (!isa_ok(isa)) return false;
-    if (isa == Isa::Avx512 && strict_vnni) {
-        const Caps& c = caps();
-        return c.avx512 && c.avx512_vnni && c.avx2 && c.bmi2;
+inline Isa resolve_effective_max_isa(Isa max_isa, bool avx512_strict_satisfied) noexcept {
+    if (max_isa == Isa::Avx512 && !avx512_strict_satisfied && strict_zen5_avx512_enabled()) [[unlikely]] {
+        return Isa::Avx2;
     }
-    return true;
+    return max_isa;
 }
 
 template <typename K, typename T, int N>
@@ -88,17 +85,19 @@ template <typename K, typename T, int N>
 const K* select_best(const T (&tables)[N], Type t, Arith a, Isa max_isa, Type K::*field) noexcept {
     const Caps& c = caps();
     const bool avx512_strict_ok = c.avx512 && c.avx512_vnni && c.avx2 && c.bmi2;
-    const bool strict_vnni = (max_isa == Isa::Avx512) && !avx512_strict_ok && strict_zen5_avx512_enabled();
+    const Isa effective_max = resolve_effective_max_isa(max_isa, avx512_strict_ok);
+    const int effective_max_i = static_cast<int>(effective_max);
     const K* best = nullptr;
     for (const T& tb : tables) {
         if (tb.v == nullptr || tb.n <= 0) continue;
         for (int i = 0; i < tb.n; ++i) {
             const K& k = tb.v[i];
             if (k.fn == nullptr) continue;
-            if (k.*field == t && k.arith == a && isa_runnable(k.isa, max_isa, strict_vnni)) {
-                if (best == nullptr || static_cast<int>(k.isa) > static_cast<int>(best->isa)) {
+            const int ki = static_cast<int>(k.isa);
+            if (k.*field == t && k.arith == a && ki <= effective_max_i && isa_ok(k.isa)) {
+                if (best == nullptr || ki > static_cast<int>(best->isa)) {
                     best = &k;
-                    if (k.isa == max_isa) return best;   // cannot beat max_isa; early exit
+                    if (k.isa == effective_max) return best;   // cannot beat effective_max; early exit
                 }
             }
         }
@@ -116,7 +115,9 @@ void populate_lut(const T (&tables)[N], const K* (&lut)[kTypeLutSize][kArithLutS
             const int ti = static_cast<int>(k.*field);
             const int ai = static_cast<int>(k.arith);
             const int ki = static_cast<int>(k.isa);
-            if (ti < 0 || ti >= kTypeLutSize || ai < 0 || ai >= kArithLutSize || ki < 0 || ki >= kIsaLutSize) continue;
+            if (static_cast<unsigned>(ti) >= static_cast<unsigned>(kTypeLutSize) ||
+                static_cast<unsigned>(ai) >= static_cast<unsigned>(kArithLutSize) ||
+                static_cast<unsigned>(ki) >= static_cast<unsigned>(kIsaLutSize)) [[unlikely]] continue;
             for (int max_i = ki; max_i < kIsaLutSize; ++max_i) {
                 if (lut[ti][ai][max_i] == nullptr || ki > static_cast<int>(lut[ti][ai][max_i]->isa)) {
                     lut[ti][ai][max_i] = &k;
@@ -174,10 +175,7 @@ inline const DispatchCache& dispatch_cache() noexcept {
 }
 
 inline int effective_isa_idx(Isa max_isa, bool avx512_strict_satisfied) noexcept {
-    if (max_isa == Isa::Avx512 && !avx512_strict_satisfied && strict_zen5_avx512_enabled()) {
-        return static_cast<int>(Isa::Avx2);
-    }
-    return static_cast<int>(max_isa);
+    return static_cast<int>(resolve_effective_max_isa(max_isa, avx512_strict_satisfied));
 }
 
 int collect_dots(Type w, Arith a, const DotKernel** out, int cap) noexcept {
@@ -199,7 +197,9 @@ const DotKernel* select_dot_for_arith(Type w, Arith a, Isa max_isa) noexcept {
     const int ti = static_cast<int>(w);
     const int ai = static_cast<int>(a);
     const int ii = effective_isa_idx(max_isa, cache.avx512_strict_satisfied);
-    if (ti >= 0 && ti < kTypeLutSize && ai >= 0 && ai < kArithLutSize && ii >= 0 && ii < kIsaLutSize) [[likely]] {
+    if (static_cast<unsigned>(ti) < static_cast<unsigned>(kTypeLutSize) &&
+        static_cast<unsigned>(ai) < static_cast<unsigned>(kArithLutSize) &&
+        static_cast<unsigned>(ii) < static_cast<unsigned>(kIsaLutSize)) [[likely]] {
         return cache.dot[ti][ai][ii];
     }
     const DotTable tables[] = {
@@ -219,7 +219,9 @@ const ActKernel* select_act_for_arith(Type act, Arith a, Isa max_isa) noexcept {
     const int ti = static_cast<int>(act);
     const int ai = static_cast<int>(a);
     const int ii = effective_isa_idx(max_isa, cache.avx512_strict_satisfied);
-    if (ti >= 0 && ti < kTypeLutSize && ai >= 0 && ai < kArithLutSize && ii >= 0 && ii < kIsaLutSize) [[likely]] {
+    if (static_cast<unsigned>(ti) < static_cast<unsigned>(kTypeLutSize) &&
+        static_cast<unsigned>(ai) < static_cast<unsigned>(kArithLutSize) &&
+        static_cast<unsigned>(ii) < static_cast<unsigned>(kIsaLutSize)) [[likely]] {
         return cache.act[ti][ai][ii];
     }
     const ActTable tables[] = {
@@ -239,10 +241,10 @@ const ActKernel* select_act_for_arith(Type act, Arith a, Isa max_isa) noexcept {
 int dot_kernels(Type w, Arith a, const DotKernel** out, int cap) noexcept { return collect_dots(w, a, out, cap); }
 
 const DotKernel* dot_kernel(Type w, Arith a, Isa max_isa) noexcept {
-    if (const DotKernel* k = select_dot_for_arith(w, a, max_isa)) return k;
+    if (const DotKernel* k = select_dot_for_arith(w, a, max_isa)) [[likely]] return k;
     // Opt-in safe fallback ladder: if the requested SIMD arithmetic contract has no runnable
     // kernel at or below `max_isa`, gracefully fall back to Generic scalar reference.
-    if (safe_fallback_enabled() && a != Arith::Generic) {
+    if (a != Arith::Generic && safe_fallback_enabled()) [[unlikely]] {
         return select_dot_for_arith(w, Arith::Generic, max_isa);
     }
     return nullptr;
@@ -251,13 +253,15 @@ const DotKernel* dot_kernel(Type w, Arith a, Isa max_isa) noexcept {
 const DotKernel* dot_kernel(Type w, Arith a) noexcept { return dot_kernel(w, a, best_isa()); }
 
 const DotX4Kernel* dot_x4_kernel(Type w, Arith a, Isa max_isa) noexcept {
-    if (dot_x4_disabled()) return nullptr;
+    if (dot_x4_disabled()) [[unlikely]] return nullptr;
 #ifdef STRATA_QUANT_X86_TIERS
     const DispatchCache& cache = dispatch_cache();
     const int ti = static_cast<int>(w);
     const int ai = static_cast<int>(a);
     const int ii = effective_isa_idx(max_isa, cache.avx512_strict_satisfied);
-    if (ti >= 0 && ti < kTypeLutSize && ai >= 0 && ai < kArithLutSize && ii >= 0 && ii < kIsaLutSize) [[likely]] {
+    if (static_cast<unsigned>(ti) < static_cast<unsigned>(kTypeLutSize) &&
+        static_cast<unsigned>(ai) < static_cast<unsigned>(kArithLutSize) &&
+        static_cast<unsigned>(ii) < static_cast<unsigned>(kIsaLutSize)) [[likely]] {
         return cache.dot_x4[ti][ai][ii];
     }
     const DotX4Table tables[] = {avx512_dot_x4_table(), avx2_dot_x4_table()};
@@ -273,8 +277,8 @@ const DotX4Kernel* dot_x4_kernel(Type w, Arith a, Isa max_isa) noexcept {
 const DotX4Kernel* dot_x4_kernel(Type w, Arith a) noexcept { return dot_x4_kernel(w, a, best_isa()); }
 
 const ActKernel* act_kernel(Type act, Arith a, Isa max_isa) noexcept {
-    if (const ActKernel* k = select_act_for_arith(act, a, max_isa)) return k;
-    if (safe_fallback_enabled() && a != Arith::Generic) {
+    if (const ActKernel* k = select_act_for_arith(act, a, max_isa)) [[likely]] return k;
+    if (a != Arith::Generic && safe_fallback_enabled()) [[unlikely]] {
         return select_act_for_arith(act, Arith::Generic, max_isa);
     }
     return nullptr;

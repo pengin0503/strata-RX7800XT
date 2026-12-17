@@ -127,7 +127,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
             role_bytes_[i] = per[r];
         }
     }
-    if (maps_.empty()) { err = "FileExpertSource: no GGUF shards mapped"; return false; }
+    if (maps_.empty()) { cleanup_maps(); err = "FileExpertSource: no GGUF shards mapped"; return false; }
     base_ = maps_.front().base;       // "opened"; mapped_blob answers nullptr in this mode
     warm_stamp_.reset(new std::atomic<uint32_t>[(size_t) (n_layers_ * n_expert_)]());
     for (uint64_t b : layer_blob_bytes_) stage_blob_ = std::max(stage_blob_, b);
@@ -137,6 +137,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
 
 bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const {
     if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    if ((size_t) layer < layer_blob_bytes_.size() && layer_blob_bytes_[(size_t) layer] == 0) return true;
     if (!direct_.empty()) {   // #286: from the drive; a failed read falls back to the mapping below
         const Fill f{0, layer, expert, dst};
         if (read_direct(&f, 1)) {
@@ -152,15 +153,12 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
         if (ns > 0) {
             const bool dec = in_decode();
             const bool allow_pread = io_pf_ && !(dec && !gate_open());
+            uint64_t sum_res = 0, sum_uncached = 0;
             for (int i = 0; i < ns; ++i) {
                 if (sp[i].n == 0) continue;
                 const uint64_t res = resident_in(sp[i].p, sp[i].n);
-                io_cached_.fetch_add(res, std::memory_order_relaxed);
-                io_uncached_.fetch_add(sp[i].n - res, std::memory_order_relaxed);
-                if (gate_on_ && dec) {
-                    gate_c_.fetch_add(res, std::memory_order_relaxed);
-                    gate_u_.fetch_add(sp[i].n - res, std::memory_order_relaxed);
-                }
+                sum_res += res;
+                sum_uncached += (sp[i].n - res);
                 if (allow_pread && res < sp[i].n && sp[i].fd >= 0) {
                     const auto t0 = std::chrono::steady_clock::now();
                     const bool ok = pread_full(sp[i].fd, dst + sp[i].at, sp[i].n, sp[i].off);
@@ -173,6 +171,12 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
                     }
                 }
                 std::memcpy(dst + sp[i].at, sp[i].p, (size_t) sp[i].n);
+            }
+            if (sum_res > 0) io_cached_.fetch_add(sum_res, std::memory_order_relaxed);
+            if (sum_uncached > 0) io_uncached_.fetch_add(sum_uncached, std::memory_order_relaxed);
+            if (gate_on_ && dec) {
+                if (sum_res > 0) gate_c_.fetch_add(sum_res, std::memory_order_relaxed);
+                if (sum_uncached > 0) gate_u_.fetch_add(sum_uncached, std::memory_order_relaxed);
             }
             return true;
         }
@@ -495,14 +499,19 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
             const size_t align = need >= kHuge ? kHuge : 4096u;
             if (need > (std::numeric_limits<size_t>::max)() - (align - 1)) return false;
             const size_t alloc_sz = (need + align - 1) & ~(align - 1);
+            size_t actual_sz = alloc_sz;
             void* ap = nullptr;
             if (posix_memalign(&ap, align, alloc_sz) != 0) {
                 ap = nullptr;
-                if (posix_memalign(&ap, 4096u, (need + 4095u) & ~size_t(4095)) != 0) ap = nullptr;
+                const size_t fallback_sz = (need + 4095u) & ~size_t(4095);
+                if (posix_memalign(&ap, 4096u, fallback_sz) != 0) ap = nullptr;
+                else actual_sz = fallback_sz;
             }
             raw = static_cast<uint8_t*>(ap);
 #if defined(MADV_HUGEPAGE)
-            if (raw != nullptr && alloc_sz >= kHuge) (void) madvise(raw, alloc_sz, MADV_HUGEPAGE);
+            const char* no_thp = std::getenv("STRATA_NO_ARENA_THP");
+            const bool allow_thp = (no_thp == nullptr || no_thp[0] != '1');
+            if (allow_thp && raw != nullptr && actual_sz >= kHuge) (void) madvise(raw, actual_sz, MADV_HUGEPAGE);
 #endif
 #else
             raw = new (std::nothrow) uint8_t[(size_t) stage_blob_];
@@ -552,11 +561,12 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         if (v < stage_ev_live_.size() && stage_ev_live_[v]) {
             stage_ev_live_[v] = 0;
             if (stage_ev_[v] != nullptr) {
-                if (cudaEventQuery((cudaEvent_t) stage_ev_[v]) == cudaErrorNotReady) {
+                const cudaError_t qrc = cudaEventQuery((cudaEvent_t) stage_ev_[v]);
+                if (qrc == cudaErrorNotReady) {
                     stage_fence_waits_.fetch_add(1, std::memory_order_relaxed);
                     (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[v]);
                 }
-                (void) cudaGetLastError();
+                if (qrc != cudaSuccess) (void) cudaGetLastError();
             }
         }
     }
@@ -670,22 +680,9 @@ uint64_t gate_cache_room() {
         }
     }
     if (best > 0) return best;
-    const int mfd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
-    if (mfd < 0) return 0;
     char mbuf[8192];
-    size_t mgot = 0;
-    while (mgot < sizeof(mbuf) - 1) {
-        const ssize_t r = ::read(mfd, mbuf + mgot, (sizeof(mbuf) - 1) - mgot);
-        if (r > 0) {
-            mgot += (size_t) r;
-            continue;
-        }
-        if (r < 0 && errno == EINTR) continue;
-        break;
-    }
-    ::close(mfd);
+    const size_t mgot = read_small_file("/proc/meminfo", mbuf, sizeof mbuf);
     if (mgot == 0) return 0;
-    mbuf[mgot] = '\0';
     if (const char* pos = std::strstr(mbuf, "MemAvailable:")) {
         char* end = nullptr;
         const uint64_t kb = std::strtoull(pos + 13, &end, 10);
@@ -763,6 +760,7 @@ void FileExpertSource::publish_stage(size_t v, int64_t layer, bool ok, double us
 void FileExpertSource::note_async_read(const uint8_t* blob, void* stream) {
     if (blob == nullptr) return;
     std::lock_guard<std::mutex> lk(stage_mu_);
+    if (stage_idx_.empty()) return;
     const auto it = stage_idx_.find(blob);
     if (it == stage_idx_.end()) return;                 // not a stage buffer: the mapping or the resident arena
     const size_t v = it->second;
@@ -788,8 +786,10 @@ void FileExpertSource::stage_free_events() {
     for (void*& e : stage_ev_)
         if (e != nullptr) { (void) cudaEventDestroy((cudaEvent_t) e); e = nullptr; }
     stage_ev_.clear();
+    stage_ev_.shrink_to_fit();
     stage_ev_live_.clear();
-    stage_idx_.clear();
+    stage_ev_live_.shrink_to_fit();
+    std::unordered_map<const uint8_t*, size_t>().swap(stage_idx_);
 }
 
 const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {

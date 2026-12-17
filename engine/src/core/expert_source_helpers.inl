@@ -46,6 +46,8 @@ bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s
                   const std::function<void(double, uint64_t)>& progress, double& waited, uint64_t& available) {
     waited = 0.0;
     if (!sample(available)) return false;
+    if (!(max_wait_s > 0.0) || !(step_s > 0.0) || !std::isfinite(max_wait_s) || !std::isfinite(step_s))
+        return available >= need;
     double next_note = 0.0;
     while (available < need && waited < max_wait_s) {
         if (progress && waited >= next_note) {
@@ -79,8 +81,9 @@ uint64_t meminfo_bytes(const std::string& meminfo_text, const std::string& key) 
                 while (p < line_end && (*p == ' ' || *p == '\t')) ++p;
                 if (p < line_end && *p >= '0' && *p <= '9') {
                     char* num_end = nullptr;
+                    errno = 0;
                     const unsigned long long value = std::strtoull(p, &num_end, 10);
-                    if (num_end > p) {
+                    if (num_end > p && errno != ERANGE) {
                         const char* u = num_end;
                         while (u < line_end && (*u == ' ' || *u == '\t')) ++u;
                         const bool is_kb = (line_end - u) >= 2 && u[0] == 'k' && u[1] == 'B' &&
@@ -114,20 +117,25 @@ std::array<std::pair<uint64_t, uint64_t>, 3> numa_slice_ranges(uint64_t slot_off
     const bool pow2 = (page & (page - 1)) == 0;
     const uint64_t mask = page - 1;
     uint64_t start = slot_off;
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
     for (int r = 0; r < 3; ++r) {
-        const uint64_t mid = start + (role_bytes[r] >> 1), end = start + role_bytes[r];
+        const uint64_t half = role_bytes[r] >> 1;
+        const uint64_t mid = start > kMaxU64 - half ? kMaxU64 : start + half;
+        const uint64_t end = start > kMaxU64 - role_bytes[r] ? kMaxU64 : start + role_bytes[r];
         if (pow2) {
+            const uint64_t mid_up = mid > kMaxU64 - mask ? (kMaxU64 & ~mask) : ((mid + mask) & ~mask);
             if (slice == 0) {
-                out[r] = {start & ~mask, (mid + mask) & ~mask};
+                out[r] = {start & ~mask, mid_up};
             } else {
-                const uint64_t lo = (mid + mask) & ~mask, hi = end & ~mask;
+                const uint64_t lo = mid_up, hi = end & ~mask;
                 out[r] = hi > lo ? std::make_pair(lo, hi) : std::make_pair(lo, lo);
             }
         } else {
+            const uint64_t mid_up = mid > kMaxU64 - (page - 1) ? (kMaxU64 / page * page) : ((mid + page - 1) / page * page);
             if (slice == 0) {
-                out[r] = {start / page * page, (mid + page - 1) / page * page};
+                out[r] = {start / page * page, mid_up};
             } else {
-                const uint64_t lo = (mid + page - 1) / page * page, hi = end / page * page;
+                const uint64_t lo = mid_up, hi = end / page * page;
                 out[r] = hi > lo ? std::make_pair(lo, hi) : std::make_pair(lo, lo);
             }
         }
@@ -137,7 +145,11 @@ std::array<std::pair<uint64_t, uint64_t>, 3> numa_slice_ranges(uint64_t slot_off
 }
 
 std::string page_cache_hint(const std::string& meminfo_text) {
-    const uint64_t cache = meminfo_bytes(meminfo_text, "Cached") + meminfo_bytes(meminfo_text, "Buffers");
+    const uint64_t cached = meminfo_bytes(meminfo_text, "Cached");
+    const uint64_t buffers = meminfo_bytes(meminfo_text, "Buffers");
+    const uint64_t cache = cached > std::numeric_limits<uint64_t>::max() - buffers
+                               ? std::numeric_limits<uint64_t>::max()
+                               : cached + buffers;
     if (cache < (1ull << 30)) return "";
     char msg[420];
     std::snprintf(msg, sizeof msg,
@@ -318,8 +330,9 @@ int split_lend_reserve_percent(const char* env, std::string* why) {
         }
         if (std::strcmp(env, "auto") != 0) {
             char* end = nullptr;
+            errno = 0;
             const long n = std::strtol(env, &end, 10);
-            if (end != env && *end == '\0' && n >= 0 && n <= 100) {
+            if (end != env && *end == '\0' && errno != ERANGE && n >= 0 && n <= 100) {
                 if (why != nullptr) {
                     why->assign("STRATA_SPLIT_LEND_RESERVE=");
                     why->append(env);
@@ -362,8 +375,9 @@ bool parse_cgroup_memory_stat_text(const std::string& text, uint64_t current,
         while (p < line_end && (*p == ' ' || *p == '\t')) ++p;
         if (p == line_end || *p < '0' || *p > '9') return false;
         char* num_end = nullptr;
+        errno = 0;
         const unsigned long long value = std::strtoull(p, &num_end, 10);
-        if (num_end == p) return false;
+        if (num_end == p || errno == ERANGE) return false;
         const char* tail = num_end;
         while (tail < line_end && (*tail == ' ' || *tail == '\t' || *tail == '\r')) ++tail;
         if (tail != line_end) return false;
@@ -420,8 +434,9 @@ bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current
 inline bool parse_env_long(const char* v, long& out) noexcept {
     if (v == nullptr || v[0] == '\0') return false;
     char* end = nullptr;
+    errno = 0;
     const long parsed = std::strtol(v, &end, 10);
-    if (end == v) return false;
+    if (end == v || errno == ERANGE) return false;
     out = parsed;
     return true;
 }
@@ -449,8 +464,9 @@ inline bool parse_meminfo_kb_line(const char* buf, const char* prefix, size_t pr
     while (*p == ' ' || *p == '\t') ++p;
     if (*p < '0' || *p > '9') return false;
     char* end = nullptr;
+    errno = 0;
     const unsigned long long value = std::strtoull(p, &end, 10);
-    if (end == p) return false;
+    if (end == p || errno == ERANGE) return false;
     if ((uint64_t) value <= std::numeric_limits<uint64_t>::max() / 1024ull) {
         bytes_out = (uint64_t) value * 1024ull;
         return true;
@@ -588,6 +604,7 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
                 // (a container that read its model through the file cache sat at its limit: "only 0.1 GiB of RAM is free"): the
                 // clean file pages of the group's memory.stat count as room, as on the v2 path above (no memory.stat: none)
                 std::string stat_text;
+                stat_text.reserve(2048);
                 if (std::FILE* sf = std::fopen((path / "memory.stat").string().c_str(), "rb")) {
                     char sbuf[4096];
                     for (;;) {
@@ -749,9 +766,13 @@ struct NumaComplementPlacement {
         free_before = node_free();
         const char* why = nullptr;
         if (role_bytes.size() != 3 * blob_bytes.size()) why = "this pack has no per-role byte sizes (not a GGUF-mapped native pack)";
-        for (size_t l = 0; why == nullptr && l < blob_bytes.size(); ++l)
-            if (role_bytes[3 * l] + role_bytes[3 * l + 1] + role_bytes[3 * l + 2] != blob_bytes[l])
+        for (size_t l = 0; why == nullptr && l < blob_bytes.size(); ++l) {
+            const uint64_t r0 = role_bytes[3 * l], r1 = role_bytes[3 * l + 1], r2 = role_bytes[3 * l + 2];
+            if (r0 > std::numeric_limits<uint64_t>::max() - r1 ||
+                r0 + r1 > std::numeric_limits<uint64_t>::max() - r2 ||
+                r0 + r1 + r2 != blob_bytes[l])
                 why = "the role sizes do not add up to the expert blob";
+        }
         for (int k = 0; why == nullptr && k < 2; ++k)
             if (plan.cores[k].empty()) why = "a slice has no core";
             else if (plan.nodes[k] < 0 || plan.nodes[k] >= 64) why = "a node id is out of range";
@@ -764,6 +785,7 @@ struct NumaComplementPlacement {
             nodes[k] = plan.nodes[k];
             core[k] = plan.cores[k].front();   // workers come before the host core in the plan
             std::vector<std::pair<uint64_t, uint64_t>> all;
+            all.reserve(offsets.size());
             for (size_t i = 0; i < offsets.size(); ++i) {
                 if (offsets[i] == detail::kNoCacheComplement) continue;
                 const size_t l = i / (size_t) n_expert;
@@ -827,7 +849,8 @@ struct NumaComplementPlacement {
     void check_room(uint64_t reserve_share) const {
         for (int k = 0; k < 2; ++k) {
             const uint64_t room = (size_t) nodes[k] < free_after.size() ? free_after[(size_t) nodes[k]] : 0;
-            if (room < slice_bytes[k] + reserve_share)
+            if (slice_bytes[k] > std::numeric_limits<uint64_t>::max() - reserve_share ||
+                room < slice_bytes[k] + reserve_share)
                 std::fprintf(stderr, "FileExpertSource: WARNING: NUMA placement at risk: node %d has %.2f GiB free for its "
                                      "%.2f GiB slice plus %.2f GiB of reserve\n",
                              nodes[k], (double) room / 1073741824.0, (double) slice_bytes[k] / 1073741824.0,
@@ -1005,6 +1028,7 @@ bool file_tier_probe(const std::vector<std::string>& paths, double& direct_bps, 
             const auto deadline = t0 + std::chrono::milliseconds(1500);
             std::vector<std::thread> th;
             const int nthreads = mode == 0 ? kDirectThreads : kCachedThreads;
+            th.reserve((size_t) nthreads);
             for (int t = 0; t < nthreads; ++t) {
                 th.emplace_back([&] {
                     void* buf = nullptr;

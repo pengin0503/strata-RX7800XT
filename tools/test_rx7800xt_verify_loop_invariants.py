@@ -26,71 +26,46 @@ from __future__ import annotations
 
 import random
 import re
+import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_no_raw_atoi_getenv,
+    assert_no_static_getenv,
+    read_repo_text,
+    strip_cpp_comments,
+)
+
 CORE_DIR = ROOT / "engine" / "src" / "core"
 VERIFY_CPP = CORE_DIR / "verify.cpp"
 VERIFY_RUNTIME = CORE_DIR / "verify_runtime.inl"
 VERIFY_PIPELINED = CORE_DIR / "verify_pipelined.inl"
-
 OWNED_FILES = (VERIFY_CPP, VERIFY_RUNTIME, VERIFY_PIPELINED)
-
-
-def _strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    text = re.sub(r"//[^\n]*", "", text)
-    return text
 
 
 class TestVerifyLoopEnvHygiene(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.raw = {p.name: p.read_text(encoding="utf-8") for p in OWNED_FILES}
-        cls.code = {name: _strip_comments(txt) for name, txt in cls.raw.items()}
+        cls.raw = {p.name: read_repo_text(p) for p in OWNED_FILES}
+        cls.code = {name: strip_cpp_comments(txt) for name, txt in cls.raw.items()}
 
     def test_zero_static_getenv_caching(self) -> None:
-        # Forbid `static [const] ... = ... getenv(...)` (including immediately-invoked lambdas)
-        lambda_pat = re.compile(
-            r"\bstatic\s+(?:const\s+)?[^;{}]*=\s*\[[^\]]*\]\s*(?:\([^)]*\))?\s*\{[^}]*\b(?:std::)?getenv\b",
-            re.DOTALL,
-        )
-        direct_pat = re.compile(
-            r"\bstatic\s+(?:const\s+)?[^\n;]*\b(?:std::)?getenv\b"
-        )
-        struct_ctor_pat = re.compile(
-            r"\bstatic\s+struct\b[^;]*\{[^}]*\b(?:std::)?getenv\b",
-            re.DOTALL,
-        )
         env_helper_static_pat = re.compile(
             r"\bstatic\s+(?:const\s+)?(?:bool|int|auto)\s+\w+\s*=\s*verify_env_\w+\s*\("
         )
         for name, code in self.code.items():
-            self.assertIsNone(
-                lambda_pat.search(code),
-                f"{name} must not static-cache std::getenv in a lambda",
-            )
-            self.assertIsNone(
-                direct_pat.search(code),
-                f"{name} must not static-cache std::getenv directly",
-            )
-            self.assertIsNone(
-                struct_ctor_pat.search(code),
-                f"{name} must not cache std::getenv inside a static struct constructor",
-            )
+            assert_no_static_getenv(self, code, name)
             self.assertIsNone(
                 env_helper_static_pat.search(code),
                 f"{name} must not static-cache verify_env_* helper results",
             )
 
     def test_zero_raw_atoi_and_safe_strtol_helpers(self) -> None:
-        atoi_pat = re.compile(r"\b(?:std::)?atoi\s*\(")
         for name, code in self.code.items():
-            self.assertIsNone(
-                atoi_pat.search(code),
-                f"{name} must not use raw atoi/std::atoi",
-            )
+            assert_no_raw_atoi_getenv(self, code, name)
         vcpp = self.code["verify.cpp"]
         self.assertIn("verify_env_eq_one(", vcpp)
         self.assertIn("verify_env_starts_with_one(", vcpp)
@@ -110,7 +85,7 @@ class TestVerifyLoopEnvHygiene(unittest.TestCase):
 class TestVerifyLoopAllocAndD2HInvariants(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.code = {p.name: _strip_comments(p.read_text(encoding="utf-8")) for p in OWNED_FILES}
+        cls.code = {p.name: strip_cpp_comments(read_repo_text(p)) for p in OWNED_FILES}
 
     def test_high_water_mark_scratch_logits_buffer(self) -> None:
         vcpp = self.code["verify.cpp"]
@@ -163,8 +138,8 @@ class TestVerifyLoopAllocAndD2HInvariants(unittest.TestCase):
 class TestVerifyLoopSyncAndEventHygiene(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.raw = {p.name: p.read_text(encoding="utf-8") for p in OWNED_FILES}
-        cls.code = {name: _strip_comments(txt) for name, txt in cls.raw.items()}
+        cls.raw = {p.name: read_repo_text(p) for p in OWNED_FILES}
+        cls.code = {name: strip_cpp_comments(txt) for name, txt in cls.raw.items()}
 
     def test_post_launch_query_gated_to_win32(self) -> None:
         vcpp_raw = self.raw["verify.cpp"]

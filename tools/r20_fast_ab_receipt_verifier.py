@@ -64,11 +64,7 @@ class Violation:
     run_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "code": self.code,
-            "message": self.message,
-            "run_id": self.run_id,
-        }
+        return {"code": self.code, "message": self.message, "run_id": self.run_id}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -116,33 +112,20 @@ class StatsSummary:
     rank_biserial: float | None
 
     def to_dict(self) -> dict[str, Any]:
+        r6 = lambda x: round(x, 6) if x is not None else None
         return {
             "pair_count": self.pair_count,
             "paired_ratios": [round(r, 6) for r in self.paired_ratios],
-            "geomean_ratio": round(self.geomean_ratio, 6) if self.geomean_ratio is not None else None,
-            "median_ratio": round(self.median_ratio, 6) if self.median_ratio is not None else None,
-            "overall_median_ratio": (
-                round(self.overall_median_ratio, 6) if self.overall_median_ratio is not None else None
-            ),
-            "a_median": round(self.a_median, 6) if self.a_median is not None else None,
-            "b_median": round(self.b_median, 6) if self.b_median is not None else None,
-            "wins": self.wins,
-            "losses": self.losses,
-            "ties": self.ties,
-            "sign_consistency": (
-                round(self.sign_consistency, 6) if self.sign_consistency is not None else None
-            ),
-            "mann_whitney_u": (
-                round(self.mann_whitney_u, 6) if self.mann_whitney_u is not None else None
-            ),
-            "mann_whitney_p_two_sided": (
-                round(self.mann_whitney_p_two_sided, 6)
-                if self.mann_whitney_p_two_sided is not None
-                else None
-            ),
-            "rank_biserial": (
-                round(self.rank_biserial, 6) if self.rank_biserial is not None else None
-            ),
+            "geomean_ratio": r6(self.geomean_ratio),
+            "median_ratio": r6(self.median_ratio),
+            "overall_median_ratio": r6(self.overall_median_ratio),
+            "a_median": r6(self.a_median),
+            "b_median": r6(self.b_median),
+            "wins": self.wins, "losses": self.losses, "ties": self.ties,
+            "sign_consistency": r6(self.sign_consistency),
+            "mann_whitney_u": r6(self.mann_whitney_u),
+            "mann_whitney_p_two_sided": r6(self.mann_whitney_p_two_sided),
+            "rank_biserial": r6(self.rank_biserial),
         }
 
 
@@ -230,182 +213,66 @@ def _extract_nested(record: dict[str, Any], *paths: tuple[str, ...]) -> Any:
 
 
 def _extract_dispatch_count(record: dict[str, Any]) -> int | None:
-    direct = _extract_nested(
-        record,
-        ("b_only_dispatch_receipts",),
-        ("dispatch_receipt_count",),
-        ("witnessed_dispatch_receipts",),
-        ("receipts", "b_only_dispatch_count"),
-        ("receipts", "dispatch_count"),
-        ("dispatch_receipts", "b_only_count"),
+    iv = _as_int(_extract_nested(
+        record, ("b_only_dispatch_receipts",), ("dispatch_receipt_count",),
+        ("witnessed_dispatch_receipts",), ("receipts", "b_only_dispatch_count"),
+        ("receipts", "dispatch_count"), ("dispatch_receipts", "b_only_count"),
         ("dispatch_receipts", "count"),
-    )
-    iv = _as_int(direct)
+    ))
     if iv is not None:
         return iv
-    raw_receipts = _extract_nested(record, ("dispatch_receipts",), ("b_only_receipts",))
-    if isinstance(raw_receipts, list):
-        return len(raw_receipts)
-    if isinstance(raw_receipts, dict):
-        total = 0
-        has_int = False
-        for v in raw_receipts.values():
-            cnt = _as_int(v)
-            if cnt is not None:
-                total += cnt
-                has_int = True
-        if has_int:
-            return total
+    raw = _extract_nested(record, ("dispatch_receipts",), ("b_only_receipts",))
+    if isinstance(raw, list):
+        return len(raw)
+    if isinstance(raw, dict):
+        counts = [c for v in raw.values() if (c := _as_int(v)) is not None]
+        return sum(counts) if counts else None
     return None
 
 
 def _extract_round_sum_ms(record: dict[str, Any]) -> float | None:
-    direct = _extract_nested(
-        record,
-        ("round_sum_ms",),
-        ("timing", "round_sum_ms"),
-        ("metrics", "round_sum_ms"),
-    )
-    fv = _as_float(direct)
+    fv = _as_float(_extract_nested(record, ("round_sum_ms",), ("timing", "round_sum_ms"), ("metrics", "round_sum_ms")))
     if fv is not None:
         return fv
-    rounds = _extract_nested(
-        record,
-        ("round_times_ms",),
-        ("timing", "round_times_ms"),
-        ("rounds_ms",),
-    )
+    rounds = _extract_nested(record, ("round_times_ms",), ("timing", "round_times_ms"), ("rounds_ms",))
     if isinstance(rounds, list) and rounds:
-        vals: list[float] = []
-        for item in rounds:
-            rv = _as_float(item)
-            if rv is None:
-                return None
-            vals.append(rv)
-        return sum(vals)
+        vals = [_as_float(item) for item in rounds]
+        return None if any(v is None for v in vals) else sum(vals)  # type: ignore[arg-type]
     return None
 
 
-def normalize_receipt(
-    record: dict[str, Any],
-    order_index: int,
-    metric_key: str = "decode_tok_s",
-) -> RunReceipt:
+def normalize_receipt(record: dict[str, Any], order_index: int, metric_key: str = "decode_tok_s") -> RunReceipt:
     """Normalize a raw JSON run dict from bench_swift_q4lite / swift_structural_search."""
-    run_id = str(record.get("run_id") or record.get("id") or f"run_{order_index}")
-    arm = _normalize_arm(
-        _extract_nested(record, ("arm",), ("variant",), ("role",), ("label",))
-    )
-    pair_id = _as_int(_extract_nested(record, ("pair_id",), ("pair",), ("pair_index",)))
-
-    raw_track = _extract_nested(record, ("track",), ("config", "track"))
-    track = str(raw_track).strip().upper() if isinstance(raw_track, str) and raw_track.strip() else None
-
-    decode_wall_ms = _as_float(
-        _extract_nested(
-            record,
-            ("decode_wall_ms",),
-            ("timing", "decode_wall_ms"),
-            ("metrics", "decode_wall_ms"),
-        )
-    )
-    round_sum_ms = _extract_round_sum_ms(record)
-
-    prompt_ids = _as_int_tuple(
-        _extract_nested(record, ("prompt_token_ids",), ("tokens", "prompt_ids"))
-    )
-    output_ids = _as_int_tuple(
-        _extract_nested(record, ("output_token_ids",), ("tokens", "output_ids"))
-    )
-
-    prompt_sha = _extract_nested(record, ("prompt_token_sha256",), ("tokens", "prompt_sha256"))
-    output_sha = _extract_nested(record, ("output_token_sha256",), ("tokens", "output_sha256"))
-    prompt_sha_s = str(prompt_sha) if isinstance(prompt_sha, str) and prompt_sha else None
-    output_sha_s = str(output_sha) if isinstance(output_sha, str) and output_sha else None
-
-    decode_tok_s = _as_float(
-        _extract_nested(
-            record,
-            (metric_key,),
-            ("metrics", metric_key),
-            ("decode_tok_s",),
-            ("decode_tps",),
-            ("metrics", "decode_tok_s"),
-        )
-    )
+    g = lambda *paths: _extract_nested(record, *paths)
+    raw_track = g(("track",), ("config", "track"))
+    decode_wall_ms = _as_float(g(("decode_wall_ms",), ("timing", "decode_wall_ms"), ("metrics", "decode_wall_ms")))
+    prompt_ids = _as_int_tuple(g(("prompt_token_ids",), ("tokens", "prompt_ids")))
+    output_ids = _as_int_tuple(g(("output_token_ids",), ("tokens", "output_ids")))
+    p_sha, o_sha = g(("prompt_token_sha256",), ("tokens", "prompt_sha256")), g(("output_token_sha256",), ("tokens", "output_sha256"))
+    decode_tok_s = _as_float(g((metric_key,), ("metrics", metric_key), ("decode_tok_s",), ("decode_tps",), ("metrics", "decode_tok_s")))
     if decode_tok_s is None and decode_wall_ms and decode_wall_ms > 0 and output_ids:
         decode_tok_s = len(output_ids) / (decode_wall_ms / 1000.0)
-
-    expert_cache_slots = _as_int(
-        _extract_nested(
-            record,
-            ("expert_cache_slots",),
-            ("expert_cache_slot_count",),
-            ("config", "expert_cache_slots"),
-            ("args", "expert_cache_slots"),
-        )
-    )
-    b_only_dispatch_receipts = _extract_dispatch_count(record)
-    ssd_spill_bytes = _as_int(
-        _extract_nested(
-            record,
-            ("ssd_spill_bytes",),
-            ("memory", "ssd_spill_bytes"),
-            ("telemetry", "ssd_spill_bytes"),
-        )
-    )
-    swap_bytes = _as_int(
-        _extract_nested(
-            record,
-            ("swap_bytes",),
-            ("memory", "swap_bytes"),
-            ("telemetry", "swap_bytes"),
-        )
-    )
-    delta_kld = _as_float(
-        _extract_nested(
-            record,
-            ("delta_kld",),
-            ("kld", "delta_kld"),
-            ("quality", "delta_kld"),
-        )
-    )
-    needle_score = _as_float(
-        _extract_nested(
-            record,
-            ("needle_score",),
-            ("needle_pass_rate",),
-            ("quality", "needle_score"),
-            ("quality", "needle_pass_rate"),
-        )
-    )
-    raw_needle_passed = _extract_nested(
-        record,
-        ("needle_passed",),
-        ("quality", "needle_passed"),
-    )
-    needle_passed = raw_needle_passed if isinstance(raw_needle_passed, bool) else None
-
+    raw_np = g(("needle_passed",), ("quality", "needle_passed"))
     return RunReceipt(
-        run_id=run_id,
-        arm=arm,
-        pair_id=pair_id,
+        run_id=str(record.get("run_id") or record.get("id") or f"run_{order_index}"),
+        arm=_normalize_arm(g(("arm",), ("variant",), ("role",), ("label",))),
+        pair_id=_as_int(g(("pair_id",), ("pair",), ("pair_index",))),
         order_index=order_index,
-        track=track,
+        track=str(raw_track).strip().upper() if isinstance(raw_track, str) and raw_track.strip() else None,
         decode_tok_s=decode_tok_s,
         decode_wall_ms=decode_wall_ms,
-        round_sum_ms=round_sum_ms,
-        expert_cache_slots=expert_cache_slots,
-        b_only_dispatch_receipts=b_only_dispatch_receipts,
-        ssd_spill_bytes=ssd_spill_bytes,
-        swap_bytes=swap_bytes,
+        round_sum_ms=_extract_round_sum_ms(record),
+        expert_cache_slots=_as_int(g(("expert_cache_slots",), ("expert_cache_slot_count",), ("config", "expert_cache_slots"), ("args", "expert_cache_slots"))),
+        b_only_dispatch_receipts=_extract_dispatch_count(record),
+        ssd_spill_bytes=_as_int(g(("ssd_spill_bytes",), ("memory", "ssd_spill_bytes"), ("telemetry", "ssd_spill_bytes"))),
+        swap_bytes=_as_int(g(("swap_bytes",), ("memory", "swap_bytes"), ("telemetry", "swap_bytes"))),
         prompt_token_ids=prompt_ids,
         output_token_ids=output_ids,
-        prompt_token_sha256=prompt_sha_s,
-        output_token_sha256=output_sha_s,
-        delta_kld=delta_kld,
-        needle_score=needle_score,
-        needle_passed=needle_passed,
+        prompt_token_sha256=str(p_sha) if isinstance(p_sha, str) and p_sha else None,
+        output_token_sha256=str(o_sha) if isinstance(o_sha, str) and o_sha else None,
+        delta_kld=_as_float(g(("delta_kld",), ("kld", "delta_kld"), ("quality", "delta_kld"))),
+        needle_score=_as_float(g(("needle_score",), ("needle_pass_rate",), ("quality", "needle_score"), ("quality", "needle_pass_rate"))),
+        needle_passed=raw_np if isinstance(raw_np, bool) else None,
     )
 
 
@@ -527,60 +394,28 @@ def _pair_runs(runs: Sequence[RunReceipt]) -> tuple[list[tuple[RunReceipt, RunRe
     unknown = [r for r in runs if r.arm not in {"A", "B"}]
 
     for r in unknown:
-        violations.append(
-            Violation(
-                code="INVALID_ARM",
-                message=f"Run '{r.run_id}' has unrecognized arm '{r.arm}' (expected A or B).",
-                run_id=r.run_id,
-            )
-        )
-
+        violations.append(Violation("INVALID_ARM", f"Run '{r.run_id}' has unrecognized arm '{r.arm}' (expected A or B).", r.run_id))
     if len(a_runs) != len(b_runs):
-        violations.append(
-            Violation(
-                code="UNBALANCED_ARMS",
-                message=f"Unbalanced arm counts: A={len(a_runs)}, B={len(b_runs)}.",
-            )
-        )
+        violations.append(Violation("UNBALANCED_ARMS", f"Unbalanced arm counts: A={len(a_runs)}, B={len(b_runs)}."))
         return [], violations
-
     if not a_runs:
-        violations.append(
-            Violation(
-                code="EMPTY_RECEIPTS",
-                message="No A/B run receipts found.",
-            )
-        )
+        violations.append(Violation("EMPTY_RECEIPTS", "No A/B run receipts found."))
         return [], violations
-
     if all(r.pair_id is not None for r in runs):
-        a_by_pair: dict[int, list[RunReceipt]] = {}
-        b_by_pair: dict[int, list[RunReceipt]] = {}
+        a_by, b_by = {}, {}
         for r in a_runs:
-            assert r.pair_id is not None
-            a_by_pair.setdefault(r.pair_id, []).append(r)
+            a_by.setdefault(r.pair_id, []).append(r)
         for r in b_runs:
-            assert r.pair_id is not None
-            b_by_pair.setdefault(r.pair_id, []).append(r)
-
-        all_pair_ids = sorted(set(a_by_pair.keys()) | set(b_by_pair.keys()))
+            b_by.setdefault(r.pair_id, []).append(r)
         pairs: list[tuple[RunReceipt, RunReceipt]] = []
-        for pid in all_pair_ids:
-            alist = a_by_pair.get(pid, [])
-            blist = b_by_pair.get(pid, [])
-            if len(alist) != 1 or len(blist) != 1:
-                violations.append(
-                    Violation(
-                        code="BROKEN_PAIR_ID",
-                        message=f"pair_id={pid} must contain exactly 1 A and 1 B (got A={len(alist)}, B={len(blist)}).",
-                    )
-                )
+        for pid in sorted(set(a_by) | set(b_by)):
+            al, bl = a_by.get(pid, []), b_by.get(pid, [])
+            if len(al) != 1 or len(bl) != 1:
+                violations.append(Violation("BROKEN_PAIR_ID", f"pair_id={pid} must contain exactly 1 A and 1 B (got A={len(al)}, B={len(bl)})."))
             else:
-                pairs.append((alist[0], blist[0]))
+                pairs.append((al[0], bl[0]))
         return pairs, violations
-
-    pairs = list(zip(a_runs, b_runs))
-    return pairs, violations
+    return list(zip(a_runs, b_runs)), violations
 
 
 def _check_abba_sequence(runs: Sequence[RunReceipt]) -> Violation | None:
@@ -613,22 +448,7 @@ def _resolve_track(runs: Sequence[RunReceipt], top_track: str | None, config: Ve
 
 
 def _empty_stats() -> StatsSummary:
-    return StatsSummary(
-        pair_count=0,
-        paired_ratios=(),
-        geomean_ratio=None,
-        median_ratio=None,
-        overall_median_ratio=None,
-        a_median=None,
-        b_median=None,
-        wins=0,
-        losses=0,
-        ties=0,
-        sign_consistency=None,
-        mann_whitney_u=None,
-        mann_whitney_p_two_sided=None,
-        rank_biserial=None,
-    )
+    return StatsSummary(0, (), None, None, None, None, None, 0, 0, 0, None, None, None, None)
 
 
 def verify_abba_payload(
@@ -643,336 +463,112 @@ def verify_abba_payload(
     track = _resolve_track(runs, top_track, cfg)
 
     violations: list[Violation] = []
+    def _add(code: str, msg: str, rid: str | None = None) -> None:
+        violations.append(Violation(code=code, message=msg, run_id=rid))
 
     if not runs:
-        violations.append(
-            Violation(code="EMPTY_RECEIPTS", message="Input payload contains no run receipts.")
-        )
+        _add("EMPTY_RECEIPTS", "Input payload contains no run receipts.")
         return VerificationReport(
-            verdict=VERDICT_INVALID,
-            exit_code=EXIT_CODES[VERDICT_INVALID],
-            track=track,
-            reason="No run receipts found in input.",
-            violations=tuple(violations),
-            stats=_empty_stats(),
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            VERDICT_INVALID, EXIT_CODES[VERDICT_INVALID], track,
+            "No run receipts found in input.", tuple(violations), _empty_stats(),
+            (time.perf_counter() - t0) * 1000.0,
         )
 
-    if cfg.require_abba_order:
-        order_err = _check_abba_sequence(runs)
-        if order_err is not None:
-            violations.append(order_err)
+    if cfg.require_abba_order and (order_err := _check_abba_sequence(runs)) is not None:
+        violations.append(order_err)
 
     pairs, pair_violations = _pair_runs(runs)
     violations.extend(pair_violations)
-
     if len(pairs) < cfg.min_pairs:
-        violations.append(
-            Violation(
-                code="INSUFFICIENT_PAIRS",
-                message=f"Found {len(pairs)} paired runs, fewer than required min_pairs={cfg.min_pairs}.",
-            )
-        )
+        _add("INSUFFICIENT_PAIRS", f"Found {len(pairs)} paired runs, fewer than required min_pairs={cfg.min_pairs}.")
 
     # 1. Per-run hard physical invariants.
     observed_slots: dict[int, list[str]] = {}
     for r in runs:
         if r.decode_tok_s is None or r.decode_tok_s <= 0.0:
-            violations.append(
-                Violation(
-                    code="INVALID_THROUGHPUT",
-                    message=f"Run '{r.run_id}' missing or non-positive '{cfg.metric_key}' ({r.decode_tok_s}).",
-                    run_id=r.run_id,
-                )
-            )
-
+            _add("INVALID_THROUGHPUT", f"Run '{r.run_id}' missing or non-positive '{cfg.metric_key}' ({r.decode_tok_s}).", r.run_id)
         if r.expert_cache_slots is None or r.expert_cache_slots < 0:
-            violations.append(
-                Violation(
-                    code="MISSING_EXPERT_CACHE_SLOTS",
-                    message=f"Run '{r.run_id}' missing valid expert_cache_slots.",
-                    run_id=r.run_id,
-                )
-            )
+            _add("MISSING_EXPERT_CACHE_SLOTS", f"Run '{r.run_id}' missing valid expert_cache_slots.", r.run_id)
         else:
             observed_slots.setdefault(r.expert_cache_slots, []).append(r.run_id)
 
-        if r.ssd_spill_bytes is None:
-            violations.append(
-                Violation(
-                    code="MISSING_SSD_SPILL_TELEMETRY",
-                    message=f"Run '{r.run_id}' missing ssd_spill_bytes telemetry.",
-                    run_id=r.run_id,
-                )
-            )
-        elif r.ssd_spill_bytes != 0:
-            violations.append(
-                Violation(
-                    code="SSD_SPILL_DETECTED",
-                    message=f"Run '{r.run_id}' reported ssd_spill_bytes={r.ssd_spill_bytes} (hard invariant: 0).",
-                    run_id=r.run_id,
-                )
-            )
+        for val, field, miss_code, det_code in (
+            (r.ssd_spill_bytes, "ssd_spill_bytes", "MISSING_SSD_SPILL_TELEMETRY", "SSD_SPILL_DETECTED"),
+            (r.swap_bytes, "swap_bytes", "MISSING_SWAP_TELEMETRY", "SWAP_DETECTED"),
+        ):
+            if val is None:
+                _add(miss_code, f"Run '{r.run_id}' missing {field} telemetry.", r.run_id)
+            elif val != 0:
+                _add(det_code, f"Run '{r.run_id}' reported {field}={val} (hard invariant: 0).", r.run_id)
 
-        if r.swap_bytes is None:
-            violations.append(
-                Violation(
-                    code="MISSING_SWAP_TELEMETRY",
-                    message=f"Run '{r.run_id}' missing swap_bytes telemetry.",
-                    run_id=r.run_id,
-                )
-            )
-        elif r.swap_bytes != 0:
-            violations.append(
-                Violation(
-                    code="SWAP_DETECTED",
-                    message=f"Run '{r.run_id}' reported swap_bytes={r.swap_bytes} (hard invariant: 0).",
-                    run_id=r.run_id,
-                )
-            )
-
-        if r.arm == "B":
-            if r.b_only_dispatch_receipts is None or r.b_only_dispatch_receipts <= 0:
-                violations.append(
-                    Violation(
-                        code="MISSING_DISPATCH_RECEIPT",
-                        message=(
-                            f"Candidate run '{r.run_id}' must witness b_only_dispatch_receipts > 0 "
-                            f"(got {r.b_only_dispatch_receipts})."
-                        ),
-                        run_id=r.run_id,
-                    )
-                )
-        elif r.arm == "A":
-            if r.b_only_dispatch_receipts is not None and r.b_only_dispatch_receipts > 0:
-                violations.append(
-                    Violation(
-                        code="CONTAMINATED_BASELINE_RECEIPT",
-                        message=(
-                            f"Baseline run '{r.run_id}' witnessed B-only dispatch receipts "
-                            f"({r.b_only_dispatch_receipts} > 0)."
-                        ),
-                        run_id=r.run_id,
-                    )
-                )
+        if r.arm == "B" and (r.b_only_dispatch_receipts is None or r.b_only_dispatch_receipts <= 0):
+            _add("MISSING_DISPATCH_RECEIPT", f"Candidate run '{r.run_id}' must witness b_only_dispatch_receipts > 0 (got {r.b_only_dispatch_receipts}).", r.run_id)
+        elif r.arm == "A" and r.b_only_dispatch_receipts is not None and r.b_only_dispatch_receipts > 0:
+            _add("CONTAMINATED_BASELINE_RECEIPT", f"Baseline run '{r.run_id}' witnessed B-only dispatch receipts ({r.b_only_dispatch_receipts} > 0).", r.run_id)
 
         if r.decode_wall_ms is not None and r.round_sum_ms is not None:
             if r.decode_wall_ms <= 0.0:
-                violations.append(
-                    Violation(
-                        code="INVALID_WALL_TIME",
-                        message=f"Run '{r.run_id}' has non-positive decode_wall_ms={r.decode_wall_ms}.",
-                        run_id=r.run_id,
-                    )
-                )
+                _add("INVALID_WALL_TIME", f"Run '{r.run_id}' has non-positive decode_wall_ms={r.decode_wall_ms}.", r.run_id)
             else:
                 gap_ratio = abs(r.decode_wall_ms - r.round_sum_ms) / r.decode_wall_ms
                 if gap_ratio > cfg.max_wall_round_gap_ratio:
-                    violations.append(
-                        Violation(
-                            code="WALL_ROUND_GAP_EXCEEDED",
-                            message=(
-                                f"Run '{r.run_id}' decode_wall_ms={r.decode_wall_ms:.2f} vs "
-                                f"round_sum_ms={r.round_sum_ms:.2f} gap={gap_ratio:.2%} > "
-                                f"{cfg.max_wall_round_gap_ratio:.2%}."
-                            ),
-                            run_id=r.run_id,
-                        )
-                    )
+                    _add("WALL_ROUND_GAP_EXCEEDED", f"Run '{r.run_id}' decode_wall_ms={r.decode_wall_ms:.2f} vs round_sum_ms={r.round_sum_ms:.2f} gap={gap_ratio:.2%} > {cfg.max_wall_round_gap_ratio:.2%}.", r.run_id)
 
     if len(observed_slots) > 1:
-        slot_summary = ", ".join(
-            f"{slots} ({','.join(rids)})" for slots, rids in sorted(observed_slots.items())
-        )
-        violations.append(
-            Violation(
-                code="EXPERT_CACHE_SLOT_MISMATCH",
-                message=f"Mismatched expert_cache_slots across runs: {slot_summary}.",
-            )
-        )
+        slot_summary = ", ".join(f"{slots} ({','.join(rids)})" for slots, rids in sorted(observed_slots.items()))
+        _add("EXPERT_CACHE_SLOT_MISMATCH", f"Mismatched expert_cache_slots across runs: {slot_summary}.")
 
     # 2. Pairwise correctness invariants (Track A exact tokens + KLD=0; Track B KLD + Needle).
-    for idx, (a_run, b_run) in enumerate(pairs):
-        if a_run.prompt_token_ids is not None and b_run.prompt_token_ids is not None:
-            if not a_run.prompt_token_ids:
-                violations.append(
-                    Violation(
-                        code="EMPTY_PROMPT_TOKENS",
-                        message=f"Pair {idx} ('{a_run.run_id}') has empty prompt_token_ids.",
-                        run_id=a_run.run_id,
-                    )
-                )
-            elif a_run.prompt_token_ids != b_run.prompt_token_ids:
-                violations.append(
-                    Violation(
-                        code="PROMPT_TOKEN_MISMATCH",
-                        message=(
-                            f"Pair {idx} ('{a_run.run_id}' vs '{b_run.run_id}') prompt_token_ids differ."
-                        ),
-                        run_id=b_run.run_id,
-                    )
-                )
-        elif a_run.prompt_token_sha256 and b_run.prompt_token_sha256:
-            if a_run.prompt_token_sha256 != b_run.prompt_token_sha256:
-                violations.append(
-                    Violation(
-                        code="PROMPT_TOKEN_MISMATCH",
-                        message=(
-                            f"Pair {idx} ('{a_run.run_id}' vs '{b_run.run_id}') prompt_token_sha256 differ."
-                        ),
-                        run_id=b_run.run_id,
-                    )
-                )
+    def _check_tokens(kind: str, idx: int, a_run: RunReceipt, b_run: RunReceipt, prefix: str = "") -> None:
+        a_ids, b_ids = getattr(a_run, f"{kind}_token_ids"), getattr(b_run, f"{kind}_token_ids")
+        a_sha, b_sha = getattr(a_run, f"{kind}_token_sha256"), getattr(b_run, f"{kind}_token_sha256")
+        ku = kind.upper()
+        if a_ids is not None and b_ids is not None:
+            if not a_ids:
+                _add(f"EMPTY_{ku}_TOKENS", f"Pair {idx} ('{a_run.run_id}') has empty {kind}_token_ids.", a_run.run_id)
+            elif a_ids != b_ids:
+                _add(f"{ku}_TOKEN_MISMATCH", f"{prefix}Pair {idx} ('{a_run.run_id}' vs '{b_run.run_id}') {kind}_token_ids differ.", b_run.run_id)
+        elif a_sha and b_sha:
+            if a_sha != b_sha:
+                _add(f"{ku}_TOKEN_MISMATCH", f"{prefix}Pair {idx} ('{a_run.run_id}' vs '{b_run.run_id}') {kind}_token_sha256 differ.", b_run.run_id)
         else:
-            violations.append(
-                Violation(
-                    code="MISSING_PROMPT_TOKENS",
-                    message=f"Pair {idx} ('{a_run.run_id}' vs '{b_run.run_id}') missing prompt_token_ids/sha256.",
-                    run_id=b_run.run_id,
-                )
-            )
+            _add(f"MISSING_{ku}_TOKENS", f"{prefix}Pair {idx} ('{a_run.run_id}' vs '{b_run.run_id}') missing {kind}_token_ids/sha256.", b_run.run_id)
 
+    for idx, (a_run, b_run) in enumerate(pairs):
+        _check_tokens("prompt", idx, a_run, b_run)
         if track == "A":
-            if a_run.output_token_ids is not None and b_run.output_token_ids is not None:
-                if not a_run.output_token_ids:
-                    violations.append(
-                        Violation(
-                            code="EMPTY_OUTPUT_TOKENS",
-                            message=f"Pair {idx} ('{a_run.run_id}') has empty output_token_ids.",
-                            run_id=a_run.run_id,
-                        )
-                    )
-                elif a_run.output_token_ids != b_run.output_token_ids:
-                    violations.append(
-                        Violation(
-                            code="OUTPUT_TOKEN_MISMATCH",
-                            message=(
-                                f"Track A pair {idx} ('{a_run.run_id}' vs '{b_run.run_id}') "
-                                f"output_token_ids differ."
-                            ),
-                            run_id=b_run.run_id,
-                        )
-                    )
-            elif a_run.output_token_sha256 and b_run.output_token_sha256:
-                if a_run.output_token_sha256 != b_run.output_token_sha256:
-                    violations.append(
-                        Violation(
-                            code="OUTPUT_TOKEN_MISMATCH",
-                            message=(
-                                f"Track A pair {idx} ('{a_run.run_id}' vs '{b_run.run_id}') "
-                                f"output_token_sha256 differ."
-                            ),
-                            run_id=b_run.run_id,
-                        )
-                    )
-            else:
-                violations.append(
-                    Violation(
-                        code="MISSING_OUTPUT_TOKENS",
-                        message=f"Track A pair {idx} ('{a_run.run_id}' vs '{b_run.run_id}') missing output_token_ids/sha256.",
-                        run_id=b_run.run_id,
-                    )
-                )
-
+            _check_tokens("output", idx, a_run, b_run, prefix="Track A ")
             if b_run.delta_kld is not None and b_run.delta_kld > cfg.track_a_max_delta_kld:
-                violations.append(
-                    Violation(
-                        code="KLD_DRIFT",
-                        message=(
-                            f"Track A run '{b_run.run_id}' delta_kld={b_run.delta_kld:.6g} > "
-                            f"{cfg.track_a_max_delta_kld:.6g}."
-                        ),
-                        run_id=b_run.run_id,
-                    )
-                )
+                _add("KLD_DRIFT", f"Track A run '{b_run.run_id}' delta_kld={b_run.delta_kld:.6g} > {cfg.track_a_max_delta_kld:.6g}.", b_run.run_id)
         else:
             if b_run.delta_kld is None:
-                violations.append(
-                    Violation(
-                        code="MISSING_KLD_METRIC",
-                        message=f"Track B run '{b_run.run_id}' missing delta_kld.",
-                        run_id=b_run.run_id,
-                    )
-                )
+                _add("MISSING_KLD_METRIC", f"Track B run '{b_run.run_id}' missing delta_kld.", b_run.run_id)
             elif b_run.delta_kld > cfg.track_b_max_delta_kld:
-                violations.append(
-                    Violation(
-                        code="KLD_DRIFT",
-                        message=(
-                            f"Track B run '{b_run.run_id}' delta_kld={b_run.delta_kld:.6g} > "
-                            f"{cfg.track_b_max_delta_kld:.6g}."
-                        ),
-                        run_id=b_run.run_id,
-                    )
-                )
-
+                _add("KLD_DRIFT", f"Track B run '{b_run.run_id}' delta_kld={b_run.delta_kld:.6g} > {cfg.track_b_max_delta_kld:.6g}.", b_run.run_id)
             if b_run.needle_passed is False:
-                violations.append(
-                    Violation(
-                        code="NEEDLE_FAILED",
-                        message=f"Track B run '{b_run.run_id}' reported needle_passed=False.",
-                        run_id=b_run.run_id,
-                    )
-                )
+                _add("NEEDLE_FAILED", f"Track B run '{b_run.run_id}' reported needle_passed=False.", b_run.run_id)
             elif b_run.needle_score is not None:
                 if b_run.needle_score < cfg.track_b_min_needle:
-                    violations.append(
-                        Violation(
-                            code="NEEDLE_BELOW_THRESHOLD",
-                            message=(
-                                f"Track B run '{b_run.run_id}' needle_score={b_run.needle_score:.4f} < "
-                                f"{cfg.track_b_min_needle:.4f}."
-                            ),
-                            run_id=b_run.run_id,
-                        )
-                    )
+                    _add("NEEDLE_BELOW_THRESHOLD", f"Track B run '{b_run.run_id}' needle_score={b_run.needle_score:.4f} < {cfg.track_b_min_needle:.4f}.", b_run.run_id)
             elif b_run.needle_passed is None:
-                violations.append(
-                    Violation(
-                        code="MISSING_NEEDLE_METRIC",
-                        message=f"Track B run '{b_run.run_id}' missing needle_score / needle_passed.",
-                        run_id=b_run.run_id,
-                    )
-                )
+                _add("MISSING_NEEDLE_METRIC", f"Track B run '{b_run.run_id}' missing needle_score / needle_passed.", b_run.run_id)
 
     # 3. Paired statistics.
-    valid_pairs = [
-        (a, b)
-        for a, b in pairs
-        if a.decode_tok_s is not None
-        and a.decode_tok_s > 0.0
-        and b.decode_tok_s is not None
-        and b.decode_tok_s > 0.0
-    ]
+    valid_pairs = [(a, b) for a, b in pairs if a.decode_tok_s and a.decode_tok_s > 0.0 and b.decode_tok_s and b.decode_tok_s > 0.0]
     if valid_pairs:
         a_vals = [float(a.decode_tok_s) for a, _ in valid_pairs]  # type: ignore[arg-type]
         b_vals = [float(b.decode_tok_s) for _, b in valid_pairs]  # type: ignore[arg-type]
         ratios = [b / a for a, b in zip(a_vals, b_vals)]
-        geomean_ratio = math.exp(sum(math.log(r) for r in ratios) / len(ratios))
-        median_ratio = float(statistics.median(ratios))
-        a_med = float(statistics.median(a_vals))
-        b_med = float(statistics.median(b_vals))
-        overall_median_ratio = b_med / a_med
-        wins = sum(1 for r in ratios if r > 1.0)
-        losses = sum(1 for r in ratios if r < 1.0)
-        ties = sum(1 for r in ratios if r == 1.0)
-        sign_consistency = wins / len(ratios)
+        a_med, b_med = float(statistics.median(a_vals)), float(statistics.median(b_vals))
+        wins, losses, ties = sum(r > 1.0 for r in ratios), sum(r < 1.0 for r in ratios), sum(r == 1.0 for r in ratios)
         u_b, p_val, rank_biserial = mann_whitney_u_test(b_vals, a_vals)
         stats = StatsSummary(
-            pair_count=len(valid_pairs),
-            paired_ratios=tuple(ratios),
-            geomean_ratio=geomean_ratio,
-            median_ratio=median_ratio,
-            overall_median_ratio=overall_median_ratio,
-            a_median=a_med,
-            b_median=b_med,
-            wins=wins,
-            losses=losses,
-            ties=ties,
-            sign_consistency=sign_consistency,
-            mann_whitney_u=u_b,
-            mann_whitney_p_two_sided=p_val,
-            rank_biserial=rank_biserial,
+            pair_count=len(valid_pairs), paired_ratios=tuple(ratios),
+            geomean_ratio=math.exp(sum(math.log(r) for r in ratios) / len(ratios)),
+            median_ratio=float(statistics.median(ratios)), overall_median_ratio=b_med / a_med,
+            a_median=a_med, b_median=b_med, wins=wins, losses=losses, ties=ties,
+            sign_consistency=wins / len(ratios), mann_whitney_u=u_b,
+            mann_whitney_p_two_sided=p_val, rank_biserial=rank_biserial,
         )
     else:
         stats = _empty_stats()
@@ -983,59 +579,24 @@ def verify_abba_payload(
         codes = ", ".join(dict.fromkeys(v.code for v in violations))
         reason = f"Failed {len(violations)} hard invariant(s): {codes}."
     else:
-        assert stats.geomean_ratio is not None
-        assert stats.median_ratio is not None
-        assert stats.sign_consistency is not None
-        assert stats.rank_biserial is not None
-
+        assert stats.geomean_ratio is not None and stats.median_ratio is not None
+        assert stats.sign_consistency is not None and stats.rank_biserial is not None
         required_sign = 1.0 if stats.pair_count <= 3 else cfg.min_sign_consistency
         loss_consistency = stats.losses / stats.pair_count
-
-        if (
-            stats.geomean_ratio >= cfg.promote_min_ratio
-            and stats.median_ratio >= cfg.promote_min_ratio
-            and stats.sign_consistency >= required_sign
-            and stats.rank_biserial > 0.0
-        ):
+        pct = (stats.geomean_ratio - 1.0) * 100.0
+        if stats.geomean_ratio >= cfg.promote_min_ratio and stats.median_ratio >= cfg.promote_min_ratio and stats.sign_consistency >= required_sign and stats.rank_biserial > 0.0:
             verdict = VERDICT_PROMOTE
-            pct = (stats.geomean_ratio - 1.0) * 100.0
-            reason = (
-                f"Consistent speedup: geomean={stats.geomean_ratio:.4f}x ({pct:+.2f}%), "
-                f"median={stats.median_ratio:.4f}x, wins={stats.wins}/{stats.pair_count}, "
-                f"r_rb={stats.rank_biserial:+.2f}."
-            )
-        elif (
-            stats.geomean_ratio <= cfg.reject_max_ratio
-            or (
-                stats.median_ratio <= cfg.reject_max_ratio
-                and loss_consistency >= required_sign
-                and stats.rank_biserial < 0.0
-            )
-        ):
+            reason = f"Consistent speedup: geomean={stats.geomean_ratio:.4f}x ({pct:+.2f}%), median={stats.median_ratio:.4f}x, wins={stats.wins}/{stats.pair_count}, r_rb={stats.rank_biserial:+.2f}."
+        elif stats.geomean_ratio <= cfg.reject_max_ratio or (stats.median_ratio <= cfg.reject_max_ratio and loss_consistency >= required_sign and stats.rank_biserial < 0.0):
             verdict = VERDICT_REJECT
-            pct = (stats.geomean_ratio - 1.0) * 100.0
-            reason = (
-                f"Candidate regressed: geomean={stats.geomean_ratio:.4f}x ({pct:+.2f}%), "
-                f"median={stats.median_ratio:.4f}x, losses={stats.losses}/{stats.pair_count}, "
-                f"r_rb={stats.rank_biserial:+.2f}."
-            )
+            reason = f"Candidate regressed: geomean={stats.geomean_ratio:.4f}x ({pct:+.2f}%), median={stats.median_ratio:.4f}x, losses={stats.losses}/{stats.pair_count}, r_rb={stats.rank_biserial:+.2f}."
         else:
             verdict = VERDICT_HOLD
-            pct = (stats.geomean_ratio - 1.0) * 100.0
-            reason = (
-                f"Inconclusive / noise band: geomean={stats.geomean_ratio:.4f}x ({pct:+.2f}%), "
-                f"median={stats.median_ratio:.4f}x, wins={stats.wins}/{stats.pair_count}, "
-                f"r_rb={stats.rank_biserial:+.2f}. Collect additional ABBA pairs."
-            )
+            reason = f"Inconclusive / noise band: geomean={stats.geomean_ratio:.4f}x ({pct:+.2f}%), median={stats.median_ratio:.4f}x, wins={stats.wins}/{stats.pair_count}, r_rb={stats.rank_biserial:+.2f}. Collect additional ABBA pairs."
 
     return VerificationReport(
-        verdict=verdict,
-        exit_code=EXIT_CODES[verdict],
-        track=track,
-        reason=reason,
-        violations=tuple(violations),
-        stats=stats,
-        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        verdict=verdict, exit_code=EXIT_CODES[verdict], track=track, reason=reason,
+        violations=tuple(violations), stats=stats, elapsed_ms=(time.perf_counter() - t0) * 1000.0,
     )
 
 
@@ -1082,88 +643,27 @@ def format_human_report(report: VerificationReport) -> str:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Sub-second Physical ABBA Receipt & Invariant Verifier for strata-RX7800XT."
-    )
-    parser.add_argument(
-        "inputs",
-        nargs="+",
-        type=Path,
-        help="Path(s) to a combined ABBA JSON receipt file or multiple per-run JSON files.",
-    )
-    parser.add_argument(
-        "--track",
-        choices=("auto", "A", "B"),
-        default="auto",
-        help="Verification track: A (exact token IDs, Delta-KLD=0), B (KLD + Needle), or auto.",
-    )
-    parser.add_argument(
-        "--min-pairs",
-        type=int,
-        default=2,
-        help="Minimum number of A/B pairs required (default: 2 for ABBA).",
-    )
-    parser.add_argument(
-        "--promote-min-ratio",
-        type=float,
-        default=1.02,
-        help="Minimum B/A geomean & median ratio for PROMOTE_CANDIDATE (default: 1.02).",
-    )
-    parser.add_argument(
-        "--reject-max-ratio",
-        type=float,
-        default=0.99,
-        help="Maximum B/A ratio for REJECT_SLOWER (default: 0.99).",
-    )
-    parser.add_argument(
-        "--max-kld",
-        type=float,
-        default=None,
-        help="Override Delta-KLD ceiling (defaults: 0.0 for Track A, 0.01 for Track B).",
-    )
-    parser.add_argument(
-        "--min-needle",
-        type=float,
-        default=0.95,
-        help="Minimum Needle pass rate / score for Track B (default: 0.95).",
-    )
-    parser.add_argument(
-        "--max-wall-round-gap",
-        type=float,
-        default=0.05,
-        help="Maximum allowed |decode_wall_ms - round_sum_ms| / decode_wall_ms ratio (default: 0.05).",
-    )
-    parser.add_argument(
-        "--require-abba-order",
-        action="store_true",
-        help="Enforce strict A, B, B, A ordering across runs.",
-    )
-    parser.add_argument(
-        "--metric",
-        default="decode_tok_s",
-        help="Throughput metric key to evaluate (default: decode_tok_s).",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        dest="json_output",
-        help="Emit machine-readable JSON report to stdout.",
-    )
-    return parser
+    p = argparse.ArgumentParser(description="Sub-second Physical ABBA Receipt & Invariant Verifier for strata-RX7800XT.")
+    p.add_argument("inputs", nargs="+", type=Path, help="Path(s) to a combined ABBA JSON receipt file or multiple per-run JSON files.")
+    p.add_argument("--track", choices=("auto", "A", "B"), default="auto", help="Verification track: A (exact token IDs, Delta-KLD=0), B (KLD + Needle), or auto.")
+    p.add_argument("--min-pairs", type=int, default=2, help="Minimum number of A/B pairs required (default: 2 for ABBA).")
+    p.add_argument("--promote-min-ratio", type=float, default=1.02, help="Minimum B/A geomean & median ratio for PROMOTE_CANDIDATE (default: 1.02).")
+    p.add_argument("--reject-max-ratio", type=float, default=0.99, help="Maximum B/A ratio for REJECT_SLOWER (default: 0.99).")
+    p.add_argument("--max-kld", type=float, default=None, help="Override Delta-KLD ceiling (defaults: 0.0 for Track A, 0.01 for Track B).")
+    p.add_argument("--min-needle", type=float, default=0.95, help="Minimum Needle pass rate / score for Track B (default: 0.95).")
+    p.add_argument("--max-wall-round-gap", type=float, default=0.05, help="Maximum allowed |decode_wall_ms - round_sum_ms| / decode_wall_ms ratio (default: 0.05).")
+    p.add_argument("--require-abba-order", action="store_true", help="Enforce strict A, B, B, A ordering across runs.")
+    p.add_argument("--metric", default="decode_tok_s", help="Throughput metric key to evaluate (default: decode_tok_s).")
+    p.add_argument("--json", action="store_true", dest="json_output", help="Emit machine-readable JSON report to stdout.")
+    return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_arg_parser()
-    args = parser.parse_args(argv)
-
+    args = build_arg_parser().parse_args(argv)
     try:
         payload = load_payload_from_paths(args.inputs)
     except (OSError, json.JSONDecodeError) as exc:
-        err = {
-            "verdict": VERDICT_INVALID,
-            "exit_code": EXIT_CODES[VERDICT_INVALID],
-            "error": f"Failed to read input receipt JSON: {exc}",
-        }
+        err = {"verdict": VERDICT_INVALID, "exit_code": EXIT_CODES[VERDICT_INVALID], "error": f"Failed to read input receipt JSON: {exc}"}
         if args.json_output:
             print(json.dumps(err, indent=2))
         else:
@@ -1171,23 +671,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_CODES[VERDICT_INVALID]
 
     cfg = VerifierConfig(
-        track=args.track,
-        min_pairs=args.min_pairs,
-        promote_min_ratio=args.promote_min_ratio,
-        reject_max_ratio=args.reject_max_ratio,
+        track=args.track, min_pairs=args.min_pairs,
+        promote_min_ratio=args.promote_min_ratio, reject_max_ratio=args.reject_max_ratio,
         track_a_max_delta_kld=0.0 if args.max_kld is None else args.max_kld,
         track_b_max_delta_kld=0.01 if args.max_kld is None else args.max_kld,
-        track_b_min_needle=args.min_needle,
-        max_wall_round_gap_ratio=args.max_wall_round_gap,
-        require_abba_order=args.require_abba_order,
-        metric_key=args.metric,
+        track_b_min_needle=args.min_needle, max_wall_round_gap_ratio=args.max_wall_round_gap,
+        require_abba_order=args.require_abba_order, metric_key=args.metric,
     )
-
     report = verify_abba_payload(payload, cfg)
-    if args.json_output:
-        print(json.dumps(report.to_dict(), indent=2))
-    else:
-        print(format_human_report(report))
+    print(json.dumps(report.to_dict(), indent=2) if args.json_output else format_human_report(report))
     return report.exit_code
 
 

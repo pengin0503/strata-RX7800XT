@@ -49,8 +49,9 @@ struct PreparedCost {
 
     // Computes ((dense + cpu) + sync) for k_eff in [0, K_MAX].
     inline double base_ms(int k_eff) const noexcept {
-        const int n = k_eff + 1;
-        const size_t idx = static_cast<size_t>(k_eff);
+        const int k_clamped = std::clamp(k_eff, 0, K_MAX);
+        const int n = k_clamped + 1;
+        const size_t idx = static_cast<size_t>(k_clamped);
         const double dense = dense_ms * sanitize_nonneg(model.dense_ratio[idx]);
         const double raw_u = model.distinct_ratio[idx];
         const double u = std::isfinite(raw_u) ? std::max(kMinStepMs, raw_u) : 1.0;
@@ -100,11 +101,12 @@ Controller::Controller(CostModel cost, double min_gain, double ema)
 double Controller::expected(const double* p, int k, bool same) {
     if (p == nullptr || k <= 0) return 1.0;
     const int k_eff = std::clamp(k, 0, K_MAX);
+    const double p0 = same ? sanitize_unit(p[0], 0.0) : 0.0;
     double e = 1.0, run = 1.0;                                // the verify pass always commits one token
     for (int i = 0; i < k_eff; ++i) {
-        const double raw = same ? p[0] : p[i];
-        const double pi = sanitize_unit(raw, 0.0);
+        const double pi = same ? p0 : sanitize_unit(p[i], 0.0);
         run *= pi;
+        if (run == 0.0) break;
         e += run;
     }
     return std::isfinite(e) ? e : 1.0;
@@ -124,7 +126,8 @@ Choice Controller::choose(int lookup_available, int lookup_match, bool mtp_ready
     };
 
     const int lk = std::clamp(lookup_available, 0, K_MAX);
-    double cached_base[K_MAX + 1];
+    if (lk == 0 && !mtp_ready) return best;
+    double cached_base[K_MAX + 1] = {};
     if (lk > 0) {
         const double q = sanitize_unit(lookup_q_[static_cast<size_t>(bucket(lookup_match))], 0.0);
         double e = 1.0, run = 1.0;
@@ -132,7 +135,7 @@ Choice Controller::choose(int lookup_available, int lookup_match, bool mtp_ready
             run *= q;
             e += run;
             const double b = pc.base_ms(k);
-            cached_base[k] = b;
+            if (mtp_ready) cached_base[k] = b;
             consider_dt(Source::Lookup, k, e, PreparedCost::finish_ms(b, k, pc.lookup_draft_ms));
         }
     }
@@ -158,7 +161,9 @@ void Controller::observe(const Choice& c, int accepted, int lookup_match) {
     if ((c.source != Source::Mtp && c.source != Source::Lookup) || c.k <= 0) return;
     const int k_eff = std::min(c.k, K_MAX);
     accepted = std::clamp(accepted, 0, k_eff);
-    const bool fast_throttle = ewma_fast_throttle_enabled();
+    // Avoid per-round std::getenv when every drafted token was accepted (no rejection decay path).
+    const bool rejected = accepted < k_eff;
+    const bool fast_throttle = rejected && ewma_fast_throttle_enabled();
     const double alpha_reject = fast_throttle ? std::min(1.0, ema_ * 2.0) : ema_;
     // Positions 0..accepted-1 were accepted given their prefix; position `accepted` (if drafted) was rejected.
     if (c.source == Source::Mtp) {

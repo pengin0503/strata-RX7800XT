@@ -73,6 +73,10 @@ void check(const char* what) {
 }
 
 
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "verify_kernels.cu requires Wave32 on non-gfx906 AMD GPUs (gfx1101)");
+#endif
+
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
@@ -161,14 +165,14 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) embedding_gather_dev_kernel(cons
     const int code = (c[i / per_byte] >> ((i % per_byte) * code_bits)) & mask;
     const int64_t group = i / group_elems;
     const float product = __fmul_rn((float) (code + code_bias), sc[group]);
-    out[(size_t) t * n + i] = __fadd_rn(product, of ? of[group] : 0.0f);
+    out[(size_t) t * (size_t) n + (size_t) i] = __fadd_rn(product, of ? of[group] : 0.0f);
 }
 
 __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) {
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * hc) return;
-    R[(size_t) t * n * hc + i] = x[(size_t) t * n + i % n];
+    R[(size_t) t * (size_t) n * (size_t) hc + (size_t) i] = x[(size_t) t * (size_t) n + (size_t) (i % n)];
 }
 
 __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) hc_mean_streams_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t n, int hc) {
@@ -198,7 +202,7 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) copy_indexed_kernel(float* __res
                                     const int32_t* __restrict__ index, int64_t n) {
     const int idx = *index;
     if (idx < 0) return;
-    const float* s = src + (size_t) idx * stride;
+    const float* s = src + (size_t) idx * (size_t) stride;
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t step = (int64_t) gridDim.x * blockDim.x;
     if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(s)) & 15u) == 0u && n >= 4) {
@@ -242,7 +246,7 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) fetch_blobs_rebased_kernel(
 #endif
 
 __global__ void __launch_bounds__(256) res_patch_kernel(int32_t* __restrict__ table, const volatile int32_t* pairs, int n) {
-    for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) table[pairs[2 * k]] = pairs[2 * k + 1];
+    for (int64_t k = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; k < (int64_t) n; k += (int64_t) gridDim.x * blockDim.x) table[pairs[k * 2]] = pairs[k * 2 + 1];
 }
 
 __global__ void __launch_bounds__(128) rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes,
@@ -256,7 +260,7 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) add_streams_broadcast_kernel(con
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * hc) return;
-    R[(size_t) t * n * hc + i] = h[(size_t) t * n * hc + i] + e[(size_t) t * n + i % n];
+    R[(size_t) t * (size_t) n * (size_t) hc + (size_t) i] = h[(size_t) t * (size_t) n * (size_t) hc + (size_t) i] + e[(size_t) t * (size_t) n + (size_t) (i % n)];
 }
 
 // E = the widest element the row size divides into (16, 4 or 1 bytes): a Q6_K head row of 2560 values is 2100 bytes
@@ -275,7 +279,8 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) gather_rows_kernel(const E* __re
 
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
                  const unsigned long long* dst2) {
-    if (cap <= 0) return;
+    if (cap <= 0 || blob_bytes <= 0) return;
+    if (!src || !n || !dst) { std::fprintf(stderr, "fetch_blobs: null pointer\n"); std::exit(1); }
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
     fetch_blobs_kernel<<<60 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
     check("fetch_blobs");
@@ -300,13 +305,14 @@ bool fetch_blobs_rebased(const unsigned long long* src, const int32_t* n, uint8_
 #endif
 
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !table || !pairs) return;
     res_patch_kernel<<<(n + 255) / 256 < 64 ? (n + 255) / 256 : 64, 256, 0, (cudaStream_t) stream>>>(table, pairs, n);
     check("res_patch");
 }
 
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream,
                  const unsigned long long* dst2) {
+    if (!ptr || !n) return;
     rebase_ptrs_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ptr, n, (unsigned long long) base, (long long) blob_bytes,
                                                              dst2);
     check("rebase_ptrs");
@@ -364,12 +370,14 @@ __global__ void __launch_bounds__(256) window_ids_kernel(int32_t* steps, int win
 }  // namespace
 
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream) {
+    if (n <= 0 || !steps || !ids) return;
     window_ids_kernel<false><<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride, nullptr);
     check("window_ids");
 }
 
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream) {
+    if (n <= 0 || !steps || !ids || !floor_cell) return;
     window_ids_kernel<true><<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride, floor_cell);
     check("window_ids_floor");
 }
@@ -464,6 +472,7 @@ __global__ void __launch_bounds__(1) wait_flag_ge_stamped_kernel(const volatile 
 }  // namespace
 
 void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned long long timeout_ns, void* stream) {
+    if (!flag || !err) return;
     wait_handoff_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, err, timeout_ns);
     check("wait_handoff");
 }
@@ -895,8 +904,8 @@ void swift_mid_hits_plan(const int32_t* ids, float* weights, float mass, int n_t
 
 void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
                        int tail_rank, void* stream) {
+    if (tail_rank <= 0 || n_tok <= 0 || k <= 0 || !ids || !weights || !res_layer) return;
     const int n_entries = n_tok * k;
-    if (tail_rank <= 0 || n_entries <= 0) return;
     dispatch_resident_plan_nt("route_tail_renorm", n_entries, [&](auto nt) { constexpr int NT = decltype(nt)::value;
         route_tail_renorm_kernel<NT><<<1, NT, 0, (cudaStream_t) stream>>>(
             ids, weights, res_layer, n_tok, k, n_expert, tail_rank);
@@ -905,25 +914,26 @@ void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_la
 
 void route_cold_dynamic_topk(int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
                              int max_cold_drops, int min_active_experts, float weight_threshold, void* stream) {
-    if (n_tok <= 0 || k <= 0 || k > 32 || max_cold_drops <= 0 || n_tok > 32) return;
+    if (n_tok <= 0 || k <= 0 || k > 32 || max_cold_drops <= 0 || n_tok > 32 || !ids || !weights || !res_layer) return;
     route_cold_dynamic_topk_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
         ids, weights, res_layer, n_tok, k, n_expert, max_cold_drops, min_active_experts, weight_threshold);
     check("route_cold_dynamic_topk");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
+    if (!flag || !skip) return;
     wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);
     check("wait_flag_ge_or");
 }
 void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
                                  void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !dst || !src || !skip) return;
     copy_i32_unless_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value);
     check("copy_i32_from_mapped_unless");
 }
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream) {
     const long long n4 = n / 4;
-    if (n4 <= 0) return;
+    if (n4 <= 0 || !dst || !src || !skip) return;
     const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
     copy_or_zero_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4, skip,
                                                                     value);
@@ -942,15 +952,18 @@ __global__ void __launch_bounds__(NT) wait_copy_i32_kernel(const volatile uint32
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream) {
-    if (n <= 32) {
-        wait_copy_i32_kernel<32><<<1, 32, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+    if (!flag) return;
+    const int count = (n > 0 && dst && src) ? (int) n : 0;
+    if (count <= 32) {
+        wait_copy_i32_kernel<32><<<1, 32, 0, (cudaStream_t) stream>>>(flag, value, dst, src, count);
     } else {
-        wait_copy_i32_kernel<128><<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+        wait_copy_i32_kernel<128><<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, count);
     }
     check("wait_copy_i32_from_mapped");
 }
 
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
+    if (!flag) return;
     wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
     check("wait_flag_ge");
 }
@@ -1063,7 +1076,7 @@ void swift_mall_prefetch(const L2PrefetchSet& set, const int32_t* hit_entries, i
 #endif
 
 void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
-    if (set.n <= 0) return;
+    if (set.n <= 0 || set.n > L2PrefetchSet::kMax) return;
     L2PrefetchSet s = set;
     unsigned total = 0;
     for (int i = 0; i < s.n; ++i) {
@@ -1087,6 +1100,7 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
 
 void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
                           void* stream) {
+    if (!flag) return;
     wait_flag_ge_stamped_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, t_in, t_out);
     check("wait_flag_ge_stamped");
 }
@@ -1126,11 +1140,13 @@ void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_t
 
 void hc_mean_streams(const float* R, float* out, int64_t n_embd, int hc, void* stream) {
     if (n_embd <= 0 || hc <= 0) return;
+    if (!R || !out) { std::fprintf(stderr, "hc_mean_streams: null pointer\n"); std::exit(1); }
     hc_mean_streams_kernel<<<(unsigned) ((n_embd + 255) / 256), 256, 0, (cudaStream_t) stream>>>(R, out, n_embd, hc);
     check("hc_mean_streams");
 }
 
 void route_marginal_stats(const int32_t* ids, int n, int k, unsigned long long* acc, void* stream) {
+    if (n <= 0 || k <= 0 || !ids || !acc) return;
     route_marginal_stats_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(ids, n, k, acc);
     check("route_marginal_stats");
 }
@@ -1160,6 +1176,7 @@ __global__ void __launch_bounds__(32) noop_kernel() {}
 }  // namespace
 void gpu_noop(void* stream) { noop_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(); }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
+    if (!buf || i < 0) return;
     if (pdl_scope()) launch_pdl(gpu_stamp_kernel<true>, dim3(1), dim3(1), 0, (cudaStream_t) stream, buf, i);
     else gpu_stamp_kernel<false><<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
 }
@@ -1177,7 +1194,7 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) copy_rows_strided_kernel(float4*
 }  // namespace
 void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, int64_t src_w, void* stream) {
     if (rows <= 0 || w <= 0) return;
-    if ((w & 3) || (src_w & 3) || src_w < w || ((uintptr_t) dst & 15) || ((uintptr_t) src & 15)) {
+    if (!dst || !src || (w & 3) || (src_w & 3) || src_w < w || ((uintptr_t) dst & 15) || ((uintptr_t) src & 15)) {
         std::fprintf(stderr, "copy_rows_strided: widths must be multiples of 4 floats (src_w >= w), pointers 16-byte "
                              "aligned\n");
         std::exit(1);

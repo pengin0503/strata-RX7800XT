@@ -23,6 +23,10 @@ constexpr int N_HTILES = D / H_TILE;                  // 8
 static_assert(N % H_TILE == 0 && N % 512 == 0, "a staged tile never straddles two streams");
 static_assert(H_TILE % 256 == 0, "a staged tile holds whole rounds of 32 chunks: the plain read's lane order");
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "fused_gr_split_amd RDNA3 path requires Wave32");
+#endif
+
 __global__ void __launch_bounds__(THREADS, 4) gr_norm_split_kernel(GrMulti m) {
     __shared__ __align__(16) float part[WARPS];
     const FusedGrArgs& a = m.a[blockIdx.x];
@@ -56,9 +60,9 @@ __global__ void __launch_bounds__(THREADS, 4) gr_norm_split_kernel(GrMulti m) {
     const float rs = rsqrtf(s / (float) N + a.eps);
     if (t == 0) a.rs[c] = rs;
     for (int d = t * 4; d < N; d += THREADS * 4) {
-        float4 vx = *reinterpret_cast<const float4*>(xn + c * N + d);
+        float4 vx = *reinterpret_cast<const float4*>(xn + (size_t) c * N + d);
         vx.x *= rs; vx.y *= rs; vx.z *= rs; vx.w *= rs;
-        *reinterpret_cast<float4*>(xn + c * N + d) = vx;
+        *reinterpret_cast<float4*>(xn + (size_t) c * N + d) = vx;
     }
 }
 
@@ -115,7 +119,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_norm_split_fast_kernel(GrMulti 
 #pragma unroll
     for (int j = 0; j < KS; ++j)
         if (ok[j])
-            *reinterpret_cast<float4*>(xn + t * 4 + (k0 + j) * THREADS * 4) =
+            *reinterpret_cast<float4*>(xn + (size_t) t * 4 + (size_t) (k0 + j) * THREADS * 4) =
                 make_float4(r[j].x * rs, r[j].y * rs, r[j].z * rs, r[j].w * rs);
 }
 
@@ -199,7 +203,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_staged_kernel(GrMulti m) {
     for (int h = 0; h < N_HTILES; ++h) {
         if (active && h + 1 < N_HTILES) {
 #pragma unroll
-            for (int q = 0; q < HQ; ++q) wnext[q] = gr_ldw_nt_u4(w4 + (h + 1) * (H_TILE / 8) + lane + 32 * q);
+            for (int q = 0; q < HQ; ++q) wnext[q] = gr_ldw_nt_u4(w4 + (size_t) (h + 1) * (H_TILE / 8) + lane + 32 * q);
         }
         if (h + 1 < N_HTILES) cp_async_wait1();         // tile h has landed (h + 1 may still be on its way)
         else cp_async_wait0();
@@ -253,7 +257,7 @@ bool cur_dev_volta() {
 #else
     static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     int8_t v = per_dev[dev].load(std::memory_order_relaxed);
     if (!v) {
         int major = 0, minor = 0;
@@ -298,7 +302,7 @@ int down_chunk(bool staged, int* tile_out, GrReadDevice device) {
 #endif
         const int tv = small_tile ? (N / 2) : N;
         tile[dev].store(tv, std::memory_order_relaxed);
-        int want = (int) (kFusedGrMaxT * tv * sizeof(float));
+        int want = (int) ((size_t) kFusedGrMaxT * (size_t) tv * sizeof(float));
         if (optin > 0 && want > optin) want = optin;
         if (small_tile) {
             cudaFuncSetAttribute(gr_down_multi_kernel<(N / 2)>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
@@ -310,7 +314,7 @@ int down_chunk(bool staged, int* tile_out, GrReadDevice device) {
             cudaFuncSetAttribute(gr_down_multi_kernel<N, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
         }
         auto set_staged_attr = [&](auto kernel, int max_t) {
-            int ws = (int) (2 * max_t * H_TILE * sizeof(float));
+            int ws = (int) ((size_t) 2 * (size_t) max_t * (size_t) H_TILE * sizeof(float));
             if (optin > 0 && ws > optin) ws = optin;
             if (ws > 48 * 1024)
                 cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, ws);
@@ -334,9 +338,9 @@ int down_chunk(bool staged, int* tile_out, GrReadDevice device) {
         cc = strata::cc_major_of(cc);
         const int usable = (cc >= 7 && optin > 0) ? optin : per_block;
 #endif
-        const int capacity = usable / (int) (tv * sizeof(float));
+        const int capacity = usable / (int) ((size_t) tv * sizeof(float));
         chunk[dev].store(capacity < 1 ? 1 : (capacity > kFusedGrMaxT ? kFusedGrMaxT : capacity), std::memory_order_relaxed);
-        const int capacity_staged = usable / (int) (2 * H_TILE * sizeof(float));
+        const int capacity_staged = usable / (int) ((size_t) 2 * (size_t) H_TILE * sizeof(float));
         chunk_staged[dev].store(capacity_staged < 1 ? 1 : (capacity_staged > kFusedGrMaxT ? kFusedGrMaxT : capacity_staged), std::memory_order_relaxed);
         attr[dev].store(1, std::memory_order_release);
     }
@@ -386,9 +390,10 @@ bool norm_fast_on(GrReadDevice device) {
     if (!device.get(dev) || dev < 0 || dev >= 64) return false;
     int8_t v = per_dev[dev].load(std::memory_order_acquire);
     if (!v) {
-        cudaDeviceProp p;
-        v = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-            (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) ? 2 : 1;
+        cudaDeviceProp p{};
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        v = ok && (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) ? 2 : 1;
         per_dev[dev].store(v, std::memory_order_release);
     }
     return v == 2;
@@ -420,7 +425,7 @@ bool up75_on() {
 #else
     static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     int8_t v = per_dev[dev].load(std::memory_order_relaxed);
     if (!v) {
         int major = 0, minor = 0;
@@ -449,7 +454,7 @@ int down_tg(int ct) {
     if (env >= 0) return env > 0 && env <= 3 && ct % env == 0 ? env : 0;
     static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 sm_75, 3 sm_120 80+ SMs, 4 smaller sm_120
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
     int8_t v = per_dev[dev].load(std::memory_order_relaxed);
     if (!v) {
         int major = 0, minor = 0, sms = 0;
@@ -647,6 +652,7 @@ bool launch_v70(const GrMulti& m, cudaStream_t st, unsigned long long* stamp_buf
 void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0,
                   bool v70 = true, GrReadDevice device = {}) {
     const int n_tok = m.T;
+    if (n_tok <= 0 || n_tok > kFusedGrMaxT || m.xn == nullptr) return;
     const bool q8w = m.a[0].s_down != nullptr;   // STRATA_HC_REQ8: w_down / w_up hold int8 codes
 #if STRATA_GR_FAST_BUILD
     // gfx906: the latency-hidden norm/up (STRATA_GR_FAST=0: off) - the same sums in the same order as the kernels
@@ -794,7 +800,7 @@ int env_variant() {
     else if (e[0] == '0' && e[1] == '\0') v = kHcPlain;
     else if (e[0] == '1' && e[1] == '\0') v = kHcSplit;
     else if (e[0] == '2' && e[1] == '\0') v = kHcStaged;
-    else if (fgr_env_bool_tri("STRATA_HC_SPLIT") == 0) v = kHcPlain;
+    else if (fgr_parse_bool_tri(e) == 0) v = kHcPlain;
     else if (e[0] == '1') v = kHcSplit;
     else v = kHcStaged;
     cached.store(v, std::memory_order_relaxed);

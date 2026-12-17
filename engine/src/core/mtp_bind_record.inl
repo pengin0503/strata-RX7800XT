@@ -19,8 +19,7 @@ struct MtpProf {
     int64_t n[2] = {0, 0};
     MtpProf() = default;
     void init() {
-        const char* e = std::getenv("STRATA_MTP_PROFILE");
-        on = e != nullptr && e[0] == '1';
+        on = env_flag_1("STRATA_MTP_PROFILE");
         if (!on || d != nullptr) return;
         if (cudaMalloc((void**) &d, (size_t) kMpSlots * kMpGraphs * 8) != cudaSuccess) { on = false; d = nullptr; (void) cudaGetLastError(); return; }
         if (cudaMemset(d, 0, (size_t) kMpSlots * kMpGraphs * 8) != cudaSuccess) {
@@ -36,7 +35,7 @@ struct MtpProf {
         if (on && d != nullptr && base >= 0) strata::kernels::gpu_stamp(d, base * kMpSlots + i, cs);
     }
     void collect(int n_steps_run) {   // after the round's sync: the round graph and steps 1..n_steps_run-1
-        if (!on || d == nullptr) return;
+        if (!on || d == nullptr || h.empty()) return;
         if (cudaMemcpy(h.data(), d, h.size() * 8, cudaMemcpyDeviceToHost) != cudaSuccess) {
             (void) cudaGetLastError();
             return;
@@ -58,6 +57,7 @@ struct MtpProf {
         for (int k = 0; k < 2; ++k) {
             if (n[k] == 0) continue;
             std::string out;
+            out.reserve(512);
             char b[96];
             double tot = 0;
             for (int i = 1; i < kMpSlots; ++i) {
@@ -84,21 +84,21 @@ void mtp_list_nodes(cudaGraph_t graph, const char* what) {
     std::vector<hipGraphNode_t> nodes(nn);
     if (nn > 0 && hipGraphGetNodes(graph, nodes.data(), &nn) != hipSuccess) return;
     std::vector<std::pair<std::string, int>> kinds;
+    kinds.reserve(std::min<size_t>(nn, 64));
     for (hipGraphNode_t nd : nodes) {
         hipGraphNodeType ty{};
         if (hipGraphNodeGetType(nd, &ty) != hipSuccess) continue;
-        std::string name = "type" + std::to_string((int) ty);
+        const char* fn = nullptr;
         if (ty == hipGraphNodeTypeKernel) {
             hipKernelNodeParams kp{};
-            if (hipGraphKernelNodeGetParams(nd, &kp) == hipSuccess && kp.func != nullptr) {
-                const char* fn = hipKernelNameRefByPtr(kp.func, nullptr);
-                if (fn != nullptr) name = fn;
-            }
+            if (hipGraphKernelNodeGetParams(nd, &kp) == hipSuccess && kp.func != nullptr)
+                fn = hipKernelNameRefByPtr(kp.func, nullptr);
         }
+        std::string name = fn != nullptr ? std::string(fn) : ("type" + std::to_string((int) ty));
         bool found = false;
         for (auto& k : kinds)
             if (k.first == name) { ++k.second; found = true; break; }
-        if (!found) kinds.push_back({name, 1});
+        if (!found) kinds.emplace_back(std::move(name), 1);
     }
     std::fprintf(stderr, "strata mtp: the %s graph has %zu nodes:", what, nn);
     for (auto& k : kinds) std::fprintf(stderr, "\n %4d x %.110s", k.second, k.first.c_str());
@@ -110,27 +110,29 @@ void mtp_list_nodes(cudaGraph_t graph, const char* what) {
     std::vector<cudaGraphNode_t> nodes(nn);
     if (nn > 0 && cudaGraphGetNodes(graph, nodes.data(), &nn) != cudaSuccess) return;
     std::vector<std::pair<std::string, int>> kinds;
+    kinds.reserve(std::min<size_t>(nn, 64));
     for (cudaGraphNode_t nd : nodes) {
         cudaGraphNodeType ty{};
         if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess) continue;
-        std::string name = "type" + std::to_string((int) ty);
+        const char* label = nullptr;
         if (ty == cudaGraphNodeTypeKernel) {
             cudaKernelNodeParams kp{};
             if (cudaGraphKernelNodeGetParams(nd, &kp) == cudaSuccess && kp.func != nullptr) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
                 const char* fn = nullptr;
-                if (cudaFuncGetName(&fn, kp.func) == cudaSuccess && fn != nullptr) name = fn;
+                if (cudaFuncGetName(&fn, kp.func) == cudaSuccess && fn != nullptr) label = fn;
 #endif
             }
         } else if (ty == cudaGraphNodeTypeMemcpy) {
-            name = "memcpy";
+            label = "memcpy";
         } else if (ty == cudaGraphNodeTypeMemset) {
-            name = "memset";
+            label = "memset";
         }
+        std::string name = label != nullptr ? std::string(label) : ("type" + std::to_string((int) ty));
         bool found = false;
         for (auto& k : kinds)
             if (k.first == name) { ++k.second; found = true; break; }
-        if (!found) kinds.push_back({name, 1});
+        if (!found) kinds.emplace_back(std::move(name), 1);
     }
     std::fprintf(stderr, "strata mtp: the %s graph has %zu nodes:", what, nn);
     for (auto& k : kinds) std::fprintf(stderr, "\n %4d x %.110s", k.second, k.first.c_str());
@@ -143,7 +145,7 @@ void mtp_list_nodes(cudaGraph_t graph, const char* what) {
 
 bool mtp_qfuse_hc_on() {
     // Only STRATA_QFUSE_HC (evaluated dynamically): gfx1101 keeps separate quantize unless explicitly enabled.
-    if (const char* v = std::getenv("STRATA_QFUSE_HC")) return std::atoi(v) != 0;
+    if (const int v = env_tristate_int("STRATA_QFUSE_HC"); v >= 0) return v != 0;
 #if defined(STRATA_USE_HIP)
     static std::atomic<int> per_dev[64]{};
     int dev = 0;
@@ -258,8 +260,7 @@ bool MtpDrafter::record_front(int T, int row0, const float* residual, cudaStream
         if (query_ready) *query_ready = projected_query;
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
         // (every row is independent; the rope keeps its per-token positions). STRATA_NO_BATCH_KV_STEP=1 appends per token.
-        const char* no_batch_kv_env = std::getenv("STRATA_NO_BATCH_KV_STEP");
-        const bool no_batch_kv = no_batch_kv_env != nullptr && no_batch_kv_env[0] != '\0' && no_batch_kv_env[0] != '0';
+        const bool no_batch_kv = env_flag_nonempty_nonzero("STRATA_NO_BATCH_KV_STEP");
         prepare_heads(HeadKind::Key, T, pos, nullptr, cs);
         // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
         if (!no_batch_kv && st_.kv_q4)
@@ -340,7 +341,7 @@ void MtpDrafter::prepare_heads(HeadKind kind, int tokens, const int32_t* positio
         native_qsa_rms_norm_rope(query ? qfull_ : dst, query ? 2 * dim : dim, gamma, dst,
                                  rows, dim, rot, EPS, rope_scaling(), positions, cs, layout);
     } else {
-        if (query) {
+        if (query && rows > 0 && dim > 0) {
             const size_t bytes = (size_t) dim * sizeof(float);
             if (cudaMemcpy2DAsync(dst, bytes, qfull_, 2 * bytes, bytes, rows, cudaMemcpyDeviceToDevice, cs) != cudaSuccess)
                 throw std::runtime_error("Q/gate split failed");
@@ -428,16 +429,20 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_mlp = false;
         {
+            const float* w_mlp_norm = f32(MtpDenseId::MlpNorm);
+            const uint16_t* w_mlp_down = bf16(MtpDenseId::MlpDown);
+            const uint16_t* w_mlp_up = bf16(MtpDenseId::MlpUp);
+            const uint16_t* w_mlp_inj = bf16(MtpDenseId::MlpInject);
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 // The HC write gathers the accepted residual into output
                 // row zero instead of needing a standalone row copy.
                 fa[t].R = R_ + selected * HC * N; fa[t].R_out = R_; fa[t].apply = true;
                 fa[t].bo_prev = bo_; fa[t].inj_prev = inj_ + selected * HC;
-                fa[t].w_norm = f32(MtpDenseId::MlpNorm);
-                fa[t].w_down = bf16(MtpDenseId::MlpDown);
-                fa[t].w_up = bf16(MtpDenseId::MlpUp);
-                fa[t].w_inject = bf16(MtpDenseId::MlpInject);
+                fa[t].w_norm = w_mlp_norm;
+                fa[t].w_down = w_mlp_down;
+                fa[t].w_up = w_mlp_up;
+                fa[t].w_inject = w_mlp_inj;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = (native_experts_ ? hit_xq_ : xq_) + (size_t) t * (N / 32) * 36;
@@ -455,16 +460,12 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
         if (q8_mlp && T == 1) nsw.x_q8_1 = native_experts_ ? hit_xq_ : xq_;
         const SForm none{};
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
-        const char* fuse_head_gr_env = std::getenv("STRATA_FUSE_HEAD_GR");
-        const bool fuse_head_gr = fuse_head_gr_env != nullptr && std::atoi(fuse_head_gr_env) != 0;
+        const bool fuse_head_gr = env_flag_nonzero("STRATA_FUSE_HEAD_GR", false);
         const bool head_mix_multi_on = mtp_head_mix_multi_on();
         // the shared expert only reads mixed_ / xq_ and writes shared_: a branch beside the router and the routed
         // experts, joined before the combine (CUDA; HIP keeps one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
-        const bool branch_on = [&]() -> bool {
-            if (side_ == nullptr || sh_fork_ == nullptr || sh_join_ == nullptr) return false;
-            const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
+        const bool branch_on = side_ != nullptr && sh_fork_ != nullptr && sh_join_ != nullptr &&
+                               env_flag_nonzero("STRATA_MTP_SHARED_BRANCH", false);
         cudaStream_t sh_cs = cs;
         if (branch_on) {
             if (cudaEventRecord(sh_fork_, cs) != cudaSuccess || cudaStreamWaitEvent(side_, sh_fork_, 0) != cudaSuccess) {
@@ -487,15 +488,17 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
         }
         // #783 PR-c (stuchapin909): a multi-token window routes in two launches (one router GEMV reading the weight once,
         // one top-10 over all rows - each row bitwise the single-token call) and combines in one
-        if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
-            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16(MtpDenseId::Router), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
+        const bool native_router = native_router_enabled() && g.n_expert == 512 && K == 10;
+        const uint16_t* w_router = bf16(MtpDenseId::Router);
+        if (T > 1 && native_router) {
+            bf16_gemv_fp32_mmvf_multi(mixed_, N, w_router, logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
         } else {
-        for (int t = 0; t < T; ++t) {
-            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16(MtpDenseId::Router), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            if (native_router_enabled() && g.n_expert == 512 && K == 10) native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
-            else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
-        }
+            for (int t = 0; t < T; ++t) {
+                bf16_gemv_fp32_mmvf(mixed_ + t * N, w_router, logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
+                if (native_router) native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+                else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
+            }
         }
         if (rr_res_ != nullptr && rr_margin_ > 0.0f && g.n_expert == 512 && K == 10) {
             try {
@@ -541,58 +544,55 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
 #endif
         }
         g_mp.stamp(11, cs);
-        const char* no_multi_gr_env = std::getenv("STRATA_NO_MULTI_GR");
-        const bool no_multi_gr = no_multi_gr_env != nullptr && no_multi_gr_env[0] != '\0' && no_multi_gr_env[0] != '0';
-        for (int t = 0; t < T; ++t) {
-            if (!(T > 1 && native_moe_combine_enabled())) {
-                if (native_moe_combine_enabled())
+        const bool no_multi_gr = env_flag_nonempty_nonzero("STRATA_NO_MULTI_GR");
+        const bool native_combine = native_moe_combine_enabled();
+        if (T > 1 && native_combine) {
+            native_moe_combine_multi(parts_, w_, shared_, y_, N, K, T, cs);
+            if (!fuse_head_gr && no_multi_gr) {
+                for (int t = 0; t < T; ++t)
+                    gr_write(R_ + (size_t) t * HC * N, y_ + t * N, inj2_ + t * HC, gs, R_ + (size_t) t * HC * N, cs);
+            }
+        } else {
+            for (int t = 0; t < T; ++t) {
+                if (native_combine)
                     native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
                 else
                     moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
+                if (!fuse_head_gr && no_multi_gr)
+                    gr_write(R_ + (size_t) t * HC * N, y_ + t * N, inj2_ + t * HC, gs, R_ + (size_t) t * HC * N, cs);
             }
-            if (!fuse_head_gr && no_multi_gr)
-                gr_write(R_ + (size_t) t * HC * N, y_ + t * N, inj2_ + t * HC, gs, R_ + (size_t) t * HC * N, cs);
         }
-        if (T > 1 && native_moe_combine_enabled())
-            native_moe_combine_multi(parts_, w_, shared_, y_, N, K, T, cs);
         // #783 PR-g (stuchapin909): the T residual writes in one launch (each token's R, block output and injection are
         // its own, so doing them after the loop changes nothing)
         if (!fuse_head_gr && !no_multi_gr)
             gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);
         g_mp.stamp(12, cs);
         // ---- the final mixer and the main model's head
+        const float* w_mix_norm = f32(MtpDenseId::FinalNorm);
+        const uint16_t* w_mix_down = bf16(MtpDenseId::FinalDown);
+        const uint16_t* w_mix_up = bf16(MtpDenseId::FinalUp);
         bool q8_head = false;
-        if (fuse_head_gr) {
-            FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = 0; t < T; ++t) {
-                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
-                fa[t].bo_prev = y_ + t * N; fa[t].inj_prev = inj2_ + t * HC;
-                fa[t].w_norm = f32(MtpDenseId::FinalNorm);
-                fa[t].w_down = bf16(MtpDenseId::FinalDown);
-                fa[t].w_up = bf16(MtpDenseId::FinalUp);
-                fa[t].w_inject = nullptr;
-                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
-                fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N;
-                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
-            }
-            q8_head = fused_gr_read_multi(fa, T, xn_, cs);
-        } else if (head_mix_multi_on) {
+        if (fuse_head_gr || head_mix_multi_on) {
             // the window's rows in one read (STRATA_HEAD_MIX_MULTI=0 keeps gr_read per row): bitwise the same sums
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
-                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
-                fa[t].w_norm = f32(MtpDenseId::FinalNorm);
-                fa[t].w_down = bf16(MtpDenseId::FinalDown);
-                fa[t].w_up = bf16(MtpDenseId::FinalUp);
-                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
+                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = fuse_head_gr;
+                if (fuse_head_gr) {
+                    fa[t].bo_prev = y_ + t * N; fa[t].inj_prev = inj2_ + t * HC;
+                    fa[t].inject_out = dummy_inj_;
+                }
+                fa[t].w_norm = w_mix_norm;
+                fa[t].w_down = w_mix_down;
+                fa[t].w_up = w_mix_up;
+                fa[t].w_inject = nullptr;
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                fa[t].mixed = sample_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else {
             for (int t = 0; t < T; ++t)
-                gr_read(R_ + (size_t) t * HC * N, f32(MtpDenseId::FinalNorm),
-                        bf16(MtpDenseId::FinalDown),
-                        bf16(MtpDenseId::FinalUp), nullptr, EPS, gs, own_gr_,
+                gr_read(R_ + (size_t) t * HC * N, w_mix_norm, w_mix_down, w_mix_up, nullptr, EPS, gs, own_gr_,
                         sample_ + t * N, dummy_inj_, cs);
         }
         g_mp.stamp(13, cs);
@@ -644,8 +644,7 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
                                      cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
             return true;
         }
-        const char* qwen4_dh2_env = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
-        const bool qwen4_draft_head2 = qwen4_dh2_env != nullptr && qwen4_dh2_env[0] == '1' && qwen4_dh2_env[1] == '\0';
+        const bool qwen4_draft_head2 = env_flag_exact_1("STRATA_QWEN4_DRAFT_HEAD2");
         if (qwen4_draft_head2 && !coupled_rec_) {
             draft_head2_argmax_prob(head_logits_, T, (int) nv, sub ? dvocab_ : nullptr, arg_scratch_, out_ids_, probs_, cs);
         } else {

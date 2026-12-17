@@ -1,4 +1,24 @@
 // Split from verify.cpp: graph capture, commit capture, staging, profiling, and prelaunch.
+namespace {
+bool ensure_alesha_scratch(const SessionState* ss, int max_t, float*& prelude, float*& s_prev, std::string& err) {
+    if (ss == nullptr || ss->alesha_loop == nullptr || !ss->alesha_loop->is_active() ||
+        (prelude != nullptr && s_prev != nullptr))
+        return true;
+    const size_t buf_bytes = static_cast<size_t>(max_t) *
+                             static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
+    if (buf_bytes == 0) return true;
+    if ((prelude == nullptr && cudaMalloc(&prelude, buf_bytes) != cudaSuccess) ||
+        (s_prev == nullptr && cudaMalloc(&s_prev, buf_bytes) != cudaSuccess)) {
+        if (prelude != nullptr) { cudaFree(prelude); prelude = nullptr; }
+        if (s_prev != nullptr) { cudaFree(s_prev); s_prev = nullptr; }
+        (void) cudaGetLastError();
+        err = "verify: alesha-v3 scratch cudaMalloc failed";
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
 void Verifier::refresh_ar() {
     if (!all_resident_ || h_res_ == nullptr || g_ == nullptr) return;
     const int64_t ne = g_->n_expert;
@@ -29,19 +49,7 @@ bool Verifier::capture(int T, std::string& err) {
     // (copy_i32_from_mapped: "invalid argument" on sm_70 / sm_75) reads it and ends the engine as if that launch had failed
     (void) strata::core::take_pending_cuda_error("the verify window's capture");
 #endif
-    if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
-        (alesha_a_prelude_ == nullptr || alesha_s_prev_ == nullptr)) {
-        const size_t buf_bytes = static_cast<size_t>(max_t_) *
-                                 static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
-        if ((alesha_a_prelude_ == nullptr && cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess) ||
-            (alesha_s_prev_ == nullptr && cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess)) {
-            if (alesha_a_prelude_ != nullptr) { cudaFree(alesha_a_prelude_); alesha_a_prelude_ = nullptr; }
-            if (alesha_s_prev_ != nullptr) { cudaFree(alesha_s_prev_); alesha_s_prev_ = nullptr; }
-            (void) cudaGetLastError();
-            err = "verify: alesha-v3 scratch cudaMalloc failed";
-            return false;
-        }
-    }
+    if (!ensure_alesha_scratch(ss_, max_t_, alesha_a_prelude_, alesha_s_prev_, err)) return false;
     (void) strata::core::take_pending_cuda_error("verify_capture");
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
@@ -55,20 +63,18 @@ bool Verifier::capture(int T, std::string& err) {
     bool bitplane = false, hc_folded = false;
     uint8_t hc_input = 0;
     auto wide = strata::kernels::q6_head_reduce::WideRoute::other;
-    const char* wide_flag = std::getenv("STRATA_RDNA3_Q6K_HEAD_WIDE");
-    const bool observe_wide = wide_flag && wide_flag[0] >= '0' && wide_flag[0] <= '2' && !wide_flag[1] &&
-        env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
+    const bool ab_decode_probe = env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
+    const char* wide_flag = ab_decode_probe ? std::getenv("STRATA_RDNA3_Q6K_HEAD_WIDE") : nullptr;
+    const bool observe_wide = wide_flag && wide_flag[0] >= '0' && wide_flag[0] <= '2' && !wide_flag[1];
     uint8_t page_wave = 0;
-    const char* page_flag = std::getenv("STRATA_VERIFY_QSA_PAGE_WAVE");
-    const bool observe_page = page_flag && (page_flag[0] == '0' || page_flag[0] == '1') && !page_flag[1] &&
-        env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
+    const char* page_flag = ab_decode_probe ? std::getenv("STRATA_VERIFY_QSA_PAGE_WAVE") : nullptr;
+    const bool observe_page = page_flag && (page_flag[0] == '0' || page_flag[0] == '1') && !page_flag[1];
     uint8_t wide_masks = 0;
-    const bool observe_masks = strata::kernels::qsa_verify_masks_mode(std::getenv("STRATA_VERIFY_QSA_WIDE_MASKS")) >= 0 &&
-        env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
+    const bool observe_masks = ab_decode_probe &&
+                               strata::kernels::qsa_verify_masks_mode(std::getenv("STRATA_VERIFY_QSA_WIDE_MASKS")) >= 0;
     uint8_t screen = 0;
     VerifySelfCommitCapture commit_mode;
-    const bool observe_screen = env_opt_bool("STRATA_AB_DECODE_PROBE") == 1 &&
-                                strata::kernels::head_screen_2bit_enabled();
+    const bool observe_screen = ab_decode_probe && strata::kernels::head_screen_2bit_enabled();
     const bool ok = record_window(T, cs_, bitplane, rerr, &hc_folded, &hc_input,
                                   observe_wide ? &wide : nullptr, observe_page ? &page_wave : nullptr,
                                   observe_masks ? &wide_masks : nullptr, observe_screen ? &screen : nullptr, &commit_mode);
@@ -92,7 +98,7 @@ bool Verifier::capture(int T, std::string& err) {
     }
 #if defined(STRATA_USE_HIP)
     if (const char* vn = std::getenv("STRATA_VERIFY_NODES"); vn != nullptr) {
-        const int verify_nodes_mode = std::atoi(vn) >= 2 ? 2 : 1;
+        const int verify_nodes_mode = verify_helper_parse_int(vn, 0) >= 2 ? 2 : 1;
         size_t nn = 0;
         hipGraphGetNodes(graph, nullptr, &nn);
         std::vector<hipGraphNode_t> nodes(nn);
@@ -217,7 +223,7 @@ bool Verifier::capture(int T, std::string& err) {
     if (!made) return false;
     replay_heads_.remember(exec_t, bitplane, hc_folded, hc_input, wide, page_wave, wide_masks, screen, commit_mode);
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
-    const cudaError_t us = cudaStreamSynchronize(cs_);
+    const cudaError_t us = (ue == cudaSuccess) ? verify_helper_sync_stream(cs_) : ue;
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,
                  cudaGetErrorString(ue), cudaGetErrorString(us),
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count());
@@ -241,19 +247,7 @@ bool Verifier::capture_commit(std::string& err) {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
-    if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
-        (alesha_a_prelude_ == nullptr || alesha_s_prev_ == nullptr)) {
-        const size_t buf_bytes = static_cast<size_t>(max_t_) *
-                                 static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
-        if ((alesha_a_prelude_ == nullptr && cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess) ||
-            (alesha_s_prev_ == nullptr && cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess)) {
-            if (alesha_a_prelude_ != nullptr) { cudaFree(alesha_a_prelude_); alesha_a_prelude_ = nullptr; }
-            if (alesha_s_prev_ != nullptr) { cudaFree(alesha_s_prev_); alesha_s_prev_ = nullptr; }
-            (void) cudaGetLastError();
-            err = "verify: alesha-v3 scratch cudaMalloc failed";
-            return false;
-        }
-    }
+    if (!ensure_alesha_scratch(ss_, max_t_, alesha_a_prelude_, alesha_s_prev_, err)) return false;
     (void) strata::core::take_pending_cuda_error("verify_capture");
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin commit capture failed";
@@ -267,7 +261,7 @@ bool Verifier::capture_commit(std::string& err) {
         // engine-latency (STRATA_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
         // state in two launches instead of two per layer (~70 graph nodes fewer; the same arithmetic per layer, bitwise).
         // The commit runs between a window and the draft round, which on HIP waits for it.
-        const bool commit_batch = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
+        const bool commit_batch = env_default_on("STRATA_COMMIT_BATCH");
         bool gdn_batched = false;
         if (commit_batch) {
             int64_t n_gdn = 0;
@@ -412,9 +406,10 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
 }
 
 void Verifier::collect_profile() {
+    if (prof_ == nullptr || prof_h_.empty()) return;
     if (cudaMemcpyAsync(prof_h_.data(), prof_, prof_h_.size() * sizeof(unsigned long long),
                         cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&
-        cudaStreamSynchronize(cs_) == cudaSuccess) {
+        verify_helper_sync_stream(cs_) == cudaSuccess) {
         accumulate_profile(prof_h_.data());
     }
 }
@@ -543,11 +538,11 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, VerifyPrela
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     const Clock::time_point t0 = Clock::now();
     stage_inputs(T, tokens, pos0);
-    if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);
+    if (trace_h_ != nullptr && trace_n_ > 0) std::memset(trace_h_, 0, (size_t) trace_n_ * 8);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW-PRE", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
-    if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
+    if (h_bal_ != nullptr && !bal_p_.empty()) std::memset(h_bal_, 0, bal_p_.size() * 4 * 8);   // this window's stamps only
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
@@ -561,7 +556,9 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, VerifyPrela
         err = std::string("verify: launch: ") + cudaGetErrorString(le);
         return false;
     }
+#if defined(_WIN32)
     (void) cudaStreamQuery(cs_);
+#endif
     prelaunched_ = T;
     return true;
 }

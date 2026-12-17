@@ -47,7 +47,6 @@
 #endif
 #include <windows.h>
 #elif defined(__linux__)
-#include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -115,16 +114,18 @@ size_t ple_prefetch_lookahead() {
 
 template <int Locality>
 inline void prefetch_row_lines_hint(const uint8_t* p, uint32_t rb) noexcept {
+    if (p == nullptr || rb == 0u) return;
+    const size_t nbytes = static_cast<size_t>(rb);
 #if STRATA_PLE_X86
     constexpr auto hint = (Locality >= 3) ? _MM_HINT_T0 : _MM_HINT_T1;
-    for (uint32_t off = 0; off < rb; off += 64)
+    for (size_t off = 0; off < nbytes; off += 64u)
         _mm_prefetch(reinterpret_cast<const char*>(p + off), hint);
-    if (rb > 0) _mm_prefetch(reinterpret_cast<const char*>(p + rb - 1), hint);
+    _mm_prefetch(reinterpret_cast<const char*>(p + nbytes - 1u), hint);
 #elif defined(__GNUC__) || defined(__clang__)
-    for (uint32_t off = 0; off < rb; off += 64) __builtin_prefetch(p + off, 0, Locality);
-    if (rb > 0) __builtin_prefetch(p + rb - 1, 0, Locality);
+    for (size_t off = 0; off < nbytes; off += 64u) __builtin_prefetch(p + off, 0, Locality);
+    __builtin_prefetch(p + nbytes - 1u, 0, Locality);
 #else
-    (void) p; (void) rb;
+    (void) nbytes;
 #endif
 }
 
@@ -189,11 +190,10 @@ uint8_t* alloc_nopin_ram(size_t bytes) noexcept {
                                               MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
 #elif defined(__linux__)
     constexpr size_t kHugeAlign = 2ULL << 20;
-    const size_t rounded = (bytes <= (std::numeric_limits<size_t>::max)() - (kHugeAlign - 1u))
-                               ? ((bytes + kHugeAlign - 1u) & ~(kHugeAlign - 1u))
-                               : bytes;
+    const bool can_round = (bytes <= (std::numeric_limits<size_t>::max)() - (kHugeAlign - 1u));
+    const size_t rounded = can_round ? ((bytes + kHugeAlign - 1u) & ~(kHugeAlign - 1u)) : bytes;
     void* p = nullptr;
-    if (posix_memalign(&p, kHugeAlign, rounded) == 0 && p != nullptr) {
+    if (can_round && posix_memalign(&p, kHugeAlign, rounded) == 0 && p != nullptr) {
 #ifdef MADV_HUGEPAGE
         (void) ::madvise(p, rounded, MADV_HUGEPAGE);
 #endif
@@ -354,11 +354,19 @@ bool stream_fd_into_ram(int fd, uint64_t offset, uint64_t total_bytes, uint8_t* 
     for (uint64_t done = 0; done < total_bytes;) {
         const uint64_t at = offset + done;
         const uint64_t step = std::min(total_bytes - done, window - at % page);
-        (void) ::posix_fadvise(fd, static_cast<off_t>(at), static_cast<off_t>(step), POSIX_FADV_WILLNEED);
+        if (done == 0) {
+            (void) ::posix_fadvise(fd, static_cast<off_t>(at), static_cast<off_t>(step), POSIX_FADV_WILLNEED);
+        }
+        const uint64_t next_done = done + step;
+        if (next_done < total_bytes) {
+            const uint64_t next_at = offset + next_done;
+            const uint64_t next_step = std::min(total_bytes - next_done, window - next_at % page);
+            (void) ::posix_fadvise(fd, static_cast<off_t>(next_at), static_cast<off_t>(next_step), POSIX_FADV_WILLNEED);
+        }
         const bool ok = pread_exact(fd, at, step, dst + done);
         (void) ::posix_fadvise(fd, static_cast<off_t>(at), static_cast<off_t>(step), POSIX_FADV_DONTNEED);
         if (!ok) return false;
-        done += step;
+        done = next_done;
     }
     return true;
 }
@@ -1124,6 +1132,7 @@ struct PleReader::Impl {
     void visit_resident(std::unique_lock<std::mutex>& lk, const uint32_t* rows, size_t n,
                         const uint8_t* src, uint32_t stride, size_t ahead, Consume consume) {
         if (n == 0) return;
+        if (rows == nullptr || src == nullptr) return;
         const uint64_t limit = n_rows;
         const bool was_locked = lk.owns_lock();
         if (was_locked) lk.unlock();
@@ -1344,12 +1353,13 @@ struct PleReader::Impl {
         // page. Never scatter until all required bytes have been checked.
         bool short_read = false;
         if (c.bytes < j.length) {
-            const uint64_t compact_last = j.compact
+            const uint64_t compact_last = (j.compact && j.ranges.end > j.ranges.first)
                 ? table_offset + (compact_keys[j.ranges.end - 1] >> 32) * row_bytes - j.offset + row_bytes : 0;
-            short_read = compact_last > c.bytes || (j.has_inline_use && j.inline_use.in_page + row_bytes > c.bytes);
+            short_read = compact_last > c.bytes ||
+                         (j.has_inline_use && static_cast<uint64_t>(j.inline_use.in_page) + row_bytes > c.bytes);
             if (!short_read) {
                 for (const Use& u : j.extra_uses) {
-                    if (u.in_page + row_bytes > c.bytes) { short_read = true; break; }
+                    if (static_cast<uint64_t>(u.in_page) + row_bytes > c.bytes) { short_read = true; break; }
                 }
             }
             if (!short_read && j.joinable) short_read = flight_join->short_read(s, c.bytes);
@@ -1412,6 +1422,7 @@ struct PleReader::Impl {
 
     /// Completions (or wake packets) just returned by `file.wait`, applying fault injection.
     bool process(const Completion* got, int n) {
+        if (got == nullptr || n <= 0) return refill();
         bool ok = true;
         for (int i = 0; i < n; ++i) {
             if (got[i].tag == DirectFile::WAKE_TAG) continue;
@@ -1509,6 +1520,11 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
                      uint32_t packed_cp2_dim, int validated_source_fd) try {
     close();
     err.clear();
+    struct OpenGuard {
+        PleReader* self;
+        bool committed = false;
+        ~OpenGuard() { if (!committed) self->close(); }
+    } open_guard{this};
     std::string source = path;
     if (validated_source_fd >= 0) {
 #ifdef __linux__
@@ -1665,6 +1681,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         std::fprintf(stderr, "PleReader: STRATA_PLE_CP2_PATH loaded %.2f GiB (%llu rows, dim=%u) into non-pinned RAM (no row I/O after load)\n",
                      static_cast<double>(payload_bytes) / (1024.0 * 1024.0 * 1024.0),
                      static_cast<unsigned long long>(hdr.n_vocab), hdr.dim);
+        open_guard.committed = true;
         return true;
     }
 
@@ -1709,6 +1726,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
                     reset_stats();
                     std::fprintf(stderr, "PleReader: STRATA_PLE_RAM_NOPIN=1 loaded %.2f GiB into non-pinned RAM (SSD I/O = 0 B)\n",
                                  static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0));
+                    open_guard.committed = true;
                     return true;
                 }
                 free_nopin_ram(buf);
@@ -1814,6 +1832,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             return false;
         }
     }
+    open_guard.committed = true;
     return true;
 } catch (const std::bad_alloc&) {
     close();
@@ -1843,15 +1862,18 @@ void PleReader::close() {
         // An open may fail after file.open but before the slot pool exists.
         // Delayed completions have also already left DirectFile's queue.
         size_t completed_cells = 0;
-        for (const Completion& c : m.delayed) completed_cells += m.inflight[(uint32_t)c.tag].io_cells;
+        for (const Completion& c : m.delayed) {
+            const uint32_t slot = (uint32_t)c.tag;
+            if (slot < m.inflight.size()) completed_cells += m.inflight[slot].io_cells;
+        }
         while (m.free_slots.size() + completed_cells < m.inflight.size()) {
             Completion c[64];
             const int n = m.file.wait(c, 64, -1);
-            if (n == 0) break;
+            if (n <= 0) break;
             for (int i = 0; i < n; ++i)
                 if (c[i].tag != DirectFile::WAKE_TAG) {
                     const uint32_t slot = (uint32_t)c[i].tag;
-                    m.release_cells(slot, m.inflight[slot].io_cells);
+                    if (slot < m.inflight.size()) m.release_cells(slot, m.inflight[slot].io_cells);
                 }
         }
     }
@@ -1874,6 +1896,7 @@ void PleReader::close() {
     std::vector<Job>().swap(m.queue);
     m.queue_head = 0;
     m.tickets.clear();
+    m.tickets.shrink_to_fit();
     m.compact_ticket = 0;
     m.compact_out = nullptr;
     std::vector<uint64_t>().swap(m.compact_keys);
@@ -1887,9 +1910,15 @@ void PleReader::close() {
     m.scratch_by_page.clear();
     std::vector<Job>().swap(m.scratch_jobs);
     m.delayed.clear();
+    m.delayed.shrink_to_fit();
     m.inflight.clear();
+    m.inflight.shrink_to_fit();
     m.free_slots.clear();
+    m.free_slots.shrink_to_fit();
     m.cache.clear();
+    m.table_offset = 0;
+    m.n_rows = 0;
+    m.max_inflight = 0;
     m.shared = false;
     m.threaded = false;
     m.stop = false;
@@ -1986,6 +2015,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     if (!is_open()) return reject("PleReader: reader is not open");
     if (n > 0 && (rows == nullptr || out_raw == nullptr)) return reject("PleReader: null rows or output buffer");
     if (n > UINT32_MAX) return reject("PleReader: more than UINT32_MAX rows in one issue");
+    if (m.row_bytes == 0 || n > (std::numeric_limits<size_t>::max)() / m.row_bytes)
+        return reject("PleReader: requested byte span overflows size_t");
     if (m.lookahead_ready && (!accept_hint || n < 4096 || n > COMPACT_MAX_ROWS)) m.clear_lookahead();
     if (m.cp2_table != nullptr) {
         if (n == 0) return Ticket{id};

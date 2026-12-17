@@ -3,6 +3,10 @@
 // Included by qsa_select.cu inside namespace strata::kernels.
 #pragma once
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa_select_topk_kernels requires Wave32 on RX 7800 XT (gfx1101)");
+#endif
+
 namespace {
 
 // ---- top-k with each query's keys read once: 1,024 threads hold up to TK_PER / TK_PER_MAX consecutive blocks' keys in
@@ -77,6 +81,9 @@ __device__ __forceinline__ int qsa_readlane(int v, int src) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
     return __builtin_amdgcn_readlane(v, src);
 #elif defined(__HIP_PLATFORM_AMD__)
+#if defined(__gfx1101__)
+    if (warpSize == 32) return __builtin_amdgcn_readlane(v, src);
+#endif
     return __shfl(v, src, 32);
 #else
     return __shfl_sync(0xffffffffu, v, src);
@@ -108,8 +115,8 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
                                                     int64_t cap, int32_t* __restrict__ ids) {
     constexpr int bins = WaveRank ? 128 : 256;
     using Bin = std::conditional_t<WaveRank, uint32_t, int>;
-    __shared__ __align__(16) Bin hist[TK_T / 32][bins];
-    __shared__ __align__(16) int s_warp[33];
+    __shared__ alignas(16) Bin hist[TK_T / 32][bins];
+    __shared__ alignas(16) int s_warp[33];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
@@ -368,9 +375,11 @@ template <bool ONLY_FAILED = false, bool CacheMasks = false>
 __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                   const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                   int64_t cap, int32_t* __restrict__ ids) {
-    if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
-    __shared__ __align__(16) int hist[TK_T / 32][256];
-    __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32], s_warp[8];
+    if (ONLY_FAILED && (blockIdx.x >= TS_MAXQ || !g_tk_fail[blockIdx.x])) return;
+    __shared__ alignas(16) int hist[TK_T / 32][256];
+    __shared__ alignas(16) int s_gt[TK_T / 32];
+    __shared__ alignas(16) int s_eq[TK_T / 32];
+    __shared__ alignas(16) int s_warp[8];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
@@ -654,6 +663,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = __ldg(st + kStepNKv), n_bid = __ldg(st + kStepNBid), width = __ldg(st + kStepWidth);
     int32_t* out = ids + qi * cap;
+    if (width <= 0) return;
     if (n_kv <= width) {                                // the identity, split over the cluster; no remote access
         for (int64_t j = (int64_t) rank * CL_T + t; j < n_kv; j += (int64_t) CL_N * CL_T) out[j] = (int32_t) j;
         return;
@@ -821,7 +831,7 @@ __device__ __forceinline__ void mt_load(const MtQuery& m, const float* __restric
     const int lane = threadIdx.x & 31;
 #pragma unroll
     for (int u = 0; u < MT_U; ++u) {
-        const int64_t b = m.row0 + 32 * (j0 + u) + lane;
+        const int64_t b = m.row0 + (int64_t) 32 * (j0 + u) + lane;
         key[u] = (j0 + u < m.rpw && b < m.hi) ? order_key(__ldg(sc + b)) : 0u;
     }
 }
@@ -859,10 +869,12 @@ template <int PASS>
 __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_hist_kernel(const float* __restrict__ scores,
                                                                         const int32_t* __restrict__ steps,
                                                                         int64_t max_blocks, int32_t* __restrict__ scratch) {
-    __shared__ __align__(16) int h[MT_W][256];
-    __shared__ int s_w[MT_W], s_ex[256], s_i;
+    __shared__ alignas(16) int h[MT_W][256];
+    __shared__ alignas(16) int s_w[MT_W];
+    __shared__ alignas(16) int s_ex[256];
+    __shared__ int s_i;
     const MtQuery m = mt_query(steps);
-    if (m.all) return;
+    if (m.width <= 0 || m.all) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const float* sc = scores + (int64_t) blockIdx.y * max_blocks;
     uint32_t key[MT_U];
@@ -878,7 +890,7 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_hist_kernel(const fl
         int v = 0;
         if (PASS == 1) {                                 // pass 0: one row per CTA
 #pragma unroll 8
-            for (unsigned r = 0; r < gridDim.x; ++r) v += qs[r * 256 + 255 - t];
+            for (unsigned r = 0; r < gridDim.x; ++r) v += qs[(size_t) r * 256u + (size_t) (255 - t)];
         } else {
             prefix = (uint32_t) qs[MT_STATE + 2 * (PASS - 1)];
             above = qs[MT_STATE + 2 * (PASS - 1) + 1];
@@ -899,7 +911,7 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_hist_kernel(const fl
 #pragma unroll
       for (int u = 0; u < MT_U; ++u) {
         if (j0 + u >= m.rpw) break;
-        const int64_t b = m.row0 + 32 * (j0 + u) + lane;
+        const int64_t b = m.row0 + (int64_t) 32 * (j0 + u) + lane;
         const int bin = (b < m.hi && (key[u] & hmask) == prefix) ? (int) ((key[u] >> shift) & 255) : -1;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         // PR #8527: warp-aggregated histogram via __match_any_sync on sm_70+ (one atomicAdd per distinct bin per warp)
@@ -943,7 +955,7 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_hist_kernel(const fl
     int sum = 0;
 #pragma unroll
     for (int w = 0; w < MT_W; ++w) sum += h[w][t];
-    if (PASS == 0) qs[blockIdx.x * 256 + t] = sum;
+    if (PASS == 0) qs[(size_t) blockIdx.x * 256u + (size_t) t] = sum;
     else if (sum != 0) atomicAdd(&qs[MT_ACC + (PASS - 1) * 256 + t], sum);
 }
 
@@ -951,9 +963,11 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_hist_kernel(const fl
 __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_count_kernel(const float* __restrict__ scores,
                                                                          const int32_t* __restrict__ steps,
                                                                          int64_t max_blocks, int32_t* __restrict__ scratch) {
-    __shared__ int s_w[MT_W], s_ex[256], s_i;
+    __shared__ alignas(16) int s_w[MT_W];
+    __shared__ alignas(16) int s_ex[256];
+    __shared__ int s_i;
     const MtQuery m = mt_query(steps);
-    if (m.all) return;
+    if (m.width <= 0 || m.all) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const float* sc = scores + (int64_t) blockIdx.y * max_blocks;
     uint32_t key[MT_U];
@@ -973,7 +987,7 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_count_kernel(const f
         if (j0 > 0) mt_load(m, sc, j0, key);
 #pragma unroll
         for (int u = 0; u < MT_U; ++u) {
-            const int64_t b = m.row0 + 32 * (j0 + u) + lane;
+            const int64_t b = m.row0 + (int64_t) 32 * (j0 + u) + lane;
             if (j0 + u >= m.rpw || b >= m.hi) continue;
             const int w = b == m.n_bid ? m.wtail : R;
             if (key[u] > thr) gt += w;
@@ -983,8 +997,9 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_count_kernel(const f
     gt = qsa_warp_sum_i32(gt);
     eq = qsa_warp_sum_i32(eq);
     if (lane == 0) {
-        qs[MT_CNT + 2 * (blockIdx.x * MT_W + warp)] = gt;
-        qs[MT_CNT + 2 * (blockIdx.x * MT_W + warp) + 1] = eq;
+        const size_t cnt_idx = (size_t) MT_CNT + 2u * ((size_t) blockIdx.x * MT_W + (size_t) warp);
+        qs[cnt_idx] = gt;
+        qs[cnt_idx + 1u] = eq;
     }
 }
 
@@ -994,8 +1009,9 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_emit_kernel(const fl
                                                                         int64_t max_blocks, int64_t cap,
                                                                         int32_t* __restrict__ ids,
                                                                         const int32_t* __restrict__ scratch) {
-    __shared__ __align__(16) unsigned long long s_w[MT_W];
+    __shared__ alignas(16) unsigned long long s_w[MT_W];
     const MtQuery m = mt_query(steps);
+    if (m.width <= 0) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     int32_t* out = ids + (int64_t) blockIdx.y * cap;
     if (m.all) {                                         // the identity, split over the CTAs
@@ -1019,21 +1035,23 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_emit_kernel(const fl
     if (lane == 0) s_w[warp] = (unsigned long long) c_gt | ((unsigned long long) c_eq << 32);
     STRATA_HIP_LDS_BARRIER();
     unsigned long long before = 0;
+#pragma unroll
     for (int w = 0; w < MT_W; ++w) before += s_w[w];
     for (int w = 0; w < warp; ++w) {
-        const int i = (int) blockIdx.x * MT_W + w;
-        before += (unsigned long long) (unsigned) qs[MT_CNT + 2 * i] |
-                  ((unsigned long long) (unsigned) qs[MT_CNT + 2 * i + 1] << 32);
+        const size_t i = (size_t) blockIdx.x * MT_W + (size_t) w;
+        before += (unsigned long long) (unsigned) qs[(size_t) MT_CNT + 2u * i] |
+                  ((unsigned long long) (unsigned) qs[(size_t) MT_CNT + 2u * i + 1u] << 32);
     }
     const int gt_before = (int) (before & 0xffffffffu), eq_before = (int) (before >> 32);
-    int run_sel = gt_before + (eq_before < eq_budget ? eq_before : eq_budget), run_eq = eq_before;
+    const int eq_prior = (eq_budget <= 0) ? 0 : (eq_before < eq_budget ? eq_before : eq_budget);
+    int run_sel = gt_before + eq_prior, run_eq = eq_before;
 #pragma unroll 1
     for (int j0 = 0; j0 < m.rpw; j0 += MT_U) {
       if (j0 > 0) mt_load(m, sc, j0, key);
 #pragma unroll
       for (int u = 0; u < MT_U; ++u) {
         if (j0 + u >= m.rpw) break;
-        const int64_t b = m.row0 + 32 * (j0 + u) + lane;
+        const int64_t b = m.row0 + (int64_t) 32 * (j0 + u) + lane;
         const int w = b < m.hi ? (b == m.n_bid ? m.wtail : R) : 0;
         const uint32_t k = key[u];
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;

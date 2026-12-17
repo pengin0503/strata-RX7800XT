@@ -1,11 +1,10 @@
 // Included by mtp.cpp inside namespace strata::core.
 
 namespace {
-bool mtp_hip_graph_disabled() {
+bool mtp_hip_graph_disabled() noexcept {
     // MTP's 1-layer graph is safe and fast on ROCm 10.2 / gfx1101 (RX 7800 XT).
     // Evaluated dynamically: only disable via explicit opt-in STRATA_MTP_HIP_GRAPH=0 (do not inherit STRATA_HIP_GRAPH=0).
-    const char* v = std::getenv("STRATA_MTP_HIP_GRAPH");
-    return v != nullptr && v[0] == '0' && v[1] == '\0';
+    return env_flag_exact_0("STRATA_MTP_HIP_GRAPH");
 }
 thread_local bool g_mtp_eager_run = false;
 struct ScopedMtpEager {
@@ -34,19 +33,19 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
     cudaGraphDestroy(graph);
     // an explicit upload: the first launch's implicit one blocked behind a device-side spin (verify.cpp); only a warm-up,
     // so a failure (no VRAM left) is cleared and the first launch uploads it
-    if (cudaGraphUpload(exec, cs) != cudaSuccess || cudaStreamSynchronize(cs) != cudaSuccess) (void) cudaGetLastError();
+    if (cudaGraphUpload(exec, cs) != cudaSuccess || !mtp_stream_sync(cs)) (void) cudaGetLastError();
     return true;
 }
 
 bool ensure_pf_dev_buf(int32_t*& pf_dev, int64_t& pf_cap, int64_t rows, int64_t per_row, std::string& err) {
-    if (per_row <= 0 ||
+    if (rows < 0 || per_row <= 0 ||
         (uint64_t) rows > (uint64_t) (std::numeric_limits<size_t>::max() / sizeof(int32_t)) / (uint64_t) per_row ||
         rows > std::numeric_limits<int64_t>::max() / per_row) {
         err = "mtp prefill: input records size overflow";
         return false;
     }
     const int64_t need = rows * per_row;
-    if (pf_cap >= need) return true;
+    if (need == 0 || pf_cap >= need) return true;
     if (pf_dev) cudaFree(pf_dev);
     pf_dev = nullptr;
     pf_cap = 0;
@@ -284,7 +283,7 @@ void MtpDrafter::kv_restore(int64_t upto) {
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
     strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
-    cudaStreamSynchronize(cs_);
+    (void) mtp_stream_sync(cs_);
 }
 
 bool MtpDrafter::prepare_prefill(std::string& err) {
@@ -299,12 +298,11 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
 }
 
 // STRATA_MTP_PREFILL_SYNC: the prompt pass's per-group loop (see MtpDrafter::prefill); HIP default is 1, CUDA default is 0 (E-4).
-static bool prefill_per_group_sync() {
-    if (const char* e = std::getenv("STRATA_MTP_PREFILL_SYNC")) return std::atoi(e) != 0;
+static bool prefill_per_group_sync() noexcept {
 #if defined(STRATA_USE_HIP)
-    return true;
+    return env_flag_nonzero("STRATA_MTP_PREFILL_SYNC", true);
 #else
-    return false;
+    return env_flag_nonzero("STRATA_MTP_PREFILL_SYNC", false);
 #endif
 }
 
@@ -322,7 +320,8 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     const int64_t per_row = compact ? 1 : 5 + g_->n_head;
     if (compact) n = MtpPrefillPacket{max_t_}.words(n);
     if (!ensure_pf_dev_buf(pf_dev_, pf_cap_, n, per_row, err)) return false;
-    if (!pf_ring_.reserve((size_t) (n * per_row) * sizeof(int32_t)))
+    const size_t ring_bytes = (size_t) (n * per_row) * sizeof(int32_t);
+    if (ring_bytes > 0 && !pf_ring_.reserve(ring_bytes))
         std::fprintf(stderr, "strata mtp: the prompt records' pinned upload slots could not be reserved (they grow at "
                              "first use)\n");
     return true;
@@ -345,7 +344,9 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     // graph on the one stream, with a single sync at the end.  STRATA_MTP_PREFILL_SYNC=1 keeps the per-group loop,
     // =0 forces E-4 (HIP defaults to 1 to avoid deep un-synced hipGraphLaunch queue stalls under KV streaming).
     const bool per_group_sync = prefill_per_group_sync();
+    const bool eager_mode = mtp_hip_graph_disabled();
     const bool compact = prefill_packet_mode_ == MtpFrontTrial::Candidate;
+    const size_t hcn_bytes = (size_t) HCN * sizeof(float);
     const MtpPrefillPacket packet{max_t_};
     if (compact && cell0 + n > INT32_MAX) { err = "mtp prefill: compact position out of range"; return false; }
     MtpFrontCoverage injection;
@@ -381,15 +382,19 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                 status = pinned ? pf_ring_.submit(pf_dev_, dst, bytes, cs_)
                                 : PinnedRing::direct(pf_dev_, dst, bytes, cs_);
             } else {
-                rec.resize((size_t) (live * per_row));
-                int32_t* tk = rec.data();
+                const size_t words = (size_t) (live * per_row);
+                const size_t bytes = words * sizeof(int32_t);
+                auto* pinned = static_cast<int32_t*>(pf_ring_.acquire(bytes));
+                if (!pinned) rec.resize(words);
+                int32_t* tk = pinned ? pinned : rec.data();
                 int32_t* stp = tk + live;
                 int32_t* ps = stp + 4 * live;
                 for (int64_t i = 0; i < live; ++i) {
                     tk[i] = next_tokens[first + i];
                     stage_step_pos(stp, ps, NHp, i, cell0 + first + i);
                 }
-                status = pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_);
+                status = pinned ? pf_ring_.submit(pf_dev_, tk, bytes, cs_)
+                                : PinnedRing::direct(pf_dev_, tk, bytes, cs_);
             }
             if (status != cudaSuccess) {
                 err = "mtp prefill: the input records upload failed";
@@ -415,12 +420,13 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                 err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
+            if (hcn_bytes > 0 &&
+                cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * hcn_bytes, cudaMemcpyDeviceToDevice,
                                 cs_) != cudaSuccess) {
                 err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            if (mtp_hip_graph_disabled()) {
+            if (eager_mode) {
                 ScopedMtpEager se;
                 if (!capture_prefill_dev(T, err)) return false;
             } else if (cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
@@ -435,8 +441,9 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             ms_prefill += ms_since(t0);
             return true;
         }
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+        if (const cudaError_t sync_err = mtp_stream_sync_status(cs_); sync_err != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = std::string("mtp prefill: ") + cudaGetErrorString(sync_err);
             return false;
         }
         report_injection();
@@ -456,20 +463,22 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             h_tok_[t] = next_tokens[c + t];
             stage_step_pos(h_step_, h_pos_, NHp, t, cell0 + c + t);
         }
-        if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
+        if (hcn_bytes > 0 &&
+            cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * hcn_bytes, cudaMemcpyDeviceToDevice,
                             cs_) != cudaSuccess) {
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
-        if (mtp_hip_graph_disabled()) {
+        if (eager_mode) {
             ScopedMtpEager se;
             if (!capture_prefill(T, err)) return false;
         } else if (cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess) {
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+        if (const cudaError_t sync_err = mtp_stream_sync_status(cs_); sync_err != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = std::string("mtp prefill: ") + cudaGetErrorString(sync_err);
             return false;
         }
         injection.note(prefill_trial_[0][T], T);
@@ -489,11 +498,12 @@ struct DraftTiming {
     double round_ms = 0, step_ms = 0, gap_ms = 0, wall_ms = 0, tail_ms = 0;
     double pre_ms = 0, launch_ms = 0, ple_ms = 0, wait0_ms = 0, waitj_ms = 0;   // host: staging, graph launch calls, PLE prefetch, spins
     int64_t rounds = 0, steps = 0;
-    DraftTiming() {
-        const char* e = std::getenv("STRATA_DRAFT_TIMING");
-        on = e != nullptr && e[0] == '1';
+    DraftTiming() = default;
+    void refresh() noexcept {
+        on = env_flag_1("STRATA_DRAFT_TIMING");
     }
     void init() {
+        refresh();
         if (!on || eb[0] != nullptr) return;
         for (int i = 0; i < 16; ++i) {
             if (cudaEventCreate(&eb[i]) != cudaSuccess || cudaEventCreate(&ea[i]) != cudaSuccess) {
@@ -644,15 +654,18 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
     // #783 PR-i (stuchapin909): the round runs for the cells up to the accepted row a (T = a + 1): the K/V of the rejected
     // rows is not caught up - no later read reaches a cell past the one being drafted and the next round writes it first
-    if (!mtp_catchup_all()) T = a + 1;
+    const bool catchup_all = mtp_catchup_all();
+    const bool eager_mode = mtp_hip_graph_disabled();
+    if (!catchup_all) T = a + 1;
     const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
     if (fixed_t3_ != strata::spec::FixedT3::off &&
         (cp || probs || result || n_drafts || min_p != 0 || chain_rule_ || force_on_ || a != T - 1)) {
         err = "mtp: fixed T3 cannot supply a probability, forced or adaptive chain";
         return false;
     }
+    const bool distill_cap = mtp_distill::capture_path() != nullptr;
     if (unused_probability_mode_ == 1 && (cp || probs || result || n_drafts || min_p != 0 ||
-                                           chain_rule_ || force_on_ || mtp_distill::capture_path())) {
+                                           chain_rule_ || force_on_ || distill_cap)) {
         err = "mtp: an ID-only draft cannot serve a confidence consumer";
         return false;
     }
@@ -663,8 +676,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
     int max_steps = (int) std::max<int64_t>(0, std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a)));
-    const bool distill_cap = mtp_distill::capture_path() != nullptr;
-    if (!distill_cap) max_steps = mtp_adaptive_spec_cap(adaptive_spec_, p, a, max_steps);
+    const bool adaptive_spec_on = !distill_cap && mtp_adaptive_spec_enabled();
+    if (adaptive_spec_on) max_steps = mtp_adaptive_spec_cap_enabled(adaptive_spec_, p, a, max_steps);
     if (max_steps == 0) {
         // The old path prepared a round graph and overwrote its input
         // records, but never replayed it. Nothing consumes those records.
@@ -673,7 +686,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         std::fill_n(drafts, max_t_ - 1, 0);
         if (probs) std::fill_n(probs, max_t_ - 1, 0.f);
         if (n_drafts) *n_drafts = 0;
-        if (!distill_cap && mtp_adaptive_spec_enabled()) adaptive_spec_.record(p, 0);
+        if (adaptive_spec_on) adaptive_spec_.record(p, 0);
         ms_draft += ms_since(t0);
         ++rounds;
         return true;
@@ -683,7 +696,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     const MtpRowFlow route{direct_rows_ && !cp, T};
     joined_pair = route.pair_eligible(std::getenv("STRATA_MTP_ROUND_CHAIN"), max_steps, min_p,
                                       !!chain_rule_, p, st_.max_cells) &&
-                  probs && !distill_cap && !force_on_ && !mtp_catchup_all() && !mtp_hip_graph_disabled() &&
+                  probs && !distill_cap && !force_on_ && !catchup_all && !eager_mode &&
                   dhead_ && dvocab_ && !dhead_q4_packed_ && !top2_env() &&
                   !env_flag_1("STRATA_QWEN4_DRAFT_HEAD2") && !env_flag_1("STRATA_MTP_PROFILE") &&
                   !env_flag_1("STRATA_DRAFT_TIMING") && !env_flag_1("STRATA_MTP_ID_ONLY") &&
@@ -736,6 +749,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     }
 #endif
     int32_t ple_prev[2] = {do_ple ? pss->ple_prev[0] : 0, do_ple ? pss->ple_prev[1] : 0};
+    g_dt.refresh();
     const bool dth = g_dt.on;
     auto hms = [](Clock::time_point a0) { return std::chrono::duration<double, std::milli>(Clock::now() - a0).count(); };
     auto prefetch_ple = [&](int32_t tok) {
@@ -750,7 +764,6 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     };
 
     const bool zero_sync = strata::core::zero_sync_decode_enabled();
-    const bool eager_mode = mtp_hip_graph_disabled();
     const uint32_t poll_mask = zero_sync ? 4095u : 1023u;
     int n = 0;
     MtpFrontTrial qkv_launched[8]{};
@@ -825,13 +838,17 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (neural < max_steps) prefetch_ple(drafts[1]);
         const bool skip_fast_tail = zero_sync && !force_on_ && !distill_cap && all_ready;
         if (skip_fast_tail) {
-            if (!record_tail() && cudaStreamSynchronize(cs_) != cudaSuccess) {
-                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
+            if (!record_tail()) {
+                if (const cudaError_t sync_err = mtp_stream_sync_status(cs_); sync_err != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = std::string("mtp draft: ") + cudaGetErrorString(sync_err);
+                    return false;
+                }
             }
         } else {
-            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+            if (const cudaError_t sync_err = mtp_stream_sync_status(cs_); sync_err != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = std::string("mtp draft: ") + cudaGetErrorString(sync_err);
                 return false;
             }
             strata_load_fence();
@@ -850,7 +867,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         neural_steps = neural;
         n = max_steps;
     } else if (max_steps > 0) {
-        g_dt.init();
+        if (dth) g_dt.init();
         const bool dt = g_dt.on && max_steps <= 16;
         if (dt) g_dt.pre_ms += hms(t0);
         if (dt) cudaEventRecord(g_dt.eb[0], cs_);
@@ -866,6 +883,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         wait_step(0);
         if (dt) g_dt.wait0_ms += hms(tl);
         drafts[0] = ((volatile int32_t*) h_out_)[0];
+        bool all_ready = drafts[0] >= 0;
         float pj = ((volatile float*) h_prob_)[0];
         if (probs) probs[0] = pj;
         n = 1;
@@ -881,6 +899,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             wait_step(j);
             if (dt) g_dt.waitj_ms += hms(tl);
             drafts[j] = ((volatile int32_t*) h_out_)[j];
+            if (drafts[j] < 0) all_ready = false;
             pj = ((volatile float*) h_prob_)[j];
             if (probs) probs[j] = pj;
             ++n;
@@ -888,14 +907,18 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
         prefetch_ple(drafts[n - 1]);
         const Clock::time_point t_pre_sync = Clock::now();
-        const bool skip_tail_sync = zero_sync && !dt && !g_mp.on && !force_on_ && !distill_cap;
+        const bool skip_tail_sync = zero_sync && !dt && !g_mp.on && !force_on_ && !distill_cap && all_ready;
         if (skip_tail_sync) {
-            if (!record_tail() && cudaStreamSynchronize(cs_) != cudaSuccess) {
-                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
+            if (!record_tail()) {
+                if (const cudaError_t sync_err = mtp_stream_sync_status(cs_); sync_err != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = std::string("mtp draft: ") + cudaGetErrorString(sync_err);
+                    return false;
+                }
             }
-        } else if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        } else if (const cudaError_t sync_err = mtp_stream_sync_status(cs_); sync_err != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = std::string("mtp draft: ") + cudaGetErrorString(sync_err);
             return false;
         }
         if (dt) {
@@ -918,7 +941,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (g_mp.n[0] % 300 == 0) g_mp.report();
         }
     }
-    if (mtp_distill::capture_path() && n > 0) {
+    if (distill_cap && n > 0) {
         // --spec 2 performs exactly one projection. xq_ still holds its Q8_1
         // input, including the independent FP16 sum used by the Q4_0 dot.
         auto& c = mtp_distill::capture();
@@ -926,8 +949,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             err = "mtp distill: missing or unpaired capture (use serial --spec 2)";
             return false;
         }
-        if (cudaMemcpyAsync(c.xq.data(), xq_, c.xq.size(), cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
-            cudaStreamSynchronize(cs_) != cudaSuccess) {
+        if (!c.xq.empty() &&
+            (cudaMemcpyAsync(c.xq.data(), xq_, c.xq.size(), cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
+             !mtp_stream_sync(cs_))) {
+            (void) cudaGetLastError();
             err = "mtp distill: draft activation copy failed";
             return false;
         }
@@ -955,7 +980,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             std::fprintf(stderr, "strata mtp: serial metadata mode=%d rows=%d neural=%d copy_nodes=%d\n",
                          mode, T, neural_steps, mode ? 1 : neural_steps);
     }
-    if (!distill_cap && mtp_adaptive_spec_enabled()) adaptive_spec_.record(p, n);
+    if (adaptive_spec_on) adaptive_spec_.record(p, n);
     if (unused_probability_mode_ >= 0) {
         for (int j = 0; j < n; ++j) {
             if (drafts[j] < 0 || drafts[j] >= n_vocab_) { err = "mtp: missing controlled draft output"; return false; }
@@ -1071,11 +1096,12 @@ bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int3
 }
 
 bool MtpDrafter::stage_source_R(int T, std::string& err) {
-    if (src_R_ == nullptr || src_R_ == window_R_) return true;
+    if (T <= 0 || g_ == nullptr || src_R_ == nullptr || window_R_ == nullptr || src_R_ == window_R_) return true;
+    const size_t bytes = (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float);
+    if (bytes == 0) return true;
     const Clock::time_point t_src = Clock::now();
     struct SrcTime { MtpDrafter& d; Clock::time_point t; ~SrcTime() { d.ms_src += ms_since(t); ++d.n_src; } } src_time{*this, t_src};
-    if (cudaMemcpyAsync((void*) window_R_, src_R_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+    if (cudaMemcpyAsync((void*) window_R_, src_R_, bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
         err = "mtp: staging the window's residual rows failed";
         return false;
     }
@@ -1090,11 +1116,13 @@ bool MtpDrafter::prepare_chain(std::string& err) {
     for (int j = 1; j <= max_t_ - 2; ++j)
         if (!capture_step(j, false, err)) return false;
     if (ev_chain_ == nullptr && cudaEventCreateWithFlags(&ev_chain_, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "mtp: event creation failed";
         return false;
     }
     for (cudaEvent_t& e : ev_step_)
         if (e == nullptr && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
             err = "mtp: event creation failed";
             return false;
         }
@@ -1116,7 +1144,8 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         err = "mtp: chain arguments out of range";
         return false;
     }
-    if (!mtp_hip_graph_disabled()) {
+    const bool eager_mode = mtp_hip_graph_disabled();
+    if (!eager_mode) {
         if (round_exec_[T] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
         for (int j = 1; j < n_out; ++j)
             if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
@@ -1140,7 +1169,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
     bool ok = false;
-    if (mtp_hip_graph_disabled()) {
+    if (eager_mode) {
         ScopedMtpEager se;
         ok = capture_round(T, false, err);
         if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
@@ -1157,7 +1186,8 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         }
     }
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
-        if (err.empty()) err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
+        const cudaError_t last = cudaGetLastError();
+        if (err.empty()) err = std::string("mtp chain: ") + cudaGetErrorString(last);
         return false;
     }
     (void) cudaStreamQuery(cs_);   // submit queue immediately
@@ -1174,14 +1204,15 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     if (chain_n_ < 1 || n_out <= chain_n_) return true;
     if (!decode_ready(err)) return false;
     if (n_out > max_t_ - 1 || n_out > 8 || chain_early_ != chain_n_) { err = "mtp: chain arguments out of range"; return false; }
-    if (!mtp_hip_graph_disabled()) {
+    const bool eager_mode = mtp_hip_graph_disabled();
+    if (!eager_mode) {
         for (int j = chain_n_; j < n_out; ++j)
             if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
     }
     const Clock::time_point t0 = Clock::now();
     if (!chain_live_) steps_seen_ = chain_n_;   // an ended chain's outputs are all in chain_tok_ (chain_poll)
     bool ok = true;
-    if (mtp_hip_graph_disabled()) {
+    if (eager_mode) {
         ScopedMtpEager se;
         for (int j = chain_n_; ok && j < n_out; ++j)
             ok = capture_step(j, false, err) && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
@@ -1190,7 +1221,8 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
             ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
     }
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
-        if (err.empty()) err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
+        const cudaError_t last = cudaGetLastError();
+        if (err.empty()) err = std::string("mtp chain: ") + cudaGetErrorString(last);
         return false;
     }
     (void) cudaStreamQuery(cs_);   // submit queue immediately
@@ -1235,7 +1267,7 @@ int MtpDrafter::chain_poll(std::string& err) {
 bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                              float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
-    if (g_ == nullptr || R_row == nullptr || drafts == nullptr || T < 1 || T > max_t_) {
+    if (g_ == nullptr || R_row == nullptr || drafts == nullptr || window_R_ == nullptr || T < 1 || T > max_t_) {
         err = "mtp: draft_first arguments out of range";
         return false;
     }
@@ -1243,13 +1275,16 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
     const OnDevice on_device(device_);
     // row 0 is the real pair; rows 1.. are only read when STRATA_MTP_CATCHUP_ALL=1
     const int64_t HCN = g_->hc * g_->n_embd;
+    const size_t hcn_bytes = (size_t) HCN * sizeof(float);
     const int copy_t = mtp_catchup_all() ? T : 1;
-    for (int t = 0; t < copy_t; ++t)
-        if (cudaMemcpyAsync((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
-                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-            err = "mtp: staging the first residual failed";
-            return false;
-        }
+    if (hcn_bytes > 0) {
+        for (int t = 0; t < copy_t; ++t)
+            if (cudaMemcpyAsync((void*) (window_R_ + (size_t) t * HCN), R_row, hcn_bytes,
+                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "mtp: staging the first residual failed";
+                return false;
+            }
+    }
     int32_t stack_toks[32];
     int32_t* first_tokens = stack_toks;
     thread_local std::vector<int32_t> heap_toks;

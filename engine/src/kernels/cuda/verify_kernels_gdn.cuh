@@ -19,6 +19,9 @@ static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "verify_kerne
 constexpr int RG = 4;
 constexpr int RPG = S / RG;
 constexpr int kGdnLdsStride = S + 1;  // +1 float padding (129 dwords, gcd(129, 32) == 1) for bank-conflict-free LDS
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "verify_kernels_gdn gfx1101 path requires Wave32");
+#endif
 
 // WGP-safe LDS-only barrier for RDNA3 (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
 // Preserves __syncthreads() identically on CUDA (sm_86 / NVIDIA) and non-RDNA3 targets.
@@ -384,8 +387,7 @@ gdn_recorded_commit_kernel(float* __restrict__ state, long long state_stride, lo
 
 template<bool Fuse = false>
 inline bool gdn_rolling_env() {
-    const char* e = std::getenv(Fuse ? "STRATA_GDN_FUSE_HISTORY" : "STRATA_GDN_ROLLING_COMMIT");
-    return e != nullptr && e[0] == '1' && e[1] == '\0';
+    return env_eq1(Fuse ? "STRATA_GDN_FUSE_HISTORY" : "STRATA_GDN_ROLLING_COMMIT");
 }
 #endif
 
@@ -943,8 +945,8 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_128_kernel(const float* __r
 
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit) {
-    if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT ||
-        (commit && (n_tok != 1 || t_begin != 0))) {
+    if (!history || !qkv || !conv_w || !h || channels <= 0 || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT ||
+        t_begin < 0 || (commit && (n_tok != 1 || t_begin != 0))) {
         std::fprintf(stderr, "gdn_conv_l2_multi: invalid arguments\n");
         std::exit(1);
     }
@@ -958,8 +960,7 @@ static int gdn_ab_fast() {
     static std::atomic<int> cached{-1};
     int v = cached.load(std::memory_order_relaxed);
     if (v == -1) {
-        const char* e = std::getenv("STRATA_SMALL_UNR");
-        v = (e != nullptr && e[0] != '\0') ? ((static_cast<int>(std::strtol(e, nullptr, 10)) >> 1) & 1) : 0;
+        v = (vk_parse_env_int("STRATA_SMALL_UNR", 0) >> 1) & 1;
         cached.store(v, std::memory_order_relaxed);
     }
     return v;
@@ -1018,6 +1019,11 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
 #if !defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     (void) commit_log;
 #endif
+    // Cheap parameter / zero-work guards before reading environment variables.
+    // n_max: the window's rows (kVerifyLongT with --lookup-max-t; both kernels loop over the kept rows, no per-row arrays)
+    if (!state || !qkv || !h || !gate || !beta || conv_channels <= 0 || n_layers <= 0 || n_layers > 65535 ||
+        n_max < 1 || n_max > kVerifyLongT || n_keep == nullptr || h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
+        return false;
     // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here.
     // On RDNA3/4 HIP, rolling commit already supersedes gdn_state_replay_kernel, so allow batched all-layer commit
     // (including fused conv-history) even when STRATA_GDN_SPLIT=1 is active.
@@ -1028,10 +1034,7 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
 #else
     const bool per_layer = gdn_split_env() || !gdn_commit_split_env() || gdn_dbg_env();
 #endif
-    // n_max: the window's rows (kVerifyLongT with --lookup-max-t; both kernels loop over the kept rows, no per-row arrays)
-    if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyLongT || n_keep == nullptr ||
-        h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
-        return false;
+    if (per_layer) return false;
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (rolling && gdn_rolling_env<true>() &&
@@ -1100,7 +1103,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream) {
-    if (groups.n < 1 || groups.n > 8 || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
+    if (groups.n < 1 || groups.n > 8 || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v <= 0 || h_v % h_k) {
         std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
         std::exit(1);
     }
@@ -1123,6 +1126,7 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
 
 static void gdn_launch_out_norm(const float* z, const float* gamma, float eps, float* y, int h_v, int n_tok,
                                 const int32_t* n_keep, int t_out_begin, GdnQ81* xq, cudaStream_t stream) {
+    if (h_v <= 0 || n_tok <= t_out_begin) return;
     const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
     const bool gdn_verify_rdna3 = gdn_verify_rdna3_env();
     if (gdn_verify_rdna3) {
@@ -1169,16 +1173,18 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
     const bool split = gdn_split_env();
-    if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
+    if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > (split ? kVerifyMaxT : kVerifyLongT)) {
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
     }
+    const bool commit_only = (n_keep != nullptr && t_out_begin >= n_tok);
+    const bool commit_split = commit_only ? gdn_commit_split_env() : false;
+    const bool dbg = commit_only ? gdn_dbg_env() : false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // Only supersede state-only split and commit-split kernels. A null
     // keep, debug mode, output windows and group batches retain their path.
-    if (n_keep && t_out_begin >= n_tok && gdn_rolling_env() &&
-        (split || gdn_commit_split_env()) && !gdn_dbg_env()) {
+    if (commit_only && gdn_rolling_env() && (split || commit_split) && !dbg) {
         gdn_rolling_commit_kernel<false><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
             state, 0, h, 0, conv_channels, gate, beta, 0, h_k, h_v, n_keep, n_tok);
         check("gdn_rolling_commit");
@@ -1210,8 +1216,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         check("gdn_step_norm_multi (split)");
         return;
     }
-    if (gdn_commit_split_env() && n_keep != nullptr && t_out_begin >= n_tok) {
-        const bool dbg = gdn_dbg_env();
+    if (commit_only && commit_split) {
         if (dbg) gdn_step_commit_kernel<true><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, h_k, h_v, n_keep, n_tok);
         else gdn_step_commit_kernel<false><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(

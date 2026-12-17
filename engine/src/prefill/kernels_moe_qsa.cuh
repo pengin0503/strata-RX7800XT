@@ -2,6 +2,10 @@
 // Supports AMD RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_86 / sm_80+).
 #pragma once
 
+#if defined(__HIPCC__)
+static_assert(kGfx1101WaveSize == 32, "prefill MoE/QSA kernels require gfx1101 Wave32");
+#endif
+
 __device__ __forceinline__ void qsa_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
@@ -233,6 +237,7 @@ __global__ void __launch_bounds__(256, 4) moe_combine_reuse_kernel(
     if (lane == 0) gain = sigm(sg[t]);
     STRATA_HIP_LDS_BARRIER();
     const float g = gain;
+    const int64_t t_off = t * n4;
 #pragma unroll 1
     for (int d = lane; d < n4; d += lanes) {
         float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -254,7 +259,7 @@ __global__ void __launch_bounds__(256, 4) moe_combine_reuse_kernel(
             s.x = fmaf(wk, v.x, s.x); s.y = fmaf(wk, v.y, s.y);
             s.z = fmaf(wk, v.z, s.z); s.w = fmaf(wk, v.w, s.w);
         }
-        const int64_t i = t * n4 + d;
+        const int64_t i = t_off + d;
         const float4 sh = shared[i];
         bo[i] = make_float4(s.x + sh.x * g, s.y + sh.y * g, s.z + sh.z * g, s.w + sh.w * g);
     }
@@ -275,7 +280,8 @@ __global__ void __launch_bounds__(256, 4) moe_scatter_add_kernel(const float* __
     const int64_t d = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (d >= N) return;
     float s = 0.0f;
-    for (int32_t j = u_off[u]; j < u_off[u + 1]; ++j) s = fmaf(u_w[j], Dm[(int64_t) u_rows[j] * N + d], s);
+    const int32_t j0 = u_off[u], j1 = u_off[u + 1];
+    for (int32_t j = j0; j < j1; ++j) s = fmaf(u_w[j], Dm[(int64_t) u_rows[j] * N + d], s);
     acc[(int64_t) u_tok[u] * N + d] += s;
 }
 
@@ -289,11 +295,12 @@ __global__ void __launch_bounds__(256, 4) moe_swift_shared_init_kernel(
     __shared__ float gain;
     if (lane == 0) gain = sigm(sg[t]);
     STRATA_HIP_LDS_BARRIER();
+    const float g = gain;
 #pragma unroll
     for (int d = lane; d < 512; d += 256) {
         const int64_t i = t * 512 + d;
         const float4 v = shared[i];
-        acc[i] = make_float4(v.x * gain, v.y * gain, v.z * gain, v.w * gain);
+        acc[i] = make_float4(v.x * g, v.y * g, v.z * g, v.w * g);
     }
 }
 
@@ -308,18 +315,19 @@ __global__ void __launch_bounds__(256, 4) moe_scatter_device_weights_kernel(
     constexpr int n4 = 2048 / 4;
     const int u = blockIdx.x, tid = threadIdx.x;
     const int t = tok[u], start = off[u], count = off[u + 1] - start;
+    const int n_routes = count < 8 ? count : 8;
     __shared__ __align__(16) int row[8];
     __shared__ __align__(16) float weight[8];
-    if (tid < count) {  // at most eight routes for this token across all groups
-        const int code = ordered[start + tid];
+    if (tid < n_routes) {  // at most eight routes for this token across all groups
+        const int code = ordered[(int64_t) start + tid];
         row[tid] = code >> 3;
-        weight[tid] = weights[t * 8 + (code & 7)];
+        weight[tid] = weights[(int64_t) t * 8 + (code & 7)];
     }
     STRATA_HIP_LDS_BARRIER();
     float4 lo{}, hi{};
     const int64_t out = int64_t(t) * n4 + tid;
     const float4 a = acc[out], b = acc[out + 256];
-    for (int j = 0; j < count; ++j) {
+    for (int j = 0; j < n_routes; ++j) {
         const int64_t src = int64_t(row[j]) * n4 + tid;
         const float w = weight[j];
         const float4 x = dm[src], y = dm[src + 256];
@@ -399,11 +407,11 @@ __global__ void __launch_bounds__(32, 8) rope_kernel(float* __restrict__ x, int6
 #if defined(__HIPCC__) && defined(__linux__)
 __global__ void __launch_bounds__(128) qsa_rope_chunk_kernel(QsaRopePair* out, int64_t rows, int64_t pos0,
                                                             float theta_scale, strata::kernels::RopeKernelArgs k) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t t = i / kQsaRopePairs;
     if (t >= rows) return;
     QsaRopePair r;
-    rope_pair_cs<false>({}, nullptr, int(pos0 + t), i % kQsaRopePairs, theta_scale,
+    rope_pair_cs<false>({}, nullptr, int(pos0 + t), int(i % kQsaRopePairs), theta_scale,
                         k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, r.c, r.s);
     out[i] = r;
 }
@@ -429,7 +437,8 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
     const int64_t row = blockIdx.x;             // t * heads + h
     const int64_t t = row / heads, h = row - t * heads;
     const int tid = threadIdx.x;
-    const float x = tid < dim ? in[t * in_ts + h * in_hs + tid] : 0.0f;
+    const int64_t in_base = t * in_ts + h * in_hs;
+    const float x = tid < dim ? in[in_base + tid] : 0.0f;
     // rms_rows_kernel: ss += r[c] * r[c] from 0, one column a thread (dim <= 256) = the rounded square.  The empty asm makes the
     // square a value the compiler cannot fold into the first add of block_sum's butterfly (it did: fma(x, x, other lane's
     // square) is another rounding than the sum of two rounded squares; hip_qsa_nr_parity found it on gfx1151, and __fmul_rn
@@ -458,7 +467,7 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
             // This lane is the only writer for both columns. All initial RMS
             // reads precede block_sum's barrier. No other lane overwrites the
             // partner; exact same-layout in-place transforms are valid.
-            const float partner = in[t * in_ts + h * in_hs + pair + 32];
+            const float partner = in[in_base + pair + 32];
             a = sc * x * w[pair];
             b = sc * partner * w[pair + 32];
         } else {
@@ -611,6 +620,8 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(
         const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
         float* __restrict__ mixed, uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
     __shared__ __align__(16) uint16_t sB[HC * UM_D][UM_LD];
+    static_assert(UM_D == 16 && (UM_LD % 8) == 0 && sizeof(sB) <= 65536u,
+                  "gr_upmix_kernel LDS tile alignment and gfx1101 64 KiB/CU bound");
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     // blocks ordered column-tile fastest: the blocks in flight share a token tile, so the epilogue's R reads run
     // along rows (token-tile fastest scattered them over 512 rows x 40 KB per block: 28 ms instead of 3.7 at 8K)
@@ -636,7 +647,7 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(
         const float scale = __half2float(__ushort_as_half(scales[block]));
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const uint2 q = reinterpret_cast<const uint2*>(wu)[block * 4 + j];
+            const uint2 q = reinterpret_cast<const uint2*>(wu)[(int64_t) block * 4 + j];
             const uint4 v = make_uint4(bf16_pair(scale, q.x, 0), bf16_pair(scale, q.x, 2),
                                        bf16_pair(scale, q.y, 0), bf16_pair(scale, q.y, 2));
             *reinterpret_cast<uint4*>(&sB[rr][g * 32 + 8 * j]) = um_image(v, f16);
@@ -656,6 +667,10 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(
     // Planar blocks reuse the decoded tile across grid-stride token groups.
     // LDS remains read-only: a ragged wave may exit independently. Each
     // wave owns the same 16 positions in every group. Stock takes one pass.
+    const int d = d0 + l16;
+    float w_c[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) w_c[c] = w[(size_t) c * N + d];
     for (int64_t t0 = first; t0 < T; t0 += int64_t(gridDim.y) * UM_T) {
         const int64_t ta = t0 + l16 < T ? t0 + l16 : T - 1;
         const uint16_t* arow = lo16 + ta * LR;
@@ -679,7 +694,6 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(
             }
         }
         if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(0); }
-        const int d = d0 + l16;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int64_t t = t0 + 2 * i + hi;
@@ -687,7 +701,7 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(
             float s = 0.0f;
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
-                const float x = R[t * D + c * N + d] * rs[t * HC + c] * w[c * N + d];   // gr_mix_r_kernel's order
+                const float x = R[t * D + c * N + d] * rs[t * HC + c] * w_c[c];   // gr_mix_r_kernel's order
                 s = fmaf(x, sigm(acc[c][i]), s);
             }
             s /= (float) HC;

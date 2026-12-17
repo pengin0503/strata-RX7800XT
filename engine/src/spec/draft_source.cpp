@@ -24,6 +24,7 @@ int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int 
     const int safe_pending = std::clamp(n_pending, 0, safe_tail);
     const int32_t* const safe_tail_ptr = safe_tail > 0 ? tail : nullptr;
 
+    const int eff_min_match = std::max(min_match, 1);
     int best = 0;
     int best_match = 0;
     int best_source = -1;
@@ -32,7 +33,7 @@ int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int 
     {
         int m = 0;
         const int k = own.propose(safe_tail_ptr, safe_tail, safe_pending, max_k, out, &m);
-        if (k > 0 && m >= min_match && m > best_match) {
+        if (k > 0 && m >= eff_min_match && m > best_match) {
             best = std::min(k, max_k);
             best_match = m;
             best_source = 0;
@@ -57,9 +58,9 @@ int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int 
             int m = 0;
             const int k = s->propose(safe_tail_ptr, safe_tail, safe_pending, max_k, scratch, &m);
             const int cur_idx = index++;
-            if (k <= 0 || m < min_match || m <= best_match) continue;
+            if (k <= 0 || m < eff_min_match || m <= best_match) continue;
             best = std::min(k, max_k);
-            std::memcpy(out, scratch, static_cast<size_t>(best) * sizeof(int32_t));
+            if (best > 0) std::memcpy(out, scratch, static_cast<size_t>(best) * sizeof(int32_t));
             best_match = m;
             best_source = cur_idx;
         }
@@ -77,8 +78,13 @@ int propose_hybrid_from_sources(DraftSource& own, const int32_t* tail, int n_tai
     const int k = propose_from_sources(own, tail, n_tail, n_pending, max_k, min_match, out, &local_match, source);
     if (match) *match = local_match;
     if (bypass_mtp) {
-        const auto decision = evaluate_sam_hybrid(local_match, k, min_match, is_dflash2);
-        *bypass_mtp = (decision.mode == HybridDraftMode::BypassMtp);
+        // Fast path: avoid per-step std::getenv inside evaluate_sam_hybrid when proposal cannot bypass MTP.
+        if (k < 2 || local_match < std::max(1, min_match)) {
+            *bypass_mtp = false;
+        } else {
+            const auto decision = evaluate_sam_hybrid(local_match, k, min_match, is_dflash2);
+            *bypass_mtp = (decision.mode == HybridDraftMode::BypassMtp);
+        }
     }
     return k;
 }

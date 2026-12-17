@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 """R24 GPU-MCU Roofline Ledger for AMD Radeon RX 7800 XT (gfx1101).
 
-Standard-library-only theoretical performance model comparing:
-  1. R20-R23 HIP Graph Baseline (30 WGP)
-  2. R24 GPU-MCU Exclusive (29 Worker WGP + 1 Dedicated MCU WGP)
-  3. R24 GPU-MCU Shared-WGP0 (30 WGP, MCU co-scheduled on WGP0)
-
-across 5 RX 7800 XT scenarios at both 540 GB/s empirical and 624 GB/s raw GDDR6
-bandwidth. All reported figures are THEORETICAL MODEL CEILINGS pending physical
-RX 7800 XT ABBA receipts (r22.abba.receipt.v1).
+Compares R20-R23 HIP Graph Baseline (30 WGP), R24 GPU-MCU Exclusive (29 Worker
+WGP + 1 MCU WGP), and R24 GPU-MCU Shared-WGP0 (30 WGP) across 5 RX 7800 XT
+scenarios at 540 GB/s empirical and 624 GB/s raw GDDR6 bandwidth.
 """
 
 from __future__ import annotations
@@ -24,7 +19,6 @@ THEORETICAL_DISCLAIMER = (
     "(r22.abba.receipt.v1)"
 )
 
-# AMD Radeon RX 7800 XT (gfx1101, RDNA3, Ubuntu 24.04.5 LTS, ROCm 10.2)
 RX7800XT_TOTAL_WGP = 30
 RX7800XT_EXCLUSIVE_WORKER_WGP = 29
 RX7800XT_TOTAL_CU = 60
@@ -32,37 +26,32 @@ RX7800XT_VRAM_GIB = 16.0
 RX7800XT_SAFE_CAP_MIB = 15872
 RX7800XT_EMPIRICAL_BW_GB_S = 540.0
 RX7800XT_RAW_BW_GB_S = 624.0
-RX7800XT_SUSTAINED_FP16_TFLOPS = 52.0  # Sustained empirical FP16/BF16 WMMA on 30 WGP
-
+RX7800XT_SUSTAINED_FP16_TFLOPS = 52.0
 EXCLUSIVE_CORE_PENALTY_PCT = (
     (RX7800XT_EXCLUSIVE_WORKER_WGP - RX7800XT_TOTAL_WGP) / RX7800XT_TOTAL_WGP
-) * 100.0  # -3.3333...%
+) * 100.0
 
 
 @dataclasses.dataclass(frozen=True)
 class ScenarioSpec:
     scenario_id: str
     name: str
-    track: str  # "track_a" or "track_b"
-    regime: str  # "memory_bound" or "compute_bound"
-    tokens_per_base_step: float  # 1.0 for T1/32K, 8.0 for Batch c=8, 8192.0 for Prefill 8K
+    track: str
+    regime: str
+    tokens_per_base_step: float
     bytes_per_step_gb: float
     flops_per_step_gflop: float
-    # Disjoint baseline non-overlapped overhead budgets (us/step)
     host_roundtrip_us: float
     barrier_bubble_us: float
     moe_waste_us: float
-    # Non-double-counted savings per architecture (strictly <= baseline budget)
     excl_host_rt_saved_us: float
     excl_barrier_saved_us: float
     excl_moe_waste_saved_us: float
     shared_host_rt_saved_us: float
     shared_barrier_saved_us: float
     shared_moe_waste_saved_us: float
-    # Shared-WGP0 co-residency overhead (us/step or fraction of compute)
     shared_wgp_fixed_overhead_us: float
     shared_wgp_compute_overhead_frac: float
-    # Track B speculative decode parameters (0.0 for Track A scenarios)
     spec_base_accepted_tokens: float = 1.0
     spec_dyn_k_gain_tokens: float = 0.0
     spec_top2_tree_gain_tokens: float = 0.0
@@ -73,110 +62,28 @@ class ScenarioSpec:
 
 SCENARIOS: Tuple[ScenarioSpec, ...] = (
     ScenarioSpec(
-        scenario_id="t1_decode",
-        name="T1 Decode",
-        track="track_a",
-        regime="memory_bound",
-        tokens_per_base_step=1.0,
-        bytes_per_step_gb=4.50,
-        flops_per_step_gflop=18.0,
-        host_roundtrip_us=185.0,
-        barrier_bubble_us=210.0,
-        moe_waste_us=190.0,
-        excl_host_rt_saved_us=160.0,
-        excl_barrier_saved_us=145.0,
-        excl_moe_waste_saved_us=140.0,
-        shared_host_rt_saved_us=150.0,
-        shared_barrier_saved_us=135.0,
-        shared_moe_waste_saved_us=135.0,
-        shared_wgp_fixed_overhead_us=35.0,
-        shared_wgp_compute_overhead_frac=0.0,
+        "t1_decode", "T1 Decode", "track_a", "memory_bound", 1.0, 4.50, 18.0,
+        185.0, 210.0, 190.0, 160.0, 145.0, 140.0, 150.0, 135.0, 135.0, 35.0, 0.0,
     ),
     ScenarioSpec(
-        scenario_id="t3_spec_decode",
-        name="T3 Speculative Decode",
-        track="track_b",
-        regime="memory_bound",
-        tokens_per_base_step=1.0,
-        bytes_per_step_gb=5.10,
-        flops_per_step_gflop=95.0,
-        host_roundtrip_us=340.0,
-        barrier_bubble_us=260.0,
-        moe_waste_us=220.0,
-        excl_host_rt_saved_us=295.0,
-        excl_barrier_saved_us=185.0,
-        excl_moe_waste_saved_us=160.0,
-        shared_host_rt_saved_us=280.0,
-        shared_barrier_saved_us=170.0,
-        shared_moe_waste_saved_us=150.0,
-        shared_wgp_fixed_overhead_us=45.0,
-        shared_wgp_compute_overhead_frac=0.0,
-        spec_base_accepted_tokens=2.40,
-        spec_dyn_k_gain_tokens=0.28,
-        spec_top2_tree_gain_tokens=0.34,
-        spec_shadow_ngram_gain_tokens=0.23,
+        "t3_spec_decode", "T3 Speculative Decode", "track_b", "memory_bound", 1.0, 5.10, 95.0,
+        340.0, 260.0, 220.0, 295.0, 185.0, 160.0, 280.0, 170.0, 150.0, 45.0, 0.0,
+        spec_base_accepted_tokens=2.40, spec_dyn_k_gain_tokens=0.28,
+        spec_top2_tree_gain_tokens=0.34, spec_shadow_ngram_gain_tokens=0.23,
         spec_on_device_verify_overhead_us=180.0,
     ),
     ScenarioSpec(
-        scenario_id="batch_decode_c8",
-        name="Batch Decode c=8",
-        track="track_a",
-        regime="memory_bound",
-        tokens_per_base_step=8.0,
-        bytes_per_step_gb=6.40,
-        flops_per_step_gflop=144.0,
-        host_roundtrip_us=240.0,
-        barrier_bubble_us=280.0,
-        moe_waste_us=620.0,
-        excl_host_rt_saved_us=205.0,
-        excl_barrier_saved_us=195.0,
-        excl_moe_waste_saved_us=470.0,
-        shared_host_rt_saved_us=195.0,
-        shared_barrier_saved_us=180.0,
-        shared_moe_waste_saved_us=445.0,
-        shared_wgp_fixed_overhead_us=55.0,
-        shared_wgp_compute_overhead_frac=0.0,
+        "batch_decode_c8", "Batch Decode c=8", "track_a", "memory_bound", 8.0, 6.40, 144.0,
+        240.0, 280.0, 620.0, 205.0, 195.0, 470.0, 195.0, 180.0, 445.0, 55.0, 0.0,
     ),
     ScenarioSpec(
-        scenario_id="prefill_8k",
-        name="Prefill 8K",
-        track="track_a",
-        regime="compute_bound",
-        tokens_per_base_step=8192.0,
-        bytes_per_step_gb=48.0,
-        flops_per_step_gflop=118000.0,
-        host_roundtrip_us=210.0,
-        barrier_bubble_us=360.0,
-        moe_waste_us=480.0,
-        excl_host_rt_saved_us=180.0,
-        excl_barrier_saved_us=240.0,
-        excl_moe_waste_saved_us=320.0,
-        shared_host_rt_saved_us=170.0,
-        shared_barrier_saved_us=220.0,
-        shared_moe_waste_saved_us=300.0,
-        shared_wgp_fixed_overhead_us=60.0,
-        shared_wgp_compute_overhead_frac=0.0015,
+        "prefill_8k", "Prefill 8K", "track_a", "compute_bound", 8192.0, 48.0, 118000.0,
+        210.0, 360.0, 480.0, 180.0, 240.0, 320.0, 170.0, 220.0, 300.0, 60.0, 0.0015,
         prefill_bypass_recommended=True,
     ),
     ScenarioSpec(
-        scenario_id="decode_32k",
-        name="Decode 32K",
-        track="track_a",
-        regime="memory_bound",
-        tokens_per_base_step=1.0,
-        bytes_per_step_gb=6.70,
-        flops_per_step_gflop=42.0,
-        host_roundtrip_us=195.0,
-        barrier_bubble_us=340.0,
-        moe_waste_us=195.0,
-        excl_host_rt_saved_us=165.0,
-        excl_barrier_saved_us=245.0,
-        excl_moe_waste_saved_us=145.0,
-        shared_host_rt_saved_us=155.0,
-        shared_barrier_saved_us=230.0,
-        shared_moe_waste_saved_us=135.0,
-        shared_wgp_fixed_overhead_us=40.0,
-        shared_wgp_compute_overhead_frac=0.0,
+        "decode_32k", "Decode 32K", "track_a", "memory_bound", 1.0, 6.70, 42.0,
+        195.0, 340.0, 195.0, 165.0, 245.0, 145.0, 155.0, 230.0, 135.0, 40.0, 0.0,
     ),
 )
 
@@ -220,27 +127,31 @@ class ScenarioEvaluation:
     note: str
 
 
+_BW_MODES: Tuple[Tuple[str, str, float, str], ...] = (
+    ("empirical", "empirical_540gbs", RX7800XT_EMPIRICAL_BW_GB_S, "Empirical Bandwidth Ceiling (540 GB/s GDDR6)"),
+    ("raw", "raw_624gbs", RX7800XT_RAW_BW_GB_S, "Raw Bandwidth Ceiling (624 GB/s GDDR6)"),
+)
+
+
 def _validate_scenario_disjointness(s: ScenarioSpec) -> None:
     """Enforce non-double-counting invariants on overhead budgets."""
-    if s.excl_host_rt_saved_us > s.host_roundtrip_us:
-        raise ValueError(f"{s.scenario_id}: exclusive host_rt savings exceed budget")
-    if s.excl_barrier_saved_us > s.barrier_bubble_us:
-        raise ValueError(f"{s.scenario_id}: exclusive barrier savings exceed budget")
-    if s.excl_moe_waste_saved_us > s.moe_waste_us:
-        raise ValueError(f"{s.scenario_id}: exclusive moe_waste savings exceed budget")
-    if s.shared_host_rt_saved_us > s.host_roundtrip_us:
-        raise ValueError(f"{s.scenario_id}: shared host_rt savings exceed budget")
-    if s.shared_barrier_saved_us > s.barrier_bubble_us:
-        raise ValueError(f"{s.scenario_id}: shared barrier savings exceed budget")
-    if s.shared_moe_waste_saved_us > s.moe_waste_us:
-        raise ValueError(f"{s.scenario_id}: shared moe_waste savings exceed budget")
-    if s.track == "track_a":
-        if (
-            s.spec_dyn_k_gain_tokens != 0.0
-            or s.spec_top2_tree_gain_tokens != 0.0
-            or s.spec_shadow_ngram_gain_tokens != 0.0
-        ):
-            raise ValueError(f"{s.scenario_id}: Track A scenario must not include Track B spec gains")
+    checks = (
+        ("exclusive host_rt", s.excl_host_rt_saved_us, s.host_roundtrip_us),
+        ("exclusive barrier", s.excl_barrier_saved_us, s.barrier_bubble_us),
+        ("exclusive moe_waste", s.excl_moe_waste_saved_us, s.moe_waste_us),
+        ("shared host_rt", s.shared_host_rt_saved_us, s.host_roundtrip_us),
+        ("shared barrier", s.shared_barrier_saved_us, s.barrier_bubble_us),
+        ("shared moe_waste", s.shared_moe_waste_saved_us, s.moe_waste_us),
+    )
+    for label, saved, budget in checks:
+        if saved > budget:
+            raise ValueError(f"{s.scenario_id}: {label} savings exceed budget")
+    if s.track == "track_a" and any((
+        s.spec_dyn_k_gain_tokens,
+        s.spec_top2_tree_gain_tokens,
+        s.spec_shadow_ngram_gain_tokens,
+    )):
+        raise ValueError(f"{s.scenario_id}: Track A scenario must not include Track B spec gains")
 
 
 def evaluate_scenario(
@@ -248,141 +159,72 @@ def evaluate_scenario(
 ) -> ScenarioEvaluation:
     _validate_scenario_disjointness(scenario)
 
-    # Base hardware roofline times (us/step)
     t_bw_us = (scenario.bytes_per_step_gb / bandwidth_gb_s) * 1e6
     t_compute_30_us = (scenario.flops_per_step_gflop / (RX7800XT_SUSTAINED_FP16_TFLOPS * 1e3)) * 1e6
     t_compute_29_us = t_compute_30_us * (RX7800XT_TOTAL_WGP / RX7800XT_EXCLUSIVE_WORKER_WGP)
+    base_overhead_us = scenario.host_roundtrip_us + scenario.barrier_bubble_us + scenario.moe_waste_us
 
-    base_overhead_us = (
-        scenario.host_roundtrip_us + scenario.barrier_bubble_us + scenario.moe_waste_us
-    )
-
-    # Effective tokens per step
-    base_eff_tokens = (
-        scenario.spec_base_accepted_tokens
-        if scenario.track == "track_b"
-        else scenario.tokens_per_base_step
-    )
+    is_tb = scenario.track == "track_b"
+    base_eff_tokens = scenario.spec_base_accepted_tokens if is_tb else scenario.tokens_per_base_step
     r24_eff_tokens = (
         scenario.spec_base_accepted_tokens
         + scenario.spec_dyn_k_gain_tokens
         + scenario.spec_top2_tree_gain_tokens
         + scenario.spec_shadow_ngram_gain_tokens
-        if scenario.track == "track_b"
+        if is_tb
         else scenario.tokens_per_base_step
     )
 
-    # 1. R20-R23 HIP Graph Baseline (30 WGP)
-    base_floor_us = max(t_compute_30_us, t_bw_us)
-    base_step_us = base_floor_us + base_overhead_us
-    base_tok_s = (base_eff_tokens / base_step_us) * 1e6
-    base_eff_bw = (scenario.bytes_per_step_gb / base_step_us) * 1e6
+    def _make_arch(
+        arch_id: str,
+        arch_name: str,
+        worker_wgp: int,
+        compute_us: float,
+        host_saved: float,
+        barrier_saved: float,
+        moe_saved: float,
+        shared_ovh_us: float,
+        spec_verify_us: float,
+        eff_tokens: float,
+        base_tok_s: float | None,
+        core_penalty_pct: float = 0.0,
+    ) -> ArchMetrics:
+        saved = host_saved + barrier_saved + moe_saved
+        residual = base_overhead_us - saved
+        floor_us = max(compute_us, t_bw_us)
+        step_us = floor_us + residual + shared_ovh_us + spec_verify_us
+        tok_s = (eff_tokens / step_us) * 1e6
+        eff_bw = (scenario.bytes_per_step_gb / step_us) * 1e6
+        delta_pct = 0.0 if base_tok_s is None else ((tok_s - base_tok_s) / base_tok_s) * 100.0
+        return ArchMetrics(
+            arch_id, arch_name, worker_wgp, compute_us, t_bw_us, floor_us,
+            host_saved, barrier_saved, moe_saved, saved, residual,
+            shared_ovh_us, spec_verify_us, step_us, eff_tokens,
+            tok_s, eff_bw, delta_pct, core_penalty_pct,
+        )
 
-    baseline = ArchMetrics(
-        arch_id="hip_graph_baseline",
-        arch_name="R20-R23 HIP Graph Baseline (30 WGP)",
-        worker_wgp=RX7800XT_TOTAL_WGP,
-        compute_us=t_compute_30_us,
-        bw_us=t_bw_us,
-        roofline_floor_us=base_floor_us,
-        host_rt_saved_us=0.0,
-        barrier_saved_us=0.0,
-        moe_waste_saved_us=0.0,
-        total_overhead_saved_us=0.0,
-        residual_overhead_us=base_overhead_us,
-        shared_wgp_overhead_us=0.0,
-        spec_verify_overhead_us=0.0,
-        step_time_us=base_step_us,
-        effective_tokens_per_step=base_eff_tokens,
-        throughput_tok_s=base_tok_s,
-        effective_bw_gb_s=base_eff_bw,
-        delta_vs_baseline_pct=0.0,
-        compute_core_penalty_pct=0.0,
+    baseline = _make_arch(
+        "hip_graph_baseline", "R20-R23 HIP Graph Baseline (30 WGP)", RX7800XT_TOTAL_WGP,
+        t_compute_30_us, 0.0, 0.0, 0.0, 0.0, 0.0, base_eff_tokens, None,
     )
-
-    # 2. R24 GPU-MCU Exclusive (29 Worker WGP)
-    excl_saved_us = (
-        scenario.excl_host_rt_saved_us
-        + scenario.excl_barrier_saved_us
-        + scenario.excl_moe_waste_saved_us
+    exclusive = _make_arch(
+        "gpu_mcu_exclusive_29wgp", "R24 GPU-MCU Exclusive (29 Worker WGP)",
+        RX7800XT_EXCLUSIVE_WORKER_WGP, t_compute_29_us,
+        scenario.excl_host_rt_saved_us, scenario.excl_barrier_saved_us,
+        scenario.excl_moe_waste_saved_us, 0.0, scenario.spec_on_device_verify_overhead_us,
+        r24_eff_tokens, baseline.throughput_tok_s,
+        EXCLUSIVE_CORE_PENALTY_PCT if scenario.regime == "compute_bound" else 0.0,
     )
-    excl_residual_us = base_overhead_us - excl_saved_us
-    excl_floor_us = max(t_compute_29_us, t_bw_us)
-    excl_step_us = excl_floor_us + excl_residual_us + scenario.spec_on_device_verify_overhead_us
-    excl_tok_s = (r24_eff_tokens / excl_step_us) * 1e6
-    excl_eff_bw = (scenario.bytes_per_step_gb / excl_step_us) * 1e6
-    excl_delta_pct = ((excl_tok_s - base_tok_s) / base_tok_s) * 100.0
-    excl_core_penalty_pct = (
-        EXCLUSIVE_CORE_PENALTY_PCT if scenario.regime == "compute_bound" else 0.0
-    )
-
-    exclusive = ArchMetrics(
-        arch_id="gpu_mcu_exclusive_29wgp",
-        arch_name="R24 GPU-MCU Exclusive (29 Worker WGP)",
-        worker_wgp=RX7800XT_EXCLUSIVE_WORKER_WGP,
-        compute_us=t_compute_29_us,
-        bw_us=t_bw_us,
-        roofline_floor_us=excl_floor_us,
-        host_rt_saved_us=scenario.excl_host_rt_saved_us,
-        barrier_saved_us=scenario.excl_barrier_saved_us,
-        moe_waste_saved_us=scenario.excl_moe_waste_saved_us,
-        total_overhead_saved_us=excl_saved_us,
-        residual_overhead_us=excl_residual_us,
-        shared_wgp_overhead_us=0.0,
-        spec_verify_overhead_us=scenario.spec_on_device_verify_overhead_us,
-        step_time_us=excl_step_us,
-        effective_tokens_per_step=r24_eff_tokens,
-        throughput_tok_s=excl_tok_s,
-        effective_bw_gb_s=excl_eff_bw,
-        delta_vs_baseline_pct=excl_delta_pct,
-        compute_core_penalty_pct=excl_core_penalty_pct,
-    )
-
-    # 3. R24 GPU-MCU Shared-WGP0 (30 WGP)
-    shared_saved_us = (
-        scenario.shared_host_rt_saved_us
-        + scenario.shared_barrier_saved_us
-        + scenario.shared_moe_waste_saved_us
-    )
-    shared_residual_us = base_overhead_us - shared_saved_us
-    shared_wgp_ovh_us = (
+    shared_ovh = (
         scenario.shared_wgp_fixed_overhead_us
         + t_compute_30_us * scenario.shared_wgp_compute_overhead_frac
     )
-    shared_floor_us = max(t_compute_30_us, t_bw_us)
-    shared_step_us = (
-        shared_floor_us
-        + shared_residual_us
-        + shared_wgp_ovh_us
-        + scenario.spec_on_device_verify_overhead_us
+    shared = _make_arch(
+        "gpu_mcu_shared_wgp0_30wgp", "R24 GPU-MCU Shared-WGP0 (30 WGP)", RX7800XT_TOTAL_WGP,
+        t_compute_30_us, scenario.shared_host_rt_saved_us, scenario.shared_barrier_saved_us,
+        scenario.shared_moe_waste_saved_us, shared_ovh, scenario.spec_on_device_verify_overhead_us,
+        r24_eff_tokens, baseline.throughput_tok_s,
     )
-    shared_tok_s = (r24_eff_tokens / shared_step_us) * 1e6
-    shared_eff_bw = (scenario.bytes_per_step_gb / shared_step_us) * 1e6
-    shared_delta_pct = ((shared_tok_s - base_tok_s) / base_tok_s) * 100.0
-
-    shared = ArchMetrics(
-        arch_id="gpu_mcu_shared_wgp0_30wgp",
-        arch_name="R24 GPU-MCU Shared-WGP0 (30 WGP)",
-        worker_wgp=RX7800XT_TOTAL_WGP,
-        compute_us=t_compute_30_us,
-        bw_us=t_bw_us,
-        roofline_floor_us=shared_floor_us,
-        host_rt_saved_us=scenario.shared_host_rt_saved_us,
-        barrier_saved_us=scenario.shared_barrier_saved_us,
-        moe_waste_saved_us=scenario.shared_moe_waste_saved_us,
-        total_overhead_saved_us=shared_saved_us,
-        residual_overhead_us=shared_residual_us,
-        shared_wgp_overhead_us=shared_wgp_ovh_us,
-        spec_verify_overhead_us=scenario.spec_on_device_verify_overhead_us,
-        step_time_us=shared_step_us,
-        effective_tokens_per_step=r24_eff_tokens,
-        throughput_tok_s=shared_tok_s,
-        effective_bw_gb_s=shared_eff_bw,
-        delta_vs_baseline_pct=shared_delta_pct,
-        compute_core_penalty_pct=0.0,
-    )
-
-    roofline_ceiling_tok_s = (r24_eff_tokens / base_floor_us) * 1e6
 
     if scenario.prefill_bypass_recommended:
         recommended = "Shared-WGP0 or HIP-Graph Bypass"
@@ -392,41 +234,31 @@ def evaluate_scenario(
         )
     elif exclusive.throughput_tok_s >= shared.throughput_tok_s:
         recommended = "Exclusive 29 WGP"
-        note = (
-            "Memory-bound: 29 WGP saturates GDDR6 bandwidth while eliminating WGP0 contention."
-        )
+        note = "Memory-bound: 29 WGP saturates GDDR6 bandwidth while eliminating WGP0 contention."
     else:
         recommended = "Shared-WGP0 (30 WGP)"
         note = "Shared-WGP0 yields highest theoretical ceiling."
 
     return ScenarioEvaluation(
-        scenario_id=scenario.scenario_id,
-        scenario_name=scenario.name,
-        track=scenario.track,
-        regime=scenario.regime,
-        bandwidth_mode=bandwidth_mode,
-        bandwidth_gb_s=bandwidth_gb_s,
-        roofline_ceiling_tok_s=roofline_ceiling_tok_s,
-        baseline=baseline,
-        exclusive_29wgp=exclusive,
-        shared_wgp0_30wgp=shared,
-        recommended_mode=recommended,
-        note=note,
+        scenario.scenario_id, scenario.name, scenario.track, scenario.regime,
+        bandwidth_mode, bandwidth_gb_s, (r24_eff_tokens / baseline.roofline_floor_us) * 1e6,
+        baseline, exclusive, shared, recommended, note,
     )
 
 
+def _selected_modes(bandwidth_mode: str) -> List[Tuple[str, float, str]]:
+    return [
+        (mode_key, bw, title)
+        for flag, mode_key, bw, title in _BW_MODES
+        if bandwidth_mode in (flag, "both")
+    ]
+
+
 def build_ledger(bandwidth_mode: str = "both") -> Dict[str, object]:
-    modes: List[Tuple[str, float]] = []
-    if bandwidth_mode in ("empirical", "both"):
-        modes.append(("empirical_540gbs", RX7800XT_EMPIRICAL_BW_GB_S))
-    if bandwidth_mode in ("raw", "both"):
-        modes.append(("raw_624gbs", RX7800XT_RAW_BW_GB_S))
-
-    evaluations: Dict[str, List[Dict[str, object]]] = {}
-    for mode_key, bw in modes:
-        evals = [evaluate_scenario(s, bw, mode_key) for s in SCENARIOS]
-        evaluations[mode_key] = [dataclasses.asdict(ev) for ev in evals]
-
+    evaluations = {
+        mode_key: [dataclasses.asdict(evaluate_scenario(s, bw, mode_key)) for s in SCENARIOS]
+        for mode_key, bw, _ in _selected_modes(bandwidth_mode)
+    }
     return {
         "schema": "r24.gpu_mcu.roofline_ledger.v1",
         "receipt_target_schema": "r22.abba.receipt.v1",
@@ -457,9 +289,7 @@ def format_markdown_table(evals: List[ScenarioEvaluation], title: str) -> str:
         "|---|---|---|---:|---:|---:|---:|---|",
     ]
     for ev in evals:
-        b = ev.baseline
-        e = ev.exclusive_29wgp
-        s = ev.shared_wgp0_30wgp
+        b, e, s = ev.baseline, ev.exclusive_29wgp, ev.shared_wgp0_30wgp
         lines.append(
             f"| {ev.scenario_name} | {ev.track.upper()} | {ev.regime} "
             f"| {b.throughput_tok_s:,.2f} "
@@ -476,38 +306,27 @@ def main(argv: List[str] | None = None) -> int:
         description="R24 GPU-MCU Roofline Ledger for AMD Radeon RX 7800 XT (gfx1101)"
     )
     parser.add_argument(
-        "--bandwidth-mode",
-        choices=("empirical", "raw", "both"),
-        default="both",
+        "--bandwidth-mode", choices=("empirical", "raw", "both"), default="both",
         help="Bandwidth ceiling to evaluate (default: both 540 GB/s empirical and 624 GB/s raw)",
     )
     parser.add_argument(
-        "--format",
-        choices=("markdown", "json"),
-        default="markdown",
+        "--format", choices=("markdown", "json"), default="markdown",
         help="Output format (default: markdown)",
     )
     args = parser.parse_args(argv)
 
     if args.format == "json":
-        ledger = build_ledger(args.bandwidth_mode)
-        print(json.dumps(ledger, indent=2))
+        print(json.dumps(build_ledger(args.bandwidth_mode), indent=2))
         return 0
 
-    print(f"# R24 GPU-MCU Roofline Ledger — AMD Radeon RX 7800 XT (gfx1101)")
+    print("# R24 GPU-MCU Roofline Ledger — AMD Radeon RX 7800 XT (gfx1101)")
     print(f"{THEORETICAL_DISCLAIMER}\n")
-    if args.bandwidth_mode in ("empirical", "both"):
-        emp_evals = [
-            evaluate_scenario(s, RX7800XT_EMPIRICAL_BW_GB_S, "empirical_540gbs")
-            for s in SCENARIOS
-        ]
-        print(format_markdown_table(emp_evals, "Empirical Bandwidth Ceiling (540 GB/s GDDR6)"))
-        print()
-    if args.bandwidth_mode in ("raw", "both"):
-        raw_evals = [
-            evaluate_scenario(s, RX7800XT_RAW_BW_GB_S, "raw_624gbs") for s in SCENARIOS
-        ]
-        print(format_markdown_table(raw_evals, "Raw Bandwidth Ceiling (624 GB/s GDDR6)"))
+    modes = _selected_modes(args.bandwidth_mode)
+    for idx, (mode_key, bw, title) in enumerate(modes):
+        evals = [evaluate_scenario(s, bw, mode_key) for s in SCENARIOS]
+        print(format_markdown_table(evals, title))
+        if idx == 0 and len(modes) > 1:
+            print()
     return 0
 
 

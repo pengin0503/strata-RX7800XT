@@ -5,9 +5,12 @@
 // RDNA3 fused/split HC path instead. Dead CUDA/sm_60/gfx1030 persistent kernel and sync-probe
 // code stripped while preserving the exported entry points and STRATA_HC_Q8=0 fallback contract.
 
+#if !defined(STRATA_HIP_GFX906) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "fused_gr_persist gfx1101 path requires Wave32");
+#endif
+
 void fused_gr_persist_init() {
-    const char* v = std::getenv("STRATA_HC_PERSIST");
-    if (v == nullptr || std::strtol(v, nullptr, 10) == 0) return;
+    if (fgr_env_bool_tri("STRATA_HC_PERSIST") != 1) return;
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr, "strata hc: STRATA_HC_PERSIST is off on gfx1101 (no s_memrealtime; default RDNA3 read active)\n");
@@ -314,10 +317,14 @@ KFn kernel_t(int T) {
     }
     return nullptr;
 }
+inline cudaError_t sync_stream(cudaStream_t s) {
+    const cudaError_t q = cudaStreamQuery(s);
+    return q == cudaErrorNotReady ? cudaStreamSynchronize(s) : q;
+}
 bool dp_on() {
     return fgr_env_int("STRATA_HC_PERSIST", 0) == 3;
 }
-KFn kernel_for(int T) { return dp_on() ? kernel_t<true>(T) : kernel_t<false>(T); }
+KFn kernel_for(int T, bool use_dp) { return use_dp ? kernel_t<true>(T) : kernel_t<false>(T); }
 // s_memrealtime runs at 100 MHz on RDNA: a barrier gives up after 2 s in a read (never in a working run; it only turns a
 // hang into a wrong read) and after 50 ms in the start-up check (where a timeout means "not resident here")
 #if defined(__CUDACC__)
@@ -327,11 +334,14 @@ constexpr unsigned long long kTicksRun = 4000000000ULL, kTicksCheck = 100000000U
 #else
 constexpr unsigned long long kTicksRun = 200000000ULL, kTicksCheck = 5000000ULL;
 #endif
-void launch(const FusedGrArgs* a, int n_tok, const DevState& st, cudaStream_t s, unsigned long long ticks) {
+void launch(const FusedGrArgs* a, int n_tok, const DevState& st, cudaStream_t s, unsigned long long ticks, bool use_dp) {
+    if (!a || n_tok < 1 || n_tok > kFusedGrMaxT) return;
+    KFn fn = kernel_for(n_tok, use_dp);
+    if (!fn) return;
     PArgs f;
     for (int t = 0; t < n_tok; ++t) f.a[t] = a[t];
     f.part = st.part; f.ssp = st.ssp; f.bar = st.bar; f.partd = st.partd; f.sspd = st.sspd; f.timeout_ticks = ticks;
-    kernel_for(n_tok)<<<NB, THREADS, 0, s>>>(f);
+    fn<<<NB, THREADS, 0, s>>>(f);
 }
 bool env_on() {
     return fgr_env_bool_tri("STRATA_HC_PERSIST") == 1;
@@ -369,6 +379,11 @@ void fused_gr_persist_init() {
               cudaMemset(st.bar, 0, 64 * sizeof(unsigned)) == cudaSuccess;
     if (!ok) {
         cudaGetLastError();
+        if (st.part) { cudaFree(st.part); st.part = nullptr; }
+        if (st.ssp) { cudaFree(st.ssp); st.ssp = nullptr; }
+        if (st.bar) { cudaFree(st.bar); st.bar = nullptr; }
+        if (st.partd) { cudaFree(st.partd); st.partd = nullptr; }
+        if (st.sspd) { cudaFree(st.sspd); st.sspd = nullptr; }
         std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: workspace allocation failed\n", dev);
         return;
     }
@@ -404,6 +419,7 @@ void fused_gr_persist_init() {
     cudaMemcpy(dwd, wd.data(), wd.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dwu, wu.data(), wu.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dwi, wi.data(), wi.size() * 2, cudaMemcpyHostToDevice);
+    const bool use_dp = hcp::dp_on();
     double worst = 0.0;
     int bad_t = 0, timeouts = 0;
     // 0: the read agrees with the default read; 1: a barrier timed out (not resident); 2: wrong or a device error
@@ -422,16 +438,16 @@ void fused_gr_persist_init() {
             cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
             cudaMemset(dmix, 0xff, (size_t) TM * N * 4);
             cudaMemset(dio, 0xff, (size_t) TM * HC * 4);
-            cudaDeviceSynchronize();
+            if (hcp::sync_stream(nullptr) != cudaSuccess) { cudaGetLastError(); return 2; }
             if (which == 0) fused_gr_read_multi(a, T, dxn, nullptr);
-            else hcp::launch(a, T, st, nullptr, hcp::kTicksCheck);
-            if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); return 2; }
+            else hcp::launch(a, T, st, nullptr, hcp::kTicksCheck, use_dp);
+            if (hcp::sync_stream(nullptr) != cudaSuccess) { cudaGetLastError(); return 2; }
             if (which == 1) {
                 unsigned abort_word = 0;
                 cudaMemcpy(&abort_word, st.bar + 48, sizeof abort_word, cudaMemcpyDeviceToHost);
                 if (abort_word != 0u) {
                     cudaMemset(st.bar, 0, 64 * sizeof(unsigned));
-                    cudaDeviceSynchronize();
+                    (void) hcp::sync_stream(nullptr);
                     return 1;
                 }
             }
@@ -461,7 +477,7 @@ void fused_gr_persist_init() {
     cudaFree(dR); cudaFree(dbo); cudaFree(dinj); cudaFree(dwn); cudaFree(dxn); cudaFree(dlo); cudaFree(drs);
     cudaFree(dio); cudaFree(dmix); cudaFree(dwd); cudaFree(dwu); cudaFree(dwi);
     cudaMemset(st.bar, 0, 64 * sizeof(unsigned));
-    cudaDeviceSynchronize();
+    (void) hcp::sync_stream(nullptr);
     cudaGetLastError();
     if (!ok) {
         std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: the check failed at %d tokens "
@@ -481,7 +497,7 @@ void fused_gr_persist_init() {
 }
 
 bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
-    if (!a || n_tok < 1 || a[0].up_fp16 || !hcp::env_on()) return false;
+    if (!a || n_tok < 1 || n_tok > kFusedGrMaxT || a[0].up_fp16 || !hcp::env_on()) return false;
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
@@ -491,7 +507,7 @@ bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
     if (a[0].s_down != nullptr || a[0].s_up != nullptr) return false;      // #5560 STRATA_HC_REQ8: int8 rows + scales, the default read (it knows them)
     for (int t = 0; t < n_tok; ++t)
         if (a[t].up_exact_q8 || a[t].q8_mixed != nullptr) return false;    // exact Up / QFUSE: the default read
-    hcp::launch(a, n_tok, st, (cudaStream_t) stream, hcp::kTicksRun);
+    hcp::launch(a, n_tok, st, (cudaStream_t) stream, hcp::kTicksRun, hcp::dp_on());
     return true;
 }
 #else

@@ -130,23 +130,28 @@ bool CapturedGraph::launch(void* stream, std::string& err) const {
 }
 
 bool CapturedGraph::launch_unchecked(void* stream, std::string& err) const {
-    if (exec_ == nullptr || done_ == nullptr) { err = "launch: not recorded"; return false; }
+    if (exec_ == nullptr || done_ == nullptr) [[unlikely]] { err = "launch: not recorded"; return false; }
     cudaError_t e = cudaGraphLaunch(exec_, (cudaStream_t) stream);
-    if (e != cudaSuccess) return fail(err, "cudaGraphLaunch", e);
+    if (e != cudaSuccess) [[unlikely]] return fail(err, "cudaGraphLaunch", e);
     e = cudaEventRecord(done_, (cudaStream_t) stream);
     return e == cudaSuccess ? true : fail(err, "cudaEventRecord", e);
 }
 
 bool CapturedGraph::wait_ms(int timeout_ms) const {
-    if (done_ == nullptr) return false;
-    const int clamped_ms = timeout_ms < 0 ? 0 : timeout_ms;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(clamped_ms);
+    if (done_ == nullptr) [[unlikely]] return false;
+    // Fast path: poll once before paying for steady_clock::now().
+    const cudaError_t first = cudaEventQuery(done_);
+    if (first == cudaSuccess) return true;
+    if (first != cudaErrorNotReady) [[unlikely]] return false;
+    if (timeout_ms <= 0) return false;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     for (;;) {
+        for (int i = 0; i < 64; ++i) strata_cpu_pause();
         const cudaError_t q = cudaEventQuery(done_);
         if (q == cudaSuccess) return true;
-        if (q != cudaErrorNotReady) return false;
+        if (q != cudaErrorNotReady) [[unlikely]] return false;
         if (std::chrono::steady_clock::now() >= deadline) return false;
-        for (int i = 0; i < 64; ++i) strata_cpu_pause();
     }
 }
 
@@ -173,10 +178,12 @@ bool GraphRegistry::record_shape(const ShapeGraphKey& key,
         return false;
     }
 
-    // Cache hit: promote to MRU without recapturing.
+    // Cache hit: promote to MRU (only splice if not already head) without recapturing.
     const auto hit = graphs_.find(key);
     if (hit != graphs_.end()) {
-        lru_order_.splice(lru_order_.begin(), lru_order_, hit->second.lru_it);
+        if (hit->second.lru_it != lru_order_.begin()) {
+            lru_order_.splice(lru_order_.begin(), lru_order_, hit->second.lru_it);
+        }
         evict_to_fit(effective_max, vram_budget_bytes_);
         return true;
     }
@@ -225,6 +232,9 @@ bool GraphRegistry::record_shape(const ShapeGraphKey& key,
     abort_guard.active = false;
     if (!g.end_unchecked(stream_, err)) return false;
 
+    if (graphs_.empty() && effective_max > 0u) {
+        graphs_.reserve(effective_max);
+    }
     lru_order_.push_front(key);
     graphs_.emplace(key, Entry{std::move(g), lru_order_.begin(), est_vram_bytes});
     current_vram_bytes_ += est_vram_bytes;
@@ -238,30 +248,33 @@ const CapturedGraph* GraphRegistry::find(LayerType type, int n_tokens) const {
 
 const CapturedGraph* GraphRegistry::find_shape_unchecked(const ShapeGraphKey& key) const {
     const auto it = graphs_.find(key);
-    if (it == graphs_.end()) return nullptr;
-    lru_order_.splice(lru_order_.begin(), lru_order_, it->second.lru_it);
+    if (it == graphs_.end()) [[unlikely]] return nullptr;
+    if (it->second.lru_it != lru_order_.begin()) {
+        lru_order_.splice(lru_order_.begin(), lru_order_, it->second.lru_it);
+    }
     return &it->second.graph;
 }
 
 const CapturedGraph* GraphRegistry::find_shape(const ShapeGraphKey& key) const {
-    if (hip_graph_explicitly_disabled() || max_shapes_ == 0u || shape_graph_max_shapes(max_shapes_) == 0u) {
+    if (graphs_.empty() || max_shapes_ == 0u ||
+        hip_graph_explicitly_disabled() || shape_graph_max_shapes(max_shapes_) == 0u) {
         return nullptr;
     }
     return find_shape_unchecked(key);
 }
 
 bool GraphRegistry::launch_and_wait(const CapturedGraph* g, int timeout_ms, std::string& err) const {
-    if (!g->launch_unchecked(stream_, err)) return false;
-    if (!g->wait_ms(timeout_ms)) { err = "launch: timed out waiting for the graph to complete"; return false; }
+    if (!g->launch_unchecked(stream_, err)) [[unlikely]] return false;
+    if (!g->wait_ms(timeout_ms)) [[unlikely]] { err = "launch: timed out waiting for the graph to complete"; return false; }
     return true;
 }
 
 bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::string& err) const {
     if (hip_graph_blocked(err)) return false;
-    const CapturedGraph* g = (max_shapes_ == 0u || shape_graph_max_shapes(max_shapes_) == 0u)
+    const CapturedGraph* g = (graphs_.empty() || max_shapes_ == 0u || shape_graph_max_shapes(max_shapes_) == 0u)
         ? nullptr
         : find_shape_unchecked(make_legacy_key(type, n_tokens));
-    if (g == nullptr) {
+    if (g == nullptr) [[unlikely]] {
         char buf[128];
         std::snprintf(buf, sizeof buf, "launch: no graph recorded for %s n=%d", to_string(type), n_tokens);
         err = buf;
@@ -272,10 +285,10 @@ bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::st
 
 bool GraphRegistry::launch_shape(const ShapeGraphKey& key, int timeout_ms, std::string& err) const {
     if (hip_graph_blocked(err)) return false;
-    const CapturedGraph* g = (max_shapes_ == 0u || shape_graph_max_shapes(max_shapes_) == 0u)
+    const CapturedGraph* g = (graphs_.empty() || max_shapes_ == 0u || shape_graph_max_shapes(max_shapes_) == 0u)
         ? nullptr
         : find_shape_unchecked(key);
-    if (g == nullptr) {
+    if (g == nullptr) [[unlikely]] {
         char buf[160];
         std::snprintf(buf, sizeof buf,
                       "launch_shape: no graph recorded for n_tok=%d kv=%u gen=%llu spec=%u",
@@ -301,9 +314,8 @@ void GraphRegistry::evict_to_fit(size_t max_entries, uint64_t max_vram_bytes) {
     sync_before_destroy();
     while (!lru_order_.empty() &&
            (graphs_.size() > max_entries || current_vram_bytes_ > max_vram_bytes)) {
-        const ShapeGraphKey victim_key = lru_order_.back();
+        const auto vit = graphs_.find(lru_order_.back());
         lru_order_.pop_back();
-        const auto vit = graphs_.find(victim_key);
         if (vit != graphs_.end()) {
             current_vram_bytes_ = (current_vram_bytes_ >= vit->second.est_vram_bytes)
                 ? (current_vram_bytes_ - vit->second.est_vram_bytes)

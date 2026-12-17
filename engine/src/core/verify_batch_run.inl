@@ -130,7 +130,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             err += released_note(release_gpu_waits(5000));
         });
     };
+#if defined(_WIN32)
     (void) cudaStreamQuery(cs_);
+#endif
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int64_t steps = le_ - lb_;
@@ -152,81 +154,70 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             }
             verify_write_doorbell(flag, 1);
         }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
-        if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
-        if (copy_used_) { cudaStreamSynchronize(copy_); copy_used_ = false; }
-        if (prof_on_) collect_profile();
-        ++windows;
-        if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err, tails);
-        if (!sample_rows(S, err, tails)) return false;
-        for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-        note_nonfinite(S, last_pos_b_);
-        progress_at("decode");
-        progress_beat();
-        return true;
-    }
-    const auto batch_timeout = verify_timeout_s();
-    const bool strict_fence = verify_strict_fence();
-    refresh_p2p_scatter_env();
-    set_plan_slot(0);
-    for (int64_t k = 0; k < steps; ++k) {
-        const int64_t l = lb_ + k;
-        const uint32_t want = (uint32_t) (k + 1);
-        const Clock::time_point a = Clock::now();
-        auto last_flush = a;
-        uint32_t spins = 0;
-        progress_at("verify batch: waiting for the GPU to reach layer", l);
-        while (*seq < want) {
-            strata_cpu_pause();
-            if ((++spins & 1023u) != 0) continue;
-            const auto now = Clock::now();
-            if (now - last_flush > std::chrono::microseconds(2000)) {
-                last_flush = now;
-                const cudaError_t q = cudaStreamQuery(cs_);
-                if (q != cudaErrorNotReady && *seq < want) {
-                    err = "verify batch: layer " + std::to_string(l) + " never rang (" +
-                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
+    } else {
+        const auto batch_timeout = verify_timeout_s();
+        const bool strict_fence = verify_strict_fence();
+        refresh_p2p_scatter_env();
+        set_plan_slot(0);
+        for (int64_t k = 0; k < steps; ++k) {
+            const int64_t l = lb_ + k;
+            const uint32_t want = (uint32_t) (k + 1);
+            const Clock::time_point a = Clock::now();
+            auto last_flush = a;
+            uint32_t spins = 0;
+            progress_at("verify batch: waiting for the GPU to reach layer", l);
+            while (*seq < want) {
+                strata_cpu_pause();
+                if ((++spins & 1023u) != 0) continue;
+                const auto now = Clock::now();
+                if (now - last_flush > std::chrono::microseconds(2000)) {
+                    last_flush = now;
+                    const cudaError_t q = cudaStreamQuery(cs_);
+                    if (q != cudaErrorNotReady && *seq < want) {
+                        err = "verify batch: layer " + std::to_string(l) + " never rang (" +
+                              (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
+                        return false;
+                    }
+                }
+                if (now - a > batch_timeout) {
+                    err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
                     return false;
                 }
             }
-            if (now - a > batch_timeout) {
-                err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
-                return false;
+            strata_load_fence();   // as above, for the batch loop's wait
+            const Clock::time_point b = Clock::now();
+            cur_layer_ = want - 1;
+            progress_at("verify batch: the CPU experts of layer", l);
+            // The recorded graph consumes the helper mask and weighted sum just as
+            // the solo graph does. Reset both and supply this layer's routing weights.
+            if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
+            if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
+            if (remote_opt_) remote_opt_->end();
+            progress_tick();
+            verify_publish_store_fence(strict_fence);
+            if (!sink_.device_hits_only && h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+                sink_.counts[0] = 0;
+                sink_.counts[1] = 0;
+                sink_.counts[2] = 0;
+                sink_.start[0] = 0;
+                sink_.start2[0] = 0;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                *(volatile uint32_t*) h_flagA_ = want;
+                raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
             }
+            // Layer 0's GPU experts can now run; layer 1 still waits for
+            // the existing flag. Charge the storage wait to host, not pool.
+            const bool gather_pending = k == 0 && deferred.pending();
+            const double pool_ms = gather_pending ? ms_since(b) : 0.0;
+            if (gather_pending && !finish_ple()) return false;
+            verify_write_doorbell(flag, want);
+            ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
+            ms_pool += gather_pending ? pool_ms : ms_since(b);
         }
-        strata_load_fence();   // as above, for the batch loop's wait
-        const Clock::time_point b = Clock::now();
-        cur_layer_ = want - 1;
-        progress_at("verify batch: the CPU experts of layer", l);
-        // The recorded graph consumes the helper mask and weighted sum just as
-        // the solo graph does. Reset both and supply this layer's routing weights.
-        if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
-        if (remote_opt_) remote_opt_->end();
-        progress_tick();
-        verify_publish_store_fence(strict_fence);
-        if (!sink_.device_hits_only && h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
-            sink_.counts[0] = 0;
-            sink_.counts[1] = 0;
-            sink_.counts[2] = 0;
-            sink_.start[0] = 0;
-            sink_.start2[0] = 0;
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            *(volatile uint32_t*) h_flagA_ = want;
-            raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
-        }
-        // Layer 0's GPU experts can now run; layer 1 still waits for
-        // the existing flag. Charge the storage wait to host, not pool.
-        const bool gather_pending = k == 0 && deferred.pending();
-        const double pool_ms = gather_pending ? ms_since(b) : 0.0;
-        if (gather_pending && !finish_ple()) return false;
-        verify_write_doorbell(flag, want);
-        ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += gather_pending ? pool_ms : ms_since(b);
     }
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const cudaError_t se = verify_helper_sync_stream(cs_);
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
-    if (copy_used_) { cudaStreamSynchronize(copy_); copy_used_ = false; }
+    if (copy_used_) { (void) verify_helper_sync_stream(copy_); copy_used_ = false; }
     if (prof_on_) collect_profile();
     ++windows;
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err, tails);
@@ -239,10 +230,21 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
 }
 
 bool Verifier::commit_slots(std::string& err) {
-    thread_local std::vector<int> keep;
-    keep.assign(slots_.size(), 0);
-    for (int t = 0; t < last_t_; ++t) ++keep[(size_t) last_rows_[t]];
-    return commit_slot_prefixes(keep.data(), err);
+    constexpr size_t kStackSlots = 64;
+    int keep_stack[kStackSlots];
+    const size_t n_slots = slots_.size();
+    int* keep_ptr = keep_stack;
+    if (n_slots > kStackSlots) {
+        thread_local std::vector<int> keep_heap;
+        if (keep_heap.size() < n_slots) keep_heap.resize(n_slots);
+        keep_ptr = keep_heap.data();
+    }
+    std::fill_n(keep_ptr, n_slots, 0);
+    for (int t = 0; t < last_t_; ++t) {
+        const int r = last_rows_[t];
+        if (r >= 0 && (size_t) r < n_slots) ++keep_ptr[(size_t) r];
+    }
+    return commit_slot_prefixes(keep_ptr, err);
 }
 
 bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
@@ -282,7 +284,7 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
         }
         const cudaError_t le = cudaGraphLaunch(commit_it->second, cs_);
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
+        const cudaError_t se = verify_helper_sync_stream(cs_);
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     }
     if (ple_stage())
@@ -318,7 +320,7 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
         slot_bias_dev_[(size_t) slot] = d;
     }
     if (cudaMemcpyAsync(slot_bias_dev_[(size_t) slot], bias.data(), bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaStreamSynchronize(cs_) != cudaSuccess) { err = "cannot upload the slot's logit_bias"; return false; }
+        verify_helper_sync_stream(cs_) != cudaSuccess) { err = "cannot upload the slot's logit_bias"; return false; }
     slot_sp_[(size_t) slot].logit_bias = slot_bias_dev_[(size_t) slot];
     return true;
 }
@@ -360,7 +362,7 @@ bool Verifier::sample_rows(int S, std::string& err, const SlotPenaltyTail* tails
             // device storage as more slots of the same window enable penalties.
             const size_t max_need = (size_t) S * (size_t) max_hlen;
             if (slot_hist_d_ != nullptr) {
-                if (cs_ != nullptr) (void) cudaStreamSynchronize(cs_);
+                if (cs_ != nullptr) (void) verify_helper_sync_stream(cs_);
                 (void) cudaFree(slot_hist_d_);
             }
             slot_hist_d_ = nullptr;
@@ -379,10 +381,7 @@ bool Verifier::sample_rows(int S, std::string& err, const SlotPenaltyTail* tails
         }
     }
 #if defined(STRATA_USE_HIP)
-    static const bool group_requested = [] {
-        const char* v = std::getenv("STRATA_SLOT_SAMPLE_RUNS");
-        return v && std::strcmp(v, "1") == 0;
-    }();
+    const bool group_requested = verify_env_eq_one("STRATA_SLOT_SAMPLE_RUNS");
     const bool coalesce = group_requested && !lora_ready;
 #else
     constexpr bool coalesce = false;
@@ -410,7 +409,7 @@ bool Verifier::sample_rows(int S, std::string& err, const SlotPenaltyTail* tails
             return true;
         });
     if (!materialization_ok) return false;
-    if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+    if (any && verify_helper_sync_stream(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
 }
 
@@ -444,7 +443,9 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
         err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le) + released_note(release_gpu_waits(5000));
         return false;
     }
+#if defined(_WIN32)
     (void) cudaStreamQuery(cs_);
+#endif
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
         for (int t = 0; t < S; ++t) {
             SessionState& sx = *slots_[(size_t) rows[t]];
@@ -515,6 +516,22 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     // will not finish, as below: its graph ended (or failed) with a layer still to ring, or no layer rang for 20 s.
     // The stream query can wait for the driver's lock while a read's call holds it; the doorbells go on meanwhile.
     // The served count is read before the query and the ring count after it: a layer served in between rang first.
+    auto check_stalled_layer = [&](int64_t k, Clock::time_point now) -> int {
+        const cudaError_t q = cudaStreamQuery(cs_);
+        if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < (uint32_t) (k + 1)) {
+            err = "verify batch: layer " + std::to_string(lb_ + k) + " never rang (" +
+                  (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
+            b_running_ = false;
+            return -1;
+        }
+        if (now - last_ring() > b_timeout_s_) {
+            err = "verify batch: timed out at layer " + std::to_string(lb_ + k) +
+                  released_note(release_gpu_waits(5000));
+            b_running_ = false;
+            return -1;
+        }
+        return 0;
+    };
     if (ext_serve_.load(std::memory_order_acquire) && !ar_on()) {
         const int64_t k = b_k_.load(std::memory_order_acquire);
         if (k < b_steps_) {
@@ -523,20 +540,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
                 return 0;
             ext_checked_ = now;   // (at most one query a millisecond: pump calls this in a loop)
             const OnDevice on_device(device_);
-            const cudaError_t q = cudaStreamQuery(cs_);
-            if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < (uint32_t) (k + 1)) {
-                err = "verify batch: layer " + std::to_string(lb_ + k) + " never rang (" +
-                      (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
-                b_running_ = false;
-                return -1;
-            }
-            if (now - last_ring() > b_timeout_s_) {
-                err = "verify batch: timed out at layer " + std::to_string(lb_ + k) +
-                      released_note(release_gpu_waits(5000));
-                b_running_ = false;
-                return -1;
-            }
-            return 0;
+            return check_stalled_layer(k, now);
         }
     }
     const OnDevice on_device(device_);
@@ -546,19 +550,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (!batch_serve(pool, user)) {
         const auto now = Clock::now();
         if (now - last_ring() > std::chrono::milliseconds(2)) {
-            const cudaError_t q = cudaStreamQuery(cs_);
-            if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < (uint32_t) (b_k_ + 1)) {
-                err = "verify batch: layer " + std::to_string(lb_ + b_k_) + " never rang (" +
-                      (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
-                b_running_ = false;
-                return -1;
-            }
-            if (now - last_ring() > b_timeout_s_) {
-                err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) +
-                      released_note(release_gpu_waits(5000));
-                b_running_ = false;
-                return -1;
-            }
+            return check_stalled_layer(b_k_.load(std::memory_order_acquire), now);
         }
         return 0;
     }
@@ -583,31 +575,43 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     return 1;
 }
 
-// #879: STRATA_NAN_GUARD=0 turns the guard off (no kernel is recorded; the graphs are captured once, so it is read once)
+// #879: STRATA_NAN_GUARD=0 turns the guard off (no kernel is recorded; read dynamically via bounded strtol helper)
 bool Verifier::nan_guard_on() {
-    const char* v = std::getenv("STRATA_NAN_GUARD");
-    const bool on = (v == nullptr || std::atoi(v) != 0);
-    return on;
+    return env_opt_bool("STRATA_NAN_GUARD") != 0;
 }
 
 namespace {
-// STRATA_NAN_INJECT=<n>[,<n>...] (debug): the windows (counted from 1 over the process) the guard reports as non-finite
-const std::vector<long long>& nan_inject_list() {
-    static const std::vector<long long> list = [] {
-        std::vector<long long> v;
-        if (const char* e = std::getenv("STRATA_NAN_INJECT"))
-            for (const char* q = e; *q != 0;) {
-                char* end = nullptr;
-                const long long n = std::strtoll(q, &end, 10);
-                if (end == q) break;
-                if (n > 0) v.push_back(n);
-                q = *end == ',' ? end + 1 : end;
-            }
-        return v;
-    }();
-    return list;
-}
 std::atomic<long long> g_nf_windows{0};
+// STRATA_NAN_INJECT=<n>[,<n>...] (debug): the windows (counted from 1 over the process) the guard reports as non-finite.
+// Dynamic zero-allocation parse (reads env on demand, no heap vector).
+bool nan_inject_should_trigger(uint32_t nf_mask, long long& triggered_window) noexcept {
+    const char* e = std::getenv("STRATA_NAN_INJECT");
+    if (e == nullptr || *e == '\0') return false;
+    bool has_pos = false;
+    for (const char* q = e; *q != '\0';) {
+        errno = 0;
+        char* end = nullptr;
+        const long long n = std::strtoll(q, &end, 10);
+        if (end == q) break;
+        if (errno == 0 && n > 0) { has_pos = true; break; }
+        q = (*end == ',') ? end + 1 : end;
+    }
+    if (!has_pos) return false;
+    const long long k = g_nf_windows.fetch_add(1) + 1;
+    if (nf_mask != 0) return false;
+    for (const char* q = e; *q != '\0';) {
+        errno = 0;
+        char* end = nullptr;
+        const long long n = std::strtoll(q, &end, 10);
+        if (end == q) break;
+        if (errno == 0 && n == k) {
+            triggered_window = k;
+            return true;
+        }
+        q = (*end == ',') ? end + 1 : end;
+    }
+    return false;
+}
 }  // namespace
 
 void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
@@ -617,13 +621,10 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     if (!nan_guard_on() || h_nf_ == nullptr || !last_stage()) return;   // (a stage without the head checks nothing)
     static_assert(strata::kernels::kVerifyLongT <= 32, "nonfinite mask must cover the complete window");
     nf_mask_ = verify_nonfinite_mask(h_nf_, T, strata::kernels::kNonfiniteBlocks);
-    const std::vector<long long>& inject = nan_inject_list();
-    if (!inject.empty()) {
-        const long long k = g_nf_windows.fetch_add(1) + 1;
-        if (nf_mask_ == 0 && std::find(inject.begin(), inject.end(), k) != inject.end()) {
-            nf_mask_ = 1u;
-            std::fprintf(stderr, "strata verify: STRATA_NAN_INJECT: window %lld reported as non-finite\n", k);
-        }
+    long long inject_window = 0;
+    if (nan_inject_should_trigger(nf_mask_, inject_window)) {
+        nf_mask_ = 1u;
+        std::fprintf(stderr, "strata verify: STRATA_NAN_INJECT: window %lld reported as non-finite\n", inject_window);
     }
     for (int t = 0; t < T && t < 32 && nf_row_ < 0; ++t)
         if ((nf_mask_ >> t) & 1u) nf_row_ = t;

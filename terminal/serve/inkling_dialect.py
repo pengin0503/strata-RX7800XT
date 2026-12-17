@@ -44,13 +44,27 @@ _THINK_TAGS = (END_MSG, CONTENT_TEXT, CONTENT_TOOL_ERROR, END_SAMPLING, ENDOFTEX
 _TEXT_TAGS = (END_MSG, END_SAMPLING, ENDOFTEXT)
 _MAX_TAG = max(len(t) for t in _HEADER_TAGS)
 _MAX_HEADER_CHARS = 128
-_STATE_TAGS = {
-    "idle": _IDLE_TAGS,
-    "think_end": _IDLE_TAGS,
-    "text_end": _IDLE_TAGS,
-    "think": _THINK_TAGS,
-    "header": _HEADER_TAGS,
+def _compile_tag_matcher(tags: tuple[str, ...]):
+    return (tags, frozenset(tags), re.compile("|".join(re.escape(t) for t in tags)), max(len(t) for t in tags))
+
+
+_IDLE_MATCHER = _compile_tag_matcher(_IDLE_TAGS)
+_THINK_MATCHER = _compile_tag_matcher(_THINK_TAGS)
+_TEXT_MATCHER = _compile_tag_matcher(_TEXT_TAGS)
+_STATE_MATCHERS = {
+    "idle": _IDLE_MATCHER,
+    "think_end": _IDLE_MATCHER,
+    "text_end": _IDLE_MATCHER,
+    "think": _THINK_MATCHER,
+    "header": _IDLE_MATCHER,
 }
+_CLOSEABLE_BEFORE_CHANNEL = frozenset({"think", "think_end", "text_end"})
+_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
+_JSON_ENCODE_ASCII = json.JSONEncoder().encode
+_EMPTY_THINK = f"{MSG_MODEL}{CONTENT_THINK}{END_MSG}"
+_OPEN_TEXT = f"{MSG_MODEL}{CONTENT_TEXT}"
+_OPEN_EMPTY_THINK_SUFFIX = f"{CONTENT_THINK}{END_MSG}"
+_PROMPT_ALREADY_OPEN = (CONTENT_TEXT, CONTENT_TOOL_JSON, CONTENT_TOOL_TEXT, _EMPTY_THINK)
 _RE_JSON_OBJ = re.compile(r"\{.*\}", re.S)
 _RE_XML_CALL = re.compile(r'<(?:tool_call|invoke)\b[^>]*\bname=["\']([^"\']+)["\'][^>]*>(.*?)</(?:tool_call|invoke)>', re.S)
 _RE_XML_PARAM = re.compile(r'<(?:param|parameter)\b[^>]*\bname=["\']([^"\']+)["\'][^>]*>(.*?)</(?:param|parameter)>', re.S)
@@ -59,7 +73,7 @@ _RE_FORCE_CALL = re.compile(r"<tool_call>\n(?:<function=([^>\n]+)>\n)?")
 
 def _safe_json_call(name: str, arguments) -> str:
     """Serialize a tool call as `<tool_call>\\n{...}\\n</tool_call>` with `</` escaped as `<\\/` so literal `</tool_call>` in args never breaks framing."""
-    payload = json.dumps({"name": name, "arguments": arguments}, ensure_ascii=False).replace("</", "<\\/")
+    payload = _JSON_ENCODE({"name": name, "arguments": arguments}).replace("</", "<\\/")
     return f"<tool_call>\n{payload}\n</tool_call>"
 
 
@@ -134,58 +148,58 @@ class InklingDialect:
     def __init__(self):
         self.state = "idle"          # idle | header | think | think_end | text | text_end | tool_json | tool_text
         self.buf = ""
-        self.header_acc = ""
-        self.tool_acc = ""
-        self._end_ws = ""
+        self._header_parts: list[str] = []
+        self._header_len = 0
+        self._tool_parts: list[str] = []
+        self._end_ws_parts: list[str] = []
         self.calls = 0
         self._in_think = False
 
-    def _tags_for(self):
-        return _STATE_TAGS.get(self.state, _TEXT_TAGS)
+    def _matcher_for(self):
+        return _STATE_MATCHERS.get(self.state, _TEXT_MATCHER)
 
-    def _split(self, tags):
-        buf = self.buf
-        first_open = buf.find("<|")
+    @staticmethod
+    def _split(buf: str, pos: int, tags: tuple[str, ...], tag_re: re.Pattern, max_tag: int):
+        n = len(buf)
+        first_open = buf.find("<|", pos)
         if first_open < 0:
-            if buf.endswith("<"):
-                return -1, None, len(buf) - 1
+            if n > pos and buf[-1] == "<":
+                return -1, None, n - 1
             return -1, None, -1
-        best, which = -1, None
-        for t in tags:
-            i = buf.find(t, first_open) if best < 0 else buf.find(t, first_open, best + len(t) - 1)
-            if i >= 0 and (best < 0 or i < best):
-                best, which = i, t
-                if best == first_open:
-                    break
-        if best >= 0:
-            return best, which, -1
-        start = max(first_open, len(buf) - _MAX_TAG + 1)
+        m = tag_re.search(buf, first_open)
+        if m is not None:
+            return m.start(), m.group(0), -1
+        start = max(first_open, n - max_tag + 1)
         j = buf.find("<|", start)
         while j >= 0:
             tail = buf[j:]
             if any(t.startswith(tail) for t in tags):
                 return -1, None, j
             j = buf.find("<|", j + 1)
-        if buf.endswith("<"):
-            return -1, None, len(buf) - 1
+        if buf[-1] == "<":
+            return -1, None, n - 1
         return -1, None, -1
 
     def feed_channels(self, text: str = "", final: bool = False, reason: str | None = None) -> list[tuple[str, str]]:
         """Stream raw Inkling-2-Mini output into typed `("reasoning" | "content", text)` chunks.
         Tool invocations are emitted in the `"content"` channel as `<tool_call>\\n{...}\\n</tool_call>` JSON frames."""
-        self.buf += text
+        buf = (self.buf + text) if self.buf else text
+        pos = 0
+        n = len(buf)
         out: list[tuple[str, str]] = []
         while True:
-            tags = self._tags_for()
-            i, tag, hold = self._split(tags)
+            tags, _tag_set, tag_re, max_tag = self._matcher_for()
+            i, tag, hold = self._split(buf, pos, tags, tag_re, max_tag)
             if tag is None:
-                end = len(self.buf) if (hold < 0 or final) else hold
-                chunk, self.buf = self.buf[:end], self.buf[end:]
-                self._emit_typed(chunk, out)
+                end = n if (hold < 0 or final) else hold
+                if end > pos:
+                    self._emit_typed(buf[pos:end], out)
+                self.buf = "" if end >= n else buf[end:]
                 break
-            chunk, self.buf = self.buf[:i], self.buf[i + len(tag):]
-            self._emit_typed(chunk, out)
-            if tag in self._tags_for():
+            if i > pos:
+                self._emit_typed(buf[pos:i], out)
+            pos = i + len(tag)
+            if tag in self._matcher_for()[1]:
                 self._handle_tag_typed(tag, out)
             else:
                 self._emit_typed(tag, out)
@@ -205,7 +219,7 @@ class InklingDialect:
             pending, self.buf = self.buf, ""
             self._emit_typed(pending, out)
         if is_special and piece in ALL_CHANNEL_TAGS:
-            if piece in self._tags_for():
+            if piece in self._matcher_for()[1]:
                 self._handle_tag_typed(piece, out)
             else:
                 self._emit_typed(piece, out)
@@ -235,62 +249,71 @@ class InklingDialect:
     def _emit_typed(self, chunk: str, out: list[tuple[str, str]]) -> None:
         if not chunk:
             return
-        if self.state == "think":
+        state = self.state
+        if state == "think":
             # The thinking goes out as it is written (the reasoning channel: reasoning_content, thinking blocks, reasoning items).
             out.append(("reasoning", chunk))
             return
-        if self.state == "think_end":
+        if state == "text":
+            out.append(("content", chunk))
+            return
+        if state in ("tool_json", "tool_text"):
+            self._tool_parts.append(chunk)
+            return
+        if state == "think_end":
             # Lookahead after <|end_message|> in thinking (#6675): only another structural tag confirms end-of-thinking;
             # ordinary text means <|end_message|> was quoted inside thinking, so stay in think without leaking!
             if not chunk.strip():
-                self._end_ws += chunk
+                self._end_ws_parts.append(chunk)
                 return
-            out.append(("reasoning", END_MSG + self._end_ws + chunk))
-            self._end_ws = ""
+            ws = "".join(self._end_ws_parts)
+            self._end_ws_parts.clear()
+            out.append(("reasoning", END_MSG + ws + chunk))
             self.state = "think"
             return
-        if self.state == "text_end":
+        if state == "text_end":
             # Lookahead after <|end_message|> in visible text (#6675): ordinary text means <|end_message|> was quoted
             # literally in the answer, so restore it verbatim and continue in text state!
             if not chunk.strip():
-                self._end_ws += chunk
+                self._end_ws_parts.append(chunk)
                 return
-            out.append(("content", END_MSG + self._end_ws + chunk))
-            self._end_ws = ""
+            ws = "".join(self._end_ws_parts)
+            self._end_ws_parts.clear()
+            out.append(("content", END_MSG + ws + chunk))
             self.state = "text"
             return
-        if self.state == "idle":
+        if state == "idle":
             out.append(("content", chunk))
             if chunk.strip():
                 self.state = "text"
-        elif self.state == "text":
-            out.append(("content", chunk))
-        elif self.state == "header":
-            self.header_acc += chunk
+        elif state == "header":
+            self._header_parts.append(chunk)
+            self._header_len += len(chunk)
             # A real Inkling tool-name header is short and single-line; if newlines or >128 chars arrive without a
             # `<|content_*|>` tag, the model omitted `<|content_text|>` and is writing plain text (#6620).
-            if "\n" in self.header_acc or len(self.header_acc) > _MAX_HEADER_CHARS:
-                out.append(("content", self.header_acc))
-                self.header_acc = ""
+            if "\n" in chunk or self._header_len > _MAX_HEADER_CHARS:
+                out.append(("content", "".join(self._header_parts)))
+                self._header_parts.clear()
+                self._header_len = 0
                 self.state = "text"
-        elif self.state in ("tool_json", "tool_text"):
-            self.tool_acc += chunk
 
     def _close_channel_typed(self, out: list[tuple[str, str]]) -> None:
         if self.state in ("tool_json", "tool_text"):
-            rendered = _parse_tool_body(self.header_acc, self.tool_acc, self.state)
+            rendered = _parse_tool_body("".join(self._header_parts), "".join(self._tool_parts), self.state)
             if rendered:
                 if "<tool_call>" in rendered:
                     self.calls += 1
                 out.append(("content", rendered))
-            self.tool_acc = ""
-            self.header_acc = ""
+            self._tool_parts.clear()
+            self._header_parts.clear()
+            self._header_len = 0
         elif self.state == "header":
-            if self.header_acc:
-                out.append(("content", self.header_acc))
-            self.header_acc = ""
-        elif self.state in ("think", "think_end", "text_end"):
-            self._end_ws = ""
+            if self._header_parts:
+                out.append(("content", "".join(self._header_parts)))
+                self._header_parts.clear()
+                self._header_len = 0
+        elif self.state in _CLOSEABLE_BEFORE_CHANNEL:
+            self._end_ws_parts.clear()
 
     def _handle_tag_typed(self, tag: str, out: list[tuple[str, str]]) -> None:
         if tag in (END_SAMPLING, ENDOFTEXT):
@@ -299,22 +322,22 @@ class InklingDialect:
             return
         if tag == END_MSG:
             if self.state == "think":
-                self._end_ws = ""
+                self._end_ws_parts.clear()
                 self.state = "think_end"
                 return
             if self.state == "think_end":
                 # Second <|end_message|> after a quoted one inside thinking: keep absorbing the first and hold the second
-                out.append(("reasoning", END_MSG + self._end_ws))
-                self._end_ws = ""
+                out.append(("reasoning", END_MSG + "".join(self._end_ws_parts)))
+                self._end_ws_parts.clear()
                 return
             if self.state == "text":
-                self._end_ws = ""
+                self._end_ws_parts.clear()
                 self.state = "text_end"
                 return
             if self.state == "text_end":
                 # Adjacent quoted + real <|end_message|> in visible text (#6675): emit the first, hold the second
-                out.append(("content", END_MSG + self._end_ws))
-                self._end_ws = ""
+                out.append(("content", END_MSG + "".join(self._end_ws_parts)))
+                self._end_ws_parts.clear()
                 return
             self._close_channel_typed(out)
             self.state = "idle"
@@ -322,44 +345,51 @@ class InklingDialect:
         if tag == MSG_MODEL:
             self._close_channel_typed(out)
             self.state = "header"
-            self.header_acc = ""
+            self._header_parts.clear()
+            self._header_len = 0
             return
         if tag == CONTENT_THINK:
             self._close_channel_typed(out)
-            self.header_acc = ""
+            self._header_parts.clear()
+            self._header_len = 0
             self.state = "think"
             return
         if tag in (CONTENT_TEXT, CONTENT_TOOL_ERROR):
-            if self.state in ("think", "think_end", "text_end"):
+            if self.state in _CLOSEABLE_BEFORE_CHANNEL:
                 self._close_channel_typed(out)
-            self.header_acc = ""
+            self._header_parts.clear()
+            self._header_len = 0
             self.state = "text"
             return
         if tag == CONTENT_TOOL_JSON:
-            if self.state in ("think", "think_end", "text_end"):
+            if self.state in _CLOSEABLE_BEFORE_CHANNEL:
                 self._close_channel_typed(out)
             self.state = "tool_json"
-            self.tool_acc = ""
+            self._tool_parts.clear()
             return
         if tag in (CONTENT_TOOL_TEXT, CONTENT_XML):
-            if self.state in ("think", "think_end", "text_end"):
+            if self.state in _CLOSEABLE_BEFORE_CHANNEL:
                 self._close_channel_typed(out)
             self.state = "tool_text"
-            self.tool_acc = ""
+            self._tool_parts.clear()
             return
 
     def _finish_typed(self, out: list[tuple[str, str]], reason: str | None = None) -> None:
-        if self.state == "header" and self.header_acc:
-            out.append(("content", self.header_acc))
-        elif self.state in ("tool_json", "tool_text") and (self.tool_acc.strip() or self.header_acc.strip()):
-            rendered = _parse_tool_body(self.header_acc, self.tool_acc, self.state, truncated=True)
-            if rendered:
-                if "<tool_call>" in rendered:
-                    self.calls += 1
-                out.append(("content", rendered))
-        self.header_acc = ""
-        self.tool_acc = ""
-        self._end_ws = ""
+        if self.state == "header" and self._header_parts:
+            out.append(("content", "".join(self._header_parts)))
+        elif self.state in ("tool_json", "tool_text"):
+            header_acc = "".join(self._header_parts)
+            tool_acc = "".join(self._tool_parts)
+            if tool_acc.strip() or header_acc.strip():
+                rendered = _parse_tool_body(header_acc, tool_acc, self.state, truncated=True)
+                if rendered:
+                    if "<tool_call>" in rendered:
+                        self.calls += 1
+                    out.append(("content", rendered))
+        self._header_parts.clear()
+        self._header_len = 0
+        self._tool_parts.clear()
+        self._end_ws_parts.clear()
         self.state = "idle"
 
 
@@ -378,7 +408,7 @@ def force_text(force):
         return force
     name = m.group(1) or ""
     if name:
-        return f'{MSG_MODEL}{name}{CONTENT_TOOL_JSON}{{"name":{json.dumps(name)},"args":'
+        return f'{MSG_MODEL}{name}{CONTENT_TOOL_JSON}{{"name":{_JSON_ENCODE_ASCII(name)},"args":'
     return MSG_MODEL
 
 
@@ -550,6 +580,18 @@ def prepare_messages(messages: list[dict], *, has_tools: bool = False, thinking:
 _EMPTY_THINK_MARK = "\ue000strata-inkling-empty-thinking\ue001"
 
 
+def _has_mark(obj) -> bool:
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return False
+    if isinstance(obj, str):
+        return _EMPTY_THINK_MARK in obj
+    if isinstance(obj, dict):
+        return any(_has_mark(k) or _has_mark(v) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_has_mark(x) for x in obj)
+    return _EMPTY_THINK_MARK in str(obj)
+
+
 def _mark_forced_thinking(messages: list[dict]) -> list[dict]:
     """With tools, `finish_prompt` ends every prompt with an empty thinking turn and the model answers after it. When
     that answer comes back in the history, the template leaves the turn out (it renders a thinking turn only for a
@@ -559,17 +601,6 @@ def _mark_forced_thinking(messages: list[dict]) -> list[dict]:
     wrote it, from the structure of the messages, and `finish_prompt` empties the marker.  Left alone: the last message
     (a prefilled reply), a named assistant, an assistant turn with neither text nor tool calls, and everything when
     a message already contains the marker."""
-    def _has_mark(obj) -> bool:
-        if obj is None or isinstance(obj, (bool, int, float)):
-            return False
-        if isinstance(obj, str):
-            return _EMPTY_THINK_MARK in obj
-        if isinstance(obj, dict):
-            return any(_has_mark(k) or _has_mark(v) for k, v in obj.items())
-        if isinstance(obj, (list, tuple)):
-            return any(_has_mark(x) for x in obj)
-        return _EMPTY_THINK_MARK in str(obj)
-
     if not messages or _has_mark(messages):
         return messages
     last = len(messages) - 1
@@ -600,9 +631,8 @@ def finish_prompt(prompt: str, *, has_tools: bool = False, forced: bool = False,
         prompt = prompt.replace(_EMPTY_THINK_MARK, "")
     if not prompt or forced or thinking:
         return prompt
-    empty_think = f"{MSG_MODEL}{CONTENT_THINK}{END_MSG}"
-    if prompt.endswith((CONTENT_TEXT, CONTENT_TOOL_JSON, CONTENT_TOOL_TEXT, empty_think)):
+    if prompt.endswith(_PROMPT_ALREADY_OPEN):
         return prompt
     if prompt.endswith(MSG_MODEL):
-        return prompt + (f"{CONTENT_THINK}{END_MSG}" if has_tools else CONTENT_TEXT)
-    return prompt + (empty_think if has_tools else f"{MSG_MODEL}{CONTENT_TEXT}")
+        return prompt + (_OPEN_EMPTY_THINK_SUFFIX if has_tools else CONTENT_TEXT)
+    return prompt + (_EMPTY_THINK if has_tools else _OPEN_TEXT)

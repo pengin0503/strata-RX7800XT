@@ -56,11 +56,15 @@ _LONG_DOC_QA_RE = re.compile(r"(?:\b(?:summarize|summary|document|paper|report|s
 _READONLY_TOOLS = frozenset({"read_file", "grep", "ls", "list_dir", "find"})
 _BOOL_STRINGS = frozenset({"true", "false", "1", "0"})
 _BOOL_TRUE_STRINGS = frozenset({"true", "1"})
+_COERCIBLE_TYPES = frozenset({"integer", "number", "boolean"})
 _CLOSE_BRACKETS = frozenset({"}", "]"})
 _COMBINATOR_KEYS = frozenset({"oneOf", "anyOf"})
 _PARAM_CLOSE_TAG = "</parameter>"
 _PARAM_CLOSE_LEN = len(_PARAM_CLOSE_TAG)
 _PARAM_OPEN_PREFIX = "<parameter="
+_HEAD_MARK = b"\x01" * 15
+_TAIL_MARK = b"\x01" * 25
+_KEEP_ONE = b"\x01"
 _CANONICAL_JSON_ENCODE = json.JSONEncoder(
     sort_keys=True,
     separators=(",", ":"),
@@ -84,7 +88,7 @@ class ThinkingRegime(str, Enum):
     JA_CHAT = "JA_CHAT"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AgentHarnessConfig:
     enabled: bool = False
     min_think_max_tokens: int = DEFAULT_MIN_THINK_MAX_TOKENS
@@ -96,7 +100,7 @@ class AgentHarnessConfig:
     recover_unclosed_think_on_empty_stop: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class ToolCallGuardResult:
     tool_calls: list[dict[str, Any]]
     rejected: bool = False
@@ -107,7 +111,7 @@ class ToolCallGuardResult:
     warnings: list[str] = field(default_factory=list)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StuckCheckResult:
     action: GuardAction
     reason: str
@@ -116,13 +120,17 @@ class StuckCheckResult:
     cycle_length: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BudgetDecision:
     regime: ThinkingRegime
     soft_close_tokens: int
     max_tokens: int
     min_think_max_tokens: int
     reason: str
+
+
+_STUCK_ALLOW_UNSET = StuckCheckResult(GuardAction.ALLOW, "unset")
+_STUCK_ALLOW_UNCHANGED = StuckCheckResult(GuardAction.ALLOW, "unchanged")
 
 
 def _is_finite_number(val: Any) -> bool:
@@ -177,10 +185,15 @@ def sanitize_tool_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """Guard llama.cpp#33897: strip root oneOf/anyOf alongside properties."""
     if not isinstance(schema, dict):
         return {}
-    if schema.get("type") == "function" and isinstance(schema.get("function"), dict) and isinstance(schema["function"].get("parameters"), dict):
-        cleaned = _clone_json_value(schema)
-        cleaned["function"]["parameters"] = _strip_combinators(schema["function"]["parameters"])
-        return cleaned
+    fn = schema.get("function")
+    if schema.get("type") == "function" and isinstance(fn, dict):
+        params = fn.get("parameters")
+        if isinstance(params, dict):
+            cleaned = {k: _clone_json_value(v) for k, v in schema.items() if k != "function"}
+            cleaned_fn = {k: _clone_json_value(v) for k, v in fn.items() if k != "parameters"}
+            cleaned_fn["parameters"] = _strip_combinators(params)
+            cleaned["function"] = cleaned_fn
+            return cleaned
     return _strip_combinators(schema)
 
 
@@ -205,49 +218,54 @@ def coerce_arguments(args: dict[str, Any], schema: dict[str, Any] | None = None)
             if isinstance(ps, dict):
                 t = ps.get("type")
                 if isinstance(t, str):
-                    s = v.strip()
-                    if t == "integer" and _INT_LITERAL_RE.match(s):
-                        try:
-                            out[k] = int(s)
-                            continue
-                        except ValueError:
-                            pass
-                    elif t == "number" and _FLOAT_LITERAL_RE.match(s):
-                        fval = float(s)
-                        if math.isfinite(fval):
+                    if t in _COERCIBLE_TYPES:
+                        s = v.strip()
+                        if t == "integer" and _INT_LITERAL_RE.match(s):
                             try:
-                                out[k] = int(s) if _INT_LITERAL_RE.match(s) else fval
+                                out[k] = int(s)
                                 continue
                             except ValueError:
-                                out[k] = fval
+                                pass
+                        elif t == "number" and _FLOAT_LITERAL_RE.match(s):
+                            fval = float(s)
+                            if math.isfinite(fval):
+                                try:
+                                    out[k] = int(s) if _INT_LITERAL_RE.match(s) else fval
+                                    continue
+                                except ValueError:
+                                    out[k] = fval
+                                    continue
+                        elif t == "boolean":
+                            sl = s.lower()
+                            if sl in _BOOL_STRINGS:
+                                out[k] = sl in _BOOL_TRUE_STRINGS
                                 continue
-                    elif t == "boolean":
-                        sl = s.lower()
-                        if sl in _BOOL_STRINGS:
-                            out[k] = sl in _BOOL_TRUE_STRINGS
-                            continue
                 elif isinstance(t, list) and t:
-                    s = v.strip()
-                    if "integer" in t and _INT_LITERAL_RE.match(s):
-                        try:
-                            out[k] = int(s)
-                            continue
-                        except ValueError:
-                            pass
-                    if "number" in t and _FLOAT_LITERAL_RE.match(s):
-                        fval = float(s)
-                        if math.isfinite(fval):
+                    has_int = "integer" in t
+                    has_num = "number" in t
+                    has_bool = "boolean" in t
+                    if has_int or has_num or has_bool:
+                        s = v.strip()
+                        if has_int and _INT_LITERAL_RE.match(s):
                             try:
-                                out[k] = int(s) if _INT_LITERAL_RE.match(s) else fval
+                                out[k] = int(s)
                                 continue
                             except ValueError:
-                                out[k] = fval
+                                pass
+                        if has_num and _FLOAT_LITERAL_RE.match(s):
+                            fval = float(s)
+                            if math.isfinite(fval):
+                                try:
+                                    out[k] = int(s) if _INT_LITERAL_RE.match(s) else fval
+                                    continue
+                                except ValueError:
+                                    out[k] = fval
+                                    continue
+                        if has_bool:
+                            sl = s.lower()
+                            if sl in _BOOL_STRINGS:
+                                out[k] = sl in _BOOL_TRUE_STRINGS
                                 continue
-                    if "boolean" in t:
-                        sl = s.lower()
-                        if sl in _BOOL_STRINGS:
-                            out[k] = sl in _BOOL_TRUE_STRINGS
-                            continue
         out[k] = v
     return out
 
@@ -359,6 +377,13 @@ def parse_qwen4_xml_parameters(body: str) -> dict[str, str]:
 
 def repair_swallowed_arguments(args: dict[str, Any]) -> tuple[dict[str, Any], bool, str | None]:
     """Guard llama.cpp#33752 empty single-newline parameter swallowing."""
+    has_lt = False
+    for v in args.values():
+        if isinstance(v, str) and "<" in v:
+            has_lt = True
+            break
+    if not has_lt:
+        return dict(args), False, None
     fixed: dict[str, Any] = {}
     reparsed = False
     for k, v in args.items():
@@ -477,6 +502,19 @@ def guard_tool_calls(
 class StuckDetector:
     """Deterministic loop, circular-edit, and mid-session reasoning_effort toggle guard."""
 
+    __slots__ = (
+        "warn_threshold",
+        "halt_threshold",
+        "block_effort_toggle",
+        "max_tracked_calls",
+        "max_tracked_files",
+        "max_hashes_per_file",
+        "_call_counts",
+        "_file_hashes",
+        "_file_hash_pos",
+        "_locked_effort",
+    )
+
     def __init__(
         self,
         *,
@@ -515,7 +553,12 @@ class StuckDetector:
         return StuckCheckResult(GuardAction.ALLOW, "ok", digest=digest, repeat_count=count)
 
     def record_file_state(self, path: str, content: str | bytes) -> StuckCheckResult:
-        raw = content.encode("utf-8", errors="replace") if isinstance(content, str) else bytes(content)
+        if isinstance(content, str):
+            raw: bytes | bytearray | memoryview = content.encode("utf-8", errors="replace")
+        elif isinstance(content, (bytes, bytearray, memoryview)):
+            raw = content
+        else:
+            raw = bytes(content)
         digest = hashlib.sha256(raw).hexdigest()
         if path in self._file_hashes:
             hist = self._file_hashes.pop(path)
@@ -547,7 +590,7 @@ class StuckDetector:
 
     def check_reasoning_effort(self, effort: str | None) -> StuckCheckResult:
         if not effort:
-            return StuckCheckResult(GuardAction.ALLOW, "unset")
+            return _STUCK_ALLOW_UNSET
         norm = effort.strip().lower()
         if self._locked_effort is None:
             self._locked_effort = norm
@@ -555,7 +598,7 @@ class StuckDetector:
         if norm != self._locked_effort:
             action = GuardAction.BLOCK if self.block_effort_toggle else GuardAction.WARN
             return StuckCheckResult(action, f"Mid-session reasoning_effort change '{self._locked_effort}' -> '{norm}' busts 100% of Qwen4 KV prefix")
-        return StuckCheckResult(GuardAction.ALLOW, "unchanged")
+        return _STUCK_ALLOW_UNCHANGED
 
 
 def compact_tool_output(
@@ -579,10 +622,9 @@ def compact_tool_output(
     keep = bytearray(n_lines)
     head_end = min(15, n_lines)
     tail_start = max(0, n_lines - 25)
-    for i in range(head_end):
-        keep[i] = 1
-    for i in range(tail_start, n_lines):
-        keep[i] = 1
+    keep[:head_end] = _HEAD_MARK[:head_end]
+    tail_len = n_lines - tail_start
+    keep[tail_start:n_lines] = _TAIL_MARK[:tail_len]
 
     # Interior head [0..13] and interior tail [tail_start+1..n_lines-1] already have
     # themselves and both neighbors marked; only scan lines whose [i-1..i+1] can add new marks.
@@ -603,13 +645,16 @@ def compact_tool_output(
     out_lines: list[str] = []
     prev = -1
     kept_count = 0
-    for i, flag in enumerate(keep):
-        if flag:
-            if prev != -1 and i > prev + 1:
-                out_lines.append(f"... [{i - prev - 1} lines compacted deterministically] ...")
-            out_lines.append(lines[i])
-            prev = i
-            kept_count += 1
+    find_keep = keep.find
+    keep_one = _KEEP_ONE
+    i = find_keep(keep_one, 0)
+    while i != -1:
+        if prev != -1 and i > prev + 1:
+            out_lines.append(f"... [{i - prev - 1} lines compacted deterministically] ...")
+        out_lines.append(lines[i])
+        prev = i
+        kept_count += 1
+        i = find_keep(keep_one, i + 1)
 
     footer = f"\n[strata-compact: orig_chars={len(text)}, kept_lines={kept_count}/{n_lines}"
     if spool_path:
@@ -654,6 +699,12 @@ def recover_unclosed_think_stop(
 class ThinkingBudgetController:
     """5-regime thinking budget classifier enforcing --min-think-max-tokens 32768."""
 
+    __slots__ = (
+        "min_think_max_tokens",
+        "_default_soft_close_tokens",
+        "_last_decision",
+    )
+
     def __init__(self, *, min_think_max_tokens: int = DEFAULT_MIN_THINK_MAX_TOKENS, soft_close_tokens: int | None = None) -> None:
         safe_min = (
             int(min_think_max_tokens)
@@ -688,7 +739,7 @@ class ThinkingBudgetController:
             else 0
         )
         if is_agent_turn:
-            is_ro = (last_tool_name or "").lower() in _READONLY_TOOLS
+            is_ro = bool(last_tool_name) and last_tool_name.lower() in _READONLY_TOOLS
             exit_ok = last_tool_exit_code == 0 and not isinstance(last_tool_exit_code, bool)
             if exit_ok and is_ro and safe_retry == 0 and not _DEBUG_HARD_RE.search(prompt_text):
                 regime, soft, reason = ThinkingRegime.AGENT_TOOL_ROUTINE, 320, "Read-only exit_code==0 agent turn"

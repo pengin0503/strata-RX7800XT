@@ -1,5 +1,9 @@
 // Split from engine/src/kernels/cuda/dflash2.cu (Wave 19 modular split: core/attention/warp-GEMM kernels).
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "dflash2_kernels.cuh requires Wave32 (gfx1101)");
+#endif
+
 constexpr int HD = kDf2Hd;
 static_assert(HD == 128, "dflash2_kernels assumes HD == 128");
 int g_gemm_variant = 0;   // bench only (df2_gemm_variant)
@@ -133,18 +137,19 @@ __device__ __forceinline__ void df2_reduce_store_cols(float (&acc)[R][8], int la
 // ---- the grouped dynamic 2-tap convolution over the block's rows
 __global__ void __launch_bounds__(256) conv_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
                             const float* __restrict__ resid, float* __restrict__ out, int rows, int H, int group) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * H) return;
-    const int b = i / H, c = i - b * H;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t) rows * (int64_t) H;
+    if (i >= total) return;
+    const int b = (int) (i / H), c = (int) (i - (int64_t) b * H);
     const int groups = H / group;
     const int g_idx = c / group;
-    const float* const dyn_b = dyn + (size_t) b * dyn_stride + g_idx;
+    const float* const dyn_b = dyn + (size_t) b * (size_t) dyn_stride + g_idx;
     float acc = 0.0f;
 #pragma unroll
     for (int o = 0; o < 2; ++o) {
         if (b - o < 0) continue;
-        const float k = __ldg(base + o * H + c) + __ldg(dyn_b + o * groups);
-        acc = fmaf(k, __ldg(x + i - o * H), acc);
+        const float k = __ldg(base + (size_t) o * (size_t) H + c) + __ldg(dyn_b + (size_t) o * groups);
+        acc = fmaf(k, __ldg(x + i - (int64_t) o * H), acc);
     }
     out[i] = resid ? __ldg(resid + i) + acc : acc;
 }
@@ -155,8 +160,8 @@ __device__ __forceinline__ void df2_rope_write_cos_sin(double inv, int32_t pos_r
     ang -= two_pi * rint(ang / two_pi);   // [-pi, pi]
     float s, c;
     sincosf((float) ang, &s, &c);
-    table[(r * 2 + 0) * 64 + i] = c;
-    table[(r * 2 + 1) * 64 + i] = s;
+    table[((size_t) r * 2 + 0) * 64 + i] = c;
+    table[((size_t) r * 2 + 1) * 64 + i] = s;
 }
 
 __global__ void __launch_bounds__(64) rope_table_kernel(const int32_t* __restrict__ pos, int rows, float theta, float* __restrict__ table) {

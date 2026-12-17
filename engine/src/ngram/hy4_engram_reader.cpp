@@ -7,8 +7,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -35,9 +37,18 @@ bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
 }
 #endif
 
+inline bool env_flag_eq1(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
 #if defined(__linux__)
 // Strict read-only single-syscall pread with EINTR retry (0 B SSD writes, no stdio lock/seek overhead).
 bool pread_full(int fd, void* dst, size_t len, uint64_t off) noexcept {
+    if (len == 0u) return true;
+    if (fd < 0 || dst == nullptr) return false;
+    constexpr uint64_t kMaxOff = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
+    if (off > kMaxOff || static_cast<uint64_t>(len) > kMaxOff - off) return false;
     uint8_t* p = static_cast<uint8_t*>(dst);
     size_t done = 0;
     while (done < len) {
@@ -57,6 +68,8 @@ void advise_ram_table_linux(void* p, size_t bytes) noexcept {
     if (p == nullptr || bytes < (2ull << 20)) return;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
     const uintptr_t pg = 4096u;
+    if (addr > (std::numeric_limits<uintptr_t>::max)() - (pg - 1u) ||
+        bytes > (std::numeric_limits<uintptr_t>::max)() - addr) return;
     const uintptr_t start = (addr + pg - 1u) & ~(pg - 1u);
     const uintptr_t end = (addr + bytes) & ~(pg - 1u);
     if (end <= start) return;
@@ -167,12 +180,19 @@ void Hy4EngramReader::close() {
         std::fclose(fp_);
         fp_ = nullptr;
     }
+    sec4_offset_ = 0;
+    std::memset(shard_sha256_, 0, sizeof(shard_sha256_));
     seed_index_.clear();
+    seed_index_.shrink_to_fit();
     seed_rows_.clear();
+    seed_rows_.shrink_to_fit();
     lru_keys_.clear();
+    lru_keys_.shrink_to_fit();
     lru_ref_.clear();
+    lru_ref_.shrink_to_fit();
     lru_data_.clear();
-    lru_map_.clear();
+    lru_data_.shrink_to_fit();
+    std::unordered_map<uint64_t, uint32_t>().swap(lru_map_);
     lru_cap_ = 0;
     lru_clock_ = 0;
 }
@@ -219,60 +239,75 @@ bool Hy4EngramReader::open(
     }
 #endif
 
-    // Parse optional 64 MiB Section 2 static seed table
-    if (section2_seed && section2_bytes >= 64 && std::memcmp(section2_seed, "ENGR", 4) == 0) {
-        uint32_t fmt_id = 0, n_rows = 0, row_b = 0;
-        std::memcpy(&fmt_id, section2_seed + 4, 4);
-        std::memcpy(&n_rows, section2_seed + 8, 4);
-        std::memcpy(&row_b, section2_seed + 12, 4);
-        // Verify seed SHA-256 matches the mounted shard (Cache Hit == Cache Miss invariant!)
-        if (fmt_id == 8 && row_b == HY4_ENGRAM_ROW_BYTES &&
-            std::memcmp(section2_seed + 16, shard_sha256_, 32) == 0) {
-            constexpr size_t kMaxSeedRows = ((std::numeric_limits<size_t>::max)() - 127u) / (12u + HY4_ENGRAM_ROW_BYTES);
-            if (static_cast<size_t>(n_rows) <= kMaxSeedRows) {
-                const size_t idx_bytes = static_cast<size_t>(n_rows) * 12u;
-                const size_t data_off = ((64u + idx_bytes + 63u) / 64u) * 64u;
-                const size_t data_bytes = static_cast<size_t>(n_rows) * HY4_ENGRAM_ROW_BYTES;
-                if (data_off <= section2_bytes && data_bytes <= section2_bytes - data_off) {
-                    seed_index_.resize(n_rows);
-                    bool slots_ok = true;
-                    for (uint32_t i = 0; i < n_rows; ++i) {
-                        const uint8_t* p = section2_seed + 64 + static_cast<size_t>(i) * 12;
-                        std::memcpy(&seed_index_[i].row_id, p, 8);
-                        std::memcpy(&seed_index_[i].slot, p + 8, 4);
-                        if (seed_index_[i].slot >= n_rows) {
-                            slots_ok = false;
-                            break;
+    try {
+        // Parse optional 64 MiB Section 2 static seed table
+        if (section2_seed && section2_bytes >= 64 && std::memcmp(section2_seed, "ENGR", 4) == 0) {
+            uint32_t fmt_id = 0, n_rows = 0, row_b = 0;
+            std::memcpy(&fmt_id, section2_seed + 4, 4);
+            std::memcpy(&n_rows, section2_seed + 8, 4);
+            std::memcpy(&row_b, section2_seed + 12, 4);
+            // Verify seed SHA-256 matches the mounted shard (Cache Hit == Cache Miss invariant!)
+            if (fmt_id == 8 && row_b == HY4_ENGRAM_ROW_BYTES &&
+                std::memcmp(section2_seed + 16, shard_sha256_, 32) == 0) {
+                constexpr size_t kMaxSeedRows = ((std::numeric_limits<size_t>::max)() - 127u) / (12u + HY4_ENGRAM_ROW_BYTES);
+                if (static_cast<size_t>(n_rows) <= kMaxSeedRows) {
+                    const size_t idx_bytes = static_cast<size_t>(n_rows) * 12u;
+                    const size_t data_off = ((64u + idx_bytes + 63u) / 64u) * 64u;
+                    const size_t data_bytes = static_cast<size_t>(n_rows) * HY4_ENGRAM_ROW_BYTES;
+                    if (data_off <= section2_bytes && data_bytes <= section2_bytes - data_off) {
+                        seed_index_.resize(n_rows);
+                        bool slots_ok = true;
+                        bool sorted = true;
+                        for (uint32_t i = 0; i < n_rows; ++i) {
+                            const uint8_t* p = section2_seed + 64 + static_cast<size_t>(i) * 12;
+                            std::memcpy(&seed_index_[i].row_id, p, 8);
+                            std::memcpy(&seed_index_[i].slot, p + 8, 4);
+                            if (seed_index_[i].slot >= n_rows) {
+                                slots_ok = false;
+                                break;
+                            }
+                            if (i > 0 && seed_index_[i].row_id < seed_index_[i - 1].row_id) {
+                                sorted = false;
+                            }
                         }
-                    }
-                    if (slots_ok) {
-                        seed_rows_.assign(section2_seed + data_off, section2_seed + data_off + data_bytes);
+                        if (slots_ok) {
+                            if (!sorted) {
+                                std::sort(seed_index_.begin(), seed_index_.end(),
+                                          [](const SeedIdx& a, const SeedIdx& b) { return a.row_id < b.row_id; });
+                            }
+                            seed_rows_.assign(section2_seed + data_off, section2_seed + data_off + data_bytes);
 #if defined(__linux__)
-                        advise_ram_table_linux(seed_rows_.data(), seed_rows_.size());
+                            advise_ram_table_linux(seed_rows_.data(), seed_rows_.size());
 #endif
-                    } else {
-                        seed_index_.clear();
+                        } else {
+                            seed_index_.clear();
+                            seed_index_.shrink_to_fit();
+                        }
                     }
                 }
             }
         }
-    }
 
-    if (lru_capacity_rows > 0) {
-        if (lru_capacity_rows > static_cast<size_t>(UINT32_MAX) ||
-            lru_capacity_rows > (std::numeric_limits<size_t>::max)() / HY4_ENGRAM_ROW_BYTES) {
-            close();
-            err = "Hy4EngramReader: lru_capacity_rows overflows index or byte range";
-            return false;
-        }
-        lru_cap_ = lru_capacity_rows;
-        lru_keys_.assign(lru_cap_, UINT64_MAX);
-        lru_ref_.assign(lru_cap_, 0);
-        lru_data_.resize(lru_cap_ * HY4_ENGRAM_ROW_BYTES);
-        lru_map_.reserve(lru_cap_);
+        if (lru_capacity_rows > 0) {
+            if (lru_capacity_rows > static_cast<size_t>(UINT32_MAX) ||
+                lru_capacity_rows > (std::numeric_limits<size_t>::max)() / HY4_ENGRAM_ROW_BYTES) {
+                close();
+                err = "Hy4EngramReader: lru_capacity_rows overflows index or byte range";
+                return false;
+            }
+            lru_cap_ = lru_capacity_rows;
+            lru_keys_.assign(lru_cap_, UINT64_MAX);
+            lru_ref_.assign(lru_cap_, 0);
+            lru_data_.resize(lru_cap_ * HY4_ENGRAM_ROW_BYTES);
+            lru_map_.reserve(lru_cap_);
 #if defined(__linux__)
-        advise_ram_table_linux(lru_data_.data(), lru_data_.size());
+            advise_ram_table_linux(lru_data_.data(), lru_data_.size());
 #endif
+        }
+    } catch (const std::bad_alloc&) {
+        close();
+        err = "Hy4EngramReader: insufficient memory for seed or LRU cache";
+        return false;
     }
     return true;
 }
@@ -299,6 +334,7 @@ inline const uint8_t* find_seed_row_ptr(
         len -= half;
     }
     if (base->row_id != row_id) return nullptr;
+    if (static_cast<size_t>(base->slot) > seed_rows.size() / HY4_ENGRAM_ROW_BYTES) return nullptr;
     const size_t byte_off = static_cast<size_t>(base->slot) * HY4_ENGRAM_ROW_BYTES;
     if (byte_off > seed_rows.size() || seed_rows.size() - byte_off < HY4_ENGRAM_ROW_BYTES) return nullptr;
     return seed_rows.data() + byte_off;
@@ -307,6 +343,7 @@ inline const uint8_t* find_seed_row_ptr(
 }  // namespace
 
 bool Hy4EngramReader::lookup_seed(uint64_t row_id, uint8_t out_raw[HY4_ENGRAM_ROW_BYTES]) const noexcept {
+    if (out_raw == nullptr) return false;
     const uint8_t* p = find_seed_row_ptr(seed_index_, seed_rows_, row_id);
     if (!p) return false;
     std::memcpy(out_raw, p, HY4_ENGRAM_ROW_BYTES);
@@ -314,6 +351,7 @@ bool Hy4EngramReader::lookup_seed(uint64_t row_id, uint8_t out_raw[HY4_ENGRAM_RO
 }
 
 void Hy4EngramReader::decode_raw_row(const uint8_t raw[HY4_ENGRAM_ROW_BYTES], float* dst96) const noexcept {
+    if (raw == nullptr || dst96 == nullptr) return;
 #if defined(STRATA_HY4_ZEN5_X86)
     const Hy4SimdCaps caps = detect_hy4_simd_caps();
     if (caps.avx512) {
@@ -343,6 +381,10 @@ bool Hy4EngramReader::fetch_rows_f32(const uint64_t* global_row_ids, size_t n, f
         err = "Hy4EngramReader: null input/output buffer";
         return false;
     }
+    if (n > (std::numeric_limits<size_t>::max)() / (static_cast<size_t>(HY4_ENGRAM_ROW_DIM) * sizeof(float))) {
+        err = "Hy4EngramReader: requested row count overflows output buffer size";
+        return false;
+    }
     struct Miss {
         uint64_t page_id;
         uint32_t in_page;
@@ -350,6 +392,13 @@ bool Hy4EngramReader::fetch_rows_f32(const uint64_t* global_row_ids, size_t n, f
         uint64_t row_id;
     };
     static thread_local std::vector<Miss> misses;
+    struct MissScratchGuard {
+        std::vector<Miss>& vec;
+        ~MissScratchGuard() {
+            vec.clear();
+            if (vec.capacity() > 65536u) vec.shrink_to_fit();
+        }
+    } miss_guard{misses};
     misses.clear();
     if (misses.capacity() < n) misses.reserve(n);
 
@@ -378,6 +427,12 @@ bool Hy4EngramReader::fetch_rows_f32(const uint64_t* global_row_ids, size_t n, f
 
     if (misses.empty()) return true;
 
+    // Strict 0-SSD safety: hoisted once outside the miss loop (never static-latched).
+    if (env_flag_eq1("STRATA_STRICT_ZERO_SSD")) {
+        err = "Hy4EngramReader: STRATA_STRICT_ZERO_SSD=1 forbids SSD page reads on cache miss";
+        return false;
+    }
+
     // Sort misses by physical 4 KiB page for sequential/deduplicated NVMe reads
     if (misses.size() > 1) {
         std::sort(misses.begin(), misses.end(), [](const Miss& a, const Miss& b) { return a.page_id < b.page_id; });
@@ -387,6 +442,10 @@ bool Hy4EngramReader::fetch_rows_f32(const uint64_t* global_row_ids, size_t n, f
     uint64_t cur_page = UINT64_MAX;
 #if defined(__linux__)
     const int fd = ::fileno(fp_);
+    if (fd < 0) {
+        err = "Hy4EngramReader: invalid file descriptor";
+        return false;
+    }
 #endif
 
     for (const auto& m : misses) {

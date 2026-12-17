@@ -188,6 +188,20 @@ struct TableDesc {
     float          table_scale = 1.0f;     // used by F8_E4M3 (and optional post-scale for others if != 1.0f)
 };
 
+inline constexpr uint64_t min_row_bytes_for_format(TableFormat fmt, uint32_t dim) noexcept {
+    switch (fmt) {
+        case TableFormat::IQ4_NL:        return static_cast<uint64_t>(dim / 32u) * 18u;
+        case TableFormat::Q4_0:          return static_cast<uint64_t>(dim / 32u) * 18u;
+        case TableFormat::Q5_0:          return static_cast<uint64_t>(dim / 32u) * 22u;
+        case TableFormat::Q5_1:          return static_cast<uint64_t>(dim / 32u) * 24u;
+        case TableFormat::Q8_0:          return static_cast<uint64_t>(dim / 32u) * 34u;
+        case TableFormat::F8_E4M3:       return static_cast<uint64_t>(dim);
+        case TableFormat::ENGRAM_I8_F32: return static_cast<uint64_t>(dim) + 4u;
+        case TableFormat::BF16:          return static_cast<uint64_t>(dim) * 2u;
+    }
+    return 0u;
+}
+
 // Exact ggml IQ4_NL codebook (matches strata::kvalues_iq4nl / kIq4Nl verbatim).
 alignas(64) inline constexpr int8_t kIq4NlLut[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
@@ -500,7 +514,8 @@ inline void dequant_row_engram_i8_avx512(const uint8_t* __restrict row, uint32_t
     const __m512 vs = _mm512_set1_ps(s);
     const uint8_t* q = row + 4;
     uint32_t j = 0;
-    for (; j + 16u <= dim; j += 16u) {
+    const uint32_t vec_end = dim & ~15u;
+    for (; j < vec_end; j += 16u) {
         const __m128i q16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + j));
         const __m512 f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q16));
         _mm512_storeu_ps(out + j, _mm512_mul_ps(f, vs));
@@ -517,7 +532,8 @@ inline void dequant_row_engram_i8_avx512(const uint8_t* __restrict row, uint32_t
 STRATA_ZEN5_AVX512_TARGET
 inline void dequant_row_bf16_avx512(const uint8_t* __restrict row, uint32_t dim, float* __restrict out) noexcept {
     uint32_t j = 0;
-    for (; j + 16u <= dim; j += 16u) {
+    const uint32_t vec_end = dim & ~15u;
+    for (; j < vec_end; j += 16u) {
         const __m256i bf = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + static_cast<size_t>(j) * 2u));
         const __m512i f32_bits = _mm512_slli_epi32(_mm512_cvtepu16_epi32(bf), 16);
         _mm512_storeu_ps(out + j, _mm512_castsi512_ps(f32_bits));
@@ -553,7 +569,8 @@ STRATA_ZEN5_AVX512_TARGET
 inline void dequant_row_f8_e4m3_avx512(const uint8_t* __restrict row, uint32_t dim, float scale, float* __restrict out) noexcept {
     const __m512 vs = _mm512_set1_ps(scale);
     uint32_t j = 0;
-    for (; j + 16u <= dim; j += 16u) {
+    const uint32_t vec_end = dim & ~15u;
+    for (; j < vec_end; j += 16u) {
         const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + j));
         _mm512_storeu_ps(out + j, _mm512_mul_ps(fp8_e4m3_x16_to_f32_avx512(raw16), vs));
     }
@@ -569,7 +586,8 @@ STRATA_ZEN5_AVX512_TARGET
 inline void scale_row_avx512(float* __restrict out, uint32_t dim, float scale) noexcept {
     const __m512 vs = _mm512_set1_ps(scale);
     uint32_t j = 0;
-    for (; j + 16u <= dim; j += 16u) {
+    const uint32_t vec_end = dim & ~15u;
+    for (; j < vec_end; j += 16u) {
         _mm512_storeu_ps(out + j, _mm512_mul_ps(_mm512_loadu_ps(out + j), vs));
     }
     const uint32_t rem = dim - j;
@@ -615,12 +633,12 @@ inline void dequant_row_avx512(const uint8_t* __restrict row, uint32_t dim, Tabl
 template <auto Hint>
 inline void prefetch_row_hint(const uint8_t* ptr, uint32_t row_bytes) noexcept {
 #if STRATA_ZEN5_X86
-    for (uint32_t off = 0; off < row_bytes; off += 64u) {
+    if (ptr == nullptr || row_bytes == 0u) return;
+    const size_t rb = static_cast<size_t>(row_bytes);
+    for (size_t off = 0; off < rb; off += 64u) {
         _mm_prefetch(reinterpret_cast<const char*>(ptr + off), Hint);
     }
-    if (row_bytes > 0u) {
-        _mm_prefetch(reinterpret_cast<const char*>(ptr + row_bytes - 1u), Hint);
-    }
+    _mm_prefetch(reinterpret_cast<const char*>(ptr + rb - 1u), Hint);
 #else
     (void)ptr; (void)row_bytes;
 #endif
@@ -657,6 +675,8 @@ inline void gather_dequant_ram_table_avx512_fmt(
     size_t n_rows,
     float* __restrict out_f32,
     size_t ahead) noexcept {
+    if (base == nullptr || row_ids == nullptr || out_f32 == nullptr ||
+        n_rows == 0u || dim == 0u || rb == 0u) return;
     const size_t row_f32_bytes = static_cast<size_t>(dim) * sizeof(float);
     const size_t ahead_l2 = ahead * 2u;
     const size_t l1_end = (ahead > 0u && n_rows > ahead) ? (n_rows - ahead) : 0u;
@@ -743,10 +763,17 @@ inline void gather_dequant_ram_table(
     const TableFormat fmt = desc.format;
     const float scale = desc.table_scale;
 
+    if (static_cast<size_t>(dim) > (std::numeric_limits<size_t>::max)() / sizeof(float)) return;
     const size_t row_f32_bytes = static_cast<size_t>(dim) * sizeof(float);
     if (n_rows > (std::numeric_limits<size_t>::max)() / row_f32_bytes) return;
 
     if (base == nullptr || row_ids == nullptr || table_rows == 0u || rb == 0u) {
+        std::memset(out_f32, 0, n_rows * row_f32_bytes);
+        return;
+    }
+    const uint64_t min_rb = min_row_bytes_for_format(fmt, dim);
+    if (static_cast<uint64_t>(rb) < min_rb ||
+        table_rows > static_cast<uint64_t>((std::numeric_limits<size_t>::max)() / static_cast<size_t>(rb))) {
         std::memset(out_f32, 0, n_rows * row_f32_bytes);
         return;
     }
@@ -843,7 +870,7 @@ public:
         return true;
 #elif defined(__linux__)
         constexpr size_t kAlign = 2ull << 20;
-        const bool can_round = (bytes <= (std::numeric_limits<size_t>::max)() - (kAlign - 1u));
+        const bool can_round = try_large_pages && (bytes <= (std::numeric_limits<size_t>::max)() - (kAlign - 1u));
         const size_t rounded = can_round ? (((bytes + kAlign - 1u) / kAlign) * kAlign) : bytes;
         void* p = nullptr;
         if (!can_round || posix_memalign(&p, kAlign, rounded) != 0 || p == nullptr) {
@@ -986,6 +1013,7 @@ public:
             slots_[s] = nullptr;
             slot_pinned_[s] = false;
         }
+        ops_ = {};
         slot_floats_ = 0;
         cursor_ = 0;
         is_pinned_ = false;

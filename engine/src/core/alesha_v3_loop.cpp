@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -389,15 +391,74 @@ float stream_rms_f32(const float* x_stream, float eps) noexcept {
     return static_cast<float>(std::sqrt(sum_sq / static_cast<double>(kHiddenDim) + static_cast<double>(eps)));
 }
 
+void grouped_rms_norm_f32_with_rms(const float* x, const float* weight, float* out, float eps, float* out_rms) noexcept {
+    if (x == nullptr || weight == nullptr || out == nullptr) return;
+    for (int h = 0; h < kNumStreams; ++h) {
+        const float* xh = x + h * kHiddenDim;
+        const float* wh = weight + h * kHiddenDim;
+        float* oh       = out + h * kHiddenDim;
+        const float rms = stream_rms_f32(xh, eps);
+        if (out_rms != nullptr) out_rms[h] = rms;
+        const float inv_rms = 1.0f / rms;
+        for (int d = 0; d < kHiddenDim; ++d) oh[d] = (xh[d] * inv_rms) * wh[d];
+    }
+}
+
+bool parse_strict_int(const char* raw, int& out) noexcept {
+    if (raw == nullptr) return false;
+    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+    if (*raw == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long val = std::strtol(raw, &end, 10);
+    if (end == raw || errno == ERANGE || val < INT_MIN || val > INT_MAX) return false;
+    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (*end != '\0') return false;
+    out = static_cast<int>(val);
+    return true;
+}
+
+bool parse_strict_bool(const char* raw, bool& out) noexcept {
+    if (raw == nullptr) return false;
+    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+    if (*raw == '\0') return false;
+    std::string_view sv(raw);
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+    if (sv.empty()) return false;
+    if (sv == "1" || sv == "true" || sv == "TRUE" || sv == "yes" || sv == "YES" || sv == "on" || sv == "ON") {
+        out = true;
+        return true;
+    }
+    if (sv == "0" || sv == "false" || sv == "FALSE" || sv == "no" || sv == "NO" || sv == "off" || sv == "OFF") {
+        out = false;
+        return true;
+    }
+    int iv = 0;
+    if (parse_strict_int(raw, iv)) {
+        out = (iv != 0);
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 RuntimeSwitches RuntimeSwitches::from_env() {
     RuntimeSwitches sw;
-    if (const char* v = std::getenv("STRATA_ALESHA_V3_LOOP")) sw.enabled = (std::atoi(v) != 0);
-    if (const char* v = std::getenv("STRATA_ALESHA_V3_PASSES")) sw.loop_passes = std::atoi(v);
+    if (const char* v = std::getenv("STRATA_ALESHA_V3_LOOP")) {
+        bool en = false;
+        if (parse_strict_bool(v, en)) sw.enabled = en;
+    }
+    if (const char* v = std::getenv("STRATA_ALESHA_V3_PASSES")) {
+        int passes = sw.loop_passes;
+        if (parse_strict_int(v, passes)) sw.loop_passes = passes;
+    }
     if (const char* v = std::getenv("STRATA_ALESHA_V3_ADAPTER")) sw.adapter_path = v;
     if (const char* v = std::getenv("STRATA_ALESHA_V3_CONFIG")) sw.config_path = v;
-    if (const char* v = std::getenv("STRATA_ALESHA_V3_DELTA_RMS_MATCH")) sw.delta_rms_override = (std::atoi(v) != 0) ? 1 : 0;
+    if (const char* v = std::getenv("STRATA_ALESHA_V3_DELTA_RMS_MATCH")) {
+        bool drm = false;
+        if (parse_strict_bool(v, drm)) sw.delta_rms_override = drm ? 1 : 0;
+    }
     if (const char* v = std::getenv("STRATA_ALESHA_V3_S_HAT_MODE")) {
         if (std::strcmp(v, "rms_match") == 0) sw.s_hat_mode_override = 0;
         else if (std::strcmp(v, "mul_ref_rms") == 0) sw.s_hat_mode_override = 1;
@@ -418,21 +479,17 @@ int state_slot_for(int global_layer, int pass_idx) noexcept {
 }
 
 int mixer_index_for_layer(int global_layer) noexcept {
-    for (int i = 0; i < kNumMixers; ++i) {
-        if (kMixerGlobalLayers[i] == global_layer) return i;
-    }
-    return -1;
+    static_assert(kNumMixers == 4 &&
+                  kMixerGlobalLayers[0] == 15 && kMixerGlobalLayers[1] == 19 &&
+                  kMixerGlobalLayers[2] == 23 && kMixerGlobalLayers[3] == 27,
+                  "kMixerGlobalLayers layout changed");
+    if (global_layer < 15 || global_layer > 27) return -1;
+    const int diff = global_layer - 15;
+    return ((diff & 3) == 0) ? (diff >> 2) : -1;
 }
 
 void grouped_rms_norm_f32(const float* x, const float* weight, float* out, float eps) noexcept {
-    if (x == nullptr || weight == nullptr || out == nullptr) return;
-    for (int h = 0; h < kNumStreams; ++h) {
-        const float* xh = x + h * kHiddenDim;
-        const float* wh = weight + h * kHiddenDim;
-        float* oh       = out + h * kHiddenDim;
-        const float inv_rms = 1.0f / stream_rms_f32(xh, eps);
-        for (int d = 0; d < kHiddenDim; ++d) oh[d] = (xh[d] * inv_rms) * wh[d];
-    }
+    grouped_rms_norm_f32_with_rms(x, weight, out, eps, nullptr);
 }
 
 bool AleshaV3Adapter::load(const std::string& safetensors_path,
@@ -590,8 +647,9 @@ void AleshaV3Adapter::apply_workspace_entry(const float* s_prev, const float* a,
     const PassSlot slot = compute_pass_slot(pass_idx, total_passes, cfg_.max_trained_slot());
     alignas(64) std::array<float, kStateDim> n_s;
     alignas(64) std::array<float, kStateDim> n_a;
+    std::array<float, kNumStreams> rms_a_arr{};
     grouped_rms_norm_f32(s_prev, entry_.norm_s_weight.data(), n_s.data(), kRmsEps);
-    grouped_rms_norm_f32(a,      entry_.norm_a_weight.data(), n_a.data(), kRmsEps);
+    grouped_rms_norm_f32_with_rms(a, entry_.norm_a_weight.data(), n_a.data(), kRmsEps, rms_a_arr.data());
 
     alignas(64) std::array<float, kRank> h_mid;
     for (int r = 0; r < kRank; ++r) {
@@ -618,9 +676,10 @@ void AleshaV3Adapter::apply_workspace_entry(const float* s_prev, const float* a,
 
     for (int h = 0; h < kNumStreams; ++h) {
         const int base = h * kHiddenDim;
-        const float rms_a     = stream_rms_f32(a + base, kRmsEps);
-        const float rms_ns    = stream_rms_f32(n_s.data() + base, kRmsEps);
-        const float s_scale   = (cfg_.s_hat_mode == SHatMode::RmsMatch) ? (rms_a / rms_ns) : rms_a;
+        const float rms_a     = rms_a_arr[h];
+        const float s_scale   = (cfg_.s_hat_mode == SHatMode::RmsMatch)
+                                    ? (rms_a / stream_rms_f32(n_s.data() + base, kRmsEps))
+                                    : rms_a;
 
         if (cfg_.delta_rms_match) {
             const float d_scale = rms_a / stream_rms_f32(delta.data() + base, kRmsEps);
@@ -699,7 +758,7 @@ void AleshaV3Adapter::apply_cross_pass_mixer(int mixer_idx, const float* x, cons
 bool AleshaV3LoopRuntime::check_mtp_exclusivity(bool loop_enabled, int total_passes, bool mtp_enabled, std::string& err) {
     if (loop_enabled && total_passes > 1 && mtp_enabled) {
         const char* allow = std::getenv("STRATA_ALESHA_V3_ALLOW_MTP");
-        if (allow != nullptr && allow[0] == '1') {
+        if (allow != nullptr && std::strcmp(allow, "1") == 0) {
             return true;
         }
         err = "alesha-v3 loop (T=" + std::to_string(total_passes) +
@@ -770,7 +829,9 @@ bool AleshaV3LoopRuntime::execute_40_layers(float* R_8192, const LayerStepFn& st
                 }
             }
         }
-        std::memcpy(s_prev.data(), R_8192, kStateDim * sizeof(float));
+        if (pass + 1 < T) {
+            std::memcpy(s_prev.data(), R_8192, kStateDim * sizeof(float));
+        }
     }
 
     for (int l = kCoreEndLayer; l < kNumLayers; ++l) {
@@ -833,15 +894,21 @@ bool parse_cli_args(int argc, const char* const* argv, RuntimeSwitches& sw, bool
         } else if (a == "--alesha-v3-passes") {
             const char* v = need_val("--alesha-v3-passes");
             if (!v) return false;
-            sw.loop_passes = std::atoi(v);
-            if (sw.loop_passes < 1 || sw.loop_passes > 3) {
+            int passes = 0;
+            if (!parse_strict_int(v, passes) || passes < 1 || passes > 3) {
                 err = "--alesha-v3-passes must be 1, 2, or 3";
                 return false;
             }
+            sw.loop_passes = passes;
         } else if (a == "--alesha-v3-delta-rms-match") {
             const char* v = need_val("--alesha-v3-delta-rms-match");
             if (!v) return false;
-            sw.delta_rms_override = (std::atoi(v) != 0) ? 1 : 0;
+            bool drm = false;
+            if (!parse_strict_bool(v, drm)) {
+                err = "--alesha-v3-delta-rms-match must be a boolean (0/1)";
+                return false;
+            }
+            sw.delta_rms_override = drm ? 1 : 0;
         } else if (a == "--alesha-v3-s-hat-mode") {
             const char* v = need_val("--alesha-v3-s-hat-mode");
             if (!v) return false;
@@ -902,7 +969,9 @@ bool AleshaV3LoopRuntime::execute_40_layers_batched(int n_tokens, float* R_batch
                 }
             }
         }
-        std::memcpy(s_prev.data(), R_batch_Tx8192, total_floats * sizeof(float));
+        if (pass + 1 < T) {
+            std::memcpy(s_prev.data(), R_batch_Tx8192, total_floats * sizeof(float));
+        }
     }
 
     for (int l = kCoreEndLayer; l < kNumLayers; ++l) {

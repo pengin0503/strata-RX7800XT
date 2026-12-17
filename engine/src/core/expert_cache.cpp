@@ -247,7 +247,9 @@ struct LfuGuardState {
         blocked_cold_evictions = 0;
         guarded_evictions = 0;
         decay_epochs = 0;
-        const size_t n_total = (nl > 0 && ne > 0) ? (size_t) nl * (size_t) ne : 0u;
+        const bool mul_ok = nl > 0 && ne > 0 &&
+                            static_cast<uint64_t>(nl) <= (std::numeric_limits<size_t>::max)() / static_cast<uint64_t>(ne);
+        const size_t n_total = mul_ok ? static_cast<size_t>(nl) * static_cast<size_t>(ne) : 0u;
         freq.assign(n_total, 0u);
         slot_owner.assign(ns > 0 ? (size_t) ns : 0u, -1);
         slot_tick.assign(ns > 0 ? (size_t) ns : 0u, 0u);
@@ -304,7 +306,8 @@ struct LfuGuardState {
     int32_t pick_eviction_victim(int64_t layer, int64_t range_lo, int64_t range_hi,
                                  uint8_t candidate_freq, uint32_t pin_min,
                                  bool require_same_layer) noexcept {
-        if (range_lo < 0 || range_hi <= range_lo || range_hi > n_slots) return -1;
+        if (range_lo < 0 || range_hi <= range_lo || range_hi > n_slots ||
+            range_hi > static_cast<int64_t>(slot_owner.size())) return -1;
         const int64_t span = range_hi - range_lo;
         int32_t& hand = (layer >= 0 && (size_t) layer < layer_hand.size())
                             ? layer_hand[(size_t) layer]
@@ -493,8 +496,9 @@ size_t device_free_bytes() {
                 const char* h = std::getenv("STRATA_UMA_HEADROOM_GIB");
                 if (h == nullptr) return 6L;
                 char* end = nullptr;
+                errno = 0;
                 const long v = std::strtol(h, &end, 10);
-                if (end != h && *end == '\0' && v >= 0 && v <= 1024) return v;
+                if (errno == 0 && end != h && *end == '\0' && v >= 0 && v <= 1024) return v;
                 static std::atomic<bool> warned{false};
                 if (!warned.exchange(true, std::memory_order_relaxed)) {
                     std::fprintf(stderr, "strata: STRATA_UMA_HEADROOM_GIB=%s is not a whole number of GiB (0-1024): using 6\n", h);
@@ -1029,7 +1033,7 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (victim < 0 || victim >= live_slots_) return kNotResident;
 
     const int32_t old_at = st->slot_owner[(size_t) victim];
-    if (old_at >= 0 && (size_t) old_at < residency_.size()) {
+    if (old_at >= 0 && (size_t) old_at < residency_.size() && residency_[(size_t) old_at] == victim) {
         residency_[(size_t) old_at] = kNotResident;
     }
     residency_[at] = victim;
@@ -1067,6 +1071,7 @@ bool ExpertCache::scrub_loan_boundary(int32_t first_lent_slot, std::string& err,
     size_t cap = 0;
     if (!resolve_slot(base_, live_slots_, blob_, off_, first_lent_slot, dst, cap) || cap == 0) return true;
     const size_t pad = std::min<size_t>(512, cap);
+    if (pad == 0) return true;
     const cudaError_t e = cudaMemsetAsync(dst, 0, pad, (cudaStream_t) stream);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::scrub_loan_boundary: ") + cudaGetErrorString(e);
@@ -1108,6 +1113,7 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
     (void) resolve_slot(base_, live_slots_, blob_, off_, slot, dst, cap);
     size_t n = 0;
     if (!validate_slot_fill(dst, cap, slot, slots_, host_blob, bytes, "fill_slot", n, err)) return false;
+    if (n == 0) return true;
     cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice,
                                     (cudaStream_t) stream);
     if (e == cudaSuccess && n < cap) {
@@ -1128,6 +1134,7 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
     (void) resolve_slot(base_, live_slots_, blob_, off_, slot, dst, cap);
     size_t n = 0;
     if (!validate_slot_fill(dst, cap, slot, slots_, host_blob, bytes, "fill_slot_blocking", n, err)) return false;
+    if (n == 0) return true;
 #if defined(STRATA_USE_HIP)
     // Bound HIP's pageable-source staging to one expert instead of repeatedly
     // registering regions of the mmap. The blocking copy completes before reuse.
@@ -1172,6 +1179,7 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
     (void) resolve_slot(base_, live_slots_, blob_, off_, slot, dst, cap);
     size_t n = 0;
     if (!validate_slot_fill(dst, cap, slot, slots_, host_blob, bytes, "fill_slot_queued", n, err)) return false;
+    if (n == 0) return true;
     const size_t tail_len = (n < cap) ? std::min<size_t>(512, cap - n) : 0;
     const BlobPart part{host_blob, n, 0};
     bool staged = false;
@@ -1264,7 +1272,10 @@ bool ExpertCache::sync_queued(std::string& err) {
     bool fenced = false;
     if (!universal_h2d_pool().sync_and_handoff(err, &fenced)) return false;
     if (fenced) return true;
-    const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
+    cudaError_t e = cudaStreamQuery((cudaStream_t) 0);
+    if (e == cudaErrorNotReady) {
+        e = cudaStreamSynchronize((cudaStream_t) 0);
+    }
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
         return false;

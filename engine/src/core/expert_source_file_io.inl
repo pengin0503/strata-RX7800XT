@@ -24,18 +24,19 @@ namespace {
 // in 3 of 5 runs on that PC (with --adapt-swaps 0).  Unset: nothing here runs.
 void advise_mapped_experts(void* view, size_t bytes, const std::string& path, int fd = -1) {
 #if defined(__linux__)
+    if (view == nullptr || bytes == 0) return;
     // Linux THP hint (MADV_HUGEPAGE) for multi-MiB mapped expert files: reduces Zen 5 dTLB misses on host expert reads
     // while honoring STRATA_NO_ARENA_THP=1 (e.g. iGPU UMA setups).
 #if defined(MADV_HUGEPAGE)
     const char* no_thp = std::getenv("STRATA_NO_ARENA_THP");
     const bool allow_thp = (no_thp == nullptr || no_thp[0] != '1');
-    if (allow_thp && view != nullptr && bytes >= (2u << 20)) {
+    if (allow_thp && bytes >= (2u << 20)) {
         (void) madvise(view, bytes, MADV_HUGEPAGE);
     }
 #endif
 #if defined(MADV_WILLNEED)
     if (const char* wn = std::getenv("STRATA_EXPERTS_WILLNEED");
-        wn != nullptr && wn[0] == '1' && wn[1] == '\0' && view != nullptr && bytes > 0) {
+        wn != nullptr && wn[0] == '1' && wn[1] == '\0') {
         (void) madvise(view, bytes, MADV_WILLNEED);
     }
 #endif
@@ -70,13 +71,19 @@ uint64_t resident_in(const uint8_t* p, uint64_t n) {
     const uintptr_t base_addr = (uintptr_t) p;
     if (n > (uint64_t) (std::numeric_limits<uintptr_t>::max() - base_addr) ||
         base_addr + (uintptr_t) n > std::numeric_limits<uintptr_t>::max() - 4095u) return 0;
-    static thread_local std::vector<unsigned char> vec;
     const uintptr_t a = base_addr & ~(uintptr_t) 4095, e = (base_addr + (uintptr_t) n + 4095u) & ~(uintptr_t) 4095;
     if (e <= a) return 0;
-    vec.resize((size_t) ((e - a) / 4096));
-    if (mincore((void*) a, (size_t) (e - a), vec.data()) != 0) return 0;
+    const size_t n_pages = (size_t) ((e - a) / 4096);
+    unsigned char stack_vec[1024];
+    unsigned char* vptr = stack_vec;
+    if (n_pages > sizeof(stack_vec)) {
+        static thread_local std::vector<unsigned char> vec;
+        if (vec.size() < n_pages) vec.resize(n_pages);
+        vptr = vec.data();
+    }
+    if (mincore((void*) a, (size_t) (e - a), vptr) != 0) return 0;
     uint64_t pages = 0;
-    for (unsigned char c : vec) pages += c & 1;
+    for (size_t i = 0; i < n_pages; ++i) pages += vptr[i] & 1;
     return std::min<uint64_t>(n, pages * 4096);
 }
 /// A cheap residency probe: the first, last and two inner pages; the bytes of the range when all four are cached, else 0.
@@ -117,12 +124,13 @@ bool pread_full(int fd, uint8_t* dst, uint64_t n, uint64_t off) {
 #endif
 
 int FileExpertSource::spans(int64_t layer, int64_t expert, Span* out) const {
-    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    if (out == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
     if (!role_ptr_.empty()) {
         if (unmapped_) return 0;   // the GGUF views are closed (drop_mapping)
         uint64_t at = 0;
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * layer + r);
+            if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size() || role_ptr_[i] == nullptr) return 0;
             const uint64_t per = role_bytes_[i];
             const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * per);
             if (role_file_[i] < 0) return 0;
@@ -133,6 +141,7 @@ int FileExpertSource::spans(int64_t layer, int64_t expert, Span* out) const {
         }
         return 3;
     }
+    if ((size_t) layer >= layer_blob_bytes_.size()) return 0;
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return 0;
     out[0] = {b, layer_blob_bytes_[(size_t) layer], io_fds_.empty() ? -1 : io_fds_[0], (uint64_t) (b - base_), 0};
@@ -292,6 +301,9 @@ void FileExpertSource::warm_scored(int64_t layer, const int64_t* experts, const 
     {
         std::lock_guard<std::mutex> lk(io_mu_);
         const uint64_t budget = io_budget_now();
+        const double inv_budget = 1.0 / (double) std::max<uint64_t>(1, budget);
+        const double minconf = (double) io_minconf_;
+        const double conf_span = 1.0 - minconf;
         const int64_t count = use_stack_filter ? (int64_t) cand_n : n;
         for (int64_t j_it = 0; j_it < count; ++j_it) {
             const int64_t j = use_stack_filter ? (int64_t) cand_idx[j_it] : j_it;
@@ -302,11 +314,11 @@ void FileExpertSource::warm_scored(int64_t layer, const int64_t* experts, const 
                 if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy
             }
             warm_count_.fetch_add(1, std::memory_order_relaxed);
-            const double pressure = std::min(1.0, (double) io_q_bytes_ / (double) std::max<uint64_t>(1, budget));
-            const double bar = (double) io_minconf_ + (1.0 - (double) io_minconf_) * pressure;
+            const double pressure = std::min(1.0, (double) io_q_bytes_ * inv_budget);
+            const double bar = minconf + conf_span * pressure;
             const float c = conf != nullptr ? conf[j] : 1.0f;
             if ((double) c < bar) { io_pf_rej_conf_.fetch_add(1, std::memory_order_relaxed); continue; }
-            if (io_win_bytes_ + bytes > budget) { io_pf_rej_budget_.fetch_add(1, std::memory_order_relaxed); continue; }
+            if (bytes > budget || io_win_bytes_ > budget - bytes) { io_pf_rej_budget_.fetch_add(1, std::memory_order_relaxed); continue; }
             const int64_t job_key = layer_base + e;
             if (dedup) {
                 if (!dedup->insert(job_key).second) continue;
@@ -330,7 +342,7 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
     gate_on_ = false;   // the decode gate comes and goes with io prefetch
 #if defined(__linux__)
     if (!on) return;
-    if (base_ == nullptr || paths_.empty() || !direct_.empty()) return;   // unbuffered readers batch their own reads
+    if (base_ == nullptr || paths_.empty() || !direct_.empty() || n_layers_ <= 0 || n_expert_ <= 0) return;   // unbuffered readers batch their own reads
     std::vector<int> fds;
     fds.reserve(paths_.size());
     for (const std::string& path : paths_) {
@@ -376,6 +388,7 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
         gate_on_ = expert_source_env_bool("STRATA_IO_PF_GATE", true);
         if (const char* m = std::getenv("STRATA_IO_PF_GATE_LO")) gate_lo_ = std::clamp(parse_finite(m, gate_lo_), 0.0, 1.0);
         if (const char* m = std::getenv("STRATA_IO_PF_GATE_HI")) gate_hi_ = std::clamp(parse_finite(m, gate_hi_), gate_lo_, 1.0);
+        if (gate_hi_ < gate_lo_) gate_hi_ = gate_lo_;
         if (const char* m = std::getenv("STRATA_IO_PF_GATE_USEFUL")) gate_min_useful_ = std::clamp(parse_finite(m, gate_min_useful_), 0.0, 1.0);
     }
     if (!pf_mark_) {
@@ -397,7 +410,9 @@ void FileExpertSource::io_stop() {
         std::lock_guard<std::mutex> lk(io_mu_);
         io_quit_ = true;
         io_q_.clear();
+        io_q_.shrink_to_fit();
         io_jobs_.clear();
+        io_jobs_.shrink_to_fit();
         if (dedup) dedup->clear();
         io_q_bytes_ = 0;
     }
@@ -405,11 +420,13 @@ void FileExpertSource::io_stop() {
     for (std::thread& t : io_workers_)
         if (t.joinable()) t.join();
     io_workers_.clear();
+    io_workers_.shrink_to_fit();
     io_dedup_erase(this);
 #if defined(__linux__)
     for (int f : io_fds_) ::close(f);
 #endif
     io_fds_.clear();
+    io_fds_.shrink_to_fit();
     io_pf_ = false;
     io_quit_ = false;
 }
@@ -431,6 +448,7 @@ void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
 // staged, and otherwise reads the whole blob into a staging buffer (copy_from_files preads what is not cached).
 void FileExpertSource::io_worker() {
     strata::platform::name_this_thread("strata-io");
+    const auto dedup = io_dedup_get(this);
     for (;;) {
         int32_t layer, expert;
         bool ahead = true;   // a prediction (marked for the used / unused count), not a layer's own demand read
@@ -442,7 +460,6 @@ void FileExpertSource::io_worker() {
                 // 149-prefetch: drop the jobs whose layer the decode has reached (its demand read covers them); then the
                 // earliest deadline, the surest guess first among equals
                 const uint64_t now = io_epoch_.load(std::memory_order_relaxed);
-                auto dedup = io_dedup_get(this);
                 size_t best = SIZE_MAX;
                 for (size_t i = 0; i < io_jobs_.size();) {
                     if (io_jobs_[i].deadline <= now) {
@@ -479,7 +496,7 @@ void FileExpertSource::io_worker() {
         const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
         if (complement_ready_ && resident_blob(index) != nullptr) continue;
         if (!override_.empty() && override_[index] != nullptr) continue;
-        const auto tjob = std::chrono::steady_clock::now();
+        const auto tjob = io_sched_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // 149-prefetch: one worker's read rate (bytes per microsecond), for the scheduler's window budget
         auto note_rate = [&](uint64_t b) {
             if (b == 0) return;
@@ -559,15 +576,18 @@ void FileExpertSource::io_worker() {
         {
             std::lock_guard<std::mutex> lk(stage_mu_);
             if (stage_blob_ == 0) continue;
-            const bool have = claim_stage((int64_t) layer * n_expert_ + expert, v, fill, /*ahead=*/true);
+            const bool have = claim_stage((int64_t) index, v, fill, /*ahead=*/true);
             if (have || !fill) continue;   // already staged or being read, or no buffer
             stage_pf_[v] = 1;
             dst = stage_buf_[v].get();
         }
         const bool ok = copy_from_files(layer, expert, dst);
         io_pf_blobs_.fetch_add(1, std::memory_order_relaxed);
-        if (ok) file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
-        if (ok) note_rate(layer_blob_bytes_[(size_t) layer]);
+        if (ok) {
+            const uint64_t b = layer_blob_bytes_[(size_t) layer];
+            file_read_bytes_.fetch_add(b, std::memory_order_relaxed);
+            note_rate(b);
+        }
         {
             std::lock_guard<std::mutex> lk(stage_mu_);
             stage_busy_[v] = 0;
@@ -857,8 +877,10 @@ void FileExpertSource::close() {
             if (stage_ev_live_.size() == stage_ev_.size()) {
                 for (size_t i = 0; i < stage_ev_.size(); ++i) {
                     if (stage_ev_live_[i] != 0 && stage_ev_[i] != nullptr) {
-                        if (cudaEventQuery((cudaEvent_t) stage_ev_[i]) == cudaErrorNotReady)
+                        if (cudaEventQuery((cudaEvent_t) stage_ev_[i]) == cudaErrorNotReady) {
                             (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[i]);
+                            (void) cudaGetLastError();
+                        }
                         stage_ev_live_[i] = 0;
                     }
                 }
@@ -868,12 +890,22 @@ void FileExpertSource::close() {
         }
         stage_free_events();
         stage_buf_.clear();
+        stage_buf_.shrink_to_fit();
         stage_key_.clear();
+        stage_key_.shrink_to_fit();
         stage_epoch_.clear();
+        stage_epoch_.shrink_to_fit();
         stage_used_.clear();
+        stage_used_.shrink_to_fit();
         stage_busy_.clear();
+        stage_busy_.shrink_to_fit();
         stage_pf_.clear();
-        stage_of_.clear();
+        stage_pf_.shrink_to_fit();
+        std::unordered_map<int64_t, size_t>().swap(stage_of_);
+        zc_keys_.clear();
+        zc_keys_.shrink_to_fit();
+        async_todo_.clear();
+        async_todo_.shrink_to_fit();
         stage_blob_ = 0;
         stage_seq_ = 0;
         epoch_ = 0;

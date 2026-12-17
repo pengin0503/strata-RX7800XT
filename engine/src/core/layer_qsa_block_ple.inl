@@ -24,7 +24,7 @@ const auto normalize_rotate = [&](float* data, const WeightRef* norm, int rows, 
                                      RMS_EPS, rscale, st.pos_dev, stream);
             return true;
         }
-        if (q_gate) {
+        if (q_gate && rows > 0 && cols > 0) {
             const size_t bytes = (size_t) cols * sizeof(float);
             if (cudaMemcpy2DAsync(data, bytes, q_gate, 2 * bytes, bytes, rows, cudaMemcpyDeviceToDevice,
                                   (cudaStream_t) stream) != cudaSuccess) {
@@ -50,12 +50,14 @@ const WeightRef* w_idxk = v.get("indexer.k_proj.weight");    const WeightRef* w_
 if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
 // ---- 1. activation formats: launch only what this layer's weights actually consume
 if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
-    const bool need_q8_0 = (!w_attnk->native_data && (w_attnk->code_bits == 2 || !w_attnk->wants_q8k())) ||
-                           (!w_attnv->native_data && (w_attnv->code_bits == 2 || !w_attnv->wants_q8k())) ||
-                           (!w_attnq->native_data && (w_attnq->code_bits == 2 || !w_attnq->wants_q8k()));
-    const bool need_q8_k = (!w_attnk->native_data && w_attnk->code_bits != 2 && w_attnk->wants_q8k()) ||
-                           (!w_attnv->native_data && w_attnv->code_bits != 2 && w_attnv->wants_q8k()) ||
-                           (!w_attnq->native_data && w_attnq->code_bits != 2 && w_attnq->wants_q8k());
+    bool need_q8_0 = false;
+    bool need_q8_k = false;
+    for (const WeightRef* w : {w_attnk, w_attnv, w_attnq}) {
+        if (!w->native_data) {
+            if (w->code_bits == 2 || !w->wants_q8k()) need_q8_0 = true;
+            else need_q8_k = true;
+        }
+    }
     if (need_q8_k) quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
     if (need_q8_0) quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
 }
@@ -76,7 +78,8 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
         strata::kernels::copy_i32_from_mapped(st.pos_dev, mapped, token.words, stream);
     } else {
         if (g_publish_kernel) (void) cudaGetLastError();
-        if (cudaMemcpyAsync(st.pos_dev, st.host_pos, token.words * sizeof(int32_t), cudaMemcpyHostToDevice,
+        if (token.words > 0 &&
+            cudaMemcpyAsync(st.pos_dev, st.host_pos, token.words * sizeof(int32_t), cudaMemcpyHostToDevice,
                             (cudaStream_t) stream) != cudaSuccess) {
             err = "qsa_layer: the step-state upload failed";
             return false;
@@ -208,8 +211,6 @@ if (w_attno->native_data) {
 return true;
 }
 // ================================ THE DOORBELL ================================
-namespace {}
-// namespace
 uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db) {
     db = Doorbell{};
     if (g.n_embd <= 0 || k <= 0 ||
@@ -475,46 +476,58 @@ float* R = bb.R;
     const bool run3 = stage_prefix > 0 ? (stage_prefix >= 4) : (half == 0 || half == 2);
     const bool run4 = stage_prefix > 0 ? (stage_prefix >= 5) : (half == 0 || half == 2);        // R0.9: this is the MIXER half, and `half == 2` skips it entirely.  A `half` of 1 or 0 runs it,
     // and 0 is what every caller before this used.
+    auto run_gr_read = [&](int h, bool apply_prev, const float* inj_prev, float* fused_inj_out) -> bool {
+        if (!fused && (w_down[h]->q8_scale || w_up[h]->q8_scale)) {
+            err = "STRATA_HC_REQ8 needs the fused hyper-connection read";
+            return false;
+        }
+        const uint16_t* wd = NativeDense::hc_bf16_view(*w_down[h], stream, 0, 1);
+        const uint16_t* wu = NativeDense::hc_bf16_view(*w_up[h], stream, 1, 1);
+        if (!wd || !wu) { err = v.name(pre[h]) + "view is null"; return false; }
+        if (fused) {
+            strata::kernels::FusedGrArgs fa;
+            fa.R = R; fa.R_out = R; fa.apply = apply_prev; fa.bo_prev = bb.block_out; fa.inj_prev = inj_prev;
+            fa.w_norm = (const float*) w_norm[h]->data; fa.w_down = wd; fa.w_up = wu;
+            fa.s_down = w_down[h]->q8_scale; fa.s_up = w_up[h]->q8_scale;
+            fa.w_inject = (const uint16_t*) w_inject[h]->data;
+            fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = fused_inj_out; fa.mixed = bb.mixed;
+            strata::kernels::fused_gr_read(fa, stream);
+        } else {
+            gr_read(R, (const float*) w_norm[h]->data, wd, wu, (const uint16_t*) w_inject[h]->data, RMS_EPS, gs,
+                    bb.gr, bb.mixed, bb.inject, stream);
+        }
+        return true;
+    };
     if (run0) {
-st_begin(layer, 0, stream);
-    if (fused) {
-        strata::kernels::FusedGrArgs fa;
-        fa.R = R; fa.R_out = R; fa.apply = pending_ffn; fa.bo_prev = bb.block_out; fa.inj_prev = bb.inject2;
-        fa.w_norm = (const float*) w_norm[0]->data; fa.w_down = NativeDense::hc_bf16_view(*w_down[0], stream, 0, 1);
-        fa.w_up = NativeDense::hc_bf16_view(*w_up[0], stream, 1, 1);
-        if (!fa.w_down || !fa.w_up) { err = v.name("hc_attn_") + "view is null"; return false; }
-        fa.s_down = w_down[0]->q8_scale; fa.s_up = w_up[0]->q8_scale; fa.w_inject = (const uint16_t*) w_inject[0]->data;
-        fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject; fa.mixed = bb.mixed;
-        strata::kernels::fused_gr_read(fa, stream);
-    } else {
-    if (w_down[0]->q8_scale || w_up[0]->q8_scale) { err = "STRATA_HC_REQ8 needs the fused hyper-connection read"; return false; }    const uint16_t* wd0 = NativeDense::hc_bf16_view(*w_down[0], stream, 0, 1);    const uint16_t* wu0 = NativeDense::hc_bf16_view(*w_up[0], stream, 1, 1);    if (!wd0 || !wu0) { err = v.name("hc_attn_") + "view is null"; return false; }    gr_read(R, (const float*) w_norm[0]->data, wd0, wu0, (const uint16_t*) w_inject[0]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
+        st_begin(layer, 0, stream);
+        if (!run_gr_read(0, pending_ffn, bb.inject2, bb.inject)) return false;
+        st_end(layer, 0, stream);
+        dump_half(bb, g, layer, bb.inject, 2 * g.n_embd, g.hc, stream);
     }
-    st_end(layer, 0, stream);    dump_half(bb, g, layer, bb.inject, 2 * g.n_embd, g.hc, stream);        }
     if (run1) {
-    st_begin(layer, 1, stream);    if (qsa) {        if (!qsa_layer(tables, g, layer, pos, pos_base, qst, qb, bb.mixed, bb.block_out, stream, err,                            bb.dump))            return false;    } else {        if (!gdn_layer(tables, g, layer, gb, bb.mixed, bb.block_out, stream, err)) return false;    }    st_end(layer, 1, stream);    dump_half(bb, g, layer, bb.block_out, 0, g.n_embd, stream);        }
+        st_begin(layer, 1, stream);
+        if (qsa) {
+            if (!qsa_layer(tables, g, layer, pos, pos_base, qst, qb, bb.mixed, bb.block_out, stream, err, bb.dump))
+                return false;
+        } else {
+            if (!gdn_layer(tables, g, layer, gb, bb.mixed, bb.block_out, stream, err)) return false;
+        }
+        st_end(layer, 1, stream);
+        dump_half(bb, g, layer, bb.block_out, 0, g.n_embd, stream);
+    }
     if (run2) {
-    st_begin(layer, 2, stream);    if (!fused) gr_write(R, bb.block_out, bb.inject, gs, R, stream);    st_end(layer, 2, stream);
-// ---- half 2, UP TO AND INCLUDING THE ROUTER.  `gr_read` leaves the normed activation in `bb.mixed` and
-// the per-stream injection in `bb.inject`, and BOTH must survive until `block_layer_post` runs - which is
-// the contract the two functions have with each other and with the host loop's ordering.
+        st_begin(layer, 2, stream);
+        if (!fused) gr_write(R, bb.block_out, bb.inject, gs, R, stream);
+        st_end(layer, 2, stream);
+        // ---- half 2, UP TO AND INCLUDING THE ROUTER. `gr_read` leaves the normed activation in `bb.mixed` and
+        // the per-stream injection in `bb.inject`, and BOTH must survive until `block_layer_post` runs.
     }
-    // R0.9: the FFN front and the ROUTER.  It reads `bb.mixed`/`bb.inject`, which the mixer left -
-    // the same contract `block_layer_post` has, and the reason the two are only meaningful in order.
+    // R0.9: the FFN front and the ROUTER. Reads `bb.mixed`/`bb.inject` left by the mixer.
     if (run3) {
-st_begin(layer, 3, stream);
-    if (fused) {
-        strata::kernels::FusedGrArgs fa;
-        fa.R = R; fa.R_out = R; fa.apply = true; fa.bo_prev = bb.block_out; fa.inj_prev = bb.inject;
-        fa.w_norm = (const float*) w_norm[1]->data; fa.w_down = NativeDense::hc_bf16_view(*w_down[1], stream, 0, 1);
-        fa.w_up = NativeDense::hc_bf16_view(*w_up[1], stream, 1, 1);
-        if (!fa.w_down || !fa.w_up) { err = v.name("hc_ffn_") + "view is null"; return false; }
-        fa.s_down = w_down[1]->q8_scale; fa.s_up = w_up[1]->q8_scale; fa.w_inject = (const uint16_t*) w_inject[1]->data;
-        fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject2; fa.mixed = bb.mixed;
-        strata::kernels::fused_gr_read(fa, stream);
-    } else {
-    if (w_down[1]->q8_scale || w_up[1]->q8_scale) { err = "STRATA_HC_REQ8 needs the fused hyper-connection read"; return false; }    const uint16_t* wd1 = NativeDense::hc_bf16_view(*w_down[1], stream, 0, 1);    const uint16_t* wu1 = NativeDense::hc_bf16_view(*w_up[1], stream, 1, 1);    if (!wd1 || !wu1) { err = v.name("hc_ffn_") + "view is null"; return false; }    gr_read(R, (const float*) w_norm[1]->data, wd1, wu1, (const uint16_t*) w_inject[1]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
+        st_begin(layer, 3, stream);
+        if (!run_gr_read(1, true, bb.inject, bb.inject2)) return false;
+        st_end(layer, 3, stream);
     }
-    st_end(layer, 3, stream);        }
     if (run4) {
     st_begin(layer, 4, stream);    {        const bool ok = moe_route(tables, g, layer, k, mb, bb.mixed, stream, err, db);        st_end(layer, 4, stream);        if (!ok) return false;    }
     // Plan v0.3 P3: after the ring, so the GPU computes the shared expert while the host runs the pool.
@@ -637,12 +650,14 @@ public:
                        uint64_t budget_mib, float* out_emb) {
         std::lock_guard<std::mutex> lk(mu_);
         ensure_budget_locked_(budget_mib);
-        for (Pending& p : pending_) {
-            if (p.active && p.table == table) {
-                p.active = false;
-                if (active_pending_ > 0u) --active_pending_;
-                pending_count_.store(active_pending_, std::memory_order_release);
-                break;
+        if (active_pending_ > 0u) {
+            for (Pending& p : pending_) {
+                if (p.active && p.table == table) {
+                    p.active = false;
+                    --active_pending_;
+                    pending_count_.store(active_pending_, std::memory_order_release);
+                    break;
+                }
             }
         }
         const float* hit_src = lookup_locked_(key);
@@ -755,7 +770,11 @@ private:
         meta_.clear();
         slab_.clear();
         num_sets_ = 0u;
-        if (budget_mib == 0ull) return;
+        if (budget_mib == 0ull) {
+            meta_.shrink_to_fit();
+            slab_.shrink_to_fit();
+            return;
+        }
         const uint64_t budget_bytes = budget_mib * 1048576ull;
         constexpr uint64_t kSlotTotalBytes = static_cast<uint64_t>(kEntryBytes + sizeof(Slot));
         const uint64_t max_entries = budget_bytes / kSlotTotalBytes;
@@ -842,35 +861,28 @@ bool ple_upload_pinned_async(float* emb_dev, const float* emb_host, void* stream
         if (ring->available) {
             PlePinSlot& s = ring->slots[ring->next];
             ring->next = (ring->next + 1u) % PlePinRing::kSlots;
-            if (s.in_flight && s.ev != nullptr) {
-                if (s.ev_dev == cur_dev) {
-                    const cudaError_t q = cudaEventQuery(s.ev);
-                    if (q == cudaErrorNotReady) {
-                        (void) cudaEventSynchronize(s.ev);
-                    } else if (q != cudaSuccess) {
-                        (void) cudaGetLastError();
-                        (void) cudaEventSynchronize(s.ev);
-                    }
-                } else {
-                    if (cudaSetDevice(s.ev_dev) == cudaSuccess) {
-                        (void) cudaEventSynchronize(s.ev);
-                        (void) cudaEventDestroy(s.ev);
-                    }
-                    s.ev = nullptr;
-                    s.ev_dev = -1;
-                    (void) cudaSetDevice(cur_dev);
+            auto sync_event_if_busy = [](cudaEvent_t ev) {
+                const cudaError_t q = cudaEventQuery(ev);
+                if (q == cudaErrorNotReady) {
+                    (void) cudaEventSynchronize(ev);
+                } else if (q != cudaSuccess) {
                     (void) cudaGetLastError();
+                    (void) cudaEventSynchronize(ev);
                 }
-                s.in_flight = false;
-            }
+            };
             if (s.ev != nullptr && s.ev_dev != cur_dev) {
                 if (cudaSetDevice(s.ev_dev) == cudaSuccess) {
+                    if (s.in_flight) sync_event_if_busy(s.ev);
                     (void) cudaEventDestroy(s.ev);
                 }
                 s.ev = nullptr;
                 s.ev_dev = -1;
+                s.in_flight = false;
                 (void) cudaSetDevice(cur_dev);
                 (void) cudaGetLastError();
+            } else if (s.in_flight && s.ev != nullptr) {
+                sync_event_if_busy(s.ev);
+                s.in_flight = false;
             }
             if (s.ev == nullptr) {
                 if (cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming) == cudaSuccess) {
@@ -891,7 +903,11 @@ bool ple_upload_pinned_async(float* emb_dev, const float* emb_host, void* stream
                     s.in_flight = true;
                 } else {
                     (void) cudaGetLastError();
-                    (void) cudaStreamSynchronize(cs);
+                    const cudaError_t sq = cudaStreamQuery(cs);
+                    if (sq != cudaSuccess) {
+                        if (sq != cudaErrorNotReady) (void) cudaGetLastError();
+                        (void) cudaStreamSynchronize(cs);
+                    }
                 }
                 return true;
             }
@@ -990,11 +1006,9 @@ st_begin(layer, 5, stream);
     st_end(layer, 5, stream);    dump_half(bb, g, layer, bb.block_out, (uint64_t) g.n_embd, g.n_embd, stream);    dump_half(bb, g, layer, bb.inject, (uint64_t) 2 * g.n_embd + g.hc, g.hc, stream);    st_begin(layer, 6, stream);
     const bool steer = strata::kernels::cvec().covers(layer);   // --control-vector-scaled: after this write
     try {
-        if (!(g_fused_gr && strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr))) {
-            gr_write(bb.R, bb.block_out, bb.inject, gs, bb.R, stream);
-            if (steer) strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false, stream);
-        } else if (layer == g.n_layers - 1) {
-            gr_write(bb.R, bb.block_out, bb.inject2, gs, bb.R, stream);   // materialise R for the head
+        const bool fused = g_fused_gr && strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
+        if (!fused || layer == g.n_layers - 1) {
+            gr_write(bb.R, bb.block_out, fused ? bb.inject2 : bb.inject, gs, bb.R, stream);
             if (steer) strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false, stream);
         } else if (steer) {
             // the write the next layer's fused read would have folded, then the vector

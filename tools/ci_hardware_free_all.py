@@ -991,7 +991,12 @@ def run_day0_eval_harness_tests_gate(
 
 
 def run_python_unittests_gate(
-    repo_root: Path, *, quick: bool = False, strict: bool = False, timeout_sec: int = DEFAULT_TEST_TIMEOUT_SEC
+    repo_root: Path,
+    *,
+    quick: bool = False,
+    strict: bool = False,
+    jobs: int | None = None,
+    timeout_sec: int = DEFAULT_TEST_TIMEOUT_SEC,
 ) -> GateResult:
     gate_id, name = "python_unittests", "Python Unittest Suite"
     if quick:
@@ -1002,14 +1007,121 @@ def run_python_unittests_gate(
         return _missing_test_suite_result(
             gate_id, name, f"No Python test_*.py files found under {tests_dir}", strict, {"test_files": 0}
         )
+    default_jobs = min(8, os.cpu_count() or 4)
+    effective_jobs = default_jobs if jobs is None else max(1, jobs)
     cmd = [sys.executable, "-m", "unittest", "discover", "-s", str(tests_dir), "-p", "test_*.py"]
-    rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
-    if err_code is not None:
-        return _exec_fail(gate_id, name, err_code, rc, elapsed_ms, cmd, stderr, {"test_files": len(test_files)})
-    return _finalize_unittest_result(
-        gate_id, name, rc, stdout, stderr, elapsed_ms, cmd, {"test_files": len(test_files)},
-        lambda c: f"Ran {c['tests_ran']} Python unittest(s) across {len(test_files)} file(s): PASS",
-        lambda r, c, s: f"Python unittests failed (rc={r}, failures={c['failures']}, errors={c['errors']}): {s}",
+    if effective_jobs <= 1 or len(test_files) <= 1:
+        rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+        if err_code is not None:
+            return _exec_fail(
+                gate_id, name, err_code, rc, elapsed_ms, cmd, stderr,
+                {"test_files": len(test_files), "parallel_workers": 1},
+            )
+        return _finalize_unittest_result(
+            gate_id, name, rc, stdout, stderr, elapsed_ms, cmd,
+            {"test_files": len(test_files), "parallel_workers": 1},
+            lambda c: f"Ran {c['tests_ran']} Python unittest(s) across {len(test_files)} file(s): PASS",
+            lambda r, c, s: f"Python unittests failed (rc={r}, failures={c['failures']}, errors={c['errors']}): {s}",
+        )
+
+    workers = min(effective_jobs, len(test_files))
+    t0 = time.perf_counter()
+
+    def _run_one(test_file: Path) -> tuple[Path, int | None, str, str, float, str | None]:
+        file_cmd = [sys.executable, "-m", "unittest", "discover", "-s", str(tests_dir), "-p", test_file.name]
+        rc, out, err, ms, ecode = _run_subprocess(file_cmd, cwd=repo_root, timeout_sec=timeout_sec)
+        return test_file, rc, out, err, ms, ecode
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        file_results = list(executor.map(_run_one, test_files))
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    total_counts = {"tests_ran": 0, "failures": 0, "errors": 0, "skipped": 0}
+    failed_items: list[str] = []
+    error_tails: list[str] = []
+    first_nonzero_rc: int | None = None
+    first_err_code: str | None = None
+
+    for test_file, rc, out, err, _ms, ecode in file_results:
+        if ecode is not None:
+            if first_err_code is None:
+                first_err_code = ecode
+            if first_nonzero_rc is None:
+                first_nonzero_rc = rc
+            detail = (err or out or ecode).strip()
+            failed_items.append(f"{test_file.name}: {ecode}")
+            error_tails.append(f"{test_file.name}: {detail}")
+            continue
+        counts = _parse_unittest_counts(err)
+        for key in total_counts:
+            total_counts[key] += counts.get(key, 0)
+        footers = _RE_UNITTEST_FOOTER.findall(err)
+        file_ok = (
+            rc == 0
+            and bool(footers)
+            and footers[-1][1] == "OK"
+            and counts["failures"] == 0
+            and counts["errors"] == 0
+        )
+        if not file_ok:
+            if first_nonzero_rc is None:
+                first_nonzero_rc = rc if rc not in (None, 0) else 1
+            items = _extract_unittest_failures(err, out)
+            tail = _summarize_failure_tail(err, out)
+            failed_items.extend(items if items else [f"{test_file.name}: {tail}"])
+            error_tails.append(f"{test_file.name}: {tail}")
+
+    if first_err_code is not None and total_counts["tests_ran"] == 0 and all(
+        ecode is not None for _, _, _, _, _, ecode in file_results
+    ):
+        return _exec_fail(
+            gate_id, name, first_err_code, first_nonzero_rc, elapsed_ms, cmd,
+            "; ".join(error_tails),
+            {"test_files": len(test_files), "parallel_workers": workers},
+        )
+
+    if first_err_code is None and first_nonzero_rc is None and total_counts["tests_ran"] <= total_counts["skipped"]:
+        detail = "No unittest ran; discovery found no tests, all were skipped, or the summary is missing"
+        return _finalize_gate(
+            gate_id,
+            name,
+            0,
+            elapsed_ms,
+            cmd,
+            "",
+            {"test_files": len(test_files), "parallel_workers": workers, **total_counts, "failed_tests": []},
+            [detail],
+            fail_error_code="NO_TESTS_EXECUTED",
+        )
+
+    ok = (
+        first_err_code is None
+        and first_nonzero_rc is None
+        and total_counts["failures"] == 0
+        and total_counts["errors"] == 0
+    )
+    agg_rc = 0 if ok else (first_nonzero_rc if first_nonzero_rc is not None else 1)
+    summary = "; ".join(failed_items[:3]) if failed_items else "; ".join(error_tails[:3])
+    metrics: dict[str, Any] = {
+        "test_files": len(test_files),
+        "parallel_workers": workers,
+        **total_counts,
+        "failed_tests": failed_items,
+    }
+    return _finalize_gate(
+        gate_id,
+        name,
+        agg_rc,
+        elapsed_ms,
+        cmd,
+        f"Ran {total_counts['tests_ran']} Python unittest(s) across {len(test_files)} file(s) ({workers} workers): PASS",
+        metrics,
+        [] if ok else (failed_items + error_tails[:3]),
+        fail_error_code=first_err_code or ("NONZERO_EXIT" if agg_rc else "FAILED_TEST_SUMMARY"),
+        fail_message=(
+            f"Python unittests failed (rc={agg_rc}, failures={total_counts['failures']}, "
+            f"errors={total_counts['errors']}): {summary}"
+        ),
     )
 
 
@@ -1123,7 +1235,7 @@ def run_all_gates(
         ("untouched_dirs", "Overlay Isolation and Inkling Freeze", lambda: run_untouched_dirs_gate(resolved_root, strict=strict)),
         ("universal_packer_tests", "Universal RX 7800 XT Packer Unittests", lambda: run_universal_packer_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("day0_eval_harness_tests", "Day-0 Universal Eval Harness Unittests", lambda: run_day0_eval_harness_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
-        ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick, strict=strict, timeout_sec=test_timeout_sec)),
+        ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),
         ("node_esm_tests", "Node ESM Test Suite", lambda: run_node_esm_tests_gate(resolved_root, quick=quick, strict=strict, timeout_sec=test_timeout_sec)),
     ]
 

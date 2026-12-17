@@ -28,6 +28,10 @@ HISTORY = 60
 # A GP100 (Pascal) reports PCIe traffic of just under 200 GiB/s now and then, even idle: 2^22 KB in NVML's 20 ms window,
 # which reads like the counter stepping back and wrapping.  No link carries it (PCIe 6.0 x16 is under 120 GiB/s).
 PCIE_KB_S_MAX = 150 << 20
+_INV_MIB = 1.0 / (1024 * 1024)
+_NVML_TEMP_GPU = ctypes.c_uint(0)
+_NVML_PCIE_TX = ctypes.c_uint(0)
+_NVML_PCIE_RX = ctypes.c_uint(1)
 
 
 # ------------------------------------------------------------------------------------------------ NVML
@@ -40,6 +44,8 @@ class _Nvml:
 
     def __init__(self, index=0):
         self.lib = self.dev = None
+        self._fns = {}
+        self._fns_lib = None
         names = ["nvml.dll", os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
                                           "NVIDIA Corporation", "NVSMI", "nvml.dll")] if os.name == "nt" \
             else ["libnvidia-ml.so.1", "libnvidia-ml.so"]
@@ -80,10 +86,26 @@ class _Nvml:
             except (AttributeError, OSError):
                 pass
 
+    def _fn(self, name):
+        lib = self.lib
+        if lib is None:
+            return None
+        if self._fns_lib is not lib:
+            self._fns = {}
+            self._fns_lib = lib
+        func = self._fns.get(name)
+        if func is None and name not in self._fns:
+            func = getattr(lib, name, None)
+            self._fns[name] = func
+        return func
+
     def _uint(self, fn, *args):
+        func = self._fn(fn)
+        if func is None:
+            return None
         v = ctypes.c_uint()
         try:
-            return v.value if getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v)) == 0 else None
+            return v.value if func(self.dev, *args, ctypes.byref(v)) == 0 else None
         except (AttributeError, OSError):
             return None
 
@@ -99,18 +121,22 @@ class _Nvml:
     def read(self):
         out = {}
         u = self.Util()
-        try:
-            if self.lib.nvmlDeviceGetUtilizationRates(self.dev, ctypes.byref(u)) == 0:
-                out["util"] = u.gpu
-        except (AttributeError, OSError):
-            pass
+        fn_util = self._fn("nvmlDeviceGetUtilizationRates")
+        if fn_util is not None:
+            try:
+                if fn_util(self.dev, ctypes.byref(u)) == 0:
+                    out["util"] = u.gpu
+            except (AttributeError, OSError):
+                pass
         m = self.Mem()
-        try:
-            if self.lib.nvmlDeviceGetMemoryInfo(self.dev, ctypes.byref(m)) == 0:
-                out["mem_used"], out["mem_total"] = m.used, m.total
-        except (AttributeError, OSError):
-            pass
-        out["temp"] = self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(0))          # NVML_TEMPERATURE_GPU
+        fn_mem = self._fn("nvmlDeviceGetMemoryInfo")
+        if fn_mem is not None:
+            try:
+                if fn_mem(self.dev, ctypes.byref(m)) == 0:
+                    out["mem_used"], out["mem_total"] = m.used, m.total
+            except (AttributeError, OSError):
+                pass
+        out["temp"] = self._uint("nvmlDeviceGetTemperature", _NVML_TEMP_GPU)          # NVML_TEMPERATURE_GPU
         mw = self._uint("nvmlDeviceGetPowerUsage")
         out["power"] = mw / 1000.0 if mw is not None else None
         lim = self._uint("nvmlDeviceGetEnforcedPowerLimit")
@@ -121,14 +147,15 @@ class _Nvml:
         # the widest the card itself can go: read beside the negotiated width, so a card capped to x8 in a x16
         # slot, or trained down to x4 by the board, is visible as the gap instead of looking like an x8 card by choice
         out["pcie_width_max"] = self._uint("nvmlDeviceGetMaxPcieLinkWidth")
-        out["pcie_rx_mb"] = self._pcie_mb(1)                                             # NVML_PCIE_UTIL_RX_BYTES
-        out["pcie_tx_mb"] = self._pcie_mb(0)
+        out["pcie_rx_mb"] = self._pcie_mb(_NVML_PCIE_RX)                                 # NVML_PCIE_UTIL_RX_BYTES
+        out["pcie_tx_mb"] = self._pcie_mb(_NVML_PCIE_TX)
         return out
 
     def _pcie_mb(self, counter):
-        kb = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(counter))           # KB/s
+        c_counter = counter if isinstance(counter, ctypes.c_uint) else ctypes.c_uint(counter)
+        kb = self._uint("nvmlDeviceGetPcieThroughput", c_counter)                        # KB/s
         if kb is not None and kb > PCIE_KB_S_MAX:                                        # wrapped: the next read is good
-            kb = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(counter))
+            kb = self._uint("nvmlDeviceGetPcieThroughput", c_counter)
         return kb / 1024.0 if kb is not None and kb <= PCIE_KB_S_MAX else None
 
 
@@ -140,6 +167,14 @@ _BDF_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 _VENDOR_KEYS = {"amd": ("advanced micro devices", "amd", "radeon"), "nvidia": ("nvidia",), "intel": ("intel",)}
 _AMD_BACKENDS = frozenset(("amd", "hip", "rocm"))
 _SUM_GPU_KEYS = ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb")
+_AGG_GPU_KEYS = _SUM_GPU_KEYS + ("util", "temp")
+_GPU_KEY_MAP = {
+    k: "gpu_" + k for k in (
+        "util", "mem_used", "mem_total", "temp", "power", "power_limit",
+        "pcie_gen", "pcie_gen_max", "pcie_width", "pcie_width_max",
+        "pcie_rx_mb", "pcie_tx_mb", "pcie_own_gen", "pcie_path",
+    )
+}
 _HIST_KEYS = ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
               "disk_read_mb", "tok_s", "prefill_tok_s_mean")
 _isfinite = math.isfinite
@@ -234,7 +269,8 @@ class _Amd:
     def _gen(text):
         """The PCIe generation of a link-speed file's contents ("16.0 GT/s PCIe" -> 4), or None."""
         try:
-            return _PCIE_SPEED_TO_GEN[float(str(text).split()[0])]
+            token = text.split(None, 1)[0] if isinstance(text, (bytes, bytearray, str)) else str(text).split(None, 1)[0]
+            return _PCIE_SPEED_TO_GEN[float(token)]
         except (ValueError, TypeError, IndexError, KeyError):
             return None
 
@@ -311,20 +347,21 @@ class _Amd:
         gens, widths, read = [], [], 0
         for speed_p, width_p in hop_paths:
             try:
-                with open(speed_p, encoding="utf-8", errors="replace") as f:
-                    g = self._gen(f.read().strip())
+                with open(speed_p, "rb") as f:
+                    g = self._gen(f.read())
             except (OSError, TypeError):
                 g = None
             w = self._int(width_p)
-            read += 1 if (g is not None or w is not None) else 0
+            if g is not None or w is not None:
+                read += 1
             if g:
                 gens.append(g)
             if w:
                 widths.append(w)
         _, _, _, cur_speed_p, cur_width_p, max_width_p, _ = self._sysfs_paths()
         try:
-            with open(cur_speed_p, encoding="utf-8", errors="replace") as f:
-                own_gen = self._gen(f.read().strip())
+            with open(cur_speed_p, "rb") as f:
+                own_gen = self._gen(f.read())
         except (OSError, TypeError):
             own_gen = None
         whole = bool(hops) and read == len(hops)
@@ -927,28 +964,37 @@ class Telemetry:
         prev, self._disk_prev = self._disk_prev, (t, c.read_bytes, c.write_bytes)
         if prev is None or t <= prev[0]:
             return None, None
-        dt = t - prev[0]
-        return max(0, c.read_bytes - prev[1]) / dt / 2**20, max(0, c.write_bytes - prev[2]) / dt / 2**20
+        inv_dt_mib = _INV_MIB / (t - prev[0])
+        return max(0, c.read_bytes - prev[1]) * inv_dt_mib, max(0, c.write_bytes - prev[2]) * inv_dt_mib
+
+    @staticmethod
+    def _reader_vendor_backend(reader):
+        if isinstance(reader, _Amd):
+            return "amd", "hip"
+        if isinstance(reader, _Nvml):
+            return "nvidia", "cuda"
+        if isinstance(reader, _Metal):
+            return "apple", "metal"
+        return None, None
 
     def sample(self):
         s = {}
         if self.gpu.ok():
             reads = [(i, g.read()) for i, g in self.gpus]
-            g = dict(reads[0][1])
             if len(reads) > 1:
-                def vals(k):
-                    out = []
-                    for _, r in reads:
+                g = dict(reads[0][1])
+                buckets = {k: [] for k in _AGG_GPU_KEYS}
+                for _, r in reads:
+                    for k, bucket in buckets.items():
                         val = r.get(k)
                         if isinstance(val, (int, float)) and not isinstance(val, bool) and _isfinite(val):
-                            out.append(val)
-                    return out
+                            bucket.append(val)
                 for k in _SUM_GPU_KEYS:
-                    v = vals(k)
+                    v = buckets[k]
                     g[k] = sum(v) if v else None
-                u = vals("util")
+                u = buckets["util"]
                 g["util"] = sum(u) / len(u) if u else None
-                t = vals("temp")
+                t = buckets["temp"]
                 g["temp"] = max(t) if t else None
                 # A link is not additive.  The top-level gpu_pcie_* fields stay card 0's reading (their meaning since #112); the card whose
                 # link is the slowest is named apart in gpu_pcie_bottleneck below, and each card's own link is in "gpus".
@@ -956,19 +1002,25 @@ class Telemetry:
                 if names is None or len(names) != len(self.gpus):
                     names = [reader.name() for _, reader in self.gpus]
                     self._gpu_names = names
-                s["gpus"] = [{"index": i, "name": gname,
-                              "vendor": ("amd" if isinstance(reader, _Amd) else "nvidia" if isinstance(reader, _Nvml) else "apple" if isinstance(reader, _Metal) else None),
-                              "backend": ("hip" if isinstance(reader, _Amd) else "cuda" if isinstance(reader, _Nvml) else "metal" if isinstance(reader, _Metal) else None),
-                              "util": r.get("util"), "mem_used": r.get("mem_used"),
-                              "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
-                              "power_limit": r.get("power_limit"),
-                              "pcie_gen": r.get("pcie_gen"), "pcie_gen_max": r.get("pcie_gen_max"),
-                              "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
-                              "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
-                              "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path")}
-                             for (i, r), (_, reader), gname in zip(reads, self.gpus, names)]
+                gpu_list = []
+                for (i, r), (_, reader), gname in zip(reads, self.gpus, names):
+                    vendor, backend = self._reader_vendor_backend(reader)
+                    gpu_list.append({
+                        "index": i, "name": gname, "vendor": vendor, "backend": backend,
+                        "util": r.get("util"), "mem_used": r.get("mem_used"),
+                        "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
+                        "power_limit": r.get("power_limit"),
+                        "pcie_gen": r.get("pcie_gen"), "pcie_gen_max": r.get("pcie_gen_max"),
+                        "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
+                        "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
+                        "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path"),
+                    })
+                s["gpus"] = gpu_list
+            else:
+                g = reads[0][1]
+            key_map = _GPU_KEY_MAP
             for k, v in g.items():
-                s["gpu_" + k] = v
+                s[key_map.get(k) or ("gpu_" + k)] = v
             s["gpu_pcie_bottleneck"] = pcie_bottleneck(reads)
         if self.ps:
             try:
@@ -1019,6 +1071,7 @@ class Telemetry:
         not start its hardware sampler" - the thread had started and died between two readings.
         """
         complained = False
+        hist_pairs = None
         while not self._stop.is_set():
             try:
                 s = self.sample()
@@ -1030,9 +1083,11 @@ class Telemetry:
                 continue
             with self.lock:
                 self.now = s
-                for k in _HIST_KEYS:
+                if hist_pairs is None:
+                    hist_pairs = tuple((k, self.hist[k]) for k in _HIST_KEYS)
+                for k, dq in hist_pairs:
                     v = s.get(k)
-                    self.hist[k].append((round(v, 2) if _isfinite(v) else None) if isinstance(v, float) else v)
+                    dq.append((round(v, 2) if _isfinite(v) else None) if isinstance(v, float) else v)
             self._wait_next()
 
     def snapshot(self):

@@ -2,6 +2,7 @@
 // Preserves HIP (RX 7800 XT gfx1101 / ROCm 10.2) + CUDA (sm_86+) compatibility, zero per-half string allocations, pre-reserved scratch.
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
     err.clear();
+    if (segs.empty()) return true;
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
     PrefillCopyGuard copy_guard{m.cs, m.copy};
@@ -187,12 +188,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     int kv_reuse = -1;
     uint64_t copied_pages = 0, reused_pages = 0;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    if (const char* v = std::getenv("STRATA_PF_LM_KV_REUSE"); v &&
-        (v[0] == '0' || v[0] == '1') && !v[1] && !m.pp && LB == 0 && LE == L &&
-        !m.kv_paged && m.stage.present()) {
+    if (const int v = pf_parse_flag01(std::getenv("STRATA_PF_LM_KV_REUSE")); v >= 0 &&
+        !m.pp && LB == 0 && LE == L && !m.kv_paged && m.stage.present()) {
         cudaDeviceProp prop{};
         if (cached_device_properties(m.device, prop) && prop.warpSize == 32 &&
-            strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) kv_reuse = v[0] - '0';
+            strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) kv_reuse = v;
     }
 #endif
     const bool lm_select_old = env_cfg::select_old();
@@ -214,6 +214,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     }
 #endif
     const bool kv_ab_probe = moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1;
+    const GdnRunEnv lm_gdn_env = GdnRunEnv::load();
+    const auto& lm_mmq_plan = mmq_plan();
+    const auto& lm_rope_sc = strata::kernels::rope_scaling();
     const bool lm_qsa_probe = (lm_page_wave >= 0 || lm_query_suffix >= 0 || lb.qsa_rope_mode >= 0) && kv_ab_probe;
     uint64_t lm_rope_chunks = 0, lm_rope_rows = 0;
     QsaRopeUse lm_rope_use;
@@ -334,10 +337,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return false;
     }
 #endif
-    static const std::string kLmHcNames[2][4] = {
-        {"hc_attn_norm.weight", "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight"},
-        {"hc_ffn_norm.weight",  "hc_ffn_down.weight",  "hc_ffn_up.weight",  "hc_ffn_inject.weight"},
-    };
+    // Uses shared kPfHcNames from prefill_helpers.inl (zero per-half/per-layer/per-chunk std::string heap allocations).
     constexpr int step_words = strata::kernels::kStepCount;
     const bool residual_slots_probe = lb.residual_slots_mode >= 0 && kv_ab_probe;
     std::vector<strata::prefill::LmQsaStepSpan> step_spans;
@@ -402,7 +402,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 return false;
             }
             const size_t bytes = step_image.size() * sizeof(int32_t);
-            if (m.up_ring.h2d(lb.qsa_steps, step_image.data(), bytes, cs) != cudaSuccess) {
+            if (bytes > 0 && m.up_ring.h2d(lb.qsa_steps, step_image.data(), bytes, cs) != cudaSuccess) {
                 err = "prefill: shared layer-major QSA steps could not be uploaded";
                 return false;
             }
@@ -432,7 +432,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (move_residual && l > 0 && !issue_up(0)) return false;
             const auto ordinal = lm_mixer_ordinals(g, l);
             const bool is_qsa = l < LE && core::is_qsa_layer(g, l);
-            const bool ffn_fp32 = l < LE && (mmq_plan().layer[(size_t) l] ||
+            const bool ffn_fp32 = l < LE && (lm_mmq_plan.layer[(size_t) l] ||
                                       (lb.xa && lm_fused_layer(l, m.group_cap > 0)));
             if (l < LE && lm_mix_store_mode >= 0 && lm_swift_probe)
                 lm_mix_candidates += uint64_t(Sn) * (ffn_fp32 ? 1 : 2);
@@ -554,10 +554,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 bool normed = false;
                 for (int half = 0; half < 2; ++half) {
-                    const std::string& sn = kLmHcNames[half][0];
-                    const std::string& sd = kLmHcNames[half][1];
-                    const std::string& su = kLmHcNames[half][2];
-                    const std::string& si = kLmHcNames[half][3];
+                    const std::string& sn = kPfHcNames[half][0];
+                    const std::string& sd = kPfHcNames[half][1];
+                    const std::string& su = kPfHcNames[half][2];
+                    const std::string& si = kPfHcNames[half][3];
                     const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                           *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                     if (!wn || !wd || !wu || !wi) return false;
@@ -611,7 +611,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
                     if (half == 0 && !is_qsa) {
                         if (!run_gdn_mixer(m, g, v, ssp->gdn_state, ssp->gdn_ord0, ordinal.gdn, gdn_floats, T, 0,
-                                           false, false, cs, pt, err, l, p0)) return false;
+                                           false, false, cs, pt, err, l, p0, &lm_gdn_env)) return false;
                     } else if (half == 0) {
                         const core::QsaState& st = ssp->qsa_states[ordinal.qsa];
                         const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
@@ -655,7 +655,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (try_lm_angles && lm_qsa_fuse_nr) {
                             try_lm_angles = false;
                             const int64_t origin = segs[0].pos0 + subs[0].c0;
-                            if (enqueue_qsa_rope_chunk(lb.qsa_rope_angles, origin, Sn, strata::kernels::rope_scaling(), cs)) {
+                            if (enqueue_qsa_rope_chunk(lb.qsa_rope_angles, origin, Sn, lm_rope_sc, cs)) {
                                 lm_angles = {lb.qsa_rope_angles, origin, Sn};
                                 ++lm_rope_chunks;
                                 lm_rope_rows += uint64_t(Sn);
@@ -666,11 +666,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
                         if (lm_qsa_fuse_nr) {
                             const auto path = rms_rope_rows(m.Kc, 512, 256, m.Kc, 512, (const float*) wkn->data,
-                                T, 2, 256, EPS, p0, strata::kernels::rope_scaling(), cs, lm_angles);
+                                T, 2, 256, EPS, p0, lm_rope_sc, cs, lm_angles);
                             if (lm_qsa_probe && lb.qsa_rope_mode >= 0) lm_rope_use.note(path, T * 2);
                         } else {
                             rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, cs);
-                            rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
+                            rope(m.Kc, T, 2, 256, 512, p0, lm_rope_sc, cs);
                         }
                         const bool staged = !m.kv_paged && st.kv_mode == 1;
                         if (m.kv_paged && !paged_kv_state(st, s)) {
@@ -775,7 +775,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
                             route(m.logits, router_ids + t0 * K, router_weights + t0 * K, T, m.g->n_expert, cs);
                         if (!native_shared_gate_up(m.gemm, wsg, wsu, m.mixed_h, m.sgate, m.sup, m.sh_h,
-                                                   T, v, cs, err, l, p0)) return false;
+                                                   T, v, cs, err, l, p0, int(kv_ab_probe))) return false;
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, ProjectionName(v, "ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);

@@ -24,20 +24,24 @@ Verifies:
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_no_raw_atoi_getenv,
+    assert_no_static_getenv,
+    read_repo_text,
+    strip_cpp_comments,
+)
+
 VERIFY_RECORD = ROOT / "engine" / "src" / "core" / "verify_record.inl"
 VERIFY_RECORD_QSA = ROOT / "engine" / "src" / "core" / "verify_record_qsa.inl"
 NATIVE_DENSE = ROOT / "engine" / "src" / "core" / "native_dense.cpp"
 NATIVE_HEAD = ROOT / "engine" / "src" / "core" / "native_head.cpp"
 TARGET_FILES = (VERIFY_RECORD, VERIFY_RECORD_QSA, NATIVE_DENSE, NATIVE_HEAD)
-
-
-def _strip_comments(src: str) -> str:
-    no_block = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), src, flags=re.DOTALL)
-    return re.sub(r"//[^\n]*", "", no_block)
 
 
 def _extract_block(code: str, start_marker: str, end_marker: str) -> str:
@@ -52,13 +56,12 @@ def _extract_block(code: str, start_marker: str, end_marker: str) -> str:
 
 class TestRx7800xtVerifyRecordNativeInvariants(unittest.TestCase):
     def setUp(self):
-        self.texts = {p: p.read_text(encoding="utf-8") for p in TARGET_FILES}
-        self.codes = {p: _strip_comments(txt) for p, txt in self.texts.items()}
+        self.texts = {p: read_repo_text(p) for p in TARGET_FILES}
+        self.codes = {p: strip_cpp_comments(txt) for p, txt in self.texts.items()}
 
     def test_zero_raw_atoi_and_safe_strtol_parsing(self):
-        atoi_re = re.compile(r"\b(?:std::)?atoi\s*\(")
         for p, code in self.codes.items():
-            self.assertNotRegex(code, atoi_re, f"{p.name}: must not use raw atoi/std::atoi")
+            assert_no_raw_atoi_getenv(self, code, p.name)
 
         vr = self.codes[VERIFY_RECORD]
         self.assertIn("errno = 0;", vr)
@@ -71,13 +74,14 @@ class TestRx7800xtVerifyRecordNativeInvariants(unittest.TestCase):
 
     def test_zero_static_latched_getenv(self):
         static_env_re = re.compile(
-            r"\bstatic\b[^;{}]*\b(?:std::getenv|getenv|env_opt_bool|env_nonzero|env_default_on|env_is_one)\s*\("
+            r"\bstatic\b[^;{}]*\b(?:env_opt_bool|env_nonzero|env_default_on|env_is_one)\s*\("
         )
         for p, code in self.codes.items():
+            assert_no_static_getenv(self, code, p.name)
             self.assertNotRegex(
                 code,
                 static_env_re,
-                f"{p.name}: must not static-latch getenv or env helpers",
+                f"{p.name}: must not static-latch env helpers",
             )
 
         # Verify all vr_env_* helpers in verify_record.inl are dynamic (no static std::atomic cache).

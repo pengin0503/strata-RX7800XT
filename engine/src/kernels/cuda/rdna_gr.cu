@@ -25,6 +25,8 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -241,7 +243,7 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_input_once(RdnaGr m, floa
                                  hc_fold_once::input_word(r.z, w.z, a.apply, b.z, gate),
                                  hc_fold_once::input_word(r.w, w.w, a.apply, b.w, gate));
     if (a.apply) *reinterpret_cast<float4*>(a.R_out + i) = r;
-    *reinterpret_cast<float4*>(input + k * D + i) = x;
+    *reinterpret_cast<float4*>(input + (size_t) k * D + i) = x;
     const float v = wsum(fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, 0.0f)))));
     if (!(t & 31)) sq[t >> 5] = v;
     STRATA_HIP_LDS_BARRIER();
@@ -507,7 +509,7 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_fold_once(RdnaGr m) {
         m.ss[hc_fold_once::gate_index(T, k, t)] = a.apply ? 2.0f * sigm(a.inj_prev[t] / (float) HC) : 0.0f;
     }
     STRATA_HIP_LDS_BARRIER();
-    const float* p = m.part + k * 2 * HC * PR;
+    const float* p = m.part + (size_t) k * 2 * HC * PR;
     const float x = hc_fold_once::reduce<PR>(p + t, rs) / (float) HC;
     a.lo[t] = x / (1.0f + __expf(-x));
     if (t < HC && a.w_inject)
@@ -541,8 +543,8 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx, const uin
         // 256 one-byte codes/row, then eight FP16 scales per row after
         // the code plane. Each lane reads exactly one pair of scales.
         const auto* codes = reinterpret_cast<const uint2*>(exact_up + size_t(i) * LR);
-        const auto* scales = reinterpret_cast<const uint32_t*>(exact_up + D * LR);
-        const uint32_t lane = __ldg(scales + i * 4 + q);
+        const auto* scales = reinterpret_cast<const uint32_t*>(exact_up + (size_t) D * LR);
+        const uint32_t lane = __ldg(scales + (size_t) i * 4 + q);
 #pragma unroll
         for (int u = 0; u < UP_K; ++u) w8[u] = ntload2(codes + q + 4 * u);
         pairs[0] = __builtin_amdgcn_update_dpp(0, int(lane), 0x00, 0xf, 0xf, true);
@@ -1086,7 +1088,7 @@ __device__ __forceinline__ void up_stream_body(const RdnaGr& m) {
     __shared__ alignas(16) float gw[T][HC];
     constexpr int kUcCurStride = UC_CUR + 1;
     __shared__ alignas(16) float g[T][HC][kUcCurStride];
-    static_assert(sizeof(lo) + sizeof(rs) + sizeof(g) <= kGfx1101MaxLdsBytes,
+    static_assert(sizeof(lo) + sizeof(rs) + sizeof(gw) + sizeof(g) <= kGfx1101MaxLdsBytes,
                   "rdna_gr_up_stream LDS exceeds gfx1101 64 KB/CU");
     const int bx = blockIdx.x;
     const int t = threadIdx.x;
@@ -1188,16 +1190,34 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH_FINE, kUpFineMinBlocks<T>) rdna_gr_up
 
 inline int rdna_gr_parse_int(const char* v, int fallback) {
     if (v == nullptr || v[0] == '\0') return fallback;
+    errno = 0;
     char* end = nullptr;
     const long parsed = std::strtol(v, &end, 10);
-    return (end != v && *end == '\0') ? static_cast<int>(parsed) : fallback;
+    if (end == v || *end != '\0' || errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX) {
+        return fallback;
+    }
+    return static_cast<int>(parsed);
+}
+
+inline bool rdna_gr_parse_bool(const char* v, bool default_val) {
+    if (v == nullptr || v[0] == '\0') return default_val;
+    auto eq_ci = [](const char* a, const char* b) {
+        while (*a != '\0' && *b != '\0') {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (eq_ci(v, "0") || eq_ci(v, "false") || eq_ci(v, "off") || eq_ci(v, "no")) return false;
+    if (eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes")) return true;
+    return rdna_gr_parse_int(v, default_val ? 1 : 0) != 0;
 }
 
 inline bool rdna_gr_env_bool(const char* name, bool default_val) {
-    const int tri = strata::common::detail::env_flag_tristate(name);
-    if (tri >= 0) return tri != 0;
-    const char* v = std::getenv(name);
-    return (v != nullptr && v[0] != '\0') ? (rdna_gr_parse_int(v, default_val ? 1 : 0) != 0) : default_val;
+    if (name == nullptr) return default_val;
+    return rdna_gr_parse_bool(std::getenv(name), default_val);
 }
 
 inline int gr_down_rw_requested() {
@@ -1237,6 +1257,7 @@ hc_up_exact_q8::Reader gr_reader() {
 // permission to use a guessed grid or a null canonical matrix.
 template <int T>
 int compact_gr_blocks(int dev) {
+    if (dev < 0 || dev >= 64) return -1;
     static std::atomic<int> cached[64]{};
     int blocks = cached[dev].load(std::memory_order_relaxed);
     if (blocks) return blocks;
@@ -1259,10 +1280,11 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
                const uint8_t* exact_up = nullptr, bool* fold_once = nullptr, HcInputStage* input = nullptr,
                const uint8_t* exact_down = nullptr) {
     const bool scaled = m.a[0].s_down != nullptr && m.a[0].s_up != nullptr;
+    const bool is_gfx1101 = rdna_gr_is_gfx1101(dev);
     const auto reader = scaled ? hc_up_exact_q8::Reader{} : gr_reader<T>();
     const bool compact = !m.a[0].w_up;
     const bool use_exact = (T == 1 || compact) && exact_up && !scaled &&
-        reader.accepts(rdna_gr_is_gfx1101(dev), N, HC, LR, compact);
+        reader.accepts(is_gfx1101, N, HC, LR, compact);
     if (compact && !use_exact) {
         std::fprintf(stderr, "rdna_gr: compact HC Up has no fallback for this reader\n");
         std::exit(1);
@@ -1270,12 +1292,14 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     if (sb) gpu_stamp(sb, si, st);
     if (scaled) {
         constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks
-        if (rdna_gr_env_bool("STRATA_GR_FUSED", false) && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
+        if (m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64 && rdna_gr_env_bool("STRATA_GR_FUSED", false)) {
             int8_t can_fuse = g_gr_can_fuse[dev].load(std::memory_order_relaxed);
             if (can_fuse == 0) {
                 int cus = 0, per = 0;
-                cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
-                (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, rdna_gr_fused<8>, TH, 0);
+                if (cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+                    hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, rdna_gr_fused<8>, TH, 0) != hipSuccess) {
+                    (void) hipGetLastError();
+                }
 #if defined(_WIN32)
                 constexpr bool kWin = true;
 #else
@@ -1304,38 +1328,39 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         // Session 5 BF16 Down ordering, including the injection tail.
         // T1 keeps its existing two-kernel exact path. T5..8 and any
         // unavailable persistent grid use the same split exact reader.
-        if constexpr (T >= 2) {
-            if (compact && use_exact && !exact_down && rdna_gr_env_bool("STRATA_GR_BF16_FUSED", false) &&
-                rw == 2 && m.bar && !sb && dev >= 0 && dev < 64 && !fold_once) {
-                const int nb = compact_gr_blocks<T>(dev);
-                if (nb > 0) {
-                    rdna_gr_bf16_fused<T, false, false, true><<<unsigned(nb), TH, 0, st>>>(m, nullptr, exact_up);
-                    if (m.a[0].q8_mixed && !m.a[0].q8_cnt)
-                        rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
-                    strata::dispatch::kernel(strata::dispatch::kHc, 54, 1, LR, D, T);
-                    static std::atomic_flag noted = ATOMIC_FLAG_INIT;
-                    if (!noted.test_and_set(std::memory_order_relaxed))
-                        std::fprintf(stderr, "strata HC MTP compact Q8: recorded fused T=%d blocks=%d\n", T, nb);
-                    return;
+        if (m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64 && rw == 2) {
+            const bool bf16_fused_env = rdna_gr_env_bool("STRATA_GR_BF16_FUSED", false);
+            if constexpr (T >= 2) {
+                if (bf16_fused_env && compact && use_exact && !exact_down && !fold_once) {
+                    const int nb = compact_gr_blocks<T>(dev);
+                    if (nb > 0) {
+                        rdna_gr_bf16_fused<T, false, false, true><<<unsigned(nb), TH, 0, st>>>(m, nullptr, exact_up);
+                        if (m.a[0].q8_mixed && !m.a[0].q8_cnt)
+                            rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
+                        strata::dispatch::kernel(strata::dispatch::kHc, 54, 1, LR, D, T);
+                        static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+                        if (!noted.test_and_set(std::memory_order_relaxed))
+                            std::fprintf(stderr, "strata HC MTP compact Q8: recorded fused T=%d blocks=%d\n", T, nb);
+                        return;
+                    }
                 }
             }
-        }
-        const bool use_eq8_fused = exact_down != nullptr && exact_up != nullptr && !m.a[0].up_fp16 &&
-                                   rdna_gr_env_bool("STRATA_HC_EXACT_Q8_FUSED", false);
-        if (rdna_gr_env_bool("STRATA_GR_BF16_FUSED", false) && (!use_exact || use_eq8_fused) &&
-            !stream_opt && !fine_up && rw == 2 && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64 &&
-            !(input && fold_once)) {
+            const bool use_eq8_fused = bf16_fused_env && exact_down != nullptr && exact_up != nullptr &&
+                                       !m.a[0].up_fp16 && rdna_gr_env_bool("STRATA_HC_EXACT_Q8_FUSED", false);
+            if (bf16_fused_env && (!use_exact || use_eq8_fused) && !stream_opt && !fine_up && !(input && fold_once)) {
             if (use_eq8_fused) {
                 int nb = g_gr_eq8_fuse_blocks[dev].load(std::memory_order_relaxed);
                 if (nb == 0) {
                     int cus = 0, p1 = 0, p2 = 0, p3 = 0, p4 = 0;
                     hipFuncAttributes attr3{};
-                    (void) cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
-                    (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&p1, rdna_gr_bf16_fused<1, false, true, true>, TH, 0);
-                    (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&p2, rdna_gr_bf16_fused<2, false, true, true>, TH, 0);
-                    (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&p3, rdna_gr_bf16_fused<3, false, true, true>, TH, 0);
-                    (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&p4, rdna_gr_bf16_fused<4, false, true, true>, TH, 0);
-                    (void) hipFuncGetAttributes(&attr3, reinterpret_cast<const void*>(rdna_gr_bf16_fused<3, false, true, true>));
+                    if (cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+                        hipOccupancyMaxActiveBlocksPerMultiprocessor(&p1, rdna_gr_bf16_fused<1, false, true, true>, TH, 0) != hipSuccess ||
+                        hipOccupancyMaxActiveBlocksPerMultiprocessor(&p2, rdna_gr_bf16_fused<2, false, true, true>, TH, 0) != hipSuccess ||
+                        hipOccupancyMaxActiveBlocksPerMultiprocessor(&p3, rdna_gr_bf16_fused<3, false, true, true>, TH, 0) != hipSuccess ||
+                        hipOccupancyMaxActiveBlocksPerMultiprocessor(&p4, rdna_gr_bf16_fused<4, false, true, true>, TH, 0) != hipSuccess ||
+                        hipFuncGetAttributes(&attr3, reinterpret_cast<const void*>(rdna_gr_bf16_fused<3, false, true, true>)) != hipSuccess) {
+                        (void) hipGetLastError();
+                    }
                     const int per = std::min({p1 > 0 ? p1 : 1, p2 > 0 ? p2 : 1, p3 > 0 ? p3 : 1, p4 > 0 ? p4 : 1});
                     const int lds_per = (int)(kGfx1101MaxLdsBytes / (((sizeof(float) * (size_t)(4 * H + WV * 4) + 511u) / 512u) * 512u));
                     const int eff_cus = (cus > 0 ? cus : 30);
@@ -1369,11 +1394,13 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
             int nb = g_gr_bf16_fuse_blocks[dev].load(std::memory_order_relaxed);
             if (nb == 0) {
                 int cus = 0, per_bf16 = 0, per_f16 = 0;
-                (void) cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
                 // Query worst-case T=4 occupancy across both BF16 and FP16 Up variants so all T=1..4
                 // instantiations safely co-reside with generous headroom for display compositor preemption.
-                (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_bf16, rdna_gr_bf16_fused<4, false>, TH, 0);
-                (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_f16, rdna_gr_bf16_fused<4, true>, TH, 0);
+                if (cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+                    hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_bf16, rdna_gr_bf16_fused<4, false>, TH, 0) != hipSuccess ||
+                    hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_f16, rdna_gr_bf16_fused<4, true>, TH, 0) != hipSuccess) {
+                    (void) hipGetLastError();
+                }
                 const int per = (per_bf16 > 0 && per_f16 > 0) ? std::min(per_bf16, per_f16)
                                                                : std::max(per_bf16, per_f16);
                 const int lds_per = (int)(kGfx1101MaxLdsBytes / (((sizeof(float) * (size_t)(4 * H + WV * 4) + 511u) / 512u) * 512u));
@@ -1402,11 +1429,12 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
                     rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
                 return;
             }
+            }
         }
     }
     if constexpr (T <= 3 && N == 2048 && LR == 256 && HC == 4) {
         if (input && fold_once && !use_exact &&
-            hc_fold_once::permitted(reader, rdna_gr_is_gfx1101(dev), m.a[0].up_fp16, scaled, N, HC, LR) &&
+            hc_fold_once::permitted(reader, is_gfx1101, m.a[0].up_fp16, scaled, N, HC, LR) &&
             hc_fold_once::input_valid(*input, T, rw, m.a, m.part)) {
             // Check every producer before enqueuing a consumer. The caller
             // checks the error slot, so do not clear it or retry after R'.
@@ -1416,7 +1444,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
             // R' * w_norm; do not evaluate the injection gate a second time.
             auto prepared = m;
             for (int k = 0; k < T; ++k) {
-                prepared.a[k].R = input->data + k * D;
+                prepared.a[k].R = input->data + (size_t) k * D;
                 prepared.a[k].apply = false;
             }
             bool down_pair = false;
@@ -1473,7 +1501,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     bool paired = false;
     if constexpr (T == 1 && N == 2048 && LR == 256 && HC == 4) {
         const bool requested = reader.down_pair;
-        if (hc_down_pair::can_pair(requested, requested && rdna_gr_is_gfx1101(dev), T, N, HC, LR, rw)) {
+        if (hc_down_pair::can_pair(requested, requested && is_gfx1101, T, N, HC, LR, rw)) {
             const auto grid = dim3(hc_down_pair::group_count(rows, 2, hc_down_pair::wave_count(true)), 2 * HC);
             if (stream_opt)
                 rdna_gr_down_stream<T, 2, true><<<grid, hc_down_pair::kPairThreads, 0, st>>>(m);
@@ -1500,7 +1528,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     if (sb) gpu_stamp(sb, si + 1, st);
     bool folded = false;
     if constexpr (T <= 3 && N == 2048 && LR == 256 && HC == 4) {
-        if (fold_once && hc_fold_once::permitted(reader, rdna_gr_is_gfx1101(dev), m.a[0].up_fp16,
+        if (fold_once && hc_fold_once::permitted(reader, is_gfx1101, m.a[0].up_fp16,
                                                 m.a[0].s_down || m.a[0].s_up, N, HC, LR)) {
             // Preserve a failed enqueue for the caller's check_fgr_launch;
             // a later successful dispatch must not hide the failed producer.
@@ -1518,7 +1546,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     bool paired_up = false;
     if constexpr (T <= 3 && N == 2048 && LR == 256 && HC == 4) {
         const bool requested = reader.up_pair;
-        paired_up = hc_up_pair::eligible(requested, requested && rdna_gr_is_gfx1101(dev), T, N, HC, LR, stream_opt, fine_up);
+        paired_up = hc_up_pair::eligible(requested, requested && is_gfx1101, T, N, HC, LR, stream_opt, fine_up);
     }
     const auto up = [&](auto fmt) {
         constexpr bool F16 = decltype(fmt)::value;
@@ -1561,7 +1589,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
 
 bool rdna_gr_enabled() {
     if (const char* v = std::getenv("STRATA_GR_RDNA"); v != nullptr && v[0] != '\0') {
-        return rdna_gr_env_bool("STRATA_GR_RDNA", false);
+        return rdna_gr_parse_bool(v, false);
     }
     return rdna_gr_env_bool("STRATA_HIP_FAST_DEC", false);
 }
@@ -1583,8 +1611,11 @@ bool rdna_gr_up_exact_q8_supported(bool compact) {
 void rdna_gr_init() {
     if (!rdna_gr_env_bool("STRATA_GR_FUSED", false) && !rdna_gr_env_bool("STRATA_GR_BF16_FUSED", false)) return;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 ||
-        g_gr_bar[dev].load(std::memory_order_acquire) != nullptr) return;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (g_gr_bar[dev].load(std::memory_order_acquire) != nullptr) return;
     unsigned* bar = nullptr;
     if (cudaMalloc((void**) &bar, 64) == cudaSuccess) {
         if (cudaMemset(bar, 0, 64) == cudaSuccess) {
@@ -1593,14 +1624,18 @@ void rdna_gr_init() {
                 cudaFree(bar);
             }
         } else {
+            (void) cudaGetLastError();
             cudaFree(bar);
         }
+    } else {
+        (void) cudaGetLastError();
     }
 }
 
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
                         unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once, HcInputStage* input,
                         const uint8_t* exact_down) {
+    if (a == nullptr || scratch == nullptr || n_tok <= 0 || n_tok > kFusedGrMaxT) return;
     RdnaGr m;
     for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
     m.part = scratch;
@@ -1612,6 +1647,8 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
     if (cudaGetDevice(&current_dev) == cudaSuccess && current_dev >= 0 && current_dev < 64) {
         dev = current_dev;
         m.bar = g_gr_bar[dev].load(std::memory_order_acquire);
+    } else {
+        (void) cudaGetLastError();
     }
     m.vec4_sum = a[0].q8_mixed && rdna_gr_is_gfx1101(dev) && mmvq_env_flag("STRATA_Q81_VEC4", true);
     cudaStream_t st = (cudaStream_t) stream;

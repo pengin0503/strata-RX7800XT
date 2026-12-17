@@ -34,7 +34,14 @@ import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_env_hygiene,
+    extract_function_body,
+    read_repo_text,
+)
+
 PINNED_CU = ROOT / "engine" / "src" / "core" / "pinned.cu"
 PINNED_IMPL = ROOT / "engine" / "src" / "core" / "pinned_impl.inl"
 UNIVERSAL_H2D = ROOT / "engine" / "src" / "core" / "universal_h2d.inl"
@@ -43,22 +50,7 @@ AUDIT_ROOFLINE = ROOT / "tools" / "audit_rdna3_roofline.py"
 
 
 def _extract_fn(text: str, signature_prefix: str) -> str:
-    idx = text.find(signature_prefix)
-    if idx < 0:
-        raise AssertionError(f"Function not found: {signature_prefix}")
-    brace = text.find("{", idx)
-    if brace < 0:
-        raise AssertionError(f"Opening brace not found for: {signature_prefix}")
-    depth = 0
-    for i in range(brace, len(text)):
-        ch = text[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[idx : i + 1]
-    raise AssertionError(f"Unbalanced braces for: {signature_prefix}")
+    return extract_function_body(text, signature_prefix, literal=True, include_signature=True)
 
 
 def _by_need_reference(
@@ -187,27 +179,20 @@ def _coalesce_direct_pinned(
 class TestPinnedH2DInvariants(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.pinned_cu = PINNED_CU.read_text(encoding="utf-8")
-        cls.pinned_impl = PINNED_IMPL.read_text(encoding="utf-8")
-        cls.universal_h2d = UNIVERSAL_H2D.read_text(encoding="utf-8")
+        cls.pinned_cu = read_repo_text(PINNED_CU)
+        cls.pinned_impl = read_repo_text(PINNED_IMPL)
+        cls.universal_h2d = read_repo_text(UNIVERSAL_H2D)
 
     # --- 1. Env hygiene ---
     def test_zero_static_const_getenv_and_raw_atoi(self) -> None:
-        static_const_env = re.compile(r"\bstatic\s+const\b[^\n;]*\bgetenv\s*\(")
-        raw_atoi_env = re.compile(r"\b(?:std::)?atoi\s*\(\s*(?:std::)?getenv\s*\(")
-        for path, text in [
-            (PINNED_CU, self.pinned_cu),
-            (PINNED_IMPL, self.pinned_impl),
-            (UNIVERSAL_H2D, self.universal_h2d),
-        ]:
-            self.assertIsNone(
-                static_const_env.search(text),
-                f"Forbidden static const getenv in {path.name}",
-            )
-            self.assertIsNone(
-                raw_atoi_env.search(text),
-                f"Forbidden raw atoi(getenv) in {path.name}",
-            )
+        assert_env_hygiene(
+            self,
+            {
+                PINNED_CU: self.pinned_cu,
+                PINNED_IMPL: self.pinned_impl,
+                UNIVERSAL_H2D: self.universal_h2d,
+            },
+        )
 
     def test_dynamic_env_readers_have_no_static_cache(self) -> None:
         fn = _extract_fn(self.pinned_cu, "inline bool pinned_universal_async_prefetch_enabled()")

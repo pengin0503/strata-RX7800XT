@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #if defined(STRATA_SK_TIER_NS)
 #define STRATA_SK_NS_OPEN namespace strata::quant::sk::STRATA_SK_TIER_NS {
@@ -67,6 +68,17 @@ inline void zero_q8_1_block(BlockQ8_1_G64& blk) noexcept {
     std::memset(blk.qs, 0, SUB_G);
     blk.d = 0.0f;
     blk.s = 0.0f;
+}
+
+inline bool mul_overflow_size(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0 && b > (std::numeric_limits<size_t>::max() / a)) [[unlikely]] return true;
+    out = a * b;
+    return false;
+}
+
+inline float safe_inv_scale(float d) noexcept {
+    const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    return std::isfinite(inv) ? inv : 0.0f;
 }
 
 inline float fp16_to_fp32(uint16_t h) noexcept {
@@ -554,10 +566,10 @@ inline bool dot_sk_sb_tile(
 
     float half = 0.0f;
 #if defined(STRATA_SK_AVX512_VNNI)
-    if (!sk512_unsigned_half(code, half)) return false;
+    if (!sk512_unsigned_half(code, half)) [[unlikely]] return false;
 #else
     alignas(64) uint8_t q[256];
-    if (!unpack_unsigned_sk_sb(code, hdr.pl, q, half)) return false;
+    if (!unpack_unsigned_sk_sb(code, hdr.pl, q, half)) [[unlikely]] return false;
 #endif
     for (int g = 0; g < NUM_SUB; ++g, ++sub_global) {
 #if defined(STRATA_SK_AVX512_VNNI)
@@ -605,14 +617,17 @@ const char* active_sk_isa() noexcept {
 }
 
 void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
-    if (x == nullptr || out == nullptr || n < static_cast<size_t>(SUB_G)) return;
+    if (x == nullptr || out == nullptr || n < static_cast<size_t>(SUB_G) ||
+        n > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return;
     const size_t nb = n / SUB_G;
+    if (nb > (std::numeric_limits<size_t>::max() / sizeof(BlockQ8_1_G64))) [[unlikely]] return;
 #if defined(STRATA_SK_AVX512_VNNI)
     const __m512 amask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
     const __m512i exp_mask = _mm512_set1_epi32(0x7F800000);
     const __m512i vmin = _mm512_set1_epi32(-127), vmax = _mm512_set1_epi32(127);
+    const size_t pf_end = (nb > 2) ? (nb - 2) : 0;
     for (size_t b = 0; b < nb; ++b) {
-        if (b + 2 < nb) {
+        if (b < pf_end) {
             const char* px = reinterpret_cast<const char*>(x + (b + 2) * SUB_G);
             _mm_prefetch(px,       _MM_HINT_T0);
             _mm_prefetch(px + 64,  _MM_HINT_T0);
@@ -629,14 +644,14 @@ void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
             _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(ax1), exp_mask), exp_mask) |
             _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(ax2), exp_mask), exp_mask) |
             _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(ax3), exp_mask), exp_mask);
-        if (nf != 0) {
+        if (nf != 0) [[unlikely]] {
             zero_q8_1_block(out[b]);
             continue;
         }
         const float raw_max = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(ax0, ax1), _mm512_max_ps(ax2, ax3)));
         const float d = std::isfinite(raw_max) ? (std::max(0.0f, raw_max) / 127.0f) : 0.0f;
-        const float inv_s = (d > 0.0f && std::isfinite(1.0f / d)) ? (1.0f / d) : 0.0f;
-        if (inv_s == 0.0f) {
+        const float inv_s = safe_inv_scale(d);
+        if (inv_s == 0.0f) [[unlikely]] {
             zero_q8_1_block(out[b]);
             continue;
         }
@@ -671,7 +686,7 @@ void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
             vmax0 = _mm256_max_ps(vmax0, ax0);
             vmax1 = _mm256_max_ps(vmax1, ax1);
         }
-        if (!_mm256_testz_si256(nf_any, nf_any)) {
+        if (!_mm256_testz_si256(nf_any, nf_any)) [[unlikely]] {
             zero_q8_1_block(out[b]);
             continue;
         }
@@ -681,8 +696,8 @@ void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
         m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
         const float raw_max = _mm_cvtss_f32(m4);
         const float d = std::isfinite(raw_max) ? (std::max(0.0f, raw_max) / 127.0f) : 0.0f;
-        const float inv_s = (d > 0.0f && std::isfinite(1.0f / d)) ? (1.0f / d) : 0.0f;
-        if (inv_s == 0.0f) {
+        const float inv_s = safe_inv_scale(d);
+        if (inv_s == 0.0f) [[unlikely]] {
             zero_q8_1_block(out[b]);
             continue;
         }
@@ -715,8 +730,8 @@ void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
             amax = std::max(amax, a);
         }
         const float d = non_finite ? 0.0f : (amax / 127.0f);
-        const float inv = (d > 0.0f && std::isfinite(1.0f / d)) ? (1.0f / d) : 0.0f;
-        if (inv == 0.0f) {
+        const float inv = safe_inv_scale(d);
+        if (inv == 0.0f) [[unlikely]] {
             zero_q8_1_block(out[b]);
             continue;
         }
@@ -733,7 +748,8 @@ void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
 }
 
 void fwht64_f32(const float* in, float* out, size_t n) noexcept {
-    if (in == nullptr || out == nullptr || n < 64) return;
+    if (in == nullptr || out == nullptr || n < 64 ||
+        n > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return;
     const size_t nb = n / 64;
     constexpr float kInv8 = 0.125f;
 #if defined(STRATA_SK_AVX512_VNNI)
@@ -748,8 +764,9 @@ void fwht64_f32(const float* in, float* out, size_t n) noexcept {
         return _mm512_mask_sub_ps(_mm512_add_ps(v, sw), 0xFF00u, sw, v);
     };
     const __m512 vinv8 = _mm512_set1_ps(kInv8);
+    const size_t pf_end = (nb > 2) ? (nb - 2) : 0;
     for (size_t b = 0; b < nb; ++b) {
-        if (b + 2 < nb) {
+        if (b < pf_end) {
             prefetch_sb(in + (b + 2) * 64, 64 * sizeof(float));
         }
         const float* s = in + b * 64;
@@ -784,13 +801,17 @@ void fwht64_f32(const float* in, float* out, size_t n) noexcept {
 
 void dequant_sk_row(const uint8_t* raw, SkCode code, float* out, size_t n) noexcept {
     const size_t sb_b = superblock_bytes(code);
-    if (raw == nullptr || out == nullptr || sb_b == 0 || n < static_cast<size_t>(QK_S)) return;
+    if (raw == nullptr || out == nullptr || sb_b == 0 || n < static_cast<size_t>(QK_S) ||
+        n > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return;
     const size_t n_sb = n / QK_S;
+    size_t raw_bytes = 0;
+    if (mul_overflow_size(n_sb, sb_b, raw_bytes)) [[unlikely]] return;
+    const size_t pf_end = (n_sb > 2) ? (n_sb - 2) : 0;
     const bool is_signed = is_signed_sk(code);
 
     if (is_signed) {
         for (size_t s = 0; s < n_sb; ++s) {
-            if (s + 2 < n_sb) prefetch_sb(raw + (s + 2) * sb_b, sb_b);
+            if (s < pf_end) prefetch_sb(raw + (s + 2) * sb_b, sb_b);
             const SkHeader hdr = load_sk_header(raw + s * sb_b);
             float* dst = out + s * QK_S;
             alignas(64) int8_t qbuf[256];
@@ -817,7 +838,7 @@ void dequant_sk_row(const uint8_t* raw, SkCode code, float* out, size_t n) noexc
         if (!sk512_unsigned_half(code, half)) return;
         const __m512 vh = _mm512_set1_ps(half);
         for (size_t s = 0; s < n_sb; ++s) {
-            if (s + 2 < n_sb) prefetch_sb(raw + (s + 2) * sb_b, sb_b);
+            if (s < pf_end) prefetch_sb(raw + (s + 2) * sb_b, sb_b);
             const SkHeader hdr = load_sk_header(raw + s * sb_b);
             float* dst = out + s * QK_S;
             for (int g = 0; g < NUM_SUB; ++g) {
@@ -834,7 +855,7 @@ void dequant_sk_row(const uint8_t* raw, SkCode code, float* out, size_t n) noexc
         }
 #else
         for (size_t s = 0; s < n_sb; ++s) {
-            if (s + 2 < n_sb) prefetch_sb(raw + (s + 2) * sb_b, sb_b);
+            if (s < pf_end) prefetch_sb(raw + (s + 2) * sb_b, sb_b);
             const SkHeader hdr = load_sk_header(raw + s * sb_b);
             float* dst = out + s * QK_S;
             alignas(64) uint8_t q[256];
@@ -851,13 +872,16 @@ void dequant_sk_row(const uint8_t* raw, SkCode code, float* out, size_t n) noexc
 
 float dot_sk_q8_1_row(const uint8_t* raw, SkCode code, const BlockQ8_1_G64* x, size_t n) noexcept {
     const size_t sb_b = superblock_bytes(code);
-    if (raw == nullptr || x == nullptr || sb_b == 0 || n < static_cast<size_t>(QK_S)) return 0.0f;
+    if (raw == nullptr || x == nullptr || sb_b == 0 || n < static_cast<size_t>(QK_S)) [[unlikely]] return 0.0f;
     const size_t n_sb = n / QK_S;
+    size_t raw_bytes = 0;
+    if (mul_overflow_size(n_sb, sb_b, raw_bytes)) [[unlikely]] return 0.0f;
+    const size_t pf_end = (n_sb > 2) ? (n_sb - 2) : 0;
     float total = 0.0f;
     size_t sub_global = 0;
 
     for (size_t s = 0; s < n_sb; ++s) {
-        if (s + 2 < n_sb) {
+        if (s < pf_end) {
             prefetch_sb(raw + (s + 2) * sb_b, sb_b);
             prefetch_sb(x + (s + 2) * NUM_SUB, static_cast<size_t>(NUM_SUB) * sizeof(BlockQ8_1_G64));
         }
@@ -876,12 +900,19 @@ void gemm_sk_q8_1(
     size_t m) noexcept {
     const size_t sb_b = superblock_bytes(code);
     if (weights == nullptr || xs == nullptr || out == nullptr || sb_b == 0 ||
-        nrows == 0 || m == 0 || ncols < static_cast<size_t>(QK_S)) {
+        nrows == 0 || m == 0 || ncols < static_cast<size_t>(QK_S)) [[unlikely]] {
         return;
     }
     const size_t n_sb = ncols / QK_S;
-    const size_t row_bytes = n_sb * sb_b;
     const size_t x_stride = ncols / SUB_G;
+    size_t row_bytes = 0, total_w_bytes = 0, total_x_blocks = 0, total_out_elems = 0;
+    if (mul_overflow_size(n_sb, sb_b, row_bytes) ||
+        mul_overflow_size(nrows, row_bytes, total_w_bytes) ||
+        mul_overflow_size(m, x_stride, total_x_blocks) ||
+        mul_overflow_size(m, nrows, total_out_elems)) [[unlikely]] {
+        return;
+    }
+    const size_t pf_end = (n_sb > 2) ? (n_sb - 2) : 0;
 
     // Decode each weight row once and dot against all m tokens (2x-16x weight reuse; tiled for m > 16)
     for (size_t t0 = 0; t0 < m; t0 += 16) {
@@ -895,8 +926,8 @@ void gemm_sk_q8_1(
             float acc[16]{};
             size_t sub_global = 0;
             for (size_t s = 0; s < n_sb; ++s) {
-                if (s + 2 < n_sb) prefetch_sb(row + (s + 2) * sb_b, sb_b);
-                if (!dot_sk_sb_tile<false, false>(row + s * sb_b, code, xs, x_stride, t0, m_tile, sub_global, acc, nullptr)) return;
+                if (s < pf_end) prefetch_sb(row + (s + 2) * sb_b, sb_b);
+                if (!dot_sk_sb_tile<false, false>(row + s * sb_b, code, xs, x_stride, t0, m_tile, sub_global, acc, nullptr)) [[unlikely]] return;
             }
             for (size_t t = 0; t < m_tile; ++t) out[(t0 + t) * nrows + r] = acc[t];
         }
@@ -996,14 +1027,16 @@ void dequant_sf4_row(
     float outer_scale,
     float* out,
     size_t ncols) noexcept {
-    if (packed_e2m1 == nullptr || scales_e4m3 == nullptr || out == nullptr || ncols < 16) return;
+    if (packed_e2m1 == nullptr || scales_e4m3 == nullptr || out == nullptr || ncols < 16 ||
+        ncols > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return;
     const size_t n_blk = ncols / 16;
 #if defined(STRATA_SK_AVX512_VNNI)
     const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kE2M1Lut2xI8));
     const __m128i mask0f = _mm_set1_epi8(0x0F);
     const float half_outer = 0.5f * outer_scale;
+    const size_t pf_end = (n_blk > 8) ? (n_blk - 8) : 0;
     for (size_t b = 0; b < n_blk; ++b) {
-        if (b + 8 < n_blk) {
+        if (b < pf_end) {
             _mm_prefetch(reinterpret_cast<const char*>(packed_e2m1 + (b + 8) * 8), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(scales_e4m3 + (b + 8)), _MM_HINT_T0);
         }
@@ -1059,7 +1092,8 @@ float dot_sf4_f32_row(
     float outer_scale,
     const float* x,
     size_t ncols) noexcept {
-    if (packed_e2m1 == nullptr || scales_e4m3 == nullptr || x == nullptr || ncols < 16) return 0.0f;
+    if (packed_e2m1 == nullptr || scales_e4m3 == nullptr || x == nullptr || ncols < 16 ||
+        ncols > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return 0.0f;
     const size_t n_blk = ncols / 16;
 #if defined(STRATA_SK_AVX512_VNNI)
     const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kE2M1Lut2xI8));
@@ -1067,9 +1101,10 @@ float dot_sf4_f32_row(
     const float half_outer = 0.5f * outer_scale;
     __m512 vacc0 = _mm512_setzero_ps();
     __m512 vacc1 = _mm512_setzero_ps();
+    const size_t pf_end = (n_blk > 8) ? (n_blk - 8) : 0;
     size_t b = 0;
     for (; b + 1 < n_blk; b += 2) {
-        if (b + 8 < n_blk) {
+        if (b < pf_end) {
             _mm_prefetch(reinterpret_cast<const char*>(packed_e2m1 + (b + 8) * 8), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(scales_e4m3 + (b + 8)), _MM_HINT_T0);
             const char* px = reinterpret_cast<const char*>(x + (b + 8) * 16);
@@ -1085,7 +1120,7 @@ float dot_sf4_f32_row(
         vacc0 = _mm512_fmadd_ps(wf0, _mm512_loadu_ps(x + (b + 0) * 16), vacc0);
         vacc1 = _mm512_fmadd_ps(wf1, _mm512_loadu_ps(x + (b + 1) * 16), vacc1);
     }
-    if (b < n_blk) {
+    if (b < n_blk) [[unlikely]] {
         const __m512 sc = _mm512_set1_ps(kE4M3Lut.v[scales_e4m3[b]] * half_outer);
         const __m128i w2x = sf4_unpack_16_i8_x86(packed_e2m1 + b * 8, lut, mask0f);
         const __m512 wf = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(w2x)), sc);
@@ -1148,11 +1183,15 @@ void dequant_mx8_row(
     const uint8_t* scales_ue8m0,
     float* out,
     size_t ncols) noexcept {
-    if (weights_e4m3 == nullptr || scales_ue8m0 == nullptr || out == nullptr || ncols < 32) return;
+    if (weights_e4m3 == nullptr || scales_ue8m0 == nullptr || out == nullptr || ncols < 32 ||
+        ncols > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return;
     const size_t n_blk = ncols / 32;
+#if defined(STRATA_SK_AVX512_VNNI)
+    const size_t pf_end = (n_blk > 2) ? (n_blk - 2) : 0;
+#endif
     for (size_t b = 0; b < n_blk; ++b) {
 #if defined(STRATA_SK_AVX512_VNNI)
-        if (b + 2 < n_blk) {
+        if (b < pf_end) {
             _mm_prefetch(reinterpret_cast<const char*>(weights_e4m3 + (b + 2) * 32), _MM_HINT_T0);
         }
 #endif
@@ -1172,12 +1211,14 @@ void dequant_mx8_row(
 }
 
 float dot_f32(const float* a, const float* b, size_t n) noexcept {
-    if (a == nullptr || b == nullptr || n == 0) return 0.0f;
+    if (a == nullptr || b == nullptr || n == 0 ||
+        n > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return 0.0f;
     size_t i = 0;
 #if defined(STRATA_SK_AVX512_VNNI)
     __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps(), s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
+    const size_t pf_end = (n >= 192) ? (n - 192) : 0;
     for (; i + 64 <= n; i += 64) {
-        if (i + 192 <= n) {
+        if (i <= pf_end && pf_end != 0) {
             const char* pa = reinterpret_cast<const char*>(a + i + 128);
             const char* pb = reinterpret_cast<const char*>(b + i + 128);
             _mm_prefetch(pa,       _MM_HINT_T0);
@@ -1236,14 +1277,16 @@ float dot_mx8_f32_row(
     const uint8_t* scales_ue8m0,
     const float* x,
     size_t ncols) noexcept {
-    if (weights_e4m3 == nullptr || scales_ue8m0 == nullptr || x == nullptr || ncols < 32) return 0.0f;
+    if (weights_e4m3 == nullptr || scales_ue8m0 == nullptr || x == nullptr || ncols < 32 ||
+        ncols > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return 0.0f;
     const size_t n_blk = ncols / 32;
 #if defined(STRATA_SK_AVX512_VNNI)
     // Pure-AVX-512 branchless FP8 E4M3FN decode + 2x native 512-bit FMA (0-ULP bit-exact to kE4M3Lut, zero stack traffic).
     __m512 vacc0 = _mm512_setzero_ps();
     __m512 vacc1 = _mm512_setzero_ps();
+    const size_t pf_end = (n_blk > 2) ? (n_blk - 2) : 0;
     for (size_t b = 0; b < n_blk; ++b) {
-        if (b + 2 < n_blk) {
+        if (b < pf_end) {
             _mm_prefetch(reinterpret_cast<const char*>(weights_e4m3 + (b + 2) * 32), _MM_HINT_T0);
             const char* px = reinterpret_cast<const char*>(x + (b + 2) * 32);
             _mm_prefetch(px,      _MM_HINT_T0);
@@ -1305,10 +1348,13 @@ void dequant_paired2_sk_rows(
     size_t ncols) noexcept {
     const size_t sb_b = superblock_bytes(code);
     if (pair_raw == nullptr || out_row0 == nullptr || out_row1 == nullptr || sb_b == 0 ||
-        ncols < static_cast<size_t>(QK_S / 2)) {
+        ncols < static_cast<size_t>(QK_S / 2) ||
+        ncols > (std::numeric_limits<size_t>::max() / (2u * sizeof(float)))) [[unlikely]] {
         return;
     }
     const size_t n_sb = ncols / (QK_S / 2);
+    size_t pair_raw_bytes = 0;
+    if (mul_overflow_size(n_sb, sb_b, pair_raw_bytes)) [[unlikely]] return;
     alignas(64) float sb_buf[QK_S];
     for (size_t s = 0; s < n_sb; ++s) {
         (dequant_sk_row)(pair_raw + s * sb_b, code, sb_buf, QK_S);  // no ADL: this tier's copy
@@ -1338,13 +1384,18 @@ void gemv_paired2_sk_q8_1(
     size_t ncols) noexcept {
     const size_t sb_b = superblock_bytes(code);
     if (weights == nullptr || x == nullptr || out == nullptr || sb_b == 0 ||
-        nrows < 2 || ncols < static_cast<size_t>(QK_S / 2)) {
+        nrows < 2 || ncols < static_cast<size_t>(QK_S / 2)) [[unlikely]] {
         return;
     }
     const size_t n_pairs = nrows / 2;
     const size_t sb_per_pair = ncols / (QK_S / 2);
-    const size_t pair_bytes = sb_per_pair * sb_b;
     const size_t sub_per_row = ncols / SUB_G;
+    size_t pair_bytes = 0, total_w_bytes = 0;
+    if (mul_overflow_size(sb_per_pair, sb_b, pair_bytes) ||
+        mul_overflow_size(n_pairs, pair_bytes, total_w_bytes)) [[unlikely]] {
+        return;
+    }
+    const size_t pf_end = (sb_per_pair > 2) ? (sb_per_pair - 2) : 0;
 
     for (size_t p = 0; p < n_pairs; ++p) {
         const uint8_t* pr = weights + p * pair_bytes;
@@ -1352,7 +1403,7 @@ void gemv_paired2_sk_q8_1(
         float acc1 = 0.0f;
         size_t sub_global = 0;
         for (size_t s = 0; s < sb_per_pair; ++s) {
-            if (s + 2 < sb_per_pair) {
+            if (s < pf_end) {
                 prefetch_sb(pr + (s + 2) * sb_b, sb_b);
                 const size_t next_sg = (s + 2) * static_cast<size_t>(NUM_SUB);
                 const size_t xg_next = (next_sg >= sub_per_row) ? (next_sg - sub_per_row) : next_sg;
@@ -1378,7 +1429,7 @@ void gemm_paired2_sk_q8_1(
     size_t m) noexcept {
     const size_t sb_b = superblock_bytes(code);
     if (weights == nullptr || xs == nullptr || out == nullptr || sb_b == 0 ||
-        nrows < 2 || m == 0 || ncols < static_cast<size_t>(QK_S / 2)) {
+        nrows < 2 || m == 0 || ncols < static_cast<size_t>(QK_S / 2)) [[unlikely]] {
         return;
     }
     if (m == 1) {
@@ -1387,8 +1438,15 @@ void gemm_paired2_sk_q8_1(
     }
     const size_t n_pairs = nrows / 2;
     const size_t sb_per_pair = ncols / (QK_S / 2);
-    const size_t pair_bytes = sb_per_pair * sb_b;
     const size_t sub_per_row = ncols / SUB_G;
+    size_t pair_bytes = 0, total_w_bytes = 0, total_x_blocks = 0, total_out_elems = 0;
+    if (mul_overflow_size(sb_per_pair, sb_b, pair_bytes) ||
+        mul_overflow_size(n_pairs, pair_bytes, total_w_bytes) ||
+        mul_overflow_size(m, sub_per_row, total_x_blocks) ||
+        mul_overflow_size(m, nrows, total_out_elems)) [[unlikely]] {
+        return;
+    }
+    const size_t pf_end = (sb_per_pair > 2) ? (sb_per_pair - 2) : 0;
 
     for (size_t t0 = 0; t0 < m; t0 += 16) {
         const size_t m_tile = std::min<size_t>(16, m - t0);
@@ -1398,8 +1456,8 @@ void gemm_paired2_sk_q8_1(
             float acc1[16]{};
             size_t sub_global = 0;
             for (size_t s = 0; s < sb_per_pair; ++s) {
-                if (s + 2 < sb_per_pair) prefetch_sb(pr + (s + 2) * sb_b, sb_b);
-                if (!dot_sk_sb_tile<true, false>(pr + s * sb_b, code, xs, sub_per_row, t0, m_tile, sub_global, acc0, acc1)) return;
+                if (s < pf_end) prefetch_sb(pr + (s + 2) * sb_b, sb_b);
+                if (!dot_sk_sb_tile<true, false>(pr + s * sb_b, code, xs, sub_per_row, t0, m_tile, sub_global, acc0, acc1)) [[unlikely]] return;
             }
             for (size_t t = 0; t < m_tile; ++t) {
                 out[(t0 + t) * nrows + 2 * p]     = acc0[t];

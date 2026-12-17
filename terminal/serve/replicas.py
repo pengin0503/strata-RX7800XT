@@ -48,6 +48,7 @@ from __future__ import annotations
 import collections
 import copy
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -85,6 +86,15 @@ _MIXED_TOPOLOGY_FLAGS = frozenset({
     "--pipeline-devices", "--prefill-pipe", "--shared-expert-arena", "--vision",
 })
 _MIXED_MODEL_FLAGS = frozenset({"--pack", "--native", "--model", "--ple-gguf", "--ple-file", "--model-gguf"})
+_MIXED_BACKENDS = frozenset({"hip", "cuda"})
+_MIXED_FORBIDDEN_CFG_KEYS = frozenset({
+    "vision", "split_serve", "split_engine", "layer_split", "gpu_roles", "hip_ordinal", "replica_shared_arena",
+})
+_MIXED_FORBIDDEN_ENTRY_KEYS = frozenset({"gpu_roles", "hip_ordinal", "cwd", "layer_split", "split_serve"})
+_TRUTHY_ENV = frozenset({"1", "true", "on", "yes"})
+_REPLICA_STRIP_KEYS = frozenset({"replicas", "gpu_roles", "hip_ordinal"})
+_REPLICA_OVERRIDE_KEYS = ("backend", "exe", "gpu_order", "gpu_roles", "lib_dirs")
+_ENGINE_ERRORS: tuple | None = None
 
 
 def mixed_backends(cfg: dict) -> bool:
@@ -126,26 +136,25 @@ def _validate_entry_map(entry, key):
 def _validate_mixed(cfg, spec, groups):
     if not sys.platform.startswith("linux"):
         raise ReplicaConfigError("mixed HIP/CUDA replicas currently require Linux")
-    if any(cfg.get(k) for k in ("vision", "split_serve", "split_engine", "layer_split", "gpu_roles",
-                                "hip_ordinal", "replica_shared_arena")):
+    if any(cfg.get(k) for k in _MIXED_FORBIDDEN_CFG_KEYS):
         raise ReplicaConfigError("mixed replicas are text-only, with independent device and host memory placement")
     validate_mixed_args(cfg.get("args"))
     if cfg.get("user_args") is not None:
         validate_mixed_args(cfg["user_args"])
-    if MIXED_VISIBILITY.intersection(_validate_entry_map(cfg, "env")):
+    if not MIXED_VISIBILITY.isdisjoint(_validate_entry_map(cfg, "env")):
         raise ReplicaConfigError("mixed replica config must select cards with gpus, not env masks")
     for i, (entry, group) in enumerate(zip(spec, groups)):
         if (not isinstance(entry, dict) or not isinstance(entry.get("backend"), str)
-                or _backend_key(entry["backend"]) not in {"hip", "cuda"}):
+                or _backend_key(entry["backend"]) not in _MIXED_BACKENDS):
             raise ReplicaConfigError(f"mixed replica {i} needs explicit HIP or CUDA backend")
         if len(group) != 1:
             raise ReplicaConfigError(f"mixed replica {i} needs exactly one backend-local GPU ordinal")
         exe = entry.get("exe")
         if not isinstance(exe, str) or not exe.strip() or "\0" in exe:
             raise ReplicaConfigError(f"mixed replica {i} needs an explicit executable path or component reference")
-        if any(key in entry for key in ("gpu_roles", "hip_ordinal", "cwd", "layer_split", "split_serve")):
+        if not _MIXED_FORBIDDEN_ENTRY_KEYS.isdisjoint(entry):
             raise ReplicaConfigError(f"mixed replica {i} cannot override cwd or device placement")
-        if MIXED_VISIBILITY.intersection(_validate_entry_map(entry, "env")):
+        if not MIXED_VISIBILITY.isdisjoint(_validate_entry_map(entry, "env")):
             raise ReplicaConfigError(f"mixed replica {i} must select its card with gpus, not env masks")
         args = entry.get("args", [])
         validate_mixed_args(args)
@@ -214,6 +223,7 @@ _MEMFDS_LOCK = threading.Lock()
 ARENA_MIN_RAM = 8 << 30              # a memfd arena: at least this much free RAM to try (the engine reserves the real size)
 ARENA_MIN_FREE = 8 << 30             # /dev/shm must have at least this much free to try (the engine reserves the real size)
 ARENA_INCOMPATIBLE = ("--mmap-experts", "--resident-experts", "--shared-expert-arena", "--resident-budget-gib")
+_ARENA_INCOMPATIBLE_SET = frozenset(ARENA_INCOMPATIBLE)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -283,7 +293,7 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
     platform = sys.platform if platform is None else platform
     want = cfg.get("replica_shared_arena")
     if want is None:
-        want = str(environ.get("STRATA_REPLICA_SHARED_ARENA", "")).strip().lower() in ("1", "true", "on", "yes")
+        want = str(environ.get("STRATA_REPLICA_SHARED_ARENA", "")).strip().lower() in _TRUTHY_ENV
     if not want or n_replicas < 2:
         return None, ""
     if cfg.get("arch") == "hy4-flash":
@@ -295,12 +305,10 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
                                "the experts are in RAM once")
     if not platform.startswith("linux"):
         return None, "shared expert arena: Linux and Windows only; each replica keeps its own copy of the experts in RAM"
-    args = [str(a) for a in cfg.get("args") or []]
-    if isinstance(cfg.get("replicas"), list):
-        for e in cfg["replicas"]:
-            if isinstance(e, dict):
-                args += [str(a) for a in e.get("args") or []]
-    if any(a in args for a in ARENA_INCOMPATIBLE):
+    incompat = _ARENA_INCOMPATIBLE_SET
+    spec = cfg.get("replicas")
+    if (any(str(a) in incompat for a in (cfg.get("args") or ()))
+            or (isinstance(spec, list) and any(str(a) in incompat for e in spec if isinstance(e, dict) for a in (e.get("args") or ())))):
         return None, "shared expert arena: this model/config has no private expert arena to share; each replica as before"
     if use_memfd is None:
         use_memfd = hasattr(os, "memfd_create") and str(cfg.get("replica_shared_arena")).lower() != "devshm"
@@ -370,14 +378,11 @@ def _suffixed(path, i: int):
 
 def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
     """The config of replica i: its own cards, log and learned-profile file; the entry's "env" and "args" added."""
-    c = copy.deepcopy(cfg)
+    c = {k: copy.deepcopy(v) for k, v in cfg.items() if k not in _REPLICA_STRIP_KEYS}
     spec = cfg.get("replicas")
     entry = spec[i] if isinstance(spec, list) and 0 <= i < len(spec) and isinstance(spec[i], dict) else {}
-    c.pop("replicas", None)
-    c.pop("gpu_roles", None)                   # parent roles belong to the full machine, not a single replica
     c["gpu"] = gpus if len(gpus) > 1 else gpus[0]
-    c.pop("hip_ordinal", None)                 # a one-card config's Windows ordinal: not for a group
-    for key in ("backend", "exe", "gpu_order", "gpu_roles", "lib_dirs"):
+    for key in _REPLICA_OVERRIDE_KEYS:
         if key in entry and entry[key] is not None:
             c[key] = copy.deepcopy(entry[key])
     if c.get("backend") is not None:
@@ -416,57 +421,82 @@ class Router:
 
     @staticmethod
     def chain(ids) -> list[int]:
-        out, h = [], 0
         limit = (len(ids) // BLOCK) * BLOCK
+        if not limit:
+            return []
+        t_ids = ids if type(ids) is tuple else tuple(ids)
+        out: list[int] = []
+        append = out.append
+        h = 0
         for off in range(0, limit, BLOCK):
-            h = hash((h, tuple(ids[off:off + BLOCK])))
-            out.append(h)
+            h = hash((h, t_ids[off:off + BLOCK]))
+            append(h)
         return out
 
     def matched(self, ids) -> list[int]:
         """Per replica: how many leading tokens of `ids` it holds (a multiple of BLOCK)."""
         got = [0] * self.n
-        alive = (1 << self.n) - 1
         hashes = self.chain(ids)
+        if not hashes:
+            return got
+        alive = (1 << self.n) - 1
         with self.lock:
+            blocks_get = self.blocks.get
             for k, h in enumerate(hashes):
-                m = self.blocks.get(h, 0) & alive
+                m = blocks_get(h, 0) & alive
                 if not m:
                     break
                 alive = m
                 toks = (k + 1) * BLOCK
-                for r in range(self.n):
-                    if m & (1 << r):
-                        got[r] = toks
+                rem = m
+                while rem:
+                    lsb = rem & -rem
+                    got[lsb.bit_length() - 1] = toks
+                    rem ^= lsb
         return got
 
     def note(self, r: int, ids) -> None:
         hashes = self.chain(ids)
+        if not hashes:
+            return
         bit = 1 << r
+        blocks = self.blocks
+        move_to_end = blocks.move_to_end
+        cap = self.cap
         with self.lock:
             for h in hashes:
-                self.blocks[h] = self.blocks.pop(h, 0) | bit
-            while len(self.blocks) > self.cap:
-                self.blocks.popitem(last=False)
+                prev = blocks.get(h)
+                if prev is not None:
+                    blocks[h] = prev | bit
+                    move_to_end(h)
+                else:
+                    blocks[h] = bit
+            while len(blocks) > cap:
+                blocks.popitem(last=False)
 
     def forget(self, r: int) -> None:
         """Replica r lost its cache (it restarted)."""
         bit_mask = 1 << r
         inv_bit = ~bit_mask
+        blocks = self.blocks
         with self.lock:
-            for h in [h for h, m in self.blocks.items() if m & bit_mask]:
-                m = self.blocks[h] & inv_bit
-                if m:
-                    self.blocks[h] = m
-                else:
-                    del self.blocks[h]
+            to_del = []
+            for h, m in blocks.items():
+                if m & bit_mask:
+                    nm = m & inv_bit
+                    if nm:
+                        blocks[h] = nm
+                    else:
+                        to_del.append(h)
+            for h in to_del:
+                del blocks[h]
 
 
 class ReplicaEngine:
     """Stands in for one engine (the interface Service uses), over several."""
 
-    NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
-    PROPAGATE = {"silence_s", "gpu_busy"}
+    NOT_HERE = frozenset({"session_file", "vram", "ctl", "slot_cv"})  # not offered: one conversation file / VRAM resize / control line
+    PROPAGATE = frozenset({"silence_s", "gpu_busy"})
 
     def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS):
         if len(engines) < 2:
@@ -527,13 +557,11 @@ class ReplicaEngine:
 
     @property
     def max_context(self) -> int:
-        v = [e.max_context for e in self.engines if getattr(e, "max_context", 0) and e.alive()]
-        return min(v) if v else 0
+        return min((e.max_context for e in self.engines if getattr(e, "max_context", 0) and e.alive()), default=0)
 
     @property
     def known_ctx(self) -> int:
-        v = [x for e in self.engines if (x := getattr(e, "known_ctx", 0))]
-        return min(v) if v else 0
+        return min((x for e in self.engines if (x := getattr(e, "known_ctx", 0))), default=0)
 
     @property
     def unloaded(self) -> bool:
@@ -669,9 +697,12 @@ class ReplicaEngine:
             alive = [k for k, e in enumerate(self.engines) if e.alive()]
             if not alive:
                 return -1
-            cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in alive}
+            n_ids = len(ids)
+            load_tokens = self.load_tokens
+            inflight = self.inflight
+            routed = self.routed
             # the least loaded wins a tie of cost (equal cards, nothing cached): spread, do not pile on replica 0
-            k = min(alive, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
+            k = min(alive, key=lambda i: (n_ids - got[i] + load_tokens * inflight[i], inflight[i], routed[i]))
             self.inflight[k] += 1
             self.routed[k] += 1
         if len(alive) < len(self.engines):
@@ -706,8 +737,12 @@ class ReplicaEngine:
             threading.Thread(target=run, daemon=True).start()
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        # imported here: serve.server imports this module
-        from serve.server import EngineDied, EngineNonFinite
+        global _ENGINE_ERRORS
+        if _ENGINE_ERRORS is None:
+            # imported lazily: serve.server imports this module
+            from serve.server import EngineDied, EngineNonFinite
+            _ENGINE_ERRORS = (EngineDied, EngineNonFinite)
+        EngineDied, EngineNonFinite = _ENGINE_ERRORS
         k = self.route(ids)
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")
@@ -769,7 +804,9 @@ class ReplicaEngine:
                     if nonfinite:                       # #879: the engine dropped every cached conversation
                         self.router.forget(k)
                     elif produced:
-                        self.router.note(k, list(ids) + produced)
+                        full = list(ids)
+                        full.extend(produced)
+                        self.router.note(k, full)
 
     def quarantine(self, k: int) -> None:
         """A replica whose pipe could not be drained is out of the routing until it has been started again: its process

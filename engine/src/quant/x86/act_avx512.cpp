@@ -72,19 +72,29 @@ static inline void store_q8k_bsums4(int16_t* dst, __m512i p512, __m512i sign80, 
     _mm_storel_epi64((__m128i*) dst, _mm_packs_epi32(pairs, pairs));
 }
 
+static inline float q8_safe_inv_127(float max_abs) noexcept {
+    const float inv = (max_abs > 0.0f) ? (127.f / max_abs) : 0.0f;
+    return std::isfinite(inv) ? inv : 0.0f;
+}
+
+static inline bool q8_invalid_args(const float* x, const void* vy, int64_t k, int64_t blk) noexcept {
+    if (x == nullptr || vy == nullptr || k <= 0 || (k % blk) != 0) [[unlikely]] return true;
+    return static_cast<uint64_t>(k) > (SIZE_MAX / sizeof(float));
+}
+
 void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(QK8_0 == 32);
-    assert(k % QK8_0 == 0);
-    if (k <= 0) return;
+    if (q8_invalid_args(x, vy, k, QK8_0)) [[unlikely]] return;
 
     const int64_t nb = k / QK8_0;
+    const int64_t pf_end = (nb > 7) ? (nb - 7) : 0;
     block_q8_0* STRATA_RESTRICT y = (block_q8_0*) vy;
     const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
 
     int64_t i = 0;
     // 2-block unroll overlaps dual 512-bit horizontal max, vdivss, and F16C conversions on Zen 5 pipes.
     for (; i + 1 < nb; i += 2, x += 64) {
-        if (i + 7 < nb) {
+        if (i < pf_end) {
             _mm_prefetch((const char*) (x + 192), _MM_HINT_T0);
             _mm_prefetch((const char*) (x + 224), _MM_HINT_T0);
         }
@@ -99,10 +109,8 @@ void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         const float d_b = max_b / 127.f;
         y[i + 0].d = f2h(d_a);
         y[i + 1].d = f2h(d_b);
-        const float id_a = (max_a > 0.0f && std::isfinite(127.f / max_a)) ? 127.f / max_a : 0.0f;
-        const float id_b = (max_b > 0.0f && std::isfinite(127.f / max_b)) ? 127.f / max_b : 0.0f;
-        const __m512 mul_a = _mm512_set1_ps(id_a);
-        const __m512 mul_b = _mm512_set1_ps(id_b);
+        const __m512 mul_a = _mm512_set1_ps(q8_safe_inv_127(max_a));
+        const __m512 mul_b = _mm512_set1_ps(q8_safe_inv_127(max_b));
 
         const __m512i ia0 = zmm_scale_round_i32(a0, mul_a);
         const __m512i ia1 = zmm_scale_round_i32(a1, mul_a);
@@ -113,15 +121,14 @@ void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         _mm_storeu_si128((__m128i*) (y[i + 1].qs +  0), _mm512_cvtsepi32_epi8(ib0));
         _mm_storeu_si128((__m128i*) (y[i + 1].qs + 16), _mm512_cvtsepi32_epi8(ib1));
     }
-    for (; i < nb; ++i, x += 32) {
+    if (i < nb) [[unlikely]] {
         const __m512 v0 = _mm512_loadu_ps(x);
         const __m512 v1 = _mm512_loadu_ps(x + 16);
 
         const float max_scalar = zmm_hmax_abs_pair(v0, v1, absm);
         const float d = max_scalar / 127.f;
         y[i].d = f2h(d);
-        const float id = (max_scalar > 0.0f && std::isfinite(127.f / max_scalar)) ? 127.f / max_scalar : 0.0f;
-        const __m512 mul = _mm512_set1_ps(id);
+        const __m512 mul = _mm512_set1_ps(q8_safe_inv_127(max_scalar));
 
         const __m512i i0 = zmm_scale_round_i32(v0, mul);
         const __m512i i1 = zmm_scale_round_i32(v1, mul);
@@ -132,16 +139,16 @@ void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
 
 void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(QK8_1 == 32);
-    assert(k % QK8_1 == 0);
-    if (k <= 0) return;
+    if (q8_invalid_args(x, vy, k, QK8_1)) [[unlikely]] return;
 
     const int64_t nb = k / QK8_1;
+    const int64_t pf_end = (nb > 7) ? (nb - 7) : 0;
     block_q8_1* STRATA_RESTRICT y = (block_q8_1*) vy;
     const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
 
     int64_t i = 0;
     for (; i + 1 < nb; i += 2, x += 64) {
-        if (i + 7 < nb) {
+        if (i < pf_end) {
             _mm_prefetch((const char*) (x + 192), _MM_HINT_T0);
             _mm_prefetch((const char*) (x + 224), _MM_HINT_T0);
         }
@@ -156,10 +163,8 @@ void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         const float d_b = max_b / 127.f;
         y[i + 0].d = f2h(d_a);
         y[i + 1].d = f2h(d_b);
-        const float id_a = (max_a > 0.0f && std::isfinite(127.f / max_a)) ? 127.f / max_a : 0.0f;
-        const float id_b = (max_b > 0.0f && std::isfinite(127.f / max_b)) ? 127.f / max_b : 0.0f;
-        const __m512 mul_a = _mm512_set1_ps(id_a);
-        const __m512 mul_b = _mm512_set1_ps(id_b);
+        const __m512 mul_a = _mm512_set1_ps(q8_safe_inv_127(max_a));
+        const __m512 mul_b = _mm512_set1_ps(q8_safe_inv_127(max_b));
 
         const __m512i ia0 = zmm_scale_round_i32(a0, mul_a);
         const __m512i ia1 = zmm_scale_round_i32(a1, mul_a);
@@ -174,15 +179,14 @@ void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         _mm_storeu_si128((__m128i*) (y[i + 1].qs +  0), _mm512_cvtsepi32_epi8(ib0));
         _mm_storeu_si128((__m128i*) (y[i + 1].qs + 16), _mm512_cvtsepi32_epi8(ib1));
     }
-    for (; i < nb; ++i, x += 32) {
+    if (i < nb) [[unlikely]] {
         const __m512 v0 = _mm512_loadu_ps(x);
         const __m512 v1 = _mm512_loadu_ps(x + 16);
 
         const float max_scalar = zmm_hmax_abs_pair(v0, v1, absm);
         const float d = max_scalar / 127.f;
         y[i].d = f2h(d);
-        const float id = (max_scalar > 0.0f && std::isfinite(127.f / max_scalar)) ? 127.f / max_scalar : 0.0f;
-        const __m512 mul = _mm512_set1_ps(id);
+        const __m512 mul = _mm512_set1_ps(q8_safe_inv_127(max_scalar));
 
         const __m512i i0 = zmm_scale_round_i32(v0, mul);
         const __m512i i1 = zmm_scale_round_i32(v1, mul);
@@ -194,11 +198,11 @@ void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
 }
 
 void quantize_q8_K_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
-    assert(k % QK_K == 0);
-    if (k <= 0) return;
+    if (q8_invalid_args(x, vy, k, QK_K)) [[unlikely]] return;
 
     block_q8_K* STRATA_RESTRICT y = (block_q8_K*) vy;
     const int64_t nb = k / QK_K;
+    const int64_t pf_end = (nb > 1) ? (nb - 1) : 0;
 
     const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
     const __m512 magic = _mm512_set1_ps(12582912.f);
@@ -211,7 +215,7 @@ void quantize_q8_K_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
     const __m128i c2048 = _mm_set1_epi32(2048);
 
     for (int64_t i = 0; i < nb; ++i, x += QK_K) {
-        if (i + 1 < nb) {
+        if (i < pf_end) {
             _mm_prefetch((const char*) (x + QK_K +   0), _MM_HINT_T0);
             _mm_prefetch((const char*) (x + QK_K +  64), _MM_HINT_T0);
             _mm_prefetch((const char*) (x + QK_K + 128), _MM_HINT_T0);
@@ -230,7 +234,7 @@ void quantize_q8_K_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
             m3 = _mm512_max_ps(_mm512_and_ps(_mm512_loadu_ps(x + j + 48), absm), m3);
         }
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(m0, m1), _mm512_max_ps(m2, m3)));
-        if (!(amax > 0.0f)) {
+        if (!(amax > 0.0f)) [[unlikely]] {
             y[i].d = 0;
             _mm512_storeu_si512((__m512i*) (y[i].qs +   0), zero);
             _mm512_storeu_si512((__m512i*) (y[i].qs +  64), zero);
@@ -254,7 +258,7 @@ void quantize_q8_K_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
                 break;
             }
         }
-        if (mx == 0.0f) {
+        if (mx == 0.0f) [[unlikely]] {
             y[i].d = 0;
             _mm512_storeu_si512((__m512i*) (y[i].qs +   0), zero);
             _mm512_storeu_si512((__m512i*) (y[i].qs +  64), zero);

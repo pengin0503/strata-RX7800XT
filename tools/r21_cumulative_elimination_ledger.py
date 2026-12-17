@@ -1,21 +1,10 @@
 #!/usr/bin/env python3
 """R21 Lane 10: Cumulative Elimination Ledger & Unified R20+R21 Roofline Audit.
 
-Zero-dependency Python 3.10+ CLI tool for `pengin0503/strata-RX7800XT`
-(`rx7800xt-opt`, AMD Radeon RX 7800 XT gfx1101, 624 GB/s raw GDDR6, ROCm 10.2).
-
 Aggregates all 20 optimization lanes (R20 L01-L10 + R21 L01-L10) into ONE
-non-double-counted RX 7800 XT Roofline budget:
-  - Strictly separates GDDR6 DRAM bytes, LDS bytes, FLOPs, and kernel launches.
-  - Strictly isolates Track A (`Delta-KLD = 0.0`) from Track B co-design.
-  - Computes theoretical raw (624 GB/s) and empirical sustained (540 GB/s)
-    RX 7800 XT tok/s ceilings across T1, T3, 8K Prefill, and 32K Decode.
-  - Audits any target directory for hard invariants:
-      * 0 forbidden env patterns (`static const ... getenv`, raw `atoi(getenv)`,
-        `GPU_MAX_HW_QUEUES`)
-      * 0 unchecked DPP patterns (`bound_ctrl=false` / `bound_ctrl:0` /
-        unchecked `__builtin_amdgcn_mov_dpp`)
-      * All C++ headers contain `#pragma once`
+non-double-counted RX 7800 XT Roofline budget, strictly separating GDDR6 DRAM
+bytes, LDS bytes, FLOPs, and kernel launches, isolating Track A (Delta-KLD=0.0)
+from Track B co-design, and auditing C/C++/HIP directories for hard invariants.
 """
 
 from __future__ import annotations
@@ -27,12 +16,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
-
-
-# ---------------------------------------------------------------------------
-# Hardware & Baseline Constants (RX 7800 XT gfx1101, ROCm 10.2)
-# ---------------------------------------------------------------------------
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 RAW_GDDR6_BW_GBS: float = 624.0
 EMP_GDDR6_BW_GBS: float = 540.0
@@ -41,22 +25,17 @@ EMP_FP16_TFLOPS: float = 56.0
 MALL_SIZE_MIB: float = 64.0
 VRAM_HEADLESS_CAP_MIB: float = 15872.0
 
-# Baseline effective GDDR6 DRAM MB/token (decimal MB = 1e6 B so MB / (GB/s) = ms)
 R8_BASELINE_T1_MB: float = 2540.90
 R18_BASELINE_T1_MB: float = 2223.90
 TRACK_A_TARGET_CEILING_MB: float = 1650.00
 
 
 class Track(str, Enum):
-    """Strict isolation between bit-exact Track A and co-design Track B."""
-
     TRACK_A = "A"
     TRACK_B = "B"
 
 
 class Regime(str, Enum):
-    """Evaluated inference regimes on RX 7800 XT."""
-
     T1 = "T1"
     T3 = "T3"
     PREFILL_8K = "PREFILL_8K"
@@ -64,8 +43,6 @@ class Regime(str, Enum):
 
 
 class ResourceDomain(str, Enum):
-    """Orthogonal hardware resource domains that must never be conflated."""
-
     GDDR_DRAM = "GDDR_DRAM"
     LDS = "LDS"
     FLOPS = "FLOPS"
@@ -75,8 +52,6 @@ class ResourceDomain(str, Enum):
 
 @dataclass(frozen=True)
 class RegimeBaseline:
-    """Per-regime R8 and R18 baseline budgets with disjoint GDDR6 pools."""
-
     regime: Regime
     r8_dram_mb_per_tok: float
     r18_dram_mb_per_tok: float
@@ -89,15 +64,8 @@ class RegimeBaseline:
 
 @dataclass(frozen=True)
 class LaneContribution:
-    """Non-overlapping per-lane budget contribution across orthogonal domains.
-
-    All `dram_delta_mb` values are <= 0.0 (reductions in MB/token).
-    Each lane owns a specific `budget_pool` and `claim_key` so two lanes
-    cannot double-count the same byte reduction in the same regime.
-    """
-
     lane_id: str
-    wave: str  # "R20" or "R21"
+    wave: str
     lane_number: int
     name: str
     track: Track
@@ -114,89 +82,43 @@ class LaneContribution:
     notes: str = ""
 
 
-# ---------------------------------------------------------------------------
-# Regime Baselines (Swift-Qwen4-35B-A3B on RX 7800 XT gfx1101)
-# ---------------------------------------------------------------------------
+_T1_POOLS = {
+    "gdn_weights": 641.14,
+    "target_head_q6k": 425.57,
+    "routed_moe_weights": 378.40,
+    "hc_weights_q8": 359.33,
+    "qsa_static_weights": 201.72,
+    "shared_expert_weights": 133.86,
+    "activations_state_overhead": 83.88,
+}
 
 REGIME_BASELINES: Dict[Regime, RegimeBaseline] = {
     Regime.T1: RegimeBaseline(
-        regime=Regime.T1,
-        r8_dram_mb_per_tok=R8_BASELINE_T1_MB,  # 2,540.90 MB/tok
-        r18_dram_mb_per_tok=R18_BASELINE_T1_MB,  # 2,223.90 MB/tok (-317.00 HC Q8)
-        r18_dram_pools_mb={
-            "gdn_weights": 641.14,
-            "target_head_q6k": 425.57,
-            "routed_moe_weights": 378.40,
-            "hc_weights_q8": 359.33,
-            "qsa_static_weights": 201.72,
-            "shared_expert_weights": 133.86,
-            "activations_state_overhead": 83.88,
-        },
-        r18_lds_mb_per_tok=12.40,
-        r18_gflops_per_tok=6.20,
-        r18_launches_per_tok=520,
-        target_tok_s=260.0,
+        Regime.T1, R8_BASELINE_T1_MB, R18_BASELINE_T1_MB, dict(_T1_POOLS),
+        12.40, 6.20, 520, 260.0,
     ),
     Regime.T3: RegimeBaseline(
-        regime=Regime.T3,
-        # Speculative T=3 effective per committed token (amortized trunk + draft overhead)
-        r8_dram_mb_per_tok=1153.83,
-        r18_dram_mb_per_tok=1034.21,
-        r18_dram_pools_mb={
-            "gdn_weights": 241.94,
-            "target_head_q6k": 160.59,
-            "routed_moe_weights": 214.19,
-            "hc_weights_q8": 135.60,
-            "qsa_static_weights": 76.12,
-            "shared_expert_weights": 50.51,
-            "activations_state_overhead": 35.26,
-            "spec_draft_overhead": 120.00,
+        Regime.T3, 1153.83, 1034.21,
+        {
+            "gdn_weights": 241.94, "target_head_q6k": 160.59, "routed_moe_weights": 214.19,
+            "hc_weights_q8": 135.60, "qsa_static_weights": 76.12, "shared_expert_weights": 50.51,
+            "activations_state_overhead": 35.26, "spec_draft_overhead": 120.00,
         },
-        r18_lds_mb_per_tok=14.80,
-        r18_gflops_per_tok=8.40,
-        r18_launches_per_tok=245,
-        target_tok_s=1000.0,
+        14.80, 8.40, 245, 1000.0,
     ),
     Regime.PREFILL_8K: RegimeBaseline(
-        regime=Regime.PREFILL_8K,
-        # 8K chunked prefill: weights heavily amortized across 8,192 tokens;
-        # dominated by activation/KV/staging traffic and FP16 WMMA compute.
-        r8_dram_mb_per_tok=72.40,
-        r18_dram_mb_per_tok=64.80,
-        r18_dram_pools_mb={
-            "gdn_weights": 4.20,
-            "target_head_q6k": 0.50,
-            "routed_moe_weights": 18.60,
-            "hc_weights_q8": 2.40,
-            "qsa_static_weights": 1.60,
-            "shared_expert_weights": 1.10,
-            "activations_state_overhead": 12.90,
-            "prefill_8k_pipeline": 23.50,
+        Regime.PREFILL_8K, 72.40, 64.80,
+        {
+            "gdn_weights": 4.20, "target_head_q6k": 0.50, "routed_moe_weights": 18.60,
+            "hc_weights_q8": 2.40, "qsa_static_weights": 1.60, "shared_expert_weights": 1.10,
+            "activations_state_overhead": 12.90, "prefill_8k_pipeline": 23.50,
         },
-        r18_lds_mb_per_tok=4.20,
-        r18_gflops_per_tok=6.20,
-        r18_launches_per_tok=180,
-        target_tok_s=12000.0,
+        4.20, 6.20, 180, 12000.0,
     ),
     Regime.DECODE_32K: RegimeBaseline(
-        regime=Regime.DECODE_32K,
-        # 32K decode = T1 trunk + dense FP16 10-layer QSA KV (640 MiB = 671.09 MB/tok)
-        r8_dram_mb_per_tok=3211.99,
-        r18_dram_mb_per_tok=2894.99,
-        r18_dram_pools_mb={
-            "gdn_weights": 641.14,
-            "target_head_q6k": 425.57,
-            "routed_moe_weights": 378.40,
-            "hc_weights_q8": 359.33,
-            "qsa_static_weights": 201.72,
-            "shared_expert_weights": 133.86,
-            "activations_state_overhead": 83.88,
-            "qsa_kv_32k": 671.09,
-        },
-        r18_lds_mb_per_tok=16.80,
-        r18_gflops_per_tok=6.85,
-        r18_launches_per_tok=540,
-        target_tok_s=300.0,
+        Regime.DECODE_32K, 3211.99, 2894.99,
+        {**_T1_POOLS, "qsa_kv_32k": 671.09},
+        16.80, 6.85, 540, 300.0,
     ),
 }
 
@@ -210,461 +132,137 @@ def _zero_int_map() -> Dict[Regime, int]:
 
 
 def _float_map(
-    t1: float = 0.0,
-    t3: float = 0.0,
-    prefill_8k: float = 0.0,
-    decode_32k: float = 0.0,
+    t1: float = 0.0, t3: float = 0.0, prefill_8k: float = 0.0, decode_32k: float = 0.0,
 ) -> Dict[Regime, float]:
-    return {
-        Regime.T1: t1,
-        Regime.T3: t3,
-        Regime.PREFILL_8K: prefill_8k,
-        Regime.DECODE_32K: decode_32k,
-    }
+    return {Regime.T1: t1, Regime.T3: t3, Regime.PREFILL_8K: prefill_8k, Regime.DECODE_32K: decode_32k}
 
 
 def _int_map(
-    t1: int = 0,
-    t3: int = 0,
-    prefill_8k: int = 0,
-    decode_32k: int = 0,
+    t1: int = 0, t3: int = 0, prefill_8k: int = 0, decode_32k: int = 0,
 ) -> Dict[Regime, int]:
-    return {
-        Regime.T1: t1,
-        Regime.T3: t3,
-        Regime.PREFILL_8K: prefill_8k,
-        Regime.DECODE_32K: decode_32k,
-    }
+    return {Regime.T1: t1, Regime.T3: t3, Regime.PREFILL_8K: prefill_8k, Regime.DECODE_32K: decode_32k}
 
 
-# ---------------------------------------------------------------------------
-# All 20 Lanes: R20 L01-L10 + R21 L01-L10 (Zero Double-Counting)
-# ---------------------------------------------------------------------------
+def _lane(
+    lane_id: str,
+    wave: str,
+    lane_number: int,
+    name: str,
+    pillars: Tuple[int, ...],
+    primary_domain: ResourceDomain,
+    budget_pool: str,
+    claim_key: str,
+    notes: str,
+    *,
+    track: Track = Track.TRACK_A,
+    max_delta_kld: float = 0.0,
+    dram: Optional[Tuple[float, float, float, float]] = None,
+    lds: Optional[Tuple[float, float, float, float]] = None,
+    gflops: Optional[Tuple[float, float, float, float]] = None,
+    launches: Optional[Tuple[int, int, int, int]] = None,
+) -> LaneContribution:
+    return LaneContribution(
+        lane_id=lane_id, wave=wave, lane_number=lane_number, name=name,
+        track=track, max_delta_kld=max_delta_kld, pillars=pillars,
+        primary_domain=primary_domain, budget_pool=budget_pool, claim_key=claim_key,
+        dram_delta_mb=_float_map(*dram) if dram else _zero_float_map(),
+        lds_delta_mb=_float_map(*lds) if lds else _zero_float_map(),
+        gflops_delta=_float_map(*gflops) if gflops else _zero_float_map(),
+        launch_delta=_int_map(*launches) if launches else _zero_int_map(),
+        notes=notes,
+    )
+
 
 ALL_20_LANES: Tuple[LaneContribution, ...] = (
     # ---- R20 Wave (L01-L10) ----
-    LaneContribution(
-        lane_id="R20_L01",
-        wave="R20",
-        lane_number=1,
-        name="GDN 30-Layer Compact Q8_0 Decode Slab",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(1, 3, 7),
-        primary_domain=ResourceDomain.GDDR_DRAM,
-        budget_pool="gdn_weights",
-        claim_key="gdn_weights:compact_q8_decode",
-        dram_delta_mb=_float_map(
-            t1=-300.53,
-            t3=-113.41,
-            prefill_8k=-1.97,
-            decode_32k=-300.53,
-        ),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_zero_int_map(),
-        notes="Exact 15/32 (46.875%) BF16->Q8_0 decode read cut; bit-exact FP16*int8->BF16 RNE.",
-    ),
-    LaneContribution(
-        lane_id="R20_L02",
-        wave="R20",
-        lane_number=2,
-        name="Two-Level Hierarchical Cauchy-Schwarz Q6_K Output Head Pruner",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(4, 7),
-        primary_domain=ResourceDomain.GDDR_DRAM,
-        budget_pool="target_head_q6k",
-        claim_key="target_head_q6k:cauchy_schwarz_exact_prune",
-        dram_delta_mb=_float_map(
-            t1=-208.59,
-            t3=-78.71,
-            prefill_8k=0.0,
-            decode_32k=-208.59,
-        ),
-        lds_delta_mb=_float_map(t1=0.005, t3=0.005, prefill_8k=0.0, decode_32k=0.005),
-        gflops_delta=_float_map(t1=-0.51, t3=-0.19, prefill_8k=0.0, decode_32k=-0.51),
-        launch_delta=_zero_int_map(),
-        notes="Exact greedy argmax pruning (50% conservative Q6_K row skip); 4,852 B norm table.",
-    ),
-    LaneContribution(
-        lane_id="R20_L03",
-        wave="R20",
-        lane_number=3,
-        name="Exact Cross-Row MoE Expert Deduplication & Double-Buffered Async DMA",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(1, 2, 8),
-        primary_domain=ResourceDomain.GDDR_DRAM,
-        budget_pool="routed_moe_weights",
-        claim_key="routed_moe_weights:cross_row_dedup_t3",
-        dram_delta_mb=_float_map(
-            t1=0.0,  # T=1 has no cross-row overlap; strictly 0.0 to avoid double-counting
-            t3=-42.84,  # 20% exact cross-row deduplication across T=3 rows
-            prefill_8k=-3.72,
-            decode_32k=0.0,
-        ),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_zero_int_map(),
-        notes="Bit-identical CSR dedup for T>=2 windows + 2-stage async H2D cold-expert ring.",
-    ),
-    LaneContribution(
-        lane_id="R20_L04",
-        wave="R20",
-        lane_number=4,
-        name="MoE Shared Expert + Routed Combine + Residual Add Epilogue Fusion",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(2, 8),
-        primary_domain=ResourceDomain.LAUNCH_BOUNDARY,
-        budget_pool="activations_state_overhead",
-        claim_key="activations_state_overhead:moe_shared_epilogue_fusion",
-        dram_delta_mb=_float_map(
-            t1=-2.62,
-            t3=-2.62,
-            prefill_8k=-2.10,
-            decode_32k=-2.62,
-        ),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_int_map(t1=-80, t3=-30, prefill_8k=-40, decode_32k=-80),
-        notes="Collapses 120->40 kernels/tok across 40L (-80 barriers, -2.50 MiB activation roundtrips).",
-    ),
-    LaneContribution(
-        lane_id="R20_L05",
-        wave="R20",
-        lane_number=5,
-        name="Prefill vs Decode VRAM Lifetime & Arena Separation Planner",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(1, 3),
-        primary_domain=ResourceDomain.GOVERNANCE,
-        budget_pool="vram_residency_arena",
-        claim_key="governance:vram_arena_lifetime_split",
-        dram_delta_mb=_zero_float_map(),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_zero_int_map(),
-        notes="Zero duplicate BF16; 4-16 MiB scoped prefill tile; 0-SSD spill <= 15,872 MiB.",
-    ),
-    LaneContribution(
-        lane_id="R20_L06",
-        wave="R20",
-        lane_number=6,
-        name="Adaptive Speculative Horizon & Confidence-Gated Draft Engine",
-        track=Track.TRACK_B,
-        max_delta_kld=0.002,
-        pillars=(4,),
-        primary_domain=ResourceDomain.GDDR_DRAM,
-        budget_pool="spec_draft_overhead",
-        claim_key="spec_draft_overhead:adaptive_horizon_cutoff",
-        dram_delta_mb=_float_map(
-            t1=0.0,
-            t3=-68.40,
-            prefill_8k=0.0,
-            decode_32k=0.0,
-        ),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_float_map(t1=0.0, t3=-1.10, prefill_8k=0.0, decode_32k=0.0),
-        launch_delta=_int_map(t1=0, t3=-22, prefill_8k=0, decode_32k=0),
-        notes="Track B opt-in: dynamic T in {1,2,3,4,6} + confidence cutoff skips wasted draft reads.",
-    ),
-    LaneContribution(
-        lane_id="R20_L07",
-        wave="R20",
-        lane_number=7,
-        name="Long-Context QSA 2-Tier KV Hot-Window & INT8 Cold Compression",
-        track=Track.TRACK_B,
-        max_delta_kld=0.005,
-        pillars=(1, 4, 7),
-        primary_domain=ResourceDomain.GDDR_DRAM,
-        budget_pool="qsa_kv_32k",
-        claim_key="qsa_kv_32k:two_tier_int8_cold_kv",
-        dram_delta_mb=_float_map(
-            t1=0.0,
-            t3=0.0,
-            prefill_8k=0.0,
-            decode_32k=-579.34,  # 640 MiB -> 87.5 MiB (45 MiB MALL hot + 42.5 MiB INT8 cold)
-        ),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_float_map(t1=0.0, t3=0.0, prefill_8k=0.0, decode_32k=-0.42),
-        launch_delta=_zero_int_map(),
-        notes="Track B opt-in: 45 MiB MALL-resident hot window + 64p INT8 cold tier at 32K+.",
-    ),
-    LaneContribution(
-        lane_id="R20_L08",
-        wave="R20",
-        lane_number=8,
-        name="Sub-Second Physical ABBA Receipt & Invariant Verifier",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(7,),
-        primary_domain=ResourceDomain.GOVERNANCE,
-        budget_pool="governance_audit",
-        claim_key="governance:abba_receipt_verifier",
-        dram_delta_mb=_zero_float_map(),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_zero_int_map(),
-        notes="Hard-invariant promotion gate (<5 ms) with exact Mann-Whitney U verification.",
-    ),
-    LaneContribution(
-        lane_id="R20_L09",
-        wave="R20",
-        lane_number=9,
-        name="Data-Driven Roofline Counter Inverter & Dead-End Micro-Tuning Detector",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(6, 7),
-        primary_domain=ResourceDomain.GOVERNANCE,
-        budget_pool="governance_audit",
-        claim_key="governance:roofline_counter_inverter",
-        dram_delta_mb=_zero_float_map(),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_zero_int_map(),
-        notes="Inverts T1/T3/Prefill tok/s targets into hard empirical GDDR6 byte ceilings.",
-    ),
-    LaneContribution(
-        lane_id="R20_L10",
-        wave="R20",
-        lane_number=10,
-        name="Multi-Objective Pareto Frontier & Conflict-Aware Arm Composition Search",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(9,),
-        primary_domain=ResourceDomain.GOVERNANCE,
-        budget_pool="governance_audit",
-        claim_key="governance:pareto_arm_search",
-        dram_delta_mb=_zero_float_map(),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_zero_int_map(),
-        notes="Enforces mutual-exclusion conflict matrix and Pareto frontier selection.",
-    ),
+    _lane("R20_L01", "R20", 1, "GDN 30-Layer Compact Q8_0 Decode Slab",
+          (1, 3, 7), ResourceDomain.GDDR_DRAM, "gdn_weights", "gdn_weights:compact_q8_decode",
+          "Exact 15/32 (46.875%) BF16->Q8_0 decode read cut; bit-exact FP16*int8->BF16 RNE.",
+          dram=(-300.53, -113.41, -1.97, -300.53)),
+    _lane("R20_L02", "R20", 2, "Two-Level Hierarchical Cauchy-Schwarz Q6_K Output Head Pruner",
+          (4, 7), ResourceDomain.GDDR_DRAM, "target_head_q6k", "target_head_q6k:cauchy_schwarz_exact_prune",
+          "Exact greedy argmax pruning (50% conservative Q6_K row skip); 4,852 B norm table.",
+          dram=(-208.59, -78.71, 0.0, -208.59), lds=(0.005, 0.005, 0.0, 0.005), gflops=(-0.51, -0.19, 0.0, -0.51)),
+    _lane("R20_L03", "R20", 3, "Exact Cross-Row MoE Expert Deduplication & Double-Buffered Async DMA",
+          (1, 2, 8), ResourceDomain.GDDR_DRAM, "routed_moe_weights", "routed_moe_weights:cross_row_dedup_t3",
+          "Bit-identical CSR dedup for T>=2 windows + 2-stage async H2D cold-expert ring.",
+          dram=(0.0, -42.84, -3.72, 0.0)),
+    _lane("R20_L04", "R20", 4, "MoE Shared Expert + Routed Combine + Residual Add Epilogue Fusion",
+          (2, 8), ResourceDomain.LAUNCH_BOUNDARY, "activations_state_overhead",
+          "activations_state_overhead:moe_shared_epilogue_fusion",
+          "Collapses 120->40 kernels/tok across 40L (-80 barriers, -2.50 MiB activation roundtrips).",
+          dram=(-2.62, -2.62, -2.10, -2.62), launches=(-80, -30, -40, -80)),
+    _lane("R20_L05", "R20", 5, "Prefill vs Decode VRAM Lifetime & Arena Separation Planner",
+          (1, 3), ResourceDomain.GOVERNANCE, "vram_residency_arena", "governance:vram_arena_lifetime_split",
+          "Zero duplicate BF16; 4-16 MiB scoped prefill tile; 0-SSD spill <= 15,872 MiB."),
+    _lane("R20_L06", "R20", 6, "Adaptive Speculative Horizon & Confidence-Gated Draft Engine",
+          (4,), ResourceDomain.GDDR_DRAM, "spec_draft_overhead", "spec_draft_overhead:adaptive_horizon_cutoff",
+          "Track B opt-in: dynamic T in {1,2,3,4,6} + confidence cutoff skips wasted draft reads.",
+          track=Track.TRACK_B, max_delta_kld=0.002,
+          dram=(0.0, -68.40, 0.0, 0.0), gflops=(0.0, -1.10, 0.0, 0.0), launches=(0, -22, 0, 0)),
+    _lane("R20_L07", "R20", 7, "Long-Context QSA 2-Tier KV Hot-Window & INT8 Cold Compression",
+          (1, 4, 7), ResourceDomain.GDDR_DRAM, "qsa_kv_32k", "qsa_kv_32k:two_tier_int8_cold_kv",
+          "Track B opt-in: 45 MiB MALL-resident hot window + 64p INT8 cold tier at 32K+.",
+          track=Track.TRACK_B, max_delta_kld=0.005,
+          dram=(0.0, 0.0, 0.0, -579.34), gflops=(0.0, 0.0, 0.0, -0.42)),
+    _lane("R20_L08", "R20", 8, "Sub-Second Physical ABBA Receipt & Invariant Verifier",
+          (7,), ResourceDomain.GOVERNANCE, "governance_audit", "governance:abba_receipt_verifier",
+          "Hard-invariant promotion gate (<5 ms) with exact Mann-Whitney U verification."),
+    _lane("R20_L09", "R20", 9, "Data-Driven Roofline Counter Inverter & Dead-End Micro-Tuning Detector",
+          (6, 7), ResourceDomain.GOVERNANCE, "governance_audit", "governance:roofline_counter_inverter",
+          "Inverts T1/T3/Prefill tok/s targets into hard empirical GDDR6 byte ceilings."),
+    _lane("R20_L10", "R20", 10, "Multi-Objective Pareto Frontier & Conflict-Aware Arm Composition Search",
+          (9,), ResourceDomain.GOVERNANCE, "governance_audit", "governance:pareto_arm_search",
+          "Enforces mutual-exclusion conflict matrix and Pareto frontier selection."),
     # ---- R21 Wave (L01-L10) ----
-    LaneContribution(
-        lane_id="R21_L01",
-        wave="R21",
-        lane_number=1,
-        name="QSA 10-Layer Compact Q8_0 Static Weight Decode Slab",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(1, 3),
-        primary_domain=ResourceDomain.GDDR_DRAM,
-        budget_pool="qsa_static_weights",
-        claim_key="qsa_static_weights:compact_q8_decode",
-        dram_delta_mb=_float_map(
-            t1=-94.56,  # exact 15/32 of 201.72 MB
-            t3=-35.68,
-            prefill_8k=-0.75,
-            decode_32k=-94.56,
-        ),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_zero_int_map(),
-        notes="Exact 15/32 BF16->Q8_0 decode slab for 10 QSA layers (disjoint from R20_L01 GDN).",
-    ),
-    LaneContribution(
-        lane_id="R21_L02",
-        wave="R21",
-        lane_number=2,
-        name="MoE Shared Expert 40-Layer Compact Q8_0 Decode Slab",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(1, 3),
-        primary_domain=ResourceDomain.GDDR_DRAM,
-        budget_pool="shared_expert_weights",
-        claim_key="shared_expert_weights:compact_q8_decode",
-        dram_delta_mb=_float_map(
-            t1=-62.75,  # exact 15/32 of 133.86 MB
-            t3=-23.68,
-            prefill_8k=-0.52,
-            decode_32k=-62.75,
-        ),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_zero_int_map(),
-        notes="Exact 15/32 BF16->Q8_0 decode slab for 40L Shared Experts (disjoint from R20_L04 epilogue).",
-    ),
-    LaneContribution(
-        lane_id="R21_L03",
-        wave="R21",
-        lane_number=3,
-        name="GDN Recurrent State In-Place Wave32 Fused Update & Conv1D Fusion",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(2, 8),
-        primary_domain=ResourceDomain.GDDR_DRAM,
-        budget_pool="activations_state_overhead",
-        claim_key="activations_state_overhead:gdn_state_inplace_fusion",
-        dram_delta_mb=_float_map(
-            t1=-24.80,
-            t3=-10.20,
-            prefill_8k=-4.60,
-            decode_32k=-24.80,
-        ),
-        lds_delta_mb=_float_map(t1=0.064, t3=0.064, prefill_8k=0.128, decode_32k=0.064),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_int_map(t1=-60, t3=-25, prefill_8k=-30, decode_32k=-60),
-        notes="Eliminates intermediate GDN recurrent state & Conv1D DRAM staging across 30 layers.",
-    ),
-    LaneContribution(
-        lane_id="R21_L04",
-        wave="R21",
-        lane_number=4,
-        name="HC + RMSNorm + QKV-Gate Persistent Kernel Boundary Elimination",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(2, 8),
-        primary_domain=ResourceDomain.LAUNCH_BOUNDARY,
-        budget_pool="activations_state_overhead",
-        claim_key="activations_state_overhead:hc_rmsnorm_qkv_fusion",
-        dram_delta_mb=_float_map(
-            t1=-12.40,
-            t3=-5.10,
-            prefill_8k=-3.40,
-            decode_32k=-12.40,
-        ),
-        lds_delta_mb=_float_map(t1=0.032, t3=0.032, prefill_8k=0.064, decode_32k=0.032),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_int_map(t1=-80, t3=-30, prefill_8k=-40, decode_32k=-80),
-        notes="Fuses 40L RMSNorm and HC-down projection boundaries into Wave32 register chain.",
-    ),
-    LaneContribution(
-        lane_id="R21_L05",
-        wave="R21",
-        lane_number=5,
-        name="MALL-Pinned Hot-Expert L2 Residency & Wave32 Coalesced Gather",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(1, 2),
-        primary_domain=ResourceDomain.GDDR_DRAM,
-        budget_pool="routed_moe_weights",
-        claim_key="routed_moe_weights:mall_hot_expert_residency",
-        dram_delta_mb=_float_map(
-            t1=-37.84,  # 10% conservative MALL hit rate on 378.40 MB routed MoE
-            t3=-17.14,  # 10% on post-R20_L03 residual (214.19 - 42.84 = 171.35 MB)
-            prefill_8k=-1.49,
-            decode_32k=-37.84,
-        ),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_int_map(t1=-40, t3=-15, prefill_8k=-10, decode_32k=-40),
-        notes="Conservative 10% 64 MiB MALL hit credit on residual non-deduped hot routed experts.",
-    ),
-    LaneContribution(
-        lane_id="R21_L06",
-        wave="R21",
-        lane_number=6,
-        name="Prefill 8K Tiled hipBLASLt WMMA Schedule & Scoped Q8 Unpack Pipeline",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(3, 5),
-        primary_domain=ResourceDomain.FLOPS,
-        budget_pool="prefill_8k_pipeline",
-        claim_key="prefill_8k_pipeline:tiled_wmma_scoped_unpack",
-        dram_delta_mb=_float_map(
-            t1=0.0,
-            t3=0.0,
-            prefill_8k=-16.40,
-            decode_32k=0.0,
-        ),
-        lds_delta_mb=_float_map(t1=0.0, t3=0.0, prefill_8k=0.256, decode_32k=0.0),
-        gflops_delta=_float_map(t1=0.0, t3=0.0, prefill_8k=-1.55, decode_32k=0.0),
-        launch_delta=_int_map(t1=0, t3=0, prefill_8k=-45, decode_32k=0),
-        notes="Strictly Prefill-only pipeline; eliminates redundant BF16 staging & redundant prefill ops.",
-    ),
-    LaneContribution(
-        lane_id="R21_L07",
-        wave="R21",
-        lane_number=7,
-        name="Track B: Dynamic-Bitwidth Q4_K Cold Routed MoE Expert Co-Design",
-        track=Track.TRACK_B,
-        max_delta_kld=0.006,
-        pillars=(4,),
-        primary_domain=ResourceDomain.GDDR_DRAM,
-        budget_pool="routed_moe_weights",
-        claim_key="routed_moe_weights:track_b_q4k_cold_experts",
-        dram_delta_mb=_float_map(
-            t1=-119.20,  # 35% compression on post-Track-A residual (340.56 MB)
-            t3=-53.97,   # 35% compression on post-Track-A residual (154.21 MB)
-            prefill_8k=-4.69,
-            decode_32k=-119.20,
-        ),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_zero_int_map(),
-        notes="Track B opt-in: applied strictly to post-Track-A residual routed MoE weights.",
-    ),
-    LaneContribution(
-        lane_id="R21_L08",
-        wave="R21",
-        lane_number=8,
-        name="Track B: Speculative Sub-Vocab Output Head Shortlist Co-Design",
-        track=Track.TRACK_B,
-        max_delta_kld=0.004,
-        pillars=(4,),
-        primary_domain=ResourceDomain.GDDR_DRAM,
-        budget_pool="target_head_q6k",
-        claim_key="target_head_q6k:track_b_subvocab_shortlist",
-        dram_delta_mb=_float_map(
-            t1=-65.09,  # 30% reduction on post-Track-A residual (216.98 MB)
-            t3=-24.56,  # 30% reduction on post-Track-A residual (81.88 MB)
-            prefill_8k=0.0,
-            decode_32k=-65.09,
-        ),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_float_map(t1=-0.18, t3=-0.07, prefill_8k=0.0, decode_32k=-0.18),
-        launch_delta=_zero_int_map(),
-        notes="Track B opt-in: applied strictly to post-Track-A residual Q6_K output head.",
-    ),
-    LaneContribution(
-        lane_id="R21_L09",
-        wave="R21",
-        lane_number=9,
-        name="Linux HIP Graph Capture & Persistent Command-Queue Launch Compaction",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(8,),
-        primary_domain=ResourceDomain.LAUNCH_BOUNDARY,
-        budget_pool="launch_overhead",
-        claim_key="launch_overhead:hip_graph_linux_compaction",
-        dram_delta_mb=_zero_float_map(),  # Strictly launch domain: 0.0 MB DRAM
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_int_map(t1=-140, t3=-65, prefill_8k=-10, decode_32k=-140),
-        notes="STRATA_HIP_GRAPH=1 capture compacts host launch boundaries without claiming DRAM cuts.",
-    ),
-    LaneContribution(
-        lane_id="R21_L10",
-        wave="R21",
-        lane_number=10,
-        name="Cumulative Elimination Ledger & Unified R20+R21 Roofline Audit",
-        track=Track.TRACK_A,
-        max_delta_kld=0.0,
-        pillars=(5, 6, 9),
-        primary_domain=ResourceDomain.GOVERNANCE,
-        budget_pool="governance_audit",
-        claim_key="governance:r21_cumulative_elimination_ledger",
-        dram_delta_mb=_zero_float_map(),
-        lds_delta_mb=_zero_float_map(),
-        gflops_delta=_zero_float_map(),
-        launch_delta=_zero_int_map(),
-        notes="Master non-double-counted ledger, Roofline ceiling calculator, and invariant auditor.",
-    ),
+    _lane("R21_L01", "R21", 1, "QSA 10-Layer Compact Q8_0 Static Weight Decode Slab",
+          (1, 3), ResourceDomain.GDDR_DRAM, "qsa_static_weights", "qsa_static_weights:compact_q8_decode",
+          "Exact 15/32 BF16->Q8_0 decode slab for 10 QSA layers (disjoint from R20_L01 GDN).",
+          dram=(-94.56, -35.68, -0.75, -94.56)),
+    _lane("R21_L02", "R21", 2, "MoE Shared Expert 40-Layer Compact Q8_0 Decode Slab",
+          (1, 3), ResourceDomain.GDDR_DRAM, "shared_expert_weights", "shared_expert_weights:compact_q8_decode",
+          "Exact 15/32 BF16->Q8_0 decode slab for 40L Shared Experts (disjoint from R20_L04 epilogue).",
+          dram=(-62.75, -23.68, -0.52, -62.75)),
+    _lane("R21_L03", "R21", 3, "GDN Recurrent State In-Place Wave32 Fused Update & Conv1D Fusion",
+          (2, 8), ResourceDomain.GDDR_DRAM, "activations_state_overhead",
+          "activations_state_overhead:gdn_state_inplace_fusion",
+          "Eliminates intermediate GDN recurrent state & Conv1D DRAM staging across 30 layers.",
+          dram=(-24.80, -10.20, -4.60, -24.80), lds=(0.064, 0.064, 0.128, 0.064), launches=(-60, -25, -30, -60)),
+    _lane("R21_L04", "R21", 4, "HC + RMSNorm + QKV-Gate Persistent Kernel Boundary Elimination",
+          (2, 8), ResourceDomain.LAUNCH_BOUNDARY, "activations_state_overhead",
+          "activations_state_overhead:hc_rmsnorm_qkv_fusion",
+          "Fuses 40L RMSNorm and HC-down projection boundaries into Wave32 register chain.",
+          dram=(-12.40, -5.10, -3.40, -12.40), lds=(0.032, 0.032, 0.064, 0.032), launches=(-80, -30, -40, -80)),
+    _lane("R21_L05", "R21", 5, "MALL-Pinned Hot-Expert L2 Residency & Wave32 Coalesced Gather",
+          (1, 2), ResourceDomain.GDDR_DRAM, "routed_moe_weights", "routed_moe_weights:mall_hot_expert_residency",
+          "Conservative 10% 64 MiB MALL hit credit on residual non-deduped hot routed experts.",
+          dram=(-37.84, -17.14, -1.49, -37.84), launches=(-40, -15, -10, -40)),
+    _lane("R21_L06", "R21", 6, "Prefill 8K Tiled hipBLASLt WMMA Schedule & Scoped Q8 Unpack Pipeline",
+          (3, 5), ResourceDomain.FLOPS, "prefill_8k_pipeline", "prefill_8k_pipeline:tiled_wmma_scoped_unpack",
+          "Strictly Prefill-only pipeline; eliminates redundant BF16 staging & redundant prefill ops.",
+          dram=(0.0, 0.0, -16.40, 0.0), lds=(0.0, 0.0, 0.256, 0.0),
+          gflops=(0.0, 0.0, -1.55, 0.0), launches=(0, 0, -45, 0)),
+    _lane("R21_L07", "R21", 7, "Track B: Dynamic-Bitwidth Q4_K Cold Routed MoE Expert Co-Design",
+          (4,), ResourceDomain.GDDR_DRAM, "routed_moe_weights", "routed_moe_weights:track_b_q4k_cold_experts",
+          "Track B opt-in: applied strictly to post-Track-A residual routed MoE weights.",
+          track=Track.TRACK_B, max_delta_kld=0.006, dram=(-119.20, -53.97, -4.69, -119.20)),
+    _lane("R21_L08", "R21", 8, "Track B: Speculative Sub-Vocab Output Head Shortlist Co-Design",
+          (4,), ResourceDomain.GDDR_DRAM, "target_head_q6k", "target_head_q6k:track_b_subvocab_shortlist",
+          "Track B opt-in: applied strictly to post-Track-A residual Q6_K output head.",
+          track=Track.TRACK_B, max_delta_kld=0.004,
+          dram=(-65.09, -24.56, 0.0, -65.09), gflops=(-0.18, -0.07, 0.0, -0.18)),
+    _lane("R21_L09", "R21", 9, "Linux HIP Graph Capture & Persistent Command-Queue Launch Compaction",
+          (8,), ResourceDomain.LAUNCH_BOUNDARY, "launch_overhead", "launch_overhead:hip_graph_linux_compaction",
+          "STRATA_HIP_GRAPH=1 capture compacts host launch boundaries without claiming DRAM cuts.",
+          launches=(-140, -65, -10, -140)),
+    _lane("R21_L10", "R21", 10, "Cumulative Elimination Ledger & Unified R20+R21 Roofline Audit",
+          (5, 6, 9), ResourceDomain.GOVERNANCE, "governance_audit", "governance:r21_cumulative_elimination_ledger",
+          "Master non-double-counted ledger, Roofline ceiling calculator, and invariant auditor."),
 )
 
 
-# ---------------------------------------------------------------------------
-# Ledger Validation & Roofline Computation
-# ---------------------------------------------------------------------------
-
 @dataclass(frozen=True)
 class RooflineSnapshot:
-    """Computed Roofline metrics for a given regime and lane subset."""
-
     label: str
     regime: str
     dram_mb_per_tok: float
@@ -682,50 +280,34 @@ class RooflineSnapshot:
     pool_residuals_mb: Dict[str, float]
 
 
-def validate_ledger_integrity(
-    lanes: Sequence[LaneContribution] = ALL_20_LANES,
+def _validate_lanes_core(
+    lanes: Sequence[LaneContribution], expected_count: int, wave_label: str
 ) -> List[str]:
-    """Verify strict non-double-counting and Track A/B isolation invariants."""
     errors: List[str] = []
+    if len(lanes) != expected_count:
+        errors.append(f"Expected exactly {expected_count} lanes ({wave_label}), found {len(lanes)}.")
 
-    if len(lanes) != 20:
-        errors.append(f"Expected exactly 20 lanes (R20+R21), found {len(lanes)}.")
-
-    seen_lane_ids = set()
-    seen_claim_keys = set()
+    seen_lane_ids, seen_claim_keys = set(), set()
     for lane in lanes:
         if lane.lane_id in seen_lane_ids:
             errors.append(f"Duplicate lane_id: {lane.lane_id}")
         seen_lane_ids.add(lane.lane_id)
-
         if lane.claim_key in seen_claim_keys:
             errors.append(f"Double-counted claim_key: {lane.claim_key} ({lane.lane_id})")
         seen_claim_keys.add(lane.claim_key)
 
         if lane.track == Track.TRACK_A and lane.max_delta_kld != 0.0:
-            errors.append(
-                f"Track A lane {lane.lane_id} violates Delta-KLD == 0.0 "
-                f"(got {lane.max_delta_kld})."
-            )
+            errors.append(f"Track A lane {lane.lane_id} violates Delta-KLD == 0.0 (got {lane.max_delta_kld}).")
         if lane.track == Track.TRACK_B and lane.max_delta_kld <= 0.0:
-            errors.append(
-                f"Track B lane {lane.lane_id} must declare bounded max_delta_kld > 0.0."
-            )
-
+            errors.append(f"Track B lane {lane.lane_id} must declare bounded max_delta_kld > 0.0.")
         for regime, delta in lane.dram_delta_mb.items():
             if delta > 0.0:
-                errors.append(
-                    f"Lane {lane.lane_id} has positive DRAM delta {delta} in {regime.value}."
-                )
+                errors.append(f"Lane {lane.lane_id} has positive DRAM delta {delta} in {regime.value}.")
 
-    # Check pool non-negativity across every regime (prevents over-claiming any pool)
     for regime, base in REGIME_BASELINES.items():
         pool_sum = round(sum(base.r18_dram_pools_mb.values()), 2)
         if abs(pool_sum - base.r18_dram_mb_per_tok) > 0.02:
-            errors.append(
-                f"Regime {regime.value} pool sum ({pool_sum}) != R18 baseline "
-                f"({base.r18_dram_mb_per_tok})."
-            )
+            errors.append(f"Regime {regime.value} pool sum ({pool_sum}) != R18 baseline ({base.r18_dram_mb_per_tok}).")
         residuals = dict(base.r18_dram_pools_mb)
         for lane in lanes:
             delta = lane.dram_delta_mb.get(regime, 0.0)
@@ -743,8 +325,12 @@ def validate_ledger_integrity(
                     f"Pool '{lane.budget_pool}' over-eliminated in {regime.value} "
                     f"after {lane.lane_id}: {residuals[lane.budget_pool]} MB."
                 )
-
     return errors
+
+
+def validate_ledger_integrity(lanes: Sequence[LaneContribution] = ALL_20_LANES) -> List[str]:
+    """Verify strict non-double-counting and Track A/B isolation invariants."""
+    return _validate_lanes_core(lanes, 20, "R20+R21")
 
 
 def compute_roofline_snapshot(
@@ -758,12 +344,8 @@ def compute_roofline_snapshot(
     """Compute a strictly separated Roofline snapshot for a regime and lane set."""
     base = REGIME_BASELINES[regime]
     residuals = dict(base.r18_dram_pools_mb)
-
-    dram_delta = 0.0
-    lds_delta = 0.0
-    gflops_delta = 0.0
+    dram_delta = lds_delta = gflops_delta = max_kld = 0.0
     launch_delta = 0
-    max_kld = 0.0
 
     for lane in lanes:
         d_dram = lane.dram_delta_mb.get(regime, 0.0)
@@ -775,39 +357,26 @@ def compute_roofline_snapshot(
         launch_delta += lane.launch_delta.get(regime, 0)
         max_kld = max(max_kld, lane.max_delta_kld)
 
-    dram_mb = (
-        round(override_dram_mb, 2)
-        if override_dram_mb is not None
-        else round(base.r18_dram_mb_per_tok + dram_delta, 2)
-    )
+    dram_mb = round(override_dram_mb if override_dram_mb is not None else base.r18_dram_mb_per_tok + dram_delta, 2)
     lds_mb = round(max(0.0, base.r18_lds_mb_per_tok + lds_delta), 3)
     gflops = round(max(0.1, base.r18_gflops_per_tok + gflops_delta), 3)
     launches = max(1, base.r18_launches_per_tok + launch_delta)
 
-    # 1 GB/s = 1,000 MB/s (decimal); 1 TFLOP/s = 1,000 GFLOP/s
     raw_dram_tok_s = (raw_bw_gbs * 1000.0) / dram_mb
     emp_dram_tok_s = (emp_bw_gbs * 1000.0) / dram_mb
     raw_comp_tok_s = (RAW_FP16_TFLOPS * 1000.0) / gflops
     emp_comp_tok_s = (EMP_FP16_TFLOPS * 1000.0) / gflops
 
-    raw_roof = min(raw_dram_tok_s, raw_comp_tok_s)
-    emp_roof = min(emp_dram_tok_s, emp_comp_tok_s)
-    bottleneck = "GDDR6_BW" if raw_dram_tok_s <= raw_comp_tok_s else "FP16_COMPUTE"
-
     return RooflineSnapshot(
-        label=label,
-        regime=regime.value,
-        dram_mb_per_tok=dram_mb,
-        lds_mb_per_tok=lds_mb,
-        gflops_per_tok=gflops,
-        launches_per_tok=launches,
+        label=label, regime=regime.value,
+        dram_mb_per_tok=dram_mb, lds_mb_per_tok=lds_mb, gflops_per_tok=gflops, launches_per_tok=launches,
         raw_dram_ceiling_tok_s=round(raw_dram_tok_s, 2),
         emp_dram_ceiling_tok_s=round(emp_dram_tok_s, 2),
         raw_compute_ceiling_tok_s=round(raw_comp_tok_s, 2),
         emp_compute_ceiling_tok_s=round(emp_comp_tok_s, 2),
-        raw_roofline_tok_s=round(raw_roof, 2),
-        emp_roofline_tok_s=round(emp_roof, 2),
-        bottleneck=bottleneck,
+        raw_roofline_tok_s=round(min(raw_dram_tok_s, raw_comp_tok_s), 2),
+        emp_roofline_tok_s=round(min(emp_dram_tok_s, emp_comp_tok_s), 2),
+        bottleneck="GDDR6_BW" if raw_dram_tok_s <= raw_comp_tok_s else "FP16_COMPUTE",
         max_delta_kld=round(max_kld, 4),
         pool_residuals_mb=residuals,
     )
@@ -821,98 +390,40 @@ def compute_regime_progression(
 ) -> Dict[str, RooflineSnapshot]:
     """Compute R8 -> R18 -> R20 Track A -> R20+R21 Track A -> R20+R21 Track A+B."""
     base = REGIME_BASELINES[regime]
-    r20_track_a = [l for l in lanes if l.wave == "R20" and l.track == Track.TRACK_A]
-    r20_r21_track_a = [l for l in lanes if l.track == Track.TRACK_A]
-    r20_r21_all = list(lanes)
-
+    stages = (
+        ("R8_BASELINE", "R8 Baseline", [], base.r8_dram_mb_per_tok),
+        ("R18_BASELINE", "R18 Baseline", [], None),
+        ("R20_TRACK_A", "R20 Track A (Delta-KLD=0.0)", [l for l in lanes if l.wave == "R20" and l.track == Track.TRACK_A], None),
+        ("R20_R21_TRACK_A", "R20+R21 Track A (Delta-KLD=0.0)", [l for l in lanes if l.track == Track.TRACK_A], None),
+        ("R20_R21_TRACK_AB", "R20+R21 Track A+B (Co-Design)", list(lanes), None),
+    )
     return {
-        "R8_BASELINE": compute_roofline_snapshot(
-            "R8 Baseline",
-            regime,
-            [],
-            raw_bw_gbs=raw_bw_gbs,
-            emp_bw_gbs=emp_bw_gbs,
-            override_dram_mb=base.r8_dram_mb_per_tok,
-        ),
-        "R18_BASELINE": compute_roofline_snapshot(
-            "R18 Baseline",
-            regime,
-            [],
-            raw_bw_gbs=raw_bw_gbs,
-            emp_bw_gbs=emp_bw_gbs,
-        ),
-        "R20_TRACK_A": compute_roofline_snapshot(
-            "R20 Track A (Delta-KLD=0.0)",
-            regime,
-            r20_track_a,
-            raw_bw_gbs=raw_bw_gbs,
-            emp_bw_gbs=emp_bw_gbs,
-        ),
-        "R20_R21_TRACK_A": compute_roofline_snapshot(
-            "R20+R21 Track A (Delta-KLD=0.0)",
-            regime,
-            r20_r21_track_a,
-            raw_bw_gbs=raw_bw_gbs,
-            emp_bw_gbs=emp_bw_gbs,
-        ),
-        "R20_R21_TRACK_AB": compute_roofline_snapshot(
-            "R20+R21 Track A+B (Co-Design)",
-            regime,
-            r20_r21_all,
-            raw_bw_gbs=raw_bw_gbs,
-            emp_bw_gbs=emp_bw_gbs,
-        ),
+        key: compute_roofline_snapshot(
+            label, regime, subset, raw_bw_gbs=raw_bw_gbs, emp_bw_gbs=emp_bw_gbs, override_dram_mb=ovr
+        )
+        for key, label, subset, ovr in stages
     }
 
-
-# ---------------------------------------------------------------------------
-# Hard Invariant Directory Auditor
-# ---------------------------------------------------------------------------
 
 CPP_HEADER_EXTS = {".h", ".hpp", ".hh", ".cuh"}
 CPP_SOURCE_EXTS = {".h", ".hpp", ".hh", ".cuh", ".c", ".cc", ".cpp", ".cu", ".hip"}
 
 FORBIDDEN_ENV_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    (
-        "FORBIDDEN_STATIC_CONST_GETENV",
-        re.compile(r"\bstatic\s+const\b[^;\n]*\b(?:std::)?getenv\s*\("),
-    ),
-    (
-        "FORBIDDEN_RAW_ATOI_GETENV",
-        re.compile(r"\b(?:std::)?atoi\s*\(\s*(?:std::)?getenv\s*\("),
-    ),
-    (
-        "FORBIDDEN_GPU_MAX_HW_QUEUES",
-        re.compile(r"\bGPU_MAX_HW_QUEUES\b"),
-    ),
+    ("FORBIDDEN_STATIC_CONST_GETENV", re.compile(r"\bstatic\s+const\b[^;\n]*\b(?:std::)?getenv\s*\(")),
+    ("FORBIDDEN_RAW_ATOI_GETENV", re.compile(r"\b(?:std::)?atoi\s*\(\s*(?:std::)?getenv\s*\(")),
+    ("FORBIDDEN_GPU_MAX_HW_QUEUES", re.compile(r"\bGPU_MAX_HW_QUEUES\b")),
 )
-
 UNCHECKED_DPP_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    (
-        "UNCHECKED_DPP_BOUND_CTRL_FALSE",
-        re.compile(r"\bbound_ctrl\s*[:=]\s*(?:false|0)\b", re.IGNORECASE),
-    ),
-    (
-        "UNCHECKED_DPP_BUILTIN_FALSE",
-        re.compile(
-            r"__builtin_amdgcn_mov_dpp\s*\([^;\n]*,\s*(?:false|0)\s*\)",
-            re.IGNORECASE,
-        ),
-    ),
+    ("UNCHECKED_DPP_BOUND_CTRL_FALSE", re.compile(r"\bbound_ctrl\s*[:=]\s*(?:false|0)\b", re.IGNORECASE)),
+    ("UNCHECKED_DPP_BUILTIN_FALSE", re.compile(r"__builtin_amdgcn_mov_dpp\s*\([^;\n]*,\s*(?:false|0)\s*\)", re.IGNORECASE)),
 )
-
-# Every rule below requires at least one literal anchor on the same line.
-# This rejects ordinary lines before the five complete pattern checks.
 AUDIT_ANCHOR_RE = re.compile(r"getenv|GPU_MAX_HW_QUEUES|bound_ctrl|__builtin_amdgcn_mov_dpp", re.IGNORECASE)
 CPP_LEXER_SPECIAL_RE = re.compile(r"""[/"']""")
-
 PRAGMA_ONCE_RE = re.compile(r"^\s*#\s*pragma\s+once\b", re.MULTILINE)
 
 
 @dataclass(frozen=True)
 class AuditViolation:
-    """Single hard-invariant violation found during directory audit."""
-
     rule_id: str
     file_path: str
     line: int
@@ -921,8 +432,6 @@ class AuditViolation:
 
 @dataclass(frozen=True)
 class DirectoryAuditReport:
-    """Summary of hard-invariant audit over a target directory."""
-
     target_dir: str
     scanned_files: int
     checked_headers: int
@@ -936,88 +445,57 @@ class DirectoryAuditReport:
 def _strip_cpp_comments_preserve_lines(source: str) -> str:
     """Replace C/C++ comments with spaces while preserving line numbers."""
     result: List[str] = []
-    i = 0
-    n = len(source)
-    in_line_comment = False
-    in_block_comment = False
-    in_string = False
-    in_char = False
+    i, n = 0, len(source)
+    state = "code"  # "code" | "line" | "block" | '"' | "'"
 
     while i < n:
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
 
-        if in_line_comment:
+        if state == "line":
             if ch == "\n":
-                in_line_comment = False
+                state = "code"
                 result.append("\n")
             else:
                 result.append(" ")
             i += 1
-            continue
-
-        if in_block_comment:
+        elif state == "block":
             if ch == "*" and nxt == "/":
-                in_block_comment = False
+                state = "code"
                 result.append("  ")
                 i += 2
-            elif ch == "\n":
-                result.append("\n")
+            else:
+                result.append("\n" if ch == "\n" else " ")
+                i += 1
+        elif state in ('"', "'"):
+            result.append(ch)
+            if ch == "\\" and i + 1 < n:
+                result.append(nxt)
+                i += 2
+            else:
+                if ch == state:
+                    state = "code"
+                i += 1
+        else:
+            special = CPP_LEXER_SPECIAL_RE.search(source, i)
+            if special is None:
+                result.append(source[i:])
+                break
+            if special.start() > i:
+                result.append(source[i:special.start()])
+                i = special.start()
+                continue
+            if ch == "/" and nxt in ("/", "*"):
+                state = "line" if nxt == "/" else "block"
+                result.append("  ")
+                i += 2
+            elif ch in ('"', "'"):
+                state = ch
+                result.append(ch)
                 i += 1
             else:
-                result.append(" ")
+                result.append(ch)
                 i += 1
-            continue
-
-        if in_string:
-            result.append(ch)
-            if ch == "\\" and i + 1 < n:
-                result.append(nxt)
-                i += 2
-                continue
-            if ch == '"':
-                in_string = False
-            i += 1
-            continue
-
-        if in_char:
-            result.append(ch)
-            if ch == "\\" and i + 1 < n:
-                result.append(nxt)
-                i += 2
-                continue
-            if ch == "'":
-                in_char = False
-            i += 1
-            continue
-
-        special = CPP_LEXER_SPECIAL_RE.search(source, i)
-        if special is None:
-            result.append(source[i:])
-            break
-        if special.start() > i:
-            result.append(source[i:special.start()])
-            i = special.start()
-            continue
-        if ch == "/" and nxt == "/":
-            in_line_comment = True
-            result.append("  ")
-            i += 2
-        elif ch == "/" and nxt == "*":
-            in_block_comment = True
-            result.append("  ")
-            i += 2
-        elif ch == '"':
-            in_string = True
-            result.append(ch)
-            i += 1
-        elif ch == "'":
-            in_char = True
-            result.append(ch)
-            i += 1
-        else:
-            result.append(ch)
-            i += 1
 
     return "".join(result)
 
@@ -1029,11 +507,7 @@ def audit_directory(target_dir: str | Path) -> DirectoryAuditReport:
         raise FileNotFoundError(f"Audit target directory does not exist: {root}")
 
     violations: List[AuditViolation] = []
-    scanned_files = 0
-    checked_headers = 0
-    forbidden_env_count = 0
-    unchecked_dpp_count = 0
-    missing_pragma_once_count = 0
+    scanned_files = checked_headers = forbidden_env_count = unchecked_dpp_count = missing_pragma_once_count = 0
 
     for path in sorted(root.rglob("*")):
         ext = path.suffix.lower()
@@ -1049,108 +523,66 @@ def audit_directory(target_dir: str | Path) -> DirectoryAuditReport:
             continue
 
         cleaned = _strip_cpp_comments_preserve_lines(raw_text)
-        lines = cleaned.splitlines()
         rel_path = str(path.relative_to(root))
 
         if ext in CPP_HEADER_EXTS:
             checked_headers += 1
             if not PRAGMA_ONCE_RE.search(cleaned):
                 missing_pragma_once_count += 1
-                violations.append(
-                    AuditViolation(
-                        rule_id="MISSING_PRAGMA_ONCE",
-                        file_path=rel_path,
-                        line=1,
-                        snippet="Header missing `#pragma once` directive",
-                    )
-                )
+                violations.append(AuditViolation("MISSING_PRAGMA_ONCE", rel_path, 1, "Header missing `#pragma once` directive"))
 
-        for idx, line_text in enumerate(lines, start=1):
+        for idx, line_text in enumerate(cleaned.splitlines(), start=1):
             if not AUDIT_ANCHOR_RE.search(line_text):
                 continue
+            snippet = line_text.strip()[:120]
             for rule_id, pattern in FORBIDDEN_ENV_PATTERNS:
                 if pattern.search(line_text):
                     forbidden_env_count += 1
-                    violations.append(
-                        AuditViolation(
-                            rule_id=rule_id,
-                            file_path=rel_path,
-                            line=idx,
-                            snippet=line_text.strip()[:120],
-                        )
-                    )
+                    violations.append(AuditViolation(rule_id, rel_path, idx, snippet))
             for rule_id, pattern in UNCHECKED_DPP_PATTERNS:
                 if pattern.search(line_text):
                     unchecked_dpp_count += 1
-                    violations.append(
-                        AuditViolation(
-                            rule_id=rule_id,
-                            file_path=rel_path,
-                            line=idx,
-                            snippet=line_text.strip()[:120],
-                        )
-                    )
+                    violations.append(AuditViolation(rule_id, rel_path, idx, snippet))
 
     return DirectoryAuditReport(
-        target_dir=str(root),
-        scanned_files=scanned_files,
-        checked_headers=checked_headers,
-        forbidden_env_count=forbidden_env_count,
-        unchecked_dpp_count=unchecked_dpp_count,
-        missing_pragma_once_count=missing_pragma_once_count,
-        passed=len(violations) == 0,
-        violations=tuple(violations),
+        str(root), scanned_files, checked_headers, forbidden_env_count,
+        unchecked_dpp_count, missing_pragma_once_count, not violations, tuple(violations),
     )
 
 
-# ---------------------------------------------------------------------------
-# Formatting & CLI
-# ---------------------------------------------------------------------------
-
-def format_summary(
+def _format_summary_core(
+    header: str,
+    target_line: str,
+    lanes: Sequence[LaneContribution],
     regimes: Sequence[Regime],
-    raw_bw_gbs: float = RAW_GDDR6_BW_GBS,
-    emp_bw_gbs: float = EMP_GDDR6_BW_GBS,
-    audit_report: Optional[DirectoryAuditReport] = None,
+    stage_keys: Sequence[str],
+    stage_width: int,
+    prog_fn: Callable[..., Dict[str, RooflineSnapshot]],
+    raw_bw_gbs: float,
+    emp_bw_gbs: float,
+    audit_report: Optional[DirectoryAuditReport],
 ) -> str:
-    """Format a human-readable Roofline & 20-lane cumulative ledger summary."""
-    lines: List[str] = []
-    lines.append(
-        "=== R21 Lane 10: Cumulative Elimination Ledger & Unified R20+R21 Roofline Audit ==="
-    )
-    lines.append(
-        f"Target: RX 7800 XT (gfx1101) | Raw GDDR6: {raw_bw_gbs:.1f} GB/s | "
-        f"Emp GDDR6: {emp_bw_gbs:.1f} GB/s | FP16: {RAW_FP16_TFLOPS:.1f} TFLOP/s"
-    )
-    lines.append(
-        f"Cataloged Lanes: {len(ALL_20_LANES)} "
-        f"(Track A Exact: {sum(1 for l in ALL_20_LANES if l.track == Track.TRACK_A)}, "
-        f"Track B Co-Design: {sum(1 for l in ALL_20_LANES if l.track == Track.TRACK_B)})"
-    )
-    lines.append("")
-
+    track_a = sum(1 for l in lanes if l.track == Track.TRACK_A)
+    track_b = sum(1 for l in lanes if l.track == Track.TRACK_B)
+    lines: List[str] = [
+        header,
+        target_line,
+        f"Cataloged Lanes: {len(lanes)} (Track A Exact: {track_a}, Track B Co-Design: {track_b})",
+        "",
+    ]
     for regime in regimes:
-        prog = compute_regime_progression(
-            regime, raw_bw_gbs=raw_bw_gbs, emp_bw_gbs=emp_bw_gbs
-        )
+        prog = prog_fn(regime, raw_bw_gbs=raw_bw_gbs, emp_bw_gbs=emp_bw_gbs)
         lines.append(f"[{regime.value}] Roofline Progression (Target: {REGIME_BASELINES[regime].target_tok_s:.0f} tok/s)")
         lines.append(
-            f"  {'Stage':<34} {'DRAM MB/t':>10} {'LDS MB/t':>9} {'GFLOP/t':>8} "
+            f"  {'Stage':<{stage_width}} {'DRAM MB/t':>10} {'LDS MB/t':>9} {'GFLOP/t':>8} "
             f"{'Launch':>7} {'Raw tok/s':>10} {'Emp tok/s':>10} {'Bound':<12}"
         )
-        for key in (
-            "R8_BASELINE",
-            "R18_BASELINE",
-            "R20_TRACK_A",
-            "R20_R21_TRACK_A",
-            "R20_R21_TRACK_AB",
-        ):
+        for key in stage_keys:
             s = prog[key]
             lines.append(
-                f"  {s.label:<34} {s.dram_mb_per_tok:>10.2f} {s.lds_mb_per_tok:>9.3f} "
+                f"  {s.label:<{stage_width}} {s.dram_mb_per_tok:>10.2f} {s.lds_mb_per_tok:>9.3f} "
                 f"{s.gflops_per_tok:>8.2f} {s.launches_per_tok:>7d} "
-                f"{s.raw_roofline_tok_s:>10.2f} {s.emp_roofline_tok_s:>10.2f} "
-                f"{s.bottleneck:<12}"
+                f"{s.raw_roofline_tok_s:>10.2f} {s.emp_roofline_tok_s:>10.2f} {s.bottleneck:<12}"
             )
         lines.append("")
 
@@ -1166,63 +598,42 @@ def format_summary(
         )
         for v in audit_report.violations[:20]:
             lines.append(f"  - [{v.rule_id}] {v.file_path}:{v.line}: {v.snippet}")
-
     return "\n".join(lines)
 
 
-def build_json_payload(
+def _build_json_payload_core(
+    lanes: Sequence[LaneContribution],
+    validate_fn: Callable[[Sequence[LaneContribution]], List[str]],
+    prog_fn: Callable[..., Dict[str, RooflineSnapshot]],
+    hardware: Dict[str, object],
     regimes: Sequence[Regime],
-    raw_bw_gbs: float = RAW_GDDR6_BW_GBS,
-    emp_bw_gbs: float = EMP_GDDR6_BW_GBS,
-    audit_report: Optional[DirectoryAuditReport] = None,
+    raw_bw_gbs: float,
+    emp_bw_gbs: float,
+    audit_report: Optional[DirectoryAuditReport],
 ) -> Dict[str, object]:
-    """Serialize full 20-lane ledger, Roofline progression, and audit report."""
-    integrity_errors = validate_ledger_integrity(ALL_20_LANES)
+    integrity_errors = validate_fn(lanes)
     regimes_out = {
-        r.value: {
-            k: asdict(v)
-            for k, v in compute_regime_progression(
-                r, raw_bw_gbs=raw_bw_gbs, emp_bw_gbs=emp_bw_gbs
-            ).items()
-        }
+        r.value: {k: asdict(v) for k, v in prog_fn(r, raw_bw_gbs=raw_bw_gbs, emp_bw_gbs=emp_bw_gbs).items()}
         for r in regimes
     }
     lanes_out = [
         {
-            "lane_id": l.lane_id,
-            "wave": l.wave,
-            "lane_number": l.lane_number,
-            "name": l.name,
-            "track": l.track.value,
-            "max_delta_kld": l.max_delta_kld,
-            "pillars": list(l.pillars),
-            "primary_domain": l.primary_domain.value,
-            "budget_pool": l.budget_pool,
-            "claim_key": l.claim_key,
+            "lane_id": l.lane_id, "wave": l.wave, "lane_number": l.lane_number, "name": l.name,
+            "track": l.track.value, "max_delta_kld": l.max_delta_kld, "pillars": list(l.pillars),
+            "primary_domain": l.primary_domain.value, "budget_pool": l.budget_pool, "claim_key": l.claim_key,
             "dram_delta_mb": {r.value: v for r, v in l.dram_delta_mb.items()},
             "lds_delta_mb": {r.value: v for r, v in l.lds_delta_mb.items()},
             "gflops_delta": {r.value: v for r, v in l.gflops_delta.items()},
             "launch_delta": {r.value: v for r, v in l.launch_delta.items()},
-            "default_off": l.default_off,
-            "notes": l.notes,
+            "default_off": l.default_off, "notes": l.notes,
         }
-        for l in ALL_20_LANES
+        for l in lanes
     ]
-
     payload: Dict[str, object] = {
-        "hardware": {
-            "gpu": "AMD Radeon RX 7800 XT (gfx1101)",
-            "rocm": "10.2",
-            "raw_gddr6_bw_gbs": raw_bw_gbs,
-            "emp_gddr6_bw_gbs": emp_bw_gbs,
-            "raw_fp16_tflops": RAW_FP16_TFLOPS,
-            "emp_fp16_tflops": EMP_FP16_TFLOPS,
-            "mall_mib": MALL_SIZE_MIB,
-            "headless_cap_mib": VRAM_HEADLESS_CAP_MIB,
-        },
-        "integrity_passed": len(integrity_errors) == 0,
+        "hardware": hardware,
+        "integrity_passed": not integrity_errors,
         "integrity_errors": integrity_errors,
-        "lane_count": len(ALL_20_LANES),
+        "lane_count": len(lanes),
         "lanes": lanes_out,
         "regimes": regimes_out,
     }
@@ -1234,79 +645,92 @@ def build_json_payload(
     return payload
 
 
-def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="R21 Lane 10 Cumulative Elimination Ledger & Roofline Auditor."
-    )
-    parser.add_argument(
-        "--summary",
-        action="store_true",
-        help="Print human-readable 20-lane Roofline summary.",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit full machine-readable JSON ledger.",
-    )
-    parser.add_argument(
-        "--regime",
-        choices=["ALL", "T1", "T3", "PREFILL_8K", "DECODE_32K"],
-        default="ALL",
-        help="Select inference regime (default: ALL).",
-    )
-    parser.add_argument(
-        "--bandwidth-gbs",
-        type=float,
-        default=RAW_GDDR6_BW_GBS,
-        help=f"Override raw GDDR6 bandwidth in GB/s (default: {RAW_GDDR6_BW_GBS}).",
-    )
-    parser.add_argument(
-        "--audit-dir",
-        type=str,
-        default=None,
-        help="Audit target directory for hard invariants (env, DPP, #pragma once).",
-    )
-    parser.add_argument(
-        "--verify-invariants",
-        action="store_true",
-        help="Verify internal ledger invariants and exit non-zero on failure.",
-    )
+def _parse_ledger_args(
+    description: str, lane_count: int, argv: Optional[Sequence[str]] = None, *, include_emp_bw: bool = False
+) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--summary", action="store_true", help=f"Print human-readable {lane_count}-lane Roofline summary.")
+    parser.add_argument("--json", action="store_true", help="Emit full machine-readable JSON ledger.")
+    parser.add_argument("--regime", choices=["ALL", "T1", "T3", "PREFILL_8K", "DECODE_32K"], default="ALL",
+                        help="Select inference regime (default: ALL).")
+    parser.add_argument("--bandwidth-gbs", type=float, default=RAW_GDDR6_BW_GBS,
+                        help=f"Override raw GDDR6 bandwidth in GB/s (default: {RAW_GDDR6_BW_GBS}).")
+    if include_emp_bw:
+        parser.add_argument("--emp-bandwidth-gbs", type=float, default=EMP_GDDR6_BW_GBS,
+                            help=f"Override empirical GDDR6 bandwidth in GB/s (default: {EMP_GDDR6_BW_GBS}).")
+    parser.add_argument("--audit-dir", type=str, default=None,
+                        help="Audit target directory for hard invariants (env, DPP, #pragma once).")
+    parser.add_argument("--verify-invariants", action="store_true",
+                        help="Verify internal ledger invariants and exit non-zero on failure.")
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = parse_args(argv)
+def _run_ledger_cli(
+    args: argparse.Namespace,
+    lanes: Sequence[LaneContribution],
+    validate_fn: Callable[[Sequence[LaneContribution]], List[str]],
+    json_fn: Callable[..., Dict[str, object]],
+    summary_fn: Callable[..., str],
+    emp_bw_gbs: float = EMP_GDDR6_BW_GBS,
+) -> int:
     regimes = list(Regime) if args.regime == "ALL" else [Regime(args.regime)]
-
-    integrity_errors = validate_ledger_integrity(ALL_20_LANES)
+    integrity_errors = validate_fn(lanes)
     if integrity_errors:
         for err in integrity_errors:
             print(f"[LEDGER ERROR] {err}", file=sys.stderr)
         return 1
 
-    audit_report: Optional[DirectoryAuditReport] = None
-    if args.audit_dir is not None:
-        audit_report = audit_directory(args.audit_dir)
-
+    audit_report = audit_directory(args.audit_dir) if args.audit_dir is not None else None
+    kwargs = {"raw_bw_gbs": args.bandwidth_gbs, "emp_bw_gbs": emp_bw_gbs, "audit_report": audit_report}
     if args.json:
-        payload = build_json_payload(
-            regimes,
-            raw_bw_gbs=args.bandwidth_gbs,
-            audit_report=audit_report,
-        )
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(json_fn(regimes, **kwargs), indent=2))
     else:
-        print(
-            format_summary(
-                regimes,
-                raw_bw_gbs=args.bandwidth_gbs,
-                audit_report=audit_report,
-            )
-        )
+        print(summary_fn(regimes, **kwargs))
+    return 2 if (audit_report is not None and not audit_report.passed) else 0
 
-    if audit_report is not None and not audit_report.passed:
-        return 2
-    return 0
+
+def format_summary(
+    regimes: Sequence[Regime],
+    raw_bw_gbs: float = RAW_GDDR6_BW_GBS,
+    emp_bw_gbs: float = EMP_GDDR6_BW_GBS,
+    audit_report: Optional[DirectoryAuditReport] = None,
+) -> str:
+    """Format a human-readable Roofline & 20-lane cumulative ledger summary."""
+    return _format_summary_core(
+        "=== R21 Lane 10: Cumulative Elimination Ledger & Unified R20+R21 Roofline Audit ===",
+        f"Target: RX 7800 XT (gfx1101) | Raw GDDR6: {raw_bw_gbs:.1f} GB/s | "
+        f"Emp GDDR6: {emp_bw_gbs:.1f} GB/s | FP16: {RAW_FP16_TFLOPS:.1f} TFLOP/s",
+        ALL_20_LANES, regimes,
+        ("R8_BASELINE", "R18_BASELINE", "R20_TRACK_A", "R20_R21_TRACK_A", "R20_R21_TRACK_AB"),
+        34, compute_regime_progression, raw_bw_gbs, emp_bw_gbs, audit_report,
+    )
+
+
+def build_json_payload(
+    regimes: Sequence[Regime],
+    raw_bw_gbs: float = RAW_GDDR6_BW_GBS,
+    emp_bw_gbs: float = EMP_GDDR6_BW_GBS,
+    audit_report: Optional[DirectoryAuditReport] = None,
+) -> Dict[str, object]:
+    """Serialize full 20-lane ledger, Roofline progression, and audit report."""
+    hardware: Dict[str, object] = {
+        "gpu": "AMD Radeon RX 7800 XT (gfx1101)", "rocm": "10.2",
+        "raw_gddr6_bw_gbs": raw_bw_gbs, "emp_gddr6_bw_gbs": emp_bw_gbs,
+        "raw_fp16_tflops": RAW_FP16_TFLOPS, "emp_fp16_tflops": EMP_FP16_TFLOPS,
+        "mall_mib": MALL_SIZE_MIB, "headless_cap_mib": VRAM_HEADLESS_CAP_MIB,
+    }
+    return _build_json_payload_core(
+        ALL_20_LANES, validate_ledger_integrity, compute_regime_progression,
+        hardware, regimes, raw_bw_gbs, emp_bw_gbs, audit_report,
+    )
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    return _parse_ledger_args("R21 Lane 10 Cumulative Elimination Ledger & Roofline Auditor.", 20, argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    return _run_ledger_cli(parse_args(argv), ALL_20_LANES, validate_ledger_integrity, build_json_payload, format_summary)
 
 
 if __name__ == "__main__":

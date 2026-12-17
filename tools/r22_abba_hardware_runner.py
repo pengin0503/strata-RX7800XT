@@ -107,446 +107,84 @@ class FlagSpec:
         }
 
 
+def _flag(
+    arm_id: str, env_var: str, round_id: str, lane: str, track: str, desc: str,
+    *, enabled: str = "1", default: str = "0", exact_q8: bool = False,
+    lossy_q8: bool = False, conflicts: Tuple[str, ...] = (),
+) -> FlagSpec:
+    return FlagSpec(arm_id, env_var, enabled, default, round_id, lane, track, desc, exact_q8, lossy_q8, conflicts)
+
+
+_EXACT_Q8_KW = {"exact_q8": True, "conflicts": ("hc-lossy-q8",)}
+
 # Master R20 + R21 + R22 (plus core R8-R19 baseline) opt-in flag catalog.
 FLAG_CATALOG: Tuple[FlagSpec, ...] = (
     # --- Core RX 7800 XT Opt-Ins (R8-R19) ---
-    FlagSpec(
-        arm_id="hip-bf16-short-w32",
-        env_var="STRATA_HIP_BF16_SHORT_W32",
-        enabled_value="1",
-        default_value="0",
-        round_id="R8",
-        lane="R8_CORE",
-        track="A",
-        description="RDNA3 Wave32 short-vector BF16 HIP kernel path",
-    ),
-    FlagSpec(
-        arm_id="hip-mmvq-il-rdna3",
-        env_var="STRATA_HIP_MMVQ_IL_RDNA3",
-        enabled_value="1",
-        default_value="0",
-        round_id="R9",
-        lane="R9_CORE",
-        track="A",
-        description="RDNA3 interleaved MMVQ decode kernel",
-    ),
-    FlagSpec(
-        arm_id="q8-inplace",
-        env_var="STRATA_Q8_INPLACE",
-        enabled_value="1",
-        default_value="0",
-        round_id="R10",
-        lane="R10_CORE",
-        track="A",
-        description="In-place exact Q8 activation quantization (PR #9013)",
-        exact_q8=True,
-        conflicts_with=("hc-lossy-q8",),
-    ),
-    FlagSpec(
-        arm_id="hip-graph-linux",
-        env_var="STRATA_HIP_GRAPH",
-        enabled_value="1",
-        default_value="0",
-        round_id="R11",
-        lane="R11_CORE",
-        track="A",
-        description="Linux ROCm HIP Graph decode capture",
-    ),
-    FlagSpec(
-        arm_id="mall-prefetch-l2",
-        env_var="STRATA_MALL_PREFETCH",
-        enabled_value="1",
-        default_value="0",
-        round_id="R12",
-        lane="R12_CORE",
-        track="A",
-        description="64 MiB Infinity Cache (MALL) prefetch hints",
-    ),
-    FlagSpec(
-        arm_id="prefill-auto-16k",
-        env_var="STRATA_PREFILL_CHUNK",
-        enabled_value="16384",
-        default_value="4096",
-        round_id="R13",
-        lane="R13_CORE",
-        track="A",
-        description="16K prefill chunking for gfx1101 hipBLASLt",
-    ),
-    FlagSpec(
-        arm_id="hc-lossy-q8",
-        env_var="STRATA_HC_Q8",
-        enabled_value="1",
-        default_value="0",
-        round_id="R14",
-        lane="R14_CORE",
-        track="B",
-        description="Lossy Q8 hyper-connection path (mutually exclusive with exact Q8)",
-        lossy_q8=True,
-        conflicts_with=("q8-inplace", "hc-up-exact-q8", "hc-up-compact-q8"),
-    ),
-    FlagSpec(
-        arm_id="hc-up-exact-q8",
-        env_var="STRATA_HC_UP_EXACT_Q8",
-        enabled_value="1",
-        default_value="0",
-        round_id="R15",
-        lane="R15_CORE",
-        track="A",
-        description="Exact Q8 upward hyper-connection path",
-        exact_q8=True,
-        conflicts_with=("hc-lossy-q8",),
-    ),
-    FlagSpec(
-        arm_id="hc-up-compact-q8",
-        env_var="STRATA_HC_UP_COMPACT_Q8",
-        enabled_value="1",
-        default_value="0",
-        round_id="R16",
-        lane="R16_CORE",
-        track="A",
-        description="Compact exact Q8 upward hyper-connection slab",
-        exact_q8=True,
-        conflicts_with=("hc-lossy-q8",),
-    ),
-    FlagSpec(
-        arm_id="mtp-round-chain",
-        env_var="STRATA_MTP_ROUND_CHAIN",
-        enabled_value="1",
-        default_value="0",
-        round_id="R17",
-        lane="R17_CORE",
-        track="A",
-        description="MTP multi-round chained decode dispatch",
-    ),
-    FlagSpec(
-        arm_id="mtp-tail-relay",
-        env_var="STRATA_MTP_TAIL_RELAY",
-        enabled_value="1",
-        default_value="0",
-        round_id="R18",
-        lane="R18_CORE",
-        track="A",
-        description="MTP tail relay overlapping verify & draft",
-    ),
-    FlagSpec(
-        arm_id="r19-adaptive-spec-depth",
-        env_var="STRATA_R19_ADAPTIVE_SPEC_DEPTH",
-        enabled_value="1",
-        default_value="0",
-        round_id="R19",
-        lane="R19_CORE",
-        track="A",
-        description="Adaptive speculative depth controller (exact verification)",
-    ),
-    FlagSpec(
-        arm_id="r19-kv-int8-zero-spill",
-        env_var="STRATA_KV_INT8_ZERO_SPILL",
-        enabled_value="1",
-        default_value="0",
-        round_id="R19",
-        lane="R19_CORE",
-        track="B",
-        description="INT8 KV cache zero-spill mode (PR #9012)",
-    ),
+    _flag("hip-bf16-short-w32", "STRATA_HIP_BF16_SHORT_W32", "R8", "R8_CORE", "A", "RDNA3 Wave32 short-vector BF16 HIP kernel path"),
+    _flag("hip-mmvq-il-rdna3", "STRATA_HIP_MMVQ_IL_RDNA3", "R9", "R9_CORE", "A", "RDNA3 interleaved MMVQ decode kernel"),
+    _flag("q8-inplace", "STRATA_Q8_INPLACE", "R10", "R10_CORE", "A", "In-place exact Q8 activation quantization (PR #9013)", **_EXACT_Q8_KW),
+    _flag("hip-graph-linux", "STRATA_HIP_GRAPH", "R11", "R11_CORE", "A", "Linux ROCm HIP Graph decode capture"),
+    _flag("mall-prefetch-l2", "STRATA_MALL_PREFETCH", "R12", "R12_CORE", "A", "64 MiB Infinity Cache (MALL) prefetch hints"),
+    _flag("prefill-auto-16k", "STRATA_PREFILL_CHUNK", "R13", "R13_CORE", "A", "16K prefill chunking for gfx1101 hipBLASLt", enabled="16384", default="4096"),
+    _flag("hc-lossy-q8", "STRATA_HC_Q8", "R14", "R14_CORE", "B", "Lossy Q8 hyper-connection path (mutually exclusive with exact Q8)", lossy_q8=True, conflicts=("q8-inplace", "hc-up-exact-q8", "hc-up-compact-q8")),
+    _flag("hc-up-exact-q8", "STRATA_HC_UP_EXACT_Q8", "R15", "R15_CORE", "A", "Exact Q8 upward hyper-connection path", **_EXACT_Q8_KW),
+    _flag("hc-up-compact-q8", "STRATA_HC_UP_COMPACT_Q8", "R16", "R16_CORE", "A", "Compact exact Q8 upward hyper-connection slab", **_EXACT_Q8_KW),
+    _flag("mtp-round-chain", "STRATA_MTP_ROUND_CHAIN", "R17", "R17_CORE", "A", "MTP multi-round chained decode dispatch"),
+    _flag("mtp-tail-relay", "STRATA_MTP_TAIL_RELAY", "R18", "R18_CORE", "A", "MTP tail relay overlapping verify & draft"),
+    _flag("r19-adaptive-spec-depth", "STRATA_R19_ADAPTIVE_SPEC_DEPTH", "R19", "R19_CORE", "A", "Adaptive speculative depth controller (exact verification)"),
+    _flag("r19-kv-int8-zero-spill", "STRATA_KV_INT8_ZERO_SPILL", "R19", "R19_CORE", "B", "INT8 KV cache zero-spill mode (PR #9012)"),
     # --- R20 Opt-In Flags ---
-    FlagSpec(
-        arm_id="r20-gdn-compact-q8",
-        env_var="STRATA_R20_GDN_COMPACT_Q8",
-        enabled_value="1",
-        default_value="0",
-        round_id="R20",
-        lane="R20_L01",
-        track="A",
-        description="GDN 30L compact Q8_0 static weight slab (-300.53 MB/tok T1)",
-        exact_q8=True,
-        conflicts_with=("hc-lossy-q8",),
-    ),
-    FlagSpec(
-        arm_id="r20-q6-head-prune",
-        env_var="STRATA_R20_Q6_HEAD_PRUNE",
-        enabled_value="1",
-        default_value="0",
-        round_id="R20",
-        lane="R20_L02",
-        track="A",
-        description="Q6_K output head exact Cauchy-Schwarz norm pruner",
-    ),
-    FlagSpec(
-        arm_id="r20-moe-cross-row-dma",
-        env_var="STRATA_R20_MOE_CROSS_ROW_DMA",
-        enabled_value="1",
-        default_value="0",
-        round_id="R20",
-        lane="R20_L03",
-        track="A",
-        description="Cross-row MoE expert dedup & async DMA",
-    ),
-    FlagSpec(
-        arm_id="r20-moe-shared-fusion",
-        env_var="STRATA_R20_MOE_SHARED_FUSION",
-        enabled_value="1",
-        default_value="0",
-        round_id="R20",
-        lane="R20_L04",
-        track="A",
-        description="MoE shared + routed combine epilogue fusion (-80 launches/tok)",
-    ),
-    FlagSpec(
-        arm_id="r20-prefill-decode-arena",
-        env_var="STRATA_R20_ARENA_PLANNER",
-        enabled_value="1",
-        default_value="0",
-        round_id="R20",
-        lane="R20_L05",
-        track="A",
-        description="Prefill vs decode VRAM residency arena planner",
-    ),
-    FlagSpec(
-        arm_id="r20-spec-tree-codesign",
-        env_var="STRATA_R20_SPEC_TREE_CODESIGN",
-        enabled_value="1",
-        default_value="0",
-        round_id="R20",
-        lane="R20_L06",
-        track="B",
-        description="Adaptive speculative horizon & cutoff co-design",
-    ),
-    FlagSpec(
-        arm_id="r20-qsa-kv-hot-window",
-        env_var="STRATA_R20_QSA_KV_HOT_WINDOW",
-        enabled_value="1",
-        default_value="0",
-        round_id="R20",
-        lane="R20_L07",
-        track="B",
-        description="Long-context QSA 2-tier INT8 KV hot window",
-    ),
-    FlagSpec(
-        arm_id="r20-fa-w32-fused",
-        env_var="STRATA_R20_FA_W32_FUSED",
-        enabled_value="1",
-        default_value="0",
-        round_id="R20",
-        lane="R20_FA",
-        track="A",
-        description="RDNA3 Wave32 fused flash-attention decode path",
-    ),
+    _flag("r20-gdn-compact-q8", "STRATA_R20_GDN_COMPACT_Q8", "R20", "R20_L01", "A", "GDN 30L compact Q8_0 static weight slab (-300.53 MB/tok T1)", **_EXACT_Q8_KW),
+    _flag("r20-q6-head-prune", "STRATA_R20_Q6_HEAD_PRUNE", "R20", "R20_L02", "A", "Q6_K output head exact Cauchy-Schwarz norm pruner"),
+    _flag("r20-moe-cross-row-dma", "STRATA_R20_MOE_CROSS_ROW_DMA", "R20", "R20_L03", "A", "Cross-row MoE expert dedup & async DMA"),
+    _flag("r20-moe-shared-fusion", "STRATA_R20_MOE_SHARED_FUSION", "R20", "R20_L04", "A", "MoE shared + routed combine epilogue fusion (-80 launches/tok)"),
+    _flag("r20-prefill-decode-arena", "STRATA_R20_ARENA_PLANNER", "R20", "R20_L05", "A", "Prefill vs decode VRAM residency arena planner"),
+    _flag("r20-spec-tree-codesign", "STRATA_R20_SPEC_TREE_CODESIGN", "R20", "R20_L06", "B", "Adaptive speculative horizon & cutoff co-design"),
+    _flag("r20-qsa-kv-hot-window", "STRATA_R20_QSA_KV_HOT_WINDOW", "R20", "R20_L07", "B", "Long-context QSA 2-tier INT8 KV hot window"),
+    _flag("r20-fa-w32-fused", "STRATA_R20_FA_W32_FUSED", "R20", "R20_FA", "A", "RDNA3 Wave32 fused flash-attention decode path"),
     # --- R21 Opt-In Flags ---
-    FlagSpec(
-        arm_id="r21-gdn-state-vgpr-fuse",
-        env_var="STRATA_R21_GDN_STATE_VGPR_FUSE",
-        enabled_value="1",
-        default_value="0",
-        round_id="R21",
-        lane="R21_L01",
-        track="A",
-        description="GDN state in-place Wave32 VGPR + Conv1D fusion",
-    ),
-    FlagSpec(
-        arm_id="r21-qsa-qknorm-rope-fuse",
-        env_var="STRATA_R21_QSA_QKNORM_ROPE_FUSE",
-        enabled_value="1",
-        default_value="0",
-        round_id="R21",
-        lane="R21_L02",
-        track="A",
-        description="QSA QK-Norm + RoPE fused Wave32 kernel",
-    ),
-    FlagSpec(
-        arm_id="r21-router-w32-top8",
-        env_var="STRATA_R21_ROUTER_W32_TOP8",
-        enabled_value="1",
-        default_value="0",
-        round_id="R21",
-        lane="R21_L03",
-        track="A",
-        description="Wave32 warp-local Top-8 MoE router",
-    ),
-    FlagSpec(
-        arm_id="r21-shared-q8-act-reuse",
-        env_var="STRATA_R21_SHARED_Q8_ACT_REUSE",
-        enabled_value="1",
-        default_value="0",
-        round_id="R21",
-        lane="R21_L04",
-        track="A",
-        description="Shared Q8 activation reuse across MoE/HC projections",
-        exact_q8=True,
-        conflicts_with=("hc-lossy-q8",),
-    ),
-    FlagSpec(
-        arm_id="r21-mtp-draft-head-prune",
-        env_var="STRATA_R21_MTP_DRAFT_HEAD_PRUNE",
-        enabled_value="1",
-        default_value="0",
-        round_id="R21",
-        lane="R21_L05",
-        track="A",
-        description="MTP draft head exact norm pruning",
-    ),
-    FlagSpec(
-        arm_id="r21-prefill-prefix-elision",
-        env_var="STRATA_R21_PREFILL_PREFIX_ELISION",
-        enabled_value="1",
-        default_value="0",
-        round_id="R21",
-        lane="R21_L06",
-        track="A",
-        description="Prefill causal prefix tile elision for 8K+ WMMA",
-    ),
-    FlagSpec(
-        arm_id="r21-ple-window-dedup",
-        env_var="STRATA_R21_PLE_WINDOW_DEDUP",
-        enabled_value="1",
-        default_value="0",
-        round_id="R21",
-        lane="R21_L07",
-        track="B",
-        description="PLE sliding-window expert deduplication",
-    ),
-    FlagSpec(
-        arm_id="r21-hip-graph-supernode",
-        env_var="STRATA_R21_HIP_GRAPH_SUPERNODE",
-        enabled_value="1",
-        default_value="0",
-        round_id="R21",
-        lane="R21_L08",
-        track="A",
-        description="Linux HIP Graph supernode launch compaction (-140 launches/tok)",
-    ),
-    FlagSpec(
-        arm_id="r21-residual-delta-gate",
-        env_var="STRATA_R21_RESIDUAL_DELTA_GATE",
-        enabled_value="1",
-        default_value="0",
-        round_id="R21",
-        lane="R21_L09",
-        track="B",
-        description="Residual delta gating for cold MoE paths",
-    ),
+    _flag("r21-gdn-state-vgpr-fuse", "STRATA_R21_GDN_STATE_VGPR_FUSE", "R21", "R21_L01", "A", "GDN state in-place Wave32 VGPR + Conv1D fusion"),
+    _flag("r21-qsa-qknorm-rope-fuse", "STRATA_R21_QSA_QKNORM_ROPE_FUSE", "R21", "R21_L02", "A", "QSA QK-Norm + RoPE fused Wave32 kernel"),
+    _flag("r21-router-w32-top8", "STRATA_R21_ROUTER_W32_TOP8", "R21", "R21_L03", "A", "Wave32 warp-local Top-8 MoE router"),
+    _flag("r21-shared-q8-act-reuse", "STRATA_R21_SHARED_Q8_ACT_REUSE", "R21", "R21_L04", "A", "Shared Q8 activation reuse across MoE/HC projections", **_EXACT_Q8_KW),
+    _flag("r21-mtp-draft-head-prune", "STRATA_R21_MTP_DRAFT_HEAD_PRUNE", "R21", "R21_L05", "A", "MTP draft head exact norm pruning"),
+    _flag("r21-prefill-prefix-elision", "STRATA_R21_PREFILL_PREFIX_ELISION", "R21", "R21_L06", "A", "Prefill causal prefix tile elision for 8K+ WMMA"),
+    _flag("r21-ple-window-dedup", "STRATA_R21_PLE_WINDOW_DEDUP", "R21", "R21_L07", "B", "PLE sliding-window expert deduplication"),
+    _flag("r21-hip-graph-supernode", "STRATA_R21_HIP_GRAPH_SUPERNODE", "R21", "R21_L08", "A", "Linux HIP Graph supernode launch compaction (-140 launches/tok)"),
+    _flag("r21-residual-delta-gate", "STRATA_R21_RESIDUAL_DELTA_GATE", "R21", "R21_L09", "B", "Residual delta gating for cold MoE paths"),
     # --- R22 Opt-In Flags ---
-    FlagSpec(
-        arm_id="r22-gdn-mfma-recurrence",
-        env_var="STRATA_R22_GDN_MFMA_RECURRENCE",
-        enabled_value="1",
-        default_value="0",
-        round_id="R22",
-        lane="R22_L01",
-        track="A",
-        description="RDNA3 WMMA-tiled GDN recurrence state update",
-    ),
-    FlagSpec(
-        arm_id="r22-qsa-w32-splitk-kv",
-        env_var="STRATA_R22_QSA_W32_SPLITK_KV",
-        enabled_value="1",
-        default_value="0",
-        round_id="R22",
-        lane="R22_L02",
-        track="A",
-        description="Wave32 Split-K QSA KV decode with deterministic reduction",
-    ),
-    FlagSpec(
-        arm_id="r22-moe-persistent-dispatch",
-        env_var="STRATA_R22_MOE_PERSISTENT_DISPATCH",
-        enabled_value="1",
-        default_value="0",
-        round_id="R22",
-        lane="R22_L03",
-        track="A",
-        description="Persistent workgroup MoE expert dispatch on 60 CUs",
-    ),
-    FlagSpec(
-        arm_id="r22-shared-expert-q8-pack",
-        env_var="STRATA_R22_SHARED_EXPERT_Q8_PACK",
-        enabled_value="1",
-        default_value="0",
-        round_id="R22",
-        lane="R22_L04",
-        track="A",
-        description="Shared expert 40L packed exact Q8_0 slab",
-        exact_q8=True,
-        conflicts_with=("hc-lossy-q8",),
-    ),
-    FlagSpec(
-        arm_id="r22-mtp-spec-fused-verify",
-        env_var="STRATA_R22_MTP_SPEC_FUSED_VERIFY",
-        enabled_value="1",
-        default_value="0",
-        round_id="R22",
-        lane="R22_L05",
-        track="A",
-        description="Fused MTP speculative token verification & commit",
-    ),
-    FlagSpec(
-        arm_id="r22-mall-pin-hot-slabs",
-        env_var="STRATA_R22_MALL_PIN_HOT_SLABS",
-        enabled_value="1",
-        default_value="0",
-        round_id="R22",
-        lane="R22_L06",
-        track="A",
-        description="64 MiB MALL residency pinning for hot expert slabs",
-    ),
-    FlagSpec(
-        arm_id="r22-hip-graph-decode-loop",
-        env_var="STRATA_R22_HIP_GRAPH_DECODE_LOOP",
-        enabled_value="1",
-        default_value="0",
-        round_id="R22",
-        lane="R22_L07",
-        track="A",
-        description="Multi-step HIP Graph decode loop capture on ROCm 10.2",
-    ),
-    FlagSpec(
-        arm_id="r22-adaptive-kv-prune",
-        env_var="STRATA_R22_ADAPTIVE_KV_PRUNE",
-        enabled_value="1",
-        default_value="0",
-        round_id="R22",
-        lane="R22_L08",
-        track="B",
-        description="Adaptive long-context KV eviction (Track B bounded KLD)",
-    ),
-    FlagSpec(
-        arm_id="r22-prefill-wmma-stage",
-        env_var="STRATA_R22_PREFILL_WMMA_STAGE",
-        enabled_value="1",
-        default_value="0",
-        round_id="R22",
-        lane="R22_L10",
-        track="A",
-        description="Double-buffered WMMA prefill staging for gfx1101",
-    ),
+    _flag("r22-gdn-mfma-recurrence", "STRATA_R22_GDN_MFMA_RECURRENCE", "R22", "R22_L01", "A", "RDNA3 WMMA-tiled GDN recurrence state update"),
+    _flag("r22-qsa-w32-splitk-kv", "STRATA_R22_QSA_W32_SPLITK_KV", "R22", "R22_L02", "A", "Wave32 Split-K QSA KV decode with deterministic reduction"),
+    _flag("r22-moe-persistent-dispatch", "STRATA_R22_MOE_PERSISTENT_DISPATCH", "R22", "R22_L03", "A", "Persistent workgroup MoE expert dispatch on 60 CUs"),
+    _flag("r22-shared-expert-q8-pack", "STRATA_R22_SHARED_EXPERT_Q8_PACK", "R22", "R22_L04", "A", "Shared expert 40L packed exact Q8_0 slab", **_EXACT_Q8_KW),
+    _flag("r22-mtp-spec-fused-verify", "STRATA_R22_MTP_SPEC_FUSED_VERIFY", "R22", "R22_L05", "A", "Fused MTP speculative token verification & commit"),
+    _flag("r22-mall-pin-hot-slabs", "STRATA_R22_MALL_PIN_HOT_SLABS", "R22", "R22_L06", "A", "64 MiB MALL residency pinning for hot expert slabs"),
+    _flag("r22-hip-graph-decode-loop", "STRATA_R22_HIP_GRAPH_DECODE_LOOP", "R22", "R22_L07", "A", "Multi-step HIP Graph decode loop capture on ROCm 10.2"),
+    _flag("r22-adaptive-kv-prune", "STRATA_R22_ADAPTIVE_KV_PRUNE", "R22", "R22_L08", "B", "Adaptive long-context KV eviction (Track B bounded KLD)"),
+    _flag("r22-prefill-wmma-stage", "STRATA_R22_PREFILL_WMMA_STAGE", "R22", "R22_L10", "A", "Double-buffered WMMA prefill staging for gfx1101"),
 )
 
 CATALOG_BY_ARM: Dict[str, FlagSpec] = {f.arm_id: f for f in FLAG_CATALOG}
 CATALOG_BY_ENV: Dict[str, FlagSpec] = {f.env_var: f for f in FLAG_CATALOG}
 
+_SUITE_FILTERS: Dict[str, Tuple[Tuple[str, ...], Optional[str]]] = {
+    "r20-track-a": (("R20",), "A"),
+    "r21-track-a": (("R21",), "A"),
+    "r22-track-a": (("R22",), "A"),
+    "r20-r21-r22-track-a": (("R20", "R21", "R22"), "A"),
+    "all-track-a": (("R20", "R21", "R22"), "A"),
+    "all-track-b": (("R20", "R21", "R22"), "B"),
+    "all-r20-r21-r22": (("R20", "R21", "R22"), None),
+}
+
 
 def get_suite_arms(suite_name: str) -> List[FlagSpec]:
     """Return a list of FlagSpecs belonging to a named suite."""
-    key = suite_name.strip().lower()
-    if key == "r20-track-a":
-        return [f for f in FLAG_CATALOG if f.round_id == "R20" and f.track == "A"]
-    if key == "r21-track-a":
-        return [f for f in FLAG_CATALOG if f.round_id == "R21" and f.track == "A"]
-    if key == "r22-track-a":
-        return [f for f in FLAG_CATALOG if f.round_id == "R22" and f.track == "A"]
-    if key == "r20-r21-r22-track-a" or key == "all-track-a":
-        return [
-            f
-            for f in FLAG_CATALOG
-            if f.round_id in ("R20", "R21", "R22") and f.track == "A"
-        ]
-    if key == "all-track-b":
-        return [
-            f
-            for f in FLAG_CATALOG
-            if f.round_id in ("R20", "R21", "R22") and f.track == "B"
-        ]
-    if key == "all-r20-r21-r22":
-        return [f for f in FLAG_CATALOG if f.round_id in ("R20", "R21", "R22")]
-    raise ValueError(f"Unknown suite: {suite_name!r}")
+    spec = _SUITE_FILTERS.get(suite_name.strip().lower())
+    if spec is None:
+        raise ValueError(f"Unknown suite: {suite_name!r}")
+    rounds, track = spec
+    return [f for f in FLAG_CATALOG if f.round_id in rounds and (track is None or f.track == track)]
 
 
 @dataclass(frozen=True)
@@ -707,39 +345,14 @@ def build_abba_schedule(repeats: int, warmup_per_arm: int = 0) -> List[Scheduled
 
     schedule: List[ScheduledTrial] = []
     trial_idx = 0
-
     for w in range(warmup_per_arm):
         for arm in ("A", "B"):
-            schedule.append(
-                ScheduledTrial(
-                    trial_index=trial_idx,
-                    block_index=-1,
-                    slot_in_block=-1,
-                    pair_index=-1,
-                    arm=arm,
-                    run_id=f"WARMUP_{w}_{arm}",
-                    is_warmup=True,
-                )
-            )
+            schedule.append(ScheduledTrial(trial_idx, -1, -1, -1, arm, f"WARMUP_{w}_{arm}", True))
             trial_idx += 1
-
-    pattern = (("A", 0), ("B", 0), ("B", 1), ("A", 1))
     for block_idx in range(repeats):
-        for slot_idx, (arm, pair_offset) in enumerate(pattern):
-            pair_idx = block_idx * 2 + pair_offset
-            schedule.append(
-                ScheduledTrial(
-                    trial_index=trial_idx,
-                    block_index=block_idx,
-                    slot_in_block=slot_idx,
-                    pair_index=pair_idx,
-                    arm=arm,
-                    run_id=f"B{block_idx}_S{slot_idx}_{arm}",
-                    is_warmup=False,
-                )
-            )
+        for slot_idx, (arm, pair_offset) in enumerate((("A", 0), ("B", 0), ("B", 1), ("A", 1))):
+            schedule.append(ScheduledTrial(trial_idx, block_idx, slot_idx, block_idx * 2 + pair_offset, arm, f"B{block_idx}_S{slot_idx}_{arm}", False))
             trial_idx += 1
-
     return schedule
 
 
@@ -783,183 +396,73 @@ def run_preflight_gates(
 ) -> List[GateViolation]:
     """Validate all pre-flight invariants before launching any trials."""
     violations: List[GateViolation] = []
+    _v = lambda code, msg: violations.append(GateViolation("PRE_FLIGHT", code, msg))
 
     if gate_cfg.mode not in MODE_SAFE_CAPS:
-        violations.append(
-            GateViolation(
-                stage="PRE_FLIGHT",
-                code="INVALID_MODE",
-                message=f"Unsupported mode {gate_cfg.mode!r}; expected 'headless' or 'display'.",
-            )
-        )
+        _v("INVALID_MODE", f"Unsupported mode {gate_cfg.mode!r}; expected 'headless' or 'display'.")
         return violations
 
     expected_cap = gate_cfg.safe_cap_mib
     if repeats < 1:
-        violations.append(
-            GateViolation(
-                stage="PRE_FLIGHT",
-                code="INVALID_REPEATS",
-                message=f"repeats must be >= 1, got {repeats}.",
-            )
-        )
+        _v("INVALID_REPEATS", f"repeats must be >= 1, got {repeats}.")
 
-    # Check if caller explicitly overrode STRATA_HIP_SAFE_CAP_MIB in arm overrides or base_env
-    for source_name, mapping in (
-        ("arm_env_overrides", arm_cfg.env_overrides),
-        ("baseline_env_overrides", arm_cfg.baseline_env_overrides),
-    ):
+    for source_name, mapping in (("arm_env_overrides", arm_cfg.env_overrides), ("baseline_env_overrides", arm_cfg.baseline_env_overrides)):
         if "STRATA_HIP_SAFE_CAP_MIB" in mapping:
+            raw = mapping["STRATA_HIP_SAFE_CAP_MIB"]
             try:
-                val = int(mapping["STRATA_HIP_SAFE_CAP_MIB"])
+                val = int(raw)
             except ValueError:
-                violations.append(
-                    GateViolation(
-                        stage="PRE_FLIGHT",
-                        code="INVALID_SAFE_CAP_MIB",
-                        message=f"{source_name} sets non-integer STRATA_HIP_SAFE_CAP_MIB={mapping['STRATA_HIP_SAFE_CAP_MIB']!r}.",
-                    )
-                )
+                _v("INVALID_SAFE_CAP_MIB", f"{source_name} sets non-integer STRATA_HIP_SAFE_CAP_MIB={raw!r}.")
             else:
                 if val != expected_cap:
-                    violations.append(
-                        GateViolation(
-                            stage="PRE_FLIGHT",
-                            code="SAFE_CAP_MISMATCH",
-                            message=(
-                                f"{source_name} sets STRATA_HIP_SAFE_CAP_MIB={val}, "
-                                f"which violates {gate_cfg.mode} cap {expected_cap} MiB."
-                            ),
-                        )
-                    )
+                    _v("SAFE_CAP_MISMATCH", f"{source_name} sets STRATA_HIP_SAFE_CAP_MIB={val}, which violates {gate_cfg.mode} cap {expected_cap} MiB.")
 
-    if "STRATA_HIP_SAFE_CAP_MIB" in base_env:
-        raw_cap = base_env["STRATA_HIP_SAFE_CAP_MIB"].strip()
-        if raw_cap:
-            try:
-                env_cap = int(raw_cap)
-            except ValueError:
-                violations.append(
-                    GateViolation(
-                        stage="PRE_FLIGHT",
-                        code="INVALID_SAFE_CAP_MIB",
-                        message=f"Ambient STRATA_HIP_SAFE_CAP_MIB={raw_cap!r} is not an integer.",
-                    )
-                )
-            else:
-                if env_cap > expected_cap:
-                    violations.append(
-                        GateViolation(
-                            stage="PRE_FLIGHT",
-                            code="SAFE_CAP_EXCEEDS_MODE_LIMIT",
-                            message=(
-                                f"Ambient STRATA_HIP_SAFE_CAP_MIB={env_cap} exceeds "
-                                f"{gate_cfg.mode} limit {expected_cap} MiB."
-                            ),
-                        )
-                    )
+    raw_cap = base_env.get("STRATA_HIP_SAFE_CAP_MIB", "").strip()
+    if raw_cap:
+        try:
+            env_cap = int(raw_cap)
+        except ValueError:
+            _v("INVALID_SAFE_CAP_MIB", f"Ambient STRATA_HIP_SAFE_CAP_MIB={raw_cap!r} is not an integer.")
+        else:
+            if env_cap > expected_cap:
+                _v("SAFE_CAP_EXCEEDS_MODE_LIMIT", f"Ambient STRATA_HIP_SAFE_CAP_MIB={env_cap} exceeds {gate_cfg.mode} limit {expected_cap} MiB.")
 
-    # Check forbidden env vars in arm overrides (always rejected) or base_env (if not stripped)
     for forbidden in FORBIDDEN_ENV_VARS:
         if forbidden in arm_cfg.env_overrides or forbidden in arm_cfg.baseline_env_overrides:
-            violations.append(
-                GateViolation(
-                    stage="PRE_FLIGHT",
-                    code="FORBIDDEN_ENV_VAR",
-                    message=f"Forbidden env var {forbidden} must never be set in arm configuration.",
-                )
-            )
+            _v("FORBIDDEN_ENV_VAR", f"Forbidden env var {forbidden} must never be set in arm configuration.")
         elif not gate_cfg.strip_forbidden_env and forbidden in base_env:
-            violations.append(
-                GateViolation(
-                    stage="PRE_FLIGHT",
-                    code="FORBIDDEN_ENV_VAR",
-                    message=f"Forbidden env var {forbidden} is present in ambient environment.",
-                )
-            )
+            _v("FORBIDDEN_ENV_VAR", f"Forbidden env var {forbidden} is present in ambient environment.")
 
-    # Track A KLD tolerance must be strictly 0.0
     track = gate_cfg.track.upper()
     if track not in ("A", "B"):
-        violations.append(
-            GateViolation(
-                stage="PRE_FLIGHT",
-                code="INVALID_TRACK",
-                message=f"Track must be 'A' or 'B', got {gate_cfg.track!r}.",
-            )
-        )
+        _v("INVALID_TRACK", f"Track must be 'A' or 'B', got {gate_cfg.track!r}.")
     elif track == "A" and gate_cfg.kld_tolerance != 0.0:
-        violations.append(
-            GateViolation(
-                stage="PRE_FLIGHT",
-                code="TRACK_A_NONZERO_KLD_TOLERANCE",
-                message=f"Track A requires kld_tolerance == 0.0, got {gate_cfg.kld_tolerance}.",
-            )
-        )
+        _v("TRACK_A_NONZERO_KLD_TOLERANCE", f"Track A requires kld_tolerance == 0.0, got {gate_cfg.kld_tolerance}.")
     elif gate_cfg.kld_tolerance < 0.0:
-        violations.append(
-            GateViolation(
-                stage="PRE_FLIGHT",
-                code="NEGATIVE_KLD_TOLERANCE",
-                message=f"kld_tolerance must be >= 0.0, got {gate_cfg.kld_tolerance}.",
-            )
-        )
+        _v("NEGATIVE_KLD_TOLERANCE", f"kld_tolerance must be >= 0.0, got {gate_cfg.kld_tolerance}.")
 
-    # Active flag conflict & Track A isolation checks
-    active_specs: List[FlagSpec] = []
-    for env_key, env_val in arm_cfg.env_overrides.items():
-        spec = CATALOG_BY_ENV.get(env_key)
-        if spec is not None and str(env_val) != spec.default_value:
-            active_specs.append(spec)
-
+    active_specs = [
+        spec for k, v in arm_cfg.env_overrides.items()
+        if (spec := CATALOG_BY_ENV.get(k)) is not None and str(v) != spec.default_value
+    ]
     if track == "A":
         for spec in active_specs:
             if spec.track != "A":
-                violations.append(
-                    GateViolation(
-                        stage="PRE_FLIGHT",
-                        code="TRACK_A_ISOLATION_VIOLATION",
-                        message=(
-                            f"Track B flag {spec.env_var} ({spec.arm_id}) cannot run under Track A."
-                        ),
-                    )
-                )
+                _v("TRACK_A_ISOLATION_VIOLATION", f"Track B flag {spec.env_var} ({spec.arm_id}) cannot run under Track A.")
 
-    has_lossy_q8 = any(s.lossy_q8 for s in active_specs) or (
-        arm_cfg.env_overrides.get("STRATA_HC_Q8") == "1"
-    )
+    has_lossy_q8 = any(s.lossy_q8 for s in active_specs) or arm_cfg.env_overrides.get("STRATA_HC_Q8") == "1"
     exact_q8_specs = [s for s in active_specs if s.exact_q8]
     if has_lossy_q8 and exact_q8_specs:
-        names = ", ".join(s.env_var for s in exact_q8_specs)
-        violations.append(
-            GateViolation(
-                stage="PRE_FLIGHT",
-                code="MUTUAL_EXCLUSION_VIOLATION",
-                message=f"Lossy STRATA_HC_Q8=1 cannot be stacked with exact Q8 flags: {names}.",
-            )
-        )
+        _v("MUTUAL_EXCLUSION_VIOLATION", f"Lossy STRATA_HC_Q8=1 cannot be stacked with exact Q8 flags: {', '.join(s.env_var for s in exact_q8_specs)}.")
 
     active_arm_ids = {s.arm_id for s in active_specs}
     for spec in active_specs:
         for conflict in spec.conflicts_with:
             if conflict in active_arm_ids and not (has_lossy_q8 and exact_q8_specs):
-                violations.append(
-                    GateViolation(
-                        stage="PRE_FLIGHT",
-                        code="MUTUAL_EXCLUSION_VIOLATION",
-                        message=f"Flag {spec.arm_id} conflicts with {conflict}.",
-                    )
-                )
+                _v("MUTUAL_EXCLUSION_VIOLATION", f"Flag {spec.arm_id} conflicts with {conflict}.")
 
     if not arm_cfg.env_overrides:
-        violations.append(
-            GateViolation(
-                stage="PRE_FLIGHT",
-                code="EMPTY_CANDIDATE_OVERRIDES",
-                message="Candidate arm must define at least one environment flag override.",
-            )
-        )
-
+        _v("EMPTY_CANDIDATE_OVERRIDES", "Candidate arm must define at least one environment flag override.")
     return violations
 
 
@@ -970,33 +473,18 @@ def run_postflight_gates(
 ) -> List[GateViolation]:
     """Validate all post-flight invariants across the completed ABBA trials."""
     violations: List[GateViolation] = []
+    _v = lambda code, msg, rid=None: violations.append(GateViolation("POST_FLIGHT", code, msg, rid))
+
     expected_count = repeats * 4
     if len(trials) != expected_count:
-        violations.append(
-            GateViolation(
-                stage="POST_FLIGHT",
-                code="INCOMPLETE_ABBA_TRIALS",
-                message=f"Expected {expected_count} ABBA trials, got {len(trials)}.",
-            )
-        )
+        _v("INCOMPLETE_ABBA_TRIALS", f"Expected {expected_count} ABBA trials, got {len(trials)}.")
 
-    # Verify exact ABBA ordering
-    expected_pattern = ("A", "B", "B", "A")
     for idx, t in enumerate(trials):
-        expected_arm = expected_pattern[idx % 4]
+        expected_arm = ("A", "B", "B", "A")[idx % 4]
         if t.arm != expected_arm:
-            violations.append(
-                GateViolation(
-                    stage="POST_FLIGHT",
-                    code="ABBA_ORDER_MISMATCH",
-                    message=f"Trial {idx} ({t.run_id}) has arm {t.arm!r}, expected {expected_arm!r}.",
-                    run_id=t.run_id,
-                )
-            )
+            _v("ABBA_ORDER_MISMATCH", f"Trial {idx} ({t.run_id}) has arm {t.arm!r}, expected {expected_arm!r}.", t.run_id)
 
-    safe_cap = gate_cfg.safe_cap_mib
-    track = gate_cfg.track.upper()
-
+    safe_cap, track = gate_cfg.safe_cap_mib, gate_cfg.track.upper()
     expert_slots_seen: set[int] = set()
     prompt_hashes_seen: set[str] = set()
     baseline_output_hashes: set[str] = set()
@@ -1004,194 +492,52 @@ def run_postflight_gates(
 
     for t in trials:
         if t.exit_code != 0:
-            violations.append(
-                GateViolation(
-                    stage="POST_FLIGHT",
-                    code="TRIAL_NONZERO_EXIT",
-                    message=f"Trial exited with code {t.exit_code}.",
-                    run_id=t.run_id,
-                )
-            )
+            _v("TRIAL_NONZERO_EXIT", f"Trial exited with code {t.exit_code}.", t.run_id)
         if not math.isfinite(t.decode_tok_s) or t.decode_tok_s <= 0.0:
-            violations.append(
-                GateViolation(
-                    stage="POST_FLIGHT",
-                    code="INVALID_THROUGHPUT",
-                    message=f"Invalid decode_tok_s={t.decode_tok_s}.",
-                    run_id=t.run_id,
-                )
-            )
-
-        # VRAM safe cap check
+            _v("INVALID_THROUGHPUT", f"Invalid decode_tok_s={t.decode_tok_s}.", t.run_id)
         if not math.isfinite(t.peak_vram_mib) or t.peak_vram_mib > float(safe_cap):
-            violations.append(
-                GateViolation(
-                    stage="POST_FLIGHT",
-                    code="VRAM_CAP_EXCEEDED",
-                    message=(
-                        f"Peak VRAM {t.peak_vram_mib:.1f} MiB exceeds "
-                        f"{gate_cfg.mode} cap {safe_cap} MiB."
-                    ),
-                    run_id=t.run_id,
-                )
-            )
-
-        # 0-SSD spill & 0-swap check
+            _v("VRAM_CAP_EXCEEDED", f"Peak VRAM {t.peak_vram_mib:.1f} MiB exceeds {gate_cfg.mode} cap {safe_cap} MiB.", t.run_id)
         if t.ssd_spill_bytes != 0:
-            violations.append(
-                GateViolation(
-                    stage="POST_FLIGHT",
-                    code="SSD_SPILL_DETECTED",
-                    message=f"Unintended SSD spill detected: {t.ssd_spill_bytes} bytes (must be 0).",
-                    run_id=t.run_id,
-                )
-            )
+            _v("SSD_SPILL_DETECTED", f"Unintended SSD spill detected: {t.ssd_spill_bytes} bytes (must be 0).", t.run_id)
         if t.swap_bytes != 0:
-            violations.append(
-                GateViolation(
-                    stage="POST_FLIGHT",
-                    code="SWAP_DETECTED",
-                    message=f"Swap activity detected: {t.swap_bytes} bytes (must be 0).",
-                    run_id=t.run_id,
-                )
-            )
+            _v("SWAP_DETECTED", f"Swap activity detected: {t.swap_bytes} bytes (must be 0).", t.run_id)
 
-        # Delta-KLD gate
         if not math.isfinite(t.delta_kld) or t.delta_kld < 0.0:
-            violations.append(
-                GateViolation(
-                    stage="POST_FLIGHT",
-                    code="INVALID_DELTA_KLD",
-                    message=f"Invalid delta_kld={t.delta_kld}.",
-                    run_id=t.run_id,
-                )
-            )
+            _v("INVALID_DELTA_KLD", f"Invalid delta_kld={t.delta_kld}.", t.run_id)
         elif track == "A" and t.delta_kld != 0.0:
-            violations.append(
-                GateViolation(
-                    stage="POST_FLIGHT",
-                    code="KLD_DRIFT_TRACK_A",
-                    message=f"Track A requires Delta-KLD == 0.0, got {t.delta_kld:.6g}.",
-                    run_id=t.run_id,
-                )
-            )
+            _v("KLD_DRIFT_TRACK_A", f"Track A requires Delta-KLD == 0.0, got {t.delta_kld:.6g}.", t.run_id)
         elif track == "B" and t.delta_kld > gate_cfg.kld_tolerance:
-            violations.append(
-                GateViolation(
-                    stage="POST_FLIGHT",
-                    code="KLD_DRIFT_TRACK_B",
-                    message=(
-                        f"Track B Delta-KLD {t.delta_kld:.6g} exceeds tolerance "
-                        f"{gate_cfg.kld_tolerance:.6g}."
-                    ),
-                    run_id=t.run_id,
-                )
-            )
+            _v("KLD_DRIFT_TRACK_B", f"Track B Delta-KLD {t.delta_kld:.6g} exceeds tolerance {gate_cfg.kld_tolerance:.6g}.", t.run_id)
 
-        # Optional needle score check (Track B)
-        if gate_cfg.min_needle_score is not None and t.needle_score is not None:
-            if t.needle_score < gate_cfg.min_needle_score:
-                violations.append(
-                    GateViolation(
-                        stage="POST_FLIGHT",
-                        code="NEEDLE_BELOW_THRESHOLD",
-                        message=(
-                            f"Needle score {t.needle_score:.4f} < minimum "
-                            f"{gate_cfg.min_needle_score:.4f}."
-                        ),
-                        run_id=t.run_id,
-                    )
-                )
+        if gate_cfg.min_needle_score is not None and t.needle_score is not None and t.needle_score < gate_cfg.min_needle_score:
+            _v("NEEDLE_BELOW_THRESHOLD", f"Needle score {t.needle_score:.4f} < minimum {gate_cfg.min_needle_score:.4f}.", t.run_id)
 
-        # Wall vs round-sum gap check
-        if (
-            t.decode_wall_ms is not None
-            and t.round_sum_ms is not None
-            and t.decode_wall_ms > 0.0
-        ):
+        if t.decode_wall_ms is not None and t.round_sum_ms is not None and t.decode_wall_ms > 0.0:
             gap = abs(t.decode_wall_ms - t.round_sum_ms) / t.decode_wall_ms
             if gap > gate_cfg.max_wall_round_gap:
-                violations.append(
-                    GateViolation(
-                        stage="POST_FLIGHT",
-                        code="WALL_ROUND_GAP_EXCEEDED",
-                        message=(
-                            f"Wall-vs-round gap {gap * 100:.2f}% exceeds "
-                            f"{gate_cfg.max_wall_round_gap * 100:.2f}%."
-                        ),
-                        run_id=t.run_id,
-                    )
-                )
+                _v("WALL_ROUND_GAP_EXCEEDED", f"Wall-vs-round gap {gap * 100:.2f}% exceeds {gate_cfg.max_wall_round_gap * 100:.2f}%.", t.run_id)
 
-        # Optional B-only dispatch receipt check
         if gate_cfg.require_b_dispatch_receipt or t.b_only_dispatch_receipts is not None:
             if t.b_only_dispatch_receipts is None:
-                violations.append(
-                    GateViolation(
-                        stage="POST_FLIGHT",
-                        code="MISSING_DISPATCH_RECEIPT",
-                        message="Missing b_only_dispatch_receipts telemetry.",
-                        run_id=t.run_id,
-                    )
-                )
+                _v("MISSING_DISPATCH_RECEIPT", "Missing b_only_dispatch_receipts telemetry.", t.run_id)
             elif t.arm == "A" and t.b_only_dispatch_receipts != 0:
-                violations.append(
-                    GateViolation(
-                        stage="POST_FLIGHT",
-                        code="CONTAMINATED_BASELINE_RECEIPT",
-                        message=(
-                            f"Baseline arm A recorded {t.b_only_dispatch_receipts} "
-                            "B-only dispatch receipts."
-                        ),
-                        run_id=t.run_id,
-                    )
-                )
+                _v("CONTAMINATED_BASELINE_RECEIPT", f"Baseline arm A recorded {t.b_only_dispatch_receipts} B-only dispatch receipts.", t.run_id)
             elif t.arm == "B" and t.b_only_dispatch_receipts <= 0:
-                violations.append(
-                    GateViolation(
-                        stage="POST_FLIGHT",
-                        code="INACTIVE_CANDIDATE_FLAG",
-                        message="Candidate arm B recorded 0 B-only dispatch receipts.",
-                        run_id=t.run_id,
-                    )
-                )
+                _v("INACTIVE_CANDIDATE_FLAG", "Candidate arm B recorded 0 B-only dispatch receipts.", t.run_id)
 
         if t.expert_cache_slots is not None:
             expert_slots_seen.add(t.expert_cache_slots)
         if t.prompt_sha256 is not None:
             prompt_hashes_seen.add(t.prompt_sha256)
         if t.output_sha256 is not None:
-            if t.arm == "A":
-                baseline_output_hashes.add(t.output_sha256)
-            else:
-                candidate_output_hashes.add(t.output_sha256)
+            (baseline_output_hashes if t.arm == "A" else candidate_output_hashes).add(t.output_sha256)
 
     if len(expert_slots_seen) > 1:
-        violations.append(
-            GateViolation(
-                stage="POST_FLIGHT",
-                code="EXPERT_CACHE_SLOT_MISMATCH",
-                message=f"Mismatched expert_cache_slots across trials: {sorted(expert_slots_seen)}.",
-            )
-        )
+        _v("EXPERT_CACHE_SLOT_MISMATCH", f"Mismatched expert_cache_slots across trials: {sorted(expert_slots_seen)}.")
     if len(prompt_hashes_seen) > 1:
-        violations.append(
-            GateViolation(
-                stage="POST_FLIGHT",
-                code="PROMPT_TOKEN_MISMATCH",
-                message="Prompt token hash differed across trials.",
-            )
-        )
-    if track == "A" and baseline_output_hashes and candidate_output_hashes:
-        if baseline_output_hashes != candidate_output_hashes:
-            violations.append(
-                GateViolation(
-                    stage="POST_FLIGHT",
-                    code="OUTPUT_TOKEN_MISMATCH_TRACK_A",
-                    message="Track A output token hash differed between baseline A and candidate B.",
-                )
-            )
-
+        _v("PROMPT_TOKEN_MISMATCH", "Prompt token hash differed across trials.")
+    if track == "A" and baseline_output_hashes and candidate_output_hashes and baseline_output_hashes != candidate_output_hashes:
+        _v("OUTPUT_TOKEN_MISMATCH_TRACK_A", "Track A output token hash differed between baseline A and candidate B.")
     return violations
 
 
@@ -1319,52 +665,20 @@ def compute_paired_stats(
     num_pairs = len(paired_deltas_pct)
     if num_pairs == 0:
         return PairedStats(
-            num_blocks=len(block_deltas_pct),
-            num_pairs=0,
-            baseline_mean_tok_s=0.0,
-            baseline_median_tok_s=0.0,
-            candidate_mean_tok_s=0.0,
-            candidate_median_tok_s=0.0,
-            paired_deltas_tok_s=[],
-            paired_deltas_pct=[],
-            block_deltas_tok_s=[],
-            block_deltas_pct=[],
-            paired_mean_delta_tok_s=0.0,
-            paired_median_delta_tok_s=0.0,
-            paired_mean_pct=0.0,
-            paired_median_pct=0.0,
-            block_mean_pct=0.0,
-            block_median_pct=0.0,
-            geomean_ratio=1.0,
-            wins=0,
-            losses=0,
-            ties=0,
-            sign_consistency=0.0,
-            ci95_low_pct=0.0,
-            ci95_high_pct=0.0,
-            ci95_low_tok_s=0.0,
-            ci95_high_tok_s=0.0,
-            linear_drift_tok_s_per_trial=0.0,
-            bootstrap_resamples=gate_cfg.bootstrap_resamples,
-            bootstrap_seed=gate_cfg.bootstrap_seed,
+            len(block_deltas_pct), 0, 0.0, 0.0, 0.0, 0.0, [], [], [], [],
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            gate_cfg.bootstrap_resamples, gate_cfg.bootstrap_seed,
         )
 
     geomean_ratio = math.exp(sum(math.log(r) for r in ratios) / len(ratios))
     (ci_low_pct, ci_high_pct), (ci_low_tok, ci_high_tok) = _bootstrap_intervals(
         (paired_deltas_pct, paired_deltas_tok_s),
-        resamples=gate_cfg.bootstrap_resamples,
-        seed=gate_cfg.bootstrap_seed,
-        ci_level=gate_cfg.ci_level,
+        resamples=gate_cfg.bootstrap_resamples, seed=gate_cfg.bootstrap_seed, ci_level=gate_cfg.ci_level,
     )
-
-
     return PairedStats(
-        num_blocks=len(block_deltas_pct),
-        num_pairs=num_pairs,
-        baseline_mean_tok_s=statistics.mean(a_vals),
-        baseline_median_tok_s=statistics.median(a_vals),
-        candidate_mean_tok_s=statistics.mean(b_vals),
-        candidate_median_tok_s=statistics.median(b_vals),
+        num_blocks=len(block_deltas_pct), num_pairs=num_pairs,
+        baseline_mean_tok_s=statistics.mean(a_vals), baseline_median_tok_s=statistics.median(a_vals),
+        candidate_mean_tok_s=statistics.mean(b_vals), candidate_median_tok_s=statistics.median(b_vals),
         paired_deltas_tok_s=[round(x, 6) for x in paired_deltas_tok_s],
         paired_deltas_pct=[round(x, 6) for x in paired_deltas_pct],
         block_deltas_tok_s=[round(x, 6) for x in block_deltas_tok_s],
@@ -1375,18 +689,11 @@ def compute_paired_stats(
         paired_median_pct=statistics.median(paired_deltas_pct),
         block_mean_pct=statistics.mean(block_deltas_pct) if block_deltas_pct else 0.0,
         block_median_pct=statistics.median(block_deltas_pct) if block_deltas_pct else 0.0,
-        geomean_ratio=geomean_ratio,
-        wins=wins,
-        losses=losses,
-        ties=ties,
-        sign_consistency=wins / num_pairs,
-        ci95_low_pct=ci_low_pct,
-        ci95_high_pct=ci_high_pct,
-        ci95_low_tok_s=ci_low_tok,
-        ci95_high_tok_s=ci_high_tok,
+        geomean_ratio=geomean_ratio, wins=wins, losses=losses, ties=ties,
+        sign_consistency=wins / num_pairs, ci95_low_pct=ci_low_pct, ci95_high_pct=ci_high_pct,
+        ci95_low_tok_s=ci_low_tok, ci95_high_tok_s=ci_high_tok,
         linear_drift_tok_s_per_trial=_estimate_linear_drift_slope(trials),
-        bootstrap_resamples=gate_cfg.bootstrap_resamples,
-        bootstrap_seed=gate_cfg.bootstrap_seed,
+        bootstrap_resamples=gate_cfg.bootstrap_resamples, bootstrap_seed=gate_cfg.bootstrap_seed,
     )
 
 
@@ -1398,33 +705,18 @@ def decide_verdict(
 ) -> Tuple[str, int, List[str]]:
     """Return (verdict, exit_code, reason_codes) following PROMOTE/HOLD/REJECT rules."""
     if preflight_violations:
-        return (
-            VERDICT_REJECT,
-            EXIT_REJECT_GATE,
-            sorted({v.code for v in preflight_violations}),
-        )
+        return (VERDICT_REJECT, EXIT_REJECT_GATE, sorted({v.code for v in preflight_violations}))
     if postflight_violations:
-        return (
-            VERDICT_REJECT,
-            EXIT_REJECT_GATE,
-            sorted({v.code for v in postflight_violations}),
-        )
+        return (VERDICT_REJECT, EXIT_REJECT_GATE, sorted({v.code for v in postflight_violations}))
     if stats is None or stats.num_pairs == 0:
         return (VERDICT_REJECT, EXIT_REJECT_GATE, ["NO_VALID_PAIRS"])
 
-    # Performance regression check
     if stats.paired_median_pct <= gate_cfg.reject_max_pct or stats.ci95_high_pct < 0.0:
-        reasons = []
-        if stats.paired_median_pct <= gate_cfg.reject_max_pct:
-            reasons.append("MEDIAN_REGRESSION")
-        if stats.ci95_high_pct < 0.0:
-            reasons.append("CI95_STRICTLY_NEGATIVE")
+        reasons = ([("MEDIAN_REGRESSION")] if stats.paired_median_pct <= gate_cfg.reject_max_pct else []) + (
+            ["CI95_STRICTLY_NEGATIVE"] if stats.ci95_high_pct < 0.0 else []
+        )
         return (VERDICT_REJECT, EXIT_REJECT_PERF, reasons)
 
-    # Promotion criteria:
-    # 1. Both paired median & mean % delta >= promote_min_pct (default +2.0%)
-    # 2. Bootstrap 95% CI lower bound strictly > 0.0%
-    # 3. Sign consistency: 100% for <= 3 pairs, >= 75% for >= 4 pairs
     min_sign = 1.0 if stats.num_pairs <= 3 else 0.75
     if (
         stats.paired_median_pct >= gate_cfg.promote_min_pct
@@ -1434,16 +726,14 @@ def decide_verdict(
     ):
         return (VERDICT_PROMOTE, EXIT_PROMOTE, ["ALL_GATES_PASSED_SIGNIFICANT_GAIN"])
 
-    # Otherwise valid receipt in noise band or inconclusive CI -> HOLD
-    hold_reasons: List[str] = []
-    if stats.paired_median_pct < gate_cfg.promote_min_pct:
-        hold_reasons.append("MEDIAN_BELOW_PROMOTE_THRESHOLD")
-    if stats.paired_mean_pct < gate_cfg.promote_min_pct:
-        hold_reasons.append("MEAN_BELOW_PROMOTE_THRESHOLD")
-    if stats.ci95_low_pct <= 0.0:
-        hold_reasons.append("CI95_STRADDLES_ZERO")
-    if stats.sign_consistency < min_sign:
-        hold_reasons.append("MIXED_PAIR_SIGNS")
+    hold_reasons = [
+        code for cond, code in (
+            (stats.paired_median_pct < gate_cfg.promote_min_pct, "MEDIAN_BELOW_PROMOTE_THRESHOLD"),
+            (stats.paired_mean_pct < gate_cfg.promote_min_pct, "MEAN_BELOW_PROMOTE_THRESHOLD"),
+            (stats.ci95_low_pct <= 0.0, "CI95_STRADDLES_ZERO"),
+            (stats.sign_consistency < min_sign, "MIXED_PAIR_SIGNS"),
+        ) if cond
+    ]
     return (VERDICT_HOLD, EXIT_HOLD, hold_reasons or ["INCONCLUSIVE_HOLD"])
 
 
@@ -1490,6 +780,12 @@ class TrialExecutor:
         raise NotImplementedError
 
 
+def _trial_env_diff(env: Mapping[str, str], arm_cfg: ArmConfig) -> Dict[str, str]:
+    d = {k: env[k] for k in sorted(arm_cfg.env_overrides) if k in env}
+    d["STRATA_HIP_SAFE_CAP_MIB"] = env.get("STRATA_HIP_SAFE_CAP_MIB", "")
+    return d
+
+
 class SimulatedExecutor(TrialExecutor):
     """Deterministic, GPU-free trial executor for dry-run & CI verification."""
 
@@ -1497,77 +793,36 @@ class SimulatedExecutor(TrialExecutor):
         self.profile = profile or SimulationProfile()
         self._rng = random.Random(self.profile.seed)
 
-    def execute(
-        self,
-        trial: ScheduledTrial,
-        env: Mapping[str, str],
-        arm_cfg: ArmConfig,
-    ) -> TrialMetrics:
+    def execute(self, trial: ScheduledTrial, env: Mapping[str, str], arm_cfg: ArmConfig) -> TrialMetrics:
         p = self.profile
-        drift = p.linear_drift_tok_s_per_trial * trial.trial_index
         noise = self._rng.gauss(0.0, p.noise_std_tok_s) if p.noise_std_tok_s > 0 else 0.0
+        base_speed = p.baseline_tok_s + p.linear_drift_tok_s_per_trial * trial.trial_index
+        is_b = trial.arm == "B"
+        tps = max(0.001, (base_speed * (1.0 + p.speedup_pct / 100.0) if is_b else base_speed) + noise)
+        vram = p.candidate_vram_mib if is_b else p.baseline_vram_mib
+        ssd_spill = p.candidate_ssd_spill_bytes if is_b else p.baseline_ssd_spill_bytes
+        swap_bytes = p.candidate_swap_bytes if is_b else p.baseline_swap_bytes
+        delta_kld = p.candidate_delta_kld if is_b else 0.0
+        slots = (p.candidate_expert_cache_slots if p.candidate_expert_cache_slots is not None else p.expert_cache_slots) if is_b else p.expert_cache_slots
+        receipts = (p.candidate_dispatch_receipts if is_b else p.baseline_dispatch_receipts) if p.emit_dispatch_receipts else None
 
-        base_speed = p.baseline_tok_s + drift
-        if trial.arm == "B":
-            tps = base_speed * (1.0 + p.speedup_pct / 100.0) + noise
-            vram = p.candidate_vram_mib
-            ssd_spill = p.candidate_ssd_spill_bytes
-            swap_bytes = p.candidate_swap_bytes
-            delta_kld = p.candidate_delta_kld
-            slots = (
-                p.candidate_expert_cache_slots
-                if p.candidate_expert_cache_slots is not None
-                else p.expert_cache_slots
-            )
-            receipts = p.candidate_dispatch_receipts if p.emit_dispatch_receipts else None
-        else:
-            tps = base_speed + noise
-            vram = p.baseline_vram_mib
-            ssd_spill = p.baseline_ssd_spill_bytes
-            swap_bytes = p.baseline_swap_bytes
-            delta_kld = 0.0
-            slots = p.expert_cache_slots
-            receipts = p.baseline_dispatch_receipts if p.emit_dispatch_receipts else None
-
-        tps = max(0.001, tps)
-        decode_tokens = 128
-        decode_wall_ms = (decode_tokens / tps) * 1000.0
+        decode_wall_ms = (128 / tps) * 1000.0
         round_sum_ms = decode_wall_ms * (1.0 - p.wall_round_gap_pct / 100.0)
-
         prompt_hash = hashlib.sha256(b"strata-r22-abba-canonical-prompt").hexdigest()[:16]
-        if trial.arm == "B" and (p.output_hash_mismatch or delta_kld > 0.0):
-            output_hash = hashlib.sha256(b"strata-r22-abba-output-diverged").hexdigest()[:16]
-        else:
-            output_hash = hashlib.sha256(b"strata-r22-abba-output-exact").hexdigest()[:16]
-
-        env_diff = {k: env[k] for k in sorted(arm_cfg.env_overrides) if k in env}
-        env_diff["STRATA_HIP_SAFE_CAP_MIB"] = env.get("STRATA_HIP_SAFE_CAP_MIB", "")
-
+        out_tag = b"strata-r22-abba-output-diverged" if (is_b and (p.output_hash_mismatch or delta_kld > 0.0)) else b"strata-r22-abba-output-exact"
         return TrialMetrics(
-            run_id=trial.run_id,
-            arm=trial.arm,
-            trial_index=trial.trial_index,
-            block_index=trial.block_index,
-            slot_in_block=trial.slot_in_block,
-            pair_index=trial.pair_index,
-            decode_tok_s=round(tps, 4),
-            peak_vram_mib=round(vram, 2),
-            ssd_spill_bytes=ssd_spill,
-            swap_bytes=swap_bytes,
-            delta_kld=delta_kld,
-            decode_wall_ms=round(decode_wall_ms, 3),
-            round_sum_ms=round(round_sum_ms, 3),
-            expert_cache_slots=slots,
-            b_only_dispatch_receipts=receipts,
-            prompt_sha256=prompt_hash,
-            output_sha256=output_hash,
+            run_id=trial.run_id, arm=trial.arm, trial_index=trial.trial_index,
+            block_index=trial.block_index, slot_in_block=trial.slot_in_block, pair_index=trial.pair_index,
+            decode_tok_s=round(tps, 4), peak_vram_mib=round(vram, 2),
+            ssd_spill_bytes=ssd_spill, swap_bytes=swap_bytes, delta_kld=delta_kld,
+            decode_wall_ms=round(decode_wall_ms, 3), round_sum_ms=round(round_sum_ms, 3),
+            expert_cache_slots=slots, b_only_dispatch_receipts=receipts,
+            prompt_sha256=prompt_hash, output_sha256=hashlib.sha256(out_tag).hexdigest()[:16],
             needle_score=p.needle_score,
             gpu_temp_c=round(p.gpu_temp_start_c + p.gpu_temp_slope_c * trial.trial_index, 1),
             sclk_mhz=round(p.sclk_start_mhz + p.sclk_slope_mhz * trial.trial_index, 1),
-            mclk_mhz=p.mclk_mhz,
-            exit_code=0,
-            elapsed_wall_s=round(decode_wall_ms / 1000.0, 4),
-            env_applied=env_diff,
+            mclk_mhz=p.mclk_mhz, exit_code=0, elapsed_wall_s=round(decode_wall_ms / 1000.0, 4),
+            env_applied=_trial_env_diff(env, arm_cfg),
         )
 
 
@@ -1576,23 +831,13 @@ def parse_trial_stdout(stdout: str) -> Dict[str, Any]:
     text = stdout.strip()
     if not text:
         raise ValueError("Benchmark command produced empty stdout")
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-
-    # Fallback: scan lines from bottom for a JSON object line
-    for line in reversed(text.splitlines()):
-        s = line.strip()
-        if s.startswith("{") and s.endswith("}"):
-            try:
-                parsed = json.loads(s)
-                if isinstance(parsed, dict):
-                    return parsed
-            except json.JSONDecodeError:
-                continue
+    for candidate in (text, *(line.strip() for line in reversed(text.splitlines()) if line.strip().startswith("{") and line.strip().endswith("}"))):
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
     raise ValueError("Could not parse JSON telemetry object from benchmark stdout")
 
 
@@ -1603,95 +848,35 @@ class SubprocessExecutor(TrialExecutor):
         self.command_template = command_template
         self.timeout_s = timeout_s
 
-    def execute(
-        self,
-        trial: ScheduledTrial,
-        env: Mapping[str, str],
-        arm_cfg: ArmConfig,
-    ) -> TrialMetrics:
+    def execute(self, trial: ScheduledTrial, env: Mapping[str, str], arm_cfg: ArmConfig) -> TrialMetrics:
         rendered = self.command_template
-        for token, value in (
-            ("{arm}", trial.arm),
-            ("{run_id}", trial.run_id),
-            ("{trial_index}", str(trial.trial_index)),
-            ("{block_index}", str(trial.block_index)),
-            ("{pair_index}", str(trial.pair_index)),
-        ):
+        for token, value in (("{arm}", trial.arm), ("{run_id}", trial.run_id), ("{trial_index}", str(trial.trial_index)), ("{block_index}", str(trial.block_index)), ("{pair_index}", str(trial.pair_index))):
             rendered = rendered.replace(token, value)
-        argv = shlex.split(rendered)
         t0 = time.monotonic()
-        proc = subprocess.run(
-            argv,
-            env=dict(env),
-            capture_output=True,
-            text=True,
-            timeout=self.timeout_s,
-            check=False,
-        )
-        elapsed = time.monotonic() - t0
-
-        env_diff = {k: env[k] for k in sorted(arm_cfg.env_overrides) if k in env}
-        env_diff["STRATA_HIP_SAFE_CAP_MIB"] = env.get("STRATA_HIP_SAFE_CAP_MIB", "")
-
+        proc = subprocess.run(shlex.split(rendered), env=dict(env), capture_output=True, text=True, timeout=self.timeout_s, check=False)
+        elapsed = round(time.monotonic() - t0, 4)
+        env_diff = _trial_env_diff(env, arm_cfg)
         if proc.returncode != 0:
             return TrialMetrics(
-                run_id=trial.run_id,
-                arm=trial.arm,
-                trial_index=trial.trial_index,
-                block_index=trial.block_index,
-                slot_in_block=trial.slot_in_block,
-                pair_index=trial.pair_index,
-                decode_tok_s=0.0,
-                peak_vram_mib=0.0,
-                exit_code=proc.returncode,
-                elapsed_wall_s=round(elapsed, 4),
-                env_applied=env_diff,
-                raw_stdout_excerpt=(proc.stderr or proc.stdout)[:300],
+                run_id=trial.run_id, arm=trial.arm, trial_index=trial.trial_index,
+                block_index=trial.block_index, slot_in_block=trial.slot_in_block, pair_index=trial.pair_index,
+                decode_tok_s=0.0, peak_vram_mib=0.0, exit_code=proc.returncode,
+                elapsed_wall_s=elapsed, env_applied=env_diff, raw_stdout_excerpt=(proc.stderr or proc.stdout)[:300],
             )
-
         data = parse_trial_stdout(proc.stdout)
+        _opt = lambda k, fn: fn(data[k]) if data.get(k) is not None else None
         return TrialMetrics(
-            run_id=trial.run_id,
-            arm=trial.arm,
-            trial_index=trial.trial_index,
-            block_index=trial.block_index,
-            slot_in_block=trial.slot_in_block,
-            pair_index=trial.pair_index,
-            decode_tok_s=float(data["decode_tok_s"]),
-            peak_vram_mib=float(data["peak_vram_mib"]),
-            ssd_spill_bytes=int(data.get("ssd_spill_bytes", 0)),
-            swap_bytes=int(data.get("swap_bytes", 0)),
+            run_id=trial.run_id, arm=trial.arm, trial_index=trial.trial_index,
+            block_index=trial.block_index, slot_in_block=trial.slot_in_block, pair_index=trial.pair_index,
+            decode_tok_s=float(data["decode_tok_s"]), peak_vram_mib=float(data["peak_vram_mib"]),
+            ssd_spill_bytes=int(data.get("ssd_spill_bytes", 0)), swap_bytes=int(data.get("swap_bytes", 0)),
             delta_kld=float(data.get("delta_kld", 0.0)),
-            decode_wall_ms=(
-                float(data["decode_wall_ms"]) if data.get("decode_wall_ms") is not None else None
-            ),
-            round_sum_ms=(
-                float(data["round_sum_ms"]) if data.get("round_sum_ms") is not None else None
-            ),
-            expert_cache_slots=(
-                int(data["expert_cache_slots"])
-                if data.get("expert_cache_slots") is not None
-                else None
-            ),
-            b_only_dispatch_receipts=(
-                int(data["b_only_dispatch_receipts"])
-                if data.get("b_only_dispatch_receipts") is not None
-                else None
-            ),
-            prompt_sha256=data.get("prompt_sha256"),
-            output_sha256=data.get("output_sha256"),
-            needle_score=(
-                float(data["needle_score"]) if data.get("needle_score") is not None else None
-            ),
-            gpu_temp_c=(
-                float(data["gpu_temp_c"]) if data.get("gpu_temp_c") is not None else None
-            ),
-            sclk_mhz=float(data["sclk_mhz"]) if data.get("sclk_mhz") is not None else None,
-            mclk_mhz=float(data["mclk_mhz"]) if data.get("mclk_mhz") is not None else None,
-            exit_code=0,
-            elapsed_wall_s=round(elapsed, 4),
-            env_applied=env_diff,
-            raw_stdout_excerpt=proc.stdout[:200],
+            decode_wall_ms=_opt("decode_wall_ms", float), round_sum_ms=_opt("round_sum_ms", float),
+            expert_cache_slots=_opt("expert_cache_slots", int), b_only_dispatch_receipts=_opt("b_only_dispatch_receipts", int),
+            prompt_sha256=data.get("prompt_sha256"), output_sha256=data.get("output_sha256"),
+            needle_score=_opt("needle_score", float), gpu_temp_c=_opt("gpu_temp_c", float),
+            sclk_mhz=_opt("sclk_mhz", float), mclk_mhz=_opt("mclk_mhz", float),
+            exit_code=0, elapsed_wall_s=elapsed, env_applied=env_diff, raw_stdout_excerpt=proc.stdout[:200],
         )
 
 
@@ -1787,80 +972,47 @@ def run_abba_experiment(
 
 def render_markdown_summary(receipts: Sequence[Dict[str, Any]]) -> str:
     """Render one or more ABBA receipts as a concise Markdown summary table."""
-    lines: List[str] = [
+    lines = [
         "| Arm | Track | Mode (Cap MiB) | Pairs | Base tok/s | Cand tok/s | Median Δ% | Mean Δ% | 95% CI% | Peak VRAM | SSD Spill | Max ΔKLD | Gates | Screening Result |",
         "| :--- | :---: | :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: | :---: | :---: |",
     ]
     for r in receipts:
-        arm_name = r["arm"]["name"]
-        track = r["arm"]["track"]
-        mode = r["target"]["mode"]
-        cap = r["target"]["safe_cap_mib"]
-        gates = r["gates"]
-        stats = r.get("statistics")
-        gates_ok = gates["preflight_passed"] and gates["postflight_passed"]
-        gate_label = "PASS" if gates_ok else "FAIL"
-        verdict = r["verdict"]
-
+        gates, stats = r["gates"], r.get("statistics")
+        gate_label = "PASS" if (gates["preflight_passed"] and gates["postflight_passed"]) else "FAIL"
         if stats and stats["num_pairs"] > 0:
-            pairs = str(stats["num_pairs"])
-            base_tps = f"{stats['baseline_mean_tok_s']:.2f}"
-            cand_tps = f"{stats['candidate_mean_tok_s']:.2f}"
-            med_pct = f"{stats['paired_median_pct']:+.2f}%"
-            mean_pct = f"{stats['paired_mean_pct']:+.2f}%"
+            pairs, base_tps, cand_tps = str(stats["num_pairs"]), f"{stats['baseline_mean_tok_s']:.2f}", f"{stats['candidate_mean_tok_s']:.2f}"
+            med_pct, mean_pct = f"{stats['paired_median_pct']:+.2f}%", f"{stats['paired_mean_pct']:+.2f}%"
             ci_str = f"[{stats['ci95_low_pct']:+.2f}%, {stats['ci95_high_pct']:+.2f}%]"
         else:
-            pairs = "0"
-            base_tps = "-"
-            cand_tps = "-"
-            med_pct = "-"
-            mean_pct = "-"
-            ci_str = "-"
-
-        vram_str = f"{gates['max_peak_vram_mib']:.0f} MiB"
-        spill_str = f"{gates['max_ssd_spill_bytes']} B"
-        kld_str = f"{gates['max_delta_kld']:.4g}"
-
+            pairs, base_tps, cand_tps, med_pct, mean_pct, ci_str = "0", "-", "-", "-", "-", "-"
         lines.append(
-            f"| `{arm_name}` | {track} | {mode} ({cap}) | {pairs} | {base_tps} | {cand_tps} "
-            f"| {med_pct} | {mean_pct} | {ci_str} | {vram_str} | {spill_str} | {kld_str} "
-            f"| {gate_label} | {verdict} ({r.get('execution_evidence', 'unverified')} screening only) |"
+            f"| `{r['arm']['name']}` | {r['arm']['track']} | {r['target']['mode']} ({r['target']['safe_cap_mib']}) "
+            f"| {pairs} | {base_tps} | {cand_tps} | {med_pct} | {mean_pct} | {ci_str} "
+            f"| {gates['max_peak_vram_mib']:.0f} MiB | {gates['max_ssd_spill_bytes']} B | {gates['max_delta_kld']:.4g} "
+            f"| {gate_label} | {r['verdict']} ({r.get('execution_evidence', 'unverified')} screening only) |"
         )
     return "\n".join(lines)
 
 
 def render_flag_catalog_markdown(flags: Sequence[FlagSpec] = FLAG_CATALOG) -> str:
     """Render the R20+R21+R22 opt-in flag catalog as a Markdown table."""
-    lines: List[str] = [
+    lines = [
         "| Arm ID | Env Flag | Round | Lane | Track | Default | Enabled | Description |",
         "| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :--- |",
     ]
     for f in flags:
-        lines.append(
-            f"| `{f.arm_id}` | `{f.env_var}` | {f.round_id} | {f.lane} | {f.track} "
-            f"| `{f.default_value}` | `{f.enabled_value}` | {f.description} |"
-        )
+        lines.append(f"| `{f.arm_id}` | `{f.env_var}` | {f.round_id} | {f.lane} | {f.track} | `{f.default_value}` | `{f.enabled_value}` | {f.description} |")
     return "\n".join(lines)
 
 
 def resolve_arms_from_args(args: argparse.Namespace) -> List[ArmConfig]:
     """Resolve CLI --arm, --flag, or --suite into a list of ArmConfig objects."""
     if args.suite:
-        specs = get_suite_arms(args.suite)
-        return [
-            ArmConfig(
-                name=s.arm_id,
-                env_overrides={s.env_var: s.enabled_value},
-                track=s.track,
-                flag_ids=(s.arm_id,),
-            )
-            for s in specs
-        ]
+        return [ArmConfig(s.arm_id, {s.env_var: s.enabled_value}, s.track, (s.arm_id,)) for s in get_suite_arms(args.suite)]
 
     env_overrides: Dict[str, str] = {}
     flag_ids: List[str] = []
     inferred_track = "A"
-
     for arm_id in args.arm or []:
         if arm_id not in CATALOG_BY_ARM:
             raise ValueError(f"Unknown arm_id {arm_id!r}; use --list-flags to inspect catalog.")
@@ -1869,55 +1021,26 @@ def resolve_arms_from_args(args: argparse.Namespace) -> List[ArmConfig]:
         flag_ids.append(spec.arm_id)
         if spec.track == "B":
             inferred_track = "B"
-
     for kv in args.flag or []:
         if "=" not in kv:
             raise ValueError(f"Invalid --flag {kv!r}; expected KEY=VALUE.")
-        k, v = kv.split("=", 1)
-        k = k.strip()
-        v = v.strip()
+        k, v = (part.strip() for part in kv.split("=", 1))
         env_overrides[k] = v
-        spec = CATALOG_BY_ENV.get(k)
-        if spec is not None:
+        if (spec := CATALOG_BY_ENV.get(k)) is not None:
             flag_ids.append(spec.arm_id)
             if spec.track == "B" and v != spec.default_value:
                 inferred_track = "B"
-
     if not env_overrides:
         raise ValueError("Provide at least one --arm, --flag KEY=VAL, or --suite.")
-
-    arm_name = args.name or ("+".join(flag_ids) if flag_ids else "custom-arm")
-    track = args.track.upper() if args.track else inferred_track
-    return [
-        ArmConfig(
-            name=arm_name,
-            env_overrides=env_overrides,
-            track=track,
-            flag_ids=tuple(flag_ids),
-        )
-    ]
+    return [ArmConfig(args.name or ("+".join(flag_ids) if flag_ids else "custom-arm"), env_overrides, args.track.upper() if args.track else inferred_track, tuple(flag_ids))]
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        description="R22 Lane 09: RX 7800 XT Physical-Hardware ABBA Benchmark Runner & Receipt Generator"
-    )
+    p = argparse.ArgumentParser(description="R22 Lane 09: RX 7800 XT Physical-Hardware ABBA Benchmark Runner & Receipt Generator")
     p.add_argument("--list-flags", action="store_true", help="List all R20+R21+R22 opt-in flags and exit")
     p.add_argument("--arm", action="append", help="Catalog arm_id to enable (repeatable to stack flags)")
     p.add_argument("--flag", action="append", help="Explicit KEY=VALUE env override (repeatable)")
-    p.add_argument(
-        "--suite",
-        choices=[
-            "r20-track-a",
-            "r21-track-a",
-            "r22-track-a",
-            "r20-r21-r22-track-a",
-            "all-track-a",
-            "all-track-b",
-            "all-r20-r21-r22",
-        ],
-        help="Run a suite of individual ABBA experiments for each flag in the group",
-    )
+    p.add_argument("--suite", choices=list(_SUITE_FILTERS), help="Run a suite of individual ABBA experiments for each flag in the group")
     p.add_argument("--name", help="Custom arm name for receipt")
     p.add_argument("--mode", choices=["headless", "display"], default="headless")
     p.add_argument("--track", choices=["A", "B", "a", "b"], default=None)
@@ -1928,8 +1051,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--reject-max-pct", type=float, default=-1.0)
     p.add_argument("--bootstrap-resamples", type=int, default=2000)
     p.add_argument("--seed", type=int, default=20261216)
-
-    # Execution mode
     p.add_argument("--cmd", help="Physical benchmark command template (must print JSON metrics)")
     p.add_argument("--dry-run", action="store_true", help="Use deterministic SimulatedExecutor (no GPU)")
     p.add_argument("--sim-baseline-tok-s", type=float, default=52.0)
@@ -1939,8 +1060,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--sim-vram-mib", type=float, default=14200.0)
     p.add_argument("--sim-ssd-spill", type=int, default=0)
     p.add_argument("--sim-delta-kld", type=float, default=0.0)
-
-    # Outputs
     p.add_argument("--json-out", help="Write machine-readable JSON receipt to path")
     p.add_argument("--md-out", help="Write concise Markdown summary table to path")
     p.add_argument("--format", choices=["markdown", "json"], default="markdown")
@@ -1948,96 +1067,50 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = build_arg_parser()
-    args = parser.parse_args(argv)
-
+    args = build_arg_parser().parse_args(argv)
     if args.list_flags:
-        if args.format == "json":
-            print(json.dumps([f.to_dict() for f in FLAG_CATALOG], indent=2))
-        else:
-            print(render_flag_catalog_markdown())
+        print(json.dumps([f.to_dict() for f in FLAG_CATALOG], indent=2) if args.format == "json" else render_flag_catalog_markdown())
         return 0
-
     try:
         arms = resolve_arms_from_args(args)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_REJECT_GATE
-
     if not args.dry_run and not args.cmd:
         print("ERROR: Provide either --dry-run or --cmd '<benchmark command>'.", file=sys.stderr)
         return EXIT_REJECT_GATE
 
     receipts: List[Dict[str, Any]] = []
     worst_exit = EXIT_PROMOTE
-
     for idx, arm_cfg in enumerate(arms):
-        track = (args.track.upper() if args.track else arm_cfg.track.upper())
-        if args.kld_tolerance is not None:
-            kld_tol = args.kld_tolerance
-        else:
-            kld_tol = 0.0 if track == "A" else 0.01
-
+        track = args.track.upper() if args.track else arm_cfg.track.upper()
+        kld_tol = args.kld_tolerance if args.kld_tolerance is not None else (0.0 if track == "A" else 0.01)
         gate_cfg = GateConfig(
-            mode=args.mode,
-            track=track,
-            kld_tolerance=kld_tol,
-            promote_min_pct=args.promote_min_pct,
-            reject_max_pct=args.reject_max_pct,
-            bootstrap_resamples=args.bootstrap_resamples,
-            bootstrap_seed=args.seed,
+            mode=args.mode, track=track, kld_tolerance=kld_tol,
+            promote_min_pct=args.promote_min_pct, reject_max_pct=args.reject_max_pct,
+            bootstrap_resamples=args.bootstrap_resamples, bootstrap_seed=args.seed,
         )
-
-        if args.dry_run:
-            sim_profile = SimulationProfile(
-                baseline_tok_s=args.sim_baseline_tok_s,
-                speedup_pct=args.sim_speedup_pct,
-                linear_drift_tok_s_per_trial=args.sim_drift,
-                noise_std_tok_s=args.sim_noise,
+        executor: TrialExecutor = (
+            SimulatedExecutor(SimulationProfile(
+                baseline_tok_s=args.sim_baseline_tok_s, speedup_pct=args.sim_speedup_pct,
+                linear_drift_tok_s_per_trial=args.sim_drift, noise_std_tok_s=args.sim_noise,
                 baseline_vram_mib=min(args.sim_vram_mib, float(gate_cfg.safe_cap_mib - 512)),
-                candidate_vram_mib=args.sim_vram_mib,
-                candidate_ssd_spill_bytes=args.sim_ssd_spill,
-                candidate_delta_kld=args.sim_delta_kld,
-                seed=args.seed + idx,
-            )
-            executor: TrialExecutor = SimulatedExecutor(sim_profile)
-        else:
-            executor = SubprocessExecutor(args.cmd)
-
-        receipt = run_abba_experiment(
-            arm_cfg=arm_cfg,
-            gate_cfg=gate_cfg,
-            executor=executor,
-            repeats=args.repeats,
-            warmup_per_arm=args.warmup,
+                candidate_vram_mib=args.sim_vram_mib, candidate_ssd_spill_bytes=args.sim_ssd_spill,
+                candidate_delta_kld=args.sim_delta_kld, seed=args.seed + idx,
+            )) if args.dry_run else SubprocessExecutor(args.cmd)
         )
+        receipt = run_abba_experiment(arm_cfg, gate_cfg, executor, repeats=args.repeats, warmup_per_arm=args.warmup)
         receipts.append(receipt)
-        if receipt["exit_code"] > worst_exit:
-            worst_exit = receipt["exit_code"]
+        worst_exit = max(worst_exit, receipt["exit_code"])
 
-    payload: Any = receipts[0] if len(receipts) == 1 else {
-        "schema_version": SCHEMA_VERSION,
-        "suite": args.suite,
-        "count": len(receipts),
-        "receipts": receipts,
-    }
+    payload: Any = receipts[0] if len(receipts) == 1 else {"schema_version": SCHEMA_VERSION, "suite": args.suite, "count": len(receipts), "receipts": receipts}
     md_summary = render_markdown_summary(receipts)
-
-    if args.json_out:
-        out_path = Path(args.json_out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-
-    if args.md_out:
-        md_path = Path(args.md_out)
-        md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_path.write_text(md_summary + "\n", encoding="utf-8")
-
-    if args.format == "json":
-        print(json.dumps(payload, indent=2))
-    else:
-        print(md_summary)
-
+    for out_file, content in ((args.json_out, json.dumps(payload, indent=2) + "\n"), (args.md_out, md_summary + "\n")):
+        if out_file:
+            out_path = Path(out_file)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(content, encoding="utf-8")
+    print(json.dumps(payload, indent=2) if args.format == "json" else md_summary)
     return worst_exit
 
 

@@ -24,29 +24,31 @@ Invariants enforced:
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-PREFILL_DIR = ROOT / "engine" / "src" / "prefill"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_no_raw_atoi_getenv,
+    assert_no_static_getenv,
+    read_repo_text,
+    strip_cpp_comments,
+)
 
+PREFILL_DIR = ROOT / "engine" / "src" / "prefill"
 PLAN_INL = PREFILL_DIR / "prefill_plan.inl"
 INIT_INL = PREFILL_DIR / "prefill_init.inl"
 HELPERS_INL = PREFILL_DIR / "prefill_helpers.inl"
 LM_RUN_INL = PREFILL_DIR / "prefill_lm_run.inl"
-
 ALL_FILES = [PLAN_INL, INIT_INL, HELPERS_INL, LM_RUN_INL]
-
-
-def _strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
 
 
 class TestPrefillPlanInitInvariants(unittest.TestCase):
     def setUp(self):
-        self.raw = {p.name: p.read_text(encoding="utf-8") for p in ALL_FILES}
-        self.code = {name: _strip_comments(src) for name, src in self.raw.items()}
+        self.raw = {p.name: read_repo_text(p) for p in ALL_FILES}
+        self.code = {name: strip_cpp_comments(src) for name, src in self.raw.items()}
 
     # ---- 1. Env hygiene ----
 
@@ -60,27 +62,12 @@ class TestPrefillPlanInitInvariants(unittest.TestCase):
             )
 
     def test_zero_static_const_getenv_latches(self):
-        pat = re.compile(r"\bstatic\s+const\b[^\n;]*\bgetenv\s*\(")
-        lambda_pat = re.compile(
-            r"\bstatic\s+const\s+(?:int64_t|int|bool)\s+\w+\s*=\s*\[\s*\]\s*\{[^}]*getenv\s*\(",
-            re.DOTALL,
-        )
         for name, code in self.code.items():
-            self.assertIsNone(
-                pat.search(code),
-                f"{name} contains a direct static const getenv() latch",
-            )
-            self.assertIsNone(
-                lambda_pat.search(code),
-                f"{name} contains a static const lambda getenv() latch",
-            )
+            assert_no_static_getenv(self, code, name)
 
     def test_zero_raw_atoi_on_getenv(self):
         for name, code in self.code.items():
-            self.assertIsNone(
-                re.search(r"\b(?:std::)?atoi\s*\(", code),
-                f"{name} must not use raw atoi() (use pf_env::parse_int or env_cfg::flag_*)",
-            )
+            assert_no_raw_atoi_getenv(self, code, name)
 
     def test_cold_trace_uses_run_env_snapshot(self):
         src = self.code["prefill_helpers.inl"]

@@ -22,15 +22,37 @@ constexpr int GW_AHEAD = 3;        // the scan warms the cache this many chunks 
 constexpr int64_t kGdnWmmaMin = 64;
 constexpr int64_t kGdnW12MinT = kGdnWmmaMin;
 static_assert(S == 128 && GW_NW == 8, "gdn_wmma kernels assume S == 128 (GW_NW == 8, Wave32)");
+static_assert(kGfx1101WaveSize == 32 && GW_CK == 16 && (GW_SA_LD & 1) == 1 && (GW_SKT_LD % 8) == 0,
+              "gdn_wmma requires gfx1101 Wave32 and bank-conflict-free LDS strides");
+
+inline int gdn_parse_env_int(const char* v, int def) {
+    if (v == nullptr || v[0] == '\0') return def;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return def;
+    if ((errno == ERANGE && parsed == LONG_MAX) || parsed > (long) INT_MAX) return INT_MAX;
+    if ((errno == ERANGE && parsed == LONG_MIN) || parsed < (long) INT_MIN) return INT_MIN;
+    return (int) parsed;
+}
+inline int64_t gdn_parse_env_i64(const char* v, int64_t def) {
+    if (v == nullptr || v[0] == '\0') return def;
+    errno = 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v) return def;
+    if (errno == ERANGE) return parsed < 0 ? INT64_MIN : INT64_MAX;
+    return (int64_t) parsed;
+}
 
 inline int gdn_chunked_env() {   // -1 unset, else the number
     const char* e = std::getenv("STRATA_GDN_CHUNKED");
-    return e == nullptr || e[0] == '\0' ? -1 : std::atoi(e);
+    return e == nullptr || e[0] == '\0' ? -1 : gdn_parse_env_int(e, 0);
 }
 inline bool gdn_chunked_auto_with_env(int64_t T, int chunked_env) {   // unset: only on gfx12, only for long chunks (the caller has checked the device)
     if (chunked_env >= 0) return false;
     const char* lo_e = std::getenv("STRATA_GDN_CHUNKED_MIN");
-    const int64_t lo = lo_e != nullptr && lo_e[0] != '\0' ? (int64_t) std::atoll(lo_e) : (int64_t) 30000;
+    const int64_t lo = gdn_parse_env_i64(lo_e, (int64_t) 30000);
     if (T < lo) return false;
     const char* d_e = std::getenv("STRATA_GFX12_DEFAULTS");
     const bool gfx12_defaults = !(d_e != nullptr && d_e[0] == '0');
@@ -43,7 +65,7 @@ inline bool gdn_chunked_auto(int64_t T) {
 // Compile-time STRATA_GDN_MMA_DEFAULT=1 (CMake option STRATA_GDN_MMA) sets the default; runtime STRATA_GDN_MMA=1/0 overrides.
 inline bool gdn_mma_bf16_on() {
     const char* e = std::getenv("STRATA_GDN_MMA");
-    if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+    if (e != nullptr && e[0] != '\0') return gdn_parse_env_int(e, 0) != 0;
 #if defined(STRATA_GDN_MMA_DEFAULT) && STRATA_GDN_MMA_DEFAULT
     return true;
 #else
@@ -53,8 +75,7 @@ inline bool gdn_mma_bf16_on() {
 // Wave AA (AA-7): Opt-in (default OFF, ΔKLD=0.0 when unset) RDNA3 gfx1101 WMMA GroupSize=8 tile swizzling
 // and s_setprio(1/0) wave priority bracketing.
 inline bool rdna3_wmma_swizzle_enabled() {
-    const char* v = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
-    return v != nullptr && std::atoi(v) > 0;
+    return gdn_parse_env_int(std::getenv("STRATA_RDNA3_WMMA_SWIZZLE"), 0) > 0;
 }
 template <int GroupSize = 8>
 __device__ __forceinline__ void rdna3_swizzle_tile_id(
@@ -204,6 +225,8 @@ __global__ void __launch_bounds__(32 * GW_VPK, 4) gdn_wmma_prep_kernel(const flo
     using ElemT = typename Traits::elem_t;
     using Vec16 = typename Traits::vec16_t;
     __shared__ __align__(16) float sa[GW_VPK][GW_CK * GW_SA_LD], sg[GW_VPK][GW_CK], sb[GW_VPK][GW_CK];
+    static_assert(sizeof(sa) + sizeof(sg) + sizeof(sb) <= 65536u,
+                  "gdn_wmma_prep_kernel LDS exceeds gfx1101 64 KiB/CU");
     int ch = blockIdx.y, qh = blockIdx.x;
     if constexpr (Swizzle) {
         rdna3_swizzle_tile_id<8>(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, ch, qh);
@@ -300,6 +323,8 @@ __global__ void __launch_bounds__(64, 4) gdn_gram_once_kernel(const _Float16* __
                                                             const float* __restrict__ beta,
                                                             _Float16* __restrict__ tp, int64_t T, GdnGateWork job = {}) {
     __shared__ __align__(16) float sa[2][2][GW_CK * GW_SA_LD], sg[2][2][GW_CK], sb[2][2][GW_CK];
+    static_assert(sizeof(sa) + sizeof(sg) + sizeof(sb) <= 65536u,
+                  "gdn_gram_once_kernel LDS exceeds gfx1101 64 KiB/CU");
     const int w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
     const int ch = blockIdx.y, qh = gdn_gram_key(blockIdx.x, w);
     const int64_t row = int64_t(ch) * GW_CK + c;
@@ -478,12 +503,16 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
     const int col = 16 * w + c;
     const int st = threadIdx.x >> 4, sr = (threadIdx.x & 15) * 8;
     const size_t rs = (size_t) HV * S;
+    const int64_t vh_off = (int64_t) vh * S;
+    const int64_t vh_sr = vh_off + sr;
+    const int out_col = gdn_out_col(threadIdx.x);
+    const int64_t vh_out_col = vh_off + out_col;
     const GwSel ps = gw_sel(hi);
     gw_f8 s[S / 16];
 #pragma unroll
     for (int j = 0; j < S / 16; ++j)
 #pragma unroll
-        for (int v = 0; v < 8; ++v) s[j][v] = state[(size_t) (16 * j + 2 * v + hi) * rs + (size_t) vh * S + col];
+        for (int v = 0; v < 8; ++v) s[j][v] = state[(size_t) (16 * j + 2 * v + hi) * rs + (size_t) vh_off + col];
     const float g_col = __ldg(gamma + col);
     const float out_scale = rsqrtf((float) S);
     GwChunk cur;
@@ -496,7 +525,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
         gw_h8 r;
 #pragma unroll
         for (int i = 0; i < 8; ++i) r[i] = (_Float16) (o[i] * sigm(i < 4 ? z0[i] : z1[i - 4]));
-        *reinterpret_cast<uint4*>(y16 + (c0 + st) * ld16 + vh * S + sr) = __builtin_bit_cast(uint4, r);
+        *reinterpret_cast<uint4*>(y16 + (c0 + st) * ld16 + vh_sr) = __builtin_bit_cast(uint4, r);
     };
     for (int64_t t0 = 0; t0 < T; t0 += GW_CK) {
         {
@@ -549,8 +578,9 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
         touched = touch_now;
         if constexpr (!DirectOut) {
             const int64_t tz = std::min<int64_t>(t0 + st, T - 1);
-            z0 = *reinterpret_cast<const gw_f4*>(z + tz * HV * S + vh * S + sr);
-            z1 = *reinterpret_cast<const gw_f4*>(z + tz * HV * S + vh * S + sr + 4);
+            const float* z_row = z + tz * (int64_t) rs + vh_sr;
+            z0 = *reinterpret_cast<const gw_f4*>(z_row);
+            z1 = *reinterpret_cast<const gw_f4*>(z_row + 4);
         }
         gw_f8 x = {}, qs = {};
 #pragma unroll
@@ -626,10 +656,9 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
                     // load and no output; every lane still participates
                     // in all chunk barriers and state updates.
                     const int64_t row = t0 + gdn_out_row(threadIdx.x, v);
-                    const int column = gdn_out_col(threadIdx.x);
                     if (row < T)
-                        y16[row * ld16 + vh * S + column] =
-                            __builtin_bit_cast(uint16_t, (_Float16)(value * sigm(z[row * HV * S + vh * S + column])));
+                        y16[row * ld16 + vh_out_col] =
+                            __builtin_bit_cast(uint16_t, (_Float16)(value * sigm(z[row * (int64_t) rs + vh_out_col])));
                 } else {
                     so[(2 * v + hi) * S + col] = value;
                 }
@@ -644,11 +673,10 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
                 const float ss = n0[0] + n0[1] + n0[2] + n0[3] + n1[0] + n1[1] + n1[2] + n1[3];
                 if constexpr (DirectOut) {
                     const int64_t row = t0 + gdn_out_row(threadIdx.x, v);
-                    const int column = gdn_out_col(threadIdx.x);
                     if (row < T) {
                         const float value = o[v] * rsqrtf(ss * (1.0f / S) + eps) * g_col;
-                        y16[row * ld16 + vh * S + column] =
-                            __builtin_bit_cast(uint16_t, (_Float16)(value * sigm(z[row * HV * S + vh * S + column])));
+                        y16[row * ld16 + vh_out_col] =
+                            __builtin_bit_cast(uint16_t, (_Float16)(value * sigm(z[row * (int64_t) rs + vh_out_col])));
                     }
                 } else {
                     so[t * S + col] = o[v] * rsqrtf(ss * (1.0f / S) + eps) * g_col;
@@ -700,6 +728,8 @@ __global__ void __launch_bounds__(128, 2) gdn_wmma_scan_split_kernel(float* __re
         for (int v = 0; v < 8; ++v) s[j][v] = state[(size_t) (16 * j + 2 * v + hi) * rs + (size_t) vh * S + col];
     const float out_scale = rsqrtf((float) S);
     const int vt = threadIdx.x >> 3, vr = (threadIdx.x & 7) * 8;
+    const int64_t v_col_off = (int64_t) (2 * HK * S) + (int64_t) vh * S + 64 * half_id + vr;
+    const size_t vh_col = (size_t) vh * S + (size_t) col;
     for (int64_t t0 = 0; t0 < T; t0 += GW_CK) {
 #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
@@ -743,7 +773,7 @@ __global__ void __launch_bounds__(128, 2) gdn_wmma_scan_split_kernel(float* __re
         {
             const int64_t tr = std::min<int64_t>(t0 + vt, T - 1);
             if constexpr (H16) {
-                const _Float16* ht = h16 + tr * C + 2 * HK * S + vh * S + 64 * half_id + vr;
+                const _Float16* ht = h16 + tr * C + v_col_off;
                 const gw_h8 vh8 = *reinterpret_cast<const gw_h8*>(ht);
                 gw_f4 v0, v1;
 #pragma unroll
@@ -751,7 +781,7 @@ __global__ void __launch_bounds__(128, 2) gdn_wmma_scan_split_kernel(float* __re
                 *reinterpret_cast<gw_f4*>(&sv[vt * GW_SV_SPLIT_LD + vr]) = v0;
                 *reinterpret_cast<gw_f4*>(&sv[vt * GW_SV_SPLIT_LD + vr + 4]) = v1;
             } else {
-                const float* ht = h + tr * C + 2 * HK * S + vh * S + 64 * half_id + vr;
+                const float* ht = h + tr * C + v_col_off;
                 *reinterpret_cast<gw_f4*>(&sv[vt * GW_SV_SPLIT_LD + vr]) = *reinterpret_cast<const gw_f4*>(ht);
                 *reinterpret_cast<gw_f4*>(&sv[vt * GW_SV_SPLIT_LD + vr + 4]) = *reinterpret_cast<const gw_f4*>(ht + 4);
             }
@@ -789,7 +819,7 @@ __global__ void __launch_bounds__(128, 2) gdn_wmma_scan_split_kernel(float* __re
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const int t = 2 * v + hi;
-            if (t0 + t < T) y_out[(size_t) (t0 + t) * HV * S + (size_t) vh * S + col] = o[v] * out_scale;
+            if (t0 + t < T) y_out[(size_t) (t0 + t) * rs + vh_col] = o[v] * out_scale;
         }
         const float gl = sg[GW_CK - 1];
         gw_f8 dd;
@@ -827,7 +857,10 @@ void* gdn_split_tp_buf(size_t bytes, hipStream_t s) {
                 (void) hipFree(ptr);
                 (void) hipSetDevice(cur_dev);
             } else {
-                (void) hipStreamSynchronize(s);
+                if (hipStreamQuery(s) != hipSuccess) {
+                    (void) hipGetLastError();
+                    (void) hipStreamSynchronize(s);
+                }
                 (void) hipFree(ptr);
             }
         }
@@ -864,14 +897,15 @@ void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, co
                            hipStream_t s, int64_t ld16, bool gfx1101_wave32 = false, GdnGramRoute* gram = nullptr,
                            GdnOnceRoute* decay = nullptr, GdnOnceRoute* rms = nullptr, GdnOnceRoute* v_half = nullptr,
                            GdnScanRoute* evidence = nullptr, const GdnFactorModes* planned = nullptr,
-                           const GdnGateWork* gram_job = nullptr) {
+                           const GdnGateWork* gram_job = nullptr, int pre_swizzle = -1, int pre_split = -1) {
+    if (T <= 0) return;
     using ElemT = typename GwTraits<BF16>::elem_t;
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
-    const bool swizzle = rdna3_wmma_swizzle_enabled();
-    const bool split = gdn_chunked_split_on();
+    const bool swizzle = pre_swizzle >= 0 ? (pre_swizzle != 0) : rdna3_wmma_swizzle_enabled();
+    const bool split = pre_split >= 0 ? (pre_split != 0) : gdn_chunked_split_on();
     if (split) {
         const int64_t max_tile_ch = (std::min<int64_t>(T, kGdnSplitTileT) + GW_CK - 1) / GW_CK;
-        const size_t tp_bytes = (size_t) max_tile_ch * HV * 2 * GW_CK * GW_CK * sizeof(ElemT);
+        const size_t tp_bytes = (size_t) max_tile_ch * (size_t) HV * 2u * GW_CK * GW_CK * sizeof(ElemT);
         if (ElemT* tp_sp = reinterpret_cast<ElemT*>(gdn_split_tp_buf(tp_bytes, s))) {
             for (int64_t t_base = 0; t_base < T; t_base += kGdnSplitTileT) {
                 const int64_t t_tile = std::min<int64_t>(kGdnSplitTileT, T - t_base);
@@ -1033,7 +1067,7 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
         _Float16* tp = reinterpret_cast<_Float16*>(y);
         gdn_w12_prep_kernel<false><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, nullptr, gate, beta, tp, T);
         const char* lb_v = std::getenv("STRATA_GDN_W12_LB");
-        const bool lb = lb_v == nullptr || std::atoi(lb_v) != 0;
+        const bool lb = gdn_parse_env_int(lb_v, 1) != 0;
         if (lb)
             gdn_w12_scan_kernel<true, false><<<HV, GW_NW * 32, 0, s>>>(state, h, nullptr, gate, beta, z, gamma,
                                                                        reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
@@ -1061,7 +1095,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     const bool gfx12 = (arch_bits & 4u) != 0;
     if (!gfx11 && !gfx12) return false;
     const char* f = std::getenv("STRATA_GDN_FUSE");
-    if (f != nullptr && std::atoi(f) == 0) return false;
+    if (f != nullptr && f[0] != '\0' && gdn_parse_env_int(f, 1) == 0) return false;
     const int chunked_env = gdn_chunked_env();
     const bool mma_bf16 = gdn_mma_bf16_on();
     if (chunked_env == 0 && !mma_bf16) return false;
@@ -1071,7 +1105,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
         const char* gf_v = std::getenv("STRATA_GDN_FUSE_GFX11");
         if (gf_v != nullptr && gf_v[0] == '1') {
             const char* min_v = std::getenv("STRATA_GDN_CHUNKED_MIN");
-            const int64_t gfx11_min_t = (min_v != nullptr && min_v[0] != '\0') ? (int64_t) std::atoll(min_v) : (int64_t) 2048;
+            const int64_t gfx11_min_t = gdn_parse_env_i64(min_v, (int64_t) 2048);
             use_gfx11 = T >= gfx11_min_t;
         }
     }
@@ -1082,26 +1116,27 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     _Float16* tp = reinterpret_cast<_Float16*>(y);
     _Float16* h16 = reinterpret_cast<_Float16*>(hbuf);
     const dim3 conv_grid(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE));
+    const bool gfx1101_wave32 = (arch_bits & 8u) != 0;
+    const bool swizzle = use_gfx11 ? rdna3_wmma_swizzle_enabled() : false;
+    const bool split = use_gfx11 ? gdn_chunked_split_on() : false;
     GdnOnceRoute norm = GdnOnceRoute::other;
 #if defined(__linux__)
     if (use_gfx11 && !use_bf16_mma && S == 128 && HK == 16 && HV == 32)
-        norm = gdn_once_route(std::getenv("STRATA_PF_GDN_CONV_NORM_ONCE"), (arch_bits & 8u) != 0,
-                             rdna3_wmma_swizzle_enabled(), gdn_chunked_split_on(), T, HK, HV);
+        norm = gdn_once_route(std::getenv("STRATA_PF_GDN_CONV_NORM_ONCE"), gfx1101_wave32,
+                             swizzle, split, T, HK, HV);
 #endif
     GdnOnceRoute bundle = GdnOnceRoute::other, gram_gate = GdnOnceRoute::other;
     GdnFactorModes planned;
     const GdnFactorModes* preplanned = nullptr;
 #if defined(__linux__)
     if (job && use_gfx11 && !use_bf16_mma && C == 8192)
-        bundle = gdn_bundle_route(std::getenv("STRATA_PF_GDN_CONV_BUNDLE"), (arch_bits & 8u) != 0,
-                                  rdna3_wmma_swizzle_enabled(), gdn_chunked_split_on(), T, HK, HV);
+        bundle = gdn_bundle_route(std::getenv("STRATA_PF_GDN_CONV_BUNDLE"), gfx1101_wave32,
+                                  swizzle, split, T, HK, HV);
     const char* inline_opt = job ? std::getenv("STRATA_PF_GDN_GRAM_GATE") : nullptr;
     if (inline_opt && use_gfx11 && !use_bf16_mma && S == 128 && HK == 16 && HV == 32) {
-        const bool swizzle = rdna3_wmma_swizzle_enabled(), split = gdn_chunked_split_on();
-        const bool gfx = (arch_bits & 8u) != 0;
-        planned = gdn_factor_modes(gfx, swizzle, split, T);
+        planned = gdn_factor_modes(gfx1101_wave32, swizzle, split, T);
         preplanned = &planned;
-        gram_gate = gdn_gram_gate_route(inline_opt, gfx, swizzle, split, T, HK, HV,
+        gram_gate = gdn_gram_gate_route(inline_opt, gfx1101_wave32, swizzle, split, T, HK, HV,
                                         planned.gram, planned.decay, planned.factors);
     }
     if (bundle == GdnOnceRoute::once) {
@@ -1138,17 +1173,20 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     if (conv_norm) *conv_norm = norm;
     if (use_gfx11) {
         if (use_bf16_mma)
-            gdn_launch_gfx11_wmma<true, true>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16);
+            gdn_launch_gfx11_wmma<true, true>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16,
+                                              gfx1101_wave32, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                              nullptr, swizzle ? 1 : 0, split ? 1 : 0);
         else
             gdn_launch_gfx11_wmma<true, false>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16,
-                                                (arch_bits & 8u) != 0, gram, decay, rms, v_half, scan,
-                                                preplanned, gram_gate == GdnOnceRoute::once ? job : nullptr);
+                                                gfx1101_wave32, gram, decay, rms, v_half, scan,
+                                                preplanned, gram_gate == GdnOnceRoute::once ? job : nullptr,
+                                                swizzle ? 1 : 0, split ? 1 : 0);
         check("gdn_conv_recurrence_fused");
         return true;
     }
     gdn_w12_prep_kernel<true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(nullptr, h16, gate, beta, tp, T);
     const char* lb_v = std::getenv("STRATA_GDN_W12_LB");
-    const bool lb = lb_v == nullptr || std::atoi(lb_v) != 0;
+    const bool lb = gdn_parse_env_int(lb_v, 1) != 0;
     if (lb)
         gdn_w12_scan_kernel<true, true><<<HV, GW_NW * 32, 0, s>>>(state, nullptr, h16, gate, beta, z, gamma,
                                                                   reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
@@ -1167,6 +1205,9 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_kernel(const float* __restr
                                                          float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
                                                          int64_t ld16) {
     static_assert(S == 128, "gdn_out_norm_kernel assumes S == 128 (4 warps/waves of 32)");
+#if defined(__HIPCC__)
+    static_assert(S / kGfx1101WaveSize == 4, "gdn_out_norm_kernel wsum[4] assumes gfx1101 Wave32");
+#endif
     __shared__ __align__(16) float wsum[4];
     const int64_t t = blockIdx.x;
     const int head = blockIdx.y, col = threadIdx.x;

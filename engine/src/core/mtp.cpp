@@ -110,14 +110,39 @@ namespace {
 
 constexpr float EPS = 1e-6f;
 
-bool env_flag_1(const char* name) {
+bool env_flag_1(const char* name) noexcept {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '1';
 }
-// #783 PR-i: STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
-bool mtp_catchup_all() {
-    const char* v = std::getenv("STRATA_MTP_CATCHUP_ALL");
+bool env_flag_exact_1(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+bool env_flag_exact_0(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '0' && v[1] == '\0';
+}
+bool env_flag_nonempty_nonzero(const char* name) noexcept {
+    const char* v = std::getenv(name);
     return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+// Safe bounded tri-state integer env parser (no static latching, no raw atoi):
+// returns -1 when unset/empty, 0 when parsed integer is 0 or non-numeric, 1 when non-zero.
+int env_tristate_int(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return -1;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return 0;
+    return parsed != 0 ? 1 : 0;
+}
+bool env_flag_nonzero(const char* name, bool default_val) noexcept {
+    const int st = env_tristate_int(name);
+    return st < 0 ? default_val : (st != 0);
+}
+// #783 PR-i: STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
+bool mtp_catchup_all() noexcept {
+    return env_flag_nonempty_nonzero("STRATA_MTP_CATCHUP_ALL");
 }
 // STRATA_MTP_Q8_SM60=1 (opt-in, with STRATA_Q8_SM60=1): run the drafter's own Q8_0 matrices on the Pascal GEMV
 #if defined(STRATA_USE_HIP)
@@ -142,7 +167,7 @@ struct Bump {
 
 bool mapped(size_t bytes, void** h, void** d) {
     if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
-    std::memset(*h, 0, bytes);
+    if (bytes > 0) std::memset(*h, 0, bytes);
     if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {
         (void) cudaFreeHost(*h);
         *h = nullptr;
@@ -281,29 +306,25 @@ bool MtpDrafter::wait_tail(std::string* err) {
 
 namespace {
 #if defined(STRATA_USE_HIP)
-bool mtp_q4_fused_argmax_on() {
-    if (const char* v = std::getenv("STRATA_MTP_Q4_FUSED_ARGMAX"); v != nullptr && *v != '\0') {
-        return std::atoi(v) != 0;
-    }
-    return true;
+bool mtp_q4_fused_argmax_on() noexcept {
+    return env_flag_nonzero("STRATA_MTP_Q4_FUSED_ARGMAX", true);
 }
 #endif
 
 // Opt-in adaptive draft length with hysteresis (STRATA_MTP_ADAPTIVE_SPEC=1, Delta-KLD=0.0).
 // Tuned for JA (38-40% accept -> cap=1) vs Code/Needle (78% accept -> full max_steps).
-bool mtp_adaptive_spec_enabled() {
-    const char* v = std::getenv("STRATA_MTP_ADAPTIVE_SPEC");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+bool mtp_adaptive_spec_enabled() noexcept {
+    return env_flag_exact_1("STRATA_MTP_ADAPTIVE_SPEC");
 }
-float mtp_adaptive_env_f(const char* name, float def, float lo, float hi) {
+float mtp_adaptive_env_f(const char* name, float def, float lo, float hi) noexcept {
     const char* v = std::getenv(name);
     if (!v || !*v) return def;
     char* end = nullptr;
     const float x = std::strtof(v, &end);
     return (end != v && *end == '\0' && std::isfinite(x) && x >= lo && x <= hi) ? x : def;
 }
-int mtp_adaptive_spec_cap(MtpAdaptiveSpec& st, int64_t p, int a, int max_steps) {
-    if (max_steps <= 1 || !mtp_adaptive_spec_enabled()) return max_steps;
+int mtp_adaptive_spec_cap_enabled(MtpAdaptiveSpec& st, int64_t p, int a, int max_steps) noexcept {
+    if (max_steps <= 1) return max_steps;
     const float lo = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_LO", 0.45f, 0.05f, 0.90f);
     const float hi = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_HI", 0.62f, lo + 0.05f, 0.98f);
     return st.cap(p, a, max_steps, lo, hi);

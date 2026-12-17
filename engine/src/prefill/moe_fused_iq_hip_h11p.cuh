@@ -19,6 +19,9 @@
 // The HIP host pass has no __gfx*__ target macros. Check every device pass.
 #if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
 static_assert(STRATA_NAT_W11 != 0, "RX 7800 XT (gfx1101) requires STRATA_NAT_W11=1");
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "moe_fused_iq_hip_h11p.cuh requires RDNA3 Wave32");
+#endif
 #endif
 static_assert(NW_THREADS % 32 == 0, "gfx1101 Wave32 requires NW_THREADS multiple of 32");
 
@@ -230,6 +233,8 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     constexpr int KD = GU ? GU_ROWS_K : D_ROWS_K;
     constexpr int NS = KD / 64;
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / NW_ROWS;
+    static_assert(NS > 0 && KD % 64 == 0, "native_h11p_kernel: KD must be a positive multiple of 64");
+    static_assert(NFB > 0, "native_h11p_kernel: NFB must be positive");
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT);
     constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
@@ -248,6 +253,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                   "native_h11p_kernel LDS exceeds gfx1101 64 KiB/CU budget");
     const int ne = b.e1 - b.e0;
     if (ne <= 0 || ne > kMaxBatch) return;
+    if (!act || !tb.ts || !tb.tiles || !tb.off || (GU ? (!src || !out) : !dm)) return;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
     if constexpr (grid_bytes(WT) > 0) {
@@ -302,7 +308,9 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         const int2 tl = tb.tiles[t];
         const int e = tl.x, row0 = tl.y, nrows = min(TP, tb.off[e + 1] - row0);
         if (nrows <= 0) continue;
+        if (e < b.e0 || e >= b.e1) continue;
         const uint8_t* blob = b.blob[e - b.e0];
+        if (!blob) continue;
         float t_gate = 1.0f, t_up = 1.0f, t_down = 1.0f;
         if constexpr (WT == T_NVFP4) {
             const uint8_t* tlp = blob + geo.down_off + geo.d_row * (size_t) D_ROWS_N;
@@ -313,8 +321,10 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         const uint8_t* wrow = GU ? blob + ((ur & 1) ? geo.up_off : 0) + (size_t) (fb * (NW_ROWS / 2) + (ur >> 1)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
         auto unit = [&](int s) -> const uint8_t* {
-            if (GU256) return wrow + (s >> 2) * BS;
-            return (WT == T_IQ4_NL || WT == T_Q5_0 || WT == T_Q5_1 || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
+            if (GU256) return wrow + (size_t) (s >> 2) * (size_t) BS;
+            return (WT == T_IQ4_NL || WT == T_Q5_0 || WT == T_Q5_1 || WT == T_Q8_0)
+                       ? wrow + (size_t) (2 * s + uj) * (size_t) BS
+                       : wrow + (size_t) s * (size_t) BS;
         };
         auto sub = [&](int s) { return GU256 ? 2 * (s & 3) + uj : uj; };
         auto put = [&](const uint32_t (&raw)[raw_words(WT)]) {

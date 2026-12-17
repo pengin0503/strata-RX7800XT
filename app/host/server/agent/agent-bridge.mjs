@@ -226,7 +226,16 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   async function runTurnInner(c, { chatId, message, workspacePath, choice = null, mode = null, history = [], onFrame, requestId = `req-${randomUUID()}`, signal, goal = null, thinking = null, thinkingBudget = 0, images = [], planTask = null, planRun = null, researchTopic = null, adopt = null }) {
     const subscribers = new Set();
     const subscriberCleanups = new Set();
-    if (!adopt && !signal?.aborted) subscribers.add(onFrame);
+    let singleSubscriber = null;
+    const addSubscriber = fn => {
+      subscribers.add(fn);
+      singleSubscriber = subscribers.size === 1 ? fn : null;
+    };
+    const removeSubscriber = fn => {
+      if (!subscribers.delete(fn)) return;
+      singleSubscriber = subscribers.size === 1 ? subscribers.values().next().value : null;
+    };
+    if (!adopt && !signal?.aborted) addSubscriber(onFrame);
     const isAttached = () => subscribers.size > 0;
     let hideDeltas = !!researchTopic;
     if (signal && !adopt) {
@@ -234,7 +243,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         signal.removeEventListener('abort', onInitialAbort);
         subscriberCleanups.delete(removeInitial);
       };
-      const onInitialAbort = () => { subscribers.delete(onFrame); subscriberCleanups.delete(removeInitial); };
+      const onInitialAbort = () => { removeSubscriber(onFrame); subscriberCleanups.delete(removeInitial); };
       signal.addEventListener('abort', onInitialAbort, { once: true });
       subscriberCleanups.add(removeInitial);
     }
@@ -242,6 +251,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       for (const fn of subscriberCleanups) { try { fn(); } catch { /* ignore */ } }
       subscriberCleanups.clear();
       subscribers.clear();
+      singleSubscriber = null;
     };
     const written = { all: '', step: '', reasoning: '' };
     const progress = new ProgressGuard();
@@ -250,12 +260,12 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     let recoveryPrompts = 0;
     let terminal = null;
     let guard = null;
-    const toPage = (page, frame) => { try { page(frame); } catch { subscribers.delete(page); } };
+    const toPage = (page, frame) => { try { page(frame); } catch { removeSubscriber(page); } };
     const raw = frame => {
       if (frame.type === 'done' || frame.type === 'error') terminal = frame;
       const n = subscribers.size;
       if (n === 0) return;
-      if (n === 1) { toPage(subscribers.values().next().value, frame); return; }
+      if (n === 1 && singleSubscriber !== null) { toPage(singleSubscriber, frame); return; }
       for (const page of [...subscribers]) toPage(page, frame);
     };
     const tracker = new DeliverableTracker(workspacePath, { ...trackerFolders(), claims: folderClaims, owner: chatId });
@@ -376,11 +386,15 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       research: researchTopic ? { phase: 'gather', nudged: false, waitingStart: false } : null, wake: !!adopt, fix,
     };
     c.turn = turn; c.holding = false;
-    turn.updateSnapshot = () => ({
-      sessionId, requestId, mode: appliedMode, finished: turn.finished, stopping: turn.stopping,
-      text: written.all, reasoning: written.reasoning,
-      followUps: turn.followUps, helpers: [...turn.children.values()].map(child => child.cp.agent()),
-    });
+    turn.updateSnapshot = () => {
+      const helpers = [];
+      for (const child of turn.children.values()) helpers.push(child.cp.agent());
+      return {
+        sessionId, requestId, mode: appliedMode, finished: turn.finished, stopping: turn.stopping,
+        text: written.all, reasoning: written.reasoning,
+        followUps: turn.followUps, helpers,
+      };
+    };
     function showFollowUp(entry) {
       if (entry.shown) return;
       entry.shown = true;
@@ -422,13 +436,13 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
       for (const q of questions.values()) if (q.chatId === chatId) newcomer({ type: 'agent-question', callId: q.callId, questions: q.items, agentName: q.agentName });
       if (!alive || again?.aborted) return;
-      subscribers.add(onFrame);
+      addSubscriber(onFrame);
       if (again) {
         const removeAgain = () => {
           again.removeEventListener('abort', onAgainAbort);
           subscriberCleanups.delete(removeAgain);
         };
-        const onAgainAbort = () => { subscribers.delete(onFrame); subscriberCleanups.delete(removeAgain); };
+        const onAgainAbort = () => { removeSubscriber(onFrame); subscriberCleanups.delete(removeAgain); };
         again.addEventListener('abort', onAgainAbort, { once: true });
         subscriberCleanups.add(removeAgain);
       }
@@ -457,7 +471,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       for (const x of projector.tools.values()) {
         if (x.card?.state === 'running' || x.card?.state === 'proposed') { toolRunning = true; break; }
       }
-      if (!toolRunning && pending.size > 0 && pendingFor(chatId).length > 0) toolRunning = true;
+      if (!toolRunning && pending.size > 0 && hasPendingFor(chatId)) toolRunning = true;
       const limit = toolRunning ? safeStallToolMs : safeStallMs;
       const endStalled = sinceMs => {
         turn.stalledFor = Math.max(0, Math.round(sinceMs / 1000));
@@ -492,13 +506,14 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       clearTimeout(turn.settleTimer); turn.settleTimer = null;
       clearTimeout(turn.stopDeadline); turn.stopDeadline = null;
       clearInterval(turn.watchdog); turn.watchdog = null;
-      turn.follow?.close();
+      if (turn.follow) { turn.follow.close(); turn.follow = null; }
       for (const child of turn.children.values()) {
-        child.follow?.close();
+        if (child.follow) { child.follow.close(); child.follow = null; }
         if (child.rowPending && child.done) emitRow(child, true);
         clearTimeout(child.flush);
         child.flush = null;
         clearTimeout(child.stopDeadline);
+        child.stopDeadline = null;
         if (!child.done) finishChild(child, { kind: 'interrupted' });
       }
       if (turn.stopping && !failure) projector.ended = turn.guard ? { kind: 'completed' } : { kind: 'aborted', reason: { kind: 'user' } };
@@ -551,7 +566,16 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         if (f.type === 'delta' && f.own) { const { own, ...rest } = f; closingNotes.push(rest); }
       }
       c.last = { wake: !!adopt, taken: wasAttached, replayed: false, evicted: false, requestId, sessionId, mode: appliedMode, model: route.name, contextMax: route.contextWindow, remoteModel: route.kind === 'api', content: hideDeltas ? '' : written.all.slice(0, 4_000_000), reasoning: written.reasoning, cards, agents, followUps: turn.followUps, closingNotes, terminal };
-      if (c.last.wake && !c.last.taken) c.woken = [...(c.woken ?? []).filter(w => !w.taken), c.last].slice(-WOKEN_KEPT);
+      if (c.last.wake && !c.last.taken) {
+        const nextWoken = [];
+        const prevWoken = c.woken;
+        if (Array.isArray(prevWoken)) {
+          for (let i = 0; i < prevWoken.length; i++) if (!prevWoken[i].taken) nextWoken.push(prevWoken[i]);
+        }
+        nextWoken.push(c.last);
+        if (nextWoken.length > WOKEN_KEPT) nextWoken.splice(0, nextWoken.length - WOKEN_KEPT);
+        c.woken = nextWoken;
+      }
       noteRetainedLast(chatId);
       turn.ended.resolve({ reason: projector.ended, failure: failure ?? null });
       if (!failure && !turn.stopping && !goal && !planTask && !researchTopic && getRt() === runtime) armWake(c, runtime, sessionId, turn.lastSeq);
@@ -641,7 +665,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       fix.texts.add(prompt); fix.since = Date.now();
       try {
         await Promise.race([
-          boundedRpc(runtime, 'session/prompt', { request: { requestId, sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }, ...imageParts(images)] } }),
+          boundedRpc(runtime, 'session/prompt', { request: { requestId, sessionId, mode: 'queue', content: images && images.length ? [{ type: 'text', text: prompt }, ...imageParts(images)] : [{ type: 'text', text: prompt }] } }),
           turn.ended.promise,
         ]);
       } catch (e) {
@@ -707,8 +731,12 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
             pauseTimeout.cleanup();
           }
           if (turn.finished) return;
-          await Promise.allSettled([...turn.children.values()].filter(h => !h.done).map(h => turn.stopChild?.(h)));
-          await Promise.allSettled(turn.steerAdmissions);
+          if (turn.children.size > 0) {
+            const stopTasks = [];
+            for (const h of turn.children.values()) if (!h.done) stopTasks.push(turn.stopChild?.(h));
+            if (stopTasks.length > 0) await Promise.allSettled(stopTasks);
+          }
+          if (turn.steerAdmissions.size > 0) await Promise.allSettled(turn.steerAdmissions);
           if (turn.finished) return;
           await cancel();
           if (!turn.finished && !turn.parentOpen && !turn.pendingSteers.size && turn.live && !hasActiveChild(turn)) {
@@ -758,7 +786,17 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       turn.reattach({ onFrame, signal });
       return { ended: turn.ended.promise.then(() => undefined), live: true };
     }
-    const last = requestId ? [c?.last, ...(c?.woken ?? [])].find(l => l && l.requestId === requestId && !l.evicted && !l.replayed) : null;
+    let last = null;
+    if (requestId && c) {
+      if (c.last && c.last.requestId === requestId && !c.last.evicted && !c.last.replayed) {
+        last = c.last;
+      } else if (Array.isArray(c.woken)) {
+        for (let i = 0; i < c.woken.length; i++) {
+          const w = c.woken[i];
+          if (w && w.requestId === requestId && !w.evicted && !w.replayed) { last = w; break; }
+        }
+      }
+    }
     if (!last) return null;
     last.taken = true;
     last.replayed = true;
@@ -778,10 +816,22 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     return { ended: Promise.resolve(), live: false };
   }
 
+  function hasPendingFor(chatId) {
+    if (pending.size === 0) return false;
+    const sessionId = sessionMap[chatId]?.sessionId;
+    const helpers = chats.get(chatId)?.turn?.children;
+    if (!sessionId && (!helpers || helpers.size === 0)) return false;
+    for (const p of pending.values()) {
+      if (p.sessionId === sessionId || helpers?.has(p.sessionId)) return true;
+    }
+    return false;
+  }
+
   function pendingFor(chatId) {
     if (pending.size === 0) return [];
     const sessionId = sessionMap[chatId]?.sessionId;
     const helpers = chats.get(chatId)?.turn?.children;
+    if (!sessionId && (!helpers || helpers.size === 0)) return [];
     const out = [];
     for (const p of pending.values()) {
       if (p.sessionId === sessionId) out.push({ callId: p.callId, tool: p.tool, reason: p.reason, at: p.at });
@@ -791,8 +841,42 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   }
 
   function pendingAll() {
-    if (!pending.size) return [];
-    return Object.keys(sessionMap).map(chatId => ({ chatId, folder: sessionMap[chatId]?.cwd ?? null, pending: pendingFor(chatId) })).filter(c => c.pending.length);
+    if (pending.size === 0) return [];
+    const bySession = new Map();
+    for (const p of pending.values()) {
+      let bucket = bySession.get(p.sessionId);
+      if (!bucket) { bucket = []; bySession.set(p.sessionId, bucket); }
+      bucket.push(p);
+    }
+    const out = [];
+    for (const chatId in sessionMap) {
+      if (!Object.prototype.hasOwnProperty.call(sessionMap, chatId)) continue;
+      const rec = sessionMap[chatId];
+      const sessionId = rec?.sessionId;
+      const helpers = chats.get(chatId)?.turn?.children;
+      let items = null;
+      const direct = sessionId ? bySession.get(sessionId) : null;
+      if (direct) {
+        items = new Array(direct.length);
+        for (let i = 0; i < direct.length; i++) {
+          const p = direct[i];
+          items[i] = { callId: p.callId, tool: p.tool, reason: p.reason, at: p.at };
+        }
+      }
+      if (helpers && helpers.size > 0) {
+        for (const helperId of helpers.keys()) {
+          const hBucket = bySession.get(helperId);
+          if (!hBucket) continue;
+          if (items === null) items = [];
+          for (let i = 0; i < hBucket.length; i++) {
+            const p = hBucket[i];
+            items.push({ callId: `${p.sessionId}:${p.callId}`, tool: p.tool, reason: p.reason, at: p.at });
+          }
+        }
+      }
+      if (items && items.length > 0) out.push({ chatId, folder: rec?.cwd ?? null, pending: items });
+    }
+    return out;
   }
 
   async function close() {
@@ -807,11 +891,12 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   }
 
   function forget(chatId) {
-    if (chats.get(chatId)?.turn) return;
-    chats.get(chatId)?.wake?.close();
-    if (chats.get(chatId)?.idleHelpers) {
-      for (const h of chats.get(chatId).idleHelpers.values()) h.close?.();
-      chats.get(chatId).idleHelpers.clear();
+    const c = chats.get(chatId);
+    if (c?.turn) return;
+    c?.wake?.close();
+    if (c?.idleHelpers) {
+      for (const h of c.idleHelpers.values()) h.close?.();
+      c.idleHelpers.clear();
     }
     const li = lastLru.indexOf(chatId);
     if (li >= 0) lastLru.splice(li, 1);

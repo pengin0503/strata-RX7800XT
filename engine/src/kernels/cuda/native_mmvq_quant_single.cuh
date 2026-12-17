@@ -3,6 +3,10 @@
 #pragma once
 #include <strata/core/hip_wave32_primitives.cuh>
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_mmvq_quant_single requires Wave32 on RX 7800 XT (gfx1101)");
+#endif
+
 namespace {
 
 constexpr int QK = 256;
@@ -288,18 +292,7 @@ __global__ void native_swiglu_quantize_q8_1_vec4_kernel(const float* __restrict_
     const float x1 = __fmul_rn(__fdividef(g.y, __fadd_rn(1.0f, __expf(-g.y))), u.y);
     const float x2 = __fmul_rn(__fdividef(g.z, __fadd_rn(1.0f, __expf(-g.z))), u.z);
     const float x3 = __fmul_rn(__fdividef(g.w, __fadd_rn(1.0f, __expf(-g.w))), u.w);
-    const float local_max = fmaxf(fmaxf(0.0f, fabsf(x0)), fmaxf(fabsf(x1), fmaxf(fabsf(x2), fabsf(x3))));
-    const float local_sum = (x0 + x1) + (x2 + x3);
-    const float amax = warp_max_sub8(local_max);
-    const float sum = warp_sum_sub8(local_sum);
-    if (!active) return;
-    const float d = q8_1_finite(amax / 127.0f);
-    const uint32_t q0 = static_cast<uint8_t>(q8_1_quant(x0, d, amax));
-    const uint32_t q1 = static_cast<uint8_t>(q8_1_quant(x1, d, amax));
-    const uint32_t q2 = static_cast<uint8_t>(q8_1_quant(x2, d, amax));
-    const uint32_t q3 = static_cast<uint8_t>(q8_1_quant(x3, d, amax));
-    reinterpret_cast<uint32_t*>(y[blk].qs)[sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
-    if (sub == 0) y[blk].ds = q8_1_ds(d, sum);
+    store_q81_vec4(make_float4(x0, x1, x2, x3), y, blk, sub, active);
 }
 
 // Q3_K/Q6_K/small-block align-2 and MALL-preserving cached weight loaders (gfx11/gfx12 RDNA3/4).
@@ -429,6 +422,7 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;
     const int blocks_per_row = n_in / QK;
     const int kqs = VDR * (tid % (QI / VDR));
     float tmp[ROWS] = {};
@@ -493,6 +487,7 @@ __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 2;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;
     const int blocks_per_row = n_in / 64;
     const int kqs = tid % 2;
     float tmp[ROWS] = {};
@@ -573,6 +568,7 @@ __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 16;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;
     const int blocks_per_row = n_in / 256;
     const int kqs = tid % 16;
     float tmp[ROWS] = {};
@@ -674,6 +670,7 @@ __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = 4 * WARPS * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;
     const int blocks_per_row = n_in / 256;
     const int kqs = 4 * (tid % 8);
     float tmp[ROWS] = {};
@@ -769,6 +766,7 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;
     const int blocks_per_row = n_in / QK;
     const int kqs = VDR * (tid % (QI / VDR));
     float tmp[ROWS] = {};
@@ -902,6 +900,7 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;
     const int blocks_per_row = n_in / 256;
     const int kqs = tid % 32;
     float tmp[ROWS] = {};
@@ -1026,6 +1025,7 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;
     const int blocks_per_row = n_in / 32;
     const int kqs = 2 * (tid % (Qi / 2));
     float tmp[ROWS] = {};

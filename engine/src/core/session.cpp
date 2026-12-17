@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 // The doorbell spin.  x86 pauses, aarch64 yields (include/strata/platform/cpu_relax.hpp).
@@ -36,6 +37,12 @@ constexpr uint64_t SESSION_STATE_ALIGN = 256;
 uint64_t align_up(uint64_t n, uint64_t a) {
     if (a <= 1 || n > UINT64_MAX - (a - 1)) return n;
     return (n + a - 1) / a * a;
+}
+
+inline bool checked_mul_size(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0u && b > (std::numeric_limits<size_t>::max)() / a) return false;
+    out = a * b;
+    return true;
 }
 
 inline bool session_ascii_iequals_n(const char* a, size_t n, const char* b) noexcept {
@@ -184,12 +191,16 @@ void clamp_layer_range(const ModelGeometry& g, int64_t& layer_lo, int64_t& layer
 }
 
 inline uint64_t gdn_conv_offset_floats(const ModelGeometry& g) noexcept {
-    return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    if (g.ssm_state_size <= 0 || g.ssm_v_heads <= 0) return 0;
+    return static_cast<uint64_t>(g.ssm_state_size) *
+           static_cast<uint64_t>(g.ssm_v_heads) *
+           static_cast<uint64_t>(g.ssm_state_size);
 }
 
 inline uint64_t gdn_state_floats(const ModelGeometry& g) noexcept {
-    const uint64_t conv_hist = g.ssm_d_conv > 1 ? (uint64_t) (g.ssm_d_conv - 1) : 0;
-    return gdn_conv_offset_floats(g) + (uint64_t) g.ssm_conv_channels * conv_hist;
+    const uint64_t conv_hist = g.ssm_d_conv > 1 ? static_cast<uint64_t>(g.ssm_d_conv - 1) : 0;
+    const uint64_t conv_ch = g.ssm_conv_channels > 0 ? static_cast<uint64_t>(g.ssm_conv_channels) : 0;
+    return gdn_conv_offset_floats(g) + conv_ch * conv_hist;
 }
 
 bool poll_doorbell(const Doorbell* db, cudaEvent_t probe, uint32_t want, int64_t layer,
@@ -227,10 +238,12 @@ bool finish_layer_post(SessionState& s, SessionGraphs& gr, int64_t l, int64_t k,
     const Doorbell* const db = s.db;
     if (hits != nullptr) hits(user, cs, HitPhase::Launch, db->h_ids, k);
     if (pool != nullptr) pool(user, db->h_x_f, db->h_ids, db->h_weights, n_embd, k, y_miss);
-    const cudaError_t me = cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
-    if (me != cudaSuccess) {
-        session_set_err_layer_cuda(err, tag, "copy parts[", l, "]: ", me);
-        return false;
+    if (parts_bytes > 0u) {
+        const cudaError_t me = cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
+        if (me != cudaSuccess) {
+            session_set_err_layer_cuda(err, tag, "copy parts[", l, "]: ", me);
+            return false;
+        }
     }
     if (hits != nullptr) hits(user, cs, HitPhase::Combine, nullptr, 0);
     const cudaError_t pe = cudaGraphLaunch(gr.posts[l], cs);
@@ -376,31 +389,37 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     cudaStream_t cs = (cudaStream_t) stream;
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
     // embedding broadcast to every stream, which is the reference's own initial condition.
-    const size_t embd_elems = static_cast<size_t>(g.n_embd);
+    const size_t embd_elems = g.n_embd > 0 ? static_cast<size_t>(g.n_embd) : 0u;
     const size_t embd_bytes = embd_elems * sizeof(float);
     if (R_init != nullptr) {
-        for (int64_t c = 0; c < g.hc; ++c)
-            cudaMemcpyAsync(s.block.R + static_cast<size_t>(c) * embd_elems, R_init, embd_bytes,
-                            cudaMemcpyDeviceToDevice, cs);
-    } else {
+        if (s.block.R != nullptr && embd_bytes > 0u) {
+            for (int64_t c = 0; c < g.hc; ++c)
+                cudaMemcpyAsync(s.block.R + static_cast<size_t>(c) * embd_elems, R_init, embd_bytes,
+                                cudaMemcpyDeviceToDevice, cs);
+        }
+    } else if (s.block.R != nullptr) {
         const size_t res_elems = s.dispatch.valid ? s.dispatch.residual_elems
-                                                  : static_cast<size_t>(g.hc) * embd_elems;
-        cudaMemsetAsync(s.block.R, 0, res_elems * sizeof(float), cs);
+                                                  : (g.hc > 0 ? static_cast<size_t>(g.hc) * embd_elems : 0u);
+        const size_t res_bytes = res_elems * sizeof(float);
+        if (res_bytes > 0u) cudaMemsetAsync(s.block.R, 0, res_bytes, cs);
     }
     // every owned GDN layer's recurrence and conv history
-    if (s.gdn_alloc > 0) {
+    if (s.gdn_alloc > 0 && s.gdn_state != nullptr) {
         const uint64_t stride = s.dispatch.valid ? s.dispatch.gdn_state_stride : gdn_state_floats(g);
-        cudaMemsetAsync(s.gdn_state, 0, static_cast<size_t>(s.gdn_alloc) * stride * sizeof(float), cs);
+        const size_t gdn_bytes = static_cast<size_t>(s.gdn_alloc) * static_cast<size_t>(stride) * sizeof(float);
+        if (gdn_bytes > 0u) cudaMemsetAsync(s.gdn_state, 0, gdn_bytes, cs);
     }
     // and every owned QSA layer's cache and indexer
     QsaState* const qsa_base = s.qsa_states != nullptr ? (s.qsa_states + s.qsa_ord0) : nullptr;
-    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(qsa_base[j], g, stream);
+    for (int64_t j = 0; qsa_base != nullptr && j < s.qsa_alloc; ++j) qsa_state_zero(qsa_base[j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
     // for the same reason: `ngram_rows` treats a missing predecessor as the EOS cut, which is what a sequence
     // boundary IS.
-    cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs);
+    if (s.ple_hist != nullptr && ple_hist_bytes() > 0u) {
+        cudaMemsetAsync(s.ple_hist, 0, static_cast<size_t>(ple_hist_bytes()), cs);
+    }
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
@@ -433,14 +452,22 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
     qsa_step_fill(q0.host_step, pos, sh);
     std::fill_n(q0.host_pos, n_head, p);
     const int32_t* const src = q0.host_pos;
-    for (int64_t j = 1; j < s.qsa_alloc; ++j) {
-        std::memcpy(qsa_base[j].host_pos, src, copy_bytes);
+    if (copy_bytes > 0u && src != nullptr) {
+        for (int64_t j = 1; j < s.qsa_alloc; ++j) {
+            if (qsa_base[j].host_pos != nullptr && qsa_base[j].host_pos != src) {
+                std::memcpy(qsa_base[j].host_pos, src, copy_bytes);
+            }
+        }
     }
 }
 
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split, int64_t layer_lo, int64_t layer_hi) {
     if (gr.captured) return true;
+    if (g.n_layers < 0) {
+        err.assign("session_capture: invalid n_layers");
+        return false;
+    }
     clamp_layer_range(g, layer_lo, layer_hi);
     gr.execs = new cudaGraphExec_t[(size_t) g.n_layers]();
     gr.posts = new cudaGraphExec_t[(size_t) g.n_layers]();
@@ -622,7 +649,7 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
         return false;
     }
     parts_capacity = parts_bytes;
-    std::memset(y_miss, 0, parts_bytes);
+    if (parts_bytes > 0u) std::memset(y_miss, 0, parts_bytes);
     if (cudaEventCreateWithFlags(&probe, cudaEventDisableTiming) != cudaSuccess) {
         err.assign("SessionLoopScratch: cudaEventCreateWithFlags failed");
         free();
@@ -675,6 +702,7 @@ void SessionLoopScratch::free() {
     parts_bytes = 0;
     parts_capacity = 0;
     alesha_host_r.clear();
+    alesha_host_r.shrink_to_fit();
 }
 
 bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
@@ -688,7 +716,21 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     cudaStream_t cs = (cudaStream_t) stream;
     const int64_t k = s.k;
     const int64_t n_embd = g.n_embd;
-    const size_t parts_bytes = static_cast<size_t>(k) * static_cast<size_t>(n_embd) * sizeof(float);
+    if (k < 0 || n_embd < 0) {
+        err.assign("session_loop: invalid k or n_embd");
+        return false;
+    }
+    size_t parts_bytes = 0;
+    if (s.dispatch.valid) {
+        parts_bytes = s.dispatch.parts_bytes;
+    } else {
+        size_t parts_elems = 0;
+        if (!checked_mul_size(static_cast<size_t>(k), static_cast<size_t>(n_embd), parts_elems) ||
+            !checked_mul_size(parts_elems, sizeof(float), parts_bytes)) {
+            err.assign("session_loop: parts_bytes overflow");
+            return false;
+        }
+    }
     ++gr.calls_total;
 
     // Stage per-token QSA positions into pinned host buffers read by captured H2D nodes.
@@ -712,10 +754,12 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     const Doorbell* const db = s.db;
     const cudaGraphExec_t* const execs = gr.execs;
 
-    if (const cudaError_t ze = cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
-        ze != cudaSuccess) {
-        session_set_err_cuda(err, "session_loop: initial parts copy: ", ze);
-        return false;
+    if (parts_bytes > 0u) {
+        if (const cudaError_t ze = cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
+            ze != cudaSuccess) {
+            session_set_err_cuda(err, "session_loop: initial parts copy: ", ze);
+            return false;
+        }
     }
     doorbell_reset(*db);
     uint32_t expected = 0;

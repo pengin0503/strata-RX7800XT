@@ -108,11 +108,28 @@ function validatePrefixTokens(prefixTokens) {
   }
 }
 
+const MAX_UINT32 = 0xffffffff;
+
+function snapshotPrefixTokensInternal(prefixTokens) {
+  const len = prefixTokens.length;
+  for (let i = 0; i < len; i += 1) {
+    if (prefixTokens[i] > MAX_UINT32) {
+      return prefixTokens.slice();
+    }
+  }
+  const copy = new Uint32Array(len);
+  for (let i = 0; i < len; i += 1) {
+    copy[i] = prefixTokens[i];
+  }
+  return copy;
+}
+
 function isMonotonicPrefixExtension(oldTokens, newTokens) {
-  if (newTokens.length < oldTokens.length) {
+  const oldLen = oldTokens.length;
+  if (newTokens.length < oldLen) {
     return false;
   }
-  for (let i = 0; i < oldTokens.length; i += 1) {
+  for (let i = 0; i < oldLen; i += 1) {
     if (oldTokens[i] !== newTokens[i]) {
       return false;
     }
@@ -199,6 +216,22 @@ export function estimateKvBytes(options) {
   throw new RangeError(`Unknown KV tier: ${String(tier)}`);
 }
 
+function computeTierBytesFast(baselineBytes, tier, warmCodecDef, kvzipRetentionRatio) {
+  if (tier === KV_TIERS.TIER0_HOT_K8V4) {
+    return baselineBytes;
+  }
+  const tier1Bytes = Math.max(1, Math.round(baselineBytes * warmCodecDef.compressionFactor));
+  if (tier === KV_TIERS.TIER1_WARM_BLOCK_GTQ) {
+    return tier1Bytes;
+  }
+  return Math.max(1, Math.round(tier1Bytes * kvzipRetentionRatio));
+}
+
+function isWorseKvzipCandidate(scores, idxA, idxB) {
+  const diff = scores[idxA] - scores[idxB];
+  return diff < 0 || (diff === 0 && idxA > idxB);
+}
+
 /**
  * Deterministic query-agnostic KVzip importance pruning summary.
  * Retains top `retentionRatio` entries without consulting any future query.
@@ -209,21 +242,66 @@ function computeKvzipRetention(tokenCount, retentionRatio, importanceScores) {
     if (!Array.isArray(importanceScores) || importanceScores.length === 0) {
       throw new TypeError('importanceScores must be a non-empty array of finite numbers when provided');
     }
-    for (let i = 0; i < importanceScores.length; i += 1) {
+    const n = importanceScores.length;
+    for (let i = 0; i < n; i += 1) {
       assertFiniteNumber(importanceScores[i], `importanceScores[${i}]`, { min: 0, allowZero: true });
     }
-    const n = importanceScores.length;
     const keepCount = Math.max(1, Math.ceil(n * retentionRatio));
-    const indices = new Array(n);
-    for (let i = 0; i < n; i += 1) indices[i] = i;
-    indices.sort((a, b) => (importanceScores[b] - importanceScores[a]) || (a - b));
-    const retainedIndices = indices.slice(0, keepCount);
-    retainedIndices.sort((a, b) => a - b);
+    let retainedIndices;
+    if (keepCount >= n) {
+      retainedIndices = new Array(n);
+      for (let i = 0; i < n; i += 1) retainedIndices[i] = i;
+    } else if (n > 64 && keepCount * 2 < n) {
+      // Bounded size-K min-heap selection: O(N log K) time, O(K) memory, bit-exact tie-breaking.
+      const heap = new Array(keepCount);
+      for (let i = 0; i < keepCount; i += 1) heap[i] = i;
+      const half = keepCount >> 1;
+      for (let start = half - 1; start >= 0; start -= 1) {
+        let idx = start;
+        const item = heap[idx];
+        while (idx < half) {
+          let childIdx = (idx << 1) + 1;
+          const rightIdx = childIdx + 1;
+          if (rightIdx < keepCount && isWorseKvzipCandidate(importanceScores, heap[rightIdx], heap[childIdx])) {
+            childIdx = rightIdx;
+          }
+          if (!isWorseKvzipCandidate(importanceScores, heap[childIdx], item)) break;
+          heap[idx] = heap[childIdx];
+          idx = childIdx;
+        }
+        heap[idx] = item;
+      }
+      for (let i = keepCount; i < n; i += 1) {
+        // Since i > every index in heap, i beats heap[0] iff importanceScores[i] > importanceScores[heap[0]].
+        if (importanceScores[i] > importanceScores[heap[0]]) {
+          let idx = 0;
+          while (idx < half) {
+            let childIdx = (idx << 1) + 1;
+            const rightIdx = childIdx + 1;
+            if (rightIdx < keepCount && isWorseKvzipCandidate(importanceScores, heap[rightIdx], heap[childIdx])) {
+              childIdx = rightIdx;
+            }
+            if (!isWorseKvzipCandidate(importanceScores, heap[childIdx], i)) break;
+            heap[idx] = heap[childIdx];
+            idx = childIdx;
+          }
+          heap[idx] = i;
+        }
+      }
+      heap.sort((a, b) => a - b);
+      retainedIndices = heap;
+    } else {
+      const indices = new Array(n);
+      for (let i = 0; i < n; i += 1) indices[i] = i;
+      indices.sort((a, b) => (importanceScores[b] - importanceScores[a]) || (a - b));
+      retainedIndices = indices.slice(0, keepCount);
+      retainedIndices.sort((a, b) => a - b);
+    }
     return {
       queryAgnostic: true,
       retentionRatio,
       retainedCount: retainedIndices.length,
-      prunedCount: importanceScores.length - retainedIndices.length,
+      prunedCount: n - retainedIndices.length,
       retainedIndices,
     };
   }
@@ -461,13 +539,12 @@ export function createPrefixKvCascade(options = {}) {
     }
 
     const previousBytes = entry.physicalKvBytes;
-    const newBytes = estimateKvBytes({
-      k8v4Bytes: entry.k8v4BaselineBytes,
-      tier: KV_TIERS.TIER1_WARM_BLOCK_GTQ,
-      warmCodec,
-      bytesPerTokenK8V4: config.bytesPerTokenK8V4,
-      kvzipRetentionRatio: config.kvzipRetentionRatio,
-    });
+    const newBytes = computeTierBytesFast(
+      entry.k8v4BaselineBytes,
+      KV_TIERS.TIER1_WARM_BLOCK_GTQ,
+      codecDef,
+      config.kvzipRetentionRatio,
+    );
 
     totalKvRamBytes = Math.max(0, totalKvRamBytes - previousBytes + newBytes);
     tierCounts[KV_TIERS.TIER0_HOT_K8V4] -= 1;
@@ -521,13 +598,13 @@ export function createPrefixKvCascade(options = {}) {
 
     const previousTier = entry.physicalTier;
     const previousBytes = entry.physicalKvBytes;
-    const newBytes = estimateKvBytes({
-      k8v4Bytes: entry.k8v4BaselineBytes,
-      tier: KV_TIERS.TIER2_COLD_KVZIP_SNAP,
-      warmCodec: entry.warmCodecKey || config.warmCodec,
-      bytesPerTokenK8V4: config.bytesPerTokenK8V4,
-      kvzipRetentionRatio: retentionRatio,
-    });
+    const tier2WarmCodecDef = CODECS[entry.warmCodecKey || config.warmCodec];
+    const newBytes = computeTierBytesFast(
+      entry.k8v4BaselineBytes,
+      KV_TIERS.TIER2_COLD_KVZIP_SNAP,
+      tier2WarmCodecDef,
+      retentionRatio,
+    );
 
     const kvzipSummary = computeKvzipRetention(entry.tokenCount, retentionRatio, importanceScores);
     const hitRecord = prefixHitHistory.get(entry.logicalPrefixHash);
@@ -725,13 +802,13 @@ export function createPrefixKvCascade(options = {}) {
     const effectiveTokenCount = tokenCount !== undefined ? tokenCount : prefixTokens.length;
     assertPositiveInteger(effectiveTokenCount, 'tokenCount');
 
-    const k8v4BaselineBytes = estimateKvBytes({
-      tokenCount: k8v4Bytes === undefined ? effectiveTokenCount : undefined,
-      k8v4Bytes,
-      tier: KV_TIERS.TIER0_HOT_K8V4,
-      bytesPerTokenK8V4: config.bytesPerTokenK8V4,
-      warmCodec,
-    });
+    let k8v4BaselineBytes;
+    if (k8v4Bytes !== undefined) {
+      assertFiniteNumber(k8v4Bytes, 'k8v4Bytes', { min: 0, allowZero: false });
+      k8v4BaselineBytes = Math.ceil(k8v4Bytes);
+    } else {
+      k8v4BaselineBytes = Math.ceil(effectiveTokenCount * config.bytesPerTokenK8V4);
+    }
 
     const logicalPrefixHash = computeCanonicalPrefixHashValidated(prefixTokens);
     const existing = sessions.get(sessionId);
@@ -749,13 +826,13 @@ export function createPrefixKvCascade(options = {}) {
       }
 
       const targetTier = active ? KV_TIERS.TIER0_HOT_K8V4 : existing.physicalTier;
-      const targetBytes = estimateKvBytes({
-        k8v4Bytes: k8v4BaselineBytes,
-        tier: targetTier,
-        warmCodec: existing.warmCodecKey || warmCodec,
-        bytesPerTokenK8V4: config.bytesPerTokenK8V4,
-        kvzipRetentionRatio: config.kvzipRetentionRatio,
-      });
+      const effectiveWarmCodecDef = existing.warmCodecKey ? CODECS[existing.warmCodecKey] : warmCodecDef;
+      const targetBytes = computeTierBytesFast(
+        k8v4BaselineBytes,
+        targetTier,
+        effectiveWarmCodecDef,
+        config.kvzipRetentionRatio,
+      );
 
       const deltaBytes = Math.max(0, targetBytes - existing.physicalKvBytes);
       const cascadeReport = runCascadeInternal({
@@ -763,14 +840,15 @@ export function createPrefixKvCascade(options = {}) {
         protectedSessionId: sessionId,
       });
 
-      if (currentTotalRamBytes() + deltaBytes > config.admissionCapBytes ||
-          currentTotalRamBytes() + deltaBytes > config.hardCapBytes) {
+      const projectedAfterCascade = currentTotalRamBytes() + deltaBytes;
+      if (projectedAfterCascade > config.admissionCapBytes ||
+          projectedAfterCascade > config.hardCapBytes) {
         stats.admissionRejections += 1;
         return {
           admitted: false,
           reason: 'RAM_ADMISSION_CAP_EXCEEDED',
           sessionId,
-          projectedRamGiB: (currentTotalRamBytes() + deltaBytes) / GIB,
+          projectedRamGiB: projectedAfterCascade / GIB,
           admissionCapGiB: config.admissionCapGiB,
           cascadeReport,
         };
@@ -781,7 +859,7 @@ export function createPrefixKvCascade(options = {}) {
         removePrefixIndex(existing.logicalPrefixHash, sessionId);
         existing.logicalPrefixHash = logicalPrefixHash;
         addPrefixIndex(logicalPrefixHash, sessionId);
-        existing.prefixTokens = Object.freeze(prefixTokens.slice());
+        existing.prefixTokens = snapshotPrefixTokensInternal(prefixTokens);
       }
 
       const promoted = active && existing.physicalTier !== KV_TIERS.TIER0_HOT_K8V4;
@@ -859,7 +937,7 @@ export function createPrefixKvCascade(options = {}) {
     const initialVramNosiBytes = active ? Math.min(config.vramNosiCapBytes, k8v4BaselineBytes) : 0;
     const entry = {
       sessionId,
-      prefixTokens: Object.freeze(prefixTokens.slice()),
+      prefixTokens: snapshotPrefixTokensInternal(prefixTokens),
       logicalPrefixHash,
       tokenCount: effectiveTokenCount,
       k8v4BaselineBytes,
@@ -1062,10 +1140,12 @@ export function createPrefixKvCascade(options = {}) {
       assertFiniteNumber(targetGiB, 'targetGiB', { min: 0, allowZero: false });
       forceTargetBytes = Math.round(targetGiB * GIB);
     }
-    const protectedSet =
-      Array.isArray(protectedSessionIds) || protectedSessionIds instanceof Set
-        ? new Set(protectedSessionIds)
-        : new Set();
+    let protectedSet = EMPTY_PROTECTED_SET;
+    if (protectedSessionIds instanceof Set) {
+      protectedSet = protectedSessionIds.size > 0 ? protectedSessionIds : EMPTY_PROTECTED_SET;
+    } else if (Array.isArray(protectedSessionIds) && protectedSessionIds.length > 0) {
+      protectedSet = new Set(protectedSessionIds);
+    }
     return runCascadeInternal({
       incomingBytes: 0,
       protectedSessionIds: protectedSet,
@@ -1088,9 +1168,10 @@ export function createPrefixKvCascade(options = {}) {
   }
 
   function listSessions() {
-    const result = [];
+    const result = new Array(sessions.size);
+    let idx = 0;
     for (const entry of sessions.values()) {
-      result.push(snapshotSession(entry));
+      result[idx++] = snapshotSession(entry);
     }
     return result;
   }

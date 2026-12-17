@@ -2,17 +2,19 @@
 namespace {
 inline long verify_init_parse_long(const char* s, long fallback = 0) noexcept {
     if (s == nullptr || s[0] == '\0') return fallback;
+    errno = 0;
     char* end = nullptr;
     const long v = std::strtol(s, &end, 10);
-    return (end != s) ? v : fallback;
+    return (end != s && errno != ERANGE && errno == 0) ? v : fallback;
 }
 
 inline void verify_init_parse_tap_layers(const char* tl, int max_layer_excl, std::vector<int>& dst) {
     const char* p = (tl != nullptr && tl[0] != '\0') ? tl : "5,15,25,35,45";
     while (*p != '\0') {
+        errno = 0;
         char* end = nullptr;
         const long l = std::strtol(p, &end, 10);
-        if (end != p && l >= 0 && l < max_layer_excl) dst.push_back(static_cast<int>(l));
+        if (end != p && errno != ERANGE && errno == 0 && l >= 0 && l < max_layer_excl) dst.push_back(static_cast<int>(l));
         const char* comma = std::strchr(end != p ? end : p, ',');
         if (comma == nullptr) break;
         p = comma + 1;
@@ -21,7 +23,9 @@ inline void verify_init_parse_tap_layers(const char* tl, int max_layer_excl, std
 
 inline cudaError_t verify_init_sync_stream(cudaStream_t cs) noexcept {
     const cudaError_t q = cudaStreamQuery(cs);
-    return (q == cudaErrorNotReady) ? cudaStreamSynchronize(cs) : q;
+    const cudaError_t se = (q == cudaErrorNotReady) ? cudaStreamSynchronize(cs) : q;
+    if (se != cudaSuccess) (void) cudaGetLastError();
+    return se;
 }
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -52,16 +56,20 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
     const OnDevice on_device(device_);
+    const int bound_ms = timeout_ms > 0 ? timeout_ms : 0;
     const Clock::time_point t0 = Clock::now();
     for (cudaStream_t s : {cs_, copy_}) {
         if (s == nullptr) continue;
-        while (cudaStreamQuery(s) == cudaErrorNotReady) {
-            if (ms_since(t0) > timeout_ms) {
+        cudaError_t q = cudaStreamQuery(s);
+        while (q == cudaErrorNotReady) {
+            if (ms_since(t0) > bound_ms) {
                 trace_ev("RELEASE-NOT-DRAINED", -1, -1, (int64_t) ms_since(t0));
                 return false;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            q = cudaStreamQuery(s);
         }
+        if (q != cudaSuccess) (void) cudaGetLastError();
     }
     trace_ev("RELEASE-DRAINED", -1, -1, (int64_t) ms_since(t0));   // aux: ms the GPU took to finish once released
     return true;
@@ -152,6 +160,7 @@ Verifier::~Verifier() {
         Verifier* me = this;
         slot.compare_exchange_strong(me, nullptr);
     }
+    const OnDevice on_device(device_);
     const bool main_ok = !cs_ || verify_init_sync_stream(cs_) == cudaSuccess;
     const bool side_ok = !sh_cs_ || verify_init_sync_stream(sh_cs_) == cudaSuccess;
     if (mall_stats_) {
@@ -160,66 +169,107 @@ Verifier::~Verifier() {
         if (main_ok && side_ok && cudaMemcpy(counts, mall_stats_, sizeof counts, cudaMemcpyDeviceToHost) == cudaSuccess)
             std::fprintf(stderr, "strata verify: Swift MALL 128B CTAs: touched=%llu all_hits=%llu ready=%llu invalid=%llu\n",
                          counts[mall::touched], counts[mall::resident], counts[mall::ready], counts[mall::invalid]);
-        else std::fprintf(stderr, "strata verify: Swift MALL counters unavailable\n");
+        else {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata verify: Swift MALL counters unavailable\n");
+        }
+        mall_stats_ = nullptr;
     }
     if (alesha_a_prelude_) { cudaFree(alesha_a_prelude_); alesha_a_prelude_ = nullptr; }
     if (alesha_s_prev_) { cudaFree(alesha_s_prev_); alesha_s_prev_ = nullptr; }
     for (auto& row : exec_)
         for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& row : exec_nr_)
         for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
-    if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    if (commit_exec_) { cudaGraphExecDestroy(commit_exec_); commit_exec_ = nullptr; }
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
+    exec_bm_.clear();
     for (auto& kv : commit_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
-    if (arena_b_) cudaFree(arena_b_);
-    if (h_commitb_) cudaFreeHost(h_commitb_);
-    for (auto* m : {&save_bm_, &dcommit_bm_})
+    commit_bm_.clear();
+    bm_used_.clear();
+    if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
+    if (h_commitb_) { cudaFreeHost(h_commitb_); h_commitb_ = nullptr; m_commitb_ = nullptr; }
+    for (auto* m : {&save_bm_, &dcommit_bm_}) {
         for (auto& kv : *m)
             if (kv.second) cudaGraphExecDestroy(kv.second);
-    if (dc_arena_) cudaFree(dc_arena_);
-    if (h_commitd_) cudaFreeHost(h_commitd_);
+        m->clear();
+    }
+    if (dc_arena_) { cudaFree(dc_arena_); dc_arena_ = nullptr; }
+    if (h_commitd_) { cudaFreeHost(h_commitd_); h_commitd_ = nullptr; m_commitd_ = nullptr; }
     qcnt_ = nullptr;   // carved in arena_
-    if (d_spec_) cudaFree(d_spec_);
-    if (tap_file_) std::fclose(tap_file_);
+    if (d_spec_) { cudaFree(d_spec_); d_spec_ = nullptr; }
+    if (tap_file_) { std::fclose(tap_file_); tap_file_ = nullptr; }
 #if !defined(STRATA_GPU_METAL)   // (on Metal tap_dev_ is the window's unified-memory buffer, not an allocation of this object)
-    if (tap_dev_) cudaFree(tap_dev_);
+    if (tap_dev_) { cudaFree(tap_dev_); tap_dev_ = nullptr; }
 #endif
-    if (tap_scratch_) cudaFree(tap_scratch_);
-    if (h_tap_) cudaFreeHost(h_tap_);
-    if (logit_bias_device_) cudaFree(logit_bias_device_);
-    for (float* b : slot_bias_dev_) if (b) cudaFree(b);
-    if (slot_hist_d_) cudaFree(slot_hist_d_);
+    if (tap_scratch_) { cudaFree(tap_scratch_); tap_scratch_ = nullptr; }
+    if (h_tap_) { cudaFreeHost(h_tap_); h_tap_ = nullptr; m_tap_ = nullptr; }
+    if (logit_bias_device_) { cudaFree(logit_bias_device_); logit_bias_device_ = nullptr; }
+    for (float*& b : slot_bias_dev_) { if (b) { cudaFree(b); b = nullptr; } }
+    if (slot_hist_d_) { cudaFree(slot_hist_d_); slot_hist_d_ = nullptr; slot_hist_cap_ = 0; }
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
-    if (sh_cs_) cudaStreamDestroy(sh_cs_);
-    if (copy_) { (void) verify_init_sync_stream(copy_); cudaStreamDestroy(copy_); }
+    cs_ = nullptr;
+    if (sh_cs_) { cudaStreamDestroy(sh_cs_); sh_cs_ = nullptr; }
+    if (copy_) { (void) verify_init_sync_stream(copy_); cudaStreamDestroy(copy_); copy_ = nullptr; }
     if (tap_cs_) { (void) verify_init_sync_stream(tap_cs_); cudaStreamDestroy(tap_cs_); tap_cs_ = nullptr; }
     if (tap_ev_) { cudaEventDestroy(tap_ev_); tap_ev_ = nullptr; }
-    if (side_) cudaStreamDestroy(side_);
-    if (side2_) cudaStreamDestroy(side2_);
-    for (cudaEvent_t e : {mfork_, mjoin_, pfork_, pjoin_})
-        if (e) cudaEventDestroy(e);
-    if (commit_done_) cudaEventDestroy(commit_done_);
-    if (ev_done_) cudaEventDestroy(ev_done_);
-    if (ev_commit_) cudaEventDestroy(ev_commit_);
-    if (prof_pin_) cudaFreeHost(prof_pin_);
-    if (ev_fork_) cudaEventDestroy(ev_fork_);
-    if (ev_join_) cudaEventDestroy(ev_join_);
-    for (cudaStream_t s : df_side_)
-        if (s) cudaStreamDestroy(s);
-    if (df_fork_) cudaEventDestroy(df_fork_);
-    for (cudaEvent_t e : df_join_)
-        if (e) cudaEventDestroy(e);
-    if (arena_) cudaFree(arena_);
-    if (mk_counters_) cudaFree(mk_counters_);
+    if (side_) { (void) verify_init_sync_stream(side_); cudaStreamDestroy(side_); side_ = nullptr; }
+    if (side2_) { (void) verify_init_sync_stream(side2_); cudaStreamDestroy(side2_); side2_ = nullptr; }
+    for (cudaEvent_t* ep : {&mfork_, &mjoin_, &pfork_, &pjoin_})
+        if (*ep) { cudaEventDestroy(*ep); *ep = nullptr; }
+    if (commit_done_) { cudaEventDestroy(commit_done_); commit_done_ = nullptr; }
+    if (ev_done_) { cudaEventDestroy(ev_done_); ev_done_ = nullptr; }
+    if (ev_commit_) { cudaEventDestroy(ev_commit_); ev_commit_ = nullptr; }
+    if (prof_pin_) { cudaFreeHost(prof_pin_); prof_pin_ = nullptr; }
+    if (ev_fork_) { cudaEventDestroy(ev_fork_); ev_fork_ = nullptr; }
+    if (ev_join_) { cudaEventDestroy(ev_join_); ev_join_ = nullptr; }
+    for (cudaStream_t& s : df_side_)
+        if (s) { (void) verify_init_sync_stream(s); cudaStreamDestroy(s); s = nullptr; }
+    if (df_fork_) { cudaEventDestroy(df_fork_); df_fork_ = nullptr; }
+    for (cudaEvent_t& e : df_join_)
+        if (e) { cudaEventDestroy(e); e = nullptr; }
+    if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    if (mk_counters_) { cudaFree(mk_counters_); mk_counters_ = nullptr; }
     hcount_d_ = nullptr;   // carved in arena_
+    had_sx_ = nullptr;
+    had_sh_ = nullptr;
     // h_tok_..h_ymiss_ (17 staging buffers) are coalesced into one mapped allocation rooted at h_tok_.
     void* hosts[] = {h_tok_, h_plan_, herr_h_, hdrop_h_, h_bal_, trace_h_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+    h_tok_ = nullptr; m_tok_ = nullptr;
+    h_plan_ = nullptr; m_plan_ = nullptr;
+    herr_h_ = nullptr; herr_d_ = nullptr;
+    hdrop_h_ = nullptr; hdrop_d_ = nullptr;
+    h_bal_ = nullptr; m_bal_ = nullptr;
+    trace_h_ = nullptr; trace_m_ = nullptr; trace_n_ = 0;
+    // Release host scratch vector capacities cleanly on teardown.
+    auto release_vec = [](auto& v) { v.clear(); v.shrink_to_fit(); };
+    for (auto& tail : slot_tail_) release_vec(tail);
+    release_vec(slot_tail_);
+    release_vec(slots_);
+    release_vec(slot_sp_);
+    release_vec(slot_bias_dev_);
+    release_vec(slot_hist_h_);
+    release_vec(pl_ple_rows_);
+    release_vec(logit_bias_host_);
+    release_vec(prof_h_);
+    release_vec(tap_req_);
+    release_vec(tap_layers_);
+    release_vec(tap_slot_);
+    release_vec(tap_split_host_);
+    release_vec(bal_p_);
+    release_vec(bal_nc_);
+    release_vec(bal_np_);
+    release_vec(bal_ok_);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    release_vec(prio_forks_);
+    release_vec(prio_tails_);
+#endif
 }
 
 int Verifier::tap_total() const {
@@ -242,6 +292,10 @@ bool Verifier::tapping_chain() const {
 
 bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err) {
     if (rows <= 0) return true;
+    if (dst == nullptr || g_ == nullptr || row0 < 0) {
+        err = "verify: invalid tap host gather arguments";
+        return false;
+    }
     const int64_t N = g_->n_embd;
     const int nt_all = tap_total();
     if (nt_all <= 0 || N <= 0) return true;
@@ -256,6 +310,8 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
             if (v->tap_cs_ == nullptr &&
                 (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
                  cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
+                (void) cudaGetLastError();
+                if (v->tap_cs_ != nullptr) { cudaStreamDestroy(v->tap_cs_); v->tap_cs_ = nullptr; }
                 err = "verify: the tap gather stream could not be created";
                 return false;
             }
@@ -265,14 +321,14 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
                 const size_t total_bytes = (size_t) rows * (size_t) (nv * N) * sizeof(float);
                 const cudaError_t ce = cudaMemcpyAsync(dst, v->tap_dev_ + (size_t) row0 * (size_t) (nv * N),
                                                        total_bytes, cudaMemcpyDeviceToHost, v->tap_cs_);
-                if (ce != cudaSuccess) { err = std::string("verify: the tap gather to the host: ") + cudaGetErrorString(ce); return false; }
+                if (ce != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: the tap gather to the host: ") + cudaGetErrorString(ce); return false; }
             } else {
                 const size_t row_bytes = (size_t) (nv * N) * sizeof(float);
                 for (int r = 0; r < rows; ++r) {
                     const cudaError_t ce = cudaMemcpyAsync(dst + ((size_t) r * (size_t) nt_all + (size_t) slot0) * (size_t) N,
                                                            v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N), row_bytes,
                                                            cudaMemcpyDeviceToHost, v->tap_cs_);
-                    if (ce != cudaSuccess) { err = std::string("verify: the tap gather to the host: ") + cudaGetErrorString(ce); return false; }
+                    if (ce != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: the tap gather to the host: ") + cudaGetErrorString(ce); return false; }
                 }
             }
             if (verify_init_sync_stream(v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather to the host did not finish"; return false; }
@@ -284,6 +340,10 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
 
 bool Verifier::gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err) {
     if (rows <= 0) return true;
+    if (landing == nullptr || g_ == nullptr || row0 < 0 || dst_row0 < 0) {
+        err = "verify: invalid tap gather arguments";
+        return false;
+    }
     const int64_t N = g_->n_embd;
     const int nt_all = tap_total();
     if (nt_all <= 0 || N <= 0) return true;
@@ -298,6 +358,8 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
             if (v->tap_cs_ == nullptr &&
                 (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
                  cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
+                (void) cudaGetLastError();
+                if (v->tap_cs_ != nullptr) { cudaStreamDestroy(v->tap_cs_); v->tap_cs_ = nullptr; }
                 err = "verify: the tap gather stream could not be created";
                 return false;
             }
@@ -311,7 +373,7 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
                 const cudaError_t ce = v->device_ == landing_device
                     ? cudaMemcpyAsync(dst, src, total_bytes, cudaMemcpyDeviceToDevice, v->tap_cs_)
                     : cudaMemcpyPeerAsync(dst, landing_device, src, v->device_, total_bytes, v->tap_cs_);
-                if (ce != cudaSuccess) { err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
+                if (ce != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
             } else {
                 const size_t row_bytes = (size_t) (nv * N) * sizeof(float);
                 for (int r = 0; r < rows; ++r) {
@@ -320,12 +382,12 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
                     const cudaError_t ce = v->device_ == landing_device
                         ? cudaMemcpyAsync(dst, src, row_bytes, cudaMemcpyDeviceToDevice, v->tap_cs_)
                         : cudaMemcpyPeerAsync(dst, landing_device, src, v->device_, row_bytes, v->tap_cs_);
-                    if (ce != cudaSuccess) { err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
+                    if (ce != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
                 }
             }
-            if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
+            if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { (void) cudaGetLastError(); err = "verify: the tap gather event"; return false; }
             const OnDevice on_dst(landing_device);
-            if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
+            if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { (void) cudaGetLastError(); err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
         }
         if (v->le_ >= g_->n_layers) break;
     }
@@ -361,6 +423,7 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     if (bias != logit_bias_host_ && !bias.empty()) {
         const size_t bytes = bias.size() * sizeof(float);
         if (!logit_bias_device_ && cudaMalloc((void**) &logit_bias_device_, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
             err = "cannot upload logit_bias"; return false;
         }
         logit_bias_host_ = bias;
@@ -371,11 +434,14 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
             ce = verify_init_sync_stream(cs_);
         }
         if (ce != cudaSuccess) {
+            (void) cudaGetLastError();
             logit_bias_host_.clear();
+            logit_bias_host_.shrink_to_fit();
             err = "cannot upload logit_bias"; return false;
         }
     } else if (bias.empty()) {
         logit_bias_host_.clear();
+        logit_bias_host_.shrink_to_fit();
     }
     sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
     return true;
@@ -391,7 +457,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     release_gpu_fn().store(&release_live_verifiers);
     release_gpu_within_fn().store(&release_live_verifiers_within);
-    cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
+    if (cudaGetDevice(&device_) != cudaSuccess) {   // a layer split's stage on another GPU: its streams, graphs and buffers live there
+        (void) cudaGetLastError();
+        err = "verify: no active GPU device";
+        return false;
+    }
     rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
     strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     strata::kernels::fused_gr_persist_init();   // opt-in STRATA_HC_PERSIST=1 (HIP)
@@ -556,6 +626,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         };
         MappedBump mc;
         carve_mapped(mc);
+        if (mc.overflow || mc.used == 0) {
+            err = "verify: mapped staging size overflow";
+            return false;
+        }
         void* h_base = nullptr;
         void* m_base = nullptr;
         if (!mapped(mc.used, &h_base, &m_base)) {
@@ -610,6 +684,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (nt == 0 || cudaMalloc((void**) &tap_dev_, (size_t) T * nt * N * 4) != cudaSuccess ||
             (tap_path != nullptr && (cudaMalloc((void**) &tap_scratch_, (size_t) HC * N * 4) != cudaSuccess ||
                                      !mapped((size_t) T * nt * N * 4, (void**) &h_tap_, (void**) &m_tap_)))) {
+            (void) cudaGetLastError();
             err = "verify: the DFlash2 tap buffers could not be allocated";
             return false;
         }
@@ -739,18 +814,21 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
 #endif
     if (!copy_made && make_stream(&copy_) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "verify: copy stream create failed";
         return false;
     }
     if (ext_stream_ != nullptr) cs_ = ext_stream_;   // set_stream (pipelined windows): the stage's shared stream
-    else if (make_stream(&cs_, gp_mid) != cudaSuccess) cs_ = nullptr;
+    else if (make_stream(&cs_, gp_mid) != cudaSuccess) { (void) cudaGetLastError(); cs_ = nullptr; }
     if (cs_ == nullptr || make_stream(&sh_cs_, gp_lo) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "verify: stream create failed";
         return false;
     }
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "verify: event create failed";
         return false;
     }
@@ -772,6 +850,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         (gprio ? make_stream(&side2_, gp_mid) : cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking)) != cudaSuccess ||
         cudaEventCreateWithFlags(&pfork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pjoin_, cudaEventDisableTiming) != cudaSuccess)) {
+        (void) cudaGetLastError();
         err = "verify: the mixer branch's stream / events could not be created";
         return false;
     }
@@ -937,11 +1016,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     };
     Bump count;
     carve(count);
+    if (count.overflow || count.used == 0) {
+        err = "verify: the device arena size overflowed";
+        return false;
+    }
     if (cudaMalloc(&arena_, count.used) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
         return false;
     }
     if (cudaMemsetAsync(arena_, 0, count.used, cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "verify: the device arena memset failed";
         return false;
     }
@@ -977,6 +1062,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     {
         static constexpr int32_t kOne = 1;
         if (cudaMemcpyAsync(one_, &kOne, sizeof kOne, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            (void) cudaGetLastError();
             err = "verify: the arena could not be set";
             return false;
         }

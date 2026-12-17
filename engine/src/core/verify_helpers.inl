@@ -7,28 +7,43 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
 inline int verify_helper_parse_int(const char* raw, int default_val) noexcept {
     if (raw == nullptr || raw[0] == '\0') return default_val;
+    errno = 0;
     char* end = nullptr;
     const long v = std::strtol(raw, &end, 10);
-    if (end == raw) return default_val;
+    if (end == raw || errno == ERANGE) return default_val;
     if (v < -2147483647L - 1L) return -2147483647 - 1;
     if (v > 2147483647L) return 2147483647;
     return static_cast<int>(v);
 }
 inline int64_t verify_helper_parse_i64(const char* raw, int64_t default_val) noexcept {
     if (raw == nullptr || raw[0] == '\0') return default_val;
+    errno = 0;
     char* end = nullptr;
     const long long v = std::strtoll(raw, &end, 10);
-    return (end != raw) ? static_cast<int64_t>(v) : default_val;
+    if (end == raw || errno == ERANGE) return default_val;
+    return static_cast<int64_t>(v);
 }
 inline float verify_helper_parse_float(const char* raw, float default_val) noexcept {
     if (raw == nullptr || raw[0] == '\0') return default_val;
+    errno = 0;
     char* end = nullptr;
     const float v = std::strtof(raw, &end);
-    return (end != raw) ? v : default_val;
+    if (end == raw || errno == ERANGE || !std::isfinite(v)) return default_val;
+    return v;
+}
+inline double verify_helper_parse_double(const char* raw, double default_val) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return default_val;
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(raw, &end);
+    if (end == raw || errno == ERANGE || !std::isfinite(v)) return default_val;
+    return v;
 }
 inline cudaError_t verify_helper_sync_stream(cudaStream_t cs) noexcept {
     const cudaError_t q = cudaStreamQuery(cs);
-    return (q == cudaErrorNotReady) ? cudaStreamSynchronize(cs) : q;
+    const cudaError_t se = (q == cudaErrorNotReady) ? cudaStreamSynchronize(cs) : q;
+    if (se != cudaSuccess) (void) cudaGetLastError();
+    return se;
 }
 inline bool env_is_one(const char* name) { const char* v = std::getenv(name); return v != nullptr && v[0] == '1'; }
 inline bool env_default_on(const char* name) { const char* v = std::getenv(name); return v == nullptr || v[0] != '0'; }
@@ -82,7 +97,13 @@ struct RouteResidentCfg {
     int lo = 6, hi = 9;
     RouteResidentCfg() {
         if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT")) margin = verify_helper_parse_float(v, 0.0f);
-        if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(v, "%d-%d", &lo, &hi);
+        if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) {
+            int parsed_lo = lo, parsed_hi = hi;
+            if (std::sscanf(v, "%d-%d", &parsed_lo, &parsed_hi) == 2 && parsed_lo <= parsed_hi) {
+                lo = parsed_lo;
+                hi = parsed_hi;
+            }
+        }
 #if defined(STRATA_USE_HIP)
         // Share the existing per-device telemetry storage only, not the
         // Flash-Next policy. The Swift rank labels are one-based.
@@ -108,7 +129,7 @@ struct RouteResidentCfg {
             const OnDevice on(dev);
             if (cudaMalloc((void**) &p, 8 * sizeof(unsigned long long)) != cudaSuccess ||
                 cudaMemsetAsync(p, 0, 8 * sizeof(unsigned long long), nullptr) != cudaSuccess ||
-                cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                verify_helper_sync_stream(nullptr) != cudaSuccess) {
                 (void) cudaGetLastError();
                 if (p != nullptr) cudaFree(p);
                 p = nullptr;
@@ -123,7 +144,7 @@ struct RouteResidentCfg {
                     unsigned long long h[8] = {};   // (the counter block allocated above: 8 words)
                     if (cudaSetDevice(kv.first) != cudaSuccess ||
                         cudaMemcpyAsync(h, kv.second, sizeof(h), cudaMemcpyDeviceToHost, nullptr) != cudaSuccess ||
-                        cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                        verify_helper_sync_stream(nullptr) != cudaSuccess) {
                         (void) cudaGetLastError();
                         continue;
                     }
@@ -151,12 +172,26 @@ struct MappedBump {
     uint8_t* h = nullptr;
     uint8_t* m = nullptr;
     size_t used = 0;
+    bool overflow = false;
     template <typename U> void take(size_t bytes, U*& hp, U*& mp) {
+        if (overflow || bytes > (std::numeric_limits<size_t>::max)() - 63u) {
+            overflow = true;
+            hp = nullptr;
+            mp = nullptr;
+            return;
+        }
+        const size_t aligned = (bytes + 63u) & ~size_t(63u);
+        if (aligned > (std::numeric_limits<size_t>::max)() - used) {
+            overflow = true;
+            hp = nullptr;
+            mp = nullptr;
+            return;
+        }
         if (h != nullptr) {
             hp = reinterpret_cast<U*>(h + used);
             mp = reinterpret_cast<U*>(m + used);
         }
-        used += (bytes + 63u) & ~size_t(63u);
+        used += aligned;
     }
 };
 
@@ -377,11 +412,12 @@ inline LmHeadLoraRuntime& lm_head_lora_runtime() {
                                                   : r.lora.b_f32.size() * sizeof(float);
                     const void* h_a = is_f16 ? (const void*) r.lora.a_f16.data() : (const void*) r.lora.a_f32.data();
                     const void* h_b = is_f16 ? (const void*) r.lora.b_f16.data() : (const void*) r.lora.b_f32.data();
-                    if (cudaMalloc(&r.d_a, a_bytes) == cudaSuccess &&
+                    if (a_bytes > 0 && b_bytes > 0 &&
+                        cudaMalloc(&r.d_a, a_bytes) == cudaSuccess &&
                         cudaMalloc(&r.d_b, b_bytes) == cudaSuccess &&
                         cudaMemcpyAsync(r.d_a, h_a, a_bytes, cudaMemcpyHostToDevice, nullptr) == cudaSuccess &&
                         cudaMemcpyAsync(r.d_b, h_b, b_bytes, cudaMemcpyHostToDevice, nullptr) == cudaSuccess &&
-                        cudaStreamSynchronize(nullptr) == cudaSuccess) {
+                        verify_helper_sync_stream(nullptr) == cudaSuccess) {
                         r.gpu_ready = true;
                     } else {
                         if (r.d_a) { cudaFree(r.d_a); r.d_a = nullptr; }
@@ -405,7 +441,8 @@ inline bool lm_head_lora_apply_device(LmHeadLoraRuntime& rt, const float* d_mixe
                                       int T, int64_t n_embd, int64_t n_vocab, cudaStream_t cs,
                                       bool& applied, std::string& err) {
     applied = false;
-    if (!rt.ready || T <= 0 || d_mixed == nullptr || d_logits == nullptr) return true;
+    if (!rt.ready || T <= 0 || n_embd <= 0 || n_vocab <= 0 || rt.lora.rank == 0 ||
+        d_mixed == nullptr || d_logits == nullptr) return true;
     if ((int64_t) rt.lora.n_embd != n_embd || (int64_t) rt.lora.n_vocab != n_vocab) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true, std::memory_order_relaxed)) {
@@ -425,7 +462,12 @@ inline bool lm_head_lora_apply_device(LmHeadLoraRuntime& rt, const float* d_mixe
                 rt.d_z_cap_t = 0;
             }
             const int cap = std::max(T, 16);
-            if (cudaMalloc(&rt.d_z, (size_t) cap * (size_t) rt.lora.rank * sizeof(float)) != cudaSuccess) {
+            const size_t rank = (size_t) rt.lora.rank;
+            if ((size_t) cap > (std::numeric_limits<size_t>::max)() / (rank * sizeof(float))) {
+                err = "verify: lm_head_lora GPU scratch size overflow";
+                return false;
+            }
+            if (cudaMalloc(&rt.d_z, (size_t) cap * rank * sizeof(float)) != cudaSuccess) {
                 (void) cudaGetLastError();
                 err = "verify: lm_head_lora GPU scratch alloc failed";
                 return false;
@@ -439,6 +481,11 @@ inline bool lm_head_lora_apply_device(LmHeadLoraRuntime& rt, const float* d_mixe
         applied = true;
         return true;
     }
+    if ((size_t) T > (std::numeric_limits<size_t>::max)() / ((size_t) n_embd * sizeof(float)) ||
+        (size_t) T > (std::numeric_limits<size_t>::max)() / ((size_t) n_vocab * sizeof(float))) {
+        err = "verify: lm_head_lora host buffer size overflow";
+        return false;
+    }
     const size_t mixed_elems = (size_t) T * (size_t) n_embd;
     const size_t logits_elems = (size_t) T * (size_t) n_vocab;
     if (mixed_elems == 0 || logits_elems == 0) return true;
@@ -449,6 +496,7 @@ inline bool lm_head_lora_apply_device(LmHeadLoraRuntime& rt, const float* d_mixe
     if (cudaMemcpyAsync(h_mixed.data(), d_mixed, mixed_elems * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
         cudaMemcpyAsync(h_logits.data(), d_logits, logits_elems * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
         verify_helper_sync_stream(cs) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "verify: lm_head_lora D2H copy failed";
         return false;
     }
@@ -456,6 +504,7 @@ inline bool lm_head_lora_apply_device(LmHeadLoraRuntime& rt, const float* d_mixe
         rt.lora, h_mixed.data(), h_logits.data(), (uint32_t) T, rt.cfg.scale);
     if (cudaMemcpyAsync(d_logits, h_logits.data(), logits_elems * sizeof(float), cudaMemcpyHostToDevice, cs) != cudaSuccess ||
         verify_helper_sync_stream(cs) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "verify: lm_head_lora H2D copy failed";
         return false;
     }
@@ -467,9 +516,19 @@ inline bool lm_head_lora_apply_device(LmHeadLoraRuntime& rt, const float* d_mixe
 struct Bump {
     uint8_t* base = nullptr;
     uint64_t used = 0;
+    bool overflow = false;
     template <typename T> T* take(uint64_t n) {
+        if (overflow || n > ((std::numeric_limits<uint64_t>::max)() - 255ull) / sizeof(T)) {
+            overflow = true;
+            return nullptr;
+        }
+        const uint64_t bytes = (n * sizeof(T) + 255ull) & ~255ull;
+        if (bytes > (std::numeric_limits<uint64_t>::max)() - used) {
+            overflow = true;
+            return nullptr;
+        }
         T* p = base ? (T*) (base + used) : nullptr;
-        used += (n * sizeof(T) + 255) & ~255ull;
+        used += bytes;
         return p;
     }
 };
@@ -592,7 +651,7 @@ bool device_is_sm75() {
 #else
     static std::atomic<int> per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     int v = per_dev[dev].load(std::memory_order_relaxed);
     if (!v) {
         int maj = 0, mnr = 0;
@@ -660,12 +719,15 @@ bool one_token_self_commit() {
 }
 
 bool mapped(size_t bytes, void** h, void** d) {
+    if (h == nullptr || d == nullptr) return false;
     if (bytes == 0) { *h = nullptr; *d = nullptr; return true; }
 #if defined(STRATA_USE_HIP)
     if (g_coherent || strata::core::is_zero_copy_moe_mailbox_enabled()) {
         if (hipHostMalloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent |
-                                        (peer_portable() ? hipHostMallocPortable : 0)) != hipSuccess)
+                                        (peer_portable() ? hipHostMallocPortable : 0)) != hipSuccess) {
+            (void) cudaGetLastError();
             return false;
+        }
         std::memset(*h, 0, bytes);
         if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -677,7 +739,10 @@ bool mapped(size_t bytes, void** h, void** d) {
         return true;
     }
 #endif
-    if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
+    if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
     std::memset(*h, 0, bytes);
     if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {
         (void) cudaGetLastError();

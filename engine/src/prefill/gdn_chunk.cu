@@ -17,6 +17,8 @@
 #endif
 
 #include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -44,6 +46,7 @@ constexpr int SEG = 32;                              // chunks per pipeline segm
 constexpr uint32_t kWarpFullMask = 0xFFFFFFFFu;
 constexpr int kWarpSize = 32;
 constexpr int kGfx1101LdsMaxBytes = 65536;
+static_assert(CH % kWarpSize == 0 && NS % kWarpSize == 0, "gdn_chunk Wave32 geometry multiple");
 // Numerical guard thresholds for WY chunk recurrence (bit-exact ΔKLD=0 for all normal finite inputs).
 constexpr float kSubnormalFlushThresh = 1.17549435e-38f;  // FLT_MIN
 constexpr float kSafeExpMin = -80.0f;
@@ -231,6 +234,7 @@ constexpr int kKktMinBlocks = 1;
 constexpr int kKktThreads = 128;
 constexpr int kKktMinBlocks = 2;
 #endif
+static_assert(kKktThreads % kWarpSize == 0, "gdn_chunk_kkt_kernel Wave32 threadblock multiple");
 
 template <bool NT_STREAM = false>
 __global__ void __launch_bounds__(kKktThreads, kKktMinBlocks) gdn_chunk_kkt_kernel(
@@ -270,6 +274,8 @@ __global__ void __launch_bounds__(kKktThreads, kKktMinBlocks) gdn_chunk_kkt_kern
     STRATA_HIP_LDS_BARRIER();
     float* Ap = A + ((size_t) ch * HV + hh) * CH * CH;
     float* Pp = P + ((size_t) ch * HV + hh) * CH * CH;
+    const float* gcum_ch = gcum + base * HV + hh;
+    const float* beta_ch = beta + base * HV + hh;
     // Folded-rectangle bijection over CH*(CH/2)=2048 lower-triangular pairs + 32 diagonal entries:
     // eliminates 50% idle masked-off lanes while preserving bit-exact dot-product FMA order.
     static_assert((CH & 1) == 0, "gdn_chunk_kkt_kernel folded triangular mapping requires even CH");
@@ -277,19 +283,19 @@ __global__ void __launch_bounds__(kKktThreads, kKktMinBlocks) gdn_chunk_kkt_kern
         const int r = p / CH, c = p % CH;
         const int t = (c <= r) ? r : (CH - 1 - r);
         const int s = (c <= r) ? c : (CH - 1 - c);
-        const float dec = gdn_safe_exp(__ldg(gcum + (base + t) * HV + hh) - __ldg(gcum + (base + s) * HV + hh));
+        const float dec = gdn_safe_exp(__ldg(gcum_ch + (size_t) t * HV) - __ldg(gcum_ch + (size_t) s * HV));
         if (s < t) {
             float qk_dot = 0.0f, kk_dot = 0.0f;
             kkt_dot_qk_kk_swizzled(qs, ks, t, s, qk_dot, kk_dot);
             Pp[t * CH + s] = gdn_sanitize_finite(qk_dot * dec);
-            Ap[t * CH + s] = gdn_sanitize_finite(kk_dot * dec * __ldg(beta + (base + t) * HV + hh));
+            Ap[t * CH + s] = gdn_sanitize_finite(kk_dot * dec * __ldg(beta_ch + (size_t) t * HV));
         } else {
             Pp[t * CH + s] = gdn_sanitize_finite(kkt_dot_swizzled(qs, t, ks, s) * dec);
         }
     }
     if (threadIdx.x < (CH / 2)) {
         const int t = (CH / 2) + threadIdx.x;
-        const float g = __ldg(gcum + (base + t) * HV + hh);
+        const float g = __ldg(gcum_ch + (size_t) t * HV);
         const float dec = isfinite(g) ? 1.0f : 0.0f;
         Pp[t * CH + t] = gdn_sanitize_finite(kkt_dot_swizzled(qs, t, ks, t) * dec);
     }
@@ -346,9 +352,18 @@ __global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(
     for (int r = 0; r < NS; ++r)
         W[r] = __ldg(state + ((size_t) (w * NS + r) * HV + hh) * S + col);
     const float rsqrt_S = rsqrtf((float) S);
+    const float* h_q_base = h + (size_t) qh * S + (size_t) w * NS;
+    const float* h_k_base = h_q_base + (size_t) HK * S;
+    const float* h_v_base = h + (size_t) 2 * HK * S + (size_t) hh * S + col;
     for (int ch = 0; ch < nchunks; ++ch) {
         const int64_t base = (size_t) ch * CH;
-        const float sg = __ldg(gcum + (base + CH - 1) * HV + hh);  // sigma: the chunk's total log-decay
+        const float* gcum_ch = gcum + base * HV + hh;
+        const float* beta_ch = beta + base * HV + hh;
+        const float* h_q_ch = h_q_base + base * C;
+        const float* h_k_ch = h_k_base + base * C;
+        const float* h_v_ch = h_v_base + base * C;
+        float* oc_ch = oc + (base * HV + hh) * S + col;
+        const float sg = __ldg(gcum_ch + (size_t) (CH - 1) * HV);  // sigma: the chunk's total log-decay
         const float4* Ap4 = reinterpret_cast<const float4*>(A + ((size_t) ch * HV + hh) * CH * CH);
         const float4* Pp4 = reinterpret_cast<const float4*>(P + ((size_t) ch * HV + hh) * CH * CH);
         float4* As4 = reinterpret_cast<float4*>(&As[0][0]);
@@ -358,15 +373,15 @@ __global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(
             Ps4[i4] = __ldg(Pp4 + i4);
         }
         if (threadIdx.x < CH) {
-            const float gc = __ldg(gcum + (base + threadIdx.x) * HV + hh);
+            const float gc = __ldg(gcum_ch + (size_t) threadIdx.x * HV);
             ex[threadIdx.x][0] = gdn_safe_exp(gc);
             ex[threadIdx.x][1] = gdn_safe_exp(sg - gc);
         }
         STRATA_HIP_LDS_BARRIER();
         const float sg_exp = ex[CH - 1][0];  // exp(sigma)
         for (int t = 0; t < CH; ++t) {
-            const float4* kt4 = reinterpret_cast<const float4*>(h + (base + t) * C + (size_t) HK * S + (size_t) qh * S + w * NS);
-            const float4* qt4 = reinterpret_cast<const float4*>(h + (base + t) * C + (size_t) qh * S + w * NS);
+            const float4* kt4 = reinterpret_cast<const float4*>(h_k_ch + (size_t) t * C);
+            const float4* qt4 = reinterpret_cast<const float4*>(h_q_ch + (size_t) t * C);
             float up = 0.0f, up1 = 0.0f, qp = 0.0f, qp1 = 0.0f;
 #pragma unroll
             for (int r4 = 0; r4 < NS / 4; ++r4) {
@@ -389,8 +404,8 @@ __global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(
             if (w == 0) {
                 const float u_t = sum4_partials(red, par, 0, c);
                 const float qW_t = sum4_partials(red, par, 1, c);
-                const float b = __ldg(beta + (base + t) * HV + hh);
-                const float v_t = __ldg(h + (base + t) * C + (size_t) 2 * HK * S + (size_t) hh * S + col);
+                const float b = __ldg(beta_ch + (size_t) t * HV);
+                const float v_t = __ldg(h_v_ch + (size_t) t * C);
                 // delta_t = beta_t (v_t - exp(c_t) u_t) - sum_{s<t} A[t][s] delta_s
                 const float d = gdn_sanitize_finite(
                     wy_tri_fma(As, dlt, t, c, b * (v_t - ex[t][0] * u_t), -1.0f));
@@ -407,13 +422,13 @@ __global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(
         STRATA_HIP_LDS_BARRIER();  // all dlt rows and stashed qW_t values are visible
         for (int t = w; t < CH; t += 4) {
             const float o = wy_tri_fma(Ps, dlt, t, c, ex[t][0] * As[t][c] + Ps[t][t] * dlt[t][c], 1.0f);
-            oc[((base + t) * HV + hh) * S + col] = gdn_sanitize_finite(o * rsqrt_S);
+            oc_ch[(size_t) t * HV * S] = gdn_sanitize_finite(o * rsqrt_S);
         }
         // W_out = exp(sigma) W_in + sum_s k_s exp(sigma - c_s) delta_s^T
 #pragma unroll
         for (int r = 0; r < NS; ++r) W[r] *= sg_exp;
         for (int s = 0; s < CH; ++s) {
-            const float4* kt4 = reinterpret_cast<const float4*>(h + (base + s) * C + (size_t) HK * S + (size_t) qh * S + w * NS);
+            const float4* kt4 = reinterpret_cast<const float4*>(h_k_ch + (size_t) s * C);
             const float ds = dlt[s][c] * ex[s][1];
 #pragma unroll
             for (int r4 = 0; r4 < NS / 4; ++r4) {
@@ -642,13 +657,20 @@ struct Ws {
     size_t cap = 0;          // in chunks
     void ensure(size_t chunks, cudaStream_t cs) {
         if (chunks <= cap) return;
-        if (A || P || gcum) (void) cudaStreamSynchronize(cs);
+        constexpr size_t kChunkMatElems = (size_t) HV * CH * CH;
+        if (chunks > (SIZE_MAX / sizeof(float)) / kChunkMatElems) {
+            std::fprintf(stderr, "gdn_chunk: workspace size overflow (%zu chunks)\n", chunks);
+            std::exit(1);
+        }
+        if (A || P || gcum) {
+            if (cudaStreamQuery(cs) == cudaErrorNotReady) (void) cudaStreamSynchronize(cs);
+        }
         if (A) { cudaFree(A); A = nullptr; }
         if (P) { cudaFree(P); P = nullptr; }
         if (gcum) { cudaFree(gcum); gcum = nullptr; }
         cap = 0;
         cudaGetLastError();
-        const size_t mat = chunks * HV * CH * CH;
+        const size_t mat = chunks * kChunkMatElems;
         if (cudaMalloc((void**) &A, mat * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &P, mat * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &gcum, (size_t) chunks * CH * HV * sizeof(float)) != cudaSuccess) {
@@ -706,9 +728,12 @@ int gdn_chunk_cc() {
 int parse_env_int(const char* name, int fallback) {
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return fallback;
+    errno = 0;
     char* end = nullptr;
     const long parsed = std::strtol(v, &end, 10);
-    if (end == v) return fallback;
+    if (errno == ERANGE || end == v) return fallback;
+    if (parsed < INT_MIN) return INT_MIN;
+    if (parsed > INT_MAX) return INT_MAX;
     return (int) parsed;
 }
 
@@ -727,7 +752,7 @@ bool gdn_chunk_available() {
 
 void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
                           int64_t T, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !state || !h || !gate || !beta || !oc) return;
     const int64_t T64 = T - T % CH;
     if (T64 <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;
@@ -787,7 +812,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     auto prof_end = [&](int idx, bool restart) {
         if (!prof) return;
         cudaEventRecord(pe1, cs);
-        cudaEventSynchronize(pe1);
+        if (cudaEventQuery(pe1) == cudaErrorNotReady) cudaEventSynchronize(pe1);
         float dt = 0.0f;
         cudaEventElapsedTime(&dt, pe0, pe1);
         ms[idx] += dt;

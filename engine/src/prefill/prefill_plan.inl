@@ -56,6 +56,11 @@ inline hipError_t pf_sync_event_fast(hipEvent_t e) {
     if (q != hipErrorNotReady) return q;
     return hipEventSynchronize(e);
 }
+inline bool pf_mul_overflow(size_t a, size_t b, size_t& out) {
+    if (a != 0 && b > std::numeric_limits<size_t>::max() / a) return true;
+    out = a * b;
+    return false;
+}
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
 // STRATA_KV_STAGE_OWN (A/B only): the staging pool gets its own allocation instead of borrowed expert slots
 bool stage_own() {
@@ -114,30 +119,47 @@ bool paged_kv_on(const core::ModelGeometry& g, const core::SessionState& ss, con
 }
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 strata::kernels::KvHostPools& st, bool paged, size_t chunk, bool& ok) {
+    if (s.page_size <= 0 || s.n_head_kv <= 0 || s.head_dim <= 0) { ok = false; return; }
     if (paged && (!env_cfg::kv_host_dma() || chunk < (size_t) s.page_size)) return;
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
-    if (stage_own() && o_borrowed.count_only) return;
+    const bool own_stage = stage_own();
+    if (own_stage && o_borrowed.count_only) return;
+    if (!paged && q0.n_pages <= 0) return;
+    const size_t pages = paged ? chunk / (size_t) s.page_size : (size_t) q0.n_pages;
+    if (pages == 0) return;
+    size_t rows = 0, elems_hd = 0;
+    if (pf_mul_overflow(pages, (size_t) s.n_head_kv, rows) ||
+        pf_mul_overflow(rows, (size_t) s.page_size, rows) ||
+        pf_mul_overflow(rows, (size_t) s.head_dim, elems_hd)) {
+        ok = false;
+        return;
+    }
     Alloc own;
     own.owned = o_borrowed.owned;
-    Alloc& o = stage_own() ? own : o_borrowed;
-    const size_t pages = paged ? chunk / (size_t) s.page_size : (size_t) q0.n_pages;
-    const size_t rows = pages * s.n_head_kv * s.page_size;
+    Alloc& o = own_stage ? own : o_borrowed;
+    const size_t scale_elems = rows * (size_t) (s.head_dim / 64);
+    const size_t q4_bph = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    size_t q4_elems = 0;
+    if ((q0.kv_hybrid || q0.kv_q4) && pf_mul_overflow(rows, q4_bph, q4_elems)) {
+        ok = false;
+        return;
+    }
     if (q0.kv_hybrid) {   // K8V4: the three runs of kKvHybrid; pools_of() then reads as the hybrid pools (mode 3)
-        st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
-        st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
-        st.v_q4 = o.take<uint8_t>(rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
+        st.k_q = o.take<int8_t>(elems_hd, ok);
+        st.k_scale = o.take<uint16_t>(scale_elems, ok);
+        st.v_q4 = o.take<uint8_t>(q4_elems, ok);
     } else if (q0.kv_q4) {
-        st.k_q4 = o.take<uint8_t>(rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
-        st.v_q4 = o.take<uint8_t>(rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
+        st.k_q4 = o.take<uint8_t>(q4_elems, ok);
+        st.v_q4 = o.take<uint8_t>(q4_elems, ok);
     } else if (q0.kv_int8) {
-        st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
-        st.v_q = o.take<int8_t>(rows * s.head_dim, ok);
-        st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
-        st.v_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
+        st.k_q = o.take<int8_t>(elems_hd, ok);
+        st.v_q = o.take<int8_t>(elems_hd, ok);
+        st.k_scale = o.take<uint16_t>(scale_elems, ok);
+        st.v_scale = o.take<uint16_t>(scale_elems, ok);
     } else {
-        st.k_pool = o.take<uint16_t>(rows * s.head_dim, ok);
-        st.v_pool = o.take<uint16_t>(rows * s.head_dim, ok);
+        st.k_pool = o.take<uint16_t>(elems_hd, ok);
+        st.v_pool = o.take<uint16_t>(elems_hd, ok);
     }
 }
 strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, const int32_t* table) {
@@ -162,10 +184,23 @@ bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int
     if (tap_dev_ != nullptr) return true;
     size_t mine = 0;   // a layer split's stage keeps the taps of the layers it runs
     for (int l : layers) if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_)) ++mine;
-    if (mine == 0) return true;
-    if (hipMalloc((void**) &tap_dev_, (size_t) cap_rows * mine * (size_t) n_embd * 4) != hipSuccess) {
+    if (mine == 0 || cap_rows <= 0 || n_embd <= 0) return true;
+    size_t tap_bytes = 0;
+    if (pf_mul_overflow((size_t) cap_rows, mine, tap_bytes) ||
+        pf_mul_overflow(tap_bytes, (size_t) n_embd, tap_bytes) ||
+        pf_mul_overflow(tap_bytes, (size_t) 4, tap_bytes)) {
+        tap_cap_ = 0;
+        tap_layers_.clear();
+        tap_layers_.shrink_to_fit();
+        err = "the prompt staging of the DFlash2 taps overflows buffer size";
+        return false;
+    }
+    if (hipMalloc((void**) &tap_dev_, tap_bytes) != hipSuccess) {
         (void) hipGetLastError();
         tap_dev_ = nullptr;
+        tap_cap_ = 0;
+        tap_layers_.clear();
+        tap_layers_.shrink_to_fit();
         err = "the prompt staging of the DFlash2 taps does not fit in VRAM";
         return false;
     }
@@ -183,6 +218,8 @@ void Prefill::clear_taps() {
         tap_dev_ = nullptr;
     }
     tap_layers_.clear();
+    tap_layers_.shrink_to_fit();
+    tap_cap_ = 0;
     on_taps = nullptr;
 }
 
@@ -195,55 +232,92 @@ void Prefill::reset() {
 void Prefill::release() {
     if (!impl_) return;
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
+    impl_->warmer.reset();
+    impl_->stager.reset();
+    impl_->mmq_ctx.reset();
     if (impl_->cs) (void) pf_sync_stream_fast(impl_->cs);
     if (impl_->copy) (void) pf_sync_stream_fast(impl_->copy);
     if (impl_->kv_copy) (void) pf_sync_stream_fast(impl_->kv_copy);
     if (impl_->ple_copy) (void) pf_sync_stream_fast(impl_->ple_copy);
     for (int i = 0; i < RING_MAX; ++i) {
-        if (impl_->copied[i]) (void) hipEventDestroy(impl_->copied[i]);
-        if (impl_->used[i]) (void) hipEventDestroy(impl_->used[i]);
+        if (impl_->copied[i]) { (void) hipEventDestroy(impl_->copied[i]); impl_->copied[i] = nullptr; }
+        if (impl_->used[i]) { (void) hipEventDestroy(impl_->used[i]); impl_->used[i] = nullptr; }
+        impl_->stage_dev[i] = nullptr;
+        impl_->stage_live[i] = false;
     }
     for (int b = 0; b < 2; ++b) {
-        if (impl_->hand[b]) cudaFreeHost(impl_->hand[b]);
-        if (impl_->hand_done[b]) (void) hipEventDestroy(impl_->hand_done[b]);
+        if (impl_->hand[b]) { (void) hipHostFree(impl_->hand[b]); impl_->hand[b] = nullptr; }
+        if (impl_->hand_done[b]) { (void) hipEventDestroy(impl_->hand_done[b]); impl_->hand_done[b] = nullptr; }
         for (hipEvent_t& e : impl_->hand_ev[b])
-            if (e) (void) hipEventDestroy(e);
-        if (impl_->ple_copied[b]) (void) hipEventDestroy(impl_->ple_copied[b]);
-        if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
+            if (e) { (void) hipEventDestroy(e); e = nullptr; }
+        if (impl_->ple_copied[b]) { (void) hipEventDestroy(impl_->ple_copied[b]); impl_->ple_copied[b] = nullptr; }
+        if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) (void) hipHostFree(impl_->ple_emb_host[b]);
+        impl_->ple_emb_host[b] = nullptr;
+        impl_->ple_pageable[b].clear(); impl_->ple_pageable[b].shrink_to_fit();
+        impl_->ple_rows[b].clear(); impl_->ple_rows[b].shrink_to_fit();
         if (b == 0 && impl_->ple_raw_dev) { (void) hipFree(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; }
     }
-    if (impl_->p2p_ev) (void) hipEventDestroy(impl_->p2p_ev);
-    if (impl_->copy) (void) hipStreamDestroy(impl_->copy);
-    if (impl_->fr_xq) (void) hipFree(impl_->fr_xq);
-    if (impl_->fr_rec) (void) hipFree(impl_->fr_rec);
-    if (impl_->fr_scr) (void) hipFree(impl_->fr_scr);
-    if (impl_->i8_rec) (void) hipFree(impl_->i8_rec);
-    if (impl_->kv_copy) (void) hipStreamDestroy(impl_->kv_copy);
-    if (impl_->ple_copy) (void) hipStreamDestroy(impl_->ple_copy);
-    if (impl_->ple_raw_free) (void) hipEventDestroy(impl_->ple_raw_free);
-    if (impl_->kv_released) (void) hipEventDestroy(impl_->kv_released);
-    if (impl_->kv_ready) (void) hipEventDestroy(impl_->kv_ready);
-    if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
-    if (impl_->lm.dev) (void) hipFree(impl_->lm.dev);
-    if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
-    if (impl_->lm.tab_host) cudaFreeHost(impl_->lm.tab_host);
-    if (impl_->lm.idsw_host) cudaFreeHost(impl_->lm.idsw_host);
-    for (int b = 0; b < 2; ++b)
-        for (hipEvent_t e : {impl_->lm.ev_in[b], impl_->lm.ev_done[b], impl_->lm.ev_out[b]})
-            if (e) (void) hipEventDestroy(e);
+    impl_->hand_pieces = 0;
+    if (impl_->p2p_ev) { (void) hipEventDestroy(impl_->p2p_ev); impl_->p2p_ev = nullptr; }
+    if (impl_->copy) { (void) hipStreamDestroy(impl_->copy); impl_->copy = nullptr; }
+    if (impl_->fr_xq) { (void) hipFree(impl_->fr_xq); impl_->fr_xq = nullptr; }
+    impl_->fr_xq_rows = 0;
+    if (impl_->fr_rec) { (void) hipFree(impl_->fr_rec); impl_->fr_rec = nullptr; }
+    if (impl_->fr_scr) { (void) hipFree(impl_->fr_scr); impl_->fr_scr = nullptr; }
+    if (impl_->i8_rec) { (void) hipFree(impl_->i8_rec); impl_->i8_rec = nullptr; }
+    if (impl_->kv_copy) { (void) hipStreamDestroy(impl_->kv_copy); impl_->kv_copy = nullptr; }
+    if (impl_->ple_copy) { (void) hipStreamDestroy(impl_->ple_copy); impl_->ple_copy = nullptr; }
+    if (impl_->ple_raw_free) { (void) hipEventDestroy(impl_->ple_raw_free); impl_->ple_raw_free = nullptr; }
+    if (impl_->kv_released) { (void) hipEventDestroy(impl_->kv_released); impl_->kv_released = nullptr; }
+    if (impl_->kv_ready) { (void) hipEventDestroy(impl_->kv_ready); impl_->kv_ready = nullptr; }
+    if (impl_->grp_host) { (void) hipHostFree(impl_->grp_host); impl_->grp_host = nullptr; }
+    impl_->grp_dev = nullptr;
+    impl_->grp_n = impl_->grp_tk = 0;
+    if (impl_->lm.dev) { (void) hipFree(impl_->lm.dev); impl_->lm.dev = nullptr; }
+    if (impl_->lm.R_host) { (void) hipHostFree(impl_->lm.R_host); impl_->lm.R_host = nullptr; }
+    if (impl_->lm.tab_host) { (void) hipHostFree(impl_->lm.tab_host); impl_->lm.tab_host = nullptr; }
+    if (impl_->lm.idsw_host) { (void) hipHostFree(impl_->lm.idsw_host); impl_->lm.idsw_host = nullptr; }
+    impl_->lm.S = 0;
+    impl_->lm.tab_n = impl_->lm.R_host_n = impl_->lm.tab_host_n = impl_->lm.idsw_host_n = 0;
+    for (int b = 0; b < 2; ++b) {
+        for (hipEvent_t* ep : {&impl_->lm.ev_in[b], &impl_->lm.ev_done[b], &impl_->lm.ev_out[b]})
+            if (*ep) { (void) hipEventDestroy(*ep); *ep = nullptr; }
+    }
     impl_->steps_up.release();
     impl_->tok_up.release();
     impl_->up_ring.release();
-    if (impl_->cpu_x_stream) { (void) pf_sync_stream_fast(impl_->cpu_x_stream); (void) hipStreamDestroy(impl_->cpu_x_stream); }
-    if (impl_->cpu_x_ready) (void) hipEventDestroy(impl_->cpu_x_ready);
-    if (impl_->cpu_x_done) (void) hipEventDestroy(impl_->cpu_x_done);
-    for (float* p : {impl_->cpu_x, impl_->cpu_rows, impl_->cpu_ones})
-        if (p) cudaFreeHost(p);
-    for (hipEvent_t e : impl_->cpu_ev)
-        if (e) (void) hipEventDestroy(e);
-    for (hipEvent_t e : impl_->cpu_wall)
-        if (e) (void) hipEventDestroy(e);
+    if (impl_->cpu_x_stream) { (void) pf_sync_stream_fast(impl_->cpu_x_stream); (void) hipStreamDestroy(impl_->cpu_x_stream); impl_->cpu_x_stream = nullptr; }
+    if (impl_->cpu_x_ready) { (void) hipEventDestroy(impl_->cpu_x_ready); impl_->cpu_x_ready = nullptr; }
+    if (impl_->cpu_x_done) { (void) hipEventDestroy(impl_->cpu_x_done); impl_->cpu_x_done = nullptr; }
+    for (float** pp : {&impl_->cpu_x, &impl_->cpu_rows, &impl_->cpu_ones})
+        if (*pp) { (void) hipHostFree(*pp); *pp = nullptr; }
+    impl_->cpu_x_n = impl_->cpu_rows_n = impl_->cpu_ones_n = 0;
+    for (hipEvent_t& e : impl_->cpu_ev)
+        if (e) { (void) hipEventDestroy(e); e = nullptr; }
+    for (hipEvent_t& e : impl_->cpu_wall)
+        if (e) { (void) hipEventDestroy(e); e = nullptr; }
     for (void* p : impl_->owned) (void) hipFree(p);
+    impl_->owned.clear(); impl_->owned.shrink_to_fit();
+    impl_->tok_dev = nullptr;
+    impl_->ident_table = nullptr;
+    impl_->ident_pages = 0;
+    impl_->region = nullptr;
+    impl_->region_bytes = 0;
+    impl_->T = 0;
+    impl_->T_max = 0;
+    auto drop = [](auto& v) { v.clear(); v.shrink_to_fit(); };
+    drop(impl_->tok_host); drop(impl_->steps_host);
+    drop(impl_->ids_host); drop(impl_->slot_host); drop(impl_->src_host);
+    drop(impl_->cnt); drop(impl_->off);
+    drop(impl_->bounds_host); drop(impl_->xoff_host); drop(impl_->ws_chunks_host);
+    drop(impl_->sub_first); drop(impl_->sub);
+    drop(impl_->warm_prev);
+    drop(impl_->cpu_nact); drop(impl_->cpu_actq); drop(impl_->cpu_jobs);
+    drop(impl_->had_sx); drop(impl_->had_sh);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    drop(impl_->swift_embed_hash);
+#endif
+    impl_->run_scratch.release_memory();
 }
 
 namespace {
@@ -258,7 +332,7 @@ uint64_t gdn_set_bytes(size_t T) {
     a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<float>(T * C, ok); a.take<float>(T * ZV, ok);
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
-    return a.used;
+    return ok ? a.used : ~uint64_t(0);
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t score_cells, int64_t attn_batch,
                        const strata::kernels::QsaShapes& s) {
@@ -269,7 +343,7 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t score_cells, int64_t attn_
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) score_cells, ok);
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
-    return a.used;
+    return ok ? a.used : ~uint64_t(0);
 }
 
 constexpr int MMQ_GROUP = 16;                  // experts per MMQ launch (the gather is per expert, as blobs arrive)
@@ -550,8 +624,14 @@ struct MoeRange { int32_t a, b, rel; };
 int64_t group_cap_rows(size_t T, int64_t n_expert) {
     const int64_t forced = pf_env::parse_i64(std::getenv("STRATA_PF_GROUP_CAP"), 0);
     if (forced > 0) return std::max<int64_t>(forced, (int64_t) T);
-    const int64_t avg = (int64_t) T * K * MMQ_GROUP / std::max<int64_t>(n_expert, 1);
-    return ((int64_t) T + 3 * avg + 63) / 64 * 64;
+    const uint64_t ne = (uint64_t) std::max<int64_t>(n_expert, 1);
+    const uint64_t k_grp = (uint64_t) K * (uint64_t) MMQ_GROUP;
+    const uint64_t t_u = (uint64_t) T;
+    const uint64_t avg = (t_u > ~uint64_t(0) / k_grp) ? (t_u / ne) * k_grp : (t_u * k_grp) / ne;
+    const uint64_t cap_u = (avg > (~uint64_t(0) - 63ull - t_u) / 3ull)
+                               ? (uint64_t) std::numeric_limits<int64_t>::max()
+                               : ((t_u + 3ull * avg + 63ull) / 64ull) * 64ull;
+    return (int64_t) std::min<uint64_t>(cap_u, (uint64_t) std::numeric_limits<int64_t>::max());
 }
 
 size_t bounds_ints(int64_t n_expert) {
@@ -567,7 +647,7 @@ uint64_t hc_set_bytes(size_t T, bool f16_io) {
     a.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); a.take<float>(T * LR, ok); a.take<uint16_t>(T * LR, ok);
     a.take<float>(T * D, ok);
     if (bf16x2_hc(f16_io)) { a.take<uint16_t>(T * D, ok); a.take<uint16_t>(T * LR, ok); }
-    return a.used;
+    return ok ? a.used : ~uint64_t(0);
 }
 
 bool fused_layout(size_t T, bool src) {
@@ -635,7 +715,8 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
         return {gc * kFF2, gc * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) gc, kFF)};
     }
     if (!fused) return {T * K * kFF2, T * K * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) (T * K), kFF)};
-    const int64_t tail_tokens = tail >= 0 ? std::min<int64_t>(tail, std::max<int64_t>(stream_all_min() - 1, 0)) : stream_all_min() - 1;
+    const int64_t max_tail = std::max<int64_t>(stream_all_min() - 1, 0);
+    const int64_t tail_tokens = tail >= 0 ? std::min<int64_t>(tail, max_tail) : max_tail;
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, tail_tokens);
     const size_t h_p1a = p1a_pack() ? (T * K * kFF * 2 + 3) / 4 : 0;
     return {std::max<size_t>(ts * K * kFF2, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
@@ -651,9 +732,10 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
     const size_t Tf = (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fused, stream_all_min());
-    if (fp16_bufs(mp)) a.take<uint16_t>(Tf * K * N, ok);
+    const bool use_fp16 = fp16_bufs(mp);
+    if (use_fp16) a.take<uint16_t>(Tf * K * N, ok);
     a.take<float>(mb.gu, ok);
-    if (fp16_bufs(mp)) a.take<uint16_t>(Tf * K * kFF, ok);
+    if (use_fp16) a.take<uint16_t>(Tf * K * kFF, ok);
     a.take<float>(T * K * N, ok); a.take<float>(T * kFF, ok);
     a.take<float>(T * kFF, ok); a.take<uint16_t>(T * kFF, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
     if (mp.any) {
@@ -664,7 +746,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
         a.take<float>(T * K, ok);
         if (strata::kernels::cpu::hadamard_spec().any()) a.take<float>(T * N, ok);
     }
-    return a.used;
+    return ok ? a.used : ~uint64_t(0);
 }
 }  // namespace
 
@@ -689,6 +771,8 @@ template <typename T>
 inline bool grow_host_pinned_cap(T*& p, size_t& have, size_t need_n, size_t alloc_n, bool clear_last_err = true,
                                  unsigned flags = cudaHostAllocDefault) {
     if (need_n == 0 || have >= need_n) return true;
+    if (alloc_n < need_n) alloc_n = need_n;
+    if (alloc_n > std::numeric_limits<size_t>::max() / sizeof(T)) return false;
     if (p) cudaFreeHost(p);
     p = nullptr;
     have = 0;

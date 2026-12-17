@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -71,11 +72,12 @@ static_assert(kGfx1101WaveSize == 32, "RX 7800 XT (gfx1101) Wave32 exclusive");
 
 inline int pf_parse_env_int(const char* v, int def) {
     if (v == nullptr || v[0] == '\0') return def;
+    errno = 0;
     char* end = nullptr;
     const long parsed = std::strtol(v, &end, 10);
     if (end == v) return def;
-    if (parsed > (long) INT_MAX) return INT_MAX;
-    if (parsed < (long) INT_MIN) return INT_MIN;
+    if ((errno == ERANGE && parsed == LONG_MAX) || parsed > (long) INT_MAX) return INT_MAX;
+    if ((errno == ERANGE && parsed == LONG_MIN) || parsed < (long) INT_MIN) return INT_MIN;
     return (int) parsed;
 }
 inline bool pf_env_present_cached(std::atomic<int>& slot, const char* name) {
@@ -124,6 +126,7 @@ inline int pf_env_gdn_rec_warp() { static std::atomic<int> c{INT_MIN}; return pf
 #endif
 #endif
 inline unsigned blocks_capped(int64_t n, int64_t cap) {
+    if (n <= 0 || cap <= 0) return 0u;
     const int64_t b = (n + 255) >> 8;
     return (unsigned) (b < cap ? b : cap);
 }
@@ -132,7 +135,7 @@ inline unsigned blocks_capped(int64_t n, int64_t cap) {
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage, int64_t stage_page0) {
-    if (T <= 0) return;
+    if (T <= 0 || page_size <= 0 || !K || !V || !page_table) return;
     const dim3 grid((unsigned) T, 2, 8);
     const auto h = host ? *host : strata::kernels::KvHostPools{};
     const auto s = stage ? *stage : strata::kernels::KvHostPools{};
@@ -290,33 +293,33 @@ bool enqueue_ple_q8_group_image(const uint8_t* slab, size_t tokens, size_t disti
 #endif
 
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !x || !y) return;
     to_f16_kernel<<<blocks_capped(n, 4096), 256, 0, (GpuStream) stream>>>(x, y, n);
     check("to_f16");
 }
 
 void round_f16(const float* x, float* y, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !x || !y) return;
     round_f16_kernel<<<blocks_capped(n, 4096), 256, 0, (GpuStream) stream>>>(x, y, n);
     check("round_f16");
 }
 
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo) {
-    if (n <= 0) return;
+    if (n <= 0 || !x || !y) return;
     to_bf16_kernel<<<blocks_capped(n, 4096), 256, 0, (GpuStream) stream>>>(x, y, ylo, n);
     check("to_bf16");
 }
 
 void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream,
              uint16_t* xn16_lo, bool f16img) {
-    if (T <= 0) return;
+    if (T <= 0 || !R || !w_norm) return;
     gr_norm_kernel<<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(R, w_norm, eps, xn, xn16, xn16_lo, f16img ? 1 : 0);
     check("gr_norm");
 }
 
 void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                 uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-    if (T <= 0) return;
+    if (T <= 0 || !R || !w_norm || !rs) return;
     gr_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(R, w_norm, eps, rs, xn16, xn16_lo,
                                                                              ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_norm_rs");
@@ -324,7 +327,7 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
-    if (T <= 0) return;
+    if (T <= 0 || !R || !rs || !w_norm || !gated) return;
     gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
                                                                          mixed_h, mixed16_lo);
     check("gr_mix_r");
@@ -333,14 +336,14 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 void draft_hc_norm(const float* h, const float* e, const float* w, float eps,
                    float* rs, uint16_t* xn16, int64_t T, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !h || !e || !w || !rs || !xn16) return;
     draft_hc_norm_kernel<<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(h, e, w, eps, rs, xn16);
     check("draft_hc_norm");
 }
 
 void draft_hc_mix(const float* h, const float* e, const float* rs, const float* w,
                   const float* gated, uint16_t* mixed_h, int64_t T, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !h || !e || !rs || !w || !gated || !mixed_h) return;
     draft_hc_mix_kernel<<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(h, e, rs, w, gated, mixed_h, T);
     check("draft_hc_mix");
 }
@@ -348,6 +351,7 @@ void draft_hc_mix(const float* h, const float* e, const float* rs, const float* 
 
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+    if (T <= 0 || !lo16 || !w_up || !R || !rs || !w_norm || (!mixed && !mixed16 && !mixed_h)) return false;
 #if defined(__HIPCC__)
     static strata::core::PerDeviceFlag<> gfx11_dev;
     int dev = 0;
@@ -356,7 +360,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         hipDeviceProp_t p{};
         return hipGetDeviceProperties(&p, d) == hipSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
     });
-    if (!gfx11 || T <= 0) return false;
+    if (!gfx11) return false;
     if (rdna3_wmma_swizzle_enabled()) {
         gr_upmix_kernel<true><<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 512, 0, (GpuStream) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
@@ -423,7 +427,7 @@ bool gr_upmix_exact_q8(const uint16_t* lo16, const uint8_t* planar, const float*
 
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-    if (T <= 0) return;
+    if (T <= 0 || !R || !bo || !w_norm_next || !rs) return;
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
                                                                                     rs, xn16, xn16_lo,
                                                                                     ldx > 0 ? ldx : D, f16img ? 1 : 0);
@@ -433,39 +437,39 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
                            uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-    if (T <= 0) return;
+    if (T <= 0 || !R || !bo || !w_norm_next || !rs) return;
     gr_write_cvec_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(
         R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_write_cvec_norm_rs");
 }
 
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
-    if (T <= 0) return;
+    if (T <= 0 || !lo || !lo16) return;
     gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (GpuStream) stream>>>(lo, lo16, lo16_lo, T * LR);
     check("gr_silu");
 }
 
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h, uint16_t* mixed16_lo) {
-    if (T <= 0) return;
+    if (T <= 0 || !xn || !gated) return;
     gr_mix_kernel<<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(xn, gated, mixed, mixed16, T, mixed_h, mixed16_lo);
     check("gr_mix");
 }
 
 void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !R || !bo) return;
     gr_write_kernel<<<blocks_for(T * D), 256, 0, (GpuStream) stream>>>(R, bo, inj, inj_ld, T);
     check("gr_write");
 }
 
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !e || !R) return;
     gr_broadcast_kernel<<<blocks_for(T * D), 256, 0, (GpuStream) stream>>>(e, R, T);
     check("gr_broadcast");
 }
 
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !ab || !dt || !ssm_a || !gate || !beta) return;
     gdn_gates_kernel<<<blocks_for(T * HV), 256, 0, (GpuStream) stream>>>(ab, dt, ssm_a, gate, beta, T);
     check("gdn_gates");
 }
@@ -500,7 +504,7 @@ static bool gdn_reg_eligible(int64_t T) {
     });
 }
 bool gdn_conv_reg_l2(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
-    if (!gdn_reg_eligible(T)) return false;
+    if (!history || !qkv || !conv_w || !h || !gdn_reg_eligible(T)) return false;
     const GpuStream hs = (GpuStream) stream;
     gdn_conv_reg_l2_kernel<<<dim3(C / S, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), S, 0, hs>>>(
         history, qkv, conv_w, h, T, eps);
@@ -511,7 +515,7 @@ bool gdn_conv_reg_l2(float* history, const float* qkv, const float* conv_w, floa
 #endif
 
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !history || !qkv || !conv_w || !h) return;
     const bool serial = pf_env_gdn_conv_serial();   // the old walk (A/B)
     const GpuStream hs = (GpuStream) stream;
     if (serial || T <= CONV_TILE) {
@@ -560,7 +564,7 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 static void gdn_recurrence_impl(int variant, float* state, const float* h, const float* gate, const float* beta,
                                 const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
                                 void* stream, int64_t ld16, bool with_out) {
-    if (T <= 0) return;
+    if (T <= 0 || !state || !h || !gate || !beta) return;
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     const GpuStream hs = (GpuStream) stream;
     const bool serial = pf_env_gdn_rec_heads();   // the one-block-per-head kernel (A/B)
@@ -777,7 +781,7 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
 
 #if defined(__HIPCC__) && defined(__linux__)
 void moe_route_swift_bytes(const float* logits, uint8_t* ids, float* weights, int64_t T, bool wave8, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !logits || !ids || !weights) return;
     if (wave8)
         route_kernel<8, true, uint8_t><<<(unsigned) ((T + 7) >> 3), 256, 0, (GpuStream) stream>>>(logits, ids, weights, T);
     else
@@ -786,7 +790,7 @@ void moe_route_swift_bytes(const float* logits, uint8_t* ids, float* weights, in
 }
 
 void moe_swift_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !shared || !sg || !acc) return;
     moe_swift_shared_init_kernel<<<(unsigned) T, 256, 0, (GpuStream) stream>>>(
         reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(acc));
     check("moe_swift_shared_init");
@@ -805,15 +809,17 @@ int moe_route_wave8(const char* flag, const float* logits, int32_t* ids, float* 
 #endif
 
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || n_expert <= 0 || !logits || !ids || !weights) return;
 #if defined(__HIPCC__) && defined(__linux__)
     if (const char* mode = std::getenv("STRATA_PF_MOE_ROUTE_WAVE8")) {
         const int picked = moe_route_wave8(mode, logits, ids, weights, T, n_expert, stream);
-        const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-        if (picked >= 0 && probe && std::strcmp(probe, "1") == 0)
-            std::fprintf(stderr, "strata prefill: gfx1101 MoE route wave8 mode=%d rows=%lld experts=256 topk=8\n",
-                         picked, (long long) T);
-        if (picked == 1) return;
+        if (picked >= 0) {
+            const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+            if (probe && std::strcmp(probe, "1") == 0)
+                std::fprintf(stderr, "strata prefill: gfx1101 MoE route wave8 mode=%d rows=%lld experts=256 topk=8\n",
+                             picked, (long long) T);
+            if (picked == 1) return;
+        }
     }
 #endif
     if (n_expert == 512)
@@ -826,11 +832,13 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
 }
 
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
+    if (!blob || !gu16 || !down16) return;
     blob_dequant_kernel<false><<<blocks_for((int64_t) BLOB_GU_ROWS * BLOB_ROW_GU + (int64_t) N * BLOB_ROW_D), 256, 0, (GpuStream) stream>>>(blob, gu16, down16);
     check("blob_dequant");
 }
 
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
+    if (!blob || !gu16 || !down16) return;
     blob_dequant_kernel<true><<<blocks_for((int64_t) BLOB_GU_ROWS * BLOB_ROW_GU + (int64_t) N * BLOB_ROW_D), 256, 0, (GpuStream) stream>>>(blob, gu16, down16);
     check("blob_dequant_f16");
 }
@@ -849,24 +857,25 @@ __global__ void __launch_bounds__(32, 8) fewrows_record_kernel(uint8_t* rec, uns
 }
 
 void fewrows_record(void* rec, const void* blob, int ne, int o0, void* stream) {
+    if (!rec || ne < 0) return;
     fewrows_record_kernel<<<1, 32, 0, (GpuStream) stream>>>((uint8_t*) rec, (unsigned long long) (uintptr_t) blob, ne, o0);
     check("fewrows_record");
 }
 
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !gu || !h16) return;
     swiglu_il_kernel<<<blocks_for(n * FFC), 256, 0, (GpuStream) stream>>>(gu, h16, n);
     check("swiglu_interleaved");
 }
 
 void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bool interleaved, void* stream) {
-    if (rows <= 0) return;
-    swiglu_split_f16_kernel<<<blocks_for(rows * n_ff), 256, 0, (GpuStream) stream>>>(gu, h16, rows, n_ff, interleaved);
+    if (rows <= 0 || n_ff <= 0 || !gu || !h16) return;
+    swiglu_split_f16_kernel<<<blocks_for(rows * (int64_t) n_ff), 256, 0, (GpuStream) stream>>>(gu, h16, rows, n_ff, interleaved);
     check("swiglu_split_f16");
 }
 
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !g || !u || !h16) return;
     swiglu_pair_kernel<<<blocks_for(n * FFC), 256, 0, (GpuStream) stream>>>(g, u, h16, n);
     check("swiglu_pair");
 }
@@ -899,7 +908,11 @@ __global__ void __launch_bounds__(256, 4) copy_f4_kernel(float4* __restrict__ ds
 }  // namespace
 
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !dst || !src) return;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) != 0) {
+        copy_i32(reinterpret_cast<int32_t*>(dst), reinterpret_cast<const int32_t*>(src), n, stream);
+        return;
+    }
     const int64_t n4 = n >> 2;
     if (n4 > 0) copy_f4_kernel<<<blocks_capped(n4, 4096), 256, 0, (GpuStream) stream>>>((float4*) dst, (const float4*) src, n4);
     if (n & 3) copy_i32((int32_t*) dst + (n4 << 2), (const int32_t*) src + (n4 << 2), n & 3, stream);
@@ -907,14 +920,14 @@ void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {
 }
 
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !dst || !src) return;
     copy_i32_kernel<<<blocks_capped(n, 256), 256, 0, (GpuStream) stream>>>(dst, src, n);
     check("copy_i32");
 }
 
 #if defined(__HIPCC__) && defined(__linux__)
 void expand_moe_slots(int32_t* slot, int32_t* src, const int32_t* packed, int32_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !slot || !src || !packed) return;
     if (moe_slot16(n))
         expand_moe_slots_kernel<true><<<blocks_capped(n/2, 256), 256, 0, (GpuStream) stream>>>(slot, src, packed, n/2);
     else
@@ -943,7 +956,7 @@ int copy_i32_pair(const char* flag, int32_t* dst_a, const int32_t* src_a,
 #endif
 
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream) {
-    if (n <= 0 || width < 8) return;
+    if (n <= 0 || width < 8 || !x16 || !src || !dst16) return;
     gather_rows16_kernel<<<blocks_for(n * (width >> 3)), 256, 0, (GpuStream) stream>>>(x16, src, dst16, n, width);
     check("gather_rows16");
 }
@@ -986,7 +999,8 @@ __global__ void __launch_bounds__(256, 4) peer_gather_add_kernel(float* __restri
     const int b = blockIdx.y;
     float* o = sum + (int64_t) tok[b] * N + d;
     float s = *o;
-    for (int i = start[b]; i < start[b + 1]; ++i) {
+    const int i0 = start[b], i1 = start[b + 1];
+    for (int i = i0; i < i1; ++i) {
         const int r = list[i];
         s = fmaf(wk[pair[r]], rows[(r - r0) * N + d], s);
     }
@@ -1096,7 +1110,7 @@ __global__ void __launch_bounds__(256, 4) f16_to_f32_wide_kernel(float4* __restr
 
 void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
                         const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !Dm || !slot || !w || !shared || !sg || !peer16 || !bo) return;
     if constexpr (N % 4 == 0) {
         if ((((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) &&
             ((reinterpret_cast<uintptr_t>(peer16) & 7) == 0)) {
@@ -1114,7 +1128,7 @@ void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, co
 
 void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk, const int32_t* pair, const int32_t* tok,
                      const int32_t* start, const int32_t* list, int64_t n_tok, void* stream) {
-    if (n_tok <= 0) return;
+    if (n_tok <= 0 || !sum || !rows || !wk || !pair || !tok || !start || !list) return;
     if constexpr (N % 4 == 0) {
         if (((reinterpret_cast<uintptr_t>(sum) | reinterpret_cast<uintptr_t>(rows)) & 15) == 0) {
             peer_gather_add4_kernel<<<dim3((unsigned) (((N / 4) + 255) / 256), (unsigned) n_tok), 256, 0, (GpuStream) stream>>>(
@@ -1129,7 +1143,7 @@ void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk,
 }
 
 void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !x || !y) return;
     const int64_t n4 = n >> 2;
     if (n4 > 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0 && (reinterpret_cast<uintptr_t>(y) & 7) == 0) {
         sums_to_f16_f4_kernel<<<blocks_capped(n4, 4096), 256, 0, (GpuStream) stream>>>(
@@ -1144,7 +1158,7 @@ void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
 
 void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream) {
     const int64_t n8 = n >> 3;
-    if (n8 <= 0) return;
+    if (n8 <= 0 || !dst || !src) return;
     f16_to_f32_wide_kernel<<<blocks_for(n8), 256, 0, (GpuStream) stream>>>(reinterpret_cast<float4*>(dst),
                                                                            reinterpret_cast<const uint4*>(src), n8);
     check("f16_to_f32_wide");
@@ -1152,7 +1166,7 @@ void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream) {
 
 void moe_combine_peer(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
                       const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !Dm || !slot || !w || !shared || !sg || !peer || !bo) return;
     if constexpr (N % 4 == 0) {
         if (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) |
               reinterpret_cast<uintptr_t>(peer) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) {
@@ -1169,7 +1183,7 @@ void moe_combine_peer(const float* Dm, const int32_t* slot, const float* w, cons
 }
 
 void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !sum || !rows || !wk || !pair) return;
     if constexpr (N % 4 == 0) {
         if (((reinterpret_cast<uintptr_t>(sum) | reinterpret_cast<uintptr_t>(rows)) & 15) == 0) {
             peer_scatter_add4_kernel<<<blocks_for(n * (N / 4)), 256, 0, (GpuStream) stream>>>(
@@ -1184,7 +1198,7 @@ void peer_scatter_add(float* sum, const float* rows, const float* wk, const int3
 
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd) {
-    if (T <= 0) return;
+    if (T <= 0 || !Dm || !slot || !w || !shared || !sg || !bo) return;
 #ifndef STRATA_W_NO_COMB
     if (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) {
         moe_combine4_kernel<<<blocks_for(T * (N / 4)), 256, 0, (GpuStream) stream>>>(
@@ -1201,7 +1215,7 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
 void moe_scatter_device_weights(const float* Dm, const int32_t* tok, const int32_t* off,
                                 const int32_t* ordered, const float* weights, int64_t n_u,
                                 float* acc, void* stream) {
-    if (n_u <= 0) return;
+    if (n_u <= 0 || !Dm || !tok || !off || !ordered || !weights || !acc) return;
     moe_scatter_device_weights_kernel<<<(unsigned) n_u, 256, 0, (GpuStream) stream>>>(
         reinterpret_cast<const float4*>(Dm), tok, off, ordered, weights, reinterpret_cast<float4*>(acc));
     check("moe_scatter_device_weights");
@@ -1243,28 +1257,28 @@ int moe_combine_reuse(const char* flag, const void* Dm, const int32_t* slot, con
 
 void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
                    void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !Dm16 || !slot || !w || !shared || !sg || !bo) return;
     moe_combine16_kernel<<<blocks_for(T * (N / 4)), 256, 0, (GpuStream) stream>>>(
         Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
     check("moe_combine16");
 }
 
 void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !shared || !sg || !acc) return;
     moe_shared_init_kernel<<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(shared, sg, acc, T);
     check("moe_shared_init");
 }
 
 void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
                      const float* u_w, int64_t n_u, float* acc, void* stream) {
-    if (n_u <= 0) return;
+    if (n_u <= 0 || !Dm || !u_tok || !u_off || !u_rows || !u_w || !acc) return;
     const dim3 grid((unsigned) n_u, (unsigned) ((N + 255) / 256));
     moe_scatter_add_kernel<<<grid, 256, 0, (GpuStream) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
     check("moe_scatter_add");
 }
 
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
-    if (rows <= 0) return;
+    if (rows <= 0 || cols <= 0 || !x || !w) return;
     rms_rows_kernel<<<(unsigned) rows, 256, 0, (GpuStream) stream>>>(x, w, cols, ld, eps);
     check("rms_rows");
 }
@@ -1272,7 +1286,7 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 void draft_rows_f16(const float* emb, const float* residual, const float* we, const float* wh,
                     uint16_t* en16, uint16_t* hn16, int64_t rows, float eps, void* stream) {
-    if (rows <= 0) return;
+    if (rows <= 0 || !emb || !residual || !we || !wh || !en16 || !hn16) return;
     draft_rows_f16_kernel<<<dim3((unsigned) rows, 2), 256, 0, (GpuStream) stream>>>(
         emb, residual, we, wh, en16, hn16, 2048, 8192, eps);
     check("draft_rows_f16");
@@ -1281,7 +1295,7 @@ void draft_rows_f16(const float* emb, const float* residual, const float* we, co
 
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
           const strata::kernels::RopeScaling& scaling, void* stream) {
-    if (T <= 0 || heads <= 0) return;
+    if (T <= 0 || heads <= 0 || !x) return;
     if (const char* why = strata::kernels::rope_scaling_invalid(scaling)) {
         std::fprintf(stderr, "prefill rope: invalid rope scaling: %s\n", why);
         std::exit(1);
@@ -1335,7 +1349,7 @@ bool enqueue_qsa_rope_chunk(QsaRopePair* out, int64_t pos0, int64_t rows,
 QsaRopeRowsPath rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
                    void* stream, QsaRopeChunk shared_angles) {
-    if (T <= 0 || heads <= 0) return QsaRopeRowsPath::None;
+    if (T <= 0 || heads <= 0 || !in || !out || !w) return QsaRopeRowsPath::None;
     if (dim < 64 || dim > 256) {
         std::fprintf(stderr, "prefill rms_rope_rows: dim %lld is outside 64..256\n", (long long) dim);
         std::exit(1);
@@ -1384,13 +1398,13 @@ QsaRopeRowsPath rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, flo
 }
 
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || !q_full || !q) return;
     split_q_kernel<<<blocks_for(CompiledQsaLegacy::elements(T)), 256, 0, (GpuStream) stream>>>(q_full, q, T);
     check("split_q");
 }
 
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
-    if (T <= 0) return;
+    if (T <= 0 || !attn || !q_full || !out16) return;
     gate_attn_kernel<<<blocks_for(CompiledQsaLegacy::elements(T)), 256, 0, (GpuStream) stream>>>(attn, q_full, out16, T,
                                                                                  ld16 > 0 ? ld16 : CompiledQsaLegacy::width);
     check("gate_attn");

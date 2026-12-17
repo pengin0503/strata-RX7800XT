@@ -52,6 +52,13 @@ inline bool cached_not0(std::atomic<int>& cache, const char* name, bool default_
     cache.store(res ? 1 : 0, std::memory_order_release);
     return res;
 }
+inline cudaError_t sync_stream_fast(cudaStream_t s) {
+    if (!s) return cudaSuccess;
+    const cudaError_t q = cudaStreamQuery(s);
+    if (q == cudaSuccess) return cudaSuccess;
+    if (q != cudaErrorNotReady) return q;
+    return cudaStreamSynchronize(s);
+}
 }  // namespace pf_env
 
 struct Stager {
@@ -87,6 +94,7 @@ struct Stager {
     std::vector<std::thread> threads;
     int device = 0;
     bool initialized = false;
+    bool sleep_wait = false;
     size_t deferred_blob_bytes = 0;
     int deferred_nthreads = 1;
 
@@ -99,23 +107,44 @@ struct Stager {
     }
     bool ensure_init() {
         if (initialized) return true;
+        if (kRing <= 0 || deferred_blob_bytes == 0) return false;
         buf.assign((size_t) kRing, nullptr);
         pinned.assign((size_t) kRing, 0);
         dma_done.assign((size_t) kRing, nullptr);
         pageable.resize((size_t) kRing);
+        auto rollback = [&] {
+            for (size_t i = 0; i < dma_done.size(); ++i) {
+                if (dma_done[i]) (void) cudaEventDestroy(dma_done[i]);
+            }
+            for (size_t i = 0; i < buf.size(); ++i) {
+                if (buf[i] && i < pinned.size() && pinned[i]) (void) cudaFreeHost(buf[i]);
+            }
+            dma_done.clear(); dma_done.shrink_to_fit();
+            buf.clear(); buf.shrink_to_fit();
+            pinned.clear(); pinned.shrink_to_fit();
+            pageable.clear(); pageable.shrink_to_fit();
+            (void) cudaGetLastError();
+        };
         const bool sleep_ev = stager_sleep();
+        sleep_wait = sleep_ev;
         const bool force_pg = force_pageable();
         for (int i = 0; i < kRing; ++i) {
             pinned[(size_t) i] = !force_pg && cudaHostAlloc((void**) &buf[(size_t) i], deferred_blob_bytes, cudaHostAllocDefault) == cudaSuccess;
             if (!pinned[(size_t) i]) {
-                cudaGetLastError();
+                (void) cudaGetLastError();
                 pageable[(size_t) i].resize(deferred_blob_bytes);
                 buf[(size_t) i] = pageable[(size_t) i].data();
             }
             if (cudaEventCreateWithFlags(&dma_done[(size_t) i], sleep_ev ? (cudaEventDisableTiming | cudaEventBlockingSync)
-                                                                         : cudaEventDisableTiming) != cudaSuccess) return false;
+                                                                         : cudaEventDisableTiming) != cudaSuccess) {
+                rollback();
+                return false;
+            }
         }
-        if (cudaGetDevice(&device) != cudaSuccess) return false;
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            rollback();
+            return false;
+        }
         // Dynamically read once per Stager lifetime (zero static env caching).
         const bool keep = pf_env::parse_int(std::getenv("STRATA_AUX_STAGER"), 1) == 0;
         const int n_workers = std::max(1, deferred_nthreads);
@@ -168,7 +197,7 @@ struct Stager {
                     // (Linux; see stager_sleep for Windows).
                     if (i >= kRing) {   // job i - kRing's DMA from this buffer is queued
 #if defined(STRATA_ATOMIC_WAIT)
-                        if (stager_sleep())
+                        if (sleep_wait)
                             for (int x; (x = issued.load(std::memory_order_acquire)) <= i - kRing;) issued.wait(x);
                         else
 #endif
@@ -282,7 +311,7 @@ struct Stager {
         if (rc != cudaSuccess) {
             // finish() wakes every worker, even on early return. Drain or
             // quarantine the buffer *before* that happens.
-            if (cudaStreamSynchronize(copy) != cudaSuccess) failed.store(true, std::memory_order_release);
+            if (pf_env::sync_stream_fast(copy) != cudaSuccess) failed.store(true, std::memory_order_release);
             return rc;
         }
         issued.store(j + 1, std::memory_order_release);
@@ -401,9 +430,9 @@ struct PeerPrefill {
         int prev = 0;
         cudaGetDevice(&prev);
         cudaSetDevice(dev);
-        if (s) cudaStreamSynchronize(s);
-        if (s_out) cudaStreamSynchronize(s_out);
-        if (s_cp) cudaStreamSynchronize(s_cp);
+        if (s) (void) pf_env::sync_stream_fast(s);
+        if (s_out) (void) pf_env::sync_stream_fast(s_out);
+        if (s_cp) (void) pf_env::sync_stream_fast(s_cp);
         ctx.reset();
         up_ring.release();
         for (void* p : owned) cudaFree(p);
@@ -417,7 +446,7 @@ struct PeerPrefill {
         if (s) cudaStreamDestroy(s);
         cudaSetDevice(prev);
         if (ev_in) cudaEventDestroy(ev_in);
-        if (x_stream) { cudaStreamSynchronize(x_stream); cudaStreamDestroy(x_stream); }
+        if (x_stream) { (void) pf_env::sync_stream_fast(x_stream); cudaStreamDestroy(x_stream); }
         if (ev_x) cudaEventDestroy(ev_x);
         if (host_x) cudaFreeHost(host_x);
         if (host_rows) cudaFreeHost(host_rows);
@@ -493,7 +522,7 @@ struct PinnedUpload {
             return true;
         }
         // Without a fence the next upload would wait on the old generation.
-        if (cudaStreamSynchronize(s) != cudaSuccess) n = 0;   // quarantine until release
+        if (pf_env::sync_stream_fast(s) != cudaSuccess) n = 0;   // quarantine until release
         armed[cur] = false;
         return false;
     }
@@ -805,6 +834,14 @@ struct Prefill::Impl {
         std::vector<size_t> seq_start;
         std::vector<Stager::Job> stager_jobs;
         std::vector<int64_t> kv_chunk_shape;
+        void release_memory() {
+            auto drop = [](auto& v) { v.clear(); v.shrink_to_fit(); };
+            drop(ple_next_err); drop(tap_slot); drop(on_cpu); drop(cpu_blob);
+            drop(cand); drop(on_peer); drop(order_peer_res); drop(fill);
+            drop(order); drop(order_peer); drop(layer_pin); drop(stage_of);
+            drop(job_of); drop(seq); drop(seq_start); drop(stager_jobs);
+            drop(kv_chunk_shape);
+        }
     } run_scratch;
 };
 

@@ -87,14 +87,20 @@ struct FileGuard {
 struct PinnedGuard {
     void* p = nullptr;
     ~PinnedGuard() {
-        if (p != nullptr) (void) cudaFreeHost(p);
+        if (p != nullptr) {
+            (void) cudaFreeHost(p);
+            p = nullptr;
+        }
     }
 };
 
 struct DevGuard {
     uint8_t* p = nullptr;
     ~DevGuard() {
-        if (p != nullptr) (void) cudaFree(p);
+        if (p != nullptr) {
+            (void) cudaFree(p);
+            p = nullptr;
+        }
     }
     uint8_t* release() {
         uint8_t* out = p;
@@ -118,11 +124,22 @@ struct StreamGuard {
     bool pending = false;
     ~StreamGuard() {
         if (pending) (void) sync();
-        if (s != nullptr) (void) cudaStreamDestroy(s);
+        if (s != nullptr) {
+            (void) cudaStreamDestroy(s);
+            s = nullptr;
+        }
     }
     cudaError_t sync() {
         pending = false;
-        return cudaStreamSynchronize(s);
+        const cudaError_t q = cudaStreamQuery(s);
+        if (q == cudaSuccess) return cudaSuccess;
+        if (q != cudaErrorNotReady) {
+            (void) cudaGetLastError();
+            return q;
+        }
+        const cudaError_t se = cudaStreamSynchronize(s);
+        if (se != cudaSuccess) (void) cudaGetLastError();
+        return se;
     }
 };
 
@@ -133,7 +150,12 @@ struct EventPairGuard {
                cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) == cudaSuccess;
     }
     ~EventPairGuard() {
-        for (cudaEvent_t e : ev) if (e != nullptr) (void) cudaEventDestroy(e);
+        for (cudaEvent_t& e : ev) {
+            if (e != nullptr) {
+                (void) cudaEventDestroy(e);
+                e = nullptr;
+            }
+        }
     }
 };
 
@@ -257,6 +279,11 @@ const char* file_name(int id) {
 }
 
 bool read_next(std::FILE* f, void* dst, size_t n, std::string& err, const char* what) {
+    if (n == 0) return true;
+    if (f == nullptr || dst == nullptr) {
+        err = std::string(what ? what : "read") + ": invalid read arguments";
+        return false;
+    }
     uint8_t* out = static_cast<uint8_t*>(dst);
     size_t done = 0;
     while (done < n) {
@@ -275,6 +302,10 @@ bool read_next(std::FILE* f, void* dst, size_t n, std::string& err, const char* 
 }
 
 bool seek_to(std::FILE* f, uint64_t off, std::string& err, const char* what) {
+    if (f == nullptr) {
+        err = std::string(what ? what : "seek") + ": null file handle";
+        return false;
+    }
 #if defined(_WIN32)
     if (off > (uint64_t) (std::numeric_limits<long long>::max)()) {
         err = std::string(what) + ": seek offset overflow";
@@ -304,6 +335,7 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
 // The input is a freshly populated CPU tile. Keep this exact high-word
 // extraction free of scalar prefetch branches for both host and DMA sinks.
 void gather_bf16_high(const uint8_t* src, uint16_t* dst, size_t count) noexcept {
+    if (count == 0 || src == nullptr || dst == nullptr) return;
     for (size_t i = 0; i < count; ++i) {
         uint32_t bits;
         std::memcpy(&bits, src + 4 * i, 4);
@@ -317,6 +349,11 @@ constexpr size_t kHostTile = 1u << 20;
 template<class Consume>
 bool read_host_tiles(std::FILE* f, uint64_t off, uint64_t bytes, void* tile,
                      std::string& err, const char* what, Consume consume, bool positioned = false) {
+    if (bytes == 0) return true;
+    if (f == nullptr || tile == nullptr) {
+        err = std::string(what ? what : "read") + ": invalid host tile arguments";
+        return false;
+    }
     if (off > INT64_MAX || bytes > INT64_MAX - off) {
         err = std::string(what) + ": source offset overflow";
         return false;
@@ -335,9 +372,19 @@ bool read_host_tiles(std::FILE* f, uint64_t off, uint64_t bytes, void* tile,
 struct PackCursor : FileGuard {
     uint64_t next = 0;
     bool read(uint64_t off, void* dst, size_t n, std::string& err, const char* what) {
+        if (n == 0) return true;
+        if (f == nullptr || dst == nullptr) {
+            err = std::string(what ? what : "read") + ": invalid cursor arguments";
+            return false;
+        }
+        uint64_t end_off = 0;
+        if (add_overflow_u64(off, static_cast<uint64_t>(n), end_off)) {
+            err = std::string(what ? what : "read") + ": cursor offset overflow";
+            return false;
+        }
         if (off != next && !seek_to(f, off, err, what)) return false;
         if (!read_next(f, dst, n, err, what)) return false;
-        next = off + n; // source extent checked before staging
+        next = end_off; // source extent checked before staging
         return true;
     }
 };
@@ -346,6 +393,11 @@ struct PackCursor : FileGuard {
 // Unconditional pread loses stdio readahead for short or disjoint ranges.
 bool read_copy_run(PackCursor& file, uint64_t off, uint8_t* dst, size_t bytes,
                    bool grouped, std::string& err, const char* what) {
+    if (bytes == 0) return true;
+    if (file.f == nullptr || dst == nullptr) {
+        err = std::string(what ? what : "read") + ": invalid coalesced copy arguments";
+        return false;
+    }
 #if defined(__linux__)
     constexpr size_t kPositionalMin = 64u << 10;
     if (grouped && bytes >= kPositionalMin) {
@@ -665,19 +717,39 @@ bool WeightTable::Bf16Reader::read_impl(const std::string& name, const WeightRef
     file.next = UINT64_MAX;   // never assume position after failure
     if (!contiguous && !seek_to(f, r.src_off, err, name.c_str())) return false;
     if (raw16) {
-        if (!read_next(f, dst, (size_t)bytes2, err, name.c_str())) return false;
+        if (!read_next(f, dst, (size_t)bytes2, err, name.c_str())) {
+            if (resize) {
+                resize->clear();
+                resize->shrink_to_fit();
+            }
+            return false;
+        }
         file.next = r.src_off + bytes2;
         return true;
     }
     const size_t needed = std::min<uint64_t>(bytes4, kHostTile);
     if (needed > tile_capacity_) {
-        tile_.reset(new uint8_t[needed]);
+        std::unique_ptr<uint8_t[]> next_tile(new (std::nothrow) uint8_t[needed]);
+        if (!next_tile) {
+            if (resize) {
+                resize->clear();
+                resize->shrink_to_fit();
+            }
+            err = name + ": host tile allocation failed";
+            return false;
+        }
+        tile_ = std::move(next_tile);
         tile_capacity_ = needed;
     }
     const bool ok = read_host_tiles(f, r.src_off, bytes4, tile_.get(), err, name.c_str(), [&](uint64_t done, size_t n) {
         gather_bf16_high(tile_.get(), dst + done / 4, n / 4);
     }, true);
-    if (ok) file.next = r.src_off + bytes4;
+    if (ok) {
+        file.next = r.src_off + bytes4;
+    } else if (resize) {
+        resize->clear();
+        resize->shrink_to_fit();
+    }
     return ok;
 }
 
@@ -688,6 +760,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     table_.clear();
     report_ = {};
     pack_dir_.clear();
+    pack_dir_.shrink_to_fit();
     if (arena_base == nullptr && arena_bytes > 0) {
         err = "arena_base is null";
         return false;
@@ -940,7 +1013,9 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         if (slot_bytes < target) slot_bytes = target;
     }
     uint64_t stride = 0, stage_bytes = 0;
-    if (align_up_u64(slot_bytes, 256, stride) || mul_overflow_u64(stride, 2, stage_bytes)) {
+    if (align_up_u64(slot_bytes, 256, stride) || mul_overflow_u64(stride, 2, stage_bytes) ||
+        stage_bytes > (std::numeric_limits<size_t>::max)() ||
+        scratch_bytes > (std::numeric_limits<size_t>::max)()) {
         err = "staging buffer size overflow";
         return false;
     }
@@ -1098,7 +1173,11 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 }
                 if (slot_busy[cur_slot]) {
                     const double u0 = now_ms();
-                    if (cudaEventSynchronize(slot_ev.ev[cur_slot]) != cudaSuccess) {
+                    cudaError_t eq = cudaEventQuery(slot_ev.ev[cur_slot]);
+                    if (eq == cudaErrorNotReady) {
+                        eq = cudaEventSynchronize(slot_ev.ev[cur_slot]);
+                    }
+                    if (eq != cudaSuccess) {
                         (void) cudaGetLastError();
                         (void) upload_stream.sync();
                         err = "async upload sync failed for " + r.name;
@@ -1258,6 +1337,10 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
             mul_overflow_u64((uint64_t) w.elements, 2, b2) || mul_overflow_u64((uint64_t) w.elements, 4, b4) ||
             (w.src_bytes != b4 && w.src_bytes != b2)) {
             err = "STRATA_HC_REQ8: " + name + " is not a BF16 tensor of whole 32-value blocks";
+            return false;
+        }
+        if (w.src_off > INT64_MAX || w.src_bytes > INT64_MAX - w.src_off) {
+            err = "STRATA_HC_REQ8: " + name + " source offset overflow";
             return false;
         }
         todo.push_back({&w, nullptr, nullptr});

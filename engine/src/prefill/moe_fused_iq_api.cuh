@@ -9,6 +9,17 @@ int staged_blob_fallbacks() {
 #endif
 }
 
+// ERANGE-safe integer env parser for prefill MoE dispatch (zero raw atoi, strict whole-string validation).
+static long long pf_iq_parse_env_ll(const char* name, long long def_val, long long lo, long long hi) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return def_val;
+    errno = 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || errno == ERANGE || parsed < lo || parsed > hi) return def_val;
+    return parsed;
+}
+
 // Lock-free atomic env caches for prefill MoE dispatch (zero hot-path std::getenv, zero static-init locks).
 static int pf_iq_env_fused_tri() {
     static std::atomic<int> cached{-2};   // -2 uninit, -1 unset/empty, 0 '0', 1 '1', 2 other
@@ -99,8 +110,27 @@ static bool pf_iq_env_f16_mode2() {
     static std::atomic<int> cached{-1};
     int c = cached.load(std::memory_order_relaxed);
     if (c < 0) {
-        const char* v = std::getenv("STRATA_PF_F16");
-        c = (v != nullptr && v[0] == '2' && v[1] == '\0') ? 1 : 0;
+        c = (pf_iq_parse_env_ll("STRATA_PF_F16", 0, 0, 16) == 2) ? 1 : 0;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
+}
+
+static bool pf_iq_env_h11p_b_short() {
+    static std::atomic<int> cached{-1};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c < 0) {
+        c = (pf_iq_parse_env_ll("STRATA_PF_H11P_B_SHORT", 0, 0, 1) == 1) ? 1 : 0;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
+}
+
+static bool pf_iq_env_h11p_iq3_wide() {
+    static std::atomic<int> cached{-1};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c < 0) {
+        c = (pf_iq_parse_env_ll("STRATA_PF_H11P_IQ3_WIDE", 0, 0, 1) == 1) ? 1 : 0;
         cached.store(c, std::memory_order_relaxed);
     }
     return c != 0;
@@ -332,9 +362,12 @@ bool native_supported(int gu_type, int d_type) {
 }
 
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
-    if (rows <= 0) return;
+    if (rows <= 0 || cols < 64 || !x || !xa) return;
     const int64_t nblk = rows * (cols / 64);
-    quant_act_nat_kernel<<<blocks(nblk, 8), 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
+    if (nblk <= 0) return;
+    const unsigned grid = blocks(nblk, 8);
+    if (grid == 0u) return;
+    quant_act_nat_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
     ck(cudaGetLastError(), "quantize_act_native");
 }
 
@@ -421,10 +454,13 @@ static thread_local const float* g_rot_signs = nullptr;
 static thread_local bool g_rot_on = false;
 void set_down_rotation(bool on, const float* signs) { g_rot_on = on; g_rot_signs = on ? signs : nullptr; }
 void hadamard128_rows(float* x, int64_t rows, int64_t cols, const float* signs, void* stream) {
-    if (rows <= 0) return;
+    if (rows <= 0 || cols <= 0 || !x) return;
     if (cols % 128 != 0) { std::fprintf(stderr, "hadamard128_rows: %lld columns are not whole 128-value blocks\n", (long long) cols); std::exit(1); }
     const int64_t nblk = rows * (cols / 128);
-    hadamard128_kernel<<<blocks(nblk, 8), 256, 0, (cudaStream_t) stream>>>(x, nblk, (int) cols, signs);
+    if (nblk <= 0) return;
+    const unsigned grid = blocks(nblk, 8);
+    if (grid == 0u) return;
+    hadamard128_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, nblk, (int) cols, signs);
     ck(cudaGetLastError(), "hadamard128_rows");
 }
 
@@ -440,7 +476,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     g_h11p_product_route = {};
 #endif
-    if (b.e1 <= b.e0 || n <= 0) return;
+    if (b.e1 <= b.e0 || (b.e1 - b.e0) > kMaxBatch || n <= 0 || n_expert <= 0 || !scratch || !src || !ha || !dm) return;
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     const bool t75_missing = d.t75 && !t75_pair_ok(d, g.gu_type, g.d_type);   // (Turing: an instance that was not set up would fail to launch)
@@ -458,7 +494,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
         // STRATA_PF_P1A=1 (gfx11 WMMA; p1a_input set only then): gate/up and down on moe_p1a.cu's kernels, H as FP16 in `ha`, the down rows as FP16 in `dm`
         if (g_p1a_x16 != nullptr && g_dm16_want && !g_rot_on && d.g11_wmma && p1a::takes(g.gu_type, g.d_type, p1a_l2()) && tiles <= 65535 &&
-            (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
+            (size_t) n <= g_p1a_h_bytes / ((size_t) kMoeFF * 2u)) {
             p1a::gate_up(b, g, tb.ts, tb.tiles, tb.off, tiles, g_p1a_x16, src, ha, s);
             p1a::down(b, g, tb.ts, tb.tiles, tb.off, tiles, ha, dm, s);
             g_dm16_used = true;
@@ -469,7 +505,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         // STRATA_PF_F16=2 (gfx11 WMMA): 128-token pair FP16 WMMA kernel (native_h11p_kernel) on FP16 layer input (m.mixed_h)
         // with empty-column skip, 128B nibble sign LUT (3 blocks/WGP), and optional FP16 down output (moe_combine16).
         if (h11p_wanted() && g_p1a_x16 != nullptr && !g_rot_on && d.g11_wmma && h11p_takes_pair(g.gu_type, g.d_type) &&
-            (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
+            (size_t) n <= g_p1a_h_bytes / ((size_t) kMoeFF * 2u)) {
             const int64_t gp_gu_items = (tiles / 2 + (b.e1 - b.e0)) * (GU_ROWS_N / NW_ROWS);
             const int64_t gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);
             const _Float16* x16 = (const _Float16*) g_p1a_x16;
@@ -477,15 +513,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const bool d16_h = g_dm16_want;
             g_dm16_used = d16_h;
 #if !defined(STRATA_FUSED_GEO_N_EMBD)  // the Q36 copy never supplies h11p inputs
-            static const bool short_b = [] {
-                const char* v = std::getenv("STRATA_PF_H11P_B_SHORT");
-                return v && v[0] == '1' && v[1] == '\0';
-            }();
+            const bool short_b = pf_iq_env_h11p_b_short();
             const bool b_try = short_b && d.g1101 && !d16_h && n >= 32768;
-            static const bool wide_iq3 = [] {
-                const char* v = std::getenv("STRATA_PF_H11P_IQ3_WIDE");
-                return v && v[0] == '1' && v[1] == '\0';
-            }();
+            const bool wide_iq3 = pf_iq_env_h11p_iq3_wide();
             unsigned wide_products = 0, short_products = 0, fold_products = 0, tail_products = 0, prefix_products = 0;
             unsigned scale_products = 0;
             int fold = -1, b_tail_zero = -1, reuse_scale = -1;
@@ -493,19 +523,16 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             if (b_try && wide_iq3 && kMoeEmbd == 2048 && kMoeFF == 512 &&
                 (g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S) &&
                 (g.d_type == T_IQ3_XXS || g.d_type == T_IQ3_S)) {
-                const char* v = std::getenv("STRATA_PF_H11P_IQ3_SCALE_REUSE");
-                if (v && (*v == '0' || *v == '1') && !v[1]) reuse_scale = *v - '0';
+                reuse_scale = (int) pf_iq_parse_env_ll("STRATA_PF_H11P_IQ3_SCALE_REUSE", -1, 0, 1);
             }
             if (b_try && !wide_iq3 && kMoeEmbd == 2048 && kMoeFF == 512 && dm &&
                 !(reinterpret_cast<uintptr_t>(dm) & 15) && !(reinterpret_cast<uintptr_t>(h16) & 15) &&
                 (g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S) &&
                 (g.d_type == T_IQ3_XXS || g.d_type == T_IQ3_S)) {
-                const char* v = std::getenv("STRATA_PF_H11P_FOLD");
                 // 0: stock, 1: both, 2: gate/up only, 3: down only.
-                if (v && *v >= '0' && *v <= '3' && !v[1]) fold = *v - '0';
+                fold = (int) pf_iq_parse_env_ll("STRATA_PF_H11P_FOLD", -1, 0, 3);
                 if (fold <= 0) {
-                    v = std::getenv("STRATA_PF_H11P_B_TAIL_ZERO");
-                    if (v && (*v == '0' || *v == '1') && !v[1]) b_tail_zero = *v - '0';
+                    b_tail_zero = (int) pf_iq_parse_env_ll("STRATA_PF_H11P_B_TAIL_ZERO", -1, 0, 1);
                 }
             }
 #endif
@@ -526,6 +553,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 constexpr int T = decltype(qtype)::value;
                 constexpr bool GU = decltype(is_gu)::value;
                 const int64_t items = GU ? gp_gu_items : gp_d_items;
+                if (items <= 0 || d.sms <= 0) return;
 #if !defined(STRATA_FUSED_GEO_N_EMBD)
                 // Constrain the experiment to the i-quant formats for
                 // which the direct B stage removes or avoids private scratch.
@@ -660,9 +688,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #else
             (void) fold_products; (void) tail_products; (void) prefix_products; (void) scale_products;
 #endif
-            if (short_prefix >= 0) {
-                const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-                if (probe && std::strcmp(probe, "1") == 0) {
+            const bool kv_ab_probe =
+                (short_prefix >= 0 || pair_prefix >= 0 || reuse_scale >= 0 || b_tail_zero >= 0 || fold >= 0) &&
+                (pf_iq_parse_env_ll("STRATA_PF_KV_AB_PROBE", 0, 0, 1) == 1);
+            if (kv_ab_probe) {
+                if (short_prefix >= 0) {
                     const bool complete = short_products == 3u && !fold_products && !tail_products &&
                                           wide_products == (wide_iq3 ? 3u : 0u) &&
                                           scale_products == (reuse_scale == 1 ? 3u : 0u) &&
@@ -671,28 +701,16 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                     std::fprintf(stderr, "strata prefill: h11p short prefix %s mode=%d rows=%lld begin=%d end=%d gu=%d down=%d\n",
                                  reader, int(prefix_products == 3u), (long long)n, b.e0, b.e1, g.gu_type, g.d_type);
                 }
-            }
-            if (pair_prefix >= 0) {
-                const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-                if (probe && std::strcmp(probe, "1") == 0)
+                if (pair_prefix >= 0)
                     std::fprintf(stderr, "strata prefill: h11p pair prefix mode=%d rows=%lld begin=%d end=%d gu=%d down=%d\n",
                                  pair_prefix, (long long) n, b.e0, b.e1, g.gu_type, g.d_type);
-            }
-            if (reuse_scale >= 0) {
-                const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-                if (probe && std::strcmp(probe, "1") == 0)
+                if (reuse_scale >= 0)
                     std::fprintf(stderr, "strata prefill: h11p IQ3 scale reuse mode=%d rows=%lld begin=%d end=%d gu=%d down=%d\n",
                                  reuse_scale, (long long)n, b.e0, b.e1, g.gu_type, g.d_type);
-            }
-            if (b_tail_zero >= 0) {
-                const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-                if (probe && std::strcmp(probe, "1") == 0)
+                if (b_tail_zero >= 0)
                     std::fprintf(stderr, "strata prefill: h11p B tail zero mode=%d rows=%lld begin=%d end=%d gu=%d down=%d\n",
                                  b_tail_zero, (long long)n, b.e0, b.e1, g.gu_type, g.d_type);
-            }
-            if (fold >= 0) {
-                const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-                if (probe && std::strcmp(probe, "1") == 0)
+                if (fold >= 0)
                     std::fprintf(stderr, "strata prefill: h11p fold mode=%d rows=%lld begin=%d end=%d gu=%d down=%d\n",
                                  fold, (long long)n, b.e0, b.e1, g.gu_type, g.d_type);
             }
@@ -732,6 +750,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                                                            (int64_t) d.sms * (occ_gu ? occ_blocks(d.w12, g.gu_type, true) : wgp_blocks(d.occ)));
         const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / NW_ROWS),
                                                           (int64_t) d.sms * (occ_d ? occ_blocks(d.w12, g.d_type, false) : wgp_blocks(d.occ)));
+        if (!xa || d.sms <= 0 || g_gu == 0u || g_d == 0u) return;
         const uint8_t* xa8 = (const uint8_t*) xa;
         uint8_t* ha8 = (uint8_t*) ha;
 #define STRATA_NW_GU(T) do { if (occ_gu) native_w11_kernel<T, true, true, NW_LB><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); else native_w11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } while (0)
@@ -831,6 +850,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ);
     const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ);
+    if (!xa || d.sms <= 0 || g_gu == 0u || g_d == 0u) return;
 #if !defined(__HIPCC__)   // (a HIP build returns above; no K-quant instance of native_kernel in its code objects)
     if (g.gu_type == T_NVFP4) {   // the NVFP4 / NVFP4 pair (native_supported); its own occupancy; the per-expert scales are applied inside the kernels
         if (g.d_type != T_NVFP4) {
@@ -923,7 +943,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     g_h11p_product_route = {};
 #endif
-    if (b.e1 <= b.e0 || n <= 0) return;
+    if (b.e1 <= b.e0 || n <= 0 || n_expert <= 0 || !scratch || !xa || !src || !ha || !dm) return;
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     // (no Q5_0 / K-quant / Q5_1 form of the NT = 256 kernels: native_supported keeps those layers off this path)
@@ -946,6 +966,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     const int occ = ws ? 1 : d.occ_nt;
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(2)), (int64_t) d.sms * occ);
     const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(2)), (int64_t) d.sms * occ);
+    if (d.sms <= 0 || g_gu == 0u || g_d == 0u) return;
     switch (g.gu_type) {
         case T_IQ2_XXS: launch<T_IQ2_XXS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_IQ2_XS: launch<T_IQ2_XS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;

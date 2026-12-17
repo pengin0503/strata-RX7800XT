@@ -123,7 +123,7 @@ std::unique_ptr<ManifestIndex> build_manifest_index(const std::string& json) {
             ++depth;
             ++i;
         } else if (c == '}' || c == ']') {
-            --depth;
+            if (depth > 0) --depth;
             ++i;
         } else if (c == '"') {
             if (depth != 1) {
@@ -241,13 +241,18 @@ bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
 inline uintptr_t host_page_size() noexcept {
     static const uintptr_t pg = [] {
         const long ps = ::sysconf(_SC_PAGE_SIZE);
-        return ps > 0 ? static_cast<uintptr_t>(ps) : uintptr_t{4096u};
+        if (ps > 0) {
+            const uintptr_t u = static_cast<uintptr_t>(ps);
+            if ((u & (u - 1u)) == 0u) return u;
+        }
+        return uintptr_t{4096u};
     }();
     return pg;
 }
 
 bool pread_exact(int fd, void* dst, size_t bytes, uint64_t abs_offset) noexcept {
     if (bytes == 0) return true;
+    if (fd < 0 || dst == nullptr) return false;
     const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
     if (abs_offset > max_off || static_cast<uint64_t>(bytes) > max_off - abs_offset) return false;
     uint8_t* ptr = static_cast<uint8_t*>(dst);
@@ -266,8 +271,10 @@ bool pread_exact(int fd, void* dst, size_t bytes, uint64_t abs_offset) noexcept 
 
 // Coalesced vectored pread (single syscall for contiguous multi-buffer reads like Section 3 + vram_load_order).
 bool preadv_exact(int fd, struct iovec* iov, int iovcnt, uint64_t abs_offset) noexcept {
+    if (fd < 0 || iovcnt < 0 || (iovcnt > 0 && iov == nullptr)) return false;
     size_t total = 0;
     for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_len > 0 && iov[i].iov_base == nullptr) return false;
         if (iov[i].iov_len > (std::numeric_limits<size_t>::max)() - total) return false;
         total += iov[i].iov_len;
     }
@@ -406,6 +413,8 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         return false;
     };
 
+    if (path.empty()) return fail("Failed to open .strata file: empty path");
+
     uint8_t frame[STRATA_PAGE_SIZE];
 #if !defined(_WIN32)
     // Strictly read-only NVMe open (0 B SSD writes, FD_CLOEXEC).
@@ -420,6 +429,10 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         return fail("Failed to stat .strata file: " + path);
     }
     file_size_ = static_cast<uint64_t>(st.st_size);
+    if (file_size_ < STRATA_PAGE_SIZE) {
+        ::close(fd);
+        return fail("Short read on .strata 4 KiB header frame");
+    }
     if (!pread_exact(fd, frame, STRATA_PAGE_SIZE, 0)) {
         ::close(fd);
         return fail("Short read on .strata 4 KiB header frame");
@@ -512,7 +525,16 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
             close();
             return false;
         }
+        if (n > (std::numeric_limits<size_t>::max)() / sizeof(StrataExpertEntry) ||
+            (has_vram_order && n > (std::numeric_limits<size_t>::max)() / sizeof(uint16_t))) {
+            return fail("Section 3 directory size overflow");
+        }
         const size_t dir_bytes = n * sizeof(StrataExpertEntry);
+        const size_t order_bytes = has_vram_order ? (n * sizeof(uint16_t)) : 0u;
+        if (static_cast<uint64_t>(dir_bytes) > sec.byte_length ||
+            static_cast<uint64_t>(order_bytes) > sec.byte_length - static_cast<uint64_t>(dir_bytes)) {
+            return fail("Section 3 directory exceeds section bounds");
+        }
         experts_.resize(n);
         if (has_vram_order) {
             vram_load_order_.resize(n);
@@ -522,7 +544,7 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
                 iov[0].iov_base = experts_.data();
                 iov[0].iov_len = dir_bytes;
                 iov[1].iov_base = vram_load_order_.data();
-                iov[1].iov_len = n * sizeof(uint16_t);
+                iov[1].iov_len = order_bytes;
                 const int raw_fd = ::fileno(fp_);
                 if (raw_fd < 0 || !preadv_exact(raw_fd, iov, 2, sec.file_offset)) {
                     return fail("Short read at offset " + std::to_string(sec.file_offset));
@@ -630,6 +652,10 @@ bool StrataFileReader::read_section(uint32_t section_id, std::vector<uint8_t>& o
 }
 
 bool StrataFileReader::read_expert_body(size_t dir_index, std::vector<uint8_t>& out, std::string& err) const {
+    if (!fp_) {
+        err = "File not open";
+        return false;
+    }
     if (dir_index >= experts_.size()) {
         err = "Expert directory index out of bounds";
         return false;
@@ -647,6 +673,10 @@ bool StrataFileReader::read_expert_body(size_t dir_index, std::vector<uint8_t>& 
     const uint64_t abs_off = s4.file_offset + e.body_offset;
     if (abs_off > file_size_ || static_cast<uint64_t>(e.body_bytes) > file_size_ - abs_off) {
         err = "Expert body extends past EOF";
+        return false;
+    }
+    if (static_cast<uint64_t>(e.body_bytes) > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+        err = "Expert body size exceeds addressable memory";
         return false;
     }
     const size_t needed = static_cast<size_t>(e.body_bytes);

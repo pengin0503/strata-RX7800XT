@@ -13,86 +13,53 @@ from __future__ import annotations
 
 import random
 import re
+import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-CORE_DIR = ROOT / "engine" / "src" / "core"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_no_raw_atoi_getenv,
+    assert_no_static_getenv,
+    extract_function_body,
+    read_repo_text,
+    strip_cpp_comments,
+)
 
+CORE_DIR = ROOT / "engine" / "src" / "core"
 SESSION_TOKEN_GRAPH = CORE_DIR / "session_token_graph.inl"
 VERIFY_BATCH_CAPTURE = CORE_DIR / "verify_batch_capture.inl"
 VERIFY_HELPERS = CORE_DIR / "verify_helpers.inl"
 VERIFY_INIT = CORE_DIR / "verify_init.inl"
-
-OWNED_FILES = (
-    SESSION_TOKEN_GRAPH,
-    VERIFY_BATCH_CAPTURE,
-    VERIFY_HELPERS,
-    VERIFY_INIT,
-)
-
-
-def _strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    text = re.sub(r"//[^\n]*", "", text)
-    return text
+OWNED_FILES = (SESSION_TOKEN_GRAPH, VERIFY_BATCH_CAPTURE, VERIFY_HELPERS, VERIFY_INIT)
+_RE_ATOF_FAMILY = re.compile(r"\b(?:std::)?(?:atoi|atoll|atof)\s*\(")
 
 
 def _extract_body(src: str, signature_prefix: str) -> str:
-    idx = src.find(signature_prefix)
-    if idx < 0:
-        raise AssertionError(f"Function/struct signature not found: {signature_prefix}")
-    brace_start = src.find("{", idx)
-    if brace_start < 0:
-        raise AssertionError(f"Opening brace not found for: {signature_prefix}")
-    depth = 0
-    for i in range(brace_start, len(src)):
-        ch = src[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[brace_start + 1 : i]
-    raise AssertionError(f"Unclosed brace for: {signature_prefix}")
+    return extract_function_body(src, signature_prefix, literal=True)
 
 
 class TestEnvHygieneAcrossOwnedFiles(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.raw = {p.name: p.read_text(encoding="utf-8") for p in OWNED_FILES}
-        cls.code = {name: _strip_comments(txt) for name, txt in cls.raw.items()}
+        cls.raw = {p.name: read_repo_text(p) for p in OWNED_FILES}
+        cls.code = {name: strip_cpp_comments(txt) for name, txt in cls.raw.items()}
 
     def test_zero_static_const_getenv_caching(self) -> None:
-        lambda_pat = re.compile(
-            r"\bstatic\s+(?:const\s+)?[^;{}]*=\s*\[[^\]]*\]\s*(?:\([^)]*\))?\s*\{[^}]*\b(?:std::)?getenv\b",
-            re.DOTALL,
-        )
-        direct_pat = re.compile(r"\bstatic\s+(?:const\s+)?[^\n;]*\b(?:std::)?getenv\b")
         env_helper_static_pat = re.compile(
             r"\bstatic\s+(?:const\s+)?(?:bool|int|auto)\s+\w+\s*=\s*env_\w+\s*\("
         )
         for name, code in self.code.items():
-            self.assertIsNone(
-                lambda_pat.search(code),
-                f"{name} must not static-cache std::getenv in a lambda",
-            )
-            self.assertIsNone(
-                direct_pat.search(code),
-                f"{name} must not static-cache std::getenv directly",
-            )
+            assert_no_static_getenv(self, code, name)
             self.assertIsNone(
                 env_helper_static_pat.search(code),
                 f"{name} must not static-cache env_* helper results",
             )
 
     def test_zero_raw_atoi_atoll_atof_and_safe_strto_helpers(self) -> None:
-        forbidden = re.compile(r"\b(?:std::)?(?:atoi|atoll|atof)\s*\(")
         for name, code in self.code.items():
-            self.assertIsNone(
-                forbidden.search(code),
-                f"{name} must not use raw atoi/atoll/atof",
-            )
+            assert_no_raw_atoi_getenv(self, code, name, pattern=_RE_ATOF_FAMILY)
         vh = self.code["verify_helpers.inl"]
         self.assertIn("verify_helper_parse_int(", vh)
         self.assertIn("verify_helper_parse_i64(", vh)
@@ -134,7 +101,7 @@ class TestEnvHygieneAcrossOwnedFiles(unittest.TestCase):
 class TestZeroChurnAndZeroByteGuards(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.code = {p.name: _strip_comments(p.read_text(encoding="utf-8")) for p in OWNED_FILES}
+        cls.code = {p.name: strip_cpp_comments(read_repo_text(p)) for p in OWNED_FILES}
 
     def test_lm_head_lora_high_water_mark_vector_reuse(self) -> None:
         vh = self.code["verify_helpers.inl"]
@@ -183,7 +150,7 @@ class TestZeroChurnAndZeroByteGuards(unittest.TestCase):
 class TestSyncStreamAndEventHygiene(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.code = {p.name: _strip_comments(p.read_text(encoding="utf-8")) for p in OWNED_FILES}
+        cls.code = {p.name: strip_cpp_comments(read_repo_text(p)) for p in OWNED_FILES}
 
     def test_nonblocking_capture_stream_and_query_before_sync_helpers(self) -> None:
         stg = self.code["session_token_graph.inl"]

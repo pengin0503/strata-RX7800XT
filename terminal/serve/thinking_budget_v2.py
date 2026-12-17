@@ -61,7 +61,7 @@ class CloseAction(str, Enum):
     FORCE_CLOSE = "force_close"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RegimeProfile:
     """Per-regime budgets, NRP protection, EAT convergence, and TRS policy."""
 
@@ -268,7 +268,7 @@ def _is_finite_number(value: object) -> bool:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(slots=True)
 class DECSState:
     """Tracks Non-Redundant Prefix (NRP) completion and post-NRP redundancy."""
 
@@ -301,8 +301,6 @@ class DECSRedundancyDetector:
             return False, "empty_chunk"
 
         st = self.state
-        conclusion_match = _CONCLUSION_ANCHOR_RE.search(chunk_text)
-        has_conclusion = conclusion_match is not None
         has_exploration = bool(_EXPLORATION_SIGNAL_RE.search(chunk_text))
 
         # Active exploration / counterexample extends NRP protection
@@ -312,7 +310,8 @@ class DECSRedundancyDetector:
             st.redundancy_score = max(0.0, st.redundancy_score - 0.75)
 
         if not st.nrp_reached:
-            if has_conclusion and not has_exploration:
+            conclusion_match = None if has_exploration else _CONCLUSION_ANCHOR_RE.search(chunk_text)
+            if conclusion_match is not None:
                 st.nrp_reached = True
                 st.nrp_reached_at_token = think_tokens_used
                 tail_markers = _REDUNDANT_MARKER_RE.findall(chunk_text[conclusion_match.end() :])
@@ -340,10 +339,13 @@ class DECSRedundancyDetector:
                 n_fp = len(chunk_fp)
                 if n_fp >= 4:
                     for prev_fp in st._post_nrp_fingerprints:
+                        n_prev = len(prev_fp)
+                        if n_fp < 0.55 * n_prev or n_prev < 0.55 * n_fp:
+                            continue
                         if chunk_fp.isdisjoint(prev_fp):
                             continue
                         inter = len(chunk_fp & prev_fp)
-                        union_len = n_fp + len(prev_fp) - inter
+                        union_len = n_fp + n_prev - inter
                         if union_len > 0 and (inter / union_len) >= 0.55:
                             is_sem_repeat = True
                             break
@@ -352,7 +354,7 @@ class DECSRedundancyDetector:
                 if is_sem_repeat:
                     st.consecutive_redundant_steps += 1
                     st.redundancy_score += 0.85
-                elif has_conclusion:
+                elif _CONCLUSION_ANCHOR_RE.search(chunk_text) is not None:
                     st.redundancy_score += 0.6
                 else:
                     st.consecutive_redundant_steps = 0
@@ -393,7 +395,13 @@ def entropy_from_logprobs(logprobs: Sequence[float]) -> float:
     _exp = math.exp
     _log = math.log
     _isfinite = math.isfinite
-    finite = [float(lp) for lp in logprobs if _is_finite_number(lp)]
+    finite = []
+    for lp in logprobs:
+        if type(lp) is float:
+            if _isfinite(lp):
+                finite.append(lp)
+        elif _is_finite_number(lp):
+            finite.append(float(lp))
     if not finite:
         return 0.0
     max_lp = max(finite)
@@ -418,7 +426,7 @@ def entropy_from_confidence(confidence: float) -> float:
     return max(0.0, -(p * math.log(p) + (1.0 - p) * math.log(1.0 - p)))
 
 
-@dataclass
+@dataclass(slots=True)
 class EATState:
     """O(1) EMA mean/variance + short-window plateau tracker for EAT."""
 
@@ -439,6 +447,8 @@ class EATConvergenceMonitor:
     def __init__(self, profile: RegimeProfile) -> None:
         self.profile = profile
         self.state = EATState()
+        self._alpha_profile: RegimeProfile | None = None
+        self._alpha: float = 0.3
 
     def reset(self, profile: RegimeProfile | None = None) -> None:
         if profile is not None:
@@ -470,8 +480,12 @@ class EATConvergenceMonitor:
         st.spike_detected = False
         st._recent_entropies.append(h)
 
-        raw_alpha = self.profile.eat_ema_alpha
-        alpha = min(1.0, max(1e-6, float(raw_alpha))) if _is_finite_number(raw_alpha) else 0.3
+        profile = self.profile
+        if self._alpha_profile is not profile:
+            raw_alpha = profile.eat_ema_alpha
+            self._alpha = min(1.0, max(1e-6, float(raw_alpha))) if _is_finite_number(raw_alpha) else 0.3
+            self._alpha_profile = profile
+        alpha = self._alpha
         if st.ema_mean is None:
             st.ema_mean = h
             st.ema_var = 0.0
@@ -532,7 +546,7 @@ class EATConvergenceMonitor:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(slots=True)
 class ReasoningSkill:
     """A distilled, reusable procedural reasoning skill."""
 
@@ -552,7 +566,7 @@ class ReasoningSkill:
         return min(1.0, max(0.0, (self.success_count + 1.0) / (self.use_count + 2.0)))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RetrievedSkill:
     """A skill matched for the current query with its relevance score."""
 
@@ -721,14 +735,17 @@ class ReasoningSkillMemory:
             return []
 
         candidate_ids: set[str] = set()
+        inv_get = self._inverted_index.get
         for tok in q_tokens:
-            ids = self._inverted_index.get(tok)
+            ids = inv_get(tok)
             if ids:
                 candidate_ids.update(ids)
         if not candidate_ids:
             return []
 
-        n_docs = max(1, len(self._skills))
+        skills = self._skills
+        skill_tokens = self._skill_tokens
+        n_docs = max(1, len(skills))
         log_num = n_docs + 1.0
         _log = math.log
         df_get = self._doc_freq.get
@@ -737,8 +754,8 @@ class ReasoningSkillMemory:
         n_q = len(q_tokens)
         scored: list[RetrievedSkill] = []
         for sid in candidate_ids:
-            skill = self._skills[sid]
-            s_tokens = self._skill_tokens[sid]
+            skill = skills[sid]
+            s_tokens = skill_tokens[sid]
             if len(s_tokens) <= n_q:
                 idf_hit = sum(token_idf[t] for t in s_tokens if t in token_idf)
             else:
@@ -853,7 +870,7 @@ class ReasoningSkillMemory:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TurnPlan:
     """Pre-generation plan produced by `ThinkingBudgetControllerV2.prepare_turn`."""
 
@@ -869,7 +886,7 @@ class TurnPlan:
     prepare_ms: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StepDecision:
     """Streaming per-step decision returned by `ThinkingBudgetControllerV2.step`."""
 
@@ -1052,7 +1069,7 @@ class ThinkingBudgetControllerV2:
                 if "<" in chunk_text or "`" in chunk_text:
                     self._has_struct_marker = True
             if self._has_struct_marker:
-                buf = (self._recent_text_buf + chunk_text)[-4096:]
+                buf = chunk_text[-4096:] if len(chunk_text) >= 4096 else (self._recent_text_buf + chunk_text)[-4096:]
                 self._recent_text_buf = buf
                 self._unclosed_tool_call = _has_unclosed_tool_call(buf)
                 self._unclosed_code_fence = _has_unclosed_code_fence(buf)
@@ -1093,21 +1110,21 @@ class ThinkingBudgetControllerV2:
                 CloseAction.SOFT_CLOSE, decs_reason, plan, think_tokens_used, t0
             )
 
+        decs_st = self._decs.state
         # 6. Joint DECS + EAT exit: post-NRP redundant verification started while
         #    entropy is already low (answer already settled) -> exit immediately
-        eat_is_confident = (
-            (eat_state.ema_mean is not None and eat_state.ema_mean <= profile.eat_entropy_threshold)
-            or (
-                eat_state.last_entropy is not None
-                and eat_state.last_entropy <= profile.eat_entropy_threshold
-            )
-        )
         if (
-            self._decs.state.nrp_reached
-            and self._decs.state.exploration_cooldown_steps == 0
-            and self._decs.state.post_nrp_redundant_markers >= 1
-            and eat_is_confident
+            decs_st.nrp_reached
+            and decs_st.exploration_cooldown_steps == 0
+            and decs_st.post_nrp_redundant_markers >= 1
             and not eat_state.spike_detected
+            and (
+                (eat_state.ema_mean is not None and eat_state.ema_mean <= profile.eat_entropy_threshold)
+                or (
+                    eat_state.last_entropy is not None
+                    and eat_state.last_entropy <= profile.eat_entropy_threshold
+                )
+            )
         ):
             return self._make_decision(
                 CloseAction.SOFT_CLOSE, "decs_eat_joint_exit", plan, think_tokens_used, t0
@@ -1116,8 +1133,8 @@ class ThinkingBudgetControllerV2:
         # 7. Pure EAT convergence early-exit (only once NRP conclusion is reached)
         if (
             eat_state.converged
-            and self._decs.state.nrp_reached
-            and self._decs.state.exploration_cooldown_steps == 0
+            and decs_st.nrp_reached
+            and decs_st.exploration_cooldown_steps == 0
         ):
             return self._make_decision(
                 CloseAction.SOFT_CLOSE, "eat_entropy_converged", plan, think_tokens_used, t0
@@ -1182,6 +1199,8 @@ class ThinkingBudgetControllerV2:
         t0: float,
     ) -> StepDecision:
         should_close = action is not CloseAction.CONTINUE
+        decs_st = self._decs.state
+        eat_st = self._eat.state
         return StepDecision(
             action=action,
             should_close=should_close,
@@ -1190,11 +1209,11 @@ class ThinkingBudgetControllerV2:
             regime=plan.regime,
             think_tokens_used=think_tokens_used,
             effective_soft_close_tokens=plan.effective_soft_close_tokens,
-            nrp_reached=self._decs.state.nrp_reached,
-            post_nrp_redundant_markers=self._decs.state.post_nrp_redundant_markers,
-            eat_entropy_ema=self._eat.state.ema_mean,
-            eat_variance_ema=self._eat.state.plateau_var if self._eat.state.steps > 0 else None,
-            eat_converged=self._eat.state.converged,
+            nrp_reached=decs_st.nrp_reached,
+            post_nrp_redundant_markers=decs_st.post_nrp_redundant_markers,
+            eat_entropy_ema=eat_st.ema_mean,
+            eat_variance_ema=eat_st.plateau_var if eat_st.steps > 0 else None,
+            eat_converged=eat_st.converged,
             step_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
@@ -1204,7 +1223,7 @@ class ThinkingBudgetControllerV2:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TraceChunk:
     """One streamed reasoning segment with token count and optional entropy."""
 
@@ -1215,7 +1234,7 @@ class TraceChunk:
     inside_tool_call: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SimulationReport:
     """Quantitative comparison between baseline and ThinkingBudgetControllerV2."""
 

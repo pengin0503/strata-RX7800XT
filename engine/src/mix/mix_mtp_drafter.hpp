@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::mix {
@@ -149,19 +150,21 @@ struct MixMtpDrafter {
     static bool env_opt_in_enabled(const char* name) noexcept {
         const char* v = std::getenv(name);
         if (!v || v[0] == '\0') return false;
-        return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
-               std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "yes") == 0 ||
-               std::strcmp(v, "YES") == 0 || std::strcmp(v, "on") == 0 ||
-               std::strcmp(v, "ON") == 0;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        return std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 ||
+               std::strcmp(v, "yes") == 0 || std::strcmp(v, "YES") == 0 ||
+               std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0;
     }
 
     static bool env_default_on_enabled(const char* name) noexcept {
         const char* v = std::getenv(name);
         if (!v || v[0] == '\0') return true;
-        return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
-                 std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "no") == 0 ||
-                 std::strcmp(v, "NO") == 0 || std::strcmp(v, "off") == 0 ||
-                 std::strcmp(v, "OFF") == 0);
+        if (v[0] == '0' && v[1] == '\0') return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        return !(std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 ||
+                 std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0 ||
+                 std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0);
     }
 
     static bool gpu_chain_enabled() noexcept {
@@ -237,6 +240,7 @@ struct MixMtpDrafter {
         }
         {
             std::vector<float> g;
+            g.reserve(gam_n);
             const char* names[4] = {"q_norm.weight", "k_norm.weight", "indexer.q_layernorm.weight", "indexer.k_layernorm.weight"};
             const int64_t lens[4] = {c.head_dim, c.head_dim, c.ix_dim, c.ix_dim};
             for (int i = 0; i < 4; ++i) {
@@ -441,7 +445,8 @@ struct MixMtpDrafter {
         graphs_gpu_chain_mode = gpu_chain_enabled();
 
         const char* env_fr_prof = std::getenv("STRATA_MTP_FRSPEC_PROFILE");
-        const std::string fr_profile = env_fr_prof ? std::string(env_fr_prof) : std::string("default");
+        const std::string_view fr_profile =
+            (env_fr_prof && env_fr_prof[0] != '\0') ? std::string_view(env_fr_prof) : std::string_view("default");
         use_frspec_48k = env_default_on_enabled("STRATA_MTP_FRSPEC_48K");
         use_q4_lmhead = env_opt_in_enabled("STRATA_MTP_LMHEAD_Q4");
 
@@ -474,8 +479,9 @@ struct MixMtpDrafter {
                 return (s.size() >= 4 && s[0] == '<' && s[1] == '|' && s[s.size() - 2] == '|' && s.back() == '>') ||
                        s == "<s>" || s == "</s>" || s == "<think>" || s == "</think>";
             };
-            for (int32_t id = kBaseEnLimit; id < static_cast<int32_t>(vocab.size()) && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
-                if (is_special_tok(vocab[id])) add_id(id);
+            const int32_t vocab_lim = std::min(static_cast<int32_t>(vocab.size()), head.N);
+            for (int32_t id = kBaseEnLimit; id < vocab_lim && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
+                if (!picked[id] && is_special_tok(vocab[id])) add_id(id);
             }
             for (int32_t id = 248040; id < std::min(248080, head.N); ++id) add_id(id);
             auto has_byte_range = [](const std::string& tok, uint8_t lo, uint8_t hi) {
@@ -489,11 +495,11 @@ struct MixMtpDrafter {
                 }
                 return false;
             };
-            for (int32_t id = kBaseEnLimit; id < static_cast<int32_t>(vocab.size()) && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
-                if (has_byte_range(vocab[id], 0xE3, 0xE3)) add_id(id);
+            for (int32_t id = kBaseEnLimit; id < vocab_lim && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
+                if (!picked[id] && has_byte_range(vocab[id], 0xE3, 0xE3)) add_id(id);
             }
-            for (int32_t id = kBaseEnLimit; id < static_cast<int32_t>(vocab.size()) && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
-                if (has_byte_range(vocab[id], 0xE4, 0xE9)) add_id(id);
+            for (int32_t id = kBaseEnLimit; id < vocab_lim && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
+                if (!picked[id] && has_byte_range(vocab[id], 0xE4, 0xE9)) add_id(id);
             }
             for (int32_t id = kBaseEnLimit; id < head.N && static_cast<int>(fr_ids.size()) < kFrRows; ++id) add_id(id);
 
@@ -734,7 +740,8 @@ struct MixMtpDrafter {
         int emb_slot = 0;
         if (gpu_chain) {
             emb_slot = emb_ring_cursor;
-            emb_ring_cursor = (emb_ring_cursor + 1) % kEmbedRingSlots;
+            static_assert((kEmbedRingSlots & (kEmbedRingSlots - 1)) == 0, "kEmbedRingSlots must be power of 2");
+            emb_ring_cursor = (emb_ring_cursor + 1) & (kEmbedRingSlots - 1);
             if (emb_ring_inflight[emb_slot] && ev_emb_ring[emb_slot]) {
                 const hipError_t q = hipEventQuery(ev_emb_ring[emb_slot]);
                 if (q == hipErrorNotReady) {
@@ -866,6 +873,9 @@ struct MixMtpDrafter {
         const hipError_t inst_err = hipGraphInstantiate(&inst, g, nullptr, nullptr, 0);
         if (g) (void)hipGraphDestroy(g);
         check(inst_err, tag);
+        if (hipGraphUpload(inst, stream) != hipSuccess) {
+            (void)hipGetLastError();
+        }
         if (dst) { (void)hipGraphExecDestroy(dst); dst = nullptr; }
         dst = inst;
     }

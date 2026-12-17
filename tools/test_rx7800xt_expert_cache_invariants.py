@@ -23,12 +23,14 @@ from __future__ import annotations
 
 import math
 import random
-import re
+import sys
 import unittest
 from collections import OrderedDict
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import REPO_ROOT as ROOT, assert_env_hygiene, read_repo_text
+
 EC_CPP = ROOT / "engine" / "src" / "core" / "expert_cache.cpp"
 EC_INL = ROOT / "engine" / "src" / "core" / "expert_cache_vmm_profile.inl"
 
@@ -200,23 +202,11 @@ class NaiveLruCacheModel:
 
 class TestExpertCacheEnvHygieneAndStructure(unittest.TestCase):
     def setUp(self) -> None:
-        self.cpp = EC_CPP.read_text(encoding="utf-8")
-        self.inl = EC_INL.read_text(encoding="utf-8")
+        self.cpp = read_repo_text(EC_CPP)
+        self.inl = read_repo_text(EC_INL)
 
     def test_zero_static_const_getenv_and_raw_atoi_getenv(self) -> None:
-        static_getenv_re = re.compile(r"static\s+const\b[^;\n]*\bgetenv\s*\(")
-        raw_atoi_getenv_re = re.compile(r"\batoi\s*\(\s*(?:std::)?getenv\s*\(")
-        for path, text in ((EC_CPP, self.cpp), (EC_INL, self.inl)):
-            for lineno, line in enumerate(text.splitlines(), 1):
-                code = line.split("//", 1)[0]
-                self.assertIsNone(
-                    static_getenv_re.search(code),
-                    f"static const getenv violation at {path.name}:{lineno}: {line}",
-                )
-                self.assertIsNone(
-                    raw_atoi_getenv_re.search(code),
-                    f"raw atoi(getenv) violation at {path.name}:{lineno}: {line}",
-                )
+        assert_env_hygiene(self, {EC_CPP: self.cpp, EC_INL: self.inl})
 
     def test_lfu_guard_env_is_dynamic_and_default_off(self) -> None:
         self.assertIn('std::getenv("STRATA_EXPERT_CACHE_LFU_GUARD")', self.cpp)

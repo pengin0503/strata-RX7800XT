@@ -65,7 +65,7 @@ export {
  * partial-page tail sequences (for `chunkSize > 1`) plus CPU-only metadata.
  */
 export class RadixNode {
-  constructor({ id, parent = null, units = [], meta = null, lastAccessTick = 0 } = {}) {
+  constructor({ id, parent = null, units = [], meta = null, lastAccessTick = 0, lastAccessAt = undefined } = {}) {
     this.id = id;
     this.parent = parent;
     const safeUnits = Array.isArray(units) ? units : [];
@@ -83,7 +83,7 @@ export class RadixNode {
     this.pinned = false;
     this.hitCount = 0;
     this.lastAccessTick = lastAccessTick;
-    this.lastAccessAt = Date.now();
+    this.lastAccessAt = lastAccessAt !== undefined ? lastAccessAt : Date.now();
     this.meta = meta;
   }
 
@@ -145,6 +145,26 @@ function heapPushVictim(heap, node) {
     idx = parentIdx;
   }
   heap[idx] = node;
+}
+
+function heapifyVictims(heap) {
+  const len = heap.length;
+  for (let start = (len >> 1) - 1; start >= 0; start--) {
+    let idx = start;
+    const item = heap[idx];
+    const half = len >> 1;
+    while (idx < half) {
+      let childIdx = (idx << 1) + 1;
+      const rightIdx = childIdx + 1;
+      if (rightIdx < len && isEarlierEvictVictim(heap[rightIdx], heap[childIdx])) {
+        childIdx = rightIdx;
+      }
+      if (!isEarlierEvictVictim(heap[childIdx], item)) break;
+      heap[idx] = heap[childIdx];
+      idx = childIdx;
+    }
+    heap[idx] = item;
+  }
 }
 
 function heapPopVictim(heap) {
@@ -240,51 +260,43 @@ export function spliceReTokenizedPrefix(cachedTokens, incomingTokens, options = 
     if (checkMedia(incoming[i])) return noSplice('media_after_prefix');
   }
 
-  const specialSet = specialTokens instanceof Set ? specialTokens : null;
-  const checkSpecial = (tok) => {
-    if (specialSet && specialSet.has(tok)) return true;
-    if (typeof isSpecialToken === 'function') return Boolean(isSpecialToken(tok));
-    return false;
-  };
-
-  const getIncomingPiece = (idx) => {
-    try {
-      if (hasPieces && idx < incomingPieces.length) return toUtf8Buffer(incomingPieces[idx]);
-      if (hasDecoder) return toUtf8Buffer(decodeToken(incoming[idx]));
-      return null;
-    } catch {
-      return null;
-    }
-  };
-
-  const getCachedPiece = (idx) => {
-    try {
-      if (hasPieces && idx < cachedPieces.length) return toUtf8Buffer(cachedPieces[idx]);
-      if (hasDecoder) return toUtf8Buffer(decodeToken(cached[idx]));
-      return null;
-    } catch {
-      return null;
-    }
-  };
+  const specialSet = specialTokens instanceof Set && specialTokens.size > 0 ? specialTokens : null;
+  const specialFn = typeof isSpecialToken === 'function' ? isSpecialToken : null;
+  const hasSpecialCheck = specialSet !== null || specialFn !== null;
 
   // Decode incoming tail [p, incoming.length) into contiguous UTF-8 bytes + boundary map.
-  const tailChunks = [];
+  const incomingTailLen = incoming.length - p;
+  const tailChunks = new Array(incomingTailLen);
   const startOf = new Map(); // byteOffset -> incoming index
-  const specialAt = []; // sorted byte offsets of special tokens in incoming tail
+  const specialAt = hasSpecialCheck ? [] : null; // sorted byte offsets of special tokens in incoming tail
   let tailByteLen = 0;
 
   for (let i = p; i < incoming.length; i++) {
-    const buf = getIncomingPiece(i);
+    let buf;
+    if (hasPieces && i < incomingPieces.length) {
+      buf = toUtf8Buffer(incomingPieces[i]);
+    } else if (hasDecoder) {
+      try {
+        buf = toUtf8Buffer(decodeToken(incoming[i]));
+      } catch {
+        buf = null;
+      }
+    } else {
+      buf = null;
+    }
     if (buf === null) return noSplice('undecodable_token');
     startOf.set(tailByteLen, i);
-    if (checkSpecial(incoming[i])) {
-      specialAt.push(tailByteLen);
+    if (hasSpecialCheck) {
+      const tok = incoming[i];
+      if ((specialSet !== null && specialSet.has(tok)) || (specialFn !== null && Boolean(specialFn(tok)))) {
+        specialAt.push(tailByteLen);
+      }
     }
-    tailChunks.push(buf);
+    tailChunks[i - p] = buf;
     tailByteLen += buf.length;
   }
 
-  const tailBuf = Buffer.concat(tailChunks, tailByteLen);
+  const tailBuf = tailChunks.length === 1 ? tailChunks[0] : Buffer.concat(tailChunks, tailByteLen);
 
   let off = 0;
   let q = p;
@@ -293,7 +305,18 @@ export function spliceReTokenizedPrefix(cachedTokens, incomingTokens, options = 
   let s = 0;
 
   for (let i = p; i < cached.length; i++) {
-    const piece = getCachedPiece(i);
+    let piece;
+    if (hasPieces && i < cachedPieces.length) {
+      piece = toUtf8Buffer(cachedPieces[i]);
+    } else if (hasDecoder) {
+      try {
+        piece = toUtf8Buffer(decodeToken(cached[i]));
+      } catch {
+        piece = null;
+      }
+    } else {
+      piece = null;
+    }
     if (piece === null || piece.length === 0) break;
     if (off + piece.length > tailBuf.length) break;
 
@@ -306,16 +329,21 @@ export function spliceReTokenizedPrefix(cachedTokens, incomingTokens, options = 
     }
     if (!bytesMatch) break;
 
-    while (s < specialAt.length && specialAt[s] < off) {
-      s++;
-    }
-
-    // Special token on either side must match by exact token ID at the exact same byte offset.
-    const newSpecialInside = s < specialAt.length && specialAt[s] < off + piece.length;
-    if (checkSpecial(cached[i]) || newSpecialInside) {
-      const incomingIdx = startOf.get(off);
-      if (incomingIdx === undefined || incoming[incomingIdx] !== cached[i]) {
-        break;
+    if (hasSpecialCheck) {
+      while (s < specialAt.length && specialAt[s] < off) {
+        s++;
+      }
+      // Special token on either side must match by exact token ID at the exact same byte offset.
+      const newSpecialInside = s < specialAt.length && specialAt[s] < off + piece.length;
+      const cachedTok = cached[i];
+      const cachedIsSpecial =
+        (specialSet !== null && specialSet.has(cachedTok)) ||
+        (specialFn !== null && Boolean(specialFn(cachedTok)));
+      if (cachedIsSpecial || newSpecialInside) {
+        const incomingIdx = startOf.get(off);
+        if (incomingIdx === undefined || incoming[incomingIdx] !== cachedTok) {
+          break;
+        }
       }
     }
 
@@ -378,6 +406,7 @@ export class RadixTree {
     this._nextNodeId = 1;
     this._tick = 0;
     this.root = new RadixNode({ id: 0, parent: null, units: [], lastAccessTick: 0 });
+    this._leaves = new Set(); // Tracked leaf nodes (excluding root) for O(L) eviction without full-tree DFS
     this.totalCachedTokens = 0;
     this.nodeCount = 1; // includes root
     this.evictedTokens = 0;
@@ -444,7 +473,7 @@ export class RadixTree {
 
     const newlyAdded = tailTokens.length - bestOverlap;
     if (extendIdx >= 0) {
-      node.partialTails[extendIdx] = [...tailTokens];
+      node.partialTails[extendIdx] = tailTokens.slice();
     } else {
       if (node.partialTails.length >= this.maxPartialTailsPerNode) {
         const evicted = node.partialTails.shift();
@@ -454,7 +483,7 @@ export class RadixTree {
           this.totalCachedTokens = Math.max(0, this.totalCachedTokens - drop);
         }
       }
-      node.partialTails.push([...tailTokens]);
+      node.partialTails.push(tailTokens.slice());
     }
 
     if (newlyAdded > 0) {
@@ -468,9 +497,9 @@ export class RadixTree {
    * Longest Common Prefix (LCP) search.
    * Returns matched token count, hit rate, deepest matched node, edge offset, and remainder.
    */
-  matchPrefix(tokensOrUnits, { touch = true, lock = false } = {}) {
+  matchPrefix(tokensOrUnits, { touch = true, lock = false, _decomposed = null } = {}) {
     this.lookupCount++;
-    const { units, tailTokens, rawTokens } = this._decompose(tokensOrUnits);
+    const { units, tailTokens, rawTokens } = _decomposed ?? this._decompose(tokensOrUnits);
     const totalTokens = rawTokens
       ? rawTokens.length
       : sumUnitTokens(units) + tailTokens.length;
@@ -547,7 +576,7 @@ export class RadixTree {
       matchedUnits: unitIdx,
       isExact: matchedTokens === totalTokens,
       path: pathNodes,
-      remainderUnits: units.slice(unitIdx),
+      remainderUnits: unitIdx < units.length ? units.slice(unitIdx) : [],
     };
   }
 
@@ -555,9 +584,9 @@ export class RadixTree {
    * Inserts a token/unit sequence into the radix tree, splitting existing edges when
    * diverging mid-edge, and automatically evicting LRU unlocked leaves if over budget.
    */
-  insert(tokensOrUnits, { meta = null, pin = false, lock = false } = {}) {
+  insert(tokensOrUnits, { meta = null, pin = false, lock = false, _decomposed = null } = {}) {
     this.insertCount++;
-    const { units, tailTokens, rawTokens } = this._decompose(tokensOrUnits);
+    const { units, tailTokens, rawTokens } = _decomposed ?? this._decompose(tokensOrUnits);
     const totalInputTokens = rawTokens
       ? rawTokens.length
       : sumUnitTokens(units) + tailTokens.length;
@@ -585,16 +614,21 @@ export class RadixTree {
       const child = current.children.get(nextUnit.key);
 
       if (!child) {
-        const remainingUnits = units.slice(unitIdx);
+        const remainingUnits = unitIdx === 0 ? units : units.slice(unitIdx);
         const newNode = new RadixNode({
           id: this._nextNodeId++,
           parent: current,
           units: remainingUnits,
           meta,
           lastAccessTick: tick,
+          lastAccessAt: insertNow,
         });
         newNode.pinned = Boolean(pin);
+        if (current.children.size === 0 && !current.isRoot) {
+          this._leaves.delete(current);
+        }
         current.children.set(remainingUnits[0].key, newNode);
+        this._leaves.add(newNode);
         this.nodeCount++;
         this.totalCachedTokens += newNode.tokenCount;
         insertedFullTokens = newNode.tokenCount;
@@ -629,6 +663,7 @@ export class RadixTree {
         units: prefixUnits,
         meta: null,
         lastAccessTick: Math.max(child.lastAccessTick, tick),
+        lastAccessAt: insertNow,
       });
       splitNode.refCount = child.refCount;
       splitNode.pinned = child.pinned;
@@ -657,9 +692,11 @@ export class RadixTree {
         units: branchUnits,
         meta,
         lastAccessTick: tick,
+        lastAccessAt: insertNow,
       });
       newBranch.pinned = Boolean(pin);
       splitNode.children.set(branchUnits[0].key, newBranch);
+      this._leaves.add(newBranch);
       this.nodeCount++;
       this.totalCachedTokens += newBranch.tokenCount;
       insertedFullTokens = newBranch.tokenCount;
@@ -733,40 +770,24 @@ export class RadixTree {
 
   _collectEvictableLeaves(excludeNode = null) {
     const leaves = [];
-    const stack = [this.root];
-    while (stack.length > 0) {
-      const node = stack.pop();
+    for (const node of this._leaves) {
       if (node !== excludeNode && node.isEvictableLeaf) {
         leaves.push(node);
-        continue;
-      }
-      for (const child of node.children.values()) {
-        stack.push(child);
       }
     }
     return leaves;
   }
 
   /**
-   * Evicts the single least-recently-used evictable leaf node in O(N) without sorting.
+   * Evicts the single least-recently-used evictable leaf node in O(L) over tracked leaves.
    */
   evictOneLeaf(excludeNode = null) {
     let victim = null;
-    const stack = [this.root];
-    while (stack.length > 0) {
-      const node = stack.pop();
+    for (const node of this._leaves) {
       if (node !== excludeNode && node.isEvictableLeaf) {
-        if (
-          victim === null ||
-          node.lastAccessTick < victim.lastAccessTick ||
-          (node.lastAccessTick === victim.lastAccessTick && node.id < victim.id)
-        ) {
+        if (victim === null || isEarlierEvictVictim(node, victim)) {
           victim = node;
         }
-        continue;
-      }
-      for (const child of node.children.values()) {
-        stack.push(child);
       }
     }
     if (victim === null) return null;
@@ -775,6 +796,10 @@ export class RadixTree {
       parent.children.delete(victim.units[0].key);
     }
     victim.parent = null;
+    this._leaves.delete(victim);
+    if (parent && !parent.isRoot && parent.children.size === 0) {
+      this._leaves.add(parent);
+    }
 
     const freed = victim.tokenCount + victim.partialTailTokens;
     this.totalCachedTokens = Math.max(0, this.totalCachedTokens - freed);
@@ -804,19 +829,16 @@ export class RadixTree {
       };
     }
 
-    // Collect all currently evictable leaves once into a min-heap keyed by (lastAccessTick, id),
-    // then incrementally push newly exposed evictable parents -> O(N + K log N) instead of O(K * N).
+    // Build min-heap in O(L) via Floyd heapify over tracked leaves (no full-tree DFS),
+    // then incrementally push newly exposed evictable parents -> O(L + K log L).
     const heap = [];
-    const stack = [this.root];
-    while (stack.length > 0) {
-      const node = stack.pop();
+    for (const node of this._leaves) {
       if (node !== excludeNode && node.isEvictableLeaf) {
-        heapPushVictim(heap, node);
-        continue;
+        heap.push(node);
       }
-      for (const child of node.children.values()) {
-        stack.push(child);
-      }
+    }
+    if (heap.length > 1) {
+      heapifyVictims(heap);
     }
 
     while (freedTokens < target) {
@@ -835,6 +857,10 @@ export class RadixTree {
         parent.children.delete(victim.units[0].key);
       }
       victim.parent = null;
+      this._leaves.delete(victim);
+      if (parent && !parent.isRoot && parent.children.size === 0) {
+        this._leaves.add(parent);
+      }
 
       const freed = victim.tokenCount + victim.partialTailTokens;
       this.totalCachedTokens = Math.max(0, this.totalCachedTokens - freed);
@@ -869,6 +895,7 @@ export class RadixTree {
 
   clear() {
     this.root = new RadixNode({ id: 0, parent: null, units: [], lastAccessTick: 0 });
+    this._leaves.clear();
     this.totalCachedTokens = 0;
     this.nodeCount = 1;
   }
@@ -911,6 +938,7 @@ export class StrataSnapPromotionFilter {
     this._entries = new Map(); // compositeKey -> entry
     this._tick = 0;
     this._diskUsedBytes = 0;
+    this._promotedCount = 0;
     this._prunedMismatchCount = 0;
     this._evictedSnapCount = 0;
   }
@@ -944,7 +972,7 @@ export class StrataSnapPromotionFilter {
     }
 
     this._tick += 1;
-    const key = this.computeKey(fp, prefixHash);
+    const key = sha256Hex(`${fp}::${String(prefixHash ?? '')}`);
     let entry = this._entries.get(key);
 
     if (!entry) {
@@ -1010,6 +1038,7 @@ export class StrataSnapPromotionFilter {
 
       evictedSnaps = this.enforceDiskQuota(bytesToAllocate, key);
       entry.promoted = true;
+      this._promotedCount += 1;
       entry.snapBytes = bytesToAllocate;
       entry.snapPath = path.posix.join(this.snapDir, `${key.slice(0, 16)}.strata-snap`);
       this._diskUsedBytes += bytesToAllocate;
@@ -1044,9 +1073,12 @@ export class StrataSnapPromotionFilter {
     while (this._entries.size >= this.maxIndexEntries) {
       const oldest = this._entries.values().next().value;
       if (!oldest) break;
-      if (oldest.promoted && oldest.snapBytes > 0) {
-        this._diskUsedBytes = Math.max(0, this._diskUsedBytes - oldest.snapBytes);
-        this._evictedSnapCount += 1;
+      if (oldest.promoted) {
+        this._promotedCount = Math.max(0, this._promotedCount - 1);
+        if (oldest.snapBytes > 0) {
+          this._diskUsedBytes = Math.max(0, this._diskUsedBytes - oldest.snapBytes);
+          this._evictedSnapCount += 1;
+        }
       }
       this._entries.delete(oldest.key);
     }
@@ -1064,6 +1096,7 @@ export class StrataSnapPromotionFilter {
       if (entry.key === excludeKey || !entry.promoted) continue;
       this._diskUsedBytes = Math.max(0, this._diskUsedBytes - entry.snapBytes);
       entry.promoted = false;
+      this._promotedCount = Math.max(0, this._promotedCount - 1);
       const freedPath = entry.snapPath;
       entry.snapBytes = 0;
       entry.snapPath = null;
@@ -1081,8 +1114,11 @@ export class StrataSnapPromotionFilter {
     const pruned = [];
     for (const [key, entry] of this._entries.entries()) {
       if (entry.envFingerprint !== activeFp) {
-        if (entry.promoted && entry.snapBytes > 0) {
-          this._diskUsedBytes = Math.max(0, this._diskUsedBytes - entry.snapBytes);
+        if (entry.promoted) {
+          this._promotedCount = Math.max(0, this._promotedCount - 1);
+          if (entry.snapBytes > 0) {
+            this._diskUsedBytes = Math.max(0, this._diskUsedBytes - entry.snapBytes);
+          }
         }
         pruned.push({ key, snapPath: entry.snapPath, envFingerprint: entry.envFingerprint });
         this._entries.delete(key);
@@ -1097,19 +1133,25 @@ export class StrataSnapPromotionFilter {
   }
 
   exportIndex() {
+    const entries = new Array(this._entries.size);
+    let idx = 0;
+    for (const e of this._entries.values()) {
+      entries[idx++] = { ...e };
+    }
     return {
       version: 1,
       minTokens: this.minTokens,
       maxIndexEntries: this.maxIndexEntries,
       maxDiskBytes: this.maxDiskBytes,
       diskUsedBytes: this._diskUsedBytes,
-      entries: Array.from(this._entries.values()).map((e) => ({ ...e })),
+      entries,
     };
   }
 
   importIndex(data) {
     this._entries.clear();
     this._diskUsedBytes = 0;
+    this._promotedCount = 0;
     const rawEntries = Array.isArray(data?.entries) ? data.entries.slice(0, this.maxIndexEntries) : [];
     const normalizedEntries = [];
     for (let i = 0; i < rawEntries.length; i++) {
@@ -1129,8 +1171,11 @@ export class StrataSnapPromotionFilter {
     for (let i = 0; i < normalizedEntries.length; i++) {
       const copy = normalizedEntries[i];
       this._entries.set(copy.key, copy);
-      if (copy.promoted && copy.snapBytes > 0) {
-        this._diskUsedBytes += copy.snapBytes;
+      if (copy.promoted) {
+        this._promotedCount += 1;
+        if (copy.snapBytes > 0) {
+          this._diskUsedBytes += copy.snapBytes;
+        }
       }
       if (copy.lastAccessTick > this._tick) {
         this._tick = copy.lastAccessTick;
@@ -1167,14 +1212,10 @@ export class StrataSnapPromotionFilter {
   }
 
   stats() {
-    let promotedCount = 0;
-    for (const entry of this._entries.values()) {
-      if (entry.promoted) promotedCount += 1;
-    }
     return {
       indexEntries: this._entries.size,
       maxIndexEntries: this.maxIndexEntries,
-      promotedCount,
+      promotedCount: this._promotedCount,
       diskUsedBytes: this._diskUsedBytes,
       maxDiskBytes: this.maxDiskBytes,
       prunedMismatchCount: this._prunedMismatchCount,
@@ -1214,7 +1255,7 @@ export function normalizePromptRequest(request = {}, options = {}) {
   });
   const toolsResult = canonicalizeTools(safeRequest.tools ?? []);
 
-  const deferredItems = [...sysResult.extractedItems];
+  const deferredItems = sysResult.extractedItems.length > 0 ? sysResult.extractedItems.slice() : [];
   const normalizedMessages = [];
   const rawMessages = Array.isArray(safeRequest.messages) ? safeRequest.messages : [];
   const prefixParts = [
@@ -1250,8 +1291,13 @@ export function normalizePromptRequest(request = {}, options = {}) {
     const stripped = extractAndDeferVolatileMetadata(rawContent, {
       extraPatterns: extraVolatilePatterns,
     });
-    if (stripped.extractedItems.length > 0) {
-      deferredItems.push(...stripped.extractedItems);
+    const extractedLen = stripped.extractedItems.length;
+    if (extractedLen === 1) {
+      deferredItems.push(stripped.extractedItems[0]);
+    } else if (extractedLen > 1) {
+      for (let j = 0; j < extractedLen; j++) {
+        deferredItems.push(stripped.extractedItems[j]);
+      }
     }
 
     const cleanMsg = {
@@ -1428,7 +1474,8 @@ export class RadixPrefixCache {
       : deterministicTokenize(normalized.canonicalPrefixText);
 
     let tokens = rawTokens;
-    let lcp = this.tree.matchPrefix(tokens, { touch: true, lock: false });
+    let decomposed = this.tree._decompose(tokens);
+    let lcp = this.tree.matchPrefix(tokens, { touch: true, lock: false, _decomposed: decomposed });
 
     const prev = this._sessionLastTokens.get(sid);
     const useTextReuse =
@@ -1459,7 +1506,8 @@ export class RadixPrefixCache {
       });
       if (textReuseResult.spliced) {
         tokens = textReuseResult.tokens;
-        lcp = this.tree.matchPrefix(tokens, { touch: true, lock: false });
+        decomposed = this.tree._decompose(tokens);
+        lcp = this.tree.matchPrefix(tokens, { touch: true, lock: false, _decomposed: decomposed });
         this._textReuseSpliceCount += 1;
         this._textReuseRecoveredTokens += textReuseResult.reusedTokens;
       }
@@ -1486,6 +1534,7 @@ export class RadixPrefixCache {
     const insertRes = this.tree.insert(tokens, {
       pin,
       lock,
+      _decomposed: decomposed,
       meta: {
         sessionId: sid,
         prefixHash: normalized.prefixHash,
@@ -1505,9 +1554,12 @@ export class RadixPrefixCache {
     let effectivePieces = null;
     if (Array.isArray(tokenPieces)) {
       if (textReuseResult?.spliced && Array.isArray(prev?.pieces)) {
-        effectivePieces = prev.pieces
-          .slice(0, textReuseResult.splicedPrefixLen)
-          .concat(tokenPieces.slice(textReuseResult.incomingResumeIndex));
+        const prefixLen = Math.min(textReuseResult.splicedPrefixLen, prev.pieces.length);
+        const resumeIdx = textReuseResult.incomingResumeIndex;
+        const tailLen = Math.max(0, tokenPieces.length - resumeIdx);
+        effectivePieces = new Array(prefixLen + tailLen);
+        for (let i = 0; i < prefixLen; i++) effectivePieces[i] = prev.pieces[i];
+        for (let i = 0; i < tailLen; i++) effectivePieces[prefixLen + i] = tokenPieces[resumeIdx + i];
       } else {
         effectivePieces = tokenPieces.slice();
       }

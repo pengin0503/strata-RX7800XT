@@ -16,25 +16,22 @@ Verifies:
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_env_hygiene,
+    read_repo_text,
+    strip_cpp_comments,
+)
+
 GGUF_READER_CPP = ROOT / "engine/src/artifact/gguf_reader.cpp"
 GGUF_READER_HPP = ROOT / "engine/include/strata/artifact/gguf_reader.hpp"
 TARGET_FILES: tuple[Path, ...] = (GGUF_READER_CPP, GGUF_READER_HPP)
-
-_RE_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
-_RE_LINE_COMMENT = re.compile(r"//[^\n]*")
-_RE_STATIC_CONST_GETENV = re.compile(r"\bstatic\s+const\b[^\n;]*\bgetenv\s*\(")
-_RE_RAW_ATOI = re.compile(r"\b(?:std::)?atoi\s*\(")
-
 UINT64_MAX = (1 << 64) - 1
-
-
-def _strip_comments(src: str) -> str:
-    no_block = _RE_BLOCK_COMMENT.sub(lambda m: "\n" * m.group(0).count("\n"), src)
-    return _RE_LINE_COMMENT.sub("", no_block)
 
 
 def _model_is_aligned(offset: int, align: int) -> bool:
@@ -66,7 +63,7 @@ class TestGgufReaderInvariants(unittest.TestCase):
             self.assertTrue(path.is_file(), f"Missing target file: {path}")
 
     def test_cli_uses_on_payload_mapping_and_main_guard(self) -> None:
-        src = _strip_comments(GGUF_READER_CPP.read_text(encoding="utf-8"))
+        src = strip_cpp_comments(read_repo_text(GGUF_READER_CPP))
         self.assertIn("strata::GgufFile::Mapping::OnPayload", src)
         self.assertIn("#ifndef STRATA_GGUF_MAIN_DISABLED", src)
         self.assertIn("#endif", src)
@@ -76,7 +73,7 @@ class TestGgufReaderInvariants(unittest.TestCase):
         self.assertGreater(helper_pos, guard_pos)
 
     def test_sorted_fast_path_and_compact_unsorted_fallback(self) -> None:
-        src = _strip_comments(GGUF_READER_CPP.read_text(encoding="utf-8"))
+        src = strip_cpp_comments(read_repo_text(GGUF_READER_CPP))
         # Single-pass sortedness check avoids vector allocation and std::sort on ordered GGUFs
         self.assertIn("bool offsets_sorted = true;", src)
         self.assertIn("if (offsets_sorted)", src)
@@ -87,7 +84,7 @@ class TestGgufReaderInvariants(unittest.TestCase):
         self.assertNotIn("std::vector<const strata::TensorInfo*> ordered;", src)
 
     def test_single_geometry_lookup_pot_align_and_overflow_guards(self) -> None:
-        src = _strip_comments(GGUF_READER_CPP.read_text(encoding="utf-8"))
+        src = strip_cpp_comments(read_repo_text(GGUF_READER_CPP))
         # Single block_geometry lookup per tensor (no redundant tensor_payload_bytes call)
         self.assertIn("strata::block_geometry(t.type, el, by)", src)
         self.assertIn("payload_bytes_from_geometry(t, el, by)", src)
@@ -104,7 +101,7 @@ class TestGgufReaderInvariants(unittest.TestCase):
         self.assertIn("strata::meta_is_int_type(count->type)", src)
 
     def test_header_o1_indices_prereservation_and_bounds_safety(self) -> None:
-        src = _strip_comments(GGUF_READER_HPP.read_text(encoding="utf-8"))
+        src = strip_cpp_comments(read_repo_text(GGUF_READER_HPP))
         # O(1) hash indices for tensors in GgufFile and GgufModel
         self.assertIn("std::unordered_map<std::string_view, size_t> tensor_index;", src)
         self.assertIn("h.tensors.reserve((size_t)n_tensors);", src)
@@ -133,16 +130,7 @@ class TestGgufReaderInvariants(unittest.TestCase):
         self.assertEqual(_model_payload_bytes((UINT64_MAX,), 1, 2), 0)
 
     def test_env_hygiene_no_static_const_getenv_or_raw_atoi(self) -> None:
-        for path in TARGET_FILES:
-            cleaned = _strip_comments(path.read_text(encoding="utf-8"))
-            self.assertIsNone(
-                _RE_STATIC_CONST_GETENV.search(cleaned),
-                f"Forbidden static const getenv caching in {path}",
-            )
-            self.assertIsNone(
-                _RE_RAW_ATOI.search(cleaned),
-                f"Forbidden raw atoi() in {path}",
-            )
+        assert_env_hygiene(self, TARGET_FILES)
 
 
 if __name__ == "__main__":

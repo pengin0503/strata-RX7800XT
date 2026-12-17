@@ -1,5 +1,37 @@
 // Extracted from mix_main.cpp (MixRuntime initialization & LoRA loaders).
 // UniversalGraphBucketKey / UniversalGraphBucketCache are canonically defined in mix_main.cpp.
+    // Query-before-Synchronize helpers for single-GPU RX 7800 XT (gfx1101):
+    // skip blocking synchronize when work is already complete, and clear sticky HIP errors on failure.
+    static void sync_stream_query_first(hipStream_t st, const char* what) {
+        if (!st) return;
+        const hipError_t q = hipStreamQuery(st);
+        if (q == hipSuccess) return;
+        if (q != hipErrorNotReady) {
+            (void)hipGetLastError();
+            check_hip(q, what);
+        }
+        const hipError_t se = hipStreamSynchronize(st);
+        if (se != hipSuccess) {
+            (void)hipGetLastError();
+            check_hip(se, what);
+        }
+    }
+
+    static void sync_event_query_first(hipEvent_t ev, const char* what) {
+        if (!ev) return;
+        const hipError_t q = hipEventQuery(ev);
+        if (q == hipSuccess) return;
+        if (q != hipErrorNotReady) {
+            (void)hipGetLastError();
+            check_hip(q, what);
+        }
+        const hipError_t se = hipEventSynchronize(ev);
+        if (se != hipSuccess) {
+            (void)hipGetLastError();
+            check_hip(se, what);
+        }
+    }
+
     void init(const std::string& mix_path, const std::string& ple_path, int ctx_len, uint64_t cap_mib,
               bool enable_spec = false,
               const strata::kernels::PleIoOptions& ple_io = strata::kernels::PleIoOptions{}) {
@@ -10,10 +42,15 @@
         check_hip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "hipStreamCreate");
         check_hip(hipStreamCreateWithFlags(&stream2, hipStreamNonBlocking), "hipStreamCreate2");
         if (hipblasCreate(&pf_blas) != HIPBLAS_STATUS_SUCCESS) {
+            (void)hipGetLastError();
             std::fprintf(stderr, "ERROR: hipblasCreate failed\n");
             std::exit(1);
         }
-        (void)hipblasSetStream(pf_blas, stream);
+        if (hipblasSetStream(pf_blas, stream) != HIPBLAS_STATUS_SUCCESS) {
+            (void)hipGetLastError();
+            std::fprintf(stderr, "ERROR: hipblasSetStream failed\n");
+            std::exit(1);
+        }
         check_hip(hipEventCreateWithFlags(&ev_fork, hipEventDisableTiming), "ev_fork");
         check_hip(hipEventCreateWithFlags(&ev_join, hipEventDisableTiming), "ev_join");
         check_hip(hipEventCreateWithFlags(&ev_step_h2d, hipEventDisableTiming), "ev_step_h2d");
@@ -29,7 +66,7 @@
             (cur_kv_fmt == strata::q4lite::kKvK8V4 || cur_kv_fmt == strata::q4lite::kKvQ4) ? 8ULL :
             20ULL;
         const uint64_t kv_res_mib = static_cast<uint64_t>(enable_spec ? (use_kv_hybrid_res ? 950 : 1200) : (use_kv_hybrid_res ? 500 : 700)) +
-                                    static_cast<uint64_t>((max_ctx + 1023) / 1024) * kv_mib_per_1k;
+                                    ((static_cast<uint64_t>(max_ctx) + 1023ULL) / 1024ULL) * kv_mib_per_1k;
         std::printf("KV FORMAT: %s (kv_mib_per_1k=%llu, kv_res_mib=%llu MiB, max_ctx=%d)\n",
                     strata::q4lite::attn_kv_format_name(cur_kv_fmt),
                     static_cast<unsigned long long>(kv_mib_per_1k),
@@ -75,7 +112,15 @@
         // Allocate GDN states (30 layers) and scratch
         const size_t g_sb = strata::q4lite::gdn_state_bytes(gdn_shape);
         const size_t g_hb = strata::q4lite::gdn_hist_bytes(gdn_shape);
+        if (g_sb > std::numeric_limits<size_t>::max() - g_hb - 255u) {
+            std::fprintf(stderr, "ERROR: GDN state stride overflow\n");
+            std::exit(1);
+        }
         const size_t g_stride = ((g_sb + g_hb + 255) / 256) * 256;
+        if (g_stride > std::numeric_limits<size_t>::max() / 30u) {
+            std::fprintf(stderr, "ERROR: GDN state buffer size overflow\n");
+            std::exit(1);
+        }
         check_hip(hipMalloc(&d_gdn_state_buf, g_stride * 30), "gdn_states");
         check_hip(hipMemsetAsync(d_gdn_state_buf, 0, g_stride * 30, stream), "gdn_states memset");
         int g_idx = 0;
@@ -153,11 +198,19 @@
             const int n_ram_alloc = total_qsa - n_vram_alloc;
             uint8_t* kv_vram_slab = nullptr;
             if (n_vram_alloc > 0 && hot_layer_bytes > 0) {
+                if (hot_layer_bytes > std::numeric_limits<size_t>::max() / static_cast<size_t>(n_vram_alloc)) {
+                    std::fprintf(stderr, "ERROR: hybrid KV VRAM slab size overflow\n");
+                    std::exit(1);
+                }
                 check_hip(hipMalloc(&kv_vram_slab, static_cast<size_t>(n_vram_alloc) * hot_layer_bytes), "hybrid kv vram");
                 d_kv_vram_bufs.push_back(kv_vram_slab);
             }
             uint8_t* kv_ram_dev_slab = nullptr;
             if (n_ram_alloc > 0 && cold_layer_bytes > 0) {
+                if (cold_layer_bytes > std::numeric_limits<size_t>::max() / static_cast<size_t>(n_ram_alloc)) {
+                    std::fprintf(stderr, "ERROR: hybrid KV pinned RAM slab size overflow\n");
+                    std::exit(1);
+                }
                 uint8_t* h_ptr = nullptr;
                 const size_t total_cold_bytes = static_cast<size_t>(n_ram_alloc) * cold_layer_bytes;
                 check_hip(hipHostMalloc(&h_ptr, total_cold_bytes, hipHostMallocMapped), "hybrid kv pinned ram");
@@ -252,7 +305,13 @@
 
         // Allocate activation buffers (sized for alloc_n = 1 or kMaxN)
         const size_t N = static_cast<size_t>(alloc_n);
-        auto alloc_f = [](float** p, size_t n, const char* w) { check_hip(hipMalloc(p, n * sizeof(float)), w); };
+        auto alloc_f = [](float** p, size_t n, const char* w) {
+            if (!p || n == 0 || n > std::numeric_limits<size_t>::max() / sizeof(float)) {
+                std::fprintf(stderr, "ERROR: invalid activation alloc %s (n=%zu)\n", w ? w : "?", n);
+                std::exit(1);
+            }
+            check_hip(hipMalloc(p, n * sizeof(float)), w);
+        };
         alloc_f(&d_embed, N * kD, "d_embed");
         alloc_f(&d_h, N * kHD, "d_h");
         alloc_f(&d_hn, N * kHD, "d_hn");
@@ -316,7 +375,7 @@
             check_hip(hipHostMalloc(&h_ple_pinned, N * kPleDim * sizeof(float)), "h_ple_pinned");
         }
         if (!h_argmax_pinned) check_hip(hipHostMalloc(&h_argmax_pinned, N * sizeof(int)), "h_argmax_pinned");
-        check_hip(hipStreamSynchronize(stream), "init sync");
+        sync_stream_query_first(stream, "init sync");
         universal_graph_buckets.invalidate(stream);
 
         // Wave 18 (Muse #12 L2_PF): build per-layer dense-weight prefetch ranges if STRATA_MIX_L2_PF > 0.
@@ -359,7 +418,7 @@
 
     void apply_dense_lora_list(const std::vector<DenseLoraGpu>& list, const float* d_in,
                                float* d_z_buf, float* d_out, int T, int N_out, int K_in, hipStream_t st) const {
-        if (list.empty()) return;
+        if (list.empty() || !d_in || !d_out || T <= 0 || N_out <= 0 || K_in <= 0) return;
         strata::kernels::StrataMixLoraSlotArg f16_slots[strata::kernels::kMixLoraBatchMaxSlots];
         int n_f16 = 0;
         auto flush_f16 = [&]() {
@@ -406,8 +465,10 @@
     void apply_gdn_qkv_z_lora(const LayerLoraGpu& layer, const float* d_in,
                               float* d_z_buf, float* d_out_qkv, float* d_out_z,
                               int T, int N_qkv, int N_z, int K_in, hipStream_t st) const {
+        if (!d_in || !d_out_qkv || !d_out_z || T <= 0 || N_qkv <= 0 || N_z <= 0 || K_in <= 0) return;
         if (layer.shared_a_pair) {
-            for (size_t i = 0; i < layer.gdn_qkv.size(); ++i) {
+            const size_t pair_n = std::min(layer.gdn_qkv.size(), layer.gdn_z.size());
+            for (size_t i = 0; i < pair_n; ++i) {
                 const auto& q = layer.gdn_qkv[i];
                 const auto& z = layer.gdn_z[i];
                 if ((q.scale == 0.0f && z.scale == 0.0f) || q.rank <= 0) continue;
@@ -448,6 +509,7 @@
     void apply_moe_gate_up_lora(const LayerLoraGpu& layer, const float* d_in_x,
                                 const int32_t* d_ids, float* d_gu_buf,
                                 int T, int top_k, hipStream_t st) const {
+        if (!d_in_x || !d_ids || !d_gu_buf || T <= 0 || top_k <= 0) return;
         auto run_gu_list = [&](const std::vector<DenseLoraGpu>& list, bool is_up) {
             strata::kernels::StrataMixLoraQ8SlotArg q8_slots[strata::kernels::kMixLoraBatchMaxSlots];
             int n_q8 = 0;
@@ -490,6 +552,7 @@
     void apply_moe_down_lora(const LayerLoraGpu& layer, const float* d_gu_buf,
                              const int32_t* d_ids, float* d_dn_buf,
                              int T, int top_k, hipStream_t st) const {
+        if (!d_gu_buf || !d_ids || !d_dn_buf || T <= 0 || top_k <= 0) return;
         for (const auto& mp : layer.moe_down) {
             if (mp.scale == 0.0f || mp.rank < 1 || mp.rank > 64) continue;
             if (mp.is_q8_0) {
@@ -508,6 +571,10 @@
     }
 
     bool load_lora(const std::string& lhl_path, float user_scale, std::string& err) {
+        if (!std::isfinite(user_scale)) {
+            err = "non-finite LoRA user_scale";
+            return false;
+        }
         const int adapter_id = loaded_lora_count;
         size_t added_bytes = 0;
         auto upload_u16 = [&](const std::vector<uint16_t>& v, const char* tag) -> uint16_t* {
@@ -539,20 +606,30 @@
             return dst;
         };
         auto ensure_lm_head_z = [&](int rank) {
-            if (rank <= lora_z_cap) return;
+            if (rank <= 0 || rank <= lora_z_cap) return;
             if (d_lora_z) { (void)hipFree(d_lora_z); d_lora_z = nullptr; }
             const int cap = std::max(64, rank);
-            const size_t z_bytes = static_cast<size_t>(kMaxN) * static_cast<size_t>(cap) * sizeof(float);
+            const size_t elems = static_cast<size_t>(kMaxN) * static_cast<size_t>(cap);
+            if (elems > std::numeric_limits<size_t>::max() / sizeof(float)) {
+                std::fprintf(stderr, "ERROR: d_lora_z size overflow\n");
+                std::exit(1);
+            }
+            const size_t z_bytes = elems * sizeof(float);
             check_hip(hipMalloc(&d_lora_z, z_bytes), "d_lora_z");
             lora_z_cap = cap;
             added_bytes += z_bytes;
         };
         auto ensure_layer_z = [&](int rank) {
-            if (rank <= layer_lora_z_cap) return;
+            if (rank <= 0 || rank <= layer_lora_z_cap) return;
             if (d_layer_lora_z) { (void)hipFree(d_layer_lora_z); d_layer_lora_z = nullptr; }
             if (d_layer_lora_z2) { (void)hipFree(d_layer_lora_z2); d_layer_lora_z2 = nullptr; }
             const int cap = std::max(512, rank);
-            const size_t lz_bytes = static_cast<size_t>(kMaxN) * static_cast<size_t>(cap) * sizeof(float);
+            const size_t elems = static_cast<size_t>(kMaxN) * static_cast<size_t>(cap);
+            if (elems > std::numeric_limits<size_t>::max() / sizeof(float)) {
+                std::fprintf(stderr, "ERROR: d_layer_lora_z size overflow\n");
+                std::exit(1);
+            }
+            const size_t lz_bytes = elems * sizeof(float);
             check_hip(hipMalloc(&d_layer_lora_z, lz_bytes), "d_layer_lora_z");
             check_hip(hipMalloc(&d_layer_lora_z2, lz_bytes), "d_layer_lora_z2");
             layer_lora_z_cap = cap;
@@ -839,21 +916,29 @@
 
     int active_lora_count() const {
         if (loaded_lora_count <= 0) return 0;
-        std::vector<uint8_t> active(static_cast<size_t>(loaded_lora_count), 0);
+        static constexpr size_t kStackAdapters = 64;
+        uint8_t active_stack[kStackAdapters] = {};
+        std::vector<uint8_t> active_heap;
+        uint8_t* active_ptr = active_stack;
+        const size_t n_adapters = static_cast<size_t>(loaded_lora_count);
+        if (n_adapters > kStackAdapters) {
+            active_heap.assign(n_adapters, 0);
+            active_ptr = active_heap.data();
+        }
         auto scan_vec = [&](const std::vector<DenseLoraGpu>& v) {
             for (const auto& e : v) {
                 if (e.scale == 0.0f || e.rank <= 0) continue;
                 if (!(e.is_q8_0 ? (e.A_q8 && e.B_q8) : (e.A && e.B))) continue;
                 if (e.adapter_id >= 0 && e.adapter_id < loaded_lora_count) {
-                    active[static_cast<size_t>(e.adapter_id)] = 1;
+                    active_ptr[static_cast<size_t>(e.adapter_id)] = 1;
                 }
             }
         };
         scan_vec(lm_head_loras);
         for (const auto& L : layer_loras) L.for_each_vec(scan_vec);
         int n_active = 0;
-        for (uint8_t flag : active) {
-            if (flag) ++n_active;
+        for (size_t i = 0; i < n_adapters; ++i) {
+            if (active_ptr[i]) ++n_active;
         }
         return n_active;
     }

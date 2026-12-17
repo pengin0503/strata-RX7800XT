@@ -15,7 +15,7 @@
 
         void release_gpu() noexcept {
             if (gpu_arena) {
-                (void)hipFree(gpu_arena);
+                if (hipFree(gpu_arena) != hipSuccess) (void)hipGetLastError();
                 gpu_arena = nullptr;
             }
             gpu_cap = 0;
@@ -25,7 +25,7 @@
 
         void release_host() noexcept {
             if (host_arena) {
-                (void)hipHostFree(host_arena);
+                if (hipHostFree(host_arena) != hipSuccess) (void)hipGetLastError();
                 host_arena = nullptr;
             }
             host_cap = 0;
@@ -51,19 +51,19 @@
 
         const bool use_pf_combine = env_flag_default_on("STRATA_MIX_PF_COMBINE");
         const bool use_pf_gpu_router = env_flag_enabled("STRATA_MIX_PF_GPU_ROUTER");
-        const char* compact = std::getenv("STRATA_MIX_PF_COMPACT_WORKSPACE");
         const strata::mix::PrefillWorkspace pf_ws{
-            compact && compact[0] == '1' && compact[1] == '\0',
+            env_flag_enabled("STRATA_MIX_PF_COMPACT_WORKSPACE"),
             use_pf_fuse, use_pf_combine, use_pf_gpu_router, has_layer_lora};
         const bool use_dyn_ubatch = (max_chunk < 0) || env_flag_enabled("STRATA_MIX_DYNAMIC_UBATCH");
         const bool reuse_pf_ws = env_flag_default_on("STRATA_MIX_PF_REUSE_WORKSPACE");
         size_t gpu_retain_cap_b = strata::mix::PrefillWorkspaceReusePolicy::kDefaultGpuRetainCapBytes;
-        if (const char* retain_env = std::getenv("STRATA_MIX_PF_GPU_RETAIN_MIB")) {
-            char* endp = nullptr;
-            const unsigned long long mib = std::strtoull(retain_env, &endp, 10);
-            if (endp != retain_env) {
-                gpu_retain_cap_b = static_cast<size_t>(mib) * 1024ULL * 1024ULL;
-            }
+        int64_t retain_mib = 0;
+        if (parse_env_i64(std::getenv("STRATA_MIX_PF_GPU_RETAIN_MIB"), retain_mib) && retain_mib >= 0) {
+            constexpr uint64_t kBytesPerMiB = 1024ULL * 1024ULL;
+            const uint64_t mib_u = static_cast<uint64_t>(retain_mib);
+            gpu_retain_cap_b = (mib_u > std::numeric_limits<size_t>::max() / kBytesPerMiB)
+                                   ? std::numeric_limits<size_t>::max()
+                                   : static_cast<size_t>(mib_u * kBytesPerMiB);
         }
         const bool use_wmma_64x32 = env_flag_enabled("STRATA_MIX_WMMA_64X32");
         const bool use_pf_hc_fuse = env_flag_default_on("STRATA_MIX_PF_HC_FUSE");
@@ -117,7 +117,11 @@
         const int Cmax = std::min(total_n, std::max(1, eff_chunk));
 
         hipblasHandle_t blas = pf_blas;
-        (void)hipblasSetStream(blas, stream);
+        if (!blas || !stream || hipblasSetStream(blas, stream) != HIPBLAS_STATUS_SUCCESS) {
+            (void)hipGetLastError();
+            std::fprintf(stderr, "ERROR: pf hipblasSetStream failed\n");
+            std::exit(1);
+        }
 
         const size_t C = static_cast<size_t>(Cmax);
         // Double-buffered host embedding + PLE staging overlap (default ON for multi-chunk prefill;
@@ -303,6 +307,7 @@
 
         const float alpha = 1.0f, beta = 0.0f;
         auto f16_gemm_pre = [&](const uint16_t* d_w_f16, const uint16_t* d_in_f16, float* d_out_f32, int M_rows, int N_out, int K_in) {
+            if (!d_w_f16 || !d_in_f16 || !d_out_f32 || M_rows <= 0 || N_out <= 0 || K_in <= 0) return;
             if (((N_out >= 64 && (N_out & 63) == 0) || (use_wmma_64x32 && N_out >= 32 && (N_out & 31) == 0)) && (K_in & 31) == 0) {
                 strata::kernels::mix_f16_wmma_gemm_f32(d_in_f16, d_w_f16, d_out_f32, M_rows, N_out, K_in, stream);
                 return;
@@ -315,15 +320,18 @@
                 d_out_f32, HIP_R_32F, N_out,
                 HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
             if (st != HIPBLAS_STATUS_SUCCESS) {
+                (void)hipGetLastError();
                 std::fprintf(stderr, "ERROR: hipblasGemmEx(FP16) failed (%d)\n", static_cast<int>(st));
                 std::exit(1);
             }
         };
         auto f16_gemm = [&](const uint16_t* d_w_f16, const float* d_in_f32, float* d_out_f32, int M_rows, int N_out, int K_in) {
+            if (!d_w_f16 || !d_in_f32 || !d_out_f32 || M_rows <= 0 || N_out <= 0 || K_in <= 0) return;
             strata::kernels::mix_f32_to_f16_f32(d_in_f32, p_x_bf16, M_rows * K_in, stream);
             f16_gemm_pre(d_w_f16, p_x_bf16, d_out_f32, M_rows, N_out, K_in);
         };
         auto bf16_gemm = [&](const uint16_t* d_w_bf16, const float* d_in_f32, float* d_out_f32, int M_rows, int N_out, int K_in) {
+            if (!d_w_bf16 || !d_in_f32 || !d_out_f32 || M_rows <= 0 || N_out <= 0 || K_in <= 0) return;
             if (N_out <= 16 && (K_in & 3) == 0) {
                 strata::kernels::mix_bf16_gemm_small_n_f32(d_w_bf16, d_in_f32, d_out_f32, M_rows, N_out, K_in, stream);
                 return;
@@ -344,7 +352,7 @@
         auto pf_dense_lora_add = [&](const uint16_t* d_A_f16, const uint16_t* d_B_f16,
                                      const float* d_in_f32, float* d_out_f32,
                                      int M_rows, int N_out, int R, int K_in, float scale) {
-            if (!d_A_f16 || !d_B_f16 || R <= 0 || scale == 0.0f) return;
+            if (!d_A_f16 || !d_B_f16 || !d_in_f32 || !d_out_f32 || M_rows <= 0 || N_out <= 0 || K_in <= 0 || R <= 0 || scale == 0.0f) return;
             strata::kernels::mix_f32_to_f16_f32(d_in_f32, p_x_bf16, M_rows * K_in, stream);
             const float a1 = 1.0f, b0 = 0.0f, b1 = 1.0f;
             hipblasStatus_t st_a = hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
@@ -354,6 +362,7 @@
                           p_lora_z, HIP_R_32F, R,
                           HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
             if (st_a != HIPBLAS_STATUS_SUCCESS) {
+                (void)hipGetLastError();
                 std::fprintf(stderr, "ERROR: pf_dense_lora_add hipblasGemmEx(A) failed (%d)\n", static_cast<int>(st_a));
                 std::exit(1);
             }
@@ -365,6 +374,7 @@
                           d_out_f32, HIP_R_32F, N_out,
                           HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
             if (st_b != HIPBLAS_STATUS_SUCCESS) {
+                (void)hipGetLastError();
                 std::fprintf(stderr, "ERROR: pf_dense_lora_add hipblasGemmEx(B) failed (%d)\n", static_cast<int>(st_b));
                 std::exit(1);
             }
@@ -409,7 +419,7 @@
             for (int i = 0; i < c_n; ++i) {
                 model.embed_row_f32(ids[c_off + i], h_emb_p[buf_idx] + static_cast<size_t>(i) * kD);
             }
-            if (has_ple) {
+            if (has_ple && ple_table) {
                 std::string perr;
                 int32_t chunk_ctx[2] = {init_ple_ctx[0], init_ple_ctx[1]};
                 if (c_off >= 2) {
@@ -449,7 +459,7 @@
             if (use_pf_async_ple) {
                 if (prefetch_thr.joinable()) prefetch_thr.join();
             } else {
-                if (h2d_recorded[0]) check_hip(hipEventSynchronize(ev_h2d[0]), "pf wait h2d[0]");
+                if (h2d_recorded[0]) sync_event_query_first(ev_h2d[0], "pf wait h2d[0]");
                 prep_chunk_host(off0, n, 0);
                 cur_buf = 0;
             }
@@ -468,7 +478,13 @@
                 // thread never stalls before enqueueing the current chunk's GPU layer kernels.
                 prefetch_thr = std::thread([&, next_off, next_n, next_buf, wait_next_h2d]() {
                     if (wait_next_h2d) {
-                        check_hip(hipEventSynchronize(ev_h2d[next_buf]), "pf wait next h2d");
+                        const hipError_t eq = hipEventQuery(ev_h2d[next_buf]);
+                        if (eq == hipErrorNotReady) {
+                            check_hip(hipEventSynchronize(ev_h2d[next_buf]), "pf wait next h2d");
+                        } else if (eq != hipSuccess) {
+                            (void)hipGetLastError();
+                            check_hip(eq, "pf wait next h2d");
+                        }
                     }
                     prep_chunk_host(next_off, next_n, next_buf);
                 });
@@ -533,6 +549,7 @@
                     strata::q4lite::GdnWeights gw{L.gdn.conv, L.gdn.ssm_a, L.gdn.dt_bias, L.gdn.norm};
                     runtime_err_.clear();
                     if (!strata::q4lite::gdn_run(gdn_shape, gw, gdn_states[il], pf_gdn_sc, p_qkv, p_z, p_a, p_b, n, p_mout, stream, runtime_err_)) {
+                        (void)hipGetLastError();
                         std::fprintf(stderr, "ERROR: gdn_run pf L%d: %s\n", il, runtime_err_.c_str());
                         std::exit(1);
                     }
@@ -565,6 +582,7 @@
                     strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
                     runtime_err_.clear();
                     if (!strata::q4lite::attn_run(attn_shape, aw, attn_states[il], pf_attn_sc, p_qkv, p_k, p_v, p_ix, n, pos, p_mout, stream, runtime_err_)) {
+                        (void)hipGetLastError();
                         std::fprintf(stderr, "ERROR: attn_run pf L%d: %s\n", il, runtime_err_.c_str());
                         std::exit(1);
                     }
@@ -623,6 +641,7 @@
                         kNExp, n, kD, &alpha,
                         L.moe.gate, kD, p_x, kD, &beta, p_rlog, kNExp);
                     if (st != HIPBLAS_STATUS_SUCCESS) {
+                        (void)hipGetLastError();
                         std::fprintf(stderr, "ERROR: hipblasSgemm router failed (%d)\n", static_cast<int>(st));
                         std::exit(1);
                     }
@@ -652,7 +671,12 @@
                         check_hip(hipMemcpyAsync(h_rw_p, p_rw, static_cast<size_t>(M_slots) * sizeof(float), hipMemcpyDeviceToHost, stream), "pf rw D2H");
                     }
                     check_hip(hipEventRecord(ev_route_d2h, stream), "pf record ev_route_d2h");
-                    check_hip(hipEventSynchronize(ev_route_d2h), "pf wait ev_route_d2h");
+                    if (const hipError_t eq = hipEventQuery(ev_route_d2h); eq == hipErrorNotReady) {
+                        check_hip(hipEventSynchronize(ev_route_d2h), "pf wait ev_route_d2h");
+                    } else if (eq != hipSuccess) {
+                        (void)hipGetLastError();
+                        check_hip(eq, "pf wait ev_route_d2h");
+                    }
 
                     std::memset(exp_cnt, 0, sizeof(exp_cnt));
                     for (int s = 0; s < M_slots; ++s) {
@@ -779,7 +803,12 @@
                 ple_ctx[1] = ids[0];
             }
         }
-        check_hip(hipStreamSynchronize(stream), "pf final sync");
+        if (const hipError_t sq = hipStreamQuery(stream); sq == hipErrorNotReady) {
+            check_hip(hipStreamSynchronize(stream), "pf final sync");
+        } else if (sq != hipSuccess) {
+            (void)hipGetLastError();
+            check_hip(sq, "pf final sync");
+        }
 
         if (ev_route_d2h) (void)hipEventDestroy(ev_route_d2h);
         if (ev_h2d[0]) (void)hipEventDestroy(ev_h2d[0]);

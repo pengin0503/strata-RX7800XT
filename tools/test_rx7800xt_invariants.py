@@ -28,28 +28,38 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HIP_DIR = ROOT / "engine" / "src" / "inkling2" / "hip"
 
+_PACK_F = struct.Struct("<f").pack
+_UNPACK_F = struct.Struct("<f").unpack
+_PACK_E = struct.Struct("<e").pack
+_UNPACK_H = struct.Struct("<H").unpack
+
+# Precompute all 65,536 FP16 bit patterns -> Python float once at import (~2ms).
+_F16_TO_F32: tuple[float, ...] = struct.unpack(
+    "<65536e", struct.pack("<65536H", *range(65536))
+)
+
 
 def f32_to_f16_bits(val: float) -> int:
-    return struct.unpack("<H", struct.pack("<e", val))[0]
+    return _UNPACK_H(_PACK_E(val))[0]
 
 
 def f16_bits_to_f32(bits: int) -> float:
-    return struct.unpack("<e", struct.pack("<H", bits & 0xFFFF))[0]
+    return _F16_TO_F32[bits & 0xFFFF]
 
 
 def h2_pack(a: float, b: float) -> int:
-    return f32_to_f16_bits(a) | (f32_to_f16_bits(b) << 16)
+    return _UNPACK_H(_PACK_E(a))[0] | (_UNPACK_H(_PACK_E(b))[0] << 16)
 
 
 def h2_mul(x: int, y: int) -> int:
-    a0 = f16_bits_to_f32(x & 0xFFFF) * f16_bits_to_f32(y & 0xFFFF)
-    a1 = f16_bits_to_f32((x >> 16) & 0xFFFF) * f16_bits_to_f32((y >> 16) & 0xFFFF)
-    return h2_pack(a0, a1)
+    a0 = _F16_TO_F32[x & 0xFFFF] * _F16_TO_F32[y & 0xFFFF]
+    a1 = _F16_TO_F32[(x >> 16) & 0xFFFF] * _F16_TO_F32[(y >> 16) & 0xFFFF]
+    return _UNPACK_H(_PACK_E(a0))[0] | (_UNPACK_H(_PACK_E(a1))[0] << 16)
 
 
 # ---- models of the gfx1101 GSQ-RCO decode limbs (brief 3) ----
 def f32(x: float) -> float:
-    return struct.unpack("<f", struct.pack("<f", x))[0]
+    return _UNPACK_F(_PACK_F(x))[0]
 
 
 def h16_bits(x: float) -> int:
@@ -60,24 +70,42 @@ def h16_bits(x: float) -> int:
         return 0x7C00
     if x < -65504.0:
         return 0xFC00
-    return struct.unpack("<H", struct.pack("<e", x))[0]
+    return _UNPACK_H(_PACK_E(x))[0]
 
 
 def h16_val(bits: int) -> float:
-    return struct.unpack("<e", struct.pack("<H", bits & 0xFFFF))[0]
+    return _F16_TO_F32[bits & 0xFFFF]
 
 
 def v_perm_b32(s0: int, s1: int, sel: int) -> int:
     """AMD v_perm_b32: output byte i = byte (sel.b_i & 7) of {s1.b0..b3, s0.b0..b3}; bit 7 sign-extends."""
-    src = [(s1 >> (8 * i)) & 0xFF for i in range(4)] + [(s0 >> (8 * i)) & 0xFF for i in range(4)]
-    out = 0
-    for i in range(4):
-        b = (sel >> (8 * i)) & 0xFF
-        v = src[b & 7]
-        if b & 0x80:
-            v = 0xFF if (v & 0x80) else 0x00
-        out |= v << (8 * i)
-    return out
+    src = (
+        s1 & 0xFF,
+        (s1 >> 8) & 0xFF,
+        (s1 >> 16) & 0xFF,
+        (s1 >> 24) & 0xFF,
+        s0 & 0xFF,
+        (s0 >> 8) & 0xFF,
+        (s0 >> 16) & 0xFF,
+        (s0 >> 24) & 0xFF,
+    )
+    b0 = sel & 0xFF
+    v0 = src[b0 & 7]
+    if b0 & 0x80:
+        v0 = 0xFF if (v0 & 0x80) else 0x00
+    b1 = (sel >> 8) & 0xFF
+    v1 = src[b1 & 7]
+    if b1 & 0x80:
+        v1 = 0xFF if (v1 & 0x80) else 0x00
+    b2 = (sel >> 16) & 0xFF
+    v2 = src[b2 & 7]
+    if b2 & 0x80:
+        v2 = 0xFF if (v2 & 0x80) else 0x00
+    b3 = (sel >> 24) & 0xFF
+    v3 = src[b3 & 7]
+    if b3 & 0x80:
+        v3 = 0xFF if (v3 & 0x80) else 0x00
+    return v0 | (v1 << 8) | (v2 << 16) | (v3 << 24)
 
 
 # kvalues_iq4nl: the 16-entry non-linear IQ4_NL / IQ4_XS codebook
@@ -100,8 +128,18 @@ def s8(x: int, i: int) -> int:
 
 def signs8(s7: int) -> int:
     """ink_iq_signs8(): the 8th sign bit of a 28-bit IQ2_XXS / IQ3_XXS sign field is the parity of the 7 stored bits."""
-    return s7 | ((bin(s7).count("1") & 1) << 7)
+    return s7 | ((s7.bit_count() & 1) << 7)
 
+
+_FILE_TEXT_CACHE: dict[Path, str] = {}
+
+
+def _read_text_cached(path: Path, *, errors: str = "strict") -> str:
+    cached = _FILE_TEXT_CACHE.get(path)
+    if cached is None:
+        cached = path.read_text(encoding="utf-8", errors=errors)
+        _FILE_TEXT_CACHE[path] = cached
+    return cached
 
 
 class TestIQ3SBranchlessSignProof(unittest.TestCase):
@@ -177,8 +215,19 @@ class TestGfx1101GsqRcoDecodeEquivalence(unittest.TestCase):
     by db^2; that is the regression the last test below pins.
     """
 
-    def setUp(self):
-        self.codecs = (HIP_DIR / "ink_hip_codecs.hip.h").read_text(encoding="utf-8")
+    codecs: str = ""
+    iq_grids_txt: str = ""
+    grid32: list[int] = []
+    grid64: list[int] = []
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.codecs = _read_text_cached(HIP_DIR / "ink_hip_codecs.hip.h")
+        cls.iq_grids_txt = _read_text_cached(
+            ROOT / "engine" / "src" / "inkling2" / "cuda" / "ink_iq_grids.cuh"
+        )
+        cls.grid32 = cls._grid("kHipIq3XxsGrid", cls.codecs)
+        cls.grid64 = cls._grid("kInkIq2XxsGrid", cls.iq_grids_txt, r"0x[0-9a-fA-F]+ull")
 
     @staticmethod
     def _pack(a: float, b: float) -> int:
@@ -192,52 +241,121 @@ class TestGfx1101GsqRcoDecodeEquivalence(unittest.TestCase):
 
     def test_iq4nl_vperm_codebook_is_exhaustively_exact(self):
         # every 4-byte pattern of 4-bit codes, both nibble halves: 3 v_perm_b32 == table lookup
+        iq4nl = IQ4NL
+        perm4 = iq4nl_perm4
+        assert_eq = self.assertEqual
         for a in range(16):
+            ea = iq4nl[a]
             for b in range(16):
+                eb = iq4nl[b]
+                ab = a | (b << 8)
                 for c in range(16):
+                    ec = iq4nl[c]
+                    abc = ab | (c << 16)
                     for d in range(16):
-                        word = a | (b << 8) | (c << 16) | (d << 24)
-                        got = iq4nl_perm4(word)
-                        self.assertEqual(s8(got, 0), IQ4NL[a])
-                        self.assertEqual(s8(got, 1), IQ4NL[b])
-                        self.assertEqual(s8(got, 2), IQ4NL[c])
-                        self.assertEqual(s8(got, 3), IQ4NL[d])
+                        got = perm4(abc | (d << 24))
+                        v0 = got & 0xFF
+                        v1 = (got >> 8) & 0xFF
+                        v2 = (got >> 16) & 0xFF
+                        v3 = (got >> 24) & 0xFF
+                        if (v0 - 256 if v0 & 0x80 else v0) != ea:
+                            assert_eq(s8(got, 0), ea)
+                        if (v1 - 256 if v1 & 0x80 else v1) != eb:
+                            assert_eq(s8(got, 1), eb)
+                        if (v2 - 256 if v2 & 0x80 else v2) != ec:
+                            assert_eq(s8(got, 2), ec)
+                        if (v3 - 256 if v3 & 0x80 else v3) != iq4nl[d]:
+                            assert_eq(s8(got, 3), iq4nl[d])
         # the high-nibble limb uses (word >> 4) with no mask: only bits 0..3 of each byte may be read
         for v in range(256):
             q = v | (v << 8) | (v << 16) | (v << 24)
-            self.assertEqual(s8(iq4nl_perm4(q), 0), IQ4NL[v & 15])
-            self.assertEqual(s8(iq4nl_perm4(q >> 4), 0), IQ4NL[v >> 4])
+            assert_eq(s8(perm4(q), 0), iq4nl[v & 15])
+            assert_eq(s8(perm4(q >> 4), 0), iq4nl[v >> 4])
 
     def test_iq4nl_fast_chunk_is_bit_identical_to_generic_decode(self):
         rng = random.Random(20261203)
+        iq4nl_f = tuple(float(v) for v in IQ4NL)
+        f16_lut = _F16_TO_F32
+        pack_f = _PACK_F
+        unpack_f = _UNPACK_F
+        pack_e = _PACK_E
+        unpack_h = _UNPACK_H
+        perm4 = iq4nl_perm4
+
+        def _h16(x: float) -> int:
+            if x != x:
+                return 0x7E00
+            if x > 65504.0:
+                return 0x7C00
+            if x < -65504.0:
+                return 0xFC00
+            return unpack_h(pack_e(x))[0]
 
         def generic(blk: bytes, in32: int, ext: float) -> list[int]:
             # hip_gguf_decode_8_f16 t == 20
-            d = f32(f16_bits_to_f32(int.from_bytes(blk[0:2], "little")) * ext)
+            d = unpack_f(pack_f(f16_lut[blk[0] | (blk[1] << 8)] * ext))[0]
             qp = 2 + (in32 & 15)
             qsh = 0 if in32 < 16 else 4
-            w = [f32(float(IQ4NL[(blk[qp + k] >> qsh) & 15]) * d) for k in range(8)]
-            return [self._pack(w[0], w[1]), self._pack(w[2], w[3]), self._pack(w[4], w[5]), self._pack(w[6], w[7])]
+            w0 = unpack_f(pack_f(iq4nl_f[(blk[qp] >> qsh) & 15] * d))[0]
+            w1 = unpack_f(pack_f(iq4nl_f[(blk[qp + 1] >> qsh) & 15] * d))[0]
+            w2 = unpack_f(pack_f(iq4nl_f[(blk[qp + 2] >> qsh) & 15] * d))[0]
+            w3 = unpack_f(pack_f(iq4nl_f[(blk[qp + 3] >> qsh) & 15] * d))[0]
+            w4 = unpack_f(pack_f(iq4nl_f[(blk[qp + 4] >> qsh) & 15] * d))[0]
+            w5 = unpack_f(pack_f(iq4nl_f[(blk[qp + 5] >> qsh) & 15] * d))[0]
+            w6 = unpack_f(pack_f(iq4nl_f[(blk[qp + 6] >> qsh) & 15] * d))[0]
+            w7 = unpack_f(pack_f(iq4nl_f[(blk[qp + 7] >> qsh) & 15] * d))[0]
+            return [
+                _h16(w0) | (_h16(w1) << 16),
+                _h16(w2) | (_h16(w3) << 16),
+                _h16(w4) | (_h16(w5) << 16),
+                _h16(w6) | (_h16(w7) << 16),
+            ]
 
         def fast(blk: bytes, in32: int, ext: float) -> list[int]:
             # the new limb: 4 x uint16 NT loads, v_perm_b32 codebook, code * d in FP32, one FP16 pack
-            d = f32(f16_bits_to_f32(int.from_bytes(blk[0:2], "little")) * ext)
+            d = unpack_f(pack_f(f16_lut[blk[0] | (blk[1] << 8)] * ext))[0]
             boff = 2 + (in32 & 15)
             q0 = int.from_bytes(blk[boff:boff + 4], "little")
             q1 = int.from_bytes(blk[boff + 4:boff + 8], "little")
             n0 = q0 if in32 < 16 else q0 >> 4
             n1 = q1 if in32 < 16 else q1 >> 4
-            cb = iq4nl_perm4(n0)
-            cb2 = iq4nl_perm4(n1)
-            w = [f32(float(s8(cb, i)) * d) for i in range(4)] + [f32(float(s8(cb2, i)) * d) for i in range(4)]
-            return [self._pack(w[0], w[1]), self._pack(w[2], w[3]), self._pack(w[4], w[5]), self._pack(w[6], w[7])]
+            cb = perm4(n0)
+            cb2 = perm4(n1)
+            b0 = cb & 0xFF
+            b1 = (cb >> 8) & 0xFF
+            b2 = (cb >> 16) & 0xFF
+            b3 = (cb >> 24) & 0xFF
+            b4 = cb2 & 0xFF
+            b5 = (cb2 >> 8) & 0xFF
+            b6 = (cb2 >> 16) & 0xFF
+            b7 = (cb2 >> 24) & 0xFF
+            w0 = unpack_f(pack_f(float(b0 - 256 if b0 & 0x80 else b0) * d))[0]
+            w1 = unpack_f(pack_f(float(b1 - 256 if b1 & 0x80 else b1) * d))[0]
+            w2 = unpack_f(pack_f(float(b2 - 256 if b2 & 0x80 else b2) * d))[0]
+            w3 = unpack_f(pack_f(float(b3 - 256 if b3 & 0x80 else b3) * d))[0]
+            w4 = unpack_f(pack_f(float(b4 - 256 if b4 & 0x80 else b4) * d))[0]
+            w5 = unpack_f(pack_f(float(b5 - 256 if b5 & 0x80 else b5) * d))[0]
+            w6 = unpack_f(pack_f(float(b6 - 256 if b6 & 0x80 else b6) * d))[0]
+            w7 = unpack_f(pack_f(float(b7 - 256 if b7 & 0x80 else b7) * d))[0]
+            return [
+                _h16(w0) | (_h16(w1) << 16),
+                _h16(w2) | (_h16(w3) << 16),
+                _h16(w4) | (_h16(w5) << 16),
+                _h16(w6) | (_h16(w7) << 16),
+            ]
 
+        choices_in32 = (0, 8, 16, 24)
         for _ in range(20_000):
             blk = bytes(rng.randrange(256) for _ in range(18))
-            in32 = rng.choice([0, 8, 16, 24])
+            in32 = rng.choice(choices_in32)
             ext = rng.choice([1.0, 0.5, 0.375, 1.0625, 1.0 / 3.0, rng.uniform(0.01, 4.0)])
-            self.assertEqual(fast(blk, in32, ext), generic(blk, in32, ext),
-                             f"IQ4_NL chunk mismatch blk={blk.hex()} in32={in32} ext={ext}")
+            g_res = generic(blk, in32, ext)
+            f_res = fast(blk, in32, ext)
+            if f_res != g_res:
+                self.assertEqual(
+                    f_res, g_res,
+                    f"IQ4_NL chunk mismatch blk={blk.hex()} in32={in32} ext={ext}",
+                )
 
     def test_iq2_iq3_xxs_extractions_match_generic_decode(self):
         rng = random.Random(20261204)
@@ -255,7 +373,7 @@ class TestGfx1101GsqRcoDecodeEquivalence(unittest.TestCase):
                 s16 = (word >> (8 * byte_off)) & 0xFFFF
                 self.assertEqual((s16 >> shift) & 127, (word >> (7 * l)) & 127)
         # 3. parity byte: the table the generic IQ3_XXS branch reads is s7 | (popcount(s7) & 1) << 7
-        txt = (ROOT / "engine" / "src" / "inkling2" / "cuda" / "ink_iq_grids.cuh").read_text(encoding="utf-8")
+        txt = self.iq_grids_txt
         m = re.search(r"kInkKsignsIq2\[[^\]]*\]\s*=\s*\{(.*?)\};", txt, re.DOTALL)
         ksigns = [int(v) for v in re.findall(r"\b\d+\b", m.group(1))]
         self.assertEqual(len(ksigns), 128)
@@ -265,8 +383,8 @@ class TestGfx1101GsqRcoDecodeEquivalence(unittest.TestCase):
         for s7 in range(128):
             self.assertEqual(signs8(s7), ksigns[s7], f"sign byte {s7}")
         # 4. the LDS LUT conversion keeps the codebook byte order (low byte = first column)
-        grid32 = self._grid("kHipIq3XxsGrid", self.codecs)
-        grid64 = self._grid("kInkIq2XxsGrid", txt, r"0x[0-9a-fA-F]+ull")
+        grid32 = self.grid32
+        grid64 = self.grid64
         self.assertEqual(len(grid32), 256)
         self.assertEqual(len(grid64), 256)
         rng = random.Random(7)
@@ -305,9 +423,8 @@ class TestGfx1101GsqRcoDecodeEquivalence(unittest.TestCase):
         with fmaf(dot, db, acc) -- the shipped IQ3_S decode form. hip_gguf_decode_8_f16 instead rounds (codebook * db) to
         FP16 per weight, so the only difference is that rounding: |fast - generic| <= 2^-11 * sum|w*x| (FP16 unit
         roundoff). Check the source shape (scale applied once, no per-weight LUT scale) and the numerical bound."""
-        txt = (ROOT / "engine" / "src" / "inkling2" / "cuda" / "ink_iq_grids.cuh").read_text(encoding="utf-8")
-        grid32 = self._grid("kHipIq3XxsGrid", self.codecs)
-        grid64 = self._grid("kInkIq2XxsGrid", txt, r"0x[0-9a-fA-F]+ull")
+        grid32 = self.grid32
+        grid64 = self.grid64
 
         # the block scale is applied once, on the lane dot: no h2_mul / h2_splat in either w13 decode limb
         direct = self.codecs[self.codecs.index("k_moe_direct_w13_situ("):self.codecs.index("__device__ __forceinline__ float w13_row_dot")]
@@ -316,39 +433,71 @@ class TestGfx1101GsqRcoDecodeEquivalence(unittest.TestCase):
         self.assertGreaterEqual(self.codecs.count("acc = fmaf(dot, db, acc);"), 6)
 
         rng = random.Random(20261205)
+        f16_lut = _F16_TO_F32
+        pack_f = _PACK_F
+        unpack_f = _UNPACK_F
+        pack_e = _PACK_E
+        unpack_h = _UNPACK_H
+        ext_choices = (1.0, 0.5, 0.75, 1.25, 1.0 / 3.0, 2.0)
+        rng_choice = rng.choice
+        rng_randrange = rng.randrange
+        rng_uniform = rng.uniform
+
         for name, grid, scale in (("IQ3_XXS", grid32, 0.5), ("IQ2_XXS", grid64, 0.25)):
+            scale_f = unpack_f(pack_f(scale))[0]
+            # Pre-unpack the 8 byte magnitudes per grid entry
+            grid_bytes = [tuple(float((g >> (8 * j)) & 255) for j in range(8)) for g in grid]
             worst = 0.0
             for _ in range(40_000):
-                ext = rng.choice([1.0, 0.5, 0.75, 1.25, 1.0 / 3.0, 2.0])
-                d = h16_val((rng.randrange(1 << 16) & 0x03FF) | 0x0C00)   # a plausible per-block FP16 scale
-                s = rng.randrange(16)
-                db = f32(f32(f32(d * f32(0.5 + s)) * f32(scale)) * f32(ext))
-                g = grid[rng.randrange(256)]
-                sg = rng.randrange(256)
-                vals = [(-((g >> (8 * j)) & 255) if (sg >> j) & 1 else ((g >> (8 * j)) & 255)) for j in range(8)]
-                x = [h16_val(h16_bits(rng.uniform(-2.0, 2.0))) for _ in range(8)]
+                ext = rng_choice(ext_choices)
+                d = f16_lut[(rng_randrange(65536) & 0x03FF) | 0x0C00]
+                s = rng_randrange(16)
+                db = unpack_f(pack_f(
+                    unpack_f(pack_f(
+                        unpack_f(pack_f(d * unpack_f(pack_f(0.5 + s))[0]))[0] * scale_f
+                    ))[0] * unpack_f(pack_f(ext))[0]
+                ))[0]
+                gb = grid_bytes[rng_randrange(256)]
+                sg = rng_randrange(256)
                 gen = 0.0
                 l1 = 0.0
-                for j in range(8):
-                    w = h16_val(h16_bits(f32(float(vals[j]) * db)))
-                    term = f32(w * x[j])
-                    gen = f32(gen + term)
-                    l1 += abs(term)
                 fast = 0.0
                 for j in range(8):
-                    fast = f32(fast + f32(float(vals[j]) * x[j]))
-                fast = f32(fast * db)      # fmaf(dot, db, acc) with acc = 0
+                    vj = -gb[j] if ((sg >> j) & 1) else gb[j]
+                    u = rng_uniform(-2.0, 2.0)
+                    xj = f16_lut[unpack_h(pack_e(u))[0]]
+                    prod = unpack_f(pack_f(vj * db))[0]
+                    if prod > 65504.0:
+                        wb = 0x7C00
+                    elif prod < -65504.0:
+                        wb = 0xFC00
+                    else:
+                        wb = unpack_h(pack_e(prod))[0]
+                    term = unpack_f(pack_f(f16_lut[wb] * xj))[0]
+                    gen = unpack_f(pack_f(gen + term))[0]
+                    l1 += term if term >= 0.0 else -term
+                    fast = unpack_f(pack_f(fast + unpack_f(pack_f(vj * xj))[0]))[0]
+                fast = unpack_f(pack_f(fast * db))[0]
                 if l1 > 0.0:
-                    worst = max(worst, abs(fast - gen) / l1)
+                    diff = fast - gen
+                    rel = (diff if diff >= 0.0 else -diff) / l1
+                    if rel > worst:
+                        worst = rel
             self.assertLess(worst, 1e-3, f"{name} deferred-scale deviation {worst:.3e} (FP16 unit roundoff 4.88e-4)")
 
 
 class TestForkBugRegressionInvariants(unittest.TestCase):
-    def setUp(self):
-        self.codecs = (HIP_DIR / "ink_hip_codecs.hip.h").read_text(encoding="utf-8")
-        self.backend = (HIP_DIR / "ink_hip_backend.hip.cpp").read_text(encoding="utf-8")
-        self.cfg = (HIP_DIR / "ink_hip_strixhalo_cfg.hpp").read_text(encoding="utf-8")
-        self.decode = (HIP_DIR / "ink_hip_strixhalo_decode.hip.h").read_text(encoding="utf-8")
+    codecs: str = ""
+    backend: str = ""
+    cfg: str = ""
+    decode: str = ""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.codecs = _read_text_cached(HIP_DIR / "ink_hip_codecs.hip.h")
+        cls.backend = _read_text_cached(HIP_DIR / "ink_hip_backend.hip.cpp")
+        cls.cfg = _read_text_cached(HIP_DIR / "ink_hip_strixhalo_cfg.hpp")
+        cls.decode = _read_text_cached(HIP_DIR / "ink_hip_strixhalo_decode.hip.h")
 
     def test_gfx1101_iq_fast_limbs_are_gated_and_dispatched(self):
         # Brief 3 phase 1: IQ4_NL (20) in the w2 kernel, IQ3_XXS (18) + IQ2_XXS (16) in both w13 decode kernels.
@@ -403,14 +552,14 @@ class TestForkBugRegressionInvariants(unittest.TestCase):
     def test_all_rdna3_env_switches_registered_in_settings_register(self):
         env_names = set(re.findall(r'"(STRATA_INK_RDNA3[A-Z0-9_]*)"', self.cfg))
         self.assertTrue(env_names, "expected STRATA_INK_RDNA3_* switches in ink_hip_strixhalo_cfg.hpp")
-        reg = json.loads((ROOT / "terminal" / "data" / "settings-register.json").read_text(encoding="utf-8"))
+        reg = json.loads(_read_text_cached(ROOT / "terminal" / "data" / "settings-register.json"))
         reg_names = {e["name"] for e in reg["settings"]}
         missing = sorted(env_names - reg_names)
         self.assertEqual(missing, [], f"unregistered RDNA3 switches: {missing}")
 
     def test_q8row_unembed_and_df2_head_16byte_alignment_guards(self):
-        ops = (HIP_DIR / "ink_hip_ops.hip.h").read_text(encoding="utf-8", errors="ignore")
-        df2 = (HIP_DIR / "ink_hip_df2.hip.h").read_text(encoding="utf-8", errors="ignore")
+        ops = _read_text_cached(HIP_DIR / "ink_hip_ops.hip.h", errors="ignore")
+        df2 = _read_text_cached(HIP_DIR / "ink_hip_df2.hip.h", errors="ignore")
         self.assertIn("k_unembed_softcap_one_q8row<4>", self.backend)
         self.assertIn("(D & 15) == 0 && D <= 4096 && (pk.info.rows() & 3) == 0", self.backend)
         self.assertIn("if (((vocab_rows & 3) == 0) && ((D & 15) == 0))", ops)
@@ -426,16 +575,22 @@ class TestForkBugRegressionInvariants(unittest.TestCase):
     def test_zero_static_const_getenv_and_raw_atoi_getenv(self):
         static_getenv_re = re.compile(r"static\s+const\b[^;\n]*\bgetenv\s*\(")
         raw_atoi_getenv_re = re.compile(r"\batoi\s*\(\s*(?:std::)?getenv\s*\(")
+        valid_suffixes = frozenset({".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".inl", ".inc"})
         violations: list[str] = []
         for sub in ("engine/src", "engine/include", "engine/mixed_split"):
             base = ROOT / sub
             if not base.exists():
                 continue
             for path in sorted(base.rglob("*")):
-                if path.suffix not in {".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".inl", ".inc"}:
+                if path.suffix not in valid_suffixes or not path.is_file():
+                    continue
+                text = _read_text_cached(path, errors="ignore")
+                if "getenv" not in text:
                     continue
                 rel = path.relative_to(ROOT).as_posix()
-                for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    if "getenv" not in line:
+                        continue
                     code = line.split("//", 1)[0]
                     if "static const char* val(" in code:
                         continue
@@ -446,25 +601,23 @@ class TestForkBugRegressionInvariants(unittest.TestCase):
         self.assertEqual(violations, [], f"Env invariant violations: {violations}")
 
     def test_r44_suffix_prefill_overlap_default_off_and_wired(self):
-        hpp = (ROOT / "engine/include/strata/spec/suffix_drafter.hpp").read_text(encoding="utf-8")
-        cpp = (ROOT / "engine/src/spec/suffix_drafter.cpp").read_text(encoding="utf-8")
-        gen = (ROOT / "engine/src/program/generate.cpp").read_text(encoding="utf-8")
+        hpp = _read_text_cached(ROOT / "engine/include/strata/spec/suffix_drafter.hpp")
+        cpp = _read_text_cached(ROOT / "engine/src/spec/suffix_drafter.cpp")
+        gen = _read_text_cached(ROOT / "engine/src/program/generate.cpp")
         self.assertIn("ingest_prompt_prefix(", hpp)
         self.assertIn("prefill_overlap_from_env()", hpp)
         self.assertIn('std::getenv("STRATA_SUFFIX_PREFILL_OVERLAP")', cpp)
         self.assertIn("sfx.ingest_prompt_prefix(", gen)
 
-
-
     def test_r45_gumbel_wave32_butterfly_and_mixed_zerocopy(self):
-        sampler = (ROOT / "engine/src/kernels/cuda/sampler.cu").read_text(encoding="utf-8")
+        sampler = _read_text_cached(ROOT / "engine/src/kernels/cuda/sampler.cu")
         self.assertIn("shfl_xor_f64", sampler)
         self.assertIn("for (int i = lane; i < n_keep; i += kWarpSize)", sampler)
         self.assertIn("ov > bv || (ov == bv && oi < bi)", sampler)
         self.assertNotIn("bound_ctrl=false", sampler)
 
-        fl_hpp = (ROOT / "engine/mixed_split/include/strata/mixed_split/front_link.hpp").read_text(encoding="utf-8")
-        fl_cpp = (ROOT / "engine/mixed_split/src/front_link.cpp").read_text(encoding="utf-8")
+        fl_hpp = _read_text_cached(ROOT / "engine/mixed_split/include/strata/mixed_split/front_link.hpp")
+        fl_cpp = _read_text_cached(ROOT / "engine/mixed_split/src/front_link.cpp")
         self.assertIn("Frame reply_;", fl_hpp)
         self.assertIn("call_raw(", fl_hpp)
         self.assertIn("send_frame_raw(", fl_cpp)
@@ -473,7 +626,7 @@ class TestForkBugRegressionInvariants(unittest.TestCase):
 
     def test_r47_1to1_optin_wiring_and_hip_prototypes(self):
         # 1. Verify 1-to-1 wiring between optin-control.mjs and bench_rx7800xt_upstream_optin_ab.py
-        optin_mjs = (ROOT / "app/host/server/rx7800xt/optin-control.mjs").read_text(encoding="utf-8")
+        optin_mjs = _read_text_cached(ROOT / "app/host/server/rx7800xt/optin-control.mjs")
         specs_m = re.search(r"export const OPTIN_FLAG_SPECS = Object\.freeze\(\[(.*?)\]\);", optin_mjs, re.DOTALL)
         self.assertIsNotNone(specs_m, "OPTIN_FLAG_SPECS not found in optin-control.mjs")
         spec_blocks = re.findall(r"Object\.freeze\(\{(.*?)\}\)", specs_m.group(1), re.DOTALL)
@@ -537,15 +690,15 @@ class TestForkBugRegressionInvariants(unittest.TestCase):
         self.assertEqual(len(cuh_files), 12, f"Expected 12 HIP prototype .cuh files, found {len(cuh_files)}")
         guard_macros: list[str] = []
         for cuh in cuh_files:
-            cuh_text = cuh.read_text(encoding="utf-8")
+            cuh_text = _read_text_cached(cuh)
             gm = re.search(r"^\s*#define\s+(STRATA_RX7800XT_[A-Z0-9_]+)\s+0\b", cuh_text, re.MULTILINE)
             self.assertIsNotNone(gm, f"{cuh.name} missing default-OFF #define STRATA_RX7800XT_* 0 guard")
             guard_macros.append(gm.group(1))
 
         wiring_hpp = ROOT / "engine" / "include" / "strata" / "kernels" / "rx7800xt_hip_optin_wiring.hpp"
         if wiring_hpp.is_file():
-            cmake_text = (ROOT / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")
-            wiring_text = wiring_hpp.read_text(encoding="utf-8")
+            cmake_text = _read_text_cached(ROOT / "engine" / "CMakeLists.txt")
+            wiring_text = _read_text_cached(wiring_hpp)
             for macro in guard_macros:
                 self.assertRegex(
                     cmake_text,

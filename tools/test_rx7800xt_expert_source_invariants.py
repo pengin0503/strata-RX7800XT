@@ -31,70 +31,43 @@ from __future__ import annotations
 
 import bisect
 import random
-import re
+import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_env_hygiene,
+    extract_function_body,
+    read_repo_text,
+)
+
 CORE = ROOT / "engine" / "src" / "core"
 EXPERT_SOURCE_CPP = CORE / "expert_source.cpp"
 FILE_IO_INL = CORE / "expert_source_file_io.inl"
 PREFETCH_DIRECT_INL = CORE / "expert_source_prefetch_direct.inl"
 RESIDENT_INL = CORE / "expert_source_resident.inl"
-
-OWNED_FILES = [
-    EXPERT_SOURCE_CPP,
-    FILE_IO_INL,
-    PREFETCH_DIRECT_INL,
-    RESIDENT_INL,
-]
+OWNED_FILES = [EXPERT_SOURCE_CPP, FILE_IO_INL, PREFETCH_DIRECT_INL, RESIDENT_INL]
 
 
 def _extract_fn(text: str, signature_prefix: str) -> str:
-    idx = text.find(signature_prefix)
-    if idx < 0:
-        raise AssertionError(f"Function not found: {signature_prefix}")
-    brace = text.find("{", idx)
-    if brace < 0:
-        raise AssertionError(f"Opening brace not found for: {signature_prefix}")
-    depth = 0
-    for i in range(brace, len(text)):
-        ch = text[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[idx : i + 1]
-    raise AssertionError(f"Unbalanced braces for: {signature_prefix}")
+    return extract_function_body(text, signature_prefix, literal=True, include_signature=True)
 
 
 class TestExpertSourceEnvHygiene(unittest.TestCase):
     def test_zero_static_const_getenv_and_zero_raw_atoi(self) -> None:
-        static_const_getenv = re.compile(
-            r"static\s+const\b[^;]*\b(?:std::)?getenv\s*\("
-        )
-        raw_atoi = re.compile(r"\b(?:std::)?atoi\s*\(")
-        for path in OWNED_FILES:
-            text = path.read_text(encoding="utf-8")
-            self.assertIsNone(
-                static_const_getenv.search(text),
-                f"Forbidden static const getenv in {path.name}",
-            )
-            self.assertIsNone(
-                raw_atoi.search(text),
-                f"Forbidden raw atoi() in {path.name}",
-            )
+        assert_env_hygiene(self, OWNED_FILES)
 
     def test_shared_env_helpers_use_parse_env_long(self) -> None:
-        text = EXPERT_SOURCE_CPP.read_text(encoding="utf-8")
+        text = read_repo_text(EXPERT_SOURCE_CPP)
         fn_bool = _extract_fn(text, "inline bool expert_source_env_bool(")
         fn_size = _extract_fn(text, "inline size_t expert_source_env_size(")
         self.assertIn("parse_env_long(", fn_bool)
         self.assertIn("parse_env_long(", fn_size)
 
     def test_prefetch_direct_env_readers_are_dynamic(self) -> None:
-        text = PREFETCH_DIRECT_INL.read_text(encoding="utf-8")
+        text = read_repo_text(PREFETCH_DIRECT_INL)
         self.assertNotIn("cached_cold_overlap_env", text)
         self.assertNotIn("cached_fetch_pvm_enabled", text)
         fn_cold = _extract_fn(text, "inline int cold_overlap_env()")
@@ -105,7 +78,7 @@ class TestExpertSourceEnvHygiene(unittest.TestCase):
         self.assertIn("expert_source_env_bool(", fn_pvm)
 
     def test_ram_stage_parses_env_outside_lock(self) -> None:
-        text = RESIDENT_INL.read_text(encoding="utf-8")
+        text = read_repo_text(RESIDENT_INL)
         fn = _extract_fn(text, "bool FileExpertSource::ram_stage(")
         env_pos = fn.find('expert_source_env_size("STRATA_RAM_ADAPT_QUEUE"')
         lock_pos = fn.find("std::lock_guard<std::mutex> lk(ram_mu_);")
@@ -115,7 +88,7 @@ class TestExpertSourceEnvHygiene(unittest.TestCase):
 
 class TestZeroByteAndNullGuards(unittest.TestCase):
     def test_file_io_zero_byte_and_null_guards(self) -> None:
-        text = FILE_IO_INL.read_text(encoding="utf-8")
+        text = read_repo_text(FILE_IO_INL)
         pread_fn = _extract_fn(text, "bool pread_full(")
         self.assertIn("if (n == 0)", pread_fn)
 
@@ -138,7 +111,7 @@ class TestZeroByteAndNullGuards(unittest.TestCase):
         )
 
     def test_prefetch_direct_zero_byte_and_null_guards(self) -> None:
-        text = PREFETCH_DIRECT_INL.read_text(encoding="utf-8")
+        text = read_repo_text(PREFETCH_DIRECT_INL)
         pf_fn = _extract_fn(text, "void FileExpertSource::prefetch(")
         self.assertIn("experts == nullptr", pf_fn)
 
@@ -163,7 +136,7 @@ class TestZeroByteAndNullGuards(unittest.TestCase):
         self.assertIn("layer_blob_bytes_[0] == 0", begin_ub)
 
     def test_resident_zero_byte_and_empty_staged_guards(self) -> None:
-        text = RESIDENT_INL.read_text(encoding="utf-8")
+        text = read_repo_text(RESIDENT_INL)
         stage_fn = _extract_fn(text, "bool FileExpertSource::stage_exchange(")
         self.assertIn("if (bbytes == 0) return false;", stage_fn)
 
@@ -185,7 +158,7 @@ class TestZeroByteAndNullGuards(unittest.TestCase):
 
 class TestLookupAllocationAndLockOptimizations(unittest.TestCase):
     def test_zc_roles_uses_binary_search_and_range_guard(self) -> None:
-        text = PREFETCH_DIRECT_INL.read_text(encoding="utf-8")
+        text = read_repo_text(PREFETCH_DIRECT_INL)
         claim_fn = _extract_fn(text, "void FileExpertSource::claim_todo(")
         self.assertIn("std::sort(zc_keys_.begin(), zc_keys_.end());", claim_fn)
         self.assertIn("std::unique(zc_keys_.begin(), zc_keys_.end())", claim_fn)
@@ -199,7 +172,7 @@ class TestLookupAllocationAndLockOptimizations(unittest.TestCase):
         self.assertNotIn("std::find(", zc_fn)
 
     def test_wait_landed_skips_mutex_when_no_pending(self) -> None:
-        text = PREFETCH_DIRECT_INL.read_text(encoding="utf-8")
+        text = read_repo_text(PREFETCH_DIRECT_INL)
         fn = _extract_fn(text, "int64_t FileExpertSource::wait_landed(")
         check_pos = fn.find("if (!any_pending) return 0;")
         lock_pos = fn.find("std::unique_lock<std::mutex> lk(stage_mu_);")
@@ -207,7 +180,7 @@ class TestLookupAllocationAndLockOptimizations(unittest.TestCase):
         self.assertGreater(lock_pos, check_pos)
 
     def test_fetch_worker_pool_recycles_batches_and_swap_pops(self) -> None:
-        text = PREFETCH_DIRECT_INL.read_text(encoding="utf-8")
+        text = read_repo_text(PREFETCH_DIRECT_INL)
         self.assertIn("free_batches_", text)
         self.assertIn("wait_and_recycle(", text)
         self.assertIn("finished.store(true, std::memory_order_release);", text)
@@ -218,7 +191,7 @@ class TestLookupAllocationAndLockOptimizations(unittest.TestCase):
         self.assertNotIn("active_async_.erase(", wait_fn)
 
     def test_warm_scored_uses_o1_dedup_and_clean_teardown(self) -> None:
-        text = FILE_IO_INL.read_text(encoding="utf-8")
+        text = read_repo_text(FILE_IO_INL)
         warm_fn = _extract_fn(text, "void FileExpertSource::warm_scored(")
         self.assertIn("io_dedup_get(this)", warm_fn)
         self.assertIn("dedup->insert(job_key)", warm_fn)
@@ -234,7 +207,7 @@ class TestLookupAllocationAndLockOptimizations(unittest.TestCase):
         self.assertIn("cudaEventQuery((cudaEvent_t) stage_ev_[i]) == cudaErrorNotReady", close_fn)
 
     def test_ram_queue_lockfree_fastpath_o1_lookup_and_compaction(self) -> None:
-        text = RESIDENT_INL.read_text(encoding="utf-8")
+        text = read_repo_text(RESIDENT_INL)
         queued_fn = _extract_fn(text, "bool FileExpertSource::ram_queued(")
         self.assertIn("g_ram_active_jobs.load(std::memory_order_acquire) == 0", queued_fn)
         self.assertIn("aux->active_keys.count(key)", queued_fn)
@@ -249,7 +222,7 @@ class TestLookupAllocationAndLockOptimizations(unittest.TestCase):
         self.assertIn("ram_aux_erase(this);", stop_fn)
 
     def test_device_alias_and_blob_stable_single_pass(self) -> None:
-        text = RESIDENT_INL.read_text(encoding="utf-8")
+        text = read_repo_text(RESIDENT_INL)
         da_fn = _extract_fn(text, "const uint8_t* FileExpertSource::device_alias(")
         self.assertNotIn("pinned(layer, expert)", da_fn)
 

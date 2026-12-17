@@ -84,37 +84,36 @@ alignas(16) static constexpr uint8_t kFp4Plus12[16] = {
 
 alignas(16) static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
 
-#define STRATA_DOT1_GUARD(BLK)                                   \
-    if (s == nullptr) [[unlikely]] return;                       \
-    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] { \
-        *s = 0.0f;                                               \
-        return;                                                  \
-    }                                                            \
-    assert(n % (BLK) == 0);                                      \
-    const int nb = n / (BLK);                                    \
-    if (nb <= 0) [[unlikely]] {                                  \
-        *s = 0.0f;                                               \
-        return;                                                  \
+#define STRATA_DOT1_GUARD(BLK)                                                      \
+    if (s == nullptr) [[unlikely]] return;                                          \
+    if (n <= 0 || (n % (BLK)) != 0 || vx == nullptr || vy == nullptr) [[unlikely]] { \
+        *s = 0.0f;                                                                  \
+        return;                                                                     \
+    }                                                                               \
+    const int nb = n / (BLK);                                                       \
+    if (nb <= 0) [[unlikely]] {                                                     \
+        *s = 0.0f;                                                                  \
+        return;                                                                     \
     }
 
-#define STRATA_DOTX4_GUARD(BLK, ROW_T)                               \
-    if (out == nullptr) [[unlikely]] return;                         \
-    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] { \
-        out[0] = out[1] = out[2] = out[3] = 0.0f;                    \
-        return;                                                      \
-    }                                                                \
-    assert(n % (BLK) == 0);                                          \
-    const int nb = n / (BLK);                                        \
-    if (nb <= 0) [[unlikely]] {                                      \
-        out[0] = out[1] = out[2] = out[3] = 0.0f;                    \
-        return;                                                      \
-    }                                                                \
-    const uint8_t* wb = (const uint8_t*) w_base;                     \
-    const ROW_T* rows[4] = {                                         \
-        (const ROW_T*) (wb + 0 * row_bytes),                         \
-        (const ROW_T*) (wb + 1 * row_bytes),                         \
-        (const ROW_T*) (wb + 2 * row_bytes),                         \
-        (const ROW_T*) (wb + 3 * row_bytes),                         \
+#define STRATA_DOTX4_GUARD(BLK, ROW_T)                                                      \
+    if (out == nullptr) [[unlikely]] return;                                                \
+    if (n <= 0 || (n % (BLK)) != 0 || w_base == nullptr || vy == nullptr ||                 \
+        row_bytes > (SIZE_MAX / 3u)) [[unlikely]] {                                         \
+        out[0] = out[1] = out[2] = out[3] = 0.0f;                                           \
+        return;                                                                             \
+    }                                                                                       \
+    const int nb = n / (BLK);                                                               \
+    if (nb <= 0) [[unlikely]] {                                                             \
+        out[0] = out[1] = out[2] = out[3] = 0.0f;                                           \
+        return;                                                                             \
+    }                                                                                       \
+    const uint8_t* wb = (const uint8_t*) w_base;                                            \
+    const ROW_T* rows[4] = {                                                                \
+        (const ROW_T*) (wb + static_cast<size_t>(0) * row_bytes),                           \
+        (const ROW_T*) (wb + static_cast<size_t>(1) * row_bytes),                           \
+        (const ROW_T*) (wb + static_cast<size_t>(2) * row_bytes),                           \
+        (const ROW_T*) (wb + static_cast<size_t>(3) * row_bytes),                           \
     }
 
 // ---- Shared AVX-512 / Zen 5 static inline helpers ----
@@ -391,12 +390,12 @@ void dot_q8_0_q8_0_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 
     // Native 512-bit Zen 5 ZMM VNNI (2 blocks per vpdpbusd + single vcvtdq2ps), preserving exact per-block float FMA order (0 ULP diff).
     const __m512i zero512 = _mm512_setzero_si512();
-    const __m256i zero256 = _mm256_setzero_si256();
     __m256 acc = _mm256_setzero_ps();
+    const int pf_end = nb - 4;
 
     int ib = 0;
     for (; ib + 1 < nb; ib += 2) {
-        if (ib + 4 < nb) {
+        if (ib < pf_end) {
             _mm_prefetch((const char*) &x[ib + 4], _MM_HINT_T0);
             _mm_prefetch((const char*) &y[ib + 4], _MM_HINT_T0);
         }
@@ -413,7 +412,8 @@ void dot_q8_0_q8_0_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
         acc = _mm256_fmadd_ps(d0, _mm512_castps512_ps256(qf), acc);
         acc = _mm256_fmadd_ps(d1, _mm512_extractf32x8_ps(qf, 1), acc);
     }
-    for (; ib < nb; ++ib) {
+    if (ib < nb) [[unlikely]] {
+        const __m256i zero256 = _mm256_setzero_si256();
         const __m256 d = _mm256_set1_ps(h2f(x[ib].d) * h2f(y[ib].d));
         const __m256i qx = _mm256_loadu_si256((const __m256i*) x[ib].qs);
         const __m256i qy = _mm256_loadu_si256((const __m256i*) y[ib].qs);
@@ -437,9 +437,10 @@ void dot_mxfp4_q8_0_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_REST
 
     // Low 8 lanes = accum1 (even blocks), high 8 lanes = accum2 (odd blocks): bit-exact to dot_avx2.cpp.
     __m512 acc = _mm512_setzero_ps();
+    const int pf_end = nb - 4;
     int ib = 0;
     for (; ib + 1 < nb; ib += 2) {
-        if (ib + 4 < nb) {
+        if (ib < pf_end) {
             _mm_prefetch((const char*) &x[ib + 4], _MM_HINT_T0);
             _mm_prefetch((const char*) &y[ib + 4], _MM_HINT_T0);
         }
@@ -455,7 +456,7 @@ void dot_mxfp4_q8_0_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_REST
     }
 
     float sumf = hsum_float_8(_mm256_add_ps(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps(acc, 1)));
-    if (ib < nb) {
+    if (ib < nb) [[unlikely]] {
         const __m256i z256 = _mm256_setzero_si256();
         const __m256i q8_256 = _mm256_loadu_si256((const __m256i*) y[ib].qs);
         const __m256i bias256 = _mm256_dpbusd_epi32(z256, _mm512_castsi512_si256(c12), q8_256);
@@ -477,8 +478,9 @@ void dot_q4_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     __m256 acc = _mm256_setzero_ps();
     __m128 acc_m = _mm_setzero_ps();
 
+    const int pf_end = nb - 2;
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
+        if (i < pf_end) {
             prefetch_lines<3>(&x[i + 2]);
             prefetch_lines<5>(&y[i + 2]);
         }
@@ -514,8 +516,9 @@ void dot_q5_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     __m256 acc = _mm256_setzero_ps();
     float summs = 0.0f;
 
+    const int pf_end = nb - 2;
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
+        if (i < pf_end) {
             prefetch_lines<3>(&x[i + 2]);
             prefetch_lines<5>(&y[i + 2]);
         }
@@ -547,8 +550,9 @@ void dot_q6_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     load_zmm4_aligned((const uint8_t*) kQ6kScalePermW, sperm);
 
     __m256 acc = _mm256_setzero_ps();
+    const int pf_end = nb - 2;
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
+        if (i < pf_end) {
             prefetch_lines<4>(&x[i + 2]);
             prefetch_lines<5>(&y[i + 2]);
         }
@@ -575,8 +579,9 @@ void dot_iq4_xs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RES
     const __m512i zero = _mm512_setzero_si512();
 
     __m256 accum = _mm256_setzero_ps();
+    const int pf_end = nb - 2;
     for (int ibl = 0; ibl < nb; ++ibl) {
-        if (ibl + 2 < nb) {
+        if (ibl < pf_end) {
             prefetch_lines<3>(&x[ibl + 2]);
             prefetch_lines<5>(&y[ibl + 2]);
         }
@@ -596,8 +601,9 @@ void dot_iq3_xxs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
     const __m512i zero = _mm512_setzero_si512();
 
     __m256 accumf = _mm256_setzero_ps();
+    const int pf_end = nb - 2;
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
+        if (i < pf_end) {
             prefetch_lines<2>(&x[i + 2]);
             prefetch_lines<5>(&y[i + 2]);
         }
@@ -618,8 +624,9 @@ void dot_iq3_s_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_REST
     const __m512i zero = _mm512_setzero_si512();
 
     __m256 accumf = _mm256_setzero_ps();
+    const int pf_end = nb - 2;
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
+        if (i < pf_end) {
             prefetch_lines<2>(&x[i + 2]);
             prefetch_lines<5>(&y[i + 2]);
         }
@@ -664,14 +671,12 @@ void dot_q4_0_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
     const __m512i m4_512 = _mm512_set1_epi8(0x0F);
     const __m512i bias8_512 = _mm512_set1_epi8(8);
     const __m512i perm_q = zmm_split_nibble_perm();
-    const __m256i zero256 = _mm256_setzero_si256();
-    const __m256i m4_256 = _mm256_set1_epi8(0x0F);
-    const __m256i bias8_256 = _mm256_set1_epi8(8);
     __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    const int pf_end = nb - 4;
 
     int ib = 0;
     for (; ib + 1 < nb; ib += 2) {
-        if (ib + 4 < nb) {
+        if (ib < pf_end) {
             for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][ib + 4], _MM_HINT_T0);
             _mm_prefetch((const char*) &y[ib + 4], _MM_HINT_T0);
         }
@@ -691,7 +696,10 @@ void dot_q4_0_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
                                      _mm512_extractf32x8_ps(prodf, 1), acc[r]);
         }
     }
-    for (; ib < nb; ++ib) {
+    if (ib < nb) [[unlikely]] {
+        const __m256i zero256 = _mm256_setzero_si256();
+        const __m256i m4_256 = _mm256_set1_epi8(0x0F);
+        const __m256i bias8_256 = _mm256_set1_epi8(8);
         const float dy = h2f(y[ib].d);
         const __m256i qy = _mm256_loadu_si256((const __m256i*) y[ib].qs);
         const __m256i ybias = _mm256_dpbusd_epi32(zero256, bias8_256, qy);
@@ -709,12 +717,12 @@ void dot_q8_0_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
     const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*) vy;
 
     const __m512i zero512 = _mm512_setzero_si512();
-    const __m256i zero256 = _mm256_setzero_si256();
     __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    const int pf_end = nb - 4;
 
     int ib = 0;
     for (; ib + 1 < nb; ib += 2) {
-        if (ib + 4 < nb) {
+        if (ib < pf_end) {
             for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][ib + 4], _MM_HINT_T0);
             _mm_prefetch((const char*) &y[ib + 4], _MM_HINT_T0);
         }
@@ -733,7 +741,8 @@ void dot_q8_0_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
                                      _mm512_extractf32x8_ps(pf, 1), acc[r]);
         }
     }
-    for (; ib < nb; ++ib) {
+    if (ib < nb) [[unlikely]] {
+        const __m256i zero256 = _mm256_setzero_si256();
         const float dy = h2f(y[ib].d);
         const __m256i qy = _mm256_loadu_si256((const __m256i*) y[ib].qs);
         for (int r = 0; r < 4; ++r) {
@@ -756,10 +765,11 @@ void dot_mxfp4_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, 
     const __m512i zero512 = _mm512_setzero_si512();
 
     __m512 acc[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
+    const int pf_end = nb - 4;
 
     int ib = 0;
     for (; ib + 1 < nb; ib += 2) {
-        if (ib + 4 < nb) {
+        if (ib < pf_end) {
             for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][ib + 4], _MM_HINT_T0);
             _mm_prefetch((const char*) &y[ib + 4], _MM_HINT_T0);
         }
@@ -808,8 +818,9 @@ void dot_q4_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
     __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     __m128 acc_m[4] = {_mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps()};
 
+    const int pf_end = nb - 2;
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
+        if (i < pf_end) {
             for (int r = 0; r < 4; ++r) prefetch_lines<3>(&rows[r][i + 2]);
             prefetch_lines<5>(&y[i + 2]);
         }
@@ -847,8 +858,9 @@ void dot_q5_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
     __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     float summs[4] = {0.f, 0.f, 0.f, 0.f};
 
+    const int pf_end = nb - 2;
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
+        if (i < pf_end) {
             for (int r = 0; r < 4; ++r) prefetch_lines<3>(&rows[r][i + 2]);
             prefetch_lines<5>(&y[i + 2]);
         }
@@ -882,8 +894,9 @@ void dot_q6_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
     load_zmm4_aligned((const uint8_t*) kQ6kScalePermW, sperm);
 
     __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    const int pf_end = nb - 2;
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
+        if (i < pf_end) {
             for (int r = 0; r < 4; ++r) prefetch_lines<4>(&rows[r][i + 2]);
             prefetch_lines<5>(&y[i + 2]);
         }
@@ -912,8 +925,9 @@ void dot_iq4_xs_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base,
     const __m512i zero = _mm512_setzero_si512();
 
     __m256 accum[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    const int pf_end = nb - 2;
     for (int ibl = 0; ibl < nb; ++ibl) {
-        if (ibl + 2 < nb) {
+        if (ibl < pf_end) {
             for (int r = 0; r < 4; ++r) prefetch_lines<3>(&rows[r][ibl + 2]);
             prefetch_lines<5>(&y[ibl + 2]);
         }
@@ -934,8 +948,9 @@ void dot_iq3_xxs_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base
     const __m512i zero = _mm512_setzero_si512();
 
     __m256 accumf[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    const int pf_end = nb - 2;
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
+        if (i < pf_end) {
             for (int r = 0; r < 4; ++r) prefetch_lines<2>(&rows[r][i + 2]);
             prefetch_lines<5>(&y[i + 2]);
         }

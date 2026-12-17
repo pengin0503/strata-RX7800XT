@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -383,7 +384,7 @@ route_tile_hist_kernel(const Id* __restrict__ ids, int64_t n, RouteTiles plan,
     }
     STRATA_HIP_LDS_BARRIER();
     for (int e = threadIdx.x; e < plan.experts; e += blockDim.x)
-        offsets[blockIdx.x * plan.experts + e] = local[e];
+        offsets[(size_t) blockIdx.x * plan.experts + e] = local[e];
 }
 
 template<bool Pair = false>
@@ -394,7 +395,7 @@ route_tile_scan_kernel(RouteTiles plan, int32_t* __restrict__ offsets, Tables tb
     int c = 0;
     if (e < plan.experts) {
         for (int b = 0; b < plan.tiles; ++b) {
-            int32_t& count = offsets[b * plan.experts + e];
+            int32_t& count = offsets[(size_t) b * plan.experts + e];
             const int next = c + count;
             count = c;   // in-place exclusive scan across CTAs for this expert
             c = next;
@@ -420,7 +421,7 @@ route_tile_place_kernel(const Id* __restrict__ ids, int64_t n, int k, RouteTiles
                         int32_t* __restrict__ slot, int32_t* __restrict__ src) {
     extern __shared__ __align__(16) int32_t cursor[];
     for (int e = threadIdx.x; e < plan.experts; e += blockDim.x)
-        cursor[e] = off[e] + offsets[blockIdx.x * plan.experts + e];
+        cursor[e] = off[e] + offsets[(size_t) blockIdx.x * plan.experts + e];
     STRATA_HIP_LDS_BARRIER();
     for (int64_t at = plan.first(blockIdx.x); at < n; at += plan.stride()) {
         for (int j = threadIdx.x; j < kRouteTile; j += blockDim.x) {
@@ -826,13 +827,13 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
                     float am = 0.0f;
 #pragma unroll 8
                     for (int j = 0; j < 32; ++j) am = fmaxf(am, fabsf(hs[r][32 * hh + j]));
-                    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                    const float inv = (am > 0.0f && isfinite(am)) ? 127.0f / am : 0.0f;
                     uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (size_t) fb * AB;
                     int sum = 0;
                     uint32_t wd[8] = {};
 #pragma unroll
                     for (int j = 0; j < 32; ++j) {
-                        const int qv = __float2int_rn(hs[r][32 * hh + j] * inv);
+                        const int qv = max(-127, min(127, __float2int_rn(hs[r][32 * hh + j] * inv)));
                         sum += qv;
                         const int p = act_pos(j);
                         wd[p >> 2] |= (uint32_t) (uint8_t) (int8_t) qv << (8 * (p & 3));
@@ -863,7 +864,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
 }
 #endif  // __HIPCC__
 
-unsigned blocks(int64_t n, int per) { return (unsigned) ((n + per - 1) / per); }
+unsigned blocks(int64_t n, int per) { return (n > 0 && per > 0) ? (unsigned) ((n + per - 1) / per) : 0u; }
 
 struct DevInfo {
     bool route_gfx1101 = false;
@@ -885,9 +886,10 @@ static int wgp_blocks(int occ) {
     if (env < 0) {
         env = 0;
         if (const char* v = std::getenv("STRATA_PF_OCC"); v != nullptr && v[0] != '\0') {
+            errno = 0;
             char* end = nullptr;
             const long parsed = std::strtol(v, &end, 10);
-            if (end != v && parsed > 0) env = (int) std::min<long>(parsed, 64L);
+            if (errno != ERANGE && end != v && parsed > 0) env = (int) std::min<long>(parsed, 64L);
         }
         cached.store(env, std::memory_order_relaxed);
     }
@@ -1006,10 +1008,15 @@ bool requested() {
     return (env || ov == strata::prefill::kPfFusedKernelsOnly) && available() && ov != 0;   // (the small-card prompt path reads an unset variable as 1)
 }
 
-size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 64) * AB; }
+size_t act_bytes(int64_t rows, int64_t cols) {
+    if (rows <= 0 || cols < 64) return 0;
+    return (size_t) rows * (size_t) (cols / 64) * AB;
+}
 namespace {
 size_t group_base_bytes(int64_t n, int n_expert) {
-    return tiles_at(n_expert) + ((size_t) (n + kTileRows - 1) / kTileRows + (size_t) n_expert) * sizeof(int2);
+    const int64_t safe_n = n > 0 ? n : 0;
+    const int safe_e = n_expert > 0 ? n_expert : 0;
+    return tiles_at(safe_e) + ((size_t) (safe_n + kTileRows - 1) / kTileRows + (size_t) safe_e) * sizeof(int2);
 }
 }
 size_t group_bytes(int64_t n, int n_expert) {
@@ -1021,9 +1028,10 @@ size_t group_bytes(int64_t n, int n_expert) {
 }
 
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
-    if (rows <= 0) return;
+    if (rows <= 0 || cols < 64 || !x || !xa) return;
     const int64_t nblk = rows * (cols / 64);
-    quant_act_kernel<<<blocks(nblk, 8), 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
+    if (nblk <= 0) return;
+    quant_act_kernel<<<blocks(nblk, 8), kQuantThreads, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
     ck(cudaGetLastError(), "quantize_act");
 }
 
@@ -1047,7 +1055,9 @@ static bool group_impl(const Id* ids, int64_t n, int k, int n_expert, void* scra
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
+    const DevInfo& d = dev_info();
     const Tables tb = tables(scratch, n_expert);
+    const unsigned scan_threads = (unsigned) ((n_expert + 31) / 32 * 32);
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #if defined(__linux__)
     const bool pair = h11p_pair_group_mode(n_expert) == 1;
@@ -1055,15 +1065,15 @@ static bool group_impl(const Id* ids, int64_t n, int k, int n_expert, void* scra
     constexpr bool pair = false;
 #endif
     const auto plan = route_tiles(n, n_expert);
-    if (route_tile_requested() && plan.tiles > 0 && dev_info().route_gfx1101) {
+    if (route_tile_requested() && plan.tiles > 0 && d.route_gfx1101) {
         auto* offsets = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(scratch) + group_base_bytes(n, n_expert));
-        const size_t lds = n_expert * sizeof(int32_t);
+        const size_t lds = (size_t) n_expert * sizeof(int32_t);
         route_tile_hist_kernel<<<plan.tiles, kQuantThreads, lds, s>>>(ids, n, plan, offsets);
         ck(cudaGetLastError(), "route tile histogram");
         if (pair)
-            route_tile_scan_kernel<true><<<1, (n_expert + 31) / 32 * 32, 0, s>>>(plan, offsets, tb);
+            route_tile_scan_kernel<true><<<1, scan_threads, 0, s>>>(plan, offsets, tb);
         else
-            route_tile_scan_kernel<><<<1, (n_expert + 31) / 32 * 32, 0, s>>>(plan, offsets, tb);
+            route_tile_scan_kernel<><<<1, scan_threads, 0, s>>>(plan, offsets, tb);
         ck(cudaGetLastError(), "route tile scan");
         if (k == 8)
             route_tile_place_kernel<8><<<plan.tiles, kQuantThreads, lds, s>>>(ids, n, k, plan, offsets, tb.off, slot, src);
@@ -1079,16 +1089,19 @@ static bool group_impl(const Id* ids, int64_t n, int k, int n_expert, void* scra
 #endif
     ck(cudaMemsetAsync(tb.cnt, 0, (size_t) n_expert * 4, s), "group memset");
     if (n > 0) {
-        const unsigned nb = std::min<unsigned>(blocks(n, 1024), 4u * (unsigned) std::max(dev_info().sms, 1));
-        count_kernel<<<nb, 1024, (size_t) n_expert * 4, s>>>(ids, n, n_expert, tb.cnt);
+        const unsigned nb = std::min<unsigned>(blocks(n, kGroupMaxThreads), 4u * (unsigned) std::max(d.sms, 1));
+        if (nb > 0) count_kernel<<<nb, kGroupMaxThreads, (size_t) n_expert * 4, s>>>(ids, n, n_expert, tb.cnt);
     }
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (pair)
-        scan_kernel<true><<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, s>>>(tb, n_expert);
+        scan_kernel<true><<<1, scan_threads, 0, s>>>(tb, n_expert);
     else
 #endif
-        scan_kernel<><<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, s>>>(tb, n_expert);
-    if (n > 0) place_kernel<<<blocks(n, 256), 256, 0, s>>>(ids, n, k, n_expert, tb, slot, src);
+        scan_kernel<><<<1, scan_threads, 0, s>>>(tb, n_expert);
+    if (n > 0) {
+        const unsigned pnb = blocks(n, kQuantThreads);
+        if (pnb > 0) place_kernel<<<pnb, kQuantThreads, 0, s>>>(ids, n, k, n_expert, tb, slot, src);
+    }
     ck(cudaGetLastError(), "group");
     return false;
 }
@@ -1122,20 +1135,23 @@ void group_bounds(const int32_t* bounds, int n_expert, void* scratch, void* stre
 
 void experts(const Batch& b, int n_expert, int64_t n, const void* scratch, const void* xa, const int32_t* src,
              void* ha, float* dm, void* stream) {
-    if (b.e1 <= b.e0 || n <= 0) return;
+    if (b.e1 <= b.e0 || n <= 0 || !scratch || !xa || !src || !ha || !dm) return;
     const DevInfo& d = dev_info();
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
     // the most tiles the batch can have: every row in it, plus a partial tile per expert
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
+    const int64_t sms = (int64_t) std::max(d.sms, 1);
 #if defined(__HIPCC__)
-    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS / W_ROWS), (int64_t) d.sms * wgp_blocks(d.occ_gu));
-    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS / W_ROWS), (int64_t) d.sms * wgp_blocks(d.occ_d));
+    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS / W_ROWS), sms * wgp_blocks(d.occ_gu));
+    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS / W_ROWS), sms * wgp_blocks(d.occ_d));
+    if (g_gu == 0 || g_d == 0) return;
     expert_w11_kernel<true><<<g_gu, W_THREADS, 0, s>>>(b, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr);
     expert_w11_kernel<false><<<g_d, W_THREADS, 0, s>>>(b, tb, (const uint8_t*) ha, src, nullptr, dm);
 #else
-    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS / WROWS), (int64_t) d.sms * d.occ_gu);
-    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS / WROWS), (int64_t) d.sms * d.occ_d);
+    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS / WROWS), sms * std::max(d.occ_gu, 1));
+    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS / WROWS), sms * std::max(d.occ_d, 1));
+    if (g_gu == 0 || g_d == 0) return;
     expert_kernel<true><<<g_gu, THREADS, smem_bytes(true), s>>>(b, tb, (const uint8_t*) xa, src, (uint8_t*) ha,
                                                                 nullptr);
     expert_kernel<false><<<g_d, THREADS, smem_bytes(false), s>>>(b, tb, (const uint8_t*) ha, src, nullptr, dm);

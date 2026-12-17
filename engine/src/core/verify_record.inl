@@ -104,6 +104,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
 #endif
     bitplane = false;
     using namespace strata::kernels;
+    if (g_ == nullptr || wt_ == nullptr || ss_ == nullptr || T <= 0 || T > max_t_) {
+        err = "verify: invalid record_window state or window size";
+        return false;
+    }
     const ModelGeometry& g = *g_;
     const WeightTable& wt = *wt_;
     if (wt.report().hc_compact_up_elements) {
@@ -177,6 +181,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
         if (to == side_) note_prio_fork(from);   // STRATA_GRAPH_PRIO: where the high-priority branch leaves cs
         if (cudaEventRecord(e, from) == cudaSuccess && cudaStreamWaitEvent(to, e, 0) == cudaSuccess) return true;
+        (void) cudaGetLastError();
         err = std::string("verify: the mixer branch could not ") + what;
         return false;
     };
@@ -251,13 +256,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
         for (const auto& kv : all_wt) {
             const std::string& nm = kv.first;
             if (nm.size() <= 4 || nm.compare(0, 4, "blk.") != 0) continue;
+            errno = 0;
             char* endp = nullptr;
             const long li = std::strtol(nm.c_str() + 4, &endp, 10);
-            if (endp == nm.c_str() + 4 || li < 0 || li >= (long) g.n_layers) continue;
+            if (endp == nm.c_str() + 4 || errno != 0 || li < 0 || li >= (long) g.n_layers) continue;
             const WeightRef& w = kv.second;
             const void* p = nullptr;
             uint64_t b = 0;
-            if (w.hc_q8 != nullptr) { p = w.hc_q8; b = (uint64_t) w.elements / 32 * 34; }
+            if (w.hc_q8 != nullptr && w.elements > 0) { p = w.hc_q8; b = (uint64_t) w.elements / 32 * 34; }
             else if (w.native_data != nullptr) { p = w.native_data; b = w.native_bytes; }
             else if (w.data != nullptr && w.resident) { p = w.data; b = w.bytes; }
             if (p == nullptr || b == 0) continue;
@@ -272,7 +278,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             return a.layer != b.layer ? a.layer < b.layer : a.rank < b.rank;
         });
         l2pf.resize((size_t) g.n_layers);
-        const uint64_t cap_bytes = l2pf_mib > 0 ? ((uint64_t) l2pf_mib << 20) : 0ULL;
+        const uint64_t cap_bytes = (l2pf_mib > 0 && l2pf_mib < (1L << 40)) ? ((uint64_t) l2pf_mib << 20) : 0ULL;
         uint64_t max_layer = 0;
         for (size_t idx = 0; idx < entries.size();) {
             const int32_t li = entries[idx].layer;
@@ -304,12 +310,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
         note_prio_fork(cs);
         if (cudaEventRecord(ev_fork_, cs) == cudaSuccess &&
             cudaStreamWaitEvent(sh_cs_, ev_fork_, 0) == cudaSuccess) return true;
+        (void) cudaGetLastError();
         err = "verify: shared stream fork failed";
         return false;
     };
     auto finish_shared = [&] {
         note_prio_tail(sh_cs_, -1);
         if (cudaEventRecord(ev_join_, sh_cs_) == cudaSuccess) return true;
+        (void) cudaGetLastError();
         err = "verify: shared stream join record failed";
         return false;
     };
@@ -375,7 +383,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     } else {
         const WeightRef* w = wt.find("token_embd.weight");
-        if (w == nullptr || w->codebook_iq4nl || (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8)) {
+        if (w == nullptr || w->codebook_iq4nl || w->ne0 <= 0 || w->group_elems <= 0 ||
+            (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8)) {
             err = "verify: token_embd.weight is missing or not an S2/S4/S8 tensor";
             return false;
         }
@@ -744,7 +753,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                  (int) HV, n, side_);
                     note_prio_tail(side_, 1);
-                    if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
+                    if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { (void) cudaGetLastError(); err = "verify: the GDN gates' branch could not join"; return false; }
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
                 if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
@@ -761,7 +770,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                     if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
                                                               (int) N, (int) ZV, n, side2_);
                     else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
-                    if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
+                    if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { (void) cudaGetLastError(); err = "verify: the gate projection's branch could not join"; return false; }
                 }
                 if (br) {   // STRATA_DF_BRANCH: a/b and z beside q/k/v and the conv; all of them read only this layer's input
                     if (!fork(0)) return false;
@@ -820,10 +829,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                 if (!side_proj && !qkv_z_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 stamp(l, 5, grp);
                 if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
                     err = "verify: the gate projection's branch could not join";
                     return false;
                 }
                 if (sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
                     err = "verify: the GDN gates' branch could not join";
                     return false;
                 }
@@ -926,6 +937,8 @@ std::string Verifier::route_stats_report() {
     if (!rs_on_ || rs_dev_ == nullptr || g_ == nullptr) return std::string();
     const int64_t L = g_->n_layers;
     if (L <= 0) return std::string();
+    if ((size_t) L > (std::numeric_limits<size_t>::max)() / (17u * 16u * sizeof(unsigned long long)))
+        return std::string();
     std::vector<unsigned long long> h((size_t) 17 * (size_t) L * 16);
     const size_t stats_bytes = h.size() * sizeof(h[0]);
     const bool copied = stats_bytes == 0 ||
@@ -935,6 +948,7 @@ std::string Verifier::route_stats_report() {
     // Drain any queued copy even if the clear failed. Never print plausible
     // all-zero route counts when an operation on the stats buffer failed.
     if (verify_helper_sync_stream(cs_) != cudaSuccess || !copied || !cleared) {
+        (void) cudaGetLastError();
         std::memset(rs_win_, 0, sizeof rs_win_);
         return "route stats unavailable: counter readback failed\n";
     }

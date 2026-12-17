@@ -133,6 +133,11 @@ const round2 = (n) => {
   const v = Number(n ?? 0);
   if (!Number.isFinite(v)) return 0;
   if (Number.isInteger(v)) return v === 0 ? 0 : v;
+  const scaled = v * 100;
+  if (scaled > -1e15 && scaled < 1e15) {
+    const r = (scaled >= 0 ? Math.floor(scaled + 0.5) : Math.ceil(scaled - 0.5)) / 100;
+    return r === 0 ? 0 : r;
+  }
   return Number(v.toFixed(2));
 };
 
@@ -165,10 +170,13 @@ function sanitizeSlotId(id, index) {
 }
 
 function compareLruThenId(a, b) {
-  return (
-    (finiteNum(a?.lastUsedAt, 0) - finiteNum(b?.lastUsedAt, 0)) ||
-    String(a?.id ?? '').localeCompare(String(b?.id ?? ''))
-  );
+  const diff = finiteNum(a?.lastUsedAt, 0) - finiteNum(b?.lastUsedAt, 0);
+  if (diff !== 0) return diff;
+  const aId = a?.id;
+  const bId = b?.id;
+  const aStr = typeof aId === 'string' ? aId : String(aId ?? '');
+  const bStr = typeof bId === 'string' ? bId : String(bId ?? '');
+  return aStr.localeCompare(bStr);
 }
 
 function deterministicLruSortInPlace(items) {
@@ -231,7 +239,11 @@ export function classifyForegroundTask(task) {
       return explicit;
     }
   }
-  const probe = `${task.name ?? ''} ${task.process ?? ''} ${task.command ?? ''}`.trim();
+  const tName = task.name;
+  const tProc = task.process;
+  const tCmd = task.command;
+  if (!tName && !tProc && !tCmd) return 'other';
+  const probe = `${tName ?? ''} ${tProc ?? ''} ${tCmd ?? ''}`.trim();
   if (!probe) return 'other';
   for (let i = 0; i < WORKLOAD_PATTERNS.length; i++) {
     const rule = WORKLOAD_PATTERNS[i];
@@ -246,6 +258,21 @@ export function classifyForegroundTask(task) {
  */
 export function analyzeForegroundWorkloads(foregroundTasks = [], previousForegroundRamGiB = 0) {
   const list = Array.isArray(foregroundTasks) ? foregroundTasks : [];
+  if (list.length === 0) {
+    const prevRam = parseFiniteNonNegative(previousForegroundRamGiB) ?? 0;
+    const deltaRamGiB = round2(-prevRam);
+    return {
+      activeCount: 0,
+      activeTasks: [],
+      categories: [],
+      totalRamGiB: 0,
+      deltaRamGiB,
+      hasHeavyDev: false,
+      hasHeavyForeground: false,
+      spikeDetected: false,
+      highCpuBuild: false,
+    };
+  }
   const activeTasks = [];
   const categories = new Set();
   let totalRamGiB = 0;
@@ -300,6 +327,35 @@ export function analyzeForegroundWorkloads(foregroundTasks = [], previousForegro
 /**
  * Resolve the required reserved free RAM target (6.50 GiB default / 8.50 GiB heavy-dev).
  */
+function clampReserveTargets(defaultReserveGiB, heavyDevReserveGiB) {
+  const def = defaultReserveGiB === DEFAULT_RESERVED_FREE_RAM_GIB
+    ? DEFAULT_RESERVED_FREE_RAM_GIB
+    : round2(Math.max(DEFAULT_RESERVED_FREE_RAM_GIB, parseFiniteNonNegative(defaultReserveGiB) ?? DEFAULT_RESERVED_FREE_RAM_GIB));
+  const heavy = heavyDevReserveGiB === HEAVY_DEV_RESERVED_FREE_RAM_GIB && def <= HEAVY_DEV_RESERVED_FREE_RAM_GIB
+    ? HEAVY_DEV_RESERVED_FREE_RAM_GIB
+    : round2(Math.max(def, parseFiniteNonNegative(heavyDevReserveGiB) ?? HEAVY_DEV_RESERVED_FREE_RAM_GIB));
+  return { def, heavy };
+}
+
+function resolveReservedFromTargets(profile, foregroundAnalysis, def, heavy) {
+  if (profile === 'auto' || profile === undefined || profile === null) {
+    return foregroundAnalysis?.hasHeavyDev
+      ? { mode: 'heavy_dev', reservedFreeRamGiB: heavy }
+      : { mode: 'default', reservedFreeRamGiB: def };
+  }
+  const mode = typeof profile === 'string' ? profile.toLowerCase() : String(profile).toLowerCase();
+  if (HEAVY_DEV_PROFILE_MODES.has(mode)) {
+    return { mode: 'heavy_dev', reservedFreeRamGiB: heavy };
+  }
+  if (DEFAULT_PROFILE_MODES.has(mode)) {
+    return { mode: 'default', reservedFreeRamGiB: def };
+  }
+  if (foregroundAnalysis?.hasHeavyDev) {
+    return { mode: 'heavy_dev', reservedFreeRamGiB: heavy };
+  }
+  return { mode: 'default', reservedFreeRamGiB: def };
+}
+
 export function resolveReservedFreeRamGiB(options = {}) {
   const {
     profile = 'auto',
@@ -307,23 +363,8 @@ export function resolveReservedFreeRamGiB(options = {}) {
     defaultReserveGiB = DEFAULT_RESERVED_FREE_RAM_GIB,
     heavyDevReserveGiB = HEAVY_DEV_RESERVED_FREE_RAM_GIB,
   } = options && typeof options === 'object' ? options : {};
-  const def = defaultReserveGiB === DEFAULT_RESERVED_FREE_RAM_GIB
-    ? DEFAULT_RESERVED_FREE_RAM_GIB
-    : Math.max(DEFAULT_RESERVED_FREE_RAM_GIB, parseFiniteNonNegative(defaultReserveGiB) ?? DEFAULT_RESERVED_FREE_RAM_GIB);
-  const heavy = heavyDevReserveGiB === HEAVY_DEV_RESERVED_FREE_RAM_GIB && def <= HEAVY_DEV_RESERVED_FREE_RAM_GIB
-    ? HEAVY_DEV_RESERVED_FREE_RAM_GIB
-    : Math.max(def, parseFiniteNonNegative(heavyDevReserveGiB) ?? HEAVY_DEV_RESERVED_FREE_RAM_GIB);
-  const mode = String(profile ?? 'auto').toLowerCase();
-  if (HEAVY_DEV_PROFILE_MODES.has(mode)) {
-    return { mode: 'heavy_dev', reservedFreeRamGiB: round2(heavy) };
-  }
-  if (DEFAULT_PROFILE_MODES.has(mode)) {
-    return { mode: 'default', reservedFreeRamGiB: round2(def) };
-  }
-  if (foregroundAnalysis?.hasHeavyDev) {
-    return { mode: 'heavy_dev', reservedFreeRamGiB: round2(heavy) };
-  }
-  return { mode: 'default', reservedFreeRamGiB: round2(def) };
+  const { def, heavy } = clampReserveTargets(defaultReserveGiB, heavyDevReserveGiB);
+  return resolveReservedFromTargets(profile, foregroundAnalysis, def, heavy);
 }
 
 /**
@@ -648,12 +689,11 @@ export function planDegradationLadder(options = {}) {
   const isDegradedOrHigher = stateIdx >= DEGRADED_INDEX;
   const isCritical = state === GOVERNOR_STATES.CRITICAL;
 
-  const deficitRamGiB = () => round2(Math.max(0, safeReservedFreeRamGiB - projectedFreeRamGiB));
-  const vramPressure = () => projectedVramGiB > VRAM_CAP_GIB || projectedVramGiB >= HYSTERESIS_BANDS_GIB.VRAM_DEGRADED_ENTER;
-  const stillPressured = () => deficitRamGiB() > 0 || vramPressure();
+  const vramPressureThreshold = HYSTERESIS_BANDS_GIB.VRAM_DEGRADED_ENTER;
+  let pressured = projectedFreeRamGiB < safeReservedFreeRamGiB || projectedVramGiB >= vramPressureThreshold;
 
   // Step 1: Release idle Voice / OCR workers
-  if (isGuardedOrHigher && (stillPressured() || foregroundAnalysis?.spikeDetected || state !== GOVERNOR_STATES.NORMAL)) {
+  if (isGuardedOrHigher && (pressured || foregroundAnalysis?.spikeDetected || state !== GOVERNOR_STATES.NORMAL)) {
     const workerList = Array.isArray(voiceOcrWorkers) ? voiceOcrWorkers : [];
     const idleWorkers = [];
     for (let i = 0; i < workerList.length; i++) {
@@ -667,7 +707,7 @@ export function planDegradationLadder(options = {}) {
     deterministicLruSortInPlace(idleWorkers);
 
     for (let i = 0; i < idleWorkers.length; i++) {
-      if (!stillPressured() && !foregroundAnalysis?.spikeDetected && !isDegradedOrHigher) break;
+      if (!pressured && !foregroundAnalysis?.spikeDetected && !isDegradedOrHigher) break;
       const worker = idleWorkers[i];
       const ram = parseFiniteNonNegative(worker.ramGiB) ?? 0;
       const vram = parseFiniteNonNegative(worker.vramGiB) ?? 0;
@@ -675,6 +715,7 @@ export function planDegradationLadder(options = {}) {
       freedVramGiB = round2(freedVramGiB + vram);
       projectedFreeRamGiB = round2(projectedFreeRamGiB + ram);
       projectedVramGiB = round2(Math.max(0, projectedVramGiB - vram));
+      pressured = projectedFreeRamGiB < safeReservedFreeRamGiB || projectedVramGiB >= vramPressureThreshold;
       actions.push({
         step: 1,
         action: 'release_idle_voice_ocr',
@@ -685,12 +726,12 @@ export function planDegradationLadder(options = {}) {
         zeroSsdRead: true,
         reason: 'Release idle Voice/OCR worker to preserve foreground RAM/VRAM headroom',
       });
-      if (!stillPressured() && !isCritical) break;
+      if (!pressured && !isCritical) break;
     }
   }
 
   // Step 2: Offload inactive conversation slots to `.strata-snap`
-  if (isDegradedOrHigher || stillPressured()) {
+  if (isDegradedOrHigher || pressured) {
     const slotList = Array.isArray(conversationSlots) ? conversationSlots : [];
     const inactiveSlots = [];
     for (let i = 0; i < slotList.length; i++) {
@@ -704,7 +745,7 @@ export function planDegradationLadder(options = {}) {
       deterministicLruSortInPlace(inactiveSlots);
       const normalizedSnapDir = String(snapDir || 'snapshots').replace(RE_TRAILING_SLASHES, '');
       for (let index = 0; index < inactiveSlots.length; index++) {
-        if (!stillPressured() && !isCritical) break;
+        if (!pressured && !isCritical) break;
         const slot = inactiveSlots[index];
         const ram = parseFiniteNonNegative(slot.ramGiB) ?? 0;
         const vram = parseFiniteNonNegative(slot.vramGiB) ?? 0;
@@ -714,6 +755,7 @@ export function planDegradationLadder(options = {}) {
         freedVramGiB = round2(freedVramGiB + vram);
         projectedFreeRamGiB = round2(projectedFreeRamGiB + ram);
         projectedVramGiB = round2(Math.max(0, projectedVramGiB - vram));
+        pressured = projectedFreeRamGiB < safeReservedFreeRamGiB || projectedVramGiB >= vramPressureThreshold;
         actions.push({
           step: 2,
           action: 'evict_inactive_slot_to_strata_snap',
@@ -729,7 +771,7 @@ export function planDegradationLadder(options = {}) {
   }
 
   // Step 3: Propose 512K KV format switch `k8v4` -> `Block-GTQ 3.5b`
-  if (!kvSwitchProposed && ((isDegradedOrHigher && stillPressured()) || isCritical)) {
+  if (!kvSwitchProposed && ((isDegradedOrHigher && pressured) || isCritical)) {
     const is512kK8v4 =
       safeCtxTokens >= KV_512K_CTX_TOKENS &&
       String(kvFormat ?? '').toLowerCase() === KV_FORMAT_K8V4;
@@ -753,7 +795,7 @@ export function planDegradationLadder(options = {}) {
   // Step 4: Temporarily throttle CPU worker threads `6 -> 4`
   const shouldThrottleCpu =
     nextCpuWorkers > THROTTLED_CPU_WORKERS &&
-    (isCritical || (isDegradedOrHigher && (stillPressured() || foregroundAnalysis?.highCpuBuild)));
+    (isCritical || (isDegradedOrHigher && (pressured || foregroundAnalysis?.highCpuBuild)));
 
   if (shouldThrottleCpu) {
     actions.push({
@@ -812,6 +854,8 @@ export function createMultitaskGovernor(options = {}) {
   const resolvedBands = bands === HYSTERESIS_BANDS_GIB
     ? HYSTERESIS_BANDS_GIB
     : (bands && typeof bands === 'object' ? Object.freeze({ ...HYSTERESIS_BANDS_GIB, ...bands }) : HYSTERESIS_BANDS_GIB);
+  const { def: clampedDefaultReserveGiB, heavy: clampedHeavyDevReserveGiB } =
+    clampReserveTargets(defaultReserveGiB, heavyDevReserveGiB);
 
   let state = GOVERNOR_STATES.NORMAL;
   let recoveryCandidateSinceMs = null;
@@ -882,12 +926,12 @@ export function createMultitaskGovernor(options = {}) {
     );
     previousForegroundRamGiB = foregroundAnalysis.totalRamGiB;
 
-    const reserveInfo = resolveReservedFreeRamGiB({
-      profile: input.profile ?? 'auto',
+    const reserveInfo = resolveReservedFromTargets(
+      input.profile ?? 'auto',
       foregroundAnalysis,
-      defaultReserveGiB,
-      heavyDevReserveGiB,
-    });
+      clampedDefaultReserveGiB,
+      clampedHeavyDevReserveGiB,
+    );
 
     let rawTelemetry;
     if (input.ramUsedGiB !== undefined || input.freeRamGiB !== undefined) {

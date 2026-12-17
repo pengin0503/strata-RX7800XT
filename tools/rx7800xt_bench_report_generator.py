@@ -1,25 +1,13 @@
 #!/usr/bin/env python3
 """Static HTML & Markdown Benchmark / KLD Regression Report Generator for Strata (RX 7800 XT).
 
-Ingests one or more JSON summary files produced by `tools/day0_universal_eval_harness.py`
-and emits:
-  1. Clean GitHub-flavored Markdown reports (`.md`)
+Ingests Day-0 JSON summaries (`tools/day0_universal_eval_harness.py`) and emits:
+  1. GitHub-flavored Markdown reports (`.md`)
   2. Self-contained static HTML reports (`.html`, zero external CSS/JS/CDN dependencies)
 
-Highlights:
-  - Fixed-baseline KLD badges vs `base_w9`:
-      GOLD   (KL_max <= 0.001)
-      SILVER (0.001 < KL_max <= 0.005)
-      REJECT (KL_max > 0.005)
-  - RX 7800 XT (gfx1101) Roofline Efficiency:
-      VRAM GDDR6 Peak:  624.0 GB/s (510.0 GB/s sustained)
-      DDR5-5600 Peak:    55.0 GB/s (CPU/MoE offload ceiling)
-      FP16 WMMA Peak:    74.6 TFLOPS (67.1 TFLOPS @ 212W)
-  - Win11 WDDM 0-SSD Compliance PASS/FAIL status (<=14.50 GiB VRAM, <=25.50 GiB RAM,
-      0 MiB shared VRAM spill, 0 MB decode SSD read, 0 hard page faults, <=0.5% pagefile delta)
-  - Win11 vs Native Linux ROCm delta comparison table
-
-Pure Python 3.10+ standard library only.
+Covers fixed-baseline KLD badges vs `base_w9` (GOLD <= 0.001, SILVER <= 0.005, REJECT > 0.005),
+RX 7800 XT (gfx1101) roofline efficiency (624 GB/s VRAM, 55 GB/s DDR5-5600, 74.6 TFLOPS FP16 WMMA),
+Win11 WDDM 0-SSD compliance, and Win11 vs Native Linux ROCm deltas. Pure Python 3.10+ stdlib only.
 """
 from __future__ import annotations
 
@@ -33,14 +21,11 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
-
-# ---------------------------------------------------------------------------
-# Constants (RX 7800 XT gfx1101 + DDR5-5600 + Fixed-Baseline KLD Gate)
-# ---------------------------------------------------------------------------
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 GENERATOR_VERSION = "1.0.0"
 DEFAULT_BASELINE_NAME = "base_w9"
+DEFAULT_TITLE = "RX 7800 XT (gfx1101) Benchmark & KLD Regression Report"
 
 KLD_GOLD_MAX: float = 0.001
 KLD_SILVER_MAX: float = 0.005
@@ -58,6 +43,7 @@ GRADE_GOLD = "GOLD"
 GRADE_SILVER = "SILVER"
 GRADE_REJECT = "REJECT"
 GRADE_SKIPPED = "SKIPPED"
+_VALID_GRADES = (GRADE_GOLD, GRADE_SILVER, GRADE_REJECT, GRADE_SKIPPED)
 
 PLATFORM_WIN11 = "win11"
 PLATFORM_LINUX_ROCM = "linux_rocm"
@@ -67,7 +53,6 @@ _PLATFORM_LABELS: Dict[str, str] = {
     PLATFORM_WIN11: "Win11 (WDDM)",
     PLATFORM_LINUX_ROCM: "Linux (Native ROCm)",
 }
-
 _HTML_KLD_CLS: Dict[str, str] = {
     GRADE_GOLD: "badge-gold",
     GRADE_SILVER: "badge-silver",
@@ -75,10 +60,39 @@ _HTML_KLD_CLS: Dict[str, str] = {
     GRADE_SKIPPED: "badge-muted",
 }
 
-
-# ---------------------------------------------------------------------------
-# Normalized Run Model
-# ---------------------------------------------------------------------------
+_HTML_CSS = """\
+:root{--bg:#0b1120;--card:#111827;--border:#1f2937;--text:#e5e7eb;--muted:#9ca3af;--gold-bg:#422006;--gold-fg:#facc15;--gold-bd:#854d0e;--silver-bg:#1e293b;--silver-fg:#cbd5e1;--silver-bd:#475569;--pass-bg:#052e16;--pass-fg:#4ade80;--pass-bd:#166534;--fail-bg:#450a0a;--fail-fg:#f87171;--fail-bd:#991b1b}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1320px;margin:0 auto}
+header{margin-bottom:20px}
+h1{margin:0 0 6px;font-size:22px;font-weight:700;color:#f8fafc}
+h2{margin:0 0 12px;font-size:16px;font-weight:600;color:#f1f5f9}
+.sub{color:var(--muted);font-size:13px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px;margin:16px 0 20px}
+.kpi{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
+.kpi .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.kpi .val{font-size:20px;font-weight:700;margin-top:4px;color:#f8fafc}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px;margin-bottom:18px}
+.card-fail{border-color:var(--fail-bd)}
+.tbl-scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:8px 10px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
+th{color:var(--muted);font-weight:600;font-size:12px;background:#0f172a}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;border:1px solid transparent}
+.badge-gold{background:var(--gold-bg);color:var(--gold-fg);border-color:var(--gold-bd)}
+.badge-silver{background:var(--silver-bg);color:var(--silver-fg);border-color:var(--silver-bd)}
+.badge-pass{background:var(--pass-bg);color:var(--pass-fg);border-color:var(--pass-bd)}
+.badge-reject{background:var(--fail-bg);color:var(--fail-fg);border-color:var(--fail-bd)}
+.badge-muted{background:#1f2937;color:var(--muted);border-color:#374151}
+.bar-wrap{display:inline-flex;align-items:center;gap:6px}
+.bar-pct{font-variant-numeric:tabular-nums;font-size:12px;color:var(--text);min-width:42px;text-align:right}
+.delta-pos{color:#4ade80;font-weight:600}
+.delta-neg{color:#f87171;font-weight:600}
+.muted{color:var(--muted)}
+footer{margin-top:12px;color:var(--muted);font-size:12px;text-align:right}"""
 
 
 @dataclass(frozen=True)
@@ -87,7 +101,7 @@ class NormalizedRun:
 
     run_id: str
     source_path: str
-    platform: str                          # "win11" | "linux_rocm" | "unknown"
+    platform: str
     generated_at: str
     model_name: str
     model_arch: str
@@ -95,8 +109,6 @@ class NormalizedRun:
     weight_bpw: float
     active_params_b: float
     baseline_name: str
-
-    # Verdict & KLD
     verdict_status: str
     gate_passed: bool
     kld_status: str
@@ -105,8 +117,6 @@ class NormalizedRun:
     kld_gold_max: float
     kld_silver_max: float
     kld_gate_passed: bool
-
-    # Roofline (624 GB/s VRAM, 55 GB/s DDR5-5600, 74.6 TFLOPS FP16 WMMA)
     decode_tok_s: float
     prefill_tok_s: float
     vram_achieved_bw_gb_s: float
@@ -118,15 +128,11 @@ class NormalizedRun:
     wmma_peak_util_pct: float
     wmma_212w_util_pct: float
     decode_regime: str
-
-    # Power telemetry (31 JPY/kWh)
     yen_per_kwh: float
     gpu_tok_per_j: float
     sys_ac_tok_per_j: float
     gpu_yen_per_1m_out: float
     sys_ac_yen_per_1m_out: float
-
-    # 0-SSD & WDDM Compliance
     zero_ssd_passed: bool
     wddm_passed: bool
     peak_vram_gib: Optional[float]
@@ -161,11 +167,6 @@ class OsComparisonDelta:
     kld_max_delta: Optional[float]
 
 
-# ---------------------------------------------------------------------------
-# Helpers & Classification
-# ---------------------------------------------------------------------------
-
-
 def _mapping(obj: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     val = obj.get(key)
     return val if isinstance(val, Mapping) else {}
@@ -196,10 +197,33 @@ def _as_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def _bounded_float(val: Any, default: float, *, strict_positive: bool = False) -> float:
+    parsed = _as_float(val)
+    if parsed is None or (parsed <= 0.0 if strict_positive else parsed < 0.0):
+        return default
+    return parsed
+
+
 def _finite_diff(a: Optional[float], b: Optional[float], digits: int) -> Optional[float]:
     if a is None or b is None or not (math.isfinite(a) and math.isfinite(b)):
         return None
     return round(a - b, digits)
+
+
+def _delta_and_pct(lin_val: float, win_val: float) -> Tuple[float, Optional[float]]:
+    if not (math.isfinite(lin_val) and math.isfinite(win_val)):
+        return 0.0, None
+    delta = lin_val - win_val
+    pct = (delta / win_val) * 100.0 if win_val > 0.0 else None
+    return round(delta, 2), (round(pct, 2) if pct is not None else None)
+
+
+def _extract_gib(wobs: Mapping[str, Any], meas: Mapping[str, Any], name: str) -> Optional[float]:
+    gib = _as_float(wobs.get(f"peak_{name}_gib"))
+    if gib is not None:
+        return gib
+    mib = _as_float(wobs.get(f"peak_{name}_mib"), _as_float(meas.get(f"peak_{name}_mib")))
+    return mib / 1024.0 if mib is not None else None
 
 
 def classify_kld_grade(
@@ -213,7 +237,7 @@ def classify_kld_grade(
     if kl_max is None or not math.isfinite(kl_max):
         if fallback_grade:
             g = fallback_grade.strip().upper()
-            if g in (GRADE_GOLD, GRADE_SILVER, GRADE_REJECT, GRADE_SKIPPED):
+            if g in _VALID_GRADES:
                 return g
         return GRADE_SKIPPED
     if kl_max <= gold_max + 1e-12:
@@ -225,24 +249,14 @@ def classify_kld_grade(
 
 def normalize_platform(raw_hint: Optional[str], data: Mapping[str, Any], source_path: str) -> str:
     """Normalize OS/runtime platform to 'win11', 'linux_rocm', or 'unknown'."""
-    candidates: List[str] = []
-    if raw_hint:
-        candidates.append(str(raw_hint))
-    for key in ("platform", "os", "runtime_os", "target_os"):
-        if data.get(key):
-            candidates.append(str(data[key]))
     env = _mapping(data, "environment")
-    for key in ("os", "platform", "runtime"):
-        if env.get(key):
-            candidates.append(str(env[key]))
-    wddm = _mapping(data, "wddm_compliance")
-    if wddm.get("probe_source"):
-        candidates.append(str(wddm["probe_source"]))
-    power = _mapping(data, "power_telemetry")
-    if power.get("source"):
-        candidates.append(str(power["source"]))
-    candidates.append(source_path)
-
+    candidates: List[str] = [
+        *([] if not raw_hint else [str(raw_hint)]),
+        *(str(data[k]) for k in ("platform", "os", "runtime_os", "target_os") if data.get(k)),
+        *(str(env[k]) for k in ("os", "platform", "runtime") if env.get(k)),
+        *(str(v) for v in (_mapping(data, "wddm_compliance").get("probe_source"), _mapping(data, "power_telemetry").get("source")) if v),
+        source_path,
+    ]
     for cand in candidates:
         low = cand.lower()
         if any(tok in low for tok in ("linux", "rocm", "ubuntu", "native_linux")):
@@ -260,15 +274,13 @@ def _extract_kld_max(kld_gate: Mapping[str, Any]) -> Optional[float]:
             return v
     arms = kld_gate.get("arms")
     if isinstance(arms, Sequence) and not isinstance(arms, (str, bytes)):
-        arm_vals: List[float] = []
-        for arm in arms:
-            if not isinstance(arm, Mapping):
-                continue
-            for key in ("kl_max", "worst_kl", "max_kl"):
-                v = _as_float(arm.get(key))
-                if v is not None:
-                    arm_vals.append(v)
-                    break
+        arm_vals = [
+            v
+            for arm in arms
+            if isinstance(arm, Mapping)
+            for v in (next((_as_float(arm.get(k)) for k in ("kl_max", "worst_kl", "max_kl") if _as_float(arm.get(k)) is not None), None),)
+            if v is not None
+        ]
         if arm_vals:
             return max(arm_vals)
     return _as_float(kld_gate.get("kl_max"))
@@ -276,19 +288,18 @@ def _extract_kld_max(kld_gate: Mapping[str, Any]) -> Optional[float]:
 
 def _extract_ddr5_bw_gb_s(data: Mapping[str, Any]) -> Optional[float]:
     roofline = _mapping(data, "roofline")
+    base_keys = ("ddr5_achieved_bw_gb_s", "ddr5_bw_gb_s", "ram_bw_gb_s", "offload_bw_gb_s")
     for section_key in ("ddr5", "ram", "offload", "decode"):
         sec = _mapping(roofline, section_key)
         if not sec:
             continue
-        keys = ("ddr5_achieved_bw_gb_s", "ddr5_bw_gb_s", "ram_bw_gb_s", "offload_bw_gb_s")
-        if section_key != "decode":
-            keys = (*keys, "achieved_bw_gb_s")
+        keys = base_keys if section_key == "decode" else (*base_keys, "achieved_bw_gb_s")
         for k in keys:
             v = _as_float(sec.get(k))
             if v is not None:
                 return v
     meas = _mapping(data, "measurement")
-    for k in ("ddr5_bw_gb_s", "ram_bw_gb_s", "offload_bw_gb_s"):
+    for k in base_keys[1:]:
         v = _as_float(meas.get(k))
         if v is not None:
             return v
@@ -308,52 +319,32 @@ def parse_day0_report(
     meas = _mapping(data, "measurement")
     kld = _mapping(data, "kld_gate")
     roof = _mapping(data, "roofline")
-    roof_dec = _mapping(roof, "decode")
-    roof_pf = _mapping(roof, "prefill")
-    roof_wk = _mapping(roof, "model_workload")
+    roof_dec, roof_pf, roof_wk = _mapping(roof, "decode"), _mapping(roof, "prefill"), _mapping(roof, "model_workload")
     power = _mapping(data, "power_telemetry")
     peff = _mapping(power, "efficiency")
     wddm = _mapping(data, "wddm_compliance")
-    wobs = _mapping(wddm, "observed")
-    wlim = _mapping(wddm, "limits")
-    wchk = _mapping(wddm, "checks")
+    wobs, wlim, wchk = _mapping(wddm, "observed"), _mapping(wddm, "limits"), _mapping(wddm, "checks")
 
     thresholds = _mapping(kld, "thresholds")
-    raw_gold = _as_float(thresholds.get("gold_max_kl"))
-    gold_max = raw_gold if (raw_gold is not None and raw_gold >= 0.0) else KLD_GOLD_MAX
-    raw_silver = _as_float(thresholds.get("silver_max_kl"))
-    silver_max = raw_silver if (raw_silver is not None and raw_silver >= 0.0) else KLD_SILVER_MAX
+    gold_max = _bounded_float(thresholds.get("gold_max_kl"), KLD_GOLD_MAX)
+    silver_max = _bounded_float(thresholds.get("silver_max_kl"), KLD_SILVER_MAX)
     kl_max = _extract_kld_max(kld)
     raw_kld_grade = str(kld.get("grade") or verdict.get("kld_grade") or GRADE_SKIPPED)
-    kld_grade = classify_kld_grade(
-        kl_max, gold_max=gold_max, silver_max=silver_max, fallback_grade=raw_kld_grade
-    )
+    kld_grade = classify_kld_grade(kl_max, gold_max=gold_max, silver_max=silver_max, fallback_grade=raw_kld_grade)
     kld_gate_passed = bool(kld.get("gate_passed", kld_grade != GRADE_REJECT))
     kld_status = str(kld.get("status") or ("SKIPPED" if kld_grade == GRADE_SKIPPED else "EVALUATED"))
 
-    # Roofline numbers (normalized against RX 7800 XT 624 GB/s, DDR5-5600 55 GB/s, 74.6 TFLOPS)
     decode_tok_s = _as_float(roof_dec.get("measured_tok_s"), _as_float(meas.get("decode_tok_s"), 0.0)) or 0.0
     prefill_tok_s = _as_float(roof_pf.get("measured_tok_s"), _as_float(meas.get("prefill_tok_s"), 0.0)) or 0.0
-
     vram_bw = _as_float(roof_dec.get("achieved_bw_gb_s"), 0.0) or 0.0
     ddr5_bw = _extract_ddr5_bw_gb_s(data)
     ddr5_pct = ((ddr5_bw / DDR5_5600_PEAK_GB_S) * 100.0) if ddr5_bw is not None else None
     wmma_tflops = _as_float(roof_pf.get("achieved_tflops"), 0.0) or 0.0
 
-    # WDDM & 0-SSD compliance
-    raw_max_vram = _as_float(wlim.get("max_vram_gib"))
-    max_vram_gib = raw_max_vram if (raw_max_vram is not None and raw_max_vram > 0.0) else WIN11_MAX_VRAM_GIB
-    raw_max_ram = _as_float(wlim.get("max_ram_gib"))
-    max_ram_gib = raw_max_ram if (raw_max_ram is not None and raw_max_ram > 0.0) else WIN11_MAX_RAM_GIB
-
-    peak_vram_gib = _as_float(wobs.get("peak_vram_gib"))
-    if peak_vram_gib is None:
-        v_mib = _as_float(wobs.get("peak_vram_mib"), _as_float(meas.get("peak_vram_mib")))
-        peak_vram_gib = v_mib / 1024.0 if v_mib is not None else None
-    peak_ram_gib = _as_float(wobs.get("peak_ram_gib"))
-    if peak_ram_gib is None:
-        r_mib = _as_float(wobs.get("peak_ram_mib"), _as_float(meas.get("peak_ram_mib")))
-        peak_ram_gib = r_mib / 1024.0 if r_mib is not None else None
+    max_vram_gib = _bounded_float(wlim.get("max_vram_gib"), WIN11_MAX_VRAM_GIB, strict_positive=True)
+    max_ram_gib = _bounded_float(wlim.get("max_ram_gib"), WIN11_MAX_RAM_GIB, strict_positive=True)
+    peak_vram_gib = _extract_gib(wobs, meas, "vram")
+    peak_ram_gib = _extract_gib(wobs, meas, "ram")
 
     shared_spill = _as_float(wobs.get("shared_vram_spill_mib"), 0.0) or 0.0
     ssd_read = _as_float(wobs.get("ssd_read_mb_decode"), 0.0) or 0.0
@@ -373,9 +364,7 @@ def parse_day0_report(
     vram_ok = peak_vram_gib is None or peak_vram_gib <= max_vram_gib + 1e-6
     ram_ok = peak_ram_gib is None or peak_ram_gib <= max_ram_gib + 1e-6
     wddm_passed = bool(wddm.get("passed", zero_ssd_ok and vram_ok and ram_ok))
-
     stem = Path(source_path).stem
-    raw_yen = _as_float(power.get("yen_per_kwh"))
 
     return NormalizedRun(
         run_id=str(data.get("run_id") or stem),
@@ -407,7 +396,7 @@ def parse_day0_report(
         wmma_peak_util_pct=round((wmma_tflops / RX7800XT_FP16_WMMA_PEAK_TFLOPS) * 100.0, 2),
         wmma_212w_util_pct=round((wmma_tflops / RX7800XT_FP16_WMMA_212W_TFLOPS) * 100.0, 2),
         decode_regime=str(roof_wk.get("decode_regime") or "memory_bandwidth_bound"),
-        yen_per_kwh=raw_yen if (raw_yen is not None and raw_yen >= 0.0) else 31.0,
+        yen_per_kwh=_bounded_float(power.get("yen_per_kwh"), 31.0),
         gpu_tok_per_j=_as_float(peff.get("gpu_tok_per_j"), 0.0) or 0.0,
         sys_ac_tok_per_j=_as_float(peff.get("sys_ac_tok_per_j"), 0.0) or 0.0,
         gpu_yen_per_1m_out=_as_float(peff.get("gpu_yen_per_1m_out_tok"), 0.0) or 0.0,
@@ -435,31 +424,13 @@ def load_day0_json_file(
 ) -> List[NormalizedRun]:
     """Load one Day-0 harness JSON file (single dict or list/bundle of runs)."""
     raw = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
-    items: Optional[List[Any]] = None
-    if isinstance(raw, Mapping):
-        if isinstance(raw.get("runs"), list):
-            items = raw["runs"]
-        else:
-            return [
-                parse_day0_report(
-                    raw,
-                    source_path=path.name,
-                    platform_override=platform_override,
-                    baseline_name=baseline_name,
-                )
-            ]
-    elif isinstance(raw, list):
-        items = raw
-
+    if isinstance(raw, Mapping) and not isinstance(raw.get("runs"), list):
+        return [parse_day0_report(raw, source_path=path.name, platform_override=platform_override, baseline_name=baseline_name)]
+    items = raw["runs"] if isinstance(raw, Mapping) else (raw if isinstance(raw, list) else None)
     if items is None:
         raise ValueError(f"Unsupported JSON root in {path}: expected object or array")
     return [
-        parse_day0_report(
-            item,
-            source_path=f"{path.name}#{idx}",
-            platform_override=platform_override,
-            baseline_name=baseline_name,
-        )
+        parse_day0_report(item, source_path=f"{path.name}#{idx}", platform_override=platform_override, baseline_name=baseline_name)
         for idx, item in enumerate(items)
         if isinstance(item, Mapping)
     ]
@@ -467,35 +438,27 @@ def load_day0_json_file(
 
 def compute_os_deltas(runs: Sequence[NormalizedRun]) -> List[OsComparisonDelta]:
     """Pair Win11 and Native Linux ROCm runs by (model_name, ctx_len) and compute deltas."""
-    win_map: Dict[Tuple[str, int], NormalizedRun] = {}
-    lin_map: Dict[Tuple[str, int], NormalizedRun] = {}
+    by_plat: Dict[str, Dict[Tuple[str, int], NormalizedRun]] = {PLATFORM_WIN11: {}, PLATFORM_LINUX_ROCM: {}}
     for run in runs:
-        key = (run.model_name, run.ctx_len)
-        if run.platform == PLATFORM_WIN11:
-            win_map.setdefault(key, run)
-        elif run.platform == PLATFORM_LINUX_ROCM:
-            lin_map.setdefault(key, run)
+        if run.platform in by_plat:
+            by_plat[run.platform].setdefault((run.model_name, run.ctx_len), run)
 
+    win_map, lin_map = by_plat[PLATFORM_WIN11], by_plat[PLATFORM_LINUX_ROCM]
     deltas: List[OsComparisonDelta] = []
     for key in sorted(win_map.keys() & lin_map.keys()):
-        w = win_map[key]
-        l = lin_map[key]
-        dec_ok = math.isfinite(l.decode_tok_s) and math.isfinite(w.decode_tok_s)
-        dec_delta = (l.decode_tok_s - w.decode_tok_s) if dec_ok else 0.0
-        dec_pct = ((dec_delta / w.decode_tok_s) * 100.0) if (dec_ok and w.decode_tok_s > 0.0) else None
-        pf_ok = math.isfinite(l.prefill_tok_s) and math.isfinite(w.prefill_tok_s)
-        pf_delta = (l.prefill_tok_s - w.prefill_tok_s) if pf_ok else 0.0
-        pf_pct = ((pf_delta / w.prefill_tok_s) * 100.0) if (pf_ok and w.prefill_tok_s > 0.0) else None
+        w, l = win_map[key], lin_map[key]
+        dec_delta, dec_pct = _delta_and_pct(l.decode_tok_s, w.decode_tok_s)
+        pf_delta, pf_pct = _delta_and_pct(l.prefill_tok_s, w.prefill_tok_s)
         deltas.append(
             OsComparisonDelta(
                 model_name=key[0],
                 ctx_len=key[1],
                 win11=w,
                 linux_rocm=l,
-                decode_delta_tok_s=round(dec_delta, 2),
-                decode_delta_pct=round(dec_pct, 2) if dec_pct is not None else None,
-                prefill_delta_tok_s=round(pf_delta, 2),
-                prefill_delta_pct=round(pf_pct, 2) if pf_pct is not None else None,
+                decode_delta_tok_s=dec_delta,
+                decode_delta_pct=dec_pct,
+                prefill_delta_tok_s=pf_delta,
+                prefill_delta_pct=pf_pct,
                 vram_bw_delta_gb_s=_finite_diff(l.vram_achieved_bw_gb_s, w.vram_achieved_bw_gb_s, 2) or 0.0,
                 vram_bw_util_delta_pct=_finite_diff(l.vram_peak_util_pct, w.vram_peak_util_pct, 2) or 0.0,
                 peak_vram_delta_gib=_finite_diff(l.peak_vram_gib, w.peak_vram_gib, 3),
@@ -507,11 +470,6 @@ def compute_os_deltas(runs: Sequence[NormalizedRun]) -> List[OsComparisonDelta]:
     return deltas
 
 
-# ---------------------------------------------------------------------------
-# Formatting Helpers
-# ---------------------------------------------------------------------------
-
-
 def _fmt_kld(kl: Optional[float]) -> str:
     return f"{kl:.6f}" if (kl is not None and math.isfinite(kl)) else "N/A"
 
@@ -519,156 +477,43 @@ def _fmt_kld(kl: Optional[float]) -> str:
 def _fmt_signed(val: Optional[float], suffix: str = "", digits: int = 2) -> str:
     if val is None or not math.isfinite(val):
         return "N/A"
-    sign = "+" if val > 0 else ""
-    return f"{sign}{val:.{digits}f}{suffix}"
+    return f"{'+' if val > 0 else ''}{val:.{digits}f}{suffix}"
 
 
-def _kld_md_badge(run: NormalizedRun) -> str:
-    if run.kld_grade == GRADE_GOLD:
-        return f"**GOLD** (`<= {run.kld_gold_max:g}` vs `{run.baseline_name}`)"
-    if run.kld_grade == GRADE_SILVER:
-        return f"**SILVER** (`<= {run.kld_silver_max:g}` vs `{run.baseline_name}`)"
-    if run.kld_grade == GRADE_REJECT:
-        return f"**REJECT** (`> {run.kld_silver_max:g}` vs `{run.baseline_name}`)"
-    return f"SKIPPED (vs `{run.baseline_name}`)"
+def _fmt_ratio(val: Optional[float], limit: float) -> str:
+    return f"{val:.3f} / {limit:.2f}" if val is not None else "N/A"
 
 
 def _platform_label(platform: str) -> str:
     return _PLATFORM_LABELS.get(platform, "Unspecified")
 
 
-def _summarize_runs(
-    runs: Sequence[NormalizedRun],
-) -> Tuple[int, int, int, int, int, List[Tuple[str, str]]]:
-    n_pass = n_gold = n_silver = n_reject = n_zero_ssd = 0
-    all_failures: List[Tuple[str, str]] = []
-    for r in runs:
-        if r.gate_passed:
-            n_pass += 1
-        if r.kld_grade == GRADE_GOLD:
-            n_gold += 1
-        elif r.kld_grade == GRADE_SILVER:
-            n_silver += 1
-        elif r.kld_grade == GRADE_REJECT:
-            n_reject += 1
-        if r.zero_ssd_passed and r.wddm_passed:
-            n_zero_ssd += 1
-        for reason in (r.failure_reasons or r.violations):
-            all_failures.append((r.run_id, reason))
-    return n_pass, n_gold, n_silver, n_reject, n_zero_ssd, all_failures
+def _kld_threshold_expr(run: NormalizedRun, *, html_entities: bool = False) -> Optional[str]:
+    le, gt = ("&le;", "&gt;") if html_entities else ("<=", ">")
+    if run.kld_grade == GRADE_GOLD:
+        return f"{le} {run.kld_gold_max:g}"
+    if run.kld_grade == GRADE_SILVER:
+        return f"{le} {run.kld_silver_max:g}"
+    if run.kld_grade == GRADE_REJECT:
+        return f"{gt} {run.kld_silver_max:g}"
+    return None
 
 
-# ---------------------------------------------------------------------------
-# Markdown Renderer
-# ---------------------------------------------------------------------------
+def _kld_md_badge(run: NormalizedRun) -> str:
+    expr = _kld_threshold_expr(run)
+    if expr is None:
+        return f"SKIPPED (vs `{run.baseline_name}`)"
+    return f"**{run.kld_grade}** (`{expr}` vs `{run.baseline_name}`)"
 
 
-def render_markdown_report(
-    runs: Sequence[NormalizedRun],
-    *,
-    title: str = "RX 7800 XT (gfx1101) Benchmark & KLD Regression Report",
-    deltas: Optional[Sequence[OsComparisonDelta]] = None,
-) -> str:
-    """Render a clean GitHub-flavored Markdown benchmark & KLD regression report."""
-    if not runs:
-        raise ValueError("Cannot render report with zero runs")
-
-    os_deltas = list(deltas) if deltas is not None else compute_os_deltas(runs)
-    n_pass, n_gold, n_silver, n_reject, n_zero_ssd, all_failures = _summarize_runs(runs)
-
-    lines: List[str] = [
-        f"# {title}",
-        "",
-        f"- **Hardware Ceilings**: VRAM `{RX7800XT_VRAM_PEAK_GB_S:.1f} GB/s` (sustained `{RX7800XT_VRAM_SUSTAINED_GB_S:.1f} GB/s`) | "
-        f"DDR5-5600 `{DDR5_5600_PEAK_GB_S:.1f} GB/s` | FP16 WMMA `{RX7800XT_FP16_WMMA_PEAK_TFLOPS:.1f} TFLOPS` (`{RX7800XT_FP16_WMMA_212W_TFLOPS:.1f}` @ 212W)",
-        f"- **KLD Gate (vs `{runs[0].baseline_name}`)**: `GOLD <= {KLD_GOLD_MAX:g}` | `SILVER <= {KLD_SILVER_MAX:g}` | `REJECT > {KLD_SILVER_MAX:g}`",
-        f"- **Summary**: `{len(runs)}` runs | Gate PASS `{n_pass}/{len(runs)}` | KLD GOLD `{n_gold}`, SILVER `{n_silver}`, REJECT `{n_reject}` | 0-SSD PASS `{n_zero_ssd}/{len(runs)}`",
-        "",
-        "## 1. Benchmark, KLD Gate & 0-SSD Summary",
-        "",
-        "| Run | Platform | Model | Ctx | KLD Badge (vs `base_w9`) | `KL_max` | Decode (`tok/s`) | Prefill (`tok/s`) | 0-SSD / WDDM | Verdict |",
-        "|---|---|---|---:|---|---:|---:|---:|:---:|:---:|",
-    ]
-
-    for r in runs:
-        ssd_badge = "**PASS**" if (r.zero_ssd_passed and r.wddm_passed) else "**FAIL**"
-        lines.append(
-            f"| `{r.run_id}` | {_platform_label(r.platform)} | {r.model_name} | `{r.ctx_len}` | "
-            f"{_kld_md_badge(r)} | `{_fmt_kld(r.kld_max)}` | `{r.decode_tok_s:.2f}` | `{r.prefill_tok_s:.1f}` | "
-            f"{ssd_badge} | **{r.verdict_status}** |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "## 2. RX 7800 XT Roofline Efficiency (`624 GB/s` VRAM / `55 GB/s` DDR5-5600 / `74.6 TFLOPS`)",
-            "",
-            "| Run | Platform | VRAM BW (`GB/s`) | VRAM Eff (`% of 624 GB/s`) | DDR5-5600 BW (`GB/s`) | DDR5 Eff (`% of 55 GB/s`) | FP16 WMMA (`TFLOPS`) | WMMA Eff (`% of 74.6 TFLOPS`) | Sys `tok/J` | `JPY / 1M out` |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-        ]
-    )
-
-    for r in runs:
-        ddr5_bw_str = f"`{r.ddr5_achieved_bw_gb_s:.2f}`" if r.ddr5_achieved_bw_gb_s is not None else "N/A"
-        ddr5_pct_str = f"`{r.ddr5_peak_util_pct:.1f}%`" if r.ddr5_peak_util_pct is not None else "N/A"
-        lines.append(
-            f"| `{r.run_id}` | {_platform_label(r.platform)} | `{r.vram_achieved_bw_gb_s:.2f}` | `{r.vram_peak_util_pct:.1f}%` | "
-            f"{ddr5_bw_str} | {ddr5_pct_str} | `{r.wmma_achieved_tflops:.2f}` | `{r.wmma_peak_util_pct:.1f}%` | "
-            f"`{r.sys_ac_tok_per_j:.3f}` | `{r.sys_ac_yen_per_1m_out:.2f}` |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "## 3. 0-SSD & WDDM Memory Invariants (`<= 14.50 GiB` VRAM / `<= 25.50 GiB` RAM)",
-            "",
-            "| Run | Platform | Peak VRAM (`GiB`) | Peak RAM (`GiB`) | Shared Spill (`MiB`) | SSD Decode Read (`MB`) | Hard Page Faults | Pagefile Delta (`%`) | 0-SSD Status |",
-            "|---|---|---:|---:|---:|---:|---:|---:|:---:|",
-        ]
-    )
-
-    for r in runs:
-        vram_s = f"`{r.peak_vram_gib:.3f} / {r.max_vram_gib:.2f}`" if r.peak_vram_gib is not None else "N/A"
-        ram_s = f"`{r.peak_ram_gib:.3f} / {r.max_ram_gib:.2f}`" if r.peak_ram_gib is not None else "N/A"
-        pf_s = f"`{r.pagefile_delta_pct:.3f}%`" if r.pagefile_delta_pct is not None else "N/A"
-        status = "**PASS**" if (r.zero_ssd_passed and r.wddm_passed) else "**FAIL**"
-        lines.append(
-            f"| `{r.run_id}` | {_platform_label(r.platform)} | {vram_s} | {ram_s} | "
-            f"`{r.shared_vram_spill_mib:.2f}` | `{r.ssd_read_mb_decode:.2f}` | `{r.hard_page_faults}` | {pf_s} | {status} |"
-        )
-
-    if os_deltas:
-        lines.extend(
-            [
-                "",
-                "## 4. Win11 vs Native Linux ROCm Deltas (Linux ROCm - Win11)",
-                "",
-                "| Model | Ctx | Decode Delta (`tok/s`, `%`) | Prefill Delta (`tok/s`, `%`) | VRAM BW Delta (`GB/s`, `pp`) | Peak VRAM Delta (`GiB`) | Sys `tok/J` Delta | `JPY / 1M` Delta | `KL_max` Delta |",
-                "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-            ]
-        )
-        for d in os_deltas:
-            dec_s = f"`{_fmt_signed(d.decode_delta_tok_s)}` (`{_fmt_signed(d.decode_delta_pct, '%', 1)}`)"
-            pf_s = f"`{_fmt_signed(d.prefill_delta_tok_s, '', 1)}` (`{_fmt_signed(d.prefill_delta_pct, '%', 1)}`)"
-            bw_s = f"`{_fmt_signed(d.vram_bw_delta_gb_s)}` (`{_fmt_signed(d.vram_bw_util_delta_pct, 'pp', 1)}`)"
-            vram_s = f"`{_fmt_signed(d.peak_vram_delta_gib, ' GiB', 3)}`" if d.peak_vram_delta_gib is not None else "N/A"
-            kld_s = f"`{_fmt_signed(d.kld_max_delta, '', 6)}`" if d.kld_max_delta is not None else "N/A"
-            lines.append(
-                f"| {d.model_name} | `{d.ctx_len}` | {dec_s} | {pf_s} | {bw_s} | {vram_s} | "
-                f"`{_fmt_signed(d.sys_tok_per_j_delta, '', 4)}` | `{_fmt_signed(d.sys_yen_per_1m_delta, ' JPY', 2)}` | {kld_s} |"
-            )
-
-    if all_failures:
-        lines.extend(["", "## Violations & Failure Reasons", ""])
-        for run_id, reason in all_failures:
-            lines.append(f"- `{run_id}`: `{reason}`")
-
-    return "\n".join(lines) + "\n"
+def _html_kld_badge(run: NormalizedRun) -> str:
+    cls = _HTML_KLD_CLS.get(run.kld_grade, "badge-muted")
+    detail = _kld_threshold_expr(run, html_entities=True) or "skipped"
+    return f'<span class="badge {cls}">{html.escape(run.kld_grade)} ({detail} vs {html.escape(run.baseline_name)})</span>'
 
 
-# ---------------------------------------------------------------------------
-# Self-Contained Static HTML Renderer (Zero External Dependencies, Zero JS)
-# ---------------------------------------------------------------------------
+def _html_pass_badge(passed: bool, pass_label: str = "PASS", fail_label: str = "FAIL") -> str:
+    return f'<span class="badge {"badge-pass" if passed else "badge-reject"}">{html.escape(pass_label if passed else fail_label)}</span>'
 
 
 def _svg_bar(pct: Optional[float], color: str) -> str:
@@ -679,37 +524,129 @@ def _svg_bar(pct: Optional[float], color: str) -> str:
         f'<div class="bar-wrap" title="{pct:.1f}%">'
         f'<svg width="96" height="10" viewBox="0 0 96 10" role="img" aria-label="{pct:.1f}%">'
         f'<rect x="0" y="0" width="96" height="10" rx="5" fill="#1e293b"/>'
-        f'<rect x="0" y="0" width="{clamped * 0.96:.1f}" height="10" rx="5" fill="{color}"/>'
-        f"</svg>"
-        f'<span class="bar-pct">{pct:.1f}%</span>'
-        f"</div>"
+        f'<rect x="0" y="0" width="{clamped * 0.96:.1f}" height="10" rx="5" fill="{color}"/></svg>'
+        f'<span class="bar-pct">{pct:.1f}%</span></div>'
     )
 
 
-def _html_kld_badge(run: NormalizedRun) -> str:
-    cls = _HTML_KLD_CLS.get(run.kld_grade, "badge-muted")
-    base = html.escape(run.baseline_name)
-    if run.kld_grade == GRADE_GOLD:
-        detail = f"&le; {run.kld_gold_max:g}"
-    elif run.kld_grade == GRADE_SILVER:
-        detail = f"&le; {run.kld_silver_max:g}"
-    elif run.kld_grade == GRADE_REJECT:
-        detail = f"&gt; {run.kld_silver_max:g}"
-    else:
-        detail = "skipped"
-    return f'<span class="badge {cls}">{html.escape(run.kld_grade)} ({detail} vs {base})</span>'
+def _summarize_runs(runs: Sequence[NormalizedRun]) -> Tuple[int, int, int, int, int, List[Tuple[str, str]]]:
+    n_pass = sum(r.gate_passed for r in runs)
+    n_gold = sum(r.kld_grade == GRADE_GOLD for r in runs)
+    n_silver = sum(r.kld_grade == GRADE_SILVER for r in runs)
+    n_reject = sum(r.kld_grade == GRADE_REJECT for r in runs)
+    n_zero_ssd = sum(r.zero_ssd_passed and r.wddm_passed for r in runs)
+    all_failures = [(r.run_id, reason) for r in runs for reason in (r.failure_reasons or r.violations)]
+    return n_pass, n_gold, n_silver, n_reject, n_zero_ssd, all_failures
 
 
-def _html_pass_badge(passed: bool, pass_label: str = "PASS", fail_label: str = "FAIL") -> str:
-    cls = "badge-pass" if passed else "badge-reject"
-    lbl = pass_label if passed else fail_label
-    return f'<span class="badge {cls}">{html.escape(lbl)}</span>'
+def _md_table(heading: str, headers: Sequence[str], aligns: Sequence[str], rows: Iterable[Sequence[str]]) -> List[str]:
+    out = ["", heading, "", f"| {' | '.join(headers)} |", f"|{'|'.join(aligns)}|"]
+    out.extend(f"| {' | '.join(row)} |" for row in rows)
+    return out
+
+
+def _html_table_card(heading_html: str, cols: Sequence[Tuple[str, bool]], rows: Sequence[str]) -> str:
+    thead = "".join((f'<th class="num">{label}</th>' if is_num else f"<th>{label}</th>") for label, is_num in cols)
+    return (
+        f'<section class="card"><h2>{heading_html}</h2><div class="tbl-scroll">'
+        f'<table><thead><tr>{thead}</tr></thead><tbody>{"".join(rows)}</tbody></table></div></section>'
+    )
+
+
+def render_markdown_report(
+    runs: Sequence[NormalizedRun],
+    *,
+    title: str = DEFAULT_TITLE,
+    deltas: Optional[Sequence[OsComparisonDelta]] = None,
+) -> str:
+    """Render a clean GitHub-flavored Markdown benchmark & KLD regression report."""
+    if not runs:
+        raise ValueError("Cannot render report with zero runs")
+
+    os_deltas = list(deltas) if deltas is not None else compute_os_deltas(runs)
+    n_pass, n_gold, n_silver, n_reject, n_zero_ssd, all_failures = _summarize_runs(runs)
+    code_or_na = lambda s: f"`{s}`" if s != "N/A" else "N/A"
+
+    lines: List[str] = [
+        f"# {title}",
+        "",
+        f"- **Hardware Ceilings**: VRAM `{RX7800XT_VRAM_PEAK_GB_S:.1f} GB/s` (sustained `{RX7800XT_VRAM_SUSTAINED_GB_S:.1f} GB/s`) | "
+        f"DDR5-5600 `{DDR5_5600_PEAK_GB_S:.1f} GB/s` | FP16 WMMA `{RX7800XT_FP16_WMMA_PEAK_TFLOPS:.1f} TFLOPS` (`{RX7800XT_FP16_WMMA_212W_TFLOPS:.1f}` @ 212W)",
+        f"- **KLD Gate (vs `{runs[0].baseline_name}`)**: `GOLD <= {KLD_GOLD_MAX:g}` | `SILVER <= {KLD_SILVER_MAX:g}` | `REJECT > {KLD_SILVER_MAX:g}`",
+        f"- **Summary**: `{len(runs)}` runs | Gate PASS `{n_pass}/{len(runs)}` | KLD GOLD `{n_gold}`, SILVER `{n_silver}`, REJECT `{n_reject}` | 0-SSD PASS `{n_zero_ssd}/{len(runs)}`",
+    ]
+    lines.extend(_md_table(
+        "## 1. Benchmark, KLD Gate & 0-SSD Summary",
+        ("Run", "Platform", "Model", "Ctx", "KLD Badge (vs `base_w9`)", "`KL_max`", "Decode (`tok/s`)", "Prefill (`tok/s`)", "0-SSD / WDDM", "Verdict"),
+        ("---", "---", "---", "---:", "---", "---:", "---:", "---:", ":---:", ":---:"),
+        (
+            (
+                f"`{r.run_id}`", _platform_label(r.platform), r.model_name, f"`{r.ctx_len}`",
+                _kld_md_badge(r), f"`{_fmt_kld(r.kld_max)}`", f"`{r.decode_tok_s:.2f}`", f"`{r.prefill_tok_s:.1f}`",
+                "**PASS**" if (r.zero_ssd_passed and r.wddm_passed) else "**FAIL**", f"**{r.verdict_status}**",
+            )
+            for r in runs
+        ),
+    ))
+    lines.extend(_md_table(
+        "## 2. RX 7800 XT Roofline Efficiency (`624 GB/s` VRAM / `55 GB/s` DDR5-5600 / `74.6 TFLOPS`)",
+        ("Run", "Platform", "VRAM BW (`GB/s`)", "VRAM Eff (`% of 624 GB/s`)", "DDR5-5600 BW (`GB/s`)", "DDR5 Eff (`% of 55 GB/s`)", "FP16 WMMA (`TFLOPS`)", "WMMA Eff (`% of 74.6 TFLOPS`)", "Sys `tok/J`", "`JPY / 1M out`"),
+        ("---", "---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:"),
+        (
+            (
+                f"`{r.run_id}`", _platform_label(r.platform), f"`{r.vram_achieved_bw_gb_s:.2f}`", f"`{r.vram_peak_util_pct:.1f}%`",
+                f"`{r.ddr5_achieved_bw_gb_s:.2f}`" if r.ddr5_achieved_bw_gb_s is not None else "N/A",
+                f"`{r.ddr5_peak_util_pct:.1f}%`" if r.ddr5_peak_util_pct is not None else "N/A",
+                f"`{r.wmma_achieved_tflops:.2f}`", f"`{r.wmma_peak_util_pct:.1f}%`",
+                f"`{r.sys_ac_tok_per_j:.3f}`", f"`{r.sys_ac_yen_per_1m_out:.2f}`",
+            )
+            for r in runs
+        ),
+    ))
+    lines.extend(_md_table(
+        "## 3. 0-SSD & WDDM Memory Invariants (`<= 14.50 GiB` VRAM / `<= 25.50 GiB` RAM)",
+        ("Run", "Platform", "Peak VRAM (`GiB`)", "Peak RAM (`GiB`)", "Shared Spill (`MiB`)", "SSD Decode Read (`MB`)", "Hard Page Faults", "Pagefile Delta (`%`)", "0-SSD Status"),
+        ("---", "---", "---:", "---:", "---:", "---:", "---:", "---:", ":---:"),
+        (
+            (
+                f"`{r.run_id}`", _platform_label(r.platform),
+                code_or_na(_fmt_ratio(r.peak_vram_gib, r.max_vram_gib)),
+                code_or_na(_fmt_ratio(r.peak_ram_gib, r.max_ram_gib)),
+                f"`{r.shared_vram_spill_mib:.2f}`", f"`{r.ssd_read_mb_decode:.2f}`", f"`{r.hard_page_faults}`",
+                f"`{r.pagefile_delta_pct:.3f}%`" if r.pagefile_delta_pct is not None else "N/A",
+                "**PASS**" if (r.zero_ssd_passed and r.wddm_passed) else "**FAIL**",
+            )
+            for r in runs
+        ),
+    ))
+    if os_deltas:
+        lines.extend(_md_table(
+            "## 4. Win11 vs Native Linux ROCm Deltas (Linux ROCm - Win11)",
+            ("Model", "Ctx", "Decode Delta (`tok/s`, `%`)", "Prefill Delta (`tok/s`, `%`)", "VRAM BW Delta (`GB/s`, `pp`)", "Peak VRAM Delta (`GiB`)", "Sys `tok/J` Delta", "`JPY / 1M` Delta", "`KL_max` Delta"),
+            ("---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:"),
+            (
+                (
+                    d.model_name, f"`{d.ctx_len}`",
+                    f"`{_fmt_signed(d.decode_delta_tok_s)}` (`{_fmt_signed(d.decode_delta_pct, '%', 1)}`)",
+                    f"`{_fmt_signed(d.prefill_delta_tok_s, '', 1)}` (`{_fmt_signed(d.prefill_delta_pct, '%', 1)}`)",
+                    f"`{_fmt_signed(d.vram_bw_delta_gb_s)}` (`{_fmt_signed(d.vram_bw_util_delta_pct, 'pp', 1)}`)",
+                    code_or_na(_fmt_signed(d.peak_vram_delta_gib, " GiB", 3)),
+                    f"`{_fmt_signed(d.sys_tok_per_j_delta, '', 4)}`",
+                    f"`{_fmt_signed(d.sys_yen_per_1m_delta, ' JPY', 2)}`",
+                    code_or_na(_fmt_signed(d.kld_max_delta, "", 6)),
+                )
+                for d in os_deltas
+            ),
+        ))
+    if all_failures:
+        lines.extend(["", "## Violations & Failure Reasons", *(f"- `{rid}`: `{reason}`" for rid, reason in all_failures)])
+    return "\n".join(lines) + "\n"
 
 
 def render_html_report(
     runs: Sequence[NormalizedRun],
     *,
-    title: str = "RX 7800 XT (gfx1101) Benchmark & KLD Regression Report",
+    title: str = DEFAULT_TITLE,
     deltas: Optional[Sequence[OsComparisonDelta]] = None,
 ) -> str:
     """Render a self-contained static HTML dashboard report (zero JS, zero external assets)."""
@@ -719,250 +656,128 @@ def render_html_report(
     os_deltas = list(deltas) if deltas is not None else compute_os_deltas(runs)
     n_pass, n_gold, n_silver, n_reject, n_zero_ssd, all_failures = _summarize_runs(runs)
     gen_ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    esc = html.escape
 
-    summary_rows: List[str] = []
-    roofline_rows: List[str] = []
-    ssd_rows: List[str] = []
-
+    summary_rows, roofline_rows, ssd_rows = [], [], []
     for r in runs:
         ssd_ok = r.zero_ssd_passed and r.wddm_passed
-        esc_id = html.escape(r.run_id)
-        esc_plat = html.escape(_platform_label(r.platform))
+        lead = f"<td><code>{esc(r.run_id)}</code></td><td>{esc(_platform_label(r.platform))}</td>"
         summary_rows.append(
-            f"<tr><td><code>{esc_id}</code></td><td>{esc_plat}</td>"
-            f"<td>{html.escape(r.model_name)}</td><td class=\"num\">{r.ctx_len:,}</td>"
-            f"<td>{_html_kld_badge(r)}</td>"
-            f"<td class=\"num\"><code>{html.escape(_fmt_kld(r.kld_max))}</code></td>"
+            f"<tr>{lead}<td>{esc(r.model_name)}</td><td class=\"num\">{r.ctx_len:,}</td>"
+            f"<td>{_html_kld_badge(r)}</td><td class=\"num\"><code>{esc(_fmt_kld(r.kld_max))}</code></td>"
             f"<td class=\"num\">{r.decode_tok_s:.2f}</td><td class=\"num\">{r.prefill_tok_s:.1f}</td>"
             f"<td>{_html_pass_badge(ssd_ok, '0-SSD PASS', '0-SSD FAIL')}</td>"
             f"<td>{_html_pass_badge(r.gate_passed, r.verdict_status, r.verdict_status)}</td></tr>"
         )
-
         ddr5_cell = f"{r.ddr5_achieved_bw_gb_s:.2f}" if r.ddr5_achieved_bw_gb_s is not None else "N/A"
         roofline_rows.append(
-            f"<tr><td><code>{esc_id}</code></td><td>{esc_plat}</td>"
-            f"<td class=\"num\">{r.vram_achieved_bw_gb_s:.2f}</td><td>{_svg_bar(r.vram_peak_util_pct, '#38bdf8')}</td>"
+            f"<tr>{lead}<td class=\"num\">{r.vram_achieved_bw_gb_s:.2f}</td><td>{_svg_bar(r.vram_peak_util_pct, '#38bdf8')}</td>"
             f"<td class=\"num\">{ddr5_cell}</td><td>{_svg_bar(r.ddr5_peak_util_pct, '#a78bfa')}</td>"
             f"<td class=\"num\">{r.wmma_achieved_tflops:.2f}</td><td>{_svg_bar(r.wmma_peak_util_pct, '#34d399')}</td>"
             f"<td class=\"num\">{r.sys_ac_tok_per_j:.3f}</td><td class=\"num\">{r.sys_ac_yen_per_1m_out:.2f}</td></tr>"
         )
-
-        vram_s = f"{r.peak_vram_gib:.3f} / {r.max_vram_gib:.2f}" if r.peak_vram_gib is not None else "N/A"
-        ram_s = f"{r.peak_ram_gib:.3f} / {r.max_ram_gib:.2f}" if r.peak_ram_gib is not None else "N/A"
         pf_s = f"{r.pagefile_delta_pct:.3f}%" if r.pagefile_delta_pct is not None else "N/A"
         ssd_rows.append(
-            f"<tr><td><code>{esc_id}</code></td><td>{esc_plat}</td>"
-            f"<td class=\"num\">{vram_s}</td><td class=\"num\">{ram_s}</td>"
+            f"<tr>{lead}<td class=\"num\">{_fmt_ratio(r.peak_vram_gib, r.max_vram_gib)}</td>"
+            f"<td class=\"num\">{_fmt_ratio(r.peak_ram_gib, r.max_ram_gib)}</td>"
             f"<td class=\"num\">{r.shared_vram_spill_mib:.2f}</td><td class=\"num\">{r.ssd_read_mb_decode:.2f}</td>"
             f"<td class=\"num\">{r.hard_page_faults}</td><td class=\"num\">{pf_s}</td>"
             f"<td>{_html_pass_badge(ssd_ok, '0-SSD PASS', '0-SSD FAIL')}</td></tr>"
         )
 
-    delta_section = ""
+    cards = [
+        _html_table_card(
+            "1. Benchmark, KLD Gate &amp; 0-SSD Summary",
+            (("Run", False), ("Platform", False), ("Model", False), ("Ctx", True), ("KLD Badge (vs base_w9)", False),
+             ("KL_max", True), ("Decode (tok/s)", True), ("Prefill (tok/s)", True), ("0-SSD / WDDM", False), ("Verdict", False)),
+            summary_rows,
+        ),
+        _html_table_card(
+            "2. RX 7800 XT Roofline Efficiency (624 GB/s VRAM / 55 GB/s DDR5-5600 / 74.6 TFLOPS)",
+            (("Run", False), ("Platform", False), ("VRAM BW (GB/s)", True), ("VRAM Eff (624 GB/s)", False),
+             ("DDR5-5600 (GB/s)", True), ("DDR5 Eff (55 GB/s)", False), ("WMMA (TFLOPS)", True),
+             ("WMMA Eff (74.6 TFLOPS)", False), ("Sys tok/J", True), ("JPY / 1M out", True)),
+            roofline_rows,
+        ),
+        _html_table_card(
+            "3. 0-SSD &amp; WDDM Memory Invariants (&le; 14.50 GiB VRAM / &le; 25.50 GiB RAM)",
+            (("Run", False), ("Platform", False), ("Peak VRAM (GiB)", True), ("Peak RAM (GiB)", True),
+             ("Shared Spill (MiB)", True), ("SSD Decode Read (MB)", True), ("Hard Faults", True),
+             ("Pagefile Delta", True), ("0-SSD Status", False)),
+            ssd_rows,
+        ),
+    ]
     if os_deltas:
-        delta_rows: List[str] = []
-        for d in os_deltas:
-            dec_cls = "delta-pos" if d.decode_delta_tok_s >= 0 else "delta-neg"
-            pf_cls = "delta-pos" if d.prefill_delta_tok_s >= 0 else "delta-neg"
-            yen_cls = "delta-pos" if d.sys_yen_per_1m_delta <= 0 else "delta-neg"
-            vram_s = html.escape(_fmt_signed(d.peak_vram_delta_gib, " GiB", 3)) if d.peak_vram_delta_gib is not None else "N/A"
-            kld_s = html.escape(_fmt_signed(d.kld_max_delta, "", 6)) if d.kld_max_delta is not None else "N/A"
-            delta_rows.append(
-                f"<tr><td>{html.escape(d.model_name)}</td><td class=\"num\">{d.ctx_len:,}</td>"
-                f"<td class=\"num {dec_cls}\">{html.escape(_fmt_signed(d.decode_delta_tok_s))} ({html.escape(_fmt_signed(d.decode_delta_pct, '%', 1))})</td>"
-                f"<td class=\"num {pf_cls}\">{html.escape(_fmt_signed(d.prefill_delta_tok_s, '', 1))} ({html.escape(_fmt_signed(d.prefill_delta_pct, '%', 1))})</td>"
-                f"<td class=\"num\">{html.escape(_fmt_signed(d.vram_bw_delta_gb_s))} ({html.escape(_fmt_signed(d.vram_bw_util_delta_pct, 'pp', 1))})</td>"
-                f"<td class=\"num\">{vram_s}</td>"
-                f"<td class=\"num\">{html.escape(_fmt_signed(d.sys_tok_per_j_delta, '', 4))}</td>"
-                f"<td class=\"num {yen_cls}\">{html.escape(_fmt_signed(d.sys_yen_per_1m_delta, ' JPY', 2))}</td>"
-                f"<td class=\"num\"><code>{kld_s}</code></td></tr>"
-            )
-        delta_section = (
-            "<section class=\"card\">"
-            "<h2>4. Win11 vs Native Linux ROCm Deltas (Linux ROCm &minus; Win11)</h2>"
-            "<div class=\"tbl-scroll\"><table><thead><tr>"
-            "<th>Model</th><th class=\"num\">Ctx</th><th class=\"num\">Decode Delta (tok/s)</th>"
-            "<th class=\"num\">Prefill Delta (tok/s)</th><th class=\"num\">VRAM BW Delta (GB/s)</th>"
-            "<th class=\"num\">Peak VRAM Delta</th><th class=\"num\">Sys tok/J Delta</th>"
-            "<th class=\"num\">JPY / 1M Delta</th><th class=\"num\">KL_max Delta</th>"
-            "</tr></thead><tbody>"
-            + "".join(delta_rows)
-            + "</tbody></table></div></section>"
-        )
-
-    failure_section = ""
+        delta_rows = [
+            f"<tr><td>{esc(d.model_name)}</td><td class=\"num\">{d.ctx_len:,}</td>"
+            f"<td class=\"num {'delta-pos' if d.decode_delta_tok_s >= 0 else 'delta-neg'}\">{esc(_fmt_signed(d.decode_delta_tok_s))} ({esc(_fmt_signed(d.decode_delta_pct, '%', 1))})</td>"
+            f"<td class=\"num {'delta-pos' if d.prefill_delta_tok_s >= 0 else 'delta-neg'}\">{esc(_fmt_signed(d.prefill_delta_tok_s, '', 1))} ({esc(_fmt_signed(d.prefill_delta_pct, '%', 1))})</td>"
+            f"<td class=\"num\">{esc(_fmt_signed(d.vram_bw_delta_gb_s))} ({esc(_fmt_signed(d.vram_bw_util_delta_pct, 'pp', 1))})</td>"
+            f"<td class=\"num\">{esc(_fmt_signed(d.peak_vram_delta_gib, ' GiB', 3))}</td>"
+            f"<td class=\"num\">{esc(_fmt_signed(d.sys_tok_per_j_delta, '', 4))}</td>"
+            f"<td class=\"num {'delta-pos' if d.sys_yen_per_1m_delta <= 0 else 'delta-neg'}\">{esc(_fmt_signed(d.sys_yen_per_1m_delta, ' JPY', 2))}</td>"
+            f"<td class=\"num\"><code>{esc(_fmt_signed(d.kld_max_delta, '', 6))}</code></td></tr>"
+            for d in os_deltas
+        ]
+        cards.append(_html_table_card(
+            "4. Win11 vs Native Linux ROCm Deltas (Linux ROCm &minus; Win11)",
+            (("Model", False), ("Ctx", True), ("Decode Delta (tok/s)", True), ("Prefill Delta (tok/s)", True),
+             ("VRAM BW Delta (GB/s)", True), ("Peak VRAM Delta", True), ("Sys tok/J Delta", True),
+             ("JPY / 1M Delta", True), ("KL_max Delta", True)),
+            delta_rows,
+        ))
     if all_failures:
-        items = "".join(
-            f"<li><code>{html.escape(rid)}</code>: <code>{html.escape(reason)}</code></li>"
-            for rid, reason in all_failures
+        items = "".join(f"<li><code>{esc(rid)}</code>: <code>{esc(reason)}</code></li>" for rid, reason in all_failures)
+        cards.append(f'<section class="card card-fail"><h2>Violations &amp; Failure Reasons</h2><ul>{items}</ul></section>')
+
+    kpis = "".join(
+        f'<div class="kpi"><div class="lbl">{lbl}</div><div class="val">{val}</div></div>'
+        for lbl, val in (
+            ("Runs Evaluated", f"{len(runs)}"),
+            ("Gate PASS", f"{n_pass} / {len(runs)}"),
+            ("KLD Gold / Silver / Reject", f"{n_gold} / {n_silver} / {n_reject}"),
+            ("0-SSD Compliant", f"{n_zero_ssd} / {len(runs)}"),
+            ("Win11 vs Linux Pairs", f"{len(os_deltas)}"),
         )
-        failure_section = (
-            '<section class="card card-fail">'
-            "<h2>Violations &amp; Failure Reasons</h2>"
-            f"<ul>{items}</ul>"
-            "</section>"
-        )
-
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{html.escape(title)}</title>
-<style>
-  :root {{
-    --bg: #0b1120; --card: #111827; --border: #1f2937; --text: #e5e7eb; --muted: #9ca3af;
-    --gold-bg: #422006; --gold-fg: #facc15; --gold-bd: #854d0e;
-    --silver-bg: #1e293b; --silver-fg: #cbd5e1; --silver-bd: #475569;
-    --pass-bg: #052e16; --pass-fg: #4ade80; --pass-bd: #166534;
-    --fail-bg: #450a0a; --fail-fg: #f87171; --fail-bd: #991b1b;
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{ margin: 0; padding: 24px; background: var(--bg); color: var(--text);
-         font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-  .wrap {{ max-width: 1320px; margin: 0 auto; }}
-  header {{ margin-bottom: 20px; }}
-  h1 {{ margin: 0 0 6px; font-size: 22px; font-weight: 700; color: #f8fafc; }}
-  h2 {{ margin: 0 0 12px; font-size: 16px; font-weight: 600; color: #f1f5f9; }}
-  .sub {{ color: var(--muted); font-size: 13px; }}
-  .kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; margin: 16px 0 20px; }}
-  .kpi {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }}
-  .kpi .lbl {{ font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }}
-  .kpi .val {{ font-size: 20px; font-weight: 700; margin-top: 4px; color: #f8fafc; }}
-  .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 18px; }}
-  .card-fail {{ border-color: var(--fail-bd); }}
-  .tbl-scroll {{ overflow-x: auto; }}
-  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
-  th, td {{ padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }}
-  th {{ color: var(--muted); font-weight: 600; font-size: 12px; background: #0f172a; }}
-  td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
-  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }}
-  .badge {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; border: 1px solid transparent; }}
-  .badge-gold {{ background: var(--gold-bg); color: var(--gold-fg); border-color: var(--gold-bd); }}
-  .badge-silver {{ background: var(--silver-bg); color: var(--silver-fg); border-color: var(--silver-bd); }}
-  .badge-pass {{ background: var(--pass-bg); color: var(--pass-fg); border-color: var(--pass-bd); }}
-  .badge-reject {{ background: var(--fail-bg); color: var(--fail-fg); border-color: var(--fail-bd); }}
-  .badge-muted {{ background: #1f2937; color: var(--muted); border-color: #374151; }}
-  .bar-wrap {{ display: inline-flex; align-items: center; gap: 6px; }}
-  .bar-pct {{ font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text); min-width: 42px; text-align: right; }}
-  .delta-pos {{ color: #4ade80; font-weight: 600; }}
-  .delta-neg {{ color: #f87171; font-weight: 600; }}
-  .muted {{ color: var(--muted); }}
-  footer {{ margin-top: 12px; color: var(--muted); font-size: 12px; text-align: right; }}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <h1>{html.escape(title)}</h1>
-    <div class="sub">
-      RX 7800 XT (gfx1101) Ceilings: VRAM {RX7800XT_VRAM_PEAK_GB_S:.1f} GB/s ({RX7800XT_VRAM_SUSTAINED_GB_S:.1f} sustained) &bull;
-      DDR5-5600 {DDR5_5600_PEAK_GB_S:.1f} GB/s &bull;
-      FP16 WMMA {RX7800XT_FP16_WMMA_PEAK_TFLOPS:.1f} TFLOPS &bull;
-      KLD Gate vs {html.escape(runs[0].baseline_name)}: GOLD &le; {KLD_GOLD_MAX:g}, SILVER &le; {KLD_SILVER_MAX:g}
-    </div>
-  </header>
-
-  <section class="kpis">
-    <div class="kpi"><div class="lbl">Runs Evaluated</div><div class="val">{len(runs)}</div></div>
-    <div class="kpi"><div class="lbl">Gate PASS</div><div class="val">{n_pass} / {len(runs)}</div></div>
-    <div class="kpi"><div class="lbl">KLD Gold / Silver / Reject</div><div class="val">{n_gold} / {n_silver} / {n_reject}</div></div>
-    <div class="kpi"><div class="lbl">0-SSD Compliant</div><div class="val">{n_zero_ssd} / {len(runs)}</div></div>
-    <div class="kpi"><div class="lbl">Win11 vs Linux Pairs</div><div class="val">{len(os_deltas)}</div></div>
-  </section>
-
-  <section class="card">
-    <h2>1. Benchmark, KLD Gate &amp; 0-SSD Summary</h2>
-    <div class="tbl-scroll">
-      <table>
-        <thead><tr>
-          <th>Run</th><th>Platform</th><th>Model</th><th class="num">Ctx</th><th>KLD Badge (vs base_w9)</th>
-          <th class="num">KL_max</th><th class="num">Decode (tok/s)</th><th class="num">Prefill (tok/s)</th>
-          <th>0-SSD / WDDM</th><th>Verdict</th>
-        </tr></thead>
-        <tbody>{"".join(summary_rows)}</tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>2. RX 7800 XT Roofline Efficiency (624 GB/s VRAM / 55 GB/s DDR5-5600 / 74.6 TFLOPS)</h2>
-    <div class="tbl-scroll">
-      <table>
-        <thead><tr>
-          <th>Run</th><th>Platform</th><th class="num">VRAM BW (GB/s)</th><th>VRAM Eff (624 GB/s)</th>
-          <th class="num">DDR5-5600 (GB/s)</th><th>DDR5 Eff (55 GB/s)</th>
-          <th class="num">WMMA (TFLOPS)</th><th>WMMA Eff (74.6 TFLOPS)</th>
-          <th class="num">Sys tok/J</th><th class="num">JPY / 1M out</th>
-        </tr></thead>
-        <tbody>{"".join(roofline_rows)}</tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>3. 0-SSD &amp; WDDM Memory Invariants (&le; 14.50 GiB VRAM / &le; 25.50 GiB RAM)</h2>
-    <div class="tbl-scroll">
-      <table>
-        <thead><tr>
-          <th>Run</th><th>Platform</th><th class="num">Peak VRAM (GiB)</th><th class="num">Peak RAM (GiB)</th>
-          <th class="num">Shared Spill (MiB)</th><th class="num">SSD Decode Read (MB)</th>
-          <th class="num">Hard Faults</th><th class="num">Pagefile Delta</th><th>0-SSD Status</th>
-        </tr></thead>
-        <tbody>{"".join(ssd_rows)}</tbody>
-      </table>
-    </div>
-  </section>
-
-  {delta_section}
-  {failure_section}
-
-  <footer>Generated by rx7800xt_bench_report_generator.py v{GENERATOR_VERSION} &bull; {gen_ts}</footer>
-</div>
-</body>
-</html>
-"""
-
-
-# ---------------------------------------------------------------------------
-# CLI & Self-Test
-# ---------------------------------------------------------------------------
+    )
+    return (
+        f'<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        f'<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{esc(title)}</title>\n<style>\n{_HTML_CSS}\n</style>\n</head>\n<body>\n"
+        f'<div class="wrap">\n  <header>\n    <h1>{esc(title)}</h1>\n    <div class="sub">'
+        f"RX 7800 XT (gfx1101) Ceilings: VRAM {RX7800XT_VRAM_PEAK_GB_S:.1f} GB/s ({RX7800XT_VRAM_SUSTAINED_GB_S:.1f} sustained) &bull; "
+        f"DDR5-5600 {DDR5_5600_PEAK_GB_S:.1f} GB/s &bull; FP16 WMMA {RX7800XT_FP16_WMMA_PEAK_TFLOPS:.1f} TFLOPS &bull; "
+        f"KLD Gate vs {esc(runs[0].baseline_name)}: GOLD &le; {KLD_GOLD_MAX:g}, SILVER &le; {KLD_SILVER_MAX:g}"
+        f'</div>\n  </header>\n  <section class="kpis">{kpis}</section>\n  '
+        f'{"".join(cards)}\n  '
+        f"<footer>Generated by rx7800xt_bench_report_generator.py v{GENERATOR_VERSION} &bull; {gen_ts}</footer>\n"
+        f"</div>\n</body>\n</html>\n"
+    )
 
 
 def _atomic_write_text(dest: Path, content: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
-    tmp_path = Path(tmp_name)
-    fd_owned = True
+    tmp_path: Optional[str] = None
     try:
-        fh = os.fdopen(fd, "w", encoding="utf-8")
-        fd_owned = False
-        with fh:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".tmp", delete=False
+        ) as fh:
+            tmp_path = fh.name
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, dest)
     except BaseException:
-        if fd_owned:
+        if tmp_path is not None:
             try:
-                os.close(fd)
+                os.unlink(tmp_path)
             except OSError:
                 pass
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise
 
 
 def _expand_inputs(paths: Sequence[Path]) -> List[Path]:
-    resolved: List[Path] = []
-    for p in paths:
-        if p.is_dir():
-            resolved.extend(sorted(p.glob("*.json")))
-        else:
-            resolved.append(p)
-    return resolved
+    return [sub for p in paths for sub in (sorted(p.glob("*.json")) if p.is_dir() else (p,))]
 
 
 def run_self_test() -> int:
@@ -990,32 +805,22 @@ def run_self_test() -> int:
         },
     }
     sample_linux = json.loads(json.dumps(sample_win11))
-    sample_linux["run_id"] = "qwen4_35b_linux_rocm"
-    sample_linux["platform"] = "linux_rocm"
-    sample_linux["measurement"]["decode_tok_s"] = 162.0
-    sample_linux["measurement"]["prefill_tok_s"] = 5850.0
-    sample_linux["roofline"]["decode"]["measured_tok_s"] = 162.0
-    sample_linux["roofline"]["decode"]["achieved_bw_gb_s"] = 372.31
-    sample_linux["roofline"]["prefill"]["measured_tok_s"] = 5850.0
-    sample_linux["roofline"]["prefill"]["achieved_tflops"] = 33.40
-    sample_linux["power_telemetry"]["efficiency"]["sys_ac_tok_per_j"] = 0.51
-    sample_linux["power_telemetry"]["efficiency"]["sys_ac_yen_per_1m_out_tok"] = 16.9
+    sample_linux.update({"run_id": "qwen4_35b_linux_rocm", "platform": "linux_rocm"})
+    sample_linux["measurement"].update({"decode_tok_s": 162.0, "prefill_tok_s": 5850.0})
+    sample_linux["roofline"]["decode"].update({"measured_tok_s": 162.0, "achieved_bw_gb_s": 372.31})
+    sample_linux["roofline"]["prefill"].update({"measured_tok_s": 5850.0, "achieved_tflops": 33.40})
+    sample_linux["power_telemetry"]["efficiency"].update({"sys_ac_tok_per_j": 0.51, "sys_ac_yen_per_1m_out_tok": 16.9})
     sample_linux["wddm_compliance"]["observed"]["peak_vram_gib"] = 13.60
 
     with tempfile.TemporaryDirectory(prefix="rx7800xt_report_selftest_") as tmp:
         root = Path(tmp)
-        w_path = root / "win11.json"
-        l_path = root / "linux_rocm.json"
-        out_md = root / "report.md"
-        out_html = root / "report.html"
+        w_path, l_path, out_md, out_html = root / "win11.json", root / "linux_rocm.json", root / "report.md", root / "report.html"
         w_path.write_text(json.dumps(sample_win11), encoding="utf-8")
         l_path.write_text(json.dumps(sample_linux), encoding="utf-8")
         rc = main(["--win11", str(w_path), "--linux", str(l_path), "--out-md", str(out_md), "--out-html", str(out_html), "--quiet"])
         assert rc == 0, f"Expected rc=0, got {rc}"
-        md_txt = out_md.read_text(encoding="utf-8")
-        html_txt = out_html.read_text(encoding="utf-8")
-        assert "GOLD" in md_txt and "base_w9" in md_txt and "624 GB/s" in md_txt and "55 GB/s" in md_txt and "74.6 TFLOPS" in md_txt
-        assert "Win11 vs Native Linux ROCm" in md_txt
+        md_txt, html_txt = out_md.read_text(encoding="utf-8"), out_html.read_text(encoding="utf-8")
+        assert all(tok in md_txt for tok in ("GOLD", "base_w9", "624 GB/s", "55 GB/s", "74.6 TFLOPS", "Win11 vs Native Linux ROCm"))
         assert "<!DOCTYPE html>" in html_txt and "<script" not in html_txt.lower()
     print("[self-test] PASS: rx7800xt_bench_report_generator verified (Markdown + Static HTML + Win11/Linux deltas).")
     return 0
@@ -1031,7 +836,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--win11", action="append", type=Path, default=[], help="Day-0 JSON file(s) tagged explicitly as Win11.")
     p.add_argument("--linux", action="append", type=Path, default=[], help="Day-0 JSON file(s) tagged explicitly as Native Linux ROCm.")
     p.add_argument("--baseline", type=str, default=DEFAULT_BASELINE_NAME, help="Fixed KLD baseline label (default: base_w9).")
-    p.add_argument("--title", type=str, default="RX 7800 XT (gfx1101) Benchmark & KLD Regression Report")
+    p.add_argument("--title", type=str, default=DEFAULT_TITLE)
     p.add_argument("--out-md", type=Path, help="Output Markdown report path.")
     p.add_argument("--out-html", type=Path, help="Output self-contained static HTML report path.")
     p.add_argument("--fail-on-reject", action="store_true", help="Exit 1 if any ingested run failed gate or 0-SSD check.")
@@ -1042,17 +847,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-
     if args.self_test:
         return run_self_test()
 
     runs: List[NormalizedRun] = []
     try:
-        for paths, plat in (
-            (args.input, None),
-            (args.win11, PLATFORM_WIN11),
-            (args.linux, PLATFORM_LINUX_ROCM),
-        ):
+        for paths, plat in ((args.input, None), (args.win11, PLATFORM_WIN11), (args.linux, PLATFORM_LINUX_ROCM)):
             for p in _expand_inputs(paths):
                 runs.extend(load_day0_json_file(p, platform_override=plat, baseline_name=args.baseline))
     except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -1063,8 +863,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("Provide at least one Day-0 JSON via --input, --win11, or --linux.")
 
     deltas = compute_os_deltas(runs)
-    need_md = args.out_md is not None or not args.quiet
-    if need_md:
+    if args.out_md is not None or not args.quiet:
         md_text = render_markdown_report(runs, title=args.title, deltas=deltas)
         if args.out_md is not None:
             _atomic_write_text(args.out_md, md_text)
@@ -1072,8 +871,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys.stdout.write(md_text)
 
     if args.out_html is not None:
-        html_text = render_html_report(runs, title=args.title, deltas=deltas)
-        _atomic_write_text(args.out_html, html_text)
+        _atomic_write_text(args.out_html, render_html_report(runs, title=args.title, deltas=deltas))
 
     if args.fail_on_reject and any(not (r.gate_passed and r.zero_ssd_passed and r.wddm_passed) for r in runs):
         return 1

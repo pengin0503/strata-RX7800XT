@@ -405,5 +405,32 @@ class TestEndToEndMockedExecution(unittest.TestCase):
             self.assertIn("BIT_EXACT_MISMATCH", out)
 
 
+
+class TestBaselineCacheAndSharedHelpers(unittest.TestCase):
+    def test_baseline_cache_and_screen_min_gain_forwarded_to_bench(self) -> None:
+        buf = io.StringIO()
+        rc = sprint.main(
+            [
+                "--model", "/models/qwen.gguf",
+                "--baseline-cache", "/tmp/rx7800xt_base_cache.json",
+                "--screen-min-gain-pct", "0.25",
+                "--dry-run",
+            ],
+            repo_root=Path("/tmp/fake_strata_repo"),
+            python_executable="python3",
+            out_stream=buf,
+        )
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("Baseline Cache: /tmp/rx7800xt_base_cache.json", out)
+        self.assertIn("--baseline-cache /tmp/rx7800xt_base_cache.json", out)
+        self.assertIn("--screen-min-gain-pct 0.25", out)
+
+    def test_shared_verdict_table_helper_imported_from_bench(self) -> None:
+        import bench_rx7800xt_upstream_optin_ab as bench
+
+        self.assertIs(sprint._format_ab_verdict_table, bench.format_ab_verdict_table)
+        self.assertIs(sprint.load_ab_report, bench.load_json_dict)
+
 if __name__ == "__main__":
     unittest.main()

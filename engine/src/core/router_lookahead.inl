@@ -20,20 +20,16 @@ RouterLookahead::~RouterLookahead() {
 }
 
 void RouterLookahead::set_foresight(ForesightSwap* fs) {
-    for (;;) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (fs != nullptr || !busy_) { fs_ = fs; return; }
-        }
-        // detaching: a prediction in progress finishes first (the swap space is about to go away)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    std::unique_lock<std::mutex> lk(mu_);
+    // detaching: a prediction in progress finishes first (the swap space is about to go away)
+    if (fs == nullptr && busy_) cv_.wait(lk, [&] { return !busy_; });
+    fs_ = fs;
 }
 
 bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t n_embd, int64_t n_expert, int k,
                             ExpertSource* src, std::string& err, bool allow_cold_source) {
     if (src == nullptr || (!allow_cold_source && !src->warms())) { err = "RouterLookahead: the expert source does not warm"; return false; }
-    if (n_embd % 8 != 0) { err = "RouterLookahead: n_embd is not a multiple of 8"; return false; }
+    if (n_embd <= 0 || n_expert <= 0 || n_embd % 8 != 0) { err = "RouterLookahead: n_embd is not a multiple of 8"; return false; }
     for (const auto& r : routers)
         if (r.size() != (size_t) (n_embd * n_expert)) { err = "RouterLookahead: a router of another shape"; return false; }
     routers_ = std::move(routers);
@@ -94,6 +90,7 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
         return;
     }
     thread_local std::vector<uint64_t> act;
+    thread_local std::vector<uint64_t> pcie_mask;
     thread_local std::vector<int32_t> order_miss;
     act.assign((size_t) words_, 0);
     order_miss.clear();
@@ -108,7 +105,7 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
     }
     st_actual_ += order_miss.size();
     {   // the vote-ranked top M (the experts most tokens predict) against the misses, and against the PCIe share
-        static const int vm[3] = {4, 8, 12};
+        static constexpr int vm[3] = {4, 8, 12};
         int32_t vt[kVoteN];
         int nv = 0;
         for (int i = 0; i < kVoteN; ++i) {
@@ -119,16 +116,25 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
         // the misses in routing order (first appearance), the PCIe share = the last (n_miss * pcie_num / 256) of them
         const int m = ((int) order_miss.size() * pcie_num) >> 8;
         st_pch_ += (uint64_t) m;
+        if (m > 0) {
+            pcie_mask.assign((size_t) words_, 0);
+            const size_t suffix_start = order_miss.size() - (size_t) std::min<int>(m, (int) order_miss.size());
+            for (size_t i = suffix_start; i < order_miss.size(); ++i) {
+                const int32_t pe = order_miss[i];
+                pcie_mask[(size_t) (pe >> 6)] |= 1ull << (pe & 63);
+            }
+        }
         int seen = 0, hits = 0, covered = 0;
         for (int s = 0; s < 3; ++s) {
             const int top = std::min(vm[s], nv);
             for (; seen < top; ++seen) {
                 const int32_t e = vt[seen];
-                if (!((act[(size_t) (e >> 6)] >> (e & 63)) & 1ull)) continue;
+                const size_t widx = (size_t) (e >> 6);
+                const uint64_t bit = 1ull << (e & 63);
+                if (!(act[widx] & bit)) continue;
                 ++hits;
                 // PCIe covers the suffix; an absent vote can never be covered.
-                if (m > 0 && std::find(order_miss.end() - std::min<int>(m, (int) order_miss.size()),
-                                       order_miss.end(), e) != order_miss.end()) ++covered;
+                if (m > 0 && (pcie_mask[widx] & bit)) ++covered;
             }
             st_vpred_[s] += (uint64_t) top;
             st_vhit_[s] += (uint64_t) hits;
@@ -154,13 +160,13 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
                      scored ? (double) st_actual_ / (double) scored : 0.0);
         std::fprintf(stderr, " predictor thread %.2f ms/window;",
                      (double) busy_us_.load(std::memory_order_relaxed) / 1000.0 / (double) st_windows_);
-        static const int add[3] = {0, 4, 10};
+        static constexpr int add[3] = {0, 4, 10};
         for (int s = 0; s < 3; ++s)
             std::fprintf(stderr, " k=%d: recall %.3f precision %.3f (%.2f predicted/layer);", k_ + add[s],
                          st_actual_ ? (double) st_hit_[s] / (double) st_actual_ : 0.0,
                          st_pred_[s] ? (double) st_hit_[s] / (double) st_pred_[s] : 0.0,
                          scored ? (double) st_pred_[s] / (double) scored : 0.0);
-        static const int vm[3] = {4, 8, 12};
+        static constexpr int vm[3] = {4, 8, 12};
         for (int s = 0; s < 3; ++s)
             std::fprintf(stderr, " votes top%d: %.2f/layer, covers %.3f of the misses (precision %.3f), %.3f of the PCIe share (%.2f/layer);",
                          vm[s], scored ? (double) st_vpred_[s] / (double) scored : 0.0,
@@ -174,7 +180,9 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
 
 void RouterLookahead::run() {
     std::vector<float> logits((size_t) (8 * n_expert_));
-    std::vector<int32_t> order((size_t) n_expert_);
+    struct TopEntry { float val; int32_t idx; };
+    std::vector<TopEntry> topk;
+    topk.reserve((size_t) std::min<int64_t>(k_ + 10, n_expert_));
     std::vector<int64_t> want;
     // Validate a cached position against the current list, so clear() needs
     // no full expert-table reset. Vote order matches first occurrence too.
@@ -184,6 +192,11 @@ void RouterLookahead::run() {
     wconf.reserve((size_t) (8 * k_));
     std::vector<uint64_t> sm;
     std::vector<std::pair<int, int32_t>> votes;
+    votes.reserve((size_t) (8 * k_));
+    // Better entry has larger logit (or smaller index on tie).
+    auto better = [](const TopEntry& a, const TopEntry& b) noexcept {
+        return a.val > b.val || (a.val == b.val && a.idx < b.idx);
+    };
 #if !(defined(__aarch64__) && !defined(STRATA_GPU_METAL))
     const bool avx2_ok = strata::kernels::cpu::cpu_avx2_ok();
     const bool avx1_ok = strata::kernels::cpu::cpu_avx1_ok();
@@ -265,17 +278,42 @@ void RouterLookahead::run() {
             const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
             const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
             const float depth_scale = 1.0f / (float) (1u << dj);
+            const float inv_k_depth = depth_scale / (float) k_;
             if (stats_on_ && dj == 0) {
                 sm.assign((size_t) (3 * words_), 0);
                 votes.clear();   // (sum of 64 - rank, expert)
             }
             for (int64_t t = 0; t < (all_resident ? 0 : nt); ++t) {
                 const float* lt = logits.data() + (size_t) (t * n_expert_);
-                for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int32_t) e;
-                std::partial_sort(order.begin(), order.begin() + kmax, order.end(),
-                                  [&](int32_t a, int32_t b) { return lt[(size_t) a] > lt[(size_t) b]; });
+                // Sequential single-pass top-kmax selection with a min-heap of size kmax:
+                // avoids per-token order[] refill and indirect loads on non-qualifying experts.
+                topk.resize((size_t) kmax);
+                for (int e = 0; e < kmax; ++e) topk[(size_t) e] = {lt[e], e};
+                if (kmax < (int) n_expert_) {
+                    std::make_heap(topk.begin(), topk.end(), better);
+                    for (int64_t e = kmax; e < n_expert_; ++e) {
+                        const float v = lt[(size_t) e];
+                        if (v > topk[0].val) {
+                            topk[0] = {v, (int32_t) e};
+                            // Sift down the new root in the min-heap (smallest logit at index 0).
+                            size_t cur = 0;
+                            const size_t sz = (size_t) kmax;
+                            for (;;) {
+                                const size_t lc = cur * 2 + 1;
+                                if (lc >= sz) break;
+                                size_t worst = lc;
+                                const size_t rc = lc + 1;
+                                if (rc < sz && better(topk[lc], topk[rc])) worst = rc;
+                                if (!better(topk[cur], topk[worst])) break;
+                                std::swap(topk[cur], topk[worst]);
+                                cur = worst;
+                            }
+                        }
+                    }
+                }
+                std::sort(topk.begin(), topk.end(), better);
                 for (int j = 0; j < kmax; ++j) {
-                    const int64_t e = order[(size_t) j];
+                    const int64_t e = topk[(size_t) j].idx;
                     if (resident && resident[e] >= 0) continue;   // on the GPU
                     if (j < k_) {
                         size_t& slot = position[(size_t) e];
@@ -286,7 +324,7 @@ void RouterLookahead::run() {
                         }
                         if (scored) {
                             // Best rank confidence across tokens, halved per layer.
-                            const float c = (float) (k_ - j) / (float) k_ * depth_scale;
+                            const float c = (float) (k_ - j) * inv_k_depth;
                             if (fresh) wconf.push_back(c);
                             else if (c > wconf[slot]) wconf[slot] = c;
                         }
@@ -321,5 +359,6 @@ void RouterLookahead::run() {
             std::lock_guard<std::mutex> lk(mu_);
             busy_ = false;
         }
+        cv_.notify_all();
     }
 }

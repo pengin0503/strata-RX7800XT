@@ -110,6 +110,9 @@ const PLAN_CMD_RE = /^\/plan(?:\s+([\s\S]*))?$/i;
 const RESEARCH_CMD_RE = /^\/research(?:\s+([\s\S]*))?$/i;
 const COMPACT_CMD_RE = /^\/compact\s*$/i;
 const JOB_ID_HEX_RE = /^[0-9a-f]{8,64}$/;
+const EMPTY_STRING_ARRAY = Object.freeze([]);
+const MAX_CONSOLIDATE_TEXT_CHARS = 2_000_000;
+const REMOTE_SYSTEM_PROMPT = 'You are Strata, a helpful assistant. Answer clearly. Do not claim to have read files or performed actions unless their results are included in the conversation.';
 
 function lastNonEmptyLine(text) {
   let end = text.length;
@@ -276,12 +279,34 @@ state.skillState = skills().map((s) => {
  * stay enabled; skills scoped to a different workspace are written as hidden (`disable-model-invocation: true`) so
  * workspace-scoped skills work in Agent mode without leaking across projects.
  */
+let lastSyncedSkillsFingerprint = '';
+
+function computeSkillsSyncFingerprint(activeWs, list) {
+  let fp = `${activeWs ?? ''} ${list.length}`;
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    const effectiveEnabled = s.onlyIn && s.onlyIn !== activeWs ? false : !!s.enabled;
+    fp += `${s.id}${effectiveEnabled ? '1' : '0'}${s.name ?? ''}${s.description ?? ''}${s.body?.length ?? 0}${skillFolders.get(s.id) ?? ''}`;
+  }
+  return fp;
+}
+
 function syncAgentSkills(workspaceId = state.activeAgentWorkspaceId) {
   if (workspaceId) state.activeAgentWorkspaceId = workspaceId;
   try {
     const activeWs = state.activeAgentWorkspaceId;
-    const scoped = state.skillState.map(s => (s.onlyIn && s.onlyIn !== activeWs ? { ...s, enabled: false } : s));
+    const list = state.skillState;
+    const fp = computeSkillsSyncFingerprint(activeWs, list);
+    if (fp === lastSyncedSkillsFingerprint && existsSync(AGENT_SKILLS)) return;
+    let needsScopedCopy = false;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].onlyIn && list[i].onlyIn !== activeWs) { needsScopedCopy = true; break; }
+    }
+    const scoped = needsScopedCopy
+      ? list.map(s => (s.onlyIn && s.onlyIn !== activeWs ? { ...s, enabled: false } : s))
+      : list;
     materializeSkills(AGENT_SKILLS, scoped, skillFolders);
+    lastSyncedSkillsFingerprint = fp;
   } catch (e) { console.warn('skills · could not write the agent skills folder:', e.message); }
 }
 syncAgentSkills();
@@ -296,13 +321,21 @@ syncAgentSkills();
  */
 function noteSkillUse(selected) {
   if (!Array.isArray(selected) || !selected.length) return;
-  const hit = new Set();
-  for (let i = 0; i < selected.length; i++) hit.add(selected[i].id);
+  const singleId = selected.length === 1 ? selected[0].id : null;
+  let hit = null;
+  if (singleId === null) {
+    hit = new Set();
+    for (let i = 0; i < selected.length; i++) hit.add(selected[i].id);
+  }
   const now = new Date().toISOString();
-  state.skillState = state.skillState.map((s) => {
-    if (!hit.has(s.id)) return s;
-    return { ...s, useCount: (s.useCount ?? 0) + 1, lastUsedAt: now };
-  });
+  const prev = state.skillState;
+  const next = new Array(prev.length);
+  for (let i = 0; i < prev.length; i++) {
+    const s = prev[i];
+    const matched = hit ? hit.has(s.id) : s.id === singleId;
+    next[i] = matched ? { ...s, useCount: (s.useCount ?? 0) + 1, lastUsedAt: now } : s;
+  }
+  state.skillState = next;
   hub.send('skills', state.skillState);
 }
 
@@ -405,10 +438,13 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
     const { connection, model } = modelProviders.resolve(selection);
     if (connection.protocol === 'openai-chat' && model.reasoning == null) await visionProbe.check(connection, model.id);
     const appliedSkills = selectSkills(state.skillState, message, workspaceId);
-    const appliedSkillNames = appliedSkills.map(s => s.name);
+    const appliedSkillNames = appliedSkills.length ? appliedSkills.map(s => s.name) : EMPTY_STRING_ARRAY;
+    const rulesBlock = userRules.promptBlock();
+    const remoteSystemPrompt = rulesBlock ? `${REMOTE_SYSTEM_PROMPT}\n\n${rulesBlock}` : REMOTE_SYSTEM_PROMPT;
+    const shapedHistory = Array.isArray(history) && history.length ? historyWithSkills(state.skillState, history, workspaceId) : history;
     entry = serving.open({ client: 'Strata chat', endpoint: connection.protocol === 'anthropic' ? '/messages' : connection.protocol === 'openai-responses' ? '/responses' : '/chat/completions', model: `${connection.name} · ${model.name}`, cancel: () => controller.abort(new DOMException('Cancelled by the user', 'AbortError')) });
     serving.mark(entry.id, { state: 'generating' });
-    const result = await modelProviders.stream({ selection, message: withSkills(state.skillState, message, workspaceId), history: historyWithSkills(state.skillState, history, workspaceId), images, thinking, signal: requestSignal, systemPrompt: ['You are Strata, a helpful assistant. Answer clearly. Do not claim to have read files or performed actions unless their results are included in the conversation.', userRules.promptBlock()].filter(Boolean).join('\n\n'), onFrame: frame => {
+    const result = await modelProviders.stream({ selection, message: withSkills(state.skillState, message, workspaceId), history: shapedHistory, images, thinking, signal: requestSignal, systemPrompt: remoteSystemPrompt, onFrame: frame => {
       if (frame.type === 'start') noteSkillUse(appliedSkills);
       if (frame.type === 'done') serving.mark(entry.id, { tokensIn: frame.tokensIn, tokensOut: frame.tokensOut, usageSource: frame.usageSource });
       onFrame({ ...frame, requestId: entry.id, model: model.name, contextMax: model.contextMax, remoteModel: true, ...(frame.type === 'start' ? { skills: appliedSkillNames } : {}) });
@@ -429,20 +465,27 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
 
 /** One agent turn for a chat, streamed to the caller as the NDJSON frames the chat already renders. */
 async function runAgentTurn({ res, controller, chatId, body, message, workspaceId, images = [] }) {
+  const memoryEnabled = process.env.STRATA_AGENT_MEMORY !== '0';
   const seenTools = [];
-  const seenToolIdx = new Map();
-  let assistantText = '';
+  const seenToolIdx = memoryEnabled ? new Map() : null;
+  const assistantTextChunks = [];
+  let assistantTextLen = 0;
   const write = frame => {
-    if (frame?.type === 'agent-tool' && frame.tool) {
-      const toolId = frame.tool.id;
-      const idx = seenToolIdx.get(toolId);
-      if (idx !== undefined) seenTools[idx] = frame.tool;
-      else {
-        seenToolIdx.set(toolId, seenTools.length);
-        seenTools.push(frame.tool);
+    if (memoryEnabled) {
+      if (frame?.type === 'agent-tool' && frame.tool) {
+        const toolId = frame.tool.id;
+        const idx = seenToolIdx.get(toolId);
+        if (idx !== undefined) seenTools[idx] = frame.tool;
+        else {
+          seenToolIdx.set(toolId, seenTools.length);
+          seenTools.push(frame.tool);
+        }
+      } else if (frame?.type === 'delta' && typeof frame.text === 'string' && assistantTextLen < MAX_CONSOLIDATE_TEXT_CHARS) {
+        const remaining = MAX_CONSOLIDATE_TEXT_CHARS - assistantTextLen;
+        const chunk = frame.text.length <= remaining ? frame.text : frame.text.slice(0, remaining);
+        assistantTextChunks.push(chunk);
+        assistantTextLen += chunk.length;
       }
-    } else if (frame?.type === 'delta' && typeof frame.text === 'string') {
-      assistantText += frame.text;
     }
     safeSseWrite(res, `${JSON.stringify(frame)}\n`);
   };
@@ -463,16 +506,20 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
   }
   const started = Date.now();
   // A turn the engine is serving must be visible to the rest of the host (Serving, unload guards).
-  const entry = instance ? serving.open({ client: 'Strata chat', endpoint: '/agent', model: instance.apiModelId, instanceId: instance.id, gpuIds: (Array.isArray(instance.gpus) ? instance.gpus : []).map(String), cancel: () => { void Promise.resolve(getAgent().stop(chatId)).catch(() => {}); } }) : null;
+  const entry = instance ? serving.open({ client: 'Strata chat', endpoint: '/agent', model: instance.apiModelId, instanceId: instance.id, gpuIds: Array.isArray(instance.gpus) && instance.gpus.length ? instance.gpus.map(String) : EMPTY_STRING_ARRAY, cancel: () => { void Promise.resolve(getAgent().stop(chatId)).catch(() => {}); } }) : null;
   if (entry) serving.mark(entry.id, { state: 'generating' });
   const settle = (tokensOut, error) => {
     if (entry) serving.finish(entry.id, { tokensOut, durationMs: Date.now() - started, ...(error ? { error } : {}) });
-    if (!error && !controller.signal.aborted && process.env.STRATA_AGENT_MEMORY !== '0') {
+    if (!error && !controller.signal.aborted && memoryEnabled) {
+      const assistantAnswer = assistantTextChunks.length === 0 ? '' : assistantTextChunks.length === 1 ? assistantTextChunks[0] : assistantTextChunks.join('');
+      assistantTextChunks.length = 0;
       setImmediate(() => {
         try {
-          cognitiveMemoryStore.consolidateTurn({ userMessage: rawUserMessage, assistantAnswer: assistantText, tools: seenTools, workspacePath: cwd });
+          cognitiveMemoryStore.consolidateTurn({ userMessage: rawUserMessage, assistantAnswer, tools: seenTools, workspacePath: cwd });
         } catch { /* consolidation is best-effort */ }
       });
+    } else {
+      assistantTextChunks.length = 0;
     }
   };
   try {
@@ -519,11 +566,14 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
   if (remoteModel) return runRemoteTurn({ selection: remoteModel, message, history, images, thinking, onFrame, signal, workspaceId });
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController(),nativeCombined=combineAbortSignals(signal?[signal,cancel.signal]:[cancel.signal]);
-    const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:(Array.isArray(instance.gpus)?instance.gpus:[]).map(String),cancel:()=>cancel.abort()});
+    const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:Array.isArray(instance.gpus)&&instance.gpus.length?instance.gpus.map(String):EMPTY_STRING_ARRAY,cancel:()=>cancel.abort()});
     try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(state.skillState,message,workspaceId);
-      const appliedNames = applied.map(s => s.name);
+      const appliedNames = applied.length ? applied.map(s => s.name) : EMPTY_STRING_ARRAY;
       const options = strataChatOptions({ model: instance.model ?? instance.apiModelId, arch: instance.arch, thinking, thinkingBudget, rx7800xtAutoTune });
-      const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(state.skillState,message,workspaceId),history:historyWithSkills(state.skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...options},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:nativeCombined.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:appliedNames})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){const msg=e?.message??String(e);serving.finish(entry.id,{durationMs:Date.now()-started,error:msg});onFrame({type:'error',message:msg,requestId:entry.id});return {error:msg};}finally{nativeCombined.cleanup();}
+      const rulesBlock = userRules.promptBlock();
+      const systemPrompt = rulesBlock ? `${SYSTEM_PROMPT}\n\n${rulesBlock}` : SYSTEM_PROMPT;
+      const shapedHistory = Array.isArray(history) && history.length ? historyWithSkills(state.skillState, history, workspaceId) : history;
+      const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(state.skillState,message,workspaceId),history:shapedHistory,images,extra:{strata_mcp:useTools===true,...options},systemPrompt,signal:nativeCombined.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:appliedNames})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){const msg=e?.message??String(e);serving.finish(entry.id,{durationMs:Date.now()-started,error:msg});onFrame({type:'error',message:msg,requestId:entry.id});return {error:msg};}finally{nativeCombined.cleanup();}
   }
   runtimeState();
   let instance;
@@ -554,8 +604,9 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
       // Scope is resolved again at dispatch: a disabled skill never stays active
       // merely because the request waited in the queue.
       const appliedSkills = selectSkills(state.skillState, message, workspaceId);
-      const appliedSkillNames = appliedSkills.map(s => s.name);
-      const systemPrompt = [SYSTEM_PROMPT, userRules.promptBlock()].filter(Boolean).join('\n\n');   // (the skills go with the message: skill-selection.mjs)
+      const appliedSkillNames = appliedSkills.length ? appliedSkills.map(s => s.name) : EMPTY_STRING_ARRAY;
+      const rulesBlock = userRules.promptBlock();
+      const systemPrompt = rulesBlock ? `${SYSTEM_PROMPT}\n\n${rulesBlock}` : SYSTEM_PROMPT;   // (the skills go with the message: skill-selection.mjs)
       serving.mark(entry.id, { state: 'generating' });
       const contextMax = instance.memory.context;
       const modelMonitor=models.REAL?monitor:{
@@ -569,7 +620,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
         result = await streamChat({
           thinking, thinkingBudget, rx7800xtAutoTune,
           message: withSkills(state.skillState, message, workspaceId),
-          history: historyWithSkills(state.skillState, history, workspaceId),
+          history: Array.isArray(history) && history.length ? historyWithSkills(state.skillState, history, workspaceId) : history,
           systemPrompt,
           modelLabel: v.label,
           candidates: readableCandidates(),
@@ -697,7 +748,7 @@ function watchTrial(id) {
       // model choice held until the host restarted.
       if (!run) { dropTrial(id, timer); return; }
       const activity = trialActivity(run);
-      const key = JSON.stringify([run.phase, activity]);
+      const key = !activity ? `${run.phase} ` : !activity.args ? `${run.phase} ${activity.code} ${activity.text}` : JSON.stringify([run.phase, activity]);
       if (key !== trial.lastSent) { trial.lastSent = key; hub.send('timeskip', { id, phase: run.phase, activity }); }
       if (TERMINAL_TRIAL_PHASES.has(run.phase)) dropTrial(id, timer);
     } catch { /* avoid uncaught timer error */ }

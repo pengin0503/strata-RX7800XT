@@ -10,6 +10,8 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -60,6 +62,18 @@ struct RouterEnvConfig {
     bool fuse_plan = false;
 };
 
+inline int parse_router_env_int(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return 0;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return 0;
+    if (errno == ERANGE || parsed > INT_MAX) return INT_MAX;
+    if (parsed < INT_MIN) return INT_MIN;
+    return static_cast<int>(parsed);
+}
+
 RouterEnvConfig load_router_env_config() noexcept {
     static std::atomic<uint32_t> s_state{0u};
     static RouterEnvConfig s_cfg{};
@@ -67,8 +81,8 @@ RouterEnvConfig load_router_env_config() noexcept {
         return s_cfg;
     }
     RouterEnvConfig cfg{};
-    if (const char* v_k1 = std::getenv("STRATA_MOE_DECOUPLED_K1")) cfg.dec_k1 = static_cast<int>(std::strtol(v_k1, nullptr, 10));
-    if (const char* v_k2 = std::getenv("STRATA_MOE_DECOUPLED_K2")) cfg.dec_k2 = static_cast<int>(std::strtol(v_k2, nullptr, 10));
+    cfg.dec_k1 = parse_router_env_int("STRATA_MOE_DECOUPLED_K1");
+    cfg.dec_k2 = parse_router_env_int("STRATA_MOE_DECOUPLED_K2");
     cfg.hip_router_old = (std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr);
     if (const char* v = std::getenv("STRATA_HIP_ROUTER_LOGIT_FIRST"))
         cfg.hip_logit_first = std::strcmp(v, "1") == 0;
@@ -934,7 +948,8 @@ void check_launch(const char* tag, void* stream) {
     }
 #if !defined(__HIP_PLATFORM_AMD__)
     if (stream == nullptr) {
-        const cudaError_t s = cudaDeviceSynchronize();
+        const cudaError_t q = cudaStreamQuery(nullptr);
+        const cudaError_t s = (q == cudaErrorNotReady) ? cudaStreamSynchronize(nullptr) : q;
         if (s != cudaSuccess) {
             std::fprintf(stderr, "%s: %s\n", tag, cudaGetErrorString(s));
             std::exit(1);
@@ -948,6 +963,7 @@ void check_launch(const char* tag, void* stream) {
 #if defined(__HIPCC__)
 template <bool LOGIT_FIRST, bool FAST_EXP = false>
 void launch_w32(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream) {
+    if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
     const bool vec4_ok = ((n_expert & 3) == 0) && ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u);
     if (vec4_ok) {
         router_top10_w32_256_kernel<true, LOGIT_FIRST, FAST_EXP><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
@@ -960,6 +976,7 @@ void launch_w32(const float* logits, int n_tokens, int n_expert, int k, int* ids
 
 void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream,
                     int mode, bool logit_first = false, bool fast_exp = false) {   // 0: portable, 1: HIP fast, 2: fast with serial sum
+    if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
     const int threads = router_threads(n_expert);
     const size_t smem = router_smem_bytes(n_expert);
     const size_t fast_smem = (size_t) n_expert * sizeof(double);
@@ -1003,15 +1020,16 @@ bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream) {
+    if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
+    if (!logits || !ids || !weights) {
+        std::fprintf(stderr, "router_top10: null pointer\n");
+        std::exit(1);
+    }
     const RouterEnvConfig env = load_router_env_config();
     // Opt-in Decoupled Reference-Set Renormalization (arXiv:2609.04575), strictly default OFF.
     const int dec_k1_env = env.dec_k1;
     const int dec_k2_env = env.dec_k2;
-    if ((dec_k1_env > 0 || dec_k2_env > 0) && n_tokens > 0 && n_expert > 0 && k > 0 && k <= 64) {
-        if (!logits || !ids || !weights) {
-            std::fprintf(stderr, "router_decoupled: null pointer\n");
-            std::exit(1);
-        }
+    if ((dec_k1_env > 0 || dec_k2_env > 0) && k <= 64) {
         if (n_expert > RT_MAX_THREADS * 64) {
             std::fprintf(stderr, "router_decoupled: n_expert %d is past the kernel's %d\n", n_expert,
                          RT_MAX_THREADS * 64);
@@ -1029,13 +1047,12 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         return;
     }
 #if defined(__HIPCC__)
-    if (!env.hip_router_old && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32) {
+    if (!env.hip_router_old && n_expert > 64 && n_expert <= 512 && k <= 32) {
         launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1, env.hip_logit_first, env.hip_fast_exp);
         check_launch("router_top10", stream);
         return;
     }
 #endif
-    if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
     if (k > 64) {
         std::fprintf(stderr, "router_top10: k %d exceeds the kernel's 64\n", k);
         std::exit(1);
@@ -1063,13 +1080,13 @@ bool router_top10_resident_plan(const float* logits, int n_tokens, int n_expert,
                                 int32_t* plan, long long capx, uint32_t* plan_err,
                                 uint32_t* arrivals, void* stream) {
 #if defined(__HIPCC__)
-    const RouterEnvConfig env = load_router_env_config();
-    if (env.hip_router_old || env.dec_k1 > 0 || env.dec_k2 > 0) return false;
     if (!logits || !ids || !weights || !res_layer || !plan) return false;
     if (n_tokens <= 0 || n_tokens > 8 || n_expert <= 64 || n_expert > 256 || k <= 0 || k > 10) return false;
     const int n_entries = n_tokens * k;
     if (n_entries > 128 || capx < n_entries || !cache_base || (!slot_off && blob <= 0))
         return false;
+    const RouterEnvConfig env = load_router_env_config();
+    if (env.hip_router_old || env.dec_k1 > 0 || env.dec_k2 > 0) return false;
     if (n_tokens > 1 && !env.hip_logit_first && !env.hip_fast_exp && !arrivals)
         return false;
     const bool vec4_ok = ((n_expert & 3) == 0) && ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u);
@@ -1120,10 +1137,11 @@ bool router_top10_resident_plan(const float* logits, int n_tokens, int n_expert,
 bool try_swift_router_t1_plan(const float* logits, int32_t* ids, float* weights,
                               int64_t n_expert, int64_t k, const SwiftRouterT1Plan& p, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    const auto env = load_router_env_config();
-    if (env.hip_router_old || env.hip_logit_first || env.hip_fast_exp || env.dec_k1 > 0 || env.dec_k2 > 0 ||
-        n_expert != 256 || k != 8 || !logits || !ids || !weights || !stream ||
+    if (n_expert != 256 || k != 8 || !logits || !ids || !weights || !stream ||
         !p.res_layer || !p.cache_base || (!p.slot_off && p.blob <= 0) || !p.plan || p.capx < 8 || !p.plan_err)
+        return false;
+    const auto env = load_router_env_config();
+    if (env.hip_router_old || env.hip_logit_first || env.hip_fast_exp || env.dec_k1 > 0 || env.dec_k2 > 0)
         return false;
     // NT=32 bypasses the multi-block probability/arrival path and uses
     // the exact same single-wave FP64 router helper as router_top10().

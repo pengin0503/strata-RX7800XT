@@ -112,30 +112,33 @@ class SuffixV3Drafter {
     if (it == ngram_index_.end()) return false;
 
     const auto& candidates = it->second;
+    const TokenId* hist = history_.data();
+    const std::size_t min_len = config_.min_match_len;
+    const std::size_t max_len = config_.max_match_len;
     std::size_t best_len = 0, best_end = 0;
     bool found = false;
     const std::size_t cand_cnt = candidates.size();
     for (std::size_t step = 0; step < cand_cnt; ++step) {
       const std::size_t cand_end = candidates.newest(step);
-      if (cand_end >= query_end || cand_end + 1 < config_.min_match_len) continue;
+      if (cand_end >= query_end || cand_end + 1 < min_len) continue;
 
       bool min_ok = true;
-      for (std::size_t offset = 0; offset < config_.min_match_len; ++offset) {
-        if (history_[cand_end - offset] != history_[query_end - offset]) { min_ok = false; break; }
+      for (std::size_t offset = 0; offset < min_len; ++offset) {
+        if (hist[cand_end - offset] != hist[query_end - offset]) { min_ok = false; break; }
       }
       if (!min_ok) continue;
 
-      const std::size_t max_possible = std::min(config_.max_match_len, std::min(cand_end + 1, query_end + 1));
-      std::size_t matched_len = config_.min_match_len;
+      const std::size_t max_possible = std::min(max_len, cand_end + 1);
+      std::size_t matched_len = min_len;
       while (matched_len < max_possible &&
-             history_[cand_end - matched_len] == history_[query_end - matched_len]) {
+             hist[cand_end - matched_len] == hist[query_end - matched_len]) {
         ++matched_len;
       }
       if (!found || matched_len > best_len) {
         found = true;
         best_len = matched_len;
         best_end = cand_end;
-        if (best_len == config_.max_match_len) break;
+        if (best_len == max_len) break;
       }
     }
     if (!found) return false;
@@ -155,11 +158,20 @@ class SuffixV3Drafter {
     result.match_end_pos = 0;
     result.draft_tokens.clear();
     if (max_k == 0) return false;
-    if (result.draft_tokens.capacity() < max_k) result.draft_tokens.reserve(max_k);
-    result.draft_tokens.resize(max_k);
     std::size_t count = 0;
-    const bool ok = propose_into(max_k, result.draft_tokens.data(), count, &result.match_len, &result.match_end_pos);
-    result.draft_tokens.resize(count);
+    bool ok = false;
+    if (max_k <= 16u) {
+      std::array<TokenId, 16> stack_buf{};
+      ok = propose_into(max_k, stack_buf.data(), count, &result.match_len, &result.match_end_pos);
+      if (ok && count > 0) {
+        result.draft_tokens.assign(stack_buf.data(), stack_buf.data() + count);
+      }
+    } else {
+      if (result.draft_tokens.capacity() < max_k) result.draft_tokens.reserve(max_k);
+      result.draft_tokens.resize(max_k);
+      ok = propose_into(max_k, result.draft_tokens.data(), count, &result.match_len, &result.match_end_pos);
+      result.draft_tokens.resize(count);
+    }
     result.matched = ok;
     return ok;
   }
@@ -412,10 +424,12 @@ class CompositeDrafterPolicy {
     const double target = config_.min_speedup_to_speculate;
     if (net_speedup(K, 1.0, c_d, c_v) < target) return 1.1;
     if (net_speedup(K, 0.0, c_d, c_v) >= target) return 0.0;
+    const double total_cost = c_d + c_v;
+    const double target_tokens = target * total_cost;
     double lo = 0.0, hi = 1.0;
     for (int iter = 0; iter < 60; ++iter) {
       const double mid = 0.5 * (lo + hi);
-      if (net_speedup(K, mid, c_d, c_v) >= target) hi = mid;
+      if (expected_accepted_tokens(K, mid) >= target_tokens) hi = mid;
       else lo = mid;
     }
     return hi;
@@ -428,14 +442,15 @@ class CompositeDrafterPolicy {
     best.net_speedup = net_speedup(0, 0.0, 0.0, best.verify_cost);
     double best_score = std::max(best.net_speedup, config_.min_speedup_to_speculate);
 
-    auto evaluate_drafter = [&](DrafterKind kind, int avail_k) {
+    auto evaluate_drafter = [&](DrafterKind kind, const std::array<double, 4>& d_costs, int avail_k) {
       if (avail_k <= 0) return;
-      const double a = alpha_hat(kind);
+      const double a = stats_[drafter_index(kind)].alpha_hat;
       const int limit_k = std::min(capped_max_k, avail_k);
       double e_tau = 1.0;
       for (int k = 1; k <= limit_k; ++k) {
         e_tau = 1.0 + a * e_tau;
-        const double c_d = draft_cost(kind, k), c_v = verify_cost(k);
+        const double c_d = d_costs[static_cast<std::size_t>(k)];
+        const double c_v = config_.verify_cost[static_cast<std::size_t>(k)];
         double sp = 0.0;
         if (std::isfinite(c_d) && std::isfinite(c_v) && c_d >= 0.0 && c_v >= 0.0) {
           const double total_cost = c_d + c_v;
@@ -448,9 +463,10 @@ class CompositeDrafterPolicy {
       }
     };
 
-    evaluate_drafter(DrafterKind::SuffixV3, std::clamp(ctx.suffix_available_k, 0, capped_max_k));
-    if (ctx.mtp_available) evaluate_drafter(DrafterKind::MTP, capped_max_k);
-    if (ctx.dflash2_available) evaluate_drafter(DrafterKind::DFlash2, capped_max_k);
+    evaluate_drafter(DrafterKind::SuffixV3, config_.suffix_v3_draft_cost,
+                     std::clamp(ctx.suffix_available_k, 0, capped_max_k));
+    if (ctx.mtp_available) evaluate_drafter(DrafterKind::MTP, config_.mtp_draft_cost, capped_max_k);
+    if (ctx.dflash2_available) evaluate_drafter(DrafterKind::DFlash2, config_.dflash2_draft_cost, capped_max_k);
     return best;
   }
 

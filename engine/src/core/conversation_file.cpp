@@ -91,12 +91,18 @@ struct Out {
     void raw(const void* p, size_t c) {
         count(c);
         if (!f || !ok || !c) return;
+        if (!p) { ok = false; return; }
         if (hash) hash->update(p, c);
         ok = f->write(p, c);
     }
     void u64(uint64_t v) { raw(&v, 8); }
     void i64(int64_t v) { raw(&v, 8); }
-    template<class T> void vec(const std::vector<T>& v) { u64(v.size()); if (!v.empty()) raw(v.data(), v.size() * sizeof(T)); }
+    template<class T> void vec(const std::vector<T>& v) {
+        u64(v.size());
+        if (v.empty()) return;
+        if (v.size() > (std::numeric_limits<size_t>::max)() / sizeof(T)) { overflow = true; ok = false; return; }
+        raw(v.data(), v.size() * sizeof(T));
+    }
     void buffer(const ConversationBuffer& b) {
         u64(b.size());
         if (b.empty()) return;
@@ -105,6 +111,7 @@ struct Out {
     }
     // a K/V part pulled from its owner straight into the file block (sizing pass: counted, never read)
     void source(const SessionKvSource& s, size_t part) {
+        if (part >= s.sizes.size()) { ok = false; return; }
         const size_t size = s.sizes[part];
         u64(size);
         if (size == 0) return;
@@ -113,7 +120,7 @@ struct Out {
             size_t room = 0;
             uint8_t* d = f->span(room);
             const size_t c = std::min(room, size - at);
-            if (c == 0) { ok = false; return; }
+            if (!d || c == 0) { ok = false; return; }
             if (!s.read || !s.read(part, at, d, c)) {
                 ok = false;
                 read_failed = true;
@@ -184,6 +191,7 @@ struct In {
         if (c > left) return fail("payload ends early");
         if (c == 0) return true;
         if (!p) return fail("null read buffer");
+        if (!f) return fail("null file source");
         if (!f->read(p, c)) { kind = f->kind(); return fail("read error: " + f->error()); }
         hash.update(p, c);
         left -= c;
@@ -205,7 +213,12 @@ struct In {
         if (!count(n, sizeof(T), limit)) return false;
         if (n == 0) { v.clear(); return true; }
         v.resize((size_t) n);
-        return raw(v.data(), (size_t) n * sizeof(T));
+        if (!raw(v.data(), (size_t) n * sizeof(T))) {
+            v.clear();
+            v.shrink_to_fit();
+            return false;
+        }
+        return true;
     }
     bool buffer(ConversationBuffer& b, size_t part) {
         uint64_t n = 0;
@@ -214,7 +227,11 @@ struct In {
         b = {};
         if (n == 0) return true;
         b.resize_for_overwrite((size_t) n);
-        return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
+        if (!b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); })) {
+            b = {};
+            return false;
+        }
+        return true;
     }
 };
 
@@ -225,7 +242,11 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
     c.imgs.resize((size_t) n);
     for (auto& k : c.imgs) {
         uint64_t pair[2] = {};
-        if (!in.raw(pair, sizeof(pair))) return false;
+        if (!in.raw(pair, sizeof(pair))) {
+            c.imgs.clear();
+            c.imgs.shrink_to_fit();
+            return false;
+        }
         k.start = static_cast<int64_t>(pair[0]);
         k.hash = pair[1];
     }
@@ -303,7 +324,7 @@ void SessionHasher::block(const uint8_t* p) {
 }
 
 void SessionHasher::update(const void* data, size_t n) {
-    if (!n) return;
+    if (!n || !data) return;
     const uint8_t* p = static_cast<const uint8_t*>(data);
     total_ += n;
     if (npending_) {
@@ -353,7 +374,7 @@ void SessionIdentityBuilder::field(const std::string& tag, uint8_t type, const v
         hash_.update(tag.data(), tag.size());
         hash_.update(tail, sizeof(tail));
     }
-    if (n) hash_.update(data, (size_t) n);
+    if (n && data) hash_.update(data, (size_t) n);
 }
 void SessionIdentityBuilder::str(const std::string& tag, const std::string& v) { field(tag, 's', v.data(), v.size()); }
 void SessionIdentityBuilder::i64(const std::string& tag, int64_t v) { field(tag, 'i', &v, 8); }
@@ -582,8 +603,11 @@ namespace {
 bool write_impl(const std::string& path, const SavedConversation& image, const std::vector<SessionKvSource>* sources,
                 const SessionFileIdentity& id, size_t& bytes, std::string& error, const SessionWriteOptions& opt,
                 SessionStatus& st) {
+    bytes = 0;
+    error.clear();
     st = {};
     st.error = SessionError::invalid;   // refusals before any disk access
+    if (path.empty()) { error = "session file: empty path"; return false; }
     if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
     for (const auto& kv : image.kv) if (!kv.host_payload_ready()) {
@@ -716,8 +740,14 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
                               std::vector<ConversationCheckpoint>& out, std::string& why) {
     out.clear();
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
-    if (admit && !admit(session_save_peak_bytes(deepest, live), why)) return false;
-    if (deepest) out.push_back(*deepest);
+    if (admit && !admit(session_save_peak_bytes(deepest, live), why)) {
+        out.shrink_to_fit();
+        return false;
+    }
+    if (deepest) {
+        out.reserve(1);
+        out.push_back(*deepest);
+    }
     return true;
 }
 
@@ -739,9 +769,11 @@ bool session_file_write(const std::string& path, const SavedConversation& image,
 namespace {
 bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
+    bytes = 0;
     error.clear();
     st = {};
     st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
+    if (path.empty()) { error = "session file: empty path"; return false; }
     RawFile raw;
     uint64_t size = 0;
     if (!raw.open_session(path, size)) {
@@ -798,6 +830,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     if (ph != in.hash.digest()) { error = "session file: payload checksum mismatch"; return false; }
     if (std::memcmp(t + 8, kEnd, 8) != 0) { error = "session file: bad end marker"; return false; }
     raw.advise_dontneed();
+    (void) raw.close();
     image = std::move(parsed);
     bytes = (size_t) size;
     st.error = SessionError::none;

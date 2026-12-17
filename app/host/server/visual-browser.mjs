@@ -38,6 +38,22 @@ export const SCREENCAST_IDLE_MS = 10_000;
 export const TEMP_DIR_MAX_AGE_MS = 2 * 3600_000;
 const IDLE_TTL_MS = 5 * 60 * 1000;
 const EMPTY_BUF = Buffer.alloc(0);
+const EMPTY_OBJ = Object.freeze({});
+const CHROME_BASE_ARGS = Object.freeze([
+  '--headless=new',
+  '--remote-debugging-port=0',
+  '--remote-allow-origins=*',
+  '--no-first-run',
+  '--no-default-browser-check',
+  '--disable-background-networking',
+  '--disable-sync',
+  '--disable-extensions',
+  '--disable-default-apps',
+  '--disable-popup-blocking',
+  '--mute-audio',
+  '--hide-scrollbars',
+  '--disable-gpu-sandbox',
+]);
 const MAX_WS_MESSAGE_BYTES = 64 * 1024 * 1024;
 const LINE_SPLIT_RE = /\r?\n/;
 const DEVTOOLS_PORT_RE = /^\d{2,5}$/;
@@ -60,7 +76,7 @@ const SCROLL_KEY_RE = /^(PageDown|PageUp|ArrowDown|ArrowUp|Home|End| )$/i;
 /** The browser's DevTools address from the `DevToolsActivePort` file in its profile folder (line 1 the port, line 2 the path), or null while it is not there. */
 export function readDevToolsPortFile(profileDir) {
   try {
-    const [port, path] = readFileSync(join(profileDir, 'DevToolsActivePort'), 'utf8').split(LINE_SPLIT_RE);
+    const [port, path] = readFileSync(join(profileDir, 'DevToolsActivePort'), 'utf8').split(LINE_SPLIT_RE, 2);
     return DEVTOOLS_PORT_RE.test(port ?? '') && DEVTOOLS_PATH_RE.test(path ?? '') ? `ws://127.0.0.1:${port}${path}` : null;
   } catch { return null; }
 }
@@ -208,7 +224,11 @@ function connectWebSocket(wsUrl, timeoutMs = 10_000) {
           if (!masked && fin && frag.length === 0 && opcode !== 0x9) {
             const full = buf.toString('utf8', payloadStart, frameEnd);
             buf = frameEnd === buf.length ? EMPTY_BUF : buf.subarray(frameEnd);
-            for (const fn of [...listeners]) { try { fn(full); } catch {} }
+            if (listeners.length === 1) {
+              try { listeners[0](full); } catch {}
+            } else if (listeners.length > 1) {
+              for (const fn of [...listeners]) { try { fn(full); } catch {} }
+            }
             continue;
           }
           const payload = Buffer.from(buf.subarray(payloadStart, frameEnd));
@@ -236,30 +256,43 @@ function connectWebSocket(wsUrl, timeoutMs = 10_000) {
             const full = (frag.length === 1 ? frag[0] : Buffer.concat(frag)).toString('utf8');
             frag = [];
             fragBytes = 0;
-            for (const fn of [...listeners]) { try { fn(full); } catch {} }
+            if (listeners.length === 1) {
+              try { listeners[0](full); } catch {}
+            } else if (listeners.length > 1) {
+              for (const fn of [...listeners]) { try { fn(full); } catch {} }
+            }
           }
         }
       });
       socket.on('close', emitClose);
       const send = text => {
         if (closed || socket.destroyed || !socket.writable) throw new Error('Browser connection closed.');
-        const data = Buffer.from(text, 'utf8');
+        const byteLen = Buffer.byteLength(text, 'utf8');
         const mask = randomBytes(4);
-        const headLen = data.length < 126 ? 2 : data.length < 65536 ? 4 : 10;
-        const frame = Buffer.allocUnsafe(headLen + 4 + data.length);
+        const headLen = byteLen < 126 ? 2 : byteLen < 65536 ? 4 : 10;
+        const frame = Buffer.allocUnsafe(headLen + 4 + byteLen);
         frame[0] = 0x81;
         if (headLen === 2) {
-          frame[1] = 0x80 | data.length;
+          frame[1] = 0x80 | byteLen;
         } else if (headLen === 4) {
           frame[1] = 0x80 | 126;
-          frame.writeUInt16BE(data.length, 2);
+          frame.writeUInt16BE(byteLen, 2);
         } else {
           frame[1] = 0x80 | 127;
-          frame.writeBigUInt64BE(BigInt(data.length), 2);
+          frame.writeBigUInt64BE(BigInt(byteLen), 2);
         }
         mask.copy(frame, headLen);
         const outOffset = headLen + 4;
-        for (let i = 0; i < data.length; i++) frame[outOffset + i] = data[i] ^ mask[i & 3];
+        frame.write(text, outOffset, byteLen, 'utf8');
+        const m0 = mask[0], m1 = mask[1], m2 = mask[2], m3 = mask[3];
+        let i = 0;
+        for (; i + 3 < byteLen; i += 4) {
+          frame[outOffset + i] ^= m0;
+          frame[outOffset + i + 1] ^= m1;
+          frame[outOffset + i + 2] ^= m2;
+          frame[outOffset + i + 3] ^= m3;
+        }
+        for (; i < byteLen; i++) frame[outOffset + i] ^= mask[i & 3];
         socket.write(frame);
       };
       finish(resolvePromise, {
@@ -273,6 +306,15 @@ function connectWebSocket(wsUrl, timeoutMs = 10_000) {
   });
 }
 
+function resolveWorkspaceRoot(workspacePath) {
+  try {
+    const root = realpathSync(workspacePath);
+    return { root, prefix: root.endsWith(sep) ? root : root + sep };
+  } catch {
+    return null;
+  }
+}
+
 /** Validate that a target URL cannot SSRF internal Strata ports, cloud metadata, or files outside the chat workspace. */
 export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], workspacePath = null } = {}) {
   const input = String(rawUrl ?? '').trim();
@@ -281,10 +323,9 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
 
   const hasScheme = SCHEME_PREFIX_RE.test(input);
   if (workspacePath && !hasScheme && !input.startsWith('//')) {
-    let root;
-    try { root = realpathSync(workspacePath); } catch { root = null; }
-    if (root) {
-      const prefix = root.endsWith(sep) ? root : root + sep;
+    const ws = resolveWorkspaceRoot(workspacePath);
+    if (ws) {
+      const { root, prefix } = ws;
       const full = resolve(root, input);
       let real = null;
       try { real = realpathSync(full); } catch { real = null; }
@@ -305,9 +346,9 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
 
   if (parsed.protocol === 'file:') {
     if (!workspacePath) throw new Error('Local file:// URLs require an active workspace folder.');
-    let root;
-    try { root = realpathSync(workspacePath); } catch { throw new Error('Local file:// URLs require an active workspace folder.'); }
-    const prefix = root.endsWith(sep) ? root : root + sep;
+    const ws = resolveWorkspaceRoot(workspacePath);
+    if (!ws) throw new Error('Local file:// URLs require an active workspace folder.');
+    const { root, prefix } = ws;
     let targetPath;
     try { targetPath = realpathSync(new URL(parsed.href)); } catch { throw new Error('That local file does not exist.'); }
     if (targetPath !== root && !targetPath.startsWith(prefix)) {
@@ -376,7 +417,12 @@ class CdpConnection {
       }
       if (msg.method) {
         const list = this.events.get(msg.method);
-        if (list) for (const fn of list) { try { fn(msg.params ?? {}); } catch {} }
+        if (list) {
+          const params = msg.params ?? EMPTY_OBJ;
+          for (let i = 0; i < list.length; i++) {
+            try { list[i](params); } catch {}
+          }
+        }
       }
     });
 
@@ -416,9 +462,9 @@ class CdpConnection {
   }
 
   on(method, fn) {
-    const list = this.events.get(method) ?? [];
-    list.push(fn);
-    this.events.set(method, list);
+    const list = this.events.get(method);
+    if (list) list.push(fn);
+    else this.events.set(method, [fn]);
   }
 
   close() {
@@ -459,7 +505,7 @@ export function createVisualBrowserManager({
   forbiddenPorts = () => [],
   publish = () => {},
   findBrowserImpl = findBrowser,
-  searcher = createDuckDuckGoSearch(),
+  searcher = null,
   animationDelayMs = 560,
   maxSessions = MAX_SESSIONS,
   screencastIdleMs = SCREENCAST_IDLE_MS,
@@ -468,13 +514,15 @@ export function createVisualBrowserManager({
   if (sweepOnInit) {
     try { sweepTempDirs(); } catch { /* best effort */ }
   }
+  let activeSearcher = searcher;
+  const sessionCap = Number.isFinite(maxSessions) && maxSessions >= 1 ? Math.floor(maxSessions) : MAX_SESSIONS;
   /** @type {Map<string, any>} */
   const sessions = new Map();
   /** @type {Map<string, { sessionId: string, html: string, title: string }>} */
   const stagePages = new Map();
 
   function publicView(sess, includeFrame = true) {
-    return {
+    const view = {
       sessionId: sess.sessionId,
       active: sess.active,
       status: sess.status,
@@ -489,12 +537,13 @@ export function createVisualBrowserManager({
       steps: sess.steps.slice(-12),
       consoleErrors: sess.consoleErrors.slice(-6),
       updatedAt: sess.updatedAt,
-      ...(includeFrame && sess.frame ? { frame: sess.frame } : {}),
     };
+    if (includeFrame && sess.frame) view.frame = sess.frame;
+    return view;
   }
 
-  function emit(sess, includeFrame = true) {
-    sess.updatedAt = Date.now();
+  function emit(sess, includeFrame = true, now = Date.now()) {
+    sess.updatedAt = now;
     publish(publicView(sess, includeFrame));
   }
 
@@ -544,26 +593,14 @@ export function createVisualBrowserManager({
     const profileDir = mkdtempSync(join(tmpdir(), 'strata-vbrowser-'));
     sess.profileDir = profileDir;
     const args = [
-      '--headless=new',
-      '--remote-debugging-port=0',
-      '--remote-allow-origins=*',
+      ...CHROME_BASE_ARGS,
       `--user-data-dir=${profileDir}`,
       `--window-size=${sess.viewport.width},${sess.viewport.height}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-background-networking',
-      '--disable-sync',
-      '--disable-extensions',
-      '--disable-default-apps',
-      '--disable-popup-blocking',
-      '--mute-audio',
-      '--hide-scrollbars',
-      '--disable-gpu-sandbox',
-      ...(process.platform === 'linux' && (process.env.CI || process.env.GITHUB_ACTIONS)
-        ? ['--no-sandbox', '--disable-dev-shm-usage']
-        : []),
-      'about:blank',
     ];
+    if (process.platform === 'linux' && (process.env.CI || process.env.GITHUB_ACTIONS)) {
+      args.push('--no-sandbox', '--disable-dev-shm-usage');
+    }
+    args.push('about:blank');
     const proc = spawn(found.path, args, { windowsHide: true, detached: ownGroup(), stdio: ['ignore', 'ignore', 'pipe'] });
     sess.proc = proc;
 
@@ -641,8 +678,18 @@ export function createVisualBrowserManager({
       });
 
       cdp.on('Runtime.consoleAPICalled', params => {
-        if (params.type === 'error') {
-          const text = (params.args ?? []).map(a => a.value ?? a.description ?? '').filter(Boolean).join(' ').slice(0, 220);
+        if (params.type === 'error' && Array.isArray(params.args) && params.args.length > 0) {
+          let text = '';
+          for (let i = 0; i < params.args.length; i++) {
+            const a = params.args[i];
+            const part = a?.value ?? a?.description ?? '';
+            if (!part) continue;
+            text = text ? `${text} ${part}` : String(part);
+            if (text.length >= 220) {
+              text = text.slice(0, 220);
+              break;
+            }
+          }
           if (text) {
             sess.consoleErrors.push(text);
             if (sess.consoleErrors.length > 20) sess.consoleErrors.shift();
@@ -652,7 +699,10 @@ export function createVisualBrowserManager({
       cdp.on('Runtime.exceptionThrown', params => {
         const desc = params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || '';
         if (desc) {
-          sess.consoleErrors.push(String(desc).split('\n')[0].slice(0, 220));
+          const raw = typeof desc === 'string' ? desc : String(desc);
+          const nl = raw.indexOf('\n');
+          const firstLine = (nl === -1 ? raw : raw.slice(0, nl)).slice(0, 220);
+          sess.consoleErrors.push(firstLine);
           if (sess.consoleErrors.length > 20) sess.consoleErrors.shift();
         }
       });
@@ -665,7 +715,7 @@ export function createVisualBrowserManager({
           sess.frame = `data:image/jpeg;base64,${params.data}`;
           if (now - (sess.lastFrameEmitAt ?? 0) >= 90) {
             sess.lastFrameEmitAt = now;
-            emit(sess, true);
+            emit(sess, true, now);
           }
         }
       });
@@ -688,7 +738,6 @@ export function createVisualBrowserManager({
     const id = String(sessionId || 'default');
     let sess = sessions.get(id);
     if (!sess) {
-      const sessionCap = Number.isFinite(maxSessions) && maxSessions >= 1 ? Math.floor(maxSessions) : MAX_SESSIONS;
       while (sessions.size >= sessionCap) {
         let oldest = null;
         for (const s of sessions.values()) {
@@ -1000,7 +1049,8 @@ export function createVisualBrowserManager({
       sess.status = 'browsing';
       addStep(sess, 'search', `Searching "${q.slice(0, 48)}"`);
       emit(sess, false);
-      const found = await searcher.search({ query: q, maxResults }, signal);
+      if (!activeSearcher) activeSearcher = createDuckDuckGoSearch();
+      const found = await activeSearcher.search({ query: q, maxResults }, signal);
       const sources = found.sources ?? [];
       const html = renderSearchResultsHtml(q, sources);
       stagePages.set(sess.stageToken, { sessionId: sess.sessionId, html, title: `${q} — Search` });
@@ -1029,10 +1079,9 @@ export function createVisualBrowserManager({
       }
       const raw = String(url ?? '').trim();
       if (workspacePath && raw && !raw.includes('\0') && !HTTP_SCHEME_RE.test(raw)) {
-        let root = null;
-        try { root = realpathSync(workspacePath); } catch { root = null; }
-        if (root) {
-          const prefix = root.endsWith(sep) ? root : root + sep;
+        const ws = resolveWorkspaceRoot(workspacePath);
+        if (ws) {
+          const { root, prefix } = ws;
           const candidate = resolve(root, raw);
           let real = null;
           try { real = realpathSync(candidate); } catch { real = null; }
@@ -1258,10 +1307,9 @@ export function createVisualBrowserManager({
       if (filePath && workspacePath && mode !== 'plan') {
         const fp = String(filePath);
         if (!fp.includes('\0')) {
-          let root = null;
-          try { root = realpathSync(workspacePath); } catch { root = null; }
-          if (root) {
-            const prefix = root.endsWith(sep) ? root : root + sep;
+          const ws = resolveWorkspaceRoot(workspacePath);
+          if (ws) {
+            const { root, prefix } = ws;
             const full = resolve(root, fp);
             const parent = resolve(full, '..');
             if (full !== root && full.startsWith(prefix) && existsSync(parent)) {
@@ -1301,12 +1349,7 @@ export function createVisualBrowserManager({
         audit,
         savedFile: savedRelative,
         frame: sess.frame,
-        text: [
-          `Live HTML updated in sidebar (${title}${savedRelative ? ` -> ${savedRelative}` : ''}).`,
-          formatDesignAuditForModel(audit, sess.consoleErrors),
-          '',
-          formatSnapshotForModel(snap, sess.consoleErrors),
-        ].join('\n'),
+        text: `Live HTML updated in sidebar (${title}${savedRelative ? ` -> ${savedRelative}` : ''}).\n${formatDesignAuditForModel(audit, sess.consoleErrors)}\n\n${formatSnapshotForModel(snap, sess.consoleErrors)}`,
       };
     },
   };

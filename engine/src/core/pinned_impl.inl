@@ -80,8 +80,8 @@ constexpr int kPinEnvAuto  = -2;
     char* end = nullptr;
     const long parsed = std::strtol(e, &end, 10);
     if (end == e) return 0;
-    if (errno == ERANGE || parsed > (long) INT_MAX) return INT_MAX;
     if (parsed < 0) return -1;
+    if (errno == ERANGE || parsed > (long) INT_MAX) return INT_MAX;
     return (int) parsed;
 }
 
@@ -113,7 +113,9 @@ struct alignas(64) DevicePropSlot {
 [[maybe_unused]] bool cached_device_props(int dev, cudaDeviceProp& out) {
     constexpr int kMaxCachedDevices = 16;
     if (dev < 0 || dev >= kMaxCachedDevices) {
-        return cudaGetDeviceProperties(&out, dev) == cudaSuccess;
+        if (cudaGetDeviceProperties(&out, dev) == cudaSuccess) return true;
+        (void) cudaGetLastError();
+        return false;
     }
     static DevicePropSlot slots[kMaxCachedDevices];
     DevicePropSlot& slot = slots[dev];
@@ -131,6 +133,7 @@ struct alignas(64) DevicePropSlot {
             out = tmp;
             return true;
         }
+        (void) cudaGetLastError();
         slot.state.store(0, std::memory_order_release);
         return false;
     }
@@ -152,9 +155,15 @@ std::map<void*, HANDLE> g_views;
 
 #ifndef _WIN32
 size_t pread_some(int fd, void* buf, size_t n, off_t off, bool& io_err) noexcept {
+    io_err = false;
+    if (n == 0) return 0;
+    if (buf == nullptr || off < 0 ||
+        (uint64_t) n > (uint64_t) ((std::numeric_limits<off_t>::max)() - off)) {
+        io_err = true;
+        return 0;
+    }
     uint8_t* p = static_cast<uint8_t*>(buf);
     size_t done = 0;
-    io_err = false;
     while (done < n) {
         const ssize_t r = pread(fd, p + done, n - done, off + (off_t) done);
         if (r < 0) {
@@ -174,6 +183,11 @@ bool pread_exact(int fd, void* buf, size_t n, off_t off) {
 }
 
 bool pwrite_exact(int fd, const void* buf, size_t n, off_t off) {
+    if (n == 0) return true;
+    if (buf == nullptr || off < 0 ||
+        (uint64_t) n > (uint64_t) ((std::numeric_limits<off_t>::max)() - off)) {
+        return false;
+    }
     const uint8_t* p = static_cast<const uint8_t*>(buf);
     size_t done = 0;
     while (done < n) {
@@ -429,6 +443,11 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     } else {
         note = "this system has no large-page minimum; using 4 KB pages";
     }
+    if (bytes > (uint64_t) (std::numeric_limits<SIZE_T>::max)()) {
+        got = PageBacking::NormalPages;
+        note = "arena size overflows SIZE_T";
+        return nullptr;
+    }
     void* p = VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     got = PageBacking::NormalPages;
     return p;
@@ -530,7 +549,9 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 // a memfd (or any tmpfs file not capped by a mount size) would take the RAM and then the OOM killer: check the
                 // free RAM and the cgroup's room for the pages that are not there yet before taking them
                 struct stat st2{};
-                const uint64_t have = (fstat(fd, &st2) == 0 && st2.st_blocks > 0) ? (uint64_t) st2.st_blocks * 512u : 0;
+                const uint64_t have = (fstat(fd, &st2) == 0 && st2.st_blocks > 0)
+                    ? ((uint64_t) st2.st_blocks > UINT64_MAX / 512u ? UINT64_MAX : (uint64_t) st2.st_blocks * 512u)
+                    : 0;
                 const uint64_t need = file_bytes > have ? file_bytes - have : 0;
                 if (need > 0) {
                     const uint64_t room = free_ram_room();
@@ -583,8 +604,8 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     if (no_largepages || numa_arena) {
         note = numa_arena ? "large pages skipped (STRATA_NUMA_ARENA=1); using 4 KB pages"
                           : "large pages skipped (STRATA_NO_LARGEPAGES); using 4 KB pages";
-    } else {
-        void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+    } else if (bytes <= (uint64_t) (std::numeric_limits<size_t>::max)()) {
+        void* p = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
         if (p != MAP_FAILED) {
             got = PageBacking::LargePages;
@@ -608,7 +629,8 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     // it where THP is "madvise" (the common distro default). The CPU expert pool streams whole experts out of
     // this arena; with 4 KB pages every 3 MB expert costs ~750 TLB misses.
     constexpr uint64_t kAlign = 2ull << 20;
-    if (bytes == 0 || bytes > UINT64_MAX - kAlign) {
+    const uint64_t max_map = std::min<uint64_t>(UINT64_MAX, (uint64_t) (std::numeric_limits<size_t>::max)());
+    if (bytes == 0 || bytes > max_map - kAlign) {
         got = PageBacking::NormalPages;
         return nullptr;
     }
@@ -717,10 +739,12 @@ void release(void* p, uint64_t bytes) {
 #if defined(_WIN32) || defined(__linux__)
 template <typename LayoutT>
 void touch_numa_slice_pages(void* base, const LayoutT& lay, int k, int w, int workers_per_node) noexcept {
+    if (base == nullptr || workers_per_node <= 0) return;
     constexpr uint64_t kPage = 4096;
     for (int64_t l = w; l < lay.n_layers; l += workers_per_node) {
         const auto& fm = lay.fmt[(size_t) l];
         const uint64_t blob = lay.blob_bytes(l);
+        if (fm.up_off > fm.down_off || fm.down_off > blob) continue;
         const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, blob - fm.down_off};
         for (int64_t e = 0; e < lay.n_expert; ++e) {
             uint64_t start = lay.blob_offset(l, e);

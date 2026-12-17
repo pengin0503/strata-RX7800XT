@@ -79,7 +79,16 @@ SIZE_STEP = 32                     # sd.cpp's Qwen-Image-2.1 docs: dimensions di
 MIN_SIDE = 256
 FILE_NAME = re.compile(r"^[0-9a-f]{32}\.png$")
 STEP_LINE = re.compile(r"\|\s*(\d+)/(\d+)\s*-")
-_SIZE_RE = re.compile(r"\s*(\d{2,5})\s*[xX×]\s*(\d{2,5})\s*")      # sd.cpp's progress bar: "|====    | 3/8 - 14.1s/it"
+_SIZE_RE = re.compile(r"\s*(\d{2,5})\s*[xX×]\s*(\d{2,5})\s*")
+_RESPONSE_FORMATS = frozenset(("b64_json", "url"))
+_RELOAD_MODES = frozenset(("lazy", "eager"))
+_ALPHA_COLOR_TYPES = frozenset((4, 6))
+_MODEL_KEYS = ("diffusion_model", "vae", "llm")
+_REQUIRED_KEYS = ("exe", "diffusion_model", "vae", "llm")
+_BACKEND_GPU_ENV_VAR = {"cuda": "CUDA_VISIBLE_DEVICES", "hip": "HIP_VISIBLE_DEVICES", "vulkan": "GGML_VK_VISIBLE_DEVICES"}
+_STAGE_KEYS = {"get_learned_condition": ("text_encode_ms", 1000.0), "sampling": ("sampling_s", 1.0), "decode_first_stage": ("vae_decode_s", 1.0)}
+_U32_BE = struct.Struct(">I")
+_IHDR_STRUCT = struct.Struct(">IIBBBBB")
 
 
 class ImageRequestError(ValueError):
@@ -88,6 +97,17 @@ class ImageRequestError(ValueError):
 
 class ImageJobFailed(RuntimeError):
     """sd-cli ended without the images (500); the message carries the end of its log."""
+
+
+def _positive_finite_float(raw, default: float | None = None) -> float | None:
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return default
 
 
 def parse_size(value, max_side: int) -> tuple[int, int]:
@@ -101,9 +121,8 @@ def parse_size(value, max_side: int) -> tuple[int, int]:
     if not m:
         raise ImageRequestError(f"size: WIDTHxHEIGHT, e.g. \"1024x1024\", not {value!r}")
     w, h = int(m.group(1)), int(m.group(2))
-    for side in (w, h):
-        if side < MIN_SIDE or side > max_side or side % SIZE_STEP:
-            raise ImageRequestError(f"size {w}x{h}: each side a multiple of {SIZE_STEP} from {MIN_SIDE} to {max_side}")
+    if w < MIN_SIDE or w > max_side or w % SIZE_STEP or h < MIN_SIDE or h > max_side or h % SIZE_STEP:
+        raise ImageRequestError(f"size {w}x{h}: each side a multiple of {SIZE_STEP} from {MIN_SIDE} to {max_side}")
     return w, h
 
 
@@ -130,7 +149,7 @@ def parse_request(req: dict, cfg: dict) -> dict:
     if "\0" in prompt:
         raise ImageRequestError("prompt: no NUL characters")
     fmt = req.get("response_format") or "b64_json"
-    if fmt not in ("b64_json", "url"):
+    if fmt not in _RESPONSE_FORMATS:
         raise ImageRequestError("response_format: b64_json or url")
     out_fmt = req.get("output_format")
     if out_fmt not in (None, "png"):
@@ -206,13 +225,11 @@ def image_env(cfg: dict, base: dict | None = None) -> dict:
                     dirs.append(cand)
     if dirs:
         var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
-        existing = [p for p in env.get(var, "").split(os.pathsep) if p]
-        merged = dirs + [p for p in existing if p not in dirs]
-        env[var] = os.pathsep.join(merged)
+        seen = set(dirs)
+        env[var] = os.pathsep.join(dirs + [p for p in env.get(var, "").split(os.pathsep) if p and p not in seen])
     gpu = cfg.get("gpu")
     if gpu is not None:
-        var = {"cuda": "CUDA_VISIBLE_DEVICES", "hip": "HIP_VISIBLE_DEVICES",
-               "vulkan": "GGML_VK_VISIBLE_DEVICES"}.get(cfg.get("backend"))
+        var = _BACKEND_GPU_ENV_VAR.get(cfg.get("backend"))
         if var:
             # one card is "1"; a list ([1, 0], "1,0") is every one of them, in order - str() of a list is not a device list
             val = ",".join(str(x).strip() for x in gpu if str(x).strip() != "") if isinstance(gpu, (list, tuple)) else str(gpu).strip()
@@ -235,20 +252,23 @@ PNG_SIG = b"\x89PNG\r\n\x1a\n"
 FLATTEN_ZLIB_LEVEL = 6      # 1024x1024: 0.03 s, 1536x1024: 0.14 s to encode, the smallest file of levels 1/3/6
 
 
+def _png_chunk(t: bytes, d: bytes) -> bytes:
+    return _U32_BE.pack(len(d)) + t + d + _U32_BE.pack(zlib.crc32(d, zlib.crc32(t)) & 0xFFFFFFFF)
+
+
 def _png_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
     """[(type, the whole chunk's bytes)] of a PNG; ValueError on anything malformed."""
     if data[:8] != PNG_SIG:
         raise ValueError("not a PNG")
-    out, i = [], 8
-    while i < len(data):
-        if i + 12 > len(data):
+    mv, total, out, i = memoryview(data), len(data), [], 8
+    while i < total:
+        if i + 12 > total:
             raise ValueError("truncated chunk")
-        n = struct.unpack(">I", data[i:i + 4])[0]
-        end = i + 12 + n
-        if end > len(data):
+        end = i + 12 + _U32_BE.unpack_from(mv, i)[0]
+        if end > total:
             raise ValueError("truncated chunk")
         t = data[i + 4:i + 8]
-        if struct.unpack(">I", data[end - 4:end])[0] != zlib.crc32(data[i + 4:end - 4]) & 0xFFFFFFFF:
+        if _U32_BE.unpack_from(mv, end - 4)[0] != zlib.crc32(mv[i + 4:end - 4]) & 0xFFFFFFFF:
             raise ValueError(f"bad CRC in {t!r}")
         out.append((t, data[i:end]))
         i = end
@@ -311,7 +331,7 @@ def _rgba_pixels(data: bytes, w: int, h: int, cs):
 
 def png_has_alpha(data: bytes) -> bool:
     """An alpha channel by the IHDR's colour type (4 grey + alpha, 6 RGBA); False for anything unreadable."""
-    return len(data) > 25 and data[:8] == PNG_SIG and data[12:16] == b"IHDR" and data[25] in (4, 6)
+    return len(data) > 25 and data[:8] == PNG_SIG and data[12:16] == b"IHDR" and data[25] in _ALPHA_COLOR_TYPES
 
 
 def flatten_png(data: bytes) -> bytes:
@@ -320,26 +340,24 @@ def flatten_png(data: bytes) -> bytes:
     Raises on a malformed PNG (the caller then keeps the original)."""
     import numpy as np
     cs = _png_chunks(data)
-    w, h, depth, ctype, comp, filt, inter = struct.unpack(">IIBBBBB", cs[0][1][8:21])
+    w, h, depth, ctype, comp, filt, inter = _IHDR_STRUCT.unpack_from(cs[0][1], 8)
     if ctype != 6 or depth != 8:
         return data                                  # RGB (or anything else): nothing to flatten
     if comp or filt or inter or w == 0 or h == 0:
         raise ValueError("unsupported PNG layout")
     rgba = _rgba_pixels(data, w, h, cs)
-    a = rgba[..., 3:4].astype(np.float64) / 255.0
-    rgb = np.floor(rgba[..., :3].astype(np.float64) * a + 255.0 * (1.0 - a) + 0.5)
-    rgb = np.clip(rgb, 0, 255).astype(np.uint8)
-    raw = np.concatenate([np.zeros((h, 1), np.uint8), rgb.reshape(h, w * 3)], axis=1).tobytes()   # filter 0 rows
-
-    def chunk(t: bytes, d: bytes) -> bytes:
-        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    a = rgba[..., 3:4].astype(np.uint16)
+    rgb = ((rgba[..., :3].astype(np.uint16) * a + 255 * (255 - a) + 127) // 255).astype(np.uint8)
+    raw_buf = np.empty((h, 1 + w * 3), np.uint8)
+    raw_buf[:, 0] = 0
+    raw_buf[:, 1:] = rgb.reshape(h, w * 3)
     out, idat_done = [PNG_SIG], False
     for t, c in cs:
         if t == b"IHDR":
-            out.append(chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)))
+            out.append(_png_chunk(b"IHDR", _IHDR_STRUCT.pack(w, h, 8, 2, 0, 0, 0)))
         elif t == b"IDAT":
             if not idat_done:
-                out.append(chunk(b"IDAT", zlib.compress(raw, FLATTEN_ZLIB_LEVEL)))
+                out.append(_png_chunk(b"IDAT", zlib.compress(raw_buf, FLATTEN_ZLIB_LEVEL)))
                 idat_done = True
         else:
             out.append(c)                            # tEXt "parameters", IEND, ...: byte for byte
@@ -355,10 +373,9 @@ def log_figures(log: str) -> dict:
     read as well."""
     out = {}
     for stage, num, unit in TIMING.findall(log):
-        secs = float(num) / 1000 if unit == "ms" else float(num)
-        key, val = {"get_learned_condition": ("text_encode_ms", secs * 1000), "sampling": ("sampling_s", secs),
-                    "decode_first_stage": ("vae_decode_s", secs)}[stage]
-        out[key] = round(val, 3)
+        secs = float(num) / 1000.0 if unit == "ms" else float(num)
+        key, scale = _STAGE_KEYS[stage]
+        out[key] = round(secs * scale, 3)
     return out
 
 
@@ -366,16 +383,11 @@ def need_mib(cfg: dict, width: int, height: int) -> int:
     """The GPU memory an image job is planned with: the three model files plus the working buffers (about 2 GiB plus
     4 GiB per megapixel at Turbo's settings; the 780M baseline peaked 7.4 GB over the weights at 1024x1024 on HIP);
     the config's "need_mib" overrides it."""
-    raw_need = cfg.get("need_mib")
-    if raw_need is not None and not isinstance(raw_need, bool):
-        try:
-            val = float(raw_need)
-            if math.isfinite(val) and val > 0:
-                return int(val)
-        except (TypeError, ValueError):
-            pass
+    override = _positive_finite_float(cfg.get("need_mib"))
+    if override is not None:
+        return int(override)
     files = 0
-    for k in ("diffusion_model", "vae", "llm"):
+    for k in _MODEL_KEYS:
         try:
             files += Path(cfg[k]).stat().st_size
         except (OSError, KeyError, TypeError):
@@ -384,16 +396,20 @@ def need_mib(cfg: dict, width: int, height: int) -> int:
     return (files + work) >> 20
 
 
+def _kill_and_wait(proc: subprocess.Popen) -> None:
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=5.0)
+
+
 def _terminate_proc(proc: subprocess.Popen) -> None:
     with contextlib.suppress(OSError):
         proc.terminate()
     try:
         proc.wait(timeout=3.0)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-            proc.wait(timeout=5.0)
+        _kill_and_wait(proc)
 
 
 class ImageGen:
@@ -405,9 +421,9 @@ class ImageGen:
         if policy not in POLICIES:
             raise ValueError(f'images "gpu_policy" must be one of {", ".join(POLICIES)}, not {policy!r}')
         reload = self.cfg.get("reload") or "lazy"
-        if reload not in ("lazy", "eager"):
+        if reload not in _RELOAD_MODES:
             raise ValueError(f'images "reload" must be lazy or eager, not {reload!r}')
-        for k in ("exe", "diffusion_model", "vae", "llm"):
+        for k in _REQUIRED_KEYS:
             if not isinstance(self.cfg.get(k), str) or not self.cfg[k]:
                 raise ValueError(f'the config\'s "images" section needs "{k}" (run setup with --images again)')
         if self.cfg.get("noise", "sdcpp") not in NOISES:
@@ -429,7 +445,7 @@ class ImageGen:
         self.progress = None                       # (step, steps) of the running job
 
     def missing(self) -> list[str]:
-        return [self.cfg[k] for k in ("exe", "diffusion_model", "vae", "llm") if not Path(self.cfg[k]).exists()]
+        return [self.cfg[k] for k in _REQUIRED_KEYS if not Path(self.cfg[k]).exists()]
 
     def _build_meta_flag(self, key: str) -> bool:
         try:
@@ -467,15 +483,21 @@ class ImageGen:
 
     def _prune(self) -> None:
         """Keep the newest keep_files PNGs of response_format url (the oldest go)."""
-        def _mtime(p: Path) -> float:
-            try:
-                return p.stat().st_mtime
-            except OSError:
-                return 0.0
-        files = sorted((p for p in self.dir.glob("*.png") if FILE_NAME.match(p.name)), key=_mtime)
-        for p in files[:max(0, len(files) - self.keep_files)]:
-            with contextlib.suppress(OSError):
-                p.unlink()
+        entries: list[tuple[float, str]] = []
+        with contextlib.suppress(OSError):
+            with os.scandir(self.dir) as it:
+                for e in it:
+                    if FILE_NAME.match(e.name):
+                        try:
+                            entries.append((e.stat().st_mtime, e.path))
+                        except OSError:
+                            entries.append((0.0, e.path))
+        excess = len(entries) - self.keep_files
+        if excess > 0:
+            entries.sort()
+            for _, path in entries[:excess]:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
 
     def file(self, name: str) -> Path | None:
         """A stored image (response_format url) by its name, or None."""
@@ -499,13 +521,7 @@ class ImageGen:
         except BaseException:                       # the prompt file was not made: nothing else is in the folder yet
             shutil.rmtree(work, ignore_errors=True)
             raise
-        raw_timeout = self.cfg.get("timeout_s")
-        try:
-            timeout = float(raw_timeout) if (raw_timeout is not None and not isinstance(raw_timeout, bool)) else 3600.0
-            if not math.isfinite(timeout) or timeout <= 0:
-                timeout = 3600.0
-        except (TypeError, ValueError):
-            timeout = 3600.0
+        timeout = _positive_finite_float(self.cfg.get("timeout_s"), 3600.0) or 3600.0
         logf = work / "sd-cli.log"
         t0 = time.monotonic()
         self.progress = (0, job["steps"])
@@ -548,10 +564,7 @@ class ImageGen:
                             try:
                                 proc.wait(timeout=30)
                             except subprocess.TimeoutExpired:
-                                with contextlib.suppress(OSError):
-                                    proc.kill()
-                                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                                    proc.wait(timeout=5.0)
+                                _kill_and_wait(proc)
                     finally:
                         if proc.poll() is None:
                             _terminate_proc(proc)
@@ -582,9 +595,12 @@ class ImageGen:
         figures.update(log_figures(log))
         if job.get("background", "auto") != "transparent":
             t1 = time.monotonic()
-            flat = [self._flatten(png) for png in images]
-            images = [png for png, _ in flat]
-            job["alpha_kept"] = any(kept for _, kept in flat)     # a picture went out with its alpha after all
+            out_images, alpha_kept = [], False
+            for png in images:
+                flattened, kept = self._flatten(png)
+                out_images.append(flattened)
+                alpha_kept = alpha_kept or kept
+            images, job["alpha_kept"] = out_images, alpha_kept
             figures["flatten_s"] = round(time.monotonic() - t1, 3)
         with self._state_lock:
             self.totals["jobs"] += 1

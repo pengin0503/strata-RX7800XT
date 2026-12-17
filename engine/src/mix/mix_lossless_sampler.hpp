@@ -106,6 +106,7 @@ inline double pow_int_clamped(double base, int exp, double max_val) noexcept {
 inline std::pair<int32_t, float> find_max_logit_simd(
     const float* logits_ptr, size_t vocab_size) noexcept {
     const float kNegInf = -std::numeric_limits<float>::infinity();
+    if (!logits_ptr || vocab_size == 0) return {-1, kNegInf};
     int32_t best_id = 0;
     float best_logit = std::isnan(logits_ptr[0]) ? kNegInf : logits_ptr[0];
     size_t i = 1;
@@ -162,6 +163,8 @@ inline void collect_ge_threshold_simd(
     float threshold,
     std::vector<TokenCandidate>& out) {
     out.clear();
+    if (!logits_ptr || vocab_size == 0) return;
+    if (out.capacity() < 256u) out.reserve(std::min<size_t>(vocab_size, 256u));
     size_t i = 0;
 #if defined(__AVX512F__)
     const __m512 vcut = _mm512_set1_ps(threshold);
@@ -383,6 +386,9 @@ public:
         if (!raw_logits_data || vocab_size == 0) {
             throw std::invalid_argument("raw_logits must not be empty");
         }
+        if (vocab_size > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            throw std::invalid_argument("vocab_size exceeds int32_t range");
+        }
 
         const bool need_repeat =
             !history.empty() && std::isfinite(config.repeat_penalty) &&
@@ -526,6 +532,9 @@ public:
                     const float underflow_cut_f = std::isfinite(underflow_cut_d)
                                                       ? static_cast<float>(underflow_cut_d)
                                                       : -std::numeric_limits<float>::max();
+                    if (candidates.capacity() < 256u) {
+                        candidates.reserve(std::min<size_t>(vocab_size, 256u));
+                    }
                     double sum_exp_all = 0.0;
                     for (size_t i = 0; i < vocab_size; ++i) {
                         const float v = logits_ptr[i];
@@ -739,13 +748,21 @@ public:
         return compute_candidates(raw_logits.data(), raw_logits.size(), history, config);
     }
 
+    static void compute_dense_probs_into(
+        const float* raw_logits_data, size_t vocab_size,
+        const std::vector<int32_t>& history, const SamplerConfig& config,
+        std::vector<float>& dense_out) {
+        thread_local std::vector<TokenCandidate> tl_candidates;
+        compute_candidates_into(raw_logits_data, vocab_size, history, config, tl_candidates);
+        dense_out.assign(vocab_size, 0.0f);
+        for (const auto& c : tl_candidates) dense_out[static_cast<size_t>(c.id)] = c.prob;
+    }
+
     static std::vector<float> compute_dense_probs(
         const std::vector<float>& raw_logits,
         const std::vector<int32_t>& history, const SamplerConfig& config) {
-        std::vector<float> dense(raw_logits.size(), 0.0f);
-        thread_local std::vector<TokenCandidate> tl_candidates;
-        compute_candidates_into(raw_logits.data(), raw_logits.size(), history, config, tl_candidates);
-        for (const auto& c : tl_candidates) dense[static_cast<size_t>(c.id)] = c.prob;
+        std::vector<float> dense;
+        compute_dense_probs_into(raw_logits.data(), raw_logits.size(), history, config, dense);
         return dense;
     }
 
@@ -886,13 +903,19 @@ public:
     }
 
     template <typename Rng>
-    static SpeculativeResult speculative_verify_logits(
+    static void speculative_verify_logits_into(
         const std::vector<int32_t>& draft_tokens,
         const std::vector<std::vector<float>>& draft_logits,
         const std::vector<std::vector<float>>& target_logits,
         const std::vector<int32_t>& base_history,
         const SamplerConfig& config,
-        Rng& rng) {
+        Rng& rng,
+        SpeculativeResult& result) {
+        result.tokens.clear();
+        result.num_accepted = 0;
+        result.all_accepted = false;
+        result.rejected_index = -1;
+
         const size_t K = draft_tokens.size();
         if (draft_logits.size() != K) throw std::invalid_argument("draft_logits.size() must equal draft_tokens.size()");
         if (target_logits.size() != K + 1) throw std::invalid_argument("target_logits.size() must equal draft_tokens.size() + 1");
@@ -916,16 +939,17 @@ public:
         tl_history.reserve(base_history.size() + K);
         tl_history.insert(tl_history.end(), base_history.begin(), base_history.end());
 
-        SpeculativeResult result;
-        result.tokens.reserve(K + 1);
+        if (result.tokens.capacity() < K + 1) result.tokens.reserve(K + 1);
         std::uniform_real_distribution<double> uni(0.0, 1.0);
 
         auto cmp_id_asc = [](const TokenCandidate& a, const TokenCandidate& b) noexcept {
             return a.id < b.id;
         };
 
-        auto sample_sparse_categorical_by_id = [&](std::vector<TokenCandidate>& cands) -> int32_t {
-            std::sort(cands.begin(), cands.end(), cmp_id_asc);
+        auto sample_sparse_categorical_by_id = [&](std::vector<TokenCandidate>& cands, bool already_sorted = false) -> int32_t {
+            if (!already_sorted) {
+                std::sort(cands.begin(), cands.end(), cmp_id_asc);
+            }
             double total = 0.0;
             for (const auto& c : cands) total += pos_prob(c.prob);
             if (total <= 0.0 || !std::isfinite(total)) {
@@ -943,6 +967,16 @@ public:
                 }
             }
             return last_positive;
+        };
+
+        struct DraftDenseClearGuard {
+            std::vector<float>& dense;
+            const std::vector<TokenCandidate>& cands;
+            ~DraftDenseClearGuard() noexcept {
+                for (const auto& c : cands) {
+                    dense[static_cast<size_t>(c.id)] = 0.0f;
+                }
+            }
         };
 
         for (size_t i = 0; i < K; ++i) {
@@ -964,6 +998,8 @@ public:
             for (const auto& c : tl_draft_cands) {
                 tl_draft_dense[static_cast<size_t>(c.id)] = c.prob;
             }
+            // Guarantee thread_local tl_draft_dense is zeroed even if an exception is thrown.
+            DraftDenseClearGuard clear_guard{tl_draft_dense, tl_draft_cands};
 
             const double qx = pos_prob(tl_draft_dense[static_cast<size_t>(x_i)]);
             double px = 0.0;
@@ -976,9 +1012,6 @@ public:
             const double accept_prob = (qx <= 0.0) ? ((px > 0.0) ? 1.0 : 0.0) : std::min(1.0, px / qx);
 
             if (uni(rng) < accept_prob) {
-                for (const auto& c : tl_draft_cands) {
-                    tl_draft_dense[static_cast<size_t>(c.id)] = 0.0f;
-                }
                 result.tokens.push_back(x_i);
                 ++result.num_accepted;
                 tl_history.push_back(x_i);
@@ -992,7 +1025,7 @@ public:
                 }
                 int32_t res_tok = 0;
                 if (sum <= 0.0 || !std::isfinite(sum)) {
-                    res_tok = sample_sparse_categorical_by_id(tl_target_cands);
+                    res_tok = sample_sparse_categorical_by_id(tl_target_cands, /*already_sorted=*/true);
                 } else {
                     const double u = uni(rng) * sum;
                     double cumsum = 0.0;
@@ -1012,13 +1045,10 @@ public:
                     }
                     if (!picked) res_tok = last_positive;
                 }
-                for (const auto& c : tl_draft_cands) {
-                    tl_draft_dense[static_cast<size_t>(c.id)] = 0.0f;
-                }
                 result.tokens.push_back(res_tok);
                 result.all_accepted = false;
                 result.rejected_index = static_cast<int>(i);
-                return result;
+                return;
             }
         }
 
@@ -1026,6 +1056,18 @@ public:
         result.tokens.push_back(sample_sparse_categorical_by_id(tl_target_cands));
         result.all_accepted = true;
         result.rejected_index = -1;
+    }
+
+    template <typename Rng>
+    static SpeculativeResult speculative_verify_logits(
+        const std::vector<int32_t>& draft_tokens,
+        const std::vector<std::vector<float>>& draft_logits,
+        const std::vector<std::vector<float>>& target_logits,
+        const std::vector<int32_t>& base_history,
+        const SamplerConfig& config,
+        Rng& rng) {
+        SpeculativeResult result;
+        speculative_verify_logits_into(draft_tokens, draft_logits, target_logits, base_history, config, rng, result);
         return result;
     }
 };

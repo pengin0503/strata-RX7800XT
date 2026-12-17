@@ -8,6 +8,7 @@
 
 #include <cassert>
 #include <cstring>
+#include <limits>
 
 #include "strata/quant/dequant.hpp"
 
@@ -18,8 +19,21 @@ using DequantFn = void (*)(const void*, float*, int64_t);
 
 template <typename BlockT, void (*Fn)(const BlockT* STRATA_RESTRICT, float* STRATA_RESTRICT, int64_t)>
 void dequant_adapt(const void* src, float* dst, int64_t n) {
+    if (src == nullptr || dst == nullptr || n <= 0) [[unlikely]] return;
     Fn(static_cast<const BlockT*>(src), dst, n);
 }
+
+inline void prefetch_dequant(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 3);
+#else
+    (void) p;
+#endif
+}
+
+#define STRATA_DEQUANT_GUARD(QK)                                                       \
+    if (x == nullptr || y == nullptr || k <= 0 || (k % (QK)) != 0) [[unlikely]] return; \
+    const int64_t nb = k / (QK)
 
 inline void get_scale_min_k4(int j, const uint8_t* STRATA_RESTRICT q, uint8_t* STRATA_RESTRICT d, uint8_t* STRATA_RESTRICT m) {
     if (j < 4) {
@@ -58,8 +72,7 @@ inline void decode_iq4nl_32(float dl, const uint8_t* STRATA_RESTRICT qs, float* 
 
 void dequant_q2_0(const block_q2_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     static constexpr int qk = QK2_0;
-    assert(k % qk == 0);
-    const int64_t nb = k / qk;
+    STRATA_DEQUANT_GUARD(qk);
 
     for (int64_t i = 0; i < nb; ++i) {
         const float d = fp16_to_fp32(x[i].d);
@@ -78,10 +91,11 @@ void dequant_q2_0(const block_q2_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 
 void dequant_q4_0(const block_q4_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     static constexpr int qk = QK4_0;
-    assert(k % qk == 0);
-    const int64_t nb = k / qk;
+    STRATA_DEQUANT_GUARD(qk);
 
+    const int64_t pf_end = nb - 2;
     for (int64_t i = 0; i < nb; ++i) {
+        if (i < pf_end) prefetch_dequant(&x[i + 2]);
         const float d = fp16_to_fp32(x[i].d);
         const uint8_t* STRATA_RESTRICT qs = x[i].qs;
         float* STRATA_RESTRICT yb = y + i * qk;
@@ -97,8 +111,7 @@ void dequant_q4_0(const block_q4_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 
 void dequant_q4_1(const block_q4_1* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     static constexpr int qk = QK4_1;
-    assert(k % qk == 0);
-    const int64_t nb = k / qk;
+    STRATA_DEQUANT_GUARD(qk);
 
     for (int64_t i = 0; i < nb; ++i) {
         const float d = fp16_to_fp32(x[i].d);
@@ -117,8 +130,7 @@ void dequant_q4_1(const block_q4_1* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 
 void dequant_q5_0(const block_q5_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     static constexpr int qk = QK5_0;
-    assert(k % qk == 0);
-    const int64_t nb = k / qk;
+    STRATA_DEQUANT_GUARD(qk);
 
     for (int64_t i = 0; i < nb; ++i) {
         const float d = fp16_to_fp32(x[i].d);
@@ -141,8 +153,7 @@ void dequant_q5_0(const block_q5_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 
 void dequant_q5_1(const block_q5_1* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     static constexpr int qk = QK5_1;
-    assert(k % qk == 0);
-    const int64_t nb = k / qk;
+    STRATA_DEQUANT_GUARD(qk);
 
     for (int64_t i = 0; i < nb; ++i) {
         const float d = fp16_to_fp32(x[i].d);
@@ -166,10 +177,11 @@ void dequant_q5_1(const block_q5_1* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 
 void dequant_q8_0(const block_q8_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     static constexpr int qk = QK8_0;
-    assert(k % qk == 0);
-    const int64_t nb = k / qk;
+    STRATA_DEQUANT_GUARD(qk);
 
+    const int64_t pf_end = nb - 2;
     for (int64_t i = 0; i < nb; ++i) {
+        if (i < pf_end) prefetch_dequant(&x[i + 2]);
         const float d = fp16_to_fp32(x[i].d);
         const int8_t* STRATA_RESTRICT qs = x[i].qs;
         float* STRATA_RESTRICT yb = y + i * qk;
@@ -181,10 +193,11 @@ void dequant_q8_0(const block_q8_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 
 void dequant_mxfp4(const block_mxfp4* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     static constexpr int qk = QK_MXFP4;
-    assert(k % qk == 0);
-    const int64_t nb = k / qk;
+    STRATA_DEQUANT_GUARD(qk);
 
+    const int64_t pf_end = nb - 2;
     for (int64_t i = 0; i < nb; ++i) {
+        if (i < pf_end) prefetch_dequant(&x[i + 2]);
         const float d = e8m0_to_fp32_half(x[i].e);
         const uint8_t* STRATA_RESTRICT qs = x[i].qs;
         float* STRATA_RESTRICT yb = y + i * qk;
@@ -200,10 +213,11 @@ void dequant_nvfp4(const block_nvfp4* STRATA_RESTRICT x, float* STRATA_RESTRICT 
     static constexpr int qk = QK_NVFP4;
     static constexpr int qk_sub = QK_NVFP4_SUB;
     static constexpr int n_sub = QK_NVFP4 / QK_NVFP4_SUB;
-    assert(k % qk == 0);
-    const int64_t nb = k / qk;
+    STRATA_DEQUANT_GUARD(qk);
 
+    const int64_t pf_end = nb - 2;
     for (int64_t i = 0; i < nb; ++i) {
+        if (i < pf_end) prefetch_dequant(&x[i + 2]);
         for (int s = 0; s < n_sub; ++s) {
             const float d = ue4m3_to_fp32(x[i].d[s]);
             const uint8_t* STRATA_RESTRICT qs = x[i].qs + s * (qk_sub / 2);
@@ -218,10 +232,11 @@ void dequant_nvfp4(const block_nvfp4* STRATA_RESTRICT x, float* STRATA_RESTRICT 
 }
 
 void dequant_q2_K(const block_q2_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
+    const int64_t pf_end = nb - 2;
     for (int64_t i = 0; i < nb; ++i) {
+        if (i < pf_end) prefetch_dequant(&x[i + 2]);
         const float d = fp16_to_fp32(x[i].d);
         const float min = fp16_to_fp32(x[i].dmin);
         const uint8_t* q = x[i].qs;
@@ -248,8 +263,7 @@ void dequant_q2_K(const block_q2_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 }
 
 void dequant_q3_K(const block_q3_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
     constexpr uint32_t kmask1 = 0x03030303u;
     constexpr uint32_t kmask2 = 0x0f0f0f0fu;
@@ -257,7 +271,9 @@ void dequant_q3_K(const block_q3_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
     uint32_t aux[4];
     const uint8_t* scales = reinterpret_cast<const uint8_t*>(aux);
 
+    const int64_t pf_end = nb - 2;
     for (int64_t i = 0; i < nb; ++i) {
+        if (i < pf_end) prefetch_dequant(&x[i + 2]);
         const float d_all = fp16_to_fp32(x[i].d);
         const uint8_t* STRATA_RESTRICT q = x[i].qs;
         const uint8_t* STRATA_RESTRICT hm = x[i].hmask;
@@ -293,10 +309,11 @@ void dequant_q3_K(const block_q3_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 }
 
 void dequant_q4_K(const block_q4_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
+    const int64_t pf_end = nb - 2;
     for (int64_t i = 0; i < nb; ++i) {
+        if (i < pf_end) prefetch_dequant(&x[i + 2]);
         const uint8_t* q = x[i].qs;
         const float d   = fp16_to_fp32(x[i].d);
         const float min = fp16_to_fp32(x[i].dmin);
@@ -319,10 +336,11 @@ void dequant_q4_K(const block_q4_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 }
 
 void dequant_q5_K(const block_q5_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
+    const int64_t pf_end = nb - 2;
     for (int64_t i = 0; i < nb; ++i) {
+        if (i < pf_end) prefetch_dequant(&x[i + 2]);
         const uint8_t* ql = x[i].qs;
         const uint8_t* qh = x[i].qh;
         const float d = fp16_to_fp32(x[i].d);
@@ -349,26 +367,33 @@ void dequant_q5_K(const block_q5_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 }
 
 void dequant_q6_K(const block_q6_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
+    const int64_t pf_end = nb - 2;
     for (int64_t i = 0; i < nb; ++i) {
+        if (i < pf_end) prefetch_dequant(&x[i + 2]);
         const float d = fp16_to_fp32(x[i].d);
         const uint8_t* STRATA_RESTRICT ql = x[i].ql;
         const uint8_t* STRATA_RESTRICT qh = x[i].qh;
         const int8_t*  STRATA_RESTRICT sc = x[i].scales;
 
         for (int n = 0; n < QK_K; n += 128) {
-            for (int l = 0; l < 32; ++l) {
-                const int is = l / 16;
-                const int8_t q1 = static_cast<int8_t>((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
-                const int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
-                const int8_t q3 = static_cast<int8_t>((ql[l +  0]  >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-                const int8_t q4 = static_cast<int8_t>((ql[l + 32]  >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-                y[l +  0] = d * sc[is + 0] * q1;
-                y[l + 32] = d * sc[is + 2] * q2;
-                y[l + 64] = d * sc[is + 4] * q3;
-                y[l + 96] = d * sc[is + 6] * q4;
+            for (int is = 0; is < 2; ++is) {
+                const float ds0 = d * sc[is + 0];
+                const float ds2 = d * sc[is + 2];
+                const float ds4 = d * sc[is + 4];
+                const float ds6 = d * sc[is + 6];
+                const int l_base = is * 16;
+                for (int l = l_base; l < l_base + 16; ++l) {
+                    const int8_t q1 = static_cast<int8_t>((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                    const int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                    const int8_t q3 = static_cast<int8_t>((ql[l +  0]  >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                    const int8_t q4 = static_cast<int8_t>((ql[l + 32]  >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                    y[l +  0] = ds0 * q1;
+                    y[l + 32] = ds2 * q2;
+                    y[l + 64] = ds4 * q3;
+                    y[l + 96] = ds6 * q4;
+                }
             }
             y  += 128;
             ql += 64;
@@ -379,8 +404,7 @@ void dequant_q6_K(const block_q6_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 }
 
 void dequant_iq2_xxs(const block_iq2_xxs* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
     uint32_t aux32[2];
     const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(aux32);
@@ -401,8 +425,7 @@ void dequant_iq2_xxs(const block_iq2_xxs* STRATA_RESTRICT x, float* STRATA_RESTR
 }
 
 void dequant_iq2_xs(const block_iq2_xs* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
     float db[2];
     for (int64_t i = 0; i < nb; ++i) {
@@ -421,8 +444,7 @@ void dequant_iq2_xs(const block_iq2_xs* STRATA_RESTRICT x, float* STRATA_RESTRIC
 }
 
 void dequant_iq2_s(const block_iq2_s* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
     float db[2];
     for (int64_t i = 0; i < nb; ++i) {
@@ -446,11 +468,12 @@ void dequant_iq2_s(const block_iq2_s* STRATA_RESTRICT x, float* STRATA_RESTRICT 
 }
 
 void dequant_iq3_xxs(const block_iq3_xxs* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
     uint32_t aux32 = 0;
+    const int64_t pf_end = nb - 2;
     for (int64_t i = 0; i < nb; ++i) {
+        if (i < pf_end) prefetch_dequant(&x[i + 2]);
         const float d = fp16_to_fp32(x[i].d);
         const uint8_t* qs = x[i].qs;
         const uint8_t* scales_and_signs = qs + QK_K / 4;
@@ -481,10 +504,11 @@ inline void decode_iq3_s_sub32(float db, uint8_t qh_byte, const uint8_t* STRATA_
 }
 
 void dequant_iq3_s(const block_iq3_s* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
+    const int64_t pf_end = nb - 2;
     for (int64_t i = 0; i < nb; ++i) {
+        if (i < pf_end) prefetch_dequant(&x[i + 2]);
         const float d = fp16_to_fp32(x[i].d);
         const uint8_t* qs = x[i].qs;
         const uint8_t* qh = x[i].qh;
@@ -507,8 +531,7 @@ void dequant_iq3_s(const block_iq3_s* STRATA_RESTRICT x, float* STRATA_RESTRICT 
 }
 
 void dequant_iq1_s(const block_iq1_s* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
     for (int64_t i = 0; i < nb; ++i) {
         const float d = fp16_to_fp32(x[i].d);
@@ -531,8 +554,7 @@ void dequant_iq1_s(const block_iq1_s* STRATA_RESTRICT x, float* STRATA_RESTRICT 
 }
 
 void dequant_iq1_m(const block_iq1_m* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
     float delta[4];
     uint16_t idx[4];
@@ -575,8 +597,7 @@ void dequant_iq1_m(const block_iq1_m* STRATA_RESTRICT x, float* STRATA_RESTRICT 
 }
 
 void dequant_iq4_nl(const block_iq4_nl* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK4_NL == 0);
-    const int64_t nb = k / QK4_NL;
+    STRATA_DEQUANT_GUARD(QK4_NL);
 
     for (int64_t i = 0; i < nb; ++i) {
         decode_iq4nl_32(fp16_to_fp32(x[i].d), x[i].qs, y);
@@ -585,10 +606,11 @@ void dequant_iq4_nl(const block_iq4_nl* STRATA_RESTRICT x, float* STRATA_RESTRIC
 }
 
 void dequant_iq4_xs(const block_iq4_xs* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
-    const int64_t nb = k / QK_K;
+    STRATA_DEQUANT_GUARD(QK_K);
 
+    const int64_t pf_end = nb - 2;
     for (int64_t i = 0; i < nb; ++i) {
+        if (i < pf_end) prefetch_dequant(&x[i + 2]);
         const uint8_t* qs = x[i].qs;
         const float d = fp16_to_fp32(x[i].d);
 
@@ -601,32 +623,46 @@ void dequant_iq4_xs(const block_iq4_xs* STRATA_RESTRICT x, float* STRATA_RESTRIC
     }
 }
 
-DequantFn dequant_fn_for(Type t) noexcept {
-    switch (t) {
-        case Type::Q2_0:    return &dequant_adapt<block_q2_0,    dequant_q2_0>;
-        case Type::Q4_0:    return &dequant_adapt<block_q4_0,    dequant_q4_0>;
-        case Type::Q4_1:    return &dequant_adapt<block_q4_1,    dequant_q4_1>;
-        case Type::Q5_0:    return &dequant_adapt<block_q5_0,    dequant_q5_0>;
-        case Type::Q5_1:    return &dequant_adapt<block_q5_1,    dequant_q5_1>;
-        case Type::Q8_0:    return &dequant_adapt<block_q8_0,    dequant_q8_0>;
-        case Type::MXFP4:   return &dequant_adapt<block_mxfp4,   dequant_mxfp4>;
-        case Type::NVFP4:   return &dequant_adapt<block_nvfp4,   dequant_nvfp4>;
-        case Type::Q2_K:    return &dequant_adapt<block_q2_K,    dequant_q2_K>;
-        case Type::Q3_K:    return &dequant_adapt<block_q3_K,    dequant_q3_K>;
-        case Type::Q4_K:    return &dequant_adapt<block_q4_K,    dequant_q4_K>;
-        case Type::Q5_K:    return &dequant_adapt<block_q5_K,    dequant_q5_K>;
-        case Type::Q6_K:    return &dequant_adapt<block_q6_K,    dequant_q6_K>;
-        case Type::IQ2_XXS: return &dequant_adapt<block_iq2_xxs, dequant_iq2_xxs>;
-        case Type::IQ2_XS:  return &dequant_adapt<block_iq2_xs,  dequant_iq2_xs>;
-        case Type::IQ2_S:   return &dequant_adapt<block_iq2_s,   dequant_iq2_s>;
-        case Type::IQ3_XXS: return &dequant_adapt<block_iq3_xxs, dequant_iq3_xxs>;
-        case Type::IQ3_S:   return &dequant_adapt<block_iq3_s,   dequant_iq3_s>;
-        case Type::IQ1_S:   return &dequant_adapt<block_iq1_s,   dequant_iq1_s>;
-        case Type::IQ1_M:   return &dequant_adapt<block_iq1_m,   dequant_iq1_m>;
-        case Type::IQ4_NL:  return &dequant_adapt<block_iq4_nl,  dequant_iq4_nl>;
-        case Type::IQ4_XS:  return &dequant_adapt<block_iq4_xs,  dequant_iq4_xs>;
-        default:            return nullptr;
+#undef STRATA_DEQUANT_GUARD
+
+constexpr size_t kDequantLutSize = 48;
+
+struct DequantLut {
+    DequantFn fn[kDequantLutSize]{};
+    constexpr DequantLut() noexcept {
+        fn[static_cast<size_t>(Type::Q2_0)]    = &dequant_adapt<block_q2_0,    dequant_q2_0>;
+        fn[static_cast<size_t>(Type::Q4_0)]    = &dequant_adapt<block_q4_0,    dequant_q4_0>;
+        fn[static_cast<size_t>(Type::Q4_1)]    = &dequant_adapt<block_q4_1,    dequant_q4_1>;
+        fn[static_cast<size_t>(Type::Q5_0)]    = &dequant_adapt<block_q5_0,    dequant_q5_0>;
+        fn[static_cast<size_t>(Type::Q5_1)]    = &dequant_adapt<block_q5_1,    dequant_q5_1>;
+        fn[static_cast<size_t>(Type::Q8_0)]    = &dequant_adapt<block_q8_0,    dequant_q8_0>;
+        fn[static_cast<size_t>(Type::MXFP4)]   = &dequant_adapt<block_mxfp4,   dequant_mxfp4>;
+        fn[static_cast<size_t>(Type::NVFP4)]   = &dequant_adapt<block_nvfp4,   dequant_nvfp4>;
+        fn[static_cast<size_t>(Type::Q2_K)]    = &dequant_adapt<block_q2_K,    dequant_q2_K>;
+        fn[static_cast<size_t>(Type::Q3_K)]    = &dequant_adapt<block_q3_K,    dequant_q3_K>;
+        fn[static_cast<size_t>(Type::Q4_K)]    = &dequant_adapt<block_q4_K,    dequant_q4_K>;
+        fn[static_cast<size_t>(Type::Q5_K)]    = &dequant_adapt<block_q5_K,    dequant_q5_K>;
+        fn[static_cast<size_t>(Type::Q6_K)]    = &dequant_adapt<block_q6_K,    dequant_q6_K>;
+        fn[static_cast<size_t>(Type::IQ2_XXS)] = &dequant_adapt<block_iq2_xxs, dequant_iq2_xxs>;
+        fn[static_cast<size_t>(Type::IQ2_XS)]  = &dequant_adapt<block_iq2_xs,  dequant_iq2_xs>;
+        fn[static_cast<size_t>(Type::IQ2_S)]   = &dequant_adapt<block_iq2_s,   dequant_iq2_s>;
+        fn[static_cast<size_t>(Type::IQ3_XXS)] = &dequant_adapt<block_iq3_xxs, dequant_iq3_xxs>;
+        fn[static_cast<size_t>(Type::IQ3_S)]   = &dequant_adapt<block_iq3_s,   dequant_iq3_s>;
+        fn[static_cast<size_t>(Type::IQ1_S)]   = &dequant_adapt<block_iq1_s,   dequant_iq1_s>;
+        fn[static_cast<size_t>(Type::IQ1_M)]   = &dequant_adapt<block_iq1_m,   dequant_iq1_m>;
+        fn[static_cast<size_t>(Type::IQ4_NL)]  = &dequant_adapt<block_iq4_nl,  dequant_iq4_nl>;
+        fn[static_cast<size_t>(Type::IQ4_XS)]  = &dequant_adapt<block_iq4_xs,  dequant_iq4_xs>;
     }
+};
+
+constexpr DequantLut kDequantLut{};
+
+inline DequantFn dequant_fn_for(Type t) noexcept {
+    const unsigned idx = static_cast<unsigned>(static_cast<int32_t>(t));
+    if (idx < kDequantLutSize) [[likely]] {
+        return kDequantLut.fn[idx];
+    }
+    return nullptr;
 }
 
 }  // namespace
@@ -638,10 +674,14 @@ bool can_dequant(Type t) noexcept {
 bool dequant_row(Type t, const void* src, float* dst, int64_t n) {
     const DequantFn fn = dequant_fn_for(t);
     const TypeInfo* ti = type_info(t);
-    if (fn == nullptr || ti == nullptr || ti->blck <= 0) return false;
-    if (n < 0 || (n % ti->blck) != 0) return false;
-    if (n == 0) return true;
-    if (src == nullptr || dst == nullptr) return false;
+    if (fn == nullptr || ti == nullptr || ti->blck <= 0) [[unlikely]] return false;
+    if (n < 0 || (n % ti->blck) != 0) [[unlikely]] return false;
+    if (n == 0) [[unlikely]] return true;
+    if (src == nullptr || dst == nullptr) [[unlikely]] return false;
+    const uint64_t nu = static_cast<uint64_t>(n);
+    const uint64_t nb = nu / static_cast<uint64_t>(ti->blck);
+    if (nu > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return false;
+    if (ti->bytes > 0 && nb > (std::numeric_limits<size_t>::max() / ti->bytes)) [[unlikely]] return false;
     fn(src, dst, n);
     return true;
 }

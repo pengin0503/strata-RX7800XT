@@ -3,9 +3,14 @@ with native DSpark speculative drafting, on-demand in-process Vision, `--gpus 2`
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import math
 import os
+import secrets
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -21,6 +26,12 @@ REFUSED = {
     "logprobs": "logprobs: not supported by the Inkling-2-Mini engine",
     "logit_bias": "logit_bias: not supported by the Inkling-2-Mini engine",
 }
+_DRAFT_OFF_VALUES = frozenset({"off", "none", "false", "0"})
+_MODEL_FLAGS = frozenset({"--native", "--model"})
+_DRAFTER_NAMES = frozenset({"dspark", "dflash2"})
+_DRAFTER_ASKED = frozenset({"dspark", "dflash2", "on"})
+_NON_CUDA_BACKENDS = frozenset({"hip", "sycl", "metal", "cpu"})
+_READER_MODES = frozenset({"gpu", "cpu"})
 
 
 def _base(exe) -> str:
@@ -67,13 +78,20 @@ def wants_drafter(cfg: dict) -> bool:
         # measured at the first start of this placement (strata_control/inkling_probe.py); no valid probe yet = off, and needs_drafting_probe() says so
         from strata_control import inkling_probe
         return inkling_probe.decision_of(cfg) == "on"
-    return choice not in ("off", "none", "false", "0")
+    return choice not in _DRAFT_OFF_VALUES
 
 
 def model_of(cfg_or_args) -> str | None:
     """The `--native` model path of a run config (or of an args list)."""
-    args = [str(a) for a in ((cfg_or_args.get("args") if isinstance(cfg_or_args, dict) else cfg_or_args) or ())]
-    return next((args[i + 1] for i, a in enumerate(args) if a in ("--native", "--model") and i + 1 < len(args)), None)
+    raw = cfg_or_args.get("args") if isinstance(cfg_or_args, dict) else cfg_or_args
+    if not raw:
+        return None
+    it = iter(raw)
+    for a in it:
+        if str(a) in _MODEL_FLAGS:
+            nxt = next(it, None)
+            return str(nxt) if nxt is not None else None
+    return None
 
 
 def needs_drafting_probe(cfg: dict) -> bool:
@@ -98,12 +116,17 @@ def parse_info(text: str) -> dict:
 
 
 def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float = 30.0) -> dict | None:
-    import subprocess
     model = model_of(args)
     if not exe or not model or not Path(str(exe)).is_file():
         return None
-    vision = next((args[i + 1] for i, a in enumerate(args) if a == "--vision" and i + 1 < len(args)), None)
-    dspark = next((args[i + 1] for i, a in enumerate(args) if a == "--dspark" and i + 1 < len(args)), None)
+    vision = dspark = None
+    n_args = len(args)
+    for i, a in enumerate(args):
+        if i + 1 < n_args:
+            if a == "--vision" and vision is None:
+                vision = args[i + 1]
+            elif a == "--dspark" and dspark is None:
+                dspark = args[i + 1]
     try:
         st = Path(str(exe)).stat()
         key = (str(exe), st.st_mtime_ns, st.st_size, str(model), str(vision or ""), str(dspark or ""))
@@ -158,12 +181,14 @@ def drafter_args(cfg: dict, info: dict | None = None) -> list[str]:
 def veto_line(log_text: str | None) -> str:
     """The engine's own line when it leaves DFlash 2 out to keep the model on the card ("[ink-hip] DFlash 2 not loaded: it would move part of the model off the card (...):
     decode and prompt reading get slower than the drafter's gain. `--draft on` loads it anyway."), without its bracketed prefix; "" when the start log has none.  The last one wins."""
-    found = ""
-    for line in str(log_text or "").splitlines():
-        at = line.find("DFlash 2 not loaded")
-        if at >= 0:
-            found = line[at:].strip()
-    return found
+    text = str(log_text or "")
+    last = text.rfind("DFlash 2 not loaded")
+    if last < 0:
+        return ""
+    line_start = text.rfind("\n", 0, last) + 1
+    line_end = text.find("\n", last)
+    line = text[line_start:] if line_end < 0 else text[line_start:line_end]
+    return line[line.find("DFlash 2 not loaded"):].strip()
 
 
 def drafting_info(args: list, info: dict | None = None, log_text: str | None = None) -> dict[str, str]:
@@ -182,14 +207,14 @@ def drafting_info(args: list, info: dict | None = None, log_text: str | None = N
     # cards (and when it has no drafter or no room for it); the status used to repeat what was asked for and say "dspark" over an engine
     # that ran without it. An older engine that does not say falls back to the asked mode, as before.
     said = str((info or {}).get("drafting") or "").strip().lower()
-    if said in ("dspark", "dflash2"):                                    # the engine says a drafter runs (its INFO line still spells that "dspark")
+    if said in _DRAFTER_NAMES:                                           # the engine says a drafter runs (its INFO line still spells that "dspark")
         return {"drafting": "dflash2", "drafting_note": text}
     if said == "off":
-        asked = mode in ("dspark", "dflash2", "on") or (info or {}).get("drafter") == "dspark"
+        asked = mode in _DRAFTER_ASKED or (info or {}).get("drafter") == "dspark"
         if left_out:                                                     # the engine said why itself (and how to force it): that sentence, as it wrote it
             return {"drafting": "off", "drafting_note": left_out}
         return {"drafting": "off", "drafting_note": _drafting_off_note(items, info) if asked else text}
-    if mode in ("dspark", "dflash2", "on") or (info or {}).get("drafter") == "dspark":
+    if mode in _DRAFTER_ASKED or (info or {}).get("drafter") == "dspark":
         return {"drafting": "dflash2", "drafting_note": text}
     return {"drafting": "off", "drafting_note": left_out or text}
 
@@ -219,6 +244,8 @@ def _local_gpu_ordinals(n_gpus: int, max_g: int) -> str:
 
 
 def _pop_flag(args: list[str], flag: str) -> tuple[list[str], str | None]:
+    if flag not in args:
+        return args, None
     out: list[str] = []
     val: str | None = None
     i = 0
@@ -288,7 +315,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # strata-inkling puts gpu_ids[0] as primary GPU, so pass Main first (`1,0`, `2,0,1`, `3,0,1,2`).
     from serve.server_parts.engines import gpu_list
     n_gpus = len(gpu_list(cfg))
-    is_cuda = cfg.get("backend") not in ("hip", "sycl", "metal", "cpu")
+    is_cuda = cfg.get("backend") not in _NON_CUDA_BACKENDS
     mine_flags = {str(a) for a in (mine or ()) if str(a).startswith("--")}
     if n_gpus >= 2:
         max_g = 4 if is_cuda else 2
@@ -420,11 +447,11 @@ def picture_reader(cfg: dict | None, info: dict | None = None) -> str | None:
     Since the Qwen rule covers Inkling (owner 2026-11-26) the reader is no longer a fact of the backend: the engine's own INFO line says what it chose
     (`vision_reader=gpu|cpu|off`, the engine that started), else the run config's `--vision-reader gpu|cpu` (Control wrote it for the card; "auto" says nothing)."""
     said = str((info or {}).get("vision_reader") or "").strip().lower()
-    if said in ("gpu", "cpu"):
+    if said in _READER_MODES:
         return said
     from strata_control import vision_reader as VR
     asked = VR.reader_arg((cfg or {}).get("args"))
-    return asked if asked in ("gpu", "cpu") else None
+    return asked if asked in _READER_MODES else None
 
 
 def cpu_picture_reader(cfg: dict | None, info: dict | None = None) -> bool:
@@ -461,7 +488,6 @@ def cap_picture(data: bytes, max_pixels: int):
         return data, None
     max_pixels = int(max_pixels)
     try:
-        import io
         from PIL import Image, ImageOps
     except ImportError:
         return data, None
@@ -499,6 +525,10 @@ def cap_picture(data: bytes, max_pixels: int):
 # ALLOW_BASE_S, at least the server's own engine_silence_s (the person's value stays when it is larger) and at most ALLOW_MAX_S, so a big picture is slow and answered,
 # never ended by the silence watchdog.  DEFAULT_MAX_PIXELS (0.8 MP) is where the table says about a minute.
 READ_CURVE = ((0.04, 3.1), (0.25, 14.9), (0.499, 32.0), (0.749, 55.0), (0.999, 74.0), (1.499, 159.8), (2.066, 333.9), (2.996, 743.2))
+_READ_SEGMENTS = tuple(
+    (x0, t0, x1, math.log(t1 / t0) / math.log(x1 / x0))
+    for (x0, t0), (x1, t1) in zip(READ_CURVE, READ_CURVE[1:])
+)
 ALLOW_MARGIN = 3.0
 ALLOW_BASE_S = 60.0
 ALLOW_MAX_S = 3 * 3600.0
@@ -507,7 +537,6 @@ ALLOW_MAX_S = 3 * 3600.0
 def picture_pixels(data: bytes) -> int:
     """The pixels of a picture (0 when Pillow cannot say)."""
     try:
-        import io
         from PIL import Image
         with Image.open(io.BytesIO(data)) as im:
             return int(im.size[0]) * int(im.size[1])
@@ -520,14 +549,13 @@ def picture_read_seconds(pixels: int) -> float:
     if not _pos_finite(pixels):
         return 0.0
     mp = pixels / 1e6
-    pts = READ_CURVE
-    if mp <= pts[0][0]:
-        return pts[0][1] * mp / pts[0][0]
-    for (x0, t0), (x1, t1) in zip(pts, pts[1:]):
+    x_first, t_first = READ_CURVE[0]
+    if mp <= x_first:
+        return t_first * mp / x_first
+    for x0, t0, x1, k in _READ_SEGMENTS:
         if mp <= x1:
-            k = math.log(t1 / t0) / math.log(x1 / x0)
             return t0 * (mp / x0) ** k
-    x, t = pts[-1]
+    x, t = READ_CURVE[-1]
     return t * (mp / x) ** 2.1
 
 
@@ -543,9 +571,6 @@ def picture_allowance_s(pixel_counts, cap: int = 0) -> float:
 
 def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str]:
     """Write normalized request images under unique per-request names (`strata-inkling-images`)."""
-    import hashlib
-    import secrets
-    import tempfile
     base = Path(folder) if folder else Path(tempfile.gettempdir()) / "strata-inkling-images"
     base.mkdir(parents=True, exist_ok=True)
     nonce = secrets.token_hex(6)

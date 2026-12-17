@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 
 namespace strata::kernels::cpu {
@@ -253,9 +254,9 @@ inline void q6k_expand(const block_q6_K* x, int nb, Q6KExp* e, int pf_mode) {
     const __m512i sp1 = _mm512_load_si512((const void*) kQ6kScalePermW[1]);
     const __m512i sp2 = _mm512_load_si512((const void*) kQ6kScalePermW[2]);
     const __m512i sp3 = _mm512_load_si512((const void*) kQ6kScalePermW[3]);
+    const int m = pf_mode != 0 ? pf_mode : 2;
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            const int m = pf_mode != 0 ? pf_mode : 2;
             const uint8_t* px = reinterpret_cast<const uint8_t*>(&x[i + 2]);
             kq_prefetch_opt(px, m);
             kq_prefetch_opt(px + 64, m);
@@ -535,29 +536,43 @@ inline void q80_tile_2row_n(int k, const Q80Exp* e0, const Q80Exp* e1, int nb, c
 
 // The part of a Q4_K token's mins term that does not depend on the row: ggml's hadd of a block's 16 bsums (eight 32-value sums), once a call for every token and block (q8s[t * nb + i]),
 // not once a row.  A call of up to 8 tokens and 32 blocks keeps them on the stack.
+inline bool mul_overflow_size(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0 && b > (std::numeric_limits<size_t>::max)() / a) return true;
+    out = a * b;
+    return false;
+}
+
 struct AlignedScratch {
     void* data = nullptr;
     size_t cap_bytes = 0;
     AlignedScratch() = default;
     AlignedScratch(const AlignedScratch&) = delete;
     AlignedScratch& operator=(const AlignedScratch&) = delete;
+    AlignedScratch(AlignedScratch&&) = delete;
+    AlignedScratch& operator=(AlignedScratch&&) = delete;
     ~AlignedScratch() {
         if (data) ::operator delete(data, std::align_val_t{64});
     }
     void* get_bytes(size_t need_bytes) {
         if (need_bytes == 0) return data;
         if (need_bytes > cap_bytes) {
-            if (data) {
-                ::operator delete(data, std::align_val_t{64});
-                data = nullptr;
-                cap_bytes = 0;
-            }
-            data = ::operator new(need_bytes, std::align_val_t{64});
-            cap_bytes = need_bytes;
+            constexpr size_t kMaxSize = (std::numeric_limits<size_t>::max)();
+            if (need_bytes > kMaxSize - 63u) return nullptr;
+            size_t alloc_bytes = (need_bytes + 63u) & ~size_t(63u);
+            if (cap_bytes <= kMaxSize / 2u && cap_bytes * 2u > alloc_bytes) alloc_bytes = cap_bytes * 2u;
+            void* next = ::operator new(alloc_bytes, std::align_val_t{64});
+            if (data) ::operator delete(data, std::align_val_t{64});
+            data = next;
+            cap_bytes = alloc_bytes;
         }
         return data;
     }
 };
+
+inline AlignedScratch& kq_tls_scratch() noexcept {
+    static thread_local AlignedScratch scratch;
+    return scratch;
+}
 
 constexpr size_t kQ8sStack = 256;
 inline void q8s_prep(const void* const* act, int nt, int nb, __m128i* q8s) {
@@ -590,7 +605,7 @@ inline void q80_prep(const void* const* act, int nt, int nb, float* yd) {
 
 void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
-    if (!blob || !act || !ff || nt <= 0 || n <= 0) return;
+    if (!blob || !act || !ff || nt <= 0 || n <= 0 || gu_row == 0 || !act[0] || !ff[0]) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
     const int nb = n / QK_K;
@@ -599,13 +614,13 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         return;
     }
     const int pf_mode = kq_zen5_prefetch_mode();
+    const int pf_m = pf_mode != 0 ? pf_mode : 2;
     if (type == 14) {
         Q6KExp eg[kMaxNbK], eu[kMaxNbK];
         for (int r = r0; r < r1; ++r) {
-            if (r + 1 < r1) {
-                const int m = pf_mode != 0 ? pf_mode : 2;
-                kq_prefetch_opt(blob + (size_t) (r + 1) * gu_row, m);
-                kq_prefetch_opt(blob + up_off + (size_t) (r + 1) * gu_row, m);
+            if (r1 - r > 1) {
+                kq_prefetch_opt(blob + (size_t) (r + 1) * gu_row, pf_m);
+                kq_prefetch_opt(blob + up_off + (size_t) (r + 1) * gu_row, pf_m);
             }
             q6k_expand((const block_q6_K*) (blob + (size_t) r * gu_row), nb, eg, pf_mode);
             q6k_expand((const block_q6_K*) (blob + up_off + (size_t) r * gu_row), nb, eu, pf_mode);
@@ -620,15 +635,15 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
     }
     Q4KExp eg[kMaxNbK], eu[kMaxNbK];
     alignas(64) __m128i q8s_stack[kQ8sStack];
-    thread_local AlignedScratch q8s_tls;
-    const size_t need = (size_t) nt * (size_t) nb;
-    __m128i* q8s = need <= kQ8sStack ? q8s_stack : static_cast<__m128i*>(q8s_tls.get_bytes(need * sizeof(__m128i)));
+    size_t need = 0, need_bytes = 0;
+    if (mul_overflow_size((size_t) nt, (size_t) nb, need) || mul_overflow_size(need, sizeof(__m128i), need_bytes)) return;
+    __m128i* q8s = need <= kQ8sStack ? q8s_stack : static_cast<__m128i*>(kq_tls_scratch().get_bytes(need_bytes));
+    if (!q8s) return;
     q8s_prep(act, nt, nb, q8s);
     for (int r = r0; r < r1; ++r) {
-        if (r + 1 < r1) {
-            const int m = pf_mode != 0 ? pf_mode : 2;
-            kq_prefetch_opt(blob + (size_t) (r + 1) * gu_row, m);
-            kq_prefetch_opt(blob + up_off + (size_t) (r + 1) * gu_row, m);
+        if (r1 - r > 1) {
+            kq_prefetch_opt(blob + (size_t) (r + 1) * gu_row, pf_m);
+            kq_prefetch_opt(blob + up_off + (size_t) (r + 1) * gu_row, pf_m);
         }
         q4k_expand((const block_q4_K*) (blob + (size_t) r * gu_row), nb, eg, pf_mode);
         q4k_expand((const block_q4_K*) (blob + up_off + (size_t) r * gu_row), nb, eu, pf_mode);
@@ -644,7 +659,7 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
-    if (!w || !act || !out || nt <= 0 || n <= 0) return;
+    if (!w || !act || !out || nt <= 0 || n <= 0 || row_bytes == 0 || !act[0] || !out[0]) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
     if (type == 14) {
@@ -652,12 +667,12 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         if (nb <= 0 || nb > kMaxNbK) { kq256_rows(type, w, row_bytes, n, act, nt, out, r0, r1); return; }
         Q6KExp e0[kMaxNbK], e1[kMaxNbK];
         const int pf_mode = kq_zen5_prefetch_mode();
+        const int pf_m = pf_mode != 0 ? pf_mode : 2;
         int r = r0;
-        for (; r + 1 < r1; r += 2) {
-            if (r + 2 < r1) {
-                const int m = pf_mode != 0 ? pf_mode : 2;
-                kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, m);
-                if (r + 3 < r1) kq_prefetch_opt(w + (size_t) (r + 3) * row_bytes, m);
+        for (; r1 - r >= 2; r += 2) {
+            if (r1 - r > 2) {
+                kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, pf_m);
+                if (r1 - r > 3) kq_prefetch_opt(w + (size_t) (r + 3) * row_bytes, pf_m);
             }
             q6k_expand((const block_q6_K*) (w + (size_t) r * row_bytes), nb, e0, pf_mode);
             q6k_expand((const block_q6_K*) (w + (size_t) (r + 1) * row_bytes), nb, e1, pf_mode);
@@ -684,17 +699,18 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         if (nb <= 0 || nb > kMaxNbK) { kq256_rows(type, w, row_bytes, n, act, nt, out, r0, r1); return; }
         Q4KExp e0[kMaxNbK], e1[kMaxNbK];
         alignas(64) __m128i q8s_stack[kQ8sStack];
-        thread_local AlignedScratch q8s_tls;
-        const size_t need = (size_t) nt * (size_t) nb;
-        __m128i* q8s = need <= kQ8sStack ? q8s_stack : static_cast<__m128i*>(q8s_tls.get_bytes(need * sizeof(__m128i)));
+        size_t need = 0, need_bytes = 0;
+        if (mul_overflow_size((size_t) nt, (size_t) nb, need) || mul_overflow_size(need, sizeof(__m128i), need_bytes)) return;
+        __m128i* q8s = need <= kQ8sStack ? q8s_stack : static_cast<__m128i*>(kq_tls_scratch().get_bytes(need_bytes));
+        if (!q8s) return;
         q8s_prep(act, nt, nb, q8s);
         const int pf_mode = kq_zen5_prefetch_mode();
+        const int pf_m = pf_mode != 0 ? pf_mode : 2;
         int r = r0;
-        for (; r + 1 < r1; r += 2) {
-            if (r + 2 < r1) {
-                const int m = pf_mode != 0 ? pf_mode : 2;
-                kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, m);
-                if (r + 3 < r1) kq_prefetch_opt(w + (size_t) (r + 3) * row_bytes, m);
+        for (; r1 - r >= 2; r += 2) {
+            if (r1 - r > 2) {
+                kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, pf_m);
+                if (r1 - r > 3) kq_prefetch_opt(w + (size_t) (r + 3) * row_bytes, pf_m);
             }
             q4k_expand((const block_q4_K*) (w + (size_t) r * row_bytes), nb, e0, pf_mode);
             q4k_expand((const block_q4_K*) (w + (size_t) (r + 1) * row_bytes), nb, e1, pf_mode);
@@ -722,19 +738,22 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         return;
     }
     const int pf_mode = kq_zen5_prefetch_mode();
+    const int pf_m = pf_mode != 0 ? pf_mode : 2;
     if (type == 7) {
         Q51Exp e0[kMaxNb32], e1[kMaxNb32];
         alignas(64) float yt_stack[kYStack];
-        thread_local AlignedScratch yt_tls;
-        const size_t need = 2 * (size_t) nt * (size_t) nb;
-        float* yt = need <= kYStack ? yt_stack : static_cast<float*>(yt_tls.get_bytes(need * sizeof(float)));
+        size_t nt_nb = 0, need = 0, need_bytes = 0;
+        if (mul_overflow_size((size_t) nt, (size_t) nb, nt_nb) ||
+            mul_overflow_size(2u, nt_nb, need) ||
+            mul_overflow_size(need, sizeof(float), need_bytes)) return;
+        float* yt = need <= kYStack ? yt_stack : static_cast<float*>(kq_tls_scratch().get_bytes(need_bytes));
+        if (!yt) return;
         q51_prep(act, nt, nb, yt);
         int r = r0;
-        for (; r + 1 < r1; r += 2) {
-            if (r + 2 < r1) {
-                const int m = pf_mode != 0 ? pf_mode : 2;
-                kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, m);
-                if (r + 3 < r1) kq_prefetch_opt(w + (size_t) (r + 3) * row_bytes, m);
+        for (; r1 - r >= 2; r += 2) {
+            if (r1 - r > 2) {
+                kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, pf_m);
+                if (r1 - r > 3) kq_prefetch_opt(w + (size_t) (r + 3) * row_bytes, pf_m);
             }
             q51_expand((const block_q5_1*) (w + (size_t) r * row_bytes), nb, e0, pf_mode);
             q51_expand((const block_q5_1*) (w + (size_t) (r + 1) * row_bytes), nb, e1, pf_mode);
@@ -757,16 +776,16 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     } else {
         Q80Exp e0[kMaxNb32], e1[kMaxNb32];
         alignas(64) float yd_stack[kYStack];
-        thread_local AlignedScratch yd_tls;
-        const size_t need = (size_t) nt * (size_t) nb;
-        float* yd = need <= kYStack ? yd_stack : static_cast<float*>(yd_tls.get_bytes(need * sizeof(float)));
+        size_t need = 0, need_bytes = 0;
+        if (mul_overflow_size((size_t) nt, (size_t) nb, need) || mul_overflow_size(need, sizeof(float), need_bytes)) return;
+        float* yd = need <= kYStack ? yd_stack : static_cast<float*>(kq_tls_scratch().get_bytes(need_bytes));
+        if (!yd) return;
         q80_prep(act, nt, nb, yd);
         int r = r0;
-        for (; r + 1 < r1; r += 2) {
-            if (r + 2 < r1) {
-                const int m = pf_mode != 0 ? pf_mode : 2;
-                kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, m);
-                if (r + 3 < r1) kq_prefetch_opt(w + (size_t) (r + 3) * row_bytes, m);
+        for (; r1 - r >= 2; r += 2) {
+            if (r1 - r > 2) {
+                kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, pf_m);
+                if (r1 - r > 3) kq_prefetch_opt(w + (size_t) (r + 3) * row_bytes, pf_m);
             }
             q80_expand((const block_q8_0*) (w + (size_t) r * row_bytes), nb, e0, pf_mode);
             q80_expand((const block_q8_0*) (w + (size_t) (r + 1) * row_bytes), nb, e1, pf_mode);

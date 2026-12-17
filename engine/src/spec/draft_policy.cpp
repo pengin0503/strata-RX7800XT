@@ -4,7 +4,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
+#include <cerrno>
 #include <charconv>
+#include <limits>
 #include <iomanip>
 #include <locale>
 #include <string_view>
@@ -50,12 +53,20 @@ struct FixedEnv {
 FixedEnv fixed_env() {
     FixedEnv c;
     const char* e = std::getenv("STRATA_SPEC_FIXED");
-    c.on = e != nullptr && e[0] == '1';
+    c.on = e != nullptr && e[0] == '1' && e[1] == '\0';
     if (const char* tab = std::getenv("STRATA_SPEC_FIXED_TABLE"); c.on && tab != nullptr && tab[0] != '\0') {
         for (const char* q = tab; *q != '\0' && c.n < DraftPolicy::kMaxT;) {
+            errno = 0;
             char* end = nullptr;
             const double v = std::strtod(q, &end);
-            c.ms[c.n++] = (end != q && std::isfinite(v) && v > 0.0) ? v : 0.0;
+            const char* tail = end;
+            while (tail != nullptr && *tail != '\0' && *tail != ',' &&
+                   std::isspace(static_cast<unsigned char>(*tail))) {
+                ++tail;
+            }
+            const bool clean_sep = (tail != nullptr && (*tail == '\0' || *tail == ','));
+            const bool ok = (end != q && errno != ERANGE && clean_sep && std::isfinite(v) && v > 0.0);
+            c.ms[c.n++] = ok ? v : 0.0;
             while (*q != '\0' && *q != ',') ++q;
             if (*q == ',') ++q;
         }
@@ -205,7 +216,10 @@ void CostLearner::add(int bucket, int t, double ms, double busy_age_s) {
     const bool late = std::isfinite(busy_age_s) && busy_age_s > kFreshS;   // a GPU that has been busy for long can run in another state than a request after a pause finds it
     ++(late ? late_ : rounds_);
     auto& v = (late ? late_s_ : s_)[(size_t) bucket][(size_t) t];
-    if ((int) v.size() < kKeep) v.push_back(fms);
+    if ((int) v.size() < kKeep) {
+        if (v.empty()) v.reserve(64);
+        v.push_back(fms);
+    }
 }
 
 void CostLearner::reset() {
@@ -236,8 +250,12 @@ std::array<std::vector<float>, CostLearner::kMaxT + 1> CostLearner::sets(int buc
     std::array<std::vector<float>, kMaxT + 1> out;
     if (bucket < 0 || bucket >= kCtxBuckets) return out;
     for (int t = 1; t <= kMaxT; ++t) {
-        out[(size_t) t] = s_[(size_t) bucket][(size_t) t];
-        if (pooled) out[(size_t) t].insert(out[(size_t) t].end(), late_s_[(size_t) bucket][(size_t) t].begin(), late_s_[(size_t) bucket][(size_t) t].end());
+        const auto& f = s_[(size_t) bucket][(size_t) t];
+        const auto& l = late_s_[(size_t) bucket][(size_t) t];
+        auto& dst = out[(size_t) t];
+        dst.reserve(f.size() + (pooled ? l.size() : 0));
+        dst.assign(f.begin(), f.end());
+        if (pooled && !l.empty()) dst.insert(dst.end(), l.begin(), l.end());
     }
     return out;
 }
@@ -390,10 +408,14 @@ CostLearner::Verdict CostLearner::check(int64_t min_rounds, int min_n) const {
     }
     // no state effect: every round counts.  With one: the fresh rounds, or, for a stretch that never paused (one long burst keeps only its first kFreshS
     // seconds), kFallbackFactor x the quota in rounds of any age when the fresh ones are at least 1 / kFallbackShare of the quota
-    const bool enough = effect ? (rounds_ >= min_rounds ||
-                                  ((rounds_ + late_) / kFallbackFactor >= min_rounds &&
-                                   rounds_ >= min_rounds / kFallbackShare + (min_rounds % kFallbackShare != 0)))
-                               : rounds_ + late_ >= min_rounds;
+    const int64_t total_rounds = (late_ > std::numeric_limits<int64_t>::max() - rounds_)
+                                     ? std::numeric_limits<int64_t>::max()
+                                     : (rounds_ + late_);
+    const bool enough = (min_rounds <= 0) ||
+                        (effect ? (rounds_ >= min_rounds ||
+                                   (total_rounds / kFallbackFactor >= min_rounds &&
+                                    rounds_ >= min_rounds / kFallbackShare + (min_rounds % kFallbackShare != 0)))
+                                : total_rounds >= min_rounds);
     v.ready = enough && any && every_bucket_ok;
     return v;
 }
@@ -842,17 +864,17 @@ DraftPolicy::Pick DraftPolicy::choose_cached(int t_mtp, int lookup_k, int match,
 DraftPolicy::Pick DraftPolicy::choose_hybrid(int t_mtp, int lookup_k, int match, bool is_sam, int pad_cap) const {
     CostGuess guess;
     Pick p = choose_cached(t_mtp, lookup_k, match, pad_cap, guess);
-    if (p.lookup || !is_sam || lookup_k < 2 || !swift_sam_hybrid_enabled()) return p;
-    const int skip_min = swift_sam_hybrid_skip_min_active(/*is_dflash2=*/false);
-    if (match < skip_min) return p;
-
-    const double q = lookup_rate(match);
-    if (q < 0.85) return p;
-
+    if (p.lookup || !is_sam || lookup_k < 2) return p;
+    // Check cheap local gates before scanning environment variables on every decode step.
     const int limit = std::min(lookup_k, max_t_ - 1);
     if (limit < 2) return p;  // existing hybrid admission, independent of the allowed sizes
     const int max_k = fit(limit + 1) - 1;
     if (max_k <= 0) return p;
+    const double q = lookup_rate(match);
+    if (q < 0.85) return p;
+    if (!swift_sam_hybrid_enabled()) return p;
+    const int skip_min = swift_sam_hybrid_skip_min_active(/*is_dflash2=*/false);
+    if (match < skip_min) return p;
 
     const double c_base = cost_ms_cached(p.t, guess);
     const double base_rate = is_valid_ms(c_base) ? (mtp_tokens(p.t) / c_base) : 0.0;
@@ -1224,7 +1246,10 @@ void DraftPolicy::record_outcome(bool lookup, int t, int accepted, int match, bo
 }
 
 void DraftPolicy::defer_cost(int64_t end, int t, double round_ms) {
-    if (is_valid_ms(round_ms) && (learning_ || calib_on_ || !fixed_)) held_.push_back({end, bk_, std::clamp(t, 1, kMaxT), round_ms, busy_age_});
+    if (is_valid_ms(round_ms) && (learning_ || calib_on_ || !fixed_)) {
+        if (held_.capacity() == 0) held_.reserve(16);
+        held_.push_back({end, bk_, std::clamp(t, 1, kMaxT), round_ms, busy_age_});
+    }
 }
 
 void DraftPolicy::apply_costs(int64_t committed) {
@@ -1290,11 +1315,12 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
     const double a = draft_rate(p);
     st.q *= a;
     st.e += st.q;
+    const double gain_mult = 1.0 + margin_ / 3.0;
     const int rows = idx + 2;
     if (rows <= cap) {
         const double cr = cost_ms_cached(rows, guess);
         const double v = is_valid_ms(cr) ? st.e / cr : 0.0;
-        if (std::isfinite(v) && v > st.best_v * (1.0 + margin_ / 3.0)) {
+        if (std::isfinite(v) && v > st.best_v * gain_mult) {
             st.best_v = v;
             st.best_rows = rows;
         }
@@ -1304,12 +1330,14 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
     st.kept = st.best_rows - 1;
     if (rows + 1 > cap) return false;                       // no row left for another draft
     // one or two more drafts, each as likely to hold as this one did, could they beat the best width so far?
+    const double qa = st.q * a;
+    const double e1 = st.e + qa;
     const double c1 = cost_ms_cached(rows + 1, guess);
-    const double v1 = is_valid_ms(c1) ? (st.e + st.q * a) / c1 : 0.0;
+    const double v1 = is_valid_ms(c1) ? e1 / c1 : 0.0;
     const double c2 = rows + 2 <= cap ? cost_ms_cached(rows + 2, guess) : 0.0;
-    const double v2 = (rows + 2 <= cap && is_valid_ms(c2)) ? (st.e + st.q * a + st.q * a * a) / c2 : 0.0;
+    const double v2 = (rows + 2 <= cap && is_valid_ms(c2)) ? (e1 + qa * a) / c2 : 0.0;
     const double vmax = std::max(v1, v2);
-    return (std::isfinite(vmax) && vmax > st.best_v * (1.0 + margin_ / 3.0)) || (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a >= 0.15);
+    return (std::isfinite(vmax) && vmax > st.best_v * gain_mult) || (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && qa >= 0.15);
 }
 
 double DraftPolicy::chain_rate(int match) const {

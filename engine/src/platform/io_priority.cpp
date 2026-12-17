@@ -1,6 +1,7 @@
 // #4733: see include/strata/platform/io_priority.hpp
 #include "strata/platform/io_priority.hpp"
 
+#include <cerrno>
 #include <cstdlib>
 
 #if defined(_WIN32)
@@ -18,10 +19,23 @@
 
 namespace strata::platform {
 
+namespace {
+
+// Dynamically reads STRATA_KEEP_IO_PRIORITY with ERANGE-safe integer parsing (default OFF).
+bool keep_io_priority_from_env() noexcept {
+    const char* keep = std::getenv("STRATA_KEEP_IO_PRIORITY");
+    if (keep == nullptr || keep[0] == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(keep, &end, 10);
+    return end != keep && *end == '\0' && errno != ERANGE && parsed != 0;
+}
+
+}  // namespace
+
 int restore_normal_io_priority(std::FILE* log) {
 #if defined(_WIN32)
-    const char* keep = std::getenv("STRATA_KEEP_IO_PRIORITY");
-    if (keep != nullptr && keep[0] == '1') return -1;
+    if (keep_io_priority_from_env()) return -1;
     using Query = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
     using Set = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG);
     HMODULE nt = GetModuleHandleW(L"ntdll.dll");
@@ -45,18 +59,22 @@ int restore_normal_io_priority(std::FILE* log) {
                           "which makes model reads several times slower; the engine's disk priority is back to normal (#4733)\n");
     return (int) now;
 #elif defined(__linux__) && defined(SYS_ioprio_get) && defined(SYS_ioprio_set)
-    const char* keep = std::getenv("STRATA_KEEP_IO_PRIORITY");
-    if (keep != nullptr && keep[0] == '1') return -1;
+    if (keep_io_priority_from_env()) return -1;
     constexpr int kIoprioWhoProcess = 1;
     constexpr int kIoprioClassShift = 13;
-    constexpr int kIoprioPrioMask = (1 << kIoprioClassShift) - 1;
+    constexpr unsigned long kIoprioPrioMask = (1UL << kIoprioClassShift) - 1UL;
     constexpr int kIoprioClassBe = 2;
     constexpr int kIoprioClassIdle = 3;
     constexpr int kNormalBeLevel = 4;
-    const long cur = ::syscall(SYS_ioprio_get, kIoprioWhoProcess, 0);
+    long cur = -1;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        cur = ::syscall(SYS_ioprio_get, kIoprioWhoProcess, 0);
+        if (cur >= 0 || errno != EINTR) break;
+    }
     if (cur < 0) return -1;
-    const int cls = static_cast<int>(cur >> kIoprioClassShift);
-    const int prio = static_cast<int>(cur & kIoprioPrioMask);
+    const unsigned long ucur = static_cast<unsigned long>(cur);
+    const int cls = static_cast<int>(ucur >> kIoprioClassShift);
+    const int prio = static_cast<int>(ucur & kIoprioPrioMask);
     int prev = 2;
     if (cls == kIoprioClassIdle) {
         prev = 0;
@@ -66,7 +84,12 @@ int restore_normal_io_priority(std::FILE* log) {
         return 2;
     }
     const int want = (kIoprioClassBe << kIoprioClassShift) | kNormalBeLevel;
-    if (::syscall(SYS_ioprio_set, kIoprioWhoProcess, 0, want) != 0) {
+    long set_rc = -1;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        set_rc = ::syscall(SYS_ioprio_set, kIoprioWhoProcess, 0, want);
+        if (set_rc == 0 || errno != EINTR) break;
+    }
+    if (set_rc != 0) {
         if (log != nullptr)
             std::fprintf(log, "strata: this program runs at a low disk priority (inherited from the program that started it) "
                               "and Linux did not let it go back to normal; reading the model can be several times slower (#4733)\n");

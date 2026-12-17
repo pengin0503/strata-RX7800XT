@@ -177,6 +177,11 @@ bool Verifier::packed_ple_window(int T) const {
 }
 
 bool Verifier::gather_ple_window(const uint32_t* rows, int T, std::string& err) {
+    if (T <= 0) return true;
+    if (rows == nullptr || ss_ == nullptr || ss_->ple.table == nullptr || h_ple_ == nullptr) {
+        err = "verify: null PLE gather state";
+        return false;
+    }
     auto& table = *ss_->ple.table;
     if (!packed_ple_window(T)) return table.gather_batch(rows, static_cast<size_t>(T), h_ple_, err);
     constexpr size_t stride = strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES_Q8_0;
@@ -214,6 +219,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
+    if (ss.qsa_states == nullptr) { err = "verify: uninitialized QSA state"; return false; }
     const int64_t max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
     if (pos0 < 0 || pos0 > max_cells - T) { err = "verify: the window runs past the context"; return false; }
 #if defined(STRATA_MIXED_SPLIT)
@@ -239,7 +245,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
     // The QSA select variant for this window's context: dense identity, long-context, or normal.
-    const int sel_variant_now = verify_select_variant(pos0, T, cap_, lb_ == 0 && next_ == nullptr && verify_dense_qsa_candidate());
+    // Short-circuit on window span before probing env/device for dense QSA.
+    const bool dense_qsa_now = lb_ == 0 && next_ == nullptr &&
+                               qsa_dense_contiguous_window(pos0, T, cap_) &&
+                               verify_dense_qsa_candidate();
+    const int sel_variant_now = verify_select_variant(pos0, T, cap_, dense_qsa_now);
     sel_dense_ = sel_variant_now == 2;
     sel_long_ = sel_variant_now == 1;
     const bool alesha_active =
@@ -370,7 +380,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                          h_seq_ ? *(volatile uint32_t*) h_seq_ : 0u, h_flag_ ? *(volatile uint32_t*) h_flag_ : 0u);
         }
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-        if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+        if (le != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
 #if defined(_WIN32)
         (void) launch_o->query();
 #endif
@@ -569,6 +579,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // split must also disarm the launch guard before leaving this scope.
     const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
     if (launch_result != cudaSuccess) {
+        (void) cudaGetLastError();
         err = std::string("verify: launch: ") + cudaGetErrorString(launch_result);
         return false;
     }
@@ -590,13 +601,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         nl.handed = ok;
         if (!ok) nl.cancel();   // release downstream before any dependent sync
         const OnDevice back(device_);
-        const cudaError_t se = cudaStreamSynchronize(cs_);
+        const cudaError_t se = verify_helper_sync_stream(cs_);
         if (copy_used_) {
             if (cudaStreamQuery(copy_) == cudaErrorNotReady) (void) cudaStreamSynchronize(copy_);
             copy_used_ = false;
         }
         if (!ok) return false;
-        if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+        if (se != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: ") + cudaGetErrorString(se); return false; }
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
         if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
             *(volatile uint32_t*) h_plan_err_ = 0;
@@ -646,7 +657,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const cudaError_t se = cudaStreamSynchronize(cs_);
 #endif
     trace_ev("SYNCED", -1, -1, (int64_t) se);
-    if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    if (se != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;
@@ -716,7 +727,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
                 return d_spec_;
             }, [&](int32_t* dst, const int32_t* src, size_t entries) {
-                return cudaMemcpyAsync(dst, src, entries * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) == cudaSuccess;
+                if (entries == 0) return true;
+                if (dst == nullptr || src == nullptr) return false;
+                if (cudaMemcpyAsync(dst, src, entries * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                return true;
             });
             if (inputs.ready)
                 judged = measure
@@ -729,13 +746,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         spec_q_ = nullptr;
         spec_nq_ = 0;
         if (measure && !judged) {
-            (void) cudaStreamSynchronize(cs_);
+            (void) verify_helper_sync_stream(cs_);
             err = "verify: proposal sampler unavailable or allocation/copy/launch failed";
             return false;
         }
         if (judged) ++spec_windows;
         else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
+        if (verify_helper_sync_stream(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
         }
@@ -812,7 +829,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         } else {
             static std::FILE* lf = std::fopen(logits_path, "wb");
             static int32_t lrec = 0;
-            if (lf != nullptr && head_logits_ != nullptr && n_vocab_ > 0) {
+            if (lf != nullptr && head_logits_ != nullptr && T > 0 && n_vocab_ > 0 &&
+                (size_t) T <= (std::numeric_limits<size_t>::max)() / (size_t) n_vocab_) {
                 const size_t n_elems = (size_t) T * (size_t) n_vocab_;
                 float* const h = verify_scratch_logits_buf(n_elems);
                 std::string copy_error;
@@ -842,7 +860,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     if (const char* dbg_env = std::getenv("STRATA_DBG_NAN"); dbg_env != nullptr && dbg_env[0] != '\0' && dbg_env[0] != '0') {   // debug: the first non-finite head
         static bool reported = false;
-        if (!reported && head_logits_ != nullptr && n_vocab_ > 0) {
+        if (!reported && head_logits_ != nullptr && T > 0 && n_vocab_ > 0 &&
+            (size_t) T <= (std::numeric_limits<size_t>::max)() / (size_t) n_vocab_) {
             float* const h = verify_scratch_logits_buf((size_t) T * (size_t) n_vocab_);
             std::string copy_error;
             if (read_logits_host(h, 0, T, copy_error))

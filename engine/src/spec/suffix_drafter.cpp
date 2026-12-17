@@ -93,16 +93,11 @@ bool fit_column(const long long* v, int t, ColFit& f) noexcept {
 }
 
 // Zero-allocation decimal formatter for non-negative long long values (at most 19 digits).
+// Uses std::to_chars (2-digit lookup table in libstdc++, half the divisions, zero heap).
 inline int format_nonneg_ll(long long x, char out[24]) noexcept {
     if (x < 0) return 0;
-    char rev[24];
-    int n = 0;
-    do {
-        rev[n++] = static_cast<char>('0' + (x % 10));
-        x /= 10;
-    } while (x > 0 && n < 24);
-    for (int i = 0; i < n; ++i) out[i] = rev[n - 1 - i];
-    return n;
+    const auto res = std::to_chars(out, out + 24, x);
+    return res.ec == std::errc{} ? static_cast<int>(res.ptr - out) : 0;
 }
 
 inline uint64_t trigram_key(int32_t a, int32_t b, int32_t c) noexcept {
@@ -142,7 +137,7 @@ int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
                 int min_match, int max_match, int max_k, int32_t* out, int& last_match,
                 bool repeat_committed = false, bool* repeated = nullptr, const int32_t* history = nullptr) noexcept {
     last_match = 0;
-    if (pos == nullptr || out == nullptr || max_k <= 0 || min_match > max_match) return 0;
+    if (pos == nullptr || out == nullptr || max_k <= 0 || max_match <= 0 || min_match > max_match) return 0;
     const int ways = std::clamp(n_pos, 0, kCandidateCap);
     const int eff_min = std::max(min_match, 1);
     size_t best_end = 0;
@@ -218,27 +213,28 @@ template <typename TokAt>
 int match_consensus(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
                     int min_match, int max_match, int cons_single, int max_k, int32_t* out, int& last_match) noexcept {
     last_match = 0;
-    if (pos == nullptr || out == nullptr || max_k <= 0) return 0;
+    if (pos == nullptr || out == nullptr || max_k <= 0 || max_match <= 0 || min_match > max_match) return 0;
+    const int eff_min = std::max(min_match, 0);
     const int ways = std::clamp(n_pos, 0, kCandidateCap);
     size_t ends[kCandidateCap];
     int lens[kCandidateCap];
     int m = 0;
     const int32_t cur_tok = tok_at(cur);
-    const size_t min_off = min_match > 1 ? static_cast<size_t>(min_match - 1) : 0;
+    const size_t min_off = eff_min > 1 ? static_cast<size_t>(eff_min - 1) : 0;
     for (int w = 0; w < ways; ++w) {
         const size_t p = pos[w];
         if (p >= cur) continue;
-        if (p + 1 < static_cast<size_t>(min_match)) break; // all remaining ends are older
-        if (min_match > 0) {
+        if (p + 1 < static_cast<size_t>(eff_min)) break; // all remaining ends are older
+        if (eff_min > 0) {
             if (tok_at(p) != cur_tok) continue;
             if (min_off > 0 && tok_at(p - min_off) != tok_at(cur - min_off)) continue;
         }
-        int len = min_match > 0 ? 1 : 0;
+        int len = eff_min > 0 ? 1 : 0;
         while (len < max_match && static_cast<size_t>(len) <= p &&
                tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
             ++len;
         }
-        if (len >= min_match) { ends[m] = p; lens[m] = len; ++m; }
+        if (len >= eff_min) { ends[m] = p; lens[m] = len; ++m; }
     }
     if (m == 0) return 0;
     int k = 0;
@@ -316,11 +312,13 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
     };
 
     int32_t stack_toks[kStackToksCap];
-    std::vector<int32_t> heap_toks;
     int32_t* toks = stack_toks;
     if (max_k > kStackToksCap) [[unlikely]] {
-        heap_toks.resize(static_cast<size_t>(max_k));
-        toks = heap_toks.data();
+        thread_local std::vector<int32_t> tls_num_toks;
+        if (tls_num_toks.size() < static_cast<size_t>(max_k)) {
+            tls_num_toks.resize(static_cast<size_t>(max_k));
+        }
+        toks = tls_num_toks.data();
     }
 
     for (int p = 1; p <= kColumns; ++p) {
@@ -329,13 +327,16 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
         for (int i = m - 1 - 2 * p; i <= m - 2 && same; ++i) same = sep_eq(i, i - p);
         if (!same) continue;
 
-        auto tsep = [&](int c) noexcept {   // number index whose separator is the template of column c
-            return m - 2 - (m - 2 - c) % p;
-        };
-
-        ColFit fits[8];
-        bool fitted[8] = {false, false, false, false, false, false, false, false};
+        // Precompute per-column template separator indices and lengths once per period p <= 8
+        // to eliminate redundant integer modulo (% p) divisions inside the token-emission loop.
+        int tsep_col[kColumns];
+        int seplen_col[kColumns];
+        ColFit fits[kColumns];
+        bool fitted[kColumns] = {false, false, false, false, false, false, false, false};
         for (int c = 0; c < p; ++c) {
+            const int ts = m - 2 - (m - 2 - c) % p;
+            tsep_col[c] = ts;
+            seplen_col[c] = ts >= 0 ? sep_len(ts) : 0;
             const int last = kn - 1 - (kn - 1 - c) % p;
             const int count = std::min(kSamples, last / p + 1);
             if (count < 3) continue;
@@ -351,8 +352,7 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
             }
         }
 
-        auto number_at = [&](int idx, long long& x) noexcept {   // predicted value of number idx (idx >= kn)
-            const int c = idx % p;
+        auto number_at = [&](int idx, int c, long long& x) noexcept {   // predicted value of number idx (idx >= kn)
             if (!fitted[c]) return false;
             ColFit& f = fits[c];
             while (f.at < idx) {
@@ -368,10 +368,11 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
         };
 
         int idx = m - 1;
+        int col = idx % p;
         char dbuf[24];
         if (ends_num) {
             long long x = 0;
-            if (!number_at(idx, x)) continue;
+            if (!number_at(idx, col, x)) continue;
             const int dlen = format_nonneg_ll(x, dbuf);
             const Seg& g = segs[m - 1];
             const int lp = g.e - g.s;
@@ -380,16 +381,16 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
             for (int j = 0; j < lp && pre; ++j) pre = (dbuf[j] - '0') == (h[g.s + j] - d0);
             if (!pre) continue;
             for (int j = lp; j < dlen && n_toks < max_k; ++j) emit_tok(d0 + (dbuf[j] - '0'));
-            const int t = tsep(idx % p);
+            const int t = tsep_col[col];
             if (t < 0) continue;
-            const int sl = sep_len(t);
+            const int sl = seplen_col[col];
             for (int j = 0; j < sl && n_toks < max_k; ++j) emit_tok(sep_tok(t, j));
         } else {
-            const int t = tsep(idx % p);
+            const int t = tsep_col[col];
             if (t < 0) continue;
             const Seg g{segs[m - 1].e, n};   // partial separator after number m-1
             const int lp = g.e - g.s;
-            const int sl = sep_len(t);
+            const int sl = seplen_col[col];
             if (lp > sl) continue;
             bool pre = true;
             for (int j = 0; j < lp && pre; ++j) pre = h[g.s + j] == sep_tok(t, j);
@@ -399,13 +400,14 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
 
         while (n_toks < max_k) {
             ++idx;
+            if (++col == p) col = 0;
             long long x = 0;
-            if (!number_at(idx, x)) break;
+            if (!number_at(idx, col, x)) break;
             const int dlen = format_nonneg_ll(x, dbuf);
             for (int j = 0; j < dlen && n_toks < max_k; ++j) emit_tok(d0 + (dbuf[j] - '0'));
-            const int t = tsep(idx % p);
+            const int t = tsep_col[col];
             if (t < 0) break;
-            const int sl = sep_len(t);
+            const int sl = seplen_col[col];
             for (int j = 0; j < sl && n_toks < max_k; ++j) emit_tok(sep_tok(t, j));
         }
 
@@ -468,7 +470,7 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 
 void SuffixDrafter::set_shadow_sam(bool on) {
     shadow_sam_on_ = on && auto_sam_.empty();
-    if (!on) {
+    if (!shadow_sam_on_) {
         sam_holder_.reset();
         sam_synced_ = 0;
     }
@@ -479,6 +481,7 @@ bool SuffixDrafter::swift_sam_hybrid_from_env() noexcept {
 }
 
 bool SuffixDrafter::should_bypass_mtp(int draft_len, bool is_dflash2) const noexcept {
+    if (draft_len < 2 || last_match_ < std::max(1, min_match_)) return false;
     return evaluate_sam_hybrid(last_match_, draft_len, min_match_, is_dflash2).mode == HybridDraftMode::BypassMtp;
 }
 
@@ -635,10 +638,16 @@ size_t SuffixDrafter::ingest_prompt_prefix(const int64_t* ids, size_t prefix_len
             std::mismatch(hist_.begin(), hist_.end(), ids, ids + prefix_len).first - hist_.begin());
         if (common < hist_.size()) {
             if (!table_.empty() && !sam_holder_ && hist_.size() <= table_.size() &&
-                common >= hist_.size() - common) {
+                hist_.size() <= previous_.size() && common >= hist_.size() - common) {
+                uint32_t* const tab = table_.data();
+                const int32_t* const h = hist_.data();
+                const size_t mask = mask_;
                 for (size_t end = hist_.size(); end > std::max<size_t>(2, common);) {
                     --end;
-                    *find_head(key_at(end)) = previous_[end];
+                    const int32_t a = h[end - 2], b = h[end - 1], c = h[end];
+                    if (uint32_t* head = find_head_trigram(tab, h, mask, trigram_key(a, b, c), a, b, c)) {
+                        *head = previous_[end];
+                    }
                 }
                 previous_.resize(common);
                 hist_.resize(common);
@@ -668,10 +677,16 @@ void SuffixDrafter::set_prompt(const std::vector<int64_t>& ids) {
         // was empty at that time). Restore evicted occurrences directly.
         // Rebuild on large edits, possibly saturated tables or indexed SAM.
         if (!table_.empty() && !sam_holder_ && hist_.size() <= table_.size() &&
-            common >= hist_.size() - common) {
+            hist_.size() <= previous_.size() && common >= hist_.size() - common) {
+            uint32_t* const tab = table_.data();
+            const int32_t* const h = hist_.data();
+            const size_t mask = mask_;
             for (size_t end = hist_.size(); end > std::max<size_t>(2, common);) {
                 --end;
-                *find_head(key_at(end)) = previous_[end];
+                const int32_t a = h[end - 2], b = h[end - 1], c = h[end];
+                if (uint32_t* head = find_head_trigram(tab, h, mask, trigram_key(a, b, c), a, b, c)) {
+                    *head = previous_[end];
+                }
             }
             previous_.resize(common);
             hist_.resize(common);
@@ -815,7 +830,7 @@ void SuffixDrafter::append_ids(const T* tokens, size_t n) {
 int SuffixDrafter::propose_lookup(int max_k, int32_t* out, bool& repeated) {
     last_match_ = 0;
     const size_t n = hist_.size();
-    if (n < 4) return 0;
+    if (out == nullptr || max_k <= 0 || n < 4) return 0;
     const size_t cur = n - 1;
     uint32_t scratch[kCandidateCap];
     CandidateView c;

@@ -17,13 +17,14 @@ inline uint64_t payload_bytes_from_geometry(const strata::TensorInfo& t, int el,
     const uint64_t bb = static_cast<uint64_t>(by);
     if (t.shape[0] % be != 0) return 0;
     const uint64_t elements = t.elements();
-    if (elements == 0) return 0;
+    if (elements == 0 || (elements % be) != 0) return 0;
     const uint64_t blocks = elements / be;
     if (blocks > (std::numeric_limits<uint64_t>::max)() / bb) return 0;
     return blocks * bb;
 }
 
 inline bool is_aligned_offset(uint64_t offset, uint64_t align, bool align_is_pot) noexcept {
+    if (align == 0) return false;
     return align_is_pot ? ((offset & (align - 1)) == 0) : ((offset % align) == 0);
 }
 
@@ -57,7 +58,8 @@ inline void check_tensor_bracket(const strata::TensorInfo& t, uint64_t next_tens
 // The inspector reads only the header, never payload pages. Use OnPayload mapping so warm
 // header-cache hits skip eager payload mmap/madvise overhead.
 int main(int argc, char** argv) {
-    if (argc < 2 || argc > 3 || (argc == 3 && std::strcmp(argv[2], "--check") != 0)) {
+    if (argc < 2 || argc > 3 || argv == nullptr || argv[1] == nullptr || argv[1][0] == '\0' ||
+        (argc == 3 && (argv[2] == nullptr || std::strcmp(argv[2], "--check") != 0))) {
         std::printf("usage: gguf_reader <file.gguf> [--check]\n");
         return 2;
     }
@@ -114,7 +116,7 @@ int main(int argc, char** argv) {
                 ordered.reserve(n);
                 for (size_t i = 0; i < n; ++i) ordered.push_back(OffsetEntry{tensors[i].offset, i});
                 std::sort(ordered.begin(), ordered.end(), [](const OffsetEntry& a, const OffsetEntry& b) {
-                    return a.offset < b.offset;
+                    return a.offset < b.offset || (a.offset == b.offset && a.index < b.index);
                 });
                 for (size_t i = 0; i < n; ++i) {
 #if defined(__GNUC__) || defined(__clang__)

@@ -201,8 +201,12 @@ public:
 
     bool write(const void* data, size_t n, std::string& err) {
         if (n == 0) return true;
+        if (data == nullptr) {
+            err = "null write buffer";
+            return false;
+        }
         const auto* p = static_cast<const uint8_t*>(data);
-        if (buf_used_ + n <= buf_cap_) {
+        if (n <= buf_cap_ - buf_used_) {
             std::memcpy(buf_.get() + buf_used_, p, n);
             buf_used_ += n;
             bytes_written_ += n;
@@ -236,6 +240,11 @@ public:
     bool used_direct() const noexcept { return false; }
 
     bool finish_and_publish(std::string& err, const void* patch_data, size_t patch_offset, size_t patch_len) {
+        if (patch_len > 0 && patch_data == nullptr) {
+            err = "null header seal buffer";
+            abort();
+            return false;
+        }
         if (patch_offset > bytes_written_ || patch_len > bytes_written_ - patch_offset) {
             err = "header seal lies outside the written file";
             abort();
@@ -251,6 +260,12 @@ public:
             return false;
         }
         if (patch_data != nullptr && patch_len > 0) {
+            const size_t max_off = static_cast<size_t>((std::numeric_limits<off_t>::max)());
+            if (patch_offset > max_off || patch_len > max_off - patch_offset) {
+                err = "header seal offset exceeds off_t range";
+                abort();
+                return false;
+            }
             const auto* p = static_cast<const uint8_t*>(patch_data);
             size_t off = 0;
             while (off < patch_len) {
@@ -466,6 +481,10 @@ public:
 
     bool read_exact(void* dst, size_t n, std::string& err) {
         if (n == 0) return true;
+        if (dst == nullptr) {
+            err = "null read buffer";
+            return false;
+        }
         auto* out = static_cast<uint8_t*>(dst);
         size_t need = n;
         if (pos_ < len_) {
@@ -760,17 +779,30 @@ constexpr size_t kFrameHeaderOff = sizeof(kMagic) + sizeof(uint32_t) + sizeof(ui
 constexpr size_t kFrameTrailerBytes = 2 * sizeof(uint64_t);  // body hash, then header hash
 
 std::vector<uint8_t> build_prefix_frame(const Header& h, uint32_t version) {
-    const uint64_t length =
-        sizeof(uint32_t) + h.fingerprint.size() +
-        sizeof(uint8_t) +
+    if (h.fingerprint.size() > (std::numeric_limits<uint32_t>::max)()) return {};
+    size_t ids_bytes = 0, imgs_bytes = 0, ckpt_bytes = 0;
+    if (!conversation_detail::product(ids_bytes, {h.ids.size(), sizeof(int32_t)}) ||
+        !conversation_detail::product(imgs_bytes, {h.imgs.size(), sizeof(int64_t) + sizeof(uint64_t)}) ||
+        !conversation_detail::product(ckpt_bytes, {h.checkpoints.size(), 3 * sizeof(uint64_t)})) {
+        return {};
+    }
+    size_t length_sz = 0;
+    const size_t fixed_len =
+        sizeof(uint32_t) + sizeof(uint8_t) +
         (version == kVersionLoop ? sizeof(uint64_t) : 0) +
         h.geometry.size() * sizeof(int64_t) +
-        sizeof(uint64_t) + h.ids.size() * sizeof(int32_t) +
-        sizeof(uint64_t) + h.imgs.size() * (sizeof(int64_t) + sizeof(uint64_t)) +
-        sizeof(uint64_t) + h.checkpoints.size() * (3 * sizeof(uint64_t)) +
+        sizeof(uint64_t) + sizeof(uint64_t) + sizeof(uint64_t) +
         sizeof(uint64_t) + sizeof(uint64_t);
+    if (!add(length_sz, fixed_len) || !add(length_sz, h.fingerprint.size()) ||
+        !add(length_sz, ids_bytes) || !add(length_sz, imgs_bytes) || !add(length_sz, ckpt_bytes) ||
+        length_sz > kMaxHeader) {
+        return {};
+    }
+    size_t reserve_sz = length_sz;
+    if (!add(reserve_sz, kFrameHeaderOff) || !add(reserve_sz, sizeof(uint64_t))) return {};
+    const uint64_t length = static_cast<uint64_t>(length_sz);
     std::vector<uint8_t> out;
-    out.reserve(kFrameHeaderOff + length + sizeof(uint64_t));
+    out.reserve(reserve_sz);
     out.insert(out.end(), kMagic, kMagic + sizeof(kMagic));
     put(out, version);
     put(out, length);
@@ -819,6 +851,7 @@ private:
 };
 
 bool decode(const uint8_t* raw, size_t raw_len, uint32_t version, Header& h) {
+    if (raw == nullptr && raw_len > 0) return false;
     Reader r(raw, raw_len);
     uint32_t fp = 0;
     uint8_t cvec = 0;
@@ -1017,7 +1050,7 @@ struct FileReader {
             stage.resize(len);
             if (!chunk(stage.data(), len)) return false;
             b.visit(at, len, [&](uint8_t* p, size_t k, size_t from) {
-                std::memcpy(p, stage.data() + (from - at), k);
+                if (k > 0) std::memcpy(p, stage.data() + (from - at), k);
                 return true;
             });
         }
@@ -1134,14 +1167,19 @@ bool conversation_compress(const void* src, size_t n, int typesize, std::vector<
 #ifdef STRATA_HAVE_BLOSC2
     if (typesize != 1 && typesize != 2 && typesize != 4) return false;
     if (n == 0) return true;
+    if (src == nullptr) return false;
     blosc2_once();
     std::optional<WideAffinity> wide;
     if (!background) wide.emplace();
     thread_local Blosc2Context cctx[5];
     std::vector<uint8_t> packed;
-    if (n > 0) {
-        const size_t n_chunks = (n + kChunk - 1) / kChunk;
-        out.reserve((std::min)(n, kChunk) + n_chunks * sizeof(uint64_t));
+    {
+        const size_t n_chunks = (n - 1) / kChunk + 1;
+        size_t hdr_bytes = 0, reserve_bytes = (std::min)(n, kChunk);
+        if (conversation_detail::product(hdr_bytes, {n_chunks, sizeof(uint64_t)}) &&
+            add(reserve_bytes, hdr_bytes)) {
+            out.reserve(reserve_bytes);
+        }
     }
     for (size_t at = 0; at < n; at += kChunk) {
         const size_t len = (std::min)(kChunk, n - at);
@@ -1163,6 +1201,7 @@ bool conversation_compress(const void* src, size_t n, int typesize, std::vector<
 bool conversation_decompress(const uint8_t* src, size_t stored, void* dst, size_t n) {
 #ifdef STRATA_HAVE_BLOSC2
     if (n == 0) return stored == 0;
+    if (src == nullptr || dst == nullptr) return false;
     blosc2_once();
     const WideAffinity wide;
     thread_local Blosc2Context dctx;
@@ -1230,9 +1269,12 @@ void ConversationDisk::close() {
     std::lock_guard<std::mutex> lk(mu_);
     enabled_.store(false, std::memory_order_release);
     entries_.clear();
+    entries_.shrink_to_fit();
     queue_.clear();
+    queue_.shrink_to_fit();
     in_flight_.reset();
     finished_paths_.clear();
+    finished_paths_.shrink_to_fit();
     queued_bytes_ = 0;
     folder_bytes_ = 0;
     stats_ = {};
@@ -1321,12 +1363,12 @@ bool ConversationDisk::open(ConversationDiskOptions options, std::string& error)
         options_ = std::move(options);
         enabled_.store(true, std::memory_order_release);
         expire_locked();
-        const auto found_files = scan(options_.dir);
+        auto found_files = scan(options_.dir);
         entries_.reserve(found_files.size());
         BufferedStreamReader reader;
         std::vector<uint8_t> header_scratch;
         std::string io_err;
-        for (const Found& found : found_files) {
+        for (Found& found : found_files) {
             io_err.clear();
             if (!reader.open(found.path, io_err, /*header_only=*/true)) continue;
             Header h;
@@ -1334,7 +1376,7 @@ bool ConversationDisk::open(ConversationDiskOptions options, std::string& error)
             reader.close();
             if (!ok || h.fingerprint != options_.fingerprint) continue;
             Entry e;
-            e.path = found.path;
+            e.path = std::move(found.path);
             e.checkpoints.reserve(h.checkpoints.size());
             for (const auto& c : h.checkpoints) e.checkpoints.push_back(prefix_of(h, c));
             e.live.ids = std::move(h.ids);
@@ -1368,16 +1410,25 @@ size_t conversation_folder_expire(const fs::path& dir, std::chrono::seconds max_
         ++n;
         return true;
     };
-    const auto scanned = scan(dir, true);
+    auto scanned = scan(dir, true);
     std::vector<Found> kept;
     kept.reserve(scanned.size());
-    for (const Found& f : scanned) {
+    for (Found& f : scanned) {
         if (max_age.count() > 0 && now - f.time > max_age && gone(f.path)) continue;
-        kept.push_back(f);
-        left += static_cast<size_t>(f.bytes);
+        const size_t fbytes = f.bytes > (std::numeric_limits<size_t>::max)()
+                                  ? (std::numeric_limits<size_t>::max)()
+                                  : static_cast<size_t>(f.bytes);
+        if (!add(left, fbytes)) left = (std::numeric_limits<size_t>::max)();
+        kept.push_back(std::move(f));
     }
-    for (size_t i = 0; i < kept.size() && left > budget; ++i)
-        if (gone(kept[i].path)) left -= static_cast<size_t>(kept[i].bytes);
+    for (size_t i = 0; i < kept.size() && left > budget; ++i) {
+        if (gone(kept[i].path)) {
+            const size_t fbytes = kept[i].bytes > (std::numeric_limits<size_t>::max)()
+                                      ? (std::numeric_limits<size_t>::max)()
+                                      : static_cast<size_t>(kept[i].bytes);
+            left = left >= fbytes ? left - fbytes : 0;
+        }
+    }
     return n;
 }
 
@@ -1415,21 +1466,21 @@ size_t ConversationDisk::expire() {
 void ConversationDisk::touch_path_locked(const fs::path& path) {
     auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.path == path; });
     if (it == entries_.end()) return;
-    Entry e = std::move(*it);
-    entries_.erase(it);
     std::error_code ec;
-    fs::last_write_time(e.path, fs::file_time_type::clock::now(), ec);
-    entries_.push_back(std::move(e));
+    fs::last_write_time(it->path, fs::file_time_type::clock::now(), ec);
+    if (it + 1 != entries_.end()) std::rotate(it, it + 1, entries_.end());
 }
 
 void ConversationDisk::touch(size_t index) {
     if (!enabled_.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(mu_);
-    Entry e = std::move(entries_.at(index));
-    entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(index));
+    Entry& e = entries_.at(index);
     std::error_code ec;
     fs::last_write_time(e.path, fs::file_time_type::clock::now(), ec);
-    entries_.push_back(std::move(e));
+    if (index + 1 < entries_.size()) {
+        auto it = entries_.begin() + static_cast<std::ptrdiff_t>(index);
+        std::rotate(it, it + 1, entries_.end());
+    }
 }
 
 void ConversationDisk::touch(const Match& m) {
@@ -1889,7 +1940,7 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
     h.payload = payload;
     std::vector<uint8_t> prefix_frame = build_prefix_frame(h, version);
     size_t total = prefix_frame.size();
-    if (!sized || !add(total, body)) {
+    if (!sized || prefix_frame.empty() || !add(total, body)) {
         error = "conversation size overflow";
         return false;
     }
@@ -1907,7 +1958,7 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
     }
     const uint8_t cvec = static_cast<uint8_t>(h.cvec);
     name.update(&cvec, 1);
-    const fs::path path = options_.dir / (hex(name.digest()) + kExtension);
+    fs::path path = options_.dir / (hex(name.digest()) + kExtension);
     AtomicStreamWriter dw;
     if (!dw.open(path, error)) return false;
 #ifdef STRATA_HAVE_BLOSC2
@@ -1972,7 +2023,8 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
         if (e.path != path && e.cvec == image.cvec && e.loop_tag == 0 && deepest != nullptr &&
             conversation_keeps_images(e.live, image.live.ids, image.live.imgs) &&
             conversation_chain_holds(*deepest, image.live.ids, image.live.imgs, image.checkpoints)) {
-            remove_file_locked(e.path);
+            const fs::path doomed = e.path;
+            remove_file_locked(doomed);
             continue;
         }
         ++i;
@@ -1980,7 +2032,7 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
     entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.path == path; }),
                    entries_.end());
     Entry e;
-    e.path = path;
+    e.path = std::move(path);
     e.checkpoints.reserve(h.checkpoints.size());
     for (const auto& c : h.checkpoints) e.checkpoints.push_back(prefix_of(h, c));
     e.live.ids = std::move(h.ids);

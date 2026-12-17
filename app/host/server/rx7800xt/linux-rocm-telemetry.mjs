@@ -132,6 +132,60 @@ const AMD_SMI_TEMP_UNITS = new Set(['c', '°c', 'celsius']);
 const AMD_SMI_MILLI_TEMP_UNITS = new Set(['mc', 'm°c']);
 const MEMINFO_TARGET_KEYS = new Set(['MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree']);
 
+const DEFAULT_BOUNDS = Object.freeze({ min: 0, max: Number.POSITIVE_INFINITY });
+const BOUNDS_MIN_0 = DEFAULT_BOUNDS;
+const BOUNDS_MIN_1 = Object.freeze({ min: 1, max: Number.POSITIVE_INFINITY });
+const BOUNDS_TEMP_MC = Object.freeze({ min: 1, max: MAX_TEMP_MC });
+const BOUNDS_POWER_UW = Object.freeze({ min: 0, max: MAX_POWER_UW });
+const BOUNDS_TEMP_C = Object.freeze({ min: 0.01, max: RX7800XT_CONSTANTS.MAX_VALID_TEMP_C });
+const BOUNDS_POWER_W = Object.freeze({ min: 0, max: RX7800XT_CONSTANTS.MAX_VALID_POWER_W });
+const BOUNDS_BUSY_PCT = Object.freeze({ min: 0, max: RX7800XT_CONSTANTS.MAX_VALID_BUSY_PERCENT });
+const BOUNDS_SCLK_MHZ = Object.freeze({ min: 1, max: RX7800XT_CONSTANTS.MAX_VALID_SCLK_MHZ });
+const BOUNDS_GPU_INDEX = Object.freeze({ min: 0, max: 64 });
+
+const PATH_CACHE_MAX = 64;
+const SYSFS_DEVICE_PATHS_CACHE = new Map();
+const SYSFS_HWMON_PATHS_CACHE = new Map();
+
+function getDeviceSysfsPaths(deviceDir) {
+  let cached = SYSFS_DEVICE_PATHS_CACHE.get(deviceDir);
+  if (cached) return cached;
+  cached = Object.freeze({
+    hwmonRoot: path.join(deviceDir, 'hwmon'),
+    vramUsed: path.join(deviceDir, 'mem_info_vram_used'),
+    vramTotal: path.join(deviceDir, 'mem_info_vram_total'),
+    gpuBusy: path.join(deviceDir, 'gpu_busy_percent'),
+    ppDpmSclk: path.join(deviceDir, 'pp_dpm_sclk'),
+  });
+  if (SYSFS_DEVICE_PATHS_CACHE.size >= PATH_CACHE_MAX) {
+    SYSFS_DEVICE_PATHS_CACHE.delete(SYSFS_DEVICE_PATHS_CACHE.keys().next().value);
+  }
+  SYSFS_DEVICE_PATHS_CACHE.set(deviceDir, cached);
+  return cached;
+}
+
+function getHwmonSysfsPaths(hwmonDir) {
+  let cached = SYSFS_HWMON_PATHS_CACHE.get(hwmonDir);
+  if (cached) return cached;
+  cached = Object.freeze({
+    temp1: path.join(hwmonDir, 'temp1_input'),
+    temp2: path.join(hwmonDir, 'temp2_input'),
+    temp3: path.join(hwmonDir, 'temp3_input'),
+    temp4: path.join(hwmonDir, 'temp4_input'),
+    label1: path.join(hwmonDir, 'temp1_label'),
+    label2: path.join(hwmonDir, 'temp2_label'),
+    label3: path.join(hwmonDir, 'temp3_label'),
+    label4: path.join(hwmonDir, 'temp4_label'),
+    powerAvg: path.join(hwmonDir, 'power1_average'),
+    powerInput: path.join(hwmonDir, 'power1_input'),
+  });
+  if (SYSFS_HWMON_PATHS_CACHE.size >= PATH_CACHE_MAX) {
+    SYSFS_HWMON_PATHS_CACHE.delete(SYSFS_HWMON_PATHS_CACHE.keys().next().value);
+  }
+  SYSFS_HWMON_PATHS_CACHE.set(hwmonDir, cached);
+  return cached;
+}
+
 /**
  * Safely reads a UTF-8 text file, returning null on ENOENT/EACCES/etc.
  * @param {string} filePath
@@ -179,9 +233,11 @@ export function normalizeHexId(raw) {
  * @param {{ min?: number, max?: number }} [bounds]
  * @returns {number | null}
  */
-export function parseStrictNumber(raw, bounds = {}) {
-  const { min = 0, max = Number.POSITIVE_INFINITY } = bounds && typeof bounds === 'object' ? bounds : {};
+export function parseStrictNumber(raw, bounds = DEFAULT_BOUNDS) {
   if (raw === null || raw === undefined) return null;
+  const b = bounds && typeof bounds === 'object' ? bounds : DEFAULT_BOUNDS;
+  const min = b.min !== undefined ? b.min : 0;
+  const max = b.max !== undefined ? b.max : Number.POSITIVE_INFINITY;
   let num;
   if (typeof raw === 'number') {
     num = raw;
@@ -194,7 +250,7 @@ export function parseStrictNumber(raw, bounds = {}) {
   }
   if (!Number.isFinite(num)) return null;
   if (num < min || num > max) return null;
-  return Object.is(num, -0) ? 0 : num;
+  return num === 0 ? 0 : num;
 }
 
 /**
@@ -250,7 +306,7 @@ function evaluateAmdCandidate({ cardName, cardIndex, cardDir, deviceDir, vendorI
   const uevent = parseUevent(ueventRaw);
   const driver = uevent.DRIVER || null;
   const pciSlot = uevent.PCI_SLOT_NAME || null;
-  const vramTotalBytes = parseStrictNumber(vramTotalRaw, { min: 1 });
+  const vramTotalBytes = parseStrictNumber(vramTotalRaw, BOUNDS_MIN_1);
 
   // Hard iGPU guard: if VRAM total is reported and < 15 GiB (e.g. 512 MiB–2 GiB iGPU),
   // immediately reject regardless of other hints.
@@ -516,19 +572,19 @@ export function parseNvidiaSmiCsv(csvText) {
     if (!trimmed) continue;
     const parts = trimmed.split(',');
     if (parts.length < 7) continue;
-    const index = parseStrictNumber(cleanNvidiaCell(parts[0]), { min: 0, max: 64 });
+    const index = parseStrictNumber(cleanNvidiaCell(parts[0]), BOUNDS_GPU_INDEX);
     const name = cleanNvidiaCell(parts[1]) || 'NVIDIA GPU';
     const rawBus = cleanNvidiaCell(parts[2]);
     const pciSlot = rawBus ? rawBus.toLowerCase().replace(RE_BDF_PREFIX, '$1') : null;
-    const tempC = parseStrictNumber(cleanNvidiaCell(parts[3]), { min: 0.01, max: RX7800XT_CONSTANTS.MAX_VALID_TEMP_C });
-    const powerW = parseStrictNumber(cleanNvidiaCell(parts[4]), { min: 0, max: RX7800XT_CONSTANTS.MAX_VALID_POWER_W });
-    const vramTotalMiB = parseStrictNumber(cleanNvidiaCell(parts[6]), { min: 1 });
-    let vramUsedMiB = parseStrictNumber(cleanNvidiaCell(parts[5]), { min: 0 });
+    const tempC = parseStrictNumber(cleanNvidiaCell(parts[3]), BOUNDS_TEMP_C);
+    const powerW = parseStrictNumber(cleanNvidiaCell(parts[4]), BOUNDS_POWER_W);
+    const vramTotalMiB = parseStrictNumber(cleanNvidiaCell(parts[6]), BOUNDS_MIN_1);
+    let vramUsedMiB = parseStrictNumber(cleanNvidiaCell(parts[5]), BOUNDS_MIN_0);
     if (vramUsedMiB !== null && vramTotalMiB !== null && vramUsedMiB > vramTotalMiB * 1.05) {
       vramUsedMiB = null;
     }
-    const gpuBusyPercent = parseStrictNumber(cleanNvidiaCell(parts[7]), { min: 0, max: RX7800XT_CONSTANTS.MAX_VALID_BUSY_PERCENT });
-    const sclkMhz = parseStrictNumber(cleanNvidiaCell(parts[8]), { min: 1, max: RX7800XT_CONSTANTS.MAX_VALID_SCLK_MHZ });
+    const gpuBusyPercent = parseStrictNumber(cleanNvidiaCell(parts[7]), BOUNDS_BUSY_PCT);
+    const sclkMhz = parseStrictNumber(cleanNvidiaCell(parts[8]), BOUNDS_SCLK_MHZ);
     gpus.push({
       index: index !== null ? Math.floor(index) : null,
       name,
@@ -604,19 +660,23 @@ export async function detectDisplayProfile(cardName, sysRoot = '/sys', preloaded
  * @param {string} deviceDir
  * @returns {Promise<string | null>}
  */
-async function findHwmonDir(deviceDir) {
-  const hwmonRoot = path.join(deviceDir, 'hwmon');
+async function findHwmonDir(deviceDir, hwmonRoot = path.join(deviceDir, 'hwmon')) {
   const rawEntries = await safeReadDir(hwmonRoot);
-  const entries = [];
+  let first = null;
+  let entries = null;
   for (let i = 0; i < rawEntries.length; i += 1) {
     const name = rawEntries[i];
-    if (RE_HWMON_NAME.test(name)) {
+    if (!RE_HWMON_NAME.test(name)) continue;
+    if (first === null) {
+      first = name;
+    } else {
+      if (entries === null) entries = [{ name: first, index: Number.parseInt(first.slice(5), 10) }];
       entries.push({ name, index: Number.parseInt(name.slice(5), 10) });
     }
   }
 
-  if (entries.length === 0) return null;
-  if (entries.length === 1) return path.join(hwmonRoot, entries[0].name);
+  if (first === null) return null;
+  if (entries === null) return path.join(hwmonRoot, first);
 
   entries.sort((a, b) => a.index - b.index);
   const names = await Promise.all(
@@ -652,96 +712,123 @@ async function findHwmonDir(deviceDir) {
  */
 export async function readSysfsGpuMetrics(deviceDir) {
   const anomalies = [];
-  const hwmonDir = await findHwmonDir(deviceDir);
+  const devPaths = getDeviceSysfsPaths(deviceDir);
+  const hwmonDir = await findHwmonDir(deviceDir, devPaths.hwmonRoot);
 
-  const [
-    temp1Raw,
-    temp2Raw,
-    temp3Raw,
-    temp4Raw,
-    label1Raw,
-    label2Raw,
-    label3Raw,
-    label4Raw,
-    powerAvgRaw,
-    powerInputRaw,
-    vramUsedRaw,
-    vramTotalRaw,
-    gpuBusyRaw,
-    ppDpmSclkRaw,
-  ] = await Promise.all([
-    hwmonDir ? safeReadText(path.join(hwmonDir, 'temp1_input')) : Promise.resolve(null),
-    hwmonDir ? safeReadText(path.join(hwmonDir, 'temp2_input')) : Promise.resolve(null),
-    hwmonDir ? safeReadText(path.join(hwmonDir, 'temp3_input')) : Promise.resolve(null),
-    hwmonDir ? safeReadText(path.join(hwmonDir, 'temp4_input')) : Promise.resolve(null),
-    hwmonDir ? safeReadText(path.join(hwmonDir, 'temp1_label')) : Promise.resolve(null),
-    hwmonDir ? safeReadText(path.join(hwmonDir, 'temp2_label')) : Promise.resolve(null),
-    hwmonDir ? safeReadText(path.join(hwmonDir, 'temp3_label')) : Promise.resolve(null),
-    hwmonDir ? safeReadText(path.join(hwmonDir, 'temp4_label')) : Promise.resolve(null),
-    hwmonDir ? safeReadText(path.join(hwmonDir, 'power1_average')) : Promise.resolve(null),
-    hwmonDir ? safeReadText(path.join(hwmonDir, 'power1_input')) : Promise.resolve(null),
-    safeReadText(path.join(deviceDir, 'mem_info_vram_used')),
-    safeReadText(path.join(deviceDir, 'mem_info_vram_total')),
-    safeReadText(path.join(deviceDir, 'gpu_busy_percent')),
-    safeReadText(path.join(deviceDir, 'pp_dpm_sclk')),
-  ]);
+  let temp1Raw = null;
+  let temp2Raw = null;
+  let temp3Raw = null;
+  let temp4Raw = null;
+  let label1Raw = null;
+  let label2Raw = null;
+  let label3Raw = null;
+  let label4Raw = null;
+  let powerAvgRaw = null;
+  let powerInputRaw = null;
+  let vramUsedRaw = null;
+  let vramTotalRaw = null;
+  let gpuBusyRaw = null;
+  let ppDpmSclkRaw = null;
 
-  const parseMilliCelsius = (raw, label) => {
-    if (raw === null) return null;
-    // Reject 0 mC (0°C) as unpopulated/suspended amdgpu hwmon sentinel
-    const mC = parseStrictNumber(raw, {
-      min: 1,
-      max: MAX_TEMP_MC,
-    });
-    if (mC === null) {
-      anomalies.push(`invalid_sysfs_${label}`);
-      return null;
-    }
-    // Preserve sensor precision until after the limit checks (84.001 C > 84 C).
-    return mC / 1000;
-  };
+  if (hwmonDir) {
+    const hwPaths = getHwmonSysfsPaths(hwmonDir);
+    [
+      temp1Raw,
+      temp2Raw,
+      temp3Raw,
+      temp4Raw,
+      label1Raw,
+      label2Raw,
+      label3Raw,
+      label4Raw,
+      powerAvgRaw,
+      powerInputRaw,
+      vramUsedRaw,
+      vramTotalRaw,
+      gpuBusyRaw,
+      ppDpmSclkRaw,
+    ] = await Promise.all([
+      safeReadText(hwPaths.temp1),
+      safeReadText(hwPaths.temp2),
+      safeReadText(hwPaths.temp3),
+      safeReadText(hwPaths.temp4),
+      safeReadText(hwPaths.label1),
+      safeReadText(hwPaths.label2),
+      safeReadText(hwPaths.label3),
+      safeReadText(hwPaths.label4),
+      safeReadText(hwPaths.powerAvg),
+      safeReadText(hwPaths.powerInput),
+      safeReadText(devPaths.vramUsed),
+      safeReadText(devPaths.vramTotal),
+      safeReadText(devPaths.gpuBusy),
+      safeReadText(devPaths.ppDpmSclk),
+    ]);
+  } else {
+    [vramUsedRaw, vramTotalRaw, gpuBusyRaw, ppDpmSclkRaw] = await Promise.all([
+      safeReadText(devPaths.vramUsed),
+      safeReadText(devPaths.vramTotal),
+      safeReadText(devPaths.gpuBusy),
+      safeReadText(devPaths.ppDpmSclk),
+    ]);
+  }
 
-  const tempSlots = [
-    { raw: temp1Raw, input: 'temp1_input', label: label1Raw?.trim().toLowerCase() || '' },
-    { raw: temp2Raw, input: 'temp2_input', label: label2Raw?.trim().toLowerCase() || '' },
-    { raw: temp3Raw, input: 'temp3_input', label: label3Raw?.trim().toLowerCase() || '' },
-    { raw: temp4Raw, input: 'temp4_input', label: label4Raw?.trim().toLowerCase() || '' },
-  ];
-  const hasTempLabels = tempSlots.some((s) => s.label !== '');
   let edgeTempC = null;
   let junctionTempC = null;
   let tMemC = null;
-  if (hasTempLabels) {
-    for (const slot of tempSlots) {
-      if (slot.raw === null) continue;
-      if (slot.label.includes('edge')) edgeTempC = parseMilliCelsius(slot.raw, slot.input);
-      else if (slot.label.includes('junction') || slot.label.includes('hotspot')) {
-        junctionTempC = parseMilliCelsius(slot.raw, slot.input);
-      } else if (slot.label.includes('mem') || slot.label.includes('vram')) {
-        tMemC = parseMilliCelsius(slot.raw, slot.input);
-      }
-    }
-  } else {
-    edgeTempC = parseMilliCelsius(temp1Raw, 'temp1_input');
-    junctionTempC = parseMilliCelsius(temp2Raw, 'temp2_input');
-    tMemC = parseMilliCelsius(temp3Raw, 'temp3_input');
-  }
-
   let powerW = null;
-  const avgUw = powerAvgRaw !== null ? parseStrictNumber(powerAvgRaw, { min: 0, max: MAX_POWER_UW }) : null;
-  const inputUw = powerInputRaw !== null ? parseStrictNumber(powerInputRaw, { min: 0, max: MAX_POWER_UW }) : null;
-  if (avgUw !== null && (avgUw > 0 || inputUw === null || inputUw === 0)) {
-    powerW = avgUw / 1e6;
-  } else if (inputUw !== null) {
-    powerW = inputUw / 1e6;
-  } else {
-    if (powerAvgRaw !== null) anomalies.push('invalid_sysfs_power1_average');
-    else if (powerInputRaw !== null) anomalies.push('invalid_sysfs_power1_input');
+
+  if (hwmonDir) {
+    const parseMilliCelsius = (raw, label) => {
+      if (raw === null) return null;
+      // Reject 0 mC (0°C) as unpopulated/suspended amdgpu hwmon sentinel
+      const mC = parseStrictNumber(raw, BOUNDS_TEMP_MC);
+      if (mC === null) {
+        anomalies.push(`invalid_sysfs_${label}`);
+        return null;
+      }
+      // Preserve sensor precision until after the limit checks (84.001 C > 84 C).
+      return mC / 1000;
+    };
+
+    const l1 = label1Raw ? label1Raw.trim().toLowerCase() : '';
+    const l2 = label2Raw ? label2Raw.trim().toLowerCase() : '';
+    const l3 = label3Raw ? label3Raw.trim().toLowerCase() : '';
+    const l4 = label4Raw ? label4Raw.trim().toLowerCase() : '';
+    if (l1 || l2 || l3 || l4) {
+      const assignLabeled = (raw, input, label) => {
+        if (raw === null || !label) return;
+        if (label.includes('edge')) edgeTempC = parseMilliCelsius(raw, input);
+        else if (label.includes('junction') || label.includes('hotspot')) {
+          junctionTempC = parseMilliCelsius(raw, input);
+        } else if (label.includes('mem') || label.includes('vram')) {
+          tMemC = parseMilliCelsius(raw, input);
+        }
+      };
+      assignLabeled(temp1Raw, 'temp1_input', l1);
+      assignLabeled(temp2Raw, 'temp2_input', l2);
+      assignLabeled(temp3Raw, 'temp3_input', l3);
+      assignLabeled(temp4Raw, 'temp4_input', l4);
+    } else {
+      edgeTempC = parseMilliCelsius(temp1Raw, 'temp1_input');
+      junctionTempC = parseMilliCelsius(temp2Raw, 'temp2_input');
+      tMemC = parseMilliCelsius(temp3Raw, 'temp3_input');
+    }
+
+    const avgUw = powerAvgRaw !== null ? parseStrictNumber(powerAvgRaw, BOUNDS_POWER_UW) : null;
+    const inputUw = powerInputRaw !== null ? parseStrictNumber(powerInputRaw, BOUNDS_POWER_UW) : null;
+    if (avgUw !== null && (avgUw > 0 || inputUw === null || inputUw === 0)) {
+      powerW = avgUw / 1e6;
+    } else if (inputUw !== null) {
+      powerW = inputUw / 1e6;
+    } else {
+      if (powerAvgRaw !== null) anomalies.push('invalid_sysfs_power1_average');
+      else if (powerInputRaw !== null) anomalies.push('invalid_sysfs_power1_input');
+    }
   }
 
   let vramTotalBytes = null;
   if (vramTotalRaw !== null) {
-    vramTotalBytes = parseStrictNumber(vramTotalRaw, { min: 1 });
+    vramTotalBytes = parseStrictNumber(vramTotalRaw, BOUNDS_MIN_1);
     if (vramTotalBytes === null) {
       anomalies.push('invalid_sysfs_mem_info_vram_total');
     }
@@ -749,7 +836,7 @@ export async function readSysfsGpuMetrics(deviceDir) {
 
   let vramUsedBytes = null;
   if (vramUsedRaw !== null) {
-    vramUsedBytes = parseStrictNumber(vramUsedRaw, { min: 0 });
+    vramUsedBytes = parseStrictNumber(vramUsedRaw, BOUNDS_MIN_0);
     if (vramUsedBytes === null) {
       anomalies.push('invalid_sysfs_mem_info_vram_used');
     } else if (vramTotalBytes !== null && vramUsedBytes > vramTotalBytes * 1.05) {
@@ -760,10 +847,7 @@ export async function readSysfsGpuMetrics(deviceDir) {
 
   let gpuBusyPercent = null;
   if (gpuBusyRaw !== null) {
-    gpuBusyPercent = parseStrictNumber(gpuBusyRaw, {
-      min: 0,
-      max: RX7800XT_CONSTANTS.MAX_VALID_BUSY_PERCENT,
-    });
+    gpuBusyPercent = parseStrictNumber(gpuBusyRaw, BOUNDS_BUSY_PCT);
     if (gpuBusyPercent === null) {
       anomalies.push('invalid_sysfs_gpu_busy_percent');
     }
@@ -810,7 +894,7 @@ export function parsePpDpmSclkMhz(raw) {
     if (trimmed.length === 0 || trimmed.charCodeAt(trimmed.length - 1) !== 42) continue; // '*'
     const match = RE_SCLK_MHZ.exec(trimmed);
     if (!match) return null;
-    const mhz = parseStrictNumber(match[1], { min: 1, max: RX7800XT_CONSTANTS.MAX_VALID_SCLK_MHZ });
+    const mhz = parseStrictNumber(match[1], BOUNDS_SCLK_MHZ);
     return mhz !== null ? roundOrNull(mhz, 1) : null;
   }
   return null;
@@ -850,29 +934,19 @@ function parseCliJsonResilient(text) {
   }
 }
 
-function firstParsed(parser, ...candidates) {
-  for (const c of candidates) {
-    if (c === undefined || c === null) continue;
-    const v = parser(c);
-    if (v !== null) return v;
-  }
+function firstParsed(parser, c0, c1, c2, c3) {
+  let v;
+  if (c0 !== undefined && c0 !== null && (v = parser(c0)) !== null) return v;
+  if (c1 !== undefined && c1 !== null && (v = parser(c1)) !== null) return v;
+  if (c2 !== undefined && c2 !== null && (v = parser(c2)) !== null) return v;
+  if (c3 !== undefined && c3 !== null && (v = parser(c3)) !== null) return v;
   return null;
 }
 
-/**
- * Unwraps an amd-smi JSON field that may be either a scalar or `{ value, unit }`.
- * @param {unknown} field
- * @returns {{ value: unknown, unit: string | null }}
- */
-function unwrapAmdSmiField(field) {
-  if (field && typeof field === 'object' && 'value' in field) {
-    return {
-      value: field.value,
-      // Legacy metric output has no unit. Do not treat malformed tags as unitless.
-      unit: field.unit == null ? null : typeof field.unit === 'string' ? field.unit.trim().toLowerCase() : 'invalid',
-    };
-  }
-  return { value: field, unit: null };
+function normalizedAmdSmiUnit(field) {
+  if (!field || typeof field !== 'object' || !('value' in field)) return null;
+  // Legacy metric output has no unit. Do not treat malformed tags as unitless.
+  return field.unit == null ? null : typeof field.unit === 'string' ? field.unit.trim().toLowerCase() : 'invalid';
 }
 
 /**
@@ -881,8 +955,10 @@ function unwrapAmdSmiField(field) {
  * @returns {number | null}
  */
 function parseAmdSmiMemoryMiB(field) {
-  const { value, unit } = unwrapAmdSmiField(field);
-  const num = parseStrictNumber(value, { min: 0 });
+  const isWrapped = field !== null && typeof field === 'object' && 'value' in field;
+  const value = isWrapped ? field.value : field;
+  const unit = isWrapped ? normalizedAmdSmiUnit(field) : null;
+  const num = parseStrictNumber(value, BOUNDS_MIN_0);
   if (num === null) return null;
   if (!unit) return num;
   if (!Object.prototype.hasOwnProperty.call(AMD_SMI_MEM_UNIT_TO_MIB, unit)) return null;
@@ -896,8 +972,10 @@ function parseAmdSmiMemoryMiB(field) {
  * @returns {number | null}
  */
 function parseAmdSmiPowerW(field) {
-  const { value, unit } = unwrapAmdSmiField(field);
-  const num = parseStrictNumber(value, { min: 0 });
+  const isWrapped = field !== null && typeof field === 'object' && 'value' in field;
+  const value = isWrapped ? field.value : field;
+  const unit = isWrapped ? normalizedAmdSmiUnit(field) : null;
+  const num = parseStrictNumber(value, BOUNDS_MIN_0);
   if (num === null) return null;
   let watts = num;
   if (unit) {
@@ -914,18 +992,20 @@ function parseAmdSmiPowerW(field) {
  * @returns {number | null}
  */
 function parseAmdSmiTempC(field) {
-  const { value, unit } = unwrapAmdSmiField(field);
+  const isWrapped = field !== null && typeof field === 'object' && 'value' in field;
+  const value = isWrapped ? field.value : field;
+  const unit = isWrapped ? normalizedAmdSmiUnit(field) : null;
   // AMD SMI metric JSON emits C (the human-readable variant prints °C).
   const milli = unit !== null && AMD_SMI_MILLI_TEMP_UNITS.has(unit);
   if (unit && !milli && !AMD_SMI_TEMP_UNITS.has(unit)) return null;
-  const num = parseStrictNumber(value);
+  const num = parseStrictNumber(value, BOUNDS_MIN_0);
   if (num === null) return null;
-  return parseStrictNumber(milli ? num / 1000 : num, { min: 0.01, max: RX7800XT_CONSTANTS.MAX_VALID_TEMP_C });
+  return parseStrictNumber(milli ? num / 1000 : num, BOUNDS_TEMP_C);
 }
 
 function parseAmdSmiBusy(field) {
-  const { value } = unwrapAmdSmiField(field);
-  return parseStrictNumber(value, { min: 0, max: RX7800XT_CONSTANTS.MAX_VALID_BUSY_PERCENT });
+  const value = field !== null && typeof field === 'object' && 'value' in field ? field.value : field;
+  return parseStrictNumber(value, BOUNDS_BUSY_PCT);
 }
 
 // PCI domains may be printed as 4 or 8 hex digits. A known different
@@ -1078,7 +1158,7 @@ export function parseRocmSmiJson(jsonText, { pciSlot = null } = {}) {
     const entry = parsed[key];
     if (!RE_CARD_NAME_I.test(key) || !entry || typeof entry !== 'object') continue;
     const entrySlot = normBdf(entry['PCI Bus'] ?? entry.pci_bus ?? entry.bdf);
-    const vramTotalBytes = parseStrictNumber(entry['VRAM Total Memory (B)'], { min: 1 });
+    const vramTotalBytes = parseStrictNumber(entry['VRAM Total Memory (B)'], BOUNDS_MIN_1);
     const vramTotalMiB = vramTotalBytes !== null ? vramTotalBytes / BYTES_PER_MIB : null;
     if (vramTotalMiB !== null && vramTotalMiB < minDiscreteMiB) continue;
 
@@ -1108,17 +1188,14 @@ export function parseRocmSmiJson(jsonText, { pciSlot = null } = {}) {
     selected['Current Socket Graphics Package Power (W)'],
     selected['Power (W)']
   );
-  const vramTotalBytes = parseStrictNumber(selected['VRAM Total Memory (B)'], { min: 1 });
+  const vramTotalBytes = parseStrictNumber(selected['VRAM Total Memory (B)'], BOUNDS_MIN_1);
   const vramTotalMiB = vramTotalBytes !== null ? vramTotalBytes / BYTES_PER_MIB : null;
-  let vramUsedBytes = parseStrictNumber(selected['VRAM Total Used Memory (B)'], { min: 0 });
+  let vramUsedBytes = parseStrictNumber(selected['VRAM Total Used Memory (B)'], BOUNDS_MIN_0);
   if (vramUsedBytes !== null && vramTotalBytes !== null && vramUsedBytes > vramTotalBytes * 1.05) {
     vramUsedBytes = null;
   }
   const vramUsedMiB = vramUsedBytes !== null ? vramUsedBytes / BYTES_PER_MIB : null;
-  const gpuBusyPercent = parseStrictNumber(selected['GPU use (%)'], {
-    min: 0,
-    max: RX7800XT_CONSTANTS.MAX_VALID_BUSY_PERCENT,
-  });
+  const gpuBusyPercent = parseStrictNumber(selected['GPU use (%)'], BOUNDS_BUSY_PCT);
 
   return {
     edgeTempC,
@@ -1182,7 +1259,13 @@ export async function readProcMeminfo(procMeminfoPath = '/proc/meminfo') {
     pos = end + 1;
     if (trimmed.length < 10) continue;
     const firstCh = trimmed.charCodeAt(0);
-    if (firstCh !== 77 && firstCh !== 83) continue; // 'M' or 'S'
+    if (firstCh === 77) { // 'M'
+      if (!trimmed.startsWith('MemTotal:') && !trimmed.startsWith('MemAvailable:')) continue;
+    } else if (firstCh === 83) { // 'S'
+      if (!trimmed.startsWith('SwapTotal:') && !trimmed.startsWith('SwapFree:')) continue;
+    } else {
+      continue;
+    }
     const match = RE_MEMINFO_LINE.exec(trimmed);
     if (!match) continue;
     const key = match[1];
@@ -1267,12 +1350,9 @@ export function computePowerEfficiency(params = {}) {
     jpyPerKwh = RX7800XT_CONSTANTS.DEFAULT_JPY_PER_KWH,
   } = params && typeof params === 'object' ? params : {};
   const validRate =
-    parseStrictNumber(jpyPerKwh, { min: 0 }) ?? RX7800XT_CONSTANTS.DEFAULT_JPY_PER_KWH;
-  const validPowerW = parseStrictNumber(powerW, {
-    min: 0,
-    max: RX7800XT_CONSTANTS.MAX_VALID_POWER_W,
-  });
-  const validTps = parseStrictNumber(tokensPerSec, { min: 0 });
+    parseStrictNumber(jpyPerKwh, BOUNDS_MIN_0) ?? RX7800XT_CONSTANTS.DEFAULT_JPY_PER_KWH;
+  const validPowerW = parseStrictNumber(powerW, BOUNDS_POWER_W);
+  const validTps = parseStrictNumber(tokensPerSec, BOUNDS_MIN_0);
 
   const jpyPerHour =
     validPowerW !== null ? roundOrNull((validPowerW / 1000) * validRate, 4) : null;
@@ -1302,7 +1382,22 @@ export function computePowerEfficiency(params = {}) {
  * @param {string[]} args
  * @returns {Promise<{ stdout: string, stderr: string }>}
  */
+let cachedRocmCliEnv = null;
+let cachedRocmCliKey = '';
+let cachedRocmCliAt = 0;
+const ROCM_CLI_ENV_TTL_MS = 60_000;
+
 function rocmCliEnv(baseEnv = process.env) {
+  const isDefaultEnv = baseEnv === process.env;
+  if (isDefaultEnv) {
+    const key = `${baseEnv.ROCM_PATH ?? ''} ${baseEnv.PATH ?? ''} ${baseEnv.LD_LIBRARY_PATH ?? ''} ${baseEnv.CUDA_HOME ?? ''} ${baseEnv.CUDA_PATH ?? ''}`;
+    const nowMs = Date.now();
+    if (cachedRocmCliEnv !== null && cachedRocmCliKey === key && nowMs - cachedRocmCliAt < ROCM_CLI_ENV_TTL_MS) {
+      return cachedRocmCliEnv;
+    }
+    cachedRocmCliKey = key;
+    cachedRocmCliAt = nowMs;
+  }
   const next = { ...baseEnv };
   const rocmRoots = [];
   if (typeof next.ROCM_PATH === 'string' && next.ROCM_PATH.trim()) rocmRoots.push(next.ROCM_PATH.trim());
@@ -1340,6 +1435,7 @@ function rocmCliEnv(baseEnv = process.env) {
     appendPath('LD_LIBRARY_PATH', path.join(root, 'lib64'));
     appendPath('LD_LIBRARY_PATH', path.join(root, 'lib'));
   }
+  if (isDefaultEnv) cachedRocmCliEnv = next;
   return next;
 }
 
@@ -1426,8 +1522,8 @@ async function defaultExecCommand(command, args, opts = {}) {
 
     proc.once('error', (err) => finish(err));
     proc.once('close', (code) => {
-      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
-      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      const stdout = stdoutChunks.length === 0 ? '' : stdoutChunks.length === 1 ? stdoutChunks[0].toString('utf8') : Buffer.concat(stdoutChunks, stdoutBytes).toString('utf8');
+      const stderr = stderrChunks.length === 0 ? '' : stderrChunks.length === 1 ? stderrChunks[0].toString('utf8') : Buffer.concat(stderrChunks).toString('utf8');
       if (code === 0) finish(null, { stdout, stderr });
       else finish(new Error(`${command} exited with code ${code}${stderr ? `: ${stderr.slice(0, 200)}` : ''}`));
     });
@@ -1734,7 +1830,7 @@ export function createLinuxRocmTelemetryReader({
         swap_used_mib: system.swapUsedMiB,
         zero_ssd_ok: system.zeroSsdCompliant,
         fail_closed: failClosed,
-        anomalies: uniqueAnomalies.slice(),
+        anomalies: uniqueAnomalies.length ? uniqueAnomalies.slice() : [],
       },
       health: {
         ok:
@@ -1744,7 +1840,7 @@ export function createLinuxRocmTelemetryReader({
           !vramOverCap &&
           system.zeroSsdCompliant,
         failClosed,
-        anomalies: uniqueAnomalies.slice(),
+        anomalies: uniqueAnomalies.length ? uniqueAnomalies.slice() : [],
       },
     };
   }

@@ -22,8 +22,10 @@
 #include <algorithm>
 #include <iterator>
 #include <map>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 
 // Loader fix: `fseek`/`ftell` are 32-bit on Windows by default (and the pack is 42.9 GB), and the 64-bit
@@ -143,7 +145,7 @@ bool sliced_pin_limit(uint64_t& limit, std::string& why) {
 
 std::vector<uint64_t> uniform_bounds(uint64_t bytes, uint64_t slice) {
     std::vector<uint64_t> b;
-    if (slice == 0) return b;
+    if (slice == 0 || bytes < slice) return b;
     b.reserve((size_t) (bytes / slice) + 1u);
     for (uint64_t off = 0; slice <= bytes - off; off += slice) b.push_back(off);
     if (!b.empty()) b.push_back(b.back() + slice);
@@ -311,6 +313,7 @@ int unregister_arena_ranges() {
     {
         std::lock_guard<std::mutex> lk(g_reg_mu);
         pending.swap(g_reg_starts);
+        g_reg_starts.shrink_to_fit();
     }
     int n = 0;
     for (void* p : pending)
@@ -622,7 +625,11 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
 
 PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, Deferred)
     : capacity(bytes), bounds_(bounds) {
-    if (bytes == 0 || bounds.size() < 2) return;
+    if (bytes == 0 || bounds.size() < 2) {
+        bounds_.clear();
+        bounds_.shrink_to_fit();
+        return;
+    }
     base = reserve(bytes, backing, note, std::string{}, 0, mapping_base, mapping_bytes,
                    /*numa_placeable=*/true);
     if (base != nullptr && mapping_base == nullptr) {
@@ -642,11 +649,13 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, De
 }
 
 void PinnedArena::register_slices(std::atomic<int>& ready) {
-    if (bounds_.size() < 2) {
+    if (bounds_.size() < 2 || bounds_.size() - 1 > (size_t) (INT_MAX - 1)) {
+        bounds_.clear();
+        bounds_.shrink_to_fit();
         ready.store(INT_MAX, std::memory_order_release);
         return;
     }
-    const int n = (int) bounds_.size() - 1;
+    const int n = (int) (bounds_.size() - 1);
     if (n > 0) slice_starts.reserve((size_t) n);
     int i = 0;
     for (; base != nullptr && i < n; ++i) {
@@ -664,7 +673,7 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
     }
     note = "cudaHostRegister per layer, pipelined with the load: " + std::to_string(registered_slices) + " of " +
            std::to_string(n) + " slices pinned; " + note;
-    if (i < n && base != nullptr) {   // the rest stays resident through the working-set lock, as the sliced fallback does
+    if (i < n && base != nullptr && registered_bytes < capacity) {   // the rest stays resident through the working-set lock, as the sliced fallback does
         if (backing == PageBacking::LargePages) {           // #779: large pages cannot be paged out: nothing to lock
             note = "large pages are resident without a lock; " + note;
         } else if (!env_arena_lock_disabled()) {
@@ -701,17 +710,50 @@ PinnedArena::~PinnedArena() {
             forget_registered_range(base);
         }
     }
+    (void) cudaGetLastError();
     release_alias_claims(alias_claims);
     release(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);
     base = nullptr;
     mapping_base = nullptr;
     mapping_bytes = 0;
+    capacity = 0;
+    registered_bytes = 0;
+    locked_bytes = 0;
+    slice_bytes = 0;
+    registered_slices = 0;
+    shared_state = nullptr;
+    pin_ranges.clear();
+    pin_ranges.shrink_to_fit();
+    locked_ranges.clear();
+    locked_ranges.shrink_to_fit();
+    slice_starts.clear();
+    slice_starts.shrink_to_fit();
+    bounds_.clear();
+    bounds_.shrink_to_fit();
+    alias_claims.clear();
+    alias_claims.shrink_to_fit();
 }
 
 LoadStats load_experts(const std::string& path, uint8_t* dst, uint64_t blob_bytes, uint64_t blobs_per_layer,
                        uint64_t layers, int threads, uint64_t chunk) {
-    std::vector<uint64_t> off((size_t) layers), n((size_t) layers, blobs_per_layer * blob_bytes);
-    for (uint64_t L = 0; L < layers; ++L) off[(size_t) L] = L * blobs_per_layer * blob_bytes;
+    if (layers > (std::numeric_limits<size_t>::max)() ||
+        (blob_bytes > 0 && blobs_per_layer > UINT64_MAX / blob_bytes)) {
+        LoadStats st;
+        st.ok = false;
+        st.seconds = -1.0;
+        st.error = "load_experts: layer byte size overflow";
+        return st;
+    }
+    const uint64_t layer_bytes = blobs_per_layer * blob_bytes;
+    if (layer_bytes > 0 && layers > UINT64_MAX / layer_bytes) {
+        LoadStats st;
+        st.ok = false;
+        st.seconds = -1.0;
+        st.error = "load_experts: total arena offset overflow";
+        return st;
+    }
+    std::vector<uint64_t> off((size_t) layers), n((size_t) layers, layer_bytes);
+    for (uint64_t L = 0; L < layers; ++L) off[(size_t) L] = L * layer_bytes;
     return load_experts_ranges(path, dst, off, n, threads, chunk);
 }
 
@@ -880,16 +922,43 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
                               const std::vector<uint64_t>& layer_bytes, int threads, uint64_t chunk,
                               const std::atomic<int>* ready, const PadMap* pad, bool drop_behind) {
     LoadStats st;
-    if (!dst || chunk == 0 || layer_off.size() != layer_bytes.size()) {
+    if (!dst || chunk == 0 || chunk > (std::numeric_limits<size_t>::max)() ||
+        layer_off.size() != layer_bytes.size()) {
         st.ok = false;
         st.seconds = -1.0;
         st.error = "load_experts_ranges: invalid destination, chunk size, or layer vector mismatch";
         return st;
     }
     const uint64_t layers = (uint64_t) layer_off.size();
+    if (pad != nullptr &&
+        (pad->dst_off.size() < layers || pad->blob.size() < layers || pad->stride.size() < layers)) {
+        st.ok = false;
+        st.seconds = -1.0;
+        st.error = "load_experts_ranges: pad map shorter than layer count";
+        return st;
+    }
     st.layers = layers;
     st.bytes = 0;
-    for (uint64_t b : layer_bytes) st.bytes += b;
+    for (size_t L = 0; L < layer_bytes.size(); ++L) {
+        const uint64_t off = layer_off[L];
+        const uint64_t b = layer_bytes[L];
+        if (b > UINT64_MAX - st.bytes || b > UINT64_MAX - off) {
+            st.ok = false;
+            st.seconds = -1.0;
+            st.error = "load_experts_ranges: layer offset or byte total overflow";
+            return st;
+        }
+#ifndef _WIN32
+        const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
+        if (off > max_off || b > max_off - off) {
+            st.ok = false;
+            st.seconds = -1.0;
+            st.error = "load_experts_ranges: POSIX file offset overflow";
+            return st;
+        }
+#endif
+        st.bytes += b;
+    }
     if (threads < 1) threads = 1;
     const int eff_threads = (layers == 0) ? 0 : (int) std::min<uint64_t>((uint64_t) threads, layers);
 
@@ -930,7 +999,11 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
         // Use default-initialized `new uint8_t[chunk]` (no zero-fill) since pread/fread overwrites every byte.
         // For the common packed arena (`pad == nullptr`), reads land directly in `dst + off + pos`, saving
         // `threads * chunk` heap allocation and a full-arena DDR5 memcpy pass.
-        std::unique_ptr<uint8_t[]> buf(pad != nullptr ? new uint8_t[(size_t) chunk] : nullptr);
+        std::unique_ptr<uint8_t[]> buf(pad != nullptr ? new (std::nothrow) uint8_t[(size_t) chunk] : nullptr);
+        if (pad != nullptr && !buf) {
+            record_error("load_experts_ranges: failed to allocate pad staging buffer");
+            return;
+        }
 #ifdef _WIN32
         // One handle per thread, seeked once per layer: a shared handle would need a lock around the seek and
         // would serialise the very thing the threads are here to parallelise.  `fread` on a `FILE*` rather than
@@ -1064,16 +1137,31 @@ inline uint64_t align_down_zen5_cl(uint64_t n) {
     return n & ~(kPinnedZen5CacheLine - 1ULL);
 }
 
+inline cudaError_t sync_stream_query_first(cudaStream_t s) noexcept {
+    const cudaError_t q = cudaStreamQuery(s);
+    if (q == cudaSuccess) return cudaSuccess;
+    if (q != cudaErrorNotReady) {
+        (void) cudaGetLastError();
+        return q;
+    }
+    const cudaError_t se = cudaStreamSynchronize(s);
+    if (se != cudaSuccess) (void) cudaGetLastError();
+    return se;
+}
+
 }  // namespace
 
 StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk, int iters) {
     StreamStats st;
-    st.bytes = bytes * (uint64_t) iters;
     st.chunk = chunk;
-    if (!src || chunk == 0 || bytes < chunk || iters <= 0) {
+    if (!src || chunk == 0 || bytes < chunk || iters <= 0 ||
+        chunk > (std::numeric_limits<size_t>::max)() ||
+        bytes > UINT64_MAX / (uint64_t) iters) {
+        st.bytes = 0;
         st.seconds = -1.0;
         return st;
     }
+    st.bytes = bytes * (uint64_t) iters;
     if (pinned_universal_async_prefetch_enabled()) {
         // Double-buffered async H2D copy-stream overlap, capped at <= 52 MiB total device window
         // (2 x <= 26 MiB) and 64-byte Zen 5 cache-line aligned transfer chunks; format-agnostic byte accounting.
@@ -1090,6 +1178,7 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
             e = cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking);
         }
         if (e != cudaSuccess) {
+            (void) cudaGetLastError();
             for (int i = 0; i < 2; ++i) {
                 if (streams[i]) (void) cudaStreamDestroy(streams[i]);
             }
@@ -1109,7 +1198,7 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
         }
         for (int i = 0; i < 2; ++i) {
             if (!warm_used[i]) continue;
-            const cudaError_t se = cudaStreamSynchronize(streams[i]);
+            const cudaError_t se = sync_stream_query_first(streams[i]);
             if (e == cudaSuccess && se != cudaSuccess) e = se;
         }
 
@@ -1126,9 +1215,10 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
         // Always drain every stream that received work before freeing dst_buf, even if a later async submit failed.
         for (int i = 0; i < 2; ++i) {
             if (!timed_used[i]) continue;
-            const cudaError_t se = cudaStreamSynchronize(streams[i]);
+            const cudaError_t se = sync_stream_query_first(streams[i]);
             if (e == cudaSuccess && se != cudaSuccess) e = se;
         }
+        if (e != cudaSuccess) (void) cudaGetLastError();
         st.seconds = (e == cudaSuccess)
             ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
             : -1.0;
@@ -1141,13 +1231,15 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
     uint8_t* dst = nullptr;
     cudaStream_t s{};
     if (cudaMalloc(&dst, (size_t) chunk) != cudaSuccess) {
+        (void) cudaGetLastError();
         std::fprintf(stderr, "stream_bandwidth: cudaMalloc failed for %llu B\n", (unsigned long long) chunk);
         st.seconds = -1.0;
         return st;
     }
     // Non-blocking stream avoids implicit serialization with the legacy default stream on CUDA and ROCm/HIP.
     if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
-        cudaFree(dst);
+        (void) cudaGetLastError();
+        (void) cudaFree(dst);
         st.seconds = -1.0;
         return st;
     }
@@ -1160,7 +1252,7 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
         if (e == cudaSuccess) warm_launched = true;
     }
     if (warm_launched) {
-        const cudaError_t se_warm = cudaStreamSynchronize(s);
+        const cudaError_t se_warm = sync_stream_query_first(s);
         if (e == cudaSuccess && se_warm != cudaSuccess) e = se_warm;
     }
 
@@ -1174,15 +1266,16 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
     }
     // Always drain stream before freeing dst when work was submitted, even if a later async submit failed.
     if (timed_launched) {
-        const cudaError_t se = cudaStreamSynchronize(s);
+        const cudaError_t se = sync_stream_query_first(s);
         if (e == cudaSuccess && se != cudaSuccess) e = se;
     }
+    if (e != cudaSuccess) (void) cudaGetLastError();
     st.seconds = (e == cudaSuccess)
         ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
         : -1.0;
 
-    cudaStreamDestroy(s);
-    cudaFree(dst);
+    (void) cudaStreamDestroy(s);
+    (void) cudaFree(dst);
     return st;
 }
 

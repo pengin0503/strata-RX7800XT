@@ -122,26 +122,27 @@ private:
         if (ring_count_ < cap) ++ring_count_;
     }
 
-    int32_t ring_from_back(size_t offset) const noexcept {
-        const size_t cap = ring_.size();
-        if (cap == 0) return 0;
-        const size_t off = (offset < cap) ? offset : (offset % cap);
-        const size_t idx = (ring_head_ > off) ? (ring_head_ - 1u - off) : (ring_head_ + cap - 1u - off);
+    int32_t ring_at_back(size_t offset, size_t cap) const noexcept {
+        const size_t idx = (ring_head_ > offset) ? (ring_head_ - 1u - offset) : (ring_head_ + cap - 1u - offset);
         return ring_[idx];
     }
 
     size_t detect_consecutive_ngram_loop() const noexcept {
         const size_t repeats = cfg_.min_consecutive_repeats;
-        if (repeats < 2 || cfg_.min_ngram == 0 || cfg_.min_ngram > cfg_.max_ngram) return 0;
+        const size_t cap = ring_.size();
+        if (cap == 0 || repeats < 2 || cfg_.min_ngram == 0 || cfg_.min_ngram > cfg_.max_ngram) return 0;
         const size_t max_possible_n = ring_count_ / repeats;
         if (cfg_.min_ngram > max_possible_n) return 0;
         const size_t upper_n = std::min(cfg_.max_ngram, max_possible_n);
+        const int32_t last_tok = ring_at_back(0, cap);
         for (size_t n = cfg_.min_ngram; n <= upper_n; ++n) {
+            if (ring_at_back(n, cap) != last_tok) continue;
             bool matched = true;
             for (size_t r = 1; r < repeats && matched; ++r) {
                 const size_t base_offset = r * n;
-                for (size_t i = 0; i < n; ++i) {
-                    if (ring_from_back(i) != ring_from_back(base_offset + i)) { matched = false; break; }
+                if (r > 1 && ring_at_back(base_offset, cap) != last_tok) { matched = false; break; }
+                for (size_t i = 1; i < n; ++i) {
+                    if (ring_at_back(i, cap) != ring_at_back(base_offset + i, cap)) { matched = false; break; }
                 }
             }
             if (matched) return n;
@@ -325,17 +326,21 @@ public:
         return allowed;
     }
 
+    static float sanitize_mask_val(float neg_inf) noexcept {
+        return (std::isnan(neg_inf) || (std::isinf(neg_inf) && neg_inf > 0.0f))
+                   ? -std::numeric_limits<float>::infinity() : neg_inf;
+    }
+
     size_t mask_top_k(const std::string_view* candidates,
                       float* logits,
                       size_t count,
                       float neg_inf = -std::numeric_limits<float>::infinity()) const noexcept {
         if (candidates == nullptr || logits == nullptr || count == 0) return 0;
-        const float mask_val = (std::isnan(neg_inf) || (std::isinf(neg_inf) && neg_inf > 0.0f))
-                                   ? -std::numeric_limits<float>::infinity() : neg_inf;
+        const float mask_val = sanitize_mask_val(neg_inf);
         const size_t limit = std::min(count, kMaxTopK);
         size_t allowed = 0;
         for (size_t i = 0; i < limit; ++i) {
-            if (is_token_allowed(candidates[i]) && !std::isnan(logits[i])) ++allowed;
+            if (!std::isnan(logits[i]) && is_token_allowed(candidates[i])) ++allowed;
             else logits[i] = mask_val;
         }
         for (size_t i = limit; i < count; ++i) logits[i] = mask_val;
@@ -345,8 +350,7 @@ public:
     size_t mask_top_k(const std::vector<std::string_view>& candidates,
                       std::vector<float>& logits,
                       float neg_inf = -std::numeric_limits<float>::infinity()) const noexcept {
-        const float mask_val = (std::isnan(neg_inf) || (std::isinf(neg_inf) && neg_inf > 0.0f))
-                                   ? -std::numeric_limits<float>::infinity() : neg_inf;
+        const float mask_val = sanitize_mask_val(neg_inf);
         const size_t n = std::min(candidates.size(), logits.size());
         const size_t allowed = mask_top_k(candidates.data(), logits.data(), n, mask_val);
         for (size_t i = n; i < logits.size(); ++i) logits[i] = mask_val;
@@ -502,6 +506,9 @@ private:
 
             case JsonExpect::InKeyString:
             case JsonExpect::InValueString:
+                if (st.u_hex_remaining == 0u && static_cast<uint8_t>(c) >= 0x20u && c != '"' && c != '\\') {
+                    return true;
+                }
                 if (st.u_hex_remaining > 0) {
                     if (!is_hex(c)) return false;
                     --st.u_hex_remaining;

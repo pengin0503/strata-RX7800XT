@@ -14,6 +14,7 @@ export const DEFAULT_LOCAL_RLHF_SETTINGS = Object.freeze({
 const VALID_VOTES = new Set(['A', 'B', 'tie']);
 const ROUTE_PREFIX = '/api/local-rlhf/';
 const MAX_BODY_BYTES = 1024 * 1024;
+const STAT_OPTS = { bigint: true };
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -31,6 +32,24 @@ function roundScore(value) {
     return 0;
   }
   return Math.round(value * 1e6) / 1e6;
+}
+
+function countNonEmptyLinesBuffer(buf) {
+  let count = 0;
+  let hasContent = false;
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i];
+    if (b === 10) {
+      if (hasContent) {
+        count += 1;
+        hasContent = false;
+      }
+    } else if (b !== 32 && b !== 9 && b !== 13 && b !== 11 && b !== 12) {
+      hasContent = true;
+    }
+  }
+  if (hasContent) count += 1;
+  return count;
 }
 
 export function normalizeLocalRlhfSettings(raw) {
@@ -105,37 +124,90 @@ export function createLocalRlhfStore(dataDir) {
   const settingsPath = path.join(resolvedDir, 'rlhf-settings.json');
   const preferencesPath = path.join(resolvedDir, 'preferences.jsonl');
 
+  let dirReady = false;
+  let cachedSettings = null;
+  let cachedSettingsIno = 0n;
+  let cachedSettingsSize = -1n;
+  let cachedSettingsMtimeNs = -1n;
+
+  let cachedPairCount = null;
+  let cachedPrefIno = 0n;
+  let cachedPrefSize = -1n;
+  let cachedPrefMtimeNs = -1n;
+
   function ensureDir() {
+    if (dirReady) return;
     fs.mkdirSync(resolvedDir, { recursive: true });
+    dirReady = true;
+  }
+
+  function safeStat(filePath) {
+    try {
+      return fs.statSync(filePath, STAT_OPTS);
+    } catch {
+      return null;
+    }
+  }
+
+  function writeWithDirRetry(fn) {
+    ensureDir();
+    try {
+      fn();
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        dirReady = false;
+        ensureDir();
+        fn();
+      } else {
+        throw err;
+      }
+    }
   }
 
   function loadSettings() {
-    if (!fs.existsSync(settingsPath)) {
-      return normalizeLocalRlhfSettings({});
+    const st = safeStat(settingsPath);
+    if (!st) {
+      cachedSettings = null;
+      return { ...DEFAULT_LOCAL_RLHF_SETTINGS };
+    }
+    if (
+      cachedSettings !== null &&
+      st.ino === cachedSettingsIno &&
+      st.size === cachedSettingsSize &&
+      st.mtimeNs === cachedSettingsMtimeNs
+    ) {
+      return { ...cachedSettings };
     }
     try {
-      const raw = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-      return normalizeLocalRlhfSettings(raw);
+      const normalized = normalizeLocalRlhfSettings(JSON.parse(fs.readFileSync(settingsPath, 'utf8')));
+      cachedSettings = normalized;
+      cachedSettingsIno = st.ino;
+      cachedSettingsSize = st.size;
+      cachedSettingsMtimeNs = st.mtimeNs;
+      return { ...normalized };
     } catch {
-      return normalizeLocalRlhfSettings({});
+      cachedSettings = null;
+      return { ...DEFAULT_LOCAL_RLHF_SETTINGS };
     }
   }
 
   function saveSettings(settings) {
-    ensureDir();
     const normalized = normalizeLocalRlhfSettings(settings);
-    fs.writeFileSync(
-      settingsPath,
-      `${JSON.stringify(normalized, null, 2)}\n`,
-      'utf8',
-    );
-    return normalized;
+    const payload = `${JSON.stringify(normalized, null, 2)}\n`;
+    writeWithDirRetry(() => fs.writeFileSync(settingsPath, payload, 'utf8'));
+    const st = safeStat(settingsPath);
+    if (st) {
+      cachedSettings = normalized;
+      cachedSettingsIno = st.ino;
+      cachedSettingsSize = st.size;
+      cachedSettingsMtimeNs = st.mtimeNs;
+    } else {
+      cachedSettings = null;
+    }
+    return { ...normalized };
   }
 
   function readPreferences() {
-    if (!fs.existsSync(preferencesPath)) {
-      return [];
-    }
     let content;
     try {
       content = fs.readFileSync(preferencesPath, 'utf8');
@@ -162,24 +234,38 @@ export function createLocalRlhfStore(dataDir) {
   }
 
   function countPairs() {
-    if (!fs.existsSync(preferencesPath)) {
+    const st = safeStat(preferencesPath);
+    if (!st) {
+      cachedPairCount = null;
       return 0;
     }
-    let content;
+    if (
+      cachedPairCount !== null &&
+      st.ino === cachedPrefIno &&
+      st.size === cachedPrefSize &&
+      st.mtimeNs === cachedPrefMtimeNs
+    ) {
+      return cachedPairCount;
+    }
+    if (st.size === 0n) {
+      cachedPairCount = 0;
+      cachedPrefIno = st.ino;
+      cachedPrefSize = 0n;
+      cachedPrefMtimeNs = st.mtimeNs;
+      return 0;
+    }
+    let buf;
     try {
-      content = fs.readFileSync(preferencesPath, 'utf8');
+      buf = fs.readFileSync(preferencesPath);
     } catch {
+      cachedPairCount = null;
       return 0;
     }
-    if (!content.trim()) {
-      return 0;
-    }
-    let count = 0;
-    for (const line of content.split('\n')) {
-      if (line.trim().length > 0) {
-        count += 1;
-      }
-    }
+    const count = countNonEmptyLinesBuffer(buf);
+    cachedPairCount = count;
+    cachedPrefIno = st.ino;
+    cachedPrefSize = st.size;
+    cachedPrefMtimeNs = st.mtimeNs;
     return count;
   }
 
@@ -248,13 +334,31 @@ export function createLocalRlhfStore(dataDir) {
       record.metadata = entry.metadata;
     }
 
-    ensureDir();
-    fs.appendFileSync(preferencesPath, `${JSON.stringify(record)}\n`, 'utf8');
+    const prevCount = cachedPairCount !== null ? countPairs() : null;
+    const line = `${JSON.stringify(record)}\n`;
+    writeWithDirRetry(() => fs.appendFileSync(preferencesPath, line, 'utf8'));
+
+    let pairCount;
+    if (prevCount !== null) {
+      const st = safeStat(preferencesPath);
+      if (st) {
+        pairCount = prevCount + 1;
+        cachedPairCount = pairCount;
+        cachedPrefIno = st.ino;
+        cachedPrefSize = st.size;
+        cachedPrefMtimeNs = st.mtimeNs;
+      } else {
+        cachedPairCount = null;
+        pairCount = countPairs();
+      }
+    } else {
+      pairCount = countPairs();
+    }
 
     return {
       ok: true,
       entry: record,
-      pairCount: countPairs(),
+      pairCount,
     };
   }
 
@@ -356,7 +460,7 @@ function readJsonBody(req) {
     };
     const onEnd = () => {
       if (settled) return;
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      const raw = (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes)).toString('utf8').trim();
       if (!raw) {
         finish(resolve, {});
         return;
@@ -385,6 +489,18 @@ function readJsonBody(req) {
   });
 }
 
+function extractUrlPath(rawUrl) {
+  if (typeof rawUrl === 'string' && rawUrl.startsWith('/') && !rawUrl.startsWith('//') && !rawUrl.includes('..')) {
+    let end = rawUrl.length;
+    const q = rawUrl.indexOf('?');
+    if (q !== -1 && q < end) end = q;
+    const h = rawUrl.indexOf('#');
+    if (h !== -1 && h < end) end = h;
+    return rawUrl.slice(0, end);
+  }
+  return new URL(rawUrl || '/', 'http://localhost').pathname;
+}
+
 function sendJson(res, statusCode, payload) {
   if (!res || res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
@@ -407,7 +523,7 @@ export function createLocalRlhfHandler(opts = {}) {
   return async function localRlhfHandler(req, res) {
     let urlPath;
     try {
-      urlPath = new URL(req.url || '/', 'http://localhost').pathname;
+      urlPath = extractUrlPath(req.url);
     } catch {
       return false;
     }

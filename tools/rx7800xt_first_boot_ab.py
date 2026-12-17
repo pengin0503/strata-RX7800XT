@@ -14,20 +14,34 @@ import argparse
 import dataclasses
 import json
 import math
-import os
 import sys
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-SCHEMA_VERSION = "1.0.0"
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from bench_rx7800xt_upstream_optin_ab import (  # noqa: E402
+    DEFAULT_MAX_REGRESSION_PCT as DEFAULT_ROLLBACK_REGRESSION_PCT,
+    DEFAULT_MIN_GAIN_PCT as DEFAULT_PROMOTE_MIN_GAIN_PCT,
+    FORBIDDEN_ENV_KEYS as FORBIDDEN_SET_FLAGS,
+    SCHEMA_VERSION,
+    TARGET_PLATFORM,
+    VERDICT_HOLD,
+    VERDICT_PROMOTE,
+    VERDICT_ROLLBACK,
+    classify_delta_verdict,
+    write_json_atomic,
+)
+
 TASK_ID = "R33-T9"
 TASK_DATE = "2026-12-09"
 
 # Hardware & Invariant Constants (AMD Radeon RX 7800 XT / gfx1101 / Win11 WDDM)
-GPU_NAME = "AMD Radeon RX 7800 XT"
-GPU_ARCH = "gfx1101"
+GPU_NAME = TARGET_PLATFORM["gpu"]
+GPU_ARCH = TARGET_PLATFORM["arch"]
 VRAM_TOTAL_GIB = 16.0
 VRAM_WDDM_CAP_GIB = 14.50
 VRAM_WDDM_CAP_MIB = 14848  # 14.50 * 1024 MiB
@@ -47,9 +61,6 @@ IO_READ_MAX = 0.0
 T_MEM_MAX_C = 84.0
 TDR_COUNT_MAX = 0
 
-# Verdict Thresholds & Strings
-DEFAULT_PROMOTE_MIN_GAIN_PCT = 0.5
-DEFAULT_ROLLBACK_REGRESSION_PCT = -1.0
 DEFAULT_REPEATS = 3
 DEFAULT_TURNS_PER_TASK = 20
 DEFAULT_TOKENS_PER_TURN = 512
@@ -60,10 +71,6 @@ SPRINT_REPEATS = 1
 SPRINT_TURNS_PER_TASK = 4
 SPRINT_TOKENS_PER_TURN = 256
 SPRINT_CTX = 32768
-
-VERDICT_PROMOTE = "PROMOTE"
-VERDICT_HOLD = "HOLD"
-VERDICT_ROLLBACK = "ROLLBACK"
 
 # Phase-2 Ladder Tiers (strictly ordered)
 TIER_FOUNDATION_ZERO_KLD = "FOUNDATION_ZERO_KLD"
@@ -81,7 +88,6 @@ TIER_RANK: Dict[str, int] = {tier: idx for idx, tier in enumerate(TIER_ORDER)}
 
 # Forbidden Flags
 FORBIDDEN_ENABLED_FLAGS: Tuple[str, ...] = ("STRATA_KV_FP8", "STRATA_HC_Q8", "STRATA_HIP_GRAPH")
-FORBIDDEN_SET_FLAGS: Tuple[str, ...] = ("STRATA_DRIVE_TEMP",)
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "enable", "enabled"})
 
 
@@ -104,9 +110,7 @@ class LadderStep:
 
 
 # Canonical Phase-2 ladder: 15 HIP prototypes (9 R31 + 2 R32 + 4 R33) + 2 runtime opt-in flags.
-# (flag_id, env_var, round_id, layer, tier, expected_delta_kld, mutex_group, description)
 _RAW_LADDER_SPECS: Tuple[Tuple[str, str, str, str, str, float, Optional[str], str], ...] = (
-    # Tier 1: FOUNDATION_ZERO_KLD (delta_kld == 0.0)
     ("W32_SWIZZLE_LDS_GEMV", "STRATA_W32_SWIZZLE_LDS_GEMV", "R31", "hip", TIER_FOUNDATION_ZERO_KLD, 0.0, None, "Wave32 bank-conflict-free LDS swizzled GEMV microkernel."),
     ("W32_DPP_RMSNORM_FUSED", "STRATA_W32_DPP_RMSNORM_FUSED", "R31", "hip", TIER_FOUNDATION_ZERO_KLD, 0.0, None, "Wave32 DPP reduction fused RMSNorm kernel."),
     ("W32_SUBWARP_MOE_ROUTER", "STRATA_W32_SUBWARP_MOE_ROUTER", "R31", "hip", TIER_FOUNDATION_ZERO_KLD, 0.0, None, "Wave32 sub-warp top-k MoE router dispatch without LDS stalls."),
@@ -115,16 +119,13 @@ _RAW_LADDER_SPECS: Tuple[Tuple[str, str, str, str, str, float, Optional[str], st
     ("W32_PLE_ZERO_COPY_STREAM", "STRATA_W32_PLE_ZERO_COPY_STREAM", "R32", "hip", TIER_FOUNDATION_ZERO_KLD, 0.0, None, "Pinned DDR5 PLE zero-copy streaming with strict 0-SSD."),
     ("W32_FUSED_GATE_PREFETCH", "STRATA_W32_FUSED_GATE_PREFETCH", "R33", "hip", TIER_FOUNDATION_ZERO_KLD, 0.0, None, "Wave32 fused SiLU gate-up projection with next-tile prefetch."),
     ("ZRGDN_RADIX_STATETIER", "STRATA_ZRGDN_RADIX_STATETIER", "R33", "hip", TIER_FOUNDATION_ZERO_KLD, 0.0, None, "Zero-redundancy GDN radix prefix state tiering across VRAM/RAM."),
-    # Tier 2: MALL_SPEC (MALL residency & speculative decoding)
     ("MALL_PINNED_HOT_EXPERTS", "STRATA_MALL_PINNED_HOT_EXPERTS", "R31", "hip", TIER_MALL_SPEC, 0.0, None, "64 MiB MALL residency pinning for hot MoE experts."),
     ("MALL_SPEC_DRAFT_TREE", "STRATA_MALL_SPEC_DRAFT_TREE", "R31", "hip", TIER_MALL_SPEC, 0.0, None, "MALL-resident speculative draft tree verification kernel."),
     ("MALL_QSA_PHOTON_INDEX", "STRATA_MALL_QSA_PHOTON_INDEX", "R32", "hip", TIER_MALL_SPEC, 0.0, None, "MALL-cached QSA Photon int8 sparse attention indexer."),
     ("MRCS_COUPLED_SPEC", "STRATA_MRCS_COUPLED_SPEC", "R33", "hip", TIER_MALL_SPEC, 0.0, None, "MALL-resident coupled speculative decode and target verification."),
-    # Tier 3: KV_QUANT (mutually exclusive codecs)
     ("OCTAVE_K3V4", "STRATA_OCTAVE_K3V4", "R31", "hip", TIER_KV_QUANT, 0.0006, "kv_quant_codec", "Octave K3/V4 asymmetric KV cache quantization kernel."),
     ("TURBOQUANT_POLAR_QJL", "STRATA_TURBOQUANT_POLAR_QJL", "R31", "hip", TIER_KV_QUANT, 0.0005, "kv_quant_codec", "TurboQuant Polar + QJL residual KV cache quantization kernel."),
     ("SBKV_SPECTRAL_TURBO", "STRATA_SBKV_SPECTRAL_TURBO", "R33", "hip", TIER_KV_QUANT, 0.0004, "kv_quant_codec", "Spectral-basis KV turbo compression with bounded KLD."),
-    # Tier 4: RUNTIME_OPTIN (Python / Node opt-in flags)
     ("STRATA_THINKING_BUDGET_V2", "STRATA_THINKING_BUDGET_V2", "R33", "runtime_optin", TIER_RUNTIME_OPTIN, 0.0, None, "Adaptive thinking-token budget controller v2 (Python/Node)."),
     ("STRATA_EG_STCS", "STRATA_EG_STCS", "R33", "runtime_optin", TIER_RUNTIME_OPTIN, 0.0, None, "Entropy-guided speculative token commitment scheduler (Python/Node)."),
 )
@@ -295,11 +296,15 @@ def check_forbidden_flags(
     for flag in FORBIDDEN_ENABLED_FLAGS:
         env_val = env_vars.get(flag)
         if is_flag_enabled(env_val) or flag in active_set:
-            violations.append(GateViolation(
-                code="FORBIDDEN_FLAG_ACTIVE", severity="HARD",
-                message=f"Forbidden flag {flag}=1 is active.",
-                observed=env_val if env_val is not None else "active", limit="0 / unset",
-            ))
+            violations.append(
+                GateViolation(
+                    code="FORBIDDEN_FLAG_ACTIVE",
+                    severity="HARD",
+                    message=f"Forbidden flag {flag}=1 is active.",
+                    observed=env_val if env_val is not None else "active",
+                    limit="0 / unset",
+                )
+            )
 
     for flag in FORBIDDEN_SET_FLAGS:
         if flag in env_vars and str(env_vars[flag]).strip() != "":
@@ -308,10 +313,15 @@ def check_forbidden_flags(
             obs = "active"
         else:
             continue
-        violations.append(GateViolation(
-            code="FORBIDDEN_FLAG_ACTIVE", severity="HARD",
-            message=f"Forbidden flag {flag} must be unset.", observed=obs, limit="unset",
-        ))
+        violations.append(
+            GateViolation(
+                code="FORBIDDEN_FLAG_ACTIVE",
+                severity="HARD",
+                message=f"Forbidden flag {flag} must be unset.",
+                observed=obs,
+                limit="unset",
+            )
+        )
     return violations
 
 
@@ -329,9 +339,11 @@ def check_mutual_exclusion(
 
     return [
         GateViolation(
-            code="MUTUAL_EXCLUSION_CONFLICT", severity="HARD",
+            code="MUTUAL_EXCLUSION_CONFLICT",
+            severity="HARD",
             message=f"Mutually exclusive flags in group '{grp}' are simultaneously active: {', '.join(members)}.",
-            observed=members, limit=f"<= 1 active flag in {grp}",
+            observed=members,
+            limit=f"<= 1 active flag in {grp}",
         )
         for grp, members in sorted(groups.items())
         if len(members) > 1
@@ -395,8 +407,7 @@ def compute_economics(
     tsw_delta = tsw_cand - tsw_base
     tsw_delta_pct = (tsw_delta / tsw_base) * 100.0
 
-    total_tokens = turns_per_task * tokens_per_turn
-    jpy_factor = (total_tokens / 3_600_000.0) * electricity_rate_jpy_per_kwh
+    jpy_factor = ((turns_per_task * tokens_per_turn) / 3_600_000.0) * electricity_rate_jpy_per_kwh
     base_jpy = (baseline.avg_power_w / baseline.effective_answer_tok_s) * jpy_factor
     cand_jpy = (candidate.avg_power_w / candidate.effective_answer_tok_s) * jpy_factor
 
@@ -418,6 +429,18 @@ def compute_economics(
     )
 
 
+def _sprint_cmd_parts(flag_id: str, sprint: bool) -> Tuple[str, int, str, str]:
+    step = STEP_BY_FLAG.get(flag_id)
+    env_var = step.env_var if step is not None else flag_id
+    ctx_val = SPRINT_CTX if sprint else DEFAULT_CTX
+    sprint_flags = (
+        f" --repeats {SPRINT_REPEATS} --turns {SPRINT_TURNS_PER_TASK} --max-tokens {SPRINT_TOKENS_PER_TURN}"
+        if sprint
+        else ""
+    )
+    return env_var, ctx_val, sprint_flags, (" --sprint" if sprint else "")
+
+
 def build_powershell_commands(
     flag_id: str,
     *,
@@ -428,8 +451,7 @@ def build_powershell_commands(
     sprint: bool = False,
 ) -> Dict[str, str]:
     """Emit exact PowerShell 7 command lines for real RX 7800 XT A/B execution."""
-    step = STEP_BY_FLAG.get(flag_id)
-    env_var = step.env_var if step is not None else flag_id
+    env_var, ctx_val, sprint_flags, eval_sprint = _sprint_cmd_parts(flag_id, sprint)
     cleanup = (
         f"Set-Location '{repo_root}'; "
         "$env:STRATA_HIP_GRAPH='0'; $env:STRATA_KV_FP8='0'; $env:STRATA_HC_Q8='0'; "
@@ -438,14 +460,7 @@ def build_powershell_commands(
         "Remove-Item Env:HSA_OVERRIDE_GFX_VERSION -ErrorAction SilentlyContinue"
     )
     reset_all = "; ".join(f"$env:{s.env_var}='0'" for s in PHASE2_LADDER)
-    ctx_val = SPRINT_CTX if sprint else DEFAULT_CTX
-    sprint_flags = (
-        f" --repeats {SPRINT_REPEATS} --turns {SPRINT_TURNS_PER_TASK} --max-tokens {SPRINT_TOKENS_PER_TURN}"
-        if sprint
-        else ""
-    )
     common = f"& '{bench_exe}' --model '{model_path}' --kv k8v4 --ctx {ctx_val} --baseline '{baseline_tag}'{sprint_flags}"
-    eval_sprint = " --sprint" if sprint else ""
     return {
         "baseline": f"pwsh -NoProfile -Command \"{cleanup}; {reset_all}; {common} --telemetry-hwinfo --json-out 'artifacts\\ab_{baseline_tag}.json'\"",
         "candidate": f"pwsh -NoProfile -Command \"{cleanup}; {reset_all}; $env:{env_var}='1'; {common} --candidate-flag '{env_var}' --telemetry-hwinfo --json-out 'artifacts\\ab_{flag_id}.json'\"",
@@ -464,21 +479,13 @@ def build_linux_rocm_commands(
     sprint: bool = False,
 ) -> Dict[str, str]:
     """Emit bash command lines for Ubuntu 24.04.5 LTS + ROCm 10.2 RX 7800 XT (gfx1101) A/B runs."""
-    step = STEP_BY_FLAG.get(flag_id)
-    env_var = step.env_var if step is not None else flag_id
+    env_var, ctx_val, sprint_flags, eval_sprint = _sprint_cmd_parts(flag_id, sprint)
     cleanup = (
         f"cd {repo_root} && unset STRATA_DRIVE_TEMP GPU_MAX_HW_QUEUES HSA_OVERRIDE_GFX_VERSION && "
         f"export HIP_VISIBLE_DEVICES={hip_device} STRATA_HIP_GRAPH=0 STRATA_KV_FP8=0 STRATA_HC_Q8=0"
     )
     reset_all = " ".join(f"{s.env_var}=0" for s in PHASE2_LADDER)
-    ctx_val = SPRINT_CTX if sprint else DEFAULT_CTX
-    sprint_flags = (
-        f" --repeats {SPRINT_REPEATS} --turns {SPRINT_TURNS_PER_TASK} --max-tokens {SPRINT_TOKENS_PER_TURN}"
-        if sprint
-        else ""
-    )
     common = f"{bench_exe} --model {model_path} --kv k8v4 --ctx {ctx_val} --baseline {baseline_tag}{sprint_flags}"
-    eval_sprint = " --sprint" if sprint else ""
     return {
         "baseline": f"{cleanup} && env {reset_all} {common} --json-out artifacts/ab_{baseline_tag}.json",
         "candidate": f"{cleanup} && env {reset_all} {env_var}=1 {common} --candidate-flag {env_var} --json-out artifacts/ab_{flag_id}.json",
@@ -505,19 +512,16 @@ def evaluate_ab_run(
     def _add(target: List[GateViolation], code: str, sev: str, msg: str, obs: Any, lim: Any) -> None:
         target.append(GateViolation(code=code, severity=sev, message=msg, observed=obs, limit=lim))
 
-    # 0. Non-finite metric safety gate (NaN/Inf must never silently pass thresholds)
-    finite_checks = (
+    for name, val in (
         ("kld", candidate.kld), ("kld_p99_9", candidate.kld_p99_9), ("top1", candidate.top1),
         ("vram_mib", candidate.vram_mib), ("ram_gib", candidate.ram_gib),
         ("pagefile_mib", candidate.pagefile_mib), ("io_read_mib", candidate.io_read_mib),
         ("t_mem_c", candidate.t_mem_c),
-    )
-    for name, val in finite_checks:
+    ):
         if not math.isfinite(val):
             _add(hard, "NON_FINITE_METRIC", "HARD", f"Metric {name} is non-finite ({val!r}).", val, "finite")
 
-    # 1-4. Threshold gates (only compare finite floats to avoid duplicate violations on Inf)
-    upper_gates = (
+    for code, obs, lim, msg in (
         ("KLD_GOLD_EXCEEDED", candidate.kld, GOLD_KLD_MAX, f"Gold KLD {candidate.kld:.6f} exceeds limit {GOLD_KLD_MAX}."),
         ("KLD_P999_EXCEEDED", candidate.kld_p99_9, GOLD_KLD_P999_MAX, f"KLD p99.9 {candidate.kld_p99_9:.4f} exceeds limit {GOLD_KLD_P999_MAX}."),
         ("VGPR_COUNT_EXCEEDED", candidate.vgpr_count, VGPR_COUNT_MAX, f"VGPR count {candidate.vgpr_count} exceeds limit {VGPR_COUNT_MAX}."),
@@ -527,30 +531,22 @@ def evaluate_ab_run(
         ("IO_READ_NONZERO", candidate.io_read_mib, IO_READ_MAX, f"Disk IO Read {candidate.io_read_mib:.2f} MiB violates 0-SSD invariant."),
         ("T_MEM_EXCEEDED", candidate.t_mem_c, T_MEM_MAX_C, f"Memory junction temperature {candidate.t_mem_c:.1f}°C exceeds {T_MEM_MAX_C:.1f}°C."),
         ("TDR_DETECTED", candidate.tdr_count, TDR_COUNT_MAX, f"WDDM TDR count {candidate.tdr_count} must be 0."),
-    )
-    for code, obs, lim, msg in upper_gates:
+    ):
         if math.isfinite(obs) and obs > lim:
             _add(hard, code, "HARD", msg, obs, lim)
 
     if math.isfinite(candidate.top1) and candidate.top1 < GOLD_TOP1_MIN:
-        _add(hard, "TOP1_ACCURACY_BELOW_FLOOR", "HARD",
-             f"Top-1 agreement {candidate.top1:.4f} below floor {GOLD_TOP1_MIN}.", candidate.top1, GOLD_TOP1_MIN)
+        _add(hard, "TOP1_ACCURACY_BELOW_FLOOR", "HARD", f"Top-1 agreement {candidate.top1:.4f} below floor {GOLD_TOP1_MIN}.", candidate.top1, GOLD_TOP1_MIN)
 
     if math.isfinite(candidate.ram_gib):
         if candidate.ram_gib > RAM_HARD_CAP_GIB:
-            _add(hard, "RAM_HARD_CAP_EXCEEDED", "HARD",
-                 f"RAM usage {candidate.ram_gib:.2f} GiB exceeds hard cap {RAM_HARD_CAP_GIB:.2f} GiB.",
-                 candidate.ram_gib, RAM_HARD_CAP_GIB)
+            _add(hard, "RAM_HARD_CAP_EXCEEDED", "HARD", f"RAM usage {candidate.ram_gib:.2f} GiB exceeds hard cap {RAM_HARD_CAP_GIB:.2f} GiB.", candidate.ram_gib, RAM_HARD_CAP_GIB)
         elif candidate.ram_gib > RAM_SOFT_CAP_GIB:
-            _add(soft, "RAM_SOFT_CAP_EXCEEDED", "SOFT",
-                 f"RAM usage {candidate.ram_gib:.2f} GiB exceeds soft target {RAM_SOFT_CAP_GIB:.2f} GiB (hard cap {RAM_HARD_CAP_GIB:.2f} GiB).",
-                 candidate.ram_gib, RAM_SOFT_CAP_GIB)
+            _add(soft, "RAM_SOFT_CAP_EXCEEDED", "SOFT", f"RAM usage {candidate.ram_gib:.2f} GiB exceeds soft target {RAM_SOFT_CAP_GIB:.2f} GiB (hard cap {RAM_HARD_CAP_GIB:.2f} GiB).", candidate.ram_gib, RAM_SOFT_CAP_GIB)
 
-    # 5. Forbidden flags & mutual exclusion
     hard.extend(check_forbidden_flags(candidate.env_vars, candidate.active_flags))
     hard.extend(check_mutual_exclusion(candidate.active_flags, candidate.env_vars))
 
-    # 6. Economics & composite verdict
     eff_turns = turns_per_task if turns_per_task is not None else (SPRINT_TURNS_PER_TASK if sprint else DEFAULT_TURNS_PER_TASK)
     eff_tokens = tokens_per_turn if tokens_per_turn is not None else (SPRINT_TOKENS_PER_TURN if sprint else DEFAULT_TOKENS_PER_TURN)
     economics = compute_economics(
@@ -560,17 +556,25 @@ def evaluate_ab_run(
         electricity_rate_jpy_per_kwh=electricity_rate_jpy_per_kwh,
     )
 
-    if hard:
-        verdict = VERDICT_ROLLBACK
-    elif economics.effective_answer_tok_s_delta_pct < rollback_regression_pct:
-        _add(hard, "THROUGHPUT_REGRESSION", "HARD",
-             f"effective_answer_tok_s delta {economics.effective_answer_tok_s_delta_pct:.2f}% regressed below {rollback_regression_pct:.2f}%.",
-             economics.effective_answer_tok_s_delta_pct, rollback_regression_pct)
-        verdict = VERDICT_ROLLBACK
-    elif soft or economics.effective_answer_tok_s_delta_pct < promote_min_gain_pct:
-        verdict = VERDICT_HOLD
-    else:
-        verdict = VERDICT_PROMOTE
+    if not hard and economics.effective_answer_tok_s_delta_pct < rollback_regression_pct:
+        _add(
+            hard,
+            "THROUGHPUT_REGRESSION",
+            "HARD",
+            f"effective_answer_tok_s delta {economics.effective_answer_tok_s_delta_pct:.2f}% regressed below {rollback_regression_pct:.2f}%.",
+            economics.effective_answer_tok_s_delta_pct,
+            rollback_regression_pct,
+        )
+
+    verdict = classify_delta_verdict(
+        economics.effective_answer_tok_s_delta_pct,
+        min_gain_pct=promote_min_gain_pct,
+        max_regression_pct=rollback_regression_pct,
+        has_hard_failure=bool(hard),
+        has_soft_failure=bool(soft),
+        hard_verdict=VERDICT_ROLLBACK,
+        strict_regression=True,
+    )
 
     return ABVerdictReport(
         flag_id=flag_id,
@@ -595,10 +599,7 @@ def build_hardware_free_simulation(target_step: Optional[str] = None, *, sprint:
         selected_steps = list(PHASE2_LADDER)
 
     base_env = {"STRATA_HIP_GRAPH": "0", "STRATA_KV_FP8": "0", "STRATA_HC_Q8": "0"}
-    base_metrics = RunMetrics(
-        effective_answer_tok_s=48.0, avg_power_w=198.0, vram_mib=14120.0,
-        ram_gib=19.8, env_vars=dict(base_env),
-    )
+    base_metrics = RunMetrics(effective_answer_tok_s=48.0, avg_power_w=198.0, vram_mib=14120.0, ram_gib=19.8, env_vars=dict(base_env))
 
     ab_results: List[Dict[str, Any]] = []
     step_commands: Dict[str, Dict[str, str]] = {}
@@ -628,6 +629,9 @@ def build_hardware_free_simulation(target_step: Optional[str] = None, *, sprint:
         if s.layer == "hip":
             hip_by_round[s.round_id] = hip_by_round.get(s.round_id, 0) + 1
 
+    repeats = SPRINT_REPEATS if sprint else DEFAULT_REPEATS
+    turns = SPRINT_TURNS_PER_TASK if sprint else DEFAULT_TURNS_PER_TASK
+    toks = SPRINT_TOKENS_PER_TURN if sprint else DEFAULT_TOKENS_PER_TURN
     status = "PASS" if (ladder_valid and all(r["verdict"] == VERDICT_PROMOTE for r in ab_results)) else "FAIL"
     return {
         "schema_version": SCHEMA_VERSION,
@@ -664,15 +668,11 @@ def build_hardware_free_simulation(target_step: Optional[str] = None, *, sprint:
         "ab_results": ab_results,
         "run_budget": {
             "sprint": sprint,
-            "repeats": SPRINT_REPEATS if sprint else DEFAULT_REPEATS,
-            "turns_per_task": SPRINT_TURNS_PER_TASK if sprint else DEFAULT_TURNS_PER_TASK,
-            "tokens_per_turn": SPRINT_TOKENS_PER_TURN if sprint else DEFAULT_TOKENS_PER_TURN,
+            "repeats": repeats,
+            "turns_per_task": turns,
+            "tokens_per_turn": toks,
             "ctx": SPRINT_CTX if sprint else DEFAULT_CTX,
-            "total_tokens_per_arm": (
-                SPRINT_REPEATS * SPRINT_TURNS_PER_TASK * SPRINT_TOKENS_PER_TURN
-                if sprint
-                else DEFAULT_REPEATS * DEFAULT_TURNS_PER_TASK * DEFAULT_TOKENS_PER_TURN
-            ),
+            "total_tokens_per_arm": repeats * turns * toks,
         },
         "powershell_plan": {
             "baseline_command": build_powershell_commands(selected_steps[0].flag_id, sprint=sprint)["baseline"],
@@ -681,29 +681,12 @@ def build_hardware_free_simulation(target_step: Optional[str] = None, *, sprint:
     }
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
 def _load_metrics_json(path: Path) -> RunMetrics:
     return RunMetrics.from_dict(json.loads(path.read_text(encoding="utf-8-sig")))
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="RX 7800 XT First-Boot Automated A/B & 1-Flag-Per-PR Gate Runner (R33-T9)."
-    )
+    parser = argparse.ArgumentParser(description="RX 7800 XT First-Boot Automated A/B & 1-Flag-Per-PR Gate Runner (R33-T9).")
     parser.add_argument("--hardware-free", action="store_true", help="Run deterministic hardware-free simulation across the Phase-2 ladder.")
     parser.add_argument("--dry-run", action="store_true", help="Dry-run mode without invoking real RX 7800 XT binaries.")
     parser.add_argument("--json", action="store_true", dest="emit_json", help="Emit structured JSON output to stdout.")
@@ -722,7 +705,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     def _write_json(payload: Dict[str, Any]) -> None:
         if args.json_out is not None:
-            _atomic_write_text(args.json_out, json.dumps(payload, indent=2) + "\n")
+            write_json_atomic(args.json_out, payload)
 
     if args.list_ladder:
         payload = {

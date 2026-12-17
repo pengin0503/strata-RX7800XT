@@ -2,7 +2,25 @@
 // RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) exclusive.
 #pragma once
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_mmvq_packed requires Wave32 on RX 7800 XT (gfx1101)");
+#endif
+
 namespace {
+
+inline cudaError_t mmvq_stream_sync(cudaStream_t s) {
+    const cudaError_t q = cudaStreamQuery(s);
+    if (q == cudaSuccess) return cudaSuccess;
+    if (q != cudaErrorNotReady) return q;
+    return cudaStreamSynchronize(s);
+}
+
+inline cudaError_t mmvq_event_sync(cudaEvent_t e) {
+    const cudaError_t q = cudaEventQuery(e);
+    if (q == cudaSuccess) return cudaSuccess;
+    if (q != cudaErrorNotReady) return q;
+    return cudaEventSynchronize(e);
+}
 
 void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0) {
@@ -180,14 +198,23 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
     return registry;
 }
 
+inline int q8p_persist_grid() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e_grid = std::getenv("STRATA_Q8P_GRID");
+        const int parsed = (e_grid && !mmvq_env_disabled(e_grid)) ? mmvq_parse_env_int(e_grid, 0) : 0;
+        v = parsed > 0 ? parsed : (dev_class() == 4 ? 720 : Q8P_PERSIST_GRID);
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
     if (w.n_in <= 0 || w.n_out <= 0) return;
     const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
-    const char* e_grid = std::getenv("STRATA_Q8P_GRID");
-    const int v_grid = (e_grid && !mmvq_env_disabled(e_grid)) ? mmvq_parse_env_int(e_grid, 0) : 0;
-    const int q8p_grid = v_grid > 0 ? v_grid : (dev_class() == 4 ? 720 : Q8P_PERSIST_GRID);
-    const int grid = persist ? (std::min)(w.n_out, q8p_grid) : w.n_out;
+    const int grid = persist ? (std::min)(w.n_out, q8p_persist_grid()) : w.n_out;
     if (grid <= 0) return;
     if (s26_tsum_on())
         native_q8_0_packed_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out,
@@ -285,9 +312,15 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 int g_q6p_grid_override = 0;   // the self-test's grid sweep (STRATA_Q6P_SELFTEST=2)
 int q6p_grid() {
     if (g_q6p_grid_override > 0) return g_q6p_grid_override;
-    const char* v = std::getenv("STRATA_Q6P_GRID");
-    const int g = (v && !mmvq_env_disabled(v)) ? mmvq_parse_env_int(v, 0) : 0;
-    return g > 0 ? g : (dev_class() == 4 ? 720 : 640);
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_Q6P_GRID");
+        const int g = (e && !mmvq_env_disabled(e)) ? mmvq_parse_env_int(e, 0) : 0;
+        v = g > 0 ? g : (dev_class() == 4 ? 720 : 640);
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v;
 }
 
 template<int NCOLS, bool TS = false>
@@ -657,6 +690,7 @@ bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* wha
     if (!q8_sm60_on() || !weights || !native_q8_0_packed_eligible(n_in, n_out)) return false;
     if (q8_packed_registry().count(weights)) return true;
     const std::size_t count = std::size_t(n_in / 32) * std::size_t(n_out);
+    if (count == 0) return false;
     const std::size_t bytes = count * 34;
     void* packed = nullptr;
     if (cudaMalloc(&packed, bytes) != cudaSuccess) {
@@ -668,7 +702,7 @@ bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* wha
     auto* qs = static_cast<int8_t*>(packed);
     auto* d = reinterpret_cast<half*>(qs + std::size_t(n_in) * n_out);
     q8sm60::pack_kernel<<<unsigned((count + 255) / 256), 256>>>(static_cast<const Q80Block*>(weights), qs, d, count);
-    if (cudaDeviceSynchronize() != cudaSuccess) {
+    if (mmvq_stream_sync(nullptr) != cudaSuccess) {
         cudaGetLastError();
         cudaFree(packed);
         std::fprintf(stderr, "strata q8 sm60: packing the %s failed; it keeps the GGUF layout\n", what);
@@ -685,6 +719,7 @@ bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* wha
 } // namespace
 
 void native_q8_0_sm60_release(const void* weights) {
+    if (!weights) return;
     auto& owned = q8_sm60_owned();
     const auto it = owned.find(weights);
     if (it == owned.end()) return;
@@ -694,6 +729,7 @@ void native_q8_0_sm60_release(const void* weights) {
 }
 
 void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out) {
+    if (!gguf_blocks || !out || n_in <= 0 || n_out <= 0 || (n_in % 32) != 0) return;
     const auto* blocks = static_cast<const Q80Block*>(gguf_blocks);
     auto* qs = static_cast<int8_t*>(out);
     auto* d = reinterpret_cast<half*>(qs + std::size_t(n_in) * n_out);
@@ -713,7 +749,7 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
         Q8Packed{qs, reinterpret_cast<const half*>(qs + std::size_t(n_in) * n_out), n_in, n_out};
 }
 
-void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
+void native_q8_0_packed_unregister(const void* gguf_weights) { if (!gguf_weights) return; q8_packed_registry().erase(gguf_weights); }
 
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what) {
 #if defined(__HIPCC__)
@@ -846,7 +882,7 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
             native_q6_k_mmvq(weights, dx, (float*) ya, n_in, n_out, nc, s);
             g_q6_bypass = false;
             native_q6_k_mmvq(weights, dx, (float*) yb, n_in, n_out, nc, s);
-            cudaStreamSynchronize(s);
+            mmvq_stream_sync(s);
             cudaMemcpy(a.data(), ya, std::size_t(nc) * n_out * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(c.data(), yb, std::size_t(nc) * n_out * 4, cudaMemcpyDeviceToHost);
             same = same && std::memcmp(a.data(), c.data(), std::size_t(nc) * n_out * 4) == 0;
@@ -862,7 +898,7 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
                     cudaEventRecord(e0, s);
                     for (int it = 0; it < 5; ++it) native_q6_k_mmvq(weights, dx, (float*) (cand ? yb : ya), n_in, n_out, nc, s);
                     cudaEventRecord(e1, s);
-                    cudaEventSynchronize(e1);
+                    mmvq_event_sync(e1);
                     float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
                     (cand ? tc : tb).push_back(ms * 1000.0f / 5);
                 }
@@ -883,7 +919,7 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
                         cudaEventRecord(e0, s);
                         for (int it = 0; it < 5; ++it) native_q6_k_mmvq(weights, dx, (float*) yb, n_in, n_out, nc, s);
                         cudaEventRecord(e1, s);
-                        cudaEventSynchronize(e1);
+                        mmvq_event_sync(e1);
                         float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
                         tc.push_back(ms * 1000.0f / 5);
                     }
@@ -910,7 +946,7 @@ __global__ __launch_bounds__(128) void swift_q6_pack_rows_kernel(uint32_t* words
     static_assert(swift_q6_pack::vocab % swift_pack_rows_per_block == 0);
     __shared__ alignas(16) uint32_t raw[swift_pack_rows_per_block][nw];
     const int group = int(threadIdx.x) >> 5, lane = int(threadIdx.x) & 31;
-    auto* dst = words + (blockIdx.x * swift_pack_rows_per_block + group) * nw;
+    auto* dst = words + (std::size_t(blockIdx.x) * swift_pack_rows_per_block + std::size_t(group)) * std::size_t(nw);
     // Each row is disjoint. The one barrier freezes all original blocks
     // in LDS before any lane writes to the same raw/packed allocation.
     for (int i = lane; i < nw; i += 32) raw[group][i] = dst[i];
@@ -924,17 +960,35 @@ __global__ __launch_bounds__(128) void swift_q6_pack_rows_kernel(uint32_t* words
 }  // namespace
 #endif
 
+namespace {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+bool swift_q6_is_gfx1101_wave32() {
+    static std::atomic<int8_t> per_dev[64] = {};
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void)hipGetLastError();
+        return false;
+    }
+    int8_t cached = per_dev[dev].load(std::memory_order_relaxed);
+    if (cached == 0) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+        cached = (prop.warpSize == 32 && gfx_arch_is(prop.gcnArchName, "gfx1101")) ? 1 : -1;
+        per_dev[dev].store(cached, std::memory_order_relaxed);
+    }
+    return cached > 0;
+}
+#endif
+}  // namespace
+
 SwiftQ6Pack native_swift_q6_pack_rows(void* weights, int n_in, int n_out, bool act_cache) {
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
     if (!weights || (reinterpret_cast<uintptr_t>(weights) & 15u) ||
         !swift_q6_pack::shape(n_in, n_out) || !g_multi_exact) return SwiftQ6Pack::Unavailable;
-    int dev = -1;
-    hipDeviceProp_t prop{};
-    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) {
-        (void)hipGetLastError();
-        return SwiftQ6Pack::Unavailable;
-    }
-    if (prop.warpSize != 32 || !gfx_arch_is(prop.gcnArchName, "gfx1101")) return SwiftQ6Pack::Unavailable;
+    if (!swift_q6_is_gfx1101_wave32()) return SwiftQ6Pack::Unavailable;
     auto& registry = q6_packed_registry();
     if (auto it = registry.find(weights); it != registry.end()) {
         return it->second.swift_rows ? SwiftQ6Pack::Ready : SwiftQ6Pack::Unavailable;
@@ -956,10 +1010,16 @@ SwiftQ6Pack native_swift_q6_pack_rows(void* weights, int n_in, int n_out, bool a
         (void)cudaStreamDestroy(stream);
         return SwiftQ6Pack::Unavailable;
     }
-    swift_q6_pack_rows_kernel<<<unsigned(n_out / swift_pack_rows_per_block), 128, 0, stream>>>(
+    const int pack_blocks = n_out / swift_pack_rows_per_block;
+    if (pack_blocks <= 0) {
+        registry.erase(weights);
+        (void)cudaStreamDestroy(stream);
+        return SwiftQ6Pack::Unavailable;
+    }
+    swift_q6_pack_rows_kernel<<<unsigned(pack_blocks), 128, 0, stream>>>(
         static_cast<uint32_t*>(weights));
     const bool submitted = cudaGetLastError() == cudaSuccess;
-    const bool complete = cudaStreamSynchronize(stream) == cudaSuccess;
+    const bool complete = submitted && (mmvq_stream_sync(stream) == cudaSuccess);
     (void)cudaStreamDestroy(stream);
     if (!submitted || !complete) {
         registry.erase(weights);
@@ -979,6 +1039,7 @@ SwiftQ6Pack native_swift_q6_pack_rows(void* weights, int n_in, int n_out, bool a
 }
 
 void native_q6_k_unpack(const void* weights) {
+    if (!weights) return;
     auto& registry = q6_packed_registry();
     const auto found = registry.find(weights);
     if (found == registry.end()) return;

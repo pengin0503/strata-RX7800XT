@@ -21,6 +21,10 @@ static_assert(sizeof(RouterDedupGroup) == 16, "RouterDedupGroup must match Mix1D
 
 namespace {
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "q4_router.cu requires RDNA3 Wave32");
+#endif
+
 // Lock-free atomic env caches (zero per-layer std::getenv, zero static-const caching).
 inline bool q4_router_env_cached(std::atomic<int>& slot, const char* name, bool default_on) {
     const int c = slot.load(std::memory_order_relaxed);
@@ -206,6 +210,7 @@ __device__ __forceinline__ void router_softmax_topk_warp(
 
 __device__ __forceinline__ void router_build_dedup_plan(
     int tid, int NT, int top_k, int32_t* s_ids, uint8_t* s_rep, void* __restrict__ dedup_plan) {
+    if (top_k <= 0 || NT <= 0 || !dedup_plan) return;
     const int M = min(NT * top_k, kRouterDedupMaxSlots);
     if (tid < 64 && tid >= M) s_ids[tid] = -1;
     router_lds_barrier();
@@ -513,8 +518,8 @@ __global__ void __launch_bounds__(256, MAX_CHUNKS <= 8 ? 4 : 2) k_router(
     x += static_cast<size_t>(tok) * D;
     logits += static_cast<size_t>(tok) * E;
     sg += tok;
-    out_idx += tok * top_k;
-    out_w += tok * top_k;
+    out_idx += static_cast<size_t>(tok) * top_k;
+    out_w += static_cast<size_t>(tok) * top_k;
     ctr += tok;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const unsigned n_logit_blocks = static_cast<unsigned>(E >> 3);
@@ -572,6 +577,7 @@ __global__ void __launch_bounds__(256, 2) k_router_n(
     __shared__ int is_last;
     alignas(16) __shared__ int32_t s_ids[64];
     alignas(16) __shared__ uint8_t s_rep[64];
+    static_assert(sizeof(s_ids) + sizeof(s_rep) + sizeof(is_last) <= 65536u, "k_router_n exceeds RDNA3 64 KiB LDS");
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
     const unsigned n_logit_blocks = static_cast<unsigned>(E >> 3);
@@ -606,9 +612,9 @@ __global__ void __launch_bounds__(256, 2) k_router_n(
     __threadfence();
     if (warp < NT) {
         const int tok = warp;
-        const int base = tok * top_k;
-        int32_t* s_dst = (dedup_plan != nullptr && base < kRouterDedupMaxSlots) ? (s_ids + base) : nullptr;
-        const int s_rem = (s_dst != nullptr) ? (kRouterDedupMaxSlots - base) : 0;
+        const size_t base = static_cast<size_t>(tok) * top_k;
+        int32_t* s_dst = (dedup_plan != nullptr && base < static_cast<size_t>(kRouterDedupMaxSlots)) ? (s_ids + base) : nullptr;
+        const int s_rem = (s_dst != nullptr) ? (kRouterDedupMaxSlots - static_cast<int>(base)) : 0;
         router_softmax_topk_warp<MAX_CHUNKS>(
             logits + static_cast<size_t>(tok) * E, E, top_k, norm_topk, lane,
             out_idx + base, out_w + base, s_dst, s_rem, ctr, use_ctr && tok == 0);
@@ -719,6 +725,8 @@ void launch_router_fused(
     const WType* gate, const float* x, const WType* sgw, int E, int D, int top_k, bool norm_topk, int N,
     float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s, void* dedup_plan,
     int fast_router, int router_n) {
+    if (!gate || !x || !sgw || !logits || !sg || !idx || !w || !ctr) return;
+    if (!router_fused_shape_ok(E, D, top_k, N)) return;
     const bool fast = (fast_router >= 0) ? (fast_router != 0) : q4_router_env_d_router();
     const int ntk = norm_topk ? 1 : 0;
     const int gx = (E >> 3) + 1;
@@ -749,7 +757,7 @@ template <typename WType>
 void launch_gemv_pair(
     const WType* A, const WType* B, int rows_each, int D, const float* x, int N,
     float* out_a, float* out_b, cudaStream_t s, int fast_router, int router_n) {
-    if (rows_each <= 0 || N <= 0) return;
+    if (!A || !B || !x || !out_a || !out_b || rows_each <= 0 || D <= 0 || (D & 3) != 0 || N <= 0) return;
     const bool fast = (fast_router >= 0) ? (fast_router != 0) : q4_router_env_d_router();
     const int gx = (2 * rows_each + 7) >> 3;
     if (fast && N >= 2 && N <= 8 && ((router_n >= 0) ? (router_n != 0) : q4_router_env_router_n())) {
@@ -799,7 +807,7 @@ void gemv_bf16_pair(const uint16_t* A, const uint16_t* B, int rows_each, int D, 
 }
 
 void gemv_bf16(const uint16_t* W, int rows, int D, const float* x, int N, float* out, cudaStream_t s) {
-    if (rows <= 0 || N <= 0) return;
+    if (!W || !x || !out || rows <= 0 || D <= 0 || (D & 3) != 0 || N <= 0) return;
     if (N <= 1) k_gemv_bf16<1><<<dim3((rows + 3) >> 2, N), 128, 0, s>>>(W, rows, D, x, N, out);
     else if (N <= 4) k_gemv_bf16<4><<<dim3((rows + 3) >> 2, (N + 3) >> 2), 128, 0, s>>>(W, rows, D, x, N, out);
     else if (N >= 64 && (rows & 3) == 0 && (D & 3) == 0) k_gemv_bf16_rows<8, 4><<<dim3((rows + 15) >> 4, (N + 7) >> 3), 128, 0, s>>>(W, rows, D, x, N, out);

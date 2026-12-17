@@ -16,6 +16,7 @@
     }
 
     void apply_lm_head_loras(int N) const {
+        if (N <= 0 || lm_head_loras.empty()) return;
         const auto& head = model.lm_head();
         for (const auto& lp : lm_head_loras) {
             if (lp.scale == 0.0f) continue;
@@ -27,6 +28,7 @@
     }
 
     void enqueue_40l_verify_body(int N, const DecodeStepEnvSnapshot* pre_env = nullptr) {
+        if (N <= 0 || N > kMaxN) return;
         const DecodeStepEnvSnapshot step_env = pre_env ? *pre_env : DecodeStepEnvSnapshot::capture();
         runtime_err_.clear();
         strata::q4lite::gpu::hc_repeat(d_embed, N, kHc, kD, d_h, stream);
@@ -124,6 +126,7 @@
                 strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
                 if (!strata::q4lite::attn_window_dev(attn_shape, aw, attn_states[il], attn_scratch, attn_win_dev, attn_vb[il],
                                                      N, d_qkv, d_k, d_v, d_ixqk, d_mix_out, stream, runtime_err_, /*preserve_tail=*/true)) {
+                    (void)hipGetLastError();
                     std::fprintf(stderr, "ERROR: attn_window_dev L%d: %s\n", il, runtime_err_.c_str());
                     std::exit(1);
                 }
@@ -232,6 +235,7 @@
     }
 
     void enqueue_40l_commit_only(int N, const DecodeStepEnvSnapshot* pre_env = nullptr) {
+        if (N <= 0 || N > kMaxN) return;
         const DecodeStepEnvSnapshot step_env = pre_env ? *pre_env : DecodeStepEnvSnapshot::capture();
         runtime_err_.clear();
         // Commit accepted prefix (1..N) across PLE + 30 GDN + 10 QSA layers in parallel on stream + stream2.
@@ -248,12 +252,14 @@
                 ++gdn_seen;
                 strata::q4lite::GdnWeights gw{L.gdn.conv, L.gdn.ssm_a, L.gdn.dt_bias, L.gdn.norm};
                 if (!strata::q4lite::gdn_commit_dev(gdn_shape, gw, gdn_states[il], gdn_scratch, gdn_vb[il], N, d_keep, use_s2 ? stream2 : stream, runtime_err_)) {
+                    (void)hipGetLastError();
                     std::fprintf(stderr, "ERROR: gdn_commit_dev L%d: %s\n", il, runtime_err_.c_str());
                     std::exit(1);
                 }
             } else {
                 strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
                 if (!strata::q4lite::attn_window_commit_dev(attn_shape, aw, attn_states[il], attn_win_dev, attn_vb[il], N, d_keep, stream2, runtime_err_, /*tail_preserved=*/true)) {
+                    (void)hipGetLastError();
                     std::fprintf(stderr, "ERROR: attn_window_commit_dev L%d: %s\n", il, runtime_err_.c_str());
                     std::exit(1);
                 }
@@ -264,6 +270,7 @@
     }
 
     void enqueue_40l_verify_commit(int N, const DecodeStepEnvSnapshot* pre_env = nullptr) {
+        if (N <= 0 || N > kMaxN) return;
         const DecodeStepEnvSnapshot step_env = pre_env ? *pre_env : DecodeStepEnvSnapshot::capture();
         enqueue_40l_verify_body(N, &step_env);
         strata::q4lite::gpu::argmax_rows_q4(d_logits, N, kV, d_argmax, 0, stream);
@@ -272,8 +279,9 @@
     }
 
     void prepare_verify_inputs(const int32_t* win_ids, int N) {
+        if (!win_ids || N <= 0 || N > kMaxN) return;
         if (step_h2d_inflight) {
-            check_hip(hipEventSynchronize(ev_step_h2d), "verify wait step h2d");
+            sync_event_query_first(ev_step_h2d, "verify wait step h2d");
             step_h2d_inflight = false;
         }
         runtime_err_.clear();
@@ -297,7 +305,7 @@
     // Wave 18/19 (Muse #8 SPEC_PROB): run 40-layer forward + lm_head for N window tokens and D2H copy logits.
     void verify_logits_step(const int32_t* win_ids, int N, float* h_logits_out,
                             const DecodeStepEnvSnapshot* pre_env = nullptr) {
-        if (!win_ids || !h_logits_out) return;
+        if (!win_ids || !h_logits_out || N <= 0) return;
         N = std::clamp(N, 1, kMaxN);
         prepare_verify_inputs(win_ids, N);
         const DecodeStepEnvSnapshot step_env = pre_env ? *pre_env : DecodeStepEnvSnapshot::capture();
@@ -312,13 +320,13 @@
                                  static_cast<size_t>(N) * static_cast<size_t>(kV) * sizeof(float),
                                  hipMemcpyDeviceToHost, stream),
                   "verify_logits D2H");
-        check_hip(hipStreamSynchronize(stream), "verify_logits sync");
+        sync_stream_query_first(stream, "verify_logits sync");
     }
 
     // Wave 18/19 (Muse #8 SPEC_PROB): commit host-selected keep count across PLE + GDN + QSA layers.
     void commit_accepted(const int32_t* win_ids, int N, int keep,
                          const DecodeStepEnvSnapshot* pre_env = nullptr) {
-        if (!win_ids) return;
+        if (!win_ids || N <= 0 || keep <= 0) return;
         N = std::clamp(N, 1, kMaxN);
         keep = std::clamp(keep, 1, N);
         *h_keep_pinned = keep;
@@ -340,7 +348,7 @@
 
     void verify_step(const int32_t* win_ids, int N, int32_t* out_am, int& out_keep,
                      const DecodeStepEnvSnapshot* pre_env = nullptr) {
-        if (!win_ids || !out_am) {
+        if (!win_ids || !out_am || N <= 0) {
             out_keep = 0;
             return;
         }
@@ -357,7 +365,7 @@
             enqueue_40l_verify_commit(N, &step_env);
         }
         check_hip(hipMemcpyAsync(h_spec_out_pinned, d_spec_out, static_cast<size_t>(kMaxN + 1) * sizeof(int32_t), hipMemcpyDeviceToHost, stream), "verify spec_out D2H");
-        check_hip(hipStreamSynchronize(stream), "verify sync");
+        sync_stream_query_first(stream, "verify sync");
         const int keep = std::clamp(*h_keep_pinned, 1, N);
         for (int i = 0; i < keep; ++i) {
             out_am[i] = h_argmax_pinned[i];
@@ -409,6 +417,7 @@
                 strata::q4lite::GdnWeights gw{L.gdn.conv, L.gdn.ssm_a, L.gdn.dt_bias, L.gdn.norm};
                 if (!strata::q4lite::gdn_run(gdn_shape, gw, gdn_states[il], gdn_scratch,
                                              d_qkv, d_z, d_a, d_b, 1, d_mix_out, stream, runtime_err_)) {
+                    (void)hipGetLastError();
                     std::fprintf(stderr, "ERROR: gdn_run L%d: %s\n", il, runtime_err_.c_str());
                     std::exit(1);
                 }
@@ -443,6 +452,7 @@
                     : strata::q4lite::attn_run(attn_shape, aw, attn_states[il], attn_scratch,
                                                d_qkv, d_k, d_v, d_ixqk, 1, pos, d_mix_out, stream, runtime_err_);
                 if (!ok) {
+                    (void)hipGetLastError();
                     std::fprintf(stderr, "ERROR: attn L%d: %s\n", il, runtime_err_.c_str());
                     std::exit(1);
                 }
@@ -530,7 +540,7 @@
 
     void prepare_single_token_inputs(int32_t token_id) {
         if (step_h2d_inflight) {
-            check_hip(hipEventSynchronize(ev_step_h2d), "step wait prev h2d");
+            sync_event_query_first(ev_step_h2d, "step wait prev h2d");
             step_h2d_inflight = false;
         }
         runtime_err_.clear();
@@ -573,7 +583,7 @@
                                           [&]() { enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true, &step_env); }, "graph");
             ++pos;
             check_hip(hipMemcpyAsync(h_argmax_pinned, d_argmax, sizeof(int), hipMemcpyDeviceToHost, stream), "argmax D2H");
-            check_hip(hipStreamSynchronize(stream), "graph step sync");
+            sync_stream_query_first(stream, "graph step sync");
             return *h_argmax_pinned;
         }
 
@@ -582,12 +592,12 @@
         ++pos;
         if (!want_next) {
             if (eager_step_sync || !ev_step_h2d) {
-                check_hip(hipStreamSynchronize(stream), "prefill step sync");
+                sync_stream_query_first(stream, "prefill step sync");
             }
             return -1;
         }
         check_hip(hipMemcpyAsync(h_argmax_pinned, d_argmax, sizeof(int), hipMemcpyDeviceToHost, stream), "argmax D2H");
-        check_hip(hipStreamSynchronize(stream), "step sync");
+        sync_stream_query_first(stream, "step sync");
         return *h_argmax_pinned;
     }
 
@@ -606,7 +616,7 @@
         }
         ++pos;
         check_hip(hipMemcpyAsync(h_logits_out, d_logits, static_cast<size_t>(kV) * sizeof(float), hipMemcpyDeviceToHost, stream), "step_logits D2H");
-        check_hip(hipStreamSynchronize(stream), "step_logits sync");
+        sync_stream_query_first(stream, "step_logits sync");
     }
 
     static bool gpu_autonomous_decode_enabled() noexcept {
@@ -643,7 +653,7 @@
                                           [&]() { enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true, &step_env); }, "graph");
             ++pos;
             check_hip(hipMemcpyAsync(h_argmax_pinned, d_argmax, sizeof(int), hipMemcpyDeviceToHost, stream), "argmax D2H");
-            check_hip(hipStreamSynchronize(stream), "burst graph step sync");
+            sync_stream_query_first(stream, "burst graph step sync");
             const int32_t next_tok = *h_argmax_pinned;
             out_tokens[produced++] = next_tok;
             cur = next_tok;

@@ -74,7 +74,67 @@ function sleepAbortable(ms, signal) {
   });
 }
 
-export const busy = requests => Array.isArray(requests) && requests.some(r => r && BUSY_REQUEST_STATES.has(r.state));
+export const busy = requests => {
+  if (!Array.isArray(requests) || !requests.length) return false;
+  for (let i = 0; i < requests.length; i++) {
+    const r = requests[i];
+    if (r && BUSY_REQUEST_STATES.has(r.state)) return true;
+  }
+  return false;
+};
+
+function hasBusyRequestForInstance(reqList, instanceId) {
+  if (!Array.isArray(reqList) || !reqList.length) return false;
+  for (let i = 0; i < reqList.length; i++) {
+    const r = reqList[i];
+    if (r && r.instanceId === instanceId && BUSY_REQUEST_STATES.has(r.state)) return true;
+  }
+  return false;
+}
+
+function hasAnyBusyInstanceRequest(reqList, instances) {
+  if (!Array.isArray(reqList) || !reqList.length || instances.size === 0) return false;
+  if (instances.size === 1) {
+    const onlyId = instances.keys().next().value;
+    return hasBusyRequestForInstance(reqList, onlyId);
+  }
+  for (let i = 0; i < reqList.length; i++) {
+    const r = reqList[i];
+    if (r && BUSY_REQUEST_STATES.has(r.state) && instances.has(r.instanceId)) return true;
+  }
+  return false;
+}
+
+const PRIVATE_INSTANCE_KEYS = new Set([
+  'key', 'configPath', 'fingerprint', 'mcpServers', 'loadArgs',
+  'lastFullRequestsTotal', 'lastMcp', 'pollTicks',
+]);
+
+function fastCloneValue(value, depth = 0) {
+  if (value === null || typeof value !== 'object' || depth > 16) return value;
+  if (Array.isArray(value)) {
+    const len = value.length;
+    const out = new Array(len);
+    for (let i = 0; i < len; i++) out[i] = fastCloneValue(value[i], depth + 1);
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return structuredClone(value);
+  const out = {};
+  for (const k in value) {
+    if (Object.prototype.hasOwnProperty.call(value, k)) out[k] = fastCloneValue(value[k], depth + 1);
+  }
+  return out;
+}
+
+function clonePublicInstance(inst) {
+  const out = {};
+  for (const k in inst) {
+    if (!Object.prototype.hasOwnProperty.call(inst, k) || PRIVATE_INSTANCE_KEYS.has(k)) continue;
+    out[k] = fastCloneValue(inst[k], 1);
+  }
+  return out;
+}
 
 /** Node 18-compatible combined timeout + optional parent AbortSignal without timer or listener leaks. */
 function createFetchSignal(timeoutMs, parentSignal = null) {
@@ -132,24 +192,38 @@ export function followsRuntimeCeiling(text, marker) {
 }
 
 export function createStartWaitHelper(control, getSnapshot) {
-  let ceilingCache = { dir: '', time: 0, value: START_WAIT_CEILING };
+  let ceilingCache = { dir: '', time: 0, value: START_WAIT_CEILING, f0: '', f1: '', f2: '' };
 
   function startWaitCeiling() {
     const dir = control?.control?.dir ?? '';
     if (!dir) return START_WAIT_CEILING;
-    const files = ['management.py', 'journal.py', 'runtime.py'].map(name => join(dir, 'strata_control', name));
+    let f0, f1, f2;
+    if (ceilingCache.dir === dir && ceilingCache.f0) {
+      f0 = ceilingCache.f0; f1 = ceilingCache.f1; f2 = ceilingCache.f2;
+    } else {
+      const base = join(dir, 'strata_control');
+      f0 = join(base, 'management.py');
+      f1 = join(base, 'journal.py');
+      f2 = join(base, 'runtime.py');
+    }
     let time = 0;
-    try { time = Math.max(...files.map(f => statSync(f).mtimeMs)); } catch { return START_WAIT_CEILING; }
+    try {
+      const t0 = statSync(f0).mtimeMs;
+      const t1 = statSync(f1).mtimeMs;
+      const t2 = statSync(f2).mtimeMs;
+      time = t0 > t1 ? (t0 > t2 ? t0 : t2) : (t1 > t2 ? t1 : t2);
+    } catch { return START_WAIT_CEILING; }
     if (ceilingCache.dir === dir && ceilingCache.time === time) return ceilingCache.value;
     let value = START_WAIT_CEILING;
     try {
-      const [management, journal] = files.slice(0, 2).map(f => readFileSync(f, 'utf8'));
+      const management = readFileSync(f0, 'utf8');
+      const journal = readFileSync(f1, 'utf8');
       if (followsRuntimeCeiling(management, '"start wait"') && followsRuntimeCeiling(journal, '"wait_s": (')) {
-        const declared = Number(readFileSync(files[2], 'utf8').match(MAX_START_WAIT_RE)?.[1]);
+        const declared = Number(readFileSync(f2, 'utf8').match(MAX_START_WAIT_RE)?.[1]);
         if (Number.isFinite(declared) && declared > value) value = declared;
       }
     } catch { value = START_WAIT_CEILING; }
-    ceilingCache = { dir, time, value };
+    ceilingCache = { dir, time, value, f0, f1, f2 };
     return value;
   }
 
@@ -368,6 +442,15 @@ export function formatNativeState({
   const folder = preferences.downloadDirectory ?? (modelsDirectory ? modelsDirectory() : snapshot.installed?.data_folder);
   const space = folder ? diskSpace(folder) : null;
   const meta = sourceMeta();
+  const publicInstances = [];
+  for (const inst of instances.values()) publicInstances.push(clonePublicInstance(inst));
+  const publicJobs = [];
+  let skipJobs = jobs.size > 12 ? jobs.size - 12 : 0;
+  for (const j of jobs.values()) {
+    if (skipJobs > 0) { skipJobs--; continue; }
+    const { process: _p, abort: _a, engineAbort: _ea, rawResult: _rr, ...pubJob } = j;
+    publicJobs.push(pubJob);
+  }
   return {
     ...snapshot,
     checking,
@@ -375,10 +458,10 @@ export function formatNativeState({
     downloadFreeBytes: space?.free ?? null,
     downloadTotalBytes: space?.total ?? null,
     fields: meta.fields.map(f => ({ ...f })),
-    instances: [...instances.values()].map(({ key, configPath, fingerprint, mcpServers, loadArgs, lastFullRequestsTotal, lastMcp, pollTicks, ...i }) => structuredClone(i)),
+    instances: publicInstances,
     defaultId,
     stoppedForUpdate: stoppedForUpdate ? { updated: stoppedForUpdate.updated, at: stoppedForUpdate.at, models: stoppedForUpdate.instances.map(i => ({ id: i.id, label: i.label })) } : null,
-    jobs: [...jobs.values()].slice(-12).map(({ process, abort, engineAbort, rawResult, ...j }) => j),
+    jobs: publicJobs,
     capabilities: {
       responses: meta.responses,
       updates: !!snapshot.available,
@@ -539,6 +622,23 @@ export function createHealthController({
   emit, getState, onPower,
 }) {
   let timer = null, polling = false;
+  const pollEndpoints = new WeakMap();
+
+  function getPollEndpoints(instance) {
+    let ep = pollEndpoints.get(instance);
+    if (ep && ep.port === instance.port && ep.key === instance.key) return ep;
+    const base = `http://127.0.0.1:${instance.port}`;
+    ep = {
+      port: instance.port,
+      key: instance.key,
+      metricsUrl: `${base}/metrics`,
+      metricsAllUrl: `${base}/metrics?requests=all`,
+      mcpUrl: `${base}/mcp`,
+      headers: { authorization: `Bearer ${instance.key}` },
+    };
+    pollEndpoints.set(instance, ep);
+    return ep;
+  }
 
   async function reconcileLost(instance) {
     if (instance.misses < 3 || instance.status !== 'ready' || !instance.profile || typeof control?.status !== 'function') return;
@@ -550,87 +650,99 @@ export function createHealthController({
     }
   }
 
+  async function pollOne(instance) {
+    if (!instance || instance.status !== 'ready') return;
+    const ep = getPollEndpoints(instance);
+    try {
+      const hadMetrics = !!instance.metrics;
+      const full = !hadMetrics || instance.metrics.totals?.requests !== instance.lastFullRequestsTotal;
+      const mSig = createFetchSignal(1500);
+      let fresh;
+      try {
+        const response = await fetcher(full ? ep.metricsAllUrl : ep.metricsUrl, {
+          headers: ep.headers,
+          signal: mSig.signal,
+        });
+        if (!response.ok) {
+          response.body?.cancel?.().catch(() => {});
+          throw new Error('Metrics unavailable');
+        }
+        // Headers alone are not a successful poll: a stalled body would
+        // otherwise hold the shared polling flag for every instance.
+        fresh = await safeJsonResponse(response);
+      } finally { mSig.cleanup(); }
+      if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) throw new Error('Metrics malformed');
+      if (full) instance.lastFullRequestsTotal = fresh.totals?.requests;
+      const older = instance.metrics?.requests, recent = fresh.requests;
+      let merged;
+      if (full || !Array.isArray(older) || !Array.isArray(recent) || !recent.length) {
+        merged = recent;
+      } else {
+        let cutoff = Infinity;
+        for (let i = 0; i < recent.length; i++) {
+          const t = Number(recent[i]?.time);
+          if (Number.isFinite(t) && t < cutoff) cutoff = t;
+        }
+        merged = recent.slice();
+        for (let i = 0; i < older.length; i++) {
+          const r = older[i];
+          const t = Number(r?.time);
+          if (Number.isFinite(t) && t < cutoff) merged.push(r);
+        }
+      }
+      if (Array.isArray(merged) && merged.length > MAX_METRICS_REQUESTS) {
+        const toSort = merged === recent ? merged.slice() : merged;
+        merged = toSort.sort((a, b) => (Number(b?.time) || 0) - (Number(a?.time) || 0)).slice(0, MAX_METRICS_REQUESTS);
+      }
+      instance.metrics = Array.isArray(merged) ? { ...fresh, requests: merged } : fresh;
+      const ticks = instance.pollTicks ?? 0;
+      const wantMcp = !hadMetrics || instance.lastMcp === undefined || ticks % 15 === 0;
+      instance.pollTicks = ticks + 1;
+      if (wantMcp) {
+        const mcpSig = createFetchSignal(1500);
+        try {
+          const tools = await fetcher(ep.mcpUrl, {
+            headers: ep.headers,
+            signal: mcpSig.signal,
+          });
+          if (tools.ok) {
+            instance.lastMcp = await safeJsonResponse(tools);
+          } else {
+            tools.body?.cancel?.().catch(() => {});
+            instance.lastMcp = null;
+          }
+        } catch {
+          instance.lastMcp = null;
+        } finally { mcpSig.cleanup(); }
+      }
+      if (instance.lastMcp) instance.metrics.mcp = instance.lastMcp;
+      instance.phase = instance.metrics.live?.state ?? 'idle';
+      instance.misses = 0;
+      onPower(instance, true);
+    } catch {
+      instance.metrics = null;
+      instance.pollTicks = 0;
+      onPower(instance, false);
+      instance.phase = 'unavailable';
+      instance.misses = (instance.misses ?? 0) + 1;
+      await reconcileLost(instance);
+    }
+  }
+
   async function poll() {
     if (polling || isClosing()) return;
     polling = true;
     try {
-      await Promise.all([...instances.values()].map(async instance => {
-        if (instance.status !== 'ready') return;
-        try {
-          const hadMetrics = !!instance.metrics;
-          const full = !hadMetrics || instance.metrics.totals?.requests !== instance.lastFullRequestsTotal;
-          const mSig = createFetchSignal(1500);
-          let fresh;
-          try {
-            const response = await fetcher(`http://127.0.0.1:${instance.port}/metrics${full ? '?requests=all' : ''}`, {
-              headers: { authorization: `Bearer ${instance.key}` },
-              signal: mSig.signal,
-            });
-            if (!response.ok) {
-              response.body?.cancel().catch(() => {});
-              throw new Error('Metrics unavailable');
-            }
-            // Headers alone are not a successful poll: a stalled body would
-            // otherwise hold the shared polling flag for every instance.
-            fresh = await safeJsonResponse(response);
-          } finally { mSig.cleanup(); }
-          if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) throw new Error('Metrics malformed');
-          if (full) instance.lastFullRequestsTotal = fresh.totals?.requests;
-          const older = instance.metrics?.requests, recent = fresh.requests;
-          let merged;
-          if (full || !Array.isArray(older) || !Array.isArray(recent) || !recent.length) {
-            merged = recent;
-          } else {
-            let cutoff = Infinity;
-            for (let i = 0; i < recent.length; i++) {
-              const t = Number(recent[i]?.time);
-              if (Number.isFinite(t) && t < cutoff) cutoff = t;
-            }
-            merged = recent.slice();
-            for (let i = 0; i < older.length; i++) {
-              const r = older[i];
-              const t = Number(r?.time);
-              if (Number.isFinite(t) && t < cutoff) merged.push(r);
-            }
-          }
-          if (Array.isArray(merged) && merged.length > MAX_METRICS_REQUESTS) {
-            const toSort = merged === recent ? merged.slice() : merged;
-            merged = toSort.sort((a, b) => (Number(b?.time) || 0) - (Number(a?.time) || 0)).slice(0, MAX_METRICS_REQUESTS);
-          }
-          instance.metrics = Array.isArray(merged) ? { ...fresh, requests: merged } : fresh;
-          const ticks = instance.pollTicks ?? 0;
-          const wantMcp = !hadMetrics || instance.lastMcp === undefined || ticks % 15 === 0;
-          instance.pollTicks = ticks + 1;
-          if (wantMcp) {
-            const mcpSig = createFetchSignal(1500);
-            try {
-              const tools = await fetcher(`http://127.0.0.1:${instance.port}/mcp`, {
-                headers: { authorization: `Bearer ${instance.key}` },
-                signal: mcpSig.signal,
-              });
-              if (tools.ok) {
-                instance.lastMcp = await safeJsonResponse(tools);
-              } else {
-                tools.body?.cancel?.().catch(() => {});
-                instance.lastMcp = null;
-              }
-            } catch {
-              instance.lastMcp = null;
-            } finally { mcpSig.cleanup(); }
-          }
-          if (instance.lastMcp) instance.metrics.mcp = instance.lastMcp;
-          instance.phase = instance.metrics.live?.state ?? 'idle';
-          instance.misses = 0;
-          onPower(instance, true);
-        } catch {
-          instance.metrics = null;
-          instance.pollTicks = 0;
-          onPower(instance, false);
-          instance.phase = 'unavailable';
-          instance.misses = (instance.misses ?? 0) + 1;
-          await reconcileLost(instance);
+      if (instances.size === 1) {
+        await pollOne(instances.values().next().value);
+      } else if (instances.size > 1) {
+        const tasks = [];
+        for (const instance of instances.values()) {
+          if (instance.status === 'ready') tasks.push(pollOne(instance));
         }
-      }));
+        if (tasks.length === 1) await tasks[0];
+        else if (tasks.length > 1) await Promise.all(tasks);
+      }
       if (!hasReadyInstance(instances) && timer) {
         clearInterval(timer);
         timer = null;
@@ -657,10 +769,12 @@ export function createHealthController({
 
   function resolveInstance(id) {
     let i = instances.get(id);
-    if (!i) {
-      let byApiModelId, firstAlias, aliasCount = 0, singleInst;
+    if (!i && instances.size === 1) {
+      const only = instances.values().next().value;
+      if (!id || only.apiModelId === id || only.aliases?.includes(id)) i = only;
+    } else if (!i && instances.size > 1) {
+      let byApiModelId, firstAlias, aliasCount = 0;
       for (const inst of instances.values()) {
-        if (singleInst === undefined) singleInst = inst;
         if (byApiModelId === undefined && inst.apiModelId === id) byApiModelId = inst;
         if (inst.aliases?.includes(id)) {
           if (aliasCount === 0) firstAlias = inst;
@@ -670,7 +784,7 @@ export function createHealthController({
       if (aliasCount > 1 && !byApiModelId) {
         throw new Error('This alias matches more than one instance. Choose its exact model ID.');
       }
-      i = byApiModelId ?? firstAlias ?? (!id && instances.size === 1 ? singleInst : undefined);
+      i = byApiModelId ?? firstAlias;
     }
     if (!i) throw new Error('Choose a loaded model ID.');
     if (i.status !== 'ready') throw new Error('This model is not ready.');
@@ -680,7 +794,7 @@ export function createHealthController({
   async function benchmark(job, args) {
     const instance = resolveInstance(args.instanceId);
     job.instanceId = instance.id;
-    if (busy(requests().filter(r => r.instanceId === instance.id))) {
+    if (hasBusyRequestForInstance(requests(), instance.id)) {
       throw new Error('Wait for this model to finish before benchmarking.');
     }
     const started = Date.now();
@@ -738,7 +852,7 @@ export function createHealthController({
       }
     }
 
-    if (!force && busy(requests().filter(r => r.instanceId === id))) {
+    if (!force && hasBusyRequestForInstance(requests(), id)) {
       throw new Error('Finish or cancel this model’s requests first.');
     }
     instance.status = 'unloading';
@@ -764,8 +878,16 @@ export function createHealthController({
   }
 
   async function dropFailedInstances() {
-    for (const [id, instance] of [...instances]) {
-      if (instance.status !== 'error') continue;
+    let failedIds = null;
+    for (const [id, instance] of instances) {
+      if (instance.status === 'error') {
+        if (failedIds === null) failedIds = [id];
+        else failedIds.push(id);
+      }
+    }
+    if (!failedIds) return;
+    for (let i = 0; i < failedIds.length; i++) {
+      const id = failedIds[i];
       try { await unload(id, true); }
       catch { instances.delete(id); processes.delete(id); }
     }
@@ -779,7 +901,7 @@ export function createHealthController({
       for (const i of instances.values()) {
         if (i.status === 'loading' || (i.status === 'ready' && i.phase && i.phase !== 'idle' && i.phase !== 'unavailable')) return true;
       }
-      return busy(requests().filter(r => instances.has(r.instanceId)));
+      return hasAnyBusyInstanceRequest(requests(), instances);
     },
     readyInstances: () => {
       const ready = [];
@@ -834,10 +956,14 @@ export async function prepareLoadSlot({
   const wasDefault = matching?.id === defaultId;
   const id = matching?.id ?? randomUUID();
   let apiModelId = matching?.apiModelId ?? args.model, suffix = 1;
-  if (!matching) {
-    const usedApiIds = new Set();
-    for (const inst of instances.values()) usedApiIds.add(inst.apiModelId);
-    while (usedApiIds.has(apiModelId)) apiModelId = `${args.model}--${++suffix}`;
+  if (!matching && instances.size > 0) {
+    if (instances.size === 1) {
+      if (instances.values().next().value?.apiModelId === apiModelId) apiModelId = `${args.model}--${++suffix}`;
+    } else {
+      const usedApiIds = new Set();
+      for (const inst of instances.values()) usedApiIds.add(inst.apiModelId);
+      while (usedApiIds.has(apiModelId)) apiModelId = `${args.model}--${++suffix}`;
+    }
   }
   cfg.aliases = [...new Set([...(Array.isArray(cfg.aliases) ? cfg.aliases : typeof cfg.aliases === 'string' ? cfg.aliases.split(',').map(s => s.trim()).filter(Boolean) : []), apiModelId])];
   const key = randomBytes(32).toString('hex');
@@ -852,7 +978,7 @@ export async function prepareLoadSlot({
   await beforeLoad();
   if (job.state !== 'running') return { cancelled: true };
   if (!args.multiple) {
-    if (busy(requests().filter(r => instances.has(r.instanceId)))) throw new Error('Finish or cancel native requests before switching models.');
+    if (hasAnyBusyInstanceRequest(requests(), instances)) throw new Error('Finish or cancel native requests before switching models.');
     for (const oid of [...instances.keys()]) await unload(oid);
   } else if (matching) {
     await unload(matching.id);

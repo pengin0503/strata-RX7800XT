@@ -24,21 +24,23 @@ import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_env_hygiene,
+    read_repo_text,
+    strip_cpp_comments,
+)
+
 DEVICE_CU = ROOT / "engine" / "src" / "core" / "device.cu"
 DEVICE_HPP = ROOT / "engine" / "include" / "strata" / "core" / "device.hpp"
 TARGET_FILES = (DEVICE_CU, DEVICE_HPP)
 
 
-def _strip_comments(src: str) -> str:
-    no_block = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), src, flags=re.DOTALL)
-    return re.sub(r"//[^\n]*", "", no_block)
-
-
 class TestRx7800xtDeviceSyncInvariants(unittest.TestCase):
     def setUp(self):
-        self.texts = {p: p.read_text(encoding="utf-8") for p in TARGET_FILES}
-        self.codes = {p: _strip_comments(txt) for p, txt in self.texts.items()}
+        self.texts = {p: read_repo_text(p) for p in TARGET_FILES}
+        self.codes = {p: strip_cpp_comments(txt) for p, txt in self.texts.items()}
 
     def test_sync_events_use_disable_timing_flag(self):
         bare_event_re = re.compile(r"\b(?:cuda|hip)EventCreate\s*\(")
@@ -122,19 +124,7 @@ class TestRx7800xtDeviceSyncInvariants(unittest.TestCase):
         self.assertIn("std::lock_guard<std::mutex>", cu_code)
 
     def test_env_hygiene_no_static_const_getenv_or_raw_atoi(self):
-        static_env_re = re.compile(r"\bstatic\s+const\b[^;]*\b(?:std::)?getenv\s*\(", re.DOTALL)
-        raw_atoi_re = re.compile(r"\b(?:std::)?atoi\s*\(")
-        for p, code in self.codes.items():
-            self.assertNotRegex(
-                code,
-                static_env_re,
-                f"{p.name}: forbidden static const getenv caching",
-            )
-            self.assertNotRegex(
-                code,
-                raw_atoi_re,
-                f"{p.name}: forbidden raw atoi/std::atoi",
-            )
+        assert_env_hygiene(self, self.codes)
 
     def test_rdna3_static_audits_zero_findings(self):
         align_script = ROOT / "tools" / "audit_shared_align.py"

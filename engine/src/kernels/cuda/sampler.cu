@@ -40,6 +40,10 @@ constexpr unsigned kWarpFullMask = 0xFFFFFFFFu;
 constexpr int kSelMax = 64;
 constexpr int kNegInfBits = (int) 0xff800000u;
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "sampler RDNA3/RDNA4 path requires Wave32");
+#endif
+
 #if defined(__gfx1101__) || (defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32)
 #define STRATA_SAMPLER_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
 #else
@@ -1084,9 +1088,22 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
 
 enum class SampledPath { Split, OneBlock, Old };
 
-bool env_flag(const char* name) {
+inline bool env_flag(const char* name) noexcept {
     const char* e = std::getenv(name);
-    return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
+    return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+}
+
+[[maybe_unused]] inline bool env_nonzero_or_default_true(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr) return true;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return end != v && parsed != 0;
+}
+
+inline cudaError_t sync_default_stream() noexcept {
+    const cudaError_t q = cudaStreamQuery(nullptr);
+    return (q == cudaErrorNotReady) ? cudaStreamSynchronize(nullptr) : q;
 }
 
 bool gumbel_env() {
@@ -1132,23 +1149,23 @@ thread_local unsigned greedy_split_count = 0;
 #endif
 
 bool greedy_split_device() {
-    static thread_local int last = -1;
-    static thread_local bool allowed = false;
-    int dev;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
+    static std::atomic<int> per_dev[64]{};  // 0 unknown, 1 no, 2 yes
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return false;
     }
-    if (dev != last) {
+    int st = per_dev[dev].load(std::memory_order_acquire);
+    if (st == 0) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
-        allowed = greedy_split::device(prop.gcnArchName, prop.warpSize);
-        last = dev;
+        st = greedy_split::device(prop.gcnArchName, prop.warpSize) ? 2 : 1;
+        per_dev[dev].store(st, std::memory_order_release);
     }
-    return allowed;
+    return st == 2;
 }
 
 bool try_greedy_split(const float* logits, int rows, int vocab, const SamplerParams& p, int* out, void* stream) {
@@ -1169,11 +1186,10 @@ bool try_greedy_split(const float* logits, int rows, int vocab, const SamplerPar
 #if defined(STRATA_HEAD_CHECKS)
     ++greedy_split_count;
 #endif
-    static const bool reported = [] {
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr, "strata sampler: gfx1101 split greedy active (STRATA_ARGMAX_MULTI=1)\n");
-        return true;
-    }();
-    (void) reported;
+    }
     return true;
 }
 #endif
@@ -1185,7 +1201,8 @@ void launch_draft_penalize_and_split(const char* tag, float* logits, int nv, con
         std::fprintf(stderr, "%s: %d logits need scratch and at most %d blocks\n", tag, nv, kSplitMaxBlocks);
         std::exit(1);
     }
-    coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(
+    const size_t shmem_bytes = (((size_t) nv + 31u) / 32u) * sizeof(unsigned);
+    coupled_penalize_kernel<<<1, 1024, (unsigned) shmem_bytes, s>>>(
         logits, nv, id_to_sub, id_vocab, params, ring, cap, j);
     check_launch(tag);
 #if defined(STRATA_USE_HIP)
@@ -1206,6 +1223,7 @@ unsigned greedy_split_launches() { return greedy_split_count; }
 // Test-only entry point: compare every raw candidate (including logit
 // bits), before the sampler tail could hide an incorrect runner-up.
 void compare_split_parts(const float* logits, int rows, int n, int k, void* generic, void* plain, void* stream) {
+    if (rows <= 0 || n <= 0 || k <= 0 || !logits || !generic || !plain) return;
     const int blocks = coupled_blocks(n);
     const dim3 grid(blocks, rows);
     sampler_split_part_kernel<<<grid, kSplitWarps * kWarpSize, 0, (cudaStream_t) stream>>>(
@@ -1271,6 +1289,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 static bool launch_split(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                          const SamplerParams& p, int* out, void* stream, SampledPath path,
                          SampleTailSubmit* tail = nullptr) {
+    if (n_tokens <= 0 || n_vocab <= 0) return false;
     const int n_blocks = coupled_blocks(n_vocab);
     if (path != SampledPath::Split || n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows ||
         stream_capturing(stream)) return false;
@@ -1283,7 +1302,7 @@ static bool launch_split(const float* logits, int n_tokens, int n_vocab, const i
     bool plain_enabled = false;
     if (p.penalty_last_n <= 0 && !p.logit_bias) {
         const char* plain_val = std::getenv("STRATA_SAMPLER_PLAIN");
-        plain_enabled = plain_val != nullptr && std::strcmp(plain_val, "1") == 0;
+        plain_enabled = plain_val != nullptr && plain_val[0] == '1' && plain_val[1] == '\0';
     }
     if (plain_enabled) {
         sampler_split_part_kernel_plain<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * kWarpSize, 0,
@@ -1336,21 +1355,21 @@ bool try_sample_slot_run(const float* logits, int rows, int vocab, const int* hi
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p_in, int* out, void* stream) {
-    if (n_tokens <= 0 || n_vocab <= 0) return;
+    if (n_tokens <= 0 || n_vocab <= 0 || !logits || !out) return;
     SamplerParams p = p_in;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
         std::fprintf(stderr, "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)\n",
                      p.penalty_last_n, (const void*) history, history_len);
         std::exit(1);
     }
-    const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
-                               ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;
+    const size_t shmem_bytes = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
+                                   ? (((size_t) n_vocab + 31u) / 32u) * sizeof(unsigned) : 0u;
+    const unsigned shmem = (unsigned) shmem_bytes;
     if (p.greedy || !(p.temperature > 0.0f) || !std::isfinite(p.temperature)) {
 #if !defined(__HIPCC__)
         bool used_cluster = false;
         if (shmem == 0 && !p.logit_bias) {
-            const char* v_multi = std::getenv("STRATA_ARGMAX_MULTI");
-            const bool multi = !v_multi || std::atoi(v_multi) != 0;
+            const bool multi = env_nonzero_or_default_true("STRATA_ARGMAX_MULTI");
             used_cluster = multi && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream);
         }
         if (!used_cluster) {
@@ -1378,7 +1397,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         }
     }
     check_launch("sample_tokens");
-    if (stream == nullptr) cudaDeviceSynchronize();
+    if (stream == nullptr) (void) sync_default_stream();
 }
 
 size_t coupled_draft_scratch_bytes(int nv) {
@@ -1388,6 +1407,7 @@ size_t coupled_draft_scratch_bytes(int nv) {
 
 void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
                          int32_t* ring, int cap, void* stream) {
+    if (!mapped_params || !params || cap < 0) return;
     coupled_stage_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
         mapped_params, mapped_hist, params, ring, cap,
         gumbel_env() ? 1 : 0, strata::core::spec_sampling_coupling_env() ? 1 : 0);
@@ -1414,7 +1434,7 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
         if (n_tokens < 1 || n_q < 0 || n_q > n_tokens || (n_q > 0 && qbuf == nullptr) ||
             (n_tokens > 1 && dtok == nullptr)) return false;
     }
-    if (n_tokens <= 0 || n_vocab <= 0 || p.greedy || !(p.temperature > 0.0f) || !std::isfinite(p.temperature)) return false;
+    if (n_tokens <= 0 || n_vocab <= 0 || !logits || !out || p.greedy || !(p.temperature > 0.0f) || !std::isfinite(p.temperature)) return false;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) return false;
     const int k = sampled_k(p.top_k, n_vocab);
     const int n_blocks = coupled_blocks(n_vocab);
@@ -1433,7 +1453,7 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
         std::exit(1);
     }
     if (stream == nullptr) {
-        const cudaError_t sync = cudaDeviceSynchronize();
+        const cudaError_t sync = sync_default_stream();
         if constexpr (Augmented) { if (sync != cudaSuccess) return false; }
     }
     return true;

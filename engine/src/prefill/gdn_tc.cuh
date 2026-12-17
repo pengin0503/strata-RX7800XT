@@ -39,6 +39,9 @@ constexpr int GTC_KP = S + 8;     // f16 k / q rows: a 272-B stride puts the 8 r
 constexpr int GTC_VP = S + 4;     // f32 v rows: lane (gid, tig) reads word 264 tig + gid, 32 distinct banks
 constexpr int GTC_PP = GCH + 8;   // f16 T / P rows: an 80-B stride, 8 rows on distinct 16-B lanes
 constexpr int GTC_CW = S / 16;    // consumer warps a block: 16 value columns each
+static_assert(GTC_CW > 0 && (GTC_CW * 32) % 32 == 0, "gdn_tc.cuh: consumer threads must be a positive multiple of warp size 32");
+static_assert(S % 16 == 0 && GCH == 32, "gdn_tc.cuh: expected S multiple of 16 and GCH == 32");
+static_assert(HK > 0 && (HK & (HK - 1)) == 0 && VPK > 0 && HV > 0, "gdn_tc.cuh: HK must be a power of two and VPK/HV positive");
 // dynamic shared memory a block, two buffers each: k / q hi / lo, v, (z), T hi / lo, P hi / lo, the token scalars
 // (beta, exp(gamma), exp(gL - gamma), gamma) as float4, (the norm's o^2 partials), T's scale 2^-et: 124,944 B
 // without the fused norm, 160,784 with it (the 166,912 opt-in of GA100)
@@ -321,6 +324,7 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
                                                        // images: read by then)
     const int qh = blockIdx.y, ch = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t tb = t0 + (int64_t) ch * GCH;
+    if (T <= 0 || tb >= T || !h || !gate || !beta || !ti || !te || !sc || !kq || !pi) return;
     const int n = (int) min((int64_t) GCH, T - tb);
     // after the Gram: warps j and VPK + j take value head j (lane i: token i), the first A, the solve and T, the
     // second P and the token scalars; their beta and gate (past the end: gate 0, beta 0, no effect on S) are loaded
@@ -335,8 +339,8 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
             const int p = tid + 256 * m, t = p >> 5, r = (p & 31) << 2;
-            kv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + HK * S + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
-            qv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
+            kv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * (int64_t) C + (int64_t) HK * S + (int64_t) qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
+            qv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * (int64_t) C + (int64_t) qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
         uint16_t* img = kq + ((size_t) ch * HK + qh) * 4 * GCH * S;
 #pragma unroll
@@ -481,6 +485,12 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
     float4* sc = reinterpret_cast<float4*>(pl + NV * GCH * GTC_PP);     // [2][GCH]  (beta, exp(gamma), exp(gL - gamma), gamma)
     float* ste = reinterpret_cast<float*>(sc + 2 * GCH);                // [2]  2^-et
     float* rss = ste + 2;                                               // NORM: [GTC_CW][GCH]  partial sums of squares
+    if (nch <= 0 || T <= 0 || t0 >= T || !state || !h || !tig_ || !teg || !scg || !kqg || !pig) return;
+    if constexpr (NORM) {
+        if (!zg || !gamma || !y16) return;
+    } else {
+        if (!oc_out) return;
+    }
     const int vh = blockIdx.x / NTL, qhd = vh & (HK - 1), cb = (blockIdx.x % NTL) * (S / NTL);   // the tile's first column
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const size_t rs = (size_t) HV * S;
@@ -509,7 +519,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
             for (int m = 0; m < GCH * VP_STRIDE / NT; ++m) {
                 const int p = tid + NT * m, t = p / VP_STRIDE, r = (p & (VP_STRIDE - 1)) << 2;
                 float* dst = sv + (bv * GCH + t) * GTC_VP + r;
-                if (t < n) gdn_cp16(dst, h + (c_t0 + t) * C + 2 * HK * S + vh * S + cb + r);
+                if (t < n) gdn_cp16(dst, h + (c_t0 + t) * (int64_t) C + (int64_t) 2 * HK * S + (int64_t) vh * S + cb + r);
                 else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
 #pragma unroll
@@ -607,7 +617,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     const int t = 8 * nt + 2 * tig + (q & 1);
-                    if (t < n) zr[nt][q] = __ldg(&zg[(c_t0 + t) * rs + (size_t) vh * S + c0 + gid + 8 * (q >> 1)]);
+                    if (t < n) zr[nt][q] = __ldg(&zg[(size_t) (c_t0 + t) * rs + (size_t) vh * S + c0 + gid + 8 * (q >> 1)]);
                 }
             gm2[0] = __ldg(&gamma[c0 + gid]); gm2[1] = __ldg(&gamma[c0 + gid + 8]);
             // this lane's two columns of each of its 8 tokens -> partial sums over the warp's 16 columns (the 8 gid lanes), 8 warps in rss
@@ -631,7 +641,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     const int t = 8 * nt + 2 * tig + (q & 1);
-                    if (t < n) oc_out[(c_t0 + t) * rs + (size_t) vh * S + ca + gid + 8 * (q >> 1)] = (ot[nt][q] * sOi) * out_scale;
+                    if (t < n) oc_out[(size_t) (c_t0 + t) * rs + (size_t) vh * S + ca + gid + 8 * (q >> 1)] = (ot[nt][q] * sOi) * out_scale;
                 }
         }
         if constexpr (SPLIT) {   // v, T and P of this chunk are dead: every warp is past (d); the next chunk's land during (e)

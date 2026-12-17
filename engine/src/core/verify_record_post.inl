@@ -5,9 +5,14 @@
         strata::core::resolve_fusion_flag("STRATA_DECODE_HC_WRITE_NORM_FUSE", /*fallback_mega_fuse=*/true);
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
+    const bool fuse_wait_env = fuse_wait_on();
+    const bool fuse_rows_env = fuse_rows_on();
+    const bool fuse_hits_env = fuse_hits_on();
+    const bool native_combine_env = native_moe_combine_enabled();
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // Capture-time policy, independent of the model/quantization name.
     const bool rank_direct_env = env_opt_bool("STRATA_MOE_RANK_DIRECT") == 1;
+    const bool p2p_decode_scatter_env = env_nonzero("STRATA_P2P_DECODE_SCATTER");
 #endif
     auto post = [&](int64_t l, int grp, int64_t step_idx) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
@@ -72,7 +77,7 @@
             return rank_direct_env && hits_in_combine && G == 1 && !batch_rec_ &&
                    lb_ == 0 && le_ == g.n_layers && next_ == nullptr &&
                    !always_publish_ && !adapt_gate_ && !p2p_scatter_ &&
-                   !env_nonzero("STRATA_P2P_DECODE_SCATTER") && m_bal_ == nullptr &&
+                   !p2p_decode_scatter_env && m_bal_ == nullptr &&
                    m_ymiss_ && hit_out && ((uintptr_t) hit_out & 15u) == 0 &&
                    native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N,
                                                     shared_ + tb * N, bo_ + tb * N, N, K, n);
@@ -105,8 +110,8 @@
                 if (!finish_shared()) return false;
                 l2pf_forked = true;
             }
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
-                              native_moe_combine_enabled() && n <= 8 &&
+            hits_in_combine = fuse_hits_env && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+                              native_combine_env && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             rank_direct = can_rank_direct();
             if (rank_direct) {
@@ -114,7 +119,7 @@
                 stamp(l, 23, grp);
                 strata::dispatch::note("experts layer: rank-owned direct combine (no CPU parts copy)");
             } else {
-                const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
+                const bool fuse_rows = fuse_rows_env && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
                 if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
                 stamp(l, 23, grp);
                 if (fuse_rows)
@@ -133,7 +138,7 @@
                 wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
                 copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
             } else {
-                if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
+                if (fuse_wait_env && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
                     wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 } else {
                 if (m_bal_ != nullptr)   // set_pcie_balance: the GPU's share starts as the plan arrives
@@ -184,11 +189,11 @@
                 if (!finish_shared()) return false;
                 l2pf_forked = true;
             }
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
-                              native_moe_combine_enabled() && n <= 8 &&
+            hits_in_combine = fuse_hits_env && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+                              native_combine_env && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             rank_direct = can_rank_direct();
-            const bool fuse_rows = !rank_direct && !device_plan_ && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
+            const bool fuse_rows = !rank_direct && !device_plan_ && fuse_rows_env && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
             if (rank_direct) {
                 // GPU resident and staged groups above are stream-ordered.
                 // Keep the CPU release/acquire boundary (skipped on device-planned 0-miss layers), omit the row copy.
@@ -234,7 +239,7 @@
                 return false;
             }
         }
-        strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated, 4 rank-direct)", (long) (sg_gated_[grp] ? 3 : rank_direct ? 4 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+        strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated, 4 rank-direct)", (long) (sg_gated_[grp] ? 3 : rank_direct ? 4 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_combine_env) ? 1 : 0));
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
                 native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
@@ -254,7 +259,7 @@
                                                     shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else
-        if (dec_batch && n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
+        if (dec_batch && n > 1 && native_combine_env) {   // one launch for the window's rows
             try {
                 native_moe_combine_multi(parts_ + (size_t) tb * K * N, w_ + tb * K, shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
@@ -342,7 +347,7 @@
             ++step;
         }
         flush_pending();
-        if (cudaMemcpyAsync(alesha_a_prelude_, Rt(0), (size_t) T * r_bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+        if (T > 0 && r_bytes > 0 && cudaMemcpyAsync(alesha_a_prelude_, Rt(0), (size_t) T * r_bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
             err = "verify: alesha-v3 prelude copy failed";
             return false;
         }
@@ -382,7 +387,7 @@
                 }
             }
             if (!next_clear) flush_pending();
-            if (cudaMemcpyAsync(alesha_s_prev_, Rt(0), (size_t) T * r_bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            if (T > 0 && r_bytes > 0 && cudaMemcpyAsync(alesha_s_prev_, Rt(0), (size_t) T * r_bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
                 err = "verify: alesha-v3 state copy failed";
                 return false;
             }
@@ -421,12 +426,20 @@
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
-        const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
-                                  T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump && !lm_head_lora_runtime().ready;
+        const bool head_loaded = head_ != nullptr && head_->loaded();
+        const bool lora_ready = lm_head_lora_runtime().ready;
+        const bool argmax_wanted = argmax_rows_wanted();
+        const bool nan_guard = nan_guard_on();
+        const bool head_mix_multi = head_mix_multi_enabled();
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+        const bool q6_head_reduce_env = env_opt_bool("STRATA_Q6_HEAD_REDUCE") == 1;
+#endif
+        const bool use_bitplane = head_loaded && head_->bitplane() != nullptr &&
+                                  T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump && !lora_ready;
         // Only materialized, unsplit logits reach this path. Direct
         // bitplane and sharded heads own their picks and guards as before.
         auto pick_head = [&](const float* logits, int count, int32_t* picks, uint32_t* flags) {
-            if (argmax_rows_wanted()) {
+            if (argmax_wanted) {
 #if defined(STRATA_USE_HIP)
                 if (flags && try_guarded_argmax_rows(logits, count, (int) n_vocab_, arg_scratch_, picks, flags, cs)) return;
 #endif
@@ -443,65 +456,35 @@
         const int HT = std::min(T - h0, kFusedGrMaxT);   // this chunk's columns: h0 .. h0 + HT
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
         // (no pending write, no inject)
-        const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
+        const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_loaded;
         bool q8_head = false;   // the fused read wrote the head's q8_1 activation image (xq_) itself
-        strata::dispatch::notef("head: final mixer q8=%ld fuse_head_gr=%ld native_head=%ld", (long) mix_q8, (long) fuse_head_gr, (long) (head_ != nullptr && head_->loaded()));
-        if (head_ != nullptr && head_->loaded())   // the head matrix itself is counted by native_mmvq / native_mmvq_il (n_out = the vocabulary)
+        strata::dispatch::notef("head: final mixer q8=%ld fuse_head_gr=%ld native_head=%ld", (long) mix_q8, (long) fuse_head_gr, (long) head_loaded);
+        if (head_loaded)   // the head matrix itself is counted by native_mmvq / native_mmvq_il (n_out = the vocabulary)
             strata::dispatch::notef("head: type %ld, T=%ld columns, vocabulary %ld", (long) head_->type(), (long) T, (long) n_vocab_);
-        if (mix_q8) {
+        if (mix_q8 || fuse_head_gr || (head_mix_multi && head_loaded)) {
+            if (!mix_q8 && !fuse_head_gr &&
+                (hn->kind != WeightKind::F32 || hd->kind != WeightKind::Bf16InF32 || hu->kind != WeightKind::Bf16InF32)) {
+                err = "verify: the output_hc_* weights have the wrong engine forms";
+                return false;
+            }
             FusedGrArgs fa[kFusedGrMaxT];
+            const bool apply_prev = fuse_head_gr;
+            const bool write_q8 = qcnt_ != nullptr && head_loaded;
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = fuse_head_gr;
-                if (fuse_head_gr) {
+                a.R = Rt(t); a.R_out = Rt(t); a.apply = apply_prev;
+                if (apply_prev) {
                     a.bo_prev = bo_ + t * N; a.inj_prev = inj2_ + t * HC;
                     a.inject_out = head_inj_;
                 }
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
-                a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
+                if (mix_q8) {
+                    a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
+                }
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.mixed = head_mixed_ + t * N;
-                if (qcnt_ != nullptr) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36; }
-            }
-            q8_head = fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, cs);
-        }
-        else if (fuse_head_gr) {
-            FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = h0; t < h0 + HT; ++t) {
-                FusedGrArgs& a = fa[t - h0];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
-                a.bo_prev = bo_ + t * N; a.inj_prev = inj2_ + t * HC;
-                a.w_norm = (const float*) hn->data;
-                a.w_down = (const uint16_t*) hd->data;
-                a.w_up = (const uint16_t*) hu->data;
-                a.w_inject = nullptr;
-                a.eps = EPS;
-                a.lo = lo_ + t * g.hc_lr;
-                a.rs = rs_ + t * HC;
-                a.inject_out = head_inj_;
-                a.mixed = head_mixed_ + t * N;
-                if (qcnt_ != nullptr && head_ != nullptr && head_->loaded()) {
-                    a.q8_cnt = qcnt_;
-                    a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36;
-                }
-            }
-            q8_head = fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, cs);
-        } else if (head_mix_multi_enabled() && head_ != nullptr && head_->loaded()) {
-            // the final mixer, the window's tokens in one read (fused_gr_read_multi without the pending write: the
-            // last layer's write was done above; its sums are gr_read's)
-            if (hn->kind != WeightKind::F32 || hd->kind != WeightKind::Bf16InF32 || hu->kind != WeightKind::Bf16InF32) {
-                err = "verify: the output_hc_* weights have the wrong engine forms";
-                return false;
-            }
-            FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = h0; t < h0 + HT; ++t) {
-                FusedGrArgs& a = fa[t - h0];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
-                a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
-                a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
-                a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC; a.mixed = head_mixed_ + t * N;
-                if (qcnt_ != nullptr) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36; }
+                if (write_q8) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36; }
             }
             q8_head = fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, cs);
         } else {
@@ -509,45 +492,45 @@
                 BlockBuffers bb = ss.block;
                 bb.R = Rt(t);
                 bb.mixed = head_mixed_ + t * N;
-                if (head_ != nullptr && head_->loaded()) {
+                if (head_loaded) {
                     if (!lm_head_mix(wt, g, bb, cs, err)) return false;
                 } else if (!lm_head(wt, g, bb, head_logits_ + (size_t) t * n_vocab_, cs, err)) {
                     return false;
                 }
             }
         }
-        if (head_ != nullptr && head_->loaded()) {
+        if (head_loaded) {
             try {
                 float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
                 if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs);   // (else the fused read wrote this chunk's image at xq_)
-                uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
+                uint32_t* const nf_dst = nan_guard && m_nf_ != nullptr
                                              ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
                                              : nullptr;
                 if (head_->is_split() && T <= head_->max_split_t()) {
                     head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, mmvq_il, arg_scratch_, m_out_ + h0,
                                             nf_dst, cs);
                 } else if (head_->head_screen_2bit() != nullptr && HT <= 6 && !logits_dump &&
-                           !lm_head_lora_runtime().ready && argmax_rows_wanted() &&
+                           !lora_ready && argmax_wanted &&
                            (sampling_.greedy || sampling_.temperature <= 0.f) &&
                            strata::kernels::head_screen_2bit_argmax(
                                head_->head_screen_2bit(), nullptr, xq_, (int) HT,
                                m_out_ + h0, cs, nf_dst, strata::kernels::kNonfiniteBlocks,
                                h0 == 0 && HT == T && !batch_rec_ ? head_screen : nullptr)) {
                     if (!bitplane && h0 > 0) {
-                        pick_head(head_logits_, h0, m_out_, nan_guard_on() ? m_nf_ : nullptr);
+                        pick_head(head_logits_, h0, m_out_, nan_guard ? m_nf_ : nullptr);
                     }
                     bitplane = true;
                 } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
                     if (!bitplane && h0 > 0) {
-                        pick_head(head_logits_, h0, m_out_, nan_guard_on() ? m_nf_ : nullptr);
+                        pick_head(head_logits_, h0, m_out_, nan_guard ? m_nf_ : nullptr);
                     }
                     bitplane = true;
 #if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
-                } else if (T == 1 && env_opt_bool("STRATA_Q6_HEAD_REDUCE") == 1 &&
+                } else if (T == 1 && q6_head_reduce_env &&
                            head_->type() == 14 && !head_->is_split() && !head_->on_host() && !head_->bitplane() &&
                            !batch_rec_ && !always_publish_ && lb_ == 0 && !next_ && !remote_opt_ &&
-                           !lm_head_lora_runtime().ready && !q8_head && nf_dst && argmax_rows_wanted() &&
+                           !lora_ready && !q8_head && nf_dst && argmax_wanted &&
                            (sampling_.greedy || sampling_.temperature <= 0.f) &&
                            !(mmvq_il && native_mmvq_il_supported(14, 1, (int) n_vocab_)) &&
                            try_q6_head_reduce(head_->weights(), xq_, hl, (int) N, (int) n_vocab_, T, m_out_, nf_dst, cs)) {
@@ -589,12 +572,13 @@
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        if (!bitplane && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
-            pick_head(head_logits_, T, m_out_, nan_guard_on() ? m_nf_ : nullptr);
+        if (!bitplane && !(head_loaded && head_->is_split() && T <= head_->max_split_t())) {
+            pick_head(head_logits_, T, m_out_, nan_guard ? m_nf_ : nullptr);
         }
     }
     stamp(g.n_layers, 1, 0);
-    if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_ && tap_dev_ != nullptr && m_tap_ != nullptr)
+    if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_ && tap_dev_ != nullptr && m_tap_ != nullptr &&
+        !tap_layers_.empty() && T > 0 && N > 0)
         copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
     if ((page_wave || wide_masks) && lb_ == 0 && le_ == g.n_layers && nQall == 10 &&
         g.n_layers == 40 && ss.alesha_loop == nullptr) {

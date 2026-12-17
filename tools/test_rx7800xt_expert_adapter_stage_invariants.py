@@ -19,33 +19,26 @@ Verifies:
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_env_hygiene,
+    read_repo_text,
+    strip_cpp_comments,
+)
+
 ADAPTER_INL = ROOT / "engine/src/core/expert_source_adapter.inl"
 GGUF_STAGE_INL = ROOT / "engine/src/core/expert_source_gguf_stage.inl"
 PIN_COMPLEMENT_INL = ROOT / "engine/src/core/expert_source_pin_complement.inl"
-
-TARGET_FILES: tuple[Path, ...] = (
-    ADAPTER_INL,
-    GGUF_STAGE_INL,
-    PIN_COMPLEMENT_INL,
-)
-
-_RE_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
-_RE_LINE_COMMENT = re.compile(r"//[^\n]*")
-_RE_STATIC_CONST_GETENV = re.compile(r"\bstatic\s+const\b[^\n;]*\bgetenv\s*\(")
-_RE_RAW_ATOI = re.compile(r"\b(?:std::)?atoi\s*\(")
-
-
-def _strip_comments(src: str) -> str:
-    no_block = _RE_BLOCK_COMMENT.sub(lambda m: "\n" * m.group(0).count("\n"), src)
-    return _RE_LINE_COMMENT.sub("", no_block)
+TARGET_FILES: tuple[Path, ...] = (ADAPTER_INL, GGUF_STAGE_INL, PIN_COMPLEMENT_INL)
 
 
 def _read_stripped(path: Path) -> str:
-    return _strip_comments(path.read_text(encoding="utf-8"))
+    return strip_cpp_comments(read_repo_text(path))
 
 
 def _reference_group_ids(ids: list[int], n_expert: int) -> tuple[list[int], list[list[int]]]:
@@ -206,16 +199,7 @@ def _trim_boundary_no_div(
 
 class TestExpertAdapterStagePinInvariants(unittest.TestCase):
     def test_env_hygiene_no_static_const_getenv_or_raw_atoi(self) -> None:
-        for path in TARGET_FILES:
-            src = _read_stripped(path)
-            self.assertIsNone(
-                _RE_STATIC_CONST_GETENV.search(src),
-                f"{path.name}: found static const getenv",
-            )
-            self.assertIsNone(
-                _RE_RAW_ATOI.search(src),
-                f"{path.name}: found raw atoi/std::atoi",
-            )
+        assert_env_hygiene(self, TARGET_FILES)
 
     def test_no_static_latched_env_caches(self) -> None:
         adapter_src = _read_stripped(ADAPTER_INL)

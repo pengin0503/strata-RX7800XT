@@ -12,6 +12,8 @@
 #include "strata/platform/cpu_relax.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -46,11 +48,31 @@ struct Meta {                           // one block, uploaded with one copy per
     int32_t out_row[CAP];               // multi-GPU: compact row -> entry row in the host `out`
 };
 
+constexpr int kMaxTrackedPeerDevices = 32;
+std::array<std::atomic<uint8_t>, kMaxTrackedPeerDevices> g_peer_direct_for_dev{};
+
+bool parse_peer_env_int(const char* name, int& out) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return false;
+    char* end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || errno == ERANGE) return false;
+    out = (int) parsed;
+    return true;
+}
+
 /// Switches the calling thread to `dev` and back.  The engine's own thread lives on device 0.
 struct On {
     int prev = 0;
-    explicit On(int dev) { cudaGetDevice(&prev); if (prev != dev) cudaSetDevice(dev); }
-    ~On() { int cur = 0; cudaGetDevice(&cur); if (cur != prev) cudaSetDevice(prev); }
+    bool switched = false;
+    explicit On(int dev) {
+        if (cudaGetDevice(&prev) == cudaSuccess && prev != dev) {
+            cudaSetDevice(dev);
+            switched = true;
+        }
+    }
+    ~On() { if (switched) cudaSetDevice(prev); }
 };
 
 /// #2666: `cudaDeviceCanAccessPeer` said yes and `cudaDeviceEnablePeerAccess` succeeded, and on a pair of GPUs behind a host bridge
@@ -64,7 +86,7 @@ struct On {
 /// or stall at ~98 ms per copy. Skipping P2P upfront avoids poisoning the device and uses fast portable host staging.
 bool p2p_topology_safe(int dev0, int dev1) {
     if (dev0 == dev1) return true;
-    if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && np[0] != '\0' && std::atoi(np) == 0) return true;
+    if (int np = 0; parse_peer_env_int("STRATA_PEER_NO_P2P", np) && np == 0) return true;
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
     int atomic_ok = 0;
     if (cudaDeviceGetP2PAttribute(&atomic_ok, cudaDevP2PAttrNativeAtomicSupported, dev0, dev1) == cudaSuccess && atomic_ok) {
@@ -243,7 +265,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         int a = 0, b = 0;
         if (cudaDeviceCanAccessPeer(&a, primary_device(), device) != cudaSuccess) { (void) cudaGetLastError(); a = 0; }
         if (cudaDeviceCanAccessPeer(&b, device, primary_device()) != cudaSuccess) { (void) cudaGetLastError(); b = 0; }
-        if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0) a = 0;   // test knob: pretend the pair has no P2P
+        if (int np = 0; parse_peer_env_int("STRATA_PEER_NO_P2P", np) && np != 0) a = 0;   // test knob: pretend the pair has no P2P
         p2p_ = a && b;
         if (p2p_ && !p2p_topology_safe(primary_device(), device)) {
             std::fprintf(stderr, "strata: peer GPU %d: GPUs sit behind a PCIe host bridge (PHB/SYS, no shared PCIe switch or NVLink); "
@@ -278,6 +300,9 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
                 p2p_ = false;
             }
         }
+    }
+    if (device >= 0 && device < kMaxTrackedPeerDevices) {
+        g_peer_direct_for_dev[(size_t) device].store(direct_mode() ? 1u : 0u, std::memory_order_relaxed);
     }
     On on(device);
     device_ = device;
@@ -366,13 +391,12 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
 }
 
 bool PeerExperts::direct_mode() {
-    const char* e = std::getenv("STRATA_PEER_DIRECT");
-    return e == nullptr || std::atoi(e) != 0;
+    int v = 1;
+    return !parse_peer_env_int("STRATA_PEER_DIRECT", v) || v != 0;
 }
 
 bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                          const int32_t* kind, std::string& err, float* out) {
-    const bool direct = direct_mode() && out != nullptr;
     struct Timer {
         double& acc;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -392,34 +416,71 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         err = "peer experts: null launch inputs";
         return false;
     }
+    const bool direct = out != nullptr &&
+        (device_ < kMaxTrackedPeerDevices
+             ? g_peer_direct_for_dev[(size_t) device_].load(std::memory_order_relaxed) != 0
+             : direct_mode());
     Meta& m = *(Meta*) h_meta_;
-    int groups = 0, rows = 0;
-    uint8_t visited[CAP];
-    std::memset(visited, 0, (size_t) n);
-    // distinct experts in routing order; each one's entries become compact rows
+    // O(N) grouping via generation-stamped expert-id table, preserving routing order
+    struct PeerGroupScratch {
+        std::vector<uint32_t> seen_gen;
+        std::vector<int32_t> eid_group;
+        uint32_t gen = 0;
+    };
+    thread_local PeerGroupScratch gscratch;
+    if (gscratch.seen_gen.size() < (size_t) n_expert_) {
+        gscratch.seen_gen.assign((size_t) n_expert_, 0);
+        gscratch.eid_group.assign((size_t) n_expert_, -1);
+        gscratch.gen = 0;
+    }
+    if (++gscratch.gen == 0) {
+        std::fill(gscratch.seen_gen.begin(), gscratch.seen_gen.end(), 0);
+        gscratch.gen = 1;
+    }
+    const uint32_t gen = gscratch.gen;
+    const int32_t* layer_res = res_.data() + (size_t) layer * (size_t) n_expert_;
+    int32_t entry_group[CAP];
+    int32_t gcount[CAP];
+    int groups = 0;
     for (int64_t i = 0; i < n; ++i) {
-        if (kind[i] != 2 || visited[i]) continue;
+        if (kind[i] != 2) { entry_group[i] = -1; continue; }
         const int32_t eid = ids[i];
         if (eid < 0 || eid >= n_expert_) { err = "peer experts: expert id out of range"; return false; }
-        const int32_t slot = res_[(size_t) (layer * n_expert_ + eid)];
-        if (slot < 0) { err = "peer experts: an entry was planned for the peer but is not resident"; return false; }
-        m.ptr[groups] = (unsigned long long) cache_.device_slot(slot);
-        m.start[groups] = rows;
-        for (int64_t j = i; j < n; ++j) {
-            if (kind[j] == 2 && ids[j] == eid) {
-                visited[j] = 1;
-                m.dst[rows] = rows;
-                m.tok[rows] = (int32_t) (j / k);
-                m.out_row[rows] = (int32_t) j;
-                if (!direct) row_of_.push_back((int32_t) j);
-                ++rows;
-            }
+        int32_t g;
+        if (gscratch.seen_gen[(size_t) eid] == gen) {
+            g = gscratch.eid_group[(size_t) eid];
+        } else {
+            const int32_t slot = layer_res[(size_t) eid];
+            if (slot < 0) { err = "peer experts: an entry was planned for the peer but is not resident"; return false; }
+            g = groups++;
+            gscratch.seen_gen[(size_t) eid] = gen;
+            gscratch.eid_group[(size_t) eid] = g;
+            m.ptr[g] = (unsigned long long) cache_.device_slot(slot);
+            gcount[g] = 0;
+            ++experts_;
         }
-        ++groups;
-        ++experts_;
+        entry_group[i] = g;
+        ++gcount[g];
     }
     if (groups == 0) return true;
+    int32_t gwrite[CAP];
+    int rows = 0;
+    for (int g = 0; g < groups; ++g) {
+        m.start[g] = rows;
+        gwrite[g] = rows;
+        rows += gcount[g];
+    }
     m.start[groups] = rows;
+    if (!direct) row_of_.resize((size_t) rows);
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t g = entry_group[i];
+        if (g < 0) continue;
+        const int32_t pos = gwrite[g]++;
+        m.dst[pos] = pos;
+        m.tok[pos] = (int32_t) (i / k);
+        m.out_row[pos] = (int32_t) i;
+        if (!direct) row_of_[(size_t) pos] = (int32_t) i;
+    }
     m.count[0] = groups;
     m.count[1] = rows;
     // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
@@ -505,8 +566,9 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
             else if (r0[e] < 0 && ue >= 2.0f) cand.emplace_back(ue, e);
         }
         if (cand.empty() || vict.empty()) continue;
-        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
         const size_t nc = std::min(cand.size(), vict.size());
+        std::partial_sort(cand.begin(), cand.begin() + (ptrdiff_t) nc, cand.end(),
+                          [](auto& a, auto& b) { return a.first > b.first; });
         std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
                           [](auto& a, auto& b) { return a.first < b.first; });
         for (size_t i = 0; i < nc; ++i) {
@@ -515,8 +577,13 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         }
     }
     if (swaps.empty()) return true;
-    std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-    if ((int) swaps.size() > max_swaps) swaps.resize((size_t) max_swaps);
+    if ((int) swaps.size() > max_swaps) {
+        std::partial_sort(swaps.begin(), swaps.begin() + max_swaps, swaps.end(),
+                          [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+        swaps.resize((size_t) max_swaps);
+    } else {
+        std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+    }
     const bool gated = gate_landed_ != nullptr && gate_has_ != nullptr && gate_last_ != nullptr;
     if (gated) {   // the copies go in layer order and each layer's landing raises the gate's counter
         std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
@@ -550,8 +617,9 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
         if (gated && issued_layer >= 0 && issued_layer != s.layer && !tick(issued_layer)) return false;
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
-                                refill_), "refill", err)) {
+        const size_t bb = (size_t) lay.blob_bytes(s.layer);
+        if (bb > 0 && !ck(cudaMemcpyAsync(cache_.device_slot(slot), b, bb, cudaMemcpyHostToDevice,
+                                          refill_), "refill", err)) {
             (void) cudaStreamSynchronize(refill_);
             if (gated) {
                 if (h_gate_ != nullptr) *h_gate_ = (int32_t) n_layers_;

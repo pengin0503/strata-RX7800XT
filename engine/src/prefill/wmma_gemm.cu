@@ -21,6 +21,8 @@
 #include <hip/hip_bfloat16.h>
 
 #include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
@@ -40,6 +42,7 @@ using v8fp32 = float __attribute__((ext_vector_type(8)));
 constexpr int kGfx1101WaveSize = 32;
 constexpr size_t kGfx1101LdsMaxBytes = 65536;  // 64 KiB LDS per CU
 constexpr int kLdsPadHalf = 8;                 // +16 B padding: preserves uint4 alignment & avoids 32-bank conflicts
+static_assert(128 % kGfx1101WaveSize == 0 && 256 % kGfx1101WaveSize == 0, "gfx1101 Wave32 threadblock multiple");
 
 // Wave AA (AA-7): RDNA3 gfx1101 WMMA tile swizzling (GroupSize=8) + s_setprio(1/0) wave priority hints.
 #if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
@@ -51,14 +54,14 @@ constexpr int kLdsPadHalf = 8;                 // +16 B padding: preserves uint4
 template <int GroupSize = 8>
 __device__ __forceinline__ void rdna3_swizzle_tile_id(
     int bx, int by, int grid_x, int grid_y, int& out_m_blk, int& out_n_blk) {
-    const int linear = by * grid_x + bx;
-    const int blocks_per_group = GroupSize * grid_x;
-    const int group_id = linear / blocks_per_group;
-    const int first_m = group_id * GroupSize;
+    const int64_t linear = (int64_t) by * grid_x + bx;
+    const int64_t blocks_per_group = (int64_t) GroupSize * grid_x;
+    const int64_t group_id = linear / blocks_per_group;
+    const int first_m = (int) (group_id * GroupSize);
     const int group_m = min(GroupSize, grid_y - first_m);
-    const int rem = linear - group_id * blocks_per_group;
-    out_m_blk = first_m + (rem % group_m);
-    out_n_blk = rem / group_m;
+    const int64_t rem = linear - group_id * blocks_per_group;
+    out_m_blk = first_m + (int) (rem % group_m);
+    out_n_blk = (int) (rem / group_m);
 }
 
 static bool strata_wmma_gfx11_device(bool only_gfx1101 = false) {
@@ -240,10 +243,15 @@ __global__ void __launch_bounds__(kGfx1101WaveSize, 8) gemm_wmma_16x16_1w(
     const int lane_lo = lane & 15;
     const int lane_hi = lane >> 4;
     v8fp32 c_acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int m_row = m_tile + lane_lo;
+    const int n_row = n_tile + lane_lo;
+    const uint16_t* x_row_ptr = (m_row < T) ? (X + (int64_t) m_row * K) : nullptr;
+    const uint16_t* w_row_ptr = (n_row < N) ? (W + (int64_t) n_row * K) : nullptr;
 
     for (int k_tile = 0; k_tile < K; k_tile += 16) {
-        const auto a_frag = load_frag_row<ElemT>(X, m_tile + lane_lo, T, K, k_tile);
-        const auto b_frag = load_frag_row<ElemT>(W, n_tile + lane_lo, N, K, k_tile);
+        typename WmmaTraits<ElemT>::vec_t a_frag{}, b_frag{};
+        if (x_row_ptr) __builtin_memcpy(&a_frag, x_row_ptr + k_tile, sizeof(a_frag));
+        if (w_row_ptr) __builtin_memcpy(&b_frag, w_row_ptr + k_tile, sizeof(b_frag));
         c_acc = WmmaTraits<ElemT>::mma(a_frag, b_frag, c_acc);
     }
     store_wmma_tile(c_acc, Y, m_tile, n_tile, T, N, ldy, beta, lane_lo, lane_hi);
@@ -287,12 +295,12 @@ __global__ void __launch_bounds__(128, 4) gemm_wmma_64x64_4w(
     const int row_in_tile = tid >> 1;     // 0..63
     const int k_sub = (tid & 1) << 3;     // 0 or 8
     const int actual_n = n_tile + row_in_tile;
+    const uint16_t* w_row_ptr = (actual_n < N) ? (W + (int64_t) actual_n * K + k_sub) : nullptr;
 
     auto load_w_into_lds = [&](int buf, int k_tile) {
-        const int actual_k = k_tile + k_sub;
         uint4 val = {0, 0, 0, 0};
-        if (actual_n < N && actual_k < K) {
-            val = *reinterpret_cast<const uint4*>(W + (int64_t) actual_n * K + actual_k);
+        if (w_row_ptr && k_tile + k_sub < K) {
+            val = *reinterpret_cast<const uint4*>(w_row_ptr + k_tile);
         }
         *reinterpret_cast<uint4*>(&b_lds[buf][row_in_tile][k_sub]) = val;
     };
@@ -301,6 +309,7 @@ __global__ void __launch_bounds__(128, 4) gemm_wmma_64x64_4w(
     hip_lds_barrier();
 
     const int m_row = m_tile + wave_id * 16 + lane_lo;
+    const uint16_t* x_row_ptr = (m_row < T) ? (X + (int64_t) m_row * K) : nullptr;
     int cur_buf = 0;
 
     for (int k_tile = 0; k_tile < K; k_tile += 16) {
@@ -308,7 +317,8 @@ __global__ void __launch_bounds__(128, 4) gemm_wmma_64x64_4w(
         const bool more = (k_tile + 16 < K);
         if (more) load_w_into_lds(next_buf, k_tile + 16);
 
-        const vec_t a_frag = load_frag_row<ElemT>(X, m_row, T, K, k_tile);
+        vec_t a_frag{};
+        if (x_row_ptr) __builtin_memcpy(&a_frag, x_row_ptr + k_tile, sizeof(a_frag));
         if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(1); }
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -373,13 +383,16 @@ __global__ void __launch_bounds__(256, 2) gemm_wmma_v2_64x128x32(
     const int actual_m = m_tile + row0;
     const int actual_n0 = n_tile + row0;
     const int actual_n1 = n_tile + row0 + 64;
+    const uint16_t* x_ptr = (actual_m < T) ? (X + (int64_t) actual_m * K + col) : nullptr;
+    const uint16_t* w0_ptr = (actual_n0 < N) ? (W + (int64_t) actual_n0 * K + col) : nullptr;
+    const uint16_t* w1_ptr = (actual_n1 < N) ? (W + (int64_t) actual_n1 * K + col) : nullptr;
 
     auto load_ab = [&](int buf, int k_tile) {
-        const int ak = k_tile + col;
+        const bool k_ok = (k_tile + col < K);
         uint4 va = {0, 0, 0, 0}, vb0 = {0, 0, 0, 0}, vb1 = {0, 0, 0, 0};
-        if (actual_m < T && ak < K)  va  = *reinterpret_cast<const uint4*>(X + (int64_t) actual_m * K + ak);
-        if (actual_n0 < N && ak < K) vb0 = *reinterpret_cast<const uint4*>(W + (int64_t) actual_n0 * K + ak);
-        if (actual_n1 < N && ak < K) vb1 = *reinterpret_cast<const uint4*>(W + (int64_t) actual_n1 * K + ak);
+        if (x_ptr && k_ok)  va  = *reinterpret_cast<const uint4*>(x_ptr + k_tile);
+        if (w0_ptr && k_ok) vb0 = *reinterpret_cast<const uint4*>(w0_ptr + k_tile);
+        if (w1_ptr && k_ok) vb1 = *reinterpret_cast<const uint4*>(w1_ptr + k_tile);
         *reinterpret_cast<uint4*>(&a_lds[buf][row0][col]) = va;
         *reinterpret_cast<uint4*>(&b_lds[buf][row0][col]) = vb0;
         *reinterpret_cast<uint4*>(&b_lds[buf][row0 + 64][col]) = vb1;
@@ -466,18 +479,24 @@ __global__ void __launch_bounds__(256, 2) gemm_wmma_rdna3_sb_64x128x64(
     const int am0 = m_tile + r32, am1 = m_tile + r32 + 32;
     const int an0 = n_tile + r32, an1 = n_tile + r32 + 32;
     const int an2 = n_tile + r32 + 64, an3 = n_tile + r32 + 96;
+    const uint16_t* xa0_ptr = (am0 < T) ? (X + (int64_t) am0 * K + c8) : nullptr;
+    const uint16_t* xa1_ptr = (am1 < T) ? (X + (int64_t) am1 * K + c8) : nullptr;
+    const uint16_t* wb0_ptr = (an0 < N) ? (W + (int64_t) an0 * K + c8) : nullptr;
+    const uint16_t* wb1_ptr = (an1 < N) ? (W + (int64_t) an1 * K + c8) : nullptr;
+    const uint16_t* wb2_ptr = (an2 < N) ? (W + (int64_t) an2 * K + c8) : nullptr;
+    const uint16_t* wb3_ptr = (an3 < N) ? (W + (int64_t) an3 * K + c8) : nullptr;
 
     uint4 ra0 = {0, 0, 0, 0}, ra1 = {0, 0, 0, 0};
     uint4 rb0 = {0, 0, 0, 0}, rb1 = {0, 0, 0, 0}, rb2 = {0, 0, 0, 0}, rb3 = {0, 0, 0, 0};
 
     auto load_gmem = [&](int k_tile) {
-        const int ak = k_tile + c8;
-        ra0 = (am0 < T && ak < K) ? *reinterpret_cast<const uint4*>(X + (int64_t) am0 * K + ak) : uint4{0, 0, 0, 0};
-        ra1 = (am1 < T && ak < K) ? *reinterpret_cast<const uint4*>(X + (int64_t) am1 * K + ak) : uint4{0, 0, 0, 0};
-        rb0 = (an0 < N && ak < K) ? *reinterpret_cast<const uint4*>(W + (int64_t) an0 * K + ak) : uint4{0, 0, 0, 0};
-        rb1 = (an1 < N && ak < K) ? *reinterpret_cast<const uint4*>(W + (int64_t) an1 * K + ak) : uint4{0, 0, 0, 0};
-        rb2 = (an2 < N && ak < K) ? *reinterpret_cast<const uint4*>(W + (int64_t) an2 * K + ak) : uint4{0, 0, 0, 0};
-        rb3 = (an3 < N && ak < K) ? *reinterpret_cast<const uint4*>(W + (int64_t) an3 * K + ak) : uint4{0, 0, 0, 0};
+        const bool k_ok = (k_tile + c8 < K);
+        ra0 = (xa0_ptr && k_ok) ? *reinterpret_cast<const uint4*>(xa0_ptr + k_tile) : uint4{0, 0, 0, 0};
+        ra1 = (xa1_ptr && k_ok) ? *reinterpret_cast<const uint4*>(xa1_ptr + k_tile) : uint4{0, 0, 0, 0};
+        rb0 = (wb0_ptr && k_ok) ? *reinterpret_cast<const uint4*>(wb0_ptr + k_tile) : uint4{0, 0, 0, 0};
+        rb1 = (wb1_ptr && k_ok) ? *reinterpret_cast<const uint4*>(wb1_ptr + k_tile) : uint4{0, 0, 0, 0};
+        rb2 = (wb2_ptr && k_ok) ? *reinterpret_cast<const uint4*>(wb2_ptr + k_tile) : uint4{0, 0, 0, 0};
+        rb3 = (wb3_ptr && k_ok) ? *reinterpret_cast<const uint4*>(wb3_ptr + k_tile) : uint4{0, 0, 0, 0};
     };
 
     auto store_lds = [&]() {
@@ -527,10 +546,21 @@ __global__ void __launch_bounds__(256, 2) gemm_wmma_rdna3_sb_64x128x64(
     store_wmma_tile_x4(c_acc, Y, m_tile_wave, n_tile_wave, T, N, ldy, beta, lane_lo, lane_hi);
 }
 
+static inline int parse_env_int(const char* name, int fallback = 0) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return fallback;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (errno == ERANGE || end == v) return fallback;
+    if (parsed < INT_MIN) return INT_MIN;
+    if (parsed > INT_MAX) return INT_MAX;
+    return (int) parsed;
+}
+
 // Opt-in (default OFF, ΔKLD=0.0 when unset) RDNA3 GroupSize=8 tile swizzling + s_setprio(1/0) + single-buffered LDS.
 static inline int rdna3_wmma_swizzle_mode() {
-    const char* v = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
-    return v != nullptr ? std::atoi(v) : 0;
+    return parse_env_int("STRATA_RDNA3_WMMA_SWIZZLE", 0);
 }
 
 static inline bool rdna3_wmma_swizzle_enabled() {
@@ -538,20 +568,17 @@ static inline bool rdna3_wmma_swizzle_enabled() {
 }
 
 static inline int wmma_gemm_v2_mode() {
-    const char* v = std::getenv("STRATA_WMMA_GEMM_V2");
-    return v != nullptr ? std::atoi(v) : 0;
+    return parse_env_int("STRATA_WMMA_GEMM_V2", 0);
 }
 
 // Opt-in (default OFF, ΔKLD=0) small-M / Split-K tile dispatch hints for 60-CU gfx1101.
 static inline bool wmma_splitk_hints_enabled() {
-    const char* v = std::getenv("STRATA_WMMA_SPLITK_HINTS");
-    return v != nullptr && std::atoi(v) > 0;
+    return parse_env_int("STRATA_WMMA_SPLITK_HINTS", 0) > 0;
 }
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 static inline bool wmma_use_unsloth() {
-    const char* v = std::getenv("STRATA_WMMA_UNSLOTH");
-    return v != nullptr && std::atoi(v) > 0;
+    return parse_env_int("STRATA_WMMA_UNSLOTH", 0) > 0;
 }
 #endif
 
@@ -569,15 +596,14 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
 
     hipStream_t s = static_cast<hipStream_t>(stream);
     const bool aligned16 = ((((uintptr_t) X | (uintptr_t) W) & 15u) == 0);
-    const bool swizzle = rdna3_wmma_swizzle_enabled();
+    const bool swizzle = (aligned16 && T >= 16 && N >= 32) ? rdna3_wmma_swizzle_enabled() : false;
     if (swizzle && aligned16 && T >= 32 && N >= 64 && (K % 64 == 0)) {
         dim3 block(256);
         dim3 grid((uint32_t) ((N + 127) / 128), (uint32_t) ((T + 63) / 64), 1);
         gemm_wmma_rdna3_sb_64x128x64<ElemT><<<grid, block, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
         return hipGetLastError() == hipSuccess;
     }
-    const int v2 = wmma_gemm_v2_mode();
-    if (aligned16 && v2 >= 1 && T >= 32 && N >= 64 && (K % 32 == 0)) {
+    if (aligned16 && T >= 32 && N >= 64 && (K % 32 == 0) && wmma_gemm_v2_mode() >= 1) {
         dim3 block(256);
         dim3 grid((uint32_t) ((N + 127) / 128), (uint32_t) ((T + 63) / 64), 1);
         if (swizzle) {
@@ -609,16 +635,16 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
 // chunks cyclically. Keep that FP32 FMA order and the PostGSU3 sum. Four
 // lanes own one output, with three active partials and no global workspace.
 template<int K, int Cols>
-static __global__ void narrow_gsu3(const uint16_t* X, int ldx, const uint16_t* W, const uint16_t* B, float* Y, int T) {
+static __global__ void __launch_bounds__(128, 4) narrow_gsu3(const uint16_t* X, int ldx, const uint16_t* W, const uint16_t* B, float* Y, int T) {
     const int lane = threadIdx.x & 3;
-    const int out = blockIdx.x * 32 + threadIdx.x / 4;
-    const int t = out / Cols;
+    const int64_t out = (int64_t) blockIdx.x * 32 + (threadIdx.x >> 2);
+    const int64_t t = out / Cols;
     if (t >= T) return;
-    const uint16_t* x = X + (size_t)t * ldx;
+    const uint16_t* x = X + (size_t) t * ldx;
     static_assert(Cols == 4 || Cols == 64);
     // One 128-thread block per 32 columns. The A/B choice is uniform.
-    const int col = out % Cols;
-    const uint16_t* w = col < 32 ? W + col * K : B + (col - 32) * K;
+    const int col = (int) (out % Cols);
+    const uint16_t* w = col < 32 ? W + (size_t) col * K : B + (size_t) (col - 32) * K;
     float acc = 0.f;
     if (lane < 3) {
         for (int k = 16 * lane; k < K; k += 48) {
@@ -707,9 +733,11 @@ bool strata_pf_shared_pfg_f16(const uint16_t* x, const uint16_t* wg, const uint1
     using namespace strata::prefill::shared_pfg;
     if (!x || !wg || !wu || !h || ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(wg) |
                                    reinterpret_cast<uintptr_t>(wu)) & 15u) != 0u) return false;
-    if (!shape(t, kFeatures, kInput, INT64_MAX, ldw == weight_stride(true)) ||
+    if (t <= 0 || !shape(t, kFeatures, kInput, INT64_MAX, ldw == weight_stride(true)) ||
         (ldw != weight_stride(false) && ldw != weight_stride(true)) || !strata_pf_shared_pfg_available()) return false;
-    const auto grid = (unsigned) (((t + kM - 1) / kM) * (kFeatures / kN));
+    const int64_t grid64 = ((t + kM - 1) / kM) * (kFeatures / kN);
+    if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+    const auto grid = (unsigned) grid64;
     const auto s = static_cast<hipStream_t>(stream);
     if (rdna3_wmma_swizzle_mode() >= 2)
         pfg::kernel_shared_pair<true><<<grid, 256, 0, s>>>(
@@ -765,7 +793,9 @@ bool strata_pf_hcdown_exact_bf16(const uint16_t* X, int64_t ldx, const uint16_t*
     if (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(W)) & 15u) != 0u)
         return false;
     if (!strata_wmma_gfx11_device()) return false;
-    const unsigned grid = (unsigned) (2 * ((T + pfg::HX_BM - 1) / pfg::HX_BM));
+    const int64_t grid64 = 2 * ((T + pfg::HX_BM - 1) / pfg::HX_BM);
+    if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+    const unsigned grid = (unsigned) grid64;
     if (N == pfg::HX_N && K == pfg::HX_K) {
         pfg::kernel_hcd_exact<320, 160, 10240><<<grid, pfg::HX_NT, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, W, Y, (int) T);
         return hipGetLastError() == hipSuccess;

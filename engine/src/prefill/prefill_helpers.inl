@@ -6,13 +6,42 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
     if (!r) err = v.name(suffix) + " is missing";
     return r;
 }
+// Stream-scoped Query-before-Synchronize helper with guarded null-stream fallback (avoids unconditional device stalls).
+inline void pf_sync_stream_or_device(void* stream) {
+    if (stream != nullptr) {
+        (void) pf_sync_stream_fast((hipStream_t) stream);
+        return;
+    }
+    if (cudaStreamQuery(nullptr) == cudaErrorNotReady) (void) cudaDeviceSynchronize();
+}
+
+inline int pf_parse_flag01(const char* s) {
+    return (s && (s[0] == '0' || s[0] == '1') && !s[1]) ? (s[0] - '0') : -1;
+}
+
+inline bool pf_is_gfx1101(int device) {
+#if defined(STRATA_USE_HIP)
+    cudaDeviceProp prop{};
+    return cached_device_properties(device, prop) && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+#else
+    (void) device;
+    return false;
+#endif
+}
+
+// Shared hyper-connection weight names (zero per-half/per-layer/per-chunk std::string heap allocations).
+static const std::string kPfHcNames[2][4] = {
+    {"hc_attn_norm.weight", "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight"},
+    {"hc_ffn_norm.weight",  "hc_ffn_down.weight",  "hc_ffn_up.weight",  "hc_ffn_inject.weight"},
+};
+
 // STRATA_COLD_TRACE=1 (diagnostic): the wall time of the first 80 dense projections of the process, each synchronized, to show
 // which first calls pay a one-time cost (library / code object loads).
 struct ColdTrace {
     std::atomic<int> n{0};
     std::mutex mu;
     std::chrono::steady_clock::time_point t0;
-    bool begin() {
+    bool begin(void* stream = nullptr) {
         if (n.load(std::memory_order_relaxed) >= 80) return false;
         if (const env_cfg::RunEnvSnapshot* snap = env_cfg::active_run_env()) {
             if (!snap->cold_trace) return false;
@@ -20,14 +49,14 @@ struct ColdTrace {
             const char* e = std::getenv("STRATA_COLD_TRACE");
             if (e == nullptr || e[0] != '1') return false;
         }
-        cudaDeviceSynchronize();
+        pf_sync_stream_or_device(stream);
         std::lock_guard<std::mutex> lk(mu);
         if (n.load(std::memory_order_relaxed) >= 80) return false;
         t0 = std::chrono::steady_clock::now();
         return true;
     }
-    void end(const char* what, const std::string& name, int64_t T, int64_t N, int64_t K) {
-        cudaDeviceSynchronize();
+    void end(const char* what, const std::string& name, int64_t T, int64_t N, int64_t K, void* stream = nullptr) {
+        pf_sync_stream_or_device(stream);
         double ms = 0.0;
         int idx = 0;
         {
@@ -72,16 +101,20 @@ using ProjectionName = ProjectionLabel<core::LayerView>;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const ProjectionName& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0, int64_t* pfg_ld = nullptr) {
     if (!w->native_data) { err = "prefill: " + name.diagnostic() + " has no native GGUF blocks (run with --native)"; return false; }
-    const bool ct = g_cold.begin();
+    if (T <= 0) return true;
+    void* const sync_stream = gm.stream();
+    const bool ct = g_cold.begin(sync_stream);
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, pfg_ld);
-    if (ct) g_cold.end("native", name.diagnostic(), T, w->ne1, w->ne0);
+    if (ct) g_cold.end("native", name.diagnostic(), T, w->ne1, w->ne0, sync_stream);
     return true;
 }
 // Materialize gate/up only on the reference path. Down and the shared
 // scalar gate are intentionally outside the contrast.
 bool native_shared_gate_up(Gemm& gm, const core::WeightRef* gate, const core::WeightRef* up, const uint16_t* x,
                            float* gtmp, float* utmp, uint16_t* h, int64_t t, const core::LayerView& v,
-                           void* stream, std::string& err, int64_t layer, int64_t pos) {
+                           void* stream, std::string& err, int64_t layer, int64_t pos,
+                           int kv_ab_probe_override = -1) {
+    if (t <= 0) return true;
     int64_t control_ld = 0, gate_ld = 0, up_ld = 0;
     auto receipt = [&](int mode, int64_t ld) {
         std::fprintf(stderr, "strata prefill: gfx1101 shared PFG mode=%d layer=%lld pos=%lld rows=%lld stride=%lld\n",
@@ -92,8 +125,10 @@ bool native_shared_gate_up(Gemm& gm, const core::WeightRef* gate, const core::We
     constexpr uint64_t payload = 512 * 2048 / 32 * strata::quant::kBlockQ8_0;
     if (gate->native_type == q8 && up->native_type == q8 && gate->native_bytes == payload &&
         up->native_bytes == payload && gate->ne0 == up->ne0 && gate->ne1 == up->ne1) {
-        const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-        const bool observe = probe && std::strcmp(probe, "1") == 0;
+        const bool observe = kv_ab_probe_override >= 0 ? (kv_ab_probe_override != 0) : [&] {
+            const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+            return probe && std::strcmp(probe, "1") == 0;
+        }();
         if (gm.native_shared_pfg(x, gate->native_data, up->native_data, h, t, gate->ne1, gate->ne0,
                                  observe ? &control_ld : nullptr)) {
             if (observe && control_ld > 0) receipt(1, control_ld);
@@ -114,6 +149,8 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data || w->hc_fp16) { err = "prefill: " + name.diagnostic() + " is not a resident BF16 tensor"; return false; }
+    if (T <= 0) return true;
+    void* const sync_stream = stream ? stream : gm.stream();
     const uint16_t* wb = (const uint16_t*) w->data;
     std::unique_lock<std::mutex> scratch_lock;
     if (w->q8_scale != nullptr) {
@@ -128,8 +165,7 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
         scratch_lock = std::unique_lock<std::mutex>(slot.mu);
         if (w->elements > slot.cap) {
             if (slot.ptr) {
-                if (stream) (void) pf_sync_stream_fast((hipStream_t) stream);
-                else cudaDeviceSynchronize();
+                pf_sync_stream_or_device(sync_stream);
                 cudaFree(slot.ptr);
                 slot.ptr = nullptr;
                 slot.cap = 0;
@@ -139,12 +175,12 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
             }
             slot.cap = w->elements;
         }
-        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, slot.ptr, (long long) w->elements, stream);
+        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, slot.ptr, (long long) w->elements, sync_stream);
         wb = slot.ptr;
     }
-    const bool ct = g_cold.begin();
+    const bool ct = g_cold.begin(sync_stream);
     gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);
-    if (ct) g_cold.end("bf16", name.diagnostic(), T, w->ne1, w->ne0);
+    if (ct) g_cold.end("bf16", name.diagnostic(), T, w->ne1, w->ne0, sync_stream);
     if (X_lo) gm.bf16(X_lo, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 1.0f);
     return true;
 }
@@ -369,9 +405,7 @@ bool try_batched_embed_gather(ImplT& m, const core::ModelGeometry& g, const int6
 
 inline bool ple_prefill_recompute_enabled(int device) {
 #if defined(__linux__) && defined(STRATA_USE_HIP)
-    if (!env_cfg::is_true_token(std::getenv("STRATA_PLE_PREFILL_RECOMPUTE"))) return false;
-    cudaDeviceProp prop{};
-    return cached_device_properties(device, prop) && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+    return env_cfg::is_true_token(std::getenv("STRATA_PLE_PREFILL_RECOMPUTE")) && pf_is_gfx1101(device);
 #else
     (void) device;
     return false;
@@ -433,17 +467,43 @@ inline bool hc_acquire_views(const core::WeightRef*& wd, const core::WeightRef*&
     return true;
 }
 
+// Per-run hoisted GDN env flags (eliminates 4-7 std::getenv calls per GDN layer per chunk).
+struct GdnRunEnv {
+    bool ab = false;
+    bool kv_ab_probe_true = false;
+    bool kv_ab_probe_eq1 = false;
+    const char* fp32_bundle = nullptr;
+    bool bundle_any = false;
+    static GdnRunEnv load(const char* kv_ab_probe_raw = nullptr, bool has_probe_raw = false) {
+        GdnRunEnv e;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        e.ab = env_cfg::is_true_token(std::getenv("STRATA_PF_GDN_AB"));
+        e.fp32_bundle = std::getenv("STRATA_PF_GDN_FP32_BUNDLE");
+        e.bundle_any = (e.fp32_bundle != nullptr) ||
+                       (std::getenv("STRATA_PF_GDN_CONV_BUNDLE") != nullptr) ||
+                       (std::getenv("STRATA_PF_GDN_GRAM_GATE") != nullptr);
+#endif
+        const char* probe = has_probe_raw ? kv_ab_probe_raw : std::getenv("STRATA_PF_KV_AB_PROBE");
+        e.kv_ab_probe_true = env_cfg::is_true_token(probe);
+        e.kv_ab_probe_eq1 = probe != nullptr && std::strcmp(probe, "1") == 0;
+        return e;
+    }
+};
+
 template <typename ImplT>
 bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView& v, float* gdn_state_base,
                    int64_t gdn_ord0, int64_t gdn_index, uint64_t gdn_floats, int64_t T, int64_t ld_y,
                    bool kva_state_only, bool kva_gdn_norm, cudaStream_t cs, PfTimer& pt, std::string& err,
-                   int64_t layer, int64_t pos) {
+                   int64_t layer, int64_t pos, const GdnRunEnv* gdn_env = nullptr) {
     const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
                           *wo = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
                           *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
                           *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                           *wsa = need(v, "ssm_a", err);
     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
+    if (T <= 0) return true;
+    const GdnRunEnv fallback_env = gdn_env ? GdnRunEnv{} : GdnRunEnv::load();
+    const GdnRunEnv& ge = gdn_env ? *gdn_env : fallback_env;
     pt.mark(kPfGdn, cs);
     float* state = gdn_state_base + (size_t) (gdn_index - gdn_ord0) * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
@@ -452,8 +512,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
         !native_proj(m.gemm, wg, m.mixed_h, m.z, T, ProjectionName(v, "attn_gate.weight"), err)) return false;
     bool paired_ab = false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    if (N == 2048 && HV == 32 && !m.f16_io && !m.mixed_bf_lo &&
-        env_cfg::is_true_token(std::getenv("STRATA_PF_GDN_AB"))) {
+    if (N == 2048 && HV == 32 && !m.f16_io && !m.mixed_bf_lo && ge.ab) {
         auto eligible = [](const core::WeightRef* w) {
             return w->kind == core::WeightKind::Bf16InF32 && !w->q8_scale && !w->hc_fp16 &&
                    w->ne0 == N && w->ne1 == HV;
@@ -461,7 +520,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
         if (eligible(wa) && eligible(wb))
             paired_ab = strata_pf_gdn_ab_bf16(m.mixed_bf, (const uint16_t*)wa->data,
                                               (const uint16_t*)wb->data, m.ab, T, cs);
-        if (paired_ab && env_cfg::is_true_token(std::getenv("STRATA_PF_KV_AB_PROBE")))
+        if (paired_ab && ge.kv_ab_probe_true)
             std::fprintf(stderr, "strata prefill: GDN paired AB layer=%lld rows=%lld\n", (long long)layer, (long long)T);
     }
 #endif
@@ -473,9 +532,8 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     const GdnGateWork work{m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta};
     const GdnGateWork* job = nullptr;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    const char* fp32_bundle = !kva_state_only && T >= 2048 ? std::getenv("STRATA_PF_GDN_FP32_BUNDLE") : nullptr;
-    if (!kva_state_only && T >= 2048 && (fp32_bundle || std::getenv("STRATA_PF_GDN_CONV_BUNDLE") ||
-                                                std::getenv("STRATA_PF_GDN_GRAM_GATE"))) job = &work;
+    const char* fp32_bundle = !kva_state_only && T >= 2048 ? ge.fp32_bundle : nullptr;
+    if (!kva_state_only && T >= 2048 && ge.bundle_any) job = &work;
 #endif
     auto gates = [&] { gdn_gates(work.ab, work.dt, work.ssm_a, work.gate, work.beta, T, cs); };
     if (!job) gates();
@@ -492,7 +550,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
         const auto mode = gdn_conv_fp32_bundle(fp32_bundle, conv, m.qkv, (const float*) wc->data,
                                                m.hbuf, T, EPS, work, cs);
         prepared_fp32 = mode == GdnOnceRoute::once;
-        if (mode != GdnOnceRoute::other && env_cfg::is_true_token(std::getenv("STRATA_PF_KV_AB_PROBE")))
+        if (mode != GdnOnceRoute::other && ge.kv_ab_probe_true)
             std::fprintf(stderr, "strata prefill: gfx1101 GDN FP32 bundle mode=%d layer=%lld pos=%lld rows=%lld\n",
                          (int) mode, (long long) layer, (long long) pos, (long long) T);
     }
@@ -500,8 +558,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     if (job && !fused_gdn && !prepared_fp32) gates();
     if (fused_gdn && (gram != GdnOnceRoute::other || decay != GdnOnceRoute::other || conv_norm != GdnOnceRoute::other || v_half != GdnOnceRoute::other ||
                       scan.gram_gate != GdnOnceRoute::other || scan.factors != GdnOnceRoute::other || scan.bundle != GdnOnceRoute::other || scan.direct_out != GdnOnceRoute::other || scan.causal_p != GdnOnceRoute::other)) {
-        const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-        if (probe && std::strcmp(probe, "1") == 0) {
+        if (ge.kv_ab_probe_eq1) {
             auto receipt = [&](const char* stage, GdnOnceRoute mode) {
                 if (mode != GdnOnceRoute::other)
                     std::fprintf(stderr, "strata prefill: gfx1101 GDN %s once mode=%d layer=%lld pos=%lld rows=%lld "
@@ -549,8 +606,7 @@ struct DenseQsa {
         if (!full_stage || old || !env_cfg::is_true_token(std::getenv("STRATA_SHELF_QSA_DENSE")) ||
             std::getenv("STRATA_SEL_OVERLAP") || std::getenv("STRATA_IDX_FP16_CHECK") ||
             std::getenv("STRATA_QSA_DUMP") || strata::kernels::qsa_two_pass_on()) return false;
-        cudaDeviceProp prop{};
-        return cached_device_properties(device, prop) && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+        return pf_is_gfx1101(device);
 #else
         (void) device; (void) full_stage; (void) old;
         return false;
@@ -591,6 +647,7 @@ void qsa_select_tile(ImplT& m, const core::QsaState& st, const strata::kernels::
 template <typename ImplT>
 void run_qsa_kv_append(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s, int64_t T, int64_t p0,
                        bool staged, cudaStream_t cs) {
+    if (T <= 0) return;
     const bool kv_host_dma = env_cfg::kv_host_dma();
     // A dense staging image cannot be sent by D2H memcpy to a packed pool. Mirror each cell
     // via the append kernel instead; this also preserves adjacent cells on partial-page writes.
@@ -668,8 +725,14 @@ bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernel
         err = "prefill: the paged KV layout or slot capacity changed";
         return false;
     }
+    if (T <= 0) return true;
     const QsaAttnPools pools = core::qsa_attn_pools(st);
+    const auto kv_fmt = core::qsa_kv_format(st);
     const bool rotate = st.kv_rot;
+    const bool gate_asked = !old_attn && !rotate && fuse_gate;
+#if !defined(STRATA_GPU_METAL)
+    const bool use_pattn = allow_pattn && pattn_mode() != 0;
+#endif
     const int64_t ld16 = ld > 0 ? ld : ZV;
     const uint64_t scratch = uint64_t(m.attn_batch) * qsa_decode_attn_scratch_floats(m.cap, s);
     // WMMA's arithmetic policy uses the original logical T, not a resolve
@@ -691,7 +754,7 @@ bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernel
             return false;
         }
         const int64_t begin = at + span.resolve_first;
-        kv_stream_resolve(st.map, pools, st.host, core::qsa_kv_format(st),
+        kv_stream_resolve(st.map, pools, st.host, kv_fmt,
                           m.sel_ids + begin * m.cap, view.device + begin * kStepCount,
                           span.resolve_rows, m.cap, s, cs, m.kv_strict_pages);
         if (m.kv_strict_pages && !m.kv_strict_pages_reported) {
@@ -712,7 +775,6 @@ bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernel
         auto* output16 = m.attn_h + at * ld16;
         auto* ids = m.sel_ids + at * m.cap;
         auto* steps = view.device + at * kStepCount;
-        const bool gate_asked = !old_attn && !rotate && fuse_gate;
         bool mapped = false;
         if (wave) {
             ++wave->groups;
@@ -738,7 +800,7 @@ bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernel
                 qsa_prompt_attn_batch(q, pools, ids, steps, m.cap, s, out, span.rows, cs, T));
             bool pattn = false;
 #if !defined(STRATA_GPU_METAL)
-            pattn = !tensor && allow_pattn && pattn_mode() != 0 &&
+            pattn = !tensor && use_pattn &&
                 qsa_pattn_batch(q, pools, ids, steps, m.cap, s, m.attn_scratch, scratch, out, span.rows, cs);
 #else
             (void) allow_pattn;
@@ -795,25 +857,30 @@ template <typename ImplT>
 void run_qsa_query_prep(ImplT& m, const core::QsaState& st, const core::WeightRef* wqn, const core::WeightRef* wiqn,
                         int64_t T, int64_t p0, cudaStream_t cs, QsaQuerySpan query,
                         QsaRopeChunk angles = {}, QsaRopeUse* rope_use = nullptr) {
-    if (qsa_fuse_nr()) {
-        const auto path = rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data,
-            T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs, angles);
-        if (rope_use) rope_use->note(path, T * kNHead);
-    } else {
-        split_q(m.Qf, m.q, T, cs);
-        rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, cs);
-        rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), cs);
+    if (T <= 0 && query.rows <= 0) return;
+    const bool fuse_nr = qsa_fuse_nr();
+    const auto& rope_sc = strata::kernels::rope_scaling();
+    if (T > 0) {
+        if (fuse_nr) {
+            const auto path = rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data,
+                T, kNHead, kHeadDim, EPS, p0, rope_sc, cs, angles);
+            if (rope_use) rope_use->note(path, T * kNHead);
+        } else {
+            split_q(m.Qf, m.q, T, cs);
+            rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, cs);
+            rope(m.q, T, kNHead, kHeadDim, kQW, p0, rope_sc, cs);
+        }
+        if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, cs);
     }
-    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, cs);
     if (query.rows > 0) {
         float* const q = m.q_idx + query.q0;
-        if (qsa_fuse_nr()) {
+        if (fuse_nr) {
             const auto path = rms_rope_rows(q, kIdxQW, kIdxK, q, kIdxQW, (const float*) wiqn->data,
-                query.rows, kIdxQHeads, kIdxK, EPS, query.pos, strata::kernels::rope_scaling(), cs, angles);
+                query.rows, kIdxQHeads, kIdxK, EPS, query.pos, rope_sc, cs, angles);
             if (rope_use) rope_use->note(path, query.rows * kIdxQHeads);
         } else {
             rms_rows(q, (const float*) wiqn->data, query.rows * kIdxQHeads, kIdxK, kIdxK, EPS, cs);
-            rope(q, query.rows, kIdxQHeads, kIdxK, kIdxQW, query.pos, strata::kernels::rope_scaling(), cs);
+            rope(q, query.rows, kIdxQHeads, kIdxK, kIdxQW, query.pos, rope_sc, cs);
         }
     }
 }
@@ -823,14 +890,16 @@ bool run_qsa_indexer_append(ImplT& m, const core::QsaState& st, const strata::ke
                             const core::WeightRef* wikn, int64_t T, int64_t p0, cudaStream_t cs, PfTimer& pt,
                             std::string& err, strata::prefill::PrefillQsaStepView view, int64_t layer = -1,
                             int swift_wave = -1, bool probe = false) {
+    if (T <= 0) return true;
     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
     pt.mark(kPfQsaIdx, cs);
     try {
         const bool per_token = env_cfg::indexer_per_token();
+        const auto& rope_sc = strata::kernels::rope_scaling();
         if (!per_token) {
             const bool fused = strata::kernels::native_qsa_indexer_append_batch(
                 m.idx_raw, T, p0, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                strata::kernels::rope_scaling(), cs, layer, swift_wave == 1);
+                rope_sc, cs, layer, swift_wave == 1);
             if (swift_wave >= 0 && probe && fused == (swift_wave == 1)) {
                 const int64_t blocks = (p0 + T) / 4 - p0 / 4;
                 if (blocks) std::fprintf(stderr,
@@ -842,7 +911,7 @@ bool run_qsa_indexer_append(ImplT& m, const core::QsaState& st, const strata::ke
             const int32_t* step_t = view.device + t * strata::kernels::kStepCount;
             strata::kernels::native_qsa_indexer_append(m.idx_raw + t * kIdxK, step_t + strata::kernels::kStepPos, 0,
                                                        (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                       strata::kernels::rope_scaling(), cs);
+                                                       rope_sc, cs);
         }
     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
     return true;

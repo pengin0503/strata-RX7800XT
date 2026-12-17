@@ -76,6 +76,7 @@ class McpCancelled(McpError):
 
 class _Slot:
     """One request waiting for its response."""
+    __slots__ = ("done", "msg", "error", "submitted")
 
     def __init__(self):
         self.done = threading.Event()
@@ -94,6 +95,13 @@ _GONE_WORD = re.compile(r"unknown|invalid|expired|not found|no valid|missing|ter
 _CLEAN_NAME_RE = re.compile(r"[^A-Za-z0-9_-]")
 _HEADER_CTRL_RE = re.compile(r"[\r\n\0]")
 _JSON_SEPARATORS = (",", ":")
+_JSON_COMPACT_ENCODE = json.JSONEncoder(ensure_ascii=False, separators=_JSON_SEPARATORS).encode
+_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
+_SESSION_GONE_CODES = frozenset((-32600, -32001, -32000))
+_ALLOWED_HTTP_SCHEMES = frozenset(("http", "https"))
+_SERVER_INFO_KEYS = frozenset(("name", "title", "version"))
+_ROUTABLE_STATUSES = frozenset(("ready", "stopped"))
+_STATUS_SETTINGS_KEYS = ("timeout_s", "max_result_chars", "max_rounds")
 _IMAGE_TYPES = {
     "image/png": ("png", b"\x89PNG\r\n\x1a\n"),
     "image/jpeg": ("jpg", b"\xff\xd8\xff"),
@@ -104,7 +112,7 @@ _IMAGE_TYPES = {
 class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         scheme = urllib.parse.urlsplit(newurl).scheme.lower()
-        if scheme not in ("http", "https"):
+        if scheme not in _ALLOWED_HTTP_SCHEMES:
             raise urllib.error.URLError(f"blocked redirect to unsupported scheme: {scheme!r}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -122,7 +130,7 @@ def _session_gone_error(err: dict) -> bool:
     """A JSON-RPC error that says the session is unknown: "Unknown session id '...'; client should reinitialize"
     (-32600), "Session not found" (-32001), "Bad Request: No valid session ID provided" (-32000 / -32600)."""
     msg = str(err.get("message") or "")
-    return err.get("code") in (-32600, -32001, -32000) and bool(_SESSION_WORD.search(msg) and _GONE_WORD.search(msg))
+    return err.get("code") in _SESSION_GONE_CODES and bool(_SESSION_WORD.search(msg) and _GONE_WORD.search(msg))
 
 
 def _session_gone_text(body: str) -> bool:
@@ -253,9 +261,10 @@ class StdioTransport:
             self.ended = True
             return
         for raw in self._lines(p.stdout):
-            line = raw.decode("utf-8", "replace").strip()
-            if not line:
+            raw = raw.strip()
+            if not raw:
                 continue
+            line = raw.decode("utf-8", "replace")
             try:
                 msg = json.loads(line)
             except ValueError:                           # a server that prints to stdout; the spec forbids it
@@ -301,7 +310,7 @@ class StdioTransport:
         p = self.proc
         if p is None or p.stdin is None:
             raise McpError(f"the server stopped{self._tail()}")
-        data = json.dumps(msg, ensure_ascii=False, separators=_JSON_SEPARATORS).encode("utf-8") + b"\n"
+        data = _JSON_COMPACT_ENCODE(msg).encode("utf-8") + b"\n"
         try:
             with self.write_lock:
                 _check_cancel(cancel)
@@ -397,7 +406,7 @@ class HttpTransport:
     def __init__(self, name: str, cfg: dict):
         url = str(cfg["url"]).strip()
         scheme = urllib.parse.urlsplit(url).scheme.lower()
-        if scheme not in ("http", "https"):
+        if scheme not in _ALLOWED_HTTP_SCHEMES:
             raise McpError(f"unsupported MCP HTTP URL scheme: {scheme!r}")
         self.name, self.url = name, url
         self.headers = {}
@@ -440,7 +449,7 @@ class HttpTransport:
         try:
             req = urllib.request.Request(
                 self.url,
-                data=json.dumps(msg, ensure_ascii=False, separators=_JSON_SEPARATORS).encode("utf-8"),
+                data=_JSON_COMPACT_ENCODE(msg).encode("utf-8"),
                 headers=self._headers(),
                 method="POST",
             )
@@ -508,20 +517,23 @@ class HttpTransport:
         """Read the event stream until the event that answers `rid` (it may carry notifications first)."""
         data = []
         total_bytes = 0
+        max_bytes = cls.MAX_RESPONSE_BYTES
+        readline = getattr(r, "readline", None)
+        it = None if readline is not None else iter(r)
         while True:
-            remaining = cls.MAX_RESPONSE_BYTES - total_bytes
-            raw = r.readline(remaining + 1) if hasattr(r, "readline") else next(iter(r), b"")
+            remaining = max_bytes - total_bytes
+            raw = readline(remaining + 1) if readline is not None else next(it, b"")
             if not raw:
                 break
             total_bytes += len(raw)
-            if total_bytes > cls.MAX_RESPONSE_BYTES:
+            if total_bytes > max_bytes:
                 raise McpError("the server's event stream exceeded the size limit")
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             if line.startswith("data:"):
                 data.append(line[5:].lstrip(" "))
             elif not line and data:
                 found = cls._match_event_data(data, rid)
-                data = []
+                data.clear()
                 if found is not None:
                     return found
         return cls._match_event_data(data, rid) if data else None
@@ -529,7 +541,7 @@ class HttpTransport:
     @staticmethod
     def _match_event_data(data: list[str], rid):
         try:
-            m = json.loads("\n".join(data))
+            m = json.loads(data[0] if len(data) == 1 else "\n".join(data))
         except ValueError:
             return None
         for x in m if isinstance(m, list) else (m,):
@@ -618,7 +630,7 @@ class McpServer:
                             timeout)
             t.protocol = str(res.get("protocolVersion") or PROTOCOL)
             sinfo = res.get("serverInfo")
-            self.info = {k: v for k, v in (sinfo if isinstance(sinfo, dict) else {}).items() if k in ("name", "title", "version")}
+            self.info = {k: v for k, v in (sinfo if isinstance(sinfo, dict) else {}).items() if k in _SERVER_INFO_KEYS}
             self.info["protocol"] = t.protocol
             t.notify("notifications/initialized")
             tools, cursor = [], None
@@ -690,8 +702,13 @@ def result_text(result: dict) -> str:
     """An MCP tool result as the text the model reads: the text blocks as they are, other blocks named."""
     if not isinstance(result, dict):
         return ""
+    content = result.get("content")
+    if isinstance(content, list) and len(content) == 1:
+        block = content[0]
+        if isinstance(block, dict) and block.get("type") == "text":
+            return str(block.get("text", ""))
     parts = []
-    for block in result.get("content") or []:
+    for block in content or ():
         if not isinstance(block, dict):
             continue
         kind = block.get("type")
@@ -708,9 +725,9 @@ def result_text(result: dict) -> str:
             size = len(block.get("data") or "") * 3 // 4
             parts.append(f"[{kind} ({block.get('mimeType', '?')}, {size:,} bytes): not shown to the model]")
         else:
-            parts.append(json.dumps(block, ensure_ascii=False))
+            parts.append(_JSON_ENCODE(block))
     if not parts and result.get("structuredContent") is not None:
-        parts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
+        return _JSON_ENCODE(result["structuredContent"])
     return "\n".join(parts)
 
 
@@ -724,8 +741,12 @@ def cache_images(result, directory):
     for block in result.get("content") or ():
         if not isinstance(block, dict):
             continue
+        if len(images) >= 4:
+            break
+        if block.get("type") != "image":
+            continue
         mime = block.get("mimeType")
-        if block.get("type") != "image" or mime not in _IMAGE_TYPES or len(images) >= 4:
+        if mime not in _IMAGE_TYPES:
             continue
         encoded = block.get("data")
         if not isinstance(encoded, str) or len(encoded) > 24_000_000:
@@ -800,7 +821,7 @@ class McpHub:
             return self._routes
         out = {}
         for s in self.servers.values():
-            if s.status not in ("ready", "stopped"):
+            if s.status not in _ROUTABLE_STATUSES:
                 continue
             prefix = _clean(s.name) + "__"
             for t in s.tools:
@@ -876,14 +897,17 @@ class McpHub:
                 text, ok = f"error: {e}", False
         cap = int(self.settings["max_result_chars"])
         full = len(text)
-        if cap > 0 and full > cap:
+        truncated = cap > 0 and full > cap
+        if truncated:
             text = text[:cap] + (f"\n\n[... truncated: the tool returned {full:,} characters; only the first "
                                  f"{cap:,} are shown]")
-        if ok and out.get("images"):
+        imgs = out.get("images")
+        if ok and imgs:
+            media_dir = Path(self.media_dir)
             out["model_content"] = [{"type": "text", "text": text.replace(": not shown to the model]", ": image attached]")}] + [
-                {"type": "image", "source": str(Path(self.media_dir) / im["url"].split("/")[-1])}
-                for im in out["images"]]
-        out.update(ok=ok, text=text, chars=full, truncated=cap > 0 and full > cap,
+                {"type": "image", "source": str(media_dir / im["url"].rsplit("/", 1)[-1])}
+                for im in imgs]
+        out.update(ok=ok, text=text, chars=full, truncated=truncated,
                    ms=int((time.monotonic() - t0) * 1000))
         return out
 
@@ -906,7 +930,7 @@ class McpHub:
                             "tools": [{"name": names.get(t["name"], t["name"]), "tool": t["name"],
                                        "description": str(t.get("description") or "")[:300]} for t in s.tools]})
         return {"servers": servers, "tools": len(routes),
-                "settings": {k: self.settings[k] for k in ("timeout_s", "max_result_chars", "max_rounds")}}
+                "settings": {k: self.settings[k] for k in _STATUS_SETTINGS_KEYS}}
 
     def close(self):
         for s in self.servers.values():

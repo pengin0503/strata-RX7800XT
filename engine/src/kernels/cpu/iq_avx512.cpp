@@ -29,9 +29,11 @@
 #include <cpuid.h>
 #endif
 
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <type_traits>
 #include <vector>
@@ -53,7 +55,10 @@ inline bool iq_gather_env() noexcept {
     if (v != nullptr && v[0] != '\0') {
         if (v[0] == '0' && v[1] == '\0') return false;
         if (v[0] == '1' && v[1] == '\0') return true;
-        return std::atoi(v) != 0;
+        char* end = nullptr;
+        errno = 0;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end != v && *end == '\0' && errno == 0) return parsed != 0;
     }
     return cpu_gather_fast();
 }
@@ -61,8 +66,10 @@ inline int iq_prefetch_env() noexcept {
     const char* v = std::getenv("STRATA_IQ_PREFETCH");
     if (v == nullptr || v[0] == '\0') return 2048;
     char* end = nullptr;
+    errno = 0;
     const long val = std::strtol(v, &end, 10);
     if (end == v || *end != '\0') return 2048;
+    if (errno == ERANGE) return val > 0 ? 65536 : 0;
     return val < 0 ? 0 : (val > 65536 ? 65536 : (int) val);
 }
 struct IqRuntimeCfg {
@@ -204,12 +211,22 @@ template <typename T>
 struct AlignedScratch512 {
     T* ptr = nullptr;
     size_t cap = 0;
+    AlignedScratch512() = default;
+    AlignedScratch512(const AlignedScratch512&) = delete;
+    AlignedScratch512& operator=(const AlignedScratch512&) = delete;
+    AlignedScratch512(AlignedScratch512&&) = delete;
+    AlignedScratch512& operator=(AlignedScratch512&&) = delete;
     ~AlignedScratch512() {
         if (ptr) ::operator delete[](ptr, std::align_val_t{64});
     }
     T* ensure(size_t n) {
+        if (n == 0) return ptr;
         if (n > cap) {
-            const size_t new_cap = (n + 63u) & ~size_t(63u);
+            constexpr size_t kMaxSize = (std::numeric_limits<size_t>::max)();
+            if (n > kMaxSize - 63u) return nullptr;
+            size_t new_cap = (n + 63u) & ~size_t(63u);
+            if (cap <= kMaxSize / 2u && cap * 2u > new_cap) new_cap = cap * 2u;
+            if (new_cap > kMaxSize / sizeof(T)) return nullptr;
             T* next = static_cast<T*>(::operator new[](new_cap * sizeof(T), std::align_val_t{64}));
             if (ptr) ::operator delete[](ptr, std::align_val_t{64});
             ptr = next;
@@ -412,9 +429,10 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
     for (int i = 0; i < nblocks; ++i) {
         const size_t boff = (size_t) i * Dec::bytes;
         const uint8_t* blk = row + boff;
-        if (pf > 0 && boff + (size_t) pf + 64 < row_len) {
+        const size_t rem = row_len - boff;
+        if (pf > 0 && (size_t) pf + 64u < rem) {
             iq_prefetch_2lines(blk + (size_t) pf, nta);
-        } else if (pf > 0 && boff + (size_t) pf < row_len) {
+        } else if (pf > 0 && (size_t) pf < rem) {
             iq_prefetch_1line(blk + (size_t) pf, nta);
         }
         if (i + 1 < nblocks) {
@@ -460,9 +478,10 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
     float g[NT], u[NT];
-    const int tile = iq_tile_rows(gu_row * 2u, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K), cfg.zen5_l2_tile);
+    const size_t gu_row2 = gu_row <= (std::numeric_limits<size_t>::max)() / 2u ? gu_row * 2u : (std::numeric_limits<size_t>::max)();
+    const int tile = iq_tile_rows(gu_row2, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K), cfg.zen5_l2_tile);
     for (int rt = r0; rt < r1; rt += tile) {
-        const int rt1 = rt + tile < r1 ? rt + tile : r1;
+        const int rt1 = tile < r1 - rt ? rt + tile : r1;
         for (int r = rt; r < rt1; ++r) {
             if (cfg.zen5_l2_tile && r + 1 < rt1) {
                 iq_prefetch_2lines(blob + (size_t) (r + 1) * gu_row, cfg.zen5_nta_pf);
@@ -484,7 +503,7 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
     const int nb = n / QK_K;
     const int tile = iq_tile_rows(row_bytes, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K), cfg.zen5_l2_tile);
     for (int rt = r0; rt < r1; rt += tile) {
-        const int rt1 = rt + tile < r1 ? rt + tile : r1;
+        const int rt1 = tile < r1 - rt ? rt + tile : r1;
         for (int r = rt; r < rt1; ++r) {
             if (cfg.zen5_l2_tile && r + 1 < rt1) iq_prefetch_2lines(w + (size_t) (r + 1) * row_bytes, cfg.zen5_nta_pf);
             row_dot<TY, NT, false, Dec>(w + (size_t) r * row_bytes, nb, y, res, cfg);
@@ -539,7 +558,7 @@ inline void row_dot_x2(const uint8_t* row0, const uint8_t* row1, int nblocks, co
         const size_t boff = (size_t) i * FmtX<TY>::bytes;
         const uint8_t* blk0 = row0 + boff;
         const uint8_t* blk1 = row1 + boff;
-        if (pf > 0 && boff + (size_t) pf < row_len) {
+        if (pf > 0 && (size_t) pf < row_len - boff) {
             iq_prefetch_1line(blk0 + (size_t) pf, nta);
             iq_prefetch_1line(blk1 + (size_t) pf, nta);
         }
@@ -596,7 +615,7 @@ inline void row_dot_x4(const uint8_t* row0, const uint8_t* row1, const uint8_t* 
         const uint8_t* blk1 = row1 + boff;
         const uint8_t* blk2 = row2 + boff;
         const uint8_t* blk3 = row3 + boff;
-        if (pf > 0 && boff + (size_t) pf < row_len) {
+        if (pf > 0 && (size_t) pf < row_len - boff) {
             iq_prefetch_1line(blk0 + (size_t) pf, nta);
             iq_prefetch_1line(blk1 + (size_t) pf, nta);
             iq_prefetch_1line(blk2 + (size_t) pf, nta);
@@ -650,11 +669,11 @@ void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* ac
     const int nb = n / QK_K;
     const int tile = iq_tile_rows(row_bytes, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K), cfg.zen5_l2_tile);
     for (int rt = r0; rt < r1; rt += tile) {
-        const int rt1 = rt + tile < r1 ? rt + tile : r1;
+        const int rt1 = tile < r1 - rt ? rt + tile : r1;
         int r = rt;
         if constexpr (NT == 1) {
-            for (; r + 3 < rt1; r += 4) {
-                if (cfg.zen5_l2_tile && r + 4 < rt1) iq_prefetch_2lines(w + (size_t) (r + 4) * row_bytes, cfg.zen5_nta_pf);
+            for (; rt1 - r >= 4; r += 4) {
+                if (cfg.zen5_l2_tile && rt1 - r > 4) iq_prefetch_2lines(w + (size_t) (r + 4) * row_bytes, cfg.zen5_nta_pf);
                 row_dot_x4<TY, 1>(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes,
                                   w + (size_t) (r + 2) * row_bytes, w + (size_t) (r + 3) * row_bytes,
                                   nb, y, &out[0][r], &out[0][r + 1], &out[0][r + 2], &out[0][r + 3], cfg);
@@ -662,8 +681,8 @@ void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* ac
         }
         if constexpr (NT <= 2) {
             float res0[NT], res1[NT];
-            for (; r + 1 < rt1; r += 2) {
-                if (cfg.zen5_l2_tile && r + 2 < rt1) iq_prefetch_2lines(w + (size_t) (r + 2) * row_bytes, cfg.zen5_nta_pf);
+            for (; rt1 - r >= 2; r += 2) {
+                if (cfg.zen5_l2_tile && rt1 - r > 2) iq_prefetch_2lines(w + (size_t) (r + 2) * row_bytes, cfg.zen5_nta_pf);
                 row_dot_x2<TY, NT>(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes, nb, y, res0, res1, cfg);
                 for (int t = 0; t < NT; ++t) { out[t][r] = res0[t]; out[t][r + 1] = res1[t]; }
             }
@@ -682,7 +701,9 @@ void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* ac
 // groups of 8 so the tile's slice of a block and the group's accumulators stay in L1 (the AVX2 form's layout)
 template <int TY>
 void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int T, float* const* out, int r0, int r1) {
-    if (T <= 0 || r0 >= r1 || n < 0) return;
+    if (!w || !act || !out || T <= 0 || n < 0) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     const IqRuntimeCfg cfg = tl_iq_cfg;
     const int pf = cfg.prefetch_ahead;
     const bool nta = cfg.zen5_nta_pf;
@@ -693,7 +714,10 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
     const size_t u_stride = (size_t) nb * 256u;
     static thread_local AlignedScratch512<uint8_t> ubuf;
     alignas(64) float accb[kRows * kTile * 8];
-    uint8_t* uptr = u_stride > 0 ? ubuf.ensure((size_t) (T < kTile ? T : kTile) * u_stride) : nullptr;
+    const size_t t_cap = (size_t) (T < kTile ? T : kTile);
+    if (u_stride > 0 && t_cap > (std::numeric_limits<size_t>::max)() / u_stride) return;
+    uint8_t* uptr = u_stride > 0 ? ubuf.ensure(t_cap * u_stride) : nullptr;
+    if (u_stride > 0 && uptr == nullptr) return;
     const __m512i zero = _mm512_setzero_si512(), one8 = _mm512_set1_epi8(1), flip = _mm512_set1_epi8((char) 0x80);
     for (int t0 = 0; t0 < T; t0 += kTile) {
         const int tt = T - t0 < kTile ? T - t0 : kTile;
@@ -713,7 +737,7 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
                 for (int q = 0; q < rr; ++q) {
                     const size_t boff = (size_t) i * FmtX<TY>::bytes;
                     const uint8_t* blk = w + (size_t) (rg + q) * row_bytes + boff;
-                    if (pf > 0 && boff + (size_t) pf + 64 < row_len) {
+                    if (pf > 0 && (size_t) pf + 64u < row_len - boff) {
                         iq_prefetch_2lines(blk + (size_t) pf, nta);
                     }
                     __m512i w8[4], sc[4];
@@ -783,7 +807,9 @@ static bool has_vpopcnt() {
 
 void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
-    if (!blob || !act || !ff || nt <= 0 || r0 >= r1 || n < 0) return;
+    if (!blob || !act || !ff || nt <= 0 || n < 0 || (n > 0 && gu_row == 0) || !act[0] || !ff[0]) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     iq_refresh_cfg();
     const bool vp = has_vpopcnt();
     switch (type) {
@@ -802,7 +828,9 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 // The linked ggml AVX2 singleton order, for the formats validated against its production dot.
 void iq512_reference_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                              const void* const* act, int nt, float* const* ff, int r0, int r1) {
-    if (!blob || !act || !ff || nt <= 0 || r0 >= r1 || n < 0) return;
+    if (!blob || !act || !ff || nt <= 0 || n < 0 || (n > 0 && gu_row == 0) || !act[0] || !ff[0]) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     iq_refresh_cfg();
     const bool vp = has_vpopcnt();
     switch (type) {
@@ -816,7 +844,9 @@ void iq512_reference_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_
 
 void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
-    if (!w || !act || !out || nt <= 0 || r0 >= r1 || n < 0) return;
+    if (!w || !act || !out || nt <= 0 || n < 0 || (n > 0 && row_bytes == 0) || !act[0] || !out[0]) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     iq_refresh_cfg();
     const bool vp = has_vpopcnt();
     switch (type) {
@@ -841,7 +871,9 @@ bool iq512x_supported(int type) noexcept {
 
 void iq512x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                  int r0, int r1) {
-    if (!w || !act || !out || nt <= 0 || r0 >= r1 || n < 0) return;
+    if (!w || !act || !out || nt <= 0 || n < 0 || (n > 0 && row_bytes == 0) || !act[0] || !out[0]) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     iq_refresh_cfg();
     switch (type) {
         case 16: dot_rows_x_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
@@ -869,14 +901,15 @@ void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const vo
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
-    const int tile = iq_tile_rows(gu_row * 2u, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K), cfg.zen5_l2_tile);
+    const size_t gu_row2 = gu_row <= (std::numeric_limits<size_t>::max)() / 2u ? gu_row * 2u : (std::numeric_limits<size_t>::max)();
+    const int tile = iq_tile_rows(gu_row2, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K), cfg.zen5_l2_tile);
     for (int rt = r0; rt < r1; rt += tile) {
-        const int rt1 = rt + tile < r1 ? rt + tile : r1;
+        const int rt1 = tile < r1 - rt ? rt + tile : r1;
         int r = rt;
         if constexpr (NT <= 2) {
             float g0[NT], u0[NT], g1[NT], u1[NT];
-            for (; r + 1 < rt1; r += 2) {
-                if (cfg.zen5_l2_tile && r + 2 < rt1) {
+            for (; rt1 - r >= 2; r += 2) {
+                if (cfg.zen5_l2_tile && rt1 - r > 2) {
                     iq_prefetch_2lines(blob + (size_t) (r + 2) * gu_row, cfg.zen5_nta_pf);
                     iq_prefetch_2lines(blob + up_off + (size_t) (r + 2) * gu_row, cfg.zen5_nta_pf);
                 }
@@ -928,7 +961,9 @@ bool iq512f_supported(int type) noexcept {
 
 void iq512_fused_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                          float* const* ff, int r0, int r1) {
-    if (!blob || !act || !ff || nt <= 0 || r0 >= r1 || n < 0) return;
+    if (!blob || !act || !ff || nt <= 0 || n < 0 || (n > 0 && gu_row == 0) || !act[0] || !ff[0]) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     iq_refresh_cfg();
     switch (type) {
         case 16: gu_fused_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -944,13 +979,16 @@ void iq512_fused_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up
 
 
 void q50_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out, int r0, int r1) {
-    if (!w || !hq || !out || nt <= 0 || r0 >= r1 || n < 0) return;
+    if (!w || !hq || !out || nt <= 0 || n < 0 || (n > 0 && row_bytes == 0) || !hq[0] || !out[0]) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     iq_refresh_cfg();
     qd_rows_nt(nt, w, row_bytes, n, hq, out, r0, r1);
 }
 
 void iq512_env_batch_begin(uint64_t epoch) noexcept {
-    g_iq_batch_seq.fetch_add(1, std::memory_order_release);
+    g_iq_batch_seq.fetch_add(1, std::memory_order_acq_rel);
+    std::atomic_thread_fence(std::memory_order_release);
     iq_refresh_cfg_uncached(g_iq_batch_cfg);
     g_iq_batch_seq.fetch_add(1, std::memory_order_release);
     g_iq_batch_epoch.store(epoch, std::memory_order_release);

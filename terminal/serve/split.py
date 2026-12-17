@@ -39,7 +39,10 @@ import time
 from serve.server_parts.engines_mix import matching_tokens
 
 MIN_TOKENS = 2048                    # the decode engine's own tail below this is read in place
-KNOWN_KEYS = {"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args"}
+KNOWN_KEYS = frozenset({"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args"})
+_KNOWN_KEYS_STR = ", ".join(sorted(KNOWN_KEYS))
+_ROLE_STRIP_KEYS = frozenset({"split_serve", "hip_ordinal", "gpu_roles"})
+_SPLIT_ERRORS: tuple | None = None
 FORBIDDEN_ARGS = {                   # engine arguments that cannot be used in a split-serve engine, and why
     "--layer-split": "an engine of the split runs on one card",
     "--split-device": "an engine of the split runs on one card",
@@ -64,7 +67,7 @@ def split_spec(cfg: dict) -> dict | None:
         raise SplitConfigError('"split_serve" must be {"prefill_gpu": N, "decode_gpu": M}, not ' + repr(raw))
     unknown = sorted(set(raw) - KNOWN_KEYS)
     if unknown:
-        raise SplitConfigError(f'"split_serve" has no key {unknown[0]!r} (keys: {", ".join(sorted(KNOWN_KEYS))})')
+        raise SplitConfigError(f'"split_serve" has no key {unknown[0]!r} (keys: {_KNOWN_KEYS_STR})')
     cards = []
     for k in ("prefill_gpu", "decode_gpu"):
         v = raw.get(k)
@@ -102,8 +105,9 @@ def check_cfg(cfg: dict, spec: dict) -> None:
     if cfg.get("replicas") not in (None, False):
         raise SplitConfigError('"split_serve" and "replicas" cannot be used together: both start engines on the cards')
     args = [str(a) for a in cfg.get("args") or []] + spec["prefill_args"] + spec["decode_args"]
+    arg_flags = {a.partition("=")[0] for a in args}
     for flag, why in FORBIDDEN_ARGS.items():
-        if any(a == flag or a.startswith(flag + "=") for a in args):
+        if flag in arg_flags:
             raise SplitConfigError(f'"split_serve" cannot be used with {flag} in the engine arguments: {why}')
     for i, a in enumerate(args):
         if ((a == "--prompt-cache" and i + 1 < len(args) and args[i + 1].strip() == "0") or
@@ -125,11 +129,8 @@ def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
     """The config of one engine of the split: its own card, log and learned-profile file; its role's extra arguments."""
     if role not in ("prefill", "decode"):
         raise SplitConfigError(f"unknown split role {role!r}")
-    c = copy.deepcopy(cfg)
-    c.pop("split_serve", None)
+    c = {k: copy.deepcopy(v) for k, v in cfg.items() if k not in _ROLE_STRIP_KEYS}
     c["gpu"] = spec[f"{role}_gpu"]
-    c.pop("hip_ordinal", None)
-    c.pop("gpu_roles", None)                      # the roles were for a layer split over several cards
     c["log"] = _suffixed(cfg.get("log"), role)
     if cfg.get("expert_profile_save"):
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], role)
@@ -233,8 +234,8 @@ def _nonneg_int(v) -> int:
 class SplitEngine:
     """Stands in for one engine (the interface Service uses), over a prefill engine and a decode engine."""
 
-    NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
-    PROPAGATE = {"silence_s", "gpu_busy"}
+    NOT_HERE = frozenset({"session_file", "vram", "ctl", "slot_cv"})  # not offered: one conversation file / VRAM resize / control line
+    PROPAGATE = frozenset({"silence_s", "gpu_busy"})
 
     def __init__(self, prefill, decode, *, min_tokens: int = MIN_TOKENS, work_dir: str | None = None,
                  arena_file: str | None = None, say=print):
@@ -295,8 +296,7 @@ class SplitEngine:
 
     @property
     def max_context(self) -> int:
-        v = [e.max_context for e in (self.prefill, self.decode) if getattr(e, "max_context", 0) and e.alive()]
-        return min(v) if v else 0
+        return min((e.max_context for e in (self.prefill, self.decode) if getattr(e, "max_context", 0) and e.alive()), default=0)
 
     @property
     def unloaded(self) -> bool:
@@ -428,7 +428,11 @@ class SplitEngine:
     def _hand_over(self, ids, cancel, rec: dict):
         """Prefill engine reads the prompt, saves the session; the decode engine restores it.  Yields keep-alives.
         rec['ok'] is True when the decode engine now holds the prompt's first n-1 tokens."""
-        from serve.server import EngineDied, SessionRefused
+        global _SPLIT_ERRORS
+        if _SPLIT_ERRORS is None:
+            from serve.server import EngineDied, SessionRefused
+            _SPLIT_ERRORS = (EngineDied, SessionRefused)
+        EngineDied, SessionRefused = _SPLIT_ERRORS
         P, D = self.prefill, self.decode
         n = len(ids)
         self.__dict__["seq"] += 1
@@ -506,7 +510,7 @@ class SplitEngine:
                 st["prefill_ms"] += rec["prefill_ms"]
                 st["save_ms"] += rec["save_ms"]
                 st["restore_ms"] += rec["restore_ms"]
-                self.__dict__["held"] = ids[:len(ids) - 1]
+                self.__dict__["held"] = ids[:-1]
             else:
                 st["fallbacks"] += 1
         self.__dict__["cur"] = D
@@ -521,7 +525,7 @@ class SplitEngine:
                 yield t
             ok = True
         finally:
-            self.__dict__["held"] = (ids + produced) if ok else []
+            self.__dict__["held"] = ((ids + produced) if produced else ids) if ok else []
             if rec.get("ok") and ok:
                 self._account(ids, rec)
 

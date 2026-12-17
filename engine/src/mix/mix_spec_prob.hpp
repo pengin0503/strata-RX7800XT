@@ -8,6 +8,8 @@
 #include "mix_lossless_sampler.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -15,6 +17,7 @@
 #include <cstdlib>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace strata {
@@ -27,9 +30,30 @@ struct SpecProbConfig {
     float accept_gate = 0.0f;    // STRATA_SPEC_PROB_GATE (0 -> off; >0 -> auto-disable below rate)
     int gate_min_rounds = 8;     // minimum rounds before gate can trip
 
+    static bool parse_opt_in_bool(const char* v) noexcept {
+        if (v == nullptr) return false;
+        while (*v != '\0' && std::isspace(static_cast<unsigned char>(*v))) ++v;
+        if (*v == '\0') return false;
+        std::string_view sv(v);
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+        if (sv.empty()) return false;
+        if (sv == "1" || sv == "true" || sv == "TRUE" || sv == "yes" || sv == "YES" || sv == "on" || sv == "ON") {
+            return true;
+        }
+        if (sv == "0" || sv == "false" || sv == "FALSE" || sv == "no" || sv == "NO" || sv == "off" || sv == "OFF") {
+            return false;
+        }
+        errno = 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end == v || errno == ERANGE) return false;
+        while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        return (*end == '\0') && (parsed != 0);
+    }
+
     static SpecProbConfig from_env() {
         SpecProbConfig c;
-        if (const char* v = std::getenv("STRATA_SPEC_PROB")) c.enabled = (std::atoi(v) != 0);
+        if (const char* v = std::getenv("STRATA_SPEC_PROB")) c.enabled = parse_opt_in_bool(v);
         auto parse_f = [](const char* name, float& dst, float hi) {
             if (const char* v = std::getenv(name)) {
                 char* end = nullptr;
@@ -176,12 +200,16 @@ inline int32_t sample_spec_prob_draft_impl(
         draft_logits, static_cast<size_t>(draft_rows), kEmptyHist, dcfg, cands);
     if (cands.empty()) return 0;
 
+    if (touched_ids && touched_ids->capacity() < cands.size()) {
+        touched_ids->reserve(cands.size());
+    }
     for (const auto& c : cands) {
         if (c.id < 0 || c.id >= draft_rows) continue;
         const int32_t full_id = frspec_ids ? frspec_ids[c.id] : c.id;
-        if (full_id >= 0 && full_id < full_vocab) {
-            out_q[static_cast<size_t>(full_id)] += c.prob;
-            if (touched_ids) touched_ids->push_back(full_id);
+        if (full_id >= 0 && full_id < full_vocab && c.prob > 0.0f) {
+            const size_t fidx = static_cast<size_t>(full_id);
+            if (touched_ids && out_q[fidx] == 0.0f) touched_ids->push_back(full_id);
+            out_q[fidx] += c.prob;
         }
     }
     const int32_t local_tok = LosslessSampler::sample_from_candidates(cands, rng);
@@ -193,13 +221,10 @@ inline int32_t sample_spec_prob_draft_impl(
 }
 
 template <typename Rng>
-inline int32_t sample_categorical_sparse_exact(
+inline int32_t sample_categorical_from_sorted_ids(
     const std::vector<float>& probs,
-    const std::vector<int32_t>& touched,
-    std::vector<int32_t>& sorted_ids,
+    const std::vector<int32_t>& sorted_ids,
     Rng& rng) {
-    if (touched.empty()) return LosslessSampler::sample_categorical(probs, rng);
-    prepare_sorted_ids(touched, sorted_ids);
     double total = 0.0;
     for (int32_t id : sorted_ids) {
         if (id >= 0 && static_cast<size_t>(id) < probs.size()) {
@@ -223,6 +248,17 @@ inline int32_t sample_categorical_sparse_exact(
         }
     }
     return last_positive >= 0 ? last_positive : LosslessSampler::sample_categorical(probs, rng);
+}
+
+template <typename Rng>
+inline int32_t sample_categorical_sparse_exact(
+    const std::vector<float>& probs,
+    const std::vector<int32_t>& touched,
+    std::vector<int32_t>& sorted_ids,
+    Rng& rng) {
+    if (touched.empty()) return LosslessSampler::sample_categorical(probs, rng);
+    prepare_sorted_ids(touched, sorted_ids);
+    return sample_categorical_from_sorted_ids(probs, sorted_ids, rng);
 }
 
 template <typename Rng>
@@ -254,7 +290,7 @@ inline int32_t sample_residual_sparse_exact(
         }
     }
     if (sum <= 0.0 || !std::isfinite(sum)) {
-        return sample_categorical_sparse_exact(target_p, target_touched, sorted_ids, rng);
+        return sample_categorical_from_sorted_ids(target_p, sorted_ids, rng);
     }
     std::uniform_real_distribution<double> uni(0.0, 1.0);
     const double u = uni(rng) * sum;
@@ -268,11 +304,87 @@ inline int32_t sample_residual_sparse_exact(
         }
     }
     return last_positive >= 0 ? last_positive
-                              : sample_categorical_sparse_exact(target_p, target_touched, sorted_ids, rng);
+                              : sample_categorical_from_sorted_ids(target_p, sorted_ids, rng);
 }
 
-// Lazily compute target_p[row_idx] on demand inside the Leviathan/Chen rejection loop:
-// bit-for-bit identical RNG draws & outputs, skipping wasted vocab scans after first reject.
+// Sample directly from L1-resident sparse candidates sorted by ascending token id,
+// eliminating dense O(vocab) scatter/clear cache misses while preserving bit-for-bit
+// identical RNG draws & outputs.
+template <typename Rng>
+inline int32_t sample_categorical_candidates_exact(
+    std::vector<TokenCandidate>& cands,
+    int full_vocab,
+    Rng& rng) {
+    std::sort(cands.begin(), cands.end(),
+              [](const TokenCandidate& a, const TokenCandidate& b) noexcept { return a.id < b.id; });
+    double total = 0.0;
+    for (const auto& c : cands) {
+        if (c.id >= 0 && c.id < full_vocab) total += pos_prob(c.prob);
+    }
+    if (total <= 0.0 || !std::isfinite(total)) {
+        throw std::invalid_argument("probs must have positive finite total mass");
+    }
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const double target = uni(rng) * total;
+    double cumsum = 0.0;
+    int32_t last_positive = 0;
+    for (const auto& c : cands) {
+        if (c.id < 0 || c.id >= full_vocab) continue;
+        const double p = pos_prob(c.prob);
+        if (p > 0.0) {
+            last_positive = c.id;
+            cumsum += p;
+            if (target < cumsum) return c.id;
+        }
+    }
+    return last_positive;
+}
+
+template <typename Rng>
+inline int32_t sample_residual_candidates_exact(
+    std::vector<TokenCandidate>& cands,
+    const std::vector<float>& draft_q,
+    int full_vocab,
+    std::vector<double>& sparse_res,
+    Rng& rng) {
+    std::sort(cands.begin(), cands.end(),
+              [](const TokenCandidate& a, const TokenCandidate& b) noexcept { return a.id < b.id; });
+    sparse_res.resize(cands.size());
+    double sum = 0.0;
+    for (size_t k = 0; k < cands.size(); ++k) {
+        const int32_t raw_id = cands[k].id;
+        if (raw_id < 0 || raw_id >= full_vocab || static_cast<size_t>(raw_id) >= draft_q.size()) {
+            sparse_res[k] = 0.0;
+            continue;
+        }
+        const double diff = pos_prob(cands[k].prob) - pos_prob(draft_q[static_cast<size_t>(raw_id)]);
+        if (diff > 0.0) {
+            sparse_res[k] = diff;
+            sum += diff;
+        } else {
+            sparse_res[k] = 0.0;
+        }
+    }
+    if (sum <= 0.0 || !std::isfinite(sum)) {
+        return sample_categorical_candidates_exact(cands, full_vocab, rng);
+    }
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const double u = uni(rng) * sum;
+    double cumsum = 0.0;
+    int32_t last_positive = -1;
+    for (size_t k = 0; k < cands.size(); ++k) {
+        if (sparse_res[k] > 0.0) {
+            last_positive = cands[k].id;
+            cumsum += sparse_res[k];
+            if (u < cumsum) return cands[k].id;
+        }
+    }
+    return last_positive >= 0 ? last_positive
+                              : sample_categorical_candidates_exact(cands, full_vocab, rng);
+}
+
+// Lazily compute target candidates on demand inside the Leviathan/Chen rejection loop:
+// bit-for-bit identical RNG draws & outputs, zero dense target_p scatter/clear traffic.
 template <typename Rng>
 inline SpeculativeResult verify_lazy_exact(
     const int32_t* draft_ids,
@@ -301,31 +413,18 @@ inline SpeculativeResult verify_lazy_exact(
         }
     }
 
-    scratch.ensure_target_rows(K + 1, full_vocab);
     const size_t base_hist_len = mutable_history.size();
-    mutable_history.reserve(base_hist_len + ku);
+    if (ku > 0) mutable_history.reserve(base_hist_len + ku);
     struct HistoryGuard {
         std::vector<int32_t>& h;
         size_t n;
         ~HistoryGuard() { h.resize(n); }
     } hist_guard{mutable_history, base_hist_len};
 
-    auto populate_target_row = [&](size_t idx) {
-        auto& dense = scratch.target_p[idx];
-        auto& touched = scratch.target_p_touched[idx];
-        for (int32_t id : touched) {
-            if (id >= 0 && id < full_vocab) dense[static_cast<size_t>(id)] = 0.0f;
-        }
-        touched.clear();
+    auto compute_target_cands = [&](size_t idx) {
         const float* row = target_logits_flat + idx * static_cast<size_t>(full_vocab);
         LosslessSampler::compute_candidates_into(
             row, static_cast<size_t>(full_vocab), mutable_history, target_cfg, scratch.cands);
-        for (const auto& c : scratch.cands) {
-            if (c.id >= 0 && c.id < full_vocab) {
-                dense[static_cast<size_t>(c.id)] = c.prob;
-                touched.push_back(c.id);
-            }
-        }
     };
 
     SpeculativeResult result;
@@ -333,11 +432,16 @@ inline SpeculativeResult verify_lazy_exact(
     std::uniform_real_distribution<double> uni(0.0, 1.0);
 
     for (size_t i = 0; i < ku; ++i) {
-        populate_target_row(i);
+        compute_target_cands(i);
         const int32_t x_i = draft_ids[i];
         const auto& q_i = draft_q_rows[i];
-        const auto& p_i = scratch.target_p[i];
-        const double px = pos_prob(p_i[static_cast<size_t>(x_i)]);
+        double px = 0.0;
+        for (const auto& c : scratch.cands) {
+            if (c.id == x_i) {
+                px = pos_prob(c.prob);
+                break;
+            }
+        }
         const double qx = pos_prob(q_i[static_cast<size_t>(x_i)]);
         const double accept_prob = (qx <= 0.0) ? ((px > 0.0) ? 1.0 : 0.0) : std::min(1.0, px / qx);
         if (uni(rng) < accept_prob) {
@@ -345,8 +449,8 @@ inline SpeculativeResult verify_lazy_exact(
             ++result.num_accepted;
             mutable_history.push_back(x_i);
         } else {
-            const int32_t resampled = sample_residual_sparse_exact(
-                p_i, q_i, scratch.target_p_touched[i], scratch.sorted_touched, scratch.sparse_residual, rng);
+            const int32_t resampled = sample_residual_candidates_exact(
+                scratch.cands, q_i, full_vocab, scratch.sparse_residual, rng);
             result.tokens.push_back(resampled);
             result.all_accepted = false;
             result.rejected_index = static_cast<int>(i);
@@ -354,9 +458,8 @@ inline SpeculativeResult verify_lazy_exact(
         }
     }
 
-    populate_target_row(ku);
-    const int32_t bonus = sample_categorical_sparse_exact(
-        scratch.target_p[ku], scratch.target_p_touched[ku], scratch.sorted_touched, rng);
+    compute_target_cands(ku);
+    const int32_t bonus = sample_categorical_candidates_exact(scratch.cands, full_vocab, rng);
     result.tokens.push_back(bonus);
     result.all_accepted = true;
     result.rejected_index = -1;

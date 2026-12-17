@@ -26,8 +26,6 @@ import sys
 import threading
 import time
 
-from pathlib import Path
-
 from serve import winjob
 from strata_control import procs
 
@@ -52,14 +50,17 @@ PR_SET_PDEATHSIG = 1
 class _Anchor:
     """One thread that lives as long as the process and performs every Popen, so PDEATHSIG's "parent" is it."""
 
+    __slots__ = ("_jobs", "_thread")
+
     def __init__(self) -> None:
         self._jobs: queue.Queue = queue.Queue()
         self._thread = threading.Thread(target=self._run, name="strata-lifeline-anchor", daemon=True)
         self._thread.start()
 
     def _run(self) -> None:
+        get_job = self._jobs.get
         while True:
-            fn, future = self._jobs.get()
+            fn, future = get_job()
             try:
                 future.set_result(fn())
             except BaseException as exc:  # noqa: BLE001 - handed to the caller
@@ -89,10 +90,13 @@ def _the_anchor() -> _Anchor:
 
 def _die_with_parent(parent: int, then=None):
     """The preexec function of a child: SIGKILL when the starting thread ends; and if it ended already, now."""
+    prctl = _libc.prctl
+    sigkill = int(signal.SIGKILL)
+
     def run() -> None:
-        _libc.prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+        prctl(PR_SET_PDEATHSIG, sigkill, 0, 0, 0)
         if os.getppid() != parent:                 # the parent died between fork and prctl
-            os.kill(os.getpid(), signal.SIGKILL)
+            os.kill(os.getpid(), sigkill)
         if then is not None:
             then()
     return run
@@ -112,7 +116,7 @@ def start_of(p):
     try:
         with open("/proc/%d/stat" % p, "rb") as f:   # closed explicitly: start_of runs up to 42 times per child
             raw = f.read()
-        fields = raw[raw.rindex(b")") + 2:].split()
+        fields = raw[raw.rindex(b")") + 2:].split(None, 20)
         if fields[0] == b"Z":                      # exited; only its parent has not collected it
             return None
         return "l:" + fields[19].decode("ascii", "replace")
@@ -163,11 +167,11 @@ def _start_token(pid: int) -> str:
     the token from start time, saw "different process", and exited without ending the child, which is
     exactly the flake `serve/test_lifeline.py` reported as "the child outlived a killed server".
     """
-    if sys.platform.startswith("linux"):
+    if LINUX:
         try:
             with open(f"/proc/{pid}/stat", "rb") as f:
                 raw = f.read()
-            rest = raw[raw.rindex(b")") + 2:].split()
+            rest = raw[raw.rindex(b")") + 2:].split(None, 20)
             return "" if rest[0] == b"Z" else "l:" + rest[19].decode("ascii", "replace")      # starttime, clock ticks since boot
         except (OSError, ValueError, IndexError):
             # procfs IS there and the entry is not readable: the process is gone (or is not ours), and there is
@@ -303,10 +307,14 @@ def _after_exit(child: subprocess.Popen, token: str | None) -> None:
             _children.discard(child)
         release(child)
         if token is not None:
-            procs.drop_record(child.pid, token)
+            try:
+                procs.drop_record(child.pid, token)
+            except OSError:
+                pass
 
 
 ISOLATED_ROLES = ("engine", "vision")      # speak a stdin protocol with us: the server alone decides when they stop
+_ISOLATED_ROLES_SET = frozenset(ISOLATED_ROLES)
 
 
 def _own_group(then=None):
@@ -328,7 +336,7 @@ def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
     It also leaves a record (strata_control/procs.py) so that, if everything here dies anyway, the next start can
     find this process by PID, start time and command line and end it."""
     how = mechanism()
-    isolate = role in ISOLATED_ROLES
+    isolate = role in _ISOLATED_ROLES_SET
     if isolate and WINDOWS:
         kw["creationflags"] = kw.get("creationflags", 0) | NEW_PROCESS_GROUP
     if isolate and not WINDOWS and not bool(kw.get("start_new_session")) and kw.get("process_group") is None:
@@ -349,7 +357,7 @@ def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
                 _children.difference_update(dead)
             _children.add(child)
     pid = getattr(child, "pid", None)
-    if isinstance(pid, int):
+    if isinstance(pid, int) and not isinstance(pid, bool):
         try:
             token = procs.write_record(pid, role, profile=os.environ.get("STRATA_RUNTIME_PROFILE") or None)
             threading.Thread(target=_after_exit, args=(child, token), name="strata-lifeline-reaper", daemon=True).start()

@@ -36,6 +36,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "vhead_bitplane requires Wave32 on 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <climits>
 
 namespace strata::kernels {
 
@@ -89,6 +90,13 @@ static_assert(sizeof(Q81Block) == 36);
 
 constexpr size_t align_up_256(size_t n) noexcept {
     return (n + 255u) & ~size_t(255u);
+}
+
+cudaError_t vhead_sync_default_stream() noexcept {
+    const cudaError_t q = cudaStreamQuery(nullptr);
+    if (q == cudaSuccess) return cudaSuccess;
+    if (q != cudaErrorNotReady) return q;
+    return cudaStreamSynchronize(nullptr);
 }
 
 // Tri-state env parser: -1 = unset/empty, 0 = explicitly false/0, 1 = explicitly true/non-zero.
@@ -397,10 +405,11 @@ __global__ void __launch_bounds__(128, 4) vhead_prep_kernel(const Q81Block* __re
             q_sq = STRATA_DP4A(w, w, q_sq);
         }
         if constexpr (IS_Q6K) {
-            x_sum[(size_t) t * n_scales + 2 * b + 0] = (float) s_lo * dx;
-            x_sum[(size_t) t * n_scales + 2 * b + 1] = (float) s_hi * dx;
+            const size_t base = (size_t) t * (size_t) n_scales + (size_t) b * 2u;
+            x_sum[base + 0u] = (float) s_lo * dx;
+            x_sum[base + 1u] = (float) s_hi * dx;
         } else {
-            x_sum[(size_t) t * n_scales + b] = (float) (s_lo + s_hi) * dx;
+            x_sum[(size_t) t * (size_t) n_scales + (size_t) b] = (float) (s_lo + s_hi) * dx;
         }
         sq += (double) dx * (double) dx * (double) q_sq;
     }
@@ -1011,7 +1020,8 @@ bool vhead_bitplane_enabled() {
 }
 
 BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out) {
-    if (!vhead_bitplane_supported() || d_weights == nullptr || n_in <= 0 || n_out <= 0 || (n_in & 255) != 0)
+    if (!vhead_bitplane_supported() || d_weights == nullptr || n_in <= 0 || n_out <= 0 ||
+        n_out > (INT_MAX - 15) || (n_in & 255) != 0)
         return nullptr;
     if (ggml_type != kTypeQ8_0 && ggml_type != kTypeQ6_K) return nullptr;
 
@@ -1077,6 +1087,10 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
     h->total_bytes = planes_bytes + scratch_bytes;
 
     const unsigned grid = (unsigned) ((h->n_tiles + 7) / 8);
+    if (grid == 0u) {
+        vhead_bitplane_destroy(h);
+        return nullptr;
+    }
     if (ggml_type == kTypeQ8_0) {
         repack_q8_0_tiled_kernel<<<grid, 256>>>(reinterpret_cast<const uint8_t*>(d_weights),
                                                 reinterpret_cast<uint2*>(h->hi_tiled),
@@ -1086,8 +1100,8 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
                                                 reinterpret_cast<uint32_t*>(h->hi_tiled),
                                                 h->d_tiled, h->rho, n_in, n_out);
     }
-    // Synchronize only the default stream (repack target) rather than stalling all device streams.
-    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) {
+    // Query-before-Synchronize on default stream (repack target) without stalling other device streams.
+    if (cudaGetLastError() != cudaSuccess || vhead_sync_default_stream() != cudaSuccess) {
         (void) cudaGetLastError();
         vhead_bitplane_destroy(h);
         return nullptr;
@@ -1110,6 +1124,9 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
                            uint32_t* out_nonfinite, int nonfinite_stride) {
     if (h == nullptr || x_q8_1 == nullptr || out_tokens == nullptr || T < 1 || T > BitplaneHeadHandle::kMaxT)
         return false;
+    if (h->n_in <= 0 || h->n_out <= 0 || h->n_tiles <= 0 || h->raw_w == nullptr ||
+        h->hi_tiled == nullptr || h->d_tiled == nullptr || h->rho == nullptr)
+        return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
     const bool is_q6k = (h->type == kTypeQ6_K);
@@ -1125,8 +1142,10 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
         vhead_prep_kernel<Q6K><<<(unsigned) T, 128, 0, s>>>(xq, h->n_in, T, h->d_x_norm, h->d_x_sum,
                                                             h->d_max_lo, h->d_best, h->d_nonfinite);
         const unsigned grid_s1 = (unsigned) ((h->n_tiles + 3) / 4);
+        if (grid_s1 == 0u) return;
         // Use 60 CTAs on gfx1101 / fast mode for small T (1..4) to saturate all 60 CUs on RX 7800 XT.
-        const unsigned s2_ctas = (fast_mode || (STRATA_VHEAD_HIP_WAVE32 && T <= 4)) ? 60u : 32u;
+        const unsigned target_s2_ctas = (fast_mode || (STRATA_VHEAD_HIP_WAVE32 && T <= 4)) ? 60u : 32u;
+        const unsigned s2_ctas = target_s2_ctas < grid_s1 ? target_s2_ctas : grid_s1;
         if (use_nt) {
             launch_stage1_dispatch<Q6K, true>(h, xq, T, grid_s1, s);
             vhead_stage2_tiles_kernel<Q6K, true><<<dim3(s2_ctas, (unsigned) T), 128, 0, s>>>(

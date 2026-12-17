@@ -81,39 +81,45 @@ _R_ID, _PR_REL = f"{_R}id", f"{_PR}Relationship"
 _RE_MULTI_NL = re.compile(r"\n{3,}")
 _RE_PAGE_PIECE = re.compile(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?")
 _RE_XML_ENTITY = re.compile(rb"<!entity\b", re.IGNORECASE)
+_PYPDF_LOG_CONFIGURED = False
 
 
 def clean_text(text: str) -> str:
     """Normalize line endings, strip NULs, trailing whitespace, and excessive blank lines."""
+    if not text:
+        return ""
     if "\r" in text:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
     if "\0" in text:
         text = text.replace("\0", "")
-    text = "\n".join(line.rstrip() for line in text.split("\n"))
+    text = "\n".join([line.rstrip() for line in text.split("\n")])
     if "\n\n\n" in text:
         text = _RE_MULTI_NL.sub("\n\n", text)
     return text.strip()
 
 
 # ------------------------------------------------------------------------------------------------ PDF helpers
+def _page_spec_usage(label: str, want: Any) -> str:
+    return f'{label}: pages must name pages and ranges such as "1-5,8", not {want!r}'
+
+
 def parse_page_spec(want: Any, total: int, label: str) -> tuple[list[int], str | None]:
     """Parse a 1-based page specification (e.g. ``"1-5,8"`` or ``3``) into sorted 0-based indices."""
     if want is None:
         return list(range(total)), None
     if isinstance(want, int) and not isinstance(want, bool):
         want = str(want)
-    usage = f'{label}: pages must name pages and ranges such as "1-5,8", not {want!r}'
     if not isinstance(want, str) or not want.strip():
-        raise ValueError(usage)
+        raise ValueError(_page_spec_usage(label, want))
     chosen: set[int] = set()
     for piece in want.split(","):
         m = _RE_PAGE_PIECE.fullmatch(piece)
         if not m:
-            raise ValueError(usage)
+            raise ValueError(_page_spec_usage(label, want))
         first = int(m.group(1))
         last = int(m.group(2) or m.group(1))
         if first < 1 or last < first:
-            raise ValueError(usage)
+            raise ValueError(_page_spec_usage(label, want))
         if last > total:
             raise ValueError(f"{label}: page {last} is past its end ({total} pages)")
         chosen.update(range(first - 1, last))
@@ -152,14 +158,12 @@ def extract_page_image(page: Any, min_pixels: int) -> str | None:
         return None
     img, pil = best
     if (pil.format or "").upper() == "JPEG" and getattr(img, "data", b"")[:2] == b"\xff\xd8":
-        raw, media = img.data, "image/jpeg"
-    else:
-        out = io.BytesIO()
+        return f"data:image/jpeg;base64,{base64.b64encode(img.data).decode('ascii')}"
+    with io.BytesIO() as out:
         if pil.mode not in _PIL_DIRECT_MODES:
             pil = pil.convert("RGB")
         pil.save(out, format="PNG")
-        raw, media = out.getvalue(), "image/png"
-    return f"data:{media};base64,{base64.b64encode(raw).decode('ascii')}"
+        return f"data:image/png;base64,{base64.b64encode(out.getbuffer()).decode('ascii')}"
 
 
 def read_pdf_embedded(
@@ -172,9 +176,12 @@ def read_pdf_embedded(
     max_images: int | None = None,
 ) -> tuple[int, str | None, list[tuple[int, str, str | None]]]:
     """Read a PDF with ``pypdf``: text layer plus embedded images only on textless or sparse-text pages."""
+    global _PYPDF_LOG_CONFIGURED
     import pypdf
 
-    logging.getLogger("pypdf").setLevel(logging.ERROR)
+    if not _PYPDF_LOG_CONFIGURED:
+        logging.getLogger("pypdf").setLevel(logging.ERROR)
+        _PYPDF_LOG_CONFIGURED = True
     try:
         reader = pypdf.PdfReader(io.BytesIO(data), strict=False)
         if reader.is_encrypted and not reader.decrypt(""):
@@ -252,14 +259,13 @@ def _pdf_poppler(
                 '(name the ones to read with "pages")'
             )
         cleaned = [(k, clean_text(all_pages[k])) for k in chosen]
-        has_ppm = vision and shutil.which("pdftoppm") is not None
-        if vision and max_pages is not None:
-            sparse_count = sum(1 for _, body in cleaned if len(body) < PDF_SPARSE_TEXT)
-            if sparse_count > max_pages:
-                raise ValueError(
-                    f"{label}: the PDF has {sparse_count} scanned/image pages; at this image detail setting at most "
-                    f'{max_pages} pages fit in one request (lower image detail or select a subset with "pages")'
-                )
+        sparse_count = sum(1 for _, body in cleaned if len(body) < PDF_SPARSE_TEXT) if vision else 0
+        if vision and max_pages is not None and sparse_count > max_pages:
+            raise ValueError(
+                f"{label}: the PDF has {sparse_count} scanned/image pages; at this image detail setting at most "
+                f'{max_pages} pages fit in one request (lower image detail or select a subset with "pages")'
+            )
+        has_ppm = vision and sparse_count > 0 and shutil.which("pdftoppm") is not None
         rows: list[tuple[int, str, str | None]] = []
         for k, body in cleaned:
             picture: str | None = None
@@ -280,7 +286,7 @@ def _pdf_poppler(
                         str(stem),
                     ],
                     capture_output=True,
-                            timeout=PDF_TOOL_S,
+                    timeout=PDF_TOOL_S,
                 )
                 drawn = sorted(Path(d).glob(f"p_{pno}-*.png"))
                 if rr.returncode == 0 and drawn:
@@ -292,6 +298,14 @@ def _pdf_poppler(
 
 
 # ------------------------------------------------------------------------------------------------ Office (OOXML)
+def _detect_office_kind_zip(z: zipfile.ZipFile) -> str | None:
+    name_map = z.NameToInfo
+    for part, kind in _OFFICE_MARKERS:
+        if part in name_map:
+            return kind
+    return None
+
+
 def office_kind(data: bytes) -> str | None:
     """Sniff a ZIP payload for ``docx``, ``pptx``, or ``xlsx``; raises ``ValueError`` on entry-count bomb."""
     if not data.startswith(b"PK\x03\x04"):
@@ -300,17 +314,13 @@ def office_kind(data: bytes) -> str | None:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             if len(z.infolist()) > MAX_OFFICE_ENTRIES:
                 raise ValueError(f"an Office archive has too many entries (more than {MAX_OFFICE_ENTRIES})")
-            name_map = z.NameToInfo
-            for part, kind in _OFFICE_MARKERS:
-                if part in name_map:
-                    return kind
+            return _detect_office_kind_zip(z)
     except zipfile.BadZipFile:
         return None
     except ValueError as e:
         if "too many entries" in str(e):
             raise
         return None
-    return None
 
 
 def _xml(z: zipfile.ZipFile, path: str, state: list[int]) -> ElementTree.Element:
@@ -331,7 +341,7 @@ def _xml(z: zipfile.ZipFile, path: str, state: list[int]) -> ElementTree.Element
     if len(raw) > remaining:
         raise ValueError(f"an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB unpacked")
     state[0] += len(raw)
-    if _RE_XML_ENTITY.search(raw):
+    if b"<!" in raw and _RE_XML_ENTITY.search(raw):
         raise ValueError("an Office XML part contains forbidden DTD entity declarations")
     return ElementTree.fromstring(raw)
 
@@ -373,11 +383,11 @@ def _targets(
 
 
 def _text_of_node(node: ElementTree.Element, tag: str) -> str:
-    return "".join(t.text or "" for t in node.iter(tag))
+    return "".join([t.text for t in node.iter(tag) if t.text])
 
 
 def _paragraphs(root: ElementTree.Element, p_tag: str, t_tag: str) -> str:
-    return "\n".join(line for line in (_text_of_node(p, t_tag) for p in root.iter(p_tag)) if line.strip())
+    return "\n".join([line for p in root.iter(p_tag) if (line := _text_of_node(p, t_tag)).strip()])
 
 
 def _docx_para(p: ElementTree.Element) -> str:
@@ -388,7 +398,8 @@ def _docx_para(p: ElementTree.Element) -> str:
     for node in p.iter():
         tag = node.tag
         if tag == w_t:
-            out.append(node.text or "")
+            if node.text:
+                out.append(node.text)
         elif tag == w_tab:
             out.append("\t")
         elif tag in w_br_cr:
@@ -398,16 +409,24 @@ def _docx_para(p: ElementTree.Element) -> str:
 
 def _docx(root: ElementTree.Element) -> str:
     body = root.find(_W_BODY)
+    if body is None:
+        return ""
     lines: list[str] = []
-    for block in (body if body is not None else ()):
-        if block.tag == _W_P:
-            lines.append(_docx_para(block))
-        elif block.tag == _W_TBL:
-            for row in block.iter(_W_TR):
-                lines.append(" | ".join(
-                    " ".join(_docx_para(p) for p in cell.iter(_W_P)).strip()
-                    for cell in row.iter(_W_TC)
-                ))
+    append = lines.append
+    w_p = _W_P
+    w_tbl = _W_TBL
+    w_tr = _W_TR
+    w_tc = _W_TC
+    for block in body:
+        tag = block.tag
+        if tag == w_p:
+            append(_docx_para(block))
+        elif tag == w_tbl:
+            for row in block.iter(w_tr):
+                append(" | ".join([
+                    " ".join([_docx_para(p) for p in cell.iter(w_p)]).strip()
+                    for cell in row.iter(w_tc)
+                ]))
     return clean_text("\n".join(lines))
 
 
@@ -427,7 +446,7 @@ def _sheet(root: ElementTree.Element, shared: list[str]) -> str:
             else:
                 v = c.find(s_v)
                 v_text = (v.text or "") if v is not None else ""
-                if kind == "s" and v_text.isdigit():
+                if kind == "s" and v_text.isascii() and v_text.isdigit():
                     idx = int(v_text)
                     val = shared[idx] if idx < n_shared else v_text
                 elif kind == "b" and v is not None:
@@ -442,39 +461,48 @@ def _sheet(root: ElementTree.Element, shared: list[str]) -> str:
     return "\n".join(rows)
 
 
+def _read_office_zip(z: zipfile.ZipFile, label: str, kind: str) -> tuple[str, str]:
+    try:
+        name_map = z.NameToInfo
+        state = [0, 0]  # [cumulative unpacked bytes, XML parts read]
+        if kind == "docx":
+            return _docx(_xml(z, "word/document.xml", state)), ""
+        if kind == "pptx":
+            slides = _targets(
+                z, state, "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels",
+                "ppt/", _PR_REL, "sldIdLst",
+            )
+            body = "\n\n".join([
+                f"[slide {k}]\n" + _paragraphs(_xml(z, path, state), _A_P, _A_T)
+                for k, (_, path) in enumerate(slides, 1)
+            ])
+            return body, f"{len(slides)} slides"
+        sheets = _targets(
+            z, state, "xl/workbook.xml", "xl/_rels/workbook.xml.rels",
+            "xl/", _PR_REL, "sheets",
+        )
+        shared = (
+            [_text_of_node(si, _S_T) for si in _xml(z, "xl/sharedStrings.xml", state).iter(_S_SI)]
+            if "xl/sharedStrings.xml" in name_map else []
+        )
+        body = "\n\n".join([
+            f"[sheet {title}]\n" + _sheet(_xml(z, path, state), shared)
+            for title, path in sheets
+        ])
+        return body, f"{len(sheets)} sheets"
+    except ValueError:
+        raise
+    except Exception as e:  # noqa: BLE001 - damaged archive or XML part
+        raise ValueError(f"{label}: could not be read as a {kind} file ({e})") from None
+
+
 def read_office(data: bytes, label: str, kind: str) -> tuple[str, str]:
     """Extract text and count summary from a ``docx``, ``pptx``, or ``xlsx`` archive."""
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             if len(z.infolist()) > MAX_OFFICE_ENTRIES:
                 raise ValueError(f"{label}: too many entries in the {kind} archive (limit {MAX_OFFICE_ENTRIES})")
-            name_map = z.NameToInfo
-            state = [0, 0]  # [cumulative unpacked bytes, XML parts read]
-            if kind == "docx":
-                return _docx(_xml(z, "word/document.xml", state)), ""
-            if kind == "pptx":
-                slides = _targets(
-                    z, state, "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels",
-                    "ppt/", _PR_REL, "sldIdLst",
-                )
-                body = "\n\n".join(
-                    f"[slide {k}]\n" + _paragraphs(_xml(z, path, state), _A_P, _A_T)
-                    for k, (_, path) in enumerate(slides, 1)
-                )
-                return body, f"{len(slides)} slides"
-            sheets = _targets(
-                z, state, "xl/workbook.xml", "xl/_rels/workbook.xml.rels",
-                "xl/", _PR_REL, "sheets",
-            )
-            shared = (
-                [_text_of_node(si, _S_T) for si in _xml(z, "xl/sharedStrings.xml", state).iter(_S_SI)]
-                if "xl/sharedStrings.xml" in name_map else []
-            )
-            body = "\n\n".join(
-                f"[sheet {title}]\n" + _sheet(_xml(z, path, state), shared)
-                for title, path in sheets
-            )
-            return body, f"{len(sheets)} sheets"
+            return _read_office_zip(z, label, kind)
     except ValueError:
         raise
     except Exception as e:  # noqa: BLE001 - damaged archive or XML part
@@ -531,15 +559,26 @@ def read_file(
         return items
     if pages is not None:
         raise ValueError(f"{label}: pages are supported for PDF documents only")
-    office = (
-        office_kind(data)
-        if clean_mime in OFFICE_TYPES or clean_mime in _EMPTY_OR_OCTET
-        else None
-    )
-    if office:
-        body, meta = read_office(data, label, office)
-        head = f"{label} ({meta})" if meta else label
-        return [{"type": "text", "text": f"{head}\n\n{body}\n"}]
+    if (clean_mime in OFFICE_TYPES or clean_mime in _EMPTY_OR_OCTET) and data.startswith(b"PK\x03\x04"):
+        office: str | None = None
+        office_result: tuple[str, str] | None = None
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                if len(z.infolist()) > MAX_OFFICE_ENTRIES:
+                    raise ValueError(f"an Office archive has too many entries (more than {MAX_OFFICE_ENTRIES})")
+                office = _detect_office_kind_zip(z)
+                if office:
+                    office_result = _read_office_zip(z, label, office)
+        except zipfile.BadZipFile:
+            office = None
+        except ValueError as e:
+            if office is not None or "too many entries" in str(e):
+                raise
+            office = None
+        if office_result is not None:
+            body, meta = office_result
+            head = f"{label} ({meta})" if meta else label
+            return [{"type": "text", "text": f"{head}\n\n{body}\n"}]
     if clean_mime in OFFICE_TYPES:
         raise ValueError(f"{label}: the file is not a valid {OFFICE_TYPES[clean_mime]} archive")
     if clean_mime and not (

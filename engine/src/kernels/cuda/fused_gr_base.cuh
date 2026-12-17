@@ -1,7 +1,6 @@
 // Split from engine/src/kernels/cuda/fused_gr.cu (Wave 17 modular split: base/multi/v3 kernels).
 // Dynamic env parsers (never static-const cached; "0"/"false"/"off"/"no" always disable).
-inline int fgr_env_bool_tri(const char* name) {
-    const char* v = std::getenv(name);
+inline int fgr_parse_bool_tri(const char* v) {
     if (v == nullptr || v[0] == '\0') return -1;
     auto eq_ci = [](const char* a, const char* b) {
         while (*a != '\0' && *b != '\0') {
@@ -14,13 +13,28 @@ inline int fgr_env_bool_tri(const char* name) {
     };
     if (eq_ci(v, "0") || eq_ci(v, "false") || eq_ci(v, "off") || eq_ci(v, "no")) return 0;
     if (eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes")) return 1;
-    return std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0') return -1;
+    return parsed != 0 ? 1 : 0;
+}
+
+inline int fgr_env_bool_tri(const char* name) {
+    if (name == nullptr) return -1;
+    return fgr_parse_bool_tri(std::getenv(name));
 }
 
 inline int fgr_env_int(const char* name, int default_val) {
+    if (name == nullptr) return default_val;
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return default_val;
-    return static_cast<int>(std::strtol(v, nullptr, 10));
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' ||
+        parsed < static_cast<long long>(INT32_MIN) || parsed > static_cast<long long>(INT32_MAX)) {
+        return default_val;
+    }
+    return static_cast<int>(parsed);
 }
 
 namespace {
@@ -585,7 +599,7 @@ bool gr_up_wide_on() {
     if (env >= 0) return env != 0;
     static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     int8_t v = per_dev[dev].load(std::memory_order_relaxed);
     if (!v) {
         int major = 0, minor = 0;
@@ -915,7 +929,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_v3_kernel(GrMulti m, float
     if (rg == 0 && t < T) {
         float sum = 0.0f;
         for (int w = 0; w < WARPS; ++w) sum += red[w][t];
-        ssg[(t * HC + c) * S + h] = sum;
+        ssg[((size_t) t * HC + c) * S + h] = sum;
     }
     if (!active) return;
     if constexpr (RB && R2V > 1) {
@@ -1064,7 +1078,7 @@ __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_v3_kernel(G
         const int k = t / HC, c = t - k * HC;
         float ss = 0.0f;
 #pragma unroll
-        for (int h = 0; h < S; ++h) ss += ssg[t * S + h];
+        for (int h = 0; h < S; ++h) ss += ssg[(size_t) t * S + h];
         const float r = rsqrtf(ss / (float) N + m.a[k].eps);
         rsS[k][c] = r;
         if (blockIdx.x == 0) m.a[k].rs[c] = r;

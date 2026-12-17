@@ -50,7 +50,7 @@ namespace {
 // GPU's share of the budget gets.  0 or unset (or no WAITPKG): the spin, unchanged.  STRATA_POOL_UMWAIT_C02=1: the
 // deeper C0.2 state (slower wake).  MSVC x64 only for now (the intrinsics need no target flag there); other builds spin.
 bool parse_nonneg_long(const char* e, long& out, long max_val) noexcept {
-    if (e == nullptr || *e == '\0') return false;
+    if (e == nullptr || e[0] < '0' || e[0] > '9') return false;
     char* end = nullptr;
     errno = 0;
     const long v = std::strtol(e, &end, 10);
@@ -64,7 +64,7 @@ bool parse_nonneg_long(const char* e, long& out, long max_val) noexcept {
 }
 
 [[maybe_unused]] bool parse_nonneg_ll(const char* e, long long& out) noexcept {
-    if (e == nullptr || *e == '\0') return false;
+    if (e == nullptr || e[0] < '0' || e[0] > '9') return false;
     char* end = nullptr;
     errno = 0;
     const long long v = std::strtoll(e, &end, 10);
@@ -94,6 +94,16 @@ struct alignas(64) PoolEnvCache {
     std::atomic<int> umwait_state_val{-1};
     std::atomic<int64_t> umwait_cycles_val{-1};
     std::atomic<int64_t> umwait_escalate_val{-1};
+
+    void reset() noexcept {
+        zen5_adaptive_spin.store(-1, std::memory_order_relaxed);
+        zen5_fast_pool.store(-1, std::memory_order_relaxed);
+        zen5_phys_cap.store(-1, std::memory_order_relaxed);
+        zen5_l2_tile_blocking.store(-1, std::memory_order_relaxed);
+        umwait_state_val.store(-1, std::memory_order_relaxed);
+        umwait_cycles_val.store(-1, std::memory_order_relaxed);
+        umwait_escalate_val.store(-1, std::memory_order_relaxed);
+    }
 };
 PoolEnvCache g_env_cache{};
 
@@ -132,7 +142,7 @@ PoolEnvCache g_env_cache{};
 }
 
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
-    return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
+    return ((uint64_t) epoch << 32) | (((uint64_t) (n & 0xffffu)) << 16) | (uint64_t) (i & 0xffffu);
 }
 
 inline void pool_thread_yield() noexcept {
@@ -391,7 +401,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     split_multi_.resize((size_t) kMaxSplitMulti);
     dep_.reset(new DepExpert[(size_t) kMaxSplitMulti]);
     // STRATA_POOL_DEP: ON unless "0" (0.1.63: bit-exact, window -2.9%; =0 is the way back to the two-phase batch)
-    dep_on_ = [] { const char* v = std::getenv("STRATA_POOL_DEP"); return v == nullptr || v[0] != '0'; }();
+    dep_on_ = [] { const char* v = std::getenv("STRATA_POOL_DEP"); return !(v != nullptr && v[0] == '0' && v[1] == '\0'); }();
     // STRATA_NUMA_SPLIT: decided here, before any worker starts (a worker counts into its slice's `parked` from its
     // first instruction), and never revised.  Unset: the plan stays empty and nothing below runs.
     NumaSplitPlan plan;
@@ -486,6 +496,7 @@ std::string ExpertPool::placement_line() const {
 }
 
 void ExpertPool::diag_pool_print(const char* why) {
+    if (!dg_w_ || n_ <= 0) return;
     int64_t busy = 0, wake = 0, tasks = 0;
     for (int i = 0; i < n_; ++i) {
         busy += dg_w_[(size_t) i].busy.load(std::memory_order_relaxed);
@@ -519,6 +530,7 @@ ExpertPool::~ExpertPool() {
     for (auto& t : threads_) {
         if (t.joinable()) t.join();
     }
+    g_env_cache.reset();
 }
 
 void ExpertPool::publish() {
@@ -595,13 +607,15 @@ void ExpertPool::worker(int id) {
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
         const uint64_t um_t0 = um_cur != 0 && um_esc != 0 ? __rdtsc() : 0;
 #endif
-        while (epoch_.load(std::memory_order_acquire) == seen) {
+        uint32_t cur = epoch_.load(std::memory_order_acquire);
+        for (; cur == seen; cur = epoch_.load(std::memory_order_acquire)) {
             if (stop_.load(std::memory_order_acquire)) return;
             if (spin_budget.count() > 0) {
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
                 if (um_cur != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um_cur` cycles
                     _umonitor((void*) &epoch_);
-                    if (epoch_.load(std::memory_order_acquire) != seen) break;
+                    cur = epoch_.load(std::memory_order_acquire);
+                    if (cur != seen) break;
                     const uint64_t now = __rdtsc();
                     const unsigned st = um_esc != 0 ? (now - um_t0 < um_esc ? 1u : 0u) : umwait_state();
                     _umwait(st, now + um_cur);
@@ -656,8 +670,8 @@ void ExpertPool::worker(int id) {
             wstate_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
         }
         if (stop_.load(std::memory_order_acquire)) return;
-        // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
-        seen = epoch_.load(std::memory_order_acquire);
+        // acquire: the batch this epoch published (`head`, and the description before it) is visible from `cur`
+        seen = cur;
         if (dg && mode_ >= 5)
             dg_w_[(size_t) id].wake.fetch_add(now_ns() - dg_pub_ns_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         if (fast_park_) wstate_[(size_t) id].parked.store(0, std::memory_order_release);
@@ -706,28 +720,32 @@ int ExpertPool::claim_slice(uint32_t epoch, int slice) {
 
 uint32_t ExpertPool::parked_count() const {
     if (fast_park_) {
+        if (!wstate_ || n_ <= 0) return 0;
         uint32_t p = 0;
         for (int i = 0; i < n_; ++i) p += wstate_[(size_t) i].parked.load(std::memory_order_acquire);
         return p;
     }
     if (numa_n_ == 0) return parked_.load(std::memory_order_acquire);
+    if (!nsync_) return 0;
     uint32_t p = 0;   // each slice's counter is bounded by its own workers, so the sum is n_ only when each is full
     for (int k = 0; k < numa_n_; ++k) p += nsync_[(size_t) k].parked.load(std::memory_order_acquire);
     return p;
 }
 
 std::string ExpertPool::numa_counters() const {
+    if (numa_n_ <= 0 || !nsync_) return {};
     std::string s;
     for (int k = 0; k < numa_n_; ++k) {
         const NodeSync& ns = nsync_[(size_t) k];
         const uint64_t h = ns.head.load();
+        const int sthreads = (size_t) k < slice_threads_.size() ? slice_threads_[(size_t) k] : 0;
         char buf[200];
         std::snprintf(buf, sizeof buf, "%s slice %d: batch epoch %u, %u of %u claimed, %u done, %u parked, %d threads",
                       k == 0 ? " [" : ";", k, (uint32_t) (h >> 32), (uint32_t) h & 0xffffu, (uint32_t) (h >> 16) & 0xffffu,
-                      ns.done.load(), ns.parked.load(), slice_threads_[(size_t) k]);
+                      ns.done.load(), ns.parked.load(), sthreads);
         s += buf;
     }
-    if (numa_n_ > 0) s += "]";
+    s += "]";
     return s;
 }
 
@@ -740,8 +758,10 @@ int ExpertPool::numa_plan_phase(int per, int nb) {
         ns.h = (int) ((int64_t) per * (k + 1) / numa_n_) - ns.row0;
         ns.rows = (int64_t) nb * ns.h;
         // about three tasks per thread of the slice's node; an explicit --pool-tasks is shared between the slices
-        const int64_t want = tasks_ == 0 ? 3 * (int64_t) slice_threads_[(size_t) k] : (int64_t) (std::max)(1, tasks_ / 2);
-        ns.tasks = (int) (std::min)(want, ns.rows);
+        const int sthreads = (size_t) k < slice_threads_.size() ? slice_threads_[(size_t) k] : 1;
+        const int64_t want = tasks_ == 0 ? 3 * (int64_t) sthreads : (int64_t) (std::max)(1, tasks_ / 2);
+        const int64_t capped = (std::min)((std::min)(want, ns.rows), (int64_t) 0xffff);
+        ns.tasks = capped > 0 ? (int) capped : 0;
         ns.base = base;
         base += ns.tasks;
     }
@@ -775,6 +795,7 @@ uint32_t ExpertPool::begin_batch(int n) {
 }
 
 void ExpertPool::wait_parked(const char* what) {
+    if (n_ <= 0) return;
     hstate_.store(kWaitParked, std::memory_order_relaxed);
     if (diag_pool_on()) hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     if (pf_inflight_)   // a prefetch still reading stops at its next check; the batch below must not wait for it
@@ -797,12 +818,14 @@ void ExpertPool::wait_parked(const char* what) {
                 int next_busy = -1;
                 // A worker that woke late from the current epoch can transition parked 1 -> 0 while we spin on
                 // another straggler, so sweep all n_ workers (wrapping past first_busy) before declaring all parked.
+                int i = first_busy + 1;
+                if (i >= n_) i = 0;
                 for (int k = 0; k < n_; ++k) {
-                    const int i = (first_busy + 1 + k) % n_;
                     if (wstate_[(size_t) i].parked.load(std::memory_order_acquire) == 0) {
                         next_busy = i;
                         break;
                     }
+                    if (++i >= n_) i = 0;
                 }
                 if (next_busy < 0) break;
                 first_busy = next_busy;

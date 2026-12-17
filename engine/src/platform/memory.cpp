@@ -1,6 +1,7 @@
 // src/platform/memory.cpp - see include/strata/platform/memory.hpp.
 #include "strata/platform/memory.hpp"
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -12,7 +13,6 @@
 #include <dxgi1_4.h>
 #else
 #include <algorithm>
-#include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -25,6 +25,18 @@ namespace strata::platform {
 namespace {
 
 constexpr uint64_t kMinOsHeadroomBytes = 4ull << 30;  // 4 GiB OS / WDDM headroom (0-SSD-wear on 32 GB DDR5)
+
+// Dynamically reads an integer boolean env var with overflow/ERANGE safety.
+bool parse_env_bool_flag(const char* name, bool default_val) noexcept {
+    if (name == nullptr || name[0] == '\0') return default_val;
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return default_val;
+    errno = 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end != v && *end == '\0' && errno != ERANGE) return parsed != 0;
+    return default_val;
+}
 
 /// Safe pinned host memory budget: <= 75% of physical RAM and always leaving >= 4 GiB headroom
 /// (24 GiB cap on 32 GiB DDR5-5600) so OS/WDDM never thrash the SSD pagefile.
@@ -48,8 +60,7 @@ bool exceeds_host_pin_safety_cap(uint64_t requested_bytes, std::string& reason) 
                  " MiB); refused to prevent SSD swap thrash";
         return true;
     }
-    const char* enforce = std::getenv("STRATA_HOST_PIN_CAP_ENFORCE");
-    if (enforce != nullptr && enforce[0] == '1' && enforce[1] == '\0') {
+    if (parse_env_bool_flag("STRATA_HOST_PIN_CAP_ENFORCE", false)) {
         const uint64_t safe_cap = compute_safe_pin_cap_bytes(phys);
         if (safe_cap > 0 && requested_bytes > safe_cap) {
             reason = "requested host pin (" + std::to_string(static_cast<unsigned long long>(requested_bytes >> 20)) +
@@ -113,7 +124,11 @@ bool virtual_lock_chunks(void* p, uint64_t bytes, uint64_t total_bytes, LockResu
 inline uintptr_t page_size_bytes() noexcept {
     static const uintptr_t pg = [] {
         const long ps = sysconf(_SC_PAGE_SIZE);
-        return ps > 0 ? static_cast<uintptr_t>(ps) : static_cast<uintptr_t>(4096u);
+        if (ps > 0) {
+            const uintptr_t u = static_cast<uintptr_t>(ps);
+            if ((u & (u - 1u)) == 0u) return u;
+        }
+        return static_cast<uintptr_t>(4096u);
     }();
     return pg;
 }
@@ -130,7 +145,10 @@ inline bool align_region_for_kfd(void* p, uint64_t bytes, void*& aligned_p, size
     const uint64_t raw_len = bytes + delta;
     if (raw_len > (std::numeric_limits<uint64_t>::max)() - (pg64 - 1u)) return false;
     const uint64_t a_len = (raw_len + (pg64 - 1u)) & ~(pg64 - 1u);
-    if (a_len == 0 || a_len > (std::numeric_limits<size_t>::max)()) return false;
+    if (a_len == 0 || a_len > (std::numeric_limits<size_t>::max)() ||
+        a_len > static_cast<uint64_t>((std::numeric_limits<uintptr_t>::max)() - a_start)) {
+        return false;
+    }
     aligned_p = reinterpret_cast<void*>(a_start);
     aligned_len = static_cast<size_t>(a_len);
     return true;
@@ -148,26 +166,28 @@ bool mlock_aligned_region(void* p, uint64_t bytes, std::string& note) {
         (void) ::madvise(aligned_p, aligned_len, MADV_HUGEPAGE);
     }
 #endif
-    int rc = 0;
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        rc = mlock(aligned_p, aligned_len);
-        if (rc == 0) break;
-        const int err = errno;
-        if (err == EINTR || (err == EAGAIN && attempt == 0)) continue;
-        note = "mlock failed (errno " + std::to_string(err) + ": " + std::strerror(err);
-        if (err == ENOMEM || err == EPERM) {
-            struct rlimit rl{};
-            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
-                note += "; RLIMIT_MEMLOCK=" +
-                        std::to_string(static_cast<unsigned long long>(rl.rlim_cur >> 10)) + " KiB, raise ulimit -l";
-            } else {
-                note += "; raise ulimit -l";
-            }
+    constexpr int kMaxMlockAttempts = 4;
+    int last_err = 0;
+    for (int attempt = 0; attempt < kMaxMlockAttempts; ++attempt) {
+        if (mlock(aligned_p, aligned_len) == 0) return true;
+        last_err = errno;
+        if ((last_err == EINTR || (last_err == EAGAIN && attempt == 0)) && (attempt + 1 < kMaxMlockAttempts)) {
+            continue;
         }
-        note += ")";
-        return false;
+        break;
     }
-    return true;
+    note = "mlock failed (errno " + std::to_string(last_err) + ": " + std::strerror(last_err);
+    if (last_err == ENOMEM || last_err == EPERM) {
+        struct rlimit rl{};
+        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+            note += "; RLIMIT_MEMLOCK=" +
+                    std::to_string(static_cast<unsigned long long>(rl.rlim_cur >> 10)) + " KiB, raise ulimit -l";
+        } else {
+            note += "; raise ulimit -l";
+        }
+    }
+    note += ")";
+    return false;
 }
 #endif
 
@@ -325,9 +345,13 @@ bool gpu_shared_memory_budget(const void*, uint64_t& budget, uint64_t& usage, st
 }
 
 uint64_t total_physical_memory() {
-    static const uint64_t cached = [] {
+    static const uint64_t cached = []() -> uint64_t {
         const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
-        return pages > 0 && page > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(page) : 0ull;
+        if (pages <= 0 || page <= 0) return 0ull;
+        const uint64_t u_pages = static_cast<uint64_t>(pages);
+        const uint64_t u_page = static_cast<uint64_t>(page);
+        if (u_pages > (std::numeric_limits<uint64_t>::max)() / u_page) return 0ull;
+        return u_pages * u_page;
     }();
     return cached;
 }
@@ -351,13 +375,7 @@ uint64_t clamp_advise_bytes_for_swap_safety(uint64_t bytes) noexcept {
 }  // namespace
 
 bool read_ahead_enabled() {
-    const char* v = std::getenv("STRATA_READ_AHEAD");
-    if (v == nullptr || v[0] == '\0') return true;
-    errno = 0;
-    char* end = nullptr;
-    const long parsed = std::strtol(v, &end, 10);
-    if (end != v && *end == '\0' && errno != ERANGE) return parsed != 0;
-    return true;
+    return parse_env_bool_flag("STRATA_READ_AHEAD", true);
 }
 
 void advise_willneed(const void* p, uint64_t bytes) {
@@ -417,27 +435,68 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
 }
 #endif
 
+#if defined(__linux__)
+namespace {
+size_t read_proc_file_small(const char* path, char* buf, size_t cap) noexcept {
+    if (path == nullptr || buf == nullptr || cap <= 1u) return 0;
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    size_t total = 0;
+    while (total + 1u < cap) {
+        const ssize_t n = ::read(fd, buf + total, (cap - 1u) - total);
+        if (n > 0) {
+            total += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    ::close(fd);
+    buf[total] = '\0';
+    return total;
+}
+}  // namespace
+#endif
+
 ProcIo proc_io_sample() {
     ProcIo r;
 #if defined(__linux__)
-    if (std::FILE* f = std::fopen("/proc/self/io", "r")) {
-        char key[64];
-        unsigned long long v;
-        while (std::fscanf(f, "%63[^:]: %llu\n", key, &v) == 2) {
-            if (std::strcmp(key, "read_bytes") == 0) { r.read_bytes = v; r.valid = true; break; }
+    {
+        char io_buf[512];
+        const size_t n = read_proc_file_small("/proc/self/io", io_buf, sizeof(io_buf));
+        if (n > 0) {
+            const char* line = io_buf;
+            constexpr const char kKey[] = "read_bytes:";
+            constexpr size_t kKeyLen = sizeof(kKey) - 1u;
+            while (*line != '\0') {
+                if (std::strncmp(line, kKey, kKeyLen) == 0) {
+                    const char* p = line + kKeyLen;
+                    while (*p == ' ' || *p == '\t') ++p;
+                    errno = 0;
+                    char* end = nullptr;
+                    const unsigned long long v = std::strtoull(p, &end, 10);
+                    if (end != p && errno != ERANGE && (*end == '\n' || *end == '\r' || *end == '\0')) {
+                        r.read_bytes = v;
+                        r.valid = true;
+                    }
+                    break;
+                }
+                const char* nl = std::strchr(line, '\n');
+                if (nl == nullptr) break;
+                line = nl + 1;
+            }
         }
-        std::fclose(f);
     }
-    if (std::FILE* f = std::fopen("/proc/self/stat", "r")) {
-        char buf[1024];
-        const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
-        buf[n] = 0;
-        std::fclose(f);
-        if (const char* p = std::strrchr(buf, ')'); p != nullptr && p[1] != '\0' && p[2] != '\0') {
-            // fields after the command: state ppid ... minflt cminflt majflt
-            unsigned long long minflt = 0, cminflt = 0, majflt = 0;
-            if (std::sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %llu %llu %llu", &minflt, &cminflt, &majflt) == 3)
-                r.major_faults = majflt;
+    {
+        char stat_buf[1024];
+        const size_t n = read_proc_file_small("/proc/self/stat", stat_buf, sizeof(stat_buf));
+        if (n > 0) {
+            if (const char* p = std::strrchr(stat_buf, ')'); p != nullptr && p[1] != '\0' && p[2] != '\0') {
+                // fields after the command: state ppid ... minflt cminflt majflt
+                unsigned long long minflt = 0, cminflt = 0, majflt = 0;
+                if (std::sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %llu %llu %llu", &minflt, &cminflt, &majflt) == 3)
+                    r.major_faults = majflt;
+            }
         }
     }
 #endif

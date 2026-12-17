@@ -31,19 +31,19 @@ public:
         if (count == 0) return nullptr;
         std::shared_ptr<Batch> b;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::unique_lock<std::mutex> lk(mu_);
             if (!free_batches_.empty()) {
                 b = std::move(free_batches_.back());
                 free_batches_.pop_back();
+            } else {
+                lk.unlock();
+                b = std::make_shared<Batch>();
+                lk.lock();
             }
-        }
-        if (!b) b = std::make_shared<Batch>();
-        b->fn = std::move(fn);
-        b->to_claim = count;
-        b->remaining.store(count, std::memory_order_relaxed);
-        b->finished.store(false, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
+            b->fn = std::move(fn);
+            b->to_claim = count;
+            b->remaining.store(count, std::memory_order_relaxed);
+            b->finished.store(false, std::memory_order_relaxed);
             ensure_workers_locked(count);
             queue_.push_back(b);
         }
@@ -187,22 +187,31 @@ inline bool fetch_pvm_enabled() noexcept {
 
 void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n) {
     if (!staged() || experts == nullptr || n <= 0 || layer < 0 || layer >= n_layers_) return;
+    const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
+    if (blob_bytes == 0) return;
     if (io_fill_ && io_pf_ && direct_.empty()) {   // hand the layer's uncached blobs to the workers and go on: the kernels
+        const int64_t layer_base = layer * n_expert_;
+        const bool has_override = !override_.empty();
+        uint64_t used_n = 0, demand_n = 0;
         for (int64_t i = 0; i < n; ++i) {          // that reach one before it lands wait on its pages, the rest compute
             const int64_t e = experts[i];
             if (e < 0 || e >= n_expert_) continue;
-            const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+            const size_t index = (size_t) (layer_base + e);
             if (pf_mark_ && pf_mark_[index].exchange(0, std::memory_order_relaxed)) {   // 149-prefetch: read ahead, now asked for
-                io_pf_used_.fetch_add(1, std::memory_order_relaxed);
-                io_pf_used_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+                ++used_n;
             }
             if (complement_ready_ && resident_blob(index) != nullptr) continue;
-            if (!override_.empty() && override_[index] != nullptr) continue;
+            if (has_override && override_[index] != nullptr) continue;
             uint64_t total = 0;
             if (cached_bytes(layer, e, total, false) >= total) continue;
-            io_pf_demand_.fetch_add(1, std::memory_order_relaxed);
+            ++demand_n;
             io_enqueue(layer, e);
         }
+        if (used_n > 0) {
+            io_pf_used_.fetch_add(used_n, std::memory_order_relaxed);
+            io_pf_used_bytes_.fetch_add(used_n * blob_bytes, std::memory_order_relaxed);
+        }
+        if (demand_n > 0) io_pf_demand_.fetch_add(demand_n, std::memory_order_relaxed);
         return;
     }
     thread_local std::vector<Fill> todo;
@@ -223,19 +232,21 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
     // the mapping (its three tensors' rows), not assembled into a stage buffer first.  Decided here, before the lock.
     zc_keys_.clear();
     if (experts == nullptr || n <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (layer_blob_bytes_[(size_t) layer] == 0) return;
     const bool has_override = !override_.empty();
     const int64_t layer_base = layer * n_expert_;
     thread_local std::vector<char> zc_ok;
     zc_ok.clear();
-    if (zc && !role_ptr_.empty() && !unmapped_ && direct_.empty() && strata::kernels::cpu::expert_layout().native &&
-        strata::kernels::cpu::expert_layout().fmt[(size_t) layer].tail_off == 0) {
+    const auto& layout = strata::kernels::cpu::expert_layout();
+    if (zc && !role_ptr_.empty() && !unmapped_ && direct_.empty() && layout.native &&
+        (size_t) layer < layout.fmt.size() && layout.fmt[(size_t) layer].tail_off == 0) {
         zc_ok.assign((size_t) n, 0);
         for (int64_t i = 0; i < n; ++i) {
             const int64_t e = experts[i];
             if (e < 0 || e >= n_expert_) continue;
-            const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+            const size_t index = (size_t) (layer_base + e);
             if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy: no residency query
-            if (!override_.empty() && override_[index] != nullptr) continue;
+            if (has_override && override_[index] != nullptr) continue;
             uint64_t total = 0;
             const uint64_t c = cached_bytes(layer, e, total, true);
             zc_ok[(size_t) i] = total > 0 && c >= total ? 1 : 0;   // no residency query (not Linux): never
@@ -260,6 +271,8 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
     }
     if (todo.capacity() < todo.size() + (size_t) n) todo.reserve(todo.size() + (size_t) n);
     const bool has_zc = !zc_ok.empty();
+    const bool has_warm = static_cast<bool>(warm_stamp_);
+    uint64_t warm_hit_delta = 0;
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
         for (int64_t i = 0; i < n; ++i) {
@@ -281,9 +294,9 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             if (!claimed && fill) {
                 todo.push_back({v, layer, e, stage_buf_[v].get()});
                 if (pending != nullptr) pending[i] = 1;
-                if (warm_stamp_) {
+                if (has_warm) {
                     const uint32_t s = warm_stamp_[index].load(std::memory_order_relaxed);
-                    if (s != 0 && (uint64_t) s + 3 >= epoch_ + 1) warm_hits_.fetch_add(1, std::memory_order_relaxed);
+                    if (s != 0 && (uint64_t) s + 3 >= epoch_ + 1) ++warm_hit_delta;
                 }
             } else if (pending != nullptr && claimed && v < stage_busy_.size() && stage_busy_[v]) {
                 // being filled by another thread (a read ahead, the adaptive tier): not ready yet either
@@ -291,6 +304,7 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             }
         }
     }
+    if (warm_hit_delta > 0) warm_hits_.fetch_add(warm_hit_delta, std::memory_order_relaxed);
     if (zc_keys_.size() > 1) {
         std::sort(zc_keys_.begin(), zc_keys_.end());
         zc_keys_.erase(std::unique(zc_keys_.begin(), zc_keys_.end()), zc_keys_.end());
@@ -394,22 +408,27 @@ int64_t FileExpertSource::wait_landed(int64_t layer, const int64_t* experts, int
 
 bool FileExpertSource::zc_roles(int64_t layer, int64_t expert, const uint8_t** p) {
     if (p == nullptr || zc_keys_.empty() || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    if (role_ptr_.empty() || (size_t) (3 * layer + 2) >= role_ptr_.size()) return false;
     const int64_t key = layer * n_expert_ + expert;
     if (key < zc_keys_.front() || key > zc_keys_.back()) return false;
     if (!std::binary_search(zc_keys_.begin(), zc_keys_.end(), key)) return false;
     for (int r = 0; r < 3; ++r) {
         const size_t i = (size_t) (3 * layer + r);
+        if (role_ptr_[i] == nullptr) return false;
         const uint8_t* rp = role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]);
         p[r] = rp;
 #if defined(__GNUC__) || defined(__clang__)
         __builtin_prefetch(rp, 0, 1);
 #endif
     }
-    file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+    const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
+    if (bytes > 0) {
+        file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+        if (io_stats_) io_cached_.fetch_add(bytes, std::memory_order_relaxed);
+        if (gate_on_ && tl_decode) gate_c_.fetch_add(bytes, std::memory_order_relaxed);
+    }
     if (complement_ready_) file_reads_.fetch_add(1, std::memory_order_relaxed);
     reads_.fetch_add(1, std::memory_order_relaxed);
-    if (io_stats_) io_cached_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
-    if (gate_on_ && tl_decode) gate_c_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
     return true;
 }
 
@@ -425,13 +444,15 @@ void FileExpertSource::prefetch_end() {
 
 void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) {
     if (direct_.empty() || pairs == nullptr || n <= 0) return;   // unbuffered only: the mapped fill stays as it was
+    const int64_t lim = std::min<int64_t>(n, 64);
     thread_local std::vector<Fill> todo;
     todo.clear();
+    if (todo.capacity() < (size_t) lim) todo.reserve((size_t) lim);
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
-        for (int64_t i = 0; i < std::min<int64_t>(n, 64); ++i) {
+        for (int64_t i = 0; i < lim; ++i) {
             const int64_t l = pairs[i].first, e = pairs[i].second;
-            if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
+            if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_ || layer_blob_bytes_[(size_t) l] == 0) continue;
             size_t v = 0;
             bool fill = false;
             if (!claim_stage(l * n_expert_ + e, v, fill) && fill) todo.push_back({v, l, e, stage_buf_[v].get()});
@@ -494,6 +515,7 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
         }
         for (int r = 0; r < 3; ++r) {
             const size_t k = (size_t) (3 * l + r);
+            if (k >= role_ptr_.size() || role_ptr_[k] == nullptr || role_bytes_[k] == 0) continue;
             append_page_span(spans, role_ptr_[k] + (size_t) ((uint64_t) e * role_bytes_[k]), role_bytes_[k], pg);
         }
     }
@@ -589,6 +611,7 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
                 for (const Fill& f : todo)
                     for (int r = 0; r < 3; ++r) {
                         const size_t i = (size_t) (3 * f.layer + r);
+                        if (i >= role_ptr_.size() || role_ptr_[i] == nullptr || role_bytes_[i] == 0) continue;
                         append_page_span(slices, role_ptr_[i] + (size_t) ((uint64_t) f.e * role_bytes_[i]), role_bytes_[i], pg);
                     }
             } else if (base_ != nullptr) {
@@ -596,7 +619,7 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
                 for (const Fill& f : todo)
                     append_page_span(slices, mapped_blob(f.layer, f.e), layer_blob_bytes_[(size_t) f.layer], pg);
             }
-            madvise_coalesced_willneed(slices);
+            if (!slices.empty()) madvise_coalesced_willneed(slices);
         }
     }
 #endif
@@ -707,7 +730,8 @@ bool FileExpertSource::open_direct(std::string& why) {
     // O_DIRECT: the reads bypass the page cache, as FILE_FLAG_NO_BUFFERING does (4 KiB-aligned windows, read_direct)
     for (const std::string& path : paths_) {
         std::string detail;
-        const int fd = open_bound_direct(path, maps_.empty() ? fd_ : maps_[direct_.size()].fd, detail);
+        const int mapped_fd = maps_.empty() ? fd_ : (direct_.size() < maps_.size() ? maps_[direct_.size()].fd : -1);
+        const int fd = open_bound_direct(path, mapped_fd, detail);
         if (fd < 0) {
             why += "; " + detail + ", read through the file cache";
             for (void* d : direct_) close_direct(d);
@@ -731,11 +755,16 @@ bool FileExpertSource::open_direct(std::string& why) {
 
 bool FileExpertSource::open_prompt_direct(std::string& why) {
 #if defined(__linux__)
+    if (strict_zero_ssd_from_env()) {
+        why = "STRATA_STRICT_ZERO_SSD=1 forbids O_DIRECT prompt SSD reads";
+        return false;
+    }
     if (base_ == nullptr || paths_.empty()) { why = "no expert files open"; return false; }
     if (!direct_.empty()) { why = "the file tier reads unbuffered already"; return false; }
     if (!pdirect_.empty()) return true;
     for (const std::string& path : paths_) {
-        const int fd = open_bound_direct(path, maps_.empty() ? fd_ : maps_[pdirect_.size()].fd, why);
+        const int mapped_fd = maps_.empty() ? fd_ : (pdirect_.size() < maps_.size() ? maps_[pdirect_.size()].fd : -1);
+        const int fd = open_bound_direct(path, mapped_fd, why);
         if (fd < 0) {
             for (void* d : pdirect_) close_direct(d);
             pdirect_.clear();
@@ -760,6 +789,10 @@ bool FileExpertSource::set_unbuffered(uint64_t ram_bytes, std::string& why, bool
         if (!open_direct(why)) return false;
         why = "--ssd-experts / bounded GPU+SSD or CPU+SSD direct NVMe streaming";
         return true;
+    }
+    if (strict_zero_ssd_from_env()) {
+        why = "STRATA_STRICT_ZERO_SSD=1 forbids silent O_DIRECT SSD fallback";
+        return false;
     }
     // #577: the file tier reads the experts outside the RAM copy, not every byte of the shards (dense weights, the
     // PLE table), and the copy holds at most every expert - the budget asked for can be more than that
@@ -797,7 +830,13 @@ bool FileExpertSource::recheck_unbuffered(std::string& why) {
                   (double) complement_bytes_ / 1073741824.0);
     why = head + w;
     if (ub == !direct_.empty()) return ub;
-    if (ub) return open_direct(why);
+    if (ub) {
+        if (strict_zero_ssd_from_env()) {
+            why += " (STRATA_STRICT_ZERO_SSD=1 forbids silent O_DIRECT SSD fallback)";
+            return false;
+        }
+        return open_direct(why);
+    }
 #if defined(_WIN32)
     // If drop_mapping_verified closed the view early so startup fills ran at unmapped NVMe speed, remap before closing direct_.
     if (unmapped_) {
@@ -1088,19 +1127,26 @@ void FileExpertSource::release_startup_stage() {
     // Wait only on live per-buffer copy events instead of stalling all GPU streams with cudaDeviceSynchronize().
     for (size_t i = 0; i < stage_ev_.size(); ++i) {
         if (i < stage_ev_live_.size() && stage_ev_live_[i] && stage_ev_[i] != nullptr) {
-            if (cudaEventQuery((cudaEvent_t) stage_ev_[i]) == cudaErrorNotReady)
-                (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[i]);
+            const cudaError_t qrc = cudaEventQuery((cudaEvent_t) stage_ev_[i]);
+            if (qrc == cudaErrorNotReady) (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[i]);
+            if (qrc != cudaSuccess) (void) cudaGetLastError();
             stage_ev_live_[i] = 0;
         }
     }
     stage_free_events();
     stage_buf_.clear();
+    stage_buf_.shrink_to_fit();
     stage_key_.clear();
+    stage_key_.shrink_to_fit();
     stage_epoch_.clear();
+    stage_epoch_.shrink_to_fit();
     stage_used_.clear();
+    stage_used_.shrink_to_fit();
     stage_busy_.clear();
+    stage_busy_.shrink_to_fit();
     stage_pf_.clear();
-    stage_of_.clear();
+    stage_pf_.shrink_to_fit();
+    std::unordered_map<int64_t, size_t>().swap(stage_of_);
     stage_blob_ = 0;
 }
 

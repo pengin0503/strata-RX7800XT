@@ -53,6 +53,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     const auto s = strata::kernels::qsa_real_shapes();
     const bool int8_keys = st.kv_int8 || st.kv_hybrid;
     if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||
+        (index && s.idx_block <= 0) ||
         (st.kv_q4 && g.head_dim % 32) || (int8_keys && !st.kv_q4 && g.head_dim % 64)) {
         error = "conversation snapshot: invalid K/V geometry";
         return false;
@@ -213,7 +214,11 @@ VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
     if (best == nullptr) {
         size_t held = 0;
         for (size_t i = 0; i < v.slots.size();) {
-            if (v.slots[i]->tag != 0) { held += v.slots[i]->cap; ++i; continue; }
+            if (v.slots[i]->tag != 0) {
+                if (!conversation_detail::add(held, v.slots[i]->cap)) { why = "overflow"; return nullptr; }
+                ++i;
+                continue;
+            }
             vram_kv_free(*v.slots[i]);
             v.slots.erase(v.slots.begin() + (std::ptrdiff_t) i);
         }
@@ -460,7 +465,8 @@ void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
     size_t needed = 0;
     for (const auto& s : spans) {
         if (s.n == 0 || s.dst == s.src) continue;
-        needed += (s.n + kChunk - 1) / kChunk;
+        const size_t parts = (s.n - 1) / kChunk + 1;
+        if (!conversation_detail::add(needed, parts)) { needed = (std::numeric_limits<size_t>::max)(); break; }
     }
     if (needed == 0) return;
     static HostCopyPool* pool = new HostCopyPool(park_copy_threads());
@@ -679,6 +685,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     if (!host_spans.empty()) {
         const auto tc0 = tick();
         parallel_host_memcpy(host_spans);
+        host_spans.clear();
         if (trace) kv_save_trace().copy += elapsed_ms(tc0, tick());
     }
     if (any_queued_d2h) {
@@ -778,8 +785,14 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
     };
     for (size_t i = 0; i < sizes.size(); ++i)
         if (sizes[i] && !put(dst[i], src[i], sizes[i])) return false;
-    const size_t per_slot = (size_t) mf.n_slots * sizeof(int32_t);
-    if (!put(mt.page_table, mf.page_table, (size_t) mf.n_blocks * sizeof(int32_t)) ||
+    size_t per_slot = 0, page_table_bytes = 0;
+    if (!conversation_detail::product(per_slot, {static_cast<uint64_t>(mf.n_slots), sizeof(int32_t)}) ||
+        !conversation_detail::product(page_table_bytes, {static_cast<uint64_t>(mf.n_blocks), sizeof(int32_t)})) {
+        if (any_enqueued) drain_queued_on_error();
+        error = "conversation snapshot residency copy: table byte count overflow";
+        return false;
+    }
+    if (!put(mt.page_table, mf.page_table, page_table_bytes) ||
         !put(mt.slot_block, mf.slot_block, per_slot) || !put(mt.slot_stamp, mf.slot_stamp, per_slot) ||
         !put(mt.slot_ref, mf.slot_ref, per_slot) ||
         !put(mt.ctl, mf.ctl, 4 * sizeof(int32_t)))   // the epoch, the clock hand, the last call's misses and overflow
@@ -877,11 +890,16 @@ bool restore_kv_parts(const ConversationKv& image, const QsaState& st, const Mod
         bool queued = false;
         for (size_t i = 0; i < src.size(); ++i) {
             if (!sizes[i]) continue;
-            queued = true;
+            if (!dst[i]) {
+                if (queued) drain_queued_on_error();
+                error = "conversation snapshot: missing state buffer";
+                return false;
+            }
             if (!transfer_queued(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) {
                 if (queued) drain_queued_on_error();
                 return false;
             }
+            queued = true;
         }
         if (queued && !sync_queued(error)) return false;
         return refresh_residency(st, g, upto, error);
@@ -903,26 +921,38 @@ bool restore_kv_parts(const ConversationKv& image, const QsaState& st, const Mod
                     return true;
                 })) return false;
         }
-        if (!host_spans.empty()) parallel_host_memcpy(host_spans);
+        // Enqueue GPU pooled-index H2D before running parallel CPU host memcpy so they overlap cleanly.
         bool queued = false;
-        if (sizes[4] > 0 && !src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
-                if (!n) return true;
-                queued = true;
-                return transfer_queued(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
-            })) {
-            if (queued) drain_queued_on_error();
-            return false;
+        if (sizes[4] > 0) {
+            if (!dst[4]) { error = "conversation snapshot: missing state buffer"; return false; }
+            if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                    if (!n) return true;
+                    if (!transfer_queued(static_cast<uint8_t*>(dst[4]) + at, p, n, error)) return false;
+                    queued = true;
+                    return true;
+                })) {
+                if (queued) drain_queued_on_error();
+                return false;
+            }
         }
+        if (!host_spans.empty()) parallel_host_memcpy(host_spans);
+        host_spans.clear();
         if (queued && !sync_queued(error)) return false;
         return refresh_residency(st, g, upto, error);
     }
     bool queued = false;
     for (size_t i = 0; i < src.size(); ++i) {
         if (!sizes[i]) continue;
+        if (!dst[i]) {
+            if (queued) drain_queued_on_error();
+            error = "conversation snapshot: missing state buffer";
+            return false;
+        }
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 if (!n) return true;
+                if (!transfer_queued(static_cast<uint8_t*>(dst[i]) + at, p, n, error)) return false;
                 queued = true;
-                return transfer_queued(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                return true;
             })) {
             if (queued) drain_queued_on_error();
             return false;

@@ -16,66 +16,45 @@ from __future__ import annotations
 
 import re
 import struct
+import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_no_raw_atoi_getenv,
+    assert_no_static_getenv,
+    extract_function_body,
+    read_repo_text,
+    strip_cpp_comments,
+)
+
 CONV_FILE_CPP = ROOT / "engine" / "src" / "core" / "conversation_file.cpp"
 CONV_FILE_IO_INL = ROOT / "engine" / "src" / "core" / "conversation_file_io.inl"
 CONV_DISK_CPP = ROOT / "engine" / "src" / "core" / "conversation_disk.cpp"
-
-
-def strip_comments(src: str) -> str:
-    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
-    src = re.sub(r"//[^\n]*", "", src)
-    return src
-
-
-def extract_function_body(src: str, signature_regex: str) -> str:
-    m = re.search(signature_regex, src, flags=re.M)
-    if not m:
-        raise AssertionError(f"Function not found for pattern: {signature_regex}")
-    start = src.find("{", m.end() - 1)
-    if start < 0:
-        raise AssertionError(f"Opening brace not found for pattern: {signature_regex}")
-    depth = 0
-    for idx in range(start, len(src)):
-        ch = src[idx]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start : idx + 1]
-    raise AssertionError(f"Unclosed brace for pattern: {signature_regex}")
+_RE_ATOL_FAMILY = re.compile(r"\b(?:std::)?a(?:toi|tol|toll)\s*\(")
 
 
 class TestConversationPersistenceEnvHygiene(unittest.TestCase):
     def setUp(self) -> None:
         self.files = {
-            "conversation_file.cpp": CONV_FILE_CPP.read_text(encoding="utf-8"),
-            "conversation_file_io.inl": CONV_FILE_IO_INL.read_text(encoding="utf-8"),
-            "conversation_disk.cpp": CONV_DISK_CPP.read_text(encoding="utf-8"),
+            "conversation_file.cpp": read_repo_text(CONV_FILE_CPP),
+            "conversation_file_io.inl": read_repo_text(CONV_FILE_IO_INL),
+            "conversation_disk.cpp": read_repo_text(CONV_DISK_CPP),
         }
 
     def test_zero_static_const_getenv(self) -> None:
-        pat = re.compile(
-            r"\bstatic\s+(?:const\s+)?[^;=\n]*\bstd::getenv\b|"
-            r"\bstatic\s+(?:const\s+)?[^;=\n]*\bgetenv\b"
-        )
         for name, raw in self.files.items():
-            code = strip_comments(raw)
-            self.assertIsNone(pat.search(code), f"Static getenv cache found in {name}")
+            assert_no_static_getenv(self, raw, name)
 
     def test_zero_raw_atoi_or_atoll(self) -> None:
-        pat = re.compile(r"\b(?:std::)?a(?:toi|tol|toll)\s*\(")
         for name, raw in self.files.items():
-            code = strip_comments(raw)
-            self.assertIsNone(pat.search(code), f"Raw atoi/atol/atoll found in {name}")
+            assert_no_raw_atoi_getenv(self, raw, name, pattern=_RE_ATOL_FAMILY)
 
     def test_dynamic_env_checks_preserved(self) -> None:
-        io_code = strip_comments(self.files["conversation_file_io.inl"])
-        disk_code = strip_comments(self.files["conversation_disk.cpp"])
+        io_code = strip_cpp_comments(self.files["conversation_file_io.inl"])
+        disk_code = strip_cpp_comments(self.files["conversation_disk.cpp"])
         bf = extract_function_body(io_code, r"bool\s+buffered_forced\s*\(\s*\)")
         self.assertIn('std::getenv("STRATA_SESSION_BUFFERED")', bf)
         self.assertNotIn("static", bf)
@@ -86,7 +65,7 @@ class TestConversationPersistenceEnvHygiene(unittest.TestCase):
 
 class TestConversationFileInvariants(unittest.TestCase):
     def setUp(self) -> None:
-        self.src = strip_comments(CONV_FILE_CPP.read_text(encoding="utf-8"))
+        self.src = strip_cpp_comments(read_repo_text(CONV_FILE_CPP))
 
     def test_in_buffer_uses_resize_for_overwrite_and_zero_guard(self) -> None:
         body = extract_function_body(self.src, r"bool\s+buffer\s*\(\s*ConversationBuffer&\s+b,\s*size_t\s+part\s*\)")
@@ -131,7 +110,7 @@ class TestConversationFileInvariants(unittest.TestCase):
 
 class TestConversationFileIoInvariants(unittest.TestCase):
     def setUp(self) -> None:
-        self.src = strip_comments(CONV_FILE_IO_INL.read_text(encoding="utf-8"))
+        self.src = strip_cpp_comments(read_repo_text(CONV_FILE_IO_INL))
 
     def test_zero_byte_guards_and_finish_padding_guard(self) -> None:
         self.assertGreaterEqual(self.src.count("if (n == 0) return true;"), 6)
@@ -150,7 +129,7 @@ class TestConversationFileIoInvariants(unittest.TestCase):
 
 class TestConversationDiskInvariants(unittest.TestCase):
     def setUp(self) -> None:
-        self.src = strip_comments(CONV_DISK_CPP.read_text(encoding="utf-8"))
+        self.src = strip_cpp_comments(read_repo_text(CONV_DISK_CPP))
 
     def test_stream_buffer_coalescing_and_no_zero_fill_buffers(self) -> None:
         m = re.search(r"constexpr\s+size_t\s+kStreamBufBytes\s*=\s*(\d+)u\s*\*\s*(\d+)u\s*;", self.src)

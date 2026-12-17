@@ -1,4 +1,19 @@
 // Included inside namespace strata::core from conversation_state.cpp
+namespace {
+bool swap_env_disabled() noexcept {
+    static constexpr const char* kVars[] = {
+        "STRATA_PARK_ASYNC",
+        "STRATA_CKPT_ASYNC",
+        "STRATA_SNAPSHOT_VERIFY",
+        "STRATA_SNAPSHOT_FULL_CAPTURE",
+        "STRATA_CKPT_REREAD",
+    };
+    for (const char* name : kVars)
+        if (std::getenv(name) != nullptr) return true;
+    return false;
+}
+} // namespace
+
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss,
                                  const ModelGeometry& g, const QsaState* draft, size_t& bytes, std::string& error) {
     bytes = 0;
@@ -74,12 +89,13 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 std::vector<ConversationCheckpoint>* storage,
                                 std::vector<ConversationCheckpoint>* moved) {
     const bool ptr = park_trace_on();
-    auto now = [] { return std::chrono::steady_clock::now(); };
+    using Clock = std::chrono::steady_clock;
+    auto maybe_now = [ptr]() -> Clock::time_point { return ptr ? Clock::now() : Clock::time_point{}; };
     auto ms = elapsed_ms;
-    const auto pj = now();
+    const auto pj = maybe_now();
     conversation_checkpoint_join(nullptr);   // the last turn checkpoint's DMA (STRATA_CKPT_ASYNC)
     conversation_park_join();                // the previous park's K/V DMA
-    const auto p0 = now();
+    const auto p0 = maybe_now();
     size_t estimate = 0;
     if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
     // Build into a new object so a failure cannot publish a partial snapshot.
@@ -92,7 +108,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         captured.live.stage_parts.clear();
     }
     captured.live.ids = view.ids; captured.live.imgs = view.images;
-    const auto p1 = now();
+    const auto p1 = maybe_now();
     const long cf0 = ptr ? conversation_trace::thread_minflt() : 0;
     captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
     const long ck_faults = ptr ? conversation_trace::thread_minflt() - cf0 : 0;
@@ -107,7 +123,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
             captured.checkpoints.push_back(std::move(c));
         }
     }
-    const auto p2 = now();
+    const auto p2 = maybe_now();
     const int64_t unchanged = reuse.kv.empty() ? 0 : reuse.unchanged_tokens;
     captured.kv = std::move(reuse.kv);
     const size_t layers = owned_qsa(ss);
@@ -126,16 +142,17 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
             conversation_checkpoint_join(dst);
         });
     if (!live_saved) return false;
-    const auto p3 = now();
+    const auto p3 = maybe_now();
     const int64_t upto = (int64_t) view.ids.size();
     // STRATA_PARK_ASYNC / STRATA_PARK_VRAM_MIB: size the VRAM stage by device-resident bytes only.
     // Under streamed KV (kv_mode != 0), parts 0..3 live in st.host.* and are never staged in VRAM;
     // only part 4 (idx_pooled, or 0 for the draft layer) is device-resident, avoiding ~9x VRAM over-reservation.
     size_t kv_need = 0;
+    std::string ignore;
     auto stage_bytes = [&](const QsaState& q, bool idx) -> size_t {
         if (q.kv_mode == 0) return conversation_kv_bytes(q, g, upto, idx);
         std::array<uint64_t, 5> parts{};
-        std::string ignore;
+        ignore.clear();
         if (conversation_kv_part_sizes(q, g, upto, idx, parts, ignore)) return (size_t) parts[4];
         return conversation_kv_bytes(q, g, upto, idx);
     };
@@ -143,16 +160,18 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         if (!add(kv_need, stage_bytes(owned(ss, j), true))) return fail(error, "staging K/V byte count overflow");
     if (draft && !add(kv_need, stage_bytes(*draft, false))) return fail(error, "staging K/V byte count overflow");
     const bool staged = conversation_park_async_begin(kv_need);
-    const auto p4 = now();
+    const auto p4 = maybe_now();
     struct Abandon { bool on; ~Abandon() { if (on) conversation_park_async_abandon(); } } abandon{staged};
     double kv_max = 0, kv_sum = 0;   // (STRATA_PARK_TRACE: the per-layer save time)
     const long kf0 = ptr ? conversation_trace::thread_minflt() : 0;
     for (size_t j = 0; j < layers; ++j) {
-        const auto k0 = now();
+        const auto k0 = maybe_now();
         if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
                                   unchanged, reused_bytes)) return false;
-        const double kt = ms(k0, now());
-        kv_sum += kt; kv_max = std::max(kv_max, kt);
+        if (ptr) {
+            const double kt = ms(k0, Clock::now());
+            kv_sum += kt; kv_max = std::max(kv_max, kt);
+        }
     }
     const long kv_faults_total = ptr ? conversation_trace::thread_minflt() - kf0 : 0;
     if (ptr) {
@@ -163,7 +182,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         std::fprintf(stderr, "strata parktrace: joins %.1f ms, sync %.1f ms, %zu checkpoints copied %.1f ms, live state %.1f ms, "
                              "begin %.1f ms, K/V %zu MB %.1f ms (layer max %.2f, sum %.2f; attrs %.2f, resize %.2f, copy %.2f)\n",
                      ms(pj, p0), ms(p0, p1), captured.checkpoints.size(), ms(p1, p2), ms(p2, p3), ms(p3, p4), kvb >> 20,
-                     ms(p4, now()), kv_max, kv_sum, attrs_ms, resize_ms, copy_ms);
+                     ms(p4, Clock::now()), kv_max, kv_sum, attrs_ms, resize_ms, copy_ms);
         static const bool thp_said = [] {
             std::fprintf(stderr, "strata parktrace: THP enabled %s; defrag %s; page size %ld; sbrk end %p\n",
                          conversation_trace::sys_line("/sys/kernel/mm/transparent_hugepage/enabled").c_str(),
@@ -315,14 +334,11 @@ bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConvers
     plan = {};
     // The background park join reports a failed copy only in the log.  Do not
     // destructively exchange an image that could have been filled that way.
-    const bool swap_env_disabled =
-        std::getenv("STRATA_PARK_ASYNC") != nullptr || std::getenv("STRATA_CKPT_ASYNC") != nullptr ||
-        std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr || std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") != nullptr ||
-        std::getenv("STRATA_CKPT_REREAD") != nullptr;
     if (!block_bytes || incoming.pending || incoming.live_pending || !incoming.stage_images.empty() ||
-        swap_env_disabled || incoming.live.dev_tag) return false;
+        incoming.live.dev_tag) return false;
     for (const auto& c : incoming.checkpoints) if (c.dev_tag) return false;
     for (const auto& c : active.checkpoints) if (c.dev_tag) return false;
+    if (swap_env_disabled()) return false;
     size_t image_bytes = 0;
     if (!conversation_snapshot_validate(incoming, ss, g, draft, error) ||
         !conversation_snapshot_bytes(active, ss, g, draft, image_bytes, error) ||
@@ -332,9 +348,10 @@ bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConvers
     if (!product(shared, {incoming.kv.capacity(), sizeof(ConversationKv)}) ||
         !product(directory, {incoming.kv.capacity() - incoming.kv.size(), sizeof(ConversationKv)}) ||
         !add(image_bytes, directory)) return fail(error, "swap directory byte count overflow");
+    const size_t qsa_layers = owned_qsa(ss);
     for (size_t j = 0; j < plan.layers.size(); ++j) {
         auto& layer = plan.layers[j];
-        const size_t fresh = conversation_kv_bytes(*layer.state, g, (int64_t) active.ids.size(), j < owned_qsa(ss));
+        const size_t fresh = conversation_kv_bytes(*layer.state, g, (int64_t) active.ids.size(), j < qsa_layers);
         if (!fresh || fresh > image_bytes) return fail(error, "invalid swap K/V estimate");
         image_bytes -= fresh;
         const std::array<ConversationBuffer*, 4> buffers = {
@@ -425,7 +442,8 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
-    for (size_t j = 0; j < owned_qsa(ss); ++j)
+    const size_t layers = owned_qsa(ss);
+    for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
             return ConversationRestore::transfer_failed;
     if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
@@ -490,7 +508,8 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
         return ConversationRestore::invalid;
     }
     if (!sync(error)) return ConversationRestore::transfer_failed;
-    for (size_t j = 0; j < owned_qsa(ss); ++j)
+    const size_t layers = owned_qsa(ss);
+    for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error))
             return ConversationRestore::transfer_failed;
     if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, false, error))

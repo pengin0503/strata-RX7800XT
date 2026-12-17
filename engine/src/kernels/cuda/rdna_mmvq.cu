@@ -261,7 +261,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) rdna_q6k_wide_kernel(
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const float v = wsum32(acc[r][c]);
-            if (lane == 0) y[c * n_out + first + r] = v;
+            if (lane == 0) y[(size_t) c * (size_t) n_out + (size_t) (first + r)] = v;
         }
     }
 }
@@ -613,6 +613,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
 
 template <int FMT, bool NT>
 void kq_launch_slice_nt(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    if (n_out <= 0 || ncols <= 0) return;
     const unsigned blocks = (unsigned) ((n_out + 7) / 8);
     switch (ncols) {
         case 1: rdna_kq_kernel<FMT, 1, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
@@ -729,37 +730,40 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const 
 uint8_t query_arch_flags() {
     static std::atomic<uint8_t> cache[64]{};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0u;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0u;
+    }
     uint8_t flags = cache[dev].load(std::memory_order_acquire);
     if ((flags & 1u) == 0u) {
         cudaDeviceProp p{};
-        flags = 1u;
-        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
-            if (gfx_arch_is_gfx11_wmma(p.gcnArchName)) flags |= 2u;
-            if (gfx_arch_is_gfx12(p.gcnArchName)) flags |= 4u;
-            if (gfx_arch_is(p.gcnArchName, "gfx1101") && p.warpSize == 32) flags |= 8u;
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0u;
         }
+        flags = 1u;
+        if (gfx_arch_is_gfx11_wmma(p.gcnArchName)) flags |= 2u;
+        if (gfx_arch_is_gfx12(p.gcnArchName)) flags |= 4u;
+        if (gfx_arch_is(p.gcnArchName, "gfx1101") && p.warpSize == 32) flags |= 8u;
         cache[dev].store(flags, std::memory_order_release);
     }
     return flags;
 }
 
-bool arch_is_rdna3_or_4() {
-    return (query_arch_flags() & 6u) != 0u;
-}
-
-bool arch_is_gfx11_wmma() {
-    return (query_arch_flags() & 2u) != 0u;
+inline bool rdna_q6k_enabled_bits(uint32_t env_bits, uint8_t arch_flags) noexcept {
+    if ((env_bits & kEnvQ6kSet) != 0u) return (env_bits & kEnvQ6kVal) != 0u;
+    if ((env_bits & kEnvFastDecSet) != 0u) return ((env_bits & kEnvFastDecVal) != 0u) && ((arch_flags & 6u) != 0u);
+    return false;
 }
 
 constexpr size_t kRdnaNtLargeWeightBytes = 32ull << 20;  // 32 MiB threshold (e.g. lm_head 415 MB) to keep 64 MiB MALL clean
 
-bool rdna3_q6k_head_w32_enabled(uint32_t env_bits) {
-    return ((env_bits & kEnvHeadW32) != 0u) && arch_is_rdna3_or_4();
+inline bool rdna3_q6k_head_w32_enabled(uint32_t env_bits, uint8_t arch_flags) noexcept {
+    return ((env_bits & kEnvHeadW32) != 0u) && ((arch_flags & 6u) != 0u);
 }
 
-bool rdna3_use_nt_weights(size_t weight_bytes, uint32_t env_bits) {
-    if (!arch_is_rdna3_or_4()) return false;
+inline bool rdna3_use_nt_weights(size_t weight_bytes, uint32_t env_bits, uint8_t arch_flags) noexcept {
+    if ((arch_flags & 6u) == 0u) return false;
     if ((env_bits & kEnvNtMoeSet) != 0u) return (env_bits & kEnvNtMoeVal) != 0u;
     if ((env_bits & kEnvNtMmvqSet) != 0u) return (env_bits & kEnvNtMmvqVal) != 0u;
 #if defined(STRATA_RDNA3_NT_MOE_LOAD) && STRATA_RDNA3_NT_MOE_LOAD
@@ -784,6 +788,7 @@ void q6k_launch_nc(bool use_head_w32, bool use_v2, unsigned blocks, cudaStream_t
 template <bool NT>
 void q6k_launch_slice_nt(bool use_head_w32, bool use_v2, unsigned blocks, int nc, cudaStream_t s,
                          const uint8_t* wb, const Q81* xc, float* yc, int n_in, int n_out) {
+    if (blocks == 0u || nc <= 0) return;
     switch (nc) {
         case 1: q6k_launch_nc<1, NT>(use_head_w32, use_v2, blocks, s, wb, xc, yc, n_in, n_out); break;
         case 2: q6k_launch_nc<2, NT>(use_head_w32, use_v2, blocks, s, wb, xc, yc, n_in, n_out); break;
@@ -801,12 +806,14 @@ void q6k_launch_slice_nt(bool use_head_w32, bool use_v2, unsigned blocks, int nc
 bool rdna_q6k_enabled() {
     const uint32_t env_bits = load_rdna_mmvq_env_bits();
     if ((env_bits & kEnvQ6kSet) != 0u) return (env_bits & kEnvQ6kVal) != 0u;
-    if ((env_bits & kEnvFastDecSet) != 0u) return ((env_bits & kEnvFastDecVal) != 0u) && arch_is_rdna3_or_4();
+    if ((env_bits & kEnvFastDecSet) != 0u) return ((env_bits & kEnvFastDecVal) != 0u) && ((query_arch_flags() & 6u) != 0u);
     return false;
 }
 
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (!rdna_q6k_enabled() || !w || !xq || !y || n_in <= 0 || n_out <= 0 || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    if (!w || !xq || !y || n_in <= 0 || n_out <= 0 || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    const uint32_t env_bits = load_rdna_mmvq_env_bits();
+    if (!rdna_q6k_enabled_bits(env_bits, query_arch_flags())) return false;
     if ((reinterpret_cast<uintptr_t>(xq) & 3u) != 0u) return false;
     const uintptr_t w_align_mask = (type == 12 || type == 13) ? 3u : 1u;
     if ((reinterpret_cast<uintptr_t>(w) & w_align_mask) != 0u) return false;
@@ -814,7 +821,6 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
     const auto* x = static_cast<const Q81*>(xq);
     cudaStream_t s = (cudaStream_t) stream;
     const int xs = n_in / 32;
-    const uint32_t env_bits = load_rdna_mmvq_env_bits();
     const bool kq_all = (env_bits & kEnvKqAll) != 0u;
     if ((type == 12 || type == 13) && ncols < 4 && !kq_all) return false;
     for (int c0 = 0; c0 < ncols; c0 += 8) {
@@ -840,9 +846,11 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 }
 
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (!w || !xq || !y || n_in <= 0 || n_out <= 0 || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
     const uint32_t env_bits = load_rdna_mmvq_env_bits();
-    const bool use_head_w32 = rdna3_q6k_head_w32_enabled(env_bits);
-    if ((!use_head_w32 && !rdna_q6k_enabled()) || !w || !xq || !y || n_in <= 0 || n_out <= 0 || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    const uint8_t arch_flags = query_arch_flags();
+    const bool use_head_w32 = rdna3_q6k_head_w32_enabled(env_bits, arch_flags);
+    if (!use_head_w32 && !rdna_q6k_enabled_bits(env_bits, arch_flags)) return false;
     if ((reinterpret_cast<uintptr_t>(xq) & 3u) != 0u || (reinterpret_cast<uintptr_t>(w) & 1u) != 0u) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* x = static_cast<const Q81*>(xq);
@@ -850,8 +858,8 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
     cudaStream_t s = (cudaStream_t) stream;
     const int xs = n_in / 32;
     const bool use_v2 = (env_bits & kEnvQ6kV2) != 0u;
-    const bool use_nt = rdna3_use_nt_weights((size_t) n_out * (size_t) (n_in / QK) * BB_Q6K, env_bits);
-    if (use_nt && !use_head_w32 && !use_v2 && n_out >= 65536 && (query_arch_flags() & 8u)) {
+    const bool use_nt = rdna3_use_nt_weights((size_t) n_out * (size_t) (n_in / QK) * BB_Q6K, env_bits, arch_flags);
+    if (use_nt && !use_head_w32 && !use_v2 && n_out >= 65536 && (arch_flags & 8u)) {
         namespace qr = q6_head_reduce;
         const char* mode = std::getenv("STRATA_RDNA3_Q6K_HEAD_WIDE");
         const int rows = qr::wide_rows(mode, n_in, n_out, ncols);
@@ -901,12 +909,13 @@ bool rdna_q6_head_dpp_mmvq(const void* w, const void* xq, float* y,
 }
 
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (!rdna_q6k_enabled()) return false;
-    const uint32_t env_bits = load_rdna_mmvq_env_bits();
-    if ((env_bits & kEnvQ80Wmma) == 0u) return false;
     if (!w || !xq || !y || n_in <= 0 || ncols < 8 || ncols > 16 || (n_in % 32) != 0 || n_out < 64 ||
         (reinterpret_cast<uintptr_t>(w) & 1u) != 0u || (reinterpret_cast<uintptr_t>(xq) & 3u) != 0u) return false;
-    if (!arch_is_gfx11_wmma()) {
+    const uint32_t env_bits = load_rdna_mmvq_env_bits();
+    if ((env_bits & kEnvQ80Wmma) == 0u) return false;
+    const uint8_t arch_flags = query_arch_flags();
+    if (!rdna_q6k_enabled_bits(env_bits, arch_flags)) return false;
+    if ((arch_flags & 2u) == 0u) {
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_q80_mmvq(w, xq, y, n_in, n_out, ncols, stream);
     }
     const unsigned blocks = (unsigned) ((n_out + 63) / 64);
@@ -1045,7 +1054,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
         best.append(v, __float_as_uint(v), row);
     }
     // Reuse float storage without aliasing it as a live Pick array.
-    if (lane == 0) __builtin_memcpy(scratch + 2 * job, &best, sizeof(best));
+    if (lane == 0) __builtin_memcpy(scratch + (size_t) 2 * (size_t) job, &best, sizeof(best));
 }
 
 // One wave per guard stripe. Overwrite all flags (including zeros) every
@@ -1058,7 +1067,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(512, 1) q6_head_finish_kernel(
     qr::Pick best{__int_as_float(0xff800000), qr::vocab};
     for (int j = lane; j < Parts; j += 32) {
         qr::Pick local;
-        __builtin_memcpy(&local, scratch + 2 * (stripe * Parts + j), sizeof(local));
+        __builtin_memcpy(&local, scratch + (size_t) 2 * ((size_t) stripe * (size_t) Parts + (size_t) j), sizeof(local));
         best.merge(local);
     }
 #pragma unroll
@@ -1079,13 +1088,15 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(512, 1) q6_head_finish_kernel(
 }  // namespace
 
 bool rdna_q6_head_reduce(const void* w, const void* xq, float* scratch, int32_t* out, uint32_t* flags, void* stream, int layout) {
-    const uint32_t bits = load_rdna_mmvq_env_bits();
     if (!w || !xq || !scratch || !out || !flags || !stream ||
         (reinterpret_cast<uintptr_t>(w) & 7u) != 0 ||
         ((reinterpret_cast<uintptr_t>(xq) | reinterpret_cast<uintptr_t>(scratch) |
-          reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(flags)) & 3u) != 0 ||
-        (query_arch_flags() & 8u) == 0 || !rdna_q6k_enabled() || (bits & (kEnvHeadW32 | kEnvHeadDpp | kEnvQ6kV2)) ||
-        !rdna3_use_nt_weights(size_t(qr::vocab) * (qr::width / QK) * BB_Q6K, bits)) return false;
+          reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(flags)) & 3u) != 0) return false;
+    const uint32_t bits = load_rdna_mmvq_env_bits();
+    const uint8_t arch_flags = query_arch_flags();
+    if ((arch_flags & 8u) == 0u || !rdna_q6k_enabled_bits(bits, arch_flags) ||
+        (bits & (kEnvHeadW32 | kEnvHeadDpp | kEnvQ6kV2)) != 0u ||
+        !rdna3_use_nt_weights(size_t(qr::vocab) * (qr::width / QK) * BB_Q6K, bits, arch_flags)) return false;
 
     const auto s = (cudaStream_t) stream;
     auto launch = [&]<int Mode>() {

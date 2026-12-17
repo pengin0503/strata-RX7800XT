@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -218,6 +219,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             return false;
         }
         const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        if (gguf.file_size() < gguf.data_start()) {
+            err = "native head: truncated GGUF header";
+            return false;
+        }
         const uint64_t payload = gguf.file_size() - gguf.data_start();
         if (tensor->offset > payload || bytes > payload - tensor->offset) {
             err = "native head: truncated output.weight payload";
@@ -232,9 +237,11 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         int dev0 = -1;
         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
         const bool ask_host = env_head_host();
+        const bool q6_packed = strata::kernels::native_q6_k_packed_enabled();
+        const bool q8_sm60 = env_q8_sm60();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
         if (env_int_nonzero("STRATA_PEER_HEAD_SPLIT") && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
-            !strata::kernels::native_q6_k_packed_enabled() && !(tensor->type == 8 && env_q8_sm60()) &&
+            !q6_packed && !(tensor->type == 8 && q8_sm60) &&
             n_out >= 2 && !env_int_nonzero("STRATA_PEER_NO_P2P")) {
             int p01 = 0, p10 = 0;
             cudaDeviceCanAccessPeer(&p01, dev0, peer_device);
@@ -322,19 +329,24 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         const bool want_head_screen_2bit = ((int) tensor->type == 14) && (n_in == 2048) &&
                                            strata::kernels::head_screen_2bit_enabled();
         const bool want_q6_inplace = !ask_host && !want_head_screen_2bit && (int) tensor->type == 14 &&
-                                     strata::kernels::native_q6_k_packed_enabled() &&
+                                     q6_packed &&
                                      strata::kernels::native_q6_k_packed_inplace_enabled();
-        const size_t alloc_bytes = want_q6_inplace ? (bytes + 1024u) : bytes;
+        const uint64_t pad_bytes = want_q6_inplace ? 1024ULL : 0ULL;
+        if (bytes == 0 || bytes > (uint64_t) (std::numeric_limits<size_t>::max)() - pad_bytes) {
+            err = "native head: invalid or overflowing weight byte size";
+            return false;
+        }
+        const size_t alloc_bytes = static_cast<size_t>(bytes + pad_bytes);
         cudaError_t status = (ask_host || want_head_screen_2bit) ? cudaErrorMemoryAllocation : cudaMalloc(&weights, alloc_bytes);
         const bool discrete = current_device_spill_allowed();
-        if (status != cudaSuccess && (want_head_screen_2bit || (discrete && !env_head_host_off() && !strata::kernels::native_q6_k_packed_enabled()))) {
+        if (status != cudaSuccess && (want_head_screen_2bit || (discrete && !env_head_host_off() && !q6_packed))) {
             (void) cudaGetLastError();
             void* hp = nullptr;
             void* dp = nullptr;
             if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
                 cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
                 strata::platform::advise_willneed(raw, bytes);
-                std::memcpy(hp, raw, bytes);
+                if (bytes > 0) std::memcpy(hp, raw, bytes);
                 host = hp;
                 weights = dp;
                 status = cudaSuccess;
@@ -391,7 +403,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             // Build from the same pinned snapshot as the exact rescore instead of
             // traversing the file mapping for a second time.
             head_screen_2bit_ = strata::kernels::head_screen_2bit_create(swift ? host_ : raw, weights_, n_in_, n_out_, swift);
-        } else if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
+        } else if (type_ == 14 && q6_packed) {   // STRATA_Q6_PACKED=1
             if (want_q6_inplace && host_ == nullptr) {
                 pending_q6_inplace_ = true;
 #if defined(STRATA_USE_HIP)
@@ -407,7 +419,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
         if (host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
-            !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
+            !(type_ == 14 && q6_packed)) {
             size_t free_b = 0, total_b = 0;
             // Require >= 1.5 GiB VRAM headroom so small-VRAM / 15360 MiB display-active cards keep their expert slots.
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (1536ull << 20)) {
@@ -427,8 +439,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             mf::instance().path("head", "output.weight", true,
                                 host_ != nullptr ? "held in mapped pinned host memory (short of VRAM or STRATA_HEAD_HOST)" : "held in VRAM",
                                 std::string("type ") + strata::ggml_type_name((uint32_t) type_) +
-                                    (type_ == 14 && strata::kernels::native_q6_k_packed_enabled() ? ", repacked (STRATA_Q6_PACKED)" : "") +
-                                    (type_ == 8 && env_q8_sm60() ? ", repacked (STRATA_Q8_SM60)" : "") +
+                                    (type_ == 14 && q6_packed ? ", repacked (STRATA_Q6_PACKED)" : "") +
+                                    (type_ == 8 && q8_sm60 ? ", repacked (STRATA_Q8_SM60)" : "") +
                                     (bitplane_ != nullptr ? ", bitplane" : "") +
                                     (should_stream_nt() ? ", nt_stream" : "") +
                                     (lm_head_wave32_opt_enabled() ? ", wave32_opt" : ""));
@@ -610,6 +622,17 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
         err = "native head gather_rows: zero row stride";
         return false;
     }
+    if ((uint64_t) n_rows > (std::numeric_limits<size_t>::max)() / rb ||
+        (uint64_t) n_rows > (std::numeric_limits<size_t>::max)() / sizeof(int32_t)) {
+        err = "native head gather_rows: buffer size overflow";
+        return false;
+    }
+    const size_t total_bytes = (size_t) n_rows * rb;
+    if (total_bytes > (std::numeric_limits<size_t>::max)() - 15u ||
+        ((total_bytes + 15u) & ~size_t(15u)) > (std::numeric_limits<size_t>::max)() - (size_t) n_rows * sizeof(int32_t)) {
+        err = "native head gather_rows: temporary allocation overflow";
+        return false;
+    }
     size_t n0 = 0;
     for (int64_t i = 0; i < n_rows; ++i) {
         const int32_t id = vocab_host[i];
@@ -639,7 +662,7 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
             if (both_halves) pos1.push_back(i);
         }
     }
-    std::vector<uint8_t> h_dst((size_t) n_rows * rb);
+    std::vector<uint8_t> h_dst(total_bytes);
     std::vector<uint8_t> h_tmp;
     if (both_halves) h_tmp.resize(std::max(n0, n1) * rb);
     auto gather_half = [&](int dev, const void* wsrc, const std::vector<int32_t>& ids,
@@ -683,8 +706,9 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
     if (!gather_half(peer_device_, peer_weights_, id1, pos1)) return false;
     ScopedDev on_dst(dst_dev);
     UploadStream up;
-    if (cudaMemcpyAsync(dst, h_dst.data(), (size_t) n_rows * rb, cudaMemcpyHostToDevice, up.s) != cudaSuccess ||
-        up.sync() != cudaSuccess) {
+    if (total_bytes > 0 &&
+        (cudaMemcpyAsync(dst, h_dst.data(), total_bytes, cudaMemcpyHostToDevice, up.s) != cudaSuccess ||
+         up.sync() != cudaSuccess)) {
         (void) cudaGetLastError();
         err = "native head gather_rows: destination upload failed";
         return false;
@@ -778,6 +802,14 @@ NativeEmbed::~NativeEmbed() {
 
 bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err,
                        const GgufSplitValidation* prior) {
+    if (host_ != nullptr || dev_ != nullptr) {
+        err = "native embedding is already loaded";
+        return false;
+    }
+    if (n_embd <= 0 || n_vocab <= 0) {
+        err = "native embedding requires positive dimensions";
+        return false;
+    }
     try {
         const auto model = strata::GgufModel::native_weights(shards, prior);
         // --embd-gguf's one-tensor file (tools/embd_bf16_pack.py) says "strata-embd": only its tensor is checked
@@ -794,11 +826,18 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             return false;
         }
         row_ = strata::kernels::iq_row_bytes((int) t->type, n_embd);
+        if (row_ == 0 || (uint64_t) n_vocab > (std::numeric_limits<uint64_t>::max)() / (uint64_t) row_) {
+            err = "native embedding: token_embd.weight byte size overflow";
+            row_ = 0;
+            bytes_ = 0;
+            return false;
+        }
         bytes_ = (uint64_t) row_ * (uint64_t) n_vocab;
         // the table is copied out of the mapping below: a truncated shard must be an error, not a read past EOF
         if (!model.in_bounds(*t, at) || strata::tensor_payload_bytes(*t) != bytes_) {
             err = "native embedding: token_embd.weight's payload is truncated or not " + std::to_string(bytes_) +
                   " B (" + gguf.path() + ")";
+            row_ = 0;
             bytes_ = 0;
             return false;
         }
@@ -821,7 +860,9 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             size_t free_b = 0, total_b = 0;
             const bool have_free = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
             void* d = nullptr;
-            if (have_free && (uint64_t) free_b > bytes_ + ((uint64_t) 512 << 20) && upload_vram(d)) {
+            constexpr uint64_t kEmbedVramHeadroom = 512ULL << 20;
+            if (have_free && (uint64_t) free_b > kEmbedVramHeadroom &&
+                (uint64_t) free_b - kEmbedVramHeadroom > bytes_ && upload_vram(d)) {
                 std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_VRAM=1: %llu MiB placed in VRAM "
                                      "(%llu MiB were free)\n",
                              (unsigned long long) (bytes_ >> 20), (unsigned long long) (free_b >> 20));
@@ -845,13 +886,15 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                 (void) cudaGetLastError();
                 err = "native embedding: cannot pin " + std::to_string(bytes_ >> 20) + " MiB: " +
                       cudaGetErrorString(host_err) + ", nor place it in VRAM";
+                row_ = 0;
+                bytes_ = 0;
                 return false;
             }
             std::fprintf(stderr, "strata: native embedding: cannot pin %llu MiB, kept in VRAM instead\n",
                          (unsigned long long) (bytes_ >> 20));
             dev_ = d;
         } else {
-            std::memcpy(host_, raw, bytes_);
+            if (bytes_ > 0) std::memcpy(host_, raw, bytes_);
             void* d = nullptr;
 #if defined(STRATA_USE_HIP)
             // #325: the Windows HIP stack can refuse the device alias of a mapped allocation; fall back cleanly to VRAM.
@@ -863,6 +906,8 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                     (void) cudaFreeHost(host_);
                     host_ = nullptr;
                     err = "native embedding: no device alias for the mapped table, and no VRAM to copy it into";
+                    row_ = 0;
+                    bytes_ = 0;
                     return false;
                 }
                 cudaFreeHost(host_);   // the destructor frees dev_ when host_ is null
@@ -875,6 +920,8 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                 (void) cudaFreeHost(host_);
                 host_ = nullptr;
                 err = "native embedding: no device alias for the mapped table";
+                row_ = 0;
+                bytes_ = 0;
                 return false;
             }
 #endif

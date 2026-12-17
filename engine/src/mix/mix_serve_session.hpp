@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -81,10 +82,19 @@ class GdnTurnCheckpointRing {
     std::vector<std::uint8_t> aliased_copy;
     if (size > 0) {
       const auto a = reinterpret_cast<std::uintptr_t>(data);
+      const auto a_end = (size <= std::numeric_limits<std::uintptr_t>::max() - a)
+                             ? (a + size)
+                             : std::numeric_limits<std::uintptr_t>::max();
       for (const auto& e : entries_) {
+        if (e.state_bytes.empty()) continue;
         const auto b = reinterpret_cast<std::uintptr_t>(e.state_bytes.data());
-        if (!e.state_bytes.empty() && a >= b && a < b + e.state_bytes.size()) {
-          aliased_copy.assign(data, data + size);
+        const auto b_sz = e.state_bytes.size();
+        const auto b_end = (b_sz <= std::numeric_limits<std::uintptr_t>::max() - b)
+                               ? (b + b_sz)
+                               : std::numeric_limits<std::uintptr_t>::max();
+        if (a < b_end && b < a_end) {
+          aliased_copy.resize(size);
+          std::memcpy(aliased_copy.data(), data, size);
           data = aliased_copy.data();
           break;
         }
@@ -93,8 +103,12 @@ class GdnTurnCheckpointRing {
 
     std::vector<std::uint8_t> recycled;
     evict_for_locked(turn_id, size, &recycled);
-    if (size > 0) recycled.assign(data, data + size);
-    else recycled.clear();
+    if (size > 0) {
+      recycled.resize(size);
+      std::memcpy(recycled.data(), data, size);
+    } else {
+      recycled.clear();
+    }
     current_ram_bytes_ += size;
     entries_.push_back(GdnTurnCheckpoint{turn_id, token_pos, std::move(recycled)});
     return true;
@@ -240,6 +254,8 @@ class StrictResumePlanner {
       const TokenId* cached_tokens, std::size_t cached_len,
       const TokenId* request_tokens, std::size_t request_len,
       const GdnTurnCheckpointRing* checkpoints = nullptr) noexcept {
+    if (cached_tokens == nullptr) cached_len = 0;
+    if (request_tokens == nullptr) request_len = 0;
     ResumePlan result;
     result.cached_len = cached_len;
     result.request_len = request_len;
@@ -295,6 +311,9 @@ class ServeBufferPool {
   bool parse_csv_token_ids(std::string_view csv, std::int32_t max_vocab_id = 248320) {
     token_ids_.clear();
     if (csv.empty() || max_vocab_id <= 0) return false;
+    const std::size_t est_tokens =
+        1u + static_cast<std::size_t>(std::count(csv.begin(), csv.end(), ','));
+    if (token_ids_.capacity() < est_tokens) token_ids_.reserve(est_tokens);
     std::size_t pos = 0;
     const std::size_t n = csv.size();
     while (pos < n) {
@@ -331,12 +350,29 @@ class ServeBufferPool {
     line_buf_.push_back('\n');
   }
 
+  /// Appends a batch of `"T <token_id>\n"` lines with a single upfront reserve.
+  void append_token_lines(const std::int32_t* tokens, std::size_t count) {
+    if (tokens == nullptr || count == 0) return;
+    if (count <= (std::numeric_limits<std::size_t>::max() - line_buf_.size()) / 12u) {
+      const std::size_t need = line_buf_.size() + count * 12u;
+      if (line_buf_.capacity() < need) line_buf_.reserve(need);
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      append_token_line(tokens[i]);
+    }
+  }
+
   /// Formats an SSE JSON data frame into reusable `line_buf_` with zero intermediate allocations.
   std::string_view format_sse_token_json(std::int32_t token_id,
                                          std::string_view text_piece,
                                          bool finished = false,
                                          std::string_view finish_reason = {}) {
     line_buf_.clear();
+    const std::size_t extra = text_piece.size() + (finished ? finish_reason.size() : 0u);
+    if (extra <= std::numeric_limits<std::size_t>::max() - 80u) {
+      const std::size_t need = 80u + extra;
+      if (line_buf_.capacity() < need) line_buf_.reserve(need);
+    }
     line_buf_.append("data: {\"token_id\":");
     append_i32(line_buf_, token_id);
     line_buf_.append(",\"text\":\"");
@@ -362,6 +398,10 @@ class ServeBufferPool {
 
   static void append_json_escaped(std::string& dst, std::string_view s) {
     static constexpr char kHex[] = "0123456789abcdef";
+    if (!s.empty() && s.size() <= std::numeric_limits<std::size_t>::max() - dst.size()) {
+      const std::size_t min_cap = dst.size() + s.size();
+      if (dst.capacity() < min_cap) dst.reserve(min_cap);
+    }
     std::size_t span_start = 0;
     for (std::size_t i = 0; i < s.size(); ++i) {
       const unsigned char c = static_cast<unsigned char>(s[i]);
@@ -435,6 +475,11 @@ class MixServeSession {
   void append_cached_tokens(const TokenId* tokens, std::size_t count) {
     if (tokens == nullptr || count == 0) return;
     std::lock_guard<std::mutex> lock(mu_);
+    if (count > cached_tokens_.max_size() - cached_tokens_.size()) {
+      throw std::length_error("cached_tokens_ capacity overflow");
+    }
+    const std::size_t need = cached_tokens_.size() + count;
+    if (cached_tokens_.capacity() < need) cached_tokens_.reserve(need);
     cached_tokens_.insert(cached_tokens_.end(), tokens, tokens + count);
   }
 
@@ -453,12 +498,25 @@ class MixServeSession {
                              std::size_t new_token_len,
                              const std::uint8_t* gdn_state_data,
                              std::size_t gdn_state_size) {
+    if (new_token_len > 0 && new_tokens == nullptr) return false;
     std::lock_guard<std::mutex> lock(mu_);
-    if (new_token_len > 0 && new_tokens != nullptr) {
-      if (new_tokens != cached_tokens_.data()) {
-        cached_tokens_.assign(new_tokens, new_tokens + new_token_len);
-      } else if (new_token_len < cached_tokens_.size()) {
+    if (new_token_len > 0) {
+      const auto* cur_data = cached_tokens_.data();
+      const std::size_t cur_size = cached_tokens_.size();
+      const auto src_addr = reinterpret_cast<std::uintptr_t>(new_tokens);
+      const auto cur_addr = reinterpret_cast<std::uintptr_t>(cur_data);
+      const std::size_t cur_bytes = cur_size * sizeof(TokenId);
+      const bool aliases_inside =
+          (cur_data != nullptr && cur_size > 0 &&
+           src_addr >= cur_addr && src_addr < cur_addr + cur_bytes);
+      if (aliases_inside) {
+        if (new_tokens != cur_data) {
+          std::memmove(cached_tokens_.data(), new_tokens, new_token_len * sizeof(TokenId));
+        }
         cached_tokens_.resize(new_token_len);
+      } else {
+        cached_tokens_.resize(new_token_len);
+        std::memcpy(cached_tokens_.data(), new_tokens, new_token_len * sizeof(TokenId));
       }
     } else {
       cached_tokens_.clear();
@@ -531,22 +589,37 @@ class StartupSlabCoalescer {
   CoalesceResult coalesce(const std::vector<TensorUploadDesc>& uploads,
                           bool pack_buffers = false) const {
     if (uploads.empty()) return CoalesceResult{};
-    std::vector<std::size_t> layer_counts(max_layers_, 0);
+    static constexpr std::size_t kStackLayers = 64u;
+    std::array<std::size_t, kStackLayers> counts_stack{};
+    std::array<std::size_t, kStackLayers + 1u> offsets_stack{};
+    std::array<std::size_t, kStackLayers> write_stack{};
+    std::vector<std::size_t> counts_heap;
+    std::vector<std::size_t> offsets_heap;
+    std::vector<std::size_t> write_heap;
+    std::size_t* layer_counts = counts_stack.data();
+    std::size_t* layer_offsets = offsets_stack.data();
+    std::size_t* write_pos = write_stack.data();
+    if (max_layers_ > kStackLayers) {
+      counts_heap.assign(max_layers_, 0u);
+      offsets_heap.assign(static_cast<std::size_t>(max_layers_) + 1u, 0u);
+      write_heap.resize(max_layers_);
+      layer_counts = counts_heap.data();
+      layer_offsets = offsets_heap.data();
+      write_pos = write_heap.data();
+    }
+
     for (const auto& u : uploads) {
       if (u.layer_index >= max_layers_) throw std::out_of_range("tensor layer_index exceeds max_layers");
       ++layer_counts[u.layer_index];
     }
 
-    std::vector<std::size_t> layer_offsets(static_cast<std::size_t>(max_layers_) + 1u, 0);
     std::size_t non_empty_layers = 0;
     for (std::uint32_t layer = 0; layer < max_layers_; ++layer) {
       layer_offsets[layer + 1u] = layer_offsets[layer] + layer_counts[layer];
+      write_pos[layer] = layer_offsets[layer];
       if (layer_counts[layer] > 0) ++non_empty_layers;
     }
 
-    std::vector<std::size_t> write_pos(
-        layer_offsets.begin(),
-        layer_offsets.begin() + static_cast<std::ptrdiff_t>(max_layers_));
     std::vector<std::size_t> flat_indices(uploads.size());
     for (std::size_t i = 0; i < uploads.size(); ++i) {
       flat_indices[write_pos[uploads[i].layer_index]++] = i;

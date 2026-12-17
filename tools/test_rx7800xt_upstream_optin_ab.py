@@ -832,5 +832,246 @@ class TestFirstBootAbSprintMode(unittest.TestCase):
             self.assertEqual(payload["ab_results"][0]["economics"]["tokens_per_turn"], 256)
 
 
+
+class TestAdaptiveTwoStageScreening(unittest.TestCase):
+    def test_adaptive_screen_prunes_non_positive_and_gate_failures_cutting_invocations(self) -> None:
+        # 6 arms * 3 runs = 18 naive invocations.
+        # Stage 1 prunes 4 arms (bit-exact, 0-SSD, -0.5% non-positive, +0.0% < 0.25%),
+        # leaving only baseline (3) + qsa_verify_fused (3) + 4 pruned (1 each) = 10 invocations (-44.4%).
+        arm_calls: Dict[str, int] = {}
+        swap_in = {"val": 0}
+
+        def identify_arm(env: Mapping[str, str]) -> str:
+            for k, name in (
+                ("STRATA_HIP_MMVQ_IL", "mmvq_il"),
+                ("STRATA_PCIE_FAST_LINK", "pcie_fast_link"),
+                ("STRATA_Q8_INPLACE", "q8_inplace"),
+                ("STRATA_HIP_BF16_SHORT_W32", "bf16_short_w32"),
+                ("STRATA_QSA_VERIFY_FUSED", "qsa_verify_fused"),
+            ):
+                if env.get(k) == "1":
+                    return name
+            return "baseline"
+
+        def mock_runner(
+            cmd: Sequence[str],
+            env: Mapping[str, str],
+            timeout_s: float,
+        ) -> Tuple[int, str, str, float]:
+            name = identify_arm(env)
+            arm_calls[name] = arm_calls.get(name, 0) + 1
+            if name == "mmvq_il":
+                return 0, _make_mix_stdout("MISMATCH", 1000.0, 65.0), "", 80.0
+            if name == "pcie_fast_link":
+                swap_in["val"] += 1
+                return 0, _make_mix_stdout("EXACT", 1000.0, 64.0), "", 80.0
+            if name == "q8_inplace":
+                return 0, _make_mix_stdout("EXACT", 1000.0, 59.7), "", 80.0  # -0.5%
+            if name == "bf16_short_w32":
+                return 0, _make_mix_stdout("EXACT", 1000.0, 60.0), "", 80.0  # +0.0% < 0.25%
+            if name == "qsa_verify_fused":
+                return 0, _make_mix_stdout("EXACT", 1000.0, 63.0), "", 80.0  # +5.0%
+            return 0, _make_mix_stdout("EXACT", 1000.0, 60.0), "", 80.0
+
+        def vmstat_reader(_p: Path) -> bench.VmstatSnapshot:
+            return bench.VmstatSnapshot(pswpin=swap_in["val"], pswpout=0, pgmajfault=0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_json = Path(tmpdir) / "adaptive.json"
+            rc = bench.main(
+                [
+                    "--model", "/models/qwen4.mix",
+                    "--engine", "/opt/strata/strata-mix",
+                    "--arms", "mmvq_il,pcie_fast_link,q8_inplace,bf16_short_w32,qsa_verify_fused",
+                    "--runs", "3",
+                    "--adaptive-screen",
+                    "--screen-min-gain-pct", "0.25",
+                    "--out-json", str(out_json),
+                ],
+                runner=mock_runner,
+                vmstat_reader=vmstat_reader,
+            )
+            self.assertEqual(rc, 1)  # mmvq_il & pcie_fast_link failed hard gates
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(report["config"]["adaptive_screen"])
+            self.assertEqual(report["config"]["screen_min_gain_pct"], 0.25)
+
+            total_calls = sum(arm_calls.values())
+            self.assertEqual(total_calls, 10)  # 18 -> 10 invocations (8 saved, 44.4% reduction)
+            self.assertEqual(arm_calls["baseline"], 3)
+            self.assertEqual(arm_calls["qsa_verify_fused"], 3)
+            for pruned_name in ("mmvq_il", "pcie_fast_link", "q8_inplace", "bf16_short_w32"):
+                self.assertEqual(arm_calls[pruned_name], 1)
+
+            arms_by_name = {a["arm"]["name"]: a for a in report["summary"]["arms"]}
+            self.assertIn("BIT_EXACT_MISMATCH", arms_by_name["mmvq_il"]["prune_reason"])
+            self.assertIn("ZERO_SSD_VIOLATION", arms_by_name["pcie_fast_link"]["prune_reason"])
+            self.assertIn("SCREEN_NO_POSITIVE_SIGNAL", arms_by_name["q8_inplace"]["prune_reason"])
+            self.assertIn("SCREEN_NO_POSITIVE_SIGNAL", arms_by_name["bf16_short_w32"]["prune_reason"])
+            self.assertFalse(arms_by_name["qsa_verify_fused"]["pruned_early"])
+            self.assertEqual(arms_by_name["qsa_verify_fused"]["verdict"], bench.VERDICT_PROMOTE)
+
+    def test_sprint_mode_enables_adaptive_screen_by_default(self) -> None:
+        arm_calls: Dict[str, int] = {}
+
+        def mock_runner(
+            cmd: Sequence[str],
+            env: Mapping[str, str],
+            timeout_s: float,
+        ) -> Tuple[int, str, str, float]:
+            if env.get("STRATA_QSA_VERIFY_FUSED") == "1":
+                name, tok_s = "qsa_verify_fused", 63.0
+            elif env.get("STRATA_SPEC_SAMPLING_COUPLING") == "1":
+                name, tok_s = "spec_sampling_coupling", 59.7  # -0.5% -> pruned by adaptive screen
+            elif env.get("STRATA_Q8_INPLACE") == "1":
+                name, tok_s = "q8_inplace", 59.8  # -0.33% -> pruned by adaptive screen
+            else:
+                name, tok_s = "baseline", 60.0
+            arm_calls[name] = arm_calls.get(name, 0) + 1
+            return 0, _make_mix_stdout("EXACT", 1000.0, tok_s), "", 50.0
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_json = Path(tmpdir) / "sprint_adaptive.json"
+            rc = bench.main(
+                [
+                    "--model", "/models/qwen4.mix",
+                    "--engine", "/opt/strata/strata-mix",
+                    "--sprint",
+                    "--runs", "3",
+                    "--out-json", str(out_json),
+                ],
+                runner=mock_runner,
+                vmstat_reader=_zero_vmstat,
+            )
+            self.assertEqual(rc, 0)
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(report["config"]["adaptive_screen"])
+            self.assertEqual(sum(arm_calls.values()), 8)  # 12 -> 8 invocations (33.3% reduction)
+            self.assertEqual(arm_calls["spec_sampling_coupling"], 1)
+            self.assertEqual(arm_calls["q8_inplace"], 1)
+            self.assertEqual(arm_calls["qsa_verify_fused"], 3)
+
+
+class TestBaselineCache(unittest.TestCase):
+    def test_baseline_cache_hit_and_invalidation_across_key_dimensions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            engine = tmp / "strata-mix"
+            model = tmp / "qwen4.mix"
+            cache = tmp / "baseline_cache.json"
+            engine.write_bytes(b"engine-binary-v1")
+            model.write_bytes(b"model-weights-v1")
+
+            calls: List[str] = []
+
+            def mock_runner(
+                cmd: Sequence[str],
+                env: Mapping[str, str],
+                timeout_s: float,
+            ) -> Tuple[int, str, str, float]:
+                if env.get("STRATA_QSA_VERIFY_FUSED") == "1":
+                    calls.append("qsa_verify_fused")
+                    return 0, _make_mix_stdout("EXACT", 1000.0, 64.0), "", 40.0
+                calls.append("baseline")
+                return 0, _make_mix_stdout("EXACT", 1000.0, 60.0), "", 40.0
+
+            def run_once(*, ids: str = "1,2,3", max_tokens: str = "32", dry_run: bool = False) -> dict:
+                out_json = tmp / f"out_{len(calls)}_{ids}_{max_tokens}_{int(dry_run)}.json"
+                argv = [
+                    "--model", str(model),
+                    "--engine", str(engine),
+                    "--arms", "qsa_verify_fused",
+                    "--runs", "2",
+                    "--ids", ids,
+                    "--max-tokens", max_tokens,
+                    "--baseline-cache", str(cache),
+                    "--out-json", str(out_json),
+                ]
+                if dry_run:
+                    argv.append("--dry-run")
+                rc = bench.main(argv, runner=mock_runner, vmstat_reader=_zero_vmstat)
+                self.assertEqual(rc, 0)
+                return json.loads(out_json.read_text(encoding="utf-8"))
+
+            # 1. Cold miss: baseline runs twice, cache populated
+            r1 = run_once()
+            self.assertFalse(r1["summary"]["baseline_cache_hit"])
+            self.assertEqual(calls.count("baseline"), 2)
+            self.assertTrue(cache.is_file())
+
+            # 2. Warm hit: baseline runs 0 times! (4 -> 2 invocations, 50% reduction)
+            calls.clear()
+            r2 = run_once()
+            self.assertTrue(r2["summary"]["baseline_cache_hit"])
+            self.assertEqual(calls.count("baseline"), 0)
+            self.assertEqual(calls.count("qsa_verify_fused"), 2)
+            arms_by_name = {a["arm"]["name"]: a for a in r2["summary"]["arms"]}
+            self.assertEqual(arms_by_name["qsa_verify_fused"]["verdict"], bench.VERDICT_PROMOTE)
+            self.assertTrue(r2["summary"]["all_bit_exact"])
+
+            # 2b. Dry-run with warm cache skips baseline in schedule
+            r_dry = run_once(dry_run=True)
+            self.assertTrue(r_dry["baseline_cache_hit"])
+            self.assertEqual(r_dry["total_invocations"], 2)
+
+            # 3. Engine binary changes -> engine_sha256 invalidates cache
+            engine.write_bytes(b"engine-binary-v2-rebuilt")
+            calls.clear()
+            r3 = run_once()
+            self.assertFalse(r3["summary"]["baseline_cache_hit"])
+            self.assertEqual(calls.count("baseline"), 2)
+
+            # 4. Model file changes -> model_path_stat invalidates cache
+            model.write_bytes(b"model-weights-v2-updated-length")
+            calls.clear()
+            r4 = run_once()
+            self.assertFalse(r4["summary"]["baseline_cache_hit"])
+            self.assertEqual(calls.count("baseline"), 2)
+
+            # 5. ids change -> invalidates cache
+            calls.clear()
+            r5 = run_once(ids="4,5,6")
+            self.assertFalse(r5["summary"]["baseline_cache_hit"])
+            self.assertEqual(calls.count("baseline"), 2)
+
+            # 6. max_tokens change -> invalidates cache
+            calls.clear()
+            r6 = run_once(max_tokens="48")
+            self.assertFalse(r6["summary"]["baseline_cache_hit"])
+            self.assertEqual(calls.count("baseline"), 2)
+
+    def test_baseline_cache_skips_saving_unverified_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            engine = tmp / "strata-mix"
+            model = tmp / "qwen4.mix"
+            cache = tmp / "baseline_cache.json"
+            engine.write_bytes(b"engine-bin")
+            model.write_bytes(b"model-bin")
+
+            swap_in = {"val": 0}
+
+            def mock_runner(cmd: Sequence[str], env: Mapping[str, str], timeout_s: float) -> Tuple[int, str, str, float]:
+                swap_in["val"] += 1  # violates 0-SSD on baseline
+                return 0, _make_mix_stdout("EXACT", 1000.0, 60.0), "", 40.0
+
+            def vmstat_reader(_p: Path) -> bench.VmstatSnapshot:
+                return bench.VmstatSnapshot(pswpin=swap_in["val"], pswpout=0, pgmajfault=0)
+
+            rc = bench.main(
+                [
+                    "--model", str(model),
+                    "--engine", str(engine),
+                    "--arms", "qsa_verify_fused",
+                    "--runs", "1",
+                    "--baseline-cache", str(cache),
+                    "--out-json", str(tmp / "fail.json"),
+                ],
+                runner=mock_runner,
+                vmstat_reader=vmstat_reader,
+            )
+            self.assertEqual(rc, 1)
+            self.assertFalse(cache.exists())
+
 if __name__ == "__main__":
     unittest.main()

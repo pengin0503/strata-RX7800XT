@@ -27,44 +27,34 @@ from __future__ import annotations
 
 import random
 import re
+import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_no_raw_atoi_getenv,
+    assert_no_static_getenv,
+    read_repo_text,
+    strip_cpp_comments,
+)
+
 PROG_DIR = ROOT / "engine" / "src" / "program"
 GENERATE_CPP = PROG_DIR / "generate.cpp"
 GENERATE_ADAPT_HPP = PROG_DIR / "generate_adapt.hpp"
 GENERATE_SLOT_HPP = PROG_DIR / "generate_slot.hpp"
 GENERATE_ENV_CFG_HPP = PROG_DIR / "generate_env_config.hpp"
-
-OWNED_FILES = (
-    GENERATE_CPP,
-    GENERATE_ADAPT_HPP,
-    GENERATE_SLOT_HPP,
-    GENERATE_ENV_CFG_HPP,
-)
-
-
-def _strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    text = re.sub(r"//[^\n]*", "", text)
-    return text
+OWNED_FILES = (GENERATE_CPP, GENERATE_ADAPT_HPP, GENERATE_SLOT_HPP, GENERATE_ENV_CFG_HPP)
 
 
 class TestGenerateDriverEnvHygiene(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.raw = {p.name: p.read_text(encoding="utf-8") for p in OWNED_FILES}
-        cls.code = {name: _strip_comments(txt) for name, txt in cls.raw.items()}
+        cls.raw = {p.name: read_repo_text(p) for p in OWNED_FILES}
+        cls.code = {name: strip_cpp_comments(txt) for name, txt in cls.raw.items()}
 
     def test_zero_static_getenv_or_snapshot_caching(self) -> None:
-        direct_pat = re.compile(
-            r"\bstatic\s+(?:const\s+)?[^\n;]*\b(?:std::)?getenv\b"
-        )
-        lambda_pat = re.compile(
-            r"\bstatic\s+(?:const\s+)?[^;{}]*=\s*\[[^\]]*\]\s*(?:\([^)]*\))?\s*\{[^}]*\b(?:std::)?getenv\b",
-            re.DOTALL,
-        )
         snapshot_static_pat = re.compile(
             r"\bstatic\s+(?:const\s+)?(?:auto|DecodeEnvSnapshot)\s+\w+\s*=[^\n;]*DecodeEnvSnapshot::capture\s*\("
         )
@@ -72,14 +62,7 @@ class TestGenerateDriverEnvHygiene(unittest.TestCase):
             r"\bstatic\s+(?:const\s+)?[^\n;]*\benv_cfg::\w+\s*\("
         )
         for name, code in self.code.items():
-            self.assertIsNone(
-                direct_pat.search(code),
-                f"{name} must not static-cache std::getenv directly",
-            )
-            self.assertIsNone(
-                lambda_pat.search(code),
-                f"{name} must not static-cache std::getenv in a lambda",
-            )
+            assert_no_static_getenv(self, code, name)
             self.assertIsNone(
                 snapshot_static_pat.search(code),
                 f"{name} must not static-cache DecodeEnvSnapshot",
@@ -90,12 +73,8 @@ class TestGenerateDriverEnvHygiene(unittest.TestCase):
             )
 
     def test_zero_raw_atoi_calls(self) -> None:
-        atoi_pat = re.compile(r"\b(?:std::)?atoi\s*\(")
         for name, code in self.code.items():
-            self.assertIsNone(
-                atoi_pat.search(code),
-                f"{name} must not use raw atoi/std::atoi",
-            )
+            assert_no_raw_atoi_getenv(self, code, name)
 
     def test_safe_parsers_and_dynamic_snapshot_in_env_config(self) -> None:
         env_hdr = self.code["generate_env_config.hpp"]
@@ -115,9 +94,9 @@ class TestGenerateDriverEnvHygiene(unittest.TestCase):
 class TestGenerateDriverHotLoopInvariants(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.gen = _strip_comments(GENERATE_CPP.read_text(encoding="utf-8"))
-        cls.adapt = _strip_comments(GENERATE_ADAPT_HPP.read_text(encoding="utf-8"))
-        cls.slot = _strip_comments(GENERATE_SLOT_HPP.read_text(encoding="utf-8"))
+        cls.gen = strip_cpp_comments(read_repo_text(GENERATE_CPP))
+        cls.adapt = strip_cpp_comments(read_repo_text(GENERATE_ADAPT_HPP))
+        cls.slot = strip_cpp_comments(read_repo_text(GENERATE_SLOT_HPP))
 
     def test_decode_loops_use_captured_env_snapshot(self) -> None:
         # Serve turn snapshot & usage

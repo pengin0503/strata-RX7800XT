@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 
 namespace strata::prefill::fused::p1a {
@@ -48,6 +49,7 @@ namespace {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "moe_p1a.cu requires RDNA3 Wave32");
 #endif
+static_assert(256 % 32 == 0, "moe_p1a.cu: launch block size must be a Wave32 multiple");
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #define P1A_DEVICE 1
@@ -141,6 +143,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     constexpr int kActStride = DB ? BN : BN + 1, kActBuf = BK * 4 * kActStride, kActBytes = (DB ? 2 : 1) * kActBuf * 16;
     constexpr int kPairStride = kRows + 2, kEpilogueBytes = BN * kPairStride * 2;
     constexpr int kLdsBytes = kActBytes > kEpilogueBytes ? kActBytes : kEpilogueBytes;
+    static_assert(kLdsBytes <= 65536, "pair_kernel LDS exceeds gfx1101 64 KiB/CU budget");
     __shared__ __attribute__((aligned(16))) uint8_t lds[kLdsBytes];
     auto* s_act = reinterpret_cast<uint4*>(lds);
 
@@ -153,9 +156,11 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     if ((t0 + w - ts[expert]) & 1) return;
     const int t_local = 0;
     const int bucket_begin = tl.y;
+    if (expert < b.e0 || expert >= b.e1 || !b.blob[expert - b.e0]) return;
     const int bucket_rows = min(BN, off[expert + 1] - bucket_begin);
-    const int live_tok_tiles = min(kTokTiles, (bucket_rows - t_local + 15) >> 4);
     const int num_sb = k >> 8;
+    if (bucket_rows <= 0 || m <= 0 || num_sb <= 0) return;
+    const int live_tok_tiles = min(kTokTiles, (bucket_rows - t_local + 15) >> 4);
 
     const int tid = (int) threadIdx.x, wave_id = tid >> 5, lane_id = tid & 31, sub_lane = lane_id & 15, half_id = lane_id >> 4;
     const int r_block = (int) blockIdx.x * kRows;
@@ -197,7 +202,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
         const int kb0 = sb * 8 + G * 2;
 #pragma unroll
         for (int i = 0; i < kActFetch; ++i)
-            if (a_src[i] != nullptr) a_data[i] = *reinterpret_cast<const uint4*>(a_src[i] + kb0 * 32);
+            if (a_src[i] != nullptr) a_data[i] = *reinterpret_cast<const uint4*>(a_src[i] + (size_t) kb0 * 32);
     };
     uint32_t own_scale = 0, own_high = 0;
     const auto commit_stage = [&]<int G>() {
@@ -315,7 +320,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     for (int unit = 0; unit < BN * kRows / (2 * 256); ++unit) {
         const int flat = (unit * 256 + tid) << 1, ft = flat >> 6, fr = flat & 63, t = t_local + ft, r = r_block + fr;
         if (t < bucket_rows && r < m) {
-            const size_t o = (size_t) (bucket_begin + t) * m + r;
+            const size_t o = (size_t) (bucket_begin + t) * (size_t) m + (size_t) r;
             const int s = ft * kPairStride + fr;
             *reinterpret_cast<__half2*>(out + o) = *reinterpret_cast<const __half2*>(scratch + s);
         }
@@ -339,6 +344,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     constexpr int kActStride = DB ? BN : BN + 1, kActBuf = BK * 4 * kActStride, kActBytes = (DB ? 2 : 1) * kActBuf * 16;
     constexpr int kOutStride = 128 + 8, kEpiTokens = 64, kEpiBytes = kEpiTokens * kOutStride * 2;
     constexpr int kLdsBytes = kActBytes > kEpiBytes ? kActBytes : kEpiBytes;
+    static_assert(kLdsBytes <= 65536, "down_kernel LDS exceeds gfx1101 64 KiB/CU budget");
     __shared__ __attribute__((aligned(16))) uint8_t lds[kLdsBytes];
     auto* s_act = reinterpret_cast<uint4*>(lds);
 
@@ -351,9 +357,11 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     if ((t0 + w - ts[expert]) & 1) return;
     const int t_local = 0;
     const int bucket_begin = tl.y;
+    if (expert < b.e0 || expert >= b.e1 || !b.blob[expert - b.e0]) return;
     const int bucket_rows = min(BN, off[expert + 1] - bucket_begin);
-    const int live_tok_tiles = min(kTokTiles, (bucket_rows - t_local + 15) >> 4);
     const int num_kb = k >> 5;
+    if (bucket_rows <= 0 || m <= 0 || num_kb <= 0) return;
+    const int live_tok_tiles = min(kTokTiles, (bucket_rows - t_local + 15) >> 4);
 
     const int tid = (int) threadIdx.x, wave_id = tid >> 5, lane_id = tid & 31, sub_lane = lane_id & 15, half_id = lane_id >> 4;
     const int r_block = (int) blockIdx.x * 128;
@@ -403,7 +411,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
         }
 #pragma unroll
         for (int i = 0; i < kActFetch; ++i)
-            if (a_src[i] != nullptr) a_data[i] = *reinterpret_cast<const uint4*>(a_src[i] + kb0 * 32);
+            if (a_src[i] != nullptr) a_data[i] = *reinterpret_cast<const uint4*>(a_src[i] + (size_t) kb0 * 32);
     };
     v8f acc[kTokTiles];
 #pragma unroll
@@ -478,7 +486,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
             const int flat = unit * 256 + tid, tr = flat >> 4, chunk = flat & 15;
             const int t = t_local + part * kEpiTokens + tr, r = r_block + chunk * 8;
             if (t >= bucket_rows || r >= m) continue;
-            *reinterpret_cast<uint4*>(out + (size_t) (bucket_begin + t) * m + r) =
+            *reinterpret_cast<uint4*>(out + (size_t) (bucket_begin + t) * (size_t) m + (size_t) r) =
                 *reinterpret_cast<const uint4*>(scratch + tr * kOutStride + chunk * 8);
         }
     }
@@ -497,9 +505,28 @@ bool takes(int gu_type, int d_type, bool l2) {
     return l2 && (gu_type == kQ4K || gu_type == kQ5K) && (d_type == kQ51 || d_type == kQ80);
 }
 
+inline long long p1a_parse_env_ll(const char* name, long long def_val, long long lo, long long hi) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return def_val;
+    errno = 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || errno == ERANGE || parsed < lo || parsed > hi) return def_val;
+    return parsed;
+}
+
 inline bool p1a_fast_flags() {
-    if (const char* p = std::getenv("STRATA_PF_P1A_PLAIN"); p != nullptr && p[0] == '1') return false;
-    if (const char* f = std::getenv("STRATA_PF_P1A_FL3"); f != nullptr && f[0] != '\0') return f[0] == '1';
+    static std::atomic<int> env_override{-2};   // -2 uninit, -1 auto, 0 force plain, 1 force FL=3
+    int ov = env_override.load(std::memory_order_relaxed);
+    if (ov == -2) {
+        if (p1a_parse_env_ll("STRATA_PF_P1A_PLAIN", 0, 0, 1) == 1) {
+            ov = 0;
+        } else {
+            ov = (int) p1a_parse_env_ll("STRATA_PF_P1A_FL3", -1, 0, 1);
+        }
+        env_override.store(ov, std::memory_order_relaxed);
+    }
+    if (ov >= 0) return ov == 1;
     // FL=3 (IL+DB, 32 KB LDS) wins on discrete gfx1100/1101/1102 (54..96 CUs), whereas 40-CU Strix Halo (gfx1151)
     // measured ~2.5% faster with FL=0 (16 KB LDS, 2x wave occupancy) at 0.000000e+00 KL.
     static std::atomic<int> arch_fl3[64]{};
@@ -521,7 +548,7 @@ inline bool p1a_fast_flags() {
 
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t work_bound,
              const void* x16, const int32_t* src, void* h16, cudaStream_t s) {
-    if (work_bound <= 0 || !ts || !tiles || !off || !x16 || !src || !h16) return;
+    if (b.e1 <= b.e0 || work_bound <= 0 || work_bound > 65535 || !ts || !tiles || !off || !x16 || !src || !h16) return;
     const dim3 grid((unsigned) (kMoeFF / 64), (unsigned) work_bound);
     const bool fast = p1a_fast_flags();   // FL = 3: IL (interleaved dual-tile accumulators) + DB (XOR-swizzled double-buffered 32 KB LDS)
     if (g.gu_type == kQ5K) {
@@ -535,7 +562,7 @@ void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2*
 
 void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t work_bound,
           const void* h16, void* d16, cudaStream_t s) {
-    if (work_bound <= 0 || !ts || !tiles || !off || !h16 || !d16) return;
+    if (b.e1 <= b.e0 || work_bound <= 0 || work_bound > 65535 || !ts || !tiles || !off || !h16 || !d16) return;
     const dim3 grid((unsigned) ((kMoeEmbd + 127) / 128), (unsigned) work_bound);
     const bool fast = p1a_fast_flags();
     if (g.d_type == kQ80) {

@@ -21,6 +21,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -43,12 +44,17 @@ CHANGE_G = 2 * G
 
 OK, WARN, DANGER, UNMEASURED = "ok", "warn", "danger", "unmeasured"
 LEVELS = (OK, WARN, DANGER)
+_LEVELS_SET = frozenset(LEVELS)
+_ALERT_LEVELS = frozenset((WARN, DANGER))
+_MEASURED_KINDS = frozenset(("disk", "memory"))
+_MEMORY_FSTYPES = frozenset(("tmpfs", "ramfs"))
 
 ENV_ENABLE_DISK_WATCH = "STRATA_DISK_WATCH"
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _MOUNT_ESCAPE_RE = re.compile(r"\\(040|011|012|134)")
 _MOUNT_ESCAPE_MAP: dict[str, str] = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
 _INTERNAL_SNAP_KEYS: frozenset[str] = frozenset({"free", "total", "warn", "danger", "his"})
+_STATE_JSON_ENCODE = json.JSONEncoder(allow_nan=False).encode
 
 # Patched in unit tests; no test reads or writes a real data volume.
 disk_usage = shutil.disk_usage
@@ -76,8 +82,10 @@ def is_enabled(enabled: bool | None = None, env: Mapping[str, str] | None = None
     if enabled is not None:
         return bool(enabled)
     source = os.environ if env is None else env
-    raw = str(source.get(ENV_ENABLE_DISK_WATCH, "")).strip().lower()
-    return raw in _TRUTHY_ENV_VALUES
+    raw = source.get(ENV_ENABLE_DISK_WATCH)
+    if not raw:
+        return False
+    return str(raw).strip().lower() in _TRUTHY_ENV_VALUES
 
 
 def thresholds(total: int) -> tuple[int, int]:
@@ -99,10 +107,14 @@ def severity(line: str) -> str:
     return "WARNING"
 
 
+def _mount_escape_repl(match: re.Match[str]) -> str:
+    return _MOUNT_ESCAPE_MAP[match.group(1)]
+
+
 def _unescape_mount(mount: str) -> str:
     if "\\" not in mount:
         return mount
-    return _MOUNT_ESCAPE_RE.sub(lambda m: _MOUNT_ESCAPE_MAP[m.group(1)], mount)
+    return _MOUNT_ESCAPE_RE.sub(_mount_escape_repl, mount)
 
 
 def _read_proc_mounts() -> list[tuple[str, str, int, str]] | None:
@@ -117,7 +129,7 @@ def _read_proc_mounts() -> list[tuple[str, str, int, str]] | None:
                 source, raw_mount, fstype = fields[0], fields[1], fields[2]
                 mount = _unescape_mount(raw_mount)
                 prefix = "/" if mount == "/" else mount.rstrip("/") + "/"
-                kind = "memory" if fstype in ("tmpfs", "ramfs") else "loop" if source.startswith("/dev/loop") else "disk"
+                kind = "memory" if fstype in _MEMORY_FSTYPES else "loop" if source.startswith("/dev/loop") else "disk"
                 entries.append((mount, prefix, len(mount), kind))
             return entries
     except OSError:
@@ -183,6 +195,27 @@ def _dir(raw) -> Path | None:
     return None
 
 
+def _dir_and_device(raw) -> tuple[Path, int] | None:
+    """Resolve existing directory and its st_dev in a single stat() syscall when possible."""
+    if not isinstance(raw, (str, Path)) or not str(raw):
+        return None
+    p = Path(raw)
+    try:
+        st = os.stat(p)
+        if stat.S_ISDIR(st.st_mode):
+            return p, st.st_dev
+    except OSError:
+        pass
+    parent = p.parent
+    try:
+        st = os.stat(parent)
+        if stat.S_ISDIR(st.st_mode):
+            return parent, st.st_dev
+    except OSError:
+        return None
+    return None
+
+
 def _add(out: list[tuple[str, Path]], label: str, raw) -> None:
     p = _dir(raw)
     if p is not None:
@@ -242,20 +275,30 @@ def _device(path: Path):
     return os.stat(path).st_dev
 
 
+_DEFAULT_DEVICE = _device
+
+
 def collect(watch_paths: list[tuple[str, Path]]) -> list[dict]:
     """Sample one read-only usage reading per filesystem device."""
     groups: dict[object, dict] = {}
     use_cached_mounts = sys.platform != "win32" and _mount_kind is _DEFAULT_MOUNT_KIND
+    use_single_stat = _device is _DEFAULT_DEVICE
     mounts_loaded = False
     mount_entries: list[tuple[str, str, int, str]] | None = None
     for label, raw in watch_paths:
-        p = _dir(raw)
-        if p is None:
-            continue
-        try:
-            dev = _device(p)
-        except OSError:
-            continue
+        if use_single_stat:
+            resolved = _dir_and_device(raw)
+            if resolved is None:
+                continue
+            p, dev = resolved
+        else:
+            p = _dir(raw)
+            if p is None:
+                continue
+            try:
+                dev = _device(p)
+            except OSError:
+                continue
         row = groups.get(dev)
         if row is not None:
             if label not in row["labels"]:
@@ -284,7 +327,7 @@ def collect(watch_paths: list[tuple[str, Path]]) -> list[dict]:
 
 
 def _snapshot(volumes: list[dict], clock, previous: str | None = None) -> dict:
-    measured = [v for v in volumes if v["kind"] in ("disk", "memory")]
+    measured = [v for v in volumes if v["kind"] in _MEASURED_KINDS]
     if not measured:
         return {
             **_EMPTY,
@@ -365,6 +408,24 @@ def _try_schedule_idle_watch(interval_s: float, callback: Callable[[], bool]) ->
 class Watcher:
     """Opt-in, read-only disk-space state machine with hysteresis and repeat backoff."""
 
+    __slots__ = (
+        "paths",
+        "say",
+        "clock",
+        "state_path",
+        "enabled",
+        "persist_state",
+        "save",
+        "_lock",
+        "level",
+        "free",
+        "next_repeat",
+        "repeat_delay",
+        "repeats",
+        "said_loop",
+        "view_data",
+    )
+
     def __init__(
         self,
         watch_paths: list[tuple[str, Path]],
@@ -420,7 +481,7 @@ class Watcher:
         fd: int | None = None
         fd_owned = False
         try:
-            payload = json.dumps(snap, allow_nan=False).encode("utf-8")
+            payload = _STATE_JSON_ENCODE(snap).encode("utf-8")
             fd, tmp_name = tempfile.mkstemp(dir=state.parent, prefix=f".{state.name}.", suffix=".tmp")
             fd_owned = True
             with os.fdopen(fd, "wb") as stream:
@@ -449,7 +510,7 @@ class Watcher:
             try:
                 volumes = collect(self.paths)
                 snap = _snapshot(volumes, self.clock, self.level)
-                if any(v["kind"] == "loop" for v in volumes) and not self.said_loop:
+                if not self.said_loop and any(v["kind"] == "loop" for v in volumes):
                     self.said_loop = True
                     emits.append("disk: this root is a loop file; its own free space is not the host's")
             except Exception:  # noqa: BLE001 - show no number when a reading is not trustworthy
@@ -457,14 +518,14 @@ class Watcher:
             level, free = snap["level"], snap.get("free")
             events: list[str] = []
             if self.level is None:
-                if level in (WARN, DANGER):
+                if level in _ALERT_LEVELS:
                     events.append(level)
             elif level != self.level:
                 if level == DANGER or (self.level != DANGER and level == WARN):
                     events.append(level)
-                elif self.level == DANGER and level in LEVELS:
+                elif self.level == DANGER and level in _LEVELS_SET:
                     events.append("out")
-                if level == OK and self.level in (WARN, DANGER):
+                if level == OK and self.level in _ALERT_LEVELS:
                     events.append("recovered")
             now = self.clock.monotonic()
             if free is not None and (self.free is None or abs(free - self.free) >= CHANGE_G):
@@ -479,7 +540,7 @@ class Watcher:
                 self.next_repeat = now + FIRST_REPEAT_S
             for event in events:
                 text = _line("danger" if event == "repeat" else event, snap, self.repeats)
-                if self.level is None and event in LEVELS:
+                if self.level is None and event in _LEVELS_SET:
                     text += " (already at this level when this process started)"
                 snap["message"] = text
                 snap["event_at"] = int(self.clock.time())
@@ -554,10 +615,29 @@ def view() -> dict[str, object]:
     return dict(_EMPTY)
 
 
+_DEFAULT_VIEW = view
+
+
 def warning_line() -> str | None:
     """Short public health line for /health; no volume path leaves the server."""
-    v = view()
-    if not v.get("enabled") or v["level"] not in (WARN, DANGER) or v["free_gib"] is None:
+    if view is _DEFAULT_VIEW:
+        with _watcher_lock:
+            w = _watcher
+        if w is None or not w.enabled:
+            return None
+        with w._lock:
+            vd = w.view_data
+            if not vd.get("at") or not vd.get("enabled"):
+                return None
+            level = vd["level"]
+            free_gib = vd["free_gib"]
+    else:
+        v = view()
+        if not v.get("enabled"):
+            return None
+        level = v["level"]
+        free_gib = v["free_gib"]
+    if level not in _ALERT_LEVELS or free_gib is None:
         return None
-    words = "critically full" if v["level"] == DANGER else "nearly full"
-    return f"Disk is {words}: {v['free_gib']:.1f} GiB free"
+    words = "critically full" if level == DANGER else "nearly full"
+    return f"Disk is {words}: {free_gib:.1f} GiB free"

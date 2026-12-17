@@ -42,7 +42,6 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SCHEMA_VERSION = "1.0.0"
 
-# Target hardware profile metadata
 TARGET_PLATFORM = {
     "os": "Ubuntu 24.04.5 LTS",
     "gpu": "AMD Radeon RX 7800 XT",
@@ -51,7 +50,6 @@ TARGET_PLATFORM = {
     "cmake_wave32_flag": "-DSTRATA_HIP_WAVE32_KERNELS=ON",
 }
 
-# Environment variables controlled by this A/B harness
 CONTROLLED_ENV_KEYS: Tuple[str, ...] = (
     "STRATA_HIP_MMVQ_IL",
     "STRATA_PCIE_FAST_LINK",
@@ -63,7 +61,6 @@ CONTROLLED_ENV_KEYS: Tuple[str, ...] = (
     "STRATA_SPEC_SAMPLING_COUPLING",
     "STRATA_TURBOQUANT_KV",
 )
-# Forbidden env vars stripped from subprocesses to preserve strict 0-SSD
 FORBIDDEN_ENV_KEYS: Tuple[str, ...] = ("STRATA_DRIVE_TEMP",)
 
 DEFAULT_ENGINE_REL = Path("build-rocm102-gfx1101/strata-mix")
@@ -76,6 +73,7 @@ DEFAULT_TIMEOUT_S = 600.0
 DEFAULT_MIN_GAIN_PCT = 0.5
 DEFAULT_MAX_REGRESSION_PCT = -1.0
 DEFAULT_PRUNE_REGRESS_PCT = 1.5
+DEFAULT_SCREEN_MIN_GAIN_PCT = 0.0
 
 SPRINT_RUNS = 1
 SPRINT_MAX_TOKENS = 32
@@ -104,7 +102,6 @@ VERDICT_HOLD = "HOLD"
 VERDICT_ROLLBACK = "ROLLBACK"
 VERDICT_REJECT = "REJECT"
 
-# Regexes for parsing metrics from Strata engine output
 _MIX_PREFILL_RE = re.compile(
     r"^Prefill\s*:\s*(\d+)\s+toks\s+in\s+(\d+(?:\.\d+)?)\s+ms\s+\((\d+(?:\.\d+)?)\s+ms/tok,\s+(\d+(?:\.\d+)?)\s+tok/s\)",
     re.MULTILINE,
@@ -124,6 +121,26 @@ _GENERIC_PREFILL_RE = re.compile(
 _EXPLICIT_SHA256_RE = re.compile(
     r"^(?:OUTPUT_SHA256|output_sha256)\s*[:=]\s*([0-9a-fA-F]{64})\s*$",
     re.MULTILINE,
+)
+
+# (name, description, env_overrides_tuple, is_baseline)
+_DEFAULT_ARM_TABLE: Tuple[Tuple[str, str, Tuple[Tuple[str, str], ...], bool], ...] = (
+    (
+        "baseline",
+        "Baseline (" + ", ".join(f"{k}=0" for k in CONTROLLED_ENV_KEYS) + ")",
+        (),
+        True,
+    ),
+    ("mmvq_il", "Opt-in interleaved MMVQ kernel (STRATA_HIP_MMVQ_IL=1)", (("STRATA_HIP_MMVQ_IL", "1"),), False),
+    ("pcie_fast_link", "Opt-in PCIe fast-link host/device transfer path (STRATA_PCIE_FAST_LINK=1)", (("STRATA_PCIE_FAST_LINK", "1"),), False),
+    ("combo_mmvq_il_pcie_fast_link", "Combined opt-in (STRATA_HIP_MMVQ_IL=1 + STRATA_PCIE_FAST_LINK=1)", (("STRATA_HIP_MMVQ_IL", "1"), ("STRATA_PCIE_FAST_LINK", "1")), False),
+    ("q8_inplace", "Opt-in in-place dense Q8_0 packing (STRATA_Q8_INPLACE=1, PR #9013)", (("STRATA_Q8_INPLACE", "1"),), False),
+    ("bf16_short_w32", "Opt-in Wave32 short-row BF16 GEMV kernel (STRATA_HIP_BF16_SHORT_W32=1, llama.cpp PR #34392)", (("STRATA_HIP_BF16_SHORT_W32", "1"),), False),
+    ("mmvq_il_rdna3", "Opt-in RDNA3 2-rows/block interleaved MMVQ (STRATA_HIP_MMVQ_IL_RDNA3=1, llama.cpp PR #34732)", (("STRATA_HIP_MMVQ_IL_RDNA3", "1"),), False),
+    ("suffix_prefill_overlap", "Opt-in chunked suffix-drafter prompt-prefix overlap (STRATA_SUFFIX_PREFILL_OVERLAP=1, R44)", (("STRATA_SUFFIX_PREFILL_OVERLAP", "1"),), False),
+    ("qsa_verify_fused", "Opt-in fused QSA speculative verify kernel (STRATA_QSA_VERIFY_FUSED=1, R47)", (("STRATA_QSA_VERIFY_FUSED", "1"),), False),
+    ("spec_sampling_coupling", "Opt-in speculative sampling coupling (STRATA_SPEC_SAMPLING_COUPLING=1, R47)", (("STRATA_SPEC_SAMPLING_COUPLING", "1"),), False),
+    ("turboquant_kv", "Opt-in TurboQuant polar/QJL compressed KV cache (STRATA_TURBOQUANT_KV=1, R47)", (("STRATA_TURBOQUANT_KV", "1"),), False),
 )
 
 
@@ -234,32 +251,249 @@ class ArmSummary:
     resumed: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
-            "arm": self.arm.to_dict(),
-            "runs_completed": self.runs_completed,
-            "all_runs_ok": self.all_runs_ok,
-            "decode_tok_s_samples": list(self.decode_tok_s_samples),
-            "decode_tok_s_median": self.decode_tok_s_median,
-            "decode_tok_s_min": self.decode_tok_s_min,
-            "decode_tok_s_max": self.decode_tok_s_max,
-            "decode_tok_s_delta": self.decode_tok_s_delta,
-            "decode_tok_s_delta_pct": self.decode_tok_s_delta_pct,
-            "prefill_tok_s_median": self.prefill_tok_s_median,
-            "prefill_tok_s_delta": self.prefill_tok_s_delta,
-            "prefill_tok_s_delta_pct": self.prefill_tok_s_delta_pct,
-            "output_sha256": self.output_sha256,
-            "unique_output_hashes": list(self.unique_output_hashes),
-            "bit_exact_ok": self.bit_exact_ok,
-            "pswpin_delta_total": self.pswpin_delta_total,
-            "pswpout_delta_total": self.pswpout_delta_total,
-            "pgmajfault_delta_total": self.pgmajfault_delta_total,
-            "zero_ssd_ok": self.zero_ssd_ok,
-            "verdict": self.verdict,
-            "gate_failures": list(self.gate_failures),
-            "pruned_early": self.pruned_early,
-            "prune_reason": self.prune_reason,
-            "resumed": self.resumed,
-        }
+        out = dataclasses.asdict(self)
+        out["decode_tok_s_samples"] = list(self.decode_tok_s_samples)
+        out["unique_output_hashes"] = list(self.unique_output_hashes)
+        out["gate_failures"] = list(self.gate_failures)
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Shared I/O, hashing, cache, gate classification, and formatting helpers
+# (reused by rx7800xt_single_gpu_sprint.py and rx7800xt_first_boot_ab.py)
+# ---------------------------------------------------------------------------
+
+
+def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write JSON atomically via temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def load_json_dict(path: Path, *, encoding: str = "utf-8") -> Optional[Dict[str, Any]]:
+    """Load a JSON object from disk, returning None if missing or invalid."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding=encoding))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def classify_delta_verdict(
+    delta_pct: Optional[float],
+    *,
+    min_gain_pct: float = DEFAULT_MIN_GAIN_PCT,
+    max_regression_pct: float = DEFAULT_MAX_REGRESSION_PCT,
+    has_hard_failure: bool = False,
+    has_soft_failure: bool = False,
+    is_baseline: bool = False,
+    hard_verdict: str = VERDICT_REJECT,
+    strict_regression: bool = False,
+) -> str:
+    """Shared A/B gate verdict classifier across RX 7800 XT benchmark drivers."""
+    if has_hard_failure:
+        return hard_verdict
+    if is_baseline:
+        return VERDICT_BASELINE
+    if delta_pct is None:
+        return hard_verdict
+    regressed = delta_pct < max_regression_pct if strict_regression else delta_pct <= max_regression_pct
+    if regressed:
+        return VERDICT_ROLLBACK
+    if has_soft_failure or delta_pct < min_gain_pct:
+        return VERDICT_HOLD
+    return VERDICT_PROMOTE
+
+
+def format_ab_verdict_table(report: Mapping[str, Any]) -> List[str]:
+    """Format a compact A/B verdict table from an upstream opt-in A/B JSON report."""
+    summary = report.get("summary")
+    if not isinstance(summary, Mapping):
+        return []
+    arms = summary.get("arms")
+    if not isinstance(arms, list) or not arms:
+        return []
+
+    lines: List[str] = [
+        "",
+        "A/B Verdict Table:",
+        (
+            f"  Gates: all_gates_passed={summary.get('all_gates_passed')} | "
+            f"all_bit_exact={summary.get('all_bit_exact')} | "
+            f"all_zero_ssd={summary.get('all_zero_ssd')}"
+        ),
+        (
+            f"  {'Arm':<28} | {'Decode tok/s':>12} | {'Delta %':>8} | "
+            f"{'BitExact':<8} | {'0-SSD':<5} | Verdict"
+        ),
+        "  " + "-" * 84,
+    ]
+    for row in arms:
+        if not isinstance(row, Mapping):
+            continue
+        arm_info = row.get("arm")
+        name = arm_info.get("name", "unknown") if isinstance(arm_info, Mapping) else str(row.get("name", "unknown"))
+        med = row.get("decode_tok_s_median")
+        delta_pct = row.get("decode_tok_s_delta_pct")
+        med_str = f"{med:.2f}" if isinstance(med, (int, float)) else "N/A"
+        delta_str = f"{delta_pct:+.2f}%" if isinstance(delta_pct, (int, float)) else "N/A"
+        lines.append(
+            f"  {name:<28} | {med_str:>12} | {delta_str:>8} | "
+            f"{str(row.get('bit_exact_ok', 'N/A')):<8} | {str(row.get('zero_ssd_ok', 'N/A')):<5} | "
+            f"{row.get('verdict', 'UNKNOWN')}"
+        )
+        failures = row.get("gate_failures")
+        if isinstance(failures, list) and failures:
+            lines.append(f"    gate_failures: {', '.join(str(f) for f in failures)}")
+    return lines
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file, or a stable missing-path token."""
+    if not path.is_file():
+        return f"missing:{path}"
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def compute_path_stat_sig(path: Path) -> str:
+    """Return a compact stat signature (resolved path, size, mtime_ns) for cache keying."""
+    if not path.is_file():
+        return f"missing:{path}"
+    st = path.stat()
+    return f"{path.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+
+
+def build_baseline_cache_key(
+    *,
+    engine_path: str,
+    model_path: str,
+    ids: Optional[str],
+    max_tokens: int,
+    ids_file: Optional[str] = None,
+    prompt: Optional[str] = None,
+    extra_args: Sequence[str] = (),
+) -> Tuple[str, Dict[str, Any]]:
+    """Build deterministic baseline cache key from (engine_sha256, model_path_stat, ids, max_tokens)."""
+    key_fields: Dict[str, Any] = {
+        "engine_sha256": compute_file_sha256(Path(engine_path)),
+        "model_path_stat": compute_path_stat_sig(Path(model_path)),
+        "ids": ids,
+        "max_tokens": int(max_tokens),
+    }
+    if ids_file is not None:
+        key_fields["ids_file"] = compute_path_stat_sig(Path(ids_file))
+    if prompt is not None:
+        key_fields["prompt"] = prompt
+    if extra_args:
+        key_fields["extra_args"] = list(extra_args)
+    key_digest = hashlib.sha256(json.dumps(key_fields, sort_keys=True).encode("utf-8")).hexdigest()
+    return key_digest, key_fields
+
+
+def load_baseline_cache_entry(cache_path: Path, key_digest: str) -> Optional[Dict[str, Any]]:
+    """Load a verified baseline cache entry matching key_digest, or None on miss/corruption."""
+    payload = load_json_dict(cache_path)
+    if not payload:
+        return None
+    entries = payload.get("entries")
+    if not isinstance(entries, Mapping):
+        return None
+    entry = entries.get(key_digest)
+    if not isinstance(entry, Mapping):
+        return None
+    out_hash = entry.get("output_sha256")
+    med = entry.get("decode_tok_s_median")
+    if not isinstance(out_hash, str) or not out_hash:
+        return None
+    if not isinstance(med, (int, float)) or not math.isfinite(float(med)) or float(med) <= 0.0:
+        return None
+    return dict(entry)
+
+
+def save_baseline_cache_entry(
+    cache_path: Path,
+    key_digest: str,
+    key_fields: Mapping[str, Any],
+    *,
+    output_sha256: str,
+    decode_tok_s_median: float,
+    prefill_tok_s_median: Optional[float],
+    runs_completed: int,
+) -> None:
+    """Persist a verified baseline entry atomically into cache_path."""
+    payload = load_json_dict(cache_path) or {}
+    entries = payload.get("entries")
+    entries_dict: Dict[str, Any] = dict(entries) if isinstance(entries, Mapping) else {}
+    entries_dict[key_digest] = {
+        "key": dict(key_fields),
+        "output_sha256": output_sha256,
+        "decode_tok_s_median": decode_tok_s_median,
+        "prefill_tok_s_median": prefill_tok_s_median,
+        "runs_completed": int(runs_completed),
+        "cached_at": round(time.time(), 3),
+    }
+    write_json_atomic(
+        cache_path,
+        {
+            "schema_version": SCHEMA_VERSION,
+            "entries": entries_dict,
+        },
+    )
+
+
+def baseline_observation_from_cache(
+    arm: ArmSpec,
+    entry: Mapping[str, Any],
+    command: Sequence[str],
+) -> RunObservation:
+    """Materialize a verified RunObservation from a cached baseline entry."""
+    prefill = entry.get("prefill_tok_s_median")
+    return RunObservation(
+        arm_name=arm.name,
+        run_index=1,
+        returncode=0,
+        wall_ms=0.0,
+        decode_tok_s=float(entry["decode_tok_s_median"]),
+        prefill_tok_s=float(prefill) if isinstance(prefill, (int, float)) else None,
+        output_sha256=str(entry["output_sha256"]),
+        vmstat=VmstatDelta(pswpin_delta=0, pswpout_delta=0, pgmajfault_delta=0),
+        command=tuple(command),
+        env_overrides=dict(arm.env_overrides),
+        stderr_tail="",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Vmstat & engine output parsing
+# ---------------------------------------------------------------------------
 
 
 def read_vmstat(vmstat_path: Path = Path("/proc/vmstat")) -> VmstatSnapshot:
@@ -298,10 +532,7 @@ def compute_vmstat_delta(before: VmstatSnapshot, after: VmstatSnapshot) -> Vmsta
 
 
 def parse_engine_metrics(stdout: str, stderr: str = "") -> Dict[str, Optional[float]]:
-    """Extract decode_tok_s and prefill_tok_s from Strata engine output.
-
-    Supports strata-mix `--- METRICS ---` blocks as well as generic tok/s lines.
-    """
+    """Extract decode_tok_s and prefill_tok_s from Strata engine output."""
     combined = f"{stdout}\n{stderr}" if stderr else stdout
     decode_tok_s: Optional[float] = None
     prefill_tok_s: Optional[float] = None
@@ -330,10 +561,7 @@ def parse_engine_metrics(stdout: str, stderr: str = "") -> Dict[str, Optional[fl
     if prefill_tok_s is not None and not math.isfinite(prefill_tok_s):
         prefill_tok_s = None
 
-    return {
-        "decode_tok_s": decode_tok_s,
-        "prefill_tok_s": prefill_tok_s,
-    }
+    return {"decode_tok_s": decode_tok_s, "prefill_tok_s": prefill_tok_s}
 
 
 def extract_deterministic_output(stdout: str) -> str:
@@ -353,16 +581,16 @@ def extract_deterministic_output(stdout: str) -> str:
 
 
 def compute_output_sha256(stdout: str) -> str:
-    """Compute SHA-256 hex digest of deterministic model output.
-
-    If the engine emits an explicit `OUTPUT_SHA256=<64-hex>` line, use it directly.
-    Otherwise hash the normalized deterministic output payload.
-    """
+    """Compute SHA-256 hex digest of deterministic model output."""
     explicit = _EXPLICIT_SHA256_RE.search(stdout)
     if explicit:
         return explicit.group(1).lower()
-    payload = extract_deterministic_output(stdout)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hashlib.sha256(extract_deterministic_output(stdout).encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Arm definitions, selection, resume, and schedule building
+# ---------------------------------------------------------------------------
 
 
 def _base_env_overrides(**overrides: str) -> Dict[str, str]:
@@ -373,136 +601,36 @@ def _base_env_overrides(**overrides: str) -> Dict[str, str]:
 
 def build_arm_specs(engine: str, wave32_engine: Optional[str] = None) -> List[ArmSpec]:
     """Build the ordered list of A/B arms to benchmark against baseline."""
-    arms: List[ArmSpec] = [
+    arms = [
         ArmSpec(
-            name="baseline",
-            description=(
-                "Baseline (STRATA_HIP_MMVQ_IL=0, STRATA_PCIE_FAST_LINK=0, "
-                "STRATA_Q8_INPLACE=0, STRATA_HIP_BF16_SHORT_W32=0, STRATA_HIP_MMVQ_IL_RDNA3=0, "
-                "STRATA_SUFFIX_PREFILL_OVERLAP=0, STRATA_QSA_VERIFY_FUSED=0, "
-                "STRATA_SPEC_SAMPLING_COUPLING=0, STRATA_TURBOQUANT_KV=0)"
-            ),
-            env_overrides=_base_env_overrides(),
+            name=name,
+            description=desc,
+            env_overrides=_base_env_overrides(**dict(overrides)),
             engine_path=engine,
             wave32_kernels_build=False,
-            is_baseline=True,
-        ),
-        ArmSpec(
-            name="mmvq_il",
-            description="Opt-in interleaved MMVQ kernel (STRATA_HIP_MMVQ_IL=1)",
-            env_overrides=_base_env_overrides(STRATA_HIP_MMVQ_IL="1"),
-            engine_path=engine,
-            wave32_kernels_build=False,
-        ),
-        ArmSpec(
-            name="pcie_fast_link",
-            description="Opt-in PCIe fast-link host/device transfer path (STRATA_PCIE_FAST_LINK=1)",
-            env_overrides=_base_env_overrides(STRATA_PCIE_FAST_LINK="1"),
-            engine_path=engine,
-            wave32_kernels_build=False,
-        ),
-        ArmSpec(
-            name="combo_mmvq_il_pcie_fast_link",
-            description="Combined opt-in (STRATA_HIP_MMVQ_IL=1 + STRATA_PCIE_FAST_LINK=1)",
-            env_overrides=_base_env_overrides(
-                STRATA_HIP_MMVQ_IL="1",
-                STRATA_PCIE_FAST_LINK="1",
-            ),
-            engine_path=engine,
-            wave32_kernels_build=False,
-        ),
-        ArmSpec(
-            name="q8_inplace",
-            description="Opt-in in-place dense Q8_0 packing (STRATA_Q8_INPLACE=1, PR #9013)",
-            env_overrides=_base_env_overrides(STRATA_Q8_INPLACE="1"),
-            engine_path=engine,
-            wave32_kernels_build=False,
-        ),
-        ArmSpec(
-            name="bf16_short_w32",
-            description=(
-                "Opt-in Wave32 short-row BF16 GEMV kernel "
-                "(STRATA_HIP_BF16_SHORT_W32=1, llama.cpp PR #34392)"
-            ),
-            env_overrides=_base_env_overrides(STRATA_HIP_BF16_SHORT_W32="1"),
-            engine_path=engine,
-            wave32_kernels_build=False,
-        ),
-        ArmSpec(
-            name="mmvq_il_rdna3",
-            description=(
-                "Opt-in RDNA3 2-rows/block interleaved MMVQ "
-                "(STRATA_HIP_MMVQ_IL_RDNA3=1, llama.cpp PR #34732)"
-            ),
-            env_overrides=_base_env_overrides(STRATA_HIP_MMVQ_IL_RDNA3="1"),
-            engine_path=engine,
-            wave32_kernels_build=False,
-        ),
-        ArmSpec(
-            name="suffix_prefill_overlap",
-            description=(
-                "Opt-in chunked suffix-drafter prompt-prefix overlap "
-                "(STRATA_SUFFIX_PREFILL_OVERLAP=1, R44)"
-            ),
-            env_overrides=_base_env_overrides(STRATA_SUFFIX_PREFILL_OVERLAP="1"),
-            engine_path=engine,
-            wave32_kernels_build=False,
-        ),
-        ArmSpec(
-            name="qsa_verify_fused",
-            description=(
-                "Opt-in fused QSA speculative verify kernel "
-                "(STRATA_QSA_VERIFY_FUSED=1, R47)"
-            ),
-            env_overrides=_base_env_overrides(STRATA_QSA_VERIFY_FUSED="1"),
-            engine_path=engine,
-            wave32_kernels_build=False,
-        ),
-        ArmSpec(
-            name="spec_sampling_coupling",
-            description=(
-                "Opt-in speculative sampling coupling "
-                "(STRATA_SPEC_SAMPLING_COUPLING=1, R47)"
-            ),
-            env_overrides=_base_env_overrides(STRATA_SPEC_SAMPLING_COUPLING="1"),
-            engine_path=engine,
-            wave32_kernels_build=False,
-        ),
-        ArmSpec(
-            name="turboquant_kv",
-            description=(
-                "Opt-in TurboQuant polar/QJL compressed KV cache "
-                "(STRATA_TURBOQUANT_KV=1, R47)"
-            ),
-            env_overrides=_base_env_overrides(STRATA_TURBOQUANT_KV="1"),
-            engine_path=engine,
-            wave32_kernels_build=False,
-        ),
+            is_baseline=is_base,
+        )
+        for name, desc, overrides, is_base in _DEFAULT_ARM_TABLE
     ]
-
     if wave32_engine:
-        arms.append(
-            ArmSpec(
-                name="wave32_kernels",
-                description="Wave32 build (-DSTRATA_HIP_WAVE32_KERNELS=ON) with baseline runtime flags",
-                env_overrides=_base_env_overrides(),
-                engine_path=wave32_engine,
-                wave32_kernels_build=True,
-            )
-        )
-        arms.append(
-            ArmSpec(
-                name="wave32_kernels_combo",
-                description="Wave32 build (-DSTRATA_HIP_WAVE32_KERNELS=ON) + STRATA_HIP_MMVQ_IL=1 + STRATA_PCIE_FAST_LINK=1",
-                env_overrides=_base_env_overrides(
-                    STRATA_HIP_MMVQ_IL="1",
-                    STRATA_PCIE_FAST_LINK="1",
+        arms.extend(
+            (
+                ArmSpec(
+                    name="wave32_kernels",
+                    description="Wave32 build (-DSTRATA_HIP_WAVE32_KERNELS=ON) with baseline runtime flags",
+                    env_overrides=_base_env_overrides(),
+                    engine_path=wave32_engine,
+                    wave32_kernels_build=True,
                 ),
-                engine_path=wave32_engine,
-                wave32_kernels_build=True,
+                ArmSpec(
+                    name="wave32_kernels_combo",
+                    description="Wave32 build (-DSTRATA_HIP_WAVE32_KERNELS=ON) + STRATA_HIP_MMVQ_IL=1 + STRATA_PCIE_FAST_LINK=1",
+                    env_overrides=_base_env_overrides(STRATA_HIP_MMVQ_IL="1", STRATA_PCIE_FAST_LINK="1"),
+                    engine_path=wave32_engine,
+                    wave32_kernels_build=True,
+                ),
             )
         )
-
     return arms
 
 
@@ -512,10 +640,7 @@ def select_arm_specs(
     preset_arms: str = "all",
     arms_csv: Optional[str] = None,
 ) -> List[ArmSpec]:
-    """Filter build_arm_specs output by --arms CSV or --preset-arms preset.
-
-    Always preserves baseline as the first arm when filtering.
-    """
+    """Filter build_arm_specs output by --arms CSV or --preset-arms preset (always preserving baseline)."""
     arms_by_name: Dict[str, ArmSpec] = {a.name: a for a in all_arms}
     baseline_arms = [a for a in all_arms if a.is_baseline]
     if len(baseline_arms) != 1:
@@ -528,10 +653,7 @@ def select_arm_specs(
         if unknown:
             valid = ", ".join(arms_by_name.keys())
             raise ValueError(f"Unknown arm name(s): {', '.join(unknown)}. Valid arms: {valid}")
-        ordered_names: List[str] = [baseline_name]
-        for name in requested:
-            if name not in ordered_names:
-                ordered_names.append(name)
+        ordered_names = list(dict.fromkeys([baseline_name, *requested]))
         return [arms_by_name[name] for name in ordered_names]
 
     if preset_arms not in PRESET_ARMS:
@@ -541,21 +663,11 @@ def select_arm_specs(
     preset_names = PRESET_ARMS[preset_arms]
     if preset_names is None:
         return list(all_arms)
-
-    selected: List[ArmSpec] = []
-    for name in preset_names:
-        if name in arms_by_name:
-            selected.append(arms_by_name[name])
-    return selected
+    return [arms_by_name[name] for name in preset_names if name in arms_by_name]
 
 
 def _observation_from_dict(raw: Mapping[str, Any]) -> RunObservation:
     vm_raw = raw.get("vmstat") or {}
-    vm = VmstatDelta(
-        pswpin_delta=int(vm_raw.get("pswpin_delta", 0)),
-        pswpout_delta=int(vm_raw.get("pswpout_delta", 0)),
-        pgmajfault_delta=int(vm_raw.get("pgmajfault_delta", 0)),
-    )
     return RunObservation(
         arm_name=str(raw["arm_name"]),
         run_index=int(raw["run_index"]),
@@ -564,7 +676,11 @@ def _observation_from_dict(raw: Mapping[str, Any]) -> RunObservation:
         decode_tok_s=float(raw["decode_tok_s"]) if raw.get("decode_tok_s") is not None else None,
         prefill_tok_s=float(raw["prefill_tok_s"]) if raw.get("prefill_tok_s") is not None else None,
         output_sha256=str(raw.get("output_sha256", "")),
-        vmstat=vm,
+        vmstat=VmstatDelta(
+            pswpin_delta=int(vm_raw.get("pswpin_delta", 0)),
+            pswpout_delta=int(vm_raw.get("pswpout_delta", 0)),
+            pgmajfault_delta=int(vm_raw.get("pgmajfault_delta", 0)),
+        ),
         command=tuple(str(c) for c in (raw.get("command") or ())),
         env_overrides={str(k): str(v) for k, v in (raw.get("env_overrides") or {}).items()},
         stderr_tail=str(raw.get("stderr_tail", "")),
@@ -583,30 +699,25 @@ def load_resumable_observations(
     raw_obs = payload.get("observations") or []
 
     prior_pruned: Dict[str, str] = {}
-    summary = payload.get("summary") or {}
-    for arm_row in summary.get("arms") or []:
-        arm_info = arm_row.get("arm") or {}
-        arm_name = arm_info.get("name")
+    for arm_row in (payload.get("summary") or {}).get("arms") or []:
+        arm_name = (arm_row.get("arm") or {}).get("name")
         if arm_name and arm_row.get("pruned_early"):
             prior_pruned[str(arm_name)] = str(arm_row.get("prune_reason") or "RESUMED_PRUNED_EARLY")
 
     resumed_obs: Dict[str, List[RunObservation]] = {}
     resumed_pruned: Dict[str, str] = {}
-
     for arm in arms:
         expected_env = dict(arm.env_overrides)
-        matched: List[RunObservation] = []
-        for item in raw_obs:
-            if item.get("arm_name") != arm.name:
-                continue
-            item_env = {str(k): str(v) for k, v in (item.get("env_overrides") or {}).items()}
-            if item_env != expected_env:
-                continue
-            matched.append(_observation_from_dict(item))
+        matched = [
+            _observation_from_dict(item)
+            for item in raw_obs
+            if item.get("arm_name") == arm.name
+            and {str(k): str(v) for k, v in (item.get("env_overrides") or {}).items()} == expected_env
+        ]
         matched.sort(key=lambda o: o.run_index)
         if len(matched) >= required_runs:
             resumed_obs[arm.name] = matched[:required_runs]
-        elif allow_pruned and arm.name in prior_pruned and len(matched) >= 1:
+        elif allow_pruned and arm.name in prior_pruned and matched:
             resumed_obs[arm.name] = matched
             resumed_pruned[arm.name] = prior_pruned[arm.name]
 
@@ -624,8 +735,7 @@ def build_engine_command(
     extra_args: Sequence[str] = (),
 ) -> Tuple[str, ...]:
     """Construct the deterministic engine command line."""
-    engine_name = Path(engine_path).name.lower()
-    is_mix = "mix" in engine_name or model_path.lower().endswith(".mix")
+    is_mix = "mix" in Path(engine_path).name.lower() or model_path.lower().endswith(".mix")
     cmd: List[str] = [engine_path]
     if is_mix:
         cmd.extend(["--mix", model_path])
@@ -693,6 +803,11 @@ def build_paired_schedule(
     return schedule
 
 
+# ---------------------------------------------------------------------------
+# Aggregation, early pruning, adaptive 2-stage screening, and execution
+# ---------------------------------------------------------------------------
+
+
 def _pct_delta(candidate: Optional[float], baseline: Optional[float]) -> Optional[float]:
     if candidate is None or baseline is None or baseline <= 0.0:
         return None
@@ -713,6 +828,7 @@ def aggregate_ab_results(
     max_regression_pct: float = DEFAULT_MAX_REGRESSION_PCT,
     pruned_arms: Optional[Mapping[str, str]] = None,
     resumed_arms: Optional[Sequence[str]] = None,
+    baseline_cache_hit: bool = False,
 ) -> Dict[str, Any]:
     """Aggregate paired run observations, compute median tok/s deltas, and evaluate hard gates."""
     pruned_map: Dict[str, str] = dict(pruned_arms) if pruned_arms else {}
@@ -726,8 +842,7 @@ def aggregate_ab_results(
     baseline_arms = [a for a in arms if a.is_baseline]
     if len(baseline_arms) != 1:
         raise ValueError("Exactly one baseline arm is required.")
-    baseline_arm = baseline_arms[0]
-    base_obs = by_arm[baseline_arm.name]
+    base_obs = by_arm[baseline_arms[0].name]
 
     base_decode_vals = [o.decode_tok_s for o in base_obs if o.decode_tok_s is not None]
     base_prefill_vals = [o.prefill_tok_s for o in base_obs if o.prefill_tok_s is not None]
@@ -746,8 +861,7 @@ def aggregate_ab_results(
         if not obs_list:
             gate_failures.append("NO_RUNS_RECORDED")
         elif not all_runs_ok:
-            bad_codes = [o.returncode for o in obs_list if o.returncode != 0]
-            gate_failures.append(f"NONZERO_EXIT_CODE:{bad_codes}")
+            gate_failures.append(f"NONZERO_EXIT_CODE:{[o.returncode for o in obs_list if o.returncode != 0]}")
 
         decode_vals = tuple(o.decode_tok_s for o in obs_list if o.decode_tok_s is not None)
         prefill_vals = tuple(o.prefill_tok_s for o in obs_list if o.prefill_tok_s is not None)
@@ -763,34 +877,27 @@ def aggregate_ab_results(
         arm_hash = unique_hashes[0] if len(unique_hashes) == 1 else None
 
         if arm.is_baseline:
-            if len(unique_hashes) != 1:
-                bit_exact_ok = False
+            bit_exact_ok = len(unique_hashes) == 1
+            if not bit_exact_ok:
                 gate_failures.append(f"BASELINE_NON_DETERMINISTIC:hashes={list(unique_hashes)}")
-            else:
-                bit_exact_ok = True
+        elif baseline_ref_hash is None:
+            bit_exact_ok = False
+            gate_failures.append("BASELINE_HASH_UNAVAILABLE")
+        elif len(unique_hashes) != 1:
+            bit_exact_ok = False
+            gate_failures.append(f"ARM_NON_DETERMINISTIC:hashes={list(unique_hashes)}")
+        elif unique_hashes[0] != baseline_ref_hash:
+            bit_exact_ok = False
+            gate_failures.append(f"BIT_EXACT_MISMATCH:expected={baseline_ref_hash},got={unique_hashes[0]}")
         else:
-            if baseline_ref_hash is None:
-                bit_exact_ok = False
-                gate_failures.append("BASELINE_HASH_UNAVAILABLE")
-            elif len(unique_hashes) != 1:
-                bit_exact_ok = False
-                gate_failures.append(f"ARM_NON_DETERMINISTIC:hashes={list(unique_hashes)}")
-            elif unique_hashes[0] != baseline_ref_hash:
-                bit_exact_ok = False
-                gate_failures.append(
-                    f"BIT_EXACT_MISMATCH:expected={baseline_ref_hash},got={unique_hashes[0]}"
-                )
-            else:
-                bit_exact_ok = True
+            bit_exact_ok = True
 
         pswpin_total = sum(o.vmstat.pswpin_delta for o in obs_list)
         pswpout_total = sum(o.vmstat.pswpout_delta for o in obs_list)
         pgmajfault_total = sum(o.vmstat.pgmajfault_delta for o in obs_list)
         zero_ssd_ok = bool(obs_list) and all(o.vmstat.zero_ssd_ok for o in obs_list)
         if not zero_ssd_ok:
-            gate_failures.append(
-                f"ZERO_SSD_VIOLATION:pswpin_delta={pswpin_total},pswpout_delta={pswpout_total}"
-            )
+            gate_failures.append(f"ZERO_SSD_VIOLATION:pswpin_delta={pswpin_total},pswpout_delta={pswpout_total}")
 
         if arm.is_baseline:
             decode_delta = 0.0 if decode_median is not None else None
@@ -803,19 +910,17 @@ def aggregate_ab_results(
             prefill_delta = _abs_delta(prefill_median, base_prefill_median)
             prefill_delta_pct = _pct_delta(prefill_median, base_prefill_median)
 
-        if gate_failures:
-            verdict = VERDICT_REJECT
-        elif arm.is_baseline:
-            verdict = VERDICT_BASELINE
-        elif decode_delta_pct is None:
-            verdict = VERDICT_REJECT
+        if not gate_failures and not arm.is_baseline and decode_delta_pct is None:
             gate_failures.append("MISSING_BASELINE_COMPARISON")
-        elif decode_delta_pct >= min_gain_pct:
-            verdict = VERDICT_PROMOTE
-        elif decode_delta_pct <= max_regression_pct:
-            verdict = VERDICT_ROLLBACK
-        else:
-            verdict = VERDICT_HOLD
+
+        verdict = classify_delta_verdict(
+            decode_delta_pct,
+            min_gain_pct=min_gain_pct,
+            max_regression_pct=max_regression_pct,
+            has_hard_failure=bool(gate_failures),
+            is_baseline=arm.is_baseline,
+            hard_verdict=VERDICT_REJECT,
+        )
 
         summaries.append(
             ArmSummary(
@@ -848,15 +953,18 @@ def aggregate_ab_results(
 
     all_bit_exact = all(s.bit_exact_ok for s in summaries)
     all_zero_ssd = all(s.zero_ssd_ok for s in summaries)
-    all_runs_succeeded = all(s.all_runs_ok for s in summaries)
-    all_gates_passed = all_bit_exact and all_zero_ssd and all_runs_succeeded and all(
-        s.verdict != VERDICT_REJECT for s in summaries
+    all_gates_passed = (
+        all_bit_exact
+        and all_zero_ssd
+        and all(s.all_runs_ok for s in summaries)
+        and all(s.verdict != VERDICT_REJECT for s in summaries)
     )
 
     return {
         "baseline_output_sha256": baseline_ref_hash,
         "baseline_decode_tok_s_median": base_decode_median,
         "baseline_prefill_tok_s_median": base_prefill_median,
+        "baseline_cache_hit": baseline_cache_hit,
         "all_bit_exact": all_bit_exact,
         "all_zero_ssd": all_zero_ssd,
         "all_gates_passed": all_gates_passed,
@@ -872,15 +980,8 @@ def _default_subprocess_runner(
     timeout_s: float,
 ) -> Tuple[int, str, str, float]:
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        list(command),
-        env=dict(env),
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-    )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    return proc.returncode, proc.stdout, proc.stderr, elapsed_ms
+    proc = subprocess.run(list(command), env=dict(env), capture_output=True, text=True, timeout=timeout_s)
+    return proc.returncode, proc.stdout, proc.stderr, (time.perf_counter() - t0) * 1000.0
 
 
 def _evaluate_early_prune_reason(
@@ -889,6 +990,9 @@ def _evaluate_early_prune_reason(
     baseline_ref_hash: Optional[str],
     baseline_ref_decode: Optional[float],
     prune_regress_pct: float,
+    early_prune: bool = True,
+    adaptive_screen: bool = False,
+    screen_min_gain_pct: float = DEFAULT_SCREEN_MIN_GAIN_PCT,
 ) -> Optional[str]:
     """Return a non-empty prune reason if run 1 of a candidate arm should be pruned early."""
     reasons: List[str] = []
@@ -904,8 +1008,10 @@ def _evaluate_early_prune_reason(
         reasons.append("MISSING_DECODE_TOK_S")
     elif baseline_ref_decode is not None and baseline_ref_decode > 0.0:
         delta_pct = ((obs.decode_tok_s - baseline_ref_decode) / baseline_ref_decode) * 100.0
-        if delta_pct < -abs(prune_regress_pct):
+        if early_prune and delta_pct < -abs(prune_regress_pct):
             reasons.append(f"DECODE_REGRESSION:{delta_pct:.2f}%<-{abs(prune_regress_pct):.2f}%")
+        elif adaptive_screen and delta_pct < screen_min_gain_pct:
+            reasons.append(f"SCREEN_NO_POSITIVE_SIGNAL:{delta_pct:.2f}%<{screen_min_gain_pct:.2f}%")
     return ";".join(reasons) if reasons else None
 
 
@@ -925,10 +1031,12 @@ def execute_paired_ab(
     vmstat_reader: Optional[Callable[[Path], VmstatSnapshot]] = None,
     early_prune: bool = False,
     prune_regress_pct: float = DEFAULT_PRUNE_REGRESS_PCT,
+    adaptive_screen: bool = False,
+    screen_min_gain_pct: float = DEFAULT_SCREEN_MIN_GAIN_PCT,
     resumed_observations: Optional[Mapping[str, Sequence[RunObservation]]] = None,
     pruned_arms_out: Optional[Dict[str, str]] = None,
 ) -> List[RunObservation]:
-    """Execute the paired A/B schedule and return per-run observations."""
+    """Execute the paired A/B schedule (with optional 2-stage adaptive screening) and return observations."""
     exec_fn = runner or _default_subprocess_runner
     read_vm = vmstat_reader or read_vmstat
     resumed_map = resumed_observations or {}
@@ -1002,12 +1110,15 @@ def execute_paired_ab(
                     baseline_ref_hash = obs.output_sha256
                 if obs.decode_tok_s is not None:
                     baseline_ref_decode = obs.decode_tok_s
-            elif not arm.is_baseline and early_prune and runs > 1 and run_index == 1:
+            elif not arm.is_baseline and (early_prune or adaptive_screen) and runs > 1 and run_index == 1:
                 reason = _evaluate_early_prune_reason(
                     obs,
                     baseline_ref_hash=baseline_ref_hash,
                     baseline_ref_decode=baseline_ref_decode,
                     prune_regress_pct=prune_regress_pct,
+                    early_prune=early_prune,
+                    adaptive_screen=adaptive_screen,
+                    screen_min_gain_pct=screen_min_gain_pct,
                 )
                 if reason is not None:
                     pruned_arms[arm.name] = reason
@@ -1017,32 +1128,52 @@ def execute_paired_ab(
     return observations
 
 
-def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    """Write JSON atomically via temp file + fsync + os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[str] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = fh.name
-            json.dump(payload, fh, indent=2, ensure_ascii=False)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
+def _build_report_config(
+    *,
+    model_path: str,
+    engine_path: str,
+    wave32_engine_path: Optional[str],
+    runs: int,
+    max_tokens: int,
+    timeout_s: float,
+    sprint: bool,
+    preset_arms: str,
+    arms_filter: Optional[str],
+    early_prune: bool,
+    prune_regress_pct: float,
+    adaptive_screen: bool,
+    screen_min_gain_pct: float,
+    resume_path: Optional[str],
+    baseline_cache_path: Optional[str],
+    ids: Optional[str],
+    ids_file: Optional[str],
+    prompt: Optional[str],
+    extra_args: Sequence[str],
+    vmstat_path: Path,
+) -> Dict[str, Any]:
+    return {
+        "model": model_path,
+        "engine": engine_path,
+        "wave32_engine": wave32_engine_path,
+        "runs": runs,
+        "max_tokens": max_tokens,
+        "timeout_s": timeout_s,
+        "sprint": sprint,
+        "preset_arms": preset_arms,
+        "arms_filter": arms_filter,
+        "early_prune": early_prune,
+        "prune_regress_pct": prune_regress_pct,
+        "adaptive_screen": adaptive_screen,
+        "screen_min_gain_pct": screen_min_gain_pct,
+        "resume": resume_path,
+        "baseline_cache": baseline_cache_path,
+        "ids": ids,
+        "ids_file": ids_file,
+        "prompt": prompt,
+        "extra_args": list(extra_args),
+        "vmstat_path": str(vmstat_path),
+        "cmake_wave32_flag": TARGET_PLATFORM["cmake_wave32_flag"],
+    }
 
 
 def build_dry_run_report(
@@ -1064,10 +1195,16 @@ def build_dry_run_report(
     arms_filter: Optional[str] = None,
     early_prune: bool = False,
     prune_regress_pct: float = DEFAULT_PRUNE_REGRESS_PCT,
+    adaptive_screen: bool = False,
+    screen_min_gain_pct: float = DEFAULT_SCREEN_MIN_GAIN_PCT,
     resume_path: Optional[str] = None,
     resumed_arms: Sequence[str] = (),
+    baseline_cache_path: Optional[str] = None,
+    baseline_cache_hit: bool = False,
+    skip_arms: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Produce a complete hardware-free dry-run plan report."""
+    effective_skip = list(dict.fromkeys([*resumed_arms, *skip_arms]))
     schedule = build_paired_schedule(
         arms,
         runs=runs,
@@ -1077,32 +1214,34 @@ def build_dry_run_report(
         ids_file=ids_file,
         prompt=prompt,
         extra_args=extra_args,
-        skip_arms=resumed_arms,
+        skip_arms=effective_skip,
     )
     return {
         "schema_version": SCHEMA_VERSION,
         "mode": "dry_run",
         "platform": dict(TARGET_PLATFORM),
-        "config": {
-            "model": model_path,
-            "engine": engine_path,
-            "wave32_engine": wave32_engine_path,
-            "runs": runs,
-            "max_tokens": max_tokens,
-            "timeout_s": timeout_s,
-            "sprint": sprint,
-            "preset_arms": preset_arms,
-            "arms_filter": arms_filter,
-            "early_prune": early_prune,
-            "prune_regress_pct": prune_regress_pct,
-            "resume": resume_path,
-            "ids": ids,
-            "ids_file": ids_file,
-            "prompt": prompt,
-            "extra_args": list(extra_args),
-            "vmstat_path": str(vmstat_path),
-            "cmake_wave32_flag": "-DSTRATA_HIP_WAVE32_KERNELS=ON",
-        },
+        "config": _build_report_config(
+            model_path=model_path,
+            engine_path=engine_path,
+            wave32_engine_path=wave32_engine_path,
+            runs=runs,
+            max_tokens=max_tokens,
+            timeout_s=timeout_s,
+            sprint=sprint,
+            preset_arms=preset_arms,
+            arms_filter=arms_filter,
+            early_prune=early_prune,
+            prune_regress_pct=prune_regress_pct,
+            adaptive_screen=adaptive_screen,
+            screen_min_gain_pct=screen_min_gain_pct,
+            resume_path=resume_path,
+            baseline_cache_path=baseline_cache_path,
+            ids=ids,
+            ids_file=ids_file,
+            prompt=prompt,
+            extra_args=extra_args,
+            vmstat_path=vmstat_path,
+        ),
         "gates": {
             "bit_exact_sha256": True,
             "zero_ssd_pswpin_delta": 0,
@@ -1111,6 +1250,7 @@ def build_dry_run_report(
         },
         "arms": [a.to_dict() for a in arms],
         "resumed_arms": list(resumed_arms),
+        "baseline_cache_hit": baseline_cache_hit,
         "paired_schedule": schedule,
         "total_invocations": len(schedule),
     }
@@ -1127,10 +1267,7 @@ def _print_summary_table(report: Mapping[str, Any]) -> None:
         for step in report["paired_schedule"]:
             env_str = " ".join(f"{k}={v}" for k, v in step["env_overrides"].items())
             cmd_str = " ".join(step["command"])
-            print(
-                f"  [{step['step']:02d}] run={step['run_index']} arm={step['arm_name']:<28} "
-                f"env {env_str} {cmd_str}"
-            )
+            print(f"  [{step['step']:02d}] run={step['run_index']} arm={step['arm_name']:<28} env {env_str} {cmd_str}")
         return
 
     agg = report["summary"]
@@ -1146,11 +1283,15 @@ def _print_summary_table(report: Mapping[str, Any]) -> None:
         delta_pct = arm_row["decode_tok_s_delta_pct"]
         med_str = f"{med:.2f}" if med is not None else "N/A"
         dp_str = f"{delta_pct:+.2f}%" if delta_pct is not None else "N/A"
-        tags: List[str] = []
-        if arm_row.get("pruned_early"):
-            tags.append("PRUNED_EARLY")
-        if arm_row.get("resumed"):
-            tags.append("RESUMED")
+        tags = [
+            tag
+            for cond, tag in (
+                (arm_row.get("pruned_early"), "PRUNED_EARLY"),
+                (arm_row.get("resumed"), "RESUMED"),
+                (arm_row["arm"].get("is_baseline") and agg.get("baseline_cache_hit"), "CACHED"),
+            )
+            if cond
+        ]
         tag_str = f" [{' '.join(tags)}]" if tags else ""
         print(
             f"  {name:<28} | median={med_str:>8} tok/s ({dp_str:>8}) | "
@@ -1169,144 +1310,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Paired A/B benchmark harness for RX 7800 XT (gfx1101, ROCm 10.2) opt-in upstream "
-            "optimizations (STRATA_HIP_MMVQ_IL=1, STRATA_PCIE_FAST_LINK=1, "
-            "STRATA_Q8_INPLACE=1, STRATA_HIP_BF16_SHORT_W32=1, "
-            "STRATA_HIP_MMVQ_IL_RDNA3=1, STRATA_SUFFIX_PREFILL_OVERLAP=1, "
-            "STRATA_QSA_VERIFY_FUSED=1, STRATA_SPEC_SAMPLING_COUPLING=1, "
-            "STRATA_TURBOQUANT_KV=1, -DSTRATA_HIP_WAVE32_KERNELS=ON) "
-            "with bit-exact SHA-256 and 0-SSD gating."
+            "optimizations with bit-exact SHA-256 and 0-SSD gating."
         )
     )
-    parser.add_argument(
-        "--model",
-        default="",
-        help="Path to model file (.mix or .gguf). Required unless --dry-run is set.",
-    )
-    parser.add_argument(
-        "--engine",
-        default=str(DEFAULT_ENGINE_REL),
-        help=f"Path to Strata engine binary (default: {DEFAULT_ENGINE_REL}).",
-    )
-    parser.add_argument(
-        "--wave32-engine",
-        default=None,
-        help=(
-            "Optional path to a second Strata engine binary built with "
-            "-DSTRATA_HIP_WAVE32_KERNELS=ON to include Wave32 binary A/B arms."
-        ),
-    )
-    parser.add_argument(
-        "--runs",
-        type=int,
-        default=None,
-        help=f"Number of paired repetitions per arm (default: {DEFAULT_RUNS}, or {SPRINT_RUNS} with --sprint).",
-    )
-    parser.add_argument(
-        "--max-tokens",
-        type=int,
-        default=None,
-        help=f"Max tokens to generate per run (default: {DEFAULT_MAX_TOKENS}, or {SPRINT_MAX_TOKENS} with --sprint).",
-    )
-    parser.add_argument(
-        "--ids",
-        default=DEFAULT_IDS,
-        help=f"Comma-separated prompt token IDs for deterministic greedy run (default: {DEFAULT_IDS}).",
-    )
-    parser.add_argument(
-        "--ids-file",
-        default=None,
-        help="Optional file containing prompt token IDs (overrides --ids).",
-    )
-    parser.add_argument(
-        "--prompt",
-        default=None,
-        help="Optional text prompt (used for non-mix engines when provided).",
-    )
-    parser.add_argument(
-        "--extra-arg",
-        action="append",
-        default=[],
-        help="Additional argument passed through to the engine binary (repeatable).",
-    )
-    parser.add_argument(
-        "--timeout-s",
-        type=float,
-        default=None,
-        help=f"Per-run subprocess timeout in seconds (default: {DEFAULT_TIMEOUT_S}, or {SPRINT_TIMEOUT_S} with --sprint).",
-    )
-    parser.add_argument(
-        "--vmstat-path",
-        type=Path,
-        default=Path("/proc/vmstat"),
-        help="Path to vmstat counter file (default: /proc/vmstat).",
-    )
-    parser.add_argument(
-        "--min-gain-pct",
-        type=float,
-        default=DEFAULT_MIN_GAIN_PCT,
-        help=f"Minimum median decode tok/s gain %% for PROMOTE verdict (default: {DEFAULT_MIN_GAIN_PCT}).",
-    )
-    parser.add_argument(
-        "--max-regression-pct",
-        type=float,
-        default=DEFAULT_MAX_REGRESSION_PCT,
-        help=f"Regression %% threshold for ROLLBACK verdict (default: {DEFAULT_MAX_REGRESSION_PCT}).",
-    )
-    parser.add_argument(
-        "--out-json",
-        type=Path,
-        default=DEFAULT_OUT_JSON,
-        help=f"Output JSON report path (default: {DEFAULT_OUT_JSON}).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print and write the paired A/B plan without executing engine binaries or reading /proc/vmstat.",
-    )
-    parser.add_argument(
-        "--sprint",
-        action="store_true",
-        help=(
-            f"1/10th physical-machine time mode: sets runs={SPRINT_RUNS}, max_tokens={SPRINT_MAX_TOKENS}, "
-            f"timeout_s={SPRINT_TIMEOUT_S}, enables --early-prune, and defaults --preset-arms to sprint "
-            "(unless explicitly overridden)."
-        ),
-    )
-    parser.add_argument(
-        "--preset-arms",
-        choices=("all", "sprint", "r47"),
-        default=None,
-        help=(
-            "Predefined arm subset: all (all 11 arms, default), "
-            "sprint (baseline + qsa_verify_fused, spec_sampling_coupling, q8_inplace), "
-            "or r47 (baseline + 4 R44/R47 arms)."
-        ),
-    )
-    parser.add_argument(
-        "--arms",
-        default=None,
-        help="Comma-separated list of arm names to benchmark (baseline is always included; overrides --preset-arms).",
-    )
-    parser.add_argument(
-        "--early-prune",
-        action="store_true",
-        help=(
-            "When runs > 1, skip remaining runs for any candidate arm whose run 1 fails bit-exact, "
-            "triggers SSD spill, exits non-zero, or regresses decode tok/s beyond --prune-regress-pct."
-        ),
-    )
-    parser.add_argument(
-        "--prune-regress-pct",
-        type=float,
-        default=DEFAULT_PRUNE_REGRESS_PCT,
-        help=f"Decode tok/s regression %% threshold for --early-prune (default: {DEFAULT_PRUNE_REGRESS_PCT}).",
-    )
-    parser.add_argument(
-        "--resume",
-        type=Path,
-        default=None,
-        help="Path to a prior JSON report; skip re-running already-completed arms whose env matches.",
-    )
+    parser.add_argument("--model", default="", help="Path to model file (.mix or .gguf). Required unless --dry-run is set.")
+    parser.add_argument("--engine", default=str(DEFAULT_ENGINE_REL), help=f"Path to Strata engine binary (default: {DEFAULT_ENGINE_REL}).")
+    parser.add_argument("--wave32-engine", default=None, help="Optional second Strata engine built with -DSTRATA_HIP_WAVE32_KERNELS=ON.")
+    parser.add_argument("--runs", type=int, default=None, help=f"Paired repetitions per arm (default: {DEFAULT_RUNS}, or {SPRINT_RUNS} with --sprint).")
+    parser.add_argument("--max-tokens", type=int, default=None, help=f"Max tokens per run (default: {DEFAULT_MAX_TOKENS}, or {SPRINT_MAX_TOKENS} with --sprint).")
+    parser.add_argument("--ids", default=DEFAULT_IDS, help=f"Comma-separated prompt token IDs (default: {DEFAULT_IDS}).")
+    parser.add_argument("--ids-file", default=None, help="Optional file containing prompt token IDs (overrides --ids).")
+    parser.add_argument("--prompt", default=None, help="Optional text prompt (used for non-mix engines when provided).")
+    parser.add_argument("--extra-arg", action="append", default=[], help="Additional argument passed through to the engine binary (repeatable).")
+    parser.add_argument("--timeout-s", type=float, default=None, help=f"Per-run subprocess timeout in seconds (default: {DEFAULT_TIMEOUT_S}, or {SPRINT_TIMEOUT_S} with --sprint).")
+    parser.add_argument("--vmstat-path", type=Path, default=Path("/proc/vmstat"), help="Path to vmstat counter file (default: /proc/vmstat).")
+    parser.add_argument("--min-gain-pct", type=float, default=DEFAULT_MIN_GAIN_PCT, help=f"Minimum median decode tok/s gain %% for PROMOTE verdict (default: {DEFAULT_MIN_GAIN_PCT}).")
+    parser.add_argument("--max-regression-pct", type=float, default=DEFAULT_MAX_REGRESSION_PCT, help=f"Regression %% threshold for ROLLBACK verdict (default: {DEFAULT_MAX_REGRESSION_PCT}).")
+    parser.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON, help=f"Output JSON report path (default: {DEFAULT_OUT_JSON}).")
+    parser.add_argument("--dry-run", action="store_true", help="Print and write the paired A/B plan without executing engine binaries.")
+    parser.add_argument("--sprint", action="store_true", help=f"1/10th physical-machine time mode: runs={SPRINT_RUNS}, max_tokens={SPRINT_MAX_TOKENS}, timeout_s={SPRINT_TIMEOUT_S}, enables --early-prune and --adaptive-screen, defaults --preset-arms to sprint.")
+    parser.add_argument("--preset-arms", choices=tuple(PRESET_ARMS.keys()), default=None, help="Predefined arm subset: all (11 arms), sprint (4 arms), or r47 (5 arms).")
+    parser.add_argument("--arms", default=None, help="Comma-separated list of arm names (baseline always included; overrides --preset-arms).")
+    parser.add_argument("--early-prune", action="store_true", help="When runs > 1, skip remaining runs for candidate arms failing gates or regressing beyond --prune-regress-pct on run 1.")
+    parser.add_argument("--prune-regress-pct", type=float, default=DEFAULT_PRUNE_REGRESS_PCT, help=f"Decode tok/s regression %% threshold for --early-prune (default: {DEFAULT_PRUNE_REGRESS_PCT}).")
+    parser.add_argument("--adaptive-screen", action="store_true", help="2-stage adaptive screening: run 1 screening pass per candidate arm and prune arms failing gates or < --screen-min-gain-pct before confirmation runs 2..N (enabled by default in --sprint).")
+    parser.add_argument("--screen-min-gain-pct", type=float, default=DEFAULT_SCREEN_MIN_GAIN_PCT, help=f"Minimum run-1 decode tok/s gain %% required to advance to confirmation runs 2..N in --adaptive-screen (default: {DEFAULT_SCREEN_MIN_GAIN_PCT}).")
+    parser.add_argument("--baseline-cache", type=Path, default=None, help="Path to JSON cache storing verified baseline hash + median tok/s keyed by (engine_sha256, model_path_stat, ids, max_tokens).")
+    parser.add_argument("--resume", type=Path, default=None, help="Path to a prior JSON report; skip re-running already-completed arms whose env matches.")
     return parser
 
 
@@ -1321,13 +1351,10 @@ def main(
 
     sprint_mode = bool(args.sprint)
     runs = args.runs if args.runs is not None else (SPRINT_RUNS if sprint_mode else DEFAULT_RUNS)
-    max_tokens = (
-        args.max_tokens if args.max_tokens is not None else (SPRINT_MAX_TOKENS if sprint_mode else DEFAULT_MAX_TOKENS)
-    )
-    timeout_s = (
-        args.timeout_s if args.timeout_s is not None else (SPRINT_TIMEOUT_S if sprint_mode else DEFAULT_TIMEOUT_S)
-    )
+    max_tokens = args.max_tokens if args.max_tokens is not None else (SPRINT_MAX_TOKENS if sprint_mode else DEFAULT_MAX_TOKENS)
+    timeout_s = args.timeout_s if args.timeout_s is not None else (SPRINT_TIMEOUT_S if sprint_mode else DEFAULT_TIMEOUT_S)
     early_prune = bool(args.early_prune or sprint_mode)
+    adaptive_screen = bool(args.adaptive_screen or sprint_mode)
     preset_arms = (
         args.preset_arms
         if args.preset_arms is not None
@@ -1362,11 +1389,45 @@ def main(
             args.resume,
             arms,
             required_runs=runs,
-            allow_pruned=early_prune,
+            allow_pruned=(early_prune or adaptive_screen),
         )
         pruned_arms.update(resumed_pruned)
 
     resumed_arm_names = sorted(resumed_obs.keys())
+
+    # Optional verified baseline cache lookup
+    baseline_arm = next(a for a in arms if a.is_baseline)
+    baseline_cache_hit = False
+    cache_key_digest: Optional[str] = None
+    cache_key_fields: Optional[Dict[str, Any]] = None
+    exec_preloaded_obs: Dict[str, List[RunObservation]] = dict(resumed_obs)
+
+    if args.baseline_cache is not None:
+        cache_key_digest, cache_key_fields = build_baseline_cache_key(
+            engine_path=baseline_arm.engine_path,
+            model_path=model_path,
+            ids=args.ids,
+            max_tokens=max_tokens,
+            ids_file=args.ids_file,
+            prompt=args.prompt,
+            extra_args=args.extra_arg,
+        )
+        if baseline_arm.name not in exec_preloaded_obs:
+            cached_entry = load_baseline_cache_entry(args.baseline_cache, cache_key_digest)
+            if cached_entry is not None:
+                baseline_cache_hit = True
+                base_cmd = build_engine_command(
+                    baseline_arm.engine_path,
+                    model_path,
+                    max_tokens=max_tokens,
+                    ids=args.ids,
+                    ids_file=args.ids_file,
+                    prompt=args.prompt,
+                    extra_args=args.extra_arg,
+                )
+                exec_preloaded_obs[baseline_arm.name] = [
+                    baseline_observation_from_cache(baseline_arm, cached_entry, base_cmd)
+                ]
 
     if args.dry_run:
         report = build_dry_run_report(
@@ -1387,8 +1448,13 @@ def main(
             arms_filter=args.arms,
             early_prune=early_prune,
             prune_regress_pct=args.prune_regress_pct,
+            adaptive_screen=adaptive_screen,
+            screen_min_gain_pct=args.screen_min_gain_pct,
             resume_path=str(args.resume) if args.resume else None,
             resumed_arms=resumed_arm_names,
+            baseline_cache_path=str(args.baseline_cache) if args.baseline_cache else None,
+            baseline_cache_hit=baseline_cache_hit,
+            skip_arms=(baseline_arm.name,) if baseline_cache_hit else (),
         )
         if args.out_json:
             write_json_atomic(args.out_json, report)
@@ -1410,7 +1476,9 @@ def main(
         vmstat_reader=vmstat_reader,
         early_prune=early_prune,
         prune_regress_pct=args.prune_regress_pct,
-        resumed_observations=resumed_obs,
+        adaptive_screen=adaptive_screen,
+        screen_min_gain_pct=args.screen_min_gain_pct,
+        resumed_observations=exec_preloaded_obs,
         pruned_arms_out=pruned_arms,
     )
     summary = aggregate_ab_results(
@@ -1420,31 +1488,62 @@ def main(
         max_regression_pct=args.max_regression_pct,
         pruned_arms=pruned_arms,
         resumed_arms=resumed_arm_names,
+        baseline_cache_hit=baseline_cache_hit,
     )
+
+    # Save verified baseline to cache on miss
+    if (
+        args.baseline_cache is not None
+        and not baseline_cache_hit
+        and cache_key_digest is not None
+        and cache_key_fields is not None
+    ):
+        base_row = next((r for r in summary["arms"] if r["arm"]["is_baseline"]), None)
+        if (
+            base_row is not None
+            and base_row["verdict"] == VERDICT_BASELINE
+            and base_row["bit_exact_ok"]
+            and base_row["zero_ssd_ok"]
+            and base_row["all_runs_ok"]
+            and base_row["output_sha256"]
+            and base_row["decode_tok_s_median"] is not None
+        ):
+            save_baseline_cache_entry(
+                args.baseline_cache,
+                cache_key_digest,
+                cache_key_fields,
+                output_sha256=base_row["output_sha256"],
+                decode_tok_s_median=float(base_row["decode_tok_s_median"]),
+                prefill_tok_s_median=base_row["prefill_tok_s_median"],
+                runs_completed=int(base_row["runs_completed"]),
+            )
+
     report = {
         "schema_version": SCHEMA_VERSION,
         "mode": "execute",
         "platform": dict(TARGET_PLATFORM),
-        "config": {
-            "model": model_path,
-            "engine": args.engine,
-            "wave32_engine": args.wave32_engine,
-            "runs": runs,
-            "max_tokens": max_tokens,
-            "timeout_s": timeout_s,
-            "sprint": sprint_mode,
-            "preset_arms": preset_arms,
-            "arms_filter": args.arms,
-            "early_prune": early_prune,
-            "prune_regress_pct": args.prune_regress_pct,
-            "resume": str(args.resume) if args.resume else None,
-            "ids": args.ids,
-            "ids_file": args.ids_file,
-            "prompt": args.prompt,
-            "extra_args": list(args.extra_arg),
-            "vmstat_path": str(args.vmstat_path),
-            "cmake_wave32_flag": "-DSTRATA_HIP_WAVE32_KERNELS=ON",
-        },
+        "config": _build_report_config(
+            model_path=model_path,
+            engine_path=args.engine,
+            wave32_engine_path=args.wave32_engine,
+            runs=runs,
+            max_tokens=max_tokens,
+            timeout_s=timeout_s,
+            sprint=sprint_mode,
+            preset_arms=preset_arms,
+            arms_filter=args.arms,
+            early_prune=early_prune,
+            prune_regress_pct=args.prune_regress_pct,
+            adaptive_screen=adaptive_screen,
+            screen_min_gain_pct=args.screen_min_gain_pct,
+            resume_path=str(args.resume) if args.resume else None,
+            baseline_cache_path=str(args.baseline_cache) if args.baseline_cache else None,
+            ids=args.ids,
+            ids_file=args.ids_file,
+            prompt=args.prompt,
+            extra_args=args.extra_arg,
+            vmstat_path=args.vmstat_path,
+        ),
         "summary": summary,
         "observations": [o.to_dict() for o in observations],
     }

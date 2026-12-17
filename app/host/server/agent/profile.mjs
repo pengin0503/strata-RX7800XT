@@ -18,7 +18,7 @@
  * the profile file, a prompt, or a log.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { closeSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { standardPreset } from './preset.mjs';
@@ -27,6 +27,26 @@ import { BUDGETS, isPrivateHost } from './llm-shape.mjs';
 import { DDG_PROVIDER_ID } from '../web-search-ddg.mjs';
 
 const PROTOCOL = { 'openai-chat': 'openai-completions', 'openai-responses': 'openai-responses', anthropic: 'anthropic-messages' };
+
+const NULL_BYTE_RE = /\0/g;
+const DASH_RE = /-/g;
+const SLUG_NON_ALNUM_RE = /[^a-z0-9]+/g;
+const SLUG_EDGE_DASH_RE = /^-+|-+$/g;
+const OPENROUTER_HOST_RE = /(^|\.)openrouter\.ai$/i;
+const HY4_FLASH_RE = /^hy4-flash/i;
+const INKLING_MINI_RE = /^inkling-2-mini/i;
+const DISABLE_MODEL_INVOCATION_RE = /^disable-model-invocation:\s*true\b/mi;
+const TRAILING_V1_RE = /\/v1\/?$/;
+const JS_TOKEN_RE = /"@@JS:([A-Za-z0-9_.]+)@@"/g;
+const KEYED_SEARCH_PROVIDERS = new Set(['exa', 'perplexity', 'deepseek']);
+const SHAPED_BUDGETS = Object.freeze([0, ...BUDGETS]);
+const SKILL_HEAD_BUF = Buffer.allocUnsafe(2400);
+
+const stripNulls = value => {
+  const s = String(value);
+  return s.includes('\0') ? s.replace(NULL_BYTE_RE, '') : s;
+};
+const posNum = v => (v === null || v === undefined || v === '' || typeof v === 'boolean') ? NaN : Number(v);
 
 /** A conservative window for an API model whose connection does not report one. */
 export const ASSUMED_API_CONTEXT = 128_000;
@@ -44,6 +64,16 @@ export const MODE_PRESETS = Object.freeze({
   bypass: { key: 'strata-bypass', sandbox: 'danger-full-access', approval: 'never', name: 'Bypass', description: 'Full access without approval prompts. Files and commands anywhere on this computer run without asking.' },
 });
 export const DEFAULT_MODE = 'manual';
+const PERMISSION_PRESETS_ENTRY = Object.freeze({
+  id: 'permission',
+  config: Object.freeze({
+    presets: Object.freeze(Object.fromEntries(Object.values(MODE_PRESETS).map(({ key, sandbox, approval, name, description }) => [key, { sandbox, approval, name, description }]))),
+    defaultPreset: MODE_PRESETS[DEFAULT_MODE].key,
+  }),
+});
+const DISABLED_SESSION_TITLE_ENTRY = Object.freeze({ id: 'session-title-llm', disabled: true });
+const DISABLED_OFFICE_TO_PDF_ENTRY = Object.freeze({ id: 'office-to-pdf', disabled: true });
+
 /** Helper agents running at once when no local engine sets the limit (the Harness's own default). */
 export const DEFAULT_API_HELPERS = 8;
 /**
@@ -84,47 +114,64 @@ const NO_TOOLS_SETTINGS = Object.freeze({ off: new Set(), search: { provider: 'b
  * carries `!!js process.env.<NAME>` and the value travels in the agent process's environment (returned in `env`).
  */
 export function mcpRows(servers, env, skipped = []) {
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return [];
   const rows = [];
   const ids = new Set();
+  const hasEnv = Boolean(env && typeof env === 'object');
+  const envTimeoutNum = posNum(process.env.STRATA_MCP_TIMEOUT_MS);
+  const envTimeoutMs = Number.isFinite(envTimeoutNum) && envTimeoutNum > 0
+    ? Math.round(envTimeoutNum)
+    : undefined;
   let index = 0;
-  const serverEntries = servers && typeof servers === 'object' && !Array.isArray(servers) ? Object.entries(servers) : [];
-  for (const [name, server] of serverEntries) {
+  for (const [name, server] of Object.entries(servers)) {
     if (!server || typeof server !== 'object' || Array.isArray(server) || server.disabled === true) continue;       // switched off on purpose: not an error
     // A server that cannot be wired is REPORTED (T6): the model never sees its tools, and a silent drop looked like "the tool does not work".
     if (!validMcpName(name)) { skipped.push({ name, why: 'name' }); continue; }
-    const command = server.command ? String(server.command).replace(/\0/g, '').trim() : '';
-    const url = server.url ? String(server.url).replace(/\0/g, '').trim() : '';
+    const command = server.command ? stripNulls(server.command).trim() : '';
+    const url = server.url ? stripNulls(server.url).trim() : '';
     if (!command && !url) { skipped.push({ name, why: 'address' }); continue; }
-    if (ids.has(`mcp-${slug(name)}`)) { skipped.push({ name, why: 'duplicate' }); continue; }
-    ids.add(`mcp-${slug(name)}`);
+    const id = `mcp-${slug(name)}`;
+    if (ids.has(id)) { skipped.push({ name, why: 'duplicate' }); continue; }
+    ids.add(id);
     const token = (kind, key, value) => {
-      const variable = `STRATA_MCP_${index}_${kind}_${slug(key).replace(/-/g, '_').toUpperCase()}`;
-      if (env && typeof env === 'object') env[variable] = String(value ?? '').replace(/\0/g, '');
+      const variable = `STRATA_MCP_${index}_${kind}_${slug(key).replace(DASH_RE, '_').toUpperCase()}`;
+      if (hasEnv) env[variable] = stripNulls(value ?? '');
       return `@@JS:process.env.${variable}@@`;
     };
-    const posNum = v => (v === null || v === undefined || v === '' || typeof v === 'boolean') ? NaN : Number(v);
-    const rawTimeoutSec = server.timeoutSec ?? server.timeout_s ?? server.timeout;
-    const envTimeoutNum = posNum(process.env.STRATA_MCP_TIMEOUT_MS);
-    const envTimeoutMs = Number.isFinite(envTimeoutNum) && envTimeoutNum > 0
-      ? Math.round(envTimeoutNum)
-      : undefined;
-    const rawTimeoutNum = posNum(rawTimeoutSec);
+    const rawTimeoutNum = posNum(server.timeoutSec ?? server.timeout_s ?? server.timeout);
     const toolCallTimeoutNum = posNum(server.toolCallTimeoutMs);
     const timeoutMs = Number.isFinite(rawTimeoutNum) && rawTimeoutNum > 0
       ? Math.round(rawTimeoutNum * 1000)
       : (Number.isFinite(toolCallTimeoutNum) && toolCallTimeoutNum > 0 ? Math.round(toolCallTimeoutNum) : envTimeoutMs);
-    const cleanCwd = server.cwd ? String(server.cwd).replace(/\0/g, '').trim() : '';
-    const serverEnv = server.env && typeof server.env === 'object' && !Array.isArray(server.env) ? server.env : null;
-    const serverHeaders = server.headers && typeof server.headers === 'object' && !Array.isArray(server.headers) ? server.headers : null;
-    const config = {
-      serverName: name,
-      ...(timeoutMs ? { toolCallTimeoutMs: timeoutMs } : {}),
-      ...(command
-        ? { transport: 'stdio', command, args: Array.isArray(server.args) ? server.args.map(a => String(a).replace(/\0/g, '')) : [], ...(cleanCwd ? { cwd: cleanCwd } : {}),
-          ...(serverEnv && Object.keys(serverEnv).length ? { env: Object.fromEntries(Object.entries(serverEnv).map(([k, v]) => [k, token('E', k, v)])) } : {}) }
-        : { transport: 'streamable-http', url, ...(serverHeaders && Object.keys(serverHeaders).length ? { headers: Object.fromEntries(Object.entries(serverHeaders).map(([k, v]) => [k, token('H', k, v)])) } : {}) }),
-    };
-    rows.push({ id: `mcp-${slug(name)}`, name: '@deepseek-ai/dsh-mcp-client', config });
+    const config = { serverName: name };
+    if (timeoutMs) config.toolCallTimeoutMs = timeoutMs;
+    if (command) {
+      config.transport = 'stdio';
+      config.command = command;
+      config.args = Array.isArray(server.args) ? server.args.map(stripNulls) : [];
+      const cleanCwd = server.cwd ? stripNulls(server.cwd).trim() : '';
+      if (cleanCwd) config.cwd = cleanCwd;
+      if (server.env && typeof server.env === 'object' && !Array.isArray(server.env)) {
+        const entries = Object.entries(server.env);
+        if (entries.length) {
+          const envMap = {};
+          for (const [k, v] of entries) envMap[k] = token('E', k, v);
+          config.env = envMap;
+        }
+      }
+    } else {
+      config.transport = 'streamable-http';
+      config.url = url;
+      if (server.headers && typeof server.headers === 'object' && !Array.isArray(server.headers)) {
+        const entries = Object.entries(server.headers);
+        if (entries.length) {
+          const headerMap = {};
+          for (const [k, v] of entries) headerMap[k] = token('H', k, v);
+          config.headers = headerMap;
+        }
+      }
+    }
+    rows.push({ id, name: '@deepseek-ai/dsh-mcp-client', config });
     index += 1;
   }
   return rows;
@@ -139,26 +186,33 @@ const SKIPPED_TEXT = {
   address: 'These tool servers were left out because they have no program or web address: {0}.',
   duplicate: 'These tool servers were left out because another one has almost the same name: {0}.',
 };
+const SKIPPED_KEYS = Object.freeze(Object.keys(SKIPPED_TEXT));
 export function mcpSkippedNotices(skipped) {
+  if (!Array.isArray(skipped) || skipped.length === 0) return [];
+  const grouped = { name: [], address: [], duplicate: [] };
+  for (const s of skipped) {
+    if (s && Object.hasOwn(grouped, s.why)) grouped[s.why].push(String(s.name).slice(0, 40));
+  }
   const out = [];
-  for (const why of Object.keys(SKIPPED_TEXT)) {
-    const names = (Array.isArray(skipped) ? skipped : []).filter(s => s && s.why === why).map(s => String(s.name).slice(0, 40));
-    if (names.length) out.push({ code: `mcp-skipped-${why}-${names.join(',')}`.slice(0, 160), message: SKIPPED_TEXT[why].replace('{0}', names.join(', ')) });
+  for (const why of SKIPPED_KEYS) {
+    const names = grouped[why];
+    if (names.length) {
+      out.push({
+        code: `mcp-skipped-${why}-${names.join(',')}`.slice(0, 160),
+        message: SKIPPED_TEXT[why].replace('{0}', names.join(', ')),
+      });
+    }
   }
   return out;
 }
 
-const slug = value => String(value).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'x';
+const slug = value => String(value).toLowerCase().replace(SLUG_NON_ALNUM_RE, '-').replace(SLUG_EDGE_DASH_RE, '').slice(0, 24) || 'x';
 
 /** Identity of one route's wire configuration, secret included by hash only. */
 function fingerprint(provider, secret) {
   return createHash('sha256').update(JSON.stringify(provider)).update('|').update(secret ?? '').digest('hex').slice(0, 16);
 }
 
-/**
- * Output budget for an API model, whose real limit the app does not know: a quarter of the window, between 1K and 8K.
- * (A local model has its own, much larger budget: `localOutputBudget`.)
- */
 /**
  * Output budget for a LOCAL model: nearly the whole window, so a thinking model is never cut off mid-thought by the app's own
  * limit (it was 8192, which stopped big coding answers at exactly 8192 tokens). The engine clamps the request to what is left
@@ -260,7 +314,7 @@ export const DEEPSEEK_EFFORTS = Object.freeze({ off: 'none', low: 'low', medium:
 const EFFORT_API_LEVELS = Object.freeze({ ...LOCAL_EFFORTS, off: 'none' });
 export const REASONING_FORMATS = Object.freeze(['auto', 'default', 'strata', 'deepseek', 'effort']);
 /** Whether a connection is OpenRouter (the catalog entry, or its address), whatever address it is reached at. */
-export const isOpenRouter = conn => conn?.provider === 'openrouter' || (() => { try { return /(^|\.)openrouter\.ai$/i.test(new URL(conn.baseUrl).hostname); } catch { return false; } })();
+export const isOpenRouter = conn => conn?.provider === 'openrouter' || (() => { try { return OPENROUTER_HOST_RE.test(new URL(conn.baseUrl).hostname); } catch { return false; } })();
 export function connectionReasoningFormat(conn) {
   if (!conn || conn.protocol !== 'openai-chat') return 'default';
   if (conn.reasoningFormat && conn.reasoningFormat !== 'auto') return conn.reasoningFormat;
@@ -273,7 +327,7 @@ export function connectionReasoningEfforts(conn, model) {
   if (!conn || !model) return null;
   const format = connectionReasoningFormat(conn);
   if (model.reasoning === false || (model.reasoning !== true && conn.reasoningFormat !== format)) return null;
-  if (/^hy4-flash/i.test(String(model?.id ?? '')) && (format === 'strata' || format === 'effort')) return HY4_LOCAL_EFFORTS;
+  if (HY4_FLASH_RE.test(String(model?.id ?? '')) && (format === 'strata' || format === 'effort')) return HY4_LOCAL_EFFORTS;
   switch (format) {
     case 'strata': return LOCAL_EFFORTS;
     case 'openrouter': return OPENROUTER_EFFORTS;
@@ -305,14 +359,6 @@ export function outputBudget(context, maxOutput = null) {
 }
 
 /**
- * @param {object} input
- * @param {Array<{id:string,label?:string,baseUrl:string,modelId:string,context?:number,key?:string,vision?:boolean,slots?:number}>} input.local
- *        ready local instances; the first is the default route (`strata-local`)
- * @param {Array<{id:string,name:string,baseUrl:string,protocol:string,apiKey?:string,models:Array<{id:string,name?:string,contextMax?:number|null}>}>} input.connections
- * @returns {{patch:string, env:Record<string,string>, routes:Array, defaultRoute:object|null, signature:string}}
- */
-/** What a local model, or an OpenAI-style server on this network, takes for the thinking level (see the comment where a local route is built). */
-/**
  * "store" is OpenAI's own field (keep the request out of its stored completions). pi-ai sends store: false to every OpenAI-style server it
  * does not know as non-standard, and some refuse an unknown field: Google's Gemini endpoint answers 400 "Unknown name \"store\"" (#5903). Only
  * OpenAI's own address gets it; for every other address it is left out.
@@ -327,15 +373,28 @@ const THINKING_COMPAT = { supportsStore: false, thinkingFormat: 'chat-template',
 // the same request hides the missing answer and can take six model calls to report it.
 const AGENT_RETRY_POLICY = { mode: 'normal', retryableCodes: ['RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'], backoff: {} };
 
+function readHeadUtf8(filePath) {
+  const fd = openSync(filePath, 'r');
+  try {
+    const bytesRead = readSync(fd, SKILL_HEAD_BUF, 0, SKILL_HEAD_BUF.length, 0);
+    return SKILL_HEAD_BUF.toString('utf8', 0, bytesRead).slice(0, 600);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function hasEnabledSkills(skillsDir) {
-  if (typeof skillsDir !== 'string' || !skillsDir || skillsDir.includes('\0') || !existsSync(skillsDir)) return true;
+  if (typeof skillsDir !== 'string' || !skillsDir || skillsDir.includes('\0')) return true;
   try {
     for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const skillMd = join(skillsDir, entry.name, 'SKILL.md');
-      if (!existsSync(skillMd)) continue;
-      const head = readFileSync(skillMd, 'utf8').slice(0, 600);
-      if (!/^disable-model-invocation:\s*true\b/mi.test(head)) return true;
+      let head;
+      try {
+        head = readHeadUtf8(join(skillsDir, entry.name, 'SKILL.md'));
+      } catch {
+        continue;
+      }
+      if (!DISABLE_MODEL_INVOCATION_RE.test(head)) return true;
     }
     return false;
   } catch {
@@ -343,6 +402,13 @@ function hasEnabledSkills(skillsDir) {
   }
 }
 
+/**
+ * @param {object} input
+ * @param {Array<{id:string,label?:string,baseUrl:string,modelId:string,context?:number,key?:string,vision?:boolean,slots?:number}>} input.local
+ *        ready local instances; the first is the default route (`strata-local`)
+ * @param {Array<{id:string,name:string,baseUrl:string,protocol:string,apiKey?:string,models:Array<{id:string,name?:string,contextMax?:number|null}>}>} input.connections
+ * @returns {{patch:string, env:Record<string,string>, routes:Array, defaultRoute:object|null, signature:string}}
+ */
 export function buildProfile({ local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null, workingMemory = false, contextOptimizer = null, visualBrowser = null, cognitiveMemory = null } = {}) {
   const localList = Array.isArray(local) ? local.filter(i => i && typeof i === 'object') : [];
   const connList = Array.isArray(connections) ? connections.filter(c => c && typeof c === 'object') : [];
@@ -355,20 +421,25 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   const mcpEnv = {};
   // Helper agents: at least as many as the engine has request slots (a local model); API models take the Harness's own limit.
   let slots = 0;
+  const currentThresholdRatio = thresholdRatio();
+  const currentHeadroomFraction = headroomFraction();
   /** Per-model compaction timing (see compactionHeadroom). */
   const compaction = [];
   /** Where pressure compaction starts for each route and model, in tokens (read by plugins/strata-compaction.mjs, which leaves a range alone when a summary could not bring the conversation under it). */
   const compactionLimits = {};
   const addCompaction = (provider, model, window, out) => {
-    compaction.push({ provider, model, headroomTokens: compactionHeadroom(window, out), thresholdRatio: thresholdRatio() });
-    (compactionLimits[provider] ??= {})[model] = compactionThreshold(window, out);
+    const w = Number.isFinite(window) && window > 0 ? window : 32768;
+    const o = Number.isFinite(out) && out >= 0 ? out : 0;
+    const headroomTokens = Math.max(512, Math.min(65536, Math.floor(Math.max(0, w - o) * currentHeadroomFraction)));
+    compaction.push({ provider, model, headroomTokens, thresholdRatio: currentThresholdRatio });
+    (compactionLimits[provider] ??= {})[model] = Math.floor(Math.min(w * currentThresholdRatio, w - o - headroomTokens));
   };
   /** Routes the person's Response settings can reach: a copy of the provider whose address is this host's forwarding endpoint (see llm-shape.mjs). */
   const shapeTargets = {};
   function addShaped(route, def, realBase) {
     if (!proxyBase) return null;
     const keys = {};
-    for (const budget of [0, ...BUDGETS]) {
+    for (const budget of SHAPED_BUDGETS) {
       const key = `${route}~s${budget}`;
       providers[key] = { ...def, displayName: `${def.displayName} (with your response settings)`, baseURL: `${proxyBase}/${key}/v1`, ...(budget ? { headers: { ...(def.headers ?? {}), 'x-strata-budget': String(budget) } } : {}) };
       shapeTargets[key] = realBase;
@@ -378,16 +449,19 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     return keys;
   }
 
-  localList.forEach((inst, index) => {
+  for (let index = 0; index < localList.length; index++) {
+    const inst = localList[index];
     const route = index === 0 ? 'strata-local' : `strata-local-${slug(inst.id)}`;
     const keyEnv = `STRATA_LOCAL_KEY_${index}`;
     // pi-ai's OpenAI-compatible client insists on some key before it sends anything. A worker that
     // does not authenticate gets a fixed placeholder; one that does gets its real key, by reference.
     env[keyEnv] = inst.key || 'strata-local';
     const context = Number.isFinite(inst.context) && inst.context > 0 ? inst.context : 32768;
-    const isInklingModel = inst.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(String(inst.modelId ?? ''));
-    const isHy4Model = inst.arch === 'hy4flash' || /^hy4-flash/i.test(String(inst.modelId ?? ''));
-    providers[route] = {
+    const maxTokens = localOutputBudget(context);
+    const modelIdStr = String(inst.modelId ?? '');
+    const isInklingModel = inst.arch === 'inkling2_loop' || INKLING_MINI_RE.test(modelIdStr);
+    const isHy4Model = inst.arch === 'hy4flash' || HY4_FLASH_RE.test(modelIdStr);
+    const provider = {
       displayName: inst.label ? `Strata (local) ${inst.label}` : 'Strata (local)',
       api: 'openai-completions',
       baseURL: inst.baseUrl,
@@ -401,37 +475,56 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
       // Inkling-2-Mini thinks like the others (0.2.21): its thinking comes back as reasoning_content, and Off sends none.
       compat: THINKING_COMPAT,
       models: [{
-        id: inst.modelId, name: inst.label || inst.modelId, contextWindow: context, maxTokens: localOutputBudget(context),
+        id: inst.modelId, name: inst.label || inst.modelId, contextWindow: context, maxTokens,
         input: inst.vision ? ['text', 'image'] : ['text'],
         reasoning: true,
         reasoningEfforts: isHy4Model ? HY4_LOCAL_EFFORTS : isInklingModel ? INKLING_LOCAL_EFFORTS : LOCAL_EFFORTS,
       }],
     };
-    addCompaction(route, inst.modelId, context, localOutputBudget(context));
+    providers[route] = provider;
+    addCompaction(route, inst.modelId, context, maxTokens);
     slots = Math.max(slots, Number.isFinite(inst.slots) && inst.slots >= 1 ? Math.floor(inst.slots) : 1);
-    const shaped = addShaped(route, providers[route], inst.baseUrl);
-    routes.push({ route, fp: fingerprint(providers[route], env[keyEnv]), kind: 'local', connectionName: 'this computer', instanceId: inst.id, modelId: inst.modelId, arch: inst.arch ?? null, name: inst.label || inst.modelId, contextWindow: context, vision: !!inst.vision, ...(shaped ? { shaped } : {}) });
-  });
+    const shaped = addShaped(route, provider, inst.baseUrl);
+    routes.push({ route, fp: fingerprint(provider, env[keyEnv]), kind: 'local', connectionName: 'this computer', instanceId: inst.id, modelId: inst.modelId, arch: inst.arch ?? null, name: inst.label || inst.modelId, contextWindow: context, vision: !!inst.vision, ...(shaped ? { shaped } : {}) });
+  }
 
-  connList.forEach(conn => {
+  for (const conn of connList) {
     const protocol = PROTOCOL[conn.protocol];
-    if (!protocol) return;
-    const route = `api-${slug(conn.id).slice(0, 12)}`;
-    const keyEnv = `STRATA_API_KEY_${slug(conn.id).replace(/-/g, '_').toUpperCase().slice(0, 12)}`;
+    if (!protocol) continue;
+    const connSlug = slug(conn.id);
+    const route = `api-${connSlug.slice(0, 12)}`;
+    const keyEnv = `STRATA_API_KEY_${connSlug.replace(DASH_RE, '_').toUpperCase().slice(0, 12)}`;
     // A model server on this network that wants no key (llama.cpp, LM Studio, another Strata) still needs some value: the OpenAI-style client
     // refuses to send anything without one, and the person saw "the model rejected the credentials".
     const keyless = !conn.apiKey && protocol === 'openai-completions';
     if (conn.apiKey) env[keyEnv] = conn.apiKey;
     else if (keyless) env[keyEnv] = 'not-needed';
     let baseURL = String(conn.baseUrl ?? '');
-    if (protocol === 'anthropic-messages') baseURL = baseURL.replace(/\/v1\/?$/, '');
+    if (protocol === 'anthropic-messages') baseURL = baseURL.replace(TRAILING_V1_RE, '');
     const format = connectionReasoningFormat(conn);
     // A private address may opt into local forwarding, but says nothing about its wire format.
     const ownServer = protocol === 'openai-completions' && format !== 'openrouter' && isPrivateHost(baseURL);
     // A model server on this computer or network has a window of its own size like a local model: the reply keeps half of it, so the Harness can compact the conversation
     // before the window is full (with nearly all of it reserved for the reply a long task ended with "the prompt leaves no room to answer").
-    const reply = m => (ownServer && Number.isFinite(m.contextMax) && m.contextMax > 0 && !m.maxOutput ? localOutputBudget(m.contextMax) : outputBudget(m.contextMax ?? ASSUMED_API_CONTEXT, m.maxOutput));
-    providers[route] = {
+    const providerModels = [];
+    if (Array.isArray(conn.models)) {
+      for (const m of conn.models) {
+        if (!m || typeof m !== 'object' || !m.id) continue;
+        const reasoningEfforts = connectionReasoningEfforts(conn, m);
+        const contextMax = Number.isFinite(m.contextMax) && m.contextMax > 0 ? m.contextMax : ASSUMED_API_CONTEXT;
+        const maxTokens = ownServer && Number.isFinite(m.contextMax) && m.contextMax > 0 && !m.maxOutput
+          ? localOutputBudget(m.contextMax)
+          : outputBudget(m.contextMax ?? ASSUMED_API_CONTEXT, m.maxOutput);
+        providerModels.push({
+          id: m.id, name: m.name || m.id,
+          contextWindow: contextMax, maxTokens,
+          // Pictures are on unless the model or user explicitly switches them off.
+          input: protocol === 'openai-completions' && m.vision !== false ? ['text', 'image'] : ['text'],
+          ...(reasoningEfforts ? { reasoning: true, reasoningEfforts } : {}),
+        });
+      }
+    }
+    const provider = {
       displayName: conn.name,
       api: protocol,
       baseURL,
@@ -443,26 +536,16 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
         ...(format === 'deepseek' ? { thinkingFormat: 'deepseek', supportsReasoningEffort: true, requiresReasoningContentOnAssistantMessages: true } : {}),
         ...(format === 'effort' ? { supportsReasoningEffort: true } : {}),
       } } : {}),
-      models: (Array.isArray(conn.models) ? conn.models.filter(m => m && typeof m === 'object' && m.id) : []).map(m => {
-        const reasoningEfforts = connectionReasoningEfforts(conn, m);
-        const contextMax = Number.isFinite(m.contextMax) && m.contextMax > 0 ? m.contextMax : ASSUMED_API_CONTEXT;
-        return {
-          id: m.id, name: m.name || m.id,
-          contextWindow: contextMax, maxTokens: reply(m),
-          // Pictures are on unless the model or user explicitly switches them off.
-          input: protocol === 'openai-completions' && m.vision !== false ? ['text', 'image'] : ['text'],
-          ...(reasoningEfforts ? { reasoning: true, reasoningEfforts } : {}),
-        };
-      }),
+      models: providerModels,
     };
-    const fp = fingerprint(providers[route], conn.apiKey ?? '');
-    const shaped = ownServer ? addShaped(route, providers[route], baseURL) : null;
-    for (const m of Array.isArray(conn.models) ? conn.models.filter(x => x && typeof x === 'object' && x.id) : []) {
-      const contextMax = Number.isFinite(m.contextMax) && m.contextMax > 0 ? m.contextMax : ASSUMED_API_CONTEXT;
-      addCompaction(route, m.id, contextMax, reply(m));
-      routes.push({ route, fp, kind: 'api', connectionId: conn.id, connectionName: conn.name, modelId: m.id, name: m.name || m.id, contextWindow: contextMax, ...(shaped ? { shaped } : {}) });
+    providers[route] = provider;
+    const fp = fingerprint(provider, conn.apiKey ?? '');
+    const shaped = ownServer ? addShaped(route, provider, baseURL) : null;
+    for (const pm of providerModels) {
+      addCompaction(route, pm.id, pm.contextWindow, pm.maxTokens);
+      routes.push({ route, fp, kind: 'api', connectionId: conn.id, connectionName: conn.name, modelId: pm.id, name: pm.name, contextWindow: pm.contextWindow, ...(shaped ? { shaped } : {}) });
     }
-  });
+  }
 
   // The model the chat really runs on is the default instance, not whichever one was loaded first (T5: with two models loaded, the tool servers of the
   // first one were wired to a chat on the second).
@@ -472,24 +555,38 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   const mcpSkipped = [];
   // The model's own servers wait as long as its "Tool timeout (seconds)" says (mcp_timeout_s), unless a server names its own (#5788);
   // without either the client keeps its default (60 s).
-  const modelTimeoutNum = typeof defaultInstance?.mcpTimeoutS === 'boolean' ? NaN : Number(defaultInstance?.mcpTimeoutS);
+  const modelTimeoutNum = posNum(defaultInstance?.mcpTimeoutS);
   const modelTimeoutS = Number.isFinite(modelTimeoutNum) && modelTimeoutNum > 0 ? modelTimeoutNum : undefined;
-  const rawModelServers = defaultInstance?.mcpServers && typeof defaultInstance.mcpServers === 'object' && !Array.isArray(defaultInstance.mcpServers) ? defaultInstance.mcpServers : {};
-  const modelServers = Object.fromEntries(Object.entries(rawModelServers).map(([name, s]) => [name,
-    modelTimeoutS && s && typeof s === 'object' && s.timeoutSec == null && s.timeout_s == null && s.timeout == null && s.toolCallTimeoutMs == null ? { ...s, timeout_s: modelTimeoutS } : s]));
-  const mcp = mcpRows({ ...modelServers, ...(safeTools.servers && typeof safeTools.servers === 'object' ? safeTools.servers : {}) }, mcpEnv, mcpSkipped);
+  const mergedServers = {};
+  if (defaultInstance?.mcpServers && typeof defaultInstance.mcpServers === 'object' && !Array.isArray(defaultInstance.mcpServers)) {
+    for (const [name, s] of Object.entries(defaultInstance.mcpServers)) {
+      mergedServers[name] = modelTimeoutS && s && typeof s === 'object' && s.timeoutSec == null && s.timeout_s == null && s.timeout == null && s.toolCallTimeoutMs == null
+        ? { ...s, timeout_s: modelTimeoutS }
+        : s;
+    }
+  }
+  if (safeTools.servers && typeof safeTools.servers === 'object') {
+    Object.assign(mergedServers, safeTools.servers);
+  }
+  const mcp = mcpRows(mergedServers, mcpEnv, mcpSkipped);
   Object.assign(env, mcpEnv);
+
+  const ownRows = [];
   // The person's own instruction and command tools come from the app's tool server; a command tool asks in Manual like any connected tool.
-  const own = (kind, on) => on && safeTools.toolFile ? [{ id: `mcp-strata-${kind}`, name: '@deepseek-ai/dsh-mcp-client', config: { serverName: `strata-${kind}`, transport: 'stdio', command: process.execPath, args: [CUSTOM_TOOLS_SCRIPT, kind, safeTools.toolFile] } }] : [];
+  if (safeTools.hasInstructionTools && safeTools.toolFile) {
+    ownRows.push({ id: 'mcp-strata-instructions', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'strata-instructions', transport: 'stdio', command: process.execPath, args: [CUSTOM_TOOLS_SCRIPT, 'instructions', safeTools.toolFile] } });
+  }
+  if (safeTools.hasCommandTools && safeTools.toolFile) {
+    ownRows.push({ id: 'mcp-strata-commands', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'strata-commands', transport: 'stdio', command: process.execPath, args: [CUSTOM_TOOLS_SCRIPT, 'commands', safeTools.toolFile] } });
+  }
   // The browser: Playwright's tool server on the person's own Chrome or Edge, in a separate empty profile (what the Harness's own browser provider does). Every action asks in Manual.
-  const browserRows = safeTools.browserEnabled && safeTools.browserPath && safeTools.browserCli
-    ? [{ id: 'mcp-browser', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'browser', transport: 'stdio', command: process.execPath, args: [safeTools.browserCli, '--browser', 'chromium', '--isolated', ...(process.env.STRATA_BROWSER_HEADLESS === '1' ? ['--headless'] : []), '--executable-path', safeTools.browserPath] } }] : [];
-  // Run as administrator (#5968): only when the person turned it on, on Windows. Manual asks first; Windows asks for every call.
-  const adminRows = safeTools.runAsAdminEnabled ? [{ id: 'mcp-strata-admin', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'strata-admin', transport: 'stdio', command: process.execPath, args: [ADMIN_TOOL_SCRIPT] } }] : [];
-  const visualBrowserRows = visualBrowser?.api && visualBrowser?.token ? (() => {
+  if (safeTools.browserEnabled && safeTools.browserPath && safeTools.browserCli) {
+    ownRows.push({ id: 'mcp-browser', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'browser', transport: 'stdio', command: process.execPath, args: [safeTools.browserCli, '--browser', 'chromium', '--isolated', ...(process.env.STRATA_BROWSER_HEADLESS === '1' ? ['--headless'] : []), '--executable-path', safeTools.browserPath] } });
+  }
+  if (visualBrowser?.api && visualBrowser?.token) {
     env.STRATA_VISUAL_BROWSER_API = String(visualBrowser.api);
     env.STRATA_VISUAL_BROWSER_TOKEN = String(visualBrowser.token);
-    return [{
+    ownRows.push({
       id: 'mcp-strata-visual-browser',
       name: '@deepseek-ai/dsh-mcp-client',
       config: {
@@ -502,12 +599,12 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
           STRATA_VISUAL_BROWSER_TOKEN: '@@JS:process.env.STRATA_VISUAL_BROWSER_TOKEN@@',
         },
       },
-    }];
-  })() : [];
-  const memoryRows = cognitiveMemory?.api && cognitiveMemory?.token ? (() => {
+    });
+  }
+  if (cognitiveMemory?.api && cognitiveMemory?.token) {
     env.STRATA_MEMORY_API = String(cognitiveMemory.api);
     env.STRATA_MEMORY_TOKEN = String(cognitiveMemory.token);
-    return [{
+    ownRows.push({
       id: 'mcp-strata-memory',
       name: '@deepseek-ai/dsh-mcp-client',
       config: {
@@ -520,28 +617,41 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
           STRATA_MEMORY_TOKEN: '@@JS:process.env.STRATA_MEMORY_TOKEN@@',
         },
       },
-    }];
-  })() : [];
-  const ownRows = [...own('instructions', safeTools.hasInstructionTools), ...own('commands', safeTools.hasCommandTools), ...browserRows, ...visualBrowserRows, ...memoryRows, ...adminRows];
+    });
+  }
+  // Run as administrator (#5968): only when the person turned it on, on Windows. Manual asks first; Windows asks for every call.
+  if (safeTools.runAsAdminEnabled) {
+    ownRows.push({ id: 'mcp-strata-admin', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'strata-admin', transport: 'stdio', command: process.execPath, args: [ADMIN_TOOL_SCRIPT] } });
+  }
+
   // Web search: DuckDuckGo with no key unless the person chose a keyed service AND saved its key (then that one; never a half-set-up one).
   const searchOn = !toolsOff.has('search');
-  const keyed = ['exa', 'perplexity', 'deepseek'].includes(toolsSearch.provider) && toolsSearch.key ? toolsSearch.provider : null;
+  const keyed = KEYED_SEARCH_PROVIDERS.has(toolsSearch.provider) && toolsSearch.key ? toolsSearch.provider : null;
   if (searchOn && keyed) env.STRATA_SEARCH_KEY = toolsSearch.key;
   const webRows = !searchOn ? [] : keyed === 'deepseek'
     ? [{ id: 'web', config: { searchProvider: 'deepseek-official', fetchProvider: 'http' } }, { id: 'web-search-deepseek', config: { apiKeyEnv: 'STRATA_SEARCH_KEY' } }]
     : [{ id: 'web', config: { searchProvider: keyed ?? DDG_PROVIDER_ID, fetchProvider: 'http' } }, { id: 'web-search-deepseek', disabled: true },
       { insert: [{ id: 'strata-web-search', name: SEARCH_PLUGIN, config: { provider: keyed ?? 'duckduckgo', keyEnv: 'STRATA_SEARCH_KEY', ...(searchMock ? { mock: searchMock } : {}) } }] }];
+
   /** The models a helper agent may be started on: the table the model-choice plugin and the Harness's allow-list are written from. */
-  const subagentRoutes = routes.map(r => ({ provider: r.route, model: r.modelId, name: r.name, connection: r.connectionName, local: r.kind === 'local' }));
+  const subagentRoutes = [];
+  const allowedModels = [];
+  for (const r of routes) {
+    subagentRoutes.push({ provider: r.route, model: r.modelId, name: r.name, connection: r.connectionName, local: r.kind === 'local' });
+    allowedModels.push({ provider: r.route, model: r.modelId });
+  }
+  const gateEntry = gate ? { insert: [{ id: 'strata-gate', name: GATE_PLUGIN, config: { web: { provider: SEARCH_NAMES[keyed ?? 'builtin'], skipAsk: safeTools.webWithoutAsking === true }, blocked: safeTools.blockedFolders ?? [] } }] } : null;
+  const presetEntry = { id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: standardPreset({ off: toolsOff, search: searchOn, skillsDir, compaction, compactionLimits, modelNames: subagentRoutes.length > 0, skillTool: process.env.STRATA_AGENT_ALL_TOOLS === '1' || hasEnabledSkills(skillsDir) }) };
+
   const entries = [
     ...(defaultRoute ? [{ id: 'agent-default-model', name: '@deepseek-ai/dsh-agent-default-model', config: { provider: defaultRoute.route, model: defaultRoute.modelId } }] : []),
     { id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers } },
     // The chat modes. Replacing the table also drops the Harness's own three presets: a chat is always in one of ours.
-    { id: 'permission', config: { presets: Object.fromEntries(Object.values(MODE_PRESETS).map(({ key, sandbox, approval, name, description }) => [key, { sandbox, approval, name, description }])), defaultPreset: MODE_PRESETS[DEFAULT_MODE].key } },
+    PERMISSION_PRESETS_ENTRY,
     { id: 'subagent', config: { maxActiveSubagents: slots > 0 ? Math.max(slots, MIN_LOCAL_HELPERS) : DEFAULT_API_HELPERS } },
     // Manual asks before a change runs, so the person sees one Approve/Deny card and nothing has happened yet.
     // Its web question names the search service the person chose (a keyed one only when its key is saved), and the person's switch skips the question.
-    ...(gate ? [{ insert: [{ id: 'strata-gate', name: GATE_PLUGIN, config: { web: { provider: SEARCH_NAMES[keyed ?? 'builtin'], skipAsk: safeTools.webWithoutAsking === true }, blocked: safeTools.blockedFolders ?? [] } }] }] : []),
+    ...(gateEntry ? [gateEntry] : []),
     // Compaction decides from what the model server measured, and its summary requests always fit the window (plugins/strata-context.mjs).
     { insert: [{ id: 'strata-context', name: CONTEXT_PLUGIN, config: contextOptimizer?.enabled ? { contextOptimizer } : {} }] },
     ...(workingMemory ? [{ insert: [
@@ -550,21 +660,21 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     ] }] : []),
     ...(!toolsOff.has('questions') ? [{ insert: [{ id: 'strata-questions', name: QUESTIONS_PLUGIN, config: {} }] }] : []),
     // Helper agents on a model the person names: every model the app can reach is allowed, and the plugin makes the choice forgiving (plugins/strata-models.mjs).
-    ...(subagentRoutes.length ? [{ id: 'subagent-model-selection-settings', config: { enabled: true, allowedModels: subagentRoutes.map(r => ({ provider: r.provider, model: r.model })) } }] : []),
+    ...(subagentRoutes.length ? [{ id: 'subagent-model-selection-settings', config: { enabled: true, allowedModels } }] : []),
     ...(subagentRoutes.length ? [{ insert: [{ id: 'strata-models', name: MODELS_PLUGIN, config: { routes: subagentRoutes } }] }] : []),
     ...(mcp.length || ownRows.length ? [{ insert: [...mcp, ...ownRows] }] : []),
     ...webRows,
     // The reminder tools would be a second scheduler beside the app's Tasks. The tool groups the person switched off in Settings -> Tools are left out.
-    { id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: standardPreset({ off: toolsOff, search: searchOn, skillsDir, compaction, compactionLimits, modelNames: subagentRoutes.length > 0, skillTool: process.env.STRATA_AGENT_ALL_TOOLS === '1' || hasEnabledSkills(skillsDir) }) },
+    presetEntry,
     // Strata names its chats itself; the Harness's own title request would be an extra model call on
     // every first prompt (and, for an API route, an unrequested one).
-    { id: 'session-title-llm', disabled: true },
+    DISABLED_SESSION_TITLE_ENTRY,
     // Office documents are not previewed in the app (the converter is not shipped): do not try to start it.
-    { id: 'office-to-pdf', disabled: true },
+    DISABLED_OFFICE_TO_PDF_ENTRY,
   ];
   // JSON is valid YAML, and a JSON document cannot be mis-quoted by a model id or a display name.
   // JSON is valid YAML. A tool server's secret is a `!!js process.env.NAME` value, swapped in after stringifying.
-  const json = JSON.stringify(entries, null, 2).replace(/"@@JS:([A-Za-z0-9_.]+)@@"/g, '!!js $1');
+  const json = JSON.stringify(entries, null, 2).replace(JS_TOKEN_RE, '!!js $1');
   const patch = `# Generated by the Strata host. Contains credential NAMES only, never values.\n${json}\n`;
   // The signature decides whether the running agent must be restarted. It covers the secret values
   // through a hash so a changed key is noticed, and the hash is never reversible into the key.
@@ -573,8 +683,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   // restarted for the next message; the routes are compared separately (a changed context size alone does not restart it).
   // The approval gate's own settings are in it too (the blocked folders, the search service it names, whether web needs no question): the gate reads them once, when the
   // Harness starts, so a change in Settings -> Tools reaches the next message only if it restarts the Harness (SAFETY: a blocked folder was not enforced until the host restarted).
-  const gateEntry = entries.find(e => e.insert?.some(x => x.id === 'strata-gate')) ?? null;
-  const toolsSignature = createHash('sha256').update(JSON.stringify([mcp, ownRows, webRows, entries.find(e => e.id === 'preset-standard'), gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])])).digest('hex').slice(0, 16);
+  const toolsSignature = createHash('sha256').update(JSON.stringify([mcp, ownRows, webRows, presetEntry, gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])])).digest('hex').slice(0, 16);
   return { patch, env, routes, defaultRoute, signature, toolsSignature, shapeTargets, mcpSkipped };
 }
 

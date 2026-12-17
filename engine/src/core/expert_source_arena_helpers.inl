@@ -10,7 +10,7 @@ void hash_text(uint64_t& h, const std::string& s) {
     h = fnv1a64((const uint8_t*) s.data(), (uint64_t) s.size(), h);
 }
 
-bool hash_small_file(const std::filesystem::path& path, uint64_t& h, std::string& err) {
+bool hash_small_file(const std::filesystem::path& path, std::vector<uint8_t>& buf, uint64_t& h, std::string& err) {
     hash_text(h, path.filename().string());
     std::ifstream f(path, std::ios::binary);
     if (!f) {
@@ -18,7 +18,6 @@ bool hash_small_file(const std::filesystem::path& path, uint64_t& h, std::string
         return true;
     }
     hash_u64(h, 1);
-    std::vector<uint8_t> buf(64u << 10);
     for (;;) {
         f.read((char*) buf.data(), (std::streamsize) buf.size());
         const std::streamsize n = f.gcount();
@@ -32,7 +31,7 @@ bool hash_small_file(const std::filesystem::path& path, uint64_t& h, std::string
     return true;
 }
 
-bool hash_sampled_file(const std::filesystem::path& path, uint64_t& h, std::string& err) {
+bool hash_sampled_file(const std::filesystem::path& path, std::vector<uint8_t>& buf, uint64_t& h, std::string& err) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) {
         err = "ArenaExpertSource: cannot sample pack source " + path.string();
@@ -47,24 +46,24 @@ bool hash_sampled_file(const std::filesystem::path& path, uint64_t& h, std::stri
     hash_text(h, path.filename().string());
     hash_u64(h, bytes);
     constexpr uint64_t sample = 64u << 10;
+    const size_t n = (size_t) std::min<uint64_t>(sample, bytes);
+    if (n == 0) return true;
     const uint64_t starts[3] = {0, bytes / 2, bytes > sample ? bytes - sample : 0};
-    std::vector<uint8_t> buf((size_t) std::min<uint64_t>(sample, bytes));
     for (uint64_t off : starts) {
-        if (buf.empty()) break;
-        const uint64_t at = std::min<uint64_t>(off, bytes - (uint64_t) buf.size());
+        const uint64_t at = std::min<uint64_t>(off, bytes - (uint64_t) n);
         f.clear();
         f.seekg((std::streamoff) at);
         if (!f) {
             err = "ArenaExpertSource: seek failed while hashing pack source " + path.string();
             return false;
         }
-        f.read((char*) buf.data(), (std::streamsize) buf.size());
-        if ((size_t) f.gcount() != buf.size()) {
+        f.read((char*) buf.data(), (std::streamsize) n);
+        if ((size_t) f.gcount() != n) {
             err = "ArenaExpertSource: short read while hashing pack source " + path.string();
             return false;
         }
         hash_u64(h, at);
-        h = fnv1a64(buf.data(), (uint64_t) buf.size(), h);
+        h = fnv1a64(buf.data(), (uint64_t) n, h);
     }
     return true;
 }
@@ -80,27 +79,30 @@ bool shared_arena_pack_hash(const std::string& pack_dir, const std::string& expe
     hash_u64(h, lay.max_blob);
     hash_u64(h, lay.native ? 1 : 0);
 
+    std::vector<uint8_t> scratch(64u << 10);
     const std::filesystem::path pack(pack_dir);
     for (const char* name : {"manifest.json", "index.txt", "native_experts.txt"}) {
-        if (!hash_small_file(pack / name, h, err)) return false;
+        if (!hash_small_file(pack / name, scratch, h, err)) return false;
     }
 
     std::error_code exists_ec;
     if (std::filesystem::exists(experts_path, exists_ec) && !exists_ec) {
-        if (!hash_sampled_file(experts_path, h, err)) return false;
+        if (!hash_sampled_file(experts_path, scratch, h, err)) return false;
     } else if (!gguf.empty()) {
         // Native packs may read experts straight from one or more GGUF shards.  Sample every distinct source
         // file named by native_experts.txt; this keeps the fingerprint cheap while still tying it to the model
         // bytes rather than only to an equal-size layout.
         const std::filesystem::path first(gguf);
-        std::vector<std::filesystem::path> sources{first};
+        const std::filesystem::path dir = first.parent_path();
+        if (!hash_sampled_file(first, scratch, h, err)) return false;
+        std::unordered_set<std::string> seen_names;
+        std::unordered_set<std::string> seen_paths;
+        seen_paths.insert(first.string());
         for (const std::string& name : lay.gguf_file) {
-            if (name.empty()) continue;
-            const std::filesystem::path p = first.parent_path() / name;
-            if (std::find(sources.begin(), sources.end(), p) == sources.end()) sources.push_back(p);
-        }
-        for (const auto& p : sources) {
-            if (!hash_sampled_file(p, h, err)) return false;
+            if (name.empty() || !seen_names.insert(name).second) continue;
+            const std::filesystem::path p = dir / name;
+            if (!seen_paths.insert(p.string()).second) continue;
+            if (!hash_sampled_file(p, scratch, h, err)) return false;
         }
     }
 
@@ -108,9 +110,6 @@ bool shared_arena_pack_hash(const std::string& pack_dir, const std::string& expe
     return true;
 }
 
-}  // namespace
-
-namespace {
 /// The GGUF file that holds role `r` (0 gate, 1 up, 2 down) of layer `l`: a name beside the --native shard
 /// (native_experts.txt v3 per layer, v4 per role), or the --native shard itself.
 std::string expert_gguf_file(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, int64_t l, int r) {
@@ -124,10 +123,11 @@ std::string expert_gguf_file(const std::string& gguf, const strata::kernels::cpu
 
 void ExpertSource::record_inputs(const std::string& pack_experts, const std::string& gguf,
                                  const strata::kernels::cpu::ExpertLayout& lay, bool from_gguf) {
-    static const char* roles[3] = {"gate", "up", "down"};
+    static constexpr const char* roles[3] = {"gate", "up", "down"};
     inputs_.clear();
     if (!from_gguf) { inputs_.push_back({"pack experts.bin", pack_experts}); return; }
     // the same resolution open_gguf / load_experts_gguf use: every (layer, role) tensor and the file it is read from
+    if (lay.n_layers > 0) inputs_.reserve((size_t) lay.n_layers * 3u);
     for (int64_t l = 0; l < lay.n_layers; ++l)
         for (int r = 0; r < 3; ++r)
             inputs_.push_back({"expert blk." + std::to_string(l) + ".ffn_" + roles[r], expert_gguf_file(gguf, lay, l, r)});
@@ -136,7 +136,7 @@ void ExpertSource::record_inputs(const std::string& pack_experts, const std::str
 namespace {
 bool check_experts_gguf_files(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err,
                              ExpertGgufFiles& files) {
-    static const char* roles[3] = {"gate", "up", "down"};
+    static constexpr const char* roles[3] = {"gate", "up", "down"};
     if (lay.n_layers < 0 || lay.n_expert < 0 ||
         lay.fmt.size() < (size_t) lay.n_layers || lay.bytes.size() < (size_t) lay.n_layers ||
         lay.gguf_off.size() != (size_t) (3 * lay.n_layers)) {
@@ -310,9 +310,10 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         if (rbytes == 0) { bad.store(true, std::memory_order_relaxed); return; }
                         got += (uint64_t) rbytes;
                     }
-                    for (uint64_t k = 0; k < n / per[r]; ++k) {
-                        const uint64_t e = done / per[r] + k;
-                        std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * per[r], (size_t) per[r]);
+                    const uint64_t count = n / per[r];
+                    const uint64_t e0 = done / per[r];
+                    for (uint64_t k = 0; k < count; ++k) {
+                        std::memcpy(dst + dst_blob(l, (int64_t) (e0 + k)) + at[r], buf.data() + k * per[r], (size_t) per[r]);
                     }
                 }
 #if defined(__linux__)
@@ -324,6 +325,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         }
     };
     std::vector<std::thread> pool;
+    if (threads > 1) pool.reserve((size_t) (threads - 1));
     for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
     worker();
     for (auto& t : pool) t.join();
@@ -337,4 +339,3 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
     st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return st;
 }
-

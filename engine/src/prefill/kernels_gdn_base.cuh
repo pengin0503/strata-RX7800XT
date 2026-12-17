@@ -2,15 +2,18 @@
 // Optimized for AMD RX 7800 XT (gfx1101, 60 CUs, Wave32, 64 KiB LDS/CU, 64 MiB MALL, ROCm 10.2 / HIP) with NVIDIA CUDA paths preserved.
 #pragma once
 
-static_assert(S == 128, "kernels_gdn_base.cuh: expected S == 128 for RX 7800 XT Wave32 layout");
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kernels_gdn_base.cuh requires RDNA3 Wave32");
+#endif
+static_assert(S == 128 && S % 32 == 0, "kernels_gdn_base.cuh: expected S == 128 for RX 7800 XT Wave32 layout");
 
 // ---------------------------------------------------------------- GDN
 struct GdnGatePair { float gate, beta; };
 __device__ __forceinline__ GdnGatePair gdn_make_gate(const float* ab, const float* dt, const float* ssm_a,
                                                    int64_t t, int h) {
-    const float v = ab[t * 2 * HV + h] + dt[h];
+    const float v = ab[t * (int64_t) (2 * HV) + h] + dt[h];
     return {(v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h],
-            sigm(ab[t * 2 * HV + HV + h])};
+            sigm(ab[t * (int64_t) (2 * HV) + HV + h])};
 }
 __device__ __forceinline__ void gdn_gate_at(const float* ab, const float* dt, const float* ssm_a,
                                            float* gate, float* beta, int64_t i) {
@@ -22,8 +25,9 @@ __device__ __forceinline__ void gdn_gate_at(const float* ab, const float* dt, co
 __global__ void __launch_bounds__(256, 4) gdn_gates_kernel(const float* __restrict__ ab, const float* __restrict__ dt,
                                                            const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                            float* __restrict__ beta, int64_t T) {
+    if (T <= 0 || !ab || !dt || !ssm_a || !gate || !beta) return;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * HV) return;
+    if (i >= T * (int64_t) HV) return;
     gdn_gate_at(ab, dt, ssm_a, gate, beta, i);
 }
 
@@ -31,6 +35,7 @@ __global__ void __launch_bounds__(256, 4) gdn_gates_kernel(const float* __restri
 __global__ void __launch_bounds__(128, 4) gdn_conv_kernel(float* __restrict__ hist, const float* __restrict__ qkv,
                                                           const float* __restrict__ w, float* __restrict__ h,
                                                           int64_t T) {
+    if (T <= 0 || !hist || !qkv || !w || !h) return;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float v0 = hist[c * 3], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2];
@@ -53,6 +58,7 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_tiled_kernel(const float* __r
                                                                 const float* __restrict__ qkv,
                                                                 const float* __restrict__ w, float* __restrict__ h,
                                                                 int64_t T) {
+    if (T <= 0 || !hist || !qkv || !w || !h) return;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const int64_t t0 = (int64_t) blockIdx.y * CONV_TILE;
@@ -78,7 +84,9 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_l2_kernel(const float* __rest
                                                              const float* __restrict__ qkv,
                                                              const float* __restrict__ w, float* __restrict__ h,
                                                              int64_t T, float eps) {
+    if (T <= 0 || !hist || !qkv || !w || !h) return;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
     const int64_t t0 = (int64_t) blockIdx.y * CONV_TILE;
     if (t0 >= T) return;
     const int64_t t1 = t0 + CONV_TILE < T ? t0 + CONV_TILE : T;
@@ -126,7 +134,9 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_reg_l2_kernel(
         const float* __restrict__ w, float* __restrict__ h, int64_t T, float eps) {
     constexpr int strip = 8;
     static_assert(CONV_TILE % strip == 0);
+    if (T <= 0 || !hist || !qkv || !w || !h) return;
     const int c = blockIdx.x * S + threadIdx.x;
+    if (c >= C) return;
     const int64_t t0 = (int64_t) blockIdx.y * CONV_TILE;
     if (t0 >= T) return;
     const int64_t t1 = t0 + CONV_TILE < T ? t0 + CONV_TILE : T;
@@ -183,11 +193,13 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_w_kernel(const float* __restr
                                                             const float* __restrict__ qkv,
                                                             const float* __restrict__ w, float* __restrict__ h,
                                                             int64_t T, float eps) {
+    if (T <= 0 || !hist || !qkv || !w || !h) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int64_t tb = ((int64_t) blockIdx.y * 4 + warp) * CONVW_TOK;
     if (tb >= T) return;
     const int64_t te = tb + CONVW_TOK < T ? tb + CONVW_TOK : T;
     const int c0 = blockIdx.x * 128 + lane * 4;
+    if (c0 + 3 >= C) return;
     const bool norm = blockIdx.x < 2 * HK;   // q / k heads
     float4 wr[4];
 #pragma unroll
@@ -226,6 +238,7 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_w_kernel(const float* __restr
 // The history after the chunk: its last three inputs (the older history where the chunk is shorter than 3).
 __global__ void __launch_bounds__(128, 4) gdn_conv_hist_kernel(float* __restrict__ hist,
                                                                const float* __restrict__ qkv, int64_t T) {
+    if (T <= 0 || !hist || !qkv) return;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float v[3];
@@ -239,6 +252,7 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_hist_kernel(float* __restrict
 
 __global__ void __launch_bounds__(S, 4) gdn_l2_kernel(float* __restrict__ h, float eps) {
     // block (t, head) over the 32 q/k heads, 128 threads (4 Wave32 waves)
+    if (!h || (int) blockIdx.x >= 2 * HK) return;
     const int64_t t = blockIdx.y;
     const int head = blockIdx.x;
     float* x = h + t * C + head * S;
@@ -253,12 +267,14 @@ __global__ void __launch_bounds__(S, 4) gdn_l2_kernel(float* __restrict__ h, flo
 
 constexpr int RG = 4, RPG = S / RG;
 constexpr int CB = 32, NCB = S / CB;  // value columns per block kernel / blocks per head
+static_assert(CB == 32 && (CB * RG) % 32 == 0 && NCB > 0 && RPG > 0, "kernels_gdn_base.cuh: Wave32 column split invariants");
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
 // v100/gdn-chunk: warp-local reductions (Volta sm_70, bit-exact vs gdn_rec_cols_pipe_kernel).
 __global__ void __launch_bounds__(S) gdn_rec_cols_warp_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                              const float* __restrict__ gate,
                                                              const float* __restrict__ beta,
                                                              float* __restrict__ oc_out, int64_t T) {
+    if (T <= 0 || !state || !h || !gate || !beta || !oc_out) return;
     const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
     const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
     const int col = cb * CB + w * 8 + (l & 7);
@@ -294,7 +310,7 @@ __global__ void __launch_bounds__(S) gdn_rec_cols_warp_kernel(float* __restrict_
         float q1 = __shfl_sync(full, o, (l & 7) + 8);
         float q2 = __shfl_sync(full, o, (l & 7) + 16);
         float q3 = __shfl_sync(full, o, (l & 7) + 24);
-        oc_out[t * HV * S + head * S + col] = (((q0 + q1) + q2) + q3) * rsqrtf((float) S);
+        oc_out[(size_t) t * rs + (size_t) head * S + col] = (((q0 + q1) + q2) + q3) * rsqrtf((float) S);
     }
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
@@ -308,6 +324,9 @@ __global__ void __launch_bounds__(S * RG, 2) gdn_rec_kernel(float* __restrict__ 
                                                             float* __restrict__ y, uint16_t* __restrict__ y16, int64_t T,
                                                             int64_t ld16) {
     __shared__ __align__(16) float sk[S], sq[S], red[RG][S], red_o[RG][S], wsum[16];
+    static_assert(sizeof(sk) + sizeof(sq) + sizeof(red) + sizeof(red_o) + sizeof(wsum) <= 65536u,
+                  "gdn_rec_kernel LDS exceeds gfx1101 64 KiB/CU budget");
+    if (T <= 0 || !state || !h || !gate || !beta || !z || !gamma || !y || !y16) return;
     const int head = blockIdx.x, col = threadIdx.x, rg = threadIdx.y, tid = rg * S + col;
     const int qh = head % HK;
     float s[RPG];
@@ -348,9 +367,10 @@ __global__ void __launch_bounds__(S * RG, 2) gdn_rec_kernel(float* __restrict__ 
         __syncthreads();
         if (rg == 0) {
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-            const float v = oc * rsqrtf(ss / (float) S + eps) * g_col * sigm(z[t * HV * S + head * S + col]);
-            y[t * HV * S + head * S + col] = v;
-            y16[t * ld16 + head * S + col] = hf(v);
+            const size_t y_off = (size_t) t * rs + (size_t) head * S + col;
+            const float v = oc * rsqrtf(ss / (float) S + eps) * g_col * sigm(z[y_off]);
+            y[y_off] = v;
+            y16[(size_t) t * (size_t) ld16 + (size_t) head * S + col] = hf(v);
         }
     }
 #pragma unroll
@@ -365,6 +385,9 @@ __global__ void __launch_bounds__(CB * RG, 4) gdn_rec_cols_kernel(float* __restr
                                                                   const float* __restrict__ beta,
                                                                   float* __restrict__ oc_out, int64_t T) {
     __shared__ __align__(16) float sk[S], sq[S], red[RG][CB], red_o[RG][CB];
+    static_assert(sizeof(sk) + sizeof(sq) + sizeof(red) + sizeof(red_o) <= 65536u,
+                  "gdn_rec_cols_kernel LDS exceeds gfx1101 64 KiB/CU budget");
+    if (T <= 0 || !state || !h || !gate || !beta || !oc_out) return;
     const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
     const int qh = head % HK;
@@ -395,7 +418,7 @@ __global__ void __launch_bounds__(CB * RG, 4) gdn_rec_cols_kernel(float* __restr
         }
         red_o[rg][c] = o;
         __syncthreads();
-        if (rg == 0) oc_out[t * HV * S + head * S + col] = (red_o[0][c] + red_o[1][c] + red_o[2][c] + red_o[3][c]) * rs_s;
+        if (rg == 0) oc_out[(size_t) t * rs + (size_t) head * S + col] = (red_o[0][c] + red_o[1][c] + red_o[2][c] + red_o[3][c]) * rs_s;
     }
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
@@ -419,6 +442,9 @@ __global__ void __launch_bounds__(CB * RG, 4) gdn_rec_cols_pipe_kernel(float* __
     __shared__ __align__(16) float sq[kWave32Readlane ? 1 : S];
     __shared__ __align__(16) float red[RG][CB];
     __shared__ __align__(16) float red_o[RG][CB];
+    static_assert(sizeof(sk) + sizeof(sq) + sizeof(red) + sizeof(red_o) <= 65536u,
+                  "gdn_rec_cols_pipe_kernel LDS exceeds gfx1101 64 KiB/CU budget");
+    if (T <= 0 || !state || !h || !gate || !beta || !oc_out) return;
     const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
     const int qh = head % HK;
@@ -491,7 +517,7 @@ __global__ void __launch_bounds__(CB * RG, 4) gdn_rec_cols_pipe_kernel(float* __
         }
         red_o[rg][c] = o;
         STRATA_HIP_LDS_BARRIER();
-        if (rg == 0) oc_out[t * HV * S + head * S + col] = (red_o[0][c] + red_o[1][c] + red_o[2][c] + red_o[3][c]) * rs_s;
+        if (rg == 0) oc_out[(size_t) t * rs + (size_t) head * S + col] = (red_o[0][c] + red_o[1][c] + red_o[2][c] + red_o[3][c]) * rs_s;
     }
     int wcol = col;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
@@ -510,6 +536,7 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_fast_kernel(float* 
                                                                         float* __restrict__ oc_out, int64_t T) {
     constexpr int NT = CB * RG, LPT = S / NT;
     __shared__ __align__(16) float sk[S], sq[S], red[RG][CB];
+    if (T <= 0 || !state || !h || !gate || !beta || !oc_out) return;
     const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
     const int qh = head % HK;
@@ -555,7 +582,7 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_fast_kernel(float* 
         __syncthreads();
         red[rg][c] = (o[0] + o[1]) + (o[2] + o[3]);
         __syncthreads();
-        if (rg == 0) oc_out[t * HV * S + head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
+        if (rg == 0) oc_out[(size_t) t * rs + (size_t) head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
     }
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];

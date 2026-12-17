@@ -20,38 +20,24 @@ Verifies:
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_no_raw_atoi_getenv,
+    assert_no_static_getenv,
+    extract_function_body,
+    read_repo_text,
+    strip_cpp_comments,
+)
+
 CONV_MEMORY_CPP = ROOT / "engine" / "src" / "core" / "conversation_memory.cpp"
 CONV_SNAPSHOT_CPP = ROOT / "engine" / "src" / "core" / "conversation_snapshot.cpp"
 CONV_STATE_CPP = ROOT / "engine" / "src" / "core" / "conversation_state.cpp"
-
-
-def strip_comments(src: str) -> str:
-    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
-    src = re.sub(r"//[^\n]*", "", src)
-    return src
-
-
-def extract_function_body(src: str, signature_regex: str) -> str:
-    m = re.search(signature_regex, src, flags=re.M)
-    if not m:
-        raise AssertionError(f"Function not found for pattern: {signature_regex}")
-    start = src.find("{", m.end() - 1)
-    if start < 0:
-        raise AssertionError(f"Opening brace not found for pattern: {signature_regex}")
-    depth = 0
-    for idx in range(start, len(src)):
-        ch = src[idx]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start : idx + 1]
-    raise AssertionError(f"Unclosed brace for pattern: {signature_regex}")
+_RE_ATOL_FAMILY = re.compile(r"\b(?:std::)?a(?:toi|tol|toll)\s*\(")
 
 
 def model_kv_prefix_keep_and_delta(
@@ -116,26 +102,22 @@ def model_kv_prefix_keep_and_delta(
 class TestConversationSnapshotEnvHygiene(unittest.TestCase):
     def setUp(self) -> None:
         self.files = {
-            "conversation_memory.cpp": CONV_MEMORY_CPP.read_text(encoding="utf-8"),
-            "conversation_snapshot.cpp": CONV_SNAPSHOT_CPP.read_text(encoding="utf-8"),
-            "conversation_state.cpp": CONV_STATE_CPP.read_text(encoding="utf-8"),
+            "conversation_memory.cpp": read_repo_text(CONV_MEMORY_CPP),
+            "conversation_snapshot.cpp": read_repo_text(CONV_SNAPSHOT_CPP),
+            "conversation_state.cpp": read_repo_text(CONV_STATE_CPP),
         }
 
     def test_zero_static_const_getenv(self) -> None:
-        pat = re.compile(r"\bstatic\s+(?:const\s+)?[^;=\n]*\bstd::getenv\b|\bstatic\s+(?:const\s+)?[^;=\n]*\bgetenv\b")
         for name, raw in self.files.items():
-            code = strip_comments(raw)
-            self.assertIsNone(pat.search(code), f"Static getenv cache found in {name}")
+            assert_no_static_getenv(self, raw, name)
 
     def test_zero_raw_atoi_or_atoll(self) -> None:
-        pat = re.compile(r"\b(?:std::)?a(?:toi|tol|toll)\s*\(")
         for name, raw in self.files.items():
-            code = strip_comments(raw)
-            self.assertIsNone(pat.search(code), f"Raw atoi/atol/atoll found in {name}")
+            assert_no_raw_atoi_getenv(self, raw, name, pattern=_RE_ATOL_FAMILY)
 
     def test_safe_strtol_env_parsers_present(self) -> None:
-        snap = strip_comments(self.files["conversation_snapshot.cpp"])
-        state = strip_comments(self.files["conversation_state.cpp"])
+        snap = strip_cpp_comments(self.files["conversation_snapshot.cpp"])
+        state = strip_cpp_comments(self.files["conversation_state.cpp"])
         self.assertIn("std::strtoll", snap)
         self.assertIn("errno == ERANGE", snap)
         self.assertIn("parse_env_i64(", snap)
@@ -145,7 +127,7 @@ class TestConversationSnapshotEnvHygiene(unittest.TestCase):
 
     def test_park_trace_env_consistent(self) -> None:
         for name in ("conversation_snapshot.cpp", "conversation_state.cpp"):
-            code = strip_comments(self.files[name])
+            code = strip_cpp_comments(self.files[name])
             self.assertRegex(
                 code,
                 r"STRATA_PARK_TRACE.*\n.*v\s*!=\s*nullptr\s*&&\s*v\[0\]\s*!=\s*'\\0'\s*&&\s*v\[0\]\s*!=\s*'0'",
@@ -155,7 +137,7 @@ class TestConversationSnapshotEnvHygiene(unittest.TestCase):
 
 class TestConversationMemoryAllocationHygiene(unittest.TestCase):
     def setUp(self) -> None:
-        self.src = strip_comments(CONV_MEMORY_CPP.read_text(encoding="utf-8"))
+        self.src = strip_cpp_comments(read_repo_text(CONV_MEMORY_CPP))
 
     def test_group_dirs_no_temporary_vector(self) -> None:
         body = extract_function_body(self.src, r"bool\s+group_dirs\s*\([^)]*\)")
@@ -189,7 +171,7 @@ class TestConversationMemoryAllocationHygiene(unittest.TestCase):
 
 class TestConversationSnapshotInvariants(unittest.TestCase):
     def setUp(self) -> None:
-        self.src = strip_comments(CONV_SNAPSHOT_CPP.read_text(encoding="utf-8"))
+        self.src = strip_cpp_comments(read_repo_text(CONV_SNAPSHOT_CPP))
 
     def test_transfer_zero_byte_and_self_copy_guards(self) -> None:
         body = extract_function_body(self.src, r"bool\s+transfer\s*\([^)]*\)")
@@ -244,7 +226,7 @@ class TestConversationSnapshotInvariants(unittest.TestCase):
 
 class TestConversationStateInvariants(unittest.TestCase):
     def setUp(self) -> None:
-        self.src = strip_comments(CONV_STATE_CPP.read_text(encoding="utf-8"))
+        self.src = strip_cpp_comments(read_repo_text(CONV_STATE_CPP))
 
     def test_copy_zero_byte_and_self_copy_guards(self) -> None:
         body = extract_function_body(self.src, r"bool\s+copy\s*\(void\*\s+dst")

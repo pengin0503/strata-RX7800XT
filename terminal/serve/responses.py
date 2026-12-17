@@ -49,6 +49,12 @@ _VALID_ROLES = frozenset(("user", "assistant", "system", "developer"))
 _CALL_INPUT_TYPES = frozenset(("function_call", "custom_tool_call", "multi_agent_call"))
 _OUTPUT_INPUT_TYPES = frozenset(("function_call_output", "custom_tool_call_output", "multi_agent_call_output", "tool_search_output"))
 _HELD_KEEP_TYPES = _OUTPUT_INPUT_TYPES | frozenset(("agent_message",))
+_REASONING_TEXT_TYPES = frozenset(("reasoning_text", "text"))
+_FUNC_OR_SEARCH_TYPES = frozenset(("function", "tool_search"))
+_DECLARED_TOOL_TYPES = frozenset(("function", "custom"))
+_JSON_SCHEMA_KEYS = ("name", "schema", "strict", "description")
+_FLOAT_PARAMS = ("temperature", "top_p")
+_TITLE_TRAILING_PUNCT = ".。!！?？,，;；:："
 _JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 _JSON_STRICT_ENCODE = json.JSONEncoder(allow_nan=False).encode
 _JSON_SCALAR_TYPES = frozenset((str, int, float, bool, type(None)))
@@ -69,8 +75,11 @@ def _reject_json_constant(val: str):
     raise ValueError(f"invalid JSON constant: {val}")
 
 
+_JSON_STRICT_DECODE = json.JSONDecoder(parse_constant=_reject_json_constant).decode
+
+
 def _json_loads(raw: str):
-    return json.loads(raw, parse_constant=_reject_json_constant)
+    return _JSON_STRICT_DECODE(raw)
 
 
 def _decode_encrypted_text(enc: str) -> str:
@@ -134,8 +143,8 @@ def _content(content, param):
 def _reasoning_text(item, param) -> str:
     """The thinking a reasoning item carries: its reasoning_text content, else our own encrypted_content.  A summary
     alone, or another server's encrypted_content, carries none that can go back into the prompt."""
-    texts = [p.get("text") or "" for p in item.get("content") or [] if isinstance(p, dict)
-             and p.get("type") in ("reasoning_text", "text")]
+    texts = [p.get("text") or "" for p in item.get("content") or () if isinstance(p, dict)
+             and p.get("type") in _REASONING_TEXT_TYPES]
     if texts:
         return "".join(texts)
     enc = item.get("encrypted_content")
@@ -265,9 +274,8 @@ def input_messages(req: dict) -> list[dict]:
 
     req_tools = req.get("tools")
     for i, item in enumerate(items):
-        param = f"input[{i}]"
         if not isinstance(item, dict):
-            raise ResponsesError("expected an input item object", param)
+            raise ResponsesError("expected an input item object", f"input[{i}]")
         kind = item.get("type") or ("message" if "role" in item else None)
         if held and kind not in _HELD_KEEP_TYPES:
             flush_held()                             # the calls' outputs stopped coming: the held messages go here
@@ -275,8 +283,14 @@ def input_messages(req: dict) -> list[dict]:
         if kind == "message":
             role = item.get("role")
             if role not in _VALID_ROLES:
-                raise ResponsesError(f"unknown message role {role!r}", param + ".role")
-            content = _content(item.get("content"), param + ".content")
+                raise ResponsesError(f"unknown message role {role!r}", f"input[{i}].role")
+            raw_content = item.get("content")
+            if isinstance(raw_content, str):
+                content = raw_content
+            elif raw_content is None:
+                content = ""
+            else:
+                content = _content(raw_content, f"input[{i}].content")
             if role == "assistant":
                 turn(content if isinstance(content, str) else "".join(
                     p.get("text", "") for p in content if p.get("type") == "text"))
@@ -285,7 +299,7 @@ def input_messages(req: dict) -> list[dict]:
                 thinking.clear()
                 messages.append({"role": "system" if role == "developer" else role, "content": content})
         elif kind == "reasoning":
-            text = _reasoning_text(item, param)
+            text = _reasoning_text(item, f"input[{i}]")
             if text:
                 if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
                     open_turn = None                 # thinking starts a new model turn
@@ -295,12 +309,18 @@ def input_messages(req: dict) -> list[dict]:
             field = "action" if kind == "multi_agent_call" and "name" not in item else "name"
             name = item.get(field)
             if not isinstance(name, str) or not name:
-                raise ResponsesError(f"a {kind} needs a {field}", f"{param}.{field}")
+                raise ResponsesError(f"a {kind} needs a {field}", f"input[{i}].{field}")
             ns = item.get("namespace")
             if ns:
                 name = f"{ns}.{name}"
             if kind != "custom_tool_call":
-                args = _arguments(item.get("arguments"), param + ".arguments", tools=req_tools, name=name)
+                raw_args = item.get("arguments")
+                if isinstance(raw_args, dict):
+                    args = raw_args
+                elif raw_args is None:
+                    args = {}
+                else:
+                    args = _arguments(raw_args, f"input[{i}].arguments", tools=req_tools, name=name)
             else:
                 raw_in = item.get("input")
                 args = {"input": raw_in if isinstance(raw_in, str) else ""}
@@ -316,22 +336,30 @@ def input_messages(req: dict) -> list[dict]:
             call_id = item.get("call_id")
             target.setdefault("tool_calls", []).append({
                 "function": {"name": CLIENT_TOOL_SEARCH, "arguments": _arguments(item.get("arguments"),
-                                                                               param + ".arguments")},
+                                                                               f"input[{i}].arguments")},
                 "_call_id": call_id})
             if call_id:
                 unanswered.add(call_id)
         elif kind in _OUTPUT_INPUT_TYPES:
+            call_id = item.get("call_id")
             if kind == "tool_search_output":         # declared below, once the results are in the model's order
-                messages.append({"role": "tool", "content": "", "_found": (item, param), "_call_id": item.get("call_id")})
+                messages.append({"role": "tool", "content": "", "_found": (item, f"input[{i}]"), "_call_id": call_id})
             else:
-                messages.append({"role": "tool", "content": _tool_output(item, param), "_call_id": item.get("call_id")})
+                raw_out = item.get("output")
+                if isinstance(raw_out, str):
+                    out_content = raw_out
+                elif isinstance(raw_out, dict):
+                    out_content = _JSON_ENCODE(raw_out)
+                else:
+                    out_content = _tool_output(item, f"input[{i}]")
+                messages.append({"role": "tool", "content": out_content, "_call_id": call_id})
             open_turn = None
             thinking.clear()
-            unanswered.discard(item.get("call_id"))
+            unanswered.discard(call_id)
             if held and not unanswered:
                 flush_held()
         elif kind == "agent_message":
-            message = {"role": "user", "content": _agent_message(item, param)}
+            message = {"role": "user", "content": _agent_message(item, f"input[{i}]")}
             open_turn = None
             thinking.clear()
             (held if unanswered else messages).append(message)
@@ -343,7 +371,7 @@ def input_messages(req: dict) -> list[dict]:
             if item.get("content") not in (None, "", []):
                 open_turn = None
                 thinking.clear()
-                messages.append({"role": "user", "content": _content(item.get("content"), param + ".content")})
+                messages.append({"role": "user", "content": _content(item.get("content"), f"input[{i}].content")})
             else:
                 text = item.get("prompt") or item.get("text")
                 if isinstance(text, str) and text.strip():
@@ -353,9 +381,9 @@ def input_messages(req: dict) -> list[dict]:
             continue
         elif kind == "item_reference":
             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
-                                 "themselves", param, "unsupported_parameter")
+                                 "themselves", f"input[{i}]", "unsupported_parameter")
         else:
-            raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
+            raise ResponsesError(f"input items of type {kind!r} are not supported", f"input[{i}].type",
                                  "unsupported_parameter")
     flush_held()
     _order_tool_results(messages)
@@ -417,7 +445,7 @@ def _declare(tool, param, tools, names, namespace=None, ns_description=""):
     description = tool.get("description") or ""
     if ns_description:
         description = ns_description + ("\n\n" + description if description else "")
-    if kind in ("function", "tool_search"):
+    if kind in _FUNC_OR_SEARCH_TYPES:
         params = tool.get("parameters") or {"type": "object", "properties": {}}
     else:                                            # custom: free-form text, maybe in a grammar the model reads
         fmt = tool.get("format") or {}
@@ -438,7 +466,7 @@ def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
         if not isinstance(tool, dict):
             raise ResponsesError("expected a tool object", param)
         kind = tool.get("type")
-        if kind in ("function", "custom"):
+        if kind in _DECLARED_TOOL_TYPES:
             _declare(tool, param, tools, names)
         elif kind == "namespace":
             ns_name = tool.get("name")
@@ -447,8 +475,8 @@ def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
                 if ns_description and isinstance(ns_name, str) and ns_name:
                     ns_descriptions.setdefault(ns_name, ns_description)
                 ns_description = ""
-            for j, member in enumerate(tool.get("tools") or []):
-                if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
+            for j, member in enumerate(tool.get("tools") or ()):
+                if not isinstance(member, dict) or member.get("type", "function") not in _DECLARED_TOOL_TYPES:
                     raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
                 _declare({"type": "function", **member}, f"{param}.tools[{j}]", tools, names, tool.get("name"),
                          ns_description)
@@ -470,10 +498,11 @@ def request_tools(req: dict):
         raise ResponsesError("tools must be an array", "tools")
     # #782 (Codex v0.160): `additional_tools` input items carry more tool definitions (a `tools` array, as the request
     # has); they join the request's own, and an item without a usable array adds nothing
-    extra = [t for item in (req.get("input") if isinstance(req.get("input"), list) else [])
+    req_input = req.get("input")
+    extra = [t for item in req_input
              if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list)
-             for t in item["tools"]]
-    _declare_tools(list(given) + extra, "tools", tools, names, skipped)
+             for t in item["tools"]] if isinstance(req_input, list) else []
+    _declare_tools(list(given) + extra if extra else given, "tools", tools, names, skipped)
     choice = req.get("tool_choice")
     if choice == "none":
         return None, names, skipped
@@ -532,7 +561,8 @@ def client_found_tools(req: dict):
     response accept these names is decided where the request's tools and names reach them (serve/server.py's
     /v1/responses handler, after the prompt is made): that eligibility change is separate (ENG-SERVE)."""
     tools, names = [], {}
-    for i, item in enumerate(req.get("input") if isinstance(req.get("input"), list) else []):
+    req_input = req.get("input")
+    for i, item in enumerate(req_input if isinstance(req_input, list) else ()):
         if isinstance(item, dict) and item.get("type") == "tool_search_output":
             found, found_names, _ = _found_tools(item, f"input[{i}]")
             for t in found:                                        # a tool found twice is declared once
@@ -575,7 +605,7 @@ def _title_text(req: dict) -> str:
         text = text.split("User prompt:", 1)[1]
     line = next((x.strip() for x in text.splitlines() if x.strip()), "Untitled")
     line = line.strip(" \"'`")
-    while line and line[-1] in ".。!！?？,，;；:：":
+    while line and line[-1] in _TITLE_TRAILING_PUNCT:
         line = line[:-1].rstrip()
     return line[:36].rstrip() or "Untitled"
 
@@ -647,10 +677,15 @@ def prompt_made(req: dict, tools):
     leaves its conversation and those tools for that conversation's compaction. A thread-title turn is another
     session Codex sends beside the real one, and it does not replace this entry."""
     global _kept_prompt_tools
-    if (_turn_body(req) or {}).get("thread_source") == "thread_title":
+    turn = _turn_body(req)
+    if turn is None or turn.get("thread_source") == "thread_title":
         return
-    kind, conversation = _codex_turn(req)
-    if conversation is not None and kind != "compaction":
+    kind = turn.get("request_kind")
+    if kind == "compaction":
+        return
+    sid, tid = turn.get("session_id"), turn.get("thread_id")
+    if isinstance(sid, str) and sid and isinstance(tid, str) and tid:
+        conversation = (sid, tid)
         try:
             dumped = _JSON_STRICT_ENCODE(tools) if tools else None
         except (TypeError, ValueError):
@@ -677,7 +712,7 @@ def text_format(req: dict):
     if kind == "json_object":
         return {"type": "json_object", **extra}
     if kind == "json_schema":
-        spec = {k: fmt[k] for k in ("name", "schema", "strict", "description") if k in fmt}
+        spec = {k: fmt[k] for k in _JSON_SCHEMA_KEYS if k in fmt}
         return {"type": "json_schema", "json_schema": spec, **extra}
     raise ResponsesError("text.format.type must be text, json_object or json_schema", "text.format.type")
 
@@ -703,7 +738,7 @@ def check_request(req: dict) -> None:
                           (isinstance(n, float) and (not math.isfinite(n) or not n.is_integer())) or n < -1):
         raise ResponsesError("max_output_tokens must be a whole number, 1 or more, or -1 or 0 for no cap",
                              "max_output_tokens")
-    for fp_name in ("temperature", "top_p"):
+    for fp_name in _FLOAT_PARAMS:
         fp_val = req.get(fp_name)
         if fp_val is not None and (isinstance(fp_val, bool) or not isinstance(fp_val, (int, float)) or
                                    (isinstance(fp_val, float) and not math.isfinite(fp_val))):
@@ -728,6 +763,8 @@ def template_kwargs(req: dict, shared: dict, *, qwen4_effort: bool = False) -> d
 class Assembler:
     """One response: its output items and its typed events, built from Service.run's events.  The non-streaming
     answer is the `response` of the last event, so both modes are the same items."""
+    __slots__ = ("names", "encrypted", "json_mode", "emit_intermediate", "prompt_tokens", "seq",
+                 "_output_index", "item", "_fragments", "json_text", "called", "response")
 
     def __init__(self, req: dict, model: str, prompt_tokens: int, names: dict, encrypted: bool,
                  json_mode: bool = False, *, emit_intermediate: bool = True):
@@ -801,7 +838,8 @@ class Assembler:
             item["content"].append(part)
             if self.emit_intermediate:
                 out.append(self.event("response.content_part.added", item_id=item["id"], output_index=idx,
-                                      content_index=0, part=_clone_json_value(part)))
+                                      content_index=0,
+                                      part={"type": "output_text", "text": "", "annotations": [], "logprobs": []}))
         return out
 
     @property
@@ -959,7 +997,7 @@ class Assembler:
                 item["input"] = value if isinstance(value, str) else _JSON_ENCODE(ev.call.arguments)
                 if self.emit_intermediate:
                     out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
-                                          output_index=self.index, delta=item["input"]))
+                                          output_index=self._output_index, delta=item["input"]))
             elif item["type"] == "tool_search_call":    # the client reads an object, sent whole: no argument deltas
                 item["arguments"] = ev.call.arguments if isinstance(ev.call.arguments, dict) else {}
             out += self.close("completed")
@@ -973,9 +1011,10 @@ class Assembler:
                           "content": []})
         self.item["content"][0]["text"] = text
         if self.emit_intermediate:
-            out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
+            out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self._output_index,
                                   content_index=0, delta=text, logprobs=[]))
-        return out + self.close(status)
+        out.extend(self.close(status))
+        return out
 
     def _call_started(self) -> list[dict]:
         """The first tool call of a JSON-format turn: this turn is not the final answer, so what the model wrote
@@ -1032,10 +1071,12 @@ class Assembler:
         if length:
             self.response["status"] = "incomplete"
             self.response["incomplete_details"] = {"reason": "max_output_tokens"}
-            return out + [self._with_timings(self.event("response.incomplete", response=self.snapshot()), done)]
+            out.append(self._with_timings(self.event("response.incomplete", response=self.snapshot()), done))
+            return out
         self.response["status"] = "completed"
         self.response["completed_at"] = int(time.time())
-        return out + [self._with_timings(self.event("response.completed", response=self.snapshot()), done)]
+        out.append(self._with_timings(self.event("response.completed", response=self.snapshot()), done))
+        return out
 
     @staticmethod
     def _with_timings(event: dict, done: dict) -> dict:

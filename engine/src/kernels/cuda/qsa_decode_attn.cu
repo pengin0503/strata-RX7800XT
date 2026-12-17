@@ -37,6 +37,17 @@ inline bool env_is_1(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
+inline bool env_parse_nonzero(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return false;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return end != v && parsed != 0;
+}
+inline int env_parse_tristate(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return -1;
+    return env_parse_nonzero(v) ? 1 : 0;
+}
 #if defined(STRATA_HIP_GFX906)
 inline bool query_swizzle_env() {
     return env_eq1("STRATA_GFX906_ATTN_QUERY_SWIZZLE");
@@ -413,9 +424,8 @@ static inline bool rdna3_dpp_attn() { return false; }
 // is active. Explicit STRATA_ATTN_PRE75_SLOTS=0/1 wins; otherwise follows STRATA_BATCH_QSA_STREAM_OPT.
 bool pre75_slots_on() {
     const char* v = std::getenv("STRATA_ATTN_PRE75_SLOTS");
-    if (v != nullptr) return std::atoi(v) != 0;
-    const char* b = std::getenv("STRATA_BATCH_QSA_STREAM_OPT");
-    return b != nullptr && std::atoi(b) != 0;
+    if (v != nullptr) return env_parse_nonzero(v);
+    return env_parse_tristate("STRATA_BATCH_QSA_STREAM_OPT") == 1;
 }
 #endif
 
@@ -479,8 +489,7 @@ inline bool attn_nt_kv_stream(int kv_mode, int64_t n_q, int64_t cap, const QsaSh
 // STRATA_ATTN_MERGE_V2: 1 merges with attn_merge_v2_kernel, 0 with attn_merge_kernel.  Unset it follows
 // STRATA_ATTN_DAILY (the Daily had it on by default on NVIDIA), so upstream's merger stays the default.
 int attn_merge_v2() {
-    const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
-    const int env = (v != nullptr && *v != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    const int env = env_parse_tristate("STRATA_ATTN_MERGE_V2");
     if (env >= 0) return env;
 #if defined(__HIPCC__)
     return (qsa_hip_dev_caps() & 4u) != 0u ? 1 : 0;   // default ON for RDNA3/4 Wave32 (gfx11/gfx12)
@@ -539,7 +548,8 @@ bool maybe_launch_photon_hip_wave32_merge(const float* part_acc, const float* pa
                      cfg.splits, cfg.alpha, kLdsPlan.max_kernel_bytes(), kLdsPlan.min_workgroups_per_cu(),
                      (photon_acc && photon_m && photon_l && n_photon_splits > 0) ? "attached" : "pending");
     }
-    if (!kLdsPlan.fits_32k_budget() || !photon_acc || !photon_m || !photon_l || n_photon_splits <= 0) {
+    if (!kLdsPlan.fits_32k_budget() || !photon_acc || !photon_m || !photon_l ||
+        n_photon_splits <= 0 || n_chunks <= 0 || n_head == 0u || n_q == 0u) {
         return false;
     }
     const dim3 grid(n_head, n_q, 1u);
@@ -564,11 +574,16 @@ struct AttnScratchLayout {
     float scale;
 };
 
+constexpr float kAttnScale = 0.0625f;  // exact 1.0f / sqrtf(256.0f)
+static_assert(HD == 256, "kAttnScale assumes HD == 256 (1/sqrt(256) == 0.0625f)");
+
 AttnScratchLayout make_scratch_layout(int64_t cap, const QsaShapes& s, float* scratch, bool batched = true) {
-    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
-    float* pm = scratch + (size_t) n_chunks * s.n_head * HD;
+    const int64_t n_chunks64 = (cap + CHUNK - 1) / CHUNK;
+    const int n_chunks = (int) n_chunks64;
+    const size_t n_ch_heads = (size_t) n_chunks64 * (size_t) s.n_head;
+    float* pm = scratch + n_ch_heads * (size_t) HD;
     return {n_chunks, batched ? (long long) qsa_decode_attn_scratch_floats(cap, s) : 0LL,
-            scratch, pm, pm + (size_t) n_chunks * s.n_head, 1.0f / sqrtf((float) HD)};
+            scratch, pm, pm + n_ch_heads, kAttnScale};
 }
 
 void check_attn_cuda(const char* what) {
@@ -596,18 +611,8 @@ void dispatch_kv_mode(int kv_mode, Fn&& fn) {
 }
 
 #if defined(__HIPCC__) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
-bool qsa_attn_gfx1101() {
-    int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
-    static std::atomic<int> per_device[64]{};
-    int ok = per_device[dev].load(std::memory_order_relaxed);
-    if (!ok) {
-        hipDeviceProp_t p{};
-        if (hipGetDeviceProperties(&p, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
-        ok = p.warpSize == 32 && gfx_arch_is(p.gcnArchName, "gfx1101") ? 1 : -1;
-        per_device[dev].store(ok, std::memory_order_relaxed);
-    }
-    return ok == 1;
+inline bool qsa_attn_gfx1101() {
+    return (qsa_hip_dev_caps() & 16u) != 0u;
 }
 #endif
 
@@ -615,6 +620,7 @@ bool qsa_attn_gfx1101() {
 void launch_merge(int v2, const float* part_acc, const float* part_m, const float* part_l, int n_chunks,
                   const int32_t* steps, float* attn, long long stride, unsigned n_head, unsigned n_q, cudaStream_t st,
                   bool allow_photon = true) {
+    if (n_head == 0u || n_q == 0u || n_chunks <= 0) return;
     if (allow_photon && maybe_launch_photon_hip_wave32_merge(part_acc, part_m, part_l, n_chunks, stride, nullptr,
                                                              nullptr, nullptr, 0, attn, n_head, n_q, st)) {
         return;
@@ -729,8 +735,8 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
 
 bool valid_attn_geom(const QsaShapes& s, int64_t cap, const float* q, const float* attn,
                      const float* scratch, const int32_t* ids, const int32_t* steps) {
-    return s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv && s.page_size > 0 &&
-           cap > 0 && q && attn && scratch && ids && steps;
+    return s.head_dim == HD && s.n_head_kv > 0 && s.n_head == (int64_t) G * s.n_head_kv &&
+           s.page_size > 0 && cap > 0 && cap <= INT32_MAX && q && attn && scratch && ids && steps;
 }
 
 }  // namespace
@@ -800,10 +806,10 @@ bool try_mtp_attn_live_chunks(const float* q, const QsaAttnPools& pools, const i
                               float* scratch, float* attn, void* stream, int* observed) {
     if (observed) *observed = -1;
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-    const bool enabled = env_is_1("STRATA_MTP_ATTN_LIVE_CHUNKS");
-    const char* flag = observed ? std::getenv("STRATA_MTP_ATTN_LIVE_CHUNKS") : nullptr;
-    const int mode_trial = observed ? (flag && (flag[0] == '0' || flag[0] == '1') && !flag[1] ? flag[0]-'0' : -1)
-                                   : enabled ? 1 : -1;
+    const char* flag = std::getenv("STRATA_MTP_ATTN_LIVE_CHUNKS");
+    const int mode_trial = (flag != nullptr && flag[1] == '\0' &&
+                            (flag[0] == '1' || (observed != nullptr && flag[0] == '0')))
+                               ? (flag[0] - '0') : -1;
     if (mode_trial < 0 || (qsa_hip_dev_caps() & 16u) == 0 || cap % CHUNK != 0 || cap > INT32_MAX ||
         !valid_attn_geom(s, cap, q, attn, scratch, ids, step) || !pools.page_table ||
         !attn_merge_v2() || lane_cell_attn() || rdna3_dpp_attn()) return false;
@@ -1042,7 +1048,8 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int daily_chunk,
                                  void* stream) {
-    if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch ||
+    if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head_kv <= 0 ||
+        s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || cap > INT32_MAX || !scratch ||
         !q || !ids || !steps || !pools.page_table || (daily_chunk != 0 && daily_chunk != 1)) {
         std::fprintf(stderr, "qsa_decode_attn_chunks_only: unsupported geometry or missing buffers\n");
         std::exit(1);
@@ -1053,7 +1060,8 @@ void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, cons
 
 void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch,
                                 float* attn, int64_t n_q, int v2, void* stream) {
-    if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch ||
+    if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head_kv <= 0 ||
+        s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || cap > INT32_MAX || !scratch ||
         (v2 != 0 && v2 != 1 && v2 != 2) || !steps || !attn) {
         std::fprintf(stderr, "qsa_decode_attn_merge_only: unsupported geometry or missing buffers\n");
         std::exit(1);

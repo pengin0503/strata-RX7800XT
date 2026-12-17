@@ -15,11 +15,17 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "dflash2.cu requires Wave32 (gfx1101)");
+#endif
 
 namespace strata::kernels {
 namespace {
@@ -32,57 +38,32 @@ __device__ __forceinline__ void df2_lds_barrier() {
 inline int df2_parse_env_int(const char* name, int def) noexcept {
     const char* e = std::getenv(name);
     if (e == nullptr || e[0] == '\0') return def;
+    errno = 0;
     char* end = nullptr;
     const long parsed = std::strtol(e, &end, 10);
     if (end == e) return def;
-    if (parsed > 2147483647L) return 2147483647;
-    if (parsed < -2147483647L - 1L) return (-2147483647 - 1);
+    if (errno == ERANGE || parsed > INT_MAX) return INT_MAX;
+    if (parsed < INT_MIN) return INT_MIN;
     return static_cast<int>(parsed);
 }
 
 inline int df2_env_gemm4() noexcept {
-    static std::atomic<int> cache{-2147483647 - 1};
-    int v = cache.load(std::memory_order_relaxed);
-    if (v == (-2147483647 - 1)) {
-        v = df2_parse_env_int("STRATA_DF2_GEMM4", 0);
-        if (v == (-2147483647 - 1)) v = 0;
-        cache.store(v, std::memory_order_relaxed);
-    }
-    return v;
+    return df2_parse_env_int("STRATA_DF2_GEMM4", 0);
 }
 
 inline int df2_env_gemm() noexcept {
-    static std::atomic<int> cache{-2147483647 - 1};
-    int v = cache.load(std::memory_order_relaxed);
-    if (v == (-2147483647 - 1)) {
-        v = df2_parse_env_int("STRATA_DF2_GEMM", 1);
-        if (v == (-2147483647 - 1)) v = 1;
-        cache.store(v, std::memory_order_relaxed);
-    }
-    return v;
+    return df2_parse_env_int("STRATA_DF2_GEMM", 1);
 }
 
 #if !defined(__HIPCC__)
 inline bool df2_env_attn_tc_ok() noexcept {
-    static std::atomic<int> cache{-1};
-    int v = cache.load(std::memory_order_relaxed);
-    if (v < 0) {
-        const char* e = std::getenv("STRATA_DF2_ATTN_TC");
-        v = !(e && e[0] == '0') ? 1 : 0;
-        cache.store(v, std::memory_order_relaxed);
-    }
-    return v != 0;
+    const char* e = std::getenv("STRATA_DF2_ATTN_TC");
+    return !(e && e[0] == '0');
 }
 
 inline bool df2_env_gemm_tc_ok() noexcept {
-    static std::atomic<int> cache{-1};
-    int v = cache.load(std::memory_order_relaxed);
-    if (v < 0) {
-        const char* e = std::getenv("STRATA_DF2_GEMM_TC");
-        v = (e != nullptr && e[0] != '\0' && e[0] != '0') ? 1 : 0;
-        cache.store(v, std::memory_order_relaxed);
-    }
-    return v != 0;
+    const char* e = std::getenv("STRATA_DF2_GEMM_TC");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
 }
 #endif
 
@@ -299,8 +280,8 @@ __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, in
     const int lane = threadIdx.x & 31;
     const float amax = df2_wave_max(fabsf(v));
     const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
-    xq[(size_t) col * K + blk * 32 + lane] = (int8_t) __float2int_rn(v * inv);
-    if (lane == 0) xd[(size_t) col * (K / 32) + blk] = amax / 127.0f;
+    xq[(size_t) col * (size_t) K + (size_t) blk * 32 + (size_t) lane] = (int8_t) __float2int_rn(v * inv);
+    if (lane == 0) xd[(size_t) col * (size_t) (K / 32) + (size_t) blk] = amax / 127.0f;
 }
 
 __global__ void __launch_bounds__(256) quant_rows_kernel(const float* __restrict__ x, int K, int8_t* __restrict__ xq, float* __restrict__ xd) {
@@ -355,16 +336,19 @@ __global__ void __launch_bounds__(256) mask_rms_quant_kernel(float* __restrict__
         const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
         const int8_t code = (int8_t) __float2int_rn(v * inv);
         const float d = amax / 127.0f;
-        xn[col*N + i] = v;
-        xq[col*N + i] = code;
-        if (lane == 0) xd[col*(N/32) + blk] = d;
+        const size_t col_off = (size_t) col * (size_t) N + (size_t) i;
+        const size_t n_blks = (size_t) (N / 32);
+        xn[col_off] = v;
+        xq[col_off] = code;
+        if (lane == 0) xd[(size_t) col * n_blks + (size_t) blk] = d;
         if (col == 1) {
 #pragma unroll
             for (int r = 2; r < kDf2Rows; ++r) {
-                h[r*N + i] = raw;
-                xn[r*N + i] = v;
-                xq[r*N + i] = code;
-                if (lane == 0) xd[r*(N/32) + blk] = d;
+                const size_t r_off = (size_t) r * (size_t) N + (size_t) i;
+                h[r_off] = raw;
+                xn[r_off] = v;
+                xq[r_off] = code;
+                if (lane == 0) xd[(size_t) r * n_blks + (size_t) blk] = d;
             }
         }
     }
@@ -416,7 +400,7 @@ __device__ __forceinline__ float df2_norm_rope_elem(float x, float gamma_d, cons
     y[d] = v;
     df2_lds_barrier();
     const int i = d & 63;
-    const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
+    const float c = table[((size_t) r * 2 + 0) * 64 + i], sn = table[((size_t) r * 2 + 1) * 64 + i];
     return d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
 }
 
@@ -599,8 +583,8 @@ __global__ void __launch_bounds__(256) topk_merge_kernel(const float* __restrict
             df2_topk_step3<1>(v, ix, p);
             if (tid == 0) {
                 if (p >= 0) si[p] = -1;
-                val[row * kDf2TopK + k] = v;
-                tok[row * kDf2TopK + k] = p >= 0 ? (idx_map ? idx_map[ix] : ix) : 0;
+                val[(size_t) row * kDf2TopK + k] = v;
+                tok[(size_t) row * kDf2TopK + k] = p >= 0 ? (idx_map ? idx_map[ix] : ix) : 0;
             }
         }
         df2_lds_barrier();
@@ -629,7 +613,7 @@ __global__ void __launch_bounds__(256) select_kernel(const float* __restrict__ h
         else vp[tid] = bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
         df2_lds_barrier();
         for (int j = w * 2; j < w * 2 + 2; ++j) {
-            const int t = tok[i * kDf2TopK + j];
+            const int t = tok[(size_t) i * kDf2TopK + j];
             float acc = 0.0f;
             if constexpr (Q4) {
                 const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
@@ -645,7 +629,7 @@ __global__ void __launch_bounds__(256) select_kernel(const float* __restrict__ h
                 }
             }
             acc = df2_wave_sum(acc);
-            if (lane == 0) sc[j] = unary[i * kDf2TopK + j] + acc;
+            if (lane == 0) sc[j] = unary[(size_t) i * kDf2TopK + j] + acc;
         }
         df2_lds_barrier();
         if (tid < 32) {
@@ -662,7 +646,7 @@ __global__ void __launch_bounds__(256) select_kernel(const float* __restrict__ h
             z += df2_xmov_f32<2>(z);
             z += df2_xmov_f32<1>(z);
             if (tid == 0) {
-                out_tok[i] = tok[i * kDf2TopK + bj];
+                out_tok[i] = tok[(size_t) i * kDf2TopK + bj];
                 out_prob[i] = 1.0f / z;
                 prev = out_tok[i];
             }
@@ -699,7 +683,7 @@ __global__ void __launch_bounds__(256) tap_gr_kernel(const float* __restrict__ R
 
 void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_stride, const float* inject, int64_t inj_stride, float* out, int64_t out_stride,
                 int rows, int64_t n_embd, int hc, void* stream) {
-    if (rows <= 0 || n_embd <= 0) return;
+    if (rows <= 0 || n_embd <= 0 || hc <= 0 || !R || !bo || !inject || !out) return;
     tap_gr_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(R, R_stride, bo, bo_stride, inject, inj_stride, out,
                                                                                                   out_stride, n_embd, hc);
     check("tap_gr");
@@ -707,14 +691,14 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 
 void df2_conv(const float* x, const float* dyn, int dyn_stride, const float* base, const float* resid, float* out, int rows, int H, int group,
               void* stream) {
-    if (rows <= 0 || H <= 0) return;
+    if (rows <= 0 || H <= 0 || group <= 0 || !x || !dyn || !base || !out) return;
     const int64_t n = (int64_t) rows * (int64_t) H;
     conv_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, resid, out, rows, H, group);
     check("conv");
 }
 
 void df2_rope_table(const int32_t* pos, int rows, float theta, float* table, void* stream) {
-    if (rows <= 0) return;
+    if (rows <= 0 || !pos || !table) return;
     rope_table_kernel<<<(unsigned) rows, 64, 0, (cudaStream_t) stream>>>(pos, rows, theta, table);
     check("rope_table");
 }
@@ -726,7 +710,8 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
     // including masked V lanes; zero*Inf must not change to zero*zero.
     const bool prefix = causal && live_queries > 0 && live_queries < kDf2Rows;
     const int n_qgrp = nh >> 2;
-    if (nh <= 0 || n_qgrp <= 0) return;
+    if (nh <= 0 || n_qgrp <= 0 || nkv <= 0 || ring_slots <= 0 ||
+        !q || !kring || !vring || !kblk || !vblk || !anchor_pos || !part || !xq || !xd) return;
 #if defined(__HIP_PLATFORM_AMD__)
     if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
         const dim3 grid(n_qgrp, kDf2MaxChunks);
@@ -757,7 +742,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream, int begin_row) {
-    if (rows <= 0 || H <= 0) return;
+    if (rows <= 0 || H <= 0 || group <= 0 || !x || !dyn || !base || !h || !gamma || !xq || !xd) return;
     if (H > 3 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
     if (begin_row != 0 && (begin_row != 1 || rows >= kDf2Rows))
         throw std::invalid_argument("df2_conv_rms_quant: invalid absolute row span");
@@ -790,51 +775,53 @@ void df2_swift_final_rms(const float* x, const float* dyn, int dyn_stride, const
 
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream) {
-    if (rows <= 0 || q_heads + k_heads <= 0) return;
+    if (rows <= 0 || q_heads < 0 || k_heads < 0 || q_heads + k_heads <= 0 || !table) return;
+    if ((q_heads > 0 && (!q || !gq || !qo)) || (k_heads > 0 && (!k || !gk || !ko))) return;
     norm_rope_qk_kernel<<<dim3((unsigned) rows, (unsigned) (q_heads + k_heads)), HD, 0, (cudaStream_t) stream>>>(q, k, gq, gk, table, qo, ko, q_heads, k_heads, eps);
     check("norm_rope_qk");
 }
 
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag, const int32_t* epoch) {
-    if (rows <= 0 || heads <= 0) return;
+    if (rows <= 0 || heads <= 0 || slots <= 0 || !kin || !vin || !gk || !pos || !table || !kring || !vring) return;
     kv_ring_kernel<<<dim3((unsigned) rows, (unsigned) heads), HD, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
     check("kv_ring");
 }
 
 void df2_rope_inv(float theta, double* inv, void* stream) {
+    if (!inv) return;
     rope_inv_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(theta, inv);
     check("rope_inv");
 }
 
 void df2_rope_table_inv(const int32_t* pos, int rows, const double* inv, float* table, void* stream) {
-    if (rows <= 0) return;
+    if (rows <= 0 || !pos || !inv || !table) return;
     rope_table_inv_kernel<<<(unsigned) rows, 64, 0, (cudaStream_t) stream>>>(pos, rows, inv, table);
     check("rope_table_inv");
 }
 
 void df2_iota_pos(int32_t* pos, int32_t pos0, int rows, void* stream) {
-    if (rows <= 0) return;
+    if (rows <= 0 || !pos) return;
     iota_pos_kernel<<<(rows + 255) / 256, 256, 0, (cudaStream_t) stream>>>(pos, pos0, rows);
     check("iota_pos");
 }
 
 #if defined(__HIPCC__) && defined(__linux__)
 void df2_swift_iota_rope(int32_t* pos, int32_t pos0, int rows, const double* inv, float* table, void* stream) {
-    if (rows <= 0) return;
+    if (rows <= 0 || !pos || !inv || !table) return;
     swift_iota_rope_kernel<<<rows, 64, 0, (cudaStream_t)stream>>>(pos, pos0, inv, table);
     check("swift_iota_rope");
 }
 
 bool df2_swift_context_grid(const Df2Mat* mats, int n, const void* xq, const float* xd, int in, int cols, void* stream) {
-    if (!mats || (n != 1 && n != 2) || g_gemm_variant ||
+    if (!mats || !xq || !xd || cols <= 0 || (n != 1 && n != 2) || g_gemm_variant ||
         !df2_swift_grid_shape(n, in, mats[0].n_out, n == 2 ? mats[1].n_out : 0, cols)) return false;
     Df2Segs segs{};
     segs.n = n;
     const bool q4 = mats[0].q4;
     int rows = 0;
     for (int i=0; i<n; ++i) {
-        if (mats[i].q4 != q4) return false;
+        if (mats[i].q4 != q4 || !mats[i].w || !mats[i].y) return false;
         const auto* w = static_cast<const int8_t*>(mats[i].w);
         const auto* d = reinterpret_cast<const __half*>(w + size_t(mats[i].n_out) * in / (q4 ? 2 : 1));
         segs.s[i] = Df2Seg{w, d, mats[i].y, mats[i].n_out, rows};
@@ -871,66 +858,11 @@ static int df2_q4_auto(int rows) {
 #define DF2_Q4_AUTO(rows) df2_q4_auto(rows)
 #endif
 
-void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
-    if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1) throw std::invalid_argument("df2_gemm: unsupported shape");
-    Df2Segs segs;
-    int rows = 0;
-    for (int i = 0; i < n; ++i) {
-        if (mats[i].n_out % 16 != 0) throw std::invalid_argument("df2_gemm: n_out must be a multiple of 16");
-        if (mats[i].q4 != mats[0].q4) throw std::invalid_argument("df2_gemm: one launch, one weight format");
-        const int8_t* q = static_cast<const int8_t*>(mats[i].w);
-        segs.s[i] = Df2Seg{q, reinterpret_cast<const __half*>(q + (size_t) mats[i].n_out * n_in / (mats[i].q4 ? 2 : 1)), mats[i].y, mats[i].n_out, rows};
-        rows += mats[i].n_out;
-    }
-    segs.n = n;
-    const int8_t* xqp = static_cast<const int8_t*>(xq);
-    cudaStream_t st = (cudaStream_t) stream;
-    if (ncols > 8) {
-#if !defined(__HIPCC__)
-        const Df2DevicePropsEntry* props = df2_current_device_props();
-        if (props != nullptr && props->cc_major >= 8 && (rows & 15) == 0) {
-            const dim3 grid((unsigned) (rows / 16), (unsigned) ((ncols + 63) / 64));
-            if (mats[0].q4) {
-                gemm_batch_tc_kernel<true><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
-                check("gemm4_batch_tc");
-            } else {
-                gemm_batch_tc_kernel<false><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
-                check("gemm8_batch_tc");
-            }
-            return;
-        }
-#endif
-        const int nb = n_in / 32;
-        for (int c0 = 0; c0 < ncols; c0 += 8) {
-            const int nc = (ncols - c0 < 8) ? (ncols - c0) : 8;
-            Df2Mat sub[3];
-            for (int i = 0; i < n; ++i) {
-                sub[i] = mats[i];
-                sub[i].y = mats[i].y + (size_t) c0 * (size_t) mats[i].n_out;
-            }
-            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream);
-        }
-        return;
-    }
-#if !defined(__HIPCC__)
-    const bool tc_gemm_env_ok = df2_env_gemm_tc_ok();
-    const Df2DevicePropsEntry* props = tc_gemm_env_ok ? df2_current_device_props() : nullptr;
-    if (props != nullptr && props->cc_major >= 8 && g_gemm_variant == 0 && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
-        if (mats[0].q4) {
-            gemm_tc_kernel<true><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
-            check("gemm4_tc");
-        } else {
-            gemm_tc_kernel<false><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
-            check("gemm8_tc");
-        }
-        return;
-    }
-#endif
-    if (mats[0].q4) {
-        const int tune4 = df2_env_gemm4();
-        const int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
+static void df2_gemm_launch_chunk(const Df2Segs& segs, int rows, bool q4, int variant,
+                                  const int8_t* xqp, const float* xd, int n_in, int ncols, cudaStream_t st) {
+    if (q4) {
 #define DF2_ROWS4_CASE(V, W, R, U) case V: gemm4_rows_kernel<W, R, U><<<(rows / 8) * (8 / R) / W, W * 32, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
-        switch (v4) {
+        switch (variant) {
             DF2_ROWS4_CASE(10, 4, 4, 2) DF2_ROWS4_CASE(11, 4, 2, 2) DF2_ROWS4_CASE(12, 4, 1, 2)
             DF2_ROWS4_CASE(13, 8, 2, 2) DF2_ROWS4_CASE(14, 8, 1, 2) DF2_ROWS4_CASE(15, 4, 2, 4)
             DF2_ROWS4_CASE(16, 4, 1, 4) DF2_ROWS4_CASE(17, 2, 2, 2) DF2_ROWS4_CASE(18, 8, 1, 4)
@@ -953,13 +885,6 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         check("gemm4");
         return;
     }
-    const int tune = df2_env_gemm();
-    const int variant = g_gemm_variant != 0 ? g_gemm_variant
-                        : tune == 0         ? (rows % 32 == 0 ? 1 : 2)
-                        : rows <= 1024      ? 20
-                        : rows <= 3072      ? 13
-                        : rows >= 15000     ? 10
-                                            : (rows % 32 == 0 ? 1 : 2);
 #define DF2_ROWS_CASE(V, W, R, U) case V: gemm_rows_kernel<W, R, U><<<(rows / 8) * (8 / R) / W, W * 32, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
     switch (variant) {
         DF2_ROWS_CASE(10, 4, 4, 2) DF2_ROWS_CASE(11, 4, 2, 2) DF2_ROWS_CASE(12, 4, 1, 2)
@@ -971,18 +896,106 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         case 4: gemm8_kernel<1, true, 2><<<rows / 8, 32, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
         case 5: gemm8_kernel<2, true, 1><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
         case 6: gemm8_kernel<2, true, 4><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
-        case 7: gemm8_kernel<4, true, 4><<<rows / 32, 128, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
-        case 8: gemm8_kernel<8, true, 2><<<rows / 64, 256, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
-        case 9: gemm8_kernel<4, false><<<rows / 32, 128, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
+        case 7:
+            if (rows % 32 == 0) gemm8_kernel<4, true, 4><<<rows / 32, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            else gemm8_kernel<2, true, 4><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            break;
+        case 8:
+            if (rows % 64 == 0) gemm8_kernel<8, true, 2><<<rows / 64, 256, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            else gemm8_kernel<2, true><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            break;
+        case 9:
+            if (rows % 32 == 0) gemm8_kernel<4, false><<<rows / 32, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            else gemm8_kernel<2, false><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            break;
         case 2: gemm8_kernel<2, true><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
-        default: gemm8_kernel<4, true><<<rows / 32, 128, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
+        default:
+            if (rows % 32 == 0) gemm8_kernel<4, true><<<rows / 32, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            else gemm8_kernel<2, true><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            break;
     }
 #undef DF2_ROWS_CASE
     check("gemm8");
 }
 
+void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
+    if (!mats || !xq || !xd || n < 1 || n > 3 || n_in <= 0 || n_in % 512 != 0 || ncols < 1)
+        throw std::invalid_argument("df2_gemm: unsupported shape");
+    Df2Segs segs{};
+    int rows = 0;
+    const bool q4 = mats[0].q4;
+    for (int i = 0; i < n; ++i) {
+        if (mats[i].n_out <= 0 || mats[i].n_out % 16 != 0 || !mats[i].w || !mats[i].y)
+            throw std::invalid_argument("df2_gemm: n_out must be a positive multiple of 16");
+        if (mats[i].q4 != q4) throw std::invalid_argument("df2_gemm: one launch, one weight format");
+        const int8_t* q = static_cast<const int8_t*>(mats[i].w);
+        segs.s[i] = Df2Seg{q, reinterpret_cast<const __half*>(q + (size_t) mats[i].n_out * (size_t) n_in / (q4 ? 2 : 1)), mats[i].y, mats[i].n_out, rows};
+        rows += mats[i].n_out;
+    }
+    segs.n = n;
+    const int8_t* xqp = static_cast<const int8_t*>(xq);
+    cudaStream_t st = (cudaStream_t) stream;
+#if !defined(__HIPCC__)
+    if (ncols > 8) {
+        const Df2DevicePropsEntry* props = df2_current_device_props();
+        if (props != nullptr && props->cc_major >= 8 && (rows & 15) == 0) {
+            const dim3 grid((unsigned) (rows / 16), (unsigned) ((ncols + 63) / 64));
+            if (q4) {
+                gemm_batch_tc_kernel<true><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                check("gemm4_batch_tc");
+            } else {
+                gemm_batch_tc_kernel<false><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                check("gemm8_batch_tc");
+            }
+            return;
+        }
+    } else {
+        const bool tc_gemm_env_ok = df2_env_gemm_tc_ok();
+        const Df2DevicePropsEntry* props = tc_gemm_env_ok ? df2_current_device_props() : nullptr;
+        if (props != nullptr && props->cc_major >= 8 && g_gemm_variant == 0 && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
+            if (q4) {
+                gemm_tc_kernel<true><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                check("gemm4_tc");
+            } else {
+                gemm_tc_kernel<false><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                check("gemm8_tc");
+            }
+            return;
+        }
+    }
+#endif
+    // Resolve variant, env overrides, and device properties once (hoisted out of the ncols > 8 chunk loop).
+    int variant = 0;
+    if (q4) {
+        const int tune4 = df2_env_gemm4();
+        variant = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
+    } else {
+        const int tune = df2_env_gemm();
+        variant = g_gemm_variant != 0 ? g_gemm_variant
+                  : tune == 0         ? (rows % 32 == 0 ? 1 : 2)
+                  : rows <= 1024      ? 20
+                  : rows <= 3072      ? 13
+                  : rows >= 15000     ? 10
+                                      : (rows % 32 == 0 ? 1 : 2);
+    }
+    if (ncols <= 8) {
+        df2_gemm_launch_chunk(segs, rows, q4, variant, xqp, xd, n_in, ncols, st);
+        return;
+    }
+    const int nb = n_in / 32;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = (ncols - c0 < 8) ? (ncols - c0) : 8;
+        Df2Segs sub = segs;
+        for (int i = 0; i < n; ++i) {
+            sub.s[i].y = segs.s[i].y + (size_t) c0 * (size_t) segs.s[i].n_out;
+        }
+        df2_gemm_launch_chunk(sub, rows, q4, variant, xqp + (size_t) c0 * (size_t) n_in,
+                              xd + (size_t) c0 * (size_t) nb, n_in, nc, st);
+    }
+}
+
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream) {
-    if (count <= 0) return;
+    if (count <= 0 || n_in < 32 || !blocks || !qs || !dpl) return;
     q4_tile_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(blocks), static_cast<uint8_t*>(qs),
                                                                                          static_cast<__half*>(dpl), n_in, count);
     check("q4_tile");
@@ -990,40 +1003,41 @@ void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream) {
     const int gx = (K / 32 + 7) / 8;
-    if (K <= 0 || ncols <= 0 || gx <= 0) return;
+    if (K <= 0 || ncols <= 0 || gx <= 0 || !x || !xq || !xd) return;
     quant_rows_kernel<<<dim3((unsigned) gx, (unsigned) ncols), 256, 0, (cudaStream_t) stream>>>(x, K, static_cast<int8_t*>(xq), xd);
     check("quant_rows");
 }
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
 void df2_mask_rms_quant(float* h, const float* gamma, float* xn, float eps, void* xq, float* xd, void* stream) {
+    if (!h || !gamma || !xn || !xq || !xd) return;
     mask_rms_quant_kernel<<<2, 256, 0, (cudaStream_t) stream>>>(h, gamma, xn, 2048, eps, static_cast<int8_t*>(xq), xd);
     check("mask_rms_quant");
 }
 #endif
 
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream) {
-    if (rows <= 0 || N <= 0) return;
+    if (rows <= 0 || N <= 0 || !h || !gamma || !xq || !xd) return;
     rms_quant_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(h, gamma, xn, N, eps, static_cast<int8_t*>(xq), xd);
     check("rms_quant");
 }
 
 void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream) {
     const int gx = (H / 32 + 7) / 8;
-    if (rows <= 0 || H <= 0 || gx <= 0) return;
+    if (rows <= 0 || H <= 0 || group <= 0 || gx <= 0 || !x || !dyn || !base || !xq || !xd) return;
     conv_quant_kernel<<<dim3((unsigned) gx, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, H, group, static_cast<int8_t*>(xq), xd);
     check("conv_quant");
 }
 
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream) {
     const int gx = (I / 32 + 7) / 8;
-    if (rows <= 0 || I <= 0 || gx <= 0) return;
+    if (rows <= 0 || I <= 0 || gx <= 0 || !gate || !up || !xq || !xd) return;
     swiglu_quant_kernel<<<dim3((unsigned) gx, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
     check("swiglu_quant");
 }
 
 void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream) {
-    if (count <= 0) return;
+    if (count <= 0 || n_in < 32 || !blocks || !qs || !dpl) return;
     q8_tile_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(blocks), static_cast<int8_t*>(qs),
                                                                                       static_cast<__half*>(dpl), n_in, count);
     check("q8_tile");
@@ -1031,7 +1045,7 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val,
               int32_t* tok, void* stream, bool lane_winners) {
-    if (rows <= 0 || n <= 0) return;
+    if (rows <= 0 || n <= 0 || !logits || !scratch || !val || !tok) return;
     const int span = 1 + (n - 1) / kDf2TopBlocks;
     if (span > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
     float* cval = reinterpret_cast<float*>(scratch);
@@ -1053,13 +1067,14 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
+    if (rows <= 0 || !hp || !unary || !tok || !pred_cb || !succ_cb || !anchor_tok || !out_tok || !out_prob) return;
     if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
     else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
     check("select");
 }
 
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {
-    if (rows <= 0 || n_embd <= 0) return;
+    if (rows <= 0 || n_embd <= 0 || hc <= 0 || !R || !out) return;
     tap_rows_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(R, out, out_stride, n_embd, hc);
     check("tap_rows");
 }

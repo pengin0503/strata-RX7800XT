@@ -100,6 +100,20 @@ const LINUX_ROCM_NON_CAP_DEFAULTS = Object.freeze(
   Object.entries(LINUX_ROCM_RX7800XT_DEFAULTS).filter(([key]) => !CAP_KEYS_SET.has(key)),
 );
 
+const DIR_EXISTS_TTL_MS = 30_000;
+const DIR_EXISTS_CACHE = new Map();
+
+function cachedDirExists(dir) {
+  const now = Date.now();
+  const hit = DIR_EXISTS_CACHE.get(dir);
+  if (hit && now - hit.at < DIR_EXISTS_TTL_MS) return hit.ok;
+  let ok = false;
+  try { ok = existsSync(dir); } catch { ok = false; }
+  if (DIR_EXISTS_CACHE.size >= 64) DIR_EXISTS_CACHE.delete(DIR_EXISTS_CACHE.keys().next().value);
+  DIR_EXISTS_CACHE.set(dir, { at: now, ok });
+  return ok;
+}
+
 /** Propagate ROCm/HIP and optional CUDA library/binary paths plus verified RX 7800 XT ROCm defaults on Linux launches without clobbering user env. */
 export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
   if (process.platform !== 'linux' || !baseEnv || typeof baseEnv !== 'object') return baseEnv;
@@ -108,57 +122,86 @@ export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
   delete next.HSA_OVERRIDE_GFX_VERSION;
   if (baseEnv.STRATA_RX7800XT_AUTO_OPT !== '0') {
     for (let i = 0; i < LINUX_ROCM_NON_CAP_DEFAULTS.length; i++) {
-      const [key, value] = LINUX_ROCM_NON_CAP_DEFAULTS[i];
-      if (next[key] === undefined) next[key] = value;
+      const pair = LINUX_ROCM_NON_CAP_DEFAULTS[i];
+      if (next[pair[0]] === undefined) next[pair[0]] = pair[1];
     }
     // Generic control processes may later launch CUDA or CPU. Only a known
     // HIP server gets the implicit cap here; Terminal also checks its backend.
-    Object.assign(next, linuxRocmCapEnv(baseEnv, backend === 'hip'));
+    const capEnv = linuxRocmCapEnv(baseEnv, backend === 'hip');
+    if (capEnv.STRATA_VRAM_CAP_MIB !== undefined) {
+      next.STRATA_VRAM_CAP_MIB = capEnv.STRATA_VRAM_CAP_MIB;
+      next.STRATA_HIP_SAFE_CAP_MIB = capEnv.STRATA_HIP_SAFE_CAP_MIB;
+    }
     const optinFile = typeof baseEnv.STRATA_RX7800XT_OPTIN_FILE === 'string' && baseEnv.STRATA_RX7800XT_OPTIN_FILE.trim()
       ? baseEnv.STRATA_RX7800XT_OPTIN_FILE.trim()
       : undefined;
     const optinFlags = loadOptinFlags(optinFile);
-    for (const [key, value] of Object.entries(optinFlags)) {
+    for (const key in optinFlags) {
+      if (!Object.prototype.hasOwnProperty.call(optinFlags, key)) continue;
+      const value = optinFlags[key];
       if ((value === '0' || value === '1') && next[key] === undefined) next[key] = value;
     }
   }
   let rocm = typeof next.ROCM_PATH === 'string' && next.ROCM_PATH.trim() ? next.ROCM_PATH.trim() : '';
-  if (!rocm) {
-    try { if (existsSync('/opt/rocm')) rocm = '/opt/rocm'; } catch { /* ignore */ }
-  }
-  const cudaCandidates = [];
+  if (!rocm && cachedDirExists('/opt/rocm')) rocm = '/opt/rocm';
+  let cuda0 = null;
+  let cudaExtra = null;
   for (let i = 0; i < CUDA_ENV_KEYS.length; i++) {
-    const val = typeof next[CUDA_ENV_KEYS[i]] === 'string' ? next[CUDA_ENV_KEYS[i]].trim() : '';
-    if (val && !cudaCandidates.includes(val)) cudaCandidates.push(val);
-  }
-  if (!cudaCandidates.includes('/usr/local/cuda')) {
-    try { if (existsSync('/usr/local/cuda')) cudaCandidates.push('/usr/local/cuda'); } catch { /* ignore */ }
-  }
-  const pathSets = new Map();
-  const ensureList = (key, dir) => {
-    let set = pathSets.get(key);
-    if (!set) {
-      const current = typeof next[key] === 'string' ? next[key] : '';
-      set = new Set(current ? current.split(delimiter).filter(Boolean) : []);
-      pathSets.set(key, set);
+    const raw = next[CUDA_ENV_KEYS[i]];
+    const val = typeof raw === 'string' ? raw.trim() : '';
+    if (!val) continue;
+    if (cuda0 === null) cuda0 = val;
+    else if (val !== cuda0) {
+      if (cudaExtra === null) cudaExtra = [val];
+      else if (!cudaExtra.includes(val)) cudaExtra.push(val);
     }
-    if (set.has(dir)) return;
-    try {
-      if (!existsSync(dir)) return;
-    } catch { return; }
-    set.add(dir);
-    const current = typeof next[key] === 'string' ? next[key] : '';
-    next[key] = current ? `${current}${delimiter}${dir}` : dir;
-  };
-  if (rocm) {
-    ensureList('LD_LIBRARY_PATH', join(rocm, 'lib'));
-    ensureList('LD_LIBRARY_PATH', join(rocm, 'lib64'));
-    ensureList('PATH', join(rocm, 'bin'));
   }
-  for (const cuda of cudaCandidates) {
-    ensureList('LD_LIBRARY_PATH', join(cuda, 'lib64'));
-    ensureList('LD_LIBRARY_PATH', join(cuda, 'lib'));
-    ensureList('PATH', join(cuda, 'bin'));
+  if (cuda0 !== '/usr/local/cuda' && !(cudaExtra && cudaExtra.includes('/usr/local/cuda')) && cachedDirExists('/usr/local/cuda')) {
+    if (cuda0 === null) cuda0 = '/usr/local/cuda';
+    else {
+      if (cudaExtra === null) cudaExtra = ['/usr/local/cuda'];
+      else cudaExtra.push('/usr/local/cuda');
+    }
+  }
+  if (rocm || cuda0 !== null) {
+    let ldSet = null;
+    let pathSet = null;
+    const ensureList = (key, dir) => {
+      if (!cachedDirExists(dir)) return;
+      let set = key === 'PATH' ? pathSet : ldSet;
+      if (!set) {
+        const current = typeof next[key] === 'string' ? next[key] : '';
+        set = new Set();
+        if (current) {
+          const parts = current.split(delimiter);
+          for (let i = 0; i < parts.length; i++) if (parts[i]) set.add(parts[i]);
+        }
+        if (key === 'PATH') pathSet = set;
+        else ldSet = set;
+      }
+      if (set.has(dir)) return;
+      set.add(dir);
+      const current = typeof next[key] === 'string' ? next[key] : '';
+      next[key] = current ? `${current}${delimiter}${dir}` : dir;
+    };
+    if (rocm) {
+      ensureList('LD_LIBRARY_PATH', join(rocm, 'lib'));
+      ensureList('LD_LIBRARY_PATH', join(rocm, 'lib64'));
+      ensureList('PATH', join(rocm, 'bin'));
+    }
+    if (cuda0 !== null) {
+      ensureList('LD_LIBRARY_PATH', join(cuda0, 'lib64'));
+      ensureList('LD_LIBRARY_PATH', join(cuda0, 'lib'));
+      ensureList('PATH', join(cuda0, 'bin'));
+    }
+    if (cudaExtra !== null) {
+      for (let i = 0; i < cudaExtra.length; i++) {
+        const cuda = cudaExtra[i];
+        ensureList('LD_LIBRARY_PATH', join(cuda, 'lib64'));
+        ensureList('LD_LIBRARY_PATH', join(cuda, 'lib'));
+        ensureList('PATH', join(cuda, 'bin'));
+      }
+    }
   }
   return next;
 }
@@ -202,7 +245,10 @@ export function attachStreamLines(stream, onLines) {
   if (!stream || typeof stream.on !== 'function') return;
   const decoder = new StringDecoder('utf8');
   let pending = '';
+  let flushed = false;
   const flush = () => {
+    if (flushed) return;
+    flushed = true;
     const tail = (pending + decoder.end()).slice(-MAX_STREAM_LINE_BUFFER).trim();
     pending = '';
     if (tail) onLines([tail], tail);
@@ -312,11 +358,17 @@ export async function freePort(requested, modelPort, instances) {
   const base = Number(requested ?? configured ?? 18500);
   if (!Number.isInteger(base) || base < 1024 || base > 65535) throw new Error('Choose a port from 1024 to 65535.');
   const allow8080 = Number(requested) === 8080 || configured === 8080;
-  const usedPorts = new Set();
-  for (const inst of instances.values()) usedPorts.add(inst.port);
+  let singlePort = null;
+  let usedPorts = null;
+  if (instances.size === 1) {
+    singlePort = instances.values().next().value?.port ?? null;
+  } else if (instances.size > 1) {
+    usedPorts = new Set();
+    for (const inst of instances.values()) usedPorts.add(inst.port);
+  }
   for (let port = base; port <= Math.min(65535, base + 20); port++) {
     if (!allow8080 && port === 8080) continue;
-    if (usedPorts.has(port)) {
+    if (usedPorts ? usedPorts.has(port) : (singlePort !== null && port === singlePort)) {
       if (requested) throw new Error('This private engine port is already in use. Choose another model server port in Settings → General, or stop the other program.');
       continue;
     }
@@ -458,10 +510,11 @@ export function createMcpClient({
       [...py0.args, script, ...(packaged ? ['--root', folder, '--src', control.control.dir] : [])],
       { cwd: packaged ? control.control.dir : folder, detached: process.platform !== 'win32', windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: linuxRocmEnv({ ...baseEnv, ...modelsEnv }) },
     );
+    const stdoutDecoder = new StringDecoder('utf8');
     client.stdin?.on?.('error', () => { /* handle EPIPE cleanly via exit/pending rejection */ });
     client.stdout?.on('data', chunk => {
       if (child !== client) return;
-      buffer += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '');
+      buffer += typeof chunk === 'string' ? chunk : Buffer.isBuffer(chunk) ? stdoutDecoder.write(chunk) : String(chunk ?? '');
       if (buffer.length > MAX_MCP_BUFFER_BYTES) {
         buffer = buffer.slice(-65536);
         append('control', 'MCP stdout buffer exceeded limit; truncated malformed output.');
@@ -696,14 +749,18 @@ export function createUpdateRunner({
   let stoppedForUpdate = null;
 
   function captureResumeSnapshot() {
-    const live = [...instances.values()].filter(i => i.status === 'ready' || i.status === 'loading');
-    if (!live.length) return null;
-    const list = live.map(i => i.loadArgs ?? normalizeLoadArgs({
-      model: i.model,
-      resourceProfile: i.resourceProfile ?? undefined,
-      vision: i.vision ? 'yes' : 'no',
-      gpus: i.gpus?.length ? i.gpus : undefined,
-    }, i.port)).filter(Boolean);
+    if (instances.size === 0) return null;
+    const list = [];
+    for (const i of instances.values()) {
+      if (i.status !== 'ready' && i.status !== 'loading') continue;
+      const entry = i.loadArgs ?? normalizeLoadArgs({
+        model: i.model,
+        resourceProfile: i.resourceProfile ?? undefined,
+        vision: i.vision ? 'yes' : 'no',
+        gpus: i.gpus?.length ? i.gpus : undefined,
+      }, i.port);
+      if (entry) list.push(entry);
+    }
     if (!list.length) return null;
     return { version: 1, createdAt: new Date().toISOString(), defaultModel: instances.get(getDefaultId())?.model ?? list[0].model, instances: list };
   }
@@ -753,7 +810,10 @@ export function createUpdateRunner({
       }
     }
     if (snap.defaultModel) {
-      const match = [...instances.values()].find(i => i.model === snap.defaultModel && i.status === 'ready');
+      let match = null;
+      for (const i of instances.values()) {
+        if (i.model === snap.defaultModel && i.status === 'ready') { match = i; break; }
+      }
       if (match) { setDefaultId(match.id); emit(); }
     }
   }
@@ -1048,7 +1108,8 @@ export function createUpdateRunner({
   }
 
   function updateGate(job) {
-    const mine = new Map([...instances.values()].filter(i => i.profile).map(i => [i.profile, i]));
+    const mine = new Map();
+    for (const i of instances.values()) if (i.profile) mine.set(i.profile, i);
     const stopped = [];
     const gate = {
       refusal: null,

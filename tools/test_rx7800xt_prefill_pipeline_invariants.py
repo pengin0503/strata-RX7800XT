@@ -19,21 +19,28 @@ Verifies engine/src/mix/mix_runtime_prefill.inl:
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rx7800xt_test_helpers import (
+    REPO_ROOT as ROOT,
+    assert_env_hygiene,
+    assert_no_raw_atoi_getenv,
+    assert_no_static_getenv,
+    read_repo_text,
+    strip_cpp_comments,
+)
+
 PREFILL_INL = ROOT / "engine" / "src" / "mix" / "mix_runtime_prefill.inl"
-
-
-def _strip_line_comments(text: str) -> str:
-    return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+_RE_ATOLL_FAMILY = re.compile(r"\b(?:std::)?atoll?\s*\(")
 
 
 class TestPrefillPipelineInvariants(unittest.TestCase):
     def setUp(self):
-        self.src = PREFILL_INL.read_text(encoding="utf-8")
-        self.code = _strip_line_comments(self.src)
+        self.src = read_repo_text(PREFILL_INL)
+        self.code = strip_cpp_comments(self.src)
 
     def test_single_final_stream_sync_only(self):
         sync_lines = [
@@ -129,10 +136,7 @@ class TestPrefillPipelineInvariants(unittest.TestCase):
         self.assertLess(join_wait_pos, gate_pos)
 
     def test_env_guard_hygiene_and_zero_ssd_vram_invariants(self):
-        static_getenv_re = re.compile(r"static\s+const\b[^;\n]*\bgetenv\s*\(")
-        raw_atoi_getenv_re = re.compile(r"\batoi\s*\(\s*(?:std::)?getenv\s*\(")
-        self.assertIsNone(static_getenv_re.search(self.code), "static const ... getenv() forbidden")
-        self.assertIsNone(raw_atoi_getenv_re.search(self.code), "raw atoi(getenv()) forbidden")
+        assert_env_hygiene(self, {PREFILL_INL: self.code})
 
         # Dynamic ubatch must keep the 512 MiB safety margin below OS safe cap (zero GTT/SSD spill).
         self.assertIn("env_safe_cap_mib(15360)", self.src)
@@ -256,44 +260,20 @@ UNIVERSAL_PREFILL_FILES = (
 )
 
 
-def _strip_cpp_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    text = re.sub(r"//[^\n]*", "", text)
-    return text
-
-
 class TestUniversalPrefillEnvHygiene(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.raw = {p.name: p.read_text(encoding="utf-8") for p in UNIVERSAL_PREFILL_FILES}
-        cls.code = {name: _strip_cpp_comments(txt) for name, txt in cls.raw.items()}
+        cls.raw = {p.name: read_repo_text(p) for p in UNIVERSAL_PREFILL_FILES}
+        cls.code = {name: strip_cpp_comments(txt) for name, txt in cls.raw.items()}
 
     def test_zero_static_const_getenv_caching(self) -> None:
-        lambda_pat = re.compile(
-            r"\bstatic\s+(?:const\s+)?[^;{}]*=\s*\[[^\]]*\]\s*(?:\([^)]*\))?\s*\{[^}]*\b(?:std::)?getenv\b",
-            re.DOTALL,
-        )
-        direct_pat = re.compile(
-            r"\bstatic\s+(?:const\s+)?[^\n;]*\b(?:std::)?getenv\b"
-        )
         for name, code in self.code.items():
-            self.assertIsNone(
-                lambda_pat.search(code),
-                f"{name} contains forbidden static lambda getenv caching",
-            )
-            self.assertIsNone(
-                direct_pat.search(code),
-                f"{name} contains forbidden static getenv caching",
-            )
+            assert_no_static_getenv(self, code, name)
         self.assertNotIn("aux_stager_cache", self.code["prefill_staging.inl"])
 
     def test_zero_raw_atoi_or_atoll(self) -> None:
-        pat = re.compile(r"\b(?:std::)?atoll?\s*\(")
         for name, code in self.code.items():
-            m = pat.search(code)
-            self.assertIsNone(
-                m, f"{name} contains raw atoi/atoll call: {m.group(0) if m else ''}"
-            )
+            assert_no_raw_atoi_getenv(self, code, name, pattern=_RE_ATOLL_FAMILY)
         run_code = self.code["prefill_run.inl"]
         self.assertIn(
             'pf_env::parse_int(std::getenv("STRATA_HC_UPMIX_CHECK"), 0)', run_code
@@ -325,7 +305,7 @@ class TestUniversalPrefillZeroChurn(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.code = {
-            p.name: _strip_cpp_comments(p.read_text(encoding="utf-8"))
+            p.name: strip_cpp_comments(read_repo_text(p))
             for p in UNIVERSAL_PREFILL_FILES
         }
 
@@ -382,7 +362,7 @@ class TestUniversalPrefillSyncEventAndTransferHygiene(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.code = {
-            p.name: _strip_cpp_comments(p.read_text(encoding="utf-8"))
+            p.name: strip_cpp_comments(read_repo_text(p))
             for p in UNIVERSAL_PREFILL_FILES
         }
 
@@ -458,7 +438,7 @@ class TestUniversalPrefillBitExactWiring(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.code = {
-            p.name: _strip_cpp_comments(p.read_text(encoding="utf-8"))
+            p.name: strip_cpp_comments(read_repo_text(p))
             for p in UNIVERSAL_PREFILL_FILES
         }
 

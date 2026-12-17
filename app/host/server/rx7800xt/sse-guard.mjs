@@ -17,7 +17,8 @@ export const DEFAULT_MAX_CONSECUTIVE_DROPS = 32;
 export const DEFAULT_MAX_SSE_CLIENTS = 64;
 
 const SSE_NEWLINE_RE = /[\r\n]+/g;
-const SSE_LINE_SPLIT_RE = /\r\n|\r|\n/;
+const SSE_LINE_SPLIT_RE = /\r\n|\r|\n/g;
+const EMPTY_OPTS = Object.freeze({});
 const UNSERIALIZABLE_SSE_PAYLOAD = '{"error":"unserializable_sse_payload"}';
 
 function sanitizeSseHeaderValue(value) {
@@ -96,7 +97,7 @@ export function isResWritable(res) {
  *   - Serializes non-string `data` with JSON.stringify (with circular-reference fallback).
  *   - Splits multi-line string payloads into compliant `data: ...` lines.
  */
-export function formatSseFrame(event, data, options = {}) {
+export function formatSseFrame(event, data, options) {
   const safeOpts = options && typeof options === 'object' ? options : null;
   const id = safeOpts?.id;
   const retry = safeOpts?.retry;
@@ -110,21 +111,20 @@ export function formatSseFrame(event, data, options = {}) {
   if (Number.isInteger(retry) && retry >= 0) {
     frame += `retry: ${retry}\n`;
   }
-  let serialized;
   if (typeof data === 'string') {
-    serialized = data;
-  } else {
-    try {
-      serialized = JSON.stringify(data ?? null) ?? 'null';
-    } catch {
-      serialized = UNSERIALIZABLE_SSE_PAYLOAD;
+    if (!data.includes('\n') && !data.includes('\r')) {
+      return `${frame}data: ${data}\n\n`;
     }
+    return `${frame}data: ${data.replace(SSE_LINE_SPLIT_RE, '\ndata: ')}\n\n`;
   }
-  if (!serialized.includes('\n') && !serialized.includes('\r')) {
-    return `${frame}data: ${serialized}\n\n`;
+  let serialized;
+  try {
+    serialized = JSON.stringify(data ?? null) ?? 'null';
+  } catch {
+    serialized = UNSERIALIZABLE_SSE_PAYLOAD;
   }
-  const lines = serialized.split(SSE_LINE_SPLIT_RE);
-  return `${frame}data: ${lines.join('\ndata: ')}\n\n`;
+  // JSON.stringify escapes raw CR/LF, and UNSERIALIZABLE_SSE_PAYLOAD has none.
+  return `${frame}data: ${serialized}\n\n`;
 }
 
 /** Returns a read-only diagnostic snapshot of backpressure counters for `res`. */
@@ -182,24 +182,19 @@ function attachDrainListener(res, state, onDrain) {
  * Safely writes a single SSE event to `res` with writable-guard and backpressure
  * drop/drain protection.
  */
-export function writeSseEvent(res, event, data, options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
-  const {
-    onDrain = null,
-    onDrop = null,
-    onEvict = null,
-    _preformattedFrame = null,
-    _preformattedByteLength = null,
-  } = safeOpts;
-  const maxWritableBytes = parseBoundedNonNegativeInt(
-    safeOpts.maxWritableBytes,
-    DEFAULT_MAX_WRITABLE_BYTES,
-  );
-  const maxConsecutiveDrops = parseBoundedNonNegativeInt(
-    safeOpts.maxConsecutiveDrops,
-    DEFAULT_MAX_CONSECUTIVE_DROPS,
-  );
-
+function writeSseEventInternal(
+  res,
+  event,
+  data,
+  maxWritableBytes,
+  maxConsecutiveDrops,
+  onDrain,
+  onDrop,
+  onEvict,
+  preformattedFrame,
+  preformattedByteLength,
+  frameOpts,
+) {
   if (!isResWritable(res)) {
     const existing = res ? resStateMap.get(res) : null;
     if (existing) clearDrainWait(existing);
@@ -268,9 +263,9 @@ export function writeSseEvent(res, event, data, options = {}) {
     };
   }
 
-  const frame = typeof _preformattedFrame === 'string'
-    ? _preformattedFrame
-    : formatSseFrame(event, data, safeOpts);
+  const frame = typeof preformattedFrame === 'string'
+    ? preformattedFrame
+    : formatSseFrame(event, data, frameOpts);
   let writeResult;
   try {
     writeResult = res.write(frame);
@@ -292,8 +287,8 @@ export function writeSseEvent(res, event, data, options = {}) {
 
   state.writtenCount += 1;
   state.bytesWritten +=
-    typeof _preformattedByteLength === 'number'
-      ? _preformattedByteLength
+    typeof preformattedByteLength === 'number'
+      ? preformattedByteLength
       : Buffer.byteLength(frame, 'utf8');
   state.consecutiveDrops = 0;
 
@@ -326,8 +321,31 @@ export function writeSseEvent(res, event, data, options = {}) {
   };
 }
 
-export function waitForDrain(res, options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
+export function writeSseEvent(res, event, data, options) {
+  const safeOpts = options && typeof options === 'object' ? options : EMPTY_OPTS;
+  const maxWritableBytes = safeOpts.maxWritableBytes === undefined
+    ? DEFAULT_MAX_WRITABLE_BYTES
+    : parseBoundedNonNegativeInt(safeOpts.maxWritableBytes, DEFAULT_MAX_WRITABLE_BYTES);
+  const maxConsecutiveDrops = safeOpts.maxConsecutiveDrops === undefined
+    ? DEFAULT_MAX_CONSECUTIVE_DROPS
+    : parseBoundedNonNegativeInt(safeOpts.maxConsecutiveDrops, DEFAULT_MAX_CONSECUTIVE_DROPS);
+  return writeSseEventInternal(
+    res,
+    event,
+    data,
+    maxWritableBytes,
+    maxConsecutiveDrops,
+    safeOpts.onDrain ?? null,
+    safeOpts.onDrop ?? null,
+    safeOpts.onEvict ?? null,
+    safeOpts._preformattedFrame ?? null,
+    safeOpts._preformattedByteLength ?? null,
+    safeOpts,
+  );
+}
+
+export function waitForDrain(res, options) {
+  const safeOpts = options && typeof options === 'object' ? options : EMPTY_OPTS;
   const signal = safeOpts.signal ?? null;
   const timeoutMs = parseBoundedNonNegativeInt(safeOpts.timeoutMs, 0);
   if (!isResWritable(res)) {
@@ -379,8 +397,8 @@ export function waitForDrain(res, options = {}) {
   });
 }
 
-export function createSseStream(req, res, options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
+export function createSseStream(req, res, options) {
+  const safeOpts = options && typeof options === 'object' ? options : EMPTY_OPTS;
   const {
     headers = null,
     writeHeaders = true,
@@ -407,11 +425,12 @@ export function createSseStream(req, res, options = {}) {
   let closeReason = null;
   let heartbeatTimer = null;
 
-  const detachFns = [];
+  // Flat [emitter, event, fn, ...] triples avoid allocating a closure per listener.
+  const detachTriples = [];
   const listenOnce = (emitter, event, fn) => {
     if (!emitter || typeof emitter.on !== 'function') return;
     emitter.on(event, fn);
-    detachFns.push(() => removeEventListenerCompat(emitter, event, fn));
+    detachTriples.push(emitter, event, fn);
   };
 
   function close(reason = 'closed') {
@@ -424,9 +443,11 @@ export function createSseStream(req, res, options = {}) {
       heartbeatTimer = null;
     }
 
-    while (detachFns.length > 0) {
-      const detach = detachFns.pop();
-      try { detach(); } catch { /* ignore */ }
+    while (detachTriples.length >= 3) {
+      const fn = detachTriples.pop();
+      const ev = detachTriples.pop();
+      const emitter = detachTriples.pop();
+      try { removeEventListenerCompat(emitter, ev, fn); } catch { /* ignore */ }
     }
 
     const state = res ? resStateMap.get(res) : null;
@@ -495,16 +516,9 @@ export function createSseStream(req, res, options = {}) {
     heartbeatTimer.unref?.();
   }
 
-  const defaultSendOpts = {
-    maxWritableBytes,
-    maxConsecutiveDrops,
-    onDrop,
-    onEvict,
-  };
-
   function send(event, data, sendOpts) {
     if (isClosed) {
-      const bp = getSseBackpressureState(res);
+      const existing = res ? resStateMap.get(res) : null;
       return {
         ok: false,
         written: false,
@@ -512,17 +526,48 @@ export function createSseStream(req, res, options = {}) {
         dropped: false,
         closed: true,
         evicted: false,
-        droppedCount: bp.droppedCount,
-        consecutiveDrops: bp.consecutiveDrops,
+        droppedCount: existing ? existing.droppedCount : 0,
+        consecutiveDrops: existing ? existing.consecutiveDrops : 0,
         reason: 'stream_closed',
       };
     }
 
-    const effectiveOpts =
-      sendOpts && typeof sendOpts === 'object'
-        ? { ...defaultSendOpts, ...sendOpts }
-        : defaultSendOpts;
-    const result = writeSseEvent(res, event, data, effectiveOpts);
+    let result;
+    if (sendOpts && typeof sendOpts === 'object') {
+      const effMaxBytes = sendOpts.maxWritableBytes === undefined
+        ? maxWritableBytes
+        : parseBoundedNonNegativeInt(sendOpts.maxWritableBytes, DEFAULT_MAX_WRITABLE_BYTES);
+      const effMaxDrops = sendOpts.maxConsecutiveDrops === undefined
+        ? maxConsecutiveDrops
+        : parseBoundedNonNegativeInt(sendOpts.maxConsecutiveDrops, DEFAULT_MAX_CONSECUTIVE_DROPS);
+      result = writeSseEventInternal(
+        res,
+        event,
+        data,
+        effMaxBytes,
+        effMaxDrops,
+        sendOpts.onDrain ?? null,
+        sendOpts.onDrop !== undefined ? sendOpts.onDrop : onDrop,
+        sendOpts.onEvict !== undefined ? sendOpts.onEvict : onEvict,
+        sendOpts._preformattedFrame ?? null,
+        sendOpts._preformattedByteLength ?? null,
+        sendOpts,
+      );
+    } else {
+      result = writeSseEventInternal(
+        res,
+        event,
+        data,
+        maxWritableBytes,
+        maxConsecutiveDrops,
+        null,
+        onDrop,
+        onEvict,
+        null,
+        null,
+        null,
+      );
+    }
 
     if (result.closed) {
       close(result.reason);
@@ -571,7 +616,7 @@ export function createSseStream(req, res, options = {}) {
     }
   }
 
-  function end(event, data, sendOpts = {}) {
+  function end(event, data, sendOpts) {
     if (isClosed) return false;
     if (event !== undefined && isResWritable(res)) {
       const frame = formatSseFrame(event, data, sendOpts);
@@ -603,17 +648,27 @@ export function createSseStream(req, res, options = {}) {
     sendComment,
     end,
     close,
-    waitForDrain: (opts = {}) => waitForDrain(res, { signal: abortController.signal, ...opts }),
-    stats: () => ({
-      closed: isClosed,
-      closeReason,
-      ...getSseBackpressureState(res),
-    }),
+    waitForDrain: (opts) => waitForDrain(
+      res,
+      opts && typeof opts === 'object' ? { signal: abortController.signal, ...opts } : { signal: abortController.signal },
+    ),
+    stats: () => {
+      const state = res ? resStateMap.get(res) : null;
+      return {
+        closed: isClosed,
+        closeReason,
+        draining: state ? state.draining : false,
+        writtenCount: state ? state.writtenCount : 0,
+        droppedCount: state ? state.droppedCount : 0,
+        consecutiveDrops: state ? state.consecutiveDrops : 0,
+        bytesWritten: state ? state.bytesWritten : 0,
+      };
+    },
   };
 }
 
-export function createSseHub(options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
+export function createSseHub(options) {
+  const safeOpts = options && typeof options === 'object' ? options : EMPTY_OPTS;
   const maxClients = parseBoundedNonNegativeInt(safeOpts.maxClients, DEFAULT_MAX_SSE_CLIENTS);
   const maxWritableBytes = parseBoundedNonNegativeInt(
     safeOpts.maxWritableBytes,
@@ -627,11 +682,11 @@ export function createSseHub(options = {}) {
   const evictClosesResponse = safeOpts.evictClosesResponse ?? true;
   const streams = new Set();
 
-  function subscribe(req, res, opts = {}) {
+  function subscribe(req, res, opts) {
     if (maxClients > 0 && streams.size >= maxClients) {
       return null;
     }
-    const safeSubOpts = opts && typeof opts === 'object' ? opts : {};
+    const safeSubOpts = opts && typeof opts === 'object' ? opts : EMPTY_OPTS;
     let streamRef = null;
     const userOnClose = safeSubOpts.onClose;
     streamRef = createSseStream(req, res, {
@@ -651,18 +706,23 @@ export function createSseHub(options = {}) {
     return streamRef;
   }
 
-  function broadcast(event, data, sendOpts = {}) {
+  function broadcast(event, data, sendOpts) {
     if (streams.size === 0) {
       return { sent: 0, dropped: 0, closed: 0, evicted: 0, activeClients: 0 };
     }
-    const safeSendOpts = sendOpts && typeof sendOpts === 'object' ? sendOpts : {};
-    const sharedFrame = formatSseFrame(event, data, safeSendOpts);
+    const hasSendOpts = sendOpts && typeof sendOpts === 'object';
+    const sharedFrame = formatSseFrame(event, data, hasSendOpts ? sendOpts : null);
     const sharedByteLength = Buffer.byteLength(sharedFrame, 'utf8');
-    const mergedOpts = {
-      ...safeSendOpts,
-      _preformattedFrame: sharedFrame,
-      _preformattedByteLength: sharedByteLength,
-    };
+    const mergedOpts = hasSendOpts
+      ? {
+          ...sendOpts,
+          _preformattedFrame: sharedFrame,
+          _preformattedByteLength: sharedByteLength,
+        }
+      : {
+          _preformattedFrame: sharedFrame,
+          _preformattedByteLength: sharedByteLength,
+        };
     let sent = 0;
     let dropped = 0;
     let closed = 0;
@@ -703,10 +763,17 @@ export function createSseHub(options = {}) {
     subscribe,
     broadcast,
     closeAll,
-    stats: () => ({
-      activeClients: streams.size,
-      maxClients,
-      clients: [...streams].map((s) => s.stats()),
-    }),
+    stats: () => {
+      const clients = new Array(streams.size);
+      let idx = 0;
+      for (const s of streams) {
+        clients[idx++] = s.stats();
+      }
+      return {
+        activeClients: streams.size,
+        maxClients,
+        clients,
+      };
+    },
   };
 }

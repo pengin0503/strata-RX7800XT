@@ -160,84 +160,97 @@ function pickRecommended(scoreA, scoreB, allowSingleA = false) {
 }
 
 function computeBlendedScore(alpha, rlvrResult, jaResult) {
-  const hasRlvr = rlvrResult !== null;
-  const hasJa = jaResult !== null;
-  if (hasRlvr && hasJa) {
-    return roundNumber(alpha * rlvrResult.score + (1 - alpha) * jaResult.score, 1e6);
+  if (rlvrResult !== null) {
+    return jaResult !== null
+      ? roundNumber(alpha * rlvrResult.score + (1 - alpha) * jaResult.score, 1e6)
+      : roundNumber(rlvrResult.score, 1e6);
   }
-  if (hasRlvr) {
-    return roundNumber(rlvrResult.score, 1e6);
-  }
-  if (hasJa) {
-    return roundNumber(jaResult.score, 1e6);
-  }
-  return null;
+  return jaResult !== null ? roundNumber(jaResult.score, 1e6) : null;
+}
+
+function tierForDeltaKld(deltaKld) {
+  if (deltaKld <= FIXED_BASELINE_KLD_GOLD_CAP) return 'GOLD_AUTO_ACCEPT';
+  if (deltaKld <= FIXED_BASELINE_KLD_SILVER_CAP) return 'SILVER_ACCEPTABLE';
+  return 'REJECT';
 }
 
 export function classifyAdapterKldTier(candidateKld, fixedBaselineKld) {
   if (typeof candidateKld !== 'number' || !Number.isFinite(candidateKld)) {
     throw new TypeError('candidateKld must be a finite number');
   }
-  if (
-    typeof fixedBaselineKld !== 'number' ||
-    !Number.isFinite(fixedBaselineKld)
-  ) {
+  if (typeof fixedBaselineKld !== 'number' || !Number.isFinite(fixedBaselineKld)) {
     throw new TypeError('fixedBaselineKld must be a finite number');
   }
-
   const deltaKld = roundNumber(candidateKld - fixedBaselineKld, 1e9);
-
-  if (deltaKld <= FIXED_BASELINE_KLD_GOLD_CAP) {
-    return {
-      deltaKld,
-      tier: 'GOLD_AUTO_ACCEPT',
-      allowed: true,
-    };
-  }
-
-  if (deltaKld <= FIXED_BASELINE_KLD_SILVER_CAP) {
-    return {
-      deltaKld,
-      tier: 'SILVER_ACCEPTABLE',
-      allowed: true,
-    };
-  }
-
-  return {
-    deltaKld,
-    tier: 'REJECT',
-    allowed: false,
-  };
+  const tier = tierForDeltaKld(deltaKld);
+  return { deltaKld, tier, allowed: tier !== 'REJECT' };
 }
 
 export function formatKldTierBadge(deltaKld, opts) {
-  const { enabled = true } = opts && typeof opts === 'object' ? opts : {};
+  const enabled = opts && typeof opts === 'object' ? opts.enabled ?? true : true;
   if (enabled !== true) {
-    return {
-      ...KLD_TIER_BADGES.OFF,
-      deltaKld: 0.0,
-    };
+    return { ...KLD_TIER_BADGES.OFF, deltaKld: 0.0 };
   }
   const numericDelta =
     typeof deltaKld === 'number' && Number.isFinite(deltaKld)
       ? roundNumber(deltaKld, 1e9)
       : 0.0;
+  return { ...KLD_TIER_BADGES[tierForDeltaKld(numericDelta)], deltaKld: numericDelta };
+}
 
-  if (numericDelta <= FIXED_BASELINE_KLD_GOLD_CAP) {
-    return {
-      ...KLD_TIER_BADGES.GOLD_AUTO_ACCEPT,
-      deltaKld: numericDelta,
-    };
-  }
-  if (numericDelta <= FIXED_BASELINE_KLD_SILVER_CAP) {
-    return {
-      ...KLD_TIER_BADGES.SILVER_ACCEPTABLE,
-      deltaKld: numericDelta,
-    };
-  }
+function mapBonEntryToAbCandidate(entry, label, rlvrByIndex, jaByIndex) {
+  if (!entry) return null;
+  const rlvr = rlvrByIndex ? (rlvrByIndex.get(entry.index) ?? null) : null;
+  const jaQuality = jaByIndex ? (jaByIndex.get(entry.index) ?? null) : null;
   return {
-    ...KLD_TIER_BADGES.REJECT,
-    deltaKld: numericDelta,
+    label,
+    seed: entry.seed,
+    index: entry.index,
+    response: entry.candidate,
+    text: entry.text || extractResponseText(entry.candidate),
+    rlvr,
+    jaQuality,
+    badges: {
+      codeRlvr: rlvr ? rlvr.badge : null,
+      jaQuality: jaQuality ? jaQuality.badge : null,
+    },
+    scores: entry.scores,
+    rewardScore: entry.rewardScore,
+    blendedScore: roundNumber(entry.rewardScore, 1e6),
+  };
+}
+
+async function evaluateAbCandidate(planCandidate, prompt, turnIndex, alpha, generateCandidate, codeVerifier, jaScorer) {
+  const response = await generateCandidate({
+    prompt,
+    label: planCandidate.label,
+    temperature: planCandidate.temperature,
+    seed: planCandidate.seed,
+    seedOffset: planCandidate.seedOffset,
+    turnIndex,
+    mode: 'ab_all_turns',
+  });
+  const text = extractResponseText(response);
+  const evalCtx = (codeVerifier || jaScorer)
+    ? { prompt, response, text, label: planCandidate.label, candidate: planCandidate }
+    : null;
+  const rlvr = codeVerifier ? normalizeRlvrResult(await codeVerifier(evalCtx)) : null;
+  const jaQuality = jaScorer ? normalizeJaResult(await jaScorer(evalCtx)) : null;
+
+  return {
+    label: planCandidate.label,
+    temperature: planCandidate.temperature,
+    seed: planCandidate.seed,
+    seedOffset: planCandidate.seedOffset,
+    response,
+    text,
+    rlvr,
+    jaQuality,
+    badges: {
+      codeRlvr: rlvr ? rlvr.badge : null,
+      jaQuality: jaQuality ? jaQuality.badge : null,
+    },
+    blendedScore: computeBlendedScore(alpha, rlvr, jaQuality),
   };
 }
 
@@ -328,8 +341,8 @@ export function createRlhfTelemetryTracker() {
   }
 
   function recordPromotion(promoResult, opts) {
-    const { fixedBaselineKld = null, candidateKld = null } = opts && typeof opts === 'object' ? opts : {};
     if (!promoResult || typeof promoResult !== 'object') return;
+    const { fixedBaselineKld = null, candidateKld = null } = opts && typeof opts === 'object' ? opts : {};
     if (typeof fixedBaselineKld === 'number' && Number.isFinite(fixedBaselineKld)) {
       kld.fixedBaselineKld = fixedBaselineKld;
     }
@@ -361,7 +374,6 @@ export function createRlhfTelemetryTracker() {
     const safePairCount = Number.isFinite(parsedPairCount) && parsedPairCount >= 0 ? Math.trunc(parsedPairCount) : 0;
     const scheduledN = computeAdaptiveN(safePairCount, { enabled: isEnabled, maxN });
     const effectiveDeltaKld = isEnabled ? kld.lastDeltaKld : 0.0;
-    const kldTierBadge = formatKldTierBadge(effectiveDeltaKld, { enabled: isEnabled });
     return {
       bon: {
         ...bon,
@@ -381,7 +393,7 @@ export function createRlhfTelemetryTracker() {
         silverCap: FIXED_BASELINE_KLD_SILVER_CAP,
         promotions: { ...kld.promotions },
       },
-      kldTierBadge,
+      kldTierBadge: formatKldTierBadge(effectiveDeltaKld, { enabled: isEnabled }),
     };
   }
 
@@ -410,10 +422,6 @@ export async function orchestrateRlhfTurn(opts) {
     baseSeed = 0,
     telemetry = null,
   } = opts && typeof opts === 'object' ? opts : {};
-  const canUseAdaptiveBon =
-    useAdaptiveBon === true &&
-    status?.enabled === true &&
-    typeof generateBatch === 'function';
 
   if (!shouldRunAbTurn(status)) {
     if (typeof generateCandidate === 'function') {
@@ -455,30 +463,28 @@ export async function orchestrateRlhfTurn(opts) {
   }
 
   const alpha = clampUnit(status?.alphaRlvr, DEFAULT_ALPHA_RLVR);
+  const verifierFn = typeof codeVerifier === 'function' ? codeVerifier : null;
+  const jaFn = typeof jaScorer === 'function' ? jaScorer : null;
 
-  if (canUseAdaptiveBon) {
-    const rlvrByIndex = new Map();
-    const jaByIndex = new Map();
+  if (useAdaptiveBon === true && status?.enabled === true && typeof generateBatch === 'function') {
+    const rlvrByIndex = verifierFn ? new Map() : null;
+    const jaByIndex = jaFn ? new Map() : null;
 
-    const bonCodeVerifier =
-      typeof codeVerifier === 'function'
-        ? async (candidate, ctx) => {
-            const raw = await codeVerifier(candidate, ctx);
-            const norm = normalizeRlvrResult(raw);
-            rlvrByIndex.set(ctx.index, norm);
-            return norm ? norm.score : 0;
-          }
-        : undefined;
+    const bonCodeVerifier = verifierFn
+      ? async (candidate, ctx) => {
+          const norm = normalizeRlvrResult(await verifierFn(candidate, ctx));
+          rlvrByIndex.set(ctx.index, norm);
+          return norm ? norm.score : 0;
+        }
+      : undefined;
 
-    const bonJaScorer =
-      typeof jaScorer === 'function'
-        ? async (candidate, ctx) => {
-            const raw = await jaScorer(candidate, ctx);
-            const norm = normalizeJaResult(raw);
-            jaByIndex.set(ctx.index, norm);
-            return norm ? norm.score : 0;
-          }
-        : undefined;
+    const bonJaScorer = jaFn
+      ? async (candidate, ctx) => {
+          const norm = normalizeJaResult(await jaFn(candidate, ctx));
+          jaByIndex.set(ctx.index, norm);
+          return norm ? norm.score : 0;
+        }
+      : undefined;
 
     const effectiveBaseSeed = Number.isFinite(status?.baseSeed)
       ? status.baseSeed
@@ -503,38 +509,11 @@ export async function orchestrateRlhfTurn(opts) {
       weights,
     });
 
-    function mapBonEntryToAbCandidate(entry, label) {
-      if (!entry) {
-        return null;
-      }
-      const rlvr = rlvrByIndex.get(entry.index) ?? null;
-      const jaQuality = jaByIndex.get(entry.index) ?? null;
-      const text = entry.text || extractResponseText(entry.candidate);
-      return {
-        label,
-        seed: entry.seed,
-        index: entry.index,
-        response: entry.candidate,
-        text,
-        rlvr,
-        jaQuality,
-        badges: {
-          codeRlvr: rlvr ? rlvr.badge : null,
-          jaQuality: jaQuality ? jaQuality.badge : null,
-        },
-        scores: entry.scores,
-        rewardScore: entry.rewardScore,
-        blendedScore: roundNumber(entry.rewardScore, 1e6),
-      };
-    }
-
-    const candidateA = mapBonEntryToAbCandidate(bonResult.winner, 'A');
-    const candidateB = mapBonEntryToAbCandidate(bonResult.runnerUp, 'B');
-
+    const candidateA = mapBonEntryToAbCandidate(bonResult.winner, 'A', rlvrByIndex, jaByIndex);
+    const candidateB = mapBonEntryToAbCandidate(bonResult.runnerUp, 'B', rlvrByIndex, jaByIndex);
     const scoreA = candidateA ? candidateA.blendedScore : null;
     const scoreB = candidateB ? candidateB.blendedScore : null;
     const roundedMargin = roundNumber(bonResult.margin, 1e6);
-    const recommended = pickRecommended(scoreA, scoreB, true);
 
     const out = {
       mode: 'adaptive_bon',
@@ -556,7 +535,7 @@ export async function orchestrateRlhfTurn(opts) {
         alpha,
         scoreA,
         scoreB,
-        recommended,
+        recommended: pickRecommended(scoreA, scoreB, true),
         margin: roundedMargin,
       },
     };
@@ -569,72 +548,11 @@ export async function orchestrateRlhfTurn(opts) {
   }
 
   const plan = buildAbTurnPlan(status, { turnIndex, baseSeed });
-
-  async function evaluateCandidate(planCandidate) {
-    const response = await generateCandidate({
-      prompt,
-      label: planCandidate.label,
-      temperature: planCandidate.temperature,
-      seed: planCandidate.seed,
-      seedOffset: planCandidate.seedOffset,
-      turnIndex,
-      mode: 'ab_all_turns',
-    });
-
-    const text = extractResponseText(response);
-
-    const rlvr =
-      typeof codeVerifier === 'function'
-        ? normalizeRlvrResult(
-            await codeVerifier({
-              prompt,
-              response,
-              text,
-              label: planCandidate.label,
-              candidate: planCandidate,
-            }),
-          )
-        : null;
-
-    const jaQuality =
-      typeof jaScorer === 'function'
-        ? normalizeJaResult(
-            await jaScorer({
-              prompt,
-              response,
-              text,
-              label: planCandidate.label,
-              candidate: planCandidate,
-            }),
-          )
-        : null;
-
-    const blendedScore = computeBlendedScore(alpha, rlvr, jaQuality);
-
-    return {
-      label: planCandidate.label,
-      temperature: planCandidate.temperature,
-      seed: planCandidate.seed,
-      seedOffset: planCandidate.seedOffset,
-      response,
-      text,
-      rlvr,
-      jaQuality,
-      badges: {
-        codeRlvr: rlvr ? rlvr.badge : null,
-        jaQuality: jaQuality ? jaQuality.badge : null,
-      },
-      blendedScore,
-    };
-  }
-
-  const candidateA = await evaluateCandidate(plan.candidateA);
-  const candidateB = await evaluateCandidate(plan.candidateB);
+  const candidateA = await evaluateAbCandidate(plan.candidateA, prompt, turnIndex, alpha, generateCandidate, verifierFn, jaFn);
+  const candidateB = await evaluateAbCandidate(plan.candidateB, prompt, turnIndex, alpha, generateCandidate, verifierFn, jaFn);
 
   const scoreA = candidateA.blendedScore;
   const scoreB = candidateB.blendedScore;
-  const recommended = pickRecommended(scoreA, scoreB, false);
-  const margin = scoreA !== null && scoreB !== null ? roundNumber(Math.abs(scoreA - scoreB), 1e6) : null;
 
   const out = {
     mode: 'ab_all_turns',
@@ -646,8 +564,8 @@ export async function orchestrateRlhfTurn(opts) {
       alpha,
       scoreA,
       scoreB,
-      recommended,
-      margin,
+      recommended: pickRecommended(scoreA, scoreB, false),
+      margin: scoreA !== null && scoreB !== null ? roundNumber(Math.abs(scoreA - scoreB), 1e6) : null,
     },
   };
   telemetry?.recordBonTurn?.(out);
@@ -664,9 +582,8 @@ export async function orchestrateRsdDraftStep(opts) {
     draftFlopsRatio,
     telemetry = null,
   } = opts && typeof opts === 'object' ? opts : {};
-  const enabled = status?.enabled === true;
   const result = await runRewardGuidedSpeculativeStep({
-    enabled,
+    enabled: status?.enabled === true,
     draftSegments,
     rewardModel,
     acceptThreshold,
@@ -739,44 +656,23 @@ export function evaluateAdapterPromotion(opts) {
     store,
     telemetry = null,
   } = opts && typeof opts === 'object' ? opts : {};
-  const classification = classifyAdapterKldTier(candidateKld, fixedBaselineKld);
-  const { deltaKld, tier } = classification;
+  const { deltaKld, tier } = classifyAdapterKldTier(candidateKld, fixedBaselineKld);
 
-  if (tier === 'GOLD_AUTO_ACCEPT') {
+  if (tier === 'GOLD_AUTO_ACCEPT' || tier === 'SILVER_ACCEPTABLE') {
+    const isSilver = tier === 'SILVER_ACCEPTABLE';
     activateAdapterInStore(store, adapterId, {
       tier,
       deltaKld,
-      silverNotice: false,
+      silverNotice: isSilver,
     });
-    const out = {
-      promoted: true,
-      tier: 'GOLD_AUTO_ACCEPT',
-      deltaKld,
-      activeAdapter: adapterId,
-    };
+    const out = isSilver
+      ? { promoted: true, tier, silverNotice: true, deltaKld, activeAdapter: adapterId }
+      : { promoted: true, tier, deltaKld, activeAdapter: adapterId };
     telemetry?.recordPromotion?.(out, { fixedBaselineKld, candidateKld });
     return out;
   }
 
-  if (tier === 'SILVER_ACCEPTABLE') {
-    activateAdapterInStore(store, adapterId, {
-      tier,
-      deltaKld,
-      silverNotice: true,
-    });
-    const out = {
-      promoted: true,
-      tier: 'SILVER_ACCEPTABLE',
-      silverNotice: true,
-      deltaKld,
-      activeAdapter: adapterId,
-    };
-    telemetry?.recordPromotion?.(out, { fixedBaselineKld, candidateKld });
-    return out;
-  }
-
-  const hadActiveAdapter = Boolean(getActiveAdapterFromStore(store));
-  if (hadActiveAdapter) {
+  if (getActiveAdapterFromStore(store)) {
     rollbackAdapterInStore(store);
   }
 

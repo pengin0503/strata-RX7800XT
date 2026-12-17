@@ -2,6 +2,7 @@
 #include "strata/kernels/head_screen_math.hpp"
 #include "strata/kernels/q6_head_reduce.hpp"
 #include "strata/kernels/guarded_head.hpp"
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -176,6 +177,79 @@ static int check_partial_head(int mode) {
 
 static int check_screened_head() {
     using namespace strata::kernels::head_screen;
+    CHECK(!swift_route(nullptr, true, true) && !swift_route("2", false, true));
+    CHECK(!swift_route("1", true, false) && !swift_route("4", true, true));
+    CHECK(!swift_route("1x", true, true) && swift_route("2", true, true) == 2);
+    CHECK(swift_route("1", true, true) == 1);
+    for (int m : {1, 2, 3}) for (int k : {256, 512}) {
+        CHECK(route(k, true, false, true, m) == route(k, true, false, true) + 16*m);
+    }
+    CHECK(swift_route("3", true, true) == 3);
+    CHECK(active_route(3, false) == 0 && active_route(3, true) == 3 && active_route(2, false) == 2);
+    // In either direction (8 words x 4 rows per Wave32, then a full
+    // 32-row slice) each 32-bit word occupies a different logical bank.
+    for (int w = 0; w < 8; ++w) {
+        uint32_t banks = 0;
+        for (int l = 0; l < 32; ++l) banks |= 1u << tile_lane(4 * w + (l >> 3), l & 7);
+        CHECK(banks == ~0u);
+    }
+    for (int word = 0; word < 16; ++word) {
+        uint32_t banks = 0;
+        for (int l = 0; l < 32; ++l) banks |= 1u << tile_lane(l, word);
+        CHECK(banks == ~0u);
+    }
+    // Eight partials of four signed Q8 products versus the serial dot.
+    for (int seed = 0; seed < 2048; ++seed) {
+        int lane[32] = {}, ref[4] = {};
+        for (int l = 0; l < 32; ++l) for (int j = 0; j < 4; ++j) {
+            const int x = seed < 2 ? -128 + seed * 255 : int8_t((seed ^ (l * 4 + j)) * 61);
+            lane[l] += x;
+            ref[l >> 3] += x;
+        }
+        for (int delta : {4, 2, 1}) for (int l = 0; l < 32; ++l) {
+            if (!(l & delta)) lane[l] += lane[l ^ delta];
+        }
+        for (int i = 0; i < 4; ++i) CHECK(lane[i * 8] == ref[i]);
+    }
+    // Compare the fragment ownership map against direct byte loads,
+    // including the last, two-byte-aligned block with no padding.
+    for (unsigned seed = 0; seed < 2048; ++seed) {
+        uint8_t block[210];
+        uint64_t payload[27];
+        unsigned state = seed;
+        for (auto& b : block) { state = state*1664525u+1013904223u; b = uint8_t(state >> 24); }
+        for (int i = 0; i < 27; ++i) {
+            CHECK(payload_offset(i) >= 0 && payload_offset(i) + 8 <= 210);
+            std::memcpy(payload + i, block + payload_offset(i), 8);
+        }
+        for (int lane = 0; lane < 32; ++lane) {
+            const auto f = fragment(lane, [&](int i) { return payload[i]; });
+            uint32_t ql, qh;
+            std::memcpy(&ql, block + lane * 4, 4);
+            std::memcpy(&qh, block + 128 + (8 * (lane / 16) + (lane & 7)) * 4, 4);
+            const int sc = 192 + 8 * (lane / 16) + (lane % 16) / 4;
+            CHECK(f.ql == ql && f.qh == qh);
+            CHECK(f.sc0 == int8_t(block[sc]) && f.sc1 == int8_t(block[sc + 4]));
+            CHECK(f.d == (block[208] | block[209] << 8));
+        }
+    }
+    // Rank in a 16-way bucket is by *arrival index*, not vocabulary ID.
+    for (int count : {2, 15, 16}) for (int seed = 0; seed < 8192; ++seed) {
+        float a[16];
+        int expected[2] = {-1, -1}, got[2] = {-1, -1};
+        float first = -1e30f, second = -1e30f;
+        for (int i = 0; i < 16; ++i) {
+            a[i] = i >= count || seed == 0 ? -1e30f : seed == 1 ? (i & 1 ? -0.f : 0.f) :
+                   seed == 2 ? INFINITY : seed == 3 && i == 0 ? NAN : float(((i ^ seed)*911) % 7);
+            if (a[i] > first) { second = first; expected[1] = expected[0]; first = a[i]; expected[0] = i; }
+            else if (a[i] > second) { second = a[i]; expected[1] = i; }
+        }
+        for (int i = 0; i < 16; ++i) {
+            const int r = bucket_rank(a[i], i, [&](int j) { return a[j]; });
+            if (r < 2) { CHECK(got[r] == -1); got[r] = i; }
+        }
+        CHECK(got[0] == expected[0] && got[1] == expected[1]);
+    }
     // Every legal combination of four Q6_K codes. In particular 0x00000000
     // must not turn into 0xdfdfe0e0 by borrowing across packed bytes.
     for (uint32_t x = 0; x < (1u << 24); ++x) {

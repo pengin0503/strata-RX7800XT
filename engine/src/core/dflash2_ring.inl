@@ -156,10 +156,17 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     const bool was_fork = fork_;
     fork_ = false;
     bool ok = true;
-    for (size_t r0 = 0; ok && r0 < rows; r0 += kRows) {
-        const int m = (int) std::min<size_t>(kRows, rows - r0);
-        try { kernels::df2_rope_table_inv(rb_pos_ + r0, m, rope_inv_, rt_ctx_, cs_); } catch (const std::exception& e) { err = e.what(); ok = false; break; }
-        ok = record_kv(m, cs_, reinterpret_cast<const uint8_t*>(rb_q_) + r0 * n_b, rb_d_ + r0 * nb32, rb_pos_ + r0, err);
+    const bool grid = swift_context_grid_enabled() && rows > kRows && cb->batch_ready && cb->ptrs_ready;
+    const int batch = grid ? CtxBatch::kB : kRows;
+    int grids = 0;
+    for (size_t r0 = 0; ok && r0 < rows; r0 += batch) {
+        const int m = (int) std::min<size_t>(batch, rows - r0);
+        const auto* q = reinterpret_cast<const uint8_t*>(rb_q_) + r0 * n_b;
+        try {
+            kernels::df2_rope_table_inv(rb_pos_ + r0, m, rope_inv_, grid ? cb->rt : rt_ctx_, cs_);
+            if (grid) grids += batch_context_kv(rb_pos_ + r0, m, q, rb_d_ + r0 * nb32, true);
+            else ok = record_kv(m, cs_, q, rb_d_ + r0 * nb32, rb_pos_ + r0, err);
+        } catch (const std::exception& e) { err = e.what(); ok = false; }
     }
     fork_ = was_fork;
     if (!ok) {
@@ -168,6 +175,9 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     }
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2: ring rebuild: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     for (int32_t p : pos) slot_pos_[(size_t) (p % kRing)] = ((int64_t) epoch_ << 32) | p;
+    if (context_grid_probe_)
+        std::fprintf(stderr, "strata dflash2: rebuild grid mode=%d rows=%zu tile=%d kv=%d\n",
+                     context_grid_mode_, rows, batch, grids);
     if (rebuilt != nullptr) *rebuilt = (int64_t) rows;
     return true;
 }

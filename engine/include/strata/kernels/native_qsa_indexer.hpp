@@ -35,9 +35,11 @@ bool native_qsa_indexer_enabled();
 // single append in order would (the prompt path appends a chunk before any query reads the state). raw [n, 128].
 // Host-side positions (not for a captured graph). Returns true iff the
 // opt-in fused tail ran. A real prompt layer ID opts in to consideration.
+// swift_wave is admitted only by the Swift IQ3_XXS runtime roster check;
+// when false all prior callers and the independent INDEX_TAIL arm are unchanged.
 bool native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
-                                     const RopeScaling& scaling, void* stream, int64_t layer = -1);
+                                     const RopeScaling& scaling, void* stream, int64_t layer = -1, bool swift_wave = false);
 
 void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device,
                                int32_t pos_base, const float* gamma, float epsilon,

@@ -251,7 +251,12 @@ print(f"native decode wall: committed={n} rounds={rounds} wall_us={round(ms*1000
         # not a long-thinking result. Exercise the real runner and subprocess.
         from tools import swift_experiment_queue as queue
         p = self.paths
-        p['binary'].write_text(ENGINE.replace("'--stop-eos' in sys.argv", "'--stop-eos' not in sys.argv"))
+        p['binary'].write_text(ENGINE.replace("'--stop-eos' in sys.argv", "'--stop-eos' not in sys.argv") + """
+assert os.environ['STRATA_DECODE_WALL_RECEIPT'] == '1'
+print('strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)', file=sys.stderr)
+print('strata mtp: draft layer loaded (native Q4_0/Q4_0), 5 MiB', file=sys.stderr)
+print(f'native decode wall: committed={n} rounds={rounds} wall_us={int(ms*1000)+101} final_drain_us=100')
+""")
         manifest = p['out'].with_name('campaign.json')
         manifest.write_text(json.dumps({
             'arms': ['guard', 'gdn-rolling'], 'max_context': 40960,

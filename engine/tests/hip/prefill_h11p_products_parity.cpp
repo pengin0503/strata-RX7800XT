@@ -1,6 +1,8 @@
 // Exercise real grouping, expert blobs, gate/up WMMA+SiLU and down
 // WMMA through the production gfx1101 launch, not just helper kernels.
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/cpu/swift_roster.hpp"
+#include <set>
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/quant/types.hpp"
 
@@ -46,6 +48,107 @@ template<class T> struct Device {
 
 bool same(const auto& a, const auto& b) {
     return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0]));
+}
+
+// Exercise the Swift layer-major contract: each group is renumbered from
+// zero and uses a local GU/H scratch, while the FP16 activation indices
+// remain global. Compare one multi-expert dispatch with separate one-expert
+// dispatches. This tests grouping, not H11P vs dequant-GEMM quality.
+bool lm_mixed_pairs(hipStream_t stream) {
+    constexpr int rows[] = {1, 64, 129};
+    constexpr int count = rows[0]+rows[1]+rows[2];
+    constexpr int ecount = 3;
+    std::set<std::pair<int, int>> pairs;
+    for (const auto& r : strata::kernels::cpu::kSwiftIq3XxsRoster) {
+        if (r[0] == int(strata::quant::Type::IQ1_M)) {
+            if (h11p_takes_pair(r[0], r[2])) return false;
+        } else {
+            pairs.emplace(r[0], r[2]);
+        }
+    }
+    const size_t h_cells = size_t(count)*FF, d_cells = size_t(count)*N;
+    Device<uint16_t> x(size_t(n_input)*N), h(h_cells+guard);
+    Device<float> d(d_cells+guard);
+    Device<int> src(count), offsets(ecount+1);
+    Device<uint8_t> scratch(group_bytes(count, ecount));
+    std::vector<uint16_t> input(size_t(n_input)*N);
+    std::vector<int> ids(count);
+    uint32_t seed = 34756;
+    auto rnd = [&] { seed = seed*1664525u + 1013904223u; return seed; };
+    for (auto& v : input) v = uint16_t((rnd() & 0x83ffu) | 0x2400u);
+    for (int r = 0; r < count; ++r) ids[r] = int(rnd() % n_input);
+    x.up(input); src.up(ids);
+    want_dm_f16(false); set_down_rotation(false, nullptr);
+    for (const auto& [gu, down] : pairs) {
+        if (!h11p_takes_pair(gu, down) || !native_supported(gu, down)) return false;
+        const auto gu_row = strata::quant::row_bytes(gu, N), d_row = strata::quant::row_bytes(down, FF);
+        if (!gu_row || !d_row) return false;
+        const NativeGeom geom{gu, down, gu_row, d_row, gu_row*FF, gu_row*FF*2};
+        const size_t stride = geom.down_off + d_row*N;
+        Device<uint8_t> blobs(stride*ecount);
+        std::vector<uint8_t> payload(stride*ecount);
+        for (int e = 0; e < ecount; ++e) {
+            const size_t off = stride*e;
+            for (size_t j = 0; j < stride;) {
+                const size_t block = j < geom.down_off ? gu_row/(N/256) : d_row/(FF/256);
+                payload[off+j] = 0; payload[off+j+1] = 0x1c;
+                for (size_t c = 2; c < block; ++c) payload[off+j+c] = uint8_t(rnd() >> 24);
+                j += block;
+            }
+        }
+        blobs.up(payload);
+        std::vector<uint16_t> href;
+        std::vector<float> dref;
+        for (bool grouped : {false, true}) {
+            check(hipMemsetAsync(h.ptr, 0xff, h_cells*2, stream));
+            check(hipMemsetAsync(d.ptr, 0xff, d_cells*4, stream));
+            check(hipMemsetAsync(h.ptr+h_cells, 0x83, guard*2, stream));
+            check(hipMemsetAsync(d.ptr+d_cells, 0x83, guard*4, stream));
+            int at = 0;
+            for (int e = 0; e < ecount; e += grouped ? ecount : 1) {
+                const int n = grouped ? ecount : 1;
+                Batch batch{};
+                batch.e1 = n;
+                std::vector<int> limits(n+1);
+                for (int j = 0; j < n; ++j) {
+                    batch.blob[j] = blobs.ptr + (e+j)*stride;
+                    limits[j+1] = limits[j] + rows[e+j];
+                }
+                check(hipStreamSynchronize(stream));  // reusing the same bounds
+                offsets.up(limits);
+                group_bounds(offsets.ptr, n, scratch.ptr, stream);
+                p1a_input(x.ptr, size_t(limits.back())*FF*2);
+                experts_native(batch, geom, n, limits.back(), scratch.ptr, nullptr, src.ptr+at,
+                               h.ptr + at*FF, d.ptr + at*N, stream);
+                p1a_input(nullptr, 0);
+                if (dm_f16_used() || p1a_used()) return false;
+                at += limits.back();
+            }
+            check(hipStreamSynchronize(stream));
+            const auto h0 = h.down(h_cells+guard);
+            const auto d0 = d.down(d_cells+guard);
+            if (!grouped) {
+                bool live = false;
+                for (size_t i = 0; i < h_cells; ++i) if ((h0[i] & 0x7c00u) == 0x7c00u) return false;
+                for (size_t i = 0; i < d_cells; ++i) {
+                    if (!std::isfinite(d0[i])) return false;
+                    live |= d0[i] != 0.f;
+                }
+                if (!live) return false;
+                for (size_t i = 0; i < guard; ++i) {
+                    uint32_t bits;
+                    std::memcpy(&bits, &d0[d_cells+i], 4);
+                    if (bits != 0x83838383u || h0[h_cells+i] != 0x8383) return false;
+                }
+                href = h0; dref = d0;
+            } else if (!same(href, h0) || !same(dref, d0)) {
+                std::fprintf(stderr, "Swift LM H11P group mismatch gu=%d down=%d\n", gu, down);
+                return false;
+            }
+        }
+    }
+    std::printf("Swift LM H11P: %zu mixed roster pairs matched\n", pairs.size());
+    return !pairs.empty();
 }
 
 bool exercise(int t, int block_bytes, int blob_shift, hipStream_t stream, bool scale, bool prefix, bool wide) {
@@ -179,5 +282,6 @@ int main(int argc, char** argv) {
     for (int shift : {0, 2, 14})
         if (!exercise(int(strata::quant::Type::IQ3_XXS), 98, shift, stream, scale || scale_prefix, prefix, wide) ||
             !exercise(int(strata::quant::Type::IQ3_S), 110, shift, stream, scale || scale_prefix, prefix, wide)) return 1;
+    if (argc == 1 && !lm_mixed_pairs(stream)) return 1;
     check(hipStreamDestroy(stream));
 }

@@ -49,18 +49,20 @@ inline QsaTailWritePlan qsa_tail_write_plan(int64_t p0, int64_t n) {
 /// "" when the arguments are valid, else the text of the first failed predicate (with the values)
 inline std::string qsa_batch_problem(const QsaBatchArgs& a) {
     auto ll = [](int64_t v) { return std::to_string((long long) v); };
-    const std::string head = "native QSA indexer (batch): bad geometry, positions, parameters or scaling: ";
-    if (!a.has_stream) return head + "no stream";
+    constexpr const char* prefix = "native QSA indexer (batch): bad geometry, positions, parameters or scaling: ";
+    const auto head = [] { return std::string(prefix); };
+    if (!a.has_stream) return head() + "no stream";
     if (a.idx_dim != a.want_dim || a.idx_block != a.want_block || a.n_rot != a.want_rot)
-        return head + "geometry idx_dim " + ll(a.idx_dim) + " idx_block " + ll(a.idx_block) + " n_rot " + ll(a.n_rot) + " (the kernel is built for " + ll(a.want_dim) + " / " +
+        return head() + "geometry idx_dim " + ll(a.idx_dim) + " idx_block " + ll(a.idx_block) + " n_rot " + ll(a.n_rot) + " (the kernel is built for " + ll(a.want_dim) + " / " +
                ll(a.want_block) + " / " + ll(a.want_rot) + ")";
-    if (a.p0 < 0) return head + "position p0 " + ll(a.p0) + " is negative";
-    if (a.p0 + a.n > a.max_cells) return head + "positions p0 " + ll(a.p0) + " + n " + ll(a.n) + " pass the session's " + ll(a.max_cells) + " cells";
-    if (a.max_cells > INT32_MAX) return head + "max_cells " + ll(a.max_cells) + " passes 2^31 - 1";
-    if (a.pos_base < 0 || a.pos_base % (a.want_block > 0 ? a.want_block : 1) != 0) return head + "pos_base " + ll(a.pos_base) + " is not a non-negative multiple of the block " + ll(a.want_block);
-    if (a.pos_base + a.max_cells > INT32_MAX) return head + "pos_base " + ll(a.pos_base) + " + max_cells " + ll(a.max_cells) + " passes 2^31 - 1";
-    if (!std::isfinite(a.epsilon) || a.epsilon <= 0.0f) return head + "epsilon " + std::to_string(a.epsilon) + " is not a positive number";
-    if (a.rope_problem != nullptr) return head + "RoPE scaling: " + a.rope_problem;
+    if (a.p0 < 0) return head() + "position p0 " + ll(a.p0) + " is negative";
+    if (a.n <= 0) return head() + "n " + ll(a.n) + " is not positive";
+    if (a.p0 > a.max_cells || a.n > a.max_cells - a.p0) return head() + "positions p0 " + ll(a.p0) + " + n " + ll(a.n) + " pass the session's " + ll(a.max_cells) + " cells";
+    if (a.max_cells > INT32_MAX) return head() + "max_cells " + ll(a.max_cells) + " passes 2^31 - 1";
+    if (a.pos_base < 0 || a.pos_base % (a.want_block > 0 ? a.want_block : 1) != 0) return head() + "pos_base " + ll(a.pos_base) + " is not a non-negative multiple of the block " + ll(a.want_block);
+    if (a.pos_base > INT32_MAX - a.max_cells) return head() + "pos_base " + ll(a.pos_base) + " + max_cells " + ll(a.max_cells) + " passes 2^31 - 1";
+    if (!std::isfinite(a.epsilon) || a.epsilon <= 0.0f) return head() + "epsilon " + std::to_string(a.epsilon) + " is not a positive number";
+    if (a.rope_problem != nullptr) return head() + "RoPE scaling: " + a.rope_problem;
     return {};
 }
 

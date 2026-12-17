@@ -775,6 +775,22 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
 }
 
 #if defined(__HIPCC__) && defined(__linux__)
+void moe_route_swift_bytes(const float* logits, uint8_t* ids, float* weights, int64_t T, bool wave8, void* stream) {
+    if (T <= 0) return;
+    if (wave8)
+        route_kernel<8, true, uint8_t><<<(unsigned) ((T + 7) >> 3), 256, 0, (GpuStream) stream>>>(logits, ids, weights, T);
+    else
+        route_kernel<8, false, uint8_t><<<(unsigned) ((T + 7) >> 3), 256, 0, (GpuStream) stream>>>(logits, ids, weights, T);
+    check("moe_route_swift_bytes");
+}
+
+void moe_swift_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream) {
+    if (T <= 0) return;
+    moe_swift_shared_init_kernel<<<(unsigned) T, 256, 0, (GpuStream) stream>>>(
+        reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(acc));
+    check("moe_swift_shared_init");
+}
+
 int moe_route_wave8(const char* flag, const float* logits, int32_t* ids, float* weights,
                     int64_t T, int64_t experts, void* stream) {
     const int mode = moe_metadata_mode(flag);

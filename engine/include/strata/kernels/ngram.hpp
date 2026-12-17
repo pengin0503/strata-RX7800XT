@@ -104,6 +104,14 @@ struct PleConsts {
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
 };
+/// Native Qwen4 Swift GGUF: only a completely absent trio may inherit the
+/// artifact defaults. The hash emits uint32 row IDs even for 64-bit metadata.
+inline constexpr bool swift_ple_geometry(const core::ModelGeometry& g) {
+    return g.family == ModelFamily::Qwen4Exp && g.n_embd == 2048 && g.n_layers == 40 &&
+           g.n_expert == 256 && g.n_expert_used == 8 && g.n_head == 16 && g.n_head_kv == 2;
+}
+bool read_swift_ple_consts(const GgufFile& f, PleConsts& out, std::string& err);
+
 PleConsts ple_artifact_consts();
 
 /// The hash constants a model file carries in its own metadata (`<arch>.ple.layer_multipliers`, `.head_vocab_sizes`,

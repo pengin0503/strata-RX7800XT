@@ -203,6 +203,28 @@ class SearchPolicy(unittest.TestCase):
             self.assertFalse(search.needle_ok(ids, decode))
         self.assertFalse(search.needle_ok([0, 1, 2], lambda ids: decode(ids) + '0'))
 
+    def test_trace_must_repeat_the_same_untraced_work_and_window_boundaries(self):
+        row = dict(speculation=dict(width=3, rounds=128, accepted=128, drafts=254),
+                   output_sha256_le_i32='a' * 64, prefill_chunks=2,
+                   accepted_per_round=[1,126,1], expert_placement={'slots':8560})
+        state = {}
+        search.match_schedule(state, 'guard', 'long8', row)
+        bins = [dict(first_token=2, last_token=1024, tokens=1023, rounds=341,
+                     verify_work=dict(by_window=[dict(width=3, suffix_tag=False, rounds=341, committed=1023,
+                        rejected_rows=0, clipped_rows=0, round_us=999)]))]
+        trace = dict(row, decode_bins=bins)
+        search.match_schedule(state, 'guard', 'trace8', trace)
+        bins[0]['verify_work']['by_window'][0]['round_us'] = 888
+        search.match_schedule(state, 'guard', 'trace8', trace)
+        for field, value in [('prefill_chunks',3), ('accepted_per_round',[2,124,2])]:
+            with self.assertRaises(ValueError):
+                search.match_schedule(state, 'guard', 'trace8', dict(trace, **{field:value}))
+        bins[0]['last_token'] += 1
+        with self.assertRaises(ValueError):
+            search.match_schedule(state, 'guard', 'trace8', trace)
+        with self.assertRaises(ValueError):
+            search.match_schedule({}, 'guard', 'trace8', trace)
+
     def test_unexercised_noncomparable_or_unmeasured_samples_cannot_advance(self):
         samples = [dict(side=s, speculation=dict(width=3, rounds=128, accepted=128, drafts=254),
                         measured_candidate_dispatch=[3] if s == 'B' else [], zero_ssd_pass=True,
@@ -270,6 +292,78 @@ class SearchPlan(unittest.TestCase):
             self.assertNotIn('--stop-eos', arm['commands']['needle'])
         self.assertFalse(plan['adoption'])
         self.assertNotIn('decisions', plan)
+
+    def test_campaign_real_child_locks_native_assets_output_and_untraced_wall(self):
+        queue = search.queue
+        p = self.paths
+        m = dict(assets={k: str(p[k]) for k in queue.ASSETS},
+                 prompts={k: str(p[k]) for k in queue.CASES},
+                 inplace_receipt=str(p['out'].with_name('actual-assets.json')), receipt_root=str(p['out'].parent),
+                 mtp_expert_layout='q4-k', max_context=40960, repeats=3, vram_profile='display')
+        source = NATIVE_FIXTURE.replace("rounds of 3", "rounds of 5").replace(
+            "'STRATA_MMVF_INDEX_KQ'", "'STRATA_VERIFY_FUSED_GUARD'").replace(
+            "assert '--stop-eos' in", "assert '--stop-eos' not in")
+        bench = search.bench
+        def sample(script, name):
+            p['binary'].write_text(script)
+            cmd = queue.command(m, 'guard', 'ja', p['out'].with_name(name))
+            args = bench.parse_args(cmd[2:])
+            with patch.object(bench, 'swap_used_kib', return_value=0), patch.object(bench, 'swap', return_value=(0,0,0)):
+                import tempfile
+                with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
+                    return bench.run(args, dump_dir=Path(tmp), compact_stdout=True)[0]
+        r = sample(source, 'ok')
+        queue.inspect(r, 'ja')
+        self.assertEqual(len(r['runs']), 6)
+        self.assertEqual(r['runs'][0]['output_tokens'], 256)
+        self.assertIn('prompt receipt:', (p['out'].with_name('ok')/'1-A.log').read_text())
+        for needle, replacement, reason in [('str(i % 23)', 'str(248046)', 'EOS'),
+                                            ("arg('--ple-gguf'), file", "'other', file", 'PLE'),
+                                            ("arg('--pack'), 'experts", "'other', 'experts", 'pack')]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                sample(source.replace(needle, replacement), 'bad-' + reason)
+
+    def test_inplace_queue_reuses_only_immutable_swift_projections(self):
+        queue = search.queue
+        root = self.paths['out']
+        manifest = root.with_name('queue.json')
+        manifest.write_text(json.dumps(dict(
+            assets={k: str(self.paths[k]) for k in queue.ASSETS},
+            prompts={k: str(self.paths[k]) for k in queue.CASES}, arms=['guard', 'spec-2'],
+            inplace_receipt='actual-assets.json', receipt_root='.', mtp_expert_layout='q4-k',
+            max_context=40960)))
+        cli = ['--root', str(root), 'plan', '--manifest', str(manifest), '--machine', 'gfx1101-fixture']
+        reads = []
+        read = Path.read_bytes
+        def track(path):
+            reads.append(path)
+            return read(path)
+        bench = search.bench
+        with patch.object(Path, 'read_bytes', track), patch.object(bench, 'prompt_identity', wraps=bench.prompt_identity) as ids:
+            self.assertEqual(queue.main(cli), 0, self.stderr.getvalue())
+        self.assertFalse(root.exists())
+        self.assertEqual([json.loads(x)['state'] for x in self.stdout.getvalue().splitlines()], ['ready']*2)
+        self.assertEqual(ids.call_count, 3)
+        self.assertEqual(reads.count(self.paths['vocab']), 1)
+        self.assertEqual(reads.count(self.paths['profile']), 1)
+        self.paths['vocab'].write_bytes(bytes(95324 * 4))
+        self.repin()
+        self.assertEqual(queue.main(cli), 4)
+
+    def test_structural_reuses_formatted_prompts_but_rejects_asset_changes(self):
+        bench = search.bench
+        a = search.arguments(self.cli)
+        with patch.object(bench, 'prompt_identity', wraps=bench.prompt_identity) as formatter:
+            plan, jobs, stamps, cache, ids = search.prepare(a)
+            for name in ('long2', 'long8', 'trace8'):
+                job = jobs['mmvf-index-kq'][name]
+                job.dry_run = True
+                result, _ = bench.run(job, **cache, pinned_inputs=stamps)
+                self.assertEqual(result['prompt_ids_sha256'], plan['prompt_ids_sha256']['long'])
+            self.assertEqual(formatter.call_count, 5)
+        self.paths['profile'].write_bytes(self.paths['profile'].read_bytes())
+        with self.assertRaises(ValueError):
+            bench.run(job, **cache, pinned_inputs=stamps)
 
     def test_parallel_hash_once_per_pinned_file_and_preview_requires_matching_mode(self):
         self.cli.append('--parallel-input-hash')

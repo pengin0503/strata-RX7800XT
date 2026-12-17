@@ -7,12 +7,15 @@ __device__ __forceinline__ void qsa_lds_barrier() {
 }
 
 // ---------------------------------------------------------------- MoE
-template <int REG, bool Wave8 = false>
-__global__ void __launch_bounds__(256) route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
+template <int REG, bool Wave8 = false, class Id = int32_t>
+__global__ void __launch_bounds__(256) route_kernel(const float* __restrict__ logits, Id* __restrict__ ids, float* __restrict__ wout,
                              int64_t T) {
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;
     const int lane = threadIdx.x & 31;
+    // All 256 IDs fit exactly. NaNs have the finite -FLT_MAX score;
+    // the removed marker -INFINITY therefore cannot win a later rank.
+    static_assert(sizeof(Id) == 4 || (sizeof(Id) == 1 && REG == 8));
     const float* lg = logits + t * (REG * 32);
     float v[REG];
 #pragma unroll
@@ -277,6 +280,23 @@ __global__ void __launch_bounds__(256, 4) moe_scatter_add_kernel(const float* __
 }
 
 #if defined(__HIPCC__) && defined(__linux__)
+// One sigmoid for the entire 2048-wide token. Read/write the two
+// disjoint 1024-wide halves with 256 lanes; no partial waves or row tail.
+__global__ void __launch_bounds__(256, 4) moe_swift_shared_init_kernel(
+    const float4* __restrict__ shared, const float* __restrict__ sg, float4* __restrict__ acc) {
+    const int64_t t = blockIdx.x;
+    const int lane = threadIdx.x;
+    __shared__ float gain;
+    if (lane == 0) gain = sigm(sg[t]);
+    STRATA_HIP_LDS_BARRIER();
+#pragma unroll
+    for (int d = lane; d < 512; d += 256) {
+        const int64_t i = t * 512 + d;
+        const float4 v = shared[i];
+        acc[i] = make_float4(v.x * gain, v.y * gain, v.z * gain, v.w * gain);
+    }
+}
+
 // Reimplement the inverse gather and per-token LDS route cache approach
 // from Radiance libr3d/r3d_moe_gather.hip for the *partial* groups in
 // Strata's layer-major walk. Only the rank indexes the original weights;

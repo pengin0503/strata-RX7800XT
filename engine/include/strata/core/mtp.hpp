@@ -383,6 +383,8 @@ private:
     bool fused_serial_tail_[2][9]{};
     bool fused_serial_tail_reported_ = false;
     bool direct_rows_ = false;   ///< latched before graph capture; serial, uncoupled MTP only
+    MtpFrontTrial prefill_packet_mode_{};
+    bool prefill_packet_probe_ = false;
     MtpFrontTrial serial_meta_mode_{};
     bool serial_meta_probe_ = false;
     bool force_on_ = false, chain_live_ = false;

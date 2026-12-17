@@ -79,7 +79,7 @@ MOE_R17_CONTROLS = {
 MOE_R17_KINDS = {"moe-combine-reuse": ("combine reuse", " dm16=0"),
                  "moe-direct-ids": ("direct IDs", ""), "moe-group-copy-pair": ("group copy pair", "")}
 GDN_R17_KINDS = {"gdn-rms-share": "RMS", "gdn-conv-norm-once": "conv norm", "gdn-v-half": "V half", "gdn-direct-out": "direct out", "gdn-causal-p": "causal P", "gdn-factors-once": "factors"}
-QSA_R17_ARMS = {"qsa-rope-share", "qsa-index-tail", "qsa-identity-rows", "pf-qsa-page-wave", "pf-qsa-paged-wave"}
+QSA_R17_ARMS = {"qsa-rope-share", "qsa-index-tail", "qsa-index-wave", "qsa-identity-rows", "pf-qsa-page-wave", "pf-qsa-paged-wave"}
 QSA_R17_CONTROLS = {
     "PREFILL_LAYER_MAJOR": "0", "PF_KV_AB_PROBE": "1", "SHELF_QSA_DENSE": "0",
     "PF_QSA_TERMINAL_STATE": "0", "PF_QSA_QUERY_SUFFIX": "0",
@@ -92,7 +92,7 @@ QSA_PAGE_WAVE_PF_CONTROLS = {
 }
 QSA_STAGE_ROWS_ARMS = {"pf-qsa-stage-rows": 1, "pf-qsa-stage-q": 2}
 QSA_STAGE_ROWS_CONTROLS = {**QSA_PAGE_WAVE_PF_CONTROLS, "PF_KV_PAGED": "0", "KV_HOT_RECENT": "0"}
-R18_FIXED_PLACEMENT |= QSA_STAGE_ROWS_ARMS.keys()
+R18_FIXED_PLACEMENT |= QSA_STAGE_ROWS_ARMS.keys() | {"qsa-index-wave"}
 LM_PREFILL_CONTROLS = {"PREFILL_LAYER_MAJOR": "1", "LM_HIP": "1", "PREFILL_LM_R": "vram",
                        "PREFILL_LM_TOKENS": "32768", "PREFILL_MMQ": "0", "PF_FUSED": "0"}
 H11P_FOLD_ARMS = {"h11p-fold-gu": 2, "h11p-fold-down": 3}
@@ -367,6 +367,10 @@ ARMS = {
     "qsa-rope-share": ("PF_QSA_ROPE_SHARE", "0", "1", {
         **QSA_R17_CONTROLS, "QSA_FUSE_NR": "1", "PF_QSA_PAIR_RELOAD": "0",
         "PF_QSA_INDEX_TAIL": "0", "ROPE_TABLE": "0",
+    }),
+    "qsa-index-wave": ("SWIFT_QSA_INDEX_WAVE", "0", "1", {
+        **QSA_R17_CONTROLS, "PF_QSA_ROPE_SHARE": "0", "INDEXER_PER_TOKEN": "0",
+        "KVA": "0", "ROPE_TABLE": "0",
     }),
     "qsa-index-tail": ("PF_QSA_INDEX_TAIL", "0", "1", {
         **QSA_R17_CONTROLS, "PF_QSA_ROPE_SHARE": "0",
@@ -829,6 +833,13 @@ def fixed_t3_evidence(arm, side, diagnostic, totals, *, timed):
     return dict(neural=neural, probes=probes, relays=relays, accepted=accepted)
 
 
+def check_native_gpu(device):
+    require(isinstance(device, str) and re.fullmatch(
+        r"0: (?:AMD )?Radeon RX 7800 XT \(gfx1101(?::[a-z0-9_]+[+-])*\)", device, re.I),
+        "expected a single native HIP GPU 0: Radeon RX 7800 XT (gfx1101)")
+    return device
+
+
 def native_gpu_evidence(diagnostic, *, required=False):
     # Stock diagnostics may include resource messages starting with GPU.
     # A native device declaration starts with its numbered slot.
@@ -836,10 +847,8 @@ def native_gpu_evidence(diagnostic, *, required=False):
     require(devices or not required, "missing native GPU dispatch evidence")
     if not devices:
         return None
-    require(len(devices) == 1 and re.fullmatch(
-        r"0: (?:AMD )?Radeon RX 7800 XT \(gfx1101(?::[a-z0-9_]+[+-])*\)", devices[0], re.I),
-        "expected a single native HIP GPU 0: Radeon RX 7800 XT (gfx1101)")
-    return devices[0]
+    require(len(devices) == 1, "expected a single native HIP GPU 0: Radeon RX 7800 XT (gfx1101)")
+    return check_native_gpu(devices[0])
 
 
 def _one_receipt(text, prefix, fields):
@@ -1104,6 +1113,31 @@ def input_hash(path, stamp, cache):
     return digest
 
 
+def cached_projection(kind, path, stamp, cache, read):
+    """Read a small validation result once per suite, never reuse across replacements."""
+    if cache is None:
+        return read()
+    key = kind, path
+    if key in cache:
+        original, result = cache[key]
+        require(stamp == original == input_stamp(path), f"input changed during suite: {path}")
+        return result
+    result = read()
+    require(stamp == input_stamp(path), f"input changed while checking: {path}")
+    cache[key] = stamp, result
+    return result
+
+
+def draft_count(path, vocab):
+    data = path.read_bytes()
+    require(0 < len(data) <= vocab * 4 and len(data) % 4 == 0, "invalid draft vocab length")
+    ids = array.array("i", data)
+    if sys.byteorder != "little":
+        ids.byteswap()
+    require(len(set(ids)) == len(ids) and min(ids) >= 0 and max(ids) < vocab, "invalid draft vocab")
+    return len(ids)
+
+
 def gguf_header(path, stamp, cache):
     """Suite-local, read-only projection. No tokenizer arrays or tensor data."""
     if cache is not None and path in cache:
@@ -1329,9 +1363,15 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
         require((inplace and f == a.ple) or all(not _MIX_S_RE.search(str(p)) for p in (f, f.resolve())),
                 f"not a Swift asset: {f}")
     stamps = {f: input_stamp(f) for f in files}
-    prior = ranking(a.profile)
+
+    def ranked(path):
+        # A symlink to the original inode may preserve stat() identity.
+        require(not path.is_symlink(), f"missing or invalid profile: {path}")
+        return cached_projection("ranking", path, stamps[path], header_cache, lambda: ranking(path))
+
+    prior = ranked(a.profile)
     if candidate:
-        require(prior != ranking(candidate), "identical expert rankings")
+        require(prior != ranked(candidate), "identical expert rankings")
     if lt_tuning:
         rows = [line.split() for line in lt_tuning.read_text().splitlines()
                 if line.strip() and not line.lstrip().startswith("#")]
@@ -1401,8 +1441,8 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
             [t.shape[1] for t in target.tensors if t.name == "output.weight"],
             "missing or mismatched output.weight vocab dimension")
     vocab = dims[0]
-    ids = array.array("i", a.vocab.read_bytes())
-    require(len(set(ids)) == len(ids) and min(ids) >= 0 and max(ids) < vocab, "invalid draft vocab")
+    draft = cached_projection(("draft", vocab), a.vocab, stamps[a.vocab], header_cache,
+                              lambda: draft_count(a.vocab, vocab))
     # Both sidecars must bind actual bytes. A same-size GGUF replacement
     # (e.g. merged LoRA) must not be compared against a stale expert cache.
     # Hash each large file once before launching, never inside the timed loop.
@@ -1428,7 +1468,7 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
         }
         for path, expected in digests.items():
             require(input_hash(path, stamps[path], hash_cache) == expected, f"stale or mismatched iq_pack digest: {path}")
-    if candidate_binary or arm == PLAIN_SPEC or (inplace and getattr(a, "pin_all_inputs", False)):
+    if candidate_binary or arm == PLAIN_SPEC or getattr(a, "pin_all_inputs", False):
         # Pin even large PLE/MTP files to the exact bytes in this comparison.
         # These hashes identify inputs, not proof of upstream provenance.
         digests.update(binary_hashes)
@@ -1438,7 +1478,7 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
     if df2:
         require_df2_q4_layout(df2_pack, stamps[df2_pack][0])
     require(all(input_stamp(path) == stamp for path, stamp in stamps.items()), "input changed during preflight")
-    return stamps, vocab, len(ids), digests
+    return stamps, vocab, draft, digests
 
 
 def read_prompt(path, vocab, max_new, max_context=32768, *, stamp=None, cache=None):
@@ -1954,6 +1994,23 @@ def qsa_identity_rows_evidence(text, side, prompt_tokens):
         expected.remove(key)
     require(not expected, "staged QSA identity-row dispatch missing layers")
     return dict(chunks=chunks, layers=10, pages=allocation)
+
+
+def swift_index_wave_evidence(text, side, prompt_tokens):
+    chunks = prefill_chunk_shape(text, prompt_tokens)
+    prefix = "strata prefill: Swift QSA index wave"
+    expected = []
+    pos = 0
+    for rows in chunks:
+        blocks = (pos + rows) // 4 - pos // 4
+        if blocks:
+            expected.extend(f"{prefix} mode={int(side == 'B')} layer={layer} pos={pos} rows={rows} blocks={blocks}"
+                            for layer in range(3, 40, 4))
+        pos += rows
+    got = [line for line in text.splitlines() if line.startswith(prefix)]
+    require(expected and got == expected and "strata prefill: QSA indexer tail" not in text,
+            "Swift indexer needs an exclusive, complete ten-layer reference or wave dispatch")
+    return dict(chunks=chunks, layers=10, closed_blocks=pos // 4)
 
 
 def qsa_r17_tail_evidence(text, side, prompt_tokens):
@@ -2877,6 +2934,26 @@ def quality_pair_logits(paths, stamps, pos, count, vocab, totals, *, exact, audi
     return kl, a_sha
 
 
+CAMPAIGN_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL")
+
+
+def campaign_sample(ids, diagnostic, metrics, args, layout):
+    """No post-EOS work or stale short quality prefix can count as throughput."""
+    require(not {248044, 248046}.intersection(ids), "campaign: early Qwen4 EOS")
+    require(metrics["zero_ssd_pass"] is True, "campaign: missing expert residency or swap proof")
+    pack = counter(diagnostic, r"strata generate: native pack: (.*) experts \(largest blob ")
+    ple = counter(diagnostic, r"strata generate: PLE on, table [1-9]\d* rows of (.+)$")
+    require(pack == str(args.pack) and ple == str(args.ple), "campaign: wrong runtime pack or PLE")
+    actual = counter(diagnostic, r"strata mtp: draft layer loaded \(native ([^)]+)\),")
+    require(actual == layout, "campaign: wrong native MTP layout")
+    require(not re.search(r"^strata generate: peer GPU ", diagnostic, re.M), "campaign: unexpected peer GPU")
+    raw = struct.pack(f"<{len(ids)}i", *ids)
+    metrics.update(native_gpu=native_gpu_evidence(diagnostic, required=True),
+                   output_tokens=len(ids), eos_tokens=0,
+                   output_sha256_le_i32=hashlib.sha256(raw).hexdigest(),
+                   prefix8_sha256_le_i32=hashlib.sha256(raw[:32]).hexdigest())
+
+
 def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=None, check_run=None,
         pinned_inputs=None, compact_stdout=False, check_spec_sources=False, prompt_identity_cache=None):
     """Return the report and verified output IDs. Suite-only scratch is caller-owned."""
@@ -2922,6 +2999,15 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         },
         "status": "dry-run" if a.dry_run else "incomplete",
     }
+    campaign = getattr(a, "campaign_proof", False)
+    if campaign:
+        require(vocab == 248320 and draft == 95324 and a.max_new == 256 and not a.decode_bin_tokens
+                and not report["session3_controls"] and a.arm not in DF2_ARMS,
+                "campaign needs Swift 248320 / 95324 and 256 untraced outputs")
+        report["campaign_proof"] = 1
+        report["device_filters"] = {key: os.environ.get(key) for key in CAMPAIGN_FILTERS}
+        if getattr(a, "inplace_receipt", None):
+            report["inplace_receipt"] = str(a.inplace_receipt)
     if a.arm in DF2_ARMS:
         report.pop("mtp_expert_layout")
         report["df2_cap"] = a.df2_cap
@@ -2959,7 +3045,10 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         for f, stamp in (pinned_inputs or stamps).items():
             require(input_stamp(f) == stamp, f"input changed: {f}")
 
+    first_swap = None
+
     def launch(label, side, count, dump=None):
+        nonlocal first_swap
         check_inputs()
         env = {**clean_env(), **report["env"][side]}
         require("STRATA_DRIVE_TEMP" not in env, "0-SSD violation: STRATA_DRIVE_TEMP must remain unset")
@@ -2977,6 +3066,12 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             require(compute_profile_plan(a.compute_card) == power, "starting power profile changed")
         before = swap()
         swap_used_before = swap_used_kib()
+        if campaign:
+            require(all(env.get(k) == v for k, v in report["device_filters"].items()),
+                    "campaign: GPU visibility changed")
+            if first_swap is None:
+                first_swap = before[:2]
+            require(swap_used_before == 0 and before[:2] == first_swap, "campaign: swap before launch")
         stdout_file = (tempfile.TemporaryFile(mode="w+", dir=dump_dir, encoding="utf-8")
                        if compact_stdout else log.open("w"))
         proc = parsed = None
@@ -3215,6 +3310,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                 schedule = qsa_prefill_paged_wave_evidence(diagnostic, side, len(prompt), a.kv_resident)
             elif a.arm == "qsa-identity-rows":
                 schedule = qsa_identity_rows_evidence(diagnostic, side, len(prompt))
+            elif a.arm == "qsa-index-wave":
+                native_gpu_evidence(diagnostic, required=True)
+                schedule = swift_index_wave_evidence(diagnostic, side, len(prompt))
             elif a.arm == "qsa-index-tail":
                 schedule = qsa_r17_tail_evidence(diagnostic, side, len(prompt))
             elif a.arm in MOE_R17_KINDS:
@@ -3294,6 +3392,10 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         )
         if a.arm in PINNED_DECODE_ARMS or a.arm in PFG_ARMS or a.arm in GDN_COMPOSED_ARMS or a.arm == H11P_SCALE_ARM or a.arm in H11P_SHORT_PREFIX:
             require(result["zero_ssd_pass"], f"{a.arm}: contrast used expert file I/O or swap")
+        if campaign:
+            campaign_sample(ids, diagnostic, result, a, report["mtp_expert_layout"])
+            require(report.setdefault("campaign_gpu", result["native_gpu"]) == result["native_gpu"],
+                    "campaign: native GPU changed")
         if check_run:
             check_run(ids, diagnostic, result)
         return ids, result
@@ -3432,10 +3534,18 @@ def parse_args(argv):
                         help="auto: 15872 MiB only with verified iGPU display and headless HIP 0; otherwise 15360")
     parser.add_argument("--needle-passed", type=int, help="optional Needle gate passed count (requires --needle-total)")
     parser.add_argument("--needle-total", type=int, help="optional Needle gate total count (requires --needle-passed)")
+    parser.add_argument("--campaign-proof", action="store_true",
+                        help="strict 256-token Swift screen: SHA all assets, RX 7800 XT, decode wall, no EOS/swap")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--scratch-dir", type=Path,
                         help="use temporary quality LOGS under this directory; retain logs by default")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    # Path("./strata") stringifies to a bare name; do not let PATH select
+    # another engine after validating the bytes of the local executable.
+    args.binary = args.binary.absolute()
+    if args.campaign_proof:
+        args.pin_all_inputs = args.decode_wall_receipt = True
+    return args
 
 
 def main(argv=None):
@@ -3443,7 +3553,7 @@ def main(argv=None):
         args = parse_args(argv)
         if args.scratch_dir and not args.dry_run:
             with tempfile.TemporaryDirectory(dir=args.scratch_dir, prefix="swift-logs-") as tmp:
-                report, _ = run(args, dump_dir=Path(tmp))
+                report, _ = run(args, dump_dir=Path(tmp), compact_stdout=args.campaign_proof)
         else:
             report, _ = run(args)
         print(json.dumps(report if args.dry_run else report["summary"], indent=2))

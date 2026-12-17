@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from swift_campaign import evaluate
-from bench_swift_q4lite import arm_env
+from bench_swift_q4lite import arm_env, CAMPAIGN_FILTERS
 
 
 def report(case, a=100, b=80):
@@ -25,12 +25,24 @@ def report(case, a=100, b=80):
     for run in quality:
         run.update(label='quality-' + run['side'], decode=8000/run['decode_ms'])
         run['speculation'] = dict(rounds=8, width=5, accepted=0, drafts=0)
-    return dict(arm='guard', decode_bin_tokens=0,
+    for r in runs + quality:
+        count = 8 if r['label'].startswith('quality-') else 256
+        wall_us = round(r['decode_ms'] * 1000) + 100
+        r.update(native_gpu='0: AMD Radeon RX 7800 XT (gfx1101)', decode_wall_us=wall_us,
+                 final_drain_us=100, committed_per_wall_second=count * 1e6/wall_us,
+                 output_sha256_le_i32='0'*64 if count == 8 else '1'*64,
+                 prefix8_sha256_le_i32='0'*64, output_tokens=count, eos_tokens=0)
+    env = dict(zip('AB', arm_env('guard')))
+    for side in 'AB':
+        env[side]['STRATA_DECODE_WALL_RECEIPT'] = '1'
+    return dict(campaign_proof=1, campaign_gpu=runs[0]['native_gpu'], device_filters=dict.fromkeys(CAMPAIGN_FILTERS),
+                asset_layout='packed-experts', mtp_expert_layout='Q4_0/Q4_0',
+                session3_controls=False, arm='guard', decode_bin_tokens=0,
                 prompt_ids_sha256={'ja': '1', 'code': '2', 'needle': '3'}[case] * 64,
                 status='measured; not a promotion gate', repeats=3,
                 prompt_tokens=prompt, draft_tokens=95324, target_vocab=248320,
                 vram={'cap_mib': 15360}, profile='Linux-ROCm10.2-display',
-                env=dict(zip('AB', arm_env('guard'))),
+                env=env,
                 inputs={**{path: {'bytes': 1, 'mtime_ns': 1, 'sha256': 'a' * 64} for path in (
                             '/binary', '/profile', '/trunk', '/ple', '/vocab',
                             '/pack/index.txt', '/pack/dense.bin', '/pack/native_experts.txt',
@@ -100,6 +112,7 @@ class CampaignTest(unittest.TestCase):
             r['arm'] = 'spec-2'
             r['env'] = dict(zip('AB', arm_env('spec-2')))
             for side, cmd in r['commands'].items():
+                r['env'][side]['STRATA_DECODE_WALL_RECEIPT'] = '1'
                 cmd[cmd.index('--suffix-draft') + 1] = '0'
                 cmd[cmd.index('--spec') + 1] = '3' if side == 'A' else '2'
             for group, n in [('quality_runs', 8), ('runs', 256)]:
@@ -114,6 +127,47 @@ class CampaignTest(unittest.TestCase):
                 bad = copy.deepcopy(data)
                 bad['code']['runs'][1]['speculation'][key] = value
                 self.assertEqual(evaluate(bad)['verdict'], 'blocked')
+
+    def test_campaign_proof_rejects_incoherent_measurements_and_metadata(self):
+        for key, val in [('native_gpu', '0: Radeon RX 7900 XT (gfx1100)'),
+                         ('prefix8_sha256_le_i32', '2'*64), ('output_sha256_le_i32', 'f'*64),
+                         ('eos_tokens', 1), ('output_tokens', 255), ('decode_wall_us', 40001),
+                         ('final_drain_us', 300), ('committed_per_wall_second', 10000)]:
+            with self.subTest(key=key):
+                d = self.data()
+                d['ja']['runs'][1][key] = val
+                self.assertEqual(evaluate(d)['verdict'], 'blocked')
+        for key, val in [('asset_layout','native-gguf-in-place'), ('mtp_expert_layout','Q4_K/Q4_K'),
+                         ('session3_controls', True), ('campaign_proof', True),
+                         ('profile','Linux-ROCm10.2-headless'), ('target_vocab', 248319)]:
+            with self.subTest(key=key):
+                d = self.data()
+                for k in ('ja','code','needle') if key != 'mtp_expert_layout' else ('ja',):
+                    d[k][key] = val
+                self.assertEqual(evaluate(d)['verdict'], 'blocked')
+        for change in ('between_launches', 'between_cases', 'no_ple_hash', 'needle_count', 'wrong_quality'):
+            with self.subTest(change=change):
+                d = self.data()
+                if change == 'no_ple_hash':
+                    for r in d.values():
+                        r['inputs']['/ple'].update(bytes=10**10, sha256=None)
+                elif change == 'needle_count':
+                    d['needle']['gates']['needle']['total'] = 3.0
+                elif change == 'wrong_quality':
+                    d['ja']['quality_runs'][1]['output_sha256_le_i32'] = 'e'*64
+                else:
+                    for r in (d['code']['runs'] + d['code']['quality_runs'] if change == 'between_cases'
+                              else d['code']['runs'][1:]):
+                        r['swap_before'] = r['swap_after'] = [3, 4]
+                self.assertEqual(evaluate(d)['verdict'], 'blocked')
+
+    def test_fast_round_timer_cannot_hide_slow_final_drain(self):
+        d = self.data()
+        for r in d.values():
+            for sample in r['runs']:
+                if sample['side'] == 'B':
+                    sample.update(decode_wall_us=100000, final_drain_us=60000, committed_per_wall_second=2560)
+        self.assertEqual(evaluate(d)['verdict'], 'reject')
 
     def test_missing_case(self):
         data = self.data()

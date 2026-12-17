@@ -105,6 +105,19 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(execute_one(self.root, key, self.plans, incomplete)['state'], 'blocked')
         self.assertEqual(self.calls, ['ja'])
 
+    def test_swap_between_child_reports_blocks_before_needle(self):
+        key = fingerprint(self.plans, 'a'*64, 'machine')
+        def changed(case, dest):
+            self.launch(case, dest)
+            if case == 'code':
+                p = dest/'report.json'
+                r = read_json(p)
+                for sample in r['runs'] + r['quality_runs']:
+                    sample['swap_before'] = sample['swap_after'] = [3, 4]
+                p.write_text(json.dumps(r))
+        self.assertEqual(execute_one(self.root, key, self.plans, changed)['state'], 'blocked')
+        self.assertEqual(self.calls, ['ja', 'code'])
+
     def test_actual_plan_must_match(self):
         key = fingerprint(self.plans, 'a'*64, 'machine')
         def changed(case, dest):

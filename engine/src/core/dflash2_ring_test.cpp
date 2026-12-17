@@ -32,7 +32,10 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_fail;
 }
 
-constexpr int kTap = 12800;   // 5 taps x 2560
+struct TapBuffer {
+    float* dev = nullptr;
+    ~TapBuffer() { if (dev) (void) cudaFree(dev); }
+};
 
 float tap_value(uint32_t lineage, int64_t pos, int i) {
     uint32_t x = (uint32_t) pos * 2654435761u ^ (uint32_t) i * 40503u ^ lineage * 97531u;
@@ -44,14 +47,15 @@ float tap_value(uint32_t lineage, int64_t pos, int i) {
 int32_t token_of(uint32_t lineage, int64_t pos) { return (int32_t) (1000 + ((uint32_t) pos * 7919u + lineage * 104729u) % 50000u); }
 
 bool feed(Dflash2Drafter& d, float* dev, uint32_t lineage, int64_t from, int64_t to, std::string& err) {
+    const int kTap = int(d.tap_layers().size()) * d.n_embd();
     std::vector<float> h((size_t) 256 * kTap);
+    std::vector<int32_t> tk(256);
     for (int64_t p0 = from; p0 < to; p0 += 256) {
         const int64_t n = std::min<int64_t>(256, to - p0);
         for (int64_t r = 0; r < n; ++r)
             for (int i = 0; i < kTap; ++i) h[(size_t) r * kTap + (size_t) i] = tap_value(lineage, p0 + r, i);
         if (cudaMemcpy(dev, h.data(), (size_t) n * kTap * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "upload"; return false; }
         if (!d.context(dev, n, p0, err)) return false;
-        std::vector<int32_t> tk((size_t) n);
         for (int64_t r = 0; r < n; ++r) tk[(size_t) r] = token_of(lineage, p0 + r);
         d.note_rows(tk.data(), n, p0);
     }
@@ -64,12 +68,13 @@ std::vector<int32_t> ids_of(uint32_t lineage, int64_t n) {
     return v;
 }
 
-// bytes of slot s of layer l: K and V, 8 heads x 128 floats
-bool slot_equal(const std::vector<float>& a, const std::vector<float>& b, int slot) {
-    const size_t per = (size_t) Dflash2Drafter::kRing * 8 * 128;
-    for (int l = 0; l < 5; ++l)
+// K and V are head-major. Qwen4 Swift has two heads, not Flash-Next's eight.
+bool slot_equal(const Dflash2Drafter& d, const std::vector<float>& a, const std::vector<float>& b, int slot) {
+    const size_t per = (size_t) Dflash2Drafter::kRing * d.kv_heads() * 128;
+    if (a.size() != b.size() || a.size() != per*2*d.ring_layers()) return false;
+    for (int l = 0; l < d.ring_layers(); ++l)
         for (int kv = 0; kv < 2; ++kv)
-            for (int h = 0; h < 8; ++h) {
+            for (int h = 0; h < d.kv_heads(); ++h) {
                 const size_t off = ((size_t) l * 2 + (size_t) kv) * per + ((size_t) h * Dflash2Drafter::kRing + (size_t) slot) * 128;
                 if (std::memcmp(&a[off], &b[off], 128 * 4) != 0) return false;
             }
@@ -81,13 +86,13 @@ int count_bad(Dflash2Drafter& d, const std::vector<float>& ref, int64_t lo, int6
     std::vector<float> now;
     std::vector<int64_t> tags;
     std::string err;
-    if (!d.debug_ring(now, tags, err)) { std::printf("debug_ring: %s\n", err.c_str()); return 1 << 20; }
-    int bad = 0;
     *wrong_tag = 0;
+    if (!d.debug_ring(now, tags, err) || tags.size() != Dflash2Drafter::kRing) { std::printf("debug_ring: %s\n", err.c_str()); return 1 << 20; }
+    int bad = 0;
     for (int64_t p = lo; p < hi; ++p) {
         const int slot = (int) (p % Dflash2Drafter::kRing);
-        if ((tags[(size_t) slot] & 0xFFFFFFFFll) != p || tags[(size_t) slot] < 0) { ++*wrong_tag; ++bad; continue; }
-        if (!slot_equal(now, ref, slot)) ++bad;
+        if (tags[(size_t) slot] != ((int64_t(d.ring_epoch()) << 32) | p)) { ++*wrong_tag; ++bad; continue; }
+        if (!slot_equal(d, now, ref, slot)) ++bad;
     }
     return bad;
 }
@@ -97,15 +102,21 @@ int main(int argc, char** argv) {
     if (argc < 2) { std::printf("usage: dflash2_ring_test PACK [device]\n"); return 2; }
     const int device = argc > 2 ? std::atoi(argv[2]) : 0;
     const bool log_off_run = std::getenv("STRATA_DF2_RING_LOG") != nullptr && std::getenv("STRATA_DF2_RING_LOG")[0] == '0';
-    cudaSetDevice(device);
+    if (cudaSetDevice(device) != cudaSuccess) { std::puts("GPU unavailable"); return 77; }
     std::string err;
     const int64_t P = 4227, N = 4232;   // the resumed prefix and the prompt (the agent prompt's numbers)
-    float* dev = nullptr;
-    cudaMalloc((void**) &dev, (size_t) 256 * kTap * 4);
+    TapBuffer taps;
+    auto& dev = taps.dev;
     std::printf("dflash2_ring_test%s\n", log_off_run ? " (STRATA_DF2_RING_LOG=0)" : "");
 
     auto fresh = [&](Dflash2Drafter& d) -> bool {
         if (!d.load(argv[1], device, err)) { std::printf("load: %s\n", err.c_str()); return false; }
+        if (d.context_window()!=2048 || d.tap_layers().empty()) {
+            std::puts("the rewind bounds require a 2048-window drafter with taps");
+            return false;
+        }
+        const size_t bytes = size_t(256) * d.tap_layers().size() * d.n_embd() * sizeof(float);
+        if (!dev && cudaMalloc((void**) &dev, bytes) != cudaSuccess) { std::puts("tap allocation failed"); return false; }
         return true;
     };
     std::vector<float> ref;

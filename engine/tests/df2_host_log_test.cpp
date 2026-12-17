@@ -1,9 +1,12 @@
 #include "strata/core/df2_host_log.hpp"
 #include "strata/core/df2_round_profile.hpp"
 
+#include "strata/kernels/dflash2.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <cstring>
 
 #define CHECK(v) do { if (!(v)) { std::fprintf(stderr, "failed at %d: %s\n", __LINE__, #v); std::abort(); } } while (0)
@@ -185,7 +188,97 @@ static void handoff_plans() {
     for (int d:{-1,0,8,9,123456}) CHECK(df2_warm_graphs(true,d)==8);
 }
 
+// Compare every old physical column and matrix offset, including poisoned
+// padding at the last tile. Verify valid writes cover exactly [0,ncols).
+static void context_grid() {
+    using namespace strata::kernels;
+    for (int cols = 1; cols <= 64; ++cols) {
+        for (int in : {2048, 10240}) {
+            const int out = in == 2048 ? 256 : 2048;
+            CHECK(df2_swift_grid_shape(in == 2048 ? 2 : 1,in,out,out,cols) == (cols > 8));
+            int seen[64] = {};
+            for (int i = 0; i < cols; i += 8) {
+                const auto t = df2_swift_grid_tile(i/8, cols, in, out);
+                CHECK(t.cols == std::min(cols-i,8));
+                for (int lane=0;lane<8;++lane) {
+                    CHECK(t.q + lane*in == (i+lane)*in);
+                    CHECK(t.d + lane*(in/32) == (i+lane)*(in/32));
+                    CHECK(t.y + lane*out == (i+lane)*out);
+                    if (lane < t.cols) ++seen[i+lane];
+                }
+            }
+            for (int i=0;i<64;++i) CHECK(seen[i] == (i<cols));
+        }
+    }
+    CHECK(!df2_swift_grid_shape(1,12800,2560,0,64));
+    CHECK(!df2_swift_grid_shape(2,2048,256,512,64));
+    CHECK(!df2_swift_grid_shape(2,2048,256,256,65));
+    CHECK(!df2_swift_grid_shape(2,2048,256,256,0));
+    CHECK(!df2_swift_grid_shape(3,2048,256,256,64));
+    for (int n=1;n<=2064;++n) {
+        int tiles=0;
+        for (int from=0;from<n;from+=64) {
+            const int m=std::min(64,n-from);
+            for(int j=0;j<m;++j) CHECK((j&7)==((from+j)&7));
+            ++tiles;
+        }
+        CHECK(tiles==(n+63)/64);
+    }
+}
+
+// Sparse COW must never revive a hole or copy rows about to be discarded.
+// Compare every public read against an independent owner-per-row model.
+static void swift_sparse_cow() {
+    constexpr int width=2048, rows=517;
+    struct Branch { Df2HostLog log; std::array<int,rows> expected{}; };
+    Branch branches[3];
+    std::mt19937 rng(12);
+    std::vector<int8_t> q(rows*width), outq(q.size());
+    std::vector<float> d(rows*(width/32)), outd(d.size());
+    std::vector<int32_t> index;
+    for(int t=1;t<=512;++t) {
+        auto& b=branches[rng()%3];
+        const int p=int(rng()%rows);
+        if (t%5==0) b=branches[rng()%3];
+        else if (t%7==0) {
+            b.log.truncate(p);
+            std::fill(b.expected.begin()+p,b.expected.end(),0);
+        } else {
+            const int count=std::min(rows-p,1+int(rng()%128));
+            std::memset(q.data(),t,count*width);
+            std::memset(d.data(),t+1,count*(width/8));
+            CHECK(b.log.store(p,count,width,q.data(),d.data()));
+            std::fill_n(b.expected.begin()+p,count,t);
+        }
+        for (const auto& branch : branches) {
+            index.clear();
+            for(int i=0;i<rows;++i) {
+                CHECK(branch.log.logged(i)==bool(branch.expected[i]));
+                if (branch.expected[i]) index.push_back(i);
+            }
+            CHECK(branch.log.gather(index,width,outq.data(),outd.data()));
+            for (size_t i=0;i<index.size();++i) {
+                const int id=branch.expected[index[i]];
+                CHECK(uint8_t(outq[i*width])==uint8_t(id) && uint8_t(outq[(i+1)*width-1])==uint8_t(id));
+                const auto* bytes=reinterpret_cast<const uint8_t*>(outd.data()+i*(width/32));
+                CHECK(bytes[0]==uint8_t(id+1) && bytes[width/8-1]==uint8_t(id+1));
+            }
+        }
+    }
+    Df2HostLog a;
+    CHECK(a.store(0,256,width,q.data(),d.data()));
+    const auto original=a.chunks[0];
+    const auto kept=original->without(13,252);
+    for (size_t i=0;i<256;++i) {
+        CHECK(original->ok[i]==1);
+        CHECK(kept->ok[i]==(i<13 || i>=252));
+    }
+    CHECK(kept->bytes()==256u*(2048+256+1));
+}
+
 int main() {
+    swift_sparse_cow();
+    context_grid();
     handoff_plans();
     profiling();
     lineage(2048);

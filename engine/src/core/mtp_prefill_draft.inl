@@ -88,7 +88,12 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
         {step_, m_step_, (int64_t) T * 4},
         {pos_, m_pos_, (int64_t) T * g_->n_head},
     };
-    copy_from_mapped_multi(inputs, 3, cs_);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (prefill_packet_mode_ == MtpFrontTrial::Candidate)
+        mtp_serial_inputs(m_tok_, m_step_, T, max_t_, (int)g_->n_head, tok_, step_, pos_, cs_);
+    else
+#endif
+        copy_from_mapped_multi(inputs, 3, cs_);
     const MtpFrontTrial trial = kv_only_trial();
     const bool ok = record_front(T, 0, Rin_, cs_, err, trial == MtpFrontTrial::Candidate);
     if (!(eager ? ok : finish_capture(cs_, ok, prefill_exec_[T], "prefill", err))) return false;
@@ -285,7 +290,9 @@ void MtpDrafter::kv_restore(int64_t upto) {
 bool MtpDrafter::prepare_prefill(std::string& err) {
     if (g_ == nullptr || max_t_ < 1) { err = "mtp prefill: uninitialized drafter"; return false; }
     const OnDevice on_device(device_);
-    if (!ensure_pf_dev_buf(pf_dev_, pf_cap_, max_t_, 1 + 4 + g_->n_head, err)) return false;
+    const bool compact = prefill_packet_mode_ == MtpFrontTrial::Candidate;
+    if (!ensure_pf_dev_buf(pf_dev_, pf_cap_, compact ? MtpPrefillPacket{max_t_}.words(max_t_) : max_t_,
+                           compact ? 1 : 5 + g_->n_head, err)) return false;
     for (int T = 1; T <= max_t_; ++T)
         if (!capture_prefill_dev(T, err)) return false;   // (STRATA_MTP_PREFILL_SYNC's loop syncs anyway)
     return true;
@@ -311,7 +318,9 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     }
     if (!prepare_prefill(err)) return false;
     if (n <= 0) return true;
-    const int64_t per_row = 1 + 4 + g_->n_head;
+    const bool compact = prefill_packet_mode_ == MtpFrontTrial::Candidate;
+    const int64_t per_row = compact ? 1 : 5 + g_->n_head;
+    if (compact) n = MtpPrefillPacket{max_t_}.words(n);
     if (!ensure_pf_dev_buf(pf_dev_, pf_cap_, n, per_row, err)) return false;
     if (!pf_ring_.reserve((size_t) (n * per_row) * sizeof(int32_t)))
         std::fprintf(stderr, "strata mtp: the prompt records' pinned upload slots could not be reserved (they grow at "
@@ -336,8 +345,16 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     // graph on the one stream, with a single sync at the end.  STRATA_MTP_PREFILL_SYNC=1 keeps the per-group loop,
     // =0 forces E-4 (HIP defaults to 1 to avoid deep un-synced hipGraphLaunch queue stalls under KV streaming).
     const bool per_group_sync = prefill_per_group_sync();
+    const bool compact = prefill_packet_mode_ == MtpFrontTrial::Candidate;
+    const MtpPrefillPacket packet{max_t_};
+    if (compact && cell0 + n > INT32_MAX) { err = "mtp prefill: compact position out of range"; return false; }
     MtpFrontCoverage injection;
     const auto report_injection = [&] {
+        if (prefill_packet_probe_ && first < n) {
+            const int64_t words = compact ? packet.words(n-first) : (n-first)*(5+g_->n_head);
+            std::fprintf(stderr, "strata mtp: prefill packet mode=%d mapped=%d rows=%lld words=%lld\n",
+                         int(compact), int(per_group_sync), (long long)(n-first), (long long)words);
+        }
         const auto trial = injection.complete();
         if (trial != MtpFrontTrial::None)
             std::fprintf(stderr, "strata mtp: K/V-only injection mode=%u pos=%lld rows=%lld\n",
@@ -346,19 +363,35 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
     if (!per_group_sync) {
         const int64_t live = n - first;
-        if (live > 0 && !ensure_pf_dev_buf(pf_dev_, pf_cap_, live, per_row, err)) return false;
+        if (live > 0 && !ensure_pf_dev_buf(pf_dev_, pf_cap_, compact ? packet.words(live) : live,
+                                          compact ? 1 : per_row, err)) return false;
         // Reusable thread-local staging vector avoids per-prefill heap allocation.
         thread_local std::vector<int32_t> rec;
         if (live > 0) {
-            rec.resize((size_t) (live * per_row));
-            int32_t* tk = rec.data();
-            int32_t* stp = tk + live;
-            int32_t* ps = stp + 4 * live;
-            for (int64_t i = 0; i < live; ++i) {
-                tk[i] = next_tokens[first + i];
-                stage_step_pos(stp, ps, NHp, i, cell0 + first + i);
+            cudaError_t status;
+            if (compact) {
+                const size_t words = (size_t)packet.words(live);
+                const size_t bytes = words * sizeof(int32_t);
+                // Fill the DMA slot itself. Only the pageable fallback
+                // needs a scratch vector; direct() fences before reuse.
+                auto* pinned = static_cast<int32_t*>(pf_ring_.acquire(bytes));
+                if (!pinned) rec.resize(words);
+                auto* dst = pinned ? pinned : rec.data();
+                packet.encode(dst, next_tokens+first, live, cell0+first);
+                status = pinned ? pf_ring_.submit(pf_dev_, dst, bytes, cs_)
+                                : PinnedRing::direct(pf_dev_, dst, bytes, cs_);
+            } else {
+                rec.resize((size_t) (live * per_row));
+                int32_t* tk = rec.data();
+                int32_t* stp = tk + live;
+                int32_t* ps = stp + 4 * live;
+                for (int64_t i = 0; i < live; ++i) {
+                    tk[i] = next_tokens[first + i];
+                    stage_step_pos(stp, ps, NHp, i, cell0 + first + i);
+                }
+                status = pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_);
             }
-            if (pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_) != cudaSuccess) {
+            if (status != cudaSuccess) {
                 err = "mtp prefill: the input records upload failed";
                 return false;
             }
@@ -367,11 +400,22 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             const int T = (int) std::min<int64_t>(max_t_, n - c);
             const int64_t local = c - first;
             if (!capture_prefill_dev(T, err)) return false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            if (compact) {
+                // pf_dev_ is stable through this launch, but not across
+                // growth: issue outside the reusable prefill_dev graph.
+                const int32_t* group = pf_dev_ + packet.offset(local);
+                strata::kernels::mtp_serial_inputs(group+2, group, T, max_t_, (int)NHp, tok_, step_, pos_, cs_);
+            } else
+#endif
             if (cudaMemcpyAsync(tok_, pf_dev_ + local, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(step_, pf_dev_ + live + local * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(pos_, pf_dev_ + 5 * live + local * NHp, (size_t) (T * NHp) * 4,
-                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
+                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
                                 cs_) != cudaSuccess) {
                 err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -405,7 +449,10 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     for (int64_t c = first; c < n;) {
         const int T = (int) std::min<int64_t>(max_t_, n - c);
         if (!capture_prefill(T, err)) return false;
-        for (int t = 0; t < T; ++t) {
+        if (compact) {
+            MtpPrefillPacket::stage(h_step_, h_tok_, next_tokens+c, T, (int32_t)(cell0+c));
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        } else for (int t = 0; t < T; ++t) {
             h_tok_[t] = next_tokens[c + t];
             stage_step_pos(h_step_, h_pos_, NHp, t, cell0 + c + t);
         }

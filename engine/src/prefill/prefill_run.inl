@@ -408,6 +408,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
     }();
 
+    int swift_index_wave = -1;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (const int wave = moe_metadata_mode(std::getenv("STRATA_SWIFT_QSA_INDEX_WAVE")); wave >= 0) {
+        const char* tail = std::getenv("STRATA_PF_QSA_INDEX_TAIL");
+        if ((!tail || !*tail) && !m.pp && LB == 0 && LE == g.n_layers &&
+            strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g))
+            swift_index_wave = wave;
+    }
+#endif
+
     int rope_share_mode = -1;
     auto free_angles = [](QsaRopePair* p) { if (p) (void) cudaFree(p); };
     std::unique_ptr<QsaRopePair, decltype(free_angles)> rope_pairs(nullptr, free_angles);
@@ -452,6 +462,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     const char* run_moe_combine_reuse = std::getenv("STRATA_PF_MOE_COMBINE_REUSE");
     const int run_moe_direct_ids = moe_metadata_mode(std::getenv("STRATA_PF_MOE_DIRECT_IDS"));
+    const int byte_request = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_ID8"));
+    const bool byte_swift = byte_request >= 0 && N == 2048 && K == 8 &&
+        strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g);
+    const bool byte_gfx = byte_swift && moe_metadata_gfx1101();
+    const bool byte_observer = run_dbg_feat_path || run_dbg_route_ovr_path || run_dump_moe || on_routes;
+    const bool byte_peer = m.pp || LB != 0 || LE != g.n_layers;
+    const bool run_moe_wave8 = byte_gfx && moe_metadata_mode(std::getenv("STRATA_PF_MOE_ROUTE_WAVE8")) == 1;
     const int run_moe_inverse = moe_metadata_mode(std::getenv("STRATA_PF_MOE_SLOT_INVERSE"));
     const char* const run_moe_copy_pair = std::getenv("STRATA_PF_MOE_GROUP_COPY_PAIR");
 #endif

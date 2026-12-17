@@ -140,7 +140,11 @@
                             pt.mark(kPfHostGroup, cs);
                         }
                         std::fill(m.cnt.begin(), m.cnt.end(), 0);
-                        for (int64_t i = 0; i < T * K; ++i) {
+                        const auto* ids8 = reinterpret_cast<const uint8_t*>(ids_h);
+                        if (byte_ids) {
+                            // All byte values are legal in the 256-expert roster.
+                            for (int64_t i = 0; i < T * K; ++i) ++m.cnt[ids8[i]];
+                        } else for (int64_t i = 0; i < T * K; ++i) {
                             const int32_t e = ids_h[(size_t) i];
                             if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
                             ++m.cnt[(size_t) e];
@@ -313,7 +317,8 @@
                                                  grp_mapped && m.grp_dev, m.pp != nullptr, rows_cpu != 0))
                             inverse = run_moe_inverse;
                         if (inverse == 1) {
-                            detail::mmq_scatter_slots(ids_h, (int32_t) (T * K), m.off, fill, slot_h);
+                            if (byte_ids) detail::mmq_scatter_slots(ids8, (int32_t) (T * K), m.off, fill, slot_h);
+                            else detail::mmq_scatter_slots(ids_h, (int32_t) (T * K), m.off, fill, slot_h);
                             expand_moe_slots(m.slot_dev, m.src_dev, m.grp_dev + m.grp_tk, (int32_t) (T * K), m.cs);
                         }
                         if (inverse >= 0 && kv_compare_chunks)
@@ -322,7 +327,8 @@
                                          inverse && moe_slot16(T * K) ? 16 : 32);
 #endif
                         if (inverse != 1) {
-                            detail::mmq_scatter_rows(ids_h, T, (int32_t) K, m.off, fill, slot_h, src_h);
+                            if (byte_ids) detail::mmq_scatter_rows(ids8, T, (int32_t) K, m.off, fill, slot_h, src_h);
+                            else detail::mmq_scatter_rows(ids_h, T, (int32_t) K, m.off, fill, slot_h, src_h);
                         }
                         if (grp_mapped && inverse != 1) {
                             int pair = -1;

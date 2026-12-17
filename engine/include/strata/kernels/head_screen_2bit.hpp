@@ -14,7 +14,7 @@ bool head_screen_2bit_enabled();
 /// from host Q6_K raw bytes, retaining a device-accessible pointer `d_q6k_exact` (e.g. mapped pinned host
 /// or VRAM) for Q6_K rescoring of a 256/512-candidate approximate shortlist.
 HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void* d_q6k_exact,
-                                              int n_in, int n_out);
+                                              int n_in, int n_out, bool swift_iq3 = false);
 
 void head_screen_2bit_destroy(HeadScreen2BitHandle* h);
 size_t head_screen_2bit_bytes(const HeadScreen2BitHandle* h);

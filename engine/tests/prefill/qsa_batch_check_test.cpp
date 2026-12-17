@@ -6,6 +6,7 @@
 #include <string>
 
 #include "strata/kernels/qsa_batch_check.hpp"
+#include "strata/kernels/cpu/swift_layout.hpp"
 
 using strata::kernels::QsaBatchArgs;
 using strata::kernels::qsa_batch_problem;
@@ -52,8 +53,45 @@ static void tail_writeback() {
         CHECK(got == ref);
     }
 }
+static void swift_roster() {
+    using namespace strata::kernels::cpu;
+    strata::core::ModelGeometry g{};
+    g.n_embd = 2048; g.n_layers = 40; g.n_head = 16; g.n_ff = g.n_ff_shexp = 512;
+    g.n_expert = 256; g.n_expert_used = 8; g.n_mtp_layers = 1;
+    g.hc_lr = 256; g.ssm_v_heads = 32; g.ssm_value_dim = 4096; g.ssm_conv_channels = 8192;
+    ExpertLayout layout;
+    layout.native = true; layout.n_layers = 40; layout.n_expert = 256;
+    layout.fmt.resize(40);
+    auto set = [&](std::initializer_list<int> layers, int gu, int down) {
+        for (int i : layers) {
+            auto& f = layout.fmt[i];
+            f.gu_type = gu; f.d_type = down; f.n_embd = 2048; f.n_ff = 512;
+        }
+    };
+    set({0,4,9,14},16,21); set({1},29,16); set({2},16,17); set({3,28},22,22);
+    set({5,22},17,21); set({6,11,17,18,33},22,21); set({8,10},22,18);
+    set({7,15,16,19,20,21,23,24,25,27,29,30,31,32,36,38,39},21,21);
+    set({12},17,22); set({13,34},18,21); set({26},17,18); set({35},21,22); set({37},18,18);
+    CHECK(is_swift_iq3_xxs(layout, g));
+    for (auto& f : layout.fmt) {
+        ++f.gu_type; CHECK(!is_swift_iq3_xxs(layout, g)); --f.gu_type;
+        ++f.d_type; CHECK(!is_swift_iq3_xxs(layout, g)); --f.d_type;
+        f.had_d = true; CHECK(!is_swift_iq3_xxs(layout, g)); f.had_d = false;
+        ++f.n_ff; CHECK(!is_swift_iq3_xxs(layout, g)); --f.n_ff;
+    }
+    ++g.n_head; CHECK(!is_swift_iq3_xxs(layout, g)); --g.n_head;
+    layout.native = false; CHECK(!is_swift_iq3_xxs(layout, g)); layout.native = true;
+    layout.fmt.pop_back(); CHECK(!is_swift_iq3_xxs(layout, g));
+}
+
 int main() {
+    swift_roster();
     tail_writeback();
+    { auto a = good(); a.n = INT64_MAX; CHECK(has(qsa_batch_problem(a), "positions")); }
+    { auto a = good(); a.p0 = INT64_MAX; CHECK(has(qsa_batch_problem(a), "positions")); }
+    { auto a = good(); a.pos_base = INT64_MAX - 3; CHECK(has(qsa_batch_problem(a), "passes 2^31")); }
+    { auto a = good(); a.n = 0; CHECK(!qsa_batch_problem(a).empty()); }
+    { auto a = good(); a.n = -1; CHECK(!qsa_batch_problem(a).empty()); }
     CHECK(qsa_batch_problem(good()).empty());
     { QsaBatchArgs a = good(); a.has_stream = false; CHECK(has(qsa_batch_problem(a), "no stream")); }
     { QsaBatchArgs a = good(); a.idx_dim = 64; CHECK(has(qsa_batch_problem(a), "geometry idx_dim 64")); }

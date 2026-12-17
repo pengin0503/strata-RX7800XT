@@ -393,6 +393,13 @@ static void packed_moe_routes() {
             const int words = narrow ? n/2 : n;
             std::vector<int32_t> packed(words+8, -1);
             mmq_scatter_slots(ids.data(), n, off, fill, packed.data());
+            // The compact router still feeds the same ordered host partition,
+            // with/without device inverse. Include repeated IDs and ID 255.
+            const std::vector<uint8_t> bytes(ids.begin(), ids.end());
+            std::vector<int32_t> p8(words+8, -1), f8(n), s8(n);
+            mmq_scatter_rows(bytes.data(), tokens, 8, off, fill, s8.data(), f8.data());
+            mmq_scatter_slots(bytes.data(), n, off, fill, p8.data());
+            assert(p8 == packed && s8 == ref && f8 == from);
             for (int i = words; i-- > 0;) {
                 if (narrow) moe_expand_slot<true>(packed[i], i, out.data(), src.data());
                 else moe_expand_slot<false>(packed[i], i, out.data(), src.data());
@@ -517,6 +524,18 @@ static void lm_device_weights() {
 }
 
 int main() {
+    for (int mask = 0; mask < 64; ++mask)
+        assert(swift_moe_byte_ids(1, mask&1, mask&2, mask&4, mask&8, mask&16, mask&32)
+               == (mask == 7 || mask == 11 || mask == 15));
+    assert(!swift_moe_byte_ids(0, true, true, true, false, false, false));
+    assert(!swift_moe_byte_ids(int64_t(INT32_MAX/8)+1, true, true, true, false, false, false));
+    for (int mask = 0; mask < 32; ++mask)
+        assert(swift_lm_h11p_eligible(8192, mask&1, mask&2, mask&4, mask&8, mask&16,
+                                      8192 * 1024, 128, 128) == (mask == 19));
+    assert(!swift_lm_h11p_eligible(8192, true, true, false, false, true, 8192*1024-1, 128, 128));
+    assert(!swift_lm_h11p_eligible(8192, true, true, false, false, true, 8192*1024, 129, 128));
+    for (int64_t bad : {int64_t(0), int64_t(-1), int64_t(INT32_MAX)+1})
+        assert(!swift_lm_h11p_eligible(bad, true, true, false, false, true, SIZE_MAX, 128, 128));
     lm_device_weights();
     packed_moe_routes();
     compact_lm_groups();

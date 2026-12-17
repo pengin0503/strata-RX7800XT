@@ -117,7 +117,8 @@ inline void mmq_resident_sort_order(int64_t routes, const std::vector<int32_t>& 
 // Build slot/src exactly once after the final order is known. The caller has checked the IDs
 // and reserved fill for all experts. Token-major traversal preserves rank and within-expert
 // order without a runtime division for each of the tokens * k routes.
-inline void mmq_scatter_rows(const int32_t* ids, int64_t tokens, int32_t k,
+template<class Id>
+inline void mmq_scatter_rows(const Id* ids, int64_t tokens, int32_t k,
                              const std::vector<int32_t>& off, std::vector<int32_t>& fill,
                              int32_t* slot, int32_t* src) {
     fill.assign(off.begin(), off.end() - 1);
@@ -134,7 +135,8 @@ inline void mmq_scatter_rows(const int32_t* ids, int64_t tokens, int32_t k,
 // Single-device GPU-only host grouping. The inverse permutation is
 // reconstructed on the device, never staged. Keep each increment sequenced
 // even for repeated routed IDs. Avoid writing through a uint16_t alias.
-inline void mmq_scatter_slots(const int32_t* ids, int32_t routes, const std::vector<int32_t>& off,
+template<class Id>
+inline void mmq_scatter_slots(const Id* ids, int32_t routes, const std::vector<int32_t>& off,
                               std::vector<int32_t>& fill, int32_t* packed) {
     fill.assign(off.begin(), off.end() - 1);
     if (moe_slot16(routes)) {

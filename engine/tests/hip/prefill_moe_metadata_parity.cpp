@@ -72,6 +72,15 @@ int main() {
         Device<int32_t> di(slots.size()+guard);
         Device<float> rb(s.size() + guard), ob(s.size() + guard);
         dd.up(d); ds.up(s); dg.up(gate); dw.up(weights); dh.up(h); di.up(slots); dl.up(logits);
+        {
+            std::vector<float> control(s.size() + guard, 17.f), candidate = control;
+            std::fill_n(candidate.begin(), s.size(), -23.f);
+            rb.up(control); ob.up(candidate);
+            moe_shared_init(ds.p, dg.p, rb.p, T, stream);
+            moe_swift_shared_init(ds.p, dg.p, ob.p, T, stream);
+            ck(hipStreamSynchronize(stream));
+            if (!exact(rb.down(control.size()), ob.down(control.size()))) return 1;
+        }
         for (bool fp16 : {false, true}) {
             // Distinct payloads before each output catch unwritten cells.
             const std::vector<float> control(s.size() + guard, 17.0f);
@@ -155,6 +164,25 @@ int main() {
             if (std::memcmp(out, ids.data(), slots.size()*4) || std::memcmp(actual.data(), w.data(), w.size()*4)) return 1;
             for (size_t j = slots.size(); j < slots.size()+guard; ++j)
                 if (out[j] != (use_host ? -99 : 0x77777777) || actual[j] != 13.f) return 1;
+        }
+        for (bool use_host : {false, true}) for (bool wave8 : {false, true}) {
+            std::vector<float> poison(weights.size()+guard, 13.f);
+            dw.up(poison);
+            std::memset(host, 0xa7, (slots.size()+guard)*4);
+            ck(hipMemsetAsync(di.p, 0xa7, (slots.size()+guard)*4, stream));
+            auto* dst = reinterpret_cast<uint8_t*>(use_host ? mapped : di.p);
+            // Match the t0*8 byte offsets of successive layer-major subchunks.
+            const int split = T/2;
+            if (split) moe_route_swift_bytes(dl.p, dst, dw.p, split, wave8, stream);
+            moe_route_swift_bytes(dl.p + split*256, dst + split*8, dw.p + split*8, T-split, wave8, stream);
+            ck(hipStreamSynchronize(stream));
+            const auto got = di.down(slots.size()+guard);
+            const auto* out = reinterpret_cast<const uint8_t*>(use_host ? host : got.data());
+            const auto actual = dw.down(weights.size()+guard);
+            if (!std::equal(ids.begin(), ids.begin()+slots.size(), out) ||
+                std::memcmp(actual.data(), w.data(), w.size()*4)) return 1;
+            for (size_t j = slots.size(); j < (slots.size()+guard)*4; ++j) if (out[j] != 0xa7) return 1;
+            for (size_t j = weights.size(); j < actual.size(); ++j) if (actual[j] != 13.f) return 1;
         }
         ck(hipHostFree(host));
     }

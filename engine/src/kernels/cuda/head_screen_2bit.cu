@@ -37,6 +37,7 @@ struct HeadScreen2BitHandle {
     bool wave_rescore = false;
     bool wave_pick = false;
     bool cache_x = false;
+    int swift_route = 0;
     size_t vram_bytes = 0;
 };
 
@@ -188,7 +189,7 @@ __device__ __forceinline__ uint16_t hs_ntload_u16(const uint16_t* p) { return __
 // For T >= 3 (e.g. DFlash2 B=8), x_q8_1 lives in bank-conflict-free transposed LDS s_xqs[T][16][32].
 // CacheX retains the bias-pass fragments across all 32 rows without
 // changing the cooperative global loads. More live VGPRs can cost occupancy.
-template <int T, bool CacheX = false>
+template <int T, bool CacheX = false, bool Coop = false>
 __global__ void __launch_bounds__(256, (T <= 3 ? 4 : 2))
 head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
                            const half* __restrict__ scales,
@@ -234,8 +235,53 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
             d1_2[t] = 2.0f * d1;
             bias[t] = -3.0f * fmaf((float)sx0, d0, (float)sx1 * d1);
         }
+#if defined(__HIP_PLATFORM_AMD__)
+    } else if constexpr (Coop) {
+        // One 8-lane team stages one pair of Q8 blocks, with a local,
+        // integer-only reduction of each activation sum. Publish its bias
+        // and both scales alongside the cache tile before the same barrier.
+        static_assert(CacheX && T >= 3 && T <= 6);
+        __shared__ __align__(16) float params[T][3][32];
+        const int group = tid >> 3, word = lane & 7;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const auto* xt = x_q8_1 + t * 64 + group * 2;
+            const int x0 = __ldg(reinterpret_cast<const int*>(xt[0].qs) + word);
+            const int x1 = __ldg(reinterpret_cast<const int*>(xt[1].qs) + word);
+            const int slot = head_screen::tile_lane(group, word);
+            s_xqs[t][word][slot] = x0;
+            s_xqs[t][word + 8][slot] = x1;
+            int sx0 = dp4a_local(0x01010101, x0, 0);
+            int sx1 = dp4a_local(0x01010101, x1, 0);
+#pragma unroll
+            for (int delta = 4; delta > 0; delta >>= 1) {
+                sx0 += __shfl_xor(sx0, delta, 32);
+                sx1 += __shfl_xor(sx1, delta, 32);
+            }
+            if (word == 0) {
+                const float d0 = __low2float(__ldg(&xt[0].ds));
+                const float d1 = __low2float(__ldg(&xt[1].ds));
+                params[t][0][group] = 2.0f * d0;
+                params[t][1][group] = 2.0f * d1;
+                params[t][2][group] = -3.0f * fmaf((float)sx0, d0, (float)sx1 * d1);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            d0_2[t] = params[t][0][lane];
+            d1_2[t] = params[t][1][lane];
+            bias[t] = params[t][2][lane];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int slot = head_screen::tile_lane(lane, k);
+                rx0[t][k] = s_xqs[t][k][slot];
+                rx1[t][k] = s_xqs[t][k + 8][slot];
+            }
+        }
+#endif
     } else {
-        // Cooperatively populate transposed bank-conflict-free s_xqs[t][k][lane]
+        // Transposed for conflict-free reads by lane.
         for (int t = 0; t < T; ++t) {
             const Q81BlockLocal* xt = x_q8_1 + (size_t)t * 64u;
             for (int idx = tid; idx < 512; idx += 256) {
@@ -508,6 +554,71 @@ head_rescore_q6k_kernel(const uint8_t* __restrict__ q6k_rows,
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
+// Swift has exactly eight 210-byte Q6_K blocks per output row. Keep the
+// screened reference's even/odd FP32 chains (not the ordinary GEMV order)
+// and its dot0 FMA over a separately rounded dot1 product on gfx1101.
+__device__ __forceinline__ float swift_screen_row(const uint8_t* rows, const Q81BlockLocal* x,
+                                                  int row, int t, int lane) {
+    const int x_off = 4 * (lane / 16) + (lane % 16) / 8;
+    const int vh_shift = 2 * ((lane % 16) / 8);
+    float acc[2] = {};
+#pragma unroll 1
+    for (int base = 0; base < 8; base += 2) {
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int block = base + part;
+            const uint8_t* p = rows + (row * 8 + block) * sizeof(Q6KBlockLocal);
+            using Octet = unsigned long long __attribute__((aligned(2), may_alias));
+            unsigned long long payload = 0;
+            if (lane < 27) payload = *reinterpret_cast<const Octet*>(p + head_screen::payload_offset(lane));
+            const auto f = head_screen::fragment(lane, [=](int owner) { return __shfl(payload, owner, 32); });
+            const uint32_t vh = f.qh >> vh_shift;
+            const int vi0 = int(head_screen::center_q6((f.ql & 0x0f0f0f0fu) | ((vh << 4) & 0x30303030u)));
+            const int vi1 = int(head_screen::center_q6(((f.ql >> 4) & 0x0f0f0f0fu) | (vh & 0x30303030u)));
+            const auto* xb = x + t * 64 + block * 8 + x_off;
+            const int u0 = reinterpret_cast<const int*>(xb[0].qs)[lane & 7];
+            const int u1 = reinterpret_cast<const int*>(xb[2].qs)[lane & 7];
+            const float sum = fmaf(__low2float(xb[0].ds), float(dp4a_local(vi0, u0, 0) * f.sc0),
+                                   __low2float(xb[2].ds) * float(dp4a_local(vi1, u1, 0) * f.sc1));
+            acc[part] = fmaf(__half2float(__ushort_as_half(f.d)), sum, acc[part]);
+        }
+    }
+    return warp_sum32(acc[0]) + warp_sum32(acc[1]);
+}
+
+// A Swift bucket contains at most 16 scores: ceil(3880/256). A single
+// wave can both select and rescore its one or two rows, keeping the IDs
+// live until the PCIe reads. The final pick still needs every ID and score.
+template<int PerBucket>
+__global__ void __launch_bounds__(32, 4)
+swift_screen_rescore_kernel(const uint8_t* __restrict__ rows, const Q81BlockLocal* __restrict__ x,
+                            const float* __restrict__ scores, const int32_t* __restrict__ ids,
+                            int32_t* __restrict__ top_ids, float* __restrict__ top_scores,
+                            int count, int top_k) {
+    const int t = int(blockIdx.y), lane = int(threadIdx.x), bucket = int(blockIdx.x);
+    if constexpr (PerBucket == 0) {
+        const int row = top_ids[t * top_k + bucket];
+        const float score = swift_screen_row(rows, x, row, t, lane);
+        if (lane == 0) top_scores[t * top_k + bucket] = score;
+    } else {
+        const int i = bucket + lane * kBuckets;
+        const float v = i < count ? scores[t * count + i] : -1e30f;
+        const int id = i < count ? ids[t * count + i] : 0;
+        const int rank = head_screen::bucket_rank(v, lane, [=](int j) { return __shfl(v, j, 32); });
+#pragma unroll 1
+        for (int order = 0; order < PerBucket; ++order) {
+            const unsigned mask = unsigned(__ballot(rank == order));
+            const int pos = mask ? __ffs(mask) - 1 : 0;
+            const int chosen = __shfl(id, pos, 32);
+            const int row = mask ? chosen : 0;  // same sentinel as head_screen_topk_kernel
+            const int cand = bucket + order * kBuckets;
+            if (lane == 0) top_ids[t * top_k + cand] = row;
+            const float score = swift_screen_row(rows, x, row, t, lane);
+            if (lane == 0) top_scores[t * top_k + cand] = score;
+        }
+    }
+}
+
 // All 256 lanes carry a valid candidate (K=256 or 512), so no dummy
 // candidate can win a tie. A wave-local butterfly plus one cross-wave
 // exchange replaces the 256-way LDS tree, preserving the same comparison.
@@ -628,7 +739,7 @@ bool head_screen_2bit_enabled() {
 }
 
 HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void* d_q6k_exact,
-                                              int n_in, int n_out) {
+                                              int n_in, int n_out, bool swift_iq3) {
     if (!h_q6k_raw || !d_q6k_exact || n_in != 2048 || n_out <= 0) return nullptr;
     const int n_groups = n_in / kGroup;  // 32
     const int nb_row = n_in / 256;       // 8
@@ -706,6 +817,8 @@ HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void*
             h->wave_rescore = wave_rescore;
             h->wave_pick = wave_pick;
             h->cache_x = cache_x;
+            h->swift_route = head_screen::swift_route(std::getenv("STRATA_SWIFT_SCREEN_ROUTE"),
+                swift_iq3 && n_out == 248320 && !(reinterpret_cast<uintptr_t>(d_q6k_exact) & 1u), wave_rescore);
         }
     }
 #endif
@@ -748,7 +861,7 @@ void head_screen_2bit_destroy(HeadScreen2BitHandle* h) {
 
 head_screen::CandidateView head_screen::parity_view(const HeadScreen2BitHandle* h) {
     if (!h) return {};
-    return {h->d_cand_scores, h->d_cand_ids, h->n_blocks_p1 * kCandsPerBlock};
+    return {h->d_cand_scores, h->d_cand_ids, h->n_blocks_p1 * kCandsPerBlock, h->d_top_scores, h->d_top_ids};
 }
 
 size_t head_screen_2bit_bytes(const HeadScreen2BitHandle* h) {
@@ -765,17 +878,27 @@ bool head_screen_2bit_argmax(HeadScreen2BitHandle* h, const float* /*x_f32*/, co
     const unsigned g1 = (unsigned)h->n_blocks_p1;
 #if defined(__HIP_PLATFORM_AMD__)
     const bool cached = head_screen::cache_x(h->cache_x, T);
+    const int mode = head_screen::active_route(h->swift_route, cached);
     if (cached) {
+        auto launch = [&]<int N>() {
+            if (mode == 3)
+                head_screen_2bit_p1_kernel<N, true, true><<<g1, 256, 0, cs>>>(
+                    h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1);
+            else
+                head_screen_2bit_p1_kernel<N, true><<<g1, 256, 0, cs>>>(
+                    h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1);
+        };
         switch (T) {
-            case 3: head_screen_2bit_p1_kernel<3, true><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
-            case 4: head_screen_2bit_p1_kernel<4, true><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
-            case 5: head_screen_2bit_p1_kernel<5, true><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
-            case 6: head_screen_2bit_p1_kernel<6, true><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+            case 3: launch.template operator()<3>(); break;
+            case 4: launch.template operator()<4>(); break;
+            case 5: launch.template operator()<5>(); break;
+            case 6: launch.template operator()<6>(); break;
             default: return false;
         }
     } else
 #else
     constexpr bool cached = false;
+    constexpr int mode = 0;
 #endif
     switch (T) {
         case 1: head_screen_2bit_p1_kernel<1><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
@@ -789,15 +912,24 @@ bool head_screen_2bit_argmax(HeadScreen2BitHandle* h, const float* /*x_f32*/, co
         default: return false;
     }
     const int n_cand = h->n_blocks_p1 * kCandsPerBlock;
-    if (h->top_k >= 512) {
+    if (mode != 2 && h->top_k >= 512) {
         head_screen_topk_kernel<2><<<(unsigned)T, kBuckets, 0, cs>>>(h->d_cand_scores, h->d_cand_ids, h->d_top_ids, n_cand, h->top_k);
-    } else {
+    } else if (mode != 2) {
         head_screen_topk_kernel<1><<<(unsigned)T, kBuckets, 0, cs>>>(h->d_cand_scores, h->d_cand_ids, h->d_top_ids, n_cand, h->top_k);
     }
     const auto* rows = reinterpret_cast<const uint8_t*>(h->d_q6k_exact);
     const dim3 grid((unsigned)h->top_k, (unsigned)T);
 #if defined(__HIP_PLATFORM_AMD__)
-    if (h->wave_rescore)
+    if (mode == 1 || mode == 2) {
+        auto submit = [&]<int PerBucket>() {
+            const dim3 g(PerBucket ? unsigned(kBuckets) : unsigned(h->top_k), unsigned(T));
+            swift_screen_rescore_kernel<PerBucket><<<g, 32, 0, cs>>>(
+                rows, xq, h->d_cand_scores, h->d_cand_ids, h->d_top_ids, h->d_top_scores, n_cand, h->top_k);
+        };
+        if (mode == 1) submit.template operator()<0>();
+        else if (h->top_k == 512) submit.template operator()<2>();
+        else submit.template operator()<1>();
+    } else if (h->wave_rescore)
         head_rescore_q6k_kernel<true><<<grid, 32, 0, cs>>>(rows, xq, h->d_top_ids, h->d_top_scores, h->n_in, h->top_k);
     else
 #endif
@@ -811,7 +943,7 @@ bool head_screen_2bit_argmax(HeadScreen2BitHandle* h, const float* /*x_f32*/, co
         head_rescore_argmax_kernel<<<(unsigned)T, 256, 0, cs>>>(
             h->d_top_scores, h->d_top_ids, out_tokens, nonfinite_flags, nf_blocks, h->top_k);
     if (cudaGetLastError() != cudaSuccess) return false;
-    if (route) *route = head_screen::route(h->top_k, h->wave_rescore, h->wave_pick, cached);
+    if (route) *route = head_screen::route(h->top_k, h->wave_rescore, h->wave_pick, cached, mode);
     return true;
 }
 

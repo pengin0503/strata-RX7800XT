@@ -10,6 +10,8 @@ struct CandidateView {
     const float* scores;
     const int32_t* ids;
     int count;
+    const float* top_scores;
+    const int32_t* top_ids;
 };
 CandidateView parity_view(const HeadScreen2BitHandle* h);
 

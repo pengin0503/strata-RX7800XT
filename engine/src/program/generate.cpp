@@ -5178,7 +5178,14 @@ int main(int argc, char** argv) {
                     gguf_rope_orig_ctx = v->num();
                 // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
                 // own values stay the default for a file that does not.
-                {
+                if (strata::kernels::swift_ple_geometry(g)) {
+                    std::string perr;
+                    if (!strata::kernels::read_swift_ple_consts(model_gguf, ple_consts_run, perr)) {
+                        std::fprintf(stderr, "strata generate: %s: invalid Swift PLE metadata: %s\n",
+                                     o.native_preset.c_str(), perr.c_str());
+                        return 1;
+                    }
+                } else {
                     auto arr = [&](const char* k, std::vector<uint64_t>& out) {
                         const strata::MetaValue* v = model_gguf.get(p + k);
                         if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;

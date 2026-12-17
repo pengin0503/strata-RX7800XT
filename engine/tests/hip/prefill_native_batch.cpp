@@ -128,7 +128,7 @@ bool qsa_case(cudaStream_t stream, int64_t max_cells, int64_t pos0, int64_t T, s
 }
 
 bool qsa_chunks_case(cudaStream_t stream, std::mt19937& rng, int64_t max_cells,
-                     int64_t first, int64_t second, bool fuse = false) {
+                     int64_t first, int64_t second, bool fuse = false, bool swift_wave = false) {
     const int64_t total = first + second;
     std::vector<float> raw((size_t) total * IDX), gamma(IDX);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -154,12 +154,17 @@ bool qsa_chunks_case(cudaStream_t stream, std::mt19937& rng, int64_t max_cells,
         strata::kernels::native_qsa_indexer_append(raw_d + (size_t) p * IDX, pos_d, 0, gamma_d, EPS, sb,
                                                    shapes, max_cells, ROPE, stream);
     }
-    const int layer = fuse ? 39 : -1;
+    const int layer = (fuse || swift_wave) ? 39 : -1;
     const bool fused_first = strata::kernels::native_qsa_indexer_append_batch(raw_d, first, 0, 0, gamma_d, EPS, cb, shapes,
-                                                      max_cells, ROPE, stream, layer);
+                                                      max_cells, ROPE, stream, layer, swift_wave);
     const bool fused_second = strata::kernels::native_qsa_indexer_append_batch(raw_d + (size_t) first * IDX, second, first, 0,
-                                                      gamma_d, EPS, cb, shapes, max_cells, ROPE, stream, layer);
-    if (fused_first != (fuse && first >= BLOCK) || fused_second != (fuse && total / BLOCK > first / BLOCK)) return false;
+                                                      gamma_d, EPS, cb, shapes, max_cells, ROPE, stream, layer, swift_wave);
+    if (fused_first != ((fuse || swift_wave) && first >= BLOCK) ||
+        fused_second != ((fuse || swift_wave) && total / BLOCK > first / BLOCK)) {
+        std::fprintf(stderr, "QSA append route mismatch: wave=%d fuse=%d first=%lld second=%lld\n",
+                     int(swift_wave), int(fuse), (long long) first, (long long) second);
+        return false;
+    }
     CHECK(cudaStreamSynchronize(stream));
     const size_t tail_n = (BLOCK - 1) * IDX, pooled_n = (size_t) (max_cells / BLOCK + 1) * IDX;
     std::vector<float> st(tail_n), ct(tail_n), sd(IDX), cd(IDX), sp(pooled_n), cp(pooled_n);
@@ -298,6 +303,16 @@ int main(int argc, char** argv) {
             for (int second : {1, 2, 3, 4, 5, 9, 17}) ok = qsa_chunks_case(stream, rng, 33, first, second, true) && ok;
         ok = qsa_chunks_case(stream, rng, 8196, 8192, 4, true) && ok;
         ok = qsa_chunks_case(stream, rng, 8210, 8193, 17, true) && ok;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        // Unset the old fused route: a baseline or old-route fallback may NOT
+        // satisfy the positive-wave tests by returning a true receipt.
+        if (unsetenv("STRATA_PF_QSA_INDEX_TAIL") != 0) return 2;
+        for (int first : {1, 2, 3, 4, 5, 6, 7, 8})
+            for (int second : {1, 2, 3, 4, 5, 9, 17})
+                ok = qsa_chunks_case(stream, rng, 33, first, second, false, true) && ok;
+        ok = qsa_chunks_case(stream, rng, 8196, 8192, 4, false, true) && ok;
+        ok = qsa_chunks_case(stream, rng, 8210, 8193, 17, false, true) && ok;
+#endif
         (void) cudaStreamDestroy(stream);
         std::printf("Native indexer tail parity: %s\n", ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;

@@ -26,7 +26,7 @@ template<class T> struct Buffer {
     Buffer& operator=(const Buffer&) = delete;
 };
 
-void run(int n, int k, int experts, int pattern, bool local) {
+void run(int n, int k, int experts, int pattern, bool local, bool compact = false) {
     using namespace strata::prefill;
     std::vector<int32_t> ids(n), cnt(experts), begin(experts + 1), slot(n), src(n), seen(n);
     uint32_t rng = 83;
@@ -42,7 +42,18 @@ void run(int n, int k, int experts, int pattern, bool local) {
     Buffer<uint8_t> scratch(bytes + 128);
     hip_ok(cudaMemcpy(dids.ptr, ids.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice));
     hip_ok(cudaMemset(scratch.ptr, 0xa5, bytes + 128));
-    const bool used = fused::group(dids.ptr, n, k, experts, scratch.ptr, dslot.ptr, dsrc.ptr, nullptr);
+    bool used = false;
+#if defined(__linux__)
+    if (compact) {
+        const std::vector<uint8_t> bytes(ids.begin(), ids.end());
+        Buffer<uint8_t> db(n);
+        hip_ok(cudaMemcpy(db.ptr, bytes.data(), n, cudaMemcpyHostToDevice));
+        used = fused::group_swift_bytes(db.ptr, n, scratch.ptr, dslot.ptr, dsrc.ptr, nullptr);
+    } else
+#else
+    (void) compact;
+#endif
+        used = fused::group(dids.ptr, n, k, experts, scratch.ptr, dslot.ptr, dsrc.ptr, nullptr);
     check(used == (local && route_tiles(n, experts).tiles > 0), "unexpected grouping route");
     hip_ok(cudaMemcpy(slot.data(), dslot.ptr, n * sizeof(int32_t), cudaMemcpyDeviceToHost));
     hip_ok(cudaMemcpy(src.data(), dsrc.ptr, n * sizeof(int32_t), cudaMemcpyDeviceToHost));
@@ -103,5 +114,9 @@ int main() {
             for (int expert : {121, 256, 512})
                 for (int pattern = 0; pattern < 3; ++pattern) run(n, k, expert, pattern, local);
     }
-    std::printf("gfx1101 route grouping (%s): 108 cases passed\n", local ? "CTA-local" : "legacy");
+#if defined(__linux__)
+    for (int n : {8, 32760, 32768, 32776, 65536, 131080})
+        for (int pattern = 0; pattern < 3; ++pattern) run(n, 8, 256, pattern, local, true);
+#endif
+    std::printf("gfx1101 route grouping (%s) passed\n", local ? "CTA-local" : "legacy");
 }

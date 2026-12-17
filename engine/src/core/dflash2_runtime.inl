@@ -9,11 +9,16 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const uint8_t* xq, const 
         if (!ctx_batch_->resolve(*this, err)) return false;
     }
     const auto* cb = ctx_batch_;
+    const bool publish_once = N_ == 2048 && (fork_ || swift_context_grid_enabled());
     for (int l = 0; l < L_; ++l) {
         const auto& lp = cb->layers[l];
         CtxBatch::gemm2(lp.k_proj, lp.v_proj, kc_, vc_, n, cs, xq, xd);
         stamp("gemm:kp");
-        df2_kv_ring(kc_, vc_, lp.k_norm, pos, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs, tag_, d_meta_ + 18);
+        // A forked attention may already be reading tag_ after layer 0's
+        // event. Later context layers publish K/V only, never rewrite the
+        // same position tag concurrently with an earlier attention reader.
+        const bool first_tag = l == 0 || !publish_once;
+        df2_kv_ring(kc_, vc_, lp.k_norm, pos, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs, first_tag ? tag_ : nullptr, d_meta_ + 18);
         stamp("df2_kv_ring");
         if (fork_) cudaEventRecord(ev_ctx_[l], cs);   // layer l's keys and values are in the ring
     }
@@ -354,6 +359,22 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     return true;
 }
 
+// The ordinary 64-row context scratch is stream-local. A rewind can
+// reuse it after a completed context update, without allocating a second
+// ring or any wider per-thread accumulation. Explicit positions may be
+// sparse: never infer the next one from the preceding row during replay.
+int Dflash2Drafter::batch_context_kv(const int32_t* pos, int rows, const uint8_t* q, const float* scales, bool grid) {
+    auto* cb = ctx_batch_;
+    int sent = 0;
+    for (int l = 0; l < L_; ++l) {
+        const auto& lp = cb->layers[l];
+        sent += CtxBatch::gemm2(lp.k_proj, lp.v_proj, cb->kc, cb->vc, rows, cs_, q, scales, grid);
+        kernels::df2_kv_ring(cb->kc, cb->vc, lp.k_norm, pos, cb->rt, kring_[l], vring_[l],
+                             kRing, rows, NKV_, eps_, cs_, grid && l ? nullptr : tag_, d_meta_ + 18);
+    }
+    return sent;
+}
+
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
     if (n <= 0) return true;
     if (taps == nullptr || pos0 < 0) { err = "dflash2: invalid context arguments"; return false; }
@@ -387,6 +408,8 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             return true;
         };
 
+        const bool grid = swift_context_grid_enabled();
+        int64_t fc_grids = 0, kv_grids = 0, fused_positions = 0;
         int64_t dropped_fc = 0, dropped_kv = 0, omitted_iota = 0;
         const bool tail_eligible = context_tail_mode_ >= 0 && !std::getenv("STRATA_DF2_DUMP") &&
                                    !std::getenv("STRATA_DF2_SKIP");
@@ -401,13 +424,15 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             const auto plan = df2_context_tail(tail, log_on_, n - r0, m, kRing);
             const int fc_rows = m - plan.drop_fc;
             const int kv_rows = need_kv ? m - plan.drop_kv : 0;
-            if (!tail || need_kv)
+            if (grid) {
+                if (!need_kv) ++omitted_iota;
+            } else if (!tail || need_kv)
                 kernels::df2_iota_pos(cb->pos, (int32_t) (pos0 + r0 + plan.drop_kv), tail ? kv_rows : m, cs_);
             else ++omitted_iota; // a log-only tile never consumes positions
             dropped_fc += plan.drop_fc;
             if (need_kv) dropped_kv += plan.drop_kv;
             kernels::df2_quant_rows(taps + (size_t) (r0 + plan.drop_fc) * (size_t) tap_n, tap_n, fc_rows, cb->xqc, cb->xdc, cs_);
-            CtxBatch::gemm1(cb->fc, cb->fcy, fc_rows, cs_, cb->xqc, cb->xdc);
+            fc_grids += CtxBatch::gemm1(cb->fc, cb->fcy, fc_rows, cs_, cb->xqc, cb->xdc, grid);
             kernels::df2_rms_quant(cb->fcy, cb->hidden_norm, nullptr, fc_rows, N_, eps_, cb->xqc, cb->xdc, cs_);
             if (log_on_) {
                 if (cudaMemcpyAsync(cb->h_logq[s], cb->xqc, (size_t) m * N_, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
@@ -423,14 +448,15 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             }
             if (need_kv) {
                 const size_t start = (size_t) (plan.drop_kv - plan.drop_fc);
-                kernels::df2_rope_table_inv(cb->pos, kv_rows, rope_inv_, cb->rt, cs_);
-                for (int l = 0; l < L_; ++l) {
-                    const auto& lp = cb->layers[l];
-                    CtxBatch::gemm2(lp.k_proj, lp.v_proj, cb->kc, cb->vc, kv_rows, cs_,
-                                    cb->xqc + start * N_, cb->xdc + start * (N_ / 32));
-                    kernels::df2_kv_ring(cb->kc, cb->vc, lp.k_norm, cb->pos, cb->rt,
-                                         kring_[l], vring_[l], kRing, kv_rows, NKV_, eps_, cs_, tag_, d_meta_ + 18);
-                }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                if (grid) {
+                    kernels::df2_swift_iota_rope(cb->pos, (int32_t)(pos0 + r0 + plan.drop_kv), kv_rows, rope_inv_, cb->rt, cs_);
+                    ++fused_positions;
+                } else
+#endif
+                    kernels::df2_rope_table_inv(cb->pos, kv_rows, rope_inv_, cb->rt, cs_);
+                kv_grids += batch_context_kv(cb->pos, kv_rows, cb->xqc + start * N_,
+                                             cb->xdc + start * (N_ / 32), grid);
                 for (int i = plan.drop_kv; i < m; ++i)
                     slot_pos_[(size_t) ((pos0 + r0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + r0 + i);
             }
@@ -440,6 +466,10 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             return false;
         }
         if (log_on_ && (!flush_slot(0, true) || !flush_slot(1, true))) return false;
+        if (context_grid_probe_)
+            std::fprintf(stderr, "strata dflash2: context grid mode=%d rows=%lld fc=%lld kv=%lld fused_pos=%lld omitted_iota=%lld\n",
+                         context_grid_mode_, (long long)n, (long long)fc_grids, (long long)kv_grids,
+                         (long long)fused_positions, (long long)omitted_iota);
         if (tail_eligible && context_tail_probe_)
             std::fprintf(stderr, "strata dflash2: context tail mode=%d log=%d rows=%lld omitted_iota=%lld dropped_fc=%lld dropped_kv=%lld\n",
                          context_tail_mode_, (int)log_on_, (long long)n, (long long)omitted_iota,

@@ -193,16 +193,28 @@ struct Dflash2Drafter::CtxBatch {
     size_t rb_hcap = 0;
     std::vector<int32_t> rb_pos_scratch;
 
-    static void gemm1(const MatDesc& m0, float* o0, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd) {
+    static bool gemm1(const MatDesc& m0, float* o0, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool grid = false) {
         const kernels::Df2Mat mats[1] = {kernels::Df2Mat{m0.w, o0, m0.rows, m0.q4}};
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (grid && kernels::df2_swift_context_grid(mats, 1, xq, xd, m0.cols, ncols, cs)) return true;
+#else
+        (void) grid;
+#endif
         kernels::df2_gemm(mats, 1, xq, xd, m0.cols, ncols, cs);
+        return false;
     }
-    static void gemm2(const MatDesc& m0, const MatDesc& m1, float* o0, float* o1, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd) {
+    static bool gemm2(const MatDesc& m0, const MatDesc& m1, float* o0, float* o1, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool grid = false) {
         const kernels::Df2Mat mats[2] = {
             kernels::Df2Mat{m0.w, o0, m0.rows, m0.q4},
             kernels::Df2Mat{m1.w, o1, m1.rows, m1.q4},
         };
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (grid && kernels::df2_swift_context_grid(mats, 2, xq, xd, m0.cols, ncols, cs)) return true;
+#else
+        (void) grid;
+#endif
         kernels::df2_gemm(mats, 2, xq, xd, m0.cols, ncols, cs);
+        return false;
     }
     static void gemm3(const MatDesc& m0, const MatDesc& m1, const MatDesc& m2, float* o0, float* o1, float* o2, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd) {
         const kernels::Df2Mat mats[3] = {
@@ -577,6 +589,16 @@ bool Dflash2Drafter::ensure_fork_stream(std::string& err) {
     return true;
 }
 
+bool Dflash2Drafter::swift_context_grid_enabled() const {
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_DF2_NO_BIND)
+    // An unbound pack is used by dflash2_ring_test. Reject bind_raw
+    // callbacks and non-native embeddings in the actual inference path.
+    return context_grid_mode_ == 1 && !prof_ && (!bound_ || (standard_embed_ && native_embed()));
+#else
+    return false;
+#endif
+}
+
 bool Dflash2Drafter::alloc(std::string& err) {
     if (!ctx_batch_) ctx_batch_ = new CtxBatch();
     if (!ctx_batch_->ptrs_ready && !ctx_batch_->resolve(*this, err)) return false;
@@ -588,6 +610,12 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const char* reuse = std::getenv("STRATA_DF2_SELECTOR_REUSE");
     const char* topk = std::getenv("STRATA_DF2_TOPK_LANE_WINNERS");
     const char* prefix = std::getenv("STRATA_DF2_CAUSAL_PREFIX");
+    const char* grid = std::getenv("STRATA_DF2_CONTEXT_GRID");
+    const bool grid_trial = grid && (grid[0] == '0' || grid[0] == '1') && !grid[1] &&
+        std::string_view(kGeometryName) == "q4_lite" && N_ == 2048 && NKV_ == 2 && NH_ == 16 &&
+        L_ == 5 && HD_ == 128 && I_ == 6144 && taps_.size() == 5 && vocab_ == 248320 &&
+        !std::getenv("STRATA_DF2_SKIP") && !std::getenv("STRATA_DF2_DUMP") &&
+        !std::getenv("STRATA_DF2_GEMM") && !std::getenv("STRATA_DF2_GEMM4");
     const char* tail = std::getenv("STRATA_DF2_CONTEXT_TAIL");
     const bool tail_trial = tail && (tail[0] == '0' || tail[0] == '1') && !tail[1];
     const char* probe = std::getenv("STRATA_AB_DECODE_PROBE");
@@ -596,7 +624,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const bool topk_trial = topk && (topk[0] == '0' || topk[0] == '1') && !topk[1];
     const bool reuse_trial = reuse && std::strcmp(reuse, "1") == 0;
     const bool prefix_trial = prefix && (prefix[0] == '0' || prefix[0] == '1') && !prefix[1];
-    if ((warm_trial || mask_trial || reuse_trial || topk_trial || prefix_trial || tail_trial) && N_ == 2048) {
+    if ((warm_trial || mask_trial || reuse_trial || topk_trial || prefix_trial || tail_trial || grid_trial) && N_ == 2048) {
         hipDeviceProp_t p{};
         if (hipGetDeviceProperties(&p, device_) != hipSuccess) (void)hipGetLastError();
         else if (p.warpSize == 32 && kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) {
@@ -610,6 +638,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
             prefix_probe_ = prefix_trial && observe;
             context_tail_mode_ = tail_trial ? tail[0] - '0' : -1;
             context_tail_probe_ = tail_trial && observe;
+            context_grid_mode_ = grid_trial ? grid[0] - '0' : -1;
+            context_grid_probe_ = grid_trial && observe;
         }
     }
 #endif

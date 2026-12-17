@@ -1,6 +1,7 @@
 // Integration fixture for tools/test_convert_ple_to_cp2.py. Deliberately links the real
 // host PleTable and PleReader, not a parallel implementation of the production path.
 #include "strata/kernels/ngram.hpp"
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/ngram/ple_cp2.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -22,6 +23,23 @@ int main(int argc, char** argv) {
     std::string err;
     CHECK(argc == 4);
     const std::string mode(argv[3]);
+    if (mode.starts_with("meta")) {
+        strata::GgufFile g(argv[1]);
+        auto c = ple_artifact_consts();
+        const auto original = c;
+        const bool ok = read_swift_ple_consts(g, c, err);
+        CHECK(ok == (mode != "meta_bad"));
+        CHECK(ok == err.empty());
+        if (mode == "meta_ok") {
+            CHECK(c.mult[0] == UINT64_MAX && c.mult[1] == 123 && c.mult[2] == 456);
+            CHECK(c.offset[15] == UINT32_MAX - 1 && c.vocab[15] == 2);
+            int32_t token = 23, prev[] = {2, 3};
+            uint32_t ids[PLE_N_HEADS];
+            ngram_rows(&token, prev, 1, c, ids);
+            CHECK(ids[15] == UINT32_MAX - 1);
+        } else CHECK(!std::memcmp(&c, &original, sizeof c));
+        return 0;
+    }
     unsetenv("STRATA_PLE_RAM_DECODE");
     unsetenv("STRATA_R21_PLE_WINDOW_DEDUP");
     unsetenv("STRATA_PLE_CHECK");
@@ -212,6 +230,63 @@ int main(int argc, char** argv) {
     CHECK(table.io_report().find("ple io: 40 rows") != std::string::npos);
     CHECK(table.io_report().find("R21 saved=24 rows") != std::string::npos);
     CHECK(table.bytes_read() == 64 * PLE_ROW_BYTES_Q8_0);
+    // Even when a draft token was not an exact match, its encoded
+    // bigram rows can satisfy the accepted window. No extension required.
+    setenv("STRATA_PLE_PARTIAL_PREFETCH", "0", 1);
+    table.close();
+    CHECK(table.open(argv[1], err, io));
+    table.prefetch_rows(rows.data());
+    CHECK(table.gather_batch(rows.data(), 4, result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data(), baseline.size() * sizeof(float)) == 0);
+    CHECK(table.io_report().find("ple io: 40 rows") != std::string::npos);
+    CHECK(table.io_report().find("R21 saved=24 rows") != std::string::npos);
+    CHECK(table.io_report().find("Q8 dequant skipped=24 rows") != std::string::npos);
+    table.prefetch_rows(rows.data());
+    CHECK(table.gather_batch(rows.data() + PLE_N_HEADS, 3, result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data() + PLE_N_HEADS * dim, 3 * PLE_N_HEADS * dim * sizeof(float)) == 0);
+    CHECK(table.io_report().find("ple io: 80 rows") != std::string::npos);
+    CHECK(table.io_report().find("R21 saved=48 rows") != std::string::npos);
+    CHECK(table.io_report().find("Q8 dequant skipped=40 rows") != std::string::npos);
+    // A full set of stale tokens cannot be extended. Reuse individual
+    // matching heads without publishing a new token slot or changing order.
+    std::vector<uint32_t> full(16 * PLE_N_HEADS);
+    for (size_t j = 0; j < full.size(); ++j) full[j] = j % PLE_N_HEADS;
+    for (size_t j = 0; j < 16; ++j) full[j * PLE_N_HEADS + 15] = 16 + j;
+    setenv("STRATA_PLE_PARTIAL_PREFETCH", "1", 1);
+    table.prefetch_batch(full.data(), 16);
+    CHECK(table.gather_batch(rows.data(), 4, result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data(), baseline.size() * sizeof(float)) == 0);
+    CHECK(table.io_report().find("ple io: 120 rows") != std::string::npos);
+    // Probe chains and invalid rows: randomly permuted and stale prefetch
+    // keys must not turn a hash collision into a match.
+    for (uint32_t trial = 1; trial <= 128; ++trial) {
+        const size_t count = 1 + trial % 16;
+        for (size_t i = 0; i < full.size(); ++i)
+            full[i] = (i % 5 == 0) ? UINT32_MAX : uint32_t((i * trial + 11) % (n + 1));
+        table.prefetch_batch(full.data(), 1 + trial / 8 % 16);
+        for (size_t j = 0; j < count * PLE_N_HEADS; ++j) {
+            if ((j + trial) % 3 == 0) full[j] = (trial + j) % n;
+            table.read_row(full[j], reference.data() + j * dim);
+        }
+        CHECK(table.gather_batch(full.data(), count, result.data(), err));
+        CHECK(!std::memcmp(result.data(), reference.data(), count * PLE_N_HEADS * dim * sizeof(float)));
+    }
+    // A scalar issue may only share some heads with a rejected draft.
+    // Both the caller's IDs and the prefetch slot can change before collect.
+    table.close();
+    CHECK(table.open(argv[1], err, io));
+    table.prefetch_rows(rows.data());
+    std::copy_n(rows.data() + PLE_N_HEADS, PLE_N_HEADS, scalar);
+    CHECK(table.issue(scalar));
+    std::fill_n(scalar, PLE_N_HEADS, UINT32_MAX);
+    table.prefetch_rows(rows.data() + 3 * PLE_N_HEADS);
+    CHECK(table.collect(result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data() + PLE_N_HEADS * dim, PLE_N_HEADS * dim * sizeof(float)) == 0);
+    CHECK(table.io_report().find("ple io: 40 rows") != std::string::npos);
+    CHECK(table.io_report().find("R21 saved=8 rows") != std::string::npos);
+    CHECK(table.issue(rows.data() + 3 * PLE_N_HEADS));
+    CHECK(table.collect(result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data() + 3 * PLE_N_HEADS * dim, PLE_N_HEADS * dim * sizeof(float)) == 0);
     // A *different* token can be assembled entirely from the first two.
     // Its dependency-only ticket must also work with a later issue/collect
     // that hands the old raw store back to the next prefetch.
@@ -221,6 +296,14 @@ int main(int argc, char** argv) {
         composite[h] = rows[PLE_N_HEADS + h];
         std::copy_n(baseline.data() + (PLE_N_HEADS + h) * dim, dim, combined.data() + h * dim);
     }
+    table.close();
+    CHECK(table.open(argv[1], err, io));
+    table.prefetch_batch(rows.data(), 2);
+    CHECK(table.issue(composite.data()));
+    CHECK(table.collect(result.data(), err));
+    CHECK(std::memcmp(result.data(), combined.data(), combined.size() * sizeof(float)) == 0);
+    CHECK(table.io_report().find("ple io: 24 rows") != std::string::npos);
+    CHECK(table.io_report().find("R21 saved=16 rows") != std::string::npos);
     for (bool resident : {false, true}) {
         table.close();
         if (resident) setenv("STRATA_PLE_RAM_DECODE", "1", 1);

@@ -127,6 +127,35 @@ QWEN2_PATTERN = (
 
 
 _PRE_COMPILED: dict[str, object] = {}
+_SWIFT_QWEN4_VOCAB = 248320
+_SWIFT_DECIMAL_MIN = 32
+_SWIFT_GROUPED_MIN = 1024
+_SWIFT_ASCII_NUMBER_RUN = regex.compile(r"[0-9]{8}")
+_ASCII_DECIMAL = "0123456789"
+_SWIFT_GGUF_FIELDS = {
+    "general.name": "Swift",
+    "general.architecture": "qwen4exp",
+    "qwen4exp.block_count": 41,
+    "qwen4exp.nextn_predict_layers": 1,
+}
+
+
+def _swift_gguf_layout(md: dict) -> bool:
+    return all(type(md.get(k)) is type(v) and md[k] == v for k, v in _SWIFT_GGUF_FIELDS.items())
+
+
+def enable_swift_legacy_pack(tok: Tokenizer, gguf_path) -> bool:
+    """Identify the current Swift shard cheaply when a first-generation pack has no receipt."""
+    if (tok._swift_digits is not None or tok.pre not in ("qwen4", "qwen35")
+            or len(tok.tokens) != _SWIFT_QWEN4_VOCAB or pathlib.Path(gguf_path).suffix.lower() != ".gguf"):
+        return False
+    from gguf_reader import GGUFFile
+    path = pathlib.Path(gguf_path)
+    if not path.is_file():
+        return False
+    md = GGUFFile.metadata_prefix(path, _SWIFT_GGUF_FIELDS.keys() | {"tokenizer.ggml.pre"}, 8192)
+    return (_swift_gguf_layout(md) and md.get("tokenizer.ggml.pre") == tok.pre
+            and tok.enable_swift_decimal())
 
 
 def _get_pre_compiled(kind: str):
@@ -189,6 +218,8 @@ class Tokenizer:
                  pre: str = "qwen35", special_ids: dict[str, int] | None = None):
         self.tokens = tokens
         self.pre = pre
+        self._swift_digits: dict[str, int] | None = None
+        self._swift_group_split = None
         # Qwen4-35B-A3B's "qwen4" pre-tokenizer is qwen35's split rule with ignore_merges on, as llama.cpp reads it
         # (src/llama-vocab.cpp: pre_type = QWEN35; ignore_merges = true).
         self.ignore_merges = pre in O200K_PRES or pre == "qwen4"
@@ -275,6 +306,28 @@ class Tokenizer:
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
 
+    def enable_swift_decimal(self) -> bool:
+        """Enable only for a tokenizer that came from the pinned Swift GGUF family."""
+        if (self.pre not in ("qwen4", "qwen35") or len(self.tokens) != _SWIFT_QWEN4_VOCAB
+                or any(t[0] in _ASCII_DECIMAL for t in self.special_tokens)):
+            return False
+        ids = {ch: self.ids[ch] for ch in _ASCII_DECIMAL if ch in self.ids}
+        if len(ids) != 10:
+            return False
+        # The Qwen split rule emits one match per Unicode numeric character.
+        # ASCII digits are identity-mapped bytes; the ten pieces cannot merge.
+        self._swift_digits = ids
+        # A numeric match in QWEN35 starts independently of surrounding text.
+        # Group its matches in the regex, then explicitly emit one ID per
+        # digit. Limit this to ASCII so no Unicode numeric/mark boundary needs
+        # reinterpretation and preserve other grammar arms unchanged.
+        self._swift_group_split = regex.compile(QWEN35_PATTERN.replace(r"|\p{N}", r"|[0-9]+", 1)).findall
+        return True
+
+    def _swift_grouped(self, text: str) -> bool:
+        return (self._swift_group_split is not None and len(text) >= _SWIFT_GROUPED_MIN
+                and text.isascii() and _SWIFT_ASCII_NUMBER_RUN.search(text) is not None)
+
     @staticmethod
     def _alt(literals: list[str]):
         if not literals:
@@ -293,9 +346,12 @@ class Tokenizer:
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
-        return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
-                   list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   md.get("tokenizer.ggml.pre", "qwen35"), special)
+        tok = cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
+                  list(md.get("tokenizer.ggml.token_type") or []) or None,
+                  md.get("tokenizer.ggml.pre", "qwen35"), special)
+        if _swift_gguf_layout(md):
+            tok.enable_swift_decimal()
+        return tok
 
     @classmethod
     def from_gguf(cls, path) -> "Tokenizer":
@@ -478,6 +534,11 @@ class Tokenizer:
         # Special-delimited runs append directly; never make a full temporary ID list.
         if out is None:
             out = []
+        digits = self._swift_digits
+        if (digits is not None and len(text) >= _SWIFT_DECIMAL_MIN
+                and text.isascii() and text.isdecimal()):
+            out.extend(map(digits.__getitem__, text))
+            return out
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
@@ -487,7 +548,11 @@ class Tokenizer:
         cache_lock = self._piece_lock
         out_extend = out.extend
         miss = self._piece_ids_miss
-        for piece in self._split(text):
+        grouped = self._swift_grouped(text) if digits is not None else False
+        for piece in (self._swift_group_split if grouped else self._split)(text):
+            if grouped and len(piece) > 1 and piece.isdecimal():
+                out_extend(map(digits.__getitem__, piece))
+                continue
             got = cache_get(piece)
             if got is None:
                 got = miss(piece)
@@ -502,10 +567,17 @@ class Tokenizer:
         return out
 
     def _count_plain(self, text: str) -> int:
+        if (self._swift_digits is not None and len(text) >= _SWIFT_DECIMAL_MIN
+                and text.isascii() and text.isdecimal()):
+            return len(text)
         cache_get = self._piece_ids.get
         miss = self._piece_ids_miss
         total = 0
-        for piece in self._split(text):
+        grouped = self._swift_grouped(text) if self._swift_digits is not None else False
+        for piece in (self._swift_group_split if grouped else self._split)(text):
+            if grouped and len(piece) > 1 and piece.isdecimal():
+                total += len(piece)
+                continue
             got = cache_get(piece)
             if got is None:
                 got = miss(piece)
@@ -525,6 +597,11 @@ class Tokenizer:
         """
         if pat is None:
             return self._encode_plain(text)
+        digits = self._swift_digits
+        if (digits is not None and len(text) >= _SWIFT_DECIMAL_MIN
+                and (pat is self._always_re or pat is self._special_re)
+                and text.isascii() and text.isdecimal()):
+            return list(map(digits.__getitem__, text))
         out: list[int] = []
         pos = 0
         # Matches arrive in text order. For reusable span sequences, consume each
@@ -574,6 +651,10 @@ class Tokenizer:
     def _encode_count_matching(self, text: str, pat, plain=()) -> int:
         if pat is None:
             return self._count_plain(text)
+        if (self._swift_digits is not None and len(text) >= _SWIFT_DECIMAL_MIN
+                and (pat is self._always_re or pat is self._special_re)
+                and text.isascii() and text.isdecimal()):
+            return len(text)
         total = 0
         pos = 0
         span_sequence = isinstance(plain, (list, tuple)) and bool(plain)
@@ -872,6 +953,8 @@ def _write_tokenizer_pack(out_dir, tk: Tokenizer, pre_pattern_source: str, chat_
         "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
         "pre_pattern_source": pre_pattern_source,
     }
+    if tk._swift_digits is not None:
+        cfg["swift_gguf_decimal_v1"] = True
     _atomic_write_text(out / "vocab.json", json.dumps(tk.ids, ensure_ascii=False))
     _atomic_write_text(out / "merges.txt", "\n".join("%s %s" % k for k, _ in
                                                       sorted(tk.ranks.items(), key=lambda kv: kv[1])))

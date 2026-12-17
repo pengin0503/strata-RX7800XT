@@ -7,6 +7,8 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/kernels/head_screen_2bit.hpp"
+#include "strata/kernels/head_screen_math.hpp"
+#include "strata/kernels/cpu/swift_roster.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -71,6 +73,29 @@ bool env_head_host_off() { return env_nonzero("STRATA_HEAD_HOST_OFF"); }
 bool env_embed_vram() {
     const char* s = std::getenv("STRATA_EMBED_VRAM");
     return s != nullptr && s[0] == '1';
+}
+
+// The 2-bit screen alone is not a Swift fingerprint. Match the split
+// trunk metadata and all native GGUF expert shapes/types, not a filename.
+bool swift_screen_model(const strata::GgufModel& model, int64_t vocab) {
+    using namespace strata::kernels;
+    if (vocab != 248320 || !head_screen::swift_route(std::getenv("STRATA_SWIFT_SCREEN_ROUTE"), true,
+            head_screen::enabled(std::getenv("STRATA_HEAD_SCREEN_WAVE_RESCORE")))) return false;
+    const auto* arch = model.meta().get("general.architecture");
+    const auto* name = model.meta().get("general.name");
+    if (!arch || arch->s != "qwen4exp" || !name || name->s != "Swift") return false;
+    constexpr const char* roles[]{"gate", "up", "down"};
+    for (size_t l = 0; l < cpu::kSwiftIq3XxsRoster.size(); ++l) {
+        for (int r = 0; r < 3; ++r) {
+            char key[64];
+            std::snprintf(key, sizeof(key), "blk.%zu.ffn_%s_exps.weight", l, roles[r]);
+            const auto* t = model.find(key);
+            if (!t || t->type != uint32_t(cpu::kSwiftIq3XxsRoster[l][r]) || t->shape.size() != 3 ||
+                t->shape[0] != (r == 2 ? 512u : 2048u) || t->shape[1] != (r == 2 ? 2048u : 512u) ||
+                t->shape[2] != 256) return false;
+        }
+    }
+    return true;
 }
 
 bool current_device_spill_allowed() {
@@ -349,7 +374,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
         if (want_head_screen_2bit && host_ != nullptr) {
-            head_screen_2bit_ = strata::kernels::head_screen_2bit_create(raw, weights_, n_in_, n_out_);
+            const bool swift = swift_screen_model(model, n_out_);
+            // Build from the same pinned snapshot as the exact rescore instead of
+            // traversing the file mapping for a second time.
+            head_screen_2bit_ = strata::kernels::head_screen_2bit_create(swift ? host_ : raw, weights_, n_in_, n_out_, swift);
         } else if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
             if (want_q6_inplace && host_ == nullptr) {
                 pending_q6_inplace_ = true;

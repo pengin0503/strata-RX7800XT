@@ -760,9 +760,8 @@ void ple_files_are_told_from_model_shards(const std::string& dir) {
 // Cover both slot reuse and a transition back to dense storage with the SAME output slab.
 void q8_group_transfer(const std::string& dir) {
     const char* checking = std::getenv("STRATA_PLE_CHECK");
-    const char* streaming = std::getenv("STRATA_PLE_STREAM_GATHER");
-    if (k::NG_N_EMBD != 2048 || (checking && std::atoi(checking) != 0) ||
-        (streaming && std::strcmp(streaming, "1") == 0)) return;
+    if (!k::swift_ple_geometry(strata::core::kCompiledGeometry) ||
+        (checking && std::atoi(checking) != 0)) return;
     const auto& fmt = k::ple_format_info(k::PleFormat::Q8_0);
     const auto path = write_format_table(dir, fmt, 16384);
     k::PleIoOptions io;
@@ -780,13 +779,18 @@ void q8_group_transfer(const std::string& dir) {
         unsigned long long n = 0;
         return std::sscanf(table.io_report().c_str(), "ple io: %llu rows", &n) == 1 ? n : ~0ull;
     };
-    struct Case { unsigned groups, slots; };
+    struct Case { unsigned groups, slots, run = 1; };
     // Exact threshold, one extra group, all unique, then all repeated in the same slab.
-    for (auto [groups, slots] : {Case{1024, 1024}, Case{7168, 7168}, Case{7169, 0}, Case{8192, 0}, Case{2, 2}}) {
+    // Non-contiguous first appearances cover both reused-hash and
+    // larger-than-hash dictionaries. Distinct groups may share seven IDs.
+    for (auto [groups, slots, run] : {Case{1024, 1024}, Case{7168, 7168}, Case{7169, 0},
+                                     Case{8192, 0}, Case{2, 2}, Case{1024, 1024, 2},
+                                     Case{4096, 4096, 2}, Case{2049, 2049, 3}}) {
         for (size_t i = 0; i < G; ++i) {
             uint32_t* r = rows.data() + i * 8;
-            for (unsigned j = 0; j < 7; ++j) r[j] = (i % 2) * 8 + j;
-            r[7] = i % groups ? groups + i % groups : UINT32_MAX;
+            const size_t group = (i / run) % groups;
+            for (unsigned j = 0; j < 7; ++j) r[j] = (group % 2) * 8 + j;
+            r[7] = group ? groups + group : UINT32_MAX;
         }
         const auto before = requests();
         const uint64_t prior = table.bytes_read();
@@ -801,7 +805,10 @@ void q8_group_transfer(const std::string& dir) {
         CHECK(dest.front() == -1.0f && dest[1 + (map + fetched * B) / 4] == -1.0f, "Q8 groups guard overwritten");
         for (size_t i = 0; i < G && !g_fail; ++i) {
             uint32_t slot = (uint32_t) i;
-            if (slots) std::memcpy(&slot, data + i * 4, 4);
+            if (slots) {
+                std::memcpy(&slot, data + i * 4, 4);
+                CHECK(slot == (i / run) % groups, "Q8 group order: %zu -> %u", i, slot);
+            }
             if (slot >= fetched) { CHECK(false, "Q8 group overrun"); return; }
             for (int j = 0; j < 8; ++j) {
                 uint8_t want[136]{};

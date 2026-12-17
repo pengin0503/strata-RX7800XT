@@ -63,7 +63,25 @@
 #endif
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    route(m.logits, router_ids, m.w, T, m.g->n_expert, m.cs);
+                    // m.ids and the direct mapped view retain their original capacities.
+                    // Freeze the representation through grouping, including both tile policies.
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                    const bool byte_eligible = swift_moe_byte_ids(T, byte_swift, byte_gfx, fused_l,
+                                                                  direct_ids == 1, byte_observer, byte_peer);
+                    const bool byte_ids = byte_eligible && byte_request == 1;
+                    if (byte_ids)
+                        moe_route_swift_bytes(m.logits, reinterpret_cast<uint8_t*>(router_ids), m.w, T, run_moe_wave8, m.cs);
+                    else
+#else
+                    constexpr bool byte_ids = false;
+#endif
+                        route(m.logits, router_ids, m.w, T, m.g->n_expert, m.cs);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                    if (byte_eligible && kv_compare_chunks)
+                        std::fprintf(stderr, "strata prefill: Swift ID8 mode=%d path=%s layer=%lld pos=%lld rows=%lld wave8=%d\n",
+                                     byte_request, fused_l ? "fused" : "mapped", (long long) l, (long long) p0,
+                                     (long long) T, int(run_moe_wave8));
+#endif
                     // RESEARCH HOOK (141-research, opt-in, never on by default): STRATA_DBG_FEAT=<file> dumps, per MoE layer and chunk,
                     // the routed ids + weights (and for the layers in STRATA_DBG_FEAT_LAYERS the router-input hidden state, bf16);
                     // STRATA_DBG_ROUTE_OVERRIDE=<file> replaces the routing of the layers listed in that file with the file's ids + weights.

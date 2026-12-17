@@ -10601,7 +10601,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     return (tpath / "vocab.json").exists()
 
 
-def _load_tokenizer_files(tpath: Path):
+def _load_tokenizer_files(tpath: Path, native_config: dict | None = None):
     """Build the pack tokenizer; the source vocab dict and merge list die with this frame."""
     import strata_tokenizer as ST
     vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
@@ -10617,6 +10617,17 @@ def _load_tokenizer_files(tpath: Path):
         pass
     pre = tcfg.get("pre")
     tok = ST.Tokenizer(tokens, merges, types, pre or "qwen35", tcfg.get("special_ids") or None)
+    if tcfg.get("swift_gguf_decimal_v1") is True:
+        tok.enable_swift_decimal()
+    elif native_config and tok.pre in ("qwen4", "qwen35"):
+        argv = native_config.get("args")
+        if isinstance(argv, list) and argv.count("--native") == 1:
+            n = argv.index("--native") + 1
+            if n < len(argv) and isinstance(argv[n], str):
+                path = Path(argv[n])
+                if not path.is_absolute():
+                    path = Path(native_config.get("cwd") or ".") / path
+                ST.enable_swift_legacy_pack(tok, path)
     return tok, pre
 
 
@@ -10853,7 +10864,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
         try:
-            tok, pre = _load_tokenizer_files(tpath)
+            tok, pre = _load_tokenizer_files(tpath, cfg if a.engine == "strata" else None)
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
     else:

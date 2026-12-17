@@ -1,5 +1,5 @@
 // engine/src/prefill/prefill_lm_experts.inl - Layer-major MoE expert grouping, staging, and execution lambda for Prefill::lm_run.
-    auto lm_experts = [&](int64_t l, int64_t Sn) -> bool {
+    auto lm_experts = [&](int64_t l, int64_t Sn, bool byte_ids) -> bool {
         const auto th0 = Clock::now();
         if (G <= 0) { err = "prefill (layer-major): invalid group row cap"; return false; }
         const int64_t rows = Sn * K;
@@ -10,36 +10,50 @@
                 ((reinterpret_cast<uintptr_t>(m.Dm) | reinterpret_cast<uintptr_t>(lb.acc)) & 15) == 0);
         const bool device_weights = weight_eligible && lm_weight_mode == 1;
         int32_t* idsw = lb.idsw_host;
-        if (cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
-            (!device_weights && cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess)) {
-            err = std::string("prefill (layer-major): router D2H copy failed: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
+        const size_t id_bytes = (size_t) rows * (byte_ids ? 1 : sizeof(int32_t));
+        if (!pf_copy_ok(cudaMemcpyAsync(idsw, lb.ids, id_bytes, cudaMemcpyDeviceToHost, cs),
+                        err, "layer-major router IDs download")) return false;
+        if (!device_weights && !pf_copy_ok(cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4,
+                                                          cudaMemcpyDeviceToHost, cs),
+                                          err, "layer-major router weights download")) return false;
         core::progress_at("reading the prompt (layer-major): waiting for the GPU (attention, router) at layer", l, pos0);
-        if (cudaStreamSynchronize(cs) != cudaSuccess) {
-            err = std::string("prefill (layer-major): ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
+        if (!pf_copy_ok(cudaStreamSynchronize(cs), err, "layer-major router readback fence")) return false;
         core::progress_at("reading the prompt (layer-major): the experts of layer", l, pos0);
         pt.fold();
         ms_wait_a += ms_since(th0);
         const auto th1 = Clock::now();
-        const int32_t* ids_h = idsw;
+        if (lm_swift_probe && lm_byte_mode >= 0 && byte_ids == (lm_byte_mode == 1))
+            std::fprintf(stderr, "strata prefill: Swift ID8 mode=%d path=lm layer=%lld rows=%lld bytes=%zu\n",
+                         lm_byte_mode, (long long) l, (long long) Sn, id_bytes);
+        const auto* ids8 = reinterpret_cast<const uint8_t*>(idsw);
+        auto id_at = [&](size_t i) -> int32_t { return byte_ids ? ids8[i] : idsw[i]; };
         const float* w_h = (const float*) (idsw + rows);
         auto& cnt = lm_cnt; cnt.assign((size_t) NEr, 0);
         auto& off = lm_off; off.resize((size_t) NEr + 1); off[0] = 0;
         for (int64_t i = 0; i < rows; ++i) {
-            const int32_t e = ids_h[(size_t) i];
+            const int32_t e = id_at((size_t) i);
             if (e < 0 || e >= NEr) { err = "prefill (layer-major): routed id out of range"; return false; }
             ++cnt[(size_t) e];
         }
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-        const bool fz_l = lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0);
+        // HIP's ordinary lm_fused_layer is deliberately disabled. This opt-in
+        // replaces only the FP16 expert walk. H11P may round differently:
+        // keep the old groups, route weights, row order and FP32 scatter.
+        const bool mmq_layer = mmq_plan().layer[(size_t) l] != 0;
+        const bool h11p_ok = lm_h11p_mode >= 0 &&
+            swift_lm_h11p_eligible(G, fused::h11p_takes_pair(mmq_gt, mmq_dt) && fused::native_supported(mmq_gt, mmq_dt),
+                m.Hh && lb.mixed_h, mmq_layer, m.fused_bufs || m.group_cap > 0,
+                !((reinterpret_cast<uintptr_t>(m.Hh) | reinterpret_cast<uintptr_t>(lb.mixed_h) |
+                   reinterpret_cast<uintptr_t>(m.GU) | reinterpret_cast<uintptr_t>(m.Dm)) & 15),
+                (size_t) m.T * K * kFF * sizeof(uint16_t), fused::group_bytes(G, MMQ_GROUP),
+                (size_t) m.T * K * kFF2 * sizeof(float));
+        const bool swift_h11p = h11p_ok && lm_h11p_mode == 1;
+        const bool fz_l = swift_h11p || (lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0));
         // a layer MMQ does not take runs run_impl's FP16 path (port, 2026-10-24): each expert dequantized to FP16 once
         // per super-chunk, then per entry its rows' FP16 inputs (lb.mixed_h, the bits run_impl's gather reads) through
         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path
-        const bool fp16_l = !mmq_plan().layer[(size_t) l] && !fz_l;   // (fz_l without an MMQ layer: a build without MMQ, a layer of the plan's `fo` set)
+        const bool fp16_l = !mmq_layer && !fz_l;   // (fz_l without an MMQ layer: a build without MMQ, a layer of the plan's `fo` set)
         // ---- the routed experts in id order (or GPUOS readiness-tier + row-count order when STRATA_MMQ_TIER_SORT=1 /
         // STRATA_MMQ_RESIDENT_SORT_NE=1): resident ones from the cache, the others staged once (run_impl's walk)
         // (started before the tables are built: the stager's threads read while the host builds them)
@@ -99,10 +113,10 @@
             auto& fill = lm_fill; fill.assign(off.begin(), off.end() - 1);
             if (device_weights) {
                 // Keep the original rank until CSR placement, no extra staging slab.
-                for (int32_t i = 0; i < rows; ++i) row_tok[fill[ids_h[i]]++] = i;
+                for (int32_t i = 0; i < rows; ++i) row_tok[fill[id_at(i)]++] = i;
             } else {
                 for (int64_t i = 0; i < rows; ++i) {
-                    const int32_t e = ids_h[(size_t) i];
+                    const int32_t e = id_at((size_t) i);
                     const int32_t p = fill[(size_t) e]++;
                     row_tok[p] = (int32_t) (i / K);
                     row_w[(size_t) p] = w_h[(size_t) i];
@@ -207,10 +221,8 @@
             std::fprintf(stderr, "strata prefill: LM CSR compact mode=%d layer=%lld rows=%lld words=%lld full=%lld\n",
                          lm_csr_mode, (long long) l, (long long) rows, (long long) at, (long long) full);
         // (u_rows / u_w are indexed by the group's own row range [r0, r0 + nr) of the layer)
-        if (cudaMemcpyAsync(lb.tab, th, (size_t) at * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
-            err = std::string("prefill (layer-major): table H2D upload failed: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
+        if (!pf_copy_ok(cudaMemcpyAsync(lb.tab, th, (size_t) at * 4, cudaMemcpyHostToDevice, cs),
+                        err, "layer-major expert table upload")) return false;
         const int32_t* d_row_tok = lb.tab;
         const int32_t* d_bounds = lb.tab + rows;
         const int32_t* d_u_tok = lb.tab + ut_at;
@@ -263,7 +275,8 @@
             lm_bytes += (uint64_t) lay.blob_bytes(l);
             return true;
         };
-        const size_t mmq_gub = fp16_l ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N), mmq_db = fp16_l ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
+        const size_t mmq_gub = fp16_l || swift_h11p ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N);
+        const size_t mmq_db = fp16_l || swift_h11p ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
         const bool stream_ahead = lm_stream_ahead;
         const size_t lookahead = group_lm ? (size_t) std::max(0, STAGE_GRP - MMQ_GROUP - 1) : (fz_l ? ahead : (size_t) std::max(0, STAGE - 1));
         const size_t max_pending = group_lm ? (size_t) std::max(1, STAGE_GRP - 4) : (size_t) std::max(1, STAGE);
@@ -274,7 +287,7 @@
         // fused: the open group's expert pointers and the staged slots its launch gives back; the super-chunk's rows to int8 once per layer
         const uint8_t* fz_blob[MMQ_GROUP] = {};
         int fz_rel[MMQ_GROUP] = {};
-        int fz_nrel = 0;
+        int fz_nrel = 0, swift_wait = -1;
         fused::NativeGeom fz_geom{};
         bool lm_fp4 = false;
         if (fz_l) {
@@ -282,7 +295,11 @@
             fz_geom = fused::NativeGeom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
             constexpr int kTypeNvfp4Lm = (int) strata::quant::Type::NVFP4;
             lm_fp4 = !f.had_gu && !f.had_d && f.gu_type == kTypeNvfp4Lm && f.d_type == kTypeNvfp4Lm && fp4_tc::wanted();
-            if (lm_fp4) fp4_tc::quantize_act(lb.mixed, Sn, N, lb.xa, cs);
+            if (swift_h11p) {
+                // No int8 XA (and no rotation) on this route. All groups
+                // will install the FP16 view before their native products.
+                fused::set_down_rotation(false, nullptr);
+            } else if (lm_fp4) fp4_tc::quantize_act(lb.mixed, Sn, N, lb.xa, cs);
             else fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
         }
         mmq::GatherGroup gg;
@@ -307,7 +324,12 @@
                     ++stats_.experts_resident;
                     ++lm_resident;
                 } else {
-                    if (!group_lm) {
+                    if (swift_h11p) {
+                        // All staged experts are issued on m.copy in uniq order.
+                        // Only the last DMA in the open group needs a wait.
+                        // An expert split across groups was already fenced.
+                        swift_wait = stage_of[u];
+                    } else if (!group_lm) {
                         pt.mark(kPfWaitCopy, cs);
                         if (!pf_copy_ok(cudaStreamWaitEvent(cs, m.copied[stage_of[u]], 0), err, "expert copy wait")) return false;
                     }
@@ -360,14 +382,23 @@
                 const int ngx = (int) (gp.j1 - gp.j0);
                 pt.mark(kPfGemmGU, cs);
                 fused::group_bounds(d_bounds + gp.b_at, ngx, m.GU, cs);
+                if (swift_wait >= 0) {
+                    pt.mark(kPfWaitCopy, cs);
+                    if (!pf_copy_ok(cudaStreamWaitEvent(cs, m.copied[swift_wait], 0),
+                                    err, "Swift LM expert group wait")) return false;
+                    swift_wait = -1;
+                    pt.mark(kPfGemmGU, cs);
+                }
                 fused::Batch fb;
                 fb.e0 = 0;
                 fb.e1 = ngx;
                 for (int i = 0; i < ngx; ++i) fb.blob[i] = fz_blob[i];
                 fused::want_dm_f16(false);
-                fused::p1a_input(lb.mixed_h, m.H_bytes);
+                const size_t h_bytes = swift_h11p ? (size_t) G * kFF * sizeof(uint16_t) : m.H_bytes;
+                void* const h = swift_h11p ? static_cast<void*>(m.Hh) : static_cast<void*>(m.H);
+                fused::p1a_input(lb.mixed_h, h_bytes);
                 if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
-                else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, h, m.Dm, cs);
                 fused::p1a_input(nullptr, 0);
                 if (fz_nrel > 0) {   // the group's staged blobs are read: one shared event frees all of their slots
                     const int rel = fz_rel[fz_nrel - 1];
@@ -459,6 +490,9 @@
             ++gi;
             core::progress_beat();
         }
+        if (lm_swift_probe && h11p_ok && !grps.empty())
+            std::fprintf(stderr, "strata prefill: Swift LM H11P mode=%d layer=%lld rows=%lld entries=%zu experts=%zu groups=%zu\n",
+                         lm_h11p_mode, (long long) l, (long long) Sn, ents.size(), uniq.size(), grps.size());
         if (lm_csr_probe && weight_eligible && !grps.empty())
             std::fprintf(stderr, "strata prefill: LM device weights mode=%d layer=%lld routes=%lld groups=%zu words=%lld\n",
                          lm_weight_mode, (long long) l, (long long) rows, grps.size(), (long long) at);

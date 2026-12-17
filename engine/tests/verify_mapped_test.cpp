@@ -159,6 +159,47 @@ static void test_mtp_pair() {
 }
 
 // Compare the real plan against the prior end-of-chunk skip predicate.
+static void test_prefill_packet() {
+    using namespace strata::core;
+    using strata::kernels::MtpSerialLayout;
+    unsigned checked = 0;
+    for (int t=2;t<=8;++t) {
+        const MtpPrefillPacket plan{t};
+        CHECK(plan.words(-1)==-1 && plan.words(INT64_MAX)==-1 && plan.words(0)==0);
+        for (int n=1;n<=257;++n) for (int start : {0,3,63,8191,1048319,INT32_MAX-257}) {
+            std::vector<int32_t> ids(n), packet(plan.words(n)+2,-1);
+            std::iota(ids.begin(), ids.end(), 2300);
+            CHECK(plan.words(n)==n + ((n+t-1)/t)*2);
+            plan.encode(packet.data()+1, ids.data(), n, start);
+            CHECK(packet.front()==-1 && packet.back()==-1);
+            int64_t read = 0;
+            for(int first=0;first<n;first+=t) {
+                CHECK(plan.offset(first)==read);
+                const int count = std::min(t,n-first);
+                const int32_t* b = packet.data()+1+read;
+                CHECK(b[0]==start+first && b[1]==1);
+                int32_t tok[8], st[64], pos[256];
+                std::fill_n(tok,8,-1); std::fill_n(st,64,-1); std::fill_n(pos,256,-1);
+                for(int i=31;i>=0;--i) MtpSerialLayout{count,t,16}.stage_lane(i,b[0],b[1],b+2,tok,st,pos);
+                for(int i=0;i<count;++i) {
+                    const int cell=start+first+i;
+                    CHECK(tok[i]==ids[first+i] && st[4*i]==cell && st[4*i+1]==cell+1);
+                    CHECK(st[4*i+2]==(cell+1)/4 && st[4*i+3]==cell+1);
+                    for(int h=0;h<16;++h) CHECK(pos[16*i+h]==cell);
+                }
+                for(int i=count;i<8;++i) CHECK(tok[i]==-1);
+                for(int i=count*4;i<64;++i) CHECK(st[i]==-1);
+                for(int i=count*16;i<256;++i) CHECK(pos[i]==-1);
+                read += 2+count;
+                ++checked;
+            }
+            CHECK(read==plan.words(n));
+        }
+    }
+    CHECK(MtpPrefillPacket{1}.words(1)==-1 && MtpPrefillPacket{9}.words(1)==-1);
+    std::cout << "MTP compact packets: " << checked << " groups matched\n";
+}
+
 static void test_mtp_prefill_slice() {
     using namespace strata::core;
     unsigned checked = 0;
@@ -359,6 +400,7 @@ int main() {
         CHECK(cap(left, 1, 0) == 2); // rewind resets the historical policy only for this slot
         CHECK(left.cap(1, 0, 0, .45f, .62f) == 0);
     }
+    test_prefill_packet();
     test_mtp_prefill_slice();
     test_mtp_front_trials();
     test_mtp_pair();

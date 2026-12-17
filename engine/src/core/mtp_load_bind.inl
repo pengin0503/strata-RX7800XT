@@ -515,6 +515,17 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
 #endif
 #if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    const auto packet = mtp_front_trial(std::getenv("STRATA_MTP_PREFILL_PACKET"));
+    if (packet != MtpFrontTrial::None && N == 2048 && HC == 4 && NH == 16 && NKV == 2 &&
+        T >= 2 && T <= 8 && max_cells <= INT32_MAX - 16 && g.n_layers == 40 &&
+        native_experts_ && !shared && !force_on_ && !env_flag_1("STRATA_MTP_PROFILE")) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, device_) != cudaSuccess) (void)cudaGetLastError();
+        else if (p.warpSize == 32 && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) {
+            prefill_packet_mode_ = packet;
+            prefill_packet_probe_ = env_flag_1("STRATA_AB_DECODE_PROBE");
+        }
+    }
     if (direct_rows_ && T >= 2 && T <= 8 && NH >= 1 && NH <= 64 &&
         max_cells <= INT32_MAX - 16 && !force_on_) {
         serial_meta_mode_ = mtp_front_trial(std::getenv("STRATA_MTP_SERIAL_META"));

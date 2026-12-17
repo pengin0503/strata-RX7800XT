@@ -9,7 +9,11 @@ defaults unchanged until real hardware confirms an improvement.
 Run the same arm, binary, model pack, profile, draft vocabulary (95,324 IDs),
 context capacity and options on separate Japanese, code and long-context
 prompts using [the Swift A/B protocol](../SWIFT_Q4LITE_AB.md).
-Use three or more timed pairs and 256 generated tokens. Run the long-context
+Pass `--campaign-proof` to the individual A/B runner (the queue adds it).
+Use three or more timed pairs and 256 generated tokens **without EOS**.
+If the short retrieval answer ends early, do not count post-EOS work:
+use a long task that requires sustained output and check retrieval separately,
+or use the structural search's untimed 3-code retrieval gate. Run the long-context
 needle check independently and supply the documented 3/3 evidence to the
 existing A/B runner. A manually supplied needle count is not independently
 verified by this tool. Short prompts must be 2–2048 tokens; long prompts
@@ -24,15 +28,22 @@ This reads reports only; no model loads, GPU changes, shell commands or
 configuration writes. Exit codes: 0 candidate, 2 hold, 3 reject, 4 blocked.
 The default policy (proposed, not a pre-existing requirement) is equal
 weight per case, at least 5% mean reduction in median paired total latency
-(prefill + decode), no median regression above 3% in prefill, decode, TTFT
-or total latency in any case, and every total-latency pair must improve.
+for **both** prefill + summed rounds and prefill + native decode wall
+(including final drain), no median regression above 3% in prefill, either
+decode or total metric, or TTFT in any case, and every total-latency pair
+must improve on both clocks. TTFT overlaps decode; it is not added again.
 A missing gate, nonfinite input, inconsistent configuration, duplicate
 prompt, nonzero swap or KLD above 0.006 blocks screening. Different arms
 have different controls; never treat their relative gains as a stock
 baseline leaderboard.
 
-Limitations: the existing report records size/mtime rather than full
-hashes for large weight files. Case labels and needle evidence are supplied
+The strict campaign format binds SHA-256 even for large PLE and MTP inputs,
+GPU visibility, native RX 7800 XT diagnostics, drafter layout, full output
+ID digests and quality prefixes. Reports without these receipts are blocked;
+do not patch historical reports with inferred evidence. Swap counters must
+stay fixed across cases as well as within each launch.
+
+Limitations: case labels and needle evidence are supplied
 by the operator. No independent validation of the profiler, external
 engine benchmarks, peak memory, SSD reads, GPU power, or quality on an
 unseen dataset is implied. Candidate is deliberately not promotion.
@@ -113,6 +124,19 @@ to the manifest, or absolute):
 python3 tools/swift_experiment_queue.py --root results/queue plan --manifest campaign.json --machine gfx1101-rocm10.2-stock-display
 python3 tools/swift_experiment_queue.py --root results/queue run --manifest campaign.json --machine gfx1101-rocm10.2-stock-display --max-arms 2
 ```
+
+For the current Swift single-shard in-place expert path, add top-level
+`"inplace_receipt": "actual-assets.json"`, `"receipt_root": "."` and
+`"mtp_expert_layout": "q4-k"` to the manifest (adjust paths and use the
+actual MTP type). Paths are relative to the manifest. The receipt must be
+the existing `inputs_sha256` manifest, not the experiment plan. Without
+these fields the legacy packed Q4_0 controls remain available. For 32,768
+input IDs plus 256 generated IDs set `"max_context": 40960` on every case.
+
+Within one queue preflight, identical pinned STRP, draft vocabulary and
+canonical prompt text are validated once; edited inputs stop the run.
+Each live child revalidates independently. Queue logs retain the output IDs
+but replace verified prompt echoes with a digest after capture on tmpfs.
 
 Use the same queue root for all invocations on this GPU and never run other
 GPU benchmarks concurrently. The machine label is operator-supplied and

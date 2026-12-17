@@ -46,6 +46,26 @@ inline bool moe_direct_ids_eligible(int64_t rows, int64_t capacity, int experts,
            rows > 0 && rows <= capacity && rows <= INT32_MAX / 8;
 }
 
+// Eligibility requires the full Swift roster, not just a 256-way router.
+// Never narrow rows that are observable as int32 IDs by a hook or peer.
+// Only the expert ID changes width; slots, histogram, ranks and offsets do not.
+inline bool swift_moe_byte_ids(int64_t tokens, bool swift, bool gfx1101,
+                               bool device_group, bool direct_mapped, bool observer, bool peer) {
+    return swift && gfx1101 && (device_group || direct_mapped) && !observer && !peer &&
+           tokens > 0 && tokens <= INT32_MAX / 8;
+}
+
+// The HIP layer-major path normally has no quantized activation arena.
+// For H11P, Hh (the existing FP16 fallback) is exactly 512 halves per row;
+// the old GU product is dead and can hold the group tables instead.
+inline bool swift_lm_h11p_eligible(int64_t group_cap, bool supported, bool has_fp16_views,
+                                    bool mmq_layer, bool reduced_scratch, bool aligned,
+                                    size_t h_bytes, size_t tables, size_t gu_bytes) {
+    return supported && has_fp16_views && !mmq_layer && !reduced_scratch && aligned &&
+           group_cap > 0 && group_cap <= INT32_MAX && uint64_t(group_cap) <= h_bytes / 1024 &&
+           tables > 0 && tables <= gu_bytes;
+}
+
 // The slot and src slabs start at the allocation's *original* stride.
 // A later smaller chunk must leave room there for all trailing metadata.
 inline bool moe_mapped_room(size_t capacity, size_t stride, size_t routes, size_t extra) {

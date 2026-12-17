@@ -15,6 +15,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import dataclasses
+import io
 import os
 import pathlib
 import struct
@@ -119,6 +120,35 @@ class GGUFFile:
             except ValueError as e:
                 raise ValueError(f"{self.path.name}: {e}") from None
         self.data_start = self._data_start
+
+    @classmethod
+    def metadata_prefix(cls, path: pathlib.Path, keys: set[str], budget: int) -> dict[str, Any]:
+        """Best-effort identification only, never a substitute for validating the full GGUF."""
+        if not keys or not 24 <= budget <= 65536:
+            return {}
+        try:
+            with pathlib.Path(path).open("rb") as source:
+                prefix = source.read(budget)
+            with io.BytesIO(prefix) as fh:
+                reader = cls.__new__(cls)
+                reader._size, reader._pos = len(prefix), 0
+                magic, version, _, count = reader._unpack(fh, "<IIQQ")
+                if magic != GGUF_MAGIC or version != 3:
+                    return {}
+                found: dict[str, Any] = {}
+                for _ in range(count):
+                    key = reader._str(fh)
+                    if key in keys:
+                        if key in found:
+                            return {}
+                        found[key] = GGUFFile._value(reader, fh)
+                        if keys == found.keys():
+                            return found
+                    else:
+                        GGUFFile._value(reader, fh, False)
+        except (OSError, ValueError):
+            pass
+        return {}
 
     # ------------------------------------------------------------------ internals
     def _read(self, fh, n: int) -> bytes:

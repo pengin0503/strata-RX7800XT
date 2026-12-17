@@ -1048,3 +1048,27 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, co
     const Df2Seg sg = df2_pick(segs, row_g);
     df2_gemm_core<R, true, true, UNR>(sg, row_g - sg.row0, sub, lane, xq, xd, n_in, ncols);
 }
+
+#if defined(__HIPCC__) && defined(__linux__)
+// One workgroup Y slice replaces one 8-column HIP launch. Do not change
+// K order, wave reductions, or introduce a larger per-thread accumulator.
+template<bool Q4, int W, int R, int UNR>
+__global__ void __launch_bounds__(W * 32) swift_context_grid_kernel(
+        Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int in, int cols) {
+    constexpr int subs = 8 / R;
+    const int wi = blockIdx.x * W + (threadIdx.x >> 5);
+    const int row = wi / subs * 8;
+    Df2Seg sg = df2_pick(segs, row);
+    const auto t = df2_swift_grid_tile(blockIdx.y, cols, in, sg.n_out);
+    sg.y += t.y;
+    df2_gemm_core<R,Q4,true,UNR>(sg, row - sg.row0, wi % subs, threadIdx.x & 31,
+                                xq + t.q, xd + t.d, in, t.cols);
+}
+
+__global__ void __launch_bounds__(64) swift_iota_rope_kernel(
+        int32_t* __restrict__ pos, int32_t pos0, const double* __restrict__ inv, float* __restrict__ table) {
+    const int row = blockIdx.x, i = threadIdx.x, p = pos0 + row;
+    if (!i) pos[row] = p;
+    df2_rope_write_cos_sin(inv[i], p, table, row, i);
+}
+#endif

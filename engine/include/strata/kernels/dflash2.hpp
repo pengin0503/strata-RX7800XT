@@ -69,6 +69,26 @@ void df2_attention_chunk(int ck);
 /// q4: the weights are the Q4_0 nibble plane (n_out * n_in / 2 bytes, see gemm4_kernel in dflash2.cu) then the fp16 scale plane (df2_q4_tile); all matrices of a launch share the format.
 struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
+// Swift's batched context: one FC or the K+V pair. Preserve the physical
+// eight-column input padding and row ownership of each reference launch.
+inline constexpr bool df2_swift_grid_shape(int n, int in, int out0, int out1, int cols) {
+    return cols > 8 && cols <= 64 &&
+        ((n == 1 && in == 10240 && out0 == 2048) ||
+         (n == 2 && in == 2048 && out0 == 256 && out1 == 256));
+}
+struct Df2GridTile { int q, d, y, cols; };
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline constexpr Df2GridTile df2_swift_grid_tile(int tile, int cols, int in, int out) {
+    const int first = tile * 8;
+    return {first * in, first * (in / 32), first * out, cols - first < 8 ? cols - first : 8};
+}
+#if (defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)) && defined(__linux__)
+bool df2_swift_context_grid(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
+void df2_swift_iota_rope(int32_t* pos, int32_t pos0, int rows, const double* inv, float* table, void* stream);
+#endif
+
 // Offset in codes (divide by 32 for scales). The final fused norm
 // produces [anchor, draft1, ... draft7] with the same quant_block as
 // df2_quant_rows. Zero denotes the normal independent quantizer.

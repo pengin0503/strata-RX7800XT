@@ -747,15 +747,22 @@ void run_qsa_query_prep(ImplT& m, const core::QsaState& st, const core::WeightRe
 template <typename ImplT>
 bool run_qsa_indexer_append(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
                             const core::WeightRef* wikn, int64_t T, int64_t p0, cudaStream_t cs, PfTimer& pt,
-                            std::string& err, strata::prefill::PrefillQsaStepView view, int64_t layer = -1) {
+                            std::string& err, strata::prefill::PrefillQsaStepView view, int64_t layer = -1,
+                            int swift_wave = -1, bool probe = false) {
     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
     pt.mark(kPfQsaIdx, cs);
     try {
         const bool per_token = env_cfg::indexer_per_token();
         if (!per_token) {
-            strata::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
-                                                             EPS, ib, s, st.max_cells,
-                                                             strata::kernels::rope_scaling(), cs, layer);
+            const bool fused = strata::kernels::native_qsa_indexer_append_batch(
+                m.idx_raw, T, p0, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                strata::kernels::rope_scaling(), cs, layer, swift_wave == 1);
+            if (swift_wave >= 0 && probe && fused == (swift_wave == 1)) {
+                const int64_t blocks = (p0 + T) / 4 - p0 / 4;
+                if (blocks) std::fprintf(stderr,
+                    "strata prefill: Swift QSA index wave mode=%d layer=%lld pos=%lld rows=%lld blocks=%lld\n",
+                    swift_wave, (long long) layer, (long long) p0, (long long) T, (long long) blocks);
+            }
         }
         for (int64_t t = 0; per_token && t < T; ++t) {
             const int32_t* step_t = view.device + t * strata::kernels::kStepCount;

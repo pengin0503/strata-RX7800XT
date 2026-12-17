@@ -62,7 +62,12 @@
                             }
                         } reset_views{fused_nat && had_d, fused_nat && !fp4_nat && !fp8_nat && (p1a_now || h11p_wanted_now)};
                         bool p1a_layer = false;
-                        fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+#if defined(STRATA_USE_HIP) && defined(__linux__) && defined(STRATA_PREFILL_FUSED)
+                        if (byte_ids)
+                            fused::group_swift_bytes(reinterpret_cast<const uint8_t*>(m.ids), T * K, m.GU, m.slot_dev, m.src_dev, m.cs);
+                        else
+#endif
+                            fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.

@@ -81,6 +81,10 @@ __device__ __forceinline__ float pooled_value(const float* values, int d, int ro
     return y;
 }
 
+#if defined(__HIPCC__) && defined(__linux__)
+#include "swift_qsa_index.cuh"
+#endif
+
 template <bool TAB>
 __device__ __forceinline__ void append_body(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                         int pos_stride, int n_steps, int pos_base, const float* __restrict__ gamma, float epsilon,
@@ -347,7 +351,7 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
 
 bool native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
-                                     const RopeScaling& scaling, void* stream, int64_t layer) {
+                                     const RopeScaling& scaling, void* stream, int64_t layer, bool swift_wave) {
     if (n <= 0) return false;
     {
         QsaBatchArgs ca;
@@ -360,12 +364,30 @@ bool native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
         if (!why.empty()) throw std::invalid_argument(why);
     }
     const auto ctx = make_rope_ctx(scaling, stream);
+    const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;
+    const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;
+#if defined(__HIPCC__) && defined(__linux__)
+    if (swift_wave && hi >= first && layer >= 0 && layer < 40 && layer % 4 == 3 &&
+        strata::core::kCompiledGeometry.n_embd == 2048 && strata::core::kCompiledGeometry.n_layers == 40 &&
+        s.n_head == 16 && s.n_head_kv == 2 && s.head_dim == 256 && s.idx_n_head == 4 && s.idx_top_k == 2048 &&
+        tail_fusion_device() && tail_fusion_spans(raw, gamma, b, n, max_cells)) {
+        const auto plan = qsa_tail_write_plan(p0, n);
+        if (plan.owner >= first && plan.owner <= hi) {
+            const auto grid = unsigned((hi - first + 4) / 4);
+            STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, append_swift_wave, grid, 128, ctx.st,
+                raw, p0, pos_base, gamma, epsilon, b.tail, b.dead, b.pooled, b.block_pos, first, hi, ctx.theta_scale,
+                ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor, ctx.mtab, ctx.rt, plan);
+            check_cuda_launch();
+            return true;
+        }
+    }
+#else
+    (void) swift_wave;
+#endif
     if (p0 == 0)
         STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, append_first, 1, THREADS, ctx.st, raw, gamma, epsilon, b.dead, b.pooled,
             ctx.theta_scale, ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor,
             ctx.k.attn_factor, ctx.mtab, ctx.rt);
-    const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;
-    const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;
 #if defined(__HIPCC__) && defined(__linux__)
     int mode = -1;
     const char* opt = std::getenv("STRATA_PF_QSA_INDEX_TAIL");

@@ -95,7 +95,8 @@
                     if (l == terminal.layer) terminal_kv = T;
                     if (!state_only) run_qsa_query_prep(m, st, wqn, wiqn, T, p0, cs, query,
                                                          rope_chunk, rope_observe ? &rope_use : nullptr);
-                    if (!run_qsa_indexer_append(m, st, s, wikn, T, p0, cs, pt, err, {m.steps_host.data(), m.steps_dev}, l)) return false;
+                    if (!run_qsa_indexer_append(m, st, s, wikn, T, p0, cs, pt, err, {m.steps_host.data(), m.steps_dev},
+                                                l, swift_index_wave, kv_compare_chunks)) return false;
                     if (l == terminal.layer) terminal_idx = T;
                     // Both state-only paths end here. Unlike KVA, the terminal
                     // path always uses the exact preceding block's residual.

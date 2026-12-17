@@ -797,8 +797,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 if (screen == kHeadScreenProbeFallback)
                     std::fprintf(stderr, "strata verify: head screen mode=unobserved T=%d\n", T);
                 else
-                    std::fprintf(stderr, "strata verify: head screen corrected=1 T=%d K=%d wave_rescore=%d wave_pick=%d%s\n",
-                                 T, bits & 4 ? 512 : 256, (bits >> 1) & 1, bits & 1, bits & 8 ? " x_cache=1" : "");
+                    std::fprintf(stderr, "strata verify: head screen corrected=1 T=%d K=%d wave_rescore=%d wave_pick=%d%s%s\n",
+                                 T, bits & 4 ? 512 : 256, (bits >> 1) & 1, bits & 1, bits & 8 ? " x_cache=1" : "",
+                                 (bits >> 4) == 3 ? " swift_route=3" : bits & 32 ? " swift_route=2" :
+                                 bits & 16 ? " swift_route=1" : "");
             }
         }
     }

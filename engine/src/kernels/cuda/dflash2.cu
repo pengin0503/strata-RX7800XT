@@ -774,6 +774,43 @@ void df2_iota_pos(int32_t* pos, int32_t pos0, int rows, void* stream) {
     check("iota_pos");
 }
 
+#if defined(__HIPCC__) && defined(__linux__)
+void df2_swift_iota_rope(int32_t* pos, int32_t pos0, int rows, const double* inv, float* table, void* stream) {
+    if (rows <= 0) return;
+    swift_iota_rope_kernel<<<rows, 64, 0, (cudaStream_t)stream>>>(pos, pos0, inv, table);
+    check("swift_iota_rope");
+}
+
+bool df2_swift_context_grid(const Df2Mat* mats, int n, const void* xq, const float* xd, int in, int cols, void* stream) {
+    if (!mats || (n != 1 && n != 2) || g_gemm_variant ||
+        !df2_swift_grid_shape(n, in, mats[0].n_out, n == 2 ? mats[1].n_out : 0, cols)) return false;
+    Df2Segs segs{};
+    segs.n = n;
+    const bool q4 = mats[0].q4;
+    int rows = 0;
+    for (int i=0; i<n; ++i) {
+        if (mats[i].q4 != q4) return false;
+        const auto* w = static_cast<const int8_t*>(mats[i].w);
+        const auto* d = reinterpret_cast<const __half*>(w + size_t(mats[i].n_out) * in / (q4 ? 2 : 1));
+        segs.s[i] = Df2Seg{w, d, mats[i].y, mats[i].n_out, rows};
+        rows += mats[i].n_out;
+    }
+    const auto* q = static_cast<const int8_t*>(xq);
+    auto cs = (cudaStream_t)stream;
+    const unsigned tiles = (cols+7)/8;
+    // Match gfx1101 defaults exactly: Q4 FC=26 and KV=31, Q8 FC=13 and KV=20.
+    if (q4) {
+        if (n == 1) swift_context_grid_kernel<true,2,2,1><<<dim3(rows/4,tiles),64,0,cs>>>(segs,q,xd,in,cols);
+        else swift_context_grid_kernel<true,1,1,1><<<dim3(rows,tiles),32,0,cs>>>(segs,q,xd,in,cols);
+    } else {
+        if (n == 1) swift_context_grid_kernel<false,8,2,2><<<dim3(rows/16,tiles),256,0,cs>>>(segs,q,xd,in,cols);
+        else swift_context_grid_kernel<false,4,1,8><<<dim3(rows/4,tiles),128,0,cs>>>(segs,q,xd,in,cols);
+    }
+    check("swift_context_grid");
+    return true;
+}
+#endif
+
 void df2_gemm_variant(int v) { g_gemm_variant = v; }
 void df2_attention_variant(int v) { g_attn_variant = v; }
 

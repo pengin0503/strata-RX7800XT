@@ -73,8 +73,9 @@ static void selector(hipStream_t s, std::mt19937& rng) {
     }
 }
 
-static void screen(hipStream_t s, std::mt19937& rng, int top_k) {
-    constexpr int rows = 32768, width = 2048, stripes = 16;
+static void screen(hipStream_t s, std::mt19937& rng, int top_k, bool swift = false) {
+    constexpr int width = 2048, stripes = 16;
+    const int rows = swift ? 248320 : 32768;
     std::vector<uint8_t> raw(rows * 8 * 210), q8(8 * 64 * 36);
     for (auto& v : raw) v = uint8_t(rng());
     for (size_t i = 208; i < raw.size(); i += 210) {
@@ -90,14 +91,16 @@ static void screen(hipStream_t s, std::mt19937& rng, int top_k) {
     // Compare all eight switch combinations against the same reference.
     std::vector<int32_t> reference[8][2];
     std::vector<uint32_t> p1_reference[8][2];
-    for (int mode = 0; mode < 8; ++mode) {
+    for (int variant = 0; variant < (swift ? 4 : 8); ++variant) {
+        const int mode = swift ? (variant == 3 ? 6 : 2) : variant;
+        CHECK(!setenv("STRATA_SWIFT_SCREEN_ROUTE", !swift || variant == 2 ? "2" : variant == 3 ? "3" : variant ? "1" : "0", 1));
         CHECK(!setenv("STRATA_HEAD_SCREEN_X_CACHE", mode & 4 ? "1" : "0", 1));
         CHECK(!setenv("STRATA_HEAD_SCREEN_WAVE_RESCORE", mode & 2 ? "1" : "0", 1));
         CHECK(!setenv("STRATA_HEAD_SCREEN_WAVE_PICK", mode & 1 ? "1" : "0", 1));
-        auto* screen = k::head_screen_2bit_create(raw.data(), weights.ptr, width, rows);
+        auto* screen = k::head_screen_2bit_create(raw.data(), weights.ptr, width, rows, swift);
         CHECK(screen);
         const auto p1 = k::head_screen::parity_view(screen);
-        CHECK(p1.scores && p1.ids && p1.count == rows / 256 * 4);
+        CHECK(p1.scores && p1.ids && p1.top_ids && p1.top_scores && p1.count == rows / 256 * 4);
         for (int t = 1; t <= 8; ++t) {
             uint8_t route = 0;
             hipGraph_t graph;
@@ -105,7 +108,8 @@ static void screen(hipStream_t s, std::mt19937& rng, int top_k) {
             HIP(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal));
             CHECK(k::head_screen_2bit_argmax(screen, nullptr, x.ptr, t, ids.ptr, s, flags.ptr, stripes, &route));
             HIP(hipStreamEndCapture(s, &graph));
-            CHECK(route == k::head_screen::route(top_k, mode & 2, mode & 1, (mode & 4) && t >= 3 && t <= 6));
+            CHECK(route == k::head_screen::route(top_k, mode & 2, mode & 1, (mode & 4) && t >= 3 && t <= 6,
+                    swift && (variant != 3 || (t >= 3 && t <= 6)) ? variant : 0));
             HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
             for (int trial = 0; trial < 2; ++trial) {
                 if (trial) HIP(hipMemsetAsync(x.ptr, 0, q8.size(), s)); // all ties
@@ -117,7 +121,10 @@ static void screen(hipStream_t s, std::mt19937& rng, int top_k) {
                 std::vector<uint32_t> guards(t * stripes);
                 // A matching final winner can hide different intermediate shortlists.
                 const size_t n = t * p1.count;
-                std::vector<uint32_t> candidates(n * 2);
+                const size_t nk = size_t(top_k) * t;
+                std::vector<uint32_t> candidates(n * 2 + nk * 2);
+                HIP(hipMemcpyAsync(candidates.data() + 2*n, p1.top_scores, nk * sizeof(float), hipMemcpyDeviceToHost, s));
+                HIP(hipMemcpyAsync(candidates.data() + 2*n + nk, p1.top_ids, nk * sizeof(int32_t), hipMemcpyDeviceToHost, s));
                 HIP(hipMemcpyAsync(candidates.data(), p1.scores, n * sizeof(float), hipMemcpyDeviceToHost, s));
                 HIP(hipMemcpyAsync(candidates.data() + n, p1.ids, n * sizeof(int32_t), hipMemcpyDeviceToHost, s));
                 HIP(hipMemcpyAsync(actual.data(), ids.ptr, t * sizeof(int32_t), hipMemcpyDeviceToHost, s));
@@ -125,9 +132,9 @@ static void screen(hipStream_t s, std::mt19937& rng, int top_k) {
                 HIP(hipStreamSynchronize(s));
                 for (auto v : guards) CHECK(v == 0);
                 for (auto id : actual) CHECK(id >= 0 && id < rows && (!trial || id == 0));
-                if (!mode) p1_reference[t - 1][trial] = candidates;
+                if (!variant) p1_reference[t - 1][trial] = candidates;
                 else CHECK(p1_reference[t - 1][trial] == candidates);
-                if (!mode) reference[t - 1][trial] = actual;
+                if (!variant) reference[t - 1][trial] = actual;
                 else CHECK(reference[t - 1][trial] == actual);
             }
             HIP(hipGraphExecDestroy(exec));
@@ -293,6 +300,46 @@ static void fixed_width_tail(hipStream_t s, std::mt19937& rng) {
     }
 }
 
+// Use the actual Qwen4 FC width and both independent KV matrices. Poison
+// every output past the live tail, so extra stores cannot hide in the guard.
+static void swift_context_grid(hipStream_t s, std::mt19937& rng) {
+    for (bool q4 : {true,false}) for (int matrices : {1,2}) {
+        const int in = matrices == 1 ? 10240 : 2048, out = matrices == 1 ? 2048 : 256;
+        const int stride = q4 ? 18 : 34, blocks = in * out / 32;
+        const int bytes = stride * blocks, plane = 64*out;
+        Buffer<uint8_t> weights(matrices*bytes), codes(64*in);
+        Buffer<float> scales(64*in/32), ref(plane*matrices), got(plane*matrices);
+        std::vector<uint8_t> w(matrices*bytes), q(64*in);
+        std::vector<float> d(64*in/32);
+        for (auto& v : w) v = uint8_t(rng());
+        for (int m=0; m<matrices; ++m)
+            for (int b=0; b<blocks; ++b) w[(m+1)*bytes - blocks*2 + 2*b + 1] = 0x30;
+        for (auto& v : q) v = uint8_t(rng());
+        for (auto& v : d) v = float(rng()%1024 + 1)/4096.f;
+        HIP(hipMemcpyAsync(weights.ptr,w.data(),w.size(),hipMemcpyHostToDevice,s));
+        HIP(hipMemcpyAsync(codes.ptr,q.data(),q.size(),hipMemcpyHostToDevice,s));
+        HIP(hipMemcpyAsync(scales.ptr,d.data(),d.size()*4,hipMemcpyHostToDevice,s));
+        k::Df2Mat a[2]{}, b[2]{};
+        for(int m=0;m<matrices;++m) {
+            a[m]={weights.ptr + m*bytes,ref.ptr+m*plane,out,q4};
+            b[m]={weights.ptr + m*bytes,got.ptr+m*plane,out,q4};
+        }
+        std::vector<uint32_t> left(plane*matrices), right(left.size());
+        for(int cols : {8,9,15,16,17,31,32,33,57,63,64}) {
+            HIP(hipMemsetAsync(ref.ptr,0x5a,left.size()*4,s));
+            HIP(hipMemsetAsync(got.ptr,0x5a,left.size()*4,s));
+            k::df2_gemm(a,matrices,codes.ptr,scales.ptr,in,cols,s);
+            const bool sent = k::df2_swift_context_grid(b,matrices,codes.ptr,scales.ptr,in,cols,s);
+            CHECK(sent == (cols > 8));
+            if (!sent) continue;
+            HIP(hipMemcpyAsync(left.data(),ref.ptr,left.size()*4,hipMemcpyDeviceToHost,s));
+            HIP(hipMemcpyAsync(right.data(),got.ptr,right.size()*4,hipMemcpyDeviceToHost,s));
+            HIP(hipStreamSynchronize(s));
+            CHECK(left==right);
+        }
+    }
+}
+
 // First retained HIP context batch, straddling the ring boundary. Compare
 // independently issued stock and shortened 8-column GEMMs, then overwrite
 // the dropped slots one full turn later exactly as the prompt would.
@@ -350,8 +397,11 @@ static void context_tail(hipStream_t s, std::mt19937& rng) {
             k::df2_gemm(&m, 1, b.q.ptr, b.d.ptr, n, rows-cf, s);
             k::df2_rms_quant(fc.ptr, gamma.ptr, nullptr, rows-cf, n, 1e-6f, b.q.ptr, b.d.ptr, s);
             const k::Df2Mat pair[] = {{wk.ptr,b.kp.ptr,kv,q4}, {wv.ptr,b.vp.ptr,kv,q4}};
-            k::df2_iota_pos(b.pos.ptr, start + ck, count, s);
-            k::df2_rope_table_inv(b.pos.ptr, count, inv.ptr, b.rt.ptr, s);
+            if (&b == &got) k::df2_swift_iota_rope(b.pos.ptr,start + ck,count,inv.ptr,b.rt.ptr,s);
+            else {
+                k::df2_iota_pos(b.pos.ptr, start + ck, count, s);
+                k::df2_rope_table_inv(b.pos.ptr, count, inv.ptr, b.rt.ptr, s);
+            }
             k::df2_gemm(pair, 2, b.q.ptr + diff*n, b.d.ptr + diff*n/32, n, count, s);
             k::df2_kv_ring(b.kp.ptr,b.vp.ptr,gamma.ptr,b.pos.ptr,b.rt.ptr,b.kr.ptr,b.vr.ptr,
                            slots,count,2,1e-6f,s,b.tag.ptr,epoch.ptr);
@@ -442,7 +492,10 @@ int main(int argc, char** argv) {
     causal_prefix(s, rng);
     fixed_width_tail(s, rng);
     screen(s, rng, std::atoi(argv[1]));
+    auto swift_rng = rng;
+    screen(s, swift_rng, std::atoi(argv[1]), true);
     context_tail(s, rng);
+    swift_context_grid(s, rng);
     HIP(hipStreamDestroy(s));
     std::puts("PASS: DFlash2 selector planes, screened pick IDs and flags, exact DFlash2 Top-16, causal prefix and context tail");
 }

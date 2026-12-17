@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -14,10 +15,58 @@ namespace strata::core {
 struct Df2HostLog {
     static constexpr size_t chunk_rows = 256;
     struct Chunk {
+        // The old Swift vectors zero-filled 576 KiB per 256-row chunk
+        // before the first store. Only ok[] is readable before publication.
+        // Keep the Flash-Next payload's existing value initialization.
+        struct SwiftRows {
+            int8_t codes[chunk_rows * 2048];
+            float scales[chunk_rows * 64];
+        };
+        std::unique_ptr<SwiftRows> swift;
         std::vector<int8_t> q;
         std::vector<float> d;
-        std::vector<uint8_t> ok;
-        explicit Chunk(size_t width) : q(chunk_rows * width), d(chunk_rows * (width / 32)), ok(chunk_rows) {}
+        std::array<uint8_t, chunk_rows> ok{};
+        explicit Chunk(size_t width) {
+            if (width == 2048) swift.reset(new SwiftRows); // intentionally not value-initialized
+            else {
+                q.resize(chunk_rows * width);
+                d.resize(chunk_rows * (width / 32));
+            }
+        }
+        size_t width() const { return swift ? 2048 : q.size()/chunk_rows; }
+        size_t bytes() const { return chunk_rows * (width() + width()/8 + 1); }
+        int8_t* codes() { return swift ? swift->codes : q.data(); }
+        float* scales() { return swift ? swift->scales : d.data(); }
+        const int8_t* codes() const { return swift ? swift->codes : q.data(); }
+        const float* scales() const { return swift ? swift->scales : d.data(); }
+
+        // Detach a parked page without reading holes, the truncated tail,
+        // or the span a store is about to overwrite. Neither owner can
+        // subsequently observe stale bytes via gather().
+        std::shared_ptr<Chunk> without(size_t first, size_t end) const {
+            auto next = std::make_shared<Chunk>(swift ? 2048 : 0);
+            if (!swift) {
+                next->q = q;
+                next->d = d;
+                next->ok = ok;
+                std::fill(next->ok.begin()+first, next->ok.begin()+end, uint8_t{0});
+                return next;
+            }
+            const auto retain = [&](size_t lo, size_t hi) {
+                while (lo < hi) {
+                    if (!ok[lo]) { ++lo; continue; }
+                    size_t stop = lo + 1;
+                    while (stop < hi && ok[stop]) ++stop;
+                    std::memcpy(next->codes()+lo*2048, codes()+lo*2048, (stop-lo)*2048);
+                    std::memcpy(next->scales()+lo*64, scales()+lo*64, (stop-lo)*64*sizeof(float));
+                    std::fill(next->ok.begin()+lo, next->ok.begin()+stop, uint8_t{1});
+                    lo = stop;
+                }
+            };
+            retain(0, first);
+            retain(end, chunk_rows);
+            return next;
+        }
     };
     std::vector<int32_t> hist;
     std::vector<std::shared_ptr<Chunk>> chunks;
@@ -36,7 +85,7 @@ struct Df2HostLog {
     uint64_t bytes() const {
         uint64_t b = hist.capacity() * sizeof(int32_t);
         for (const auto& ch : chunks)
-            if (ch) b += ch->q.size() + ch->d.size() * sizeof(float) + ch->ok.size();
+            if (ch) b += ch->bytes();
         return b;
     }
 
@@ -58,10 +107,10 @@ struct Df2HostLog {
             if (chunks.size() <= c) chunks.resize(c + 1);
             auto& ch = chunks[c];
             if (!ch) ch = std::make_shared<Chunk>(width);
-            else if (ch->q.size() != chunk_rows * width) return false;
-            else if (ch.use_count() > 1) ch = std::make_shared<Chunk>(*ch);
-            std::memcpy(ch->q.data() + r * width, q, count * width);
-            std::memcpy(ch->d.data() + r * scales, d, count * scales * sizeof(float));
+            else if (ch->width() != width) return false;
+            else if (ch.use_count() > 1) ch = ch->without(r, r+count);
+            std::memcpy(ch->codes() + r * width, q, count * width);
+            std::memcpy(ch->scales() + r * scales, d, count * scales * sizeof(float));
             std::fill_n(ch->ok.data() + r, count, uint8_t{1});
             p += count;
             q += count * width;
@@ -77,7 +126,7 @@ struct Df2HostLog {
         const size_t scales = width / 32;
         for (size_t i = 0; i < pos.size();) {
             const size_t p = (size_t)pos[i], c = p / chunk_rows, r = p % chunk_rows;
-            if (c >= chunks.size() || !chunks[c] || chunks[c]->q.size() != chunk_rows * width) return false;
+            if (c >= chunks.size() || !chunks[c] || chunks[c]->width() != width) return false;
             const auto& ch = *chunks[c];
             size_t count = 0;
             const size_t limit = std::min(pos.size() - i, chunk_rows - r);
@@ -85,8 +134,8 @@ struct Df2HostLog {
                 if (!ch.ok[r + count]) return false;
                 ++count;
             }
-            std::memcpy(q + i * width, ch.q.data() + r * width, count * width);
-            std::memcpy(d + i * scales, ch.d.data() + r * scales, count * scales * sizeof(float));
+            std::memcpy(q + i * width, ch.codes() + r * width, count * width);
+            std::memcpy(d + i * scales, ch.scales() + r * scales, count * scales * sizeof(float));
             i += count;
         }
         return true;
@@ -100,8 +149,8 @@ struct Df2HostLog {
         auto& ch = chunks[c];
         if (r == 0) { ch.reset(); return; }
         if (!ch || std::find(ch->ok.begin() + r, ch->ok.end(), uint8_t{1}) == ch->ok.end()) return;
-        if (ch.use_count() > 1) ch = std::make_shared<Chunk>(*ch);
-        std::fill(ch->ok.begin() + r, ch->ok.end(), uint8_t{0});
+        if (ch.use_count() > 1) ch = ch->without(r, chunk_rows);
+        else std::fill(ch->ok.begin() + r, ch->ok.end(), uint8_t{0});
     }
 };
 

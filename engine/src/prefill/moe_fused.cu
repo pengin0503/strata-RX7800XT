@@ -231,8 +231,9 @@ quant_act_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict_
 }
 
 // ---- grouping: counts, offsets and tiles, placement
+template<class Id>
 __global__ void __launch_bounds__(kGroupMaxThreads, 1)
-count_kernel(const int32_t* __restrict__ ids, int64_t n, int E, int32_t* __restrict__ cnt) {
+count_kernel(const Id* __restrict__ ids, int64_t n, int E, int32_t* __restrict__ cnt) {
     extern __shared__ __align__(16) int32_t hist[];
     for (int e = threadIdx.x; e < E; e += blockDim.x) hist[e] = 0;
     STRATA_HIP_LDS_BARRIER();
@@ -347,8 +348,9 @@ bounds_kernel(const int32_t* __restrict__ bounds, Tables tb, int E) {
     }
 }
 
+template<class Id>
 __global__ void __launch_bounds__(kQuantThreads, 4)
-place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, int E, Tables tb,
+place_kernel(const Id* __restrict__ ids, int64_t n, int k, int E, Tables tb,
              int32_t* __restrict__ slot, int32_t* __restrict__ src) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -356,15 +358,17 @@ place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, int E, Tables tb
     if ((unsigned) e >= (unsigned) E) { slot[i] = 0; return; }   // (the router never writes one)
     const int p = atomicAdd(&tb.fill[e], 1);
     slot[i] = p;
-    src[p] = (int32_t) (i / k);
+    if constexpr (sizeof(Id) == 1) src[p] = (int32_t) (i >> 3);  // Swift top-8
+    else src[p] = (int32_t) (i / k);
 }
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 // Group the same routes by expert without a global placement atomic. A CTA
 // owns one stream of ID tiles. Its histogram becomes a disjoint row range
 // per expert, so only that CTA needs an insertion cursor for those rows.
+template<class Id>
 __global__ void __launch_bounds__(kQuantThreads, 4)
-route_tile_hist_kernel(const int32_t* __restrict__ ids, int64_t n, RouteTiles plan,
+route_tile_hist_kernel(const Id* __restrict__ ids, int64_t n, RouteTiles plan,
                        int32_t* __restrict__ offsets) {
     extern __shared__ __align__(16) int32_t local[];
     for (int e = threadIdx.x; e < plan.experts; e += blockDim.x) local[e] = 0;
@@ -409,9 +413,9 @@ route_tile_scan_kernel(RouteTiles plan, int32_t* __restrict__ offsets, Tables tb
     if (e == 0) { tb.off[plan.experts] = rows; tb.ts[plan.experts] = tiles; }
 }
 
-template<int K>
+template<int K, class Id>
 __global__ void __launch_bounds__(kQuantThreads, 4)
-route_tile_place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, RouteTiles plan,
+route_tile_place_kernel(const Id* __restrict__ ids, int64_t n, int k, RouteTiles plan,
                         const int32_t* __restrict__ offsets, const int32_t* __restrict__ off,
                         int32_t* __restrict__ slot, int32_t* __restrict__ src) {
     extern __shared__ __align__(16) int32_t cursor[];
@@ -1041,8 +1045,9 @@ int h11p_pair_group_mode(int n_expert) {
 }
 #endif
 
-bool group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
-           void* stream) {
+template<class Id>
+static bool group_impl(const Id* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
+                       void* stream) {
     if (n_expert < 1 || n_expert > 1024) {
         std::fprintf(stderr, "prefill fused experts: %d experts (the grouping takes 1 to 1024)\n", n_expert);
         std::exit(1);
@@ -1093,6 +1098,17 @@ bool group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, in
     ck(cudaGetLastError(), "group");
     return false;
 }
+
+bool group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
+           void* stream) {
+    return group_impl(ids, n, k, n_expert, scratch, slot, src, stream);
+}
+
+#if defined(__HIPCC__) && defined(__linux__)
+bool group_swift_bytes(const uint8_t* ids, int64_t n, void* scratch, int32_t* slot, int32_t* src, void* stream) {
+    return group_impl(ids, n, 8, 256, scratch, slot, src, stream);
+}
+#endif
 
 void group_bounds(const int32_t* bounds, int n_expert, void* scratch, void* stream) {
     if (n_expert < 1 || n_expert > 1024) {

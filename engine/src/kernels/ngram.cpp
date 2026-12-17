@@ -25,6 +25,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <iterator>
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -120,6 +121,38 @@ bool ple_consts_from_arrays(const std::vector<uint64_t>& mult, const std::vector
         }
         c.vocab[h] = vocab[h];
         c.offset[h] = offset[h];
+    }
+    out = c;
+    return true;
+}
+
+bool read_swift_ple_consts(const GgufFile& f, PleConsts& out, std::string& err) {
+    const auto* mult = f.get("qwen4exp.ple.layer_multipliers");
+    const auto* vocab = f.get("qwen4exp.ple.head_vocab_sizes");
+    const auto* offsets = f.get("qwen4exp.ple.head_offsets");
+    if (!mult && !vocab && !offsets) return true;
+    // Consume the checked header in place. Do not build three temporary
+    // vectors, or interpret floats/strings (whose integer field is zero).
+    auto read = [&](const MetaValue* v, auto& dst, const char* name) {
+        if (!v || v->type != MetaType::ARRAY || !meta_is_int_type(v->elem) ||
+            v->count != std::size(dst) || v->items.size() != v->count) {
+            err = std::string("qwen4exp.ple.") + name + " must contain " +
+                  std::to_string(std::size(dst)) + " integers";
+            return false;
+        }
+        for (size_t i = 0; i < std::size(dst); ++i) dst[i] = v->items[i].u;
+        return true;
+    };
+    PleConsts c;
+    if (!read(mult, c.mult, "layer_multipliers") || !read(vocab, c.vocab, "head_vocab_sizes") ||
+        !read(offsets, c.offset, "head_offsets")) return false;
+    for (int h = 0; h < PLE_N_HEADS; ++h) {
+        // Check the inclusive last row before any addition or narrowing.
+        // The actual table extent is checked separately when it is opened.
+        if (!c.vocab[h] || c.offset[h] > UINT32_MAX || c.vocab[h] - 1 > UINT32_MAX - c.offset[h]) {
+            err = "PLE head " + std::to_string(h) + " has an empty or unaddressable uint32 row range";
+            return false;
+        }
     }
     out = c;
     return true;
@@ -379,7 +412,11 @@ struct PleTable::Impl {
         static constexpr size_t capacity = PLE_N_HEADS * kMaxPrefetch;
         strata::ngram::r21::PleWindowDedupTable<kMaxPrefetch, PLE_N_HEADS, 512> plan;
         size_t slots = 0, pending_saved = 0;
-        uint64_t saved = 0;
+        uint64_t saved = 0, decoded_once = 0;
+        // A scalar issue can coexist with a new prefetch before collect.
+        // Never store this map in the next window's physical[] or unique[].
+        uint32_t scalar_ids[PLE_N_HEADS];
+        uint8_t scalar_map[PLE_N_HEADS], scalar_hits = 0;
         uint32_t unique[capacity], physical[capacity];
 
         size_t append(const uint32_t* ids, size_t first, size_t n, uint32_t width) {
@@ -479,6 +516,74 @@ struct PleTable::Impl {
         if (decode_raw.size() < bytes) decode_raw.resize(bytes);
         return decode_raw.data();
     }
+    // R21 Swift Q8 only. Once *all* prefetch tickets succeed, even a
+    // rejected draft's bigram or trigram may serve the accepted tokens.
+    // The raw store stays private under mu until every result is decoded.
+    // Keep the old inverse map intact: an incremental prefetch may already
+    // refer to rows in another slot, and the store can be completely full.
+    bool gather_swift_window(const uint32_t* ids, size_t n, size_t prefetched,
+                             size_t misses, const size_t* matched, float* out, std::string& err) {
+        constexpr size_t cap = Window::capacity;
+        static_assert(cap == 256);
+        // Source indices: [0,cap) physical prefetch rows, [cap,2*cap)
+        // fresh demand rows. Store the first output index plus one so
+        // repeated rows need no more block-scale conversions or multiplies.
+        uint16_t source[cap];
+        size_t demand = 0;
+        auto physical = [&](size_t k) {
+            return k < window->slots * PLE_N_HEADS ? window->physical[k] : uint32_t(k);
+        };
+        if (!misses) {
+            for (size_t i = 0; i < n; ++i)
+                source[i] = physical(matched[i / PLE_N_HEADS] * PLE_N_HEADS + i % PLE_N_HEADS);
+        } else {
+            // At most 256 old + 256 requested rows. Compare full IDs,
+            // never hashes. A bounded-probe miss returns to a direct read;
+            // a known token hit always has its original address.
+            const uint32_t* old = prefetches.key(0);
+            uint16_t index[4 * cap] = {};
+            auto lookup = [&](uint32_t row, size_t fresh) -> size_t {
+                size_t k = (row * 2654435761u) >> 22;
+                for (int probe = 0; probe < 8; ++probe, k = (k + 1) % (4 * cap)) {
+                    if (!index[k]) { index[k] = uint16_t(fresh + 1); break; }
+                    const size_t prior = index[k] - 1;
+                    if ((prior < cap ? old[prior] : window->unique[prior - cap]) == row) return prior;
+                }
+                return fresh;
+            };
+            for (size_t i = 0; i < prefetched * PLE_N_HEADS; ++i) lookup(old[i], i);
+            for (size_t i = 0; i < n; ++i) {
+                const size_t m = matched[i / PLE_N_HEADS];
+                const size_t key = m < prefetched ? m * PLE_N_HEADS + i % PLE_N_HEADS
+                                                  : lookup(ids[i], cap + demand);
+                if (key == cap + demand) window->unique[demand++] = ids[i];
+                source[i] = uint16_t(key < cap ? physical(key) : key);
+            }
+        }
+        uint8_t* fresh = nullptr;
+        if (demand) {
+            fresh = decode_buffer(demand);
+            const auto t = reader.issue(window->unique, demand, fresh);
+            if (!reader.collect(t, err)) return false;
+        }
+        uint16_t first[2 * cap] = {};
+        const auto* prior = prefetches.raw(0, rb);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t key = source[i];
+            float* dst = out + i * PLE_HEAD_DIM;
+            if (first[key]) {
+                std::memcpy(dst, out + (first[key] - 1) * PLE_HEAD_DIM, PLE_HEAD_DIM * sizeof(float));
+                ++window->decoded_once;
+            } else {
+                first[key] = uint16_t(i + 1);
+                decode(key < cap ? prior + key * rb : fresh + (key - cap) * rb, dst);
+            }
+        }
+        window->saved += window->pending_saved + misses * PLE_N_HEADS - demand;
+        bytes_read += uint64_t(n) * rb;
+        return true;
+    }
+
     bool drain_prefetches(const uint32_t* wanted = nullptr) {
         bool ready = false, prefix_ok = true;
         std::string ignored;
@@ -497,6 +602,28 @@ struct PleTable::Impl {
                         std::memcpy(raw + h * rb, compact_row(i, h), rb);
                 } else std::memcpy(raw, prefetches.raw(i, rb), (size_t) PLE_N_HEADS * rb);
                 ready = true;
+            }
+        }
+        if constexpr (swift_ple_geometry(core::kCompiledGeometry)) {
+            if (wanted && !ready && prefix_ok && window && !check_on()) {
+                // A changed proposal commonly preserves one n-gram. Pack
+                // matching encoded heads backwards into the scalar store;
+                // the asynchronous issue gets the disjoint leading bytes.
+                size_t missing = 0;
+                for (int h = 0; h < PLE_N_HEADS; ++h) {
+                    size_t j = 0;
+                    while (j < prefetches.size() && prefetches.key(j)[h] != wanted[h]) ++j;
+                    if (j == prefetches.size()) {
+                        window->scalar_map[h] = uint8_t(missing);
+                        window->scalar_ids[missing++] = wanted[h];
+                    } else {
+                        const auto* src = j < window->slots ? compact_row(j, h) : prefetches.raw(j, rb) + h * rb;
+                        const size_t slot = PLE_N_HEADS - ++window->scalar_hits;
+                        window->scalar_map[h] = uint8_t(slot);
+                        std::memcpy(raw + slot * rb, src, rb);
+                    }
+                }
+                ready = !missing;
             }
         }
         prefetches.clear();
@@ -1006,8 +1133,12 @@ bool PleTable::issue(const uint32_t* rows16) {
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
         impl_->pending_borrowed = false;
+        if (impl_->window) impl_->window->scalar_hits = 0;
         impl_->pending_ready = impl_->prefetches.size() && impl_->drain_prefetches(rows16);
-        if (!impl_->pending_ready) {
+        if (!impl_->pending_ready && impl_->window && impl_->window->scalar_hits) {
+            impl_->ticket = impl_->reader.issue(impl_->window->scalar_ids,
+                                                PLE_N_HEADS - impl_->window->scalar_hits, impl_->raw);
+        } else if (!impl_->pending_ready) {
             impl_->pending_borrowed = impl_->borrow(impl_->rows, PLE_N_HEADS);
             if (!impl_->pending_borrowed)
                 impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
@@ -1034,6 +1165,20 @@ bool PleTable::collect(float* out2560, std::string& err) {
         }
         if (!impl_->pending_ready && !impl_->reader.collect(impl_->ticket, err)) return false;
         impl_->pending_ready = false;
+        if constexpr (swift_ple_geometry(core::kCompiledGeometry)) {
+            if (impl_->window && impl_->window->scalar_hits) {
+                const bool check = Impl::check_on();
+                for (int h = 0; h < PLE_N_HEADS; ++h) {
+                    const auto* src = impl_->raw + impl_->window->scalar_map[h] * impl_->rb;
+                    float* dst = out2560 + h * PLE_HEAD_DIM;
+                    impl_->decode(src, dst);
+                    if (check) impl_->check_row("collect", impl_->rows[h], src, dst);
+                }
+                impl_->window->saved += impl_->window->scalar_hits;
+                impl_->bytes_read += uint64_t(PLE_N_HEADS) * impl_->rb;
+                return true;
+            }
+        }
         for (int h = 0; h < PLE_N_HEADS; ++h) {
             if (h + 2 < PLE_N_HEADS) prefetch_row_l1(impl_->raw + (size_t) (h + 2) * impl_->rb);
             impl_->decode(impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
@@ -1057,40 +1202,63 @@ namespace {
 // First occurrence wins. Hash collisions never authorize reuse: compare all eight
 // head IDs (including out-of-table IDs). No state survives a chunk, model or slot.
 // The map goes straight into the existing pinned slab. Dense fallback overwrites it.
-size_t plan_q8_groups(const uint32_t* rows, size_t tokens, uint8_t* map, std::vector<uint32_t>& ids) {
+size_t plan_q8_groups(const uint32_t* rows, size_t tokens, uint8_t* map, std::unique_ptr<uint32_t[]>& ids) {
     namespace q = ple_q8_groups;
     if (NG_N_EMBD != 2048 || tokens < q::min_tokens || tokens > q::max_tokens) return 0;
     static_assert(HEADS_PER_NGRAM == q::heads && PLE_N_HEADS == q::per_token * q::heads);
     const size_t count = tokens * q::per_token;
     size_t capacity = 1;
     while (capacity < 2 * count) capacity *= 2;
-    try {
-        std::vector<uint32_t> slots(capacity, UINT32_MAX);
-        ids.reserve(count * q::heads);
-        for (size_t i = 0; i < count; ++i) {
-            const auto* key = rows + i * q::heads;
-            uint32_t hash = 2166136261u;
-            for (size_t h = 0; h < q::heads; ++h) hash = (hash ^ key[h]) * 16777619u;
-            hash ^= hash >> 16;
-            const uint32_t step = (hash >> 13) | 1u;
-            for (int probe = 0;; ++probe, hash += step) {
-                if (probe == 32) return 0;  // bound even a pathological key distribution
-                uint32_t& slot = slots[hash & (capacity - 1)];
-                if (slot == UINT32_MAX) {
-                    slot = (uint32_t) (ids.size() / q::heads);
-                    if (!q::valid(tokens, slot + 1)) return 0;
-                    ids.insert(ids.end(), key, key + q::heads);
-                } else if (std::memcmp(ids.data() + slot * q::heads, key, q::heads * sizeof(uint32_t))) {
-                    continue;
-                }
-                std::memcpy(map + i * sizeof slot, &slot, sizeof slot);
-                break;
+    // Store first source offsets, not a copy of every key. Zero denotes
+    // empty. No second allocation or ID packing on dense fallback.
+    std::unique_ptr<uint32_t[]> slots(new (std::nothrow) uint32_t[capacity]());
+    if (!slots) return 0;
+    auto slot_at = [&](size_t i) {
+        uint32_t slot;
+        std::memcpy(&slot, map + i * sizeof slot, sizeof slot);
+        return slot;
+    };
+    size_t distinct = 0, prefix = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto* key = rows + i * q::heads;
+        uint32_t hash = 2166136261u;
+        for (size_t h = 0; h < q::heads; ++h) hash = (hash ^ key[h]) * 16777619u;
+        hash ^= hash >> 16;
+        const uint32_t step = (hash >> 13) | 1u;
+        for (int probe = 0;; ++probe, hash += step) {
+            if (probe == 32) return 0;  // bound even a pathological key distribution
+            uint32_t& old = slots[hash & (capacity - 1)];
+            uint32_t slot;
+            if (!old) {
+                old = uint32_t(i + 1);
+                slot = uint32_t(distinct++);
+                if (!q::valid(tokens, distinct)) return 0;
+                if (prefix == i) ++prefix;
+            } else {
+                if (std::memcmp(rows + (old - 1) * q::heads, key, q::heads * sizeof(uint32_t))) continue;
+                slot = slot_at(old - 1);
             }
+            std::memcpy(map + i * sizeof slot, &slot, sizeof slot);
+            break;
         }
-        return ids.size() / q::heads;
-    } catch (const std::bad_alloc&) {
-        return 0;  // no reader ticket yet; discard the incomplete plan
     }
+    // Already ordered unique prefix: pass the caller's IDs straight to
+    // issue(). Otherwise recycle the retired hash storage, or release it
+    // before allocating the exact dictionary size. Never retain both.
+    if (prefix == distinct) return distinct;
+    if (distinct * q::heads <= capacity) ids = std::move(slots);
+    else {
+        slots.reset();
+        ids.reset(new (std::nothrow) uint32_t[distinct * q::heads]);
+        if (!ids) return 0;
+    }
+    std::copy_n(rows, prefix * q::heads, ids.get());
+    for (size_t i = prefix, next = prefix; next < distinct && i < count; ++i) {
+        if (slot_at(i) != next) continue;
+        std::copy_n(rows + i * q::heads, q::heads, ids.get() + next * q::heads);
+        ++next;
+    }
+    return distinct;
 }
 }  // namespace
 
@@ -1120,7 +1288,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 *impl_, rows, n_tokens, impl_->rb,
                 extend && std::strcmp(extend, "1") == 0, matched, used);
             const size_t prefetched = impl_->prefetches.size();
-            if (misses < n_tokens) {
+            const bool swift = swift_ple_geometry(core::kCompiledGeometry) && impl_->window &&
+                               !Impl::check_on() && (misses || impl_->window->pending_saved || n_tokens > prefetched);
+            if (misses < n_tokens || swift) {
                 bool collect_ok = true;
                 for (size_t i = 0; i < prefetched; ++i) {
                     std::string ignored;
@@ -1129,11 +1299,13 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                     if (!impl_->prefetches.collect(*impl_, i, !misses && collect_ok ? err : ignored) &&
                         // A later compact slot may depend on an older
                         // ticket even if this token itself was not used.
-                        (!misses || used[i] || (impl_->window && i < impl_->window->slots)))
+                        (swift || !misses || used[i] || (impl_->window && i < impl_->window->slots)))
                         collect_ok = false;
                 }
                 impl_->prefetches.clear();
                 if (!collect_ok && !misses) return false;
+                if (collect_ok && swift)
+                    return impl_->gather_swift_window(rows, n, prefetched, misses, matched, out, err);
                 if (collect_ok) {
                     uint8_t* missing_raw = nullptr;
                     uint32_t missing_rows[Impl::kMaxPrefetch * PLE_N_HEADS];
@@ -1225,13 +1397,19 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             else
                 range(0, count);
         };
-        // Experiment: bounded double-buffered Direct I/O. Leave diagnostic,
-        // CP2/RAM, short and oversized-reader-limit requests on the old path.
+        // CP2 may identify its source as Q8_0 but replaces the decoder and physical rows.
+        const bool direct_q8 = packed_q8 && n_tokens > Impl::kMaxPrefetch && impl_->fmt->id == PleFormat::Q8_0 &&
+                               impl_->rb == PLE_ROW_BYTES_Q8_0 && impl_->dequant == impl_->fmt->dequant && !do_check;
+        // Streamed Direct used to force the CPU decode even when the
+        // Swift caller supplied a full packed-Q8 destination. In that
+        // combination land bounded issues directly into the upload slab.
         constexpr size_t kStreamRows = 4096;
         const char* streamed = std::getenv("STRATA_PLE_STREAM_GATHER");
-        if (streamed && std::strcmp(streamed, "1") == 0 && n > kStreamRows &&
-            n <= UINT32_MAX && !do_check && !impl_->reader.has_ram_table() &&
-            impl_->dequant != Impl::decode_cp2) {
+        const bool use_stream = streamed && std::strcmp(streamed, "1") == 0 && n > kStreamRows &&
+                                n <= UINT32_MAX && !do_check && !impl_->reader.has_ram_table() &&
+                                impl_->dequant != Impl::decode_cp2;
+        const bool stream_q8 = use_stream && direct_q8 && swift_ple_geometry(core::kCompiledGeometry);
+        if (use_stream && !stream_q8) {
             const bool ok = strata::ngram::stream_ple_gather(
                 impl_->reader, rows, n, impl_->rb, kStreamRows,
                 [&](size_t at, size_t count, const uint8_t* raw) {
@@ -1241,9 +1419,6 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             if (ok) impl_->bytes_read += (uint64_t) n * impl_->rb;
             return ok;
         }
-        // CP2 may identify its source as Q8_0 but replaces the decoder and physical rows.
-        const bool direct_q8 = packed_q8 && n_tokens > Impl::kMaxPrefetch && impl_->fmt->id == PleFormat::Q8_0 &&
-                               impl_->rb == PLE_ROW_BYTES_Q8_0 && impl_->dequant == impl_->fmt->dequant && !Impl::check_on();
         // Direct Q8_0 RAM_NOPIN and explicitly selected packed CP2 only.
         // Do not replace GPU-packed, parallel or diagnostic consumers.
         if (impl_->resident_decode && !direct_q8 && !do_check && !(use_parallel && n >= 2048) &&
@@ -1274,16 +1449,28 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             raw = prompt_raw.get();
         }
         const bool with_hint = direct_q8 && next_rows && next_tokens <= ((1u << 20) / PLE_N_HEADS);
-        std::vector<uint32_t> ids;
+        std::unique_ptr<uint32_t[]> ids;
         const size_t groups = direct_q8 && q8_groups ? plan_q8_groups(rows, n_tokens, raw, ids) : 0;
-        const size_t requested = groups ? ids.size() : demand;
+        const size_t requested = groups ? groups * ple_q8_groups::heads : demand;
         if (groups) raw += ple_q8_groups::map_bytes(n_tokens);
-        else if (ids.capacity()) std::vector<uint32_t>().swap(ids);
         const uint32_t* request_ids = demand < n ? impl_->window->unique : rows;
-        const auto ticket = impl_->reader.issue(groups ? ids.data() : request_ids, requested, raw,
-                                                with_hint ? next_rows : nullptr,
-                                                with_hint ? next_tokens * PLE_N_HEADS : 0, direct_q8 && accept_hint);
-        if (!impl_->reader.collect(ticket, err)) return false;
+        const uint32_t* active_ids = ids ? ids.get() : request_ids;
+        if (stream_q8) {
+            // Same bounded issue size and first-use order. A failed
+            // chunk never publishes either the packed or indexed layout.
+            // Streaming doesn't consume one-shot cross-chunk hints.
+            for (size_t at = 0; at < requested; at += kStreamRows) {
+                const auto ticket = impl_->reader.issue(active_ids + at, std::min(kStreamRows, requested - at),
+                                                        raw + at * impl_->rb);
+                if (!impl_->reader.collect(ticket, err)) return false;
+                strata::core::progress_beat();
+            }
+        } else {
+            const auto ticket = impl_->reader.issue(active_ids, requested, raw,
+                                                    with_hint ? next_rows : nullptr,
+                                                    with_hint ? next_tokens * PLE_N_HEADS : 0, direct_q8 && accept_hint);
+            if (!impl_->reader.collect(ticket, err)) return false;
+        }
         if (direct_q8) {
             impl_->bytes_read += (uint64_t) requested * impl_->rb;
             if (q8_groups) *q8_groups = groups;
@@ -1292,8 +1479,25 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
         if (demand < n) {
             const auto& map = impl_->window->physical;
-            for (size_t i = 0; i < n; ++i)
-                impl_->decode(raw + map[i] * impl_->rb, out + i * PLE_HEAD_DIM);
+            if constexpr (swift_ple_geometry(core::kCompiledGeometry)) {
+                // Fresh compact demand uses first-occurrence order, so
+                // owners are assigned before any alias can refer to them.
+                uint16_t first[Impl::Window::capacity];
+                size_t seen = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    float* dst = out + i * PLE_HEAD_DIM;
+                    if (map[i] == seen) {
+                        first[seen++] = uint16_t(i);
+                        impl_->decode(raw + map[i] * impl_->rb, dst);
+                    } else {
+                        std::memcpy(dst, out + first[map[i]] * PLE_HEAD_DIM, PLE_HEAD_DIM * sizeof(float));
+                    }
+                }
+                impl_->window->decoded_once += n - demand;
+            } else {
+                for (size_t i = 0; i < n; ++i)
+                    impl_->decode(raw + map[i] * impl_->rb, out + i * PLE_HEAD_DIM);
+            }
             impl_->window->saved += n - demand;
         } else {
             decode_raw_rows(0, n, raw);
@@ -1476,6 +1680,11 @@ std::string PleTable::io_report() const {
     if (impl_->window && impl_->window->saved && n > 0 && n < (int) sizeof buf) {
         const int added = std::snprintf(buf + n, sizeof buf - (size_t) n, ", R21 saved=%llu rows",
                                         (unsigned long long) impl_->window->saved);
+        if (added > 0) n += added;
+    }
+    if (impl_->window && impl_->window->decoded_once && n > 0 && n < (int) sizeof buf) {
+        const int added = std::snprintf(buf + n, sizeof buf - (size_t) n, ", Q8 dequant skipped=%llu rows",
+                                        (unsigned long long) impl_->window->decoded_once);
         if (added > 0) n += added;
     }
     if (impl_->resident_rows && n > 0 && n < (int) sizeof buf) {

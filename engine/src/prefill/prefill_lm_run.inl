@@ -152,6 +152,24 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     if (const int mode = moe_metadata_mode(std::getenv("STRATA_PF_LM_CSR_COMPACT"));
         mode >= 0 && !m.pp && LB == 0 && LE == L && moe_metadata_gfx1101()) lm_csr_mode = mode;
 #endif
+    int lm_byte_mode = -1, lm_gate_mode = -1, lm_h11p_mode = -1;
+    bool lm_swift_probe = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const int byte_request = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_ID8"));
+    const int gate_request = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_LM_GATE"));
+    const int h11p_request = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_LM_H11P"));
+    if ((byte_request >= 0 || gate_request >= 0 || h11p_request >= 0) &&
+        !m.pp && LB == 0 && LE == L && N == 2048 && K == 8 && NEr == 256 &&
+        strata::kernels::cpu::is_swift_iq3_xxs(lay, g) && moe_metadata_gfx1101()) {
+        lm_byte_mode = byte_request;
+        lm_gate_mode = gate_request;
+        if (kFF == 512 && !m.fused_bufs && !m.group_cap && lb.xa == nullptr &&
+            m.Hh && m.GU && m.Dm && lb.mixed_h && fused::h11p_wanted())
+            lm_h11p_mode = h11p_request;
+        lm_swift_probe = moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1;
+    }
+    const bool lm_wave8 = lm_byte_mode == 1 && moe_metadata_mode(std::getenv("STRATA_PF_MOE_ROUTE_WAVE8")) == 1;
+#endif
     // The compact admission above also checks device and pipeline topology.
     const int lm_weight_mode = lm_csr_mode == 1
         ? moe_metadata_mode(std::getenv("STRATA_PF_LM_DEVICE_WEIGHTS")) : -1;
@@ -239,6 +257,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int64_t tap_super_rows = Sn - tap_s0;
         if (tap_on && tap_super_rows > tap_cap_) { err = "prefill: the DFlash2 tap staging is smaller than the super-chunk's tapped rows"; return false; }
 #endif
+        // Every sub-chunk and the host reader must agree on one byte stride.
+        const bool lm_byte_ids = lm_byte_mode == 1 && Sn > 0 && Sn <= INT32_MAX / 8 && Sn <= lb.S;
         const int64_t nc = (int64_t) subs.size();
         const bool keep_hc_up_views = lb.hc_ffn_up && nc > 1;
         if (lb.qsa_steps_probe) step_chunks += uint64_t(nc);
@@ -558,14 +578,32 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                         pt.mark(kPfRouter, cs);
                         if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
-                        route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                        if (lm_byte_ids)
+                            moe_route_swift_bytes(m.logits, reinterpret_cast<uint8_t*>(lb.ids) + t0 * K,
+                                                  lb.w + t0 * K, T, lm_wave8, cs);
+                        else
+#endif
+                            route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
                         if (!native_shared_gate_up(m.gemm, wsg, wsu, m.mixed_h, m.sgate, m.sup, m.sh_h,
                                                    T, v, cs, err, l, p0)) return false;
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                         if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
-                        moe_shared_init(m.shared, m.sg, acc, T, cs);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                        const bool gate_ok = lm_gate_mode >= 0 && T > 0 && T <= INT32_MAX / 8 &&
+                            !((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(acc)) & 15);
+                        if (gate_ok && lm_gate_mode == 1)
+                            moe_swift_shared_init(m.shared, m.sg, acc, T, cs);
+                        else
+#endif
+                            moe_shared_init(m.shared, m.sg, acc, T, cs);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                        if (lm_swift_probe && gate_ok)
+                            std::fprintf(stderr, "strata prefill: Swift LM gate mode=%d layer=%lld pos=%lld rows=%lld\n",
+                                         lm_gate_mode, (long long) l, (long long) p0, (long long) T);
+#endif
                         break;
                     }
                     const core::WeightRef* wnn = nullptr;
@@ -593,7 +631,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             }
             ms_attn += ms_since(ta);
             if (l == LE) break;
-            if (!lm_experts(l, Sn)) return false;
+            if (!lm_experts(l, Sn, lm_byte_ids)) return false;
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_on && tap_super_rows > 0) {

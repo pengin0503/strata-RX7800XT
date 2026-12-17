@@ -231,6 +231,25 @@ print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 
 
 
 class SwiftBench(SwiftFiles):
+    def test_relative_benchmark_executable_uses_the_validated_cwd_file(self):
+        args = bench.parse_args(self.args + ["--binary", "./strata"])
+        self.assertEqual(bench.command(args, "A")[0], str(Path("strata").absolute()))
+
+    def test_draft_projection_rechecks_replacement_and_vocabulary(self):
+        path = self.paths["vocab"]
+        cache = {}
+        def count(n):
+            return bench.cached_projection(("draft", n), path, bench.input_stamp(path), cache,
+                                           lambda: bench.draft_count(path, n))
+        self.assertEqual(count(4), 4)
+        with self.assertRaises(ValueError):
+            count(3)
+        other = path.with_name("changed-vocab")
+        other.write_bytes(path.read_bytes())
+        other.replace(path)
+        with self.assertRaises(ValueError):
+            count(4)
+
     def test_uniform_cache_budget_is_separate_from_actual_layer_slots(self):
         args = bench.parse_args(self.args + ["--arm", "gdn-conv-bundle",
                                             "--uniform-slot-budget", "5400", "--expert-cache-slots", "6160"])
@@ -735,6 +754,27 @@ class SwiftBench(SwiftFiles):
         for arm, variable in (("qsa-rope-share", "PF_QSA_ROPE_SHARE"), ("qsa-index-tail", "PF_QSA_INDEX_TAIL")):
             a, b = bench.arm_env(arm)
             self.assertEqual(b, a | {"STRATA_" + variable: "1"})
+
+    def test_swift_index_wave_requires_complete_and_exclusive_dispatch(self):
+        prefix = "strata prefill: KV comparison chunks=8191,2,1\n"
+        def marker(mode):
+            return [f"strata prefill: Swift QSA index wave mode={mode} layer={layer} pos={pos} rows={rows} blocks={count}"
+                    for pos, rows, count in ((0, 8191, 2047), (8191, 2, 1)) for layer in range(3, 40, 4)]
+        read = lambda side, log: bench.swift_index_wave_evidence(prefix + "\n".join(log), side, 8195)
+        a, b = marker(0), marker(1)
+        self.assertEqual(read("A", a), read("B", b))
+        for bad in ([], a, b[:-1], b + b[:1], [b[0].replace("2047", "2048"), *b[1:]],
+                    [b[0].replace("layer=3", "layer=4"), *b[1:]], [*b, "strata prefill: QSA indexer tail mode=1"],
+                    [*b, b[0] + " extra"]):
+            with self.assertRaises(ValueError):
+                read("B", bad)
+        a_env, b_env = bench.arm_env("qsa-index-wave")
+        self.assertEqual(b_env, a_env | {"STRATA_SWIFT_QSA_INDEX_WAVE": "1"})
+        self.assertEqual(a_env["STRATA_SWIFT_QSA_INDEX_WAVE"], "0")
+        self.assertEqual(a_env["STRATA_INDEXER_PER_TOKEN"], "0")
+        self.assertNotIn("STRATA_PF_QSA_INDEX_TAIL", a_env)
+        with self.assertRaisesRegex(ValueError, "clean timing"):
+            bench.validate(SimpleNamespace(arm="qsa-index-wave", expert_cache_slots=40, decode_bin_tokens=1))
 
     def test_hc_down_q8_requires_mirror_on_both_sides_and_completion_on_b_only(self):
         arm = "hc-input-down-q8"

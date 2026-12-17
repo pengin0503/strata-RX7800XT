@@ -68,6 +68,8 @@ size_t group_bytes(int64_t n, int n_expert);
 // words. Use the same device capability cache as the grouping scan.
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 int h11p_pair_group_mode(int n_expert);
+// As group() with K=8, E=256; only the router ID input has compact storage.
+bool group_swift_bytes(const uint8_t* ids, int64_t n, void* scratch, int32_t* slot, int32_t* src, void* stream);
 #endif
 
 /// x [rows][cols] FP32 -> `xa` (act_bytes(rows, cols)).

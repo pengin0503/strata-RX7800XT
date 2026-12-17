@@ -130,6 +130,35 @@ class Cp2Tests(unittest.TestCase):
             def run(mode):
                 subprocess.run([exe, src, dst, mode], check=True, timeout=10)
 
+            # Exercise native Swift metadata in the same production-linked
+            # fixture; no model weights, CP2 conversion or payload required.
+            meta = Path(td) / "meta.gguf"
+            def field(name, data, fmt="Q", typ=10):
+                key = ("qwen4exp.ple." + name).encode()
+                encoded = struct.pack("<Q", len(key)) + key
+                if data is None:
+                    return encoded + struct.pack("<II", 4, 1)
+                return encoded + struct.pack("<IIQ", 9, typ, len(data)) + struct.pack("<" + fmt * len(data), *data)
+
+            def check_meta(mode, *fields):
+                data = struct.pack("<4sIQQ", b"GGUF", 3, 0, len(fields)) + b"".join(fields)
+                meta.write_bytes(data + bytes(-len(data) % 32))
+                subprocess.run([exe, meta, dst, mode], check=True, timeout=10)
+
+            mult = field("layer_multipliers", [2**64 - 1, 123, 456])
+            vocab = field("head_vocab_sizes", [2] * 16, "I", 4)
+            offsets = field("head_offsets", [0] * 15 + [2**32 - 2])
+            check_meta("meta_absent")
+            check_meta("meta_ok", mult, vocab, offsets)
+            check_meta("meta_bad", mult, offsets)
+            check_meta("meta_bad", field("layer_multipliers", None))
+            check_meta("meta_bad", field("layer_multipliers", [1, 2, 3], "f", 6), vocab, offsets)
+            check_meta("meta_bad", field("layer_multipliers", [1, 2]), vocab, offsets)
+            for value in (0, 3, 2**64 - 1):
+                check_meta("meta_bad", mult, field("head_vocab_sizes", [2] * 15 + [value]), offsets)
+            for value in (2**32, 2**64 - 1):
+                check_meta("meta_bad", mult, vocab, field("head_offsets", [0] * 15 + [value]))
+
             run("ok")
             run("mmap")
             run("budget")

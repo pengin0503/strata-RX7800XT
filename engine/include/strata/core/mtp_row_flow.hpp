@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cstring>
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/mtp_pair_layout.hpp"
@@ -50,6 +52,30 @@ void mtp_unfused_projections(unsigned mask, int count, Project project) {
     for (int i = 0; i < count; ++i)
         if (!(mask & (1u << i))) project(i);
 }
+
+// A prefill group contains no neural continuation. Reuse the existing
+// serial Wave32 producer with steps=1: write exactly rows front records
+// and no tail records. E-4 concatenates [base, 1, ids...] for each group;
+// the mapped path stages the same fields in its two existing buffers.
+struct MtpPrefillPacket {
+    int chunk;
+    constexpr int64_t words(int64_t n) const {
+        return chunk < 2 || chunk > 8 || n < 0 || n > INT32_MAX ? -1 : n + 2 * ((n+chunk-1)/chunk);
+    }
+    constexpr int64_t offset(int64_t first) const { return first + 2*(first/chunk); }
+    static void stage(int32_t* base, int32_t* ids, const int32_t* src, int rows, int32_t cell) {
+        base[0] = cell;
+        base[1] = 1;
+        std::copy_n(src, rows, ids);
+    }
+    void encode(int32_t* dst, const int32_t* src, int64_t n, int64_t cell) const {
+        for (int64_t i=0; i<n; i+=chunk) {
+            const int count = (int)std::min<int64_t>(chunk,n-i);
+            stage(dst, dst+2, src+i, count, (int32_t)(cell+i));
+            dst += 2 + count;
+        }
+    }
+};
 
 // The old prefill loop skipped only whole groups whose end was <= floor.
 // Keep that partition (including a partial group crossing the floor) so

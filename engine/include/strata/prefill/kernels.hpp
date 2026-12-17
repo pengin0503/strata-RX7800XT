@@ -154,6 +154,10 @@ void moe_combine(const float* D, const int32_t* slot, const float* w, const floa
 /// moe_combine with the expert rows as FP16 (2,560 halves a row, fused::dm_f16_used()); shared and bo 16-byte aligned.
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 bool moe_metadata_gfx1101();
+// Native Swift only: 256 experts, K=8, Wave32. One byte per selected ID,
+// original FP32 probabilities, and no change to the rank/tie order.
+void moe_route_swift_bytes(const float* logits, uint8_t* ids, float* weights, int64_t T, bool wave8, void* stream);
+void moe_swift_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream);
 /// Compact layer-major CSR: ordered[j] = 8 * local_row + router_rank.
 /// The FP32 weight table stays in device memory, indexed by token and rank.
 /// gfx1101 only; hidden 2048, K=8, Dm/acc 16-byte aligned.

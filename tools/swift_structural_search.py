@@ -154,6 +154,27 @@ def check_samples(arm, runs, *, at_cap=False, reference=None):
                 require(r['pcie_experts_per_layer'] > 0, 'missing PCIe work')
 
 
+def match_schedule(runtime, arm, key, sample):
+    """A late-bin speedup cannot substitute a different proposal or bin workload."""
+    if key not in ('long8', 'trace8'):
+        return
+    schedules = runtime.setdefault('long8_schedule_sha256', {})
+    fields = ('output_sha256_le_i32', 'prefill_chunks', 'expert_placement', 'speculation', 'accepted_per_round')
+    digest = queue.sha(queue.canonical({k: sample[k] for k in fields}))
+    if key == 'long8':
+        schedules.setdefault(arm, digest)
+    require(schedules.get(arm) == digest, 'traced and clean 8K schedules differ or missing clean control')
+    if key == 'trace8':
+        # Boundaries can move by up to two tokens with an identical aggregate
+        # acceptance histogram. Exclude only the actual timing fields.
+        workload = [(b['first_token'], b['last_token'], b['tokens'], b['rounds'],
+                     [{k: v for k, v in window.items() if k != 'round_us'}
+                      for window in b['verify_work']['by_window']]) for b in sample['decode_bins']]
+        digest = queue.sha(queue.canonical(workload))
+        require(runtime.setdefault('trace_work_sha256', {}).setdefault(arm, digest) == digest,
+                'trace bins have different boundaries or verifier work')
+
+
 def paths_for(a):
     return {k: getattr(a, k) for k in ('ja', 'code', 'needle', 'fresh8', 'long')}
 
@@ -161,7 +182,7 @@ def paths_for(a):
 def runner_hash():
     return queue.sha(queue.canonical({'queue_dependencies': queue.runner_digest(), **{
         p.name: bench.sha(p) for p in (Path(__file__), Path(long_suite.__file__), Path(stability.__file__),
-                                      Path(queue.__file__), queue.RUNNER.parents[1] / 'terminal/tools/strata_tokenizer.py')}}))
+                                      queue.RUNNER.parents[1] / 'terminal/tools/strata_tokenizer.py')}}))
 
 
 def prepare(a):
@@ -171,7 +192,7 @@ def prepare(a):
     require(stability.DEVICE.fullmatch(a.card), 'expected cardN')
     for key in (*queue.ASSETS, *paths_for(a), 'receipt_root', 'inplace_receipt'):
         setattr(a, key, getattr(a, key).absolute())
-    cache = dict(hash_cache={}, prompt_cache={}, header_cache={})
+    cache = dict(hash_cache={}, prompt_cache={}, header_cache={}, prompt_identity_cache={})
     paths = paths_for(a)
     stamps, vocab, draft, _ = bench.validate_assets(a, paths.values(), arms[0],
         hash_cache=cache['hash_cache'], header_cache=cache['header_cache'])
@@ -183,7 +204,9 @@ def prepare(a):
     for key, length in LENGTHS.items():
         require(len(ids[key]) == length, f'need exactly {length} IDs for {key}')
     require(all(len(ids[key]) <= 2048 for key in ('ja', 'code')), 'short JA and code controls required')
-    prompt_hashes = {k: bench.prompt_digest(v) for k, v in ids.items()}
+    prompt_hashes = {k: bench.cached_prompt_identity(
+        paths[k], stamps[paths[k]], v, len(v) >= 8192, cache['prompt_identity_cache'])[0]
+        for k, v in ids.items()}
     require(len(set(prompt_hashes.values())) == len(ids), 'duplicate prompt IDs')
     require(tuple(ids['long'][-4:]) == long_suite.THINK or tuple(ids['long'][-5:]) == long_suite.THINK + (198,),
             'long input needs an open Qwen4 thinking turn')
@@ -256,6 +279,7 @@ def measure(job, key, plan, stamps, cache, ids, decode, runtime, reference, unch
         if not quality:
             check_samples(job.arm, (metrics,), reference=timed[0] if timed else None,
                           at_cap=prompt_n + job.max_new == job.max_context)
+            match_schedule(runtime, job.arm, key, metrics)
             timed.append(metrics)
 
     unchanged()

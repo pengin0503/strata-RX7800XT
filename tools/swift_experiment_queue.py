@@ -122,7 +122,9 @@ def execute_one(root, key, plans, launch):
             report = json.loads(raw)
             require(report['status'] == 'measured; not a promotion gate', 'incomplete measurement')
             require(snapshot(report) == snapshot(plans[case]), 'measurement differs from preflight')
-            inspect(report, case, require_needle=False)
+            normalized, _, _ = inspect(report, case, require_needle=False)
+            observed = {k: normalized[k] for k in ('native_gpu', 'swap')}
+            require(state.setdefault('observed', observed) == observed, 'GPU or swap changed between cases')
             state['reports'][case] = sha(raw)
             write_state(state_path, state)
         state['state'] = 'pending-needle'
@@ -161,7 +163,8 @@ def finalize(root, key, evidence):
 
 def manifest(path):
     m = read_json(path)
-    require(set(m) <= {'assets', 'prompts', 'arms', 'max_context', 'repeats', 'vram_profile'},
+    require(set(m) <= {'assets', 'prompts', 'arms', 'max_context', 'repeats', 'vram_profile',
+                       'mtp_expert_layout', 'inplace_receipt', 'receipt_root'},
             'unknown manifest field')
     require(set(m['assets']) == set(ASSETS) and set(m['prompts']) == set(CASES), 'missing assets/prompts')
     for section in ('assets', 'prompts'):
@@ -173,6 +176,15 @@ def manifest(path):
             m[section][name] = str(resolved)
     require(type(m['arms']) is list and 0 < len(m['arms']) <= len(ARMS) and
             len(set(m['arms'])) == len(m['arms']) and set(m['arms']) <= ARMS, 'unsupported or duplicate arms')
+    m.setdefault('mtp_expert_layout', 'q4-0')
+    require(m['mtp_expert_layout'] in ('q4-0', 'q4-k'), 'unsupported Swift MTP layout')
+    require(('inplace_receipt' in m) == ('receipt_root' in m), 'in-place receipt/root must be paired')
+    if 'inplace_receipt' in m:
+        for name in ('inplace_receipt', 'receipt_root'):
+            require(isinstance(m[name], str) and m[name], 'invalid receipt path')
+            value = (path.parent / m[name]).resolve(strict=True)
+            require(value.is_file() if name == 'inplace_receipt' else value.is_dir(), 'wrong receipt path')
+            m[name] = str(value)
     m.setdefault('max_context', 32768); m.setdefault('repeats', 3); m.setdefault('vram_profile', 'display')
     require(type(m['max_context']) is int and 32768 <= m['max_context'] <= 1048576, 'invalid max context')
     require(type(m['repeats']) is int and 3 <= m['repeats'] <= 9, 'invalid repeats')
@@ -181,7 +193,10 @@ def manifest(path):
 
 
 def command(m, arm, case, out):
-    return [sys.executable, str(RUNNER), *(v for k in ASSETS for v in ('--'+k, m['assets'][k])),
+    receipt = (['--inplace-receipt', m['inplace_receipt'], '--receipt-root', m['receipt_root']]
+               if 'inplace_receipt' in m else [])
+    return [sys.executable, str(RUNNER), '--campaign-proof', '--mtp-expert-layout', m['mtp_expert_layout'], *receipt,
+            *(v for k in ASSETS for v in ('--'+k, m['assets'][k])),
             '--arm', arm, '--tokens', m['prompts'][case], '--out', str(out), '--max-new', str(OUTPUT_TOKENS),
             '--max-context', str(m['max_context']), '--repeats', str(m['repeats']),
             '--vram-profile', m['vram_profile']]
@@ -190,7 +205,7 @@ def command(m, arm, case, out):
 def runner_digest():
     # Dispatch parsing and asset validation affect eligibility just as much
     # as changes to the runner itself. Do not resume across mixed revisions.
-    paths = [RUNNER, RUNNER.parents[1] / 'terminal/tools/gguf_reader.py',
+    paths = [Path(__file__), RUNNER, RUNNER.parents[1] / 'terminal/tools/gguf_reader.py',
              *(RUNNER.with_name(n) for n in ('swift_campaign.py', 'swift_spec_depth.py',
                                              'swift_vram_profile.py', 'verify_kld_gate.py'))]
     return sha(canonical({p.name: sha(p.read_bytes()) for p in paths}))
@@ -265,9 +280,11 @@ def main(argv=None):
             # One invocation-local hash cache across dry runs only. Pin even
             # metadata-only assets and all prompts, including other cases.
             assets = SimpleNamespace(**{k: Path(v) for k, v in m['assets'].items()})
+            if 'inplace_receipt' in m:
+                assets.inplace_receipt = Path(m['inplace_receipt'])
             files = bench.input_files(assets, map(Path, m['prompts'].values()))
             stamps = {p: bench.input_stamp(p) for p in files}
-            cache, header_cache, prompt_cache = {}, {}, {}
+            cache, header_cache, prompt_cache, identity_cache = {}, {}, {}, {}
 
             def unchanged():
                 require(runner_digest() == runner_sha, 'runner changed')
@@ -277,7 +294,7 @@ def main(argv=None):
             def preflight(argv):
                 args = bench.parse_args(argv[2:] + ['--dry-run'])
                 plan, _ = bench.run(args, hash_cache=cache, header_cache=header_cache,
-                                    prompt_cache=prompt_cache, pinned_inputs=stamps)
+                                    prompt_cache=prompt_cache, pinned_inputs=stamps, prompt_identity_cache=identity_cache)
                 unchanged()
                 return plan
 

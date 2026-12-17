@@ -154,12 +154,16 @@ public:
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
+    int kv_heads() const { return NKV_; }
+    int ring_layers() const { return L_; }
+    int context_window() const { return window_; }
+    int ring_epoch() const { return epoch_; }
     int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
     const std::vector<int>& tap_layers() const { return taps_; }
     cudaStream_t stream() const { return cs_; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
     bool debug_rows(std::vector<float>& rows, std::string& err);
-    /// Tests: the whole ring as it is now (layer-major: per layer K then V, each [8 heads][kRing slots][128]) and its slot tags (epoch << 32 | position, -1 none).
+    /// Tests: the whole ring as it is now (layer-major: per layer K then V, each [kv_heads()][kRing slots][128]) and its slot tags (epoch << 32 | position, -1 none).
     bool debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err);
 
     double ms_draft = 0, ms_gpu = 0, ms_ctx = 0, ms_capture = 0;
@@ -256,6 +260,11 @@ private:
     // ---- ring log (see begin_request)
     using Lineage = Df2HostLog;
     int context_tail_mode_ = -1;
+    int context_grid_mode_ = -1;
+    bool swift_context_grid_enabled() const;
+    bool context_grid_probe_ = false;
+    // Return number of KV projection grids actually issued (excluding short stock tails).
+    int batch_context_kv(const int32_t* pos, int rows, const uint8_t* q, const float* scales, bool grid);
     bool context_tail_probe_ = false;
     Lineage cur_;                                         ///< the lineage the ring belongs to
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last

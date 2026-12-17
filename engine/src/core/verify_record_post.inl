@@ -509,7 +509,7 @@
                 if (head_->is_split() && T <= head_->max_split_t()) {
                     head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, mmvq_il, arg_scratch_, m_out_ + h0,
                                             nf_dst, cs);
-                } else if (head_->head_screen_2bit() != nullptr && HT <= 6 && !logits_dump &&
+                } else if (head_->head_screen_2bit() != nullptr && HT <= 8 && !logits_dump &&
                            !lora_ready && argmax_wanted &&
                            (sampling_.greedy || sampling_.temperature <= 0.f) &&
                            strata::kernels::head_screen_2bit_argmax(

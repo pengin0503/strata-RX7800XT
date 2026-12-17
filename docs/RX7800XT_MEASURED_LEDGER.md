@@ -1,8 +1,8 @@
 # RX 7800 XT (`gfx1101`) Measured Optimization Ledger (Wins, Failures & Traps)
 
-**Last Updated:** 2026-12-06 (through Step 17)  
-**Active Consolidated Branch:** `rx7800xt-opt` (PR #10–#19, Wave 25, Track 1–4 audited, integrated & measured)  
-**Target Machine (Stock-Clocked, No OC):** Windows 11 · Ryzen 7 9700X (8C/16T Zen 5 AVX-512, iGPU display) · 32 GB DDR5-5600 · Radeon RX 7800 XT (`gfx1101`, 60 CUs, 16 GB VRAM, **Safe HIP Cap `14848 MiB` / `14.50 GiB`**)
+**Last Updated:** 2026-12-17 (Session 6 — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101`)  
+**Active Consolidated Branch:** `rx7800xt-opt`  
+**Active Target Machine (Stock-Clocked, No OC):** Ubuntu 24.04.5 LTS · Ryzen 7 9700X (8C/16T Zen 5 AVX-512) · 32 GB DDR5-5600 · Radeon RX 7800 XT (`gfx1101`, 60 CUs, 16 GB VRAM, Display `15360 MiB` / Headless `15872 MiB`; historical Win11 `14848 MiB` preserved below as separate reference)
 
 > **Purpose:** Single source of truth for `agy` and future optimization sessions. Every entry below is backed by real silicon measurements on the target PC or verified upstream data. **Update this ledger after every real-hardware run (both wins and failures).**
 
@@ -1077,4 +1077,35 @@ Base `d84d2d5b5`, Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`gfx1101`, `manual` + `pp_
   `STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_HIP_GRAPH=1 STRATA_VRAM_FIT_MODE=cap STRATA_PREFILL_CPU_SHARE=0 STRATA_SH_STREAM=1 STRATA_EXP_MODE_DEC=8 STRATA_DECODE_MEGA_FUSE=1 STRATA_QSA_DECODE_PERMLANE=1 STRATA_GDN_STATE_VEC2=1 STRATA_FUSE_DENSE_PROJ=1 STRATA_MTP_Q4_PACKED=1 STRATA_GDN_ROLLING_COMMIT=1 STRATA_GDN_FUSE_HISTORY=1 STRATA_GU_LDS_LOWVGPR=2 STRATA_GU_FUSED_OCC=4 STRATA_FETCH_REBASE=1 STRATA_FUSE_HITS=1 STRATA_MOE_RANK_DIRECT=1 STRATA_HEAD_SCREEN_2BIT=1 STRATA_FUSE_ROUTER_PLAN=1 STRATA_GR_BF16_FUSED=1` (plus `STRATA_PF_*` prefill switches).
 - **CI & Formal Verification:** `~/.elan/bin/lean proofs/lean/StrataOptProofs.lean` (**22/22 theorems PASS, 0 errors, 0 `sorry`**), `python3 tools/ci_hardware_free_all.py --quick` (**8/8 PASS**).
 - **Remaining Gap to First-Target Spec (`260` plain / `1,000` spec / `12,000` 8K prefill / `1M` ctx):** Spec decode reached **`194.44 tok/s` Code / `168.65 tok/s` JA** (`12.34–12.42 ms/rnd`, `5.14×` below `1,000 tok/s`). Next session must run pending **32K Needle 3/3**, **Plain `T=1` decode** (`--spec 5 --suffix-draft 0 --mtp-max-t 1` without `--mtp`), **18-task quality evaluation** (`tools/task_quality_harness.py`), fresh **`rocprofv3`** trace, then test **Heretic/Agent-matched DFlash2 drafters** (`dari-ai/Qwen4-35B-A3B-DFlash2-Agent` / `BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2`), **Compact Exact-Q8 HC Up** (`-150 MiB` net VRAM), **8K prefill**, and **headless iGPU (`15872 MiB`)**.
+
+## 2026-12-17 Session 6 — HEAD (`33e1e530b`) Build Fixes, NT Streaming Load Recovery, `head_screen_2bit` `T <= 8`, & `T=1..6` Fused Compact Exact-Q8 HC Up → **`226.83 tok/s` (peak `230.27`) Code / `174.30 tok/s` (peak `177.91`) JA** on DFlash2 Q4 (Linux Display `15360 MiB`, `COMPUTE`)
+
+Base `33e1e530b` (34 external commits after `e68bcc443` including R44–R60 and upstream 0.2.33 DFlash2 tap fix `6b4b23430`), Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`gfx1101`, `manual` + `pp_power_profile_mode=5 COMPUTE`), display on RX 7800 XT (`STRATA_HIP_SAFE_CAP_MIB=15360`, idle VRAM `~992 MiB`), `MemorySwapMax=0`, `SWAP: 0 0` (`0-SSD PASS`), `10,240/10,240` ALL-RESIDENT (`PCIe 0.00/L`).
+
+### 1. Root-Cause Fixes & Structural Upgrades
+1. **HIP Build Fixes (`33e1e530b`):** Fixed two R56–R60 compile errors on ROCm 10.2 (`verify_record.inl:619` `const auto* const up_fp16_p` → `const bool up_fp16_p`; `prefill_init.inl:661` shadowing `const bool off` → `batch_off`).
+2. **`rocprofv3` Regression Audit (S5 `e68bcc443` vs unfixed HEAD `33e1e530b`):** Strict alternating 3-run A/B exposed `-2.23%` Code (`193.99 → 189.67`) / `-2.37%` JA (`167.35 → 163.38`) regression on MTP. `rocprofv3` proved HEAD had **`-250 us/r` real wins** (`bf16_f32_mmvf_rows` DPP `-110 us/r`, `native_gu_fused<21>` `-53 us/r`, `rdna_kq` `-24 us/r`, `head_screen_2bit` `-24 us/r`, `native_mmvq` `-22 us/r`) masked by **`+310+ us/r` regression** from R44–R51 removing `__builtin_nontemporal_load` in `>64 MiB` streaming weight kernels (`rdna_gr_bf16_fused` `+174.3 us/r` + MALL eviction across `native_small_mmvq`, `down_lds`, `gdn`).
+3. **Restored Aligned NT Streaming Loads (`rdna_gr.cu`, `mtp_q4_packed.cuh`, `head_screen_2bit.cu`, `dflash2_kernels.cuh`):** Recovered MTP per-round latency to **`12.18–12.29 ms/r`** (`-0.18 to -0.24 ms/r` faster than Session 5!) and cut DFlash2 `gemm4_rows_kernel` **`611.3 → 450.1 us/r` (`-26.4%`)**.
+4. **Fixed `head_screen_2bit` `HT <= 6` → `HT <= 8` (`verify_record_post.inl:512`):** Eliminated the **`6,951.6 us/r` (`-7.0 ms/r`)** PCIe fallback cliff on `T=7..8` (`DF2 cap8` Code jumped **`147.05 → 208.74 tok/s` (`+41.9%`)**).
+5. **Extended `STRATA_HC_MTP_COMPACT_Q8=1` (`-150 MiB` net VRAM, `ΔKLD=0`) to DFlash2 (`generate_cli.hpp:268`) & Fused `rdna_gr_bf16_fused` for `T=1..6` (`rdna_gr.cu`, per-`T` LDS-safe blocks: `72` for `T<=5`, `48` for `T=6`):** Cut `T=6` HC **`1,603.9 → 1,420.4 us/r` (`-183.5 us/r`)**, lifted Plain `T=1` Compact Q8 **`113.14 → 115.84 tok/s`** (`free=2,128 MiB`), and lifted DFlash2 `cap6` to **`226.83` median (peak `230.27`) Code / `174.30` median (peak `177.91`) JA** with **`1,652–1,668 MiB` free VRAM**.
+
+### 2. Real-Hardware Verified Results (Linux Display `15360 MiB`, `COMPUTE`, `SWAP: 0 0`)
+
+| Benchmark (`10,240/10,240` ALL-RESIDENT, `PCIe 0.00/L`) | Session 5 (`e68bcc443`) | **Session 6 Verified Result** | Free VRAM | Parity / Gate |
+|---|---:|---:|---:|---|
+| **DFlash2 Q4 `cap6` Code (`conf=0.35`, 3-run median)** | `187.59 tok/s` | **`226.83 tok/s`** (peak **`230.27`**, `15.44–15.67 ms/r`, `tpr=3.60`) | **`1,668 MiB`** | 3/3 exact `61bcc77b1d8b` (`+16.7%` vs S5 MTP, `+40.9%` vs Win11) |
+| **DFlash2 Q4 `cap6` JA (`conf=0.45`, 3-run median)** | — | **`174.30 tok/s`** (peak **`177.91`**, `12.51–12.77 ms/r`, `tpr=2.25`) | **`1,668 MiB`** | 3/3 exact `c67eb09961d5` (`conf=0.35`: med `170.71`, peak `174.25`) |
+| **DFlash2 Q4 `cap8` Code / JA** | — | **`208.74`** / **`173.80 tok/s`** (`+41.9%` vs pre-fix `147.05`) | **`1,644–1,660 MiB`** | `HT <= 8` `head_screen_2bit` active |
+| **MTP `spec 3` Code / JA (`CQ8F`, 3-run median)** | `193.99` / `167.35` (`12.45/12.44 ms/r`) | **`194.74`** (peak `194.94`, **`12.27 ms/r`**) / **`167.85`** (**`12.18 ms/r`**) | **`1,458 MiB`** | `+150 MiB` VRAM, `-0.18 to -0.24 ms/r` faster/round |
+| **Plain `T=1` Decode Code / JA (`CQ8F` + `FUSE_DENSE_T1=1`)** | `115.80` / `115.16` | **`115.84`** (`8.63 ms/tok`) / **`115.52`** (`8.66 ms/tok`) | **`2,112–2,128 MiB`** | Exact hash match, `+150 MiB` VRAM |
+| **32K Needle 3/3 (MTP / DFlash2 `cap6`)** | `130.40` (S4) | Prefill **`3,799.1–3,799.9`**, Decode **`136.38`** (MTP) / **`135.59`** (DF2) | **`1,264 / 1,448 MiB`** | **3/3 PASS** (`dd47845c8bde`, exact) |
+| **8K Fresh Prefill (`PF_GDN_AB=1 + PF_QSA_INDEX_TAIL=1`)** | `3,603.5 tok/s` | **`3,783.5 tok/s`** (chunk **`3,992.4 tok/s`**, **`+5.0%`**) | **`1,338+ MiB`** | Exact hash `c4f97c749cfd` |
+| **18-Task Quality Harness (`STRATA_HEAD_SCREEN_2BIT=1`)** | `16/18 GOLD` (`93.3`) | **`16/18 GOLD`** (`ja_score = 96.7 ≥ 93.3`, MTP wall `32.69 → 24.44s`) | — | Quality gate PASS |
+
+### 3. Confirmed Neutral / Rejected Opt-Ins Screened in Session 6 (Keep OFF)
+- **`STRATA_HC_EXACT_Q8_FUSED=1` (Exact-Q8 Down + Compact Up, `+20 MiB` net VRAM):** Even without GTT paging (`free = 1,482–1,958 MiB`), consistently slower than BF16 Down + Compact Up across all 6 cases (`115.84 → 115.13`, `194.68 → 191.51`, `230.27 → 223.95`, `174.25 → 173.47`) because Exact-Q8 Down unpack is VALU-bound on RDNA3. Keep OFF.
+- **`STRATA_MMVQ_NT_WEIGHTS=1` (`rdna_mmvq.cu` unaligned K-quant dense projections):** `-0.3 to -1.1 tok/s` across T=1, MTP, DF2. Keep OFF.
+- **`STRATA_GDN_STATE_VEC4=1`**, **`STRATA_HEAD_SCREEN_WAVE_RESCORE/WAVE_PICK/X_CACHE=1`**, **`STRATA_GR_FUSED_BLOCKS=60/90`**, **`STRATA_DF2_GEMM_TC=1`**, **`STRATA_PLE_BATCH_PREFETCH=1`**, **`STRATA_VERIFY_EARLY_PLE_FLAG=1`** (`-0.47 ms/r`), **`STRATA_PF_GEMM=0`** (`1,668 tok/s`): neutral or slower. Keep OFF.
+- **CI & Formal Verification:** `~/.elan/bin/lean proofs/lean/StrataOptProofs.lean` (`LEAN_OK`, 22/22 theorems), `python3 tools/ci_hardware_free_all.py --quick` (`8/8 PASS`).
+- **Remaining Gap to Theoretical-Limit Spec (`260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx`):** Plain `T=1` `115.84 tok/s` (`2.24×` gap), Spec `226.83` (peak `230.27`) Code / `174.30` (peak `177.91`) JA (`4.41×` gap), 8K Prefill `3,783.5 tok/s` (`3.17×` gap). Next highest-leverage fronts: (1) Heretic/Agent-matched DFlash2 drafters (`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`, `BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2` to push `tpr` `3.60 → 5.0+` = `300–450+ tok/s`), (2) 8K Prefill top-4 kernels (`native_h11p` `494.5 ms`, `pfg::kernel_bk64` `385.7 ms`, `gr_upmix+norm+hcdown` `378.0 ms`, `prompt_attn_wmma` `250.8 ms`), (3) `server.py` DFlash2 enablement for Qwen4 Swift, and (4) headless iGPU (`15872 MiB`) + native 1M context.
 

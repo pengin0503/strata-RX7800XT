@@ -616,10 +616,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             const float* s_up_v = wu[half]->q8_scale;
             const bool write_q8 = qcnt_ != nullptr;
             const bool write_q8_nat = write_q8 && half != 0 && native_experts_active;
-            const auto* const up_fp16_p = wu[half]->hc_fp16;
+            const bool up_fp16_p = wu[half]->hc_fp16;
             const auto* const up_eq8_p = wu[half]->hc_up_exact_q8;
             const auto* const down_eq8_p = wd[half]->hc_down_exact_q8;
-            const bool use_eq8_fused = eq8_fused_ok && n <= 4 && !q8_down_p && !q8_up_p && up_eq8_p && down_eq8_p;
+            const bool use_eq8_fused = eq8_fused_ok && n <= 6 && !q8_down_p && !q8_up_p && up_eq8_p && down_eq8_p;
             const bool use_up_exact = !use_eq8_fused && (n == 1 || !w_up_p) && up_eq8_p;
             for (int t = tb; t < te; ++t) {
                 FusedGrArgs& a = fa[t - tb];

@@ -181,17 +181,25 @@ __device__ __forceinline__ int dp4a_local(int a, int b, int c) {
 #endif
 }
 
-// RDNA3-safe weight/scale loaders: standard cached loads on HIP/AMD
-// (avoiding non-temporal L2/MALL bypass thrashing on gfx1101) and __ldg on CUDA targets.
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-__device__ __forceinline__ uint4 hs_load_cached_u4(const uint4* p) { return *p; }
-__device__ __forceinline__ uint16_t hs_load_cached_u16(const uint16_t* p) { return *p; }
+typedef uint32_t hs_u32x4 __attribute__((ext_vector_type(4)));
+
+// RDNA3 (gfx1101 / 64 MiB MALL): 2-bit vocabulary screen (~136.7 MiB) exceeds MALL;
+// nontemporal streaming loads prevent evicting hot KV/GDN state from MALL.
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__))
+__device__ __forceinline__ uint4 hs_ntload_u4(const uint4* p) {
+    const hs_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const hs_u32x4*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+__device__ __forceinline__ uint16_t hs_ntload_u16(const uint16_t* p) {
+    return __builtin_nontemporal_load(p);
+}
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+__device__ __forceinline__ uint4 hs_ntload_u4(const uint4* p) { return *p; }
+__device__ __forceinline__ uint16_t hs_ntload_u16(const uint16_t* p) { return *p; }
 #else
-__device__ __forceinline__ uint4 hs_load_cached_u4(const uint4* p) { return __ldg(p); }
-__device__ __forceinline__ uint16_t hs_load_cached_u16(const uint16_t* p) { return __ldg(p); }
+__device__ __forceinline__ uint4 hs_ntload_u4(const uint4* p) { return __ldg(p); }
+__device__ __forceinline__ uint16_t hs_ntload_u16(const uint16_t* p) { return __ldg(p); }
 #endif
-__device__ __forceinline__ uint4 hs_ntload_u4(const uint4* p) { return hs_load_cached_u4(p); }
-__device__ __forceinline__ uint16_t hs_ntload_u16(const uint16_t* p) { return hs_load_cached_u16(p); }
 
 // Stage 1: Zero-LUT, zero-bank-conflict 2-bit vocabulary screen for n_in = 2048 (32 groups of 64 = 64 Q8_1 blocks).
 // Weights are byte-striped 2-bit codes q in {0,1,2,3} representing symmetric levels (2*q - 3) in {-3,-1,+1,+3}.

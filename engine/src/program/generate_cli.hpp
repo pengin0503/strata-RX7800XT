@@ -265,7 +265,9 @@ struct Options {
     // After suffix expansion: e.g. --spec 3 --suffix-draft 3 may emit
     // T=5. No width clamp or policy override to make compact storage fit.
     bool permits_compact_mtp_window() const {
-        return !mtp.empty() && (draft.empty() || draft == "mtp") && !draft_auto && !spec_split && spec >= 2 && spec <= 8 &&
+        const bool mtp_ok = !mtp.empty() && (draft.empty() || draft == "mtp");
+        const bool df2_ok = draft == "dflash2" && !draft_model.empty() && draft_cap <= 8;
+        return (mtp_ok || df2_ok) && !draft_auto && !spec_split && spec >= 2 && spec <= 8 &&
             (mtp_max_t == 0 || (mtp_max_t >= 2 && mtp_max_t <= spec)) &&
             lookup_chain == 0 && lookup_max_t == 0 && pipeline_windows <= 0 &&
             spec_oracle.empty() && spec_follow.empty() && spec_corrupt == 0;

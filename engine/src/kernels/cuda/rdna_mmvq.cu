@@ -155,9 +155,10 @@ __device__ __forceinline__ uint4 ld128u(const uint8_t* p) {
     return v;
 }
 
-// RDNA3/RDNA4 (gfx11xx/gfx12xx) MALL-preserving cached weight loads so RX 7800 XT's 64 MiB
-// Infinity Cache is utilized without cache-bypass regressions. Alignment-safe for 2-byte aligned
-// 210B Q6_K and 34B Q8_0 offsets (Delta-KLD = 0.0).
+typedef uint32_t mmvq_u32x4 __attribute__((ext_vector_type(4)));
+
+// RDNA3/RDNA4 (gfx11xx/gfx12xx) weight loaders. When NT=true (opt-in STRATA_MMVQ_NT_WEIGHTS=1),
+// uses nontemporal streaming loads for large (>64 MiB MALL) dense matrices when aligned (Delta-KLD = 0.0).
 template <bool NT = false>
 __device__ __forceinline__ uint8_t ld8w(const uint8_t* p) {
     return *p;
@@ -170,16 +171,40 @@ __device__ __forceinline__ uint16_t ld16w(const uint8_t* p) {
 
 template <bool NT = false>
 __device__ __forceinline__ uint32_t ld32w(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__))
+    if constexpr (NT) {
+        if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u)
+            return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
+    }
+#endif
     return ld32u(p);
 }
 
 template <bool NT = false>
 __device__ __forceinline__ uint64_t ld64w(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__))
+    if constexpr (NT) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        if ((a & 7u) == 0u) return __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
+        if ((a & 3u) == 0u) {
+            const auto* q = reinterpret_cast<const uint32_t*>(p);
+            return uint64_t(__builtin_nontemporal_load(q)) | (uint64_t(__builtin_nontemporal_load(q + 1)) << 32);
+        }
+    }
+#endif
     return ld64u(p);
 }
 
 template <bool NT = false>
 __device__ __forceinline__ uint4 ld128w(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__))
+    if constexpr (NT) {
+        if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+            const mmvq_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const mmvq_u32x4*>(p));
+            return make_uint4(v[0], v[1], v[2], v[3]);
+        }
+    }
+#endif
     return ld128u(p);
 }
 

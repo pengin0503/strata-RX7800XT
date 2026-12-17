@@ -1,5 +1,20 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## Session 6 Update (2026-12-17) — **`226.83 tok/s` (peak `230.27`) Code / `174.30 tok/s` (peak `177.91`) JA** on DFlash2 Q4 `cap6`, **`194.74` / `167.85` MTP** (`12.18–12.27 ms/r`), **`115.84` Plain T=1**, **`3,783.5` 8K Prefill**, **32K Needle 3/3 PASS**, **18-Task `16/18 GOLD`**
+
+- **Completed (Lean 4 22/22 PASS, CI 8/8 PASS, `SWAP: 0 0`, `10,240/10,240` ALL-RESIDENT, `PCIe 0.00/L`):**
+  - Fixed two ROCm 10.2 build blockers from R56–R60 (`verify_record.inl:619`, `prefill_init.inl:661`).
+  - Restored aligned `__builtin_nontemporal_load` in `rdna_gr.cu`, `mtp_q4_packed.cuh`, `head_screen_2bit.cu`, and `dflash2_kernels.cuh` (eliminating the `+174–310 us/r` R44–R51 MALL-thrash regression and speeding up DFlash2 `gemm4_rows_kernel` `-26.4%`).
+  - Fixed `head_screen_2bit` dispatch limit `HT <= 6` → `HT <= 8` (`verify_record_post.inl:512`), eliminating the `6,951.6 us/r` PCIe fallback cliff (`DF2 cap8` Code jumped `147.05 → 208.74 tok/s`, `+41.9%`).
+  - Extended `STRATA_HC_MTP_COMPACT_Q8=1` (`-150 MiB` net VRAM, `ΔKLD=0`) to DFlash2 (`generate_cli.hpp:268`) and fused `rdna_gr_bf16_fused` across `T=1..6` (`72` blocks for `T<=5`, `48` blocks for `T=6`), setting new records across Plain `T=1` (`115.84 / 115.52 tok/s`, `2,128 MiB` free), MTP (`194.74 / 167.85 tok/s`, `12.18–12.27 ms/r`, `1,458 MiB` free), DFlash2 `cap6` (**`226.83` median / `230.27` peak Code**, **`174.30` median / `177.91` peak JA**, `1,668 MiB` free), 32K Needle 3/3 (`136.38` MTP / `135.59` DF2, `3/3 PASS`), 8K Fresh Prefill (`3,783.5 tok/s`, chunk `3,992.4`), and 18-Task Quality (`16/18 GOLD`, `ja_score=96.7`).
+  - Screened & rejected (keep OFF): `STRATA_HC_EXACT_Q8_FUSED=1` (Exact-Q8 Down VALU-bound), `STRATA_MMVQ_NT_WEIGHTS=1`, `STRATA_GDN_STATE_VEC4=1`, `STRATA_HEAD_SCREEN_WAVE_RESCORE/WAVE_PICK/X_CACHE=1`, `STRATA_DF2_GEMM_TC=1`, `STRATA_PLE_BATCH_PREFETCH=1`, `STRATA_VERIFY_EARLY_PLE_FLAG=1`.
+  - See [Session 6 ledger](RX7800XT_MEASURED_LEDGER.md#2026-12-17-session-6--head-33e1e530b-build-fixes-nt-streaming-load-recovery-head_screen_2bit-t--8--t16-fused-compact-exact-q8-hc-up--22683-toks-peak-23027-code--17430-toks-peak-17791-ja-on-dflash2-q4-linux-display-15360-mib-compute).
+- **Immediate Next Queue (driving toward `260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx` + coequal quality):**
+  1. **Heretic/Agent-Matched DFlash2 Drafters (`300–450+ tok/s`):** Download & convert `dari-ai/Qwen4-35B-A3B-DFlash2-Agent` and `BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2` (`terminal/tools/dflash2_pack.py --q4_0 --q4_0-selector`) to lift acceptance from `3.60 → 5.0+ tok/rnd` on `cap6`/`cap8`, and enable DFlash2 in `terminal/serve/server.py` for Swift Qwen4.
+  2. **8K Fresh Prefill (`3,783.5 → 12,000 tok/s`):** Attack the `rocprofv3`-proven top-4 prefill bottlenecks: `native_h11p_kernel` (`494.5 ms`, `23.9%`), `pfg::kernel_bk64` (`385.7 ms`, `18.6%`), `gr_upmix + gr_write_norm_rs + hcdown_silu` (`378.0 ms`, `18.2%`), and `prompt_attn_wmma_kernel` (`250.8 ms`, `12.1%`).
+  3. **Pure-GPU Decode (`115.84 → 260 plain` / `15.44 → <11 ms/r` at `T=6`):** Attack `rdna_kq_kernel` (`1,485 us/r`), `native_gu_fused<21>` + `down_lds<21>` (`1,840 us/r`), and `rdna_gr_bf16_fused<6>` (`1,420 us/r`).
+  4. **Headless iGPU (`15872 MiB`) & Native 1M Context:** Reclaim `+512 MiB` display VRAM and verify 96K / 192K / 256K → 1M context with Needle 3/3.
+
 ## Session 5 Update (2026-12-16) — **`194.44 tok/s` Code / `168.65 tok/s` JA** (100% Bit-Exact, 3-Run Median) via Zero-Spill 2-Bit `head_screen`, Multi-WGP `router_plan`, `72`-Block `rdna_gr_bf16_fused` & DFlash2 Bring-Up
 
 **R32 external ports (not measured):** Radiance, Plasm, llama.cpp and FlashInfer adaptations (未収録: `research/SWIFT_EXTERNAL_PORTS_R32_2026_12_17.md`). Start with isolated GDN FP32 and MoE metadata controls and the DFlash2 mask reuse pair; none are a replacement for the Session 5 measured baseline.

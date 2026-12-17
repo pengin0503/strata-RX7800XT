@@ -19,17 +19,36 @@ void check(const char* what) {
 
 __device__ __forceinline__ float bf16f(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
 
-// RDNA3 (gfx1101): MALL-preserving cached loads (__ldg) to avoid Infinity Cache bypass regressions.
+typedef int df2_i32x4 __attribute__((ext_vector_type(4)));
+typedef uint32_t df2_u32x2 __attribute__((ext_vector_type(2)));
+
+// RDNA3 (gfx1101 / 64 MiB MALL): DFlash2 Q4/Q8 weights (~213-515 MiB) exceed MALL;
+// nontemporal streaming loads prevent evicting target KV/GDN state from MALL.
 __device__ __forceinline__ int4 df2_nt_load_int4(const int4* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__))
+    const df2_i32x4 v = __builtin_nontemporal_load(reinterpret_cast<const df2_i32x4*>(ptr));
+    return make_int4(v[0], v[1], v[2], v[3]);
+#else
     return __ldg(ptr);
+#endif
 }
 
 __device__ __forceinline__ uint2 df2_nt_load_uint2(const uint2* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__))
+    const df2_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const df2_u32x2*>(ptr));
+    return make_uint2(v[0], v[1]);
+#else
     return __ldg(ptr);
+#endif
 }
 
 __device__ __forceinline__ float df2_nt_load_half_f32(const __half* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__))
+    const uint16_t bits = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(ptr));
+    return __half2float(__ushort_as_half(bits));
+#else
     return __half2float(__ldg(ptr));
+#endif
 }
 
 // Unified lock-free atomic per-device property cache (replaces repeated GetDeviceProperties / DeviceGetAttribute queries).

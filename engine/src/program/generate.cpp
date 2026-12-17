@@ -6198,10 +6198,10 @@ int main(int argc, char** argv) {
         return false;
 #endif
     };
-    // The measured Down+Up mirror is separate. Never silently combine
-    // that 340 MiB allocation with an omitted canonical Up plane.
+    // Allow Compact Up (-150 MiB net VRAM) to combine with Exact-Q8 Down (+170 MiB)
+    // for +20 MiB net VRAM and -300 MiB/rnd HC decode reads without display-mode GTT spills.
     const bool hc_mtp_compact = hc_mtp_requested && !hc_compact_requested && !hc_mirror_requested &&
-        !hc_down_requested && !hc_exact_fused_requested && exact_hc_eligible(true, true);
+        !hc_down_requested && exact_hc_eligible(true, true);
     bool hc_compact = hc_mtp_compact || (hc_compact_requested && !hc_mirror_requested && exact_hc_eligible(true));
     std::set<std::string> hc_compact_names;
     namespace exact_hc = strata::kernels::hc_exact_q8;
@@ -6354,10 +6354,11 @@ int main(int argc, char** argv) {
                 !env_atoi_ne0("STRATA_HC_PERSIST") && g.n_layers == 40 && g.n_embd == 2048 && g.hc == 4 && g.hc_lr == 256 &&
                 o.gr_native_mmvf && !o.no_fused_gr && exact_env("STRATA_GR_BF16_FUSED");
             std::string reason_up, reason_dn;
-            if (eligible &&
-                native_dense.load_exact_hc_up(o.native_dense_gguf, wt, reason_up) &&
+            const bool up_ok = hc_compact || native_dense.load_exact_hc_up(o.native_dense_gguf, wt, reason_up);
+            if (eligible && up_ok &&
                 native_dense.load_exact_hc_down(o.native_dense_gguf, wt, reason_dn)) {
-                std::fprintf(stderr, "strata HC exact Q8 fused (Down+Up): prepared 160 matrices, +340.0 MiB residency (-46.9%% HC decode bytes)\n");
+                std::fprintf(stderr, "strata HC exact Q8 fused (Down+Up): prepared 160 matrices, %s residency (-46.9%% HC decode bytes)\n",
+                             hc_compact ? "+20.0 MiB net (compact Up)" : "+340.0 MiB (mirror)");
             } else {
                 std::fprintf(stderr, "strata HC exact Q8 fused: inactive (%s%s%s)\n",
                              eligible ? "" : "requires Linux gfx1101 Swift + STRATA_GR_BF16_FUSED=1",

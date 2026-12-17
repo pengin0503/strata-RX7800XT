@@ -243,7 +243,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
             const uint8_t* pd = m.a[t].q8_down;
             m.a[t].q8_down = nullptr;
             m.a[t].down_exact_q8 = false;
-            if (window_rows <= 4 && pd && !(reinterpret_cast<uintptr_t>(pd) & 15u) &&
+            if (window_rows <= 6 && pd && !(reinterpret_cast<uintptr_t>(pd) & 15u) &&
                 !x.up_fp16 && !x.q8_inject && !x.s_down && !x.s_up) {
                 exact_down = pd;
             }
@@ -251,7 +251,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
                 const uint8_t* pu = m.a[t].q8_up;
                 m.a[t].q8_up = nullptr;
                 m.a[t].up_exact_q8 = false;
-                if (window_rows <= 4 && pu && !(reinterpret_cast<uintptr_t>(pu) & 15u) &&
+                if (window_rows <= 6 && pu && !(reinterpret_cast<uintptr_t>(pu) & 15u) &&
                     !x.up_fp16 && !x.q8_inject && !x.s_down && !x.s_up) {
                     exact_up = pu;
                 }
@@ -260,7 +260,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
             exact_up = hc_up_exact_q8::peel(m.a[t], window_rows);
         }
         const bool projections = x.down_exact_q8
-            ? (x.w_down && x.w_up)
+            ? (x.w_down && (x.w_up || exact_up))
             : (x.up_exact_q8 ? x.w_down && !x.q8_down && (x.w_up || exact_up)
                              : (x.w_down && x.w_up) || (x.q8_down && x.q8_up));
         if (!x.R || !x.w_norm || !projections || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||

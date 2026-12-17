@@ -11,13 +11,25 @@ inline bool two_row_enabled() {
     return true;
 }
 
-// RDNA3 (gfx1101): MALL-preserving cached loads (__ldg) to avoid Infinity Cache bypass regressions.
+typedef uint32_t mtp_u32x4 __attribute__((ext_vector_type(4)));
+
+// RDNA3 (gfx1101 / 64 MiB MALL): 95K packed draft head (~105 MiB) exceeds MALL;
+// nontemporal streaming loads prevent MALL thrashing on RX 7800 XT.
 __device__ __forceinline__ uint4 load_u32x4(const uint4* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__))
+    const mtp_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const mtp_u32x4*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+#else
     return __ldg(p);
+#endif
 }
 
 __device__ __forceinline__ void load_scales4(const void* p, float (&sc)[4]) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__))
+    const uint64_t raw = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
+#else
     const uint64_t raw = __ldg(reinterpret_cast<const uint64_t*>(p));
+#endif
     half2 h01, h23;
     const uint32_t lo = static_cast<uint32_t>(raw);
     const uint32_t hi = static_cast<uint32_t>(raw >> 32);

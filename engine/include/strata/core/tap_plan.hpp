@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,11 +32,9 @@ inline int layer_of(int requested, Style s) {
     return s == Style::BlockInput ? (requested + 1) : requested;
 }
 
-inline bool valid_requested(int requested, Style s, int n_layers) {
-    const int l = layer_of(requested, s);
-    if (l < 0 || l >= n_layers) return false;
-    if (s == Style::Output && l >= n_layers - 1) return false;
-    return true;
+inline bool valid_requested(int requested, Style, int n_layers) {
+    // Both modes need a following execution layer; check before adding one.
+    return n_layers > 1 && requested >= 0 && requested < n_layers - 1;
 }
 
 // Returns the local execution layer indices owned by stage [lb, le) (le < 0 means unbounded).
@@ -66,6 +65,25 @@ inline size_t total(const std::vector<int>& requested, Style s, int n_layers) {
         if (valid_requested(r, s, n_layers)) ++n;
     }
     return n;
+}
+
+// CLI > explicit pack metadata > model-family convention. An unsupported
+// explicit style or incomplete tap set is an admission failure, not a fallback.
+inline std::optional<Style> resolve_default(std::string_view cli_style,
+    std::string_view pack_style, std::string_view pack_source,
+    int n_embd, int n_layers, const std::vector<int>& requested) {
+    Style style = Style::Output;
+    const auto explicit_style = cli_style.empty() ? pack_style : cli_style;
+    if (!explicit_style.empty()) {
+        if (!parse_style(explicit_style, style)) return std::nullopt;
+    } else {
+        std::string source(pack_source);
+        for (char& ch : source) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        if ((n_embd == 2048 && n_layers == 40) || source.find("qwen4") != std::string::npos ||
+            source.find("radixark") != std::string::npos) style = Style::BlockInput;
+    }
+    if (requested.empty() || total(requested, style, n_layers) != requested.size()) return std::nullopt;
+    return style;
 }
 
 }  // namespace strata::core::tap_plan

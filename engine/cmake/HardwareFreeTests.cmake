@@ -241,6 +241,17 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     _strata_hardware_free_enable_assertions(suffix_drafter_test)
     add_test(NAME suffix_drafter_test COMMAND suffix_drafter_test)
     set_tests_properties(suffix_drafter_test PROPERTIES LABELS hardware_free TIMEOUT 30)
+    add_executable(draft_policy_test
+      "${_strata_hf_repo_root}/engine/src/spec/draft_policy_test.cpp"
+      "${_strata_hf_repo_root}/engine/src/spec/draft_policy.cpp")
+    _strata_hf_defaults(draft_policy_test)
+    target_compile_features(draft_policy_test PRIVATE cxx_std_20)
+    add_test(NAME draft_policy_test COMMAND draft_policy_test)
+    set_tests_properties(draft_policy_test PROPERTIES LABELS hardware_free TIMEOUT 30)
+    add_executable(r37_tap_plan_test "${_strata_hf_repo_root}/engine/tests/core/r37_tap_plan_test.cpp")
+    _strata_hf_defaults(r37_tap_plan_test)
+    add_test(NAME r37_tap_plan_test COMMAND r37_tap_plan_test)
+    set_tests_properties(r37_tap_plan_test PROPERTIES LABELS hardware_free TIMEOUT 30)
   endif()
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

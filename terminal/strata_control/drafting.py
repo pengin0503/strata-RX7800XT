@@ -1696,18 +1696,21 @@ def strip_mtp_flags(args: list[Any]) -> list[str]:
 
 
 def data_dir_of(args: list[Any]) -> Path | None:
-    """The model data folder an argument list belongs to: `--pack <data>/packs/<tag>`, else `--mtp <data>/mtp/rt`."""
-    items = [str(a) for a in args]
-    for flag, up in (("--pack", 2), ("--mtp", 2)):
-        try:
-            idx = items.index(flag)
-        except ValueError:
+    """Find the data root of a normal, converted, or MTP-only pack."""
+    for flag in ("--pack", "--mtp"):
+        value = _flag_value(args, flag)
+        if not value or value.startswith("--"):
             continue
-        if idx + 1 < len(items):
-            path = Path(items[idx + 1])
-            if flag == "--mtp" and path.name.isdigit():
-                continue
-            return path.parents[up - 1] if len(path.parents) >= up else None
+        path = Path(value)
+        if flag == "--mtp" and path.name.isdigit():
+            continue
+        parents = path.parents
+        if (flag == "--pack" and path.name == "pack" and len(parents) >= 5
+                and parents[1].name in ("main", "metal") and parents[3].name.lower() == "models"):
+            # <data>/models/<family>/<engine>/<tier>/pack versus <data>/packs/<tag>.
+            return parents[4]
+        if len(parents) >= 2:
+            return parents[1]
     return None
 
 

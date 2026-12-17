@@ -8761,8 +8761,21 @@ int main(int argc, char** argv) {
                               : o.pipeline_windows > 0 ? "it does not run beside --pipeline-windows (the MTP's speculative next window has no DFlash2 counterpart); --pipeline-windows 0"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
-                if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err)) {
+                const bool explicit_tap = !o.draft_tap.empty();
+                const auto validate_tap = [&](const strata::core::Dflash2Drafter& pack, std::string& reason) {
+                    const auto style = strata::core::tap_plan::resolve_default(
+                        o.draft_tap, pack.pack_tap(), pack.pack_source(), (int) g.n_embd, (int) g.n_layers, pack.tap_layers());
+                    if (!style) {
+                        reason = "DFlash2 pack tap style or layer list does not match the target model";
+                        return false;
+                    }
+                    o.draft_tap = strata::core::tap_plan::style_name(*style);
+                    return true;
+                };
+                if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err, validate_tap)) {
                     use_df2 = true;
+                    if (!explicit_tap)
+                        std::fprintf(stderr, "strata generate: DFlash2 tap style: %s (pack/target default)\n", o.draft_tap.c_str());
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md, RESULTS-CONF.md 11-08; the numbers are in core/draft_cap.hpp): Strix Halo 8, Blackwell cc 12.0 with
                     // at least 48 GB 8, other Blackwell 6; a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
                     // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
@@ -24283,13 +24296,15 @@ int main(int argc, char** argv) {
                         suffix_probe = strata::spec::Df2LookupHandoff::probe(look_room - 1, sfx, sbuf.data());
                     const int kd = suffix_probe.count, md = suffix_probe.match;
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
+                    const float* taps = df2_win_taps(dfr_n, err);
+                    if (taps == nullptr) { std::printf("ERR %s\n", err.c_str()); return 1; }
                     if (kd > 0 && pk.lookup) {
                         dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
-                        if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.context(taps, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                     } else {
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
-                        if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.draft(taps, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     }
                 }

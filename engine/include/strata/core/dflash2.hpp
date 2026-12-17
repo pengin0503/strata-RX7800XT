@@ -47,7 +47,9 @@ public:
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
     /// Reads the pack (tools/dflash2_pack.py) to the GPU `device` and allocates the ring and the buffers (about 0.8 GB).
-    bool load(const std::string& pack_path, int device, std::string& err);
+    using PackAdmission = std::function<bool(const Dflash2Drafter&, std::string&)>;
+    bool load(const std::string& pack_path, int device, std::string& err,
+              const PackAdmission& admit = {});
     /// The target's embedding and head (and the draft vocabulary file, "" or missing: the whole head).
     /// `head_device` >= 0 and not this card's: the head sits on another card (a layer split's last stage); the draft vocabulary's rows are gathered there and
     /// copied over once, so the drafter can sit on the first stage's card.
@@ -162,6 +164,8 @@ public:
     int ring_epoch() const { return epoch_; }
     int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
     const std::vector<int>& tap_layers() const { return taps_; }
+    const std::string& pack_tap() const { return pack_tap_; }
+    const std::string& pack_source() const { return pack_source_; }
     cudaStream_t stream() const { return cs_; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
     bool debug_rows(std::vector<float>& rows, std::string& err);
@@ -204,6 +208,7 @@ private:
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
+    std::string pack_tap_, pack_source_;
     int64_t vocab_ = 0;
 
     // target pieces

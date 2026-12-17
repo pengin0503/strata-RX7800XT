@@ -247,7 +247,7 @@ struct Options {
     std::string mtp_q4;               // ""|all|proj|head
     std::string mtp_draft_vocab;
     std::string draft, draft_model;
-    std::string draft_tap = "output"; // output|block-input
+    std::string draft_tap; // unset: pack/geometry default; explicit output|block-input
     std::string draft_fallback;       // ""|mtp|none
     double draft_conf = 0.0;
     bool draft_auto = false;

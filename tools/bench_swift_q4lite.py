@@ -2617,7 +2617,9 @@ def prompt_echo_matches(line, start, prompt):
         if n + len(words) > len(prompt):
             return False
         try:
-            if list(map(int, words)) != prompt[n:n + len(words)]:
+            expected = prompt[n:n + len(words)]
+            found = list(map(int, words))
+            if found != (expected if isinstance(expected, list) else list(expected)):
                 return False
         except ValueError:
             return False
@@ -2647,7 +2649,8 @@ def compact_prompt_log(source, dest, prompt, receipt, *, verify=True, echo=()):
     # Do not keep the long echo in the diagnostic text used by subsequent
     # counter extraction. On failure, retain everything else for diagnosis.
     text = "".join(lines)
-    dest.write(text)
+    if dest is not None:
+        dest.write(text)
     if verify:
         require(count == 1 and valid, "prompt changed (missing, duplicate or mismatched engine echo)")
     return text

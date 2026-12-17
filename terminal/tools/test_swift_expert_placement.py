@@ -72,6 +72,32 @@ class SwiftExpertPlacement(unittest.TestCase):
         with self.assertRaises(ValueError):
             placement.read_trace(p, count_hits=False)
 
+    def test_t1_order_rejects_same_coverage_different_sequence(self):
+        p = trace(self.root / "trace", 32, 2)
+        self.assertEqual(placement.read_trace(p, ordered_t1=True)[1]["rows_per_layer"], 2)
+        raw = p.read_bytes()
+        p.write_bytes(raw[72:144] + raw[:72] + raw[144:])
+        self.assertEqual(placement.read_trace(p)[1]["rows_per_layer"], 2)
+        with self.assertRaisesRegex(ValueError, "T1 layer order"):
+            placement.read_trace(p, ordered_t1=True)
+
+    def test_coverage_budgets_do_not_count_the_same_route_twice(self):
+        counts = [1] * placement.PAIRS
+        baseline, _ = placement.read_baseline(self.base)
+        class Counted(int):
+            additions = 0
+            def __radd__(self, other):
+                Counted.additions += 1
+                return int(self) + other
+        class Measured(list):
+            def __getitem__(self, key):
+                v = super().__getitem__(key)
+                return v if isinstance(key, slice) else Counted(v)
+        budgets = [8, 16, 24, 32]
+        rows = placement.coverage_tables({"baseline": baseline}, Measured(counts), budgets)
+        self.assertEqual([r["baseline"]["covered"] for r in rows], [320, 640, 960, 1280])
+        self.assertLessEqual(Counted.additions, 32 * 40)
+
     def test_strp_reader_does_not_read_an_entire_unexpected_asset(self):
         from unittest.mock import patch
         with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded STRP read")):

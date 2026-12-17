@@ -71,6 +71,43 @@ class ExpertSearch(unittest.TestCase):
         self.assertIsNone(a["selection"])
         self.assertIsNone(a["candidate_sha256"])
 
+    def test_capture_digest_rejects_same_size_trace_substitution(self):
+        import hashlib
+        m = json.loads(self.manifest.read_text())
+        trace_path = self.root / m["domains"]["ja"]["train"][0]
+        sha = hashlib.sha256(trace_path.read_bytes()).hexdigest()
+        entry = dict(path=trace_path.name, trace_sha256=sha, rows_per_layer=1)
+        m["domains"]["ja"]["train"][0] = entry
+        self.manifest.write_text(json.dumps(m))
+        _, domains = search.read_manifest(self.manifest)
+        self.assertTrue(any(s.receipt.get("trace_hash_verified") for s in domains["ja"]["train"]))
+        trace(trace_path, 128, 1)
+        with self.assertRaisesRegex(ValueError, "trace SHA-256 does not match"):
+            search.read_manifest(self.manifest)
+
+    def test_folds_complement_counts_and_trace_support(self):
+        _, domains = search.read_manifest(self.manifest)
+        samples = domains["ja"]["train"]
+        folds = list(search.prepare_folds(samples, 2))
+        for (_, counts, visits, support, held), expected in zip(folds, (samples[1], samples[0])):
+            self.assertEqual(counts, expected.counts)
+            self.assertEqual(visits, expected.visits)
+            self.assertEqual(support, [int(v > 0) for v in expected.counts])
+            self.assertEqual(sum(held), sum(samples[0].counts) + sum(samples[1].counts) - sum(counts))
+
+    def test_normalized_prompt_packs_little_endian_without_spelling_dependence(self):
+        import hashlib
+        import struct
+        path = self.root / "boundary.ids"
+        path.write_bytes(b"0,000007\t248319\n")
+        ids, digest = search.normalized_prompt(path)
+        self.assertEqual(list(ids), [0, 7, 248319])
+        self.assertEqual(digest, hashlib.sha256(struct.pack("<III", 0, 7, 248319)).hexdigest())
+        for raw in (b"", b"7 -1", b"248320", b"0000007", b"7x", b"+2"):
+            path.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "invalid Swift token ID"):
+                search.normalized_prompt(path)
+
     def test_same_prompt_is_rejected_even_when_trace_bytes_differ(self):
         (self.root / "same-a.ids").write_text("12, 34,56\n")
         (self.root / "same-b.ids").write_text("12 34\n56")

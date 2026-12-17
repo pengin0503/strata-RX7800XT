@@ -24,10 +24,11 @@ def stamp(s):
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
-def read_trace(path, *, count_hits=True):
+def read_trace(path, *, count_hits=True, ordered_t1=False):
     counts = [0] * PAIRS if count_hits else []
     rows = [0] * LAYERS
     digest = hashlib.sha256()
+    next_layer = 0
     with path.open("rb") as f:
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_size % RECORD.size:
@@ -36,9 +37,15 @@ def read_trace(path, *, count_hits=True):
             if len(block) % RECORD.size:
                 raise ValueError(f"{path}: partial routing record")
             digest.update(block)
-            for layer, top, *ids in RECORD.iter_unpack(block):
+            for record in RECORD.iter_unpack(block):
+                layer, top = record[0], record[1]
+                ids = record[2:]
                 if not 0 <= layer < LAYERS or top != TOP or len(set(ids)) != TOP or min(ids) < 0 or max(ids) >= EXPERTS:
                     raise ValueError(f"{path}: invalid Swift layer, top-K, or expert ID")
+                if ordered_t1:
+                    if layer != next_layer:
+                        raise ValueError(f"{path}: invalid T1 layer order")
+                    next_layer = layer + 1 if layer + 1 < LAYERS else 0
                 rows[layer] += 1
                 if count_hits:
                     base = layer * EXPERTS
@@ -90,21 +97,30 @@ def rank_training(baseline, train):
 
 
 def coverage_tables(orders, counts, budgets, layer_bytes=None):
+    if not budgets:
+        return []
     total = sum(counts)
     result = [{} for _ in budgets]
-    layer_visits = [sum(counts[i:i + EXPERTS]) for i in range(0, PAIRS, EXPERTS)]
+    all_miss_bytes = (sum(sum(counts[i:i + EXPERTS]) * size
+                          for i, size in zip(range(0, PAIRS, EXPERTS), layer_bytes, strict=True))
+                      if layer_bytes is not None else None)
     for key, pairs in orders.items():
         by_layer = [[] for _ in range(LAYERS)]
+        limit = budgets[-1]
         for layer, expert in pairs:
-            by_layer[layer].append(counts[layer * EXPERTS + expert])
+            if len(by_layer[layer]) < limit:
+                by_layer[layer].append(counts[layer * EXPERTS + expert])
+        covered, covered_bytes, prev = 0, 0, 0
         for k, result_k in zip(budgets, result, strict=True):
-            hits = [sum(row[:k]) for row in by_layer]
-            covered = sum(hits)
+            for layer, row in enumerate(by_layer):
+                added = sum(row[prev:k])
+                covered += added
+                if layer_bytes is not None:
+                    covered_bytes += added * layer_bytes[layer]
             result_k[key] = dict(covered=covered, total=total, rate=covered / total)
-            if layer_bytes is not None:
-                result_k[key]["logical_miss_weight_bytes"] = sum(
-                    (visits - covered_l) * size
-                    for visits, covered_l, size in zip(layer_visits, hits, layer_bytes, strict=True))
+            if all_miss_bytes is not None:
+                result_k[key]["logical_miss_weight_bytes"] = all_miss_bytes - covered_bytes
+            prev = k
     return result
 
 

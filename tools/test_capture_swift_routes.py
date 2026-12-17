@@ -76,6 +76,8 @@ class CaptureRoutes(unittest.TestCase):
         self.assertEqual(manifest["model_sha256"], "a" * 64)
         entry = manifest["domains"]["ja"]["holdout"][0]
         self.assertEqual(entry["rows_per_layer"], 8)
+        import hashlib
+        self.assertEqual(entry["trace_sha256"], hashlib.sha256((path.parent / entry["path"]).read_bytes()).hexdigest())
         self.assertTrue((path.parent / entry["path"]).is_file())
         self.assertEqual((path.parent / entry["prompt_ids"]).read_text(), "3 4 5\n")
 

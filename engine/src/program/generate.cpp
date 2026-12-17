@@ -273,6 +273,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #endif
 
 #include "generate_cli.hpp"
+#include "swift_routing_writer.hpp"
 #include "generate_env_config.hpp"
 
 // STRATA_DF2_TAP_DUMP=FILE (research, off by default): every prompt tap batch the DFlash2 context takes is appended to FILE as
@@ -894,7 +895,7 @@ struct Drive {
     /// per layer from the main loop - the workers live inside `expert_pool_dispatch` - so a single FILE* here
     /// needs no locking.  `d.layers` is the CURRENT layer on entry (the adapter increments it as it walks the
     /// blob), which is why the layer index comes from there rather than from a counter of our own.
-    std::FILE* routing = nullptr;
+    strata::program::RoutingWriter routing;
     /// STRATA_L3_PF: every layer's router (BF16) and the RAM copy the pool's prefetch of the next layer reads; empty = off
     std::vector<std::vector<uint16_t>> l3_routers;
     strata::core::FileExpertSource* l3_src = nullptr;
@@ -909,26 +910,9 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
     strata::core::expert_pool_dispatch(&t->d, x_f, ids, weights, n_embd, k, out);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
-    // THE ROUTING TRACE.  Written AFTER the dispatch so the layer index is still this layer's: `d.layers` is
-    // advanced by the adapter as it consumes the blob, and reading it after the call is the same value the
-    // dispatch used.  Record = int32 layer, int32 k, k int32 ids, k float weights.
-    if (t->routing != nullptr) {
-        // **`d.layers` HAS ALREADY BEEN ADVANCED BY THE TIME THIS RUNS, AND THE FIRST TRACE WAS OFF BY ONE
-        // BECAUSE OF IT.**  The adapter walks the blob by incrementing `d.layers` as it consumes each layer's
-        // experts, so after the dispatch it holds the NEXT layer's index.  `tools/make_profile.py` caught it
-        // with a bounds check when the trace turned out to span 1..48 instead of 0..47.  The hit-rate CURVE was
-        // unaffected - it is a per-layer split, and shifting every layer by one preserves both metrics - but
-        // anything keyed on the layer index, which is exactly what a cache profile is, would have been wrong.
-        const int32_t layer_idx = (int32_t) (t->d.layers - 1);
-        if (layer_idx < 0 || layer_idx >= strata::core::kCompiledGeometry.n_layers) {
-            std::fprintf(stderr, "strata generate: the routing trace saw layer %d, outside 0..47\n", layer_idx);
-            return;
-        }
-        const int32_t rec[2] = {layer_idx, (int32_t) k};
-        std::fwrite(rec, sizeof rec, 1, t->routing);
-        std::fwrite(ids, sizeof(int32_t), (size_t) k, t->routing);
-        std::fwrite(weights, sizeof(float), (size_t) k, t->routing);
-    }
+    // The adapter has advanced the layer cursor; trace the layer that actually ran.
+    if (t->routing.file)
+        t->routing.write(t->d.layers - 1, 1, k, ids, weights, strata::core::kCompiledGeometry.n_layers);
 }
 
 /// Plan v0.3 P6: the pool for a verify window.
@@ -958,19 +942,8 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
         else q.blob = [asrc, nl](int e) { return asrc->blob_at(nl, e); };
         t->d.pool->prefetch_next(q, x_f, t->d.host_res + (size_t) nl * (size_t) t->d.n_expert);
     }
-    // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
-    // one record per token.  The multi dispatch fuses the router weights into the kernel and does not surface
-    // them, so records carry unit weights: tools/make_profile.py ranks pairs by routed frequency, which is the
-    // signal that matters; a one-shot --dump-routing run records true weights if a weighted ranking is wanted.
-    if (t->routing != nullptr && layer >= 0 && layer < strata::core::kCompiledGeometry.n_layers) {
-        for (int64_t tok = 0; tok < n_tok; ++tok) {
-            const int32_t rec[2] = {(int32_t) layer, (int32_t) k};
-            std::fwrite(rec, sizeof rec, 1, t->routing);
-            std::fwrite(ids + tok * k, sizeof(int32_t), (size_t) k, t->routing);
-            static const float one[64] = {};   // k <= 64 in a verify window; zeros read as unit weights
-            std::fwrite(one, sizeof(float), (size_t) k, t->routing);
-        }
-    }
+    if (t->routing.file)
+        t->routing.write(layer, n_tok, k, ids, nullptr, strata::core::kCompiledGeometry.n_layers);
 }
 
 /// The verify window's pool as every decode has always run it (Default arithmetic), and the same with the window-invariant native
@@ -11136,7 +11109,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_routing.c_str());
             return 1;
         }
-        drive.routing = routing;
+        drive.routing.file = routing;
     }
     strata::core::PoolFn pool_fn = o.no_pool ? nullptr : &drive_pool;
     // The hit hook rides the same switch as the pool: with no pool there is no `parts` staging to
@@ -25513,7 +25486,12 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 admit_slot = -1;
             }
-            if (drive.routing != nullptr) std::fflush(drive.routing);   // the routing trace survives a crash and is watchable mid-session
+            // Keep the trace watchable and stop writing after the first I/O failure.
+            if (drive.routing.file && !drive.routing.flush()) {
+                std::fprintf(stderr, "strata serve: routing trace incomplete: %s\n", o.dump_routing.c_str());
+                drive.routing.file = nullptr;
+                routing.close();
+            }
             // "12288 of 98179" when cancelled mid-read (#471), the rate from what was read
             char read_txt[64];
             if (cancelled)
@@ -27331,10 +27309,14 @@ int main(int argc, char** argv) {
                     (long long) g.n_layers, (unsigned long long) half_stride);
     }
     if (routing != nullptr) {
-        routing.close();
-        drive.routing = nullptr;
-        std::printf("%-24s %s (%lld records of layer, k, ids, weights)\n", "routing dumped",
-                    o.dump_routing.c_str(), (long long) drive.calls);
+        const bool written = drive.routing.flush();
+        drive.routing.file = nullptr;
+        if (routing.close_rc() != 0 || !written) {
+            std::fprintf(stderr, "strata generate: routing trace incomplete: %s\n", o.dump_routing.c_str());
+            return 1;
+        }
+        std::printf("%-24s %s (%llu records of layer, k, ids, weights)\n", "routing dumped",
+                    o.dump_routing.c_str(), (unsigned long long) drive.routing.records);
     }
     if (o.stage_timing) strata::core::stage_timing_report(g.n_layers);
 

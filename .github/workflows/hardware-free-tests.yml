@@ -74,6 +74,10 @@ jobs:
           ctest --test-dir "$RUNNER_TEMP/strata-mixed-host" --no-tests=error --output-on-failure
           c++ -std=c++20 -O2 -DNDEBUG -Iengine/include engine/tests/core/mixed_verify_front_test.cpp -o "$RUNNER_TEMP/mixed-verify-front"
           "$RUNNER_TEMP/mixed-verify-front"
+          c++ -std=c++20 -O2 -DNDEBUG engine/tests/core/swift_routing_writer_test.cpp -o "$RUNNER_TEMP/swift-routing-writer"
+          "$RUNNER_TEMP/swift-routing-writer"
+          c++ -std=c++20 -O2 -DNDEBUG -Iengine/include engine/tests/core/expert_plan_rows_test.cpp -o "$RUNNER_TEMP/swift-plan-rows"
+          "$RUNNER_TEMP/swift-plan-rows"
 
   host-sanitizers:
     name: Hardware-free C++ sanitizers

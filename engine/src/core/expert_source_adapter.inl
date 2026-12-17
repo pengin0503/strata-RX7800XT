@@ -534,6 +534,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (adapt_fetch_low_miss && pcie_ok && m < 1 && nmiss >= 1 && d.fetch_can(d.layers)) m = 1;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
+        const detail::ExpertPlanToken token_for(k, n);
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
@@ -578,10 +579,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) kind[i] = -2;
                 continue;
             }
-            const int32_t slot = d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e];
+            const int32_t slot = layer_res[(size_t) e];
             if (slot >= 0) {
                 kd = 0;
-                ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                if (!P.device_hits_only) ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                              : (size_t) slot * (size_t) d.cache_blob));
             } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
                 kd = 2;                        // multi-GPU: the second GPU computes it
@@ -602,15 +603,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
                 ++miss_rank;
             }
-            for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) kind[i] = kd;
-            if (kd != 0 || P.device_hits_only) continue;   // the VRAM groups first; skipped when planned on-device
+            if (kd != 0 || P.device_hits_only) {
+                for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) kind[i] = kd;
+                continue;
+            }
             P.ptr[groups] = ptr;
             P.start[groups] = entries;
-            for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) {
-                P.dst[entries] = (int32_t) i;
-                P.tok[entries] = (int32_t) (i / k);
-                ++entries;
-            }
+            entries = detail::emit_resident_expert_rows((int32_t) i0, next_same, token_for, kind, P.dst, P.tok, entries);
             ++groups;
         }
         P.start[groups] = entries;
@@ -622,7 +621,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             P.start2[q] = entries;
             for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) {
                 P.dst[entries] = (int32_t) i;
-                P.tok[entries] = (int32_t) (i / k);
+                P.tok[entries] = token_for(i);
                 ++entries;
             }
             ++d.pcie_experts;

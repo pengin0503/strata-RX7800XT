@@ -117,9 +117,11 @@ an identical prompt cannot pass as an independent example. A supplied
 happened to end on a full-layer boundary. A caller can also supply an
 already normalized `prompt_ids_sha256` (little-endian uint32 IDs);
 `search.json` distinguishes a declared hash from a checked file.
-`--check-model` verifies one model file against the manifest once, outside
-timing. None of these checks prove that a trace file was made from its
-declared inputs; preserve the capture logs.
+`--check-model` verifies the model before replaying trace files, outside
+timing. Board capture entries also contain a `trace_sha256` and
+`ordered_t1`: a changed trace or a same-length trace with shuffled layers
+is rejected. These checks bind files to the receipt, not to independent
+provenance; preserve the capture logs.
 
 The online learned-profile sorting path also skips comparison sorting
 when all heat values tie, preserving the same placement order: residency
@@ -170,7 +172,7 @@ the resulting manifest with the offline search above.
 
 ## Implementation changes, not search-condition counts
 
-This pass made seven independent changes. The sweep's parameter combinations,
+The first capture/placement pass made seven independent changes. The sweep's parameter combinations,
 fixtures, documentation and CI registration are **not** counted as code
 improvements.
 
@@ -187,3 +189,22 @@ improvements.
 
 CPU comparisons and fake-engine capture are validations of those paths
 only. They do not establish RX 7800 XT throughput or model quality.
+
+The next pass changed the actual host planning and capture/replay paths:
+
+1. Emit resident expert kind, destination, and token in one traversal.
+2. Avoid a division per routed row in single-token and power-of-two top-K plans.
+3. Do not build unused host resident-blob pointers for device-planned hits.
+4. Write contiguous native trace batches with the same IDs, weights and layout.
+5. Report trace write/flush failures rather than a successful partial dump.
+6. Bind each trace to its captured hash and check it on replay.
+7. Verify the sequential 40-layer order and actual emitted record count for T1.
+8. Share a bounded packed-ID normalizer across capture and replay.
+9. Reuse canonical token formatting to verify the echo without re-parsing the prompt.
+10. Reject a mismatched model before reading route records.
+11. Reject duplicate or invalid prompt identity before opening that trace.
+12. Aggregate each training trace once for fold counts and routing support.
+13. Accumulate only newly added ranked slots at each legacy coverage budget.
+
+Hardware-free checks compare the dispatch row plan and trace bytes, not
+device output or throughput. No GPU default is promoted.

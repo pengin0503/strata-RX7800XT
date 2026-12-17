@@ -17,6 +17,7 @@ else:
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal" / "tools"))
 import swift_expert_placement as placement  # noqa: E402
+import swift_expert_search as search  # noqa: E402
 
 require = bench.require
 
@@ -44,17 +45,22 @@ def capture_command(a, tokens, trace):
     ], spec=5, plain=True) + ["--tokens-file", str(tokens), "--max-new", str(a.max_new)]
 
 
-def receipt(stdout, stderr, tokens, count, vocab, slots, trace):
+def receipt(stdout, stderr, tokens, count, vocab, slots, trace, echo):
     gpu = bench.native_gpu_evidence(stderr, required=True)
     place = bench.expert_placement(stderr, slots)
-    ids, metrics = bench.parse(stdout, tokens, count)
+    # Preserve the raw log, but do not send the potentially million-ID
+    # echo through the timing/counter regexes or materialize parsed IDs again.
+    stdout = bench.compact_prompt_log(stdout, None, tokens, "prompt verified", echo=echo)
+    ids, metrics = bench.parse_counters(stdout, len(tokens), count)
     require(metrics["expert_prefill_file_bytes"] == 0, "missing zero expert-file prefill receipt")
     require(all(0 <= i < vocab for i in ids) and {248044, 248046}.isdisjoint(ids),
             "early EOS or out-of-range completion token")
     spec = bench.spec_totals(stdout, count, widths=(5,))
     bench.mode_evidence(stdout, spec, count, plain=True, quality=False)
-    _, captured = placement.read_trace(trace, count_hits=False)
+    _, captured = placement.read_trace(trace, count_hits=False, ordered_t1=True)
     require(captured["rows_per_layer"] == count, "trace lacks exact T1 route coverage")
+    require(int(bench.counter(stdout, r"routing dumped +[^\n]+ \((\d+) records of layer, k, ids, weights\)$"))
+            == count * placement.LAYERS, "routing writer row count differs from capture")
     return dict(gpu=gpu, slots=place["slots"], rows_per_layer=count, trace_sha256=captured["sha256"],
                 output_sha256=hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest())
 
@@ -77,8 +83,9 @@ def run(a):
     for n, (domain, split, source) in enumerate(cases):
         stamp = bench.input_stamp(source)
         prompt_stamps[source] = stamp
-        ids = bench.read_prompt(source, 248320, a.max_new, a.max_context, stamp=stamp, cache={})
-        sha = hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest()
+        ids, sha = search.normalized_prompt(source)
+        require(stamp == bench.input_stamp(source), "capture prompt changed")
+        require(len(ids) >= 2 and len(ids) + a.max_new <= a.max_context, "invalid generation/context length")
         require(sha not in normalized, "duplicate token sequence across capture inputs")
         normalized.add(sha)
         jobs.append((domain, split, f"route-{n:04d}", ids, sha))
@@ -103,7 +110,12 @@ def run(a):
         if a.display_cap == bench.HEADLESS_CAP_MIB:
             require(bench.detect_vram()["cap_mib"] == a.display_cap, "headless evidence changed")
         tokens, trace = a.out / (key + ".ids"), a.out / (key + ".trace")
-        tokens.write_text(" ".join(map(str, ids)) + "\n", encoding="ascii")
+        echo = tuple(" " + " ".join(map(str, ids[start:start + 4096]))
+                     for start in range(0, len(ids), 4096))
+        with tokens.open("x", encoding="ascii") as f:
+            f.write(echo[0][1:])
+            f.writelines(echo[1:])
+            f.write("\n")
         stdout, stderr = a.out / (key + ".stdout"), a.out / (key + ".stderr")
         cmd = capture_command(a, tokens, trace)
         with stdout.open("xb") as out, stderr.open("xb") as err:
@@ -111,13 +123,14 @@ def run(a):
                                    stdout=out, stderr=err, timeout=a.timeout, check=False)
         require(child.returncode == 0, f"capture exited {child.returncode}; see {stderr}")
         require(bench.swap_used_kib() == 0 and bench.swap()[:2] == swap_start, "swap during capture")
-        proof = receipt(stdout.read_text(), stderr.read_text(errors="replace"), ids, a.max_new, vocab,
-                        a.expert_cache_slots, trace)
+        with stdout.open() as log:
+            proof = receipt(log, stderr.read_text(errors="replace"), ids, a.max_new, vocab,
+                            a.expert_cache_slots, trace, echo)
         require(proof["trace_sha256"] not in seen, "duplicate trace bytes across capture inputs")
         seen.add(proof["trace_sha256"])
         domains.setdefault(domain, {}).setdefault(split, []).append(dict(
             path=trace.name, prompt_ids=tokens.name, prompt_ids_sha256=prompt_sha,
-            rows_per_layer=proof["rows_per_layer"]))
+            rows_per_layer=proof["rows_per_layer"], trace_sha256=proof["trace_sha256"], ordered_t1=True))
         runs.append(dict(domain=domain, split=split, label=key, command=cmd, **proof))
     require(all(bench.input_stamp(path) == stamp for path, stamp in stamps.items()), "capture input changed")
     manifest = dict(model_sha256=model, domains=domains, capture=dict(

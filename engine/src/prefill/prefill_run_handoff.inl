@@ -141,18 +141,20 @@
                          (long long) c.ent_few);
             c = I8Count{};
         }
-        dump_final_residuals_64(m.R, T, p0, c0, cs);
-        if (const char* const dump = env_cfg::prefill_dump_r_all_path(); dump != nullptr) {
+        if (!dump_final_residuals_64(m.R, T, p0, c0, cs, err)) return false;
+        if (const char* const dump = env_cfg::prefill_dump_r_all_path(); dump && *dump) {
             // S25 (draft-layer distillation data, opt-in): every position's final multi-stream residual as BF16
             // (round-to-nearest-even), rows in position order, appended across chunks and requests: [n][hc*n_embd]
-            cudaStreamSynchronize(m.cs);
-            if (std::FILE* f = std::fopen(dump, "ab")) {
+            if (!pf_copy_ok(cudaStreamSynchronize(m.cs), err, "full residual dump fence")) return false;
+            if (!write_prefill_dump(dump, "ab", "STRATA_PREFILL_DUMP_R_ALL", err, [&](std::FILE* f) {
                 constexpr int64_t kRows = 512;
                 std::vector<float> rows((size_t) (kRows * D));
                 std::vector<uint16_t> out((size_t) (kRows * D));
                 for (int64_t t0 = 0; t0 < T; t0 += kRows) {
                     const int64_t nr = std::min<int64_t>(kRows, T - t0);
-                    cudaMemcpy(rows.data(), m.R + t0 * D, (size_t) (nr * D) * 4, cudaMemcpyDeviceToHost);
+                    const auto words = (size_t) (nr * D);
+                    if (!pf_copy_ok(cudaMemcpy(rows.data(), m.R + t0 * D, words * sizeof(float), cudaMemcpyDeviceToHost),
+                                    err, "full residual dump readback")) return false;
                     for (int64_t i = 0; i < nr * D; ++i) {
                         uint32_t u;
                         std::memcpy(&u, &rows[(size_t) i], 4);
@@ -163,10 +165,10 @@
                         u += 0x7fffu + ((u >> 16) & 1u);
                         out[(size_t) i] = (uint16_t) (u >> 16);
                     }
-                    std::fwrite(out.data(), 2, (size_t) (nr * D), f);
+                    if (std::fwrite(out.data(), sizeof(uint16_t), words, f) != words) return false;
                 }
-                std::fclose(f);
-            }
+                return true;
+            })) return false;
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_rows > 0 && on_taps) {

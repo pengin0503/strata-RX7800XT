@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 #include <new>
 #include <utility>
@@ -163,6 +164,17 @@ int main() {
     std::string error;
     check(session_file_write(good.string(), original, id, written, error), "write succeeds");
     check(error.empty(), "write leaves no error");
+
+    {
+        SavedConversation failed = original;
+        std::promise<int> copy;
+        failed.kv.back().host_transfer = copy.get_future().share();
+        copy.set_value(1);
+        const auto before = slurp(good);
+        check(!session_file_write(good.string(), failed, id, written, error) &&
+              slurp(good) == before, "failed async host copy cannot replace a valid on-disk session");
+        error.clear();
+    }
 
     // golden: format v1 is frozen. The fixed sample must give these exact bytes (little-endian header fields at
     // fixed offsets, and a fixed hash of the whole file); a format change must bump the version and this test.

@@ -48,6 +48,8 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
         const bool index = i < owned_qsa(ss);
         const auto& st = index ? owned(ss, i) : *draft;
         if (!conversation_kv_validate(reuse.kv[i], st, g, reuse.captured_tokens, index, error)) return false;
+        if (reuse.unchanged_tokens && !reuse.kv[i].host_payload_ready())
+            return fail(error, "retained K/V host transfer failed");
         const size_t fresh = conversation_kv_bytes(st, g, int64_t(view.ids.size()), index);
         size_t retained = 0;
         if (!conversation_kv_capture_bytes(reuse.kv[i], st, g, int64_t(view.ids.size()), index, retained, error)) return false;
@@ -186,11 +188,12 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
                                        std::max<int64_t>(0, unchanged - 1), reused_bytes)) return false;
     abandon.on = false;
-    if (staged && !conversation_park_async_launch(error)) return false;
+    std::shared_future<int> completion;
+    if (staged && !conversation_park_async_launch(completion, error)) return false;
     if (staged) {
         // STRATA_PARK_VRAM_MIB: the image's slot goes with the image, after the copy that reads it; each K/V layer
         // carries a token of its own too (the layers outlive the image when they are retained for the next park, and
-        // the copy fills their buffers).  Without a slot: the image's join as before, no layer tokens.
+        // the copy fills their buffers), including ordinary staging without a VRAM slot.
         const uint64_t slot = conversation_park_slot_tag();
         struct ParkTokGuard {
             uint64_t slot;
@@ -207,8 +210,10 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
             conversation_park_slot_release(slot);
         });
         captured.pending = tok;
-        if (slot != 0)
-            for (auto& k : captured.kv) k.pending = tok;
+        for (auto& k : captured.kv) {
+            k.host_transfer = completion;
+            k.pending = tok;
+        }
         tok_guard.armed = false;
     }
     image = std::move(captured);
@@ -244,9 +249,19 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (ss.max_cells < 0) return fail(error, "invalid session cells");
-    const uint64_t tokens = std::min<uint64_t>(max_tokens, (uint64_t) ss.max_cells);
+    uint64_t tokens = std::min<uint64_t>(max_tokens, (uint64_t) ss.max_cells);
     const size_t layers = owned_qsa(ss);
-    if ((owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
+    if (layers && !ss.qsa_states) return fail(error, "invalid session running-state targets");
+    // Token IDs are read before individual K/V parts. A page-rounded byte
+    // limit may fit one extra logical token, or a later layer may be smaller.
+    const auto bound = [&](const QsaState& st) {
+        if (st.max_cells < 0) return false;
+        tokens = std::min<uint64_t>(tokens, (uint64_t) st.max_cells);
+        return true;
+    };
+    for (size_t j = 0; j < layers; ++j)
+        if (!bound(owned(ss, j))) return fail(error, "invalid QSA context capacity");
+    if (draft && !bound(*draft)) return fail(error, "invalid draft context capacity");
     size_t tails = 0, dead = 0, block_pos = 0;
     if (!product(tails, {layers, z.tail}) || !product(dead, {layers, z.dead}) ||
         !product(block_pos, {layers, z.block_pos})) return fail(error, "indexer byte count overflow");
@@ -260,12 +275,10 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     l.max_kv_bytes.assign(l.max_kv_layers, {});
     for (size_t j = 0; j < layers; ++j) {
         const auto& st = owned(ss, j);
-        const int64_t upto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(st.max_cells, 0));
-        if (!conversation_kv_part_sizes(st, g, upto, true, l.max_kv_bytes[j], error)) return false;
+        if (!conversation_kv_part_sizes(st, g, (int64_t) tokens, true, l.max_kv_bytes[j], error)) return false;
     }
     if (draft) {
-        const int64_t dupto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(draft->max_cells, 0));
-        if (!conversation_kv_part_sizes(*draft, g, dupto, false, l.max_kv_bytes.back(), error)) return false;
+        if (!conversation_kv_part_sizes(*draft, g, (int64_t) tokens, false, l.max_kv_bytes.back(), error)) return false;
     }
     limits = std::move(l);
     return true;
@@ -286,7 +299,10 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_validate(image.kv[j], owned(ss, j), g, upto, true, error)) return false;
-    return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error);
+    if (draft && !conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error)) return false;
+    for (const auto& kv : image.kv)
+        if (!conversation_kv_available(kv, error)) return false;
+    return true;
 }
 
 bool conversation_copy_stream_ready(int device) { return conversation_detail::copy_stream_ready(device); }

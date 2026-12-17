@@ -74,9 +74,12 @@ public:
     /// `row_bytes`: one row's size in the file (136 Swift Q8_0), at most one page.
     /// Standalone CP2 retains FP32 output. Only PleTable passes a nonzero packed_cp2_dim,
     /// requesting verified raw CP2 rows for decoding directly into its final FP32 output.
+    /// Linux: when supplied, borrow the live, read-only descriptor whose
+    /// GGUF directory was validated, until the open/copy finishes. The data
+    /// backend then owns its own open file (or its fully loaded RAM copy).
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
               uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES,
-              uint32_t packed_cp2_dim = 0);
+              uint32_t packed_cp2_dim = 0, int validated_source_fd = -1);
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;

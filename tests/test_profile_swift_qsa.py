@@ -207,7 +207,6 @@ class Profile(unittest.TestCase):
         p["binary"].write_text(fixtures.ENGINE.replace("STRATA_VERIFY_FUSED_GUARD", "STRATA_QSA_PREFIX") + """
 print('strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)', file=sys.stderr)
 print('strata: Swift phases', os.environ['STRATA_SWIFT_PHASE_ID'], 'pid=717 (synchronized diagnostic only)', file=sys.stderr)
-print('suffix drafts    0 windows, drafts accepted 0 of 0')
 print('qsa topk: gfx1101 prefix register<11> selected stride=10242', file=sys.stderr)
 """)
         args = f.args[:-2] + ["--arm", "qsa-prefix"]
@@ -215,7 +214,8 @@ print('qsa topk: gfx1101 prefix register<11> selected stride=10242', file=sys.st
             inplace, _ = fixtures.fixtures.SwiftBench.setup_inplace(f, 95324)
             args = f.args[:-2] + list(inplace) + ["--session3-controls", "--arm", "qsa-wave-rank"]
             engine = p["binary"].read_text().replace("rounds of 5", "rounds of 3").replace(
-                "0.8 0.5 0.0 0.0", "0.8 0.5").split("print('suffix drafts")[0]
+                "0.8 0.5 0.0 0.0", "0.8 0.5").replace("[1, 0, 0, 0, 0]", "[1, 0, 0]").replace(
+                "print('qsa topk: gfx1101 prefix register<11> selected stride=10242', file=sys.stderr)", "")
             p["binary"].write_text(engine + """
 assert arg('--suffix-draft') == '0' and arg('--spec') == '3'
 assert os.environ['STRATA_QSA_WAVE_RANK'] == '1'
@@ -236,7 +236,14 @@ print('strata generate: resident RAM mode: 1.00 GiB of experts in RAM (locked), 
             plan["runtime"]["expert_placement"] = dict(slots=4000, gpu_gib=9., ram_gib=1.,
                                                          ram_mode="locked", adaptive_swaps=False)
         digest = suite.id_digest([i % 23 for i in range(2048)])
-        plan["cases"]["long_2048"] = {"output_sha256_le_i32": digest}
+        control = {
+            "speculation": {"rounds": 684, "width": 3 if session3 else 5, "accepted": 1365, "drafts": 1365},
+            "accepted_per_round": [1, 1, 682] if session3 else [1, 1, 682, 0, 0],
+            "draft_sources": {"mtp": {"offered": 1365, "accepted": 1365},
+                              "suffix": {"rounds": 0, "offered": 0, "accepted": 0}},
+            "prefill_chunks": None,
+        }
+        plan["cases"]["long_2048"] = {"output_sha256_le_i32": digest, "trace_controls": dict(A=control, B=control)}
         ref.write_text(json.dumps(plan))
         args += ["--side", "B", "--reference-suite", str(ref), "--max-new", "2048"]
         real_run = subprocess.run
@@ -269,6 +276,7 @@ print('strata generate: resident RAM mode: 1.00 GiB of experts in RAM (locked), 
             self.assertFalse(report["adoption"])
             self.assertEqual([b["first_token"] for b in report["phases"]], [2, 1025])
             self.assertEqual(report["output_sha256_le_i32"], digest)
+            self.assertEqual(report["trace_control"], control)
             self.assertNotIn("decode_ms", report)
             self.assertEqual(json.loads(ref.read_text()), plan)
             (p["mtp"] / "experts.bin").write_bytes(b"z")

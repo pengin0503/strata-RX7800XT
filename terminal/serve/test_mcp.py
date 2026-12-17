@@ -168,6 +168,18 @@ class Client(unittest.TestCase):
         self.assertTrue(any("cancelled" in e for e in seen), seen)   # notifications/cancelled reached the server
 
 
+    def test_cancel_before_send_does_not_write_stdio(self):
+        from unittest import mock
+
+        cancel = threading.Event()
+        cancel.set()
+        transport = self.hub.servers["fake"].transport
+        with mock.patch.object(transport, "_send", wraps=transport._send) as send:
+            with self.assertRaises(McpCancelled):
+                transport.request("tools/call", {"name": "echo", "arguments": {"text": "never sent"}}, 2, cancel)
+        send.assert_not_called()
+
+
 class HttpClient(unittest.TestCase):
     """Streamable HTTP: JSON answers, an event-stream answer, the session id."""
 
@@ -318,6 +330,85 @@ class Config(unittest.TestCase):
 
 
 # ------------------------------------------------------------------------------------------------ the tool loop
+class CancellationBoundaries(unittest.TestCase):
+    def test_completed_response_does_not_override_stop(self):
+        from serve.mcp import _Slot, _wait
+
+        cancel = threading.Event()
+        cancel.set()
+        slot = _Slot()
+        slot.msg = {"result": {"value": "too late"}}
+        slot.done.set()
+        with self.assertRaises(McpCancelled):
+            _wait(slot, 1, cancel, "test tool")
+
+    def test_cancelled_http_request_does_not_allocate_an_id_or_start_post(self):
+        from unittest import mock
+        from serve.mcp import HttpTransport
+
+        transport = HttpTransport("dummy", {"url": "http://127.0.0.1:9/mcp"})
+        cancel = threading.Event()
+        cancel.set()
+        with mock.patch.object(transport, "_post") as post:
+            with self.assertRaises(McpCancelled):
+                transport.request("tools/call", {"name": "echo"}, 1, cancel)
+        self.assertEqual(transport.next_id, 0)
+        post.assert_not_called()
+
+    def test_stop_between_call_event_and_dispatch_never_dispatches(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from serve.frontend import Event, ToolCall
+        from serve.server import run_with_mcp
+
+        call = ToolCall("fake__echo", {"text": "never sent"}, "call_one")
+        svc = SimpleNamespace(run=lambda *a, **kw: iter((
+            ("event", Event("tool_call", call=call)), ("done", {"completion_tokens": 3, "finish": "stop"}))),
+            has_vision=lambda: False)
+        hub = mock.Mock()
+        hub.call.return_value = {"ok": True, "text": "sent", "chars": 4, "truncated": False, "ms": 0}
+        hub.settings = {"max_rounds": 2}
+        hub.routes.return_value = {"fake__echo": (SimpleNamespace(name="fake"), "echo")}
+        cancel = threading.Event()
+        run = run_with_mcp(svc, hub, [], [], {}, [1], False, 6, 6, {}, cancel, {"fake__echo"})
+        kind, info = next(run)
+        self.assertEqual((kind, info["event"]), ("mcp", "call"))
+        cancel.set()
+        remaining = list(run)
+        hub.call.assert_not_called()
+        self.assertEqual(remaining[-1][1]["finish"], "cancel")
+
+
+    def test_stop_after_first_result_does_not_start_second_tool(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from serve.frontend import Event, ToolCall
+        from serve.server import run_with_mcp
+
+        calls = [ToolCall("fake__echo", {"text": i}, f"call_{i}") for i in range(2)]
+        def events(*args, **kwargs):
+            yield from (("event", Event("tool_call", call=c)) for c in calls)
+            yield "done", {"completion_tokens": 3, "finish": "stop"}
+
+        svc = SimpleNamespace(run=events, has_vision=lambda: False)
+        hub = mock.Mock()
+        hub.call.return_value = {"ok": True, "text": "first", "chars": 5, "truncated": False, "ms": 0}
+        hub.settings = {"max_rounds": 2}
+        hub.routes.return_value = {"fake__echo": (SimpleNamespace(name="fake"), "echo")}
+        cancel = threading.Event()
+        run = run_with_mcp(svc, hub, [], [], {}, [1], False, 6, 6, {}, cancel, {"fake__echo"})
+        for kind, event in run:
+            if kind == "mcp" and event["event"] == "result":
+                self.assertEqual(event["id"], "call_0")
+                cancel.set()
+                break
+        else:
+            self.fail("first tool did not terminate")
+        remaining = list(run)
+        hub.call.assert_called_once_with("fake__echo", {"text": 0}, cancel)
+        self.assertEqual(remaining, [("done", {"completion_tokens": 3, "finish": "cancel", "prompt_tokens": 1})])
+
+
 class ToolLoop(unittest.TestCase):
     """The web app's chat (`"strata_mcp": true`): the model calls an MCP tool, the server runs it and the model
     answers with its result; plain API requests never see the MCP tools."""
@@ -552,12 +643,19 @@ class ToolLoop(unittest.TestCase):
         body = {"model": "m", "messages": [{"role": "user", "content": "x"}], "stream": True, "strata_mcp": True}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
-        r = urllib.request.urlopen(req, timeout=30)
-        for raw in r:
-            if b'"event": "call"' in raw:
-                break
-        r.close()                                                    # the web app's Stop aborts the fetch
-        t0 = time.monotonic()
+        with urllib.request.urlopen(req, timeout=30) as r:
+            for raw in r:
+                if raw.startswith(b"data: {") and json.loads(raw[6:]).get("strata_mcp", {}).get("event") == "call":
+                    break
+            else:
+                self.fail("no MCP call event before the response closed")
+            # Wait for the fake tool to actually start: this checks
+            # cancellation on the transport, not just pre-dispatch stopping.
+            start = time.monotonic()
+            while time.monotonic() - start < 2 and '"call": "sleep"' not in Path(self.log.name).read_text():
+                time.sleep(0.02)
+            self.assertIn('"call": "sleep"', Path(self.log.name).read_text())
+        t0 = time.monotonic()                                        # close the in-flight SSE response
         while time.monotonic() - t0 < 6 and "cancelled" not in Path(self.log.name).read_text():
             time.sleep(0.1)
         self.assertIn("cancelled", Path(self.log.name).read_text())

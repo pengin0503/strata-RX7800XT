@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string_view>
 #include <system_error>
@@ -88,8 +89,16 @@ struct ConversationKv {
     // STRATA_PARK_VRAM_MIB: the tag this layer's parts were recorded under in the park's VRAM slot (0: none).  Set by
     // conversation_kv_save; a restore that finds the slot copies from it instead of from the buffers above.
     uint64_t dev_tag = 0;
+    // Host payload completion is part of this image's lifetime, not the
+    // reusable global staging slot's. Zero means that every byte landed.
+    std::shared_future<int> host_transfer;
+    bool host_payload_ready() const noexcept {
+        if (!host_transfer.valid()) return true;
+        try { return host_transfer.get() == 0; }
+        catch (...) { return false; }
+    }
     // STRATA_PARK_VRAM_MIB: set while a background copy fills the buffers above from the slot; its deleter waits for
-    // that copy and releases the slot.  This layer's own token (not shared): the layers outlive their image when they
+    // that copy and releases the slot. This token survives on individual layers when they
     // are retained for the next park (ConversationCache::retain), and go in any order.  Last member: it goes before
     // any buffer.
     std::shared_ptr<void> pending;

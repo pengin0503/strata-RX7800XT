@@ -2,6 +2,7 @@
 // Usage: mixed_split_tests <absolute path of mixed_split_mock_worker>
 
 #include "stub_backend.hpp"
+#include "strata/mixed_split/front_handoff.hpp"
 #include "strata/mixed_split/front_placement.hpp"
 #include "strata/mixed_split/front_runner.hpp"
 #include "strata/mixed_split/worker_process.hpp"
@@ -383,6 +384,43 @@ void test_worker_lost_and_timeout() {
     }
 }
 
+void test_send_coalesced_frame_partial_writes() {
+    for (const bool send_descriptor : {false, true}) {
+        Pair s;
+        const int tiny = 4096;
+        CHECK(::setsockopt(s.host, SOL_SOCKET, SO_SNDBUF, &tiny, sizeof tiny) == 0);
+        SharedRegion region;
+        CHECK(make_region(region));
+        Frame req;
+        req.op = Op::Images;
+        req.seq = 0x34567890;
+        req.a = 0x21456789;
+        req.payload.resize(1u << 20);
+        for (size_t i = 0; i < req.payload.size(); ++i) req.payload[i] = (uint8_t)(i * 131u + (i >> 8));
+        bool sent = false;
+        std::thread writer([&] {
+            std::string werr;
+            sent = send_frame(s.host, req, send_descriptor ? region.descriptor() : -1, 4000, werr);
+        });
+        Frame got;
+        int fd = -1;
+        std::string err;
+        CHECK(recv_frame(s.worker, got, &fd, 4000, err) == Recv::Ok);
+        writer.join();
+        CHECK(sent);
+        CHECK(got.op == req.op && got.seq == req.seq && got.a == req.a && got.payload == req.payload);
+        if (send_descriptor) {
+            CHECK(fd >= 0 && (::fcntl(fd, F_GETFD) & FD_CLOEXEC));
+            SharedRegion peer;
+            CHECK(SharedRegion::adopt(fd, region.slot_sizes(), peer, err));
+            if (peer.valid()) {
+                *static_cast<uint32_t*>(peer.slot(1)) = 12345;
+                CHECK(*static_cast<uint32_t*>(region.slot(1)) == 12345);
+            }
+        } else CHECK(fd == -1);
+    }
+}
+
 void test_send_deadline_when_worker_stops_reading() {
     Pair s;
     const int tiny = 4096;
@@ -439,6 +477,67 @@ void test_worker_device_env(const std::string& mock) {
         CHECK(!bad.started());
         CHECK(err.find("STRATA_MIXED_CUDA_UUID") != std::string::npos);
     }
+}
+
+void test_worker_stdio(const std::string& mock) {
+    int in[2], out[2], diag[2];
+    CHECK(::pipe2(in, O_CLOEXEC) == 0);
+    CHECK(::pipe2(out, O_CLOEXEC) == 0);
+    CHECK(::pipe2(diag, O_CLOEXEC) == 0);
+    CHECK(::write(in[1], "Q", 1) == 1);
+    const int saved[] = {::fcntl(0, F_DUPFD_CLOEXEC, 3), ::fcntl(1, F_DUPFD_CLOEXEC, 3),
+                         ::fcntl(2, F_DUPFD_CLOEXEC, 3)};
+    CHECK(saved[0] >= 0 && saved[1] >= 0 && saved[2] >= 0);
+    CHECK(::dup2(in[0], 0) == 0 && ::dup2(out[1], 1) == 1 && ::dup2(diag[1], 2) == 2);
+    WorkerProcess w;
+    std::string err;
+    const bool launched = WorkerProcess::launch(mock, {"stdio-probe"}, 2000, w, err);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(::dup2(saved[i], i) == i);
+        (void)::close(saved[i]);
+    }
+    (void)::close(in[1]); (void)::close(out[1]); (void)::close(diag[1]);
+    CHECK(launched);
+    CHECK(w.finish(err));
+    char b[64];
+    CHECK(::read(in[0], b, sizeof b) == 1 && b[0] == 'Q');
+    CHECK(::read(out[0], b, sizeof b) == 0);
+    const ssize_t n = ::read(diag[0], b, sizeof b);
+    CHECK(n == 26 && std::string(b, n > 0 ? (size_t)n : 0) == "early-stdout\nearly-stderr\n");
+    (void)::close(in[0]); (void)::close(out[0]); (void)::close(diag[0]);
+}
+
+void test_serial_prefill_process(const std::string& mock) {
+    std::string err;
+    for (const bool serial : {false, true}) {
+        SharedRegion r;
+        CHECK(SharedRegion::create(front_handoff_slots(4096, 4096 * 32768, serial), r, err));
+        CHECK(front_handoff_matches(r, 4096, 4096 * 32768));
+        CHECK(!front_handoff_matches(r, 4096, 2048 * 32768));
+        CHECK(r.slots() == (serial ? 5 : 6));
+        CHECK(r.bytes() == 4 * 4096 + (serial ? 1U : 2U) * 4096 * 32768);
+    }
+    SharedRegion region;
+    CHECK(SharedRegion::create(front_handoff_slots(4096, 32768, true), region, err));
+    WorkerProcess w;
+    CHECK(WorkerProcess::launch(mock, {"serial-prefill"}, 2000, w, err));
+    RemoteFrontStage front(w.socket(), 2000);
+    CHECK(front.hello(test_identity(), region, err));
+    const int32_t tokens[] = {17, 119, 22, 98, 42, 9};
+    const auto* row = static_cast<const float*>(region.slot(2));
+    CHECK(front.prefill(tokens, 3, 0, false, err));
+    CHECK(row[0] == 22.75f);
+    CHECK(!front.prefill_start(tokens + 3, 2, 3, 1, err));
+    CHECK(err.find("second slot") != std::string::npos);
+    CHECK(!front.broken() && row[0] == 22.75f);
+    CHECK(front.prefill(tokens + 3, 2, 3, true, err));
+    CHECK(row[0] == 42.75f);
+    CHECK(!front.prefill(tokens, 1, 3, false, err));  // reject stale position, leave shared row untouched
+    CHECK(row[0] == 42.75f);
+    CHECK(front.run(1, tokens + 5, 5, err));
+    CHECK(static_cast<float*>(region.slot(0))[0] == 9.5f);
+    CHECK(front.commit(1, err));
+    CHECK(w.finish(err));
 }
 
 void test_worker_process(const std::string& mock) {
@@ -1029,7 +1128,8 @@ int main(int argc, char** argv) {
     test_protocol_errors();
     test_worker_lost_and_timeout();
     test_send_deadline_when_worker_stops_reading();
-    if (argc > 1) { test_worker_process(argv[1]); test_worker_device_env(argv[1]); }
+    test_send_coalesced_frame_partial_writes();
+    if (argc > 1) { test_worker_process(argv[1]); test_worker_device_env(argv[1]); test_worker_stdio(argv[1]); test_serial_prefill_process(argv[1]); }
     else std::fprintf(stderr, "note: no mock worker path given; the process tests were skipped\n");
     if (g_failed) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failed);

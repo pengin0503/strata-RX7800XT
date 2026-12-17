@@ -29,6 +29,43 @@ def gguf(tensors):
 
 
 class SwiftFiles(unittest.TestCase):
+    def test_r41_ple_verifier_ab_requires_native_route_and_real_bytes(self):
+        arm = "swift-verify-ple-q8"
+        a, b = bench.arm_env(arm)
+        self.assertEqual(a.items() ^ b.items(),
+                         {("STRATA_SWIFT_VERIFY_PLE_Q8", "0"), ("STRATA_SWIFT_VERIFY_PLE_Q8", "1")})
+        self.assertEqual(a["STRATA_PLE_RAM_DECODE"], "0")
+        self.assertEqual(a["STRATA_PLE_FUSED_WAIT_COPY"], "0")
+        args = SimpleNamespace(arm=arm, binary="strata", pack="pack", native="swift",
+                               ple="ple", tokens="ids", max_new=8, profile="profile")
+        cmd = bench.command(args, "A")
+        self.assertNotIn("--mtp", cmd)
+        self.assertEqual(cmd[cmd.index("--mtp-max-t") + 1], "1")
+        self.assertEqual(cmd[cmd.index("--pipeline-windows") + 1], "0")
+        self.assertEqual(cmd[cmd.index("--ple-io") + 1], "direct")
+        gpu = "strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)\n"
+        active = "strata verify: Swift packed Q8_0 PLE active: 2176 bytes/token vs 8192 FP32\n"
+        self.assertEqual(bench.measured_candidate_dispatch(arm, "B", gpu + active, 95324)["bytes_per_row"], 2176)
+        self.assertEqual(bench.measured_candidate_dispatch(arm, "A", gpu, 95324)["bytes_per_row"], 8192)
+        for invalid_side, log in (("B", gpu), ("A", gpu + active), ("B", active),
+                                  ("B", gpu + active + active), ("B", gpu + active.replace("2176", "8192"))):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                bench.measured_candidate_dispatch(arm, invalid_side, log, 95324)
+
+    def test_r41_df2_final_writes_requires_independent_selector_receipt(self):
+        arm = "df2-final-writes"
+        a, b = bench.arm_env(arm)
+        self.assertEqual(a.items() ^ b.items(), {("STRATA_DF2_FINAL_WRITES", "0"), ("STRATA_DF2_FINAL_WRITES", "1")})
+        self.assertEqual(a["STRATA_DF2_SELECTOR_REUSE"], "0")
+        self.assertEqual(a["STRATA_DF2_CAUSAL_PREFIX"], "0")
+        prefix = "strata dflash2: final writes "
+        baseline, candidate = prefix + "mode=0 residual=1 planar=1", prefix + "mode=1 residual=0 planar=0"
+        self.assertEqual(bench.df2_port_receipt(arm, baseline, "A", 4)["planar"], 1)
+        self.assertEqual(bench.df2_port_receipt(arm, candidate, "B", 6)["residual"], 0)
+        for bad in (baseline, "", candidate + "\n" + candidate, candidate.replace("planar=0", "planar=1")):
+            with self.assertRaises(ValueError):
+                bench.df2_port_receipt(arm, bad, "B", 6)
+
     def test_lm_kv_reuse_requires_fresh_two_chunk_staging_and_exact_page_counts(self):
         a, b = bench.arm_env("lm-kv-reuse")
         self.assertEqual(a.items() ^ b.items(),
@@ -1199,6 +1236,19 @@ class SwiftBench(SwiftFiles):
         with self.assertRaisesRegex(ValueError, "receipt digest mismatch"):
             bench.run(args)
 
+    def test_ple_q8_verifier_dry_run_uses_plain_t1_and_fixed_placement(self):
+        opts, _ = self.setup_inplace()
+        argv = self.args + list(opts) + ["--arm", "swift-verify-ple-q8", "--dry-run",
+                                         "--expert-cache-slots", "40", "--decode-wall-receipt"]
+        args = bench.parse_args(argv)
+        report, _ = bench.run(args)
+        self.assertTrue(report["status"] == "dry-run")
+        self.assertEqual(report["commands"]["A"], report["commands"]["B"])
+        self.assertNotIn("--mtp", report["commands"]["A"])
+        args.expert_cache_slots = None
+        with self.assertRaisesRegex(ValueError, "pinned decode contrasts"):
+            bench.run(args)
+
     def test_df2_prefix_two_caps_complete_quality_and_timed_runs(self):
         argv, df2 = self.df2_prefix_args()
         self.paths["mtp"].rename(self.paths["mtp"].with_name("unavailable-mtp"))
@@ -1243,6 +1293,10 @@ print(f"speculation {rounds} rounds of {cap}, drafts accepted 2 of {offered} ({2
 print(f"accepted per round 0:{rounds-2} 1:2", " ".join(f"{i}:0" for i in range(2,cap)))
 print(f"native decode wall: committed={count} rounds={rounds} wall_us=2000 final_drain_us=4")
 log(f"strata dflash2: causal prefix mode={mode} physical=8 active={cap} drafts={cap-1} layers=1 completed={rounds-1} ineligible=0 digest={cap:016x}")
+if "STRATA_DF2_FINAL_WRITES" in os.environ:
+    final = int(os.environ["STRATA_DF2_FINAL_WRITES"])
+    assert os.environ["STRATA_DF2_SELECTOR_REUSE"] == "0"
+    log(f"strata dflash2: final writes mode={final} residual={1-final} planar={1-final}")
 """)
         for cap in (4, 6):
             out = df2.parent / f"cap{cap}-out"
@@ -1256,6 +1310,21 @@ log(f"strata dflash2: causal prefix mode={mode} physical=8 active={cap} drafts={
             self.assertEqual([r["side"] for r in report["runs"]], list("ABBAAB"))
             self.assertTrue(all(r["df2_prefix_route"]["active_rows"] == cap for r in report["runs"]))
             self.assertEqual(report["summary"]["B"]["committed_per_wall_second"]["median"], 4000)
+
+        # The new final-writes contrast requires the five actual Swift layers.
+        args = bench.parse_args(argv + ["--arm", "df2-final-writes", "--df2-cap", "4",
+                                       "--out", str(df2.parent / "final-writes")])
+        with self.assertRaisesRegex(ValueError, "5-layer Swift"):
+            bench.run(args)
+        df2.write_bytes(self.df2_prefix_pack(layers=5))
+        manifest = json.loads(args.inplace_receipt.read_text())
+        manifest["inputs_sha256"][df2.name] = hashlib.sha256(df2.read_bytes()).hexdigest()
+        args.inplace_receipt.write_text(json.dumps(manifest))
+        with patch.object(bench, "swap", return_value=(0, 0, 0)), patch.object(bench, "swap_used_kib", return_value=0):
+            report, ids = bench.run(args)
+        self.assertEqual(ids, [1] * 8)
+        self.assertEqual(report["quality_kl"], [0.0] * 8)
+        self.assertTrue(all(r["df2_port_route"]["planar"] == int(r["side"] == "A") for r in report["runs"]))
 
     def test_qsa_identity_rows_rejects_remapped_or_incomplete_staged_geometry(self):
         text = "strata prefill: KV comparison chunks=8191,1\n"
@@ -2047,6 +2116,69 @@ if enabled or {mode!r} != 'silent':
             a, b = bench.arm_env(arm)
             self.assertEqual(a | {switch: "1"}, b)
             self.assertEqual(a[switch], "0")
+
+    def test_late_swift_quality_cli_is_separate_and_blocks_timed_output_drift(self):
+        argv, _ = self.setup_inplace(95324)
+        path = self.paths["binary"]
+        code = '''#!/usr/bin/env python3
+import os, struct, sys
+count = int(sys.argv[sys.argv.index("--max-new")+1])
+mode = "timed"
+range_spec = os.getenv("STRATA_LOGITS_DUMP_RANGE")
+out = os.getenv("STRATA_LOGITS_DUMP")
+if out is not None:
+    mode = "late" if range_spec is not None else "prefix"
+    start, end = map(int, range_spec.split(':')) if range_spec else (2, count+2)
+    row = struct.pack('<f', 5.0) + b'\\0' * (248320 * 4 - 4)
+    with open(out, 'wb') as f:
+        if range_spec:
+            f.write(struct.pack('<4sIqq', b'SLOG', 1, start, end))
+        for seq in range(count):
+            p = seq + 2
+            f.write(struct.pack('<4iq', 0x53474F4C, 1, 248320, seq, p))
+            if start <= p < end:
+                f.write(row)
+print("diagnostic mode: " + mode)
+print("strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)", file=sys.stderr)
+print("strata generate: experts from the GGUF shards in place, no experts.bin", file=sys.stderr)
+print("strata mtp: draft head over 95324 tokens (1.1 MiB)", file=sys.stderr)
+print("strata mtp: draft layer loaded (native Q4_K/Q4_K), 200 MiB", file=sys.stderr)
+print("prompt  : 1 2 3")
+ids = [0] * count
+MODE_CHANGE
+print("output  : " + ' '.join(map(str, ids)))
+print(f"speculation  {count} rounds of 5, drafts accepted 0 of 0 (0.000), 1.00 tokens per round")
+print(f"accepted per round 0:{count} 1:0 2:0 3:0 4:0")
+print("resident RAM   1.00 GiB of experts in RAM, 0 blob reads from the file")
+print("expert tiers   decode: RAM 2 blobs, files 0 blobs, 0.0 MB read from the files")
+print("prefill expert file bytes: 0")
+print(f"decode  {count} tokens in 20.0 ms  ->  {count*50:.2f} tok/s")
+print("prefill  2 tokens in 0.5 ms  ->  4000.00 tok/s  (time to first token 4.4 ms)")
+'''
+        # Both timed arms independently agree with one another, so only the
+        # comparison to the late diagnostic run catches the drift.
+        for bad in (False, True):
+            suffix = "bad" if bad else "good"
+            out = path.parent / suffix
+            path.write_text(code.replace("MODE_CHANGE", 'if mode == "timed": ids[-1] = 1' if bad else ""))
+            with patch.object(bench, "swap_used_kib", return_value=0), patch.dict(
+                    os.environ, {"STRATA_LOGITS_DUMP_RANGE": "ambient must not leak"}):
+                self.assertEqual(self.run_bench(*argv, "--out", str(out), "--max-new", "16",
+                                 "--late-quality-start", "8", "--scratch-dir", str(path.parent)),
+                                 int(bad), self.stderr.getvalue())
+            report = json.loads((out / "report.json").read_text())
+            self.assertFalse(report["late_quality"]["timed"])
+            self.assertEqual(report["late_quality"]["kld"], [0.0] * 8)
+            self.assertEqual(report["late_quality"]["rows_start_pos"], 10)
+            self.assertIn("diagnostic mode: prefix", (out / "quality-A.log").read_text())
+            self.assertIn("diagnostic mode: late", (out / "late-quality-B.log").read_text())
+            self.assertIn("diagnostic mode: timed", (out / "1-A.log").read_text())
+            if bad:
+                self.assertIn("timed run differed from late quality replay", self.stderr.getvalue())
+                self.assertEqual(report["status"], "incomplete")
+            else:
+                self.assertEqual(len(report["runs"]), 6)
+                self.assertEqual(report["status"], "measured; not a promotion gate")
 
     def test_real_subprocess_and_alternating_order(self):
         blocked = {"STRATA_SH_STREAM": "1", "GPU_MAX_HW_QUEUES": "2", "HSA_OVERRIDE_GFX_VERSION": "11.0.0"}

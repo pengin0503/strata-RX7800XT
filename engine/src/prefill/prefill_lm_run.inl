@@ -296,7 +296,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     struct LmEntry { int32_t e, r0, nr; };
     struct LmGrp { size_t j0, j1; int32_t r0, nr, maxr; int64_t b_at, u_at, uo_at, nu; };
     const size_t ner_cap = (size_t) std::max<int32_t>(NEr, 1) + 1;
-    std::vector<int32_t> lm_cnt, lm_off, lm_uniq, lm_fill, lm_slot, lm_fillp;
+    std::vector<int32_t> lm_cnt, lm_off, lm_uniq, lm_fill, lm_slot, lm_fillp, lm_route_words;
     lm_cnt.reserve(ner_cap); lm_off.reserve(ner_cap); lm_fill.reserve(ner_cap); lm_uniq.reserve(ner_cap);
     std::vector<char> lm_layer_pin; lm_layer_pin.reserve(ner_cap);
     std::vector<int> lm_job_of, lm_stage_of; lm_job_of.reserve(ner_cap); lm_stage_of.reserve(ner_cap);
@@ -508,7 +508,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 if (l == LE) {
                     stats_.tokens += T;
                     ++stats_.chunks;
-                    dump_final_residuals_64(m.R, T, p0, c0, cs);
+                    if (!dump_final_residuals_64(m.R, T, p0, c0, cs, err)) return false;
                     if (on_chunk || on_stage_chunk) {
                         if (cudaStreamSynchronize(cs) != cudaSuccess) {
                             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
@@ -812,7 +812,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             }
             ms_attn += ms_since(ta);
             if (l == LE) break;
-            if (!lm_experts(l, Sn, lm_byte_ids, lm_router_handoff)) return false;
+            if (!lm_experts(l, Sn, lm_byte_ids, lm_router_handoff, subs)) return false;
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_on && tap_super_rows > 0) {

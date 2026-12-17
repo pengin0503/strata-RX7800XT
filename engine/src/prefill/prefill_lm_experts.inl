@@ -1,5 +1,6 @@
 // engine/src/prefill/prefill_lm_experts.inl - Layer-major MoE expert grouping, staging, and execution lambda for Prefill::lm_run.
-    auto lm_experts = [&](int64_t l, int64_t Sn, bool byte_ids, const SwiftLmRouterHandoff& handoff) -> bool {
+    auto lm_experts = [&](int64_t l, int64_t Sn, bool byte_ids, const SwiftLmRouterHandoff& handoff,
+                          const std::vector<LmSub>& subs) -> bool {
         const auto th0 = Clock::now();
         struct StagerDone {
             LmStagerDrain& jobs;
@@ -43,6 +44,11 @@
             const int32_t e = id_at((size_t) i);
             if (e < 0 || e >= NEr) { err = "prefill (layer-major): routed id out of range"; return false; }
             ++cnt[(size_t) e];
+        }
+        if (on_routes && !strata::prefill::observe_lm_routes(idsw, Sn, K, byte_ids, subs, lm_route_words,
+                [&](const int32_t* ids, int64_t words) { on_routes(l, ids, words); })) {
+            err = "prefill (layer-major): invalid router observer sub-chunks";
+            return false;
         }
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;

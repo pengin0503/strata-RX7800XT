@@ -30,6 +30,11 @@
 #include <set>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/wait.h>
+#endif
+
 namespace ng = strata::ngram;
 namespace k = strata::kernels;
 using strata::platform::now_us;
@@ -787,9 +792,15 @@ void table_is_consistent_under_concurrent_use(const std::string& dir) {
 
 /// #6026 / #5942 / #6013: which `--ple-gguf` files are a table only (kept out of the native dense shard list) and which
 /// are a model shard.  Tiny GGUF headers, no payload beyond the table's own rows.
-struct FixtureTensor { const char* name; std::vector<uint64_t> shape; uint32_t type; uint64_t bytes; };
+struct FixtureTensor {
+    const char* name;
+    std::vector<uint64_t> shape;
+    uint32_t type;
+    uint64_t bytes;
+    uint64_t offset_override = UINT64_MAX;
+};
 std::string write_fixture_gguf(const std::string& path, const char* arch, const std::vector<FixtureTensor>& ts,
-                               bool split_keys = false) {
+                               bool split_keys = false, const double* ple_scale = nullptr) {
     std::ofstream out(path, std::ios::binary);
     if (!out) return {};
     const auto le = [](auto value, int bytes) {
@@ -798,9 +809,15 @@ std::string write_fixture_gguf(const std::string& path, const char* arch, const 
         return s;
     };
     const auto str = [&](const char* s) { return le((uint64_t) std::strlen(s), 8) + std::string(s); };
-    const uint64_t n_kv = (arch ? 1 : 0) + (split_keys ? 3 : 0);
+    const uint64_t n_kv = (arch ? 1 : 0) + (split_keys ? 3 : 0) + (ple_scale ? 2 : 0);
     std::string head = "GGUF" + le(3u, 4) + le((uint64_t) ts.size(), 8) + le(n_kv, 8);
     if (arch) head += str("general.architecture") + le(8u, 4) + str(arch);
+    if (ple_scale) {
+        uint64_t bits;
+        std::memcpy(&bits, ple_scale, sizeof bits);
+        head += str("strata.ple.format") + le(8u, 4) + str("f8_e4m3");
+        head += str("strata.ple.scale") + le(12u, 4) + le(bits, 8);
+    }
     if (split_keys) {   // as Unsloth's engram file and a set's own shards carry them (UINT16 = 2, INT32 = 5)
         head += str("split.no") + le(2u, 4) + le(2u, 2);
         head += str("split.count") + le(2u, 4) + le(6u, 2);
@@ -810,7 +827,7 @@ std::string write_fixture_gguf(const std::string& path, const char* arch, const 
     for (const FixtureTensor& t : ts) {   //  refuses a table file that is longer than its table)
         head += str(t.name) + le((uint32_t) t.shape.size(), 4);
         for (uint64_t d : t.shape) head += le(d, 8);
-        head += le(t.type, 4) + le(offset, 8);
+        head += le(t.type, 4) + le(t.offset_override == UINT64_MAX ? offset : t.offset_override, 8);
         end = offset + t.bytes;
         offset += (t.bytes + 31) / 32 * 32;
     }
@@ -821,6 +838,97 @@ std::string write_fixture_gguf(const std::string& path, const char* arch, const 
     out.close();
     return out ? path : std::string();
 }
+
+#if defined(__linux__)
+struct PleTestEnv {
+    const char* key;
+    const bool had;
+    const std::string previous;
+    PleTestEnv(const char* k, const char* v)
+        : key(k), had(std::getenv(k)), previous(had ? std::getenv(k) : "") {
+        if (v) ::setenv(key, v, 1);
+        else ::unsetenv(key);
+    }
+    ~PleTestEnv() {
+        if (had) ::setenv(key, previous.c_str(), 1);
+        else ::unsetenv(key);
+    }
+};
+
+void malformed_ple_is_not_published(const std::string& dir) {
+    const PleTestEnv no_cp2("STRATA_PLE_CP2_PATH", nullptr), no_strict("STRATA_STRICT_ZERO_SSD", nullptr),
+                     no_nopin("STRATA_PLE_RAM_NOPIN", nullptr);
+    const FixtureTensor q8{"per_layer_token_embd.weight", {k::PLE_HEAD_DIM, 2}, 8, 2*k::PLE_ROW_BYTES_Q8_0};
+    const FixtureTensor good{"adjacent.weight", {256}, 0, 1024};
+    auto empty = q8; empty.shape[1] = 0; empty.bytes = 0;
+    auto huge = q8; huge.shape[1] = (uint64_t{1} << 32) + 1;
+    auto misaligned = q8; misaligned.offset_override = 33;
+    auto too_short = q8; too_short.bytes = 32;
+    auto previous = good; previous.bytes = 32;
+    const FixtureTensor i8{"per_layer_token_embd.weight", {k::PLE_HEAD_DIM, 2}, 24, 2*k::PLE_HEAD_DIM};
+    k::PleTable table;
+    std::string err;
+    auto test = [&](std::vector<FixtureTensor> ts, const char* why, const double* scale = nullptr) {
+        const auto path = write_fixture_gguf(dir + "/ple-r43-bad.gguf", "strata-ple", ts, false, scale);
+        const auto valid = write_fixture_gguf(dir + "/ple-r43-good.gguf", "strata-ple", {good, q8});
+        for (auto mode : {k::PleIo::Mmap, k::PleIo::Direct}) {
+            k::PleIoOptions io;
+            io.mode = mode;
+            io.io_thread = false;
+            io.cache_rows = 0;
+            CHECK(table.open(valid, err, io), "known good PLE before refusal: %s", err.c_str());
+            CHECK(!table.open(path, err, io) && !table.is_open() && !table.rows() && !table.table_bytes() &&
+                  err.find(why) != std::string::npos, "expected closed PLE and %s; got %s", why, err.c_str());
+            table.close();
+        }
+        std::filesystem::remove(path);
+        std::filesystem::remove(valid);
+    };
+    test({empty, good}, "row count");
+    test({huge, good}, "row count");
+    test({good, misaligned}, "alignment");
+    test({too_short, good}, "overlap");
+    test({previous, q8}, "overlap");
+    const double overflow = 1e250, underflow = 1e-250;
+    test({i8, good}, "FP32", &overflow);
+    test({i8, good}, "FP32", &underflow);
+
+    const auto path = write_fixture_gguf(dir + "/ple-r43-policy.gguf", "strata-ple", {good, q8});
+    {
+        const PleTestEnv strict("STRATA_STRICT_ZERO_SSD", "1");
+        k::PleIoOptions io;
+        io.mode = k::PleIo::Mmap;
+        CHECK(!table.open(path, err, io) && !table.is_open() && err.find("mmap") != std::string::npos,
+              "strict zero-SSD accepted pageable mmap: %s", err.c_str());
+        io.lock = true;
+        if (table.open(path, err, io)) {
+            CHECK(table.locked() && !table.unlock() && table.locked(),
+                  "strict zero-SSD allowed a successful RAM lock to be downgraded");
+        }
+        table.close();
+        if (::geteuid() != 0) {
+            // Confine this deliberately impossible memlock limit to a
+            // single test child, never the normal test process.
+            const pid_t child = ::fork();
+            if (child == 0) {
+                const rlimit none{0, 0};
+                if (::setrlimit(RLIMIT_MEMLOCK, &none) != 0) ::_exit(2);
+                const bool opened = table.open(path, err, io);
+                ::_exit(!opened && !table.is_open() && !table.rows() && err.find("RLIMIT_MEMLOCK") != std::string::npos ? 0 : 1);
+            }
+            int status = 0;
+            CHECK(child > 0 && ::waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
+                  "strict zero-SSD published a table despite impossible memlock");
+        }
+        io.mode = k::PleIo::Direct;
+        const PleTestEnv nopin("STRATA_PLE_RAM_NOPIN", "1"), headroom("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB", "9999999999999999999999999");
+        CHECK(!table.open(path, err, io) && !table.is_open() && err.find("headroom") != std::string::npos,
+              "strict zero-SSD did not report the actual RAM refusal: %s", err.c_str());
+    }
+    table.close();
+    std::filesystem::remove(path);
+}
+#endif
 
 void ple_files_are_told_from_model_shards(const std::string& dir) {
     const uint32_t IQ4_NL = 20, Q8_0 = 8, F32 = 0;
@@ -1348,6 +1456,11 @@ int main(int argc, char** argv) {
     if (self) {
         // ng::ROW_BYTES (90, IQ4_NL, production default) and 110 (#296, OrcaRouter's Q5_0 PLE rows) through the
         // same generic row_bytes path -- see the comment on selftest().
+#if defined(__linux__)
+        // Run the memlock-limit child before any test starts the
+        // process-wide gather worker team.
+        malformed_ple_is_not_published(dir);
+#endif
         all_formats_round_trip(dir);               // every format of k::ple_formats(), both readers, vs its dequantizer
 #if defined(__linux__)
         incremental_q8_owners(dir);

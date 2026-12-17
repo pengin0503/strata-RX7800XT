@@ -541,6 +541,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
     std::vector<int64_t> kv_chunk_shape;
     int64_t qsa_score_tiles = 0, qsa_score_peak_pitch = 0;
+    PrefillDebugTail debug_tail;
 
     for (int64_t c0 = 0, T = 0; c0 < n; c0 += T) {
         #include "prefill_run_chunk_setup.inl"
@@ -983,6 +984,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
             }
         }
+        if (dbg_nan) debug_tail.complete(p0, T);
         #include "prefill_run_handoff.inl"
         if (rope_observe && rope_use.heads > 0)
             std::fprintf(stderr, "strata prefill: QSA RoPE share mode=%d pos=%lld rows=%lld heads=%lld reused=%lld pairs=%lld\n",

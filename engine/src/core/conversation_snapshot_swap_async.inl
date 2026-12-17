@@ -206,6 +206,10 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
     conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (!image.host_payload_ready()) {
+        error = "conversation snapshot: cannot verify failed K/V host transfer";
+        return false;
+    }
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
     auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash) {
@@ -263,8 +267,14 @@ void conversation_park_join() {
     ParkAsync& a = park_async();
     std::lock_guard<std::mutex> lk(a.mu);
     if (a.pending.valid()) {
-        const cudaError_t e = a.pending.get();
-        if (e != cudaSuccess) std::fprintf(stderr, "strata: STRATA_PARK_ASYNC: a parked K/V copy failed (%s)\n", cudaGetErrorString(e));
+        const auto pending = std::move(a.pending);
+        try {
+            const auto e = static_cast<cudaError_t>(pending.get());
+            if (e != cudaSuccess)
+                std::fprintf(stderr, "strata: STRATA_PARK_ASYNC: a parked K/V copy failed (%s)\n", cudaGetErrorString(e));
+        } catch (...) {
+            std::fprintf(stderr, "strata: STRATA_PARK_ASYNC: a parked K/V worker failed\n");
+        }
     }
 }
 
@@ -356,7 +366,8 @@ void conversation_park_async_abandon() {
     if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
 }
 
-bool conversation_park_async_launch(std::string& error) {
+bool conversation_park_async_launch(std::shared_future<int>& completion, std::string& error) {
+    completion = {};
     ParkAsync& a = park_async();
     if (!a.active) return true;
     a.active = false;
@@ -385,7 +396,8 @@ bool conversation_park_async_launch(std::string& error) {
     const int dev = a.dev;
     std::lock_guard<std::mutex> lk(a.mu);
     // two pinned pieces in turn: the next piece's DMA runs while this one is copied into its segment
-    a.pending = std::async(std::launch::async, [items = std::move(items), stage, host, st, dev] {
+    auto copy = [items = std::move(items), stage, h0 = host[0], h1 = host[1], st, dev] {
+        void* host[2] = {h0, h1};
         conversation_detail::background_thread_placement();
         cudaEvent_t done[2] = {nullptr, nullptr};
         cudaError_t e = cudaSetDevice(dev);
@@ -413,8 +425,17 @@ bool conversation_park_async_launch(std::string& error) {
         land(b ^ 1);
         if (e != cudaSuccess) (void) cudaStreamSynchronize(st);
         for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
-        return e;
-    });
+        return static_cast<int>(e);
+    };
+    try {
+        a.pending = std::async(std::launch::async, std::move(copy)).share();
+        completion = a.pending;
+    } catch (const std::exception&) {
+        conversation_park_slot_release(a.slot_tag);
+        a.slot_tag = 0;
+        error = "conversation snapshot: cannot start background K/V transfer";
+        return false;
+    }
     return true;
 }
 

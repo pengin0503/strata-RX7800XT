@@ -1,10 +1,18 @@
 // lm_walk_rule.hpp: the experts the layer-major prompt walk counts and streams (#5104, #5354, #5966, #6018, #6134).
 // A 256-expert pack on an engine compiled for 512: the walk must not ask for experts 256.., and the resident-slot table has the MODEL's stride.  No GPU, no model.
+#include <array>
 #include <cstdio>
+#include <string>
+#include <string_view>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #include <vector>
 
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/lm_hc_up_views.hpp"
+#include "strata/prefill/prefill_debug_tail.hpp"
+#include "../../src/prefill/prefill_env_config.hpp"
 
 using strata::prefill::lm_expert_count;
 using strata::prefill::lm_streamed_experts;
@@ -12,7 +20,174 @@ using strata::prefill::lm_streamed_experts;
 static int failed = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
 
+static void check_chunk_only_diagnostics() {
+    using strata::prefill::env_cfg::lm_chunk_probe;
+    using S = std::string_view;
+    const char* active = nullptr;
+    const char* value = nullptr;
+    auto read = [&](S name) -> const char* { return active && name == active ? value : nullptr; };
+    CHECK(lm_chunk_probe(read) == nullptr);
+    // Match the actual consumers, not arbitrary truthiness. Legacy
+    // presence probes remain active even for an empty value or "0".
+    for (const char* key : {"STRATA_SEL_OVERLAP", "STRATA_IDX_FP16_CHECK", "STRATA_DBG_CPU_GATE",
+                           "STRATA_DUMP_MOE_INPUT"}) {
+        active = key;
+        for (const char* v : {"", "0", "1", "false"}) {
+            value = v;
+            const char* got = lm_chunk_probe(read);
+            CHECK(got && S(got) == active);
+        }
+    }
+    active = "STRATA_QSA_DUMP";
+    value = "";
+    CHECK(lm_chunk_probe(read) == nullptr);
+    value = "qsa.bin";
+    CHECK(lm_chunk_probe(read) != nullptr);
+    for (const char* key : {"STRATA_F16_RANGE", "STRATA_DBG_NAN", "STRATA_STATE_HASH_GDN", "STRATA_PF_STEP_SYNC"}) {
+        active = key;
+        for (const char* v : {"", "0", "false", "off", "no", "none"}) {
+            value = v;
+            CHECK(lm_chunk_probe(read) == nullptr);
+        }
+        for (const char* v : {"1", "true", "ON", "Yes", "-1"}) {
+            value = v;
+            const char* got = lm_chunk_probe(read);
+            CHECK(got && S(got) == active);
+        }
+    }
+    for (const char* key : {"STRATA_HC_UPMIX_CHECK", "STRATA_CVEC_FUSE_CHECK"}) {
+        active = key;
+        for (const char* v : {"", "0", "-1", "true"}) {
+            value = v;
+            CHECK(lm_chunk_probe(read) == nullptr);
+        }
+        value = "2";
+        const char* got = lm_chunk_probe(read);
+        CHECK(got && S(got) == active);
+    }
+    active = "STRATA_DBG_FORCE_SLOW_LAYER";
+    value = "0";
+    CHECK(lm_chunk_probe(read) == nullptr);
+    value = "1";
+    CHECK(lm_chunk_probe(read) != nullptr);
+    for (const char* key : {"STRATA_PREFILL_DUMP_R", "STRATA_PF_SWIFT_LM_QSA_QUERY_SUFFIX",
+                           "STRATA_PF_SWIFT_LM_QSA_PAGE_WAVE", "STRATA_PF_SWIFT_LM_QSA_ROPE",
+                           "STRATA_PREFILL_TIMING", "STRATA_PF_KV_AB_PROBE"}) {
+        active = key;
+        value = "1";
+        CHECK(lm_chunk_probe(read) == nullptr);
+    }
+}
+
+static void check_route_observer() {
+    using strata::prefill::observe_lm_routes;
+    struct Sub { int64_t t0, T; };
+    std::vector<int32_t> scratch, ids;
+    constexpr int64_t K = 8;
+    unsigned cases = 0;
+    for (int64_t n : {1, 2, 7, 128, 512, 4096, 8192, 32768}) {
+        ids.resize(size_t(n * K));
+        std::vector<uint8_t> narrow(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            ids[i] = int32_t((i * 31 + i / 17) & 255u);
+            narrow[i] = static_cast<uint8_t>(ids[i]);
+        }
+        for (int64_t chunk : {1, 3, 31, 512, 4096, 8192, 16384}) {
+            std::vector<Sub> subs;
+            for (int64_t r = 0; r < n; r += chunk) subs.push_back({r, std::min(chunk, n-r)});
+            for (bool packed : {false, true}) {
+                // The actual GPU writes byte IDs to the same backing storage.
+                std::vector<int32_t> backed((narrow.size() + 3u) / 4u);
+                std::memcpy(backed.data(), narrow.data(), narrow.size());
+                auto read = packed ? backed.data() : ids.data();
+                size_t j = 0;
+                CHECK(observe_lm_routes(read, n, K, packed, subs, scratch, [&](const int32_t* got, int64_t words) {
+                    if (j >= subs.size()) { CHECK(false); return; }
+                    CHECK(words == subs[j].T * K);
+                    CHECK(std::equal(got, got + words, ids.data() + subs[j].t0 * K));
+                    if (!packed) CHECK(got == ids.data() + subs[j].t0 * K);
+                    ++j;
+                }));
+                CHECK(j == subs.size());
+                ++cases;
+            }
+        }
+    }
+    const std::array bad{
+        std::vector<Sub>{}, std::vector<Sub>{{1, 1}}, std::vector<Sub>{{0, 1}, {0, 1}},
+        std::vector<Sub>{{0, 1}, {1, 0}}, std::vector<Sub>{{0, 1}, {1, 2}},
+        std::vector<Sub>{{0, 1}, {9, 1}}, std::vector<Sub>{{0, 1}}};
+    for (const auto& subs : bad) {
+        int callbacks = 0;
+        CHECK(!observe_lm_routes(ids.data(), 2, K, false, subs, scratch, [&](const int32_t*, int64_t) { ++callbacks; }));
+        CHECK(callbacks == 0);
+        ++cases;
+    }
+    const std::array<Sub, 1> valid{{{0, 2}}};
+    CHECK(!observe_lm_routes(nullptr, 2, K, true, valid, scratch, [](const int32_t*, int64_t) { CHECK(false); }));
+    CHECK(!observe_lm_routes(ids.data(), INT64_MAX, K, true, valid, scratch, [](const int32_t*, int64_t) { CHECK(false); }));
+    auto null_visit = [](const int32_t*, int64_t) { CHECK(false); };
+    CHECK(!observe_lm_routes(ids.data(), 2, 0, false, valid, scratch, null_visit));
+    CHECK(cases == 119);
+}
+
+static void check_debug_tail() {
+    using strata::prefill::PrefillDebugTail;
+    PrefillDebugTail tail;
+    CHECK(tail.row == -1 && tail.pos == -1);
+    tail.complete(0, 2048);
+    tail.complete(2048, 4096);
+    tail.complete(6144, 2048);
+    CHECK(tail.row == 2047 && tail.pos == 8191);
+    CHECK(tail.row != (8192 - 1) % 4096); // legacy report reads a stale row
+    tail.complete(20000, 256);
+    // A graceful yield before the next chunk leaves this completed row live.
+    CHECK(tail.row == 255 && tail.pos == 20255);
+    CHECK(tail.row != (16384 - 1) % 4096);
+    tail.complete(20000, 0);
+    CHECK(tail.row == 255 && tail.pos == 20255);
+    tail.complete(INT64_MAX, 2);
+    CHECK(tail.row == 255 && tail.pos == 20255);
+}
+
+static void check_debug_dump() {
+#if defined(__linux__)
+    using strata::prefill::write_prefill_dump;
+    std::string err;
+    const auto emit = [](std::FILE* f) { return std::fwrite("abcd", 1, 4, f) == 4; };
+    char path[] = "/tmp/strata-pf-dump-XXXXXX";
+    const int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    (void) close(fd);
+    CHECK(write_prefill_dump(path, "wb", "test dump", err, emit));
+    CHECK(write_prefill_dump(path, "ab", "test dump", err, emit));
+    if (auto* f = std::fopen(path, "rb")) {
+        std::array<char, 9> replay{};
+        CHECK(std::fread(replay.data(), 1, replay.size(), f) == 8);
+        CHECK(std::string_view(replay.data(), 8) == "abcdabcd");
+        CHECK(std::fclose(f) == 0);
+    } else CHECK(false);
+    // An emitter's readback error is not hidden by a subsequent close.
+    auto fail = [&](std::FILE*) { err = "D2H failed"; return false; };
+    CHECK(!write_prefill_dump(path, "ab", "test dump", err, fail));
+    CHECK(err == "D2H failed");
+    (void) unlink(path);
+    err.clear();
+    const auto missing_parent = std::string(path) + "/child";
+    CHECK(!write_prefill_dump(missing_parent.c_str(), "ab", "test dump", err, emit));
+    CHECK(err == "test dump: open failed");
+    err.clear();
+    CHECK(!write_prefill_dump("/dev/full", "ab", "test dump", err, emit));
+    CHECK(err == "test dump: write failed");
+#endif
+}
+
 int main() {
+    check_chunk_only_diagnostics();
+    check_route_observer();
+    check_debug_tail();
+    check_debug_dump();
     // the count: the model's, never above the compiled one
     CHECK(lm_expert_count(256, 512) == 256);   // GSQ-RCO Coder on the default (flash_next) geometry
     CHECK(lm_expert_count(512, 512) == 512);   // Flash-Next: as before

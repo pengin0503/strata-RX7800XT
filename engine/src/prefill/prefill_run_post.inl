@@ -1,20 +1,31 @@
 // engine/src/prefill/prefill_run_post.inl - Post-chunk synchronization, two-pass stats, timing/KVA summary, and GDN state hash.
-    if (dbg_nan) {   // debug: the state the prompt leaves for the token path
-        cudaStreamSynchronize(m.cs);
-        auto bad = [&](const float* d, int64_t n) {
-            std::vector<float> h((size_t) n);
-            cudaMemcpy(h.data(), d, (size_t) n * 4, cudaMemcpyDeviceToHost);
-            int64_t c = 0;
-            double mx = 0;
-            for (float v : h) { c += !std::isfinite(v); if (std::isfinite(v)) mx = std::max(mx, (double) std::fabs(v)); }
-            std::fprintf(stderr, " %lld non-finite (max |x| %.3g)", (long long) c, mx);
+    if (dbg_nan && debug_tail.row >= 0) {   // state left by the last completed chunk, not a reserved slack row
+        if (!pf_copy_ok(cudaStreamSynchronize(m.cs), err, "prompt non-finite check fence")) return false;
+        struct NonFinite { int64_t count = 0; float max_abs = 0.0f; };
+        auto read_bad = [&](const float* d, uint64_t count, NonFinite& out) -> bool {
+            std::vector<float> h((size_t) count);
+            if (!pf_copy_ok(cudaMemcpy(h.data(), d, h.size() * sizeof(float), cudaMemcpyDeviceToHost), err,
+                            "prompt non-finite check readback")) return false;
+            for (float v : h) {
+                out.count += !std::isfinite(v);
+                if (std::isfinite(v)) out.max_abs = std::max(out.max_abs, std::fabs(v));
+            }
+            return true;
         };
-        const int64_t last = (n - 1) % C;
-        std::fprintf(stderr, "strata dbg: prompt end: last residual row");
-        bad(m.R + last * D, D);
-        if (ss.ple.ready()) { std::fprintf(stderr, "; PLE history"); bad(ss.ple.hist, (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM); }
-        std::fprintf(stderr, "; GDN state 0");
-        bad(ss.gdn_state, 64 * 1024);
+        const bool has_ple = ss.ple.ready();
+        const bool has_gdn = ss.gdn_alloc > 0 && ss.gdn_state && gdn_floats > 0;
+        NonFinite residual, ple, gdn;
+        if (!read_bad(m.R + debug_tail.row * D, D, residual) ||
+            (has_ple && !read_bad(ss.ple.hist, uint64_t(strata::kernels::NG_HIST) * strata::kernels::NG_HC_DIM, ple)) ||
+            (has_gdn && !read_bad(ss.gdn_state, std::min<uint64_t>(gdn_floats, 64 * 1024), gdn)))
+            return false;
+        auto print_bad = [](const NonFinite& v) {
+            std::fprintf(stderr, " %lld non-finite (max |x| %.3g)", (long long) v.count, v.max_abs);
+        };
+        std::fprintf(stderr, "strata dbg: prompt end: last residual row at position %lld", (long long) debug_tail.pos);
+        print_bad(residual);
+        if (has_ple) { std::fprintf(stderr, "; PLE history"); print_bad(ple); }
+        if (has_gdn) { std::fprintf(stderr, "; GDN state 0"); print_bad(gdn); }
         std::fprintf(stderr, "\n");
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
@@ -147,12 +158,13 @@
                          (long long) kva_suffix, (long long) kva_split);
     }
     if (env_cfg::state_hash_gdn()) {   // debug: the GDN states as the prompt path leaves them
-        cudaStreamSynchronize(m.cs);
+        if (!pf_copy_ok(cudaStreamSynchronize(m.cs), err, "prompt GDN hash fence")) return false;
         std::vector<uint8_t> b((size_t) gdn_floats * 4);
         std::string line;
         char h[8];
         for (int64_t i = 0; i < ss.gdn_alloc; ++i) {
-            cudaMemcpy(b.data(), ss.gdn_state + (size_t) i * gdn_floats, b.size(), cudaMemcpyDeviceToHost);
+            if (!pf_copy_ok(cudaMemcpy(b.data(), ss.gdn_state + (size_t) i * gdn_floats, b.size(),
+                                       cudaMemcpyDeviceToHost), err, "prompt GDN hash readback")) return false;
             uint64_t x = 1469598103934665603ull;
             for (uint8_t c : b) x = (x ^ c) * 1099511628211ull;
             std::snprintf(h, sizeof(h), "%04llx ", (unsigned long long) (x & 0xffff));

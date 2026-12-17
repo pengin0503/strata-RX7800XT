@@ -148,17 +148,19 @@ bool send_frame(int fd, const Frame& f, int pass_fd, int timeout_ms, std::string
     put<uint32_t>(p, 0);
     const Deadline d(timeout_ms);
     size_t sent = 0;
-    if (pass_fd >= 0) {   // the descriptor rides on the header's first bytes
-        for (;;) {
-            if (!wait_io(fd, POLLOUT, d, err)) return false;
-            struct iovec iov {};
-            iov.iov_base = head;
-            iov.iov_len = kHeader;
-            alignas(struct cmsghdr) char ctl[CMSG_SPACE(sizeof(int))];
-            std::memset(ctl, 0, sizeof ctl);
-            struct msghdr msg {};
-            msg.msg_iov = &iov;
-            msg.msg_iovlen = 1;
+    if (pass_fd >= 0 || !f.payload.empty()) {
+        // Run/Prefill carry both a header and token IDs. Offer them in one
+        // nonblocking syscall; a descriptor still rides the first bytes.
+        struct iovec iov[2] {};
+        iov[0].iov_base = head;
+        iov[0].iov_len = kHeader;
+        iov[1].iov_base = const_cast<uint8_t*>(f.payload.data());   // sendmsg does not modify its input
+        iov[1].iov_len = f.payload.size();
+        alignas(struct cmsghdr) char ctl[CMSG_SPACE(sizeof(int))] {};
+        struct msghdr msg {};
+        msg.msg_iov = iov;
+        msg.msg_iovlen = f.payload.empty() ? 1 : 2;
+        if (pass_fd >= 0) {
             msg.msg_control = ctl;
             msg.msg_controllen = sizeof ctl;
             struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
@@ -166,6 +168,9 @@ bool send_frame(int fd, const Frame& f, int pass_fd, int timeout_ms, std::string
             c->cmsg_type = SCM_RIGHTS;
             c->cmsg_len = CMSG_LEN(sizeof(int));
             std::memcpy(CMSG_DATA(c), &pass_fd, sizeof pass_fd);
+        }
+        for (;;) {
+            if (!wait_io(fd, POLLOUT, d, err)) return false;
             const ssize_t w = ::sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
             if (w < 0) {
                 if (errno == EINTR || errno == EAGAIN) continue;
@@ -177,8 +182,10 @@ bool send_frame(int fd, const Frame& f, int pass_fd, int timeout_ms, std::string
             break;
         }
     }
-    if (!write_rest(fd, head + sent, kHeader - sent, d, err)) return false;
-    return f.payload.empty() || write_rest(fd, f.payload.data(), f.payload.size(), d, err);
+    if (sent < kHeader && !write_rest(fd, head + sent, kHeader - sent, d, err)) return false;
+    const size_t payload_sent = sent > kHeader ? sent - kHeader : 0;
+    return payload_sent == f.payload.size() ||
+           write_rest(fd, f.payload.data() + payload_sent, f.payload.size() - payload_sent, d, err);
 }
 
 Recv recv_frame(int fd, Frame& f, int* got_fd, int timeout_ms, std::string& err) {

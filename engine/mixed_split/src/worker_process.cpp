@@ -122,6 +122,11 @@ bool WorkerProcess::launch(const std::string& exe, const std::vector<std::string
     posix_spawn_file_actions_t fa;
     if (::posix_spawn_file_actions_init(&fa) != 0) return fail("worker: spawn actions");
     int rc = ::posix_spawn_file_actions_adddup2(&fa, pair[1], kWorkerSocketFd);
+    // Isolate the server's stdin and protocol stdout before exec, not
+    // after argument parsing/runtime initialization in the other build.
+    // All child diagnostics, including loader output, remain on stderr.
+    if (rc == 0) rc = ::posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (rc == 0) rc = ::posix_spawn_file_actions_adddup2(&fa, STDERR_FILENO, STDOUT_FILENO);
     std::vector<std::string> store;
     store.push_back(exe);
     for (const auto& a : args) store.push_back(a);

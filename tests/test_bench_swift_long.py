@@ -42,10 +42,12 @@ treatment = os.environ['STRATA_VERIFY_FUSED_GUARD'] == '1'
 rounds, drafts, emitted = 1, 0, 1
 ms = 2 if treatment and prompt[0] == '1' else 1
 lines = []
+histogram = [1, 0, 0, 0, 0]
 while emitted < n:
     width = 1 if quality else min(3, n - emitted + 1)
     emitted += width
     drafts += width - 1
+    histogram[width - 1] += 1
     rounds += 1
     duration = 0.004 if treatment and trace and emitted > 1024 else 0.003
     # Same first-bin total: 341 x 3 us vs 170 x 2 + 170 x 4 + 3 us.
@@ -60,6 +62,9 @@ print('prompt  :', *prompt)
 print('output  :', *(str(i % 23) for i in range(n)))
 ratio = 1.0 if drafts else 0.0
 print(f'speculation  {rounds} rounds of 5, drafts accepted {drafts} of {drafts} ({ratio:.3f}), {emitted/rounds:.2f} tokens per round')
+if arg('--suffix-draft') != '0':
+    print('suffix drafts 0 windows, drafts accepted 0 of 0')
+print('accepted per round', *(f'{i}:{v}' for i, v in enumerate(histogram)))
 print('resident RAM  1 GiB, 0 blob reads from the file')
 print('expert tiers  decode: RAM 2 blobs, files 0 blobs, 0.0 MB read from the files')
 print('prefill expert file bytes: 0')
@@ -93,15 +98,6 @@ print(f'strata generate: prefill {len(prompt)-1} tokens in {1} chunks, 1.0 ms ({
 ).replace(
     "width = 1 if quality else min(3, n - emitted + 1)",
     "width = 1 if plain or quality else min(3, n - emitted + 1)"
-).replace(
-    "lines = []", "lines = []\nhistogram = [1, 0, 0, 0, 0]"
-).replace(
-    "drafts += width - 1", "drafts += width - 1\n    histogram[width - 1] += 1"
-).replace(
-    "print('resident RAM", """if not plain:
-    print(f'suffix drafts {0} windows, drafts accepted {0} of {0}')
-print('accepted per round', *(f'{i}:{v}' for i, v in enumerate(histogram)))
-print('resident RAM"""
 )
 
 
@@ -367,8 +363,8 @@ print(f'native decode wall: committed={n} rounds={rounds} wall_us={int(ms*1000)+
             ("min(3, n - emitted + 1)", "1", "draft proposals"),
             ("1 if plain or quality else", "1 if quality else", "plain"),
             ("prefill expert file bytes: 0", "old file counter", "swap / spill"),
-            ("{0} windows, drafts accepted {0} of {0}",
-             "{rounds} windows, drafts accepted {drafts} of {drafts}", "suffix"),
+            ("print('suffix drafts 0 windows, drafts accepted 0 of 0')",
+             "print(f'suffix drafts {rounds} windows, drafts accepted {drafts} of {drafts}')", "suffix"),
             ("enumerate(histogram)", "enumerate([0, 0, 0, 0, 0])", "accepted per round"),
             ("in {1} chunks", "in {1 if plain else 2} chunks", "prefill chunk"),
             ("{width-1} 0 {duration", "{width-1} {0 if plain else 1} {duration", "trace disagrees"),
@@ -719,6 +715,20 @@ print(f'native decode wall: committed={n} rounds={rounds} wall_us={int(ms*1000)+
         with self.assertRaises(ValueError):
             suite.bench.input_hash(p, stamp, cache)
 
+    def test_live_suite_blocks_trace_from_same_ids_with_different_native_work(self):
+        p = self.paths
+        p["binary"].write_text(ENGINE.replace("min(3, n - emitted + 1)",
+                                             "min(2 if trace else 3, n - emitted + 1)"))
+        with patch.object(suite.bench, "swap", return_value=(0, 0, 0)), \
+                patch.object(suite.bench, "swap_used_kib", return_value=0):
+            self.assertEqual(suite.main(self.args), 1)
+        self.assertIn("native work differs between clean and traced runs", self.stderr.getvalue())
+        self.assertFalse((p["out"] / "suite.json").exists())
+        plain = json.loads((p["out"] / "long_2048" / "report.json").read_text())
+        trace = json.loads((p["out"] / "long_2048_trace" / "report.json").read_text())
+        self.assertEqual(plain["runs"][0]["output_sha256_le_i32"], trace["runs"][0]["output_sha256_le_i32"])
+        self.assertNotEqual(plain["runs"][0]["speculation"], trace["runs"][0]["speculation"])
+
     def test_full_cli_keeps_spans_and_untraced_timings_separate(self):
         p = self.paths
         # Explicitly synthetic stderr. B has a lower inner timer, but the
@@ -808,6 +818,27 @@ class TimingChecks(unittest.TestCase):
                      chunks.replace("2500.0", "25000.0"), chunks.replace("2500.0", "9" * 400 + ".0")):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 suite.native_diagnostics(text, 3, {"prefill_ms": 1.0})
+
+    def test_equal_output_is_not_evidence_of_matched_trace_work(self):
+        def receipt(side, altered=False):
+            return {
+                "side": side, "output_sha256_le_i32": "a" * 64,
+                "speculation": {"rounds": 3, "width": 5, "accepted": 2, "drafts": 4},
+                "accepted_per_round": [1, 2, 0, 0, 0] if altered else [2, 0, 1, 0, 0],
+                "draft_sources": {"suffix": {"rounds": 0, "offered": 0, "accepted": 0},
+                                  "mtp": {"offered": 4, "accepted": 2}},
+                "prefill_chunks": 2,
+            }
+        clean = suite.trace_controls([receipt("A"), receipt("B")])
+        self.assertEqual(clean, suite.trace_controls([receipt("B"), receipt("A")], clean))
+        with self.assertRaisesRegex(ValueError, "work differs"):
+            suite.trace_controls([receipt("A"), receipt("B", altered=True)], clean)
+        with self.assertRaisesRegex(ValueError, "work differs"):
+            suite.trace_controls([receipt("A"), receipt("A", altered=True), receipt("B")])
+        with self.assertRaisesRegex(ValueError, "missing"):
+            broken = receipt("B")
+            broken.pop("accepted_per_round")
+            suite.trace_controls([receipt("A"), broken], clean)
 
     def test_no_eos_or_changed_trace_or_silent_thinking_exit(self):
         for ids in ([1, 248044, 3], [1, 248046, 3], [1, 248069, 3], [1, 248068, 3]):

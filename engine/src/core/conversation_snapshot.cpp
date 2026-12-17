@@ -234,7 +234,7 @@ bool vram_kv_locate(const VramKvSlot& s, uint64_t tag, const std::array<size_t,5
 
 struct ParkAsync {
     std::mutex mu;
-    std::future<cudaError_t> pending;
+    std::shared_future<int> pending;
     struct Item { uint8_t* dst; size_t n, at; };
     std::vector<Item> items;
     uint8_t* stage = nullptr;
@@ -500,6 +500,13 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         }
         keeps[i] = keep;
     }
+    // Already queued work must finish before the owning buffers can be
+    // resized. A complete overwrite need not trust the old payload.
+    if (!image.host_payload_ready() && std::any_of(keeps.begin(), keeps.end(), [](size_t n) { return n != 0; })) {
+        error = "conversation snapshot: retained K/V host transfer failed";
+        return false;
+    }
+    image.host_transfer = {};
     image.format = l.format;
     image.cells = l.cells;
     image.heads = g.n_head_kv;
@@ -773,6 +780,19 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     return refresh_residency(to, g, upto, error);
 }
 
+bool conversation_kv_available(const ConversationKv& image, std::string& error) {
+    if (!image.host_transfer.valid()) return true;
+    if (const auto* slot = vram_kv_find(image.dev_tag)) {
+        const std::array<size_t, 5> sizes = {
+            image.k.size(), image.v.size(), image.k_scale.size(), image.v_scale.size(), image.pooled.size()};
+        std::array<size_t, 5> offsets{};
+        if (vram_kv_locate(*slot, image.dev_tag, sizes, offsets)) return true;
+    }
+    if (image.host_payload_ready()) return true;
+    error = "conversation snapshot: background K/V transfer failed";
+    return false;
+}
+
 namespace {
 bool restore_kv_parts(const ConversationKv& image, const QsaState& st, const ModelGeometry& g, int64_t upto,
                       const std::array<size_t, 5>& sizes, const VramKvSlot* slot, std::string& error) {
@@ -795,6 +815,10 @@ bool restore_kv_parts(const ConversationKv& image, const QsaState& st, const Mod
         }
         if (queued && !sync_queued(error)) return false;
         return refresh_residency(st, g, upto, error);
+    }
+    if (!image.host_payload_ready()) {
+        error = "conversation snapshot: background K/V transfer failed";
+        return false;
     }
     if (park_host_memcpy_on() && st.kv_mode != 0) {
         thread_local std::vector<HostCopySpan> host_spans;

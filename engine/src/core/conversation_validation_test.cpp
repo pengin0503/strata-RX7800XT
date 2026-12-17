@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <limits>
 #include <cstring>
 
@@ -132,6 +133,25 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
         check(conversation_snapshot_restore(bad,ss,g,draft.st,error) == ConversationRestore::invalid,label);
         check(unchanged(), "invalid restore did not touch any layer or running-state buffer");
     };
+    {
+        std::promise<int> background;
+        auto broken = image;
+        broken.kv.back().host_transfer = background.get_future().share();
+        background.set_value(1); // a later layer was never fully published to host
+        check(!conversation_snapshot_validate(broken,ss,g,draft.st,error), "failed async KV rejected at admission");
+        check(conversation_snapshot_restore(broken,ss,g,draft.st,error)==ConversationRestore::invalid && unchanged(),
+              "late asynchronous transfer failure never partially restores a conversation");
+        check(conversation_snapshot_restore_prefix(broken,5,ss,g,draft.st,error)==ConversationRestore::invalid && unchanged(),
+              "borrowable prefix cannot read a failed host KV payload");
+        const ConversationView v{image.live.ids,image.live.imgs,image.checkpoints,true};
+        ConversationKvReuse ret{broken.kv,9,5};
+        size_t estimate = 0;
+        check(!conversation_snapshot_capture_bytes(ret,v,ss,g,draft.st,estimate,error), "failed async KV prefix is not reused");
+        std::promise<int> completed;
+        broken.kv.back().host_transfer = completed.get_future().share();
+        completed.set_value(0);
+        check(conversation_snapshot_validate(broken,ss,g,draft.st,error), "successfully published async KV validates");
+    }
     reject([](auto& s){s.kv.back().k.pop_back();}, "late draft corruption rejected before first layer write");
     reject([](auto& s){s.geometry[16] = 128;}, "different expert geometry rejected");
     reject([](auto& s){s.live.stage_parts.emplace_back();}, "layer-split live state rejected before writes");
@@ -169,6 +189,23 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
         check(!conversation_session_sizes(g,stage,zs,error), "carve past the last QSA ordinal rejected");
         stage.qsa_alloc = 1; stage.gdn_alloc = 7;
         check(!conversation_session_sizes(g,stage,zs,error), "carve past the GDN rows rejected");
+    }
+    {
+        QsaState short_draft = draft.st;
+        short_draft.max_cells = 51; // deliberately not page aligned
+        SessionReadLimits limits;
+        check(conversation_session_read_limits(limits,ss,g,short_draft,INT64_MAX,1,error) && limits.max_tokens==51,
+              "disk readers honor the shortest participating state's logical context capacity");
+        if (!zero_qsa) {
+            const auto previous = layers.back().max_cells;
+            layers.back().max_cells = 37;
+            check(conversation_session_read_limits(limits,ss,g,short_draft,INT64_MAX,1,error) && limits.max_tokens==37,
+                  "short late QSA layer caps input before allocating token or K/V payloads");
+            layers.back().max_cells = -1;
+            check(!conversation_session_read_limits(limits,ss,g,short_draft,INT64_MAX,1,error) && limits.max_tokens==37,
+                  "invalid capacity does not publish new bounds");
+            layers.back().max_cells = previous;
+        }
     }
     auto bad_geometry = g; bad_geometry.ssm_state_size = std::numeric_limits<int64_t>::max();
     check(!conversation_state_sizes(bad_geometry,z,error), "running-state arithmetic overflow rejected");

@@ -21,6 +21,7 @@
 #include "strata/kernels/router_top10.hpp"
 #include "strata/core/verify.hpp"
 #include "verify_logprob_rows.hpp"
+#include "verify_sparse_quality_dump.hpp"
 #include "strata/core/verify_roctx.hpp"
 #include "strata/core/verify_residency.hpp"
 #include "strata/core/verify_mapped.hpp"
@@ -743,31 +744,68 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // {int32 magic, int32 T, int32 n_vocab, int32 record, int64 position}, then T * n_vocab FP32 rows; row 0 is
     // the window's first position (the last prompt token of a prefill), which is what a KL comparison wants.
     if (const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP"); logits_path != nullptr && logits_path[0] != '\0') {
-        static std::FILE* lf = std::fopen(logits_path, "wb");
-        static int32_t lrec = 0;
-        if (lf != nullptr && head_logits_ != nullptr && n_vocab_ > 0) {
-            thread_local std::vector<float> h;
-            h.resize((size_t) T * (size_t) n_vocab_);
-            std::string copy_error;
-            if (read_logits_host(h.data(), 0, T, copy_error)) {
-                const int32_t hdr[4] = {0x53474F4C /*"LOGS"*/, T, (int32_t) n_vocab_, lrec++};
-                const int64_t hpos = pos0;
-                const bool w_ok = std::fwrite(hdr, sizeof hdr, 1, lf) == 1 &&
-                                  std::fwrite(&hpos, sizeof hpos, 1, lf) == 1 &&
-                                  std::fwrite(h.data(), sizeof(float), h.size(), lf) == h.size() &&
-                                  std::fflush(lf) == 0;
-                if (!w_ok) {
-                    static bool w_said = false;
-                    if (!w_said) {
-                        w_said = true;
-                        std::fprintf(stderr, "strata verify: STRATA_LOGITS_DUMP write failed\n");
-                    }
+        const char* const range = std::getenv("STRATA_LOGITS_DUMP_RANGE");
+        if (range != nullptr) {
+            bool captured = false;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            // Ranged SLOG is a fresh, one-stage, native Swift greedy debug
+            // replay, not a profiler and not a sampling-law test.
+            static const auto interval = sparse_quality_dump::Range::parse(range);
+            static const bool native_swift = [&] {
+                cudaDeviceProp props{};
+                if (cudaGetDeviceProperties(&props, device_) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
                 }
-            } else {
-                static bool said = false;
-                if (!said) {
-                    said = true;
-                    std::fprintf(stderr, "strata verify: STRATA_LOGITS_DUMP copy failed: %s\n", copy_error.c_str());
+                return strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101") &&
+                       strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g);
+            }();
+            if (interval.valid() && native_swift && !batch_rec_ && !measure &&
+                (sampling_.greedy || sampling_.temperature <= 0.0f) &&
+                lb_ == 0 && le_ == g.n_layers && next_ == nullptr && head_ && head_->loaded() &&
+                head_->type() == 14 && !head_->is_split() && !head_->on_host() && head_logits_ != nullptr) {
+                static std::mutex mutex;
+                const std::lock_guard<std::mutex> lock(mutex);
+                static std::FILE* lf = std::fopen(logits_path, "wb");
+                static sparse_quality_dump::Writer writer(interval);
+                captured = writer.append(lf, pos0, T, n_vocab_, [&](float* dst, int first, int count) {
+                    std::string copy_error;
+                    return read_logits_host(dst, first, count, copy_error);
+                });
+            }
+#endif
+            if (!captured) {
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true, std::memory_order_relaxed))
+                    std::fprintf(stderr, "strata verify: STRATA_LOGITS_DUMP_RANGE capture failed\n");
+            }
+        } else {
+            static std::FILE* lf = std::fopen(logits_path, "wb");
+            static int32_t lrec = 0;
+            if (lf != nullptr && head_logits_ != nullptr && n_vocab_ > 0) {
+                thread_local std::vector<float> h;
+                h.resize((size_t) T * (size_t) n_vocab_);
+                std::string copy_error;
+                if (read_logits_host(h.data(), 0, T, copy_error)) {
+                    const int32_t hdr[4] = {0x53474F4C /*"LOGS"*/, T, (int32_t) n_vocab_, lrec++};
+                    const int64_t hpos = pos0;
+                    const bool w_ok = std::fwrite(hdr, sizeof hdr, 1, lf) == 1 &&
+                                      std::fwrite(&hpos, sizeof hpos, 1, lf) == 1 &&
+                                      std::fwrite(h.data(), sizeof(float), h.size(), lf) == h.size() &&
+                                      std::fflush(lf) == 0;
+                    if (!w_ok) {
+                        static bool w_said = false;
+                        if (!w_said) {
+                            w_said = true;
+                            std::fprintf(stderr, "strata verify: STRATA_LOGITS_DUMP write failed\n");
+                        }
+                    }
+                } else {
+                    static bool said = false;
+                    if (!said) {
+                        said = true;
+                        std::fprintf(stderr, "strata verify: STRATA_LOGITS_DUMP copy failed: %s\n", copy_error.c_str());
+                    }
                 }
             }
         }

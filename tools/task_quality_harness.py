@@ -404,8 +404,68 @@ def aggregate_summary(
     return summary
 
 
+def _strict_task_quality(dataset_items, before, after):
+    """Evaluate retained task evidence without executing or re-grading model output."""
+    failures = []
+    baseline_passed = dict.fromkeys(TASK_DOMAINS, 0)
+    items = {item["id"]: item for item in dataset_items}
+
+    def check_value(row, item):
+        domain = item["category"]
+        if domain == "ja":
+            score, leaks = row.get("score"), row.get("hard_cnt")
+            if (type(score) not in (int, float) or not math.isfinite(score) or not 0 <= score <= 100
+                    or type(leaks) is not int or leaks < 0 or row["pass"] != (score >= 80 and leaks == 0)):
+                return None
+            return score
+        if domain == "code":
+            expected = item.get("tests")
+            passed, total = row.get("passed_tests"), row.get("total_tests")
+            if (not isinstance(expected, list) or not expected or type(passed) is not int or type(total) is not int
+                    or total != len(expected) or not 0 <= passed <= total or row["pass"] != (passed == total)):
+                return None
+            return passed
+        expected, found = item.get("expected"), row.get("extracted")
+        if (not isinstance(expected, str) or not expected or not isinstance(found, str)
+                or row.get("expected") != expected or row["pass"] != (found == expected)):
+            return None
+        return int(found == expected)
+
+    for (iid, repeat), left in sorted(before.items()):
+        item, right = items[iid], after[iid, repeat]
+        domain = item["category"]
+        def fail(check):
+            failures.append(dict(id=iid, repeat=repeat, category=domain, check=check))
+
+        values = []
+        for side, row in (("baseline", left), ("candidate", right)):
+            if (row.get("finish_reason") != "stop" or row.get("think_truncated") is not False
+                    or row.get("answer_truncated") is not False or row.get("completion_usage_reported") is not True
+                    or type(row.get("completion_tokens")) is not int or row["completion_tokens"] <= 0):
+                fail(side + "_incomplete_answer")
+            value = check_value(row, item)
+            if value is None:
+                fail(side + "_invalid_task_evidence")
+            values.append(value)
+        baseline_passed[domain] += left["pass"]
+        if left["pass"] and not right["pass"]:
+            fail("baseline_pass_regression")
+        if domain == "ja" and type(right.get("hard_cnt")) is int and right["hard_cnt"] > 0:
+            fail("ja_hard_leak")
+        if values[0] is not None and values[1] is not None and values[1] < values[0]:
+            if domain == "ja":
+                fail("ja_score_regression")
+            elif domain == "code":
+                fail("code_subtest_regression")
+    for domain, count in baseline_passed.items():
+        if not count:
+            failures.append({"category": domain, "check": "no_passing_baseline_tasks"})
+    return {"pass": not failures, "failures": failures,
+            "scope": "saved paired task evidence only; no model or code execution"}
+
+
 def compare_task_reports(base: Dict[str, Any], candidate: Dict[str, Any],
-                         dataset_bytes: bytes) -> Dict[str, Any]:
+                         dataset_bytes: bytes, *, quality_gate: bool = False) -> Dict[str, Any]:
     """Pair already-scored results; never run either model or the grader."""
     dataset = json.loads(dataset_bytes)
     if not isinstance(dataset, dict) or not isinstance(dataset.get("items"), list):
@@ -510,6 +570,7 @@ def compare_task_reports(base: Dict[str, Any], candidate: Dict[str, Any],
         "conditions": {key: a[key] for key in rule_keys},
         "domains": domains,
         "tasks": tasks,
+        **({"quality_gate": _strict_task_quality(dataset["items"], before, after)} if quality_gate else {}),
     }
 
 
@@ -519,6 +580,8 @@ def main() -> int:
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--compare-reports", nargs=2, type=Path, metavar=("BASE", "CANDIDATE"),
                       help="Compare two saved reports against --dataset, without requests or code execution")
+    ap.add_argument("--require-quality-gate", action="store_true",
+                    help="with --compare-reports, exit 2 on regressions or incomplete per-task scoring evidence")
     ap.add_argument("--endpoint", default="http://127.0.0.1:8095/v1/chat/completions")
     ap.add_argument("--model", default="qwen4-35b-a3b")
     ap.add_argument("--arm", default="baseline")
@@ -532,6 +595,8 @@ def main() -> int:
     ap.add_argument("--no-stream", action="store_true")
     ap.add_argument("--out-json", type=Path)
     args = ap.parse_args()
+    if args.require_quality_gate and not args.compare_reports:
+        ap.error("--require-quality-gate requires --compare-reports")
 
     if args.self_test:
         _self_test()
@@ -540,12 +605,13 @@ def main() -> int:
     if args.compare_reports:
         try:
             base, cand = (json.loads(path.read_bytes()) for path in args.compare_reports)
-            comparison = compare_task_reports(base, cand, args.dataset.read_bytes())
+            comparison = compare_task_reports(base, cand, args.dataset.read_bytes(),
+                                               quality_gate=args.require_quality_gate)
         except (ValueError, OSError, OverflowError) as exc:
             print(f"Cannot compare: {exc}", file=sys.stderr)
             return 2
         print(json.dumps(comparison, ensure_ascii=False, indent=2))
-        return 0
+        return 2 if args.require_quality_gate and not comparison["quality_gate"]["pass"] else 0
 
     if args.repeats < 1:
         raise SystemExit("--repeats must be >= 1")

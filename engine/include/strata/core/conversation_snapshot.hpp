@@ -91,7 +91,9 @@ void conversation_park_join();
 /// begin: false when it is off (the saves then copy as before); `need` is the K/V bytes the saves will copy.
 bool conversation_park_async_begin(size_t need);
 /// The recorded copies start (the device copies into the stage have landed when it returns); false: a copy failed.
-bool conversation_park_async_launch(std::string& error);
+bool conversation_park_async_launch(std::shared_future<int>& completion, std::string& error);
+/// A previously failed host payload is usable only while a complete authoritative VRAM slot survives.
+bool conversation_kv_available(const ConversationKv& image, std::string& error);
 /// Abandons a begun park that was not launched (the error paths): nothing was queued to the background.
 void conversation_park_async_abandon();
 /// STRATA_PARK_VRAM_MIB=N (with STRATA_PARK_ASYNC): a park also keeps the whole K/V of its image in VRAM, in a slot

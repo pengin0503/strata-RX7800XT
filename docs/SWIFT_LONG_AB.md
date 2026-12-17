@@ -349,6 +349,39 @@ duplicate entries or inconsistent counter values stop the comparison.
    slowdown alone does not prove the untraced run slowed down.
 
 An arm can still bypass a kernel. Confirm target dispatch independently.
+For traced runs, the suite checks each side against its own clean-run aggregate
+work: verifier width, total rounds and offered/accepted drafts, accepted-length
+histogram, native MTP/suffix accounting, and prefill chunk count when available.
+The trace must also reproduce the native aggregate reported by the same child.
+Identical output token IDs alone are not enough to approve a trace comparison.
+A separate `profile_swift_qsa.py` replay also requires those saved controls
+and repeats both checks against the profiled child. This does not infer exact
+round order in the untraced run.
+
+### Independent task and serving gates
+
+Use saved matched reports from the 18-task harness to gate Japanese quality,
+Python correctness, and reasoning separately from inference speed:
+
+```sh
+python3 tools/task_quality_harness.py --compare-reports baseline.json candidate.json --require-quality-gate
+```
+
+This offline check does not contact either server or execute model output. It
+requires complete scoring receipts, a passing baseline task in each domain,
+no task regression, no Japanese hard leak or score drop, and no reduction in
+passing Python subtests. Ordinary `--compare-reports` remains diagnostic.
+
+The separate `quality_gate_runner.py capture/compare` checks fixed-prompt,
+no-thinking greedy output and compares aligned top-20 distributions only. It
+requires a fresh schema-2 capture with matching model, prompt suite, and
+generation budget. An incomplete or truncated answer and missing top-logprob
+rows cannot count as zero divergence. This is **not** full-vocabulary KLD or a
+test of generated code. Its `needle` command requires exact standalone answers
+and a reported prompt-token count at least as large as each requested target.
+The selected server needs room above that prompt length for generation; the
+filler proportions are approximate, not tokenized location receipts.
+
 The screen does not establish corpus KLD, Needle 3/3, result quality, stability,
 peak RAM/VRAM, absence of KFD eviction, or physical disk I/O. These need
 independent evidence before adoption.

@@ -26,7 +26,7 @@ Agent 2
   Device Type: GPU
       Name: amdgcn-amd-amdhsa--gfx1101
 """
-NV_PROBE = f"{NV}, NVIDIA GeForce RTX 3060, 8.6\n"
+NV_PROBE = f"{NV}, NVIDIA GeForce RTX 3060, 8.6, 12288, 00000000:0B:00.0\n"
 
 
 def gs(value):
@@ -203,6 +203,58 @@ class Config(unittest.TestCase):
         self.base["args"].extend(["--front-arg", "--batch"])
         self.write_base()
         self.assertIn("unsplit", self.run_main()[2])
+
+    def test_8g_3060_rejected_before_launch(self):
+        rc, stdout, stderr = self.run_main(nv=NV_PROBE.replace("12288", "8192"))
+        self.assertEqual(rc, 2)
+        self.assertFalse(stdout)
+        self.assertIn("12 GB", stderr)
+
+    def test_optional_pcie_report_exact_cards_and_bridge_chain(self):
+        pci = self.root / "bus" / "devices"
+        pci.mkdir(parents=True)
+        root = self.root / "linux" / "pci0000:00"
+        bridge = root / "0000:00:02.1"
+        nvidia = bridge / "0000:0b:00.0"
+        amd = root / "0000:23:00.0"
+        u, w = "current_link_width", "max_link_width"
+        g, m = "current_link_speed", "max_link_speed"
+        for dev, attrs in [
+            (bridge, {u: "4", w: "4", g: "8.0 GT/s PCIe", m: "16.0 GT/s PCIe"}),
+            (nvidia, {"vendor": "0x10de", u: "4", w: "16", g: "8.0 GT/s PCIe", m: "16.0 GT/s PCIe"}),
+            (amd, {"vendor": "0x1002", "unique_id": AMD[4:].upper(), u: "16", w: "16",
+                   g: "2.5 GT/s PCIe", m: "16.0 GT/s PCIe"}),
+        ]:
+            dev.mkdir(parents=True, exist_ok=True)
+            (pci / dev.name).symlink_to(dev)
+            for name, value in attrs.items():
+                (dev / name).write_text(value + "\n")
+        with patch.object(mod, "PCI_DEVICES", pci):
+            rc, stdout, stderr = self.run_main(self.argv + ["--pcie-report"])
+            self.assertEqual(rc, 0, stderr)
+            self.assertEqual(stdout, self.run_main()[1])
+            self.assertIn("AMD 0000:23:00.0 current=2.5 GT/s x16 max=16.0 GT/s x16", stderr)
+            self.assertIn("NVIDIA 0000:0b:00.0 current=8.0 GT/s x4 max=16.0 GT/s x16", stderr)
+            self.assertIn("upstream 0000:00:02.1 current=8.0 GT/s x4 max=16.0 GT/s x4", stderr)
+            self.assertIn("not a throughput measurement", stderr)
+            # Missing or ambiguous on AMD must not switch to an ordinal.
+            (amd / "unique_id").unlink()
+            rc, _, stderr = self.run_main(self.argv + ["--pcie-report"])
+            self.assertEqual(rc, 0)
+            self.assertIn("AMD PCIe address unavailable", stderr)
+            # A same-address directory with the wrong vendor is not trusted.
+            (nvidia / "vendor").write_text("0x1002")
+            rc, _, stderr = self.run_main(self.argv + ["--pcie-report"])
+            self.assertEqual(rc, 0)
+            self.assertIn("NVIDIA PCIe address unavailable", stderr)
+
+    def test_serial_prefill_profile_is_explicit_and_excludes_ahead(self):
+        rc, stdout, stderr = self.run_main(self.argv + ["--serial-prefill"])
+        self.assertEqual(rc, 0, stderr)
+        enabled = json.loads(stdout)
+        self.assertEqual(enabled["env"].pop("STRATA_MIXED_PF_SERIAL"), "1")
+        self.assertEqual(enabled["env"].pop("STRATA_MIXED_PF_AHEAD"), "0")
+        self.assertEqual(enabled, json.loads(self.run_main()[1]))
 
     def test_probe_never_inherits_visibility_filters(self):
         inherited = {k: "stale" for k in mod.FILTERS}

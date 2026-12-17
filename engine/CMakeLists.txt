@@ -847,7 +847,8 @@ if(STRATA_MIXED_SPLIT)
     src/program/generate.cpp src/core/verify.cpp src/core/verify_runtime.inl
     include/strata/core/mixed_verify_front.hpp include/strata/core/verify.hpp
     src/prefill/prefill.cpp src/prefill/prefill_run.inl src/prefill/prefill_run_chunk_setup.inl
-    include/strata/prefill/prefill.hpp mixed_split/src/front_link.cpp mixed_split/src/worker_process.cpp
+    src/prefill/prefill_run_handoff.inl include/strata/prefill/prefill.hpp
+    mixed_split/src/front_link.cpp mixed_split/src/worker_process.cpp mixed_split/include/strata/mixed_split/front_handoff.hpp
     mixed_split/include/strata/mixed_split/front_link.hpp)
   set(_mixed_source_id "")
   foreach(_mixed_file IN LISTS _mixed_seam_files)

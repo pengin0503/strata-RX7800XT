@@ -260,6 +260,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <unordered_map>
 #include <vector>
 #if defined(STRATA_MIXED_SPLIT)
+#include "strata/mixed_split/front_handoff.hpp"
 #include "strata/mixed_split/front_link.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/cpu/swift_layout.hpp"
@@ -1250,6 +1251,8 @@ struct MixedSplitHost {
     // opt-in because the shipped serial route is the matched control.
     const float* pf_rows[2] = {nullptr, nullptr};
     int64_t pf_cap = 0;
+    bool pf_serial = false;   ///< one synchronous RPC and one registered prompt slot
+    bool pf_serial_receipt_ = false;
     std::function<bool(int64_t done)> pf_snapshot_due;
     int pf_buf = -1, pf_next = 0;        ///< the buffer of the chunk read ahead (-1: none); the buffer a new chunk takes
     int64_t pf_pos = -1, pf_n = 0;
@@ -1258,13 +1261,37 @@ struct MixedSplitHost {
         const char* v = std::getenv("STRATA_MIXED_PF_AHEAD");
         return v != nullptr && std::strcmp(v, "1") == 0;
     }
-    bool pf_start(const int64_t* tokens, int64_t n, int64_t pos0, int b, std::string& err) {
-        if (n > pf_cap) { err = "mixed split: a prompt chunk larger than the shared hand-off"; return false; }
+    static bool pf_serial_requested() {
+        const char* v = std::getenv("STRATA_MIXED_PF_SERIAL");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }
+    bool stage_prompt_ids(const int64_t* tokens, int64_t n, std::string& err) {
+        if (tokens == nullptr || n <= 0 || n > pf_cap) { err = "mixed split: an invalid shared prompt chunk"; return false; }
         tok32.resize((size_t) n);
         for (int64_t i = 0; i < n; ++i) tok32[(size_t) i] = (int32_t) tokens[i];
+        return true;
+    }
+    bool pf_start(const int64_t* tokens, int64_t n, int64_t pos0, int b, std::string& err) {
+        if (!stage_prompt_ids(tokens, n, err)) return false;
         return timed(kTPfStart, [&] { return link->prefill_start(tok32.data(), n, pos0, b, err); });
     }
-    const float* prefill(const int64_t* tokens, int64_t n, int64_t pos0, bool, int64_t next_n, std::string& err) {
+    const float* prefill(const int64_t* tokens, int64_t n, int64_t pos0, bool last, int64_t next_n, std::string& err) {
+        if (pf_serial) {
+            if (!drop_window(err) || !stage_prompt_ids(tokens, n, err)) return nullptr;
+            // The worker's synchronous Prefill only answers after its
+            // output D2H fence. The tail must finish consuming slot 2
+            // before it asks for the next chunk, as in the stock route.
+            if (!timed(kTPrefill, [&] { return link->prefill(tok32.data(), n, pos0, last, err); })) {
+                err = "mixed split: the front stage: " + err;
+                return nullptr;
+            }
+            if (!pf_serial_receipt_) {
+                pf_serial_receipt_ = true;
+                std::fprintf(stderr, "strata mixed split: serial prefill completed pos=%lld rows=%lld RPCs=1 slot=0\n",
+                             (long long) pos0, (long long) n);
+            }
+            return pf_rows[0];
+        }
         int b = -1;
         if (pf_buf >= 0) {   // read ahead: the same chunk?
             bool same = pf_pos == pos0 && pf_n == n;
@@ -4705,6 +4732,8 @@ int main(int argc, char** argv) {
                               : !one_device || primary_device != 0 ? "pin exactly one device in each runtime before launch"
                               : !target_device ? "v1 requires the selected RX 7800 XT (gfx1101) and RTX 3060 12 GB (sm_86)"
                               : hip_build && (!sdma || std::strcmp(sdma, "0") != 0) ? "set HSA_ENABLE_SDMA=0 for this experimental mixed run only"
+                              : front_lb > 0 && MixedSplitHost::pf_serial_requested() && MixedSplitHost::pf_ahead()
+                                  ? "choose STRATA_MIXED_PF_SERIAL=1 or STRATA_MIXED_PF_AHEAD=1, not both"
                               : o.native_preset.empty() ? "an in-place native Swift GGUF is required"
                               : o.prefill_auto || o.prefill_chunk < 128 || o.prefill_chunk > 8192 ? "set an explicit --prefill chunk between 128 and 8192"
                               : o.kv_resident > 0 ? "v1 requires local per-stage KV instead of host KV streaming"
@@ -13782,7 +13811,8 @@ int main(int argc, char** argv) {
         // pinned host memory (cudaHostAlloc); between the two processes it is a shared mapping that each registers with
         // its own runtime.  Slot 0: the window hand-off (the rows a verify window hands the next stage), slot 1: its
         // ready word, slot 2: the prompt path's chunk rows, slots 3 and 4: the odd windows' hand-off and ready word (a pipelined
-        // window's, --pipeline-windows; the even windows and the serial loop use slots 0 and 1), slot 5: the second prompt row buffer (a chunk read ahead).  The host creates it and sends it with the hello; the front
+        // window's, --pipeline-windows; the even windows and the serial loop use slots 0 and 1); optional slot 5 is for
+        // a chunk read ahead. The host creates the memory and sends it with the hello; the front
         // stage waits for the hello here, before its window graphs are captured with the hand-off's device address.
         float* mixed_hand_d = nullptr;        // slot 0 as the device sees it
         uint32_t *mixed_flag_h = nullptr, *mixed_flag_d = nullptr;
@@ -13816,11 +13846,14 @@ int main(int argc, char** argv) {
             mixed_id.max_context = o.max_context;
             strata::mixed_split::SharedRegion* region = nullptr;
             std::string he;
+            const size_t window_bytes = (size_t) mixed_id.max_rows * HB;
+            const size_t prompt_bytes = (size_t) o.prefill_chunk * DB;
             if (front_lb > 0) {
                 mixed_rows_cap = o.prefill_chunk;
-                if (!strata::mixed_split::SharedRegion::create({(size_t) mixed_id.max_rows * HB, 64, (size_t) mixed_rows_cap * DB, (size_t) mixed_id.max_rows * HB, 64,
-                                                           (size_t) mixed_rows_cap * DB},
-                                                          mixed_host.region, he)) {
+                mixed_host.pf_serial = MixedSplitHost::pf_serial_requested();
+                if (!strata::mixed_split::SharedRegion::create(
+                        strata::mixed_split::front_handoff_slots(window_bytes, prompt_bytes, mixed_host.pf_serial),
+                        mixed_host.region, he)) {
                     std::fprintf(stderr, "strata serve: mixed split: %s\n", he.c_str());
                     return 1;
                 }
@@ -13843,15 +13876,13 @@ int main(int argc, char** argv) {
                 if (got != mixed_id)
                     why = got.model_fingerprint != mixed_id.model_fingerprint ? "the two engines did not load the same model files"
                                                                             : "the two engines differ in the model's shape, the split layer or the context";
-                else if (mixed_region.slots() != 6 || mixed_region.slot_bytes(0) != (size_t) mixed_id.max_rows * HB || mixed_region.slot_bytes(1) < 4 ||
-                         mixed_region.slot_bytes(2) < DB || mixed_region.slot_bytes(3) != (size_t) mixed_id.max_rows * HB || mixed_region.slot_bytes(4) < 4 ||
-                         mixed_region.slot_bytes(5) != mixed_region.slot_bytes(2))
-                    why = "the hand-off memory has another layout";
+                else if (!strata::mixed_split::front_handoff_matches(mixed_region, window_bytes, prompt_bytes))
+                    why = "the hand-off memory differs from the agreed Swift chunk or window layout";
                 if (!strata::mixed_split::front_accept_reply(strata::mixed_split::kWorkerSocketFd, seq, why.empty(), why, he) || !why.empty()) {
                     std::fprintf(stderr, "strata serve: front stage: %s\n", why.empty() ? he.c_str() : why.c_str());
                     return 1;
                 }
-                mixed_rows_cap = (int64_t) (mixed_region.slot_bytes(2) / DB);
+                mixed_rows_cap = o.prefill_chunk;
                 region = &mixed_region;
             }
             // (registered, never unregistered: it lives as long as the process, as vanilla's hand-off does)
@@ -13867,7 +13898,7 @@ int main(int argc, char** argv) {
             mixed_flag_h = (uint32_t*) region->slot(1);
             mixed_flag_d = (uint32_t*) dev_of(1);
             mixed_rows_h = (float*) region->slot(2);
-            mixed_rows_b_h = (float*) region->slot(5);
+            mixed_rows_b_h = region->slots() == 6 ? (float*) region->slot(5) : nullptr;
             mixed_hand_b_d = (float*) dev_of(3);
             mixed_flag_b_h = (uint32_t*) region->slot(4);
             mixed_flag_b_d = (uint32_t*) dev_of(4);
@@ -17661,6 +17692,7 @@ int main(int argc, char** argv) {
                 if (!settle(e) || !ver.wait_commit(e)) return false;
                 book.on_abandon();   // (a window nobody committed: the prompt runs over it, as in vanilla)
                 if (sp.embd_rows != nullptr && pos0 + n > (int64_t) f_row_ptr.size()) { e = "a prompt chunk past the image request's prompt"; return false; }
+                if (n > mixed_rows_cap) { e = "a prompt chunk larger than the shared hand-off"; return false; }
                 if (!book.on_prefill(tokens, n, pos0, e)) return false;
                 f_ids.assign(tokens, tokens + n);
                 sp.set_remote_out(mixed_rows_h, mixed_rows_cap);
@@ -17670,6 +17702,7 @@ int main(int argc, char** argv) {
             // once; PfWait (and every other call) waits for it (settle) and gets its result
             std::vector<int64_t> f_pf_ids[2];
             fb.f_pf_start = [&](const int32_t* tokens, int64_t n, int64_t pos0, int buf, std::string& e) {
+                if (!mixed_rows_b_h) { e = "prompt read-ahead is unavailable without the second slot"; return false; }
                 if (!settle(e) || !ver.wait_commit(e)) return false;
                 book.on_abandon();
                 if (sp.embd_rows != nullptr && pos0 + n > (int64_t) f_row_ptr.size()) { e = "a prompt chunk past the image request's prompt"; return false; }

@@ -66,7 +66,13 @@ python3 terminal/serve/server.py --engine strata --config ./strata-swift-mixed.j
 ```
 
 Replace the UUID placeholders (including angle brackets) with the exact
-strings. Without `--output`, the tool prints the JSON only. Existing files
+strings. Without `--output`, the tool prints the JSON only on stdout.
+Add `--pcie-report` to print the selected AMD and NVIDIA PCIe addresses
+and each visible link's current/maximum speed and lane width on stderr.
+It is a startup snapshot, not a measurement of OCuLink bandwidth. Some
+attributes may be unavailable, and an idle link may downshift; check again
+under load rather than treating the idle value as the link limit.
+The inventory also rejects the 8 GB RTX 3060 before either engine starts. Existing files
 are never overwritten. The generated API listens on `127.0.0.1:8096` unless
 you set another `--port`. Keep any configured API key separately; launch
 hooks, auth keys, custom environment and old GPU ordinals are not copied.
@@ -88,6 +94,18 @@ handoff. With matching IDs and quality already established, a second A/B can iso
 `STRATA_MIXED_PF_AHEAD=1` (default off). CUDA can read the next prompt chunk
 into the other buffer while HIP processes the current one. Keep every other
 setting fixed; do not confuse the prompt speed with steady-state decode.
+
+Alternatively, pass `--serial-prefill` to the config tool (or set
+`STRATA_MIXED_PF_SERIAL=1` with read-ahead disabled). This is a separate
+experimental arm, not a new default: one synchronous front RPC replaces
+`PfStart` + `PfWait` and no second prompt slot is registered. At a chunk
+of 1,024 / 4,096 / 8,192 rows, the shared mapping is smaller by 32 / 128 /
+256 MiB respectively. This is one shared host allocation, not a VRAM
+saving on each GPU. The inter-stage residual bytes, front D2H fence,
+CUDA/HIP split, and the decode route are unchanged. Confirm the
+`serial prefill completed ... RPCs=1` receipt before comparing physical
+speed. Never enable serial prefill and read-ahead simultaneously.
+
 Compare output IDs before accepting any performance results, then
 measure identical clean prompts and late decode under the same context and
 sampling budget. A failed worker must not silently start an AMD-only

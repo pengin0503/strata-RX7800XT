@@ -1463,8 +1463,20 @@ PleReader::~PleReader() {
 
 bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
                      uint64_t cache_rows, std::string& err, bool io_thread, uint32_t row_bytes,
-                     uint32_t packed_cp2_dim) try {
+                     uint32_t packed_cp2_dim, int validated_source_fd) try {
     close();
+    err.clear();
+    std::string source = path;
+    if (validated_source_fd >= 0) {
+#ifdef __linux__
+        // A plain dup shares the file flags; it cannot independently add
+        // O_DIRECT. Reopen the pinned inode, never the replaceable name.
+        source = "/proc/self/fd/" + std::to_string(validated_source_fd);
+#else
+        err = "PleReader: a descriptor-bound GGUF open requires Linux";
+        return false;
+#endif
+    }
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
     impl_->row_bytes = row_bytes;
@@ -1557,7 +1569,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         if (packed_cp2_dim) {
 #ifdef __linux__
             if (payload_bytes != file_sz - sizeof(PleCp2FileHeader) ||
-                !cp2_binding_matches(path, cp2_env, ro_fd.fd, table_offset, hdr)) {
+                !cp2_binding_matches(source, cp2_env, ro_fd.fd, table_offset, hdr)) {
                 err = "PleReader: missing or stale CP2 binding; reconvert or run convert_ple_to_cp2.py --verify";
                 return false;
             }
@@ -1571,35 +1583,34 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             err = "PleReader: cannot load STRATA_PLE_CP2_PATH: " + refusal;
             return false;
         }
-        uint8_t* buf = alloc_nopin_ram(static_cast<size_t>(payload_bytes));
+        std::unique_ptr<uint8_t, decltype(&free_nopin_ram)> buf(
+            alloc_nopin_ram(static_cast<size_t>(payload_bytes)), &free_nopin_ram);
         if (buf == nullptr) {
             err = "PleReader: failed to allocate non-pinned RAM for .ple2 table";
             return false;
         }
 #ifdef __linux__
-        const bool cp2_loaded = stream_fd_into_ram(ro_fd.fd, sizeof(PleCp2FileHeader), payload_bytes, buf);
+        const bool cp2_loaded = stream_fd_into_ram(ro_fd.fd, sizeof(PleCp2FileHeader), payload_bytes, buf.get());
 #else
-        const bool cp2_loaded = stream_file_into_ram(ifs, sizeof(PleCp2FileHeader), payload_bytes, buf);
+        const bool cp2_loaded = stream_file_into_ram(ifs, sizeof(PleCp2FileHeader), payload_bytes, buf.get());
 #endif
         if (!cp2_loaded) {
-            free_nopin_ram(buf);
             err = "PleReader: short read while loading .ple2 table into RAM";
             return false;
         }
         if (packed_cp2_dim) {
 #ifdef __linux__
-            if (!cp2_binding_matches(path, cp2_env, ro_fd.fd, table_offset, hdr)) {
-                free_nopin_ram(buf);
+            if (!cp2_binding_matches(source, cp2_env, ro_fd.fd, table_offset, hdr)) {
                 err = "PleReader: CP2 binding changed during load";
                 return false;
             }
 #endif
             // Reuse the existing raw-RAM gather. Never stage FP32 inside PleTable's
             // smaller quantized row buffers or dequantize a second time as Q8_0.
-            impl_->ram_table = buf;
+            impl_->ram_table = buf.release();
             impl_->row_bytes = hdr.row_bytes;
         } else {
-            impl_->cp2_table = buf;
+            impl_->cp2_table = buf.release();
             impl_->cp2_dim = hdr.dim;
             impl_->cp2_row_bytes = hdr.row_bytes;
             impl_->row_bytes = f32_row_bytes;
@@ -1624,23 +1635,24 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     // (VirtualAlloc without VirtualLock on Windows to avoid ERROR_WORKING_SET_QUOTA 1453 on 32 GB hosts),
     // then close the file handle so inference performs zero SSD I/O and zero keepalive reads.
     const char* nopin_env = std::getenv("STRATA_PLE_RAM_NOPIN");
-    if (nopin_env != nullptr && nopin_env[0] == '1' && total_bytes > 0 &&
-        total_bytes <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+    const bool nopin_requested = nopin_env != nullptr && nopin_env[0] == '1';
+    std::string nopin_refusal;
+    if (nopin_requested && total_bytes <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
         uint64_t file_sz = 0u;
 #ifdef __linux__
         ScopedRoFd ro_fd;
-        const bool file_ok = open_ro_fd(path.c_str(), ro_fd, file_sz);
+        const bool file_ok = open_ro_fd(source.c_str(), ro_fd, file_sz);
 #else
-        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        std::ifstream ifs(source, std::ios::binary | std::ios::ate);
         const std::streamoff raw_sz = ifs.is_open() ? static_cast<std::streamoff>(ifs.tellg()) : static_cast<std::streamoff>(-1);
         const bool file_ok = (raw_sz >= 0);
         if (file_ok) file_sz = static_cast<uint64_t>(raw_sz);
 #endif
-        if (file_ok && table_offset <= file_sz && total_bytes <= file_sz - table_offset) {
-            std::string refusal;
-            const bool nopin_ram_ok = resident_ram_fits(total_bytes, refusal);
-            if (!nopin_ram_ok)
-                std::fprintf(stderr, "PleReader: STRATA_PLE_RAM_NOPIN=1 refused: %s; skipping RAM load\n", refusal.c_str());
+        if (!file_ok) nopin_refusal = "cannot open the validated PLE file " + path;
+        else if (table_offset > file_sz || total_bytes > file_sz - table_offset)
+            nopin_refusal = "the PLE table extends past the end of " + path;
+        else {
+            const bool nopin_ram_ok = resident_ram_fits(total_bytes, nopin_refusal);
             uint8_t* buf = nopin_ram_ok ? alloc_nopin_ram(static_cast<size_t>(total_bytes)) : nullptr;
             if (buf != nullptr) {
 #ifdef __linux__
@@ -1657,16 +1669,19 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
                     return true;
                 }
                 free_nopin_ram(buf);
-                std::fprintf(stderr, "PleReader: STRATA_PLE_RAM_NOPIN=1 read failed; falling back to DirectFile\n");
+                nopin_refusal = "short read while loading the PLE table into RAM";
             } else if (nopin_ram_ok) {
-                std::fprintf(stderr, "PleReader: STRATA_PLE_RAM_NOPIN=1 alloc failed for %.2f GiB; falling back to DirectFile\n",
-                             static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0));
+                nopin_refusal = "cannot allocate the complete non-pinned PLE table";
             }
         }
+    } else if (nopin_requested) {
+        nopin_refusal = "the PLE table does not fit the address space";
     }
 
     if (env_flag_eq1("STRATA_STRICT_ZERO_SSD")) {
-        err = "PleReader: STRATA_STRICT_ZERO_SSD=1 forbids DirectFile SSD reads (set STRATA_PLE_CP2_PATH or STRATA_PLE_RAM_NOPIN=1)";
+        err = nopin_requested
+            ? "PleReader: STRATA_STRICT_ZERO_SSD=1 refuses DirectFile fallback: " + nopin_refusal
+            : "PleReader: STRATA_STRICT_ZERO_SSD=1 forbids DirectFile SSD reads (set STRATA_PLE_CP2_PATH or STRATA_PLE_RAM_NOPIN=1)";
         close();
         return false;
     }
@@ -1682,7 +1697,12 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     // Keep the 32-request baseline until target NVMe latency is measured.
     impl_->submit_batch_limit = env_flag_eq1("STRATA_PLE_WIDE_SUBMIT") ? 128u : 32u;
 #endif
-    if (!impl_->file.open(path, err)) return false;
+    if (nopin_requested && !nopin_refusal.empty())
+        std::fprintf(stderr, "PleReader: resident PLE unavailable (%s); falling back to DirectFile\n", nopin_refusal.c_str());
+    if (!impl_->file.open(source, err)) {
+        if (validated_source_fd >= 0) err += "; validated GGUF source: " + path;
+        return false;
+    }
 #if defined(__linux__)
     if (impl_->compact_plan && env_flag_eq1("STRATA_PLE_SUBPAGE_READ")) {
         const uint32_t narrow = impl_->file.enable_subpage_reads();

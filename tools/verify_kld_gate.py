@@ -133,7 +133,7 @@ def load_logit_dump(
     # softmaxes and turn completely different predictions into GOLD. Refuse
     # this unsupported format even with --format raw, before loading the file.
     with path.open("rb") as stream:
-        if stream.read(4) == b"LOGS":
+        if stream.read(4) in (b"LOGS", b"SLOG"):
             raise ValueError(f"{path}: speculative LOGS needs the Swift A/B committed-row verifier")
         stream.seek(0)
         raw = stream.read()

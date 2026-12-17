@@ -16,7 +16,8 @@ else:
 
 # Real child with synthetic diagnostics and a fake GGUF. Exercise measure()
 # and the pinned reader, never the CLI physical gate or a GPU speed verdict.
-NATIVE_FIXTURE = ENGINE.replace("rounds of 5", "rounds of 3").replace(
+NATIVE_FIXTURE = ENGINE.replace("print('accepted per round', *(f'{i}:{v}' for i, v in enumerate(histogram)))", "").replace(
+    "rounds of 5", "rounds of 3").replace(
     "treatment = os.environ['STRATA_VERIFY_FUSED_GUARD'] == '1'", '''treatment = os.environ['STRATA_MMVF_INDEX_KQ'] == '1'
 if treatment:
     print('strata mmvf index KQ: 2048x(128+512) T=3 gfx1101', file=sys.stderr)

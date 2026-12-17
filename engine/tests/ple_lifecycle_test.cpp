@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include <unistd.h>
+#include <fcntl.h>
 using strata::ngram::PleReader;
 
 #define REQUIRE(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s (%s)\n", __LINE__, #expr, err.c_str()); return 1; } } while (0)
@@ -36,6 +37,36 @@ int main(int argc, char** argv) {
     PleReader rd;
     REQUIRE(argc == 2);
     const std::string mode = argv[1];
+    if (mode == "caller") {
+        // A normal atomic replacement of a local file must not pair its
+        // new payload with an old GGUF header the caller already opened.
+        const int checked = ::open(path, O_RDONLY | O_CLOEXEC);
+        REQUIRE(checked >= 0);
+        struct Fd { int fd; ~Fd() { ::close(fd); } } anchor{checked};
+        const std::string original = std::string(path) + ".old";
+        REQUIRE(::rename(path, original.c_str()) == 0);
+        struct Restore {
+            const std::string& original;
+            const char* path;
+            ~Restore() { ::rename(original.c_str(), path); }
+        } restore{original, path};
+        std::vector<uint8_t> replacement(src.size(), 0xe1);
+        fd = ::open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        REQUIRE(fd >= 0);
+        REQUIRE(write(fd, replacement.data(), replacement.size()) == (ssize_t)replacement.size());
+        REQUIRE(close(fd) == 0);
+        for (bool resident : {false, true}) {
+            if (resident) {
+                setenv("STRATA_PLE_RAM_NOPIN", "1", 1);
+                setenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB", "0", 1);
+            }
+            REQUIRE(rd.open(path, 0, 4, 1, 0, err, false, page, 0, checked));
+            REQUIRE(rd.has_ram_table() == resident);
+            REQUIRE(rd.collect(rd.issue(rows, 4, dst.data()), err) && dst == src);
+            rd.close();
+            unsetenv("STRATA_PLE_RAM_NOPIN");
+        }
+    }
     if (mode == "worker") {
         // A sparse resident table straddles the buffered read-ahead window
         // and starts mid-page. Exercise both ends of the copied span.

@@ -80,6 +80,7 @@ class _Slot:
         self.done = threading.Event()
         self.msg = None
         self.error = None
+        self.submitted = False
 
 
 class McpSessionGone(McpError):
@@ -128,15 +129,20 @@ def _session_gone_text(body: str) -> bool:
     return False
 
 
+def _check_cancel(cancel: threading.Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise McpCancelled("stopped")
+
+
 def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str):
     """Wait for a response, checking the chat's stop button and the deadline a few times a second."""
     timeout = _valid_timeout(timeout)
     deadline = time.monotonic() + timeout
     while not slot.done.wait(0.05):
-        if cancel is not None and cancel.is_set():
-            raise McpCancelled("stopped")
+        _check_cancel(cancel)
         if time.monotonic() > deadline:
             raise McpTimeout(f"{what} timed out after {timeout:g} s")
+    _check_cancel(cancel)  # a response and Stop may arrive together
     if slot.error:
         raise slot.error
     msg = slot.msg
@@ -275,19 +281,21 @@ class StdioTransport:
             slot.msg = m
             slot.done.set()
 
-    def _send(self, msg: dict):
+    def _send(self, msg: dict, cancel: threading.Event | None = None):
         p = self.proc
         if p is None or p.stdin is None:
             raise McpError(f"the server stopped{self._tail()}")
         data = json.dumps(msg, ensure_ascii=False).encode("utf-8") + b"\n"
         try:
             with self.write_lock:
+                _check_cancel(cancel)
                 p.stdin.write(data)
                 p.stdin.flush()
         except (OSError, ValueError):
             raise McpError(f"the server stopped{self._tail()}") from None
 
     def request(self, method: str, params: dict, timeout: float, cancel=None):
+        _check_cancel(cancel)
         if not self.alive():
             raise McpError(f"the server is not running{self._tail()}")
         slot = _Slot()
@@ -296,15 +304,17 @@ class StdioTransport:
             rid = self.next_id
             self.pending[rid] = slot
         try:
-            self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+            self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, cancel)
+            slot.submitted = True
             return _wait(slot, timeout, cancel, method)
         except (McpTimeout, McpCancelled) as e:
             with self.lock:
                 self.pending.pop(rid, None)
-            try:                                         # tell the server to stop working on it
-                self.notify("notifications/cancelled", {"requestId": rid, "reason": str(e)})
-            except McpError:
-                pass
+            if slot.submitted and not slot.done.is_set():  # no notice for a tool we did not send, or already finished
+                try:
+                    self.notify("notifications/cancelled", {"requestId": rid, "reason": str(e)})
+                except McpError:
+                    pass
             raise
         except BaseException:
             with self.lock:
@@ -405,10 +415,14 @@ class HttpTransport:
     def _http_opener():
         return _HTTP_OPENER
 
-    def _post(self, msg: dict, rid, timeout: float, slot: _Slot | None):
+    def _post(self, msg: dict, rid, timeout: float, slot: _Slot | None, cancel: threading.Event | None = None):
         try:
             req = urllib.request.Request(self.url, data=json.dumps(msg, ensure_ascii=False).encode("utf-8"),
                                          headers=self._headers(), method="POST")
+            if slot is not None:
+                with self.lock:
+                    _check_cancel(cancel)
+                    slot.submitted = True
             with self._http_opener().open(req, timeout=timeout) as r:
                 if r.headers.get("Mcp-Session-Id"):
                     sid = str(r.headers["Mcp-Session-Id"])
@@ -499,6 +513,7 @@ class HttpTransport:
         return None
 
     def request(self, method: str, params: dict, timeout: float, cancel=None):
+        _check_cancel(cancel)
         if self.broken:
             raise self.broken
         with self.lock:
@@ -508,12 +523,15 @@ class HttpTransport:
         timeout = _valid_timeout(timeout)
         # the POST runs on its own thread so the stop button and the deadline are noticed while it waits
         threading.Thread(target=self._post, args=({"jsonrpc": "2.0", "id": rid, "method": method, "params": params},
-                                                  rid, timeout + 5, slot), daemon=True).start()
+                                                  rid, timeout + 5, slot, cancel), daemon=True).start()
         try:
             return _wait(slot, timeout, cancel, method)
         except (McpTimeout, McpCancelled) as e:
-            threading.Thread(target=self._quiet_notify, args=("notifications/cancelled",
-                                                              {"requestId": rid, "reason": str(e)}), daemon=True).start()
+            with self.lock:
+                notify = slot.submitted and not slot.done.is_set()
+            if notify:
+                threading.Thread(target=self._quiet_notify, args=("notifications/cancelled",
+                                                                  {"requestId": rid, "reason": str(e)}), daemon=True).start()
             raise
 
     def _quiet_notify(self, method, params):
@@ -604,7 +622,9 @@ class McpServer:
 
     def call(self, tool: str, arguments: dict, timeout: float, cancel=None) -> dict:
         for attempt in (1, 2):
+            _check_cancel(cancel)
             with self.lock:
+                _check_cancel(cancel)  # don't restart the worker for a cancelled waiter
                 if self.transport is None or not self.transport.alive():
                     # it stopped since its last call (a crash, an expired session): start it again; one that failed
                     # to start is tried again at most every 10 s, so a broken command does not run on every call.
@@ -779,6 +799,7 @@ class McpHub:
     def call(self, name: str, arguments: dict, cancel: threading.Event | None = None) -> dict:
         """Run one tool -> {"ok", "text" (what the model reads, capped), "chars" (its full length), "truncated",
         "ms", "server", "tool"}.  Errors become text starting with "error:"; only McpCancelled is raised."""
+        _check_cancel(cancel)
         t0 = time.monotonic()
         server, tool = self._routes.get(name) or self.routes().get(name, (None, name))
         out = {"server": server.name if server else None, "tool": tool}
@@ -788,6 +809,7 @@ class McpHub:
             try:
                 res = server.call(tool, arguments if isinstance(arguments, dict) else {},
                                   float(self.settings["timeout_s"]), cancel)
+                _check_cancel(cancel)
                 text, ok = result_text(res), not res.get("isError")
                 if ok and self.settings["image_results"] and self.media_dir is not None:
                     try:

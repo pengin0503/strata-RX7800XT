@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 #include "strata/core/kv_host_dma.hpp"
 
@@ -53,12 +54,15 @@ inline bool flag_default_on(const char* name) {
     return std::atoi(v) != 0;
 }
 
-inline bool flag_default_off(const char* name) {
-    const char* v = std::getenv(name);
+inline bool value_default_off(const char* v) {
     if (v == nullptr || v[0] == '\0') return false;
     if (is_false_token(v)) return false;
     if (is_true_token(v)) return true;
     return std::atoi(v) != 0;
+}
+
+inline bool flag_default_off(const char* name) {
+    return value_default_off(raw(name));
 }
 
 inline bool flag_default_on_atoi(const char* name) {
@@ -276,6 +280,25 @@ inline bool dbg_nan() {
 
 inline bool state_hash_gdn() {
     return flag_default_off("STRATA_STATE_HASH_GDN");
+}
+
+// The layer-major walk shares lots of kernels, but not these probe
+// consumers. An explicit probe must reach the walk that reads it, rather
+// than appearing to pass without measuring anything. Match each consumer's
+// original parser; unrelated controls and LM's own receipts stay eligible.
+template<class Read = decltype(&raw)>
+const char* lm_chunk_probe(Read read = raw) {
+    for (const char* flag : {"STRATA_SEL_OVERLAP", "STRATA_IDX_FP16_CHECK", "STRATA_DBG_CPU_GATE",
+                             "STRATA_DUMP_MOE_INPUT"})
+        if (read(flag)) return flag;
+    if (const char* v = read("STRATA_QSA_DUMP"); v && *v) return "STRATA_QSA_DUMP";
+    if (const char* v = read("STRATA_DBG_FORCE_SLOW_LAYER"); v && *v == '1')
+        return "STRATA_DBG_FORCE_SLOW_LAYER";
+    for (const char* flag : {"STRATA_F16_RANGE", "STRATA_DBG_NAN", "STRATA_STATE_HASH_GDN", "STRATA_PF_STEP_SYNC"})
+        if (value_default_off(read(flag))) return flag;
+    for (const char* flag : {"STRATA_HC_UPMIX_CHECK", "STRATA_CVEC_FUSE_CHECK"})
+        if (const char* v = read(flag); v && std::atoi(v) > 0) return flag;
+    return nullptr;
 }
 
 inline const char* dbg_feat_path() {

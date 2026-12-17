@@ -240,21 +240,22 @@ using PeTimer = PrefillEventTimer<kPeCount, false, true>;
 
 // ---- Shared run_impl / lm_run helpers (debug dump, embeddings, PLE, HC, GDN, QSA) -------------------------
 
-inline void dump_final_residuals_64(const float* R_dev, int64_t T, int64_t p0, int64_t c0, cudaStream_t cs) {
-    if (T <= 0 || p0 < 0) return;
-    if (const char* const dump = env_cfg::prefill_dump_r_path(); dump != nullptr) {   // debug: the final residuals, every 64th position
-        if (cudaStreamSynchronize(cs) != cudaSuccess) return;
-        if (std::FILE* f = std::fopen(dump, c0 == 0 ? "wb" : "ab")) {
-            std::vector<float> row((size_t) D);
-            for (int64_t t = (64 - p0 % 64) % 64; t < T; t += 64) {
-                if (cudaMemcpy(row.data(), R_dev + t * D, (size_t) D * 4, cudaMemcpyDeviceToHost) != cudaSuccess) break;
-                const int64_t pos = p0 + t;
-                std::fwrite(&pos, sizeof pos, 1, f);
-                std::fwrite(row.data(), 4, row.size(), f);
-            }
-            std::fclose(f);
+inline bool dump_final_residuals_64(const float* R_dev, int64_t T, int64_t p0, int64_t c0, cudaStream_t cs,
+                                    std::string& err) {
+    const char* dump = env_cfg::prefill_dump_r_path();
+    if (!dump || !*dump || T <= 0 || p0 < 0) return true;
+    if (!pf_copy_ok(cudaStreamSynchronize(cs), err, "sampled residual dump fence")) return false;
+    return write_prefill_dump(dump, c0 == 0 ? "wb" : "ab", "STRATA_PREFILL_DUMP_R", err, [&](std::FILE* f) {
+        std::vector<float> row((size_t) D);
+        for (int64_t t = (64 - p0 % 64) % 64; t < T; t += 64) {
+            if (!pf_copy_ok(cudaMemcpy(row.data(), R_dev + t * D, row.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                            err, "sampled residual dump readback")) return false;
+            const int64_t pos = p0 + t;
+            if (std::fwrite(&pos, sizeof pos, 1, f) != 1 ||
+                std::fwrite(row.data(), sizeof(float), row.size(), f) != row.size()) return false;
         }
-    }
+        return true;
+    });
 }
 
 inline int swift_mmq_identity_mode(const core::ModelGeometry& g, bool full_stage) {

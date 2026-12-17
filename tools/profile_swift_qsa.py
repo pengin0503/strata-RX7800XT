@@ -290,7 +290,11 @@ def run(a):
         require(len(quality) == 8, "missing reference quality pair")
         bench.check_kld_gate(quality, bench.LIMIT)
     key = f"long_{a.max_new}"
-    digest = reference["cases"][key]["output_sha256_le_i32"]
+    case = reference["cases"][key]
+    digest = case["output_sha256_le_i32"]
+    controls = case.get("trace_controls")
+    require(isinstance(controls, dict) and set(controls) == {"A", "B"},
+            "missing native per-side trace controls in the reference suite")
     cmd = next(c["commands"][a.side] for c in plan["plan"] if c["name"] == key + "_trace")
     tag = secrets.token_hex(8)
     trace = a.out.absolute() / "rounds.trace"
@@ -344,26 +348,24 @@ def run(a):
     gpu = suite.native_diagnostics(diagnostic, len(prompt), metrics)
     require(gpu and gpu == reference["runtime"]["engine_gpu"], "missing or changed native GPU")
     require(suite.id_digest(ids) == digest, "profile output differs from unprofiled run")
-    require(metrics["expert_prefill_file_bytes"] == 0 and bench.spec_totals(output, a.max_new)["width"] == (
+    totals = bench.spec_totals(output, a.max_new)
+    require(metrics["expert_prefill_file_bytes"] == 0 and totals["width"] == (
                 3 if a.session3_controls else 5),
             "missing spill or width evidence")
+    metrics["speculation"] = totals
+    metrics.update(bench.mode_evidence(output, totals, a.max_new, False,
+                                       quality=False, suffix_disabled=a.session3_controls))
+    control = suite.trace_control(metrics)
+    require(control == controls[a.side], "native profile work differs from saved clean control")
     rows = []
     bins = bench.decode_bins(trace, output, a.max_new, suite.BIN, metrics["decode_ms"],
-                             context_left=a.max_context - len(prompt), windows=rows)
+                             context_left=a.max_context - len(prompt), windows=rows, mode_metrics=metrics)
     suite.check_times({**metrics, "process_seconds": elapsed, "decode_bins": bins})
-    suffix = [(t-1, accepted) for _, t, accepted, source in rows if source]
-    if a.session3_controls:
-        require(not suffix and not re.search(r"^(suffix drafts|lookup chain) +", output, re.M),
-                "unexpected suffix or lookup in Session 3")
-    else:
-        native = bench.counter(output, r"suffix drafts +(\d+) windows, drafts accepted (\d+) of (\d+)$")
-        require(tuple(map(int, native)) == (len(suffix), sum(a for _, a in suffix), sum(t for t, _ in suffix)),
-                "suffix counters disagree with trace")
     phases = analyze(folder, pid, tag, a.side, rows, bins, a.arm)
     after = bench.swap()
     require(before[:2] == after[:2] and after[2] >= before[2] and bench.swap_used_kib() == 0, "swap activity")
     result.update(status="synchronized diagnostic only", pid=pid, gpu=gpu,
-                  output_sha256_le_i32=digest, phases=phases)
+                  output_sha256_le_i32=digest, trace_control=control, phases=phases)
     temp = a.out / ".phases.tmp"
     temp.write_text(json.dumps(result, allow_nan=False, indent=2) + "\n")
     temp.replace(a.out / "phases.json")

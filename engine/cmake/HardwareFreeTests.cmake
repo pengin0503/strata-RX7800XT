@@ -124,8 +124,10 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     swift_lm_router_handoff_test
     qsa_legacy_layout_test
     swift_lm_qsa_test
+    lm_walk_rule_test
     swift_resident_plan_mask_test
     verify_logit_replay_test
+    verify_sparse_quality_dump_test
     gdn_rolling_test
   )
 
@@ -174,10 +176,10 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     if(NOT EXISTS "${_strata_hf_src}")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/${_strata_hf_test}.cpp")
     endif()
-    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test MATCHES "^(verify_replay_host|verify_logit_replay|kv_grow_rules)_test$")
+    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test MATCHES "^(verify_replay_host|verify_logit_replay|verify_sparse_quality_dump|kv_grow_rules)_test$")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/core/${_strata_hf_test}.cpp")
     endif()
-    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test MATCHES "^(qsa_legacy_layout|swift_lm_qsa)_test$")
+    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test MATCHES "^(qsa_legacy_layout|swift_lm_qsa|lm_walk_rule)_test$")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/prefill/${_strata_hf_test}.cpp")
     endif()
     if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "device_hits_plan_test")
@@ -266,6 +268,15 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
   endif()
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT TARGET conversation_file_test)
+      add_executable(conversation_file_test
+        "${_strata_hf_repo_root}/engine/src/core/conversation_file_test.cpp"
+        "${_strata_hf_repo_root}/engine/src/core/conversation_file.cpp")
+      _strata_hf_defaults(conversation_file_test)
+      target_compile_features(conversation_file_test PRIVATE cxx_std_20)
+      add_test(NAME conversation_file_test COMMAND conversation_file_test)
+      set_tests_properties(conversation_file_test PROPERTIES LABELS hardware_free TIMEOUT 30)
+    endif()
     # One reader object, separate DirectFile implementations (real vs mock).
     add_library(strata_hf_ple_reader OBJECT "${_strata_hf_repo_root}/engine/src/ngram/ple_reader.cpp")
     target_compile_features(strata_hf_ple_reader PUBLIC cxx_std_17)

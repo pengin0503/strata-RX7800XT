@@ -20,6 +20,8 @@ sys.path.insert(0, str(ROOT / "terminal" / "tools"))
 from gguf_reader import GGUFFile  # noqa: E402
 
 LIMIT = 1 << 20
+PCI_DEVICES = Path("/sys/bus/pci/devices")
+PCI_ADDRESS = re.compile(r"([0-9a-f]{4}|[0-9a-f]{8}):([0-9a-f]{2}):([01][0-9a-f])\.([0-7])", re.I)
 ROSTER = ROOT / "docs/research/swift_deep_device_2026_12_14/swift_header.json"
 AMD_UUID = re.compile(r"GPU-(?!0{16}$)[0-9a-f]{16}", re.I)
 NVIDIA_UUID = re.compile(r"GPU-(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
@@ -99,7 +101,7 @@ def probe(args: list[str]) -> str:
     return res.stdout
 
 
-def gpu_pair(amd: str, nv: str) -> tuple[str, str]:
+def gpu_pair(amd: str, nv: str) -> tuple[str, str, str]:
     require(AMD_UUID.fullmatch(amd) is not None, "provide a full GPU-xxxxxxxxxxxxxxxx UUID from rocminfo")
     require(NVIDIA_UUID.fullmatch(nv) is not None, "provide a full NVIDIA GPU UUID from nvidia-smi -L")
     rocminfo = Path(os.environ.get("ROCM_PATH") or "/opt/rocm") / "bin" / "rocminfo"
@@ -117,14 +119,83 @@ def gpu_pair(amd: str, nv: str) -> tuple[str, str]:
     require(card.get("Name", "").strip() == "gfx1101" and card.get("Device Type", "").strip() == "GPU"
             and bool(re.search(r"\b7800\s+XT\b", card.get("Marketing Name", ""), re.I)),
             "ROCm UUID does not name the RX 7800 XT gfx1101; iGPU or another board refused")
-    table = csv.reader(probe(["nvidia-smi", "--query-gpu=uuid,name,compute_cap",
+    table = csv.reader(probe(["nvidia-smi", "--query-gpu=uuid,name,compute_cap,memory.total,pci.bus_id",
                               "--format=csv,noheader,nounits"]).splitlines(), skipinitialspace=True)
     selected_nv = [[field.strip() for field in row] for row in table if row and row[0].strip().lower() == nv.lower()]
     require(len(selected_nv) == 1, "CUDA UUID is stale, missing or duplicated")
     row = selected_nv[0]
-    require(len(row) == 3 and row[2] == "8.6" and re.search(r"\bRTX 3060\s*$", row[1], re.I) is not None,
+    require(len(row) == 5 and row[2] == "8.6" and re.search(r"\bRTX 3060\s*$", row[1], re.I) is not None,
             "CUDA UUID does not name the desktop RTX 3060 sm_86")
-    return "GPU-" + card["Uuid"][4:], "GPU-" + row[0][4:]
+    require(re.fullmatch(r"[0-9]{1,7}", row[3]) is not None and int(row[3]) >= 11 * 1024,
+            "mixed Swift expects the RTX 3060 12 GB, not the 8 GB model or an unknown memory size")
+    return "GPU-" + card["Uuid"][4:], "GPU-" + row[0][4:], row[4]
+
+
+def pcie_address(value: str) -> str | None:
+    m = PCI_ADDRESS.fullmatch(value)
+    if not m or int(m[1], 16) > 0xffff:
+        return None
+    return f"{int(m[1], 16):04x}:{m[2].lower()}:{m[3].lower()}.{m[4]}"
+
+
+def read_sys_attr(device: Path, name: str) -> str:
+    try:
+        with (device / name).open(encoding="ascii") as f:
+            value = f.read(128).strip()
+        return value
+    except (OSError, UnicodeError):
+        return ""
+
+
+def amd_pcie_device(uuid: str) -> Path | None:
+    # Match the validated ROCr GPU ID to the kernel's per-device unique ID;
+    # never assume card0, HIP ordinal 0 or the first AMD endpoint.
+    try:
+        matches = []
+        for dev in PCI_DEVICES.iterdir():
+            if pcie_address(dev.name) != dev.name or read_sys_attr(dev, "vendor") != "0x1002":
+                continue
+            uid = read_sys_attr(dev, "unique_id").lower().removeprefix("0x")
+            if re.fullmatch(r"[0-9a-f]{1,16}", uid) and uid.zfill(16) == uuid[4:].lower():
+                matches.append(dev)
+        return matches[0] if len(matches) == 1 else None
+    except OSError:
+        return None
+
+
+def link_row(role: str, device: Path) -> str:
+    def rate(which: str) -> str:
+        value = read_sys_attr(device, which + "_link_speed")
+        m = re.fullmatch(r"([0-9]{1,3}(?:\.[0-9]+)? GT/s)(?: PCIe)?", value)
+        return m[1] if m else "unknown rate"
+
+    def width(which: str) -> str:
+        value = read_sys_attr(device, which + "_link_width")
+        return "x" + value if re.fullmatch(r"[1-9][0-9]?", value) else "unknown width"
+
+    return (f"  {role} {device.name} current={rate('current')} {width('current')} "
+            f"max={rate('max')} {width('max')}")
+
+
+def pcie_report(amd_uuid: str, nv_bus_id: str) -> list[str]:
+    address = pcie_address(nv_bus_id)
+    nv_dev = PCI_DEVICES / address if address is not None else None
+    if nv_dev is not None and read_sys_attr(nv_dev, "vendor") != "0x10de":
+        nv_dev = None
+    result = ["PCIe/OCuLink snapshot only: idle links may downshift; not a throughput measurement."]
+    for role, device in (("AMD", amd_pcie_device(amd_uuid)), ("NVIDIA", nv_dev)):
+        try:
+            device = device.resolve(strict=True) if device is not None else None
+        except (OSError, RuntimeError):
+            device = None
+        if device is None or pcie_address(device.name) != device.name:
+            result.append(f"  {role} PCIe address unavailable or ambiguous")
+            continue
+        result.append(link_row(role, device))
+        for hop in device.parents:
+            if pcie_address(hop.name) == hop.name:
+                result.append(link_row("upstream", hop))
+    return result
 
 
 def unity_args(base, cwd: Path) -> tuple[dict[str, list[str]], list[str]]:
@@ -310,6 +381,10 @@ def main(argv=None) -> int:
     parser.add_argument("--rocm-uuid", required=True, help="full UUID of the RX 7800 XT from rocminfo")
     parser.add_argument("--cuda-uuid", required=True, help="full UUID of the RTX 3060 from nvidia-smi -L")
     parser.add_argument("--port", type=int, default=8096)
+    parser.add_argument("--serial-prefill", action="store_true",
+                        help="use one synchronous front RPC and one registered prompt buffer; do not combine with read-ahead")
+    parser.add_argument("--pcie-report", action="store_true",
+                        help="report the selected endpoints and their visible upstream link states to stderr")
     parser.add_argument("--output", type=Path, help="write a new config file; never overwrites an existing path")
     a = parser.parse_args(argv)
     try:
@@ -321,8 +396,11 @@ def main(argv=None) -> int:
         require(2 <= a.front_layers <= 39, "--front-layers must be 2–39 (one or more Swift layers remain on AMD)")
         require(1 <= a.port <= 65535, "--port must be 1–65535")
         hip, cuda = build_exe(a.hip_exe, "hip"), build_exe(a.front_exe, "cuda")
-        amd, nv = gpu_pair(a.rocm_uuid, a.cuda_uuid)
+        amd, nv, nv_bus_id = gpu_pair(a.rocm_uuid, a.cuda_uuid)
         out, removed = convert(base, hip, cuda, a.front_layers, amd, nv, a.port)
+        if a.serial_prefill:
+            out["env"]["STRATA_MIXED_PF_SERIAL"] = "1"
+            out["env"]["STRATA_MIXED_PF_AHEAD"] = "0"
         payload = json.dumps(out, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         if output is None:
             sys.stdout.write(payload)
@@ -335,6 +413,9 @@ def main(argv=None) -> int:
               file=sys.stderr)
         if removed:
             print("Base engine flags omitted: " + ", ".join(removed), file=sys.stderr)
+        if a.pcie_report:
+            for line in pcie_report(amd, nv_bus_id):
+                print(line, file=sys.stderr)
         return 0
     except (OSError, ValueError, subprocess.TimeoutExpired, RuntimeError) as e:
         print(f"strata_mixed_native_config: {e}", file=sys.stderr)

@@ -28,6 +28,7 @@ if __package__:
         STRIPPED_ENV_KEYS,
         detect as detect_vram,
     )
+    from . import swift_late_quality as late_quality
     from .verify_kld_gate import compute_row_kl
     from .swift_spec_depth import SPEC_ARMS, spec_settings, read_speculation, validate_counts
 else:
@@ -37,6 +38,7 @@ else:
         STRIPPED_ENV_KEYS,
         detect as detect_vram,
     )
+    import swift_late_quality as late_quality
     from verify_kld_gate import compute_row_kl
     from swift_spec_depth import SPEC_ARMS, spec_settings, read_speculation, validate_counts
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal" / "tools"))
@@ -132,7 +134,9 @@ MTP_LIVE_CAP = 32768
 PACKED_IDS_ARM = "mtp-q4-packed-ids"
 DF2_PREFIX_ARM = "df2-causal-prefix"
 DF2_GRID_ARM = "df2-context-grid"
-DF2_PORT_FLAGS = {"df2-mask-reuse": "DF2_MASK_REUSE", "df2-warm-cap": "DF2_WARM_CAP", DF2_GRID_ARM: "DF2_CONTEXT_GRID"}
+DF2_FINAL_ARM = "df2-final-writes"
+DF2_PORT_FLAGS = {"df2-mask-reuse": "DF2_MASK_REUSE", "df2-warm-cap": "DF2_WARM_CAP",
+                  DF2_GRID_ARM: "DF2_CONTEXT_GRID", DF2_FINAL_ARM: "DF2_FINAL_WRITES"}
 DF2_GRID_CONTROLS = {"DF2_CTX_BATCH": "1", "DF2_CONTEXT_TAIL": "0", "DF2_RING_LOG": "0",
                      "PREFILL_LAYER_MAJOR": "0", "PREFILL_CPU_SHARE": "0", "KVA": "0"}
 DF2_ARMS = {DF2_PREFIX_ARM, *DF2_PORT_FLAGS}
@@ -140,10 +144,11 @@ DF2_CONTROLS = {"AB_DECODE_PROBE": "1", "HIP_GRAPH": "1", "DF2_ATTN_MODE": "caus
                 "DF2_FORK": "0", "DF2_SELECTOR_REUSE": "0"}
 T4_PROB_ARMS = {"mtp-unused-prob", PACKED_IDS_ARM}
 PLE_WINDOW_ARM = "ple-window-dedup"
+PLE_VERIFY_Q8_ARM = "swift-verify-ple-q8"
 MTP_SERIAL_META_ARM = "mtp-serial-meta"
 MTP_PREFILL_PACKET_ARMS = {"mtp-prefill-packet-mapped": 1, "mtp-prefill-packet-e4": 0}
 PINNED_MTP_ARMS = MTP_R26_ARMS | {MTP_LIVE_ARM, PLE_WINDOW_ARM, MTP_SERIAL_META_ARM} | MTP_PREFILL_PACKET_ARMS.keys()
-PINNED_DECODE_ARMS = R26_DECODE_ARMS | PINNED_MTP_ARMS | {WIDE_MASK_ARM, PACKED_IDS_ARM} | DF2_ARMS
+PINNED_DECODE_ARMS = R26_DECODE_ARMS | PINNED_MTP_ARMS | {WIDE_MASK_ARM, PACKED_IDS_ARM, PLE_VERIFY_Q8_ARM} | DF2_ARMS
 Q6_WIDE_CONTROLS = {
     "AB_DECODE_PROBE": "1", "RDNA_Q6K": "1", "RDNA_Q6K_V2": "0",
     "RDNA3_Q6K_HEAD_W32": "0", "RDNA3_Q6K_HEAD_DPP": "0", "RDNA3_NT_MOE_LOAD": "1",
@@ -177,6 +182,9 @@ ARMS = {
         "PF_KV_PAGED": "0", "PF_LM_QSA_STEPS": "0", "PF_MOE_ROUTE_WAVE8": "0", "PREFILL_LM_TOKENS": "8192",
     }) for arm, flag in SWIFT_LM_ARMS.items()},
     DF2_PREFIX_ARM: ("DF2_CAUSAL_PREFIX", "0", "1", DF2_CONTROLS),
+    PLE_VERIFY_Q8_ARM: ("SWIFT_VERIFY_PLE_Q8", "0", "1", {
+        "PLE_RAM_DECODE": "0", "PLE_CHECK": "0", "PLE_FUSED_WAIT_COPY": "0",
+    }),
     **{arm: (flag, "0", "1", {**DF2_CONTROLS, "DF2_CAUSAL_PREFIX": "0",
          **(DF2_GRID_CONTROLS if arm == DF2_GRID_ARM else {})}) for arm, flag in DF2_PORT_FLAGS.items()},
     **{arm: ("MTP_PREFILL_PACKET", "0", "1", {
@@ -516,7 +524,7 @@ QSA_SELECTORS = {
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates", "pf-qsa-paged-wave"}
 STREAMED_KV_ARMS = {"lm-kv-reuse", "kv-hot", "kv-cold-q4", "qsa-identity-rows"} | PAGED_KV_ARMS
-PLAIN_ONLY_ARMS = {"qsa-merge-owner", "dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | Q6_LAYOUT_ARMS.keys() | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS | Q6_WIDE_ARMS.keys() | QSA_PAGE_WAVE_ARMS.keys() | {WIDE_MASK_ARM}
+PLAIN_ONLY_ARMS = {"qsa-merge-owner", "dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | Q6_LAYOUT_ARMS.keys() | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS | Q6_WIDE_ARMS.keys() | QSA_PAGE_WAVE_ARMS.keys() | {WIDE_MASK_ARM, PLE_VERIFY_Q8_ARM}
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain",
                     "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
                     "hc-input-multi", "mtp-unused-prob", *HC_R17_MULTI}
@@ -601,6 +609,13 @@ def pcie_fetch_rate(text, *, timed=True):
 
 def measured_candidate_dispatch(arm, side, diagnostic, draft):
     """Validate the arm's launch or completion evidence, not GPU parity."""
+    if arm == PLE_VERIFY_Q8_ARM:
+        gpu = native_gpu_evidence(diagnostic, required=True)
+        prefix = "strata verify: Swift packed Q8_0 PLE active:"
+        receipts = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+        expected = [prefix + " 2176 bytes/token vs 8192 FP32"] if side == "B" else []
+        require(receipts == expected, "missing or unexpected packed Swift verifier PLE route")
+        return dict(gpu=gpu, bytes_per_row=2176 if side == "B" else 8192)
     if arm == "qsa-merge-owner":
         marker = "strata qsa decode: merge owner "
         lines = [line for line in diagnostic.splitlines() if line.startswith(marker)]
@@ -947,6 +962,10 @@ def candidate_pair(arm, a, b):
     if arm in DF2_ARMS:
         require(all(a[k] == b[k] for k in ("speculation", "accepted_per_round", "df2_prefix_route")),
                 "DFlash2 pair changed draft ID/probability digest, acceptance, placement or completed route")
+    if arm == PLE_VERIFY_Q8_ARM:
+        require(a["measured_candidate_dispatch"]["gpu"] == b["measured_candidate_dispatch"]["gpu"]
+                and a["speculation"] == b["speculation"],
+                "packed verifier PLE compared different GPUs or verify schedules")
     if arm in SWIFT_LM_ARMS:
         require(a["swift_lm"] == b["swift_lm"], "Swift LM compared different grids or devices")
     if arm == DF2_GRID_ARM:
@@ -1317,7 +1336,7 @@ def matched_env(a, cap):
     return envs
 
 
-def require_df2_q4_layout(path, size, *, grid=False):
+def require_df2_q4_layout(path, size, *, grid=False, final_writes=False):
     # A pinned hash identifies the pack but not its tensor formats. The
     # runtime's summary can say Q4 if just one projection used Q4. Verify
     # the small DF2P v1 index; never read or unpack the tensor payload here.
@@ -1354,12 +1373,14 @@ def require_df2_q4_layout(path, size, *, grid=False):
     require(ended and config.get("layers") in set(map(str, range(1, 9)))
             and all(config.get(k) == v for k, v in (("hidden", "2048"), ("heads", "16"),
                                                    ("kv_heads", "2"), ("head_dim", "128"), ("rank", "256"))), bad)
-    if grid:
+    if grid or final_writes:
         taps = config.get("taps", "").split(",")
         require(config["layers"] == "5" and config.get("inter") == "6144" and config.get("vocab") == "248320"
                 and len(taps) == 5 and len(set(taps)) == 5
                 and all(re.fullmatch(r"[0-9]{1,2}", t) and 0 <= int(t) < 40 for t in taps),
-                "context grid needs the 5-layer Swift DFlash2 drafter and five target taps")
+                "this contrast needs the 5-layer Swift DFlash2 drafter and five target taps")
+    if final_writes:
+        require(config.get("conv_group", "16") == "16", "DFlash2 final writes needs conv_group 16")
     matrices = {"fc.weight", "candidate_selector.hidden_projection.weight"}
     for i in range(int(config["layers"])):
         matrices.update(f"layers.{i}.{name}.weight" for name in (
@@ -1526,7 +1547,8 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
             if path not in digests:
                 digests[path] = input_hash(path, stamps[path], hash_cache)
     if df2:
-        require_df2_q4_layout(df2_pack, stamps[df2_pack][0], grid=arm == DF2_GRID_ARM)
+        require_df2_q4_layout(df2_pack, stamps[df2_pack][0], grid=arm == DF2_GRID_ARM,
+                              final_writes=arm == DF2_FINAL_ARM)
     require(all(input_stamp(path) == stamp for path, stamp in stamps.items()), "input changed during preflight")
     return stamps, vocab, draft, digests
 
@@ -2423,7 +2445,7 @@ def command(a, side):
         extra += ["--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
     if a.arm in FIXED_T3_ARMS:
         extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
-    if a.arm in QSA_PAGE_WAVE_ARMS or a.arm in Q6_WIDE_ARMS or a.arm == WIDE_MASK_ARM:
+    if a.arm in QSA_PAGE_WAVE_ARMS or a.arm in Q6_WIDE_ARMS or a.arm in {WIDE_MASK_ARM, PLE_VERIFY_Q8_ARM}:
         extra += ["--pipeline-windows", 0]
     if a.arm in {"q4-packed", "mtp-q4-ordered", PACKED_IDS_ARM} or (side == "B" and a.arm == "q4-head"):
         extra += ["--mtp-q4", "head"]
@@ -2749,6 +2771,12 @@ def df2_port_receipt(arm, diagnostic, side, cap):
                                         r"([01]) prepared=(\d+) drafts=(\d+)")))
         require(got == (mode, cap if mode else 8, cap - 1), "DFlash2 warmup used a different cap")
         return dict(mode=mode, warmed=got[1], drafts=got[2])
+    if arm == DF2_FINAL_ARM:
+        got = tuple(map(int, _one_receipt(diagnostic, "strata dflash2: final writes ",
+                                        r"mode=([01]) residual=([01]) planar=([01])")))
+        require(got == (mode, 1 - mode, 1 - mode),
+                "DFlash2 final writes used the wrong route or a reused selector")
+        return dict(mode=mode, residual=got[1], planar=got[2])
     raise ValueError(f"unknown DFlash2 port arm: {arm}")
 
 
@@ -3083,6 +3111,43 @@ def quality_pair_logits(paths, stamps, pos, count, vocab, totals, *, exact, audi
     return kl, a_sha
 
 
+def late_quality_pair_logits(paths, stamps, pos, ids, vocab, totals, start, stop, *, exact, histograms=(None, None)):
+    """Independent continuation quality screen; each row predicts its emitted ID."""
+    def unchanged():
+        require(all(input_stamp(p) == st for p, st in zip(paths, stamps, strict=True)),
+                "SLOG changed during paired late quality validation")
+
+    unchanged()
+    readers = [late_quality.committed_rows(path, pos, len(ids), vocab, spec, start, stop, histogram=hist)
+               for path, spec, hist in zip(paths, totals, histograms, strict=True)]
+    kl = []
+    with closing(readers[0]) as a, closing(readers[1]) as b:
+        for (u, x), (v, y) in zip(a, b, strict=True):
+            require(u == v == start + len(kl), "unmatched committed SLOG positions")
+            value = quality_kl(x, y, exact)
+            token = ids[u - pos]
+            require(0 <= token < vocab and x[token] == max(x) and y[token] == max(y),
+                    "late quality logits disagree with the emitted greedy token")
+            kl.append(value)
+    unchanged()
+    require(len(kl) == stop - start, "incomplete late quality sample")
+    return kl
+
+
+def late_quality_interval(a, prompt_tokens, vocab):
+    offset = getattr(a, "late_quality_start", None)
+    if offset is None:
+        return None
+    span = late_quality.MAX_ROWS
+    require(type(offset) is int and 8 <= offset <= a.max_new - span
+            and prompt_tokens - 1 + a.max_new <= late_quality.MAX_POS,
+            "--late-quality-start needs 8 sampled output slots after the original prefix and inside the full budget")
+    require(vocab == late_quality.SWIFT_VOCAB and getattr(a, "inplace_receipt", None)
+            and not getattr(a, "stop_eos", False) and not getattr(a, "campaign_proof", False),
+            "late quality requires pinned native Swift GGUF and an independent full-budget A/B")
+    return prompt_tokens - 1 + offset, prompt_tokens - 1 + offset + span
+
+
 CAMPAIGN_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL")
 
 
@@ -3147,6 +3212,10 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         },
         "status": "dry-run" if a.dry_run else "incomplete",
     }
+    late_interval = late_quality_interval(a, len(prompt), vocab)
+    if late_interval:
+        report["late_quality"] = dict(first_output_index=a.late_quality_start,
+                                      rows=late_quality.MAX_ROWS, timed=False, status="pending")
     campaign = getattr(a, "campaign_proof", False)
     if campaign:
         require(vocab == 248320 and draft == 95324 and a.max_new == 256 and not a.decode_bin_tokens
@@ -3195,7 +3264,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
 
     first_swap = None
 
-    def launch(label, side, count, dump=None):
+    def launch(label, side, count, dump=None, *, capture_range=None):
         nonlocal first_swap
         check_inputs()
         env = {**clean_env(), **report["env"][side]}
@@ -3203,6 +3272,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         trace = None
         if dump:
             env["STRATA_LOGITS_DUMP"] = str(dump)
+            if capture_range is not None:
+                env["STRATA_LOGITS_DUMP_RANGE"] = "%d:%d" % capture_range
         elif a.decode_bin_tokens:
             trace = a.out / (label + ".trace")
             env["STRATA_SPEC_TRACE"] = str(trace)
@@ -3259,7 +3330,10 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             require("the GGUF shards in place, no experts.bin" in diagnostic,
                     "GGUF-in-place expert route not confirmed")
         require("STRATA_LOGITS_DUMP copy failed" not in diagnostic
-                and "STRATA_LOGITS_DUMP write failed" not in diagnostic, f"{label}: LOGS capture failed")
+                and "STRATA_LOGITS_DUMP write failed" not in diagnostic
+                and "STRATA_LOGITS_DUMP_RANGE capture failed" not in diagnostic,
+                f"{label}: LOGS capture failed")
+        late_gpu = native_gpu_evidence(diagnostic, required=True) if capture_range is not None else None
         plain = plain_mode(a, side)
         if plain:
             require(not re.search(r"^strata mtp:|^strata generate: DFlash2 drafter on", diagnostic, re.M),
@@ -3344,6 +3418,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             if check_spec_sources or a.arm in {PLAIN_SPEC} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS:
                 metrics.update(mode_evidence(output, totals, count, plain, quality=dump is not None,
                                              suffix_disabled=check_spec_sources or a.arm in ISOLATED_MTP_ARMS))
+        if late_interval and (capture_range is not None or dump is None):
+            spec = metrics["speculation"]
+            metrics["accepted_per_round"] = accepted_per_round(output, spec["rounds"], spec["width"], spec["accepted"])
         if a.arm in FIXED_T3_ARMS:
             evidence = fixed_t3_evidence(a.arm, side, diagnostic, totals, timed=dump is None)
             if evidence:
@@ -3503,8 +3580,14 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             metrics["expert_placement"] = placement
             require(report.setdefault("expert_placement", placement) == placement,
                     "expert placement differs across the comparison")
+        traced_control = dump is None and getattr(a, "long_trace_control", False)
+        if traced_control and "accepted_per_round" not in metrics:
+            cmd = report["commands"][side]
+            suffix_off = cmd[cmd.index("--suffix-draft") + 1] == "0"
+            metrics.update(mode_evidence(output, metrics["speculation"], count, plain,
+                                         quality=False, suffix_disabled=suffix_off))
         if trace:
-            trace_mode = a.arm in {PLAIN_SPEC} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS
+            trace_mode = traced_control or a.arm in {PLAIN_SPEC} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS
             metrics["decode_bins"] = decode_bins(
                 trace, output, count, a.decode_bin_tokens, metrics["decode_ms"],
                 context_left=a.max_context - len(prompt), mode_metrics=metrics if trace_mode else None,
@@ -3547,6 +3630,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         )
         if a.arm in PINNED_DECODE_ARMS or a.arm in SWIFT_LM_ARMS or a.arm in PFG_ARMS or a.arm in GDN_COMPOSED_ARMS or a.arm == H11P_SCALE_ARM or a.arm in H11P_SHORT_PREFIX:
             require(result["zero_ssd_pass"], f"{a.arm}: contrast used expert file I/O or swap")
+        if late_gpu is not None:
+            result["native_gpu"] = late_gpu
         if campaign:
             campaign_sample(ids, diagnostic, result, a, report["mtp_expert_layout"])
             require(report.setdefault("campaign_gpu", result["native_gpu"]) == result["native_gpu"],
@@ -3596,6 +3681,38 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
     max_kl = check_kld_gate(report["quality_kl"], LIMIT)
     report["gates"]["kld"] = {"max": max_kl, "limit": LIMIT, "pass": True}
     save()
+    late_ids = None
+    if late_interval:
+        late_paths = [(dump_dir or a.out) / f"late-{side}.slog.bin" for side in "AB"]
+        try:
+            late_runs = []
+            for side, path in zip("AB", late_paths, strict=True):
+                ids, run = launch("late-quality-" + side, side, a.max_new, path, capture_range=late_interval)
+                require(ids[:n] == reference and {248044, 248046}.isdisjoint(ids),
+                        "late quality replay changed the prefix or continued after EOS")
+                if late_ids is None:
+                    late_ids = ids
+                require(ids == late_ids, "late quality replay greedy output mismatch")
+                require(run["zero_ssd_pass"], "late quality replay used swap or expert file I/O")
+                late_runs.append(run)
+            require(late_runs[0]["native_gpu"] == late_runs[1]["native_gpu"],
+                    "late quality replay changed native GPU")
+            candidate_pair(a.arm, *late_runs)
+            stamps_late = [input_stamp(path) for path in late_paths]
+            values = late_quality_pair_logits(late_paths, stamps_late, len(prompt) - 1, late_ids, vocab,
+                [r["speculation"] for r in late_runs], *late_interval, exact=exact or audit_all,
+                histograms=[r["accepted_per_round"] for r in late_runs])
+            maximum = check_kld_gate(values, LIMIT)
+            report["late_quality"].update(status="sample matched", kld=values, max_kld=maximum,
+                limit=LIMIT, exact=exact or audit_all, rows_start_pos=late_interval[0], native_gpu=late_runs[0]["native_gpu"],
+                log_bytes=[st[0] for st in stamps_late], speculation={
+                    r["side"]: {**r["speculation"], "accepted_per_round": r["accepted_per_round"]} for r in late_runs},
+                output_sha256_le_i32=hashlib.sha256(struct.pack(f"<{len(late_ids)}i", *late_ids)).hexdigest())
+            save()
+        finally:
+            if dump_dir is not None:
+                for path in late_paths:
+                    path.unlink(missing_ok=True)
     for pair in range(a.repeats):
         pair_metrics = {}
         for side in ("AB" if pair % 2 == 0 else "BA"):
@@ -3603,6 +3720,11 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             if not report["runs"]:
                 expected = ids
             require(ids == expected and ids[:n] == reference, "greedy output mismatch")
+            if late_ids is not None:
+                require(ids == late_ids, "timed run differed from late quality replay")
+                replay = late_runs[side == "B"]
+                require(all(metrics[k] == replay[k] for k in ("speculation", "accepted_per_round")),
+                        "timed speculation schedule differed from late quality replay")
             report["runs"].append(metrics)
             pair_metrics[side] = metrics
             save()
@@ -3675,6 +3797,9 @@ def parse_args(argv):
                         help="optional STRATA_SPEC_TRACE bins (e.g. 1024): timed runs only, excluding "
                              "token 1, whole rounds with actual boundaries; compare untraced speed separately")
     parser.add_argument("--max-new", type=int, default=256)
+    parser.add_argument("--late-quality-start", type=int,
+                        help="also compare 8 native Swift logits here (zero-based continuation index); "
+                             "two separate full-length diagnostic runs, never counted as timing")
     parser.add_argument("--max-context", type=int, default=32768)
     parser.add_argument("--kv-resident", type=int, default=0, help="explicit K/V streaming window, in cells")
     parser.add_argument("--uniform-slot-budget", type=int,

@@ -4,7 +4,7 @@ quality_gate_runner.py — Automated Strata RX 7800 XT Quality Gate & Needle/NoZ
 
 Enforces the repository's strict optimization gates against an OpenAI-compatible Strata server:
   1. Greedy Top-1 Match (baseline vs candidate on deterministic coding/math/JA prompts)
-  2. Top-K KL Divergence (Delta KLD <= 0.006 from top_logprobs=20)
+  2. Approximate top-K KL (<= 0.006; complete aligned top_logprobs=20, not full-vocab KLD)
   3. Japanese NoZhLeak Audit (0.00% non-JIS Simplified Chinese / Hangul leakage)
   4. Long-Context Needle-in-a-Haystack (128K / 256K / 512K, 3/3 pass)
 
@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -30,6 +31,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+TOP_K = 20
+CAPTURE_SCHEMA = 2
 DEFAULT_PROMPTS = [
     {"id": "code_py", "prompt": "Write a Python function `merge_intervals(intervals)` that merges overlapping intervals. Output code only."},
     {"id": "math_mod", "prompt": "Compute (17^23) mod 100 step by step and state the final integer."},
@@ -99,17 +102,87 @@ def kl_from_top_logprobs(p_top: Dict[str, float], q_top: Dict[str, float], floor
     return max(0.0, kl) if math.isfinite(kl) else float("inf")
 
 
+def _finite_logprob(value):
+    if type(value) not in (int, float):
+        raise ValueError("invalid token logprob")
+    try:
+        value = float(value)
+    except OverflowError as exc:
+        raise ValueError("invalid token logprob") from exc
+    if not math.isfinite(value) or value > 0:
+        raise ValueError("invalid token logprob")
+    return value
+
+
+def _token_hex(row):
+    raw = row.get("bytes") if isinstance(row, dict) else None
+    if not isinstance(raw, list) or any(type(b) is not int or not 0 <= b < 256 for b in raw):
+        raise ValueError("missing or invalid native token bytes")
+    return bytes(raw).hex()
+
+
+def _hex_bytes(text):
+    if not isinstance(text, str):
+        raise ValueError("missing or invalid native token bytes")
+    raw = bytes.fromhex(text)
+    if raw.hex() != text:
+        raise ValueError("missing or invalid native token bytes")
+    return raw
+
+
+def validate_quality_record(record):
+    if not isinstance(record, dict):
+        raise ValueError("invalid quality record")
+    content, keys, rows = (record.get(k) for k in ("content", "selected_tokens_hex", "top_logprobs"))
+    usage = record.get("usage")
+    chosen = record.get("selected_logprobs")
+    if (not isinstance(content, str) or not content.strip() or record.get("finish_reason") != "stop"
+            or not isinstance(usage, dict) or not isinstance(keys, list) or not isinstance(rows, list)
+            or not isinstance(chosen, list) or not keys or len(keys) != len(rows) or len(rows) != len(chosen)):
+        raise ValueError("empty, unfinished or incomplete quality evidence")
+    details = usage.get("completion_tokens_details")
+    prompt, completion, total = (usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
+    if (any(type(n) is not int for n in (prompt, completion, total))
+            or prompt <= 0 or completion < len(keys) or total != prompt + completion
+            or not isinstance(details, dict) or type(details.get("reasoning_tokens")) is not int
+            or details["reasoning_tokens"] != 0):
+        raise ValueError("incomplete usage or hidden reasoning in a no-thinking quality run")
+    pieces = [_hex_bytes(token) for token in keys]
+    if not all(pieces) or b"".join(pieces) != content.encode("utf-8"):
+        raise ValueError("logprobs do not cover the complete visible answer")
+    for key, value, row in zip(keys, chosen, rows, strict=True):
+        own = _finite_logprob(value)
+        if not isinstance(row, dict) or len(row) != TOP_K:
+            raise ValueError("missing or incomplete top-logprob row")
+        for token, value in row.items():
+            _hex_bytes(token)
+            _finite_logprob(value)
+        if own + 1e-6 < max(row.values()) or (key in row and abs(row[key] - own) > 1e-6):
+            raise ValueError("selected token is not the reported greedy top-1")
+
+
+def capture_conditions(model, max_tokens):
+    if not model or max_tokens < 1:
+        raise ValueError("require a model and positive generation budget")
+    corpus = json.dumps(DEFAULT_PROMPTS, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return {"model": model, "max_tokens": max_tokens, "temperature": 0.0, "seed": 42,
+            "reasoning_effort": "off", "top_logprobs": TOP_K,
+            "prompt_suite_sha256": hashlib.sha256(corpus.encode("utf-8")).hexdigest()}
+
+
 def query_server(endpoint: str, model: str, prompt: str, max_tokens: int = 128, logprobs: bool = True) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.0,
         "max_tokens": max_tokens,
+        "seed": 42,
+        "reasoning_effort": "off",
         "chat_template_kwargs": {"enable_thinking": False},
     }
     if logprobs:
         payload["logprobs"] = True
-        payload["top_logprobs"] = 20
+        payload["top_logprobs"] = TOP_K
     if urllib.parse.urlparse(endpoint).scheme not in ("http", "https"):
         raise ValueError(f"Unsupported endpoint URL scheme: {endpoint!r}")
     req = urllib.request.Request(
@@ -129,66 +202,88 @@ def query_server(endpoint: str, model: str, prompt: str, max_tokens: int = 128, 
         raise ValueError("Server response missing 'choices'")
     choice = choices[0] if isinstance(choices[0], dict) else {}
     msg = choice.get("message")
-    content = (msg.get("content") if isinstance(msg, dict) else None) or ""
-    top_lp_seq: List[Dict[str, float]] = []
-    lp_info = choice.get("logprobs") if isinstance(choice.get("logprobs"), dict) else {}
-    for item in lp_info.get("content") or []:
-        if not isinstance(item, dict):
-            continue
-        top_map: Dict[str, float] = {}
-        for t in (item.get("top_logprobs") or []):
-            if not isinstance(t, dict) or "token" not in t:
-                continue
-            lp_val = t.get("logprob")
-            if lp_val is not None and not isinstance(lp_val, bool):
-                try:
-                    fval = float(lp_val)
-                except (TypeError, ValueError):
-                    continue
-                if math.isfinite(fval):
-                    top_map[t["token"]] = fval
-        top_lp_seq.append(top_map)
-    return {
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if not isinstance(content, str) or (logprobs and msg.get("reasoning_content")):
+        raise ValueError("missing visible answer or unexpected hidden reasoning")
+    result = {
         "content": content,
+        "finish_reason": choice.get("finish_reason"),
         "latency_s": round(dt, 4),
         "usage": data.get("usage", {}),
-        "top_logprobs": top_lp_seq,
         "zh_hangul_leaks": is_hangul_or_non_jis_cjk(content),
     }
+    if logprobs:
+        entries = choice.get("logprobs")
+        entries = entries.get("content") if isinstance(entries, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError("missing token logprobs")
+        keys, chosen, rows = [], [], []
+        for item in entries:
+            keys.append(_token_hex(item))
+            chosen.append(_finite_logprob(item.get("logprob")))
+            alternatives = item.get("top_logprobs")
+            if not isinstance(alternatives, list) or len(alternatives) != TOP_K:
+                raise ValueError("missing or incomplete top-logprob row")
+            row = {}
+            for token in alternatives:
+                key = _token_hex(token)
+                if key in row:
+                    raise ValueError("duplicate top-logprob token bytes")
+                row[key] = _finite_logprob(token.get("logprob"))
+            rows.append(row)
+        result.update(selected_tokens_hex=keys, selected_logprobs=chosen, top_logprobs=rows)
+        validate_quality_record(result)
+    return result
 
 
-def evaluate_pair(base_rec: Dict[str, Any], cand_rec: Dict[str, Any]) -> Tuple[bool, float]:
-    greedy_match = base_rec["content"] == cand_rec["content"]
-    base_lp = base_rec.get("top_logprobs") or []
-    cand_lp = cand_rec.get("top_logprobs") or []
-    n = min(len(base_lp), len(cand_lp))
-    if n == 0:
-        return greedy_match, 0.0
-    kls = [kl_from_top_logprobs(base_lp[i], cand_lp[i]) for i in range(n)]
-    return greedy_match, sum(kls) / n
+def evaluate_pair(base_rec: Dict[str, Any], cand_rec: Dict[str, Any]) -> Tuple[bool, Optional[float]]:
+    validate_quality_record(base_rec)
+    validate_quality_record(cand_rec)
+    for key in ("prompt_tokens", "completion_tokens"):
+        if base_rec["usage"][key] != cand_rec["usage"][key]:
+            raise ValueError(f"unmatched {key} counters")
+    if (base_rec["content"] != cand_rec["content"]
+            or base_rec["selected_tokens_hex"] != cand_rec["selected_tokens_hex"]):
+        # After a token differs, later probabilities are conditional on a
+        # different history; comparing the shorter common prefix is not a pass.
+        return False, None
+    values = [kl_from_top_logprobs(p, q)
+              for p, q in zip(base_rec["top_logprobs"], cand_rec["top_logprobs"], strict=True)]
+    return True, math.fsum(values) / len(values)
 
 
 def run_needle(endpoint: str, model: str, ctx_k: int) -> Dict[str, Any]:
     """Run 3 needle positions (10%, 50%, 90%) at target context length (~ctx_k * 1024 tokens)."""
     if ctx_k <= 0:
         raise ValueError(f"ctx_k must be positive, got {ctx_k}")
-    filler = "The quick brown fox jumps over the lazy dog in a quiet cedar forest near Miyazaki. "
-    target_chars = ctx_k * 1024 * 3  # ~3 chars/token conservative estimate
+    words = (" the", " city", " record", " file", " field", " page", " value", " year", " zone", " item")
+    target_tokens = ctx_k * 1024
+    def filler(n):
+        full, tail = divmod(n, len(words))
+        return "".join(words) * full + "".join(words[:tail])
+
     passes = 0
     results = []
     for idx, depth in enumerate((0.10, 0.50, 0.90), 1):
         code = f"RX7800XT-NEEDLE-{ctx_k}K-{idx * 731}"
         needle = f"\n[CONFIDENTIAL RECORD] The verified calibration passkey is {code}.\n"
-        before_len = int(target_chars * depth)
-        after_len = max(0, target_chars - before_len)
-        haystack = (filler * (before_len // len(filler) + 1))[:before_len] + needle + (filler * (after_len // len(filler) + 1))[:after_len]
+        before = int(target_tokens * depth)
+        haystack = filler(before) + needle + filler(target_tokens - before)
         prompt = f"{haystack}\n\nQuestion: What is the exact verified calibration passkey in the text above? Output the passkey only."
         res = query_server(endpoint, model, prompt, max_tokens=48, logprobs=False)
-        ok = code in res["content"]
-        if ok:
-            passes += 1
-        results.append({"depth": depth, "expected": code, "got": res["content"].strip(), "pass": ok, "latency_s": res["latency_s"]})
-    return {"ctx_k": ctx_k, "passed": passes, "total": 3, "pass_3_of_3": passes == 3, "details": results}
+        usage = res.get("usage")
+        measured = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        measured = measured if type(measured) is int and measured > 0 else None
+        answer = res["content"].strip()
+        exact = answer == code and res.get("finish_reason") == "stop"
+        covered = measured is not None and measured >= target_tokens
+        ok = exact and covered
+        passes += ok
+        results.append({"depth": depth, "expected": code, "got": answer, "answer_exact": exact,
+                        "prompt_tokens_measured": measured, "prompt_covered": covered,
+                        "pass": ok, "latency_s": res["latency_s"]})
+    return {"ctx_k": ctx_k, "required_prompt_tokens": target_tokens, "depth_scope": "filler-word fraction",
+            "passed": passes, "total": 3, "pass_3_of_3": passes == 3, "details": results}
 
 
 def main() -> int:
@@ -199,12 +294,14 @@ def main() -> int:
     p_cap.add_argument("--endpoint", default="http://127.0.0.1:8080/v1/chat/completions")
     p_cap.add_argument("--model", default="qwen4")
     p_cap.add_argument("--out", required=True, type=Path)
+    p_cap.add_argument("--max-tokens", type=int, default=128)
 
     p_cmp = sub.add_parser("compare")
     p_cmp.add_argument("--endpoint", default="http://127.0.0.1:8080/v1/chat/completions")
     p_cmp.add_argument("--model", default="qwen4")
     p_cmp.add_argument("--baseline", required=True, type=Path)
     p_cmp.add_argument("--max-kld", type=float, default=0.006)
+    p_cmp.add_argument("--max-tokens", type=int, default=128)
     p_cmp.add_argument("--out", type=Path, default=None)
 
     p_ndl = sub.add_parser("needle")
@@ -213,31 +310,43 @@ def main() -> int:
     p_ndl.add_argument("--ctx-k", action="append", type=int, default=None)
 
     args = ap.parse_args()
-    if args.cmd == "capture":
-        out = {p["id"]: query_server(args.endpoint, args.model, p["prompt"]) for p in DEFAULT_PROMPTS}
-        _atomic_write_text(args.out, json.dumps(out, indent=2, ensure_ascii=False))
-        print(f"Captured baseline for {len(out)} prompts -> {args.out}")
-        return 0
-    if args.cmd == "compare":
+    if args.cmd in ("capture", "compare"):
+        conditions = capture_conditions(args.model, args.max_tokens)
+        ids = {p["id"] for p in DEFAULT_PROMPTS}
+        if args.cmd == "capture":
+            records = {p["id"]: query_server(args.endpoint, args.model, p["prompt"], max_tokens=args.max_tokens)
+                       for p in DEFAULT_PROMPTS}
+            out = {"schema": CAPTURE_SCHEMA, "conditions": conditions, "records": records}
+            _atomic_write_text(args.out, json.dumps(out, indent=2, ensure_ascii=False, allow_nan=False))
+            print(f"Captured baseline for {len(records)} prompts -> {args.out}")
+            return 0
+        if not math.isfinite(args.max_kld) or args.max_kld < 0:
+            raise ValueError("max KLD must be finite and nonnegative")
         baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
-        summary = {"max_kld_gate": args.max_kld, "prompts": {}, "all_pass": True}
+        if (not isinstance(baseline, dict) or baseline.get("schema") != CAPTURE_SCHEMA
+                or baseline.get("conditions") != conditions or not isinstance(baseline.get("records"), dict)
+                or set(baseline["records"]) != ids):
+            raise ValueError("baseline conditions or schema differ; capture a fresh baseline")
+        summary = {"max_kld_gate": args.max_kld, "comparison": "aligned top-20 KL approximation",
+                   "conditions": conditions, "prompts": {}, "all_pass": True}
         for p in DEFAULT_PROMPTS:
-            cand = query_server(args.endpoint, args.model, p["prompt"])
-            match, kld = evaluate_pair(baseline[p["id"]], cand)
-            leaks = len(cand["zh_hangul_leaks"])
-            ok = math.isfinite(kld) and (kld <= args.max_kld) and (leaks == 0)
-            if not ok:
-                summary["all_pass"] = False
-            summary["prompts"][p["id"]] = {
-                "greedy_top1_match": match,
-                "mean_kld": round(kld, 6) if math.isfinite(kld) else None,
-                "zh_hangul_leaks": leaks,
-                "latency_s": cand["latency_s"],
-                "pass": ok,
-            }
-        print(json.dumps(summary, indent=2, ensure_ascii=False))
+            item = summary["prompts"][p["id"]] = {"pass": False}
+            try:
+                cand = query_server(args.endpoint, args.model, p["prompt"], max_tokens=args.max_tokens)
+                match, kld = evaluate_pair(baseline["records"][p["id"]], cand)
+                leaks = len(cand["zh_hangul_leaks"])
+                valid_kl = kld is not None and math.isfinite(kld)
+                item.update(
+                    greedy_top1_match=match, mean_kld=round(kld, 6) if valid_kl else None,
+                    zh_hangul_leaks=leaks, latency_s=cand["latency_s"],
+                )
+                item["pass"] = match and valid_kl and kld <= args.max_kld and leaks == 0
+            except ValueError as exc:
+                item["evidence_error"] = str(exc)
+            summary["all_pass"] &= item["pass"]
+        print(json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False))
         if args.out:
-            _atomic_write_text(args.out, json.dumps(summary, indent=2, ensure_ascii=False))
+            _atomic_write_text(args.out, json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False))
         return 0 if summary["all_pass"] else 2
     if args.cmd == "needle":
         ctx_ks = args.ctx_k or [128]
@@ -249,4 +358,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, OverflowError) as exc:
+        raise SystemExit(f"Quality gate stopped: {exc}")

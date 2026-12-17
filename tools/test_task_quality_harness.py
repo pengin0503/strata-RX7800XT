@@ -191,17 +191,53 @@ class TestOfflineTaskComparison(unittest.TestCase):
                                        model=arm, dataset_sha256=self.sha, repeats=2)
         return report
 
-    def compare(self, base, cand):
+    def compare(self, base, cand, *, quality_gate=False):
         a, b = self.root / "a.json", self.root / "b.json"
         a.write_text(json.dumps(base))
         b.write_text(json.dumps(cand))
         with patch.object(sys, "argv", ["task_quality_harness.py", "--dataset", str(self.dataset),
-                                        "--compare-reports", str(a), str(b)]), \
+                                        "--compare-reports", str(a), str(b),
+                                        *(["--require-quality-gate"] if quality_gate else [])]), \
                 patch.object(tqh, "call_endpoint", side_effect=AssertionError("offline only")), \
                 patch.object(tqh, "run_code_tests", side_effect=AssertionError("no code evaluation")), \
                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             rc = tqh.main()
         return rc, out.getvalue(), err.getvalue()
+
+    def test_offline_gate_never_trades_ja_or_python_regressions_for_other_gains(self):
+        self.dataset_items[1]["tests"] = ["assert 1", "assert 1"]
+        self.dataset_items[2]["expected"] = "23"
+        self.dataset.write_text(json.dumps({"items": self.dataset_items}))
+        self.sha = hashlib.sha256(self.dataset.read_bytes()).hexdigest()
+        base = self.report("base")
+        for row in base["items"]:
+            row.update(finish_reason="stop", think_truncated=False, answer_truncated=False,
+                       completion_usage_reported=True, completion_tokens=5)
+            if row["category"] == "ja":
+                row.update(hard_cnt=0)
+            elif row["category"] == "code":
+                row.update(passed_tests=2, total_tests=2)
+            else:
+                row.update(expected="23", extracted="23" if row["pass"] else "12")
+        cand = json.loads(json.dumps(base))
+        rc, out, err = self.compare(base, cand, quality_gate=True)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out)["quality_gate"]["pass"])
+        cand["items"][0]["score"] = 90  # still a JA pass, but worse than the baseline
+        cand["items"][1].update(passed_tests=1, score=50, **{"pass": False})
+        cand["items"][5].update(extracted="23", score=100, **{"pass": True})  # reasoning improvement
+        rc, out, err = self.compare(base, cand, quality_gate=True)
+        self.assertEqual(rc, 2, err)
+        gate = json.loads(out)["quality_gate"]
+        self.assertEqual({x["check"] for x in gate["failures"]},
+                         {"baseline_pass_regression", "ja_score_regression", "code_subtest_regression"})
+        cand["items"][1].update(total_tests=1, **{"pass": True})
+        cand["items"][0].update(answer_truncated=True)
+        rc, out, err = self.compare(base, cand, quality_gate=True)
+        self.assertEqual(rc, 2, err)
+        failures = {x["check"] for x in json.loads(out)["quality_gate"]["failures"]}
+        self.assertIn("candidate_incomplete_answer", failures)
+        self.assertIn("candidate_invalid_task_evidence", failures)
 
     def test_paired_domains_use_item_outcomes_not_summaries_or_position(self):
         base, cand = self.report("base"), self.report("fit")

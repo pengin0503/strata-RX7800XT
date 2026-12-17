@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace strata::prefill {
@@ -35,6 +36,36 @@ std::vector<int32_t> lm_streamed_experts(int64_t layer, int32_t n_expert, const 
     std::vector<int32_t> out;
     visit_lm_streamed_experts(layer, n_expert, host_res, pinned, [&](int32_t e) { out.push_back(e); });
     return out;
+}
+
+// The router slab is in super-chunk row order, not expert-group
+// order. Replay a host observer's per-sub-chunk contract after readback,
+// using the actual T of each sub-chunk (RAM policy normalizes by T).
+// Validate the whole partition before notifying anyone. Narrow IDs have
+// already been range-checked by the caller; expand just the live span.
+template<class Subs, class Visit>
+bool observe_lm_routes(const int32_t* ids, int64_t rows, int64_t k, bool byte_ids,
+                       const Subs& subs, std::vector<int32_t>& scratch, Visit&& visit) {
+    if (!ids || rows <= 0 || k <= 0 || rows > INT64_MAX / k ||
+        uint64_t(rows * k) > std::numeric_limits<size_t>::max() / sizeof(int32_t)) return false;
+    int64_t covered = 0;
+    for (const auto& sub : subs) {
+        if (sub.t0 != covered || sub.T <= 0 || sub.T > rows - covered) return false;
+        covered += sub.T;
+    }
+    if (covered != rows) return false;
+    const auto* ids8 = reinterpret_cast<const uint8_t*>(ids);
+    for (const auto& sub : subs) {
+        const size_t begin = size_t(sub.t0 * k), count = size_t(sub.T * k);
+        const int32_t* result = ids + (byte_ids ? 0 : begin);
+        if (byte_ids) {
+            if (scratch.size() < count) scratch.resize(count);
+            std::copy_n(ids8 + begin, count, scratch.data());
+            result = scratch.data();
+        }
+        visit(result, int64_t(count));
+    }
+    return true;
 }
 
 }  // namespace strata::prefill

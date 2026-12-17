@@ -145,6 +145,11 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // The DFlash2 drafter's prompt taps it carries for one stage and one prompt (DF-08: lm_run taps a layer's completed output when the next layer starts)
     if (!tap_layers_.empty() && (split || !on_taps || tap_cap_ <= 0)) { why = "the DFlash2 drafter's prompt taps on a layer split"; return 0; }
     if (kva_config().on) { why = "STRATA_KVA is on"; return 0; }
+    if (kva_config().capture) { why = "STRATA_KVA_CAPTURE requires the chunk walk"; return 0; }
+    if (const char* probe = env_cfg::lm_chunk_probe()) {
+        why = std::string(probe) + " requires the chunk walk";
+        return 0;
+    }
     if (stop_at_chunk) { why = "a batch read that yields at chunk boundaries"; return 0; }
     if (force_chunk_ > 0) { why = "a --prefill-pipe plan sets the chunks of this read"; return 0; }   // (left set for run_impl)
 #if STRATA_EXPERT_NIBBLE_BUILT   // the 4-bit expert slots (STRATA_EXPERT_NIBBLE) are gathered for MMQ only by run_impl

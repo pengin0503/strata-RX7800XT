@@ -125,6 +125,27 @@ def paired(runs, metric):
     return result
 
 
+def trace_control(run):
+    require("speculation" in run and "accepted_per_round" in run, "missing native trace work receipt")
+    return {
+        "speculation": run["speculation"], "accepted_per_round": run["accepted_per_round"],
+        "draft_sources": run.get("draft_sources"), "prefill_chunks": run.get("prefill_chunks"),
+    }
+
+
+def trace_controls(runs, expected=None):
+    """Match each side to its own clean run, not to the other treatment."""
+    by_side = {}
+    for run in runs:
+        side = run["side"]
+        require(side in ("A", "B"), "missing trace control side")
+        work = trace_control(run)
+        require(by_side.setdefault(side, work) == work, f"{side}: native work differs across repeated runs")
+    require(set(by_side) == {"A", "B"}, "missing trace control side")
+    require(expected is None or by_side == expected, "native work differs between clean and traced runs")
+    return by_side
+
+
 def trace_summary(runs, count, untraced):
     # decode_bins already checks every window, timing and speculative total
     # against stdout. There is no timestamp at an intra-round boundary.
@@ -262,6 +283,7 @@ def prepare(a, cache, prompt_cache=None, header_cache=None):
         case = argparse.Namespace(**vars(a))
         case.tokens, case.out = paths[role], a.out / name
         case.max_new, case.decode_bin_tokens = count, step
+        case.long_trace_control = role == "long" and not fixed
         case.stop_eos, case.kv_resident = True, 0
         case.lt_tuning = case.candidate_profile = case.nibble_layer = case.compute_card = None
         cases.append((key, case))
@@ -289,7 +311,9 @@ def prepare(a, cache, prompt_cache=None, header_cache=None):
         "launch_scope": {"process": "fresh exec per sample after separate quality pair",
                          **({"parallel_input_hash": True} if a.parallel_input_hash else {}),
                          **({"prompt_state": "fresh; no prompt or session reuse"} if modes else {}),
-                         **({"late_bins_measured": False} if fixed else {}),
+                         **({"late_bins_measured": False} if fixed else {
+                             "trace_controls": "per-side native aggregate work matched; exact round order is not measured in the clean run"
+                         }),
                          **({"long_stdout": "tmpfs; prompt IDs verified before elision"} if a.long_at_cap or fixed else {}),
                          "cpu_page_cache": "uncontrolled after input hashing and quality launches",
                          "storage_cold_measured": False, "warm_process_measured": False},
@@ -440,6 +464,7 @@ def run(a):
             reference = ids
         if case.decode_bin_tokens:
             case_result = result["cases"][key]
+            trace_controls(runs, case_result["trace_controls"])
             case_result["trace"] = trace_summary(runs, case.max_new, case_result["untraced"])
         else:
             fields = ("prefill_ms", "prefill", "ttft_ms", "decode_ms", "decode", "process_seconds")
@@ -451,6 +476,7 @@ def run(a):
                 fields += ("prompt_through_first_token_tok_s",)
             result["cases"][key] = {
                 "output_sha256_le_i32": id_digest(ids),
+                **({"trace_controls": trace_controls(runs)} if case.long_trace_control else {}),
                 **({"prompt_tokens": planned["prompt_tokens"], "committed_output_tokens": len(ids),
                     "input_plus_output": planned["prompt_tokens"] + len(ids)} if a.long_at_cap else {}),
                 "untraced": {m: paired(runs, lambda r: r[m]) for m in fields},

@@ -28,7 +28,9 @@ public:
     /// Start `exe` (an absolute path) with `args`.  `drain_ms` is how long `finish` and the destructor wait for the
     /// worker to end after the socket is closed. If STRATA_MIXED_CUDA_UUID
     /// is explicitly set, pass a CUDA-only visibility filter to the child
-    /// without changing the host process environment.
+    /// without changing the host process environment. The spawned child
+    /// reads /dev/null and sends any early stdout diagnostics to stderr,
+    /// not to the host's server protocol.
     static bool launch(const std::string& exe, const std::vector<std::string>& args, int drain_ms, WorkerProcess& out,
                        std::string& err);
 

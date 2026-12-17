@@ -58,6 +58,11 @@ namespace {
 /// The A/B arm.  Host-token-path only, so it needs no atomics; see the note on `ple_prefetch_enable`.
 bool g_ple_prefetch = true;
 
+bool strict_zero_ssd() noexcept {
+    const char* flag = std::getenv("STRATA_STRICT_ZERO_SSD");
+    return flag && flag[0] == '1' && flag[1] == '\0';
+}
+
 inline void prefetch_row_l1(const void* p) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_prefetch(p, 0, 3);
@@ -704,6 +709,9 @@ struct PleTable::Impl {
     // STRATA_PLE_CHECK=1 (a diagnostic for #3602, off by default): the file and the table's offset, to re-read a row whose decoded
     // values are not plausible and compare the bytes the direct reader delivered with the file's own
     std::string path;
+#if defined(__linux__)
+    int diagnostic_source_fd = -1;
+#endif
     uint64_t table_offset = 0;
     mutable int check_reports = 0;
     static bool check_on() {
@@ -729,7 +737,12 @@ struct PleTable::Impl {
         std::vector<uint8_t> file(rb, 0);
         bool read = false;
         {
+#if defined(__linux__)
+            const auto source = diagnostic_source_fd < 0 ? path : "/proc/self/fd/" + std::to_string(diagnostic_source_fd);
+            std::ifstream f(source, std::ios::binary);
+#else
             std::ifstream f(path, std::ios::binary);
+#endif
             if (f) {
                 f.seekg((std::streamoff) at);
                 f.read((char*) file.data(), (std::streamsize) rb);
@@ -765,17 +778,19 @@ bool PleTable::open(const std::string& gguf_path, std::string& err) {
     return open(gguf_path, err, PleIoOptions{});
 }
 
-bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoOptions& io) {
+bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoOptions& io) try {
     close();
-    try {
-        // Direct reads need only the checked GGUF directory, never its payload
-        // pointer. A cold header still maps to parse; Mmap stays eager here.
-        impl_->file = new GgufFile(gguf_path, io.mode == PleIo::Direct
-            ? GgufFile::Mapping::OnPayload : GgufFile::Mapping::Eager);
-    } catch (const std::exception& e) {
-        err = e.what();
+    err.clear();
+    const bool strict = strict_zero_ssd();
+    if (strict && io.mode == PleIo::Mmap && !io.lock) {
+        err = "PLE: STRATA_STRICT_ZERO_SSD=1 forbids pageable --ple-io mmap; use --ple-io ram "
+              "with a locked table, or direct with STRATA_PLE_RAM_NOPIN=1";
         return false;
     }
+    // Direct reads need only the checked GGUF directory, never its payload
+    // pointer. A cold header still maps to parse; Mmap stays eager here.
+    impl_->file = new GgufFile(gguf_path, io.mode == PleIo::Direct
+        ? GgufFile::Mapping::OnPayload : GgufFile::Mapping::Eager);
     const TensorInfo* t = impl_->file->find("per_layer_token_embd.weight");
     if (t == nullptr) {
         err = "per_layer_token_embd.weight is not in " + gguf_path;
@@ -788,7 +803,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     const bool nvfp4x16 = std::strcmp(t->type_name(), "I8") == 0 && fmt_key != nullptr && fmt_key->s == "nvfp4x16";
     const uint64_t want_ne0 = nvfp4x16 ? (uint64_t) PLE_ROW_BYTES_NVFP4 : (uint64_t) PLE_HEAD_DIM;
     if (t->shape.size() != 2 || t->shape[0] != want_ne0) {
-        err = "per_layer_token_embd.weight has an unexpected shape";
+        err = "per_layer_token_embd.weight has an unexpected shape in " + gguf_path + ": expected ["
+              + std::to_string(want_ne0) + ", rows]";
         close();
         return false;
     }
@@ -810,7 +826,13 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             close();
             return false;
         }
-        impl_->scale = (float) s->num();
+        const double scale = s->num();
+        impl_->scale = scale <= (std::numeric_limits<float>::max)() ? static_cast<float>(scale) : 0.0f;
+        if (!(impl_->scale > 0.0f)) {
+            err = "strata.ple.scale must remain positive and finite in FP32: " + gguf_path;
+            close();
+            return false;
+        }
     }
     impl_->fmt = fmt;
     impl_->dequant = fmt->dequant;
@@ -819,6 +841,17 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     // 110 B rows go through the exact same generic path (ple_reader_test --selftest covers both 90 and 110 B
     // rows: straddling, caching, in-flight tickets, keep-alive). This refusal was stale.
     impl_->n_rows = t->shape[1];
+    if (impl_->n_rows == 0 || impl_->n_rows > (uint64_t{1} << 32)) {
+        err = "PLE row count " + std::to_string(impl_->n_rows) + " cannot be addressed by 32-bit row IDs: " + gguf_path;
+        close();
+        return false;
+    }
+    if (t->offset % impl_->file->alignment() != 0) {
+        err = "PLE tensor offset " + std::to_string(t->offset) + " violates GGUF alignment "
+              + std::to_string(impl_->file->alignment()) + ": " + gguf_path;
+        close();
+        return false;
+    }
 
     // THE CHECK THAT MAKES THE OFFSET FALSIFIABLE.  The manifest's `shard2_tensor.offset` is 0, but that is
     // the offset within the GGUF's DATA SECTION: the file's first 192 bytes are a header, and reading at 0
@@ -847,11 +880,28 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                       (unsigned long long) impl_->n_rows, (int) impl_->rb, (unsigned long long) need,
                       (unsigned long long) t->offset, (unsigned long long) have,
                       (unsigned long long) impl_->file->data_start());
-        err = buf;
-        if (alone && have > need)   // #657: extra bytes after the table: a damaged or wrong file, not a format question
-            err += "; the file is longer than its table - delete it and its .done mark and run setup again";
+        err = std::string(buf) + ": " + gguf_path;
+        if (alone && have > need)
+            err += "; the file is longer than its table; verify the GGUF or select the matching complete file";
         close();
         return false;
+    }
+    // A valid range inside the file is not enough for a shared shard:
+    // it must not alias any other tensor. Unknown encodings still cannot
+    // start inside PLE; an earlier span is checked when its size is known.
+    if (!alone) {
+        for (const auto& other : impl_->file->tensors()) {
+            if (&other == t) continue;
+            const bool overlap = other.offset >= t->offset
+                ? other.offset - t->offset < need
+                : tensor_payload_bytes(other) > t->offset - other.offset;
+            if (overlap) {
+                err = "PLE tensor span overlaps '" + other.name + "' at offset " + std::to_string(other.offset) +
+                      " in " + gguf_path;
+                close();
+                return false;
+            }
+        }
     }
     // The original Q8_0 GGUF is still the source of truth for shape and offset.
     // CP2 is a separate, lossy, explicit Direct-only format, never a GGUF type.
@@ -886,14 +936,30 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         const uint64_t n_rows = impl_->n_rows;
         impl_->path = gguf_path;
         impl_->table_offset = table_offset;
+        int validated_fd = -1;
+#if defined(__linux__)
+        impl_->diagnostic_source_fd = impl_->file->duplicate_readonly_fd();
+        validated_fd = impl_->diagnostic_source_fd;
+        if (validated_fd < 0) {
+            err = "PLE: cannot keep the validated GGUF file open: " + gguf_path;
+            close();
+            return false;
+        }
+#endif
         delete impl_->file;
         impl_->file = nullptr;
         if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
-                                impl_->rb, use_cp2 ? PLE_HEAD_DIM : 0)) {
+                                impl_->rb, use_cp2 ? PLE_HEAD_DIM : 0, validated_fd)) {
             close();
             return false;
         }
         if (use_cp2) {
+#if defined(__linux__)
+            // Diagnostics refer to the packed artifact, not the GGUF
+            // descriptor used to check its source binding.
+            ::close(impl_->diagnostic_source_fd);
+            impl_->diagnostic_source_fd = -1;
+#endif
             impl_->rb = impl_->reader.row_bytes();
             impl_->dequant = Impl::decode_cp2;
             impl_->path = cp2;
@@ -929,6 +995,11 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         } else {
             // a partial lock is not a lock: the unlocked rest would fault on the token path, so give it back
             if (lr.locked_bytes > 0) strata::platform::unlock_resident((void*) impl_->data, lr.locked_bytes);
+            if (strict) {
+                err = "PLE: STRATA_STRICT_ZERO_SSD=1 could not lock " + gguf_path + ": " + lr.note;
+                close();
+                return false;
+            }
             std::fprintf(stderr, "strata: PLE table lock failed (%s): touching its pages instead\n",
                          lr.note.c_str());
             volatile uint8_t sink = 0;
@@ -942,25 +1013,29 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         (void) madvise((void*) a0, a1 - a0, MADV_HUGEPAGE);
 #endif
-        (void) madvise((void*) a0, a1 - a0, MADV_WILLNEED);
-        // Fault the table in with up to 8 threads (single-CCD Zen 5 physical cores) first: mlock (and a single
-        // toucher) brings it in one page at a time from one thread. The pages are then resident and mlock pins them.
-        if (a1 > a0) {
-            constexpr uintptr_t kPiece = 64ull << 20;
-            const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
-            const unsigned threads = std::max(1u, std::min<unsigned>((unsigned) pieces, std::min(8u, std::thread::hardware_concurrency())));
-            std::atomic<uintptr_t> next{0};
-            auto touch = [&] {
-                volatile uint8_t sink = 0;
-                for (uintptr_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < pieces;)
-                    for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
-                        sink = sink + *(const volatile uint8_t*) p;
-                (void) sink;
-            };
-            std::vector<std::thread> pool;
-            pool.reserve(threads);
-            for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
-            for (auto& t : pool) t.join();
+        // Strict placement pins directly. Do not read the entire
+        // file into reclaimable cache before finding out mlock fails.
+        if (!strict) {
+            (void) madvise((void*) a0, a1 - a0, MADV_WILLNEED);
+            // Fault the table in with up to 8 threads (single-CCD Zen 5 physical cores) first: mlock (and a single
+            // toucher) brings it in one page at a time from one thread. The pages are then resident and mlock pins them.
+            if (a1 > a0) {
+                constexpr uintptr_t kPiece = 64ull << 20;
+                const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
+                const unsigned threads = std::max(1u, std::min<unsigned>((unsigned) pieces, std::min(8u, std::thread::hardware_concurrency())));
+                std::atomic<uintptr_t> next{0};
+                auto touch = [&] {
+                    volatile uint8_t sink = 0;
+                    for (uintptr_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < pieces;)
+                        for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
+                            sink = sink + *(const volatile uint8_t*) p;
+                    (void) sink;
+                };
+                std::vector<std::jthread> pool;
+                pool.reserve(threads);
+                for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
+                for (auto& t : pool) t.join();
+            }
         }
         // #4671: a systemd service without LimitMEMLOCK may lock 8 MiB (soft and hard), a login shell far more.  Raise the soft limit
         // to what the hard limit allows first (no privilege needed); if the table still does not fit, say what to set.
@@ -979,6 +1054,12 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             impl_->locked = true;
         } else {
             const int why = errno;
+            if (strict) {
+                err = "PLE: STRATA_STRICT_ZERO_SSD=1 could not lock " + gguf_path + " (" + std::strerror(why)
+                    + "); check RLIMIT_MEMLOCK, or use direct with STRATA_PLE_RAM_NOPIN=1 and enough host RAM";
+                close();
+                return false;
+            }
             struct rlimit now {};
             if (getrlimit(RLIMIT_MEMLOCK, &now) == 0 && now.rlim_cur != RLIM_INFINITY && (uint64_t) now.rlim_cur < a1 - a0)
                 std::fprintf(stderr, "strata: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
@@ -1027,6 +1108,10 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
 #endif
     impl_->mode = io.mode;
     return true;
+} catch (const std::exception& e) {
+    close();
+    err = "PLE: cannot load " + gguf_path + ": " + e.what();
+    return false;
 }
 
 void PleTable::wait_prefetches() {
@@ -1094,6 +1179,8 @@ void PleTable::close() {
     impl_->reader.close();
     impl_->window.reset();
 #if defined(__linux__)
+    if (impl_->diagnostic_source_fd >= 0) ::close(impl_->diagnostic_source_fd);
+    impl_->diagnostic_source_fd = -1;
     impl_->hint_page = impl_->hinted.n = 0;
     impl_->hint_reported = false;
 #endif
@@ -1109,6 +1196,9 @@ void PleTable::close() {
     delete impl_->file;
     impl_->file = nullptr;
     impl_->data = nullptr;
+    impl_->path.clear();
+    impl_->table_offset = 0;
+    impl_->check_reports = 0;
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
@@ -1121,7 +1211,7 @@ bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.
 bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (!impl_->locked || impl_->data == nullptr) return false;
+    if (!impl_->locked || impl_->data == nullptr || strict_zero_ssd()) return false;
 #if defined(__linux__)
     if (impl_->locked_linux_tune) {
         (void) strata::platform::linux_mem_tune::unlock_ple_region(

@@ -2,6 +2,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/prefill_debug_tail.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/lm_hc_up_views.hpp"

@@ -991,6 +991,13 @@ void test_live_cli_serve_subprocess(const std::string& good_gguf_path) {
     return;
   }
 
+  // A real model request must never be routed to the synthetic HTTP demo.
+  // An invalid bind address also prevents old code from blocking this test.
+  const SubprocessResult refused = run_cli_subprocess(
+      bin, {"--serve", "--model", good_gguf_path, "--host", "invalid.invalid"});
+  CHECK(refused.exit_code == 2);
+  CHECK(refused.output.find("synthetic demo, not model inference") != std::string::npos);
+
   const uint16_t port = pick_free_loopback_port();
   CHECK(port != 0U);
   if (port == 0U) return;
@@ -1003,7 +1010,6 @@ void test_live_cli_serve_subprocess(const std::string& good_gguf_path) {
     const std::string port_str = std::to_string(port);
     const char* argv[] = {
         bin.c_str(), "--serve", "--host", "127.0.0.1", "--port", port_str.c_str(),
-        "--model", good_gguf_path.c_str(),
         "--prefix-caching-mode", "snapshot",
         "--draft-lm-head-quant", "fp8",
         "--sam-cascade",

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Strata Desktop sidecar launcher for Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)
-# Binds strictly to 127.0.0.1 loopback by default and runs tools/nemochonk_rx7800xt_planner.py
-# pre-flight check to verify 0-SSD residency fit before starting strata-nemochonk.
+# Native planning only. For real Desktop inference use nemochonk_desktop_real.py.
 
 set -euo pipefail
 
@@ -36,9 +35,8 @@ print_help() {
   cat <<'EOF'
 Usage: nemochonk_95b_strata_desktop_launch.sh [OPTIONS]
 
-Launch strata-nemochonk as a local OpenAI-compatible sidecar for Strata Desktop
-with mandatory 0-SSD pre-flight verification via tools/nemochonk_rx7800xt_planner.py.
-Strata Desktop 向けに 127.0.0.1 ループバックで strata-nemochonk を起動するランチャー。
+Preview the native Strata Desktop sidecar plan (--dry-run only).
+For real model output in Strata Desktop, use scripts/nemochonk_desktop_real.py.
 
 Options:
   --host <addr>                    Bind address (default: 127.0.0.1 loopback)
@@ -305,6 +303,11 @@ if ! is_binary_flag "${SAM_CASCADE}"; then
   exit 2
 fi
 
+if [[ "${DRY_RUN}" -ne 1 ]]; then
+  log_err "Native serving still uses synthetic output. Use scripts/nemochonk_desktop_real.py for real inference."
+  exit 1
+fi
+
 if [[ -z "${BIN_PATH}" ]]; then
   BIN_PATH="${BUILD_DIR}/strata-nemochonk"
 fi
@@ -416,36 +419,11 @@ if [[ -n "${COLD_CODEC}" ]]; then
   CMD+=(--cold-codec "${COLD_CODEC}")
 fi
 
-if [[ "${DRY_RUN}" -eq 1 ]]; then
-  printf '[dry-run] OMP_NUM_THREADS=%q NEMOCHONK_CPU_THREADS=%q NEMOCHONK_PREFIX_CACHING_MODE=%q NEMOCHONK_DRAFT_LM_HEAD_QUANT=%q NEMOCHONK_HISPARSE_HOST_KV=%q NEMOCHONK_MALL_64MIB=%q NEMOCHONK_DIRECT_FILE_IO=%q NEMOCHONK_SAM_CASCADE=%q' \
-    "${THREADS}" "${THREADS}" "${PREFIX_CACHING_MODE}" "${DRAFT_LM_HEAD_QUANT}" "${HISPARSE_HOST_KV}" "${MALL_64MIB}" "${DIRECT_FILE_IO}" "${SAM_CASCADE}"
-  for arg in "${CMD[@]}"; do
-    printf ' %q' "${arg}"
-  done
-  printf '\n'
-  log_info "Dry-run 完了 / Dry-run verified (0-SSD fit confirmed, server not started)."
-  exit 0
-fi
-
-if [[ ! -x "${BIN_PATH}" ]]; then
-  log_err "strata-nemochonk binary not found or not executable: ${BIN_PATH}"
-  log_err "Run scripts/nemochonk_95b_rocm102_setup.sh first to build it."
-  exit 1
-fi
-
-if [[ -n "${MODEL_PATH}" && ! -e "${MODEL_PATH}" ]]; then
-  log_err "Specified --model path does not exist: ${MODEL_PATH}"
-  exit 1
-fi
-
-export OMP_NUM_THREADS="${THREADS}"
-export NEMOCHONK_CPU_THREADS="${THREADS}"
-export NEMOCHONK_PREFIX_CACHING_MODE="${PREFIX_CACHING_MODE}"
-export NEMOCHONK_DRAFT_LM_HEAD_QUANT="${DRAFT_LM_HEAD_QUANT}"
-export NEMOCHONK_HISPARSE_HOST_KV="${HISPARSE_HOST_KV}"
-export NEMOCHONK_MALL_64MIB="${MALL_64MIB}"
-export NEMOCHONK_DIRECT_FILE_IO="${DIRECT_FILE_IO}"
-export NEMOCHONK_SAM_CASCADE="${SAM_CASCADE}"
-
-log_info "起動中 / Starting strata-nemochonk sidecar on ${SERVER_URL} ..."
-exec "${CMD[@]}"
+printf '[dry-run] OMP_NUM_THREADS=%q NEMOCHONK_CPU_THREADS=%q NEMOCHONK_PREFIX_CACHING_MODE=%q NEMOCHONK_DRAFT_LM_HEAD_QUANT=%q NEMOCHONK_HISPARSE_HOST_KV=%q NEMOCHONK_MALL_64MIB=%q NEMOCHONK_DIRECT_FILE_IO=%q NEMOCHONK_SAM_CASCADE=%q' \
+  "${THREADS}" "${THREADS}" "${PREFIX_CACHING_MODE}" "${DRAFT_LM_HEAD_QUANT}" "${HISPARSE_HOST_KV}" "${MALL_64MIB}" "${DIRECT_FILE_IO}" "${SAM_CASCADE}"
+for arg in "${CMD[@]}"; do
+  printf ' %q' "${arg}"
+done
+printf '\n'
+log_info "Dry-run 完了 / Dry-run verified (0-SSD fit confirmed, server not started)."
+exit 0

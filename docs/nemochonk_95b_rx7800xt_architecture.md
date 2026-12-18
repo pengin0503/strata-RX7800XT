@@ -1,5 +1,7 @@
 # NemoChonk-Nano-95B-A7B on RX 7800 XT (16GB VRAM + 32GB DDR5) — Architecture & Future-Quantization Guide
 
+> 実際にDesktopで生成するには[llama.cpp接続の手順](NEMOCHONK_DESKTOP.md)を使ってください。この文書のネイティブ `--serve` は合成応答のデモで、モデル読み込み済みの実推論を意味しません。
+
 **対象モデル / Target Model**: `mistralai/NemoChonk-Nano-95B-A7B-Preview` (Mistral 5 Nano, 95.2B total / 6.7B active)
 **対象環境 / Target Hardware**: AMD Radeon RX 7800 XT (`gfx1101`, RDNA3, 16 GiB GDDR6 VRAM, 64 MiB MALL) + Ryzen 7 9700X (8-core Zen 5) + 32 GiB DDR5-5600 RAM (Ubuntu 24.04.5 LTS / ROCm 10.2 `amdrocm10.2-gfx1101`)
 **設計目標 / Design Goal**: **0-SSD 常駐 (Zero NVMe Spill)** + **12 本のネイティブ `gfx1101` Wave32 HIP カーネル** + **22 件の上流 PR 移植 & Phase 7 フルライブ配線** + **将来量子化フォーマット対応 (Quantization-Agnostic Codec Registry)** + **Lean 4 形式検証済み不変条件**

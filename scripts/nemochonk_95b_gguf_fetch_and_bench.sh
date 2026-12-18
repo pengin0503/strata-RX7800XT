@@ -504,6 +504,11 @@ serve_and_bench() {
   log_info "0-SSD PASS: pswpin == 0 and pswpout == 0."
 }
 
+if [[ "${DRY_RUN}" -ne 1 ]]; then
+  log_err "Native --serve still returns synthetic output; live benchmarking is disabled before download. Use --dry-run for the plan or scripts/nemochonk_desktop_real.py for real inference."
+  exit 1
+fi
+
 log_info "=== NemoChonk-Nano-95B-A7B | Real-Hardware GGUF Fetch, Verify & Live Bench ==="
 log_info "Plan: quant=${QUANT} model_dir=${MODEL_DIR} hf_repo=${HF_REPO} port=${PORT} dry_run=${DRY_RUN} skip_download=${SKIP_DOWNLOAD} skip_build=${SKIP_BUILD}"
 

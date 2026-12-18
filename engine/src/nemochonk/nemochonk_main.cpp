@@ -50,19 +50,6 @@ void handle_signal(int /*sig*/) {
   g_stop_requested = 1;
 }
 
-bool ends_with_icase(std::string_view s, std::string_view suffix) noexcept {
-  if (s.size() < suffix.size()) return false;
-  const std::string_view tail = s.substr(s.size() - suffix.size());
-  for (size_t i = 0; i < suffix.size(); ++i) {
-    char a = tail[i];
-    char b = suffix[i];
-    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-    if (a != b) return false;
-  }
-  return true;
-}
-
 struct CliOptions {
   std::string model_path;
   std::string params_path;
@@ -155,7 +142,7 @@ void print_usage(const char* argv0) {
       "  --self-test                      Run end-to-end 12/12 0-SSD, Phase 5-7 & SSE telemetry checks\n"
       "  --inspect-gguf PATH              Inspect community 95B GGUF mapping, qscale guard & 0-SSD plan\n"
       "  --strata-manifest                Print Strata Desktop sidecar registration JSON\n"
-      "  --serve                          Start live Strata Desktop HTTP/1.1 SSE server\n"
+      "  --serve                          Start synthetic HTTP/1.1 SSE demo (no --model)\n"
       "  --host ADDR                      Bind address for --serve (default: 127.0.0.1)\n"
       "  --port PORT                      TCP port for --serve, 1..65535 (default: 8080)\n"
       "  --help, -h                       Show this help message\n",
@@ -1595,6 +1582,12 @@ std::string build_synthetic_mistral5_response(const HttpChatRequest& req,
 }
 
 int run_serve(const CliOptions& opts) {
+  if (!opts.model_path.empty()) {
+    std::fprintf(stderr,
+        "Native NemoChonk serving is a synthetic demo, not model inference. "
+        "Use scripts/nemochonk_desktop_real.py for Strata Desktop.\n");
+    return 2;
+  }
   QuantCodecRegistry reg;
   std::vector<QuantFormatSpec> custom_specs;
   std::string err;
@@ -1636,44 +1629,9 @@ int run_serve(const CliOptions& opts) {
     return 1;
   }
 
-  bool zero_ssd_ok = plan_res.zero_ssd_feasible && desktop_cfg.safety.safe;
-  uint64_t reported_vram_mib = opts.vram_mib;
-  uint64_t reported_ram_mib = opts.ram_mib;
-
-  // If --model points to a .gguf file, inspect and verify it with the 95B community GGUF mapper.
-  if (!opts.model_path.empty() && ends_with_icase(opts.model_path, ".gguf")) {
-    Gguf95bMapper mapper;
-    uint32_t next_custom_tid = 200U;
-    for (const auto& cs : custom_specs) {
-      (void)mapper.register_custom_quant_type(next_custom_tid++, cs);
-    }
-    AutoZeroSsdConfig gcfg{};
-    gcfg.context_tokens = desktop_cfg.max_context;
-    if (opts.vram_mib_explicit) gcfg.vram_usable_bytes = opts.vram_mib * kBytesPerMiB;
-    if (opts.ram_mib_explicit) gcfg.ram_usable_bytes = opts.ram_mib * kBytesPerMiB;
-
-    const Gguf95bMapResult gres = mapper.map_and_plan_from_file(opts.model_path, gcfg);
-    if (!gres.valid) {
-      for (const auto& e : gres.errors) {
-        std::fprintf(stderr, "Error inspecting GGUF %s: %s\n", opts.model_path.c_str(), e.c_str());
-      }
-      return 1;
-    }
-    zero_ssd_ok = gres.placement.zero_ssd_feasible;
-    reported_vram_mib = gres.placement.total_vram_bytes / kBytesPerMiB;
-    reported_ram_mib = gres.placement.total_ram_bytes / kBytesPerMiB;
-    std::printf("[strata-nemochonk] GGUF mapped: flavor=%.*s sublayers=%u/72 moe=%u/28 hot=%u/512 cold=%u/512 zero_ssd=%s\n",
-                static_cast<int>(community_gguf_flavor_name(gres.flavor).size()),
-                community_gguf_flavor_name(gres.flavor).data(),
-                gres.pattern_summary.total,
-                gres.moe_sublayers_mapped,
-                gres.placement.hot_experts_per_layer,
-                gres.placement.cold_experts_per_layer,
-                zero_ssd_ok ? "true" : "false");
-    for (const auto& w : gres.warnings) {
-      std::printf("[strata-nemochonk] WARNING: %s\n", w.c_str());
-    }
-  }
+  const bool zero_ssd_ok = plan_res.zero_ssd_feasible && desktop_cfg.safety.safe;
+  const uint64_t reported_vram_mib = opts.vram_mib;
+  const uint64_t reported_ram_mib = opts.ram_mib;
 
   HttpServerConfig hcfg{};
   hcfg.host = desktop_cfg.host;
@@ -1827,7 +1785,7 @@ int run_serve(const CliOptions& opts) {
               warmup_res.moe_crossover_wmma_min_m,
               static_cast<int>(kRocmMqaCacheLayoutNormal.size()), kRocmMqaCacheLayoutNormal.data(),
               kSparseIndexerMaxLogitsMb);
-  std::printf("[strata-nemochonk] listening on http://%s:%u (model=%s, arch=%s, zero_ssd=%s, effort=%.*s, mtp_max=%u, prefix_mode=%.*s, draft_lm_head_quant=%.*s, sam_cascade=%s, warmup_tiles=%s)\n",
+  std::printf("[strata-nemochonk DEMO: synthetic responses] listening on http://%s:%u (model=%s, arch=%s, zero_ssd=%s, effort=%.*s, mtp_max=%u, prefix_mode=%.*s, draft_lm_head_quant=%.*s, sam_cascade=%s, warmup_tiles=%s)\n",
               hcfg.host.c_str(),
               static_cast<unsigned int>(http_server.bound_port()),
               hcfg.model.c_str(),

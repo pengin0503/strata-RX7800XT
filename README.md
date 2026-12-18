@@ -25,6 +25,8 @@ bash tools/ROCM-ENV-DOCTOR-LINUX.sh
 - **CLI:** [Linuxでのビルド・実行手順](docs/NEXT_ACTION.md#pre-flight-verification-commands-linux-strata)。Swiftでは `-DSTRATA_GEOMETRY=q4_lite` を指定します。
 - **モデルファイル:** [Swift GGUFと追加ファイルの組み合わせ](docs/SWIFT_Q4LITE_AB.md)。以下の実測は別ファイルのQ8_0 PLEを使用し、投機生成ではSwiftに合うMTPと語彙ファイルも使用しています。モデル本体だけでなく、追加ファイル分の空き容量も用意してください。PLEはSSDに置けます。OSのスワップとは別です。
 
+Mistral 5 Nano 95Bは、対応GGUFを読み込んだllama.cppを[デスクトップのカスタムモデルAPIに接続](docs/NEMOCHONK_DESKTOP.md)して試せます。ネイティブ対応や実機での動作確認とは別です。
+
 ## RTX 3060を追加する場合（実験的）
 
 Linuxで、RTX 3060にSwiftの先頭層、RX 7800 XTに残りの層と出力を割り当てる[混在GPUの設定手順](docs/SWIFT_MIXED_NATIVE_CONFIG.md)があります。2枚のVRAMは別々に管理され、層の境界だけCPU側の共有メモリを通ります。通常の1枚構成は変わりません。この組み合わせの実機での出力一致・速度は未検証です。初期版はテキスト・直列・投機なしで使います。

@@ -2,6 +2,8 @@
 
 Strata Desktopの**カスタムモデルAPI**に、同じPCで実際のGGUFを読み込んだ `llama-server` を接続します。Qwen4 Swiftのネイティブ設定はそのままです。NanoのGGUFをStrataの「ローカルモデルとしてインポート」する方法ではありません。
 
+重みのダウンロードを待つ間は、[Nanoのカーネルだけを実機で検査](NEMOCHONK_BOARD_NO_WEIGHTS.md)できます。
+
 ## 用意するもの
 
 - [NemoChonk対応を含むllama.cpp](https://github.com/ggml-org/llama.cpp/pull/35028) の `llama-server`。RX 7800 XTで使うなら、Ubuntuで [HIP対応ビルド](https://github.com/ggml-org/llama.cpp/blob/80ca635e13fe0baadbb82861e5937b0400ce7ba2/docs/build.md#hip) を用意します。gfx1101を明示する場合は `-DGGML_HIP=ON -DGPU_TARGETS=gfx1101` を指定します。

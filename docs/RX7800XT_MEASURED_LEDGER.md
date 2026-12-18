@@ -1169,7 +1169,58 @@ Base `45c1ddd1b` → committed `6047d2333+`, Ubuntu 24.04.5 LTS + apt ROCm 10.2 
 - **`rdna_gr_bf16_fused` Phase 1 streaming-`q` (`wv4[2][4]` → 2-deep `wc0/wc1` prefetch):** `0` spills (`vgpr=49..67` at `T=1`), **but regressed Plain `T=1` `115.84 → 112.98 tok/s`** because `T=1` needs 4-deep upfront `ntload` MLP (`wv4[2][4]`) to hide GDDR6 latency. Reverted cleanly before commit; isolate `rdna_kq_rows2_kernel` and `T>=5` FP16 `xs` LDS halving separately in Session 8.
 
 ### 4. Formal Verification & CI
-- **Lean 4 (`~/.elan/bin/lean proofs/lean/StrataOptProofs.lean`):** **28/28 theorems PASS (`0 sorry`, `0 axiom`)** — added Theorems 23–28 (`i8_to_h_fp16_bit_trick_exact`, `qsa_pair_4cell_merge_sound`, `qsa_pair_lds_window_safe`, `qsa_pair_both_dense_mask_exact`, `bf16_bk64_tile_partition_complete`, `bf16_bk64_lds_budgets`, `gr_upmix_v2_tile_and_lds_bound`, `qsa_pair_min_q_guard_exact`).
-- **Hardware-Free CI (`python3 tools/ci_hardware_free_all.py --quick`):** **8/8 PASS**.
-- **Remaining Gap to Theoretical-Limit Spec (`260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx`):** Plain `T=1` `115.84 tok/s` (`2.24×` gap), Spec `234.73` Code / `187.39` JA (`4.26×` gap), 8K Fresh Prefill **`4,413.10` med / `4,448.23` peak tok/s** (`2.70×` gap, down from `3.17×`!), 1M native context (`Track 3` pending).
+- **Formal Verification & CI:**
+  - **Lean 4 (`~/.elan/bin/lean proofs/lean/StrataOptProofs.lean`):** **28/28 theorems PASS (`0 sorry`, `0 axiom`)** — added Theorems 23–28 (`i8_to_h_fp16_bit_trick_exact`, `qsa_pair_4cell_merge_sound`, `qsa_pair_lds_window_safe`, `qsa_pair_both_dense_mask_exact`, `bf16_bk64_tile_partition_complete`, `bf16_bk64_lds_budgets`, `gr_upmix_v2_tile_and_lds_bound`, `qsa_pair_min_q_guard_exact`).
+  - **Hardware-Free CI (`python3 tools/ci_hardware_free_all.py --quick`):** **8/8 PASS**.
+  - **Remaining Gap to Theoretical-Limit Spec (`260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx`):** Plain `T=1` `115.84 tok/s` (`2.24×` gap), Spec `234.73` Code / `187.39` JA (`4.26×` gap), 8K Fresh Prefill **`4,413.10` med / `4,448.23` peak tok/s** (`2.70×` gap, down from `3.17×`!), 1M native context (`Track 3` pending).
+
+## 2026-12-18 Session 8 — Board Gates (`hip_swift_session7_ab` 16/16 + NemoChonk 3/3), Citron DFlash2 A/B, Track 2B Bit-Exact Decode (`118.20/118.33 tok/s` Plain `T=1`), & **Native `1M` (`1,048,576`) Context `Needle 3/3 PASS` (`0-SSD PASS`)**
+
+Base `8eaa4c500` (Ubuntu 24.04.5 LTS + apt ROCm 10.2 `gfx1101`, `manual` + `5 COMPUTE`, Display `15360 MiB`, Linux swap disabled via `swapoff -a`, `MemorySwapMax=0`, `SWAP_DELTA = (0, 0)` across all runs). Lean 4 pinned `v4.37.1` (`lean-toolchain`).
+
+### 1. Real-Hardware Board Gates & Unmeasured `8eaa4c500` Port Verification
+- **`hip_swift_session7_ab` (`STRATA_REQUIRE_RX7800XT=1`):** **16/16 PASS (`0.27s`)** — BF16 `BK64`, FP16 `BK32`/`BK64`, and GDN AB GSU3 vs BF16 WMMA (`0` unwritten, `0` bad, worst rel `6.69e-07`).
+- **NemoChonk Nano Model-Free Board Tests (`nemochonk_board_router`, `gdp`, `dsa`, `STRATA_REQUIRE_RX7800XT=1`):** **3/3 PASS (`0.15s`)** on AMD Radeon RX 7800 XT (`gfx1101 Wave32, PCI 0000:03:00.0`).
+- **Citron DFlash2 Ports (ABBA, `10,240/10,240` ALL-RESIDENT, `SWAP=(0,0)`, 100% exact hashes):**
+  - `STRATA_DF2_PLE_BLOCK_READAHEAD=1`: RadixArk Q8 Code OFF `215.45` vs ON `215.63 tok/s` (`+0.08%`, exact `144687745b03`); Agent Q4 JA OFF `166.07` vs ON `166.37 tok/s` (`+0.18%`, exact `540228fc9df3`) → **NEUTRAL on warm RAM-resident PLE** (keep default OFF).
+  - `STRATA_DF2_CITRON_WINDOW_MS` (calibrated on held-out `cal.ids` via `STRATA_SPEC_T_CYCLE` rotated `1..6` & `6..1`: Q8 `10.22,11.38,12.52,13.91,15.52,16.75` ms/r; Agent Q4 `10.12,11.37,12.47,13.76,15.34,16.50` ms/r; activated with `--adapt-swaps 0`): RadixArk Q8 Code OFF `214.22` vs ON `213.78 tok/s` (`-0.20%`, `shortened=2/75`, exact `144687745b03`); Agent Q4 JA OFF `167.18` vs ON `167.63 tok/s` (`+0.27%`, `shortened=2/106`, exact `540228fc9df3`) → **NEUTRAL** (`--draft-conf 0.35` already trims low-confidence drafts; keep opt-in OFF).
+- **Streamed QSA Block-Prefix Page Scan (`STRATA_SWIFT_VERIFY_QSA_PAGE_SCAN=1`, `96K` / `128K` ctx, `Needle 3/3 PASS`, exact `35df6abc2432`):**
+  - `--kv-resident 16384`: `PS=0` `128.63` → **`PS=1` `129.34 tok/s`** (`+0.55%`)
+  - `--kv-resident 16448`: `PS=0` `127.89` → **`PS=1` `128.84 tok/s`** (`+0.74%`) → **ADOPT opt-in** for streamed long-context decode.
+
+### 2. Roofline `rocprofv3` Decode Audit & Track 2B Bit-Exact Kernels (Lean 4 Theorems 46–51)
+- **`rocprofv3` Pure-Decode Subsystem Breakdown (`DF2 Q8 cap6`, `13,084.4 us/r` GPU busy + `~2.2 ms/r` idle):**
+  - `kq_dense` `3,032.0 us/r` (`23.2%`) · `gr_hc` `2,182.5 us/r` (`16.7%`) · `moe_gu` `1,837.0 us/r` (`14.0%`) · `moe_down` `978.2 us/r` (`7.5%`) · `gdn` `801.9 us/r` (`6.1%`) · `bf16_mmvf` `801.1 us/r` (`6.1%`) · `df2_other` `663.2 us/r` (`5.1%`) · `qsa` `492.6 us/r` (`3.8%`) · `router` `486.5 us/r` (`3.7%`) · `df2_head_q6k` `432.2 us/r` (`3.3%`) · `head_2bit` `376.8 us/r` (`2.9%`) · `wait_flag` `264.1 us/r` (`2.0%`).
+- **Adopted Bit-Exact Track 2B Wins (`0` flat-scratch spills, `ΔKLD = 0`, Lean 4 Theorems 48, 49, 51):**
+  1. **`STRATA_ROUTER_8WAVE=1`** (`router_top10.cu`, `vgpr=31, scr=0`, Lean 4 Theorem 48): 8-wave parallel bit-exact FP64 `exp(double)` (1 `exp` per thread vs 8 sequential on 1/32-rate RDNA3 FP64) — Plain `T=1` `+0.82%` (`115.23 → 116.18 tok/s`).
+  2. **`STRATA_GR_EXACT_UP_PREFETCH=1`** (`rdna_gr.cu`, `scr=0`, Lean 4 Theorem 49): double-buffered `wu_cur/wu_nxt` `ntload2` in Compact Exact-Q8 Phase-2 Up — unlocks the `-160 MiB/tok` GDDR6 bandwidth win (`Plain T=1` `114.22 → 116.54 tok/s`, `+166 MiB` free VRAM; `DF2` `-0.08 to -0.23 ms/r`, exact).
+  3. **`STRATA_GR_128_BLOCKS=1` (`T == 1`, `regs <= 96, active >= 6`, `scr=0`, Lean 4 Theorem 51):** 128 co-resident blocks on `24` WGPs (`6` WGPs reserved), running all `UB=128` Phase-2 Up blocks in **1 single wave** (`Plain T=1` `117.93 → 118.46 tok/s`, exact).
+  4. **`native_down_lds_n16_kernel` `cn == 2` Register Cache** (`iq_kernels_lds_fused.cuh`, `vgpr=61, scr=0`): caches `u0/u1` in registers across 4 row passes (`-0.06 ms/r` on `Agent Q4 JA`, exact).
+- **Verified 3-Run Medians (Track 2B Bit-Exact Stack, `10,240/10,240` ALL-RESIDENT, `SWAP=(0,0)`):**
+  - **Plain `T=1` Code:** **`118.20 tok/s`** (peak **`118.46`**, runs `[118.46, 118.03, 118.20]`, **`8.46 ms/r`**, `free=2,134 MiB`, 3/3 bit-exact `d11c0efd011e`) — **NEW ALL-TIME PLAIN `T=1` RECORD** (`+2.36 tok/s` vs S6 `115.84`, `+2.97 tok/s` vs `8eaa4c500` `115.23`).
+  - **Plain `T=1` JA:** **`118.33 tok/s`** (peak **`118.49`**, runs `[118.33, 118.49, 118.16]`, **`8.45 ms/r`**, `free=2,134 MiB`, 3/3 bit-exact `a5ee0cd440f1`) — **NEW ALL-TIME PLAIN `T=1` RECORD** (`+2.81 tok/s` vs S6 `115.52`).
+  - **DFlash2 `RadixArk Q8 Code` / `Agent Q4 JA` (`--suffix-draft 3`, `cap6`, `conf=0.35`, `3-run med`):** `215.28` (`15.05 ms/r`, `3/3 exact 144687745b03`) / `167.02` (`12.67 ms/r`, `3/3 exact 540228fc9df3`).
+- **Opt-In / Rejected Track 2B Experiments (Do Not Enable by Default):**
+  - `STRATA_KQ_USE_DS_Y=1` (Lean 4 Theorem 50, reuses `Q8_1::ds.y` in `Q4_K`/`Q5_K`): cuts round time **`-0.13 to -0.25 ms/r`** (`Code 15.24→15.11 ms/r`, `219.96 tok/s`; `JA 12.70→12.49 ms/r`), but FP16 `ds.y` diverges from integer `s2` on `T>=4` (`JA 166.63→161.42`). Kept opt-in default OFF pending full KLD/18-task check.
+  - **Rejected & reverted:** `rdna_kq_rows2` (`-0.29% to -0.53%`, halves warps on `2048`-row projections to `2 warps/CU`), `rdna_q6k_rows2` (`-14.20%` on JA), `STRATA_GR_T6_XS_F16` (`ms/r` slower `15.03→15.37` on Code, `-6.71%` JA trajectory drift), `draft_vocab_ja_code_48k.bin` on DFlash2 (`tpr 3.29→1.82` Code, `2.12→1.27` JA), `T>=2` `>72`-block WGP co-residency (`regs >= 117` hardware-caps `T>=2` at `3 blocks/WGP` = `72` blocks).
+
+### 3. Track 3 — Long-Context Scaling (`96K / 192K / 256K / 512K / Native 1M`) + `Needle 3/3 PASS` (`0-SSD PASS`)
+
+All runs on stock RX 7800 XT Display (`15360 MiB`), `--kv int8`, `dflash2-q4.df2p`, `STRATA_SWIFT_VERIFY_QSA_PAGE_SCAN=1`, `MemorySwapMax=0`, **`SWAP_DELTA = (0, 0)`**, verified by full `vocab.json` decode for all 3 needles (`TQ-81736`, `OX-49215`, `SZ-63084` at 10% / 50% / 88% depth):
+
+| Context Tier (Prompt / `--max-context`) | KV & Cache Mode | Prefill (`wall` / `chunk`) | TTFT | Late Decode | Needle | Free VRAM | Swap |
+|---|---|---:|---:|---:|:---:|---:|:---:|
+| **`96K`** (`98,304` / `131,072`) | `--kv-resident 16384`, **`10,240` ALL-RES** | `2,477.4` / `2,484.1 tok/s` | `42.44s` | **`137.76 tok/s`** (`+23.7%` vs Win11 `111.35`) | **`3/3 PASS`** | `1,444 MiB` | `(0, 0)` |
+| **`96K`** (`98,304` / `131,072`) | `--kv-grow` (full VRAM KV), `auto` | **`2,574.1`** / `2,581.0 tok/s` | `41.86s` | `105.02 tok/s` | **`3/3 PASS`** | `2,202 MiB` | `(0, 0)` |
+| **`192K`** (`196,608` / `262,144`) | `--kv-resident 16384`, `auto` | `2,217.2` / `2,220.0 tok/s` | `92.11s` | **`107.92 tok/s`** (`+12.0%` vs Win11 `96.39`) | **`3/3 PASS`** | `2,194 MiB` | `(0, 0)` |
+| **`256K`** (`262,144` / `270,336`) | `--kv-resident 16384`, `auto` | `2,123.3` / `2,125.3 tok/s` | `127.03s` | **`91.97 tok/s`** | **`3/3 PASS`** | `2,378 MiB` | `(0, 0)` |
+| **`512K`** (`524,288` / `540,672`) | `--kv-resident 16384`, `auto` | **`1,845.5`** / `1,846.3 tok/s` | `288.10s` | **`100.22 tok/s`** | **`3/3 PASS`** | `2,202 MiB` | `(0, 0)` |
+| **Native `1M`** (`1,048,512` / `1,048,576`) | `--kv-resident 16384`, `auto` | **`1,522.1`** / `1,522.4 tok/s` | `693.46s` | **`62.64 tok/s`** | **`3/3 PASS`** | **`2,218 MiB`** | **`(0, 0)`** |
+
+- **Formal Verification & CI:** Lean 4 `v4.37.1` (`StrataOptProofs.lean` **68 proved theorems**, `0 sorry / 0 axiom`; `SwiftQsaProofs.lean` 12/12 OK; `Dflash2ContextProofs.lean` 3/3 OK), `python3 tools/ci_hardware_free_all.py --quick` **8/8 PASS**.
+- **Remaining Gap to Theoretical-Limit Spec (`260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx`):**
+  - **Native `1,048,576`-token (`1M`) context + Needle `3/3` + `0-SSD PASS`**: **ACHIEVED on real stock RX 7800 XT!** (`1,522.1 tok/s` prefill, `62.64 tok/s` late decode at 1M, `2,218 MiB` free VRAM).
+  - **Plain `T=1` decode**: **`118.20–118.33 tok/s`** (peak `118.49`, `2.20×` gap to `260 tok/s`).
+  - **Speculative decode**: **`234.73` Code / `187.39` JA** (`4.26×` gap to `1,000 tok/s`).
+  - **8K fresh prefill**: **`4,413.10` med / `4,448.23` peak tok/s** (`2.70×` gap to `12,000 tok/s`).
 

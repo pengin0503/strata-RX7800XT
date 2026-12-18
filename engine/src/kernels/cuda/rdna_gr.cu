@@ -756,7 +756,7 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 1) rdna_gr_fused(RdnaGr m) {
 // Eliminates 81.6 inter-kernel barriers/rnd and keeps m.part / m.ss hot in L2/MALL.
 // When ExactDown=true, ExactUp=true (STRATA_HC_EXACT_Q8_FUSED=1), reads native GGUF Q8_0 slabs
 // (-46.875% GDDR6 bytes = -305 MiB/round) while reconstructing exact BF16 operands (Delta-KLD = 0).
-template <int T, bool F16 = false, bool ExactDown = false, bool ExactUp = false>
+template <int T, bool F16 = false, bool ExactDown = false, bool ExactUp = false, bool UpPrefetch = false>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, (T <= 4 ? 2 : 1))
 rdna_gr_bf16_fused(RdnaGr m, const uint8_t* exact_down = nullptr, const uint8_t* exact_up = nullptr) {
     constexpr int kUcStride = UC + 1;
@@ -945,11 +945,21 @@ rdna_gr_bf16_fused(RdnaGr m, const uint8_t* exact_down = nullptr, const uint8_t*
                 pairs[3] = __builtin_amdgcn_update_dpp(0, int(slane), 0xff, 0xf, 0xf, true);
 #pragma unroll
                 for (int k = 0; k < T; ++k) acc[k] = 0.0f;
-                // Stream 1 uint2 (8 int8 weights) per u step: keeps live weight VGPRs at 2 (vs 16)
+                // Stream 1 uint2 (8 int8 weights) per u step: keeps live weight VGPRs low
                 // and decodes each 8-weight Q8_0 block ONCE across all T tokens (Delta-KLD = 0).
+                // When UpPrefetch=true (STRATA_GR_EXACT_UP_PREFETCH=1, Lean 4 Theorem 49), double-buffer
+                // wu_cur/wu_nxt to hide GDDR6 ntload2 latency (+2 VGPR, 0 spills, Delta-KLD = 0).
+                uint2 wu_cur{};
+                if constexpr (UpPrefetch) wu_cur = ntload2(codes + q);
 #pragma unroll 1
                 for (int u = 0; u < UP_K; ++u) {
-                    const uint2 wu = ntload2(codes + q + 4 * u);
+                    uint2 wu, wu_nxt{};
+                    if constexpr (UpPrefetch) {
+                        wu = wu_cur;
+                        if (u + 1 < UP_K) wu_nxt = ntload2(codes + q + 4 * (u + 1));
+                    } else {
+                        wu = ntload2(codes + q + 4 * u);
+                    }
                     const uint16_t h16 = uint16_t(pairs[u >> 1] >> ((u & 1) * 16));
                     const float sc = __half2float(__ushort_as_half(h16));
                     const auto bf = [=](uint32_t word, int b) {
@@ -968,6 +978,9 @@ rdna_gr_bf16_fused(RdnaGr m, const uint8_t* exact_down = nullptr, const uint8_t*
                         a = fmaf(f4, x1.x, a); a = fmaf(f5, x1.y, a);
                         a = fmaf(f6, x1.z, a); a = fmaf(f7, x1.w, a);
                         acc[k] = a;
+                    }
+                    if constexpr (UpPrefetch) {
+                        if (u + 1 < UP_K) wu_cur = wu_nxt;
                     }
                 }
 #pragma unroll
@@ -1269,7 +1282,7 @@ hc_up_exact_q8::Reader gr_reader() {
 // Separate cache: the canonical and dual-mirror kernels have different
 // register footprints. Resource-query failure is a split exact read, never
 // permission to use a guessed grid or a null canonical matrix.
-template <int T, bool F16 = false, bool ExactDown = false, bool ExactUp = false>
+template <int T, bool F16 = false, bool ExactDown = false, bool ExactUp = false, bool UpPrefetch = false>
 int fused_gr_safe_blocks(int dev) {
     if (dev < 0 || dev >= 64) return -1;
     static std::atomic<int> cached[64]{};
@@ -1281,11 +1294,20 @@ int fused_gr_safe_blocks(int dev) {
 #else
     int units = 0, active = 0;
     hipFuncAttributes attr{};
-    const auto kernel = rdna_gr_bf16_fused<T, F16, ExactDown, ExactUp>;
+    const auto kernel = rdna_gr_bf16_fused<T, F16, ExactDown, ExactUp, UpPrefetch>;
     if (cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, TH, 0) == hipSuccess &&
         hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(kernel)) == hipSuccess) {
-        blocks = hc_up_exact_q8::compact_blocks(units, active, attr.sharedSizeBytes);
+        if (T == 1 && rdna_gr_env_bool("STRATA_GR_128_BLOCKS", false) && rdna_gr_is_gfx1101(dev) &&
+            units > 6 && active >= 6 && attr.numRegs <= 96 && attr.sharedSizeBytes > 0 && attr.sharedSizeBytes <= 8192) {
+            // Lean 4 Theorem 51: T==1 only (regs<=96, lds<=8192 B, active>=6/WGP, 6 WGPs reserved -> 24*6=144 >= 128).
+            // Runs all UB=128 Phase-2 Up blocks in 1 single wave with exact FP32 xs (Delta-KLD=0). T>=2 keeps compact_blocks.
+            const int by_lds = int(65536 / ((attr.sharedSizeBytes + 511u) & ~size_t(511)));
+            const int cap = (std::min(30, units) - 6) * std::min(active, by_lds);
+            blocks = std::min(128, cap) / 8 * 8;
+        } else {
+            blocks = hc_up_exact_q8::compact_blocks(units, active, attr.sharedSizeBytes);
+        }
         if (blocks > 0) {
             if (const char* ov = std::getenv("STRATA_GR_FUSED_BLOCKS"); ov != nullptr && ov[0] != '\0') {
                 const int v = (rdna_gr_parse_int(ov, 0) / 8) * 8;
@@ -1294,9 +1316,12 @@ int fused_gr_safe_blocks(int dev) {
             if constexpr (ExactDown && ExactUp) {
                 std::fprintf(stderr, "strata rdna_gr_exact_q8_fused<T=%d>: enabled (%d co-resident blocks, regs=%d lds=%zu)\n",
                              T, blocks, attr.numRegs, attr.sharedSizeBytes);
+            } else if constexpr (ExactUp) {
+                std::fprintf(stderr, "strata rdna_gr_compact_q8_fused<T=%d,pf=%d>: enabled (%d co-resident blocks, active=%d regs=%d lds=%zu)\n",
+                             T, int(UpPrefetch), blocks, active, attr.numRegs, attr.sharedSizeBytes);
             } else if constexpr (!ExactDown && !ExactUp) {
-                std::fprintf(stderr, "strata rdna_gr_bf16_fused<T=%d>: enabled (%d co-resident blocks, regs=%d lds=%zu)\n",
-                             T, blocks, attr.numRegs, attr.sharedSizeBytes);
+                std::fprintf(stderr, "strata rdna_gr_bf16_fused<T=%d>: enabled (%d co-resident blocks, active=%d regs=%d lds=%zu)\n",
+                             T, blocks, active, attr.numRegs, attr.sharedSizeBytes);
             }
         }
     } else {
@@ -1308,9 +1333,9 @@ int fused_gr_safe_blocks(int dev) {
 #endif
 }
 
-template <int T>
+template <int T, bool UpPrefetch = false>
 int compact_gr_blocks(int dev) {
-    return fused_gr_safe_blocks<T, false, false, true>(dev);
+    return fused_gr_safe_blocks<T, false, false, true, UpPrefetch>(dev);
 }
 
 template <int T>
@@ -1366,17 +1391,21 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
             const bool bf16_fused_env = rdna_gr_env_bool("STRATA_GR_BF16_FUSED", false);
             if constexpr (T >= 1) {
                 if (bf16_fused_env && compact && use_exact && !exact_down && !fold_once) {
-                    const int nb = compact_gr_blocks<T>(dev);
-                    if (nb > 0) {
-                        rdna_gr_bf16_fused<T, false, false, true><<<unsigned(nb), TH, 0, st>>>(m, nullptr, exact_up);
+                    const bool up_pf = rdna_gr_env_bool("STRATA_GR_EXACT_UP_PREFETCH", false);
+                    auto launch_compact = [&]<bool PF>() -> bool {
+                        const int nb = compact_gr_blocks<T, PF>(dev);
+                        if (nb <= 0) return false;
+                        rdna_gr_bf16_fused<T, false, false, true, PF><<<unsigned(nb), TH, 0, st>>>(m, nullptr, exact_up);
                         if (m.a[0].q8_mixed && !m.a[0].q8_cnt)
                             rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
                         strata::dispatch::kernel(strata::dispatch::kHc, 54, 1, LR, D, T);
                         static std::atomic_flag noted = ATOMIC_FLAG_INIT;
                         if (!noted.test_and_set(std::memory_order_relaxed))
-                            std::fprintf(stderr, "strata HC MTP compact Q8: recorded fused T=%d blocks=%d\n", T, nb);
+                            std::fprintf(stderr, "strata HC MTP compact Q8: recorded fused T=%d blocks=%d (pf=%d)\n", T, nb, int(PF));
+                        return true;
+                    };
+                    if (up_pf ? launch_compact.template operator()<true>() : launch_compact.template operator()<false>())
                         return;
-                    }
                 }
             }
             const bool use_eq8_fused = bf16_fused_env && exact_down != nullptr && exact_up != nullptr &&

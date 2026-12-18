@@ -480,6 +480,116 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
     router_top10_w32_256_wave<VEC4, LOGIT_FIRST, FAST_EXP>(logits, t, n_expert, k, threadIdx.x, ids, weights, nullptr);
 }
 
+// Opt-in 8-wave parallel bit-exact FP64 router (STRATA_ROUTER_8WAVE=1, Lean 4 Theorem 48):
+// 256 threads per token evaluate 1 FP64 exp(double) per thread in parallel (8x less FP64 latency on RDNA3),
+// then Wave 0 runs exact register top-k + renorm. Bit-identical to router_top10_w32_256_resident_plan_kernel.
+__global__ void __launch_bounds__(256, 2)
+router_top10_w32_256_8wave_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
+                                  int* __restrict__ ids, float* __restrict__ weights) {
+    const int t = (int) blockIdx.x;
+    if (t >= n_tokens) return;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ __align__(16) float s_prob[256];
+    __shared__ __align__(16) double s_ex_tmp[256];
+    __shared__ __align__(16) float s_fred[8];
+    __shared__ __align__(16) double s_dred[8];
+    __shared__ int s_degen;
+
+    const float* l = logits + (size_t) t * n_expert;
+    const float raw = (tid < n_expert) ? __ldg(l + tid) : -INFINITY;
+    const float v = isfinite(raw) ? raw : -INFINITY;
+    const float wmx = warp_max_f(v);
+    if (lane == 0) s_fred[warp] = wmx;
+    STRATA_HIP_LDS_BARRIER();
+    if (warp == 0) {
+        float bmx = (lane < 8) ? s_fred[lane] : -INFINITY;
+        bmx = warp_max_f(bmx);
+        if (lane == 0) {
+            s_fred[0] = bmx;
+            s_degen = !isfinite(bmx);
+        }
+    }
+    STRATA_HIP_LDS_BARRIER();
+    if (!s_degen) {
+        const float mx = s_fred[0];
+        const double ex = (tid < n_expert) ? safe_exp_shifted(v, mx) : 0.0;
+        s_ex_tmp[tid] = ex;
+        const double wsum = strata::core::wave32_reduce_sum_f64(ex);
+        if (lane == 0) s_dred[warp] = wsum;
+        STRATA_HIP_LDS_BARRIER();
+        if (tid == 0) {
+            double tot = 0.0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_dred[w];
+            const double lo = tot * (1.0 - 0x1p-40), hi = tot * (1.0 + 0x1p-40);
+            const float f_lo = (float) (1.0 / hi), f_hi = (float) (1.0 / lo);
+            float inv;
+            if (tot >= 1.0 && hi < 1e300 && f_lo == f_hi) {
+                inv = f_lo;
+            } else {
+                double sum = 0.0;
+                for (int e = 0; e < n_expert; ++e) sum += s_ex_tmp[e];
+                inv = safe_inv_sum(sum);
+            }
+            s_fred[0] = inv;
+        }
+        STRATA_HIP_LDS_BARRIER();
+        if (tid < n_expert) s_prob[tid] = (float) (ex * s_fred[0]);
+    }
+    STRATA_HIP_LDS_BARRIER();
+    if (warp == 0) {
+        if (s_degen) {
+            if (lane < k) {
+                ids[(size_t) t * k + lane] = lane < n_expert ? lane : 0;
+                weights[(size_t) t * k + lane] = 0.0f;
+            }
+            return;
+        }
+        constexpr int PER = 8;
+        float lv[PER];
+        unsigned live = 0;
+#pragma unroll
+        for (int j = 0; j < PER; ++j) {
+            const int e = lane + 32 * j;
+            if (e < n_expert) { lv[j] = s_prob[e]; live |= 1u << j; }
+            else lv[j] = -INFINITY;
+        }
+        float my_score = -INFINITY;
+        int my_id = 0, nsel = 0;
+        for (int i = 0; i < k; ++i) {
+            float bv = -INFINITY;
+            int bi = n_expert;
+#pragma unroll
+            for (int j = 0; j < PER; ++j) {
+                const int e = lane + 32 * j;
+                if (((live >> j) & 1u) && (lv[j] > bv || (lv[j] == bv && e < bi))) {
+                    bv = lv[j]; bi = e;
+                }
+            }
+            warp_argmax_xor(bv, bi);
+            if (bi >= n_expert) break;
+            if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
+            if (lane == i) { my_score = bv; my_id = bi; }
+            nsel = i + 1;
+        }
+        double s = 0.0;
+        for (int i = 0; i < nsel; ++i) {
+#if STRATA_ROUTER_DPP_W32
+            s += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_score), i));
+#else
+            s += __shfl_sync(kWarpFullMask, my_score, i);
+#endif
+        }
+        const double sc = safe_renorm_denom(s);
+        if (lane < k) {
+            ids[(size_t) t * k + lane] = (lane < nsel) ? my_id : 0;
+            weights[(size_t) t * k + lane] = (lane < nsel) ? (float) ((double) my_score / sc) : 0.0f;
+        }
+    }
+}
+
 __device__ __forceinline__ int rp_warp_scan_inclusive_i32(int v, int lane) {
     int t = __shfl_up(v, 1, 32);  if (lane >= 1)  v += t;
     t = __shfl_up(v, 2, 32);      if (lane >= 2)  v += t;
@@ -964,6 +1074,17 @@ void check_launch(const char* tag, void* stream) {
 template <bool LOGIT_FIRST, bool FAST_EXP = false>
 void launch_w32(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream) {
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
+    if constexpr (!LOGIT_FIRST && !FAST_EXP) {
+        static const bool use_8wave = []() {
+            const char* v = std::getenv("STRATA_ROUTER_8WAVE");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        if (use_8wave && n_expert <= 256 && k <= 32) {
+            router_top10_w32_256_8wave_kernel<<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(
+                logits, n_tokens, n_expert, k, ids, weights);
+            return;
+        }
+    }
     const bool vec4_ok = ((n_expert & 3) == 0) && ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u);
     if (vec4_ok) {
         router_top10_w32_256_kernel<true, LOGIT_FIRST, FAST_EXP><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(

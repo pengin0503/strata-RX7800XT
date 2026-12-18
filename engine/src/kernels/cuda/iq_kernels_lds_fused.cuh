@@ -82,6 +82,25 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_n16_ker
                 v = lds_wave32_sum_f32<8>(v);
                 if (t16 == 0) out[(size_t) dst0 * L.n_embd + r] = v;
             }
+        } else if (cn == 2) {
+            int u0[8], u1[8];
+            const float d0 = iq_load_planar_u(sh_p, t16, u0);
+            const float d1 = iq_load_planar_u(sh_p, 16 + t16, u1);
+            const int dst0 = ent_dst[c0];
+            const int dst1 = ent_dst[c0 + 1];
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {
+                const int r = blockIdx.x * LDS_RB + p * 16 + sub_row;
+                if (r >= nrow) break;
+                const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
+                const auto rw = iq_split_load<TD, kStageSplit, SWAR_NEG, NT_LOAD>(w, kbx, iqs, sgrid);
+                float v0 = lds_wave32_sum_f32<8>(Split<TD>::apply_u(rw, u0, d0));
+                float v1 = lds_wave32_sum_f32<8>(Split<TD>::apply_u(rw, u1, d1));
+                if (t16 == 0) {
+                    out[(size_t) dst0 * L.n_embd + r] = v0;
+                    out[(size_t) dst1 * L.n_embd + r] = v1;
+                }
+            }
         } else {
 #pragma unroll 1
             for (int p = 0; p < 4; ++p) {

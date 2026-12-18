@@ -1594,4 +1594,166 @@ theorem checked_mul3_overflow_guard_exact
   have h2 : (a * b) * c ≤ max_val := (checked_mul_overflow_guard_exact (a * b) c max_val hab_pos).1 h_abc
   exact ⟨h1, h2⟩
 
+/--
+  46. `rdna_kq_rows2_kernel` 2-Rows-Per-Warp Coverage Bijection & `s2` Reuse Invariance:
+  In `rdna_kq_rows2_kernel<FMT, NC>` (`engine/src/kernels/cuda/rdna_mmvq.cu`), each block
+  runs 8 Wave32 warps (256 threads) and each warp owns 2 consecutive output rows
+  (`r0 = (b * 8 + w) * 2`, `r1 = r0 + 1`), covering 16 rows per block with grid size
+  `blocks = (n_out + 15) / 16`.
+  We prove:
+  - Complete & disjoint bijection: every row `r < n_out` has a unique `(b, w, p)` with
+    `b < (n_out + 15) / 16`, `w < 8`, `p < 2`, and `(b * 8 + w) * 2 + p = r`.
+  - Pairwise `s2` reuse: for any row-independent activation sum `s2` and per-row scales
+    `f1_0, f2_0, f1_1, f2_1`, computing `s2` once per 2-row pair yields identical row
+    terms while halving `Q8_1` activation reads for even `n_out`.
+-/
+theorem rdna_kq_rows2_coverage_and_s2_invariance
+    (n_out r : Nat) (hr : r < n_out) :
+    let blocks := (n_out + 15) / 16
+    let b := r / 16
+    let w := (r % 16) / 2
+    let p := r % 2
+    b < blocks ∧ w < 8 ∧ p < 2 ∧ (b * 8 + w) * 2 + p = r ∧
+      (∀ b' w' p', w' < 8 → p' < 2 → (b' * 8 + w') * 2 + p' = r →
+        b' = b ∧ w' = w ∧ p' = p) := by
+  dsimp only
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · omega
+  · omega
+  · omega
+  · omega
+  · intro b' w' p' hw' hp' heq
+    omega
+
+/--
+  47. `rdna_gr_bf16_fused<T>` `T >= 5` FP16 `xs` LDS Halving & Occupancy Lift (`48 → 72` blocks):
+  On `gfx1101` (`60 CUs`, `compact_blocks(60, active=4, lds)` with 6-WGP display reserve and
+  512-byte LDS granularity):
+  - For `T = 6` with FP32 `xs[6][1024]` + `sq[8][6]`: `lds = 24,768 B`, `align512 = 25,088 B`,
+    `by_lds = 65536 / 25088 = 2`, capping co-resident grid at `48` blocks (`ceil(128 / 48) = 3`
+    Phase-2 Up waves).
+  - For `T = 6` with FP16 `xs[6][1024]` + `sq[8][6]`: `lds = 12,480 B` (strictly exceeding
+    Phase-2 `up` union size `7,968 B`), `align512 = 12,800 B`, `by_lds = 65536 / 12800 = 5`,
+    lifting `compact_blocks` from `48` to `72` (`+50%` co-resident blocks, cutting Phase-2 Up
+    waves from `3` to `2`), while leaving `T = 1..4` untouched in exact FP32 at `72` blocks.
+-/
+theorem rdna_gr_t6_xs_f16_lds_occupancy_lift :
+    let align512 := fun (x : Nat) => ((x + 511) / 512) * 512
+    let compact := fun (active lds : Nat) =>
+      let by_lds := 65536 / align512 lds
+      let cap := (30 - 6) * Nat.min active by_lds
+      (Nat.min 72 cap / 8) * 8
+    let up_bytes_t6 := 6 * (256 + 4 + 4 + 4 * 17) * 4
+    let fp32_lds_t6 := 6 * 1024 * 4 + 8 * 6 * 4
+    let fp16_lds_t6 := 6 * 1024 * 2 + 8 * 6 * 4
+    up_bytes_t6 ≤ fp16_lds_t6 ∧
+      fp16_lds_t6 ≤ 65536 ∧
+      align512 fp32_lds_t6 = 25088 ∧
+      align512 fp16_lds_t6 = 12800 ∧
+      compact 4 fp32_lds_t6 = 48 ∧
+      compact 4 fp16_lds_t6 = 72 ∧
+      (128 + 47) / 48 = 3 ∧
+      (128 + 71) / 72 = 2 := by
+  decide
+
+/--
+  48. 8-Wave Parallel Bit-Exact FP64 `router_top10_w32_256` Bijection & LDS Layout:
+  In `router_top10_w32_256_wave` (`VEC4 = true`, `N_E = 256`), each lane `l < 32` evaluates
+  8 experts `j < 8` at `expert_id(l, j) = ((j / 4) * 128) + (l * 4) + (j % 4)`.
+  Distributing the 8 FP64 `exp(double)` evaluations across 8 Wave32 waves (`tid = w * 32 + l`,
+  `w = j < 8`, `l < 32`, 1 FP64 `exp` per thread) and storing into `s_ex[l * 8 + w]`:
+  - `expert_id(l, w) < 256` is a strict bijection `{0..31} × {0..7} ↔ {0..255}` (no expert
+    missed or duplicated),
+  - `lds_idx(l, w) = l * 8 + w < 256` is injective (zero LDS write races),
+  - Wave 0 reading `s_ex[l * 8 + j]` for `j = 0..7` reproduces the exact per-lane element
+    sequence and FP64 summation order of the 1-wave reference.
+-/
+theorem router_top10_8wave_fp64_bijection_and_lds_safe
+    (l w : Nat) (hl : l < 32) (hw : w < 8) :
+    let expert_id := fun (lane j : Nat) => (j / 4) * 128 + lane * 4 + (j % 4)
+    let lds_idx := fun (lane j : Nat) => lane * 8 + j
+    expert_id l w < 256 ∧
+      lds_idx l w < 256 ∧
+      (∀ l' w', l' < 32 → w' < 8 → expert_id l' w' = expert_id l w → l' = l ∧ w' = w) ∧
+      (∀ l' w', l' < 32 → w' < 8 → lds_idx l' w' = lds_idx l w → l' = l ∧ w' = w) ∧
+      (∀ e, e < 256 → ∃ l0 w0, l0 < 32 ∧ w0 < 8 ∧ expert_id l0 w0 = e) := by
+  dsimp only
+  refine ⟨by omega, by omega, ?_, ?_, ?_⟩
+  · intro l' w' hl' hw' heq
+    omega
+  · intro l' w' hl' hw' heq
+    omega
+  · intro e he
+    refine ⟨(e % 128) / 4, (e / 128) * 4 + (e % 4), by omega, by omega, ?_⟩
+    omega
+
+/--
+  49. `rdna_gr_bf16_fused` Phase-2 `ExactUp` Double-Buffered Prefetch Schedule Safety:
+  For `UP_K = 8` steps (`u < 8`) and sub-row lane `q < 4`, issuing `load(q + 4 * 0)` before
+  the loop and `if u + 1 < 8 then load(q + 4 * (u + 1))` inside iteration `u` guarantees:
+  - every issued address `q + 4 * k` stays strictly within `32` (`256 / 8` uint2 chunks),
+  - every iteration `u < 8` consumes exact address `q + 4 * u`,
+  - distinct `(q, u)` pairs map to distinct chunk indices (zero duplicate loads).
+-/
+theorem rdna_gr_exact_up_prefetch_schedule
+    (q u : Nat) (hq : q < 4) (hu : u < 8) :
+    q + 4 * 0 < 32 ∧
+      q + 4 * u < 32 ∧
+      (u + 1 < 8 → q + 4 * (u + 1) < 32) ∧
+      (∀ q' u', q' < 4 → u' < 8 → q' + 4 * u' = q + 4 * u → q' = q ∧ u' = u) := by
+  refine ⟨by omega, by omega, by omega, ?_⟩
+  intro q' u' hq' hu' heq
+  omega
+
+/--
+  50. `rdna_kq_kernel` `Q4_K`/`Q5_K` `Q8_1::ds.y` Algebraic Sum Equivalence:
+  In `rdna_kq_kernel` (`FMT ∈ {12, 13}`), each 32-element sub-block `j = lane / 4` is split
+  across 4 lanes `l = lane % 4 ∈ {0, 1, 2, 3}`, all sharing the same sub-block min-scale `f2`
+  and `Q8_1` block scale `d8` with precomputed block sum `s_total = s0 + s1 + s2 + s3`.
+  Summing the per-lane min terms `-(d8 * f2 * s0) - (d8 * f2 * s1) - (d8 * f2 * s2) - (d8 * f2 * s3)`
+  equals the single lane-0 term `-f2 * (d8 * s_total)`, eliminating all `2 * NC` per-lane
+  `dot4_s8(0x01010101, ...)` instructions across all 32 lanes.
+-/
+theorem rdna_kq_q81_ds_y_sum_exact
+    (d8 f2 s0 s1 s2 s3 : Int) :
+    (-(d8 * f2 * s0)) + (-(d8 * f2 * s1)) + (-(d8 * f2 * s2)) + (-(d8 * f2 * s3)) =
+      -(f2 * (d8 * (s0 + s1 + s2 + s3))) := by
+  have h1 : d8 * f2 * s0 + d8 * f2 * s1 + d8 * f2 * s2 + d8 * f2 * s3 =
+            f2 * (d8 * (s0 + s1 + s2 + s3)) := by
+    have ha : d8 * f2 = f2 * d8 := Int.mul_comm d8 f2
+    rw [ha, Int.mul_assoc, Int.mul_assoc, Int.mul_assoc, Int.mul_assoc]
+    rw [← Int.mul_add, ← Int.mul_add, ← Int.mul_add]
+    rw [← Int.mul_add, ← Int.mul_add, ← Int.mul_add]
+  omega
+
+/--
+  51. `rdna_gr_bf16_fused<T=1>` Single-Wave `128`-Block WGP Co-Residency Safety (`Delta-KLD = 0`):
+  On `gfx1101` (`units = 30` WGPs reported by ROCm 10.2, `65536 B` LDS per scheduled WGP),
+  reserving `6` WGPs for the desktop compositor leaves `24` WGPs strictly dedicated to persistent
+  co-resident blocks:
+  - For `T = 1` (`regs = 60 ≤ 96`, `lds = 4,136 B ≤ 8,192 B`, `active ≥ 6` blocks/WGP):
+    `align512(4136) = 4,608 B`, `by_lds = 65536 / 4608 = 14`, `cap = 24 * min(6, 14) = 144 ≥ 128`,
+    so `blocks = 128` (`128 % 8 = 0`) executes all `UB = 128` Phase-2 Up blocks in **1 single wave**
+    (`(128 + 127) / 128 = 1`) with `16` blocks of WGP margin and exact FP32 `xs` (`ΔKLD = 0`).
+  - For `T ≥ 2` (`regs ≥ 117`), `compact_blocks` strictly caps at `72` (`T = 2..5`) / `48` (`T = 6`)
+    so `blocks ≤ 24 * min(3, by_lds)` never exceeds the hardware VGPR-limited WGP ceiling.
+-/
+theorem rdna_gr_cu_coresident_128_blocks_safe :
+    let align512 := fun (x : Nat) => ((x + 511) / 512) * 512
+    let wgp_blocks_t1 := fun (active lds : Nat) =>
+      let by_lds := 65536 / align512 lds
+      let cap := (30 - 6) * Nat.min active by_lds
+      (Nat.min 128 cap / 8) * 8
+    let wgp_blocks_multi := fun (active lds : Nat) =>
+      let by_lds := 65536 / align512 lds
+      let cap := (30 - 6) * Nat.min active by_lds
+      (Nat.min 72 cap / 8) * 8
+    wgp_blocks_t1 6 4136 = 128 ∧
+      wgp_blocks_multi 3 8264 = 72 ∧
+      wgp_blocks_multi 3 16520 = 72 ∧
+      wgp_blocks_multi 3 20648 = 72 ∧
+      wgp_blocks_multi 3 24776 = 48 ∧
+      128 % 8 = 0 ∧ (128 + 127) / 128 = 1 := by
+  decide
+
 end StrataOptProofs

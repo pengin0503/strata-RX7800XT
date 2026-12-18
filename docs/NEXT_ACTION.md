@@ -2,6 +2,34 @@
 
 > **Owner Directive (2026-12-17 — Mandatory Practice):** Proactively formalize and prove optimization invariants from first-principle axioms in **Lean 4** (`proofs/lean/StrataOptProofs.lean`, zero `sorry`, zero `axiom`, verified with `~/.elan/bin/lean proofs/lean/StrataOptProofs.lean`) — covering tile bijections, LDS/VGPR budgets, bit-tricks, sorted-merge/mask soundness, sync/barrier protocols, and quantization algebra — before or alongside kernel implementation and debugging.
 
+## Session 8 Update (2026-12-18) — **Native `1M` (`1,048,576`) Context `Needle 3/3 PASS` (`0-SSD PASS`), Plain `T=1` New Record (`118.20/118.33 tok/s`, `8.45 ms/r`, `+166 MiB` VRAM, Bit-Exact), Board Gates (`16/16` + NemoChonk `3/3`), Citron & QSA Page Scan A/B, & Lean 4 Theorems 46–51 (`68` Proved)**
+
+- **Completed (all `SWAP = (0, 0)`, Linux swap OFF, Lean 4 `v4.37.1` 68+12+3 theorems PASS `0 sorry / 0 axiom`, CI 8/8 PASS):**
+  - **Board Gates:** `hip_swift_session7_ab` **16/16 PASS (`0.27s`)**; NemoChonk Nano model-free HIP fixtures (`nemochonk_board_router`, `gdp`, `dsa`) **3/3 PASS (`0.15s`)** on RX 7800 XT (`gfx1101`).
+  - **Unmeasured `8eaa4c500` Ports A/B:**
+    - `STRATA_DF2_PLE_BLOCK_READAHEAD=1`: neutral on warm RAM (`+0.08%` Code / `+0.18%` JA, exact) — keep OFF.
+    - `STRATA_DF2_CITRON_WINDOW_MS` (calibrated on `cal.ids`, active via `--adapt-swaps 0`): neutral (`-0.20%` Code / `+0.27%` JA, `shortened=2`, exact) — keep opt-in OFF.
+    - **`STRATA_SWIFT_VERIFY_QSA_PAGE_SCAN=1`** (`96K` streamed KV, `Needle 3/3 PASS`, exact `35df6abc2432`): **`+0.55%` (`128.63→129.34`)** at `--kv-resident 16384` and **`+0.74%` (`127.89→128.84`)** at `16448` — **ADOPT opt-in** for streamed long-context!
+  - **Track 2B Bit-Exact Decode Wins (Roofline `rocprofv3`-driven, `0` spills, `ΔKLD=0`, Lean 4 Theorems 48/49/51):**
+    - Added `STRATA_ROUTER_8WAVE=1` (`router_top10.cu`, 8-wave parallel bit-exact FP64 `exp`, `vgpr=31`), `STRATA_GR_EXACT_UP_PREFETCH=1` (`rdna_gr.cu`, double-buffered `ntload2` in Compact Exact-Q8 Up), `STRATA_GR_128_BLOCKS=1` (`T==1` 128-block 1-wave Up), and `native_down_lds_n16` `cn==2` register cache (`iq_kernels_lds_fused.cuh`, `vgpr=61`).
+    - **Plain `T=1` 3-Run Medians (100% Bit-Exact, `free=2,134 MiB`):** Code **`118.20 tok/s`** (peak `118.46`, `8.46 ms/r`), JA **`118.33 tok/s`** (peak `118.49`, `8.45 ms/r`) — **NEW ALL-TIME PLAIN `T=1` RECORDS**.
+    - Opt-in `STRATA_KQ_USE_DS_Y=1` (Lean 4 Theorem 50, `Q8_1::ds.y`): `-0.13 to -0.25 ms/r` on `Q4_K`/`Q5_K`, non-exact vs integer `s2`, kept default OFF pending KLD/18-task gate. Rejected & reverted: `rdna_kq_rows2`, `rdna_q6k_rows2`, `STRATA_GR_T6_XS_F16`, `48k` draft vocab on DFlash2.
+  - **Track 3 — Native `1,048,576`-Token (`1M`) Context Milestone (`Needle 3/3 PASS` across ALL 5 Tiers, `SWAP=(0,0)`):**
+    - **`96K`** (`128K` ctx, `10,240` all-resident + `kvres=16384` + `PS=1`): pf `2,477.4`, dec **`137.76 tok/s`** (`+23.7%` vs Win11 `111.35`), **`3/3 PASS`**, `free=1,444 MiB`.
+    - **`192K`** (`256K` ctx): pf `2,217.2`, dec **`107.92 tok/s`** (`+12.0%` vs Win11 `96.39`), **`3/3 PASS`**, `free=2,194 MiB`.
+    - **`256K`** (`270K` ctx): pf `2,123.3`, dec **`91.97 tok/s`**, **`3/3 PASS`**, `free=2,378 MiB`.
+    - **`512K`** (`540K` ctx): pf **`1,845.5`**, dec **`100.22 tok/s`**, **`3/3 PASS`**, `free=2,202 MiB`.
+    - **Native `1M`** (`1,048,512` tok / `1,048,576` ctx): pf **`1,522.1 tok/s`** (`TTFT 693.46s`), dec **`62.64 tok/s`**, **`3/3 PASS`** (`TQ-81736、OX-49215、SZ-63084`), **`free=2,218 MiB`**, **`SWAP=(0, 0)`**!
+  - See [Session 8 ledger](RX7800XT_MEASURED_LEDGER.md#2026-12-18-session-8--board-gates-hip_swift_session7_ab-1616--nemochonk-33-citron-dflash2-ab-track-2b-bit-exact-decode-1182011833-toks-plain-t1--native-1m-1048576-context-needle-33-pass-0-ssd-pass).
+- **Immediate Next Queue (driving toward `260 plain / 1,000 spec / 12,000 8K prefill` + coequal quality, applying the 10 Structural Principles & Lean 4 first):**
+  1. **Break-Boundary Decode Overhaul (`118.3 → 260 plain`, `234.7 → 1,000 spec`):**
+     - **DFlash2 2-Bit Screened Draft Head (Principle #7):** Replace `95K` `Q6_K` `dhead_` (`160 MiB/r`, `432 us/r`, `152.7 MiB` VRAM) with `head_screen_2bit` (`52 MiB/r` or reuse `248K` 2-bit screen at `0` extra VRAM + full 248K vocab!).
+     - **Eliminate `gdn_fused_commit_kernel` (`191–206 us/r`, `126 MiB` R+W/r) & `wait_flag_ge_kernel` (`264 us/r`) & `1.5–2.2 ms/r` GPU Idle Gap (Principles #1, #2, #8):** In-place GDN state update for `T=1` (zero rollback needed) and ping-pong state pointers / async PLE overlap for `T>1`.
+     - **Cut `native_gu_fused<21>/<22>` VGPR (`200/208 → <=128`, `1,837 us/r`) & `bf16_f32_mmvf` (`101 calls/r` launch fusion, `433–801 us/r`) + `kq_dense` (`3,032 us/r`, `T=4..6` dense QKV+Z fusion + KLD gate on `STRATA_KQ_USE_DS_Y=1`).**
+     - **Self-Distilled / Higher-Acceptance Drafter (`tpr 3.75 → 6–8+`, Principle #4):** Necessary to cross `400–1,000 tok/s` speculative decode.
+  2. **Track 1 Wave 2 — 8K Fresh Prefill (`4,448 → 12,000 tok/s`) & Long-Context Prefill (`1,522 → 4,000+ tok/s` at 1M):** Fresh `rocprofv3` profile of `bffe2e31a+` targeting `native_h11p` (`~520 ms`), `pfg::kernel_bk64` (`~374 ms`), `prompt_attn_wmma_pair` (`~193 ms`), `gr_write_norm_rs` (`~116 ms`), plus long-context `O(N^2)` QSA indexer acceleration.
+  3. **Headless iGPU (`15872 MiB`):** Reclaim `+512 MiB` display VRAM so `1M` context fits `~10,240` ALL-RESIDENT experts and `--serve` fits `RadixArk Q8` all-resident.
+
 ## Session 7 Update (2026-12-17) — **Track 1 8K Prefill Overhaul (`4,413.10` med / `4,448.23` peak tok/s wall, `4,703.2` / `4,742.9` chunk, `+16.6%`–`+24.1%`), Hybrid DFlash2 `Agent Q4+BF16sel` (`233.78 tok/s` Code, `+20.5 tok/s` & `+238 MiB` VRAM), & Lean 4 Formal Proofs 23–28 (`28/28 PASS`)**
 
 - **Completed (all `SWAP: 0 0`, Lean 4 28/28 theorems PASS `0 sorry / 0 axiom`, CI 8/8 PASS):**

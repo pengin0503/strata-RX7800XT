@@ -17,8 +17,89 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+
+#if defined(__linux__)
+#  include <pthread.h>
+#  include <sched.h>
+#endif
+
+#include "../../../include/strata/platform/minicpm5_os_tune.hpp"
+#include "../../../include/strata/kernels/minicpm5_zen5_cold_expert.hpp"
+#if defined(__has_include)
+#  if __has_include("strata/core/minicpm5_runtime_flags.hpp")
+#    include "strata/core/minicpm5_runtime_flags.hpp"
+#  else
+#    include "../../../include/strata/core/minicpm5_runtime_flags.hpp"
+#  endif
+#else
+#  include "../../../include/strata/core/minicpm5_runtime_flags.hpp"
+#endif
+
+namespace {
+
+inline bool strata_set_thread_core_affinity(uint32_t core_id) noexcept {
+#if defined(__linux__)
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(static_cast<int>(core_id), &cpuset);
+    return ::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset) == 0;
+#elif defined(_WIN32)
+    if (core_id >= 64u) {
+        return false;
+    }
+    const DWORD_PTR mask = (DWORD_PTR{1} << core_id);
+    return ::SetThreadAffinityMask(::GetCurrentThread(), mask) != 0;
+#else
+    (void) core_id;
+    return false;
+#endif
+}
+
+inline bool strata_ctx_env_host_spill_enabled(double & spill_hint_gib) noexcept {
+    spill_hint_gib = 0.0;
+    const char * raw = strata::minicpm5::detail::read_env_cstr("STRATA_MINICPM5_HOST_SPILL");
+    if (raw == nullptr || raw[0] == '\0') {
+        return false;
+    }
+    if (strata::common::is_exact_one(raw)) {
+        return true;
+    }
+    char * end = nullptr;
+    const double val = std::strtod(raw, &end);
+    if (end != raw && *end == '\0' && std::isfinite(val) && val > 0.0) {
+        spill_hint_gib = val;
+        return true;
+    }
+    return false;
+}
+
+struct StrataMiniCpm5ContextState {
+    bool     os_tune_active            = false;
+    bool     zen5_cold_active          = false;
+    bool     host_spill_active         = false;
+    bool     hotset_rebalance_active   = false;
+    bool     prefetch_route_active     = false;
+    bool     octave_kv_active          = false;
+    bool     nt_mall_active            = false;
+    bool     dspark_active             = false;
+    double   host_spill_hint_gib       = 0.0;
+    void *   linux_locked_ptr          = nullptr;
+    uint64_t linux_locked_bytes        = 0;
+    bool     gpu_coord_affinity_pinned = false;
+    strata::kernels::minicpm5_zen5::Zen5CorePinPlan pin_plan{};
+    std::unique_ptr<strata::kernels::minicpm5_zen5::MiniCpm5ZeroCopyMoeMailboxSlot> mailbox;
+    std::unique_ptr<strata::kernels::minicpm5_zen5::ZeroCopyDoorbellSlab>           doorbell;
+};
+
+std::mutex g_strata_minicpm5_ctx_mu;
+std::unordered_map<const llama_context *, StrataMiniCpm5ContextState> g_strata_minicpm5_ctx_state;
+
+} // namespace
 
 //
 // llama_context
@@ -476,9 +557,221 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+
+    const bool os_tune_on          = strata::platform::minicpm5_os_tune::os_tune_env_enabled();
+    const bool zen5_cold_on        = strata::kernels::minicpm5_zen5::is_zen5_cold_expert_enabled();
+    double     host_spill_hint_gib = 0.0;
+    const bool host_spill_on       = strata_ctx_env_host_spill_enabled(host_spill_hint_gib);
+    const bool hotset_rebalance_on = strata::minicpm5::detail::parse_opt_in_flag(strata::minicpm5::kEnvHotsetRebalance);
+    const bool prefetch_route_on   = strata::minicpm5::detail::parse_opt_in_flag(strata::minicpm5::kEnvPrefetchRoute);
+    const bool octave_kv_on        = strata::minicpm5::detail::parse_opt_in_flag(strata::minicpm5::kEnvOctaveKv);
+    const bool nt_mall_on          = strata::minicpm5::detail::parse_opt_in_flag(strata::minicpm5::kEnvNtMall);
+    const bool dspark_on           = strata::minicpm5::detail::parse_opt_in_flag(strata::minicpm5::kEnvDspark);
+    const bool strict_zero_ssd_on  = strata::minicpm5::detail::parse_opt_in_flag("STRATA_STRICT_ZERO_SSD");
+
+    if (os_tune_on || zen5_cold_on || host_spill_on || hotset_rebalance_on ||
+        prefetch_route_on || octave_kv_on || nt_mall_on || dspark_on) {
+        StrataMiniCpm5ContextState st{};
+        st.host_spill_active       = host_spill_on;
+        st.host_spill_hint_gib     = host_spill_hint_gib;
+        st.hotset_rebalance_active = hotset_rebalance_on;
+        st.prefetch_route_active   = prefetch_route_on;
+        st.octave_kv_active        = octave_kv_on;
+        st.nt_mall_active          = nt_mall_on;
+        st.dspark_active           = dspark_on;
+
+        if (os_tune_on) {
+            st.os_tune_active = true;
+#if defined(__linux__)
+            const auto env      = strata::platform::minicpm5_os_tune::probe_linux_mem_env();
+            const auto swap_res = strata::platform::minicpm5_os_tune::verify_swap_used_zero(env.meminfo);
+            const uint64_t vram_cap = strata::platform::minicpm5_os_tune::linux_rocm_vram_cap_bytes(0, true);
+            if (buf_output && ggml_backend_buffer_is_host(buf_output.get())) {
+                void * host_ptr         = ggml_backend_buffer_get_base(buf_output.get());
+                const uint64_t host_len = static_cast<uint64_t>(ggml_backend_buffer_get_size(buf_output.get()));
+                const auto tune_res     = strata::platform::minicpm5_os_tune::apply_linux_cold_expert_tune(host_ptr, host_len);
+                if (tune_res.mlock_ok) {
+                    st.linux_locked_ptr   = host_ptr;
+                    st.linux_locked_bytes = host_len;
+                }
+                LLAMA_LOG_INFO(
+                    "%s: STRATA_MINICPM5_OS_TUNE=1 (Linux): decision=%s, swap_zero=%s, vram_cap=%llu MiB, note=%s\n",
+                    __func__,
+                    strata::platform::minicpm5_os_tune::linux_tune_decision_name(tune_res.plan.decision),
+                    swap_res.ok ? "true" : "false",
+                    static_cast<unsigned long long>(vram_cap / strata::platform::minicpm5_os_tune::kMiB),
+                    tune_res.note.c_str());
+            } else {
+                const auto cfg  = strata::platform::minicpm5_os_tune::LinuxColdExpertTuneConfig::from_env();
+                const auto plan = strata::platform::minicpm5_os_tune::plan_linux_cold_expert_tune(
+                    strata::platform::minicpm5_os_tune::kMiB, env, cfg);
+                LLAMA_LOG_INFO(
+                    "%s: STRATA_MINICPM5_OS_TUNE=1 (Linux): decision=%s, swap_zero=%s, vram_cap=%llu MiB, thp=%s\n",
+                    __func__,
+                    strata::platform::minicpm5_os_tune::linux_tune_decision_name(plan.decision),
+                    swap_res.ok ? "true" : "false",
+                    static_cast<unsigned long long>(vram_cap / strata::platform::minicpm5_os_tune::kMiB),
+                    strata::platform::minicpm5_os_tune::thp_mode_name(env.thp_mode));
+            }
+#elif defined(_WIN32)
+            size_t dev_free  = 0;
+            size_t dev_total = 0;
+            if (!model.devices.empty()) {
+                ggml_backend_dev_memory(model.devices[0].dev, &dev_free, &dev_total);
+            }
+            const uint64_t ceiling = strata::platform::minicpm5_os_tune::wddm_anti_sawtooth_ceiling_bytes(dev_total, true);
+            strata::platform::minicpm5_os_tune::WddmObservation obs{};
+            obs.device_total_bytes        = static_cast<uint64_t>(dev_total);
+            obs.local_budget_bytes        = ceiling;
+            obs.local_current_usage_bytes = (dev_total > dev_free) ? static_cast<uint64_t>(dev_total - dev_free) : 0ULL;
+            const auto dec = strata::platform::minicpm5_os_tune::WddmAntiSawtoothGuard::instance().observe(obs, true);
+            const bool lp_priv = strata::platform::minicpm5_os_tune::try_enable_lock_memory_privilege();
+            const auto lp_adv  = strata::platform::minicpm5_os_tune::advise_win32_large_pages(
+                2ULL * strata::platform::minicpm5_os_tune::kMiB,
+                lp_priv,
+                static_cast<std::size_t>(::GetLargePageMinimum()),
+                true);
+            LLAMA_LOG_INFO(
+                "%s: STRATA_MINICPM5_OS_TUNE=1 (Win11 WDDM): ceiling=%llu MiB, state=%s, large_pages=%s\n",
+                __func__,
+                static_cast<unsigned long long>(ceiling / strata::platform::minicpm5_os_tune::kMiB),
+                strata::platform::minicpm5_os_tune::wddm_hysteresis_state_name(dec.state),
+                strata::platform::minicpm5_os_tune::win32_large_page_decision_name(lp_adv.decision));
+#endif
+        }
+
+        if (zen5_cold_on) {
+            st.zen5_cold_active = true;
+            st.pin_plan = strata::kernels::minicpm5_zen5::plan_ryzen7_9700x_core_pinning();
+            st.gpu_coord_affinity_pinned = strata_set_thread_core_affinity(st.pin_plan.gpu_hip_dispatch_core);
+            st.mailbox = std::make_unique<strata::kernels::minicpm5_zen5::MiniCpm5ZeroCopyMoeMailboxSlot>();
+            st.mailbox->reset();
+            st.doorbell = std::make_unique<strata::kernels::minicpm5_zen5::ZeroCopyDoorbellSlab>();
+            std::memset(st.doorbell.get(), 0, sizeof(*st.doorbell));
+
+            LLAMA_LOG_INFO(
+                "%s: STRATA_MINICPM5_ZEN5_COLD_EXPERT=1: Ryzen 7 9700X affinity helper "
+                "(cold_workers=cores %u..%u mask=0x%llx, gpu_hip_coord=core %u pinned=%s), "
+                "64B zero-copy MoE mailbox initialized (align=%zu, size=%zu B)\n",
+                __func__,
+                st.pin_plan.worker_core_start,
+                st.pin_plan.worker_core_end,
+                static_cast<unsigned long long>(st.pin_plan.worker_affinity_mask),
+                st.pin_plan.gpu_hip_dispatch_core,
+                st.gpu_coord_affinity_pinned ? "true" : "false",
+                alignof(strata::kernels::minicpm5_zen5::MiniCpm5ZeroCopyMoeMailboxSlot),
+                sizeof(strata::kernels::minicpm5_zen5::MiniCpm5ZeroCopyMoeMailboxSlot));
+        }
+
+        if (host_spill_on || hotset_rebalance_on || prefetch_route_on) {
+            size_t dev_free  = 0;
+            size_t dev_total = 0;
+            if (!model.devices.empty()) {
+                ggml_backend_dev_memory(model.devices[0].dev, &dev_free, &dev_total);
+            }
+#if defined(_WIN32)
+            constexpr uint64_t kHostRamSpillCapMib = 26112ULL; // 25.50 GiB Win11 WDDM 0-SSD cap
+            const uint64_t vram_cap_bytes = strata::platform::minicpm5_os_tune::wddm_anti_sawtooth_ceiling_bytes(dev_total, true);
+            const bool swap_zero_ok = true;
+            const uint64_t swap_used_kib = 0ULL;
+            const uint64_t host_avail_mib = 0ULL;
+#elif defined(__linux__)
+            constexpr uint64_t kHostRamSpillCapMib = 28160ULL; // 27.50 GiB Linux 0-SSD cap
+            const uint64_t vram_cap_bytes = strata::platform::minicpm5_os_tune::linux_rocm_vram_cap_bytes(dev_total, true);
+            const auto mem_env  = strata::platform::minicpm5_os_tune::probe_linux_mem_env();
+            const auto swap_chk = strata::platform::minicpm5_os_tune::verify_swap_used_zero(mem_env.meminfo);
+            const bool swap_zero_ok = swap_chk.ok;
+            const uint64_t swap_used_kib = swap_chk.swap_used_bytes / strata::platform::minicpm5_os_tune::kKiB;
+            const uint64_t host_avail_mib = mem_env.meminfo.meminfo_ok
+                ? (mem_env.meminfo.mem_available_bytes / strata::platform::minicpm5_os_tune::kMiB)
+                : 0ULL;
+#else
+            constexpr uint64_t kHostRamSpillCapMib = 28160ULL;
+            const uint64_t vram_cap_bytes = static_cast<uint64_t>(dev_total);
+            const bool swap_zero_ok = true;
+            const uint64_t swap_used_kib = 0ULL;
+            const uint64_t host_avail_mib = 0ULL;
+#endif
+            const double host_spill_cap_gib = static_cast<double>(kHostRamSpillCapMib) / 1024.0;
+            if (!swap_zero_ok) {
+                LLAMA_LOG_WARN(
+                    "%s: [STRATA_MINICPM5_0SSD_GUARD] SwapUsed=%llu KiB != 0 (host_spill=%d, strict_zero_ssd=%d): "
+                    "never silently enabling SSD mmap swap; DDR5 host-RAM spill remains strictly 0-SSD\n",
+                    __func__,
+                    static_cast<unsigned long long>(swap_used_kib),
+                    host_spill_on ? 1 : 0,
+                    strict_zero_ssd_on ? 1 : 0);
+            }
+            if (host_spill_hint_gib > host_spill_cap_gib) {
+                LLAMA_LOG_WARN(
+                    "%s: [STRATA_MINICPM5_0SSD_GUARD] requested STRATA_MINICPM5_HOST_SPILL=%.2f GiB exceeds "
+                    "0-SSD DDR5 cap (%.2f GiB); clamping spill budget to host-RAM ceiling without SSD swap\n",
+                    __func__, host_spill_hint_gib, host_spill_cap_gib);
+            }
+
+            LLAMA_LOG_INFO(
+                "%s: [STRATA_MINICPM5_HOST_SPILL] host_spill=%d (hint=%.2f GiB, cap=%.2f GiB) "
+                "hotset_rebalance=%d prefetch_route=%d strict_zero_ssd=%d ssd_mmap_swap=disabled "
+                "vram_cap=%llu MiB dev_free=%llu/%llu MiB host_avail=%llu MiB swap_zero=%s\n",
+                __func__,
+                host_spill_on ? 1 : 0,
+                host_spill_hint_gib,
+                host_spill_cap_gib,
+                hotset_rebalance_on ? 1 : 0,
+                prefetch_route_on ? 1 : 0,
+                strict_zero_ssd_on ? 1 : 0,
+                static_cast<unsigned long long>(vram_cap_bytes / strata::platform::minicpm5_os_tune::kMiB),
+                static_cast<unsigned long long>(dev_free / strata::platform::minicpm5_os_tune::kMiB),
+                static_cast<unsigned long long>(dev_total / strata::platform::minicpm5_os_tune::kMiB),
+                static_cast<unsigned long long>(host_avail_mib),
+                swap_zero_ok ? "true" : "false");
+        }
+
+        if (octave_kv_on || nt_mall_on || dspark_on) {
+            const bool is_draft_ctx = (cparams.ctx_other != nullptr || model.arch == LLM_ARCH_DFLASH);
+            const int  dspark_block = (cparams.n_ctx > 262144u || host_spill_on) ? 5 : 7;
+            LLAMA_LOG_INFO(
+                "%s: [STRATA_MINICPM5_RUNTIME] octave_kv=%d nt_mall=%d dspark=%d "
+                "(quant=%s, block_limit=%d, is_draft_ctx=%d) prefetch_route=%d "
+                "arch=%s n_ctx=%u n_layer=%u n_expert=%u/%u\n",
+                __func__,
+                octave_kv_on ? 1 : 0,
+                nt_mall_on ? 1 : 0,
+                dspark_on ? 1 : 0,
+                strata::minicpm5::detail::parse_dspark_quant_mode() == strata::minicpm5::DSparkQuantMode::Q4_K_M ? "q4_k_m" : "bf16",
+                dspark_block,
+                is_draft_ctx ? 1 : 0,
+                prefetch_route_on ? 1 : 0,
+                model.arch_name().c_str(),
+                cparams.n_ctx,
+                hparams.n_layer(),
+                hparams.n_expert_used_max(),
+                hparams.n_expert);
+        }
+
+        std::lock_guard<std::mutex> lk(g_strata_minicpm5_ctx_mu);
+        g_strata_minicpm5_ctx_state[this] = std::move(st);
+    }
 }
 
 llama_context::~llama_context() {
+    {
+        StrataMiniCpm5ContextState st{};
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(g_strata_minicpm5_ctx_mu);
+            auto it = g_strata_minicpm5_ctx_state.find(this);
+            if (it != g_strata_minicpm5_ctx_state.end()) {
+                st = std::move(it->second);
+                g_strata_minicpm5_ctx_state.erase(it);
+                found = true;
+            }
+        }
+        if (found && st.linux_locked_ptr != nullptr && st.linux_locked_bytes > 0) {
+            (void) strata::platform::minicpm5_os_tune::unlock_linux_cold_expert_region(
+                st.linux_locked_ptr, st.linux_locked_bytes);
+        }
+    }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 

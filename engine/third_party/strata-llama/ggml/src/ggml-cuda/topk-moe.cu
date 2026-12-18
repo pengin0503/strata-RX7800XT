@@ -3,7 +3,21 @@
 #include "topk-moe.cuh"
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
+
+namespace {
+
+inline bool strata_minicpm5_trustkl_topk_enabled() noexcept {
+    static const bool enabled = []() {
+        const char * val = std::getenv("STRATA_MINICPM5_TRUSTKL_TOPK");
+        return val != nullptr && std::strcmp(val, "1") == 0;
+    }();
+    return enabled;
+}
+
+} // namespace
 
 // Kernel config struct - passed by value to CUDA kernel
 struct topk_moe_config {
@@ -11,6 +25,7 @@ struct topk_moe_config {
     bool use_sqrt_softplus;
     bool with_norm;
     bool delayed_softmax;
+    bool trustkl_prune;
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
@@ -263,6 +278,52 @@ __global__ void topk_moe_cuda(const float *         logits,
         softmax_warp_inplace<experts_per_thread, true>(output_weights, n_expert_used, threadIdx.x);
     }
 
+    if constexpr (n_experts == 160) {
+        if (config.trustkl_prune && n_expert_used == 16) {
+            const int lane = threadIdx.x;
+            const float w_lane = (lane < 16) ? output_weights[0] : 0.0f;
+            const float total_w = warp_reduce_sum(w_lane);
+            if (total_w > 0.0f && isfinite(total_w)) {
+                const float p_lane = (lane < 16 && w_lane > 0.0f) ? (w_lane / total_w) : 0.0f;
+                const float neg_p_log_p = (p_lane > 0.0f) ? (-p_lane * logf(p_lane)) : 0.0f;
+                const float entropy = warp_reduce_sum(neg_p_log_p);
+                const float norm_entropy = entropy * 0.36067376f; // 1.0f / ln(16.0f)
+
+                if (norm_entropy <= 0.98f) {
+                    float dropped_mass = 0.0f;
+                    int keep_k = 16;
+                    for (int idx = 15; idx >= 12; --idx) {
+                        const float p_idx = __shfl_sync(0xFFFFFFFF, p_lane, idx, WARP_SIZE);
+                        if (p_idx <= 0.045f) {
+                            const float next_mass = dropped_mass + p_idx;
+                            const float kl_bound  = 0.5f * next_mass * next_mass;
+                            if (next_mass <= 0.10f && kl_bound <= 0.005f) {
+                                dropped_mass = next_mass;
+                                keep_k = idx;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if (keep_k < 16 && dropped_mass > 0.0f && dropped_mass < 1.0f) {
+                        const float surv_w = (lane < keep_k) ? w_lane : 0.0f;
+                        const float surv_sum = warp_reduce_sum(surv_w);
+                        if (surv_sum > 0.0f && isfinite(surv_sum)) {
+                            if (lane < keep_k) {
+                                output_weights[0] = w_lane * (total_w / surv_sum);
+                            } else if (lane < 16) {
+                                output_weights[0] = 0.0f;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 #pragma unroll
     for (int i = 0; i < experts_per_thread; i++) {
         const int idx = i * WARP_SIZE + threadIdx.x;
@@ -325,6 +386,10 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
             ggml_cuda_kernel_launch(topk_moe_cuda<128, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
+        case 160: // MiniCPM5-15B-A2.5B
+            ggml_cuda_kernel_launch(topk_moe_cuda<160, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+            break;
         case 256:
             ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
@@ -385,6 +450,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.use_sqrt_softplus = args.sqrt_softplus;
     config.with_norm         = with_norm;
     config.delayed_softmax   = args.delayed_softmax;
+    config.trustkl_prune     = strata_minicpm5_trustkl_topk_enabled() && (n_experts == 160) && (n_expert_used == 16);
 
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
@@ -402,7 +468,8 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
     // must match an instantiation of launch_topk_moe_cuda: a power of 2 up to 512,
     // or one of the non-power-of-2 expert counts of supported models
     const int n_expert = ids->nb[1] / ids->nb[0];
-    if (((n_expert & (n_expert - 1)) != 0 || n_expert > 512) && n_expert != 288 && n_expert != 576) {
+    const bool allow_minicpm5_160 = (n_expert == 160) && strata_minicpm5_trustkl_topk_enabled();
+    if (((n_expert & (n_expert - 1)) != 0 || n_expert > 512) && n_expert != 288 && n_expert != 576 && !allow_minicpm5_160) {
         return false;
     }
 

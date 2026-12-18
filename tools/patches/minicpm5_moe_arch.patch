@@ -1,0 +1,99 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 61ab779..7eb0334 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -976,6 +976,17 @@ if(STRATA_BUILD_TESTS)
+       add_test(NAME ${_strata_pr_test} COMMAND ${_strata_pr_test})
+     endif()
+   endforeach()
++  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/minicpm5_rx7800xt_opt_test.cpp")
++    add_executable(minicpm5_rx7800xt_opt_test "tests/core/minicpm5_rx7800xt_opt_test.cpp")
++    target_include_directories(minicpm5_rx7800xt_opt_test PRIVATE
++      "${CMAKE_CURRENT_SOURCE_DIR}/include"
++      "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/core"
++    )
++    target_compile_features(minicpm5_rx7800xt_opt_test PRIVATE cxx_std_17)
++    set_target_properties(minicpm5_rx7800xt_opt_test PROPERTIES CXX_EXTENSIONS OFF)
++    target_link_libraries(minicpm5_rx7800xt_opt_test PRIVATE Threads::Threads)
++    add_test(NAME minicpm5_rx7800xt_opt_test COMMAND minicpm5_rx7800xt_opt_test)
++  endif()
+   # Model-level checks may be absent from source distributions.
+   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+     add_subdirectory(tests)
+diff --git a/engine/third_party/strata-llama/src/llama-arch.cpp b/engine/third_party/strata-llama/src/llama-arch.cpp
+index 03b7951..6c59077 100644
+--- a/engine/third_party/strata-llama/src/llama-arch.cpp
++++ b/engine/third_party/strata-llama/src/llama-arch.cpp
+@@ -52,6 +52,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_INTERNLM2,        "internlm2"        },
+     { LLM_ARCH_MINICPM,          "minicpm"          },
+     { LLM_ARCH_MINICPM3,         "minicpm3"         },
++    { LLM_ARCH_MINICPM5_MOE,     "minicpm5_moe"     },
+     { LLM_ARCH_GEMMA,            "gemma"            },
+     { LLM_ARCH_GEMMA2,           "gemma2"           },
+     { LLM_ARCH_GEMMA3,           "gemma3"           },
+@@ -1133,6 +1134,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+         case LLM_ARCH_MPT:
+         case LLM_ARCH_PLAMO2:
+         case LLM_ARCH_MINICPM3:
++        case LLM_ARCH_MINICPM5_MOE:
+         case LLM_ARCH_GEMMA3N:
+         case LLM_ARCH_MAMBA:
+         case LLM_ARCH_MAMBA2:
+diff --git a/engine/third_party/strata-llama/src/llama-arch.h b/engine/third_party/strata-llama/src/llama-arch.h
+index af64f4e..9d877de 100644
+--- a/engine/third_party/strata-llama/src/llama-arch.h
++++ b/engine/third_party/strata-llama/src/llama-arch.h
+@@ -57,6 +57,7 @@ enum llm_arch {
+     LLM_ARCH_INTERNLM2,
+     LLM_ARCH_MINICPM,
+     LLM_ARCH_MINICPM3,
++    LLM_ARCH_MINICPM5_MOE,
+     LLM_ARCH_GEMMA,
+     LLM_ARCH_GEMMA2,
+     LLM_ARCH_GEMMA3,
+diff --git a/engine/third_party/strata-llama/src/llama-model.cpp b/engine/third_party/strata-llama/src/llama-model.cpp
+index e195f50..13030b5 100644
+--- a/engine/third_party/strata-llama/src/llama-model.cpp
++++ b/engine/third_party/strata-llama/src/llama-model.cpp
+@@ -142,6 +142,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_internlm2(params);
+         case LLM_ARCH_MINICPM3:
+             return new llama_model_minicpm3(params);
++        case LLM_ARCH_MINICPM5_MOE:
++            return new llama_model_minicpm5_moe(params);
+         case LLM_ARCH_GEMMA:
+             return new llama_model_gemma(params);
+         case LLM_ARCH_GEMMA2:
+@@ -3020,6 +3022,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_EXAONE4:
+         case LLM_ARCH_EXAONE_MOE:
+         case LLM_ARCH_MINICPM3:
++        case LLM_ARCH_MINICPM5_MOE:
+         case LLM_ARCH_BAILINGMOE2:
+         case LLM_ARCH_DOTS1:
+         case LLM_ARCH_HUNYUAN_MOE:
+diff --git a/engine/third_party/strata-llama/src/models/models.h b/engine/third_party/strata-llama/src/models/models.h
+index 3f9c67c..cf8a3d8 100644
+--- a/engine/third_party/strata-llama/src/models/models.h
++++ b/engine/third_party/strata-llama/src/models/models.h
+@@ -788,6 +788,19 @@ struct llama_model_minicpm3 : public llama_model_base {
+ };
+ 
+ 
++struct llama_model_minicpm5_moe : public llama_model_base {
++    llama_model_minicpm5_moe(const struct llama_model_params & params) : llama_model_base(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++
++    struct graph : public llm_graph_context {
++        graph(const llama_model & model, const llm_graph_params & params);
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
++
+ struct llama_model_gemma : public llama_model_base {
+     llama_model_gemma(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;

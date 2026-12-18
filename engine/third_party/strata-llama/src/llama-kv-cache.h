@@ -93,6 +93,54 @@ public:
 
     using slot_info_vec_t = std::vector<slot_info>;
 
+    // Opt-in MiniCPM5-15B-A2.5B + DSpark (33L, head_dim=128) OctaveKV / Polar KV policy.
+    // Strictly default-OFF: enabled only when STRATA_MINICPM5_OCTAVE_KV=1 (and/or STRATA_MINICPM5_NT_MALL=1).
+    // When disabled, Delta-KLD = 0.0 with zero memory, compute, or behavior change.
+    struct octave_kv_policy {
+        bool     enabled        = false; // STRATA_MINICPM5_OCTAVE_KV=1
+        bool     nt_mall_bypass = false; // STRATA_MINICPM5_NT_MALL=1 (cold KV reads bypass 64 MiB MALL)
+        uint32_t sink_tokens    = 128;   // protected sink tier (never compressed to 3-bit)
+        uint32_t recent_window  = 2048;  // protected recent window (never compressed to 3-bit)
+        uint32_t head_dim       = 128;   // target head_dim for 33-layer MiniCPM5 + DSpark
+        uint32_t target_layers  = 33;    // 28 target + 5 DSpark draft KV layers
+        float    effective_bpw  = 3.1725f; // Polar 3.0/3.5-bit OctaveKV quantization budget (~3.86 GiB @ 512K)
+
+        bool is_protected_pos(uint32_t pos, uint32_t seq_len) const noexcept {
+            if (pos < sink_tokens) {
+                return true;
+            }
+            const uint32_t recent_start = seq_len > recent_window ? (seq_len - recent_window) : 0u;
+            return pos >= recent_start;
+        }
+
+        bool is_middle_quantizable(uint32_t pos, uint32_t seq_len) const noexcept {
+            return enabled && !is_protected_pos(pos, seq_len);
+        }
+
+        uint64_t middle_context_tokens(uint32_t seq_len) const noexcept {
+            const uint64_t protected_total = static_cast<uint64_t>(sink_tokens) + static_cast<uint64_t>(recent_window);
+            return static_cast<uint64_t>(seq_len) > protected_total
+                ? (static_cast<uint64_t>(seq_len) - protected_total)
+                : 0ull;
+        }
+
+        double estimated_kv_gib(uint32_t n_ctx, uint32_t n_layers, uint32_t n_head_kv) const noexcept {
+            if (!enabled || n_ctx == 0u || n_layers == 0u || n_head_kv == 0u) {
+                return 0.0;
+            }
+            const uint64_t mid_toks  = middle_context_tokens(n_ctx);
+            const uint64_t prot_toks = static_cast<uint64_t>(n_ctx) - mid_toks;
+            // Protected tier stays uncompressed (F16: 2 * head_dim * 2 B); middle tier uses Polar 3.0/3.5-bit budget.
+            const double mid_bytes_per_head  = (static_cast<double>(head_dim) * static_cast<double>(effective_bpw) * 2.0) / 8.0;
+            const double prot_bytes_per_head = static_cast<double>(head_dim) * 4.0;
+            const double total_bytes = static_cast<double>(n_layers) * static_cast<double>(n_head_kv) *
+                (static_cast<double>(mid_toks) * mid_bytes_per_head + static_cast<double>(prot_toks) * prot_bytes_per_head);
+            return total_bytes / (1024.0 * 1024.0 * 1024.0);
+        }
+    };
+
+    const octave_kv_policy & get_octave_kv_policy() const { return octave_kv; }
+
     // TODO: refactor the memory instances to not depend on `llama_model`
     //       instead pass all necessary info (e.g. hparams, dev layers, arch, etc.) directly
     //       likely through `struct llama_memory_params`
@@ -284,6 +332,9 @@ private:
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
+
+    // env: STRATA_MINICPM5_OCTAVE_KV, STRATA_MINICPM5_NT_MALL (strictly opt-in, default-OFF)
+    octave_kv_policy octave_kv;
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;

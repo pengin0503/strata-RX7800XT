@@ -1,6 +1,14 @@
 #include "common.cuh"
 #include "mmid.cuh"
 
+namespace {
+
+inline bool strata_is_rdna3_wave32(int cc, int warp_size, int nsm) noexcept {
+    return GGML_CUDA_CC_IS_RDNA3(cc) && warp_size == 32 && nsm > 0;
+}
+
+} // namespace
+
 // To reduce shared memory use, store "it" and "iex_used" with 22/10 bits each.
 struct mm_ids_helper_store {
     uint32_t data;
@@ -29,8 +37,7 @@ template <>      struct mm_ids_pow2<0> { static constexpr int value = 1; };
 // ids_dst describes the same mapping but for the dst tensor.
 // The upper and lower bounds for the ith expert in the compact src1 tensor are stored in expert_bounds[i:i+1].
 template <int n_expert_used_template>
-__launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
-static __global__ void mm_ids_helper(
+static __device__ __forceinline__ void mm_ids_helper_impl(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
         const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -130,6 +137,28 @@ static __global__ void mm_ids_helper(
 }
 
 template <int n_expert_used_template>
+__launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mm_ids_helper(
+        const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
+        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse) {
+    mm_ids_helper_impl<n_expert_used_template>(
+        ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
+}
+
+#if defined(GGML_USE_HIP)
+// Opt-in RDNA 3 (gfx1101, 60 CUs, Wave32) occupancy-aligned launch bounds (4 waves/CU)
+// for MiniCPM5 160-expert mul_mat_id dispatch (default-OFF; Delta-KLD = 0.0).
+template <int n_expert_used_template>
+__launch_bounds__(32, 4)
+static __global__ void mm_ids_helper_rdna3_wave32(
+        const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
+        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse) {
+    mm_ids_helper_impl<n_expert_used_template>(
+        ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
+}
+#endif // defined(GGML_USE_HIP)
+
+template <int n_expert_used_template>
 static void launch_mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
@@ -145,6 +174,26 @@ static void launch_mm_ids_helper(
     const dim3 block_size(warp_size, 1, 1);
     const size_t nbytes_shared = n_tokens*sizeof(mm_ids_helper_store);
     GGML_ASSERT(nbytes_shared <= smpbo);
+
+#if defined(GGML_USE_HIP)
+    const bool minicpm5_monomoe   = strata_minicpm5_monomoe_enabled();
+    const bool minicpm5_moe_rdna3 = strata_minicpm5_moe_rdna3_enabled();
+    if (minicpm5_monomoe || minicpm5_moe_rdna3) {
+        const int cc  = ggml_cuda_info().devices[id].cc;
+        const int nsm = ggml_cuda_info().devices[id].nsm;
+        const int expert_batch_threshold = minicpm5_monomoe ? 32 : 64;
+        if (strata_is_rdna3_wave32(cc, warp_size, nsm) &&
+            n_experts == 160 &&
+            n_tokens <= expert_batch_threshold &&
+            nbytes_shared * static_cast<size_t>((n_experts + nsm - 1) / nsm) <= smpbo) {
+            CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_helper_rdna3_wave32<n_expert_used_template>, smpbo);
+            mm_ids_helper_rdna3_wave32<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
+                (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
+            return;
+        }
+    }
+#endif // defined(GGML_USE_HIP)
+
     mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
         (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
 }

@@ -680,8 +680,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
+    // STRATA_MINICPM5_RDNA3_FA: Opt-in Wave32 tile FA preference for RDNA 3 (gfx1101) head_dim=128 (e.g., MiniCPM5 GQA 8:1).
+    bool strata_rdna3_tile = false;
+#ifdef GGML_USE_HIP
+    strata_rdna3_tile = strata_minicpm5_rdna3_fa_enabled() &&
+        GGML_CUDA_CC_IS_AMD(cc) && GGML_CUDA_CC_IS_RDNA3(cc) &&
+        K->ne[0] == 128 && V->ne[0] == 128 &&
+        !ggml_is_quantized(K->type) && !ggml_is_quantized(V->type) &&
+        Q->ne[1] * gqa_ratio_eff <= 32;
+#endif // GGML_USE_HIP
+
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
-    if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
+    if (!strata_rdna3_tile && (amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
             Q->ne[1] * gqa_ratio_eff > (Q->ne[0] <= 128 ? 8 : 16)) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }

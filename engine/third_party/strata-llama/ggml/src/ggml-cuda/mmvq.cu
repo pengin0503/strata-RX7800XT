@@ -6,6 +6,55 @@
 #include <cstdint>
 #include <type_traits>
 
+namespace {
+
+inline bool strata_is_minicpm5_mmvq_target(ggml_type type, int ncols_x, int nrows_x, int ncols_dst, int cc, int warp_size) noexcept {
+    if (ncols_dst != 1) {
+        return false;
+    }
+    if (!GGML_CUDA_CC_IS_AMD(cc) || !GGML_CUDA_CC_IS_RDNA3(cc) || warp_size != 32) {
+        return false;
+    }
+    const bool is_target_shape =
+        ncols_x == 2048 ||
+        ncols_x == 512  ||
+        ncols_x == 8192 ||
+        nrows_x == 130560;
+    if (!is_target_shape) {
+        return false;
+    }
+    return type == GGML_TYPE_Q5_K ||
+           type == GGML_TYPE_Q4_K ||
+           type == GGML_TYPE_IQ4_NL ||
+           type == GGML_TYPE_Q8_0;
+}
+
+} // namespace
+
+#if defined(__HIP_PLATFORM_AMD__)
+template <ggml_type type>
+static __device__ __forceinline__ void strata_mmvq_nt_mall_prefetch(const void * p, const int kqs) {
+    // Non-temporal load hint (MALL bypass on GFX11 RDNA3) for cold MoE & large vocab weight blocks.
+    constexpr int bs = ggml_cuda_type_traits<type>::bs;
+    const char * base = reinterpret_cast<const char *>(p);
+    if constexpr (bs % 4 == 0) {
+        const size_t off0 = (static_cast<size_t>(kqs) * sizeof(uint32_t)) % static_cast<size_t>(bs);
+        const uint32_t val0 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t *>(base + off0));
+        asm volatile("" : : "r"(val0));
+        if constexpr (bs > 128) {
+            if (kqs == 0) {
+                const uint32_t val1 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t *>(base + 128));
+                asm volatile("" : : "r"(val1));
+            }
+        }
+    } else {
+        const size_t off0 = (static_cast<size_t>(kqs) * sizeof(uint16_t)) % static_cast<size_t>(bs);
+        const uint16_t val0 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t *>(base + off0));
+        asm volatile("" : : "r"(static_cast<uint32_t>(val0)));
+    }
+}
+#endif
+
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
 // For perf data, see https://github.com/ggml-org/llama.cpp/pull/26705#issuecomment-5569335031
@@ -433,7 +482,10 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
-static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false, bool rdna3_4rows = false) {
+    if (rdna3_4rows && ncols_dst == 1) {
+        return 4;
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC) {
         switch (ncols_dst) {
             case 1:
@@ -560,7 +612,10 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     return 1;
 }
 
-static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int table_id, bool small_k = false, int nwarps = 1, bool rdna3_4rows = false) {
+    if (rdna3_4rows && ncols_dst == 1) {
+        return 4;
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10) {
         switch (ncols_dst) {
             case 1:
@@ -580,8 +635,13 @@ static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int 
     return 1;
 }
 
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
-__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+static constexpr __host__ __device__ int calc_min_blocks_per_cu(bool rdna3_4rows = false) {
+    // 4 Wave32 warps/WG (128 threads) with >= 2-4 CTAs/CU (120+ CTAs across 60 CUs on RDNA3).
+    return rdna3_4rows ? 4 : 1;
+}
+
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool rdna3_4rows = false, bool nt_mall = false>
+__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters, rdna3_4rows)*ggml_cuda_get_physical_warp_size(), calc_min_blocks_per_cu(rdna3_4rows))
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -598,8 +658,8 @@ static __global__ void mul_mat_vec_q(
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
-    constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    constexpr int rows_per_cuda_block = calc_rows_per_block(ncols_dst, table_id, small_k, nwarps);
+    constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters, rdna3_4rows);
+    constexpr int rows_per_cuda_block = calc_rows_per_block(ncols_dst, table_id, small_k, nwarps, rdna3_4rows);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
@@ -716,6 +776,21 @@ static __global__ void mul_mat_vec_q(
                         if (use_gate) {
                             mmvq_prefetch_l2((const char *) vgate + off);
                         }
+                    }
+                }
+            }
+        }
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
+        if constexpr (nt_mall) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                const size_t off = (size_t)(kbx_offset + i*stride_row_x + kbx) * ggml_cuda_type_traits<type>::bs;
+                strata_mmvq_nt_mall_prefetch<type>((const char *) vx + off, kqs);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        strata_mmvq_nt_mall_prefetch<type>((const char *) vgate + off, kqs);
                     }
                 }
             }
@@ -982,16 +1057,16 @@ static __global__ void mul_mat_vec_q_moe(
 template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
-        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false) {
-    const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    const int rpb = calc_rows_per_block(ncols_dst, table_id, small_k, nwarps);
+        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false, const bool rdna3_4rows = false) {
+    const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters, rdna3_4rows);
+    const int rpb = calc_rows_per_block(ncols_dst, table_id, small_k, nwarps, rdna3_4rows);
     const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
     const dim3 block_nums(nblocks, nchannels_dst, nsamples_or_ntokens);
     const dim3 block_dims(warp_size, nwarps, 1);
     return {block_nums, block_dims};
 }
 
-template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false>
+template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false, bool rdna3_4rows = false, bool nt_mall = false>
 static void mul_mat_vec_q_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -1006,7 +1081,7 @@ static void mul_mat_vec_q_switch_fusion(
     if constexpr (c_ncols_dst == 1) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
+            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, rdna3_4rows, nt_mall>, launch_params,
                  vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -1017,7 +1092,7 @@ static void mul_mat_vec_q_switch_fusion(
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
+    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, rdna3_4rows, nt_mall>, launch_params,
         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -1160,6 +1235,35 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 1: {
             // static, else MSVC lambda capture breaks the constexpr uses below
             static constexpr int c_ncols_dst = 1;
+
+#ifdef GGML_USE_HIP
+            if constexpr (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0) {
+                const bool is_minicpm5_target = strata_is_minicpm5_mmvq_target(type, ncols_x, nrows_x, c_ncols_dst, cc, warp_size);
+                const bool use_rdna3_4rows = is_minicpm5_target && strata_minicpm5_moe_rdna3_enabled();
+                const bool use_nt_mall     = is_minicpm5_target && strata_minicpm5_nt_mall_enabled();
+                if (use_rdna3_4rows || use_nt_mall) {
+                    const auto launch_strata = [&](auto rdna3_4rows_tag, auto nt_mall_tag) {
+                        constexpr bool c_rdna3_4rows = decltype(rdna3_4rows_tag)::value;
+                        constexpr bool c_nt_mall     = decltype(nt_mall_tag)::value;
+                        const std::pair<dim3, dim3> dims = calc_launch_params<type>(
+                            c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, c_rdna3_4rows);
+                        mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, c_rdna3_4rows, c_nt_mall>(
+                            vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                            channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                            stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
+                            stream);
+                    };
+                    if (use_rdna3_4rows && use_nt_mall) {
+                        launch_strata(std::true_type{}, std::true_type{});
+                    } else if (use_rdna3_4rows) {
+                        launch_strata(std::true_type{}, std::false_type{});
+                    } else {
+                        launch_strata(std::false_type{}, std::true_type{});
+                    }
+                    break;
+                }
+            }
+#endif // GGML_USE_HIP
 
             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
             const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {

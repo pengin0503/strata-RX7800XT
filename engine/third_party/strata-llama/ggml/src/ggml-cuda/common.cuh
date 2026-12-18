@@ -1715,3 +1715,33 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
     CUDA_CHECK(cudaGetLastError());
 }
+
+// Opt-in Strata MiniCPM5 RX 7800 XT (gfx1101) runtime env flag helpers.
+// Strictly default-OFF (returns false unless env var is exact "1"), preserving Delta-KLD = 0.0 when unset.
+static inline bool strata_env_flag_enabled(const char * name) noexcept {
+    if (name == nullptr || name[0] == '\0') {
+        return false;
+    }
+    const char * val = std::getenv(name);
+    return val != nullptr && val[0] == '1' && val[1] == '\0';
+}
+
+static inline bool strata_minicpm5_rdna3_fa_enabled() noexcept {
+    static const bool enabled = strata_env_flag_enabled("STRATA_MINICPM5_RDNA3_FA");
+    return enabled;
+}
+
+static inline bool strata_minicpm5_moe_rdna3_enabled() noexcept {
+    static const bool enabled = strata_env_flag_enabled("STRATA_MINICPM5_MOE_RDNA3");
+    return enabled;
+}
+
+static inline bool strata_minicpm5_monomoe_enabled() noexcept {
+    static const bool enabled = strata_env_flag_enabled("STRATA_MINICPM5_MONOMOE");
+    return enabled;
+}
+
+static inline bool strata_minicpm5_nt_mall_enabled() noexcept {
+    static const bool enabled = strata_env_flag_enabled("STRATA_MINICPM5_NT_MALL");
+    return enabled;
+}

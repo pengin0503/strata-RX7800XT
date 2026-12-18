@@ -1,6 +1,230 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 
+#include <cstring>
+
+template <int nbytes, int alignment = nbytes>
+static __device__ __forceinline__ void strata_fattn_vec_nt_load_memcpy(
+        void * __restrict__ dst, const void * __restrict__ src) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if constexpr (nbytes == 16 && alignment >= 16) {
+        using v4i32 = int __attribute__((__vector_size__(16)));
+        const v4i32 val = __builtin_nontemporal_load(reinterpret_cast<const v4i32 *>(src));
+        *reinterpret_cast<v4i32 *>(dst) = val;
+        return;
+    } else if constexpr (nbytes == 8 && alignment >= 8) {
+        using v2i32 = int __attribute__((__vector_size__(8)));
+        const v2i32 val = __builtin_nontemporal_load(reinterpret_cast<const v2i32 *>(src));
+        *reinterpret_cast<v2i32 *>(dst) = val;
+        return;
+    } else if constexpr (nbytes == 4 && alignment >= 4) {
+        const int val = __builtin_nontemporal_load(reinterpret_cast<const int *>(src));
+        *reinterpret_cast<int *>(dst) = val;
+        return;
+    } else if constexpr (nbytes == 4 && alignment == 2) {
+        const unsigned short lo = __builtin_nontemporal_load(reinterpret_cast<const unsigned short *>(src));
+        const unsigned short hi = __builtin_nontemporal_load(reinterpret_cast<const unsigned short *>(src) + 1);
+        const int val = int(lo) | (int(hi) << 16);
+        *reinterpret_cast<int *>(dst) = val;
+        return;
+    } else if constexpr (nbytes == 2 && alignment >= 2) {
+        const unsigned short val = __builtin_nontemporal_load(reinterpret_cast<const unsigned short *>(src));
+        *reinterpret_cast<unsigned short *>(dst) = val;
+        return;
+    }
+#endif // defined(__HIP_PLATFORM_AMD__)
+    ggml_cuda_memcpy_1<nbytes, alignment>(dst, src);
+}
+
+template <typename T>
+static __device__ __forceinline__ T strata_fattn_vec_nt_load_val(const T * __restrict__ src) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if constexpr (sizeof(T) == 2) {
+        const unsigned short bits = __builtin_nontemporal_load(reinterpret_cast<const unsigned short *>(src));
+        T out;
+        memcpy(&out, &bits, sizeof(T));
+        return out;
+    } else if constexpr (sizeof(T) == 4) {
+        const unsigned int bits = __builtin_nontemporal_load(reinterpret_cast<const unsigned int *>(src));
+        T out;
+        memcpy(&out, &bits, sizeof(T));
+        return out;
+    }
+#endif // defined(__HIP_PLATFORM_AMD__)
+    return *src;
+}
+
+template <ggml_type type_K, int D, int nthreads>
+static __device__ __forceinline__ float strata_vec_dot_KQ_nt(
+        const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+    if constexpr (type_K == GGML_TYPE_F16) {
+        const half2 * K_h2 = (const half2 *) K_c;
+        GGML_UNUSED(Q_q8);
+        GGML_UNUSED(Q_ds_v);
+        constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+        constexpr int cpy_ne = cpy_nb / 4;
+        float sum = 0.0f;
+#pragma unroll
+        for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
+            __align__(16) half2 tmp[cpy_ne];
+            strata_fattn_vec_nt_load_memcpy<sizeof(tmp)>(tmp, K_h2 + k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne);
+#pragma unroll
+            for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
+#ifdef V_DOT2_F32_F16_AVAILABLE
+                ggml_cuda_mad(sum,                tmp[k_KQ_1] , ((const half2  *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
+#else
+                ggml_cuda_mad(sum, __half22float2(tmp[k_KQ_1]), ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
+#endif // V_DOT2_F32_F16_AVAILABLE
+            }
+        }
+        return sum;
+    } else if constexpr (type_K == GGML_TYPE_BF16) {
+        const nv_bfloat162 * K_bf16 = (const nv_bfloat162 *) K_c;
+        GGML_UNUSED(Q_q8);
+        GGML_UNUSED(Q_ds_v);
+        constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+        constexpr int cpy_ne = cpy_nb / 4;
+        float sum = 0.0f;
+#pragma unroll
+        for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
+            __align__(16) nv_bfloat162 tmp[cpy_ne];
+            strata_fattn_vec_nt_load_memcpy<sizeof(tmp)>(tmp, K_bf16 + k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne);
+#pragma unroll
+            for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
+#ifdef V_DOT2_F32_F16_AVAILABLE
+                ggml_cuda_mad(sum, ggml_cuda_cast<float2>(tmp[k_KQ_1]), __half22float2(((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]));
+#else
+                ggml_cuda_mad(sum, ggml_cuda_cast<float2>(tmp[k_KQ_1]), ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
+#endif // V_DOT2_F32_F16_AVAILABLE
+            }
+        }
+        return sum;
+    } else if constexpr (type_K == GGML_TYPE_Q8_0) {
+        const block_q8_0 * K_q8_0 = (const block_q8_0 *) K_c;
+        GGML_UNUSED(Q_v);
+        float sum = 0.0f;
+#pragma unroll
+        for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
+            const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+            const int ib  = k_KQ / QI8_0;
+            const int iqs = k_KQ % QI8_0;
+            int v;
+            strata_fattn_vec_nt_load_memcpy<sizeof(v), 2>(&v, K_q8_0[ib].qs + 4*iqs);
+            const float2 * Q_ds = (const float2 *) Q_ds_v;
+            const float Q_d = Q_ds[k_KQ_0/nthreads].x;
+            const half K_d = strata_fattn_vec_nt_load_val(&K_q8_0[ib].d);
+            sum += vec_dot_q8_0_q8_1_impl<float, 1>(&v, &Q_q8[k_KQ_0/nthreads], K_d, Q_d);
+        }
+        return sum;
+    } else if constexpr (type_K == GGML_TYPE_Q4_0) {
+        const block_q4_0 * K_q4_0 = (const block_q4_0 *) K_c;
+        GGML_UNUSED(Q_v);
+        float sum = 0.0f;
+#pragma unroll
+        for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
+            const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+            const int ib    = k_KQ /  QI8_1;
+            const int iqs4  = k_KQ %  QI4_0;
+            const int shift = k_KQ & (QI8_1/2);
+            int v;
+            strata_fattn_vec_nt_load_memcpy<sizeof(int), 2>(&v, K_q4_0[ib].qs + sizeof(int)*iqs4);
+            v = (v >> shift) & 0x0F0F0F0F;
+            const int u = Q_q8[k_KQ_0/nthreads];
+            const int sumi = ggml_cuda_dp4a(v, u, 0);
+            const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
+            const half K_d = strata_fattn_vec_nt_load_val(&K_q4_0[ib].d);
+            sum += __half2float(K_d) * (sumi*Q_ds.x - (8/QI8_1)*Q_ds.y);
+        }
+        return sum;
+    } else {
+        return get_vec_dot_KQ<type_K, D, nthreads>()(K_c, Q_v, Q_q8, Q_ds_v);
+    }
+}
+
+template <ggml_type type_V, typename T, int ne>
+static __device__ __forceinline__ void strata_dequantize_V_nt(
+        const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
+    if constexpr (type_V == GGML_TYPE_F16) {
+        if constexpr (std::is_same_v<T, half>) {
+            strata_fattn_vec_nt_load_memcpy<ne*sizeof(half)>(dst, (const half *) vx + i0);
+        } else if constexpr (std::is_same_v<T, float>) {
+            static_assert(ne % 2 == 0, "bad ne");
+            __align__(16) half2 tmp[ne/2];
+            strata_fattn_vec_nt_load_memcpy<ne*sizeof(half)>(tmp, (const half *) vx + i0);
+            float2 * dst_f2 = (float2 *) dst;
+#pragma unroll
+            for (int l = 0; l < ne/2; ++l) {
+                dst_f2[l] = __half22float2(tmp[l]);
+            }
+        }
+    } else if constexpr (type_V == GGML_TYPE_BF16) {
+        static_assert(std::is_same_v<T, float>, "BF16 V dequantization only supports float output");
+        static_assert(ne % 2 == 0, "bad ne");
+        __align__(16) nv_bfloat162 tmp[ne/2];
+        strata_fattn_vec_nt_load_memcpy<ne*sizeof(nv_bfloat16)>(tmp, (const nv_bfloat16 *) vx + i0);
+        float2 * dst_f2 = (float2 *) dst;
+#pragma unroll
+        for (int l = 0; l < ne/2; ++l) {
+            dst_f2[l] = ggml_cuda_cast<float2>(tmp[l]);
+        }
+    } else if constexpr (type_V == GGML_TYPE_Q8_0) {
+        const block_q8_0 * x = (const block_q8_0 *) vx;
+        const int64_t ib  = i0 / QK8_0;
+        const int     iqs = i0 % QK8_0;
+        static_assert(ne % 2 == 0, "bad ne");
+        int8_t qs[ne];
+        strata_fattn_vec_nt_load_memcpy<ne, 2>(qs, x[ib].qs + iqs);
+        const half d_h = strata_fattn_vec_nt_load_val(&x[ib].d);
+#ifdef FP16_AVAILABLE
+        if constexpr (std::is_same_v<T, half>) {
+            const half2 d = __half2half2(d_h);
+#pragma unroll
+            for (int l0 = 0; l0 < ne; l0 += 2) {
+                ((half2 *) dst)[l0/2] = d * make_half2(qs[l0 + 0], qs[l0 + 1]);
+            }
+        } else
+#endif // FP16_AVAILABLE
+        if constexpr (std::is_same_v<T, float>) {
+            const float d = __half2float(d_h);
+#pragma unroll
+            for (int l = 0; l < ne; ++l) {
+                ((float *) dst)[l] = d * qs[l];
+            }
+        }
+    } else if constexpr (type_V == GGML_TYPE_Q4_0) {
+        const block_q4_0 * x = (const block_q4_0 *) vx;
+        const int64_t ib    =  i0          /  QK4_0;
+        const int     iqs   =  i0          % (QK4_0/2);
+        const int     shift = (i0 % QK4_0) / (QK4_0/2);
+        int q;
+        static_assert(ne == 2 || ne == 4, "bad ne");
+        strata_fattn_vec_nt_load_memcpy<ne, 2>(&q, x[ib].qs + iqs);
+        q >>= 4*shift;
+        q &= 0x0F0F0F0F;
+        q = __vsubss4(q, 0x08080808);
+        const int8_t * q8 = (const int8_t *) &q;
+        const half d_h = strata_fattn_vec_nt_load_val(&x[ib].d);
+#ifdef FP16_AVAILABLE
+        if constexpr (std::is_same_v<T, half>) {
+            const half2 d = __half2half2(d_h);
+#pragma unroll
+            for (int l0 = 0; l0 < ne; l0 += 2) {
+                ((half2 *) dst)[l0/2] = d * make_half2(q8[l0 + 0], q8[l0 + 1]);
+            }
+        } else
+#endif // FP16_AVAILABLE
+        if constexpr (std::is_same_v<T, float>) {
+            const float d = __half2float(d_h);
+#pragma unroll
+            for (int l = 0; l < ne; ++l) {
+                ((float *) dst)[l] = d * q8[l];
+            }
+        }
+    } else {
+        get_dequantize_V<type_V, T, ne>()(vx, dst, i0);
+    }
+}
+
 static int ggml_cuda_fattn_vec_get_nthreads_host(const int cc) {
     return 128;
     GGML_UNUSED(cc);
@@ -16,7 +240,7 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // D == head size
+template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool nt_mall = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const char * Q_ptr,
@@ -270,7 +494,12 @@ static __global__ void flash_attn_ext_vec(
 
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
-                float sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
+                float sum;
+                if constexpr (nt_mall) {
+                    sum = strata_vec_dot_KQ_nt<type_K, D, nthreads_KQ>(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
+                } else {
+                    sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
+                }
                 sum = warp_reduce_sum<nthreads_KQ>(sum);
 
                 if (use_logit_softcap) {
@@ -334,15 +563,25 @@ static __global__ void flash_attn_ext_vec(
                 half2 tmp[V_rows_per_thread/2];
                 if constexpr (type_V == GGML_TYPE_BF16) {
                     float2 tmp_f[V_rows_per_thread/2];
-                    dequantize_V(V + k*nb21, tmp_f,
-                        2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+                    if constexpr (nt_mall) {
+                        strata_dequantize_V_nt<type_V, float, V_rows_per_thread>(V + k*nb21, tmp_f,
+                            2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+                    } else {
+                        dequantize_V(V + k*nb21, tmp_f,
+                            2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+                    }
 #pragma unroll
                     for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
                         tmp[i_VKQ_1] = __float22half2_rn(tmp_f[i_VKQ_1]);
                     }
                 } else {
-                    dequantize_V(V + k*nb21, tmp,
-                        2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+                    if constexpr (nt_mall) {
+                        strata_dequantize_V_nt<type_V, half, V_rows_per_thread>(V + k*nb21, tmp,
+                            2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+                    } else {
+                        dequantize_V(V + k*nb21, tmp,
+                            2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+                    }
                 }
 #pragma unroll
                 for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
@@ -361,8 +600,13 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
                 float2 tmp[V_rows_per_thread/2];
-                dequantize_V(V + k*nb21, tmp,
-                    2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+                if constexpr (nt_mall) {
+                    strata_dequantize_V_nt<type_V, float, V_rows_per_thread>(V + k*nb21, tmp,
+                        2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+                } else {
+                    dequantize_V(V + k*nb21, tmp,
+                        2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+                }
 #pragma unroll
                 for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
 #pragma unroll
@@ -535,6 +779,15 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const int nthreads = ggml_cuda_fattn_vec_get_nthreads_host(cc);
     const int nwarps   = nthreads / WARP_SIZE;
     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap>;
+#ifdef GGML_USE_HIP
+    if constexpr (D == 128) {
+        const bool is_rdna3 = GGML_CUDA_CC_IS_AMD(cc) && GGML_CUDA_CC_IS_RDNA3(cc);
+        const bool nt_mall = is_rdna3 && strata_minicpm5_nt_mall_enabled() && dst->src[1]->ne[1] >= 32768;
+        if (nt_mall) {
+            fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true>;
+        }
+    }
+#endif // GGML_USE_HIP
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;

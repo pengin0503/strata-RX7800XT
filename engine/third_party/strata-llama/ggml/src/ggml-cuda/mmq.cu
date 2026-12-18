@@ -3,7 +3,21 @@
 #include "quantize.cuh"
 #include "mmid.cuh"
 
+#include <algorithm>
 #include <cstdint>
+
+namespace {
+
+inline bool strata_is_minicpm5_moe_shape(int64_t ne00, int64_t ne01, int64_t n_experts) noexcept {
+    return n_experts == 160 &&
+           ((ne00 == 2560 && ne01 == 512) || (ne00 == 512 && ne01 == 2560));
+}
+
+inline bool strata_is_rdna3_wave32(int cc, int warp_size) noexcept {
+    return GGML_CUDA_CC_IS_RDNA3(cc) && warp_size == 32;
+}
+
+} // namespace
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     switch (args.type_x) {
@@ -251,6 +265,25 @@ void ggml_cuda_mul_mat_q(
         ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
     }
 
+    // Opt-in MiniCPM5-15B-A2.5B RDNA3 (gfx1101, 60 CUs, Wave32) MonoMoE / MoE tile geometry
+    // and waste-cut occupancy bounds (default-OFF; Delta-KLD = 0.0).
+    const bool minicpm5_moe_rdna3 = strata_minicpm5_moe_rdna3_enabled();
+    const bool minicpm5_monomoe   = strata_minicpm5_monomoe_enabled();
+    if (minicpm5_moe_rdna3 || minicpm5_monomoe) {
+        const int dev_id    = ggml_cuda_get_device();
+        const int warp_size = ggml_cuda_info().devices[dev_id].warp_size;
+        if (strata_is_rdna3_wave32(cc, warp_size) && strata_is_minicpm5_moe_shape(ne00, ne01, ne02)) {
+            // Waste-cut: eliminate zero-work launches.
+            if (ne12 <= 0 || n_expert_used <= 0) {
+                return;
+            }
+            // Wave32 MonoMoE tile geometry: keep J within Wave32 128-thread (4-wave) configs
+            // (J <= 32 for MonoMoE, J <= 64 for MoE RDNA3) and bound occupancy to <= 2 WGs/CU (120 CTAs on 60 CUs).
+            const int64_t max_wave32_j = minicpm5_monomoe ? 32 : 64;
+            ncols_opt = std::clamp<int64_t>(ncols_opt, 1, max_wave32_j);
+        }
+    }
+
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
         src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), expert_bounds.get(), dst_d,
@@ -355,6 +388,10 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 
     if (amd_wmma_available(cc)) {
         if (GGML_CUDA_CC_IS_RDNA3(cc)) {
+            if ((strata_minicpm5_moe_rdna3_enabled() || strata_minicpm5_monomoe_enabled()) && n_experts == 160) {
+                return true;
+            }
+
             // High expert counts are almost always better on MMQ due to
             //     the synchronization overhead in the cuBLAS/hipBLAS path:
             // https://github.com/ggml-org/llama.cpp/pull/18202

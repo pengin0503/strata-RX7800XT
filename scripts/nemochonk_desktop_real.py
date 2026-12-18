@@ -155,9 +155,11 @@ def main():
     if len(swaps) != 1:
         parser.error("Linux swap is active; stop here rather than paging model data")
 
+    # llama.cpp finds the remaining shards by the supplied first-shard name.
+    # Keep a symlink's basename and directory, not its content-addressed target.
     cmd = [
         binary, "--host", HOST, "--port", str(args.port),
-        "--model", str(args.model.resolve()), "--alias", ALIAS,
+        "--model", str(paths[0].absolute()), "--alias", ALIAS,
         "--ctx-size", str(args.ctx), "--parallel", "1", "--threads", str(args.threads),
         "--n-gpu-layers", args.gpu_layers,
     ]

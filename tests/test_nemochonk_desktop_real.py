@@ -52,6 +52,21 @@ class DesktopLaunch(unittest.TestCase):
             "--threads", "8", "--n-gpu-layers", "20", "--n-cpu-moe", "18", "--jinja",
         ])
 
+    @unittest.skipIf(not Path("/proc/swaps").is_file() or
+                     len(Path("/proc/swaps").read_text().splitlines()) != 1,
+                     "launcher intentionally refuses active Linux swap")
+    def test_split_symlinks_keep_the_names_used_for_shard_discovery(self):
+        for i in (1, 2):
+            blob = self.dir / f"blob-{i}"
+            blob.write_bytes(b"GGUF")
+            (self.dir / f"nano-{i:05d}-of-00002.gguf").symlink_to(blob)
+        first = self.dir / "nano-00001-of-00002.gguf"
+        p = self.launch(first)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        args, _ = json.loads(p.stdout)
+        self.assertEqual(Path(args[args.index("--model") + 1]), first)
+        self.assertTrue(first.with_name("nano-00002-of-00002.gguf").is_file())
+
     def test_device_listing_does_not_require_weights(self):
         p = subprocess.run(["python3", REAL, "--llama-server", self.server, "--list-devices"],
                            capture_output=True, text=True, timeout=15)

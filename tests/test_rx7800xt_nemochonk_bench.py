@@ -152,6 +152,36 @@ class TestThinkStreamParserUnit(unittest.TestCase):
         self.assertEqual(parser.answer_text, "[THE answer is 42]")
 
 
+class TestCacheEvidence(unittest.TestCase):
+    def test_cache_speedup_requires_reported_miss_and_matching_hits(self) -> None:
+        def sample(phase, cached, ttft, prompt=2048, complete=True):
+            return dict(phase=phase, stream_complete=complete, cached_tokens=cached,
+                        prompt_tokens=prompt, ttft_first_token_ms=ttft,
+                        ttft_first_visible_answer_ms=ttft)
+
+        warm = sample("warm", 1024, 100)
+        for cold, repeats in [
+            (sample("cold", 0, 200), [sample("warm", 0, 100)]),
+            (sample("cold", 1024, 200), [warm]),
+            (sample("cold", None, 200), [warm]),
+            (sample("cold", 0, 200), [sample("warm", 1024, 100, prompt=4096)]),
+            (sample("cold", 0, 200), [sample("warm", 4096, 100)]),
+            (sample("cold", 0, 200), [sample("warm", 1024, 100, complete=False)]),
+        ]:
+            with self.subTest(cold=cold, repeats=repeats):
+                e = bench.aggregate_effort_runs("low", [cold, *repeats], [])
+                self.assertIsNone(e["prefix_cache_speedup_first_token"])
+                self.assertIsNone(e["prefix_cache_speedup_visible_answer"])
+                self.assertEqual(e["prefix_cache_hit_runs"], 0)
+
+        e = bench.aggregate_effort_runs(
+            "low", [sample("cold", 0, 200), warm, sample("warm", 0, 10)], [])
+        self.assertEqual(e["prefix_cache_speedup_first_token"], 2.0)
+        self.assertEqual(e["prefix_cache_speedup_visible_answer"], 2.0)
+        self.assertEqual(e["prefix_cache_hit_runs"], 1)
+        self.assertEqual(e["warm_ttft_first_token_ms"]["median"], 55.0)
+
+
 class TestSafeStatsAndVmstat(unittest.TestCase):
     def test_safe_stats_nan_inf_zero_div(self) -> None:
         self.assertIsNone(bench.safe_div(10.0, 0.0))
@@ -457,7 +487,7 @@ class TestMockSSEServerEndToEnd(unittest.TestCase):
 
             md = out_md.read_text(encoding="utf-8")
             self.assertIn("NemoChonk-Nano-95B-A7B-Preview", md)
-            self.assertIn("Effort Summary (Cold vs Warm Prefix-Cache)", md)
+            self.assertIn("Effort Summary (First vs Repeat)", md)
             self.assertIn("zero_ssd_swap_violation", md)
             self.assertIn("sampling_top_p_override", md)
 
@@ -580,7 +610,7 @@ class TestPhase6AnalyticalAndCombinedBench(unittest.TestCase):
             self.assertIn("phase7_analytical", data)
             md = out_md.read_text(encoding="utf-8")
             self.assertIn("Phase 6 Analytical Suites", md)
-            self.assertIn("Effort Summary (Cold vs Warm Prefix-Cache)", md)
+            self.assertIn("Effort Summary (First vs Repeat)", md)
 
 
 

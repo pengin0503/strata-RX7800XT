@@ -7,7 +7,7 @@ Strata Desktopの**カスタムモデルAPI**に、同じPCで実際のGGUFを�
 ## 用意するもの
 
 - [NemoChonk対応を含むllama.cpp](https://github.com/ggml-org/llama.cpp/pull/35028) の `llama-server`。RX 7800 XTで使うなら、Ubuntuで [HIP対応ビルド](https://github.com/ggml-org/llama.cpp/blob/80ca635e13fe0baadbb82861e5937b0400ce7ba2/docs/build.md#hip) を用意します。gfx1101を明示する場合は `-DGGML_HIP=ON -DGPU_TARGETS=gfx1101` を指定します。
-- そのビルドで読み込める**入手済みのNano GGUF**。分割版は全シャードを同じフォルダーに置き、先頭の `-00001-of-XXXXX.gguf` を指定します。ランチャーはモデルのダウンロードや変換を行いません。将来のSwift GGUFも、その量子化形式をllama.cppが読めることが条件です。
+- そのビルドで読み込める**入手済みのNano GGUF**。分割版は全シャードを同じフォルダーに置き、先頭の `-00001-of-XXXXX.gguf` を指定します。全シャードを正しい名前のシンボリックリンクで並べる方法も使えます。ランチャーはモデルのダウンロードや変換を行いません。将来のSwift GGUFも、その量子化形式をllama.cppが読めることが条件です。
 
 ## 起動と接続
 
@@ -41,7 +41,7 @@ python3 scripts/nemochonk_desktop_real.py \
 - 2枚とも同じバイナリで見える場合だけ `--device ID1 --device ID2 --tensor-split 16,12` を選べます。連続したレイヤーを分ける設定で、比率は相対値です。VRAMを一つに見せたり、AMDとNVIDIA間の直接転送を保証したりするものではありません。
 - [llama.cpp #35052](https://github.com/ggml-org/llama.cpp/pull/35052) 以降と、MTPテンソルを内蔵したGGUFの両方が揃えば `--builtin-mtp` で試せます。最初はオフのまま動作確認し、同じモデル・プロンプトで個別に比較してください。別のドラフトモデルは読み込みません。
 
-起動後に、ローカルの実モデル出力を計測できます。SSEが途中で切れた、トークン数が取れない、またはスワップを確認できない試行は成功になりません。HTTPだけではGPU配置は検証できないため、サーバーの起動ログも合わせて残してください。
+起動後に、ローカルの実モデル出力を計測できます。SSEが途中で切れた、トークン数が取れない、またはスワップを確認できない試行は成功になりません。HTTPだけではGPU配置は検証できないため、サーバーの起動ログも合わせて残してください。初回と反復のTTFTは常に分けて表示します。キャッシュ倍率は、同じ入力長で初回ミス・反復ヒットを確認できた場合だけ表示します。キャッシュのトークン数が取れない場合は、ミスではなく未確認です。
 
 ```bash
 python3 tools/bench_nemochonk_rx7800xt.py --strict-live \

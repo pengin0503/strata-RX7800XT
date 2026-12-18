@@ -13,7 +13,7 @@ Features (stdlib-only):
   - Effort sweep (`--effort low|high|max`, single or comma-separated / `all`) with warnings for:
       * `high`/`max` effort with `--max-tokens < 4096`
       * `finish_reason == "length"` with 0 visible answer characters (budget exhausted inside think)
-  - Cold vs Warm prefix-cache speedup measurement (`--runs N`).
+  - First vs repeat TTFT; prefix-cache speedup only for telemetry-confirmed misses/hits.
   - Sampling validation enforcing Mistral's recommended `temperature=1.0, top_p=1.0, min_p=0.005`
     with an explicit warning if overridden to `top_p < 1.0`.
   - 0-SSD Swap/Page-Fault verification via `/proc/vmstat` (`pswpin`, `pswpout`) before & after
@@ -408,7 +408,9 @@ def run_single_benchmark(
         usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
     )
     cached = prompt_details.get("cached_tokens")
-    cached_tokens = count(timings.get("cache_n") if cached is None else cached)
+    if cached is None:
+        cached = timings.get("cache_n")
+    cached_tokens = cached if type(cached) is int and 0 <= cached <= prompt_tokens else None
     reasoning_tokens = count(completion_details.get("reasoning_tokens"))
 
     decode_s = (t_end - parser.t_first_token) if parser.t_first_token is not None else (t_end - t_submit)
@@ -519,7 +521,7 @@ def aggregate_effort_runs(
     runs: Sequence[Dict[str, Any]],
     effort_warnings: Sequence[Dict[str, str]],
 ) -> Dict[str, Any]:
-    """Summarize cold vs warm runs and 0-SSD status for a single effort level."""
+    """Keep first/repeat timings separate from confirmed cache comparisons."""
     complete = [r for r in runs if r.get("stream_complete")]
     cold_runs = [r for r in complete if r.get("phase") == "cold"]
     warm_runs = [r for r in complete if r.get("phase") == "warm"]
@@ -533,8 +535,17 @@ def aggregate_effort_runs(
     all_visible_stats = summarize_series([r.get("ttft_first_visible_answer_ms") for r in complete])
     decode_stats = summarize_series([r.get("decode_tok_s") for r in complete])
 
-    speedup_first = round_opt(safe_div(cold_first, warm_first_stats["median"]), 3)
-    speedup_visible = round_opt(safe_div(cold_visible, warm_visible_stats["median"]), 3)
+    # This effort sends the same prompt on every attempt. Order alone does
+    # not prove cache state; an unreported count is not an observed miss.
+    hits = []
+    if cold_runs and cold_runs[0].get("cached_tokens") == 0:
+        n_prompt = cold_runs[0].get("prompt_tokens", 0)
+        hits = [r for r in warm_runs if r.get("prompt_tokens") == n_prompt
+                and type(r.get("cached_tokens")) is int and 0 < r["cached_tokens"] <= n_prompt]
+    hit_first = summarize_series([r.get("ttft_first_token_ms") for r in hits])
+    hit_visible = summarize_series([r.get("ttft_first_visible_answer_ms") for r in hits])
+    speedup_first = round_opt(safe_div(cold_first, hit_first["median"]), 3)
+    speedup_visible = round_opt(safe_div(cold_visible, hit_visible["median"]), 3)
 
     swap_violations = sum(1 for r in runs if (r.get("vmstat") or {}).get("zero_ssd_violation"))
     vmstat_available_runs = sum(1 for r in runs if (r.get("vmstat") or {}).get("available"))
@@ -547,6 +558,7 @@ def aggregate_effort_runs(
     return {
         "effort": effort,
         "num_runs": len(runs),
+        "prefix_cache_hit_runs": len(hits),
         "cold_ttft_first_token_ms": round_opt(cold_first, 2),
         "warm_ttft_first_token_ms": warm_first_stats,
         "prefix_cache_speedup_first_token": speedup_first,
@@ -709,11 +721,13 @@ def render_markdown_summary(report: Dict[str, Any]) -> str:
             lines.append(f"- **[{sev}] `{code}`**: {msg}")
         lines.append("")
 
-    lines.append("## Effort Summary (Cold vs Warm Prefix-Cache)")
+    lines.append("## Effort Summary (First vs Repeat)")
+    lines.append("")
+    lines.append("Cache speedups require a reported first-run miss and matching repeat hits.")
     lines.append("")
     lines.append(
-        "| Effort | Runs | Cold 1st-Tok (ms) | Warm 1st-Tok Med (ms) | 1st-Tok Speedup | "
-        "Cold Visible (ms) | Warm Visible Med (ms) | Visible Speedup | Decode Med (tok/s) | 0-SSD |"
+        "| Effort | Runs | First 1st-Tok (ms) | Repeat 1st-Tok Med (ms) | Cache 1st-Tok Ratio | "
+        "First Visible (ms) | Repeat Visible Med (ms) | Cache Visible Ratio | Decode Med (tok/s) | 0-SSD |"
     )
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for e in report.get("efforts") or []:
@@ -746,7 +760,7 @@ def render_markdown_summary(report: Dict[str, Any]) -> str:
                 f"{r.get('parse_mode')} | {_fmt(r.get('ttft_first_token_ms'))} | "
                 f"{_fmt(r.get('ttft_first_visible_answer_ms'))} | {_fmt(r.get('think_overhead_ms'))} | "
                 f"{r.get('visible_answer_chars', 0)} | {r.get('reasoning_chars', 0)} | "
-                f"{r.get('cached_tokens', 0)} | {_fmt(r.get('finish_reason'))} | "
+                f"{_fmt(r.get('cached_tokens'))} | {_fmt(r.get('finish_reason'))} | "
                 f"{_fmt(vm.get('swap_total_delta'))} | {vm.get('status', 'unavailable')} |"
             )
     lines.append("")
@@ -1501,10 +1515,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         warm_first = (e["warm_ttft_first_token_ms"] or {}).get("median")
         warm_vis = (e["warm_ttft_first_visible_answer_ms"] or {}).get("median")
         print(
-            f"[{e['effort']}] cold_1st={e['cold_ttft_first_token_ms']}ms "
-            f"warm_1st={warm_first}ms ({e['prefix_cache_speedup_first_token']}x) | "
-            f"cold_vis={e['cold_ttft_first_visible_answer_ms']}ms "
-            f"warm_vis={warm_vis}ms ({e['prefix_cache_speedup_visible_answer']}x) | "
+            f"[{e['effort']}] first_1st={e['cold_ttft_first_token_ms']}ms "
+            f"repeat_1st={warm_first}ms | cache_1st={_fmt(e['prefix_cache_speedup_first_token'], 'x')} | "
+            f"first_vis={e['cold_ttft_first_visible_answer_ms']}ms "
+            f"repeat_vis={warm_vis}ms | cache_vis={_fmt(e['prefix_cache_speedup_visible_answer'], 'x')} | "
             f"swap={e['swap_evidence_status']}"
         )
 

@@ -304,17 +304,18 @@ def choose(feed, shape: str, hardware: dict, title: str | None = None):
 
 
 def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
-    """Keep the newest `KEEP_VERSIONS` packages of the shape per backend (preserving heterogeneous ROCm + CUDA installs); remove older ones unless in use."""
+    """Keep the newest `KEEP_VERSIONS` packages of the shape per backend (preserving heterogeneous ROCm + CUDA installs); preserve the installed target, pins, rollback folders and running engines."""
     from strata_control import folder_use, longpath
     found, _ = ec.scan(shape_root, component_id(shape))
     by_backend: dict[str, list[ec.EngineComponent]] = {}
     for item in found:
         by_backend.setdefault(_norm_backend(item.backend), []).append(item)
+    kept = {keep_name, ec.pinned_folder(shape_root), ec.previous_folder(shape_root)} - {None}
     removed = []
     for group in by_backend.values():
         ordered = sorted(group, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
         for item in ordered[KEEP_VERSIONS:]:
-            if item.root.name == keep_name or folder_use.in_use(item.root):
+            if item.root.name in kept or folder_use.in_use(item.root):
                 continue
             shutil.rmtree(longpath.long_path(item.root), ignore_errors=True)
             removed.append(item.root.name)

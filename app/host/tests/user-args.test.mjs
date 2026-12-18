@@ -11,7 +11,15 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createNativeControl } from '../server/native-control.mjs';
 import { resourceSettings, explicitReserve } from '../server/native-resources.mjs';
-import { capture, merge, groups } from '../server/native-user-args.mjs';
+import { capture, merge, groups, contextForDrafter } from '../server/native-user-args.mjs';
+
+test('drafter repair preserves the requested or saved context (#9972)', () => {
+  assert.equal(contextForDrafter('32768', { args: ['--max-context', '131072'] }), 32768);
+  assert.equal(contextForDrafter(undefined, { args: ['--max-context=32768'] }), 32768);
+  assert.equal(contextForDrafter(undefined, { args: ['--max-context=131072'], user_args: ['--max-context', '32768'] }), 32768);
+  assert.equal(contextForDrafter(0, { args: ['--max-ctx', '16384', '--ctx', '8192'] }), 16384);
+  assert.equal(contextForDrafter('9e3', { args: ['--max-context', '999999999999999999999'] }), undefined);
+});
 
 const ARGS = ['--pack', '/p', '--expert-cache', 'auto', '--spec', '4', '--max-context', '40000', '--kv', 'int8'];
 const CVEC = ['--control-vector-scaled', 'C:/vectors/mine.gguf:1.0', '--control-vector-layer-range', '4', '44', '--cvec-mode', 'project', '--cvec-dir', 'per-layer'];

@@ -60,6 +60,15 @@ export function flagValue(args,flag){
  }
  return null;
 }
+// Setup must not restore its default context when it rewrites a model's run config to add an MTP layer.
+export function contextForDrafter(requested, config) {
+ const args=merge(config?.args,capture(config));
+ for(const value of [requested,flagValue(args,'--max-ctx'),flagValue(args,'--max-context'),flagValue(args,'--ctx')]){
+  if(!/^\d+$/.test(String(value??'')))continue;
+  const context=Number(value);
+  if(Number.isSafeInteger(context)&&context>0)return context;
+ }
+}
 /** `config` with the person's options merged into "args", recorded in "user_args", and "args_written" refreshed (only when the config has one). */
 export function stamped(config,user){
  const base=config&&typeof config==='object'?config:{};

@@ -13,6 +13,7 @@ import { MathView } from './MathView';
 import { displayBlock, hasMath, splitMath } from '../lib/math';
 import { imagePlan } from '../lib/markdown-images';
 import { splitLinks } from '../lib/autolink';
+import { closesFence, openFence, type MarkdownFence } from '../lib/markdown-fence';
 const FILE_BADGES: Record<string, string> = {
     ts: 'TS', tsx: 'TS', mts: 'TS', cts: 'TS',
     js: 'JS', jsx: 'JS', mjs: 'JS', cjs: 'JS',
@@ -48,7 +49,6 @@ const CODE_SPAN_SPLIT_RE = /(`[^`]+`)/g;
 const TOOL_CALL_START_RE = /^\s*<tool_call>/;
 const TOOL_CALL_TAG_RE = /<function=|<parameter=/;
 const LINE_SPLIT_RE = /\r\n|\r|\n/;
-const FENCE_RE = /^\s*```/;
 const HEADING_RE = /^(#{1,6})\s+(.+)$/;
 const UL_ITEM_RE = /^\s*[-*+]\s+\S/;
 const OL_ITEM_RE = /^\s*\d+[.)]\s+\S/;
@@ -149,6 +149,12 @@ function safeLinkHref(raw: string): { href: string; external: boolean } | null {
     }
     return null;
 }
+function renderInlineCode(code: string, key: number | string, handlers?: FileClickHandlers): ReactNode {
+    const fileRef = parseInlineFileRef(code);
+    if (fileRef)
+        return renderFileSpan(fileRef, key, code, fileRef.dir ? code : undefined, handlers);
+    return <code key={key} className="md-code">{code}</code>;
+}
 function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
     return text.split(INLINE_SPLIT_RE).map((part, i) => {
         const image = part.match(INLINE_IMAGE_RE);
@@ -166,13 +172,8 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
             }
             return <Fragment key={i}>{image[1] || part}</Fragment>;
         }
-        if (part.startsWith('`') && part.endsWith('`')) {
-            const inner = part.slice(1, -1);
-            const fileRef = parseInlineFileRef(inner);
-            if (fileRef)
-                return renderFileSpan(fileRef, i, inner, fileRef.dir ? inner : undefined, handlers);
-            return <code key={i} className="md-code">{inner}</code>;
-        }
+        if (part.startsWith('`') && part.endsWith('`'))
+            return renderInlineCode(part.slice(1, -1), i, handlers);
         if (part.startsWith('**') && part.endsWith('**'))
             return <strong key={i}>{part.slice(2, -2)}</strong>;
         if (part.startsWith('*') && part.endsWith('*'))
@@ -212,6 +213,24 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
 }
 /** Text with its inline marks and, outside code spans, its math (#3268). Math is cut out first: a * or _ inside a formula is not emphasis. */
 function inline(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
+    // A triple-backtick run at the start of a line can also be the opener of an inline code span.
+    const leading = /^[ \t]*(\x60{3,})/.exec(text);
+    if (leading) {
+        const openingEnd = leading[0].length;
+        const rest = text.slice(openingEnd);
+        for (const run of rest.matchAll(/\x60+/g)) {
+            if (run[0].length !== leading[1].length) continue;
+            const code = rest.slice(0, run.index);
+            return <>
+                {leading[0].slice(0, -leading[1].length)}
+                {renderInlineCode(code, 'leading-code', handlers)}
+                {inlineText(rest.slice(run.index + run[0].length), onOpenLink, imageSession, handlers)}
+            </>;
+        }
+    }
+    return inlineText(text, onOpenLink, imageSession, handlers);
+}
+function inlineText(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
     if (!hasMath(text))
         return inlineMarks(text, onOpenLink, imageSession, handlers);
     return text.split(CODE_SPAN_SPLIT_RE).map((chunk, c) => {
@@ -252,7 +271,7 @@ export function failedCall(lines: string[], at: number): { raw: string; end: num
 /** Does this line continue the paragraph above it, or does it start a block of its own? */
 export function continuesParagraph(lines: string[], at: number): boolean {
     const line = lines[at];
-    if (!line.trim() || FENCE_RE.test(line) || failedCall(lines, at) || HEADING_RE.test(line) || UL_ITEM_RE.test(line) || OL_ITEM_RE.test(line) || BLOCKQUOTE_RE.test(line))
+    if (!line.trim() || openFence(line) || failedCall(lines, at) || HEADING_RE.test(line) || UL_ITEM_RE.test(line) || OL_ITEM_RE.test(line) || BLOCKQUOTE_RE.test(line))
         return false;
     if (line.includes('|') && at + 1 < lines.length && TABLE_SEP_RE.test(lines[at + 1]))
         return false;
@@ -355,15 +374,16 @@ export function splitMarkdownSegments(text: string): string[] {
     if (lines.length < 16)
         return [lines.join('\n')];
     let mathHoldFrom = lines.length;
-    let fenceCheck = false;
+    let fenceCheck: MarkdownFence | null = null;
     let openMathDelim = '';
     let openMathLine = -1;
     for (let k = 0; k < lines.length; k++) {
         const raw = lines[k];
-        if (FENCE_RE.test(raw)) {
-            fenceCheck = !fenceCheck;
+        if (fenceCheck) {
+            if (closesFence(raw, fenceCheck)) fenceCheck = null;
             continue;
         }
+        fenceCheck = openFence(raw);
         if (fenceCheck)
             continue;
         const trimmed = raw.trim();
@@ -393,16 +413,21 @@ export function splitMarkdownSegments(text: string): string[] {
     const segments: string[] = [];
     let segStart = 0;
     let segChars = 0;
-    let inFence = false;
+    let inFence: MarkdownFence | null = null;
     let inToolCall = false;
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        if (FENCE_RE.test(line)) {
-            inFence = !inFence;
+        if (inFence) {
+            if (closesFence(line, inFence)) inFence = null;
             segChars += line.length + 1;
             continue;
         }
-        if (!inFence) {
+        inFence = openFence(line);
+        if (inFence) {
+            segChars += line.length + 1;
+            continue;
+        }
+         {
             if (!inToolCall && TOOL_CALL_START_RE.test(line)) {
                 if (!line.includes('</tool_call>', line.indexOf('<tool_call>') + 11))
                     inToolCall = true;
@@ -451,11 +476,12 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
             i++;
             continue;
         }
-        if (FENCE_RE.test(line)) {
-            const language = line.trim().slice(3);
+        const fence = openFence(line);
+        if (fence) {
+            const language = fence.info;
             const body: string[] = [];
             const key = i++;
-            while (i < lines.length && !FENCE_RE.test(lines[i]))
+            while (i < lines.length && !closesFence(lines[i], fence))
                 body.push(lines[i++]);
             i++;
             const code = body.join('\n');

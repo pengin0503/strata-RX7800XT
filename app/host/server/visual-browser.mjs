@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { findBrowser } from './agent/browser-probe.mjs';
+import { externalEnvironment } from './external-env.mjs';
 import { createDuckDuckGoSearch } from './web-search-ddg.mjs';
 import {
   DESIGN_AUDIT_EXPRESSION,
@@ -644,7 +645,7 @@ export function createVisualBrowserManager({
       args.push('--no-sandbox', '--disable-dev-shm-usage');
     }
     args.push('about:blank');
-    const proc = spawn(found.path, args, { windowsHide: true, detached: ownGroup(), stdio: ['ignore', 'ignore', 'pipe'] });
+    const proc = spawn(found.path, args, { env: externalEnvironment(), windowsHide: true, detached: ownGroup(), stdio: ['ignore', 'ignore', 'pipe'] });
     sess.proc = proc;
 
     let ws = null;

@@ -478,7 +478,7 @@ export function ChatScreen() {
             const el = e.currentTarget;
             if (session) { scrollPositions.current.set(session.id, el.scrollTop); pruneMap(scrollPositions.current); }
             const distance = distanceFromBottom(el);
-            pinned.current = followAfterScroll(distance, pinned.current, Date.now() - readerInput.current);
+            pinned.current = followAfterScroll(distance, pinned.current, Date.now() - readerInput.current, streamingRef.current);
             setAwayFromBottom(distance > PILL_DISTANCE);
             schedulePromptOffset(el);
           }}

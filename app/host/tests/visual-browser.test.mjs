@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { createVisualBrowserManager, validateBrowserTarget, readDevToolsPortFile } from '../server/visual-browser.mjs';
 import {
   extractLatestHtmlFromHistory,
@@ -38,6 +39,33 @@ test('a browser that hands its start to a new process (pending update) is found 
     const src = readFileSync(new URL('../server/visual-browser.mjs', import.meta.url), 'utf8');
     assert.match(src, /if \(code === 0\) return;/, 'an exit with code 0 is a hand-over, not a failure');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a system browser inherits the environment recorded before AppImage hooks', { skip: process.platform !== 'linux' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-vb-env-'));
+  const page = join(dir, 'index.html');
+  writeFileSync(page, '<h1>External environment probe</h1>');
+  const wrapper = join(dir, 'browser');
+  writeFileSync(wrapper, '#!/bin/sh\n[ -z "$APPDIR" ] && [ "$STRATA_TEST_BROWSER_ENV" = original ] && exit 42\nexit 43\n', { mode: 0o700 });
+  const changed = {
+    APPDIR: dir,
+    STRATA_TEST_BROWSER_ENV: 'appimage',
+    STRATA_ORIGINAL_ENV: Buffer.from('STRATA_TEST_BROWSER_ENV=original\0').toString('base64'),
+  };
+  const saved = Object.fromEntries(Object.keys(changed).map(key => [key, process.env[key]]));
+  Object.assign(process.env, changed);
+  const manager = createVisualBrowserManager({ findBrowserImpl: () => ({ found: true, path: wrapper }) });
+  try {
+    // A distinct child exit proves the actual subprocess environment even on a CI host without Chromium.
+    await assert.rejects(manager.open('appimage-env', { url: pathToFileURL(page).href, workspacePath: dir }), /code 42/);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await manager.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('validateBrowserTarget blocks cloud metadata, internal Strata ports, and outside-workspace file:// URLs', () => {

@@ -9,6 +9,8 @@
  * The components that use them are components/PreviewMarkdown.tsx and components/ArtifactPanel.tsx.
  */
 
+import { closesFence, openFence, type MarkdownFence } from './markdown-fence';
+
 /** Slices of about this many characters; a slice is the unit that is rendered, kept and skipped. */
 export const PREVIEW_SLICE_CHARS = 6000;
 /** Slices drawn at once when a file opens; the rest follow a few at a time, so the first paint is bounded however long the file is. */
@@ -41,7 +43,6 @@ export interface PreviewSlice {
 
 /** The longest run of lines a `$$` or `\[` block may span; lib/math.ts displayBlock reads at most this many. */
 const MATH_LINES = 60;
-const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})(.*)$/;
 
 /**
  * Cut Markdown into slices of about `target` characters, only at a blank line that is outside a fenced code block and outside a
@@ -52,7 +53,8 @@ export function splitPreview(text: string, target = PREVIEW_SLICE_CHARS): Previe
     const safeTarget = Number.isFinite(target) && target > 0 ? target : PREVIEW_SLICE_CHARS;
     const lines = (typeof text === 'string' ? text : '').split(/\r\n|\r|\n/);
     const slices: PreviewSlice[] = [];
-    let start = 0, size = 0, fenceChar = '', fenceLen = 0, mathEnd = -1, mathClose = '';
+    let start = 0, size = 0, mathEnd = -1, mathClose = '';
+    let fenced: MarkdownFence | null = null;
     const emit = (end: number) => {
         const body = lines.slice(start, end).join('\n');
         if (body.trim()) {
@@ -65,25 +67,12 @@ export function splitPreview(text: string, target = PREVIEW_SLICE_CHARS): Previe
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         size += line.length + 1;
-        const fenceMatch = FENCE_OPEN_RE.exec(line);
-        if (fenceMatch) {
-            const marker = fenceMatch[1];
-            const rest = fenceMatch[2];
-            if (!fenceChar) {
-                // CommonMark: backtick info strings cannot contain backticks.
-                if (marker[0] !== '`' || !rest.includes('`')) {
-                    fenceChar = marker[0];
-                    fenceLen = marker.length;
-                    continue;
-                }
-            } else if (marker[0] === fenceChar && marker.length >= fenceLen && rest.trim() === '') {
-                fenceChar = '';
-                fenceLen = 0;
-                continue;
-            }
-        }
-        if (fenceChar)
+        if (fenced) {
+            if (closesFence(line, fenced)) fenced = null;
             continue;
+        }
+        fenced = openFence(line);
+        if (fenced) continue;
         const t = line.trim();
         if (i > mathEnd) {
             mathClose = '';

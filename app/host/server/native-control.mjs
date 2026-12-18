@@ -11,7 +11,7 @@ import { join, resolve, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withoutDraftLayer, resolveDrafter, validateNativeSettings } from './native-settings.mjs';
 import { resourceSettings, reserveChoice } from './native-resources.mjs';
-import { USER_KEY, capture as captureUserArgs, merge as mergeUserArgs, setFlag as setUserFlag } from './native-user-args.mjs';
+import { USER_KEY, capture as captureUserArgs, contextForDrafter, merge as mergeUserArgs, setFlag as setUserFlag } from './native-user-args.mjs';
 import { venvPython } from './python-resolver.mjs';
 import { markPictures, runtimeVision } from './native-vision.mjs';
 import { sourceServerEnvironment } from './control-runtime.mjs';
@@ -445,7 +445,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     job.summary='Downloading the MTP drafter…';emit();
     const native = argFlagValue(config.args, '--native');
     try{
-      await install(job,{family:fam.family,model:size.model,drafter:'mtp',vision:args.vision??(config.vision?'yes':'no'),...(native?{gguf_dir:dirname(native)}:{})});
+      await install(job,{family:fam.family,model:size.model,drafter:'mtp',context:contextForDrafter(args.context,config),vision:args.vision??(config.vision?'yes':'no'),...(native?{gguf_dir:dirname(native)}:{})});
       const layer = argFlagValue(config.args, '--mtp');
       if(layer&&!existsSync(join(layer,'experts.bin'))&&!existsSync(join(dirname(layer),'mtp-q2_0.gguf'))){if(job.state==='running'){job.drafterNote=MTP_OFFLINE_NOTE;emit();}return false;}
       return true;

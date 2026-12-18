@@ -359,6 +359,36 @@ namespace cli_num = strata::program::generate_numeric;
 
 inline bool env_is_set(const char* k) noexcept { return env_cfg::env_is_set(k); }
 inline bool env_eq1(const char* k) noexcept { return env_cfg::env_eq1(k); }
+
+#if defined(STRATA_HAVE_DFLASH2)
+static void df2_prefetch_ple(strata::core::SessionState& ss, int32_t anchor, const int32_t* drafts, int n_drafts) {
+    using namespace strata::kernels;
+#if defined(__linux__)
+    static const bool grouped = env_eq1("STRATA_DF2_PLE_BLOCK_READAHEAD");
+    if (grouped && n_drafts > 0 && n_drafts <= strata::core::Dflash2Drafter::kDrafts) {
+        // Citron's block read-ahead, using Strata's exact PLE keys and existing grouped tickets.
+        constexpr size_t kRows = strata::core::Dflash2Drafter::kRows;
+        int32_t tokens[kRows];
+        uint32_t rows[kRows * PLE_N_HEADS];
+        tokens[0] = anchor;
+        std::copy_n(drafts, n_drafts, tokens + 1);
+        ss.ple.table->prefetch_verify_window(tokens, 1u + n_drafts, ss.ple_prev, ss.ple.consts,
+                                            rows, PlePredecessors::Chained, true);
+        return;
+    }
+#endif
+    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+    for (int i = 0; i <= n_drafts; ++i) {
+        const int32_t tok = i == 0 ? anchor : drafts[i - 1];
+        uint32_t rows[PLE_N_HEADS];
+        ngram_rows(&tok, prev, 1, ss.ple.consts, rows);
+        prev[0] = prev[1];
+        prev[1] = tok;
+        ss.ple.table->prefetch_rows(rows);
+    }
+}
+#endif
+
 inline bool env_set_ne0(const char* k) noexcept { return env_cfg::env_set_ne0(k); }
 inline bool env_set_nonempty_ne0(const char* k) noexcept { return env_cfg::env_set_nonempty_ne0(k); }
 inline bool env_default_on(const char* k) noexcept { return env_cfg::env_default_on(k); }
@@ -24350,16 +24380,7 @@ int main(int argc, char** argv) {
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
                     for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
-                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                    auto pf = [&](int32_t tok) {
-                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                        strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
-                        prev[0] = prev[1];
-                        prev[1] = tok;
-                        ss.ple.table->prefetch_rows(rows16);
-                    };
-                    pf(outv[(size_t) a_]);
-                    for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
+                    df2_prefetch_ple(ss, outv[(size_t) a_], drafts.data(), n_pf);
                 }
                 return true;
             };
@@ -26795,16 +26816,7 @@ int main(int argc, char** argv) {
                         else if (o.spec_min_p > 0.0 && dprob[(size_t) t - 1] < (float) o.spec_min_p) break;
                         ++n_pf;
                     }
-                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                    auto pf = [&](int32_t tok) {
-                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                        strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
-                        prev[0] = prev[1];
-                        prev[1] = tok;
-                        ss.ple.table->prefetch_rows(rows16);
-                    };
-                    pf(outv[(size_t) a_]);
-                    for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
+                    df2_prefetch_ple(ss, outv[(size_t) a_], drafts.data(), n_pf);
                 }
                 return true;
             }

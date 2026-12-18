@@ -3,6 +3,7 @@
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/program/terminal_verify_commit.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/df2_calibrated_prefix.hpp"
 #include "strata/spec/mtp_fixed_t3.hpp"
 #include "strata/spec/mtp_no_unused_prob.hpp"
 #include "strata/spec/mtp_lookup_handoff.hpp"
@@ -488,6 +489,75 @@ bool terminal_commit_checks() {
     CHECK(terminal_verify_commit(true, 2, 1, 1, static_cast<int*>(nullptr), stop).reason == TerminalVerifyStop::None);
     return true;
 }
+bool df2_calibrated_prefix_checks() {
+    using strata::spec::Df2CalibratedPrefix;
+    Df2CalibratedPrefix low, high;
+    CHECK(!low.load_costs("1"));
+    CHECK(!low.load_costs("1,0"));
+    CHECK(!low.load_costs("1,nan"));
+    CHECK(!low.load_costs("1,inf"));
+    CHECK(!low.load_costs("1,2,"));
+    CHECK(!low.load_costs("1,2,3,4,5,6,7,8,9"));
+    CHECK(low.load_costs("1,1.16,1.25,1.31,1.5,1.7,2,2.3"));
+    CHECK(high.load_costs("1,1.16,1.25,1.31,1.5,1.7,2,2.3"));
+    const float misses[] = {.06f,.73f,.73f,.73f,.73f,.73f,.73f};
+    const float hits[] = {.96f,.96f,.96f,.96f,.96f,.96f,.96f};
+    for (int i = 0; i < 12; ++i) {
+        CHECK(low.choose(6, misses) == 6);
+        low.observe(6, 0, misses);
+        CHECK(high.choose(6, hits) == 6);
+        high.observe(6, 5, hits);
+    }
+    CHECK(low.probability(.73f) == double(.73f)); // after rejection, there is no observation for later drafts
+    CHECK(low.choose(6, misses) == 1);
+    CHECK(high.choose(6, hits) == 6);
+    CHECK(high.choose(3, hits) <= 3);
+    CHECK(low.choose(1, misses) == 1);
+    CHECK(low.choose(9, misses) == 9);
+    const float invalid[] = {.1f, std::numeric_limits<float>::quiet_NaN()};
+    const float outside[] = {.1f, 1.1f};
+    CHECK(low.choose(3, invalid) == 3);
+    CHECK(low.choose(3, outside) == 3);
+    CHECK(low.choose(2, nullptr) == 2);
+    low.observe(6, 5, nullptr);
+    low.observe(2, -1, misses);
+    low.observe(6, 6, misses);
+    CHECK(low.rounds() == 12);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(low.choose(6, misses) == 1);
+        low.observe(1, 0, misses);
+    }
+    CHECK(low.choose(6, misses) == 6); // keep sampling baseline even if width 1 is usually chosen
+    low.observe(6, 0, misses);
+    CHECK(low.choose(6, misses) == 1);
+    CHECK(low.load_costs("1,1.3"));
+    CHECK(low.rounds() == 0);
+    CHECK(low.choose(6, misses) == 6);
+
+    // Fixed target replay independent of the window policy: a poor drafter
+    // rejects the first proposal and the target always emits one correction.
+    Df2CalibratedPrefix replay;
+    CHECK(replay.load_costs("1,1.16,1.25,1.31,1.5,1.7"));
+    unsigned candidate_rows = 0;
+    std::vector<uint32_t> reference, actual;
+    uint32_t ref_seed = 8, actual_seed = 8;
+    auto next = [](uint32_t token) { return token * 1664525u + 1013904223u; };
+    for (int i = 0; i < 256; ++i) {
+        reference.push_back(ref_seed = next(ref_seed));
+        const int w = replay.choose(6, misses);
+        candidate_rows += w;
+        const auto target = next(actual_seed);
+        const auto proposed = target ^ 1u; // known rejection
+        const int accepted = w > 1 && proposed == target ? 1 : 0;
+        CHECK(accepted == 0);
+        actual.push_back(actual_seed = target);
+        replay.observe(w, accepted, misses);
+    }
+    CHECK(reference == actual);
+    CHECK(candidate_rows == 396); // 12 warm-up rounds plus 16 baseline probes
+    return true;
+}
+
 bool score_checks() {
     std::string err;
     std::unique_ptr<FILE, int (*)(FILE*)> out(std::tmpfile(), &std::fclose);
@@ -528,7 +598,7 @@ int main() {
     if (!fs::create_directory(dir)) return 1;
     const auto path = (dir / "test.bin").string();
     const bool ok = profile_checks(path) && tied_profile_ranking() && sparse_profile_ranking() && distill_checks(path) && score_checks() && fixed_t3_checks() && mtp_unused_prob_checks() && window_checks() && q4_sampling_checks() && mtp_lookup_handoff_checks() &&
-                    mtp_lookup_replay_checks() && wide_lookup_chain_checks() && terminal_commit_checks();
+                    mtp_lookup_replay_checks() && wide_lookup_chain_checks() && terminal_commit_checks() && df2_calibrated_prefix_checks();
     fs::remove_all(dir);
     return ok ? 0 : 1;
 }

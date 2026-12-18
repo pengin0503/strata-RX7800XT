@@ -59,6 +59,7 @@ jobs:
           PYTHONPATH=tools python3 -m unittest -v tools.test_strata_hetero_vulkan \
             tools.test_strata_mixed_native_config tools.test_swift_mixed_stage_plan
           PYTHONPATH=terminal python3 -m unittest discover -s terminal/tests/terminal -p 'test_upstream_draft_pack_dir.py' -v
+          PYTHONPATH=terminal:terminal/tests/terminal python3 -m unittest -v test_drafting_selected_card test_engine_component.SelectedHipPackage test_shape_prune_pin
 
   host-cmake:
     name: Swift q4_lite CMake and CTest

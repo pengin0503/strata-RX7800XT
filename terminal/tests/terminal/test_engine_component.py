@@ -420,6 +420,45 @@ class Rx6000Package(unittest.TestCase):
         self.assertIn("Ask for the RX 6000 build.", str(caught.exception))
 
 
+@unittest.skipIf(NO_HIP or WINDOWS, "uses Linux KFD topology")
+class SelectedHipPackage(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.rdna3 = make_package(self.root, backend="hip", version="0.1.83", archs=("gfx1101",))
+        self.rdna4 = make_package(self.root, backend="hip", version="0.1.84", archs=("gfx1201",))
+        cards = [{"index": 0, "arch": "gfx1201", "vram_gb": 32}, {"index": 1, "arch": "gfx1101", "vram_gb": 16}]
+        for patch in (mock.patch.object(ec, "hip_cards_present", return_value=cards),
+                      mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201", "gfx1101"]),
+                      mock.patch.dict(os.environ, {"HIP_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": ""})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def path(self, **config):
+        return Path(ec.expand("component:strata-engine", {"backend": "hip", **config}, root=self.root)).parent
+
+    def test_selected_card_wins_over_newer_engine_for_another_card(self):
+        with NoNetwork():
+            self.assertEqual(self.path(gpu=1), self.rdna3)
+            self.assertEqual(self.path(gpu=0), self.rdna4)
+            self.assertEqual(self.path(), self.rdna4)
+
+    def test_visibility_and_ordinal_are_respected(self):
+        self.assertEqual(self.path(gpu=0, hip_ordinal=1), self.rdna3)
+        self.assertEqual(self.path(gpu=0, env={"HIP_VISIBLE_DEVICES": "1"}), self.rdna3)
+        self.assertEqual(self.path(gpu=1, env={"HIP_VISIBLE_DEVICES": "0"}), self.rdna4)
+        # An opaque ROCR remap gives no safe physical index mapping.
+        self.assertEqual(self.path(gpu=1, env={"ROCR_VISIBLE_DEVICES": "GPU-unknown"}), self.rdna4)
+
+    def test_compatible_engine_must_cover_every_selected_hip_card(self):
+        with self.assertRaises(ec.EngineMissing):
+            self.path(gpu=[0, 1])
+        self.rdna3.joinpath(ec.MANIFEST).unlink()
+        with self.assertRaises(ec.EngineMissing):
+            self.path(gpu=1)
+
+
 class NeverAcquires(unittest.TestCase):
     """The lookup, the status report and the CLI work with the network and process creation unavailable."""
 

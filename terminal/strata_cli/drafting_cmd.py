@@ -38,8 +38,8 @@ def add_parser(sp) -> None:
         one.add_argument("--output", choices=("human", "json", "jsonl"), default="human")
 
 
-def _hardware(engine_backend: str | None = None) -> tuple[str | None, list[str]]:
-    return drafting.hardware_for(engine_backend)   # #5109: the config's card family on a mixed NVIDIA + AMD computer, else detect_hardware()
+def _hardware(config: dict | str | None = None) -> tuple[str | None, list[str]]:
+    return drafting.hardware_for(config) if isinstance(config, str) else drafting.hardware_of_config(config)
 
 
 def _split_expected(cfg: dict, args: list, unloading: bool = False) -> bool:
@@ -114,7 +114,7 @@ def _inputs(a) -> dict:
         if data is None:
             from strata_cli.launch.catalog import Catalog
             data = Catalog().data_dir()
-    backend, archs = _hardware(cfg.get("backend"))
+    backend, archs = _hardware(cfg)
     args = cfg.get("args") or []
     model_name = cfg.get("model_name") or _planned_model_name(a)
     mode = a.mode if a.mode else cfg.get("drafting")

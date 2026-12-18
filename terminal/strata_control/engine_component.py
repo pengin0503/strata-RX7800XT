@@ -962,6 +962,41 @@ def cuda_archs_present(environ=None) -> list[str]:
     return found
 
 
+def cuda_archs_of(devices) -> list[str] | None:
+    """Resolve configured physical NVIDIA indices, without shifting past unreadable rows (#9717/#9718)."""
+    if not devices or any(type(index) is not int or index < 0 for index in devices):
+        return None
+    table: dict[int, str | None] = {}
+    for line in _smi_query("index,compute_cap"):
+        index, _, cap = line.partition(",")
+        index = index.strip()
+        if not re.fullmatch(r"[0-9]{1,10}", index):
+            continue
+        key = int(index)
+        match = _COMPUTE_CAP_RE.fullmatch(cap.strip())
+        table[key] = (f"sm_{match.group(1)}{match.group(2)}" if match and key not in table else None)
+    selected = [table.get(index) for index in devices]
+    return selected if all(selected) else None
+
+
+def cuda_devices_of_config(cfg) -> list[int] | None:
+    """The explicit physical device list, or the non-Off saved roles when no list is present."""
+    if not isinstance(cfg, dict):
+        return None
+    from strata_control import gpu_roles
+    raw = cfg.get("gpu")
+    if raw is None or raw == "" or raw == [] or raw == ():
+        roles, _ = gpu_roles.saved_roles(cfg)
+        if roles is None:
+            return None
+        return gpu_roles.engine_order(roles) or None
+    items = raw if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    words = [str(value).strip() for value in items]
+    if not words or any(not re.fullmatch(r"[0-9]+", word) or len(word) > 10 for word in words):
+        return None
+    return [int(word) for word in words]
+
+
 def hip_archs_present(kfd_root: str | None = None) -> list[str]:
     """``gfxNNNN`` for each AMD GPU the Linux kernel driver lists (``gfx_target_version`` is MMmmss: gfx1201 = 120001,
     gfx1103 = 110003, gfx90a = 90010); Windows: from the display adapters' PCI ids (integrated Radeons left out); empty when
@@ -1379,6 +1414,27 @@ def hip_main_arch(cards: list[dict], environ=None) -> str:
     return _gfx_base(best["arch"])
 
 
+def configured_hip_archs(cfg: dict, cards: list[dict]) -> list[str]:
+    """Physical architectures reliably named by the start's HIP selection (empty if ambiguous)."""
+    env = cfg.get("env")
+    env = env if isinstance(env, dict) else {}
+    # ROCR may hide/reorder before HIP applies its indices; a UUID is also
+    # not an index. Do not infer a physical card through an opaque remap.
+    if str(env.get("ROCR_VISIBLE_DEVICES", os.environ.get("ROCR_VISIBLE_DEVICES", ""))).strip():
+        return []
+    devices = cuda_devices_of_config(cfg)
+    if "HIP_VISIBLE_DEVICES" in env:
+        devices = cuda_devices_of_config({"gpu": str(env["HIP_VISIBLE_DEVICES"])})
+    elif len(devices or ()) <= 1 and cfg.get("hip_ordinal") not in (None, ""):
+        devices = cuda_devices_of_config({"gpu": cfg["hip_ordinal"]}) or devices
+    elif not devices:
+        devices = cuda_devices_of_config({"gpu": os.environ.get("HIP_VISIBLE_DEVICES")})
+    table = {card["index"]: _gfx_base(card["arch"]) for card in cards if card.get("arch") and "index" in card}
+    if not devices or any(not table.get(index) for index in devices):
+        return []
+    return list(dict.fromkeys(table[index] for index in devices))
+
+
 def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
     """The plain sentence for an AMD engine that has code for other cards than this computer's (a tester build for another card)."""
     if here and all(a in NO_PACKAGE_HIP for a in here):      # asking for "the RX 6000 build" would send the person to one that does not exist
@@ -1403,7 +1459,8 @@ def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
 
 
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,
-            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID) -> EngineComponent:
+            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID,
+            hip_config: dict | None = None) -> EngineComponent:
     """The engine to start on this machine, or `EngineMissing` / `EngineIntegrityError`. Never downloads, never creates
     the folder. `full=True` hashes every file (a start does); the default is the quick check the listings use."""
     base = root or components_dir()
@@ -1427,6 +1484,10 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
         hip_here = hip_archs_from_pci()
     hip_cards = hip_cards_present() if wanted == "hip" else []
     hip_main = hip_main_arch(hip_cards) if wanted == "hip" else ""
+    hip_selected = configured_hip_archs(hip_config, hip_cards) if hip_config and wanted == "hip" and target.startswith("linux-") else []
+    hip_required = set(hip_selected)
+    if hip_selected:
+        hip_main, hip_here = hip_selected[0], hip_selected
     hip_here_base = set(hip_counted(hip_here, main=hip_main))            # the discrete cards; the iGPU only when it is the only one or explicitly selected (#6650)
     have_runtime = runtime if runtime is not None else runtime_version()
     for item in found:
@@ -1449,7 +1510,9 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
             reasons.append(f"{label} has code for {', '.join(item.cuda_archs)}, this PC's GPU is "
                            f"{', '.join(archs_here)}")
             continue
-        if item.hip_archs and hip_here_base and not ({a.split(":", 1)[0].lower() for a in item.hip_archs} & hip_here_base):
+        hip_built = {_gfx_base(a) for a in item.hip_archs}
+        if hip_built and ((hip_required and not hip_required.issubset(hip_built)) or
+                          (not hip_required and hip_here_base and not (hip_built & hip_here_base))):
             reasons.append(f"{label} has code for {', '.join(item.hip_archs)}, this PC's GPU is "
                            f"{', '.join(hip_here)}")
             arch_blocked.append(item)
@@ -1526,12 +1589,12 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
         if shape is None:
             raise EngineMissing(f"the run config names an unknown component {name!r}", root or components_dir())
         try:                                              # the engine of a model shape: its own folder, never the Strata engine's
-            return str(resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name).exe)
+            return str(resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name, hip_config=cfg).exe)
         except EngineIntegrityError:
             raise
         except EngineMissing as exc:
             raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title")) from None
-    return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full).exe)
+    return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, hip_config=cfg).exe)
 
 
 def status(root: Path | None = None, *, backend: str | None = None, full: bool = False) -> dict:

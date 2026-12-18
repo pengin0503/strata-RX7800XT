@@ -93,6 +93,7 @@
 #include "strata/platform/home_cpus.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/swift_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -164,6 +165,7 @@
 #include "strata/core/phase_sampling.hpp"
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/df2_calibrated_prefix.hpp"
 #include "strata/spec/mtp_lookup_handoff.hpp"
 #include "strata/spec/wide_lookup_chain.hpp"
 #include "strata/spec/mtp_no_unused_prob.hpp"
@@ -263,7 +265,6 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include "strata/mixed_split/front_handoff.hpp"
 #include "strata/mixed_split/front_link.hpp"
 #include "strata/kernels/gfx_arch.hpp"
-#include "strata/kernels/cpu/swift_layout.hpp"
 #include "strata/mixed_split/front_placement.hpp"
 #include "strata/mixed_split/front_runner.hpp"
 #include "strata/mixed_split/front_session.hpp"
@@ -363,6 +364,7 @@ inline bool env_eq1(const char* k) noexcept { return env_cfg::env_eq1(k); }
 #if defined(STRATA_HAVE_DFLASH2)
 static void df2_prefetch_ple(strata::core::SessionState& ss, int32_t anchor, const int32_t* drafts, int n_drafts) {
     using namespace strata::kernels;
+    if (!ple_prefetch_enabled()) return;
 #if defined(__linux__)
     static const bool grouped = env_eq1("STRATA_DF2_PLE_BLOCK_READAHEAD");
     if (grouped && n_drafts > 0 && n_drafts <= strata::core::Dflash2Drafter::kDrafts) {
@@ -26149,8 +26151,7 @@ int main(int argc, char** argv) {
             const int64_t posrec[2] = {pos, tok};
             if (std::fwrite(posrec, sizeof posrec, 1, final_r) != 1 ||
                 std::fwrite(final_r_host.data(), sizeof(float), final_r_host.size(), final_r) != final_r_host.size()) {
-                std::fprintf(stderr, "strata generate: cannot write final_r at position %lld
-", (long long) pos);
+                std::fprintf(stderr, "strata generate: cannot write final_r at position %lld\n", (long long) pos);
                 return 1;
             }
         }
@@ -26169,15 +26170,13 @@ int main(int argc, char** argv) {
         // ---- the ladder for THIS position, in the order `session_loop` filled it: layer 0 first.
         if (layer_dump != nullptr &&
             std::fwrite(layer_stage, sizeof(float), layer_floats, layer_dump) != layer_floats) {
-            std::fprintf(stderr, "strata generate: cannot write layer dump at position %lld
-", (long long) pos);
+            std::fprintf(stderr, "strata generate: cannot write layer dump at position %lld\n", (long long) pos);
             return 1;
         }
         if (half_dump != nullptr) {
             const size_t half_floats = (size_t) g.n_layers * (size_t) half_stride;
             if (std::fwrite(half_stage, sizeof(float), half_floats, half_dump) != half_floats) {
-                std::fprintf(stderr, "strata generate: cannot write half dump at position %lld
-", (long long) pos);
+                std::fprintf(stderr, "strata generate: cannot write half dump at position %lld\n", (long long) pos);
                 return 1;
             }
         }
@@ -26859,6 +26858,29 @@ int main(int argc, char** argv) {
                 terminal_commit_mode = *e - '0';
         }
 #endif
+        strata::spec::Df2CalibratedPrefix df2_prefix;
+        bool df2_prefix_on = false;
+#if defined(STRATA_HAVE_DFLASH2) && defined(STRATA_USE_HIP) && defined(__linux__)
+        if (const char* costs = std::getenv("STRATA_DF2_CITRON_WINDOW_MS"); costs && costs[0]) {
+            if (spec_uses_df2 && native_pack && !multi_gpu && stages.empty() && !peer.valid() && o.batch == 0 &&
+                o.pipeline_windows < 2 && !ss.alesha_loop &&
+                strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g) &&
+                sp.greedy && !cli_phase.enabled && !phase_id && t_cycle.empty() && follow.empty() &&
+                o.spec_oracle.empty() && o.spec_corrupt <= 0 && o.lookup_chain == 0 && o.suffix_draft == 0 &&
+                o.adapt_swaps == 0 && drive.d.remote_count == 0 && S_mtp >= 2 &&
+                df2_prefix.load_costs(costs) && S_mtp <= df2_prefix.widths()) {
+                cudaDeviceProp prop{};
+                const auto rc = cudaGetDeviceProperties(&prop, ver.device());
+                if (rc != cudaSuccess) (void) cudaGetLastError();
+                df2_prefix_on = rc == cudaSuccess && prop.warpSize == 32 &&
+                    strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+            }
+            std::fprintf(stderr, "strata: Swift Citron DFlash2 window: %s\n",
+                         df2_prefix_on ? "active (narrowing only after 12 observed rounds)"
+                                       : "inactive (requires solo greedy gfx1101 Swift and measured costs for every width)");
+        }
+#endif
+        int64_t df2_prefix_shortened = 0;
         strata::program::TerminalVerifyCommit terminal_commit;
         int terminal_width = 0, terminal_kept = 0;
         int64_t terminal_before = 0;
@@ -26952,6 +26974,9 @@ int main(int argc, char** argv) {
             // full window can overrun)
             const int room = strata::spec::verify_room(win_cap, p, o.max_context);
             T = std::min(T, room);
+            const int df2_baseline_t = T;
+            if (df2_prefix_on && !first_window)
+                T = df2_prefix.choose(T, dwin.data());
             if (chain_wide && !first_window && !from_sfx)
                 T = std::min(T, 1 + generation.generated);
             // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
@@ -27129,6 +27154,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             ++rounds;
+            if (df2_prefix_on && !initial_round)
+                df2_prefix_shortened += T < df2_baseline_t;
             drafts_total += T - 1;
             drafts_ok += a;
             ++accepted_hist[(size_t) a];
@@ -27176,6 +27203,8 @@ int main(int argc, char** argv) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
+            if (df2_prefix_on && !initial_round && (int64_t) produced.size() < max_new)
+                df2_prefix.observe(T, a, dwin.data());
             if (gated_proposal && !initial_round) source_policy.observe_committed(from_sfx, from_sfx ? T : std::min(S_mtp, room), a, sfx_match);
             if (gated_proposal && !initial_round && timed_round)   // p has advanced: the window was p - a - 1 ..
                 source_policy.defer_cost(std::max<int64_t>(p - a - 2 + T, p + S_mtp), T, round_ms);
@@ -27248,6 +27277,9 @@ int main(int argc, char** argv) {
         if (!follow.empty())
             std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
                         (long long) follow_differ, (long long) follow_emitted);
+        if (df2_prefix_on)
+            std::fprintf(stderr, "strata: Swift Citron DFlash2 window: observed=%llu shortened=%lld\n",
+                         (unsigned long long) df2_prefix.rounds(), (long long) df2_prefix_shortened);
         if (o.spec_min_p > 0.0 || o.draft_conf > 0.0 || spec_cost) {   // (any rule that sets the width)
             std::printf("%-24s", "window sizes");
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
@@ -27428,8 +27460,7 @@ int main(int argc, char** argv) {
         const bool wrote_mx = std::fwrite(mx.data(), sizeof(float), mx.size(), mf) == mx.size();
         const bool closed_mx = std::fclose(mf) == 0;
         if (!wrote_mx || !closed_mx) {
-            std::fprintf(stderr, "strata generate: short write to %s
-", o.dump_mixed.c_str());
+            std::fprintf(stderr, "strata generate: short write to %s\n", o.dump_mixed.c_str());
             return 1;
         }
         double s2 = 0, mag = 0;
@@ -27456,8 +27487,7 @@ int main(int argc, char** argv) {
                               std::fwrite(R.data(), sizeof(float), R.size(), rf) == R.size();
         const bool closed_rf = std::fclose(rf) == 0;
         if (!wrote_rf || !closed_rf) {
-            std::fprintf(stderr, "strata generate: short write to %s
-", o.dump_residual.c_str());
+            std::fprintf(stderr, "strata generate: short write to %s\n", o.dump_residual.c_str());
             return 1;
         }
         double mag = 0, mx = 0;

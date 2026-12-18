@@ -219,17 +219,39 @@ def detect_hardware() -> tuple[str | None, list[str]]:
 _FAMILY_ARCH_PREFIX = {"cuda": "sm_", "hip": "gfx"}
 
 
-def hardware_for(engine_backend: str | None) -> tuple[str | None, list[str]]:
-    """#5109: detect_hardware() for a start whose config names its engine family (cfg["backend"]).  On a computer with an NVIDIA card beside the AMD
-    card the engine serves from, detect_hardware() answers "cuda" with the NVIDIA card first, so the drafter's support line, card class and
-    confidence were the idle NVIDIA card's.  The config's family wins, and only its own cards' architectures are kept (in detect_hardware's order).
-    Without a known family (or for one whose cards are not named here): detect_hardware() unchanged."""
+def hardware_for(engine_backend: str | None, devices: Any = None) -> tuple[str | None, list[str]]:
+    """Use the configured vendor and NVIDIA physical indices, falling back atomically when inventory is incomplete."""
     backend, archs = detect_hardware()
     want = str(engine_backend or "").strip().lower()
     prefix = _FAMILY_ARCH_PREFIX.get(want)
+    chosen = None
+    if devices and (want == "cuda" or (not want and backend == "cuda")):
+        from strata_control import engine_component
+        chosen = engine_component.cuda_archs_of(devices)
     if not prefix:
+        if chosen is not None:
+            return backend, chosen + [arch for arch in archs if not str(arch).lower().startswith("sm_")]
         return backend, archs
-    return want, [a for a in archs if str(a).lower().startswith(prefix)]
+    return want, chosen if chosen is not None else [arch for arch in archs if str(arch).lower().startswith(prefix)]
+
+
+def hardware_of_config(cfg: Any, gpus: Any = None) -> tuple[str | None, list[str]]:
+    """Prefer a launch's explicit device selection to the saved config."""
+    from strata_control import engine_component
+    cfg = cfg if isinstance(cfg, dict) else {}
+    if isinstance(gpus, dict):
+        run = {**cfg, **{name: gpus[name] for name in ("gpu", "gpu_roles", "gpu_cards") if name in gpus}}
+    else:
+        run = {**cfg, "gpu": gpus} if gpus else cfg
+    env = cfg.get("env")
+    if isinstance(env, dict) and "CUDA_VISIBLE_DEVICES" in env:
+        # child_env applies these values after the saved GPU list.
+        run = {"gpu": str(env["CUDA_VISIBLE_DEVICES"])}
+    devices = engine_component.cuda_devices_of_config(run)
+    want = cfg.get("backend")
+    if str(want or "").lower() not in ("", "cuda"):
+        devices = None
+    return hardware_for(want, devices) if devices else hardware_for(want)
 
 
 def hardware_support(backend: str | None, archs: Any = None, model_name: str | None = None) -> Support:

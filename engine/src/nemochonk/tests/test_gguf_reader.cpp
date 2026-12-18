@@ -1,0 +1,757 @@
+#include "nemochonk_test_util.hpp"
+#include "nemochonk_gguf_reader.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using namespace strata::nemochonk;
+
+int g_failures = 0;
+
+void check(bool cond, const char* expr, int line) {
+  if (!cond) {
+    std::cerr << "[FAIL] line " << line << ": " << expr << "\n";
+    ++g_failures;
+  }
+}
+
+#undef CHECK
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+using strata::nemochonk::test_util::ScopedTempDir;
+
+void write_bytes_to_file(const std::string& path, const std::vector<uint8_t>& data) {
+  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+  if (!data.empty()) {
+    ofs.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+  }
+  ofs.flush();
+}
+
+void push_u8(std::vector<uint8_t>& b, uint8_t v) { b.push_back(v); }
+
+void push_u16(std::vector<uint8_t>& b, uint16_t v) {
+  b.push_back(static_cast<uint8_t>(v & 0xFFU));
+  b.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+}
+
+void push_u32(std::vector<uint8_t>& b, uint32_t v) {
+  for (unsigned i = 0; i < 4; ++i) {
+    b.push_back(static_cast<uint8_t>((v >> (8U * i)) & 0xFFU));
+  }
+}
+
+void push_i32(std::vector<uint8_t>& b, int32_t v) {
+  push_u32(b, static_cast<uint32_t>(v));
+}
+
+void push_u64(std::vector<uint8_t>& b, uint64_t v) {
+  for (unsigned i = 0; i < 8; ++i) {
+    b.push_back(static_cast<uint8_t>((v >> (8U * i)) & 0xFFU));
+  }
+}
+
+void push_f32(std::vector<uint8_t>& b, float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(float));
+  push_u32(b, bits);
+}
+
+void push_f64(std::vector<uint8_t>& b, double v) {
+  uint64_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(double));
+  push_u64(b, bits);
+}
+
+void push_gguf_string(std::vector<uint8_t>& b, std::string_view s) {
+  push_u64(b, static_cast<uint64_t>(s.size()));
+  for (char c : s) {
+    b.push_back(static_cast<uint8_t>(c));
+  }
+}
+
+void pad_to_alignment(std::vector<uint8_t>& b, uint64_t alignment) {
+  const uint64_t rem = static_cast<uint64_t>(b.size()) % alignment;
+  if (rem != 0ULL) {
+    const uint64_t pad = alignment - rem;
+    b.insert(b.end(), static_cast<size_t>(pad), uint8_t{0});
+  }
+}
+
+struct SyntheticTensorDef {
+  std::string name;
+  std::vector<uint64_t> dims;
+  uint32_t ggml_type_id = 0;
+  std::vector<uint8_t> payload;
+};
+
+// Writes a complete synthetic GGUF v2 or v3 binary file with typed KV metadata,
+// 32-byte (or custom) aligned tensor data section, and tensor payloads.
+std::vector<uint8_t> build_synthetic_gguf(
+    uint32_t version,
+    uint64_t alignment,
+    const std::vector<std::vector<uint8_t>>& encoded_kvs,
+    const std::vector<SyntheticTensorDef>& tensors) {
+  std::vector<uint8_t> buf;
+  push_u32(buf, kGgufMagic);
+  push_u32(buf, version);
+  push_u64(buf, static_cast<uint64_t>(tensors.size()));
+  push_u64(buf, static_cast<uint64_t>(encoded_kvs.size()));
+
+  for (const auto& kv : encoded_kvs) {
+    buf.insert(buf.end(), kv.begin(), kv.end());
+  }
+
+  // Compute aligned relative offsets for each tensor in the data section.
+  std::vector<uint64_t> rel_offsets;
+  rel_offsets.reserve(tensors.size());
+  uint64_t cur_off = 0ULL;
+  for (const auto& t : tensors) {
+    rel_offsets.push_back(cur_off);
+    cur_off += static_cast<uint64_t>(t.payload.size());
+    const uint64_t rem = cur_off % alignment;
+    if (rem != 0ULL) {
+      cur_off += (alignment - rem);
+    }
+  }
+
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    const auto& t = tensors[i];
+    push_gguf_string(buf, t.name);
+    push_u32(buf, static_cast<uint32_t>(t.dims.size()));
+    for (uint64_t d : t.dims) {
+      push_u64(buf, d);
+    }
+    push_u32(buf, t.ggml_type_id);
+    push_u64(buf, rel_offsets[i]);
+  }
+
+  pad_to_alignment(buf, alignment);
+
+  for (const auto& t : tensors) {
+    buf.insert(buf.end(), t.payload.begin(), t.payload.end());
+    pad_to_alignment(buf, alignment);
+  }
+  return buf;
+}
+
+std::vector<uint8_t> make_kv_string(std::string_view k, std::string_view v) {
+  std::vector<uint8_t> b;
+  push_gguf_string(b, k);
+  push_u32(b, static_cast<uint32_t>(GgufValueType::String));
+  push_gguf_string(b, v);
+  return b;
+}
+
+std::vector<uint8_t> make_kv_u16(std::string_view k, uint16_t v) {
+  std::vector<uint8_t> b;
+  push_gguf_string(b, k);
+  push_u32(b, static_cast<uint32_t>(GgufValueType::Uint16));
+  push_u16(b, v);
+  return b;
+}
+
+std::vector<uint8_t> make_kv_u32(std::string_view k, uint32_t v) {
+  std::vector<uint8_t> b;
+  push_gguf_string(b, k);
+  push_u32(b, static_cast<uint32_t>(GgufValueType::Uint32));
+  push_u32(b, v);
+  return b;
+}
+
+std::vector<uint8_t> make_kv_i32(std::string_view k, int32_t v) {
+  std::vector<uint8_t> b;
+  push_gguf_string(b, k);
+  push_u32(b, static_cast<uint32_t>(GgufValueType::Int32));
+  push_i32(b, v);
+  return b;
+}
+
+std::vector<uint8_t> make_kv_u64(std::string_view k, uint64_t v) {
+  std::vector<uint8_t> b;
+  push_gguf_string(b, k);
+  push_u32(b, static_cast<uint32_t>(GgufValueType::Uint64));
+  push_u64(b, v);
+  return b;
+}
+
+std::vector<uint8_t> make_kv_f32(std::string_view k, float v) {
+  std::vector<uint8_t> b;
+  push_gguf_string(b, k);
+  push_u32(b, static_cast<uint32_t>(GgufValueType::Float32));
+  push_f32(b, v);
+  return b;
+}
+
+std::vector<uint8_t> make_kv_f64(std::string_view k, double v) {
+  std::vector<uint8_t> b;
+  push_gguf_string(b, k);
+  push_u32(b, static_cast<uint32_t>(GgufValueType::Float64));
+  push_f64(b, v);
+  return b;
+}
+
+std::vector<uint8_t> make_kv_bool(std::string_view k, bool v) {
+  std::vector<uint8_t> b;
+  push_gguf_string(b, k);
+  push_u32(b, static_cast<uint32_t>(GgufValueType::Bool));
+  push_u8(b, v ? uint8_t{1} : uint8_t{0});
+  return b;
+}
+
+std::vector<uint8_t> make_kv_string_array(std::string_view k,
+                                          const std::vector<std::string>& vals) {
+  std::vector<uint8_t> b;
+  push_gguf_string(b, k);
+  push_u32(b, static_cast<uint32_t>(GgufValueType::Array));
+  push_u32(b, static_cast<uint32_t>(GgufValueType::String));
+  push_u64(b, static_cast<uint64_t>(vals.size()));
+  for (const auto& s : vals) {
+    push_gguf_string(b, s);
+  }
+  return b;
+}
+
+std::vector<uint8_t> make_kv_u32_array(std::string_view k, const std::vector<uint32_t>& vals) {
+  std::vector<uint8_t> b;
+  push_gguf_string(b, k);
+  push_u32(b, static_cast<uint32_t>(GgufValueType::Array));
+  push_u32(b, static_cast<uint32_t>(GgufValueType::Uint32));
+  push_u64(b, static_cast<uint64_t>(vals.size()));
+  for (uint32_t v : vals) {
+    push_u32(b, v);
+  }
+  return b;
+}
+
+uint64_t expected_packed_bytes(const QuantCodecRegistry& reg,
+                               std::string_view codec,
+                               uint64_t num_elems) {
+  if (auto p = primitive_dtype_bytes(codec)) {
+    return num_elems * (*p);
+  }
+  auto spec = reg.find(codec);
+  if (!spec) return 0ULL;
+  QuantFormatSpec unaligned = *spec;
+  unaligned.alignment_bytes = 1;
+  return packed_weight_bytes(num_elems, unaligned);
+}
+
+void test_valid_gguf_v3_and_v2_parsing(const ScopedTempDir& dir) {
+  QuantCodecRegistry reg;
+
+  std::vector<std::vector<uint8_t>> kvs;
+  kvs.push_back(make_kv_string("general.architecture", "nemochonk"));
+  kvs.push_back(make_kv_string("nemochonk.hybrid_pattern", kHybridPattern));
+  kvs.push_back(make_kv_u32("nemochonk.block_count", kNumSublayers));
+  kvs.push_back(make_kv_u32("nemochonk.embedding_length", kDim));
+  kvs.push_back(make_kv_u32("nemochonk.expert_count", kMoeNumRoutedExperts));
+  kvs.push_back(make_kv_u32("nemochonk.expert_used_count", kMoeTopK));
+  kvs.push_back(make_kv_f32("nemochonk.rope.freq_base", kRopeTheta));
+  kvs.push_back(make_kv_f64("nemochonk.wide_residual_retention", 0.999));
+  kvs.push_back(make_kv_bool("nemochonk.tied_embeddings", false));
+  kvs.push_back(make_kv_bool("nemochonk.shortcut_moe_pos1", true));
+  kvs.push_back(make_kv_u16("nemochonk.gdp_householder_order", 3U));
+  kvs.push_back(make_kv_i32("nemochonk.debug_signed", -42));
+  kvs.push_back(make_kv_u64("nemochonk.max_context", 1048576ULL));
+  kvs.push_back(make_kv_string_array("tokenizer.ggml.special_tokens", {"[THINK]", "[/THINK]"}));
+  kvs.push_back(make_kv_u32_array("nemochonk.sample_indices", {6U, 60U, 62U, 65U, 67U}));
+
+  // Tensors spanning BF16, FP16, Q8_0, MXFP4, Q4_K_M, IQ3_XS, IQ2_XXS
+  std::vector<SyntheticTensorDef> tensors;
+  auto add_tensor = [&](std::string name, std::vector<uint64_t> dims, uint32_t tid,
+                        std::string_view codec, uint8_t fill_byte) {
+    uint64_t elems = 1ULL;
+    for (uint64_t d : dims) elems *= d;
+    const uint64_t nbytes = expected_packed_bytes(reg, codec, elems);
+    SyntheticTensorDef td{};
+    td.name = std::move(name);
+    td.dims = std::move(dims);
+    td.ggml_type_id = tid;
+    td.payload.assign(static_cast<size_t>(nbytes), fill_byte);
+    if (!td.payload.empty()) {
+      td.payload.front() = static_cast<uint8_t>(fill_byte ^ 0x5AU);
+      td.payload.back() = static_cast<uint8_t>(fill_byte ^ 0xA5U);
+    }
+    tensors.push_back(std::move(td));
+  };
+
+  add_tensor("token_embd.weight", {32, 8}, 30U, "BF16", 0x11U);
+  add_tensor("blk.0.gdp_proj.weight", {32, 4}, 1U, "FP16", 0x22U);
+  add_tensor("blk.5.dsa_q.weight", {64, 4}, 8U, "Q8_0", 0x33U);
+  add_tensor("blk.6.ffn.exps.gate.weight", {64, 8}, 39U, "MXFP4", 0x44U);
+  add_tensor("blk.6.ffn_gate_shexp.weight", {256, 2}, 12U, "Q4_K_M", 0x55U);
+  add_tensor("blk.67.ffn_down_exps.weight", {256, 2}, 23U, "IQ3_XS", 0x66U);
+  add_tensor("blk.65.ffn_up_exps.weight", {256, 2}, 17U, "IQ2_XXS", 0x77U);
+
+  const auto bytes_v3 = build_synthetic_gguf(3U, 32ULL, kvs, tensors);
+  const std::string path_v3 = dir.file("valid_v3.gguf");
+  write_bytes_to_file(path_v3, bytes_v3);
+
+  GgufReader reader;
+  std::string err;
+  CHECK(reader.open_and_parse(path_v3, &err));
+  CHECK(err.empty());
+  CHECK(reader.is_parsed());
+  CHECK(reader.version() == 3U);
+  CHECK(reader.alignment() == 32ULL);
+  CHECK(reader.tensor_data_offset() % 32ULL == 0ULL);
+  CHECK(reader.kv_count() == kvs.size());
+  CHECK(reader.tensor_count() == tensors.size());
+
+  // Verify typed KV values
+  CHECK(reader.get_string("general.architecture") == std::optional<std::string>("nemochonk"));
+  CHECK(reader.get_string("nemochonk.hybrid_pattern") ==
+        std::optional<std::string>(std::string(kHybridPattern)));
+  CHECK(reader.get_u32("nemochonk.block_count") == std::optional<uint32_t>(72U));
+  CHECK(reader.get_u32("nemochonk.expert_count") == std::optional<uint32_t>(512U));
+  CHECK(reader.get_f32("nemochonk.rope.freq_base").has_value());
+  CHECK(std::fabs(*reader.get_f32("nemochonk.rope.freq_base") - 10000.0f) < 1e-4f);
+  CHECK(reader.get_bool("nemochonk.tied_embeddings") == std::optional<bool>(false));
+  CHECK(reader.get_bool("nemochonk.shortcut_moe_pos1") == std::optional<bool>(true));
+  CHECK(reader.get_u64("nemochonk.max_context") == std::optional<uint64_t>(1048576ULL));
+
+  const GgufValue* u16_kv = reader.get_kv("nemochonk.gdp_householder_order");
+  CHECK(u16_kv != nullptr && u16_kv->as_u16() == std::optional<uint16_t>(3U));
+  const GgufValue* signed_kv = reader.get_kv("nemochonk.debug_signed");
+  CHECK(signed_kv != nullptr && signed_kv->as_i32() == std::optional<int32_t>(-42));
+  const GgufValue* f64_kv = reader.get_kv("nemochonk.wide_residual_retention");
+  CHECK(f64_kv != nullptr && f64_kv->as_f64().has_value() &&
+        std::fabs(*f64_kv->as_f64() - 0.999) < 1e-9);
+
+  const GgufArray* str_arr = reader.get_array("tokenizer.ggml.special_tokens");
+  CHECK(str_arr != nullptr);
+  CHECK(str_arr->elem_type == GgufValueType::String);
+  CHECK(str_arr->elements.size() == 2U);
+  CHECK(str_arr->elements[0].as_string() != nullptr &&
+        *str_arr->elements[0].as_string() == "[THINK]");
+  CHECK(str_arr->elements[1].as_string() != nullptr &&
+        *str_arr->elements[1].as_string() == "[/THINK]");
+
+  const GgufArray* u32_arr = reader.get_array("nemochonk.sample_indices");
+  CHECK(u32_arr != nullptr && u32_arr->elements.size() == 5U);
+  CHECK(u32_arr->elements[4].as_u32() == std::optional<uint32_t>(67U));
+
+  // Verify tensor descriptors, codec resolution, alignment, warnings, and payload reads
+  for (const auto& expected : tensors) {
+    const GgufParsedTensor* got = reader.find_tensor(expected.name);
+    CHECK(got != nullptr);
+    if (!got) continue;
+    CHECK(got->dims == expected.dims);
+    CHECK(got->ggml_type_id == expected.ggml_type_id);
+    CHECK(got->byte_size == expected.payload.size());
+    CHECK(got->relative_offset % 32ULL == 0ULL);
+    CHECK(got->absolute_offset % 32ULL == 0ULL);
+
+    std::vector<uint8_t> raw;
+    CHECK(reader.read_tensor_bytes(expected.name, raw, &err));
+    CHECK(raw == expected.payload);
+  }
+
+  // Verify reasoning_quality_warning on IQ2_XXS vs IQ3_XS
+  const GgufParsedTensor* iq2 = reader.find_tensor("blk.65.ffn_up_exps.weight");
+  const GgufParsedTensor* iq3 = reader.find_tensor("blk.67.ffn_down_exps.weight");
+  CHECK(iq2 != nullptr && iq2->reasoning_quality_warning);
+  CHECK(iq3 != nullptr && !iq3->reasoning_quality_warning);
+
+  // Also verify GGUF v2 parses cleanly
+  const auto bytes_v2 = build_synthetic_gguf(2U, 32ULL, kvs, tensors);
+  const std::string path_v2 = dir.file("valid_v2.gguf");
+  write_bytes_to_file(path_v2, bytes_v2);
+  GgufReader reader_v2;
+  CHECK(reader_v2.open_and_parse(path_v2, &err));
+  CHECK(reader_v2.version() == 2U);
+  CHECK(reader_v2.tensor_count() == tensors.size());
+}
+
+void test_future_ggml_type_registration(const ScopedTempDir& dir) {
+  constexpr uint32_t kFutureTypeIdBlockGtq = 200U;
+  constexpr uint32_t kFutureTypeIdTernary = 201U;
+
+  QuantFormatSpec ternary_spec{};
+  ternary_spec.name = "Ternary_1_58b";
+  ternary_spec.block_size = 64;
+  ternary_spec.bits_per_weight_x1000 = 1585; // 1.585 bpw
+  ternary_spec.scale_bytes_per_block = 2;
+  ternary_spec.alignment_bytes = 64;
+  ternary_spec.supports_rdna3_gpu = true;
+  ternary_spec.supports_zen5_avx512 = true;
+  ternary_spec.reasoning_quality_safe = true;
+
+  QuantCodecRegistry temp_reg;
+  CHECK(temp_reg.register_codec(ternary_spec));
+
+  std::vector<std::vector<uint8_t>> kvs;
+  kvs.push_back(make_kv_string("general.architecture", "nemochonk"));
+
+  std::vector<SyntheticTensorDef> tensors;
+  {
+    SyntheticTensorDef t{};
+    t.name = "blk.60.ffn.exps.w1.weight";
+    t.dims = {64, 4}; // 256 elements
+    t.ggml_type_id = kFutureTypeIdBlockGtq;
+    t.payload.assign(static_cast<size_t>(expected_packed_bytes(temp_reg, "BlockGTQ_2_75b", 256ULL)),
+                     uint8_t{0xABU});
+    tensors.push_back(std::move(t));
+  }
+  {
+    SyntheticTensorDef t{};
+    t.name = "blk.67.ffn.exps.w2.weight";
+    t.dims = {128, 4}; // 512 elements
+    t.ggml_type_id = kFutureTypeIdTernary;
+    t.payload.assign(static_cast<size_t>(expected_packed_bytes(temp_reg, "Ternary_1_58b", 512ULL)),
+                     uint8_t{0xCDU});
+    tensors.push_back(std::move(t));
+  }
+
+  const auto bytes = build_synthetic_gguf(3U, 32ULL, kvs, tensors);
+  const std::string path = dir.file("future_quant_v3.gguf");
+  write_bytes_to_file(path, bytes);
+
+  // Before registering future type IDs, reader must cleanly reject unregistered IDs.
+  GgufReader reader;
+  std::string err;
+  CHECK(!reader.open_and_parse(path, &err));
+  CHECK(err.find("unregistered") != std::string::npos);
+
+  // Reject empty codec name registration
+  CHECK(!reader.register_ggml_type_mapping(kFutureTypeIdBlockGtq, ""));
+
+  // Register future type ID -> existing built-in codec via register_ggml_type_mapping
+  CHECK(reader.register_ggml_type_mapping(kFutureTypeIdBlockGtq, "BlockGTQ_2_75b"));
+  // Register brand-new future codec + type ID mapping at runtime
+  CHECK(reader.register_future_quant_codec(kFutureTypeIdTernary, ternary_spec));
+
+  err.clear();
+  CHECK(reader.open_and_parse(path, &err));
+  CHECK(err.empty());
+  CHECK(reader.tensor_count() == 2U);
+
+  const GgufParsedTensor* t0 = reader.find_tensor("blk.60.ffn.exps.w1.weight");
+  const GgufParsedTensor* t1 = reader.find_tensor("blk.67.ffn.exps.w2.weight");
+  CHECK(t0 != nullptr && t0->codec_name == "BlockGTQ_2_75b");
+  CHECK(t1 != nullptr && t1->codec_name == "Ternary_1_58b");
+  CHECK(t0 != nullptr && t0->tier == GgufTensorTier::Ddr5RamHotVramCache);
+  CHECK(t1 != nullptr && t1->tier == GgufTensorTier::Ddr5RamHotVramCache);
+
+  auto resolved_spec = reader.resolve_quant_codec(kFutureTypeIdTernary);
+  CHECK(resolved_spec.has_value() && resolved_spec->bits_per_weight_x1000 == 1585U);
+
+  std::vector<uint8_t> payload_out;
+  CHECK(reader.read_tensor_bytes("blk.67.ffn.exps.w2.weight", payload_out, &err));
+  CHECK(payload_out == tensors[1].payload);
+}
+
+void test_zero_ssd_72_sublayer_placement_classifier(const ScopedTempDir& dir) {
+  // Unit-check individual tensor naming patterns
+  CHECK(classify_gguf_tensor_tier("token_embd.weight") == GgufTensorTier::VramResident);
+  CHECK(classify_gguf_tensor_tier("output.weight") == GgufTensorTier::VramResident);
+  CHECK(classify_gguf_tensor_tier("output_norm.weight") == GgufTensorTier::VramResident);
+  CHECK(classify_gguf_tensor_tier("blk.0.gdp_qkv.weight") == GgufTensorTier::VramResident);
+  CHECK(classify_gguf_tensor_tier("blk.5.dsa_indexer_k.weight") == GgufTensorTier::VramResident);
+  CHECK(classify_gguf_tensor_tier("blk.1.ffn_gate.weight") == GgufTensorTier::VramResident);
+  CHECK(classify_gguf_tensor_tier("blk.6.ffn_gate_inp.weight") == GgufTensorTier::VramResident);
+  CHECK(classify_gguf_tensor_tier("blk.6.ffn_gate_shexp.weight") == GgufTensorTier::VramResident);
+  CHECK(classify_gguf_tensor_tier("blk.67.ffn_shared_exp.weight") == GgufTensorTier::VramResident);
+  CHECK(classify_gguf_tensor_tier("mtp.0.attn_q.weight") == GgufTensorTier::VramResident);
+  CHECK(classify_gguf_tensor_tier("mtp.0.ffn_gate_exps.weight") == GgufTensorTier::VramResident);
+
+  CHECK(classify_gguf_tensor_tier("blk.6.ffn.exps.gate.weight") ==
+        GgufTensorTier::Ddr5RamHotVramCache);
+  CHECK(classify_gguf_tensor_tier("blk.67.ffn_down_exps.weight") ==
+        GgufTensorTier::Ddr5RamHotVramCache);
+  CHECK(classify_gguf_tensor_tier("layers.65.moe.exps.w1.weight") ==
+        GgufTensorTier::Ddr5RamHotVramCache);
+
+  // Full 72-sublayer synthetic NemoChonk GGUF v3 file covering all 32 GDP + 8 DSA + 28 MoE + 4 Dense + MTP
+  std::vector<SublayerKind> kinds;
+  const PatternSummary pat = parse_hybrid_pattern(kHybridPattern, &kinds);
+  CHECK(pat.valid && kinds.size() == kNumSublayers);
+
+  std::vector<std::vector<uint8_t>> kvs;
+  kvs.push_back(make_kv_string("general.architecture", "nemochonk"));
+  kvs.push_back(make_kv_string("nemochonk.hybrid_pattern", kHybridPattern));
+
+  std::vector<SyntheticTensorDef> tensors;
+  auto push_small_bf16 = [&](std::string name) {
+    SyntheticTensorDef td{};
+    td.name = std::move(name);
+    td.dims = {16}; // 32 bytes in BF16
+    td.ggml_type_id = 30U;
+    td.payload.assign(32U, uint8_t{0x01U});
+    tensors.push_back(std::move(td));
+  };
+
+  push_small_bf16("token_embd.weight");
+  push_small_bf16("output.weight");
+  push_small_bf16("output_norm.weight");
+  push_small_bf16("mtp.0.attn_q.weight");
+
+  uint32_t moe_count = 0;
+  for (uint32_t idx = 0; idx < static_cast<uint32_t>(kinds.size()); ++idx) {
+    const std::string prefix = "blk." + std::to_string(idx) + ".";
+    switch (kinds[idx]) {
+      case SublayerKind::GdpLinear:
+        push_small_bf16(prefix + "gdp_proj.weight");
+        break;
+      case SublayerKind::DsaSparse:
+        push_small_bf16(prefix + "dsa_q.weight");
+        push_small_bf16(prefix + "dsa_indexer.weight");
+        break;
+      case SublayerKind::DenseFfn:
+        push_small_bf16(prefix + "ffn_gate.weight");
+        break;
+      case SublayerKind::MoeFfn:
+        ++moe_count;
+        push_small_bf16(prefix + "ffn_gate_inp.weight");   // Router -> VRAM
+        push_small_bf16(prefix + "ffn_gate_shexp.weight"); // Shared expert -> VRAM
+        push_small_bf16(prefix + "ffn.exps.gate.weight");  // Routed experts (.exps.) -> DDR5/Hot-VRAM
+        push_small_bf16(prefix + "ffn_down_exps.weight");  // Routed experts (_exps.) -> DDR5/Hot-VRAM
+        break;
+    }
+  }
+  CHECK(moe_count == kNumMoeLayers);
+
+  const auto bytes = build_synthetic_gguf(3U, 32ULL, kvs, tensors);
+  const std::string path = dir.file("nemochonk_72layers.gguf");
+  write_bytes_to_file(path, bytes);
+
+  GgufReader reader;
+  std::string err;
+  CHECK(reader.open_and_parse(path, &err));
+  CHECK(err.empty());
+
+  const GgufPlacementSummary summary = reader.summarize_placement(kHybridPattern);
+  CHECK(summary.all_28_moe_sublayers_routed);
+  CHECK(summary.missing_moe_sublayers.empty());
+  CHECK(summary.moe_sublayers_routed_to_ram_cache.size() == kNumMoeLayers);
+  CHECK(summary.ram_cache_tensor_count == 2ULL * kNumMoeLayers); // 56 routed expert tensors
+  // VRAM tensors: 4 global/MTP + 32 GDP + 16 DSA + 4 Dense + 56 (router+shexp for 28 MoE) = 112
+  CHECK(summary.vram_tensor_count == 112ULL);
+  CHECK(summary.ram_cache_bytes == 56ULL * 32ULL);
+  CHECK(summary.vram_bytes == 112ULL * 32ULL);
+}
+
+void test_malformed_truncated_and_adversarial_files(const ScopedTempDir& dir) {
+  GgufReader reader;
+  std::string err;
+
+  // 1. Non-existent file
+  CHECK(!reader.open_and_parse(dir.file("does_not_exist.gguf"), &err));
+  CHECK(!err.empty());
+
+  // 2. Empty file (0 bytes)
+  {
+    const std::string p = dir.file("empty.gguf");
+    write_bytes_to_file(p, {});
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 3. Truncated header (< 24 bytes)
+  {
+    const std::string p = dir.file("tiny.gguf");
+    write_bytes_to_file(p, {'G', 'G', 'U', 'F', 3, 0, 0, 0});
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 4. Bad magic
+  {
+    std::vector<uint8_t> b;
+    push_u32(b, 0x4C4D4747U); // "GGML"
+    push_u32(b, 3U);
+    push_u64(b, 0ULL);
+    push_u64(b, 0ULL);
+    const std::string p = dir.file("bad_magic.gguf");
+    write_bytes_to_file(p, b);
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 5. Unsupported versions (v1 and v4)
+  for (uint32_t bad_ver : {1U, 4U}) {
+    std::vector<uint8_t> b;
+    push_u32(b, kGgufMagic);
+    push_u32(b, bad_ver);
+    push_u64(b, 0ULL);
+    push_u64(b, 0ULL);
+    const std::string p = dir.file("bad_ver_" + std::to_string(bad_ver) + ".gguf");
+    write_bytes_to_file(p, b);
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 6. Adversarial UINT64_MAX tensor_count (must fail cleanly without OOM or overflow)
+  {
+    std::vector<uint8_t> b;
+    push_u32(b, kGgufMagic);
+    push_u32(b, 3U);
+    push_u64(b, std::numeric_limits<uint64_t>::max());
+    push_u64(b, 0ULL);
+    const std::string p = dir.file("oom_tensors.gguf");
+    write_bytes_to_file(p, b);
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 7. Adversarial string length = UINT64_MAX - 5 inside KV key (no OOM)
+  {
+    std::vector<uint8_t> b;
+    push_u32(b, kGgufMagic);
+    push_u32(b, 3U);
+    push_u64(b, 0ULL);
+    push_u64(b, 1ULL);
+    push_u64(b, std::numeric_limits<uint64_t>::max() - 5ULL);
+    push_u32(b, static_cast<uint32_t>(GgufValueType::Uint32));
+    push_u32(b, 0U);
+    const std::string p = dir.file("oom_string.gguf");
+    write_bytes_to_file(p, b);
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 8. Adversarial array element count overflow (must fail before reserving)
+  {
+    std::vector<uint8_t> b;
+    push_u32(b, kGgufMagic);
+    push_u32(b, 3U);
+    push_u64(b, 0ULL);
+    push_u64(b, 1ULL);
+    push_gguf_string(b, "adv.arr");
+    push_u32(b, static_cast<uint32_t>(GgufValueType::Array));
+    push_u32(b, static_cast<uint32_t>(GgufValueType::Uint64));
+    push_u64(b, (std::numeric_limits<uint64_t>::max() / 4ULL) + 1ULL);
+    const std::string p = dir.file("oom_array.gguf");
+    write_bytes_to_file(p, b);
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 9. Invalid BOOL byte (0x02)
+  {
+    std::vector<uint8_t> kv;
+    push_gguf_string(kv, "bad.bool");
+    push_u32(kv, static_cast<uint32_t>(GgufValueType::Bool));
+    push_u8(kv, 2U);
+    const auto b = build_synthetic_gguf(3U, 32ULL, {kv}, {});
+    const std::string p = dir.file("bad_bool.gguf");
+    write_bytes_to_file(p, b);
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 10. Invalid general.alignment (non-power-of-2: 48)
+  {
+    const auto b = build_synthetic_gguf(3U, 32ULL, {make_kv_u32("general.alignment", 48U)}, {});
+    const std::string p = dir.file("bad_align.gguf");
+    write_bytes_to_file(p, b);
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 11. Tensor dimension product overflow (2^40 * 2^40)
+  {
+    std::vector<uint8_t> b;
+    push_u32(b, kGgufMagic);
+    push_u32(b, 3U);
+    push_u64(b, 1ULL);
+    push_u64(b, 0ULL);
+    push_gguf_string(b, "overflow.weight");
+    push_u32(b, 2U);
+    push_u64(b, 1ULL << 40U);
+    push_u64(b, 1ULL << 40U);
+    push_u32(b, 30U); // BF16
+    push_u64(b, 0ULL);
+    pad_to_alignment(b, 32ULL);
+    const std::string p = dir.file("dim_overflow.gguf");
+    write_bytes_to_file(p, b);
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 12. Tensor offset + size u64 overflow (offset = UINT64_MAX - 31, aligned to 32)
+  {
+    std::vector<uint8_t> b;
+    push_u32(b, kGgufMagic);
+    push_u32(b, 3U);
+    push_u64(b, 1ULL);
+    push_u64(b, 0ULL);
+    push_gguf_string(b, "offset_ovf.weight");
+    push_u32(b, 1U);
+    push_u64(b, 16ULL);
+    push_u32(b, 30U); // BF16 (32 bytes)
+    push_u64(b, std::numeric_limits<uint64_t>::max() - 31ULL);
+    pad_to_alignment(b, 32ULL);
+    const std::string p = dir.file("offset_overflow.gguf");
+    write_bytes_to_file(p, b);
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 13. Unaligned tensor relative offset (offset = 7 with 32-byte alignment)
+  {
+    std::vector<uint8_t> b;
+    push_u32(b, kGgufMagic);
+    push_u32(b, 3U);
+    push_u64(b, 1ULL);
+    push_u64(b, 0ULL);
+    push_gguf_string(b, "unaligned.weight");
+    push_u32(b, 1U);
+    push_u64(b, 16ULL);
+    push_u32(b, 30U);
+    push_u64(b, 7ULL); // not a multiple of 32
+    pad_to_alignment(b, 32ULL);
+    b.insert(b.end(), 64U, uint8_t{0});
+    const std::string p = dir.file("unaligned_offset.gguf");
+    write_bytes_to_file(p, b);
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 14. Truncated tensor payload (file ends before tensor byte_size completes)
+  {
+    SyntheticTensorDef td{};
+    td.name = "trunc.weight";
+    td.dims = {64}; // 128 bytes in BF16
+    td.ggml_type_id = 30U;
+    td.payload.assign(128U, uint8_t{0xEEU});
+    auto b = build_synthetic_gguf(3U, 32ULL, {}, {td});
+    b.resize(b.size() - 40U); // truncate last 40 bytes of payload
+    const std::string p = dir.file("truncated_payload.gguf");
+    write_bytes_to_file(p, b);
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+
+  // 15. Duplicate tensor name
+  {
+    SyntheticTensorDef td{};
+    td.name = "dup.weight";
+    td.dims = {16};
+    td.ggml_type_id = 30U;
+    td.payload.assign(32U, uint8_t{0x01U});
+    const auto b = build_synthetic_gguf(3U, 32ULL, {}, {td, td});
+    const std::string p = dir.file("dup_tensor.gguf");
+    write_bytes_to_file(p, b);
+    CHECK(!reader.open_and_parse(p, &err));
+  }
+}
+
+} // namespace
+
+int main() {
+  ScopedTempDir dir("nemochonk_test_gguf_reader");
+
+  test_valid_gguf_v3_and_v2_parsing(dir);
+  test_future_ggml_type_registration(dir);
+  test_zero_ssd_72_sublayer_placement_classifier(dir);
+  test_malformed_truncated_and_adversarial_files(dir);
+
+  if (g_failures != 0) {
+    std::cerr << "[FAIL] test_gguf_reader: " << g_failures << " check(s) failed.\n";
+    return 1;
+  }
+  std::cout << "[PASS] test_gguf_reader: all GGUF v2/v3 binary reader, future-quant, "
+               "0-SSD placement, and adversarial bounds tests passed.\n";
+  return 0;
+}

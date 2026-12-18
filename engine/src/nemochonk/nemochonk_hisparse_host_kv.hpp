@@ -1,0 +1,1060 @@
+#pragma once
+
+#include "nemochonk_config.hpp"
+#include "nemochonk_dsa_kv.hpp"
+#include "nemochonk_quant_codec.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <list>
+#include <numeric>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace strata::nemochonk {
+
+// ---------------------------------------------------------------------------
+// HiSparse Host-Offloaded Sparse MQA KV Cache + Packed Hybrid Block Geometry
+//
+// Ports:
+//   - vllm-project/vllm#75369: [HiSparse] Support Mistral sparse MQA (NemoChonk)
+//   - vllm-project/vllm#75372: [HiSparse] Keep the model's packed block geometry
+//                              for hybrid models
+//
+// Target: Mistral 5 NemoChonk-Nano-95B-A7B-Preview on AMD RX 7800 XT
+//         (16 GiB VRAM + 32 GiB DDR5-5600 RAM, 0-SSD swap).
+//
+// Architectural alignment (from nemochonk_config.hpp):
+//   - 40 attention/recurrent layers total: 32 GDP linear-attention + 8 DSA sparse-MQA
+//   - DSA sparse MQA: 16 Q heads, 1 KV head, head_dim=256, top_k=2048
+//   - DSA Lightning Indexer: 4 heads, head_dim=128, kernel page_size=64 tokens
+//   - Max context: 1,048,576 tokens (1M)
+//   - GDP recurrent state: 32 layers * 811,008 B = 25,952,256 B (~24.75 MiB)
+// ---------------------------------------------------------------------------
+
+inline constexpr uint32_t kHiSparseNumLayers = kNumGdpLayers + kNumDsaLayers; // 40
+inline constexpr uint32_t kHiSparseIndexerPageTokens = 64U;
+inline constexpr uint32_t kHiSparseDefaultSparseBlockTokens = 256U;
+inline constexpr uint32_t kHiSparseDefaultLocalWindowTokens = 2048U;
+inline constexpr uint32_t kHiSparseDefaultHotCacheRows = 32768U; // 128 blocks * 256 tokens
+
+// Target hardware envelope (AMD RX 7800 XT + 32 GiB DDR5-5600, 0-SSD swap).
+inline constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+inline constexpr uint64_t kRx7800XtVramBytes = 16ULL * kGiB;
+inline constexpr uint64_t kHostDdr5RamBytes = 32ULL * kGiB;
+inline constexpr uint64_t kDefaultMaxHostKvRamBytes = 8ULL * kGiB;
+inline constexpr uint64_t kDefaultMaxGpuKvVramBytes = 4ULL * kGiB;
+
+// Per-token FP8 Indexer footprint per DSA layer:
+// 128 B FP8 key + 4 B FP32 block scale = 132 B/layer -> 1,056 B/token across 8 DSA layers.
+inline constexpr uint64_t kHiSparseIndexerScaleBytesPerLayer = 4ULL;
+inline constexpr uint64_t kHiSparseIndexerBytesPerLayerPerToken =
+    static_cast<uint64_t>(kDsaIndexerHeadDim) + kHiSparseIndexerScaleBytesPerLayer; // 132 B
+inline constexpr uint64_t kHiSparseIndexerBytesPerToken =
+    static_cast<uint64_t>(kNumDsaLayers) * kHiSparseIndexerBytesPerLayerPerToken; // 1,056 B
+
+enum class HiSparseKvDtype : uint8_t {
+  Fp8E4M3 = 0, // 1 B/elem + 2x4B tile scales per K and V (512 + 16 = 528 B/layer)
+  Q8_0 = 1,    // 34 B per 32 elems (2 * 8 * 34 = 544 B/layer)
+  Bf16 = 2,    // 2 B/elem (2 * 256 * 2 = 1024 B/layer)
+};
+
+enum class SparseAttentionBackend : uint8_t {
+  RocmAiterSparseMqa = 0, // Preferred RX 7800 XT / gfx1101 paged sparse MQA (256-token block)
+  FlashAttention = 1,     // FlashAttention-style paged sparse MQA (256-token block)
+  TritonPagedSparse = 2,  // Triton paged sparse MQA (128-token block)
+  GenericPaged = 3,       // Generic paged sparse backend (256-token block)
+};
+
+enum class HybridLayerGroupKind : uint8_t {
+  SparseMqaKv = 0,
+  DsaIndexer = 1,
+  GdpRecurrentState = 2,
+};
+
+// Raw [K | V] payload bytes per DSA layer per token (without tile scales for FP8).
+inline constexpr uint64_t kv_payload_bytes_per_layer_per_token(HiSparseKvDtype dtype) noexcept {
+  switch (dtype) {
+    case HiSparseKvDtype::Fp8E4M3:
+      return static_cast<uint64_t>(2U * kDsaNumKvHeads * kDsaHeadDim); // 512 B
+    case HiSparseKvDtype::Q8_0: {
+      // 32 elements per Q8_0 block, 34 bytes per block (2B fp16 scale + 32B int8).
+      constexpr uint64_t kBlocksPerVec = static_cast<uint64_t>(kDsaHeadDim / 32U);
+      return 2ULL * static_cast<uint64_t>(kDsaNumKvHeads) * kBlocksPerVec * 34ULL; // 544 B
+    }
+    case HiSparseKvDtype::Bf16:
+      return static_cast<uint64_t>(2U * kDsaNumKvHeads * kDsaHeadDim) * 2ULL; // 1024 B
+  }
+  return static_cast<uint64_t>(2U * kDsaNumKvHeads * kDsaHeadDim);
+}
+
+// Total [K | V] storage bytes per DSA layer per token including per-tile quantization scales.
+inline constexpr uint64_t kv_storage_bytes_per_layer_per_token(HiSparseKvDtype dtype) noexcept {
+  switch (dtype) {
+    case HiSparseKvDtype::Fp8E4M3:
+      // 256B K + 256B V + 2*(2 tiles * 4B FP32 scale) = 528 B/layer
+      return kv_payload_bytes_per_layer_per_token(dtype) + 16ULL;
+    case HiSparseKvDtype::Q8_0:
+      // Q8_0 already embeds FP16 block scales inside the 34B blocks.
+      return kv_payload_bytes_per_layer_per_token(dtype);
+    case HiSparseKvDtype::Bf16:
+      return kv_payload_bytes_per_layer_per_token(dtype);
+  }
+  return kv_payload_bytes_per_layer_per_token(dtype);
+}
+
+inline constexpr uint64_t kv_storage_bytes_all_layers_per_token(
+    HiSparseKvDtype dtype,
+    uint32_t num_sparse_layers = kNumDsaLayers) noexcept {
+  return static_cast<uint64_t>(num_sparse_layers) * kv_storage_bytes_per_layer_per_token(dtype);
+}
+
+inline constexpr uint32_t default_sparse_backend_block_tokens(
+    SparseAttentionBackend backend) noexcept {
+  switch (backend) {
+    case SparseAttentionBackend::RocmAiterSparseMqa:
+      return 256U;
+    case SparseAttentionBackend::FlashAttention:
+      return 256U;
+    case SparseAttentionBackend::TritonPagedSparse:
+      return 128U;
+    case SparseAttentionBackend::GenericPaged:
+      return 256U;
+  }
+  return kHiSparseDefaultSparseBlockTokens;
+}
+
+inline constexpr uint64_t ceil_div_u64(uint64_t num, uint64_t den) noexcept {
+  return ceil_div_u64_safe(num, den);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Packed Hybrid Block Geometry (#75372)
+// ---------------------------------------------------------------------------
+
+struct HiSparseGeometryConfig {
+  uint32_t num_layers = kHiSparseNumLayers;            // 40 (32 GDP + 8 DSA)
+  uint32_t num_sparse_layers = kNumDsaLayers;          // 8
+  uint32_t num_gdp_layers = kNumGdpLayers;             // 32
+  SparseAttentionBackend sparse_backend = SparseAttentionBackend::RocmAiterSparseMqa;
+  uint32_t requested_sparse_block_tokens = 0U;         // 0 => resolve from sparse_backend only
+  uint32_t indexer_page_tokens = kHiSparseIndexerPageTokens; // 64 (never shrinks sparse block)
+  uint32_t top_k = kDsaTopK;                           // 2048
+  uint32_t local_window_tokens = kHiSparseDefaultLocalWindowTokens;
+  uint32_t hot_cache_rows = kHiSparseDefaultHotCacheRows;
+  uint32_t context_tokens = 80000U;
+  HiSparseKvDtype kv_dtype = HiSparseKvDtype::Fp8E4M3;
+  uint32_t layer_tp_replicas = 1U;                     // Single-GPU RX 7800 XT: 1 replica
+  bool shared_host_pool = true;                        // Replicated/shared host DDR5 pool flag
+  std::vector<uint32_t> candidate_pool_block_tokens = {128U, 256U, 512U, 1024U};
+};
+
+struct HybridLayerGroupSpec {
+  HybridLayerGroupKind kind = HybridLayerGroupKind::SparseMqaKv;
+  uint32_t num_layers = 0U;
+  uint32_t block_tokens = 0U;       // 0 for fixed-size recurrent state (GDP)
+  uint64_t bytes_per_block_per_layer = 0ULL;
+  uint64_t total_group_bytes_per_request = 0ULL;
+  bool resident_on_gpu = true;
+};
+
+struct CandidatePoolBlockEval {
+  uint32_t sparse_block_tokens = 0U;
+  uint32_t indexer_pages_per_sparse_block = 0U;
+  uint64_t sparse_block_bytes_per_layer = 0ULL;
+  uint64_t packed_gpu_bytes_per_request = 0ULL;
+  uint64_t naive_padded_gpu_bytes_per_request = 0ULL;
+  bool eligible = false;
+};
+
+struct HiSparseBlockGeometry {
+  uint32_t num_layers = 0U;
+  uint32_t num_sparse_layers = 0U;
+  uint32_t num_gdp_layers = 0U;
+  uint32_t sparse_kv_block_tokens = 0U;
+  uint32_t indexer_page_tokens = 0U;
+  uint32_t indexer_pages_per_sparse_block = 0U;
+  uint32_t layer_tp_replicas = 1U;
+  bool shared_host_pool = true;
+
+  HybridLayerGroupSpec sparse_kv_host_group{};
+  HybridLayerGroupSpec sparse_kv_gpu_hot_group{};
+  HybridLayerGroupSpec dsa_indexer_gpu_group{};
+  HybridLayerGroupSpec gdp_state_gpu_group{};
+
+  uint64_t packed_gpu_bytes_per_request = 0ULL;
+  uint64_t naive_padded_gpu_bytes_per_request = 0ULL;
+  uint64_t hybrid_grouping_savings_bytes = 0ULL;
+  std::vector<CandidatePoolBlockEval> candidate_evals{};
+  bool valid = false;
+};
+
+// Resolves packed hybrid block geometry per vllm#75372:
+//  - Sparse MQA KV block size is determined solely from the sparse attention backend
+//    (or explicit positive multiple of indexer_page_tokens) and is NEVER shrunk down
+//    to the 64-token DSA indexer kernel page.
+//  - The 64-token indexer kernel page divides the sparse block evenly.
+//  - GDP recurrent-state layers are grouped independently from sparse KV blocks so
+//    fixed-size 792 KiB GDP states never force sparse KV pages into oversized padded blocks.
+//  - Evaluates candidate pool block sizes and selects the least-GPU-bytes-per-request geometry.
+inline HiSparseBlockGeometry resolve_hisparse_block_geometry(const HiSparseGeometryConfig& cfg) {
+  HiSparseBlockGeometry out{};
+  if (cfg.num_sparse_layers == 0U || cfg.num_gdp_layers == 0U ||
+      cfg.num_sparse_layers + cfg.num_gdp_layers != cfg.num_layers ||
+      cfg.indexer_page_tokens == 0U || cfg.context_tokens == 0U ||
+      cfg.context_tokens > kMaxPositionEmbeddings || cfg.layer_tp_replicas == 0U) {
+    return out;
+  }
+
+  if (cfg.indexer_page_tokens > (std::numeric_limits<uint32_t>::max() / 2U)) {
+    return out;
+  }
+  const uint32_t backend_min_block = default_sparse_backend_block_tokens(cfg.sparse_backend);
+  const uint32_t min_sparse_block = std::max(backend_min_block, cfg.indexer_page_tokens * 2U);
+
+  std::vector<uint32_t> candidates = cfg.candidate_pool_block_tokens;
+  if (cfg.requested_sparse_block_tokens != 0U) {
+    candidates.clear();
+    candidates.push_back(cfg.requested_sparse_block_tokens);
+  } else if (candidates.empty()) {
+    candidates.push_back(backend_min_block);
+  }
+
+  const uint64_t kv_bytes_per_layer_tok = kv_storage_bytes_per_layer_per_token(cfg.kv_dtype);
+  const uint64_t idx_bytes_per_layer_tok = kHiSparseIndexerBytesPerLayerPerToken;
+  const uint64_t effective_hot_rows = std::max<uint64_t>(
+      cfg.hot_cache_rows,
+      static_cast<uint64_t>(cfg.top_k) + static_cast<uint64_t>(cfg.local_window_tokens));
+
+  // Indexer stays at its own 64-token page granularity on GPU regardless of sparse KV block size.
+  const uint64_t indexer_pages = ceil_div_u64(cfg.context_tokens, cfg.indexer_page_tokens);
+  const uint64_t indexer_block_bytes_per_layer =
+      static_cast<uint64_t>(cfg.indexer_page_tokens) * idx_bytes_per_layer_tok;
+  const uint64_t indexer_total_gpu_bytes =
+      indexer_pages * indexer_block_bytes_per_layer * static_cast<uint64_t>(cfg.num_sparse_layers);
+
+  // GDP recurrent state is grouped independently (never padded into sparse KV blocks).
+  const uint64_t gdp_total_gpu_bytes =
+      static_cast<uint64_t>(cfg.num_gdp_layers) * kGdpStateBytesPerLayer;
+
+  uint32_t best_block_tokens = 0U;
+  uint64_t best_packed_gpu_bytes = std::numeric_limits<uint64_t>::max();
+  uint64_t best_naive_padded_gpu_bytes = 0ULL;
+
+  out.candidate_evals.reserve(candidates.size());
+  for (uint32_t cand : candidates) {
+    CandidatePoolBlockEval ev{};
+    ev.sparse_block_tokens = cand;
+
+    // Enforce #75372 invariant:
+    // 1) indexer_page_tokens must evenly divide sparse_block_tokens.
+    // 2) sparse_block_tokens must NOT be shrunk to the 64-token indexer page
+    //    (must be >= min_sparse_block unless user explicitly requested a valid multiple > indexer_page).
+    const bool divides = (cand > cfg.indexer_page_tokens) &&
+                         ((cand % cfg.indexer_page_tokens) == 0U);
+    const bool meets_backend = (cfg.requested_sparse_block_tokens != 0U)
+                                   ? divides
+                                   : (divides && cand >= min_sparse_block);
+    if (!meets_backend) {
+      ev.eligible = false;
+      out.candidate_evals.push_back(ev);
+      continue;
+    }
+
+    ev.eligible = true;
+    ev.indexer_pages_per_sparse_block = cand / cfg.indexer_page_tokens;
+    ev.sparse_block_bytes_per_layer = static_cast<uint64_t>(cand) * kv_bytes_per_layer_tok;
+
+    // GPU hot sparse KV blocks needed for active top-k + local window + warm cache rows.
+    const uint64_t hot_blocks = ceil_div_u64(effective_hot_rows, cand);
+    const uint64_t hot_kv_gpu_bytes =
+        hot_blocks * ev.sparse_block_bytes_per_layer * static_cast<uint64_t>(cfg.num_sparse_layers);
+
+    // Packed hybrid GPU bytes per request:
+    //   hot sparse KV (at sparse_block_tokens) + indexer (at 64-token pages) + independent GDP state.
+    ev.packed_gpu_bytes_per_request = hot_kv_gpu_bytes + indexer_total_gpu_bytes + gdp_total_gpu_bytes;
+
+    // Naive hybrid unified-pool padding baseline:
+    //   Without independent GDP state grouping, a single shared pool block size must fit
+    //   max(kGdpStateBytesPerLayer, sparse_block_bytes_per_layer) = ~792 KiB per block slot
+    //   for every sparse KV block allocated across the sparse layers, plus full GDP state.
+    const uint64_t unified_pool_slot_bytes =
+        std::max(kGdpStateBytesPerLayer, ev.sparse_block_bytes_per_layer);
+    const uint64_t naive_sparse_gpu_bytes =
+        hot_blocks * unified_pool_slot_bytes * static_cast<uint64_t>(cfg.num_sparse_layers);
+    ev.naive_padded_gpu_bytes_per_request =
+        naive_sparse_gpu_bytes + indexer_total_gpu_bytes + gdp_total_gpu_bytes;
+
+    out.candidate_evals.push_back(ev);
+
+    if (ev.packed_gpu_bytes_per_request < best_packed_gpu_bytes ||
+        (ev.packed_gpu_bytes_per_request == best_packed_gpu_bytes &&
+         (best_block_tokens == 0U || cand < best_block_tokens))) {
+      best_packed_gpu_bytes = ev.packed_gpu_bytes_per_request;
+      best_naive_padded_gpu_bytes = ev.naive_padded_gpu_bytes_per_request;
+      best_block_tokens = cand;
+    }
+  }
+
+  if (best_block_tokens == 0U) {
+    return out;
+  }
+
+  const uint64_t sparse_block_bytes_per_layer =
+      static_cast<uint64_t>(best_block_tokens) * kv_bytes_per_layer_tok;
+  const uint64_t host_sparse_blocks = ceil_div_u64(cfg.context_tokens, best_block_tokens);
+  const uint64_t hot_sparse_blocks = ceil_div_u64(effective_hot_rows, best_block_tokens);
+
+  // Replicated host pool sharing: when shared_host_pool is true, all TP replicas share
+  // one host DDR5 allocation (replica_multiplier = 1); otherwise each replica owns a copy.
+  const uint64_t host_replica_mult =
+      cfg.shared_host_pool ? 1ULL : static_cast<uint64_t>(cfg.layer_tp_replicas);
+
+  out.num_layers = cfg.num_layers;
+  out.num_sparse_layers = cfg.num_sparse_layers;
+  out.num_gdp_layers = cfg.num_gdp_layers;
+  out.sparse_kv_block_tokens = best_block_tokens;
+  out.indexer_page_tokens = cfg.indexer_page_tokens;
+  out.indexer_pages_per_sparse_block = best_block_tokens / cfg.indexer_page_tokens;
+  out.layer_tp_replicas = cfg.layer_tp_replicas;
+  out.shared_host_pool = cfg.shared_host_pool;
+
+  out.sparse_kv_host_group = HybridLayerGroupSpec{
+      HybridLayerGroupKind::SparseMqaKv,
+      cfg.num_sparse_layers,
+      best_block_tokens,
+      sparse_block_bytes_per_layer,
+      host_sparse_blocks * sparse_block_bytes_per_layer *
+          static_cast<uint64_t>(cfg.num_sparse_layers) * host_replica_mult,
+      false,
+  };
+
+  out.sparse_kv_gpu_hot_group = HybridLayerGroupSpec{
+      HybridLayerGroupKind::SparseMqaKv,
+      cfg.num_sparse_layers,
+      best_block_tokens,
+      sparse_block_bytes_per_layer,
+      hot_sparse_blocks * sparse_block_bytes_per_layer *
+          static_cast<uint64_t>(cfg.num_sparse_layers),
+      true,
+  };
+
+  out.dsa_indexer_gpu_group = HybridLayerGroupSpec{
+      HybridLayerGroupKind::DsaIndexer,
+      cfg.num_sparse_layers,
+      cfg.indexer_page_tokens,
+      indexer_block_bytes_per_layer,
+      indexer_total_gpu_bytes,
+      true,
+  };
+
+  out.gdp_state_gpu_group = HybridLayerGroupSpec{
+      HybridLayerGroupKind::GdpRecurrentState,
+      cfg.num_gdp_layers,
+      0U,
+      kGdpStateBytesPerLayer,
+      gdp_total_gpu_bytes,
+      true,
+  };
+
+  out.packed_gpu_bytes_per_request = best_packed_gpu_bytes;
+  out.naive_padded_gpu_bytes_per_request = best_naive_padded_gpu_bytes;
+  out.hybrid_grouping_savings_bytes =
+      (best_naive_padded_gpu_bytes > best_packed_gpu_bytes)
+          ? (best_naive_padded_gpu_bytes - best_packed_gpu_bytes)
+          : 0ULL;
+  out.valid = true;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exact FP8 / Q8_0 / BF16 GPU KV VRAM & Host DDR5 Budget Planner
+// ---------------------------------------------------------------------------
+
+struct HiSparseVramPlanConfig {
+  uint32_t context_tokens = 80000U;
+  HiSparseKvDtype kv_dtype = HiSparseKvDtype::Fp8E4M3;
+  uint32_t num_sparse_layers = kNumDsaLayers;
+  uint32_t num_gdp_layers = kNumGdpLayers;
+  uint32_t hot_cache_rows = kHiSparseDefaultHotCacheRows; // 32,768 rows (~0.129 GiB FP8)
+  uint32_t sparse_block_tokens = kHiSparseDefaultSparseBlockTokens;
+  uint32_t indexer_page_tokens = kHiSparseIndexerPageTokens;
+  uint32_t layer_tp_replicas = 1U;
+  bool shared_host_pool = true;
+  uint64_t gpu_vram_total_bytes = kRx7800XtVramBytes;      // 16 GiB RX 7800 XT
+  uint64_t gpu_weights_and_act_bytes = 12ULL * kGiB;       // Reserved for trunk/active experts/acts
+  uint64_t host_ram_total_bytes = kHostDdr5RamBytes;       // 32 GiB DDR5-5600
+  uint64_t host_os_and_experts_bytes = 22ULL * kGiB;       // Reserved for OS + offloaded experts
+};
+
+struct HiSparseVramPlan {
+  uint32_t context_tokens = 0U;
+  HiSparseKvDtype kv_dtype = HiSparseKvDtype::Fp8E4M3;
+
+  // Component breakdowns (bytes)
+  uint64_t full_kv_bytes = 0ULL;
+  uint64_t gpu_hot_kv_bytes = 0ULL;
+  uint64_t gpu_indexer_bytes = 0ULL;
+  uint64_t gpu_gdp_state_bytes = 0ULL;
+  uint64_t baseline_metadata_bytes = 0ULL;
+  uint64_t hisparse_metadata_bytes = 0ULL;
+
+  // Totals (bytes & GiB)
+  uint64_t baseline_gpu_kv_vram_bytes = 0ULL;
+  uint64_t hisparse_gpu_kv_vram_bytes = 0ULL;
+  uint64_t hisparse_host_kv_ram_bytes = 0ULL;
+  uint64_t gpu_vram_savings_bytes = 0ULL;
+
+  double baseline_gpu_kv_vram_gib = 0.0;
+  double hisparse_gpu_kv_vram_gib = 0.0;
+  double hisparse_host_kv_ram_gib = 0.0;
+  double gpu_vram_savings_ratio = 0.0;
+
+  bool fits_rx7800xt_vram = false;
+  bool fits_host_ddr5_32gib = false;
+  bool valid = false;
+};
+
+// Reproduces the upstream NemoChonk-Nano-95B HiSparse savings profile:
+//   - 80K FP8 KV: ~0.23 GiB HiSparse GPU VRAM vs ~0.45 GiB baseline GPU VRAM
+//   - 1M  FP8 KV: ~1.19 GiB HiSparse GPU VRAM vs ~5.21 GiB baseline GPU VRAM
+//   - Full [K|V] resides in Host DDR5 (4.125 GiB at 1M FP8), fitting 32 GiB RAM with 0-SSD swap.
+inline HiSparseVramPlan plan_hisparse_vram_budget(const HiSparseVramPlanConfig& cfg) {
+  HiSparseVramPlan plan{};
+  if (cfg.context_tokens == 0U || cfg.context_tokens > kMaxPositionEmbeddings ||
+      cfg.num_sparse_layers == 0U || cfg.num_gdp_layers == 0U ||
+      cfg.sparse_block_tokens == 0U || cfg.indexer_page_tokens == 0U ||
+      cfg.layer_tp_replicas == 0U) {
+    return plan;
+  }
+
+  const uint64_t kv_per_tok =
+      kv_storage_bytes_all_layers_per_token(cfg.kv_dtype, cfg.num_sparse_layers);
+  const uint64_t idx_per_tok =
+      static_cast<uint64_t>(cfg.num_sparse_layers) * kHiSparseIndexerBytesPerLayerPerToken;
+
+  const uint64_t aligned_ctx_tokens =
+      ceil_div_u64(cfg.context_tokens, cfg.indexer_page_tokens) * cfg.indexer_page_tokens;
+  const uint64_t effective_hot_rows =
+      std::min<uint64_t>(aligned_ctx_tokens, cfg.hot_cache_rows);
+  const uint64_t aligned_hot_rows =
+      ceil_div_u64(effective_hot_rows, cfg.sparse_block_tokens) * cfg.sparse_block_tokens;
+
+  const uint64_t host_replica_mult =
+      cfg.shared_host_pool ? 1ULL : static_cast<uint64_t>(cfg.layer_tp_replicas);
+
+  plan.context_tokens = cfg.context_tokens;
+  plan.kv_dtype = cfg.kv_dtype;
+
+  plan.full_kv_bytes = aligned_ctx_tokens * kv_per_tok;
+  plan.gpu_hot_kv_bytes = aligned_hot_rows * kv_per_tok;
+  plan.gpu_indexer_bytes = aligned_ctx_tokens * idx_per_tok;
+  plan.gpu_gdp_state_bytes = static_cast<uint64_t>(cfg.num_gdp_layers) * kGdpStateBytesPerLayer;
+
+  // Baseline paged KV manager maintains full-context page tables + block-pool fragmentation
+  // headroom (~32 MiB); HiSparse only maintains compact hot-slot gather tables (~4 MiB).
+  plan.baseline_metadata_bytes = 32ULL * kMiB;
+  plan.hisparse_metadata_bytes = 4ULL * kMiB;
+
+  plan.baseline_gpu_kv_vram_bytes =
+      plan.full_kv_bytes + plan.gpu_indexer_bytes + plan.gpu_gdp_state_bytes +
+      plan.baseline_metadata_bytes;
+
+  plan.hisparse_gpu_kv_vram_bytes =
+      plan.gpu_hot_kv_bytes + plan.gpu_indexer_bytes + plan.gpu_gdp_state_bytes +
+      plan.hisparse_metadata_bytes;
+
+  plan.hisparse_host_kv_ram_bytes = plan.full_kv_bytes * host_replica_mult;
+
+  plan.gpu_vram_savings_bytes =
+      (plan.baseline_gpu_kv_vram_bytes > plan.hisparse_gpu_kv_vram_bytes)
+          ? (plan.baseline_gpu_kv_vram_bytes - plan.hisparse_gpu_kv_vram_bytes)
+          : 0ULL;
+
+  const double gib_d = static_cast<double>(kGiB);
+  plan.baseline_gpu_kv_vram_gib = static_cast<double>(plan.baseline_gpu_kv_vram_bytes) / gib_d;
+  plan.hisparse_gpu_kv_vram_gib = static_cast<double>(plan.hisparse_gpu_kv_vram_bytes) / gib_d;
+  plan.hisparse_host_kv_ram_gib = static_cast<double>(plan.hisparse_host_kv_ram_bytes) / gib_d;
+  plan.gpu_vram_savings_ratio =
+      (plan.baseline_gpu_kv_vram_bytes > 0ULL)
+          ? (static_cast<double>(plan.gpu_vram_savings_bytes) /
+             static_cast<double>(plan.baseline_gpu_kv_vram_bytes))
+          : 0.0;
+
+  const uint64_t available_gpu_vram =
+      (cfg.gpu_vram_total_bytes > cfg.gpu_weights_and_act_bytes)
+          ? (cfg.gpu_vram_total_bytes - cfg.gpu_weights_and_act_bytes)
+          : 0ULL;
+  const uint64_t available_host_ram =
+      (cfg.host_ram_total_bytes > cfg.host_os_and_experts_bytes)
+          ? (cfg.host_ram_total_bytes - cfg.host_os_and_experts_bytes)
+          : 0ULL;
+
+  plan.fits_rx7800xt_vram = (plan.hisparse_gpu_kv_vram_bytes <= available_gpu_vram);
+  plan.fits_host_ddr5_32gib = (plan.hisparse_host_kv_ram_bytes <= available_host_ram);
+  plan.valid = true;
+  return plan;
+}
+
+// ---------------------------------------------------------------------------
+// 3. SparseMqaPrefillRebase (#75369)
+// ---------------------------------------------------------------------------
+
+struct RebasedChunkSelection {
+  uint32_t query_global_pos = 0U;
+  uint32_t chunk_start_offset = 0U;
+  uint32_t chunk_len = 0U;
+  std::vector<uint32_t> global_topk_rows{};
+  std::vector<uint32_t> host_page_ids{};
+  std::vector<uint32_t> offsets_in_page{};
+  bool valid = false;
+};
+
+// Handles chunked prefill and prefix-cache coordinate rebasing for sparse MQA.
+// Ensures local chunk offsets [0, chunk_len) map deterministically onto global sequence
+// positions [prefix_cached_tokens, prefix_cached_tokens + chunk_len) and that selected
+// top-k rows strictly obey causal bounds and page-aligned (page_id, offset_in_page) integrity.
+class SparseMqaPrefillRebase {
+ public:
+  SparseMqaPrefillRebase(uint32_t prefix_cached_tokens,
+                         uint32_t chunk_len,
+                         uint32_t sparse_block_tokens,
+                         uint32_t max_context_tokens = kMaxPositionEmbeddings) noexcept
+      : prefix_cached_tokens_(prefix_cached_tokens),
+        chunk_len_(chunk_len),
+        sparse_block_tokens_(sparse_block_tokens),
+        max_context_tokens_(max_context_tokens) {}
+
+  bool is_valid() const noexcept {
+    if (sparse_block_tokens_ == 0U || chunk_len_ == 0U || max_context_tokens_ == 0U) {
+      return false;
+    }
+    if (prefix_cached_tokens_ > max_context_tokens_) {
+      return false;
+    }
+    return chunk_len_ <= (max_context_tokens_ - prefix_cached_tokens_);
+  }
+
+  uint32_t prefix_cached_tokens() const noexcept { return prefix_cached_tokens_; }
+  uint32_t chunk_len() const noexcept { return chunk_len_; }
+  uint32_t total_seq_len_after_chunk() const noexcept {
+    return prefix_cached_tokens_ + chunk_len_;
+  }
+  uint32_t sparse_block_tokens() const noexcept { return sparse_block_tokens_; }
+
+  // Convert local chunk token index [0, chunk_len) -> global sequence position.
+  std::optional<uint32_t> local_to_global(uint32_t local_idx) const noexcept {
+    if (!is_valid() || local_idx >= chunk_len_) {
+      return std::nullopt;
+    }
+    return prefix_cached_tokens_ + local_idx;
+  }
+
+  // Convert global sequence position -> local chunk token index if inside active chunk.
+  std::optional<uint32_t> global_to_local(uint32_t global_pos) const noexcept {
+    if (!is_valid() || global_pos < prefix_cached_tokens_) {
+      return std::nullopt;
+    }
+    const uint32_t local_idx = global_pos - prefix_cached_tokens_;
+    if (local_idx >= chunk_len_) {
+      return std::nullopt;
+    }
+    return local_idx;
+  }
+
+  // Rebase a query's candidate top-k row indices (which may include prefix indices and
+  // newly appended local chunk indices) for a query at `local_query_idx` in [0, chunk_len).
+  // Filters out any future (> query_global_pos) positions, deduplicates, sorts ascending,
+  // truncates to `top_k`, and computes exact (host_page_id, offset_in_page) pairs.
+  RebasedChunkSelection rebase_selection(uint32_t local_query_idx,
+                                         std::span<const uint32_t> raw_global_candidates,
+                                         uint32_t top_k = kDsaTopK) const {
+    RebasedChunkSelection res{};
+    if (!is_valid() || local_query_idx >= chunk_len_ || top_k == 0U) {
+      return res;
+    }
+
+    const uint32_t q_global = prefix_cached_tokens_ + local_query_idx;
+    res.query_global_pos = q_global;
+    res.chunk_start_offset = prefix_cached_tokens_;
+    res.chunk_len = chunk_len_;
+
+    std::vector<uint32_t> filtered;
+    filtered.reserve(std::min<size_t>(raw_global_candidates.size(), static_cast<size_t>(top_k)));
+    for (uint32_t pos : raw_global_candidates) {
+      if (pos <= q_global) {
+        filtered.push_back(pos);
+      }
+    }
+
+    std::sort(filtered.begin(), filtered.end());
+    filtered.erase(std::unique(filtered.begin(), filtered.end()), filtered.end());
+    if (filtered.size() > static_cast<size_t>(top_k)) {
+      // Keep the most recent causal positions if caller passed more than top_k.
+      const size_t drop = filtered.size() - static_cast<size_t>(top_k);
+      filtered.erase(filtered.begin(),
+                     filtered.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+
+    res.global_topk_rows = std::move(filtered);
+    res.host_page_ids.resize(res.global_topk_rows.size());
+    res.offsets_in_page.resize(res.global_topk_rows.size());
+    for (size_t i = 0; i < res.global_topk_rows.size(); ++i) {
+      const uint32_t pos = res.global_topk_rows[i];
+      res.host_page_ids[i] = pos / sparse_block_tokens_;
+      res.offsets_in_page[i] = pos % sparse_block_tokens_;
+    }
+
+    res.valid = true;
+    return res;
+  }
+
+  // Rebase a chunk-relative index list [0, chunk_len) into global coordinates and map to pages.
+  RebasedChunkSelection rebase_local_indices(uint32_t local_query_idx,
+                                             std::span<const uint32_t> local_indices,
+                                             uint32_t top_k = kDsaTopK) const {
+    if (!is_valid() || local_query_idx >= chunk_len_) {
+      return {};
+    }
+    std::vector<uint32_t> global_candidates;
+    global_candidates.reserve(local_indices.size());
+    for (uint32_t idx : local_indices) {
+      if (idx <= local_query_idx) {
+        global_candidates.push_back(prefix_cached_tokens_ + idx);
+      }
+    }
+    return rebase_selection(local_query_idx, global_candidates, top_k);
+  }
+
+ private:
+  uint32_t prefix_cached_tokens_ = 0U;
+  uint32_t chunk_len_ = 0U;
+  uint32_t sparse_block_tokens_ = kHiSparseDefaultSparseBlockTokens;
+  uint32_t max_context_tokens_ = kMaxPositionEmbeddings;
+};
+
+// ---------------------------------------------------------------------------
+// 4. HiSparseHostKvPool & attend_paged_hisparse(...) Gather Planner (#75369)
+// ---------------------------------------------------------------------------
+
+struct HiSparsePoolConfig {
+  uint32_t num_sparse_layers = kNumDsaLayers;                // 8
+  uint32_t sparse_block_tokens = kHiSparseDefaultSparseBlockTokens; // 256
+  uint32_t indexer_page_tokens = kHiSparseIndexerPageTokens; // 64
+  uint32_t top_k = kDsaTopK;                                 // 2048
+  uint32_t local_window_tokens = kHiSparseDefaultLocalWindowTokens; // 2048
+  uint32_t gpu_hot_cache_rows = 4096U;                       // Active GPU hot slots (>= top_k)
+  HiSparseKvDtype kv_dtype = HiSparseKvDtype::Fp8E4M3;
+  uint64_t max_host_ram_bytes = kDefaultMaxHostKvRamBytes;   // Bounded safely inside 32 GiB RAM
+  uint64_t max_gpu_vram_bytes = kDefaultMaxGpuKvVramBytes;   // Bounded safely inside 16 GiB VRAM
+  uint32_t layer_tp_replicas = 1U;
+  bool shared_host_pool = true;
+  bool allocate_backing_storage = true; // Set false for dry-run metadata-only sizing
+};
+
+struct GatherSlotEntry {
+  uint32_t global_token_idx = 0U;
+  uint32_t host_page_id = 0U;
+  uint32_t offset_in_page = 0U;
+  uint32_t gpu_hot_slot = 0U;
+  bool is_gpu_hit = false;
+  bool is_local_window = false;
+};
+
+struct HiSparseGatherPlan {
+  std::vector<GatherSlotEntry> entries{};
+  uint32_t total_selected_rows = 0U;
+  uint32_t gpu_hit_count = 0U;
+  uint32_t dma_miss_count = 0U;
+  double hit_rate = 0.0;
+  uint64_t dma_bytes = 0ULL;
+  bool valid = false;
+};
+
+class HiSparseHostKvPool {
+ public:
+  explicit HiSparseHostKvPool(const HiSparsePoolConfig& cfg) : cfg_(cfg) {
+    if (cfg_.num_sparse_layers == 0U || cfg_.sparse_block_tokens == 0U ||
+        cfg_.indexer_page_tokens == 0U ||
+        (cfg_.sparse_block_tokens % cfg_.indexer_page_tokens) != 0U ||
+        cfg_.sparse_block_tokens <= cfg_.indexer_page_tokens ||
+        cfg_.gpu_hot_cache_rows == 0U || cfg_.top_k == 0U ||
+        cfg_.layer_tp_replicas == 0U) {
+      valid_ = false;
+      return;
+    }
+
+    bool ovf = false;
+    row_bytes_all_layers_ = checked_mul_u64(
+        static_cast<uint64_t>(cfg_.num_sparse_layers),
+        kv_storage_bytes_per_layer_per_token(cfg_.kv_dtype), &ovf);
+    page_bytes_all_layers_ = checked_mul_u64(
+        row_bytes_all_layers_, static_cast<uint64_t>(cfg_.sparse_block_tokens), &ovf);
+    const uint64_t gpu_hot_bytes = checked_mul_u64(
+        row_bytes_all_layers_, static_cast<uint64_t>(cfg_.gpu_hot_cache_rows), &ovf);
+    const uint64_t host_replica_mult =
+        cfg_.shared_host_pool ? 1ULL : static_cast<uint64_t>(cfg_.layer_tp_replicas);
+    const uint64_t effective_page_budget =
+        checked_mul_u64(page_bytes_all_layers_, host_replica_mult, &ovf);
+
+    if (ovf || gpu_hot_bytes > cfg_.max_gpu_vram_bytes ||
+        gpu_hot_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        effective_page_budget == 0ULL || effective_page_budget > cfg_.max_host_ram_bytes) {
+      valid_ = false;
+      return;
+    }
+
+    max_host_pages_ = static_cast<uint32_t>(
+        std::min<uint64_t>(cfg_.max_host_ram_bytes / effective_page_budget,
+                           static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
+
+    gpu_slot_to_token_.assign(cfg_.gpu_hot_cache_rows, kInvalidToken);
+    gpu_slot_lru_it_.resize(cfg_.gpu_hot_cache_rows);
+
+    if (cfg_.allocate_backing_storage) {
+      gpu_hot_buffer_.assign(static_cast<size_t>(gpu_hot_bytes), 0U);
+    }
+
+    valid_ = true;
+  }
+
+  bool is_valid() const noexcept { return valid_; }
+  const HiSparsePoolConfig& config() const noexcept { return cfg_; }
+  uint64_t row_bytes_all_layers() const noexcept { return row_bytes_all_layers_; }
+  uint64_t page_bytes_all_layers() const noexcept { return page_bytes_all_layers_; }
+  uint32_t max_host_pages() const noexcept { return max_host_pages_; }
+  uint32_t allocated_host_pages() const noexcept {
+    return static_cast<uint32_t>(host_pages_.size());
+  }
+  uint32_t seq_len() const noexcept { return seq_len_; }
+
+  uint64_t host_allocated_bytes() const noexcept {
+    const uint64_t mult =
+        cfg_.shared_host_pool ? 1ULL : static_cast<uint64_t>(cfg_.layer_tp_replicas);
+    return static_cast<uint64_t>(host_pages_.size()) * page_bytes_all_layers_ * mult;
+  }
+
+  uint64_t gpu_hot_cache_bytes() const noexcept {
+    return static_cast<uint64_t>(cfg_.gpu_hot_cache_rows) * row_bytes_all_layers_;
+  }
+
+  // Append a single token's [K | V] row (across all sparse layers) to host DDR5 storage,
+  // and optionally insert it into the GPU hot cache as part of the recent local window.
+  bool append_token_row(std::span<const uint8_t> row_bytes,
+                        bool promote_to_gpu_hot = true,
+                        uint32_t* out_global_token_idx = nullptr) {
+    if (!valid_ || seq_len_ >= kMaxPositionEmbeddings) {
+      return false;
+    }
+    if (cfg_.allocate_backing_storage &&
+        row_bytes.size() != static_cast<size_t>(row_bytes_all_layers_)) {
+      return false;
+    }
+
+    const uint32_t token_idx = seq_len_;
+    const uint32_t page_id = token_idx / cfg_.sparse_block_tokens;
+    const uint32_t offset_in_page = token_idx % cfg_.sparse_block_tokens;
+
+    if (!ensure_host_page(page_id)) {
+      return false;
+    }
+
+    if (cfg_.allocate_backing_storage) {
+      uint8_t* dst = host_pages_[page_id].data() +
+                     static_cast<size_t>(offset_in_page) *
+                         static_cast<size_t>(row_bytes_all_layers_);
+      std::memcpy(dst, row_bytes.data(), static_cast<size_t>(row_bytes_all_layers_));
+    }
+
+    ++seq_len_;
+    if (promote_to_gpu_hot) {
+      bool was_hit = false;
+      (void)touch_or_insert_gpu_hot(token_idx, /*pin_local=*/true, &was_hit);
+    }
+
+    if (out_global_token_idx != nullptr) {
+      *out_global_token_idx = token_idx;
+    }
+    return true;
+  }
+
+  // Bulk-append `num_tokens` zero/synthetic rows (useful for fast long-context pool setup).
+  bool append_bulk_rows(uint32_t num_tokens, bool promote_tail_local_window = true) {
+    if (!valid_ || num_tokens == 0U || num_tokens > (kMaxPositionEmbeddings - seq_len_)) {
+      return false;
+    }
+    const uint32_t new_seq_len = seq_len_ + num_tokens;
+    const uint32_t needed_pages = static_cast<uint32_t>(
+        ceil_div_u64(new_seq_len, cfg_.sparse_block_tokens));
+    if (needed_pages > max_host_pages_) {
+      return false;
+    }
+    for (uint32_t p = static_cast<uint32_t>(host_pages_.size()); p < needed_pages; ++p) {
+      if (!ensure_host_page(p)) {
+        return false;
+      }
+    }
+    seq_len_ = new_seq_len;
+
+    if (promote_tail_local_window) {
+      const uint32_t win = std::min(seq_len_, cfg_.local_window_tokens);
+      const uint32_t start = seq_len_ - win;
+      for (uint32_t tok = start; tok < seq_len_; ++tok) {
+        bool was_hit = false;
+        (void)touch_or_insert_gpu_hot(tok, /*pin_local=*/true, &was_hit);
+      }
+    }
+    return true;
+  }
+
+  bool is_token_in_gpu_hot(uint32_t global_token_idx, uint32_t* out_slot = nullptr) const noexcept {
+    auto it = token_to_gpu_slot_.find(global_token_idx);
+    if (it == token_to_gpu_slot_.end()) {
+      return false;
+    }
+    if (out_slot != nullptr) {
+      *out_slot = it->second;
+    }
+    return true;
+  }
+
+  // Read back a token's [K | V] row from Host DDR5 storage.
+  std::span<const uint8_t> read_host_row(uint32_t global_token_idx) const noexcept {
+    if (!valid_ || !cfg_.allocate_backing_storage || global_token_idx >= seq_len_) {
+      return {};
+    }
+    const uint32_t page_id = global_token_idx / cfg_.sparse_block_tokens;
+    const uint32_t offset_in_page = global_token_idx % cfg_.sparse_block_tokens;
+    if (page_id >= host_pages_.size()) {
+      return {};
+    }
+    const uint8_t* ptr = host_pages_[page_id].data() +
+                         static_cast<size_t>(offset_in_page) *
+                             static_cast<size_t>(row_bytes_all_layers_);
+    return std::span<const uint8_t>(ptr, static_cast<size_t>(row_bytes_all_layers_));
+  }
+
+  // Read back a GPU hot-cache slot's [K | V] row.
+  std::span<const uint8_t> read_gpu_hot_slot(uint32_t gpu_slot) const noexcept {
+    if (!valid_ || !cfg_.allocate_backing_storage || gpu_slot >= cfg_.gpu_hot_cache_rows) {
+      return {};
+    }
+    const uint8_t* ptr = gpu_hot_buffer_.data() +
+                         static_cast<size_t>(gpu_slot) *
+                             static_cast<size_t>(row_bytes_all_layers_);
+    return std::span<const uint8_t>(ptr, static_cast<size_t>(row_bytes_all_layers_));
+  }
+
+  // Plans paged HiSparse gather for a query's selected top-k rows:
+  //   - Resolves each row against the GPU hot cache (hit => 0 DMA, miss => H2D DMA + slot assign)
+  //   - Protects the active local window [seq_len - local_window, seq_len) from eviction
+  //   - When backing storage is enabled, materializes H2D DMA misses into `gpu_hot_buffer_`
+  HiSparseGatherPlan attend_paged_hisparse(std::span<const uint32_t> selected_topk_rows,
+                                           bool include_local_window = false) {
+    HiSparseGatherPlan plan{};
+    if (!valid_ || seq_len_ == 0U) {
+      return plan;
+    }
+
+    const uint32_t local_window_start =
+        (seq_len_ > cfg_.local_window_tokens) ? (seq_len_ - cfg_.local_window_tokens) : 0U;
+
+    std::vector<uint32_t> rows;
+    rows.reserve(selected_topk_rows.size() +
+                 (include_local_window ? static_cast<size_t>(seq_len_ - local_window_start) : 0U));
+    for (uint32_t tok : selected_topk_rows) {
+      if (tok < seq_len_) {
+        rows.push_back(tok);
+      }
+    }
+    if (include_local_window) {
+      for (uint32_t tok = local_window_start; tok < seq_len_; ++tok) {
+        rows.push_back(tok);
+      }
+    }
+
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+
+    if (rows.empty() || rows.size() > static_cast<size_t>(cfg_.gpu_hot_cache_rows)) {
+      return plan;
+    }
+
+    // Build a quick lookup set of protected tokens for this step so we never evict
+    // a row that is also needed by the current gather call.
+    std::unordered_map<uint32_t, bool> protected_this_step;
+    protected_this_step.reserve(rows.size() * 2U);
+    for (uint32_t tok : rows) {
+      protected_this_step.emplace(tok, true);
+    }
+
+    plan.entries.reserve(rows.size());
+    for (uint32_t tok : rows) {
+      const bool in_local = (tok >= local_window_start);
+      bool was_hit = false;
+      const uint32_t slot = touch_or_insert_gpu_hot_protected(
+          tok, local_window_start, protected_this_step, &was_hit);
+      if (slot == kInvalidSlot) {
+        return HiSparseGatherPlan{};
+      }
+
+      GatherSlotEntry entry{};
+      entry.global_token_idx = tok;
+      entry.host_page_id = tok / cfg_.sparse_block_tokens;
+      entry.offset_in_page = tok % cfg_.sparse_block_tokens;
+      entry.gpu_hot_slot = slot;
+      entry.is_gpu_hit = was_hit;
+      entry.is_local_window = in_local;
+      plan.entries.push_back(entry);
+
+      if (was_hit) {
+        ++plan.gpu_hit_count;
+      } else {
+        ++plan.dma_miss_count;
+      }
+    }
+
+    plan.total_selected_rows = static_cast<uint32_t>(plan.entries.size());
+    plan.hit_rate = (plan.total_selected_rows > 0U)
+                        ? (static_cast<double>(plan.gpu_hit_count) /
+                           static_cast<double>(plan.total_selected_rows))
+                        : 0.0;
+    plan.dma_bytes = static_cast<uint64_t>(plan.dma_miss_count) * row_bytes_all_layers_;
+    plan.valid = true;
+    return plan;
+  }
+
+ private:
+  static constexpr uint32_t kInvalidToken = std::numeric_limits<uint32_t>::max();
+  static constexpr uint32_t kInvalidSlot = std::numeric_limits<uint32_t>::max();
+
+  bool ensure_host_page(uint32_t page_id) {
+    if (page_id < host_pages_.size()) {
+      return true;
+    }
+    if (page_id >= max_host_pages_) {
+      return false;
+    }
+    while (host_pages_.size() <= static_cast<size_t>(page_id)) {
+      if (cfg_.allocate_backing_storage) {
+        host_pages_.emplace_back(static_cast<size_t>(page_bytes_all_layers_), 0U);
+      } else {
+        host_pages_.emplace_back();
+      }
+    }
+    return true;
+  }
+
+  void copy_host_row_to_gpu_slot(uint32_t token_idx, uint32_t slot) noexcept {
+    if (!cfg_.allocate_backing_storage) {
+      return;
+    }
+    const uint32_t page_id = token_idx / cfg_.sparse_block_tokens;
+    const uint32_t offset_in_page = token_idx % cfg_.sparse_block_tokens;
+    const uint8_t* src = host_pages_[page_id].data() +
+                         static_cast<size_t>(offset_in_page) *
+                             static_cast<size_t>(row_bytes_all_layers_);
+    uint8_t* dst = gpu_hot_buffer_.data() +
+                   static_cast<size_t>(slot) * static_cast<size_t>(row_bytes_all_layers_);
+    std::memcpy(dst, src, static_cast<size_t>(row_bytes_all_layers_));
+  }
+
+  uint32_t touch_or_insert_gpu_hot(uint32_t token_idx, bool, bool* out_was_hit) {
+    const uint32_t local_window_start =
+        (seq_len_ > cfg_.local_window_tokens) ? (seq_len_ - cfg_.local_window_tokens) : 0U;
+    static const std::unordered_map<uint32_t, bool> kEmptyProtected;
+    return touch_or_insert_gpu_hot_protected(
+        token_idx, local_window_start, kEmptyProtected, out_was_hit);
+  }
+
+  uint32_t touch_or_insert_gpu_hot_protected(
+      uint32_t token_idx,
+      uint32_t local_window_start,
+      const std::unordered_map<uint32_t, bool>& protected_this_step,
+      bool* out_was_hit) {
+    auto it = token_to_gpu_slot_.find(token_idx);
+    if (it != token_to_gpu_slot_.end()) {
+      const uint32_t slot = it->second;
+      lru_order_.splice(lru_order_.end(), lru_order_, gpu_slot_lru_it_[slot]);
+      if (out_was_hit != nullptr) *out_was_hit = true;
+      return slot;
+    }
+
+    if (out_was_hit != nullptr) *out_was_hit = false;
+
+    // 1. Prefer a free slot first.
+    if (next_free_slot_ < cfg_.gpu_hot_cache_rows) {
+      const uint32_t slot = next_free_slot_++;
+      gpu_slot_to_token_[slot] = token_idx;
+      lru_order_.push_back(slot);
+      gpu_slot_lru_it_[slot] = std::prev(lru_order_.end());
+      token_to_gpu_slot_.emplace(token_idx, slot);
+      copy_host_row_to_gpu_slot(token_idx, slot);
+      return slot;
+    }
+
+    // 2. O(1) amortized LRU eviction from oldest front, preferring non-local-window rows first.
+    uint32_t victim_any = kInvalidSlot;
+    uint32_t victim = kInvalidSlot;
+    for (uint32_t s : lru_order_) {
+      const uint32_t resident = gpu_slot_to_token_[s];
+      if (!protected_this_step.empty() &&
+          protected_this_step.find(resident) != protected_this_step.end()) {
+        continue;
+      }
+      if (resident < local_window_start) {
+        victim = s;
+        break;
+      }
+      if (victim_any == kInvalidSlot) {
+        victim_any = s;
+      }
+    }
+    if (victim == kInvalidSlot) {
+      victim = victim_any;
+    }
+    if (victim == kInvalidSlot) {
+      return kInvalidSlot;
+    }
+
+    const uint32_t evicted_token = gpu_slot_to_token_[victim];
+    token_to_gpu_slot_.erase(evicted_token);
+    gpu_slot_to_token_[victim] = token_idx;
+    lru_order_.splice(lru_order_.end(), lru_order_, gpu_slot_lru_it_[victim]);
+    token_to_gpu_slot_.emplace(token_idx, victim);
+    copy_host_row_to_gpu_slot(token_idx, victim);
+    return victim;
+  }
+
+  HiSparsePoolConfig cfg_{};
+  bool valid_ = false;
+  uint64_t row_bytes_all_layers_ = 0ULL;
+  uint64_t page_bytes_all_layers_ = 0ULL;
+  uint32_t max_host_pages_ = 0U;
+  uint32_t seq_len_ = 0U;
+  uint32_t next_free_slot_ = 0U;
+  std::vector<std::vector<uint8_t>> host_pages_{};
+  std::vector<uint8_t> gpu_hot_buffer_{};
+  std::vector<uint32_t> gpu_slot_to_token_{};
+  std::list<uint32_t> lru_order_{};
+  std::vector<std::list<uint32_t>::iterator> gpu_slot_lru_it_{};
+  std::unordered_map<uint32_t, uint32_t> token_to_gpu_slot_{};
+};
+
+// Free-function convenience wrapper matching upstream `attend_paged_hisparse(...)` naming.
+inline HiSparseGatherPlan attend_paged_hisparse(HiSparseHostKvPool& pool,
+                                                std::span<const uint32_t> selected_topk_rows,
+                                                bool include_local_window = false) {
+  return pool.attend_paged_hisparse(selected_topk_rows, include_local_window);
+}
+
+} // namespace strata::nemochonk

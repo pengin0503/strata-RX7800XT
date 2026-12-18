@@ -1,0 +1,1209 @@
+#pragma once
+
+#include "nemochonk_config.hpp"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <limits>
+#include <optional>
+#include <queue>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace strata::nemochonk {
+
+// Mistral Tekken v15 (n4-v6, vocab=262,144) constants.
+inline constexpr std::string_view kTekkenVersion = "v15";
+inline constexpr std::string_view kTekkenVariant = "n4-v6";
+inline constexpr uint32_t kDefaultNumSpecialTokens = 1000;
+
+// Canonical Tekken v15 special control token strings.
+inline constexpr std::string_view kTokUnk = "<unk>";
+inline constexpr std::string_view kTokBos = "<s>";
+inline constexpr std::string_view kTokEos = "</s>";
+inline constexpr std::string_view kTokInst = "[INST]";
+inline constexpr std::string_view kTokInstEnd = "[/INST]";
+inline constexpr std::string_view kTokAvailableTools = "[AVAILABLE_TOOLS]";
+inline constexpr std::string_view kTokAvailableToolsEnd = "[/AVAILABLE_TOOLS]";
+inline constexpr std::string_view kTokToolResults = "[TOOL_RESULTS]";
+inline constexpr std::string_view kTokToolResultsEnd = "[/TOOL_RESULTS]";
+inline constexpr std::string_view kTokToolCalls = "[TOOL_CALLS]";
+inline constexpr std::string_view kTokSystemPrompt = "[SYSTEM_PROMPT]";
+inline constexpr std::string_view kTokSystemPromptEnd = "[/SYSTEM_PROMPT]";
+inline constexpr std::string_view kTokThink = "[THINK]";
+inline constexpr std::string_view kTokThinkEnd = "[/THINK]";
+
+// Canonical synthetic/default Tekken v15 special token IDs.
+inline constexpr uint32_t kDefaultUnkId = 0;
+inline constexpr uint32_t kDefaultBosId = 1;
+inline constexpr uint32_t kDefaultEosId = 2;
+inline constexpr uint32_t kDefaultInstId = 3;
+inline constexpr uint32_t kDefaultInstEndId = 4;
+inline constexpr uint32_t kDefaultAvailableToolsId = 5;
+inline constexpr uint32_t kDefaultAvailableToolsEndId = 6;
+inline constexpr uint32_t kDefaultToolResultsId = 7;
+inline constexpr uint32_t kDefaultToolResultsEndId = 8;
+inline constexpr uint32_t kDefaultToolCallsId = 9;
+inline constexpr uint32_t kDefaultSystemPromptId = 17;
+inline constexpr uint32_t kDefaultSystemPromptEndId = 18;
+inline constexpr uint32_t kDefaultThinkId = 35;
+inline constexpr uint32_t kDefaultThinkEndId = 36;
+
+enum class ChatRole : uint8_t {
+  System = 0,
+  User = 1,
+  Assistant = 2,
+  Tool = 3,
+};
+
+struct TekkenChatMessage {
+  ChatRole role = ChatRole::User;
+  std::string content;
+  std::string reasoning_content; // Optional assistant reasoning inside [THINK]...[/THINK]
+  std::string tool_calls_json;   // Optional assistant tool call payload after [TOOL_CALLS]
+  std::string tool_call_id;      // Optional tool call ID for ChatRole::Tool
+  std::string name;              // Optional tool name for ChatRole::Tool
+};
+
+inline constexpr std::string_view reasoning_effort_to_string(ReasoningEffort effort) noexcept {
+  switch (effort) {
+    case ReasoningEffort::Low:
+      return "low";
+    case ReasoningEffort::High:
+      return "high";
+    case ReasoningEffort::Max:
+      return "max";
+  }
+  return "low";
+}
+
+namespace tekken_detail {
+
+inline constexpr std::size_t kMaxJsonDepth = 64;
+
+inline bool parse_u32_strict(std::string_view s, uint32_t& out) noexcept {
+  if (s.empty()) {
+    return false;
+  }
+  uint32_t val = 0;
+  const char* begin = s.data();
+  const char* end = s.data() + s.size();
+  const auto res = std::from_chars(begin, end, val, 10);
+  if (res.ec != std::errc{} || res.ptr != end) {
+    return false;
+  }
+  out = val;
+  return true;
+}
+
+inline int hex_nibble(char c) noexcept {
+  if (c >= '0' && c <= '9') return static_cast<int>(c - '0');
+  if (c >= 'a' && c <= 'f') return static_cast<int>(c - 'a') + 10;
+  if (c >= 'A' && c <= 'F') return static_cast<int>(c - 'A') + 10;
+  return -1;
+}
+
+inline void append_utf8(uint32_t cp, std::string& out) {
+  if (cp <= 0x7FU) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7FFU) {
+    out.push_back(static_cast<char>(0xC0U | ((cp >> 6U) & 0x1FU)));
+    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  } else if (cp <= 0xFFFFU) {
+    out.push_back(static_cast<char>(0xE0U | ((cp >> 12U) & 0x0FU)));
+    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  } else if (cp <= 0x10FFFFU) {
+    out.push_back(static_cast<char>(0xF0U | ((cp >> 18U) & 0x07U)));
+    out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  } else {
+    // Replacement character U+FFFD
+    out.append("\xEF\xBF\xBD", 3);
+  }
+}
+
+inline std::string json_escape_string(std::string_view input) {
+  std::string out;
+  out.reserve(input.size() + 8);
+  for (char ch : input) {
+    const uint8_t c = static_cast<uint8_t>(ch);
+    switch (c) {
+      case '"':
+        out.append("\\\"");
+        break;
+      case '\\':
+        out.append("\\\\");
+        break;
+      case '\b':
+        out.append("\\b");
+        break;
+      case '\f':
+        out.append("\\f");
+        break;
+      case '\n':
+        out.append("\\n");
+        break;
+      case '\r':
+        out.append("\\r");
+        break;
+      case '\t':
+        out.append("\\t");
+        break;
+      default:
+        if (c < 0x20U) {
+          static constexpr char kHex[] = "0123456789abcdef";
+          out.append("\\u00");
+          out.push_back(kHex[(c >> 4U) & 0x0FU]);
+          out.push_back(kHex[c & 0x0FU]);
+        } else {
+          out.push_back(ch);
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+// Strict RFC 4648 Base64 decoder with bounds checking.
+inline bool base64_decode(std::string_view encoded, std::string& out, std::string* err = nullptr) {
+  static constexpr auto kDecodeTable = []() {
+    std::array<int8_t, 256> tbl{};
+    tbl.fill(-1);
+    for (int i = 0; i < 26; ++i) {
+      tbl[static_cast<std::size_t>('A' + i)] = static_cast<int8_t>(i);
+      tbl[static_cast<std::size_t>('a' + i)] = static_cast<int8_t>(i + 26);
+    }
+    for (int i = 0; i < 10; ++i) {
+      tbl[static_cast<std::size_t>('0' + i)] = static_cast<int8_t>(i + 52);
+    }
+    tbl[static_cast<std::size_t>('+')] = 62;
+    tbl[static_cast<std::size_t>('/')] = 63;
+    return tbl;
+  }();
+
+  out.clear();
+  if (encoded.empty()) {
+    return true;
+  }
+
+  // Strip ASCII whitespace if present.
+  std::string clean;
+  clean.reserve(encoded.size());
+  for (char c : encoded) {
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      continue;
+    }
+    clean.push_back(c);
+  }
+
+  if ((clean.size() % 4U) != 0U) {
+    if (err) *err = "Invalid base64 length (not a multiple of 4)";
+    return false;
+  }
+
+  out.reserve((clean.size() / 4U) * 3U);
+  for (std::size_t i = 0; i < clean.size(); i += 4U) {
+    const uint8_t c0 = static_cast<uint8_t>(clean[i]);
+    const uint8_t c1 = static_cast<uint8_t>(clean[i + 1U]);
+    const uint8_t c2 = static_cast<uint8_t>(clean[i + 2U]);
+    const uint8_t c3 = static_cast<uint8_t>(clean[i + 3U]);
+
+    const int8_t v0 = kDecodeTable[c0];
+    const int8_t v1 = kDecodeTable[c1];
+    if (v0 < 0 || v1 < 0) {
+      if (err) *err = "Invalid base64 character";
+      return false;
+    }
+
+    const bool pad2 = (c2 == '=');
+    const bool pad3 = (c3 == '=');
+    if (pad2 && !pad3) {
+      if (err) *err = "Invalid base64 padding";
+      return false;
+    }
+    if ((pad2 || pad3) && (i + 4U != clean.size())) {
+      if (err) *err = "Base64 padding must only appear in final quantum";
+      return false;
+    }
+
+    const int8_t v2 = pad2 ? int8_t{0} : kDecodeTable[c2];
+    const int8_t v3 = pad3 ? int8_t{0} : kDecodeTable[c3];
+    if ((!pad2 && v2 < 0) || (!pad3 && v3 < 0)) {
+      if (err) *err = "Invalid base64 character";
+      return false;
+    }
+
+    const uint32_t triple = (static_cast<uint32_t>(v0) << 18U) |
+                            (static_cast<uint32_t>(v1) << 12U) |
+                            (static_cast<uint32_t>(v2) << 6U) |
+                            static_cast<uint32_t>(v3);
+
+    out.push_back(static_cast<char>((triple >> 16U) & 0xFFU));
+    if (!pad2) {
+      out.push_back(static_cast<char>((triple >> 8U) & 0xFFU));
+    }
+    if (!pad3) {
+      out.push_back(static_cast<char>(triple & 0xFFU));
+    }
+  }
+  return true;
+}
+
+struct JsonValue {
+  enum class Kind : uint8_t {
+    Null,
+    Bool,
+    Number,
+    String,
+    Array,
+    Object,
+  };
+
+  Kind kind = Kind::Null;
+  bool bool_val = false;
+  std::string str_val;
+  std::string raw_number;
+  std::vector<JsonValue> arr_val;
+  std::unordered_map<std::string, JsonValue> obj_val;
+
+  const JsonValue* find(const std::string& key) const {
+    if (kind != Kind::Object) return nullptr;
+    const auto it = obj_val.find(key);
+    return (it == obj_val.end()) ? nullptr : &it->second;
+  }
+
+  bool as_u32(uint32_t& out) const noexcept {
+    if (kind != Kind::Number) return false;
+    return parse_u32_strict(raw_number, out);
+  }
+};
+
+class MiniJsonParser {
+ public:
+  explicit MiniJsonParser(std::string_view input) : input_(input) {}
+
+  bool parse(JsonValue& out, std::string* err = nullptr) {
+    skip_ws();
+    if (!parse_value(out, 0, err)) {
+      return false;
+    }
+    skip_ws();
+    if (pos_ != input_.size()) {
+      set_err(err, "Trailing characters after JSON root value");
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  static void set_err(std::string* err, std::string_view msg) {
+    if (err && err->empty()) {
+      *err = std::string(msg);
+    }
+  }
+
+  void skip_ws() noexcept {
+    while (pos_ < input_.size()) {
+      const char c = input_[pos_];
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        ++pos_;
+      } else {
+        break;
+      }
+    }
+  }
+
+  bool parse_value(JsonValue& out, std::size_t depth, std::string* err) {
+    if (depth > kMaxJsonDepth) {
+      set_err(err, "JSON nesting depth exceeded");
+      return false;
+    }
+    skip_ws();
+    if (pos_ >= input_.size()) {
+      set_err(err, "Unexpected end of JSON input");
+      return false;
+    }
+    const char c = input_[pos_];
+    if (c == '{') return parse_object(out, depth + 1, err);
+    if (c == '[') return parse_array(out, depth + 1, err);
+    if (c == '"') {
+      out = JsonValue{};
+      out.kind = JsonValue::Kind::String;
+      return parse_string(out.str_val, err);
+    }
+    if (c == 't') return parse_literal("true", JsonValue::Kind::Bool, true, out, err);
+    if (c == 'f') return parse_literal("false", JsonValue::Kind::Bool, false, out, err);
+    if (c == 'n') return parse_literal("null", JsonValue::Kind::Null, false, out, err);
+    if (c == '-' || (c >= '0' && c <= '9')) return parse_number(out, err);
+    set_err(err, "Unexpected token in JSON");
+    return false;
+  }
+
+  bool parse_literal(std::string_view lit,
+                     JsonValue::Kind kind,
+                     bool bval,
+                     JsonValue& out,
+                     std::string* err) {
+    if (pos_ + lit.size() > input_.size() || input_.substr(pos_, lit.size()) != lit) {
+      set_err(err, "Invalid JSON literal");
+      return false;
+    }
+    pos_ += lit.size();
+    out = JsonValue{};
+    out.kind = kind;
+    out.bool_val = bval;
+    return true;
+  }
+
+  bool parse_number(JsonValue& out, std::string* err) {
+    const std::size_t start = pos_;
+    if (pos_ < input_.size() && input_[pos_] == '-') ++pos_;
+    if (pos_ >= input_.size() || input_[pos_] < '0' || input_[pos_] > '9') {
+      set_err(err, "Invalid JSON number");
+      return false;
+    }
+    if (input_[pos_] == '0') {
+      ++pos_;
+    } else {
+      while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') {
+        ++pos_;
+      }
+    }
+    if (pos_ < input_.size() && input_[pos_] == '.') {
+      ++pos_;
+      if (pos_ >= input_.size() || input_[pos_] < '0' || input_[pos_] > '9') {
+        set_err(err, "Invalid JSON fractional number");
+        return false;
+      }
+      while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') {
+        ++pos_;
+      }
+    }
+    if (pos_ < input_.size() && (input_[pos_] == 'e' || input_[pos_] == 'E')) {
+      ++pos_;
+      if (pos_ < input_.size() && (input_[pos_] == '+' || input_[pos_] == '-')) ++pos_;
+      if (pos_ >= input_.size() || input_[pos_] < '0' || input_[pos_] > '9') {
+        set_err(err, "Invalid JSON exponent");
+        return false;
+      }
+      while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') {
+        ++pos_;
+      }
+    }
+    out = JsonValue{};
+    out.kind = JsonValue::Kind::Number;
+    out.raw_number = std::string(input_.substr(start, pos_ - start));
+    return true;
+  }
+
+  bool parse_hex4(uint32_t& out, std::string* err) {
+    if (pos_ + 4U > input_.size()) {
+      set_err(err, "Truncated unicode escape in JSON string");
+      return false;
+    }
+    uint32_t val = 0;
+    for (std::size_t i = 0; i < 4U; ++i) {
+      const int nib = hex_nibble(input_[pos_ + i]);
+      if (nib < 0) {
+        set_err(err, "Invalid hex digit in JSON unicode escape");
+        return false;
+      }
+      val = (val << 4U) | static_cast<uint32_t>(nib);
+    }
+    pos_ += 4U;
+    out = val;
+    return true;
+  }
+
+  bool parse_string(std::string& out, std::string* err) {
+    if (pos_ >= input_.size() || input_[pos_] != '"') {
+      set_err(err, "Expected opening quote for JSON string");
+      return false;
+    }
+    ++pos_;
+    out.clear();
+    while (pos_ < input_.size()) {
+      const char c = input_[pos_++];
+      if (c == '"') {
+        return true;
+      }
+      if (c == '\\') {
+        if (pos_ >= input_.size()) {
+          set_err(err, "Unterminated escape in JSON string");
+          return false;
+        }
+        const char esc = input_[pos_++];
+        switch (esc) {
+          case '"': out.push_back('"'); break;
+          case '\\': out.push_back('\\'); break;
+          case '/': out.push_back('/'); break;
+          case 'b': out.push_back('\b'); break;
+          case 'f': out.push_back('\f'); break;
+          case 'n': out.push_back('\n'); break;
+          case 'r': out.push_back('\r'); break;
+          case 't': out.push_back('\t'); break;
+          case 'u': {
+            uint32_t cp = 0;
+            if (!parse_hex4(cp, err)) return false;
+            // Handle UTF-16 surrogate pair (replace any lone surrogate with U+FFFD)
+            if (cp >= 0xD800U && cp <= 0xDBFFU) {
+              if (pos_ + 2U <= input_.size() && input_[pos_] == '\\' && input_[pos_ + 1U] == 'u') {
+                pos_ += 2U;
+                uint32_t low = 0;
+                if (!parse_hex4(low, err)) return false;
+                if (low >= 0xDC00U && low <= 0xDFFFU) {
+                  cp = 0x10000U + (((cp - 0xD800U) << 10U) | (low - 0xDC00U));
+                } else {
+                  append_utf8(0xFFFDU, out);
+                  cp = (low >= 0xD800U && low <= 0xDFFFU) ? 0xFFFDU : low;
+                }
+              } else {
+                cp = 0xFFFDU;
+              }
+            } else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
+              cp = 0xFFFDU;
+            }
+            append_utf8(cp, out);
+            break;
+          }
+          default:
+            set_err(err, "Invalid escape sequence in JSON string");
+            return false;
+        }
+      } else {
+        if (static_cast<uint8_t>(c) < 0x20U) {
+          set_err(err, "Unescaped control character in JSON string");
+          return false;
+        }
+        out.push_back(c);
+      }
+    }
+    set_err(err, "Unterminated JSON string");
+    return false;
+  }
+
+  bool parse_array(JsonValue& out, std::size_t depth, std::string* err) {
+    ++pos_; // skip '['
+    out = JsonValue{};
+    out.kind = JsonValue::Kind::Array;
+    skip_ws();
+    if (pos_ < input_.size() && input_[pos_] == ']') {
+      ++pos_;
+      return true;
+    }
+    while (pos_ < input_.size()) {
+      JsonValue elem;
+      if (!parse_value(elem, depth, err)) return false;
+      out.arr_val.push_back(std::move(elem));
+      skip_ws();
+      if (pos_ >= input_.size()) {
+        set_err(err, "Unterminated JSON array");
+        return false;
+      }
+      if (input_[pos_] == ']') {
+        ++pos_;
+        return true;
+      }
+      if (input_[pos_] != ',') {
+        set_err(err, "Expected ',' or ']' in JSON array");
+        return false;
+      }
+      ++pos_;
+    }
+    set_err(err, "Unterminated JSON array");
+    return false;
+  }
+
+  bool parse_object(JsonValue& out, std::size_t depth, std::string* err) {
+    ++pos_; // skip '{'
+    out = JsonValue{};
+    out.kind = JsonValue::Kind::Object;
+    skip_ws();
+    if (pos_ < input_.size() && input_[pos_] == '}') {
+      ++pos_;
+      return true;
+    }
+    while (pos_ < input_.size()) {
+      skip_ws();
+      std::string key;
+      if (!parse_string(key, err)) return false;
+      skip_ws();
+      if (pos_ >= input_.size() || input_[pos_] != ':') {
+        set_err(err, "Expected ':' after JSON object key");
+        return false;
+      }
+      ++pos_;
+      JsonValue val;
+      if (!parse_value(val, depth, err)) return false;
+      out.obj_val.insert_or_assign(std::move(key), std::move(val));
+      skip_ws();
+      if (pos_ >= input_.size()) {
+        set_err(err, "Unterminated JSON object");
+        return false;
+      }
+      if (input_[pos_] == '}') {
+        ++pos_;
+        return true;
+      }
+      if (input_[pos_] != ',') {
+        set_err(err, "Expected ',' or '}' in JSON object");
+        return false;
+      }
+      ++pos_;
+    }
+    set_err(err, "Unterminated JSON object");
+    return false;
+  }
+
+  std::string_view input_;
+  std::size_t pos_ = 0;
+};
+
+} // namespace tekken_detail
+
+// Header-only Mistral Tekken v15 (n4-v6, vocab=262,144) tokenizer & v15 chat formatter.
+class TekkenTokenizer {
+ public:
+  TekkenTokenizer() { init_synthetic(); }
+
+  // Initializes a self-contained synthetic Tekken v15 byte-fallback vocabulary
+  // (vocab=262,144, 1,000 special token slots + 256 lossless raw byte tokens)
+  // suitable for hardware-free self-tests.
+  void init_synthetic(uint32_t vocab_size = kVocabSize,
+                      uint32_t num_special_tokens = kDefaultNumSpecialTokens) {
+    clear_tables();
+    version_ = std::string(kTekkenVersion);
+    vocab_size_ = (vocab_size >= num_special_tokens + 256U) ? vocab_size : (num_special_tokens + 256U);
+    num_special_tokens_ = num_special_tokens;
+
+    register_default_special_tokens();
+    ensure_byte_fallback_tokens();
+    rebuild_special_matcher();
+    initialized_ = true;
+  }
+
+  // Loads a minimal or standard Mistral tekken.json from an in-memory JSON string.
+  bool load_from_json(std::string_view json_text, std::string* err = nullptr) {
+    tekken_detail::JsonValue root;
+    tekken_detail::MiniJsonParser parser(json_text);
+    if (!parser.parse(root, err) || root.kind != tekken_detail::JsonValue::Kind::Object) {
+      if (err && err->empty()) *err = "tekken.json root must be a JSON object";
+      return false;
+    }
+
+    uint32_t parsed_vocab_size = kVocabSize;
+    uint32_t parsed_num_special = kDefaultNumSpecialTokens;
+    std::string parsed_version(kTekkenVersion);
+
+    const tekken_detail::JsonValue* cfg = root.find("config");
+    const tekken_detail::JsonValue* src =
+        (cfg && cfg->kind == tekken_detail::JsonValue::Kind::Object) ? cfg : &root;
+
+    if (const auto* v = src->find("version")) {
+      if (v->kind == tekken_detail::JsonValue::Kind::String && !v->str_val.empty()) {
+        parsed_version = v->str_val;
+      } else if (v->kind == tekken_detail::JsonValue::Kind::Number && !v->raw_number.empty()) {
+        parsed_version = "v" + v->raw_number;
+      }
+    } else if (const auto* v2 = src->find("tekken_version")) {
+      if (v2->kind == tekken_detail::JsonValue::Kind::String && !v2->str_val.empty()) {
+        parsed_version = v2->str_val;
+      } else if (v2->kind == tekken_detail::JsonValue::Kind::Number && !v2->raw_number.empty()) {
+        parsed_version = "v" + v2->raw_number;
+      }
+    }
+
+    if (const auto* v = src->find("default_vocab_size")) {
+      if (!v->as_u32(parsed_vocab_size)) {
+        if (err) *err = "Invalid default_vocab_size in tekken.json";
+        return false;
+      }
+    } else if (const auto* v2 = src->find("vocab_size")) {
+      if (!v2->as_u32(parsed_vocab_size)) {
+        if (err) *err = "Invalid vocab_size in tekken.json";
+        return false;
+      }
+    }
+
+    if (const auto* v = src->find("default_num_special_tokens")) {
+      if (!v->as_u32(parsed_num_special)) {
+        if (err) *err = "Invalid default_num_special_tokens in tekken.json";
+        return false;
+      }
+    } else if (const auto* v2 = src->find("num_special_tokens")) {
+      if (!v2->as_u32(parsed_num_special)) {
+        if (err) *err = "Invalid num_special_tokens in tekken.json";
+        return false;
+      }
+    }
+
+    if (parsed_num_special == 0U || parsed_vocab_size < 256U || parsed_num_special > parsed_vocab_size - 256U) {
+      if (err) {
+        *err = "tekken.json vocab_size must be at least num_special_tokens + 256";
+      }
+      return false;
+    }
+
+    // Build into a temporary tokenizer first for strong exception/error safety.
+    TekkenTokenizer next(/*empty_init=*/true);
+    next.version_ = std::move(parsed_version);
+    next.vocab_size_ = parsed_vocab_size;
+    next.num_special_tokens_ = parsed_num_special;
+
+    // Parse special_tokens array if present.
+    if (const auto* st = root.find("special_tokens")) {
+      if (st->kind != tekken_detail::JsonValue::Kind::Array) {
+        if (err) *err = "tekken.json special_tokens must be an array";
+        return false;
+      }
+      for (const auto& item : st->arr_val) {
+        if (item.kind != tekken_detail::JsonValue::Kind::Object) {
+          if (err) *err = "tekken.json special_tokens entry must be an object";
+          return false;
+        }
+        const auto* rank_v = item.find("rank");
+        const auto* tok_v = item.find("token_str");
+        if (!rank_v || !tok_v || tok_v->kind != tekken_detail::JsonValue::Kind::String) {
+          if (err) *err = "tekken.json special_tokens entry requires numeric rank and string token_str";
+          return false;
+        }
+        uint32_t rank = 0;
+        if (!rank_v->as_u32(rank) || rank >= next.num_special_tokens_) {
+          if (err) *err = "tekken.json special token rank out of bounds";
+          return false;
+        }
+        if (!tok_v->str_val.empty()) {
+          next.register_special_token(rank, tok_v->str_val);
+        }
+      }
+    }
+
+    // Ensure all canonical Tekken v15 control tokens exist (without overwriting explicit JSON entries).
+    next.register_default_special_tokens(/*overwrite=*/false);
+
+    // Parse vocab array if present (base64 token_bytes + rank).
+    const uint32_t max_vocab_rank = next.vocab_size_ - next.num_special_tokens_;
+    if (const auto* vocab = root.find("vocab")) {
+      if (vocab->kind != tekken_detail::JsonValue::Kind::Array) {
+        if (err) *err = "tekken.json vocab must be an array";
+        return false;
+      }
+      for (const auto& entry : vocab->arr_val) {
+        if (entry.kind != tekken_detail::JsonValue::Kind::Object) {
+          if (err) *err = "tekken.json vocab entry must be an object";
+          return false;
+        }
+        const auto* rank_v = entry.find("rank");
+        const auto* b64_v = entry.find("token_bytes");
+        if (!rank_v || !b64_v || b64_v->kind != tekken_detail::JsonValue::Kind::String) {
+          if (err) *err = "tekken.json vocab entry requires numeric rank and base64 token_bytes";
+          return false;
+        }
+        uint32_t rank = 0;
+        if (!rank_v->as_u32(rank) || rank >= max_vocab_rank) {
+          if (err) *err = "tekken.json vocab rank out of bounds";
+          return false;
+        }
+        std::string decoded_bytes;
+        if (!tekken_detail::base64_decode(b64_v->str_val, decoded_bytes, err)) {
+          return false;
+        }
+        if (decoded_bytes.empty()) {
+          if (err) *err = "tekken.json vocab entry decoded to empty byte sequence";
+          return false;
+        }
+        next.register_vocab_token(rank, std::move(decoded_bytes));
+      }
+    }
+
+    // Guarantee lossless 256-byte fallback coverage even for minimal tekken.json files.
+    next.ensure_byte_fallback_tokens();
+    next.rebuild_special_matcher();
+    next.initialized_ = true;
+
+    *this = std::move(next);
+    return true;
+  }
+
+  // Loads tekken.json from disk.
+  bool load_from_file(const std::string& path, std::string* err = nullptr) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+      if (err) *err = "Failed to open tekken.json file: " + path;
+      return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    if (!ifs.good() && !ifs.eof()) {
+      if (err) *err = "Failed to read tekken.json file: " + path;
+      return false;
+    }
+    return load_from_json(oss.str(), err);
+  }
+
+  // Metadata accessors
+  bool is_initialized() const noexcept { return initialized_; }
+  const std::string& version() const noexcept { return version_; }
+  uint32_t vocab_size() const noexcept { return vocab_size_; }
+  uint32_t num_special_tokens() const noexcept { return num_special_tokens_; }
+  std::size_t loaded_vocab_entries() const noexcept { return vocab_id_to_bytes_.size(); }
+  std::size_t loaded_special_tokens() const noexcept { return special_id_to_str_.size(); }
+
+  std::optional<uint32_t> special_token_id(std::string_view token_str) const {
+    const auto it = special_str_to_id_.find(std::string(token_str));
+    if (it == special_str_to_id_.end()) return std::nullopt;
+    return it->second;
+  }
+
+  bool is_special_token(uint32_t token_id) const noexcept {
+    return special_id_to_str_.find(token_id) != special_id_to_str_.end();
+  }
+
+  // Convenience accessors for core Tekken v15 control tokens.
+  uint32_t bos_id() const { return special_token_id(kTokBos).value_or(kDefaultBosId); }
+  uint32_t eos_id() const { return special_token_id(kTokEos).value_or(kDefaultEosId); }
+  uint32_t inst_id() const { return special_token_id(kTokInst).value_or(kDefaultInstId); }
+  uint32_t inst_end_id() const { return special_token_id(kTokInstEnd).value_or(kDefaultInstEndId); }
+  uint32_t think_id() const { return special_token_id(kTokThink).value_or(kDefaultThinkId); }
+  uint32_t think_end_id() const { return special_token_id(kTokThinkEnd).value_or(kDefaultThinkEndId); }
+  uint32_t tool_calls_id() const { return special_token_id(kTokToolCalls).value_or(kDefaultToolCallsId); }
+  uint32_t tool_results_id() const { return special_token_id(kTokToolResults).value_or(kDefaultToolResultsId); }
+  uint32_t system_prompt_id() const { return special_token_id(kTokSystemPrompt).value_or(kDefaultSystemPromptId); }
+  uint32_t system_prompt_end_id() const { return special_token_id(kTokSystemPromptEnd).value_or(kDefaultSystemPromptEndId); }
+
+  // Encodes arbitrary UTF-8 or raw binary bytes into Tekken token IDs.
+  // When parse_special == true, registered special control tokens are matched longest-first.
+  // All remaining bytes are BPE-merged against loaded vocab entries with exact 256-byte fallback.
+  std::vector<uint32_t> encode(std::string_view text,
+                               bool add_bos = false,
+                               bool add_eos = false,
+                               bool parse_special = true) const {
+    std::vector<uint32_t> tokens;
+    tokens.reserve(text.size() + (add_bos ? 1U : 0U) + (add_eos ? 1U : 0U));
+
+    if (add_bos) {
+      tokens.push_back(bos_id());
+    }
+
+    if (!text.empty()) {
+      if (!parse_special || special_tokens_by_len_desc_.empty()) {
+        encode_bytes_bpe(text, tokens);
+      } else {
+        std::size_t cursor = 0;
+        std::size_t plain_start = 0;
+        while (cursor < text.size()) {
+          uint32_t matched_id = 0;
+          std::size_t matched_len = 0;
+          if (match_special_at(text, cursor, matched_id, matched_len)) {
+            if (cursor > plain_start) {
+              encode_bytes_bpe(text.substr(plain_start, cursor - plain_start), tokens);
+            }
+            tokens.push_back(matched_id);
+            cursor += matched_len;
+            plain_start = cursor;
+          } else {
+            ++cursor;
+          }
+        }
+        if (plain_start < text.size()) {
+          encode_bytes_bpe(text.substr(plain_start), tokens);
+        }
+      }
+    }
+
+    if (add_eos) {
+      tokens.push_back(eos_id());
+    }
+    return tokens;
+  }
+
+  // Decodes token IDs back into exact bytes/UTF-8 string.
+  // Out-of-bounds token IDs are safely ignored.
+  std::string decode(const std::vector<uint32_t>& tokens, bool skip_special_tokens = false) const {
+    std::string out;
+    out.reserve(tokens.size() * 2U);
+    for (uint32_t id : tokens) {
+      if (id >= vocab_size_) {
+        continue;
+      }
+      if (id < num_special_tokens_) {
+        if (skip_special_tokens) continue;
+        const auto it = special_id_to_str_.find(id);
+        if (it != special_id_to_str_.end()) {
+          out.append(it->second);
+        }
+      } else {
+        const auto it = vocab_id_to_bytes_.find(id);
+        if (it != vocab_id_to_bytes_.end()) {
+          out.append(it->second);
+        }
+      }
+    }
+    return out;
+  }
+
+  // Formats a conversation using the Mistral v15 chat template with explicit
+  // reasoning_effort (low/high/max) and tool-call / tool-result tags.
+  static std::string format_v15_chat_prompt(const std::vector<TekkenChatMessage>& messages,
+                                            ReasoningEffort effort = ReasoningEffort::Low,
+                                            std::string_view tools_json = {},
+                                            bool add_generation_prompt = true) {
+    std::string out;
+    out.reserve(512);
+    out.append(kTokBos);
+
+    // Collect any leading or embedded system messages into a unified [SYSTEM_PROMPT] block.
+    std::string system_body;
+    for (const auto& msg : messages) {
+      if (msg.role == ChatRole::System && !msg.content.empty()) {
+        if (!system_body.empty()) {
+          system_body.append("\n\n");
+        }
+        system_body.append(msg.content);
+      }
+    }
+
+    out.append(kTokSystemPrompt);
+    out.append("reasoning_effort: ");
+    out.append(reasoning_effort_to_string(effort));
+    if (!system_body.empty()) {
+      out.push_back('\n');
+      out.append(system_body);
+    }
+    out.append(kTokSystemPromptEnd);
+
+    if (!tools_json.empty()) {
+      out.append(kTokAvailableTools);
+      out.append(tools_json);
+      out.append(kTokAvailableToolsEnd);
+    }
+
+    ChatRole last_non_system_role = ChatRole::System;
+    for (const auto& msg : messages) {
+      switch (msg.role) {
+        case ChatRole::System:
+          // Already serialized into [SYSTEM_PROMPT]...[/SYSTEM_PROMPT].
+          break;
+        case ChatRole::User:
+          out.append(kTokInst);
+          out.append(msg.content);
+          out.append(kTokInstEnd);
+          last_non_system_role = ChatRole::User;
+          break;
+        case ChatRole::Assistant:
+          if (!msg.reasoning_content.empty()) {
+            out.append(kTokThink);
+            out.append(msg.reasoning_content);
+            out.append(kTokThinkEnd);
+          }
+          if (!msg.tool_calls_json.empty()) {
+            out.append(kTokToolCalls);
+            out.append(msg.tool_calls_json);
+          }
+          if (!msg.content.empty()) {
+            out.append(msg.content);
+          }
+          out.append(kTokEos);
+          last_non_system_role = ChatRole::Assistant;
+          break;
+        case ChatRole::Tool:
+          out.append(kTokToolResults);
+          if (!msg.tool_call_id.empty() || !msg.name.empty()) {
+            out.append("{\"");
+            bool need_comma = false;
+            if (!msg.tool_call_id.empty()) {
+              out.append("call_id\":\"");
+              out.append(tekken_detail::json_escape_string(msg.tool_call_id));
+              out.push_back('"');
+              need_comma = true;
+            }
+            if (!msg.name.empty()) {
+              if (need_comma) out.append(",\"");
+              out.append("name\":\"");
+              out.append(tekken_detail::json_escape_string(msg.name));
+              out.push_back('"');
+              need_comma = true;
+            }
+            if (need_comma) out.append(",\"");
+            out.append("content\":\"");
+            out.append(tekken_detail::json_escape_string(msg.content));
+            out.append("\"}");
+          } else {
+            out.append(msg.content);
+          }
+          out.append(kTokToolResultsEnd);
+          last_non_system_role = ChatRole::Tool;
+          break;
+      }
+    }
+
+    if (add_generation_prompt && last_non_system_role != ChatRole::Assistant) {
+      out.append(kTokThink);
+    }
+
+    return out;
+  }
+
+  // Convenience: formats with v15 chat template and encodes with control-token parsing.
+  std::vector<uint32_t> encode_v15_chat_prompt(const std::vector<TekkenChatMessage>& messages,
+                                               ReasoningEffort effort = ReasoningEffort::Low,
+                                               std::string_view tools_json = {},
+                                               bool add_generation_prompt = true) const {
+    const std::string prompt =
+        format_v15_chat_prompt(messages, effort, tools_json, add_generation_prompt);
+    return encode(prompt, /*add_bos=*/false, /*add_eos=*/false, /*parse_special=*/true);
+  }
+
+ private:
+  explicit TekkenTokenizer(bool /*empty_init*/) {
+    clear_tables();
+  }
+
+  static constexpr uint32_t kInvalidByteId = std::numeric_limits<uint32_t>::max();
+  static constexpr std::size_t kInvalidNode = std::numeric_limits<std::size_t>::max();
+
+  void clear_tables() {
+    initialized_ = false;
+    has_merges_ = false;
+    version_.clear();
+    vocab_size_ = kVocabSize;
+    num_special_tokens_ = kDefaultNumSpecialTokens;
+    special_id_to_str_.clear();
+    special_str_to_id_.clear();
+    special_tokens_by_len_desc_.clear();
+    vocab_id_to_bytes_.clear();
+    bytes_to_rank_.clear();
+    byte_to_id_.fill(kInvalidByteId);
+  }
+
+  void register_special_token(uint32_t id, std::string_view tok_str) {
+    if (id >= num_special_tokens_ || tok_str.empty()) return;
+    std::string s(tok_str);
+    special_id_to_str_[id] = s;
+    special_str_to_id_[std::move(s)] = id;
+  }
+
+  void register_default_special_tokens(bool overwrite = true) {
+    static constexpr std::array<std::pair<uint32_t, std::string_view>, 14> kDefaults{{
+        {kDefaultUnkId, kTokUnk},
+        {kDefaultBosId, kTokBos},
+        {kDefaultEosId, kTokEos},
+        {kDefaultInstId, kTokInst},
+        {kDefaultInstEndId, kTokInstEnd},
+        {kDefaultAvailableToolsId, kTokAvailableTools},
+        {kDefaultAvailableToolsEndId, kTokAvailableToolsEnd},
+        {kDefaultToolResultsId, kTokToolResults},
+        {kDefaultToolResultsEndId, kTokToolResultsEnd},
+        {kDefaultToolCallsId, kTokToolCalls},
+        {kDefaultSystemPromptId, kTokSystemPrompt},
+        {kDefaultSystemPromptEndId, kTokSystemPromptEnd},
+        {kDefaultThinkId, kTokThink},
+        {kDefaultThinkEndId, kTokThinkEnd},
+    }};
+    for (const auto& [id, tok] : kDefaults) {
+      if (id >= num_special_tokens_) continue;
+      if (!overwrite) {
+        if (special_str_to_id_.find(std::string(tok)) != special_str_to_id_.end()) continue;
+        if (special_id_to_str_.find(id) != special_id_to_str_.end()) continue;
+      }
+      register_special_token(id, tok);
+    }
+  }
+
+  void register_vocab_token(uint32_t rank, std::string bytes) {
+    const uint32_t token_id = num_special_tokens_ + rank;
+    if (token_id >= vocab_size_ || bytes.empty()) return;
+
+    if (bytes.size() == 1U) {
+      const uint8_t b = static_cast<uint8_t>(bytes[0]);
+      if (byte_to_id_[b] == kInvalidByteId) {
+        byte_to_id_[b] = token_id;
+      }
+    } else {
+      has_merges_ = true;
+    }
+
+    auto it = bytes_to_rank_.find(bytes);
+    if (it == bytes_to_rank_.end() || rank < it->second) {
+      bytes_to_rank_[bytes] = rank;
+    }
+    vocab_id_to_bytes_[token_id] = std::move(bytes);
+  }
+
+  void ensure_byte_fallback_tokens() {
+    uint32_t next_free_id = num_special_tokens_;
+    for (uint32_t b = 0; b < 256U; ++b) {
+      if (byte_to_id_[b] != kInvalidByteId) continue;
+      std::string single(1U, static_cast<char>(b));
+      uint32_t token_id = num_special_tokens_ + b;
+      auto existing = vocab_id_to_bytes_.find(token_id);
+      if (token_id >= vocab_size_ || (existing != vocab_id_to_bytes_.end() && existing->second != single)) {
+        // Avoid colliding with an already-occupied multi-byte vocab token; find an unoccupied slot.
+        while (next_free_id < vocab_size_ && vocab_id_to_bytes_.find(next_free_id) != vocab_id_to_bytes_.end()) {
+          ++next_free_id;
+        }
+        if (next_free_id >= vocab_size_) continue;
+        token_id = next_free_id++;
+      }
+      byte_to_id_[b] = token_id;
+      vocab_id_to_bytes_[token_id] = single;
+      if (bytes_to_rank_.find(single) == bytes_to_rank_.end()) {
+        bytes_to_rank_[std::move(single)] = token_id - num_special_tokens_;
+      }
+    }
+  }
+
+  void rebuild_special_matcher() {
+    special_tokens_by_len_desc_.clear();
+    special_tokens_by_len_desc_.reserve(special_str_to_id_.size());
+    for (const auto& [str, id] : special_str_to_id_) {
+      special_tokens_by_len_desc_.emplace_back(str, id);
+    }
+    std::sort(special_tokens_by_len_desc_.begin(),
+              special_tokens_by_len_desc_.end(),
+              [](const auto& a, const auto& b) {
+                if (a.first.size() != b.first.size()) {
+                  return a.first.size() > b.first.size();
+                }
+                return a.second < b.second;
+              });
+  }
+
+  bool match_special_at(std::string_view text,
+                        std::size_t pos,
+                        uint32_t& out_id,
+                        std::size_t& out_len) const noexcept {
+    const std::size_t remaining = text.size() - pos;
+    for (const auto& [tok, id] : special_tokens_by_len_desc_) {
+      if (tok.size() <= remaining && text.compare(pos, tok.size(), tok) == 0) {
+        out_id = id;
+        out_len = tok.size();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  struct BpeNode {
+    std::size_t start = 0;
+    std::size_t len = 0;
+    uint32_t token_id = 0;
+    std::size_t prev = kInvalidNode;
+    std::size_t next = kInvalidNode;
+    bool alive = true;
+  };
+
+  struct MergeCandidate {
+    uint32_t rank = 0;
+    std::size_t left = 0;
+    std::size_t left_len = 0;
+    std::size_t right_len = 0;
+
+    bool operator>(const MergeCandidate& other) const noexcept {
+      if (rank != other.rank) return rank > other.rank;
+      return left > other.left;
+    }
+  };
+
+  void encode_bytes_bpe(std::string_view span, std::vector<uint32_t>& out) const {
+    if (span.empty()) return;
+
+    // Fast path when only single-byte fallback tokens are loaded.
+    if (!has_merges_ || span.size() == 1U) {
+      for (char ch : span) {
+        const uint8_t b = static_cast<uint8_t>(ch);
+        out.push_back(byte_to_id_[b]);
+      }
+      return;
+    }
+
+    const std::size_t n = span.size();
+    std::vector<BpeNode> nodes(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const uint8_t b = static_cast<uint8_t>(span[i]);
+      nodes[i].start = i;
+      nodes[i].len = 1U;
+      nodes[i].token_id = byte_to_id_[b];
+      nodes[i].prev = (i == 0U) ? kInvalidNode : (i - 1U);
+      nodes[i].next = (i + 1U < n) ? (i + 1U) : kInvalidNode;
+      nodes[i].alive = true;
+    }
+
+    std::priority_queue<MergeCandidate, std::vector<MergeCandidate>, std::greater<MergeCandidate>> pq;
+    std::string scratch;
+
+    auto try_push_pair = [&](std::size_t left_idx) {
+      if (left_idx == kInvalidNode || !nodes[left_idx].alive) return;
+      const std::size_t right_idx = nodes[left_idx].next;
+      if (right_idx == kInvalidNode || !nodes[right_idx].alive) return;
+      const std::size_t merged_len = nodes[left_idx].len + nodes[right_idx].len;
+      scratch.assign(span.data() + nodes[left_idx].start, merged_len);
+      const auto it = bytes_to_rank_.find(scratch);
+      if (it != bytes_to_rank_.end()) {
+        pq.push(MergeCandidate{it->second, left_idx, nodes[left_idx].len, nodes[right_idx].len});
+      }
+    };
+
+    for (std::size_t i = 0; i + 1U < n; ++i) {
+      try_push_pair(i);
+    }
+
+    while (!pq.empty()) {
+      const MergeCandidate cand = pq.top();
+      pq.pop();
+
+      BpeNode& left = nodes[cand.left];
+      if (!left.alive || left.len != cand.left_len) continue;
+      const std::size_t right_idx = left.next;
+      if (right_idx == kInvalidNode) continue;
+      BpeNode& right = nodes[right_idx];
+      if (!right.alive || right.len != cand.right_len) continue;
+
+      left.len += right.len;
+      left.token_id = num_special_tokens_ + cand.rank;
+      right.alive = false;
+      left.next = right.next;
+      if (left.next != kInvalidNode) {
+        nodes[left.next].prev = cand.left;
+      }
+
+      if (left.prev != kInvalidNode) {
+        try_push_pair(left.prev);
+      }
+      if (left.next != kInvalidNode) {
+        try_push_pair(cand.left);
+      }
+    }
+
+    for (std::size_t cur = 0; cur != kInvalidNode; cur = nodes[cur].next) {
+      out.push_back(nodes[cur].token_id);
+    }
+  }
+
+  bool initialized_ = false;
+  bool has_merges_ = false;
+  std::string version_{kTekkenVersion};
+  uint32_t vocab_size_ = kVocabSize;
+  uint32_t num_special_tokens_ = kDefaultNumSpecialTokens;
+
+  std::unordered_map<uint32_t, std::string> special_id_to_str_;
+  std::unordered_map<std::string, uint32_t> special_str_to_id_;
+  std::vector<std::pair<std::string, uint32_t>> special_tokens_by_len_desc_;
+
+  std::unordered_map<uint32_t, std::string> vocab_id_to_bytes_;
+  std::unordered_map<std::string, uint32_t> bytes_to_rank_;
+  std::array<uint32_t, 256> byte_to_id_{};
+};
+
+} // namespace strata::nemochonk

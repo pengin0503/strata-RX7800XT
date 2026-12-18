@@ -29,6 +29,7 @@
 //        - Top-1 confidence gate (STRATA_SPEC_PROB_GATE=top) for tau > 0.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -120,7 +121,7 @@ inline GuardrailStatus check_guardrails(float tau = 0.0f) noexcept {
             hipDeviceProp_t prop{};
             if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
                 ce.wave32_ok = (prop.warpSize == 32);
-                ce.gfx1101_ok = (std::strncmp(prop.gcnArchName, "gfx1101", 7) == 0);
+                ce.gfx1101_ok = (std::strncmp(prop.gcnArchName, "gfx1101", 7) == 0 && (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':'));
                 ce.state.store(2u, std::memory_order_release);
                 cs = 2u;
             } else {
@@ -263,11 +264,16 @@ __device__ __forceinline__ void gfx11_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 
-template <int O>
+template <int O, bool ZeroOutOfBounds = false>
 __device__ __forceinline__ int w32_shfl_xor_i32(int v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, true);
-    else return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, true);
+    if constexpr (ZeroOutOfBounds) {
+        if constexpr (O == 16) return __builtin_amdgcn_permlanex16(0, v, 0x76543210u, 0xfedcba98u, false, true);
+        else return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xF, 0xF, true);
+    } else {
+        if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+        else return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, false);
+    }
 #else
     return __shfl_xor(v, O, 32);
 #endif
@@ -323,8 +329,8 @@ __device__ __forceinline__ float w32_max_f32(float v) {
 __device__ __forceinline__ double w32_sum_f64(double v) {
     auto step = [&](auto tag) {
         constexpr int O = decltype(tag)::value;
-        const int lo = w32_shfl_xor_i32<O>(__double2loint(v));
-        const int hi = w32_shfl_xor_i32<O>(__double2hiint(v));
+        const int lo = w32_shfl_xor_i32<O, true>(__double2loint(v));
+        const int hi = w32_shfl_xor_i32<O, true>(__double2hiint(v));
         v += __hiloint2double(hi, lo);
     };
     step(std::integral_constant<int, 16>{});

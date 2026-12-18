@@ -74,7 +74,7 @@ inline int universal_wmma_splitk_max() noexcept {
     if (v == nullptr || v[0] == '\0') return 4;
     char* end = nullptr;
     const long n = std::strtol(v, &end, 10);
-    if (end == v) return 4;
+    if (end == v || *end != '\0') return 4;
     return n < 1 ? 1 : (n > 8 ? 8 : static_cast<int>(n));
 }
 
@@ -87,7 +87,7 @@ inline std::size_t universal_wmma_splitk_budget_bytes() noexcept {
     }
     char* end = nullptr;
     const long long mib = std::strtoll(v, &end, 10);
-    if (end == v || mib <= 0) return 64ull << 20;
+    if (end == v || *end != '\0' || mib <= 0) return 64ull << 20;
     // Allow at most 1/16 of STRATA_PF_VRAM_CAP_MIB (e.g. 128 MiB at 2048 MiB) for Split-K partials.
     const std::size_t clamped_mib = static_cast<std::size_t>(mib > (1LL << 30) ? (1LL << 30) : mib);
     const std::size_t budget = clamped_mib * 65536ull;
@@ -104,8 +104,9 @@ inline bool device_is_gfx11_or_gfx12(int dev) noexcept {
         hipDeviceProp_t prop{};
         bool ok = false;
         if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
-            // Only gfx11 WMMA (16-half Wave32 fragment) is instantiated in this kernel.
-            ok = (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0);
+            ok = (prop.warpSize == 32) &&
+                 (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
+                  std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
         } else {
             (void) hipGetLastError();
         }
@@ -119,7 +120,7 @@ inline bool device_is_gfx11_or_gfx12(int dev) noexcept {
 // 2. Compile-Time Wave32 WMMA Traits, WGP-Safe LDS Barrier, and Swizzle Map
 // ============================================================================
 
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+#if defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #define STRATA_UWMMA_GFX11 1
 #else
@@ -139,9 +140,55 @@ namespace dev {
 using f32x8_t = float __attribute__((ext_vector_type(8)));
 using f16_frag_t = _Float16 __attribute__((ext_vector_type(16)));
 
+using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+
 /// WGP-safe LDS-only barrier (lgkmcnt(0) + s_barrier on gfx1101).
 __device__ __forceinline__ void lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
+}
+
+/// RDNA3 (gfx1101) double-buffered prefetch wait barriers for the WMMA K-step loop.
+__device__ __forceinline__ void wait_vmcnt1() {
+#if defined(__HIP_DEVICE_COMPILE__) && STRATA_UWMMA_GFX11
+    asm volatile("s_waitcnt vmcnt(1)" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void wait_lgkmcnt0() {
+#if defined(__HIP_DEVICE_COMPILE__) && STRATA_UWMMA_GFX11
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+}
+
+/// RDNA3 (gfx1101) MALL-bypass 128-bit cold weight tile load (dlc=1, glc=0, slc=0)
+/// for staging cold weight tiles into XOR-swizzled LDS without polluting 64 MiB MALL.
+__device__ __forceinline__ uint4 global_load_b128_dlc(const void* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && STRATA_UWMMA_GFX11
+    u32x4_t out;
+    asm volatile(
+        "global_load_b128 %0, %1, off dlc"
+        : "=v"(out)
+        : "v"(ptr)
+        : "memory");
+    return make_uint4(out.x, out.y, out.z, out.w);
+#else
+    return *reinterpret_cast<const uint4*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint2 global_load_b64_dlc(const void* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && STRATA_UWMMA_GFX11
+    uint64_t out = 0;
+    asm volatile(
+        "global_load_b64 %0, %1, off dlc"
+        : "=v"(out)
+        : "v"(ptr)
+        : "memory");
+    return make_uint2(static_cast<uint32_t>(out & 0xFFFFFFFFull),
+                      static_cast<uint32_t>(out >> 32));
+#else
+    return *reinterpret_cast<const uint2*>(ptr);
+#endif
 }
 
 /// 0-way bank-conflict XOR swizzle for BK = 32 (4 x uint4 chunks per row, 64 B/row):
@@ -250,7 +297,7 @@ struct WeightLoaderF16 {
 
     __device__ __forceinline__ uint4 load8(int row, int k_col) const {
         if (row >= N) return make_uint4(0u, 0u, 0u, 0u);
-        return *reinterpret_cast<const uint4*>(W + static_cast<int64_t>(row) * ldw + k_col);
+        return global_load_b128_dlc(W + static_cast<int64_t>(row) * ldw + k_col);
     }
 };
 
@@ -262,7 +309,7 @@ struct WeightLoaderBF16 {
 
     __device__ __forceinline__ uint4 load8(int row, int k_col) const {
         if (row >= N) return make_uint4(0u, 0u, 0u, 0u);
-        const uint4 raw = *reinterpret_cast<const uint4*>(W + static_cast<int64_t>(row) * ldw + k_col);
+        const uint4 raw = global_load_b128_dlc(W + static_cast<int64_t>(row) * ldw + k_col);
         const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
         float v[8];
 #pragma unroll
@@ -385,7 +432,7 @@ struct WeightLoaderGgufQ4K {
         }
         const float d_sc = dm.x * static_cast<float>(sc);
         const float m_sc = dm.y * static_cast<float>(mn);
-        const uint2 q8 = *reinterpret_cast<const uint2*>(blk + 16 + (j >> 1) * 32 + (rem & 31));
+        const uint2 q8 = global_load_b64_dlc(blk + 16 + (j >> 1) * 32 + (rem & 31));
         const int shift = (j & 1) * 4;
         float v[8];
 #pragma unroll
@@ -535,16 +582,17 @@ __global__ void STRATA_UWMMA_LAUNCH_BOUNDS universal_wmma_prefill_kernel(
             const f16_frag_t a0 = load_swizzled_frag(sA[buf], ar0 + 0,  k16);
             const f16_frag_t a1 = load_swizzled_frag(sA[buf], ar0 + 16, k16);
             const f16_frag_t b0 = load_swizzled_frag(sB[buf], br0 + 0,  k16);
+            const f16_frag_t b1 = load_swizzled_frag(sB[buf], br0 + 16, k16);
+            wait_lgkmcnt0();
             acc[0][0] = wmma_f16_f32(a0, b0, acc[0][0]);
             acc[1][0] = wmma_f16_f32(a1, b0, acc[1][0]);
-
-            const f16_frag_t b1 = load_swizzled_frag(sB[buf], br0 + 16, k16);
             acc[0][1] = wmma_f16_f32(a0, b1, acc[0][1]);
             acc[1][1] = wmma_f16_f32(a1, b1, acc[1][1]);
         }
 
         if (has_next) {
             const int nb = buf ^ 1;
+            wait_vmcnt1();
             store_regs_to_lds(nb, ra_next, rb_next);
             lds_barrier();
             buf = nb;
@@ -577,6 +625,7 @@ __global__ void STRATA_UWMMA_LAUNCH_BOUNDS universal_wmma_prefill_kernel(
 #else
     (void) act_loader; (void) w_loader; (void) Y; (void) T; (void) N; (void) K;
     (void) ldy; (void) scale; (void) beta; (void) pairs; (void) row_div; (void) zstride;
+    __builtin_trap();
 #endif
 }
 

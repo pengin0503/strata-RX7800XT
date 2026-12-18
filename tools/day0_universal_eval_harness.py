@@ -109,6 +109,10 @@ class ModelSpec:
     prefill_gflops_override: Optional[float] = None
     mtp_accepted_length: float = 1.0
     mtp_efficiency: float = 0.80
+    chat_template: str = ""
+    think_tag: str = ""
+    tool_call_format: str = ""
+    eval_suites: Tuple[str, ...] = ()
 
     def decode_traffic_mb_per_tok(self) -> float:
         """Compute total DRAM bytes read/written per T=1 decode token (in SI MB = 1e6 B)."""
@@ -152,11 +156,35 @@ MODEL_PRESETS: Dict[str, ModelSpec] = {
         total_params_b=14.0, active_params_b=14.0, weight_bpw=4.85, ctx_len=32768,
         kv_bytes_per_tok=65536.0, sparse_kv_ratio=1.0, extra_traffic_mb=80.0,
     ),
+    "nemochonk_nano_95b_a7b": ModelSpec(
+        name="NemoChonk-Nano-95B-A7B (IQ3_XXS + DSA FP8 KV)", arch="hybrid_gdp_dsa_moe",
+        total_params_b=95.0, active_params_b=7.0, weight_bpw=3.06, ctx_len=262144,
+        kv_bytes_per_tok=5120.0, sparse_kv_ratio=2048.0 / 262144.0, extra_traffic_mb=64.0,
+        mtp_accepted_length=1.85, mtp_efficiency=0.80,
+        chat_template="mistral_v15",
+        think_tag="[THINK]",
+        tool_call_format="[TOOL_CALLS]<name>[ARGS]",
+        eval_suites=("japanese", "code", "long_context"),
+    ),
     "custom": ModelSpec(
         name="Custom-Day0-Model", arch="generic",
         total_params_b=8.0, active_params_b=8.0, weight_bpw=4.5, ctx_len=32768,
         kv_bytes_per_tok=32768.0, sparse_kv_ratio=1.0, extra_traffic_mb=40.0,
     ),
+}
+
+DAY0_EVAL_PROFILES: Dict[str, Dict[str, Any]] = {
+    "nemochonk_nano_95b_a7b": {
+        "preset": "nemochonk_nano_95b_a7b",
+        "chat_template": "mistral_v15",
+        "think_tag": "[THINK]",
+        "think_close_tag": "[/THINK]",
+        "tool_call_format": "[TOOL_CALLS]<name>[ARGS]",
+        "eval_suites": ("japanese", "code", "long_context"),
+        "native_ctx_tokens": 1048576,
+        "recommended_eval_ctx_tokens": 262144,
+        "architecture_blocks": {"total_trunk_blocks": 40, "gdp_layers": 32, "dsa_layers": 8, "moe_layers": 28, "experts_per_layer": 512, "active_experts_top_k": 10, "shared_experts": 1},
+    },
 }
 
 
@@ -519,11 +547,21 @@ def build_wddm_snapshot(
     else:
         pf_delta = 0.0
 
+    for field_name, field_val in (
+        ("peak_vram_mib", peak_vram),
+        ("peak_ram_mib", peak_ram),
+        ("shared_vram_spill_mib", shared_spill),
+        ("ssd_read_mb_decode", ssd_read),
+        ("pagefile_delta_pct", pf_delta),
+    ):
+        if field_val is not None and not math.isfinite(field_val):
+            raise ValueError(f"{field_name} must be finite, got {field_val!r}")
+
     return WddmMemorySnapshot(
         peak_vram_mib=round(peak_vram, 2) if peak_vram is not None else None,
         peak_ram_mib=round(peak_ram, 2) if peak_ram is not None else None,
-        shared_vram_spill_mib=round(shared_spill, 3) if math.isfinite(shared_spill) else shared_spill,
-        ssd_read_mb_decode=round(ssd_read, 3) if math.isfinite(ssd_read) else ssd_read,
+        shared_vram_spill_mib=round(shared_spill, 3),
+        ssd_read_mb_decode=round(ssd_read, 3),
         hard_page_faults=int(hard_faults),
         pagefile_start_pct=pf_start,
         pagefile_peak_pct=pf_peak,
@@ -896,6 +934,13 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         f"- **Verdict**: **{v['status']}** (`gate_passed={v['gate_passed']}`)",
         f"- **Model**: `{m['name']}` (`arch={m['arch']}`, active `{m['active_params_b']}B`, `{m['weight_bpw']} bpw`, ctx `{m['ctx_len']}`)",
         f"- **Target GPU**: `{r['hardware']['gpu_name']}` (`{r['hardware']['arch']}`, `{r['hardware']['peak_bw_gb_s']:.0f} GB/s`, `{r['hardware']['fp16_wmma_peak_tflops']:.1f} TFLOPS`)",
+    ]
+    if m.get("chat_template") or m.get("eval_suites"):
+        suites_str = ", ".join(m.get("eval_suites") or ())
+        lines.append(
+            f"- **Day-0 Eval Profile**: template=`{m.get('chat_template', '')}`, think=`{m.get('think_tag', '')}`, tool_calls=`{m.get('tool_call_format', '')}`, suites=`[{suites_str}]`"
+        )
+    lines += [
         "",
         "| Pillar | Key Metric | Measured / Observed | Ceiling / Limit | Status |",
         "|---|---|---:|---:|:---:|",
@@ -903,7 +948,7 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         f"| **Decode Roofline** | Throughput / Peak BW | `{r['decode']['measured_tok_s']:.2f} tok/s` (`{r['decode']['achieved_bw_gb_s']:.1f} GB/s`, `{r['decode']['peak_bw_util_pct']:.1f}%`) | `{r['decode']['effective_peak_ceiling_tok_s']:.1f} tok/s` (`624 GB/s`) | `{r['model_workload']['decode_regime']}` |",
         f"| **Prefill Roofline** | Throughput / Peak WMMA | `{r['prefill']['measured_tok_s']:.1f} tok/s` (`{r['prefill']['achieved_tflops']:.2f} TFLOPS`, `{r['prefill']['peak_tflops_util_pct']:.1f}%`) | `{r['prefill']['peak_wmma_ceiling_tok_s']:.1f} tok/s` (`74.6 TFLOPS`) | `wmma` |",
         f"| **Power ({p['yen_per_kwh']:.0f} JPY/kWh)** | `tok/J` & `JPY / 1M out` | GPU `{pe['gpu_tok_per_j']:.3f} tok/J` (`{pe['gpu_yen_per_1m_out_tok']:.2f} JPY`) / Sys `{pe['sys_ac_tok_per_j']:.3f} tok/J` (`{pe['sys_ac_yen_per_1m_out_tok']:.2f} JPY`) | Source: `{p['source']}` | `OK` |",
-        f"| **Win11 WDDM 0-SSD** | VRAM / RAM / Spill / SSD | VRAM `{vram_str}`, RAM `{ram_str}`, Spill `{wo['shared_vram_spill_mib']:.1f} MiB`, SSD `{wo['ssd_read_mb_decode']:.1f} MB` | `<=14.50 GiB / <=25.50 GiB / 0-SSD` | **{'PASS' if w['passed'] else 'FAIL'}** |",
+        f"| **Win11 WDDM 0-SSD** | VRAM / RAM / Spill / SSD | VRAM `{vram_str}`, RAM `{ram_str}`, Spill `{wo['shared_vram_spill_mib']:.1f} MiB`, SSD `{wo['ssd_read_mb_decode']:.1f} MB` | `<={w['limits']['max_vram_gib']:.2f} GiB / <={w['limits']['max_ram_gib']:.2f} GiB / 0-SSD` | **{'PASS' if w['passed'] else 'FAIL'}** |",
     ]
     if v["failure_reasons"]:
         lines.extend(["", "## Failure Reasons", *(f"- `{reason}`" for reason in v["failure_reasons"])])
@@ -1051,27 +1096,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _atomic_write_text(dest: Path, content: str) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
-    tmp_path = Path(tmp_name)
-    fd_owned = True
-    try:
-        fh = os.fdopen(fd, "w", encoding="utf-8")
-        fd_owned = False
-        with fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, dest)
-    except BaseException:
-        if fd_owned:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        tmp_path.unlink(missing_ok=True)
-        raise
+from _rx7800xt_common import atomic_write_text as _atomic_write_text
 
 
 def main(
@@ -1168,12 +1193,11 @@ def main(
             psu_efficiency=args.psu_efficiency, min_decode_bw_pct=args.min_decode_bw_pct,
             max_yen_per_1m_out_tok=args.max_yen_per_1m_tok,
         )
+        md_text = render_markdown_report(report)
+        json_text = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-
-    md_text = render_markdown_report(report)
-    json_text = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     try:
         if args.out_json is not None:
             _atomic_write_text(args.out_json, json_text)

@@ -92,15 +92,118 @@ inline bool fused_gemv_enabled() noexcept {
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "gfx1101_fused_dequant_gemv.cuh requires Wave32");
 #endif
 
+#if defined(__HIP_DEVICE_COMPILE__) &&     (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) ||      defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+#define STRATA_GFX1101_GEMV_ISA_ASM 1
+#else
+#define STRATA_GFX1101_GEMV_ISA_ASM 0
+#endif
+
 // WGP-safe LDS-only barrier (lgkmcnt(0) + s_barrier; leaves global VMEM prefetches in flight).
 __device__ __forceinline__ void gfx1101_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 
-// Standard cached load on RDNA3/gfx1101 (avoids slc=1 non-temporal regression on IQ3_XXS/MMVQ).
+// RDNA3 (gfx1101) VMEM drain hook: drain all global loads before Wave32 DPP reduction.
+__device__ __forceinline__ void gfx1101_wait_vmcnt0() {
+#if STRATA_GFX1101_GEMV_ISA_ASM
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
+}
+
+// RDNA3 (gfx1101) MALL-bypass cold-weight streaming loads (dlc=1, glc=0, slc=0):
+// Streams cold MoE/quant weight blocks (IQ2_S, IQ3_XXS, Q4_0, Q4_K, S_K) through GL0/GL1
+// without evicting hot KV cache or GDN recurrent state from the 64 MiB Infinity Cache (MALL).
+using gfx1101_u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ uint4 gfx1101_global_load_b128_dlc(const void* ptr) {
+#if STRATA_GFX1101_GEMV_ISA_ASM
+    gfx1101_u32x4_t out;
+    asm volatile(
+        "global_load_b128 %0, %1, off dlc"
+        : "=v"(out)
+        : "v"(ptr)
+        : "memory");
+    return make_uint4(out.x, out.y, out.z, out.w);
+#else
+    return *reinterpret_cast<const uint4*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint2 gfx1101_global_load_b64_dlc(const void* ptr) {
+#if STRATA_GFX1101_GEMV_ISA_ASM
+    uint64_t out = 0;
+    asm volatile(
+        "global_load_b64 %0, %1, off dlc"
+        : "=v"(out)
+        : "v"(ptr)
+        : "memory");
+    return make_uint2(static_cast<uint32_t>(out & 0xFFFFFFFFull),
+                      static_cast<uint32_t>(out >> 32));
+#else
+    if ((reinterpret_cast<std::uintptr_t>(ptr) & 7u) == 0u) {
+        return *reinterpret_cast<const uint2*>(ptr);
+    }
+    uint2 out{};
+    __builtin_memcpy(&out, ptr, sizeof(uint2));
+    return out;
+#endif
+}
+
+__device__ __forceinline__ float4 load_float4_aligned_safe(const float* p) {
+    if ((reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u) {
+        return *reinterpret_cast<const float4*>(p);
+    }
+    return make_float4(p[0], p[1], p[2], p[3]);
+}
+
+__device__ __forceinline__ uint2 load_uint2_aligned_safe(const void* p) {
+    if ((reinterpret_cast<std::uintptr_t>(p) & 7u) == 0u) {
+        return nt_ld(reinterpret_cast<const uint2*>(p));
+    }
+    uint2 out{};
+    __builtin_memcpy(&out, p, sizeof(uint2));
+    return out;
+}
+
+__device__ __forceinline__ uint32_t gfx1101_global_load_b32_dlc(const void* ptr) {
+#if STRATA_GFX1101_GEMV_ISA_ASM
+    uint32_t out = 0;
+    asm volatile(
+        "global_load_b32 %0, %1, off dlc"
+        : "=v"(out)
+        : "v"(ptr)
+        : "memory");
+    return out;
+#else
+    return *reinterpret_cast<const uint32_t*>(ptr);
+#endif
+}
+
+// MALL-bypass streaming load on RDNA3/gfx1101 (dlc=1, glc=0, slc=0; avoids slc=1 regression).
 template <typename T>
 __device__ __forceinline__ T nt_ld(const T* p) {
-    return *p;
+    if constexpr (sizeof(T) == 16 && alignof(T) >= 4) {
+        const uint4 v = gfx1101_global_load_b128_dlc(p);
+        T out;
+        __builtin_memcpy(&out, &v, sizeof(T));
+        return out;
+    } else if constexpr (sizeof(T) == 8 && alignof(T) >= 4) {
+        const uint2 v = gfx1101_global_load_b64_dlc(p);
+        T out;
+        __builtin_memcpy(&out, &v, sizeof(T));
+        return out;
+    } else if constexpr (sizeof(T) == 4 && alignof(T) >= 4) {
+        const uint32_t v = gfx1101_global_load_b32_dlc(p);
+        T out;
+        __builtin_memcpy(&out, &v, sizeof(T));
+        return out;
+    } else {
+        return *p;
+    }
+}
+
+__device__ __forceinline__ uint4 nt_ld_b128_dlc(const void* p) {
+    return gfx1101_global_load_b128_dlc(p);
 }
 
 // Align-2 safe 32-bit cached load (for 82 B IQ2_S, 98 B IQ3_XXS, 58..262 B S_K blocks).
@@ -417,6 +520,7 @@ __global__ void __launch_bounds__(256, 4) gfx1101_ggml_gemv_kernel(
         const int sub = k & (T::ipb - 1);
         T::template fused_dot<NC>(wr, kbx, sub, X, xb, sgrid, acc);
     }
+    gfx1101_wait_vmcnt0();
 
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
@@ -513,15 +617,16 @@ __global__ void __launch_bounds__(256, 4) gfx1101_s8_gemv_nt_kernel(
             ww[1] = nt_ld_b2_u32(sbp + 6 + idx0, 1);
         } else {
             eff = erow[sb * 4 + g];
-            const uint2 w = nt_ld(reinterpret_cast<const uint2*>(wrow + sb * 256 + idx0));
+            const uint2 w = load_uint2_aligned_safe(wrow + sb * 256 + idx0);
             ww[0] = w.x;
             ww[1] = w.y;
         }
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
             if (t >= nv) break;
-            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(t) * K + sb * 256 + idx0);
-            const float4 xa = xp[0], xb = xp[1];
+            const float* xp = x + static_cast<std::size_t>(t) * K + sb * 256 + idx0;
+            const float4 xa = load_float4_aligned_safe(xp);
+            const float4 xb = load_float4_aligned_safe(xp + 4);
             const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
             float s = 0.0f;
 #pragma unroll
@@ -531,6 +636,7 @@ __global__ void __launch_bounds__(256, 4) gfx1101_s8_gemv_nt_kernel(
             acc[t] = fmaf(eff, s, acc[t]);
         }
     }
+    gfx1101_wait_vmcnt0();
 
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
@@ -708,9 +814,9 @@ __global__ void __launch_bounds__(256, 4) gfx1101_moe_sk_gemv_kernel(
                 uint32_t w0, w1;
                 sk_unpack8_nt<C>(blk, wlane, s_tab, w0, w1);
                 if constexpr (!Q8) {
-                    const float4* xp = reinterpret_cast<const float4*>(
-                        static_cast<const float*>(a) + sb * 256 + wlane * 8);
-                    const float4 xa = xp[0], xb = xp[1];
+                    const float* xp = static_cast<const float*>(a) + sb * 256 + wlane * 8;
+                    const float4 xa = load_float4_aligned_safe(xp);
+                    const float4 xb = load_float4_aligned_safe(xp + 4);
                     const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
                     const uint32_t wp0 = strata::q4lite::code_signed(C) ? (w0 ^ 0x80808080u) : w0;
                     const uint32_t wp1 = strata::q4lite::code_signed(C) ? (w1 ^ 0x80808080u) : w1;
@@ -735,6 +841,7 @@ __global__ void __launch_bounds__(256, 4) gfx1101_moe_sk_gemv_kernel(
                 }
             }
         }
+        gfx1101_wait_vmcnt0();
         const float sum = dpp_subwarp_sum<SUBWARP>(acc);
         if (slane == 0) out[static_cast<std::size_t>(p) * rows + row] = sum;
     };

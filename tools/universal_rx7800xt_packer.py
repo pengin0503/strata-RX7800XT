@@ -295,6 +295,35 @@ MODEL_CATALOG: dict[str, ModelArchSpec] = {
                 "Q8_0": QuantVariant("Q8_0", 30.50, 8.40, 30.50, 100.0)},
     ),
     "gemma5-moe-template": build_gemma5_moe_spec(),
+    "nemochonk_nano_95b_a7b": ModelArchSpec(
+        "nemochonk_nano_95b_a7b",
+        "NemoChonk-Nano-95B-A7B (40-block: 32 GDP + 8 DSA, 512E top-10+1S)",
+        "nemochonk",
+        True,
+        95.0,
+        7.0,
+        40,
+        3072,
+        1048576,
+        8,
+        1,
+        256,
+        n_moe_layers=28,
+        experts_per_layer=512,
+        active_experts_per_tok=10,
+        has_gdn=True,
+        gdn_active_vram_mib=24.75,
+        has_sparse_indexer=True,
+        has_fr_spec_48k=False,
+        runtime_scratch_mib=850.0,
+        mtp_head_mib=384.0,
+        ple_params_b=0.0,
+        quants={
+            "IQ3_XXS": QuantVariant("IQ3_XXS", 33.51, 3.06, 10.10, 96.0, is_iq2_or_sub3=False),
+            "IQ2_S": QuantVariant("IQ2_S", 27.56, 2.50, 9.45, 88.0, is_iq2_or_sub3=True),
+            "Q4_K": QuantVariant("Q4_K", 52.00, 4.70, 11.80, 99.0, is_iq2_or_sub3=False),
+        },
+    ),
 }
 
 
@@ -683,6 +712,16 @@ def pack_model(
             "STRATA_Q6_PACKED": "1" if q6_q8_packed else "0", "STRATA_Q8_PACKED": "1" if q6_q8_packed else "0",
             "STRATA_Q8_INPLACE": "0" if q6_q8_packed else "1", "STRATA_STATETIER_INT8": "1" if statetier_int8 else "0",
         })
+    elif spec.family == "nemochonk":
+        env_vars.update({
+            "STRATA_NEMOCHONK_TRUNK_BLOCKS": "40",
+            "STRATA_NEMOCHONK_GDP_LAYERS": "32",
+            "STRATA_NEMOCHONK_DSA_LAYERS": "8",
+            "STRATA_NEMOCHONK_DSA_TOPK": "2048",
+            "STRATA_NEMOCHONK_MOE_EXPERTS": "512",
+            "STRATA_NEMOCHONK_MOE_TOPK": "10",
+            "STRATA_NEMOCHONK_SHARED_EXPERTS": "1",
+        })
 
     return PackVerdict(
         spec.key, spec.name, spec.family, quant, resolved_ple, kv_key, ctx_tokens, placement_mode,
@@ -757,30 +796,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    ctx_tokens = parse_ctx_tokens(args.ctx)
-    for flag, val in (("--vram-cap-gib", args.vram_cap_gib), ("--ram-cap-gib", args.ram_cap_gib)):
-        if not (math.isfinite(val) and val > 0.0):
-            raise ValueError(f"{flag} must be finite and > 0, got {val}")
-    hw = HardwareBudget(vram_cap_gib=args.vram_cap_gib, ram_cap_gib=args.ram_cap_gib)
-    spec = (
-        build_gemma5_moe_spec(
-            total_params_b=args.gemma5_total_b, active_params_b=args.gemma5_active_b,
-            kv_mode=args.gemma5_kv_mode, ple_params_b=args.gemma5_ple_b,
-            native_ctx=max(131072, min(1048576, ctx_tokens)),
+    try:
+        ctx_tokens = parse_ctx_tokens(args.ctx)
+        for flag, val in (("--vram-cap-gib", args.vram_cap_gib), ("--ram-cap-gib", args.ram_cap_gib)):
+            if not (math.isfinite(val) and val > 0.0):
+                raise ValueError(f"{flag} must be finite and > 0, got {val}")
+        hw = HardwareBudget(vram_cap_gib=args.vram_cap_gib, ram_cap_gib=args.ram_cap_gib)
+        spec = (
+            build_gemma5_moe_spec(
+                total_params_b=args.gemma5_total_b, active_params_b=args.gemma5_active_b,
+                kv_mode=args.gemma5_kv_mode, ple_params_b=args.gemma5_ple_b,
+                native_ctx=max(131072, min(1048576, ctx_tokens)),
+            )
+            if args.model == "gemma5-moe-template" else MODEL_CATALOG[args.model]
         )
-        if args.model == "gemma5-moe-template" else MODEL_CATALOG[args.model]
-    )
-    if args.matrix or args.quant is None:
-        results = plan_matrix(spec, ctx_tokens, kv_format=args.kv, hw=hw, strict_kld_gate=args.strict_kld_gate)
-        if args.json:
-            print(json.dumps([verdict_to_dict(r) for r in results], indent=2, ensure_ascii=False, allow_nan=False))
-        else:
-            for r in results:
-                print(_format_human(r) + "\n")
-        return 0 if any(r.verdict == "PASS" for r in results) else 2
-    verdict = pack_model(spec, args.quant, ctx_tokens, kv_format=args.kv, ple_quant=args.ple, hw=hw, strict_kld_gate=args.strict_kld_gate)
-    print(json.dumps(verdict_to_dict(verdict), indent=2, ensure_ascii=False, allow_nan=False) if args.json else _format_human(verdict))
-    return 0 if verdict.verdict == "PASS" else 2
+        if args.matrix or args.quant is None:
+            results = plan_matrix(spec, ctx_tokens, kv_format=args.kv, hw=hw, strict_kld_gate=args.strict_kld_gate)
+            if args.json:
+                print(json.dumps([verdict_to_dict(r) for r in results], indent=2, ensure_ascii=False, allow_nan=False))
+            else:
+                for r in results:
+                    print(_format_human(r) + "\n")
+            return 0 if any(r.verdict == "PASS" for r in results) else 2
+        verdict = pack_model(spec, args.quant, ctx_tokens, kv_format=args.kv, ple_quant=args.ple, hw=hw, strict_kld_gate=args.strict_kld_gate)
+        print(json.dumps(verdict_to_dict(verdict), indent=2, ensure_ascii=False, allow_nan=False) if args.json else _format_human(verdict))
+        return 0 if verdict.verdict == "PASS" else 2
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

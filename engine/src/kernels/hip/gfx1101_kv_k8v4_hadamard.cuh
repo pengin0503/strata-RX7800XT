@@ -23,11 +23,20 @@ inline constexpr unsigned long long kWave32Mask = 0xffffffffull;
 // Exclusive RDNA3/RDNA4 (gfx1101 Wave32, ROCm 10.2) DPP fast path on device compile;
 // non-DPP HIP targets fall back cleanly to __shfl_*_sync.
 #if defined(__HIP_DEVICE_COMPILE__) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+    (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
 #define STRATA_GFX11_DPP 1
 #else
 #define STRATA_GFX11_DPP 0
+#endif
+
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+#define STRATA_GFX11_ISA_ASM 1
+#else
+#define STRATA_GFX11_ISA_ASM 0
 #endif
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -68,8 +77,68 @@ struct SplitKvConfig {
 };
 
 // -----------------------------------------------------------------------------
-// Low-level gfx1101 Wave32 DPP / permlanex16 & FP16 helpers
+// Low-level gfx1101 RDNA3 MALL-Bypass Streaming Loads & Wave32 DPP / FWHT Helpers
 // -----------------------------------------------------------------------------
+using kv_u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+
+// RDNA3 (gfx1101) MALL-bypass streaming loads (dlc=1, glc=0, slc=0) for long-context
+// K8V4 KV pages so sequential KV page scans do not evict hot weights/GDN state from 64 MiB MALL.
+__device__ __forceinline__ uint2 kv_stream_load_b64_dlc(const void* ptr) {
+#if STRATA_GFX11_ISA_ASM
+    uint64_t out = 0;
+    asm volatile(
+        "global_load_b64 %0, %1, off dlc"
+        : "=v"(out)
+        : "v"(ptr)
+        : "memory");
+    return make_uint2(static_cast<uint32_t>(out & 0xFFFFFFFFull),
+                      static_cast<uint32_t>(out >> 32));
+#else
+    return *reinterpret_cast<const uint2*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint4 kv_stream_load_b128_dlc(const void* ptr) {
+#if STRATA_GFX11_ISA_ASM
+    kv_u32x4_t out;
+    asm volatile(
+        "global_load_b128 %0, %1, off dlc"
+        : "=v"(out)
+        : "v"(ptr)
+        : "memory");
+    return make_uint4(out.x, out.y, out.z, out.w);
+#else
+    return *reinterpret_cast<const uint4*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ int8_t kv_stream_load_i8_dlc(const int8_t* ptr) {
+#if STRATA_GFX11_ISA_ASM
+    int32_t out = 0;
+    asm volatile(
+        "global_load_i8 %0, %1, off dlc"
+        : "=v"(out)
+        : "v"(ptr)
+        : "memory");
+    return static_cast<int8_t>(out);
+#else
+    return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint8_t kv_stream_load_u8_dlc(const uint8_t* ptr) {
+#if STRATA_GFX11_ISA_ASM
+    uint32_t out = 0;
+    asm volatile(
+        "global_load_u8 %0, %1, off dlc"
+        : "=v"(out)
+        : "v"(ptr)
+        : "memory");
+    return static_cast<uint8_t>(out);
+#else
+    return __ldg(ptr);
+#endif
+}
 __device__ __forceinline__ float sanitize_finite(float x) {
     return isfinite(x) ? x : 0.0f;
 }
@@ -133,6 +202,28 @@ __device__ __forceinline__ uint32_t wave32_shfl_down16_u32(uint32_t v) {
 }
 
 // -----------------------------------------------------------------------------
+// Zero-LDS Wave32 Walsh-Hadamard Butterfly Helpers (H_16 / H_32) on __GFX11__
+// Uses __builtin_amdgcn_update_dpp (row_xmask 1,2,4,8, bound_ctrl=true) + permlanex16.
+// -----------------------------------------------------------------------------
+template <int MASK>
+__device__ __forceinline__ float fwht_dpp_butterfly_stage(float a, int lane) {
+    const bool hi = (lane & MASK) != 0;
+#if STRATA_GFX11_DPP
+    const int ai = __float_as_int(a);
+    float b;
+    if constexpr (MASK == 16) {
+        b = __int_as_float(__builtin_amdgcn_permlanex16(0, ai, 0x76543210u, 0xfedcba98u, false, true));
+    } else {
+        static_assert(MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8, "invalid FWHT DPP row_xmask");
+        b = __int_as_float(__builtin_amdgcn_update_dpp(0, ai, 0x160 | MASK, 0xF, 0xF, true));
+    }
+#else
+    const float b = __shfl_xor_sync(kWave32Mask, a, MASK, 32);
+#endif
+    return hi ? (b - a) : (a + b);
+}
+
+// -----------------------------------------------------------------------------
 // Fast In-Register Wave32 Orthonormal Walsh-Hadamard Transform (Self-Inverse)
 // Supports HEAD_DIM = 64 (E=2), 128 (E=4), 256 (E=8). Zero LDS, zero barriers.
 // Lane `lane` holds elements { j * 32 + lane | j in [0, E) }.
@@ -149,22 +240,17 @@ __device__ __forceinline__ void fwht_wave32_inplace(float (&reg)[HEAD_DIM / 32],
 #pragma unroll
     for (int j = 0; j < E; ++j) reg[j] = sanitize_finite(reg[j]) * kInvSqrtN;
 
-    // Low 5 butterfly stages across Wave32 lanes (DPP row_xmask 1,2,4,8 + permlanex16 for 16)
-    auto butterfly_lane = [&](auto mask_tag) {
-        constexpr int M = decltype(mask_tag)::value;
-        const bool hi = (lane & M) != 0;
+    // Low 5 butterfly stages across Wave32 lanes (zero-LDS DPP row_xmask 1,2,4,8 + permlanex16)
 #pragma unroll
-        for (int j = 0; j < E; ++j) {
-            const float a = reg[j];
-            const float b = wave32_xor<M>(a);
-            reg[j] = hi ? (b - a) : (a + b);
-        }
-    };
-    butterfly_lane(std::integral_constant<int, 1>{});
-    butterfly_lane(std::integral_constant<int, 2>{});
-    butterfly_lane(std::integral_constant<int, 4>{});
-    butterfly_lane(std::integral_constant<int, 8>{});
-    butterfly_lane(std::integral_constant<int, 16>{});
+    for (int j = 0; j < E; ++j) {
+        float v = reg[j];
+        v = fwht_dpp_butterfly_stage<1>(v, lane);
+        v = fwht_dpp_butterfly_stage<2>(v, lane);
+        v = fwht_dpp_butterfly_stage<4>(v, lane);
+        v = fwht_dpp_butterfly_stage<8>(v, lane);
+        v = fwht_dpp_butterfly_stage<16>(v, lane);
+        reg[j] = v;
+    }
 
     // High log2(E) butterfly stages purely in registers (zero cross-lane traffic)
 #pragma unroll
@@ -301,11 +387,27 @@ __device__ __forceinline__ void unpack_k8_wave32(const K8V4Pools& p, int64_t row
     constexpr int kGroups = HEAD_DIM / kK8Group;
     const int8_t*   kq = p.k_q     + row * HEAD_DIM;
     const uint16_t* ks = p.k_scale + row * kGroups;
+    uint16_t sbits[kGroups];
+    if constexpr (kGroups == 4) {
+        if ((reinterpret_cast<uintptr_t>(ks) & 7u) == 0u) {
+            const uint2 s64 = kv_stream_load_b64_dlc(ks);
+            sbits[0] = static_cast<uint16_t>(s64.x & 0xFFFFu);
+            sbits[1] = static_cast<uint16_t>(s64.x >> 16);
+            sbits[2] = static_cast<uint16_t>(s64.y & 0xFFFFu);
+            sbits[3] = static_cast<uint16_t>(s64.y >> 16);
+        } else {
+#pragma unroll
+            for (int g = 0; g < kGroups; ++g) sbits[g] = __ldg(ks + g);
+        }
+    } else {
+#pragma unroll
+        for (int g = 0; g < kGroups; ++g) sbits[g] = __ldg(ks + g);
+    }
 #pragma unroll
     for (int g = 0; g < kGroups; ++g) {
-        const float sc = f16_bits_to_f32(__ldg(ks + g));
-        k_reg[2 * g]     = (float) __ldg(kq + (2 * g) * 32 + lane) * sc;
-        k_reg[2 * g + 1] = (float) __ldg(kq + (2 * g + 1) * 32 + lane) * sc;
+        const float sc = f16_bits_to_f32(sbits[g]);
+        k_reg[2 * g]     = (float) kv_stream_load_i8_dlc(kq + (2 * g) * 32 + lane) * sc;
+        k_reg[2 * g + 1] = (float) kv_stream_load_i8_dlc(kq + (2 * g + 1) * 32 + lane) * sc;
     }
 }
 
@@ -315,12 +417,43 @@ __device__ __forceinline__ void unpack_v4_wave32(const K8V4Pools& p, int64_t row
     constexpr int kBlocks = HEAD_DIM / kV4Group;
     const uint8_t*  vq = p.v_q4    + row * (HEAD_DIM / 2);
     const uint16_t* vs = p.v_scale + row * kBlocks;
+    uint16_t sbits[kBlocks];
+    if constexpr (kBlocks == 8) {
+        if ((reinterpret_cast<uintptr_t>(vs) & 15u) == 0u) {
+            const uint4 s128 = kv_stream_load_b128_dlc(vs);
+            sbits[0] = static_cast<uint16_t>(s128.x & 0xFFFFu);
+            sbits[1] = static_cast<uint16_t>(s128.x >> 16);
+            sbits[2] = static_cast<uint16_t>(s128.y & 0xFFFFu);
+            sbits[3] = static_cast<uint16_t>(s128.y >> 16);
+            sbits[4] = static_cast<uint16_t>(s128.z & 0xFFFFu);
+            sbits[5] = static_cast<uint16_t>(s128.z >> 16);
+            sbits[6] = static_cast<uint16_t>(s128.w & 0xFFFFu);
+            sbits[7] = static_cast<uint16_t>(s128.w >> 16);
+        } else {
+#pragma unroll
+            for (int b = 0; b < kBlocks; ++b) sbits[b] = __ldg(vs + b);
+        }
+    } else if constexpr (kBlocks == 4) {
+        if ((reinterpret_cast<uintptr_t>(vs) & 7u) == 0u) {
+            const uint2 s64 = kv_stream_load_b64_dlc(vs);
+            sbits[0] = static_cast<uint16_t>(s64.x & 0xFFFFu);
+            sbits[1] = static_cast<uint16_t>(s64.x >> 16);
+            sbits[2] = static_cast<uint16_t>(s64.y & 0xFFFFu);
+            sbits[3] = static_cast<uint16_t>(s64.y >> 16);
+        } else {
+#pragma unroll
+            for (int b = 0; b < kBlocks; ++b) sbits[b] = __ldg(vs + b);
+        }
+    } else {
+#pragma unroll
+        for (int b = 0; b < kBlocks; ++b) sbits[b] = __ldg(vs + b);
+    }
     const int byte_idx = lane & 15;
     const bool hi_nib  = (lane >= 16);
 #pragma unroll
     for (int b = 0; b < kBlocks; ++b) {
-        const float d = f16_bits_to_f32(__ldg(vs + b));
-        const uint8_t packed = __ldg(vq + b * 16 + byte_idx);
+        const float d = f16_bits_to_f32(sbits[b]);
+        const uint8_t packed = kv_stream_load_u8_dlc(vq + b * 16 + byte_idx);
         const int q = hi_nib ? ((int)(packed >> 4) - 8) : ((int)(packed & 0x0Fu) - 8);
         v_reg[b] = (float) q * d;
     }
@@ -382,7 +515,7 @@ split_kv_k8v4_stage1_kernel(const float* __restrict__ q_in,       // [n_head, HE
     const size_t ml_idx = (size_t) split * n_head + qh;
     if (t_start >= t_end) {
         if (lane == 0) {
-            part_m[ml_idx] = -FLT_MAX;
+            part_m[ml_idx] = -INFINITY;
             part_l[ml_idx] = 0.0f;
         }
         return;
@@ -395,7 +528,7 @@ split_kv_k8v4_stage1_kernel(const float* __restrict__ q_in,       // [n_head, HE
     for (int j = 0; j < E; ++j) q_reg[j] = sanitize_finite(__ldg(q_row + j * 32 + lane));
     if constexpr (ROTATE_K) fwht_wave32_inplace<HEAD_DIM>(q_reg, lane);
 
-    float m_run = -FLT_MAX;
+    float m_run = -INFINITY;
     float l_run = 0.0f;
     float o_acc[E];
 #pragma unroll
@@ -417,7 +550,7 @@ split_kv_k8v4_stage1_kernel(const float* __restrict__ q_in,       // [n_head, HE
         if (!isfinite(score)) continue;
 
         const float m_new = fmaxf(m_run, score);
-        const float alpha = (m_run == -FLT_MAX) ? 0.0f : safe_expf(m_run - m_new);
+        const float alpha = (!isfinite(m_run)) ? 0.0f : safe_expf(m_run - m_new);
         const float p_wt  = safe_expf(score - m_new);
         // Wave32-uniform fast skip: when p_wt underflows to 0 and m_new == m_run (alpha == 1),
         // o_acc and l_run are bit-identical, saving V4 global/Infinity Cache reads.
@@ -459,7 +592,7 @@ split_kv_k8v4_reduce_kernel(const float* __restrict__ part_o, // [num_splits, n_
     if (qh >= n_head) return;
 
     // Pass 1: Wave32-parallel global max across splits via in-register DPP reduction
-    float m_local = -FLT_MAX;
+    float m_local = -INFINITY;
     for (int s = lane; s < num_splits; s += kWaveSize) {
         const float ms = __ldg(part_m + (size_t) s * n_head + qh);
         if (isfinite(ms)) m_local = fmaxf(m_local, ms);
@@ -476,7 +609,7 @@ split_kv_k8v4_reduce_kernel(const float* __restrict__ part_o, // [num_splits, n_
         const size_t ml_idx = (size_t) s * n_head + qh;
         const float ms = __ldg(part_m + ml_idx);
         const float ls = __ldg(part_l + ml_idx);
-        if (ls <= 0.0f || ms == -FLT_MAX) continue;
+        if (ls <= 0.0f || !isfinite(ms)) continue;
         const float w = safe_expf(ms - m_global);
         l_global += ls * w;
         const float* os = part_o + ml_idx * HEAD_DIM;
@@ -566,7 +699,8 @@ inline ErrorT launch_split_kv_decode_hd(const SplitKvConfig& cfg, const float* q
 inline ErrorT launch_split_kv_decode(const SplitKvConfig& cfg, const float* q_in, const K8V4Pools& pools,
                                      const int32_t* sel_ids, float* scratch, float* out, StreamT stream) {
     if (cfg.seq_len <= 0) return (ErrorT) 0;
-    if (cfg.n_head <= 0 || cfg.n_kv_heads <= 0 || (cfg.n_head % cfg.n_kv_heads) != 0 ||
+    if (cfg.n_head <= 0 || cfg.n_head > 65535 || cfg.n_kv_heads <= 0 ||
+        (cfg.n_head % cfg.n_kv_heads) != 0 || pools.page_size <= 0 ||
         q_in == nullptr || scratch == nullptr || out == nullptr ||
         pools.k_q == nullptr || pools.k_scale == nullptr ||
         pools.v_q4 == nullptr || pools.v_scale == nullptr) {

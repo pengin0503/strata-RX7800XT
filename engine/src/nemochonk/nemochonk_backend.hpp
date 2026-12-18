@@ -1,0 +1,514 @@
+#pragma once
+
+#include "nemochonk_avx512_expert_dispatch.hpp"
+#include "nemochonk_config.hpp"
+#include "nemochonk_dsa_kv.hpp"
+#include "nemochonk_moe_scheduler.hpp"
+#include "nemochonk_quant_codec.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace strata::nemochonk {
+
+// ============================================================================
+// Model Dimensions (Production 95B-A7B AND Compact Synthetic Test Configs)
+// ============================================================================
+
+struct NemoChonkModelDims {
+  // Core trunk dimensions
+  uint32_t dim = kDim;                                         // 3072
+  uint32_t hidden_dim = kHiddenDim;                            // 12288 (dense FFN)
+  uint32_t vocab_size = kVocabSize;                            // 262144
+  uint32_t max_position_embeddings = kMaxPositionEmbeddings;   // 1048576
+  float rope_theta = kRopeTheta;                               // 10000.0f
+  float rms_eps = 1.0e-6f;
+  uint32_t wide_residuals = kWideResiduals;                    // 3
+  float wide_residual_retention_init = kWideResidualRetentionInit; // 0.999f
+
+  // 72-sublayer hybrid layout: 32 GDP + 8 DSA + 28 MoE + 4 Dense
+  std::string hybrid_pattern = std::string(kHybridPattern);
+  uint32_t num_sublayers = kNumSublayers;                      // 72
+  uint32_t num_gdp_layers = kNumGdpLayers;                     // 32
+  uint32_t num_dsa_layers = kNumDsaLayers;                     // 8
+  uint32_t num_moe_layers = kNumMoeLayers;                     // 28
+  uint32_t num_dense_layers = kNumDenseLayers;                 // 4
+
+  // GDP (Linear Attention) parameters
+  uint32_t gdp_num_qk_heads = kGdpNumQkHeads;                  // 24
+  uint32_t gdp_num_v_heads = kGdpNumVHeads;                    // 24
+  uint32_t gdp_qk_dim = kGdpQkDim;                             // 128
+  uint32_t gdp_v_dim = kGdpVDim;                               // 64
+  uint32_t gdp_conv_kernel = kGdpConvKernel;                   // 4
+  uint32_t gdp_householder_order = kGdpHouseholderOrder;       // 3
+
+  // DSA (Sparse-MQA Attention + FP8 Indexer) parameters
+  uint32_t dsa_num_heads = kDsaNumHeads;                       // 16
+  uint32_t dsa_num_kv_heads = kDsaNumKvHeads;                  // 1 (MQA)
+  uint32_t dsa_head_dim = kDsaHeadDim;                         // 256
+  uint32_t dsa_top_k = kDsaTopK;                               // 2048
+  uint32_t dsa_indexer_heads = kDsaIndexerHeads;               // 4
+  uint32_t dsa_indexer_head_dim = kDsaIndexerHeadDim;          // 128
+  uint32_t dsa_page_size_tokens = 64U;
+
+  // MoE (512 routed experts, top-10 + 1 shared expert, bottleneck latent)
+  uint32_t moe_num_routed_experts = kMoeNumRoutedExperts;      // 512
+  uint32_t moe_top_k = kMoeTopK;                               // 10
+  uint32_t moe_num_shared_experts = kMoeNumSharedExperts;      // 1
+  uint32_t moe_expert_hidden_dim = kMoeExpertHiddenDim;        // 4096
+  uint32_t moe_expert_latent_dim = kMoeExpertLatentDim;        // 768
+  float moe_routed_scale = kMoeRoutedScale;                    // 3.16f
+  bool shortcut_moe_pos1 = kShortcutMoePos1;                   // true
+
+  static NemoChonkModelDims production() { return NemoChonkModelDims{}; }
+
+  // Compact synthetic configuration preserving the full 72-sublayer hybrid pattern
+  // (32 GDP + 8 DSA + 28 MoE + 4 Dense) with small dimensions for fast CPU tests.
+  static NemoChonkModelDims compact_synthetic(uint32_t max_ctx = 64U,
+                                              uint32_t routed_experts = 16U) {
+    NemoChonkModelDims d{};
+    d.dim = 64U;
+    d.hidden_dim = 128U;
+    d.vocab_size = 128U;
+    d.max_position_embeddings = max_ctx;
+    d.rope_theta = kRopeTheta;
+    d.rms_eps = 1.0e-6f;
+    d.wide_residuals = kWideResiduals;
+    d.wide_residual_retention_init = kWideResidualRetentionInit;
+
+    d.hybrid_pattern = std::string(kHybridPattern);
+    d.num_sublayers = kNumSublayers;
+    d.num_gdp_layers = kNumGdpLayers;
+    d.num_dsa_layers = kNumDsaLayers;
+    d.num_moe_layers = kNumMoeLayers;
+    d.num_dense_layers = kNumDenseLayers;
+
+    d.gdp_num_qk_heads = 2U;
+    d.gdp_num_v_heads = 2U;
+    d.gdp_qk_dim = 16U;
+    d.gdp_v_dim = 16U;
+    d.gdp_conv_kernel = kGdpConvKernel;
+    d.gdp_householder_order = kGdpHouseholderOrder;
+
+    d.dsa_num_heads = 4U;
+    d.dsa_num_kv_heads = kDsaNumKvHeads;
+    d.dsa_head_dim = 32U;
+    d.dsa_top_k = 8U;
+    d.dsa_indexer_heads = kDsaIndexerHeads;
+    d.dsa_indexer_head_dim = 16U;
+    d.dsa_page_size_tokens = 16U;
+
+    d.moe_num_routed_experts = routed_experts;
+    d.moe_top_k = kMoeTopK;
+    d.moe_num_shared_experts = kMoeNumSharedExperts;
+    d.moe_expert_hidden_dim = 64U;
+    d.moe_expert_latent_dim = 32U;
+    d.moe_routed_scale = kMoeRoutedScale;
+    d.shortcut_moe_pos1 = kShortcutMoePos1;
+    return d;
+  }
+
+  bool validate(std::string* err = nullptr) const {
+    auto fail = [&](const char* msg) {
+      if (err) *err = msg;
+      return false;
+    };
+    if (dim == 0U || hidden_dim == 0U || vocab_size == 0U) {
+      return fail("dim, hidden_dim, and vocab_size must be non-zero");
+    }
+    if (max_position_embeddings == 0U || max_position_embeddings > kMaxPositionEmbeddings) {
+      return fail("max_position_embeddings out of valid range (1..1048576)");
+    }
+    if (wide_residuals == 0U) {
+      return fail("wide_residuals must be >= 1");
+    }
+    if (gdp_num_qk_heads == 0U || gdp_num_v_heads == 0U ||
+        gdp_num_qk_heads != gdp_num_v_heads ||
+        gdp_qk_dim == 0U || gdp_v_dim == 0U ||
+        gdp_conv_kernel == 0U || gdp_householder_order == 0U) {
+      return fail("invalid GDP linear-attention dimensions");
+    }
+    if (dsa_num_heads == 0U || dsa_num_kv_heads != 1U ||
+        dsa_head_dim == 0U || (dsa_head_dim % 2U) != 0U ||
+        dsa_top_k == 0U || dsa_indexer_heads == 0U || dsa_indexer_head_dim == 0U ||
+        dsa_page_size_tokens == 0U) {
+      return fail("invalid DSA sparse-MQA dimensions");
+    }
+    if (moe_num_routed_experts < moe_top_k || moe_top_k == 0U ||
+        moe_num_routed_experts > kMoeNumRoutedExperts ||
+        moe_expert_hidden_dim == 0U || moe_expert_latent_dim == 0U) {
+      return fail("invalid MoE dimensions");
+    }
+
+    uint32_t c_gdp = 0U;
+    uint32_t c_dsa = 0U;
+    uint32_t c_moe = 0U;
+    uint32_t c_dense = 0U;
+    for (char c : hybrid_pattern) {
+      switch (c) {
+        case 'M': ++c_gdp; break;
+        case '*': ++c_dsa; break;
+        case 'E': ++c_moe; break;
+        case '-': ++c_dense; break;
+        default: return fail("invalid character in hybrid_pattern");
+      }
+    }
+    if (hybrid_pattern.size() != num_sublayers ||
+        c_gdp != num_gdp_layers || c_dsa != num_dsa_layers ||
+        c_moe != num_moe_layers || c_dense != num_dense_layers) {
+      return fail("hybrid_pattern layer counts do not match declared sublayer counts");
+    }
+    return true;
+  }
+};
+
+// ============================================================================
+// Backend Options, Diagnostics, Weight Views & State Snapshot
+// ============================================================================
+
+struct NemoChonkBackendOpts {
+  uint32_t max_context_tokens = 2048U;       // Clamped to dims.max_position_embeddings
+  uint32_t vram_hot_experts_per_layer = 32U; // Hot-tier capacity for ZeroSsdExpertTierCache
+  uint32_t cpu_threads = 0U;                 // 0 = auto
+  bool fp8_dsa_kv = true;                    // True: OCP FP8 E4M3FN KV + Indexer cache
+};
+
+struct NemoChonkBackendStats {
+  uint32_t current_seq_len = 0U;
+  uint32_t max_context_tokens = 0U;
+  uint64_t gdp_state_bytes = 0ULL;
+  uint64_t dsa_kv_allocated_bytes = 0ULL;
+  uint64_t moe_vram_hits = 0ULL;
+  uint64_t moe_ram_hits = 0ULL;
+  const char* active_simd_isa = "scalar";
+};
+
+// Weights for one GDP linear-attention sublayer step.
+struct GdpStepWeights {
+  const float* conv_weight = nullptr;   // [dim, gdp_conv_kernel]
+  const float* conv_bias = nullptr;     // [dim] (optional)
+  bool conv_apply_silu = true;
+
+  const float* w_q = nullptr;           // [gdp_num_qk_heads * gdp_qk_dim, dim]
+  const float* w_k_h3 = nullptr;        // [gdp_num_qk_heads * gdp_householder_order * gdp_qk_dim, dim]
+  const float* w_v_h3 = nullptr;        // [gdp_num_v_heads * gdp_householder_order * gdp_v_dim, dim]
+  const float* w_beta_h3 = nullptr;     // [gdp_num_v_heads * gdp_householder_order, dim]
+  const float* w_decay = nullptr;       // [gdp_num_v_heads, dim]
+  const float* decay_scale = nullptr;   // [gdp_num_v_heads] (optional; defaults to 1.0f)
+  const float* w_z_gate = nullptr;      // [gdp_num_v_heads * gdp_v_dim, dim]
+  const float* rms_weight = nullptr;    // [gdp_v_dim] (optional; defaults to 1.0f)
+  const float* w_out = nullptr;         // [dim, gdp_num_v_heads * gdp_v_dim]
+  float rms_eps = 1.0e-6f;
+};
+
+// Weights for one DSA sparse-MQA sublayer step (single KV head + FP8 indexer).
+struct DsaStepWeights {
+  const float* w_q = nullptr;              // [dsa_num_heads * dsa_head_dim, dim]
+  const float* w_k = nullptr;              // [dsa_head_dim, dim] (n_kv_heads == 1)
+  const float* w_v = nullptr;              // [dsa_head_dim, dim] (n_kv_heads == 1)
+  const float* w_o = nullptr;              // [dim, dsa_num_heads * dsa_head_dim]
+  const float* w_idx_q = nullptr;          // [dsa_indexer_heads * dsa_indexer_head_dim, dim]
+  const float* w_idx_k = nullptr;          // [dsa_indexer_head_dim, dim]
+  const float* idx_head_weights = nullptr; // [dsa_indexer_heads] (optional; defaults to 1.0f)
+  float sm_scale = 0.0f;                   // 0 => 1 / sqrt(dsa_head_dim)
+  bool indexer_use_relu = true;
+  bool apply_rope = true;
+};
+
+struct DsaStepDiagnostics {
+  uint32_t seq_len = 0U;
+  uint32_t selected_count = 0U;
+  std::vector<uint32_t> selected_positions;
+};
+
+// Weights for one 512-expert Top-10 Bottleneck MoE sublayer step.
+struct MoeStepWeights {
+  const float* w_router = nullptr;                   // [num_routed_experts, dim]
+  const float* router_load_balance_bias = nullptr;   // [num_routed_experts] (optional)
+  const float* w_latent_down = nullptr;              // [moe_expert_latent_dim, dim]
+  const float* w_latent_up = nullptr;                // [dim, moe_expert_latent_dim]
+
+  std::string_view hot_expert_codec = "MXFP4";       // Codec in ExpertDequantDotRegistry
+  std::string_view cold_expert_codec = "MXFP4";      // Codec in ExpertDequantDotRegistry
+  const cpu::BottleneckExpertWeights* routed_experts = nullptr; // [num_routed_experts]
+  uint32_t num_routed_experts = 0U;                  // 0 => dims.moe_num_routed_experts
+
+  // 1 always-active shared expert (optional if nullptr)
+  const float* w_shared_up = nullptr;                // [shared_hidden_dim, dim]
+  const float* w_shared_down = nullptr;              // [dim, shared_hidden_dim]
+  uint32_t shared_hidden_dim = 0U;                   // 0 => dims.moe_expert_hidden_dim
+
+  // Shortcut-MoE residual stream (shortcut_moe_pos1)
+  const float* shortcut_residual = nullptr;          // [dim] (optional)
+  bool apply_shortcut_moe_pos1 = kShortcutMoePos1;
+  float routed_scale = kMoeRoutedScale;
+  uint32_t promote_threshold = 2U;
+};
+
+struct MoeStepDiagnostics {
+  std::array<RoutedExpertPick, kMoeTopK> picks{};
+  uint32_t num_picks = 0U;
+  uint32_t vram_hits = 0U;
+  uint32_t ram_hits = 0U;
+};
+
+// Weights for one Dense FFN sublayer step (4 dense sublayers in the 72-sublayer trunk).
+struct DenseFfnWeights {
+  const float* w_up = nullptr;    // [hidden_dim, dim]
+  const float* w_down = nullptr;  // [dim, hidden_dim]
+  const float* w_gate = nullptr;  // [hidden_dim, dim] (optional gated SqReLU path)
+};
+
+// Complete bit-exact backend state snapshot for MTP speculative partial rollback
+// and prefix-cache reuse (captures all GDP recurrent/conv4 states + all DSA FP8 KV/indexer caches).
+struct NemoChonkStateSnapshot {
+  bool valid = false;
+  uint32_t seq_len = 0U;
+  uint64_t state_epoch = 0ULL;
+
+  // Per-GDP-layer states
+  std::vector<std::vector<float>> gdp_conv_states;
+  std::vector<std::vector<float>> gdp_recurrent_states;
+
+  // Per-DSA-layer FP8 KV + Indexer cache (exact prefix up to dsa_layer_seq_lens[l])
+  std::vector<uint32_t> dsa_layer_seq_lens;
+  std::vector<std::vector<uint8_t>> dsa_k_fp8;
+  std::vector<std::vector<uint8_t>> dsa_v_fp8;
+  std::vector<std::vector<uint8_t>> dsa_idx_k_fp8;
+  std::vector<std::vector<float>> dsa_k_scales;
+  std::vector<std::vector<float>> dsa_v_scales;
+  std::vector<std::vector<float>> dsa_idx_k_scales;
+};
+
+// ============================================================================
+// Unified Compute Backend Interface (INemoChonkBackend)
+// ============================================================================
+
+class INemoChonkBackend {
+ public:
+  virtual ~INemoChonkBackend() = default;
+
+  virtual const char* backend_name() const noexcept = 0;
+  virtual std::string device_info() const = 0;
+  virtual NemoChonkBackendStats stats() const = 0;
+
+  virtual bool init(const NemoChonkModelDims& dims,
+                    const NemoChonkBackendOpts& opts,
+                    std::string* err = nullptr) = 0;
+  virtual const NemoChonkModelDims& dims() const noexcept = 0;
+  virtual void reset_state() = 0;
+  virtual uint32_t current_seq_len() const noexcept = 0;
+
+  // Pluggable quantization registries (allows registering future quant codecs at runtime).
+  virtual cpu::ExpertDequantDotRegistry& expert_dot_registry() noexcept = 0;
+  virtual const cpu::ExpertDequantDotRegistry& expert_dot_registry() const noexcept = 0;
+  virtual QuantCodecRegistry& quant_codec_registry() noexcept = 0;
+  virtual const QuantCodecRegistry& quant_codec_registry() const noexcept = 0;
+  virtual const ZeroSsdExpertTierCache* moe_tier_cache(uint32_t moe_layer_idx) const noexcept = 0;
+
+  // Core architectural operators
+  virtual bool rmsnorm(const float* x,
+                       const float* weight,
+                       float* out,
+                       uint32_t n,
+                       float eps) = 0;
+
+  virtual bool rope_apply(float* vec,
+                          uint32_t num_heads,
+                          uint32_t head_dim,
+                          uint32_t pos,
+                          float theta = kRopeTheta) = 0;
+
+  virtual bool gdp_linear_step(uint32_t gdp_layer_idx,
+                               const float* x_in,
+                               const GdpStepWeights& weights,
+                               float* y_out) = 0;
+
+  virtual bool dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
+                                   uint32_t pos,
+                                   const float* x_in,
+                                   const DsaStepWeights& weights,
+                                   float* y_out,
+                                   DsaStepDiagnostics* diag_out = nullptr) = 0;
+
+  virtual bool moe_512_top10_step(uint32_t moe_layer_idx,
+                                  const float* x_in,
+                                  const MoeStepWeights& weights,
+                                  float* y_out,
+                                  MoeStepDiagnostics* diag_out = nullptr) = 0;
+
+  virtual bool dense_ffn_step(const float* x_in,
+                              const DenseFfnWeights& weights,
+                              float* y_out) = 0;
+
+  // Wide residual mixing across `num_streams` (default 3) residual streams with retention init 0.999.
+  // streams_flat: [num_streams, dim] updated in-place.
+  // mix_matrix: optional [num_streams, num_streams] row-major (nullptr => default retention 0.999).
+  // inject_weights: optional [num_streams] (nullptr => 1.0f on stream 0, 0.0f on others).
+  virtual bool wide_residual_mix(float* streams_flat,
+                                 uint32_t num_streams,
+                                 const float* sublayer_out,
+                                 const float* mix_matrix,
+                                 const float* inject_weights,
+                                 uint32_t dim) = 0;
+
+  virtual bool lm_head_logits(const float* hidden_in,
+                              const float* lm_head_weight,
+                              const float* lm_head_bias,
+                              float* logits_out,
+                              uint32_t vocab_size = 0U) = 0;
+
+  // Bit-exact state checkpointing for MTP speculative rollback and prefix cache.
+  virtual bool snapshot_state(NemoChonkStateSnapshot& out) const = 0;
+  virtual bool restore_state(const NemoChonkStateSnapshot& snap) = 0;
+};
+
+// ============================================================================
+// CPU Reference / Zen-5 AVX-512 Implementation (CpuNemoChonkBackend)
+// ============================================================================
+
+class CpuNemoChonkBackend final : public INemoChonkBackend {
+ public:
+  CpuNemoChonkBackend() = default;
+  ~CpuNemoChonkBackend() override = default;
+
+  const char* backend_name() const noexcept override;
+  std::string device_info() const override;
+  NemoChonkBackendStats stats() const override;
+
+  bool init(const NemoChonkModelDims& dims,
+            const NemoChonkBackendOpts& opts,
+            std::string* err = nullptr) override;
+  const NemoChonkModelDims& dims() const noexcept override;
+  void reset_state() override;
+  uint32_t current_seq_len() const noexcept override;
+
+  cpu::ExpertDequantDotRegistry& expert_dot_registry() noexcept override;
+  const cpu::ExpertDequantDotRegistry& expert_dot_registry() const noexcept override;
+  QuantCodecRegistry& quant_codec_registry() noexcept override;
+  const QuantCodecRegistry& quant_codec_registry() const noexcept override;
+  const ZeroSsdExpertTierCache* moe_tier_cache(uint32_t moe_layer_idx) const noexcept override;
+
+  bool rmsnorm(const float* x,
+               const float* weight,
+               float* out,
+               uint32_t n,
+               float eps) override;
+
+  bool rope_apply(float* vec,
+                  uint32_t num_heads,
+                  uint32_t head_dim,
+                  uint32_t pos,
+                  float theta = kRopeTheta) override;
+
+  bool gdp_linear_step(uint32_t gdp_layer_idx,
+                       const float* x_in,
+                       const GdpStepWeights& weights,
+                       float* y_out) override;
+
+  bool dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
+                           uint32_t pos,
+                           const float* x_in,
+                           const DsaStepWeights& weights,
+                           float* y_out,
+                           DsaStepDiagnostics* diag_out = nullptr) override;
+
+  bool moe_512_top10_step(uint32_t moe_layer_idx,
+                          const float* x_in,
+                          const MoeStepWeights& weights,
+                          float* y_out,
+                          MoeStepDiagnostics* diag_out = nullptr) override;
+
+  bool dense_ffn_step(const float* x_in,
+                      const DenseFfnWeights& weights,
+                      float* y_out) override;
+
+  bool wide_residual_mix(float* streams_flat,
+                         uint32_t num_streams,
+                         const float* sublayer_out,
+                         const float* mix_matrix,
+                         const float* inject_weights,
+                         uint32_t dim) override;
+
+  bool lm_head_logits(const float* hidden_in,
+                      const float* lm_head_weight,
+                      const float* lm_head_bias,
+                      float* logits_out,
+                      uint32_t vocab_size = 0U) override;
+
+  bool snapshot_state(NemoChonkStateSnapshot& out) const override;
+  bool restore_state(const NemoChonkStateSnapshot& snap) override;
+
+ private:
+  struct GdpLayerState {
+    std::vector<float> conv_state;      // [dim * gdp_conv_kernel]
+    std::vector<float> recurrent_state; // [gdp_num_v_heads * gdp_v_dim * gdp_qk_dim]
+  };
+
+  struct DsaLayerKvCache {
+    uint32_t seq_len = 0U;
+    std::vector<uint8_t> k_fp8;      // [max_ctx * dsa_head_dim]
+    std::vector<uint8_t> v_fp8;      // [max_ctx * dsa_head_dim]
+    std::vector<uint8_t> idx_k_fp8;  // [max_ctx * dsa_indexer_head_dim]
+    std::vector<float> k_scales;     // [max_ctx]
+    std::vector<float> v_scales;     // [max_ctx]
+    std::vector<float> idx_k_scales; // [max_ctx]
+    std::vector<float> k_f32;        // [max_ctx * dsa_head_dim] when fp8_dsa_kv == false
+    std::vector<float> v_f32;        // [max_ctx * dsa_head_dim] when fp8_dsa_kv == false
+    std::vector<float> idx_k_f32;    // [max_ctx * dsa_indexer_head_dim] when fp8_dsa_kv == false
+  };
+
+  bool initialized_ = false;
+  NemoChonkModelDims dims_{};
+  NemoChonkBackendOpts opts_{};
+  uint32_t max_ctx_ = 0U;
+  uint32_t seq_len_ = 0U;
+  uint64_t state_epoch_ = 0ULL;
+
+  cpu::ExpertDequantDotRegistry dot_registry_{};
+  QuantCodecRegistry quant_registry_{};
+
+  std::vector<GdpLayerState> gdp_states_;
+  std::vector<DsaLayerKvCache> dsa_kv_;
+  std::vector<ZeroSsdExpertTierCache> moe_tier_caches_;
+
+  // Reusable scratch buffers (zero heap churn during steady-state decode)
+  std::vector<float> scratch_conv_out_;
+  std::vector<float> scratch_q_;
+  std::vector<float> scratch_k_h3_;
+  std::vector<float> scratch_v_h3_;
+  std::vector<float> scratch_beta_h3_;
+  std::vector<float> scratch_decay_;
+  std::vector<float> scratch_z_gate_;
+  std::vector<float> scratch_gdp_heads_;
+  std::vector<float> scratch_dsa_q_;
+  std::vector<float> scratch_dsa_k_;
+  std::vector<float> scratch_dsa_v_;
+  std::vector<float> scratch_dsa_idx_q_;
+  std::vector<float> scratch_dsa_idx_k_;
+  std::vector<float> scratch_dsa_scores_;
+  std::vector<float> scratch_dsa_attn_;
+  std::vector<float> scratch_moe_logits_;
+  std::vector<float> scratch_moe_latent_in_;
+  std::vector<float> scratch_moe_latent_accum_;
+  std::vector<float> scratch_moe_expert_out_;
+  std::vector<float> scratch_moe_hidden_;
+  std::vector<float> scratch_moe_shared_hidden_;
+  std::vector<float> scratch_moe_routed_out_;
+  std::vector<float> scratch_dense_hidden_;
+  std::vector<float> scratch_wide_res_;
+  std::vector<float> scratch_gdp_k_hat_;
+  std::vector<float> scratch_gdp_o_vec_;
+  std::vector<float> scratch_dsa_idx_k_deq_;
+  std::vector<float> scratch_dsa_k_deq_;
+  std::vector<float> scratch_dsa_attn_logits_;
+};
+
+std::unique_ptr<INemoChonkBackend> make_cpu_backend();
+
+} // namespace strata::nemochonk

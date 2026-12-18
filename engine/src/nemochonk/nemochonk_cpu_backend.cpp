@@ -1,0 +1,1022 @@
+#include "nemochonk_backend.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <sstream>
+
+namespace strata::nemochonk {
+namespace {
+
+inline constexpr float kSoftplusInfClamp = 104.0f;
+inline constexpr float kKeyNormEps = 1.0e-12f;
+inline constexpr float kFp8E4M3Max = 448.0f;
+
+using cpu::sanitize_finite_f32;
+inline float sanitize_f32(float x) noexcept { return sanitize_finite_f32(x); }
+
+inline float safe_softplus_f32(float x) noexcept {
+  if (std::isnan(x)) return 0.0f;
+  if (!std::isfinite(x)) return (x > 0.0f) ? kSoftplusInfClamp : 0.0f;
+  const float ax = std::fabs(x);
+  return std::log1p(std::exp(-ax)) + std::fmax(x, 0.0f);
+}
+
+inline float safe_softplus_decay_f32(float raw_decay, float decay_scale) noexcept {
+  const float sp = safe_softplus_f32(raw_decay);
+  const float sc = std::isfinite(decay_scale) ? std::fmax(decay_scale, 0.0f) : 1.0f;
+  const float g = std::fmin(sp * sc, kSoftplusInfClamp);
+  return std::exp(-g);
+}
+
+inline float safe_silu_f32(float z) noexcept {
+  if (std::isnan(z)) return 0.0f;
+  if (!std::isfinite(z)) return (z > 0.0f) ? kSoftplusInfClamp : 0.0f;
+  if (z >= 0.0f) {
+    return z / (1.0f + std::exp(-z));
+  }
+  const float ez = std::exp(z);
+  return z * (ez / (1.0f + ez));
+}
+
+inline float dot_f32(const float* a, const float* b, uint32_t k) noexcept {
+  double acc = 0.0;
+  for (uint32_t i = 0U; i < k; ++i) {
+    acc += static_cast<double>(sanitize_f32(a[i])) * static_cast<double>(sanitize_f32(b[i]));
+  }
+  if (!std::isfinite(acc)) return 0.0f;
+  const float out = static_cast<float>(acc);
+  return std::isfinite(out) ? out : 0.0f;
+}
+
+inline void gemv_f32(const float* w,
+                     const float* x,
+                     float* y,
+                     uint32_t rows,
+                     uint32_t cols,
+                     const float* bias = nullptr) noexcept {
+  for (uint32_t r = 0U; r < rows; ++r) {
+    const float b = (bias != nullptr) ? sanitize_f32(bias[r]) : 0.0f;
+    y[r] = sanitize_f32(dot_f32(w + static_cast<size_t>(r) * static_cast<size_t>(cols), x, cols) + b);
+  }
+}
+
+// OCP FP8 E4M3FN (bias=7, max=448.0, NaN=0x7F/0xFF) -> FP32 with finite guard.
+inline float fp8_e4m3fn_to_f32(uint8_t bits) noexcept {
+  const uint32_t sign = (static_cast<uint32_t>(bits) & 0x80U) << 24U;
+  const uint32_t exp = (static_cast<uint32_t>(bits) >> 3U) & 0x0FU;
+  const uint32_t mant = static_cast<uint32_t>(bits) & 0x07U;
+
+  if (exp == 0U) {
+    if (mant == 0U) {
+      return std::bit_cast<float>(sign);
+    }
+    const float mag = static_cast<float>(mant) * (1.0f / 512.0f);
+    return std::bit_cast<float>(sign | std::bit_cast<uint32_t>(mag));
+  }
+  if (exp == 15U && mant == 7U) {
+    return 0.0f; // NaN guarded to 0.0f
+  }
+  const uint32_t f32_bits = sign | ((exp + 120U) << 23U) | (mant << 20U);
+  return std::bit_cast<float>(f32_bits);
+}
+
+// FP32 -> OCP FP8 E4M3FN (round-to-nearest, clamped to [-448, +448], NaN/Inf -> 0).
+inline uint8_t f32_to_fp8_e4m3fn(float x) noexcept {
+  if (!std::isfinite(x)) return 0U;
+  const uint32_t raw_bits = std::bit_cast<uint32_t>(x);
+  const uint32_t sign = (raw_bits >> 31U) & 1U;
+  float ax = std::fabs(x);
+  if (ax == 0.0f) return static_cast<uint8_t>(sign << 7U);
+  if (ax > kFp8E4M3Max) ax = kFp8E4M3Max;
+
+  // Smallest normal in E4M3FN is 2^(1 - 7) = 2^-6 = 1/64.
+  if (ax < (1.0f / 64.0f)) {
+    const long rounded = std::lrintf(ax * 512.0f);
+    const uint32_t m = (rounded <= 0L) ? 0U : static_cast<uint32_t>(rounded);
+    if (m >= 8U) {
+      return static_cast<uint8_t>((sign << 7U) | (1U << 3U));
+    }
+    return static_cast<uint8_t>((sign << 7U) | (m & 7U));
+  }
+
+  int e2 = 0;
+  const float frac = std::frexp(ax, &e2); // ax = frac * 2^e2, frac in [0.5, 1.0)
+  int biased = (e2 - 1) + 7;
+  const long rounded = std::lrintf((frac * 2.0f - 1.0f) * 8.0f);
+  uint32_t m = (rounded <= 0L) ? 0U : static_cast<uint32_t>(rounded);
+  if (m >= 8U) {
+    m = 0U;
+    ++biased;
+  }
+  if (biased >= 15) {
+    biased = 15;
+    if (m > 6U) m = 6U; // Avoid 0x7F/0xFF NaN encoding
+  }
+  if (biased < 1) {
+    biased = 1;
+    m = 0U;
+  }
+  return static_cast<uint8_t>((sign << 7U) | (static_cast<uint32_t>(biased) << 3U) | (m & 7U));
+}
+
+inline void quantize_vec_fp8_e4m3fn(const float* src,
+                                    uint32_t n,
+                                    uint8_t* dst_fp8,
+                                    float* scale_out) noexcept {
+  float max_abs = 0.0f;
+  for (uint32_t i = 0U; i < n; ++i) {
+    const float v = std::fabs(sanitize_f32(src[i]));
+    if (v > max_abs) max_abs = v;
+  }
+  const float scale = (max_abs > 0.0f) ? (max_abs / kFp8E4M3Max) : 1.0f;
+  const float inv_scale = (max_abs > 0.0f) ? (kFp8E4M3Max / max_abs) : 0.0f;
+  *scale_out = scale;
+  for (uint32_t i = 0U; i < n; ++i) {
+    dst_fp8[i] = f32_to_fp8_e4m3fn(sanitize_f32(src[i]) * inv_scale);
+  }
+}
+
+} // namespace
+
+// ============================================================================
+// CpuNemoChonkBackend Implementation
+// ============================================================================
+
+const char* CpuNemoChonkBackend::backend_name() const noexcept {
+  return "cpu_reference_zen5";
+}
+
+std::string CpuNemoChonkBackend::device_info() const {
+  std::ostringstream oss;
+  oss << "CPU Reference / Zen-5 Backend (ISA=" << cpu::active_simd_isa_name()
+      << ", dim=" << dims_.dim
+      << ", sublayers=" << dims_.num_sublayers
+      << ", max_ctx=" << max_ctx_ << ")";
+  return oss.str();
+}
+
+NemoChonkBackendStats CpuNemoChonkBackend::stats() const {
+  NemoChonkBackendStats st{};
+  st.current_seq_len = seq_len_;
+  st.max_context_tokens = max_ctx_;
+  st.active_simd_isa = cpu::active_simd_isa_name();
+
+  for (const auto& g : gdp_states_) {
+    st.gdp_state_bytes += static_cast<uint64_t>(g.conv_state.size()) * sizeof(float);
+    st.gdp_state_bytes += static_cast<uint64_t>(g.recurrent_state.size()) * sizeof(float);
+  }
+  for (const auto& d : dsa_kv_) {
+    st.dsa_kv_allocated_bytes += static_cast<uint64_t>(d.k_fp8.size());
+    st.dsa_kv_allocated_bytes += static_cast<uint64_t>(d.v_fp8.size());
+    st.dsa_kv_allocated_bytes += static_cast<uint64_t>(d.idx_k_fp8.size());
+    st.dsa_kv_allocated_bytes += static_cast<uint64_t>(d.k_scales.size()) * sizeof(float);
+    st.dsa_kv_allocated_bytes += static_cast<uint64_t>(d.v_scales.size()) * sizeof(float);
+    st.dsa_kv_allocated_bytes += static_cast<uint64_t>(d.idx_k_scales.size()) * sizeof(float);
+  }
+  for (const auto& tc : moe_tier_caches_) {
+    st.moe_vram_hits += tc.vram_hits();
+    st.moe_ram_hits += tc.ram_hits();
+  }
+  return st;
+}
+
+bool CpuNemoChonkBackend::init(const NemoChonkModelDims& dims,
+                               const NemoChonkBackendOpts& opts,
+                               std::string* err) {
+  if (!dims.validate(err)) {
+    initialized_ = false;
+    return false;
+  }
+  if (opts.max_context_tokens == 0U) {
+    if (err) *err = "opts.max_context_tokens must be > 0";
+    initialized_ = false;
+    return false;
+  }
+
+  dims_ = dims;
+  opts_ = opts;
+  max_ctx_ = std::min<uint32_t>(opts.max_context_tokens, dims.max_position_embeddings);
+  seq_len_ = 0U;
+  state_epoch_ = 0ULL;
+
+  // Allocate GDP recurrent + conv4 states
+  gdp_states_.clear();
+  gdp_states_.resize(dims_.num_gdp_layers);
+  const size_t conv_elems =
+      static_cast<size_t>(dims_.dim) * static_cast<size_t>(dims_.gdp_conv_kernel);
+  const size_t rec_elems =
+      static_cast<size_t>(dims_.gdp_num_v_heads) * static_cast<size_t>(dims_.gdp_v_dim) *
+      static_cast<size_t>(dims_.gdp_qk_dim);
+  for (auto& g : gdp_states_) {
+    g.conv_state.assign(conv_elems, 0.0f);
+    g.recurrent_state.assign(rec_elems, 0.0f);
+  }
+
+  // Allocate DSA FP8 KV + FP8 Indexer caches
+  dsa_kv_.clear();
+  dsa_kv_.resize(dims_.num_dsa_layers);
+  const size_t kv_elems =
+      static_cast<size_t>(max_ctx_) * static_cast<size_t>(dims_.dsa_head_dim);
+  const size_t idx_elems =
+      static_cast<size_t>(max_ctx_) * static_cast<size_t>(dims_.dsa_indexer_head_dim);
+  for (auto& d : dsa_kv_) {
+    d.seq_len = 0U;
+    d.k_fp8.assign(kv_elems, 0U);
+    d.v_fp8.assign(kv_elems, 0U);
+    d.idx_k_fp8.assign(idx_elems, 0U);
+    d.k_scales.assign(max_ctx_, 1.0f);
+    d.v_scales.assign(max_ctx_, 1.0f);
+    d.idx_k_scales.assign(max_ctx_, 1.0f);
+    if (!opts_.fp8_dsa_kv) {
+      d.k_f32.assign(kv_elems, 0.0f);
+      d.v_f32.assign(kv_elems, 0.0f);
+      d.idx_k_f32.assign(idx_elems, 0.0f);
+    } else {
+      d.k_f32.clear();
+      d.v_f32.clear();
+      d.idx_k_f32.clear();
+    }
+  }
+
+  // Allocate per-MoE-layer 0-SSD Hot-VRAM / Cold-RAM tier trackers
+  moe_tier_caches_.clear();
+  moe_tier_caches_.reserve(dims_.num_moe_layers);
+  for (uint32_t l = 0U; l < dims_.num_moe_layers; ++l) {
+    moe_tier_caches_.emplace_back(opts_.vram_hot_experts_per_layer);
+  }
+
+  // Pre-size reusable scratch buffers
+  scratch_conv_out_.resize(dims_.dim);
+  scratch_q_.resize(static_cast<size_t>(dims_.gdp_num_qk_heads) * dims_.gdp_qk_dim);
+  scratch_k_h3_.resize(static_cast<size_t>(dims_.gdp_num_qk_heads) *
+                       dims_.gdp_householder_order * dims_.gdp_qk_dim);
+  scratch_v_h3_.resize(static_cast<size_t>(dims_.gdp_num_v_heads) *
+                       dims_.gdp_householder_order * dims_.gdp_v_dim);
+  scratch_beta_h3_.resize(static_cast<size_t>(dims_.gdp_num_v_heads) *
+                          dims_.gdp_householder_order);
+  scratch_decay_.resize(dims_.gdp_num_v_heads);
+  scratch_z_gate_.resize(static_cast<size_t>(dims_.gdp_num_v_heads) * dims_.gdp_v_dim);
+  scratch_gdp_heads_.resize(static_cast<size_t>(dims_.gdp_num_v_heads) * dims_.gdp_v_dim);
+
+  scratch_dsa_q_.resize(static_cast<size_t>(dims_.dsa_num_heads) * dims_.dsa_head_dim);
+  scratch_dsa_k_.resize(dims_.dsa_head_dim);
+  scratch_dsa_v_.resize(dims_.dsa_head_dim);
+  scratch_dsa_idx_q_.resize(static_cast<size_t>(dims_.dsa_indexer_heads) *
+                            dims_.dsa_indexer_head_dim);
+  scratch_dsa_idx_k_.resize(dims_.dsa_indexer_head_dim);
+  scratch_dsa_scores_.reserve(max_ctx_);
+  scratch_dsa_attn_.resize(static_cast<size_t>(dims_.dsa_num_heads) * dims_.dsa_head_dim);
+
+  scratch_moe_logits_.resize(dims_.moe_num_routed_experts);
+  scratch_moe_latent_in_.resize(dims_.moe_expert_latent_dim);
+  scratch_moe_latent_accum_.resize(dims_.moe_expert_latent_dim);
+  scratch_moe_expert_out_.resize(dims_.moe_expert_latent_dim);
+  scratch_moe_hidden_.resize(dims_.moe_expert_hidden_dim);
+  scratch_moe_shared_hidden_.resize(dims_.moe_expert_hidden_dim);
+  scratch_moe_routed_out_.resize(dims_.dim);
+
+  scratch_dense_hidden_.resize(dims_.hidden_dim);
+  scratch_wide_res_.resize(static_cast<size_t>(dims_.wide_residuals) * dims_.dim);
+  scratch_gdp_k_hat_.resize(dims_.gdp_qk_dim);
+  scratch_gdp_o_vec_.resize(dims_.gdp_v_dim);
+  scratch_dsa_idx_k_deq_.resize(dims_.dsa_indexer_head_dim);
+  scratch_dsa_k_deq_.resize(dims_.dsa_head_dim);
+  scratch_dsa_attn_logits_.reserve(std::min<uint32_t>(max_ctx_, dims_.dsa_top_k));
+
+  initialized_ = true;
+  return true;
+}
+
+const NemoChonkModelDims& CpuNemoChonkBackend::dims() const noexcept {
+  return dims_;
+}
+
+void CpuNemoChonkBackend::reset_state() {
+  seq_len_ = 0U;
+  state_epoch_ = 0ULL;
+  for (auto& g : gdp_states_) {
+    std::fill(g.conv_state.begin(), g.conv_state.end(), 0.0f);
+    std::fill(g.recurrent_state.begin(), g.recurrent_state.end(), 0.0f);
+  }
+  for (auto& d : dsa_kv_) {
+    d.seq_len = 0U;
+    std::fill(d.k_fp8.begin(), d.k_fp8.end(), static_cast<uint8_t>(0U));
+    std::fill(d.v_fp8.begin(), d.v_fp8.end(), static_cast<uint8_t>(0U));
+    std::fill(d.idx_k_fp8.begin(), d.idx_k_fp8.end(), static_cast<uint8_t>(0U));
+    std::fill(d.k_scales.begin(), d.k_scales.end(), 1.0f);
+    std::fill(d.v_scales.begin(), d.v_scales.end(), 1.0f);
+    std::fill(d.idx_k_scales.begin(), d.idx_k_scales.end(), 1.0f);
+    std::fill(d.k_f32.begin(), d.k_f32.end(), 0.0f);
+    std::fill(d.v_f32.begin(), d.v_f32.end(), 0.0f);
+    std::fill(d.idx_k_f32.begin(), d.idx_k_f32.end(), 0.0f);
+  }
+}
+
+uint32_t CpuNemoChonkBackend::current_seq_len() const noexcept {
+  return seq_len_;
+}
+
+cpu::ExpertDequantDotRegistry& CpuNemoChonkBackend::expert_dot_registry() noexcept {
+  return dot_registry_;
+}
+
+const cpu::ExpertDequantDotRegistry& CpuNemoChonkBackend::expert_dot_registry() const noexcept {
+  return dot_registry_;
+}
+
+QuantCodecRegistry& CpuNemoChonkBackend::quant_codec_registry() noexcept {
+  return quant_registry_;
+}
+
+const QuantCodecRegistry& CpuNemoChonkBackend::quant_codec_registry() const noexcept {
+  return quant_registry_;
+}
+
+const ZeroSsdExpertTierCache* CpuNemoChonkBackend::moe_tier_cache(
+    uint32_t moe_layer_idx) const noexcept {
+  if (moe_layer_idx >= moe_tier_caches_.size()) return nullptr;
+  return &moe_tier_caches_[moe_layer_idx];
+}
+
+bool CpuNemoChonkBackend::rmsnorm(const float* x,
+                                  const float* weight,
+                                  float* out,
+                                  uint32_t n,
+                                  float eps) {
+  if (!x || !out || n == 0U) return false;
+  const float safe_eps = (std::isfinite(eps) && eps > 0.0f) ? eps : 1.0e-6f;
+  double sum_sq = 0.0;
+  for (uint32_t i = 0U; i < n; ++i) {
+    const float v = sanitize_f32(x[i]);
+    sum_sq += static_cast<double>(v) * static_cast<double>(v);
+  }
+  const float mean_sq = static_cast<float>(sum_sq / static_cast<double>(n));
+  const float inv_rms = 1.0f / std::sqrt(mean_sq + safe_eps);
+  for (uint32_t i = 0U; i < n; ++i) {
+    const float w = (weight != nullptr) ? sanitize_f32(weight[i]) : 1.0f;
+    out[i] = sanitize_f32(sanitize_f32(x[i]) * inv_rms * w);
+  }
+  return true;
+}
+
+bool CpuNemoChonkBackend::rope_apply(float* vec,
+                                     uint32_t num_heads,
+                                     uint32_t head_dim,
+                                     uint32_t pos,
+                                     float theta) {
+  if (!vec || num_heads == 0U || head_dim == 0U || (head_dim % 2U) != 0U) return false;
+  const float safe_theta = (std::isfinite(theta) && theta > 1.0f) ? theta : kRopeTheta;
+  const uint32_t half = head_dim / 2U;
+  const double pos_d = static_cast<double>(pos);
+  const double theta_d = static_cast<double>(safe_theta);
+  const double hd_d = static_cast<double>(head_dim);
+
+  for (uint32_t j = 0U; j < half; ++j) {
+    const double exp_arg = static_cast<double>(2U * j) / hd_d;
+    const double freq = 1.0 / std::pow(theta_d, exp_arg);
+    const double ang = pos_d * freq;
+    const float c = static_cast<float>(std::cos(ang));
+    const float s = static_cast<float>(std::sin(ang));
+    for (uint32_t h = 0U; h < num_heads; ++h) {
+      float* vh = vec + static_cast<size_t>(h) * static_cast<size_t>(head_dim);
+      const float a = sanitize_f32(vh[j]);
+      const float b = sanitize_f32(vh[j + half]);
+      vh[j] = sanitize_f32(a * c - b * s);
+      vh[j + half] = sanitize_f32(a * s + b * c);
+    }
+  }
+  return true;
+}
+
+bool CpuNemoChonkBackend::gdp_linear_step(uint32_t gdp_layer_idx,
+                                          const float* x_in,
+                                          const GdpStepWeights& weights,
+                                          float* y_out) {
+  if (!initialized_ || gdp_layer_idx >= dims_.num_gdp_layers) return false;
+  if (!x_in || !y_out || !weights.conv_weight || !weights.w_q || !weights.w_k_h3 ||
+      !weights.w_v_h3 || !weights.w_beta_h3 || !weights.w_decay || !weights.w_z_gate ||
+      !weights.w_out) {
+    return false;
+  }
+
+  auto& layer_state = gdp_states_[gdp_layer_idx];
+  const uint32_t dim = dims_.dim;
+  const uint32_t conv_k = dims_.gdp_conv_kernel;
+  const uint32_t n_heads = dims_.gdp_num_v_heads;
+  const uint32_t qk_dim = dims_.gdp_qk_dim;
+  const uint32_t v_dim = dims_.gdp_v_dim;
+  const uint32_t h_order = dims_.gdp_householder_order;
+
+  // Stage 1: Depthwise causal conv4 recurrence (matches nemochonk_gdp_householder3_gfx1101.hip)
+  for (uint32_t c = 0U; c < dim; ++c) {
+    float* cs = layer_state.conv_state.data() + static_cast<size_t>(c) * conv_k;
+    const float* cw = weights.conv_weight + static_cast<size_t>(c) * conv_k;
+    for (uint32_t j = 0U; j + 1U < conv_k; ++j) {
+      cs[j] = sanitize_f32(cs[j + 1U]);
+    }
+    cs[conv_k - 1U] = sanitize_f32(x_in[c]);
+
+    double acc = (weights.conv_bias != nullptr) ? static_cast<double>(sanitize_f32(weights.conv_bias[c]))
+                                                : 0.0;
+    for (uint32_t j = 0U; j < conv_k; ++j) {
+      acc += static_cast<double>(sanitize_f32(cw[j])) * static_cast<double>(cs[j]);
+    }
+    const float pre = std::isfinite(acc) ? static_cast<float>(acc) : 0.0f;
+    scratch_conv_out_[c] = weights.conv_apply_silu ? safe_silu_f32(pre) : pre;
+  }
+
+  // Stage 2: Linear projections from conv output
+  gemv_f32(weights.w_q, scratch_conv_out_.data(), scratch_q_.data(), n_heads * qk_dim, dim);
+  gemv_f32(weights.w_k_h3, scratch_conv_out_.data(), scratch_k_h3_.data(),
+           n_heads * h_order * qk_dim, dim);
+  gemv_f32(weights.w_v_h3, scratch_conv_out_.data(), scratch_v_h3_.data(),
+           n_heads * h_order * v_dim, dim);
+  gemv_f32(weights.w_beta_h3, scratch_conv_out_.data(), scratch_beta_h3_.data(),
+           n_heads * h_order, dim);
+  gemv_f32(weights.w_decay, scratch_conv_out_.data(), scratch_decay_.data(), n_heads, dim);
+  gemv_f32(weights.w_z_gate, scratch_conv_out_.data(), scratch_z_gate_.data(),
+           n_heads * v_dim, dim);
+
+  // Stage 3: Softplus decay + Householder-3 rank-3 update + readout + Mamba-2 RMSNorm+SiLU gate
+  const float safe_eps = (std::isfinite(weights.rms_eps) && weights.rms_eps > 0.0f)
+                             ? weights.rms_eps
+                             : dims_.rms_eps;
+  auto& k_hat = scratch_gdp_k_hat_;
+  auto& o_vec = scratch_gdp_o_vec_;
+
+  for (uint32_t h = 0U; h < n_heads; ++h) {
+    const float d_scale = (weights.decay_scale != nullptr) ? weights.decay_scale[h] : 1.0f;
+    const float alpha = safe_softplus_decay_f32(scratch_decay_[h], d_scale);
+
+    float* S = layer_state.recurrent_state.data() +
+               static_cast<size_t>(h) * static_cast<size_t>(v_dim) * static_cast<size_t>(qk_dim);
+
+    // Apply softplus decay to S_h[v_dim, qk_dim]
+    for (size_t idx = 0U; idx < static_cast<size_t>(v_dim) * qk_dim; ++idx) {
+      S[idx] = sanitize_f32(S[idx]) * alpha;
+    }
+
+    // Sequential Householder-3 reflection & delta update:
+    //   p_v = <k_hat_r, S[v, :]>
+    //   S[v, :] <- S[v, :] + beta_r * (v_r[v] - p_v) * k_hat_r
+    for (uint32_t r = 0U; r < h_order; ++r) {
+      const float* kr = scratch_k_h3_.data() +
+                        (static_cast<size_t>(h) * h_order + r) * static_cast<size_t>(qk_dim);
+      double norm_sq = 0.0;
+      for (uint32_t k = 0U; k < qk_dim; ++k) {
+        const float val = sanitize_f32(kr[k]);
+        norm_sq += static_cast<double>(val) * static_cast<double>(val);
+      }
+      const bool valid_key = (norm_sq > static_cast<double>(kKeyNormEps)) && std::isfinite(norm_sq);
+      const float raw_beta = sanitize_f32(scratch_beta_h3_[static_cast<size_t>(h) * h_order + r]);
+      const float beta_r = valid_key ? std::clamp(raw_beta, 0.0f, 2.0f) : 0.0f;
+      if (beta_r <= 0.0f) continue;
+
+      const float inv_norm = 1.0f / static_cast<float>(std::sqrt(norm_sq));
+      for (uint32_t k = 0U; k < qk_dim; ++k) {
+        k_hat[k] = sanitize_f32(kr[k]) * inv_norm;
+      }
+
+      const float* vr = scratch_v_h3_.data() +
+                        (static_cast<size_t>(h) * h_order + r) * static_cast<size_t>(v_dim);
+      for (uint32_t v = 0U; v < v_dim; ++v) {
+        float* S_row = S + static_cast<size_t>(v) * qk_dim;
+        const float p_v = dot_f32(k_hat.data(), S_row, qk_dim);
+        const float delta = beta_r * (sanitize_f32(vr[v]) - p_v);
+        for (uint32_t k = 0U; k < qk_dim; ++k) {
+          S_row[k] = sanitize_f32(S_row[k] + k_hat[k] * delta);
+        }
+      }
+    }
+
+    // Query readout: o[v] = <S[v, :], q_h>
+    const float* qh = scratch_q_.data() + static_cast<size_t>(h) * qk_dim;
+    double sum_sq = 0.0;
+    for (uint32_t v = 0U; v < v_dim; ++v) {
+      const float ov = dot_f32(S + static_cast<size_t>(v) * qk_dim, qh, qk_dim);
+      o_vec[v] = ov;
+      sum_sq += static_cast<double>(ov) * static_cast<double>(ov);
+    }
+
+    // Mamba-2 RMSNorm + SiLU output gate
+    const float inv_rms =
+        1.0f / std::sqrt(static_cast<float>(sum_sq / static_cast<double>(v_dim)) + safe_eps);
+    const float* zh = scratch_z_gate_.data() + static_cast<size_t>(h) * v_dim;
+    float* out_h = scratch_gdp_heads_.data() + static_cast<size_t>(h) * v_dim;
+    for (uint32_t v = 0U; v < v_dim; ++v) {
+      const float rw = (weights.rms_weight != nullptr) ? sanitize_f32(weights.rms_weight[v]) : 1.0f;
+      const float g = safe_silu_f32(zh[v]);
+      out_h[v] = sanitize_f32((o_vec[v] * inv_rms * rw) * g);
+    }
+  }
+
+  // Stage 4: Output projection back to [dim]
+  gemv_f32(weights.w_out, scratch_gdp_heads_.data(), y_out, dim, n_heads * v_dim);
+  ++state_epoch_;
+  return true;
+}
+
+bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
+                                              uint32_t pos,
+                                              const float* x_in,
+                                              const DsaStepWeights& weights,
+                                              float* y_out,
+                                              DsaStepDiagnostics* diag_out) {
+  if (!initialized_ || dsa_layer_idx >= dims_.num_dsa_layers || pos >= max_ctx_) return false;
+  if (!x_in || !y_out || !weights.w_q || !weights.w_k || !weights.w_v || !weights.w_o ||
+      !weights.w_idx_q || !weights.w_idx_k) {
+    return false;
+  }
+
+  const uint32_t dim = dims_.dim;
+  const uint32_t n_heads = dims_.dsa_num_heads;
+  const uint32_t head_dim = dims_.dsa_head_dim;
+  const uint32_t idx_heads = dims_.dsa_indexer_heads;
+  const uint32_t idx_dim = dims_.dsa_indexer_head_dim;
+
+  // Stage 1: Project Q, K, V, Indexer Q, Indexer K
+  gemv_f32(weights.w_q, x_in, scratch_dsa_q_.data(), n_heads * head_dim, dim);
+  gemv_f32(weights.w_k, x_in, scratch_dsa_k_.data(), head_dim, dim);
+  gemv_f32(weights.w_v, x_in, scratch_dsa_v_.data(), head_dim, dim);
+  gemv_f32(weights.w_idx_q, x_in, scratch_dsa_idx_q_.data(), idx_heads * idx_dim, dim);
+  gemv_f32(weights.w_idx_k, x_in, scratch_dsa_idx_k_.data(), idx_dim, dim);
+
+  // Stage 2: Apply RoPE (theta = dims_.rope_theta == 10000) to Q and single-KV-head K
+  if (weights.apply_rope) {
+    if (!rope_apply(scratch_dsa_q_.data(), n_heads, head_dim, pos, dims_.rope_theta)) return false;
+    if (!rope_apply(scratch_dsa_k_.data(), 1U, head_dim, pos, dims_.rope_theta)) return false;
+  }
+
+  // Stage 3: Write K, V, Indexer K into KV cache at `pos` (reject sparse gaps > cache.seq_len)
+  auto& cache = dsa_kv_[dsa_layer_idx];
+  if (pos > cache.seq_len) return false;
+  if (opts_.fp8_dsa_kv) {
+    quantize_vec_fp8_e4m3fn(scratch_dsa_k_.data(), head_dim,
+                            cache.k_fp8.data() + static_cast<size_t>(pos) * head_dim,
+                            &cache.k_scales[pos]);
+    quantize_vec_fp8_e4m3fn(scratch_dsa_v_.data(), head_dim,
+                            cache.v_fp8.data() + static_cast<size_t>(pos) * head_dim,
+                            &cache.v_scales[pos]);
+    quantize_vec_fp8_e4m3fn(scratch_dsa_idx_k_.data(), idx_dim,
+                            cache.idx_k_fp8.data() + static_cast<size_t>(pos) * idx_dim,
+                            &cache.idx_k_scales[pos]);
+  } else {
+    std::copy_n(scratch_dsa_k_.data(), head_dim,
+                cache.k_f32.data() + static_cast<size_t>(pos) * head_dim);
+    std::copy_n(scratch_dsa_v_.data(), head_dim,
+                cache.v_f32.data() + static_cast<size_t>(pos) * head_dim);
+    std::copy_n(scratch_dsa_idx_k_.data(), idx_dim,
+                cache.idx_k_f32.data() + static_cast<size_t>(pos) * idx_dim);
+  }
+
+  const uint32_t new_len = std::max<uint32_t>(cache.seq_len, pos + 1U);
+  cache.seq_len = new_len;
+  seq_len_ = std::max<uint32_t>(seq_len_, new_len);
+
+  // Stage 4: Indexer scoring over [0, new_len)
+  scratch_dsa_scores_.resize(new_len);
+  auto& idx_k_deq = scratch_dsa_idx_k_deq_;
+  for (uint32_t t = 0U; t < new_len; ++t) {
+    const float* idx_k_ptr = nullptr;
+    if (opts_.fp8_dsa_kv) {
+      const uint8_t* kp = cache.idx_k_fp8.data() + static_cast<size_t>(t) * idx_dim;
+      const float k_sc = cache.idx_k_scales[t];
+      for (uint32_t d = 0U; d < idx_dim; ++d) {
+        idx_k_deq[d] = fp8_e4m3fn_to_f32(kp[d]) * k_sc;
+      }
+      idx_k_ptr = idx_k_deq.data();
+    } else {
+      idx_k_ptr = cache.idx_k_f32.data() + static_cast<size_t>(t) * idx_dim;
+    }
+
+    float total_score = 0.0f;
+    for (uint32_t ih = 0U; ih < idx_heads; ++ih) {
+      const float* iq = scratch_dsa_idx_q_.data() + static_cast<size_t>(ih) * idx_dim;
+      float d_dot = dot_f32(iq, idx_k_ptr, idx_dim);
+      if (weights.indexer_use_relu) d_dot = std::fmax(0.0f, d_dot);
+      const float w_ih = (weights.idx_head_weights != nullptr)
+                             ? sanitize_f32(weights.idx_head_weights[ih])
+                             : 1.0f;
+      total_score += w_ih * d_dot;
+    }
+    scratch_dsa_scores_[t] = sanitize_f32(total_score);
+  }
+
+  // Stage 5: Hard Top-K sparse position selection (never full-context dense beyond dsa_top_k)
+  const std::vector<uint32_t> selected =
+      select_dsa_topk_positions(scratch_dsa_scores_, dims_.dsa_top_k);
+
+  // Stage 6: Single-KV-head MQA sparse gather attention over ONLY `selected` positions
+  const float sm_scale = (weights.sm_scale > 0.0f && std::isfinite(weights.sm_scale))
+                             ? weights.sm_scale
+                             : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+
+  auto& k_deq = scratch_dsa_k_deq_;
+  auto& attn_logits = scratch_dsa_attn_logits_;
+  attn_logits.resize(selected.size());
+
+  for (uint32_t h = 0U; h < n_heads; ++h) {
+    const float* qh = scratch_dsa_q_.data() + static_cast<size_t>(h) * head_dim;
+    float* out_h = scratch_dsa_attn_.data() + static_cast<size_t>(h) * head_dim;
+    std::fill_n(out_h, head_dim, 0.0f);
+
+    if (selected.empty()) continue;
+
+    float max_logit = -std::numeric_limits<float>::infinity();
+    for (size_t s_idx = 0U; s_idx < selected.size(); ++s_idx) {
+      const uint32_t t = selected[s_idx];
+      const float* k_ptr = nullptr;
+      if (opts_.fp8_dsa_kv) {
+        const uint8_t* kp = cache.k_fp8.data() + static_cast<size_t>(t) * head_dim;
+        const float k_sc = cache.k_scales[t];
+        for (uint32_t d = 0U; d < head_dim; ++d) {
+          k_deq[d] = fp8_e4m3fn_to_f32(kp[d]) * k_sc;
+        }
+        k_ptr = k_deq.data();
+      } else {
+        k_ptr = cache.k_f32.data() + static_cast<size_t>(t) * head_dim;
+      }
+      const float sc = sanitize_f32(dot_f32(qh, k_ptr, head_dim) * sm_scale);
+      attn_logits[s_idx] = sc;
+      if (sc > max_logit) max_logit = sc;
+    }
+
+    double sum_exp = 0.0;
+    for (size_t s_idx = 0U; s_idx < selected.size(); ++s_idx) {
+      const float w = std::exp(attn_logits[s_idx] - max_logit);
+      attn_logits[s_idx] = w;
+      sum_exp += static_cast<double>(w);
+    }
+    const float inv_sum = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 0.0f;
+
+    for (size_t s_idx = 0U; s_idx < selected.size(); ++s_idx) {
+      const float prob = attn_logits[s_idx] * inv_sum;
+      const uint32_t t = selected[s_idx];
+      if (opts_.fp8_dsa_kv) {
+        const uint8_t* vp = cache.v_fp8.data() + static_cast<size_t>(t) * head_dim;
+        const float v_sc = cache.v_scales[t];
+        for (uint32_t d = 0U; d < head_dim; ++d) {
+          out_h[d] = sanitize_f32(out_h[d] + prob * (fp8_e4m3fn_to_f32(vp[d]) * v_sc));
+        }
+      } else {
+        const float* vp = cache.v_f32.data() + static_cast<size_t>(t) * head_dim;
+        for (uint32_t d = 0U; d < head_dim; ++d) {
+          out_h[d] = sanitize_f32(out_h[d] + prob * sanitize_f32(vp[d]));
+        }
+      }
+    }
+  }
+
+  // Stage 7: Output projection back to [dim]
+  gemv_f32(weights.w_o, scratch_dsa_attn_.data(), y_out, dim, n_heads * head_dim);
+
+  if (diag_out != nullptr) {
+    diag_out->seq_len = new_len;
+    diag_out->selected_count = static_cast<uint32_t>(selected.size());
+    diag_out->selected_positions = selected;
+  }
+  ++state_epoch_;
+  return true;
+}
+
+bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
+                                             const float* x_in,
+                                             const MoeStepWeights& weights,
+                                             float* y_out,
+                                             MoeStepDiagnostics* diag_out) {
+  if (!initialized_ || moe_layer_idx >= dims_.num_moe_layers) return false;
+  if (!x_in || !y_out || !weights.w_router || !weights.w_latent_down ||
+      !weights.w_latent_up || !weights.routed_experts) {
+    return false;
+  }
+
+  const uint32_t dim = dims_.dim;
+  const uint32_t num_experts =
+      (weights.num_routed_experts != 0U) ? weights.num_routed_experts : dims_.moe_num_routed_experts;
+  const uint32_t top_k = std::min<uint32_t>(dims_.moe_top_k, kMoeTopK);
+  if (top_k == 0U || num_experts < top_k || num_experts > kMoeNumRoutedExperts) return false;
+
+  const uint32_t latent_dim = dims_.moe_expert_latent_dim;
+  const uint32_t expert_hidden = dims_.moe_expert_hidden_dim;
+
+  // Stage 1: Router logits + NORMALIZED_SIGMOID Top-10 selection
+  scratch_moe_logits_.resize(num_experts);
+  gemv_f32(weights.w_router, x_in, scratch_moe_logits_.data(), num_experts, dim);
+
+  auto picks = route_512_top10_normalized_sigmoid(
+      scratch_moe_logits_.data(),
+      weights.router_load_balance_bias,
+      num_experts,
+      weights.routed_scale);
+  if (top_k < kMoeTopK) {
+    double sum_w = 0.0;
+    for (uint32_t p = 0U; p < top_k; ++p) sum_w += static_cast<double>(picks[p].weight);
+    const double scale = (sum_w > 0.0) ? (static_cast<double>(weights.routed_scale) / sum_w) : 0.0;
+    for (uint32_t p = 0U; p < top_k; ++p) picks[p].weight = static_cast<float>(picks[p].weight * scale);
+    for (uint32_t p = top_k; p < kMoeTopK; ++p) picks[p] = RoutedExpertPick{};
+  }
+
+  // Stage 2: Down-project into bottleneck latent space (dim -> latent_dim)
+  gemv_f32(weights.w_latent_down, x_in, scratch_moe_latent_in_.data(), latent_dim, dim);
+  std::fill(scratch_moe_latent_accum_.begin(), scratch_moe_latent_accum_.end(), 0.0f);
+
+  // Stage 3: Execute Top-10 routed experts via ZeroSsdExpertTierCache + ExpertDequantDotRegistry
+  // (quantization-agnostic: supports built-in MXFP4/Q8_0/BlockGTQ_3_0b and any custom codec)
+  auto& tier_cache = moe_tier_caches_[moe_layer_idx];
+  const cpu::BottleneckExpertDims bdims{latent_dim, expert_hidden};
+  uint32_t vram_hits = 0U;
+  uint32_t ram_hits = 0U;
+
+  for (uint32_t p = 0U; p < top_k; ++p) {
+    const uint16_t eid = picks[p].expert_id;
+    const float route_w = sanitize_f32(picks[p].weight);
+    if (eid >= num_experts) return false;
+
+    const bool is_vram_hit = tier_cache.access(eid, weights.promote_threshold);
+    if (is_vram_hit) {
+      ++vram_hits;
+    } else {
+      ++ram_hits;
+    }
+
+    std::string_view codec = is_vram_hit ? weights.hot_expert_codec : weights.cold_expert_codec;
+    if (codec.empty()) {
+      codec = is_vram_hit ? weights.cold_expert_codec : weights.hot_expert_codec;
+    }
+
+    if (route_w == 0.0f) continue;
+
+    if (!cpu::run_bottleneck_expert_ffn(dot_registry_,
+                                        codec,
+                                        weights.routed_experts[eid],
+                                        scratch_moe_latent_in_.data(),
+                                        scratch_moe_expert_out_.data(),
+                                        bdims,
+                                        &scratch_moe_hidden_)) {
+      return false;
+    }
+    for (uint32_t i = 0U; i < latent_dim; ++i) {
+      scratch_moe_latent_accum_[i] =
+          sanitize_f32(scratch_moe_latent_accum_[i] + route_w * scratch_moe_expert_out_[i]);
+    }
+  }
+
+  // Stage 4: Up-project routed bottleneck sum back to [dim]
+  gemv_f32(weights.w_latent_up, scratch_moe_latent_accum_.data(),
+           scratch_moe_routed_out_.data(), dim, latent_dim);
+
+  // Stage 5: Shared expert (1 always-active expert with squared_relu_tanh_clamp16)
+  const bool has_shared = (weights.w_shared_up != nullptr && weights.w_shared_down != nullptr);
+  const uint32_t sh_hidden =
+      (weights.shared_hidden_dim != 0U) ? weights.shared_hidden_dim : expert_hidden;
+  if (has_shared) {
+    scratch_moe_shared_hidden_.resize(sh_hidden);
+    for (uint32_t j = 0U; j < sh_hidden; ++j) {
+      const float pre =
+          dot_f32(weights.w_shared_up + static_cast<size_t>(j) * dim, x_in, dim);
+      scratch_moe_shared_hidden_[j] = squared_relu_tanh_clamp16(pre);
+    }
+  }
+
+  // Stage 6: Combine Routed + Shared + Shortcut-MoE (shortcut_moe_pos1)
+  for (uint32_t i = 0U; i < dim; ++i) {
+    float val = scratch_moe_routed_out_[i];
+    if (has_shared) {
+      val += dot_f32(weights.w_shared_down + static_cast<size_t>(i) * sh_hidden,
+                     scratch_moe_shared_hidden_.data(), sh_hidden);
+    }
+    if (weights.apply_shortcut_moe_pos1 && weights.shortcut_residual != nullptr) {
+      val += sanitize_f32(weights.shortcut_residual[i]);
+    }
+    y_out[i] = sanitize_f32(val);
+  }
+
+  if (diag_out != nullptr) {
+    diag_out->picks = picks;
+    diag_out->num_picks = top_k;
+    diag_out->vram_hits = vram_hits;
+    diag_out->ram_hits = ram_hits;
+  }
+  return true;
+}
+
+bool CpuNemoChonkBackend::dense_ffn_step(const float* x_in,
+                                         const DenseFfnWeights& weights,
+                                         float* y_out) {
+  if (!initialized_ || !x_in || !y_out || !weights.w_up || !weights.w_down) return false;
+  const uint32_t dim = dims_.dim;
+  const uint32_t hid = dims_.hidden_dim;
+  scratch_dense_hidden_.resize(hid);
+
+  if (weights.w_gate != nullptr) {
+    for (uint32_t j = 0U; j < hid; ++j) {
+      const float up_v = dot_f32(weights.w_up + static_cast<size_t>(j) * dim, x_in, dim);
+      const float gate_v = dot_f32(weights.w_gate + static_cast<size_t>(j) * dim, x_in, dim);
+      scratch_dense_hidden_[j] = sanitize_f32(squared_relu_tanh_clamp16(gate_v) * up_v);
+    }
+  } else {
+    for (uint32_t j = 0U; j < hid; ++j) {
+      const float up_v = dot_f32(weights.w_up + static_cast<size_t>(j) * dim, x_in, dim);
+      scratch_dense_hidden_[j] = squared_relu_tanh_clamp16(up_v);
+    }
+  }
+
+  gemv_f32(weights.w_down, scratch_dense_hidden_.data(), y_out, dim, hid);
+  return true;
+}
+
+bool CpuNemoChonkBackend::wide_residual_mix(float* streams_flat,
+                                            uint32_t num_streams,
+                                            const float* sublayer_out,
+                                            const float* mix_matrix,
+                                            const float* inject_weights,
+                                            uint32_t dim) {
+  if (!streams_flat || !sublayer_out || num_streams == 0U || dim == 0U) return false;
+
+  const size_t total = static_cast<size_t>(num_streams) * static_cast<size_t>(dim);
+  scratch_wide_res_.resize(total);
+
+  const float retention = std::isfinite(dims_.wide_residual_retention_init)
+                              ? dims_.wide_residual_retention_init
+                              : kWideResidualRetentionInit;
+  const float off_diag =
+      (num_streams > 1U) ? ((1.0f - retention) / static_cast<float>(num_streams - 1U)) : 0.0f;
+
+  for (uint32_t s = 0U; s < num_streams; ++s) {
+    const float inj = (inject_weights != nullptr)
+                          ? sanitize_f32(inject_weights[s])
+                          : ((s == 0U) ? 1.0f : 0.0f);
+    float* dst = scratch_wide_res_.data() + static_cast<size_t>(s) * dim;
+    for (uint32_t d = 0U; d < dim; ++d) {
+      double acc = static_cast<double>(inj) * static_cast<double>(sanitize_f32(sublayer_out[d]));
+      for (uint32_t k = 0U; k < num_streams; ++k) {
+        const float m_sk = (mix_matrix != nullptr)
+                               ? sanitize_f32(mix_matrix[static_cast<size_t>(s) * num_streams + k])
+                               : ((s == k) ? retention : off_diag);
+        const float src_val = sanitize_f32(streams_flat[static_cast<size_t>(k) * dim + d]);
+        acc += static_cast<double>(m_sk) * static_cast<double>(src_val);
+      }
+      dst[d] = std::isfinite(acc) ? static_cast<float>(acc) : 0.0f;
+    }
+  }
+
+  std::memcpy(streams_flat, scratch_wide_res_.data(), total * sizeof(float));
+  return true;
+}
+
+bool CpuNemoChonkBackend::lm_head_logits(const float* hidden_in,
+                                         const float* lm_head_weight,
+                                         const float* lm_head_bias,
+                                         float* logits_out,
+                                         uint32_t vocab_size) {
+  if (!initialized_ || !hidden_in || !lm_head_weight || !logits_out) return false;
+  const uint32_t eff_vocab = (vocab_size != 0U) ? vocab_size : dims_.vocab_size;
+  if (eff_vocab == 0U) return false;
+  gemv_f32(lm_head_weight, hidden_in, logits_out, eff_vocab, dims_.dim, lm_head_bias);
+  return true;
+}
+
+bool CpuNemoChonkBackend::snapshot_state(NemoChonkStateSnapshot& out) const {
+  if (!initialized_) return false;
+  out.valid = false;
+  out.seq_len = seq_len_;
+  out.state_epoch = state_epoch_;
+
+  out.gdp_conv_states.resize(gdp_states_.size());
+  out.gdp_recurrent_states.resize(gdp_states_.size());
+  for (size_t l = 0U; l < gdp_states_.size(); ++l) {
+    out.gdp_conv_states[l] = gdp_states_[l].conv_state;
+    out.gdp_recurrent_states[l] = gdp_states_[l].recurrent_state;
+  }
+
+  const size_t n_dsa = dsa_kv_.size();
+  out.dsa_layer_seq_lens.resize(n_dsa);
+  out.dsa_k_fp8.resize(n_dsa);
+  out.dsa_v_fp8.resize(n_dsa);
+  out.dsa_idx_k_fp8.resize(n_dsa);
+  out.dsa_k_scales.resize(n_dsa);
+  out.dsa_v_scales.resize(n_dsa);
+  out.dsa_idx_k_scales.resize(n_dsa);
+
+  for (size_t l = 0U; l < n_dsa; ++l) {
+    const auto& c = dsa_kv_[l];
+    const uint32_t len = c.seq_len;
+    out.dsa_layer_seq_lens[l] = len;
+
+    const size_t kv_bytes = static_cast<size_t>(len) * dims_.dsa_head_dim;
+    const size_t idx_bytes = static_cast<size_t>(len) * dims_.dsa_indexer_head_dim;
+
+    out.dsa_k_fp8[l].assign(c.k_fp8.begin(),
+                            c.k_fp8.begin() + static_cast<std::ptrdiff_t>(kv_bytes));
+    out.dsa_v_fp8[l].assign(c.v_fp8.begin(),
+                            c.v_fp8.begin() + static_cast<std::ptrdiff_t>(kv_bytes));
+    out.dsa_idx_k_fp8[l].assign(c.idx_k_fp8.begin(),
+                                c.idx_k_fp8.begin() + static_cast<std::ptrdiff_t>(idx_bytes));
+    out.dsa_k_scales[l].assign(c.k_scales.begin(),
+                               c.k_scales.begin() + static_cast<std::ptrdiff_t>(len));
+    out.dsa_v_scales[l].assign(c.v_scales.begin(),
+                               c.v_scales.begin() + static_cast<std::ptrdiff_t>(len));
+    out.dsa_idx_k_scales[l].assign(c.idx_k_scales.begin(),
+                                   c.idx_k_scales.begin() + static_cast<std::ptrdiff_t>(len));
+  }
+
+  out.valid = true;
+  return true;
+}
+
+bool CpuNemoChonkBackend::restore_state(const NemoChonkStateSnapshot& snap) {
+  if (!initialized_ || !snap.valid) return false;
+  if (snap.gdp_conv_states.size() != gdp_states_.size() ||
+      snap.gdp_recurrent_states.size() != gdp_states_.size() ||
+      snap.dsa_layer_seq_lens.size() != dsa_kv_.size() ||
+      snap.dsa_k_fp8.size() != dsa_kv_.size() ||
+      snap.dsa_v_fp8.size() != dsa_kv_.size() ||
+      snap.dsa_idx_k_fp8.size() != dsa_kv_.size() ||
+      snap.dsa_k_scales.size() != dsa_kv_.size() ||
+      snap.dsa_v_scales.size() != dsa_kv_.size() ||
+      snap.dsa_idx_k_scales.size() != dsa_kv_.size()) {
+    return false;
+  }
+
+  // Validate dimensions before mutating state
+  for (size_t l = 0U; l < gdp_states_.size(); ++l) {
+    if (snap.gdp_conv_states[l].size() != gdp_states_[l].conv_state.size() ||
+        snap.gdp_recurrent_states[l].size() != gdp_states_[l].recurrent_state.size()) {
+      return false;
+    }
+  }
+  for (size_t l = 0U; l < dsa_kv_.size(); ++l) {
+    const uint32_t len = snap.dsa_layer_seq_lens[l];
+    if (len > max_ctx_) return false;
+    const size_t kv_bytes = static_cast<size_t>(len) * dims_.dsa_head_dim;
+    const size_t idx_bytes = static_cast<size_t>(len) * dims_.dsa_indexer_head_dim;
+    if (snap.dsa_k_fp8[l].size() != kv_bytes || snap.dsa_v_fp8[l].size() != kv_bytes ||
+        snap.dsa_idx_k_fp8[l].size() != idx_bytes || snap.dsa_k_scales[l].size() != len ||
+        snap.dsa_v_scales[l].size() != len || snap.dsa_idx_k_scales[l].size() != len) {
+      return false;
+    }
+  }
+
+  // Commit bit-exact restore
+  seq_len_ = snap.seq_len;
+  state_epoch_ = snap.state_epoch;
+  for (size_t l = 0U; l < gdp_states_.size(); ++l) {
+    std::memcpy(gdp_states_[l].conv_state.data(), snap.gdp_conv_states[l].data(),
+                snap.gdp_conv_states[l].size() * sizeof(float));
+    std::memcpy(gdp_states_[l].recurrent_state.data(), snap.gdp_recurrent_states[l].data(),
+                snap.gdp_recurrent_states[l].size() * sizeof(float));
+  }
+
+  for (size_t l = 0U; l < dsa_kv_.size(); ++l) {
+    auto& c = dsa_kv_[l];
+    const uint32_t old_len = c.seq_len;
+    const uint32_t new_len = snap.dsa_layer_seq_lens[l];
+    const size_t kv_bytes = static_cast<size_t>(new_len) * dims_.dsa_head_dim;
+    const size_t idx_bytes = static_cast<size_t>(new_len) * dims_.dsa_indexer_head_dim;
+
+    if (kv_bytes > 0U) {
+      std::memcpy(c.k_fp8.data(), snap.dsa_k_fp8[l].data(), kv_bytes);
+      std::memcpy(c.v_fp8.data(), snap.dsa_v_fp8[l].data(), kv_bytes);
+    }
+    if (idx_bytes > 0U) {
+      std::memcpy(c.idx_k_fp8.data(), snap.dsa_idx_k_fp8[l].data(), idx_bytes);
+    }
+    if (new_len > 0U) {
+      std::memcpy(c.k_scales.data(), snap.dsa_k_scales[l].data(), new_len * sizeof(float));
+      std::memcpy(c.v_scales.data(), snap.dsa_v_scales[l].data(), new_len * sizeof(float));
+      std::memcpy(c.idx_k_scales.data(), snap.dsa_idx_k_scales[l].data(), new_len * sizeof(float));
+    }
+
+    // Hygiene: zero any rolled-back speculative tail positions [new_len .. old_len)
+    if (old_len > new_len) {
+      const size_t tail_kv_off = static_cast<size_t>(new_len) * dims_.dsa_head_dim;
+      const size_t tail_kv_len = static_cast<size_t>(old_len - new_len) * dims_.dsa_head_dim;
+      std::memset(c.k_fp8.data() + tail_kv_off, 0, tail_kv_len);
+      std::memset(c.v_fp8.data() + tail_kv_off, 0, tail_kv_len);
+
+      const size_t tail_idx_off = static_cast<size_t>(new_len) * dims_.dsa_indexer_head_dim;
+      const size_t tail_idx_len =
+          static_cast<size_t>(old_len - new_len) * dims_.dsa_indexer_head_dim;
+      std::memset(c.idx_k_fp8.data() + tail_idx_off, 0, tail_idx_len);
+
+      std::fill(c.k_scales.begin() + static_cast<std::ptrdiff_t>(new_len),
+                c.k_scales.begin() + static_cast<std::ptrdiff_t>(old_len), 1.0f);
+      std::fill(c.v_scales.begin() + static_cast<std::ptrdiff_t>(new_len),
+                c.v_scales.begin() + static_cast<std::ptrdiff_t>(old_len), 1.0f);
+      std::fill(c.idx_k_scales.begin() + static_cast<std::ptrdiff_t>(new_len),
+                c.idx_k_scales.begin() + static_cast<std::ptrdiff_t>(old_len), 1.0f);
+    }
+    c.seq_len = new_len;
+  }
+
+  return true;
+}
+
+std::unique_ptr<INemoChonkBackend> make_cpu_backend() {
+  return std::make_unique<CpuNemoChonkBackend>();
+}
+
+} // namespace strata::nemochonk

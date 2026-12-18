@@ -11,6 +11,83 @@
 // 6. Wave32 Exact Rejection Sampler (Delta-KLD = 0.0, Greedy & Stochastic)
 // ============================================================================
 
+// RDNA3 (gfx1101) Wave32 fast prefix-compaction helper for Qwen4 speculative
+// rejection & radix sampling. Uses native Wave32 __ballot + __builtin_amdgcn_mbcnt_lo
+// (v_mbcnt_lo_u32_b32) on gfx1101 device with deterministic host fallback.
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#define STRATA_SPEC_VERIFY_W32_HD __host__ __device__ __forceinline__
+#else
+#define STRATA_SPEC_VERIFY_W32_HD inline
+#endif
+
+struct Wave32CompactionResult {
+    uint32_t mask        = 0u;  // 32-bit Wave32 predicate ballot mask
+    uint32_t prefix_idx  = 0u;  // Exclusive prefix count for this lane (v_mbcnt_lo_u32_b32)
+    uint32_t total_count = 0u;  // Total active lanes in Wave32
+};
+
+STRATA_SPEC_VERIFY_W32_HD uint32_t w32_popcount_u32(uint32_t x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<uint32_t>(__popc(x));
+#elif defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint32_t>(__builtin_popcount(x));
+#else
+    x = x - ((x >> 1u) & 0x55555555u);
+    x = (x & 0x33333333u) + ((x >> 2u) & 0x33333333u);
+    return (((x + (x >> 4u)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24u;
+#endif
+}
+
+STRATA_SPEC_VERIFY_W32_HD Wave32CompactionResult
+w32_radix_prefix_compact(bool predicate,
+                         uint32_t host_wave_mask = 0u,
+                         uint32_t host_lane_id = 0u) noexcept {
+    Wave32CompactionResult out{};
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    (void)host_wave_mask;
+    (void)host_lane_id;
+    const uint32_t ballot_lo = static_cast<uint32_t>(__ballot(predicate ? 1 : 0));
+    out.mask        = ballot_lo;
+    out.prefix_idx  = __builtin_amdgcn_mbcnt_lo(ballot_lo, 0u);
+    out.total_count = static_cast<uint32_t>(__popc(ballot_lo));
+#elif defined(__HIP_DEVICE_COMPILE__)
+    (void)host_wave_mask;
+    (void)host_lane_id;
+    const uint32_t ballot_lo  = static_cast<uint32_t>(__ballot(predicate ? 1 : 0));
+    const uint32_t lane       = static_cast<uint32_t>(threadIdx.x) & 31u;
+    const uint32_t lower_mask = (lane == 0u) ? 0u : ((1u << lane) - 1u);
+    out.mask        = ballot_lo;
+    out.prefix_idx  = static_cast<uint32_t>(__popc(ballot_lo & lower_mask));
+    out.total_count = static_cast<uint32_t>(__popc(ballot_lo));
+#else
+    const uint32_t lane = host_lane_id & 31u;
+    const uint32_t mask = (host_wave_mask != 0u)
+                              ? host_wave_mask
+                              : (predicate ? (1u << lane) : 0u);
+    const uint32_t lower_mask = (lane == 0u) ? 0u : ((1u << lane) - 1u);
+    out.mask        = mask;
+    out.prefix_idx  = w32_popcount_u32(mask & lower_mask);
+    out.total_count = w32_popcount_u32(mask);
+#endif
+    return out;
+}
+
+STRATA_SPEC_VERIFY_W32_HD uint32_t
+w32_compact_active_candidates(bool keep,
+                              int32_t candidate_id,
+                              int32_t* __restrict__ out_ids,
+                              uint32_t base_offset = 0u,
+                              uint32_t host_wave_mask = 0u,
+                              uint32_t host_lane_id = 0u) noexcept {
+    const Wave32CompactionResult cr = w32_radix_prefix_compact(keep, host_wave_mask, host_lane_id);
+    if (keep && out_ids != nullptr) {
+        out_ids[base_offset + cr.prefix_idx] = candidate_id;
+    }
+    return cr.total_count;
+}
+
+#undef STRATA_SPEC_VERIFY_W32_HD
+
 // Mode A: Fused Greedy Verify (temp <= 0) — 1 single-block launch for all N=2..5 rows.
 // Bit-identical tie-breaking to q4_mtp.cu (lowest vocab id wins on equal logit).
 __global__ void __launch_bounds__(512)
@@ -154,7 +231,7 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const double inv_t = 1.0 / static_cast<double>(sp.temperature);
-    const bool use_filtered_topk = (sp.top_k > 0 || sp.top_p < 1.0f || sp.min_p > 0.0f);
+    const bool use_filtered_topk = (sp.top_k > 0 && sp.top_k <= kMaxTopK);
     const int K_cap = (sp.top_k > 0 && sp.top_k < kMaxTopK) ? sp.top_k : kMaxTopK;
 
     if (tid == 0) {

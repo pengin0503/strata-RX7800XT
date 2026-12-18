@@ -23,11 +23,13 @@
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
-#define STRATA_HYB_HD __host__ __device__
-#define STRATA_HYB_D  __device__ __forceinline__
+#define STRATA_HYB_HD     __host__ __device__
+#define STRATA_HYB_D      __device__ __forceinline__
+#define STRATA_HYB_ISA_HD __host__ __device__ __forceinline__
 #else
 #define STRATA_HYB_HD
-#define STRATA_HYB_D  inline
+#define STRATA_HYB_D      inline
+#define STRATA_HYB_ISA_HD inline
 #endif
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
@@ -131,6 +133,117 @@ inline constexpr int         kWmmaTileM      = 16;
 inline constexpr int         kWmmaTileN      = 16;
 inline constexpr int         kWmmaTileK      = 16;
 inline constexpr int         kLdsPadHalfs    = 8;       // 16 B padding avoids LDS bank conflicts
+
+// ---- RDNA3 (__GFX11__) Inline ISA Helpers with Bit-Accurate C++20 Host Fallbacks ----
+
+/// 16-byte aligned 128-bit load payload portable across HIP device and C++20 host.
+struct alignas(16) Rdna3Load128 {
+    uint32_t w0 = 0u;
+    uint32_t w1 = 0u;
+    uint32_t w2 = 0u;
+    uint32_t w3 = 0u;
+
+    STRATA_HYB_ISA_HD constexpr bool operator==(const Rdna3Load128& rhs) const noexcept {
+        return w0 == rhs.w0 && w1 == rhs.w1 && w2 == rhs.w2 && w3 == rhs.w3;
+    }
+
+    STRATA_HYB_ISA_HD constexpr bool operator!=(const Rdna3Load128& rhs) const noexcept {
+        return !(*this == rhs);
+    }
+};
+
+static_assert(sizeof(Rdna3Load128) == 16u, "Rdna3Load128 must be exactly 16 bytes");
+static_assert(alignof(Rdna3Load128) == 16u, "Rdna3Load128 must be 16-byte aligned");
+
+/// Fast RDNA3 reciprocal square root (`v_rsq_f32`) with IEEE-754 C++20 host fallback.
+/// Clamps input to `fmaxf(x, 1e-30f)` to guard against zero, negative, or NaN arguments.
+STRATA_HYB_ISA_HD float rdna3_rsq_f32(float x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    const float safe_x = fmaxf(x, 1e-30f);
+    float out = 0.0f;
+    __asm__("v_rsq_f32 %0, %1" : "=v"(out) : "v"(safe_x));
+    return out;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return rsqrtf(fmaxf(x, 1e-30f));
+#else
+    return 1.0f / std::sqrt(fmaxf(x, 1e-30f));
+#endif
+}
+
+/// Fast RDNA3 turns-normalized sine/cosine (`v_sin_f32` / `v_cos_f32`) for RoPE /
+/// positional encodings, scaling radians by `1 / (2 * pi) = 0.15915494309189533577f`.
+/// Reduces `turns` to `[0, 1)` before `v_sin_f32`/`v_cos_f32` and guards non-finite inputs.
+/// Falls back to `sincosf` on non-GFX11 device and `std::sin`/`std::cos` on C++20 host.
+STRATA_HYB_ISA_HD void rdna3_sincos_rad_f32(float rad, float& s, float& c) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    if (!isfinite(rad)) {
+        s = 0.0f;
+        c = 1.0f;
+        return;
+    }
+    constexpr float kInvTwoPi = 0.15915494309189533577f;
+    float turns = rad * kInvTwoPi;
+    turns = turns - floorf(turns);
+    float sv = 0.0f;
+    float cv = 0.0f;
+    __asm__("v_sin_f32 %0, %1" : "=v"(sv) : "v"(turns));
+    __asm__("v_cos_f32 %0, %1" : "=v"(cv) : "v"(turns));
+    s = sv;
+    c = cv;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    if (!isfinite(rad)) {
+        s = 0.0f;
+        c = 1.0f;
+        return;
+    }
+    sincosf(rad, &s, &c);
+#else
+    if (!std::isfinite(rad)) {
+        s = 0.0f;
+        c = 1.0f;
+        return;
+    }
+    s = std::sin(rad);
+    c = std::cos(rad);
+#endif
+}
+
+/// Fast RDNA3 base-2 exponential (`v_exp_f32`) for online-softmax and log-decay gates.
+/// Falls back to `exp2f` on non-GFX11 device and `std::exp2` on C++20 host.
+STRATA_HYB_ISA_HD float rdna3_exp2_f32(float x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    float out = 0.0f;
+    __asm__("v_exp_f32 %0, %1" : "=v"(out) : "v"(x));
+    return out;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return exp2f(x);
+#else
+    return std::exp2(x);
+#endif
+}
+
+/// 128-bit global load with RDNA3 `dlc` (MALL-bypass, `dlc=1, glc=0, slc=0`) for cold
+/// KV/weight streaming without evicting hot state from the 64 MiB Infinity Cache (MALL).
+STRATA_HYB_ISA_HD Rdna3Load128 rdna3_global_load_b128_dlc(const void* ptr) noexcept {
+    Rdna3Load128 out{};
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    using v4u32_t = uint32_t __attribute__((ext_vector_type(4)));
+    v4u32_t raw{};
+    __asm__ volatile("global_load_b128 %0, %1, off dlc"
+                     : "=v"(raw)
+                     : "v"(ptr)
+                     : "memory");
+    out.w0 = raw[0];
+    out.w1 = raw[1];
+    out.w2 = raw[2];
+    out.w3 = raw[3];
+#elif defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&out, ptr, sizeof(Rdna3Load128));
+#else
+    std::memcpy(&out, ptr, sizeof(Rdna3Load128));
+#endif
+    return out;
+}
 
 #if defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
 
@@ -302,44 +415,54 @@ STRATA_HYB_D int32_t load_i8x4_safe(const int8_t* ptr) noexcept {
 
 // ---- Pure Wave32 DPP Collective Reductions & Prefix Scans (gfx1101) ----
 
-template <int Off>
+template <int Off, bool ZeroOutOfBounds = false>
 STRATA_HYB_D int32_t wave32_dpp_xor_i32(int32_t v) noexcept {
     static_assert(Off == 1 || Off == 2 || Off == 4 || Off == 8 || Off == 16,
                   "wave32_dpp_xor_i32 requires power-of-two offset in {1,2,4,8,16}");
 #if defined(__HIP_DEVICE_COMPILE__)
-    if constexpr (Off == 16) {
-        return static_cast<int32_t>(
-            __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false));
+    if constexpr (ZeroOutOfBounds) {
+        if constexpr (Off == 16) {
+            return static_cast<int32_t>(
+                __builtin_amdgcn_permlanex16(0, v, 0x76543210u, 0xfedcba98u, false, true));
+        } else {
+            return __builtin_amdgcn_update_dpp(0, v, 0x160 | Off, 0xF, 0xF, true);
+        }
     } else {
-        return __builtin_amdgcn_update_dpp(v, v, 0x160 | Off, 0xF, 0xF, false);
+        if constexpr (Off == 16) {
+            return static_cast<int32_t>(
+                __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false));
+        } else {
+            return __builtin_amdgcn_update_dpp(v, v, 0x160 | Off, 0xF, 0xF, false);
+        }
     }
 #else
     return __shfl_xor(v, Off, kWaveSize);
 #endif
 }
 
-template <int Off>
+template <int Off, bool ZeroOutOfBounds = false>
 STRATA_HYB_D float wave32_dpp_xor_f32(float v) noexcept {
-    return __builtin_bit_cast(float, wave32_dpp_xor_i32<Off>(__builtin_bit_cast(int32_t, v)));
+    return __builtin_bit_cast(
+        float, wave32_dpp_xor_i32<Off, ZeroOutOfBounds>(__builtin_bit_cast(int32_t, v)));
 }
 
 template <int Width = kWaveSize>
 STRATA_HYB_D int32_t wave_sum_i32(int32_t v) noexcept {
-    if constexpr (Width >= 32) v += wave32_dpp_xor_i32<16>(v);
-    if constexpr (Width >= 16) v += wave32_dpp_xor_i32<8>(v);
-    if constexpr (Width >= 8)  v += wave32_dpp_xor_i32<4>(v);
-    if constexpr (Width >= 4)  v += wave32_dpp_xor_i32<2>(v);
-    if constexpr (Width >= 2)  v += wave32_dpp_xor_i32<1>(v);
+    if constexpr (Width >= 32) v += wave32_dpp_xor_i32<16, true>(v);
+    if constexpr (Width >= 16) v += wave32_dpp_xor_i32<8, true>(v);
+    if constexpr (Width >= 8)  v += wave32_dpp_xor_i32<4, true>(v);
+    if constexpr (Width >= 4)  v += wave32_dpp_xor_i32<2, true>(v);
+    if constexpr (Width >= 2)  v += wave32_dpp_xor_i32<1, true>(v);
     return v;
 }
 
 template <int Width = kWaveSize>
 STRATA_HYB_D float wave_sum_f32(float v) noexcept {
-    if constexpr (Width >= 32) v += wave32_dpp_xor_f32<16>(v);
-    if constexpr (Width >= 16) v += wave32_dpp_xor_f32<8>(v);
-    if constexpr (Width >= 8)  v += wave32_dpp_xor_f32<4>(v);
-    if constexpr (Width >= 4)  v += wave32_dpp_xor_f32<2>(v);
-    if constexpr (Width >= 2)  v += wave32_dpp_xor_f32<1>(v);
+    if constexpr (Width >= 32) v += wave32_dpp_xor_f32<16, true>(v);
+    if constexpr (Width >= 16) v += wave32_dpp_xor_f32<8, true>(v);
+    if constexpr (Width >= 8)  v += wave32_dpp_xor_f32<4, true>(v);
+    if constexpr (Width >= 4)  v += wave32_dpp_xor_f32<2, true>(v);
+    if constexpr (Width >= 2)  v += wave32_dpp_xor_f32<1, true>(v);
     return v;
 }
 
@@ -402,6 +525,12 @@ STRATA_HYB_D uint32_t order_key_f32(float s) noexcept {
 #endif  // defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
 
 }  // namespace hw
+
+using hw::Rdna3Load128;
+using hw::rdna3_rsq_f32;
+using hw::rdna3_sincos_rad_f32;
+using hw::rdna3_exp2_f32;
+using hw::rdna3_global_load_b128_dlc;
 
 // ============================================================================
 // PART 1: Model-Agnostic Chunk-Parallel Linear-State Update Traits
@@ -587,7 +716,9 @@ struct Gfx1101LinearStateTraits {
         hw::f8_v dd{};
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-            dd[v] = __expf(gl - sg_lds[2 * v + hi]) * d_tile[v];
+            const float gt = sg_lds[2 * v + hi];
+            const float diff = (gl == gt) ? 0.0f : (gl - gt);
+            dd[v] = __expf(diff) * d_tile[v];
         }
         const hw::h16_v db = hw::wmma_acc_to_b(dd, ps);
         const float eg = __expf(gl);
@@ -718,8 +849,13 @@ struct Gfx1101BlockIndexerTraits {
         const uint32_t exp  = (static_cast<uint32_t>(hbits) >> 10) & 0x1fu;
         const uint32_t mant = static_cast<uint32_t>(hbits) & 0x03ffu;
         uint32_t fbits = 0;
-        if (exp == 0) {
-            fbits = sign;  // subnormals are clamped at quantization time
+        if (exp == 0u) {
+            if (mant == 0u) {
+                fbits = sign;
+            } else {
+                const float sub = ldexpf(static_cast<float>(mant), -24);
+                return (sign != 0u) ? -sub : sub;
+            }
         } else if (exp == 31u) {
             fbits = sign | 0x7f800000u | (mant << 13);
         } else {

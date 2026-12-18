@@ -323,6 +323,7 @@ inline std::string st_read_all(const std::string& path, const StFile& file, std:
 // On POSIX/Linux, all worker threads share one strictly read-only O_RDONLY|O_CLOEXEC fd via EINTR-safe pread.
 inline std::string st_read_all_parallel(const std::string& path, const StFile& file, std::unique_ptr<unsigned char[]>& buf,
                                         size_t& size, int threads) {
+    if (!buf) size = 0; // a size without an owned buffer is not a valid snapshot
     uint64_t end = 0;
     for (const auto& kv : file.tensors) end = kv.second.end > end ? kv.second.end : end;
     if (end > std::numeric_limits<size_t>::max()) return "data section is too large";

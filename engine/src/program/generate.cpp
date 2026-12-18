@@ -21870,7 +21870,7 @@ int main(int argc, char** argv) {
             if (use_df2) {   // the drafter's ring goes on from the live conversation, or starts over (a parked or edited one)
                 std::vector<int32_t> idv(ids.begin(), ids.end());
                 bool cold = false;
-                df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold);
+                if (!df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold, err)) return false;
                 if (df2.last_rebuilt > 0)
                     std::fprintf(stderr, "strata serve: DFlash2: %s%lld context rows of the window rebuilt from the drafter's log in %.1f ms%s\n",
                                  df2.last_swapped ? "a parked conversation came back: " : "", (long long) df2.last_rebuilt, df2.last_ms,

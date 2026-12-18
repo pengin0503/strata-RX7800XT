@@ -850,6 +850,7 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     bool swift_compact_positions_ = false;  // frozen for all graphs of this verifier
+    bool swift_sparse_page_resolve_ = false;  // opt-in, fixed at verifier init
     bool swift_no_qsa_tail_ = false;   // opt-in gfx1101 admission (verify init)
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;

@@ -104,7 +104,8 @@ public:
     ///   - a parked lineage (kept in the stash when another conversation took over) agrees: it is swapped in and the window rebuilt from its log;
     ///   - neither: the ring starts over and `*cold` is set (the drafts are poor for the first rounds, never wrong: the verify decides).
     /// `*cold` is also set when some of the window's rows could not be rebuilt (never logged).
-    bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold);
+    /// Returns false on a failed prior context transfer; the lineage is not changed.
+    [[nodiscard]] bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold, std::string& err);
     /// RING LOG (STRATA_DF2_RING_LOG=0 turns it off, which restores the pre-log behaviour for A/Bs).  Every context update copies the activation rows the K/V of all
     /// five layers are computed from (the int8 codes and block scales after hidden_norm: 2048 + 256 bytes per Swift row, 2560 + 320 per Flash-Next row, against 40 KB of K/V and 51 KB of taps)
     /// into a host log of the lineage; a rebuild runs the layers' K/V projections, norms, rope and ring writes over the logged rows, with the same kernels, so the
@@ -299,6 +300,7 @@ private:
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them
     bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err);
     int64_t ring_hi_ = 0;           ///< one past the highest position written in this epoch
+    std::string ctx_wait_error_;  ///< fatal async-context failure, latched until a new drafter
     bool ctx_pending_ = false;      ///< context_async() queued rows nobody has waited for yet
     int32_t epoch_ = 0;             ///< stamped into the ring tags: a new epoch makes every older slot invalid
     int64_t* tag_ = nullptr;        ///< per ring slot: (epoch << 32 | position) of the row it holds, -1 none

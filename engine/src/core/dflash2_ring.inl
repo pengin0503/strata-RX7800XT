@@ -179,15 +179,14 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     return true;
 }
 
-bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
+bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold, std::string& err) {
+    if (!context_wait(err)) return false;
     resume = ids != nullptr ? std::max<int64_t>(0, std::min(resume, n)) : 0;
     if (cold) *cold = false;
     ++ring_stats.requests;
     last_rebuilt = last_missing = 0;
     last_ms = 0;
     last_swapped = false;
-    std::string err;
-    (void) context_wait(err);
     const Clock::time_point t0 = Clock::now();
     if (!log_on_) {
         // Old condition: lcp < ring_hi_ && lcp < resume. The exact
@@ -231,8 +230,9 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
     int64_t rebuilt = 0, missing = 0;
     const int64_t lo = std::max<int64_t>(0, n - (window_ - 1)), hi = resume;
     if (hi > lo) {
-        if (!rebuild(lo, hi, &rebuilt, &missing, err)) {
-            std::fprintf(stderr, "strata dflash2: %s: the ring starts over for this request\n", err.c_str());
+        std::string rebuild_err;
+        if (!rebuild(lo, hi, &rebuilt, &missing, rebuild_err)) {
+            std::fprintf(stderr, "strata dflash2: %s: the ring starts over for this request\n", rebuild_err.c_str());
             invalidate_ring();
             missing = hi - lo;
             rebuilt = 0;

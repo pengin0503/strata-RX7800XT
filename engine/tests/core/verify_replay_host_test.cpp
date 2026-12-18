@@ -21,6 +21,27 @@ void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::exit(1); }
 }
 
+void swift_sparse_page_route() {
+    using strata::core::verify_swift_sparse_page_scan;
+    int accepted = 0;
+    // Reject every independent scope violation, not just an all-off case.
+    for (int bits = 0; bits < 32; ++bits)
+        for (int mode : {0, 1, 2})
+            for (int n : {0, 1, 3, 8, 9})
+                for (int cap : {2050, 2051})
+                    for (int page : {4, 8})
+                        for (int block : {4, 8}) {
+                            const bool fast = verify_swift_sparse_page_scan(
+                                bits & 1, bits & 2, bits & 4, bits & 8, bits & 16,
+                                mode, n, cap, page, block);
+                            const bool want = bits == 31 && mode == 1 && n >= 1 && n <= 8 &&
+                                              cap == 2051 && page == 4 && block == 4;
+                            check(fast == want, "sparse page resolver route isolation");
+                            accepted += fast;
+                        }
+    check(accepted == 3, "eligible sparse page cases");
+}
+
 void residency_replay() {
     using namespace strata::core;
     int cases = 0;
@@ -485,6 +506,7 @@ void replay() {
 }
 
 int main() {
+    swift_sparse_page_route();
     self_commit_replay();
     residency_replay();
     sample_tail_order();

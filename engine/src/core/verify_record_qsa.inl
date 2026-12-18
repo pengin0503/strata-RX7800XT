@@ -640,6 +640,12 @@
                 // check above, and no other resolve can evict a page before
                 // the last consumer. Keep attention's original run sizes.
                 const bool dense_kv = sel_dense_ && st.kv_mode == 1 && s.idx_block == 4 && s.page_size == 4;
+                const bool sparse_page_scan = verify_swift_sparse_page_scan(
+                    swift_sparse_page_resolve_, !sel_long_, !batch_rec_,
+                    lb_ == 0 && le_ == g.n_layers && !hand_in_ && !hand_out_ && !next_ && !split_,
+                    !sel_dense_, st.kv_mode, n, cap_, s.page_size, s.idx_block);
+                if (sparse_page_scan)
+                    strata::dispatch::note("verify: Swift streamed KV block-prefix page scan recorded");
                 if (dense_kv)
                     kv_stream_resolve(st.map, pools, st.host, qsa_kv_format(st),
                                       sel_ + (size_t) (te - 1) * cap_, step_ + (te - 1) * kStepCount,
@@ -651,7 +657,11 @@
                     auto* scratch = attn_scratch_ + (size_t) first * attn_scratch_floats_;
                     auto* q = qcur_ + first * NH * HD;
                     auto* dst = attn_ + first * NH * HD;
-                    if (!dense_kv) qsa_kv_resolve(st, *g_, ids, steps, m, cap_, cs);
+                    if (sparse_page_scan)
+                        kv_stream_resolve(st.map, pools, st.host, qsa_kv_format(st),
+                                          ids, steps, m, cap_, s, cs, true);
+                    else if (!dense_kv)
+                        qsa_kv_resolve(st, *g_, ids, steps, m, cap_, cs);
                     if (first == tb) {
                         stamp(l, 12, grp);
                         if (qbr && !join(0)) return false;   // all queries

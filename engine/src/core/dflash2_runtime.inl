@@ -616,10 +616,18 @@ bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, s
 }
 
 bool Dflash2Drafter::context_wait(std::string& err) {
+    if (!ctx_wait_error_.empty()) { err = ctx_wait_error_; return false; }
     if (!ctx_pending_) return true;
-    ctx_pending_ = false;
     const OnDevice on_device(device_);
-    if (df2_stream_sync(cs_) != cudaSuccess) { err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    const auto status = df2_stream_sync(cs_);
+    if (status != cudaSuccess) {
+        // The uploads may be partial. A later successful query does not
+        // validate them, and their pending log must never be published.
+        ctx_wait_error_ = std::string("dflash2: context wait: ") + cudaGetErrorString(status);
+        err = ctx_wait_error_;
+        return false;
+    }
+    ctx_pending_ = false;
     log_flush();
     return true;
 }

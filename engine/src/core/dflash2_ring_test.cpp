@@ -198,7 +198,7 @@ int main(int argc, char** argv) {
         if (!feed(d, dev, 1, P, P + 600, err)) return 2;
         const std::vector<int32_t> ids = ids_of(1, N);
         bool cold = false;
-        d.begin_request(ids.data(), N, P, &cold);
+        if (!d.begin_request(ids.data(), N, P, &cold, err)) return 2;
         int wt = 0;
         const int bad = count_bad(d, ref, N - 2047, P, &wt);
         std::printf("    rebuilt %lld rows in %.1f ms, missing %lld, slots wrong %d (wrong tag %d), cold %d\n", (long long) d.last_rebuilt, d.last_ms, (long long) d.last_missing, bad, wt, (int) cold);
@@ -225,12 +225,12 @@ int main(int argc, char** argv) {
         {   // B takes over properly: a request for B from scratch
             const std::vector<int32_t> idsB = ids_of(2, 3000);
             bool cold = false;
-            d.begin_request(idsB.data(), 3000, 0, &cold);
+            if (!d.begin_request(idsB.data(), 3000, 0, &cold, err)) return 2;
             if (!feed(d, dev, 2, 0, 3000, err)) return 2;
         }
         const std::vector<int32_t> ids = ids_of(1, N);
         bool cold = true;
-        d.begin_request(ids.data(), N, P, &cold);
+        if (!d.begin_request(ids.data(), N, P, &cold, err)) return 2;
         int wt = 0;
         const int bad = count_bad(d, ref, N - 2047, P, &wt);
         std::printf("    stash hits %lld, rebuilt %lld rows in %.1f ms (swap %d), slots wrong %d (wrong tag %d), stash %.1f MiB\n", (long long) d.ring_stats.stash_hits,
@@ -250,12 +250,12 @@ int main(int argc, char** argv) {
             std::vector<int32_t> ids = ids_of(1, P - 300);
             for (int64_t p = P - 300; p < P - 300 + 400; ++p) ids.push_back(token_of(3, p));
             bool cold = false;
-            d.begin_request(ids.data(), (int64_t) ids.size(), P - 300, &cold);
+            if (!d.begin_request(ids.data(), (int64_t) ids.size(), P - 300, &cold, err)) return 2;
             if (!feed(d, dev, 3, P - 300, P - 300 + 400, err)) return 2;   // (rows after the branch point: lineage 3's taps)
         }
         const std::vector<int32_t> ids = ids_of(1, N);
         bool cold = true;
-        d.begin_request(ids.data(), N, P, &cold);
+        if (!d.begin_request(ids.data(), N, P, &cold, err)) return 2;
         int wt = 0;
         const int bad = count_bad(d, ref, N - 2047, P, &wt);
         std::printf("    stash hits %lld, rebuilt %lld rows, missing %lld, slots wrong %d (wrong tag %d)\n", (long long) d.ring_stats.stash_hits, (long long) d.last_rebuilt,
@@ -273,11 +273,11 @@ int main(int argc, char** argv) {
         if (!feed(d, dev, 1, 0, P, err)) return 2;
         const std::vector<int32_t> idsB = ids_of(2, 3000);
         bool cold = false;
-        d.begin_request(idsB.data(), 3000, 0, &cold);
+        if (!d.begin_request(idsB.data(), 3000, 0, &cold, err)) return 2;
         if (!feed(d, dev, 2, 0, 3000, err)) return 2;
         const std::vector<int32_t> ids = ids_of(1, N);
         cold = false;
-        d.begin_request(ids.data(), N, P, &cold);
+        if (!d.begin_request(ids.data(), N, P, &cold, err)) return 2;
         std::printf("    stash hits %lld, rebuilt %lld, missing %lld, cold %d\n", (long long) d.ring_stats.stash_hits, (long long) d.last_rebuilt, (long long) d.last_missing, (int) cold);
         check(cold && d.last_missing > 0 && d.last_rebuilt == 0, "no log of the lineage: cold, the missing rows are reported");
     }

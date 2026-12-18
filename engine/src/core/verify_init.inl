@@ -560,6 +560,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return gfx1101_cached != 0;
     };
 #endif
+    swift_sparse_page_resolve_ = false;
     swift_no_qsa_tail_ = false;
     swift_compact_positions_ = false;
     sparse_logit_readback_ = false;
@@ -568,6 +569,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         head_->type() == 14 && head_->n_in() == 2048 && head_->n_out() == 248320 && !head_->is_split() &&
         !head_->on_host() && strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
         sparse_logit_readback_ = is_gfx1101();
+        (void) cudaGetLastError();
+    }
+    if (env_opt_bool("STRATA_SWIFT_VERIFY_QSA_PAGE_SCAN") == 1 &&
+        strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
+        const cudaDeviceProp* props = get_dev_props();
+        swift_sparse_page_resolve_ = props && props->warpSize == 32 && is_gfx1101();
         (void) cudaGetLastError();
     }
     if (env_opt_bool("STRATA_SWIFT_QSA_SELF_NO_SNAPSHOT") == 1 &&

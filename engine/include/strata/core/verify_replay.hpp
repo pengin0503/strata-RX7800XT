@@ -23,6 +23,18 @@ inline int verify_kv_rows(int requested, int mode, int64_t slots, int64_t cap,
     return (int) std::min<int64_t>(requested, slots / per_row);
 }
 
+// The block-prefix resolver can use the endpoints of each rank quad
+// instead of re-reading every cell and predecessor. Keep all other producers
+// on the unrestricted path; this does not change the group sizes.
+inline bool verify_swift_sparse_page_scan(bool enabled_on_device, bool canonical_topk,
+                                          bool solo, bool whole_model, bool not_identity,
+                                          int mode, int rows, int64_t cap,
+                                          int64_t page_size, int64_t idx_block) {
+    return enabled_on_device && canonical_topk && solo && whole_model && not_identity &&
+           mode == 1 && 1 <= rows && rows <= 8 && cap == 2051 &&
+           page_size == 4 && idx_block == 4;
+}
+
 // The ordinary host-plan graph already consumes the layer-0 doorbell. E-6
 // may skip all three plan/CPU waits on an all-hit group, but PLE is still host work.
 inline bool verify_ple_wait_needed(bool resident, bool device_plan) {

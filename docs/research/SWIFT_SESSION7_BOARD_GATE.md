@@ -53,3 +53,48 @@ is no split to remove. A dynamic sparse-union admission path is worth prototypin
 only at tight windows that still split: prove fit before mutating the page map,
 do not read candidate IDs back to the CPU, and preserve the existing overflow
 fallback. No new runtime flags or defaults are introduced by this test plan.
+
+## Opt-in block-prefix scan and exact certificates
+
+`STRATA_SWIFT_VERIFY_QSA_PAGE_SCAN=1` replaces the generic cell/predecessor
+walk only for the normal, single-session Swift IQ3_XXS selector on Linux HIP
+gfx1101 Wave32, with streamed KV, full model on one device, width 1–8 and the
+2,051-cell / four-cell-page geometry. It reuses the existing strict resolver.
+No extra allocation, kernel launch, CPU transfer, grouping change or score
+change is introduced. The old resolver remains the default. The receipt is
+`verify: Swift streamed KV block-prefix page scan recorded`; it indicates
+the route was recorded, not that a board A/B passed. The alternate long
+selector (`STRATA_SELECT_LONG=1` when active), mixed/split and multisession
+remain on their existing paths.
+
+For a fully populated sparse row the source-level ID reads are
+4,101 (cell plus predecessor) versus 1,026 (quad endpoints); the drop of
+3,075 reads is logical, not DRAM bytes. Test separately from the serving-window
+boundary: hold the KV budget fixed, capture the same selectors, verify all
+committed IDs and resumed continuation, and account for KV misses/evictions
+before comparing latency. The physical placement of pages can vary because
+device threads request pages in a different order.
+
+`proofs/lean/SwiftQsaProofs.lean` checks the arithmetic capacity boundary,
+page-start shape including a partial page, endpoint coverage, exact page union,
+and signed interval bounds for an exact-integer multihead ReLU score.
+`tools/research/swift_qsa_certificates.py` is a CPU reference for two unshipped
+GPU candidates: exact ordered prefix fit and groupwise score bounds. For exact
+prefix fit the capacity test must precede any resolver mutation; for the score
+bound no group with a bound equal to the cutoff may be skipped. FP32 GPU
+reduction, rounding, cancellation, NaNs, score order, and the usefulness
+of real group bounds remain separate gates. Neither prototype is wired to
+live inference. Slot map/hash identity and the historical speed-candidate
+ledger are separate work; no model download is required here.
+
+Reproduce proof checks with the pinned toolchain from `lean-toolchain`:
+
+```sh
+python3 tools/check_lean_proofs.py proofs/lean/SwiftQsaProofs.lean
+python3 -m unittest discover -s tests -p 'test_swift_qsa_*.py'
+```
+
+The twelve audited theorem statements depend only on a subset of Lean Core's
+`propext`, `Classical.choice`, and `Quot.sound`; no new assumptions are
+registered globally. The Lean model states the selector's input-layout
+contract, not the behavior of every live selector or of the GPU memory system.

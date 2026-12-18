@@ -7,6 +7,16 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#if __has_include("strata/kernels/bf16_bits.hpp")
+#include "strata/kernels/bf16_bits.hpp"
+#else
+#include "../../include/strata/kernels/bf16_bits.hpp"
+#endif
+#if __has_include("strata/quant/scalar_codecs.hpp")
+#include "strata/quant/scalar_codecs.hpp"
+#else
+#include "../../include/strata/quant/scalar_codecs.hpp"
+#endif
 
 namespace ink2 {
 
@@ -38,40 +48,15 @@ inline bool kv_dtype_is_int_quant(KvDtype dt) noexcept {
 
 // ---- Scalar FP16 / BF16 / FP8 E4M3FN conversion helpers (portable across CPU & GPU host prep) ----
 inline float bf16_to_f32(uint16_t b) noexcept {
-    uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
+    return strata::kernels::f32_from_bf16(b);
 }
 
 inline uint16_t f32_to_bf16(float f) noexcept {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7FFFu + lsb;
-    return static_cast<uint16_t>(u >> 16);
+    return strata::kernels::bf16_from_f32(f);
 }
 
 inline float fp16_to_f32(uint16_t h) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    const uint32_t exp  = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x03FFu;
-    uint32_t f;
-    if (exp == 0) {
-        if (mant == 0) f = sign;
-        else {
-            uint32_t m = mant, e = 127 - 14;
-            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
-            f = sign | (e << 23) | ((m & 0x03FFu) << 13);
-        }
-    } else if (exp == 31) {
-        f = sign | 0x7F800000u | (mant << 13);
-    } else {
-        f = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float out;
-    std::memcpy(&out, &f, 4);
-    return out;
+    return strata::quant::fp16_to_fp32(h);
 }
 
 inline uint16_t f32_to_fp16(float f) noexcept {

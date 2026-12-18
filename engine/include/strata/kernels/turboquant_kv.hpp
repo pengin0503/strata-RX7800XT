@@ -407,9 +407,9 @@ STRATA_TQ_HD inline void unpack_3bit_256(const uint8_t* packed96, uint8_t* codes
 }
 
 STRATA_TQ_HD inline uint8_t quantize_lloyd_max_3bit(float z) noexcept {
-    uint8_t c = 0;
+    unsigned int c = 0u;
     for (int t = 0; t < 7; ++t) c += (z > kLloydMax3Thresholds[t]) ? 1u : 0u;
-    return c;
+    return static_cast<uint8_t>(c);
 }
 
 STRATA_TQ_HD inline float l2_norm256(const float* x) noexcept {

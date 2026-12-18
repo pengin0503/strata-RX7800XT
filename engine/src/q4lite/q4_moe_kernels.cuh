@@ -1,6 +1,8 @@
 // src/q4lite/q4_moe_kernels.cuh - device helpers and MoE / tensor-core kernels split from q4_moe.cu.
 #pragma once
 
+#include "strata/kernels/dp4a.hpp"
+
 namespace strata::q4lite::gpu {
 
 namespace {
@@ -62,16 +64,7 @@ constexpr int kGNT = 16;     // pairs per tile in the grouped kernels
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- small helpers
 __device__ __forceinline__ int q4_dp4a(int a, int b, int c) {
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
-    return __dp4a(a, b, c);
-#else
-    int r = c;   // sm_60 and the host pass: four signed byte products in plain integer arithmetic (no asm)
-    r += static_cast<int>(static_cast<int8_t>(a)) * static_cast<int>(static_cast<int8_t>(b));
-    r += static_cast<int>(static_cast<int8_t>(a >> 8)) * static_cast<int>(static_cast<int8_t>(b >> 8));
-    r += static_cast<int>(static_cast<int8_t>(a >> 16)) * static_cast<int>(static_cast<int8_t>(b >> 16));
-    r += static_cast<int>(static_cast<int8_t>(a >> 24)) * static_cast<int>(static_cast<int8_t>(b >> 24));
-    return r;
-#endif
+    return STRATA_DP4A(a, b, c);
 }
 
 __device__ __forceinline__ float warp_sum(float v) { return strata::core::wave32_reduce_sum_f32(v); }
@@ -86,13 +79,9 @@ __device__ __forceinline__ uint32_t swar_sub4(uint32_t x, uint32_t y) {   // per
     return ((x | 0x80808080u) - (y & 0x7F7F7F7Fu)) ^ ((x ^ ~y) & 0x80808080u);
 }
 
-// u / 255.0f correctly rounded without the slow division (reciprocal, then one fma residual step): checked against the true division for all 256 values by q4_moe_test
+// u / 255.0f correctly rounded delegated to shared Ling S_K primitive.
 __device__ __forceinline__ float div255(uint32_t u) {
-    const float uf = __uint_as_float(u | 0x4B000000u) - 8388608.0f;
-    const float rcp = 1.0f / 255.0f;
-    const float q = uf * rcp;
-    const float r = fmaf(-q, 255.0f, uf);
-    return fmaf(r, rcp, q);
+    return dk::div255_u8(u);
 }
 
 template <class F>

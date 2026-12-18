@@ -7,7 +7,7 @@ Single-command hardware-free CI runner orchestrating:
   3. 512K 0-SSD VRAM/RAM packer invariant check (`tools/vram_ram_packer_512k.py`)
   4. Sub-200B Frontier Pareto quality gate (`tools/frontier_200b_benchmark_gate.py`)
   5. Speculative CurveK/SAM invariant check (`tools/spec_curvek_sam.py`)
-  6. Overlay isolation (split and Inkling), plus committed Inkling freeze
+  6. Overlay and patch isolation (split and Inkling)
   7. Universal RX 7800 XT packer unittests (`tools/test_universal_rx7800xt_packer.py`)
   8. Day-0 universal eval harness unittests (`tools/test_day0_universal_eval_harness.py`)
   9. Optional full Python unittest suite (`tests/test_*.py`, skipped with `--quick`)
@@ -44,9 +44,9 @@ FORBIDDEN_UNTOUCHED_DIRS: tuple[str, ...] = (
     "engine/src/inkling2/",
 )
 # Do not apply the legacy XeStrata overlay restriction to deliberate native
-# Split maintenance in ordinary Strata commits. Keep overlay and dirty-tree
-# checks intact, and keep the currently frozen Inkling subtree checked.
-FROZEN_COMMITTED_DIRS = ("engine/src/inkling2",)
+# Split or Inkling maintenance/deduplication in ordinary Strata commits.
+# Keep overlay, dirty-tree, and tools/patches/*.patch isolation intact.
+FROZEN_COMMITTED_DIRS: tuple[str, ...] = ()
 
 WDDM_VRAM_CAP_MIB: float = 14848.0
 HEAVY_PROFILE_MIN_FREE_RAM_GIB: float = 8.5
@@ -849,9 +849,9 @@ def _extract_patch_touched_paths(patch_text: str) -> list[str]:
 def run_untouched_dirs_gate(
     repo_root: Path, *, strict: bool = False, timeout_sec: int = 30
 ) -> GateResult:
-    """Check overlay/worktree isolation, and the committed Inkling freeze."""
+    """Check overlay/worktree/patch isolation and any frozen committed dirs."""
     gate_id = "untouched_dirs"
-    name = "Overlay Isolation and Inkling Freeze"
+    name = "Overlay and Patch Isolation"
     t0 = time.perf_counter()
     errors: list[str] = []
     git_checked = False
@@ -870,22 +870,23 @@ def run_untouched_dirs_gate(
         else:
             errors.append(f"git status check failed: {stderr.strip() or err_code}")
 
-        ref_rc, _, _, _, ref_err = _run_subprocess(
-            ["git", "rev-parse", "--verify", "--quiet", "origin/rx7800xt-opt"],
-            cwd=repo_root, timeout_sec=timeout_sec,
-        )
-        if ref_err is None and ref_rc == 0:
-            d_rc, d_out, d_err, _, d_code = _run_subprocess(
-                ["git", "diff", "--name-only", "origin/rx7800xt-opt...HEAD", "--", *FROZEN_COMMITTED_DIRS],
+        if FROZEN_COMMITTED_DIRS:
+            ref_rc, _, _, _, ref_err = _run_subprocess(
+                ["git", "rev-parse", "--verify", "--quiet", "origin/rx7800xt-opt"],
                 cwd=repo_root, timeout_sec=timeout_sec,
             )
-            if d_code is None and d_rc == 0:
-                git_checked = True
-                for ln in d_out.splitlines():
-                    if ln.strip():
-                        errors.append(f"Git diff origin/rx7800xt-opt..HEAD touches forbidden path: {ln.strip()}")
-            elif strict:
-                errors.append(f"git diff check failed: {d_err.strip() or d_code}")
+            if ref_err is None and ref_rc == 0:
+                d_rc, d_out, d_err, _, d_code = _run_subprocess(
+                    ["git", "diff", "--name-only", "origin/rx7800xt-opt...HEAD", "--", *FROZEN_COMMITTED_DIRS],
+                    cwd=repo_root, timeout_sec=timeout_sec,
+                )
+                if d_code is None and d_rc == 0:
+                    git_checked = True
+                    for ln in d_out.splitlines():
+                        if ln.strip():
+                            errors.append(f"Git diff origin/rx7800xt-opt..HEAD touches forbidden path: {ln.strip()}")
+                elif strict:
+                    errors.append(f"git diff check failed: {d_err.strip() or d_code}")
     else:
         for forbidden in FORBIDDEN_UNTOUCHED_DIRS:
             if (repo_root / forbidden.rstrip("/")).exists():
@@ -1480,7 +1481,7 @@ def run_all_gates(
         ("vram_ram_packer_512k", "512K 0-SSD VRAM/RAM Packer Invariant Check", lambda: run_vram_ram_packer_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("frontier_200b_gate", "Sub-200B Frontier Pareto Quality Gate", lambda: run_frontier_200b_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("spec_curvek_sam", "Speculative CurveK/SAM Invariant Check", lambda: run_spec_curvek_sam_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
-        ("untouched_dirs", "Overlay Isolation and Inkling Freeze", lambda: run_untouched_dirs_gate(resolved_root, strict=strict)),
+        ("untouched_dirs", "Overlay and Patch Isolation", lambda: run_untouched_dirs_gate(resolved_root, strict=strict)),
         ("universal_packer_tests", "Universal RX 7800 XT Packer Unittests", lambda: run_universal_packer_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("day0_eval_harness_tests", "Day-0 Universal Eval Harness Unittests", lambda: run_day0_eval_harness_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),

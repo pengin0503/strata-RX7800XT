@@ -202,7 +202,7 @@ STRATA_OCTAVE_HD float thr4_val(int k) {
 }
 
 STRATA_OCTAVE_HD uint8_t quantize_lut4_code(float y) {
-    uint8_t c = 0u;
+    unsigned int c = 0u;
     c += (y > -110.5f) ? 1u : 0u;
     c += (y >  -84.5f) ? 1u : 0u;
     c += (y >  -66.0f) ? 1u : 0u;
@@ -218,7 +218,7 @@ STRATA_OCTAVE_HD uint8_t quantize_lut4_code(float y) {
     c += (y >   66.0f) ? 1u : 0u;
     c += (y >   84.5f) ? 1u : 0u;
     c += (y >  110.5f) ? 1u : 0u;
-    return c;
+    return static_cast<uint8_t>(c);
 }
 
 // Orthogonal Normalized Fast Walsh-Hadamard Transform in-place (N must be power of 2: 64 or 256)
@@ -266,15 +266,15 @@ inline float quantize_block_norm_preserving(
     for (int i = 0; i < b_len; ++i) {
         const float xi = std::isfinite(x[i]) ? x[i] : 0.0f;
         const float y = xi * (mult / rms);
-        uint8_t c = 0;
+        unsigned int c = 0u;
         if (bits == 4) {
-            for (int k = 0; k < 15; ++k) c += (y > kThr4[k]) ? 1 : 0;
+            for (int k = 0; k < 15; ++k) c += (y > kThr4[k]) ? 1u : 0u;
             dot_num += static_cast<double>(xi) * static_cast<double>(kLut4[c]);
         } else {
-            for (int k = 0; k < 7; ++k) c += (y > kThr3[k]) ? 1 : 0;
+            for (int k = 0; k < 7; ++k) c += (y > kThr3[k]) ? 1u : 0u;
             dot_num += static_cast<double>(xi) * static_cast<double>(kLut3[c]);
         }
-        out_codes[i] = c;
+        out_codes[i] = static_cast<uint8_t>(c);
     }
     if (dot_num <= 0.0 || !std::isfinite(dot_num)) return 0.0f;
     const double raw_scale = (s2 / dot_num) * static_cast<double>(kLutOne);

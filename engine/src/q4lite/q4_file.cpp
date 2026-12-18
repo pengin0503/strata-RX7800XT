@@ -1,6 +1,8 @@
 // src/q4lite/q4_file.cpp - see include/strata/q4lite/q4_file.hpp
 #include "strata/q4lite/q4_file.hpp"
 
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/quant/sk_codecs.hpp"
 
 #include <algorithm>
@@ -15,20 +17,8 @@
 namespace strata::q4lite {
 
 namespace {
-float bf16_to_f32(uint16_t b) {
-    uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-float f16_to_f32(uint16_t h) {
-    const uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
-    float v;
-    if (e == 0) v = std::ldexp(static_cast<float>(m), -24);
-    else if (e == 31) v = m ? std::nanf("") : INFINITY;
-    else v = std::ldexp(static_cast<float>(m | 0x400u), static_cast<int>(e) - 25);
-    return s ? -v : v;
-}
+float bf16_to_f32(uint16_t b) { return strata::kernels::f32_from_bf16(b); }
+float f16_to_f32(uint16_t h) { return strata::kernels::f32_from_f16(h); }
 }  // namespace
 
 bool Q4File::open(const std::string& path, std::string& err, bool keep_text) {
@@ -78,7 +68,7 @@ bool Q4File::read_float(const TensorInfo& t, int section, std::vector<float>& ou
         out.resize(n);
         std::memcpy(out.data(), raw.data(), n * 4);
         return true;
-    case Fmt::BF16:
+    case Fmt::BF16: {
         if (n > std::numeric_limits<size_t>::max() / 2 || raw.size() != n * 2) { err = t.name + ": byte count"; return false; }
         out.resize(n);
         size_t i = 0;
@@ -91,7 +81,8 @@ bool Q4File::read_float(const TensorInfo& t, int section, std::vector<float>& ou
 #endif
         for (; i < n; ++i) { uint16_t b; std::memcpy(&b, raw.data() + 2 * i, 2); out[i] = bf16_to_f32(b); }
         return true;
-    case Fmt::F16:
+    }
+    case Fmt::F16: {
         if (n > std::numeric_limits<size_t>::max() / 2 || raw.size() != n * 2) { err = t.name + ": byte count"; return false; }
         out.resize(n);
         size_t i = 0;
@@ -103,6 +94,7 @@ bool Q4File::read_float(const TensorInfo& t, int section, std::vector<float>& ou
 #endif
         for (; i < n; ++i) { uint16_t b; std::memcpy(&b, raw.data() + 2 * i, 2); out[i] = f16_to_f32(b); }
         return true;
+    }
     case Fmt::S4_K: case Fmt::S5_K: case Fmt::S6_K: case Fmt::S8_K: {
         const int code = ling32::fmt_sk_code(t.fmt);
         const uint64_t sb = sk_bytes(code);

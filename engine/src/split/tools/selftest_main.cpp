@@ -11,7 +11,7 @@
 #include "../src/selftest.hpp"
 
 int main(int argc, char** argv) {
-    const int dev = argc > 1 ? std::atoi(argv[1]) : 0;
+    const int dev = argc > 1 ? static_cast<int>(std::strtol(argv[1], nullptr, 10)) : 0;
     hipDeviceProp_t p;
     if (hipGetDeviceProperties(&p, dev) != hipSuccess) {
         std::printf("no device %d\n", dev);

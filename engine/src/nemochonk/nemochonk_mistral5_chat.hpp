@@ -1,6 +1,11 @@
 #pragma once
 
 #include "nemochonk_config.hpp"
+#if __has_include("strata/common/http_json_core.hpp")
+#include "strata/common/http_json_core.hpp"
+#else
+#include "../../include/strata/common/http_json_core.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -46,41 +51,15 @@ inline constexpr float kSamplingFloatEps = 1e-4f;
 namespace m5_detail {
 
 inline std::string escape_json_str(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8U);
-  for (unsigned char c : s) {
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (c < 0x20U) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
-          out += buf;
-        } else {
-          out.push_back(static_cast<char>(c));
-        }
-        break;
-    }
-  }
-  return out;
+  return strata::common::json_escape(s);
 }
 
 inline std::string quote_json_str(std::string_view s) {
-  return "\"" + escape_json_str(s) + "\"";
+  return strata::common::json_string(s);
 }
 
 inline std::string to_ascii_lower(std::string_view sv) {
-  std::string out(sv.size(), '\0');
-  for (size_t i = 0; i < sv.size(); ++i) {
-    out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(sv[i])));
-  }
-  return out;
+  return strata::common::ascii_lower(sv);
 }
 
 inline std::string_view trim_ascii_ws(std::string_view sv) noexcept {

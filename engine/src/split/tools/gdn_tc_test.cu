@@ -37,8 +37,8 @@ double rel_diff(const std::vector<float>& r, const std::vector<float>& x, double
 int main(int argc, char** argv) {
     int nk = 8, nv = 24;
     std::vector<int> cases = {33, 1000, 2048, 8192, 32768};
-    if (argc >= 3) { nk = std::atoi(argv[1]); nv = std::atoi(argv[2]); }
-    if (argc > 3) { cases.clear(); for (int i = 3; i < argc; ++i) cases.push_back(std::atoi(argv[i])); }
+    if (argc >= 3) { nk = static_cast<int>(std::strtol(argv[1], nullptr, 10)); nv = static_cast<int>(std::strtol(argv[2], nullptr, 10)); }
+    if (argc > 3) { cases.clear(); for (int i = 3; i < argc; ++i) cases.push_back(static_cast<int>(std::strtol(argv[i], nullptr, 10))); }
     const int vpk = nv / nk;
     const int ch = (2 * nk + nv) * HS;
     int dev = 0;

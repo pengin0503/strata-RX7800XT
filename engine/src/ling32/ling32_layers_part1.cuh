@@ -14,60 +14,30 @@ __device__ __forceinline__ void l32_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 
-__device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
-__device__ __forceinline__ float siluf(float x) { return x / (1.0f + expf(-x)); }
-__device__ __forceinline__ float bf16f(uint16_t b) { return __uint_as_float(static_cast<uint32_t>(b) << 16); }
+__device__ __forceinline__ float sigmoidf(float x) { return ::strata::kernels::sigmoid_f32(x); }
+__device__ __forceinline__ float siluf(float x) { return ::strata::kernels::silu_f32(x); }
+__device__ __forceinline__ float bf16f(uint16_t b) { return ::strata::kernels::f32_from_bf16(b); }
 
 template <int O>
 __device__ __forceinline__ int warp_shfl_xor_i32(int v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    if constexpr (O == 16) {
-        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    } else {
-        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
-        return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, false);
-    }
-#else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, O);
-#endif
+    return ::strata::core::wave32_shfl_xor_i32<O>(v);
 }
 template <int O>
 __device__ __forceinline__ float warp_shfl_xor_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    return __int_as_float(warp_shfl_xor_i32<O>(__float_as_int(v)));
-#else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, O);
-#endif
+    return ::strata::core::wave32_shfl_xor_f32<O>(v);
 }
 __device__ __forceinline__ int warp_bcast_i32(int v, int src_lane) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    return __builtin_amdgcn_readlane(v, src_lane);
-#else
-    return __shfl_sync(0xFFFFFFFFu, v, src_lane);
-#endif
+    return src_lane == 0 ? ::strata::core::wave32_bcast0_i32(v)
+                         : __float_as_int(::strata::core::wave32_bcast_f32(__int_as_float(v), src_lane));
 }
 __device__ __forceinline__ float warp_bcast_f32(float v, int src_lane) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), src_lane));
-#else
-    return __shfl_sync(0xFFFFFFFFu, v, src_lane);
-#endif
+    return ::strata::core::wave32_bcast_f32(v, src_lane);
 }
 __device__ __forceinline__ float warp_sum(float v) {
-    v += warp_shfl_xor_f32<16>(v);
-    v += warp_shfl_xor_f32<8>(v);
-    v += warp_shfl_xor_f32<4>(v);
-    v += warp_shfl_xor_f32<2>(v);
-    v += warp_shfl_xor_f32<1>(v);
-    return v;
+    return ::strata::core::wave32_reduce_sum_f32(v);
 }
 __device__ __forceinline__ float warp_max(float v) {
-    v = fmaxf(v, warp_shfl_xor_f32<16>(v));
-    v = fmaxf(v, warp_shfl_xor_f32<8>(v));
-    v = fmaxf(v, warp_shfl_xor_f32<4>(v));
-    v = fmaxf(v, warp_shfl_xor_f32<2>(v));
-    v = fmaxf(v, warp_shfl_xor_f32<1>(v));
-    return v;
+    return ::strata::core::wave32_reduce_max_f32(v);
 }
 __device__ __forceinline__ void warp_top2_step(float& m1, float& m2, float b1, float b2) {
     const float n1 = fmaxf(m1, b1);
@@ -81,15 +51,8 @@ __device__ __forceinline__ void warp_top2(float& m1, float& m2) {
     warp_top2_step(m1, m2, warp_shfl_xor_f32<2>(m1), warp_shfl_xor_f32<2>(m2));
     warp_top2_step(m1, m2, warp_shfl_xor_f32<1>(m1), warp_shfl_xor_f32<1>(m2));
 }
-__device__ __forceinline__ void warp_argmax_step(float& bv, int& bi, float ov, int oi) {
-    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-}
 __device__ __forceinline__ void warp_argmax(float& bv, int& bi) {
-    warp_argmax_step(bv, bi, warp_shfl_xor_f32<16>(bv), warp_shfl_xor_i32<16>(bi));
-    warp_argmax_step(bv, bi, warp_shfl_xor_f32<8>(bv), warp_shfl_xor_i32<8>(bi));
-    warp_argmax_step(bv, bi, warp_shfl_xor_f32<4>(bv), warp_shfl_xor_i32<4>(bi));
-    warp_argmax_step(bv, bi, warp_shfl_xor_f32<2>(bv), warp_shfl_xor_i32<2>(bi));
-    warp_argmax_step(bv, bi, warp_shfl_xor_f32<1>(bv), warp_shfl_xor_i32<1>(bi));
+    ::strata::core::wave32_reduce_argmax_f32(bv, bi);
 }
 // sm: >= 33 floats.  Every thread of the block must call; all get the reduced value.
 template <bool IS_MAX>

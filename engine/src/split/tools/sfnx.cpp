@@ -18,6 +18,12 @@
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
 // read at the next chunk (YIELDED <slot> <read>). STOP, BSTOP and BYIELD act on the requests whose lines came before
 // them (sfnx_input.hpp).
+#if __has_include("strata/quant/scalar_codecs.hpp")
+#include "strata/quant/scalar_codecs.hpp"
+#else
+#include "../../../include/strata/quant/scalar_codecs.hpp"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1087,22 +1093,7 @@ void check_test_prompt() {
     std::fprintf(stderr, "sfnx: SFNX_TEST_PROMPT: every text request reads %s instead of its own tokens\n", tp);
 }
 
-float half_bits_to_float(uint16_t h) {
-    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
-    uint32_t e = (h >> 10) & 0x1f, mant = h & 0x3ffu, bits;
-    if (e == 0) {
-        if (mant == 0) bits = sign;
-        else {   // subnormal
-            e = 127 - 15 + 1;
-            while (!(mant & 0x400u)) mant <<= 1, --e;
-            bits = sign | (e << 23) | ((mant & 0x3ffu) << 13);
-        }
-    } else if (e == 31) bits = sign | 0x7f800000u | (mant << 13);
-    else bits = sign | ((e + 127 - 15) << 23) | (mant << 13);
-    float f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
+float half_bits_to_float(uint16_t h) { return ::strata::quant::fp16_to_fp32(h); }
 
 // DFlash2 (src/df2_bridge.hpp): the pack, the draft vocabulary's rows of output.weight and the embedding of a token (the model's Q8_0 rows, dequantized as
 // Engine::embed_token does) handed to the bridge, which puts them on the first card

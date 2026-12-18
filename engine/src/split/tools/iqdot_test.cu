@@ -89,7 +89,7 @@ bool run(const char* name, int nblocks, unsigned seed) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const int n = argc > 1 ? std::atoi(argv[1]) : 1 << 20;
+    const int n = argc > 1 ? static_cast<int>(std::strtol(argv[1], nullptr, 10)) : 1 << 20;
     bool ok = run<0>("IQ3_S", n, 1) & run<1>("IQ3_XXS", n, 2) & run<2>("IQ2_S", n, 3);
     std::printf(ok ? "iqdot_test: PASS\n" : "iqdot_test: FAIL\n");
     return ok ? 0 : 1;

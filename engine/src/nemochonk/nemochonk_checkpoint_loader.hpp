@@ -4,6 +4,16 @@
 
 #include "nemochonk_quant_codec.hpp"
 
+#if defined(__has_include)
+#if __has_include("strata/common/gguf_wire.hpp")
+#include "strata/common/gguf_wire.hpp"
+#else
+#include "../../include/strata/common/gguf_wire.hpp"
+#endif
+#else
+#include "../../include/strata/common/gguf_wire.hpp"
+#endif
+
 
 #include <algorithm>
 #include <array>
@@ -1137,9 +1147,9 @@ inline MistralCheckpointValidationResult inspect_mistral_checkpoint_dir(
 // Format 2: GGUF Metadata Validator & Full-Layer MoE CPU Placement Generator
 // ============================================================================
 
-inline constexpr uint32_t kGgufMagic = 0x46554747U; // "GGUF" little-endian
-inline constexpr uint32_t kGgufMinSupportedVersion = 2;
-inline constexpr uint32_t kGgufMaxSupportedVersion = 3;
+using strata::common::kGgufMagic;
+using strata::common::kGgufMinSupportedVersion;
+using strata::common::kGgufMaxSupportedVersion;
 inline constexpr uint32_t kMoePlacementUpperBoundSublayer = 69;
 
 // Extensible GGUF GGMLType ID -> QuantCodecRegistry name mapper.
@@ -1424,58 +1434,32 @@ inline bool seek_forward_bounded(const ScopedFile& f, uint64_t total_file_size, 
   return ::fseeko(f.get(), static_cast<off_t>(n), SEEK_CUR) == 0;
 }
 
-inline uint64_t gguf_fixed_scalar_bytes(uint32_t vtype) noexcept {
-  switch (vtype) {
-    case 0: case 1: case 7: return 1ULL;
-    case 2: case 3: return 2ULL;
-    case 4: case 5: case 6: return 4ULL;
-    case 10: case 11: case 12: return 8ULL;
-    default: return 0ULL;
-  }
-}
+using strata::common::gguf_fixed_scalar_bytes;
 
 inline bool read_gguf_string(const ScopedFile& f,
                              std::string& out,
                              uint64_t total_file_size = std::numeric_limits<uint64_t>::max(),
                              uint64_t max_len = 1024ULL * 1024ULL) {
-  uint64_t len = 0;
-  if (!read_le_u64(f, len) || len > max_len) return false;
+  uint64_t rem = std::numeric_limits<uint64_t>::max();
   if (total_file_size != std::numeric_limits<uint64_t>::max()) {
-    uint64_t rem = 0;
-    if (!remaining_file_bytes(f, total_file_size, rem) || len > rem) return false;
+    if (!remaining_file_bytes(f, total_file_size, rem)) return false;
   }
-  out.resize(static_cast<size_t>(len));
-  return len == 0 || f.read_exact(out.data(), static_cast<size_t>(len));
+  strata::common::GgufCursorLimits lim{};
+  lim.max_string_bytes = max_len;
+  strata::common::GgufCursor cur(f.get(), rem, lim);
+  return cur.read_string(out, /*charge_kv_budget=*/false, nullptr);
 }
 
 inline bool skip_gguf_value(const ScopedFile& f,
                             uint32_t vtype,
                             uint64_t total_file_size,
                             uint32_t depth = 0) {
-  if (depth > 8U) return false;
-  if (const uint64_t fixed = gguf_fixed_scalar_bytes(vtype); fixed > 0ULL) {
-    return seek_forward_bounded(f, total_file_size, fixed);
-  }
-  if (vtype == 8U) { // STRING: O(1) seek without allocating
-    uint64_t len = 0;
-    if (!read_le_u64(f, len) || len > 1024ULL * 1024ULL) return false;
-    return seek_forward_bounded(f, total_file_size, len);
-  }
-  if (vtype == 9U) { // ARRAY
-    uint32_t elem_type = 0;
-    uint64_t count = 0;
-    if (!read_le_u32(f, elem_type) || !read_le_u64(f, count) || count > 1000000ULL) return false;
-    if (const uint64_t fixed_elem = gguf_fixed_scalar_bytes(elem_type); fixed_elem > 0ULL) {
-      bool ovf = false;
-      const uint64_t skip_n = checked_mul_u64(count, fixed_elem, &ovf);
-      return !ovf && seek_forward_bounded(f, total_file_size, skip_n);
-    }
-    for (uint64_t i = 0; i < count; ++i) {
-      if (!skip_gguf_value(f, elem_type, total_file_size, depth + 1U)) return false;
-    }
-    return true;
-  }
-  return false;
+  uint64_t rem = 0ULL;
+  if (!remaining_file_bytes(f, total_file_size, rem)) return false;
+  strata::common::GgufCursorLimits lim{};
+  lim.max_string_bytes = 1024ULL * 1024ULL;
+  strata::common::GgufCursor cur(f.get(), rem, lim);
+  return cur.skip_value(vtype, depth, nullptr);
 }
 
 } // namespace detail
@@ -1495,23 +1479,16 @@ inline bool parse_gguf_file_header(const std::string& path,
     return false;
   }
 
-  uint32_t magic = 0;
-  uint32_t version = 0;
-  uint64_t tensor_count = 0;
-  uint64_t kv_count = 0;
-  if (!detail::read_le_u32(f, magic) || magic != kGgufMagic) {
-    if (err) *err = "invalid GGUF magic header";
+  strata::common::GgufCursorLimits cur_limits{};
+  cur_limits.max_string_bytes = 1024ULL * 1024ULL;
+  strata::common::GgufCursor cursor(f.get(), total_file_size, cur_limits);
+
+  strata::common::GgufHeader hdr{};
+  if (!cursor.read_header(hdr, err)) {
     return false;
   }
-  if (!detail::read_le_u32(f, version) ||
-      version < kGgufMinSupportedVersion || version > kGgufMaxSupportedVersion) {
-    if (err) *err = "unsupported GGUF version";
-    return false;
-  }
-  if (!detail::read_le_u64(f, tensor_count) || !detail::read_le_u64(f, kv_count)) {
-    if (err) *err = "truncated GGUF header counts";
-    return false;
-  }
+  const uint64_t tensor_count = hdr.tensor_count;
+  const uint64_t kv_count = hdr.kv_count;
   if (kv_count > max_kv_entries || tensor_count > max_tensors) {
     if (err) *err = "GGUF header counts exceed safety bounds";
     return false;
@@ -1521,54 +1498,57 @@ inline bool parse_gguf_file_header(const std::string& path,
     const uint64_t min_kv = checked_mul_u64(kv_count, 12ULL, &ovf);
     const uint64_t min_t = checked_mul_u64(tensor_count, 24ULL, &ovf);
     const uint64_t min_hdr = checked_add_u64(min_kv, min_t, &ovf);
-    uint64_t rem_bytes = 0;
-    if (ovf || !detail::remaining_file_bytes(f, total_file_size, rem_bytes) || min_hdr > rem_bytes) {
+    if (ovf || min_hdr > cursor.remaining()) {
       if (err) *err = "GGUF header counts exceed remaining file size";
       return false;
     }
   }
-  out.version = version;
-  uint64_t data_align = 32ULL;
+  out.version = hdr.version;
+  uint64_t data_align = strata::common::kGgufDefaultAlignment;
 
   for (uint64_t i = 0; i < kv_count; ++i) {
     std::string key;
     uint32_t vtype = 0;
-    if (!detail::read_gguf_string(f, key, total_file_size) || !detail::read_le_u32(f, vtype)) {
+    if (!cursor.read_string(key, /*charge_kv_budget=*/false, nullptr) ||
+        !cursor.read_u32(vtype, nullptr)) {
       if (err) *err = "failed reading GGUF KV entry";
       return false;
     }
-    if (vtype == 8U && (key == "general.architecture" || key == "nemochonk.hybrid_pattern")) {
+    if (vtype == static_cast<uint32_t>(strata::common::GgufValueType::String) &&
+        (key == "general.architecture" || key == "nemochonk.hybrid_pattern")) {
       std::string sval;
-      if (!detail::read_gguf_string(f, sval, total_file_size)) {
+      if (!cursor.read_string(sval, /*charge_kv_budget=*/false, nullptr)) {
         if (err) *err = "failed reading GGUF string value for " + key;
         return false;
       }
       if (key == "general.architecture") out.architecture = std::move(sval);
       else out.hybrid_pattern = std::move(sval);
-    } else if (key == "general.alignment" && (vtype == 4U || vtype == 10U)) {
+    } else if (key == "general.alignment" &&
+               (vtype == static_cast<uint32_t>(strata::common::GgufValueType::Uint32) ||
+                vtype == static_cast<uint32_t>(strata::common::GgufValueType::Uint64))) {
       uint64_t aval = 0;
-      if (vtype == 4U) {
+      if (vtype == static_cast<uint32_t>(strata::common::GgufValueType::Uint32)) {
         uint32_t a32 = 0;
-        if (!detail::read_le_u32(f, a32)) {
+        if (!cursor.read_u32(a32, nullptr)) {
           if (err) *err = "failed reading general.alignment";
           return false;
         }
         aval = a32;
-      } else if (!detail::read_le_u64(f, aval)) {
+      } else if (!cursor.read_u64(aval, nullptr)) {
         if (err) *err = "failed reading general.alignment";
         return false;
       }
-      if (aval == 0ULL || (aval & (aval - 1ULL)) != 0ULL || aval > 65536ULL) {
+      if (!strata::common::is_power_of_two_u64(aval) || aval > 65536ULL) {
         if (err) *err = "invalid general.alignment value";
         return false;
       }
       data_align = aval;
-    } else if (vtype == 4U &&
+    } else if (vtype == static_cast<uint32_t>(strata::common::GgufValueType::Uint32) &&
                (key == "nemochonk.block_count" || key == "nemochonk.embedding_length" ||
                 key == "nemochonk.feed_forward_length" || key == "nemochonk.vocab_size" ||
                 key == "nemochonk.expert_count" || key == "nemochonk.expert_used_count")) {
       uint32_t uval = 0;
-      if (!detail::read_le_u32(f, uval)) {
+      if (!cursor.read_u32(uval, nullptr)) {
         if (err) *err = "failed reading GGUF u32 value for " + key;
         return false;
       }
@@ -1579,7 +1559,7 @@ inline bool parse_gguf_file_header(const std::string& path,
       else if (key == "nemochonk.expert_count") out.expert_count = uval;
       else if (key == "nemochonk.expert_used_count") out.expert_used_count = uval;
     } else {
-      if (!detail::skip_gguf_value(f, vtype, total_file_size)) {
+      if (!cursor.skip_value(vtype, 0U, nullptr)) {
         if (err) *err = "failed skipping GGUF KV value for " + key;
         return false;
       }
@@ -1589,8 +1569,7 @@ inline bool parse_gguf_file_header(const std::string& path,
   {
     bool ovf = false;
     const uint64_t min_t = checked_mul_u64(tensor_count, 24ULL, &ovf);
-    uint64_t rem_bytes = 0;
-    if (ovf || !detail::remaining_file_bytes(f, total_file_size, rem_bytes) || min_t > rem_bytes) {
+    if (ovf || min_t > cursor.remaining()) {
       if (err) *err = "GGUF tensor_count exceeds remaining file size";
       return false;
     }
@@ -1599,38 +1578,30 @@ inline bool parse_gguf_file_header(const std::string& path,
   for (uint64_t i = 0; i < tensor_count; ++i) {
     GgufTensorInfo t{};
     uint32_t n_dims = 0;
-    if (!detail::read_gguf_string(f, t.name, total_file_size) ||
-        !detail::read_le_u32(f, n_dims) || n_dims == 0U || n_dims > 8U) {
+    if (!cursor.read_string(t.name, /*charge_kv_budget=*/false, nullptr) ||
+        !cursor.read_u32(n_dims, nullptr) || n_dims == 0U ||
+        n_dims > strata::common::kGgufMaxTensorDims) {
       if (err) *err = "invalid GGUF tensor descriptor";
       return false;
     }
     t.dims.resize(n_dims);
     for (uint32_t d = 0; d < n_dims; ++d) {
-      if (!detail::read_le_u64(f, t.dims[d])) {
+      if (!cursor.read_u64(t.dims[d], nullptr)) {
         if (err) *err = "truncated GGUF tensor dimension";
         return false;
       }
     }
-    if (!detail::read_le_u32(f, t.ggml_type_id) || !detail::read_le_u64(f, t.offset)) {
+    if (!cursor.read_u32(t.ggml_type_id, nullptr) || !cursor.read_u64(t.offset, nullptr)) {
       if (err) *err = "truncated GGUF tensor type/offset";
       return false;
     }
     out.tensors.push_back(std::move(t));
   }
 
-  const auto header_end_pos = ::ftello(f.get());
-  if (header_end_pos < 0 || static_cast<uint64_t>(header_end_pos) > total_file_size) {
-    if (err) *err = "invalid GGUF header end offset";
-    return false;
-  }
-  uint64_t data_start = static_cast<uint64_t>(header_end_pos);
-  const uint64_t rem = data_start % data_align;
-  if (rem != 0ULL) {
-    bool ovf = false;
-    data_start = checked_add_u64(data_start, data_align - rem, &ovf);
-    if (ovf || data_start > total_file_size) {
-      data_start = total_file_size;
-    }
+  uint64_t data_start = cursor.pos();
+  if (!strata::common::align_up_u64_checked(data_start, data_align, data_start) ||
+      data_start > total_file_size) {
+    data_start = total_file_size;
   }
   out.tensor_data_size = total_file_size - data_start;
   return true;

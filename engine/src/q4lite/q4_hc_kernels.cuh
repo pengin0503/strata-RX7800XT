@@ -1,6 +1,8 @@
 // src/q4lite/q4_hc_kernels.cuh - device helpers and hyper-connection kernels split from q4_hc.cu.
 #pragma once
 
+#include "strata/kernels/fwht.cuh"
+
 namespace strata::q4lite::gpu {
 
 namespace {
@@ -47,15 +49,7 @@ static __device__ __forceinline__ void hc_store_f4(float* p, float4 v, bool alig
 
 template <int L>
 static __device__ __forceinline__ float hc_quad_bcast(float v) {
-    static_assert(L >= 0 && L <= 3, "quad broadcast lane must be 0..3");
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    constexpr int kCtrl = (L << 6) | (L << 4) | (L << 2) | L;
-    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), kCtrl, 0xF, 0xF, true));
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl(v, L, 4);
-#else
-    return __shfl_sync(0xFFFFFFFFu, v, L, 4);
-#endif
+    return ::strata::kernels::quad_bcast_f32<L>(v);
 }
 
 static __device__ __forceinline__ float hc_warp_sum(float v) {

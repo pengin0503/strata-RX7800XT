@@ -2,6 +2,8 @@
 #include "strata/ling32/ling32_vision.hpp"
 
 #include "strata/artifact/strata_reader.hpp"
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/device_math.cuh"
 #include "strata/ling32/ling32_json.hpp"
 
 #include <algorithm>
@@ -408,12 +410,7 @@ bool cpu_has_avx2_fma() {
 #endif
 }
 
-inline float bf16f(uint16_t v) {
-    const uint32_t u = static_cast<uint32_t>(v) << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
+inline float bf16f(uint16_t v) { return ::strata::kernels::f32_from_bf16(v); }
 
 template <class F>
 void parallel_for(int n, int threads, F&& fn) {   // fn(task, thread)
@@ -622,8 +619,8 @@ void layer_norm_rows(const float* x, const float* w, const float* b, float* y, i
     });
 }
 
-inline float gelu_tanh_f(float x) { return 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x))); }
-inline float gelu_erf_f(float x) { return 0.5f * x * (1.0f + std::erf(x * 0.7071067811865476f)); }
+inline float gelu_tanh_f(float x) { return ::strata::kernels::gelu_tanh_f32(x); }
+inline float gelu_erf_f(float x) { return ::strata::kernels::gelu_erf_f32(x); }
 
 }  // namespace
 

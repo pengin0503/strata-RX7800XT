@@ -68,7 +68,7 @@ int main(int argc, char** argv) {
     try {
         Gguf g(argv[1]);
         std::vector<int> experts;
-        for (int i = 3; i < argc; ++i) experts.push_back(std::atoi(argv[i]));
+        for (int i = 3; i < argc; ++i) experts.push_back(static_cast<int>(std::strtol(argv[i], nullptr, 10)));
         if (experts.empty()) experts = {5, 511};
         std::map<uint32_t, std::string> pick;   // the first routed-expert tensor of each type, gate/up first
         for (const auto& kv : g.tensors()) {

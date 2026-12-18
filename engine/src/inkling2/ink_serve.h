@@ -29,6 +29,21 @@
 #include "ink_manifest.h"
 #include "ink_vision.h"
 #include "ink_vision_policy.h"
+#if __has_include("strata/common/sampling_primitives.hpp")
+#include "strata/common/sampling_primitives.hpp"
+#else
+#include "../../include/strata/common/sampling_primitives.hpp"
+#endif
+#if __has_include("strata/common/serve_line_protocol.hpp")
+#include "strata/common/serve_line_protocol.hpp"
+#else
+#include "../../include/strata/common/serve_line_protocol.hpp"
+#endif
+#if __has_include("strata/platform/host_helpers.hpp")
+#include "strata/platform/host_helpers.hpp"
+#else
+#include "../../include/strata/platform/host_helpers.hpp"
+#endif
 
 namespace ink2 {
 
@@ -135,18 +150,16 @@ inline int32_t sample_candidates(const float* cv, const int32_t* ci, int V, cons
 
 inline int32_t sample_logits(float* lg, int V, const SampleOpts& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
     if (s.penalties() && s.last_n > 0) {
-        size_t start = static_cast<size_t>(std::max(0, s.pen_from));
-        if (hist.size() > start) {
-            size_t from = (hist.size() - start > static_cast<size_t>(s.last_n)) ? (hist.size() - static_cast<size_t>(s.last_n)) : start;
-            std::unordered_map<int32_t, int> cnt;
-            for (size_t i = from; i < hist.size(); ++i) ++cnt[hist[i]];
-            for (const auto& kv : cnt) {
-                if (kv.first < 0 || kv.first >= V) continue;
-                float& x = lg[kv.first];
-                if (s.rep != 1.0f) x = (x > 0.0f) ? (x / s.rep) : (x * s.rep);
-                x -= static_cast<float>(kv.second) * s.freq + (s.pres != 0.0f ? s.pres : 0.0f);
-            }
-        }
+        strata::common::PenaltyConfig pcfg;
+        pcfg.repeat = s.rep;
+        pcfg.freq = s.freq;
+        pcfg.present = s.pres;
+        pcfg.last_n = s.last_n;
+        pcfg.from = std::max(0, s.pen_from);
+        std::vector<int> pen_scratch;
+        strata::common::apply_penalty_window(
+            lg, V, pcfg, reinterpret_cast<const int*>(hist.data()), static_cast<int>(hist.size()),
+            nullptr, 0, pen_scratch);
     }
     if (s.greedy()) {
         int32_t best = 0;
@@ -165,8 +178,8 @@ inline int32_t sample_logits(float* lg, int V, const SampleOpts& s, const std::v
 }
 
 inline bool finite_logits(const float* lg, int V) noexcept {
-    for (int i = 0; i < V; i += 67) if (!std::isfinite(lg[i])) return false;
-    return true;
+    if (V <= 0) return true;
+    return strata::common::finite_logits(lg, static_cast<size_t>(V));
 }
 
 // Exact lossless speculative verification sampler for DSpark (Leviathan et al., 2023):
@@ -186,18 +199,16 @@ inline int32_t verify_draft_logits(
         return tok;
     }
     if (s.penalties() && s.last_n > 0) {
-        size_t start = static_cast<size_t>(std::max(0, s.pen_from));
-        if (hist.size() > start) {
-            size_t from = (hist.size() - start > static_cast<size_t>(s.last_n)) ? (hist.size() - static_cast<size_t>(s.last_n)) : start;
-            std::unordered_map<int32_t, int> cnt;
-            for (size_t i = from; i < hist.size(); ++i) ++cnt[hist[i]];
-            for (const auto& kv : cnt) {
-                if (kv.first < 0 || kv.first >= V) continue;
-                float& x = lg[kv.first];
-                if (s.rep != 1.0f) x = (x > 0.0f) ? (x / s.rep) : (x * s.rep);
-                x -= static_cast<float>(kv.second) * s.freq + (s.pres != 0.0f ? s.pres : 0.0f);
-            }
-        }
+        strata::common::PenaltyConfig pcfg;
+        pcfg.repeat = s.rep;
+        pcfg.freq = s.freq;
+        pcfg.present = s.pres;
+        pcfg.last_n = s.last_n;
+        pcfg.from = std::max(0, s.pen_from);
+        std::vector<int> pen_scratch;
+        strata::common::apply_penalty_window(
+            lg, V, pcfg, reinterpret_cast<const int*>(hist.data()), static_cast<int>(hist.size()),
+            nullptr, 0, pen_scratch);
     }
     const int K = std::min(std::max(1, s.top_k), std::min(V, 128));
     std::vector<int> idx;
@@ -288,21 +299,15 @@ struct ParsedGen {
     bool no_ckpt = false; // ckpt=0: save no prompt-end checkpoint for this request and keep the slot's (a continuation pass)
 };
 
+inline int parse_int_lenient(const char* s, int fallback = 0) noexcept {
+    if (!s || !*s) return fallback;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    return (end == s) ? fallback : static_cast<int>(v);
+}
+
 inline bool parse_id_list(const std::string& s, std::vector<int32_t>& out, std::string& err) {
-    out.clear();
-    size_t p = 0;
-    while (p < s.size()) {
-        char* ee = nullptr;
-        long v = std::strtol(s.c_str() + p, &ee, 10);
-        if (ee == s.c_str() + p) {
-            err = "bad token id list";
-            return false;
-        }
-        out.push_back(static_cast<int32_t>(v));
-        p = static_cast<size_t>(ee - s.c_str());
-        if (p < s.size() && s[p] == ',') ++p;
-    }
-    return !out.empty();
+    return strata::common::parse_token_id_list<int32_t>(s, out, &err);
 }
 
 inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& err) {
@@ -320,7 +325,7 @@ inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& er
     size_t arg_idx = 1;
     if (r.cmd == "BGEN") {
         if (w.size() < 4) { err = "expected: BGEN <slot> <max_new> [k=v ...] <ids>"; return false; }
-        r.slot = std::atoi(w[1].c_str());
+        r.slot = parse_int_lenient(w[1].c_str(), 0);
         arg_idx = 2;
     } else if (r.cmd == "GENERATE") {
         if (w.size() < 4) { err = "expected: GENERATE <req_id> <max_new> [k=v ...] <ids>"; return false; }
@@ -370,8 +375,8 @@ inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& er
         else if (key == "hold") {
             size_t col = val.find(':');
             if (col != std::string::npos) {
-                r.s.hold_budget = std::atoi(val.substr(0, col).c_str());
-                r.s.hold_token_id = std::atoi(val.substr(col + 1).c_str());
+                r.s.hold_budget = parse_int_lenient(val.substr(0, col).c_str(), 0);
+                r.s.hold_token_id = parse_int_lenient(val.substr(col + 1).c_str(), 0);
             }
         } else if (key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") {
             continue;
@@ -392,13 +397,13 @@ inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& er
 // wrote into a freed stack frame (segmentation fault), in about 1 of 6 runs on every build.
 class ServeInput {
 public:
-    void start() {
+    void start(std::istream& in = std::cin) {
         auto st = st_;
-        std::thread([st] {
+        std::thread([st, in_ptr = &in] {
             std::string line;
-            while (std::getline(std::cin, line)) {
+            while (std::getline(*in_ptr, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line == "STOP") st->solo_stop.store(true);
+                if (line == "STOP") st->solo_stop.store(true, std::memory_order_release);
                 std::lock_guard<std::mutex> lk(st->m);
                 st->q.push_back(std::move(line));
                 st->cv.notify_one();
@@ -545,8 +550,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     // STRATA_INK_NO_CAND=1: always copy the full logit rows to the host (the old way) instead of the backend's candidate rows.
     const char* no_cand_env = std::getenv("STRATA_INK_NO_CAND");
     bool cand_ok = !(no_cand_env != nullptr && no_cand_env[0] == '1');
-    if (const char* e = std::getenv("STRATA_INK_PREFILL_CAP"); e && *e) prefill_cap = std::max(0, std::atoi(e));
-    else prefill_cap = backend.preferred_prefill_cap_with_decoders();   // 0 on every backend except one that opts in (HIP R9700 / Strix fast mode)
+    if (const char* e = std::getenv("STRATA_INK_PREFILL_CAP"); e && *e) {
+        prefill_cap = std::max(0, strata::platform::parse_env_int("STRATA_INK_PREFILL_CAP", 0));
+    } else {
+        prefill_cap = backend.preferred_prefill_cap_with_decoders();   // 0 on every backend except one that opts in (HIP R9700 / Strix fast mode)
+    }
     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
     // STRATA_INK_SPEC=block: measurement switch, greedy requests use the linear block-8 drafter + batch verify instead of the beam tree
     const char* spec_env = std::getenv("STRATA_INK_SPEC");
@@ -831,7 +839,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             return true;
         }
         if (line.rfind("BSTOP ", 0) == 0) {
-            int s = std::atoi(line.c_str() + 6);
+            int s = parse_int_lenient(line.c_str() + 6, -1);
             if (s >= 0 && s < P && reqs[s].active) reqs[s].cancelled = true;
             return true;
         }
@@ -849,7 +857,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             // BCO <slot> <ids>: pre-register coalesced prompt read into free slot
             size_t sp = line.find(' ', 4);
             if (sp != std::string::npos) {
-                int s = std::atoi(line.substr(4, sp - 4).c_str());
+                int s = parse_int_lenient(line.substr(4, sp - 4).c_str(), -1);
                 std::vector<int32_t> cids;
                 std::string cerr;
                 if (s >= 0 && s < P && !reqs[s].active && parse_id_list(line.substr(sp + 1), cids, cerr)) {

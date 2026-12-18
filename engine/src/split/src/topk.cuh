@@ -36,7 +36,7 @@ __global__ void __launch_bounds__(TOPK_THREADS) k_topk_rows(float* __restrict__ 
     }
     __syncthreads();
     // the TOPK_N-th highest key: four passes of 8 bits
-    __shared__ unsigned hist[256];
+    __shared__ alignas(16) unsigned hist[256];
     __shared__ unsigned prefix_s, want_s;
     unsigned prefix = 0, mask = 0, want = TOPK_N;
     for (int shift = 24; shift >= 0; shift -= 8) {
@@ -72,7 +72,7 @@ __global__ void __launch_bounds__(TOPK_THREADS) k_topk_rows(float* __restrict__ 
         __syncthreads();
     }
     // everything at or above the threshold, then sorted: (key desc, id asc) as one 64-bit key, descending
-    __shared__ unsigned long long cand[TOPK_CAP];
+    __shared__ alignas(16) unsigned long long cand[TOPK_CAP];
     __shared__ unsigned n_cand;
     for (int i = tid; i < TOPK_CAP; i += TOPK_THREADS) cand[i] = 0ull;
     if (tid == 0) n_cand = 0;
@@ -90,21 +90,28 @@ __global__ void __launch_bounds__(TOPK_THREADS) k_topk_rows(float* __restrict__ 
     if (wide) {   // block-uniform. The first TOPK_N of the sorted set are every key above the threshold
         // (TOPK_N - want of them) and the `want` lowest ids at it: those exactly, the ties taken in id order a chunk at a
         // time (a block-wide rank from each warp's ballot), stopping once `want` are in
-        __shared__ unsigned warp_n[TOPK_THREADS / 32];
+        __shared__ alignas(16) unsigned warp_n[TOPK_THREADS / 32];
         const int warp = tid >> 5;
         for (int i = tid; i < TOPK_CAP; i += TOPK_THREADS) cand[i] = 0ull;
         if (tid == 0) n_cand = 0;
         __syncthreads();
         for (int j = tid; j < n; j += TOPK_THREADS) {
             const unsigned k = tk_key(L[j]);
-            if (k > prefix) cand[atomicAdd(&n_cand, 1u)] = ((unsigned long long) k << 32) | (0xffffffffu - (unsigned) j);
+            if (k > prefix) {
+                const unsigned s = atomicAdd(&n_cand, 1u);
+                if (s < TOPK_CAP) cand[s] = ((unsigned long long) k << 32) | (0xffffffffu - (unsigned) j);
+            }
         }
         const unsigned base = TOPK_N - want;
         unsigned taken = 0;
         for (int jb = 0; jb < n && taken < want; jb += TOPK_THREADS) {
             const int j = jb + tid;
             const bool eq = j < n && tk_key(L[j]) == prefix;
+#if FNX_HIP
+            const unsigned bal = ::strata::core::wave32_ballot_segment(__ballot_sync(0xffffffffffffffffull, eq), warpSize, (unsigned) warp);
+#else
             const unsigned bal = __ballot_sync(0xffffffffu, eq);
+#endif
             if (lane == 0) warp_n[warp] = (unsigned) __popc(bal);
             __syncthreads();
             unsigned before = (unsigned) __popc(bal & ((1u << lane) - 1u)), total = 0;
@@ -112,7 +119,8 @@ __global__ void __launch_bounds__(TOPK_THREADS) k_topk_rows(float* __restrict__ 
                 before += w < warp ? warp_n[w] : 0u;
                 total += warp_n[w];
             }
-            if (eq && taken + before < want) cand[base + taken + before] = ((unsigned long long) prefix << 32) | (0xffffffffu - (unsigned) j);
+            if (eq && taken + before < want && base + taken + before < TOPK_CAP)
+                cand[base + taken + before] = ((unsigned long long) prefix << 32) | (0xffffffffu - (unsigned) j);
             taken += total;
             __syncthreads();   // warp_n read by every thread before the next chunk writes it
         }
@@ -136,8 +144,13 @@ __global__ void __launch_bounds__(TOPK_THREADS) k_topk_rows(float* __restrict__ 
     if (tid < TOPK_N) {
         const unsigned long long c = cand[tid];
         const int j = (int) (0xffffffffu - (unsigned) (c & 0xffffffffu));
-        out_i[row * TOPK_N + tid] = v0 + j;
-        out_v[row * TOPK_N + tid] = L[j];
+        if (j >= 0 && j < n) {
+            out_i[row * TOPK_N + tid] = v0 + j;
+            out_v[row * TOPK_N + tid] = L[j];
+        } else {
+            out_i[row * TOPK_N + tid] = -1;
+            out_v[row * TOPK_N + tid] = -INFINITY;
+        }
     }
 }
 

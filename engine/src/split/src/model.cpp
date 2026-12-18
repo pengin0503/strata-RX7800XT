@@ -5,6 +5,12 @@
 #include "memlock.hpp"
 #include "rope_gguf.hpp"
 
+#if __has_include("strata/quant/scalar_codecs.hpp")
+#include "strata/quant/scalar_codecs.hpp"
+#else
+#include "../../../include/strata/quant/scalar_codecs.hpp"
+#endif
+
 #include "store.hpp"
 #if FNX_HIP
 #include "hip/selftest_policy.hpp"
@@ -158,49 +164,11 @@ void check_cards() {
 #endif
 }
 
-float f16_to_f32(uint16_t h) {
-    const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
-    uint32_t u;
-    if (e == 0) {
-        if (m == 0) u = s << 31;
-        else {
-            int ee = 0;
-            uint32_t mm = m;
-            while (!(mm & 1024)) { mm <<= 1; --ee; }
-            u = (s << 31) | ((uint32_t) (ee + 127 - 14) << 23) | ((mm & 1023) << 13);
-        }
-    } else if (e == 31) u = (s << 31) | 0x7f800000u | (m << 13);
-    else u = (s << 31) | ((e + 112) << 23) | (m << 13);
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
+float f16_to_f32(uint16_t h) { return ::strata::quant::fp16_to_fp32(h); }
 
-uint16_t f32_to_f16(float x) {
-    uint32_t u;
-    std::memcpy(&u, &x, 4);
-    const uint32_t s = (u >> 16) & 0x8000u;
-    const int e = (int) ((u >> 23) & 0xff) - 127 + 15;
-    uint32_t m = u & 0x7fffffu;
-    if (e <= 0) {   // subnormal or zero in f16
-        if (e < -10) return (uint16_t) s;
-        m |= 0x800000u;
-        const int shift = 14 - e;
-        uint32_t h = m >> shift;
-        if ((m >> (shift - 1)) & 1u && ((m & ((1u << (shift - 1)) - 1)) || (h & 1u))) ++h;
-        return (uint16_t) (s | h);
-    }
-    if (e >= 31) return (uint16_t) (s | 0x7c00u);
-    uint32_t h = ((uint32_t) e << 10) | (m >> 13);
-    if ((m >> 12) & 1u && ((m & 0xfffu) || (h & 1u))) ++h;   // nearest, ties to even
-    return (uint16_t) (s | h);
-}
+uint16_t f32_to_f16(float x) { return ::strata::quant::fp32_to_fp16(x); }
 
-uint16_t f32_to_bf16(float x) {
-    uint32_t u;
-    std::memcpy(&u, &x, 4);
-    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
+uint16_t f32_to_bf16(float x) { return ::strata::quant::bf16_from_f32(x); }
 
 // an F32 tensor's first n values, read on the host
 const float* f32_data(const Tensor& t, size_t n) {
@@ -465,8 +433,7 @@ struct Up {
         for (size_t b = 0; b < n / 32; ++b) {
             float x[32], amax = 0.f;
             for (int j = 0; j < 32; ++j) {
-                const uint32_t u = (uint32_t) v[b * 32 + j] << 16;
-                std::memcpy(&x[j], &u, 4);
+                x[j] = ::strata::quant::f32_from_bf16(v[b * 32 + j]);
                 amax = std::max(amax, std::fabs(x[j]));
             }
             const float dd = amax / 127.0f, id = dd > 0.f ? 1.0f / dd : 0.f;
@@ -1156,9 +1123,9 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
                                      std::to_string(sg.ne[1]) + ", not the " + std::to_string(N) + " by 1 it reads");
         std::vector<float> h((size_t) (NEXP + 1) * N);
         const uint16_t* a = bf16_of(r);
-        for (size_t i = 0; i < (size_t) NEXP * N; ++i) { const uint32_t u = (uint32_t) a[i] << 16; std::memcpy(&h[i], &u, 4); }
+        for (size_t i = 0; i < (size_t) NEXP * N; ++i) h[i] = ::strata::quant::f32_from_bf16(a[i]);
         const uint16_t* b = bf16_of(sg);
-        for (size_t i = 0; i < (size_t) N; ++i) { const uint32_t u = (uint32_t) b[i] << 16; std::memcpy(&h[(size_t) NEXP * N + i], &u, 4); }
+        for (size_t i = 0; i < (size_t) N; ++i) h[(size_t) NEXP * N + i] = ::strata::quant::f32_from_bf16(b[i]);
         w.router = up.put<float>(h.data(), h.size() * 4);
     }
     w.wq = up.dense(up.rows(f["self_attn.q_proj.weight"], qrows_all));

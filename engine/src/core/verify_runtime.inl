@@ -37,8 +37,7 @@ void Verifier::pcie_balance_window(int64_t steps, int G) {
 }
 
 void Verifier::refresh_p2p_scatter_env() {
-    const char* p2p_scatter_env = std::getenv("STRATA_P2P_DECODE_SCATTER");
-    p2p_scatter_ = (p2p_scatter_env != nullptr && p2p_scatter_env[0] != '\0' && p2p_scatter_env[0] != '0');
+    p2p_scatter_ = ::strata::platform::env_bool("STRATA_P2P_DECODE_SCATTER", false);
 }
 
 void Verifier::set_plan_slot(int grp) {
@@ -247,7 +246,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
 }
 
 namespace { bool g_commit_async = false; }
-void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
+void Verifier::set_commit_async(bool on) { g_commit_async = on && !::strata::platform::env_flag("STRATA_COMMIT_SYNC"); }
 
 bool Verifier::commit(int n_keep, std::string& err) {
 #if defined(STRATA_GPU_METAL)

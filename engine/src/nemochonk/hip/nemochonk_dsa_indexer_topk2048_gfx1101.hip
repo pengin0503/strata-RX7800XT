@@ -28,6 +28,17 @@
 #include <cstdint>
 
 #include "gfx1101_rdna3_isa_primitives.cuh"
+#if __has_include("strata/gfx1101/arch_and_mem.cuh")
+#include "strata/gfx1101/arch_and_mem.cuh"
+#include "strata/gfx1101/wave32_dpp.cuh"
+#include "strata/gfx1101/fast_math_asm.cuh"
+#include "strata/gfx1101/quant_cvt.cuh"
+#else
+#include "../../../include/strata/gfx1101/arch_and_mem.cuh"
+#include "../../../include/strata/gfx1101/wave32_dpp.cuh"
+#include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#include "../../../include/strata/gfx1101/quant_cvt.cuh"
+#endif
 
 namespace strata::nemochonk::hip_gfx1101 {
 
@@ -107,16 +118,8 @@ __host__ __device__ __forceinline__ uint64_t dsa_idx_k_offset_bytes(
 // MALL-bypassing 128-bit load (dlc=1, glc=0, slc=0) for streaming cold FP8
 // indexer keys without polluting the 64 MiB Infinity Cache / MALL.
 __device__ __forceinline__ uint4 dsa_rdna3_global_load_b128_dlc(const void* addr) noexcept {
-  uint4 val;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  asm volatile("global_load_b128 %0, %1, off dlc"
-               : "=v"(val)
-               : "v"(addr)
-               : "memory");
-#else
-  val = *reinterpret_cast<const uint4*>(addr);
-#endif
-  return val;
+  const auto raw = strata::gfx1101::isa::global_load_b128_dlc(addr);
+  return make_uint4(raw.w0, raw.w1, raw.w2, raw.w3);
 }
 
 __device__ __forceinline__ void dsa_rdna3_waitcnt_vmcnt0() noexcept {
@@ -131,15 +134,7 @@ __device__ __forceinline__ void dsa_rdna3_waitcnt_lgkmcnt0() noexcept {
 
 // Single-instruction RDNA3 v_exp_f32: exp(x) = exp2(x * log2(e)).
 __device__ __forceinline__ float dsa_rdna3_exp_f32(float x) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  constexpr float kLog2E = 1.4426950408889634f;
-  const float scaled = x * kLog2E;
-  float out;
-  asm("v_exp_f32 %0, %1" : "=v"(out) : "v"(scaled));
-  return out;
-#else
-  return expf(x);
-#endif
+  return strata::gfx1101::math::exp_f32(x);
 }
 
 // ---------------------------------------------------------------------------
@@ -147,22 +142,8 @@ __device__ __forceinline__ float dsa_rdna3_exp_f32(float x) noexcept {
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t bits) {
-  const uint32_t sign = (static_cast<uint32_t>(bits) & 0x80U) << 24;
-  const uint32_t exp = (static_cast<uint32_t>(bits) >> 3) & 0x0FU;
-  const uint32_t mant = static_cast<uint32_t>(bits) & 0x07U;
-
-  if (exp == 0U) {
-    if (mant == 0U) {
-      return __uint_as_float(sign);
-    }
-    const float mag = static_cast<float>(mant) * (1.0f / 512.0f);
-    return __uint_as_float(sign | __float_as_uint(mag));
-  }
-  if (exp == 15U && mant == 7U) {
-    return 0.0f;
-  }
-  const uint32_t f32_bits = sign | ((exp + 120U) << 23) | (mant << 20);
-  return __uint_as_float(f32_bits);
+  return strata::gfx1101::math::sanitize_finite_f32(
+      strata::gfx1101::cvt::fp8_e4m3fn_to_f32(bits));
 }
 
 // ---------------------------------------------------------------------------
@@ -171,62 +152,22 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t bits) {
 
 // Wave32 sum: permlanex16 (old=0) + update_dpp (old=0) on gfx11.
 __device__ __forceinline__ float wave32_sum(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  v += __int_as_float(__builtin_amdgcn_permlanex16(
-      0, __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, false));
-  return v;
-#else
-  v += __shfl_xor(v, 16, static_cast<int>(kWaveSize));
-  v += __shfl_xor(v, 8, static_cast<int>(kWaveSize));
-  v += __shfl_xor(v, 4, static_cast<int>(kWaveSize));
-  v += __shfl_xor(v, 2, static_cast<int>(kWaveSize));
-  v += __shfl_xor(v, 1, static_cast<int>(kWaveSize));
-  return v;
-#endif
+  return strata::gfx1101::wave32::reduce_sum_f32<
+      32, strata::gfx1101::wave32::ReduceOrder::Desc>(v);
 }
 
-// Wave32 max: permlanex16 + update_dpp preserving old=-FLT_MAX on inactive lanes.
+// Wave32 max via canonical strata::gfx1101::wave32.
 __device__ __forceinline__ float wave32_max(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  const int neg_max = __float_as_int(-FLT_MAX);
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(
-      neg_max, __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(neg_max, __float_as_int(v), 0x168, 0xF, 0xF, false)));
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(neg_max, __float_as_int(v), 0x164, 0xF, 0xF, false)));
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(neg_max, __float_as_int(v), 0x162, 0xF, 0xF, false)));
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(neg_max, __float_as_int(v), 0x161, 0xF, 0xF, false)));
-  return v;
-#else
-  v = fmaxf(v, __shfl_xor(v, 16, static_cast<int>(kWaveSize)));
-  v = fmaxf(v, __shfl_xor(v, 8, static_cast<int>(kWaveSize)));
-  v = fmaxf(v, __shfl_xor(v, 4, static_cast<int>(kWaveSize)));
-  v = fmaxf(v, __shfl_xor(v, 2, static_cast<int>(kWaveSize)));
-  v = fmaxf(v, __shfl_xor(v, 1, static_cast<int>(kWaveSize)));
-  return v;
-#endif
+  return strata::gfx1101::wave32::reduce_max_f32<
+      strata::gfx1101::wave32::ReduceOrder::Desc>(v);
 }
 
-// Wave32 top-K threshold compaction rank via __ballot + __builtin_amdgcn_mbcnt_lo.
-// Returns this lane's exclusive compaction offset within the wave [0..wave_count-1],
-// and writes the total number of matching lanes in the wave to `wave_count`.
+// Wave32 top-K threshold compaction rank delegated to strata::gfx1101::wave32.
 __device__ __forceinline__ uint32_t wave32_ballot_compact_rank(
     bool pred,
     uint32_t& wave_count) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  const uint32_t mask = static_cast<uint32_t>(__ballot(pred));
-  wave_count = __popc(mask);
-  return __builtin_amdgcn_mbcnt_lo(mask, 0u);
-#else
-  const uint32_t mask = static_cast<uint32_t>(__ballot(pred) & 0xFFFFFFFFULL);
-  wave_count = __popc(mask);
-  const uint32_t lane = threadIdx.x & 31U;
-  const uint32_t lower_mask = (lane == 0U) ? 0U : ((1U << lane) - 1U);
-  return __popc(mask & lower_mask);
-#endif
+  return strata::gfx1101::wave32::ballot_compact_rank(
+      pred, static_cast<uint32_t>(threadIdx.x & 31U), &wave_count);
 }
 
 // ---------------------------------------------------------------------------

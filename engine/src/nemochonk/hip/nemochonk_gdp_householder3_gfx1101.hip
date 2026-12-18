@@ -8,6 +8,13 @@
 
 #include "../nemochonk_config.hpp"
 #include "gfx1101_rdna3_isa_primitives.cuh"
+#if __has_include("strata/gfx1101/wave32_dpp.cuh")
+#include "strata/gfx1101/wave32_dpp.cuh"
+#include "strata/gfx1101/fast_math_asm.cuh"
+#else
+#include "../../../include/strata/gfx1101/wave32_dpp.cuh"
+#include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#endif
 
 #if defined(__HIP_DEVICE_COMPILE__)
 #if defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE != 32)
@@ -33,7 +40,7 @@ static_assert(kGdpBlockThreads % kGfx1101WaveSize == 0 &&
                   kVColsPerWave * kGdpWavesPerBlock == static_cast<int>(kGdpVDim),
               "Wave32 workgroup tiling mismatch");
 
-__device__ __forceinline__ float sanitize_finite(float x) { return isfinite(x) ? x : 0.0f; }
+__device__ __forceinline__ float sanitize_finite(float x) { return strata::gfx1101::math::sanitize_finite_f32(x); }
 
 __device__ __forceinline__ float safe_softplus_f32(float x) {
   if (isnan(x)) return 0.0f;
@@ -56,7 +63,8 @@ __device__ __forceinline__ float safe_silu_f32(float z) {
 }
 
 __device__ __forceinline__ float wave32_reduce_sum(float v) {
-  return strata::gfx1101::isa::rdna3_wave32_dpp_sum_f32(v);
+  return strata::gfx1101::wave32::reduce_sum_f32<
+      32, strata::gfx1101::wave32::ReduceOrder::Asc>(v);
 }
 
 // Kernel 1: Depthwise causal conv4 recurrence [batch, channels] with 4-tap ring buffer.

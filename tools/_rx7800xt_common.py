@@ -296,7 +296,14 @@ class ThinkStreamParser:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            idx = int(item.get("index", 0))
+            raw_idx = item.get("index", 0)
+            if isinstance(raw_idx, bool):
+                idx = 0
+            else:
+                try:
+                    idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    idx = 0
             slot = self._tool_calls_by_index.setdefault(
                 idx,
                 {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},

@@ -89,10 +89,10 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
 #pragma unroll
                     for (int tt = 0; tt < TC; ++tt) {
                         if (t0 + tt >= T) break;
-                        int s = __dp4a(w[r].x, a[tt][0], 0);
-                        s = __dp4a(w[r].y, a[tt][1], s);
-                        s = __dp4a(w[r].z, a[tt][2], s);
-                        s = __dp4a(w[r].w, a[tt][3], s);
+                        int s = STRATA_DP4A(w[r].x, a[tt][0], 0);
+                        s = STRATA_DP4A(w[r].y, a[tt][1], s);
+                        s = STRATA_DP4A(w[r].z, a[tt][2], s);
+                        s = STRATA_DP4A(w[r].w, a[tt][3], s);
                         acc[r][t0 + tt] = fmaf(dw[r] * da[tt], (float) s, acc[r][t0 + tt]);
                     }
                 }
@@ -129,10 +129,10 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
             const float dw = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
 #pragma unroll
             for (int t = 0; t < T; ++t) {
-                int s = __dp4a(w.x, a[t][0], 0);
-                s = __dp4a(w.y, a[t][1], s);
-                s = __dp4a(w.z, a[t][2], s);
-                s = __dp4a(w.w, a[t][3], s);
+                int s = STRATA_DP4A(w.x, a[t][0], 0);
+                s = STRATA_DP4A(w.y, a[t][1], s);
+                s = STRATA_DP4A(w.z, a[t][2], s);
+                s = STRATA_DP4A(w.w, a[t][3], s);
                 acc[r][t] = fmaf(dw * da[t], (float) s, acc[r][t]);
             }
         }
@@ -143,8 +143,7 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             float v = acc[r][t];
-#pragma unroll
-            for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            v = ::strata::core::wave32_reduce_sum_f32(v);
             if (lane == 0 && row0 + r < rows) {
                 const int row = row0 + r, s = SEG ? q8s_seg(g, row) : 0;
                 q8s_pick(s, g.out[0], g.out[1], g.out[2])[(size_t) t * q8s_pick(s, g.stride[0], g.stride[1], g.stride[2]) + row -
@@ -182,7 +181,7 @@ template <int T> __device__ __forceinline__ void shexp_up_block(const ShexpUp& s
 // k_swiglu_stacked makes its split twin
 template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, int nbx) {
     __shared__ __align__(16) int8_t tq[T * SH_MAXF];
-    __shared__ float td[T * (SH_MAXF / 32)];
+    __shared__ alignas(16) float td[T * (SH_MAXF / 32)];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = s.ffs / 32;
     for (int it = warp; it < T * nb; it += blockDim.x / 32) {
         const int t = it / nb, b = it % nb;

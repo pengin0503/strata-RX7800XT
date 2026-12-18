@@ -1,6 +1,16 @@
 #pragma once
 
 #include "nemochonk_config.hpp"
+#if __has_include("strata/common/checked_io.hpp")
+#include "strata/common/checked_io.hpp"
+#else
+#include "../../include/strata/common/checked_io.hpp"
+#endif
+#if __has_include("strata/quant/scalar_codecs.hpp")
+#include "strata/quant/scalar_codecs.hpp"
+#else
+#include "../../include/strata/quant/scalar_codecs.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -31,73 +41,49 @@ struct QuantFormatSpec {
 };
 
 inline uint64_t checked_mul_u64(uint64_t a, uint64_t b, bool* overflow = nullptr) noexcept {
-  if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) {
+  uint64_t out = 0ULL;
+  if (!strata::common::checked_mul_u64(a, b, out)) {
     if (overflow) *overflow = true;
     return std::numeric_limits<uint64_t>::max();
   }
-  return a * b;
+  return out;
 }
 
 inline uint64_t checked_add_u64(uint64_t a, uint64_t b, bool* overflow = nullptr) noexcept {
-  if (a > std::numeric_limits<uint64_t>::max() - b) {
+  uint64_t out = 0ULL;
+  if (!strata::common::checked_add_u64(a, b, out)) {
     if (overflow) *overflow = true;
     return std::numeric_limits<uint64_t>::max();
   }
-  return a + b;
+  return out;
 }
 
 inline constexpr uint64_t ceil_div_u64_safe(uint64_t num, uint64_t den) noexcept {
   return (den == 0ULL) ? 0ULL : ((num / den) + ((num % den) != 0ULL ? 1ULL : 0ULL));
 }
 
-// Shared IEEE 754 binary16 / OCP MXFP4 E2M1 / E8M0 scalar codecs (single source of truth).
+// Shared IEEE 754 binary16 / OCP MXFP4 E2M1 / E8M0 scalar codecs delegated to strata::quant.
 inline constexpr std::array<float, 16> kSharedMxfp4E2M1Lut = {{
-    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    strata::quant::kMxfp4E2M1Lut[0],  strata::quant::kMxfp4E2M1Lut[1],
+    strata::quant::kMxfp4E2M1Lut[2],  strata::quant::kMxfp4E2M1Lut[3],
+    strata::quant::kMxfp4E2M1Lut[4],  strata::quant::kMxfp4E2M1Lut[5],
+    strata::quant::kMxfp4E2M1Lut[6],  strata::quant::kMxfp4E2M1Lut[7],
+    strata::quant::kMxfp4E2M1Lut[8],  strata::quant::kMxfp4E2M1Lut[9],
+    strata::quant::kMxfp4E2M1Lut[10], strata::quant::kMxfp4E2M1Lut[11],
+    strata::quant::kMxfp4E2M1Lut[12], strata::quant::kMxfp4E2M1Lut[13],
+    strata::quant::kMxfp4E2M1Lut[14], strata::quant::kMxfp4E2M1Lut[15],
 }};
 
 inline float decode_e8m0_scale_canonical(uint8_t e8m0) noexcept {
-  if (e8m0 == 255U) return 0.0f;
-  return std::ldexp(1.0f, static_cast<int>(e8m0) - 127);
+  return strata::quant::e8m0_to_fp32(e8m0);
 }
 
 inline float fp16_bits_to_f32_canonical(uint16_t h) noexcept {
-  const uint32_t sign = static_cast<uint32_t>(h & 0x8000U) << 16U;
-  const uint32_t exp = static_cast<uint32_t>(h & 0x7C00U) >> 10U;
-  const uint32_t mant = static_cast<uint32_t>(h & 0x03FFU);
-  if (exp == 0U) {
-    if (mant == 0U) return std::bit_cast<float>(sign);
-    const float val = std::ldexp(static_cast<float>(mant), -24);
-    return (sign != 0U) ? -val : val;
-  }
-  if (exp == 31U) {
-    return (mant == 0U) ? std::bit_cast<float>(sign | 0x7F800000U)
-                        : std::numeric_limits<float>::quiet_NaN();
-  }
-  return std::bit_cast<float>(sign | ((exp + 112U) << 23U) | (mant << 13U));
+  return strata::quant::fp16_to_fp32(h);
 }
 
 inline uint16_t f32_to_fp16_bits_canonical(float f) noexcept {
-  const uint32_t bits = std::bit_cast<uint32_t>(f);
-  const uint32_t sign = (bits >> 16U) & 0x8000U;
-  const uint32_t abs_bits = bits & 0x7FFFFFFFU;
-  if (abs_bits >= 0x47800000U) {
-    return static_cast<uint16_t>(sign | ((abs_bits > 0x7F800000U) ? 0x7E00U : 0x7BFFU));
-  }
-  if (abs_bits < 0x38800000U) {
-    const uint32_t exp = abs_bits >> 23U;
-    if (exp < 102U) return static_cast<uint16_t>(sign);
-    const uint32_t mant = (abs_bits & 0x007FFFFFU) | 0x00800000U;
-    const uint32_t shift = 113U - exp;
-    const uint32_t rounded = (mant + (uint32_t{1U} << (shift + 12U))) >> (shift + 13U);
-    return static_cast<uint16_t>(sign | rounded);
-  }
-  const uint32_t exp = ((abs_bits >> 23U) - 112U) << 10U;
-  const uint32_t mant = (abs_bits & 0x007FFFFFU) >> 13U;
-  const uint32_t rem = abs_bits & 0x00001FFFU;
-  uint32_t h = sign | exp | mant;
-  if (rem > 0x00001000U || (rem == 0x00001000U && (h & 1U) != 0U)) ++h;
-  return static_cast<uint16_t>(h);
+  return strata::quant::fp32_to_fp16(f);
 }
 
 // Computes packed byte footprint for `num_params` weights in a given QuantFormatSpec.

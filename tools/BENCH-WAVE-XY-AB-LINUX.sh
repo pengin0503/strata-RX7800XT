@@ -427,7 +427,7 @@ read_vram_used_bytes() {
   fi
   if command -v rocm-smi >/dev/null 2>&1; then
     local smi_val
-    smi_val="$(rocm-smi --showmeminfo vram 2>/dev/null | awk '/VRAM Total Used Memory \(B\):/ {print $NF; exit}')"
+    smi_val="$(rocm-smi --showmeminfo vram 2>/dev/null | awk '/VRAM Total Used Memory \(B\):/ {print $NF; exit}' || true)"
     if [[ "${smi_val}" =~ ^[0-9]+$ ]]; then
       echo "${smi_val}"
       return 0
@@ -644,7 +644,6 @@ build_strata_args() {
     --max-new "${GEN_TOKENS}"
     --greedy
     --stats
-    --stage-timing
   )
   if [[ -n "${MTP_PACKED_PATH}" ]]; then
     STRATA_ARGS+=(--mtp "${MTP_PACKED_PATH}" --spec "${SPEC_WINDOW}")

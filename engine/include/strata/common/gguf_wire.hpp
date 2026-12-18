@@ -1,0 +1,398 @@
+#ifndef STRATA_COMMON_GGUF_WIRE_HPP
+#define STRATA_COMMON_GGUF_WIRE_HPP
+
+// engine/include/strata/common/gguf_wire.hpp
+// Shared GGUF v2/v3 wire-format constants, value types, bounded binary cursor,
+// header reader, string reader, and value/array skipper.
+//
+// Pure C++17/20 header-only; zero GPU/CUDA/HIP dependencies.
+
+#if defined(__has_include)
+#if __has_include("strata/common/checked_io.hpp")
+#include "strata/common/checked_io.hpp"
+#else
+#include "checked_io.hpp"
+#endif
+#else
+#include "checked_io.hpp"
+#endif
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+
+namespace strata::common {
+
+// ============================================================================
+// GGUF v2/v3 Wire Constants & Value Types
+// ============================================================================
+
+inline constexpr uint32_t kGgufMagic = 0x46554747U;  // "GGUF" little-endian
+inline constexpr uint32_t kGgufMinSupportedVersion = 2U;
+inline constexpr uint32_t kGgufMaxSupportedVersion = 3U;
+inline constexpr uint64_t kGgufDefaultAlignment = 32ULL;
+inline constexpr uint64_t kGgufMaxAlignment = 1ULL << 20U;  // 1 MiB power-of-2 cap
+inline constexpr uint32_t kGgufMaxTensorDims = 8U;
+inline constexpr uint32_t kGgufMaxArrayDepth = 8U;
+
+enum class GgufValueType : uint32_t {
+  Uint8 = 0,
+  Int8 = 1,
+  Uint16 = 2,
+  Int16 = 3,
+  Uint32 = 4,
+  Int32 = 5,
+  Float32 = 6,
+  Bool = 7,
+  String = 8,
+  Array = 9,
+  Uint64 = 10,
+  Int64 = 11,
+  Float64 = 12,
+};
+
+inline constexpr bool is_valid_gguf_value_type(uint32_t raw) noexcept {
+  return raw <= static_cast<uint32_t>(GgufValueType::Float64);
+}
+
+inline constexpr uint64_t gguf_fixed_scalar_bytes(uint32_t vtype) noexcept {
+  switch (vtype) {
+    case 0U:
+    case 1U:
+    case 7U:
+      return 1ULL;
+    case 2U:
+    case 3U:
+      return 2ULL;
+    case 4U:
+    case 5U:
+    case 6U:
+      return 4ULL;
+    case 10U:
+    case 11U:
+    case 12U:
+      return 8ULL;
+    default:
+      return 0ULL;
+  }
+}
+
+inline constexpr uint64_t gguf_fixed_scalar_bytes(GgufValueType t) noexcept {
+  return gguf_fixed_scalar_bytes(static_cast<uint32_t>(t));
+}
+
+inline constexpr uint64_t min_bytes_for_gguf_value_type(GgufValueType t) noexcept {
+  switch (t) {
+    case GgufValueType::Uint8:
+    case GgufValueType::Int8:
+    case GgufValueType::Bool:
+      return 1ULL;
+    case GgufValueType::Uint16:
+    case GgufValueType::Int16:
+      return 2ULL;
+    case GgufValueType::Uint32:
+    case GgufValueType::Int32:
+    case GgufValueType::Float32:
+      return 4ULL;
+    case GgufValueType::Uint64:
+    case GgufValueType::Int64:
+    case GgufValueType::Float64:
+    case GgufValueType::String:  // minimum 8-byte length prefix
+      return 8ULL;
+    case GgufValueType::Array:   // minimum 4-byte elem_type + 8-byte count
+      return 12ULL;
+  }
+  return 1ULL;
+}
+
+struct GgufHeader {
+  uint32_t magic = 0U;
+  uint32_t version = 0U;
+  uint64_t tensor_count = 0ULL;
+  uint64_t kv_count = 0ULL;
+};
+
+struct GgufCursorLimits {
+  uint64_t max_string_bytes = 4ULL * 1024ULL * 1024ULL;
+  uint64_t max_array_elements = 1000000ULL;
+  uint64_t max_total_kv_bytes = 64ULL * 1024ULL * 1024ULL;
+  uint32_t max_array_depth = kGgufMaxArrayDepth;
+};
+
+// ============================================================================
+// Bounded Binary GGUF Stream Cursor (Overflow- and EOF-Checked)
+// ============================================================================
+
+class GgufCursor {
+ public:
+  GgufCursor(std::FILE* file,
+             uint64_t file_size,
+             const GgufCursorLimits& limits = GgufCursorLimits{}) noexcept
+      : file_(file), file_size_(file_size), limits_(limits) {}
+
+  uint64_t pos() const noexcept { return pos_; }
+  uint64_t file_size() const noexcept { return file_size_; }
+  uint64_t remaining() const noexcept { return file_size_ - pos_; }
+  const GgufCursorLimits& limits() const noexcept { return limits_; }
+
+  bool charge_kv_bytes(uint64_t n, std::string* err = nullptr) {
+    uint64_t next = 0ULL;
+    if (!checked_add_u64(kv_bytes_used_, n, next) || next > limits_.max_total_kv_bytes) {
+      if (err) *err = "GGUF metadata total size exceeds safety limit";
+      return false;
+    }
+    kv_bytes_used_ = next;
+    return true;
+  }
+
+  bool read_bytes(void* dst, size_t n, std::string* err = nullptr) {
+    const uint64_t n64 = static_cast<uint64_t>(n);
+    if (n64 > remaining()) {
+      if (err) *err = "unexpected EOF while reading GGUF binary stream";
+      return false;
+    }
+    if (n > 0U) {
+      if (!dst || !file_ || std::fread(dst, 1U, n, file_) != n) {
+        if (err) *err = "short read from GGUF file";
+        return false;
+      }
+    }
+    pos_ += n64;
+    return true;
+  }
+
+  bool skip_bytes(uint64_t n, std::string* err = nullptr) {
+    if (n > remaining()) {
+      if (err) *err = "unexpected EOF while skipping GGUF binary stream";
+      return false;
+    }
+    if (n == 0ULL) return true;
+    if (!file_ || n > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+      if (err) *err = "GGUF skip offset exceeds off_t range";
+      return false;
+    }
+#if defined(_WIN32)
+    if (_fseeki64(file_, static_cast<long long>(n), SEEK_CUR) != 0) {
+#else
+    if (::fseeko(file_, static_cast<off_t>(n), SEEK_CUR) != 0) {
+#endif
+      if (err) *err = "failed to seek forward in GGUF file";
+      return false;
+    }
+    pos_ += n;
+    return true;
+  }
+
+  bool read_u8(uint8_t& out, std::string* err = nullptr) {
+    return read_bytes(&out, 1U, err);
+  }
+
+  bool read_i8(int8_t& out, std::string* err = nullptr) {
+    uint8_t raw = 0U;
+    if (!read_u8(raw, err)) return false;
+    out = static_cast<int8_t>(raw);
+    return true;
+  }
+
+  bool read_u16(uint16_t& out, std::string* err = nullptr) {
+    std::array<uint8_t, 2> b{};
+    if (!read_bytes(b.data(), b.size(), err)) return false;
+    out = static_cast<uint16_t>(
+        static_cast<unsigned>(b[0]) | (static_cast<unsigned>(b[1]) << 8U));
+    return true;
+  }
+
+  bool read_i16(int16_t& out, std::string* err = nullptr) {
+    uint16_t raw = 0U;
+    if (!read_u16(raw, err)) return false;
+    out = static_cast<int16_t>(raw);
+    return true;
+  }
+
+  bool read_u32(uint32_t& out, std::string* err = nullptr) {
+    std::array<uint8_t, 4> b{};
+    if (!read_bytes(b.data(), b.size(), err)) return false;
+    out = static_cast<uint32_t>(b[0]) |
+          (static_cast<uint32_t>(b[1]) << 8U) |
+          (static_cast<uint32_t>(b[2]) << 16U) |
+          (static_cast<uint32_t>(b[3]) << 24U);
+    return true;
+  }
+
+  bool read_i32(int32_t& out, std::string* err = nullptr) {
+    uint32_t raw = 0U;
+    if (!read_u32(raw, err)) return false;
+    out = static_cast<int32_t>(raw);
+    return true;
+  }
+
+  bool read_u64(uint64_t& out, std::string* err = nullptr) {
+    std::array<uint8_t, 8> b{};
+    if (!read_bytes(b.data(), b.size(), err)) return false;
+    uint64_t v = 0ULL;
+    for (size_t i = 0U; i < 8U; ++i) {
+      v |= (static_cast<uint64_t>(b[i]) << (8U * i));
+    }
+    out = v;
+    return true;
+  }
+
+  bool read_i64(int64_t& out, std::string* err = nullptr) {
+    uint64_t raw = 0ULL;
+    if (!read_u64(raw, err)) return false;
+    out = static_cast<int64_t>(raw);
+    return true;
+  }
+
+  bool read_f32(float& out, std::string* err = nullptr) {
+    uint32_t bits = 0U;
+    if (!read_u32(bits, err)) return false;
+    std::memcpy(&out, &bits, sizeof(float));
+    return true;
+  }
+
+  bool read_f64(double& out, std::string* err = nullptr) {
+    uint64_t bits = 0ULL;
+    if (!read_u64(bits, err)) return false;
+    std::memcpy(&out, &bits, sizeof(double));
+    return true;
+  }
+
+  bool read_bool(bool& out, std::string* err = nullptr) {
+    uint8_t raw = 0U;
+    if (!read_u8(raw, err)) return false;
+    if (raw > 1U) {
+      if (err) *err = "invalid GGUF bool byte (expected 0 or 1)";
+      return false;
+    }
+    out = (raw == 1U);
+    return true;
+  }
+
+  bool read_header(GgufHeader& out, std::string* err = nullptr) {
+    out = GgufHeader{};
+    if (remaining() < 24ULL) {
+      if (err) *err = "GGUF file too small (< 24-byte header)";
+      return false;
+    }
+    if (!read_u32(out.magic, err)) return false;
+    if (out.magic != kGgufMagic) {
+      if (err) *err = "invalid GGUF magic (expected 'GGUF')";
+      return false;
+    }
+    if (!read_u32(out.version, err)) return false;
+    if (out.version < kGgufMinSupportedVersion ||
+        out.version > kGgufMaxSupportedVersion) {
+      if (err) *err = "unsupported GGUF version (expected v2 or v3)";
+      return false;
+    }
+    if (!read_u64(out.tensor_count, err) || !read_u64(out.kv_count, err)) {
+      return false;
+    }
+    return true;
+  }
+
+  bool read_string(std::string& out,
+                   bool charge_kv_budget = true,
+                   std::string* err = nullptr) {
+    uint64_t len = 0ULL;
+    if (!read_u64(len, err)) return false;
+    if (len > limits_.max_string_bytes) {
+      if (err) *err = "GGUF string length exceeds safety bound";
+      return false;
+    }
+    if (len > remaining()) {
+      if (err) *err = "GGUF string length exceeds remaining file bytes";
+      return false;
+    }
+    if (len > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+      if (err) *err = "GGUF string length exceeds addressable size_t";
+      return false;
+    }
+    if (charge_kv_budget) {
+      uint64_t billed_bytes = 0ULL;
+      if (!checked_add_u64(len, 8ULL, billed_bytes) || !charge_kv_bytes(billed_bytes, err)) {
+        if (err && err->empty()) *err = "GGUF string budget size overflow";
+        return false;
+      }
+    }
+    out.assign(static_cast<size_t>(len), '\0');
+    if (len > 0ULL && !read_bytes(out.data(), static_cast<size_t>(len), err)) {
+      out.clear();
+      return false;
+    }
+    return true;
+  }
+
+  bool skip_value(uint32_t vtype,
+                  uint32_t depth = 0U,
+                  std::string* err = nullptr) {
+    if (depth > limits_.max_array_depth) {
+      if (err) *err = "GGUF array nesting depth exceeds safety limit";
+      return false;
+    }
+    if (const uint64_t fixed = gguf_fixed_scalar_bytes(vtype); fixed > 0ULL) {
+      return skip_bytes(fixed, err);
+    }
+    if (vtype == static_cast<uint32_t>(GgufValueType::String)) {
+      uint64_t len = 0ULL;
+      if (!read_u64(len, err)) return false;
+      if (len > limits_.max_string_bytes) {
+        if (err) *err = "GGUF string length exceeds safety bound";
+        return false;
+      }
+      return skip_bytes(len, err);
+    }
+    if (vtype == static_cast<uint32_t>(GgufValueType::Array)) {
+      uint32_t elem_type = 0U;
+      uint64_t count = 0ULL;
+      if (!read_u32(elem_type, err) || !read_u64(count, err)) return false;
+      if (!is_valid_gguf_value_type(elem_type)) {
+        if (err) *err = "unknown GGUF array element value type";
+        return false;
+      }
+      if (count > limits_.max_array_elements) {
+        if (err) *err = "GGUF array element count exceeds safety bound";
+        return false;
+      }
+      if (const uint64_t fixed_elem = gguf_fixed_scalar_bytes(elem_type);
+          fixed_elem > 0ULL) {
+        uint64_t skip_n = 0ULL;
+        if (!checked_mul_u64(count, fixed_elem, skip_n)) {
+          if (err) *err = "GGUF array payload byte size overflow";
+          return false;
+        }
+        return skip_bytes(skip_n, err);
+      }
+      const uint64_t min_elem_bytes =
+          min_bytes_for_gguf_value_type(static_cast<GgufValueType>(elem_type));
+      uint64_t min_total_bytes = 0ULL;
+      if (!checked_mul_u64(count, min_elem_bytes, min_total_bytes) ||
+          min_total_bytes > remaining()) {
+        if (err) *err = "GGUF array payload exceeds remaining file bytes";
+        return false;
+      }
+      for (uint64_t i = 0ULL; i < count; ++i) {
+        if (!skip_value(elem_type, depth + 1U, err)) return false;
+      }
+      return true;
+    }
+    if (err) *err = "unknown GGUF value type";
+    return false;
+  }
+
+ private:
+  std::FILE* file_ = nullptr;
+  uint64_t file_size_ = 0ULL;
+  uint64_t pos_ = 0ULL;
+  uint64_t kv_bytes_used_ = 0ULL;
+  GgufCursorLimits limits_{};
+};
+
+}  // namespace strata::common
+
+#endif  // STRATA_COMMON_GGUF_WIRE_HPP

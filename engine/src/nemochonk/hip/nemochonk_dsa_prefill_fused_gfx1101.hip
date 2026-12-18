@@ -44,7 +44,17 @@
 #include <limits>
 #include <vector>
 
+#include <bit>
 #include "gfx1101_rdna3_isa_primitives.cuh"
+#if __has_include("strata/gfx1101/arch_and_mem.cuh")
+#include "strata/gfx1101/arch_and_mem.cuh"
+#include "strata/gfx1101/wave32_dpp.cuh"
+#include "strata/gfx1101/fast_math_asm.cuh"
+#else
+#include "../../../include/strata/gfx1101/arch_and_mem.cuh"
+#include "../../../include/strata/gfx1101/wave32_dpp.cuh"
+#include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#endif
 
 #ifdef __HIPCC__
 #include <hip/hip_runtime.h>
@@ -146,16 +156,9 @@ inline uint64_t compute_indexer_tiled_scratch_bytes(uint32_t q_tile_rows,
 
 // RDNA3 MALL-bypassing 128-bit load (dlc=1, glc=0, slc=0) for cold K/V tiles.
 __device__ __forceinline__ float4 prefill_rdna3_global_load_b128_dlc(const float* addr) noexcept {
-  float4 val;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  asm volatile("global_load_b128 %0, %1, off dlc"
-               : "=v"(val)
-               : "v"(addr)
-               : "memory");
-#else
-  val = *reinterpret_cast<const float4*>(addr);
-#endif
-  return val;
+  const auto raw = strata::gfx1101::isa::global_load_b128_dlc(addr);
+  return make_float4(std::bit_cast<float>(raw.w0), std::bit_cast<float>(raw.w1),
+                     std::bit_cast<float>(raw.w2), std::bit_cast<float>(raw.w3));
 }
 
 __device__ __forceinline__ void prefill_rdna3_waitcnt_vmcnt0() noexcept {
@@ -167,44 +170,17 @@ __device__ __forceinline__ void prefill_rdna3_waitcnt_vmcnt4() noexcept {
 
 // Single-instruction RDNA3 v_exp_f32: exp(x) = exp2(x * 1.4426950408889634f).
 __device__ __forceinline__ float prefill_rdna3_exp_f32(float x) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  constexpr float kLog2E = 1.4426950408889634f;
-  const float scaled = x * kLog2E;
-  float out;
-  asm("v_exp_f32 %0, %1" : "=v"(out) : "v"(scaled));
-  return out;
-#else
-  return expf(x);
-#endif
+  return strata::gfx1101::math::exp_f32(x);
 }
 
 __device__ __forceinline__ float prefill_wave32_sum(float v) {
-  // Active Wave32 mask = kPrefillWave32Mask (0xffffffffu).
   (void)kPrefillWave32Mask;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  v += __int_as_float(__builtin_amdgcn_permlanex16(
-      0, __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, false));
-  return v;
-#else
-  v += __shfl_xor(v, 16, static_cast<int>(kPrefillWaveSize));
-  v += __shfl_xor(v, 8, static_cast<int>(kPrefillWaveSize));
-  v += __shfl_xor(v, 4, static_cast<int>(kPrefillWaveSize));
-  v += __shfl_xor(v, 2, static_cast<int>(kPrefillWaveSize));
-  v += __shfl_xor(v, 1, static_cast<int>(kPrefillWaveSize));
-  return v;
-#endif
+  return strata::gfx1101::wave32::reduce_sum_f32<
+      32, strata::gfx1101::wave32::ReduceOrder::Desc>(v);
 }
 
 __device__ __forceinline__ float prefill_safe_silu(float x) {
-  if (x >= 0.0f) {
-    return x / (1.0f + prefill_rdna3_exp_f32(-x));
-  }
-  const float ex = prefill_rdna3_exp_f32(x);
-  return x * (ex / (1.0f + ex));
+  return strata::gfx1101::math::safe_silu_f32(x);
 }
 
 // Helper: find next valid sparse KV position in strided sequence [s_cursor, effective_k).

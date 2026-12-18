@@ -457,7 +457,7 @@ static void sync_cards() {
 }
 static int env_ctx(int need) {
     const char* c = std::getenv("FNX_MAX_CTX");
-    return std::max(c ? std::atoi(c) : 0, need);
+    return std::max(c ? static_cast<int>(std::strtol(c, nullptr, 10)) : 0, need);
 }
 static int lab_check(fnx::Model& m, int argc, char** argv) {
     const std::string mode = argv[2];
@@ -466,7 +466,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
     if (mode == "read") {
         if (argc < 4) { std::fprintf(stderr, "read needs N [N...]\n"); return 2; }
         for (int i = 3; i < argc; ++i) {
-            const int n = std::atoi(argv[i]);
+            const int n = static_cast<int>(std::strtol(argv[i], nullptr, 10));
             if (n < 1 || n > (int) toks.size()) { std::fprintf(stderr, "read: N in 1..%zu\n", toks.size()); return 2; }
             const auto te = std::chrono::steady_clock::now();
             fnx::Engine e(m, env_ctx(n + 1024), 1);
@@ -489,7 +489,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         // tokens, default 1,024), greedy, each once to warm up, then timed; then prose reasoning in the style of thinking
         // (N tokens) sampled as prod samples (serve/sfnx.json), since thinking is decoded so: seeds 1-5 summed. SAMPLES:
         // which of edit1, code1, prose2 to run (comma separated, default all), or code1s: new code sampled as prose2 is
-        const int n = argc > 3 ? std::atoi(argv[3]) : 1024, K = argc > 4 ? std::atoi(argv[4]) : 6, LK = argc > 5 ? std::atoi(argv[5]) : 15;
+        const int n = argc > 3 ? static_cast<int>(std::strtol(argv[3], nullptr, 10)) : 1024, K = argc > 4 ? static_cast<int>(std::strtol(argv[4], nullptr, 10)) : 6, LK = argc > 5 ? static_cast<int>(std::strtol(argv[5], nullptr, 10)) : 15;
         if (n < 1) { std::fprintf(stderr, "decode [N]: N >= 1\n"); return 2; }
         const std::string samples = argc > 6 ? argv[6] : "edit1,code1,prose2";
         auto wanted = [&](const std::string& name) { return ("," + samples + ",").find("," + name + ",") != std::string::npos; };
@@ -673,7 +673,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         // a lane: the plan's, or FNX_BATCH_FIXED), prod's sampling, seeds fixed: lanes take PROMPTS in turn (comma
         // separated ref/ names, default prose2,code1), N tokens each (default 512); each lane's prompt read first, then
         // windows until every lane is done. One warm-up run
-        const int nl = argc > 3 ? std::atoi(argv[3]) : 2, n = argc > 4 ? std::atoi(argv[4]) : 512;
+        const int nl = argc > 3 ? static_cast<int>(std::strtol(argv[3], nullptr, 10)) : 2, n = argc > 4 ? static_cast<int>(std::strtol(argv[4], nullptr, 10)) : 512;
         if (nl < 1 || nl > 6 || n < 1) { std::fprintf(stderr, "bdecode [LANES 1..6] [N >= 1] [PROMPTS]\n"); return 2; }
         const std::string names = argc > 5 ? argv[5] : "prose2,code1";
         if (fnx::batch_drafts() == fnx::BatchDrafts::off) { std::fprintf(stderr, "bdecode: set FNX_BATCH_DRAFTS (lookup or 1)\n"); return 2; }
@@ -763,7 +763,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
     }
     if (mode == "batch") {
         // tools/batch_check.sh's lanes: two long prompts (past 2,048 positions, so the QSA selection runs) and a short one
-        const int gen = argc > 3 ? std::atoi(argv[3]) : 64;
+        const int gen = argc > 3 ? static_cast<int>(std::strtol(argv[3], nullptr, 10)) : 64;
         if (gen < 1) { std::fprintf(stderr, "batch [GEN]: GEN >= 1\n"); return 2; }
         const fnx::Mtp mtp(m, MTP_RT, "data/draft_vocab_en.bin");
         fnx::Engine e(m, env_ctx(100000));
@@ -1014,7 +1014,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                   (int) fnx::env_int("FNX_LANES", 1));
     if (mode == "logits") {
         if (argc < 7) { std::fprintf(stderr, "logits needs PROMPT.bin CONT.lgr T OUT.lgr\n"); return 2; }
-        return run_logits(m, e, argv[3], argv[4], std::atoi(argv[5]), argv[6],
+        return run_logits(m, e, argv[3], argv[4], static_cast<int>(std::strtol(argv[5], nullptr, 10)), argv[6],
                           fnx::env_flag("FNX_PREFILL"));
     }
     if (mode == "mtp") {
@@ -1023,9 +1023,9 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         e.mtp_attach(mtp);
         const std::vector<int> prompt = ref_tokens(argv[4]);
         if (prompt.empty()) { std::fprintf(stderr, "mtp: empty prompt\n"); return 2; }
-        const int n_gen = std::atoi(argv[5]), K = std::atoi(argv[6]);
+        const int n_gen = static_cast<int>(std::strtol(argv[5], nullptr, 10)), K = static_cast<int>(std::strtol(argv[6], nullptr, 10));
         if (K < 1 || K + 1 > fnx::MAXT) { std::fprintf(stderr, "K: 1..%d\n", fnx::MAXT - 1); return 2; }
-        const int LK = argc > 8 ? std::atoi(argv[8]) : 0, LNG = 3;   // lookup drafts (0: off), n-gram length
+        const int LK = argc > 8 ? static_cast<int>(std::strtol(argv[8], nullptr, 10)) : 0, LNG = 3;   // lookup drafts (0: off), n-gram length
         if (LK < 0 || LK + 1 > fnx::MAXT) { std::fprintf(stderr, "LOOKUP_K: 0..%d\n", fnx::MAXT - 1); return 2; }
         // the prompt: all but its last token through the prompt path (the draft layer reading each row with the token
         // after it), then the last token through a window, the draft layer reading its row with the first generated.
@@ -1231,7 +1231,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             if (!(f >> word) || word != "generated:") { std::fprintf(stderr, "%s: not gen's output\n", argv[4]); return 2; }
             for (int t; f >> t;) ref.push_back(t);
         }
-        const int K = std::atoi(argv[5]);
+        const int K = static_cast<int>(std::strtol(argv[5], nullptr, 10));
         const double bad = argc > 6 ? std::atof(argv[6]) / 100.0 : 0.0;
         if (K < 0 || K + 1 > fnx::MAXT) { std::fprintf(stderr, "K: 0..%d\n", fnx::MAXT - 1); return 2; }
         std::vector<int> o, w;
@@ -1271,7 +1271,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         // (FNX_LANES >= L); medians of N windows each
         if (argc < 7) { std::fprintf(stderr, "bench_step needs L N C [step]\n"); return 2; }
         const bool step_only = argc > 7 && std::string(argv[7]) == "step";   // only batched windows of all L lanes
-        const int L = std::atoi(argv[4]), n = std::atoi(argv[5]), nc = std::atoi(argv[6]);
+        const int L = static_cast<int>(std::strtol(argv[4], nullptr, 10)), n = static_cast<int>(std::strtol(argv[5], nullptr, 10)), nc = static_cast<int>(std::strtol(argv[6], nullptr, 10));
         if (L < 1 || nc < 0) { std::fprintf(stderr, "bench_step: L >= 1, C >= 0\n"); return 2; }
         if (n < 2) { std::fprintf(stderr, "bench_step: N 2 or more (the first window captures the graph and is not timed)\n"); return 2; }
         std::vector<int> lanes{0};
@@ -1312,7 +1312,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         }
     } else if (mode == "bench") {
         if (argc < 6) { std::fprintf(stderr, "bench needs T N\n"); return 2; }
-        const int T = std::atoi(argv[4]), n = std::atoi(argv[5]);
+        const int T = static_cast<int>(std::strtol(argv[4], nullptr, 10)), n = static_cast<int>(std::strtol(argv[5], nullptr, 10));
         if (T < 1 || T > fnx::MAXT || n < 2) { std::fprintf(stderr, "bench: T in 1..%d, N >= 2\n", fnx::MAXT); return 2; }
         // FNX_BENCH_CTX=N: the windows at a context of N tokens (the prompt repeated, read through the prompt path)
         if (std::getenv("FNX_BENCH_CTX")) {
@@ -1351,7 +1351,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                     gm, gt);
     } else if (mode == "rows") {
         if (argc < 6) { std::fprintf(stderr, "rows needs T N\n"); return 2; }
-        const int T = std::atoi(argv[4]), n = std::atoi(argv[5]);
+        const int T = static_cast<int>(std::strtol(argv[4], nullptr, 10)), n = static_cast<int>(std::strtol(argv[5], nullptr, 10));
         if (T < 1 || T > fnx::MAXT || n < 2) { std::fprintf(stderr, "rows: T in 1..%d, N >= 2 (the first window captures the graph and is not timed)\n", fnx::MAXT); return 2; }
         std::vector<double> wall, gpu, launch, card[fnx::NCARD];
         wall.reserve((size_t) (n - 1)); gpu.reserve((size_t) (n - 1)); launch.reserve((size_t) (n - 1));
@@ -1375,7 +1375,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         std::printf(" ms\n");
     } else {   // gen
         if (argc < 5) { std::fprintf(stderr, "gen needs REF.bin N\n"); return 2; }
-        const int n = std::atoi(argv[4]);
+        const int n = static_cast<int>(std::strtol(argv[4], nullptr, 10));
         if (n < 2) { std::fprintf(stderr, "gen: N 2 or more\n"); return 2; }
         std::vector<int> o, w;
         for (size_t i = 0; i < toks.size(); i += fnx::MAXT) {

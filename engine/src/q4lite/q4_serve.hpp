@@ -22,6 +22,8 @@
 
 #include "q4_engine.hpp"
 #include "strata/core/format_agnostic_opt.hpp"
+#include "strata/common/sampling_primitives.hpp"
+#include "strata/common/serve_line_protocol.hpp"
 #include "strata/core/phase_sampling.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
@@ -127,89 +129,8 @@ inline strata::core::PhaseSamplingState env_phase_sampling() noexcept {
 
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// stdin on its own thread: STOP is seen while a request runs
-class LineInput {
-    static constexpr size_t kMaxSpareBytes = 4ULL * 1024 * 1024;
-    struct State {
-        std::atomic<bool> stop{false};
-        std::atomic<bool> has_lines{false};
-        std::atomic<bool> eof_flag{false};
-        std::mutex mutex;
-        std::condition_variable ready;
-        std::deque<std::string> lines;
-        std::string spare;   // 1-slot recycled line buffer to avoid per-request prompt string reallocations
-        bool eof = false;
-    };
-    std::shared_ptr<State> state_ = std::make_shared<State>();
-
-    static void recycle_locked(State& st, std::string& out) noexcept {
-        out.clear();
-        if (out.capacity() > st.spare.capacity() && out.capacity() <= kMaxSpareBytes) {
-            st.spare.swap(out);
-        }
-    }
-
-public:
-    std::atomic<bool>& stop = state_->stop;
-    void start() {
-        std::thread([state = state_] {
-            std::string line;
-            line.reserve(4096);
-            while (std::getline(std::cin, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line == "STOP") {
-                    state->stop.store(true, std::memory_order_relaxed);
-                    continue;
-                }
-                const bool quit = line == "QUIT";
-                {
-                    std::lock_guard<std::mutex> lk(state->mutex);
-                    state->lines.push_back(std::move(line));
-                    state->has_lines.store(true, std::memory_order_release);
-                    line.clear();
-                    if (state->spare.capacity() > 0) {
-                        line.swap(state->spare);
-                        line.clear();
-                    }
-                    state->ready.notify_one();
-                }
-                if (quit) break;
-            }
-            std::lock_guard<std::mutex> lk(state->mutex);
-            state->eof = true;
-            state->eof_flag.store(true, std::memory_order_release);
-            state->ready.notify_all();
-        }).detach();
-    }
-    bool try_next(std::string& out) {   // a line if one is waiting (never blocks; lock-free when queue is empty)
-        if (!state_->has_lines.load(std::memory_order_acquire)) return false;
-        std::lock_guard<std::mutex> lk(state_->mutex);
-        if (state_->lines.empty()) {
-            state_->has_lines.store(false, std::memory_order_release);
-            return false;
-        }
-        recycle_locked(*state_, out);
-        out = std::move(state_->lines.front());
-        state_->lines.pop_front();
-        state_->has_lines.store(!state_->lines.empty(), std::memory_order_release);
-        return true;
-    }
-    bool at_eof() {   // stdin is closed and every line was taken (lock-free while stdin is open)
-        if (!state_->eof_flag.load(std::memory_order_acquire)) return false;
-        std::lock_guard<std::mutex> lk(state_->mutex);
-        return state_->eof && state_->lines.empty();
-    }
-    bool next(std::string& out) {   // false at EOF with nothing left
-        std::unique_lock<std::mutex> lk(state_->mutex);
-        state_->ready.wait(lk, [this] { return !state_->lines.empty() || state_->eof; });
-        if (state_->lines.empty()) return false;
-        recycle_locked(*state_, out);
-        out = std::move(state_->lines.front());
-        state_->lines.pop_front();
-        state_->has_lines.store(!state_->lines.empty(), std::memory_order_release);
-        return true;
-    }
-};
+// stdin on its own thread: STOP is seen while a request runs (delegated to shared AsyncLineInput with lock-free has_lines/eof fast path).
+using LineInput = strata::common::AsyncLineInput;
 
 struct GenReq : SpecSampling {
     int max_new = 0;
@@ -227,29 +148,9 @@ struct GenReq : SpecSampling {
     }
 };
 
-inline int hex_digit(char c) noexcept {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-// a picture path as the protocol writes it: %20 is a space, %25 a percent sign (any %XX is decoded)
+// a picture path as the protocol writes it: %20 is a space, %25 a percent sign (delegated to shared pct_decode)
 inline std::string pct_decode(std::string_view s) {
-    std::string o;
-    o.reserve(s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size()) {
-            const int hi = hex_digit(s[i + 1]), lo = hex_digit(s[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                o += static_cast<char>((hi << 4) | lo);
-                i += 2;
-                continue;
-            }
-        }
-        o += s[i];
-    }
-    return o;
+    return strata::common::pct_decode(s);
 }
 
 // Zero-copy string_view parser for "GEN <max_new> [k=v ...] <ids>" (and BGEN/BCO tails).
@@ -431,31 +332,9 @@ inline int prefix_match_len(const std::vector<int>& resident, const std::vector<
     return common;
 }
 
-// Full-vocab NaN/Inf guard: bitmask exponent check (0x7F800000) catches every NaN and +/-Inf without stride blind spots.
+// Full-vocab NaN/Inf guard delegated to shared 4-way unrolled finite_logits.
 inline bool finite_row(const float* lg, int V) {
-    if (!lg || V <= 0) return false;
-    constexpr uint32_t kExpMask = 0x7F800000u;
-    uint32_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
-    int i = 0;
-    const int n4 = V & ~3;
-    for (; i < n4; i += 4) {
-        uint32_t u0, u1, u2, u3;
-        std::memcpy(&u0, lg + i, 4);
-        std::memcpy(&u1, lg + i + 1, 4);
-        std::memcpy(&u2, lg + i + 2, 4);
-        std::memcpy(&u3, lg + i + 3, 4);
-        b0 |= static_cast<uint32_t>((u0 & kExpMask) == kExpMask);
-        b1 |= static_cast<uint32_t>((u1 & kExpMask) == kExpMask);
-        b2 |= static_cast<uint32_t>((u2 & kExpMask) == kExpMask);
-        b3 |= static_cast<uint32_t>((u3 & kExpMask) == kExpMask);
-    }
-    uint32_t bad = b0 | b1 | b2 | b3;
-    for (; i < V; ++i) {
-        uint32_t u = 0;
-        std::memcpy(&u, lg + i, sizeof(u));
-        bad |= static_cast<uint32_t>((u & kExpMask) == kExpMask);
-    }
-    return bad == 0;
+    return V > 0 && strata::common::finite_logits(lg, static_cast<size_t>(V));
 }
 
 // greedy: the first index of the maximum.  Sampling: the top-k (<= 64, sorted by logit, ties by index), softmax(/T), the min_p and top-p cuts (the token that crosses is kept), renormalise, draw.
@@ -463,14 +342,7 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng, f
     if (!lg || V <= 0) return 0;
     const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
     if (eff_temp <= 0.0f) {
-        // Wave 10: register-held best_v avoids 248K redundant lg[best] reloads per greedy token (bit-identical, incl. NaN).
-        int best = 0;
-        float best_v = lg[0];
-        for (int i = 1; i < V; ++i) {
-            const float x = lg[i];
-            if (x > best_v) { best_v = x; best = i; }
-        }
-        return best;
+        return static_cast<int>(strata::common::argmax_logits(lg, static_cast<size_t>(V)));
     }
     const int K = std::min(std::max(1, q.top_k), 64);
     int idx[64]{};

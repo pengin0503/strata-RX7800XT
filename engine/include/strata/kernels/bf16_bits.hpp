@@ -58,4 +58,14 @@ STRATA_BF16_HD inline float f32_from_bf16(uint16_t h) {
     return f;
 }
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+/// Unpack four packed BF16 values from a 64-bit uint2 word into four FP32 floats.
+STRATA_BF16_HD inline void unpack_bf16x4(uint2 w, float out[4]) {
+    out[0] = f32_from_bf16(static_cast<uint16_t>(w.x & 0xFFFFu));
+    out[1] = f32_from_bf16(static_cast<uint16_t>(w.x >> 16));
+    out[2] = f32_from_bf16(static_cast<uint16_t>(w.y & 0xFFFFu));
+    out[3] = f32_from_bf16(static_cast<uint16_t>(w.y >> 16));
+}
+#endif
+
 }  // namespace strata::kernels

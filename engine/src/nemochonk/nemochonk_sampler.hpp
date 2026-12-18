@@ -2,6 +2,16 @@
 
 #include "nemochonk_config.hpp"
 
+#if defined(__has_include)
+#if __has_include("strata/common/sampling_primitives.hpp")
+#include "strata/common/sampling_primitives.hpp"
+#else
+#include "../../include/strata/common/sampling_primitives.hpp"
+#endif
+#else
+#include "../../include/strata/common/sampling_primitives.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -38,98 +48,10 @@ namespace strata::gfx1101::sampler {
 
 namespace strata::nemochonk {
 
-// Deterministic seeded PRNG (xoshiro256++, Blackman & Vigna) seeded via SplitMix64.
-// Reproducible across platforms with exact 53-bit double / 24-bit float uniform draws.
-class Xoshiro256PlusPlus {
- public:
-  explicit Xoshiro256PlusPlus(uint64_t seed = 0x9E3779B97F4A7C15ULL) { reseed(seed); }
+using strata::common::Xoshiro256PlusPlus;
 
-  void reseed(uint64_t seed) {
-    uint64_t x = seed;
-    for (size_t i = 0; i < 4; ++i) {
-      state_[i] = splitmix64(x);
-    }
-    if ((state_[0] | state_[1] | state_[2] | state_[3]) == 0ULL) {
-      state_[0] = 0x9E3779B97F4A7C15ULL;
-    }
-  }
-
-  uint64_t next_u64() {
-    const uint64_t result = rotl(state_[0] + state_[3], 23) + state_[0];
-    const uint64_t t = state_[1] << 17;
-
-    state_[2] ^= state_[0];
-    state_[3] ^= state_[1];
-    state_[1] ^= state_[2];
-    state_[0] ^= state_[3];
-
-    state_[2] ^= t;
-    state_[3] = rotl(state_[3], 45);
-    return result;
-  }
-
-  // Uniform double in [0.0, 1.0) with 53 bits of precision.
-  double next_uniform_double() {
-    constexpr double kInv2Pow53 = 1.0 / 9007199254740992.0; // 2^-53
-    return static_cast<double>(next_u64() >> 11) * kInv2Pow53;
-  }
-
-  // Uniform float in [0.0f, 1.0f) with 24 bits of precision.
-  float next_uniform_float() {
-    constexpr float kInv2Pow24 = 1.0f / 16777216.0f; // 2^-24
-    return static_cast<float>(next_u64() >> 40) * kInv2Pow24;
-  }
-
-  const std::array<uint64_t, 4>& state() const { return state_; }
-
- private:
-  static constexpr uint64_t rotl(uint64_t x, int k) {
-    return (x << k) | (x >> (64 - k));
-  }
-
-  static constexpr uint64_t splitmix64(uint64_t& x) {
-    uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-  }
-
-  std::array<uint64_t, 4> state_{};
-};
-
-// NaN/Inf-guarded argmax over raw logits.
-// - Ignores NaN entries.
-// - Prefers first +Inf if any +Inf exists.
-// - Ties break to the smallest token index for determinism.
-// - Returns 0 (and sets *out_has_valid = false) if empty or all NaN/-Inf.
-inline uint32_t argmax_logits(std::span<const float> logits, bool* out_has_valid = nullptr) {
-  if (logits.empty()) {
-    if (out_has_valid) *out_has_valid = false;
-    return 0U;
-  }
-
-  bool found = false;
-  uint32_t best_idx = 0U;
-  float best_val = -std::numeric_limits<float>::infinity();
-
-  for (size_t i = 0; i < logits.size(); ++i) {
-    const float v = logits[i];
-    if (std::isnan(v)) continue;
-    if (std::isinf(v) && v > 0.0f) {
-      if (out_has_valid) *out_has_valid = true;
-      return static_cast<uint32_t>(i);
-    }
-    if (!found || v > best_val) {
-      if (std::isfinite(v)) {
-        found = true;
-        best_val = v;
-        best_idx = static_cast<uint32_t>(i);
-      }
-    }
-  }
-
-  if (out_has_valid) *out_has_valid = found;
-  return best_idx;
+inline uint32_t argmax_logits(std::span<const float> logits, bool* out_has_valid = nullptr) noexcept {
+  return strata::common::argmax_logits(logits.data(), logits.size(), out_has_valid);
 }
 
 // Numerically stable softmax (NaN/Inf guarded) with temperature scaling.
@@ -707,228 +629,11 @@ class NemoChonkSampler {
   Wave32RadixSampleTelemetry last_gpu_resident_telemetry_{};
 };
 
-// Lightweight rolling n-gram repetition & reasoning-loop detector.
-// Detects:
-//   1. Exact token n-gram loops (e.g., "O le le le le le..." or repeated phrase cycles).
-//   2. Digit-normalized structural template loops (e.g., "CWE-204? CWE-205? CWE-206? ...").
-struct LoopDetectorConfig {
-  size_t token_window_size = 256;
-  size_t min_ngram_len = 1;
-  size_t max_ngram_len = 16;
-  uint32_t min_consecutive_repeats_unigram = 6; // n == 1 (e.g. "le le le le le le")
-  uint32_t min_consecutive_repeats_short = 4;   // n in [2, 3]
-  uint32_t min_consecutive_repeats_long = 3;    // n >= 4
-  uint32_t min_window_occurrences = 5;          // non-adjacent repeats in rolling window for n >= 3
-  size_t text_word_window_size = 128;
-  size_t max_template_ngram_len = 12;
-  uint32_t min_template_repeats = 4;            // digit-normalized template cycles (e.g. "CWE-<NUM>?")
-};
-
-struct LoopDetectionStatus {
-  bool loop_detected = false;
-  bool token_ngram_loop = false;
-  bool text_template_loop = false;
-  size_t detected_period = 0;
-  uint32_t repeat_count = 0;
-  std::string reason;
-};
-
-class RepetitionLoopDetector {
- public:
-  explicit RepetitionLoopDetector(LoopDetectorConfig cfg = {}) : cfg_(cfg) {}
-
-  void reset() {
-    token_window_.clear();
-    word_window_.clear();
-    pending_word_.clear();
-    last_status_ = {};
-  }
-
-  LoopDetectionStatus observe_token(uint32_t token_id) {
-    token_window_.push_back(token_id);
-    if (token_window_.size() > cfg_.token_window_size) {
-      token_window_.pop_front();
-    }
-    check_token_loops();
-    return last_status_;
-  }
-
-  LoopDetectionStatus observe_text(std::string_view piece) {
-    for (char ch : piece) {
-      const unsigned char uc = static_cast<unsigned char>(ch);
-      if (std::isalnum(uc) || ch == '_') {
-        pending_word_.push_back(ch);
-      } else {
-        commit_pending_word();
-      }
-    }
-    check_text_template_loops();
-    return last_status_;
-  }
-
-  // Flush any trailing partial word (useful at end-of-stream or turn boundaries).
-  LoopDetectionStatus flush_text() {
-    commit_pending_word();
-    check_text_template_loops();
-    return last_status_;
-  }
-
-  LoopDetectionStatus observe(uint32_t token_id, std::string_view piece) {
-    observe_token(token_id);
-    if (!piece.empty()) {
-      observe_text(piece);
-    }
-    return last_status_;
-  }
-
-  const LoopDetectionStatus& last_status() const { return last_status_; }
-
- private:
-  static std::string normalize_word(std::string_view raw) {
-    std::string out;
-    out.reserve(raw.size());
-    bool in_digits = false;
-    for (char ch : raw) {
-      const unsigned char uc = static_cast<unsigned char>(ch);
-      if (std::isdigit(uc)) {
-        if (!in_digits) {
-          out.push_back('#');
-          in_digits = true;
-        }
-      } else {
-        in_digits = false;
-        out.push_back(static_cast<char>(std::tolower(uc)));
-      }
-    }
-    return out;
-  }
-
-  void commit_pending_word() {
-    if (pending_word_.empty()) return;
-    word_window_.push_back(normalize_word(pending_word_));
-    pending_word_.clear();
-    if (word_window_.size() > cfg_.text_word_window_size) {
-      word_window_.pop_front();
-    }
-  }
-
-  uint32_t consecutive_threshold_for(size_t period) const {
-    if (period <= 1U) return cfg_.min_consecutive_repeats_unigram;
-    if (period <= 3U) return cfg_.min_consecutive_repeats_short;
-    return cfg_.min_consecutive_repeats_long;
-  }
-
-  void check_token_loops() {
-    const size_t sz = token_window_.size();
-    const size_t max_n = std::min(cfg_.max_ngram_len, sz / 2U);
-
-    // 1. Consecutive trailing n-gram repetition check.
-    for (size_t n = std::max<size_t>(1U, cfg_.min_ngram_len); n <= max_n; ++n) {
-      const uint32_t needed = consecutive_threshold_for(n);
-      if (sz < n * needed) continue;
-
-      uint32_t repeats = 1;
-      while (sz >= n * (repeats + 1U)) {
-        bool match = true;
-        const size_t base_a = sz - n;
-        const size_t base_b = sz - n * (repeats + 1U);
-        for (size_t j = 0; j < n; ++j) {
-          if (token_window_[base_a + j] != token_window_[base_b + j]) {
-            match = false;
-            break;
-          }
-        }
-        if (!match) break;
-        ++repeats;
-      }
-
-      if (repeats >= needed) {
-        last_status_.loop_detected = true;
-        last_status_.token_ngram_loop = true;
-        last_status_.detected_period = n;
-        last_status_.repeat_count = repeats;
-        last_status_.reason = "Consecutive token " + std::to_string(n) + "-gram repeated " +
-                              std::to_string(repeats) + " times.";
-        return;
-      }
-    }
-
-    // 2. Non-adjacent rolling-window n-gram frequency check (n >= 3).
-    const size_t freq_min_n = std::max<size_t>(3U, cfg_.min_ngram_len);
-    for (size_t n = freq_min_n; n <= std::min(cfg_.max_ngram_len, sz); ++n) {
-      if (sz < n * cfg_.min_window_occurrences) continue;
-      uint32_t count = 1;
-      const size_t tail_start = sz - n;
-      size_t pos = 0;
-      while (pos + n <= tail_start) {
-        bool match = true;
-        for (size_t j = 0; j < n; ++j) {
-          if (token_window_[pos + j] != token_window_[tail_start + j]) {
-            match = false;
-            break;
-          }
-        }
-        if (match) {
-          ++count;
-          pos += n; // non-overlapping count
-        } else {
-          ++pos;
-        }
-      }
-      if (count >= cfg_.min_window_occurrences) {
-        last_status_.loop_detected = true;
-        last_status_.token_ngram_loop = true;
-        last_status_.detected_period = n;
-        last_status_.repeat_count = count;
-        last_status_.reason = "Token " + std::to_string(n) + "-gram recurred " +
-                              std::to_string(count) + " times in rolling window.";
-        return;
-      }
-    }
-  }
-
-  void check_text_template_loops() {
-    const size_t sz = word_window_.size();
-    const size_t max_n = std::min(cfg_.max_template_ngram_len, sz / 2U);
-
-    for (size_t n = 1; n <= max_n; ++n) {
-      const uint32_t needed =
-          (n == 1U) ? cfg_.min_consecutive_repeats_unigram : cfg_.min_template_repeats;
-      if (sz < n * needed) continue;
-
-      uint32_t repeats = 1;
-      while (sz >= n * (repeats + 1U)) {
-        bool match = true;
-        const size_t base_a = sz - n;
-        const size_t base_b = sz - n * (repeats + 1U);
-        for (size_t j = 0; j < n; ++j) {
-          if (word_window_[base_a + j] != word_window_[base_b + j]) {
-            match = false;
-            break;
-          }
-        }
-        if (!match) break;
-        ++repeats;
-      }
-
-      if (repeats >= needed) {
-        last_status_.loop_detected = true;
-        last_status_.text_template_loop = true;
-        last_status_.detected_period = n;
-        last_status_.repeat_count = repeats;
-        last_status_.reason = "Normalized text template (period " + std::to_string(n) +
-                              ") repeated " + std::to_string(repeats) + " times.";
-        return;
-      }
-    }
-  }
-
-  LoopDetectorConfig cfg_{};
-  std::deque<uint32_t> token_window_;
-  std::deque<std::string> word_window_;
-  std::string pending_word_;
-  LoopDetectionStatus last_status_{};
-};
+// Lightweight rolling n-gram repetition & reasoning-loop detector delegated to
+// strata/common/sampling_primitives.hpp.
+using strata::common::LoopDetectorConfig;
+using strata::common::LoopDetectionStatus;
+using strata::common::RepetitionLoopDetector;
 
 // [THINK] token-budget warning tracker.
 // Monitors tokens consumed inside [THINK]...[/THINK] against SamplingConfig::max_tokens so the

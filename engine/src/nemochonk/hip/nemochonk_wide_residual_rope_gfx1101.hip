@@ -22,6 +22,14 @@
 
 #include "../nemochonk_config.hpp"
 
+#if __has_include("strata/gfx1101/wave32_dpp.cuh")
+#include "strata/gfx1101/wave32_dpp.cuh"
+#include "strata/gfx1101/fast_math_asm.cuh"
+#else
+#include "../../../include/strata/gfx1101/wave32_dpp.cuh"
+#include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#endif
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #define NC_WR_HD __host__ __device__ __forceinline__
@@ -67,80 +75,35 @@ NC_WR_HD bool nemochonk_wr_isfinite_f32(float x) {
 }
 
 NC_WR_HD float nemochonk_wr_sanitize_f32(float x) {
-  return nemochonk_wr_isfinite_f32(x) ? x : 0.0f;
+  return strata::gfx1101::math::sanitize_finite_f32(x);
 }
 
 // Single-instruction RDNA 3 inverse square root (`v_rsq_f32`) for RMSNorm / QK-norm.
 // Guards non-positive/non-finite inputs to avoid NaN/Inf propagation.
 NC_WR_HD float rdna3_rsq_f32(float x) {
   const float safe_x = (nemochonk_wr_isfinite_f32(x) && x > 0.0f) ? x : kWideResDefaultRmsEps;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  float inv = 0.0f;
-  __asm__ volatile("v_rsq_f32 %0, %1" : "=v"(inv) : "v"(safe_x));
-  return inv;
-#elif defined(__HIP_DEVICE_COMPILE__)
-  return rsqrtf(safe_x);
-#else
-  return 1.0f / std::sqrt(safe_x);
-#endif
+  return strata::gfx1101::math::rsq_f32(safe_x);
 }
 
 // Converts an FP32 radian angle to RDNA 3 turns: turns = angle * (1 / (2*pi)).
 NC_WR_HD float rdna3_angle_f32_to_turns(float angle_rad) {
-  return nemochonk_wr_sanitize_f32(angle_rad) * kRdna3InvTwoPiF32;
+  return strata::gfx1101::math::angle_f32_to_turns(angle_rad);
 }
 
 // Range-reduces a 1M-context FP64 radian angle to fractional turns in [0.0f, 1.0f)
 // so v_sin_f32 / v_cos_f32 retain full 24-bit mantissa phase precision at pos = 1,048,576.
 NC_WR_HD float rdna3_angle_f64_to_frac_turns(double angle_rad) {
-#if defined(__HIP_DEVICE_COMPILE__)
-  if (!isfinite(angle_rad)) {
-    return 0.0f;
-  }
-  const double raw_turns = angle_rad * kRdna3InvTwoPiF64;
-  return static_cast<float>(raw_turns - floor(raw_turns));
-#else
-  if (!std::isfinite(angle_rad)) {
-    return 0.0f;
-  }
-  const double raw_turns = angle_rad * kRdna3InvTwoPiF64;
-  return static_cast<float>(raw_turns - std::floor(raw_turns));
-#endif
+  return strata::gfx1101::math::angle_f64_to_frac_turns(angle_rad);
 }
 
 // Single-instruction RDNA 3 transcendental sin/cos taking normalized turns (`angle / (2*pi)`).
 NC_WR_HD void rdna3_sincos_turns_f32(float turns, float& out_sin, float& out_cos) {
-  float safe_turns = nemochonk_wr_sanitize_f32(turns);
-#if defined(__HIP_DEVICE_COMPILE__)
-  safe_turns -= floorf(safe_turns);
-#else
-  safe_turns -= std::floor(safe_turns);
-#endif
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  float s = 0.0f;
-  float c = 1.0f;
-  __asm__ volatile("v_sin_f32 %0, %1" : "=v"(s) : "v"(safe_turns));
-  __asm__ volatile("v_cos_f32 %0, %1" : "=v"(c) : "v"(safe_turns));
-  out_sin = s;
-  out_cos = c;
-#elif defined(__HIP_DEVICE_COMPILE__)
-  const double rad = static_cast<double>(safe_turns) * kRdna3TwoPiF64;
-  double sd = 0.0;
-  double cd = 1.0;
-  sincos(rad, &sd, &cd);
-  out_sin = static_cast<float>(sd);
-  out_cos = static_cast<float>(cd);
-#else
-  const double rad = static_cast<double>(safe_turns) * kRdna3TwoPiF64;
-  out_sin = static_cast<float>(std::sin(rad));
-  out_cos = static_cast<float>(std::cos(rad));
-#endif
+  strata::gfx1101::math::sincos_turns_f32(turns, out_sin, out_cos);
 }
 
 // Convenience RDNA 3 RoPE sin/cos helper from FP32 radians using exact turns normalization.
 NC_WR_HD void rdna3_sincos_rad_f32(float angle_rad, float& out_sin, float& out_cos) {
-  const float turns = rdna3_angle_f32_to_turns(angle_rad);
-  rdna3_sincos_turns_f32(turns, out_sin, out_cos);
+  strata::gfx1101::math::sincos_rad_f32(angle_rad, out_sin, out_cos);
 }
 
 #ifdef __HIP_PLATFORM_AMD__
@@ -153,37 +116,14 @@ NC_WR_HD void rdna3_sincos_rad_f32(float angle_rad, float& out_sin, float& out_c
 // On RDNA 3 (__GFX11__), uses __builtin_amdgcn_permlanex16 + safe __builtin_amdgcn_update_dpp
 // (old=0, bound_ctrl=true). NEVER uses raw __builtin_amdgcn_mov_dpp.
 NC_WR_DEV float nemochonk_wr_wave32_sum_f32(float val) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  val += __int_as_float(__builtin_amdgcn_permlanex16(
-      0, __float_as_int(val), 0x76543210u, 0xfedcba98u, false, false));
-  val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x168, 0xF, 0xF, true));
-  val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x164, 0xF, 0xF, true));
-  val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x162, 0xF, 0xF, true));
-  val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x161, 0xF, 0xF, true));
-  return val;
-#else
-  val += __shfl_xor(val, 16, static_cast<int>(kWideResWave32Size));
-  val += __shfl_xor(val, 8, static_cast<int>(kWideResWave32Size));
-  val += __shfl_xor(val, 4, static_cast<int>(kWideResWave32Size));
-  val += __shfl_xor(val, 2, static_cast<int>(kWideResWave32Size));
-  val += __shfl_xor(val, 1, static_cast<int>(kWideResWave32Size));
-  return val;
-#endif
+  return strata::gfx1101::wave32::reduce_sum_f32<
+      32, strata::gfx1101::wave32::ReduceOrder::Desc>(val);
 }
 
 // Zero-LDS 8-lane sub-wave butterfly sum reduction (offsets 4 -> 2 -> 1) for the 8 wave partials.
 NC_WR_DEV float nemochonk_wr_wave32_sum8_f32(float val) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x164, 0xF, 0xF, true));
-  val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x162, 0xF, 0xF, true));
-  val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x161, 0xF, 0xF, true));
-  return val;
-#else
-  val += __shfl_xor(val, 4, static_cast<int>(kWideResWave32Size));
-  val += __shfl_xor(val, 2, static_cast<int>(kWideResWave32Size));
-  val += __shfl_xor(val, 1, static_cast<int>(kWideResWave32Size));
-  return val;
-#endif
+  return strata::gfx1101::wave32::reduce_sum_f32<
+      8, strata::gfx1101::wave32::ReduceOrder::Desc>(val);
 }
 
 // ---------------------------------------------------------------------------

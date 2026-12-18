@@ -35,6 +35,18 @@
 
 #include "../nemochonk_config.hpp"
 
+#if __has_include("strata/gfx1101/arch_and_mem.cuh")
+#include "strata/gfx1101/arch_and_mem.cuh"
+#include "strata/gfx1101/wave32_dpp.cuh"
+#include "strata/gfx1101/fast_math_asm.cuh"
+#include "strata/gfx1101/quant_cvt.cuh"
+#else
+#include "../../../include/strata/gfx1101/arch_and_mem.cuh"
+#include "../../../include/strata/gfx1101/wave32_dpp.cuh"
+#include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#include "../../../include/strata/gfx1101/quant_cvt.cuh"
+#endif
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #define NC_BF16_HD __host__ __device__ __forceinline__
@@ -199,18 +211,11 @@ NC_BF16_HD float bits_u32_to_float(uint32_t u) {
 }
 
 NC_BF16_HD bf16_t f32_to_bf16_rne(float x) {
-  const uint32_t u = float_to_bits_u32(x);
-  if ((u & 0x7fffffffu) > 0x7f800000u) {
-    // Preserve NaN payload and force quiet NaN bit.
-    return static_cast<bf16_t>((u >> 16u) | 0x0040u);
-  }
-  const uint32_t lsb = (u >> 16u) & 1u;
-  const uint32_t rounding_bias = 0x00007fffu + lsb;
-  return static_cast<bf16_t>((u + rounding_bias) >> 16u);
+  return strata::gfx1101::cvt::f32_to_bf16_rne(x);
 }
 
 NC_BF16_HD float bf16_to_f32(bf16_t b) {
-  return bits_u32_to_float(static_cast<uint32_t>(b) << 16u);
+  return strata::gfx1101::cvt::bf16_to_f32(b);
 }
 
 NC_BF16_HD bool is_finite_f32(float x) {
@@ -286,21 +291,11 @@ NC_BF16_HD float fmin_f32(float a, float b) {
 }
 
 NC_BF16_HD float sanitize_finite_f32(float x) {
-  return is_finite_f32(x) ? x : 0.0f;
+  return strata::gfx1101::math::sanitize_finite_f32(x);
 }
 
 NC_BF16_HD float safe_sigmoid_f32(float z) {
-  if (is_nan_f32(z)) {
-    return 0.5f;
-  }
-  if (!is_finite_f32(z)) {
-    return (z > 0.0f) ? 1.0f : 0.0f;
-  }
-  if (z >= 0.0f) {
-    return 1.0f / (1.0f + exp_f32(-z));
-  }
-  const float ez = exp_f32(z);
-  return ez / (1.0f + ez);
+  return strata::gfx1101::math::safe_sigmoid_f32(z);
 }
 
 NC_BF16_HD float safe_silu_f32(float z) {
@@ -336,15 +331,7 @@ NC_BF16_HD float apply_gate_unary_f32(float z, GateUnaryOp op) {
 // Guards non-positive/non-finite inputs to avoid NaN/Inf propagation.
 NC_BF16_HD float rdna3_rsq_f32(float var) {
   const float safe_var = (is_finite_f32(var) && var > 0.0f) ? var : kBf16DefaultRmsEps;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  float inv = 0.0f;
-  __asm__ volatile("v_rsq_f32 %0, %1" : "=v"(inv) : "v"(safe_var));
-  return inv;
-#elif defined(__HIP_DEVICE_COMPILE__)
-  return rsqrtf(safe_var);
-#else
-  return 1.0f / sqrt_f32(safe_var);
-#endif
+  return strata::gfx1101::math::rsq_f32(safe_var);
 }
 
 struct PackedF32x2 {
@@ -354,9 +341,7 @@ struct PackedF32x2 {
 
 // Packs two FP32 values into a 32-bit BF16x2 word using IEEE-754 RNE rounding.
 NC_BF16_HD uint32_t pack_bf16x2_rne(float lo, float hi) {
-  const uint32_t b0 = static_cast<uint32_t>(f32_to_bf16_rne(lo));
-  const uint32_t b1 = static_cast<uint32_t>(f32_to_bf16_rne(hi));
-  return b0 | (b1 << 16u);
+  return strata::gfx1101::cvt::pack_bf16x2_rne(lo, hi);
 }
 
 // Paired FP32 gated RMSNorm scaling (enables RDNA 3 dual-issue VALU pairing while
@@ -400,28 +385,8 @@ NC_BF16_HD uint32_t packed_gated_norm_scale_bf16x2(
 // (row_xmask:1,2,4,8 with bound_ctrl=true) + Wave32 cross-16 shuffle.
 // Zero LDS, zero barriers, identical reduction tree order on every launch.
 NC_BF16_DEV float wave32_dpp_reduce_sum_f32(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  // Stage 1..4: intra-row16 XOR butterfly via safe RDNA 3 __builtin_amdgcn_update_dpp
-  // (row_xmask 1, 2, 4, 8, old=0, bound_ctrl=true; zero LDS, zero barriers; NEVER mov_dpp).
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, false));
-  // Stage 5: cross-half16 exchange across Wave32 via v_permlanex16_b32 (old=0, zero LDS).
-  v += __int_as_float(__builtin_amdgcn_permlanex16(
-      0, __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-  return v;
-#elif defined(__HIP_DEVICE_COMPILE__)
-  // Fallback for non-GFX11 HIP targets.
-  v += __shfl_xor(v, 1, static_cast<int>(kBf16Wave32Size));
-  v += __shfl_xor(v, 2, static_cast<int>(kBf16Wave32Size));
-  v += __shfl_xor(v, 4, static_cast<int>(kBf16Wave32Size));
-  v += __shfl_xor(v, 8, static_cast<int>(kBf16Wave32Size));
-  v += __shfl_xor(v, 16, static_cast<int>(kBf16Wave32Size));
-  return v;
-#else
-  return v;
-#endif
+  return strata::gfx1101::wave32::reduce_sum_f32<
+      32, strata::gfx1101::wave32::ReduceOrder::Asc>(v);
 }
 #endif
 

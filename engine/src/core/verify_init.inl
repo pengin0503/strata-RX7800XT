@@ -30,17 +30,14 @@ inline cudaError_t verify_init_sync_stream(cudaStream_t cs) noexcept {
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 inline bool verify_init_piped_concurrent_prio() noexcept {
-    const char* pc = std::getenv("STRATA_PIPED_CONCURRENT");
-    const char* pp = std::getenv("STRATA_PIPED_CONCURRENT_PRIO");
-    return (pc != nullptr && verify_init_parse_long(pc, 0) != 0) &&
-           (pp == nullptr || verify_init_parse_long(pp, 1) != 0);
+    return (::strata::platform::parse_env_int("STRATA_PIPED_CONCURRENT", 0) != 0) &&
+           (::strata::platform::parse_env_int("STRATA_PIPED_CONCURRENT_PRIO", 1) != 0);
 }
 #endif
 
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 inline bool verify_init_copy_hip_prio() noexcept {
-    const char* cp = std::getenv("STRATA_COPY_HIP_PRIO");
-    return cp != nullptr && verify_init_parse_long(cp, 0) != 0;
+    return ::strata::platform::parse_env_int("STRATA_COPY_HIP_PRIO", 0) != 0;
 }
 #endif
 }  // namespace
@@ -863,7 +860,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
 
     // ---- compute arena-resident optional feature flags dynamically before carving so all scratch buffers coalesce into arena_
-    prof_on_ = std::getenv("STRATA_VERIFY_PROFILE") != nullptr;
+    prof_on_ = ::strata::platform::env_flag("STRATA_VERIFY_PROFILE");
     {
         const char* rs = std::getenv("STRATA_ROUTE_STATS");
         rs_on_ = rs != nullptr && rs[0] == '1';
@@ -916,7 +913,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         lb_ == 0 && le_ == g.n_layers &&
         SwiftMidTopK::geometry(g.n_layers, g.n_expert, ss.k, g.n_embd, g.n_ff) &&
         !ColdDynamicTopKConfig::from_env().enabled && tail_skip_rank() == 0 &&
-        !std::getenv("STRATA_MOE_DECOUPLED_K1") && !std::getenv("STRATA_MOE_DECOUPLED_K2")) {
+        !::strata::platform::env_flag("STRATA_MOE_DECOUPLED_K1") && !::strata::platform::env_flag("STRATA_MOE_DECOUPLED_K2")) {
         swift_mall_ = is_gfx1101();
         const char* trace = std::getenv("STRATA_SWIFT_MALL_TRACE");
         mall_trace = swift_mall_ && trace && std::strcmp(trace, "1") == 0;
@@ -1104,10 +1101,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (!conflict && (requested.enabled() || margin > 0.f) && device_hits_ && lb_ == 0 && le_ == g.n_layers &&
         SwiftMidTopK::geometry(g.n_layers, g.n_expert, ss.k, g.n_embd, g.n_ff) &&
         !ColdDynamicTopKConfig::from_env().enabled && tail_skip_rank() == 0 &&
-        !std::getenv("STRATA_MOE_DECOUPLED_K1") && !std::getenv("STRATA_MOE_DECOUPLED_K2")) {
+        !::strata::platform::env_flag("STRATA_MOE_DECOUPLED_K1") && !::strata::platform::env_flag("STRATA_MOE_DECOUPLED_K2")) {
         if (is_gfx1101()) {
             swift_topk_ = requested;
-            if (!std::getenv("STRATA_REMOE_TRUSTKL_ROUTER")) swift_resident_margin_ = margin;
+            if (!::strata::platform::env_flag("STRATA_REMOE_TRUSTKL_ROUTER")) swift_resident_margin_ = margin;
         }
     }
 #endif

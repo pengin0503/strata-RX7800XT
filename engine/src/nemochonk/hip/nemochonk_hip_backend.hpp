@@ -7,6 +7,11 @@
 // zero static getenv, zero raw atoi, zero unchecked hipMalloc/hipMemcpyAsync, zero hipGraph.
 
 #include "../nemochonk_config.hpp"
+#if __has_include("strata/common/http_json_core.hpp")
+#include "strata/common/http_json_core.hpp"
+#else
+#include "../../../include/strata/common/http_json_core.hpp"
+#endif
 #include "../nemochonk_dsa_kv.hpp"
 #include "../nemochonk_moe_scheduler.hpp"
 #include "nemochonk_qwen4_gfx1101_reuse_bridge.hpp"
@@ -1424,9 +1429,8 @@ constexpr bool is_normal_fp8_paged_mqa_layout(std::string_view layout) noexcept 
 inline uint32_t parse_sparse_indexer_max_logits_mb(const char* raw_value,
                                                    uint32_t default_mb = kDefaultSparseIndexerMaxLogitsMb) noexcept {
   if (!raw_value || raw_value[0] == '\0') return default_mb;
-  char* end_ptr = nullptr;
-  const long parsed = std::strtol(raw_value, &end_ptr, 10);
-  if (end_ptr == raw_value || *end_ptr != '\0' || parsed <= 0L || parsed > 65536L) return default_mb;
+  uint64_t parsed = 0ULL;
+  if (!strata::common::parse_u64_strict(raw_value, 1ULL, 65536ULL, parsed)) return default_mb;
   return static_cast<uint32_t>(parsed);
 }
 

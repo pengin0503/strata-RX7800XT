@@ -36,35 +36,13 @@ inline bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_Q4_SPEC_DPP_W32 1
-#else
-#define STRATA_Q4_SPEC_DPP_W32 0
-#endif
-
 template <int M>
 __device__ __forceinline__ float w32_shfl_xor_f32(float v) {
-#if STRATA_Q4_SPEC_DPP_W32
-    const int x = __float_as_int(v);
-    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false));
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl_xor(v, M, 32);
-#else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
-#endif
+    return ::strata::core::wave32_shfl_xor_f32<M>(v);
 }
 
 __device__ __forceinline__ int w32_bcast0(int v) {
-#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
-    return __builtin_amdgcn_readfirstlane(v);
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl(v, 0, 32);
-#else
-    return __shfl_sync(0xFFFFFFFFu, v, 0);
-#endif
+    return ::strata::core::wave32_bcast0_i32(v);
 }
 
 __device__ __forceinline__ unsigned w32_ballot(int pred) {
@@ -77,21 +55,11 @@ __device__ __forceinline__ unsigned w32_ballot(int pred) {
 }
 
 __device__ __forceinline__ float w32_reduce_max(float v) {
-    v = fmaxf(v, w32_shfl_xor_f32<16>(v));
-    v = fmaxf(v, w32_shfl_xor_f32<8>(v));
-    v = fmaxf(v, w32_shfl_xor_f32<4>(v));
-    v = fmaxf(v, w32_shfl_xor_f32<2>(v));
-    v = fmaxf(v, w32_shfl_xor_f32<1>(v));
-    return v;
+    return ::strata::core::wave32_reduce_max_f32(v);
 }
 
 __device__ __forceinline__ float w32_reduce_sum(float v) {
-    v += w32_shfl_xor_f32<16>(v);
-    v += w32_shfl_xor_f32<8>(v);
-    v += w32_shfl_xor_f32<4>(v);
-    v += w32_shfl_xor_f32<2>(v);
-    v += w32_shfl_xor_f32<1>(v);
-    return v;
+    return ::strata::core::wave32_reduce_sum_f32(v);
 }
 
 __global__ void __launch_bounds__(32, 1) accept_kernel(const int* __restrict__ am, const int* __restrict__ ids, int N, int* __restrict__ keep) {

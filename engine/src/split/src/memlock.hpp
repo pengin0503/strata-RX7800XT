@@ -103,7 +103,7 @@ inline LockEnv read_lock_env(uint64_t need) {
 #else
     struct rlimit rl {};
     if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
-        const uint64_t room = need + (1ull << 30);
+        const uint64_t room = need > UINT64_MAX - (1ull << 30) ? UINT64_MAX : need + (1ull << 30);
         if (rl.rlim_cur != RLIM_INFINITY && (uint64_t) rl.rlim_cur < need && rl.rlim_max > rl.rlim_cur) {
             struct rlimit up = rl;
             up.rlim_cur = rl.rlim_max == RLIM_INFINITY ? (rlim_t) room : std::min<rlim_t>(rl.rlim_max, (rlim_t) room);
@@ -134,6 +134,7 @@ inline uint64_t plan_lock(const std::vector<LockPart>& parts, const LockEnv& env
     target.assign(parts.size(), 0);
     uint64_t total = 0;
     for (size_t i = 0; i < parts.size() && budget > 0; ++i) {
+        if (!parts[i].data || parts[i].nbytes == 0) continue;
         // the pages the part touches: from its page start to its end
         const uintptr_t a = (uintptr_t) parts[i].data / kLockPage * kLockPage, e = (uintptr_t) parts[i].data + parts[i].nbytes;
         const uint64_t span = e - a;

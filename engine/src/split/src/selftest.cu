@@ -23,6 +23,12 @@
 #include "model.hpp"
 #include "selftest.hpp"
 
+#if __has_include("strata/kernels/dp4a.hpp")
+#include "strata/kernels/dp4a.hpp"
+#else
+#include "../../../include/strata/kernels/dp4a.hpp"
+#endif
+
 namespace fnx {
 namespace {
 
@@ -230,7 +236,7 @@ std::string test_dense() {
 
 // ---- dp4a
 __global__ void k_t4(const int* a, const int* b, const int* c, int* out, int n) {
-    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) out[e] = __dp4a(a[e], b[e], c[e]);
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) out[e] = STRATA_DP4A(a[e], b[e], c[e]);
 }
 std::string test_dp4a() {
     const int n = 4096;

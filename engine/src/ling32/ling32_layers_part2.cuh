@@ -23,10 +23,7 @@ __device__ __forceinline__ void stc(void* c, size_t i, float v, int f32) {
 
 // ---- latent cache precision: bf16 rounding and Q8_0-style block quantisation (32 values, one per lane of a warp; fp16 scale = amax / qmax)
 __device__ __forceinline__ float bf16_round(float x) {
-    uint32_t b = __float_as_uint(x);
-    if ((b & 0x7f800000u) == 0x7f800000u) return x;
-    b += 0x7fffu + ((b >> 16) & 1u);
-    return __uint_as_float(b & 0xffff0000u);
+    return ::strata::kernels::f32_from_bf16(::strata::kernels::bf16_from_f32(x));
 }
 __device__ __forceinline__ float blk_quant(float x, int qmax, int& qi, __half& sc_h) {
     float am = fabsf(x);
@@ -616,11 +613,7 @@ __global__ void __launch_bounds__(32) alflb_kernel(const float* __restrict__ log
 // ============================================================================================ SwiGLU
 // post_silu: min(silu(g), lim) * clamp(u, -lim, lim)  (upstream BailingMoeV3MLP); else silu(min(g, lim)) * clamp(u).  lim <= 0: no clamp.
 __device__ __forceinline__ float swiglu1(float g, float u, float lim, int post_silu) {
-    if (lim > 0.0f) {
-        const float gg = post_silu ? fminf(siluf(g), lim) : siluf(fminf(g, lim));
-        return gg * fmaxf(-lim, fminf(u, lim));
-    }
-    return siluf(g) * u;
+    return ::strata::kernels::swiglu_clamped_f32(g, u, lim, post_silu != 0);
 }
 __global__ void __launch_bounds__(256) swiglu_kernel(const float* __restrict__ g, int gs, const float* __restrict__ u, int us, float lim, int post_silu, float* __restrict__ out, int os, int I) {
     const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;

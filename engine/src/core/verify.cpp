@@ -122,6 +122,7 @@
 #include <exception>
 #include <limits>
 #include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/host_helpers.hpp"
 
 namespace strata::core {
 #include "verify_helpers.inl"
@@ -141,15 +142,11 @@ inline bool verify_env_starts_with_one(const char* name) noexcept {
 }
 
 inline bool verify_env_flag_nonzero(const char* name) noexcept {
-    const char* v = std::getenv(name);
-    if (v == nullptr || v[0] == '\0') return false;
-    errno = 0;
-    char* end = nullptr;
-    const long parsed = std::strtol(v, &end, 10);
-    return end != v && errno == 0 && parsed != 0;
+    return ::strata::platform::parse_env_int(name, 0) != 0;
 }
 
 inline int verify_env_int_clamped(const char* name, int fallback, int lo, int hi) noexcept {
+    if (!::strata::platform::env_flag(name)) return fallback;
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return fallback;
     errno = 0;
@@ -860,7 +857,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
         }
     }
-    if (const char* dbg_env = std::getenv("STRATA_DBG_NAN"); dbg_env != nullptr && dbg_env[0] != '\0' && dbg_env[0] != '0') {   // debug: the first non-finite head
+    if (::strata::platform::env_bool("STRATA_DBG_NAN", false)) {   // debug: the first non-finite head
         static bool reported = false;
         if (!reported && head_logits_ != nullptr && T > 0 && n_vocab_ > 0 &&
             (size_t) T <= (std::numeric_limits<size_t>::max)() / (size_t) n_vocab_) {

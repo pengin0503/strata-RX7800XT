@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "ling32_latent.hpp"
+#include "strata/platform/host_helpers.hpp"
 
 namespace strata::ling32 {
 // One routed-expert slab: Section 4 body at off (16 KiB aligned): fp16 S_xd[I], then W_gu [2I, D] (gu_code), at dn_off W_dn [D, I] (dn_code).
@@ -95,10 +96,9 @@ inline void set_dyn_smem(F kern, size_t dyn_bytes, size_t static_bytes, const ch
 // STRATA_L32_TC_STAGES=1 / 2 forces one / two stages (A/B).  A variant whose shared memory exceeds the device's per-block limit is never chosen.
 template <class F2, class F1>
 inline bool prefer_one_stage(F2 kern2, size_t smem2, F1 kern1, size_t smem1, int threads) {
-    if (const char* e = std::getenv("STRATA_L32_TC_STAGES")) {
-        if (e[0] == '1') return true;
-        if (e[0] == '2') return false;
-    }
+    const int tc_stages = ::strata::platform::parse_env_int("STRATA_L32_TC_STAGES", 0);
+    if (tc_stages == 1) return true;
+    if (tc_stages == 2) return false;
     const size_t lim = static_cast<size_t>(device_smem_optin());
     if (smem2 > lim) return true;
     if (smem1 > lim) return false;

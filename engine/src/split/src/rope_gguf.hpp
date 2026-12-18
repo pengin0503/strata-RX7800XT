@@ -2,6 +2,7 @@
 // beside gguf.hpp so tools/gguf_test.cpp checks it on small written files and on a real model's header
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -29,7 +30,7 @@ inline ModelRope model_rope(const Gguf& g, const std::string& p) {
         throw std::runtime_error("fnx: the model's rope scaling is " + type + "; sFNX follows none, yarn, and linear only unscaled");
     const std::string fk = g.has_key(sk + "factor") ? sk + "factor" : p + "rope.scale_linear";
     const double factor = type == "none" || !g.has_key(fk) ? 0.0 : g.num(fk);
-    if (factor != 0.0 && factor < 1.0)
+    if (!std::isfinite(factor) || (factor != 0.0 && factor < 1.0))
         throw std::runtime_error("fnx: " + fk + " " + std::to_string(factor) + " would compress the rotary, which sFNX does not follow");
     ModelRope r;
     if (factor > 1.0) {

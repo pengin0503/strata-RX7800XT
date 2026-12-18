@@ -193,6 +193,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
 void write_f32(const std::string& path, const std::vector<float>& v) {
     std::ofstream f(path, std::ios::binary);
     f.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(float)));
+    if (!f) std::fprintf(stderr, "q4lite: failed to write %s\n", path.c_str());
 }
 
 // top-K (descending) + logsumexp of one logits row (zero per-row heap allocation via reusable thread_local index buffer)
@@ -229,6 +230,7 @@ int encode_image_mode(const Opts& o) {
     std::ofstream f(o.out, std::ios::binary);
     f.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
     f.write(reinterpret_cast<const char*>(rows.data()), static_cast<std::streamsize>(rows.size() * sizeof(float)));
+    if (!f) { std::fprintf(stderr, "vision: failed to write %s\n", o.out.c_str()); return 1; }
     std::printf("encoded %s: %d x %d tokens (%d), %.0f ms (%s; first call includes the weight upload)\n", o.encode_image.c_str(), gw, gh, gh * gw, ms, v.backend().c_str());
     return 0;
 }

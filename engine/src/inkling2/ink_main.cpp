@@ -21,6 +21,11 @@
 #include "ink_vision.h"
 #include "strata/core/device_error_exit.hpp"
 #include "strata/core/volta_forever.hpp"
+#if __has_include("strata/platform/host_helpers.hpp")
+#include "strata/platform/host_helpers.hpp"
+#else
+#include "../../include/strata/platform/host_helpers.hpp"
+#endif
 #if defined(__linux__) && defined(INKLING_ENABLE_HIP)
 #include "strata/platform/numa_balancing.hpp"
 #endif
@@ -377,7 +382,7 @@ static int cmd_kld_eval(const std::string& model_path, const std::string& ref_pa
     StepBatch batch;
     // INK_KLD_CHUNK=n feeds the tokens n at a time (as INK_DUMP_CHUNK does for --dump-ref; 16 = the verify-width kernels, 1 = the one-token decode kernels), default: all in one batch
     int kld_chunk = n_tok;
-    if (const char* kc = std::getenv("INK_KLD_CHUNK"); kc && std::atoi(kc) > 0) kld_chunk = std::min<int>(std::atoi(kc), n_tok);
+    if (const int kc = ::strata::platform::parse_env_int("INK_KLD_CHUNK", 0); kc > 0) kld_chunk = std::min<int>(kc, n_tok);
     for (int i0 = 0; i0 < n_tok; i0 += kld_chunk) {
         const int i1 = std::min<int>(n_tok, i0 + kld_chunk);
         batch.clear();
@@ -451,7 +456,7 @@ static int cmd_dump_ref(const std::string& model_path, const std::string& out_pa
     StepBatch batch;
     // INK_DUMP_CHUNK=n feeds the tokens n at a time (1 = the single-token decode kernels), default: all in one batch
     int dump_chunk = n_tok;
-    if (const char* dc = std::getenv("INK_DUMP_CHUNK"); dc && std::atoi(dc) > 0) dump_chunk = std::min<int>(std::atoi(dc), n_tok);
+    if (const int dc = ::strata::platform::parse_env_int("INK_DUMP_CHUNK", 0); dc > 0) dump_chunk = std::min<int>(dc, n_tok);
     for (int i0 = 0; i0 < n_tok; i0 += dump_chunk) {
         const int i1 = std::min<int>(n_tok, i0 + dump_chunk);
         batch.clear();
@@ -494,7 +499,7 @@ static int cmd_ring_check(const std::string& model_path, const BackendOpts& bopt
     const int V = mf.m.c.vocab_unpadded;
     const int win = mf.m.c.swa_win;
     int piece = 4096;
-    if (const char* e = std::getenv("INK_RING_CHECK_BATCH"); e && std::atoi(e) > 0) piece = std::atoi(e);
+    if (const int e = ::strata::platform::parse_env_int("INK_RING_CHECK_BATCH", 0); e > 0) piece = e;
     stride = std::max(1, stride);
     std::vector<int> rows;
     for (int i = 0; i < n; ++i) if (i % stride == 0 || i >= n - 8) rows.push_back(i);
@@ -575,8 +580,8 @@ static int cmd_batch_check(const std::string& model_path, const BackendOpts& bop
     const int V = mf.m.c.vocab_unpadded;
     const int P = static_cast<int>(ids.size());
     const int chunk = std::max(1, bo.chunk);
-    const char* sc_env = std::getenv("INK_BC_SOLO_CHUNK");    // the solo run's chunk size (default: the serve chunk)
-    const int solo_chunk = (sc_env && std::atoi(sc_env) > 0) ? std::atoi(sc_env) : chunk;
+    const int sc_val = ::strata::platform::parse_env_int("INK_BC_SOLO_CHUNK", 0);    // the solo run's chunk size (default: the serve chunk)
+    const int solo_chunk = (sc_val > 0) ? sc_val : chunk;
     StepBatch batch;
 
     // ---- solo: slot 0 only, the same chunking as the serve loop with one request
@@ -996,7 +1001,7 @@ int main(int argc, char** argv) {
         } else if (a == "--tail-out") {
             tkl_out = next();
         } else if (a == "--tail-chunk") {
-            tkl_chunk = std::max(1, std::atoi(next().c_str()));
+            tkl_chunk = std::max(1, parse_int_lenient(next().c_str(), 1));
         } else if (a == "--turbo") {
             turbo_preset = "turbo";
         } else if (a == "--turbo-max") {
@@ -1019,16 +1024,16 @@ int main(int argc, char** argv) {
             cfg.bopts.vision_reader = v;
             vision_reader_given = true;
         } else if (a == "--vision-idle-s") {
-            cfg.bopts.vision_idle_s = std::max(0, std::atoi(next().c_str()));
+            cfg.bopts.vision_idle_s = std::max(0, parse_int_lenient(next().c_str(), 0));
         } else if (a == "--max-context" || a == "--ctx") {
-            cfg.bopts.max_ctx = std::atoi(next().c_str());
+            cfg.bopts.max_ctx = parse_int_lenient(next().c_str(), 0);
         } else if (a == "--parallel" || a == "--batch" || a == "--slots") {
-            cfg.bopts.parallel = std::max(1, std::min(kMaxParallelSlots, std::atoi(next().c_str())));
+            cfg.bopts.parallel = std::max(1, std::min(kMaxParallelSlots, parse_int_lenient(next().c_str(), 1)));
         } else if (a == "--tail-role-token") {
             // #7241 (opt-in): the id of <|message_system|>; with --serve, the prompt checkpoint goes in front of a trailing level turn (ink_serve.h)
             cfg.tail_role_token = std::atoll(next().c_str());
         } else if (a == "--chunk") {
-            cfg.bopts.chunk = std::max(1, std::atoi(next().c_str()));
+            cfg.bopts.chunk = std::max(1, parse_int_lenient(next().c_str(), 1));
             cfg.bopts.chunk_auto = false;
         } else if (a == "--kv-dtype" || a == "--kv") {
             std::string kv = next();
@@ -1048,7 +1053,7 @@ int main(int argc, char** argv) {
             cfg.bopts.enable_dspark = (cfg.draft_mode != "off");
             cfg.bopts.draft_forced = (cfg.draft_mode == "on");
         } else if (a == "--draft-beam") {
-            cfg.bopts.spec_beam = std::atoi(next().c_str());
+            cfg.bopts.spec_beam = parse_int_lenient(next().c_str(), 0);
         } else if (a == "--draft-cost") {
             cfg.bopts.spec_cost = std::atof(next().c_str());
         } else if (a == "--draft-adapt") {
@@ -1064,11 +1069,11 @@ int main(int argc, char** argv) {
         } else if (a == "--ssd-experts") {
             cfg.bopts.ssd_experts = true;
         } else if (a == "--vram-reserve-mib") {
-            cfg.bopts.vram_reserve_mib = std::atoi(next().c_str());
+            cfg.bopts.vram_reserve_mib = parse_int_lenient(next().c_str(), 0);
         } else if (a == "--cpu-threads") {
-            cfg.bopts.cpu_threads = std::atoi(next().c_str());
+            cfg.bopts.cpu_threads = parse_int_lenient(next().c_str(), 0);
         } else if (a == "--gpu") {
-            cfg.bopts.gpu_index = std::atoi(next().c_str());
+            cfg.bopts.gpu_index = parse_int_lenient(next().c_str(), 0);
         } else if (a == "--gpus" || a == "--devices") {
             std::string spec = next();
             if (spec.find(',') != std::string::npos || a == "--devices") {
@@ -1077,7 +1082,7 @@ int main(int argc, char** argv) {
                     size_t q = spec.find(',', pos);
                     if (q == std::string::npos) q = spec.size();
                     if (q > pos) {
-                        int id = std::atoi(spec.substr(pos, q - pos).c_str());
+                        int id = parse_int_lenient(spec.substr(pos, q - pos).c_str(), 0);
                         if (id >= 0 && std::find(cfg.bopts.gpu_ids.begin(), cfg.bopts.gpu_ids.end(), id) == cfg.bopts.gpu_ids.end()) {
                             cfg.bopts.gpu_ids.push_back(id);
                         }
@@ -1092,20 +1097,20 @@ int main(int argc, char** argv) {
                 }
             } else {
                 cfg.bopts.gpu_ids.clear();
-                cfg.bopts.gpus = std::max(1, std::atoi(spec.c_str()));
+                cfg.bopts.gpus = std::max(1, parse_int_lenient(spec.c_str(), 1));
             }
         } else if (a == "--ep-split") {
             cfg.bopts.ep_split = std::atof(next().c_str());
         } else if (a == "--layer-split") {
             cfg.bopts.layer_split = next();
         } else if (a == "--threads") {
-            cfg.bopts.threads = std::atoi(next().c_str());
+            cfg.bopts.threads = parse_int_lenient(next().c_str(), 0);
         } else if (a == "--cpu") {
             cfg.force_cpu = true;
         } else if (a == "--prompt-len") {
-            bench_prompt = std::atoi(next().c_str());
+            bench_prompt = parse_int_lenient(next().c_str(), 0);
         } else if (a == "--gen") {
-            bench_gen = std::atoi(next().c_str());
+            bench_gen = parse_int_lenient(next().c_str(), 0);
         } else if (a == "--prompt-ids") {
             prompt_ids_str = next();
             if (!prompt_ids_str.empty() && prompt_ids_str[0] == '@') {   // @file: the ids in a text file
@@ -1114,11 +1119,11 @@ int main(int argc, char** argv) {
                 prompt_ids_str.assign(std::istreambuf_iterator<char>(pf), std::istreambuf_iterator<char>());
             }
         } else if (a == "--batch-check") {
-            batch_check_n = std::atoi(next().c_str());
+            batch_check_n = parse_int_lenient(next().c_str(), 0);
         } else if (a == "--spec-check") {
-            spec_check_n = std::atoi(next().c_str());
+            spec_check_n = parse_int_lenient(next().c_str(), 0);
         } else if (a == "--ring-check") {
-            ring_check_stride = std::atoi(next().c_str());
+            ring_check_stride = parse_int_lenient(next().c_str(), 0);
         } else if (a == "--temp") {
             cli_temp = static_cast<float>(std::atof(next().c_str()));
         } else if (a == "--no-anti-loop") {
@@ -1154,7 +1159,7 @@ int main(int argc, char** argv) {
                     size_t q = spec.find(',', pos);
                     if (q == std::string::npos) q = spec.size();
                     if (q > pos) {
-                        int id = std::atoi(spec.substr(pos, q - pos).c_str());
+                        int id = parse_int_lenient(spec.substr(pos, q - pos).c_str(), 0);
                         if (id >= 0 && std::find(cfg.bopts.gpu_ids.begin(), cfg.bopts.gpu_ids.end(), id) == cfg.bopts.gpu_ids.end()) {
                             cfg.bopts.gpu_ids.push_back(id);
                         }
@@ -1166,7 +1171,7 @@ int main(int argc, char** argv) {
                     cfg.bopts.gpus = static_cast<int>(cfg.bopts.gpu_ids.size());
                 }
             } else {
-                cfg.bopts.gpus = std::max(1, std::atoi(g_env));
+                cfg.bopts.gpus = std::max(1, parse_int_lenient(g_env, 1));
             }
         }
     }
@@ -1194,7 +1199,7 @@ int main(int argc, char** argv) {
         if (const char* e = std::getenv("STRATA_INK_VISION_READER"); e && (std::string(e) == "gpu" || std::string(e) == "cpu")) cfg.bopts.vision_reader = e;
     }
     if (cfg.bopts.vision_idle_s < 0) {
-        if (const char* e = std::getenv("STRATA_INK_VISION_IDLE_S"); e && *e) cfg.bopts.vision_idle_s = std::max(0, std::atoi(e));
+        if (const char* e = std::getenv("STRATA_INK_VISION_IDLE_S"); e && *e) cfg.bopts.vision_idle_s = std::max(0, ::strata::platform::parse_env_int("STRATA_INK_VISION_IDLE_S", 0));
     }
 
     if (mode_serve) {

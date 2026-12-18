@@ -55,23 +55,11 @@ __device__ __forceinline__ wacc_t wzero() {
 // ---------------------------------------------------------------------------------------------------------------- weights: BF16 -> fp16 x 256
 // RX 7800 XT (gfx1101, Wave32): native RDNA3 DPP 16-lane half-wave reductions
 __device__ __forceinline__ float wave_max16(float v) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x164, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x162, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xF, 0xF, false)));
-#endif
-    return v;
+    return ::strata::core::wave16_reduce_max_f32(v);
 }
 
 __device__ __forceinline__ float wave_sum16(float v) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true));
-#endif
-    return v;
+    return ::strata::core::wave16_reduce_sum_f32(v);
 }
 
 __device__ __forceinline__ uint2 pack_half4(__half h0, __half h1, __half h2, __half h3) {

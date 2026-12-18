@@ -50,6 +50,13 @@ struct TailKlRef {                      // per scored row of the baseline
     int top1 = 0;
 };
 
+static inline int tkl_parse_int(const char* s, int fallback = 0) noexcept {
+    if (!s || !*s) return fallback;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    return (end && end != s) ? static_cast<int>(v) : fallback;
+}
+
 static inline bool tkl_split(const std::string& s, char sep, std::vector<std::string>& out) {
     out.clear();
     size_t i = 0;
@@ -74,7 +81,7 @@ static inline bool tkl_load_corpus(const std::string& path, std::vector<TailKlSe
         if (cols.size() < 3) { err = "corpus line needs name, stride, ids"; return false; }
         TailKlSeq s;
         s.name = cols[0];
-        s.stride = std::max(1, std::atoi(cols[1].c_str()));
+        s.stride = std::max(1, tkl_parse_int(cols[1].c_str(), 1));
         {
             const char* p = cols[2].c_str();
             char* e = nullptr;
@@ -170,7 +177,7 @@ static inline int cmd_tail_kl(const std::string& model_path, const std::string& 
             tkl_split(line, '\t', cols);
             if (cols.size() < 2) continue;
             if (!only_names.empty() && std::find(only_names.begin(), only_names.end(), cols[0]) == only_names.end()) continue;
-            cfgs.push_back({cols[0], cols[1], cols.size() >= 3 ? std::max(1, std::atoi(cols[2].c_str())) : base_chunk});
+            cfgs.push_back({cols[0], cols[1], cols.size() >= 3 ? std::max(1, tkl_parse_int(cols[2].c_str(), base_chunk)) : base_chunk});
         }
     }
     if (cfgs.empty()) { fprintf(stderr, "tail-kl: no configurations\n"); return 2; }
@@ -305,7 +312,7 @@ static inline int cmd_tail_gen(const std::string& model_path, const std::string&
     if (!stop_str.empty()) {
         std::vector<std::string> parts;
         tkl_split(stop_str, ',', parts);
-        for (const auto& p : parts) if (!p.empty()) stop.push_back(std::atoi(p.c_str()));
+        for (const auto& p : parts) if (!p.empty()) stop.push_back(tkl_parse_int(p.c_str(), 0));
     }
     std::ifstream f(in_path, std::ios::binary);
     if (!f) { fprintf(stderr, "tail-gen: cannot open %s\n", in_path.c_str()); return 2; }
@@ -331,7 +338,7 @@ static inline int cmd_tail_gen(const std::string& model_path, const std::string&
             char* e = nullptr;
             while (*p) { long v = std::strtol(p, &e, 10); if (e == p) break; ids.push_back((int32_t)v); p = (*e == ',') ? e + 1 : e; }
         }
-        const int n_gen = std::max(1, std::atoi(cols[2].c_str()));
+        const int n_gen = std::max(1, tkl_parse_int(cols[2].c_str(), 1));
         const int P = (int)ids.size();
         if (P < 2 || P + n_gen >= bopts.max_ctx) { fprintf(stderr, "tail-gen: %s skipped (prompt %d + gen %d vs ctx %d)\n", cols[0].c_str(), P, n_gen, bopts.max_ctx); continue; }
         backend->reset_slot(0);

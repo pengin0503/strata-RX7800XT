@@ -16,6 +16,11 @@
 
 #include "ink_cuda.cuh"
 #include "strata/core/ink_caps.hpp"
+#if __has_include("strata/core/hip_wave32_primitives.cuh")
+#include "strata/core/hip_wave32_primitives.cuh"
+#else
+#include "../../../include/strata/core/hip_wave32_primitives.cuh"
+#endif
 #include "ink_moe_fp4_sm120.cuh"
 #include "ink_sm120_cfg.cuh"
 #include "ink_iq_grids.cuh"
@@ -701,8 +706,8 @@ __device__ __forceinline__ void ink_gguf_row_dot_multi(
                     const InkQ8_1_G32& xb = xq_ptrs[m][b * 8 + sub];
                     const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
                     int32_t isum = dp4a_i8(w1, x2.y, dp4a_i8(w0, x2.x, 0));
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+                    isum += ::strata::core::wave32_shfl_xor_i32<2>(isum);
+                    isum += ::strata::core::wave32_shfl_xor_i32<1>(isum);
                     if (l4 == 0) acc[m] = fmaf(dl * xb.d, (float)isum, fmaf(-ml, xb.s, acc[m]));
                 }
             }
@@ -736,8 +741,8 @@ __device__ __forceinline__ void ink_gguf_row_dot_multi(
                     const InkQ8_1_G32& xb = xq_ptrs[m][b * 8 + sub];
                     const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
                     int32_t isum = dp4a_i8(w1, x2.y, dp4a_i8(w0, x2.x, 0));
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+                    isum += ::strata::core::wave32_shfl_xor_i32<2>(isum);
+                    isum += ::strata::core::wave32_shfl_xor_i32<1>(isum);
                     if (l4 == 0) acc[m] = fmaf(dl * xb.d, (float)isum, fmaf(-ml, xb.s, acc[m]));
                 }
             }
@@ -771,7 +776,7 @@ __device__ __forceinline__ void ink_gguf_row_dot_multi(
                     const InkQ8_1_G32& xb = xq_ptrs[m][b * 8 + sub];
                     const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
                     int32_t isum = dp4a_i8(w1, x2.y, dp4a_i8(w0, x2.x, 0));
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+                    isum += ::strata::core::wave32_shfl_xor_i32<1>(isum);
                     if ((l4 & 1) == 0) acc[m] = fmaf(dl * xb.d, (float)isum, acc[m]);
                 }
             }
@@ -801,8 +806,8 @@ __device__ __forceinline__ void ink_gguf_row_dot_multi(
                     const InkQ8_1_G32& xb = xq_ptrs[m][b * 8 + sub];
                     const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
                     int32_t isum = dp4a_i8(w1, x2.y, dp4a_i8(w0, x2.x, 0));
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+                    isum += ::strata::core::wave32_shfl_xor_i32<2>(isum);
+                    isum += ::strata::core::wave32_shfl_xor_i32<1>(isum);
                     if (l4 == 0) acc[m] = fmaf(dl * xb.d, (float)isum, acc[m]);
                 }
             }
@@ -834,8 +839,8 @@ __device__ __forceinline__ void ink_gguf_row_dot_multi(
                     const InkQ8_1_G32& xb = xq_ptrs[m][b * 8 + sub];
                     const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
                     int32_t isum = dp4a_i8(w1, x2.y, dp4a_i8(w0, x2.x, 0));
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+                    isum += ::strata::core::wave32_shfl_xor_i32<2>(isum);
+                    isum += ::strata::core::wave32_shfl_xor_i32<1>(isum);
                     if (l4 == 0) acc[m] = fmaf(dl * xb.d, (float)isum, acc[m]);
                 }
             }
@@ -871,7 +876,7 @@ __device__ __forceinline__ void ink_gguf_row_dot_multi(
                     const InkQ8_1_G32& xb = xq_ptrs[m][b * 8 + sub];
                     const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
                     int32_t isum = dp4a_i8(w1, x2.y, dp4a_i8(w0, x2.x, 0));
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+                    isum += ::strata::core::wave32_shfl_xor_i32<1>(isum);
                     if ((l4 & 1) == 0) acc[m] = fmaf(dl * xb.d, (float)isum, acc[m]);
                 }
             }
@@ -900,8 +905,8 @@ __device__ __forceinline__ void ink_gguf_row_dot_multi(
                     const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
                     int32_t isum = dp4a_i8(w1, x2.y, dp4a_i8(w0, x2.x, 0));
                     int32_t xsum = dp4a_i8(0x01010101u, x2.y, dp4a_i8(0x01010101u, x2.x, 0));
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
-                    xsum += __shfl_xor_sync(0xFFFFFFFFu, xsum, 1);
+                    isum += ::strata::core::wave32_shfl_xor_i32<1>(isum);
+                    xsum += ::strata::core::wave32_shfl_xor_i32<1>(xsum);
                     if ((l4 & 1) == 0) acc[m] = fmaf(xb.d, dl * (float)isum - ml * (float)xsum, acc[m]);
                 }
             }
@@ -963,8 +968,8 @@ __device__ __forceinline__ void ink_gguf_row_dot_multi(
                         const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
                         isum = dp4a_i8(w1, x2.y, dp4a_i8(w0, x2.x, 0));
                     }
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
-                    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+                    isum += ::strata::core::wave32_shfl_xor_i32<2>(isum);
+                    isum += ::strata::core::wave32_shfl_xor_i32<1>(isum);
                     if (l4 == 0 && valid) acc[m] = fmaf(dl * xd, (float)isum, acc[m]);
                 }
             }
@@ -1736,8 +1741,9 @@ __device__ __forceinline__ void sk_row_dot_2304(
                 const InkQ8_1_G64& xb = x_ptrs[m][s * 4 + g];
                 const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in_g);
                 int32_t isum = dp4a_i8(w1, x2.y, dp4a_i8(w0, x2.x, 0));
-#pragma unroll
-                for (int o = 4; o >= 1; o >>= 1) isum += __shfl_xor_sync(0xFFFFFFFFu, isum, o);
+                isum += ::strata::core::wave32_shfl_xor_i32<4>(isum);
+                isum += ::strata::core::wave32_shfl_xor_i32<2>(isum);
+                isum += ::strata::core::wave32_shfl_xor_i32<1>(isum);
                 if (lg == 0) {
                     if constexpr (FMT == FMT_S8_K || FMT == FMT_S1_5) {
                         acc[m] = fmaf(eff, xb.d * (float)isum, acc[m]);
@@ -1751,8 +1757,8 @@ __device__ __forceinline__ void sk_row_dot_2304(
 #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
         if (m < n_e) {
-            acc[m] += __shfl_xor_sync(0xFFFFFFFFu, acc[m], 8);
-            acc[m] += __shfl_xor_sync(0xFFFFFFFFu, acc[m], 16);
+            acc[m] += ::strata::core::wave32_shfl_xor_f32<8>(acc[m]);
+            acc[m] += ::strata::core::wave32_shfl_xor_f32<16>(acc[m]);
         }
     }
 }
@@ -1788,8 +1794,9 @@ __device__ __forceinline__ void sk_paired2_dot_1152(
                 const InkQ8_1_G64& xb = h_ptrs[m][xg];
                 const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in_g);
                 int32_t isum = dp4a_i8(w1, x2.y, dp4a_i8(w0, x2.x, 0));
-#pragma unroll
-                for (int o = 4; o >= 1; o >>= 1) isum += __shfl_xor_sync(0xFFFFFFFFu, isum, o);
+                isum += ::strata::core::wave32_shfl_xor_i32<4>(isum);
+                isum += ::strata::core::wave32_shfl_xor_i32<2>(isum);
+                isum += ::strata::core::wave32_shfl_xor_i32<1>(isum);
                 if (lg == 0) {
                     float term;
                     if constexpr (FMT == FMT_S8_K || FMT == FMT_S1_5) {
@@ -1806,10 +1813,10 @@ __device__ __forceinline__ void sk_paired2_dot_1152(
 #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
         if (m < n_e) {
-            acc0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0[m], 8);
-            acc0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0[m], 16);
-            acc1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1[m], 8);
-            acc1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1[m], 16);
+            acc0[m] += ::strata::core::wave32_shfl_xor_f32<8>(acc0[m]);
+            acc0[m] += ::strata::core::wave32_shfl_xor_f32<16>(acc0[m]);
+            acc1[m] += ::strata::core::wave32_shfl_xor_f32<8>(acc1[m]);
+            acc1[m] += ::strata::core::wave32_shfl_xor_f32<16>(acc1[m]);
         }
     }
 }
@@ -2383,8 +2390,8 @@ __device__ __forceinline__ void sk_gu_fused_4lane(
             if constexpr (HAS_HALF) u0 = fmaf(eu, xb.d * (float)iu - HALF * xb.s, u0);
             else                    u0 = fmaf(eu, xb.d * (float)iu, u0);
         }
-        g0 += __shfl_xor_sync(0xFFFFFFFFu, g0, 2); g0 += __shfl_xor_sync(0xFFFFFFFFu, g0, 1);
-        u0 += __shfl_xor_sync(0xFFFFFFFFu, u0, 2); u0 += __shfl_xor_sync(0xFFFFFFFFu, u0, 1);
+        g0 = ::strata::core::quad_reduce_sum_f32(g0);
+        u0 = ::strata::core::quad_reduce_sum_f32(u0);
         ag[0] = g0; au[0] = u0;
     } else {
 #pragma unroll 1
@@ -2418,8 +2425,8 @@ __device__ __forceinline__ void sk_gu_fused_4lane(
 #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (m < n_e) {
-                ag[m] += __shfl_xor_sync(0xFFFFFFFFu, ag[m], 2); ag[m] += __shfl_xor_sync(0xFFFFFFFFu, ag[m], 1);
-                au[m] += __shfl_xor_sync(0xFFFFFFFFu, au[m], 2); au[m] += __shfl_xor_sync(0xFFFFFFFFu, au[m], 1);
+                ag[m] = ::strata::core::quad_reduce_sum_f32(ag[m]);
+                au[m] = ::strata::core::quad_reduce_sum_f32(au[m]);
             }
         }
     }
@@ -2450,8 +2457,8 @@ __device__ __forceinline__ void sk_dn_paired2_4lane(
             const float term = HAS_HALF ? (eff * (xb.d * (float)isum - HALF * xb.s)) : (eff * xb.d * (float)isum);
             if (is_r1) y1 += term; else y0 += term;
         }
-        y0 += __shfl_xor_sync(0xFFFFFFFFu, y0, 2); y0 += __shfl_xor_sync(0xFFFFFFFFu, y0, 1);
-        y1 += __shfl_xor_sync(0xFFFFFFFFu, y1, 2); y1 += __shfl_xor_sync(0xFFFFFFFFu, y1, 1);
+        y0 = ::strata::core::quad_reduce_sum_f32(y0);
+        y1 = ::strata::core::quad_reduce_sum_f32(y1);
         a0[0] = y0; a1[0] = y1;
     } else {
 #pragma unroll 1
@@ -2476,8 +2483,8 @@ __device__ __forceinline__ void sk_dn_paired2_4lane(
 #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (m < n_e) {
-                a0[m] += __shfl_xor_sync(0xFFFFFFFFu, a0[m], 2); a0[m] += __shfl_xor_sync(0xFFFFFFFFu, a0[m], 1);
-                a1[m] += __shfl_xor_sync(0xFFFFFFFFu, a1[m], 2); a1[m] += __shfl_xor_sync(0xFFFFFFFFu, a1[m], 1);
+                a0[m] = ::strata::core::quad_reduce_sum_f32(a0[m]);
+                a1[m] = ::strata::core::quad_reduce_sum_f32(a1[m]);
             }
         }
     }

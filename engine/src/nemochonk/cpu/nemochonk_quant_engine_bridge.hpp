@@ -4,6 +4,16 @@
 #include "../nemochonk_quant_codec.hpp"
 
 #include "nemochonk_zen5_threadpool.hpp"
+#if __has_include("strata/common/cpu_simd_utils.hpp")
+#include "strata/common/cpu_simd_utils.hpp"
+#else
+#include "../../../include/strata/common/cpu_simd_utils.hpp"
+#endif
+#if __has_include("strata/quant/scalar_codecs.hpp")
+#include "strata/quant/scalar_codecs.hpp"
+#else
+#include "../../../include/strata/quant/scalar_codecs.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -31,7 +41,7 @@ namespace strata::nemochonk::cpu {
 // through `nemochonk_zen5_threadpool.hpp` with zero duplicate codec math.
 // ============================================================================
 
-inline constexpr uint32_t kStrataCacheLineBytes = 64U;
+inline constexpr uint32_t kStrataCacheLineBytes = static_cast<uint32_t>(strata::common::kCacheLineBytes);
 inline constexpr uint32_t kStrataBlockQ8_0Bytes = 34U;   // engine/include/strata/quant/types.hpp
 inline constexpr uint32_t kStrataBlockQ8_1Bytes = 36U;   // engine/include/strata/quant/types.hpp
 inline constexpr uint32_t kStrataBlockQ8_KBytes = 292U;  // engine/include/strata/quant/types.hpp
@@ -1211,11 +1221,7 @@ alignas(64) inline constexpr std::array<uint8_t, 64> kQ4KGridLut64 = {
 // Computes canonical GGUF ksigns_iq2xs 8-bit sign mask from a 7-bit index
 // (bit 7 = XOR parity of bits 0..6 so total minus-sign popcount is even).
 inline constexpr uint8_t iq3_xxs_expand_sign7(uint32_t s7) noexcept {
-  uint32_t x = s7 & 0x7FU;
-  uint32_t p = x ^ (x >> 4U);
-  p ^= (p >> 2U);
-  p ^= (p >> 1U);
-  return static_cast<uint8_t>(x | ((p & 1U) << 7U));
+  return strata::quant::iq3_xxs_expand_sign7(static_cast<uint8_t>(s7 & 0x7FU));
 }
 
 // Extracts the 32-bit sign mask for one 32-weight IQ3_XXS sub-block from its aux word.
@@ -1281,13 +1287,8 @@ inline void quantize_f32_to_q8_k(const float* src, uint32_t n, BlockQ8K* dst) no
 inline void unpack_q4_k_scales_mins(const uint8_t scales[12],
                                     uint8_t sc_out[8],
                                     uint8_t min_out[8]) noexcept {
-  for (uint32_t j = 0; j < 4U; ++j) {
-    sc_out[j] = static_cast<uint8_t>(scales[j] & 63U);
-    min_out[j] = static_cast<uint8_t>(scales[j + 4U] & 63U);
-  }
-  for (uint32_t j = 4U; j < 8U; ++j) {
-    sc_out[j] = static_cast<uint8_t>((scales[j + 4U] & 0x0FU) | ((scales[j - 4U] >> 6U) << 4U));
-    min_out[j] = static_cast<uint8_t>((scales[j + 4U] >> 4U) | ((scales[j] >> 6U) << 4U));
+  for (int j = 0; j < 8; ++j) {
+    strata::quant::unpack_q4_k_scales_mins(scales, j, sc_out[j], min_out[j]);
   }
 }
 

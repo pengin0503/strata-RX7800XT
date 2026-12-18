@@ -36,6 +36,14 @@
 
 #include "../nemochonk_config.hpp"
 
+#if __has_include("strata/gfx1101/wave32_dpp.cuh")
+#include "strata/gfx1101/wave32_dpp.cuh"
+#include "strata/gfx1101/fast_math_asm.cuh"
+#else
+#include "../../../include/strata/gfx1101/wave32_dpp.cuh"
+#include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#endif
+
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #if defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE != 32)
@@ -110,13 +118,7 @@ NEMOCHONK_ROUTER_HD float rdna3_v_mul_f32(float a, float b) noexcept {
 }
 
 NEMOCHONK_ROUTER_HD float rdna3_v_rsq_f32(float x) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  float out;
-  __asm__("v_rsq_f32 %0, %1" : "=v"(out) : "v"(x));
-  return out;
-#else
-  return 1.0f / std::sqrt(x);
-#endif
+  return strata::gfx1101::math::rsq_f32_raw(x);
 }
 
 // Fast 24-bit IEEE-754 reciprocal via v_rsq_f32 + v_mul_f32 + 1 Newton-Raphson step.
@@ -181,43 +183,14 @@ NEMOCHONK_ROUTER_HD float nemochonk_sqrelu_tanh16_f32(float x) noexcept {
 //                     row_mask=0xF, bank_mask=0xF, preserving old_val on inactive lanes)
 template <uint32_t kOffset>
 NEMOCHONK_ROUTER_D int wave32_dpp_xor_b32(int val, int old_val) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  if constexpr (kOffset == 16u) {
-    return __builtin_amdgcn_permlanex16(
-        old_val, val, 0x76543210u, 0xfedcba98u, false, false);
-  } else if constexpr (kOffset == 8u) {
-    return __builtin_amdgcn_update_dpp(old_val, val, 0x168, 0xF, 0xF, false);
-  } else if constexpr (kOffset == 4u) {
-    return __builtin_amdgcn_update_dpp(old_val, val, 0x164, 0xF, 0xF, false);
-  } else if constexpr (kOffset == 2u) {
-    return __builtin_amdgcn_update_dpp(old_val, val, 0x162, 0xF, 0xF, false);
-  } else {
-    static_assert(kOffset == 1u, "Wave32 butterfly offset must be 16, 8, 4, 2, or 1");
-    return __builtin_amdgcn_update_dpp(old_val, val, 0x161, 0xF, 0xF, false);
-  }
-#else
-  (void)old_val;
-  return __shfl_xor(val, static_cast<int>(kOffset), static_cast<int>(kWave32Size));
-#endif
+  return static_cast<int>(strata::gfx1101::wave32::dpp_xor_b32<static_cast<int>(kOffset)>(
+      static_cast<uint32_t>(val), static_cast<uint32_t>(old_val)));
 }
 
 // Strict Wave32 5-stage butterfly sum reduction (zero LDS, zero barriers).
 NEMOCHONK_ROUTER_D float wave32_sum_f32(float val) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  val += __int_as_float(wave32_dpp_xor_b32<16u>(__float_as_int(val), 0));
-  val += __int_as_float(wave32_dpp_xor_b32<8u>(__float_as_int(val), 0));
-  val += __int_as_float(wave32_dpp_xor_b32<4u>(__float_as_int(val), 0));
-  val += __int_as_float(wave32_dpp_xor_b32<2u>(__float_as_int(val), 0));
-  val += __int_as_float(wave32_dpp_xor_b32<1u>(__float_as_int(val), 0));
-  return val;
-#else
-  val += __shfl_xor(val, 16, static_cast<int>(kWave32Size));
-  val += __shfl_xor(val, 8, static_cast<int>(kWave32Size));
-  val += __shfl_xor(val, 4, static_cast<int>(kWave32Size));
-  val += __shfl_xor(val, 2, static_cast<int>(kWave32Size));
-  val += __shfl_xor(val, 1, static_cast<int>(kWave32Size));
-  return val;
-#endif
+  return strata::gfx1101::wave32::reduce_sum_f32<
+      32, strata::gfx1101::wave32::ReduceOrder::Desc>(val);
 }
 
 // Single butterfly argmax stage using v_max_f32 + deterministic lower-ID tie-break.

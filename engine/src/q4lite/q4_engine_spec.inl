@@ -35,12 +35,8 @@ inline bool spec_env_nonzero(const char* name) {
 }
 
 inline int spec_env_strtol_clamped(const char* name, int dflt, int min_v) {
-    const char* v = std::getenv(name);
-    if (!v || v[0] == '\0') return dflt;
-    char* end = nullptr;
-    const long parsed = std::strtol(v, &end, 10);
-    if (end == v) return dflt;
-    return parsed < static_cast<long>(min_v) ? min_v : static_cast<int>(parsed);
+    const int parsed = strata::platform::parse_env_int(name, dflt);
+    return parsed < min_v ? min_v : parsed;
 }
 
 inline SpecEnvCfg spec_env_load() {

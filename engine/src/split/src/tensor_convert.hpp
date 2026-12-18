@@ -19,45 +19,18 @@
 
 #include "gguf.hpp"
 
+#if __has_include("strata/quant/scalar_codecs.hpp")
+#include "strata/quant/scalar_codecs.hpp"
+#else
+#include "../../../include/strata/quant/scalar_codecs.hpp"
+#endif
+
 namespace fnx {
 namespace conv {
 
-inline float h2f(uint16_t h) {
-    const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
-    float f;
-    if (e == 0) f = std::ldexp((float) m, -24);
-    else if (e == 31) f = m ? NAN : INFINITY;
-    else f = std::ldexp((float) (m + 1024), (int) e - 25);
-    return s ? -f : f;
-}
-inline uint16_t f2h(float x) {   // round to nearest even, as ggml's GGML_FP32_TO_FP16
-    uint32_t b;
-    std::memcpy(&b, &x, 4);
-    const uint32_t s = (b >> 16) & 0x8000, e = (b >> 23) & 0xFF, m = b & 0x7FFFFF;
-    if (e == 0xFF) return (uint16_t) (s | 0x7C00 | (m ? 0x200 : 0));
-    int ne = (int) e - 127 + 15;
-    if (ne >= 31) return (uint16_t) (s | 0x7C00);
-    if (ne <= 0) {
-        if (ne < -10) return (uint16_t) s;
-        // Keep the low bits until rounding: shifting in two steps can turn just above a tie into a tie.
-        const unsigned shift = 14 - ne;
-        const uint32_t mm = m | 0x800000, half = 1u << (shift - 1);
-        uint32_t r = mm >> shift;
-        const uint32_t rem = mm & ((1u << shift) - 1);
-        if (rem > half || (rem == half && (r & 1))) ++r;
-        return (uint16_t) (s | r);
-    }
-    uint32_t r = ((uint32_t) ne << 10) | (m >> 13);
-    const uint32_t rem = m & 0x1FFF;
-    if (rem > 0x1000 || (rem == 0x1000 && (r & 1))) ++r;
-    return (uint16_t) (s | r);
-}
-inline float bf2f(uint16_t b) {
-    const uint32_t u = (uint32_t) b << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
+inline float h2f(uint16_t h) { return ::strata::quant::fp16_to_fp32(h); }
+inline uint16_t f2h(float x) { return ::strata::quant::fp32_to_fp16(x); }
+inline float bf2f(uint16_t b) { return ::strata::quant::f32_from_bf16(b); }
 
 inline const int8_t* kvalues_iq4nl() {
     static const int8_t k[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
@@ -65,13 +38,7 @@ inline const int8_t* kvalues_iq4nl() {
 }
 // the K-quants' 6-bit scale and min of sub-block j (ggml get_scale_min_k4)
 inline void scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
-    if (j < 4) {
-        d = q[j] & 63;
-        m = q[j + 4] & 63;
-    } else {
-        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
-        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
-    }
+    ::strata::quant::unpack_q4_k_scales_mins(q, j, d, m);
 }
 
 // n values (a whole number of blocks) of `type` at `src`, as floats; throws on a type it has no reader for

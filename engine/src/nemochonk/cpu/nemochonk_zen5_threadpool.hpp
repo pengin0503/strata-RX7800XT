@@ -2,6 +2,16 @@
 #define STRATA_NEMOCHONK_CPU_ZEN5_THREADPOOL_HPP
 
 #include "nemochonk_avx512_expert_dispatch.hpp"
+#if __has_include("strata/common/cpu_simd_utils.hpp")
+#include "strata/common/cpu_simd_utils.hpp"
+#else
+#include "../../../include/strata/common/cpu_simd_utils.hpp"
+#endif
+#if __has_include("strata/common/static_thread_pool.hpp")
+#include "strata/common/static_thread_pool.hpp"
+#else
+#include "../../../include/strata/common/static_thread_pool.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -37,7 +47,7 @@ inline constexpr uint32_t kZen5MaxThreads = 16U;
 inline constexpr uint64_t kZen5L3CacheBytes = 32ULL * 1024ULL * 1024ULL;       // 32 MiB shared L3
 inline constexpr uint64_t kZen5L2CacheBytesPerCore = 1024ULL * 1024ULL;        // 1 MiB private L2
 inline constexpr double kZen5Ddr5BandwidthGBps = 89.6;                         // DDR5-5600 dual-ch
-inline constexpr uint32_t kZen5CacheLineBytes = 64U;
+inline constexpr uint32_t kZen5CacheLineBytes = static_cast<uint32_t>(strata::common::kCacheLineBytes);
 inline constexpr uint32_t kZen5CacheLineFloats = kZen5CacheLineBytes / sizeof(float); // 16 floats
 
 inline constexpr uint32_t kZen5MinTileRows = 16U;   // 64B output alignment -> zero false sharing
@@ -63,23 +73,11 @@ inline constexpr uint32_t align_up_cache_line_floats(uint32_t count) noexcept {
 }
 
 inline void zen5_cpu_pause() noexcept {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-  _mm_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-  asm volatile("yield" ::: "memory");
-#else
-  std::this_thread::yield();
-#endif
+  strata::common::cpu_relax_pause();
 }
 
 inline void prefetch_ddr5_stream(const void* ptr) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-  // Read-only prefetch with low temporal locality (locality=1) so streaming cold
-  // DDR5-5600 weights into L2/L3 does not evict hot activation vectors in L1.
-  __builtin_prefetch(ptr, 0, 1);
-#else
-  (void)ptr;
-#endif
+  strata::common::prefetch_stream_l2(ptr);
 }
 
 // Writes `n` float32 elements from `src` to `dst_aligned64` using Zen 5 AVX-512
@@ -128,341 +126,25 @@ inline void zen5_stream_store_f32(float* dst_aligned64,
 #endif
 }
 
-// Per-worker 64-byte cache-line-isolated state for Zen5ThreadPool.
-// Guarantees strictly zero false sharing across the 8 physical Zen 5 cores.
-struct alignas(kZen5CacheLineBytes) Zen5WorkerSlot {
-  std::atomic<uint64_t> done_generation{0ULL};
-  uint64_t seen_generation = 0ULL;
-  std::atomic<uint64_t> jobs_executed{0ULL};
-  uint32_t worker_id = 0U;
-  uint32_t reserved_ = 0U;
-};
-static_assert(alignof(Zen5WorkerSlot) == kZen5CacheLineBytes,
-              "Zen5WorkerSlot must be 64-byte cache-line aligned");
-static_assert((sizeof(Zen5WorkerSlot) % kZen5CacheLineBytes) == 0U,
-              "Zen5WorkerSlot size must be a multiple of 64 bytes");
+// Per-worker 64-byte cache-line-isolated types & L3 tiling delegated to strata::common.
+using Zen5WorkerSlot = strata::common::WorkerSlot;
+using Zen5WorkerAccumulator = strata::common::WorkerAccumulator;
+using Zen5TilingConfig = strata::common::L3TilingConfig;
 
-// Per-worker 64-byte cache-line-isolated tile accumulator (64 floats = 256 B).
-// Prevents cross-core cache-line bouncing during parallel GEMV/reduction tiles
-// and enables aligned non-temporal flushes via zen5_stream_store_f32().
-struct alignas(kZen5CacheLineBytes) Zen5WorkerAccumulator {
-  static constexpr uint32_t kTileFloats = kZen5CacheLineFloats * 4U; // 64 floats (256 B)
-  alignas(kZen5CacheLineBytes) float tile_buf[kTileFloats]{};
-  double scalar_acc = 0.0;
-  std::atomic<uint64_t> tiles_processed{0ULL};
-};
-static_assert(alignof(Zen5WorkerAccumulator) == kZen5CacheLineBytes,
-              "Zen5WorkerAccumulator must be 64-byte cache-line aligned");
-static_assert((sizeof(Zen5WorkerAccumulator) % kZen5CacheLineBytes) == 0U,
-              "Zen5WorkerAccumulator size must be a multiple of 64 bytes");
+using strata::common::compute_l3_row_tile;
 
-struct Zen5TilingConfig {
-  uint64_t l3_cache_bytes = kZen5L3CacheBytes;
-  uint32_t min_tile_rows = kZen5MinTileRows;
-  uint32_t max_tile_rows = kZen5MaxTileRows;
-  uint32_t prefetch_distance_rows = kZen5DefaultPrefetchDistanceRows;
-};
-
-// Computes an L3-cache-aware row tile size so each core's active weight tile fits
-// comfortably inside its share of the 32 MiB shared L3 cache while remaining aligned
-// to 64-byte output cache lines (16 floats).
-inline uint32_t compute_l3_row_tile(uint64_t row_stride_bytes,
-                                    uint64_t activation_bytes,
-                                    uint32_t num_threads,
-                                    const Zen5TilingConfig& cfg = Zen5TilingConfig{}) noexcept {
-  const uint32_t threads = clamp_zen5_thread_count(num_threads);
-  const uint32_t min_rows = std::max<uint32_t>(kZen5CacheLineFloats, cfg.min_tile_rows);
-  const uint32_t max_rows = std::max<uint32_t>(min_rows, cfg.max_tile_rows);
-  if (row_stride_bytes == 0ULL) return min_rows;
-
-  // Allocate 1/8 of per-core L3 share to each tile's streaming weight footprint
-  // (for 8 cores on 32 MiB L3: 4 MiB/core -> 512 KiB/tile budget), leaving ample
-  // headroom for shared activation vectors and concurrent sibling cores.
-  const uint64_t per_core_l3 = cfg.l3_cache_bytes / static_cast<uint64_t>(threads);
-  const uint64_t raw_budget = per_core_l3 / 8ULL;
-  const uint64_t weight_budget =
-      (raw_budget > activation_bytes) ? (raw_budget - activation_bytes) : (raw_budget / 2ULL);
-
-  uint64_t rows = weight_budget / row_stride_bytes;
-  // Align down to 16-row (64-byte float output) boundary to avoid false sharing.
-  rows = (rows / static_cast<uint64_t>(kZen5CacheLineFloats)) *
-         static_cast<uint64_t>(kZen5CacheLineFloats);
-
-  if (rows < static_cast<uint64_t>(min_rows)) return min_rows;
-  if (rows > static_cast<uint64_t>(max_rows)) return max_rows;
-  return static_cast<uint32_t>(rows);
-}
-
-inline void static_partition_range(uint32_t total_items,
-                                   uint32_t num_workers,
-                                   uint32_t worker_id,
-                                   uint32_t& begin_out,
-                                   uint32_t& end_out) noexcept {
-  const uint32_t base = total_items / num_workers;
-  const uint32_t rem = total_items % num_workers;
-  begin_out = worker_id * base + std::min(worker_id, rem);
-  end_out = begin_out + base + (worker_id < rem ? 1U : 0U);
-}
+using strata::common::static_partition_range;
 
 // ============================================================================
-// Persistent RAII Zen 5 Threadpool (Hybrid Spin-Pause Barrier + 64B Isolation)
+// Persistent RAII Zen 5 Threadpool (delegated to strata::common::StaticThreadPool)
 // ============================================================================
 
-class Zen5ThreadPool {
+class Zen5ThreadPool : public strata::common::StaticThreadPool {
  public:
-  // Explicit thread count configuration (1..16, default 8 for Ryzen 7 9700X).
-  // Calling thread participates as worker 0; spawns (num_threads - 1) persistent workers.
   explicit Zen5ThreadPool(uint32_t num_threads = kZen5DefaultThreads,
                           uint32_t spin_pause_iters = kZen5DefaultSpinPauseIters)
-      : num_threads_(clamp_zen5_thread_count(num_threads)),
-        spin_pause_iters_(spin_pause_iters),
-        worker_slots_(std::make_unique<Zen5WorkerSlot[]>(num_threads_)) {
-    for (uint32_t w = 0U; w < num_threads_; ++w) {
-      worker_slots_[w].worker_id = w;
-    }
-    const uint32_t bg_workers = num_threads_ - 1U;
-    workers_.reserve(bg_workers);
-    try {
-      for (uint32_t i = 0U; i < bg_workers; ++i) {
-        const uint32_t worker_id = i + 1U;
-        workers_.emplace_back([this, worker_id]() { worker_loop(worker_id); });
-      }
-    } catch (...) {
-      stop_and_join_workers();
-      throw;
-    }
-  }
-
-  Zen5ThreadPool(const Zen5ThreadPool&) = delete;
-  Zen5ThreadPool& operator=(const Zen5ThreadPool&) = delete;
-  Zen5ThreadPool(Zen5ThreadPool&&) = delete;
-  Zen5ThreadPool& operator=(Zen5ThreadPool&&) = delete;
-
-  ~Zen5ThreadPool() {
-    stop_and_join_workers();
-  }
-
-  uint32_t num_threads() const noexcept { return num_threads_; }
-  uint32_t background_worker_count() const noexcept { return num_threads_ - 1U; }
-  uint32_t spin_pause_iters() const noexcept { return spin_pause_iters_; }
-
-  const Zen5WorkerSlot& worker_slot(uint32_t worker_id) const noexcept {
-    return worker_slots_[worker_id];
-  }
-
-  // Executes fn(worker_id, begin, end) over [0, total_items) partitioned deterministically
-  // across all threads. Blocks via low-latency hybrid spin-pause barrier until all workers
-  // complete the current generation.
-  template <typename Fn>
-  void parallel_for_static_with_worker(uint32_t total_items, Fn&& fn) {
-    if (total_items == 0U) return;
-    if (num_threads_ == 1U || total_items == 1U) {
-      fn(0U, 0U, total_items);
-      worker_slots_[0].jobs_executed.fetch_add(1ULL, std::memory_order_relaxed);
-      return;
-    }
-
-    using FnDecayed = std::remove_reference_t<Fn>;
-    JobThunk thunk = [](void* ctx, uint32_t worker_id, uint32_t begin, uint32_t end) {
-      (*static_cast<FnDecayed*>(ctx))(worker_id, begin, end);
-    };
-    void* ctx = static_cast<void*>(&fn);
-
-    std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
-    pending_exception_ = nullptr;
-    const uint64_t next_gen = dispatch_.generation.load(std::memory_order_relaxed) + 1ULL;
-    dispatch_.active_thunk = thunk;
-    dispatch_.active_ctx = ctx;
-    dispatch_.active_total_items = total_items;
-
-    // RAII guard ensures all background workers finish before `fn` on the stack unwinds.
-    struct WaitGuard {
-      Zen5ThreadPool* self;
-      uint64_t gen;
-      ~WaitGuard() {
-        self->wait_all_workers_done(gen);
-        self->dispatch_.active_thunk = nullptr;
-        self->dispatch_.active_ctx = nullptr;
-        self->dispatch_.active_total_items = 0U;
-      }
-    } guard{this, next_gen};
-
-    // Publish generation with seq_cst so any worker entering condvar sleep either
-    // observes next_gen or has already incremented sleeping_workers before our load.
-    dispatch_.generation.store(next_gen, std::memory_order_seq_cst);
-    if (dispatch_.sleeping_workers.load(std::memory_order_seq_cst) > 0U) {
-      std::lock_guard<std::mutex> state_lock(state_mutex_);
-      cv_start_.notify_all();
-    }
-
-    // Calling thread executes worker 0's deterministic slice.
-    uint32_t begin0 = 0U;
-    uint32_t end0 = 0U;
-    static_partition_range(total_items, num_threads_, 0U, begin0, end0);
-    if (begin0 < end0) {
-      try {
-        thunk(ctx, 0U, begin0, end0);
-      } catch (...) {
-        capture_exception(std::current_exception());
-      }
-    }
-    worker_slots_[0].jobs_executed.fetch_add(1ULL, std::memory_order_relaxed);
-    worker_slots_[0].done_generation.store(next_gen, std::memory_order_release);
-
-    // Wait for all background workers before inspecting/rethrowing any exception.
-    wait_all_workers_done(next_gen);
-    if (pending_exception_) {
-      std::exception_ptr ex = pending_exception_;
-      pending_exception_ = nullptr;
-      std::rethrow_exception(ex);
-    }
-  }
-
-  // Executes fn(begin, end) over [0, total_items) partitioned deterministically across
-  // all threads. Blocks until all workers complete the current generation.
-  template <typename Fn>
-  void parallel_for_static(uint32_t total_items, Fn&& fn) {
-    parallel_for_static_with_worker(
-        total_items, [&](uint32_t /*worker_id*/, uint32_t begin, uint32_t end) {
-          fn(begin, end);
-        });
-  }
-
- private:
-  using JobThunk = void (*)(void* ctx, uint32_t worker_id, uint32_t begin, uint32_t end);
-
-  struct alignas(kZen5CacheLineBytes) DispatchState {
-    JobThunk active_thunk = nullptr;
-    void* active_ctx = nullptr;
-    uint32_t active_total_items = 0U;
-    std::atomic<uint64_t> generation{0ULL};
-    std::atomic<bool> stop{false};
-    std::atomic<uint32_t> sleeping_workers{0U};
-  };
-
-  struct alignas(kZen5CacheLineBytes) CompletionWakeState {
-    std::atomic<bool> dispatcher_sleeping{false};
-  };
-
-  bool all_workers_done(uint64_t target_gen) const noexcept {
-    for (uint32_t w = 1U; w < num_threads_; ++w) {
-      if (worker_slots_[w].done_generation.load(std::memory_order_seq_cst) < target_gen) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  void wait_all_workers_done(uint64_t target_gen) {
-    uint32_t spins = 0U;
-    while (!all_workers_done(target_gen) && spins < spin_pause_iters_) {
-      zen5_cpu_pause();
-      ++spins;
-    }
-    if (!all_workers_done(target_gen)) {
-      std::unique_lock<std::mutex> lock(done_mutex_);
-      completion_.dispatcher_sleeping.store(true, std::memory_order_seq_cst);
-      cv_done_.wait(lock, [this, target_gen]() { return all_workers_done(target_gen); });
-      completion_.dispatcher_sleeping.store(false, std::memory_order_seq_cst);
-    }
-  }
-
-  void worker_loop(uint32_t worker_id) {
-    Zen5WorkerSlot& slot = worker_slots_[worker_id];
-    for (;;) {
-      uint64_t gen = dispatch_.generation.load(std::memory_order_acquire);
-      if (gen == slot.seen_generation && !dispatch_.stop.load(std::memory_order_acquire)) {
-        // Phase A: Low-latency spin-pause (_mm_pause on x86_64) before futex/condvar sleep.
-        uint32_t spins = 0U;
-        while (gen == slot.seen_generation &&
-               !dispatch_.stop.load(std::memory_order_acquire) &&
-               spins < spin_pause_iters_) {
-          zen5_cpu_pause();
-          ++spins;
-          gen = dispatch_.generation.load(std::memory_order_acquire);
-        }
-
-        // Phase B: Condvar sleep fallback if idle beyond spin budget.
-        if (gen == slot.seen_generation && !dispatch_.stop.load(std::memory_order_acquire)) {
-          std::unique_lock<std::mutex> lock(state_mutex_);
-          dispatch_.sleeping_workers.fetch_add(1U, std::memory_order_seq_cst);
-          cv_start_.wait(lock, [this, seen = slot.seen_generation]() {
-            return dispatch_.stop.load(std::memory_order_seq_cst) ||
-                   dispatch_.generation.load(std::memory_order_seq_cst) != seen;
-          });
-          dispatch_.sleeping_workers.fetch_sub(1U, std::memory_order_seq_cst);
-          gen = dispatch_.generation.load(std::memory_order_acquire);
-        }
-      }
-
-      if (dispatch_.stop.load(std::memory_order_acquire)) {
-        return;
-      }
-
-      slot.seen_generation = gen;
-      const JobThunk thunk = dispatch_.active_thunk;
-      void* const ctx = dispatch_.active_ctx;
-      const uint32_t total_items = dispatch_.active_total_items;
-
-      if (thunk != nullptr && total_items > 0U) {
-        uint32_t begin = 0U;
-        uint32_t end = 0U;
-        static_partition_range(total_items, num_threads_, worker_id, begin, end);
-        if (begin < end) {
-          try {
-            thunk(ctx, worker_id, begin, end);
-          } catch (...) {
-            capture_exception(std::current_exception());
-          }
-        }
-      }
-
-      slot.jobs_executed.fetch_add(1ULL, std::memory_order_relaxed);
-      slot.done_generation.store(gen, std::memory_order_seq_cst);
-      if (completion_.dispatcher_sleeping.load(std::memory_order_seq_cst)) {
-        std::lock_guard<std::mutex> lock(done_mutex_);
-        cv_done_.notify_one();
-      }
-    }
-  }
-
-  void stop_and_join_workers() noexcept {
-    dispatch_.stop.store(true, std::memory_order_seq_cst);
-    {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-    }
-    cv_start_.notify_all();
-    for (auto& t : workers_) {
-      if (t.joinable()) {
-        t.join();
-      }
-    }
-  }
-
-  void capture_exception(std::exception_ptr ex) noexcept {
-    std::lock_guard<std::mutex> lock(exception_mutex_);
-    if (!pending_exception_) {
-      pending_exception_ = std::move(ex);
-    }
-  }
-
-  uint32_t num_threads_ = kZen5DefaultThreads;
-  uint32_t spin_pause_iters_ = kZen5DefaultSpinPauseIters;
-  std::unique_ptr<Zen5WorkerSlot[]> worker_slots_;
-
-  std::mutex dispatch_mutex_;
-  std::mutex state_mutex_;
-  std::condition_variable cv_start_;
-  std::mutex done_mutex_;
-  std::condition_variable cv_done_;
-  std::mutex exception_mutex_;
-  std::exception_ptr pending_exception_{};
-
-  DispatchState dispatch_;
-  CompletionWakeState completion_;
-
-  // Declared last so threads are always stopped/joined before any member is destroyed.
-  std::vector<std::thread> workers_;
+      : strata::common::StaticThreadPool(clamp_zen5_thread_count(num_threads),
+                                         spin_pause_iters) {}
 };
 
 // ============================================================================

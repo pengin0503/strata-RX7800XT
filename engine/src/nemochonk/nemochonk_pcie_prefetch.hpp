@@ -3,6 +3,16 @@
 #include "nemochonk_config.hpp"
 #include "nemochonk_moe_scheduler.hpp"
 
+#if defined(__has_include)
+#if __has_include("strata/common/prefetch_nta.hpp")
+#include "strata/common/prefetch_nta.hpp"
+#else
+#include "../../include/strata/common/prefetch_nta.hpp"
+#endif
+#else
+#include "../../include/strata/common/prefetch_nta.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -39,106 +49,29 @@ inline constexpr uint32_t kInvalidHotPoolIndex = std::numeric_limits<uint32_t>::
 // Zen 5 (Ryzen 7 9700X) cache-line geometry & non-temporal (NTA) streaming staging hints.
 // Staging cold DDR5-5600 routed experts into pinned PCIe Gen4 x16 DMA buffers with PREFETCHNTA
 // avoids evicting hot activations and router tables from the 32 MiB L3 cache.
-inline constexpr std::size_t kZen5CacheLineBytes = 64U;
-inline constexpr std::size_t kZen5NtaPrefetchStrideBytes = 64U;
-inline constexpr std::size_t kZen5NtaDefaultLookaheadLines = 8U; // 512 B lookahead on DDR5-5600
+inline constexpr std::size_t kZen5CacheLineBytes = strata::common::kPrefetchCacheLineBytes;
+inline constexpr std::size_t kZen5NtaPrefetchStrideBytes = strata::common::kPrefetchCacheLineBytes;
+inline constexpr std::size_t kZen5NtaDefaultLookaheadLines = strata::common::kPrefetchDefaultLookaheadLines;
 
-inline void prefetch_nta_line(const void* ptr) noexcept {
-  if (!ptr) return;
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-  _mm_prefetch(static_cast<const char*>(ptr), _MM_HINT_NTA);
-#elif defined(__GNUC__) || defined(__clang__)
-  __builtin_prefetch(ptr, 0, 0);
-#else
-  (void)ptr;
-#endif
-}
+using strata::common::prefetch_nta_line;
 
-// Issues non-temporal (NTA) prefetch hints across [src, src + min(byte_size, max_bytes_hint))
-// at 64-byte Zen 5 cache-line stride. Safe for nullptr, byte_size == 0, sub-cache-line sizes,
-// and unaligned pointers/tails. Returns the number of cache-line NTA hints issued.
 inline std::size_t prefetch_cold_expert_block_nta(
     const void* src,
     std::size_t byte_size,
     std::size_t max_bytes_hint = 0U) noexcept {
-  if (!src || byte_size == 0U) {
-    return 0U;
-  }
-  const std::size_t effective_bytes =
-      (max_bytes_hint > 0U && max_bytes_hint < byte_size) ? max_bytes_hint : byte_size;
-  const auto* base = static_cast<const uint8_t*>(src);
-  std::size_t lines_issued = 0U;
-  for (std::size_t offset = 0U; offset < effective_bytes; offset += kZen5NtaPrefetchStrideBytes) {
-    prefetch_nta_line(base + offset);
-    ++lines_issued;
-  }
-  return lines_issued;
+  return strata::common::prefetch_block_nta(src, byte_size, max_bytes_hint);
 }
 
-// Stages a cold DDR5-5600 expert block into a pinned PCIe DMA buffer while issuing Zen 5 NTA
-// lookahead prefetches to prevent L3 cache thrashing on Ryzen 7 9700X.
-// Safe on nullptr, byte_size == 0, unaligned addresses, and arbitrary boundary sizes.
-// Returns the number of bytes staged (0 on invalid arguments or zero size).
 inline std::size_t stage_cold_expert_block_nta(
     void* dst_pinned_dma,
     const void* src_cold_ddr5,
     std::size_t byte_size,
     std::size_t lookahead_lines = kZen5NtaDefaultLookaheadLines) noexcept {
-  if (!dst_pinned_dma || !src_cold_ddr5 || byte_size == 0U) {
-    return 0U;
-  }
-  auto* dst = static_cast<uint8_t*>(dst_pinned_dma);
-  const auto* src = static_cast<const uint8_t*>(src_cold_ddr5);
-  const std::size_t max_lines = std::numeric_limits<std::size_t>::max() / kZen5NtaPrefetchStrideBytes;
-  const std::size_t safe_lines = std::min(lookahead_lines, max_lines);
-  const std::size_t lookahead_bytes = std::min(safe_lines * kZen5NtaPrefetchStrideBytes, byte_size);
-
-  if (lookahead_bytes > 0U) {
-    (void)prefetch_cold_expert_block_nta(src, byte_size, lookahead_bytes);
-  }
-
-  std::size_t offset = 0U;
-  while (offset < byte_size) {
-    const std::size_t chunk =
-        std::min<std::size_t>(kZen5NtaPrefetchStrideBytes, byte_size - offset);
-    if (lookahead_bytes > 0U && lookahead_bytes < byte_size &&
-        offset < (byte_size - lookahead_bytes)) {
-      prefetch_nta_line(src + offset + lookahead_bytes);
-    }
-    std::memcpy(dst + offset, src + offset, chunk);
-    offset += chunk;
-  }
-  return byte_size;
+  return strata::common::stage_block_nta(dst_pinned_dma, src_cold_ddr5, byte_size, lookahead_lines);
 }
 
-// Strict ping-pong double-buffer slot state machine:
-//   IDLE -> PREFETCHING -> READY -> IN_USE -> IDLE
-// Optional cancellation from PREFETCHING/READY -> IDLE is permitted only via cancel_prefetch().
-enum class PingPongSlotState : uint8_t {
-  IDLE = 0,
-  PREFETCHING = 1,
-  READY = 2,
-  IN_USE = 3,
-  CLAIMING = 4,
-};
-
-inline constexpr bool is_legal_slot_transition(PingPongSlotState from,
-                                               PingPongSlotState to,
-                                               bool allow_cancel = false) noexcept {
-  if (from == PingPongSlotState::IDLE && to == PingPongSlotState::CLAIMING) return true;
-  if (from == PingPongSlotState::CLAIMING && to == PingPongSlotState::PREFETCHING) return true;
-  if (from == PingPongSlotState::IDLE && to == PingPongSlotState::PREFETCHING) return true;
-  if (from == PingPongSlotState::PREFETCHING && to == PingPongSlotState::READY) return true;
-  if (from == PingPongSlotState::READY && to == PingPongSlotState::IN_USE) return true;
-  if (from == PingPongSlotState::IN_USE && to == PingPongSlotState::IDLE) return true;
-  if (allow_cancel &&
-      (from == PingPongSlotState::CLAIMING || from == PingPongSlotState::PREFETCHING ||
-       from == PingPongSlotState::READY) &&
-      to == PingPongSlotState::IDLE) {
-    return true;
-  }
-  return false;
-}
+using strata::common::PingPongSlotState;
+using strata::common::is_legal_slot_transition;
 
 // Describes the intervening non-MoE sublayers (GDP, DSA, Dense) immediately preceding
 // each of the 28 MoE sublayers in the 72-sublayer hybrid layout.

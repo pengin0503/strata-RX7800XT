@@ -477,7 +477,7 @@
         static std::atomic<int8_t> s_no_mmq{-1};
         int8_t no_mmq_v = s_no_mmq.load(std::memory_order_relaxed);
         if (no_mmq_v < 0) {
-            no_mmq_v = std::getenv("STRATA_Q36_NO_MMQ") != nullptr ? 1 : 0;
+            no_mmq_v = ::strata::platform::env_flag("STRATA_Q36_NO_MMQ", false) ? 1 : 0;
             s_no_mmq.store(no_mmq_v, std::memory_order_relaxed);
         }
         const bool no_mmq_env = no_mmq_v != 0;
@@ -749,14 +749,7 @@
             auto envn_cached = [](std::atomic<int64_t>& cache, const char* name, int64_t dflt) -> int64_t {
                 int64_t x = cache.load(std::memory_order_relaxed);
                 if (x == INT64_MIN) {
-                    const char* v = std::getenv(name);
-                    if (v == nullptr || *v == '\0') {
-                        x = dflt;
-                    } else {
-                        char* e = nullptr;
-                        const long long parsed = std::strtoll(v, &e, 10);
-                        x = (e == v) ? dflt : (int64_t) parsed;
-                    }
+                    x = (int64_t) ::strata::platform::parse_env_int(name, (int) dflt);
                     cache.store(x, std::memory_order_relaxed);
                 }
                 return x;

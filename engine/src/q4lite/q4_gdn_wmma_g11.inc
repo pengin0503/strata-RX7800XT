@@ -39,7 +39,7 @@ __device__ __forceinline__ gw_h16 gw_acc_to_b(gw_f8 x, GwSel ps) {
         const gw_h2 p = {(_Float16) x[2 * m], (_Float16) x[2 * m + 1]};
         const unsigned own = __builtin_bit_cast(unsigned, p);
 #if defined(STRATA_GDN_WMMA)
-        const unsigned other = __builtin_amdgcn_permlanex16(own, own, 0x76543210u, 0xfedcba98u, false, false);
+        const unsigned other = ::strata::core::wave32_shfl_xor_u32<16>(own);
 #else
         const unsigned other = own;
 #endif
@@ -56,19 +56,7 @@ __device__ __forceinline__ gw_h16 gw_ld(const _Float16* p) {   // 32 bytes of LD
 // 16-lane inclusive prefix sum (lanes 0..15 active) using register-only GFX11 DPP ROW_SHR (bound_ctrl=true, zero-fill)
 // instead of 4x LDS-backed ds_bpermute_b32 (__shfl_up). Bit-exact with the sequential prefix-sum order.
 __device__ __forceinline__ float gw_prefix_sum_16(float g, int l) {
-#if defined(STRATA_GDN_WMMA)
-    { const float u = __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(g), 0x111, 0xF, 0xF, true)); if (l >= 1) g += u; }
-    { const float u = __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(g), 0x112, 0xF, 0xF, true)); if (l >= 2) g += u; }
-    { const float u = __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(g), 0x114, 0xF, 0xF, true)); if (l >= 4) g += u; }
-    { const float u = __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(g), 0x118, 0xF, 0xF, true)); if (l >= 8) g += u; }
-#else
-#pragma unroll
-    for (int o = 1; o < GW_CK; o <<= 1) {
-        const float u = __shfl_up(g, o, GW_CK);
-        if (l >= o) g += u;
-    }
-#endif
-    return g;
+    return strata::core::wave32_prefix_sum_16_f32(g, l);
 }
 // The wave's own LDS writes complete (read back across its lanes).  A gfx11 instruction: gfx12 device passes never run these kernels.
 __device__ __forceinline__ void gw_lds_wait() {

@@ -2,6 +2,11 @@
 
 #include "nemochonk_config.hpp"
 #include "nemochonk_dsa_kv.hpp"
+#if __has_include("strata/common/checked_io.hpp")
+#include "strata/common/checked_io.hpp"
+#else
+#include "../../include/strata/common/checked_io.hpp"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -151,11 +156,12 @@ struct DsaFp8MemoryStats {
 };
 
 inline uint64_t dsa_checked_mul_u64(uint64_t a, uint64_t b, bool& overflow) noexcept {
-  if (a != 0ULL && b > std::numeric_limits<uint64_t>::max() / a) {
+  uint64_t out = 0ULL;
+  if (!strata::common::checked_mul_u64(a, b, out)) {
     overflow = true;
     return std::numeric_limits<uint64_t>::max();
   }
-  return a * b;
+  return out;
 }
 
 inline DsaFp8MemoryStats compute_dsa_fp8_memory_stats(const DsaLightningIndexerConfig& cfg,

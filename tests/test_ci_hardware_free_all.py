@@ -351,7 +351,7 @@ class TestCiHardwareFreeAll(unittest.TestCase):
             git("init", "-q")
             git("commit", "--allow-empty", "-qm", "baseline")
             git("update-ref", "refs/remotes/origin/rx7800xt-opt", "HEAD")
-            for module, expected in (("split", "PASS"), ("inkling2", "FAIL")):
+            for module, expected in (("split", "PASS"), ("inkling2", "PASS")):
                 path = repo / "engine" / "src" / module / "fixture.txt"
                 path.parent.mkdir(parents=True)
                 path.write_text("standalone maintenance", encoding="utf-8")

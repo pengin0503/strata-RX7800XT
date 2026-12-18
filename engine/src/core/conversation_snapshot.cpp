@@ -1,6 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/kv_ring_verify_spans.hpp"
+#include "strata/platform/host_helpers.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -350,12 +351,10 @@ void drain_queued_on_error() {
 // per-segment synchronous GPU copy calls. Default ON on HIP (STRATA_USE_HIP; set STRATA_PARK_HOST_MEMCPY=0 to opt
 // out); opt-in (=1) on other backends.
 bool park_host_memcpy_on() {
-    const char* v = std::getenv("STRATA_PARK_HOST_MEMCPY");
 #if defined(STRATA_USE_HIP)
-    if (v == nullptr || v[0] == '\0') return true;
-    return v[0] != '0';
+    return ::strata::platform::env_bool("STRATA_PARK_HOST_MEMCPY", true);
 #else
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+    return ::strata::platform::env_bool("STRATA_PARK_HOST_MEMCPY", false);
 #endif
 }
 
@@ -760,8 +759,7 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
 bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometry& g, bool queued, bool& copied,
                     std::string& error) {
     copied = false;
-    const char* e = std::getenv("STRATA_KV_COPY_RESIDENT");
-    const bool on = e != nullptr && e[0] != '\0' && e[0] != '0';
+    const bool on = ::strata::platform::env_bool("STRATA_KV_COPY_RESIDENT", false);
     const auto& mf = from.map;
     const auto& mt = to.map;
     if (!on || from.kv_mode != 1 || to.kv_mode != 1 || from.n_slots != to.n_slots || mf.n_slots != mt.n_slots ||

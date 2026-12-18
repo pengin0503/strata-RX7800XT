@@ -130,9 +130,9 @@ __global__ void __launch_bounds__(256) k_r9700_moe_direct_w13_situ_nt(
     float acc = 0.0f;
 
     __shared__ alignas(16) half_t sX[2304];
-    __shared__ half_t s_e4m3[256];
-    __shared__ uint32_t s_sf4_pair[256];
-    __shared__ float s_sf4_sc[256];
+    __shared__ alignas(16) half_t s_e4m3[256];
+    __shared__ alignas(16) uint32_t s_sf4_pair[256];
+    __shared__ alignas(16) float s_sf4_sc[256];
     const bool use_sx = (D <= 2304 && (D & 7) == 0);
     if (use_sx) {
         const int d8 = D >> 3;
@@ -207,7 +207,7 @@ __global__ void __launch_bounds__(256) k_r9700_moe_direct_w13_situ_nt(
     }
 
     const float val = wave32_sum(acc);
-    __shared__ float s_gu[8];
+    __shared__ alignas(16) float s_gu[8];
     if (lane == 0) s_gu[wave] = val;
     __syncthreads();
     if (lane == 0 && (wave & 1) == 0) {
@@ -243,9 +243,9 @@ __global__ void __launch_bounds__(256) k_r9700_moe_direct_w2_par_nt(
 
     const half_t* arow = act_in + static_cast<size_t>(slot_k) * inter;
     __shared__ alignas(16) half_t sA[1024];
-    __shared__ half_t s_e4m3[256];
-    __shared__ uint32_t s_sf4_pair[256];
-    __shared__ float s_sf4_sc[256];
+    __shared__ alignas(16) half_t s_e4m3[256];
+    __shared__ alignas(16) uint32_t s_sf4_pair[256];
+    __shared__ alignas(16) float s_sf4_sc[256];
     const bool use_sa = (inter <= 1024 && (inter & 7) == 0);
     if (use_sa) {
         const int i8 = inter >> 3;
@@ -352,7 +352,7 @@ __global__ void __launch_bounds__(256) k_r9700_quant_bf16_to_fp8_row(
         am = fmaxf(am, fabsf(bf16_to_f32(src[k])));
     }
     am = strata::inkling2::hip::wave32_max(am);
-    __shared__ float s_m[8];
+    __shared__ alignas(16) float s_m[8];
     if (lane == 0) s_m[wave] = am;
     __syncthreads();
     if (tid == 0) {
@@ -395,7 +395,7 @@ __global__ void __launch_bounds__(256) k_r9700_quant_f32_to_fp8_row(
         am = fmaxf(am, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
     }
     am = strata::inkling2::hip::wave32_max(am);
-    __shared__ float s_m[8];
+    __shared__ alignas(16) float s_m[8];
     if (lane == 0) s_m[wave] = am;
     __syncthreads();
     if (tid == 0) {
@@ -437,7 +437,7 @@ __global__ void __launch_bounds__(256) k_r9700_fp8_gemv1_qkvrg(
     float* __restrict__ sink_out,
     int q_dim, int r_dim, int kv_dim, int tot_n, int ns, int K) {
 #if INK_R9700_DEV
-    __shared__ half_t s_e4m3[256];
+    __shared__ alignas(16) half_t s_e4m3[256];
     __shared__ alignas(16) half_t sX[2304];
     const int tid = threadIdx.x;
     s_e4m3[tid] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(tid)));
@@ -516,7 +516,7 @@ __global__ void __launch_bounds__(256) k_r9700_fp8_gemv_mr(
     float* __restrict__ Y,
     int M, int N, int K) {
 #if INK_R9700_DEV
-    __shared__ half_t s_e4m3[256];
+    __shared__ alignas(16) half_t s_e4m3[256];
     __shared__ alignas(16) half_t sX[MT][2304];
     const int tid = threadIdx.x;
     s_e4m3[tid] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(tid)));
@@ -686,7 +686,7 @@ __global__ void __launch_bounds__(64, 8) k_r9700_fp8_wmma_16x32(
     constexpr int BM = 16, BN = 32, BK = 64;
     __shared__ alignas(16) uint8_t sA[2][BM * BK];   // 2,048 B
     __shared__ alignas(16) uint8_t sB[2][BN * BK];   // 4,096 B
-    __shared__ float sXd[2][BM];                     //    64 B -> 6,208 B total!
+    __shared__ alignas(16) float sXd[2][BM];                     //    64 B -> 6,208 B total!
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -1079,8 +1079,8 @@ __global__ void __launch_bounds__(128) k_r9700_moe_build_tiles(
     int max_tiles) {
 #if INK_R9700_DEV
     const int e = threadIdx.x;
-    __shared__ int32_t s_nt[128];
-    __shared__ int32_t s_off[129];
+    __shared__ alignas(16) int32_t s_nt[128];
+    __shared__ alignas(16) int32_t s_off[129];
     const int m_e = exp_off[e + 1] - exp_off[e];
     const int nt = (m_e > 0) ? ((m_e + BM - 1) / BM) : 0;
     s_nt[e] = nt;
@@ -1134,10 +1134,10 @@ __global__ void __launch_bounds__(256, (BM == 64) ? 2 : 1) k_r9700_moe_w13_situ_
 
     __shared__ alignas(16) uint8_t sXq[2][BM * BK];   //  8 KB (BM=64) or 16 KB (BM=128)
     __shared__ alignas(16) uint8_t sWq[2][BN * BK];   // 16 KB
-    __shared__ WsT sWs[2][BN * N_SC];                 //  2 KB (half_t*512 for SF4, float*256 for MX8!)
-    __shared__ half_t s_e4m3_sc[256];                 //  0.5 KB (initialized ONCE per WG!)
-    __shared__ int32_t sTok[BM];
-    __shared__ float sXsc[BM];
+    __shared__ alignas(16) WsT sWs[2][BN * N_SC];                 //  2 KB (half_t*512 for SF4, float*256 for MX8!)
+    __shared__ alignas(16) half_t s_e4m3_sc[256];                 //  0.5 KB (initialized ONCE per WG!)
+    __shared__ alignas(16) int32_t sTok[BM];
+    __shared__ alignas(16) float sXsc[BM];
     __shared__ int32_t s_work_id;
 
     const int tid = threadIdx.x;
@@ -1415,9 +1415,9 @@ __global__ void __launch_bounds__(256, (BM == 64) ? 2 : 1) k_r9700_moe_w2_fp8_pe
 
     __shared__ alignas(16) uint8_t sXq[2][BM * BK];   //  8 KB (BM=64) or 16 KB (BM=128)
     __shared__ alignas(16) uint8_t sWq[2][BN * BK];   // 16 KB
-    __shared__ float sXd[2][BM * 2];                  //  1 KB (BM=64) or  2 KB (BM=128)
-    __shared__ WsT sWs[2][BN * N_SC];                 //  2 KB
-    __shared__ half_t s_e4m3_sc[256];                 //  0.5 KB
+    __shared__ alignas(16) float sXd[2][BM * 2];                  //  1 KB (BM=64) or  2 KB (BM=128)
+    __shared__ alignas(16) WsT sWs[2][BN * N_SC];                 //  2 KB
+    __shared__ alignas(16) half_t s_e4m3_sc[256];                 //  0.5 KB
     __shared__ int32_t s_work_id;                     // -> 27.5 KB (BM=64, 2 WG/CU!) or 36.5 KB (BM=128)
 
     const int tid = threadIdx.x;
@@ -1689,11 +1689,11 @@ __global__ void __launch_bounds__(128, 3) k_r9700_moe_w13_situ_fp8_bm16_persist(
 
     __shared__ alignas(16) uint8_t sXq[2][BM * BK];   //  2 KB
     __shared__ alignas(16) uint8_t sWq[2][BN * BK];   // 16 KB
-    __shared__ WsT sWs[2][BN * N_SC];                 //  2 KB
-    __shared__ half_t s_e4m3_sc[256];                 //  0.5 KB
-    __shared__ int32_t sTok[BM];
-    __shared__ float sXsc[BM];
-    __shared__ float s_am32[16 * 2];
+    __shared__ alignas(16) WsT sWs[2][BN * N_SC];                 //  2 KB
+    __shared__ alignas(16) half_t s_e4m3_sc[256];                 //  0.5 KB
+    __shared__ alignas(16) int32_t sTok[BM];
+    __shared__ alignas(16) float sXsc[BM];
+    __shared__ alignas(16) float s_am32[16 * 2];
     __shared__ int32_t s_work_id;                     // -> 20.7 KB (3 WG/CU!)
 
     const int tid = threadIdx.x;
@@ -1960,9 +1960,9 @@ __global__ void __launch_bounds__(128, 3) k_r9700_moe_w2_fp8_bm16_persist(
 
     __shared__ alignas(16) uint8_t sXq[2][BM * BK];   //  2 KB
     __shared__ alignas(16) uint8_t sWq[2][BN * BK];   // 16 KB
-    __shared__ float sXd[2][BM * N_SC];               //  0.5 KB
-    __shared__ WsT sWs[2][BN * N_SC];                 //  2 KB
-    __shared__ half_t s_e4m3_sc[256];                 //  0.5 KB
+    __shared__ alignas(16) float sXd[2][BM * N_SC];               //  0.5 KB
+    __shared__ alignas(16) WsT sWs[2][BN * N_SC];                 //  2 KB
+    __shared__ alignas(16) half_t s_e4m3_sc[256];                 //  0.5 KB
     __shared__ int32_t s_work_id;                     // -> 21.0 KB (3 WG/CU!)
 
     const int tid = threadIdx.x;
@@ -2173,9 +2173,9 @@ __global__ void __launch_bounds__(128, 2) k_r9700_moe_w13_situ_f16_bm16_persist(
 
     __shared__ alignas(16) half_t sX[BM * LD];     //  2,304 B
     __shared__ alignas(16) half_t sW[BN * LD];     // 18,432 B
-    __shared__ uint32_t s_sf4_pair[256];           //  1,024 B (SF4)
-    __shared__ float s_e4m3[256];                  //  1,024 B (SF4 scale or MX8 weight!)
-    __shared__ int32_t sTok[BM];
+    __shared__ alignas(16) uint32_t s_sf4_pair[256];           //  1,024 B (SF4)
+    __shared__ alignas(16) float s_e4m3[256];                  //  1,024 B (SF4 scale or MX8 weight!)
+    __shared__ alignas(16) int32_t sTok[BM];
     __shared__ int32_t s_work_id;                  // -> 22.8 KB (2 WG/CU!)
 
     const int tid = threadIdx.x;
@@ -2365,8 +2365,8 @@ __global__ void __launch_bounds__(128, 2) k_r9700_moe_w2_f16_bm16_persist(
 
     __shared__ alignas(16) half_t sX[BM * LD];
     __shared__ alignas(16) half_t sW[BN * LD];
-    __shared__ uint32_t s_sf4_pair[256];
-    __shared__ float s_e4m3[256];
+    __shared__ alignas(16) uint32_t s_sf4_pair[256];
+    __shared__ alignas(16) float s_e4m3[256];
     __shared__ int32_t s_work_id;
 
     const int tid = threadIdx.x;

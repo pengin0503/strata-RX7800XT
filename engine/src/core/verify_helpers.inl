@@ -4,7 +4,7 @@ namespace {
 constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
-const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
+const bool g_dbg = ::strata::platform::env_flag("STRATA_VERIFY_DEBUG");
 inline int verify_helper_parse_int(const char* raw, int default_val) noexcept {
     if (raw == nullptr || raw[0] == '\0') return default_val;
     errno = 0;
@@ -46,19 +46,18 @@ inline cudaError_t verify_helper_sync_stream(cudaStream_t cs) noexcept {
     return se;
 }
 inline bool env_is_one(const char* name) { const char* v = std::getenv(name); return v != nullptr && v[0] == '1'; }
-inline bool env_default_on(const char* name) { const char* v = std::getenv(name); return v == nullptr || v[0] != '0'; }
+inline bool env_default_on(const char* name) { return ::strata::platform::env_bool(name, true); }
 inline int env_opt_bool(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr ? (verify_helper_parse_int(v, 0) != 0 ? 1 : 0) : -1;
+    if (!::strata::platform::env_flag(name)) return -1;
+    return ::strata::platform::parse_env_int(name, 0) != 0 ? 1 : 0;
 }
 inline std::chrono::seconds verify_timeout_s() {
     constexpr int kDefSec = 30;   // #5718: ROCm/Linux memory-pressure reclaim can delay a layer past 20 s
-    const int s = verify_helper_parse_int(std::getenv("STRATA_VERIFY_TIMEOUT_S"), kDefSec);
+    const int s = ::strata::platform::parse_env_int("STRATA_VERIFY_TIMEOUT_S", kDefSec);
     return std::chrono::seconds(s > 0 ? s : kDefSec);
 }
 inline bool verify_strict_fence() {
-    const char* e = std::getenv("STRATA_VERIFY_STRICT_FENCE");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
+    return ::strata::platform::env_bool("STRATA_VERIFY_STRICT_FENCE", false);
 }
 inline void verify_publish_store_fence(bool strict_fence) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -285,7 +284,7 @@ inline bool g_qfuse_hc() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
-    return verify_helper_parse_int(std::getenv("STRATA_GRAPH_PRIO"), 0) != 0;
+    return ::strata::platform::parse_env_int("STRATA_GRAPH_PRIO", 0) != 0;
 #endif
 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -537,8 +536,7 @@ struct Bump {
 //   STRATA_VERIFY_COHERENT=1  the handshake words and rows in explicitly coherent (fine-grained) host memory
 //   STRATA_DOORBELL_STORE=1   the GPU stores each step's ring instead of read-modify-writing it over PCIe
 bool env_on(const char* name) {
-    const char* e = std::getenv(name);
-    return e != nullptr && e[0] != 0 && e[0] != '0';
+    return ::strata::platform::env_bool(name, false);
 }
 #if defined(STRATA_USE_HIP)
 const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
@@ -576,8 +574,7 @@ bool batch_side_mixer_on() { return env_on("STRATA_BATCH_SIDE_MIXER"); }
 // STRATA_BATCH_ATTN_ROWS=1 / STRATA_BATCH_GDN_GROUPS=1 (opt-in, #2234): see record_window and capture_commit_batch.  Read at the
 // first use, like the switches above (main() sets platform defaults after the namespace-scope constants are initialised).
 bool env_nonzero(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr && verify_helper_parse_int(v, 0) != 0;
+    return ::strata::platform::parse_env_int(name, 0) != 0;
 }
 std::atomic<bool> g_mk_off{false};
 bool g_megakernel() {
@@ -606,11 +603,10 @@ bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && 
 // Qwen IQ3_S: decode -6.4% with it, ids identical), so there the table leaves it out and this default (off on HIP) applies.
 // Read on first use, after that table ran.
 bool sh_stream_on() {
-    if (const char* v = std::getenv("STRATA_SH_STREAM")) return v[0] != '0';
 #if defined(STRATA_USE_HIP)
-    return false;
+    return ::strata::platform::env_bool("STRATA_SH_STREAM", false);
 #else
-    return true;
+    return ::strata::platform::env_bool("STRATA_SH_STREAM", true);
 #endif
 }
 
@@ -623,8 +619,8 @@ bool sh_stream_on() {
 // first costs about 1.4% decode on gfx1151).  Mode 0: never, 1: every launch, 2: the first launch of each graph.  Default:
 // 2 on HIP, 0 elsewhere (the CUDA path is unchanged).  STRATA_VERIFY_EARLY_PLE_FLAG=0 / 1 / 2 forces a mode.
 int early_ple_flag_mode() {
-    if (const char* v = std::getenv("STRATA_VERIFY_EARLY_PLE_FLAG")) {
-        const int x = verify_helper_parse_int(v, 0);
+    if (::strata::platform::env_flag("STRATA_VERIFY_EARLY_PLE_FLAG")) {
+        const int x = ::strata::platform::parse_env_int("STRATA_VERIFY_EARLY_PLE_FLAG", 0);
         return x < 0 ? 0 : std::min(2, x);
     }
 #if defined(STRATA_USE_HIP)
@@ -672,8 +668,8 @@ bool fuse_wait_on() {
     if (env >= 0) return env != 0;
     return strata::core::decode_mega_fuse_enabled() || strata::core::is_zero_copy_moe_mailbox_enabled() || device_is_gfx12();
 #else
-    if (const char* v = std::getenv("STRATA_FUSE_WAIT")) {
-        const int env = verify_helper_parse_int(v, 0);
+    if (::strata::platform::env_flag("STRATA_FUSE_WAIT")) {
+        const int env = ::strata::platform::parse_env_int("STRATA_FUSE_WAIT", 0);
         return env == 1 || env == 2;
     }
     return device_is_sm75();
@@ -684,8 +680,7 @@ bool fuse_rows_on() {
 #if defined(STRATA_USE_HIP)
     return fuse_wait_on();
 #else
-    const char* v = std::getenv("STRATA_FUSE_WAIT");
-    return v != nullptr && verify_helper_parse_int(v, 0) == 1;
+    return ::strata::platform::parse_env_int("STRATA_FUSE_WAIT", 0) == 1;
 #endif
 }
 

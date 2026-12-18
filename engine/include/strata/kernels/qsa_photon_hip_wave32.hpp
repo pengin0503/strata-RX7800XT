@@ -716,11 +716,11 @@ static __global__ __launch_bounds__(kPhotonWorkgroupThreads, 2) void qsa_photon_
     constexpr uint32_t kBlkPad  = lds_padded_stride(static_cast<uint32_t>(kPhotonBlockTokens));
     constexpr uint32_t kWavePad = lds_padded_stride(static_cast<uint32_t>(kWave32Size));
 
-    __shared__ float s_mu[kHdPad];
-    __shared__ float s_axis[kHdPad];
-    __shared__ float s_d2[kBlkPad];
-    __shared__ int   s_cluster[kBlkPad];
-    __shared__ float s_wave_scratch[kPhotonWorkgroupWaves][kWavePad];
+    __shared__ alignas(16) float s_mu[kHdPad];
+    __shared__ alignas(16) float s_axis[kHdPad];
+    __shared__ alignas(16) float s_d2[kBlkPad];
+    __shared__ alignas(16) int   s_cluster[kBlkPad];
+    __shared__ alignas(16) float s_wave_scratch[kPhotonWorkgroupWaves][kWavePad];
 
     const int blk  = first_blk + static_cast<int>(blockIdx.x);
     const int kh   = static_cast<int>(blockIdx.y);
@@ -827,8 +827,8 @@ static __global__ __launch_bounds__(kPhotonWorkgroupThreads, 2) void qsa_photon_
     if (n_pblks > kPhotonMaxBlocks256k) n_pblks = kPhotonMaxBlocks256k;
 
     constexpr uint32_t kHdPad = lds_padded_stride(static_cast<uint32_t>(kPhotonHeadDim));
-    __shared__ float    s_q[kPhotonGqaGroup][kHdPad];
-    __shared__ uint32_t s_covered[kPhotonMaxBlocks256k];
+    __shared__ alignas(16) float    s_q[kPhotonGqaGroup][kHdPad];
+    __shared__ alignas(16) uint32_t s_covered[kPhotonMaxBlocks256k];
 
     const int sp   = static_cast<int>(blockIdx.x);
     const int kh   = static_cast<int>(blockIdx.y);
@@ -922,8 +922,8 @@ static __global__ __launch_bounds__(kPhotonWorkgroupThreads, 2) void qsa_photon_
         long long qsa_scratch_stride = 0,
         int gqa_group = 0) {
     constexpr uint32_t kWavePad = lds_padded_stride(static_cast<uint32_t>(kWave32Size));
-    __shared__ float s_wave_m[kWavePad];
-    __shared__ float s_wave_l[kWavePad];
+    __shared__ alignas(16) float s_wave_m[kWavePad];
+    __shared__ alignas(16) float s_wave_l[kWavePad];
 
     const int qh   = static_cast<int>(blockIdx.x);
     const int qi   = static_cast<int>(blockIdx.y);

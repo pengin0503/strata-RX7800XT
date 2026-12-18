@@ -137,6 +137,16 @@ struct InkCfg {
     int n_global_visits = 8;
 
     void build_visit_schedule() {
+        if (n_phys <= 0 || core_start < 0 || core_end <= core_start || core_end > n_phys || num_passes < 0) {
+            n_visits = 0;
+            n_swa_visits = 0;
+            n_global_visits = 0;
+            visit_to_phys.clear();
+            visit_to_pass.clear();
+            visit_is_swa.clear();
+            visit_kv_slot.clear();
+            return;
+        }
         const int core_len = core_end - core_start;
         n_visits = core_start + num_passes * core_len + (n_phys - core_end);
         visit_to_phys.resize(n_visits);

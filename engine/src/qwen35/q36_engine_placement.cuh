@@ -12,7 +12,7 @@
 inline bool q36_placement_env_flag(std::atomic<int8_t>& cache, const char* name) {
     int8_t v = cache.load(std::memory_order_relaxed);
     if (v < 0) {
-        v = std::getenv(name) != nullptr ? 1 : 0;
+        v = ::strata::platform::env_flag(name, false) ? 1 : 0;
         cache.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -23,24 +23,9 @@ inline bool q36_layer_blob_dense(const Layer& L) {
            L.L.bytes == L.L.down_off + L.src_dsz && L.stride == L.L.bytes;
 }
 
+// Queries Linux /proc/meminfo MemAvailable (or Windows GlobalMemoryStatusEx) via shared host_helpers.hpp.
 inline size_t q36_host_avail_ram_bytes() {
-#if defined(__linux__)
-    if (std::FILE* f = std::fopen("/proc/meminfo", "rb")) {
-        char line[256];
-        size_t kb = 0;
-        while (std::fgets(line, sizeof line, f)) {
-            if (std::strncmp(line, "MemAvailable:", 13) == 0) {
-                char* e = nullptr;
-                const unsigned long long v = std::strtoull(line + 13, &e, 10);
-                if (e != line + 13) kb = (size_t) v;
-                break;
-            }
-        }
-        std::fclose(f);
-        if (kb > 0) return kb << 10;
-    }
-#endif
-    return 0;
+    return ::strata::platform::host_avail_ram_bytes();
 }
 
 static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err) {
@@ -581,15 +566,7 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
     if (V <= 0) return 0;
     strata::qwen35::apply_penalties(lg, s, hist);
     if (s.temperature <= 0.f || !std::isfinite(s.temperature)) {
-        int best = 0;
-        float best_v = lg[0];
-        bool have_finite = std::isfinite(best_v);
-        for (int i = 1; i < V; ++i) {
-            const float x = lg[i];
-            if (!std::isfinite(x)) continue;
-            if (!have_finite || x > best_v) { best_v = x; best = i; have_finite = true; }
-        }
-        return best;
+        return static_cast<int>(::strata::common::argmax_logits(lg.data(), lg.size()));
     }
     const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, V));
     constexpr int kStackMax = 64;
@@ -683,9 +660,7 @@ bool is_eos(int t) { return t == 248044 || t == 248046; }
 constexpr int32_t kImagePad = 248056;   // <|image_pad|>
 
 uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
-    const uint8_t* b = (const uint8_t*) p;
-    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
-    return h;
+    return ::strata::platform::fnv1a_64(p, n, h);
 }
 
 /// A request's pictures: the encoder's rows in prompt order, each picture's cell run, and the positions.

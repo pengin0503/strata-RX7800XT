@@ -72,41 +72,14 @@ size_t row_bytes(int type, int64_t n) {
     return (size_t) (n / be) * (size_t) bb;
 }
 
-inline float bf16_to_f32(uint16_t b) {
-    const uint32_t u = (uint32_t) b << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
+inline float bf16_to_f32(uint16_t b) { return ::strata::kernels::f32_from_bf16(b); }
 
 // IEEE binary16 -> f32. Uses F16C hardware instruction on Zen 5 / x86_64 when available; exact bit-twiddling fallback otherwise.
 inline float f16_to_f32(uint16_t h) {
 #if defined(__F16C__)
     return _cvtsh_ss(h);
 #else
-    const uint32_t sign = (uint32_t) (h & 0x8000) << 16;
-    const uint32_t exponent = (h >> 10) & 0x1f;
-    const uint32_t mantissa = h & 0x3ff;
-    uint32_t u;
-    if (exponent == 0) {
-        if (mantissa == 0) {
-            u = sign;                                               // +-0
-        } else {
-            uint32_t m = mantissa, shift = 0;                        // subnormal: normalize it
-            while ((m & 0x400) == 0) {
-                m <<= 1;
-                ++shift;
-            }
-            u = sign | ((uint32_t) (127 - 14 - shift) << 23) | ((m & 0x3ff) << 13);
-        }
-    } else if (exponent == 0x1f) {
-        u = sign | 0x7f800000u | (mantissa << 13);                   // inf / nan
-    } else {
-        u = sign | ((exponent + (127 - 15)) << 23) | (mantissa << 13);
-    }
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
+    return ::strata::kernels::f32_from_f16(h);
 #endif
 }
 

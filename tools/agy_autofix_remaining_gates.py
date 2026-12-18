@@ -94,11 +94,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.sync_licenses:
-        subprocess.run(
-            [sys.executable, str(REPO_ROOT / "tools" / "sync_lgplv3_licenses.py")],
-            check=True,
-            timeout=60,
-        )
+        try:
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools" / "sync_lgplv3_licenses.py")],
+                check=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            sys.stderr.write(f"error: --sync-licenses failed: {exc}\n")
+            return 2
 
     report = run_all_checks(REPO_ROOT)
     if args.json:

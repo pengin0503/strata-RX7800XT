@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/kernels/gfx_arch.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -40,8 +41,8 @@ bool query_wmma_arch(bool& out_g11, bool& out_g12) {
     if (dev != last_dev) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
-        cached_g11 = std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
-        cached_g12 = std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
+        cached_g11 = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+        cached_g12 = strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
         last_dev = dev;
     }
     out_g11 = cached_g11;

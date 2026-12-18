@@ -215,7 +215,7 @@ __global__ void __launch_bounds__(256) k_halo_quant_act_iu4_row(
         amax = fmaxf(amax, fabsf(v));
     }
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
-    __shared__ float s_w[8];
+    __shared__ alignas(16) float s_w[8];
     if (lane == 0) s_w[wave] = amax;
     __syncthreads();
     if (tid == 0) {
@@ -299,11 +299,11 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_iu4_128(
 
     __shared__ alignas(16) uint2 sXq[2][BM * LD4];  // 10,240 B
     __shared__ alignas(16) uint2 sWq[2][BN * LD4];  // 10,240 B
-    __shared__ float sWs[2][BN * 4];                //  4,096 B
-    __shared__ float s_e4m3[256];                   //  1,024 B
-    __shared__ uint8_t s_lut2x[256];                //    256 B
-    __shared__ uint8_t s_lut1x[256];                //    256 B
-    __shared__ int32_t sTok[BM];                    //    512 B -> 26.6 KB total (2 WG/CU!)
+    __shared__ alignas(16) float sWs[2][BN * 4];                //  4,096 B
+    __shared__ alignas(16) float s_e4m3[256];                   //  1,024 B
+    __shared__ alignas(16) uint8_t s_lut2x[256];                //    256 B
+    __shared__ alignas(16) uint8_t s_lut1x[256];                //    256 B
+    __shared__ alignas(16) int32_t sTok[BM];                    //    512 B -> 26.6 KB total (2 WG/CU!)
 
     const int tid = threadIdx.x;
     {
@@ -493,10 +493,10 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_iu4_128(
 
     __shared__ alignas(16) uint2 sXq[2][BM * LD4];
     __shared__ alignas(16) uint2 sWq[2][BN * LD4];
-    __shared__ float sWs[2][BN * 4];
-    __shared__ float s_e4m3[256];
-    __shared__ uint8_t s_lut2x[256];
-    __shared__ uint8_t s_lut1x[256];
+    __shared__ alignas(16) float sWs[2][BN * 4];
+    __shared__ alignas(16) float s_e4m3[256];
+    __shared__ alignas(16) uint8_t s_lut2x[256];
+    __shared__ alignas(16) uint8_t s_lut1x[256];
 
     const int tid = threadIdx.x;
     {
@@ -687,10 +687,10 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_bm16(
 
     __shared__ alignas(16) half_t sX[2][BM * LD];     //  2,560 B
     __shared__ alignas(16) half_t sW[2][BN * LD];     // 20,480 B -> 23.0 KB total (2 WG/CU!)
-    __shared__ half_t s_e4m3[CODEC_KIND == 2 ? 256 : 1];
-    __shared__ uint32_t s_sf4_pair[CODEC_KIND == 1 ? 256 : 1];
-    __shared__ uint32_t s_sf4_sc2[CODEC_KIND == 1 ? 256 : 1];
-    __shared__ int32_t sTok[BM];
+    __shared__ alignas(16) half_t s_e4m3[CODEC_KIND == 2 ? 256 : 1];
+    __shared__ alignas(16) uint32_t s_sf4_pair[CODEC_KIND == 1 ? 256 : 1];
+    __shared__ alignas(16) uint32_t s_sf4_sc2[CODEC_KIND == 1 ? 256 : 1];
+    __shared__ alignas(16) int32_t sTok[BM];
 
     const int tid = threadIdx.x;
     if constexpr (CODEC_KIND == 2) {
@@ -841,9 +841,9 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_bm16(
 
     __shared__ alignas(16) half_t sX[2][BM * LD];
     __shared__ alignas(16) half_t sW[2][BN * LD];
-    __shared__ half_t s_e4m3[CODEC_KIND == 2 ? 256 : 1];
-    __shared__ uint32_t s_sf4_pair[CODEC_KIND == 1 ? 256 : 1];
-    __shared__ uint32_t s_sf4_sc2[CODEC_KIND == 1 ? 256 : 1];
+    __shared__ alignas(16) half_t s_e4m3[CODEC_KIND == 2 ? 256 : 1];
+    __shared__ alignas(16) uint32_t s_sf4_pair[CODEC_KIND == 1 ? 256 : 1];
+    __shared__ alignas(16) uint32_t s_sf4_sc2[CODEC_KIND == 1 ? 256 : 1];
 
     const int tid = threadIdx.x;
     if constexpr (CODEC_KIND == 2) {
@@ -989,7 +989,7 @@ __global__ void __launch_bounds__(256) k_halo_unembed_wmma_softcap(
 
     __shared__ alignas(16) half_t sX[BM * LD];   // 5,120 B
     __shared__ alignas(16) half_t sW[BN * LD];   // 5,120 B -> 10.2 KB (4 WG/CU!)
-    __shared__ int32_t sRow[BM];
+    __shared__ alignas(16) int32_t sRow[BM];
 
     const int tid = threadIdx.x;
     if (tid < BM) sRow[tid] = (m_blk + tid < n_want) ? want_idx[m_blk + tid] : 0;
@@ -1133,10 +1133,10 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_i8_64(
 
     __shared__ alignas(16) int8_t sXq[2][BM * LD];   // 20,480 B
     __shared__ alignas(16) int8_t sWq[2][BN * LD];   // 20,480 B
-    __shared__ float sXd[2][BM];                     //  1,024 B
-    __shared__ float sWs[2][BN];                     //  1,024 B
-    __shared__ float s_e4m3[256];                    //  1,024 B
-    __shared__ int32_t sTok[BM];                     //    512 B
+    __shared__ alignas(16) float sXd[2][BM];                     //  1,024 B
+    __shared__ alignas(16) float sWs[2][BN];                     //  1,024 B
+    __shared__ alignas(16) float s_e4m3[256];                    //  1,024 B
+    __shared__ alignas(16) int32_t sTok[BM];                     //    512 B
 
     const int tid = threadIdx.x;
     s_e4m3[tid] = e4m3fn_to_f32(static_cast<uint8_t>(tid));
@@ -1337,9 +1337,9 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_i8_64(
 
     __shared__ alignas(16) int8_t sXq[2][BM * LD];
     __shared__ alignas(16) int8_t sWq[2][BN * LD];
-    __shared__ float sXd[2][BM];
-    __shared__ float sWs[2][BN];
-    __shared__ float s_e4m3[256];
+    __shared__ alignas(16) float sXd[2][BM];
+    __shared__ alignas(16) float sWs[2][BN];
+    __shared__ alignas(16) float s_e4m3[256];
 
     const int tid = threadIdx.x;
     s_e4m3[tid] = e4m3fn_to_f32(static_cast<uint8_t>(tid));

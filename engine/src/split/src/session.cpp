@@ -39,6 +39,13 @@ double Dist::prob(int id) const {
 }
 
 Dist make_dist(const std::vector<std::pair<float, int>>& cand, const Sampling& s) {
+    if (cand.empty()) throw std::runtime_error("sampling: empty candidate list");
+    if (!(s.temperature > 0.f)) {
+        Dist d;
+        d.ids.push_back(cand[0].second);
+        d.p.push_back(1.0);
+        return d;
+    }
     const int k = (s.top_k <= 0 || s.top_k > (int) cand.size()) ? (int) cand.size() : s.top_k;
     int keep = k;
     const double mx = cand[0].first;
@@ -50,12 +57,14 @@ Dist make_dist(const std::vector<std::pair<float, int>>& cand, const Sampling& s
             ew[(size_t) i] = w;
             sum += w;
         }
-        double cum = 0.0;
-        for (int i = 0; i < k; ++i) {
-            cum += ew[(size_t) i] / sum;
-            if (cum >= (double) s.top_p) {
-                keep = i + 1;
-                break;
+        if (sum > 0.0 && std::isfinite(sum)) {
+            double cum = 0.0;
+            for (int i = 0; i < k; ++i) {
+                cum += ew[(size_t) i] / sum;
+                if (cum >= (double) s.top_p) {
+                    keep = i + 1;
+                    break;
+                }
             }
         }
     }
@@ -77,11 +86,17 @@ Dist make_dist(const std::vector<std::pair<float, int>>& cand, const Sampling& s
         d.p.push_back(std::exp(cand[i].first * inv_t - smx));
         sum += d.p.back();
     }
-    for (double& v : d.p) v /= sum;
+    if (sum > 0.0 && std::isfinite(sum)) {
+        for (double& v : d.p) v /= sum;
+    } else {
+        const double u = 1.0 / (double) d.p.size();
+        for (double& v : d.p) v = u;
+    }
     return d;
 }
 
 int draw(const Dist& d, double u) {
+    if (d.ids.empty()) throw std::runtime_error("sampling: empty distribution");
     double cum = 0.0;
     for (size_t i = 0; i < d.ids.size(); ++i) {
         cum += d.p[i];
@@ -94,7 +109,8 @@ namespace {
 // each penalized token once with its count among the last n of seq
 std::vector<std::pair<int, int>> window_counts(const std::vector<int>& seq, int n) {
     std::vector<std::pair<int, int>> out;
-    const size_t start = seq.size() > (size_t) n ? seq.size() - n : 0;
+    if (n <= 0) return out;
+    const size_t start = seq.size() > (size_t) n ? seq.size() - (size_t) n : 0;
     out.reserve(seq.size() - start);
     for (size_t i = start; i < seq.size(); ++i) {
         if (seq[i] >= Engine::IMAGE_TOK) continue;   // image cells are not vocabulary tokens
@@ -366,7 +382,11 @@ void Session::reload(const Engine::SeqState& s) {
 
 // least recently used parked conversations out until the held states and `need` more fit the budget
 void Session::evict(size_t need) {
-    while (bytes_held() + need > cache_->budget && !cache_->parked.empty()) {
+    auto over_budget = [&] {
+        const size_t held = bytes_held();
+        return held > cache_->budget || need > cache_->budget - held;
+    };
+    while (over_budget() && !cache_->parked.empty()) {
         size_t old = 0;
         for (size_t i = 1; i < cache_->parked.size(); ++i)
             if (cache_->parked[i].used < cache_->parked[old].used) old = i;
@@ -374,7 +394,7 @@ void Session::evict(size_t need) {
         cache_->parked.erase(cache_->parked.begin() + old);
         ++cache_->evictions;
     }
-    while (bytes_held() + need > cache_->budget && !live_.ckpts.empty()) live_.ckpts.erase(live_.ckpts.begin());
+    while (over_budget() && !live_.ckpts.empty()) live_.ckpts.erase(live_.ckpts.begin());
 }
 
 CacheStats Session::cache_stats() const {

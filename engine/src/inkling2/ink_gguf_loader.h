@@ -24,6 +24,16 @@
 
 #include "ink_batch.h"
 #include "ink_safetensors_loader.h"
+#if __has_include("strata/common/gguf_wire.hpp")
+#include "strata/common/gguf_wire.hpp"
+#else
+#include "../../include/strata/common/gguf_wire.hpp"
+#endif
+#if __has_include("strata/common/http_json_core.hpp")
+#include "strata/common/http_json_core.hpp"
+#else
+#include "../../include/strata/common/http_json_core.hpp"
+#endif
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/core/ink_dspark_layout.hpp"
@@ -100,7 +110,7 @@ inline bool has_gguf_magic(const std::string& path) {
     uint32_t magic = 0;
     size_t n = std::fread(&magic, 1, 4, fp);
     std::fclose(fp);
-    return n == 4 && magic == 0x46554747u;
+    return n == 4 && magic == ::strata::common::kGgufMagic;
 }
 
 inline strata::quant::Type ggml_to_quant_type(uint32_t t) noexcept {
@@ -165,27 +175,7 @@ inline void repack_gguf_nvfp4_row_to_sf4(const uint8_t* src_row, uint8_t* dst_pa
 }
 
 inline std::string json_escape_str(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    out.push_back('"');
-    for (unsigned char c : s) {
-        if (c == '"') out += "\\\"";
-        else if (c == '\\') out += "\\\\";
-        else if (c == '\b') out += "\\b";
-        else if (c == '\f') out += "\\f";
-        else if (c == '\n') out += "\\n";
-        else if (c == '\r') out += "\\r";
-        else if (c == '\t') out += "\\t";
-        else if (c < 0x20) {
-            char buf[8];
-            std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(c));
-            out += buf;
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    out.push_back('"');
-    return out;
+    return ::strata::common::json_string(s);
 }
 
 // Full-array GGUF tokenizer extractor (strata::GgufFile truncates array metadata to 64 items for speed,
@@ -226,7 +216,7 @@ inline bool extract_gguf_tokenizer_json(const std::string& shard0_path, std::str
 
     uint32_t magic = 0, ver = 0;
     uint64_t n_tensors = 0, n_kv = 0;
-    if (!rd_u32(magic) || magic != 0x46554747u || !rd_u32(ver) || !rd_u64(n_tensors) || !rd_u64(n_kv)) {
+    if (!rd_u32(magic) || magic != ::strata::common::kGgufMagic || !rd_u32(ver) || !rd_u64(n_tensors) || !rd_u64(n_kv)) {
         std::fclose(fp);
         err = "invalid GGUF header during tokenizer extraction";
         return false;

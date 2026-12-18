@@ -162,7 +162,9 @@ class TestRound3UniversalInvariants(unittest.TestCase):
     def test_sm86_cuda_parity_guards_intact_in_round3_sources(self):
         kv_mall = (REPO_ROOT / "engine/include/strata/kernels/kv_mall_hint.hpp").read_text(encoding="utf-8")
         self.assertIn("#if defined(__HIP_DEVICE_COMPILE__)", kv_mall)
-        self.assertIn("__builtin_nontemporal_load", kv_mall)
+        self.assertIn("global_load_b32 %0, %1, off dlc", kv_mall)
+        self.assertIn("s_waitcnt vmcnt(0)", kv_mall)
+        self.assertNotIn("__builtin_nontemporal_load", kv_mall)
         self.assertIn("#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350", kv_mall)
         self.assertIn("__ldcs", kv_mall)
 

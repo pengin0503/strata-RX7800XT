@@ -165,13 +165,13 @@ __global__ void __launch_bounds__(256) k_tree_pass0_prune_halo(
     const int wave = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ float s_h[2304];             // 9.2 KB: normalized hidden state of current parent
-    __shared__ float s_w[8];
-    __shared__ float s_score[16];           // Pass-0 cumulative score per node
-    __shared__ int32_t s_par[16];
-    __shared__ int32_t s_tok[16];
-    __shared__ int32_t s_sel[16];           // selected original node indices (sorted ascending!)
-    __shared__ int32_t s_o2n[16];           // old idx -> new idx (-1 if pruned)
+    __shared__ alignas(16) float s_h[2304];             // 9.2 KB: normalized hidden state of current parent
+    __shared__ alignas(16) float s_w[8];
+    __shared__ alignas(16) float s_score[16];           // Pass-0 cumulative score per node
+    __shared__ alignas(16) int32_t s_par[16];
+    __shared__ alignas(16) int32_t s_tok[16];
+    __shared__ alignas(16) int32_t s_sel[16];           // selected original node indices (sorted ascending!)
+    __shared__ alignas(16) int32_t s_o2n[16];           // old idx -> new idx (-1 if pruned)
     __shared__ float s_inv;
 
     if (tid < 16) {
@@ -444,7 +444,7 @@ __global__ void __launch_bounds__(256) k5_dspark_base_top2_screen_u4(
         } red;
     };
     __shared__ alignas(16) U4Lds u;
-    __shared__ uint16_t s_nib2[256];  // 512 B LUT: byte (2 signed 4-bit nibbles) -> packed 2x int8!
+    __shared__ alignas(16) uint16_t s_nib2[256];  // 512 B LUT: byte (2 signed 4-bit nibbles) -> packed 2x int8!
 
     {
         int lo = static_cast<int>(tid & 15);
@@ -739,7 +739,7 @@ __global__ void __launch_bounds__(256) k6_tree_unembed_top1_per_blk_halo(
     const int wave = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ float s_h[2304];
+    __shared__ alignas(16) float s_h[2304];
     for (int k = tid; k < D; k += 256) s_h[k] = h_norm[static_cast<size_t>(m) * D + k];
     __syncthreads();
 
@@ -802,8 +802,8 @@ __global__ void __launch_bounds__(256) k6_tree_unembed_top1_per_blk_halo(
         }
     }
 
-    __shared__ float sv[8];
-    __shared__ int32_t si[8];
+    __shared__ alignas(16) float sv[8];
+    __shared__ alignas(16) int32_t si[8];
     if (lane == 0) { sv[wave] = best_v; si[wave] = best_i; }
     __syncthreads();
     if (tid == 0) {
@@ -845,17 +845,17 @@ __global__ void __launch_bounds__(256) k6_tree_verify_stochastic_walk_halo(
     const uint64_t rng_offset = sp->rng_offset;
     const int max_emit = sp->max_emit;
 
-    __shared__ float s_v[256];
-    __shared__ int32_t s_id[256];
-    __shared__ float s_p[256];
-    __shared__ float s_w[8];
-    __shared__ float s_h[2304];
+    __shared__ alignas(16) float s_v[256];
+    __shared__ alignas(16) int32_t s_id[256];
+    __shared__ alignas(16) float s_p[256];
+    __shared__ alignas(16) float s_w[8];
+    __shared__ alignas(16) float s_h[2304];
     __shared__ int32_t s_cur_node;
     __shared__ int32_t s_next_node;
     __shared__ int32_t s_done;
-    __shared__ int32_t s_child_ids[16];
-    __shared__ int32_t s_child_toks[16];
-    __shared__ float   s_child_logits[16];
+    __shared__ alignas(16) int32_t s_child_ids[16];
+    __shared__ alignas(16) int32_t s_child_toks[16];
+    __shared__ alignas(16) float   s_child_logits[16];
     __shared__ int32_t s_n_children;
 
     if (tid == 0) {
@@ -1121,7 +1121,7 @@ __global__ void __launch_bounds__(256) k3_kv_commit_tree16_pruned_all(
     if constexpr (FP8_KV) {
         const int wave = tid >> 5;
         const int lane = tid & 31;
-        __shared__ float s_w[8];
+        __shared__ alignas(16) float s_w[8];
         __shared__ float s_ik, s_iv;
         float km = 0.0f, vm = 0.0f;
         for (int i = tid; i < elems; i += 256) {
@@ -1492,8 +1492,8 @@ __global__ void __launch_bounds__(128) k_dspark_split_qkv_norm_rope_multi_halo(
     const int wave = tid >> 5;
     const int lane = tid & 31;
     float ss = wave32_sum(val * val);
-    __shared__ float s_w[4];
-    __shared__ float s_x[128];
+    __shared__ alignas(16) float s_w[4];
+    __shared__ alignas(16) float s_x[128];
     if (lane == 0) s_w[wave] = ss;
     __syncthreads();
     const int n_waves = (hd + 31) >> 5;
@@ -1625,8 +1625,8 @@ __global__ void __launch_bounds__(256) k_logits_argmax_rows_halo(
         const float val = row[v];
         if (val > bv || (val == bv && v < bi)) { bv = val; bi = v; }
     }
-    __shared__ float sv[256];
-    __shared__ int32_t si[256];
+    __shared__ alignas(16) float sv[256];
+    __shared__ alignas(16) int32_t si[256];
     sv[tid] = bv; si[tid] = bi;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
@@ -1712,9 +1712,9 @@ __global__ void __launch_bounds__(128) k_moe_build_buckets_compact_halo(
 #endif
 
     const int tid = threadIdx.x;
-    __shared__ int32_t s_cnt[128];
-    __shared__ int32_t s_off[129];
-    __shared__ int32_t s_cur[128];
+    __shared__ alignas(16) int32_t s_cnt[128];
+    __shared__ alignas(16) int32_t s_off[129];
+    __shared__ alignas(16) int32_t s_cur[128];
     s_cnt[tid] = 0;
     __syncthreads();
 
@@ -2069,9 +2069,9 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_fused_norm_halo(
 
     __shared__ alignas(16) float s_c[2304];  // 9,216 B
     __shared__ alignas(16) float s_m[2304];  // 9,216 B
-    __shared__ float s_gt[64];               //   256 B
-    __shared__ float s_w[8];                 //    32 B
-    __shared__ float s_inv[3];               //    12 B -> 18.7 KB total
+    __shared__ alignas(16) float s_gt[64];               //   256 B
+    __shared__ alignas(16) float s_w[8];                 //    32 B
+    __shared__ alignas(16) float s_inv[3];               //    12 B -> 18.7 KB total
 
     const float* c_row = src_ptrs.p[br] + static_cast<size_t>(m) * D;
     const float* m_row = msg_base + (static_cast<size_t>(m) * 4 + msg_ch) * D;
@@ -2244,11 +2244,11 @@ __global__ void __launch_bounds__(256) k_halo_router_topk_f16_fused(
     const int lane = tid & 31;
 
     __shared__ alignas(16) float s_x[2304];  // 9,216 B
-    __shared__ float s_prob[128];
-    __shared__ float s_sc[128];
-    __shared__ float s_wmax[4];
-    __shared__ int32_t s_wid[4];
-    __shared__ int32_t s_chosen[8];
+    __shared__ alignas(16) float s_prob[128];
+    __shared__ alignas(16) float s_sc[128];
+    __shared__ alignas(16) float s_wmax[4];
+    __shared__ alignas(16) int32_t s_wid[4];
+    __shared__ alignas(16) int32_t s_chosen[8];
 
     const int d4 = D >> 2;
     const float4* src4 = reinterpret_cast<const float4*>(mlpin + static_cast<size_t>(m) * D);
@@ -2425,11 +2425,11 @@ __global__ void __launch_bounds__(256) k_halo_moe_grouped_gemv_w13_situ(
     const int j = blockIdx.x * 4 + (wave >> 1);
     const int row = (j << 1) | (wave & 1);
 
-    __shared__ int32_t sTok[16];
-    __shared__ half_t s_e4m3[256];
-    __shared__ uint32_t s_sf4_pair[256];
-    __shared__ float s_sf4_sc[256];
-    __shared__ float s_gu[16][8];
+    __shared__ alignas(16) int32_t sTok[16];
+    __shared__ alignas(16) half_t s_e4m3[256];
+    __shared__ alignas(16) uint32_t s_sf4_pair[256];
+    __shared__ alignas(16) float s_sf4_sc[256];
+    __shared__ alignas(16) float s_gu[16][8];
 
     if (tid < m_e) sTok[tid] = bucket_tok[beg + tid];
     if (desc.gu_code == CODE_MX8) {
@@ -2631,9 +2631,9 @@ __global__ void __launch_bounds__(256) k_halo_moe_grouped_gemv_w2(
         return;
     }
 
-    __shared__ half_t s_e4m3[256];
-    __shared__ uint32_t s_sf4_pair[256];
-    __shared__ float s_sf4_sc[256];
+    __shared__ alignas(16) half_t s_e4m3[256];
+    __shared__ alignas(16) uint32_t s_sf4_pair[256];
+    __shared__ alignas(16) float s_sf4_sc[256];
     if (desc.dn_code == CODE_MX8) {
         s_e4m3[tid] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(tid)));
     } else if (desc.dn_code == CODE_SF4) {

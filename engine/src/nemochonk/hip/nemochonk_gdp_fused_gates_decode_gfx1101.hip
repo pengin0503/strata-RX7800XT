@@ -33,7 +33,18 @@
 #include <limits>
 #include <vector>
 
+#include <bit>
 #include "../nemochonk_config.hpp"
+
+#if __has_include("strata/gfx1101/arch_and_mem.cuh")
+#include "strata/gfx1101/arch_and_mem.cuh"
+#include "strata/gfx1101/wave32_dpp.cuh"
+#include "strata/gfx1101/fast_math_asm.cuh"
+#else
+#include "../../../include/strata/gfx1101/arch_and_mem.cuh"
+#include "../../../include/strata/gfx1101/wave32_dpp.cuh"
+#include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#endif
 
 #if defined(__has_include)
 #if __has_include("../../kernels/hip/gfx1101_rdna3_isa_primitives.cuh")
@@ -250,7 +261,7 @@ NC_GDP_FUSED_HD float gdp_fused_fma_f32(float a, float b, float c) {
 }
 
 NC_GDP_FUSED_HD float gdp_fused_sanitize_f32(float x) {
-  return gdp_fused_isfinite_f32(x) ? x : 0.0f;
+  return strata::gfx1101::math::sanitize_finite_f32(x);
 }
 
 // Numerically stable softplus (Mistral5#21):
@@ -288,14 +299,7 @@ NC_GDP_FUSED_HD float gdp_compute_log_decay_f32(
 
 // Fused FP32 beta = 1.0f / (1.0f + exp(-beta_logits)), overflow-safe for large negative logits.
 NC_GDP_FUSED_HD float gdp_sigmoid_f32(float beta_logit) {
-  if (gdp_fused_isnan_f32(beta_logit)) {
-    return 0.5f;
-  }
-  if (beta_logit >= kGdpSigmoidUnderflowLimit) {
-    return 1.0f / (1.0f + gdp_fused_exp_f32(-beta_logit));
-  }
-  const float ez = gdp_fused_exp_f32(beta_logit);
-  return ez / (1.0f + ez);
+  return strata::gfx1101::math::safe_sigmoid_f32(beta_logit);
 }
 
 NC_GDP_FUSED_HD bool gdp_is_valid_slot(int32_t slot_id, int32_t num_slots) {
@@ -356,16 +360,9 @@ NC_GDP_FUSED_HD int64_t gdp_resolve_beta_col_offset(
 // RDNA3 (gfx1101) MALL-resident 128-bit load (glc=0, slc=0, dlc=0 — strictly NO dlc bypass)
 // for hot GDP recurrent state b_h [BV, BK] so state tiles remain resident in 64 MiB MALL.
 NC_GDP_FUSED_DEV float4 gdp_rdna3_global_load_b128_mall(const float* addr) noexcept {
-  float4 val;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  asm volatile("global_load_b128 %0, %1, off\n\ts_waitcnt vmcnt(0)"
-               : "=v"(val)
-               : "v"(addr)
-               : "memory");
-#else
-  val = *reinterpret_cast<const float4*>(addr);
-#endif
-  return val;
+  const auto raw = strata::gfx1101::isa::global_load_b128_mall_cached(addr);
+  return make_float4(std::bit_cast<float>(raw.w0), std::bit_cast<float>(raw.w1),
+                     std::bit_cast<float>(raw.w2), std::bit_cast<float>(raw.w3));
 }
 
 // Alignment-safe MALL-resident 128-bit state load for 4 contiguous FP32 elements.
@@ -385,23 +382,8 @@ NC_GDP_FUSED_DEV float4 gdp_load_state_vec4_mall(const float* ptr) noexcept {
 //   - gfx1101 (__GFX11__): v_permlanex16_b32 + safe __builtin_amdgcn_update_dpp (old=0, bound_ctrl=true)
 //   - Non-gfx11 fallback: __shfl_xor (width=32, zero LDS)
 NC_GDP_FUSED_DEV float gdp_fused_wave32_reduce_sum(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  v += __int_as_float(__builtin_amdgcn_permlanex16(
-      0, __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, false));
-  return v;
-#elif defined(__HIP_DEVICE_COMPILE__)
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    v += __shfl_xor(v, offset, static_cast<int>(kGdpFusedWaveSize));
-  }
-  return v;
-#else
-  return v;
-#endif
+  return strata::gfx1101::wave32::reduce_sum_f32<
+      32, strata::gfx1101::wave32::ReduceOrder::Desc>(v);
 }
 
 // ---------------------------------------------------------------------------

@@ -514,7 +514,7 @@ static __global__ void qsa_idx8_rescore_candidates_fp32_kernel(const float* __re
                                                         int64_t n_blocks,
                                                         float* __restrict__ out_scores,
                                                         uint32_t* __restrict__ out_order_keys) {
-    __shared__ float s_q[kIdxHeads][kIdxDim];
+    __shared__ alignas(16) float s_q[kIdxHeads][kIdxDim];
 
     // Cooperative load of 4 x 128 FP32 query (2048 bytes) into LDS.
     const int total_q = kIdxHeads * kIdxDim;

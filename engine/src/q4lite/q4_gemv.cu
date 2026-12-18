@@ -53,21 +53,13 @@ __device__ __forceinline__ uint2 q4_ld_u2(const uint2* p) {
     return *p;
 }
 
-// Bit-exact (0-ULP) u / 255.0f for all u in [0, 255] via reciprocal + 1 FMA residual step (avoids FP32 division).
+// Bit-exact (0-ULP) u / 255.0f delegated to shared Ling S_K primitive.
 __device__ __forceinline__ float q4_div255(uint32_t u) {
-    const float uf = __uint_as_float(u | 0x4B000000u) - 8388608.0f;
-    constexpr float rcp = 1.0f / 255.0f;
-    const float q = uf * rcp;
-    const float r = fmaf(-q, 255.0f, uf);
-    return fmaf(r, rcp, q);
+    return strata::ling32::gpu::dev::div255_u8(u);
 }
 
 __device__ __forceinline__ int q4_w32_bcast0_i32(int v) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    return __shfl(v, 0, 32);
-#else
-    return __shfl_sync(0xFFFFFFFFu, v, 0);
-#endif
+    return strata::core::wave32_bcast0_i32(v);
 }
 
 __device__ __forceinline__ float q4_w32_sum_dpp(float v) {

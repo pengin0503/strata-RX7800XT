@@ -12,6 +12,22 @@
 #include "engine_impl.hpp"
 #include "env.hpp"
 #include "pf_ring_plan.hpp"
+
+#if __has_include("strata/core/hip_wave32_primitives.cuh")
+#include "strata/core/hip_wave32_primitives.cuh"
+#else
+#include "../../../include/strata/core/hip_wave32_primitives.cuh"
+#endif
+#if __has_include("strata/kernels/device_math.cuh")
+#include "strata/kernels/device_math.cuh"
+#else
+#include "../../../include/strata/kernels/device_math.cuh"
+#endif
+#if __has_include("strata/kernels/bf16_bits.hpp")
+#include "strata/kernels/bf16_bits.hpp"
+#else
+#include "../../../include/strata/kernels/bf16_bits.hpp"
+#endif
 #if FNX_HIP
 #include "hip/rccl.h"
 #endif
@@ -59,13 +75,9 @@ struct Arena {
     }
 };
 
-__device__ __forceinline__ float pf_sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
-__device__ __forceinline__ float pf_silu(float x) { return x / (1.0f + __expf(-x)); }
-__device__ __forceinline__ float pf_wsum(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
+__device__ __forceinline__ float pf_sigm(float x) { return ::strata::kernels::sigmoid_f32(x); }
+__device__ __forceinline__ float pf_silu(float x) { return ::strata::kernels::silu_f32(x); }
+__device__ __forceinline__ float pf_wsum(float v) { return ::strata::core::wave32_reduce_sum_f32(v); }
 __device__ float pf_block_sum(float v, float* sh) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
     v = pf_wsum(v);
@@ -91,7 +103,7 @@ __global__ void k_f16_f32(const __half* __restrict__ x, int rows, int cols, floa
 }
 __global__ void k_bf16_f32(const uint16_t* __restrict__ x, size_t n, float* __restrict__ y) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
-        y[e] = __uint_as_float((unsigned) x[e] << 16);
+        y[e] = ::strata::kernels::f32_from_bf16(x[e]);
 }
 
 // ---------------------------------------------------------------- hyper-connection read, batched
@@ -104,8 +116,8 @@ __global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep(float* __restrict__ R,
                                                           const float* __restrict__ wn, float* __restrict__ rs, __half* __restrict__ xh,
                                                           float eps, const uint16_t* __restrict__ w_inj, float* __restrict__ inject_out) {
     const int t = blockIdx.x, i0 = threadIdx.x;
-    __shared__ float sh[32];
-    __shared__ float shi[HC][HCB_THREADS / 32];
+    __shared__ alignas(16) float sh[32];
+    __shared__ alignas(16) float shi[HC][HCB_THREADS / 32];
     float acc[HC] = {};
     for (int c = 0; c < HC; ++c) {
         float v[HCB_PER];
@@ -131,7 +143,7 @@ __global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep(float* __restrict__ R,
             xh[(size_t) t * D + c * N + i] = __float2half(xn);
             if (w_inj)
 #pragma unroll
-                for (int r = 0; r < HC; ++r) acc[r] = fmaf(__uint_as_float((unsigned) w_inj[(size_t) r * D + c * N + i] << 16), xn, acc[r]);
+                for (int r = 0; r < HC; ++r) acc[r] = fmaf(::strata::kernels::f32_from_bf16(w_inj[(size_t) r * D + c * N + i]), xn, acc[r]);
         }
     }
     if (!w_inj) return;
@@ -176,12 +188,12 @@ __global__ void __launch_bounds__(HCM_THREADS) k_hcb_mixinj(const float* __restr
         mixh[(size_t) t * N + i] = __float2half(m);
     }
     if (!w_inj) return;
-    __shared__ float part[HC][HCM_WPR];
+    __shared__ alignas(16) float part[HC][HCM_WPR];
     const int r = warp / HCM_WPR, q = warp % HCM_WPR;
     constexpr int QLEN = D / HCM_WPR;
     float acc = 0.f;
     for (int i = q * QLEN + lane; i < (q + 1) * QLEN; i += 32)
-        acc += __uint_as_float((unsigned) w_inj[(size_t) r * D + i] << 16) * (Rt[i] * wn[i] * r_s[i / N]);
+        acc += ::strata::kernels::f32_from_bf16(w_inj[(size_t) r * D + i]) * (Rt[i] * wn[i] * r_s[i / N]);
     acc = pf_wsum(acc);
     if (lane == 0) part[r][q] = acc;
     __syncthreads();
@@ -210,12 +222,7 @@ __global__ void k_pf_top10(const float* __restrict__ logits, int C, int* __restr
 #pragma unroll
         for (int i = 0; i < NEXP / 32; ++i)
             if (!(taken >> i & 1u) && v[i] > bv) { bv = v[i]; bi = lane + 32 * i; }
-#pragma unroll
-        for (int o = 16; o; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        }
+        ::strata::core::wave32_reduce_argmax_f32(bv, bi);
         if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
         if (k == 0) top0 = bv;
         const float ek = __expf(bv - top0);
@@ -233,7 +240,7 @@ __global__ void k_pf_count(const int* __restrict__ topi, int P, int* __restrict_
 }
 // one block of NEXP threads: each expert's first job (ceil(count / PF_JOB) jobs each), the job count
 __global__ void k_pf_jobbase(const int* __restrict__ cnt, int* __restrict__ jbase, int* __restrict__ njobs) {
-    __shared__ int s[NEXP];
+    __shared__ alignas(16) int s[NEXP];
     const int e = threadIdx.x;
     const int nj = (cnt[e] + PF_JOB - 1) / PF_JOB;
     s[e] = nj;
@@ -256,7 +263,7 @@ __global__ void __launch_bounds__(PF_FILL_THREADS) k_pf_fill(const int* __restri
                                                              const int* __restrict__ jbase, BigJob* __restrict__ gu, BigJob* __restrict__ dn) {
     const int e = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     if (cnt[e] == 0) return;
-    __shared__ int wsum[PF_FILL_THREADS / 32];
+    __shared__ alignas(16) int wsum[PF_FILL_THREADS / 32];
     int base = 0;
     for (int p0 = 0; p0 < P; p0 += PF_FILL_THREADS) {
         const int p = p0 + tid;
@@ -1433,8 +1440,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     };
     // the chunk that runs: its rows, groups and buffers
     int C = 0, ng = 0, set = 0;
-    const bool gemm_log = std::getenv("FNX_PF_GEMM_LOG") != nullptr;
-    const bool hc_check = std::getenv("FNX_PF_HC_CHECK") != nullptr;
+    const bool gemm_log = ::strata::platform::env_flag("FNX_PF_GEMM_LOG");
+    const bool hc_check = ::strata::platform::env_flag("FNX_PF_HC_CHECK");
     for (Pf* p : pf_) p->gemm_log = gemm_log, p->hc_check = hc_check;
     // FNX_PF_HCSPLIT: this pass's hyper-connection reads are split between the cards (every chunk of the pass long enough to be worth it)
     bool hs = pf_[0]->hcs;

@@ -124,8 +124,7 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
                 sv[u] = c + 16 * u < np ? sacc * scale : -INFINITY;
                 mx = fmaxf(mx, sv[u]);
             }
-#pragma unroll
-            for (int off = 8; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off, 16));
+            mx = ::strata::core::wave16_reduce_max_f32(mx);
             const float mo = sm[r], mn = fmaxf(mo, mx);
             float ps = 0.f;
 #pragma unroll
@@ -134,8 +133,7 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
                 ps += p;
                 ph[r * AP_PLD + u * 16 + c] = __float2half_rn(p);
             }
-#pragma unroll
-            for (int off = 8; off; off >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, off, 16);
+            ps = ::strata::core::wave16_reduce_sum_f32(ps);
             __syncwarp();
             if (c == 0) {
                 const float sc = mo == -INFINITY ? 0.f : __expf(mo - mn);

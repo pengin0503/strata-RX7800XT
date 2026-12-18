@@ -577,6 +577,10 @@ SOURCE_EXTS: frozenset[str] = frozenset(
 
 _RE_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 _RE_LINE_COMMENT = re.compile(r"//[^\n]*")
+_RE_STRING_OR_COMMENT = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|/\*.*?\*/|//[^\n]*',
+    re.DOTALL,
+)
 _RE_PREPROCESSOR_DIRECTIVE = re.compile(r"^#\s*(?:define|if|elif|pragma)\b")
 
 _RE_KV_FP8 = re.compile(
@@ -694,8 +698,15 @@ class AuditFinding:
 
 
 def _strip_c_comments_preserve_lines(src: str) -> str:
-    no_block = _RE_BLOCK_COMMENT.sub(lambda m: "\n" * m.group(0).count("\n"), src)
-    return _RE_LINE_COMMENT.sub("", no_block)
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok.startswith("/*"):
+            return "\n" * tok.count("\n")
+        if tok.startswith("//"):
+            return ""
+        return tok
+
+    return _RE_STRING_OR_COMMENT.sub(_repl, src)
 
 
 def audit_kernel_metadata_records(
@@ -708,10 +719,18 @@ def audit_kernel_metadata_records(
     findings: list[AuditFinding] = []
     for idx, rec in enumerate(records, start=1):
         name = str(rec.get("name") or rec.get(".name") or f"kernel_{idx}")
-        vgpr = int(rec.get("vgpr_count", rec.get(".vgpr_count", 0)) or 0)
-        spills = int(rec.get("vgpr_spill_count", rec.get(".vgpr_spill_count", 0)) or 0)
-        scratch = int(rec.get("private_segment_fixed_size", rec.get(".private_segment_fixed_size", 0)) or 0)
-        line = int(rec.get("line", idx))
+        def _safe_int(val: Any, default: int = 0) -> int:
+            if val is None or isinstance(val, bool):
+                return default
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return default
+
+        vgpr = _safe_int(rec.get("vgpr_count", rec.get(".vgpr_count", 0)), 0)
+        spills = _safe_int(rec.get("vgpr_spill_count", rec.get(".vgpr_spill_count", 0)), 0)
+        scratch = _safe_int(rec.get("private_segment_fixed_size", rec.get(".private_segment_fixed_size", 0)), 0)
+        line = _safe_int(rec.get("line", idx), idx)
 
         if spills > 0 or scratch > 0:
             findings.append(AuditFinding(

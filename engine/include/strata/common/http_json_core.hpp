@@ -1,0 +1,184 @@
+#pragma once
+
+// engine/include/strata/common/http_json_core.hpp
+// Shared strict numeric/header parsing, JSON escaping, HTTP status text, and SSE framing helpers
+// extracted from nemochonk_http_server.hpp and nemochonk_serve.hpp (zero atoi / getenv).
+
+#include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+
+namespace strata::common {
+
+inline std::string ascii_lower(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (char c : sv) {
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  return out;
+}
+
+inline std::string_view trim_ows(std::string_view sv) noexcept {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1U);
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1U);
+  return sv;
+}
+
+inline bool parse_i64_strict(std::string_view s,
+                             int64_t min_val,
+                             int64_t max_val,
+                             int64_t& out) noexcept {
+  if (s.empty()) return false;
+  // Reject leading whitespace or '+' explicitly.
+  const char first = s.front();
+  if (!(first == '-' || (first >= '0' && first <= '9'))) return false;
+  if (first == '-' && s.size() == 1U) return false;
+  for (size_t i = 1U; i < s.size(); ++i) {
+    if (s[i] < '0' || s[i] > '9') return false;
+  }
+  int64_t val = 0;
+  const auto res = std::from_chars(s.data(), s.data() + s.size(), val, 10);
+  if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || val < min_val || val > max_val) {
+    return false;
+  }
+  out = val;
+  return true;
+}
+
+inline bool parse_u64_strict(std::string_view s,
+                             uint64_t min_val,
+                             uint64_t max_val,
+                             uint64_t& out) noexcept {
+  if (s.empty()) return false;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+  }
+  uint64_t val = 0U;
+  const auto res = std::from_chars(s.data(), s.data() + s.size(), val, 10);
+  if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || val < min_val || val > max_val) {
+    return false;
+  }
+  out = val;
+  return true;
+}
+
+inline bool parse_f64_strict(std::string_view s,
+                             double min_val,
+                             double max_val,
+                             double& out) {
+  if (s.empty()) return false;
+  // Reject leading/trailing whitespace, '+', hex floats, and NaN/Inf tokens.
+  const char first = s.front();
+  if (!(first == '-' || (first >= '0' && first <= '9'))) return false;
+  for (char c : s) {
+    if (std::isspace(static_cast<unsigned char>(c)) || c == 'x' || c == 'X') return false;
+  }
+  std::string buf(s);
+  errno = 0;
+  char* endptr = nullptr;
+  const double v = std::strtod(buf.c_str(), &endptr);
+  if (errno == ERANGE || !endptr || endptr != buf.c_str() + buf.size() ||
+      !std::isfinite(v) || !(v >= min_val && v <= max_val)) {
+    return false;
+  }
+  out = v;
+  return true;
+}
+
+inline std::string json_escape(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 8U);
+  for (char ch : s) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20U) {
+          static constexpr char kHex[] = "0123456789abcdef";
+          out += "\\u00";
+          out.push_back(kHex[(c >> 4U) & 0x0FU]);
+          out.push_back(kHex[c & 0x0FU]);
+        } else {
+          out.push_back(ch);
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+inline std::string json_string(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 2U);
+  out.push_back('"');
+  out += json_escape(s);
+  out.push_back('"');
+  return out;
+}
+
+inline bool has_valid_header_token(std::string_view sv) noexcept {
+  if (sv.empty()) return false;
+  for (char ch : sv) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c <= 0x20U || c >= 0x7FU || c == ':') return false;
+  }
+  return true;
+}
+
+inline bool has_disallowed_control_chars(std::string_view sv) noexcept {
+  for (char ch : sv) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c == '\0' || (c < 0x20U && c != '\t') || c == 0x7FU) return true;
+  }
+  return false;
+}
+
+inline std::string_view http_status_text(int code) noexcept {
+  switch (code) {
+    case 200: return "OK";
+    case 400: return "Bad Request";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 413: return "Payload Too Large";
+    case 431: return "Request Header Fields Too Large";
+    case 500: return "Internal Server Error";
+    case 503: return "Service Unavailable";
+    default: return "Error";
+  }
+}
+
+inline std::string format_sse_data_frame(std::string_view json_payload) {
+  std::string out;
+  out.reserve(json_payload.size() + 8U);
+  out += "data: ";
+  for (size_t i = 0U; i < json_payload.size(); ++i) {
+    const char c = json_payload[i];
+    if (c == '\r') {
+      if (i + 1U < json_payload.size() && json_payload[i + 1U] == '\n') {
+        ++i;
+      }
+      out += "\ndata: ";
+    } else if (c == '\n') {
+      out += "\ndata: ";
+    } else {
+      out.push_back(c);
+    }
+  }
+  out += "\n\n";
+  return out;
+}
+
+}  // namespace strata::common

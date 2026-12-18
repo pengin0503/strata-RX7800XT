@@ -36,24 +36,38 @@ int main(int argc, char** argv) {
     int min_gain_n = 0;   // host windows narrower than this are not used
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--lookup") cfg.min_match = std::atoi(argv[++i]);
-        else if (a == "--max-t") cfg.max_t = std::atoi(argv[++i]);
-        else if (a == "--cons") cfg.cons_single = std::atoi(argv[++i]);
-        else if (a == "--digit0") cfg.digit0 = std::atoi(argv[++i]);
-        else if (a == "--mtp-tok") mtp_tok = std::atof(argv[++i]);
-        else if (a == "--mtp-ms") mtp_ms = std::atof(argv[++i]);
-        else if (a == "--min-n") min_gain_n = std::atoi(argv[++i]);
+        auto next_arg = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : nullptr; };
+        if (a == "--lookup") { if (const char* v = next_arg()) cfg.min_match = std::atoi(v); else return 2; }
+        else if (a == "--max-t") { if (const char* v = next_arg()) cfg.max_t = std::atoi(v); else return 2; }
+        else if (a == "--cons") { if (const char* v = next_arg()) cfg.cons_single = std::atoi(v); else return 2; }
+        else if (a == "--digit0") { if (const char* v = next_arg()) cfg.digit0 = std::atoi(v); else return 2; }
+        else if (a == "--mtp-tok") { if (const char* v = next_arg()) mtp_tok = std::atof(v); else return 2; }
+        else if (a == "--mtp-ms") { if (const char* v = next_arg()) mtp_ms = std::atof(v); else return 2; }
+        else if (a == "--min-n") { if (const char* v = next_arg()) min_gain_n = std::atoi(v); else return 2; }
         else if (a == "--cost") {
+            const char* v = next_arg();
+            if (!v) return 2;
             cost.clear();
-            std::stringstream ss(argv[++i]);
+            std::stringstream ss(v);
             std::string t;
-            while (std::getline(ss, t, ',')) cost[std::atoi(t.c_str())] = std::atof(t.c_str() + t.find(':') + 1);
+            while (std::getline(ss, t, ',')) {
+                const size_t colon = t.find(':');
+                if (colon == std::string::npos || colon == 0 || colon + 1 >= t.size()) continue;
+                cost[std::atoi(t.c_str())] = std::atof(t.c_str() + colon + 1);
+            }
+            if (cost.empty()) return 2;
         }
     }
     auto c_of = [&](int n) {   // linear interpolation, extrapolated with the last slope
+        if (cost.empty()) return 0.0;
         auto hi = cost.lower_bound(n);
         if (hi == cost.begin()) return hi->second;
-        if (hi == cost.end()) { auto a = std::prev(cost.end()); auto b = std::prev(a); return a->second + (n - a->first) * (a->second - b->second) / (a->first - b->first); }
+        if (hi == cost.end()) {
+            auto a = std::prev(cost.end());
+            if (cost.size() < 2) return a->second;
+            auto b = std::prev(a);
+            return a->second + (n - a->first) * (a->second - b->second) / (a->first - b->first);
+        }
         auto lo = std::prev(hi);
         if (hi->first == n) return hi->second;
         return lo->second + (n - lo->first) * (hi->second - lo->second) / (double) (hi->first - lo->first);
@@ -106,5 +120,6 @@ int main(int argc, char** argv) {
                     1000.0 * (out.size() - 1) / std::max(1e-9, ms));
         ++idx;
     }
+    std::fclose(f);
     return 0;
 }

@@ -14,7 +14,7 @@ constexpr int GDN_PF_TT = 32;
 static_assert(HS == 128 && GDN_Q == 4 && GDN_QC == 32, "gdn_prompt power-of-2 indexing");
 
 __device__ __forceinline__ float gdn_block_sqsum(float v, int tid) {
-    __shared__ float red[HS / 32];
+    __shared__ alignas(16) float red[HS / 32];
     const float ss = wsum(v * v);
     if ((tid & 31) == 0) red[tid >> 5] = ss;
     __syncthreads();
@@ -87,11 +87,11 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
                                                               int nk, int nv, const int* __restrict__ vmap, int C) {
     const int lv = blockIdx.x >> 2, qq = blockIdx.x & 3, kh = vmap[lv] & 255, tid = threadIdx.x;
     const int ch = (2 * nk + nv) * HS;
-    __shared__ float xs[2][GDN_PF_TT][GDN_PF_RP][GDN_PF_PARTS];   // q, k: element i at [i % RP][i / RP]
-    __shared__ float vs[GDN_PF_TT][GDN_QC];
-    __shared__ float os[GDN_PF_TT][GDN_QC];
-    __shared__ float gates[GDN_PF_TT][2];
-    __shared__ float red[GDN_PF_THREADS / 32][GDN_PF_TT];
+    __shared__ alignas(16) float xs[2][GDN_PF_TT][GDN_PF_RP][GDN_PF_PARTS];   // q, k: element i at [i % RP][i / RP]
+    __shared__ alignas(16) float vs[GDN_PF_TT][GDN_QC];
+    __shared__ alignas(16) float os[GDN_PF_TT][GDN_QC];
+    __shared__ alignas(16) float gates[GDN_PF_TT][2];
+    __shared__ alignas(16) float red[GDN_PF_THREADS / 32][GDN_PF_TT];
     const int warp = tid >> 5, lane = tid & 31, cl = tid >> 3, part = tid & 7, col = (qq << 5) + cl;
     float* st = S + (size_t) lv * HS * HS + (size_t) part * GDN_PF_RP * HS + col;
     float s[GDN_PF_RP];
@@ -114,8 +114,8 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
         if (tid < n) {
             const float* abt = ab + (size_t) (t0 + tid) * 2 * nv;
             const float x = abt[lv] + dt[lv];
-            gates[tid][0] = __expf((x > 20.0f ? x : log1pf(__expf(x))) * a[lv]);
-            gates[tid][1] = 1.0f / (1.0f + __expf(-abt[nv + lv]));
+            gates[tid][0] = __expf(::strata::kernels::softplus_f32(x) * a[lv]);
+            gates[tid][1] = ::strata::kernels::sigmoid_f32(abt[nv + lv]);
         }
         __syncthreads();
 #pragma unroll 1
@@ -212,8 +212,8 @@ __global__ void __launch_bounds__(GCH_THREADS) k_gdn_ch_prep(const float* __rest
         if (tid < n) {
             const float* abt = ab + (size_t) (t0 + tid) * 2 * nv;
             const float x = abt[lv] + dt[lv];
-            l = (x > 20.0f ? x : log1pf(__expf(x))) * a[lv];
-            b = 1.0f / (1.0f + __expf(-abt[nv + lv]));
+            l = ::strata::kernels::softplus_f32(x) * a[lv];
+            b = ::strata::kernels::sigmoid_f32(abt[nv + lv]);
         }
         lg[tid] = l, bb[tid] = b;
     }
@@ -280,7 +280,7 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
     static_assert(GCH_REC_BLOCKS_PER_HEAD == (1 << BPH_SHIFT), "blocks per head power of 2");
     const int lv = blockIdx.x >> BPH_SHIFT, c0 = (blockIdx.x & (GCH_REC_BLOCKS_PER_HEAD - 1)) << GCB_SHIFT;
     const int kh = vmap[lv] & 255, tid = threadIdx.x, ch = (2 * nk + nv) * HS;
-    extern __shared__ float gsm[];
+    extern __shared__ alignas(16) float gsm[];
     float(*ks)[HS + 1] = reinterpret_cast<float(*)[HS + 1]>(gsm);
     float(*qs)[HS + 1] = reinterpret_cast<float(*)[HS + 1]>(gsm + GCH * (HS + 1));
     float* ss = gsm + 2 * GCH * (HS + 1);   // [HS][GCB]: the state's columns c0.. (rows: the key dimension)

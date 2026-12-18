@@ -28,18 +28,17 @@ inline long vr_parse_long(const char* s, long def) noexcept {
 }
 
 inline int vr_env_dummy_nodes() noexcept {
-    const long parsed = vr_parse_long(std::getenv("STRATA_DUMMY_NODES"), 0L);
-    return (parsed < -1000000L) ? -1000000 : (parsed > 1000000L ? 1000000 : static_cast<int>(parsed));
+    const int parsed = ::strata::platform::parse_env_int("STRATA_DUMMY_NODES", 0);
+    return (parsed < -1000000) ? -1000000 : (parsed > 1000000 ? 1000000 : parsed);
 }
 
 inline bool vr_env_dec_batch() noexcept {
-    const char* e = std::getenv("STRATA_DEC_BATCH");
-    return e == nullptr || vr_parse_long(e, 0L) != 0L;
+    return !::strata::platform::env_flag("STRATA_DEC_BATCH") ||
+           ::strata::platform::parse_env_int("STRATA_DEC_BATCH", 0) != 0;
 }
 
 inline bool vr_env_batch_slot_runs() noexcept {
-    const char* e = std::getenv("STRATA_BATCH_SLOT_RUNS");
-    return e != nullptr && vr_parse_long(e, 0L) != 0L;
+    return ::strata::platform::parse_env_int("STRATA_BATCH_SLOT_RUNS", 0) != 0;
 }
 
 #if !defined(STRATA_GPU_METAL)
@@ -49,17 +48,16 @@ inline bool vr_env_route_tail_renorm() noexcept {
 #endif
 
 inline bool vr_env_df_pdl_present() noexcept {
-    return std::getenv("STRATA_DF_PDL") != nullptr;
+    return ::strata::platform::env_flag("STRATA_DF_PDL");
 }
 
 inline int vr_env_l2_pf() noexcept {
-    const long parsed = vr_parse_long(std::getenv("STRATA_L2_PF"), 0L);
-    return (parsed < -1000000L) ? -1000000 : (parsed > 1000000L ? 1000000 : static_cast<int>(parsed));
+    const int parsed = ::strata::platform::parse_env_int("STRATA_L2_PF", 0);
+    return (parsed < -1000000) ? -1000000 : (parsed > 1000000 ? 1000000 : parsed);
 }
 
 inline bool vr_env_swift_mall_cold_off() noexcept {
-    const char* cold = std::getenv("STRATA_SWIFT_MALL_COLD");
-    return !cold || !*cold || std::strcmp(cold, "0") == 0;
+    return !::strata::platform::env_bool("STRATA_SWIFT_MALL_COLD", false);
 }
 
 inline long vr_env_l2_pf_mib() noexcept {
@@ -76,17 +74,15 @@ inline int vr_env_ple_batch_mode() noexcept {
 }
 
 inline bool vr_env_df_ple() noexcept {
-    const char* e = std::getenv("STRATA_DF_PLE");
-    return e != nullptr && vr_parse_long(e, 0L) != 0L;
+    return ::strata::platform::parse_env_int("STRATA_DF_PLE", 0) != 0;
 }
 
 #if !defined(STRATA_USE_HIP)
 // -1 => unset or negative (use device_is_sm75()), 0 => off, 1 => on
 inline int vr_env_qil() noexcept {
-    const char* e = std::getenv("STRATA_QIL");
-    if (e == nullptr) return -1;
-    const long parsed = vr_parse_long(e, 0L);
-    return (parsed < 0L) ? -1 : (parsed != 0L ? 1 : 0);
+    if (!::strata::platform::env_flag("STRATA_QIL")) return -1;
+    const int parsed = ::strata::platform::parse_env_int("STRATA_QIL", 0);
+    return (parsed < 0) ? -1 : (parsed != 0 ? 1 : 0);
 }
 #endif
 }  // namespace

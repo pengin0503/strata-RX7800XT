@@ -13,6 +13,46 @@
 
 #include "strata/core/device_error_exit.hpp"
 #include "strata/hip_uma_guard.hpp"
+#if __has_include("strata/core/hip_wave32_primitives.cuh")
+#include "strata/core/hip_wave32_primitives.cuh"
+#else
+#include "../../../include/strata/core/hip_wave32_primitives.cuh"
+#endif
+#if __has_include("strata/gfx1101/arch_and_mem.cuh")
+#include "strata/gfx1101/arch_and_mem.cuh"
+#else
+#include "../../../include/strata/gfx1101/arch_and_mem.cuh"
+#endif
+#if __has_include("strata/gfx1101/wave32_dpp.cuh")
+#include "strata/gfx1101/wave32_dpp.cuh"
+#else
+#include "../../../include/strata/gfx1101/wave32_dpp.cuh"
+#endif
+#if __has_include("strata/gfx1101/quant_cvt.cuh")
+#include "strata/gfx1101/quant_cvt.cuh"
+#else
+#include "../../../include/strata/gfx1101/quant_cvt.cuh"
+#endif
+#if __has_include("strata/gfx1101/wmma_tile.cuh")
+#include "strata/gfx1101/wmma_tile.cuh"
+#else
+#include "../../../include/strata/gfx1101/wmma_tile.cuh"
+#endif
+#if __has_include("strata/kernels/bf16_bits.hpp")
+#include "strata/kernels/bf16_bits.hpp"
+#else
+#include "../../../include/strata/kernels/bf16_bits.hpp"
+#endif
+#if __has_include("strata/quant/scalar_codecs.hpp")
+#include "strata/quant/scalar_codecs.hpp"
+#else
+#include "../../../include/strata/quant/scalar_codecs.hpp"
+#endif
+#if __has_include("strata/platform/host_helpers.hpp")
+#include "strata/platform/host_helpers.hpp"
+#else
+#include "../../../include/strata/platform/host_helpers.hpp"
+#endif
 
 // ---- Compile-time architecture guards (strictly zero WMMA intrinsics on RDNA2 gfx103x!) ----
 #if defined(__gfx1200__) || defined(__gfx1201__)
@@ -73,57 +113,27 @@ typedef int iv8 __attribute__((ext_vector_type(8)));
 // ---- Opt-in switches of the MayaInk-AMD port (M-A load batching, M-B unembed block preload), default OFF ----
 // Dynamically queried (zero static caching) with exact "1" matching so runtime/test env toggles take effect immediately.
 inline bool ink_ma_loadbatch() noexcept {
-    const char* e = std::getenv("STRATA_INK_MA_LOADBATCH");
-    return e != nullptr && e[0] == '1' && e[1] == '\0';
+    return strata::platform::parse_env_int("STRATA_INK_MA_LOADBATCH", 0) == 1;
 }
 inline bool ink_mb_preload() noexcept {
-    const char* e = std::getenv("STRATA_INK_MB_PRELOAD");
-    return e != nullptr && e[0] == '1' && e[1] == '\0';
+    return strata::platform::parse_env_int("STRATA_INK_MB_PRELOAD", 0) == 1;
 }
 
-// ---- Fast LDS barrier (RDNA4 split dscnt wait + barrier) ----
+// ---- Fast LDS barrier (delegated to strata::core::hip_lds_barrier) ----
 __device__ __forceinline__ void sync_lds() {
-#if INK_GFX12
-    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#else
-    __syncthreads();
-#endif
+    strata::core::hip_lds_barrier();
 }
 
-// ---- Wave32 DPP reductions (single-cycle intra-wave ALU shuffles on RDNA2/3/3.5/4, zero LDS) ----
+// ---- Wave32 DPP reductions (delegated to strata::core / strata::gfx1101::wave32, KLD=0 ascending order) ----
 __device__ __forceinline__ float wave32_sum(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && (INK_GFX12 || INK_GFX11 || INK_RDNA2)
-    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, true));
-    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x4E, 0xf, 0xf, true));
-    v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 8, 32);
-    v += __shfl_xor(v, 16, 32);
-    return v;
-#else
-    v += __shfl_xor(v, 1, 32);
-    v += __shfl_xor(v, 2, 32);
-    v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 8, 32);
-    v += __shfl_xor(v, 16, 32);
-    return v;
-#endif
+    return strata::core::wave32_reduce_sum_f32_asc(v);
 }
 
 __device__ __forceinline__ float wave32_max(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && (INK_GFX12 || INK_GFX11 || INK_RDNA2)
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(__builtin_bit_cast(int, v), __builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, false)));
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(__builtin_bit_cast(int, v), __builtin_bit_cast(int, v), 0x4E, 0xf, 0xf, false)));
-    v = fmaxf(v, __shfl_xor(v, 4, 32));
-    v = fmaxf(v, __shfl_xor(v, 8, 32));
-    v = fmaxf(v, __shfl_xor(v, 16, 32));
-    return v;
+#if INK_GFX11
+    return strata::gfx1101::wave32::reduce_max_f32<strata::gfx1101::wave32::ReduceOrder::Asc>(v);
 #else
-    v = fmaxf(v, __shfl_xor(v, 1, 32));
-    v = fmaxf(v, __shfl_xor(v, 2, 32));
-    v = fmaxf(v, __shfl_xor(v, 4, 32));
-    v = fmaxf(v, __shfl_xor(v, 8, 32));
-    v = fmaxf(v, __shfl_xor(v, 16, 32));
-    return v;
+    return strata::core::wave32_reduce_max_f32(v);
 #endif
 }
 
@@ -159,27 +169,19 @@ __device__ __forceinline__ float fdot2_f32(uint32_t a, uint32_t b, float c) {
 __device__ __forceinline__ int sdot4_i32(int a, int b, int c) {
 #if INK_HAS_SDOT4
     return __builtin_amdgcn_sdot4(a, b, c, false);
-#elif INK_GFX11 || INK_GFX12
+#elif INK_GFX12
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #else
-    int s = c;
-    s += (int)(int8_t)(a & 0xFF) * (int)(int8_t)(b & 0xFF);
-    s += (int)(int8_t)((a >> 8) & 0xFF) * (int)(int8_t)((b >> 8) & 0xFF);
-    s += (int)(int8_t)((a >> 16) & 0xFF) * (int)(int8_t)((b >> 16) & 0xFF);
-    s += (int)(int8_t)((a >> 24) & 0xFF) * (int)(int8_t)((b >> 24) & 0xFF);
-    return s;
+    return strata::gfx1101::cvt::sudot4_safe(a, b, c);
 #endif
 }
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
-    const uint32_t u = static_cast<uint32_t>(b) << 16;
-    return __builtin_bit_cast(float, u);
+    return strata::kernels::f32_from_bf16(b);
 }
 
 __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
-    const uint32_t u = __builtin_bit_cast(uint32_t, f);
-    const uint32_t rounding = 0x7FFFu + ((u >> 16) & 1u);
-    return static_cast<uint16_t>((u + rounding) >> 16);
+    return strata::kernels::bf16_from_f32(f);
 }
 
 __device__ __forceinline__ int pack4_i8(int a, int b, int c, int d) {
@@ -199,11 +201,7 @@ __device__ __forceinline__ int clamp_i8(float x) {
 // Exact 2x integer representation fits in signed int8 [-12, +12] with ZERO rounding error!
 //   w_exact = 0.5f * sf4_e2m1_i8_x2(nib) * f8_e4m3_to_f32(blk_scale) * outer_scale
 __device__ __forceinline__ int8_t sf4_e2m1_i8_x2(uint32_t nib) {
-    static constexpr int8_t kLut[16] = {
-         0,  1,  2,  3,  4,  6,  8, 12,
-         0, -1, -2, -3, -4, -6, -8, -12
-    };
-    return kLut[nib & 15u];
+    return strata::quant::kMxfp4E2M1Lut2xInt8[nib & 15u];
 }
 
 __device__ __forceinline__ half_t sf4_e2m1_f16(uint32_t nib) {
@@ -216,51 +214,21 @@ __device__ __forceinline__ half_t sf4_e2m1_f16(uint32_t nib) {
 }
 
 __device__ __forceinline__ float sf4_e2m1_f32(uint32_t nib) {
-    static constexpr float kLut[16] = {
-         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-    };
-    return kLut[nib & 15u];
+    return strata::gfx1101::cvt::e2m1_decode_f32(static_cast<uint8_t>(nib));
 }
 
-// ---- Exact F8_E4M3FN & UE8M0 decoders (for SF4 block scales, MX8 weights/scales, and FP8 KV cache) ----
+// ---- Exact F8_E4M3FN & UE8M0 decoders (delegated to strata::gfx1101::cvt; 0x7F/0xFF guarded to 0.0f) ----
 __device__ __forceinline__ float e4m3fn_to_f32(uint8_t b) {
-    // Branch-free (the cases are selects, so a wave does not split per byte): the same value as the case-by-case decode for
-    // every byte. Normal: exponent + (127 - 7), mantissa on top; subnormal: mant * 2^-9; 0x7F / 0xFF (NaN): 0.
-    const uint32_t mag = b & 0x7Fu;
-    const uint32_t mant = b & 0x07u;
-    const float normal = __builtin_bit_cast(float, (mag << 20) + (120u << 23));
-    const float sub = static_cast<float>(mant) * (1.0f / 512.0f);
-    float r = (mag < 8u) ? sub : normal;
-    r = (mag == 0x7Fu) ? 0.0f : r;
-    return __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, r) | ((static_cast<uint32_t>(b) & 0x80u) << 24 & ((mag == 0x7Fu) ? 0u : ~0u)));
+    if ((b & 0x7Fu) == 0x7Fu) return 0.0f;
+    return strata::gfx1101::cvt::fp8_e4m3fn_to_f32(b);
 }
 
 __device__ __forceinline__ uint8_t f32_to_e4m3fn(float x) {
-    const uint32_t sign = (x < 0.0f) ? 0x80u : 0x00u;
-    float ax = fabsf(x);
-    if (ax > 448.0f) ax = 448.0f;
-    if (ax < (1.0f / 1024.0f)) return static_cast<uint8_t>(sign);
-    const uint32_t u = __builtin_bit_cast(uint32_t, ax);
-    const int exp = static_cast<int>((u >> 23) & 0xFFu) - 127;
-    const uint32_t mant = u & 0x7FFFFFu;
-    if (exp < -6) {
-        // Subnormal: round(ax * 512) in 0..7
-        int sm = __float2int_rn(ax * 512.0f);
-        if (sm >= 8) return static_cast<uint8_t>(sign | 0x08u);
-        return static_cast<uint8_t>(sign | static_cast<uint32_t>(sm));
-    }
-    int e4 = exp + 7;
-    int m3 = static_cast<int>((mant + 0x080000u) >> 20);
-    if (m3 >= 8) { m3 = 0; ++e4; }
-    if (e4 > 15 || (e4 == 15 && m3 >= 7)) { e4 = 15; m3 = 6; }
-    return static_cast<uint8_t>(sign | (static_cast<uint32_t>(e4) << 3) | static_cast<uint32_t>(m3));
+    return strata::gfx1101::cvt::f32_to_fp8_e4m3fn(x);
 }
 
 __device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
-    if (e == 255u) return 0.0f;
-    if (e == 0u) return __builtin_bit_cast(float, 0x00400000u);  // 2^-127
-    return __builtin_bit_cast(float, static_cast<uint32_t>(e) << 23);
+    return strata::gfx1101::cvt::e8m0_to_f32_safe(e);
 }
 
 // ---- SITU(beta=4.0, lb=25.0) double-softcapped MoE activation ----
@@ -314,8 +282,8 @@ __device__ __forceinline__ iv2 wmma_ld_i8_k16(const int8_t* p, int hi) {
 __device__ __forceinline__ iv8 wmma_i8_k16(iv2 a, iv2 b, iv8 c) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
 }
-__device__ __forceinline__ int wmma_acc_m(int r, int lane) { return 8 * (lane >> 4) + r; }
-__device__ __forceinline__ int wmma_acc_n(int r, int lane) { (void)r; return lane & 15; }
+__device__ __forceinline__ int wmma_acc_m(int r, int lane) { return strata::gfx1101::wmma::wmma_d_row(r, lane); }
+__device__ __forceinline__ int wmma_acc_n(int r, int lane) { (void)r; return strata::gfx1101::wmma::wmma_d_col(lane); }
 #elif INK_GFX11
 using wmma_h_t = hv16;
 using wmma_bf_t = bf16v;
@@ -346,8 +314,8 @@ __device__ __forceinline__ iv4 wmma_ld_i8_k16_g11(const int8_t* p) {
 __device__ __forceinline__ iv8 wmma_i8_k16_g11(iv4 a, iv4 b, iv8 c) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
 }
-__device__ __forceinline__ int wmma_acc_m(int r, int lane) { return 2 * r + (lane >> 4); }
-__device__ __forceinline__ int wmma_acc_n(int r, int lane) { (void)r; return lane & 15; }
+__device__ __forceinline__ int wmma_acc_m(int r, int lane) { return strata::gfx1101::wmma::wmma_d_row(r, lane); }
+__device__ __forceinline__ int wmma_acc_n(int r, int lane) { (void)r; return strata::gfx1101::wmma::wmma_d_col(lane); }
 #endif
 
 }  // namespace strata::inkling2::hip

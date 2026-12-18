@@ -34,6 +34,20 @@
 
 #include "../nemochonk_config.hpp"
 
+#if __has_include("strata/gfx1101/arch_and_mem.cuh")
+#include "strata/gfx1101/arch_and_mem.cuh"
+#include "strata/gfx1101/wave32_dpp.cuh"
+#include "strata/gfx1101/fast_math_asm.cuh"
+#include "strata/gfx1101/quant_cvt.cuh"
+#include "strata/gfx1101/wmma_tile.cuh"
+#else
+#include "../../../include/strata/gfx1101/arch_and_mem.cuh"
+#include "../../../include/strata/gfx1101/wave32_dpp.cuh"
+#include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#include "../../../include/strata/gfx1101/quant_cvt.cuh"
+#include "../../../include/strata/gfx1101/wmma_tile.cuh"
+#endif
+
 #if defined(__has_include)
 #if __has_include("../../kernels/hip/gfx1101_rdna3_isa_primitives.cuh")
 #include "../../kernels/hip/gfx1101_rdna3_isa_primitives.cuh"
@@ -240,12 +254,9 @@ NC_MOE_WMMA_HD uint32_t lds_swizzle_idx(
   if (num_chunks <= 1u || (num_chunks & (num_chunks - 1u)) != 0u) {
     return row * stride_elems + col;
   }
-  const uint32_t mask = num_chunks - 1u;
-  const uint32_t chunk = col >> 3u;
-  const uint32_t rem = col & 7u;
-  const uint32_t swizzled_chunk = chunk ^ (row & mask);
-  const uint32_t swizzled_col = (swizzled_chunk << 3u) | rem;
-  return row * stride_elems + swizzled_col;
+  const uint32_t swizzled_chunk =
+      strata::gfx1101::wmma::lds_swizzle_col_dw(row, col >> 3u, num_chunks - 1u);
+  return row * stride_elems + ((swizzled_chunk << 3u) | (col & 7u));
 }
 
 // Inverse of lds_swizzle_idx (XOR is an involution).
@@ -257,10 +268,9 @@ NC_MOE_WMMA_HD uint32_t lds_unswizzle_col(
   if (num_chunks <= 1u || (num_chunks & (num_chunks - 1u)) != 0u) {
     return swizzled_col;
   }
-  const uint32_t mask = num_chunks - 1u;
-  const uint32_t chunk = swizzled_col >> 3u;
-  const uint32_t rem = swizzled_col & 7u;
-  return ((chunk ^ (row & mask)) << 3u) | rem;
+  const uint32_t unswizzled_chunk =
+      strata::gfx1101::wmma::lds_swizzle_col_dw(row, swizzled_col >> 3u, num_chunks - 1u);
+  return (unswizzled_chunk << 3u) | (swizzled_col & 7u);
 }
 
 NC_MOE_WMMA_HD uint32_t lds_bank_for_elem(
@@ -311,69 +321,19 @@ NC_MOE_WMMA_HD bool moe_isnan_f32(float x) noexcept {
 }
 
 NC_MOE_WMMA_HD uint16_t moe_f32_to_bf16_rne(float x) noexcept {
-  const uint32_t u = moe_f32_to_u32(x);
-  if ((u & 0x7fffffffu) > 0x7f800000u) {
-    return static_cast<uint16_t>((u >> 16u) | 0x0040u);
-  }
-  const uint32_t lsb = (u >> 16u) & 1u;
-  const uint32_t rounded = u + 0x00007fffu + lsb;
-  return static_cast<uint16_t>(rounded >> 16u);
+  return strata::gfx1101::cvt::f32_to_bf16_rne(x);
 }
 
 NC_MOE_WMMA_HD float moe_bf16_to_f32(uint16_t b) noexcept {
-  return moe_u32_to_f32(static_cast<uint32_t>(b) << 16u);
+  return strata::gfx1101::cvt::bf16_to_f32(b);
 }
 
 NC_MOE_WMMA_HD uint16_t moe_f32_to_fp16_rne(float x) noexcept {
-  const uint32_t f = moe_f32_to_u32(x);
-  const uint32_t sign = (f >> 16u) & 0x8000u;
-  const uint32_t abs_f = f & 0x7fffffffu;
-  if (abs_f >= 0x47800000u) {
-    if (abs_f > 0x7f800000u) {
-      return static_cast<uint16_t>(sign | 0x7e00u | ((abs_f >> 13u) & 0x01ffu));
-    }
-    return static_cast<uint16_t>(sign | 0x7c00u);
-  }
-  if (abs_f < 0x38800000u) {
-    if (abs_f < 0x33000000u) {
-      return static_cast<uint16_t>(sign);
-    }
-    const uint32_t exp = abs_f >> 23u;
-    const uint32_t mant = (abs_f & 0x007fffffu) | 0x00800000u;
-    const uint32_t shift = 126u - exp;
-    const uint32_t lsb = (mant >> shift) & 1u;
-    const uint32_t round_bit = (shift > 0u) ? (1u << (shift - 1u)) : 0u;
-    const uint32_t rounded = (mant + round_bit - 1u + lsb) >> shift;
-    return static_cast<uint16_t>(sign | rounded);
-  }
-  const uint32_t exp = (abs_f >> 23u) - 112u;
-  const uint32_t mant = abs_f & 0x007fffffu;
-  const uint32_t lsb = (mant >> 13u) & 1u;
-  const uint32_t rounded_mant = mant + 0x00000fffu + lsb;
-  return static_cast<uint16_t>(sign | ((exp << 10u) + (rounded_mant >> 13u)));
+  return strata::gfx1101::cvt::f32_to_f16_rne(x);
 }
 
 NC_MOE_WMMA_HD float moe_fp16_to_f32(uint16_t h) noexcept {
-  const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16u;
-  const uint32_t exp = (static_cast<uint32_t>(h) >> 10u) & 0x1fu;
-  const uint32_t mant = static_cast<uint32_t>(h) & 0x03ffu;
-  if (exp == 0u) {
-    if (mant == 0u) {
-      return moe_u32_to_f32(sign);
-    }
-    uint32_t m = mant;
-    uint32_t e = 127u - 14u;
-    while ((m & 0x0400u) == 0u) {
-      m <<= 1u;
-      --e;
-    }
-    m &= 0x03ffu;
-    return moe_u32_to_f32(sign | (e << 23u) | (m << 13u));
-  }
-  if (exp == 31u) {
-    return moe_u32_to_f32(sign | 0x7f800000u | (mant << 13u));
-  }
-  return moe_u32_to_f32(sign | ((exp + 112u) << 23u) | (mant << 13u));
+  return strata::gfx1101::cvt::f16_to_f32(h);
 }
 
 NC_MOE_WMMA_HD uint16_t moe_encode_wmma_half(float x, MoeWmmaDtype dtype) noexcept {
@@ -386,31 +346,12 @@ NC_MOE_WMMA_HD float moe_decode_wmma_half(uint16_t h, MoeWmmaDtype dtype) noexce
 
 // OCP MX E8M0 exponent -> FP32 (e=255 NaN guarded to 0.0f, e=0 -> 2^-127).
 NC_MOE_WMMA_HD float moe_e8m0_to_f32_safe(uint8_t e) noexcept {
-  if (e == 255u) {
-    return 0.0f;
-  }
-  if (e == 0u) {
-    return moe_u32_to_f32(0x00400000u); // 2^-127
-  }
-  return moe_u32_to_f32(static_cast<uint32_t>(e) << 23u);
+  return strata::gfx1101::cvt::e8m0_to_f32_safe(e);
 }
 
 // OCP MX FP4 E2M1 4-bit code -> exact FP32 value.
 NC_MOE_WMMA_HD float moe_fp4_e2m1_decode(uint8_t nibble) noexcept {
-  const uint32_t c = static_cast<uint32_t>(nibble) & 0x0fu;
-  const uint32_t mag_idx = c & 0x07u;
-  float mag = 0.0f;
-  switch (mag_idx) {
-    case 0u: mag = 0.0f; break;
-    case 1u: mag = 0.5f; break;
-    case 2u: mag = 1.0f; break;
-    case 3u: mag = 1.5f; break;
-    case 4u: mag = 2.0f; break;
-    case 5u: mag = 3.0f; break;
-    case 6u: mag = 4.0f; break;
-    default: mag = 6.0f; break;
-  }
-  return ((c & 0x08u) != 0u) ? -mag : mag;
+  return strata::gfx1101::cvt::e2m1_decode_f32(nibble);
 }
 
 // Register-level MXFP4 unpack: 8 nibbles in one uint32_t VGPR -> 8 FP32 VGPRs.
@@ -419,10 +360,10 @@ NC_MOE_WMMA_HD void moe_unpack_mxfp4_u32_in_vgpr(
     uint32_t packed8,
     uint8_t e8m0_scale,
     float out_vgpr[8]) noexcept {
-  const float s = moe_e8m0_to_f32_safe(e8m0_scale);
+  const auto vals = strata::gfx1101::cvt::unpack_mxfp4_u32_in_vgpr(
+      packed8, strata::gfx1101::cvt::e8m0_to_f32_safe(e8m0_scale));
   for (uint32_t i = 0u; i < 8u; ++i) {
-    const uint8_t nibble = static_cast<uint8_t>((packed8 >> (i * 4u)) & 0x0fu);
-    out_vgpr[i] = moe_fp4_e2m1_decode(nibble) * s;
+    out_vgpr[i] = vals[i];
   }
 }
 
@@ -447,7 +388,7 @@ NC_MOE_WMMA_HD float moe_clamped_relu2_no_mul(float x, float limit) noexcept {
     return 0.0f;
   }
   const float clamped = (x < limit) ? x : limit;
-  return clamped * clamped;
+  return strata::gfx1101::math::clamped_relu2_f32(clamped, limit * limit);
 }
 
 NC_MOE_WMMA_HD uint32_t moe_load_le_u32(const uint8_t* p) noexcept {
@@ -465,16 +406,8 @@ NC_MOE_WMMA_HD uint32_t moe_load_le_u32(const uint8_t* p) noexcept {
 // RDNA3 (gfx1101) MALL-bypassing 128-bit cold expert weight load (dlc=1, glc=0, slc=0).
 // Streams cold MXFP4/INT4 expert tiles from GDDR6 without evicting hot router/shared-expert/GDP state.
 NC_MOE_WMMA_DEV uint4 moe_rdna3_global_load_b128_dlc(const void* addr) noexcept {
-  uint4 val;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  asm volatile("global_load_b128 %0, %1, off dlc"
-               : "=v"(val)
-               : "v"(addr)
-               : "memory");
-#else
-  val = *reinterpret_cast<const uint4*>(addr);
-#endif
-  return val;
+  const auto raw = strata::gfx1101::isa::global_load_b128_dlc(addr);
+  return make_uint4(raw.w0, raw.w1, raw.w2, raw.w3);
 }
 
 NC_MOE_WMMA_DEV void moe_rdna3_waitcnt_vmcnt0() noexcept {
@@ -504,24 +437,8 @@ NC_MOE_WMMA_DEV uint4 moe_load_packed32_cold_dlc(const uint8_t* ptr) noexcept {
 //   - gfx1101 (__GFX11__): v_permlanex16_b32 + safe __builtin_amdgcn_update_dpp (old=0, bound_ctrl=true)
 //   - Non-gfx11 fallback: __shfl_xor
 NC_MOE_WMMA_DEV float moe_wave32_reduce_sum(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  v += __int_as_float(__builtin_amdgcn_permlanex16(
-      0, __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, false));
-  return v;
-#elif defined(__HIP_DEVICE_COMPILE__)
-  v += __shfl_xor(v, 16, static_cast<int>(kMoeWmmaWaveSize));
-  v += __shfl_xor(v, 8, static_cast<int>(kMoeWmmaWaveSize));
-  v += __shfl_xor(v, 4, static_cast<int>(kMoeWmmaWaveSize));
-  v += __shfl_xor(v, 2, static_cast<int>(kMoeWmmaWaveSize));
-  v += __shfl_xor(v, 1, static_cast<int>(kMoeWmmaWaveSize));
-  return v;
-#else
-  return v;
-#endif
+  return strata::gfx1101::wave32::reduce_sum_f32<
+      32, strata::gfx1101::wave32::ReduceOrder::Desc>(v);
 }
 
 // RDNA3 (__GFX11__) Wave32 16x16x16 WMMA MMA helper.

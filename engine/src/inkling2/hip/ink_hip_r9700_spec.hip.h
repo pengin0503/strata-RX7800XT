@@ -126,7 +126,7 @@ __global__ void __launch_bounds__(256) k_r9700_kv_commit_tree16_all(
     if constexpr (FP8_KV) {
         const int wave = tid >> 5;
         const int lane = tid & 31;
-        __shared__ float s_w[8];
+        __shared__ alignas(16) float s_w[8];
         __shared__ float s_ik, s_iv;
         float km = 0.0f, vm = 0.0f;
         for (int i = tid; i < elems; i += 256) {

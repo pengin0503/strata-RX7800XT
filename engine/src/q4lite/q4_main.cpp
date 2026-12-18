@@ -25,6 +25,7 @@
 #include "strata/core/vmm.hpp"
 #include "strata/core/format_agnostic_opt.hpp"
 #include "q4_kv_elastic.hpp"
+#include "strata/platform/host_helpers.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "q4_mtp_reserve.hpp"
@@ -59,11 +60,7 @@ using namespace strata::q4lite;
 
 namespace {
 void set_env_default(const char* name, const char* value) {
-#ifdef _WIN32
-    if (!std::getenv(name)) _putenv_s(name, value);
-#else
-    setenv(name, value, 0);
-#endif
+    strata::platform::setenv_opt(name, value, /*overwrite=*/false);
 }
 
 std::string to_lower_ascii(std::string s) {
@@ -95,7 +92,7 @@ int main(int argc, char** argv) {
 #if !defined(STRATA_USE_HIP)
     // CUDA 12 loads a kernel's module on its first launch (lazy loading): the first prompt batches pay ~80 ms for it (4K prompt on a 4090: 0.69 s lazy, 0.61 s eager).  Eager loading moves that to the start.
     // The user's CUDA_MODULE_LOADING wins; STRATA_Q4_LAZY_MODULES=1 keeps CUDA's default.
-    if (!std::getenv("STRATA_Q4_LAZY_MODULES")) set_env_default("CUDA_MODULE_LOADING", "EAGER");
+    if (!strata::platform::env_flag("STRATA_Q4_LAZY_MODULES")) set_env_default("CUDA_MODULE_LOADING", "EAGER");
 #endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
@@ -250,7 +247,7 @@ int main(int argc, char** argv) {
     int slots_asked = std::max(1, std::min(o.parallel, o.max_tokens));
     if (!o.loop_file.empty() || o.loop_passes >= 2) { if (slots_asked > 1) std::fprintf(stderr, "q4lite: --parallel %d: the Loop runs with one slot\n", slots_asked); slots_asked = 1; }
     eo.slots = slots_asked;
-    eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
+    eo.profile = o.profile || strata::platform::env_flag("STRATA_Q4_PROFILE");
     KvElastic kv_el;
     if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = (slots_asked > 1 && !o.kv_init_set) ? std::min(o.kv_init_cells, 1024) : o.kv_init_cells; }   // --parallel: 1024 cells per slot at start, the pools grow with each slot's context
     std::vector<std::unique_ptr<KvElastic>> kv_els;   // --parallel with elastic KV: one KvElastic per extra slot (its own virtual pools)
@@ -318,7 +315,7 @@ int main(int argc, char** argv) {
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
     }
-    if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(reserve_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+    if (!strata::platform::env_flag("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(reserve_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
     std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
 
     // ---- the PLE (engram) table: RAM before the drive.  The experts took their share of the RAM budget first (they are read hundreds of times a token, the table 16 rows); when the table fits what is

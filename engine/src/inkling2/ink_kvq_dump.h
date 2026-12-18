@@ -26,6 +26,12 @@
 #include <string>
 #include <vector>
 
+#if __has_include("strata/platform/host_helpers.hpp")
+#include "strata/platform/host_helpers.hpp"
+#else
+#include "../../include/strata/platform/host_helpers.hpp"
+#endif
+
 namespace ink2 {
 
 class InkKvqDump {
@@ -53,10 +59,7 @@ public:
         out->n_global_      = n_global_visits;
         out->chunk_rows_    = std::max(1, chunk_rows);
         out->max_ctx_       = max_ctx > 0 ? max_ctx : 32768;
-        out->q_stride_      = 1024;
-        if (const char * s = std::getenv("STRATA_INK_KVQ_DUMP_QSTRIDE"); s && *s) {
-            out->q_stride_ = std::max(1, std::atoi(s));
-        }
+        out->q_stride_      = std::max(1, ::strata::platform::parse_env_int("STRATA_INK_KVQ_DUMP_QSTRIDE", 1024));
         out->f_ = std::fopen(path, "wb");
         if (out->f_ == nullptr) {
             std::fprintf(stderr, "[ink-kvq-dump] cannot open %s\n", path);

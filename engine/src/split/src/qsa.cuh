@@ -15,7 +15,7 @@ constexpr int QSA_ROWS = QSA_HEADS * QSA_DIM + QSA_DIM;   // the projection's ro
 
 constexpr int QSA_MAXSEL = QSA_TOP * QSA_POOL + QSA_POOL - 1;
 
-__device__ __forceinline__ float bf16f(uint16_t h) { return __uint_as_float((unsigned) h << 16); }
+__device__ __forceinline__ float bf16f(uint16_t h) { return ::strata::kernels::f32_from_bf16(h); }
 
 // y[t][r] = W_r . x[t] for the QSA_ROWS rows (r < QSA_HEADS * QSA_DIM: wq row r, else wk row r - that many), bf16 weights,
 // f32 activations; a warp per row
@@ -68,8 +68,8 @@ __device__ __forceinline__ float idx_norm_rope(float v, const float* w, int pos,
 __global__ void __launch_bounds__(QSA_DIM) k_idx_prep(const float* __restrict__ y, const float* __restrict__ qn, __half* ring, int ring_rows,
                                                       float* __restrict__ q, const int* pos0p, float eps, Rope base) {
     const int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x, p = *pos0p + t;
-    __shared__ float sh[32];
-    __shared__ float buf[QSA_DIM];
+    __shared__ alignas(16) float sh[32];
+    __shared__ alignas(16) float buf[QSA_DIM];
     const float* yt = y + (size_t) t * QSA_ROWS;
     if (part < QSA_HEADS) {
         q[(size_t) t * QSA_HEADS * QSA_DIM + part * QSA_DIM + i] =
@@ -85,8 +85,8 @@ __global__ void __launch_bounds__(QSA_DIM) k_idx_pool(const __half* ring, int ri
                                                       const int* pos0p, float eps, Rope base) {
     const int t = blockIdx.x, i = threadIdx.x, p = *pos0p + t;
     if ((p + 1) % QSA_POOL != 0) return;
-    __shared__ float sh[32];
-    __shared__ float buf[QSA_DIM];
+    __shared__ alignas(16) float sh[32];
+    __shared__ alignas(16) float buf[QSA_DIM];
     float v = 0.f;
 #pragma unroll
     for (int m = 0; m < QSA_POOL; ++m) v += __half2float(ring[(size_t) ((p - (QSA_POOL - 1) + m) % ring_rows) * QSA_DIM + i]);
@@ -101,8 +101,8 @@ __global__ void __launch_bounds__(QSA_DIM) k_idx_prep_pool(const float* __restri
                                                            const float* __restrict__ kn, __half* ring, int ring_rows, float* __restrict__ q,
                                                            __half* pooled, KvPages g, const int* pos0p, float eps, Rope base) {
     const int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x, pos0 = *pos0p, p = pos0 + t;
-    __shared__ float sh[32];
-    __shared__ float buf[QSA_DIM];
+    __shared__ alignas(16) float sh[32];
+    __shared__ alignas(16) float buf[QSA_DIM];
     const float* yt = y + (size_t) t * QSA_ROWS;
     if (part < QSA_HEADS) {
         q[(size_t) t * QSA_HEADS * QSA_DIM + part * QSA_DIM + i] = idx_norm_rope(yt[part * QSA_DIM + i], qn, p, eps, base, sh, buf);
@@ -129,7 +129,7 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ q, 
     const int t = blockIdx.y, p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL;
     if (nv <= QSA_TOP) return;
     g = row_pages(g, lr, t);
-    __shared__ float qs[QSA_HEADS * QSA_DIM];
+    __shared__ alignas(16) float qs[QSA_HEADS * QSA_DIM];
     for (int k = threadIdx.x; k < QSA_HEADS * QSA_DIM; k += blockDim.x) qs[k] = q[(size_t) t * QSA_HEADS * QSA_DIM + k];
     __syncthreads();
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -223,7 +223,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
         return;
     }
     const unsigned* key = reinterpret_cast<const unsigned*>(scores + (size_t) t * max_pools);
-    __shared__ unsigned hist[256];
+    __shared__ alignas(16) unsigned hist[256];
     __shared__ unsigned prefix_s, want_s;
     unsigned prefix = 0, mask = 0, want = QSA_TOP;   // find the want-th largest among keys matching prefix on mask
     for (int shift = 24; shift >= 0; shift -= 8) {

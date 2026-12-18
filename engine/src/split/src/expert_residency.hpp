@@ -21,6 +21,8 @@ struct ExpertResidency {
 inline ExpertResidency expert_residency(const std::vector<std::pair<size_t, size_t>>& sizes,
                                       const std::vector<double>& score, int nexp, int floor,
                                       double want, int extra) {
+    if (nexp <= 0) throw std::runtime_error("expert residency: nexp must be positive");
+    if (score.size() < sizes.size() * (size_t) nexp) throw std::runtime_error("expert residency: score table too small");
     std::vector<std::pair<size_t, size_t>> pools;
     std::vector<int> pool_of, left;
     for (const auto& size : sizes) {

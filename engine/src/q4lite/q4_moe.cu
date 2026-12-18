@@ -3,6 +3,7 @@
 // lane sums are added by the xor butterfly 16, 8, 4, 2, 1.  RB rows are decoded and dotted together (more loads in flight) and NT tokens share one decode of the weights.
 #include "q4_moe.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/kernels/fwht.cuh"
 #include "q4_env.hpp"
 #include "q4_prefill.hpp"
 
@@ -93,13 +94,7 @@ __global__ void __launch_bounds__(128, 4) k_quant_q8(const float* __restrict__ x
     dk::q8_store_warp(v, lane, out + static_cast<size_t>(blk) * 2);
 }
 __global__ void __launch_bounds__(128, 4) k_fwht128(const float* __restrict__ x, float* __restrict__ y, int n128) {
-    const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    if (blk >= n128) return;
-    const float4 f = *reinterpret_cast<const float4*>(x + static_cast<size_t>(blk) * 128 + lane * 4);
-    float v[4] = {f.x, f.y, f.z, f.w};
-    dk::fwht128_warp(v, lane);
-    *reinterpret_cast<float4*>(y + static_cast<size_t>(blk) * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
+    ::strata::kernels::fwht128_block_impl(x, y, n128);
 }
 
 __global__ void __launch_bounds__(32, 4) k_debug_decode(int code, const uint8_t* __restrict__ blocks, float* __restrict__ out, const uint32_t* __restrict__ e8p) {

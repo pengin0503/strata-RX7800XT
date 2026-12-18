@@ -3,6 +3,7 @@
 // Also: gemv_f32_pair / gemv_bf16_pair, two matrices of the same shape over the same x in one launch (the GDN a / b projections).
 #include "q4_router.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/kernels/bf16_bits.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -78,13 +79,7 @@ __device__ __forceinline__ int router_shfl_xor_i32(int v) {
 }
 
 __device__ __forceinline__ int router_shfl_bcast0_i32(int v) {
-#if STRATA_HIP_DEVICE_WAVE32 || STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12
-    return __builtin_amdgcn_readlane(v, 0);
-#elif defined(__HIP_DEVICE_COMPILE__)
-    return __shfl(v, 0, 32);
-#else
-    return __shfl_sync(0xFFFFFFFFu, v, 0);
-#endif
+    return strata::core::wave32_bcast0_i32(v);
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -95,28 +90,15 @@ __device__ __forceinline__ float warp_max(float v) {
     return strata::core::wave32_reduce_max_f32(v);
 }
 
-template <int M>
-__device__ __forceinline__ void warp_argmax_step(float& mv, int& mi) {
-    const float ov = router_shfl_xor_f32<M>(mv);
-    const int oi = router_shfl_xor_i32<M>(mi);
-    if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
-}
-
 // 5-step Wave32 register butterfly argmax (16 -> 8 -> 4 -> 2 -> 1), lowest expert ID wins exact ties.
 __device__ __forceinline__ void warp_argmax(float& mv, int& mi) {
-    warp_argmax_step<16>(mv, mi);
-    warp_argmax_step<8>(mv, mi);
-    warp_argmax_step<4>(mv, mi);
-    warp_argmax_step<2>(mv, mi);
-    warp_argmax_step<1>(mv, mi);
+    strata::core::wave32_reduce_argmax_f32(mv, mi);
 }
 
 __device__ __forceinline__ float4 unpack_bf16x4(uint2 a) {
-    return make_float4(
-        __uint_as_float((a.x & 0xFFFFu) << 16),
-        __uint_as_float(a.x & 0xFFFF0000u),
-        __uint_as_float((a.y & 0xFFFFu) << 16),
-        __uint_as_float(a.y & 0xFFFF0000u));
+    float f[4];
+    strata::kernels::unpack_bf16x4(a, f);
+    return make_float4(f[0], f[1], f[2], f[3]);
 }
 
 // Single-pass in-register Wave32 Top-K selection:

@@ -5,7 +5,7 @@
 // Target invariants:
 //   - AMD Radeon RX 7800 XT (gfx1101, Wave32, 64 MiB MALL): strictly enforces <= 52 MiB safe MALL pin cap.
 //   - CUDA sm_86 parity: compiles cleanly under both HIP (ROCm 10.2) and CUDA (nvcc), using __ldcs on CUDA
-//     and __builtin_nontemporal_load on AMD HIP when non-temporal streaming is selected.
+//     and GFX11 global_load_b{32,64} dlc (L1/L2 bypass, MALL-safe) on AMD HIP when streaming is selected.
 //   - Dynamic runtime toggle: reads STRATA_UNIVERSAL_KV_MALL_HINT via std::getenv on EVERY call (default OFF,
 //     never static-cached) so runtime A/B toggling works without process restart.
 
@@ -78,16 +78,34 @@ namespace detail {
 
 template <typename T>
 __device__ __forceinline__ T kv_load_scalar_nt(const T* ptr) {
-#if defined(__HIP_DEVICE_COMPILE__)
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_nontemporal_load)
-    return __builtin_nontemporal_load(ptr);
-#else
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    if constexpr (sizeof(T) == 4) {
+        uint32_t bits = 0u;
+        asm volatile(
+            "global_load_b32 %0, %1, off dlc\n\t"
+            "s_waitcnt vmcnt(0)"
+            : "=v"(bits)
+            : "v"(ptr)
+            : "memory");
+        T val;
+        std::memcpy(&val, &bits, sizeof(T));
+        return val;
+    } else if constexpr (sizeof(T) == 8) {
+        uint64_t bits = 0ull;
+        asm volatile(
+            "global_load_b64 %0, %1, off dlc\n\t"
+            "s_waitcnt vmcnt(0)"
+            : "=v"(bits)
+            : "v"(ptr)
+            : "memory");
+        T val;
+        std::memcpy(&val, &bits, sizeof(T));
+        return val;
+    } else {
+        return __ldg(ptr);
+    }
+#elif defined(__HIP_DEVICE_COMPILE__)
     return __ldg(ptr);
-#endif
-#else
-    return __ldg(ptr);
-#endif
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
     return __ldcs(ptr);
 #else
@@ -140,7 +158,7 @@ template <bool NT>
 __device__ __forceinline__ uint2 kv_load_u2(const uint2* ptr) {
     if constexpr (NT) {
 #if defined(__HIP_DEVICE_COMPILE__)
-        // Load as 64-bit integer for Clang __builtin_nontemporal_load compatibility (struct types are rejected).
+        // Load as 64-bit integer so GFX11 global_load_b64 dlc can be used directly.
         const uint64_t bits = detail::kv_load_scalar_nt(reinterpret_cast<const uint64_t*>(ptr));
         uint2 out;
         out.x = static_cast<uint32_t>(bits & 0xFFFFFFFFull);

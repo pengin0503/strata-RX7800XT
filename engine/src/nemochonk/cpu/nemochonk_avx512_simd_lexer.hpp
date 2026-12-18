@@ -12,20 +12,6 @@
 #include <immintrin.h>
 #endif
 
-// GCC 12's AVX-512 headers internally use `_mm512_undefined_*()` (`__Y = __Y`),
-// which can trigger spurious -Wmaybe-uninitialized under -O2 -Wall -Werror.
-#ifndef NEMOCHONK_AVX512_DIAG_PUSH
-#if defined(__AVX512F__) && defined(__GNUC__) && !defined(__clang__)
-#define NEMOCHONK_AVX512_DIAG_PUSH \
-  _Pragma("GCC diagnostic push")   \
-  _Pragma("GCC diagnostic ignored \"-Wmaybe-uninitialized\"")
-#define NEMOCHONK_AVX512_DIAG_POP _Pragma("GCC diagnostic pop")
-#else
-#define NEMOCHONK_AVX512_DIAG_PUSH
-#define NEMOCHONK_AVX512_DIAG_POP
-#endif
-#endif
-
 namespace strata::nemochonk::cpu {
 
 // ============================================================================
@@ -81,7 +67,6 @@ inline void scan_json_structural_mask_scalar(const uint8_t* data,
   }
 }
 
-NEMOCHONK_AVX512_DIAG_PUSH
 inline void scan_json_structural_mask(const uint8_t* data,
                                       size_t len,
                                       std::vector<uint32_t>& out_positions) {
@@ -134,7 +119,6 @@ inline void scan_json_structural_mask(const uint8_t* data,
     }
   }
 }
-NEMOCHONK_AVX512_DIAG_POP
 
 inline void scan_json_structural_mask(std::string_view text,
                                       std::vector<uint32_t>& out_positions) {
@@ -169,7 +153,6 @@ inline bool has_embedded_nul_scalar(const uint8_t* data, size_t len) noexcept {
   return false;
 }
 
-NEMOCHONK_AVX512_DIAG_PUSH
 inline bool has_embedded_nul_fast(const uint8_t* data, size_t len) noexcept {
   if (!data || len == 0U) {
     return false;
@@ -191,7 +174,6 @@ inline bool has_embedded_nul_fast(const uint8_t* data, size_t len) noexcept {
 
   return has_embedded_nul_scalar(data + offset, len - offset);
 }
-NEMOCHONK_AVX512_DIAG_POP
 
 inline bool has_embedded_nul_fast(std::string_view text) noexcept {
   return has_embedded_nul_fast(
@@ -316,7 +298,6 @@ inline bool validate_utf8_scalar(const uint8_t* data, size_t len) noexcept {
   return true;
 }
 
-NEMOCHONK_AVX512_DIAG_PUSH
 inline bool validate_utf8_fast(const uint8_t* data, size_t len) noexcept {
   if (len == 0U) {
     return true;
@@ -347,7 +328,6 @@ inline bool validate_utf8_fast(const uint8_t* data, size_t len) noexcept {
 
   return validate_utf8_scalar(data + offset, len - offset);
 }
-NEMOCHONK_AVX512_DIAG_POP
 
 inline bool validate_utf8_fast(std::string_view text) noexcept {
   return validate_utf8_fast(
@@ -487,7 +467,6 @@ inline std::vector<ReasoningToolTagMatch> scan_reasoning_tool_tags_scalar(
   return matches;
 }
 
-NEMOCHONK_AVX512_DIAG_PUSH
 inline std::vector<ReasoningToolTagMatch> scan_reasoning_tool_tags(
     std::string_view text) {
   std::vector<ReasoningToolTagMatch> matches;
@@ -543,6 +522,5 @@ inline std::vector<ReasoningToolTagMatch> scan_reasoning_tool_tags(
 
   return matches;
 }
-NEMOCHONK_AVX512_DIAG_POP
 
 }  // namespace strata::nemochonk::cpu

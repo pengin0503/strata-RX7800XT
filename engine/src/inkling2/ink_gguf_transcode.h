@@ -19,6 +19,16 @@
 #include "ink_manifest.h"
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/quant/sk_codecs.hpp"
+#if __has_include("strata/quant/scalar_codecs.hpp")
+#include "strata/quant/scalar_codecs.hpp"
+#else
+#include "../../include/strata/quant/scalar_codecs.hpp"
+#endif
+#if __has_include("strata/platform/host_helpers.hpp")
+#include "strata/platform/host_helpers.hpp"
+#else
+#include "../../include/strata/platform/host_helpers.hpp"
+#endif
 
 namespace ink2 {
 namespace transcode {
@@ -54,43 +64,17 @@ inline uint16_t f32_to_fp16_bits(float f) noexcept {
 }
 
 inline float fp16_bits_to_f32(uint16_t h) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    const uint32_t exp  = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x03FFu;
-    uint32_t f = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            f = sign;
-        } else {
-            uint32_t e = 127u - 14u;
-            uint32_t m = mant;
-            while ((m & 0x0400u) == 0) {
-                m <<= 1;
-                --e;
-            }
-            m &= 0x03FFu;
-            f = sign | (e << 23) | (m << 13);
-        }
-    } else if (exp == 31) {
-        f = sign | 0x7F800000u | (mant << 13);
-    } else {
-        f = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &f, 4);
-    return out;
+    return ::strata::quant::fp16_to_fp32(h);
 }
 
 // Choose target S_K codec preserving source GGUF precision without blowing VRAM budget.
 // Optional override via INK_GGUF_SK_BITS=4|6|8.
 inline strata::quant::sk::SkCode choose_sk_code_for_ggml(uint32_t ggml_type) noexcept {
     using strata::quant::sk::SkCode;
-    if (const char* ev = std::getenv("INK_GGUF_SK_BITS")) {
-        const int b = std::atoi(ev);
-        if (b == 4) return SkCode::S4_K;
-        if (b == 6) return SkCode::S6_K;
-        if (b == 8) return SkCode::S8_K;
-    }
+    const int b = ::strata::platform::parse_env_int("INK_GGUF_SK_BITS", 0);
+    if (b == 4) return SkCode::S4_K;
+    if (b == 6) return SkCode::S6_K;
+    if (b == 8) return SkCode::S8_K;
     switch (ggml_type) {
         // >= 8 bpw (Q8_0, Q8_1, Q8_K, F16, BF16, F32) -> near-lossless S8_K
         case 0:   // F32

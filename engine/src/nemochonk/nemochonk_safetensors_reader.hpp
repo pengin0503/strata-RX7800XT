@@ -4,6 +4,43 @@
 #include "nemochonk_config.hpp"
 #include "nemochonk_quant_codec.hpp"
 
+#if defined(__has_include)
+#if __has_include("strata/common/checked_io.hpp")
+#include "strata/common/checked_io.hpp"
+#else
+#include "../../include/strata/common/checked_io.hpp"
+#endif
+#else
+#include "../../include/strata/common/checked_io.hpp"
+#endif
+#if defined(__has_include)
+#if __has_include("strata/common/safetensors_core.hpp")
+#include "strata/common/safetensors_core.hpp"
+#else
+#include "../../include/strata/common/safetensors_core.hpp"
+#endif
+#else
+#include "../../include/strata/common/safetensors_core.hpp"
+#endif
+#if defined(__has_include)
+#if __has_include("strata/kernels/f16_bits.hpp")
+#include "strata/kernels/f16_bits.hpp"
+#else
+#include "../../include/strata/kernels/f16_bits.hpp"
+#endif
+#else
+#include "../../include/strata/kernels/f16_bits.hpp"
+#endif
+#if defined(__has_include)
+#if __has_include("strata/kernels/bf16_bits.hpp")
+#include "strata/kernels/bf16_bits.hpp"
+#else
+#include "../../include/strata/kernels/bf16_bits.hpp"
+#endif
+#else
+#include "../../include/strata/kernels/bf16_bits.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -34,56 +71,15 @@ inline constexpr uint64_t kMaxSafetensorsHeaderBytes = 64ULL * 1024ULL * 1024ULL
 inline constexpr uint64_t kMaxSafetensorsIndexBytes = 64ULL * 1024ULL * 1024ULL;  // 64 MiB
 
 inline float bf16_to_f32(uint16_t bits) noexcept {
-  const uint32_t u32 = static_cast<uint32_t>(bits) << 16U;
-  float out = 0.0f;
-  std::memcpy(&out, &u32, sizeof(out));
-  return out;
+  return strata::kernels::f32_from_bf16(bits);
 }
 
 inline uint16_t f32_to_bf16_rne(float value) noexcept {
-  uint32_t u32 = 0;
-  std::memcpy(&u32, &value, sizeof(u32));
-  // Preserve NaN as quiet NaN in BF16.
-  if ((u32 & 0x7F800000U) == 0x7F800000U && (u32 & 0x007FFFFFU) != 0U) {
-    return static_cast<uint16_t>((u32 >> 16U) | 0x0040U);
-  }
-  const uint32_t lsb = (u32 >> 16U) & 1U;
-  const uint32_t rounding_bias = 0x00007FFFU + lsb;
-  u32 += rounding_bias;
-  return static_cast<uint16_t>(u32 >> 16U);
+  return strata::kernels::bf16_from_f32(value);
 }
 
 inline float f16_to_f32(uint16_t bits) noexcept {
-  const uint32_t sign = static_cast<uint32_t>(bits & 0x8000U) << 16U;
-  const uint32_t exp = static_cast<uint32_t>((bits >> 10U) & 0x1FU);
-  const uint32_t mant = static_cast<uint32_t>(bits & 0x03FFU);
-
-  uint32_t out_bits = 0;
-  if (exp == 0U) {
-    if (mant == 0U) {
-      out_bits = sign;
-    } else {
-      // Subnormal FP16 -> normalized FP32
-      uint32_t m = mant;
-      int32_t e = -14;
-      while ((m & 0x0400U) == 0U) {
-        m <<= 1U;
-        --e;
-      }
-      m &= 0x03FFU;
-      const uint32_t f32_exp = static_cast<uint32_t>(e + 127) << 23U;
-      out_bits = sign | f32_exp | (m << 13U);
-    }
-  } else if (exp == 0x1FU) {
-    out_bits = sign | 0x7F800000U | (mant << 13U);
-  } else {
-    const uint32_t f32_exp = (exp + 112U) << 23U;
-    out_bits = sign | f32_exp | (mant << 13U);
-  }
-
-  float out = 0.0f;
-  std::memcpy(&out, &out_bits, sizeof(out));
-  return out;
+  return strata::kernels::f32_from_f16(bits);
 }
 
 inline std::string paired_qscale_tensor_name(std::string_view weight_tensor_name) {
@@ -100,23 +96,7 @@ inline std::string paired_qscale_tensor_name(std::string_view weight_tensor_name
   return out;
 }
 
-inline bool is_safe_shard_filename(std::string_view name) noexcept {
-  if (name.empty()) return false;
-  if (name.front() == '/' || name.front() == '\\') return false;
-  if (name.find('\0') != std::string_view::npos) return false;
-  if (name.find('\\') != std::string_view::npos) return false;
-  // Reject any ".." path component to prevent directory traversal.
-  size_t pos = 0;
-  while (pos <= name.size()) {
-    const size_t slash = name.find('/', pos);
-    const std::string_view comp =
-        (slash == std::string_view::npos) ? name.substr(pos) : name.substr(pos, slash - pos);
-    if (comp == ".." || comp.empty()) return false;
-    if (slash == std::string_view::npos) break;
-    pos = slash + 1U;
-  }
-  return true;
-}
+using strata::common::is_safe_shard_filename;
 
 // ============================================================================
 // Exact Byte-Length Calculation (Overflow-Checked via checked_mul_u64)
@@ -132,23 +112,19 @@ inline bool compute_exact_safetensors_byte_length(std::string_view dtype,
   out_expected_bytes = 0;
 
   uint64_t elems = 1ULL;
-  bool ovf = false;
   for (uint64_t dim : shape) {
-    elems = checked_mul_u64(elems, dim, &ovf);
-    if (ovf) {
+    if (!strata::common::checked_mul_u64(elems, dim, elems)) {
       if (err) *err = "tensor shape element product overflowed uint64_t";
       return false;
     }
   }
   out_num_elements = elems;
 
-  if (auto elem_bytes = primitive_dtype_bytes(dtype)) {
-    const uint64_t total_bytes = checked_mul_u64(elems, *elem_bytes, &ovf);
-    if (ovf) {
+  if (auto elem_bytes = strata::common::safetensors_dtype_element_bytes(dtype)) {
+    if (!strata::common::checked_mul_u64(elems, *elem_bytes, out_expected_bytes)) {
       if (err) *err = "tensor byte length (shape * dtype_size) overflowed uint64_t";
       return false;
     }
-    out_expected_bytes = total_bytes;
     return true;
   }
 
@@ -156,6 +132,7 @@ inline bool compute_exact_safetensors_byte_length(std::string_view dtype,
   if (auto spec = codec_reg.find(dtype)) {
     QuantFormatSpec exact_spec = *spec;
     exact_spec.alignment_bytes = 1U;
+    bool ovf = false;
     const uint64_t total_bytes = packed_weight_bytes(elems, exact_spec, &ovf);
     if (ovf) {
       if (err) *err = "packed codec tensor byte length overflowed uint64_t";

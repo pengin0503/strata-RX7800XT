@@ -11,6 +11,7 @@
 #include "q4_kv_elastic.hpp"
 
 #include "ling32_kernels.hpp"
+#include "strata/kernels/fwht.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -45,60 +46,9 @@ inline bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
-constexpr float kMixerFwhtNorm128 = 0.08838834764831845f;
-
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_Q4_MIXERS_DPP_W32 1
-#else
-#define STRATA_Q4_MIXERS_DPP_W32 0
-#endif
-
-template <int M>
-__device__ __forceinline__ float fwht_shfl_xor(float v) {
-#if STRATA_Q4_MIXERS_DPP_W32
-    const int x = __float_as_int(v);
-    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false));
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl_xor(v, M, 32);
-#else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
-#endif
-}
-
-template <int M>
-__device__ __forceinline__ void fwht_stage(float v[4], int lane) {
-    const bool upper = (lane & M) != 0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float p = fwht_shfl_xor<M>(v[i]);
-        v[i] = upper ? (p - v[i]) : (v[i] + p);
-    }
-}
-
 __global__ void __launch_bounds__(32, 8)
 fwht128_wave32_kernel(const float* __restrict__ x, float* __restrict__ y, int n128) {
-    const int blk = blockIdx.x;
-    const int lane = threadIdx.x;
-    if (blk >= n128) return;
-    const size_t off = static_cast<size_t>(blk) * 128 + static_cast<size_t>(lane) * 4;
-    const float4 f = *reinterpret_cast<const float4*>(x + off);
-    float v[4] = {f.x, f.y, f.z, f.w};
-    const float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
-    v[0] = a0 + a2;
-    v[1] = a1 + a3;
-    v[2] = a0 - a2;
-    v[3] = a1 - a3;
-    fwht_stage<1>(v, lane);
-    fwht_stage<2>(v, lane);
-    fwht_stage<4>(v, lane);
-    fwht_stage<8>(v, lane);
-    fwht_stage<16>(v, lane);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] *= kMixerFwhtNorm128;
-    *reinterpret_cast<float4*>(y + off) = make_float4(v[0], v[1], v[2], v[3]);
+    ::strata::kernels::fwht128_block_impl(x, y, n128);
 }
 
 inline void mixer_fwht128(const float* x, float* y, int M, int K, bool wave32_on, cudaStream_t s) {

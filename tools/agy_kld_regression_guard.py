@@ -153,7 +153,12 @@ def main(argv: list[str] | None = None) -> int:
             return val
 
     if args.input:
-        for rec in load_batch(args.input):
+        try:
+            batch = load_batch(args.input)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"error: failed to load input {args.input}: {exc}\n")
+            return 2
+        for rec in batch:
             results.append(
                 evaluate_record(
                     kld=_opt_float(rec.get("kld")),

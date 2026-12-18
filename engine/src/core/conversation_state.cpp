@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/platform/host_helpers.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -279,9 +280,7 @@ bool ckpt_async_on() {
 struct CkptGather { std::mutex mu; void* stage = nullptr; void* host = nullptr; size_t cap = 0; int dev = -1; };
 CkptGather& ckpt_gather() { static CkptGather a; return a; }
 bool ckpt_gather_on() {
-    const char* v = std::getenv("STRATA_CKPT_GATHER");
-    if (v == nullptr || v[0] == '\0') return true;
-    return v[0] != '0';
+    return ::strata::platform::env_bool("STRATA_CKPT_GATHER", true);
 }
 // 1: the vectors are filled; 0: no buffers (the caller copies them one by one); -1: a copy failed (`error` set)
 int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const ConversationStateSizes& z,

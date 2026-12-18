@@ -121,8 +121,8 @@ __global__ void __launch_bounds__(256) k_quant_bf16_to_sf4_out16(
     const int wave = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ int32_t s_cols[16];
-    __shared__ float s_wmax[8];
+    __shared__ alignas(16) int32_t s_cols[16];
+    __shared__ alignas(16) float s_wmax[8];
     if (tid < 16) s_cols[tid] = cols16[tid];
     __syncthreads();
 
@@ -356,8 +356,8 @@ __global__ void __launch_bounds__(256) k_halo_sf4_out16_qkvrg_split(
     const int o_v = o_k + kv_dim;
     const int tot_n = o_v + kv_dim;
 
-    __shared__ uint32_t s_sf4_pair[256];
-    __shared__ float s_sf4_sc[256];
+    __shared__ alignas(16) uint32_t s_sf4_pair[256];
+    __shared__ alignas(16) float s_sf4_sc[256];
     {
         const hv2 hp = {sf4_e2m1_f16(static_cast<uint32_t>(tid) & 15u), sf4_e2m1_f16(static_cast<uint32_t>(tid) >> 4)};
         s_sf4_pair[tid] = __builtin_bit_cast(uint32_t, hp);
@@ -499,8 +499,8 @@ __global__ void __launch_bounds__(256) k_halo_sf4_out16_gemv(
     const int lane = tid & 31;
     const int row = blockIdx.x * 8 + wave;
 
-    __shared__ uint32_t s_sf4_pair[256];
-    __shared__ float s_sf4_sc[256];
+    __shared__ alignas(16) uint32_t s_sf4_pair[256];
+    __shared__ alignas(16) float s_sf4_sc[256];
     {
         const hv2 hp = {sf4_e2m1_f16(static_cast<uint32_t>(tid) & 15u), sf4_e2m1_f16(static_cast<uint32_t>(tid) >> 4)};
         s_sf4_pair[tid] = __builtin_bit_cast(uint32_t, hp);

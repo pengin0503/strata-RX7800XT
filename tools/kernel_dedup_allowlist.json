@@ -1,0 +1,5 @@
+{
+  "schema_version": "1.0",
+  "description": "Ratchet baseline for legacy kernel/wave/loader duplications in model directories. New entries must NOT be added; remove entries as files are deduplicated.",
+  "entries": []
+}

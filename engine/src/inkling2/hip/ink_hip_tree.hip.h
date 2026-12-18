@@ -305,13 +305,13 @@ __global__ void __launch_bounds__(256) k5_beam_select_step(
     const int lane = tid & 31;
     const float inv_cap = 1.0f / softcap;
 
-    __shared__ float s_sc[kBeamW * 512];  // 8 KB: softcapped logits
-    __shared__ float s_w[8];
-    __shared__ float s_lse[kBeamW];
-    __shared__ float   s_top_lp[kBeamW * kBeamW];
-    __shared__ int32_t s_top_tok[kBeamW * kBeamW];
-    __shared__ int32_t s_top_bw[kBeamW * kBeamW];
-    __shared__ int32_t s_sel_bw[kBeamW];
+    __shared__ alignas(16) float s_sc[kBeamW * 512];  // 8 KB: softcapped logits
+    __shared__ alignas(16) float s_w[8];
+    __shared__ alignas(16) float s_lse[kBeamW];
+    __shared__ alignas(16) float   s_top_lp[kBeamW * kBeamW];
+    __shared__ alignas(16) int32_t s_top_tok[kBeamW * kBeamW];
+    __shared__ alignas(16) int32_t s_top_bw[kBeamW * kBeamW];
+    __shared__ alignas(16) int32_t s_sel_bw[kBeamW];
 
     // 1. Softcap + logsumexp per active input beam
     for (int w = 0; w < W_in; ++w) {
@@ -518,9 +518,9 @@ __global__ void __launch_bounds__(128) k2_qrkv_treestore_relpos_fused(
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    __shared__ float s_wave[4];
+    __shared__ alignas(16) float s_wave[4];
     __shared__ float s_fac;
-    __shared__ float s_r[32];
+    __shared__ alignas(16) float s_r[32];
 
     if (bx < n_head) {
         float* xv = Q + (static_cast<size_t>(m) * n_head + bx) * head_dim;
@@ -724,8 +724,8 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_tree(
         }
     }
 
-    __shared__ float s_max[4];
-    __shared__ float s_sum[4];
+    __shared__ alignas(16) float s_max[4];
+    __shared__ alignas(16) float s_sum[4];
     __shared__ alignas(16) float4 s_o[4][32];
     if (lane == 0) { s_max[wave] = max_l; s_sum[wave] = sum_exp; }
     s_o[wave][lane] = make_float4(o0, o1, o2, o3);
@@ -783,7 +783,7 @@ __global__ void __launch_bounds__(256) k3_flash_tree_splitkv_part(
     const int sp = blockIdx.z;
     if (qh >= n_q_heads || m >= M || sp >= KSPLITS) return;
 
-    __shared__ int s_anc[kTreeMaxM];        // node index of this row's ancestor at depth t (t = 0 .. cur_pos - base_pos)
+    __shared__ alignas(16) int s_anc[kTreeMaxM];        // node index of this row's ancestor at depth t (t = 0 .. cur_pos - base_pos)
     const int base_pos = tmeta->base_pos;
     const int cur_pos = pos[m];
     if (threadIdx.x < kTreeMaxM) {
@@ -854,8 +854,8 @@ __global__ void __launch_bounds__(256) k3_flash_tree_splitkv_part(
         max_l = new_max;
     }
 
-    __shared__ float s_max[8];
-    __shared__ float s_sum[8];
+    __shared__ alignas(16) float s_max[8];
+    __shared__ alignas(16) float s_sum[8];
     __shared__ alignas(16) float4 s_o[8][32];
     if (lane == 0) { s_max[wave] = max_l; s_sum[wave] = sum_exp; }
     s_o[wave][lane] = make_float4(o0, o1, o2, o3);
@@ -1129,8 +1129,8 @@ __global__ void __launch_bounds__(256) k_unembed_argmax_batch_stage2(
         const int32_t oi = __shfl_xor(bi, off, 32);
         if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
-    __shared__ float s_v[8];
-    __shared__ int32_t s_i[8];
+    __shared__ alignas(16) float s_v[8];
+    __shared__ alignas(16) int32_t s_i[8];
     if (lane == 0) { s_v[wave] = bv; s_i[wave] = bi; }
     __syncthreads();
     if (tid == 0) {
@@ -1228,7 +1228,7 @@ __global__ void __launch_bounds__(256) k3_kv_commit_tree_all(
     if constexpr (FP8_KV) {
         const int wave = tid >> 5;
         const int lane = tid & 31;
-        __shared__ float s_w[8];
+        __shared__ alignas(16) float s_w[8];
         __shared__ float s_ik, s_iv;
         float km = 0.0f, vm = 0.0f;
         for (int i = tid; i < elems; i += 256) {

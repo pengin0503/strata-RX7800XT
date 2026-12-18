@@ -57,7 +57,7 @@ __device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i) {
 }
 
 // 8 int8 weights (uint2) . 8 int8 activations (two ints)
-__device__ __forceinline__ int dot8i(const uint2 w, const int2 x) { return __dp4a((int) w.y, x.y, __dp4a((int) w.x, x.x, 0)); }
+__device__ __forceinline__ int dot8i(const uint2 w, const int2 x) { return STRATA_DP4A((int) w.y, x.y, STRATA_DP4A((int) w.x, x.x, 0)); }
 
 template <int W>
 __device__ __forceinline__ float hc_subwarp_sum(float acc) {
@@ -143,8 +143,8 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     static_assert(sizeof(HcUp<T>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
     __shared__ __align__(16) float xs[T][H_SL];
     __shared__ __align__(16) int8_t xq[T][H_SL];
-    __shared__ float xd[T][H_SL / 32];
-    __shared__ float red[T][H_DT / 32];
+    __shared__ alignas(16) float xd[T][H_SL / 32];
+    __shared__ alignas(16) float red[T][H_DT / 32];
     HcUp<T>& up = *reinterpret_cast<HcUp<T>*>(&xs[0][0]);
     auto& lq = up.lq;
     auto& ld = up.ld;
@@ -322,14 +322,14 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
 #pragma unroll
         for (int cc = 0; cc < HC; ++cc) {
             const uint4 w0 = wq[cc][0], w1 = wq[cc][1];
-            int sacc = __dp4a((int) w0.x, x0.x, 0);
-            sacc = __dp4a((int) w0.y, x0.y, sacc);
-            sacc = __dp4a((int) w0.z, x0.z, sacc);
-            sacc = __dp4a((int) w0.w, x0.w, sacc);
-            sacc = __dp4a((int) w1.x, x1.x, sacc);
-            sacc = __dp4a((int) w1.y, x1.y, sacc);
-            sacc = __dp4a((int) w1.z, x1.z, sacc);
-            sacc = __dp4a((int) w1.w, x1.w, sacc);
+            int sacc = STRATA_DP4A((int) w0.x, x0.x, 0);
+            sacc = STRATA_DP4A((int) w0.y, x0.y, sacc);
+            sacc = STRATA_DP4A((int) w0.z, x0.z, sacc);
+            sacc = STRATA_DP4A((int) w0.w, x0.w, sacc);
+            sacc = STRATA_DP4A((int) w1.x, x1.x, sacc);
+            sacc = STRATA_DP4A((int) w1.y, x1.y, sacc);
+            sacc = STRATA_DP4A((int) w1.z, x1.z, sacc);
+            sacc = STRATA_DP4A((int) w1.w, x1.w, sacc);
             acc[cc] = wsc[cc] * dl * (float) sacc;
         }
 #pragma unroll

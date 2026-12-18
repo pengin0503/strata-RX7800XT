@@ -8,6 +8,17 @@
 // the gate and beta come from ab (the alpha / beta logits) as k_gdn_ch_prep makes them.  The scan runs NTL column tiles a head so
 // that a card with 24 heads fills its SMs.  Tolerances: the harness of Strata holds this scan within 1e-4 of the fp32 chunk kernel.
 #pragma once
+
+#if __has_include("strata/core/hip_wave32_primitives.cuh")
+#include "strata/core/hip_wave32_primitives.cuh"
+#else
+#include "../../../include/strata/core/hip_wave32_primitives.cuh"
+#endif
+#if __has_include("strata/kernels/device_math.cuh")
+#include "strata/kernels/device_math.cuh"
+#else
+#include "../../../include/strata/kernels/device_math.cuh"
+#endif
 // compiled in the part that holds gdn_prompt() only (kernels.cu is built in nine parts)
 #if FNX_KPART == 4 && !FNX_HIP && FNX_ARCH >= 80
 #define FNX_GDN_TC_ON 1
@@ -107,9 +118,7 @@ __device__ __forceinline__ float gtc_warp_max(float v) {
 #if STRATA_GDN_TC_SM80
     return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(v)));
 #else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    return v;
+    return ::strata::core::wave32_reduce_max_f32(v);
 #endif
 }
 __device__ __forceinline__ float gtc_pow2(int e) { return __int_as_float((e + 127) << 23); }   // 2^e, |e| < 127
@@ -324,8 +333,8 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
     if (pv) {
         const float* abt = ab + (tb + i) * 2 * (int64_t) nv;
         const float x = abt[vh] + dtb[vh];
-        gam = (x > 20.0f ? x : log1pf(__expf(x))) * ssm_a[vh];
-        b = 1.0f / (1.0f + __expf(-abt[nv + vh]));
+        gam = ::strata::kernels::softplus_f32(x) * ssm_a[vh];
+        b = ::strata::kernels::sigmoid_f32(abt[nv + vh]);
     }
     {   // k and q as float4, every load issued before the first store; the images to shared and to global
         constexpr int NP = GCH * GTS / 4 / 256;   // float4 a thread, each of k and q

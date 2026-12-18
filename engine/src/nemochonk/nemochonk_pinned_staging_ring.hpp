@@ -9,6 +9,16 @@
 #include <mutex>
 #include <new>
 
+#if defined(__has_include)
+#if __has_include("strata/common/pinned_extent_ring.hpp")
+#include "strata/common/pinned_extent_ring.hpp"
+#else
+#include "../../include/strata/common/pinned_extent_ring.hpp"
+#endif
+#else
+#include "../../include/strata/common/pinned_extent_ring.hpp"
+#endif
+
 namespace strata::nemochonk {
 
 // Lazy double-buffered pinned host staging ring for NemoChonk-95B adaptive PCIe expert swaps.
@@ -25,11 +35,7 @@ inline constexpr uint64_t kDefaultStagingSlotBytes = 2681216ULL;
 // Fixed upper bound on coalesced pinned extents for strict O(1) worst-case range lookups.
 inline constexpr size_t kMaxPinnedExtents = 64U;
 
-struct StagingEventHandle {
-  uint64_t id = 0;
-  bool recorded = false;
-  bool completed = true;
-};
+using strata::common::StagingEventHandle;
 
 struct PinnedStagingConfig {
   size_t slot_capacity_bytes = static_cast<size_t>(kDefaultStagingSlotBytes);
@@ -112,88 +118,7 @@ struct PinnedStagingStats {
 // (at most log2(kMaxPinnedExtents) = 6 comparisons) with zero heap allocations and zero driver
 // pointer-attribute queries.
 template <typename AddrT>
-class PinnedExtentTable {
- public:
-  struct Extent {
-    AddrT begin = 0;
-    AddrT end = 0;
-  };
-
-  void clear() noexcept { count_ = 0; }
-
-  size_t size() const noexcept { return count_; }
-
-  const Extent& extent(size_t idx) const noexcept { return extents_[idx]; }
-
-  bool register_range(AddrT begin, AddrT len) noexcept {
-    if (len == 0) return false;
-    if (len > std::numeric_limits<AddrT>::max() - begin) return false;
-    const AddrT end = begin + len;
-
-    // Identify all existing extents that overlap or are adjacent to [begin, end).
-    // Two half-open intervals [a, b) and [c, d) overlap or touch iff a <= d && c <= b.
-    size_t first = count_;
-    size_t last = 0;
-    for (size_t i = 0; i < count_; ++i) {
-      if (extents_[i].begin <= end && begin <= extents_[i].end) {
-        if (first == count_) first = i;
-        last = i + 1U;
-      }
-    }
-
-    if (first < last) {
-      const AddrT merged_begin = std::min(begin, extents_[first].begin);
-      const AddrT merged_end = std::max(end, extents_[last - 1U].end);
-      extents_[first] = Extent{merged_begin, merged_end};
-      const size_t removed = (last - first) - 1U;
-      if (removed > 0) {
-        for (size_t i = last; i < count_; ++i) {
-          extents_[i - removed] = extents_[i];
-        }
-        count_ -= removed;
-      }
-      return true;
-    }
-
-    if (count_ >= kMaxPinnedExtents) return false;
-
-    size_t ins = 0;
-    while (ins < count_ && extents_[ins].begin < begin) {
-      ++ins;
-    }
-    for (size_t i = count_; i > ins; --i) {
-      extents_[i] = extents_[i - 1U];
-    }
-    extents_[ins] = Extent{begin, end};
-    ++count_;
-    return true;
-  }
-
-  bool contains(AddrT begin, AddrT len) const noexcept {
-    if (len == 0 || count_ == 0) return false;
-    if (len > std::numeric_limits<AddrT>::max() - begin) return false;
-    const AddrT end = begin + len;
-
-    // Binary search for the last coalesced extent with extent.begin <= begin.
-    size_t lo = 0;
-    size_t hi = count_;
-    while (lo < hi) {
-      const size_t mid = lo + ((hi - lo) >> 1U);
-      if (extents_[mid].begin <= begin) {
-        lo = mid + 1U;
-      } else {
-        hi = mid;
-      }
-    }
-    if (lo == 0) return false;
-    const Extent& cand = extents_[lo - 1U];
-    return cand.begin <= begin && end <= cand.end;
-  }
-
- private:
-  std::array<Extent, kMaxPinnedExtents> extents_{};
-  size_t count_ = 0;
-};
+using PinnedExtentTable = strata::common::PinnedExtentTable<AddrT, kMaxPinnedExtents>;
 
 // Lazy double-buffered 2x16 pinned host staging ring with O(1) pinned-extent tracking.
 class PinnedStagingRing {
@@ -255,15 +180,14 @@ class PinnedStagingRing {
   size_t slot_capacity_bytes() const noexcept { return slot_capacity_bytes_; }
   size_t staging_bytes_allocated() const noexcept { return adapt_stage_bytes_; }
   bool is_staging_allocated() const noexcept { return adapt_stage_ != nullptr; }
-  uint32_t active_bank() const noexcept { return cur_bank_; }
+  uint32_t active_bank() const noexcept { return ring_cursor_.cur_bank(); }
 
   bool bank_busy(uint32_t bank_idx) const noexcept {
-    if (bank_idx >= kStagingBankCount) return false;
-    return adapt_stage_busy_[bank_idx];
+    return ring_cursor_.bank_busy(bank_idx);
   }
 
   const StagingEventHandle& bank_event(uint32_t bank_idx) const noexcept {
-    return adapt_stage_ev_[bank_idx < kStagingBankCount ? bank_idx : 0U];
+    return ring_cursor_.bank_event(bank_idx < kStagingBankCount ? bank_idx : 0U);
   }
 
   const PinnedStagingStats& stats() const noexcept { return stats_; }
@@ -272,11 +196,11 @@ class PinnedStagingRing {
   void drain_banks() noexcept {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     for (uint32_t b = 0; b < kStagingBankCount; ++b) {
-      if (adapt_stage_busy_[b]) {
+      if (ring_cursor_.bank_busy(b)) {
         sync_bank(b);
       }
     }
-    cur_slot_in_bank_ = 0;
+    ring_cursor_.reset_cur_slot();
   }
 
   // Executes an adaptive expert swap round:
@@ -434,9 +358,10 @@ class PinnedStagingRing {
         continue;
       }
 
-      // Before writing into slot 0 of cur_bank_, wait if that bank is still in flight.
-      if (cur_slot_in_bank_ == 0U && adapt_stage_busy_[cur_bank_]) {
-        if (!sync_bank(cur_bank_)) {
+      // Before writing into slot 0 of cur_bank, wait if that bank is still in flight.
+      const uint32_t cur_bank = ring_cursor_.cur_bank();
+      if (ring_cursor_.cur_slot() == 0U && ring_cursor_.bank_busy(cur_bank)) {
+        if (!sync_bank(cur_bank)) {
           if (invoke_copy_sync(req.dst_device, req.src_host, req.bytes)) {
             ++res.sync_fallback_copies;
             ++stats_.sync_fallback_count;
@@ -449,18 +374,18 @@ class PinnedStagingRing {
         ++res.bank_waits;
       }
 
-      uint8_t* slot_ptr = staging_slot_ptr(cur_bank_, cur_slot_in_bank_);
+      uint8_t* slot_ptr = staging_slot_ptr(cur_bank, ring_cursor_.cur_slot());
       std::memcpy(slot_ptr, req.src_host, req.bytes);
 
-      if (invoke_submit_async(req.dst_device, slot_ptr, req.bytes, cur_bank_, true)) {
+      if (invoke_submit_async(req.dst_device, slot_ptr, req.bytes, cur_bank, true)) {
         ++res.staged_pinned_dma;
         ++res.deferred_enqueued;
         ++stats_.staged_pinned_dma_count;
         ++stats_.deferred_enqueued_count;
         stats_.staged_pinned_dma_bytes += static_cast<uint64_t>(req.bytes);
 
-        ++cur_slot_in_bank_;
-        if (cur_slot_in_bank_ == kStagingSlotsPerBank) {
+        (void)ring_cursor_.advance_slot();
+        if (ring_cursor_.bank_full()) {
           seal_and_flip_bank(res);
         }
       } else {
@@ -476,7 +401,7 @@ class PinnedStagingRing {
     }
 
     // Seal any partially filled bank at round end so the next round can overlap on the other bank.
-    if (cur_slot_in_bank_ > 0U) {
+    if (ring_cursor_.cur_slot() > 0U) {
       seal_and_flip_bank(res);
     }
 
@@ -488,11 +413,10 @@ class PinnedStagingRing {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     drain_banks();
     for (uint32_t b = 0; b < kStagingBankCount; ++b) {
-      if (adapt_stage_ev_[b].recorded || adapt_stage_ev_[b].id != 0) {
-        invoke_destroy_event(b, adapt_stage_ev_[b]);
+      auto& ev = ring_cursor_.bank_event(b);
+      if (ev.recorded || ev.id != 0) {
+        invoke_destroy_event(b, ev);
       }
-      adapt_stage_ev_[b] = StagingEventHandle{};
-      adapt_stage_busy_[b] = false;
     }
     if (adapt_stage_ != nullptr) {
       invoke_free_pinned(adapt_stage_, adapt_stage_bytes_);
@@ -501,8 +425,7 @@ class PinnedStagingRing {
       adapt_stage_from_driver_ = false;
       stats_.staging_bytes_allocated = 0;
     }
-    cur_bank_ = 0;
-    cur_slot_in_bank_ = 0;
+    ring_cursor_.reset();
   }
 
  private:
@@ -543,27 +466,25 @@ class PinnedStagingRing {
   }
 
   uint8_t* staging_slot_ptr(uint32_t bank_idx, uint32_t slot_idx) const noexcept {
-    const size_t linear_slot =
-        static_cast<size_t>(bank_idx) * static_cast<size_t>(kStagingSlotsPerBank) +
-        static_cast<size_t>(slot_idx);
-    return static_cast<uint8_t*>(adapt_stage_) + (linear_slot * slot_capacity_bytes_);
+    return static_cast<uint8_t*>(adapt_stage_) +
+           strata::common::StagingRingCursor<kStagingBankCount, kStagingSlotsPerBank>::
+               slot_offset_bytes(bank_idx, slot_idx, slot_capacity_bytes_);
   }
 
   bool seal_and_flip_bank(SwapRoundResult& res) noexcept {
-    const bool ok = invoke_record_event(cur_bank_, adapt_stage_ev_[cur_bank_]);
-    adapt_stage_busy_[cur_bank_] = true;
-    cur_bank_ = (cur_bank_ + 1U) % kStagingBankCount;
-    cur_slot_in_bank_ = 0U;
+    const uint32_t bank = ring_cursor_.cur_bank();
+    const bool ok = invoke_record_event(bank, ring_cursor_.bank_event(bank));
+    (void)ring_cursor_.flip_bank();
     ++res.bank_flips;
     ++stats_.bank_flips;
     return ok;
   }
 
   bool sync_bank(uint32_t bank_idx) noexcept {
-    if (!invoke_sync_event(bank_idx, adapt_stage_ev_[bank_idx])) {
+    if (!invoke_sync_event(bank_idx, ring_cursor_.bank_event(bank_idx))) {
       return false;
     }
-    adapt_stage_busy_[bank_idx] = false;
+    ring_cursor_.set_bank_busy(bank_idx, false);
     ++stats_.bank_waits;
     return true;
   }
@@ -640,11 +561,7 @@ class PinnedStagingRing {
   void* adapt_stage_ = nullptr;
   size_t adapt_stage_bytes_ = 0;
   bool adapt_stage_from_driver_ = false;
-  std::array<StagingEventHandle, kStagingBankCount> adapt_stage_ev_{};
-  std::array<bool, kStagingBankCount> adapt_stage_busy_{false, false};
-
-  uint32_t cur_bank_ = 0;
-  uint32_t cur_slot_in_bank_ = 0;
+  strata::common::StagingRingCursor<kStagingBankCount, kStagingSlotsPerBank> ring_cursor_{};
   PinnedStagingStats stats_{};
 };
 

@@ -38,6 +38,18 @@
 
 #include "../nemochonk_config.hpp"
 
+#if __has_include("strata/gfx1101/arch_and_mem.cuh")
+#include "strata/gfx1101/arch_and_mem.cuh"
+#include "strata/gfx1101/wave32_dpp.cuh"
+#include "strata/gfx1101/fast_math_asm.cuh"
+#include "strata/gfx1101/quant_cvt.cuh"
+#else
+#include "../../../include/strata/gfx1101/arch_and_mem.cuh"
+#include "../../../include/strata/gfx1101/wave32_dpp.cuh"
+#include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#include "../../../include/strata/gfx1101/quant_cvt.cuh"
+#endif
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #define NC_DSA_SAFE_HD __host__ __device__ __forceinline__
@@ -132,22 +144,8 @@ NC_DSA_SAFE_HD float dsa_safe_u32_to_f32(uint32_t u) {
 
 // OCP FP8 E4M3FN (bias=7, max=448.0, NaN=0x7F/0xFF) decode to FP32.
 NC_DSA_SAFE_HD float dsa_safe_fp8_e4m3_to_f32(uint8_t bits) {
-  const uint32_t sign = (static_cast<uint32_t>(bits) & 0x80u) << 24u;
-  const uint32_t exp = (static_cast<uint32_t>(bits) >> 3u) & 0x0fu;
-  const uint32_t mant = static_cast<uint32_t>(bits) & 0x07u;
-  if (exp == 0x0fu && mant == 0x07u) {
-    return 0.0f; // Sanitize NaN for indexer stability
-  }
-  if (exp == 0u) {
-    if (mant == 0u) {
-      return dsa_safe_u32_to_f32(sign);
-    }
-    const float mag = static_cast<float>(mant) * (1.0f / 512.0f);
-    return (sign != 0u) ? -mag : mag;
-  }
-  const uint32_t f_exp = (exp + 120u) << 23u;
-  const uint32_t f_mant = mant << 20u;
-  return dsa_safe_u32_to_f32(sign | f_exp | f_mant);
+  return strata::gfx1101::math::sanitize_finite_f32(
+      strata::gfx1101::cvt::fp8_e4m3fn_to_f32(bits));
 }
 
 // ---------------------------------------------------------------------------
@@ -260,47 +258,14 @@ NC_DSA_SAFE_HD int64_t topk_strided_elem_offset_i64(
 
 // Wave32 zero-LDS sum reduction: permlanex16 (old=0) + update_dpp (old=0).
 NC_DSA_SAFE_DEV float dsa_safe_wave32_reduce_sum(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  v += __int_as_float(__builtin_amdgcn_permlanex16(
-      0, __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, false));
-  return v;
-#elif defined(__HIP_DEVICE_COMPILE__)
-  v += __shfl_xor(v, 16, static_cast<int>(kDsaSafeWaveSize));
-  v += __shfl_xor(v, 8, static_cast<int>(kDsaSafeWaveSize));
-  v += __shfl_xor(v, 4, static_cast<int>(kDsaSafeWaveSize));
-  v += __shfl_xor(v, 2, static_cast<int>(kDsaSafeWaveSize));
-  v += __shfl_xor(v, 1, static_cast<int>(kDsaSafeWaveSize));
-  return v;
-#else
-  return v;
-#endif
+  return strata::gfx1101::wave32::reduce_sum_f32<
+      32, strata::gfx1101::wave32::ReduceOrder::Desc>(v);
 }
 
-// Wave32 zero-LDS max reduction: permlanex16 + update_dpp preserving old=-FLT_MAX on inactive lanes.
+// Wave32 zero-LDS max reduction via canonical strata::gfx1101::wave32.
 NC_DSA_SAFE_DEV float dsa_safe_wave32_reduce_max(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  const int neg_max = __float_as_int(-FLT_MAX);
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(
-      neg_max, __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(neg_max, __float_as_int(v), 0x168, 0xF, 0xF, false)));
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(neg_max, __float_as_int(v), 0x164, 0xF, 0xF, false)));
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(neg_max, __float_as_int(v), 0x162, 0xF, 0xF, false)));
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(neg_max, __float_as_int(v), 0x161, 0xF, 0xF, false)));
-  return v;
-#elif defined(__HIP_DEVICE_COMPILE__)
-  v = fmaxf(v, __shfl_xor(v, 16, static_cast<int>(kDsaSafeWaveSize)));
-  v = fmaxf(v, __shfl_xor(v, 8, static_cast<int>(kDsaSafeWaveSize)));
-  v = fmaxf(v, __shfl_xor(v, 4, static_cast<int>(kDsaSafeWaveSize)));
-  v = fmaxf(v, __shfl_xor(v, 2, static_cast<int>(kDsaSafeWaveSize)));
-  v = fmaxf(v, __shfl_xor(v, 1, static_cast<int>(kDsaSafeWaveSize)));
-  return v;
-#else
-  return v;
-#endif
+  return strata::gfx1101::wave32::reduce_max_f32<
+      strata::gfx1101::wave32::ReduceOrder::Desc>(v);
 }
 
 // ---------------------------------------------------------------------------

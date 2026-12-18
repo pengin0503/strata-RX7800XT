@@ -1,5 +1,5 @@
 // Numbers parsed whole, for sFNX's settings from the environment and its request lines: a value that is not a number
-// is an error naming the variable and the value (std::atoi and friends read garbage as 0, which turned a setting off
+// is an error naming the variable and the value (raw C string-to-int converters read garbage as 0, which turned a setting off
 // without a word, and std::stoi / stof stop at the first character they cannot read, so "0.7x" was 0.7).
 #pragma once
 
@@ -10,7 +10,21 @@
 #include <stdexcept>
 #include <string>
 
+#if __has_include("strata/platform/host_helpers.hpp")
+#include "strata/platform/host_helpers.hpp"
+#else
+#include "../../../include/strata/platform/host_helpers.hpp"
+#endif
+
 namespace fnx {
+
+inline int parse_env_int(const char* name, int fallback) noexcept {
+    return ::strata::platform::parse_env_int(name, fallback);
+}
+
+inline bool env_bool(const char* name, bool default_val = false) noexcept {
+    return ::strata::platform::env_bool(name, default_val);
+}
 
 // s as a whole number in base 10: an optional sign, digits, nothing else, within long long
 inline bool parse_whole(const char* s, long long& x) {

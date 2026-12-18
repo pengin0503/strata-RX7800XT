@@ -3,6 +3,7 @@
 // VRAM + Pinned DDR5 RAM hierarchical KV prefix cache. Strictly 0-SSD PASS.
 
 #include "sota_common_primitives.hpp"
+#include "strata/common/radix_cache_core.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -453,7 +454,7 @@ private:
     };
 
     [[nodiscard]] static constexpr std::size_t sat_sub(std::size_t a, std::size_t b) noexcept {
-        return (a > b) ? (a - b) : 0u;
+        return strata::common::sat_sub_size(a, b);
     }
 
     void init_root() {
@@ -475,10 +476,7 @@ private:
 
     [[nodiscard]] static std::size_t common_prefix_len(
         std::span<const TokenId> a, const std::vector<TokenId>& b) noexcept {
-        const std::size_t n = std::min(a.size(), b.size());
-        std::size_t i = 0u;
-        while (i < n && a[i] == b[i]) ++i;
-        return i;
+        return strata::common::common_prefix_length(a.data(), a.size(), b.data(), b.size());
     }
 
     [[nodiscard]] bool can_ever_fit(std::size_t blocks, CacheTier tier) const noexcept {

@@ -15,6 +15,11 @@
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
+#if __has_include("strata/platform/host_helpers.hpp")
+#include "strata/platform/host_helpers.hpp"
+#else
+#include "../../../include/strata/platform/host_helpers.hpp"
+#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -57,8 +62,7 @@ public:
         release();
         // Opt-in only (STRATA_INK_R9700_FP8_BLASLT=1): custom XOR-swizzled FP8 WMMA avoids cold heuristic TTFT
         // spikes and extra FP32 scale-epilogue DRAM traffic on R9700.
-        const char* env = std::getenv("STRATA_INK_R9700_FP8_BLASLT");
-        if (!env || std::atoi(env) == 0) return false;
+        if (strata::platform::parse_env_int("STRATA_INK_R9700_FP8_BLASLT", 0) == 0) return false;
 #ifdef _WIN32
         lib_ = static_cast<void*>(LoadLibraryA("libhipblaslt.dll"));
         if (!lib_) lib_ = static_cast<void*>(LoadLibraryA("hipblaslt.dll"));

@@ -4,6 +4,7 @@
 #include "q4_tier.hpp"
 
 #include "strata/platform/direct_file.hpp"
+#include "strata/platform/host_helpers.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <algorithm>
@@ -47,12 +48,8 @@ bool eq_icase(const char* a, const char* b) {
 
 // Dynamic env parsing (zero static-const getenv, zero stale env caching, zero std::atoi).
 int64_t parse_pos_i64_env(const char* name) {
-    const char* s = std::getenv(name);
-    if (s == nullptr || s[0] == '\0') return 0;
-    errno = 0;
-    char* endp = nullptr;
-    const long v = std::strtol(s, &endp, 10);
-    return (errno != ERANGE && endp != s && *endp == '\0' && v > 0) ? static_cast<int64_t>(v) : 0;
+    const int v = strata::platform::parse_env_int(name, 0);
+    return v > 0 ? static_cast<int64_t>(v) : 0;
 }
 
 bool parse_bool_env_dynamic(const char* name, bool dflt) {
@@ -86,16 +83,7 @@ bool tier_ro_ssd_enabled() {
 }
 
 int tier_ro_ssd_ring_slots() {
-    int v = kDefaultRoSsdRingSlots;
-    const char* s = std::getenv("STRATA_Q4_RO_SSD_RING_SLOTS");
-    if (s != nullptr && s[0] != '\0') {
-        errno = 0;
-        char* endp = nullptr;
-        const long parsed = std::strtol(s, &endp, 10);
-        if (errno != ERANGE && endp != s && *endp == '\0') {
-            v = static_cast<int>(std::clamp<long>(parsed, 32L, 4096L));
-        }
-    }
+    const int v = strata::platform::parse_env_int("STRATA_Q4_RO_SSD_RING_SLOTS", kDefaultRoSsdRingSlots);
     return std::clamp(v, 32, 4096);
 }
 
@@ -548,17 +536,11 @@ uint64_t q4_free_device_bytes(int device, uint64_t* total_bytes, bool* integrate
     if (total_bytes) *total_bytes = tot;
     if (integrated) *integrated = integ;
     if (integ) {   // unified memory: the page cache of the model file is reclaimable but cudaMemGetInfo counts it as used
-        if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-            char line[256];
-            unsigned long long kb = 0;
-            while (std::fgets(line, sizeof line, f))
-                if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
-            std::fclose(f);
-            if (kb) {
-                const uint64_t avail = kb * 1024ull, os = 6ull << 30;
-                if (total_bytes) *total_bytes = std::max<uint64_t>(*total_bytes, avail);
-                return avail > os ? avail - os : 0;
-            }
+        const uint64_t avail = static_cast<uint64_t>(strata::platform::host_avail_ram_bytes());
+        if (avail > 0) {
+            const uint64_t os = 6ull << 30;
+            if (total_bytes) *total_bytes = std::max<uint64_t>(*total_bytes, avail);
+            return avail > os ? avail - os : 0;
         }
     }
     return fr;

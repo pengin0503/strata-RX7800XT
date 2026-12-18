@@ -30,8 +30,12 @@
 //   --force feeds the given continuation instead of the greedy ids and --dump-full-logits writes every step's
 //   logits (f32, [step][vocab]) for the teacher-forced KL check (tools/qwen35/kl.py).
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/common/http_json_core.hpp"
 #include "strata/core/family_layout.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/device_math.cuh"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -40,6 +44,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -64,15 +69,7 @@ namespace {
 // ggml's block formats, 32 values at a time ("chunk" c of a row).  The formulas are ggml-quants.c's dequantize_row_*.
 enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_BF16 = 30 };
 
-__device__ __forceinline__ float h2f(uint16_t h) {
-    const uint32_t s = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 0x1f, m = h & 0x3ff;
-    if (e == 0) {
-        const float v = ldexpf((float) m, -24);
-        return s ? -v : v;
-    }
-    const uint32_t f = e == 31 ? (s | 0x7f800000u | (m << 13)) : (s | ((e + 112) << 23) | (m << 13));
-    return __uint_as_float(f);
-}
+__device__ __forceinline__ float h2f(uint16_t h) { return ::strata::kernels::f32_from_f16(h); }
 __device__ __forceinline__ uint16_t ld16(const uint8_t* p) { return (uint16_t) (p[0] | (p[1] << 8)); }
 
 __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, int& m) {
@@ -153,31 +150,13 @@ __device__ __forceinline__ void q36ref_lds_barrier() {
 // Wave32 DPP reductions for RX 7800 XT (gfx1101), Wave64 HIP & CUDA __shfl_xor_sync fallbacks.
 template <int O>
 __device__ __forceinline__ float q36ref_shfl_xor_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    const int x = __float_as_int(v);
-    if constexpr (O == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, true));
-#elif defined(__HIP_PLATFORM_AMD__)
-    return __shfl_xor(v, O, 32);
-#else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, O);
-#endif
+    return ::strata::core::wave32_shfl_xor_f32<O>(v);
 }
 __device__ __forceinline__ float warp_reduce_sum(float v) {
-    v += q36ref_shfl_xor_f32<16>(v);
-    v += q36ref_shfl_xor_f32<8>(v);
-    v += q36ref_shfl_xor_f32<4>(v);
-    v += q36ref_shfl_xor_f32<2>(v);
-    v += q36ref_shfl_xor_f32<1>(v);
-    return v;
+    return ::strata::core::wave32_reduce_sum_f32(v);
 }
 __device__ __forceinline__ float warp_reduce_max(float v) {
-    v = fmaxf(v, q36ref_shfl_xor_f32<16>(v));
-    v = fmaxf(v, q36ref_shfl_xor_f32<8>(v));
-    v = fmaxf(v, q36ref_shfl_xor_f32<4>(v));
-    v = fmaxf(v, q36ref_shfl_xor_f32<2>(v));
-    v = fmaxf(v, q36ref_shfl_xor_f32<1>(v));
-    return v;
+    return ::strata::core::wave32_reduce_max_f32(v);
 }
 
 template <bool SyncAfter = false>
@@ -243,9 +222,9 @@ __global__ void __launch_bounds__(kThreads, 4) k_rms(const float* x, const float
     for (int i = threadIdx.x; i < n; i += blockDim.x) yg[i] = xg[i] * r * (w ? w[i] : 1.0f);
 }
 
-__device__ __forceinline__ float silu(float v) { return v / (1.0f + expf(-v)); }
-__device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
-__device__ __forceinline__ float softplus(float v) { return v > 20.f ? v : log1pf(expf(v)); }
+__device__ __forceinline__ float silu(float v) { return ::strata::kernels::silu_f32(v); }
+__device__ __forceinline__ float sigm(float v) { return ::strata::kernels::sigmoid_f32(v); }
+__device__ __forceinline__ float softplus(float v) { return ::strata::kernels::softplus_f32(v); }
 
 /// The causal 4-tap conv over the 8192 qkv channels with its 3-input state, then SiLU; the state moves by one.
 __global__ void __launch_bounds__(256, 4) k_conv(const float* qkv, float* state, const float* w, float* out, int C, int K) {
@@ -513,14 +492,7 @@ struct Model {
     }
 };
 
-float h2f_host(uint16_t h) {
-    const uint32_t s = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 0x1f, m = h & 0x3ff;
-    if (e == 0) return (s ? -1.f : 1.f) * std::ldexp((float) m, -24);
-    const uint32_t f = e == 31 ? (s | 0x7f800000u | (m << 13)) : (s | ((e + 112) << 23) | (m << 13));
-    float r;
-    std::memcpy(&r, &f, 4);
-    return r;
-}
+float h2f_host(uint16_t h) { return ::strata::kernels::f32_from_f16(h); }
 
 bool load(const std::string& path, Model& m, std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -789,8 +761,14 @@ std::vector<int> parse_ids(const std::string& s) {
     while (i < s.size()) {
         while (i < s.size() && (s[i] == ',' || s[i] == ' ' || s[i] == '\n' || s[i] == '\r')) ++i;
         if (i >= s.size()) break;
-        v.push_back(std::atoi(s.c_str() + i));
-        while (i < s.size() && s[i] != ',' && s[i] != ' ' && s[i] != '\n') ++i;
+        const size_t start = i;
+        while (i < s.size() && s[i] != ',' && s[i] != ' ' && s[i] != '\n' && s[i] != '\r') ++i;
+        int64_t parsed = 0;
+        if (::strata::common::parse_i64_strict(std::string_view(s.data() + start, i - start), INT_MIN, INT_MAX, parsed)) {
+            v.push_back((int) parsed);
+        } else {
+            v.push_back(0);
+        }
     }
     return v;
 }
@@ -818,8 +796,13 @@ int main(int argc, char** argv) {
             size_t n;
             while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) tokens.append(buf, n);
             std::fclose(f);
-        } else if (a == "--n") n_gen = std::atoi(next().c_str());
-        else if (a == "--ctx") ctx = std::atoi(next().c_str());
+        } else if (a == "--n") {
+            int64_t parsed = 0;
+            n_gen = ::strata::common::parse_i64_strict(::strata::common::trim_ows(next()), INT_MIN, INT_MAX, parsed) ? (int) parsed : 0;
+        } else if (a == "--ctx") {
+            int64_t parsed = 0;
+            ctx = ::strata::common::parse_i64_strict(::strata::common::trim_ows(next()), INT_MIN, INT_MAX, parsed) ? (int) parsed : 0;
+        }
         else if (a == "--dump-layers") dump_layers = next();
         else if (a == "--dump-logits") dump_logits = next();
         else if (a == "--force") force = next();

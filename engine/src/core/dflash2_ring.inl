@@ -15,8 +15,7 @@ uint64_t Dflash2Drafter::ring_stash_bytes() const { return stash_.bytes(); }
 void Dflash2Drafter::init_ring_log() {
     const OnDevice on_device(device_);
     for (int64_t& t : slot_pos_) t = -1;
-    const char* off = std::getenv("STRATA_DF2_RING_LOG");
-    if (off && off[0] == '0') { log_on_ = false; return; }
+    if (!::strata::platform::env_bool("STRATA_DF2_RING_LOG", true)) { log_on_ = false; return; }
     if (const char* e = std::getenv("STRATA_DF2_LOG_MIB"); e && e[0]) {
         char* end = nullptr;
         errno = 0;

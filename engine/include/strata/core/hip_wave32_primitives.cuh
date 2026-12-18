@@ -10,6 +10,8 @@
 //   - Wave32 butterfly XOR shuffles (permlanex16 + GFX11/12 DPP row_xmask +
 //     ds_swizzle 0x8000 bitmode fallback + Wave64/CUDA __shfl_xor_sync)
 //   - Bit-exact Wave32 sum and max reductions
+//   - Wave32 broadcasts, argmax, 16-lane/quad reductions, prefix scans, and
+//     alignas(16) block reductions
 
 #include <cstdint>
 
@@ -179,6 +181,8 @@ __device__ __forceinline__ float wave32_shfl_xor_f32_sum(float v) {
 #if STRATA_HIP_DEVICE_WAVE32 && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
     if constexpr (Offset == 1 || Offset == 2 || Offset == 4 || Offset == 8) {
         return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 | Offset, 0xF, 0xF, true));
+    } else if constexpr (Offset == 16) {
+        return __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210u, 0xfedcba98u, false, true));
     }
 #endif
     return wave32_shfl_xor_f32<Offset>(v);
@@ -239,6 +243,226 @@ __device__ __forceinline__ double wave32_reduce_sum_f64(double v) {
     v += wave32_shfl_xor_f64<4>(v);
     v += wave32_shfl_xor_f64<2>(v);
     v += wave32_shfl_xor_f64<1>(v);
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// Wave32 broadcasts, argmax, sub-wave reductions, prefix scans, block reduces
+// ---------------------------------------------------------------------------
+
+// Broadcast lane 0 int32 across Wave32 (v_readlane_b32 on AMD Wave32).
+__device__ __forceinline__ int wave32_bcast0_i32(int v) {
+#if STRATA_HIP_DEVICE_WAVE32
+    return __builtin_amdgcn_readlane(v, 0);
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return __shfl(v, 0, 32);
+#else
+    return __shfl_sync(0xffffffffu, v, 0, 32);
+#endif
+}
+
+// Broadcast src_lane float across Wave32.
+__device__ __forceinline__ float wave32_bcast_f32(float v, int src_lane = 0) {
+#if STRATA_HIP_DEVICE_WAVE32
+    if (__builtin_constant_p(src_lane)) {
+        return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), src_lane));
+    }
+    return __shfl(v, src_lane, 32);
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return __shfl(v, src_lane, 32);
+#else
+    return __shfl_sync(0xffffffffu, v, src_lane, 32);
+#endif
+}
+
+// Wave32 argmax reduction with deterministic lowest-index tie-break.
+__device__ __forceinline__ void wave32_reduce_argmax_f32(float& val, int& idx) {
+    auto step = [&](float ov, int oi) {
+        const bool val_nan = (val != val);
+        const bool ov_nan  = (ov != ov);
+        if (!ov_nan && (val_nan || ov > val || (ov == val && oi < idx))) {
+            val = ov;
+            idx = oi;
+        }
+    };
+    step(wave32_shfl_xor_f32<16>(val), wave32_shfl_xor_i32<16>(idx));
+    step(wave32_shfl_xor_f32<8>(val), wave32_shfl_xor_i32<8>(idx));
+    step(wave32_shfl_xor_f32<4>(val), wave32_shfl_xor_i32<4>(idx));
+    step(wave32_shfl_xor_f32<2>(val), wave32_shfl_xor_i32<2>(idx));
+    step(wave32_shfl_xor_f32<1>(val), wave32_shfl_xor_i32<1>(idx));
+}
+
+// Inclusive 16-lane half-wave FP32 prefix sum (lanes 0..15 and 16..31 independently).
+// Uses GFX11/GFX12 DPP ROW_SHR (0x111, 0x112, 0x114, 0x118) with safe zero old
+// operand and bound_ctrl=true on AMD Wave32, and __shfl_up_sync on CUDA.
+__device__ __forceinline__ float wave32_prefix_sum_16_f32(float v, int lane) {
+#if STRATA_HIP_DEVICE_WAVE32 && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    (void) lane;
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x111, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x112, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x114, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x118, 0xF, 0xF, true));
+    return v;
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    const int lane16 = lane & 15;
+    float t = __shfl_up(v, 1, 16);
+    if (lane16 >= 1) v += t;
+    t = __shfl_up(v, 2, 16);
+    if (lane16 >= 2) v += t;
+    t = __shfl_up(v, 4, 16);
+    if (lane16 >= 4) v += t;
+    t = __shfl_up(v, 8, 16);
+    if (lane16 >= 8) v += t;
+    return v;
+#else
+    const int lane16 = lane & 15;
+    float t = __shfl_up_sync(0xffffffffu, v, 1, 16);
+    if (lane16 >= 1) v += t;
+    t = __shfl_up_sync(0xffffffffu, v, 2, 16);
+    if (lane16 >= 2) v += t;
+    t = __shfl_up_sync(0xffffffffu, v, 4, 16);
+    if (lane16 >= 4) v += t;
+    t = __shfl_up_sync(0xffffffffu, v, 8, 16);
+    if (lane16 >= 8) v += t;
+    return v;
+#endif
+}
+
+// 16-lane half-wave sum reduction (offsets 8 -> 4 -> 2 -> 1).
+__device__ __forceinline__ float wave16_reduce_sum_f32(float v) {
+    v += wave32_shfl_xor_f32_sum<8>(v);
+    v += wave32_shfl_xor_f32_sum<4>(v);
+    v += wave32_shfl_xor_f32_sum<2>(v);
+    v += wave32_shfl_xor_f32_sum<1>(v);
+    return v;
+}
+
+// 16-lane half-wave max reduction (offsets 8 -> 4 -> 2 -> 1).
+__device__ __forceinline__ float wave16_reduce_max_f32(float v) {
+    v = fmaxf(v, wave32_shfl_xor_f32<8>(v));
+    v = fmaxf(v, wave32_shfl_xor_f32<4>(v));
+    v = fmaxf(v, wave32_shfl_xor_f32<2>(v));
+    v = fmaxf(v, wave32_shfl_xor_f32<1>(v));
+    return v;
+}
+
+// 4-lane quad sum reduction (offsets 2 -> 1).
+__device__ __forceinline__ float quad_reduce_sum_f32(float v) {
+    v += wave32_shfl_xor_f32_sum<2>(v);
+    v += wave32_shfl_xor_f32_sum<1>(v);
+    return v;
+}
+
+// 4-lane quad max reduction (offsets 2 -> 1).
+__device__ __forceinline__ float quad_reduce_max_f32(float v) {
+    v = fmaxf(v, wave32_shfl_xor_f32<2>(v));
+    v = fmaxf(v, wave32_shfl_xor_f32<1>(v));
+    return v;
+}
+
+// Inclusive prefix scan across all 32 lanes (int32).
+__device__ __forceinline__ int wave32_scan_inc_i32(int v, int lane) {
+    const int l = lane & 31;
+#if STRATA_HIP_DEVICE_WAVE32 && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    v += __builtin_amdgcn_update_dpp(0, v, 0x111, 0xF, 0xF, true);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x112, 0xF, 0xF, true);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x114, 0xF, 0xF, true);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x118, 0xF, 0xF, true);
+    const int lo_sum = __builtin_amdgcn_readlane(v, 15);
+    if (l >= 16) v += lo_sum;
+    return v;
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    int t = __shfl_up(v, 1, 32);
+    if (l >= 1) v += t;
+    t = __shfl_up(v, 2, 32);
+    if (l >= 2) v += t;
+    t = __shfl_up(v, 4, 32);
+    if (l >= 4) v += t;
+    t = __shfl_up(v, 8, 32);
+    if (l >= 8) v += t;
+    t = __shfl_up(v, 16, 32);
+    if (l >= 16) v += t;
+    return v;
+#else
+    int t = __shfl_up_sync(0xffffffffu, v, 1, 32);
+    if (l >= 1) v += t;
+    t = __shfl_up_sync(0xffffffffu, v, 2, 32);
+    if (l >= 2) v += t;
+    t = __shfl_up_sync(0xffffffffu, v, 4, 32);
+    if (l >= 4) v += t;
+    t = __shfl_up_sync(0xffffffffu, v, 8, 32);
+    if (l >= 8) v += t;
+    t = __shfl_up_sync(0xffffffffu, v, 16, 32);
+    if (l >= 16) v += t;
+    return v;
+#endif
+}
+
+// Workgroup / block-wide FP32 sum reduction (16B-aligned LDS staging).
+template <int MaxWaves = 32>
+__device__ __forceinline__ float block_reduce_sum_f32(float v) {
+    __shared__ alignas(16) float smem[MaxWaves];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = (static_cast<int>(blockDim.x) + 31) >> 5;
+    v = wave32_reduce_sum_f32(v);
+    if (nwarps <= 1) return v;
+    if (lane == 0) smem[warp] = v;
+    hip_lds_barrier();
+    if (warp == 0) {
+        float wv = (lane < nwarps) ? smem[lane] : 0.0f;
+        wv = wave32_reduce_sum_f32(wv);
+        if (lane == 0) smem[0] = wv;
+    }
+    hip_lds_barrier();
+    return smem[0];
+}
+
+// Workgroup / block-wide FP32 max reduction (16B-aligned LDS staging).
+template <int MaxWaves = 32>
+__device__ __forceinline__ float block_reduce_max_f32(float v) {
+    __shared__ alignas(16) float smem[MaxWaves];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = (static_cast<int>(blockDim.x) + 31) >> 5;
+    v = wave32_reduce_max_f32(v);
+    if (nwarps <= 1) return v;
+    if (lane == 0) smem[warp] = v;
+    hip_lds_barrier();
+    if (warp == 0) {
+        const float neg_inf = __int_as_float(static_cast<int>(0xff800000u));
+        float wv = (lane < nwarps) ? smem[lane] : neg_inf;
+        wv = wave32_reduce_max_f32(wv);
+        if (lane == 0) smem[0] = wv;
+    }
+    hip_lds_barrier();
+    return smem[0];
+}
+
+#else
+
+// Host single-lane fallbacks for header-only syntax checking and unit tests.
+inline int wave32_bcast0_i32(int v) { return v; }
+inline float wave32_bcast_f32(float v, int src_lane = 0) {
+    (void) src_lane;
+    return v;
+}
+inline void wave32_reduce_argmax_f32(float& val, int& idx) {
+    (void) val;
+    (void) idx;
+}
+inline float wave32_prefix_sum_16_f32(float v, int lane) {
+    (void) lane;
+    return v;
+}
+inline float wave16_reduce_sum_f32(float v) { return v; }
+inline float wave16_reduce_max_f32(float v) { return v; }
+inline float quad_reduce_sum_f32(float v) { return v; }
+inline float quad_reduce_max_f32(float v) { return v; }
+inline int wave32_scan_inc_i32(int v, int lane) {
+    (void) lane;
     return v;
 }
 

@@ -2,6 +2,16 @@
 
 #include "../nemochonk_config.hpp"
 #include "../nemochonk_moe_scheduler.hpp"
+#if __has_include("strata/common/cpu_simd_utils.hpp")
+#include "strata/common/cpu_simd_utils.hpp"
+#else
+#include "../../../include/strata/common/cpu_simd_utils.hpp"
+#endif
+#if __has_include("strata/quant/scalar_codecs.hpp")
+#include "strata/quant/scalar_codecs.hpp"
+#else
+#include "../../../include/strata/quant/scalar_codecs.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -20,18 +30,6 @@
 #include <immintrin.h>
 #elif defined(__SSE__)
 #include <xmmintrin.h>
-#endif
-
-// GCC 12's <avx512fintrin.h> internally uses `_mm512_undefined_*()` (`__Y = __Y`)
-// in unmasked AVX-512 intrinsics, triggering spurious -Wmaybe-uninitialized under -O2 -Wall -Werror.
-#if defined(__AVX512F__) && defined(__GNUC__) && !defined(__clang__)
-#define NEMOCHONK_AVX512_DIAG_PUSH \
-  _Pragma("GCC diagnostic push")   \
-  _Pragma("GCC diagnostic ignored \"-Wmaybe-uninitialized\"")
-#define NEMOCHONK_AVX512_DIAG_POP _Pragma("GCC diagnostic pop")
-#else
-#define NEMOCHONK_AVX512_DIAG_PUSH
-#define NEMOCHONK_AVX512_DIAG_POP
 #endif
 
 namespace strata::nemochonk::cpu {
@@ -57,46 +55,41 @@ inline constexpr const char* active_simd_isa_name() noexcept {
 // Keeps cold DDR5-5600 routed experts from thrashing the 32 MiB L3 cache.
 inline constexpr size_t kNtaPrefetchAheadBytes = 128U;
 
-// Bounds-checked non-temporal prefetch (never forms a pointer past base + total_bytes).
+// Bounds-checked non-temporal prefetch delegated to strata::common.
 inline bool prefetch_cold_expert_nta(const uint8_t* base,
                                      size_t current_offset,
                                      size_t total_bytes,
                                      size_t ahead_bytes = kNtaPrefetchAheadBytes) noexcept {
-  if (!base || current_offset >= total_bytes) return false;
-  if (total_bytes - current_offset <= ahead_bytes) return false;
-  const uint8_t* target = base + current_offset + ahead_bytes;
-#if defined(__AVX512F__) || defined(__AVX2__) || defined(__SSE__)
-  _mm_prefetch(reinterpret_cast<const char*>(target), _MM_HINT_NTA);
-#elif defined(__GNUC__) || defined(__clang__)
-  __builtin_prefetch(target, 0, 0);
-#else
-  (void)target;
-#endif
-  return true;
+  if (!base || current_offset >= total_bytes || total_bytes - current_offset <= ahead_bytes) {
+    return false;
+  }
+  return strata::common::prefetch_nta_bounds_checked(base, current_offset + ahead_bytes, total_bytes);
 }
 
-// Strict finite guard for scalar float inputs/scales/outputs.
-inline float sanitize_finite_f32(float x) noexcept {
-  return std::isfinite(x) ? x : 0.0f;
-}
+// Strict finite guard delegated to strata::common.
+using strata::common::sanitize_finite_f32;
 
-// Exact 16-entry FP4 E2M1 LUT (OCP MXFP4 specification):
-// codes 0..7 positive, codes 8..15 negative (bit 3 = sign).
+// Exact 16-entry FP4 E2M1 LUT delegated to strata::quant::kMxfp4E2M1Lut.
 inline constexpr std::array<float, 16> kFp4E2M1Lut = {
-    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    strata::quant::kMxfp4E2M1Lut[0],  strata::quant::kMxfp4E2M1Lut[1],
+    strata::quant::kMxfp4E2M1Lut[2],  strata::quant::kMxfp4E2M1Lut[3],
+    strata::quant::kMxfp4E2M1Lut[4],  strata::quant::kMxfp4E2M1Lut[5],
+    strata::quant::kMxfp4E2M1Lut[6],  strata::quant::kMxfp4E2M1Lut[7],
+    strata::quant::kMxfp4E2M1Lut[8],  strata::quant::kMxfp4E2M1Lut[9],
+    strata::quant::kMxfp4E2M1Lut[10], strata::quant::kMxfp4E2M1Lut[11],
+    strata::quant::kMxfp4E2M1Lut[12], strata::quant::kMxfp4E2M1Lut[13],
+    strata::quant::kMxfp4E2M1Lut[14], strata::quant::kMxfp4E2M1Lut[15],
 };
 
-// Exact 2x-scaled int8 FP4 E2M1 LUT (repeated 4x to fill a 64-byte ZMM register)
-// for 2-instruction Zen 5 AVX-512 VBMI `_mm512_permutexvar_epi8` 64-weight dequantization.
-// Every E2M1 value is an exact multiple of 0.5, so multiplying by 2 produces exact int8 [-12, +12]
-// and multiplying the block E8M0 power-of-two scale by 0.5f is bit-exact.
-alignas(64) inline constexpr std::array<int8_t, 64> kFp4E2M1Lut2xInt8 = {
-    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
-    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
-    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
-    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
-};
+// 4x-repeated 2x-scaled int8 FP4 E2M1 LUT built from strata::quant::kMxfp4E2M1Lut2xInt8
+// for Zen 5 AVX-512 VBMI `_mm512_permutexvar_epi8` 64-weight dequantization.
+alignas(64) inline constexpr std::array<int8_t, 64> kFp4E2M1Lut2xInt8 = []() constexpr {
+  std::array<int8_t, 64> out{};
+  for (size_t i = 0; i < 64u; ++i) {
+    out[i] = strata::quant::kMxfp4E2M1Lut2xInt8[i & 15u];
+  }
+  return out;
+}();
 
 // Exact 16-entry centered signed INT4 LUT (codes 0..15 -> -8..+7, Q4_0 convention).
 inline constexpr std::array<float, 16> kInt4SignedLut = {
@@ -111,102 +104,16 @@ alignas(64) inline constexpr std::array<int8_t, 64> kInt4SignedLutInt8 = {
     -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7,
 };
 
-// Exact OCP MX E8M0 power-of-two scale -> IEEE-754 binary32 with finite guard:
-//   e == 0   -> 2^-127 (exact float32 subnormal 0x00400000)
-//   1..254   -> 2^(e - 127)
-//   e == 255 -> OCP MX NaN, guarded to 0.0f
-inline float e8m0_to_fp32(uint8_t e) noexcept {
-  if (e == 255U) return 0.0f;
-  if (e == 0U) return std::bit_cast<float>(uint32_t{0x00400000U});
-  const uint32_t bits = static_cast<uint32_t>(e) << 23U;
-  return std::bit_cast<float>(bits);
-}
+// Scalar E8M0 and IEEE-754 binary16 codecs delegated to strata::quant.
+using strata::quant::e8m0_to_fp32;
+using strata::quant::fp32_to_e8m0;
 
-// Encodes a positive float scale into the nearest power-of-two E8M0 exponent.
-inline uint8_t fp32_to_e8m0(float scale) noexcept {
-  if (!std::isfinite(scale) || scale <= 0.0f) return 0U;
-  int exp = 0;
-  const float mant = std::frexp(scale, &exp); // scale = mant * 2^exp, mant in [0.5, 1.0)
-  int p = exp - 1;
-  if (mant >= 0.70710678f) ++p; // sqrt(2)/2 threshold
-  const int biased = p + 127;
-  if (biased <= 0) return 0U;
-  if (biased >= 254) return 254U;
-  return static_cast<uint8_t>(biased);
-}
-
-// Portable exact IEEE-754 binary16 -> binary32 with finite guard (Inf/NaN -> 0.0f)
-// and exact subnormal conversion. Does not require F16C ISA.
 inline float fp16_to_fp32(uint16_t h) noexcept {
-  const uint32_t sign = static_cast<uint32_t>(h >> 15U) & 1U;
-  const uint32_t exp = static_cast<uint32_t>(h >> 10U) & 0x1FU;
-  const uint32_t mant = static_cast<uint32_t>(h) & 0x03FFU;
-
-  if (exp == 31U) {
-    // Inf or NaN -> guarded to 0.0f for zero SIMD/scalar divergence.
-    return 0.0f;
-  }
-  if (exp == 0U) {
-    if (mant == 0U) {
-      return std::bit_cast<float>(sign << 31U);
-    }
-    uint32_t e = 127U - 14U;
-    uint32_t m = mant;
-    while ((m & 0x0400U) == 0U) {
-      m <<= 1U;
-      --e;
-    }
-    m &= 0x03FFU;
-    const uint32_t bits = (sign << 31U) | (e << 23U) | (m << 13U);
-    return std::bit_cast<float>(bits);
-  }
-  const uint32_t bits = (sign << 31U) | ((exp + 112U) << 23U) | (mant << 13U);
-  return std::bit_cast<float>(bits);
+  return strata::quant::fp16_to_fp32_finite(h);
 }
 
-// Portable IEEE-754 binary32 -> binary16 (round-to-nearest-even).
 inline uint16_t fp32_to_fp16(float f) noexcept {
-  const uint32_t bits = std::bit_cast<uint32_t>(f);
-  const uint16_t sign = static_cast<uint16_t>((bits >> 16U) & 0x8000U);
-  const uint32_t exp = (bits >> 23U) & 0xFFU;
-  const uint32_t mant = bits & 0x007FFFFFU;
-
-  if (exp == 0xFFU) {
-    if (mant != 0U) return static_cast<uint16_t>(sign | 0x7E00U); // quiet NaN
-    return static_cast<uint16_t>(sign | 0x7C00U);                 // Inf
-  }
-
-  const int32_t unbiased = static_cast<int32_t>(exp) - 127;
-  if (unbiased > 15) {
-    return static_cast<uint16_t>(sign | 0x7C00U); // overflow to Inf
-  }
-  if (unbiased < -24) {
-    return sign; // underflow to signed zero
-  }
-  if (unbiased < -14) {
-    // Subnormal binary16
-    const uint32_t full_mant = mant | 0x00800000U;
-    const uint32_t shift = static_cast<uint32_t>(-14 - unbiased) + 13U;
-    uint32_t sub = full_mant >> shift;
-    const uint32_t rem = full_mant & ((uint32_t{1U} << shift) - 1U);
-    const uint32_t half = uint32_t{1U} << (shift - 1U);
-    if (rem > half || (rem == half && (sub & 1U) != 0U)) ++sub;
-    return static_cast<uint16_t>(sign | static_cast<uint16_t>(sub));
-  }
-
-  uint32_t h_exp = static_cast<uint32_t>(unbiased + 15);
-  uint32_t h_mant = mant >> 13U;
-  const uint32_t rem = mant & 0x1FFFU;
-  if (rem > 0x1000U || (rem == 0x1000U && (h_mant & 1U) != 0U)) {
-    ++h_mant;
-    if (h_mant == 0x0400U) {
-      h_mant = 0U;
-      ++h_exp;
-      if (h_exp >= 31U) return static_cast<uint16_t>(sign | 0x7C00U);
-    }
-  }
-  return static_cast<uint16_t>(sign | static_cast<uint16_t>(h_exp << 10U) |
-                               static_cast<uint16_t>(h_mant));
+  return strata::quant::fp32_to_fp16(f);
 }
 
 // ============================================================================
@@ -355,7 +262,6 @@ inline float hsum_avx2(__m256 v) noexcept {
 #endif
 
 #if defined(__AVX512F__)
-NEMOCHONK_AVX512_DIAG_PUSH
 inline __m512 load_sanitized_f32_avx512(const float* ptr) noexcept {
   const __m512 v = _mm512_loadu_ps(ptr);
   // Use integer AND (AVX-512F) rather than _mm512_and_ps (AVX-512DQ) for broad AVX-512F compatibility.
@@ -406,11 +312,9 @@ inline __m512i unpack_64_nibbles_lut_vbmi(const uint8_t* qs0,
   return _mm512_maskz_permutexvar_epi8(0xFFFFFFFFFFFFFFFFULL, nib64, lut64);
 }
 #endif
-NEMOCHONK_AVX512_DIAG_POP
 #endif
 
 #if defined(__AVX512F__)
-NEMOCHONK_AVX512_DIAG_PUSH
 // Shared 4-block unrolled AVX-512F dot-product driver (replaces duplicated loops across MXFP4/INT4/Q8_0/Q8_0_F32).
 template <uint32_t kBlockSize, uint32_t kBytesPerBlock, typename ReadScaleFn, typename BlockZmmFn, typename TailScalarFn>
 inline float dot_row_avx512_4x(const uint8_t* weights,
@@ -563,7 +467,6 @@ inline float dot_row_nibble_vbmi_4x(const uint8_t* weights,
   return finalize_dot(total);
 }
 #endif
-NEMOCHONK_AVX512_DIAG_POP
 #endif
 
 } // namespace detail
@@ -675,7 +578,6 @@ inline float dot_row_mxfp4_avx2(const uint8_t* weights, const float* act, uint32
 #endif
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VBMI__)
-NEMOCHONK_AVX512_DIAG_PUSH
 inline float dot_row_mxfp4_avx512(const uint8_t* weights, const float* act, uint32_t k) noexcept {
   return detail::dot_row_nibble_vbmi_4x<kMxfp4BlockSize, kMxfp4BytesPerBlock, 1U>(
       weights, act, k,
@@ -685,9 +587,7 @@ inline float dot_row_mxfp4_avx512(const uint8_t* weights, const float* act, uint
       [](const uint8_t* p) noexcept { return e8m0_to_fp32(p[0]); },
       dot_row_mxfp4_scalar);
 }
-NEMOCHONK_AVX512_DIAG_POP
 #elif defined(__AVX512F__)
-NEMOCHONK_AVX512_DIAG_PUSH
 inline float dot_row_mxfp4_avx512(const uint8_t* weights, const float* act, uint32_t k) noexcept {
   const __m512 lut = _mm512_loadu_ps(kFp4E2M1Lut.data());
   const __m128i mask0f = _mm_set1_epi8(0x0F);
@@ -705,7 +605,6 @@ inline float dot_row_mxfp4_avx512(const uint8_t* weights, const float* act, uint
       },
       dot_row_mxfp4_scalar);
 }
-NEMOCHONK_AVX512_DIAG_POP
 #endif
 
 inline float dot_row_mxfp4(const uint8_t* weights, const float* act, uint32_t k) noexcept {
@@ -822,7 +721,6 @@ inline float dot_row_int4_avx2(const uint8_t* weights, const float* act, uint32_
 #endif
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VBMI__)
-NEMOCHONK_AVX512_DIAG_PUSH
 inline float dot_row_int4_avx512(const uint8_t* weights, const float* act, uint32_t k) noexcept {
   return detail::dot_row_nibble_vbmi_4x<kInt4BlockSize, kInt4BytesPerBlock, 2U>(
       weights, act, k,
@@ -836,9 +734,7 @@ inline float dot_row_int4_avx512(const uint8_t* weights, const float* act, uint3
       },
       dot_row_int4_scalar);
 }
-NEMOCHONK_AVX512_DIAG_POP
 #elif defined(__AVX512F__)
-NEMOCHONK_AVX512_DIAG_PUSH
 inline float dot_row_int4_avx512(const uint8_t* weights, const float* act, uint32_t k) noexcept {
   const __m512 lut = _mm512_loadu_ps(kInt4SignedLut.data());
   const __m128i mask0f = _mm_set1_epi8(0x0F);
@@ -860,7 +756,6 @@ inline float dot_row_int4_avx512(const uint8_t* weights, const float* act, uint3
       },
       dot_row_int4_scalar);
 }
-NEMOCHONK_AVX512_DIAG_POP
 #endif
 
 inline float dot_row_int4(const uint8_t* weights, const float* act, uint32_t k) noexcept {
@@ -901,7 +796,6 @@ inline float dot_i8x32_avx2(const int8_t* qs, const float* act) noexcept {
 #endif
 
 #if defined(__AVX512F__)
-NEMOCHONK_AVX512_DIAG_PUSH
 inline __m512 dot_i8x32_zmm_avx512(const int8_t* qs, const float* act) noexcept {
   const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 0));
   const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16));
@@ -911,7 +805,6 @@ inline __m512 dot_i8x32_zmm_avx512(const int8_t* qs, const float* act) noexcept 
 inline float dot_i8x32_avx512(const int8_t* qs, const float* act) noexcept {
   return _mm512_reduce_add_ps(dot_i8x32_zmm_avx512(qs, act));
 }
-NEMOCHONK_AVX512_DIAG_POP
 #endif
 
 } // namespace detail
@@ -979,7 +872,6 @@ inline float dot_row_q8_0_avx2(const uint8_t* weights, const float* act, uint32_
 #endif
 
 #if defined(__AVX512F__)
-NEMOCHONK_AVX512_DIAG_PUSH
 inline float dot_row_q8_0_avx512(const uint8_t* weights, const float* act, uint32_t k) noexcept {
   return detail::dot_row_avx512_4x<kQ8_0BlockSize, kQ8_0BytesPerBlock>(
       weights, act, k,
@@ -993,7 +885,6 @@ inline float dot_row_q8_0_avx512(const uint8_t* weights, const float* act, uint3
       },
       dot_row_q8_0_scalar);
 }
-NEMOCHONK_AVX512_DIAG_POP
 #endif
 
 inline float dot_row_q8_0(const uint8_t* weights, const float* act, uint32_t k) noexcept {
@@ -1069,7 +960,6 @@ inline float dot_row_q8_0_f32_avx2(const uint8_t* weights, const float* act, uin
 #endif
 
 #if defined(__AVX512F__)
-NEMOCHONK_AVX512_DIAG_PUSH
 inline float dot_row_q8_0_f32_avx512(const uint8_t* weights, const float* act, uint32_t k) noexcept {
   return detail::dot_row_avx512_4x<kQ8_0BlockSize, kQ8_0F32BytesPerBlock>(
       weights, act, k,
@@ -1083,7 +973,6 @@ inline float dot_row_q8_0_f32_avx512(const uint8_t* weights, const float* act, u
       },
       dot_row_q8_0_f32_scalar);
 }
-NEMOCHONK_AVX512_DIAG_POP
 #endif
 
 inline float dot_row_q8_0_f32(const uint8_t* weights, const float* act, uint32_t k) noexcept {
@@ -1214,7 +1103,6 @@ inline float dot_row_block_gtq3_avx2(const uint8_t* weights, const float* act, u
 #endif
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VBMI__)
-NEMOCHONK_AVX512_DIAG_PUSH
 // Zen 5 AVX-512 VBMI 3-bit unpack + 4-accumulator FMA + NTA prefetch for BlockGTQ_3_0b.
 inline float dot_row_block_gtq3_avx512(const uint8_t* weights, const float* act, uint32_t k) noexcept {
   if (!weights || !act || k == 0U) return 0.0f;
@@ -1313,9 +1201,7 @@ inline float dot_row_block_gtq3_avx512(const uint8_t* weights, const float* act,
   }
   return detail::finalize_dot(total);
 }
-NEMOCHONK_AVX512_DIAG_POP
 #elif defined(__AVX512F__)
-NEMOCHONK_AVX512_DIAG_PUSH
 inline float dot_row_block_gtq3_avx512(const uint8_t* weights, const float* act, uint32_t k) noexcept {
   if (!weights || !act || k == 0U) return 0.0f;
   double total = 0.0;
@@ -1374,7 +1260,6 @@ inline float dot_row_block_gtq3_avx512(const uint8_t* weights, const float* act,
   }
   return detail::finalize_dot(total);
 }
-NEMOCHONK_AVX512_DIAG_POP
 #endif
 
 inline float dot_row_block_gtq3(const uint8_t* weights, const float* act, uint32_t k) noexcept {
@@ -1615,5 +1500,3 @@ inline bool accumulate_routed_cold_experts_ffn(
 
 } // namespace strata::nemochonk::cpu
 
-#undef NEMOCHONK_AVX512_DIAG_PUSH
-#undef NEMOCHONK_AVX512_DIAG_POP

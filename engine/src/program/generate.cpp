@@ -10254,7 +10254,8 @@ int main(int argc, char** argv) {
         const char* why = !o.serve ? "it works between requests of --serve"
                         : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                       [](int n) { return n > 0; }) ? "the helper caches on other GPUs"
-                        : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
+                        : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64"
+                        : o.vram_segment_mib > ((std::numeric_limits<int64_t>::max)() >> 20) ? "--vram-segment-mib overflows byte range" : nullptr;
 #if defined(STRATA_USE_HIP)
         if (why == nullptr) why = "it is NVIDIA-only for now";
 #endif
@@ -10262,7 +10263,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --vram-elastic is off: %s\n", why);
             o.vram_elastic = false;
         } else {
-            xcache.set_segment_bytes(o.vram_segment_mib << 20);
+            xcache.set_segment_bytes(static_cast<uint64_t>(o.vram_segment_mib) << 20);
         }
     }
     // STRATA_MMQ_DIRECT: the guard after each sized slot (kept across the retry loop's close/open)
@@ -10633,7 +10634,7 @@ int main(int argc, char** argv) {
         bool stage_open = false;
         st.cache.set_slot_guard(slot_guard);   // STRATA_MMQ_DIRECT: the stages' prompt MMQ reads their own slots
         if (o.vram_elastic)                    // #533 multi-GPU: this card's cache in segments so the VRAM command resizes it too.
-            st.cache.set_segment_bytes(o.vram_segment_mib << 20);
+            st.cache.set_segment_bytes(static_cast<uint64_t>(o.vram_segment_mib) << 20);
         for (int attempt = 0; !sized.empty(); ++attempt) {
             stage_open = native_pack ? st.cache.open_sized(sized, g.n_layers, g.n_expert, err)
                                      : st.cache.open((int64_t) sized.size(), g.n_layers, g.n_expert, (int64_t) lay.max_blob, err);

@@ -10,9 +10,9 @@ __device__ __forceinline__ void q36_lds_barrier() {
 }
 
 // ------------------------------------------------------------------------------------------------ small kernels
-__device__ __forceinline__ float silu(float v) { return v / (1.0f + expf(-v)); }
-__device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
-__device__ __forceinline__ float softplus(float v) { return v > 20.f ? v : log1pf(expf(v)); }
+__device__ __forceinline__ float silu(float v) { return ::strata::kernels::silu_f32(v); }
+__device__ __forceinline__ float sigm(float v) { return ::strata::kernels::sigmoid_f32(v); }
+__device__ __forceinline__ float softplus(float v) { return ::strata::kernels::softplus_f32(v); }
 
 // Pure Wave32 DPP block reduction: 5 in-register DPP ops per wave + 1 LDS broadcast pass (2 lgkmcnt-only barriers).
 // Uses only sh[0 .. (blockDim.x >> 5) - 1] (8 floats = 32 B for 256-thread blocks).
@@ -64,38 +64,28 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
 __device__ __forceinline__ void fwht256_row(float* b) {
     const int i = (int) threadIdx.x;
     float v = b[i];
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    // Intra-wave stages h = 1, 2, 4, 8 via in-register DPP row_xmask
+    // Intra-wave stages h = 1, 2, 4, 8, 16 via canonical Wave32 XOR shuffle
+    // (GFX11/12: DPP row_xmask + permlanex16; CUDA: __shfl_xor_sync)
     {
-        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xF, 0xF, true));
+        const float p = ::strata::core::wave32_shfl_xor_f32<1>(v);
         v = (i & 1) ? (p - v) : (v + p);
     }
     {
-        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x162, 0xF, 0xF, true));
+        const float p = ::strata::core::wave32_shfl_xor_f32<2>(v);
         v = (i & 2) ? (p - v) : (v + p);
     }
     {
-        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x164, 0xF, 0xF, true));
+        const float p = ::strata::core::wave32_shfl_xor_f32<4>(v);
         v = (i & 4) ? (p - v) : (v + p);
     }
     {
-        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xF, 0xF, true));
+        const float p = ::strata::core::wave32_shfl_xor_f32<8>(v);
         v = (i & 8) ? (p - v) : (v + p);
     }
-    // Intra-wave stage h = 16 via v_permlanex16_b32
     {
-        const int vi = __float_as_int(v);
-        const float p = __int_as_float(__builtin_amdgcn_permlanex16(vi, vi, 0x76543210u, 0xfedcba98u, false, false));
+        const float p = ::strata::core::wave32_shfl_xor_f32<16>(v);
         v = (i & 16) ? (p - v) : (v + p);
     }
-#else
-    // CUDA / generic Wave32 intra-wave butterfly stages h = 1, 2, 4, 8, 16 via warp shuffle
-#pragma unroll
-    for (int h = 1; h <= 16; h <<= 1) {
-        const float p = __shfl_xor_sync(0xffffffffu, v, h);
-        v = (i & h) ? (p - v) : (v + p);
-    }
-#endif
     // Inter-wave stages h = 32, 64, 128 via LDS with WGP-safe lgkmcnt(0) barriers
     b[i] = v;
     q36_lds_barrier();

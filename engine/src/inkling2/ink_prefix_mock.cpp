@@ -1,5 +1,10 @@
 // Exercise the real serve scheduler with recurrent state and append-only global KV, without a GPU.
 #include "ink_serve.h"
+#if __has_include("strata/platform/host_helpers.hpp")
+#include "strata/platform/host_helpers.hpp"
+#else
+#include "../../include/strata/platform/host_helpers.hpp"
+#endif
 #include <cstdlib>
 
 namespace {
@@ -42,9 +47,10 @@ public:
     // INK_TEST_SLOW_TEARDOWN_MS: the real backends take seconds to free a model after the serve loop returns (QUIT); the shutdown test uses this
     // to hold that window open while the client has already closed stdin, and the stack below main is overwritten as a real teardown does.
     ~MockBackend() override {
-        if (const char* ms = std::getenv("INK_TEST_SLOW_TEARDOWN_MS")) {
+        if (std::getenv("INK_TEST_SLOW_TEARDOWN_MS")) {
             scribble_stack(16);
-            std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(ms)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(
+                ::strata::platform::parse_env_int("INK_TEST_SLOW_TEARDOWN_MS", 0)));
         }
     }
     const char* backend_name() const noexcept override { return "prefix-test"; }

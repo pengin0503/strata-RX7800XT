@@ -8,6 +8,11 @@
 
 #include <cstdint>
 #include <cstdlib>
+#if __has_include("strata/platform/host_helpers.hpp")
+#include "strata/platform/host_helpers.hpp"
+#else
+#include "../../../include/strata/platform/host_helpers.hpp"
+#endif
 #include <cstring>
 #include <unordered_map>
 
@@ -58,10 +63,10 @@ public:
         // Default ON for RDNA4 (gfx120x, tuned ROCm 7 Tensile BF16->FP32); default OFF for RDNA3/3.5
         // (native Wave32 k_bf16_wmma_bf16_64x128 + fdot2<8> beats Windows/ROCm gfx1151 Tensile by +26-42%).
         // Override explicitly via STRATA_HIPBLASLT=1 or STRATA_HIPBLASLT=0.
-        bool enable = (gen == strata::hip_uma::AmdGen::Rdna4);
-        if (const char* env = std::getenv("STRATA_HIPBLASLT")) {
-            enable = (std::atoi(env) != 0);
-        }
+        const bool default_enable = (gen == strata::hip_uma::AmdGen::Rdna4);
+        const bool enable = strata::platform::env_flag("STRATA_HIPBLASLT", false)
+            ? (strata::platform::parse_env_int("STRATA_HIPBLASLT", 0) != 0)
+            : default_enable;
         if (!enable) return false;
 
 #ifdef _WIN32

@@ -18,8 +18,11 @@
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/common/http_json_core.hpp"
+#include "strata/common/serve_line_protocol.hpp"
 #include "strata/core/family_layout.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/platform/host_helpers.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -53,6 +56,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -191,22 +195,12 @@ __global__ void __launch_bounds__(32) k_q36_set_gcnt(int32_t* __restrict__ d_gcn
     if (i < G) d_gcnt[i] = gcnt.v[i];
 }
 
-// ---- Dynamic environment flag helpers (no static const caching; safe across runtime env changes)
-inline bool q36_env_flag(const char* name) { return std::getenv(name) != nullptr; }
-inline bool q36_env_bool(const char* name) {
-    const char* s = std::getenv(name);
-    return s != nullptr && std::strcmp(s, "0") != 0;
-}
-inline int q36_env_int(const char* name, int def) {
-    const char* s = std::getenv(name);
-    return s != nullptr ? std::atoi(s) : def;
-}
+// ---- Dynamic environment flag helpers (delegated to strata/platform/host_helpers.hpp)
+inline bool q36_env_flag(const char* name) { return ::strata::platform::env_flag(name, false); }
+inline bool q36_env_bool(const char* name) { return ::strata::platform::env_bool(name, false); }
+inline int q36_env_int(const char* name, int def) { return ::strata::platform::parse_env_int(name, def); }
 inline void q36_setenv_opt(const char* k, const char* v, bool overwrite = false) {
-#if !defined(_WIN32)
-    setenv(k, v, overwrite ? 1 : 0);
-#else
-    if (overwrite || std::getenv(k) == nullptr) _putenv_s(k, v);
-#endif
+    ::strata::platform::setenv_opt(k, v, overwrite);
 }
 inline bool q36_env_peer_vs_c0() { return q36_env_flag("STRATA_Q36_PEER_VS_C0"); }
 inline bool q36_env_peer_verify() { return q36_env_flag("STRATA_Q36_PEER_VERIFY"); }
@@ -245,45 +239,59 @@ int strata::qwen35::run(int argc, char** argv) {
             if (i + 1 >= argc) { std::fprintf(stderr, "strata-q36: %s needs a value\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
+        auto cli_int = [](const std::string& s, int fallback = 0) -> int {
+            int64_t parsed = 0;
+            if (::strata::common::parse_i64_strict(::strata::common::trim_ows(s), INT_MIN, INT_MAX, parsed)) {
+                return (int) parsed;
+            }
+            return fallback;
+        };
+        auto cli_f64 = [](const std::string& s, double fallback = 0.0) -> double {
+            double parsed = 0.0;
+            if (::strata::common::parse_f64_strict(::strata::common::trim_ows(s), -1e300, 1e300, parsed)) {
+                return parsed;
+            }
+            return fallback;
+        };
         // strata's names where they mean the same thing (the family switch passes strata's command line on)
         if (a == "--model" || a == "--native") model = next();
-        else if (a == "--max-new") n_gen = std::atoi(next().c_str());
+        else if (a == "--max-new") n_gen = cli_int(next());
         else if (a == "--no-token-graph") graph = false;
-        else if (a == "--pool-workers") cpu_threads = std::atoi(next().c_str());
+        else if (a == "--pool-workers") cpu_threads = cli_int(next());
         else if (a == "--gpu") (void) next();   // applied by strata before the switch (CUDA/HIP_VISIBLE_DEVICES)
         else if (a == "--greedy") {}            // --tokens decodes greedily here anyway
         else if (a == "--serve") serve_mode = true;
-        else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
-        else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 0 : std::atoi(v.c_str()); }
+        else if (a == "--max-context" || a == "--ctx") ctx = cli_int(next());
+        else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 0 : cli_int(v); }
         else if (a == "--tokens") tokens = next();
-        else if (a == "--n") n_gen = std::atoi(next().c_str());
+        else if (a == "--n") n_gen = cli_int(next());
         else if (a == "--force") force = next();
         else if (a == "--emb") emb_file = next();   // --tokens with pictures: a strata-vision file (the ids carry <|image_pad|> runs)
         else if (a == "--dump-full-logits") dump_full = next();
-        else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
-        else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
+        else if (a == "--bench-pp") bench_pp = cli_int(next());
+        else if (a == "--bench-tg") bench_tg = cli_int(next());
         else if (a == "--no-graph") graph = false;
         else if (a == "--no-warmup") warm = false;
         else if (a == "--mtp") {
             // a number of drafts; Flash-Next's "--mtp <draft layer dir>" means nothing for this family
             const std::string v = next();
-            if (!v.empty() && std::isdigit((unsigned char) v[0])) mtp_d = std::atoi(v.c_str());
+            if (!v.empty() && std::isdigit((unsigned char) v[0])) mtp_d = cli_int(v);
             else std::fprintf(stderr, "strata-q36: ignoring --mtp %s (this family's MTP is the GGUF's own block: --mtp N "
                                       "drafts)\n", v.c_str());
         }
-        else if (a == "--draft-vocab") draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
+        else if (a == "--draft-vocab") draft_vocab = cli_int(next());   // the MTP drafts pick among the first N token ids
         else if (a == "--vision") vision = true;                                  // pictures (GENI): the encoder is strata-vision's
-        else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
+        else if (a == "--batch" || a == "--slots") batch = cli_int(next());   // sessions decoding together
         else if (a == "--batch-mtp") batch_mtp = true;                                  // ... each verifying an MTP proposal
-        else if (a == "--expert-vram") expert_vram = std::atof(next().c_str());   // GiB for the routed experts
-        else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
-        else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
+        else if (a == "--expert-vram") expert_vram = cli_f64(next(), -1.0);   // GiB for the routed experts
+        else if (a == "--cpu-threads") cpu_threads = cli_int(next());
+        else if (a == "--expert-slots") expert_slots = cli_int(next());
         else if (a == "--dump-expert-profile") dump_profile = next();   // STRP profile of the routing counts
-        else if (a == "--peer-device") peer_device = std::atoi(next().c_str());        // the second card's tier
-        else if (a == "--peer-slots") peer_slots = std::atoi(next().c_str());          // 0: as many as fit
-        else if (a == "--peer-reserve-mib" || a == "--peer-reserve") peer_reserve = std::atoi(next().c_str());  // left free on the peer
+        else if (a == "--peer-device") peer_device = cli_int(next());        // the second card's tier
+        else if (a == "--peer-slots") peer_slots = cli_int(next());          // 0: as many as fit
+        else if (a == "--peer-reserve-mib" || a == "--peer-reserve") peer_reserve = cli_int(next());  // left free on the peer
         else if (a == "--expert-profile") expert_profile = next();                    // STRP v1 ranked pairs
-        else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
+        else if (a == "--hybrid-rows") hybrid_rows = cli_int(next());
         else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
             // the K / V cache's width: fp32 (default, the engine's own), fp16 (half), fp8/int8 (quarter) or fp4 (rotated q4_0).
             const std::string v = a == "--kv" ? next() : a.substr(5);
@@ -388,8 +396,8 @@ int strata::qwen35::run(int argc, char** argv) {
             const double fr_gib = (double) fr / GiB;
             chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : 512;
         }
-        if (const char* cv = std::getenv("STRATA_Q36_CHUNK")) chunk = std::max(256, std::min(4096, std::atoi(cv)));   // force a chunk (512: the old default)
-        if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
+        if (q36_env_flag("STRATA_Q36_CHUNK")) chunk = std::max(256, std::min(4096, q36_env_int("STRATA_Q36_CHUNK", chunk)));   // force a chunk (512: the old default)
+        if (q36_env_flag("STRATA_Q36_PLACE_DEBUG"))
             std::fprintf(stderr, "strata-q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
     }

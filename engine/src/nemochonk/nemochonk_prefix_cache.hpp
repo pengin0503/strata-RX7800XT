@@ -4,6 +4,16 @@
 #include "nemochonk_dsa_kv.hpp"
 #include "nemochonk_quant_codec.hpp"
 
+#if defined(__has_include)
+#if __has_include("strata/common/radix_cache_core.hpp")
+#include "strata/common/radix_cache_core.hpp"
+#else
+#include "../../include/strata/common/radix_cache_core.hpp"
+#endif
+#else
+#include "../../include/strata/common/radix_cache_core.hpp"
+#endif
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -78,16 +88,8 @@ struct TokenChunkKey {
     hash = compute_hash(tokens);
   }
 
-  static uint64_t compute_hash(const std::vector<TokenId>& toks) {
-    uint64_t h = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(toks.size());
-    for (TokenId t : toks) {
-      uint64_t z = static_cast<uint64_t>(t) + 0x9E3779B97F4A7C15ULL;
-      z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-      z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
-      z ^= (z >> 31U);
-      h ^= z + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
-    }
-    return h;
+  static uint64_t compute_hash(const std::vector<TokenId>& toks) noexcept {
+    return strata::common::hash_token_chunk_splitmix64(toks.data(), toks.size());
   }
 
   bool operator==(const TokenChunkKey& other) const {
@@ -429,10 +431,10 @@ class CoupledHybridPrefixCache {
   }
 
   bool evict_lru_one() {
-    if (evictable_lru_.empty()) return false;
-    const auto victim_it = evictable_lru_.begin();
-    const NodeId victim_id = victim_it->second;
-    evictable_lru_.erase(victim_it);
+    const auto victim_entry = evictable_lru_.oldest();
+    if (!victim_entry.has_value()) return false;
+    const NodeId victim_id = victim_entry->second;
+    evictable_lru_.erase(victim_entry->first, victim_entry->second);
 
     auto map_it = node_by_id_.find(victim_id);
     if (map_it == node_by_id_.end()) return false;
@@ -506,7 +508,7 @@ class CoupledHybridPrefixCache {
       }
       if (should_be_evictable) {
         ++walked_evictable;
-        if (evictable_lru_.find({n->last_access_tick, n->node_id}) == evictable_lru_.end()) {
+        if (!evictable_lru_.contains(n->last_access_tick, n->node_id)) {
           return fail("evictable leaf missing from evictable_lru_");
         }
       }
@@ -601,24 +603,21 @@ class CoupledHybridPrefixCache {
 
   void add_to_evictable(RadixNode* node) {
     if (node->in_evictable_lru) return;
-    evictable_lru_.emplace(node->last_access_tick, node->node_id);
+    evictable_lru_.insert(node->last_access_tick, node->node_id);
     node->in_evictable_lru = true;
   }
 
   void remove_from_evictable(RadixNode* node) {
     if (!node->in_evictable_lru) return;
-    evictable_lru_.erase({node->last_access_tick, node->node_id});
+    evictable_lru_.erase(node->last_access_tick, node->node_id);
     node->in_evictable_lru = false;
   }
 
   void update_node_tick(RadixNode* node, uint64_t new_tick) {
     if (node->in_evictable_lru) {
-      evictable_lru_.erase({node->last_access_tick, node->node_id});
-      node->last_access_tick = new_tick;
-      evictable_lru_.emplace(node->last_access_tick, node->node_id);
-    } else {
-      node->last_access_tick = new_tick;
+      evictable_lru_.update_tick(node->last_access_tick, new_tick, node->node_id);
     }
+    node->last_access_tick = new_tick;
   }
 
   void touch_path(RadixNode* node) {
@@ -699,7 +698,7 @@ class CoupledHybridPrefixCache {
   uint64_t gdp_snapshot_bytes_ = 0;
   std::unique_ptr<RadixNode> root_;
   std::unordered_map<NodeId, RadixNode*> node_by_id_;
-  std::set<std::pair<uint64_t, NodeId>> evictable_lru_;
+  strata::common::LruLeafIndex evictable_lru_;
   NodeId next_node_id_ = 1;
   DsaPageId next_dsa_page_id_ = 1;
   GdpSnapshotId next_gdp_snapshot_id_ = 1;

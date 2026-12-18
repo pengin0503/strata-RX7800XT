@@ -27,6 +27,14 @@
 
 #include "../nemochonk_config.hpp"
 
+#if __has_include("strata/gfx1101/wave32_dpp.cuh")
+#include "strata/gfx1101/wave32_dpp.cuh"
+#include "strata/gfx1101/quant_cvt.cuh"
+#else
+#include "../../../include/strata/gfx1101/wave32_dpp.cuh"
+#include "../../../include/strata/gfx1101/quant_cvt.cuh"
+#endif
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #define NC_GDP_WMMA_HD __host__ __device__ __forceinline__
@@ -320,65 +328,15 @@ NC_GDP_WMMA_HD float gdp_wmma_fma_f32(float a, float b, float c) {
 }
 
 NC_GDP_WMMA_HD float gdp_wmma_round_bf16_f32(float x) {
-  const uint32_t u = gdp_wmma_f32_to_u32(x);
-  if ((u & 0x7fffffffu) > 0x7f800000u) {
-    return x;
-  }
-  const uint32_t lsb = (u >> 16u) & 1u;
-  const uint32_t rounded = (u + 0x00007fffu + lsb) & 0xffff0000u;
-  return gdp_wmma_u32_to_f32(rounded);
+  return strata::gfx1101::cvt::bf16_to_f32(strata::gfx1101::cvt::f32_to_bf16_rne(x));
 }
 
 NC_GDP_WMMA_HD uint16_t gdp_wmma_f32_to_fp16_rne(float x) {
-  const uint32_t f = gdp_wmma_f32_to_u32(x);
-  const uint32_t sign = (f >> 16u) & 0x8000u;
-  const uint32_t abs_f = f & 0x7fffffffu;
-  if (abs_f >= 0x47800000u) {
-    if (abs_f > 0x7f800000u) {
-      return static_cast<uint16_t>(sign | 0x7e00u | ((abs_f >> 13u) & 0x01ffu));
-    }
-    return static_cast<uint16_t>(sign | 0x7c00u);
-  }
-  if (abs_f < 0x38800000u) {
-    if (abs_f < 0x33000000u) {
-      return static_cast<uint16_t>(sign);
-    }
-    const uint32_t exp = abs_f >> 23u;
-    const uint32_t mant = (abs_f & 0x007fffffu) | 0x00800000u;
-    const uint32_t shift = 126u - exp;
-    const uint32_t lsb = (mant >> shift) & 1u;
-    const uint32_t round_bit = (shift > 0u) ? (1u << (shift - 1u)) : 0u;
-    const uint32_t rounded = (mant + round_bit - 1u + lsb) >> shift;
-    return static_cast<uint16_t>(sign | rounded);
-  }
-  const uint32_t exp = (abs_f >> 23u) - 112u;
-  const uint32_t mant = abs_f & 0x007fffffu;
-  const uint32_t lsb = (mant >> 13u) & 1u;
-  const uint32_t rounded_mant = mant + 0x00000fffu + lsb;
-  return static_cast<uint16_t>(sign | ((exp << 10u) + (rounded_mant >> 13u)));
+  return strata::gfx1101::cvt::f32_to_f16_rne(x);
 }
 
 NC_GDP_WMMA_HD float gdp_wmma_fp16_to_f32(uint16_t h) {
-  const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16u;
-  const uint32_t exp = (static_cast<uint32_t>(h) >> 10u) & 0x1fu;
-  const uint32_t mant = static_cast<uint32_t>(h) & 0x03ffu;
-  if (exp == 0u) {
-    if (mant == 0u) {
-      return gdp_wmma_u32_to_f32(sign);
-    }
-    uint32_t m = mant;
-    uint32_t e = 127u - 14u;
-    while ((m & 0x0400u) == 0u) {
-      m <<= 1u;
-      --e;
-    }
-    m &= 0x03ffu;
-    return gdp_wmma_u32_to_f32(sign | (e << 23u) | (m << 13u));
-  }
-  if (exp == 31u) {
-    return gdp_wmma_u32_to_f32(sign | 0x7f800000u | (mant << 13u));
-  }
-  return gdp_wmma_u32_to_f32(sign | ((exp + 112u) << 23u) | (mant << 13u));
+  return strata::gfx1101::cvt::f16_to_f32(h);
 }
 
 NC_GDP_WMMA_HD float gdp_wmma_quantize_input(
@@ -400,16 +358,8 @@ NC_GDP_WMMA_HD float gdp_wmma_quantize_input(
 #if defined(__HIPCC__)
 
 NC_GDP_WMMA_DEV float gdp_wmma_wave32_reduce_sum(float v) {
-#if defined(__HIP_DEVICE_COMPILE__)
-  v += __shfl_xor(v, 16, static_cast<int>(kGdpWmmaWaveSize));
-  v += __shfl_xor(v, 8, static_cast<int>(kGdpWmmaWaveSize));
-  v += __shfl_xor(v, 4, static_cast<int>(kGdpWmmaWaveSize));
-  v += __shfl_xor(v, 2, static_cast<int>(kGdpWmmaWaveSize));
-  v += __shfl_xor(v, 1, static_cast<int>(kGdpWmmaWaveSize));
-  return v;
-#else
-  return v;
-#endif
+  return strata::gfx1101::wave32::reduce_sum_f32<
+      32, strata::gfx1101::wave32::ReduceOrder::Desc>(v);
 }
 
 // ---------------------------------------------------------------------------

@@ -11,6 +11,16 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#if __has_include("strata/kernels/bf16_bits.hpp")
+#include "strata/kernels/bf16_bits.hpp"
+#else
+#include "../../include/strata/kernels/bf16_bits.hpp"
+#endif
+#if __has_include("strata/quant/scalar_codecs.hpp")
+#include "strata/quant/scalar_codecs.hpp"
+#else
+#include "../../include/strata/quant/scalar_codecs.hpp"
+#endif
 
 namespace ink2 {
 namespace df2mix {
@@ -24,15 +34,11 @@ inline float e4m3_to_f32(uint8_t c) {
 }
 
 inline float e2m1_to_f32(uint8_t c) {
-    static const float kV[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    const float v = kV[c & 7];
-    return (c & 8) ? -v : v;
+    return strata::quant::kMxfp4E2M1Lut[c & 15u];
 }
 
 inline uint16_t f32_to_bf16_rne(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    return strata::kernels::bf16_from_f32(f);
 }
 
 // q: N*K/2 bytes, s: N*K/16 bytes, outer: the tensor's float32 outer scale. out: N*K bf16 values.

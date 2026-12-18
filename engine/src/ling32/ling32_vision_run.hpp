@@ -95,7 +95,7 @@ struct MmPrompt {
 inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::vector<int>& ids_in, int D, MmPrompt& mp, std::string& err, bool log = true) {
     VisionCfg c = vr.cfg();
     if (o.max_pixels > 0) c.max_pixels = std::min<int64_t>(c.max_pixels, o.max_pixels);
-    if (c.out_dim != D) { err = "vision output width " + std::to_string(c.out_dim) + " != model width " + std::to_string(D); return false; }
+    if (D <= 0 || c.out_dim != D) { err = "vision output width " + std::to_string(c.out_dim) + " != model width " + std::to_string(D); return false; }
     const size_t n_imgs = o.images.size();
     std::vector<PreparedImage> ims(n_imgs);
     std::vector<int> tok;
@@ -136,6 +136,10 @@ inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::ve
     size_t at = 0, k = 0;
     for (size_t i = 0; i < mp.ids.size();) {
         if (mp.ids[i] != c.image_token) { ++i; continue; }
+        if (k >= tok.size() || tok[k] < 0 || static_cast<size_t>(tok[k]) > mp.ids.size() - i) {
+            err = "image placeholder run length mismatch";
+            return false;
+        }
         const int tk = tok[k];
         for (int j = 0; j < tk; ++j) mp.row[i + static_cast<size_t>(j)] = static_cast<int>(at + static_cast<size_t>(j));
         e.clear();
@@ -169,6 +173,7 @@ inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::ve
 // on_chunk(done, total) after every chunk (false: stop here, *cancelled = true and the rope delta stays unset); the engine state is then the partial prompt
 inline bool prefill_mm(Ling32Engine& E, int chunk, const MmPrompt& mp, std::vector<float>* last, std::string& err, const std::function<bool(int, int)>& on_chunk = nullptr, bool* cancelled = nullptr) {
     const int D = mp.D, V = E.model().cfg.V, n_all = static_cast<int>(mp.ids.size());
+    if (chunk <= 0 || D <= 0 || V <= 0) { err = "prefill_mm: invalid chunk, embedding width, or vocab size"; return false; }
     const size_t max_n = static_cast<size_t>(std::min(chunk, std::max(n_all, 1)));
     std::vector<float> emb;
     std::vector<uint8_t> flag;
@@ -208,7 +213,10 @@ inline bool prefill_mm(Ling32Engine& E, int chunk, const MmPrompt& mp, std::vect
         if (any) { mm.embeds = emb.data(); mm.is_embed = flag.data(); }
         const bool is_last = t0 + n >= n_all;
         if (!E.forward_mm(mp.ids.data() + t0, n, is_last ? 1 : 0, is_last ? &lg : nullptr, mm, err)) return false;
-        if (is_last && last) last->assign(lg.end() - V, lg.end());
+        if (is_last && last) {
+            if (lg.size() < static_cast<size_t>(V)) { err = "prefill_mm: short logits buffer"; return false; }
+            last->assign(lg.end() - V, lg.end());
+        }
         if (on_chunk && !on_chunk(t0 + n, n_all) && !is_last) {
             if (cancelled) *cancelled = true;
             return true;
@@ -225,6 +233,7 @@ inline int run_mm_batch(Ling32Engine& E, const std::string& batch_file, const Vi
     std::ifstream bf(batch_file);
     if (!bf) { err = "cannot open " + batch_file; return 1; }
     const int V = E.model().cfg.V;
+    if (chunk <= 0 || V <= 0 || D <= 0) { err = "run_mm_batch: invalid chunk, vocab, or embedding width"; return 1; }
     std::string line;
     std::unique_ptr<VisionRun> gpu_run;
     std::vector<float> lg;
@@ -263,7 +272,10 @@ inline int run_mm_batch(Ling32Engine& E, const std::string& batch_file, const Vi
                 const int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(chunk), ids.size() - t));
                 const bool is_last = t + static_cast<size_t>(n) >= ids.size();
                 if (!E.forward(ids.data() + t, n, is_last ? 1 : 0, is_last ? &lg : nullptr, err)) return 1;
-                if (is_last) last.assign(lg.end() - V, lg.end());
+                if (is_last) {
+                    if (lg.size() < static_cast<size_t>(V)) { err = "run_mm_batch: short logits buffer"; return 1; }
+                    last.assign(lg.end() - V, lg.end());
+                }
             }
         } else {
             // the CPU encoder object is cheap to recreate (the host weights are read once per run: 0.6 s); the GPU one is kept so that its idle clock runs across the runs
@@ -300,6 +312,7 @@ inline int run_mm_batch(Ling32Engine& E, const std::string& batch_file, const Vi
         }
         const auto td = std::chrono::steady_clock::now();
         for (int i = 0; i < gen; ++i) {
+            if (last.size() < static_cast<size_t>(V)) { err = "run_mm_batch: missing logits row"; return 1; }
             // Single-pass top-1 + top-2 scan over V logits (halves host memory traffic per generated token).
             int next = 0;
             float best = -INFINITY, second = -INFINITY;

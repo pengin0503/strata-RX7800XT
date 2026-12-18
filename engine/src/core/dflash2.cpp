@@ -7,6 +7,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/platform/host_helpers.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/df2_causal_prefix.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -73,22 +74,22 @@ bool fread_full_eintr(void* dst, size_t n, std::FILE* f) {
     return true;
 }
 
-bool df2_hip_graph_disabled() {
-    const char* v = std::getenv("STRATA_HIP_GRAPH");
-#if defined(_WIN32) && defined(STRATA_USE_HIP)
-    return !(v && v[0] == '1' && v[1] == '\0');
-#else
-    return v && v[0] == '0' && v[1] == '\0';
-#endif
-}
-bool df2_ring_stats_enabled() { return std::getenv("STRATA_DF2_RING_STATS") != nullptr; }
-bool df2_env_flag(const char* name, bool default_on) {
-    const char* e = std::getenv(name);
-    return (!e || !e[0]) ? default_on : (default_on ? e[0] != '0' : e[0] == '1');
-}
 int df2_env_bit(const char* name) {
     const char* e = std::getenv(name);
     return (e && (e[0] == '0' || e[0] == '1') && e[1] == '\0') ? (e[0] - '0') : -1;
+}
+bool df2_hip_graph_disabled() {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    return df2_env_bit("STRATA_HIP_GRAPH") != 1;
+#else
+    return df2_env_bit("STRATA_HIP_GRAPH") == 0;
+#endif
+}
+bool df2_ring_stats_enabled() { return ::strata::platform::env_flag("STRATA_DF2_RING_STATS", false); }
+bool df2_env_flag(const char* name, bool default_on) {
+    if (default_on) return ::strata::platform::env_bool(name, true);
+    const char* e = std::getenv(name);
+    return (e && e[0] == '1');
 }
 bool df2_validate_quant_tensor(int64_t rows, int64_t cols, uint64_t bytes, uint64_t block_bytes, uint64_t& elems) {
     if (rows <= 0 || cols <= 0 || (uint64_t) rows > (std::numeric_limits<uint64_t>::max)() / (uint64_t) cols) return false;
@@ -443,7 +444,8 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err,
     const bool shape_flash_next = (NH_ == 32 && NKV_ == 8 && N_ == 2560);
     const bool shape_qwen4      = (NH_ == 16 && NKV_ == 2 && N_ == 2048);
     if (tensors_.empty() || (!shape_flash_next && !shape_qwen4) || HD_ != 128 || rank_ != 256 ||
-        L_ <= 0 || L_ > 8 || group_ <= 0 || (N_ % group_ != 0) || I_ <= 0 || window_ < 0 || window_ + 16 > kRing) {
+        L_ <= 0 || L_ > 8 || group_ <= 0 || (N_ % group_ != 0) || I_ <= 0 || window_ < 0 || window_ + 16 > kRing ||
+        !std::isfinite(theta_) || theta_ <= 0.0f || !std::isfinite(eps_) || eps_ <= 0.0f) {
         err = "dflash2: the pack's shape is not a supported drafter (expected Flash-Next 32/8/2560 or Qwen4 16/2/2048)";
         return false;
     }
@@ -590,8 +592,10 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const int prefix_bit = df2_env_bit("STRATA_DF2_CAUSAL_PREFIX");
     const int tail_bit = df2_env_bit("STRATA_DF2_CONTEXT_TAIL");
     const bool swift_batch = CtxBatch::is_swift_q4_lite(*this) &&
-        !std::getenv("STRATA_DF2_SKIP") && !std::getenv("STRATA_DF2_DUMP") &&
-        !std::getenv("STRATA_DF2_GEMM") && !std::getenv("STRATA_DF2_GEMM4");
+        !::strata::platform::env_flag("STRATA_DF2_SKIP", false) &&
+        !::strata::platform::env_flag("STRATA_DF2_DUMP", false) &&
+        !::strata::platform::env_flag("STRATA_DF2_GEMM", false) &&
+        !::strata::platform::env_flag("STRATA_DF2_GEMM4", false);
     const int grid_bit = swift_batch ? df2_env_bit("STRATA_DF2_CONTEXT_GRID") : -1;
     const int replay_bit = swift_batch ? df2_env_bit("STRATA_DF2_CATCHUP_64") : -1;
     const int final_bit = (swift_batch && group_ == 16) ? df2_env_bit("STRATA_DF2_FINAL_WRITES") : -1;
@@ -747,8 +751,8 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     }
     if (hs2_ok) {
         int hs_k = 256;
-        if (const char* ke = std::getenv("STRATA_DF2_HEAD_SCREEN_K")) {
-            const long v = std::strtol(ke, nullptr, 10);
+        if (::strata::platform::env_flag("STRATA_DF2_HEAD_SCREEN_K", false)) {
+            const int v = ::strata::platform::parse_env_int("STRATA_DF2_HEAD_SCREEN_K", 0);
             hs_k = (v <= 64) ? 64 : (v <= 128) ? 128 : 256;
         }
         head_screen_k_ = hs_k;
@@ -775,8 +779,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         }
         vram_ += kernels::head_screen_2bit_bytes(head_screen_);
     } else {
-        const char* sho = std::getenv("STRATA_DF2_SHARE_HEAD_OFF");
-        const bool share_head_off = sho && sho[0] && sho[0] != '0';
+        const bool share_head_off = ::strata::platform::env_bool("STRATA_DF2_SHARE_HEAD_OFF", false);
         if (!vocab.empty() && shared_.rows != nullptr && !share_head_off && shared_.type == head->type() &&
             shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
             // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them

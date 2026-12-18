@@ -10,6 +10,11 @@
 #include "ink_host_avx512.h"
 
 #include <cstring>
+#if __has_include("strata/quant/scalar_codecs.hpp")
+#include "strata/quant/scalar_codecs.hpp"
+#else
+#include "../../include/strata/quant/scalar_codecs.hpp"
+#endif
 
 #if defined(INK_BUILD_HOST_AVX512) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
 #include <immintrin.h>
@@ -104,7 +109,7 @@ inline __m512 e4m3_to_ps(__m128i codes) noexcept {
 float dot_sf4_row(const uint8_t* p, const uint8_t* sc, float w_outer, const float* x, int cols,
                   const float* e4_lut) noexcept {
     const int nb = cols >> 4;
-    const __m128i lut2x  = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i lut2x  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(strata::quant::kMxfp4E2M1Lut2xInt8));
     const __m128i mask0f = _mm_set1_epi8(0x0F);
     __m512 v0 = _mm512_setzero_ps();
     __m512 v1 = _mm512_setzero_ps();

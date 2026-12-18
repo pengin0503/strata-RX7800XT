@@ -149,6 +149,42 @@
         "STRATA_ENABLE_THINLTO": "OFF",
         "STRATA_HIP_FAST_BUILD": "ON"
       }
+    },
+    {
+      "name": "rx7800xt-fast-incremental",
+      "displayName": "RX 7800 XT (gfx1101) Fast Incremental Dev Build",
+      "description": "Opt-in fast local incremental iteration preset for RX 7800 XT (single-arch gfx1101, Ninja, persistent build-rx7800xt-fast dir, STRATA_BUILD_TESTS=OFF, STRATA_FAST_INCREMENTAL=ON via cmake/FastIncrementalBuild.cmake).",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-rx7800xt-fast",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATA_ENABLE_HIP": "ON",
+        "STRATA_ENABLE_CUDA": "OFF",
+        "STRATA_PORTABLE": "OFF",
+        "GPU_TARGETS": "gfx1101",
+        "AMDGPU_TARGETS": "gfx1101",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1101",
+        "STRATA_BUILD_TESTS": "OFF",
+        "STRATA_BUILD_INKLING": "OFF",
+        "STRATA_BUILD_INKLING2": "OFF",
+        "STRATA_ENABLE_THINLTO": "OFF",
+        "STRATA_HIP_FAST_BUILD": "ON",
+        "STRATA_FAST_INCREMENTAL": "ON",
+        "CMAKE_PROJECT_strata_INCLUDE": "${sourceDir}/cmake/FastIncrementalBuild.cmake"
+      }
+    },
+    {
+      "name": "rx7800xt-host-fast",
+      "displayName": "RX 7800 XT Host-Only Fast Verification Build",
+      "description": "Opt-in host-only fast test preset (STRATA_CHECKS_ONLY=HOST, persistent build-host-fast dir, STRATA_FAST_INCREMENTAL=ON) for rapid host verification before GPU board time.",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build-host-fast",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATA_CHECKS_ONLY": "HOST",
+        "STRATA_FAST_INCREMENTAL": "ON",
+        "CMAKE_PROJECT_strata_INCLUDE": "${sourceDir}/cmake/FastIncrementalBuild.cmake"
+      }
     }
   ],
   "buildPresets": [
@@ -209,6 +245,19 @@
         "strata"
       ],
       "jobs": 0
+    },
+    {
+      "name": "rx7800xt-fast-incremental",
+      "configurePreset": "rx7800xt-fast-incremental",
+      "targets": [
+        "strata"
+      ],
+      "jobs": 0
+    },
+    {
+      "name": "rx7800xt-host-fast",
+      "configurePreset": "rx7800xt-host-fast",
+      "jobs": 0
     }
   ],
   "testPresets": [
@@ -228,6 +277,11 @@
     {
       "name": "cpu-check-native",
       "configurePreset": "cpu-check-native",
+      "inherits": "cpu-check"
+    },
+    {
+      "name": "rx7800xt-host-fast",
+      "configurePreset": "rx7800xt-host-fast",
       "inherits": "cpu-check"
     }
   ]

@@ -73,6 +73,7 @@ struct Mix1Encoding {
     std::vector<Mix1PlaneDesc> planes;
 
     int find_plane(const char* role) const {
+        if (role == nullptr) return -1;
         for (int i = 0; i < (int)planes.size(); ++i) {
             if (planes[i].role == role) return i;
         }
@@ -110,7 +111,7 @@ struct Mix1Entry {
         }
         return r;
     }
-    int64_t cols() const { return rank > 0 ? shape[rank - 1] : 0; }
+    int64_t cols() const { return (rank > 0 && rank <= kMix1MaxRank) ? shape[rank - 1] : 0; }
 };
 
 struct Mix1ProfileEntry {

@@ -31,6 +31,11 @@
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/platform/commit.hpp"
 #include "strata/quant/sk_codecs.hpp"
+#if __has_include("strata/platform/host_helpers.hpp")
+#include "strata/platform/host_helpers.hpp"
+#else
+#include "../../../include/strata/platform/host_helpers.hpp"
+#endif
 #if defined(__linux__)
 #include "strata/platform/numa_balancing.hpp"
 #elif defined(_WIN32)
@@ -802,8 +807,7 @@ public:
             if (hipGetDeviceProperties(&dp, id) != hipSuccess) return false;
             return dp.integrated != 0 || is_known_amd_igpu_arch(dp.gcnArchName);
         };
-        bool allow_igpu = false;
-        if (const char* e = std::getenv("STRATA_INK_ALLOW_IGPU")) allow_igpu = std::atoi(e) != 0;
+        const bool allow_igpu = ::strata::platform::parse_env_int("STRATA_INK_ALLOW_IGPU", 0) != 0;
 #if defined(_WIN32)
         if (opts.gpu_ids.empty() && !allow_igpu && is_integrated_hip(gpu0_id_)) {
             for (int i = 0; i < dev_count; ++i) {
@@ -970,17 +974,15 @@ public:
 #endif
         );
         // PR #7110: HIP reports WGPs, not CUs, on RDNA, so STRATA_INK_MAX_PREFILL_CHUNK=N sets the cap by hand.
-        if (const char* ev = std::getenv("STRATA_INK_MAX_PREFILL_CHUNK"); ev && std::atoi(ev) >= 64) {
-            guard_.max_prefill_chunk = std::atoi(ev);
+        if (const int max_pc = ::strata::platform::parse_env_int("STRATA_INK_MAX_PREFILL_CHUNK", 0); max_pc >= 64) {
+            guard_.max_prefill_chunk = max_pc;
         }
         std::fprintf(stderr, "[ink-hip] dispatch guard: max_prefill_chunk %d (cu_count %d as HIP reports it)\n",
                      guard_.max_prefill_chunk, mem_info_.cu_count);
 
         // PR #7009: 8-wave int8 grouped-MoE kernels for small prefill chunks (64 <= B <= STRATA_INK_TOPUP_MAXB).
-        topup_moe_ = false;
-        if (const char* ev = std::getenv("STRATA_INK_TOPUP_MOE")) topup_moe_ = (std::atoi(ev) != 0);
-        topup_maxb_ = 256;
-        if (const char* ev = std::getenv("STRATA_INK_TOPUP_MAXB")) topup_maxb_ = std::max(64, std::atoi(ev));
+        topup_moe_ = ::strata::platform::parse_env_int("STRATA_INK_TOPUP_MOE", 0) != 0;
+        topup_maxb_ = std::max(64, ::strata::platform::parse_env_int("STRATA_INK_TOPUP_MAXB", 256));
         if (topup_moe_)
             std::fprintf(stderr, "[ink-hip] STRATA_INK_TOPUP_MOE: prefill chunks of 64..%d rows use the 8-wave int8 grouped MoE kernels\n", topup_maxb_);
 
@@ -1079,7 +1081,7 @@ public:
             } else {
                 int ring = win + std::max(opts.chunk, 64);
                 if (env_ring && *env_ring) {
-                    const int v = std::atoi(env_ring);
+                    const int v = ::strata::platform::parse_env_int("STRATA_INK_SWA_RING", 0);
                     if (v >= win) ring = v;
                 }
                 ring = (ring + kKvPageTokens - 1) / kKvPageTokens * kKvPageTokens;
@@ -1100,21 +1102,19 @@ public:
         blaslt_.warmup(mem_info_.is_uma, stream_);
         // M >= 8 unlocks hipBLASLt for B=8 DSpark verify, DSpark 3L drafter, and c=8..64 batching!
         blaslt_min_m_ = 8;
-        if (const char* ev = std::getenv("STRATA_HIPBLASLT_MIN_M")) {
-            const int v = std::atoi(ev);
-            if (v >= 1) blaslt_min_m_ = v;
+        if (const int v = ::strata::platform::parse_env_int("STRATA_HIPBLASLT_MIN_M", 0); v >= 1) {
+            blaslt_min_m_ = v;
         }
         // Fused zero-DRAM-write 2-launch INT8/FP16 WMMA Grouped-MoE beats unpack-once on both R9700 & Strix Halo
         // (10x less memory traffic, 300x fewer launches!). Keep unpack-once env-tunable via STRATA_HIPBLASLT_MOE_MIN_B.
         blaslt_moe_min_b_ = 999999;
-        if (const char* ev = std::getenv("STRATA_HIPBLASLT_MOE_MIN_B")) {
-            const int v = std::atoi(ev);
-            if (v >= 16) blaslt_moe_min_b_ = v;
+        if (const int v = ::strata::platform::parse_env_int("STRATA_HIPBLASLT_MOE_MIN_B", 0); v >= 16) {
+            blaslt_moe_min_b_ = v;
         }
         // RDNA4 (gfx120x) has true 2x-rate 16x16x32 iu8 WMMA; RDNA3/3.5 (gfx11xx) wins with double-buffered FP16 WMMA!
         use_i8_moe_wmma_ = (mem_info_.gen == AmdGen::Rdna4);
-        if (const char* ev = std::getenv("STRATA_HIP_MOE_I8")) {
-            use_i8_moe_wmma_ = (std::atoi(ev) != 0);
+        if (std::getenv("STRATA_HIP_MOE_I8")) {
+            use_i8_moe_wmma_ = (::strata::platform::parse_env_int("STRATA_HIP_MOE_I8", 0) != 0);
         }
         // One-token decode kernels ported from PR #7442 (measured on 12-CU Radeon 780M gfx1103):
         // On 60-CU RX 7800 XT (gfx1101), 4-rows/wave starves CUs and regresses decode by ~14% (measured 2026-12-02:
@@ -1514,8 +1514,7 @@ public:
                 // Phase 1 (Windows WDDM DXGI budget): account for per-process DXGI video memory budget so allocations
                 // stay inside the WDDM local segment budget and avoid silent PCIe paging cliffs (STRATA_WDDM_BUDGET=0 disables).
                 {
-                    const char* wddm_ev = std::getenv("STRATA_WDDM_BUDGET");
-                    const bool wddm_on = !(wddm_ev && std::atoi(wddm_ev) == 0);
+                    const bool wddm_on = ::strata::platform::parse_env_int("STRATA_WDDM_BUDGET", 1) != 0;
                     if (wddm_on && !mem_info_.is_uma && tot_now > 0) {
                         hipDeviceProp_t dp{};
                         if (hipGetDeviceProperties(&dp, gpu0_id_) == hipSuccess) {
@@ -1665,8 +1664,7 @@ public:
         // #6748: the native GGUF_RAW experts a view can serve cost no private host commit, so with the switch on
         // they enter the RAM tier whole (not only up to ram_cap).  Explicit --ssd-experts / --ram-experts-gb keep
         // the requested split.
-        bool zc_experts = false;
-        if (const char* e = std::getenv("STRATA_INK_ZC_EXPERTS")) zc_experts = std::atoi(e) != 0;
+        const bool zc_experts = ::strata::platform::parse_env_int("STRATA_INK_ZC_EXPERTS", 0) != 0;
         auto zc_eligible = [&](uint16_t idx) noexcept {
             return zc_experts && !opts.ssd_experts && opts.ram_experts_gb < 0.0 &&
                    model.kind == ModelSourceKind::Gguf &&
@@ -2285,8 +2283,7 @@ public:
                 (void)hipMemGetInfo(&free_now, &tot_now);
                 const int V = c_.vocab_unpadded;
                 const int D = c_.hidden;
-                const char* scr_env = std::getenv("STRATA_INK_R9700_INT4_SCREEN");
-                const bool want_int4_screen = scr_env && (std::atoi(scr_env) != 0);
+                const bool want_int4_screen = ::strata::platform::parse_env_int("STRATA_INK_R9700_INT4_SCREEN", 0) != 0;
                 if (want_int4_screen && !r9700_->cfg.exact && max_slots_ <= 8 && free_now >= (1024ULL << 20) && (D & 63) == 0) {
                     const int V_scr = std::min(V, 32768);
                     const size_t q4_b = static_cast<size_t>(V_scr) * (D >> 1);
@@ -2666,8 +2663,8 @@ public:
     void presize_kv(int max_ctx) {
         if (mem_info_.is_uma || r9700_ != nullptr) return;
         int target_ctx = max_ctx;
-        if (const char* env = std::getenv("STRATA_INK_KV_PRESIZE_MAX_CTX")) {
-            const int cap = std::atoi(env);
+        if (std::getenv("STRATA_INK_KV_PRESIZE_MAX_CTX")) {
+            const int cap = ::strata::platform::parse_env_int("STRATA_INK_KV_PRESIZE_MAX_CTX", target_ctx);
             if (cap >= 0 && cap < target_ctx) target_ctx = cap;
         }
         const size_t reserve = kv_presize_reserve_bytes();
@@ -3457,7 +3454,11 @@ public:
         } else if (halo_) {
             int il = -1;
             const char* p = std::strstr(key.c_str(), "layers.");
-            if (p) il = std::atoi(p + 7);
+            if (p) {
+                char* endp = nullptr;
+                const long v = std::strtol(p + 7, &endp, 10);
+                if (endp && endp != p + 7) il = static_cast<int>(v);
+            }
             if (il < 0 || il >= c_.n_phys || !halo_->q8_wo[il].ready ||
                 static_cast<size_t>(halo_->q8_wo[il].N) * static_cast<size_t>(halo_->q8_wo[il].K) != elems) {
                 err = "[ink-kvq] Stage 2: o_proj weight is not host-readable for the V metric (q8_wo unavailable)";
@@ -5408,7 +5409,7 @@ public:
         df2_plain_run_.assign(max_slots_, 0);
         df2_ss_.assign(max_slots_, Df2Slot{});
         if (const char* e = std::getenv("STRATA_INK_DFLASH2_MARGIN"); e && *e) df2_margin_ = std::max(0.5, std::atof(e));
-        if (const char* e = std::getenv("STRATA_INK_DFLASH2_BACKOFF"); e && *e) df2_back_max_ = std::max(0, std::atoi(e));
+        if (const char* e = std::getenv("STRATA_INK_DFLASH2_BACKOFF"); e && *e) df2_back_max_ = std::max(0, ::strata::platform::parse_env_int("STRATA_INK_DFLASH2_BACKOFF", 0));
         has_df2_ = true;
     }
 

@@ -6,6 +6,7 @@
 #include <map>
 #include <vector>
 
+#include "strata/common/sampling_primitives.hpp"
 #include "strata/kernels/sampler.hpp"   // penalty_counts_prompt (declarations only; no GPU needed)
 
 namespace strata::qwen35 {
@@ -22,17 +23,21 @@ struct Sampling {
 /// token that is not in the row (id < 0 or >= lg.size()) is not in it and takes no penalty - it used to index past the
 /// row (#3911).
 inline void apply_penalties(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist) {
-    if (s.last_n != 0 && (s.repeat != 1.f || s.freq != 0.f || s.present != 0.f)) {
-        std::map<int, int> cnt;
-        const size_t from = s.last_n < 0 || (size_t) s.last_n >= hist.size() ? 0 : hist.size() - (size_t) s.last_n;
-        for (size_t i = from; i < hist.size(); ++i) ++cnt[hist[i]];
-        for (const auto& [id, c] : cnt) {
-            if (id < 0 || (size_t) id >= lg.size()) continue;
-            float& v = lg[(size_t) id];
-            if (s.repeat != 1.f) v = v > 0 ? v / s.repeat : v * s.repeat;
-            v -= (float) c * s.freq + s.present;
-        }
+    if (lg.empty() || hist.empty() || s.last_n == 0 ||
+        (s.repeat == 1.f && s.freq == 0.f && s.present == 0.f)) {
+        return;
     }
+    strata::common::PenaltyConfig cfg{};
+    cfg.repeat = s.repeat;
+    cfg.freq = s.freq;
+    cfg.present = s.present;
+    cfg.last_n = s.last_n;
+    cfg.from = -1;
+    thread_local std::vector<int> scratch;
+    strata::common::apply_penalty_window(
+        lg.data(), static_cast<int>(lg.size()), cfg,
+        hist.data(), static_cast<int>(hist.size()),
+        nullptr, 0, scratch);
 }
 
 /// #4590: the history the penalties start from for one request.  By default only the current reply counts: the history starts

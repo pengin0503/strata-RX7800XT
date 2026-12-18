@@ -4,7 +4,11 @@
 // real activations (STRATA_Q36_VERIFY=1, --no-graph).
 #pragma once
 
+#include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/device_math.cuh"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
@@ -35,36 +39,17 @@ constexpr unsigned int kQ36WarpFullMask = 0xffffffffu;
 
 template <int O>
 __device__ __forceinline__ int wshfl_xor_i32(int v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, true);
-#else
-    return __shfl_xor_sync(kQ36WarpFullMask, v, O, 32);
-#endif
+    return ::strata::core::wave32_shfl_xor_i32<O>(v);
 }
 template <int O>
 __device__ __forceinline__ float wshfl_xor_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    return __int_as_float(wshfl_xor_i32<O>(__float_as_int(v)));
-#else
-    return __shfl_xor_sync(kQ36WarpFullMask, v, O, 32);
-#endif
+    return ::strata::core::wave32_shfl_xor_f32<O>(v);
 }
 __device__ __forceinline__ float wsum(float x) {
-    x += wshfl_xor_f32<16>(x);
-    x += wshfl_xor_f32<8>(x);
-    x += wshfl_xor_f32<4>(x);
-    x += wshfl_xor_f32<2>(x);
-    x += wshfl_xor_f32<1>(x);
-    return x;
+    return ::strata::core::wave32_reduce_sum_f32(x);
 }
 __device__ __forceinline__ float wmax(float x) {
-    x = fmaxf(x, wshfl_xor_f32<16>(x));
-    x = fmaxf(x, wshfl_xor_f32<8>(x));
-    x = fmaxf(x, wshfl_xor_f32<4>(x));
-    x = fmaxf(x, wshfl_xor_f32<2>(x));
-    x = fmaxf(x, wshfl_xor_f32<1>(x));
-    return x;
+    return ::strata::core::wave32_reduce_max_f32(x);
 }
 template <int O>
 __device__ __forceinline__ void wargmax_step(float& best, int& expert) {
@@ -73,13 +58,9 @@ __device__ __forceinline__ void wargmax_step(float& best, int& expert) {
     if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
 }
 __device__ __forceinline__ void wargmax(float& best, int& expert) {
-    wargmax_step<16>(best, expert);
-    wargmax_step<8>(best, expert);
-    wargmax_step<4>(best, expert);
-    wargmax_step<2>(best, expert);
-    wargmax_step<1>(best, expert);
+    ::strata::core::wave32_reduce_argmax_f32(best, expert);
 }
-__device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
+__device__ __forceinline__ float sigm(float v) { return ::strata::kernels::sigmoid_f32(v); }
 
 // The shared CUDA kernels these ones replace (native_mmvq.cu, native_router.cu) are compiled with --use_fast_math (CMakeLists.txt);
 // this file is not, so on CUDA the division and the exponential they use are spelled out as the instructions that flag selects

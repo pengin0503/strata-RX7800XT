@@ -3,14 +3,7 @@
 // ------------------------------------------------------------------------------------------------ serve
 // Full-vocab NaN/Inf guard: bitmask exponent check (0x7F800000) catches every NaN and +/-Inf.
 static inline bool finite_logits(const float* lg, size_t n) {
-    if (!lg || n == 0) return false;
-    uint32_t bad = 0;
-    for (size_t i = 0; i < n; ++i) {
-        uint32_t u = 0;
-        std::memcpy(&u, lg + i, sizeof(u));
-        bad |= ((u & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
-    }
-    return bad == 0;
+    return ::strata::common::finite_logits(lg, n);
 }
 /// A batch slot: a session decoding (its next token is `x`, not yet in the state).
 struct Slot {
@@ -33,12 +26,9 @@ struct Slot {
 /// control lines.
 struct Serve {
     Engine& E;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<std::string> lines;
-    std::atomic<bool> has_lines{false};
-    bool eof = false;
-    std::atomic<bool> stop{false};
+    ::strata::common::AsyncLineInput input;
+    std::deque<std::string> pending_lines;
+    std::atomic<bool>& stop = input.stop;
     std::vector<Slot> slots;
     int n_active = 0;
     std::vector<float> lg;
@@ -55,12 +45,7 @@ struct Serve {
         static std::atomic<int> cache{-1};
         int val = cache.load(std::memory_order_relaxed);
         if (val < 0) {
-            val = 1;
-            if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) {
-                char* e = nullptr;
-                const long parsed = std::strtol(v, &e, 10);
-                if (e != v) val = (int) std::max<long>(0, std::min<long>(64, parsed));
-            }
+            val = std::max(0, std::min(64, ::strata::platform::parse_env_int("STRATA_Q36_READ_WINDOWS", 1)));
             cache.store(val, std::memory_order_relaxed);
         }
         return val;
@@ -109,24 +94,28 @@ struct Serve {
         E.reset();
     }
 
+    int parse_bstop_slot(std::string_view rest) const {
+        if (slots.empty()) return -1;
+        int64_t b = -1;
+        if (!::strata::common::parse_i64_strict(::strata::common::trim_ows(rest), 0, (int64_t) slots.size() - 1, b))
+            return -1;
+        return (int) b;
+    }
+
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
+    bool has_lines() const { return !pending_lines.empty() || input.has_lines(); }
+
     void poll_control() {
-        if (!has_lines.load(std::memory_order_acquire)) return;
-        std::lock_guard<std::mutex> lk(mu);
-        for (auto it = lines.begin(); it != lines.end();) {
-            if (it->rfind("BSTOP ", 0) == 0) {
-                const char* p = it->c_str() + 6;
-                char* end = nullptr;
-                const long b = std::strtol(p, &end, 10);
-                if (end != p && b >= 0 && b < (long) slots.size()) slots[(size_t) b].stop = true;
-                it = lines.erase(it);
-            } else if (it->rfind("BYIELD", 0) == 0) {   // (a read here does not give way: the server then goes on)
-                it = lines.erase(it);
+        std::string l;
+        while (input.try_next(l)) {
+            if (l.rfind("BSTOP ", 0) == 0) {
+                const int b = parse_bstop_slot(std::string_view(l).substr(6));
+                if (b >= 0) slots[(size_t) b].stop = true;
+            } else if (l.rfind("BYIELD", 0) == 0) {   // (a read here does not give way: the server then goes on)
             } else {
-                ++it;
+                pending_lines.push_back(std::move(l));
             }
         }
-        has_lines.store(!lines.empty(), std::memory_order_release);
     }
 
     /// One decode window with MTP proposals (--batch-mtp): every active slot's next token, and for up to kVerify - S of the
@@ -431,6 +420,17 @@ struct Serve {
         }
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
+        ::strata::common::CommonGenSamplingParams ckv{};
+        ckv.temperature = smp.temperature;
+        ckv.top_p = smp.top_p;
+        ckv.min_p = smp.min_p;
+        ckv.top_k = smp.top_k;
+        ckv.seed = smp.seed;
+        ckv.pen_repeat = smp.repeat;
+        ckv.pen_freq = smp.freq;
+        ckv.pen_present = smp.present;
+        ckv.pen_last_n = smp.last_n;
+        std::string kv_err;
         std::vector<uint64_t>& img_keys = req_img_keys;
         img_keys.clear();
         for (;;) {
@@ -440,23 +440,18 @@ struct Serve {
             const size_t tk_len = (size_t) (p - st0);
             const char* eqp = tk_len > 0 ? (const char*) std::memchr(st0, '=', tk_len) : nullptr;
             if (!eqp) { p = const_cast<char*>(st0); break; }
-            const size_t klen = (size_t) (eqp - st0);
-            const char* v = eqp + 1;
-            auto key_eq = [&](const char* lit) {
-                const size_t n = std::strlen(lit);
-                return klen == n && std::memcmp(st0, lit, n) == 0;
-            };
-            if (key_eq("temperature")) smp.temperature = std::strtof(v, nullptr);
-            else if (key_eq("top_p")) smp.top_p = std::strtof(v, nullptr);
-            else if (key_eq("top_k")) smp.top_k = (int) std::strtol(v, nullptr, 10);
-            else if (key_eq("min_p")) smp.min_p = std::strtof(v, nullptr);
-            else if (key_eq("penalty_last_n")) smp.last_n = (int) std::strtol(v, nullptr, 10);
-            else if (key_eq("penalty_repeat")) smp.repeat = std::strtof(v, nullptr);
-            else if (key_eq("penalty_freq")) smp.freq = std::strtof(v, nullptr);
-            else if (key_eq("penalty_present")) smp.present = std::strtof(v, nullptr);
-            else if (key_eq("seed")) smp.seed = std::strtoull(v, nullptr, 10);
-            else if (key_eq("img_keys")) {
-                const char* q = v;
+            const std::string_view key(st0, (size_t) (eqp - st0));
+            const std::string_view val(eqp + 1, (size_t) (p - (eqp + 1)));
+            if (key == "top_k") {
+                int64_t tk = 0;
+                if (!::strata::common::parse_i64_strict(val, INT_MIN, INT_MAX, tk)) {
+                    std::printf("ERR bad request: invalid integer value for top_k\n");
+                    std::fflush(stdout);
+                    return;
+                }
+                ckv.top_k = (int) tk;
+            } else if (key == "img_keys") {
+                const char* q = eqp + 1;
                 img_keys.clear();
                 while (q < p) {
                     char* qe = nullptr;
@@ -466,8 +461,24 @@ struct Serve {
                     q = (qe < p && *qe == ',') ? qe + 1 : qe;
                     if (qe < p && *qe != ',') { img_keys.clear(); break; }
                 }
+            } else {
+                const auto st = ::strata::common::parse_common_kv(key, val, ckv, kv_err);
+                if (st == ::strata::common::CommonKvStatus::Error) {
+                    std::printf("ERR bad request: %s\n", kv_err.c_str());
+                    std::fflush(stdout);
+                    return;
+                }
             }
         }
+        smp.temperature = ckv.temperature;
+        smp.top_p = ckv.top_p;
+        smp.min_p = ckv.min_p;
+        smp.top_k = ckv.top_k;
+        smp.seed = ckv.seed;
+        smp.repeat = ckv.pen_repeat;
+        smp.freq = ckv.pen_freq;
+        smp.present = ckv.pen_present;
+        smp.last_n = ckv.pen_last_n;
         std::string& emb = req_emb;
         emb.clear();
         if (geni) {
@@ -478,7 +489,9 @@ struct Serve {
             p = const_cast<char*>(e);
         }
         std::vector<int32_t>& ids = req_ids;
-        parse_ids_into(p, ids);
+        if (!::strata::common::parse_token_id_list<int32_t>(::strata::common::trim_ows(p), ids)) {
+            ids.clear();
+        }
         if (!std::isfinite(smp.temperature) || !std::isfinite(smp.top_p) || !std::isfinite(smp.min_p) ||
             !std::isfinite(smp.repeat) || !std::isfinite(smp.freq) || !std::isfinite(smp.present)) {
             std::printf("ERR bad request: non-finite sampling parameter\n");
@@ -744,47 +757,30 @@ struct Serve {
         if (E.expert_info.experts > 0) std::fputs(strata::qwen35::expert_info_line(E.expert_info).c_str(), stdout);   // #5012
         std::printf("READY %d stop\n", E.ctx);
         std::fflush(stdout);
-        std::thread reader([&] {
-            std::string l;
-            while (std::getline(std::cin, l)) {
-                if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { stop.store(true); continue; }
-                std::lock_guard<std::mutex> lk(mu);
-                lines.push_back(std::move(l));
-                has_lines.store(true, std::memory_order_release);
-                cv.notify_one();
-            }
-            std::lock_guard<std::mutex> lk(mu);
-            eof = true;
-            cv.notify_one();
-        });
+        input.start(std::cin);
         std::string line;
         for (;;) {
             line.clear();
             bool have = false;
-            {
-                std::unique_lock<std::mutex> lk(mu);
-                if (n_active == 0) cv.wait(lk, [&] { return eof || !lines.empty(); });
-                if (!lines.empty()) {
-                    line = std::move(lines.front());
-                    lines.pop_front();
-                    has_lines.store(!lines.empty(), std::memory_order_release);
-                    have = true;
-                } else if (n_active == 0) {
-                    lk.unlock();
-                    if (reader.joinable()) reader.join();
-                    return 0;
-                }
+            if (!pending_lines.empty()) {
+                line = std::move(pending_lines.front());
+                pending_lines.pop_front();
+                have = true;
+            } else if (n_active == 0) {
+                if (!input.next(line)) return 0;
+                have = true;
+            } else {
+                have = input.try_next(line);
             }
             if (!have) { window(); continue; }
             if (line.empty()) continue;
             if (line.rfind("BSTOP ", 0) == 0) {
-                const char* p = line.c_str() + 6;
-                char* end = nullptr;
-                const long b = std::strtol(p, &end, 10);
-                if (end != p && b >= 0 && b < (long) slots.size()) slots[(size_t) b].stop = true;
+                const int b = parse_bstop_slot(std::string_view(line).substr(6));
+                if (b >= 0) slots[(size_t) b].stop = true;
             } else if (line.rfind("BYIELD", 0) == 0) {
                 // (a read that has ended)
+            } else if (line == "QUIT") {
+                if (n_active == 0) return 0;
             } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
                 request(line);
             } else {

@@ -908,7 +908,6 @@ run_arm() {
     --max-new "${GEN_TOKENS}"
     --greedy
     --stats
-    --stage-timing
     --tokens-file "${tok_file}"
   )
 

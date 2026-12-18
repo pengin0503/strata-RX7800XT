@@ -2,11 +2,18 @@
 
 #include "nemochonk_gguf_reader.hpp"
 #include "nemochonk_pinned_staging_ring.hpp"
+#if __has_include("strata/platform/direct_file.hpp")
 #include "strata/platform/direct_file.hpp"
+#else
+#include "../../include/strata/platform/direct_file.hpp"
+#endif
 
 #if defined(__has_include)
 #if __has_include("strata/platform/io_uring_direct_loader.hpp")
 #include "strata/platform/io_uring_direct_loader.hpp"
+#define STRATA_NEMOCHONK_HAS_IO_URING_DIRECT_LOADER 1
+#elif __has_include("../../include/strata/platform/io_uring_direct_loader.hpp")
+#include "../../include/strata/platform/io_uring_direct_loader.hpp"
 #define STRATA_NEMOCHONK_HAS_IO_URING_DIRECT_LOADER 1
 #endif
 #endif

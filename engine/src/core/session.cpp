@@ -27,6 +27,7 @@
 
 // The doorbell spin.  x86 pauses, aarch64 yields (include/strata/platform/cpu_relax.hpp).
 #include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/host_helpers.hpp"
 #define STRATA_SPIN_PAUSE() strata_cpu_pause()
 
 namespace strata::core {
@@ -45,34 +46,9 @@ inline bool checked_mul_size(size_t a, size_t b, size_t& out) noexcept {
     return true;
 }
 
-inline bool session_ascii_iequals_n(const char* a, size_t n, const char* b) noexcept {
-    if (a == nullptr || b == nullptr) return false;
-    for (size_t i = 0; i < n; ++i) {
-        if (b[i] == '\0') return false;
-        unsigned char ca = static_cast<unsigned char>(a[i]);
-        unsigned char cb = static_cast<unsigned char>(b[i]);
-        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
-        if (ca != cb) return false;
-    }
-    return b[n] == '\0';
-}
-
 // Dynamic std::getenv boolean parser (never static-const cached, never raw atoi(getenv)).
 inline bool session_env_flag_enabled(const char* name) noexcept {
-    const char* raw = std::getenv(name);
-    if (raw == nullptr) return false;
-    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
-    size_t len = std::strlen(raw);
-    while (len > 0u && (raw[len - 1u] == ' ' || raw[len - 1u] == '\t' ||
-                        raw[len - 1u] == '\r' || raw[len - 1u] == '\n')) {
-        --len;
-    }
-    if (len == 0u) return false;
-    return session_ascii_iequals_n(raw, len, "1") ||
-           session_ascii_iequals_n(raw, len, "true") ||
-           session_ascii_iequals_n(raw, len, "on") ||
-           session_ascii_iequals_n(raw, len, "yes");
+    return ::strata::platform::env_bool(name, false);
 }
 
 // Stack-buffered integer append and in-place error builders: zero temporary std::string / std::to_string churn.
@@ -449,8 +425,8 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
                          : static_cast<size_t>(strata::kernels::QsaTokenLayout(g.n_head).words) * sizeof(int32_t);
     QsaState* const qsa_base = s.qsa_states + s.qsa_ord0;
     QsaState& q0 = qsa_base[0];
-    qsa_step_fill(q0.host_step, pos, sh);
-    std::fill_n(q0.host_pos, n_head, p);
+    if (q0.host_step != nullptr) qsa_step_fill(q0.host_step, pos, sh);
+    if (q0.host_pos != nullptr) std::fill_n(q0.host_pos, n_head, p);
     const int32_t* const src = q0.host_pos;
     if (copy_bytes > 0u && src != nullptr) {
         for (int64_t j = 1; j < s.qsa_alloc; ++j) {

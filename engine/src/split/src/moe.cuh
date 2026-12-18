@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     static_assert(RR_WPR == 2 && RR_ROWS == 4, "router warp layout");
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31, rw = warp >> 1, half = warp & 1;
     const int row = blockIdx.x * RR_ROWS + rw;
-    __shared__ float rsum[T][RR_THREADS / 32];
+    __shared__ alignas(16) float rsum[T][RR_THREADS / 32];
     if (row < L) {
         const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + half * NC * 32;
         float4 wv[NC];
@@ -127,7 +127,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     if (!last) return;
     __threadfence();
     // top 10 per token: warp w takes tokens w, w + 8, ...; lane l holds experts l + 32 i
-    __shared__ int ex[MAXT * TOPK];
+    __shared__ alignas(16) int ex[MAXT * TOPK];
     static_assert(T * TOPK < RR_THREADS, "a thread per pick and one more (the job count) below");
 #pragma unroll 1
     for (int t = warp; t < T; t += RR_THREADS / 32) {
@@ -143,12 +143,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
 #pragma unroll
             for (int i = 0; i < NEXP / 32; ++i)
                 if (!(taken >> i & 1u) && v[i] > bv) { bv = v[i]; bi = lane + 32 * i; }
-#pragma unroll
-            for (int o = 16; o; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-            }
+            ::strata::core::wave32_reduce_argmax_f32(bv, bi);
             if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
             if (k == 0) top0 = bv;
             const float ek = __expf(bv - top0);
@@ -166,7 +161,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     // its expert's job (the order of a job's rows does not matter)
     constexpr int P = T * TOPK;
     __shared__ int firstpair[NEXP], slots[NEXP], jobof[NEXP];
-    __shared__ unsigned char first[MAXT * TOPK];
+    __shared__ alignas(16) unsigned char first[MAXT * TOPK];
     for (int x2 = e; x2 < NEXP; x2 += RR_THREADS) {
         firstpair[x2] = P;
         slots[x2] = 0;
@@ -314,8 +309,8 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ Job jb;
-    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
-    extern __shared__ float dn_part[];   // [the window's T][DN_THREADS] (launched with that much): MAXT's would halve the
+    __shared__ alignas(16) block_q8_1 hq[MAXT][DN_MAXB];
+    extern __shared__ alignas(16) float dn_part[];   // [the window's T][DN_THREADS] (launched with that much): MAXT's would halve the
     float(*part)[DN_THREADS] = reinterpret_cast<float(*)[DN_THREADS]>(dn_part);   // blocks an SM holds
     if (threadIdx.x == 0) jb = jobs[ji];
     __syncthreads();
@@ -390,8 +385,8 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big(MoeW w, const BigJo
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ BigJob jb;
-    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
-    __shared__ float part[MAXT][DN_THREADS];
+    __shared__ alignas(16) block_q8_1 hq[MAXT][DN_MAXB];
+    __shared__ alignas(16) float part[MAXT][DN_THREADS];
     load_bigjob(jb, jobs + ji);
     const int ffs = w.ncols, nb = ffs >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int rpb = DN_THREADS / nb, r = threadIdx.x / nb, u = threadIdx.x % nb;

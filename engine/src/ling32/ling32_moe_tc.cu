@@ -56,22 +56,7 @@ __device__ __forceinline__ void l32_lds_barrier() {
 
 // Pure Wave32 DPP inclusive prefix scan on RX 7800 XT (row_shr:1/2/4/8 + readlane 15 carry); warp-shuffle scan on CUDA.
 __device__ __forceinline__ int l32_wave32_scan_inc_i32(int v, int lane) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += __builtin_amdgcn_update_dpp(0, v, 0x111, 0xF, 0xF, true);   // row_shr:1
-    v += __builtin_amdgcn_update_dpp(0, v, 0x112, 0xF, 0xF, true);   // row_shr:2
-    v += __builtin_amdgcn_update_dpp(0, v, 0x114, 0xF, 0xF, true);   // row_shr:4
-    v += __builtin_amdgcn_update_dpp(0, v, 0x118, 0xF, 0xF, true);   // row_shr:8
-    const int lo_sum = __builtin_amdgcn_readlane(v, 15);
-    if (lane >= 16) v += lo_sum;
-    return v;
-#else
-#pragma unroll
-    for (int off = 1; off <= 16; off <<= 1) {
-        const int n = __shfl_up_sync(0xFFFFFFFFu, v, off);
-        if (lane >= off) v += n;
-    }
-    return v;
-#endif
+    return ::strata::core::wave32_scan_inc_i32(v, lane);
 }
 
 // Grouping of the P = tokens * top_k pairs by expert; tiles of up to tn pairs of one expert.

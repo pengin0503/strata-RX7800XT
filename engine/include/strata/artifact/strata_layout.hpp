@@ -170,12 +170,12 @@ inline uint64_t strata_file_size(std::FILE* fp) noexcept {
     const __int64 here = _ftelli64(fp);
     if (here < 0 || _fseeki64(fp, 0, SEEK_END) != 0) return 0;
     const __int64 end = _ftelli64(fp);
-    _fseeki64(fp, here, SEEK_SET);
+    if (_fseeki64(fp, here, SEEK_SET) != 0) return 0;
 #else
     const off_t here = ftello(fp);
     if (here < 0 || fseeko(fp, 0, SEEK_END) != 0) return 0;
     const off_t end = ftello(fp);
-    fseeko(fp, here, SEEK_SET);
+    if (fseeko(fp, here, SEEK_SET) != 0) return 0;
 #endif
     return end > 0 ? static_cast<uint64_t>(end) : 0;
 }

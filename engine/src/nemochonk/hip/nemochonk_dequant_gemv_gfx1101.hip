@@ -34,6 +34,18 @@
 
 #include "../nemochonk_config.hpp"
 
+#if __has_include("strata/gfx1101/arch_and_mem.cuh")
+#include "strata/gfx1101/arch_and_mem.cuh"
+#include "strata/gfx1101/wave32_dpp.cuh"
+#include "strata/gfx1101/fast_math_asm.cuh"
+#include "strata/gfx1101/quant_cvt.cuh"
+#else
+#include "../../../include/strata/gfx1101/arch_and_mem.cuh"
+#include "../../../include/strata/gfx1101/wave32_dpp.cuh"
+#include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#include "../../../include/strata/gfx1101/quant_cvt.cuh"
+#endif
+
 #if defined(__has_include)
 #if __has_include("../../kernels/hip/gfx1101_rdna3_isa_primitives.cuh")
 #include "../../kernels/hip/gfx1101_rdna3_isa_primitives.cuh"
@@ -226,65 +238,22 @@ NEMOCHONK_DQ_HD float u32_bits_to_f32(uint32_t bits) noexcept {
 }
 
 NEMOCHONK_DQ_HD float sanitize_finite_f32(float x) noexcept {
-#ifdef __HIP_PLATFORM_AMD__
-  return isfinite(x) ? x : 0.0f;
-#else
-  return std::isfinite(x) ? x : 0.0f;
-#endif
+  return strata::gfx1101::math::sanitize_finite_f32(x);
 }
 
 // IEEE-754 binary16 -> binary32 with NaN/Inf guarded to 0.0f and exact subnormal handling.
 NEMOCHONK_DQ_HD float fp16_to_fp32_safe(uint16_t h) noexcept {
-  const uint32_t sign = static_cast<uint32_t>(h >> 15u) & 1u;
-  const uint32_t exp = static_cast<uint32_t>(h >> 10u) & 0x1Fu;
-  const uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
-
-  if (exp == 31u) {
-    return 0.0f; // NaN or Inf scale guarded to 0.0f
-  }
-  if (exp == 0u) {
-    if (mant == 0u) {
-      return u32_bits_to_f32(sign << 31u);
-    }
-    uint32_t e = 127u - 14u;
-    uint32_t m = mant;
-    while ((m & 0x0400u) == 0u) {
-      m <<= 1u;
-      --e;
-    }
-    m &= 0x03FFu;
-    return u32_bits_to_f32((sign << 31u) | (e << 23u) | (m << 13u));
-  }
-  return u32_bits_to_f32((sign << 31u) | ((exp + 112u) << 23u) | (mant << 13u));
+  return strata::gfx1101::math::sanitize_finite_f32(strata::gfx1101::cvt::f16_to_f32(h));
 }
 
 // OCP MX E8M0 exponent -> binary32 with exact subnormal (e=0 -> 2^-127) and NaN guard (e=255 -> 0).
 NEMOCHONK_DQ_HD float e8m0_to_fp32_safe(uint8_t e) noexcept {
-  if (e == 255u) {
-    return 0.0f;
-  }
-  if (e == 0u) {
-    return u32_bits_to_f32(0x00400000u); // 2^-127
-  }
-  return u32_bits_to_f32(static_cast<uint32_t>(e) << 23u);
+  return strata::gfx1101::cvt::e8m0_to_f32_safe(e);
 }
 
 // OCP MX FP4 E2M1 4-bit code -> exact binary32 value.
 NEMOCHONK_DQ_HD float fp4_e2m1_decode(uint8_t code) noexcept {
-  const uint32_t c = static_cast<uint32_t>(code) & 0x0Fu;
-  const uint32_t mag_idx = c & 0x07u;
-  float mag = 0.0f;
-  switch (mag_idx) {
-    case 0u: mag = 0.0f; break;
-    case 1u: mag = 0.5f; break;
-    case 2u: mag = 1.0f; break;
-    case 3u: mag = 1.5f; break;
-    case 4u: mag = 2.0f; break;
-    case 5u: mag = 3.0f; break;
-    case 6u: mag = 4.0f; break;
-    default: mag = 6.0f; break;
-  }
-  return ((c & 0x08u) != 0u) ? -mag : mag;
+  return strata::gfx1101::cvt::e2m1_decode_f32(code);
 }
 
 // GGUF Q4_K 6-bit scale & min unpacker for sub-block j in [0, 7].
@@ -292,13 +261,7 @@ NEMOCHONK_DQ_HD void q4k_unpack_scale_min(uint32_t j,
                                           const uint8_t scales[12],
                                           uint8_t& out_sc,
                                           uint8_t& out_m) noexcept {
-  if (j < 4u) {
-    out_sc = static_cast<uint8_t>(scales[j] & 63u);
-    out_m = static_cast<uint8_t>(scales[j + 4u] & 63u);
-  } else {
-    out_sc = static_cast<uint8_t>((scales[j + 4u] & 0x0Fu) | ((scales[j - 4u] >> 6u) << 4u));
-    out_m = static_cast<uint8_t>((scales[j + 4u] >> 4u) | ((scales[j] >> 6u) << 4u));
-  }
+  strata::gfx1101::cvt::q4k_unpack_scale_min(static_cast<int>(j), scales, out_sc, out_m);
 }
 
 // Even-parity 7-bit -> 8-bit sign mask expansion used by GGUF IQ3_XXS and IQ2_XS.
@@ -351,16 +314,8 @@ NEMOCHONK_DQ_HD uint16_t load_le_u16_unaligned(const uint8_t* p) noexcept {
 // RDNA3 (gfx1101) MALL-bypassing 128-bit cold weight load (dlc=1, glc=0, slc=0).
 // Keeps 64 MiB MALL hot for router / shared-expert / GDP state while streaming cold weights.
 NEMOCHONK_DQ_D uint4 rdna3_global_load_b128_dlc(const void* addr) noexcept {
-  uint4 val;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  asm volatile("global_load_b128 %0, %1, off dlc"
-               : "=v"(val)
-               : "v"(addr)
-               : "memory");
-#else
-  val = *reinterpret_cast<const uint4*>(addr);
-#endif
-  return val;
+  const auto raw = strata::gfx1101::isa::global_load_b128_dlc(addr);
+  return make_uint4(raw.w0, raw.w1, raw.w2, raw.w3);
 }
 
 NEMOCHONK_DQ_D void rdna3_waitcnt_vmcnt0() noexcept {
@@ -407,22 +362,8 @@ NEMOCHONK_DQ_D const void* rdna3_safe_cold_prefetch_ptr(
 //   - gfx1101 (__GFX11__): v_permlanex16_b32 + safe __builtin_amdgcn_update_dpp (old=0, bound_ctrl=true)
 //   - Non-gfx11 fallback: __shfl_xor
 NEMOCHONK_DQ_D float wave32_reduce_sum_f32(float val) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-  val += __int_as_float(__builtin_amdgcn_permlanex16(
-      0, __float_as_int(val), 0x76543210u, 0xfedcba98u, false, false));
-  val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x168, 0xF, 0xF, false));
-  val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x164, 0xF, 0xF, false));
-  val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x162, 0xF, 0xF, false));
-  val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x161, 0xF, 0xF, false));
-  return val;
-#else
-  val += __shfl_xor(val, 16, static_cast<int>(kDeqGemvWave32));
-  val += __shfl_xor(val, 8, static_cast<int>(kDeqGemvWave32));
-  val += __shfl_xor(val, 4, static_cast<int>(kDeqGemvWave32));
-  val += __shfl_xor(val, 2, static_cast<int>(kDeqGemvWave32));
-  val += __shfl_xor(val, 1, static_cast<int>(kDeqGemvWave32));
-  return val;
-#endif
+  return strata::gfx1101::wave32::reduce_sum_f32<
+      32, strata::gfx1101::wave32::ReduceOrder::Desc>(val);
 }
 
 // Helper: coalesced 128-bit float4 load of 4 activations with NaN/Inf sanitization.

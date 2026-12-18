@@ -45,9 +45,9 @@ FNX_HD float rope_unit_freq(const Rope& r, int pair, int nrot) {
 // (1 + 0.1 ln S), so 1 + 0.1 ln S. Throws on a band that would scale no pair while the magnitude still applied (an orig
 // far past the model's, a base near 1): llama.cpp runs that too, so only refusing it here catches it
 inline Rope yarn_rope(float base, long long orig, double S, int nrot) {
-    if (!(base > 1.0f)) throw std::runtime_error("rope scaling: the rotary base " + std::to_string(base) + " is not above 1");
+    if (!std::isfinite(base) || !(base > 1.0f)) throw std::runtime_error("rope scaling: the rotary base " + std::to_string(base) + " is not above 1");
     if (orig <= 0) throw std::runtime_error("rope scaling: trained length " + std::to_string(orig) + " is not positive");
-    if (!(S > 1.0)) throw std::runtime_error("rope scaling: scale " + std::to_string(S) + " is not above 1");
+    if (!std::isfinite(S) || !(S > 1.0)) throw std::runtime_error("rope scaling: scale " + std::to_string(S) + " is not above 1");
     const float lb = logf(base);
     // M_PI's value, spelled out: strict -std=c++17 (the CPU tests) does not define M_PI
     auto corr = [orig, lb, nrot](float beta) { return (float) nrot * logf((float) orig / (beta * 2.0f * 3.14159265358979323846)) / (2.0f * lb); };

@@ -4,6 +4,8 @@
 
 #include <cuda_runtime.h>
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/device_math.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -24,7 +26,7 @@ bool cuok(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
-__device__ __forceinline__ float bf2f(uint16_t v) { return __uint_as_float(static_cast<uint32_t>(v) << 16); }
+__device__ __forceinline__ float bf2f(uint16_t v) { return ::strata::kernels::f32_from_bf16(v); }
 
 // WGP-safe LDS-only workgroup barrier for RX 7800 XT (gfx1101): waits on lgkmcnt(0) without draining in-flight vmcnt.
 __device__ __forceinline__ void vision_lds_barrier() {
@@ -99,30 +101,10 @@ void gemm(int M, int N, int K, const float* A, int lda, const void* W, bool bf16
 // ---------------------------------------------------------------------------------------------------------------- small kernels
 // Pure Wave32 DPP butterfly reductions for RX 7800 XT (permlanex16 + 4x row_xmask mov_dpp, zero LDS traffic); __shfl_xor_sync on CUDA.
 __device__ __forceinline__ float warp_sum(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true));
-#else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-#endif
-    return v;
+    return ::strata::core::wave32_reduce_sum_f32(v);
 }
 __device__ __forceinline__ float warp_max(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x164, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x162, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xF, 0xF, false)));
-#else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-#endif
-    return v;
+    return ::strata::core::wave32_reduce_max_f32(v);
 }
 
 // LayerNorm over D per row; one Wave32 per row (D = 1152: 9 float4 loads per lane); two passes, float accumulation
@@ -163,14 +145,12 @@ __global__ void __launch_bounds__(256, 4) layernorm_kernel(const float* __restri
 
 __global__ void __launch_bounds__(256, 4) gelu_tanh_kernel(float* __restrict__ x, size_t n) {
     for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
-        const float v = x[i];
-        x[i] = 0.5f * v * (1.0f + tanhf(0.7978845608028654f * fmaf(0.044715f * v * v, v, v)));
+        x[i] = ::strata::kernels::gelu_tanh_f32(x[i]);
     }
 }
 __global__ void __launch_bounds__(256, 4) gelu_erf_kernel(float* __restrict__ x, size_t n) {
     for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
-        const float v = x[i];
-        x[i] = 0.5f * v * (1.0f + erff(v * 0.7071067811865476f));
+        x[i] = ::strata::kernels::gelu_erf_f32(x[i]);
     }
 }
 

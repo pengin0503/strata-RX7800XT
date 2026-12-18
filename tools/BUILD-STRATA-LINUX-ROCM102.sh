@@ -44,18 +44,56 @@ EOF
 }
 
 require_arg() {
-  if [[ $# -lt 2 || -z "$2" ]]; then
+  if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
     printf '[ERROR] Option %s requires a value\n' "$1" >&2
     exit 2
   fi
 }
 
+validate_clean_dir() {
+  local target="$1"
+  if [[ -z "${target}" ]]; then
+    printf '[ERROR] Refusing to --clean an empty build directory\n' >&2
+    exit 2
+  fi
+  local norm
+  norm="$(realpath -m -- "${target}" 2>/dev/null || printf '%s' "${target}")"
+  local home_norm=""
+  if [[ -n "${HOME:-}" ]]; then
+    home_norm="$(realpath -m -- "${HOME}" 2>/dev/null || printf '%s' "${HOME}")"
+  fi
+  if [[ "${norm}" == "/" || ( -n "${home_norm}" && "${norm}" == "${home_norm}" ) || "${norm}" == "${REPO_ROOT}" ]]; then
+    printf '[ERROR] Refusing unsafe --clean target: %s\n' "${norm}" >&2
+    exit 2
+  fi
+  case "${REPO_ROOT}/" in
+    "${norm}/"*)
+      printf '[ERROR] Refusing to --clean ancestor of repository root: %s\n' "${norm}" >&2
+      exit 2
+      ;;
+  esac
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --build-dir) require_arg "$1" "${2:-}"; BUILD_DIR="$2"; shift 2 ;;
-    --build-dir=*) BUILD_DIR="${1#*=}"; shift ;;
+    --build-dir=*)
+      BUILD_DIR="${1#*=}"
+      if [[ -z "${BUILD_DIR}" ]]; then
+        printf '[ERROR] Option --build-dir requires a non-empty value\n' >&2
+        exit 2
+      fi
+      shift
+      ;;
     --jobs) require_arg "$1" "${2:-}"; JOBS="$2"; shift 2 ;;
-    --jobs=*) JOBS="${1#*=}"; shift ;;
+    --jobs=*)
+      JOBS="${1#*=}"
+      if [[ -z "${JOBS}" ]]; then
+        printf '[ERROR] Option --jobs requires a non-empty value\n' >&2
+        exit 2
+      fi
+      shift
+      ;;
     --clean) CLEAN=1; shift ;;
     --no-ccache) USE_CCACHE=0; shift ;;
     --znver5) USE_ZNVER5=1; shift ;;
@@ -67,10 +105,24 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if ! [[ "${JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+  printf '[ERROR] Invalid --jobs value: %s (must be a positive integer)\n' "${JOBS}" >&2
+  exit 2
+fi
+
+if [[ "${CLEAN}" -eq 1 ]]; then
+  validate_clean_dir "${BUILD_DIR}"
+fi
+
+GENERATOR="Ninja"
+if ! command -v ninja >/dev/null 2>&1; then
+  GENERATOR="Unix Makefiles"
+fi
+
 CMAKE_ARGS=(
   -S "${REPO_ROOT}/engine"
   -B "${BUILD_DIR}"
-  -G Ninja
+  -G "${GENERATOR}"
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}"
   -DSTRATA_ENABLE_HIP=ON
   -DSTRATA_ENABLE_CUDA=OFF
@@ -98,20 +150,29 @@ if [[ "${ENABLE_NEW_DTAGS}" -eq 1 ]]; then
   )
 fi
 
-printf '[INFO] Strata Linux ROCm 10.2 Build | Arch=gfx1101 | BuildDir=%s | Jobs=%s | Znver5=%s | NewDtags=%s | Mode=%s\n' \
-  "${BUILD_DIR}" "${JOBS}" "${USE_ZNVER5}" "${ENABLE_NEW_DTAGS}" "$([[ "${DRY_RUN}" -eq 1 ]] && echo DRY-RUN || echo EXECUTE)"
+printf '[INFO] Strata Linux ROCm 10.2 Build | Arch=gfx1101 | Generator=%s | BuildDir=%s | Jobs=%s | Znver5=%s | NewDtags=%s | Mode=%s\n' \
+  "${GENERATOR}" "${BUILD_DIR}" "${JOBS}" "${USE_ZNVER5}" "${ENABLE_NEW_DTAGS}" "$([[ "${DRY_RUN}" -eq 1 ]] && echo DRY-RUN || echo EXECUTE)"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
-  [[ "${CLEAN}" -eq 1 ]] && printf '[DRY-RUN] rm -rf "%s"\n' "${BUILD_DIR}"
+  if [[ "${CLEAN}" -eq 1 ]]; then
+    printf '[DRY-RUN] rm -rf %q\n' "${BUILD_DIR}"
+  fi
   printf '[DRY-RUN] cmake'
   printf ' %q' "${CMAKE_ARGS[@]}"
   printf '\n'
-  printf '[DRY-RUN] cmake --build "%s" -j "%s"\n' "${BUILD_DIR}" "${JOBS}"
+  printf '[DRY-RUN] cmake --build %q -j %q\n' "${BUILD_DIR}" "${JOBS}"
   printf '[PASS] Build dry-run complete (gfx1101 only)\n'
   exit 0
 fi
 
-[[ "${CLEAN}" -eq 1 ]] && rm -rf "${BUILD_DIR}"
+if ! command -v cmake >/dev/null 2>&1; then
+  printf '[ERROR] Required tool cmake not found in PATH\n' >&2
+  exit 127
+fi
+
+if [[ "${CLEAN}" -eq 1 ]]; then
+  rm -rf -- "${BUILD_DIR}"
+fi
 cmake "${CMAKE_ARGS[@]}"
 cmake --build "${BUILD_DIR}" -j "${JOBS}"
 printf '[PASS] Strata ROCm 10.2 gfx1101 build complete in %s\n' "${BUILD_DIR}"

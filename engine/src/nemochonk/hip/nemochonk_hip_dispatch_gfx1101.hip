@@ -25,6 +25,11 @@
 #endif
 
 #include "../nemochonk_config.hpp"
+#if __has_include("strata/gfx1101/fast_math_asm.cuh")
+#include "strata/gfx1101/fast_math_asm.cuh"
+#else
+#include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#endif
 #include "nemochonk_hip_backend.hpp"
 
 #if defined(__has_include)
@@ -607,7 +612,7 @@ inline hipError_t checked_hip_free(void** dev_ptr) noexcept {
 // Grid:  (ceil(dim / 256), num_tokens, 1)  [validated: grid.y <= 65535]
 // Block: (256, 1, 1) = 8 Wave32 waves, zero LDS, zero bank conflicts.
 __device__ __forceinline__ float wr3_sanitize_finite(float x) {
-  return isfinite(x) ? x : 0.0f;
+  return strata::gfx1101::math::sanitize_finite_f32(x);
 }
 
 extern "C" __global__ __launch_bounds__(kDispatchBlock256, 8)

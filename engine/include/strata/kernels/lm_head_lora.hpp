@@ -499,7 +499,7 @@ __global__ void lm_head_lora_proj_a_kernel(const void* __restrict__ A,
         }
     }
 
-    __shared__ float smem[256];
+    __shared__ alignas(16) float smem[256];
     smem[threadIdx.x] = partial;
     __syncthreads();
     for (uint32_t s = blockDim.x >> 1; s > 0u; s >>= 1) {
@@ -522,7 +522,7 @@ __global__ void lm_head_lora_proj_b_add_kernel(const void* __restrict__ B,
                                                uint32_t rank,
                                                uint32_t n_vocab,
                                                float eff_scale) {
-    extern __shared__ float z_shared[];
+    extern __shared__ alignas(16) float z_shared[];
     for (uint32_t r = threadIdx.x; r < rank; r += blockDim.x) {
         z_shared[r] = z[r];
     }

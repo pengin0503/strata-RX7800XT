@@ -20,6 +20,11 @@
 #include <vector>
 
 #include "qdot.cuh"
+#if __has_include("strata/platform/host_helpers.hpp")
+#include "strata/platform/host_helpers.hpp"
+#else
+#include "../../../include/strata/platform/host_helpers.hpp"
+#endif
 
 namespace fnx_golden {
 
@@ -56,9 +61,7 @@ template <GgmlType T> __global__ void k_ours(const char* w, const block_q8_1* y,
 }
 
 inline uint64_t fnv1a64(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
-    const unsigned char* b = (const unsigned char*) p;
-    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
-    return h;
+    return ::strata::platform::fnv1a_64(p, n, h);
 }
 
 // the inputs of one format: random weight bytes with finite fp16 fields, random q8_1 activations (qdot_test.cu's draws for the same seed and size)

@@ -53,10 +53,10 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
     float* sq_all = scratch + (size_t) MAXT * nv * HS + (size_t) r0 * GDN_Q;
     unsigned* counters = (unsigned*) (scratch + (size_t) MAXT * nv * HS + (size_t) nv * MAXT * GDN_Q) + (size_t) r0 * nv;
     // q, k after conv, silu and the L2 norm; element i at [i % 32][i / 32] (row r of part p: [r][p])
-    __shared__ float xs[2][T][32][4];
-    __shared__ float vs[T][GDN_QC];        // this block's v columns after conv and silu
-    __shared__ float red[GDN_THREADS / 32][2 * T];
-    __shared__ float gates[T][2];          // per row: the decay exp(softplus(alpha + dt) * a), beta = sigmoid(b)
+    __shared__ alignas(16) float xs[2][T][32][4];
+    __shared__ alignas(16) float vs[T][GDN_QC];        // this block's v columns after conv and silu
+    __shared__ alignas(16) float red[GDN_THREADS / 32][2 * T];
+    __shared__ alignas(16) float gates[T][2];          // per row: the decay exp(softplus(alpha + dt) * a), beta = sigmoid(b)
     if (tid < T) {
         const float* abt = ab + (size_t) tid * 2 * nv;
         const float x = abt[lv] + dt[lv];
@@ -64,9 +64,9 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
               // state row after row (the 27B's edit1 read through windows: KL 1.1e-6 against llama.cpp, the bar 1.5e-7)
         gates[tid][0] = (float) exp((double) ((x > 20.0f ? x : (float) log1p(exp((double) x))) * a[lv]));
 #else
-        gates[tid][0] = __expf((x > 20.0f ? x : log1pf(__expf(x))) * a[lv]);
+        gates[tid][0] = __expf(::strata::kernels::softplus_f32(x) * a[lv]);
 #endif
-        gates[tid][1] = 1.0f / (1.0f + __expf(-abt[nv + lv]));
+        gates[tid][1] = ::strata::kernels::sigmoid_f32(abt[nv + lv]);
     }
     // ---- conv + silu: q and k channels (all HS of each), this block's v channels
 #pragma unroll
@@ -147,8 +147,7 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
             kvd3 += s[r + 3] * xs[1][t][r + 3][part];
         }
         float kvd = (kvd0 + kvd1) + (kvd2 + kvd3);
-        kvd += __shfl_xor_sync(0xffffffffu, kvd, 1);
-        kvd += __shfl_xor_sync(0xffffffffu, kvd, 2);
+        kvd = ::strata::core::quad_reduce_sum_f32(kvd);
         const float delta = (vs[t][cl] - gv * kvd) * bv;
         float at0 = 0.f, at1 = 0.f, at2 = 0.f, at3 = 0.f;
 #pragma unroll
@@ -163,8 +162,7 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
             at3 += s[r + 3] * xs[0][t][r + 3][part];
         }
         float at = (at0 + at1) + (at2 + at3);
-        at += __shfl_xor_sync(0xffffffffu, at, 1);
-        at += __shfl_xor_sync(0xffffffffu, at, 2);
+        at = ::strata::core::quad_reduce_sum_f32(at);
         ov[t] = at * scale;
         if (t < T - 1) {
             float* sp = snap + (size_t) t * nv * HS * HS + (st - S);

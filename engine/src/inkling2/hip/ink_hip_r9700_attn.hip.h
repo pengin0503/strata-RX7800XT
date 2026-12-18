@@ -59,7 +59,7 @@ __global__ void __launch_bounds__(128) k_r9700_qrkv_norm_chunk(
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    __shared__ float s_wave[4];
+    __shared__ alignas(16) float s_wave[4];
     __shared__ float s_fac;
 
     const int cur_pos = base_pos + m;
@@ -166,7 +166,7 @@ __global__ void __launch_bounds__(256) k_r9700_kv_commit_chunk_tail(
     if constexpr (FP8_KV) {
         const int wave = tid >> 5;
         const int lane = tid & 31;
-        __shared__ float s_w[8];
+        __shared__ alignas(16) float s_w[8];
         __shared__ float s_ik, s_iv;
         float km = 0.0f, vm = 0.0f;
         for (int i = tid; i < elems; i += 256) {
@@ -711,11 +711,11 @@ __global__ void __launch_bounds__(256) k_r9700_logits_topk128(
         }
     }
 
-    __shared__ float s_v[256 * kLoc];
-    __shared__ int32_t s_i[256 * kLoc];
-    __shared__ float s_wmax[8];
-    __shared__ int32_t s_wid[8];
-    __shared__ int32_t s_wpos[8];
+    __shared__ alignas(16) float s_v[256 * kLoc];
+    __shared__ alignas(16) int32_t s_i[256 * kLoc];
+    __shared__ alignas(16) float s_wmax[8];
+    __shared__ alignas(16) int32_t s_wid[8];
+    __shared__ alignas(16) int32_t s_wpos[8];
 
 #pragma unroll
     for (int k = 0; k < kLoc; ++k) {

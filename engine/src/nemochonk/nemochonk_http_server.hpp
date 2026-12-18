@@ -2,6 +2,16 @@
 
 #include "nemochonk_config.hpp"
 
+#if defined(__has_include)
+#if __has_include("strata/common/http_json_core.hpp")
+#include "strata/common/http_json_core.hpp"
+#else
+#include "../../include/strata/common/http_json_core.hpp"
+#endif
+#else
+#include "../../include/strata/common/http_json_core.hpp"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -128,48 +138,10 @@ namespace http_detail {
 
 inline constexpr size_t kMaxJsonDepth = 64U;
 
-inline std::string ascii_lower(std::string_view sv) {
-  std::string out;
-  out.reserve(sv.size());
-  for (char c : sv) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  return out;
-}
-
-inline std::string_view trim_ows(std::string_view sv) noexcept {
-  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
-  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
-  return sv;
-}
-
-inline bool parse_u64_strict(std::string_view s, uint64_t min_val, uint64_t max_val, uint64_t& out) noexcept {
-  if (s.empty()) return false;
-  for (char c : s) {
-    if (c < '0' || c > '9') return false;
-  }
-  uint64_t val = 0;
-  const auto res = std::from_chars(s.data(), s.data() + s.size(), val, 10);
-  if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || val < min_val || val > max_val) return false;
-  out = val;
-  return true;
-}
-
-inline bool parse_f64_strict(std::string_view s, double min_val, double max_val, double& out) {
-  if (s.empty()) return false;
-  const char first = s.front();
-  if (!(first == '-' || (first >= '0' && first <= '9'))) return false;
-  for (char c : s) {
-    if (std::isspace(static_cast<unsigned char>(c)) || c == 'x' || c == 'X') return false;
-  }
-  std::string buf(s);
-  errno = 0;
-  char* endptr = nullptr;
-  const double v = std::strtod(buf.c_str(), &endptr);
-  if (errno == ERANGE || !endptr || endptr != buf.c_str() + buf.size() || !std::isfinite(v) || v < min_val || v > max_val) {
-    return false;
-  }
-  out = v;
-  return true;
-}
+using strata::common::ascii_lower;
+using strata::common::trim_ows;
+using strata::common::parse_u64_strict;
+using strata::common::parse_f64_strict;
 
 inline bool parse_reasoning_effort(std::string_view s, ReasoningEffort& out) {
   const std::string low = ascii_lower(s);
@@ -179,42 +151,8 @@ inline bool parse_reasoning_effort(std::string_view s, ReasoningEffort& out) {
   return false;
 }
 
-inline std::string json_escape(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8U);
-  for (char ch : s) {
-    const unsigned char c = static_cast<unsigned char>(ch);
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (c < 0x20U) {
-          static constexpr char kHex[] = "0123456789abcdef";
-          out += "\\u00";
-          out.push_back(kHex[(c >> 4U) & 0x0FU]);
-          out.push_back(kHex[c & 0x0FU]);
-        } else {
-          out.push_back(ch);
-        }
-        break;
-    }
-  }
-  return out;
-}
-
-inline std::string json_string(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 2U);
-  out.push_back('"');
-  out += json_escape(s);
-  out.push_back('"');
-  return out;
-}
+using strata::common::json_escape;
+using strata::common::json_string;
 
 inline int hex_nibble(char c) noexcept {
   if (c >= '0' && c <= '9') return static_cast<int>(c - '0');
@@ -468,35 +406,11 @@ inline bool extract_text_content(const JsonValue& v, std::string& out, bool allo
   return false;
 }
 
-inline bool has_valid_header_token(std::string_view sv) noexcept {
-  if (sv.empty()) return false;
-  for (char ch : sv) {
-    const unsigned char c = static_cast<unsigned char>(ch);
-    if (c <= 0x20U || c >= 0x7FU || c == ':') return false;
-  }
-  return true;
-}
-
-inline bool has_disallowed_control_chars(std::string_view sv) noexcept {
-  for (char ch : sv) {
-    const unsigned char c = static_cast<unsigned char>(ch);
-    if (c == '\0' || (c < 0x20U && c != '\t') || c == 0x7FU) return true;
-  }
-  return false;
-}
+using strata::common::has_valid_header_token;
+using strata::common::has_disallowed_control_chars;
 
 inline std::string status_text(int code) {
-  switch (code) {
-    case 200: return "OK";
-    case 400: return "Bad Request";
-    case 404: return "Not Found";
-    case 405: return "Method Not Allowed";
-    case 413: return "Payload Too Large";
-    case 431: return "Request Header Fields Too Large";
-    case 500: return "Internal Server Error";
-    case 503: return "Service Unavailable";
-    default: return "Error";
-  }
+  return std::string(strata::common::http_status_text(code));
 }
 
 struct ParsedHeaders {
@@ -635,12 +549,7 @@ inline std::string format_tool_calls_json(const std::vector<HttpToolCall>& calls
 }
 
 inline std::string format_sse_frame(std::string_view json_payload) {
-  std::string out;
-  out.reserve(json_payload.size() + 8U);
-  out += "data: ";
-  out.append(json_payload.data(), json_payload.size());
-  out += "\n\n";
-  return out;
+  return strata::common::format_sse_data_frame(json_payload);
 }
 
 inline std::string format_sse_chunk(std::string_view id, int64_t created, std::string_view model,

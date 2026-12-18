@@ -111,7 +111,7 @@ __global__ void __launch_bounds__(256) k_hdf2_gather_taps(const float* __restric
 __global__ void __launch_bounds__(256) k_hdf2_rms_norm(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ out, int rows) {
     const int r = blockIdx.x;
     if (r >= rows) return;
-    __shared__ float sh[8];
+    __shared__ alignas(16) float sh[8];
     const float* xr = x + (size_t)r * kHidden;
     float ss = 0.0f;
     for (int c = threadIdx.x; c < kHidden; c += 256) ss += xr[c] * xr[c];
@@ -140,7 +140,7 @@ __global__ void __launch_bounds__(256) k_hdf2_quant_act(const float* __restrict_
 __global__ void __launch_bounds__(256) k_hdf2_bf16_to_q8row(const uint16_t* __restrict__ src, float* __restrict__ sc, int8_t* __restrict__ q, int N, int K) {
     const int n = blockIdx.x;
     if (n >= N) return;
-    __shared__ float sh[8];
+    __shared__ alignas(16) float sh[8];
     float am = 0.0f;
     for (int k = threadIdx.x; k < K; k += 256) am = fmaxf(am, fabsf(hd_bf(src[(size_t)n * K + k])));
     am = wave32_max(am);
@@ -294,7 +294,7 @@ __device__ __forceinline__ float hd_ue4m3(uint8_t c) {
 __global__ void __launch_bounds__(256) k_hdf2_gemv_sf4(const uint8_t* __restrict__ Wp, const uint8_t* __restrict__ Ws, float w_outer, const int8_t* __restrict__ xq,
                                                        const float* __restrict__ xs, float* __restrict__ Y, int M, int N, int K, int n_chunks) {
     extern __shared__ __align__(16) uint8_t g_smem[];
-    __shared__ uint16_t lut[256];
+    __shared__ alignas(16) uint16_t lut[256];
     const int nb = K >> 5;
     int8_t* sq = reinterpret_cast<int8_t*>(g_smem);
     float* ss = reinterpret_cast<float*>(g_smem + (size_t)kGemvMR * K);
@@ -427,8 +427,8 @@ __global__ void __launch_bounds__(128) k_hdf2_rmsnorm_rope(float* __restrict__ x
                                                            int M, int H) {
     const int m = blockIdx.y, h = blockIdx.x, d = threadIdx.x;
     if (m >= M || h >= H) return;
-    __shared__ float s_x[kHeadDim];
-    __shared__ float sh[8];
+    __shared__ alignas(16) float s_x[kHeadDim];
+    __shared__ alignas(16) float sh[8];
     float* xp = x + ((size_t)m * H + h) * kHeadDim;
     const float v = xp[d];
     const float ss = hd_block_sum(v * v, sh);
@@ -475,7 +475,7 @@ __global__ void __launch_bounds__(256) k_hdf2_attn_part(const float* __restrict_
     __shared__ __align__(16) float Qs[32][kHeadDim + 4];
     __shared__ __align__(16) half_t Ks[kTileCells][kKStride];
     __shared__ __align__(16) half_t Vs[kTileCells][kHeadDim];
-    __shared__ float Ps[32][kTileCells + 1];
+    __shared__ alignas(16) float Ps[32][kTileCells + 1];
     const int h = blockIdx.x, b = blockIdx.y, sp = blockIdx.z;
     const int tid = threadIdx.x;
     const int slot = meta[b * 4 + 0];
@@ -739,9 +739,9 @@ __global__ void __launch_bounds__(256) k_hdf2_head_logits(const uint8_t* __restr
 // Stage 1 (adapted from tjm8874's top-16 part kernel, MIT): grid (chunks, rows), 256 threads = 8 waves. Each wave extracts its top-16 by shuffles; 128 threads
 // rank the 128 wave winners. Also the softcapped chunk (max, sum exp) over every column.
 __global__ void __launch_bounds__(256) k_hdf2_tile_part(const float* __restrict__ logits, int V, float cap, float2* __restrict__ part, float2* __restrict__ part_lse) {
-    __shared__ float w_val[8 * kTopK];
-    __shared__ int w_id[8 * kTopK];
-    __shared__ float lse_sh[8];
+    __shared__ alignas(16) float w_val[8 * kTopK];
+    __shared__ alignas(16) int w_id[8 * kTopK];
+    __shared__ alignas(16) float lse_sh[8];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int r = blockIdx.y, chunk = blockIdx.x;
     const int c0 = chunk * kTopChunk;
@@ -824,9 +824,9 @@ __global__ void __launch_bounds__(256) k_hdf2_tile_part(const float* __restrict_
 // full-vocabulary partition function without the 16 winners (max m, sum l).
 __global__ void __launch_bounds__(512) k_hdf2_top16_merge(const float2* __restrict__ part, const float2* __restrict__ part_lse, int n_chunks, int V, float cap,
                                                           int32_t* __restrict__ cand_out, float* __restrict__ tail_out) {
-    __shared__ float all_v[64 * kTopK];
-    __shared__ int all_id[64 * kTopK];
-    __shared__ float win_v[kTopK];
+    __shared__ alignas(16) float all_v[64 * kTopK];
+    __shared__ alignas(16) int all_id[64 * kTopK];
+    __shared__ alignas(16) float win_v[kTopK];
     __shared__ float m_all_sh, l_all_sh;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int r = blockIdx.x;
@@ -893,7 +893,7 @@ __global__ void __launch_bounds__(512) k_hdf2_select(const int32_t* __restrict__
                                                      const float* __restrict__ g, const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ,
                                                      int n_drafts, int nv, float cap, int32_t* __restrict__ ids_out, float* __restrict__ conf_out) {
     __shared__ __align__(16) float pg[kRank];
-    __shared__ float sc_sh[kTopK];
+    __shared__ alignas(16) float sc_sh[kTopK];
     __shared__ int32_t prev_s;
     const int s = blockIdx.x;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;

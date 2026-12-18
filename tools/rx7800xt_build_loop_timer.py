@@ -1,0 +1,1161 @@
+#!/usr/bin/env python3
+"""RX 7800 XT (gfx1101, ROCm 10.2) Fast Incremental Build Loop & Timing Ledger.
+
+Shortens the edit-to-binary iteration loop on Ubuntu 24.04.5 LTS / ROCm 10.2 while
+preserving correctness and clean-build release gates:
+  - Reuses a persistent build directory (default: build-rx7800xt-fast) unless --clean.
+  - Auto-detects Ninja + fast linker (mold / lld) with graceful fallback.
+  - Validates a strict ROCm/HIP compiler-cache key before enabling ccache/sccache.
+  - Supports target-scoped rebuilds (--target <name>, repeatable) and --clean-check.
+  - Optional --precheck host-side gate (Nemochonk host CTest + Lean 4 check if installed).
+  - Records default-ON zero-overhead telemetry: ccache_delta, object_files_recompiled,
+    target_binary_sizes_bytes, host_peak_rss_mib, and swap_delta_kb.
+  - Emits <build_dir>/.strata_last_build_meta.json on successful non-dry-run builds
+    for automatic build-to-board handoff (edit_to_first_valid_result_s).
+  - Supports --dry-run for hardware-free verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Sequence
+
+
+DEFAULT_BUILD_DIR_NAME = "build-rx7800xt-fast"
+DEFAULT_GPU_TARGETS = "gfx1101"
+DEFAULT_BUILD_TYPE = "Release"
+DEFAULT_TARGETS = ("strata",)
+CACHE_STAMP_FILENAME = ".strata_cache_key.json"
+LAST_BUILD_META_FILENAME = ".strata_last_build_meta.json"
+DEFAULT_LEDGER_FILENAME = "timing_ledger.jsonl"
+
+_RE_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_RE_BUILD_OBJECT = re.compile(
+    r"^\s*(?:\[\s*\d+\s*/\s*\d+\s*\]|\[\s*\d+%\s*\])\s+Building\s+(?:C|CXX|HIP|CUDA|ASM)\s+object\s+\S+"
+)
+
+WhichFn = Callable[[str], str | None]
+RunFn = Callable[..., subprocess.CompletedProcess[str]]
+
+
+@dataclasses.dataclass(frozen=True)
+class CacheKeyReport:
+    launcher: str | None
+    launcher_path: str | None
+    hipcc_version: str
+    rocm_path: str
+    gpu_targets: str
+    build_type: str
+    extra_flags: tuple[str, ...]
+    fingerprint_sha256: str
+    verified: bool
+    reason: str
+    cache_mode: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "launcher": self.launcher,
+            "launcher_path": self.launcher_path,
+            "hipcc_version": self.hipcc_version,
+            "rocm_path": self.rocm_path,
+            "gpu_targets": self.gpu_targets,
+            "build_type": self.build_type,
+            "extra_flags": list(self.extra_flags),
+            "fingerprint_sha256": self.fingerprint_sha256,
+            "verified": self.verified,
+            "reason": self.reason,
+            "cache_mode": self.cache_mode,
+        }
+
+
+def detect_generator(which: WhichFn = shutil.which, requested: str | None = None) -> str:
+    if requested:
+        return requested
+    return "Ninja" if which("ninja") else "Unix Makefiles"
+
+
+def detect_fast_linker(
+    which: WhichFn = shutil.which,
+    rocm_path: str = "/opt/rocm",
+    requested: str | None = None,
+) -> tuple[str, str | None]:
+    """Return (linker_name, linker_flag) preferring mold -> lld -> default."""
+    if requested:
+        if requested == "default":
+            return ("default", None)
+        return (requested, f"-fuse-ld={requested}")
+    if which("mold"):
+        return ("mold", "-fuse-ld=mold")
+    rocm_lld = Path(rocm_path) / "llvm" / "bin" / "ld.lld"
+    if which("ld.lld") or rocm_lld.is_file():
+        return ("lld", "-fuse-ld=lld")
+    return ("default", None)
+
+
+def detect_compiler_launcher(
+    which: WhichFn = shutil.which,
+    preferred: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Detect ccache or sccache, returning (name, resolved_path)."""
+    candidates = [preferred] if preferred else ["ccache", "sccache"]
+    for name in candidates:
+        path = which(name)
+        if path:
+            return (name, path)
+    return (None, None)
+
+
+def probe_hipcc_version(
+    rocm_path: str,
+    which: WhichFn = shutil.which,
+    run_cmd: RunFn = subprocess.run,
+) -> str:
+    """Probe hipcc (or ROCm amdclang++) version string for cache-key fingerprinting."""
+    candidates: list[str] = []
+    hipcc_in_rocm = Path(rocm_path) / "bin" / "hipcc"
+    if hipcc_in_rocm.is_file():
+        candidates.append(str(hipcc_in_rocm))
+    hipcc_path = which("hipcc")
+    if hipcc_path and hipcc_path not in candidates:
+        candidates.append(hipcc_path)
+    clang_in_rocm = Path(rocm_path) / "llvm" / "bin" / "amdclang++"
+    if clang_in_rocm.is_file():
+        candidates.append(str(clang_in_rocm))
+
+    for exe in candidates:
+        try:
+            proc = run_cmd(
+                [exe, "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+                return " | ".join(lines[:3])
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return "unavailable"
+
+
+def compute_and_verify_cache_key(
+    *,
+    rocm_path: str,
+    gpu_targets: str,
+    build_type: str,
+    extra_flags: Sequence[str],
+    disable_cache: bool = False,
+    preferred_launcher: str | None = None,
+    hipcc_version_override: str | None = None,
+    hip_clang_path: str | None = None,
+    which: WhichFn = shutil.which,
+    run_cmd: RunFn = subprocess.run,
+) -> CacheKeyReport:
+    """Compute a strict ROCm/HIP cache-key fingerprint and verify cache safety."""
+    norm_rocm = os.path.normpath(rocm_path) if rocm_path else ""
+    raw_hip_clang = os.environ.get("HIP_CLANG_PATH", "") if hip_clang_path is None else hip_clang_path
+    norm_hip_clang = os.path.normpath(raw_hip_clang) if raw_hip_clang else ""
+    norm_targets = gpu_targets.strip()
+    norm_flags = tuple(sorted(f.strip() for f in extra_flags if f.strip()))
+
+    hipcc_ver = (
+        hipcc_version_override
+        if hipcc_version_override is not None
+        else probe_hipcc_version(norm_rocm, which=which, run_cmd=run_cmd)
+    )
+
+    launcher_name: str | None = None
+    launcher_path: str | None = None
+    if not disable_cache:
+        launcher_name, launcher_path = detect_compiler_launcher(
+            which=which, preferred=preferred_launcher
+        )
+
+    payload = {
+        "hipcc_version": hipcc_ver,
+        "rocm_path": norm_rocm,
+        "hip_clang_path": norm_hip_clang,
+        "gpu_targets": norm_targets,
+        "build_type": build_type,
+        "extra_flags": list(norm_flags),
+        "launcher": launcher_name or "none",
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    if disable_cache:
+        return CacheKeyReport(
+            launcher=None,
+            launcher_path=None,
+            hipcc_version=hipcc_ver,
+            rocm_path=norm_rocm,
+            gpu_targets=norm_targets,
+            build_type=build_type,
+            extra_flags=norm_flags,
+            fingerprint_sha256=digest,
+            verified=False,
+            reason="disabled by --no-ccache",
+            cache_mode="disabled:no-ccache",
+        )
+
+    if launcher_name is None or launcher_path is None:
+        return CacheKeyReport(
+            launcher=None,
+            launcher_path=None,
+            hipcc_version=hipcc_ver,
+            rocm_path=norm_rocm,
+            gpu_targets=norm_targets,
+            build_type=build_type,
+            extra_flags=norm_flags,
+            fingerprint_sha256=digest,
+            verified=False,
+            reason="neither ccache nor sccache found on PATH",
+            cache_mode="disabled:no-launcher",
+        )
+
+    if not norm_targets or "generic" in norm_targets.lower():
+        return CacheKeyReport(
+            launcher=launcher_name,
+            launcher_path=launcher_path,
+            hipcc_version=hipcc_ver,
+            rocm_path=norm_rocm,
+            gpu_targets=norm_targets,
+            build_type=build_type,
+            extra_flags=norm_flags,
+            fingerprint_sha256=digest,
+            verified=False,
+            reason=f"invalid GPU_TARGETS={norm_targets!r} (must be explicit, e.g. gfx1101)",
+            cache_mode="disabled:unverified-key",
+        )
+
+    if not norm_rocm:
+        return CacheKeyReport(
+            launcher=launcher_name,
+            launcher_path=launcher_path,
+            hipcc_version=hipcc_ver,
+            rocm_path=norm_rocm,
+            gpu_targets=norm_targets,
+            build_type=build_type,
+            extra_flags=norm_flags,
+            fingerprint_sha256=digest,
+            verified=False,
+            reason="ROCM_PATH is empty",
+            cache_mode="disabled:unverified-key",
+        )
+
+    if not hipcc_ver or hipcc_ver == "unavailable":
+        return CacheKeyReport(
+            launcher=launcher_name,
+            launcher_path=launcher_path,
+            hipcc_version=hipcc_ver,
+            rocm_path=norm_rocm,
+            gpu_targets=norm_targets,
+            build_type=build_type,
+            extra_flags=norm_flags,
+            fingerprint_sha256=digest,
+            verified=False,
+            reason="hipcc/amdclang++ version unavailable; refusing unverified HIP cache",
+            cache_mode="disabled:unverified-key",
+        )
+
+    if any("-fgpu-rdc" in f for f in norm_flags) or "-fgpu-rdc" in os.environ.get("HIPFLAGS", ""):
+        return CacheKeyReport(
+            launcher=launcher_name,
+            launcher_path=launcher_path,
+            hipcc_version=hipcc_ver,
+            rocm_path=norm_rocm,
+            gpu_targets=norm_targets,
+            build_type=build_type,
+            extra_flags=norm_flags,
+            fingerprint_sha256=digest,
+            verified=False,
+            reason="-fgpu-rdc is incompatible with HIP compiler caching",
+            cache_mode="disabled:unverified-key",
+        )
+
+    return CacheKeyReport(
+        launcher=launcher_name,
+        launcher_path=launcher_path,
+        hipcc_version=hipcc_ver,
+        rocm_path=norm_rocm,
+        gpu_targets=norm_targets,
+        build_type=build_type,
+        extra_flags=norm_flags,
+        fingerprint_sha256=digest,
+        verified=True,
+        reason="ok",
+        cache_mode=f"verified:{launcher_name}",
+    )
+
+
+def collect_cache_stats(
+    launcher: str | None,
+    launcher_path: str | None,
+    run_cmd: RunFn = subprocess.run,
+) -> dict[str, Any] | None:
+    """Capture compiler cache statistics for ccache or sccache."""
+    if not launcher or not launcher_path:
+        return None
+    try:
+        if launcher == "ccache":
+            proc = run_cmd(
+                [launcher_path, "--print-stats"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return None
+            stats: dict[str, Any] = {"tool": "ccache"}
+            for line in proc.stdout.splitlines():
+                parts = line.strip().split("\t")
+                if len(parts) == 2:
+                    key, val = parts
+                    try:
+                        stats[key] = int(val)
+                    except ValueError:
+                        stats[key] = val
+            hits = int(stats.get("direct_cache_hit", 0)) + int(
+                stats.get("preprocessed_cache_hit", 0)
+            )
+            misses = int(stats.get("cache_miss", 0))
+            stats["hits"] = hits
+            stats["misses"] = misses
+            stats["hit_rate"] = round(hits / (hits + misses), 4) if (hits + misses) > 0 else 0.0
+            return stats
+        if launcher == "sccache":
+            proc = run_cmd(
+                [launcher_path, "--show-stats", "--stats-format=json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return None
+            raw = json.loads(proc.stdout)
+            s = raw.get("stats", raw)
+            hits = int(s.get("cache_hits", {}).get("counts", {}).get("C/C++", 0))
+            misses = int(s.get("cache_misses", {}).get("counts", {}).get("C/C++", 0))
+            return {
+                "tool": "sccache",
+                "hits": hits,
+                "misses": misses,
+                "hit_rate": round(hits / (hits + misses), 4) if (hits + misses) > 0 else 0.0,
+            }
+    except (OSError, subprocess.SubprocessError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def compute_ccache_delta(
+    before: dict[str, Any] | None,
+    after: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Compute hits_delta, misses_delta, and hit_rate_pct between pre- and post-build stats."""
+    if not before or not after:
+        return None
+    hits_delta = max(0, int(after.get("hits", 0)) - int(before.get("hits", 0)))
+    misses_delta = max(0, int(after.get("misses", 0)) - int(before.get("misses", 0)))
+    total = hits_delta + misses_delta
+    hit_rate_pct = round((100.0 * hits_delta) / total, 2) if total > 0 else None
+    return {
+        "tool": after.get("tool", before.get("tool", "unknown")),
+        "hits_delta": hits_delta,
+        "misses_delta": misses_delta,
+        "hit_rate_pct": hit_rate_pct,
+    }
+
+
+def count_recompiled_objects(build_output: str) -> int:
+    """Count compiled translation units from Ninja or Unix Makefiles build output."""
+    if not build_output:
+        return 0
+    cleaned = _RE_ANSI_ESCAPE.sub("", build_output)
+    return sum(
+        1
+        for ln in re.split(r"[\r\n]+", cleaned)
+        if _RE_BUILD_OBJECT.search(ln)
+    )
+
+
+def collect_target_binary_sizes(build_dir: Path, targets: Sequence[str]) -> dict[str, int]:
+    """Inspect built target binaries under build_dir and return {target: size_bytes}."""
+    names = list(targets) if targets else ["strata", "strata-nemochonk"]
+    sizes: dict[str, int] = {}
+    for name in names:
+        candidates = (
+            build_dir / name,
+            build_dir / "bin" / name,
+            build_dir / "src" / name,
+            build_dir / "Release" / name,
+        )
+        for cand in candidates:
+            if cand.is_file():
+                try:
+                    sizes[name] = cand.stat().st_size
+                except OSError:
+                    pass
+                break
+    return sizes
+
+
+def get_children_peak_rss_mib() -> float:
+    """Return peak resident set size of child processes in MiB (zero overhead)."""
+    rss_raw = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    # On Linux ru_maxrss is in KiB; on macOS it is in bytes.
+    if sys.platform == "darwin":
+        return round(rss_raw / (1024.0 * 1024.0), 2)
+    return round(rss_raw / 1024.0, 2)
+
+
+def read_swap_used_kb(meminfo_path: Path = Path("/proc/meminfo")) -> int | None:
+    """Read current swap usage in KiB from /proc/meminfo (None if unavailable)."""
+    if not meminfo_path.is_file():
+        return None
+    swap_total: int | None = None
+    swap_free: int | None = None
+    try:
+        for line in meminfo_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("SwapTotal:"):
+                swap_total = int(line.split()[1])
+            elif line.startswith("SwapFree:"):
+                swap_free = int(line.split()[1])
+            if swap_total is not None and swap_free is not None:
+                break
+    except (OSError, ValueError, IndexError):
+        return None
+    if swap_total is None or swap_free is None:
+        return None
+    return max(0, swap_total - swap_free)
+
+
+def write_last_build_meta(
+    build_dir: Path,
+    *,
+    build_started_epoch: float,
+    build_finished_epoch: float,
+    git_commit: str,
+    targets: Sequence[str],
+    total_s: float,
+    warm_build: bool,
+    object_files_recompiled: int,
+    target_binary_sizes_bytes: dict[str, int],
+) -> Path:
+    """Write .strata_last_build_meta.json for automatic build-to-board handoff."""
+    build_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = build_dir / LAST_BUILD_META_FILENAME
+    payload = {
+        "build_started_epoch": round(build_started_epoch, 6),
+        "build_finished_epoch": round(build_finished_epoch, 6),
+        "git_commit": git_commit,
+        "targets": list(targets),
+        "total_s": total_s,
+        "warm_build": warm_build,
+        "build_dir": str(build_dir),
+        "object_files_recompiled": object_files_recompiled,
+        "target_binary_sizes_bytes": target_binary_sizes_bytes,
+    }
+    meta_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return meta_path
+
+
+def get_git_commit(repo_root: Path, run_cmd: RunFn = subprocess.run) -> str:
+    try:
+        proc = run_cmd(
+            ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
+def build_configure_command(
+    *,
+    repo_root: Path,
+    build_dir: Path,
+    generator: str,
+    linker_flag: str | None,
+    cache_report: CacheKeyReport,
+    rocm_path: str,
+    gpu_targets: str,
+    build_type: str,
+    fast_hip_build: bool,
+    znver5: bool,
+    build_tests: bool,
+    extra_cmake_args: Sequence[str],
+) -> list[str]:
+    cmd = [
+        "cmake",
+        "-S",
+        str(repo_root / "engine"),
+        "-B",
+        str(build_dir),
+        "-G",
+        generator,
+        f"-DCMAKE_BUILD_TYPE={build_type}",
+        "-DSTRATA_ENABLE_HIP=ON",
+        "-DSTRATA_ENABLE_CUDA=OFF",
+        "-DSTRATA_PORTABLE=OFF",
+        f"-DSTRATA_BUILD_TESTS={'ON' if build_tests else 'OFF'}",
+        f"-DCMAKE_HIP_ARCHITECTURES={gpu_targets}",
+        f"-DAMDGPU_TARGETS={gpu_targets}",
+        f"-DGPU_TARGETS={gpu_targets}",
+        f"-DCMAKE_PREFIX_PATH={rocm_path}",
+        f"-DSTRATA_HIP_FAST_BUILD={'ON' if fast_hip_build else 'OFF'}",
+        f"-DSTRATA_HOST_ZEN5={'ON' if znver5 else 'OFF'}",
+    ]
+    if cache_report.verified and cache_report.launcher_path:
+        cmd.extend(
+            [
+                f"-DCMAKE_C_COMPILER_LAUNCHER={cache_report.launcher_path}",
+                f"-DCMAKE_CXX_COMPILER_LAUNCHER={cache_report.launcher_path}",
+                f"-DCMAKE_HIP_COMPILER_LAUNCHER={cache_report.launcher_path}",
+            ]
+        )
+    if linker_flag:
+        cmd.extend(
+            [
+                f"-DCMAKE_EXE_LINKER_FLAGS={linker_flag}",
+                f"-DCMAKE_SHARED_LINKER_FLAGS={linker_flag}",
+            ]
+        )
+    cmd.extend(extra_cmake_args)
+    return cmd
+
+
+def build_compile_command(
+    *,
+    build_dir: Path,
+    jobs: int,
+    targets: Sequence[str],
+) -> list[str]:
+    cmd = ["cmake", "--build", str(build_dir), "-j", str(jobs)]
+    for target in targets:
+        cmd.extend(["--target", target])
+    return cmd
+
+
+def build_precheck_commands(
+    *,
+    repo_root: Path,
+    precheck_build_dir: Path,
+    generator: str,
+    jobs: int,
+    which: WhichFn = shutil.which,
+) -> tuple[list[list[str]], str]:
+    """Construct fast host-only pre-gate commands (Nemochonk host CTest + Lean 4 if installed)."""
+    cmds: list[list[str]] = []
+    nemochonk_src = repo_root / "engine" / "src" / "nemochonk"
+    if nemochonk_src.is_dir():
+        if not (precheck_build_dir / "CMakeCache.txt").is_file():
+            cmds.append(
+                [
+                    "cmake",
+                    "-S",
+                    str(nemochonk_src),
+                    "-B",
+                    str(precheck_build_dir),
+                    "-G",
+                    generator,
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-DNEMOCHONK_ENABLE_HIP=OFF",
+                    "-DNEMOCHONK_BUILD_CLI=OFF",
+                    "-DNEMOCHONK_BUILD_TESTS=ON",
+                ]
+            )
+        cmds.append(
+            [
+                "cmake",
+                "--build",
+                str(precheck_build_dir),
+                "-j",
+                str(jobs),
+                "--target",
+                "nemochonk_test_avx512_expert_dispatch",
+                "nemochonk_test_zen5_threadpool",
+                "nemochonk_test_quant_engine_bridge",
+                "nemochonk_test_cpu_backend",
+            ]
+        )
+        cmds.append(
+            [
+                "ctest",
+                "--test-dir",
+                str(precheck_build_dir),
+                "-R",
+                "avx512_expert_dispatch|zen5_threadpool|quant_engine_bridge|cpu_backend",
+                "--output-on-failure",
+            ]
+        )
+
+    lean_status = "skipped:no-lake-or-lean"
+    lean_proof = repo_root / "proofs" / "lean" / "StrataOptProofs.lean"
+    lake_exe = which("lake")
+    lean_exe = which("lean") or (
+        str(Path.home() / ".elan" / "bin" / "lean")
+        if (Path.home() / ".elan" / "bin" / "lean").is_file()
+        else None
+    )
+    if lean_proof.is_file():
+        if lake_exe and (repo_root / "proofs" / "lean" / "lakefile.lean").is_file():
+            cmds.append([lake_exe, "build", "--dir", str(repo_root / "proofs" / "lean")])
+            lean_status = "lake"
+        elif lean_exe:
+            cmds.append([lean_exe, str(lean_proof)])
+            lean_status = "lean"
+    return cmds, lean_status
+
+
+def sanitized_build_env(cache_report: CacheKeyReport) -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("HSA_OVERRIDE_GFX_VERSION", None)
+    env.pop("GPU_MAX_HW_QUEUES", None)
+    env["STRATA_CACHE_KEY_SHA256"] = cache_report.fingerprint_sha256
+    if cache_report.verified and cache_report.launcher == "ccache":
+        # Avoid empty CCACHE_EXTRAFILES path and bind ccache directly to the verified
+        # ROCm/HIP key (works identically for hipcc wrapper scripts and amdclang++).
+        env.pop("CCACHE_EXTRAFILES", None)
+        env["CCACHE_COMPILERCHECK"] = f"string:{cache_report.fingerprint_sha256}"
+    return env
+
+
+def validate_clean_target(target_dir: Path, repo_root: Path) -> str | None:
+    """Return an error reason if target_dir is unsafe to delete with --clean, else None."""
+    resolved = target_dir.resolve()
+    repo_resolved = repo_root.resolve()
+    home_resolved = Path.home().resolve()
+    if resolved == resolved.parent:
+        return f"refusing to delete filesystem root: {resolved}"
+    if resolved == home_resolved:
+        return f"refusing to delete home directory: {resolved}"
+    if resolved == repo_resolved or resolved in repo_resolved.parents:
+        return f"refusing to delete repository root or ancestor: {resolved}"
+    return None
+
+
+def read_cache_stamp(build_dir: Path) -> dict[str, Any] | None:
+    stamp_path = build_dir / CACHE_STAMP_FILENAME
+    if not stamp_path.is_file():
+        return None
+    try:
+        return json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def write_cache_stamp(build_dir: Path, cache_report: CacheKeyReport, generator: str, linker: str) -> None:
+    build_dir.mkdir(parents=True, exist_ok=True)
+    stamp = {
+        "fingerprint_sha256": cache_report.fingerprint_sha256,
+        "cache_mode": cache_report.cache_mode,
+        "generator": generator,
+        "linker": linker,
+        "recorded_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    (build_dir / CACHE_STAMP_FILENAME).write_text(
+        json.dumps(stamp, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def append_ledger_entry(ledger_path: Path, entry: dict[str, Any]) -> None:
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with ledger_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def format_summary(entry: dict[str, Any], ledger_path: Path | None) -> str:
+    mode_tag = "WARM" if entry["warm_build"] else "COLD"
+    if entry.get("clean_check"):
+        mode_tag = "CLEAN-CHECK"
+    if entry.get("dry_run"):
+        mode_tag = f"{mode_tag}/DRY-RUN"
+
+    delta = entry.get("ccache_delta")
+    if isinstance(delta, dict) and delta.get("hit_rate_pct") is not None:
+        hit_rate_str = f"{delta['hit_rate_pct']:.1f}% (+{delta['hits_delta']}h/{delta['misses_delta']}m)"
+    else:
+        hit_rate_str = "n/a"
+
+    recompiled = entry.get("object_files_recompiled", 0)
+    peak_rss = entry.get("host_peak_rss_mib", 0.0)
+    swap_delta = entry.get("swap_delta_kb")
+    swap_str = f"{swap_delta}kB" if swap_delta is not None else "n/a"
+
+    lines = [
+        f"[RX7800XT-FAST-BUILD] status={entry['status']} mode={mode_tag} commit={entry['git_commit']}",
+        f"  toolchain : generator={entry['generator']} linker={entry['linker']} cache={entry['cache_mode']} key={entry['cache_key_sha256'][:12]}",
+        f"  targets   : {', '.join(entry['targets']) if entry['targets'] else '<all>'}",
+        f"  timings   : precheck={entry['precheck_s']:.3f}s configure={entry['configure_s']:.3f}s build={entry['build_s']:.3f}s total={entry['total_s']:.3f}s",
+        f"  telemetry : recompiled={recompiled} ccache_hit_rate={hit_rate_str} peak_rss_mib={peak_rss:.2f} swap_delta={swap_str}",
+    ]
+    if ledger_path is not None:
+        lines.append(f"  ledger    : {ledger_path}")
+    return "\n".join(lines)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="rx7800xt_build_loop_timer.py",
+        description="RX 7800 XT (gfx1101, ROCm 10.2) fast incremental build loop & timing ledger.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Path to Strata repository root.",
+    )
+    parser.add_argument(
+        "--build-dir",
+        type=Path,
+        default=None,
+        help=f"Persistent build directory (default: <repo>/{DEFAULT_BUILD_DIR_NAME}).",
+    )
+    parser.add_argument(
+        "--rocm-path",
+        default=os.environ.get("ROCM_PATH", "/opt/rocm"),
+        help="ROCm installation root (default: $ROCM_PATH or /opt/rocm).",
+    )
+    parser.add_argument(
+        "--gpu-targets",
+        default=DEFAULT_GPU_TARGETS,
+        help=f"HIP/AMDGPU target architectures (default: {DEFAULT_GPU_TARGETS}).",
+    )
+    parser.add_argument(
+        "--build-type",
+        default=DEFAULT_BUILD_TYPE,
+        choices=("Release", "RelWithDebInfo", "Debug"),
+        help=f"CMake build type (default: {DEFAULT_BUILD_TYPE}).",
+    )
+    parser.add_argument(
+        "--target",
+        dest="targets",
+        action="append",
+        default=[],
+        help="Repeatable CMake build target (default: strata). Pass --all-targets to build all.",
+    )
+    parser.add_argument(
+        "--all-targets",
+        action="store_true",
+        help="Build all default CMake targets instead of target-scoped rebuilds.",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=os.cpu_count() or 8,
+        help="Parallel build jobs (default: nproc).",
+    )
+    parser.add_argument(
+        "--generator",
+        default=None,
+        help="Override CMake generator (default: auto-detect Ninja -> Unix Makefiles).",
+    )
+    parser.add_argument(
+        "--linker",
+        default=None,
+        choices=("mold", "lld", "default"),
+        help="Override linker selection (default: auto-detect mold -> lld -> default).",
+    )
+    parser.add_argument(
+        "--launcher",
+        default=None,
+        choices=("ccache", "sccache"),
+        help="Prefer a specific compiler cache launcher.",
+    )
+    parser.add_argument(
+        "--no-ccache",
+        action="store_true",
+        help="Disable compiler caching (ccache/sccache).",
+    )
+    parser.add_argument(
+        "--verify-cache-key",
+        action="store_true",
+        help="Compute and print the ROCm/HIP cache-key verification report and exit.",
+    )
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="Remove the build directory before configuring.",
+    )
+    parser.add_argument(
+        "--clean-check",
+        action="store_true",
+        help="Run a clean-build verification in an isolated <build-dir>-clean-check directory.",
+    )
+    parser.add_argument(
+        "--reconfigure",
+        action="store_true",
+        help="Force CMake reconfigure even when CMakeCache.txt and cache key match.",
+    )
+    parser.add_argument(
+        "--precheck",
+        action="store_true",
+        help="Run fast host-only CTest (Nemochonk) and Lean 4 proof check before GPU build.",
+    )
+    parser.add_argument(
+        "--precheck-dir",
+        type=Path,
+        default=None,
+        help="Host precheck build directory (default: <build-dir>-host-precheck).",
+    )
+    parser.add_argument(
+        "--znver5",
+        action="store_true",
+        help="Enable Zen 5 host tuning (STRATA_HOST_ZEN5=ON).",
+    )
+    parser.add_argument(
+        "--no-fast-hip-build",
+        action="store_true",
+        help="Disable STRATA_HIP_FAST_BUILD=ON (use for release-mode comparisons).",
+    )
+    parser.add_argument(
+        "--build-tests",
+        action="store_true",
+        help="Enable STRATA_BUILD_TESTS=ON (needed for targets like hip_pf_cover_test).",
+    )
+    parser.add_argument(
+        "--cmake-arg",
+        dest="extra_cmake_args",
+        action="append",
+        default=[],
+        help="Extra -D... argument passed verbatim to CMake configure (repeatable).",
+    )
+    parser.add_argument(
+        "--ledger",
+        type=Path,
+        default=None,
+        help=f"Path to JSONL timing ledger (default: <build-dir>/{DEFAULT_LEDGER_FILENAME}).",
+    )
+    parser.add_argument(
+        "--no-ledger",
+        action="store_true",
+        help="Do not append a record to the JSONL timing ledger.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned commands and write dry-run timing entry without running compilers.",
+    )
+    parser.add_argument(
+        "--hipcc-version-override",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    return parser
+
+
+def run_build_loop(
+    args: argparse.Namespace,
+    *,
+    which: WhichFn = shutil.which,
+    run_cmd: RunFn = subprocess.run,
+    meminfo_path: Path = Path("/proc/meminfo"),
+) -> tuple[int, dict[str, Any]]:
+    build_started_epoch = time.time()
+    t_total_start = time.monotonic()
+    repo_root = args.repo_root.resolve()
+    base_build_dir = (
+        args.build_dir.resolve() if args.build_dir else (repo_root / DEFAULT_BUILD_DIR_NAME)
+    )
+    active_build_dir = (
+        Path(f"{base_build_dir}-clean-check") if args.clean_check else base_build_dir
+    )
+    precheck_dir = (
+        args.precheck_dir.resolve()
+        if args.precheck_dir
+        else Path(f"{base_build_dir}-host-precheck")
+    )
+    ledger_path = (
+        None
+        if args.no_ledger
+        else (args.ledger.resolve() if args.ledger else (base_build_dir / DEFAULT_LEDGER_FILENAME))
+    )
+
+    generator = detect_generator(which=which, requested=args.generator)
+    linker_name, linker_flag = detect_fast_linker(
+        which=which, rocm_path=args.rocm_path, requested=args.linker
+    )
+
+    targets: list[str]
+    if args.all_targets:
+        targets = []
+    elif args.targets:
+        targets = list(args.targets)
+    else:
+        targets = list(DEFAULT_TARGETS)
+
+    fast_hip_build = not args.no_fast_hip_build
+    build_tests = args.build_tests or any("test" in t.lower() for t in targets)
+
+    if args.jobs < 1:
+        raise ValueError(f"--jobs must be >= 1 (got {args.jobs})")
+
+    extra_flags_for_key = list(args.extra_cmake_args)
+    extra_flags_for_key.append(f"FAST_HIP_BUILD={int(fast_hip_build)}")
+    extra_flags_for_key.append(f"ZNVER5={int(args.znver5)}")
+    extra_flags_for_key.append(f"BUILD_TESTS={int(build_tests)}")
+    extra_flags_for_key.append(f"LINKER={linker_name}")
+
+    cache_report = compute_and_verify_cache_key(
+        rocm_path=args.rocm_path,
+        gpu_targets=args.gpu_targets,
+        build_type=args.build_type,
+        extra_flags=extra_flags_for_key,
+        disable_cache=args.no_ccache,
+        preferred_launcher=args.launcher,
+        hipcc_version_override=args.hipcc_version_override,
+        which=which,
+        run_cmd=run_cmd,
+    )
+
+    if args.verify_cache_key:
+        print(json.dumps(cache_report.to_dict(), indent=2, sort_keys=True))
+        return (0 if cache_report.verified else 1), cache_report.to_dict()
+
+    git_commit = get_git_commit(repo_root, run_cmd=run_cmd)
+    existing_cache = (active_build_dir / "CMakeCache.txt").is_file()
+    existing_stamp = read_cache_stamp(active_build_dir)
+    stamp_matches = (
+        existing_stamp is not None
+        and existing_stamp.get("fingerprint_sha256") == cache_report.fingerprint_sha256
+        and existing_stamp.get("generator") == generator
+        and existing_stamp.get("linker") == linker_name
+    )
+    do_clean = bool(args.clean or args.clean_check)
+    warm_build = bool(existing_cache and not do_clean)
+    need_configure = bool(do_clean or args.reconfigure or not existing_cache or not stamp_matches)
+
+    env = sanitized_build_env(cache_report)
+    planned_commands: list[list[str]] = []
+
+    precheck_s = 0.0
+    configure_s = 0.0
+    build_s = 0.0
+    object_files_recompiled = 0
+    status = "dry_run" if args.dry_run else "ok"
+    lean_status = "disabled"
+
+    swap_before_kb = None if args.dry_run else read_swap_used_kb(meminfo_path)
+    ccache_stats_before = (
+        None
+        if (args.dry_run or not cache_report.verified)
+        else collect_cache_stats(cache_report.launcher, cache_report.launcher_path, run_cmd=run_cmd)
+    )
+
+    # Phase 1: Optional host-side pre-gate (before GPU/board build time).
+    if args.precheck:
+        pre_cmds, lean_status = build_precheck_commands(
+            repo_root=repo_root,
+            precheck_build_dir=precheck_dir,
+            generator=generator,
+            jobs=args.jobs,
+            which=which,
+        )
+        planned_commands.extend(pre_cmds)
+        if not args.dry_run:
+            t0 = time.monotonic()
+            for cmd in pre_cmds:
+                proc = run_cmd(cmd, env=env, check=False)
+                if proc.returncode != 0:
+                    precheck_s = round(time.monotonic() - t0, 4)
+                    status = "precheck_failed"
+                    break
+            else:
+                precheck_s = round(time.monotonic() - t0, 4)
+
+    # Phase 2: Clean (if requested) + CMake configure (skipped on matching warm builds).
+    if status in ("ok", "dry_run"):
+        if do_clean:
+            clean_err = validate_clean_target(active_build_dir, repo_root)
+            if clean_err is not None:
+                print(f"[ERROR] {clean_err}", file=sys.stderr)
+                status = "invalid_clean_target"
+            else:
+                planned_commands.append(["rm", "-rf", str(active_build_dir)])
+                if not args.dry_run and active_build_dir.exists():
+                    shutil.rmtree(active_build_dir)
+
+    if status in ("ok", "dry_run"):
+
+        if need_configure:
+            cfg_cmd = build_configure_command(
+                repo_root=repo_root,
+                build_dir=active_build_dir,
+                generator=generator,
+                linker_flag=linker_flag,
+                cache_report=cache_report,
+                rocm_path=args.rocm_path,
+                gpu_targets=args.gpu_targets,
+                build_type=args.build_type,
+                fast_hip_build=fast_hip_build,
+                znver5=args.znver5,
+                build_tests=build_tests,
+                extra_cmake_args=args.extra_cmake_args,
+            )
+            planned_commands.append(cfg_cmd)
+            if not args.dry_run:
+                t0 = time.monotonic()
+                proc = run_cmd(cfg_cmd, env=env, check=False)
+                configure_s = round(time.monotonic() - t0, 4)
+                if proc.returncode != 0:
+                    status = "configure_failed"
+                else:
+                    write_cache_stamp(active_build_dir, cache_report, generator, linker_name)
+
+    # Phase 3: Target-scoped build (capturing output to count recompiled translation units).
+    if status in ("ok", "dry_run"):
+        bld_cmd = build_compile_command(
+            build_dir=active_build_dir,
+            jobs=args.jobs,
+            targets=targets,
+        )
+        planned_commands.append(bld_cmd)
+        if not args.dry_run:
+            t0 = time.monotonic()
+            proc = run_cmd(
+                bld_cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            build_s = round(time.monotonic() - t0, 4)
+            if proc.stdout:
+                sys.stdout.write(proc.stdout)
+            if proc.stderr:
+                sys.stderr.write(proc.stderr)
+            object_files_recompiled = count_recompiled_objects(
+                f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            )
+            if proc.returncode != 0:
+                status = "build_failed"
+
+    ccache_stats_after = (
+        None
+        if (args.dry_run or not cache_report.verified)
+        else collect_cache_stats(cache_report.launcher, cache_report.launcher_path, run_cmd=run_cmd)
+    )
+    ccache_delta = compute_ccache_delta(ccache_stats_before, ccache_stats_after)
+
+    swap_after_kb = None if args.dry_run else read_swap_used_kb(meminfo_path)
+    swap_delta_kb = (
+        (swap_after_kb - swap_before_kb)
+        if (swap_before_kb is not None and swap_after_kb is not None)
+        else None
+    )
+    host_peak_rss_mib = get_children_peak_rss_mib()
+    target_binary_sizes_bytes = (
+        {} if args.dry_run else collect_target_binary_sizes(active_build_dir, targets)
+    )
+
+    build_finished_epoch = time.time()
+    total_s = round(time.monotonic() - t_total_start, 4)
+
+    last_build_meta_path: str | None = None
+    if status == "ok" and not args.dry_run:
+        meta_path = write_last_build_meta(
+            active_build_dir,
+            build_started_epoch=build_started_epoch,
+            build_finished_epoch=build_finished_epoch,
+            git_commit=git_commit,
+            targets=targets,
+            total_s=total_s,
+            warm_build=warm_build,
+            object_files_recompiled=object_files_recompiled,
+            target_binary_sizes_bytes=target_binary_sizes_bytes,
+        )
+        last_build_meta_path = str(meta_path)
+    elif not args.dry_run and status != "ok":
+        # Remove any stale handoff metadata so downstream board runners never consume
+        # timestamps from an older successful build after a failed build.
+        stale_meta = active_build_dir / LAST_BUILD_META_FILENAME
+        try:
+            if stale_meta.is_file():
+                stale_meta.unlink()
+        except OSError:
+            pass
+
+    entry: dict[str, Any] = {
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "git_commit": git_commit,
+        "dry_run": bool(args.dry_run),
+        "warm_build": warm_build,
+        "clean_check": bool(args.clean_check),
+        "build_dir": str(active_build_dir),
+        "generator": generator,
+        "linker": linker_name,
+        "cache_mode": cache_report.cache_mode,
+        "cache_key_sha256": cache_report.fingerprint_sha256,
+        "cache_key_verified": cache_report.verified,
+        "cache_key_reason": cache_report.reason,
+        "lean_precheck": lean_status,
+        "targets": targets,
+        "precheck_s": precheck_s,
+        "configure_s": configure_s,
+        "build_s": build_s,
+        "total_s": total_s,
+        "object_files_recompiled": object_files_recompiled,
+        "target_binary_sizes_bytes": target_binary_sizes_bytes,
+        "host_peak_rss_mib": host_peak_rss_mib,
+        "swap_delta_kb": swap_delta_kb,
+        "ccache_stats_before": ccache_stats_before,
+        "ccache_stats_after": ccache_stats_after,
+        "ccache_delta": ccache_delta,
+        "last_build_meta": last_build_meta_path,
+        "status": status,
+        "commands": planned_commands,
+    }
+
+    if ledger_path is not None:
+        append_ledger_entry(ledger_path, entry)
+
+    if args.dry_run:
+        for cmd in planned_commands:
+            print("[DRY-RUN]", shlex.join(cmd))
+    print(format_summary(entry, ledger_path))
+
+    rc = 0 if status in ("ok", "dry_run") else 1
+    return rc, entry
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    rc, _ = run_build_loop(args)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

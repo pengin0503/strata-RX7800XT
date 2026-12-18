@@ -235,8 +235,10 @@ class RunRecord:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "RunRecord":
-        switches_norm = {str(k): str(v) for k, v in (raw.get("switches") or {}).items() if v is not None}
-        env_norm = {str(k): str(v) for k, v in (raw.get("env") or {}).items() if v is not None}
+        raw_switches = raw.get("switches")
+        raw_env = raw.get("env")
+        switches_norm = {str(k): str(v) for k, v in raw_switches.items() if v is not None} if isinstance(raw_switches, Mapping) else {}
+        env_norm = {str(k): str(v) for k, v in raw_env.items() if v is not None} if isinstance(raw_env, Mapping) else {}
         if raw.get("gpu_max_hw_queues") is not None:
             val = str(raw["gpu_max_hw_queues"]).strip()
             if val:
@@ -846,10 +848,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.baseline or not args.candidates:
         ap.error("--baseline and --candidates are required unless --self-test is specified.")
 
-    fixed_baseline = load_run_record(args.baseline)
-    candidates = load_candidate_records(args.candidates)
-    ctest_results = load_ctest_results(args.ctest_json) if args.ctest_json else None
-    baseline_eval, candidate_evals = evaluate_against_fixed_baseline(fixed_baseline, candidates, check_process_env=args.check_live_env)
+    try:
+        fixed_baseline = load_run_record(args.baseline)
+        candidates = load_candidate_records(args.candidates)
+        ctest_results = load_ctest_results(args.ctest_json) if args.ctest_json else None
+        baseline_eval, candidate_evals = evaluate_against_fixed_baseline(fixed_baseline, candidates, check_process_env=args.check_live_env)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        sys.stderr.write(f"error: failed to load/evaluate ledger inputs: {exc}\n")
+        return 2
 
     ts = dt.datetime.now(dt.timezone.utc).isoformat()
     payload = build_ledger_payload(fixed_baseline, baseline_eval, candidate_evals, generated_at=ts, ctest_results=ctest_results, preset=args.preset)

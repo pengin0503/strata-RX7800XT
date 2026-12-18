@@ -1,9 +1,12 @@
 // src/q4lite/q4_loop.cu - see q4_loop.hpp.  Self-contained: a safetensors reader (BF16 -> fp32), the weights on the device and five small kernels.
 #include "q4_loop.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -34,10 +37,30 @@ struct Js {
         if (i >= s.size() || s[i] != '"') { ok = false; return r; }
         ++i;
         while (i < s.size() && s[i] != '"') { if (s[i] == '\\' && i + 1 < s.size()) ++i; r += s[i++]; }
+        if (i >= s.size()) { ok = false; return r; }
         ++i;
         return r;
     }
-    double num() { ws(); char* e = nullptr; const double v = std::strtod(s.c_str() + i, &e); if (e == s.c_str() + i) ok = false; i = e - s.c_str(); return v; }
+    uint64_t u64() {
+        ws();
+        if (i >= s.size() || s[i] < '0' || s[i] > '9') { ok = false; return 0; }
+        errno = 0;
+        char* e = nullptr;
+        const unsigned long long v = std::strtoull(s.c_str() + i, &e, 10);
+        if (errno == ERANGE || e == s.c_str() + i) { ok = false; return 0; }
+        i = static_cast<size_t>(e - s.c_str());
+        return static_cast<uint64_t>(v);
+    }
+    int64_t i64() {
+        ws();
+        if (i >= s.size()) { ok = false; return 0; }
+        errno = 0;
+        char* e = nullptr;
+        const long long v = std::strtoll(s.c_str() + i, &e, 10);
+        if (errno == ERANGE || e == s.c_str() + i) { ok = false; return 0; }
+        i = static_cast<size_t>(e - s.c_str());
+        return static_cast<int64_t>(v);
+    }
     void skip() {   // any value
         ws();
         if (i >= s.size()) { ok = false; return; }
@@ -80,8 +103,8 @@ bool read_header(std::ifstream& f, std::map<std::string, TInfo>& out, std::map<s
             const std::string k = j.str();
             j.lit(':');
             if (k == "dtype") t.dtype = j.str();
-            else if (k == "shape") { j.lit('['); if (!j.lit(']')) do { t.shape.push_back(static_cast<int64_t>(j.num())); } while (j.ok && j.lit(',')); j.lit(']'); }
-            else if (k == "data_offsets") { j.lit('['); t.a = static_cast<uint64_t>(j.num()); j.lit(','); t.b = static_cast<uint64_t>(j.num()); j.lit(']'); }
+            else if (k == "shape") { j.lit('['); if (!j.lit(']')) do { t.shape.push_back(j.i64()); } while (j.ok && j.lit(',')); j.lit(']'); }
+            else if (k == "data_offsets") { j.lit('['); t.a = j.u64(); j.lit(','); t.b = j.u64(); j.lit(']'); }
             else j.skip();
         } while (j.ok && j.lit(','));
         j.lit('}');
@@ -94,34 +117,15 @@ bool read_header(std::ifstream& f, std::map<std::string, TInfo>& out, std::map<s
 // ---- kernels
 template <int M>
 __device__ __forceinline__ float w32_shfl_xor_f32(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
-    const int x = __float_as_int(v);
-    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false));
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl_xor(v, M, 32);
-#else
-    return __shfl_xor_sync(0xffffffffu, v, M);
-#endif
+    return ::strata::core::wave32_shfl_xor_f32<M>(v);
 }
 
 __device__ __forceinline__ float w32_reduce_sum(float v) {
-    v += w32_shfl_xor_f32<16>(v);
-    v += w32_shfl_xor_f32<8>(v);
-    v += w32_shfl_xor_f32<4>(v);
-    v += w32_shfl_xor_f32<2>(v);
-    v += w32_shfl_xor_f32<1>(v);
-    return v;
+    return ::strata::core::wave32_reduce_sum_f32(v);
 }
 
 __device__ __forceinline__ float w32_broadcast_lane0(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
-    return __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(v)));
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl(v, 0, 32);
-#else
-    return __shfl_sync(0xffffffffu, v, 0);
-#endif
+    return ::strata::core::wave32_bcast_f32(v, 0);
 }
 
 __device__ __forceinline__ float block_sum(float v, float* sm) {
@@ -269,7 +273,8 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
     if (!read_header(f, T, meta, data0, err)) return false;
     if (meta.count("format") == 0 || meta["format"] != "strata_dual_coda_loop_v1") { err = "loop: " + path + " is not a strata_dual_coda_loop_v1 file"; return false; }
     int c0 = 0, c1 = 0, d0 = 0, d1 = 0;
-    if (std::sscanf(meta["core_layers"].c_str(), "%d..%d", &c0, &c1) != 2 || std::sscanf(meta["coda_layers"].c_str(), "%d..%d", &d0, &d1) != 2 || c0 < 0 || c1 < c0 || d1 < d0 || d0 != c1 + 1) {
+    if (std::sscanf(meta["core_layers"].c_str(), "%d..%d", &c0, &c1) != 2 || std::sscanf(meta["coda_layers"].c_str(), "%d..%d", &d0, &d1) != 2 ||
+        c0 < 0 || c1 < c0 || c1 >= n_layers || d0 != c1 + 1 || d1 < d0 || d1 >= n_layers) {
         err = "loop: the file's core_layers / coda_layers are missing or not adjacent";
         return false;
     }
@@ -285,11 +290,14 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
         const TInfo& t = it->second;
         uint64_t n = 1;
         for (int64_t d : t.shape) {
-            if (d <= 0) { err = "loop: invalid tensor shape for " + name; return false; }
+            if (d <= 0 || n > (std::numeric_limits<uint64_t>::max() / 2) / static_cast<uint64_t>(d)) { err = "loop: invalid tensor shape for " + name; return false; }
             n *= static_cast<uint64_t>(d);
         }
-        if (t.dtype != "BF16" || t.b < t.a || t.b - t.a != n * 2) { err = "loop: tensor " + name + " is not BF16 of the expected size"; return false; }
-        std::vector<uint16_t> raw(n);
+        if (t.dtype != "BF16" || t.b < t.a || t.b - t.a != n * 2 || t.a > std::numeric_limits<uint64_t>::max() - data0 || t.b > std::numeric_limits<uint64_t>::max() - data0) {
+            err = "loop: tensor " + name + " is not BF16 of the expected size";
+            return false;
+        }
+        std::vector<uint16_t> raw(static_cast<size_t>(n));
         f.seekg(static_cast<std::streamoff>(data0 + t.a));
         f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(n * 2));
         if (!f) { err = "loop: truncated data for " + name; return false; }
@@ -303,11 +311,16 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
     for (int i = 0; i < core_len; ++i) {
         const std::string p = "mixers." + std::to_string(core_start_ + i) + ".";
         std::vector<float> w1, a, b, g;
-        std::vector<int64_t> sa;
-        if (!get(p + "norm.weight", w1) || !get(p + "mix_a.weight", a, &sa) || !get(p + "mix_b.weight", b) || !get(p + "gate.weight", g)) return fail_load();
-        if (static_cast<int>(w1.size()) != hd || sa.size() != 2 || sa[1] != hd || static_cast<int>(g.size()) != hd) { err = "loop: mixer shape mismatch at layer " + std::to_string(core_start_ + i); return fail_load(); }
-        rank_mix_ = static_cast<int>(sa[0]);
-        if (rank_mix_ <= 0 || rank_mix_ > kMaxRank) { err = "loop: mixer rank out of range"; return fail_load(); }
+        std::vector<int64_t> sa, sb;
+        if (!get(p + "norm.weight", w1) || !get(p + "mix_a.weight", a, &sa) || !get(p + "mix_b.weight", b, &sb) || !get(p + "gate.weight", g)) return fail_load();
+        if (static_cast<int>(w1.size()) != hd || sa.size() != 2 || sa[1] != hd || sb.size() != 2 || sb[0] != hd || sb[1] != sa[0] || static_cast<int>(g.size()) != hd) {
+            err = "loop: mixer shape mismatch at layer " + std::to_string(core_start_ + i);
+            return fail_load();
+        }
+        const int layer_rank = static_cast<int>(sa[0]);
+        if (layer_rank <= 0 || layer_rank > kMaxRank) { err = "loop: mixer rank out of range"; return fail_load(); }
+        if (i == 0) rank_mix_ = layer_rank;
+        else if (layer_rank != rank_mix_) { err = "loop: mixer rank mismatch at layer " + std::to_string(core_start_ + i); return fail_load(); }
         for (float& v : w1) v += 1.0f;                           // rms_norm_f32(delta, 1 + norm)
         for (float& v : g) v = 1.0f / (1.0f + std::exp(-v));     // g = sigmoid(gate)
         mix_[i].norm1 = up(w1, err); mix_[i].a = up(a, err); mix_[i].b = up(b, err); mix_[i].gate = up(g, err);

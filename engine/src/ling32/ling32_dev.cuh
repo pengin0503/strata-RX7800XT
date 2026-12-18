@@ -2,6 +2,9 @@
 // and the S_K superblock row dot (4 / 5 / 6 / 8-bit codecs, Q8 or float activations).
 #pragma once
 #include "ling32_kernels.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/ptx_tc_primitives.cuh"
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <atomic>
@@ -14,39 +17,14 @@ namespace dev {
 
 constexpr float kNorm128 = 0.08838834764831845f;
 
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
 template <int MASK>
 __device__ __forceinline__ int wave32_xor_i32(int v) {
-    if constexpr (MASK == 16)
-        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else if constexpr (MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8)
-        return __builtin_amdgcn_update_dpp(v, v, 0x160 | MASK, 0xF, 0xF, false);
-    else
-        return __shfl_xor(v, MASK);
+    return ::strata::core::wave32_shfl_xor_i32<MASK>(v);
 }
 template <int MASK>
 __device__ __forceinline__ float wave32_xor_f32(float v) {
-    return __int_as_float(wave32_xor_i32<MASK>(__float_as_int(v)));
+    return ::strata::core::wave32_shfl_xor_f32<MASK>(v);
 }
-#elif defined(__HIP_DEVICE_COMPILE__)
-template <int MASK>
-__device__ __forceinline__ float wave32_xor_f32(float v) {
-    return __shfl_xor(v, MASK);
-}
-template <int MASK>
-__device__ __forceinline__ int wave32_xor_i32(int v) {
-    return __shfl_xor(v, MASK);
-}
-#else
-template <int MASK>
-__device__ __forceinline__ float wave32_xor_f32(float v) {
-    return __shfl_xor_sync(0xFFFFFFFFu, v, MASK);
-}
-template <int MASK>
-__device__ __forceinline__ int wave32_xor_i32(int v) {
-    return __shfl_xor_sync(0xFFFFFFFFu, v, MASK);
-}
-#endif
 
 // ------------------------------------------------------------------------------------------------ programmatic dependent launch (no-ops below sm_90 and in plain launches)
 __device__ __forceinline__ void pdl_trigger() {   // the next kernel of the stream may be scheduled as soon as every block of this grid has issued this (or finished)
@@ -182,8 +160,8 @@ __device__ __forceinline__ void row_dot(const uint8_t* rowp, int nsb, const void
             if constexpr (Q8) {
                 const Q8Blk& xb = aq[static_cast<size_t>(t0 + t) * (K >> 6) + sb * 4 + g];
                 const int x0 = *reinterpret_cast<const int*>(xb.qs + in_g), x1 = *reinterpret_cast<const int*>(xb.qs + in_g + 4);
-                int isum = __dp4a(static_cast<int>(w[0]), x0, 0);
-                isum = __dp4a(static_cast<int>(w[1]), x1, isum);
+                int isum = STRATA_DP4A(static_cast<int>(w[0]), x0, 0);
+                isum = STRATA_DP4A(static_cast<int>(w[1]), x1, isum);
                 if constexpr (CODE == 8) acc[t] += eff * xb.d * static_cast<float>(isum);
                 else acc[t] += eff * (xb.d * static_cast<float>(isum) - Sk<CODE>::kHalf * xb.s * 0.125f);
             } else {
@@ -239,8 +217,7 @@ __device__ __forceinline__ void q8_store_warp(const float v[4], int lane, Q8Blk*
 
 // ------------------------------------------------------------------------------------------------ tensor-core tile helpers
 __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
-    const __half2 h = __floats2half2_rn(a, b);
-    return *reinterpret_cast<const uint32_t*>(&h);
+    return ::strata::kernels::ptx::pack_half2_bits(a, b);
 }
 
 // Weight staging for the tensor-core kernels: the S_K superblock `sb` of 64 consecutive rows is copied into shared memory with 4-byte cp.async, consecutive lanes on consecutive
@@ -258,35 +235,16 @@ struct Stage {
 #endif
 };
 
-#if defined(STRATA_USE_HIP)
-// no cp.async on AMD: the 4-byte copy goes through a register (the loads of one stage_issue are all in flight before the first store waits); commit / wait are no-ops
-__device__ __forceinline__ void cp_async4(void* smem_dst, const void* gsrc) { *static_cast<uint32_t*>(smem_dst) = *static_cast<const uint32_t*>(gsrc); }
-__device__ __forceinline__ void cp_async_commit() {}
-template <int N>
-__device__ __forceinline__ void cp_async_wait() {}
-#else
-// cp.async exists from sm_80; on sm_75 (Turing) the 4-byte copy goes through a register like on AMD (commit / wait are no-ops; the stage loop is correct either way, only the overlap of the
-// copy with the arithmetic of the previous stage is lost)
 __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gsrc) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    *static_cast<uint32_t*>(smem_dst) = *static_cast<const uint32_t*>(gsrc);
-#else
-    const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(gsrc));
-#endif
+    ::strata::kernels::ptx::cp_async_4(smem_dst, gsrc);
 }
 __device__ __forceinline__ void cp_async_commit() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n" ::);
-#endif
+    ::strata::kernels::ptx::cp_async_commit();
 }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
-#endif
+    ::strata::kernels::ptx::cp_async_wait<N>();
 }
-#endif
 template <int CODE>
 __device__ __forceinline__ void stage_issue(uint8_t* stage, const uint8_t* wbase, int row0, int rows, int nsb, int sb, int tid) {
     constexpr int NW = Stage<CODE>::kNw, B = Stage<CODE>::kB;
@@ -354,25 +312,11 @@ __device__ __forceinline__ int wmma_row_of(int i, int lane) {
 // m16n8k16 exists from sm_80.  Turing (sm_75) has m16n8k8 only: the k16 step is two k8 steps on the same accumulators (A registers {a0, a1} and B register b0 carry k 0..7, {a2, a3} and b1
 // carry k 8..15 in the same fragment layout), fp32 accumulation.  ldmatrix exists from sm_75.  Volta (sm_70) has neither: its kernels are the WMMA ones (ling32_volta.cu); this path never runs there.
 __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#elif __CUDA_ARCH__ >= 750
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(b0));
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[2]), "r"(a[3]), "r"(b1));
-#endif
+    ::strata::kernels::ptx::mma_m16n8k16_f32_f16(c, a, b0, b1);
 }
 
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
-    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
-#endif
+    ::strata::kernels::ptx::ldmatrix_x4(r, p);
 }
 #endif
 #if !defined(STRATA_USE_HIP)

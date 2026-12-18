@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -62,6 +63,8 @@ namespace detail {
 struct JParser {
     const char* p;
     const char* end;
+    int depth = 0;
+    static constexpr int kMaxDepth = 256;
 
     void ws() {
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
@@ -111,6 +114,7 @@ struct JParser {
                                 else if (c >= 'A' && c <= 'F') lo |= static_cast<unsigned>(c - 'A' + 10);
                                 else throw std::runtime_error("JSON: bad surrogate hex");
                             }
+                            if (lo < 0xDC00u || lo > 0xDFFFu) throw std::runtime_error("JSON: invalid low surrogate");
                             cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
                         }
                         if (cp < 0x80u) {
@@ -142,6 +146,12 @@ struct JParser {
     }
 
     JVal parse_val() {
+        if (depth >= kMaxDepth) throw std::runtime_error("JSON: nesting too deep");
+        struct DepthGuard {
+            int& d;
+            explicit DepthGuard(int& ref) : d(ref) { ++d; }
+            ~DepthGuard() { --d; }
+        } guard{depth};
         char c = peek();
         if (c == '"') {
             JVal v;
@@ -195,18 +205,24 @@ struct JParser {
         if (c == '-' || (c >= '0' && c <= '9')) {
             const char* start = p;
             if (*p == '-') ++p;
+            const char* int_start = p;
             while (p < end && *p >= '0' && *p <= '9') ++p;
+            if (p == int_start) throw std::runtime_error("JSON: expected digit in number");
             bool flt = false;
             if (p < end && *p == '.') {
                 flt = true;
                 ++p;
+                const char* frac_start = p;
                 while (p < end && *p >= '0' && *p <= '9') ++p;
+                if (p == frac_start) throw std::runtime_error("JSON: expected digit after '.'");
             }
             if (p < end && (*p == 'e' || *p == 'E')) {
                 flt = true;
                 ++p;
                 if (p < end && (*p == '+' || *p == '-')) ++p;
+                const char* exp_start = p;
                 while (p < end && *p >= '0' && *p <= '9') ++p;
+                if (p == exp_start) throw std::runtime_error("JSON: expected digit in exponent");
             }
             std::string tok(start, p);
             JVal v;

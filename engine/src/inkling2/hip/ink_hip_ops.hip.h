@@ -51,10 +51,10 @@ __global__ void __launch_bounds__(256) k1_attn_res_mix(
     const float inv_sqrt_d = rsqrtf(static_cast<float>(D));
     const float* qv = queries + static_cast<size_t>(q) * D;
 
-    __shared__ float s_ss[8];
-    __shared__ float s_dot[8];
-    __shared__ float s_scores[16];
-    __shared__ float s_inv_rms[16];
+    __shared__ alignas(16) float s_ss[8];
+    __shared__ alignas(16) float s_dot[8];
+    __shared__ alignas(16) float s_scores[16];
+    __shared__ alignas(16) float s_inv_rms[16];
 
     // Pass 1: vectorized float4 loads + merged ss/dot reduction (2x fewer __syncthreads()!)
     const int d4 = D >> 2;
@@ -136,10 +136,10 @@ __global__ void __launch_bounds__(256) k1_attn_res_mix_norm_fused(
     const int d4 = D >> 2;
     const float4* qv4 = reinterpret_cast<const float4*>(query);
 
-    __shared__ float s_ss[8];
-    __shared__ float s_dot[8];
-    __shared__ float s_scores[16];
-    __shared__ float s_inv_rms[16];
+    __shared__ alignas(16) float s_ss[8];
+    __shared__ alignas(16) float s_dot[8];
+    __shared__ alignas(16) float s_scores[16];
+    __shared__ alignas(16) float s_inv_rms[16];
     __shared__ float s_out_inv;
 
     for (int s = 0; s < n_states; ++s) {
@@ -245,10 +245,10 @@ __global__ void __launch_bounds__(256) k1_attn_res_mix_multi(
     const float inv_sqrt_d = rsqrtf(static_cast<float>(D));
     const int d4 = D >> 2;
 
-    __shared__ float s_ss[8];
-    __shared__ float s_dot[NQ][8];
-    __shared__ float s_w[NQ][16];
-    __shared__ float s_ir[16];
+    __shared__ alignas(16) float s_ss[8];
+    __shared__ alignas(16) float s_dot[NQ][8];
+    __shared__ alignas(16) float s_w[NQ][16];
+    __shared__ alignas(16) float s_ir[16];
 
     for (int s = 0; s < n_states; ++s) {
         const float4* sv4 = reinterpret_cast<const float4*>(
@@ -345,7 +345,7 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_rms(
     const int lane = tid & 31;
     const float* c_row = cur + static_cast<size_t>(m) * D;
     const float* m_row = msg_base + (static_cast<size_t>(m) * msg_stride_ch + msg_ch) * D;
-    __shared__ float s_w[8];
+    __shared__ alignas(16) float s_w[8];
 
     float ssc = 0.0f, ssm = 0.0f;
     for (int d = tid; d < D; d += 256) {
@@ -523,7 +523,7 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_down_hiocc(
         }
     }
     const float wsum = wave32_sum(dot_c * inv_c + dot_m * inv_m);
-    __shared__ float s_w[8];
+    __shared__ alignas(16) float s_w[8];
     if (lane == 0) s_w[wave] = wsum;
     __syncthreads();
     if (tid == 0) {
@@ -548,7 +548,7 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_up(
     const int m = blockIdx.y;
     if (m >= M) return;
 
-    __shared__ float s_gate[64];
+    __shared__ alignas(16) float s_gate[64];
     if (static_cast<int>(threadIdx.x) < rank) s_gate[threadIdx.x] = gate_in[static_cast<size_t>(m) * rank + threadIdx.x];
     __syncthreads();
     if (d >= D) return;
@@ -799,7 +799,7 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_down_hiocc3(
         }
     }
     const float wsum = wave32_sum(dot_c * inv_c + dot_m * inv_m);
-    __shared__ float s_w[8];
+    __shared__ alignas(16) float s_w[8];
     if (lane == 0) s_w[wave] = wsum;
     __syncthreads();
     if (tid == 0) {
@@ -836,7 +836,7 @@ __global__ void __launch_bounds__(64) k1_loop_ctrl_up3(
     const int ch = blockIdx.z;
     if (m >= M || ch >= 3) return;
 
-    __shared__ float s_gate[64];
+    __shared__ alignas(16) float s_gate[64];
     if (static_cast<int>(threadIdx.x) < rank) {
         s_gate[threadIdx.x] = gate_in[(static_cast<size_t>(ch) * M + m) * rank + threadIdx.x];
     }
@@ -956,7 +956,7 @@ __global__ void __launch_bounds__(256) k_rms_norm_rows3(
         ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
     }
     ss = wave32_sum(ss);
-    __shared__ float s_w[8];
+    __shared__ alignas(16) float s_w[8];
     __shared__ float s_inv;
     if (lane == 0) s_w[wave] = ss;
     __syncthreads();
@@ -1051,8 +1051,8 @@ __global__ void __launch_bounds__(128) k1_loop_ctrl_down_wmma_fused(
     constexpr int BM = 64, BN = 64, BK = 64, LD = BK + 8;
     __shared__ alignas(16) uint16_t sX[BM * LD];   // 9,216 B
     __shared__ alignas(16) uint16_t sW[BN * LD];   // 9,216 B -> 18,432 B (18.0 KB!)
-    __shared__ float sInvC[BM];
-    __shared__ float sInvM[BM];
+    __shared__ alignas(16) float sInvC[BM];
+    __shared__ alignas(16) float sInvM[BM];
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -1372,7 +1372,7 @@ __global__ void __launch_bounds__(128) k2_head_l2_clip(
 
     float* xv = x + (static_cast<size_t>(m) * n_heads + h) * head_dim;
     const float* sc = scale ? (scale + static_cast<size_t>(h) * scale_head_stride) : nullptr;
-    __shared__ float s_wave[4];
+    __shared__ alignas(16) float s_wave[4];
     __shared__ float s_factor;
 
     float ss = 0.0f;
@@ -1500,7 +1500,7 @@ __global__ void __launch_bounds__(128) k2_qrkv_norm_clip_fused(
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    __shared__ float s_wave[4];
+    __shared__ alignas(16) float s_wave[4];
     __shared__ float s_fac;
 
     if (bx < n_head) {
@@ -1593,9 +1593,9 @@ __global__ void __launch_bounds__(128) k2_qrkv_kvstore_relpos_fused(
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    __shared__ float s_wave[4];
+    __shared__ alignas(16) float s_wave[4];
     __shared__ float s_fac;
-    __shared__ float s_r[32];
+    __shared__ alignas(16) float s_r[32];
 
     if (bx < n_head) {
         // Q head L2 clip + scale + optional tau
@@ -1739,7 +1739,7 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store(
     if constexpr (FP8_KV) {
         const int wave = tid >> 5;
         const int lane = tid & 31;
-        __shared__ float s_w[8];
+        __shared__ alignas(16) float s_w[8];
         __shared__ float s_inv_k, s_inv_v;
 
         float km = 0.0f, vm = 0.0f;
@@ -1867,7 +1867,7 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa(
     const float* __restrict__ v_scales,     // nullptr or [n_phys_pages, 64]
     float* __restrict__ O_out,              // [M, n_q_heads, 128]
     int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
-    __shared__ float s_e4m3[256];
+    __shared__ alignas(16) float s_e4m3[256];
     if constexpr (FP8_KV) {
         s_e4m3[threadIdx.x] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x));
         s_e4m3[threadIdx.x + 128] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x + 128));
@@ -1974,7 +1974,7 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_splitkv(
     const float* __restrict__ v_scales,
     float* __restrict__ O_out,
     int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
-    __shared__ float s_e4m3[256];
+    __shared__ alignas(16) float s_e4m3[256];
     if constexpr (FP8_KV) {
         s_e4m3[threadIdx.x] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x));
         s_e4m3[threadIdx.x + 128] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x + 128));
@@ -2050,8 +2050,8 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_splitkv(
     }
 
     // 1 single __syncthreads() to merge the 4 waves' online-softmax accumulators!
-    __shared__ float s_max[4];
-    __shared__ float s_sum[4];
+    __shared__ alignas(16) float s_max[4];
+    __shared__ alignas(16) float s_sum[4];
     __shared__ alignas(16) float4 s_o[4][32];
     if (lane == 0) { s_max[wave] = max_l; s_sum[wave] = sum_exp; }
     s_o[wave][lane] = make_float4(o0, o1, o2, o3);
@@ -2127,7 +2127,7 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
     const float* __restrict__ v_scales,
     float* __restrict__ partials,           // [M, n_q_heads, KSPLITS, 130]
     int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
-    __shared__ float s_e4m3[(FP8_KV && FDOT2) ? 1 : 256];
+    __shared__ alignas(16) float s_e4m3[(FP8_KV && FDOT2) ? 1 : 256];
     if constexpr (FP8_KV && !FDOT2) {
         s_e4m3[threadIdx.x] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x));
         __syncthreads();
@@ -2234,8 +2234,8 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
         max_l = new_max;
     }
 
-    __shared__ float s_max[8];
-    __shared__ float s_sum[8];
+    __shared__ alignas(16) float s_max[8];
+    __shared__ alignas(16) float s_sum[8];
     __shared__ alignas(16) float4 s_o[8][32];
     if (lane == 0) { s_max[wave] = max_l; s_sum[wave] = sum_exp; }
     s_o[wave][lane] = make_float4(o0, o1, o2, o3);
@@ -2282,7 +2282,7 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part_gqa(
     const float* __restrict__ v_scales,
     float* __restrict__ partials,           // [M, n_q_heads, KSPLITS, 130]
     int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
-    __shared__ float s_e4m3[256];
+    __shared__ alignas(16) float s_e4m3[256];
     if constexpr (FP8_KV) {
         s_e4m3[threadIdx.x] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x));
         __syncthreads();
@@ -2371,8 +2371,8 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part_gqa(
         }
     }
 
-    __shared__ float s_max[G][8];
-    __shared__ float s_sum[G][8];
+    __shared__ alignas(16) float s_max[G][8];
+    __shared__ alignas(16) float s_sum[G][8];
     __shared__ alignas(16) float4 s_o[G][8][32];
 #pragma unroll
     for (int g = 0; g < G; ++g) {
@@ -2419,7 +2419,7 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part_gqa_rows(
     int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
     // Same FP8 KV decode as k3_flash_splitkv_part_gqa (LDS e4m3 table, k / v unscaled, ks / vs applied with the scores),
     // so a row's partials are the one-token kernel's bits (the #6671 contract).
-    __shared__ float s_e4m3[256];
+    __shared__ alignas(16) float s_e4m3[256];
     if constexpr (FP8_KV) {
         s_e4m3[threadIdx.x] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x));
         __syncthreads();
@@ -2527,8 +2527,8 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part_gqa_rows(
         }
     }
 
-    __shared__ float s_max[G][8];
-    __shared__ float s_sum[G][8];
+    __shared__ alignas(16) float s_max[G][8];
+    __shared__ alignas(16) float s_sum[G][8];
     __shared__ alignas(16) float4 s_o[G][8][32];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -3137,10 +3137,10 @@ __global__ void __launch_bounds__(128) k4_moe_router_topk(
     const int wave = e >> 5;
     const int lane = e & 31;
 
-    __shared__ float s_prob[128];
-    __shared__ float s_wmax[4];
-    __shared__ int32_t s_wid[4];
-    __shared__ int32_t s_chosen[8];
+    __shared__ alignas(16) float s_prob[128];
+    __shared__ alignas(16) float s_wmax[4];
+    __shared__ alignas(16) int32_t s_wid[4];
+    __shared__ alignas(16) int32_t s_chosen[8];
 
     const float lg = logits[static_cast<size_t>(m) * 128 + e];
     // Inkling-2-Mini exact sigmoid router! (NaN-safe so top-K always picks K_top distinct experts!)
@@ -3210,10 +3210,10 @@ __global__ void __launch_bounds__(128) k4_moe_router_topk_f16(
         dst2[i] = make_uint2(h2_pack(v.x, v.y), h2_pack(v.z, v.w));
     }
 
-    __shared__ float s_prob[128];
-    __shared__ float s_wmax[4];
-    __shared__ int32_t s_wid[4];
-    __shared__ int32_t s_chosen[8];
+    __shared__ alignas(16) float s_prob[128];
+    __shared__ alignas(16) float s_wmax[4];
+    __shared__ alignas(16) int32_t s_wid[4];
+    __shared__ alignas(16) int32_t s_chosen[8];
 
     const float lg = logits[static_cast<size_t>(m) * 128 + e];
     float p = 1.0f / (1.0f + __expf(-lg));
@@ -3392,7 +3392,7 @@ __global__ void __launch_bounds__(256) k_vit_layernorm_f32(
     const int lane = tid & 31;
     const float* xr = x + static_cast<size_t>(row) * C;
     float* yr = out + static_cast<size_t>(row) * C;
-    __shared__ float s_wave[8];
+    __shared__ alignas(16) float s_wave[8];
     __shared__ float s_mean, s_inv;
 
     float sum = 0.0f;
@@ -3465,7 +3465,7 @@ __global__ void __launch_bounds__(256) k_rms_norm_rows(
     const int lane = tid & 31;
     const float* xr = x + static_cast<size_t>(r) * D;
     float* yr = out + static_cast<size_t>(r) * D;
-    __shared__ float s_w[8];
+    __shared__ alignas(16) float s_w[8];
     __shared__ float s_inv;
 
     if ((D & 3) == 0 && D <= 4096) {
@@ -3662,7 +3662,7 @@ __global__ void __launch_bounds__(256) k_embed_lookup(
     }
 
     const int tok = token_ids[b];
-    __shared__ float s_w[8];
+    __shared__ alignas(16) float s_w[8];
     __shared__ float s_inv;
     float ss = 0.0f;
 
@@ -4378,8 +4378,8 @@ __global__ void __launch_bounds__(256) k5_dspark_cand_argmax_stage1(
         }
     }
 
-    __shared__ float s_val[8];
-    __shared__ int32_t s_id[8];
+    __shared__ alignas(16) float s_val[8];
+    __shared__ alignas(16) int32_t s_id[8];
     if (lane == 0) { s_val[wave] = my_v; s_id[wave] = my_i; }
     __syncthreads();
     if (tid == 0) {
@@ -4431,7 +4431,7 @@ __global__ void __launch_bounds__(256) k_dspark_fuse_mix(
     const int lane = tid & 31;
     const size_t off = static_cast<size_t>(m) * D;
     float* dst = out + off;
-    __shared__ float s_w[8];
+    __shared__ alignas(16) float s_w[8];
     __shared__ float s_inv;
     float ss = 0.0f;
     for (int d = tid; d < D; d += 256) {
@@ -4555,8 +4555,8 @@ __global__ void __launch_bounds__(128) k_dspark_split_qkv_norm_rope(
     const int wave = tid >> 5;
     const int lane = tid & 31;
     float ss = wave32_sum(val * val);
-    __shared__ float s_w[4];
-    __shared__ float s_x[128];
+    __shared__ alignas(16) float s_w[4];
+    __shared__ alignas(16) float s_x[128];
     if (lane == 0) s_w[wave] = ss;
     __syncthreads();
     const int n_waves = (hd + 31) >> 5;
@@ -4714,7 +4714,7 @@ __global__ void __launch_bounds__(64) k_vit_full_attn(
     const float scale = rsqrtf(static_cast<float>(hd));
     const float qv = Q[(static_cast<size_t>(qi) * H + h) * hd + d] * scale;
 
-    __shared__ float s_w[2];
+    __shared__ alignas(16) float s_w[2];
     __shared__ float s_sc;
     float max_l = -1e30f;
     float sum_e = 0.0f;
@@ -4749,10 +4749,10 @@ __global__ void __launch_bounds__(256) k_vit_full_attn_tiled(
     const float* __restrict__ V,   // [S, H, 64]
     float* __restrict__ O,         // [S, H, 64]
     int S, int H) {
-    __shared__ float sQ[kVitTileQ][kVitTileHd + 1];
-    __shared__ float sK[kVitTileK][kVitTileHd + 1];
-    __shared__ float sV[kVitTileK][kVitTileHd];
-    __shared__ float sP[kVitTileQ][kVitTileK + 1];
+    __shared__ alignas(16) float sQ[kVitTileQ][kVitTileHd + 1];
+    __shared__ alignas(16) float sK[kVitTileK][kVitTileHd + 1];
+    __shared__ alignas(16) float sV[kVitTileK][kVitTileHd];
+    __shared__ alignas(16) float sP[kVitTileQ][kVitTileK + 1];
     __shared__ float sM[kVitTileQ], sL[kVitTileQ], sA[kVitTileQ];
     const int h = blockIdx.x;
     const int q0 = blockIdx.y * kVitTileQ;
@@ -4855,7 +4855,7 @@ __global__ void __launch_bounds__(256) k_vit_full_attn_tiled(
 // can be compared stage by stage with the one-token steps.  Block per row, 256 threads.
 __global__ void __launch_bounds__(256) k_dbg_hash_rows(const float* __restrict__ x, int D, unsigned long long* __restrict__ out,
                                                         int slot, int nslots) {
-    __shared__ unsigned long long sh[256];
+    __shared__ alignas(16) unsigned long long sh[256];
     const float* row = x + static_cast<size_t>(blockIdx.x) * D;
     unsigned long long acc = 0;
     for (int d = threadIdx.x; d < D; d += 256) {

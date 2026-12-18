@@ -103,7 +103,7 @@ __global__ void __launch_bounds__(128) k_kvq_qacc(
     if (kh >= n_kv) return;
     const int rep = n_q_heads / n_kv;
     const int n = kHeadDim;
-    __shared__ float s_q[128];
+    __shared__ alignas(16) float s_q[128];
     for (int r = 0; r < rows; ++r) {
         const int chunk = pos[r] / chunk_rows;
         const int slot = chunk & (ring - 1);
@@ -153,7 +153,7 @@ __global__ void __launch_bounds__(128) k_kvq_kcov(
     int nrows, int kh, double* __restrict__ cov, double* __restrict__ mean) {
     const int tid = threadIdx.x;
     const int n = kHeadDim;
-    __shared__ float s_row[128];
+    __shared__ alignas(16) float s_row[128];
     double* c = cov + static_cast<size_t>(kh) * n * n;
     double* mean_kh = mean + static_cast<size_t>(kh) * n;
     mean_kh[tid] = 0.0;
@@ -186,7 +186,7 @@ __global__ void __launch_bounds__(128) k_kvq_vmetric(
     const int n = kHeadDim;
     const int rep = n_q_heads / n_kv;
     const int q_dim = n_q_heads * n;
-    __shared__ double s_b[128];
+    __shared__ alignas(16) double s_b[128];
     double* m = metric + static_cast<size_t>(kh) * n * n;
     for (int i = tid; i < n; i += 128)
         for (int j = 0; j < n; ++j) m[i * n + j] = 0.0;
@@ -220,13 +220,13 @@ __global__ void __launch_bounds__(128) k_kvq_pack(
     int nrows, int kh, const uint8_t* __restrict__ table, uint8_t* __restrict__ packed) {
     const int tid = threadIdx.x;
     const int n = kHeadDim;
-    __shared__ half_t s_fwd[128 * 128];  // fwd[c][i], f16 table rows
-    __shared__ float s_mu[128];
-    __shared__ float s_step[128];
-    __shared__ uint8_t s_bits[128];
-    __shared__ int s_bit_off[129];
-    __shared__ float s_x[128];
-    __shared__ int8_t s_code[128];
+    __shared__ alignas(16) half_t s_fwd[128 * 128];  // fwd[c][i], f16 table rows
+    __shared__ alignas(16) float s_mu[128];
+    __shared__ alignas(16) float s_step[128];
+    __shared__ alignas(16) uint8_t s_bits[128];
+    __shared__ alignas(16) int s_bit_off[129];
+    __shared__ alignas(16) float s_x[128];
+    __shared__ alignas(16) int8_t s_code[128];
     const half_t* fwd = table_fwd(table);
     const half_t* mu = table_mu(table);
     const half_t* step = table_step(table);
@@ -299,8 +299,8 @@ __global__ void __launch_bounds__(128) k_kvq_prep_q(
     const int n = kHeadDim;
     const int rep = n_q_heads / n_kv;
     const uint8_t* tbl = tables + ((static_cast<size_t>(visit) * n_chunks_max + chunk) * n_kv + kh) * kTableStride;
-    __shared__ half_t s_mt[128 * 132];
-    __shared__ float s_mu[128];
+    __shared__ alignas(16) half_t s_mt[128 * 132];
+    __shared__ alignas(16) float s_mu[128];
     const half_t* mt = table_mt(tbl);
     const half_t* mu = table_mu(tbl);
     for (int idx = tid; idx < n * n; idx += 128) {
@@ -383,10 +383,10 @@ __global__ void __launch_bounds__(256) k_kvq_candidates(
     const int n = kHeadDim;
     const int rep = n_q_heads / n_kv;
     (void)n_kv;  // kept in the signature for the other decode kernels' shape
-    __shared__ float s_qt[4][128];
-    __shared__ float s_meta[16];
-    __shared__ float s_score[1024];
-    __shared__ int s_row[1024];
+    __shared__ alignas(16) float s_qt[4][128];
+    __shared__ alignas(16) float s_meta[16];
+    __shared__ alignas(16) float s_score[1024];
+    __shared__ alignas(16) int s_row[1024];
     const half_t* qd = qt + (((static_cast<size_t>(visit) * n_chunks_max + chunk) * n_kv + kh) * rep) * n;
     const float* md = meta + (((static_cast<size_t>(visit) * n_chunks_max + chunk) * n_kv + kh) * rep) * 2;
     for (int g = 0; g < rep; ++g) {
@@ -585,10 +585,10 @@ __global__ void __launch_bounds__(128) k_kvq_coarse(
     const uint16_t* voffs = table_offsets(tbl);
     // LDS: 4 waves x 16 rows x 136 halves (17.4 KB) + query tile (4.35 KB) +
     // scores (0.75 KB) + per-query accumulators (1.5 KB) + mt (33 KB) = ~57 KB.
-    __shared__ half_t s_k[4 * 16 * LDK];
-    __shared__ half_t s_qt[16 * LDK];
-    __shared__ float s_score[4][64];
-    __shared__ float s_acc[4][128];
+    __shared__ alignas(16) half_t s_k[4 * 16 * LDK];
+    __shared__ alignas(16) half_t s_qt[16 * LDK];
+    __shared__ alignas(16) float s_score[4][64];
+    __shared__ alignas(16) float s_acc[4][128];
     __shared__ float s_sum[4], s_max[4];
     const float* md = meta + (((static_cast<size_t>(visit) * n_chunks_max + chunk) * n_kv + kh) * rep) * 2;
     const half_t* qd = qt + (((static_cast<size_t>(visit) * n_chunks_max + chunk) * n_kv + kh) * rep) * n;

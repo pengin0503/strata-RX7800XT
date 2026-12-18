@@ -35,6 +35,16 @@
 #include <string_view>
 #include <vector>
 
+#if __has_include("strata/gfx1101/arch_and_mem.cuh")
+#include "strata/gfx1101/arch_and_mem.cuh"
+#include "strata/gfx1101/fast_math_asm.cuh"
+#include "strata/gfx1101/quant_cvt.cuh"
+#else
+#include "../../../include/strata/gfx1101/arch_and_mem.cuh"
+#include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#include "../../../include/strata/gfx1101/quant_cvt.cuh"
+#endif
+
 #if defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__) &&                          \
     __has_include("../../kernels/hip/gfx1101_fused_dequant_gemv.cuh") &&            \
     __has_include("../../kernels/hip/gfx1101_universal_wmma_prefill.cuh") &&        \
@@ -120,13 +130,7 @@ static_assert(kHybridLdsPadHalfs ==
 
 /// Exact gfx11* WMMA architecture match (handles ":sramecc-:xnack-" suffixes).
 inline bool is_gfx11_wmma_arch_name(std::string_view gcn) noexcept {
-  auto eq = [gcn](std::string_view target) noexcept {
-    if (gcn.size() < target.size()) return false;
-    if (gcn.substr(0, target.size()) != target) return false;
-    return gcn.size() == target.size() || gcn[target.size()] == ':';
-  };
-  return eq("gfx1100") || eq("gfx1101") || eq("gfx1102") || eq("gfx1103") || eq("gfx1150") ||
-         eq("gfx1151");
+  return strata::gfx1101::isa::is_gfx11_wmma_arch(gcn);
 }
 
 // ============================================================================
@@ -613,86 +617,11 @@ struct InlineQuantKvAttnConfig {
 // --- 5a. Exact IEEE-754 FP16 & OCP FP8 E4M3FN Scalar Conversion Helpers ---
 
 inline uint16_t f32_to_f16_bits(float value) noexcept {
-  const uint32_t bits = std::bit_cast<uint32_t>(value);
-  const uint32_t sign = (bits >> 16U) & 0x8000U;
-  const uint32_t abs_bits = bits & 0x7FFFFFFFU;
-
-  if (abs_bits >= 0x7F800000U) {
-    // Inf or NaN
-    if (abs_bits > 0x7F800000U) {
-      return static_cast<uint16_t>(sign | 0x7E00U | ((bits >> 13U) & 0x01FFU));
-    }
-    return static_cast<uint16_t>(sign | 0x7C00U);
-  }
-  if (abs_bits >= 0x477FE000U) {
-    // Overflow to +/- Inf (round-to-nearest-even boundary at 65520.0f)
-    if (abs_bits >= 0x47800000U) {
-      return static_cast<uint16_t>(sign | 0x7C00U);
-    }
-  }
-  const int32_t exp = static_cast<int32_t>((abs_bits >> 23U) & 0xFFU) - 127;
-  uint32_t mant = abs_bits & 0x007FFFFFU;
-
-  if (exp < -24) {
-    return static_cast<uint16_t>(sign);
-  }
-  if (exp < -14) {
-    // Subnormal FP16
-    const uint32_t shift = static_cast<uint32_t>(-14 - exp);
-    const uint32_t full_mant = 0x00800000U | mant;
-    const uint32_t half_lsb = 1U << (shift + 12U);
-    const uint32_t rem_mask = (1U << (shift + 13U)) - 1U;
-    uint32_t sub = full_mant >> (shift + 13U);
-    const uint32_t rem = full_mant & rem_mask;
-    if (rem > half_lsb || (rem == half_lsb && (sub & 1U) != 0U)) {
-      ++sub;
-    }
-    return static_cast<uint16_t>(sign | sub);
-  }
-  if (exp > 15) {
-    return static_cast<uint16_t>(sign | 0x7C00U);
-  }
-  uint32_t h_exp = static_cast<uint32_t>(exp + 15);
-  uint32_t h_mant = mant >> 13U;
-  const uint32_t rem = mant & 0x1FFFU;
-  if (rem > 0x1000U || (rem == 0x1000U && (h_mant & 1U) != 0U)) {
-    ++h_mant;
-    if (h_mant == 0x0400U) {
-      h_mant = 0U;
-      ++h_exp;
-      if (h_exp >= 31U) {
-        return static_cast<uint16_t>(sign | 0x7C00U);
-      }
-    }
-  }
-  return static_cast<uint16_t>(sign | (h_exp << 10U) | h_mant);
+  return strata::gfx1101::cvt::f32_to_f16_rne(value);
 }
 
 inline float f16_bits_to_f32(uint16_t h) noexcept {
-  const uint32_t sign = static_cast<uint32_t>(h & 0x8000U) << 16U;
-  const uint32_t exp = static_cast<uint32_t>((h >> 10U) & 0x1FU);
-  const uint32_t mant = static_cast<uint32_t>(h & 0x03FFU);
-
-  uint32_t fbits = 0U;
-  if (exp == 0U) {
-    if (mant == 0U) {
-      fbits = sign;
-    } else {
-      uint32_t m = mant;
-      int32_t e = -14;
-      while ((m & 0x0400U) == 0U) {
-        m <<= 1U;
-        --e;
-      }
-      m &= 0x03FFU;
-      fbits = sign | (static_cast<uint32_t>(e + 127) << 23U) | (m << 13U);
-    }
-  } else if (exp == 31U) {
-    fbits = sign | 0x7F800000U | (mant << 13U);
-  } else {
-    fbits = sign | ((exp + 112U) << 23U) | (mant << 13U);
-  }
-  return std::bit_cast<float>(fbits);
+  return strata::gfx1101::cvt::f16_to_f32(h);
 }
 
 inline float round_f32_to_f16_value(float x) noexcept {
@@ -706,74 +635,12 @@ inline uint8_t f32_to_f8_e4m3(float value) noexcept {
   if (!std::isfinite(value)) {
     return std::signbit(value) ? 0xFFU : 0x7FU;
   }
-  const uint8_t sign = std::signbit(value) ? 0x80U : 0x00U;
-  float ax = std::fabs(value);
-  if (ax > kFp8E4M3MaxFinite) {
-    ax = kFp8E4M3MaxFinite;
-  }
-  if (ax == 0.0f) {
-    return sign;
-  }
-
-  const uint32_t bits = std::bit_cast<uint32_t>(ax);
-  const int32_t exp = static_cast<int32_t>((bits >> 23U) & 0xFFU) - 127;
-  const uint32_t mant = bits & 0x007FFFFFU;
-
-  if (exp < -9) {
-    return sign;
-  }
-  if (exp < -6) {
-    // Subnormal E4M3: value = (sub / 8) * 2^-6 = sub * 2^-9
-    const uint32_t shift = static_cast<uint32_t>(-6 - exp);
-    const uint32_t full_mant = 0x00800000U | mant;
-    const uint32_t rshift = shift + 20U;
-    uint32_t sub = full_mant >> rshift;
-    const uint32_t rem = full_mant & ((1U << rshift) - 1U);
-    const uint32_t half = 1U << (rshift - 1U);
-    if (rem > half || (rem == half && (sub & 1U) != 0U)) {
-      ++sub;
-    }
-    if (sub >= 8U) {
-      return static_cast<uint8_t>(sign | 0x08U);  // smallest normal (exp=1, mant=0)
-    }
-    return static_cast<uint8_t>(sign | static_cast<uint8_t>(sub));
-  }
-
-  uint32_t e4 = static_cast<uint32_t>(exp + 7);
-  uint32_t m3 = mant >> 20U;
-  const uint32_t rem = mant & 0xFFFFFU;
-  if (rem > 0x80000U || (rem == 0x80000U && (m3 & 1U) != 0U)) {
-    ++m3;
-    if (m3 == 8U) {
-      m3 = 0U;
-      ++e4;
-    }
-  }
-  if (e4 > 15U || (e4 == 15U && m3 >= 7U)) {
-    // Clamp to max finite 448.0f (exp=15, mant=6 -> 0x7E)
-    return static_cast<uint8_t>(sign | 0x7EU);
-  }
-  return static_cast<uint8_t>(sign | static_cast<uint8_t>((e4 << 3U) | m3));
+  return strata::gfx1101::cvt::f32_to_fp8_e4m3fn(value);
 }
 
 inline float f8_e4m3_to_f32(uint8_t code) noexcept {
-  const uint32_t sign = (static_cast<uint32_t>(code) & 0x80U) << 24U;
-  const uint32_t exp = (static_cast<uint32_t>(code) >> 3U) & 0x0FU;
-  const uint32_t mant = static_cast<uint32_t>(code) & 0x07U;
-
-  if (exp == 15U && mant == 7U) {
-    return 0.0f;
-  }
-  if (exp == 0U) {
-    if (mant == 0U) {
-      return std::bit_cast<float>(sign);
-    }
-    const float mag = static_cast<float>(mant) * (1.0f / 512.0f);  // mant * 2^-9
-    return (sign != 0U) ? -mag : mag;
-  }
-  const uint32_t f_exp = (exp + 120U) << 23U;  // exp - 7 + 127 = exp + 120
-  const uint32_t f_mant = mant << 20U;
-  return std::bit_cast<float>(sign | f_exp | f_mant);
+  return strata::gfx1101::math::sanitize_finite_f32(
+      strata::gfx1101::cvt::fp8_e4m3fn_to_f32(code));
 }
 
 // --- 5b. Binary-Compatible Quantized KV Block Layouts (32-Element Blocks) ---

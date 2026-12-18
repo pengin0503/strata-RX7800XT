@@ -38,9 +38,9 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sf4_i8_n8(
 
     __shared__ alignas(16) int8_t sXq[BM * LDI];   //  2,560 B
     __shared__ alignas(16) int8_t sWq[BN * LDI];   // 10,240 B
-    __shared__ float sXd[BM * 4];                  //    512 B
-    __shared__ float sWs[BN * 4];                  //  2,048 B
-    __shared__ int32_t sTok[BM];                   //    128 B -> 15.1 KB
+    __shared__ alignas(16) float sXd[BM * 4];                  //    512 B
+    __shared__ alignas(16) float sWs[BN * 4];                  //  2,048 B
+    __shared__ alignas(16) int32_t sTok[BM];                   //    128 B -> 15.1 KB
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;   // 0..7: columns wave * 16 .. wave * 16 + 15 of the 128-column tile
@@ -190,8 +190,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sf4_i8_n8(
 
     __shared__ alignas(16) int8_t sXq[BM * LDI];
     __shared__ alignas(16) int8_t sWq[BN * LDI];
-    __shared__ float sXd[BM * 4];
-    __shared__ float sWs[BN * 4];
+    __shared__ alignas(16) float sXd[BM * 4];
+    __shared__ alignas(16) float sWs[BN * 4];
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;

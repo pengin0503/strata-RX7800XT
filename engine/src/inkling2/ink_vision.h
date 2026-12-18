@@ -15,6 +15,11 @@
 #include "ink_batch.h"
 #include "ink_json.h"
 #include "ink_safetensors_loader.h"
+#if __has_include("strata/common/serve_line_protocol.hpp")
+#include "strata/common/serve_line_protocol.hpp"
+#else
+#include "../../include/strata/common/serve_line_protocol.hpp"
+#endif
 #include "strata/artifact/strata_reader.hpp"
 
 #ifdef INKLING_DEFINE_STBI
@@ -83,18 +88,7 @@ struct ImageRec {
 };
 
 inline std::string pct_decode(const std::string& s) {
-    std::string o;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size() &&
-            std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
-            std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
-            o += static_cast<char>(std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16));
-            i += 2;
-        } else {
-            o += s[i];
-        }
-    }
-    return o;
+    return strata::common::pct_decode(s);
 }
 
 // Probe Inkling-2-Mini-Vision.strata OR HF safetensors (model.visual.*) without loading weights into RAM/VRAM
@@ -105,7 +99,7 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
         std::error_code ec;
         const bool is_st = fs::is_directory(path, ec) ||
             (path.size() >= 12 && path.substr(path.size() - 12) == ".safetensors") ||
-            (path.size() >= 29 && path.substr(path.size() - 29) == "model.safetensors.index.json");
+            (path.size() >= 28 && path.substr(path.size() - 28) == "model.safetensors.index.json");
         if (is_st) {
             std::string base_dir = path;
             std::vector<std::string> shards;
@@ -164,7 +158,7 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
                         if (const JVal* v = vc->get("text_hidden_size")) c.out_hidden = static_cast<int>(v->i());
                         if (const JVal* v = vc->get("layer_norm_eps")) c.ln_eps = static_cast<float>(v->f());
                         if (const JVal* v = vc->get("mlp_ratio")) c.inter = static_cast<int>(c.hidden * v->f());
-                        c.head_dim = c.hidden / c.heads;
+                        if (c.heads > 0) c.head_dim = c.hidden / c.heads;
                     }
                 } catch (...) {}
             }
@@ -230,7 +224,7 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
             if (const JVal* v = vc->get("text_hidden_size")) c.out_hidden = static_cast<int>(v->i());
             if (const JVal* v = vc->get("layer_norm_eps")) c.ln_eps = static_cast<float>(v->f());
             if (const JVal* v = vc->get("mlp_ratio")) c.inter = static_cast<int>(c.hidden * v->f());
-            c.head_dim = c.hidden / c.heads;
+            if (c.heads > 0) c.head_dim = c.hidden / c.heads;
         }
         for (const JVal& t : m.at("tensors").a) {
             VitTensor vt;

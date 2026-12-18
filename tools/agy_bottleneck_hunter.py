@@ -197,7 +197,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true", help="Run with realistic RX 7800 XT sample trace")
     p.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = p.parse_args(argv)
-    csv_text = args.rocprof_csv.read_text(encoding="utf-8-sig") if (args.rocprof_csv and not args.dry_run) else sample_dry_run_csv()
+    if args.rocprof_csv and not args.dry_run:
+        try:
+            csv_text = args.rocprof_csv.read_text(encoding="utf-8-sig")
+        except OSError as exc:
+            sys.stderr.write(f"error: failed to read rocprof CSV {args.rocprof_csv}: {exc}\n")
+            return 2
+    else:
+        csv_text = sample_dry_run_csv()
     res = analyze_bottlenecks(parse_rocprof_csv(csv_text, rounds=args.rounds))
     sys.stdout.write(json.dumps(res, indent=2, ensure_ascii=False) + "\n" if args.format == "json" else render_markdown(res))
     return 0

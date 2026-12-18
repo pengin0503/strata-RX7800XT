@@ -63,11 +63,7 @@ __device__ __forceinline__ void w32_argmax_step(float& mv, int& mi) {
 }
 
 __device__ __forceinline__ void w32_reduce_argmax(float& mv, int& mi) {
-    w32_argmax_step<16>(mv, mi);
-    w32_argmax_step<8>(mv, mi);
-    w32_argmax_step<4>(mv, mi);
-    w32_argmax_step<2>(mv, mi);
-    w32_argmax_step<1>(mv, mi);
+    ::strata::core::wave32_reduce_argmax_f32(mv, mi);
 }
 
 __device__ __forceinline__ void w32_reduce_argmax8(float& mv, int& mi) {

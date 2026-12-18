@@ -20,30 +20,21 @@
 
 namespace strata::inkling2::hip {
 
-// ---- Dynamic environment flag helpers (zero static caching) ----
+// ---- Dynamic environment flag helpers (delegated to strata::platform, zero static caching) ----
 inline bool env_is_set(const char* name) noexcept {
-    return std::getenv(name) != nullptr;
+    return strata::platform::env_flag(name, false);
 }
 inline bool env_eq1(const char* name) noexcept {
-    const char* e = std::getenv(name);
-    return e != nullptr && e[0] == '1' && e[1] == '\0';
+    return strata::platform::parse_env_int(name, 0) == 1;
 }
 inline bool env_eq0(const char* name) noexcept {
-    const char* e = std::getenv(name);
-    return e != nullptr && e[0] == '0' && e[1] == '\0';
+    return strata::platform::parse_env_int(name, 1) == 0;
 }
 inline bool env_bool(const char* name, bool def) noexcept {
-    const char* e = std::getenv(name);
-    return (e && *e) ? (e[0] != '0') : def;
+    return strata::platform::env_bool(name, def);
 }
 inline int env_int(const char* name, int def) noexcept {
-    const char* e = std::getenv(name);
-    if (!e || !*e) return def;
-    errno = 0;
-    char* end = nullptr;
-    const long v = std::strtol(e, &end, 10);
-    if (end == e || errno == ERANGE || v < INT_MIN || v > INT_MAX) return def;
-    return static_cast<int>(v);
+    return strata::platform::parse_env_int(name, def);
 }
 inline double env_double(const char* name, double def) noexcept {
     const char* e = std::getenv(name);
@@ -55,51 +46,38 @@ inline double env_double(const char* name, double def) noexcept {
     return v;
 }
 
-// ---- Shared Wave32 sub-warp & argmax reductions (KLD=0 exact shuffle order) ----
+// ---- Shared Wave32 sub-warp & argmax reductions (delegated to strata::core / strata::gfx1101::wave32, KLD=0 order) ----
 __device__ __forceinline__ float wave4_max(float v) {
-    v = fmaxf(v, __shfl_xor(v, 1, 32));
-    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, strata::core::wave32_shfl_xor_f32<1>(v));
+    v = fmaxf(v, strata::core::wave32_shfl_xor_f32<2>(v));
     return v;
 }
 __device__ __forceinline__ float wave4_sum(float v) {
-    v += __shfl_xor(v, 1, 32);
-    v += __shfl_xor(v, 2, 32);
-    return v;
+    return strata::gfx1101::wave32::reduce_sum_f32<4, strata::gfx1101::wave32::ReduceOrder::Asc>(v);
 }
 __device__ __forceinline__ float wave16_max(float v) {
-    v = fmaxf(v, __shfl_xor(v, 1, 32));
-    v = fmaxf(v, __shfl_xor(v, 2, 32));
-    v = fmaxf(v, __shfl_xor(v, 4, 32));
-    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, strata::core::wave32_shfl_xor_f32<1>(v));
+    v = fmaxf(v, strata::core::wave32_shfl_xor_f32<2>(v));
+    v = fmaxf(v, strata::core::wave32_shfl_xor_f32<4>(v));
+    v = fmaxf(v, strata::core::wave32_shfl_xor_f32<8>(v));
     return v;
 }
 __device__ __forceinline__ float wave16_max_desc(float v) {
-    v = fmaxf(v, __shfl_xor(v, 8, 32));
-    v = fmaxf(v, __shfl_xor(v, 4, 32));
-    v = fmaxf(v, __shfl_xor(v, 2, 32));
-    v = fmaxf(v, __shfl_xor(v, 1, 32));
-    return v;
+    return strata::core::wave16_reduce_max_f32(v);
 }
 __device__ __forceinline__ float wave16_sum_desc(float v) {
-    v += __shfl_xor(v, 8, 32);
-    v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 2, 32);
-    v += __shfl_xor(v, 1, 32);
-    return v;
+    return strata::core::wave16_reduce_sum_f32(v);
 }
 __device__ __forceinline__ float wave16_even_max(float v) {
-    v = fmaxf(v, __shfl_xor(v, 2, 32));
-    v = fmaxf(v, __shfl_xor(v, 4, 32));
-    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, strata::core::wave32_shfl_xor_f32<2>(v));
+    v = fmaxf(v, strata::core::wave32_shfl_xor_f32<4>(v));
+    v = fmaxf(v, strata::core::wave32_shfl_xor_f32<8>(v));
     return v;
 }
 __device__ __forceinline__ void wave32_argmax(float& bv, int32_t& bi) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor(bv, off, 32);
-        const int32_t oi = __shfl_xor(bi, off, 32);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-    }
+    int idx = static_cast<int>(bi);
+    strata::core::wave32_reduce_argmax_f32(bv, idx);
+    bi = static_cast<int32_t>(idx);
 }
 
 // Wire code_ids matching strata::quant::sk::SkCode
@@ -1181,8 +1159,8 @@ __global__ void __launch_bounds__(128) k_sf4_wmma_i8_gfx12(
 
     __shared__ alignas(16) int8_t sXq[BM * LD];
     __shared__ alignas(16) int8_t sWq[BN * LD];
-    __shared__ float sXd[BM];
-    __shared__ float sWs[BN];
+    __shared__ alignas(16) float sXd[BM];
+    __shared__ alignas(16) float sWs[BN];
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -1315,8 +1293,8 @@ __global__ void __launch_bounds__(128) k_sf4_sdot4_tiled(
     // 128 threads = 4 waves, each thread computes TM x TN outputs over K in 16-element blocks using sdot4_i32!
     __shared__ alignas(16) int sXq[BM * 4];  // [BM][4 int32 = 16 int8]
     __shared__ alignas(16) int sWq[BN * 4];  // [BN][4 int32 = 16 int8]
-    __shared__ float sXd[BM];
-    __shared__ float sWs[BN];
+    __shared__ alignas(16) float sXd[BM];
+    __shared__ alignas(16) float sWs[BN];
 
     const int tid = threadIdx.x;
     const int m_blk = blockIdx.y * BM;
@@ -1429,7 +1407,7 @@ __global__ void __launch_bounds__(256) k_mx8_gemv(
     const half_t* __restrict__ X,
     float* __restrict__ Y,
     int M, int N, int K) {
-    __shared__ half_t s_e4m3[256];
+    __shared__ alignas(16) half_t s_e4m3[256];
     s_e4m3[threadIdx.x] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x)));
     __syncthreads();
 
@@ -1497,7 +1475,7 @@ __global__ void __launch_bounds__(128) k_mx8_wmma_f16(
 
     __shared__ alignas(16) half_t sX[BM * LD];
     __shared__ alignas(16) half_t sW[BN * LD];
-    __shared__ half_t s_e4m3[256];
+    __shared__ alignas(16) half_t s_e4m3[256];
 
     const int tid = threadIdx.x;
     s_e4m3[tid]       = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(tid)));
@@ -1603,7 +1581,7 @@ __global__ void __launch_bounds__(128) k_mx8_fdot2_tiled(
     constexpr int BK = 32;
     __shared__ alignas(16) half_t sX[BM * BK];
     __shared__ alignas(16) half_t sW[BN * BK];
-    __shared__ half_t s_e4m3[256];
+    __shared__ alignas(16) half_t s_e4m3[256];
 
     const int tid = threadIdx.x;
     s_e4m3[tid]       = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(tid)));
@@ -2206,7 +2184,7 @@ __global__ void __launch_bounds__(256) k_f32_gemv_hiocc(
         acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc))));
     }
     acc = wave32_sum(acc);
-    __shared__ float s_w[8];
+    __shared__ alignas(16) float s_w[8];
     if (lane == 0) s_w[wave] = acc;
     __syncthreads();
     if (tid == 0) {
@@ -3433,7 +3411,7 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
     float acc = 0.0f;
 
     __shared__ alignas(16) half_t sX[2304];  // 4,608 B
-    __shared__ half_t s_e4m3[256];           //   512 B
+    __shared__ alignas(16) half_t s_e4m3[256];           //   512 B
     __shared__ union {
         struct { uint32_t pair[256]; float sc[256]; } sf4;
         uint2    iq3s[512];                  // 4,096 B (pre-converted half2 IQ3_S grid LUT!)
@@ -3820,7 +3798,7 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
     }
 
     const float val = wave32_sum(acc);
-    __shared__ float s_gu[8];
+    __shared__ alignas(16) float s_gu[8];
     if (lane == 0) s_gu[wave] = val;
     __syncthreads();
     if (lane == 0 && (wave & 1) == 0) {
@@ -3995,9 +3973,9 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(R > 1 
     const half_t* xrow = X_f16 + static_cast<size_t>(b) * D;
 
     __shared__ alignas(16) half_t sX[2304];
-    __shared__ half_t s_e4m3[256];
-    __shared__ uint32_t s_sf4_pair[256];
-    __shared__ float s_sf4_sc[256];
+    __shared__ alignas(16) half_t s_e4m3[256];
+    __shared__ alignas(16) uint32_t s_sf4_pair[256];
+    __shared__ alignas(16) float s_sf4_sc[256];
     {
         const uint4* x8 = reinterpret_cast<const uint4*>(xrow);
         uint4* sx8 = reinterpret_cast<uint4*>(sX);
@@ -4037,7 +4015,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(R > 1 
             break;
     }
 
-    __shared__ float s_gu[8 * R];
+    __shared__ alignas(16) float s_gu[8 * R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const float val = wave32_sum(accs[r]);
@@ -4112,7 +4090,7 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
 
     const half_t* arow = act_in + static_cast<size_t>(slot_k) * inter;
     __shared__ alignas(16) half_t sA[1152];  // 2,304 B (covers Inkling-2-Mini inter=1152)
-    __shared__ half_t s_e4m3[256];           //   512 B
+    __shared__ alignas(16) half_t s_e4m3[256];           //   512 B
     __shared__ union {
         struct { uint32_t pair[256]; float sc[256]; } sf4;
         uint2    iq3s[512];                  // 4,096 B (pre-converted half2 IQ3_S grid LUT!)
@@ -4503,7 +4481,7 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_reduce(
     const int row = blockIdx.x * 8 + wave;
     if (b >= B || row >= D) return;
 
-    __shared__ half_t s_e4m3[256];
+    __shared__ alignas(16) half_t s_e4m3[256];
     s_e4m3[threadIdx.x] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x)));
     __syncthreads();
 
@@ -4629,7 +4607,7 @@ __global__ void __launch_bounds__(256) k_moe_count_buckets(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ exp_cnt,  // [129] pre-zeroed
     int total) {
-    __shared__ int32_t s_cnt[128];
+    __shared__ alignas(16) int32_t s_cnt[128];
     const int tid = threadIdx.x;
     if (tid < 128) s_cnt[tid] = 0;
     __syncthreads();
@@ -4647,7 +4625,7 @@ __global__ void __launch_bounds__(128) k_moe_prefix_buckets(
     int32_t* __restrict__ exp_off,  // [129]
     int32_t* __restrict__ exp_cur)  // [128]
 {
-    __shared__ int32_t s_off[129];
+    __shared__ alignas(16) int32_t s_off[129];
     const int e = threadIdx.x;
     s_off[e] = exp_cnt[e];
     __syncthreads();
@@ -4690,8 +4668,8 @@ __global__ void __launch_bounds__(128) k_moe_build_buckets(
     int B, int top_k) {
     const int e = threadIdx.x;
     const int total = B * top_k;
-    __shared__ int32_t s_cnt[128];
-    __shared__ int32_t s_off[129];
+    __shared__ alignas(16) int32_t s_cnt[128];
+    __shared__ alignas(16) int32_t s_off[129];
 
     int cnt = 0;
     for (int i = 0; i < total; ++i) {
@@ -4749,7 +4727,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
     const int m_e = end - beg;
 
     __shared__ alignas(16) half_t sX[2304];  // 4,608 B (used when m_e == 1!)
-    __shared__ half_t s_e4m3[256];           //   512 B
+    __shared__ alignas(16) half_t s_e4m3[256];           //   512 B
     __shared__ union {
         struct { uint32_t pair[256]; float sc[256]; } sf4;
         uint2    iq3s[512];                  // 4,096 B (pre-converted half2 IQ3_S grid LUT!)
@@ -4758,7 +4736,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
     } s_lut;
     auto& s_sf4_pair = s_lut.sf4.pair;
     auto& s_sf4_sc   = s_lut.sf4.sc;
-    __shared__ float s_gu[8 * 8];            //   256 B ([8 waves][8 tokens])
+    __shared__ alignas(16) float s_gu[8 * 8];            //   256 B ([8 waves][8 tokens])
 
     const bool single_tok = (m_e == 1);
     const bool use_sx = (single_tok && D <= 2304 && (D & 7) == 0);
@@ -5285,7 +5263,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2(
     const int m_e = end - beg;
 
     __shared__ alignas(16) half_t sA[1152];  // 2,304 B (used when m_e == 1, covers inter=1152)
-    __shared__ half_t s_e4m3[256];           //   512 B
+    __shared__ alignas(16) half_t s_e4m3[256];           //   512 B
     __shared__ union {
         struct { uint32_t pair[256]; float sc[256]; } sf4;
         uint2    iq3s[512];                  // 4,096 B (pre-converted half2 IQ3_S grid LUT!)
@@ -6324,8 +6302,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sk_i8(
 
     __shared__ alignas(16) int8_t sXq[BM * LDI];   //  5,120 B
     __shared__ alignas(16) int8_t sWq[BN * LDI];   // 10,240 B
-    __shared__ float sXd[BM];                      //    256 B
-    __shared__ float sWs[BN];                      //    512 B -> 16,128 B (15.75 KB!)
+    __shared__ alignas(16) float sXd[BM];                      //    256 B
+    __shared__ alignas(16) float sWs[BN];                      //    512 B -> 16,128 B (15.75 KB!)
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -6508,8 +6486,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sk_i8(
 
     __shared__ alignas(16) int8_t sXq[BM * LDI];
     __shared__ alignas(16) int8_t sWq[BN * LDI];
-    __shared__ float sXd[BM];
-    __shared__ float sWs[BN];
+    __shared__ alignas(16) float sXd[BM];
+    __shared__ alignas(16) float sWs[BN];
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -6687,8 +6665,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sf4_i8(
 
     __shared__ alignas(16) int8_t sXq[BM * LDI];    //  5,120 B
     __shared__ alignas(16) int8_t sWq[BN * LDI];    // 10,240 B
-    __shared__ float sXd[BM * 4];                   //  1,024 B
-    __shared__ float sWs[BN * 4];                   //  2,048 B -> 18,432 B (18 KB < 32 KB -> 2+ WG/CU!)
+    __shared__ alignas(16) float sXd[BM * 4];                   //  1,024 B
+    __shared__ alignas(16) float sWs[BN * 4];                   //  2,048 B -> 18,432 B (18 KB < 32 KB -> 2+ WG/CU!)
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -6867,8 +6845,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sf4_i8(
 
     __shared__ alignas(16) int8_t sXq[BM * LDI];
     __shared__ alignas(16) int8_t sWq[BN * LDI];
-    __shared__ float sXd[BM * 4];
-    __shared__ float sWs[BN * 4];
+    __shared__ alignas(16) float sXd[BM * 4];
+    __shared__ alignas(16) float sWs[BN * 4];
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -7122,9 +7100,9 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sk_i8_128(
 
     __shared__ alignas(16) int8_t sXq[BM * LDI];   // 10,240 B
     __shared__ alignas(16) int8_t sWq[BN * LDI];   // 10,240 B
-    __shared__ float sXd[BM];                      //    512 B
-    __shared__ float sWs[BN];                      //    512 B
-    __shared__ int32_t sTok[BM];                   //    512 B -> 22.0 KB
+    __shared__ alignas(16) float sXd[BM];                      //    512 B
+    __shared__ alignas(16) float sWs[BN];                      //    512 B
+    __shared__ alignas(16) int32_t sTok[BM];                   //    512 B -> 22.0 KB
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -7313,8 +7291,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sk_i8_128(
 
     __shared__ alignas(16) int8_t sXq[BM * LDI];
     __shared__ alignas(16) int8_t sWq[BN * LDI];
-    __shared__ float sXd[BM];
-    __shared__ float sWs[BN];
+    __shared__ alignas(16) float sXd[BM];
+    __shared__ alignas(16) float sWs[BN];
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -7496,9 +7474,9 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sf4_i8_128(
 
     __shared__ alignas(16) int8_t sXq[BM * LDI];   // 10,240 B
     __shared__ alignas(16) int8_t sWq[BN * LDI];   // 10,240 B
-    __shared__ float sXd[BM * 4];                  //  2,048 B
-    __shared__ float sWs[BN * 4];                  //  2,048 B -> 24,576 B
-    __shared__ int32_t sTok[BM];                   //    512 B -> 25.0 KB (< 32 KB -> 2 WG/CU!)
+    __shared__ alignas(16) float sXd[BM * 4];                  //  2,048 B
+    __shared__ alignas(16) float sWs[BN * 4];                  //  2,048 B -> 24,576 B
+    __shared__ alignas(16) int32_t sTok[BM];                   //    512 B -> 25.0 KB (< 32 KB -> 2 WG/CU!)
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -7683,8 +7661,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sf4_i8_128(
 
     __shared__ alignas(16) int8_t sXq[BM * LDI];
     __shared__ alignas(16) int8_t sWq[BN * LDI];
-    __shared__ float sXd[BM * 4];
-    __shared__ float sWs[BN * 4];
+    __shared__ alignas(16) float sXd[BM * 4];
+    __shared__ alignas(16) float sWs[BN * 4];
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -7865,7 +7843,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_128(
         uint2    iq3s[512];                      // 4,096 B (pre-converted half2 IQ3_S grid LUT)
     } s_lut;
     auto& s_e4m3 = s_lut.e4m3;
-    __shared__ int32_t sTok[BM];                 //    512 B -> 22.5 KB
+    __shared__ alignas(16) int32_t sTok[BM];                 //    512 B -> 22.5 KB
 
     const int tid = threadIdx.x;
     if (desc.gu_code == CODE_MX8) {
@@ -8325,10 +8303,10 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_128_spec(
 
     __shared__ alignas(16) half_t sX[2][BM * LD];  // 20,480 B
     __shared__ alignas(16) half_t sW[2][BN * LD];  // 20,480 B -> 40,960 B (double buffered!)
-    __shared__ half_t s_e4m3[CODEC_KIND == 2 ? 256 : 1];
-    __shared__ uint32_t s_sf4_pair[CODEC_KIND == 1 ? 256 : 1];
-    __shared__ uint32_t s_sf4_sc2[CODEC_KIND == 1 ? 256 : 1];
-    __shared__ int32_t sTok[BM];
+    __shared__ alignas(16) half_t s_e4m3[CODEC_KIND == 2 ? 256 : 1];
+    __shared__ alignas(16) uint32_t s_sf4_pair[CODEC_KIND == 1 ? 256 : 1];
+    __shared__ alignas(16) uint32_t s_sf4_sc2[CODEC_KIND == 1 ? 256 : 1];
+    __shared__ alignas(16) int32_t sTok[BM];
 
     const int tid = threadIdx.x;
     if constexpr (CODEC_KIND == 2) {
@@ -8512,9 +8490,9 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_128_spec(
 
     __shared__ alignas(16) half_t sX[2][BM * LD];
     __shared__ alignas(16) half_t sW[2][BN * LD];
-    __shared__ half_t s_e4m3[CODEC_KIND == 2 ? 256 : 1];
-    __shared__ uint32_t s_sf4_pair[CODEC_KIND == 1 ? 256 : 1];
-    __shared__ uint32_t s_sf4_sc2[CODEC_KIND == 1 ? 256 : 1];
+    __shared__ alignas(16) half_t s_e4m3[CODEC_KIND == 2 ? 256 : 1];
+    __shared__ alignas(16) uint32_t s_sf4_pair[CODEC_KIND == 1 ? 256 : 1];
+    __shared__ alignas(16) uint32_t s_sf4_sc2[CODEC_KIND == 1 ? 256 : 1];
 
     const int tid = threadIdx.x;
     if constexpr (CODEC_KIND == 2) {
@@ -9005,7 +8983,7 @@ __global__ void __launch_bounds__(256) k_unpack_sf4_f16(
     const uint8_t* __restrict__ scales,
     half_t* __restrict__ out_f16,
     int N, int K) {
-    __shared__ float s_e4m3_norm[256];
+    __shared__ alignas(16) float s_e4m3_norm[256];
     s_e4m3_norm[threadIdx.x] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x)) * 0.0625f;
     __syncthreads();
 
@@ -9037,7 +9015,7 @@ __global__ void __launch_bounds__(256) k_unpack_mx8_f16(
     const uint8_t* __restrict__ scales,
     half_t* __restrict__ out_f16,
     int N, int K) {
-    __shared__ half_t s_e4m3[256];
+    __shared__ alignas(16) half_t s_e4m3[256];
     s_e4m3[threadIdx.x] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x)));
     __syncthreads();
 

@@ -3,6 +3,8 @@
 // Built without fast-math: the float steps are IEEE, so the FWHT and the Q8_1 quantiser reproduce the CPU functions bit for bit.
 #include "ling32_dev.cuh"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/kernels/fwht.cuh"
+#include "strata/platform/host_helpers.hpp"
 
 #include <cuda_fp16.h>
 #if !defined(STRATA_USE_HIP)
@@ -20,16 +22,7 @@
 
 namespace strata::ling32::gpu {
 static int l32k_parse_env_int(const char* name, int fallback) {
-    const char* e = std::getenv(name);
-    if (!e || !e[0]) return fallback;
-    errno = 0;
-    char* endp = nullptr;
-    const long v = std::strtol(e, &endp, 10);
-    if (errno != 0 || endp == e || *endp != '\0' ||
-        v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
-        return fallback;
-    }
-    return static_cast<int>(v);
+    return ::strata::platform::parse_env_int(name, fallback);
 }
 
 int g_w2_nt = l32k_parse_env_int("STRATA_L32_W2_NT", 0);
@@ -49,25 +42,12 @@ __device__ __forceinline__ void l32k_lds_barrier() {
 }
 
 __device__ __forceinline__ float warp_sum32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true));
-    return v;
-#else
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-    return v;
-#endif
+    return ::strata::core::wave32_reduce_sum_f32(v);
 }
 
 #if !defined(STRATA_USE_HIP)
 __device__ __forceinline__ float warp_max16(float v) {
-#pragma unroll
-    for (int m = 8; m >= 1; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, m, 16));
-    return v;
+    return ::strata::core::wave16_reduce_max_f32(v);
 }
 #endif
 
@@ -83,13 +63,7 @@ __global__ void __launch_bounds__(128, 4) quant_q8_kernel(const float* __restric
 }
 
 __global__ void __launch_bounds__(128, 4) fwht128_kernel(const float* __restrict__ x, float* __restrict__ y, int n128) {
-    const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    if (blk >= n128) return;
-    float4 f = *reinterpret_cast<const float4*>(x + static_cast<size_t>(blk) * 128 + lane * 4);
-    float v[4] = {f.x, f.y, f.z, f.w};
-    fwht128_warp(v, lane);
-    *reinterpret_cast<float4*>(y + static_cast<size_t>(blk) * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
+    ::strata::kernels::fwht128_block_impl(x, y, n128);
 }
 
 template <int CODE, int NT, bool Q8>
@@ -613,8 +587,7 @@ void gemv_sk(const uint8_t* W, int code, int rows, int K, const void* act, bool 
 }
 
 static bool gemv_f32_rows_on() {   // STRATA_L32_GATE_ROWS=0 turns the row-blocked batch kernel off (A/B); on by default, bit-identical to gemv_f32_kernel
-    const char* e = std::getenv("STRATA_L32_GATE_ROWS");
-    return !(e && e[0] == '0');
+    return ::strata::platform::env_bool("STRATA_L32_GATE_ROWS", true);
 }
 void gemv_f32(const float* W, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
     if (N <= 0 || rows <= 0) return;

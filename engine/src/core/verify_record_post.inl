@@ -425,7 +425,7 @@
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
-        const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
+        const bool logits_dump = ::strata::platform::env_flag("STRATA_LOGITS_DUMP");
         const bool head_loaded = head_ != nullptr && head_->loaded();
         const bool lora_ready = lm_head_lora_runtime().ready;
         const bool argmax_wanted = argmax_rows_wanted();

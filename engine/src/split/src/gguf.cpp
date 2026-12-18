@@ -1,5 +1,21 @@
 #include "gguf.hpp"
 
+#if __has_include("strata/platform/host_helpers.hpp")
+#include "strata/platform/host_helpers.hpp"
+#else
+#include "../../../include/strata/platform/host_helpers.hpp"
+#endif
+#if __has_include("strata/common/checked_io.hpp")
+#include "strata/common/checked_io.hpp"
+#else
+#include "../../../include/strata/common/checked_io.hpp"
+#endif
+#if __has_include("strata/common/gguf_wire.hpp")
+#include "strata/common/gguf_wire.hpp"
+#else
+#include "../../../include/strata/common/gguf_wire.hpp"
+#endif
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -85,13 +101,8 @@ struct Cur {
 };
 
 int scalar_size(uint32_t t) {
-    switch (t) {
-        case 0: case 1: case 7: return 1;
-        case 2: case 3: return 2;
-        case 4: case 5: case 6: return 4;
-        case 10: case 11: case 12: return 8;
-    }
-    return -1;
+    const uint64_t sz = ::strata::common::gguf_fixed_scalar_bytes(t);
+    return sz > 0ULL ? static_cast<int>(sz) : -1;
 }
 
 int64_t read_int(Cur& c, uint32_t t) {
@@ -129,8 +140,7 @@ void run_workers(int count, Worker work) {
 
 // STRATA_CONVERT_THREADS=1 forces serial conversion; otherwise default to up to eight machine threads.
 static int convert_threads(int jobs) {
-    int n = 0;
-    if (const char* v = std::getenv("STRATA_CONVERT_THREADS")) n = std::atoi(v);
+    int n = ::strata::platform::parse_env_int("STRATA_CONVERT_THREADS", 0);
     if (n <= 0) n = (int) std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
     return std::max(1, std::min(n, jobs));
 }
@@ -263,11 +273,12 @@ void Gguf::load_shard(const std::string& path, bool meta) {
     }
 #endif
     Cur c{(const uint8_t*) mp.base, (const uint8_t*) mp.base + mp.size};
-    if (c.get<uint32_t>() != 0x46554747u) throw std::runtime_error("gguf: bad magic in " + path);
+    if (c.get<uint32_t>() != ::strata::common::kGgufMagic) throw std::runtime_error("gguf: bad magic in " + path);
     const uint32_t version = c.get<uint32_t>();
-    if (version != 2 && version != 3) throw std::runtime_error("gguf: unsupported version " + std::to_string(version) + " in " + path);
+    if (version < ::strata::common::kGgufMinSupportedVersion || version > ::strata::common::kGgufMaxSupportedVersion)
+        throw std::runtime_error("gguf: unsupported version " + std::to_string(version) + " in " + path);
     const uint64_t n_t = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
-    uint64_t align = 32;
+    uint64_t align = ::strata::common::kGgufDefaultAlignment;
     for (uint64_t i = 0; i < n_kv; ++i) {
         const std::string key = c.str();
         if (meta) keys_.insert(key);
@@ -292,7 +303,7 @@ void Gguf::load_shard(const std::string& path, bool meta) {
                 const int sz = scalar_size(et);
                 if (sz < 0) throw std::runtime_error("gguf: nested array in " + key);
                 uint64_t arr_bytes = 0;
-                if (__builtin_mul_overflow(n, (uint64_t) sz, &arr_bytes) || arr_bytes > (uint64_t) (c.end - c.p))
+                if (!::strata::common::checked_mul_u64(n, (uint64_t) sz, arr_bytes) || arr_bytes > (uint64_t) (c.end - c.p))
                     throw std::runtime_error("gguf: truncated array in " + key);
                 if (meta && et != 6 && et != 12) {
                     std::vector<int64_t> v(n);
@@ -338,9 +349,8 @@ void Gguf::load_shard(const std::string& path, bool meta) {
         ts.push_back(std::move(t));
     }
     const uint64_t hdr_bytes = (uint64_t) (c.p - (const uint8_t*) mp.base);
-    const uint64_t rem = hdr_bytes % align;
     uint64_t data0 = hdr_bytes;
-    if (rem != 0 && __builtin_add_overflow(hdr_bytes, align - rem, &data0))
+    if (!::strata::common::align_up_u64_checked(hdr_bytes, align, data0))
         throw std::runtime_error("gguf: aligned data offset overflows in " + path);
     for (Tensor& t : ts) {
         const TypeInfo ti = type_info(t.type);
@@ -348,10 +358,11 @@ void Gguf::load_shard(const std::string& path, bool meta) {
         // element count, byte count and end offset in checked arithmetic: a wrapped product would pass the end check
         uint64_t n_el = 1, nbytes = 0, end = 0;
         for (int d = 0; d < 4; ++d)
-            if (__builtin_mul_overflow(n_el, (uint64_t) t.ne[d], &n_el))
+            if (!::strata::common::checked_mul_u64(n_el, (uint64_t) t.ne[d], n_el))
                 throw std::runtime_error("gguf: tensor " + t.name + "'s element count overflows in " + path);
-        if (__builtin_mul_overflow(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
-            __builtin_add_overflow(data0, t.offset, &end) || __builtin_add_overflow(end, nbytes, &end) ||
+        if (!::strata::common::checked_mul_u64(n_el / ti.block, (uint64_t) ti.bytes, nbytes) ||
+            !::strata::common::checked_add_u64(data0, t.offset, end) ||
+            !::strata::common::checked_add_u64(end, nbytes, end) ||
             end > mp.size)
             throw std::runtime_error("gguf: tensor " + t.name + " runs past the end of " + path);
         t.nbytes = (size_t) nbytes;

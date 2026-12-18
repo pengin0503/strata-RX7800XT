@@ -19,6 +19,22 @@
 #include "qdot.cuh"        // the quantized decode dots (ggml vecdotq.cuh's arithmetic, MIT; see the file)
 #include "iqdot_hip.cuh"   // HIP: the i-quant dots with a cheaper sign expansion (same integers as ggml's)
 
+#if __has_include("strata/core/hip_wave32_primitives.cuh")
+#include "strata/core/hip_wave32_primitives.cuh"
+#else
+#include "../../../include/strata/core/hip_wave32_primitives.cuh"
+#endif
+#if __has_include("strata/kernels/device_math.cuh")
+#include "strata/kernels/device_math.cuh"
+#else
+#include "../../../include/strata/kernels/device_math.cuh"
+#endif
+#if __has_include("strata/kernels/bf16_bits.hpp")
+#include "strata/kernels/bf16_bits.hpp"
+#else
+#include "../../../include/strata/kernels/bf16_bits.hpp"
+#endif
+
 // compiled in parts (Makefile: build/kernels_pN.o with -DFNX_KPART=N), each with its share of the launchers below and
 // so only the template kernels they instantiate: one file's ~700 kernels took ~7 minutes on one core
 #ifndef FNX_KPART
@@ -34,27 +50,12 @@ void ck_launch(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-__device__ __forceinline__ float wsum(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-__device__ __forceinline__ float wmax(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    return v;
-}
-__device__ __forceinline__ void wargmax(float& v, int& idx) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
-        if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
-    }
-}
-__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
-__device__ __forceinline__ float silu_(float x) { return x / (1.0f + __expf(-x)); }
-__device__ __forceinline__ float bf(uint16_t h) { return __uint_as_float((unsigned) h << 16); }
+__device__ __forceinline__ float wsum(float v) { return ::strata::core::wave32_reduce_sum_f32(v); }
+__device__ __forceinline__ float wmax(float v) { return ::strata::core::wave32_reduce_max_f32(v); }
+__device__ __forceinline__ void wargmax(float& v, int& idx) { ::strata::core::wave32_reduce_argmax_f32(v, idx); }
+__device__ __forceinline__ float sigm(float x) { return ::strata::kernels::sigmoid_f32(x); }
+__device__ __forceinline__ float silu_(float x) { return ::strata::kernels::silu_f32(x); }
+__device__ __forceinline__ float bf(uint16_t h) { return ::strata::kernels::f32_from_bf16(h); }
 __device__ __forceinline__ float f16(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 
 // block-wide sum for blockDim.x <= 1024; every thread gets the result
@@ -242,7 +243,7 @@ __global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, c
                 if (t == lane) y[(size_t) t * rows + row] = s[t];
         return;
     }
-    __shared__ float red[T][WPR];
+    __shared__ alignas(16) float red[T][WPR];
     if (lane == 0)
 #pragma unroll
         for (int t = 0; t < T; ++t) red[t][warp] = s[t];
@@ -261,7 +262,7 @@ __device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const f
                                             int row) {
     constexpr int WPR = 4, NC = N / 4 / (32 * WPR);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    __shared__ float red[T][WPR];
+    __shared__ alignas(16) float red[T][WPR];
     if (warp < WPR) {
         const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + warp * NC * 32;
         float4 wv[NC];
@@ -304,9 +305,9 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_q8s_ab(const Q8Segs g, int rows
 
 // ---------------------------------------------------------------- MoE routing, swiglu, combine
 __global__ void k_topk(const float* logits, int* topi, float* topw) {
-    __shared__ float p[NEXP];
-    __shared__ float sh[32];
-    __shared__ int si[32];
+    __shared__ alignas(16) float p[NEXP];
+    __shared__ alignas(16) float sh[32];
+    __shared__ alignas(16) int si[32];
     const int t = blockIdx.x, e = threadIdx.x;
     const float l = logits[(size_t) t * NEXP + e];
     const float m = block_max(l, sh);
@@ -398,7 +399,7 @@ __global__ void k_gdn_conv(const float* x, float* hist, const float* w, float* o
 __global__ void k_gdn_qk_norm(float* conv, int nk, int ch, float eps) {
     const int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x;   // 2 * nk heads of HS
     float* x = conv + (size_t) t * ch + h * HS;
-    __shared__ float sh[32];
+    __shared__ alignas(16) float sh[32];
     const float v = x[i];
     const float ss = block_sum(v * v, sh);
     x[i] = v * rsqrtf(ss + eps);
@@ -410,7 +411,7 @@ __global__ void k_gdn_gates(const float* alpha, const float* beta_raw, const flo
     if (i >= nv * T) return;
     const int h = i % nv;
     const float x = alpha[i] + dt[h];
-    const float sp = x > 20.0f ? x : log1pf(__expf(x));
+    const float sp = ::strata::kernels::softplus_f32(x);
     g[i] = sp * a[h];
     beta[i] = sigm(beta_raw[i]);
 }
@@ -437,8 +438,7 @@ __global__ void __launch_bounds__(HS * 4) k_gdn_step(float* S, const float* conv
         float kv = 0.f;
 #pragma unroll
         for (int r = 0; r < 32; ++r) kv += s[r] * ks[part * 32 + r];
-        kv += __shfl_xor_sync(0xffffffffu, kv, 1);
-        kv += __shfl_xor_sync(0xffffffffu, kv, 2);
+        kv = ::strata::core::quad_reduce_sum_f32(kv);
         const float delta = (vv - gv * kv) * bv;
         float at = 0.f;
 #pragma unroll
@@ -446,8 +446,7 @@ __global__ void __launch_bounds__(HS * 4) k_gdn_step(float* S, const float* conv
             s[r] = gv * s[r] + ks[part * 32 + r] * delta;
             at += s[r] * qs[part * 32 + r];
         }
-        at += __shfl_xor_sync(0xffffffffu, at, 1);
-        at += __shfl_xor_sync(0xffffffffu, at, 2);
+        at = ::strata::core::quad_reduce_sum_f32(at);
         if (part == 0) o[(size_t) t * nv * HS + lv * HS + col] = at * scale;
     }
 #pragma unroll
@@ -458,7 +457,7 @@ __global__ void __launch_bounds__(HS * 4) k_gdn_step(float* S, const float* conv
 __global__ void k_gdn_out_norm(const float* o, const float* z, const float* w, float* y, int nv, float eps) {
     const int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x;
     const size_t at = (size_t) t * nv * HS + h * HS + i;
-    __shared__ float sh[32];
+    __shared__ alignas(16) float sh[32];
     const float v = o[at];
     const float ms = block_sum(v * v, sh) / (float) HS;
 #if FNX_27B   // the 27B gates with silu(z), Flash-Next with sigmoid(z)
@@ -495,7 +494,7 @@ __device__ void norm_rope(float* x, const float* w, int pos, float eps, const Ro
 
 __global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* kn, int nq, int nkv, const int* pos0p, float eps, Rope base) {
     const int t = blockIdx.y, h = blockIdx.x, pos0 = *pos0p;
-    __shared__ float sh[32];
+    __shared__ alignas(16) float sh[32];
     if (h < nq) norm_rope(qg + ((size_t) t * nq + h) * 2 * HD, qn, pos0 + t, eps, base, sh);
     else norm_rope(k + ((size_t) t * nkv + (h - nq)) * HD, kn, pos0 + t, eps, base, sh);
 }
@@ -533,10 +532,10 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
     const int h0 = g0 - q0, nh = g1 - g0;
     const int len = ((ctx + ATT_SPLITS - 1) / ATT_SPLITS + ATT_CH - 1) / ATT_CH * ATT_CH;
     const int p0 = s * len, p1 = min(ctx, p0 + len);
-    __shared__ float q[ATT_MAXH][HD];
-    __shared__ float kk[ATT_CH][HD + 1];
-    __shared__ float e[ATT_MAXH][ATT_CH];
-    __shared__ float scale[ATT_MAXH];
+    __shared__ alignas(16) float q[ATT_MAXH][HD];
+    __shared__ alignas(16) float kk[ATT_CH][HD + 1];
+    __shared__ alignas(16) float e[ATT_MAXH][ATT_CH];
+    __shared__ alignas(16) float scale[ATT_MAXH];
     for (int k = i; k < nh * HD; k += HD) q[k / HD][k % HD] = qg[((size_t) t * nq + h0 + k / HD) * 2 * HD + k % HD];
     constexpr int HPW = (ATT_MAXH + HD / 32 - 1) / (HD / 32);   // heads per warp: warp w keeps heads w, w + 8
     float m[HPW], z[HPW];
@@ -756,7 +755,7 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg
 __global__ void __launch_bounds__(1024) k_ple_gate(const float* R, const float* key, const float* value, const float* nk,
                                                    const float* nq, const float* nc, float* gated, float* normd, float eps) {
     const int t = blockIdx.y, c = blockIdx.x;
-    __shared__ float sh[32];
+    __shared__ alignas(16) float sh[32];
     float kk[3], qq[3], vv[3];
     float sk = 0.f, sq = 0.f;
     for (int r = 0; r < 3; ++r) {
@@ -1696,7 +1695,7 @@ __global__ void k_kv_append(const float* k, const float* v, __half* kc, __half* 
 __global__ void __launch_bounds__(HD) k_attn_prep_append(float* qg, float* k, const float* v, const float* qn, const float* kn, __half* kc,
                                                          __half* vc, KvPages g, int card, const int* pos0p, float eps, Rope base) {
     const int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x, p = *pos0p + t, j = p / 4;
-    __shared__ float sh[32];
+    __shared__ alignas(16) float sh[32];
     if (h < NQH) {
         norm_rope(qg + ((size_t) t * NQH + h) * 2 * HD, qn, p, eps, base, sh);
         return;
@@ -2004,7 +2003,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
         }
         // FNX_PF_GDN_CHECK=1 (debugging): the row-by-row kernel on the same inputs first, then how far the sub-chunk
         // path's outputs and end state are from its (largest difference over the largest value)
-        const bool check = std::getenv("FNX_PF_GDN_CHECK") != nullptr;
+        const bool check = ::strata::platform::env_flag("FNX_PF_GDN_CHECK");
         std::vector<float> y_ref, s_ref;
         const size_t ns = (size_t) nv * HS * HS, ny = (size_t) C * nv * HS;
         if (check) {
@@ -2440,7 +2439,7 @@ namespace fnx {
 namespace {
 // y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w, a block per row
 __global__ void k_rms_norm_rows(const float* x, const float* w, float* y, int n, float eps) {
-    __shared__ float sh[32];
+    __shared__ alignas(16) float sh[32];
     const float* xr = x + (size_t) blockIdx.x * n;
     float s = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];

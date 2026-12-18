@@ -3,7 +3,10 @@
 // per-layer clamp, and the routed-expert GEMVs.  The maths is the upstream modeling file's (BailingMoeV3*) and fla's KDA kernels.
 #include "ling32_dev.cuh"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/device_math.cuh"
 #include "strata/kernels/mla_latent_attn.hpp"
+#include "strata/platform/host_helpers.hpp"
 
 #include <cuda_fp16.h>
 
@@ -294,16 +297,7 @@ void kda_step_fused(float* S, const float* proj, int ps, const float* qw, const 
 }
 
 static int l32_parse_env_int(const char* name, int fallback) {
-    const char* e = std::getenv(name);
-    if (!e || !e[0]) return fallback;
-    errno = 0;
-    char* endp = nullptr;
-    const long v = std::strtol(e, &endp, 10);
-    if (errno != 0 || endp == e || *endp != '\0' ||
-        v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
-        return fallback;
-    }
-    return static_cast<int>(v);
+    return ::strata::platform::parse_env_int(name, fallback);
 }
 
 int g_kda_chunk_force = 0;

@@ -111,8 +111,7 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
                     x[rh][ks][kh][0] = v.x; x[rh][ks][kh][1] = v.y; x[rh][ks][kh][2] = v.z; x[rh][ks][kh][3] = v.w;
                     mx[rh] = fmaxf(mx[rh], fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
                 }
-#pragma unroll
-            for (int o = 1; o < 4; o <<= 1) mx[rh] = fmaxf(mx[rh], __shfl_xor_sync(0xffffffffu, mx[rh], o));
+            mx[rh] = ::strata::core::quad_reduce_max_f32(mx[rh]);
         }
         float up[2];
 #pragma unroll
@@ -270,8 +269,7 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
                 float up[2];
 #pragma unroll
                 for (int rh = 0; rh < 2; ++rh) {
-#pragma unroll
-                    for (int o = 1; o < 4; o <<= 1) mx[rh] = fmaxf(mx[rh], __shfl_xor_sync(0xffffffffu, mx[rh], o));
+                    mx[rh] = ::strata::core::quad_reduce_max_f32(mx[rh]);
                     up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
                     pinv[gq][rh] = mx[rh] * (1.0f / 127.0f);
                 }

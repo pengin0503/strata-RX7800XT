@@ -23,8 +23,10 @@ inline constexpr PfPick kPfPicks[] = {{8192, 4, 4148}, {8192, 2, 3028}, {4096, 4
 
 // the largest pick whose buffers fit beside `margin` in `free_min` bytes; the smallest when none does
 inline PfPick pf_pick(size_t free_min, size_t margin) {
-    for (const PfPick& p : kPfPicks)
-        if ((p.mib << 20) + margin <= free_min) return p;
+    for (const PfPick& p : kPfPicks) {
+        const size_t need = p.mib << 20;
+        if (free_min >= margin && need <= free_min - margin) return p;
+    }
     return kPfPicks[sizeof kPfPicks / sizeof kPfPicks[0] - 1];
 }
 

@@ -238,7 +238,7 @@ __global__ void __launch_bounds__(128) k2_qrkv_norm_clip_halo(
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    __shared__ float s_wave[4];
+    __shared__ alignas(16) float s_wave[4];
     __shared__ float s_fac;
 
     if (bx < n_head) {
@@ -732,7 +732,7 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store_tail_halo(
     } else {
         const int wave = tid >> 5;
         const int lane = tid & 31;
-        __shared__ float s_w[8];
+        __shared__ alignas(16) float s_w[8];
         __shared__ float s_ik, s_iv;
         float km = 0.0f, vm = 0.0f;
         for (int i = tid; i < elems; i += 256) {

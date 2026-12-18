@@ -273,6 +273,7 @@ def run_single_benchmark(
     seed: Optional[int] = None,
     api_key: Optional[str] = None,
     timeout_s: float = 600.0,
+    strict_live: bool = False,
     vmstat_path: Path = Path("/proc/vmstat"),
 ) -> Dict[str, Any]:
     """Execute one streaming chat completion request and return dual-TTFT + 0-SSD metrics."""
@@ -311,26 +312,47 @@ def run_single_benchmark(
     sse_events = 0
 
     http_error: Optional[str] = None
+    stream_error: Optional[str] = None
+    done = False
+    malformed_frames = 0
+    response_models: set[str] = set()
+    open_request = urllib.request.urlopen
+    if strict_live:
+        # The swap counters are local. Do not reach another machine through a
+        # proxy or redirect when producing strict local evidence.
+        class RejectRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        open_request = urllib.request.build_opener(urllib.request.ProxyHandler({}), RejectRedirect()).open
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with open_request(req, timeout=timeout_s) as resp:
             t_headers = time.perf_counter()
             for raw_line in resp:
                 line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or line.startswith(":"):
-                    continue
-                if not line.startswith("data:"):
+                if not line or line.startswith(":") or not line.startswith("data:"):
                     continue
                 data_str = line[5:].strip()
-                if not data_str or data_str == "[DONE]":
+                if not data_str:
                     continue
+                if data_str == "[DONE]":
+                    done = True
+                    break
 
                 now = time.perf_counter()
                 try:
                     ev = json.loads(data_str)
                 except json.JSONDecodeError:
+                    malformed_frames += 1
                     continue
                 if not isinstance(ev, dict):
+                    malformed_frames += 1
                     continue
+                if ev.get("error") is not None:
+                    stream_error = "server emitted an SSE error"
+                    break
+                if isinstance(ev.get("model"), str) and ev["model"]:
+                    response_models.add(ev["model"])
 
                 sse_events += 1
                 choices = ev.get("choices")
@@ -376,17 +398,25 @@ def run_single_benchmark(
     if ttft_first_ms is not None and ttft_visible_ms is not None:
         think_overhead_ms = round_opt(max(0.0, ttft_visible_ms - ttft_first_ms), 2)
 
-    prompt_tokens = int(usage.get("prompt_tokens") or 0)
-    completion_tokens = int(usage.get("completion_tokens") or 0)
+    def count(value: Any) -> int:
+        return value if type(value) is int and value >= 0 else 0
+
+    prompt_tokens = count(usage.get("prompt_tokens"))
+    completion_tokens = count(usage.get("completion_tokens"))
     prompt_details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
     completion_details = (
         usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
     )
-    cached_tokens = int(prompt_details.get("cached_tokens") or timings.get("cache_n") or 0)
-    reasoning_tokens = int(completion_details.get("reasoning_tokens") or 0)
+    cached = prompt_details.get("cached_tokens")
+    cached_tokens = count(timings.get("cache_n") if cached is None else cached)
+    reasoning_tokens = count(completion_details.get("reasoning_tokens"))
 
     decode_s = (t_end - parser.t_first_token) if parser.t_first_token is not None else (t_end - t_submit)
-    decode_tok_s = round_opt(safe_div(completion_tokens, decode_s), 2) if completion_tokens > 0 else None
+    stream_complete = (http_error is None and stream_error is None and done and malformed_frames == 0
+                       and finish_reason in {"stop", "length", "tool_calls", "function_call"}
+                       and (not response_models or response_models == {model})
+                       and completion_tokens > 0 and prompt_tokens > 0 and ttft_first_ms is not None)
+    decode_tok_s = round_opt(safe_div(completion_tokens, decode_s), 2) if stream_complete else None
 
     answer_text = parser.answer_text
     reasoning_text = parser.reasoning_text
@@ -402,6 +432,13 @@ def run_single_benchmark(
                 "message": f"effort='{effort}' run={run_index + 1}: HTTP/network error: {http_error}",
             }
         )
+    if not stream_complete:
+        run_warnings.append({
+            "code": "incomplete_live_sample",
+            "severity": "error" if strict_live else "warning",
+            "message": (f"effort='{effort}' run={run_index + 1}: " +
+                        (stream_error or "missing or invalid SSE, model, finish, timing or token evidence")),
+        })
     budget_exhausted_inside_think = (
         finish_reason == "length" and visible_answer_chars == 0 and not parser.saw_tool_calls
     )
@@ -448,6 +485,9 @@ def run_single_benchmark(
         "phase": "cold" if run_index == 0 else "warm",
         "parse_mode": parse_mode,
         "sse_events": sse_events,
+        "stream_complete": stream_complete,
+        "sse_done": done,
+        "response_models": sorted(response_models),
         "ingress_headers_ms": ingress_headers_ms,
         "ttft_first_token_ms": ttft_first_ms,
         "ttft_first_visible_answer_ms": ttft_visible_ms,
@@ -480,17 +520,18 @@ def aggregate_effort_runs(
     effort_warnings: Sequence[Dict[str, str]],
 ) -> Dict[str, Any]:
     """Summarize cold vs warm runs and 0-SSD status for a single effort level."""
-    cold_runs = [r for r in runs if r.get("phase") == "cold"]
-    warm_runs = [r for r in runs if r.get("phase") == "warm"]
+    complete = [r for r in runs if r.get("stream_complete")]
+    cold_runs = [r for r in complete if r.get("phase") == "cold"]
+    warm_runs = [r for r in complete if r.get("phase") == "warm"]
 
     cold_first = cold_runs[0]["ttft_first_token_ms"] if cold_runs else None
     cold_visible = cold_runs[0]["ttft_first_visible_answer_ms"] if cold_runs else None
 
     warm_first_stats = summarize_series([r.get("ttft_first_token_ms") for r in warm_runs])
     warm_visible_stats = summarize_series([r.get("ttft_first_visible_answer_ms") for r in warm_runs])
-    all_first_stats = summarize_series([r.get("ttft_first_token_ms") for r in runs])
-    all_visible_stats = summarize_series([r.get("ttft_first_visible_answer_ms") for r in runs])
-    decode_stats = summarize_series([r.get("decode_tok_s") for r in runs])
+    all_first_stats = summarize_series([r.get("ttft_first_token_ms") for r in complete])
+    all_visible_stats = summarize_series([r.get("ttft_first_visible_answer_ms") for r in complete])
+    decode_stats = summarize_series([r.get("decode_tok_s") for r in complete])
 
     speedup_first = round_opt(safe_div(cold_first, warm_first_stats["median"]), 3)
     speedup_visible = round_opt(safe_div(cold_visible, warm_visible_stats["median"]), 3)
@@ -518,6 +559,8 @@ def aggregate_effort_runs(
         "budget_exhausted_runs": exhausted_runs,
         "zero_ssd_violation_count": swap_violations,
         "vmstat_available_runs": vmstat_available_runs,
+        "swap_evidence_status": ("VIOLATION" if swap_violations else
+                                 "PASS" if runs and vmstat_available_runs == len(runs) else "UNVERIFIED"),
         "zero_ssd_passed": swap_violations == 0,
         "warnings": all_warnings,
         "runs": list(runs),
@@ -540,6 +583,7 @@ def run_benchmark_suite(
     api_key: Optional[str] = None,
     timeout_s: float = 600.0,
     isolate_effort_prefix: bool = True,
+    strict_live: bool = False,
     vmstat_path: Path = Path("/proc/vmstat"),
 ) -> Dict[str, Any]:
     """Run full effort x runs sweep and return structured benchmark report."""
@@ -575,6 +619,7 @@ def run_benchmark_suite(
                 api_key=api_key,
                 timeout_s=timeout_s,
                 vmstat_path=vmstat_path,
+                strict_live=strict_live,
             )
             runs_data.append(res)
 
@@ -609,6 +654,12 @@ def run_benchmark_suite(
             "zero_ssd_violation_count": total_swap_violations,
             "budget_exhausted_runs": total_exhausted,
             "warning_count": len(all_warnings),
+            "complete_stream_runs": sum(r["stream_complete"] for e in effort_summaries for r in e["runs"]),
+            "swap_observed_runs": sum(e["vmstat_available_runs"] for e in effort_summaries),
+            "swap_evidence_status": ("VIOLATION" if total_swap_violations else
+                                     "PASS" if effort_summaries and all(
+                                         e["swap_evidence_status"] == "PASS" for e in effort_summaries
+                                     ) else "UNVERIFIED"),
         },
         "warnings": all_warnings,
         "efforts": effort_summaries,
@@ -632,7 +683,7 @@ def render_markdown_summary(report: Dict[str, Any]) -> str:
         f"# RX 7800 XT Dual-TTFT & 0-SSD Benchmark — {report.get('model', DEFAULT_MODEL)}",
         "",
         f"- **Timestamp (UTC)**: `{report.get('timestamp_utc', '')}`",
-        f"- **Target Hardware**: {report.get('target_hardware', '')}",
+        f"- **Target Hardware**: {report.get('target_hardware', '')} (not verified by HTTP)",
         f"- **Endpoint**: `{report.get('base_url', '')}`",
         (
             f"- **Sampling**: `temperature={cfg.get('temperature')}`, "
@@ -640,7 +691,7 @@ def render_markdown_summary(report: Dict[str, Any]) -> str:
             f"`max_tokens={cfg.get('max_tokens')}`"
         ),
         (
-            f"- **0-SSD Status**: {'PASS (0 swap faults)' if overall.get('zero_ssd_passed') else 'VIOLATION'} "
+            f"- **Swap evidence**: {overall.get('swap_evidence_status', 'UNVERIFIED')} "
             f"(violations={overall.get('zero_ssd_violation_count', 0)}, "
             f"budget_exhausted_runs={overall.get('budget_exhausted_runs', 0)})"
         ),
@@ -669,7 +720,7 @@ def render_markdown_summary(report: Dict[str, Any]) -> str:
         warm_first = (e.get("warm_ttft_first_token_ms") or {}).get("median")
         warm_vis = (e.get("warm_ttft_first_visible_answer_ms") or {}).get("median")
         dec_med = (e.get("decode_tok_s") or {}).get("median")
-        zssd = "PASS" if e.get("zero_ssd_passed") else f"VIOLATION ({e.get('zero_ssd_violation_count')})"
+        zssd = e.get("swap_evidence_status", "UNVERIFIED")
         lines.append(
             f"| {e.get('effort')} | {e.get('num_runs')} | "
             f"{_fmt(e.get('cold_ttft_first_token_ms'))} | {_fmt(warm_first)} | "
@@ -1326,7 +1377,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Min-p sampling threshold (Mistral recommended: {RECOMMENDED_MIN_P})",
     )
     ap.add_argument("--seed", type=int, default=None, help="Optional RNG seed")
-    ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY"), help="Optional Bearer API key")
+    ap.add_argument("--api-key", help="Optional Bearer API key")
+    ap.add_argument("--strict-live", action="store_true",
+                    help="Require loopback SSE, completed replies, token usage and local swap evidence")
     ap.add_argument("--timeout", type=float, default=600.0, help="HTTP request timeout in seconds")
     ap.add_argument(
         "--no-effort-nonce",
@@ -1409,6 +1462,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 0
 
+    if args.strict_live:
+        url = urllib.parse.urlsplit(args.base_url)
+        if url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1"} or url.username is not None:
+            ap.error("--strict-live requires a numeric loopback HTTP URL (127.0.0.1 or ::1)")
     efforts = parse_efforts(args.effort)
     report = run_benchmark_suite(
         base_url=args.base_url,
@@ -1422,7 +1479,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         min_p=args.min_p,
         system_prompt=args.system_prompt,
         seed=args.seed,
-        api_key=args.api_key,
+        api_key=args.api_key if args.strict_live else (args.api_key or os.environ.get("OPENAI_API_KEY")),
+        strict_live=args.strict_live,
         timeout_s=args.timeout,
         isolate_effort_prefix=not args.no_effort_nonce,
         vmstat_path=args.vmstat_path,
@@ -1447,11 +1505,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"warm_1st={warm_first}ms ({e['prefix_cache_speedup_first_token']}x) | "
             f"cold_vis={e['cold_ttft_first_visible_answer_ms']}ms "
             f"warm_vis={warm_vis}ms ({e['prefix_cache_speedup_visible_answer']}x) | "
-            f"0-SSD={'PASS' if e['zero_ssd_passed'] else 'VIOLATION'}"
+            f"swap={e['swap_evidence_status']}"
         )
 
-    if args.fail_on_swap and not report["overall"]["zero_ssd_passed"]:
+    overall = report["overall"]
+    if (args.fail_on_swap or args.strict_live) and not overall["zero_ssd_passed"]:
         return 2
+    if args.strict_live:
+        expected = len(efforts) * args.runs
+        if overall["complete_stream_runs"] != expected or overall["swap_observed_runs"] != expected:
+            print("Incomplete live evidence; do not use this run as a measurement.", file=sys.stderr)
+            return 3
     return 0
 
 

@@ -1037,7 +1037,7 @@ int main() {
             builds = [
                 (["-O2"], act_ref, "act_ref_scalar.o"),
                 (["-O2", "-mavx512f", "-mf16c"], act_ref, "act_ref_avx512.o"),
-                (["-O2", "-mavx"], act_avx, "act_avx.o"),
+                (["-O2", "-mavx", "-mno-avx2", "-mno-fma", "-mno-f16c", "-mno-avx512f"], act_avx, "act_avx.o"),
                 (["-O2", "-mavx2", "-mf16c"], act_avx2, "act_avx2.o"),
                 (["-O2", "-mavx512f", "-mavx512dq", "-mavx512bw", "-mavx512vl", "-mf16c"], act_avx512, "act_avx512.o"),
             ]

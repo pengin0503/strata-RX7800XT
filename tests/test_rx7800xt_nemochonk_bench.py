@@ -228,6 +228,35 @@ class TestSafeStatsAndVmstat(unittest.TestCase):
 
 
 class TestMockSSEServerEndToEnd(unittest.TestCase):
+    def test_strict_live_rejects_incomplete_or_errored_sse(self) -> None:
+        good = [(0, _chunk(content="answer")),
+                (0, _chunk(finish_reason="stop", usage={"prompt_tokens": 4, "completion_tokens": 2}))]
+        wrong_model = [(delay, dict(event, model="not-the-requested-model")) for delay, event in good]
+        bad_usage = good[:1] + [(0, _chunk(finish_reason="stop",
+                                         usage={"prompt_tokens": 4, "completion_tokens": "NaN"}))]
+        cases = (good, good[:1], good + [(0, {"error": {"message": "aborted"}})], [],
+                 wrong_model, bad_usage)
+        with tempfile.TemporaryDirectory() as td:
+            vmstat = Path(td) / "vmstat"
+            vmstat.write_text("pswpin 0\npswpout 0\n", encoding="utf-8")
+            out_json = Path(td) / "out.json"
+            for i, events in enumerate(cases):
+                with self.subTest(events=events), _MockSSEServer(lambda _, __: (events, None)) as srv:
+                    rc = bench.main(["--strict-live", "--base-url", srv.base_url, "--runs", "1",
+                                     "--vmstat-path", str(vmstat), "--out-json", str(out_json),
+                                     "--out-md", str(Path(td) / "out.md")])
+                    run = json.loads(out_json.read_text())["efforts"][0]["runs"][0]
+                    self.assertEqual(rc, 0 if i == 0 else 3)
+                    self.assertEqual(run["stream_complete"], i == 0)
+                    self.assertEqual(run["decode_tok_s"] is not None, i == 0)
+            with _MockSSEServer(lambda _, __: (good, None)) as srv:
+                rc = bench.main(["--strict-live", "--base-url", srv.base_url, "--runs", "1",
+                                 "--vmstat-path", str(Path(td) / "missing"), "--out-json", str(out_json),
+                                 "--out-md", str(Path(td) / "out.md")])
+                self.assertEqual(rc, 3)
+                data = json.loads(out_json.read_text())
+                self.assertEqual(data["overall"]["swap_evidence_status"], "UNVERIFIED")
+
     def test_split_think_tags_via_http_sse(self) -> None:
         def handler(req: Dict[str, Any], idx: int) -> Tuple[List[Tuple[float, Dict[str, Any]]], None]:
             usage = {

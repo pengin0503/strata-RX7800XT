@@ -323,8 +323,6 @@ inline std::string st_read_all(const std::string& path, const StFile& file, std:
 // On POSIX/Linux, all worker threads share one strictly read-only O_RDONLY|O_CLOEXEC fd via EINTR-safe pread.
 inline std::string st_read_all_parallel(const std::string& path, const StFile& file, std::unique_ptr<unsigned char[]>& buf,
                                         size_t& size, int threads) {
-    buf.reset();
-    size = 0;
     uint64_t end = 0;
     for (const auto& kv : file.tensors) end = kv.second.end > end ? kv.second.end : end;
     if (end > std::numeric_limits<size_t>::max()) return "data section is too large";
@@ -333,29 +331,31 @@ inline std::string st_read_all_parallel(const std::string& path, const StFile& f
     if (!ro.valid()) return "cannot open " + path;
     if (!st_detail::covers(ro.fd, file.data_start, end)) return "short read in " + path;
 #endif
-    size = static_cast<size_t>(end);
-    buf.reset(new (std::nothrow) unsigned char[size ? size : 1]);
-    if (!buf) { size = 0; return "out of memory reading " + path; }
+    const size_t new_size = static_cast<size_t>(end);
+    // Publish the new data only after all parts succeed. Do not clobber a
+    // caller's previous snapshot when opening or reading a replacement fails.
+    std::unique_ptr<unsigned char[]> pending(new (std::nothrow) unsigned char[new_size ? new_size : 1]);
+    if (!pending) return "out of memory reading " + path;
 #if !defined(_WIN32)
-    st_detail::advise_hugepage(buf.get(), size);
+    st_detail::advise_hugepage(pending.get(), new_size);
     const auto read = [&](size_t begin, size_t count) noexcept {
-        return st_detail::pread_exact(ro.fd, buf.get() + begin, count, file.data_start + begin);
+        return st_detail::pread_exact(ro.fd, pending.get() + begin, count, file.data_start + begin);
     };
 #else
     const auto read = [&](size_t begin, size_t count) noexcept {
         FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) return false;
         const int rc = _fseeki64(f, static_cast<long long>(file.data_start + begin), SEEK_SET);
-        const size_t got = rc == 0 ? std::fread(buf.get() + begin, 1, count, f) : 0;
+        const size_t got = rc == 0 ? std::fread(pending.get() + begin, 1, count, f) : 0;
         std::fclose(f);
         return got == count;
     };
 #endif
-    if (!st_detail::read_parts(size, threads, read)) {
-        buf.reset();
-        size = 0;
+    if (!st_detail::read_parts(new_size, threads, read)) {
         return "could not complete parallel read in " + path;
     }
+    buf = std::move(pending);
+    size = new_size;
     return "";
 }
 

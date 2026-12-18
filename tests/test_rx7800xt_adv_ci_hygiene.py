@@ -425,6 +425,16 @@ class TestAdvR2T09CiDeep(unittest.TestCase):
             self.assertFalse(res_empty.ok, msg=f"res={res_empty}")
             self.assertEqual(res_empty.error_code, "NO_TESTS_EXECUTED")
 
+            (tdir / "bare.test.mjs").write_text("// No registered tests.\n", encoding="utf-8")
+            (tdir / "todo.test.mjs").write_text(
+                "import test from 'node:test'; test.todo('future');\n", encoding="utf-8"
+            )
+            res_no_pass = self.ci.run_node_esm_tests_gate(root, jobs=4, timeout_sec=30)
+            self.assertFalse(res_no_pass.ok, msg=f"res={res_no_pass}")
+            self.assertEqual(res_no_pass.error_code, "NO_TESTS_EXECUTED")
+            (tdir / "bare.test.mjs").unlink()
+            (tdir / "todo.test.mjs").unlink()
+
             (tdir / "empty.test.mjs").write_text(
                 "import test from 'node:test';\n"
                 "import assert from 'node:assert/strict';\n"

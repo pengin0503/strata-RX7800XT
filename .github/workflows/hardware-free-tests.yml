@@ -43,6 +43,18 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Set up pinned Lean 4
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        with:
+          auto-config: 'false'
+          build: 'false'
+          test: 'false'
+          lint: 'false'
+          use-mathlib-cache: 'false'
+          use-github-cache: 'false'
+      - name: Verify Lean toolchain before parallel tests
+        run: lean --version
+
       - name: Run Python hardware-free unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
       - name: Run research ledger and screening contract tests

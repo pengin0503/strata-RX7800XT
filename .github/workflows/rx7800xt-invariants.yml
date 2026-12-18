@@ -49,5 +49,17 @@ jobs:
       - name: Run RX 7800 XT unit tests
         run: python3 -m unittest tools/test_rx7800xt_invariants.py
 
+      - name: Set up pinned Lean 4
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        with:
+          auto-config: 'false'
+          build: 'false'
+          test: 'false'
+          lint: 'false'
+          use-mathlib-cache: 'false'
+          use-github-cache: 'false'
+      - name: Verify Lean toolchain before parallel tests
+        run: lean --version
+
       - name: Run hardware-free CI suite
         run: python3 tools/ci_hardware_free_all.py

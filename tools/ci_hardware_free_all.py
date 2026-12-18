@@ -1311,10 +1311,8 @@ def _parse_node_tap_counts(stdout: str) -> dict[str, int] | None:
     matches = _RE_NODE_TAP_STAT.findall(stdout)
     if not matches:
         return None
-    counts: dict[str, int] = {"tests": 0, "pass": 0, "fail": 0, "cancelled": 0, "skipped": 0}
-    for key, val in matches:
-        counts[key] = int(val)
-    return counts
+    counts = {key: int(val) for key, val in matches}
+    return counts if {"tests", "pass", "fail", "cancelled", "skipped"} <= counts.keys() else None
 
 
 def run_node_esm_tests_gate(
@@ -1351,12 +1349,12 @@ def run_node_esm_tests_gate(
         )
     effective_jobs = min(8, os.cpu_count() or 4) if jobs is None else max(1, jobs)
     node_concurrency = 1 if effective_jobs <= 1 else min(len(mjs_files), max(4, min(8, effective_jobs)))
-    cmd = [node_bin, "--test", f"--test-concurrency={node_concurrency}", *(str(p) for p in mjs_files)]
+    cmd = [node_bin, "--test", "--test-reporter=tap", f"--test-concurrency={node_concurrency}", *(str(p) for p in mjs_files)]
     rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
     if err_code is None and rc != 0 and "--test-concurrency" in stderr:
         # Older Node versions without --test-concurrency support: retry cleanly without the flag.
         node_concurrency = 1
-        cmd = [node_bin, "--test", *(str(p) for p in mjs_files)]
+        cmd = [node_bin, "--test", "--test-reporter=tap", *(str(p) for p in mjs_files)]
         rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
     if err_code is not None:
         return _exec_fail(
@@ -1365,7 +1363,18 @@ def run_node_esm_tests_gate(
         )
     tap_counts = _parse_node_tap_counts(stdout)
     metrics: dict[str, Any] = {"test_files": len(mjs_files), "node_concurrency": node_concurrency}
+    if rc == 0 and tap_counts is None:
+        return _finalize_gate(
+            gate_id, name, 0, elapsed_ms, cmd, "", metrics,
+            ["Node did not emit a complete TAP summary"], fail_error_code="MISSING_TEST_SUMMARY"
+        )
     if tap_counts is not None:
+        # Node gives a file with no registered tests an implicit passing test
+        # named after the file. It is not executed test coverage.
+        file_paths = {str(p) for p in mjs_files}
+        implicit = sum(name in file_paths for name in re.findall(r"(?m)^ok \d+ - ([^\r\n]+)$", stdout))
+        tap_counts["tests"] = max(0, tap_counts["tests"] - implicit)
+        tap_counts["pass"] = max(0, tap_counts["pass"] - implicit)
         metrics.update({
             "tests_ran": tap_counts["tests"],
             "passed": tap_counts["pass"],
@@ -1373,7 +1382,7 @@ def run_node_esm_tests_gate(
             "skipped": tap_counts["skipped"],
         })
     if rc == 0 and tap_counts is not None:
-        if tap_counts["tests"] <= tap_counts["skipped"]:
+        if tap_counts["pass"] == 0 and tap_counts["fail"] == 0 and tap_counts["cancelled"] == 0:
             msg = "No Node ESM tests executed (0 tests ran or all tests were skipped)"
             return _finalize_gate(
                 gate_id, name, 0, elapsed_ms, cmd, "", metrics, [msg], fail_error_code="NO_TESTS_EXECUTED"

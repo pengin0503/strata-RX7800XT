@@ -682,8 +682,6 @@ bool strata_pf_gdn_ab_bf16(const uint16_t* X, const uint16_t* A, const uint16_t*
                           (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(A) |
                              reinterpret_cast<uintptr_t>(B)) & 15u) == 0u);
     if (use_wmma) {
-        // Forward-declared in pfg below; dispatched via helper at bottom of file.
-        extern bool strata_pf_gdn_ab_wmma_launch(const uint16_t*, const uint16_t*, const uint16_t*, float*, int64_t, void*);
         if (strata_pf_gdn_ab_wmma_launch(X, A, B, Y, T, stream)) return true;
     }
     narrow_gsu3<2048, 64><<<(unsigned)(2 * T), 128, 0, static_cast<hipStream_t>(stream)>>>(

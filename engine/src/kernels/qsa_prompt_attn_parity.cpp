@@ -355,6 +355,9 @@ int identity_stage_parity(bool page_wave, bool staged = false, bool fast = false
     if (s.n_head != 16 || s.n_head_kv != 2 || s.head_dim != 256 || s.page_size != 4) return 77;
     setenv("STRATA_HIP_WMMA", "1", 1);
     setenv("STRATA_PA_FAST", fast ? "1" : "0", 1);
+    // These mapping fixtures intentionally use arbitrary (unsorted) IDs.
+    // Keep the default-on canonical pair merge out of the comparison.
+    setenv("STRATA_PA_PAIR", "0", 1);
     setenv("STRATA_PF_SWITCH_MIN_T", "0", 1);
     setenv("STRATA_PA_TRIM", "2", 1);
     setenv("STRATA_PA_RPF", "1", 1);

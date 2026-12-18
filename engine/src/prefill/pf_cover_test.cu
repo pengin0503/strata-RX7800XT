@@ -13,7 +13,9 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,8 +25,11 @@
 namespace {
 
 bool ck(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) std::printf("FAIL: %s: %s\n", what, cudaGetErrorString(e));
-    return e == cudaSuccess;
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "FAIL: %s: %s\n", what, cudaGetErrorString(e));
+        std::exit(2);  // Never compare stale data after a failed sync/copy.
+    }
+    return true;
 }
 uint16_t f16_bits(float f) {
     _Float16 h = (_Float16) f;
@@ -110,7 +115,8 @@ Result check_out(const std::vector<float>& y, int64_t T, int64_t ldy, const Mat&
         }
     };
     for (int64_t t = 0; t < T; t += 37) row_ok(t);
-    for (int64_t t = std::max<int64_t>(0, T - 130); t < T; ++t) row_ok(t);
+    for (int64_t t = std::max<int64_t>(0, T - 130); t < T; ++t)
+        if (t % 37 != 0) row_ok(t);
     return r;
 }
 
@@ -123,9 +129,105 @@ void report(const char* what, int64_t T, int64_t N, int64_t K, const Result& r) 
                 ok ? "OK" : "FAIL");
 }
 
+#if defined(STRATA_WMMA_GFX11) && defined(__linux__)
+int swift_session7_ab() {
+    int devices = 0, found = -1;
+    const auto no_board = [] {
+        const char* strict = std::getenv("STRATA_REQUIRE_RX7800XT");
+        const bool required = strict && std::strcmp(strict, "1") == 0;
+        std::fprintf(stderr, "%s: no gfx1101 Wave32 device selected\n", required ? "FAIL" : "SKIP");
+        return required ? 1 : 77;
+    };
+    if (cudaGetDeviceCount(&devices) != cudaSuccess) return no_board();
+    for (int d = 0; d < devices; ++d) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
+        if (std::strncmp(prop.gcnArchName, "gfx1101", 7) == 0 &&
+            (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':') && prop.warpSize == 32) {
+            found = d;
+            break;
+        }
+    }
+    if (found < 0) return no_board();
+    ck(cudaSetDevice(found), "select gfx1101 Wave32");
+    std::mt19937 rng(778);
+    // Each BF16 tile family gets a partial column and token tile. The FP16
+    // shapes exercise the same weights/inputs on either BK32 or BK64.
+    struct Shape { int T, N, K; bool bf16; };
+    const Shape shapes[] = {{65, 65, 64, true}, {129, 129, 128, true},
+                            {129, 1025, 128, true}, {129, 1025, 128, false}};
+    float* dy = nullptr;
+    ck(cudaMalloc(&dy, 129 * (1025 + 8) * sizeof(float)), "malloc board GEMM output");
+    if (setenv("STRATA_PF_BF16_WMMA", "1", 1) != 0) return 2;
+    for (const auto& sh : shapes) {
+        const int stride = sh.K + 8, ldy = sh.N + 8;
+        Mat X = make(sh.T, sh.K, stride, sh.bf16, rng, .5f);
+        Mat W = make(sh.N, sh.K, stride, sh.bf16, rng, .5f);
+        std::vector<float> y(size_t(sh.T) * ldy);
+        for (int mode = 0; mode < (sh.bf16 ? 1 : 2); ++mode) {
+            if (setenv("STRATA_PF_BK64", mode ? "1" : "0", 1) != 0) return 2;
+            for (float beta : {0.f, 1.f}) {
+                // Preserve a separate canary in padding; do not accept writes
+                // outside logical N even if logical values match the oracle.
+                constexpr float padding = -12345.f;
+                for (int t = 0; t < sh.T; ++t) {
+                    auto* row = y.data() + size_t(t) * ldy;
+                    std::fill_n(row, sh.N, beta ? 1.f : NAN);
+                    std::fill(row + sh.N, row + ldy, padding);
+                }
+                ck(cudaMemcpy(dy, y.data(), y.size() * sizeof(float), cudaMemcpyHostToDevice), "poison GEMM");
+                const auto dispatch = sh.bf16 ? strata_pf_gemm_bf16_ld : strata_pf_gemm_f16_ld;
+                if (!dispatch(X.dev, stride, W.dev, stride, dy, sh.T, sh.N, sh.K, ldy, beta, nullptr)) return 1;
+                ck(cudaDeviceSynchronize(), "board GEMM completion");
+                ck(cudaMemcpy(y.data(), dy, y.size() * sizeof(float), cudaMemcpyDeviceToHost), "read GEMM");
+                for (int t = 0; t < sh.T; ++t) {
+                    const auto offset = size_t(t) * ldy;
+                    for (int n = sh.N; n < ldy; ++n) if (y[offset+n] != padding) return 1;
+                    if (beta) for (int n = 0; n < sh.N; ++n) y[offset+n] -= 1.f;
+                }
+                report(sh.bf16 ? "BF16 BK64" : mode ? "FP16 BK64" : "FP16 BK32",
+                       sh.T, sh.N, sh.K, check_out(y, sh.T, ldy, X, W, 0, sh.N, sh.K, 0));
+            }
+        }
+        ck(cudaFree(X.dev), "free GEMM X");
+        ck(cudaFree(W.dev), "free GEMM W");
+    }
+    ck(cudaFree(dy), "free GEMM output");
+    // Validate concatenated A/B outputs and the odd token tail. Call the
+    // candidate directly so a fallback cannot pass its own test.
+    if (setenv("STRATA_PF_BF16_WMMA", "0", 1) != 0) return 2;
+    for (int T : {64, 129, 513}) {
+        Mat X = make(T, 2048, 2048, true, rng, .5f);
+        Mat W = make(64, 2048, 2048, true, rng, .05f);
+        std::vector<float> y(size_t(T) * 64);
+        ck(cudaMalloc(&dy, y.size() * sizeof(float)), "malloc GDN output");
+        for (bool candidate : {false, true}) {
+            ck(cudaMemset(dy, 0xff, y.size() * sizeof(float)), "poison GDN");
+            const auto dispatch = candidate ? strata_pf_gdn_ab_wmma_launch : strata_pf_gdn_ab_bf16;
+            if (!dispatch(X.dev, W.dev, W.dev + 32 * 2048, dy, T, nullptr)) return 1;
+            ck(cudaDeviceSynchronize(), "board GDN completion");
+            ck(cudaMemcpy(y.data(), dy, y.size() * sizeof(float), cudaMemcpyDeviceToHost), "read GDN");
+            report(candidate ? "GDN AB BF16 WMMA" : "GDN AB GSU3", T, 64, 2048,
+                   check_out(y, T, 64, X, W, 0, 64, 2048, 0));
+        }
+        ck(cudaFree(dy), "free GDN output");
+        ck(cudaFree(X.dev), "free GDN X");
+        ck(cudaFree(W.dev), "free GDN W");
+    }
+    return fails ? 1 : 0;
+}
+#endif
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1) {
+        if (argc != 2 || std::strcmp(argv[1], "--swift-session7-ab") != 0) return 2;
+#if defined(STRATA_WMMA_GFX11) && defined(__linux__)
+        return swift_session7_ab();
+#else
+        return 77;
+#endif
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("SKIP: no GPU\n");
@@ -201,16 +303,19 @@ int main() {
         if (strata_pf_gdn_ab_bf16(X.dev, W.dev, W.dev + 32 * 2048, dy, T, nullptr)) {
             any_ran = true;
             fetch(T, 64);
-            for (int64_t t = 0; t < T; ++t) for (int j = 0; j < 64; ++j) {
-                float sum[3] = {};
-                for (int k = 0; k < 2048; ++k) {
-                    float& part = sum[k / 16 % 3];
-                    part = std::fma(X.val[t * 2048 + k], W.val[j * 2048 + k], part);
-                }
-                const float exact = (sum[0] + sum[1]) + sum[2];
-                if (std::memcmp(&exact, &y[t * 64 + j], sizeof(float))) {
-                    std::fprintf(stderr, "GDN AB mismatch at token %lld col %d\n", (long long)t, j);
-                    return 1;
+            const char* exact_env = std::getenv("STRATA_PF_BF16_WMMA");
+            if (exact_env && exact_env[0] == '0') {
+                for (int64_t t = 0; t < T; ++t) for (int j = 0; j < 64; ++j) {
+                    float sum[3] = {};
+                    for (int k = 0; k < 2048; ++k) {
+                        float& part = sum[k / 16 % 3];
+                        part = std::fma(X.val[t * 2048 + k], W.val[j * 2048 + k], part);
+                    }
+                    const float exact = (sum[0] + sum[1]) + sum[2];
+                    if (std::memcmp(&exact, &y[t * 64 + j], sizeof(float))) {
+                        std::fprintf(stderr, "GDN AB mismatch at token %lld col %d\n", (long long)t, j);
+                        return 1;
+                    }
                 }
             }
             report("gdn_ab", T, 64, 2048, check_out(y, T, 64, X, W, 0, 64, 2048, 0));

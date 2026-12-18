@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import struct
 import tempfile
 import unittest
 
@@ -50,6 +51,59 @@ class DesktopLaunch(unittest.TestCase):
             "--alias", "nemochonk-nano-95b", "--ctx-size", "4096", "--parallel", "1",
             "--threads", "8", "--n-gpu-layers", "20", "--n-cpu-moe", "18", "--jinja",
         ])
+
+    def test_device_listing_does_not_require_weights(self):
+        p = subprocess.run(["python3", REAL, "--llama-server", self.server, "--list-devices"],
+                           capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout), [["--list-devices"], False])
+
+    @unittest.skipIf(not Path("/proc/swaps").is_file() or
+                     len(Path("/proc/swaps").read_text().splitlines()) != 1,
+                     "launcher intentionally refuses active Linux swap")
+    def test_device_split_and_builtin_mtp_are_explicit(self):
+        def string(value):
+            raw = value.encode()
+            return struct.pack("<Q", len(raw)) + raw
+
+        names = ["blk.0.test.weight"] + [
+            f"blk.40.nextn.{k}.weight" for k in ("eh_proj", "enorm", "hnorm", "shared_head_norm")
+        ]
+        meta = string("general.architecture") + struct.pack("<I", 8) + string("nemochonk")
+        for key, value in (("nemochonk.block_count", 41), ("nemochonk.nextn_predict_layers", 1)):
+            meta += string(key) + struct.pack("<II", 4, value)
+        directory = b"".join(string(n) + struct.pack("<IQIQ", 1, 8, 0, i * 32)
+                             for i, n in enumerate(names))
+        data = struct.pack("<4sIQQ", b"GGUF", 3, len(names), 3) + meta + directory
+        self.model.write_bytes(data + bytes((-len(data) % 32) + len(names) * 32))
+        p = self.launch(None, "--device", "Vulkan1", "--device", "Vulkan2",
+                        "--tensor-split", "16,12", "--builtin-mtp")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        args, _ = json.loads(p.stdout)
+        self.assertEqual(args[-9:], [
+            "--device", "Vulkan1,Vulkan2", "--split-mode", "layer",
+            "--tensor-split", "16,12", "--spec-type", "draft-mtp", "--jinja",
+        ])
+
+    def test_split_and_device_input_fail_closed(self):
+        head = self.dir / "local-00001-of-00003.gguf"
+        head.write_bytes(b"GGUF")
+        for args, error in [
+            (("--device", "Vulkan1", "--device", "Vulkan1"), "unique"),
+            (("--device", "Vulkan1", "--gpu-layers", "0"), "incompatible"),
+            (("--tensor-split", "0,1"), "positive"),
+            (("--device", "Vulkan1", "--tensor-split", "1,1"), "one weight"),
+        ]:
+            p = self.launch(None, *args)
+            self.assertEqual(p.returncode, 2, p.stderr)
+            self.assertIn(error, p.stderr)
+        p = self.launch(head)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("local-00002-of-00003.gguf", p.stderr)
+
+        p = self.launch(None, "--builtin-mtp")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("built-in MTP", p.stderr)
 
     def test_invalid_model_and_unsafe_options_never_start_server(self):
         other = self.dir / "invalid.gguf"

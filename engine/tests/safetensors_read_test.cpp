@@ -50,6 +50,11 @@ int main() {
     size_t size = 1;
     assert(!st_read_all_parallel(path, file, bytes, size, 4).empty());
     assert(size == 1 && bytes.get() == old && bytes[0] == 43);
+    assert(!st_read_all_parallel(path + ".absent", file, bytes, size, 4).empty());
+    assert(size == 1 && bytes.get() == old && bytes[0] == 43);
+    write(header);
+    assert(st_read_all_parallel(path, file, bytes, size, 4).empty());
+    assert(size == payload.size() && std::equal(payload.begin(), payload.end(), bytes.get()));
 #endif
     const auto old_start = file.data_start;
     for (const std::string invalid : {

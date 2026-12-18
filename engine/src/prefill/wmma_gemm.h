@@ -83,6 +83,10 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
 
 
 #if defined(STRATA_WMMA_GFX11)
+// Direct kernel entry for the board parity fixture. Unlike the public GDN
+// dispatcher, this cannot fall back to the scalar GSU3 implementation.
+bool strata_pf_gdn_ab_wmma_launch(const uint16_t* X, const uint16_t* A, const uint16_t* B,
+                                  float* Y, int64_t T, void* stream);
 // Indexer-query projection only: X[t,2048], W[512,2048], Y[t,512].
 bool strata_wmma_qsa_query_bf16(const uint16_t* x, const uint16_t* w, float* y, int64_t t, void* stream);
 // gfx1101 native shared SwiGLU: same FP16 S23 PFG products into one FP16 image.

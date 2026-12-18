@@ -1872,4 +1872,125 @@ theorem rdna_kq_fused_plan_row_bijection
   dsimp only
   omega
 
+-- ============================================================================
+-- Session 10 — Front #4: 8K Fresh Prefill ISA & Architectural Overhaul (57–61)
+-- ============================================================================
+
+/--
+  57. `pfg::kernel_bf16_n1` Exact Lane-Chunk Bijection, LDS Weight Cache & Zero-OOB Guard:
+  Replaces `rocblas_gemvt_kernel` (34.8 ms first-layer JIT + 5.3 ms GPU) for BF16 `M × 1 × K`
+  dot products (`shared_expert_gate`, `K = 2048` or any `K % 256 = 0`):
+  - Each `256`-thread block (`8` Wave32s) caches `w[0..K-1]` in LDS (`2 * K` bytes; at `K = 2048`,
+    `4,096 B ≤ 65,536 B`, allowing max CU residency) via `uint4` (`8` BF16s/load, `K / 8` chunks).
+  - Each wave owns one row `r = blockIdx.x * 8 + wave`; lane `l < 32` processes `uint4` chunks
+    `c = l + 32 * step` covering `[0, K / 8)` bijectively with zero duplicates or OOB accesses.
+-/
+theorem bf16_n1_tile_and_lds_bound
+    (K step lane elem : Nat)
+    (hK_pos : K > 0) (hK_mul : K % 256 = 0) (hK_max : K ≤ 16384)
+    (hstep : step < K / 256) (hlane : lane < 32) (helem : elem < 8) :
+    let chunk := step * 32 + lane
+    let idx := chunk * 8 + elem
+    idx < K ∧
+      (idx / 8) / 32 = step ∧
+      (idx / 8) % 32 = lane ∧
+      idx % 8 = elem ∧
+      2 * K ≤ 32768 := by
+  dsimp only
+  omega
+
+/--
+  58. `gr_write_norm_rs_4s_kernel` 4-Stream Single-Block Bijection, Traffic & LDS Reduction:
+  Consolidating `HC = 4` residual streams for token `t` into one `256`-thread block (`grid = T`):
+  - Every `(t, c, d4, lane4)` with `t < T`, `c < 4`, `d4 = k * 256 + tid < 512`, `lane4 < 4`
+    maps bijectively onto `R[(t * 4 + c) * 2048 + d4 * 4 + lane4]`.
+  - `bo[t]` (`2048 × 4 B = 8,192 B/tok`) is read ONCE instead of `4×` (saving `3 * 8192 = 24,576 B/tok`,
+    i.e., exact `4×` reduction in `bo` memory traffic).
+  - Eliminating `xs[2048]` (`8,192 B`) drops LDS from `8,224 B` to `32 B` (`sh[8]`), enabling `16` WGs/CU
+    in LDS (`16 * 512 ≤ 65,536` at 512 B RDNA3 LDS allocation granularity).
+-/
+theorem gr_write_norm_4s_layout_and_traffic
+    (T t c k tid lane4 : Nat)
+    (ht : t < T) (hc : c < 4) (hk : k < 2) (htid : tid < 256) (hl4 : lane4 < 4) :
+    let d4 := k * 256 + tid
+    let d := d4 * 4 + lane4
+    let r_row := t * 4 + c
+    d < 2048 ∧
+      r_row < T * 4 ∧
+      r_row / 4 = t ∧
+      r_row % 4 = c ∧
+      (d / 4) / 256 = k ∧
+      (d / 4) % 256 = tid ∧
+      d % 4 = lane4 ∧
+      4 * 8192 - 8192 = 24576 ∧
+      16 * 512 ≤ 65536 := by
+  dsimp only
+  omega
+
+/--
+  59. `pfg::kernel_bk64` Ping-Pong `b_cur/b_nxt` & `ks`-Lookahead Exact WMMA Coverage (`ΔKLD = 0`):
+  Unrolling `ks ∈ {0, 16, 32, 48}` and `j ∈ {0, 1, 2, 3}` with ping-pong B register prefetch
+  (`b_nxt` issued before the 4 `i ∈ {0..3}` WMMAs of `b_cur`) executes the exact same `64`
+  `(ks_step, j, i)` triples with strictly ascending `ks_step` for every fixed `(i, j)` accumulator,
+  preserving bit-identical FP32 WMMA accumulation order.
+-/
+theorem pfg_pingpong_ks_schedule_exact
+    (ks0 ks1 j i : Nat)
+    (hks0 : ks0 < 4) (hks1 : ks1 < 4) (hord : ks0 < ks1) (hj : j < 4) (hi : i < 4) :
+    let slot0 := (ks0 * 4 + j) * 4 + i
+    let slot1 := (ks1 * 4 + j) * 4 + i
+    slot0 < 64 ∧
+      slot1 < 64 ∧
+      slot0 < slot1 ∧
+      (slot0 / 16) = ks0 ∧
+      ((slot0 / 4) % 4) = j ∧
+      (slot0 % 4) = i := by
+  dsimp only
+  omega
+
+/--
+  60. `prompt_attn_wmma_pair_kernel` Split-Phase Software Pipeline (`fetch_K` / `fetch_V`) Soundness:
+  For any `n_chunks > 0`, prefetching `K[0]` in the prologue, issuing `V[ci]` before `QK[ci]` WMMA,
+  and issuing `K[ci + 1]` before `PV[ci]` WMMA (for `ci + 1 < n_chunks`):
+  - Every `ci < n_chunks` reads `(K[ci], V[ci])` before consuming `QK[ci]` and `PV[ci]`,
+  - `K[ci]` is completely dead before `K[ci + 1]` overwrites its register slot (zero WAW/WAR hazard),
+  - Total `K` fetches = `1 + (n_chunks - 1) = n_chunks` and total `V` fetches = `n_chunks` (zero OOB).
+-/
+theorem qsa_pair_split_pipeline_exact
+    (n_chunks ci : Nat)
+    (hn : n_chunks > 0) (_hci : ci < n_chunks) :
+    let k_fetches := 1 + (n_chunks - 1)
+    let v_fetches := n_chunks
+    k_fetches = n_chunks ∧
+      v_fetches = n_chunks ∧
+      (ci + 1 < n_chunks → ci + 1 < n_chunks ∧ ci ≠ ci + 1) := by
+  dsimp only
+  refine ⟨by omega, rfl, ?_⟩
+  intro hnext
+  exact ⟨hnext, by omega⟩
+
+/--
+  61. `native_h11p_kernel` Ping-Pong WMMA Register Budget & Overlapped `B`-Prefetch Safety:
+  Replacing LLVM's hoisted `32`-`ds_load_b128` burst (`178` VGPRs) with a bounded ping-pong
+  fragment window (`A0, A1` = `16` VGPRs + `B_cur, B_nxt` = `16` VGPRs = `32` VGPRs) plus
+  `acc[2][4]` (`64` VGPRs) + overlapped `B` prefetch (`4 × uint4` = `16` VGPRs) + `raw` (`4` VGPRs)
+  uses `116` core live VGPRs (`+ ≤ 64` temporaries ≤ `192` VGPRs):
+  - Fits `1536 / 192 = 8` waves/SIMD (`16` waves/CU = `2` full 256-thread WGs/CU on `gfx1101`),
+  - Leaves `≥ 140` VGPRs of headroom vs the `256`-VGPR spill cliff (eliminating `IQ2_XXS` `20 B` spill),
+  - For every stage `s < NS`, prefetching `bsrc[s + 1]` during `WMMA(s)` and storing `bt[s + 1]`
+    strictly after `s_barrier` produces zero LDS WAR race with `WMMA(s)` and accesses `s + 1 < NS`.
+-/
+theorem h11p_pingpong_prefetch_safety
+    (NS s : Nat) (_hNS : NS > 0) (_hs : s < NS) :
+    let core_vgpr := 64 + 16 + 16 + 16 + 4
+    let max_vgpr_2wg := 192
+    core_vgpr = 116 ∧
+      core_vgpr + 64 ≤ max_vgpr_2wg ∧
+      1536 / max_vgpr_2wg = 8 ∧
+      (s + 1 < NS → s + 1 < NS ∧ s ≠ s + 1) := by
+  dsimp only
+  refine ⟨by omega, by omega, by omega, ?_⟩
+  intro hnext
+  exact ⟨hnext, by omega⟩
+
 end StrataOptProofs

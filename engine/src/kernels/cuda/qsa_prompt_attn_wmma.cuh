@@ -665,48 +665,66 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_kernel(
         return (page >= 0) ? (page * n_kv_heads + kvh) * page_size + off : -1;
     };
 
-    struct Chunk {
+    struct KChunk {
         long long row;
-        uint4 v[4];
-        uint16_t ksc_bits, vsc_bits;
+        uint16_t ksc_bits;
         uint32_t kx[4][PA_KL / 4];
     };
-    auto fetch = [&](long long row, Chunk& d) {
-        d.row = row;
-        d.ksc_bits = 0u;
-        d.vsc_bits = 0u;
+    struct VChunk {
+        uint4 v[4];
+        uint16_t vsc_bits;
+    };
+    auto fetch_k = [&](long long row, KChunk& kd) {
+        kd.row = row;
+        kd.ksc_bits = 0u;
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk)
 #pragma unroll
-            for (int i = 0; i < PA_KL / 4; ++i) d.kx[kk][i] = 0u;
-        d.v[0] = d.v[1] = d.v[2] = d.v[3] = make_uint4(0, 0, 0, 0);
+            for (int i = 0; i < PA_KL / 4; ++i) kd.kx[kk][i] = 0u;
         if (row >= 0) {
             const long long row_scale_off = row * (HD / KV_Q8_GROUP);
             const long long row_kv_off = row * HD;
-            d.ksc_bits = kv_load_u16<NT_KV>(k_scale_base + row_scale_off);
+            kd.ksc_bits = kv_load_u16<NT_KV>(k_scale_base + row_scale_off);
             const uint4* ksrc = reinterpret_cast<const uint4*>(k_q_base + row_kv_off);
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
                 const uint4 v = kv_load_u4<NT_KV>(ksrc + kk);
-                d.kx[kk][0] = v.x; d.kx[kk][1] = v.y; d.kx[kk][2] = v.z; d.kx[kk][3] = v.w;
+                kd.kx[kk][0] = v.x; kd.kx[kk][1] = v.y; kd.kx[kk][2] = v.z; kd.kx[kk][3] = v.w;
             }
+        }
+    };
+    auto fetch_v = [&](long long row, VChunk& vd) {
+        vd.vsc_bits = 0u;
+        vd.v[0] = vd.v[1] = vd.v[2] = vd.v[3] = make_uint4(0, 0, 0, 0);
+        if (row >= 0) {
+            const long long row_scale_off = row * (HD / KV_Q8_GROUP);
+            const long long row_kv_off = row * HD;
             const uint4* vsrc = reinterpret_cast<const uint4*>(v_q_base + row_kv_off);
-            d.v[0] = kv_load_u4<NT_KV>(vsrc);     d.v[1] = kv_load_u4<NT_KV>(vsrc + 1);
-            d.v[2] = kv_load_u4<NT_KV>(vsrc + 2); d.v[3] = kv_load_u4<NT_KV>(vsrc + 3);
-            d.vsc_bits = kv_load_u16<NT_KV>(v_scale_base + row_scale_off);
+            vd.v[0] = kv_load_u4<NT_KV>(vsrc);     vd.v[1] = kv_load_u4<NT_KV>(vsrc + 1);
+            vd.v[2] = kv_load_u4<NT_KV>(vsrc + 2); vd.v[3] = kv_load_u4<NT_KV>(vsrc + 3);
+            vd.vsc_bits = kv_load_u16<NT_KV>(v_scale_base + row_scale_off);
         }
     };
 
-    auto run_chunk = [&](const Chunk& cd, uint32_t m0, uint32_t m1, bool need_pre_bar) {
+    // Session 10 Wave 1D (Lean 4 Theorem 60): split-phase software pipeline.
+    // Issue V[cur] load BEFORE QK WMMA (hiding 100% of V latency behind QK + softmax),
+    // and issue K[next] load BEFORE V transpose + PV WMMA (reusing dead K[cur] VGPRs,
+    // hiding 100% of K[next] latency behind V transpose + PV WMMA).
+    auto run_chunk_pipe = [&](KChunk& kd, uint32_t m0, uint32_t m1, bool need_pre_bar,
+                              bool has_next, long long next_row) {
+        const long long cur_row = kd.row;
+        VChunk vd;
+        fetch_v(cur_row, vd);
+        __builtin_amdgcn_sched_barrier(0);
         if (warp == 0) {
-            const uint32_t vm = static_cast<uint32_t>(__ballot(cd.row >= 0));
+            const uint32_t vm = static_cast<uint32_t>(__ballot(cur_row >= 0));
             if (lane == 0) S.valid_mask = vm;
         }
         wf8 s0 = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         wf8 s1 = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
-            const wh8 b_self = i8_to_h(cd.kx[kk]);
+            const wh8 b_self = i8_to_h(kd.kx[kk]);
             const PaVec8U32 ps = __builtin_bit_cast(PaVec8U32, b_self);
             PaVec8U32 po;
 #pragma unroll
@@ -718,7 +736,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_kernel(
             s0 = wmma_f16(qh[kk], b0, s0);
             s1 = wmma_f16(qh[kk], b1, s1);
         }
-        const float ks_raw = __half2float(__ushort_as_half(cd.ksc_bits));
+        const float ks_raw = __half2float(__ushort_as_half(kd.ksc_bits));
         const float ksc = isfinite(ks_raw) ? ks_raw : 0.0f;
         const float ksc_other = __int_as_float(__builtin_amdgcn_permlanex16(
             __float_as_int(ksc), __float_as_int(ksc), 0x76543210u, 0xfedcba98u, false, false));
@@ -764,7 +782,12 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_kernel(
                 S.mrow[r] = m_new;
             }
         }
-        const float vs_raw = __half2float(__ushort_as_half(cd.vsc_bits));
+        // kd is now dead -> prefetch K[next] overlapped with V transpose + PV WMMA!
+        if (has_next) {
+            fetch_k(next_row, kd);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        const float vs_raw = __half2float(__ushort_as_half(vd.vsc_bits));
         const float vsc = isfinite(vs_raw) ? vs_raw : 0.0f;
         float vmax = qsa_pa_warp_max_desc(vsc);
         const bool vmax_ok = (vmax > 0.0f && isfinite(vmax));
@@ -775,10 +798,10 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_kernel(
             const uint32_t sel1 = (ql & 1) ? 0x03070105u : 0x06020400u;
             const uint32_t sel2 = (ql & 2) ? 0x03020706u : 0x05040100u;
             const uint32_t words[16] = {
-                cd.v[0].x, cd.v[0].y, cd.v[0].z, cd.v[0].w,
-                cd.v[1].x, cd.v[1].y, cd.v[1].z, cd.v[1].w,
-                cd.v[2].x, cd.v[2].y, cd.v[2].z, cd.v[2].w,
-                cd.v[3].x, cd.v[3].y, cd.v[3].z, cd.v[3].w,
+                vd.v[0].x, vd.v[0].y, vd.v[0].z, vd.v[0].w,
+                vd.v[1].x, vd.v[1].y, vd.v[1].z, vd.v[1].w,
+                vd.v[2].x, vd.v[2].y, vd.v[2].z, vd.v[2].w,
+                vd.v[3].x, vd.v[3].y, vd.v[3].z, vd.v[3].w,
             };
 #pragma unroll
             for (int g = 0; g < 16; ++g) {
@@ -829,24 +852,23 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_kernel(
     if (both_dense) {
         const int n_max = max(n0, n1);
         const int n_chunks = (n_max + WCH - 1) / WCH;
-        long long nrow = n_chunks > 0 ? cell_to_row(lane < n_max ? lane : -1) : -1;
-        for (int ci = 0; ci < n_chunks; ++ci) {
-            const int c0 = ci * WCH;
-            Chunk d;
-            fetch(nrow, d);
-            if (ci + 1 < n_chunks) {
-                const int nc = (ci + 1) * WCH + lane;
-                nrow = cell_to_row(nc < n_max ? nc : -1);
+        if (n_chunks > 0) {
+            KChunk kd;
+            fetch_k(cell_to_row(lane < n_max ? lane : -1), kd);
+            for (int ci = 0; ci < n_chunks; ++ci) {
+                const int c0 = ci * WCH;
+                const bool has_next = (ci + 1 < n_chunks);
+                const long long next_row = has_next ? cell_to_row(((ci + 1) * WCH + lane) < n_max ? ((ci + 1) * WCH + lane) : -1) : -1;
+                const int rem0 = min(WCH, max(0, n0 - c0));
+                const int rem1 = min(WCH, max(0, n1 - c0));
+                const uint32_t m0 = (rem0 >= 32) ? 0xFFFFFFFFu : ((1u << rem0) - 1u);
+                const uint32_t m1 = (rem1 >= 32) ? 0xFFFFFFFFu : ((1u << rem1) - 1u);
+                run_chunk_pipe(kd, m0, m1, ci > 0, has_next, next_row);
             }
-            const int rem0 = min(WCH, max(0, n0 - c0));
-            const int rem1 = min(WCH, max(0, n1 - c0));
-            const uint32_t m0 = (rem0 >= 32) ? 0xFFFFFFFFu : ((1u << rem0) - 1u);
-            const uint32_t m1 = (rem1 >= 32) ? 0xFFFFFFFFu : ((1u << rem1) - 1u);
-            run_chunk(d, m0, m1, ci > 0);
         }
     } else {
-        // Streaming 2-pointer sorted merge of ids0[0..n0-1] and ids1[0..n1-1] via 64-int LDS windows
-        // (100% LDS hits during merge, 4-cell block fast path -> 8 steps instead of 32).
+        // Streaming 2-pointer sorted merge of ids0[0..n0-1] and ids1[0..n1-1] via 64-int LDS windows,
+        // pipelined 1 chunk ahead so K[next] fetches overlap 100% with V transpose + PV WMMA!
         int p0 = 0, p1 = 0, b0 = 0, b1 = 0;
         if (warp == 0) {
             S.id_buf0[lane]      = (lane < n0) ? __ldg(ids0 + lane) : INT_MAX;
@@ -857,8 +879,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_kernel(
             S.id_buf1[lane + 32] = (lane + 32 < n1) ? __ldg(ids1 + lane + 32) : INT_MAX;
         }
         hip_lds_barrier();
-        while (p0 < n0 || p1 < n1) {
-            // Refill 64-int LDS windows before either pointer gets within 36 of window end (zero OOB / zero global loads in merge!)
+        auto merge_next = [&](uint32_t& out_m0, uint32_t& out_m1, long long& out_row) {
             const bool rf0 = (p0 + 36 > b0 + 64) && (b0 + 64 < n0);
             const bool rf1 = (p1 + 36 > b1 + 64) && (b1 + 64 < n1);
             if (rf0 || rf1) {
@@ -887,9 +908,6 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_kernel(
                     const int v0 = (c0 < n0) ? S.id_buf0[o0] : INT_MAX;
                     const int v1 = (c1 < n1) ? S.id_buf1[o1] : INT_MAX;
                     const int vmin = (v0 < v1) ? v0 : v1;
-                    // Fast 4-cell page-block step (idx_block == 4): cuts 32 steps -> 8 steps!
-                    // Lean-4-proven soundness guard (qsa_pair_4cell_merge_sound): when !eq0 (resp. !eq1),
-                    // require v0 >= vmin + 4 (resp. v1 >= vmin + 4) so no element in (vmin, vmin+3] is skipped.
                     if (k <= WCH - 4 && (vmin & 3) == 0 && vmin <= INT_MAX - 4) {
                         const bool eq0 = (v0 == vmin);
                         const bool eq1 = (v1 == vmin);
@@ -922,13 +940,26 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_kernel(
             hip_lds_barrier();
             p0 = S.u_p0;
             p1 = S.u_p1;
-            const uint32_t m0 = S.u_m0;
-            const uint32_t m1 = S.u_m1;
-            const long long row = cell_to_row(S.u_cell[lane]);
-            Chunk d;
-            fetch(row, d);
-            // Already synchronized by hip_lds_barrier() above -> no redundant pre-bar needed!
-            run_chunk(d, m0, m1, false);
+            out_m0 = S.u_m0;
+            out_m1 = S.u_m1;
+            out_row = cell_to_row(S.u_cell[lane]);
+        };
+        if (p0 < n0 || p1 < n1) {
+            uint32_t cur_m0 = 0u, cur_m1 = 0u;
+            long long cur_row = -1;
+            merge_next(cur_m0, cur_m1, cur_row);
+            KChunk kd;
+            fetch_k(cur_row, kd);
+            for (int iter = 0; ; ++iter) {
+                const bool has_next = (p0 < n0 || p1 < n1);
+                uint32_t nxt_m0 = 0u, nxt_m1 = 0u;
+                long long nxt_row = -1;
+                if (has_next) merge_next(nxt_m0, nxt_m1, nxt_row);
+                run_chunk_pipe(kd, cur_m0, cur_m1, !has_next && iter > 0, has_next, nxt_row);
+                if (!has_next) break;
+                cur_m0 = nxt_m0;
+                cur_m1 = nxt_m1;
+            }
         }
     }
 

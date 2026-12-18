@@ -456,9 +456,23 @@ bool gr_upmix_exact_q8(const uint16_t* lo16, const uint8_t* planar, const float*
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
     if (T <= 0 || !R || !bo || !w_norm_next || !rs) return;
+    const int64_t eff_ldx = ldx > 0 ? ldx : D;
+#if defined(__HIPCC__)
+    if (N == 2048 && HC == 4 && xn16_lo == nullptr &&
+        (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0u &&
+        (((uintptr_t) xn16) & 7u) == 0u && (eff_ldx & 3) == 0) {
+        const char* env = std::getenv("STRATA_PF_GR_WRITE_4S");
+        if (!env || env[0] != '0') {
+            gr_write_norm_rs_4s_kernel<<<(unsigned) T, 256, 0, (GpuStream) stream>>>(
+                R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, eff_ldx, f16img ? 1 : 0);
+            check("gr_write_norm_rs_4s");
+            return;
+        }
+    }
+#endif
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
                                                                                     rs, xn16, xn16_lo,
-                                                                                    ldx > 0 ? ldx : D, f16img ? 1 : 0);
+                                                                                    eff_ldx, f16img ? 1 : 0);
     check("gr_write_norm_rs");
 }
 

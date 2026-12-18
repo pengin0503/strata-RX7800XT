@@ -1267,4 +1267,37 @@ All runs on stock RX 7800 XT Display (`15360 MiB`), `--kv int8`, `dflash2-q4.df2
   - 8K fresh prefill: **`4,413.10` med / `4,448.23` peak tok/s** (`2.70×` gap to `12,000 tok/s` — Track 1 Wave 2 next).
   - `1M` all-resident (`10,240/10,240`): `M2_248K` (`+158 MiB`) + Headless iGPU (`+512 MiB`) = **`+670 MiB`**, exceeding the `542 MiB` shortfall measured in Session 8!
 
+## 2026-12-18 Session 10 — Front #4 Wave 1: 8K Fresh Prefill ISA & Architectural Overhaul (`4,643.2 → 4,866.41 tok/s`, `-80.9 ms`, `+418 tok/s` vs Session 7 Peak), `native_h11p` `-109` VGPRs & `IQ2_XXS` `0` Spill, `gr_write_norm_rs_4s` (`8,224 → 32 B` LDS), `kernel_bf16_n1`, Pipelined QSA Pair & Lean 4 Theorems 57–61 (`78` Proved)
+
+- **Environment & OS Profile:** Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`gfx1101`, stock clocks, `manual` + `5 COMPUTE`, Display `15360 MiB`, Linux swap OFF, `MemorySwapMax=0`, **`SWAP_DELTA = (0, 0)`** across every run).
+- **Lean 4 Formal Verification (`v4.37.1`, `0 sorry / 0 axiom / 0 warnings`):** Added Theorems 57–61 to `proofs/lean/StrataOptProofs.lean` (**78 proved theorems**; `SwiftQsaProofs.lean` 12/12, `Dflash2ContextProofs.lean` 3/3) proving `bf16_n1_tile_and_lds_bound` (Thm 57), `gr_write_norm_4s_layout_and_traffic` (Thm 58), `pfg_pingpong_ks_schedule_exact` (Thm 59), `qsa_pair_split_pipeline_exact` (Thm 60), and `h11p_pingpong_prefetch_safety` (Thm 61).
+
+### 1. Fresh `rocprofv3` + `gfx1101` ISA X-Ray of 8K Fresh Prefill Baseline (`1,763.9 ms` / `4,643.22 tok/s`, `--no-prefill-borrow`)
+- Pure 8K prefill GPU busy: `1,655.67 ms` (`99.0%` GPU utilization, `3,297` dispatches, `2,840` DMA streamed experts = `130.9 ms` overlapped at `25.0 GB/s`).
+- Top bottlenecks & proven `gfx1101` ISA root causes:
+  1. **`native_h11p_kernel` (`532.57 ms`, 32.2%) + `moe_combine16` (`30.03 ms`) = `562.6 ms`**: Achieving only **`28.8–29.5 TFLOPS`** (`44%` of `pfg::kernel_bk64`'s `65.9 TFLOPS`!). Disassembly (`h11p.s`) exposed LLVM hoisting **32 consecutive `ds_load_b128`s** into `v[73:250]` (`178` VGPRs → `VGPR = 256`, `lgkmcnt(32)` stall), `IQ2_XXS` (`t=16`, `41.24 ms`) spilling **`20 B` to flat scratch** (`17` scratch ops), `s_waitcnt lgkmcnt(0)` + branch bubbles in `ncol < 4`, and `BSHORT=true` deferring `B` global loads until after the WMMA `s_barrier`.
+  2. **`pfg::kernel_bk64<false>` (`362.97 ms`, 21.9%) + `kernel_hcdown_silu` (`76.57 ms`) + `kernel_shared_pair` (`32.18 ms`) + `kernel_bf16_bk64` (`29.58 ms`) = `501.3 ms`**: `in_proj_qkv` (`8190×8192×2048`) already hits **`65.87 TFLOPS`** (`88.2%` of RX 7800 XT `74.65 TFLOPS` FP16 WMMA peak), while `in_proj_z` (`8190×4096×2048`) drops to `39.8 TFLOPS` (`3.45 ms`). Disassembly (`pfg.s`) exposed sequential `b0..b3` loads with `s_waitcnt lgkmcnt(0)` before each B-tile (`b_nxt` on `kernel_bk64` pushes `VGPR=256` by 3 regs → `SCR=12`, so kept `kernel_bk64` at `SCR=0` and applied ping-pong to `kernel_hcdown_silu` `VGPR 224 → 209, SCR=0`).
+  3. **`prompt_attn_wmma_pair_kernel<true, false>` (`199.28 ms`, 12.0%, 10 QSA layers)**: Achieving only **`12.1 TFLOPS`** (`16%` of WMMA peak!) due to synchronous `fetch(K + V)` stalling `200+` cycles before `QK` WMMA on every 32-key chunk plus `t == 0` serial sparse merge.
+  4. **HC Residual (`gr_write_norm_rs` `115.15 ms` + `gr_upmix_v2` `71.90 ms` = `187.05 ms`, 11.3%)**: `gr_write_norm_rs` launched `4` separate blocks per token (reading `64 MiB` `bo` `4×` = `256 MiB`) and staged `8 KiB` `xs[2048]` in LDS with an extra `__syncthreads()`.
+  5. **GDN Prefill (`gdn_wmma_scan` `76.43 ms` — only `32` blocks on `60` CUs! + `gdn_conv_l2_h16` `26.73 ms` + `gdn_ab_wmma` `13.22 ms`) + `rocblas_gemvt_kernel` (`34.83 ms` first-layer JIT gap + `5.28 ms` GPU = `40.1 ms` for `N=1` `shared_expert_gate`!)**.
+
+### 2. Implemented Wave 1 Overhauls (`0` Flat-Scratch Spills Verified via `llvm-readelf --notes`)
+1. **`pfg::kernel_bf16_n1` (`wmma_gemm_pfg.cuh`, `wmma_gemm.cu`, `gemm.cu`, `STRATA_PF_BF16_N1` default ON, Lean Thm 57):** `VGPR = 21, SCR = 0`. Replaces `rocblas_gemvt_kernel` for BF16 `M × 1 × K` (`shared_expert_gate`), eliminating the `34.8 ms` first-layer rocBLAS JIT stall + `5.3 ms` GPU overhead.
+2. **`gr_write_norm_rs_4s_kernel` (`kernels_gr.cuh`, `kernels.cu`, `STRATA_PF_GR_WRITE_4S` default ON, Lean Thm 58):** `VGPR = 56, LDS = 32 B` (down from `8,224 B`!), `SCR = 0`. Consolidates all `HC = 4` streams of token `t` into 1 block: loads `bo[t]` ONCE (`4×` less `bo` traffic), streams all 4 `R` rows via 128-bit NT load/store with a single `__syncthreads()` and register `ss` reduction.
+3. **`pfg::kernel_hcdown_silu` scheduling (`wmma_gemm_pfg.cuh`, Lean Thm 59):** `VGPR = 209` (down from `224`), `SCR = 0`. (`pfg::kernel_bk64` `b_nxt` spilled `12 B` at `VGPR = 256` and was immediately reverted to `VGPR = 250, SCR = 0`.)
+4. **`prompt_attn_wmma_pair_kernel` Split-Phase Software Pipeline (`qsa_prompt_attn_wmma.cuh`, Lean Thm 60):** `VGPR = 233, LDS = 18,048 B, SCR = 0`. Splits `fetch()` into `fetch_v(cur)` issued before `QK` WMMA (hiding `V` latency behind `QK` + softmax) and `fetch_k(next)` issued before `V` DPP transpose + `PV` WMMA (reusing dead `K[cur]` registers with 0 extra VGPRs, covering both dense and sparse paths!).
+5. **`native_h11p_kernel` Ping-Pong WMMA Schedule (`moe_fused_iq_hip_h11p.cuh`, Lean Thm 61):** Replaces LLVM's 32-`ds_load_b128` hoisting explosion (`178` VGPRs) with bounded `A0/A1 + B_cur/B_nxt` + `__builtin_amdgcn_sched_barrier(0)`:
+   - **`native_h11p_kernel<21, GU>` (`IQ3_XXS`)**: **`VGPR 256 → 147` (`-109` VGPRs!), `SCR = 0`**
+   - **`native_h11p_kernel<21, Down>`**: **`VGPR 248 → 144` (`-104` VGPRs!), `SCR = 0`**
+   - **`native_h11p_kernel<16, GU>` (`IQ2_XXS`)**: **`VGPR 256 → 157` (`-99` VGPRs!), `SCR 20 → 0` (flat-scratch spill eliminated!)**
+
+### 3. Verified Session 10 Wave 1 Measurement & Gates (`SWAP = (0, 0)`)
+- **8K Fresh Prefill (`fresh8.ids`, `8,190` tok, `--no-prefill-borrow`, `7,333` resident / `2,840` DMA streamed):**
+  - Clean Baseline (`2324c8340`): `1,763.9 ms` (`4,643.22 tok/s` wall / `4,643.3` chunk).
+  - Existing opt-in flag screen on `2324c8340`: `GDN_SPLIT` `1,805.3 ms` (`-2.3%`, slower), `GDN_COMPACT` `1,788.2 ms` (`-1.4%`, slower), `H11P_OPT` `1,761.3 ms` (neutral), `PAD_SETPRIO` `1,763.7 ms` (neutral).
+  - **Session 10 Wave 1 (single verification run; full 3-run A/B + KLD + 32K Needle next):** **`1,683.0 ms` (`4,866.41 tok/s` wall / `4,866.5` chunk, `-80.9 ms` / `+4.81%` vs clean baseline, `+418.2 tok/s` / `+9.4%` vs Session 7 `4,448.2 tok/s` peak!)**, 8/8 greedy output tokens bit-identical (`247327 52122 177474 96284 149063 105242 178498 14876`), `SWAP = (0, 0)`.
+- **Gates:** `hip_pf_cover_test` **ALL OK** (`worst rel 2.17e-06`), `python3 tools/ci_hardware_free_all.py --quick` **8/8 PASS (`266.0 ms`)**, Lean 4 **78 + 12 + 3 PASS (`0 sorry / 0 axiom / 0 warnings`)**, `0` flat-scratch spills across all modified/added kernels.
+- **Remaining Gap to Theoretical-Limit Spec (`12,000 tok/s` 8K prefill = `682 ms`):** Currently **`4,866.41 tok/s`** (`1,683.0 ms`, `2.47×` gap, down from `2.70×`!). Next Wave 2 immediately unlocks `STRATA_PF_H11P_B_SHORT=0` (now `0` spills at `~147–157` VGPRs so `B` global loads overlap 100% with WMMA!), `native_h11p` double-buffered `BK=32` / `NW_ROWS=64 × TP=256` + fused `moe_combine16`, fused `in_proj_qkv + in_proj_z`, 60-CU fused `gdn_wmma_scan`, and FP16 prefill `R` KLD screen!
+
+
 

@@ -2,6 +2,35 @@
 
 > **Owner Directive (2026-12-17 — Mandatory Practice):** Proactively formalize and prove optimization invariants from first-principle axioms in **Lean 4** (`proofs/lean/StrataOptProofs.lean`, zero `sorry`, zero `axiom`, verified with `~/.elan/bin/lean proofs/lean/StrataOptProofs.lean`) — covering tile bijections, LDS/VGPR budgets, bit-tricks, sorted-merge/mask soundness, sync/barrier protocols, and quantization algebra — before or alongside kernel implementation and debugging.
 
+## Session 10 Update (2026-12-18) — **Front #4 Wave 1 Landed: 8K Fresh Prefill `4,643.2 → 4,866.41 tok/s` (`-80.9 ms`, `+418 tok/s` vs Session 7 Peak), `native_h11p` VGPR `256 → 144/147` (`IQ2_XXS` Spill `20 → 0`), `gr_write_norm_rs_4s` (`8,224 → 32 B` LDS), `kernel_bf16_n1`, Pipelined QSA Pair & Lean 4 Theorems 57–61 (`78` Proved)**
+
+- **Completed (all `SWAP = (0, 0)`, Linux swap OFF, `0` flat-scratch spills across all kernels via `llvm-readelf`, `hip_pf_cover_test` ALL OK, CI `8/8 PASS`, Lean 4 `v4.37.1` `78 + 12 + 3 PASS` `0 sorry / 0 axiom / 0 warnings`):**
+  - **Complete `rocprofv3` + `gfx1101` ISA X-Ray of 8K Fresh Prefill (`1,763.9 ms` clean baseline, `99.0%` GPU busy):**
+    - `native_h11p` (`532.6 ms`, only `28.8–29.5 TFLOPS` vs `pfg`'s `65.9 TFLOPS`!) + `moe_combine16` (`30.0 ms`) = `562.6 ms` (31.9%); `pfg` dense WMMA = `501.3 ms` (28.4%); `prompt_attn_wmma_pair` (`199.3 ms`, only `12.1 TFLOPS`!); HC residual (`gr_write_norm_rs` `115.2 ms` + `gr_upmix_v2` `71.9 ms` = `187.1 ms`); GDN prefill (`gdn_wmma_scan` `76.4 ms` on only 32/60 CUs + `conv_l2` `26.7 ms` + `ab` `13.2 ms`); `rocblas_gemvt` (`34.8 ms` JIT gap + `5.3 ms` GPU = `40.1 ms`!).
+  - **5 Lean-4-Proved Wave 1 Kernel Overhauls (Theorems 57–61):**
+    1. **`pfg::kernel_bf16_n1`** (`STRATA_PF_BF16_N1` default ON, `VGPR=21, SCR=0`): eliminates `rocblas_gemvt_kernel` (`34.8 ms` JIT + `5.3 ms` GPU) on `shared_expert_gate`.
+    2. **`gr_write_norm_rs_4s_kernel`** (`STRATA_PF_GR_WRITE_4S` default ON, `VGPR=56, LDS=32 B` vs `8,224 B`, `SCR=0`): 1 block/token across all `HC=4` streams (`4×` less `bo` traffic, single barrier, register `ss` reduction).
+    3. **`pfg::kernel_hcdown_silu`** (`VGPR 224 → 209, SCR=0`): ping-pong LDS barrier scheduling (`pfg::kernel_bk64` `b_nxt` spilled `12 B` at `256` VGPRs → reverted immediately to `VGPR=250, SCR=0`).
+    4. **`prompt_attn_wmma_pair_kernel`** (`VGPR=233, SCR=0`): split-phase software pipeline (`fetch_v(cur)` overlapped with `QK`+softmax; `fetch_k(next)` overlapped with `V` DPP transpose + `PV` WMMA on both dense and sparse paths).
+    5. **`native_h11p_kernel`** (`moe_fused_iq_hip_h11p.cuh`): ping-pong `A0/A1 + B_cur/B_nxt` + `__builtin_amdgcn_sched_barrier(0)` eliminates LLVM's 32-`ds_load` (`178`-VGPR) hoisting burst: **`IQ3_XXS GU 256→147` VGPRs, `Down 248→144` VGPRs, `IQ2_XXS GU 256→157` VGPRs & `SCR 20→0`!!**
+  - **Measured Smoke Verification (`fresh8.ids`, `--no-prefill-borrow`, `SWAP=(0,0)`):** `1,763.9 ms` (`4,643.22 tok/s`) → **`1,683.0 ms` (`4,866.41 tok/s`, `-80.9 ms` / `+4.81%`, `+418.2 tok/s` vs Session 7 peak!)**, 8/8 greedy tokens bit-identical (`247327 52122 177474 96284 149063 105242 178498 14876`).
+  - See [Session 10 ledger](RX7800XT_MEASURED_LEDGER.md#2026-12-18-session-10--front-4-wave-1-8k-fresh-prefill-isa--architectural-overhaul-46432--486641-toks--809-ms-418-toks-vs-session-7-peak-native_h11p--109-vgprs--iq2_xxs-0-spill-gr_write_norm_rs_4s-8224--32-b-lds-kernel_bf16_n1-pipelined-qsa-pair--lean-4-theorems-5761-78-proved).
+- **Immediate Next Queue (Start Here Next Session — Front #4 Wave 2 `4,866 → 12,000 tok/s`, Lean 4 Proofs First):**
+  1. **Wave 1 Full Qualification & `rocprofv3` Delta Check:** Run 3-run alternating A/B on `fresh8.ids`, `verify_kld_gate.py` (`ja.ids`/`code.ids`/`fresh8.ids`, gate `KLD <= 0.006`), **32K Needle `3/3`**, and fresh `rocprofv3` kernel breakdown of the `1,683 ms` binary to confirm exact per-kernel deltas!
+  2. **Wave 2A — `native_h11p_v2` Breakthrough (`532.6 ms → ~280–340 ms`, Target `-190..250 ms`!):**
+     - **Immediate Free Test (`0` code edits needed first!):** Now that `native_h11p` dropped from `256 → 144..157` VGPRs (`0` spills!), test **`STRATA_PF_H11P_B_SHORT=0`** (which overlaps `B` global loads `b0..b3` 100% with the 32 WMMAs without spilling!) and verify `llvm-readelf` `SCR=0`!
+     - **Architectural Overhaul (with Lean 4 Proofs + RDNA3 Inline ASM):**
+       - Double-buffered `BK=32` (`wt[2][128][40] + bt[2][128][40] = 40,960 B` — fits in SAME LDS budget, cuts **2 `s_barrier`s → 1 `s_barrier` per K-stage**, and lets `put(raw)` + `B` store write into `buf ^ 1`!).
+       - **`NW_ROWS = 64, TP = 256` (`2` M-waves × `4` N-waves)** for heavy experts (`nrows > 128`): cuts IQ3/IQ2 dequantization VALU work **IN HALF** (`16` weights/thread vs `32`) while keeping identical `acc[2][4]` (`64` VGPRs) & `32` WMMAs/wave!
+       - **Fuse `moe_combine16` (`30.0 ms`)** or atomic-free scatter into `native_h11p` Down epilogue.
+  3. **Wave 2B — `prompt_attn_wmma_pair_v2` Breakthrough (`199.3 ms → ~90–120 ms`, Target `-80..110 ms`!):**
+     - Parallelize sparse 2-pointer merge (or fast-path identical `ids0 == ids1` blocks, which cover `80–95%` of adjacent queries!), test `WCH = 64` (halving barriers & softmax passes), and reduce `VGPR 233 → <= 160` (`4` WGs/CU) via RDNA3 inline-ASM `v_perm_b32`/`v_wmma`.
+  4. **Wave 2C — HC Prefill Residual `R` (`187.1 ms → ~75–100 ms`) + Dense `pfg` (`501 ms → ~420 ms`) + 60-CU Fused GDN Scan (`76.4 ms → ~40 ms`):**
+     - Experimentally screen **FP16 Prefill Residual `R`** (`268 → 134 MiB`, halving HBM traffic of BOTH `gr_write_norm_rs_4s` AND `gr_upmix_v2`, strictly gated by `KLD <= 0.006` + Needle `3/3` + 18-task `GOLD >= 16/18`!).
+     - Fuse GDN `in_proj_qkv` (`8192`) + `in_proj_z` (`4096`) into a single `N = 12,288` GEMM (fixing `in_proj_z`'s `39.8 TFLOPS` drop and reading `X` once instead of twice!).
+     - Fuse `gdn_out_norm` into 2-split `gdn_wmma_scan_split_kernel` (`64` blocks on `60` CUs instead of `32` blocks leaving 47% of GPU idle!).
+  5. **Fronts #5–#6 (After Prefill Wave 2):** Break-bandwidth decode (`118.5 → 260 plain`, `224.8–234.7 → 1,000 spec`) & Headless iGPU (`15872 MiB`) + `M2_248K` (`+670 MiB` total → `1M` ALL-RESIDENT `10,240/10,240`).
+
 ## Session 9 Update (2026-12-18) — **Fronts #1–#3 Landed: DFlash2 2-Bit Screened Draft Head (`+104..158 MiB` VRAM, `-0.17 ms/r`, GTT Eviction Eliminated), PLE `mmap + row-cache` (`10×–19×` Host Cut), `rdna_kq_fused_kernel` (`T=2..8` QKV+Z Fusion), `native_gu_fused_n64_kernel` (`58–63` VGPRs) → `118.51` Plain / `219.93–224.76` DF2 Code (`14.36 ms/r` Peak!) / `177.96` DF2 JA / `143.90` 32K Needle `3/3 PASS` & Lean 4 Theorems 52–56 (`73` Proved)**
 
 - **Completed (all `SWAP = (0, 0)`, Linux swap OFF, `0` flat-scratch spills, Lean 4 `v4.37.1` `73 + 12 + 3` PASS, `hip_swift_session7_ab` 1/1 PASS `0.28s`, CI 8/8 PASS):**

@@ -410,31 +410,49 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #endif
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    const nh_h16 B0 = nh_ld(&bt[64 * wn + l16][16 * q]), B1 = nh_ld(&bt[64 * wn + 16 + l16][16 * q]);
-                    const nh_h16 B2 = nh_ld(&bt[64 * wn + 32 + l16][16 * q]), B3 = nh_ld(&bt[64 * wn + 48 + l16][16 * q]);
-                    const nh_h16 A0 = nh_ld(&wt[32 * wm + l16][16 * q]), A1 = nh_ld(&wt[32 * wm + 16 + l16][16 * q]);
-                    acc[0][0] = nh_wmma(A0, B0, acc[0][0]);
-                    acc[0][1] = nh_wmma(A0, B1, acc[0][1]);
-                    acc[0][2] = nh_wmma(A0, B2, acc[0][2]);
-                    acc[0][3] = nh_wmma(A0, B3, acc[0][3]);
-                    acc[1][0] = nh_wmma(A1, B0, acc[1][0]);
-                    acc[1][1] = nh_wmma(A1, B1, acc[1][1]);
-                    acc[1][2] = nh_wmma(A1, B2, acc[1][2]);
-                    acc[1][3] = nh_wmma(A1, B3, acc[1][3]);
+                    const nh_h16 A0 = nh_ld(&wt[32 * wm + l16][16 * q]);
+                    const nh_h16 A1 = nh_ld(&wt[32 * wm + 16 + l16][16 * q]);
+                    nh_h16 B_cur = nh_ld(&bt[64 * wn + l16][16 * q]);
+                    nh_h16 B_nxt = nh_ld(&bt[64 * wn + 16 + l16][16 * q]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    acc[0][0] = nh_wmma(A0, B_cur, acc[0][0]);
+                    acc[1][0] = nh_wmma(A1, B_cur, acc[1][0]);
+                    B_cur = nh_ld(&bt[64 * wn + 32 + l16][16 * q]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    acc[0][1] = nh_wmma(A0, B_nxt, acc[0][1]);
+                    acc[1][1] = nh_wmma(A1, B_nxt, acc[1][1]);
+                    B_nxt = nh_ld(&bt[64 * wn + 48 + l16][16 * q]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    acc[0][2] = nh_wmma(A0, B_cur, acc[0][2]);
+                    acc[1][2] = nh_wmma(A1, B_cur, acc[1][2]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    acc[0][3] = nh_wmma(A0, B_nxt, acc[0][3]);
+                    acc[1][3] = nh_wmma(A1, B_nxt, acc[1][3]);
+                    __builtin_amdgcn_sched_barrier(0);
                 }
 #if STRATA_NH_COLSKIP
                 } else {
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
-                        const nh_h16 A0 = nh_ld(&wt[32 * wm + l16][16 * q]), A1 = nh_ld(&wt[32 * wm + 16 + l16][16 * q]);
-#pragma unroll
-                        for (int nt = 0; nt < 3; ++nt) {
-                            if (nt < ncol) {
-                                const nh_h16 Bn = nh_ld(&bt[64 * wn + 16 * nt + l16][16 * q]);
-                                acc[0][nt] = nh_wmma(A0, Bn, acc[0][nt]);
-                                acc[1][nt] = nh_wmma(A1, Bn, acc[1][nt]);
+                        const nh_h16 A0 = nh_ld(&wt[32 * wm + l16][16 * q]);
+                        const nh_h16 A1 = nh_ld(&wt[32 * wm + 16 + l16][16 * q]);
+                        nh_h16 B_cur = nh_ld(&bt[64 * wn + l16][16 * q]);
+                        nh_h16 B_nxt = (ncol >= 2) ? nh_ld(&bt[64 * wn + 16 + l16][16 * q]) : B_cur;
+                        __builtin_amdgcn_sched_barrier(0);
+                        acc[0][0] = nh_wmma(A0, B_cur, acc[0][0]);
+                        acc[1][0] = nh_wmma(A1, B_cur, acc[1][0]);
+                        if (ncol >= 2) {
+                            if (ncol >= 3) B_cur = nh_ld(&bt[64 * wn + 32 + l16][16 * q]);
+                            __builtin_amdgcn_sched_barrier(0);
+                            acc[0][1] = nh_wmma(A0, B_nxt, acc[0][1]);
+                            acc[1][1] = nh_wmma(A1, B_nxt, acc[1][1]);
+                            if (ncol >= 3) {
+                                __builtin_amdgcn_sched_barrier(0);
+                                acc[0][2] = nh_wmma(A0, B_cur, acc[0][2]);
+                                acc[1][2] = nh_wmma(A1, B_cur, acc[1][2]);
                             }
                         }
+                        __builtin_amdgcn_sched_barrier(0);
                     }
                 }
 #endif

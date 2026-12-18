@@ -287,10 +287,12 @@ __global__ void __launch_bounds__(256, 1) kernel_hcdown(const uint16_t* __restri
             const hb16 a0 = load_vec16<hb16>(&sA[ar][ks]), a1 = load_vec16<hb16>(&sA[ar + 16][ks]),
                        a2 = load_vec16<hb16>(&sA[ar + 32][ks]), a3 = load_vec16<hb16>(&sA[ar + 48][ks]);
             const hb16 b0 = load_vec16<hb16>(&sB[br][ks]), b1 = load_vec16<hb16>(&sB[br + 16][ks]);
+            __builtin_amdgcn_sched_barrier(0);
             acc[0][0] = wmma_bf16_w32(a0, b0, acc[0][0]);
             acc[1][0] = wmma_bf16_w32(a1, b0, acc[1][0]);
             acc[2][0] = wmma_bf16_w32(a2, b0, acc[2][0]);
             acc[3][0] = wmma_bf16_w32(a3, b0, acc[3][0]);
+            __builtin_amdgcn_sched_barrier(0);
             acc[0][1] = wmma_bf16_w32(a0, b1, acc[0][1]);
             acc[1][1] = wmma_bf16_w32(a1, b1, acc[1][1]);
             acc[2][1] = wmma_bf16_w32(a2, b1, acc[2][1]);
@@ -449,10 +451,12 @@ __global__ void __launch_bounds__(256, 1) kernel_hcdown_silu(const uint16_t* __r
             const hb16 a0 = load_vec16<hb16>(&sA[ar][ks]), a1 = load_vec16<hb16>(&sA[ar + 16][ks]),
                        a2 = load_vec16<hb16>(&sA[ar + 32][ks]), a3 = load_vec16<hb16>(&sA[ar + 48][ks]);
             const hb16 b0 = load_vec16<hb16>(&sB[br][ks]), b1 = load_vec16<hb16>(&sB[br + 16][ks]);
+            __builtin_amdgcn_sched_barrier(0);
             acc[0][0] = wmma_bf16_w32(a0, b0, acc[0][0]);
             acc[1][0] = wmma_bf16_w32(a1, b0, acc[1][0]);
             acc[2][0] = wmma_bf16_w32(a2, b0, acc[2][0]);
             acc[3][0] = wmma_bf16_w32(a3, b0, acc[3][0]);
+            __builtin_amdgcn_sched_barrier(0);
             acc[0][1] = wmma_bf16_w32(a0, b1, acc[0][1]);
             acc[1][1] = wmma_bf16_w32(a1, b1, acc[1][1]);
             acc[2][1] = wmma_bf16_w32(a2, b1, acc[2][1]);
@@ -637,6 +641,50 @@ __global__ void __launch_bounds__(256, 2) kernel_gdn_ab_wmma(
             const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
             if (m < M) Y[(size_t) m * 64 + n] = acc[i][e];
         }
+    }
+#endif
+}
+
+// RDNA3 (gfx1101) BF16 N=1 batched dot-product kernel (Lean 4 Theorem 57):
+// Replaces rocblas_gemvt_kernel (eliminating 34.8 ms first-layer rocBLAS JIT + 5.3 ms GPU -> ~1.5 ms)
+// for shared_expert_gate (M x 1 x K, K % 256 == 0, K <= 16384).
+// 8 Wave32s/block = 8 rows/block, LDS caches w[0..K-1] once per block via uint4 (8 BF16s/load).
+__global__ void __launch_bounds__(256, 4) kernel_bf16_n1(
+    const uint16_t* __restrict__ X, const uint16_t* __restrict__ W, float* __restrict__ Y,
+    int M, int K, int ldx, int ldy, int accumulate) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    extern __shared__ __align__(16) uint4 sw_u4[];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int k_u4 = K >> 3;
+    const uint4* wu4 = reinterpret_cast<const uint4*>(W);
+    for (int c = tid; c < k_u4; c += 256) sw_u4[c] = wu4[c];
+    hip_lds_barrier();
+    const int row = (int) blockIdx.x * 8 + wave;
+    if (row >= M) return;
+    const uint4* xu4 = reinterpret_cast<const uint4*>(X + (size_t) row * ldx);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int c = lane; c < k_u4; c += 32) {
+        const uint4 xv = xu4[c];
+        const uint4 wv = sw_u4[c];
+        acc0 = fmaf(__uint_as_float(xv.x << 16), __uint_as_float(wv.x << 16), acc0);
+        acc1 = fmaf(__uint_as_float(xv.x & 0xFFFF0000u), __uint_as_float(wv.x & 0xFFFF0000u), acc1);
+        acc0 = fmaf(__uint_as_float(xv.y << 16), __uint_as_float(wv.y << 16), acc0);
+        acc1 = fmaf(__uint_as_float(xv.y & 0xFFFF0000u), __uint_as_float(wv.y & 0xFFFF0000u), acc1);
+        acc0 = fmaf(__uint_as_float(xv.z << 16), __uint_as_float(wv.z << 16), acc0);
+        acc1 = fmaf(__uint_as_float(xv.z & 0xFFFF0000u), __uint_as_float(wv.z & 0xFFFF0000u), acc1);
+        acc0 = fmaf(__uint_as_float(xv.w << 16), __uint_as_float(wv.w << 16), acc0);
+        acc1 = fmaf(__uint_as_float(xv.w & 0xFFFF0000u), __uint_as_float(wv.w & 0xFFFF0000u), acc1);
+    }
+    float sum = acc0 + acc1;
+    // Wave32 butterfly reduction
+    sum += __shfl_xor(sum, 16, 32);
+    sum += __shfl_xor(sum, 8, 32);
+    sum += __shfl_xor(sum, 4, 32);
+    sum += __shfl_xor(sum, 2, 32);
+    sum += __shfl_xor(sum, 1, 32);
+    if (lane == 0) {
+        float* dst = Y + (size_t) row * ldy;
+        *dst = accumulate ? (*dst + sum) : sum;
     }
 #endif
 }

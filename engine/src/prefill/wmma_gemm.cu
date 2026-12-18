@@ -893,7 +893,7 @@ bool strata_pf_gemm_bf16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, i
                             int64_t N, int64_t K, int64_t ldy, float beta, void* stream) {
     const char* env = std::getenv("STRATA_PF_BF16_WMMA");
     if (env && env[0] == '0') return false;
-    if (!X || !W || !Y || T < 64 || N < 64 || K < 64 || (K % 64) != 0) return false;
+    if (!X || !W || !Y || T <= 0 || K < 64 || (K % 64) != 0) return false;
     if (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(W)) & 15u) != 0u) return false;
     if (beta != 0.0f && beta != 1.0f) return false;
     if (ldy <= 0) ldy = N;
@@ -904,6 +904,18 @@ bool strata_pf_gemm_bf16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, i
     if (!strata_wmma_gfx11_device()) return false;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int acc = beta == 1.0f ? 1 : 0;
+    if (N == 1) {
+        const char* n1_env = std::getenv("STRATA_PF_BF16_N1");
+        if (n1_env && n1_env[0] == '0') return false;
+        if ((K % 256) != 0 || K > 16384) return false;
+        const int64_t grid_n1 = (T + 7) / 8;
+        if (grid_n1 <= 0 || grid_n1 > 0x7FFFFFFFLL) return false;
+        const size_t lds_bytes = (size_t) K * sizeof(uint16_t);
+        pfg::kernel_bf16_n1<<<(unsigned) grid_n1, 256, lds_bytes, s>>>(
+            X, W, Y, (int) T, (int) K, (int) ldx, (int) ldy, acc);
+        return hipGetLastError() == hipSuccess;
+    }
+    if (T < 64 || N < 64) return false;
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
     if (N >= 1024) {
         const int64_t grid64 = mt * ((N + 255) / 256);

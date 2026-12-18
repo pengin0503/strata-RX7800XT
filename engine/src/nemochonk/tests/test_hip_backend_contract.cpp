@@ -207,6 +207,17 @@ void test_pinned_h2d_ring_buffer_lifecycle() {
   check(ring.capacity() == kSlots && ring.free_count() == kSlots,
         "Fresh ring buffer must have all slots free");
 
+  check(ring.init(1U, std::numeric_limits<uint64_t>::max()) == BackendStatus::InvalidArgument,
+        "Unrepresentable H2D slot size must fail before allocation");
+  check(ring.init(2U, static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())) ==
+            BackendStatus::InvalidArgument,
+        "Unrepresentable aggregate H2D size must fail before allocation");
+  check(ring.capacity() == kSlots && ring.slot_bytes() == kSlotBytes,
+        "Invalid replacement must preserve the existing ring");
+  check(ring.stage_and_enqueue_h2d(0U, 0U, nullptr, kSlotBytes, nullptr) == BackendStatus::InvalidArgument &&
+            ring.free_count() == kSlots,
+        "Null payload must not publish stale bytes or reserve a slot");
+
   std::array<PromotionTicket, kSlots> tickets{};
   for (uint32_t i = 0U; i < kSlots; ++i) {
     std::vector<uint8_t> payload(kSlotBytes, static_cast<uint8_t>(0xA0U + i));
@@ -221,6 +232,10 @@ void test_pinned_h2d_ring_buffer_lifecycle() {
 
   check(ring.in_flight_count() == kSlots && ring.free_count() == 0U,
         "Full ring buffer must report 0 free slots");
+
+  check(ring.init(kSlots, kSlotBytes) == BackendStatus::RingBufferFull &&
+            ring.in_flight_count() == kSlots,
+        "Ring reconfiguration must not discard in-flight transfers");
 
   // Backpressure test: 5th enqueue must fail with RingBufferFull (no unbounded allocation).
   std::vector<uint8_t> extra(kSlotBytes, uint8_t{0xFFU});
@@ -308,6 +323,28 @@ void test_concurrent_hybrid_moe_execution_parity() {
     ref_out[d] += shared_out[d] + shortcut[d];
   }
 
+  // Without a staging provider, repeated hot-looking IDs remain CPU-only.
+  for (int i = 0; i < 3; ++i) {
+    std::vector<float> out(kTestDim, 0.0f);
+    HybridMoeLayerPlan plan{};
+    check(coord.execute_hybrid_moe_token(4U, top10, gpu_fn, cpu_fn, shared_out.data(),
+              shortcut.data(), out.data(), kTestDim, true, &plan) == BackendStatus::Ok &&
+          plan.vram_hot_ids.empty() && plan.promote_to_vram_ids.empty() &&
+          plan.ram_cold_ids.size() == kMoeTopK,
+          "No device-ready promotion should be simulated without a payload provider");
+  }
+  check(coord.stats().h2d_promotions_enqueued == 0ULL,
+        "Missing weights must not enqueue a transfer");
+  check(coord.init(cfg, 1024ULL) == BackendStatus::Ok, "Reset host simulation after CPU-only contract");
+  gpu_calls.store(0U);
+  cpu_calls.store(0U);
+
+  const std::array<uint8_t, 1024U> test_weights{};
+  const auto lookup = [&](uint32_t, uint16_t, uint64_t* bytes) -> const void* {
+    *bytes = test_weights.size();
+    return test_weights.data();
+  };
+
   // Run 3 tokens on MoE layer 3:
   //   Token 0: all 10 cold on CPU pool
   //   Token 1: all 10 cold on CPU pool + promoted to VRAM (8 staged + 2 backpressured or drained)
@@ -317,7 +354,7 @@ void test_concurrent_hybrid_moe_execution_parity() {
     HybridMoeLayerPlan plan{};
     const BackendStatus st = coord.execute_hybrid_moe_token(
         3U, top10, gpu_fn, cpu_fn, shared_out.data(), shortcut.data(),
-        out.data(), kTestDim, true, &plan);
+        out.data(), kTestDim, true, &plan, lookup);
     check(st == BackendStatus::Ok, "Hybrid MoE token execution must succeed");
 
     float max_err = 0.0f;

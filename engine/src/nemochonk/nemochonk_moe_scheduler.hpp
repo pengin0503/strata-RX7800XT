@@ -99,7 +99,7 @@ class ZeroSsdExpertTierCache {
 
   // Record expert access; returns true if VRAM hit, false if served from DDR5 RAM.
   // Promotes frequently accessed experts (accesses >= promote_threshold) into VRAM via LRU eviction.
-  bool access(uint16_t expert_id, uint32_t promote_threshold = 2) {
+  bool access(uint16_t expert_id, uint32_t promote_threshold = 2, bool allow_promotion = true) {
     if (expert_id >= kMoeNumRoutedExperts) return false;
     ++tick_;
     last_used_[expert_id] = tick_;
@@ -111,7 +111,7 @@ class ZeroSsdExpertTierCache {
     }
 
     ++ram_hits_;
-    if (capacity_ > 0 && hit_count_[expert_id] >= promote_threshold) {
+    if (allow_promotion && capacity_ > 0 && hit_count_[expert_id] >= promote_threshold) {
       promote_to_vram(expert_id);
     }
     return false;

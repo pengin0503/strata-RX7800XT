@@ -31,6 +31,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <queue>
 #include <span>
 #include <string>
@@ -197,24 +198,33 @@ class PinnedH2DRingBuffer {
   PinnedH2DRingBuffer& operator=(const PinnedH2DRingBuffer&) = delete;
 
   BackendStatus init(uint32_t num_slots, uint64_t slot_bytes) {
+    constexpr auto max_bytes = static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max());
+    if (num_slots == 0U || slot_bytes == 0ULL || slot_bytes > max_bytes / num_slots ||
+        num_slots > slots_.max_size()) {
+      return BackendStatus::InvalidArgument;
+    }
+    if (in_flight_count_ != 0U) return BackendStatus::RingBufferFull;
     release();
-    if (num_slots == 0U || slot_bytes == 0ULL) return BackendStatus::InvalidArgument;
+    const size_t bytes = static_cast<size_t>(slot_bytes);
+    try {
+      slots_.resize(num_slots);
+      for (auto& slot : slots_) {
+#ifdef NEMOCHONK_ENABLE_HIP
+        if (hipHostMalloc(&slot.pinned_host_ptr, bytes, hipHostMallocDefault) != hipSuccess ||
+            hipEventCreateWithFlags(&slot.transfer_done, hipEventDisableTiming) != hipSuccess) {
+          release();
+          return BackendStatus::HipRuntimeError;
+        }
+#else
+        slot.host_storage.assign(bytes, uint8_t{0});
+#endif
+      }
+    } catch (const std::bad_alloc&) {
+      release();
+      return BackendStatus::BudgetExceeded;
+    }
     num_slots_ = num_slots;
     slot_bytes_ = slot_bytes;
-    slots_.resize(num_slots);
-
-    for (uint32_t i = 0U; i < num_slots; ++i) {
-      slots_[i] = Slot{};
-#ifdef NEMOCHONK_ENABLE_HIP
-      if (hipHostMalloc(&slots_[i].pinned_host_ptr, static_cast<size_t>(slot_bytes), hipHostMallocDefault) != hipSuccess ||
-          hipEventCreateWithFlags(&slots_[i].transfer_done, hipEventDisableTiming) != hipSuccess) {
-        release();
-        return BackendStatus::HipRuntimeError;
-      }
-#else
-      slots_[i].host_storage.assign(static_cast<size_t>(slot_bytes), uint8_t{0});
-#endif
-    }
     initialized_ = true;
     head_ = in_flight_count_ = 0U;
     next_seq_ = 1ULL;
@@ -250,7 +260,8 @@ class PinnedH2DRingBuffer {
 #endif
                                       PromotionTicket* out_ticket = nullptr) {
     if (!initialized_) return BackendStatus::NotInitialized;
-    if (moe_layer >= kNumMoeLayers || expert_id >= kMoeNumRoutedExperts || byte_size == 0ULL || byte_size > slot_bytes_) {
+    if (!src_host_data || moe_layer >= kNumMoeLayers || expert_id >= kMoeNumRoutedExperts ||
+        byte_size == 0ULL || byte_size > slot_bytes_) {
       return BackendStatus::InvalidArgument;
     }
 #ifdef NEMOCHONK_ENABLE_HIP
@@ -288,7 +299,7 @@ class PinnedH2DRingBuffer {
 
     Slot& slot = slots_[chosen];
     void* staging_ptr = slot_host_ptr(chosen);
-    if (src_host_data && staging_ptr) std::memcpy(staging_ptr, src_host_data, static_cast<size_t>(byte_size));
+    std::memcpy(staging_ptr, src_host_data, static_cast<size_t>(byte_size));
 
     slot.state = RingSlotState::Staged;
     slot.moe_layer = moe_layer;
@@ -412,7 +423,8 @@ class HybridMoeExecutionPlanner {
   }
 
   BackendStatus plan_moe_layer_dispatch(uint32_t moe_layer, const std::array<RoutedExpertPick, kMoeTopK>& routed_top10,
-                                        HybridMoeLayerPlan* out_plan) {
+                                        HybridMoeLayerPlan* out_plan,
+                                        bool allow_promotion = true) {
     if (!out_plan || moe_layer >= kNumMoeLayers || moe_layer >= moe_sublayer_indices_.size()) {
       return BackendStatus::InvalidArgument;
     }
@@ -432,7 +444,7 @@ class HybridMoeExecutionPlanner {
       const float w = std::isfinite(routed_top10[k].weight) ? routed_top10[k].weight : 0.0f;
       if (eid >= kMoeNumRoutedExperts) return BackendStatus::InvalidArgument;
       const ExpertResidencyTier before = cache.tier_of(eid);
-      const bool vram_hit = cache.access(eid, cfg_.promote_threshold);
+      const bool vram_hit = cache.access(eid, cfg_.promote_threshold, allow_promotion);
       if (vram_hit) {
         plan.vram_hot_ids.push_back(eid);
         plan.vram_hot_weights.push_back(w);
@@ -1602,7 +1614,16 @@ class HybridBackendCoordinator {
     if (!output_dim || dim == 0U || !gpu_hot_eval || !cpu_cold_eval) return BackendStatus::InvalidArgument;
 
     HybridMoeLayerPlan local_plan{};
-    if (const BackendStatus st = planner_->plan_moe_layer_dispatch(moe_layer, routed_top10, &local_plan);
+    // A planner hit is not a device residency receipt. The native path has
+    // no device slot/eviction owner to publish after the DMA completes.
+#ifdef NEMOCHONK_ENABLE_HIP
+    constexpr bool allow_promotion = false;
+#else
+    // Only an explicit payload callback enables the host simulation.
+    const bool allow_promotion = static_cast<bool>(host_weight_lookup);
+#endif
+    if (const BackendStatus st = planner_->plan_moe_layer_dispatch(
+            moe_layer, routed_top10, &local_plan, allow_promotion);
         st != BackendStatus::Ok) {
       return st;
     }
@@ -1630,13 +1651,9 @@ class HybridBackendCoordinator {
 
     for (uint16_t promo_eid : local_plan.promote_to_vram_ids) {
       if (local_plan.sdma_blackout_active) { ++stats_.h2d_promotions_deferred_blackout; continue; }
-      const void* src_ptr = nullptr;
-      uint64_t payload_bytes = std::min<uint64_t>(cfg_.bytes_per_routed_expert, h2d_ring_.slot_bytes());
-      if (host_weight_lookup) {
-        uint64_t lookup_bytes = 0ULL;
-        src_ptr = host_weight_lookup(moe_layer, promo_eid, &lookup_bytes);
-        if (lookup_bytes > 0ULL && lookup_bytes <= h2d_ring_.slot_bytes()) payload_bytes = lookup_bytes;
-      }
+      uint64_t payload_bytes = 0ULL;
+      const void* src_ptr = host_weight_lookup(moe_layer, promo_eid, &payload_bytes);
+      if (!src_ptr || payload_bytes == 0ULL || payload_bytes > h2d_ring_.slot_bytes()) continue;
       PromotionTicket ticket{};
       const BackendStatus st = h2d_ring_.stage_and_enqueue_h2d(
           moe_layer, promo_eid, src_ptr, payload_bytes, nullptr,

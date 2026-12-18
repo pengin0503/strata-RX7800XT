@@ -36,8 +36,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(NEMOCHONK_ENABLE_HIP)
+  if(NOT DEFINED CMAKE_HIP_ARCHITECTURES AND "$ENV{HIPARCHS}" STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES "gfx1101" CACHE STRING "Target RDNA3 gfx1101 architecture")
+  endif()
   enable_language(HIP)
-  set(CMAKE_HIP_ARCHITECTURES "gfx1101" CACHE STRING "Target RDNA3 gfx1101 architecture")
   add_library(nemochonk_hip STATIC
     hip/nemochonk_gdp_householder3_gfx1101.hip
     hip/nemochonk_dsa_indexer_topk2048_gfx1101.hip

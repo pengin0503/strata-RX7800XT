@@ -15,3 +15,5 @@ STRATA_REQUIRE_RX7800XT=1 ctest --test-dir /path/to/hip-build --no-tests=error -
 - 結果が正常でも、実モデルのトークン一致・生成速度・品質は別途確認する。これは実測済みの記録ではなく、実機用の検査経路。
 
 NanoのGPU選択・内蔵MTP・ローカル計測は [Desktopの手順](../NEMOCHONK_DESKTOP.md) を参照。
+
+NanoのネイティブMoEでは、GPU上の格納先と転送完了が確認できない昇格を使いません。CPU上の挙動検査で成功しても、ネイティブH2D配線済みの証拠ではありません。

@@ -583,11 +583,29 @@ bool down_lds_n16_runtime() noexcept {
     return v != 0;
 }
 
+inline bool gu_fused_n64_runtime() {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_GU_FUSED_N64");
+        v = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 template<int TG>
 void launch_gu_fused_iq(dim3 gl, size_t sh, cudaStream_t s,
                         const unsigned long long* grp_ptr, const int32_t* grp_start,
                         const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
                         const NativeExpertLayout& L, block_q8_1* hq, int lds_nt, bool qwen4_subwarp) {
+    if constexpr (TG == 21 || TG == 22) {
+        if (qwen4_subwarp && L.n_embd == 2048 && gu_fused_n64_runtime()) {
+            native_gu_fused_n64_kernel<TG, (STRATA_IQ3_SWAR_NEG != 0), STRATA_LDS_DEFAULT_NT(TG), 4>
+                <<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt);
+            return;
+        }
+    }
     const int occ = gu_fused_occ_runtime();
 #if defined(__HIP_PLATFORM_AMD__)
     if (occ == 4) {
@@ -610,6 +628,11 @@ void launch_gu_fused_iq3xxs(dim3 gl, size_t sh, cudaStream_t s,
                             const unsigned long long* grp_ptr, const int32_t* grp_start,
                             const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
                             const NativeExpertLayout& L, block_q8_1* hq, int lds_nt, bool qwen4_subwarp) {
+    if (qwen4_subwarp && L.n_embd == 2048 && gu_fused_n64_runtime()) {
+        native_gu_fused_n64_kernel<18, (STRATA_IQ3_SWAR_NEG != 0), STRATA_LDS_DEFAULT_NT(18), 4>
+            <<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt);
+        return;
+    }
     dispatch_iq3xxs_flags([&](auto swar_tag, auto nt_tag, auto occ_tag) {
         native_gu_fused_kernel<18, decltype(swar_tag)::value, decltype(nt_tag)::value, decltype(occ_tag)::value>
             <<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);

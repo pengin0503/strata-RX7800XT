@@ -25,6 +25,7 @@ struct HeadScreen2BitHandle {
     uint4* d_codes = nullptr;       // [n_out][n_groups] (16 B per 64 weights, byte-striped 2-bit)
     half* d_scales = nullptr;       // [n_out][n_groups] (2 B per 64 weights)
     const void* d_q6k_exact = nullptr;  // mapped pinned host or VRAM exact Q6_K weights
+    const int32_t* d_vocab_map = nullptr;  // optional [n_out] local-row -> full-vocab token id (non-owning)
     float* d_cand_scores = nullptr; // [max_t][n_cand]
     int32_t* d_cand_ids = nullptr;  // [max_t][n_cand]
     int32_t* d_top_ids = nullptr;   // [max_t][top_k]
@@ -35,6 +36,7 @@ struct HeadScreen2BitHandle {
     int n_blocks_p1 = 0;
     int top_k = 256;
     int max_t = 8;
+    bool owns_weights = true;
     bool wave_rescore = false;
     bool wave_pick = false;
     bool cache_x = false;
@@ -515,6 +517,10 @@ head_rescore_q6k_kernel(const uint8_t* __restrict__ q6k_rows,
     const int t = (int)blockIdx.y;
     const int tid = (int)threadIdx.x;
     const int row = top_ids[(size_t)t * (size_t)top_k + cand];
+    if (row < 0) {
+        if (tid == 0) top_scores[(size_t)t * (size_t)top_k + cand] = -INFINITY;
+        return;
+    }
     const int nb = n_in / 256;
     const int x_stride = n_in / 32;
     const int iqs = tid & 31;
@@ -614,6 +620,10 @@ swift_screen_rescore_kernel(const uint8_t* __restrict__ rows, const Q81BlockLoca
     const int t = int(blockIdx.y), lane = int(threadIdx.x), bucket = int(blockIdx.x);
     if constexpr (PerBucket == 0) {
         const int row = top_ids[t * top_k + bucket];
+        if (row < 0) {
+            if (lane == 0) top_scores[t * top_k + bucket] = -INFINITY;
+            return;
+        }
         const float score = swift_screen_row(rows, x, row, t, lane);
         if (lane == 0) top_scores[t * top_k + bucket] = score;
     } else {
@@ -742,6 +752,135 @@ head_rescore_argmax_kernel(const float* __restrict__ top_scores,
     }
 }
 
+// GPU gather of a pruned vocabulary subset from an existing full-vocab 2-bit screen (Lean Theorem 54).
+__global__ void __launch_bounds__(256)
+head_screen_gather_rows_kernel(const uint4* __restrict__ src_codes,
+                               const half* __restrict__ src_scales,
+                               const int32_t* __restrict__ vocab_map,
+                               uint4* __restrict__ dst_codes,
+                               half* __restrict__ dst_scales,
+                               int n_sub) {
+    const size_t idx = (size_t)blockIdx.x * 256u + (size_t)threadIdx.x;
+    const size_t total = (size_t)n_sub * 32u;
+    if (idx >= total) return;
+    const int r = (int)(idx >> 5);
+    const int g = (int)(idx & 31u);
+    const int src_row = vocab_map[r];
+    const size_t src_idx = (size_t)src_row * 32u + (size_t)g;
+    dst_codes[idx] = src_codes[src_idx];
+    dst_scales[idx] = src_scales[src_idx];
+}
+
+// Stage 2 (DFlash2 Top-K variant): K-bucket strided Top-1 (K in {64, 128, 256}) with optional vocab map.
+__global__ void __launch_bounds__(256)
+head_screen_topk_mapped_kernel(const float* __restrict__ cand_scores,
+                               const int32_t* __restrict__ cand_ids,
+                               const int32_t* __restrict__ vocab_map,
+                               int32_t* __restrict__ top_ids,
+                               int n_cand, int top_k) {
+    const int t = (int)blockIdx.x;
+    const int b = (int)threadIdx.x;
+    if (b >= top_k) return;
+    const float* cs = cand_scores + (size_t)t * (size_t)n_cand;
+    const int32_t* ci = cand_ids + (size_t)t * (size_t)n_cand;
+    float best_s = -1e30f;
+    int32_t best_id = -1;
+    for (int i = b; i < n_cand; i += top_k) {
+        const float s = cs[i];
+        const int32_t id = ci[i];
+        if (s > best_s) {
+            best_s = s;
+            best_id = id;
+        }
+    }
+    const int32_t tok = (best_id >= 0 && best_s > -1e29f)
+        ? (vocab_map ? vocab_map[best_id] : best_id)
+        : -1;
+    top_ids[(size_t)t * (size_t)top_k + b] = tok;
+}
+
+template <int O>
+__device__ __forceinline__ void hs_topk_step3(float& bv, int32_t& bi, int32_t& bp) {
+    const float ov = ::strata::core::wave32_shfl_xor_f32<O>(bv);
+    const int32_t oi = ::strata::core::wave32_shfl_xor_i32<O>(bi);
+    const int32_t op = ::strata::core::wave32_shfl_xor_i32<O>(bp);
+    if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+        bp = op;
+    }
+}
+
+// Stage 3b (DFlash2 Top-16): Extract descending exact Top-16 (value, token_id) from top_k <= 256 rescored candidates.
+// Tie-break matches df2_topk (lower token_id wins); deduplicates token IDs defensively.
+__global__ void __launch_bounds__(256)
+head_rescore_topk16_kernel(const float* __restrict__ top_scores,
+                           const int32_t* __restrict__ top_ids,
+                           float* __restrict__ out_val,
+                           int32_t* __restrict__ out_tok,
+                           int top_k) {
+    constexpr int kOutK = 16;
+    __shared__ __align__(16) float sv[256];
+    __shared__ __align__(16) int32_t si[256];
+    __shared__ __align__(16) float wv[8];
+    __shared__ __align__(16) int32_t wi[8];
+    __shared__ __align__(16) int32_t wp[8];
+    __shared__ int32_t picked_id;
+
+    const int t = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    if (tid < top_k) {
+        const float s = top_scores[(size_t)t * (size_t)top_k + tid];
+        const int32_t id = top_ids[(size_t)t * (size_t)top_k + tid];
+        const bool ok = (id >= 0) && !isnan(s) && !isinf(s);
+        sv[tid] = ok ? s : -INFINITY;
+        si[tid] = ok ? id : -1;
+    } else {
+        sv[tid] = -INFINITY;
+        si[tid] = -1;
+    }
+    STRATA_HIP_LDS_BARRIER();
+
+    for (int k = 0; k < kOutK; ++k) {
+        const int32_t cur_id = si[tid];
+        float bv = (cur_id >= 0) ? sv[tid] : -INFINITY;
+        int32_t bi = (cur_id >= 0) ? cur_id : 0x7fffffff;
+        int32_t bp = (cur_id >= 0) ? tid : -1;
+        hs_topk_step3<16>(bv, bi, bp);
+        hs_topk_step3<8>(bv, bi, bp);
+        hs_topk_step3<4>(bv, bi, bp);
+        hs_topk_step3<2>(bv, bi, bp);
+        hs_topk_step3<1>(bv, bi, bp);
+        if (lane == 0) {
+            wv[warp] = bv;
+            wi[warp] = bi;
+            wp[warp] = bp;
+        }
+        STRATA_HIP_LDS_BARRIER();
+        if (tid < 32) {
+            float v = (tid < 8) ? wv[tid] : -INFINITY;
+            int32_t ix = (tid < 8) ? wi[tid] : 0x7fffffff;
+            int32_t p = (tid < 8) ? wp[tid] : -1;
+            hs_topk_step3<4>(v, ix, p);
+            hs_topk_step3<2>(v, ix, p);
+            hs_topk_step3<1>(v, ix, p);
+            if (tid == 0) {
+                out_val[(size_t)t * kOutK + k] = v;
+                out_tok[(size_t)t * kOutK + k] = (p >= 0) ? ix : 0;
+                picked_id = (p >= 0) ? ix : -1;
+                if (p >= 0) si[p] = -1;
+            }
+        }
+        STRATA_HIP_LDS_BARRIER();
+        const int32_t pid = picked_id;
+        if (pid >= 0 && si[tid] == pid) si[tid] = -1;
+        STRATA_HIP_LDS_BARRIER();
+    }
+}
+
 }  // namespace
 
 bool head_screen_2bit_enabled() {
@@ -867,13 +1006,73 @@ HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void*
 
 void head_screen_2bit_destroy(HeadScreen2BitHandle* h) {
     if (!h) return;
-    if (h->d_codes) (void)cudaFree(h->d_codes);
-    if (h->d_scales) (void)cudaFree(h->d_scales);
+    if (h->owns_weights) {
+        if (h->d_codes) (void)cudaFree(h->d_codes);
+        if (h->d_scales) (void)cudaFree(h->d_scales);
+    }
     if (h->d_cand_scores) (void)cudaFree(h->d_cand_scores);
     if (h->d_cand_ids) (void)cudaFree(h->d_cand_ids);
     if (h->d_top_ids) (void)cudaFree(h->d_top_ids);
     if (h->d_top_scores) (void)cudaFree(h->d_top_scores);
     delete h;
+}
+
+HeadScreen2BitHandle* head_screen_2bit_create_view(const HeadScreen2BitHandle* parent,
+                                                   const int32_t* d_vocab_map,
+                                                   int n_sub, int top_k, void* stream) {
+    if (!parent || !parent->d_codes || !parent->d_scales || !parent->d_q6k_exact || parent->n_in != 2048) {
+        return nullptr;
+    }
+    const bool pruned = (d_vocab_map != nullptr && n_sub > 0);
+    const int n_out = pruned ? n_sub : parent->n_out;
+    if (n_out < 16) return nullptr;
+    const int clamped_k = (top_k <= 64) ? 64 : (top_k <= 128) ? 128 : 256;
+
+    auto* h = new HeadScreen2BitHandle();
+    h->d_q6k_exact = parent->d_q6k_exact;
+    h->d_vocab_map = pruned ? d_vocab_map : parent->d_vocab_map;
+    h->n_in = parent->n_in;
+    h->n_out = n_out;
+    h->n_groups = parent->n_groups;
+    h->n_blocks_p1 = (n_out + kRowsPerBlock - 1) / kRowsPerBlock;
+    h->top_k = clamped_k;
+    h->max_t = 8;
+    h->owns_weights = pruned;
+
+    const size_t n_total_groups = (size_t)n_out * (size_t)h->n_groups;
+    const size_t codes_b = pruned ? (n_total_groups * sizeof(uint4)) : 0u;
+    const size_t scales_b = pruned ? (n_total_groups * sizeof(half)) : 0u;
+    const size_t cand_b = (size_t)h->max_t * (size_t)h->n_blocks_p1 * (size_t)kCandsPerBlock * sizeof(float);
+    const size_t top_b = (size_t)h->max_t * (size_t)h->top_k * sizeof(float);
+
+    bool ok = true;
+    if (pruned) {
+        ok = cudaMalloc(&h->d_codes, codes_b) == cudaSuccess &&
+             cudaMalloc(&h->d_scales, scales_b) == cudaSuccess;
+        if (ok) {
+            auto cs = static_cast<cudaStream_t>(stream);
+            const unsigned grid = (unsigned)((n_total_groups + 255u) / 256u);
+            head_screen_gather_rows_kernel<<<grid, 256, 0, cs>>>(
+                parent->d_codes, parent->d_scales, d_vocab_map, h->d_codes, h->d_scales, n_out);
+            ok = cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(cs) == cudaSuccess;
+        }
+    } else {
+        h->d_codes = parent->d_codes;
+        h->d_scales = parent->d_scales;
+    }
+    if (ok) {
+        ok = cudaMalloc(&h->d_cand_scores, cand_b) == cudaSuccess &&
+             cudaMalloc(&h->d_cand_ids, cand_b) == cudaSuccess &&
+             cudaMalloc(&h->d_top_ids, top_b) == cudaSuccess &&
+             cudaMalloc(&h->d_top_scores, top_b) == cudaSuccess;
+    }
+    if (!ok) {
+        (void)cudaGetLastError();
+        head_screen_2bit_destroy(h);
+        return nullptr;
+    }
+    h->vram_bytes = codes_b + scales_b + cand_b * 2u + top_b * 2u;
+    return h;
 }
 
 head_screen::CandidateView head_screen::parity_view(const HeadScreen2BitHandle* h) {
@@ -962,6 +1161,45 @@ bool head_screen_2bit_argmax(HeadScreen2BitHandle* h, const float* /*x_f32*/, co
     if (cudaGetLastError() != cudaSuccess) return false;
     if (route) *route = head_screen::route(h->top_k, h->wave_rescore, h->wave_pick, cached, mode);
     return true;
+}
+
+bool head_screen_2bit_topk16(HeadScreen2BitHandle* h, const void* x_q8_1, int T,
+                             float* out_val, int32_t* out_tok, void* stream) {
+    if (!h || !x_q8_1 || !out_val || !out_tok || !stream || T < 1 || T > h->max_t || h->top_k > 256) {
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const auto* xq = reinterpret_cast<const Q81BlockLocal*>(x_q8_1);
+    const unsigned g1 = (unsigned)h->n_blocks_p1;
+    switch (T) {
+        case 1: head_screen_2bit_p1_kernel<1><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+        case 2: head_screen_2bit_p1_kernel<2><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+        case 3: head_screen_2bit_p1_kernel<3><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+        case 4: head_screen_2bit_p1_kernel<4><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+        case 5: head_screen_2bit_p1_kernel<5><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+        case 6: head_screen_2bit_p1_kernel<6><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+        case 7: head_screen_2bit_p1_kernel<7><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+        case 8: head_screen_2bit_p1_kernel<8><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+        default: return false;
+    }
+    const int n_cand = h->n_blocks_p1 * kCandsPerBlock;
+    head_screen_topk_mapped_kernel<<<(unsigned)T, (unsigned)h->top_k, 0, cs>>>(
+        h->d_cand_scores, h->d_cand_ids, h->d_vocab_map, h->d_top_ids, n_cand, h->top_k);
+    const auto* rows = reinterpret_cast<const uint8_t*>(h->d_q6k_exact);
+    const dim3 grid((unsigned)h->top_k, (unsigned)T);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (h->n_in == 2048 && !(reinterpret_cast<uintptr_t>(rows) & 1u)) {
+        swift_screen_rescore_kernel<0><<<grid, 32, 0, cs>>>(
+            rows, xq, h->d_cand_scores, h->d_cand_ids, h->d_top_ids, h->d_top_scores, n_cand, h->top_k);
+    } else
+#endif
+    {
+        head_rescore_q6k_kernel<false><<<grid, 64, 0, cs>>>(
+            rows, xq, h->d_top_ids, h->d_top_scores, h->n_in, h->top_k);
+    }
+    head_rescore_topk16_kernel<<<(unsigned)T, 256, 0, cs>>>(
+        h->d_top_scores, h->d_top_ids, out_val, out_tok, h->top_k);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 }  // namespace strata::kernels

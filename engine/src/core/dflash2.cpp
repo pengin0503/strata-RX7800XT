@@ -12,6 +12,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/cpu/swift_layout.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/head_screen_2bit.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -136,6 +137,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     df2_free_dev(q_); df2_free_dev(qn_); df2_free_dev(k_); df2_free_dev(v_); df2_free_dev(kblk_); df2_free_dev(o_);
     df2_free_dev(gate_); df2_free_dev(up_); df2_free_dev(mlp_); df2_free_dev(part_); df2_free_dev(fn_);
     df2_free_dev(logits_); df2_free_dev(topval_); df2_free_dev(hsel_); df2_free_dev(toptok_); df2_free_dev(topscratch_);
+    if (head_screen_) { kernels::head_screen_2bit_destroy(head_screen_); head_screen_ = nullptr; }
     if (!dhead_shared_ && !blob_shared_) { df2_free_dev(dvocab_); df2_free_dev(dhead_); }
     df2_destroy_stream(cs_); df2_destroy_stream(cs2_);
     df2_destroy_event(ev_fork_); df2_destroy_event(ev_join_); df2_destroy_event(ev_a_); df2_destroy_event(ev_b_);
@@ -670,7 +672,7 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     head_w_ = head_w;
     head_type_ = head_type;
     n_dvocab_ = head_rows;
-    if (!vocab.empty()) {
+    if (!vocab.empty() && !dvocab_) {
         n_dvocab_ = (int64_t) vocab.size();
         if (dhead_shared_) {   // the MTP drafter's copy of the same vocabulary (checked in bind)
             dvocab_ = const_cast<int32_t*>(shared_.vocab_dev);
@@ -685,11 +687,13 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
             vram_ += vocab.size() * 4;
         }
     }
-    if (n_dvocab_ <= 0 || (n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
-    if ((uint64_t) n_dvocab_ > (std::numeric_limits<size_t>::max)() / ((uint64_t) kDrafts * 4ULL)) { err = "dflash2: draft logits size overflow"; return false; }
-    if (!logits_) {
-        if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
-        vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    if (!head_screen_) {
+        if (n_dvocab_ <= 0 || (n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
+        if ((uint64_t) n_dvocab_ > (std::numeric_limits<size_t>::max)() / ((uint64_t) kDrafts * 4ULL)) { err = "dflash2: draft logits size overflow"; return false; }
+        if (!logits_) {
+            if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
+            vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+        }
     }
     bound_ = true;
     return true;
@@ -716,7 +720,11 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     // STRATA_DF2_HEAD=native: the drafter runs its head on the target's own resident head (every vocabulary row, no 213 MiB pruned copy, no vocabulary file read)
     // (a head on another card, a layer split's last stage, is not read in place: the pruned copy is gathered there and copied over, as before)
     const bool head_native = Dflash2Drafter::head_native() && (head_device < 0 || head_device == device_);
-    if (!vocab_file.empty() && !head_native) {
+    const int hs2_req = Dflash2Drafter::head_screen_2bit_mode();
+    const bool hs2_ok = hs2_req > 0 && head->head_screen_2bit() != nullptr && N_ == 2048 && head->n_in() == 2048 &&
+                        head->type() == 14 && (head_device < 0 || head_device == device_);
+    const bool skip_vocab_file = head_native || (hs2_ok && hs2_req == 2);
+    if (!vocab_file.empty() && !skip_vocab_file) {
         if (std::FILE* vf = std::fopen(vocab_file.c_str(), "rb")) {
             const long size = (std::fseek(vf, 0, SEEK_END) == 0) ? std::ftell(vf) : -1L;
             if (size >= 4 && size % 4 == 0 && std::fseek(vf, 0, SEEK_SET) == 0) {
@@ -737,63 +745,100 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             }
         }
     }
-    const char* sho = std::getenv("STRATA_DF2_SHARE_HEAD_OFF");
-    const bool share_head_off = sho && sho[0] && sho[0] != '0';
-    if (!vocab.empty() && shared_.rows != nullptr && !share_head_off && shared_.type == head->type() &&
-        shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
-        // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them
-        dhead_ = const_cast<uint8_t*>(shared_.rows);
-        dhead_shared_ = true;
-        hw = dhead_;
-        head_rows = (int64_t) vocab.size();
-    } else if (!vocab.empty()) {
-        if (row_bytes <= 0 || vocab.size() > (std::numeric_limits<size_t>::max)() / (size_t) row_bytes ||
-            vocab.size() > (std::numeric_limits<size_t>::max)() / 4) {
-            err = "dflash2: draft head size overflow";
+    if (hs2_ok) {
+        int hs_k = 256;
+        if (const char* ke = std::getenv("STRATA_DF2_HEAD_SCREEN_K")) {
+            const long v = std::strtol(ke, nullptr, 10);
+            hs_k = (v <= 64) ? 64 : (v <= 128) ? 128 : 256;
+        }
+        head_screen_k_ = hs_k;
+        const bool pruned = (hs2_req == 1 && !vocab.empty());
+        if (pruned) {
+            if (vocab.size() > (std::numeric_limits<size_t>::max)() / 4) { err = "dflash2: draft vocabulary size overflow"; return false; }
+            if (cudaMalloc((void**) &dvocab_, vocab.size() * 4) != cudaSuccess) { err = "dflash2: draft vocabulary"; return false; }
+            if (df2_memcpy_nz(dvocab_, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                df2_free_dev(dvocab_);
+                err = "dflash2: draft vocabulary upload failed";
+                return false;
+            }
+            vram_ += vocab.size() * 4;
+            head_screen_ = kernels::head_screen_2bit_create_view(head->head_screen_2bit(), dvocab_, (int) vocab.size(), hs_k, cs_);
+            head_rows = (int64_t) vocab.size();
+        } else {
+            head_screen_ = kernels::head_screen_2bit_create_view(head->head_screen_2bit(), nullptr, 0, hs_k, cs_);
+            head_rows = head->n_out();
+        }
+        if (head_screen_ == nullptr) {
+            df2_free_dev(dvocab_);
+            err = "dflash2: failed to create 2-bit screened draft head";
             return false;
         }
-        const size_t bytes = vocab.size() * (size_t) row_bytes;
-        if (head_device >= 0 && head_device != device_) {
-            // the head is on another card: gather the subset's rows there, copy them over once
-            uint8_t* tmp = nullptr;
-            {
-                const OnDevice on_head(head_device);
-                if (cudaMalloc((void**) &tmp, bytes) != cudaSuccess) {
-                    err = "dflash2: the draft vocabulary's head rows do not fit on the head's card";
-                    return false;
-                }
-                if (!df2_gather_head_rows(hw, row_bytes, vocab, tmp, err, "dflash2: head row gather failed on head device: ")) {
-                    (void) cudaFree(tmp);
-                    return false;
-                }
+        vram_ += kernels::head_screen_2bit_bytes(head_screen_);
+    } else {
+        const char* sho = std::getenv("STRATA_DF2_SHARE_HEAD_OFF");
+        const bool share_head_off = sho && sho[0] && sho[0] != '0';
+        if (!vocab.empty() && shared_.rows != nullptr && !share_head_off && shared_.type == head->type() &&
+            shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
+            // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them
+            dhead_ = const_cast<uint8_t*>(shared_.rows);
+            dhead_shared_ = true;
+            hw = dhead_;
+            head_rows = (int64_t) vocab.size();
+        } else if (!vocab.empty()) {
+            if (row_bytes <= 0 || vocab.size() > (std::numeric_limits<size_t>::max)() / (size_t) row_bytes ||
+                vocab.size() > (std::numeric_limits<size_t>::max)() / 4) {
+                err = "dflash2: draft head size overflow";
+                return false;
             }
-            if (cudaMalloc((void**) &dhead_, bytes) != cudaSuccess) {
+            const size_t bytes = vocab.size() * (size_t) row_bytes;
+            if (head_device >= 0 && head_device != device_) {
+                // the head is on another card: gather the subset's rows there, copy them over once
+                uint8_t* tmp = nullptr;
+                {
+                    const OnDevice on_head(head_device);
+                    if (cudaMalloc((void**) &tmp, bytes) != cudaSuccess) {
+                        err = "dflash2: the draft vocabulary's head rows do not fit on the head's card";
+                        return false;
+                    }
+                    if (!df2_gather_head_rows(hw, row_bytes, vocab, tmp, err, "dflash2: head row gather failed on head device: ")) {
+                        (void) cudaFree(tmp);
+                        return false;
+                    }
+                }
+                if (cudaMalloc((void**) &dhead_, bytes) != cudaSuccess) {
+                    { const OnDevice on_head(head_device); (void) cudaFree(tmp); }
+                    err = "dflash2: the draft vocabulary's head rows do not fit";
+                    return false;
+                }
+                const cudaError_t pe = bytes == 0 ? cudaSuccess : cudaMemcpyPeer(dhead_, device_, tmp, head_device, bytes);
                 { const OnDevice on_head(head_device); (void) cudaFree(tmp); }
-                err = "dflash2: the draft vocabulary's head rows do not fit";
-                return false;
+                if (pe != cudaSuccess) {
+                    df2_free_dev(dhead_);
+                    err = std::string("dflash2: the head rows' copy to the drafter's card: ") + cudaGetErrorString(pe);
+                    return false;
+                }
+            } else {
+                if (cudaMalloc((void**) &dhead_, bytes) != cudaSuccess) { err = "dflash2: the draft vocabulary's head rows do not fit"; return false; }
+                const bool ok_gather = head->is_split()
+                    ? head->gather_rows(vocab.data(), (int64_t) vocab.size(), device_, dhead_, err)
+                    : df2_gather_head_rows(hw, row_bytes, vocab, dhead_, err, "dflash2: head row gather failed: ");
+                if (!ok_gather) { df2_free_dev(dhead_); return false; }
             }
-            const cudaError_t pe = bytes == 0 ? cudaSuccess : cudaMemcpyPeer(dhead_, device_, tmp, head_device, bytes);
-            { const OnDevice on_head(head_device); (void) cudaFree(tmp); }
-            if (pe != cudaSuccess) {
-                df2_free_dev(dhead_);
-                err = std::string("dflash2: the head rows' copy to the drafter's card: ") + cudaGetErrorString(pe);
-                return false;
-            }
-        } else {
-            if (cudaMalloc((void**) &dhead_, bytes) != cudaSuccess) { err = "dflash2: the draft vocabulary's head rows do not fit"; return false; }
-            const bool ok_gather = head->is_split()
-                ? head->gather_rows(vocab.data(), (int64_t) vocab.size(), device_, dhead_, err)
-                : df2_gather_head_rows(hw, row_bytes, vocab, dhead_, err, "dflash2: head row gather failed: ");
-            if (!ok_gather) { df2_free_dev(dhead_); return false; }
+            vram_ += (uint64_t) bytes;
+            hw = dhead_;
+            head_rows = (int64_t) vocab.size();
         }
-        vram_ += (uint64_t) bytes;
-        hw = dhead_;
-        head_rows = (int64_t) vocab.size();
     }
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
     standard_embed_ = true;
-    std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+    if (head_screen_ != nullptr) {
+        std::fprintf(stderr, "strata dflash2: %lld-token 2-bit screened draft head (%.1f MiB VRAM, K=%d, exact Q6_K rescore -> top-16), drafter %.0f MiB of VRAM (%s weights)\n",
+                     (long long) n_dvocab_, (double) kernels::head_screen_2bit_bytes(head_screen_) / 1048576.0,
+                     head_screen_k_, (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+    } else {
+        std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
+                     (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+    }
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     const bool pred_q4 = (ctx_batch_ && ctx_batch_->ptrs_ready)
         ? ctx_batch_->sel_pred_q4

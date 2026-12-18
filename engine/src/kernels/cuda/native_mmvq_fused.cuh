@@ -5,6 +5,11 @@
 
 #if defined(__HIP_PLATFORM_AMD__)
 bool rdna_q6k_enabled();
+bool rdna_kq_fused_mmvq(int type,
+                        const void* w0, float* y0, int r0,
+                        const void* w1, float* y1, int r1,
+                        const void* w2, float* y2, int r2,
+                        const void* x_q8_1, int n_in, int ncols, void* stream);
 
 namespace {
 template<typename F, int NCOLS, bool TS, bool NT>
@@ -192,6 +197,16 @@ unsigned native_mmvq_fused(const NativeMmvqProjection* p, int count, const void*
         if (reg.count(plan.a.weights) || reg.count(plan.b.weights) || (plan.c.rows && reg.count(plan.c.weights)))
             return 0;
     } else if ((type == 12 || type == 13) && rdna_q6k_enabled() && (ncols >= 4 || mmvq_env_flag("STRATA_RDNA_KQ_ALL", false))) {
+        if (mmvq_env_flag("STRATA_RDNA_KQ_FUSED", false) &&
+            rdna_kq_fused_mmvq(type,
+                               plan.a.weights, plan.a.y, plan.a.rows,
+                               plan.b.weights, plan.b.y, plan.b.rows,
+                               plan.c.weights, plan.c.y, plan.c.rows,
+                               x_q8_1, n_in, ncols, stream)) {
+            strata::dispatch::kernel(strata::dispatch::kDense, plan.c.rows ? 35 : 34, type, n_in,
+                                     plan.a.rows + plan.b.rows + plan.c.rows, ncols);
+            return plan.mask;
+        }
         return 0;  // leave STRATA_RDNA_Q6K / HIP_FAST_DEC precedence intact when rdna_kq_mmvq would accept it
     }
     if (ncols >= dense_i8_tc_min_t() && dense_i8_tc_type_ok(type) && dense_i8_tc_decode_enabled()) return 0;

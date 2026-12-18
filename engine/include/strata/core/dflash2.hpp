@@ -29,6 +29,10 @@
 #include <string>
 #include <vector>
 
+namespace strata::kernels {
+struct HeadScreen2BitHandle;
+}
+
 namespace strata::core {
 
 class NativeHead;
@@ -55,6 +59,14 @@ public:
     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device = -1);
     /// STRATA_DF2_HEAD=native (CUDA / HIP): bind() ignores the vocabulary file and runs the draft head on the target's whole head (no pruned copy).
     static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && e[0] == 'n'; }
+    /// STRATA_DF2_HEAD_SCREEN_2BIT=1 (pruned 95K 2-bit screen) or 2 (reuse NativeHead 248K 2-bit screen, 0 extra weight VRAM).
+    static int head_screen_2bit_mode() {
+        const char* e = std::getenv("STRATA_DF2_HEAD_SCREEN_2BIT");
+        if (!e || !e[0] || e[1] != '\0') return 0;
+        if (e[0] == '1') return 1;
+        if (e[0] == '2') return 2;
+        return 0;
+    }
     /// DF-05: before bind, the MTP drafter's gathered draft-head rows and vocabulary (device pointers it keeps owning) when they are the same bytes this
     /// drafter would gather; bind then uses them instead of a second copy (about 213 MiB on Flash-Next) and checks the vocabulary against the file.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
@@ -218,6 +230,8 @@ private:
     int64_t n_dvocab_ = 0;
     int32_t* dvocab_ = nullptr;
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
+    kernels::HeadScreen2BitHandle* head_screen_ = nullptr;  ///< optional 2-bit screened draft head (STRATA_DF2_HEAD_SCREEN_2BIT=1|2)
+    int head_screen_k_ = 256;
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
     bool bound_ = false;

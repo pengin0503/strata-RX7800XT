@@ -531,17 +531,10 @@ template <> struct KFmt<23> { static constexpr int B = 136; };
 template <> struct KFmt<21> { static constexpr int B = 110; };
 
 template <int FMT, int NC, bool NT = false, int UNR = (FMT == 21 ? 2 : (NC <= 2 ? 5 : NC <= 4 ? 3 : 2)), bool UseDsY = false>
-__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel(
-    const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
+__device__ __forceinline__ void rdna_kq_row_body(
+    const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y,
+    int n_in, int n_out, int row, int lane, const uint32_t* __restrict__ s_grid) {
     constexpr int BB_ = KFmt<FMT>::B;
-    const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
-    alignas(16) __shared__ uint32_t s_grid[FMT == 21 ? 512 : 1];
-    static_assert(sizeof(s_grid) <= kGfx1101MaxLdsBytes, "rdna_kq_kernel LDS exceeds gfx1101 64 KB/CU");
-    if constexpr (FMT == 21) {
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_grid[i] = iq3s_grid[i];
-        STRATA_HIP_LDS_BARRIER();
-    }
     if (row >= n_out) return;
     const int nsb = n_in / QK, xs = n_in / 32;
     const int j = lane >> 2, l = lane & 3, l0 = l * 8;
@@ -645,6 +638,48 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
         const float v = wsum32(acc[c]);
         if (lane == 0) y[(size_t) c * n_out + row] = v;
     }
+}
+
+template <int FMT, int NC, bool NT = false, int UNR = (FMT == 21 ? 2 : (NC <= 2 ? 5 : NC <= 4 ? 3 : 2)), bool UseDsY = false>
+__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel(
+    const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    alignas(16) __shared__ uint32_t s_grid[FMT == 21 ? 512 : 1];
+    static_assert(sizeof(s_grid) <= kGfx1101MaxLdsBytes, "rdna_kq_kernel LDS exceeds gfx1101 64 KB/CU");
+    if constexpr (FMT == 21) {
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_grid[i] = iq3s_grid[i];
+        STRATA_HIP_LDS_BARRIER();
+    }
+    rdna_kq_row_body<FMT, NC, NT, UNR, UseDsY>(w, x, y, n_in, n_out, row, lane, s_grid);
+}
+
+// Lean 4 Theorem 56: multi-projection fused Q4_K/Q5_K decode GEMV (e.g. QKV+Z or Q+K+V at T=2..8).
+// Each workgroup belongs strictly to one projection and executes the bitwise-identical rdna_kq_row_body.
+struct KqFusedArgs {
+    const uint8_t* w0; float* y0; int r0; int b1;
+    const uint8_t* w1; float* y1; int r1; int b2;
+    const uint8_t* w2; float* y2; int r2;
+};
+
+template <int FMT, int NC, bool UseDsY = false>
+__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_fused_kernel(
+    KqFusedArgs args, const Q81* __restrict__ x, int n_in) {
+    const int bid = (int) blockIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const uint8_t* w;
+    float* y;
+    int n_out, local_bid;
+    if (bid >= args.b2) {
+        w = args.w2; y = args.y2; n_out = args.r2; local_bid = bid - args.b2;
+    } else if (bid >= args.b1) {
+        w = args.w1; y = args.y1; n_out = args.r1; local_bid = bid - args.b1;
+    } else {
+        w = args.w0; y = args.y0; n_out = args.r0; local_bid = bid;
+    }
+    constexpr int UNR = (NC <= 2 ? 5 : NC <= 4 ? 3 : 2);
+    rdna_kq_row_body<FMT, NC, false, UNR, UseDsY>(w, x, y, n_in, n_out, local_bid * 8 + warp, lane, nullptr);
 }
 
 template <int FMT, bool NT, bool UseDsY = false>
@@ -1161,12 +1196,53 @@ bool rdna_q6_head_reduce(const void* w, const void* xq, float* scratch, int32_t*
     return true;
 }
 
+bool rdna_kq_fused_mmvq(int type,
+                        const void* w0, float* y0, int r0,
+                        const void* w1, float* y1, int r1,
+                        const void* w2, float* y2, int r2,
+                        const void* x_q8_1, int n_in, int ncols, void* stream) {
+    if ((type != 12 && type != 13) || !w0 || !y0 || r0 <= 0 || !w1 || !y1 || r1 <= 0 ||
+        !x_q8_1 || !stream || n_in <= 0 || (n_in % QK) != 0 || ncols < 2 || ncols > 8) return false;
+    if (!rdna_q6k_enabled()) return false;
+    const int b0 = (r0 + 7) / 8;
+    const int b1 = b0 + (r1 + 7) / 8;
+    const int total = b1 + (r2 > 0 ? (r2 + 7) / 8 : 0);
+    KqFusedArgs args{
+        static_cast<const uint8_t*>(w0), y0, r0, b0,
+        static_cast<const uint8_t*>(w1), y1, r1, b1,
+        static_cast<const uint8_t*>(w2), y2, r2
+    };
+    const auto* x = static_cast<const Q81*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const bool use_ds_y = (load_rdna_mmvq_env_bits() & kEnvKqUseDsY) != 0u;
+    auto launch = [&]<int FMT, bool DsY>() {
+        switch (ncols) {
+            case 2: rdna_kq_fused_kernel<FMT, 2, DsY><<<(unsigned) total, 256, 0, s>>>(args, x, n_in); break;
+            case 3: rdna_kq_fused_kernel<FMT, 3, DsY><<<(unsigned) total, 256, 0, s>>>(args, x, n_in); break;
+            case 4: rdna_kq_fused_kernel<FMT, 4, DsY><<<(unsigned) total, 256, 0, s>>>(args, x, n_in); break;
+            case 5: rdna_kq_fused_kernel<FMT, 5, DsY><<<(unsigned) total, 256, 0, s>>>(args, x, n_in); break;
+            case 6: rdna_kq_fused_kernel<FMT, 6, DsY><<<(unsigned) total, 256, 0, s>>>(args, x, n_in); break;
+            case 7: rdna_kq_fused_kernel<FMT, 7, DsY><<<(unsigned) total, 256, 0, s>>>(args, x, n_in); break;
+            default: rdna_kq_fused_kernel<FMT, 8, DsY><<<(unsigned) total, 256, 0, s>>>(args, x, n_in); break;
+        }
+    };
+    if (type == 12) {
+        if (use_ds_y) launch.template operator()<12, true>();
+        else          launch.template operator()<12, false>();
+    } else {
+        if (use_ds_y) launch.template operator()<13, true>();
+        else          launch.template operator()<13, false>();
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 #else
 
 bool rdna_q6k_enabled() { return false; }
 bool rdna_q6k_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q6_head_dpp_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_kq_fused_mmvq(int, const void*, float*, int, const void*, float*, int, const void*, float*, int, const void*, int, int, void*) { return false; }
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 
 #endif

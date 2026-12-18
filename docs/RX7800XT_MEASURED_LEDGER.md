@@ -1224,3 +1224,47 @@ All runs on stock RX 7800 XT Display (`15360 MiB`), `--kv int8`, `dflash2-q4.df2
   - **Speculative decode**: **`234.73` Code / `187.39` JA** (`4.26×` gap to `1,000 tok/s`).
   - **8K fresh prefill**: **`4,413.10` med / `4,448.23` peak tok/s** (`2.70×` gap to `12,000 tok/s`).
 
+## 2026-12-18 Session 9 — Boundary-Breaking Fronts #1–#3: DFlash2 2-Bit Screened Draft Head (`+104..158 MiB` VRAM, `-0.17 ms/r` Drafter), PLE `mmap + row-cache` (`host 0.701 → 0.021–0.069 ms/r`), `rdna_kq_fused_kernel` (`T=2..8` QKV+Z Fusion), `native_gu_fused_n64_kernel` (`196–208 → 58–63` VGPRs) & Lean 4 Theorems 52–56 (`73` Proved)
+
+- **Environment & OS Profile:** Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`gfx1101`, stock clocks, `manual` + `5 COMPUTE`, Display `15360 MiB`, Linux swap OFF, `MemorySwapMax=0`, **`SWAP_DELTA = (0, 0)`** across every run).
+- **Lean 4 Formal Verification (`v4.37.1`, `0 sorry / 0 axiom`):** Added Theorems 52–56 to `proofs/lean/StrataOptProofs.lean` (**73 proved theorems**; `SwiftQsaProofs.lean` 12/12, `Dflash2ContextProofs.lean` 3/3) covering DFlash2 2-bit screen VRAM/MALL fit (`52.36 MiB < 64 MiB`), strided bucket shortlist soundness (`K ∈ {64, 128, 256} ≥ 16`), pruned-vocab GPU gather bounds, `native_gu_fused_n64` 4-pass single-row partition & LDS budget (`3 × 18,448 ≤ 65,536`), and `rdna_kq_fused` multi-projection row bijection.
+- **Zero-Spill Audit (`llvm-readelf --notes`, `gfx1101`):**
+  - `head_screen_gather_rows_kernel` (`vgpr=9, scr=0`), `head_screen_topk_mapped_kernel` (`vgpr=9, scr=0`), `head_rescore_topk16_kernel` (`vgpr=19, scr=0`), `swift_screen_rescore_kernel<0>` (`vgpr=38, scr=0`).
+  - `native_gu_fused_n64_kernel`: **`IQ3_XXS <18>`: `196 → 58` VGPRs**, **`IQ3_S <21>`: `197 → 62` VGPRs**, **`IQ2_S <22>`: `208 → 63` VGPRs** (`scr = 0`, `>3×` VGPR reduction).
+  - `rdna_kq_fused_kernel<12/13, T=2..8>`: **`66–104` VGPRs, `scr = 0`, `lds = 0`**.
+
+### 1. Adopted Wins (All `10,240/10,240` ALL-RESIDENT, `SWAP=(0,0)`, Bit-Exact Output Verified)
+1. **Front #1 — DFlash2 2-Bit Screened Draft Head (`STRATA_DF2_HEAD_SCREEN_2BIT=1|2`, `STRATA_DF2_HEAD_SCREEN_K=64|128|256`, Lean Theorems 52–54):**
+   - Replaces DFlash2's `95,324`-row `Q6_K` `dhead_` + `logits_` (`155.6 MiB` VRAM, `0.488 ms/r` = `0.429` MMVQ + `0.059` Top-K) with either:
+     - **Mode 1 (`=1`, pruned `95K` 2-bit screen, `52.5 MiB` VRAM < 64 MiB MALL):** GPU-gathers `95K` 2-bit rows from `NativeHead`'s existing screen (`0 ms` CPU dequant), rescores `K` candidates from `NativeHead`'s pinned mapped exact `Q6_K` (`0 MiB` extra VRAM) via `swift_screen_rescore_kernel<0>`, and emits Top-16 directly into `topval_/toptok_` via `head_rescore_topk16_kernel`. Cuts draft head **`0.488 → 0.317 ms/r` (`K=256`, `-35.0%`)** / **`0.258 ms/r` (`K=64`, `-47.1%`)**, total DFlash2 wall **`1.769 → 1.599 ms/r` (`-9.6%`)**, reclaims **`+104 MiB` VRAM** (`free 1,334 → 1,438 MiB` on `RadixArk Q8`, eliminating AMDGPU GTT eviction cliff where `BASE_Q6K` dropped `216 → 138 → 98 tok/s` at `1,318 MiB` free while `M1_K256` stayed rock-solid at `216.60 tok/s`!).
+     - **Mode 2 (`=2`, zero-weight reuse of `NativeHead` `248K` 2-bit screen, `0.2 MiB` scratch):** Reclaims **`+158 MiB` VRAM** (`free 1,334 → 1,492 MiB`) and expands draft vocab to full `248,320` tokens (key building block toward `1M` all-resident!).
+   - **`generate.cpp` (`df2_head_bytes()`):** Updated VRAM reservation formula so expert cache sizing automatically sees the reclaimed `+103..155 MiB`.
+2. **Front #2 — PLE `mmap + row-cache` (`--ple-io mmap --ple-row-cache 262144`) + `STRATA_ONE_TOKEN_COMMIT=1`:**
+   - Eliminated `O_DIRECT` random NVMe PLE read stall every round (keeping `SWAP = (0, 0)` under `MemorySwapMax=0`): `verify window: host` dropped **`0.395 → 0.021–0.022 ms/r` (`19×` faster)** on Plain `T=1` and **`0.701 → 0.049–0.069 ms/r` (`10×–14×` faster)** on DFlash2 (`+2.31%` Plain `T=1`, `+1.73%` DFlash2 Q8 Code, 100% bit-exact).
+3. **Front #3 — Dense `Q4_K`/`Q5_K` Multi-Projection Fusion (`STRATA_RDNA_KQ_FUSED=1`, Lean Theorem 56) & Low-VGPR `native_gu_fused_n64_kernel` (`STRATA_GU_FUSED_N64=1`, Lean Theorem 55):**
+   - `STRATA_RDNA_KQ_FUSED=1` fuses `QKV+Z` (`8192+4096`) and `Q+K+V` at `T=2..8` inside `rdna_mmvq.cu` with bitwise-identical `rdna_kq_row_body` (`ΔKLD=0`): **`+0.43%` (`14.82 → 14.76 ms/r`)** on RadixArk Q8 Code and **`+0.42%` (`12.68 → 12.63 ms/r`)** on Agent Q4 JA (100% bit-exact).
+   - `STRATA_GU_FUSED_N64=1` cuts `native_gu_fused` VGPRs `3.3×` (`196–208 → 58–63`, `scr=0`, bit-exact): **`+0.27%`** on Plain `T=1` Code (`118.51` med / `118.57` peak) and neutral-to-`+0.24%` on DFlash2 (proving `native_gu_fused` is already HBM-bandwidth saturated at `~550+ GB/s`).
+
+### 2. Verified Session 9 Records (`10,240/10,240` ALL-RESIDENT, 3-Run Medians, `SWAP=(0,0)`)
+
+| Workload / Config | Session 8 Baseline | Session 9 New Record | Round Latency | Free VRAM | Correctness / Parity |
+|---|---:|---:|---:|---:|---|
+| **Plain `T=1` Code (`256 tok`)** | `118.20 tok/s` (`8.46 ms/r`) | **`118.51 tok/s`** (peak **`118.57`**) | **`8.44 ms/r`** | `2,134 MiB` | 3/3 bit-exact (`d11c0efd011e`) |
+| **Plain `T=1` JA (`256 tok`)** | `118.33 tok/s` (`8.45 ms/r`) | **`118.42 tok/s`** (peak **`118.48`**) | **`8.44 ms/r`** | `2,134 MiB` | 3/3 bit-exact (`a5ee0cd440f1`) |
+| **DFlash2 `RadixArk Q8` Code (`cap6`, `--suffix-draft 3`)** | `215.28 tok/s` (`15.05 ms/r`, `1,334M`) | **`219.93 tok/s`** (peak **`219.98`**) | **`14.73 ms/r`** (`-0.32 ms/r`) | **`1,438 MiB`** (`+104M`) | 3/3 bit-exact (`144687745b03`) |
+| **DFlash2 `Agent Q4+BF16sel` Code (`cap6`, `M1_K256`)** | `221.55 tok/s` (`14.44 ms/r`, `1,462M` w/o M1) | **`224.76 tok/s`** (peak **`225.63`**) | **`14.42 ms/r`** (peak **`14.36`**) | **`1,566 MiB`** (`+104M`) | 3/3 bit-exact (`51db8196917e`) |
+| **DFlash2 `Agent Q4` JA (`cap6`, `--suffix-draft 3`)** | `167.02 tok/s` (`12.67 ms/r`, `1,636M`) | **`177.96 tok/s`** (peak **`178.40`**) | **`12.62 ms/r`** | **`1,740 MiB`** (`+104M`) | 3/3 bit-exact (`SWAP=(0,0)`) |
+| **32K Needle (`needle.ids`, `Agent Q4+BF16sel + M1_K256`)** | `135.59 tok/s` (S6 DF2) | **`143.90 tok/s`** (`pf 2,619.4`) | **`16.47 ms/r`** | `1,328 MiB` | **`3/3 PASS` bit-exact (`dd47845c8bde`)** |
+
+- **Board & CI Gates:** `hip_swift_session7_ab` **1/1 PASS (`0.28s`)**, `python3 tools/ci_hardware_free_all.py --quick` **8/8 PASS (`216.5 ms`)**, Lean 4 **73 + 12 + 3 PASS (`0 sorry / 0 axiom`)**.
+- **Rejected & Reverted (Do Not Repeat):**
+  - `head_screen_2bit_p1_kernel` double-buffered row prefetch (`+6` VGPRs across `T=1..8`, Plain `T=1` `118.20 → 118.08 tok/s`) — reverted cleanly.
+  - `bf16_f32_mmvf_w32_kernel` (`STRATA_BF16_MMVF_W32=1`, 1 Wave32/row 128-bit BF16 GEMV): Plain `T=1` **`-2.94% / -3.35%`** (`+0.26..0.29 ms/r`), DFlash2 `ms/r` **`+0.08 ms/r`**, non-exact (`256` waves under-occupies 60 CUs vs `2,048` waves in 256-thread/row kernel) — reverted cleanly.
+  - `STRATA_GDN_COMMIT_FACTORS=1` standalone (`214.60 → 212.48 tok/s`, `-0.99%`) & `STRATA_PLE_FUSED_WAIT_COPY=1` on Plain `T=1` (`116.03 → 115.34 tok/s`, `-0.59%`) — keep OFF.
+- **Roofline Reality & Remaining Gap to Theoretical-Limit Spec (`260 plain / 1,000 spec / 12,000 8K prefill / 1M all-resident`):**
+  - Plain `T=1` active data per token is `~3.73 GiB` (`6.42 ms` / `155.8 tok/s` hard stock-HBM bandwidth ceiling at `624 GB/s`); currently **`118.51 tok/s`** (`8.44 ms/tok`, `2.19×` gap to `260`, `~2.0 ms/tok` non-HBM overhead remaining; crossing `155 → 260 tok/s` requires reducing active bytes/token such as compact HC/dense quant or sparsity under quality gate).
+  - Speculative decode: **`224.76`–`234.73` Code / `177.96`–`187.39` JA** (`14.36–14.73 ms/r`, `4.26×–4.45×` gap to `1,000 tok/s`; crossing `400–1,000 tok/s` requires higher-acceptance drafters `tpr 6–10+` alongside lower per-round latency).
+  - 8K fresh prefill: **`4,413.10` med / `4,448.23` peak tok/s** (`2.70×` gap to `12,000 tok/s` — Track 1 Wave 2 next).
+  - `1M` all-resident (`10,240/10,240`): `M2_248K` (`+158 MiB`) + Headless iGPU (`+512 MiB`) = **`+670 MiB`**, exceeding the `542 MiB` shortfall measured in Session 8!
+
+

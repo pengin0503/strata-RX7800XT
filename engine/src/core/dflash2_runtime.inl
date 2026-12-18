@@ -156,18 +156,27 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         cudaEventRecord(ev_hs_[1], cs2_);
     }
     if (!skip("head")) {
-        // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
-        if (df2_env_flag("STRATA_DF2_HEAD_IL", true) && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
-            native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
-            native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
-        } else
-            native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+        if (head_screen_ != nullptr) {
+            if (!kernels::head_screen_2bit_topk16(head_screen_, xq_, ndraft_, topval_, toptok_, cs)) {
+                err = "dflash2: head_screen_2bit_topk16 failed";
+                return false;
+            }
+            stamp("df2_head_screen_2bit");
+            topk_queued_ = 0;
+        } else {
+            // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
+            if (df2_env_flag("STRATA_DF2_HEAD_IL", true) && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
+                native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
+                native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+            } else
+                native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+            stamp("native_mmvq");
+            const bool lane_winners = topk_lane_winners_ && complete;
+            df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs, lane_winners);
+            topk_queued_ = topk_probe_ ? (!complete ? 3 : lane_winners ? 2 : 1) : 0;
+            stamp("df2_topk");
+        }
     }
-    stamp("native_mmvq");
-    const bool lane_winners = topk_lane_winners_ && complete;
-    df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs, lane_winners);
-    topk_queued_ = topk_probe_ ? (!complete ? 3 : lane_winners ? 2 : 1) : 0;
-    stamp("df2_topk");
     if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
     else CtxBatch::gemm1(cb->sel_hidden_proj, hsel_, ndraft_, cs, sel_q, sel_d);
     stamp("gemm:candidate_selector.hidden_projection");
@@ -240,13 +249,20 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
     ndraft_ = parent.ndraft_;
-    if (n_dvocab_ <= 0 || (uint64_t) n_dvocab_ > (std::numeric_limits<size_t>::max)() / ((uint64_t) kDrafts * 4ULL)) {
-        err = "dflash2: invalid draft vocabulary size";
-        return false;
-    }
-    if (!logits_) {
-        if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
-        vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    head_screen_k_ = parent.head_screen_k_;
+    if (parent.head_screen_ != nullptr) {
+        head_screen_ = kernels::head_screen_2bit_create_view(parent.head_screen_, nullptr, 0, head_screen_k_, cs_);
+        if (head_screen_ == nullptr) { err = "dflash2: slot drafter's 2-bit screen view failed"; return false; }
+        vram_ += kernels::head_screen_2bit_bytes(head_screen_);
+    } else {
+        if (n_dvocab_ <= 0 || (uint64_t) n_dvocab_ > (std::numeric_limits<size_t>::max)() / ((uint64_t) kDrafts * 4ULL)) {
+            err = "dflash2: invalid draft vocabulary size";
+            return false;
+        }
+        if (!logits_) {
+            if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
+            vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+        }
     }
     bound_ = true;
     return true;

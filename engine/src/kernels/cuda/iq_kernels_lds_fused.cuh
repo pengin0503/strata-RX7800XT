@@ -433,6 +433,150 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
 // [r0, r0 + 32): gate rows r0.. and up rows r0.. (64 weight rows, the same per-(row, entry) sums as mode 7), so
 // one 32-lane warp per entry holds exactly one q8_1 block of h and runs quantize_q8_1_kernel's own code on it -
 // bitwise the separate kernels' hq, two launches fewer per call.
+
+// Lean 4 Theorem 55: dedicated single-row-per-pass fused Gate+Up+SwiGLU+Q8_1 for Swift n_embd=2048
+// (64 IQ items = 8 superblocks x 8 items, TG in {18, 21, 22}).
+// Eliminates the 196-208 VGPR occupancy cliff in monolithic native_gu_fused_kernel (where NTC=1..4,
+// is80, fallback, and dual-row rw0+rw1 coexist) while preserving the exact (k0+k2)+(k1+k3) FP32 tree.
+template<int TG, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = STRATA_LDS_DEFAULT_NT(TG), int MIN_BLOCKS = 4>
+__global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_n64_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq, int lds_nt = LDS_NT) {
+    static_assert(TG == 18 || TG == 21 || TG == 22, "native_gu_fused_n64_kernel supports IQ3_XXS/IQ3_S/IQ2_S");
+    static_assert(kHasApplyU<TG>, "native_gu_fused_n64_kernel requires planar Q8_1 LDS");
+    using F = Fmt<TG>;
+    static_assert(F::ipb == 8 && F::step == 2 && F::qk == 256, "native_gu_fused_n64_kernel expects 256-elem 8-item IQ layout");
+    constexpr int kGridN = (TG == 22) ? 1024 : (TG == 21 ? (SWAR_NEG ? 512 : 1024) : (SWAR_NEG ? 256 : 512));
+    using GT = typename std::conditional<(TG == 22), uint64_t, uint32_t>::type;
+    STRATA_SHARED_ALIGN16(GT, sgrid, kGridN);
+    __shared__ __align__(16) float res[LDS_NT][65];
+    extern __shared__ __align__(16) int sx_raw[];
+
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    stage_u32_vec128(reinterpret_cast<uint32_t*>(sgrid), GridOf<TG>::src(),
+                     (int) (GridOf<TG>::N * (sizeof(GT) / sizeof(uint32_t))), tid, 256);
+    if constexpr (!SWAR_NEG) {
+        if constexpr (TG == 18) stage_iq3xxs_masks(reinterpret_cast<uint32_t*>(sgrid), tid, 256);
+        else if constexpr (TG == 21) stage_iq3s_masks(reinterpret_cast<uint32_t*>(sgrid), tid, 256);
+    }
+
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int hb = (int) (L.n_ff / 32);
+    const int r0 = blockIdx.x * 32;
+    const int sub = tid >> 4;
+    const int t16 = tid & 15;
+
+    for (int c0 = e0; c0 < e1; c0 += lds_nt) {
+        const int cn = min(lds_nt, e1 - c0);
+        if (c0 > e0) STRATA_HIP_LDS_BARRIER();
+        const int n_blk = cn * 64;
+        int4* p_qs0 = reinterpret_cast<int4*>(sx_raw);
+        int4* p_qs1 = p_qs0 + n_blk;
+        float* p_d8 = reinterpret_cast<float*>(p_qs1 + n_blk);
+        const int tok0 = ent_tok[c0];
+        const int tok1 = ent_tok[c0 + min(1, cn - 1)];
+        const int tok2 = ent_tok[c0 + min(2, cn - 1)];
+        const int tok3 = ent_tok[c0 + min(3, cn - 1)];
+        for (int b = tid; b < n_blk; b += 256) {
+            const int c = b >> 6;
+            const int rem = b & 63;
+            const int tk = (c == 0) ? tok0 : (c == 1 ? tok1 : (c == 2 ? tok2 : tok3));
+            const block_q8_1& src = xq[(size_t) tk * 64 + rem];
+            const int* q = reinterpret_cast<const int*>(src.qs);
+            p_qs0[b] = make_int4(q[0], q[1], q[2], q[3]);
+            p_qs1[b] = make_int4(q[4], q[5], q[6], q[7]);
+            p_d8[b]  = __low2float(src.ds);
+        }
+        const Q8_1Planar sx_p{p_qs0, p_qs1, p_d8};
+        STRATA_HIP_LDS_BARRIER();
+
+        if (cn == 1) {
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {
+                const int row_i = p * 16 + sub;
+                const uint8_t* w = blob + (row_i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (row_i & 31)) * L.gu_row;
+                float s0 = 0.0f, s16 = 0.0f;
+#pragma unroll 1
+                for (int half = 0; half < 2; ++half) {
+                    const int k_even = t16 + half * 32;
+                    const auto w_e = iq_split_load<TG, true, SWAR_NEG, NT_LOAD>(w, k_even >> 3, (k_even & 7) << 1, (const uint32_t*) sgrid);
+                    int u[8];
+                    const float d_e = iq_load_planar_u(sx_p, k_even, u);
+                    s0 += Split<TG>::apply_u(w_e, u, d_e);
+                }
+#pragma unroll 1
+                for (int half = 0; half < 2; ++half) {
+                    const int k_odd = t16 + 16 + half * 32;
+                    const auto w_o = iq_split_load<TG, true, SWAR_NEG, NT_LOAD>(w, k_odd >> 3, (k_odd & 7) << 1, (const uint32_t*) sgrid);
+                    int u[8];
+                    const float d_o = iq_load_planar_u(sx_p, k_odd, u);
+                    s16 += Split<TG>::apply_u(w_o, u, d_o);
+                }
+                const float v = iq_dpp_sum_f32<8>(__fadd_rn(s0, s16));
+                if (t16 == 0) res[0][row_i] = v;
+            }
+        } else {
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {
+                const int row_i = p * 16 + sub;
+                const uint8_t* w = blob + (row_i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (row_i & 31)) * L.gu_row;
+                float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float s16[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 1
+                for (int half = 0; half < 2; ++half) {
+                    const int k_even = t16 + half * 32;
+                    const auto w_e = iq_split_load<TG, true, SWAR_NEG, NT_LOAD>(w, k_even >> 3, (k_even & 7) << 1, (const uint32_t*) sgrid);
+#pragma unroll 1
+                    for (int j = 0; j < cn; ++j) {
+                        int u[8];
+                        const float d_e = iq_load_planar_u(sx_p, j * 64 + k_even, u);
+                        s0[j] += Split<TG>::apply_u(w_e, u, d_e);
+                    }
+                }
+#pragma unroll 1
+                for (int half = 0; half < 2; ++half) {
+                    const int k_odd = t16 + 16 + half * 32;
+                    const auto w_o = iq_split_load<TG, true, SWAR_NEG, NT_LOAD>(w, k_odd >> 3, (k_odd & 7) << 1, (const uint32_t*) sgrid);
+#pragma unroll 1
+                    for (int j = 0; j < cn; ++j) {
+                        int u[8];
+                        const float d_o = iq_load_planar_u(sx_p, j * 64 + k_odd, u);
+                        s16[j] += Split<TG>::apply_u(w_o, u, d_o);
+                    }
+                }
+#pragma unroll 1
+                for (int j = 0; j < cn; ++j) {
+                    const float v = iq_dpp_sum_f32<8>(__fadd_rn(s0[j], s16[j]));
+                    if (t16 == 0) res[j][row_i] = v;
+                }
+            }
+        }
+        STRATA_HIP_LDS_BARRIER();
+        if (warp < cn) {
+            const float gg = res[warp][lane], uu = res[warp][32 + lane];
+#if defined(__HIPCC__)
+            const float xi = (gg / (1.0f + __expf(-gg))) * uu;
+#else
+            const float xi = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
+#endif
+            float amax = fabsf(xi), sum = xi;
+            amax = ::strata::core::wave32_reduce_max_f32(amax);
+            sum = ::strata::core::wave32_reduce_sum_f32(sum);
+            const float d = q8_1_finite(amax / 127.0f);
+            const int8_t q = q8_1_quant(xi, d, amax);
+            block_q8_1* y = hq + (size_t) (c0 + warp) * hb + blockIdx.x;
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
+        }
+    }
+}
+
 // Hoists Split<TG>::load outside the per-entry loop (j = 0..NTC-1) so multi-token verify hits decode weights ONCE
 // instead of NTC times, and supports all Unsloth K-quants, Q8_0, IQ*, Q2_0, and NVFP4 with exact tail scales.
 template<int TG, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = STRATA_LDS_DEFAULT_NT(TG), int MIN_BLOCKS = 2>

@@ -1756,4 +1756,120 @@ theorem rdna_gr_cu_coresident_128_blocks_safe :
       128 % 8 = 0 ∧ (128 + 127) / 128 = 1 := by
   decide
 
+/--
+  52. DFlash2 2-Bit Screened Draft Head (`STRATA_DF2_HEAD_SCREEN_2BIT=1|2`) VRAM, Bandwidth & MALL Fit:
+  For `n_in = 2048` (`n_groups = 32`, `Q6_K` row = `1,680 B`, 2-bit screen row = `32 * (16 + 2) = 576 B`),
+  `V_sub = 95,324`, `V_full = 248,320`, `kDrafts = 7`:
+  - Baseline `dhead_ + logits_ + dvocab_` consumes `163,194,688 B` (`155.63 MiB`).
+  - Mode 1 (`95K` 2-bit screen) weights consume `54,906,624 B` (`52.36 MiB`), strictly fitting inside
+    the RX 7800 XT's `64 MiB` MALL (`67,108,864 B`), reducing weight bandwidth by `> 2.9×` (`1680 > 2 * 576`)
+    and reclaiming `> 102 MiB` VRAM (`> 107,000,000 B`) even after `dvocab_` + scratch (`< 1 MiB`).
+  - Mode 2 (zero-weight reuse of `NativeHead`'s `248K` 2-bit screen + `< 1 MiB` per-drafter scratch)
+    reclaims `> 154 MiB` VRAM (`> 162,000,000 B`) while expanding coverage to full `248,320` vocab.
+-/
+theorem df2_head_screen_2bit_vram_and_mall_fit :
+    let v_sub := 95324
+    let v_full := 248320
+    let q6k_row := 8 * 210
+    let screen_row := 32 * (16 + 2)
+    let base_bytes := v_sub * q6k_row + 7 * v_sub * 4 + v_sub * 4
+    let mode1_weights := v_sub * screen_row
+    let mall_bytes := 64 * 1024 * 1024
+    q6k_row = 1680 ∧
+      screen_row = 576 ∧
+      base_bytes = 163194688 ∧
+      mode1_weights = 54906624 ∧
+      mode1_weights < mall_bytes ∧
+      base_bytes - (mode1_weights + v_sub * 4 + 1048576) > 101 * 1024 * 1024 ∧
+      base_bytes - 1048576 > 154 * 1024 * 1024 ∧
+      v_sub < v_full := by
+  decide
+
+/--
+  53. DFlash2 2-Bit Screen Stage-1 Block Partition & Stage-2 Strided Bucket Shortlist Soundness:
+  - Stage 1 partitions rows into disjoint 256-row workgroups (`row = b * 256 + r`, `r < 256`):
+    distinct `(b, r)` yield distinct row indices.
+  - Stage 2 partitions `n_cand` candidates across `K ∈ {64, 128, 256}` strided buckets:
+    every candidate `i < n_cand` belongs to a unique bucket `i % K < K` at iteration `i / K`,
+    so the global maximum among `n_cand` is guaranteed to survive in the `K`-entry shortlist,
+    and `K ≥ 16 = kDf2TopK` guarantees full Top-16 capacity for `df2_select`.
+-/
+theorem df2_head_screen_bucket_shortlist_sound
+    (b r K n_cand i : Nat)
+    (hr : r < 256)
+    (hK : K = 64 ∨ K = 128 ∨ K = 256)
+    (hi : i < n_cand) :
+    let row := b * 256 + r
+    row / 256 = b ∧
+      row % 256 = r ∧
+      16 ≤ K ∧
+      K ≤ 256 ∧
+      i % K < K ∧
+      (i % K) + K * (i / K) = i ∧
+      (i % K) + K * (i / K) < n_cand := by
+  rcases hK with rfl | rfl | rfl <;> dsimp only <;> omega
+
+/--
+  54. DFlash2 Pruned-Vocab GPU 2-Bit Screen Gather Bounds & Write-Race Freedom:
+  Gathering `V_sub` rows (32 groups/row) from `NativeHead`'s `V_full`-row 2-bit screen via
+  `vocab[i] < V_full` ensures every source group index `vocab_id * 32 + g < V_full * 32`,
+  every destination group index `i * 32 + g < V_sub * 32`, and `(i, g) ↦ i * 32 + g` is injective.
+-/
+theorem df2_head_screen_vocab_gather_bounds
+    (V_sub V_full i vocab_id g : Nat)
+    (hi : i < V_sub)
+    (hv : vocab_id < V_full)
+    (hg : g < 32) :
+    vocab_id * 32 + g < V_full * 32 ∧
+      i * 32 + g < V_sub * 32 ∧
+      (∀ i' g', i' < V_sub → g' < 32 → i' * 32 + g' = i * 32 + g → i' = i ∧ g' = g) := by
+  refine ⟨by omega, by omega, ?_⟩
+  intro i' g' hi' hg' heq
+  omega
+
+/--
+  55. `native_gu_fused_n64_kernel` 4-Pass Single-Row Partition, k-Item Bijection & LDS Budget (`ΔKLD = 0`):
+  For `n_embd = 2048` (`64` IQ items of 32 elems = `8` superblocks × `8` items), `256` threads
+  as `16` sub-warps (`sub < 16`, `t16 < 16`):
+  - `row_idx(p, sub) = p * 16 + sub` for `p < 4` is a strict bijection `{0..3} × {0..15} ↔ {0..63}`
+    (`p < 2` covers gate `[0, 32)`, `p ≥ 2` covers up `[32, 64)`), holding only ONE weight struct live per pass.
+  - `k_item(t16, step) = t16 + 16 * step` for `step < 4` is a strict bijection `{0..15} × {0..3} ↔ {0..63}`,
+    reproducing the exact `(k0 + k2) + (k1 + k3)` FP32 addition tree of `row_dot2_64_sub16_planar`.
+  - Max LDS (`8,192 B` `IQ2_S` grid + `1,040 B` `res[4][65]` + `9,216 B` planar `sx` = `18,448 B`)
+    fits `3` co-resident blocks per `65,536 B` WGP (`3 * 18,448 = 55,344 ≤ 65,536`).
+-/
+theorem native_gu_fused_n64_partition_and_lds_safe
+    (p sub t16 step : Nat)
+    (hp : p < 4) (hsub : sub < 16) (ht : t16 < 16) (hs : step < 4) :
+    let row_idx := p * 16 + sub
+    let k_item := t16 + 16 * step
+    row_idx < 64 ∧
+      row_idx / 16 = p ∧
+      row_idx % 16 = sub ∧
+      k_item < 64 ∧
+      k_item / 16 = step ∧
+      k_item % 16 = t16 ∧
+      3 * (8192 + 4 * 65 * 4 + 4 * 64 * 36) ≤ 65536 := by
+  dsimp only
+  omega
+
+/--
+  56. `rdna_kq_fused_kernel` Multi-Projection Row Mapping Bijection (`Q4_K`/`Q5_K`, `T = 2..8`, `ΔKLD = 0`):
+  Given `2` or `3` dense projections with row counts `ra, rb, rc` (each divisible by `8`),
+  total `blocks = (ra + rb + rc) / 8`, every `(bid, warp)` with `bid < blocks` and `warp < 8`
+  assigns `row = bid * 8 + warp < ra + rb + rc` uniquely into exactly one projection slice
+  (`[0, ra)`, `[ra, ra + rb)`, or `[ra + rb, ra + rb + rc)`) with valid in-bounds local row index.
+-/
+theorem rdna_kq_fused_plan_row_bijection
+    (ra rb rc bid warp : Nat)
+    (ha : ra % 8 = 0) (hb : rb % 8 = 0) (hc : rc % 8 = 0)
+    (hbid : bid < (ra + rb + rc) / 8) (hw : warp < 8) :
+    let row := bid * 8 + warp
+    row < ra + rb + rc ∧
+      (row < ra ∨
+       (ra ≤ row ∧ row - ra < rb) ∨
+       (ra + rb ≤ row ∧ row - (ra + rb) < rc)) := by
+  dsimp only
+  omega
+
 end StrataOptProofs

@@ -8988,6 +8988,16 @@ int main(int argc, char** argv) {
         }
     };
     auto df2_head_bytes = [&]() -> int64_t {
+        const int hs2_mode = strata::core::Dflash2Drafter::head_screen_2bit_mode();
+        if (hs2_mode > 0 && native_head.head_screen_2bit() != nullptr && native_head.n_in() == 2048 && native_head.type() == 14) {
+            if (hs2_mode == 2) return (1LL << 20);   // zero-weight reuse of NativeHead's 248K 2-bit screen (~0.25 MiB scratch)
+            if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
+                const long size = (std::fseek(f, 0, SEEK_END) == 0) ? std::ftell(f) : -1L;
+                std::fclose(f);
+                if (size >= 4 && size % 4 == 0) return (int64_t) (size / 4) * (576LL + 4LL) + (1LL << 20);
+            }
+            return (1LL << 20);
+        }
         if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
         if (df2_native_head) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
         if (!df2_solo) return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);

@@ -23,7 +23,7 @@ bash tools/ROCM-ENV-DOCTOR-LINUX.sh
 
 - **デスクトップアプリ:** `bash tools/BUILD-TAURI-DESKTOP-LINUX.sh` で `.deb` / `.AppImage` を作れます。[ビルドスクリプトの使い方](tools/BUILD-TAURI-DESKTOP-LINUX.sh)
 - **CLI:** [Linuxでのビルド・実行手順](docs/NEXT_ACTION.md#pre-flight-verification-commands-linux-strata)。Swiftでは `-DSTRATA_GEOMETRY=q4_lite` を指定します。
-- **モデルファイル:** [Swift GGUFと追加ファイルの組み合わせ](docs/SWIFT_Q4LITE_AB.md)。以下の実測は別ファイルのQ8_0 PLEを使用し、投機生成ではSwiftに合うMTPと語彙ファイルも使用しています。モデル本体だけでなく、追加ファイル分の空き容量も用意してください。PLEはSSDに置けます。OSのスワップとは別です。
+- **モデルファイル:** [Swift GGUFと追加ファイルの組み合わせ](docs/SWIFT_Q4LITE_AB.md)。以下の実測は別ファイルのQ8_0 PLEを使用し、投機生成ではSwiftに合うMTP・語彙ファイル、DFlash2では別途drafterパックも使用しています。モデル本体だけでなく、追加ファイル分の空き容量も用意してください。PLEはSSDに置けます。OSのスワップとは別です。
 
 Mistral 5 Nano 95Bは、対応GGUFを読み込んだllama.cppを[デスクトップのカスタムモデルAPIに接続](docs/NEMOCHONK_DESKTOP.md)して試せます。ネイティブ対応は準備中です。
 
@@ -33,14 +33,33 @@ RTX 3060とRX 7800 XTの2枚で分担する[混在GPUの設定手順](docs/SWIFT
 
 ## RX 7800 XTの実測
 
+いずれもSwift IQ3_XXS、Ubuntu、RX 7800 XTで画面出力（VRAM予算15,360 MiB）、スワップなし。速度は3回測定の中央値です（単発と書いたものを除く）。
+
+### 生成速度（decode、出力256トークン）
+
 | 条件 | 速度 | 補足 |
 | --- | ---: | --- |
-| 短いコード、投機あり | **194.44 tok/s** | 出力256トークン、3回の中央値 |
-| 短い日本語、投機あり | **168.65 tok/s** | 出力256トークン、3回の中央値 |
-| 8K入力 | **4,866.4 tok/s**（入力処理） | 長い入力の読み込み速度 |
-| 32K入力 | **4,079.5 tok/s**（入力処理）、**130.40 tok/s**（生成） | 文中の情報を取り出す試験で3/3正答 |
+| コード、DFlash2投機生成 | **234.73 tok/s**（peak 235.45） | RadixArk Q8 drafter使用、2026-12-17 |
+| 日本語、DFlash2投機生成 | **187.39 tok/s**（peak 187.74） | dari-ai Agent Q4 drafter使用、2026-12-17 |
+| コード、MTP投機生成 | **194.74 tok/s**（peak 194.94） | 追加drafterなし、2026-12-17 |
+| 日本語、MTP投機生成 | **167.85 tok/s** | 追加drafterなし、2026-12-17 |
+| コード、投機なし | **118.51 tok/s**（peak 118.57） | 8.44 ms/トークン、出力bit一致、2026-12-18 |
+| 日本語、投機なし | **118.42 tok/s**（peak 118.48） | 8.44 ms/トークン、出力bit一致、2026-12-18 |
 
-いずれもSwift IQ3_XXS、Ubuntu、RX 7800 XTで画面出力。8K・32Kは短文と別の設定での測定です。[測定条件と記録](docs/RX7800XT_MEASURED_LEDGER.md) · [同じ条件で測る手順](docs/SWIFT_LONG_AB.md)
+DFlash2の速度はdrafterと設定で変わります。2026-12-18の最新構成での再測では、コード219.93〜224.76 tok/s、日本語177.96 tok/sでした。品質面では18タスク評価で16/18 GOLD（日本語スコア98.3）を記録しています。
+
+### 入力処理と長文
+
+| 条件 | 入力処理 | 生成 | 補足 |
+| --- | ---: | ---: | --- |
+| 8K入力 | **4,866.4 tok/s** | — | 単発測定、2026-12-18。3回中央値では4,413.1 tok/s |
+| 32K入力 | 2,619.4 tok/s | **143.90 tok/s** | 文中の情報を取り出す試験で3/3正答、2026-12-18 |
+| 96K入力 | 2,477.4 tok/s | **137.76 tok/s** | 同試験3/3正答 |
+| 192K入力 | 2,217.2 tok/s | **107.92 tok/s** | 同試験3/3正答 |
+| 512K入力 | 1,845.5 tok/s | **100.22 tok/s** | 同試験3/3正答 |
+| 1M入力 | 1,522.1 tok/s | **62.64 tok/s** | 同試験3/3正答、空きVRAM 2,218 MiB |
+
+測定条件の詳細と全記録は[測定台帳](docs/RX7800XT_MEASURED_LEDGER.md)、再現手順は[同じ条件で測る手順](docs/SWIFT_LONG_AB.md)を参照してください。
 
 ## ライセンス
 

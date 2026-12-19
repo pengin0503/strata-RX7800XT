@@ -25,8 +25,8 @@ Implements the 4-stage board validation loop from docs/NEXT_ACTION.md:
 
 Release Gate Preservation (--mode smoke|ab|qualify):
   - smoke and ab are always marked release_gate_eligible=false (screening only).
-  - qualify enforces the full release qualification checklist (paired A/B,
-    exact-token/KLD check, 32K Needle, long-context, 0-swap gate) before promotion.
+  - qualify exercises the checklist in simulation only. Real qualification
+    remains with the standalone KLD, Needle, long-context and zero-swap gates.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ import datetime as _dt
 import hashlib
 import json
 import math
+import re
 import os
 from pathlib import Path
 import shlex
@@ -365,33 +366,23 @@ def resolve_edit_timestamp(cfg: "LoopConfig", loop_start_wall: float) -> Tuple[O
     if cfg.edit_timestamp is not None and _is_valid_past_epoch(cfg.edit_timestamp, loop_start_wall):
         return (float(cfg.edit_timestamp), "cli_flag")
 
-    candidate_dirs: List[Path] = []
-    if cfg.build_dir:
-        candidate_dirs.append(Path(cfg.build_dir))
-    if cfg.binary:
-        try:
-            bin_parent = Path(cfg.binary).resolve().parent
-            if bin_parent not in candidate_dirs:
-                candidate_dirs.append(bin_parent)
-        except OSError:
-            pass
-    for default_name in ("build-rx7800xt-fast", "build-gfx1101-linux"):
-        cand = cfg.repo_root / default_name
-        if cand not in candidate_dirs:
-            candidate_dirs.append(cand)
-
-    for bdir in candidate_dirs:
-        meta_path = bdir / LAST_BUILD_META_FILENAME
-        if not meta_path.is_file():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(meta, dict):
+    # Only use metadata from the actual binary's build directory. An explicit
+    # different directory is not a trustworthy timestamp source.
+    try:
+        binary = Path(cfg.binary).resolve(strict=True)
+        build_dir = Path(cfg.build_dir).resolve() if cfg.build_dir else binary.parent
+        artifact = binary.stat()
+        meta_path = build_dir / LAST_BUILD_META_FILENAME
+        if binary.parent == build_dir and (meta := json.loads(meta_path.read_text(encoding="utf-8"))):
             started = meta.get("build_started_epoch")
-            if _is_valid_past_epoch(started, loop_start_wall):
+            finished = meta.get("build_finished_epoch")
+            if (_is_valid_past_epoch(started, loop_start_wall)
+                    and _is_valid_past_epoch(finished, loop_start_wall)
+                    and started <= finished and artifact.st_mtime <= finished
+                    and meta.get("target_binary_sizes_bytes", {}).get(binary.name) == artifact.st_size):
                 return (float(started), f"build_meta:{meta_path}")
+    except (OSError, ValueError, AttributeError, RuntimeError):
+        pass
 
     dirty_mtime = _newest_dirty_git_mtime(cfg.repo_root, loop_start_wall)
     if dirty_mtime is not None:
@@ -470,9 +461,13 @@ def evaluate_early_stop(
     peak_vram = max(result.peak_vram_mib, result.vram_peak_mib)
     if peak_vram > 0 and peak_vram > float(vram_cap_mib):
         return f"vram_spill:peak={peak_vram:.1f}MiB>cap={vram_cap_mib}MiB"
-    if expected_token_hash and result.token_hash and result.token_hash != expected_token_hash:
+    if expected_token_hash and not result.token_hash:
+        return "missing_output_token_hash"
+    if expected_tokens and not result.tokens:
+        return "missing_output_token_ids"
+    if expected_token_hash and result.token_hash != expected_token_hash:
         return f"exact_token_mismatch:hash={result.token_hash}!=expected={expected_token_hash}"
-    if expected_tokens and result.tokens and list(result.tokens) != list(expected_tokens):
+    if expected_tokens and list(result.tokens) != list(expected_tokens):
         return "exact_token_mismatch:token_ids_differ"
     return None
 
@@ -494,6 +489,28 @@ def _t_critical_95(df: int) -> float:
             frac = (df - lo) / (hi - lo)
             return _T_CRIT_95[lo] + frac * (_T_CRIT_95[hi] - _T_CRIT_95[lo])
     return 1.96
+
+
+def _token_parity(ra: RunExecutionResult, rb: RunExecutionResult) -> Optional[bool]:
+    evidence = []
+    if ra.tokens and rb.tokens:
+        evidence.append(ra.tokens == rb.tokens)
+    if ra.token_hash and rb.token_hash:
+        evidence.append(ra.token_hash == rb.token_hash)
+    return all(evidence) if evidence else None
+
+
+def _native_timing_evidence(result: RunExecutionResult, prompt: Sequence[int], count: int) -> Optional[str]:
+    if not result.tokens:
+        return "missing_output_token_ids"
+    if len(result.tokens) != count or result.tokens_generated != count:
+        return "unexpected_output_token_count"
+    receipts = [line.split() for line in result.stdout.splitlines() if line.startswith("prompt ")]
+    if receipts != [["prompt", ":", *map(str, prompt)]]:
+        return "missing_or_different_prompt_receipt"
+    if not math.isfinite(result.warm_steady_tok_s) or result.warm_steady_tok_s <= 0:
+        return "missing_or_invalid_decode_rate"
+    return None
 
 
 def compute_paired_ab_summary(
@@ -550,10 +567,7 @@ def compute_paired_ab_summary(
             "b_gpu_busy_mean_pct": round(rb.gpu_busy_mean_pct or rb.gpu_busy_pct, 2),
             "a_vram_peak_mib": round(max(ra.vram_peak_mib, ra.peak_vram_mib), 2),
             "b_vram_peak_mib": round(max(rb.vram_peak_mib, rb.peak_vram_mib), 2),
-            "exact_token_match": (
-                (not ra.token_hash or not rb.token_hash or ra.token_hash == rb.token_hash)
-                and (not ra.tokens or not rb.tokens or ra.tokens == rb.tokens)
-            ),
+            "exact_token_match": _token_parity(ra, rb),
         })
 
     return {
@@ -965,13 +979,15 @@ class MockRunner(BaseRunner):
 @dataclass
 class LoopConfig:
     mode: str = "ab"  # "smoke" | "ab" | "qualify"
-    binary: str = "./build-gfx1101-linux/strata"
+    binary: str = ""
     build_dir: str = ""
     model: str = ""
     model_id: str = ""
     drafter: str = ""
     drafter_id: str = ""
     prompt_ids: List[str] = field(default_factory=lambda: ["ja.ids", "code.ids"])
+    tokens_file: str = ""
+    max_new: int = 128
     context_len: int = 8192
     rounds: int = 3
     reverse_order: bool = False
@@ -1003,6 +1019,11 @@ class LoopConfig:
     compare_old_loop_s: Optional[float] = None
     repo_root: Path = REPO_ROOT
 
+    def __post_init__(self) -> None:
+        if not self.binary:
+            self.binary = str((Path(self.build_dir) if self.build_dir else
+                               self.repo_root / "build-rx7800xt-fast") / "strata")
+
     @property
     def vram_cap_mib(self) -> int:
         return HEADLESS_CAP_MIB if self.topology == "headless" else DISPLAY_CAP_MIB
@@ -1014,15 +1035,19 @@ def _build_arm_cmd(
     extra_override: Sequence[str] = (),
 ) -> List[str]:
     cmd = [cfg.binary]
-    if cfg.model:
-        cmd.extend(["-m", cfg.model])
+    if cfg.mock_runner:
+        # Legacy mock protocol, never issued to the native CLI.
+        if cfg.model:
+            cmd.extend(["-m", cfg.model])
+        if cfg.drafter:
+            cmd.extend(["--drafter", cfg.drafter])
+        return cmd + ["--ctx", str(cfg.context_len)] + list(arm_flags) + cfg.extra_args + list(extra_override)
+    smoke = list(extra_override) == ["--smoke"]
+    cmd.extend(["--native", cfg.model, "--tokens-file", cfg.tokens_file,
+                "--max-context", str(cfg.context_len), "--max-new", str(min(8, cfg.max_new) if smoke else cfg.max_new)])
     if cfg.drafter:
-        cmd.extend(["--drafter", cfg.drafter])
-    cmd.extend(["--ctx", str(cfg.context_len)])
-    cmd.extend(arm_flags)
-    cmd.extend(cfg.extra_args)
-    cmd.extend(extra_override)
-    return cmd
+        cmd.extend(["--draft", "dflash2", "--draft-model", cfg.drafter, "--draft-fallback", "none"])
+    return cmd + list(arm_flags) + cfg.extra_args
 
 
 def _build_clean_env(base_os_env: Dict[str, str], overrides: Dict[str, str], vram_cap_mib: int) -> Dict[str, str]:
@@ -1142,6 +1167,34 @@ def run_board_loop(
     if cfg.rounds < 1:
         raise ValueError(f"--rounds must be >= 1 (got {cfg.rounds})")
 
+    native = not cfg.mock_runner
+    prompt_tokens: List[int] = []
+    prompt_sha: Optional[str] = None
+    if native:
+        if cfg.mode == "qualify":
+            raise PreflightError("native qualify is not wired: use the standalone KLD, 32K Needle and long-context gates")
+        if not cfg.model or not cfg.tokens_file or cfg.max_new <= 0:
+            raise PreflightError("native screening requires --model, --tokens-file and positive --max-new")
+        for arg in cfg.base_flags + cfg.cand_flags + cfg.extra_args:
+            if arg in {"--native", "--pack", "--tokens", "--tokens-file", "--max-context", "--max-new",
+                        "--draft", "--draft-model", "--draft-fallback", "--serve", "--stop-eos", "--help", "-h"}:
+                raise PreflightError(f"{arg} may not override the native screening workload")
+        try:
+            prompt_data = Path(cfg.tokens_file).read_bytes()
+            fields = re.findall(rb"[^, \t\r\n\v\f]+", prompt_data)
+            if any(not t.isdigit() for t in fields):
+                raise ValueError("nondecimal token ID")
+            prompt_tokens = [int(t) for t in fields]
+        except (OSError, ValueError) as exc:
+            raise PreflightError(f"invalid --tokens-file: {exc}") from exc
+        if not prompt_tokens or any(t < 0 or t > 2147483647 for t in prompt_tokens):
+            raise PreflightError("invalid or empty --tokens-file")
+        if len(prompt_tokens) + cfg.max_new > cfg.context_len:
+            raise PreflightError("context must fit the prompt and all generated tokens")
+        if cfg.drafter and not Path(cfg.drafter).is_file():
+            raise PreflightError(f"DFlash2 pack not found: {cfg.drafter}")
+        prompt_sha = hashlib.sha256(prompt_data).hexdigest()
+
     loop_start_wall = time.time()
     loop_start_mono = time.monotonic()
     first_valid_mono: Optional[float] = None
@@ -1181,7 +1234,9 @@ def run_board_loop(
         "drafter_sha256_head": (
             sha256_file(drafter_path, max_bytes=MODEL_HEAD_HASH_BYTES) if drafter_path and cfg.drafter else None
         ),
-        "prompt_ids": list(cfg.prompt_ids),
+        "prompt_ids": [cfg.tokens_file] if native else list(cfg.prompt_ids),
+        "tokens_file_sha256": prompt_sha,
+        "max_new": cfg.max_new if native else None,
         "context_len": cfg.context_len,
         "topology": cfg.topology,
         "vram_cap_mib": cfg.vram_cap_mib,
@@ -1354,6 +1409,8 @@ def run_board_loop(
             allow_swap_for_debug=cfg.allow_swap_for_debug,
             vram_cap_mib=cfg.vram_cap_mib,
         )
+        if early_stop_reason is None and native:
+            early_stop_reason = _native_timing_evidence(smoke_result, prompt_tokens, min(8, cfg.max_new))
         if early_stop_reason is None:
             first_valid_mono = time.monotonic()
 
@@ -1387,6 +1444,8 @@ def run_board_loop(
                         allow_swap_for_debug=cfg.allow_swap_for_debug,
                         vram_cap_mib=cfg.vram_cap_mib,
                     )
+                    if reason is None and native:
+                        reason = _native_timing_evidence(res, prompt_tokens, cfg.max_new)
                     if reason is not None:
                         early_stop_reason = f"{label}:{reason}"
                         break
@@ -1399,10 +1458,10 @@ def run_board_loop(
                 ra = round_results["A"]
                 rb = round_results["B"]
                 if cfg.require_exact_match:
-                    if (ra.token_hash and rb.token_hash and ra.token_hash != rb.token_hash) or (
-                        ra.tokens and rb.tokens and ra.tokens != rb.tokens
-                    ):
-                        early_stop_reason = f"round_{r}:exact_token_mismatch"
+                    parity = _token_parity(ra, rb)
+                    if parity is not True:
+                        reason = "exact_token_mismatch" if parity is False else "missing_comparable_output_tokens"
+                        early_stop_reason = f"round_{r}:{reason}"
                         break
                 arm_a_results.append(ra)
                 arm_b_results.append(rb)
@@ -1528,7 +1587,7 @@ def run_board_loop(
             bool(v["pass"]) for v in qualify_checklist.values()
         )
         status = "PASS" if all_gates_ok else "QUALIFY_FAIL"
-        release_gate_eligible = all_gates_ok and not cfg.allow_swap_for_debug
+        release_gate_eligible = False  # all current qualify runs are simulations
     else:
         status = "PASS"
         release_gate_eligible = False  # smoke and ab are screening only!
@@ -1754,13 +1813,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Repeatable RX 7800 XT (gfx1101) Fast Board Validation Loop Runner",
     )
     p.add_argument("--mode", choices=("smoke", "ab", "qualify"), default="ab")
-    p.add_argument("--binary", default="./build-gfx1101-linux/strata")
+    p.add_argument("--binary", default="", help="Defaults to <build-dir>/strata (build-rx7800xt-fast by default)")
     p.add_argument("--build-dir", default="", help="Build directory for .strata_last_build_meta.json lookup")
     p.add_argument("--model", default="")
     p.add_argument("--model-id", default="")
     p.add_argument("--drafter", default="")
     p.add_argument("--drafter-id", default="")
     p.add_argument("--prompt-ids", default="ja.ids,code.ids", help="Comma-separated prompt IDs")
+    p.add_argument("--tokens-file", default="", help="Actual native prompt token file (one case per run)")
+    p.add_argument("--max-new", type=int, default=128, help="Native A/B generation length; smoke uses at most 8")
     p.add_argument("--context-len", type=int, default=8192)
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--reverse-order", action="store_true")
@@ -1818,6 +1879,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         drafter=args.drafter,
         drafter_id=args.drafter_id,
         prompt_ids=prompt_ids,
+        tokens_file=args.tokens_file,
+        max_new=args.max_new,
         context_len=args.context_len,
         rounds=args.rounds,
         reverse_order=args.reverse_order,

@@ -24,7 +24,14 @@ The fast RX 7800 XT (`gfx1101`, ROCm 10.2) edit-to-binary and board validation w
   - Stages: preflight (0-swap & git/binary/model/drafter provenance) → focused smoke → controlled paired A/B (separated cold/warm measurements) → structured JSON + Markdown report.
   - **Default-ON live telemetry (zero GPU perturbation)**: Samples `/sys/class/drm` (AMDGPU sysfs + `hwmon`) and `/proc` at **200 ms** in a background thread **during** every run by default—recording live GPU busy (`mean`/`p95`/`max`), VRAM/GTT peak, edge/junction/mem temperatures, power (W), SCLK/MCLK, fan RPM, swap/`pgmajfault` deltas, and process max RSS—and parses all 5 Strata binary output formats (`strata`, `strata-q4-lite`, `strata-q36`, `strata-nemochonk`, `strata-inkling`) for `ttft_ms`, `prefill_tok_s`, `decode_tok_s`, `tpot_ms`, `mtp_accept_rate`, and `hip_graph_hits`.
   - **Strict timed-run isolation**: Intrusive engine timers (`--stage-timing`, `STRATA_COMMIT_TIMING`, `STRATA_DRAFT_TIMING`, `STRATA_MTP_PROFILE`, `STRATA_IO_STATS`, `STRATA_ROUTE_STATS`, `STRATA_VERIFY_PROFILE`, `STRATA_Q4_PROFILE`) and external profilers (`rocprofv3`, `rocprof`, etc.) are rejected during timed runs and strictly isolated to `--profile-stage` (diagnostic-only).
-  - Key flags: `--mode smoke|ab|qualify` (early stop on invalid runs or token mismatches) and `--profile-stage` (diagnostic profiler capture strictly excluded from timing runs).
+  - Native screening uses the freshly built `build-rx7800xt-fast/strata` by default. From the repository root, run:
+    ```bash
+    bash tools/FAST-BUILD-RX7800XT-LINUX.sh --target strata
+    bash tools/RUN-FAST-BOARD-LOOP-LINUX.sh --mode smoke --model "$GGUF" --tokens-file "$PROMPT_IDS"
+    ```
+    For a paired comparison use `--mode ab` (one prompt file per run, up to eight smoke output tokens, then `--max-new` tokens in each measured arm). Use `--context-len` large enough for prompt plus output. DFlash2 needs `--drafter "$PACK"` and common engine flags such as `--extra-args="--spec 5 --mtp-draft-vocab $VOCAB"`; use the same runtime inputs across both arms. `--profile-stage` is separate from timed runs.
+  - A native result requires the expected prompt receipt, complete output token IDs, and positive decode throughput. A/B requires comparable matching IDs by default. Build timestamps only come from metadata associated with the selected binary path (or from the explicit timestamp / local edit fallback).
+  - **Screening is not release qualification.** Native `--mode qualify` stops before launch until gate orchestration is wired. Use the existing [KLD gate](../tools/verify_kld_gate.py) and [long-context / Needle runner](../tools/BENCH-LONGCTX-RX7800XT-LINUX.sh); preserve all quality, 32K Needle and zero-swap requirements. Mock qualification never counts as board evidence.
 
 ## Session 10 Update (2026-12-18) — **Front #4 Wave 1 Landed: 8K Fresh Prefill `4,643.2 → 4,866.41 tok/s` (`-80.9 ms`, `+418 tok/s` vs Session 7 Peak), `native_h11p` VGPR `256 → 144/147` (`IQ2_XXS` Spill `20 → 0`), `gr_write_norm_rs_4s` (`8,224 → 32 B` LDS), `kernel_bf16_n1`, Pipelined QSA Pair & Lean 4 Theorems 57–61 (`78` Proved)**
 

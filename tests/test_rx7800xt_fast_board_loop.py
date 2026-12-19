@@ -83,6 +83,49 @@ class TestFastBoardLoop(unittest.TestCase):
     # ------------------------------------------------------------------
     # 1. Stage 1 — Preflight provenance, 0-swap, and GPU idle/VRAM checks
     # ------------------------------------------------------------------
+    def test_native_loop_passes_real_cli_flags_and_rejects_missing_output(self) -> None:
+        prompt = self.tmp_dir / "prompt.ids"
+        prompt.write_text("7 8 9\n", encoding="utf-8")
+        fixture = """#!/usr/bin/python3
+import argparse
+from pathlib import Path
+p = argparse.ArgumentParser(allow_abbrev=False)
+for opt in ('native', 'tokens-file', 'draft', 'draft-model', 'draft-fallback'):
+    p.add_argument('--' + opt, required=True)
+p.add_argument('--max-context', type=int, required=True)
+p.add_argument('--max-new', type=int, required=True)
+p.add_argument('--omit-output', action='store_true')
+a = p.parse_args()
+assert Path(a.tokens_file).read_text().split() == ['7', '8', '9']
+assert a.max_context == 8192 and a.draft == 'dflash2' and a.draft_fallback == 'none'
+if not a.omit_output:
+    print('output  :' + ' 42' * a.max_new)
+print('prompt  : 7 8 9')
+print(f'decode                   {a.max_new} tokens in 10.0 ms  ->  100.00 tok/s')
+"""
+        self.fake_bin.write_text(fixture, encoding="utf-8")
+        cfg = self._base_cfg(mode="ab", rounds=1, mock_runner=False, live_telemetry=False,
+                             tokens_file=str(prompt), max_new=12)
+        report = fbl.run_board_loop(cfg, swap_probe=_zero_swap, gpu_probe=_idle_gpu, os_env={})
+        self.assertEqual(report["status"], "PASS")
+        cfg.cand_flags = ["--omit-output"]
+        report = fbl.run_board_loop(cfg, swap_probe=_zero_swap, gpu_probe=_idle_gpu, os_env={})
+        self.assertIn("missing_output_token_ids", report["early_stop_reason"])
+
+    def test_native_qualify_refuses_mock_gates(self) -> None:
+        cfg = self._base_cfg(mode="qualify", mock_runner=False)
+        with self.assertRaisesRegex(fbl.PreflightError, "standalone KLD"):
+            fbl.run_board_loop(cfg, swap_probe=_zero_swap, gpu_probe=_idle_gpu, os_env={})
+
+    def test_missing_pair_token_evidence_is_unknown(self) -> None:
+        runner = fbl.MockRunner()
+        arms = [runner.run_step(label=arm + "1", arm=arm, cmd=[], env={}, is_timed=True)
+                for arm in ("A", "B")]
+        for arm in arms:
+            arm.tokens = []
+            arm.token_hash = ""
+        self.assertIsNone(fbl.compute_paired_ab_summary(arms[:1], arms[1:])["pairs"][0]["exact_token_match"])
+
     def test_preflight_records_exact_provenance(self) -> None:
         cfg = self._base_cfg(
             mode="smoke",
@@ -324,22 +367,29 @@ class TestFastBoardLoop(unittest.TestCase):
     def test_auto_edit_to_first_valid_result_from_build_meta(self) -> None:
         build_dir = self.tmp_dir / "build-rx7800xt-fast"
         build_dir.mkdir()
+        binary = build_dir / "strata"
+        binary.write_bytes(self.fake_bin.read_bytes())
         started_epoch = time.time() - 42.5
         (build_dir / fbl.LAST_BUILD_META_FILENAME).write_text(
             json.dumps({
                 "build_started_epoch": started_epoch,
-                "build_finished_epoch": started_epoch + 15.0,
+                "build_finished_epoch": time.time(),
+                "target_binary_sizes_bytes": {"strata": binary.stat().st_size},
                 "git_commit": "abcdef123456",
                 "targets": ["strata"],
                 "total_s": 15.0,
             }),
             encoding="utf-8",
         )
-        cfg = self._base_cfg(mode="smoke", build_dir=str(build_dir), edit_timestamp=None)
+        cfg = self._base_cfg(mode="smoke", binary=str(binary), build_dir=str(build_dir), edit_timestamp=None)
         report = fbl.run_board_loop(cfg, swap_probe=_zero_swap, gpu_probe=_idle_gpu, os_env={})
         self.assertIsNotNone(report["timings"]["edit_to_first_valid_result_s"])
         self.assertGreaterEqual(report["timings"]["edit_to_first_valid_result_s"], 42.0)
         self.assertTrue(report["timings"]["edit_timestamp_source"].startswith("build_meta:"))
+        cfg.binary = str(self.fake_bin)  # same basename/bytes, not the artifact from that build
+        ts, source = fbl.resolve_edit_timestamp(cfg, time.time())
+        self.assertFalse(source.startswith("build_meta:"))
+        self.assertNotEqual(ts, started_epoch)
 
     # ------------------------------------------------------------------
     # 5. Stage 4 — Structured JSON + Markdown Report & Full Telemetry
@@ -435,7 +485,7 @@ class TestFastBoardLoop(unittest.TestCase):
         report = fbl.run_board_loop(cfg, swap_probe=_zero_swap, gpu_probe=_idle_gpu, os_env={})
         self.assertEqual(report["status"], "PASS")
         self.assertFalse(report["screening_only"])
-        self.assertTrue(report["release_gate_eligible"])
+        self.assertFalse(report["release_gate_eligible"])
         checklist = report["release_gate_checklist"]
         for gate in ("paired_ab", "exact_token_or_kld", "needle_32k", "long_context", "zero_swap"):
             self.assertIn(gate, checklist)
@@ -467,6 +517,7 @@ class TestFastBoardLoop(unittest.TestCase):
                 str(wrapper),
                 "--mode", "qualify",
                 "--dry-run",
+                "--mock-runner",
                 "--rounds", "2",
                 "--binary", str(self.fake_bin),
                 "--model", str(self.fake_model),

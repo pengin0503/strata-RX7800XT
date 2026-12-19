@@ -108,10 +108,13 @@ inline std::size_t host_avail_ram_bytes() noexcept {
         std::size_t kb = 0;
         while (std::fgets(line, sizeof(line), f) != nullptr) {
             if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+                const int saved_errno = errno;
                 errno = 0;
                 char* endp = nullptr;
                 const unsigned long long v = std::strtoull(line + 13, &endp, 10);
-                if (errno == 0 && endp != line + 13 &&
+                const int parse_errno = errno;
+                errno = saved_errno;
+                if (parse_errno == 0 && endp != line + 13 &&
                     v <= (std::numeric_limits<std::size_t>::max() >> 10)) {
                     kb = static_cast<std::size_t>(v);
                 }

@@ -23,11 +23,13 @@ STRATA_DMATH_HD float sigmoid_f32(float x) {
 #endif
 }
 
-/// SiLU / Swish activation: x / (1 + exp(-x)).
+/// SiLU / Swish activation: x / (1 + exp(-x)), returning 0 for -Inf.
 STRATA_DMATH_HD float silu_f32(float x) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    if (isinf(x) && x < 0.0f) return 0.0f;
     return x / (1.0f + expf(-x));
 #else
+    if (std::isinf(x) && x < 0.0f) return 0.0f;
     return x / (1.0f + std::exp(-x));
 #endif
 }

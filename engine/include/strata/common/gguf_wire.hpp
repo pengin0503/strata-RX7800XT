@@ -171,13 +171,17 @@ class GgufCursor {
       return false;
     }
     if (n == 0ULL) return true;
+#if defined(_WIN32)
+    if (!file_ || n > static_cast<uint64_t>(std::numeric_limits<long long>::max())) {
+      if (err) *err = "GGUF skip offset exceeds long long range";
+      return false;
+    }
+    if (_fseeki64(file_, static_cast<long long>(n), SEEK_CUR) != 0) {
+#else
     if (!file_ || n > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
       if (err) *err = "GGUF skip offset exceeds off_t range";
       return false;
     }
-#if defined(_WIN32)
-    if (_fseeki64(file_, static_cast<long long>(n), SEEK_CUR) != 0) {
-#else
     if (::fseeko(file_, static_cast<off_t>(n), SEEK_CUR) != 0) {
 #endif
       if (err) *err = "failed to seek forward in GGUF file";

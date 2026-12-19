@@ -195,7 +195,8 @@ STRATA_GFX1101_HD float safe_softplus_f32(
     float beta = 1.0f,
     float threshold = 20.0f) noexcept {
     const float sx = sanitize_finite_f32(x, 0.0f);
-    const float sb = (beta > 0.0f) ? beta : 1.0f;
+    const float raw_b = sanitize_finite_f32(beta, 1.0f);
+    const float sb = (raw_b > 0.0f) ? raw_b : 1.0f;
     const float bx = sb * sx;
     if (bx > threshold) {
         return sx;

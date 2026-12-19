@@ -276,9 +276,12 @@ inline CommonKvStatus parse_common_kv(std::string_view key,
       }
     }
     char* fe = nullptr;
+    const int saved_errno = errno;
     errno = 0;
     const double d = std::strtod(buf, &fe);
-    if (errno == ERANGE || fe == buf || *fe != '\0' || !std::isfinite(d) ||
+    const int parse_errno = errno;
+    errno = saved_errno;
+    if (parse_errno == ERANGE || fe == buf || *fe != '\0' || !std::isfinite(d) ||
         std::abs(d) > static_cast<double>(std::numeric_limits<float>::max())) {
       err = "invalid or non-finite value for " + std::string(key);
       return false;
@@ -295,9 +298,12 @@ inline CommonKvStatus parse_common_kv(std::string_view key,
       return false;
     }
     char* ie = nullptr;
+    const int saved_errno = errno;
     errno = 0;
     const long long iv = std::strtoll(buf, &ie, 10);
-    if (errno == ERANGE || ie == buf || *ie != '\0' || iv < INT_MIN || iv > INT_MAX) {
+    const int parse_errno = errno;
+    errno = saved_errno;
+    if (parse_errno == ERANGE || ie == buf || *ie != '\0' || iv < INT_MIN || iv > INT_MAX) {
       err = "invalid integer value for " + std::string(key);
       return false;
     }
@@ -333,9 +339,12 @@ inline CommonKvStatus parse_common_kv(std::string_view key,
       }
     }
     char* se = nullptr;
+    const int saved_errno = errno;
     errno = 0;
     const unsigned long long sv_u = std::strtoull(buf, &se, 10);
-    if (errno == ERANGE || se == buf || *se != '\0') {
+    const int parse_errno = errno;
+    errno = saved_errno;
+    if (parse_errno == ERANGE || se == buf || *se != '\0') {
       err = "invalid seed";
       return CommonKvStatus::Error;
     }

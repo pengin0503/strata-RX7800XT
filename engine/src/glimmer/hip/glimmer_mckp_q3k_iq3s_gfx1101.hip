@@ -1,3 +1,8 @@
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <cmath>
+#include <cstdint>
+
 #include "glimmer_rdna3_isa_asm_gfx1101.hpp"
 #include "glimmer_rdna3_dpp_vopd_asm_gfx1101.hpp"
 #include "glimmer_rdna3_rope_swiglu_asm_gfx1101.hpp"
@@ -2965,7 +2970,9 @@ void glimmer_rdna3_wmma_isa_prefill_gfx1101(
 #endif
 
     // Invoke RDNA3 Wave32 16x16x16 FP16->FP32 WMMA ISA tile
+#if GLIMMER_MCKP_GFX11_WMMA
     acc = rdna3_isa::rdna3_wmma_f32_16x16x16_f16_tile(frag_a, frag_b, acc);
+#endif
 
     strata::gfx1101::isa::lds_barrier();
   }

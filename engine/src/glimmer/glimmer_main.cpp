@@ -70,6 +70,7 @@
 #include "hip/glimmer_rdna3_p16_kquant_norm_asm_gfx1101.hpp"
 #include "glimmer_phase17_generic_asm_dispatch.hpp"
 #include "hip/glimmer_rdna3_p17_gqa16_qknorm_asm_gfx1101.hpp"
+#include "glimmer_e2e_runner.hpp"
 #include <csignal>
 
 #if defined(__has_include)
@@ -110,6 +111,12 @@ struct CliOptions {
   std::string host = "127.0.0.1";
   uint16_t port = 8080U;
   std::string inspect_gguf_path;
+  bool run_gpu = false;
+  bool verify_gpu_cpu = false;
+  std::string model_path;
+  std::string prompt_text = "Explain AMD RDNA3 Wave32 in one sentence:";
+  uint32_t max_tokens = 32U;
+  uint32_t e2e_repeat = 1U;
   std::string gpu_target = "rx7800xt"; // rx7800xt | rx7800xt-headless | rtx3060
   std::optional<strata::glimmer::GlimmerPreset> preset;
   strata::glimmer::GlimmerMode mode = strata::glimmer::GlimmerMode::kCoder;
@@ -574,6 +581,28 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.sampling.top_k = static_cast<int32_t>(val);
     } else if (arg == "--inspect-gguf" && i + 1 < argc) {
       opts.inspect_gguf_path = argv[++i];
+    } else if (arg == "--run-gpu") {
+      opts.run_gpu = true;
+    } else if (arg == "--verify-gpu-cpu") {
+      opts.verify_gpu_cpu = true;
+    } else if ((arg == "--model" || arg == "-m") && i + 1 < argc) {
+      opts.model_path = argv[++i];
+    } else if ((arg == "--prompt" || arg == "-p") && i + 1 < argc) {
+      opts.prompt_text = argv[++i];
+    } else if (arg == "--max-tokens" && i + 1 < argc) {
+      uint64_t val = 0;
+      if (!strata::common::parse_u64_strict(argv[++i], 1ULL, 4096ULL, val)) {
+        err = "invalid --max-tokens value";
+        return false;
+      }
+      opts.max_tokens = static_cast<uint32_t>(val);
+    } else if (arg == "--e2e-repeat" && i + 1 < argc) {
+      uint64_t val = 0;
+      if (!strata::common::parse_u64_strict(argv[++i], 1ULL, 20ULL, val)) {
+        err = "invalid --e2e-repeat value";
+        return false;
+      }
+      opts.e2e_repeat = static_cast<uint32_t>(val);
     } else {
       err = "unknown or incomplete argument: " + std::string(arg);
       return false;
@@ -1333,6 +1362,20 @@ int main(int argc, char** argv) {
     std::cout << (opts.bench_json ? strata::glimmer::bench::format_bench_json(rep)
                                   : strata::glimmer::bench::format_bench_human(rep));
     return rep.ok ? 0 : 1;
+  }
+
+  if (opts.run_gpu) {
+    strata::glimmer::e2e::E2ERunRequest req{};
+    req.model_path = opts.model_path;
+    req.prompt_text = opts.prompt_text;
+    req.max_ctx = opts.context_len.value_or(4096U);
+    req.max_tokens = opts.max_tokens;
+    req.repeat = opts.e2e_repeat;
+    req.verify_gpu_cpu = opts.verify_gpu_cpu;
+    for (const auto& ad : opts.adapters) {
+      if (ad.kind == "lora") req.loras.emplace_back(ad.path, ad.scale);
+    }
+    return strata::glimmer::e2e::run_e2e_gpu_cli(req);
   }
 
   if (!opts.inspect_gguf_path.empty()) {

@@ -80,10 +80,9 @@ GLIMMER_RDNA3_P13_INLINE void rdna3_vopd_dual_fma_f32(
     float a1,
     float b1) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile(
-        "v_dual_fmac_f32 %0, %2, %3 :: v_dual_fmac_f32 %1, %4, %5"
-        : "+v"(acc0), "+v"(acc1)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
+    // Let LLVM's RDNA3 VOPD pass pair into v_dual_fmac_f32 with valid even/odd dst & bank constraints.
+    acc0 = __fmaf_rn(a0, b0, acc0);
+    acc1 = __fmaf_rn(a1, b1, acc1);
 #else
     acc0 = std::fmaf(a0, b0, acc0);
     acc1 = std::fmaf(a1, b1, acc1);
@@ -165,6 +164,7 @@ GLIMMER_RDNA3_P13_INLINE void rdna3_vopd_dual_fma_f32(
     return out;
 }
 
+#ifndef __HIP_DEVICE_COMPILE__
 // ----------------------------------------------------------------------------
 // 3c. Simulate 2-Channel VOPD Dual-FMA SwiGLU (+ optional residual) over Wave32:
 //       out[i] = silu(gate[i]) * up[i] + residual[i]
@@ -185,5 +185,6 @@ GLIMMER_RDNA3_P13_INLINE void rdna3_vopd_dual_fma_f32(
     }
     return out;
 }
+#endif
 
 }  // namespace strata::glimmer::rdna3_p13

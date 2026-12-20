@@ -22,6 +22,9 @@
 #ifndef GGML_COMMON_DECL_HIP
 #define GGML_COMMON_DECL_HIP
 #endif
+#ifndef GGML_COMMON_IMPL_HIP
+#define GGML_COMMON_IMPL_HIP
+#endif
 #include "strata/quant/strata-quant-common.h"
 
 namespace strata::glimmer::hip_kernels {

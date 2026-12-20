@@ -184,10 +184,9 @@ GLIMMER_RDNA3_DPP_INLINE void rdna3_vopd_dual_max_f32(
     float a1,
     float b1) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile(
-        "v_dual_max_f32 %0, %2, %3 :: v_dual_max_f32 %1, %4, %5"
-        : "=v"(m0), "=v"(m1)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
+    // Let LLVM's RDNA3 VOPD pass pair into v_dual_max_f32 with valid even/odd dst & bank constraints.
+    m0 = fmaxf(a0, b0);
+    m1 = fmaxf(a1, b1);
 #else
     m0 = std::fmaxf(a0, b0);
     m1 = std::fmaxf(a1, b1);
@@ -325,6 +324,7 @@ template <int Shift>
     return out;
 }
 
+#ifndef __HIP_DEVICE_COMPILE__
 // Simulates 32-lane parallel v_dot2_f32_f16 execution (64 FP16 MACs/Wave32).
 [[nodiscard]] inline std::array<float, kWaveSize> simulate_wave32_dot2_f16(
     const std::array<float, kWaveSize>& acc_lanes,
@@ -337,5 +337,6 @@ template <int Shift>
     }
     return out;
 }
+#endif
 
 }  // namespace strata::glimmer::rdna3_dpp

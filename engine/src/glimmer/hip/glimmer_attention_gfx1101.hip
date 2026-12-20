@@ -400,10 +400,10 @@ void glimmer_qknorm_rope_kvstore_kernel(
       const uint32_t kq_hi = __shfl_xor(kq, 16, WAVE_SIZE);
       const uint32_t vq_hi = __shfl_xor(vq, 16, WAVE_SIZE);
       if (lane == 0) {
-        k_global_q4_1[blk_base + b].d = __float2half(kd);
-        k_global_q4_1[blk_base + b].m = __float2half(kmin);
-        v_global_q4_1[blk_base + b].d = __float2half(vd);
-        v_global_q4_1[blk_base + b].m = __float2half(vmin);
+        k_global_q4_1[blk_base + b].data.d = __float2half(kd);
+        k_global_q4_1[blk_base + b].data.m = __float2half(kmin);
+        v_global_q4_1[blk_base + b].data.d = __float2half(vd);
+        v_global_q4_1[blk_base + b].data.m = __float2half(vmin);
       }
       if (lane < 16) {
         k_global_q4_1[blk_base + b].qs[lane] = static_cast<uint8_t>((kq & 0x0FU) | ((kq_hi & 0x0FU) << 4U));
@@ -558,13 +558,13 @@ void glimmer_global_flashdecode_splitk_t(
         const auto* kb = static_cast<const block_q4_1*>(k_global) + blk_base + b;
         const auto* vb = static_cast<const block_q4_1*>(v_global) + blk_base + b;
         const float kd = strata::gfx1101::math::sanitize_finite_f32(
-            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->d)));
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->data.d)));
         const float km = strata::gfx1101::math::sanitize_finite_f32(
-            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->m)));
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->data.m)));
         const float vd = strata::gfx1101::math::sanitize_finite_f32(
-            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->d)));
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->data.d)));
         const float vm = strata::gfx1101::math::sanitize_finite_f32(
-            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->m)));
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->data.m)));
         const uint8_t kbyte = ld_stream_u8(&kb->qs[lane & 15]);
         const uint8_t vbyte = ld_stream_u8(&vb->qs[lane & 15]);
         const int knib = (lane < 16) ? static_cast<int>(kbyte & 0x0FU) : static_cast<int>(kbyte >> 4U);
@@ -761,13 +761,13 @@ void glimmer_global_flashdecode_kvstat_splitk_t(
           const auto* kb = static_cast<const block_q4_1*>(k_global) + blk_base + b;
           const auto* vb = static_cast<const block_q4_1*>(v_global) + blk_base + b;
           const float kd = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->d)));
+              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->data.d)));
           const float km = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->m)));
+              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->data.m)));
           const float vd = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->d)));
+              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->data.d)));
           const float vm = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->m)));
+              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->data.m)));
           const uint8_t kbyte = ld_stream_u8(&kb->qs[lane & 15]);
           const uint8_t vbyte = ld_stream_u8(&vb->qs[lane & 15]);
           const int kq = (lane < 16) ? static_cast<int>(kbyte & 0x0FU)

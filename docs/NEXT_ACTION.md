@@ -2,6 +2,15 @@
 
 > **Owner Directive (2026-12-17 — Mandatory Practice):** Proactively formalize and prove optimization invariants from first-principle axioms in **Lean 4** (`proofs/lean/StrataOptProofs.lean`, zero `sorry`, zero `axiom`, verified with `~/.elan/bin/lean proofs/lean/StrataOptProofs.lean`) — covering tile bijections, LDS/VGPR budgets, bit-tricks, sorted-merge/mask soundness, sync/barrier protocols, and quantization algebra — before or alongside kernel implementation and debugging.
 
+## Active Priority (2026-12-20): Muse Glimmer 1.5-30B (`IQ3_XXS` + DFlash-2 + LoRAs) on RX 7800 XT (`gfx1101`)
+
+- **Wave 1–5 Landed (`SWAP = (0, 0)`, Lean 4 `88/88 PASS`, `glimmer_test_suite` `115/115`, `strata-glimmer --self-test` `20/20`, CI `8/8`):**
+  - Fast incremental build (`bash tools/FAST-BUILD-GLIMMER-LINUX.sh strata-glimmer`): **`1.06s`** (`.hip`) / **`2.77s`** (`.hip` + `.cpp`), model load **`0.88s`**.
+  - Plain decode (`4K ctx`, `free = 5,140 MiB`, `VGPR 6–64, SCR = 0 B`, CPU FP32 parity `cosine = 1.00000000`): **`39.73 tok/s`** EN (peak `39.77`, `+47.9%` vs v0) / **`40.54 tok/s`** JA (`+49.7%`, `548 GB/s` on `IQ3_XXS` = 87.9% peak HBM BW); Uncensored LoRA (`F32, r=1`) **`37.09 tok/s`**; Fable 5.1 Coder LoRA (`F16, r=16`) **`31.51 tok/s`**.
+- **Immediate Execution Queue (Owner-Approved 2026-12-20, Lean 4 Proofs First + RDNA3 ASM & `lxe/inference-optimization` porting):**
+  1. **Step 1 — DFlash-2 Drafter + `M=16` Batched Target Verify (`40 → 120–250+ tok/s`):** Load `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`1.8 GiB`, fits in `5,140 MiB` free VRAM), implement batched `M=1..16` target verify (`IQ3_XXS` / `Q8_0` batched GEMM + `target_layers=[2,14,26,38,50]` capture + causal GQA16), 5-layer non-causal DFlash-2 drafter (`fc`, grouped `attn_conv`/`ffn_conv`, `selector_*` / LM-head), and 100% lossless exact-match greedy verification across EN/JA/Code.
+  2. **Step 2 — WMMA Batched Prefill (`42 → 2,000–6,000+ tok/s`):** Reuse batched `IQ3_XXS`/`Q8_0` WMMA GEMM + tiled FlashAttention-2 (SWA 2048 + Global NoPE) for prompt prefill.
+
 ## Highest-priority next action: shorten the build and RX 7800 XT validation loop
 
 **Start here before the next optimization wave.** Reduce the wall-clock time and hands-on effort from a code change to a trustworthy result, so more time goes to development. This changes the order of work, not the throughput, context, or quality targets.

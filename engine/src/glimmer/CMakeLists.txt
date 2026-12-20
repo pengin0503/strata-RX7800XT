@@ -90,6 +90,7 @@ if(GLIMMER_ENABLE_HIP)
     hip/glimmer_attention_gfx1101.hip
     hip/glimmer_qad_int4_gemm_gfx1101.hip
     hip/glimmer_mckp_q3k_iq3s_gfx1101.hip
+    hip/glimmer_e2e_gfx1101.hip
   )
   set_target_properties(glimmer_hip PROPERTIES
     HIP_STANDARD 20
@@ -103,10 +104,13 @@ if(GLIMMER_ENABLE_HIP)
 endif()
 
 if(GLIMMER_BUILD_CLI)
-  add_executable(strata-glimmer glimmer_main.cpp)
+  add_executable(strata-glimmer glimmer_main.cpp glimmer_e2e_runner.cpp)
   target_link_libraries(strata-glimmer PRIVATE glimmer_runtime)
   if(GLIMMER_ENABLE_HIP)
     target_link_libraries(strata-glimmer PRIVATE glimmer_hip)
+    set_target_properties(strata-glimmer PROPERTIES
+      BUILD_RPATH "/opt/rocm/lib;/opt/rocm/core-10.2/lib"
+    )
   endif()
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(strata-glimmer PRIVATE -Wall -Wextra -Wconversion $<$<BOOL:${_glimmer_werror}>:-Werror>)

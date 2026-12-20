@@ -152,10 +152,16 @@ GLIMMER_RDNA3_P14_INLINE void rdna3_vopd_dual_dot2acc_f32_f16(
     uint32_t a1,
     uint32_t b1) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile(
-        "v_dual_dot2acc_f32_f16 %0, %2, %3 :: v_dual_dot2acc_f32_f16 %1, %4, %5"
-        : "+v"(acc0), "+v"(acc1)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
+    // Use LLVM fdot2 builtins so the RDNA3 VOPD pass pairs into v_dual_dot2acc_f32_f16
+    // while respecting even/odd dst and VGPR bank constraints.
+    using f16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+    f16x2_t va0, vb0, va1, vb1;
+    __builtin_memcpy(&va0, &a0, sizeof(va0));
+    __builtin_memcpy(&vb0, &b0, sizeof(vb0));
+    __builtin_memcpy(&va1, &a1, sizeof(va1));
+    __builtin_memcpy(&vb1, &b1, sizeof(vb1));
+    acc0 = __builtin_amdgcn_fdot2(va0, vb0, acc0, false);
+    acc1 = __builtin_amdgcn_fdot2(va1, vb1, acc1, false);
 #else
     const float a0_lo = fp16_bits_to_f32(static_cast<uint16_t>(a0 & 0xFFFFU));
     const float a0_hi = fp16_bits_to_f32(static_cast<uint16_t>(a0 >> 16U));
@@ -276,6 +282,7 @@ struct Wave32DualDot2Result {
     std::array<float, kWaveSize> acc1{};
 };
 
+#ifndef __HIP_DEVICE_COMPILE__
 // Simulates 32-lane parallel v_dual_dot2acc_f32_f16 execution
 // (4 FP16 MACs/cycle/lane = 128 FP16 ops/cycle/Wave32).
 [[nodiscard]] inline Wave32DualDot2Result simulate_wave32_dual_dot2(
@@ -293,6 +300,7 @@ struct Wave32DualDot2Result {
     }
     return out;
 }
+#endif
 
 // Single DPP row_shr:<Shift> with bound_ctrl:1 zero-fill across 32 lanes.
 template <int Shift>
@@ -345,6 +353,7 @@ template <int Shift>
     return out;
 }
 
+#ifndef __HIP_DEVICE_COMPILE__
 // Unpacks 8 packed 4-bit Q4_K nibbles from a 32-bit word via rdna3_bfe_u32.
 [[nodiscard]] inline std::array<uint8_t, 8U> simulate_bfe_unpack_q4k_nibbles(
     uint32_t packed_word) noexcept {
@@ -354,5 +363,6 @@ template <int Shift>
     }
     return nibbles;
 }
+#endif
 
 }  // namespace strata::glimmer::rdna3_p14

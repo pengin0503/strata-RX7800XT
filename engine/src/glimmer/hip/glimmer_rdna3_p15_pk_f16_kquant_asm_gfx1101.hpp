@@ -189,6 +189,7 @@ GLIMMER_RDNA3_P15_HD float rdna3_wave32_dpp_softmax_norm(float logit,
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     float m = logit;
     float tmp = 0.0f;
+    uint32_t bcast = 0u;
     // 5-stage Wave32 DPP max reduction (0 B LDS).
     asm volatile(
         "v_max_f32_dpp %0, %0, %0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
@@ -197,8 +198,9 @@ GLIMMER_RDNA3_P15_HD float rdna3_wave32_dpp_softmax_norm(float logit,
         "v_max_f32_dpp %0, %0, %0 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
         "v_permlanex16_b32 %1, %0, 0, 0\n\t"
         "v_max_f32 %0, %0, %1\n\t"
-        "v_readlane_b32 %0, %0, 31\n\t"
-        : "+v"(m), "=&v"(tmp));
+        "v_readlane_b32 %2, %0, 31\n\t"
+        "v_mov_b32 %0, %2\n\t"
+        : "+v"(m), "=&v"(tmp), "=&s"(bcast));
     out_max = m;
 
     const float e = expf(logit - out_max);
@@ -212,8 +214,9 @@ GLIMMER_RDNA3_P15_HD float rdna3_wave32_dpp_softmax_norm(float logit,
         "v_add_f32_dpp %0, %0, %0 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
         "v_permlanex16_b32 %1, %0, 0, 0\n\t"
         "v_add_f32 %0, %0, %1\n\t"
-        "v_readlane_b32 %0, %0, 31\n\t"
-        : "+v"(s), "=&v"(tmp));
+        "v_readlane_b32 %2, %0, 31\n\t"
+        "v_mov_b32 %0, %2\n\t"
+        : "+v"(s), "=&v"(tmp), "=&s"(bcast));
 
     out_inv_sum = 1.0f / s;
     return e * out_inv_sum;

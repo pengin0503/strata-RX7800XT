@@ -190,12 +190,12 @@ GLIMMER_P16_HD int32_t rdna3_iq4nl_lut_lookup(uint32_t idx) {
     asm volatile(
         "v_perm_b32 %0, %3, %4, %7\n\t"
         "v_perm_b32 %1, %5, %6, %7\n\t"
-        "v_cmp_le_u32_e32 vcc, 8, %8\n\t"
-        "v_cndmask_b32 %0, %0, %1, vcc\n\t"
+        "v_cmp_le_u32_e32 vcc_lo, 8, %8\n\t"
+        "v_cndmask_b32 %0, %0, %1, vcc_lo\n\t"
         "v_bfe_i32 %2, %0, 0, 8\n\t"
         : "=&v"(p_lo), "=&v"(p_hi), "=v"(out)
         : "v"(kLo1), "v"(kLo0), "v"(kHi1), "v"(kHi0), "v"(sel), "v"(k)
-        : "vcc");
+        : "vcc_lo");
     return out;
 #else
     int32_t acc = 0;

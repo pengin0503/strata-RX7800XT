@@ -23,6 +23,9 @@
 #include "glimmer_lora_adapter.hpp"
 #include "glimmer_rx7800xt_guard.hpp"
 
+#ifdef STRATA_ENABLE_HIP
+#include <hip/hip_runtime.h>
+#endif
 #include "strata/core/hip_graph_bucket_planner.hpp"
 #include "strata/core/r21_hip_graph_supernode_plan.hpp"
 #include "strata/core/zero_sync_decode.hpp"

@@ -1299,5 +1299,28 @@ All runs on stock RX 7800 XT Display (`15360 MiB`), `--kv int8`, `dflash2-q4.df2
 - **Gates:** `hip_pf_cover_test` **ALL OK** (`worst rel 2.17e-06`), `python3 tools/ci_hardware_free_all.py --quick` **8/8 PASS (`266.0 ms`)**, Lean 4 **78 + 12 + 3 PASS (`0 sorry / 0 axiom / 0 warnings`)**, `0` flat-scratch spills across all modified/added kernels.
 - **Remaining Gap to Theoretical-Limit Spec (`12,000 tok/s` 8K prefill = `682 ms`):** Currently **`4,866.41 tok/s`** (`1,683.0 ms`, `2.47×` gap, down from `2.70×`!). Next Wave 2 immediately unlocks `STRATA_PF_H11P_B_SHORT=0` (now `0` spills at `~147–157` VGPRs so `B` global loads overlap 100% with WMMA!), `native_h11p` double-buffered `BK=32` / `NW_ROWS=64 × TP=256` + fused `moe_combine16`, fused `in_proj_qkv + in_proj_z`, 60-CU fused `gdn_wmma_scan`, and FP16 prefill `R` KLD screen!
 
+## 2026-12-20 Session 11 — Muse Glimmer 1.5-30B (`IQ3_XXS`) Native RX 7800 XT (`gfx1101`) E2E GPU Engine + Wave 1–5 (`26.86 → 40.54 tok/s`, `+49.7%`, `548 GB/s` IQ3_XXS), Fast `1.06s` Incremental Build & Lean 4 Theorems 62–71 (`88` Proved)
+
+- **Environment & OS Profile:** Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`gfx1101`, stock clocks, Display `15360 MiB`, Linux swap OFF, `MemorySwapMax=0`, **`SWAP = (0, 0)`** across every run).
+- **Model Assets (`/home/pengin0503/muse-glimmer-1.5/`):**
+  - Base: `IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf` (`11 GiB`, 52 layers: 39 SWA `W=2048` + 13 Global NoPE, `H=6656`, `I=19968`, `Q=4096 (32×128)`, `KV=256 (2×128)`, `V=202048`, `312` IQ3_XXS + `104` Q8_0 + `2` Q4_K + `313` F32).
+  - LoRAs: `Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf` (`8.3 MiB`, `F32, r=1`) and `muse-glimmer-1.5-30b-fable-5.1-coder-distill-lora-f16.gguf` (`200 MiB`, `F16, r=16`).
+- **Lean 4 Formal Verification (`v4.37.1`, `0 sorry / 0 axiom / 0 warnings`):** Added Theorems 62–71 to `proofs/lean/StrataOptProofs.lean` (**88 proved theorems total**): VRAM residency fit (Thm 62), SWA ring slot injectivity (Thm 63), GQA16 Wave32 RoPE (Thm 64), LoRA index bounds (Thm 65), Q8_1 `sudot4` LDS & overflow safety (Thm 66), fused post-norm+pre-norm alignment (Thm 67), Wave 2 2-row/warp + LDS norm (Thm 68), Wave 3 `fdot2` LUT soundness (Thm 69), Wave 4 3-op SWAR sign negate exactness (Thm 70), Wave 5 Q4_K LM-Head & Zero-Recapture HIP Graph soundness (Thm 71).
+- **Fast Build & Validation Loop (`tools/FAST-BUILD-GLIMMER-LINUX.sh`, `build-glimmer-ninja`):** Standalone Ninja + `ccache` + ROCm `ld.lld` (`-B/opt/rocm/llvm/bin -fuse-ld=lld`) + split E2E TU (`glimmer_e2e_runner.{hpp,cpp}` + `glimmer_e2e_gfx1101.{hpp,hip}`) cut incremental build from `~27s` → **`1.06s`** (`.hip` only) / **`2.77s`** (`.hip` + `.cpp`), model load = **`0.88s`**.
+- **Measured RX 7800 XT Progression (64 tok decode, `4K ctx`, VRAM `weights=10,749.8 MiB`, `kv=130.0 MiB`, `free=5,140 MiB`, all kernels `VGPR 6–64, SCR=0 B`, CPU FP32 parity `cosine=1.00000000` on all 5 core kernels, exact real EN/JA/Code output):**
+
+| Stage | Plain EN (3-run med) | Plain JA (`日本の首都は`) | Uncensored LoRA (`F32, r=1`) | Fable 5.1 Coder LoRA (`F16, r=16`) | Key Optimization |
+|---|---:|---:|---:|---:|---|
+| v0 Initial E2E | `26.86 tok/s` (`37.22 ms/t`) | `27.08 tok/s` | `25.91 tok/s` | `22.60 tok/s` | Real GGUF E2E (`embd_norm` + Interleaved RoPE + attn gate + softcap) |
+| Wave 4 | `36.42 tok/s` (`27.46 ms/t`) | `36.92 tok/s` | `34.24 tok/s` | `29.18 tok/s` | 4-blk/warp IQ3_XXS + 2-row/warp + `__popc` + 3-op SWAR sign + `sudot4_ss` (`548 GB/s` = 87.9% peak) |
+| **Wave 5 (Current)** | **`39.73 tok/s`** (peak **`39.77`**, `25.15 ms/t`, **`+47.9%`**) | **`40.54 tok/s`** (`24.67 ms/t`, **`+49.7%`**) | **`37.09 tok/s`** (`26.96 ms/t`) | **`31.51 tok/s`** (`31.74 ms/t`) | + 4-blk/warp Q4_K LM-Head `sudot4_su` + LDS-cached fused post/pre-norm + Zero-Recapture Indirect HIP Graph |
+
+- **Rejected & Reverted (Do Not Repeat):**
+  - Byte-level `__builtin_nontemporal_load` (`nt_ld_u8`) + per-block 22 KiB `s_xq8` LDS copy: regressed `37.2 → 59.5 ms/tok` (1-byte SLC-bypass instruction explosion + redundant LDS copies).
+  - Wave 3 `fdot2` with 4 KiB `s_grid_h2` + `s_sign_h2` LDS LUT (`STRATA_GLIMMER_FDOT2=1`): regressed `34.7 → 40.5 ms/tok` (wide `uint4`/`uint2` random LDS bank conflicts); kept opt-in OFF.
+- **Gates:** `glimmer_test_suite` **115/115 PASS**, `strata-glimmer --self-test` **20/20 PASS**, `python3 tools/ci_hardware_free_all.py --quick` **8/8 PASS (`265.5 ms`)**, Lean 4 **88/88 PASS (`0 sorry / 0 axiom / 0 warnings`)**, `SWAP = (0, 0)`.
+- **Next:** Commit & push Wave 1–5 → (1) **DFlash-2 Drafter (`1.8 GiB`, `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) + `M=16` Batched Target Verify** (`40 → 120–250+ tok/s`) → (2) **WMMA Batched Prefill** (`42 → 2,000–6,000+ tok/s`), porting RDNA3 ASM & `lxe/inference-optimization` techniques.
+
+
 
 

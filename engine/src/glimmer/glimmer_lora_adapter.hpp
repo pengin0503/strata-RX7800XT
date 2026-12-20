@@ -490,8 +490,10 @@ class GlimmerLoraAdapter {
       err = "failed to stat LoRA GGUF file: " + path;
       return false;
     }
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> fp(std::fopen(path.c_str(), "rb"),
-                                                          &std::fclose);
+    struct FileCloser {
+      void operator()(std::FILE* f) const noexcept { if (f) std::fclose(f); }
+    };
+    std::unique_ptr<std::FILE, FileCloser> fp(std::fopen(path.c_str(), "rb"));
     if (!fp) {
       err = "failed to open LoRA GGUF stream: " + path;
       return false;

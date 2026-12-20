@@ -42,10 +42,21 @@ __global__ void __launch_bounds__(256) dequant_s2_kernel(const uint8_t* __restri
 
 void dequant_s2(const uint8_t* codes, const float* scales, float* out, int64_t n_blocks) {
     if (n_blocks <= 0) return;
+    if (codes == nullptr || scales == nullptr || out == nullptr) {
+        std::fprintf(stderr, "dequant_s2: null pointer argument
+");
+        std::exit(1);
+    }
     const int threads = 256;
     const long long blocks = (n_blocks + threads - 1) / threads;
+    if (blocks <= 0 || blocks > 0x7fffffffLL) {
+        std::fprintf(stderr, "dequant_s2: grid dimension %lld out of range
+", blocks);
+        std::exit(1);
+    }
     dequant_s2_kernel<<<(unsigned) blocks, threads>>>(codes, scales, out, n_blocks);
-    const cudaError_t e = cudaDeviceSynchronize();
+    cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess) e = cudaDeviceSynchronize();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "dequant_s2: %s\n", cudaGetErrorString(e));
         std::exit(1);

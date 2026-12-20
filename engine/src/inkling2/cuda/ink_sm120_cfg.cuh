@@ -76,7 +76,10 @@ inline float env_f32(const char* name, const char* alias, float def, float lo, f
     const char* e = std::getenv(name);
     if ((!e || !*e) && alias) e = std::getenv(alias);
     if (!e || !*e) return def;
-    return std::max(lo, std::min(hi, (float)std::atof(e)));
+    char* end = nullptr;
+    const float v = std::strtof(e, &end);
+    if (end == e || !std::isfinite(v)) return def;
+    return std::max(lo, std::min(hi, v));
 }
 
 inline void fill(Sm120Cfg& c, const strata::core::Sm120Decision& d) {
@@ -159,6 +162,7 @@ inline Sm120MoeSel sm120_moe_sel(const Sm120Cfg& c, int M) noexcept {
     Sm120MoeSel s;
     if (!c.row || !(c.moe_opt || c.tc_smallm)) return s;
     const auto& r = *c.row;
+    if (r.n_moe <= 0) return s;
     const auto& g = r.moe[strata::core::ink_sm120_moe_range(r, M)];
     s.active = true;
     s.tile_rows = g.tile_rows;
@@ -189,9 +193,11 @@ inline Sm120MoeSel sm120_moe_sel(const Sm120Cfg& c, int M) noexcept {
 
 /// The decision for one device ordinal, read once. Safe to call from any thread.
 inline const Sm120Cfg& sm120_cfg(int dev) noexcept {
+    static const Sm120Cfg kOffCfg{};
+    if (dev < 0 || dev >= 16) return kOffCfg;
     static Sm120Cfg cfgs[16];
     static std::atomic<int> state[16];   // 0 = not started, 1 = being filled, 2 = ready
-    const int d = (dev >= 0 && dev < 16) ? dev : 0;
+    const int d = dev;
     if (state[d].load(std::memory_order_acquire) == 2) return cfgs[d];
     int expect = 0;
     if (!state[d].compare_exchange_strong(expect, 1, std::memory_order_acq_rel)) {
@@ -267,9 +273,11 @@ struct InkRtx5060TiCfg {
 };
 
 inline const InkRtx5060TiCfg& ink_rtx5060ti_cfg(int dev = 0) noexcept {
+    static const InkRtx5060TiCfg kOff5060Cfg{};
+    if (dev < 0 || dev >= 16) return kOff5060Cfg;
     static InkRtx5060TiCfg cfgs[16];
     static std::atomic<int> state[16];
-    const int d = (dev >= 0 && dev < 16) ? dev : 0;
+    const int d = dev;
     if (state[d].load(std::memory_order_acquire) == 2) return cfgs[d];
     int expect = 0;
     if (!state[d].compare_exchange_strong(expect, 1, std::memory_order_acq_rel)) {

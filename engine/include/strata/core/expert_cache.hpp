@@ -24,8 +24,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "strata/core/vmm.hpp"
@@ -133,7 +135,14 @@ public:
     /// on SYCL, whose open_sized applies none).
     int64_t slot_guard() const { return guard_; }
     /// A sized slot's arena bytes: the blob plus the guard, 256-byte aligned.
-    static int64_t slot_stride(int64_t blob, int64_t guard = 0) { return (blob + guard + 255) / 256 * 256; }
+    static int64_t slot_stride(int64_t blob, int64_t guard = 0) {
+        if (blob < 0 || guard < 0) return 0;
+        const uint64_t lim = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        const uint64_t b = static_cast<uint64_t>(blob);
+        const uint64_t g = static_cast<uint64_t>(guard);
+        if (g > lim - b || 255u > lim - (b + g)) return 0;
+        return static_cast<int64_t>((b + g + 255u) / 256u * 256u);
+    }
     bool segmented() const { return !segs_.empty(); }
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
@@ -161,8 +170,13 @@ public:
 
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
-        auto& old = residency_[(size_t) layer * n_expert_ + old_expert];
-        residency_[(size_t) layer * n_expert_ + new_expert] = old;
+        if (layer < 0 || layer >= n_layers_ || old_expert < 0 || old_expert >= n_expert_ ||
+            new_expert < 0 || new_expert >= n_expert_ || old_expert == new_expert) {
+            return;
+        }
+        const size_t base = static_cast<size_t>(layer) * static_cast<size_t>(n_expert_);
+        auto& old = residency_[base + static_cast<size_t>(old_expert)];
+        residency_[base + static_cast<size_t>(new_expert)] = old;
         old = kNotResident;
     }
 
@@ -240,12 +254,17 @@ public:
     /// Byte offset of slot `s` in the arena (s == slots(): the end).
     uint64_t slot_offset(int64_t s) const { return off_.empty() ? (uint64_t) s * (uint64_t) blob_ : off_[(size_t) s]; }
     /// The arena bytes of slot `s` (its blob, any slack and the guard).
-    uint64_t slot_room(int32_t s) const { return slot_offset(s + 1) - slot_offset(s); }
+    uint64_t slot_room(int32_t s) const {
+        if (s < 0 || s >= slots_) return 0;
+        const int64_t si = static_cast<int64_t>(s);
+        return slot_offset(si + 1) - slot_offset(si);
+    }
     /// STRATA_MMQ_DIRECT: the address `blob` bytes into slot `s` when the slot has room for `need` more bytes there
     /// (null otherwise, or for a bad slot).  Uniform slots too: their stride is the largest blob.
     uint8_t* slot_tail(int32_t s, uint64_t blob, uint64_t need) const {
-        if (s < 0 || s >= slots_ || base_ == nullptr) return nullptr;
-        return slot_room(s) >= blob + need ? base_ + slot_offset(s) + blob : nullptr;
+        if (s < 0 || s >= live_slots_ || base_ == nullptr) return nullptr;
+        if (need > std::numeric_limits<uint64_t>::max() - blob) return nullptr;
+        return slot_room(s) >= blob + need ? base_ + slot_offset(static_cast<int64_t>(s)) + blob : nullptr;
     }
 
 private:

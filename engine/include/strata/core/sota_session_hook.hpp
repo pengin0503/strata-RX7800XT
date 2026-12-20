@@ -278,9 +278,10 @@ class SotaSessionHook {
       std::fprintf(stream, "%s\n", line.c_str());
       std::fflush(stream);
     } catch (...) {
-      std::fprintf(stream, "[strata-sota] tag=%s profile=%s status=active\n",
+      const std::string_view pname = sota_profile_name(profile_id_);
+      std::fprintf(stream, "[strata-sota] tag=%s profile=%.*s status=active\n",
                    (tag != nullptr && tag[0] != '\0') ? tag : "session",
-                   sota_profile_name(profile_id_).data());
+                   static_cast<int>(pname.size()), pname.data());
     }
     return true;
   }
@@ -297,13 +298,13 @@ class SotaSessionHook {
     std::uint32_t remaining = in.prompt_tokens;
     if ((effective_flags_.radix_prefix_cache || effective_flags_.causal_radix_cacheblend) &&
         in.radix_prefix_matched_tokens > 0u) {
-      hint.reused_prefix_tokens = std::min(remaining, in.radix_prefix_matched_tokens);
+      hint.reused_prefix_tokens = (std::min)(remaining, in.radix_prefix_matched_tokens);
       remaining -= hint.reused_prefix_tokens;
       hint.use_radix_prefix_reuse = (hint.reused_prefix_tokens > 0u);
     }
     if ((effective_flags_.cacheblend_rag || effective_flags_.causal_radix_cacheblend) &&
         in.rag_chunk_count > 1u && in.rag_reusable_tokens > 0u && remaining > 0u) {
-      const std::uint32_t rag_cover = std::min(remaining, in.rag_reusable_tokens);
+      const std::uint32_t rag_cover = (std::min)(remaining, in.rag_reusable_tokens);
       const double ratio = sota_orch_detail::clamp_finite(in.rag_hkvd_recompute_ratio, 0.0, 1.0, 0.15);
       const auto recompute = static_cast<std::uint32_t>(std::ceil(static_cast<double>(rag_cover) * ratio));
       const std::uint32_t saved = (rag_cover > recompute) ? (rag_cover - recompute) : 0u;
@@ -355,9 +356,10 @@ class SotaSessionHook {
     if (effective_flags_.any_kv_active()) {
       hint.use_duo_turbo_quest = effective_flags_.duo_turbo_quest || effective_flags_.duo_attention ||
                                  effective_flags_.turboquant_kv || effective_flags_.shadowkv_quest;
+      // K+V (2) * FP16/BF16 element size (2 bytes) = 4 bytes per (layer * kv_head * head_dim).
       const std::uint64_t kv_bytes_per_tok = sota_common::saturating_mul_u64(
           sota_common::saturating_mul_u64(in.num_attention_layers, in.kv_heads),
-          sota_common::saturating_mul_u64(2ULL, in.head_dim));
+          sota_common::saturating_mul_u64(4ULL, in.head_dim));
       const std::uint64_t est_kv_bytes = sota_common::saturating_mul_u64(in.kv_context_tokens, kv_bytes_per_tok);
       const std::uint64_t primary_kv_budget = 4ULL * kSotaOrchGiB;
 
@@ -365,7 +367,7 @@ class SotaSessionHook {
         std::uint64_t overflow = est_kv_bytes - primary_kv_budget;
         if (hw.has_rtx3060 && hw.rtx3060_safe_vram_bytes > 0ULL) {
           hint.use_dual_gpu_kv_tier = true;
-          const std::uint64_t sec_cap = std::min<std::uint64_t>(6ULL * kSotaOrchGiB, hw.rtx3060_safe_vram_bytes);
+          const std::uint64_t sec_cap = (std::min<std::uint64_t>)(6ULL * kSotaOrchGiB, hw.rtx3060_safe_vram_bytes);
           overflow = (overflow > sec_cap) ? (overflow - sec_cap) : 0ULL;
         }
         if (overflow > 0ULL) hint.use_pinned_ddr5_tier = true;
@@ -377,10 +379,10 @@ class SotaSessionHook {
       if (effective_flags_.mallpin_spec_moe || effective_flags_.infinity_cache_tiler ||
           effective_flags_.mall_kv_lora_fuser) {
         const std::uint64_t mall_cap =
-            std::min(in.mall_pin_budget_bytes, std::min(hw.rx7800xt_mall_pin_cap_bytes, kSotaSafeMallPinCapBytes));
+            (std::min)(in.mall_pin_budget_bytes, (std::min)(hw.rx7800xt_mall_pin_cap_bytes, kSotaSafeMallPinCapBytes));
         if (in.expert_weight_bytes > 0ULL && mall_cap >= in.expert_weight_bytes) {
           const auto pinned = static_cast<std::uint32_t>(
-              std::min<std::uint64_t>(mall_cap / in.expert_weight_bytes, in.unique_experts_touched));
+              (std::min<std::uint64_t>)(mall_cap / in.expert_weight_bytes, in.unique_experts_touched));
           hint.mall_pinned_expert_count = pinned;
           hint.mall_pinned_bytes = sota_common::saturating_mul_u64(pinned, in.expert_weight_bytes);
           hint.use_mallpin_moe = (pinned > 0u);
@@ -396,8 +398,8 @@ class SotaSessionHook {
     if (effective_flags_.any_spec_active()) {
       const double entropy = sota_orch_detail::clamp_finite(in.token_entropy_nats, 0.0, 12.0, 1.0);
       const double accept = sota_orch_detail::clamp_finite(in.recent_acceptance_rate, 0.0, 1.0, 0.5);
-      const std::uint32_t max_depth = std::max<std::uint32_t>(1u, in.max_draft_depth);
-      const std::uint32_t max_width = std::max<std::uint32_t>(1u, in.max_tree_width);
+      const std::uint32_t max_depth = (std::max<std::uint32_t>)(1u, in.max_draft_depth);
+      const std::uint32_t max_width = (std::max<std::uint32_t>)(1u, in.max_tree_width);
 
       double depth_scale = 0.5;
       if (entropy <= 0.5 && accept >= 0.70) {
@@ -415,22 +417,22 @@ class SotaSessionHook {
         hint.spec_strategy = SotaSpecStrategy::GrammarGuidedSpecTree;
         hint.target_draft_depth = depth;
         hint.target_tree_width = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(max_width, static_cast<std::uint64_t>(depth) * 2ULL));
+            (std::min<std::uint64_t>)(max_width, static_cast<std::uint64_t>(depth) * 2ULL));
         hint.enable_jump_forward = true;
         hint.enable_bitmask_pruning = true;
         any_stage_applied = true;
       } else if (in.has_eagle3_draft_head && effective_flags_.eagle3_dynamic_tree) {
         hint.spec_strategy = SotaSpecStrategy::Eagle3DynamicTree;
         hint.target_draft_depth = depth;
-        const std::uint32_t min_w = std::min<std::uint32_t>(2u, max_width);
+        const std::uint32_t min_w = (std::min<std::uint32_t>)(2u, max_width);
         hint.target_tree_width = static_cast<std::uint32_t>(std::clamp<long long>(
-            std::llround(static_cast<double>(max_width) * std::max(0.25, accept)),
+            std::llround(static_cast<double>(max_width) * (std::max)(0.25, accept)),
             static_cast<long long>(min_w), static_cast<long long>(max_width)));
         any_stage_applied = true;
       } else if (in.has_lookahead_ngram_hit && effective_flags_.lookahead_decoding) {
         hint.spec_strategy = SotaSpecStrategy::LookaheadNgram;
         hint.target_draft_depth = depth;
-        hint.target_tree_width = std::min<std::uint32_t>(max_width, 4u);
+        hint.target_tree_width = (std::min<std::uint32_t>)(max_width, 4u);
         any_stage_applied = true;
       } else if (effective_flags_.entropy_adaptive_spec) {
         hint.spec_strategy = SotaSpecStrategy::EntropyAdaptiveLinear;
@@ -443,7 +445,7 @@ class SotaSessionHook {
     if (effective_flags_.any_hetero_active()) {
       if (effective_flags_.flash_splitkv_planner) {
         const auto seq_len = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(in.kv_context_tokens, static_cast<std::uint64_t>(UINT32_MAX)));
+            (std::min<std::uint64_t>)(in.kv_context_tokens, static_cast<std::uint64_t>(UINT32_MAX)));
         hint.split_kv_partitions =
             sota_orch_detail::compute_splitkv_partitions(seq_len, in.kv_heads, hw.rx7800xt_cu_count);
       }
@@ -515,7 +517,11 @@ inline bool sota_session_emit_startup_banner_if_active(
   if (!hook.any_hook_active()) return false;
   bool expected = false;
   if (!emitted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return false;
-  return hook.refresh_and_log_once(tag, has_secondary_gpu, out);
+  if (!hook.refresh_and_log_once(tag, has_secondary_gpu, out)) {
+    emitted.store(false, std::memory_order_release);
+    return false;
+  }
+  return true;
 }
 
 inline void sota_session_reset_startup_banner_for_test() noexcept {

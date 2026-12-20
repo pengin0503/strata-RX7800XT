@@ -284,9 +284,14 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     loff.reserve((size_t) n_layers);
     lbytes.reserve((size_t) n_layers);
     for (int64_t l = 0; l < n_layers; ++l) {
+        const uint64_t bb = lay.blob_bytes(l);
+        if (bb != 0 && (uint64_t) n_expert > (std::numeric_limits<uint64_t>::max)() / bb) {
+            err = "ArenaExpertSource: layer byte size overflows uint64_t";
+            return false;
+        }
         bounds.push_back(lay.layer_offset(l));
         loff.push_back(lay.layer_offset(l));
-        lbytes.push_back(lay.blob_bytes(l) * (uint64_t) n_expert);
+        lbytes.push_back(bb * (uint64_t) n_expert);
     }
     bounds.push_back(want);
     // Pin by need: the arena gets a page-aligned blob STRIDE (blob rounded up to 4 KiB, ~+0.15 %), so every blob starts
@@ -295,41 +300,47 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // writes experts.bin from the arena).  The file offsets (loff) stay packed; only the destination moves.
     padded_ = false;
     pad_ = PadMap{};
+    PadMap tmp_pad;
+    bool want_padded = false;
     if (pin_by_need_ && !pin_pairs_.empty() && !arena_mmap && shared_arena_file.empty()) {   // (a shared arena file has one layout for every process: the packed one)
-        padded_ = true;
-        pad_.dst_off.reserve((size_t) n_layers);
-        pad_.blob.reserve((size_t) n_layers);
-        pad_.stride.reserve((size_t) n_layers);
+        want_padded = true;
+        tmp_pad.dst_off.reserve((size_t) n_layers);
+        tmp_pad.blob.reserve((size_t) n_layers);
+        tmp_pad.stride.reserve((size_t) n_layers);
         uint64_t at = 0;
         for (int64_t l = 0; l < n_layers; ++l) {
             const uint64_t b = lay.blob_bytes(l);
-            if (b > std::numeric_limits<uint64_t>::max() - 4095ull) {
+            if (b > (std::numeric_limits<uint64_t>::max)() - 4095ull) {
                 err = "ArenaExpertSource: padded expert stride overflows uint64_t";
                 return false;
             }
             const uint64_t s = (b + 4095ull) & ~4095ull;
-            if (s > std::numeric_limits<uint64_t>::max() / (uint64_t) n_expert) {
+            if (s > (std::numeric_limits<uint64_t>::max)() / (uint64_t) n_expert) {
                 err = "ArenaExpertSource: padded layer byte size overflows uint64_t";
                 return false;
             }
             const uint64_t lpad = s * (uint64_t) n_expert;
-            if (at > std::numeric_limits<uint64_t>::max() - lpad) {
+            if (at > (std::numeric_limits<uint64_t>::max)() - lpad) {
                 err = "ArenaExpertSource: padded expert arena size overflows uint64_t";
                 return false;
             }
-            pad_.dst_off.push_back(at);
-            pad_.blob.push_back(b);
-            pad_.stride.push_back(s);
+            tmp_pad.dst_off.push_back(at);
+            tmp_pad.blob.push_back(b);
+            tmp_pad.stride.push_back(s);
             at += lpad;
         }
-        pad_.total = at;
+        tmp_pad.total = at;
     }
-    const uint64_t arena_bytes = padded_ ? pad_.total : want;   // the spare blob below comes on top, as before
-    if (arena_bytes > std::numeric_limits<uint64_t>::max() - (uint64_t) blob) {
+    const uint64_t arena_bytes = want_padded ? tmp_pad.total : want;   // the spare blob below comes on top, as before
+    if (arena_bytes > (std::numeric_limits<uint64_t>::max)() - (uint64_t) blob) {
         err = "ArenaExpertSource: padded expert arena byte size overflows uint64_t";
         return false;
     }
     const uint64_t reserve_bytes = arena_bytes + (uint64_t) blob;
+    if (want_padded) {
+        pad_ = std::move(tmp_pad);
+        padded_ = true;
+    }
     // Pin by need: the pairs set_pin_priority gave, as byte ranges in priority order.  Neighbours (adjacent blobs) merge
     // into one range that takes the best rank of its members, so the hottest experts are registered first and the
     // number of cudaHostRegister calls stays far below the number of pairs.
@@ -468,7 +479,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                 }
                 continue;
             }
-            if (std::chrono::steady_clock::now() - t_begin > std::chrono::minutes(45)) break;   // (loads it on its own)
+            if (std::chrono::steady_clock::now() - t_begin > std::chrono::minutes(45)) {
+                delete a;
+                err = "ArenaExpertSource: timed out waiting for shared expert arena leader (pid " + std::to_string(cur) + ")";
+                return false;
+            }
             if (!said) {
                 said = true;
                 std::fprintf(stderr, "strata generate: shared expert arena: engine %llu is reading the experts; waiting for it "
@@ -479,13 +494,21 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     }
     std::atomic<int> ready{0};
     std::thread reg;
+    struct RegJoinGuard {
+        std::thread& t;
+        ~RegJoinGuard() { if (t.joinable()) t.join(); }
+    } reg_guard{reg};
     if (deferred) {
         int dev = 0;
-        cudaGetDevice(&dev);
-        reg = std::thread([a, &ready, dev] {
-            cudaSetDevice(dev);
-            a->register_slices(ready);
-        });
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            deferred = false;
+        } else {
+            reg = std::thread([a, &ready, dev] {
+                if (cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
+                a->register_slices(ready);
+            });
+        }
     }
     const std::atomic<int>* rp = deferred ? &ready : nullptr;
     if (arena_skip) {
@@ -548,7 +571,16 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     if (arena_mmap && from_gguf && room) {
         const std::string tmp = path + ".tmp";
         std::FILE* f = std::fopen(tmp.c_str(), "wb");
-        bool ok = f != nullptr && (want == 0 || std::fwrite(a->data(), 1, (size_t) want, f) == (size_t) want);
+        bool ok = f != nullptr;
+        if (ok && want > 0) {
+            constexpr uint64_t kWriteChunk = 64ull << 20;
+            uint64_t written = 0;
+            while (written < want) {
+                const size_t chunk = (size_t) (std::min<uint64_t>)(kWriteChunk, want - written);
+                if (std::fwrite(a->data() + written, 1, chunk, f) != chunk) { ok = false; break; }
+                written += chunk;
+            }
+        }
         if (ok && blob > 0) {
             std::vector<uint8_t> pad((size_t) blob, 0);
             ok = std::fwrite(pad.data(), 1, pad.size(), f) == pad.size();

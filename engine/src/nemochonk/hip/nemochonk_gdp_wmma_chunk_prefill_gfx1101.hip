@@ -396,6 +396,9 @@ void gdp_kkt_fwd_gfx1101_kernel(
 
   const GdpChunkIndex ci = chunks[c_idx];
   const int32_t len = ci.chunk_len;
+  if (len <= 0 || len > bt) {
+    return;
+  }
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const bool use_scalar = (force_scalar != 0);
   const GdpWmmaInputDtype dtype = (wmma_dtype_i32 == static_cast<int32_t>(GdpWmmaInputDtype::BF16))
@@ -451,14 +454,20 @@ void gdp_kkt_fwd_gfx1101_kernel(
 
   // Forward-substitution inversion of (I + M) in-place:
   // Row i reads M[i, m] and already-inverted A[m, j] for j < m < i.
+  // Two-phase sync avoids WAR race between reading smem_a[i * bt + m] and writing smem_a[i * bt + j].
   for (int32_t i = 1; i < len; ++i) {
+    float new_val = 0.0f;
     if (tid < i) {
       const int32_t j = tid;
       float acc = smem_a[i * bt + j]; // M[i, j]
       for (int32_t m = j + 1; m < i; ++m) {
         acc = gdp_wmma_fma_f32(smem_a[i * bt + m], smem_a[m * bt + j], acc);
       }
-      smem_a[i * bt + j] = -acc;
+      new_val = -acc;
+    }
+    __syncthreads();
+    if (tid < i) {
+      smem_a[i * bt + tid] = new_val;
     }
     __syncthreads();
   }
@@ -504,6 +513,9 @@ void gdp_recompute_wu_gfx1101_kernel(
 
   const GdpChunkIndex ci = chunks[c_idx];
   const int32_t len = ci.chunk_len;
+  if (len <= 0 || len > bt) {
+    return;
+  }
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const bool use_scalar = (force_scalar != 0);
   const GdpWmmaInputDtype dtype = (wmma_dtype_i32 == static_cast<int32_t>(GdpWmmaInputDtype::BF16))
@@ -740,6 +752,9 @@ void gdp_chunk_o_gfx1101_kernel(
 
   const GdpChunkIndex ci = chunks[c_idx];
   const int32_t len = ci.chunk_len;
+  if (len <= 0 || len > bt) {
+    return;
+  }
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const bool use_scalar = (force_scalar != 0);
   const GdpWmmaInputDtype dtype = (wmma_dtype_i32 == static_cast<int32_t>(GdpWmmaInputDtype::BF16))
@@ -825,6 +840,9 @@ inline hipError_t launch_gdp_kkt_fwd_gfx1101(
       d_chunks == nullptr || g_cum_out == nullptr || a_inv_out == nullptr) {
     return hipErrorInvalidValue;
   }
+  if (cfg.num_heads > 65535) {
+    return hipErrorInvalidConfiguration;
+  }
   hipLaunchKernelGGL(
       gdp_kkt_fwd_gfx1101_kernel,
       dim3(static_cast<uint32_t>(num_chunks), static_cast<uint32_t>(cfg.num_heads), 1u),
@@ -867,6 +885,9 @@ inline hipError_t launch_gdp_recompute_wu_gfx1101(
   if (k_in == nullptr || v_in == nullptr || g_cum_in == nullptr || beta_in == nullptr ||
       a_inv_in == nullptr || d_chunks == nullptr || w_out == nullptr || u_out == nullptr) {
     return hipErrorInvalidValue;
+  }
+  if (cfg.num_heads > 65535) {
+    return hipErrorInvalidConfiguration;
   }
   hipLaunchKernelGGL(
       gdp_recompute_wu_gfx1101_kernel,
@@ -918,6 +939,9 @@ inline hipError_t launch_gdp_delta_h_gfx1101(
       h_chunk_out == nullptr || v_new_out == nullptr) {
     return hipErrorInvalidValue;
   }
+  if (cfg.num_heads > 65535) {
+    return hipErrorInvalidConfiguration;
+  }
   hipLaunchKernelGGL(
       gdp_delta_h_gfx1101_kernel,
       dim3(static_cast<uint32_t>(num_seqs), static_cast<uint32_t>(cfg.num_heads), 1u),
@@ -966,6 +990,9 @@ inline hipError_t launch_gdp_chunk_o_gfx1101(
   if (q_in == nullptr || k_in == nullptr || v_new_in == nullptr || g_cum_in == nullptr ||
       h_chunk_in == nullptr || d_chunks == nullptr || o_out == nullptr) {
     return hipErrorInvalidValue;
+  }
+  if (cfg.num_heads > 65535) {
+    return hipErrorInvalidConfiguration;
   }
   const float scale = (cfg.q_scale > 0.0f)
                           ? cfg.q_scale
@@ -1413,7 +1440,9 @@ inline bool gdp_chunk_prefill_4stage_host(
           static_cast<size_t>(num_seqs) * static_cast<size_t>(cfg.num_heads) *
           static_cast<size_t>(cfg.k_dim) * static_cast<size_t>(cfg.v_dim);
       if (initial_state != nullptr) {
-        std::memcpy(final_state_out, initial_state, state_elems * sizeof(float));
+        if (final_state_out != initial_state) {
+          std::memcpy(final_state_out, initial_state, state_elems * sizeof(float));
+        }
       } else {
         std::memset(final_state_out, 0, state_elems * sizeof(float));
       }

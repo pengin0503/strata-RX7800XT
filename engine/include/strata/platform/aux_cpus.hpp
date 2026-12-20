@@ -20,6 +20,8 @@
 #pragma once
 
 #include "strata/platform/thread_name.hpp"
+#include <limits>
+#include <cerrno>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -184,7 +186,7 @@ inline bool move_locked(State& s, int tid) {
     if (same_mask(now, s.target)) return false;
     if (CPU_COUNT(&now) == 1) {                    // pinned to one CPU of a worker by somebody: not ours
         for (int w : s.workers)
-            if (CPU_ISSET(w, &now)) return false;
+            if (w >= 0 && w < CPU_SETSIZE && CPU_ISSET(w, &now)) return false;
     }
     if (sched_setaffinity(tid, sizeof s.target, &s.target) != 0) return false;
     s.original.emplace(tid, now);                 // the first mask only: a second move keeps the real original
@@ -200,8 +202,16 @@ inline bool alive(int tid) {
 inline std::vector<int> task_ids() {
     std::vector<int> ids;
     if (DIR* d = opendir("/proc/self/task")) {
-        while (const dirent* e = readdir(d))
-            if (e->d_name[0] >= '0' && e->d_name[0] <= '9') ids.push_back(std::atoi(e->d_name));
+        while (const dirent* e = readdir(d)) {
+            if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+            errno = 0;
+            char* end = nullptr;
+            const long v = std::strtol(e->d_name, &end, 10);
+            if (errno == 0 && end != e->d_name && *end == '\0' && v > 0 &&
+                v <= (std::numeric_limits<int>::max)()) {
+                ids.push_back(static_cast<int>(v));
+            }
+        }
         closedir(d);
     }
     return ids;
@@ -246,6 +256,7 @@ inline int sweep() {
     detail::State& s = detail::state();
     if (!s.enabled.load(std::memory_order_acquire)) return 0;
     std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.enabled.load(std::memory_order_relaxed)) return 0;
     detail::purge_locked(s);
     int n = 0;
     for (int tid : detail::task_ids())
@@ -258,6 +269,7 @@ inline void pin_current_thread() {
     detail::State& s = detail::state();
     if (!s.enabled.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.enabled.load(std::memory_order_relaxed)) return;
     const int tid = detail::self_tid();
     if (s.owned.find(tid) == s.owned.end()) detail::move_locked(s, tid);
 }
@@ -392,15 +404,20 @@ inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpu
         s.have_plan.store(!plan.empty(), std::memory_order_release);
         for (size_t i = 0; i < plan.size(); ++i) note += (i ? "," : "") + std::to_string(plan[i]);
     }
+    bool cfg_on = false;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        cfg_on = s.cfg.on;
+    }
     if (plan.empty()) note = "none spare (every CPU is the host's, a worker's or shares a core with a worker or has no known core)";
-    if (s.cfg.on && !plan.empty()) set_enabled(true);
+    if (cfg_on && !plan.empty()) set_enabled(true);
     long moved;
     {
         std::lock_guard<std::mutex> lk(s.mu);
         moved = (long) s.original.size();
     }
     return "strata aux cpus: threads that are neither pool workers nor the host go to CPUs " + note +
-           (!s.cfg.on ? " (off at start; a request's aux_cpus=1 turns it on)"
+           (!cfg_on ? " (off at start; a request's aux_cpus=1 turns it on)"
             : plan.empty() ? " (nothing to do)" : " (on; " + std::to_string(moved) + " threads placed so far)");
 }
 

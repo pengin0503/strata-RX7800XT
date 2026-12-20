@@ -81,6 +81,10 @@ void s2_gemv_q8(const uint8_t* act, const uint8_t* codes, const float* scales, f
         std::fprintf(stderr, "s2_gemv_q8: n_in %lld must be a multiple of %d\n", (long long) n_in, QK_S2);
         std::exit(1);
     }
+    if (threads_per_row < 1 || threads_per_row > 1024 || (threads_per_row & (threads_per_row - 1)) != 0) {
+        std::fprintf(stderr, "s2_gemv_q8: threads_per_row %d must be a power of two in 1..1024\n", threads_per_row);
+        std::exit(1);
+    }
     const size_t smem = (size_t) threads_per_row * sizeof(float);
     s2_gemv_q8_kernel<<<(unsigned) n_out, threads_per_row, smem, (cudaStream_t) stream>>>(act, codes, scales, y,
                                                                                          n_in, n_out,
@@ -90,7 +94,13 @@ void s2_gemv_q8(const uint8_t* act, const uint8_t* codes, const float* scales, f
         std::fprintf(stderr, "s2_gemv_q8 launch: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    if (stream == nullptr) {
+        const cudaError_t se = cudaDeviceSynchronize();
+        if (se != cudaSuccess) {
+            std::fprintf(stderr, "s2_gemv_q8 sync: %s\n", cudaGetErrorString(se));
+            std::exit(1);
+        }
+    }
 }
 
 }  // namespace strata::kernels

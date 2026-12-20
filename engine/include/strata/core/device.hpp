@@ -11,6 +11,7 @@
 // startup so the discrepancy is visible immediately.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -140,7 +141,7 @@ private:
 class SyncEventPool {
 public:
     static constexpr int kMaxDevices = 16;
-    static constexpr size_t kMaxEventsPerDevice = 64;
+    static constexpr std::size_t kMaxEventsPerDevice = 64;
 
     static SyncEventPool& instance();
 

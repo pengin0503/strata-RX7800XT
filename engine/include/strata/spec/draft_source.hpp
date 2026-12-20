@@ -41,6 +41,8 @@ public:
     void reset() override { d_.reset(); }
     void append(const int32_t* tokens, size_t n) override { d_.append(tokens, n); }
     int propose(const int32_t* tail, int n_tail, int n_pending, int max_k, int32_t* out, int* match) override {
+        if (match) *match = 0;
+        if (!out || max_k <= 0) return 0;
         const int pending = (tail && n_pending > 0 && n_tail > 0) ?
             (n_pending < n_tail ? n_pending : n_tail) : 0;
         // In the committed-only case use the native suffix fast path.

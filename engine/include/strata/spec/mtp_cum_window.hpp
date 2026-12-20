@@ -24,7 +24,7 @@ namespace strata::spec {
 
 /// Sanitize a probability or threshold into [0.0, 1.0] (non-finite or <= 0 maps to 0.0).
 inline double sanitize_prob(double d) noexcept {
-    return (std::isfinite(d) && d > 0.0) ? std::min(d, 1.0) : 0.0;
+    return (std::isfinite(d) && d > 0.0) ? (std::min)(d, 1.0) : 0.0;
 }
 
 /// Sanitize a single draft probability into [0.0, 1.0].
@@ -126,10 +126,11 @@ inline int choose_cum_mtp_window(const float* dprob,
 
     for (int j = 0; j < cap - 1; ++j) {
         surv *= sanitize_draft_prob(dprob[j]);
+        if (!(surv > 0.0)) break;
         if (use_cum && surv < thresh) break;
         if (use_cost) {
             // Marginal gain (surv / row_cost_ms) < current throughput (exp_tokens / total_ms)
-            if (surv * total_ms < exp_tokens * row_cost_ms) break;
+            if (!(surv * total_ms >= exp_tokens * row_cost_ms)) break;
             exp_tokens += surv;
             total_ms += row_cost_ms;
         }
@@ -145,10 +146,10 @@ inline int choose_cum_mtp_window(const std::vector<float>& dprob,
                                  double min_cum_p = mtp_cum_p(),
                                  double row_cost_ms = 0.0,
                                  double base_step_ms = 18.0) noexcept {
-    constexpr size_t kMaxInt = static_cast<size_t>(std::numeric_limits<int>::max());
-    const int max_cap = (dprob.size() >= kMaxInt) ? std::numeric_limits<int>::max()
+    constexpr size_t kMaxInt = static_cast<size_t>((std::numeric_limits<int>::max)());
+    const int max_cap = (dprob.size() >= kMaxInt) ? (std::numeric_limits<int>::max)()
                                                   : static_cast<int>(dprob.size()) + 1;
-    const int eff_cap = (cap > 0) ? std::min(cap, max_cap) : max_cap;
+    const int eff_cap = (cap > 0) ? (std::min)(cap, max_cap) : max_cap;
     return choose_cum_mtp_window(dprob.empty() ? nullptr : dprob.data(),
                                  eff_cap,
                                  min_cum_p,
@@ -171,8 +172,8 @@ struct AdaptiveDraftWidth {
         AdaptiveDraftWidth w;
         w.enabled = strata::common::is_exact_one(
             strata::common::default_env_lookup("STRATA_ADAPTIVE_DRAFT_WIDTH"));
-        w.min_draft = std::max(1, min_d);
-        w.max_draft = std::max(w.min_draft, max_d);
+        w.min_draft = (std::max)(1, min_d);
+        w.max_draft = (std::max)(w.min_draft, max_d);
         w.al_ema = static_cast<double>(w.min_draft);
         return w;
     }
@@ -180,17 +181,18 @@ struct AdaptiveDraftWidth {
     int next_draft_len(int fallback_cap) const noexcept {
         if (!enabled) return fallback_cap;
         if (fallback_cap <= 0) return 0;
-        const int lo = std::max(1, min_draft);
-        const int hi = std::max(lo, max_draft);
+        const int lo = (std::max)(1, min_draft);
+        const int hi = (std::max)(lo, max_draft);
         const double safe_ema = std::isfinite(al_ema) ? std::clamp(al_ema, 0.0, static_cast<double>(hi)) : static_cast<double>(lo);
-        const int want = static_cast<int>(std::ceil(safe_ema)) + 1;
-        return std::min(fallback_cap, std::clamp(want, lo, hi));
+        const int base = static_cast<int>(std::ceil(safe_ema));
+        const int want = (base < hi) ? (base + 1) : hi;
+        return (std::min)(fallback_cap, std::clamp(want, lo, hi));
     }
 
     void observe_accepted(int accepted_drafts) noexcept {
         if (!enabled) return;
-        const int lo = std::max(1, min_draft);
-        const int hi = std::max(lo, max_draft);
+        const int lo = (std::max)(1, min_draft);
+        const int hi = (std::max)(lo, max_draft);
         const double acc = static_cast<double>(std::clamp(accepted_drafts, 0, hi));
         const double prev = std::isfinite(al_ema) ? std::clamp(al_ema, 0.0, static_cast<double>(hi)) : static_cast<double>(lo);
         al_ema = std::clamp(0.85 * prev + 0.15 * acc, 0.0, static_cast<double>(hi));
@@ -212,7 +214,7 @@ struct AdaptiveDraftVocabGuard {
         g.enabled = strata::common::is_exact_one(
             strata::common::default_env_lookup("STRATA_ADAPTIVE_DRAFT_VOCAB"));
         g.subset_limit = limit;
-        g.window_len = std::max(1, window);
+        g.window_len = (std::max)(1, window);
         return g;
     }
 

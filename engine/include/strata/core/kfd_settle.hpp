@@ -20,7 +20,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <cstdlib>
 #include <string>
 #include <thread>
@@ -84,14 +88,20 @@ inline Reading read_own_evicted_ms(const std::string& proc_dir) {
         const std::string name = e->d_name;
         if (name.compare(0, 6, "stats_") != 0) continue;
         const std::string path = proc_dir + "/" + name + "/evicted_ms";
+        errno = 0;
         std::FILE* f = std::fopen(path.c_str(), "r");
-        if (f == nullptr) continue;   // this GPU has no counter file
+        if (f == nullptr) {
+            if (errno == ENOENT || errno == ENOTDIR) continue;   // this GPU has no counter file
+            bad = true;
+            break;
+        }
         char buf[64] = {0};
         const size_t got = std::fread(buf, 1, sizeof buf - 1, f);
         const bool err = std::ferror(f) != 0;
         std::fclose(f);
         int64_t ms = 0;
         if (err || !parse_evicted_ms(std::string(buf, got), ms)) { bad = true; break; }
+        if (ms > std::numeric_limits<int64_t>::max() - sum) { bad = true; break; }
         sum += ms;
         any = true;
     }
@@ -116,15 +126,18 @@ struct Result {
 template <class ReadFn, class NowFn, class SleepFn>
 Result settle(ReadFn read_fn, NowFn now_fn, SleepFn sleep_fn, double quiet_s, double cap_s, double poll_s) {
     Result r;
+    if (!std::isfinite(quiet_s) || !std::isfinite(cap_s) || !std::isfinite(poll_s)) return r;
     const Reading first = read_fn();
     if (first.kind != Reading::Ok) return r;
     const double t0 = now_fn();
+    if (!std::isfinite(t0)) return r;
     double last_move = t0;
     r.ms = first.ms;
     for (;;) {
         sleep_fn(poll_s);
         const Reading x = read_fn();
         const double t = now_fn();
+        if (!std::isfinite(t)) { r.why = Result::NoCounter; return r; }
         r.waited_s = t - t0;
         if (x.kind != Reading::Ok) { r.why = Result::NoCounter; return r; }
         if (x.ms != r.ms) { r.ms = x.ms; last_move = t; }
@@ -138,7 +151,7 @@ Result settle(ReadFn read_fn, NowFn now_fn, SleepFn sleep_fn, double quiet_s, do
 inline void settle_before_ready() {
 #if defined(__linux__)
     if (!kfd_settle_flag().load(std::memory_order_relaxed)) return;
-    if (const char* e = std::getenv("STRATA_NO_KFD_SETTLE"); e != nullptr && e[0] != '\0' && e[0] != '0') return;
+    if (const char* e = std::getenv("STRATA_NO_KFD_SETTLE"); e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0) return;
     const std::string dir = own_proc_dir();
     using clock = std::chrono::steady_clock;
     const auto base = clock::now();

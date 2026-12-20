@@ -114,8 +114,16 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
             if (r_base + lr < n_out) {
                 const uint8_t* p = weights + (size_t) (r_base + lr) * rbytes + blk_off;
                 if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) {
-                    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
-                    for (int u = lane; u < full_u32; u += 32) s_w[lr][u] = __ldg(p32 + u);
+                    const bool al4 = (((uintptr_t) p & 3u) == 0u);
+                    if (al4) {
+                        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
+                        for (int u = lane; u < full_u32; u += 32) s_w[lr][u] = __ldg(p32 + u);
+                    } else {
+                        for (int u = lane; u < full_u32; u += 32) {
+                            const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p + u * 4);
+                            s_w[lr][u] = (uint32_t) __ldg(p16) | ((uint32_t) __ldg(p16 + 1) << 16);
+                        }
+                    }
                 } else {
                     const bool al4 = (((uintptr_t) p & 3u) == 0u);
                     for (int u = lane; u < full_u32; u += 32) {

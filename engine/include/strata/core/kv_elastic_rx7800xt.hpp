@@ -25,6 +25,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -58,11 +60,27 @@ enum class KvGrowHoldMode : uint8_t {
 
 /// Parse `KV_GROW_HOLD` style environment value ("0", "1", "auto", nullptr).
 inline bool kv_grow_hold_from_env_str(const char* v, bool vmm_large_pages) noexcept {
-    if (v != nullptr && v[0] != '\0' && v[0] != 'a' && v[0] != 'A') {
-        if (std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0) return true;
-        if (std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0) return false;
-        return std::strtol(v, nullptr, 10) != 0;
-    }
+    if (v == nullptr) return vmm_large_pages;
+    while (*v != '\0' && std::isspace(static_cast<unsigned char>(*v))) ++v;
+    if (*v == '\0') return vmm_large_pages;
+    const char* end_s = v + std::strlen(v);
+    while (end_s > v && std::isspace(static_cast<unsigned char>(end_s[-1]))) --end_s;
+    const size_t len = static_cast<size_t>(end_s - v);
+    auto eq_ci = [&](const char* lit) noexcept -> bool {
+        const size_t n = std::strlen(lit);
+        if (len != n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::tolower(static_cast<unsigned char>(v[i])) != lit[i]) return false;
+        }
+        return true;
+    };
+    if (eq_ci("auto")) return vmm_large_pages;
+    if (eq_ci("true") || eq_ci("on") || eq_ci("yes")) return true;
+    if (eq_ci("false") || eq_ci("off") || eq_ci("no")) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (errno == 0 && end == end_s) return parsed != 0;
     return vmm_large_pages;
 }
 
@@ -105,7 +123,7 @@ public:
     ElasticChunkRange() = default;
     ElasticChunkRange(int64_t total_chunks, uint64_t granularity_bytes)
         : granularity_bytes_(granularity_bytes > 0 ? granularity_bytes : kRx7800XtVmm2MiBGranularity),
-          mapped_(static_cast<size_t>(std::max<int64_t>(0, total_chunks)), 0u) {}
+          mapped_(static_cast<size_t>((std::max<int64_t>)(0, total_chunks)), 0u) {}
 
     int64_t chunks() const noexcept { return static_cast<int64_t>(mapped_.size()); }
     uint64_t granularity_bytes() const noexcept { return granularity_bytes_; }
@@ -122,7 +140,10 @@ public:
     }
 
     uint64_t mapped_bytes() const noexcept {
-        return static_cast<uint64_t>(mapped_count()) * granularity_bytes_;
+        const uint64_t mc = static_cast<uint64_t>(mapped_count());
+        if (mc == 0u || granularity_bytes_ == 0u) return 0u;
+        const uint64_t kMax = (std::numeric_limits<uint64_t>::max)();
+        return (mc > kMax / granularity_bytes_) ? kMax : (mc * granularity_bytes_);
     }
 
     int64_t need(int64_t lo, int64_t hi) const noexcept {
@@ -365,11 +386,11 @@ public:
 
         // 4. Compute quantized target cell count, floored at initial 16K and clamped at OS ceiling.
         const int64_t step = (std::max<int64_t>)(cfg_.fit_step_cells, cfg_.step_cells);
-        int64_t target = kv_elastic_target(std::max<int64_t>(needed_cells, initial_effective_cells_), step);
+        int64_t target = kv_elastic_target((std::max<int64_t>)(needed_cells, initial_effective_cells_), step);
         bool clamped = false;
         if (target > ceiling_cells_) {
             target = ceiling_cells_;
-            clamped = true;
+            if (needed_cells > current_cells_ || needed_cells > ceiling_cells_) clamped = true;
         }
         if (needed_cells > ceiling_cells_) {
             clamped = true;
@@ -526,11 +547,25 @@ inline bool kv_dynamic_demotion_enabled() noexcept {
 #else
     auto env_true = [](const char* name) noexcept -> bool {
         const char* raw = std::getenv(name);
-        if (!raw || raw[0] == '\0') return false;
-        return std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 ||
-               std::strcmp(raw, "TRUE") == 0 || std::strcmp(raw, "on") == 0 ||
-               std::strcmp(raw, "ON") == 0 || std::strcmp(raw, "yes") == 0 ||
-               std::strcmp(raw, "YES") == 0;
+        if (!raw) return false;
+        while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+        if (*raw == '\0') return false;
+        const char* end_s = raw + std::strlen(raw);
+        while (end_s > raw && std::isspace(static_cast<unsigned char>(end_s[-1]))) --end_s;
+        const size_t len = static_cast<size_t>(end_s - raw);
+        auto eq_ci = [&](const char* lit) noexcept -> bool {
+            const size_t n = std::strlen(lit);
+            if (len != n) return false;
+            for (size_t i = 0; i < n; ++i) {
+                if (std::tolower(static_cast<unsigned char>(raw[i])) != lit[i]) return false;
+            }
+            return true;
+        };
+        if (eq_ci("1") || eq_ci("true") || eq_ci("on") || eq_ci("yes")) return true;
+        errno = 0;
+        char* ep = nullptr;
+        const long v = std::strtol(raw, &ep, 10);
+        return errno == 0 && ep == end_s && v != 0;
     };
     if (env_true("STRATA_KV_FP8") || env_true("STRATA_HC_Q8") || env_true("STRATA_ALLOW_SSD_KV_SPILL")) {
         return false;
@@ -786,7 +821,7 @@ private:
         plan.pinned_pages = pinned;
         const auto sat_mul = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
             if (a == 0ULL || b == 0ULL) return 0ULL;
-            if (a > std::numeric_limits<uint64_t>::max() / b) return std::numeric_limits<uint64_t>::max();
+            if (a > (std::numeric_limits<uint64_t>::max)() / b) return (std::numeric_limits<uint64_t>::max)();
             return a * b;
         };
         plan.hot_vram_bytes_after = sat_mul(static_cast<uint64_t>(hot), cfg_.bytes_per_page);

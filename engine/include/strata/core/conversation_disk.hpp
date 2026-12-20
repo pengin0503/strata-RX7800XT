@@ -76,7 +76,7 @@ struct ConversationDiskOptions {
     size_t checkpoints = 2;        // checkpoints written per conversation: deepest, chain root, then newest use
     bool compress = false;         // the floating-point parts through c-blosc2 (needs conversation_disk_can_compress)
     size_t stage_parts = 0;        // a layer split's later GPUs: each state is followed by theirs
-    size_t queue_budget = size_t{4096} << 20;  // RAM cap for async queued/in-flight writes (0: synchronous fallback)
+    size_t queue_budget = (sizeof(size_t) > 4) ? (size_t{4096} << 20) : SIZE_MAX;  // RAM cap for async queued/in-flight writes (0: synchronous fallback)
     int64_t min_tokens = 0;        // skip saving conversations shorter than this many tokens (0: no floor)
     std::function<void()> before_async_write;  // optional hook run on writer thread before serializing (e.g. park join)
     std::function<void(size_t tokens, const std::string& why, size_t written, double ms, size_t files,
@@ -150,6 +150,8 @@ public:
                uint64_t loop_tag = 0) const {
         if (!enabled_.load(std::memory_order_acquire)) return {};
         std::lock_guard<std::mutex> lk(mu_);
+        if (!enabled_.load(std::memory_order_relaxed)) return {};
+        static constexpr size_t kInvalidIndex = static_cast<size_t>(-1);
         Match best;
         // ties prefer the most recently written or restored file, then newer queued entries
         for (size_t i = entries_.size(); i-- > 0;) {
@@ -165,10 +167,10 @@ public:
         auto scan_meta = [&](const PendingMeta& m) {
             if (m.cvec != cvec || m.loop_tag != loop_tag) return;
             const int64_t n = conversation_prefix(m.live, prompt, images);
-            if (n > best.tokens || (n > 0 && n == best.tokens)) best = {0, n, true, {}, true, m.job_id};
+            if (n > best.tokens || (n > 0 && n == best.tokens)) best = {kInvalidIndex, n, true, {}, true, m.job_id};
             for (const auto& c : m.checkpoints) {
                 const int64_t k = conversation_prefix(c, prompt, images);
-                if (k > best.tokens || (k > 0 && k == best.tokens)) best = {0, k, false, {}, true, m.job_id};
+                if (k > best.tokens || (k > 0 && k == best.tokens)) best = {kInvalidIndex, k, false, {}, true, m.job_id};
             }
         };
         if (in_flight_.has_value()) scan_meta(*in_flight_);

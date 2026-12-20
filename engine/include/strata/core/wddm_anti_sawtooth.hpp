@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
@@ -35,12 +36,13 @@ inline int wddm_anti_sawtooth_reserve_mib(bool reserve_given, int cur_reserve_mi
     if (reserve_given) return cur_reserve_mib;
     const char* raw = reserve_env != nullptr ? reserve_env : std::getenv("STRATA_WDDM_ANTI_SAWTOOTH_RESERVE_MIB");
     int target = kWddmAntiSawtoothDefaultReserveMib;
-    if (raw != nullptr && raw[0] != '\0') {
+    if (raw != nullptr && raw[0] != '\0' && static_cast<unsigned char>(raw[0]) > 0x20u) {
         char* end = nullptr;
+        errno = 0;
         const long v = std::strtol(raw, &end, 10);
-        if (end != raw && *end == '\0') {
-            target = (int) std::max<long>(kWddmAntiSawtoothMinReserveMib,
-                                          std::min<long>(kWddmAntiSawtoothMaxReserveMib, v));
+        if (errno == 0 && end != raw && *end == '\0') {
+            target = (int) (std::max<long>)(kWddmAntiSawtoothMinReserveMib,
+                                            (std::min<long>)(kWddmAntiSawtoothMaxReserveMib, v));
         }
     }
     return cur_reserve_mib > target ? cur_reserve_mib : target;
@@ -71,7 +73,7 @@ public:
     void on_alloc(uint64_t alloc_bytes) noexcept {
         if (alloc_bytes == 0) return;
         std::lock_guard<std::mutex> lk(mu_);
-        const uint64_t consumed = std::min(pending_reclaim_bytes_, alloc_bytes);
+        const uint64_t consumed = (std::min)(pending_reclaim_bytes_, alloc_bytes);
         pending_reclaim_bytes_ -= consumed;
     }
 
@@ -82,7 +84,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (has_last_usage_ && current_usage_bytes < last_usage_bytes_) {
             const uint64_t dropped = last_usage_bytes_ - current_usage_bytes;
-            pending_reclaim_bytes_ -= std::min(pending_reclaim_bytes_, dropped);
+            pending_reclaim_bytes_ -= (std::min)(pending_reclaim_bytes_, dropped);
         }
         last_usage_bytes_ = current_usage_bytes;
         has_last_usage_ = true;

@@ -717,21 +717,26 @@ __device__ __forceinline__ bool grid_barrier_bounded(unsigned* bar, unsigned nbl
     __shared__ int ok;
     __syncthreads();
     if (threadIdx.x == 0) {
-        volatile unsigned* gen = bar + 1;
-        const unsigned g = *gen;
-        __threadfence();
         int done = 1;
-        if (atomicAdd(bar, 1u) == nblocks - 1) {
-            atomicExch(bar, 0u);
-            __threadfence();
-            atomicAdd(bar + 1, 1u);
+        if (__hip_atomic_load(bar + 2, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != 0u) {
+            done = 0;
         } else {
-            uint32_t iter = 0;
-            while (*gen == g) {
-                __builtin_amdgcn_s_sleep(1);
-                if (rdna3_spin_expired(t0, iter, nullptr, 1u)) {
-                    done = 0;
-                    break;
+            const unsigned g = __hip_atomic_load(bar + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+            __threadfence();
+            if (atomicAdd(bar, 1u) == nblocks - 1) {
+                atomicExch(bar, 0u);
+                __threadfence();
+                __hip_atomic_fetch_add(bar + 1, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            } else {
+                uint32_t iter = 0;
+                while (__hip_atomic_load(bar + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == g) {
+                    __builtin_amdgcn_s_sleep(1);
+                    if (rdna3_spin_expired(t0, iter, nullptr, 1u) ||
+                        __hip_atomic_load(bar + 2, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != 0u) {
+                        __hip_atomic_store(bar + 2, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                        done = 0;
+                        break;
+                    }
                 }
             }
         }
@@ -1620,7 +1625,7 @@ void rdna_gr_init() {
     if (g_gr_bar[dev].load(std::memory_order_acquire) != nullptr) return;
     unsigned* bar = nullptr;
     if (cudaMalloc((void**) &bar, 64) == cudaSuccess) {
-        if (cudaMemset(bar, 0, 64) == cudaSuccess) {
+        if (cudaMemset(bar, 0, 64) == cudaSuccess && cudaStreamSynchronize(nullptr) == cudaSuccess) {
             unsigned* expected = nullptr;
             if (!g_gr_bar[dev].compare_exchange_strong(expected, bar, std::memory_order_release, std::memory_order_relaxed)) {
                 cudaFree(bar);

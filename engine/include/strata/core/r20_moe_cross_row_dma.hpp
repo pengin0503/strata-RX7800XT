@@ -32,7 +32,7 @@ inline constexpr uint32_t kDefaultTopK = 8;
 inline constexpr uint32_t kDefaultNumLayers = 40;
 inline constexpr uint32_t kMaxSpecWindow = 16;
 inline constexpr uint32_t kMaxRingStages = 4;
-inline constexpr uint32_t kInvalidSlot = std::numeric_limits<uint32_t>::max();
+inline constexpr uint32_t kInvalidSlot = (std::numeric_limits<uint32_t>::max)();
 inline constexpr uint64_t kInvalidEventId = 0;
 
 // Post-R18 baseline routed MoE traffic: 378,404,864 B/token across 40 layers x top-8.
@@ -72,7 +72,7 @@ struct MoeCrossRowDmaConfig {
                dma_ring_stages <= kMaxRingStages &&
                max_cold_per_stage > 0 &&
                bytes_per_expert > 0 &&
-               pcie_h2d_gbps > 0.0;
+               std::isfinite(pcie_h2d_gbps) && pcie_h2d_gbps > 0.0;
     }
 };
 
@@ -125,20 +125,27 @@ struct CrossRowDedupPlan {
     DeduplicationStats stats{};
 
     [[nodiscard]] uint16_t gather_index(uint32_t row, uint32_t slot) const noexcept {
-        return inverse_gather[static_cast<size_t>(row) * top_k + slot];
+        if (!valid || row >= window_rows || slot >= top_k) return (std::numeric_limits<uint16_t>::max)();
+        const size_t idx = static_cast<size_t>(row) * static_cast<size_t>(top_k) + static_cast<size_t>(slot);
+        return idx < inverse_gather.size() ? inverse_gather[idx] : (std::numeric_limits<uint16_t>::max)();
     }
 
     [[nodiscard]] uint16_t reconstruct_expert(uint32_t row, uint32_t slot) const noexcept {
-        return unique_experts[gather_index(row, slot)];
+        const uint16_t g = gather_index(row, slot);
+        return g < unique_experts.size() ? unique_experts[g] : (std::numeric_limits<uint16_t>::max)();
     }
 
     [[nodiscard]] std::span<const RowSlotRef> occurrences_for_unique(
         uint32_t unique_idx) const noexcept {
-        if (unique_idx >= unique_experts.size()) {
+        if (unique_idx >= unique_experts.size() ||
+            static_cast<size_t>(unique_idx) + 1u >= unique_offsets.size()) {
             return {};
         }
         const uint32_t begin = unique_offsets[unique_idx];
         const uint32_t end = unique_offsets[unique_idx + 1];
+        if (begin > end || end > unique_row_slots.size()) {
+            return {};
+        }
         return std::span<const RowSlotRef>(unique_row_slots.data() + begin, end - begin);
     }
 };
@@ -159,12 +166,22 @@ struct CrossRowDedupPlan {
     plan.top_k = top_k;
 
     if (window_rows == 0 || top_k == 0 || num_experts == 0 ||
-        num_experts > kDefaultNumExperts) {
+        num_experts > kDefaultNumExperts ||
+        window_rows > (std::numeric_limits<uint16_t>::max)() ||
+        top_k > (std::numeric_limits<uint16_t>::max)()) {
         return plan;
     }
 
-    const size_t total_entries = static_cast<size_t>(window_rows) * static_cast<size_t>(top_k);
+    const uint64_t total_entries_u64 = static_cast<uint64_t>(window_rows) * static_cast<uint64_t>(top_k);
+    if (total_entries_u64 > (std::numeric_limits<uint32_t>::max)() ||
+        total_entries_u64 > (std::numeric_limits<size_t>::max)()) {
+        return plan;
+    }
+    const size_t total_entries = static_cast<size_t>(total_entries_u64);
     if (routing_expert_ids.size() != total_entries) {
+        return plan;
+    }
+    if (bytes_per_expert > 0 && total_entries_u64 > (std::numeric_limits<uint64_t>::max)() / bytes_per_expert) {
         return plan;
     }
 
@@ -265,7 +282,7 @@ public:
         const uint32_t n = static_cast<uint32_t>(
             std::min<size_t>(activation_counts.size(), kDefaultNumExperts));
         table.num_experts_ = n;
-        table.hot_capacity_ = std::min(hot_slot_capacity, n);
+        table.hot_capacity_ = (std::min)(hot_slot_capacity, n);
 
         std::vector<uint16_t> order(n);
         for (uint32_t i = 0; i < n; ++i) {
@@ -298,6 +315,10 @@ public:
             return kInvalidSlot;
         }
         return mall_slot_by_expert_[expert_id];
+    }
+
+    [[nodiscard]] uint32_t num_experts() const noexcept {
+        return num_experts_;
     }
 
     [[nodiscard]] uint32_t hot_count() const noexcept {
@@ -461,6 +482,10 @@ public:
         uint32_t cold_slot_cursor = 0;
         for (size_t u = 0; u < dedup_plan.unique_experts.size(); ++u) {
             const uint16_t eid = dedup_plan.unique_experts[u];
+            if (eid >= residency.num_experts()) {
+                sched.valid = false;
+                return sched;
+            }
             const uint16_t uidx = static_cast<uint16_t>(u);
             if (residency.is_hot(eid)) {
                 sched.hot_dispatches.push_back(HotExpertDispatch{
@@ -469,6 +494,12 @@ public:
                     residency.mall_slot(eid),
                 });
             } else {
+                constexpr uint64_t kMaxU64 = (std::numeric_limits<uint64_t>::max)();
+                if (config_.bytes_per_expert > kMaxU64 - sched.cold_transfer_bytes ||
+                    (cold_slot_cursor > 0 && config_.bytes_per_expert > kMaxU64 / static_cast<uint64_t>(cold_slot_cursor))) {
+                    sched.valid = false;
+                    return sched;
+                }
                 const uint64_t offset =
                     static_cast<uint64_t>(cold_slot_cursor) * config_.bytes_per_expert;
                 sched.cold_dma_ops.push_back(ColdExpertDmaOp{
@@ -536,16 +567,23 @@ public:
         const LayerDmaSchedule& schedule,
         double overlap_compute_us) const noexcept {
         DmaOverlapEstimate est{};
-        est.overlap_compute_us = std::max(0.0, overlap_compute_us);
-        if (schedule.cold_transfer_bytes == 0 || config_.pcie_h2d_gbps <= 0.0) {
+        est.overlap_compute_us = (std::isfinite(overlap_compute_us) && overlap_compute_us > 0.0)
+            ? overlap_compute_us : 0.0;
+        const double denom = config_.pcie_h2d_gbps * 1000.0;
+        if (schedule.cold_transfer_bytes == 0 || !std::isfinite(denom) || denom <= 0.0) {
             est.dma_time_us = 0.0;
             est.exposed_dma_stall_us = 0.0;
             est.hidden_dma_ratio = 1.0;
             return est;
         }
         // bytes / (GB/s * 1e9 B/s) * 1e6 us/s = bytes / (GB/s * 1e3)
-        est.dma_time_us =
-            static_cast<double>(schedule.cold_transfer_bytes) / (config_.pcie_h2d_gbps * 1000.0);
+        est.dma_time_us = static_cast<double>(schedule.cold_transfer_bytes) / denom;
+        if (!std::isfinite(est.dma_time_us)) {
+            est.dma_time_us = 0.0;
+            est.exposed_dma_stall_us = 0.0;
+            est.hidden_dma_ratio = 0.0;
+            return est;
+        }
 
         if (!config_.enable_async_h2d_dma ||
             schedule.overlap_phase == OverlapComputePhase::kNone) {
@@ -554,7 +592,7 @@ public:
             return est;
         }
 
-        est.exposed_dma_stall_us = std::max(0.0, est.dma_time_us - est.overlap_compute_us);
+        est.exposed_dma_stall_us = (std::max)(0.0, est.dma_time_us - est.overlap_compute_us);
         const double hidden = est.dma_time_us - est.exposed_dma_stall_us;
         est.hidden_dma_ratio = est.dma_time_us > 0.0 ? (hidden / est.dma_time_us) : 1.0;
         return est;

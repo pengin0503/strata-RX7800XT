@@ -403,6 +403,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
     const uint64_t total = (want + g - 1) / g * g;
     const uint64_t seg_u = ((uint64_t) seg_req_ + g - 1) / g * g;
     if (total == 0 || seg_u == 0 || total > (std::numeric_limits<size_t>::max)() ||
+        total > (uint64_t) (std::numeric_limits<int64_t>::max)() ||
         seg_u > (uint64_t) (std::numeric_limits<int64_t>::max)()) {
         err = "ExpertCache: segmented cache size overflow";
         return false;
@@ -506,7 +507,8 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     }
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
     auto refused = [](const char* call, int64_t seg) {
-        return ec_test::refuse_segment_call != nullptr && ec_test::refuse_segment_call(call, seg);
+        auto fn = ec_test::refuse_segment_call;
+        return fn != nullptr && fn(call, seg);
     };
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
         const CUdeviceptr p = seg_va(va, (size_t) i, seg_);

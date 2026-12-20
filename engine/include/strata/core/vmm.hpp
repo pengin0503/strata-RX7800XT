@@ -90,7 +90,7 @@ public:
             bits_ = 0;
             return;
         }
-        const std::size_t nwords = static_cast<std::size_t>((num_bits + 63) >> 6);
+        const std::size_t nwords = static_cast<std::size_t>((static_cast<uint64_t>(num_bits) + 63ull) >> 6);
         words_.assign(nwords, 0ull);
         bits_ = num_bits;
     }
@@ -186,7 +186,7 @@ public:
         int64_t run = -1;
         int64_t i = r.lo;
         while (i < r.hi) {
-            if ((i & 63) == 0 && i + 64 <= r.hi) {
+            if ((i & 63) == 0 && r.hi - i >= 64) {
                 const uint64_t w = words_[static_cast<std::size_t>(i >> 6)];
                 if (w == ~uint64_t{0}) {
                     if (run >= 0) {
@@ -244,7 +244,7 @@ public:
     bool reserve(uint64_t bytes);
     /// Unmaps and frees every chunk, then the addresses.
     void release();
-    uint8_t* base() const { return (uint8_t*) (uintptr_t) base_; }
+    uint8_t* base() const { return (uint8_t*) (std::uintptr_t) base_; }
     int64_t chunks() const { return (int64_t) h_.size(); }
     bool mapped(int64_t i) const { return i >= 0 && i < chunks() && h_[(std::size_t) i] != 0; }
     int64_t mapped_count() const { return mapped_count_; }
@@ -306,14 +306,18 @@ template <class Give> int64_t VmmRange::unmap_range(int64_t lo, int64_t hi, Give
     vmm_detail::for_each_mapped_run(h_.data(), r.lo, r.hi, [&](int64_t run_lo, int64_t run_hi) {
         const int64_t run_len = run_hi - run_lo;
         if (run_len > 1 && unmap_contiguous_va(run_lo, run_hi)) {
+            std::vector<VmmChunk> released;
+            released.reserve(static_cast<std::size_t>(run_len));
             for (int64_t i = run_lo; i < run_hi; ++i) {
-                const VmmChunk h = h_[static_cast<std::size_t>(i)];
+                released.push_back(h_[static_cast<std::size_t>(i)]);
                 h_[static_cast<std::size_t>(i)] = 0;
-                give(h);
             }
             access_bits_.clear_range(run_lo, run_hi);
             mapped_count_ = mapped_count_ >= run_len ? (mapped_count_ - run_len) : 0;
             count += run_len;
+            for (VmmChunk h : released) {
+                give(h);
+            }
             return;
         }
         for (int64_t i = run_lo; i < run_hi; ++i) {

@@ -115,7 +115,7 @@ route_prior_k(const float* __restrict__ logits, const int32_t* __restrict__ res,
         const int e = lane + 32 * i;
         const float raw = p[i];
         const float score = (isfinite(raw) && finite_lambda) ? (raw + (res[e] >= 0 ? lambda : 0.0f)) : -INFINITY;
-        s[i] = isfinite(score) ? score : -INFINITY;
+        s[i] = isfinite(score) ? score : ((isfinite(raw) && finite_lambda && !signbit(score)) ? 3.402823466e+38f : -INFINITY);
         p[i] = (isfinite(raw) && finite_mx) ? expf(raw - mx) : 0.0f;
     }
     float sel_p = 0.0f, sel_sum = 0.0f;
@@ -161,7 +161,12 @@ route_prior_k(const float* __restrict__ logits, const int32_t* __restrict__ res,
 void route_prior_top10(const float* logits, const int32_t* res_layer, float lambda, int32_t* ids, float* weights,
                        int n_tok, void* stream) {
     if (n_tok <= 0 || !logits || !res_layer || !ids || !weights || !std::isfinite(lambda)) return;
-    route_prior_k<<<n_tok, kRoutePriorThreads, 0, (cudaStream_t) stream>>>(logits, res_layer, lambda, ids, weights);
+    route_prior_k<<<(unsigned) n_tok, kRoutePriorThreads, 0, (cudaStream_t) stream>>>(logits, res_layer, lambda, ids, weights);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "route_prior_top10 launch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 }  // namespace strata::kernels

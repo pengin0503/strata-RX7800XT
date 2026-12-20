@@ -407,6 +407,10 @@ bool read_copy_run(PackCursor& file, uint64_t off, uint8_t* dst, size_t bytes,
             return false;
         }
         const int fd = ::fileno(file.f);
+        if (fd < 0) {
+            err = std::string(what) + ": invalid file descriptor";
+            return false;
+        }
         size_t done = 0;
         while (done < bytes) {
             const ssize_t got = ::pread(fd, dst + done, bytes - done, (off_t)(off + done));
@@ -758,6 +762,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // A retry may target the very same arena: exposing the old table
     // after a failed partial upload would be just as unsafe as the new one.
     table_.clear();
+    owned_dev_.clear();
     report_ = {};
     pack_dir_.clear();
     pack_dir_.shrink_to_fit();
@@ -1123,19 +1128,21 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 // 128 KiB WILLNEED step. No skipped bytes or index holes.
                 constexpr uint64_t step = 128ull << 10;
                 const int fd = fileno(cur->f);
-                uint64_t advised = 0, start = 0, span = 0;
-                for (size_t j = row_i; j < rows.size() && advised < prefault_budget; ++j) {
-                    if (rows[j].file != r.file || skipped[j] || rows[j].src_bytes == 0) continue;
-                    const uint64_t take = std::min(rows[j].src_bytes, prefault_budget - advised);
-                    if (span && (start + span != rows[j].src_off || span >= step || take > step - span)) {
-                        strata::platform::advise_willneed(fd, start, span);
-                        span = 0;
+                if (fd >= 0) {
+                    uint64_t advised = 0, start = 0, span = 0;
+                    for (size_t j = row_i; j < rows.size() && advised < prefault_budget; ++j) {
+                        if (rows[j].file != r.file || skipped[j] || rows[j].src_bytes == 0) continue;
+                        const uint64_t take = (std::min)(rows[j].src_bytes, prefault_budget - advised);
+                        if (span && (start + span != rows[j].src_off || span >= step || take > step - span)) {
+                            strata::platform::advise_willneed(fd, start, span);
+                            span = 0;
+                        }
+                        if (!span) start = rows[j].src_off;
+                        span += take;
+                        advised += take;
                     }
-                    if (!span) start = rows[j].src_off;
-                    span += take;
-                    advised += take;
+                    if (span) strata::platform::advise_willneed(fd, start, span);
                 }
-                if (span) strata::platform::advise_willneed(fd, start, span);
             }
 #endif
         }
@@ -1483,7 +1490,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         err = "STRATA_HC_REQ8: upload failed";
         return false;
     }
-    (void) dev_guard.release();
+    owned_dev_.emplace_back(dev_guard.release(), [](void* p) { if (p) (void) cudaFree(p); });
     for (const auto& pc : todo) {
         pc.w->data = pc.codes;
         pc.w->q8_scale = pc.scales;

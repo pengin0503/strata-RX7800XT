@@ -80,11 +80,15 @@ public:
     OnlineRouterHotsetTracker(OnlineHotsetConfig config, bool enabled_override)
         : config_(config),
           enabled_(enabled_override),
-          total_experts_(static_cast<std::size_t>(config.num_layers) * config.experts_per_layer),
+          total_experts_(checked_total_experts(config.num_layers, config.experts_per_layer)),
           ewma_hotness_(total_experts_, 0.0),
           last_update_token_(total_experts_, 0),
           in_vram_(total_experts_, 0),
-          vram_experts_per_layer_(config.num_layers, 0) {
+          vram_experts_per_layer_(total_experts_ > 0 ? config.num_layers : 0U, 0) {
+        if (total_experts_ == 0) {
+            config_.num_layers = 0U;
+            config_.experts_per_layer = 0U;
+        }
         init_decay_lut();
         init_default_placement();
     }
@@ -99,11 +103,15 @@ public:
     uint64_t decode_stalls() const noexcept { return decode_stalls_; }
 
     bool is_expert_in_vram(uint32_t layer_id, uint32_t expert_id) const noexcept {
-        return in_vram_[flat_index(layer_id, expert_id)] != 0;
+        if (layer_id >= config_.num_layers || expert_id >= config_.experts_per_layer) return false;
+        const std::size_t idx = flat_index(layer_id, expert_id);
+        return idx < in_vram_.size() && in_vram_[idx] != 0;
     }
 
     double current_hotness(uint32_t layer_id, uint32_t expert_id) const noexcept {
-        return decayed_hotness_by_index(flat_index(layer_id, expert_id), current_token_);
+        if (layer_id >= config_.num_layers || expert_id >= config_.experts_per_layer) return 0.0;
+        const std::size_t idx = flat_index(layer_id, expert_id);
+        return (idx < ewma_hotness_.size()) ? decayed_hotness_by_index(idx, current_token_) : 0.0;
     }
 
     void record_activation(uint32_t layer_id, uint32_t expert_id, double gate_weight = 1.0) noexcept {
@@ -111,7 +119,7 @@ public:
         const std::size_t idx = flat_index(layer_id, expert_id);
         if (idx >= ewma_hotness_.size()) return;
         const double alpha = std::isfinite(config_.ewma_alpha) ? std::clamp(config_.ewma_alpha, 0.001, 0.999) : 0.14;
-        const double gw = std::isfinite(gate_weight) ? std::max(0.0, gate_weight) : 0.0;
+        const double gw = std::isfinite(gate_weight) ? (std::max)(0.0, gate_weight) : 0.0;
         ewma_hotness_[idx] = decayed_hotness_by_index(idx, current_token_) + alpha * gw;
         last_update_token_[idx] = current_token_;
     }
@@ -127,10 +135,11 @@ public:
         std::vector<std::pair<uint32_t, uint32_t>> touched_cpu_candidates;
         touched_cpu_candidates.reserve(static_cast<std::size_t>(config_.num_layers) * kQwen4TopK);
 
-        const uint32_t layer_limit = std::min<uint32_t>(
-            config_.num_layers, static_cast<uint32_t>(activated_per_layer.size()));
+        const std::size_t layer_limit = (std::min)(
+            static_cast<std::size_t>(config_.num_layers), activated_per_layer.size());
 
-        for (uint32_t layer = 0; layer < layer_limit; ++layer) {
+        for (std::size_t layer_sz = 0; layer_sz < layer_limit; ++layer_sz) {
+            const uint32_t layer = static_cast<uint32_t>(layer_sz);
             for (uint32_t expert_id : activated_per_layer[layer]) {
                 if (expert_id >= config_.experts_per_layer) continue;
                 if (is_expert_in_vram(layer, expert_id)) {
@@ -174,7 +183,7 @@ public:
             const double promote_h = best_cpu_hotness[layer];
 
             uint32_t coldest_vram_id = 0;
-            double coldest_vram_h = std::numeric_limits<double>::max();
+            double coldest_vram_h = (std::numeric_limits<double>::max)();
             bool found_vram = false;
             const std::size_t base_idx = static_cast<std::size_t>(layer) * config_.experts_per_layer;
             for (uint32_t e = 0; e < config_.experts_per_layer; ++e) {
@@ -188,7 +197,11 @@ public:
             }
             if (!found_vram) continue;
 
-            const double ratio = promote_h / std::max(coldest_vram_h, config_.min_baseline_hotness);
+            const double min_base =
+                (std::isfinite(config_.min_baseline_hotness) && config_.min_baseline_hotness >= 1e-9)
+                    ? config_.min_baseline_hotness
+                    : 1e-9;
+            const double ratio = promote_h / (std::max)(coldest_vram_h, min_base);
             if (ratio >= config_.hysteresis_ratio) {
                 AsyncDmaSwapOp op{layer, static_cast<uint32_t>(promote_id), coldest_vram_id,
                                   config_.expert_size_mib, promote_h, coldest_vram_h, ratio, true};
@@ -204,7 +217,7 @@ public:
                   });
 
         const std::size_t num_to_schedule =
-            std::min<std::size_t>(candidates.size(), config_.max_swaps_per_token);
+            (std::min)(candidates.size(), static_cast<std::size_t>(config_.max_swaps_per_token));
 
         inflight_swaps_.clear();
         for (std::size_t i = 0; i < num_to_schedule; ++i) {
@@ -212,7 +225,7 @@ public:
             inflight_swaps_.push_back(candidates[i].op);
         }
 
-        max_swaps_observed_per_token_ = std::max(
+        max_swaps_observed_per_token_ = (std::max)(
             max_swaps_observed_per_token_, static_cast<uint32_t>(plan.scheduled_swaps.size()));
         plan.current_vram_mib = current_vram_mib_;
         return plan;
@@ -220,6 +233,14 @@ public:
 
 private:
     static constexpr std::size_t kDecayLutSize = 512;
+
+    static std::size_t checked_total_experts(uint32_t layers, uint32_t experts) noexcept {
+        if (layers == 0 || experts == 0) return 0;
+        const std::size_t l = static_cast<std::size_t>(layers);
+        const std::size_t e = static_cast<std::size_t>(experts);
+        if (l > (std::numeric_limits<std::size_t>::max)() / e) return 0;
+        return l * e;
+    }
 
     std::size_t flat_index(uint32_t layer_id, uint32_t expert_id) const noexcept {
         return static_cast<std::size_t>(layer_id) * config_.experts_per_layer + expert_id;
@@ -247,20 +268,30 @@ private:
     }
 
     void init_default_placement() {
-        const double available_mib =
-            std::max(0.0, config_.safe_vram_cap_mib - config_.base_vram_overhead_mib);
+        const double safe_cap = (std::isfinite(config_.safe_vram_cap_mib) && config_.safe_vram_cap_mib > 0.0)
+                                    ? config_.safe_vram_cap_mib
+                                    : 0.0;
+        const double base_overhead = (std::isfinite(config_.base_vram_overhead_mib) && config_.base_vram_overhead_mib > 0.0)
+                                         ? config_.base_vram_overhead_mib
+                                         : 0.0;
+        const double expert_sz = (std::isfinite(config_.expert_size_mib) && config_.expert_size_mib > 0.0)
+                                     ? config_.expert_size_mib
+                                     : 0.0;
+        const double available_mib = (std::max)(0.0, safe_cap - base_overhead);
         uint32_t max_total_vram_experts = 0U;
-        if (config_.expert_size_mib > 0.0 && std::isfinite(config_.expert_size_mib)) {
-            const double raw_cnt = std::floor(available_mib / config_.expert_size_mib);
+        if (expert_sz > 0.0) {
+            const double raw_cnt = std::floor(available_mib / expert_sz);
             if (std::isfinite(raw_cnt) && raw_cnt > 0.0) {
-                const double cap_all = static_cast<double>(config_.num_layers) * static_cast<double>(config_.experts_per_layer);
-                max_total_vram_experts = static_cast<uint32_t>(std::min(raw_cnt, cap_all));
+                const double cap_all = (std::min)(
+                    static_cast<double>(config_.num_layers) * static_cast<double>(config_.experts_per_layer),
+                    static_cast<double>((std::numeric_limits<uint32_t>::max)()));
+                max_total_vram_experts = static_cast<uint32_t>((std::min)(raw_cnt, cap_all));
             }
         }
         const uint32_t max_per_layer =
             (config_.num_layers > 0) ? (max_total_vram_experts / config_.num_layers) : 0U;
-        const uint32_t pinned_per_layer = std::min({
-            config_.initial_vram_experts_per_layer, config_.experts_per_layer, max_per_layer});
+        const uint32_t pinned_per_layer = (std::min)(
+            config_.initial_vram_experts_per_layer, (std::min)(config_.experts_per_layer, max_per_layer));
 
         for (uint32_t layer = 0; layer < config_.num_layers; ++layer) {
             const std::size_t base_idx = static_cast<std::size_t>(layer) * config_.experts_per_layer;
@@ -268,8 +299,7 @@ private:
             vram_experts_per_layer_[layer] = pinned_per_layer;
         }
         const uint64_t total_pinned = static_cast<uint64_t>(config_.num_layers) * pinned_per_layer;
-        current_vram_mib_ = config_.base_vram_overhead_mib +
-                            static_cast<double>(total_pinned) * config_.expert_size_mib;
+        current_vram_mib_ = base_overhead + static_cast<double>(total_pinned) * expert_sz;
         peak_vram_mib_ = current_vram_mib_;
     }
 
@@ -341,8 +371,14 @@ inline WorkloadShiftSimResult run_two_phase_workload_shift_simulation(
 
     const uint32_t num_layers = sim_cfg.tracker_config.num_layers;
     const uint32_t experts_per_layer = sim_cfg.tracker_config.experts_per_layer;
-    const uint32_t top_k = std::min(sim_cfg.top_k, experts_per_layer);
-    const uint32_t hot_count = std::min(sim_cfg.hotset_size_per_layer, experts_per_layer / 2);
+    const uint32_t top_k = (std::min)(sim_cfg.top_k, experts_per_layer);
+    const uint32_t hot_count = (std::min)(sim_cfg.hotset_size_per_layer, experts_per_layer / 2);
+    if (num_layers == 0 || experts_per_layer == 0 || top_k == 0) {
+        WorkloadShiftSimResult res{};
+        res.peak_vram_mib = online_tracker.peak_vram_mib();
+        res.vram_cap_violated = !(res.peak_vram_mib <= sim_cfg.tracker_config.safe_vram_cap_mib + 1e-6);
+        return res;
+    }
 
     std::mt19937_64 rng(sim_cfg.rng_seed);
     std::uniform_real_distribution<double> u01(0.0, 1.0);
@@ -351,17 +387,19 @@ inline WorkloadShiftSimResult run_two_phase_workload_shift_simulation(
     auto generate_token_activations = [&](bool is_phase2_code) {
         std::vector<std::vector<uint32_t>> acts(num_layers);
         const uint32_t hot_offset = is_phase2_code ? (experts_per_layer / 2) : 0U;
-        std::uniform_int_distribution<uint32_t> hot_dist(hot_offset, hot_offset + hot_count - 1);
+        std::uniform_int_distribution<uint32_t> hot_dist(
+            hot_offset, (hot_count > 0) ? (hot_offset + hot_count - 1) : hot_offset);
 
+        std::vector<uint8_t> chosen(experts_per_layer, 0);
         for (uint32_t layer = 0; layer < num_layers; ++layer) {
             auto& row = acts[layer];
             row.reserve(top_k);
-            uint8_t chosen[256] = {};
+            std::fill(chosen.begin(), chosen.end(), uint8_t{0});
             while (row.size() < top_k) {
-                uint32_t cand = (u01(rng) < sim_cfg.hotset_selection_prob && row.size() < hot_count)
+                uint32_t cand = (hot_count > 0 && u01(rng) < sim_cfg.hotset_selection_prob && row.size() < hot_count)
                                     ? hot_dist(rng)
                                     : uniform_expert(rng);
-                if (cand < 256 && chosen[cand] == 0) {
+                if (cand < experts_per_layer && chosen[cand] == 0) {
                     chosen[cand] = 1;
                     row.push_back(cand);
                 }
@@ -421,7 +459,7 @@ inline WorkloadShiftSimResult run_two_phase_workload_shift_simulation(
     res.max_swaps_observed_per_token = online_tracker.max_swaps_observed_per_token();
     res.decode_stalls = online_tracker.decode_stalls();
     res.peak_vram_mib = online_tracker.peak_vram_mib();
-    res.vram_cap_violated = (res.peak_vram_mib > sim_cfg.tracker_config.safe_vram_cap_mib + 1e-6);
+    res.vram_cap_violated = !(res.peak_vram_mib <= sim_cfg.tracker_config.safe_vram_cap_mib + 1e-6);
     return res;
 }
 

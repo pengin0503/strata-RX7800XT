@@ -96,19 +96,28 @@ bool side_of(const SForm& f, int64_t n_in, const uint8_t* x80, const uint8_t* x8
     } else {
         return false;
     }
+    if (!codes || !scales || (f.has_offset && !off)) return false;
+    if (out->kind == SideQ8K) {
+        if (!x8k || (n_in % 256) != 0) return false;
+    } else {
+        if (!x80) return false;
+        if (out->kind == SideS2 && (n_in % 64) != 0) return false;
+        if (out->kind == SideQ80 && (n_in % 32) != 0) return false;
+    }
+    if (f.group_elems <= 0 || f.group_elems > (1 << 30)) return false;
     out->code_bits = f.code_bits;
     out->bias = f.code_bias;
     out->codebook = (int) f.codebook;
     out->group_shift = 0;
     while ((1 << out->group_shift) < f.group_elems) ++out->group_shift;
     if ((1 << out->group_shift) != f.group_elems) return false;
+    if (out->kind != SideS2 && (n_in % f.group_elems) != 0) return false;
     out->has_offset = f.has_offset ? 1 : 0;
     out->codes = codes;
     out->scales = scales;
     out->off = off;
     out->x80 = x80;
     out->x8k = x8k;
-    (void) n_in;
     return true;
 }
 
@@ -118,7 +127,7 @@ bool s_gemv_pair_silu(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& 
                       const float* scales_g, const float* off_g, const SForm& form_u, const uint8_t* codes_u,
                       const float* scales_u, const float* off_u, float* out, int64_t n_in, int64_t n_out,
                       int threads_per_row, int swilu_kind, void* stream) {
-    if (n_in <= 0 || n_out <= 0) return false;
+    if (n_in <= 0 || n_out <= 0 || !out) return false;
     // the S2 row's tree is shaped by `threads_per_row`; the standalone kernel takes any tpr, but this
     // warp-per-pair form reproduces it only at 32 (the engine's TPR is 32 everywhere).
     if (threads_per_row != 32) return false;

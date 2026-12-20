@@ -2,6 +2,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <limits>
 
 namespace strata::core {
 
@@ -13,12 +14,17 @@ struct ExpertPlanToken {
     int64_t width;
     int shift;
     bool single;
-    ExpertPlanToken(int64_t k, int64_t entries)
-        : width(k), shift(std::has_single_bit(uint64_t(k)) ? std::countr_zero(uint64_t(k)) : -1),
-          single(k == entries) {}
-    int32_t operator()(int32_t row) const {
+    ExpertPlanToken(std::int64_t k, std::int64_t entries)
+        : width(k),
+          shift((k > 0 && k <= std::numeric_limits<std::int32_t>::max() &&
+                 std::has_single_bit(static_cast<std::uint64_t>(k)))
+                    ? std::countr_zero(static_cast<std::uint64_t>(k))
+                    : -1),
+          single(k > 0 && k == entries) {}
+    std::int32_t operator()(std::int32_t row) const {
         if (single) return 0;
-        return shift >= 0 ? row >> shift : int32_t(row / width);
+        if (width <= 0) return 0;
+        return (shift >= 0 && shift < 32 && row >= 0) ? (row >> shift) : static_cast<std::int32_t>(row / width);
     }
 };
 

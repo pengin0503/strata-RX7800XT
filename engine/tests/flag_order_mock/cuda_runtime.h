@@ -2,7 +2,7 @@
 #include <deque>
 #include <functional>
 using cudaError_t = int;
-constexpr int cudaSuccess = 0, cudaErrorLaunchFailure = 1;
+constexpr int cudaSuccess = 0, cudaErrorLaunchFailure = 1, cudaErrorInvalidValue = 2;
 struct MockStream {
     std::deque<std::function<void()>> queue;
     unsigned callbacks = 0;

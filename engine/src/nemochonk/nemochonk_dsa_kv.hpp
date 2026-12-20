@@ -63,10 +63,10 @@ inline std::vector<uint32_t> select_dsa_topk_positions(const std::vector<float>&
   std::iota(indices.begin(), indices.end(), 0U);
 
   auto cmp = [&indexer_scores](uint32_t a, uint32_t b) {
-    const float sa = std::isfinite(indexer_scores[a]) ? indexer_scores[a]
-                                                      : -std::numeric_limits<float>::infinity();
-    const float sb = std::isfinite(indexer_scores[b]) ? indexer_scores[b]
-                                                      : -std::numeric_limits<float>::infinity();
+    const float sa = !std::isnan(indexer_scores[a]) ? indexer_scores[a]
+                                                    : -std::numeric_limits<float>::infinity();
+    const float sb = !std::isnan(indexer_scores[b]) ? indexer_scores[b]
+                                                    : -std::numeric_limits<float>::infinity();
     if (sa != sb) return sa > sb;
     return a < b;
   };
@@ -91,10 +91,10 @@ class HybridStateCheckpoint {
   uint64_t state_epoch() const { return state_epoch_; }
 
   bool advance_commit(uint32_t accepted_tokens) {
+    if (snapshot_valid_) return false;
     if (accepted_tokens > max_tokens_ - seq_len_) return false;
     seq_len_ += accepted_tokens;
     state_epoch_ += accepted_tokens;
-    snapshot_valid_ = false;
     return true;
   }
 

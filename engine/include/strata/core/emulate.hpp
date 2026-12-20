@@ -7,7 +7,9 @@
 // card would.  Speed under it says nothing about the real card; results do - the kernels are the real card's.
 #pragma once
 
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #if defined(__linux__) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
 #include <dlfcn.h>
 #include <string>
@@ -19,13 +21,14 @@ namespace strata {
 /// exports volta_forever_version()), or "" when not loaded.  Cached once per process.
 inline const char* volta_forever_version() {
 #if defined(__linux__) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
-    static const std::string ver = []() -> std::string {
+    static const std::string* ver = new std::string([]() -> std::string {
         using Fn = const char* (*)();
         auto probe = [](void* handle) -> std::string {
-            if (!handle) return {};
             void* sym = dlsym(handle, "volta_forever_version");
             if (!sym) return {};
-            const char* s = reinterpret_cast<Fn>(sym)();
+            Fn fn = nullptr;
+            std::memcpy(&fn, &sym, sizeof(fn));
+            const char* s = fn ? fn() : nullptr;
             return s ? std::string(s) : std::string();
         };
         std::string out;
@@ -40,14 +43,9 @@ inline const char* volta_forever_version() {
             if (!out.empty()) return out;
         }
 #endif
-        if (void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL)) {
-            out = probe(h);
-            dlclose(h);
-            if (!out.empty()) return out;
-        }
         return {};
-    }();
-    return ver.c_str();
+    }());
+    return ver->c_str();
 #else
     return "";
 #endif
@@ -58,8 +56,13 @@ inline bool volta_forever_active() { return volta_forever_version()[0] != '\0'; 
 /// the emulated compute capability as 10 * major + minor, or 0 (off) (read dynamically)
 inline int emulated_cc() noexcept {
     const char* e = std::getenv("STRATA_EMULATE_CC");
-    const int v = e ? std::atoi(e) : 0;
-    return v >= 75 && v < 120 ? v : 0;
+    if (!e || *e == '\0') return 0;
+    if (*e < '0' || *e > '9') return 0;  // reject leading whitespace, '+', '-'
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(e, &end, 10);
+    if (errno != 0 || end == e || *end != '\0') return 0;
+    return (v >= 75 && v <= 120) ? static_cast<int>(v) : 0;
 }
 /// Effective compute capability (10 * major + minor).  STRATA_EMULATE_CC wins; otherwise under
 /// nbald/volta-forever (which spoofs physical Volta 7.0 as 7.5 for CUDA 13 binaries), remap 7.5 -> 7.0.
@@ -72,6 +75,7 @@ inline int cc_of(int real_major, int real_minor) {
     return cc_of(real_major, real_minor, volta_forever_active());
 }
 inline int cc_major_of(int real_major) { return emulated_cc() ? emulated_cc() / 10 : real_major; }
+/// Prefer cc_of(real_major, real_minor) % 10 when real_major is available.
 inline int cc_minor_of(int real_minor) {
     if (const int e = emulated_cc()) return e % 10;
     if (volta_forever_active() && real_minor == 5) return 0;
@@ -80,8 +84,13 @@ inline int cc_minor_of(int real_minor) {
 /// cudaDevAttrMaxSharedMemoryPerBlockOptin as the emulated card reports it: 64 KB on Turing, 163 KB on the A100,
 /// 99 KB on the other Ampere and Ada cards
 inline int smem_optin_of(int real) {
+    if (real <= 0) return real;
     switch (emulated_cc()) {
-        case 0: return real;
+        case 0:
+        case 90:
+        case 100:
+        case 120:
+            return real;
         case 75: return 65536;
         case 80: return 166912;
         default: return real < 101376 ? real : 101376;

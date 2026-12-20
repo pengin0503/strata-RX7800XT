@@ -34,6 +34,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -279,7 +280,7 @@ public:
     /// lower; draft_kv / prefill build no cell below it.  Between requests (the drafter idle).  0 = every cell is real.
     void set_cell_floor(int64_t cell) {
         cell_floor_ = std::max<int64_t>(0, cell);
-        if (m_floor_ != nullptr) *(volatile int32_t*) h_floor_ = (int32_t) std::min<int64_t>(cell_floor_, 0x7fffffff);
+        if (m_floor_ != nullptr && h_floor_ != nullptr) *(volatile int32_t*) h_floor_ = (int32_t) std::min<int64_t>(cell_floor_, 0x7fffffff);
     }
     int64_t cell_floor() const { return cell_floor_; }
     int device() const { return device_; }

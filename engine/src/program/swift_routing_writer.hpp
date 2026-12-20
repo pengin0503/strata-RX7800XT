@@ -30,7 +30,7 @@ struct RoutingWriter {
         const size_t size = size_t(k) * sizeof(int32_t);
         std::array<int32_t, batch * (2 + 2 * max_k)> block;
         while (rows > 0) {
-            const int64_t n = std::min(rows, batch);
+            const int64_t n = (std::min)(rows, batch);
             for (int64_t i = 0; i < n; ++i) {
                 int32_t* row = block.data() + size_t(i) * width;
                 row[0] = int32_t(layer);

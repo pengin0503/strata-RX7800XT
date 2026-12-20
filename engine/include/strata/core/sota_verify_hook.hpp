@@ -48,8 +48,9 @@ inline bool is_zero_or_unset(const char* name) noexcept {
 }
 
 inline double clamp_finite(double v, double lo, double hi, double fallback) noexcept {
-    return std::isfinite(v) ? std::clamp(sota_common::sanitize_finite_f64(v, fallback), lo, hi)
-                            : fallback;
+    const double safe_fb = std::clamp(std::isfinite(fallback) ? fallback : lo, lo, hi);
+    return std::isfinite(v) ? std::clamp(sota_common::sanitize_finite_f64(v, safe_fb), lo, hi)
+                            : safe_fb;
 }
 
 inline std::atomic<bool>& telemetry_emitted_flag() noexcept {
@@ -194,7 +195,7 @@ static_assert(std::is_trivially_copyable_v<SotaVerifyStepPlan>,
             metrics.shannon_entropy = h;
             metrics.normalized_entropy = (max_h > 0.0) ? std::clamp(h / max_h, 0.0, 1.0) : 0.0;
             metrics.top1_prob = p1;
-            metrics.top2_prob = std::max(0.0, p1 - margin);
+            metrics.top2_prob = (std::max)(0.0, p1 - margin);
             metrics.top1_top2_margin = margin;
             metrics.top2_index = 1;
             metrics.vocab_size = kNominalVocab;
@@ -221,16 +222,18 @@ static_assert(std::is_trivially_copyable_v<SotaVerifyStepPlan>,
             plan.cow_kv_bytes_copied = cow_mgr->stats().kv_bytes_copied;
         }
         if (has_valid_mgr || avail_slots > 0u) {
-            plan.cow_max_draft_nodes = std::min(plan.verify_node_budget, avail_slots);
+            plan.cow_max_draft_nodes = (std::min)(plan.verify_node_budget, avail_slots);
             if (plan.target_depth > avail_slots) {
-                plan.target_depth = std::max<std::uint32_t>(kEntropySpecMinDepth, avail_slots);
+                // Note: when avail_slots == 0u, verify_node_budget == 0u / cow_max_draft_nodes == 0u
+                // is the authoritative stop signal while target_depth stays clamped >= kEntropySpecMinDepth.
+                plan.target_depth = (std::max<std::uint32_t>)(kEntropySpecMinDepth, avail_slots);
                 plan.cow_depth_clamped_for_slots = true;
             }
             plan.verify_node_budget =
                 (avail_slots == 0u)
                     ? 0u
-                    : std::min(plan.verify_node_budget,
-                               std::min(avail_slots, plan.target_depth * plan.target_beam_width));
+                    : (std::min)(plan.verify_node_budget,
+                                 (std::min)(avail_slots, plan.target_depth * plan.target_beam_width));
         } else {
             plan.cow_max_draft_nodes = plan.verify_node_budget;
         }
@@ -248,11 +251,12 @@ static_assert(std::is_trivially_copyable_v<SotaVerifyStepPlan>,
         plan.throughput_scale =
             sota_verify_hook_detail::clamp_finite(taction.throughput_scale, 0.0, 1.0, 1.0);
         plan.thermal_throttle_active = (taction.system_band != ThermalBand::Nominal);
-        if (taction.spec_draft_depth >= kEntropySpecMinDepth) {
-            plan.target_depth = std::max<std::uint32_t>(
-                kEntropySpecMinDepth, std::min(plan.target_depth, taction.spec_draft_depth));
+        if (taction.spec_draft_depth >= kEntropySpecMinDepth ||
+            taction.system_band != ThermalBand::Nominal) {
+            plan.target_depth = (std::max<std::uint32_t>)(
+                kEntropySpecMinDepth, (std::min)(plan.target_depth, taction.spec_draft_depth));
             plan.verify_node_budget =
-                std::min(plan.verify_node_budget, plan.target_depth * plan.target_beam_width);
+                (std::min)(plan.verify_node_budget, plan.target_depth * plan.target_beam_width);
         }
     }
     return plan;
@@ -262,15 +266,16 @@ inline bool sota_verify_emit_telemetry_once(
     const char* tag = "verify",
     const SotaVerifyStepPlan* plan_ptr = nullptr,
     std::FILE* out = stderr) noexcept {
+    if (out == nullptr) return false;
     auto& emitted = sota_verify_hook_detail::telemetry_emitted_flag();
-    if (emitted.load(std::memory_order_relaxed) || !sota_verify_hook_active()) return false;
+    const SotaVerifyEffectiveFlags flags = sota_verify_read_effective_flags();
+    if (emitted.load(std::memory_order_acquire) || !flags.any_active()) return false;
     bool expected = false;
     if (!emitted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return false;
 
     const SotaVerifyStepPlan fallback_plan =
         (plan_ptr != nullptr) ? *plan_ptr : sota_verify_compute_step_plan(SotaVerifyStepInput{});
     const SotaVerifyStepPlan& plan = (plan_ptr != nullptr) ? *plan_ptr : fallback_plan;
-    const SotaVerifyEffectiveFlags flags = sota_verify_read_effective_flags();
     const char* safe_tag = (tag != nullptr && tag[0] != '\0') ? tag : "verify";
 
     if (out != nullptr) {

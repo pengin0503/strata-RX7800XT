@@ -181,7 +181,7 @@ inline double clamp_unit(double v) noexcept {
 inline double lerp(double a, double b, double t) noexcept { return a + (b - a) * clamp_unit(t); }
 
 inline constexpr uint32_t sat_add_u32(uint32_t a, uint32_t b) noexcept {
-    constexpr uint32_t kMax = std::numeric_limits<uint32_t>::max();
+    constexpr uint32_t kMax = (std::numeric_limits<uint32_t>::max)();
     return (a > kMax - b) ? kMax : (a + b);
 }
 
@@ -191,14 +191,17 @@ inline void sanitize_triple(double& warm, double& hot, double& emerg,
     if (!std::isfinite(warm)  || warm  < min_v || warm  > max_v) warm  = def_warm;
     if (!std::isfinite(hot)   || hot   < min_v || hot   > max_v) hot   = def_hot;
     if (!std::isfinite(emerg) || emerg < min_v || emerg > max_v) emerg = def_emerg;
-    if (hot <= warm + 1.0)  hot   = warm + 6.0;
-    if (emerg <= hot + 1.0) emerg = hot + 6.0;
+    if (max_v - min_v >= 12.0 && warm > max_v - 12.0) warm = max_v - 12.0;
+    if (hot <= warm + 1.0)  hot   = (std::min)(max_v, warm + 6.0);
+    if (max_v - min_v >= 12.0 && hot > max_v - 6.0) hot = max_v - 6.0;
+    if (emerg <= hot + 1.0) emerg = (std::min)(max_v, hot + 6.0);
+    if (emerg > max_v) emerg = max_v;
 }
 
 inline void sanitize_recovery(double trigger, double& recover, double default_gap,
                               double min_v = -40.0) noexcept {
     if (!std::isfinite(recover) || recover < min_v || recover >= trigger - 0.5) {
-        recover = std::max(min_v, trigger - default_gap);
+        recover = (std::max)(min_v, trigger - default_gap);
     }
 }
 
@@ -210,6 +213,8 @@ inline void sanitize_band_group(double& warm, double& hot, double& emerg,
     sanitize_recovery(warm,  rec_w, rec_gap, min_v);
     sanitize_recovery(hot,   rec_h, rec_gap, min_v);
     sanitize_recovery(emerg, rec_e, rec_gap, min_v);
+    if (rec_h < rec_w && rec_w < hot - 0.5) rec_h = rec_w;
+    if (rec_e < rec_h && rec_h < emerg - 0.5) rec_e = rec_h;
 }
 
 inline ThermalDeviceLimits sanitize_device_limits(ThermalDeviceLimits lim,
@@ -431,8 +436,8 @@ private:
                          : (has_edge ? (tel.edge_temp_c + lim.edge_to_hotspot_offset_c)
                                      : (has_vram ? tel.vram_temp_c : 0.0));
         if (has_vram && tel.vram_temp_c > out_eff_temp_c) {
-            out_eff_temp_c = std::max(out_eff_temp_c,
-                                      lim.warm_hotspot_c + (tel.vram_temp_c - lim.warm_vram_c));
+            out_eff_temp_c = (std::max)(out_eff_temp_c,
+                                        lim.warm_hotspot_c + (tel.vram_temp_c - lim.warm_vram_c));
         }
 
         ThermalBand band = ThermalBand::Nominal;
@@ -499,13 +504,13 @@ private:
             case ThermalBand::Nominal: return 0.0;
             case ThermalBand::WarmPreThrottle:
                 return clamp_unit((eff_temp_c - lim.warm_hotspot_c) /
-                                  std::max(1.0, lim.hot_hotspot_c - lim.warm_hotspot_c));
+                                  (std::max)(1.0, lim.hot_hotspot_c - lim.warm_hotspot_c));
             case ThermalBand::HotSustainedCap:
                 return clamp_unit((eff_temp_c - lim.hot_hotspot_c) /
-                                  std::max(1.0, lim.emergency_hotspot_c - lim.hot_hotspot_c));
+                                  (std::max)(1.0, lim.emergency_hotspot_c - lim.hot_hotspot_c));
             case ThermalBand::EmergencyProtect:
                 return clamp_unit((eff_temp_c - lim.emergency_hotspot_c) /
-                                  std::max(1.0, lim.cliff_hotspot_c - lim.emergency_hotspot_c));
+                                  (std::max)(1.0, lim.cliff_hotspot_c - lim.emergency_hotspot_c));
         }
         return 0.0;
     }
@@ -514,7 +519,7 @@ private:
                                    bool sensor_valid, bool has_temp) noexcept {
         if (!sensor_valid) return 1.0;
         if (!has_temp) return 0.75;
-        const double span = std::max(10.0, lim.cliff_hotspot_c - 45.0);
+        const double span = (std::max)(10.0, lim.cliff_hotspot_c - 45.0);
         return detail_thermal_sustain::clamp_unit((lim.cliff_hotspot_c - eff_temp_c) / span);
     }
 
@@ -533,7 +538,9 @@ private:
 
         if (!any_valid) {
             ++stats_.invalid_sensor_fallbacks;
-            state = make_initial_state(state.role, true);
+            state.present = true;
+            state.sensor_valid = false;
+            state.cool_streak = 0U;
             return;
         }
 
@@ -584,15 +591,15 @@ private:
 
         const double base_tok   = static_cast<double>(b.prefill_chunk_tokens);
         const double min_tok    = static_cast<double>(b.min_prefill_chunk_tokens);
-        const double warm_hi    = std::max(min_tok, base_tok * 0.75);
-        const double warm_lo    = std::max(min_tok, base_tok * 0.50);
-        const double hot_lo     = std::max(min_tok, base_tok * 0.25);
+        const double warm_hi    = (std::max)(min_tok, base_tok * 0.75);
+        const double warm_lo    = (std::max)(min_tok, base_tok * 0.50);
+        const double hot_lo     = (std::max)(min_tok, base_tok * 0.25);
 
         const double base_draft = static_cast<double>(b.spec_draft_depth);
         const double min_draft  = static_cast<double>(b.min_spec_draft_depth);
-        const double warm_d_hi  = std::max(min_draft, base_draft * 0.75);
-        const double warm_d_lo  = std::max(min_draft, base_draft * 0.50);
-        const double hot_d_lo   = std::max(min_draft, base_draft * 0.25);
+        const double warm_d_hi  = (std::max)(min_draft, base_draft * 0.75);
+        const double warm_d_lo  = (std::max)(min_draft, base_draft * 0.50);
+        const double hot_d_lo   = (std::max)(min_draft, base_draft * 0.25);
 
         const double base_pace  = static_cast<double>(b.base_inter_step_pace_us);
         const double warm_pace  = static_cast<double>(b.warm_inter_step_pace_us);
@@ -676,28 +683,30 @@ private:
         if (has_amd && has_nv) {
             const double amd_hotter = nv_hr - amd_hr;
             const double nv_hotter  = amd_hr - nv_hr;
-            if (amd_hotter > cfg_.min_headroom_delta && amd_state_.band != ThermalBand::Nominal) {
+            if (amd_hotter > cfg_.min_headroom_delta && amd_state_.band != ThermalBand::Nominal &&
+                nvidia_state_.sensor_valid) {
                 const double intensity = clamp_unit((amd_hotter - cfg_.min_headroom_delta) / 0.45);
                 out.offload_to_nvidia_bias = cfg_.max_nvidia_offload_bias * intensity;
-                const double shift = std::min(out.offload_to_nvidia_bias, out.amd_share * 0.65);
+                const double shift = (std::min)(out.offload_to_nvidia_bias, out.amd_share * 0.65);
                 out.amd_share -= shift;
                 out.nvidia_share += shift;
-            } else if (nv_hotter > cfg_.min_headroom_delta && nvidia_state_.band != ThermalBand::Nominal) {
+            } else if (nv_hotter > cfg_.min_headroom_delta && nvidia_state_.band != ThermalBand::Nominal &&
+                       amd_state_.sensor_valid) {
                 const double intensity = clamp_unit((nv_hotter - cfg_.min_headroom_delta) / 0.45);
                 out.offload_to_amd_bias = cfg_.max_amd_offload_bias * intensity;
-                const double shift = std::min(out.offload_to_amd_bias, out.nvidia_share * 0.85);
+                const double shift = (std::min)(out.offload_to_amd_bias, out.nvidia_share * 0.85);
                 out.nvidia_share -= shift;
                 out.amd_share += shift;
             }
         }
 
-        if (has_cpu && cpu_state_.band == ThermalBand::Nominal) {
+        if (has_cpu && cpu_state_.sensor_valid && cpu_state_.band == ThermalBand::Nominal) {
             const bool amd_warm = has_amd && amd_state_.band != ThermalBand::Nominal;
             const bool nv_warm  = has_nv  && nvidia_state_.band != ThermalBand::Nominal;
             const bool gpus_pressured = (has_amd && has_nv) ? (amd_warm && nv_warm) : (amd_warm || nv_warm);
             const bool single_gpu_hot = (has_amd && !has_nv && amd_warm) || (!has_amd && has_nv && nv_warm);
             if (gpus_pressured || single_gpu_hot) {
-                const double gpu_hr = (has_amd && has_nv) ? std::min(amd_hr, nv_hr)
+                const double gpu_hr = (has_amd && has_nv) ? (std::min)(amd_hr, nv_hr)
                                                           : (has_amd ? amd_hr : nv_hr);
                 const double cpu_adv = cpu_hr - gpu_hr;
                 if (cpu_adv > cfg_.min_headroom_delta) {
@@ -705,7 +714,7 @@ private:
                     out.offload_to_cpu_bias = cfg_.max_cpu_offload_bias * intensity;
                     const double gpu_sum = out.amd_share + out.nvidia_share;
                     if (gpu_sum > 1e-9) {
-                        const double actual_shift = std::min(out.offload_to_cpu_bias, gpu_sum * 0.40);
+                        const double actual_shift = (std::min)(out.offload_to_cpu_bias, gpu_sum * 0.40);
                         out.amd_share    -= actual_shift * (out.amd_share / gpu_sum);
                         out.nvidia_share -= actual_shift * (out.nvidia_share / gpu_sum);
                         out.cpu_share    += actual_shift;
@@ -718,9 +727,9 @@ private:
         if (!has_amd) { out.amd_share    = 0.0; out.offload_to_amd_bias    = 0.0; }
         if (!has_cpu) { out.cpu_share    = 0.0; out.offload_to_cpu_bias    = 0.0; }
 
-        out.amd_share    = std::max(0.0, sota_common::sanitize_finite_f64(out.amd_share, 0.0));
-        out.nvidia_share = std::max(0.0, sota_common::sanitize_finite_f64(out.nvidia_share, 0.0));
-        out.cpu_share    = std::max(0.0, sota_common::sanitize_finite_f64(out.cpu_share, 0.0));
+        out.amd_share    = (std::max)(0.0, sota_common::sanitize_finite_f64(out.amd_share, 0.0));
+        out.nvidia_share = (std::max)(0.0, sota_common::sanitize_finite_f64(out.nvidia_share, 0.0));
+        out.cpu_share    = (std::max)(0.0, sota_common::sanitize_finite_f64(out.cpu_share, 0.0));
 
         const double total = out.amd_share + out.nvidia_share + out.cpu_share;
         if (total > 1e-9) {

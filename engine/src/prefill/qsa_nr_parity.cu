@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -38,7 +39,7 @@ template <typename T> T* dalloc(size_t n) {
 }
 template <typename T> std::vector<T> download(const T* d, size_t n) {
     std::vector<T> h(n);
-    ck(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost), "download");
+    if (!ck(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost), "download")) std::exit(2);
     return h;
 }
 void fill(std::vector<float>& v, std::mt19937& rng, float scale) {
@@ -405,10 +406,11 @@ int main(int argc, char** argv) {
           *dq0 = dalloc<float>((size_t) TMAX * W), *dq1 = dalloc<float>((size_t) TMAX * W),
           *di0 = dalloc<float>(hqi.size()), *di1 = dalloc<float>(hqi.size()), *dwq = dalloc<float>(256), *dwk = dalloc<float>(256),
           *dwi = dalloc<float>(128);
-    ck(cudaMemcpy(dqf, hqf.data(), hqf.size() * 4, cudaMemcpyHostToDevice), "up");
-    ck(cudaMemcpy(dwq, wq.data(), 1024, cudaMemcpyHostToDevice), "up");
-    ck(cudaMemcpy(dwk, wk.data(), 1024, cudaMemcpyHostToDevice), "up");
-    ck(cudaMemcpy(dwi, wi.data(), 512, cudaMemcpyHostToDevice), "up");
+    if (!ck(cudaMemcpy(dqf, hqf.data(), hqf.size() * 4, cudaMemcpyHostToDevice), "up") ||
+        !ck(cudaMemcpy(dwq, wq.data(), 1024, cudaMemcpyHostToDevice), "up") ||
+        !ck(cudaMemcpy(dwk, wk.data(), 1024, cudaMemcpyHostToDevice), "up") ||
+        !ck(cudaMemcpy(dwi, wi.data(), 512, cudaMemcpyHostToDevice), "up"))
+        return 1;
     const float eps = 1e-6f;
     int fails = 0;
     const int64_t Ts[] = {1, 2, 7, 31, 33, 64, 257, 1000, 2048, 4093, 8191};
@@ -416,12 +418,13 @@ int main(int argc, char** argv) {
     for (int64_t T : Ts) {
         for (int64_t p0 : P0s) {
             // old chain
-            ck(cudaMemset(dq0, 0xff, (size_t) T * W * 4), "poison");
-            ck(cudaMemset(dq1, 0xff, (size_t) T * W * 4), "poison");
-            ck(cudaMemcpy(dk0, hk.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
-            ck(cudaMemcpy(dk1, hk.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
-            ck(cudaMemcpy(di0, hqi.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
-            ck(cudaMemcpy(di1, hqi.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
+            if (!ck(cudaMemset(dq0, 0xff, (size_t) T * W * 4), "poison") ||
+                !ck(cudaMemset(dq1, 0xff, (size_t) T * W * 4), "poison") ||
+                !ck(cudaMemcpy(dk0, hk.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up") ||
+                !ck(cudaMemcpy(dk1, hk.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up") ||
+                !ck(cudaMemcpy(di0, hqi.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up") ||
+                !ck(cudaMemcpy(di1, hqi.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up"))
+                return 1;
             split_q(dqf, dq0, T, nullptr);
             rms_rows(dq0, dwq, T * Heads, HeadDim, HeadDim, eps, nullptr);
             rope(dq0, T, Heads, HeadDim, W, p0, rs, nullptr);
@@ -475,18 +478,19 @@ int main(int argc, char** argv) {
             QsaRopeRowsPath::Staged || !ck(cudaDeviceSynchronize(), "staged overlap sync")) return 1;
     }
     if (bench) {
-        cudaEvent_t a, b;
-        cudaEventCreate(&a);
-        cudaEventCreate(&b);
+        cudaEvent_t a = nullptr, b = nullptr;
+        if (!ck(cudaEventCreate(&a), "event a") || !ck(cudaEventCreate(&b), "event b")) {
+            (void) cudaEventDestroy(a); (void) cudaEventDestroy(b);
+            return 1;
+        }
         for (int64_t T : {(int64_t) 2048, (int64_t) 8191}) {
             auto time = [&](auto&& fn) {
                 for (int i = 0; i < 3; ++i) fn();
-                cudaEventRecord(a);
+                if (!ck(cudaEventRecord(a), "event a")) return 0.0f;
                 for (int i = 0; i < 20; ++i) fn();
-                cudaEventRecord(b);
-                cudaEventSynchronize(b);
+                if (!ck(cudaEventRecord(b), "event b") || !ck(cudaEventSynchronize(b), "event sync")) return 0.0f;
                 float ms = 0;
-                cudaEventElapsedTime(&ms, a, b);
+                if (!ck(cudaEventElapsedTime(&ms, a, b), "elapsed")) return 0.0f;
                 return ms / 20.0f;
             };
             const float old_ms = time([&] {
@@ -504,9 +508,12 @@ int main(int argc, char** argv) {
                 rms_rope_rows(di1, 512, 128, di1, 512, dwi, T, 4, 128, eps, 100, rs, nullptr);
             });
             std::printf("bench T %lld: chain %.3f ms, fused %.3f ms (x%.2f) per QSA layer\n", (long long) T, old_ms, new_ms,
-                        old_ms / new_ms);
+                        new_ms > 0.0f ? old_ms / new_ms : 0.0f);
         }
+        (void) cudaEventDestroy(a);
+        (void) cudaEventDestroy(b);
     }
+    for (float* p : {dqf, dk0, dk1, dq0, dq1, di0, di1, dwq, dwk, dwi}) (void) cudaFree(p);
     std::printf(fails == 0 ? "ALL OK\n" : "%d FAILED\n", fails);
     return fails == 0 ? 0 : 1;
 }

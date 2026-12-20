@@ -22,8 +22,11 @@
 // from the KFD topology files, readable before HIP starts), and the teardown order with the GPU layer passed in.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -118,7 +121,7 @@ inline bool arena_unregistered(const char* pin_gib, bool engine_flag) {
 /// Whether the unregistered arena is locked with mlock: a STRATA_ARENA_LOCK the user set decides as before ("0" = no lock, anything
 /// else = lock); unset, it is locked unless NOREG chose the mode (`noreg`).
 inline bool arena_lock_wanted(bool noreg, const char* lock_env) {
-    if (lock_env != nullptr) return std::string(lock_env) != "0";
+    if (lock_env != nullptr && lock_env[0] != '\0') return std::string(lock_env) != "0";
     return !noreg;
 }
 
@@ -156,7 +159,7 @@ inline NoLend no_lend_pick(bool rule_on, bool lends, bool one_gpu, int64_t chunk
     NoLend r;
     r.chunk = chunk;
     if (!rule_on || !lends || !one_gpu || chunk <= 0 || chunk > kNoLendMaxChunk) return r;
-    r.fits = room_mib >= own_mib + kNoLendKeepMib;
+    r.fits = own_mib >= 0 && room_mib >= kNoLendKeepMib && own_mib <= room_mib - kNoLendKeepMib;
     r.no_lend = r.fits;
     return r;
 }
@@ -186,11 +189,13 @@ inline Node parse_node_properties(const std::string& text) {
         size_t j = sp;
         while (j < line.size() && line[j] == ' ') ++j;
         bool any = false;
-        for (; j < line.size() && line[j] >= '0' && line[j] <= '9' && v < (int64_t) 1000000000000000LL; ++j) {
+        bool overflow = false;
+        for (; j < line.size() && line[j] >= '0' && line[j] <= '9'; ++j) {
+            if (v >= (int64_t) 1000000000000000LL) { overflow = true; break; }
             v = v * 10 + (line[j] - '0');
             any = true;
         }
-        if (any) *dst = v;
+        if (any && !overflow) *dst = v;
     }
     return n;
 }
@@ -239,7 +244,12 @@ inline std::vector<Node> read_topology(const std::string& topo) {
         std::string text;
         char buf[4096];
         size_t got = 0;
-        while ((got = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, got);
+        constexpr size_t kMaxTopoBytes = 1024u * 1024u;
+        while (text.size() < kMaxTopoBytes && (got = std::fread(buf, 1, sizeof buf, f)) > 0) {
+            const size_t take = std::min(got, kMaxTopoBytes - text.size());
+            text.append(buf, take);
+            if (take < got) break;
+        }
         std::fclose(f);
         out.push_back(parse_node_properties(text));
     }
@@ -277,7 +287,10 @@ TeardownResult teardown(Stop stop, Release release, Drain drain, Unregister unre
     const double t0 = now();
     auto left_ms = [&] {
         const double l = bound_s - (now() - t0);
-        return l > 0.0 ? (int) (l * 1000.0) : 0;
+        const double ms = l * 1000.0;
+        if (!std::isfinite(ms) || !(ms > 0.0)) return 0;
+        constexpr double kMaxInt = static_cast<double>(std::numeric_limits<int>::max());
+        return ms >= kMaxInt ? std::numeric_limits<int>::max() : static_cast<int>(ms);
     };
     stop();
     r.released = release(left_ms());

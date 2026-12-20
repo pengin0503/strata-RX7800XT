@@ -146,7 +146,8 @@ inline bool compute_filtered_probs(std::span<const float> logits,
   const size_t n = out_probs.size();
 
   // 1. min_p truncation: keep tokens with p >= min_p * max_p (always keeping argmax).
-  if (std::isfinite(cfg.min_p) && cfg.min_p > 0.0f && cfg.min_p < 1.0f) {
+  if (std::isfinite(cfg.min_p) && cfg.min_p > 0.0f) {
+    const float eff_min_p = std::min(cfg.min_p, 1.0f);
     float max_p = 0.0f;
     size_t max_idx = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -155,7 +156,7 @@ inline bool compute_filtered_probs(std::span<const float> logits,
         max_idx = i;
       }
     }
-    const float threshold = cfg.min_p * max_p;
+    const float threshold = eff_min_p * max_p;
     double kept_sum = 0.0;
     for (size_t i = 0; i < n; ++i) {
       if (i != max_idx && out_probs[i] < threshold) {
@@ -662,8 +663,9 @@ class ThinkBudgetTracker {
                               float critical_ratio = 0.90f,
                               uint32_t min_answer_reserve = 128U)
       : cfg_(cfg),
-        warn_ratio_(std::clamp(warn_ratio, 0.10f, 0.99f)),
-        critical_ratio_(std::clamp(critical_ratio, warn_ratio_, 1.0f)),
+        warn_ratio_(std::isfinite(warn_ratio) ? std::clamp(warn_ratio, 0.10f, 0.99f) : 0.75f),
+        critical_ratio_(std::isfinite(critical_ratio) ? std::clamp(critical_ratio, warn_ratio_, 1.0f)
+                                                      : std::max(warn_ratio_, 0.90f)),
         min_answer_reserve_(min_answer_reserve) {}
 
   void set_think_token_ids(uint32_t open_think_id, uint32_t close_think_id) {
@@ -696,18 +698,23 @@ class ThinkBudgetTracker {
 
     if (!state_changed && !piece.empty()) {
       tag_buffer_.append(piece.data(), piece.size());
-      if (!in_think_) {
-        const size_t open_pos = tag_buffer_.find(kOpenTag);
-        if (open_pos != std::string::npos) {
-          in_think_ = true;
-          tag_buffer_.erase(0, open_pos + kOpenTag.size());
+      while (true) {
+        if (!in_think_) {
+          const size_t open_pos = tag_buffer_.find(kOpenTag);
+          if (open_pos != std::string::npos) {
+            in_think_ = true;
+            tag_buffer_.erase(0, open_pos + kOpenTag.size());
+            continue;
+          }
+        } else {
+          const size_t close_pos = tag_buffer_.find(kCloseTag);
+          if (close_pos != std::string::npos) {
+            in_think_ = false;
+            tag_buffer_.erase(0, close_pos + kCloseTag.size());
+            continue;
+          }
         }
-      } else {
-        const size_t close_pos = tag_buffer_.find(kCloseTag);
-        if (close_pos != std::string::npos) {
-          in_think_ = false;
-          tag_buffer_.erase(0, close_pos + kCloseTag.size());
-        }
+        break;
       }
       // Keep only enough tail characters to match a split tag across token boundaries.
       constexpr size_t kMaxTagTail = 16;

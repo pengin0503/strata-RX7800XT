@@ -55,9 +55,8 @@ inline bool qsa_photon_env_enabled(const char* env_override = nullptr) noexcept 
     if (env_override != nullptr) {
         return strata::common::is_exact_one(env_override);
     }
-    static const bool on = strata::common::is_exact_one(
+    return strata::common::is_exact_one(
         strata::common::default_env_lookup("STRATA_QSA_PHOTON"));
-    return on;
 }
 
 /// Runtime configuration for PHOTON-Hopfield Zero-Drop QSA residual.
@@ -99,7 +98,10 @@ inline int64_t qsa_photon_effective_selection_width(int64_t stock_width, int64_t
     if (!cfg.enabled || cfg.topk_override <= 0) {
         return stock_width;
     }
-    const int64_t w_ov = static_cast<int64_t>(cfg.topk_override) + (idx_block > 0 ? (idx_block - 1) : 0);
+    const int64_t topk = static_cast<int64_t>(cfg.topk_override);
+    const int64_t extra = (idx_block > 0) ? (idx_block - 1) : 0;
+    constexpr int64_t kMaxI64 = (std::numeric_limits<int64_t>::max)();
+    const int64_t w_ov = (extra > kMaxI64 - topk) ? kMaxI64 : (topk + extra);
     return (w_ov < stock_width) ? w_ov : stock_width;
 }
 
@@ -161,27 +163,40 @@ inline QsaPhotonVramEstimate estimate_qsa_photon_vram(const QsaPhotonVramSpec& s
     const uint64_t splits = static_cast<uint64_t>(spec.splits);
     const uint64_t g = static_cast<uint64_t>(spec.gqa_group);
 
-    const uint64_t atom_elems = max_blks * hkv * m * hd;
-    const uint64_t lw_elems = max_blks * hkv * m;
-    const uint64_t acc_elems = nq * hkv * splits * g * hd;
-    const uint64_t ml_elems = nq * hkv * splits * g;
+    auto sat_mul = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        constexpr uint64_t kMax = (std::numeric_limits<uint64_t>::max)();
+        return (a == 0ULL || b == 0ULL) ? 0ULL : (a > kMax / b ? kMax : a * b);
+    };
+    auto sat_add = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        constexpr uint64_t kMax = (std::numeric_limits<uint64_t>::max)();
+        return (a > kMax - b) ? kMax : (a + b);
+    };
+    const uint64_t lw_elems = sat_mul(sat_mul(max_blks, hkv), m);
+    const uint64_t atom_elems = sat_mul(lw_elems, hd);
+    const uint64_t ml_elems = sat_mul(sat_mul(sat_mul(nq, hkv), splits), g);
+    const uint64_t acc_elems = sat_mul(ml_elems, hd);
 
     est.max_blocks = max_blks;
-    est.ak_bytes = atom_elems * sizeof(uint16_t);
-    est.av_bytes = atom_elems * sizeof(uint16_t);
-    est.alw_bytes = lw_elems * sizeof(float);
+    est.ak_bytes = sat_mul(atom_elems, sizeof(uint16_t));
+    est.av_bytes = sat_mul(atom_elems, sizeof(uint16_t));
+    est.alw_bytes = sat_mul(lw_elems, sizeof(float));
     est.d_built_bytes = sizeof(int32_t);
-    est.atom_acc_bytes = acc_elems * sizeof(float);
-    est.atom_m_bytes = ml_elems * sizeof(float);
-    est.atom_l_bytes = ml_elems * sizeof(float);
+    est.atom_acc_bytes = sat_mul(acc_elems, sizeof(float));
+    est.atom_m_bytes = sat_mul(ml_elems, sizeof(float));
+    est.atom_l_bytes = sat_mul(ml_elems, sizeof(float));
     est.pure_routing_bytes = spec.include_pure_buffers
-                                 ? (nq * max_blks * (sizeof(float) + sizeof(int32_t)))
+                                 ? sat_mul(sat_mul(nq, max_blks), (sizeof(float) + sizeof(int32_t)))
                                  : 0ULL;
 
-    est.per_layer_bytes = est.ak_bytes + est.av_bytes + est.alw_bytes + est.d_built_bytes +
-                          est.atom_acc_bytes + est.atom_m_bytes + est.atom_l_bytes +
-                          est.pure_routing_bytes;
-    est.total_bytes = est.per_layer_bytes * static_cast<uint64_t>(spec.n_qsa_layers);
+    uint64_t pl = sat_add(est.ak_bytes, est.av_bytes);
+    pl = sat_add(pl, est.alw_bytes);
+    pl = sat_add(pl, est.d_built_bytes);
+    pl = sat_add(pl, est.atom_acc_bytes);
+    pl = sat_add(pl, est.atom_m_bytes);
+    pl = sat_add(pl, est.atom_l_bytes);
+    pl = sat_add(pl, est.pure_routing_bytes);
+    est.per_layer_bytes = pl;
+    est.total_bytes = sat_mul(est.per_layer_bytes, static_cast<uint64_t>(spec.n_qsa_layers));
     est.total_mib = static_cast<double>(est.total_bytes) / (1024.0 * 1024.0);
     return est;
 }
@@ -223,7 +238,7 @@ struct QsaLsePartial {
     }
 
     bool is_empty() const noexcept {
-        return m == -FLT_MAX || l <= 0.0f;
+        return !std::isfinite(m) || !std::isfinite(l) || m == -FLT_MAX || l <= 0.0f;
     }
 };
 
@@ -265,11 +280,11 @@ inline HopfieldBlockAtoms build_hopfield_block_atoms(
     float best_d2 = -1.0f;
     int far_idx = 0;
     for (int i = 0; i < n; ++i) {
-        const bool is_valid = (!valid_mask || valid_mask[i] != 0);
+        if (valid_mask && valid_mask[i] == 0) continue;
         const float* ki = k_block + static_cast<size_t>(i) * hd;
         float d2 = 0.0f;
         for (size_t d = 0; d < hd; ++d) {
-            const float diff = (is_valid ? ki[d] : 0.0f) - mu[d];
+            const float diff = ki[d] - mu[d];
             d2 += diff * diff;
         }
         if (d2 > best_d2) {
@@ -289,12 +304,13 @@ inline HopfieldBlockAtoms build_hopfield_block_atoms(
     int cnt0 = 0;
     int cnt1 = 0;
     for (int i = 0; i < n; ++i) {
-        const bool is_valid = (!valid_mask || valid_mask[i] != 0);
+        if (valid_mask && valid_mask[i] == 0) continue;
+        const bool is_valid = true;
         const float* ki = k_block + static_cast<size_t>(i) * hd;
         const float* vi = v_block + static_cast<size_t>(i) * hd;
         float dot = 0.0f;
         for (size_t d = 0; d < hd; ++d) {
-            dot += ((is_valid ? ki[d] : 0.0f) - mu[d]) * axis[d];
+            dot += (ki[d] - mu[d]) * axis[d];
         }
         const int cluster = (dot >= 0.0f) ? 1 : 0;
         if (cluster == 1) {
@@ -332,7 +348,7 @@ inline HopfieldBlockAtoms build_hopfield_block_atoms(
 class QsaPhotonResidualBank {
 public:
     QsaPhotonResidualBank(int n_kv_heads, int head_dim, int max_blocks = kQsaPhotonMaxBlocks256k)
-        : n_kv_heads_(n_kv_heads), head_dim_(head_dim), max_blocks_(max_blocks) {}
+        : n_kv_heads_(n_kv_heads), head_dim_(head_dim), max_blocks_(max_blocks > 0 ? max_blocks : 0) {}
 
     int n_kv_heads() const noexcept { return n_kv_heads_; }
     int head_dim() const noexcept { return head_dim_; }
@@ -348,16 +364,16 @@ public:
     /// Lazy incremental sync of full 64-token blocks from contiguous `[n_kv, n_kv_heads, head_dim]` K/V.
     /// Returns number of blocks newly built (0 on 63/64 decode steps).
     int sync_blocks(const float* k_seq, const float* v_seq, int n_kv) {
-        if (!k_seq || !v_seq || n_kv <= 0 || n_kv_heads_ <= 0 || head_dim_ <= 0) {
+        if (!k_seq || !v_seq || n_kv <= 0 || n_kv_heads_ <= 0 || head_dim_ <= 0 || max_blocks_ <= 0) {
             return 0;
         }
         int target = n_kv / kQsaPhotonBlockTokens;
         if (target > max_blocks_) target = max_blocks_;
         if (target < built_blocks_) {
-            built_blocks_ = std::max(0, target - 1);
+            built_blocks_ = (std::max)(0, target - 1);
             blocks_.resize(static_cast<size_t>(built_blocks_) * static_cast<size_t>(n_kv_heads_));
         }
-        if (target == built_blocks_) {
+        if (target <= built_blocks_) {
             return 0;
         }
 
@@ -416,7 +432,8 @@ public:
             }
         }
 
-        const float log_alpha = std::log(cfg.alpha > 0.0f ? cfg.alpha : kQsaPhotonDefaultAlpha);
+        const float safe_alpha = (std::isfinite(cfg.alpha) && cfg.alpha > 0.0f) ? cfg.alpha : kQsaPhotonDefaultAlpha;
+        const float log_alpha = std::log(safe_alpha);
         const size_t hd = static_cast<size_t>(head_dim_);
         const size_t hkv = static_cast<size_t>(n_kv_heads_);
 
@@ -441,7 +458,8 @@ public:
                     dot += q[d] * atom.k[d];
                 }
                 const float score = dot * scale + lw;
-                const float m_new = std::max(out.m, score);
+                if (!std::isfinite(score)) continue;
+                const float m_new = (std::max)(out.m, score);
                 const float e_old = (out.m == -FLT_MAX) ? 0.0f : std::exp(out.m - m_new);
                 const float e_new = std::exp(score - m_new);
                 out.l = out.l * e_old + e_new;

@@ -360,9 +360,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         if (all_vram_hits) {
             d.src->begin_layer(d.layers, ids, n);
-            if (!d.usage.empty()) {
+            if (!d.usage.empty() &&
+                (size_t) d.layers * (size_t) d.n_expert + (size_t) d.n_expert <= d.usage.size()) {
                 float* const luse = d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
-                for (int64_t i = 0; i < n; ++i) luse[(size_t) ids[i]] += 1.0f;
+                for (int64_t i = 0; i < n; ++i) {
+                    if (ids[i] >= 0 && ids[i] < d.n_expert) luse[(size_t) ids[i]] += 1.0f;
+                }
             }
             prefetch_next_layer_misses();
             d.plan->cpu_jobs = 0;
@@ -381,7 +384,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("begin");
     d.src->begin_layer(d.layers, ids, n);
     pt("begun");
-    if (!d.usage.empty())
+    if (!d.usage.empty() &&
+        (size_t) d.layers * (size_t) d.n_expert + (size_t) d.n_expert <= d.usage.size())
         for (int64_t i = 0; i < n; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert && !SwiftMidTopK::skip(swift_weights, (int) i))
                 d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
@@ -391,7 +395,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     int host_planned = -1, host_hits = 0;
     alignas(64) int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
-    if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
+    if (d.plan != nullptr && d.host_res != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         alignas(64) int64_t distinct[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
@@ -716,7 +720,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int j = 0; j < max_admit; ++j) {
                     const int q = cq[j];
                     const int32_t e = ids[pcie_i0[q]], v = vic[j];
-                    if (use[e] < use[v] + d.fetch_margin) break;
+                    if (!(use[e] >= use[v] + d.fetch_margin)) break;
                     const int32_t slot = d.res_mut[lb + (size_t) v];
                     P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                        : (size_t) slot * (size_t) d.cache_blob));
@@ -1151,6 +1155,11 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 ++d.cache_hits;
             }
             d.is_hit[(size_t) i] = 1;
+            if ((size_t) d.n_hits >= d.h_slot.size() || (size_t) d.n_hits >= d.h_dst.size()) {
+                d.failed = true;
+                d.fail = "expert_hit_run: h_slot/h_dst capacity exceeded";
+                return;
+            }
             d.h_slot[(size_t) d.n_hits] = slot;
             d.h_dst[(size_t) d.n_hits] = (int32_t) i;
             ++d.n_hits;

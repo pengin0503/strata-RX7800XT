@@ -482,14 +482,39 @@ public:
             return ZeroCopyPinnedStatus::Ddr5BudgetExceeded;
         }
 
-        std::uint64_t bank0_offset = 0ULL, bank1_offset = 0ULL, next_bump = 0ULL;
+        std::uint64_t bank0_offset = 0ULL, bank1_offset = 0ULL, next_bump = bump_offset_bytes_;
         std::uint64_t addr0 = 0ULL, addr1 = 0ULL, end_addr = 0ULL;
-        if (!zero_copy_pinned_detail::checked_align_up_u64(bump_offset_bytes_, config_.page_align_bytes, bank0_offset) ||
-            !sota_common::checked_add_u64(bank0_offset, aligned_bank, bank1_offset) ||
-            !sota_common::checked_add_u64(bank1_offset, aligned_bank, next_bump) ||
+        bool reused_free_block = false;
+        for (std::size_t fi = 0; fi < free_ranges_.size(); ++fi) {
+            const auto [f_off, f_sz] = free_ranges_[fi];
+            std::uint64_t aligned_off = 0ULL;
+            if (!zero_copy_pinned_detail::checked_align_up_u64(f_off, config_.page_align_bytes, aligned_off)) continue;
+            if (aligned_off < f_off || aligned_off - f_off > f_sz) continue;
+            const std::uint64_t usable = f_sz - (aligned_off - f_off);
+            if (usable < total_needed) continue;
+            bank0_offset = aligned_off;
+            const std::uint64_t lead = aligned_off - f_off;
+            const std::uint64_t tail = usable - total_needed;
+            free_ranges_.erase(free_ranges_.begin() + static_cast<std::ptrdiff_t>(fi));
+            if (lead > 0ULL) free_ranges_.push_back({f_off, lead});
+            if (tail > 0ULL) free_ranges_.push_back({aligned_off + total_needed, tail});
+            reused_free_block = true;
+            break;
+        }
+        if (!reused_free_block) {
+            if (!zero_copy_pinned_detail::checked_align_up_u64(bump_offset_bytes_, config_.page_align_bytes, bank0_offset) ||
+                !sota_common::checked_add_u64(bank0_offset, total_needed, next_bump) ||
+                next_bump > config_.ddr5_budget_cap_bytes) {
+                ++rejected_budget_count_;
+                return ZeroCopyPinnedStatus::Ddr5BudgetExceeded;
+            }
+        }
+        std::uint64_t block_end = 0ULL;
+        if (!sota_common::checked_add_u64(bank0_offset, aligned_bank, bank1_offset) ||
+            !sota_common::checked_add_u64(bank1_offset, aligned_bank, block_end) ||
             !sota_common::checked_add_u64(config_.base_pinned_address, bank0_offset, addr0) ||
             !sota_common::checked_add_u64(config_.base_pinned_address, bank1_offset, addr1) ||
-            !sota_common::checked_add_u64(config_.base_pinned_address, next_bump, end_addr)) {
+            !sota_common::checked_add_u64(config_.base_pinned_address, block_end, end_addr)) {
             return ZeroCopyPinnedStatus::AlignmentViolation;
         }
         if (!zero_copy_pinned_detail::is_aligned_u64(bank0_offset, config_.page_align_bytes) ||
@@ -514,11 +539,11 @@ public:
 
         channels_.emplace(channel_id, ch);
         reserved_bytes_ = next_reserved;
-        peak_reserved_bytes_ = std::max(peak_reserved_bytes_, reserved_bytes_);
+        peak_reserved_bytes_ = (std::max)(peak_reserved_bytes_, reserved_bytes_);
         auto& dir_reserved =
             (direction == ZeroCopyPinnedDirection::HostToDevice) ? h2d_reserved_bytes_ : d2h_reserved_bytes_;
         dir_reserved = sota_common::saturating_add_u64(dir_reserved, total_needed);
-        bump_offset_bytes_ = next_bump;
+        if (!reused_free_block) bump_offset_bytes_ = next_bump;
         return ZeroCopyPinnedStatus::Ok;
     }
 
@@ -600,12 +625,35 @@ public:
         for (const auto& slot : ch.banks) {
             if (slot.state != ZeroCopyPinnedBankState::Free) return ZeroCopyPinnedStatus::BankBusyInFlight;
         }
-        zero_copy_pinned_detail::sub_clamped(reserved_bytes_, ch.total_reserved_bytes);
+        const std::uint64_t freed_off = ch.banks[0].ring_offset_bytes;
+        const std::uint64_t freed_sz = ch.total_reserved_bytes;
+        zero_copy_pinned_detail::sub_clamped(reserved_bytes_, freed_sz);
         auto& dir_reserved =
             (ch.direction == ZeroCopyPinnedDirection::HostToDevice) ? h2d_reserved_bytes_ : d2h_reserved_bytes_;
-        zero_copy_pinned_detail::sub_clamped(dir_reserved, ch.total_reserved_bytes);
+        zero_copy_pinned_detail::sub_clamped(dir_reserved, freed_sz);
         channels_.erase(it);
-        if (channels_.empty()) bump_offset_bytes_ = 0ULL;
+        if (channels_.empty()) {
+            bump_offset_bytes_ = 0ULL;
+            free_ranges_.clear();
+        } else if (freed_sz > 0ULL) {
+            free_ranges_.push_back({freed_off, freed_sz});
+            std::sort(free_ranges_.begin(), free_ranges_.end(),
+                      [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+            merged.reserve(free_ranges_.size());
+            for (const auto& r : free_ranges_) {
+                if (!merged.empty() && merged.back().first + merged.back().second == r.first) {
+                    merged.back().second += r.second;
+                } else {
+                    merged.push_back(r);
+                }
+            }
+            while (!merged.empty() && merged.back().first + merged.back().second == bump_offset_bytes_) {
+                bump_offset_bytes_ = merged.back().first;
+                merged.pop_back();
+            }
+            free_ranges_ = std::move(merged);
+        }
         return ZeroCopyPinnedStatus::Ok;
     }
 
@@ -717,6 +765,7 @@ private:
     std::uint64_t d2h_reserved_bytes_ = 0ULL;
     std::uint64_t active_inflight_bytes_ = 0ULL;
     std::uint64_t bump_offset_bytes_ = 0ULL;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> free_ranges_;
     std::uint64_t next_fence_id_ = 0ULL;
     std::uint64_t total_leases_granted_ = 0ULL;
     std::uint64_t total_fences_retired_ = 0ULL;
@@ -821,10 +870,10 @@ public:
                                                           : config_.hardware.rx7800xt;
         if (!spec.present) return 0.0;
         double link_gbps = (concurrent_full_duplex && config_.enable_full_duplex_overlap)
-                               ? std::min(spec.pcie_uni_gbps, spec.pcie_bidir_gbps * 0.5)
+                               ? (std::min)(spec.pcie_uni_gbps, spec.pcie_bidir_gbps * 0.5)
                                : spec.pcie_uni_gbps;
         const double divisor = (concurrent_full_duplex ? 2.0 : 1.0) * (dual_gpu_active ? 2.0 : 1.0);
-        return std::min(link_gbps, config_.hardware.ddr5_bandwidth_gbps / divisor);
+        return (std::min)(link_gbps, config_.hardware.ddr5_bandwidth_gbps / divisor);
     }
 
     [[nodiscard]] double estimate_chunk_dma_us(
@@ -900,9 +949,23 @@ public:
             }
             if (req.direction == ZeroCopyPinnedDirection::HostToDevice) has_h2d = true;
             else has_d2h = true;
-            if (req.target_gpu == ZeroCopyPinnedGpuTarget::Rx7800XtGfx1101) uses_rx = true;
-            else if (req.target_gpu == ZeroCopyPinnedGpuTarget::Rtx3060Sm86) uses_rtx = true;
-            else { uses_rx = true; uses_rtx = true; }
+            if (req.target_gpu == ZeroCopyPinnedGpuTarget::Rx7800XtGfx1101) {
+                uses_rx = true;
+            } else if (req.target_gpu == ZeroCopyPinnedGpuTarget::Rtx3060Sm86) {
+                uses_rtx = true;
+            } else {
+                uses_rx = true;
+                const double raw_rx = std::floor(static_cast<double>(req.total_bytes) * config_.dual_gpu_rx7800xt_split_ratio);
+                std::uint64_t rx_b = (std::isfinite(raw_rx) && raw_rx >= 0.0 && raw_rx < static_cast<double>(req.total_bytes))
+                                         ? static_cast<std::uint64_t>(raw_rx)
+                                         : req.total_bytes;
+                std::uint64_t aligned_rx = req.total_bytes;
+                rx_b = (zero_copy_pinned_detail::checked_align_up_u64(rx_b, kZeroCopyPinnedPageBytes, aligned_rx) &&
+                        aligned_rx < req.total_bytes)
+                           ? aligned_rx
+                           : req.total_bytes;
+                if (req.total_bytes > rx_b) uses_rtx = true;
+            }
             if (req.total_bytes > max_single_req_bytes) {
                 max_single_req_bytes = req.total_bytes;
                 max_req_gpu = (req.target_gpu == ZeroCopyPinnedGpuTarget::Rtx3060Sm86)
@@ -936,12 +999,12 @@ public:
                 const std::uint64_t count_u64 =
                     (part_bytes / chunk_cap) + ((part_bytes % chunk_cap) != 0ULL ? 1ULL : 0ULL);
                 const std::uint32_t num_chunks = static_cast<std::uint32_t>(
-                    std::min<std::uint64_t>(count_u64, kZeroCopyPinnedMaxPlanChunks));
+                    (std::min<std::uint64_t>)(count_u64, kZeroCopyPinnedMaxPlanChunks));
 
                 std::uint64_t remaining = part_bytes;
                 std::uint64_t cur_offset = base_offset;
                 for (std::uint32_t c = 0U; c < num_chunks && remaining > 0ULL; ++c) {
-                    const std::uint64_t sz = std::min(remaining, chunk_cap);
+                    const std::uint64_t sz = (std::min)(remaining, chunk_cap);
                     std::uint64_t aligned_sz = sz;
                     (void)zero_copy_pinned_detail::checked_align_up_u64(
                         sz, kZeroCopyPinnedCacheLineBytes, aligned_sz);
@@ -1016,18 +1079,18 @@ public:
                                           ? tl.h2d_free_us
                                           : (full_duplex ? tl.d2h_free_us : tl.h2d_free_us);
             if (ch.direction == ZeroCopyPinnedDirection::HostToDevice) {
-                ch.dma_start_us = std::max(dma_engine_free, tl.bank_free_us[bank]);
+                ch.dma_start_us = (std::max)(dma_engine_free, tl.bank_free_us[bank]);
                 ch.dma_end_us = ch.dma_start_us + ch.dma_duration_us;
                 dma_engine_free = ch.dma_end_us;
-                ch.compute_start_us = std::max(tl.compute_free_us, ch.dma_end_us);
+                ch.compute_start_us = (std::max)(tl.compute_free_us, ch.dma_end_us);
                 ch.compute_end_us = ch.compute_start_us + ch.compute_duration_us;
                 tl.compute_free_us = ch.compute_end_us;
                 tl.bank_free_us[bank] = ch.compute_end_us;
             } else {
-                ch.compute_start_us = std::max(tl.compute_free_us, tl.bank_free_us[bank]);
+                ch.compute_start_us = (std::max)(tl.compute_free_us, tl.bank_free_us[bank]);
                 ch.compute_end_us = ch.compute_start_us + ch.compute_duration_us;
                 tl.compute_free_us = ch.compute_end_us;
-                ch.dma_start_us = std::max({dma_engine_free, ch.compute_end_us, tl.bank_free_us[bank]});
+                ch.dma_start_us = (std::max)({dma_engine_free, ch.compute_end_us, tl.bank_free_us[bank]});
                 ch.dma_end_us = ch.dma_start_us + ch.dma_duration_us;
                 dma_engine_free = ch.dma_end_us;
                 tl.bank_free_us[bank] = ch.dma_end_us;
@@ -1039,7 +1102,7 @@ public:
             if (ch.compute_duration_us > 0.0 && std::isfinite(ch.compute_start_us) && std::isfinite(ch.compute_end_us)) {
                 tl.compute_intervals.emplace_back(ch.compute_start_us, ch.compute_end_us);
             }
-            worst_chunk_dma_us = std::max(worst_chunk_dma_us, ch.dma_duration_us);
+            worst_chunk_dma_us = (std::max)(worst_chunk_dma_us, ch.dma_duration_us);
 
             plan.total_transfer_bytes = sota_common::saturating_add_u64(plan.total_transfer_bytes, ch.size_bytes);
             auto& dir_bytes = (ch.direction == ZeroCopyPinnedDirection::HostToDevice)
@@ -1057,7 +1120,7 @@ public:
             std::size_t out = 0U;
             for (std::size_t i = 1U; i < ivs.size(); ++i) {
                 if (ivs[i].first <= ivs[out].second) {
-                    ivs[out].second = std::max(ivs[out].second, ivs[i].second);
+                    ivs[out].second = (std::max)(ivs[out].second, ivs[i].second);
                 } else {
                     ivs[++out] = ivs[i];
                 }
@@ -1078,8 +1141,8 @@ public:
             std::size_t i = 0, j = 0;
             double overlap = 0.0;
             while (i < a.size() && j < b.size()) {
-                const double lo = std::max(a[i].first, b[j].first);
-                const double hi = std::min(a[i].second, b[j].second);
+                const double lo = (std::max)(a[i].first, b[j].first);
+                const double hi = (std::min)(a[i].second, b[j].second);
                 if (hi > lo) overlap += (hi - lo);
                 if (a[i].second < b[j].second) ++i;
                 else ++j;
@@ -1094,7 +1157,7 @@ public:
             sum_dma_us += interval_sum(timelines[d].dma_intervals);
             sum_compute_us += interval_sum(timelines[d].compute_intervals);
             sum_overlap_us += interval_intersection(timelines[d].dma_intervals, timelines[d].compute_intervals);
-            max_end_us = std::max(max_end_us, std::max({timelines[d].h2d_free_us,
+            max_end_us = (std::max)(max_end_us, (std::max)({timelines[d].h2d_free_us,
                                                         timelines[d].d2h_free_us,
                                                         timelines[d].compute_free_us}));
         }
@@ -1109,8 +1172,8 @@ public:
                                        });
             double ovl = 0.0;
             for (; it != civs.end() && it->first < ch.dma_end_us; ++it) {
-                const double lo = std::max(ch.dma_start_us, it->first);
-                const double hi = std::min(ch.dma_end_us, it->second);
+                const double lo = (std::max)(ch.dma_start_us, it->first);
+                const double hi = (std::min)(ch.dma_end_us, it->second);
                 if (hi > lo) ovl += (hi - lo);
             }
             ch.overlapped_us = ovl;
@@ -1120,13 +1183,13 @@ public:
         plan.total_chunk_count = static_cast<std::uint32_t>(plan.chunks.size());
         plan.total_dma_us = sum_dma_us;
         plan.total_compute_us = sum_compute_us;
-        plan.overlapped_us = std::min(sum_overlap_us, sum_dma_us);
-        plan.exposed_dma_us = std::max(0.0, plan.total_dma_us - plan.overlapped_us);
+        plan.overlapped_us = (std::min)(sum_overlap_us, sum_dma_us);
+        plan.exposed_dma_us = (std::max)(0.0, plan.total_dma_us - plan.overlapped_us);
         plan.makespan_us = max_end_us;
         plan.overlap_ratio = (plan.total_dma_us > 0.0)
                                  ? zero_copy_pinned_detail::clamp_unit_double(plan.overlapped_us / plan.total_dma_us)
                                  : 1.0;
-        const double min_bound = std::min(plan.total_compute_us, plan.total_dma_us);
+        const double min_bound = (std::min)(plan.total_compute_us, plan.total_dma_us);
         plan.dma_hiding_efficiency =
             (min_bound > 0.0) ? zero_copy_pinned_detail::clamp_unit_double(plan.overlapped_us / min_bound)
                               : ((plan.total_dma_us == 0.0) ? 1.0 : 0.0);
@@ -1205,7 +1268,7 @@ public:
         }
 
         const std::size_t stage_limit =
-            std::min<std::size_t>(result.plan.chunks.size(), kZeroCopyPinnedDoubleBufferBanks);
+            (std::min<std::size_t>)(result.plan.chunks.size(), kZeroCopyPinnedDoubleBufferBanks);
         result.leases.reserve(stage_limit);
         auto rollback = [&]() noexcept {
             for (const auto& prev : result.leases) {
@@ -1238,8 +1301,13 @@ public:
             total_chunks_scheduled_, result.plan.total_chunk_count);
         total_bytes_streamed_ = sota_common::saturating_add_u64(
             total_bytes_streamed_, result.plan.total_transfer_bytes);
-        if (std::isfinite(result.plan.total_dma_us)) cumulative_dma_us_ += result.plan.total_dma_us;
-        if (std::isfinite(result.plan.overlapped_us)) cumulative_overlapped_us_ += result.plan.overlapped_us;
+        auto add_finite_clamped = [](double& acc, double delta) noexcept {
+            if (!std::isfinite(delta) || delta <= 0.0) return;
+            const double next = acc + delta;
+            acc = std::isfinite(next) ? next : (std::numeric_limits<double>::max)();
+        };
+        add_finite_clamped(cumulative_dma_us_, result.plan.total_dma_us);
+        add_finite_clamped(cumulative_overlapped_us_, result.plan.overlapped_us);
 
         result.status = ZeroCopyPinnedStatus::Ok;
         return result;

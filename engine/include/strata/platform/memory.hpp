@@ -53,8 +53,15 @@ uint64_t total_physical_memory();
 /// a sixth of the drive traffic).
 inline bool file_cache_keeps(uint64_t avail, uint64_t arena_bytes, uint64_t read_bytes,
                              uint64_t margin = 4ull << 30, double hot_fraction = 1.0, uint64_t floor_bytes = 0) {
-    const uint64_t room = avail > arena_bytes + margin ? avail - arena_bytes - margin : 0;
-    uint64_t need = (uint64_t) ((double) read_bytes * hot_fraction);
+    const uint64_t room = (avail > arena_bytes && (avail - arena_bytes) > margin)
+        ? (avail - arena_bytes - margin)
+        : 0;
+    uint64_t need = 0;
+    if (hot_fraction >= 1.0) {
+        need = read_bytes;
+    } else if (hot_fraction > 0.0) {
+        need = static_cast<uint64_t>(static_cast<double>(read_bytes) * hot_fraction);
+    }
     if (need < floor_bytes) need = floor_bytes;
     if (need > read_bytes) need = read_bytes;
     return room >= need;
@@ -72,7 +79,7 @@ inline bool file_cache_keeps(uint64_t avail, uint64_t arena_bytes, uint64_t read
 /// half, 1.5x.
 inline bool file_tier_prefers_direct(double held_fraction, double direct_bps, double cached_bps) {
     if (!(direct_bps > 0.0) || !(cached_bps > 0.0)) return false;
-    if (held_fraction >= 0.5 || direct_bps < 4.0e9) return false;
+    if (!(held_fraction >= 0.0) || held_fraction >= 0.5 || direct_bps < 4.0e9) return false;
     const double ratio = direct_bps / cached_bps;
     return held_fraction < 0.3 ? ratio >= 1.3 : ratio >= 1.5;
 }

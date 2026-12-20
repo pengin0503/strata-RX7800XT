@@ -102,7 +102,7 @@ inline uint64_t kh_mix(uint64_t z) noexcept {
 inline double gumbel_noise(uint64_t seed, uint64_t counter, uint32_t token) noexcept {
     const uint64_t h = kh_mix(kh_mix(kh_mix(seed) ^ counter) ^
                               (static_cast<uint64_t>(token) * 0xD6E8FEB86659FD93ull));
-    const double u = (static_cast<double>(h >> 11) + 0.5) * (1.0 / 9007199254740992.0);  // (0, 1)
+    const double u = static_cast<double>((h >> 11) | 1ull) * (1.0 / 9007199254740992.0);  // (0, 1)
     return -std::log(-std::log(u));
 }
 

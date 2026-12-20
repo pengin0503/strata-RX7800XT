@@ -157,25 +157,41 @@ public:
         if (cfg.baseline_fixed_t < 1 || cfg.baseline_fixed_t > 6) {
             return false;
         }
-        if (!(cfg.target_verify_base_bytes > 0.0) || !(cfg.draft_step_bytes >= 0.0) ||
-            !(cfg.verify_per_token_bytes >= 0.0) || !(cfg.effective_bandwidth_gbps > 0.0)) {
+        if (!std::isfinite(cfg.target_verify_base_bytes) || !(cfg.target_verify_base_bytes > 0.0) ||
+            !std::isfinite(cfg.draft_step_bytes) || !(cfg.draft_step_bytes >= 0.0) ||
+            !std::isfinite(cfg.verify_per_token_bytes) || !(cfg.verify_per_token_bytes >= 0.0) ||
+            !std::isfinite(cfg.effective_bandwidth_gbps) || !(cfg.effective_bandwidth_gbps > 0.0) ||
+            !std::isfinite(cfg.draft_step_launch_us) || !(cfg.draft_step_launch_us >= 0.0)) {
             return false;
         }
-        if (cfg.mall_cache_hit_ratio < 0.0 || cfg.mall_cache_hit_ratio >= 1.0) {
+        if (!std::isfinite(cfg.mall_cache_hit_ratio) ||
+            cfg.mall_cache_hit_ratio < 0.0 || cfg.mall_cache_hit_ratio >= 1.0) {
             return false;
         }
-        if (cfg.ewma_alpha_decay <= 0.0 || cfg.ewma_alpha_decay > 1.0 ||
-            cfg.ewma_tok_decay <= 0.0 || cfg.ewma_tok_decay > 1.0 ||
-            cfg.ewma_var_decay <= 0.0 || cfg.ewma_var_decay > 1.0) {
+        if (!std::isfinite(cfg.initial_alpha) || cfg.initial_alpha < 0.0 || cfg.initial_alpha > 1.0) {
+            return false;
+        }
+        if (!std::isfinite(cfg.ewma_alpha_decay) || cfg.ewma_alpha_decay <= 0.0 || cfg.ewma_alpha_decay > 1.0 ||
+            !std::isfinite(cfg.ewma_tok_decay) || cfg.ewma_tok_decay <= 0.0 || cfg.ewma_tok_decay > 1.0 ||
+            !std::isfinite(cfg.ewma_var_decay) || cfg.ewma_var_decay <= 0.0 || cfg.ewma_var_decay > 1.0) {
             return false;
         }
         if (cfg.variance_window_rounds == 0) {
             return false;
         }
-        if (cfg.throughput_regression_ratio <= 0.0 || cfg.throughput_regression_ratio > 1.0) {
+        if (!std::isfinite(cfg.min_hysteresis_gain) || cfg.min_hysteresis_gain < 0.0 || cfg.min_hysteresis_gain >= 1.0) {
             return false;
         }
-        if (cfg.max_acceptance_stddev <= 0.0) {
+        if (!std::isfinite(cfg.min_top1_prob) || cfg.min_top1_prob < 0.0 || cfg.min_top1_prob > 1.0 ||
+            !std::isfinite(cfg.min_logit_margin) || cfg.min_logit_margin < 0.0 ||
+            !std::isfinite(cfg.min_cumulative_prob) || cfg.min_cumulative_prob < 0.0 || cfg.min_cumulative_prob > 1.0) {
+            return false;
+        }
+        if (!std::isfinite(cfg.throughput_regression_ratio) ||
+            cfg.throughput_regression_ratio <= 0.0 || cfg.throughput_regression_ratio > 1.0) {
+            return false;
+        }
+        if (!std::isfinite(cfg.max_acceptance_stddev) || cfg.max_acceptance_stddev <= 0.0) {
             return false;
         }
         return true;
@@ -225,6 +241,9 @@ public:
         if (t <= 0) {
             return 1.0;
         }
+        if (!std::isfinite(alpha)) {
+            return 1.0;
+        }
         const double a = std::clamp(alpha, 0.0, 1.0);
         if (a > 0.999999) {
             return static_cast<double>(t + 1);
@@ -246,7 +265,7 @@ public:
 
     // Modeled RX 7800 XT effective memory traffic B(T) in bytes for a round of T draft steps.
     double modeled_round_bytes(int t) const noexcept {
-        const int steps = std::max(0, t);
+        const int steps = (std::max)(0, t);
         return cfg_.target_verify_base_bytes +
                static_cast<double>(steps) * marginal_draft_step_bytes();
     }
@@ -256,7 +275,7 @@ public:
         est.horizon_t = t;
         est.expected_commits = expected_commits(t, alpha);
         est.modeled_bytes = modeled_round_bytes(t);
-        est.bytes_per_commit = est.modeled_bytes / std::max(est.expected_commits, 1.0);
+        est.bytes_per_commit = est.modeled_bytes / (std::max)(est.expected_commits, 1.0);
         return est;
     }
 
@@ -286,7 +305,7 @@ public:
         if (best.horizon_t != active_t_) {
             const double rel_gain =
                 (current.bytes_per_commit - best.bytes_per_commit) /
-                std::max(current.bytes_per_commit, 1.0);
+                (std::max)(current.bytes_per_commit, 1.0);
             if (rel_gain >= cfg_.min_hysteresis_gain) {
                 return best.horizon_t;
             }
@@ -308,7 +327,9 @@ public:
         int planned_t,
         const DraftStepSignal& signal) noexcept {
         DraftCutoffDecision dec{};
-        const double p = std::clamp(signal.top1_prob, 0.0, 1.0);
+        const bool finite_prob = std::isfinite(signal.top1_prob);
+        const bool finite_margin = std::isfinite(signal.logit_margin);
+        const double p = finite_prob ? std::clamp(signal.top1_prob, 0.0, 1.0) : 0.0;
         round_cumulative_prob_ *= p;
         dec.cumulative_prob = round_cumulative_prob_;
 
@@ -335,7 +356,7 @@ public:
             return dec;
         }
 
-        if (p < cfg_.min_top1_prob) {
+        if (!finite_prob || p < cfg_.min_top1_prob) {
             total_cutoff_skips_ += static_cast<std::uint64_t>(planned_t - completed_step);
             dec.continue_draft = false;
             dec.next_step_index = completed_step;
@@ -343,7 +364,7 @@ public:
             return dec;
         }
 
-        if (signal.logit_margin < cfg_.min_logit_margin) {
+        if (!finite_margin || signal.logit_margin < cfg_.min_logit_margin) {
             total_cutoff_skips_ += static_cast<std::uint64_t>(planned_t - completed_step);
             dec.continue_draft = false;
             dec.next_step_index = completed_step;
@@ -369,8 +390,8 @@ public:
     // after target verification completes.
     void record_round(const RoundFeedback& fb) noexcept {
         ++total_rounds_;
-        const int planned = std::max(0, fb.planned_t);
-        const int executed = std::clamp(fb.executed_draft_steps, 0, std::max(planned, fb.executed_draft_steps));
+        const int planned = (std::max)(0, fb.planned_t);
+        const int executed = std::clamp(fb.executed_draft_steps, 0, planned);
         const int committed = std::clamp(fb.committed_tokens, 1, executed + 1);
 
         total_draft_steps_planned_ += static_cast<std::uint64_t>(planned);
@@ -383,11 +404,11 @@ public:
         // Guarantees E[accepted] / E[tested] == alpha for every T >= 1.
         if (executed > 0) {
             const int accepted = committed - 1;
-            const int tested = std::min(accepted + 1, executed);
+            const int tested = (std::min)(accepted + 1, executed);
             const double lam = cfg_.ewma_alpha_decay;
             ewma_accepted_ = (1.0 - lam) * ewma_accepted_ + lam * static_cast<double>(accepted);
             ewma_tested_ = (1.0 - lam) * ewma_tested_ + lam * static_cast<double>(tested);
-            ewma_alpha_ = std::clamp(ewma_accepted_ / std::max(ewma_tested_, 1e-6), 0.0, 0.995);
+            ewma_alpha_ = std::clamp(ewma_accepted_ / (std::max)(ewma_tested_, 1e-6), 0.0, 0.995);
 
             // Micro-window acceptance variance tracking.
             window_accepted_ += static_cast<double>(accepted);
@@ -396,7 +417,7 @@ public:
 
             if (window_rounds_accum_ >= cfg_.variance_window_rounds) {
                 const double w_alpha =
-                    std::clamp(window_accepted_ / std::max(window_tested_, 1e-6), 0.0, 1.0);
+                    std::clamp(window_accepted_ / (std::max)(window_tested_, 1e-6), 0.0, 1.0);
                 if (!has_window_sample_) {
                     ewma_window_mean_ = w_alpha;
                     ewma_window_var_ = 0.0;
@@ -414,7 +435,7 @@ public:
                 // Evaluate variance-spike safety rail (only when active & past warmup).
                 if (cfg_.enabled && config_valid_ && !rolled_back_ &&
                     total_rounds_ > cfg_.warmup_rounds) {
-                    const double stddev = std::sqrt(std::max(ewma_window_var_, 0.0));
+                    const double stddev = std::sqrt((std::max)(ewma_window_var_, 0.0));
                     if (stddev > cfg_.max_acceptance_stddev) {
                         ++consecutive_var_spikes_;
                         if (consecutive_var_spikes_ >= cfg_.variance_spike_patience) {
@@ -428,8 +449,11 @@ public:
         }
 
         // Realized committed tok/s tracking & regression guard.
-        if (fb.round_duration_ms > 0.0) {
+        if (std::isfinite(fb.round_duration_ms) && fb.round_duration_ms > 1e-9) {
             const double tok_s = static_cast<double>(committed) / (fb.round_duration_ms * 1e-3);
+            if (!std::isfinite(tok_s)) {
+                return;
+            }
             if (total_rounds_ <= cfg_.warmup_rounds) {
                 baseline_tok_sum_ += tok_s;
                 ++baseline_samples_;
@@ -462,7 +486,7 @@ public:
             active_t_ = cfg_.baseline_fixed_t;
             ++rounds_since_rollback_;
             if (!cfg_.sticky_rollback && rounds_since_rollback_ >= cfg_.rollback_cooldown_rounds) {
-                const double stddev = std::sqrt(std::max(ewma_window_var_, 0.0));
+                const double stddev = std::sqrt((std::max)(ewma_window_var_, 0.0));
                 const bool var_ok = stddev <= cfg_.max_acceptance_stddev * 0.85;
                 const bool tp_ok = (baseline_tok_per_sec_ <= 0.0) ||
                                    (ewma_tok_per_sec_ >= cfg_.throughput_regression_ratio * baseline_tok_per_sec_);
@@ -485,7 +509,7 @@ public:
     RollbackReason rollback_reason() const noexcept { return rollback_reason_; }
     int active_horizon() const noexcept { return active_t_; }
     double ewma_alpha() const noexcept { return ewma_alpha_; }
-    double ewma_alpha_stddev() const noexcept { return std::sqrt(std::max(ewma_window_var_, 0.0)); }
+    double ewma_alpha_stddev() const noexcept { return std::sqrt((std::max)(ewma_window_var_, 0.0)); }
 
     TelemetrySnapshot snapshot() const noexcept {
         TelemetrySnapshot s{};

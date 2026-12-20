@@ -39,7 +39,11 @@ inline bool env_exact_one(const char* name) noexcept {
 
 inline bool env_is_zero_or_unset(const char* name) noexcept {
     const char* raw = (name != nullptr && name[0] != '\0') ? std::getenv(name) : nullptr;
-    return raw == nullptr || raw[0] == '\0' || sota_common::env_flag_explicitly_disabled(name);
+    if (raw == nullptr || raw[0] == '\0') return true;
+    return sota_common::ascii_iequals(raw, "0") ||
+           sota_common::ascii_iequals(raw, "false") ||
+           sota_common::ascii_iequals(raw, "off") ||
+           sota_common::ascii_iequals(raw, "no");
 }
 
 inline constexpr std::uint32_t ceil_div_u32(std::uint32_t a, std::uint32_t b) noexcept {
@@ -50,7 +54,7 @@ inline constexpr std::uint32_t align_up_u32(std::uint32_t v, std::uint32_t align
     if (align == 0u) return v;
     const std::uint64_t a64 = static_cast<std::uint64_t>(align);
     const std::uint64_t aligned = ((static_cast<std::uint64_t>(v) + a64 - 1ULL) / a64) * a64;
-    const std::uint64_t hi = static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max());
+    const std::uint64_t hi = static_cast<std::uint64_t>((std::numeric_limits<std::uint32_t>::max)());
     return static_cast<std::uint32_t>(aligned > hi ? hi : aligned);
 }
 
@@ -483,7 +487,7 @@ inline UnifiedMaxFlatPartialMergeResult unified_max_flat_merge_partials_f32(
     }
 
     const float total_sum_f32 = static_cast<float>(total_sum);
-    if (!(total_sum > 0.0) || !std::isfinite(total_sum) || !std::isfinite(total_sum_f32)) {
+    if (!(total_sum > 0.0) || !std::isfinite(total_sum) || !std::isfinite(total_sum_f32) || !(total_sum_f32 > 0.0f)) {
         return fail_zero();
     }
 
@@ -668,10 +672,10 @@ inline UnifiedMaxFlatGemmPlan unified_max_flat_plan_gemm(
         const std::uint32_t min_k_per_split = plan.tile_k * plan.buffer_stages;
         if (base_blocks > 0u && base_blocks < static_cast<std::uint64_t>(target_blocks) &&
             req.k >= min_k_per_split * 2u) {
-            const std::uint32_t max_k_splits = std::min(kMaxSplitK, req.k / min_k_per_split);
+            const std::uint32_t max_k_splits = (std::min)(kMaxSplitK, req.k / min_k_per_split);
             const std::uint32_t desired = unified_max_flat_detail::ceil_div_u32(
                 target_blocks, static_cast<std::uint32_t>(base_blocks));
-            plan.split_k = std::max(1u, std::min(desired, std::max(1u, max_k_splits)));
+            plan.split_k = (std::max)(1u, (std::min)(desired, (std::max)(1u, max_k_splits)));
         } else {
             plan.split_k = 1u;
         }
@@ -707,7 +711,7 @@ inline UnifiedMaxFlatGemmPlan unified_max_flat_plan_gemm(
         static_cast<std::uint64_t>(plan.grid_x) *
         static_cast<std::uint64_t>(plan.grid_y) *
         static_cast<std::uint64_t>(plan.grid_z);
-    plan.cu_or_sm_occupancy_ratio = std::min(
+    plan.cu_or_sm_occupancy_ratio = (std::min)(
         1.0f, static_cast<float>(total_blocks) / static_cast<float>(plan.gpu_spec.compute_units_or_sms));
     plan.valid = (plan.shared_mem_bytes <= smem_cap) &&
                  (plan.threads_per_block % wave_size == 0u) &&

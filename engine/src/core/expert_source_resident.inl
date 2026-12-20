@@ -520,6 +520,7 @@ int64_t FileExpertSource::commit_flip() {
             }
             ++n;
             if (!override_.empty() && x.out < override_.size()) override_[x.out] = nullptr;
+            if (!soft_in_.empty() && x.out < soft_in_.size()) soft_in_[x.out] = SIZE_MAX;
             continue;
         }
         const uint64_t at = x.in < complement_offsets_.size() ? complement_offsets_[x.in] : kNoComplement;
@@ -529,6 +530,7 @@ int64_t FileExpertSource::commit_flip() {
             detail::exchange_cache_complement(complement_offsets_, x.in, x.out))
             ++n;
         if (!override_.empty() && x.out < override_.size()) override_[x.out] = nullptr;
+        if (!soft_in_.empty() && x.out < soft_in_.size()) soft_in_[x.out] = SIZE_MAX;
     }
     fs_hold_staged(false);
     staged_.clear();

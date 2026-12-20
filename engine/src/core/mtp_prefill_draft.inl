@@ -552,7 +552,10 @@ bool MtpDrafter::enable_fixed_t3(const std::vector<int64_t>& prompt) {
         // an ID in the loaded subset. Only the host index consumes RAM.
         if (n_vocab_ <= 0 || (int64_t) dvocab_host_.size() != n_dvocab_) return false;
         relay_vocab_.assign((size_t) n_vocab_, false);
-        for (int32_t id : dvocab_host_) relay_vocab_[(size_t) id] = true;
+        for (int32_t id : dvocab_host_) {
+            if (id < 0 || id >= n_vocab_) return false;
+            relay_vocab_[(size_t) id] = true;
+        }
         tail_relay_.start();
         for (int64_t id : prompt) {
             if (id < 0 || id >= n_vocab_) return false;
@@ -650,7 +653,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (!decode_ready(err)) return false;   // the steps read the 512 experts (record_rest)
     if (g_ == nullptr || tokens == nullptr || drafts == nullptr) { err = "mtp: null draft argument"; return false; }
     const OnDevice on_device(device_);
-    if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
+    if (T < 1 || T > max_t_ || a < 0 || a >= T || p < 0 || p > (std::numeric_limits<int64_t>::max)() - a) { err = "mtp: draft arguments out of range"; return false; }
     if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
     // #783 PR-i (stuchapin909): the round runs for the cells up to the accepted row a (T = a + 1): the K/V of the rejected
     // rows is not caught up - no later read reaches a cell past the one being drafted and the next round writes it first
@@ -822,7 +825,11 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             }
         }
         for (int j = 1; j < neural; ++j) {
-            if (!launch_step(j)) return false;
+            if (!launch_step(j)) {
+                relay_pending_ = false;
+                (void) mtp_stream_sync(cs_);
+                return false;
+            }
         }
         (void) cudaStreamQuery(cs_);
         prefetch_ple(tokens[a]);
@@ -840,6 +847,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (skip_fast_tail) {
             if (!record_tail()) {
                 if (const cudaError_t sync_err = mtp_stream_sync_status(cs_); sync_err != cudaSuccess) {
+                    relay_pending_ = false;
                     (void) cudaGetLastError();
                     err = std::string("mtp draft: ") + cudaGetErrorString(sync_err);
                     return false;
@@ -847,6 +855,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             }
         } else {
             if (const cudaError_t sync_err = mtp_stream_sync_status(cs_); sync_err != cudaSuccess) {
+                relay_pending_ = false;
                 (void) cudaGetLastError();
                 err = std::string("mtp draft: ") + cudaGetErrorString(sync_err);
                 return false;
@@ -859,7 +868,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         }
         if (fixed_t3_ != strata::spec::FixedT3::off) {
             for (int j = 0; j < neural; ++j) {
-                if (drafts[j] < 0 || drafts[j] >= n_vocab_) { err = "mtp: missing fixed T3 output"; return false; }
+                if (drafts[j] < 0 || drafts[j] >= n_vocab_) { relay_pending_ = false; err = "mtp: missing fixed T3 output"; return false; }
             }
             fixed_steps_ += neural;
             relay_hits_ += max_steps - neural;
@@ -890,7 +899,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
             if (dt) cudaEventRecord(g_dt.eb[j], cs_);
             tl = Clock::now();
-            if (!launch_step(j)) return false;
+            if (!launch_step(j)) { (void) mtp_stream_sync(cs_); return false; }
             if (dt) g_dt.launch_ms += hms(tl);
             if (dt) cudaEventRecord(g_dt.ea[j], cs_);
             (void) cudaStreamQuery(cs_);
@@ -1080,7 +1089,9 @@ bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int3
         err = "mtp: draft arguments out of range";
         return false;
     }
-    if (a < max_t_) return draft(std::min(T, max_t_), tokens, p, a, drafts, err, probs, min_p, n_drafts, result);
+    if (a < max_t_) return draft((std::min)(T, max_t_), tokens, p, a, drafts, err, probs, min_p, n_drafts, result);
+    if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
+    if (!decode_ready(err)) return false;
     // the window's rows: the bound buffer, or the rows draft() would stage from
     const float* rows = (src_R_ != nullptr && src_R_ != window_R_) ? src_R_ : window_R_;
     if (rows == nullptr) { err = "mtp: no window rows bound"; return false; }
@@ -1167,29 +1178,31 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     h_row_[1] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
-    chain_early_ = std::max(0, std::min(n_early, n_out));
+    const int early = (std::max)(0, (std::min)(n_early, n_out));
     bool ok = false;
     if (eager_mode) {
         ScopedMtpEager se;
         ok = capture_round(T, false, err);
-        if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
+        if (ok && early >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
         for (int j = 1; ok && j < n_out; ++j) {
             ok = capture_step(j, false, err);
-            if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+            if (ok && j < early) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
         }
     } else {
         ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
-        if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
+        if (ok && early >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
         for (int j = 1; ok && j < n_out; ++j) {
             ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
-            if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+            if (ok && j < early) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
         }
     }
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         const cudaError_t last = cudaGetLastError();
+        (void) mtp_stream_sync(cs_);
         if (err.empty()) err = std::string("mtp chain: ") + cudaGetErrorString(last);
         return false;
     }
+    chain_early_ = early;
     (void) cudaStreamQuery(cs_);   // submit queue immediately
     steps_seen_ = 0;
     chain_live_ = true;
@@ -1222,6 +1235,8 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     }
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         const cudaError_t last = cudaGetLastError();
+        (void) mtp_stream_sync(cs_);
+        chain_live_ = false;
         if (err.empty()) err = std::string("mtp chain: ") + cudaGetErrorString(last);
         return false;
     }
@@ -1239,7 +1254,7 @@ int MtpDrafter::chain_outputs_ready(std::string& err) {
     while (steps_seen_ < chain_early_) {
         const cudaError_t q = cudaEventQuery(ev_step_[steps_seen_]);
         if (q == cudaErrorNotReady) break;
-        if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+        if (q != cudaSuccess) { (void) cudaGetLastError(); err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
         chain_tok_[steps_seen_] = ((volatile int32_t*) h_out_)[steps_seen_];
         chain_prob_[steps_seen_] = ((volatile float*) h_prob_)[steps_seen_];
         ++steps_seen_;
@@ -1253,7 +1268,7 @@ int MtpDrafter::chain_poll(std::string& err) {
     const cudaError_t q = cudaEventQuery(ev_chain_);
     if (q == cudaErrorNotReady) return 0;
     chain_live_ = false;
-    if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+    if (q != cudaSuccess) { (void) cudaGetLastError(); err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
     // Early-event readers have already latched these immutably published
     // outputs. In an extension those slots belong to the preceding chain.
     for (int j = steps_seen_; j < chain_n_; ++j) {

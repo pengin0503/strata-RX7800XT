@@ -433,7 +433,7 @@ inline std::vector<float> blend_snapkv_h2o_scores(
     std::size_t non_finite = 0u;
     const double a = std::isfinite(alpha) ? static_cast<double>(std::clamp(alpha, 0.0f, 1.0f)) : 0.5;
     const double b = 1.0 - a;
-    const std::size_t n = std::max(obs_scores.size(), h2o_cumulative_scores.size());
+    const std::size_t n = (std::max)(obs_scores.size(), h2o_cumulative_scores.size());
     std::vector<float> out(n, 0.0f);
     for (std::size_t i = 0u; i < n; ++i) {
         const float o = (i < obs_scores.size()) ? snapkv_detail::sanitize_score(obs_scores[i], non_finite) : 0.0f;
@@ -493,14 +493,29 @@ inline std::vector<float> pool_importance_scores_1d(
     };
 
     auto fill_avg_pool = [&](std::vector<float>& dst, bool blend_with_existing) {
-        std::vector<double> prefix(n + 1u, 0.0);
+        double max_clean = 0.0;
         for (std::size_t i = 0u; i < n; ++i) {
-            prefix[i + 1u] = prefix[i] + static_cast<double>(clean[i]);
+            const double v = static_cast<double>(clean[i]);
+            if (v > max_clean) max_clean = v;
+        }
+        const bool use_direct_sum = (k <= 64u) || (max_clean > 1e12);
+        std::vector<double> prefix;
+        if (!use_direct_sum) {
+            prefix.assign(n + 1u, 0.0);
+            for (std::size_t i = 0u; i < n; ++i) {
+                prefix[i + 1u] = prefix[i] + static_cast<double>(clean[i]);
+            }
         }
         for (std::size_t i = 0u; i < n; ++i) {
             const std::size_t win_lo = (i > half) ? (i - half) : 0u;
             const std::size_t win_hi = (half < (n - 1u - i)) ? (i + half) : (n - 1u);
-            const double avg = (prefix[win_hi + 1u] - prefix[win_lo]) / static_cast<double>((win_hi - win_lo) + 1u);
+            double sum = 0.0;
+            if (use_direct_sum) {
+                for (std::size_t j = win_lo; j <= win_hi; ++j) sum += static_cast<double>(clean[j]);
+            } else {
+                sum = prefix[win_hi + 1u] - prefix[win_lo];
+            }
+            const double avg = sum / static_cast<double>((win_hi - win_lo) + 1u);
             const float av = snapkv_detail::clamp_nonneg_double_to_float(avg);
             dst[i] = blend_with_existing
                          ? snapkv_detail::clamp_nonneg_double_to_float(
@@ -579,8 +594,8 @@ inline SnapKvEvictionPlan plan_snapkv_eviction(const SnapKvPlannerConfig& cfg,
     if (seq_len <= budget.effective_token_budget) {
         plan.retained_indices.resize(seq_len);
         for (std::size_t i = 0u; i < seq_len; ++i) plan.retained_indices[i] = i;
-        const std::size_t sinks = std::min(cfg.sink_tokens, seq_len);
-        const std::size_t recent = std::min(cfg.recent_window_tokens, seq_len - sinks);
+        const std::size_t sinks = (std::min)(cfg.sink_tokens, seq_len);
+        const std::size_t recent = (std::min)(cfg.recent_window_tokens, seq_len - sinks);
         plan.retained_sink_tokens = sinks;
         plan.retained_heavy_hitter_tokens = seq_len - sinks - recent;
         plan.retained_recent_tokens = recent;
@@ -590,15 +605,15 @@ inline SnapKvEvictionPlan plan_snapkv_eviction(const SnapKvPlannerConfig& cfg,
     }
 
     const std::size_t B = budget.effective_token_budget;
-    const std::size_t sink_count = std::min(cfg.sink_tokens, B);
+    const std::size_t sink_count = (std::min)(cfg.sink_tokens, B);
     const std::size_t budget_after_sinks = B - sink_count;
     const std::size_t recent_count =
-        std::min(cfg.recent_window_tokens, std::min(budget_after_sinks, seq_len - sink_count));
+        (std::min)(cfg.recent_window_tokens, (std::min)(budget_after_sinks, seq_len - sink_count));
     const std::size_t hh_budget = budget_after_sinks - recent_count;
     const std::size_t middle_begin = sink_count;
     const std::size_t middle_end = seq_len - recent_count;
     const std::size_t middle_len = (middle_begin < middle_end) ? (middle_end - middle_begin) : 0u;
-    const std::size_t take_k = std::min(hh_budget, middle_len);
+    const std::size_t take_k = (std::min)(hh_budget, middle_len);
 
     std::size_t sanitized_count = 0u;
     std::vector<std::size_t> selected_hh;
@@ -680,6 +695,10 @@ inline SnapKvHybridModelPlan plan_hybrid_model_snapkv(
     std::size_t seq_len) {
     SnapKvHybridModelPlan out{};
     out.env_enabled = snapkv_heavy_hitter_enabled();
+    if (layer_kinds.size() > (std::numeric_limits<std::uint32_t>::max)()) {
+        out.status = SnapKvStatus::InvalidConfig;
+        return out;
+    }
     out.total_layers = static_cast<std::uint32_t>(layer_kinds.size());
     out.per_layer_status.resize(layer_kinds.size(), SnapKvStatus::Ok);
     out.per_layer_bypassed.resize(layer_kinds.size(), false);
@@ -734,7 +753,7 @@ inline SnapKvHybridModelPlan plan_hybrid_model_snapkv(
         return out;
     }
 
-    const std::size_t retained = std::min(seq_len, budget.effective_token_budget);
+    const std::size_t retained = (std::min)(seq_len, budget.effective_token_budget);
     std::uint64_t total_kv = 0ULL;
     if (!sota_common::checked_mul_u64(static_cast<std::uint64_t>(retained),
                                       budget.bytes_per_token_all_softmax_layers,

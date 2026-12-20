@@ -104,9 +104,10 @@ inline bool device_is_gfx11_or_gfx12(int dev) noexcept {
         hipDeviceProp_t prop{};
         bool ok = false;
         if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+            // Only gfx11* implements STRATA_UWMMA_HAS_WMMA; reject gfx12* here so callers
+            // fall back cleanly instead of hitting __builtin_trap() in the device kernel.
             ok = (prop.warpSize == 32) &&
-                 (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
-                  std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
+                 (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0);
         } else {
             (void) hipGetLastError();
         }
@@ -150,7 +151,8 @@ __device__ __forceinline__ void lds_barrier() {
 /// RDNA3 (gfx1101) double-buffered prefetch wait barriers for the WMMA K-step loop.
 __device__ __forceinline__ void wait_vmcnt1() {
 #if defined(__HIP_DEVICE_COMPILE__) && STRATA_UWMMA_GFX11
-    asm volatile("s_waitcnt vmcnt(1)" ::: "memory");
+    // store_regs_to_lds() immediately consumes all 4 prefetched tile loads.
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 #endif
 }
 

@@ -888,6 +888,11 @@ struct GgufAdapter {
                     // norm weights, biases and fuse_weight are read as F32 by the drafter (the GGUF drafter path widens them too)
                     const bool widen = strata::core::ink_dspark_wants_f32(kv.first, kv.second.shape.size(), wfmt);
                     if (widen) {
+                        if ((nb & 1u) != 0u || nb > (std::numeric_limits<size_t>::max() / 2u) ||
+                            off > std::numeric_limits<size_t>::max() - nb * 2u) {
+                            err = "invalid dspark tensor byte length for F32 widening";
+                            return false;
+                        }
                         std::vector<uint8_t> narrow(nb);
                         if (!detail::read_slice_from_file(dspark_st.path, dspark_st.st.data_start + kv.second.begin,
                                                           narrow.data(), nb, err)) return false;
@@ -895,6 +900,10 @@ struct GgufAdapter {
                         strata::core::ink_widen16_to_f32(narrow.data(), wfmt, nb / 2, sec1_arena.data() + off);
                         nb *= 2;
                     } else {
+                        if (off > std::numeric_limits<size_t>::max() - nb) {
+                            err = "dspark arena size overflow";
+                            return false;
+                        }
                         sec1_arena.resize(off + nb, 0);
                         if (!detail::read_slice_from_file(dspark_st.path, dspark_st.st.data_start + kv.second.begin,
                                                           sec1_arena.data() + off, nb, err)) return false;

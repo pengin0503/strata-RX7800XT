@@ -34,7 +34,9 @@ struct Df2Vocab {
 inline Df2Vocab df2_vocab_resolve(const std::string& mtp_dir, const std::string& explicit_file, const std::string& packaged_default, bool whole_head_ok,
                                   const std::function<bool(const std::string&)>& exists) {
     Df2Vocab r;
-    const std::string wanted = explicit_file.empty() ? mtp_dir + "/draft_vocab.bin" : explicit_file;
+    const std::string wanted = explicit_file.empty()
+                                   ? (mtp_dir.empty() ? std::string("draft_vocab.bin") : mtp_dir + "/draft_vocab.bin")
+                                   : explicit_file;
     if (exists(wanted)) { r.ok = true; r.path = wanted; return r; }
     if (explicit_file.empty() && !packaged_default.empty() && exists(packaged_default)) { r.ok = true; r.path = packaged_default; r.packaged = true; return r; }
     if (whole_head_ok) { r.ok = true; r.path = wanted; r.whole_head = true; return r; }
@@ -83,13 +85,16 @@ inline TaskVocabEnv swift_task_draft_vocab_env() noexcept {
     const char* raw = std::getenv("STRATA_SWIFT_TASK_DRAFT_VOCAB");
     if (raw == nullptr || raw[0] == '\0') return cfg;
 
+    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+    const char* end = raw + std::strlen(raw);
+    while (end > raw && std::isspace(static_cast<unsigned char>(*(end - 1)))) --end;
+    const size_t len = static_cast<size_t>(end - raw);
+    if (len == 0 || len >= 24) return cfg;
     char buf[24];
-    size_t n = 0;
-    while (raw[n] != '\0' && n + 1 < sizeof(buf)) {
-        buf[n] = static_cast<char>(std::tolower(static_cast<unsigned char>(raw[n])));
-        ++n;
+    for (size_t i = 0; i < len; ++i) {
+        buf[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(raw[i])));
     }
-    buf[n] = '\0';
+    buf[len] = '\0';
 
     if (std::strcmp(buf, "0") == 0 || std::strcmp(buf, "off") == 0 || std::strcmp(buf, "false") == 0) {
         return cfg;
@@ -130,7 +135,7 @@ inline bool swift_task_draft_vocab_enabled() noexcept {
 /// Fast O(N) single-pass UTF-8 prompt classifier for JA / Code / JaCode / General draft vocab selection.
 inline TaskDraftDomain classify_task_domain_text(const char* utf8, size_t len) noexcept {
     if (utf8 == nullptr || len == 0) return TaskDraftDomain::General;
-    const size_t scan = std::min<size_t>(len, 4096);
+    const size_t scan = (std::min<size_t>)(len, 4096);
     size_t ja_chars = 0;
     size_t code_signals = 0;
     size_t total_units = 0;
@@ -144,8 +149,10 @@ inline TaskDraftDomain classify_task_domain_text(const char* utf8, size_t len) n
                 ++code_signals;
             } else if (b0 == ':' && i + 1 < scan && utf8[i + 1] == ':') {
                 code_signals += 2;
+                ++i;
             } else if (b0 == '-' && i + 1 < scan && utf8[i + 1] == '>') {
                 code_signals += 2;
+                ++i;
             }
             ++i;
         } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < scan) {
@@ -186,7 +193,7 @@ inline TaskDraftDomain classify_task_domain_tokens(const int32_t* tokens, size_t
                                                    const uint8_t* code_bitmap = nullptr,
                                                    size_t code_bitmap_len = 0) noexcept {
     if (tokens == nullptr || n == 0) return TaskDraftDomain::General;
-    const size_t scan = std::min<size_t>(n, 512);
+    const size_t scan = (std::min<size_t>)(n, 512);
     size_t ja_cnt = 0;
     size_t code_cnt = 0;
     for (size_t i = 0; i < scan; ++i) {
@@ -233,7 +240,7 @@ inline TaskVocabResult task_vocab_resolve(const std::string& mtp_dir,
 
     auto try_candidates = [&](const char* const* names, size_t count) -> bool {
         for (size_t i = 0; i < count; ++i) {
-            const std::string cand = mtp_dir + "/" + names[i];
+            const std::string cand = mtp_dir.empty() ? std::string(names[i]) : (mtp_dir + "/" + names[i]);
             if (exists(cand)) {
                 out.vocab.ok = true;
                 out.vocab.path = cand;
@@ -300,7 +307,7 @@ public:
         if (d2t_ids == nullptr || n_draft == 0 || target_vocab <= 0) return false;
         target_vocab_ = target_vocab;
         t2d_.assign(static_cast<size_t>(target_vocab), kOovId);
-        d2t_.reserve(std::min(n_draft, static_cast<size_t>(target_vocab)));
+        d2t_.reserve((std::min)(n_draft, static_cast<size_t>(target_vocab)));
         for (size_t i = 0; i < n_draft; ++i) {
             const int32_t tid = d2t_ids[i];
             if (tid < 0 || tid >= target_vocab) continue;
@@ -408,8 +415,8 @@ public:
                                   int min_samples = 16, double decay = 0.92) noexcept
         : widen_threshold_(std::isfinite(widen_threshold) ? std::clamp(widen_threshold, 0.01, 0.50) : 0.08),
           full_threshold_(std::isfinite(full_threshold) ? std::clamp(full_threshold, widen_threshold_, 0.90)
-                                                        : std::max(widen_threshold_, 0.20)),
-          min_samples_(std::max(1, min_samples)),
+                                                        : (std::max)(widen_threshold_, 0.20)),
+          min_samples_((std::max)(1, min_samples)),
           decay_(std::isfinite(decay) ? std::clamp(decay, 0.50, 0.995) : 0.92) {}
 
     void reset() noexcept {
@@ -418,7 +425,7 @@ public:
     }
 
     OovFallbackAction observe(bool is_oov, TaskDraftDomain active_domain) noexcept {
-        ++samples_;
+        if (samples_ < (std::numeric_limits<int>::max)()) ++samples_;
         const double x = is_oov ? 1.0 : 0.0;
         oov_ema_ = decay_ * oov_ema_ + (1.0 - decay_) * x;
         if (samples_ < min_samples_) return OovFallbackAction::Keep;

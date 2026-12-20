@@ -155,9 +155,18 @@ public:
                 evict_back_one();
             }
         } else {
-            while (!lru_order_.empty() && entries_.size() >= max_entries_) evict_back_one();
+            uint64_t projected = total_kv_bytes_;
+            auto rev = lru_order_.rbegin();
+            size_t count = entries_.size();
+            while (count >= max_entries_ && rev != lru_order_.rend()) {
+                auto it = entries_.find(*rev);
+                if (it != entries_.end()) projected -= it->second.meta.kv_bytes;
+                --count;
+                ++rev;
+            }
             uint64_t next_bytes = 0ULL;
-            if (!sota_common::checked_add_u64(total_kv_bytes_, meta.kv_bytes, next_bytes)) return false;
+            if (!sota_common::checked_add_u64(projected, meta.kv_bytes, next_bytes)) return false;
+            while (!lru_order_.empty() && entries_.size() >= max_entries_) evict_back_one();
         }
 
         meta.last_access_tick = ++tick_;

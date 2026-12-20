@@ -215,6 +215,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             if (!m.ple_emb_host[b] &&
                 (ple_pg || !ple_emb_ok || hipHostMalloc((void**) &m.ple_emb_host[b], ple_emb_bytes, hipHostMallocDefault) != hipSuccess)) {
                 (void) hipGetLastError();
+                if (!ple_emb_ok) { ok = false; break; }
                 m.ple_pageable[b].resize(T * N);
                 m.ple_emb_host[b] = m.ple_pageable[b].data();
             }
@@ -301,9 +302,11 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     // Pre-pin CPU prompt share buffers + async D2H stream at init time when CPU sharing is armed so Layer 0
     // never pays a host-pin stall mid-prompt.
     if (T > 0 && cpu_pool_ != nullptr && cpu_share_on()) {
-        const size_t ts = std::min<size_t>(T, (size_t) std::max<int64_t>(cpu_share_max(), 1));
-        const int64_t nt_cap = std::max<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
-        const size_t rows = (size_t) std::min<int64_t>({(int64_t) ts * K, nt_cap * g.n_expert, kShareRowsMax});
+        const size_t ts = (std::min)<size_t>(T, (size_t) (std::max)<int64_t>(cpu_share_max(), 1));
+        const int64_t nt_cap = (std::max)<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
+        const int64_t ts_rows = (ts > (size_t) (kShareRowsMax / K)) ? kShareRowsMax : (int64_t) ts * K;
+        const int64_t nt_rows = (g.n_expert > 0 && nt_cap > kShareRowsMax / g.n_expert) ? kShareRowsMax : nt_cap * g.n_expert;
+        const size_t rows = (size_t) (std::min)<int64_t>((std::min)<int64_t>(ts_rows, nt_rows), kShareRowsMax);
         auto pin = [](float*& p, size_t& n, size_t want) {
             if (want == 0 || (p != nullptr && n >= want)) return;
             if (want > std::numeric_limits<size_t>::max() / sizeof(float)) return;

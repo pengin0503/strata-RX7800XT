@@ -13,7 +13,7 @@
 //     the engine is up; the allocation then releases it and retries once (host_alloc_guarded).
 // A reserve that cannot be had is shrunk, then skipped: this never fails a start.
 //
-// Defaults: Windows CUDA 640 + 160 MiB (not the HIP build); Linux off (the NVIDIA driver there pins past RLIMIT_MEMLOCK and has no such
+// Defaults: Windows WDDM (CUDA and HIP) 640 + 160 MiB; Linux off (the NVIDIA driver there pins past RLIMIT_MEMLOCK and has no such
 // ceiling; checked with a 4 GiB cudaHostRegister under `ulimit -l 1 GiB`).  STRATA_PIN_RESERVE_MIB=N sets the soft
 // reserve (0 = off) on any OS; the hard one is a quarter of it, at least 64 MiB.
 //
@@ -25,7 +25,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdint>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -37,9 +40,30 @@ namespace strata::core {
 
 namespace pin_detail {
 
+inline bool parse_env_u64(const char* e, uint64_t& out) noexcept {
+    if (e == nullptr || *e == '\0') return false;
+    while (*e == ' ' || *e == '\t') ++e;
+    if (*e == '\0' || *e == '-') return false;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long v = std::strtoull(e, &end, 10);
+    if (end == e || errno == ERANGE) return false;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+inline uint64_t shift_sat(uint64_t v, unsigned shift) noexcept {
+    const uint64_t max_u64 = (std::numeric_limits<uint64_t>::max)();
+    return (v > (max_u64 >> shift)) ? max_u64 : (v << shift);
+}
+inline bool sim_fits(uint64_t used, uint64_t bytes, uint64_t budget) noexcept {
+    return bytes <= budget && used <= budget - bytes;
+}
+
 struct State {
     std::mutex mu;
-    uint64_t sim_budget = 0;      // bytes; 0 = no simulated ceiling
+    std::atomic<uint64_t> sim_budget{0};  // bytes; 0 = no simulated ceiling
     uint64_t sim_used = 0;
     uint64_t sim_peak = 0;
     std::map<const void*, uint64_t> sim_ptrs;
@@ -54,8 +78,9 @@ struct State {
     uint64_t arena_pinned = 0;    // what the arena registered (for the hint)
     int hard_retries = 0;
     State() {
-        if (const char* e = std::getenv("STRATA_TEST_PIN_BUDGET_MIB"); e != nullptr && *e != '\0')
-            sim_budget = (uint64_t) std::strtoull(e, nullptr, 10) << 20;
+        uint64_t mib = 0;
+        if (parse_env_u64(std::getenv("STRATA_TEST_PIN_BUDGET_MIB"), mib))
+            sim_budget.store(shift_sat(mib, 20), std::memory_order_relaxed);
     }
 };
 inline State& st() {
@@ -64,25 +89,40 @@ inline State& st() {
 }
 // caller holds the lock
 inline bool sim_charge(State& s, const void* p, uint64_t bytes) {
-    if (s.sim_budget == 0) return true;
-    if (s.sim_used + bytes > s.sim_budget) return false;
-    s.sim_used += bytes;
+    const uint64_t budget = s.sim_budget.load(std::memory_order_acquire);
+    if (budget == 0) return true;
+    uint64_t prev_bytes = 0;
+    if (p != nullptr) {
+        auto it = s.sim_ptrs.find(p);
+        if (it != s.sim_ptrs.end()) prev_bytes = it->second;
+    }
+    const uint64_t base_used = s.sim_used >= prev_bytes ? (s.sim_used - prev_bytes) : 0;
+    if (!sim_fits(base_used, bytes, budget)) return false;
+    if (p != nullptr) {
+        try {
+            s.sim_ptrs[p] = bytes;
+        } catch (...) {
+            return false;
+        }
+    }
+    s.sim_used = base_used + bytes;
     if (s.sim_used > s.sim_peak) s.sim_peak = s.sim_used;
-    if (p != nullptr) s.sim_ptrs[p] = bytes;
     return true;
 }
 inline void sim_uncharge(State& s, const void* p) {
-    if (s.sim_budget == 0) return;
+    if (s.sim_budget.load(std::memory_order_acquire) == 0) return;
     auto it = s.sim_ptrs.find(p);
     if (it == s.sim_ptrs.end()) return;
-    s.sim_used -= it->second;
+    s.sim_used = s.sim_used >= it->second ? (s.sim_used - it->second) : 0;
     s.sim_ptrs.erase(it);
 }
 
 inline cudaError_t alloc_locked(State& s, void** p, size_t bytes, unsigned flags) {
-    if (s.sim_budget != 0 && s.sim_used + bytes > s.sim_budget) return cudaErrorMemoryAllocation;
+    if (p == nullptr) return cudaErrorInvalidValue;
+    const uint64_t budget = s.sim_budget.load(std::memory_order_acquire);
+    if (budget != 0 && !sim_fits(s.sim_used, static_cast<uint64_t>(bytes), budget)) return cudaErrorMemoryAllocation;
     const cudaError_t e = cudaHostAlloc(p, bytes, flags);
-    if (e == cudaSuccess) sim_charge(s, *p, bytes);
+    if (e == cudaSuccess) (void) sim_charge(s, *p, static_cast<uint64_t>(bytes));
     return e;
 }
 inline void free_locked(State& s, void* p) {
@@ -92,12 +132,13 @@ inline void free_locked(State& s, void* p) {
 }
 
 inline uint64_t soft_reserve_default_mib() {
-    if (const char* e = std::getenv("STRATA_PIN_RESERVE_MIB"); e != nullptr && *e != '\0')
-        return (uint64_t) std::strtoull(e, nullptr, 10);
+    uint64_t parsed = 0;
+    if (parse_env_u64(std::getenv("STRATA_PIN_RESERVE_MIB"), parsed))
+        return parsed;
 #if defined(_WIN32)   // Windows WDDM (CUDA and HIP): keep soft/hard headroom so verify/session/drafter mapped buffers succeed after arena pinning
     return 640;
 #else
-    return st().sim_budget != 0 ? 640 : 0;   // Linux: only when the test ceiling is on
+    return st().sim_budget.load(std::memory_order_acquire) != 0 ? 640 : 0;   // Linux: only when the test ceiling is on
 #endif
 }
 }  // namespace pin_detail
@@ -106,47 +147,51 @@ inline uint64_t soft_reserve_default_mib() {
 inline cudaError_t pin_register(void* p, size_t bytes, unsigned flags) {
     auto& s = pin_detail::st();
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
-    if (s.sim_budget == 0) {
+    if (s.sim_budget.load(std::memory_order_acquire) == 0) {
         const cudaError_t e = cudaHostRegister(p, bytes, flags);
         if (e == cudaSuccess && p != nullptr) {
             std::lock_guard<std::mutex> g(s.mu);
-            s.registered_ptrs.push_back(p);
+            try { s.registered_ptrs.push_back(p); } catch (...) {}
         }
         return e;
     }
     std::lock_guard<std::mutex> g(s.mu);
-    if (s.sim_used + bytes > s.sim_budget) return cudaErrorMemoryAllocation;
+    const uint64_t budget = s.sim_budget.load(std::memory_order_acquire);
+    if (budget != 0 && !pin_detail::sim_fits(s.sim_used, static_cast<uint64_t>(bytes), budget)) return cudaErrorMemoryAllocation;
     const cudaError_t e = cudaHostRegister(p, bytes, flags);
     if (e == cudaSuccess) {
-        pin_detail::sim_charge(s, p, bytes);
-        if (p != nullptr) s.registered_ptrs.push_back(p);
+        (void) pin_detail::sim_charge(s, p, static_cast<uint64_t>(bytes));
+        if (p != nullptr) { try { s.registered_ptrs.push_back(p); } catch (...) {} }
     }
     return e;
 #else
-    if (s.sim_budget == 0) return cudaHostRegister(p, bytes, flags);
+    if (s.sim_budget.load(std::memory_order_acquire) == 0) return cudaHostRegister(p, bytes, flags);
     std::lock_guard<std::mutex> g(s.mu);
-    if (s.sim_used + bytes > s.sim_budget) return cudaErrorMemoryAllocation;
+    const uint64_t budget = s.sim_budget.load(std::memory_order_acquire);
+    if (budget != 0 && !pin_detail::sim_fits(s.sim_used, static_cast<uint64_t>(bytes), budget)) return cudaErrorMemoryAllocation;
     const cudaError_t e = cudaHostRegister(p, bytes, flags);
-    if (e == cudaSuccess) pin_detail::sim_charge(s, p, bytes);
+    if (e == cudaSuccess) (void) pin_detail::sim_charge(s, p, static_cast<uint64_t>(bytes));
     return e;
 #endif
 }
 inline cudaError_t pin_unregister(void* p) {
+    const cudaError_t e = cudaHostUnregister(p);
+    if (e != cudaSuccess) return e;
     auto& s = pin_detail::st();
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
     {
         std::lock_guard<std::mutex> g(s.mu);
-        if (s.sim_budget != 0) pin_detail::sim_uncharge(s, p);
+        if (s.sim_budget.load(std::memory_order_acquire) != 0) pin_detail::sim_uncharge(s, p);
         auto it = std::find(s.registered_ptrs.begin(), s.registered_ptrs.end(), p);
         if (it != s.registered_ptrs.end()) s.registered_ptrs.erase(it);
     }
 #else
-    if (s.sim_budget != 0) {
+    if (s.sim_budget.load(std::memory_order_acquire) != 0) {
         std::lock_guard<std::mutex> g(s.mu);
         pin_detail::sim_uncharge(s, p);
     }
 #endif
-    return cudaHostUnregister(p);
+    return e;
 }
 
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
@@ -190,11 +235,14 @@ inline void pin_reserve_take() {
     const uint64_t hard_mib = soft_mib / 4 > 64 ? soft_mib / 4 : 64;
     // the hard one first: it is the one whose absence ends a load.  Shrink by halves down to 16 MiB.
     auto take = [&](void*& p, uint64_t& got, uint64_t mib) {
+        const uint64_t max_mib = static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) >> 20;
+        if (mib > max_mib) mib = max_mib;
         for (; mib >= 16; mib /= 2) {
             void* q = nullptr;
-            if (pin_detail::alloc_locked(s, &q, (size_t) (mib << 20), cudaHostAllocPortable) == cudaSuccess) {
+            const uint64_t bytes = mib << 20;
+            if (pin_detail::alloc_locked(s, &q, static_cast<size_t>(bytes), cudaHostAllocPortable) == cudaSuccess) {
                 p = q;
-                got = mib << 20;
+                got = bytes;
                 return;
             }
             (void) cudaGetLastError();
@@ -202,11 +250,14 @@ inline void pin_reserve_take() {
     };
     take(s.hard, s.hard_bytes, hard_mib);
     take(s.soft, s.soft_bytes, soft_mib);
+    const uint64_t got_mib = (s.soft_bytes >> 20) + (s.hard_bytes >> 20);
+    const uint64_t want_mib = soft_mib > (std::numeric_limits<uint64_t>::max)() - hard_mib
+        ? (std::numeric_limits<uint64_t>::max)() : (soft_mib + hard_mib);
     std::fprintf(stderr, "strata: pinned-memory headroom: holding %llu MiB for the buffers allocated after the expert arena "
                          "(released after it: %llu MiB; kept until needed: %llu MiB; STRATA_PIN_RESERVE_MIB changes it)\n",
-                 (unsigned long long) ((s.soft_bytes + s.hard_bytes) >> 20), (unsigned long long) (s.soft_bytes >> 20),
+                 (unsigned long long) got_mib, (unsigned long long) (s.soft_bytes >> 20),
                  (unsigned long long) (s.hard_bytes >> 20));
-    if (s.soft_bytes + s.hard_bytes < ((soft_mib + hard_mib) << 20))
+    if (got_mib < want_mib)
         std::fprintf(stderr, "strata: WARNING: pinned-memory budget is already nearly spent before the expert arena "
                              "(got %llu of %llu MiB of headroom)\n",
                      (unsigned long long) ((s.soft_bytes + s.hard_bytes) >> 20), (unsigned long long) (soft_mib + hard_mib));
@@ -236,31 +287,43 @@ inline void pin_note_arena(uint64_t pinned_bytes) {
     std::lock_guard<std::mutex> g(s.mu);
     s.arena_pinned = pinned_bytes;
     // TEST knob: the driver took everything but N KiB (what WDDM did on the 64 GB PC: the arena pinned to the ceiling)
-    if (s.sim_budget != 0)
-        if (const char* e = std::getenv("STRATA_TEST_PIN_LEFT_KIB"); e != nullptr && *e != 0)
-            s.sim_budget = s.sim_used + ((uint64_t) std::strtoull(e, nullptr, 10) << 10);
+    if (s.sim_budget.load(std::memory_order_acquire) != 0) {
+        uint64_t left_kib = 0;
+        if (pin_detail::parse_env_u64(std::getenv("STRATA_TEST_PIN_LEFT_KIB"), left_kib)) {
+            const uint64_t add_bytes = pin_detail::shift_sat(left_kib, 10);
+            const uint64_t max_u64 = (std::numeric_limits<uint64_t>::max)();
+            const uint64_t next_budget = (s.sim_used > max_u64 - add_bytes) ? max_u64 : (s.sim_used + add_bytes);
+            s.sim_budget.store(next_budget, std::memory_order_release);
+        }
+    }
 }
-inline uint64_t pin_sim_peak() { return pin_detail::st().sim_peak; }
+inline uint64_t pin_sim_peak() {
+    auto& s = pin_detail::st();
+    std::lock_guard<std::mutex> g(s.mu);
+    return s.sim_peak;
+}
 /// Test knob only: one line with the simulated ceiling, what is pinned now and the peak.
 inline void pin_sim_report(const char* when) {
     auto& s = pin_detail::st();
     std::lock_guard<std::mutex> g(s.mu);
-    if (s.sim_budget == 0) return;
+    const uint64_t budget = s.sim_budget.load(std::memory_order_acquire);
+    if (budget == 0) return;
     std::fprintf(stderr, "strata: test pinned budget %llu MiB: %llu MiB charged, peak %llu MiB (%s)\n",
-                 (unsigned long long) (s.sim_budget >> 20), (unsigned long long) (s.sim_used >> 20),
-                 (unsigned long long) (s.sim_peak >> 20), when);
+                 (unsigned long long) (budget >> 20), (unsigned long long) (s.sim_used >> 20),
+                 (unsigned long long) (s.sim_peak >> 20), when ? when : "unknown");
 }
 
 /// cudaHostAlloc for a buffer the engine cannot run without.  On a refusal it hands the reserves back and tries once
 /// more; the caller still reports a second refusal.
 inline cudaError_t host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
+    if (p == nullptr) return cudaErrorInvalidValue;
     auto& s = pin_detail::st();
     {
         std::lock_guard<std::mutex> g(s.mu);
         const cudaError_t e = pin_detail::alloc_locked(s, p, bytes, flags);
         if (e == cudaSuccess) return e;
         (void) cudaGetLastError();
-        if (s.hard == nullptr && s.soft == nullptr) return e;
+        if (e != cudaErrorMemoryAllocation || (s.hard == nullptr && s.soft == nullptr)) return e;
         if (s.soft != nullptr) { pin_detail::free_locked(s, s.soft); s.soft = nullptr; s.soft_bytes = 0; }
         if (s.hard != nullptr) { pin_detail::free_locked(s, s.hard); s.hard = nullptr; s.hard_bytes = 0; }
         ++s.hard_retries;
@@ -275,7 +338,12 @@ inline cudaError_t host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
 /// The sentence every hard failure ends with, so the app can recognise it in the log.
 inline std::string pin_exhausted_hint() {
     auto& s = pin_detail::st();
-    const uint64_t gib = s.arena_pinned >> 30;
+    uint64_t arena_pinned = 0;
+    {
+        std::lock_guard<std::mutex> g(s.mu);
+        arena_pinned = s.arena_pinned;
+    }
+    const uint64_t gib = arena_pinned >> 30;
     std::string t = "[pinned-memory-exhausted] the OS gave no more page-locked memory";
     if (gib > 2) t += "; start again with STRATA_ARENA_PIN_GIB=" + std::to_string(gib - 2) + " (pin less of the expert arena) or with the low-RAM option";
     return t;

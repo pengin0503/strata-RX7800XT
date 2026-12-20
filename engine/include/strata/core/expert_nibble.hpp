@@ -23,9 +23,11 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 
 #include <cstddef>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -110,6 +112,8 @@ STRATA_NIB_HD constexpr uint64_t scale_off(int64_t row, int64_t k) { return kScO
 STRATA_NIB_HD constexpr uint64_t d_off(int64_t row, int64_t s) { return kDOff + ((uint64_t) row * kSuper + (uint64_t) s) * 2; }
 /// A converted slot's size for a raw blob whose down rows are `down_bytes` long.
 STRATA_NIB_HD constexpr uint64_t slot_bytes_for(uint64_t down_bytes) {
+    constexpr uint64_t kMaxDown = std::numeric_limits<uint64_t>::max() - kGuBytes - (kSlotAlign - 1);
+    if (down_bytes > kMaxDown) return 0;
     return (kGuBytes + down_bytes + kSlotAlign - 1) / kSlotAlign * kSlotAlign;
 }
 
@@ -165,6 +169,7 @@ inline const char* fmt_name(int gu_type) {
 
 /// Encodes one item; false when a weight is outside the format's code set (the conversion then refuses to start).
 inline bool encode_item(int gu_type, const int8_t g[32], uint32_t q[4]) {
+    if (!fmt_built(gu_type)) return false;
     bool ok = true;
     auto code = [&](int8_t v) -> uint32_t {
         const int a = v < 0 ? -(int) v : (int) v;
@@ -231,6 +236,7 @@ inline constexpr uint64_t kHashMul = 0x9E3779B97F4A7C15ull;
 
 /// The host reference of the slot hash (the device hash gives the same value for the same bytes).
 inline uint64_t hash_host(const void* p, uint64_t bytes) {
+    if (p == nullptr && bytes > 0) return 0;
     const uint8_t* s = (const uint8_t*) p;
     uint64_t h = 0;
     const uint64_t n = (bytes + 3) / 4;
@@ -258,9 +264,11 @@ namespace detail {
 inline bool parse_list(const char* s, std::vector<int64_t>& out) {
     out.clear();
     while (s != nullptr && *s != '\0') {
+        if ((*s < '0' || *s > '9') && *s != '-') return false;
         char* end = nullptr;
+        errno = 0;
         const long long v = std::strtoll(s, &end, 10);
-        if (end == s) return false;
+        if (errno != 0 || end == s) return false;
         out.push_back((int64_t) v);
         s = end;
         if (*s == ',') ++s;
@@ -287,10 +295,12 @@ inline Config parse_config() {
         } else {
             r.fmts.clear();
             for (const int64_t t : v) {
-                if (!fmt_built((int) t) && r.error.empty())
+                const bool built = (t == kIQ2_S || t == kIQ3_XXS || t == kIQ3_S);
+                if (!built && r.error.empty())
                     r.error = "STRATA_EXPERT_NIBBLE_FMTS: type " + std::to_string(t) +
                               " is not converted (22 IQ2_S, 18 IQ3_XXS, 21 IQ3_S)";
-                r.fmts.push_back((int) t);
+                if (t >= std::numeric_limits<int>::min() && t <= std::numeric_limits<int>::max())
+                    r.fmts.push_back(static_cast<int>(t));
             }
         }
     }
@@ -359,7 +369,7 @@ inline LayerVram plan_layer(int64_t l, const strata::kernels::cpu::NativeFmt& f,
     v.raw_gu_row = f.gu_row;
     v.raw_up_off = f.up_off;
     v.raw_down_off = f.down_off;
-    v.down_bytes = f.bytes - f.down_off;
+    v.down_bytes = f.bytes >= f.down_off ? f.bytes - f.down_off : 0;
     v.down_off = f.down_off;
     v.slot_bytes = f.bytes;
     bool listed = false, skipped = false;

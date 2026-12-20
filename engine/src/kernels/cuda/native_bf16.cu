@@ -455,7 +455,7 @@ void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64
                  cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0) {
     if (n_in <= 0 || n_out <= 0 || n_tok <= 0) return;
     constexpr int RPB = 4;
-    const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
+    const unsigned nb = (unsigned) ((std::size_t(n_out) + RPB - 1) / RPB);
     const bool ts = mmvf_tsum_on();
     const bool aux = (w_aux != nullptr);
     const unsigned grid = aux ? (nb + 1u) : nb;
@@ -546,7 +546,7 @@ bool mmvf_wave_on() {
 template <int NIT, bool NT_LOAD>
 void wave_launch_nit_nt(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok, cudaStream_t st) {
     if (n_in <= 0 || n_out <= 0 || n_tok <= 0) return;
-    const unsigned blocks = (unsigned) ((n_out + 3) / 4);
+    const unsigned blocks = (unsigned) ((std::size_t(n_out) + 3) / 4);
     switch (n_tok) {
         case 1: bf16_mmvf_wave_kernel<NIT, 1, true, NT_LOAD><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
         case 2: bf16_mmvf_wave_kernel<NIT, 2, true, NT_LOAD><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
@@ -672,8 +672,9 @@ bool bf16_gemv_fp32_mmvf_tile2(const float* x, const uint16_t* w, float* y, cons
 bool bf16_gemv_fp32_mmvf_wave(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
                               int n_tok, void* stream) {
     if (n_tok < 1 || n_tok > 8 || n_out <= 0 || n_out > std::numeric_limits<int>::max() || x == nullptr || w == nullptr ||
-        y == nullptr || (ldx & 1) != 0 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
-        mmvf_block_size(n_in) != 256)
+        y == nullptr || ldx < n_in || ldy < n_out || (ldx & 1) != 0 ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
+        (reinterpret_cast<uintptr_t>(y) & 3u) != 0 || mmvf_block_size(n_in) != 256)
         return false;
     const cudaStream_t st = (cudaStream_t) stream;
     switch (n_in) {
@@ -695,10 +696,12 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                                    int64_t ldy_aux, void* stream) {
     // exactly the conditions under which both calls would take the rows / multi kernels at the same block size
     if (!mmvf_rows_on() || n_out < 64 || n_out > std::numeric_limits<int>::max() || n_tok < 2 || n_tok > 8 ||
-        n_in <= 0 || n_in > std::numeric_limits<int>::max() || (n_in & 1) != 0 || (ldx & 1) != 0 ||
+        n_in <= 0 || n_in > std::numeric_limits<int>::max() || (n_in & 1) != 0 ||
+        ldx < n_in || ldy < n_out || ldy_aux < 1 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr ||
         (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
-        (reinterpret_cast<uintptr_t>(w_aux) & 3u) != 0)
+        (reinterpret_cast<uintptr_t>(y) & 3u) != 0 || (reinterpret_cast<uintptr_t>(w_aux) & 3u) != 0 ||
+        (reinterpret_cast<uintptr_t>(y_aux) & 3u) != 0)
         return false;
     dispatch_launch_rows(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, (cudaStream_t) stream, w_aux, y_aux, ldy_aux);
     check_mmvf_launch("bf16_gemv_fp32_mmvf_multi_aux");
@@ -710,9 +713,11 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     if (n_tok == 1) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
     if (mmvf_wave_on() && bf16_gemv_fp32_mmvf_wave(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream)) return;   // STRATA_MMVF_WAVE=1
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || n_in > std::numeric_limits<int>::max() ||
-        (n_in & 1) != 0 || n_out <= 0 || n_out > std::numeric_limits<int>::max() || (ldx & 1) != 0 ||
+        (n_in & 1) != 0 || n_out <= 0 || n_out > std::numeric_limits<int>::max() ||
+        ldx < n_in || ldy < n_out || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr ||
-        (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0)
+        (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
+        (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
 #if defined(__linux__) && defined(STRATA_USE_HIP)

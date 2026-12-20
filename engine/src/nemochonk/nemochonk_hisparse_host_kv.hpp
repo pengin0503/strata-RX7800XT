@@ -209,7 +209,8 @@ struct HiSparseBlockGeometry {
 inline HiSparseBlockGeometry resolve_hisparse_block_geometry(const HiSparseGeometryConfig& cfg) {
   HiSparseBlockGeometry out{};
   if (cfg.num_sparse_layers == 0U || cfg.num_gdp_layers == 0U ||
-      cfg.num_sparse_layers + cfg.num_gdp_layers != cfg.num_layers ||
+      static_cast<uint64_t>(cfg.num_sparse_layers) + static_cast<uint64_t>(cfg.num_gdp_layers) !=
+          static_cast<uint64_t>(cfg.num_layers) ||
       cfg.indexer_page_tokens == 0U || cfg.context_tokens == 0U ||
       cfg.context_tokens > kMaxPositionEmbeddings || cfg.layer_tp_replicas == 0U) {
     return out;
@@ -236,15 +237,31 @@ inline HiSparseBlockGeometry resolve_hisparse_block_geometry(const HiSparseGeome
       static_cast<uint64_t>(cfg.top_k) + static_cast<uint64_t>(cfg.local_window_tokens));
 
   // Indexer stays at its own 64-token page granularity on GPU regardless of sparse KV block size.
-  const uint64_t indexer_pages = ceil_div_u64(cfg.context_tokens, cfg.indexer_page_tokens);
-  const uint64_t indexer_block_bytes_per_layer =
-      static_cast<uint64_t>(cfg.indexer_page_tokens) * idx_bytes_per_layer_tok;
-  const uint64_t indexer_total_gpu_bytes =
-      indexer_pages * indexer_block_bytes_per_layer * static_cast<uint64_t>(cfg.num_sparse_layers);
+  auto checked_mul = [](uint64_t a, uint64_t b, uint64_t& res) -> bool {
+    if (a != 0ULL && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    res = a * b;
+    return true;
+  };
+  auto checked_add = [](uint64_t a, uint64_t b, uint64_t& res) -> bool {
+    if (b > std::numeric_limits<uint64_t>::max() - a) return false;
+    res = a + b;
+    return true;
+  };
 
-  // GDP recurrent state is grouped independently (never padded into sparse KV blocks).
-  const uint64_t gdp_total_gpu_bytes =
-      static_cast<uint64_t>(cfg.num_gdp_layers) * kGdpStateBytesPerLayer;
+  const uint64_t indexer_pages = ceil_div_u64(cfg.context_tokens, cfg.indexer_page_tokens);
+  uint64_t indexer_block_bytes_per_layer = 0ULL;
+  uint64_t indexer_layer_total = 0ULL;
+  uint64_t indexer_total_gpu_bytes = 0ULL;
+  uint64_t gdp_total_gpu_bytes = 0ULL;
+  if (!checked_mul(static_cast<uint64_t>(cfg.indexer_page_tokens), idx_bytes_per_layer_tok,
+                   indexer_block_bytes_per_layer) ||
+      !checked_mul(indexer_pages, indexer_block_bytes_per_layer, indexer_layer_total) ||
+      !checked_mul(indexer_layer_total, static_cast<uint64_t>(cfg.num_sparse_layers),
+                   indexer_total_gpu_bytes) ||
+      !checked_mul(static_cast<uint64_t>(cfg.num_gdp_layers), kGdpStateBytesPerLayer,
+                   gdp_total_gpu_bytes)) {
+    return out;
+  }
 
   uint32_t best_block_tokens = 0U;
   uint64_t best_packed_gpu_bytes = std::numeric_limits<uint64_t>::max();
@@ -270,29 +287,32 @@ inline HiSparseBlockGeometry resolve_hisparse_block_geometry(const HiSparseGeome
       continue;
     }
 
-    ev.eligible = true;
     ev.indexer_pages_per_sparse_block = cand / cfg.indexer_page_tokens;
-    ev.sparse_block_bytes_per_layer = static_cast<uint64_t>(cand) * kv_bytes_per_layer_tok;
+    if (!checked_mul(static_cast<uint64_t>(cand), kv_bytes_per_layer_tok,
+                     ev.sparse_block_bytes_per_layer)) {
+      ev.eligible = false;
+      out.candidate_evals.push_back(ev);
+      continue;
+    }
 
-    // GPU hot sparse KV blocks needed for active top-k + local window + warm cache rows.
     const uint64_t hot_blocks = ceil_div_u64(effective_hot_rows, cand);
-    const uint64_t hot_kv_gpu_bytes =
-        hot_blocks * ev.sparse_block_bytes_per_layer * static_cast<uint64_t>(cfg.num_sparse_layers);
-
-    // Packed hybrid GPU bytes per request:
-    //   hot sparse KV (at sparse_block_tokens) + indexer (at 64-token pages) + independent GDP state.
-    ev.packed_gpu_bytes_per_request = hot_kv_gpu_bytes + indexer_total_gpu_bytes + gdp_total_gpu_bytes;
-
-    // Naive hybrid unified-pool padding baseline:
-    //   Without independent GDP state grouping, a single shared pool block size must fit
-    //   max(kGdpStateBytesPerLayer, sparse_block_bytes_per_layer) = ~792 KiB per block slot
-    //   for every sparse KV block allocated across the sparse layers, plus full GDP state.
+    uint64_t hot_kv_per_layer = 0ULL, hot_kv_gpu_bytes = 0ULL, packed_tmp = 0ULL;
     const uint64_t unified_pool_slot_bytes =
         std::max(kGdpStateBytesPerLayer, ev.sparse_block_bytes_per_layer);
-    const uint64_t naive_sparse_gpu_bytes =
-        hot_blocks * unified_pool_slot_bytes * static_cast<uint64_t>(cfg.num_sparse_layers);
-    ev.naive_padded_gpu_bytes_per_request =
-        naive_sparse_gpu_bytes + indexer_total_gpu_bytes + gdp_total_gpu_bytes;
+    uint64_t naive_per_layer = 0ULL, naive_sparse_gpu_bytes = 0ULL, naive_tmp = 0ULL;
+    if (!checked_mul(hot_blocks, ev.sparse_block_bytes_per_layer, hot_kv_per_layer) ||
+        !checked_mul(hot_kv_per_layer, static_cast<uint64_t>(cfg.num_sparse_layers), hot_kv_gpu_bytes) ||
+        !checked_add(hot_kv_gpu_bytes, indexer_total_gpu_bytes, packed_tmp) ||
+        !checked_add(packed_tmp, gdp_total_gpu_bytes, ev.packed_gpu_bytes_per_request) ||
+        !checked_mul(hot_blocks, unified_pool_slot_bytes, naive_per_layer) ||
+        !checked_mul(naive_per_layer, static_cast<uint64_t>(cfg.num_sparse_layers), naive_sparse_gpu_bytes) ||
+        !checked_add(naive_sparse_gpu_bytes, indexer_total_gpu_bytes, naive_tmp) ||
+        !checked_add(naive_tmp, gdp_total_gpu_bytes, ev.naive_padded_gpu_bytes_per_request)) {
+      ev.eligible = false;
+      out.candidate_evals.push_back(ev);
+      continue;
+    }
+    ev.eligible = true;
 
     out.candidate_evals.push_back(ev);
 
@@ -328,13 +348,22 @@ inline HiSparseBlockGeometry resolve_hisparse_block_geometry(const HiSparseGeome
   out.layer_tp_replicas = cfg.layer_tp_replicas;
   out.shared_host_pool = cfg.shared_host_pool;
 
+  uint64_t host_per_layer = 0ULL, host_all_layers = 0ULL, host_total_bytes = 0ULL;
+  uint64_t hot_per_layer = 0ULL, hot_total_bytes = 0ULL;
+  if (!checked_mul(host_sparse_blocks, sparse_block_bytes_per_layer, host_per_layer) ||
+      !checked_mul(host_per_layer, static_cast<uint64_t>(cfg.num_sparse_layers), host_all_layers) ||
+      !checked_mul(host_all_layers, host_replica_mult, host_total_bytes) ||
+      !checked_mul(hot_sparse_blocks, sparse_block_bytes_per_layer, hot_per_layer) ||
+      !checked_mul(hot_per_layer, static_cast<uint64_t>(cfg.num_sparse_layers), hot_total_bytes)) {
+    return HiSparseBlockGeometry{};
+  }
+
   out.sparse_kv_host_group = HybridLayerGroupSpec{
       HybridLayerGroupKind::SparseMqaKv,
       cfg.num_sparse_layers,
       best_block_tokens,
       sparse_block_bytes_per_layer,
-      host_sparse_blocks * sparse_block_bytes_per_layer *
-          static_cast<uint64_t>(cfg.num_sparse_layers) * host_replica_mult,
+      host_total_bytes,
       false,
   };
 
@@ -343,8 +372,7 @@ inline HiSparseBlockGeometry resolve_hisparse_block_geometry(const HiSparseGeome
       cfg.num_sparse_layers,
       best_block_tokens,
       sparse_block_bytes_per_layer,
-      hot_sparse_blocks * sparse_block_bytes_per_layer *
-          static_cast<uint64_t>(cfg.num_sparse_layers),
+      hot_total_bytes,
       true,
   };
 
@@ -455,25 +483,36 @@ inline HiSparseVramPlan plan_hisparse_vram_budget(const HiSparseVramPlanConfig& 
   plan.context_tokens = cfg.context_tokens;
   plan.kv_dtype = cfg.kv_dtype;
 
-  plan.full_kv_bytes = aligned_ctx_tokens * kv_per_tok;
-  plan.gpu_hot_kv_bytes = aligned_hot_rows * kv_per_tok;
-  plan.gpu_indexer_bytes = aligned_ctx_tokens * idx_per_tok;
-  plan.gpu_gdp_state_bytes = static_cast<uint64_t>(cfg.num_gdp_layers) * kGdpStateBytesPerLayer;
+  auto checked_mul = [](uint64_t a, uint64_t b, uint64_t& res) -> bool {
+    if (a != 0ULL && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    res = a * b;
+    return true;
+  };
+  auto checked_add = [](uint64_t a, uint64_t b, uint64_t& res) -> bool {
+    if (b > std::numeric_limits<uint64_t>::max() - a) return false;
+    res = a + b;
+    return true;
+  };
 
-  // Baseline paged KV manager maintains full-context page tables + block-pool fragmentation
-  // headroom (~32 MiB); HiSparse only maintains compact hot-slot gather tables (~4 MiB).
   plan.baseline_metadata_bytes = 32ULL * kMiB;
   plan.hisparse_metadata_bytes = 4ULL * kMiB;
 
-  plan.baseline_gpu_kv_vram_bytes =
-      plan.full_kv_bytes + plan.gpu_indexer_bytes + plan.gpu_gdp_state_bytes +
-      plan.baseline_metadata_bytes;
-
-  plan.hisparse_gpu_kv_vram_bytes =
-      plan.gpu_hot_kv_bytes + plan.gpu_indexer_bytes + plan.gpu_gdp_state_bytes +
-      plan.hisparse_metadata_bytes;
-
-  plan.hisparse_host_kv_ram_bytes = plan.full_kv_bytes * host_replica_mult;
+  uint64_t base_t1 = 0ULL, base_t2 = 0ULL;
+  uint64_t hs_t1 = 0ULL, hs_t2 = 0ULL;
+  if (!checked_mul(aligned_ctx_tokens, kv_per_tok, plan.full_kv_bytes) ||
+      !checked_mul(aligned_hot_rows, kv_per_tok, plan.gpu_hot_kv_bytes) ||
+      !checked_mul(aligned_ctx_tokens, idx_per_tok, plan.gpu_indexer_bytes) ||
+      !checked_mul(static_cast<uint64_t>(cfg.num_gdp_layers), kGdpStateBytesPerLayer,
+                   plan.gpu_gdp_state_bytes) ||
+      !checked_add(plan.full_kv_bytes, plan.gpu_indexer_bytes, base_t1) ||
+      !checked_add(base_t1, plan.gpu_gdp_state_bytes, base_t2) ||
+      !checked_add(base_t2, plan.baseline_metadata_bytes, plan.baseline_gpu_kv_vram_bytes) ||
+      !checked_add(plan.gpu_hot_kv_bytes, plan.gpu_indexer_bytes, hs_t1) ||
+      !checked_add(hs_t1, plan.gpu_gdp_state_bytes, hs_t2) ||
+      !checked_add(hs_t2, plan.hisparse_metadata_bytes, plan.hisparse_gpu_kv_vram_bytes) ||
+      !checked_mul(plan.full_kv_bytes, host_replica_mult, plan.hisparse_host_kv_ram_bytes)) {
+    return HiSparseVramPlan{};
+  }
 
   plan.gpu_vram_savings_bytes =
       (plan.baseline_gpu_kv_vram_bytes > plan.hisparse_gpu_kv_vram_bytes)

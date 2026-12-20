@@ -41,10 +41,10 @@ struct CommitVerdict {
 inline CommitVerdict commit_verdict(uint64_t avail, uint64_t limit, uint64_t planned, uint64_t floor_bytes) {
     CommitVerdict v;
     if (limit == 0) return v;   // unknown (not Windows)
-    if (planned + floor_bytes <= avail) return v;
+    if (planned <= avail && floor_bytes <= avail - planned) return v;
     v.warn = true;
     const double gib = 1073741824.0;
-    char buf[400];
+    char buf[512];
     std::snprintf(buf, sizeof buf,
                   "WARNING the Windows commit limit is %.1f GiB (RAM + page file) and %.1f GiB of it is left, but this run "
                   "plans %.1f GiB of host allocations and keeps %.1f GiB free: it can end at the limit with no message "

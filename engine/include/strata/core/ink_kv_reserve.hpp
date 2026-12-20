@@ -11,11 +11,11 @@
 
 namespace strata::core {
 
-constexpr size_t kInkWsReserveFewSlotsBytes  = 640ull << 20;    // under 8 slots
-constexpr size_t kInkWsReserveManySlotsBytes = 1280ull << 20;   // 8 slots and more
-constexpr size_t kInkWsReserveDrafterBytes   = 160ull << 20;    // when the file carries a drafter
+inline constexpr std::size_t kInkWsReserveFewSlotsBytes  = 640ull << 20;    // under 8 slots
+inline constexpr std::size_t kInkWsReserveManySlotsBytes = 1280ull << 20;   // 8 slots and more
+inline constexpr std::size_t kInkWsReserveDrafterBytes   = 160ull << 20;    // when the file carries a drafter
 
-inline size_t ink_runner_ws_reserve_bytes(int max_slots, bool drafter_in_file) {
+inline constexpr std::size_t ink_runner_ws_reserve_bytes(int max_slots, bool drafter_in_file) noexcept {
     return (max_slots >= 8 ? kInkWsReserveManySlotsBytes : kInkWsReserveFewSlotsBytes) + (drafter_in_file ? kInkWsReserveDrafterBytes : 0);
 }
 

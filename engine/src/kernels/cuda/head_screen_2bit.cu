@@ -709,8 +709,8 @@ head_rescore_argmax_kernel(const float* __restrict__ top_scores,
     const float* ts = top_scores + (size_t)t * (size_t)top_k;
     const int32_t* ti = top_ids + (size_t)t * (size_t)top_k;
 
-    float best_s = -1e30f;
-    int32_t best_id = 0;
+    float best_s = -INFINITY;
+    int32_t best_id = 0x7fffffff;
     int bad = 0;
     for (int i = tid; i < top_k; i += 256) {
         const float s = ts[i];
@@ -747,8 +747,10 @@ head_rescore_argmax_kernel(const float* __restrict__ top_scores,
     if (tid == 0) {
         out_tokens[t] = s_id[0];
     }
-    if (nf_flags != nullptr && nf_blocks > 0 && tid < nf_blocks) {
-        nf_flags[(size_t)t * (size_t)nf_blocks + tid] = (tid == 0) ? (uint32_t)s_bad[0] : 0u;
+    if (nf_flags != nullptr && nf_blocks > 0) {
+        for (int i = tid; i < nf_blocks; i += 256) {
+            nf_flags[(size_t)t * (size_t)nf_blocks + i] = (i == 0) ? (uint32_t)s_bad[0] : 0u;
+        }
     }
 }
 
@@ -1025,7 +1027,7 @@ HeadScreen2BitHandle* head_screen_2bit_create_view(const HeadScreen2BitHandle* p
     }
     const bool pruned = (d_vocab_map != nullptr && n_sub > 0);
     const int n_out = pruned ? n_sub : parent->n_out;
-    if (n_out < 16) return nullptr;
+    if (n_out < 16 || (pruned && n_sub > parent->n_out)) return nullptr;
     const int clamped_k = (top_k <= 64) ? 64 : (top_k <= 128) ? 128 : 256;
 
     auto* h = new HeadScreen2BitHandle();

@@ -21,15 +21,41 @@ namespace strata::common {
 // Shard Filename Path-Traversal Guard
 // ============================================================================
 
+inline bool is_windows_reserved_device_name(std::string_view comp) noexcept {
+  const std::size_t dot = comp.find('.');
+  const std::string_view stem = (dot == std::string_view::npos) ? comp : comp.substr(0U, dot);
+  if (stem.size() == 3U) {
+    auto eq3 = [&](char a, char b, char c) noexcept {
+      auto lower = [](char ch) noexcept {
+        return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+      };
+      return lower(stem[0]) == a && lower(stem[1]) == b && lower(stem[2]) == c;
+    };
+    return eq3('c', 'o', 'n') || eq3('p', 'r', 'n') || eq3('a', 'u', 'x') || eq3('n', 'u', 'l');
+  }
+  if (stem.size() == 4U) {
+    auto lower = [](char ch) noexcept {
+      return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+    };
+    const char d = stem[3];
+    if (d < '1' || d > '9') return false;
+    const bool is_com = lower(stem[0]) == 'c' && lower(stem[1]) == 'o' && lower(stem[2]) == 'm';
+    const bool is_lpt = lower(stem[0]) == 'l' && lower(stem[1]) == 'p' && lower(stem[2]) == 't';
+    return is_com || is_lpt;
+  }
+  return false;
+}
+
 inline bool is_safe_shard_filename(std::string_view name) noexcept {
-  if (name.empty()) return false;
+  constexpr std::size_t kMaxShardFilenameBytes = 4096U;
+  if (name.empty() || name.size() > kMaxShardFilenameBytes) return false;
   if (name.front() == '/' || name.front() == '\\') return false;
   for (char ch : name) {
     const unsigned char c = static_cast<unsigned char>(ch);
     if (c < 0x20U || c == 0x7FU || ch == '\\' || ch == ':') return false;
   }
 
-  // Reject any empty, ".", or ".." path component to prevent directory traversal.
+  // Reject empty, ".", "..", trailing dot/space, and Windows reserved device components.
   std::size_t pos = 0U;
   while (pos <= name.size()) {
     const std::size_t slash = name.find('/', pos);
@@ -38,6 +64,8 @@ inline bool is_safe_shard_filename(std::string_view name) noexcept {
             ? name.substr(pos)
             : name.substr(pos, slash - pos);
     if (comp.empty() || comp == "." || comp == "..") return false;
+    if (comp.back() == '.' || comp.back() == ' ') return false;
+    if (is_windows_reserved_device_name(comp)) return false;
     if (slash == std::string_view::npos) break;
     pos = slash + 1U;
   }
@@ -70,7 +98,11 @@ inline bool compute_exact_safetensors_byte_length(
     std::string_view dtype,
     const std::vector<uint64_t>& shape,
     uint64_t& out_bytes) noexcept {
+  constexpr std::size_t kMaxTensorRank = 128U;
   out_bytes = 0ULL;
+  if (shape.size() > kMaxTensorRank) {
+    return false;
+  }
   const auto elem_bytes = safetensors_dtype_element_bytes(dtype);
   if (!elem_bytes.has_value()) {
     return false;

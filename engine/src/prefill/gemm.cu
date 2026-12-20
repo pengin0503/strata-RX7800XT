@@ -43,14 +43,17 @@
 
 #include <cctype>
 #include <cerrno>
+#include <cstdint>
 #include <initializer_list>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 #include "hipblaslt_tuning.hpp"
@@ -75,6 +78,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <system_error>
 #include <tuple>
 #endif
 #if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
@@ -370,8 +374,7 @@ template <bool kBf16>
 __global__ void __launch_bounds__(256, 2) hip_gemm_fallback_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
                                          float* __restrict__ Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                                          int64_t ldx, float beta) {
-    const int64_t n = blockIdx.x;
-    if (n >= N) return;
+    for (int64_t n = blockIdx.x; n < N; n += gridDim.x) {
     const uint16_t* __restrict__ w_row = W + n * K;
     for (int64_t t = blockIdx.y; t < T; t += gridDim.y) {
     const uint16_t* __restrict__ x_row = X + t * ldx;
@@ -449,6 +452,7 @@ __global__ void __launch_bounds__(256, 2) hip_gemm_fallback_kernel(const uint16_
     __syncthreads();
 #endif
     }
+    }
 }
 #endif
 namespace {
@@ -504,22 +508,25 @@ void hip_cublas_gemm_or_fallback(void* handle, void* stream, const uint16_t* X, 
     const int64_t ldx_eff = ldx ? ldx : K;
     const bool dims_fit_i32 = (N <= INT_MAX && T <= INT_MAX && K <= INT_MAX && ldy <= INT_MAX && ldx_eff <= INT_MAX);
     cublasStatus_t st = HIPBLAS_STATUS_INTERNAL_ERROR;
+    bool attempted = false;
     if (handle != nullptr && dims_fit_i32 && !rocblas_broken.load(std::memory_order_acquire)) {
+        attempted = true;
         constexpr auto kType = kBf16 ? CUDA_R_16BF : CUDA_R_16F;
         st = cublasGemmEx((cublasHandle_t) handle, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                           kType, (int) K, X, kType, (int) ldx_eff, &beta, Y, CUDA_R_32F, (int) ldy,
                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     }
     if (st != CUBLAS_STATUS_SUCCESS && K > 0) {
-        if (!rocblas_broken.exchange(true, std::memory_order_acq_rel)) {
+        if (attempted && !rocblas_broken.exchange(true, std::memory_order_acq_rel)) {
             (void) hipGetLastError();
             std::fprintf(stderr,
                          "prefill gemm: rocBLAS %s cublasGemmEx failed (status %d) for N=%lld T=%lld K=%lld; "
                          "switching fallback to HIP kernel\n",
                          kBf16 ? "BF16" : "F16", (int) st, (long long) N, (long long) T, (long long) K);
         }
-        const unsigned grid_y = static_cast<unsigned>(std::min<int64_t>(T, 65535));
-        dim3 grid(static_cast<unsigned>(N), grid_y);
+        const unsigned grid_x = static_cast<unsigned>((std::min)<int64_t>(N, 65535));
+        const unsigned grid_y = static_cast<unsigned>((std::min)<int64_t>(T, 65535));
+        dim3 grid(grid_x, grid_y);
         hip_gemm_fallback_kernel<kBf16><<<grid, 256, 0, (cudaStream_t) stream>>>(X, W, Y, T, N, K, ldy, ldx_eff, beta);
         return;
     }
@@ -554,14 +561,15 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (f16_io_) {   // X is the FP16 image (set_act_f16); W goes through the dequantization scratch as FP16
         // the only accumulating BF16 product is the BF16X2 low part, which bf16x2_mode() turns off with this path
         if (beta != 0.0f) { std::fprintf(stderr, "prefill gemm: an accumulating BF16 GEMM on the FP16 prompt path\n"); std::exit(1); }
-        const int64_t rows = (scratch_ != nullptr && scratch_elems_ > 0) ? std::min<int64_t>(N, scratch_elems_ / K) : 0;
+        const uint16_t* const Xu = (ldx > 0 && ldx != K) ? unpad_x(X, T, K, ldx) : X;
+        const int64_t rows = (scratch_ != nullptr && scratch_elems_ > 0) ? (std::min)<int64_t>(N, scratch_elems_ / K) : 0;
         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
-            const int64_t n = std::min(rows, N - r0);
+            const int64_t n = (std::min)(rows, N - r0);
             const int64_t elems = n * K;
-            const unsigned blocks = std::max<unsigned>(1u, static_cast<unsigned>(std::min<int64_t>(1024, (elems + 255) / 256)));
+            const unsigned blocks = (std::max)<unsigned>(1u, static_cast<unsigned>((std::min)<int64_t>(1024, (elems + 255) / 256)));
             bf16_to_f16_rows<<<blocks, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, elems);
-            f16_inplace(X, scratch_, Y + r0, T, n, K, ldy);
+            f16_inplace(Xu, scratch_, Y + r0, T, n, K, ldy);
         }
         return;
     }
@@ -598,7 +606,10 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
         bool fit = false;
         for (;;) {
-            if (grow(tc_w_, tc_w_elems_, mult * w_rows * K) && grow(tc_x_, tc_x_elems_, mult * x_rows * K)) { fit = true; break; }
+            const int64_t max_rows = std::numeric_limits<int64_t>::max() / ((int64_t) mult * K);
+            if (w_rows <= max_rows && x_rows <= max_rows &&
+                grow(tc_w_, tc_w_elems_, (int64_t) mult * w_rows * K) &&
+                grow(tc_x_, tc_x_elems_, (int64_t) mult * x_rows * K)) { fit = true; break; }
             if (w_rows <= 64 && x_rows <= 64) break;
             w_rows = std::max<int64_t>(std::min<int64_t>(w_rows, 64), w_rows / 2);
             x_rows = std::max<int64_t>(std::min<int64_t>(x_rows, 64), x_rows / 2);
@@ -732,14 +743,18 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
     // Pascal, STRATA_DENSE_F32=1: cublasSgemm on FP32 copies (dense_f32_on above: where it is bitwise the FP16 call)
-    if (const int64_t min_t = beta == 0.0f ? dense_f32_min_t(N, K) : 0; min_t > 0 && T >= min_t && dense_f32_on()) {
+    if (const int64_t min_t = beta == 0.0f ? dense_f32_min_t(N, K) : 0;
+        min_t > 0 && T >= min_t && dense_f32_on() &&
+        T <= (std::numeric_limits<int64_t>::max() - (kXSliceElems - 1)) / K &&
+        N <= std::numeric_limits<int64_t>::max() / (2 * K)) {
         const int64_t n_sl = (T * K + kXSliceElems - 1) / kXSliceElems;   // even slices of at most 64 MiB as fp32
-        const int64_t x_rows = (T + n_sl - 1) / n_sl;
+        const int64_t x_rows = (T - 1) / n_sl + 1;
+        const bool x_ok = x_rows <= std::numeric_limits<int64_t>::max() / (2 * K);
         // grow() frees a buffer an earlier GEMM on this stream may still read
-        if ((tc_w_ != nullptr && tc_w_elems_ < 2 * N * K) || (tc_x_ != nullptr && tc_x_elems_ < 2 * x_rows * K)) {
+        if (x_ok && ((tc_w_ != nullptr && tc_w_elems_ < 2 * N * K) || (tc_x_ != nullptr && tc_x_elems_ < 2 * x_rows * K))) {
             (void) sync_stream_query_first((cudaStream_t) stream_);
         }
-        if (grow(tc_w_, tc_w_elems_, 2 * N * K) && grow(tc_x_, tc_x_elems_, 2 * x_rows * K)) {
+        if (x_ok && grow(tc_w_, tc_w_elems_, 2 * N * K) && grow(tc_x_, tc_x_elems_, 2 * x_rows * K)) {
             static bool said = false;
             if (!said) {
                 said = true;
@@ -870,6 +885,11 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #if defined(__HIPCC__)
     if (T <= 0 || N <= 0 || K <= 0 || !X || !W || !Y) return;
     if (ldy <= 0) ldy = N;
+    if (T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy > INT_MAX / 2) {
+        std::fprintf(stderr, "prefill gemm: f16_inplace dimensions exceed int32 limits (T=%lld N=%lld K=%lld ldy=%lld)\n",
+                     (long long) T, (long long) N, (long long) K, (long long) ldy);
+        std::exit(1);
+    }
     const float one = 1.0f, zero = 0.0f;
     bool done = false;
 #if defined(STRATA_ROCBLAS_AVAILABLE)
@@ -1040,7 +1060,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
     if ((ldx == 0 || ldx == K) && T >= 128 && N >= 128 && K >= 128 && (N & 15) == 0 && (K & 31) == 0 &&
-        N * K <= scratch_elems_ && strata::prefill::mxfp8::enabled()) {
+        N <= scratch_elems_ / K && strata::prefill::mxfp8::enabled()) {
         auto* ms = static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
         if (ms == nullptr) {
             ms = new strata::prefill::mxfp8::State();

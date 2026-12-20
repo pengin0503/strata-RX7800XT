@@ -94,41 +94,72 @@ inline bool parse_logit_bias_value(const char* p, const char* end,
         next_p = p + 4;
         return true;
     }
-    // Fast locale-independent path via std::from_chars for standard decimal numbers.
-    if (*p == '-' || (*p >= '0' && *p <= '9')) {
-        float v = 0.0f;
-        const auto res = std::from_chars(p, end, v);
-        if (res.ec == std::errc{} && res.ptr != p && (res.ptr == end || *res.ptr == ',')) {
-            if (!std::isfinite(v) || v < -100.0f || v > 100.0f) return false;
-            val_out = v;
-            next_p = res.ptr;
-            return true;
-        }
-        // Only fall back to strtof on underflow (result_out_of_range) to preserve strtof parity.
-        if (res.ec != std::errc::result_out_of_range) return false;
-    }
-    // Fallback to strtof for leading whitespace, '+', leading '.', or subnormal underflow.
+    // Locale-independent path via std::from_chars (handles leading whitespace, '+', leading '.', and underflow).
     const char* comma = p;
     while (comma < end && *comma != ',') ++comma;
-    const size_t tok_len = static_cast<size_t>(comma - p);
-    if (tok_len == 0) return false;
-    char stack_buf[64];
-    const char* parse_ptr = nullptr;
-    std::string heap_buf;
-    if (tok_len < sizeof(stack_buf)) {
-        std::memcpy(stack_buf, p, tok_len);
-        stack_buf[tok_len] = '\0';
-        parse_ptr = stack_buf;
-    } else {
-        heap_buf.assign(p, tok_len);
-        parse_ptr = heap_buf.c_str();
+    const char* cur = p;
+    while (cur < comma && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
+    if (cur == comma) return false;
+    bool neg = false;
+    if (*cur == '+') {
+        ++cur;
+    } else if (*cur == '-') {
+        neg = true;
+        ++cur;
     }
-    char* str_end = nullptr;
-    const float v = std::strtof(parse_ptr, &str_end);
-    const size_t consumed = static_cast<size_t>(str_end - parse_ptr);
-    if (consumed == 0 || consumed != tok_len || !std::isfinite(v) || v < -100.0f || v > 100.0f) {
+    if (cur == comma) return false;
+    // std::from_chars rejects leading '+' and may reject bare ".5"; normalize to a locale-independent form.
+    const char* parse_begin = cur;
+    const char* parse_end = comma;
+    char norm_buf[96];
+    std::string norm_heap;
+    if (neg || *cur == '.') {
+        const size_t rem = static_cast<size_t>(comma - cur);
+        const size_t prefix_len = (neg ? 1u : 0u) + (*cur == '.' ? 1u : 0u);
+        if (rem + prefix_len <= sizeof(norm_buf)) {
+            size_t pos = 0;
+            if (neg) norm_buf[pos++] = '-';
+            if (*cur == '.') norm_buf[pos++] = '0';
+            std::memcpy(norm_buf + pos, cur, rem);
+            parse_begin = norm_buf;
+            parse_end = norm_buf + pos + rem;
+        } else {
+            norm_heap.reserve(prefix_len + rem);
+            if (neg) norm_heap.push_back('-');
+            if (*cur == '.') norm_heap.push_back('0');
+            norm_heap.append(cur, rem);
+            parse_begin = norm_heap.data();
+            parse_end = norm_heap.data() + norm_heap.size();
+        }
+    }
+    float v = 0.0f;
+    const auto res = std::from_chars(parse_begin, parse_end, v);
+    if (res.ptr != parse_end) return false;
+    if (res.ec == std::errc::result_out_of_range) {
+        // Distinguish subnormal underflow (magnitude < 1, clamps to +-0.0f) from overflow (> 100, rejected).
+        double vd = 0.0;
+        const auto res_d = std::from_chars(parse_begin, parse_end, vd);
+        if (res_d.ptr != parse_end) return false;
+        if (res_d.ec == std::errc{} && std::isfinite(vd) && std::fabs(vd) <= 1.0) {
+            v = neg ? -0.0f : 0.0f;
+        } else if (res_d.ec == std::errc::result_out_of_range) {
+            // Check exponent sign to distinguish extreme underflow (e-999) from extreme overflow (e+999).
+            bool underflow = false;
+            for (const char* q = parse_begin; q < parse_end; ++q) {
+                if ((*q == 'e' || *q == 'E') && (q + 1 < parse_end) && q[1] == '-') {
+                    underflow = true;
+                    break;
+                }
+            }
+            if (!underflow) return false;
+            v = neg ? -0.0f : 0.0f;
+        } else {
+            return false;
+        }
+    } else if (res.ec != std::errc{}) {
         return false;
     }
+    if (!std::isfinite(v) || v < -100.0f || v > 100.0f) return false;
     val_out = v;
     next_p = comma;
     return true;
@@ -320,31 +351,22 @@ inline void apply_logit_bias(float* logits, int vocab, const LogitBiasMap& map) 
     if (!logits || vocab <= 0 || map.entries.empty()) return;
     const LogitBiasEntry* const e = map.entries.data();
     size_t m = map.entries.size();
-    if (vocab < map.vocab) {
-        // Entries are sorted strictly ascending: find the first out-of-range entry once.
-        size_t lo = 0, hi = m;
-        while (lo < hi) {
-            const size_t mid = lo + ((hi - lo) >> 1);
-            if (e[mid].token_id < vocab) lo = mid + 1;
-            else hi = mid;
-        }
-        m = lo;
-    }
     size_t i = 0;
     for (; i + 12 <= m; i += 4) {
 #if defined(__GNUC__) || defined(__clang__)
-        __builtin_prefetch(logits + e[i + 8].token_id, 1, 1);
-        __builtin_prefetch(logits + e[i + 9].token_id, 1, 1);
-        __builtin_prefetch(logits + e[i + 10].token_id, 1, 1);
-        __builtin_prefetch(logits + e[i + 11].token_id, 1, 1);
+        for (size_t p = 8; p < 12; ++p) {
+            const int32_t ptid = e[i + p].token_id;
+            if (ptid >= 0 && ptid < vocab) __builtin_prefetch(logits + ptid, 1, 1);
+        }
 #endif
-        logits[e[i].token_id]     += e[i].bias;
-        logits[e[i + 1].token_id] += e[i + 1].bias;
-        logits[e[i + 2].token_id] += e[i + 2].bias;
-        logits[e[i + 3].token_id] += e[i + 3].bias;
+        for (size_t k = 0; k < 4; ++k) {
+            const int32_t tid = e[i + k].token_id;
+            if (tid >= 0 && tid < vocab) logits[tid] += e[i + k].bias;
+        }
     }
     for (; i < m; ++i) {
-        logits[e[i].token_id] += e[i].bias;
+        const int32_t tid = e[i].token_id;
+        if (tid >= 0 && tid < vocab) logits[tid] += e[i].bias;
     }
 }
 

@@ -12,44 +12,82 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace strata::core {
 
+namespace ink_kv_grow_detail {
+inline bool checked_mul_sz(size_t a, size_t b, size_t& out) noexcept {
+    if (a == 0 || b == 0) { out = 0; return true; }
+    if (a > std::numeric_limits<size_t>::max() / b) return false;
+    out = a * b;
+    return true;
+}
+}  // namespace ink_kv_grow_detail
+
 // Next global-K/V capacity (positions) when `needed_pos` does not fit in `old_cap`: whole 8K steps, at least what was asked,
-// never past `max_ctx`, 64-aligned.
+// never past `max_ctx`, 64-aligned (capped at `max_ctx`).
 inline int ink_kv_next_cap(int old_cap, int needed_pos, int max_ctx) {
-    int n = std::min(max_ctx, std::max(needed_pos, ((old_cap + 8191) / 8192 + 1) * 8192));
-    return std::min(max_ctx, ((n + 63) & ~63));
+    if (max_ctx <= 0) return 0;
+    const int64_t oc = std::max<int64_t>(0, old_cap);
+    const int64_t np = std::max<int64_t>(0, needed_pos);
+    const int64_t mc = max_ctx;
+    const int64_t step = ((oc + 8191) / 8192 + 1) * 8192;
+    const int64_t n = std::min(mc, std::max(np, step));
+    const int64_t aligned = (n + 63) & ~int64_t{63};
+    return static_cast<int>(std::min(mc, aligned));
 }
 
 // Peak extra device bytes while `n_glob` visits grow from `old_cap` to `new_cap` positions for `slots` slots, one visit at a time.
 // per_pos = bytes of one visit for one position of one slot (K and V, and the FP8 scales when they are used).
 inline size_t ink_kv_grow_peak_bytes(int n_glob, int slots, int old_cap, int new_cap, size_t per_pos) {
-    if (n_glob <= 0 || new_cap <= old_cap) return 0;
-    const size_t s = (size_t)std::max(1, slots);
-    const size_t net = (size_t)n_glob * s * (size_t)(new_cap - old_cap) * per_pos;
-    const size_t held_old_visit = s * (size_t)old_cap * per_pos;
-    return net + held_old_visit;
+    if (n_glob <= 0 || new_cap <= old_cap || per_pos == 0) return 0;
+    const size_t s = static_cast<size_t>(std::max(1, slots));
+    const size_t oc = static_cast<size_t>(std::max(0, old_cap));
+    const size_t nc = static_cast<size_t>(std::max(0, new_cap));
+    if (nc <= oc) return 0;
+    const size_t delta = nc - oc;
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    size_t t1 = 0, t2 = 0, net = 0, held_old_visit = 0, tmp = 0;
+    if (!ink_kv_grow_detail::checked_mul_sz(static_cast<size_t>(n_glob), s, t1) ||
+        !ink_kv_grow_detail::checked_mul_sz(t1, delta, t2) ||
+        !ink_kv_grow_detail::checked_mul_sz(t2, per_pos, net) ||
+        !ink_kv_grow_detail::checked_mul_sz(s, oc, tmp) ||
+        !ink_kv_grow_detail::checked_mul_sz(tmp, per_pos, held_old_visit)) {
+        return kMax;
+    }
+    return (net > kMax - held_old_visit) ? kMax : (net + held_old_visit);
 }
 
 // Does the growth fit in `vfree` bytes while `floor_b` stays free?
 inline bool ink_kv_grow_fits(size_t vfree, size_t floor_b, int n_glob, int slots, int old_cap, int new_cap, size_t per_pos) {
-    return vfree > floor_b + ink_kv_grow_peak_bytes(n_glob, slots, old_cap, new_cap, per_pos);
+    const size_t peak = ink_kv_grow_peak_bytes(n_glob, slots, old_cap, new_cap, per_pos);
+    return vfree > floor_b && (vfree - floor_b) > peak;
 }
 
 // Host tail (positions) to map when the card cannot grow the K/V any further and the rest of the K/V goes to pinned host RAM: the WHOLE rest of the
 // context first, so the K/V never has to grow again (a spill sized to just the request that hit the limit made the next, longer request end the
 // engine: "VRAM exhausted growing elastic global KV cache to 40961 tokens", #6905), and only when that does not fit in host memory, just the request.
-inline int ink_kv_host_tail_full(int kv_dev_ctx, int max_ctx) { return std::max(0, max_ctx - kv_dev_ctx); }
-inline int ink_kv_host_tail_need(int kv_dev_ctx, int new_cap) { return std::max(0, new_cap - kv_dev_ctx); }
+inline int ink_kv_host_tail_full(int kv_dev_ctx, int max_ctx) {
+    const int64_t dev = std::max<int64_t>(0, kv_dev_ctx);
+    const int64_t mc = std::max<int64_t>(0, max_ctx);
+    return static_cast<int>(std::max<int64_t>(0, mc - dev));
+}
+inline int ink_kv_host_tail_need(int kv_dev_ctx, int new_cap) {
+    const int64_t dev = std::max<int64_t>(0, kv_dev_ctx);
+    const int64_t nc = std::max<int64_t>(0, new_cap);
+    return static_cast<int>(std::max<int64_t>(0, nc - dev));
+}
 
 // The capacity to grow to: the full step when it fits, else the tight one (just the request, 256-aligned), else 0 (no room:
 // the caller spills the tail to mapped host memory or refuses).
 inline int ink_kv_grow_target(size_t vfree, size_t floor_b, int n_glob, int slots, int old_cap, int needed_pos,
                               int max_ctx, size_t per_pos) {
+    if (max_ctx <= 0) return 0;
     const int full = ink_kv_next_cap(old_cap, needed_pos, max_ctx);
     if (ink_kv_grow_fits(vfree, floor_b, n_glob, slots, old_cap, full, per_pos)) return full;
-    const int tight = std::min(max_ctx, ((needed_pos + 255) & ~255));
+    const int64_t np = std::max<int64_t>(0, needed_pos);
+    const int tight = static_cast<int>(std::min<int64_t>(max_ctx, (np + 255) & ~int64_t{255}));
     if (tight > old_cap && ink_kv_grow_fits(vfree, floor_b, n_glob, slots, old_cap, tight, per_pos)) return std::min(full, tight);
     return 0;
 }

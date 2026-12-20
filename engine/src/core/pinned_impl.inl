@@ -47,7 +47,7 @@ bool has_numa_node1() noexcept {
 
 [[maybe_unused]] bool env_numa_arena() noexcept {
     const char* e = std::getenv("STRATA_NUMA_ARENA");
-    return e != nullptr && e[0] == '1';
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
 [[maybe_unused]] const char* env_no_arena_thp() noexcept {
@@ -79,7 +79,7 @@ constexpr int kPinEnvAuto  = -2;
     errno = 0;
     char* end = nullptr;
     const long parsed = std::strtol(e, &end, 10);
-    if (end == e) return 0;
+    if (end == e || *end != '\0') return kPinEnvUnset;
     if (parsed < 0) return -1;
     if (errno == ERANGE || parsed > (long) INT_MAX) return INT_MAX;
     return (int) parsed;
@@ -144,7 +144,9 @@ struct alignas(64) DevicePropSlot {
         out = slot.prop;
         return true;
     }
-    return cudaGetDeviceProperties(&out, dev) == cudaSuccess;
+    if (cudaGetDeviceProperties(&out, dev) == cudaSuccess) return true;
+    (void) cudaGetLastError();
+    return false;
 }
 
 #ifdef _WIN32

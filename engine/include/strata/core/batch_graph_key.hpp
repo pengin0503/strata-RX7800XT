@@ -317,6 +317,7 @@ public:
     Handle* find(const ShapeGraphKey& key) {
         const std::size_t max_shapes = hip_graph_explicitly_disabled() ? 0u : effective_max_shapes();
         if (max_shapes == 0u) {
+            trim_to_count(0u);
             ++stats_.misses;
             return nullptr;
         }
@@ -368,8 +369,20 @@ public:
         while (!lru_.empty() && (lru_.size() >= max_shapes || current_vram_bytes_ > keep_bytes))
             erase_iter(std::prev(lru_.end()), true);
 
-        lru_.push_front(Entry{key, std::move(handle), est_vram_bytes});
-        index_.emplace(key, lru_.begin());
+        Entry entry{key, std::move(handle), est_vram_bytes};
+        try {
+            lru_.push_front(std::move(entry));
+        } catch (...) {
+            destroy_(entry.handle);
+            throw;
+        }
+        try {
+            index_.emplace(key, lru_.begin());
+        } catch (...) {
+            destroy_(lru_.front().handle);
+            lru_.pop_front();
+            throw;
+        }
         current_vram_bytes_ += est_vram_bytes;
         if (current_vram_bytes_ > peak_vram_bytes_) {
             peak_vram_bytes_ = current_vram_bytes_;

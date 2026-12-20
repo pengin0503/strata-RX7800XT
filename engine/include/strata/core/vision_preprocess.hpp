@@ -16,7 +16,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::core {
@@ -78,13 +80,21 @@ inline PilAxisTaps build_bicubic_taps(int64_t in_size, int64_t out_size) {
     const double scale = static_cast<double>(in_size) / static_cast<double>(out_size);
     const double filterscale = (scale < 1.0) ? 1.0 : scale;
     const double support = kSupport0 * filterscale;
-    const int64_t ksize = static_cast<int64_t>(std::ceil(support)) * 2 + 1;
+    if (!std::isfinite(support) || support < 0.0) return {};
+    const double ceil_sup = std::ceil(support);
+    if (ceil_sup > static_cast<double>(((std::numeric_limits<int64_t>::max)() - 1) / 2)) return {};
+    const int64_t ksize = static_cast<int64_t>(ceil_sup) * 2 + 1;
+    int64_t tap_elems = 0;
+    if (!checked_mul_i64(out_size, ksize, tap_elems) ||
+        static_cast<uint64_t>(tap_elems) > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+        return {};
+    }
 
     PilAxisTaps t;
     t.lo.resize(static_cast<size_t>(out_size));
     t.n.resize(static_cast<size_t>(out_size));
     t.stride = ksize;
-    t.k.assign(static_cast<size_t>(out_size * t.stride), 0);
+    t.k.assign(static_cast<size_t>(tap_elems), 0);
 
     std::vector<double> kk(static_cast<size_t>(ksize), 0.0);
     const double inv_fs = 1.0 / filterscale;
@@ -126,7 +136,11 @@ inline uint8_t pil_clip8(int64_t v) noexcept {
 /// Host Pillow-bicubic RGBA8 resizer (matches Pillow's 2-pass 8-bit fixed-point bicubic resampling).
 inline std::vector<uint8_t> pillow_resize_bicubic_rgba8(const std::vector<uint8_t>& rgba, int64_t sw, int64_t sh,
                                                         int64_t dw, int64_t dh) {
-    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return {};
+    constexpr int64_t kMaxDim = (std::numeric_limits<int32_t>::max)();
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
+        sw > kMaxDim || sh > kMaxDim || dw > kMaxDim || dh > kMaxDim) {
+        return {};
+    }
     int64_t src_px = 0, src_bytes = 0, horiz_px = 0, horiz_bytes = 0, dst_px = 0, dst_bytes = 0;
     if (!detail::checked_mul_i64(sw, sh, src_px) || !detail::checked_mul_i64(src_px, 4, src_bytes) ||
         !detail::checked_mul_i64(dw, sh, horiz_px) || !detail::checked_mul_i64(horiz_px, 4, horiz_bytes) ||
@@ -146,6 +160,7 @@ inline std::vector<uint8_t> pillow_resize_bicubic_rgba8(const std::vector<uint8_
         std::memcpy(horiz.data(), rgba.data(), horiz.size());
     } else {
         const detail::PilAxisTaps tx = detail::build_bicubic_taps(sw, dw);
+        if (tx.k.empty()) return {};
         for (int64_t y = 0; y < sh; ++y) {
             const uint8_t* src_row = rgba.data() + static_cast<size_t>(y * sw * 4);
             uint8_t* dst_row = horiz.data() + static_cast<size_t>(y * dw * 4);
@@ -172,6 +187,7 @@ inline std::vector<uint8_t> pillow_resize_bicubic_rgba8(const std::vector<uint8_
     if (sh == dh) return horiz;
     std::vector<uint8_t> out(static_cast<size_t>(dst_bytes), 0);
     const detail::PilAxisTaps ty = detail::build_bicubic_taps(sh, dh);
+    if (ty.k.empty()) return {};
     for (int64_t y = 0; y < dh; ++y) {
         const int32_t lo = ty.lo[static_cast<size_t>(y)];
         const int32_t cnt = ty.n[static_cast<size_t>(y)];
@@ -320,11 +336,11 @@ inline bool write_sve1_file(const std::string& out_path, const VisionOut& out, s
                             static_cast<int32_t>(out.grid_h), static_cast<int32_t>(out.dim)};
     bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1;
     if (ok && total_i64 > 0) {
-        ok = std::fwrite(out.main.data(), sizeof(float) * static_cast<size_t>(out.dim),
-                         static_cast<size_t>(out.rows), f) == static_cast<size_t>(out.rows);
+        ok = std::fwrite(out.main.data(), sizeof(float), static_cast<size_t>(total_i64), f) ==
+             static_cast<size_t>(total_i64);
     }
-    std::fclose(f);
-    if (!ok) {
+    const bool close_ok = (std::fclose(f) == 0);
+    if (!ok || !close_ok) {
         err = "short write to " + out_path;
         return false;
     }
@@ -337,17 +353,17 @@ inline bool read_sve1_file(const std::string& in_path, VisionOut& out, std::stri
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    std::FILE* f = std::fopen(in_path.c_str(), "rb");
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> f(std::fopen(in_path.c_str(), "rb"), &std::fclose);
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
-    if (f == nullptr) {
+    if (!f) {
         err = "cannot read " + in_path;
         return false;
     }
     int32_t hdr[5] = {0, 0, 0, 0, 0};
-    if (std::fread(hdr, sizeof hdr, 1, f) != 1 || hdr[0] != kSve1Magic || hdr[1] < 0 || hdr[4] < 0) {
-        std::fclose(f);
+    if (std::fread(hdr, sizeof hdr, 1, f.get()) != 1 || hdr[0] != kSve1Magic ||
+        hdr[1] < 0 || hdr[2] < 0 || hdr[3] < 0 || hdr[4] < 0) {
         err = "invalid SVE1 header in " + in_path;
         return false;
     }
@@ -355,31 +371,29 @@ inline bool read_sve1_file(const std::string& in_path, VisionOut& out, std::stri
     const size_t rows = static_cast<size_t>(hdr[1]);
     const size_t dim = static_cast<size_t>(hdr[4]);
     if (dim > 0 && rows > (std::numeric_limits<size_t>::max)() / dim) {
-        std::fclose(f);
         err = "SVE1 payload size overflow in " + in_path;
         return false;
     }
     const size_t total = rows * dim;
     if (total > kMaxSve1Elements) {
-        std::fclose(f);
         err = "SVE1 payload exceeds 256M elements limit in " + in_path;
         return false;
     }
-    out = VisionOut{};
-    out.rows = hdr[1];
-    out.grid_w = hdr[2];
-    out.grid_h = hdr[3];
-    out.dim = hdr[4];
-    out.main.resize(total);
+    VisionOut tmp{};
+    tmp.rows = hdr[1];
+    tmp.grid_w = hdr[2];
+    tmp.grid_h = hdr[3];
+    tmp.dim = hdr[4];
+    tmp.main.resize(total);
     bool ok = true;
     if (total > 0) {
-        ok = std::fread(out.main.data(), sizeof(float), total, f) == total;
+        ok = std::fread(tmp.main.data(), sizeof(float), total, f.get()) == total;
     }
-    std::fclose(f);
     if (!ok) {
         err = "short read from " + in_path;
         return false;
     }
+    out = std::move(tmp);
     return true;
 }
 

@@ -17,6 +17,7 @@
 #include "strata/common/rx7800xt_env_guard.hpp"
 #include "strata/common/rx7800xt_os_mem_guard.hpp"
 
+#include <limits>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -170,8 +171,15 @@ namespace detail {
 inline bool meminfo_to_bytes(const strata::common::LinuxMemInfo& info,
                              uint64_t& mem_available_bytes,
                              uint64_t& mem_total_bytes) noexcept {
+    if (info.has_mem_available && info.mem_available_kib > UINT64_MAX / kKiB) {
+        mem_available_bytes = 0ULL;
+        mem_total_bytes = 0ULL;
+        return false;
+    }
     mem_available_bytes = info.has_mem_available ? (info.mem_available_kib * kKiB) : 0ULL;
-    mem_total_bytes = info.has_mem_total ? (info.mem_total_kib * kKiB) : 0ULL;
+    mem_total_bytes = info.has_mem_total
+        ? (info.mem_total_kib <= UINT64_MAX / kKiB ? info.mem_total_kib * kKiB : UINT64_MAX)
+        : 0ULL;
     return info.has_mem_available;
 }
 
@@ -408,6 +416,11 @@ inline PleTuneResult apply_ple_mem_tune_with_env(void* ptr,
         return res;
     }
 
+    if (range.length > (std::numeric_limits<std::size_t>::max)()) {
+        res.note = "PLE tuning skipped: aligned range exceeds addressable size_t";
+        return res;
+    }
+
 #if defined(MADV_HUGEPAGE)
     if (res.plan.should_madvise_hugepage) {
         res.madvise_hugepage_called = true;
@@ -515,7 +528,10 @@ inline void try_raise_rlimit_memlock(uint64_t required_bytes, LinuxMemEnv& env) 
 #elif defined(_WIN32)
     if (!env.rlimit_ok || env.rlimit_memlock_soft == kUnlimited || env.rlimit_memlock_soft >= required_bytes)
         return;
-    strata::common::detail::win32_try_grow_working_set(static_cast<std::size_t>(required_bytes));
+    const std::size_t req_sz = required_bytes > (std::numeric_limits<std::size_t>::max)()
+        ? (std::numeric_limits<std::size_t>::max)()
+        : static_cast<std::size_t>(required_bytes);
+    strata::common::detail::win32_try_grow_working_set(req_sz);
     uint64_t new_soft = 0;
     uint64_t new_hard = 0;
     if (query_rlimit_memlock(new_soft, new_hard)) {
@@ -538,7 +554,11 @@ inline PleTuneResult apply_ple_mem_tune(void* ptr,
         return apply_ple_mem_tune_with_env(ptr, table_bytes, empty_env, cfg);
     }
     LinuxMemEnv env = probe_linux_mem_env(paths);
-    try_raise_rlimit_memlock(detail::aligned_mlock_requirement(table_bytes, env.page_size), env);
+    if (ptr != nullptr && table_bytes > 0 && env.meminfo_ok &&
+        env.mem_available_bytes > cfg.headroom_floor_bytes &&
+        table_bytes <= (env.mem_available_bytes - cfg.headroom_floor_bytes)) {
+        try_raise_rlimit_memlock(detail::aligned_mlock_requirement(table_bytes, env.page_size), env);
+    }
     return apply_ple_mem_tune_with_env(ptr, table_bytes, env, cfg);
 }
 
@@ -546,11 +566,13 @@ inline PleTuneResult apply_ple_mem_tune(void* ptr,
 inline bool unlock_ple_region(void* ptr, uint64_t table_bytes, uint64_t page_size = host_page_size()) noexcept {
 #if defined(__linux__)
     const AlignedRange range = align_range_to_page(ptr, table_bytes, page_size);
-    if (range.addr == nullptr || range.length == 0) return false;
+    if (range.addr == nullptr || range.length == 0 ||
+        range.length > (std::numeric_limits<std::size_t>::max)()) return false;
     return ::munlock(range.addr, static_cast<std::size_t>(range.length)) == 0;
 #elif defined(_WIN32)
     const AlignedRange range = align_range_to_page(ptr, table_bytes, page_size);
-    if (range.addr == nullptr || range.length == 0) return false;
+    if (range.addr == nullptr || range.length == 0 ||
+        range.length > (std::numeric_limits<SIZE_T>::max)()) return false;
     return ::VirtualUnlock(range.addr, static_cast<SIZE_T>(range.length)) != 0;
 #else
     (void)ptr;

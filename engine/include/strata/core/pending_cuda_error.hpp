@@ -14,13 +14,12 @@
 
 namespace strata::core {
 
-/// the error pending in this thread's last-error slot before `where` (cudaSuccess when none); a non-sticky one is cleared and said once per text
+/// the error pending in this thread's last-error slot before `where` (cudaSuccess when none); a non-sticky one is cleared and said when pending
 inline cudaError_t take_pending_cuda_error(const char* where) {
-    const cudaError_t e = cudaPeekAtLastError();
+    const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return e;
-    (void) cudaGetLastError();
     std::fprintf(stderr, "strata: a CUDA error was already pending before %s (%s, %d); it came from an earlier call that was not checked, and it is cleared "
-                         "so it is not blamed on the launches that follow\n", where, cudaGetErrorString(e), (int) e);
+                         "so it is not blamed on the launches that follow\n", where ? where : "unknown", cudaGetErrorString(e), (int) e);
     return e;
 }
 

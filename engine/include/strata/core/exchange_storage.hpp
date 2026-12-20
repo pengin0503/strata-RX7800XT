@@ -64,11 +64,20 @@ public:
     static uint64_t exchange_bytes_needed(const std::vector<uint64_t>& sizes, size_t count, size_t bounce) {
         const std::vector<size_t> classes = classes_of(sizes);
         if (classes.empty() || count == 0 || bounce > count) return 0;
-        uint64_t sum = 0;
-        for (const size_t c : classes) sum += c;
         const uint64_t lim = std::numeric_limits<uint64_t>::max();
-        if (sum > lim / count) return 0;
-        return (uint64_t) (count - bounce) * sum + (uint64_t) bounce * classes.back();
+        uint64_t sum = 0;
+        for (const size_t c : classes) {
+            if (c > lim - sum) return 0;
+            sum += c;
+        }
+        const uint64_t main_cnt = (uint64_t) (count - bounce);
+        const uint64_t bounce_cnt = (uint64_t) bounce;
+        if (sum > 0 && main_cnt > lim / sum) return 0;
+        if (classes.back() > 0 && bounce_cnt > lim / classes.back()) return 0;
+        const uint64_t main_bytes = main_cnt * sum;
+        const uint64_t bounce_bytes = bounce_cnt * classes.back();
+        if (bounce_bytes > lim - main_bytes) return 0;
+        return main_bytes + bounce_bytes;
     }
 
     /// `sizes[i]`: expert i's block size (its layer's).  Spare ordinals `q < count - bounce` exist in every size;
@@ -120,13 +129,15 @@ public:
                 buffer_bytes.push_back(classes[c]);
                 at += classes[c];
             }
+        std::vector<uint64_t> expert_bytes(sizes.begin(), sizes.end());
+        std::vector<size_t> classes_copy(classes);
         experts_ = std::move(experts);
         expert_count_ = offsets.size();
-        expert_bytes_.assign(sizes.begin(), sizes.end());
+        expert_bytes_.swap(expert_bytes);
         spares_.swap(spares);
         buffers_.swap(buffers);
         buffer_bytes_.swap(buffer_bytes);
-        classes_ = classes;
+        classes_.swap(classes_copy);
         count_ = count;
         blob_bytes_ = classes.back();
         return true;
@@ -164,18 +175,20 @@ public:
         experts_[out].store(spare_id, std::memory_order_release);
         spare_id = incoming_slot;
         experts_[in].store(kAbsent, std::memory_order_release);
-        ++exchanges_;
-        avoided_bytes_ += bytes;
+        exchanges_.fetch_add(1, std::memory_order_relaxed);
+        avoided_bytes_.fetch_add(bytes, std::memory_order_relaxed);
         return true;
     }
 
-    uint64_t exchanges() const { return exchanges_; }
-    uint64_t avoided_bytes() const { return avoided_bytes_; } // memcpy payload, not read+write total
+    uint64_t exchanges() const { return exchanges_.load(std::memory_order_relaxed); }
+    uint64_t avoided_bytes() const { return avoided_bytes_.load(std::memory_order_relaxed); } // memcpy payload, not read+write total
     size_t block_sizes() const { return classes_.size(); }
     void clear() {
         experts_.reset(); expert_count_ = 0; expert_bytes_.clear(); buffers_.clear(); buffer_bytes_.clear(); spares_.clear();
         classes_.clear();
-        count_ = 0; blob_bytes_ = 0; exchanges_ = avoided_bytes_ = 0;
+        count_ = 0; blob_bytes_ = 0;
+        exchanges_.store(0, std::memory_order_relaxed);
+        avoided_bytes_.store(0, std::memory_order_relaxed);
     }
 
 private:
@@ -201,7 +214,7 @@ private:
     std::vector<size_t> classes_; // the distinct block sizes, ascending
     size_t count_ = 0;
     size_t blob_bytes_ = 0; // the largest block size; 0 = not initialized
-    uint64_t exchanges_ = 0, avoided_bytes_ = 0;
+    std::atomic<uint64_t> exchanges_{0}, avoided_bytes_{0};
 };
 
 } // namespace strata::core::detail

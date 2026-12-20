@@ -18,7 +18,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <type_traits>
 
 namespace strata::core {
 
@@ -39,15 +42,16 @@ struct PhaseSplitHitStats {
     }
 
     double decode_memory_hit_rate() const noexcept {
-        const uint64_t tot = decode_vram_hits + decode_ram_hits + decode_nvme_reads;
-        if (tot == 0) return 1.0;
-        return static_cast<double>(decode_vram_hits + decode_ram_hits) / static_cast<double>(tot);
+        const double mem_hits = static_cast<double>(decode_vram_hits) + static_cast<double>(decode_ram_hits);
+        const double tot = mem_hits + static_cast<double>(decode_nvme_reads);
+        if (tot == 0.0) return 1.0;
+        return mem_hits / tot;
     }
 
     double prefill_hit_rate() const noexcept {
-        const uint64_t tot = prefill_hits + prefill_misses;
-        if (tot == 0) return 1.0;
-        return static_cast<double>(prefill_hits) / static_cast<double>(tot);
+        const double tot = static_cast<double>(prefill_hits) + static_cast<double>(prefill_misses);
+        if (tot == 0.0) return 1.0;
+        return static_cast<double>(prefill_hits) / tot;
     }
 };
 
@@ -72,33 +76,50 @@ inline PrefetchBatch build_lookahead_prefetch_batch(
     int max_jobs,
     ResidentFn&& is_vram_resident,
     EmaFn&& ema_freq,
-    float mira_alpha = 0.7f) noexcept {
+    float mira_alpha = 0.7f) noexcept(
+        std::is_nothrow_invocable_r_v<bool, ResidentFn&, int32_t, int32_t> &&
+        std::is_nothrow_invocable_r_v<float, EmaFn&, int32_t, int32_t>) {
     PrefetchBatch out{};
-    const int k = static_cast<int>(std::min<size_t>({pred.experts.size(), pred.confidences.size(), 16}));
-    const int cap = std::max(0, std::min(max_jobs, 16));
-    if (next_layer < 0 || k <= 0 || cap == 0) return out;
+    const std::size_t total = (std::min)(pred.experts.size(), pred.confidences.size());
+    const int cap = (std::max)(0, (std::min)(max_jobs, 16));
+    if (next_layer < 0 || total == 0 || cap == 0) return out;
 
     std::array<PrefetchJob, 16> tmp{};
     int n = 0;
-    for (int i = 0; i < k; ++i) {
-        const int32_t ex = static_cast<int32_t>(pred.experts[static_cast<size_t>(i)]);
-        if (ex < 0) continue;
+    for (std::size_t i = 0; i < total; ++i) {
+        const auto ex64 = static_cast<int64_t>(pred.experts[i]);
+        if (ex64 < 0 || ex64 > static_cast<int64_t>((std::numeric_limits<int32_t>::max)())) continue;
+        const int32_t ex = static_cast<int32_t>(ex64);
         if (is_vram_resident(next_layer, ex)) continue;
-        // Deduplicate
+        const float score = mira_admission_score(ema_freq(next_layer, ex), pred.confidences[i], mira_alpha);
+        // Deduplicate, retaining the highest priority score for a repeated expert.
         bool dup = false;
         for (int j = 0; j < n; ++j) {
-            if (tmp[j].expert == ex) { dup = true; break; }
+            if (tmp[j].expert == ex) {
+                tmp[j].priority = (std::max)(tmp[j].priority, score);
+                dup = true;
+                break;
+            }
         }
         if (dup) continue;
-        const float score = mira_admission_score(ema_freq(next_layer, ex), pred.confidences[static_cast<size_t>(i)], mira_alpha);
-        tmp[n++] = PrefetchJob{next_layer, ex, score};
+        if (n < 16) {
+            tmp[n++] = PrefetchJob{next_layer, ex, score};
+        } else {
+            int min_idx = 0;
+            for (int j = 1; j < n; ++j) {
+                if (tmp[j].priority < tmp[min_idx].priority) min_idx = j;
+            }
+            if (score > tmp[min_idx].priority) {
+                tmp[min_idx] = PrefetchJob{next_layer, ex, score};
+            }
+        }
     }
 
     std::sort(tmp.begin(), tmp.begin() + n, [](const PrefetchJob& a, const PrefetchJob& b) {
         return a.priority > b.priority;
     });
 
-    out.count = std::min(n, cap);
+    out.count = (std::min)(n, cap);
     for (int i = 0; i < out.count; ++i) out.jobs[i] = tmp[i];
     return out;
 }

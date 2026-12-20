@@ -19,6 +19,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -50,7 +51,7 @@ static_assert((kScalarGateThreads / 32u) * sizeof(double) <= kGfx1101MaxLdsBytes
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "shared_expert.cu gfx1101 path requires Wave32");
 #endif
 
-bool native_bf16 = false;
+std::atomic<bool> native_bf16{false};
 
 inline bool is_aligned16(const void* p) {
     return ((uintptr_t) p & 15u) == 0;
@@ -330,15 +331,18 @@ void check_se_launch(const char* name, void* stream) {
 
 }  // namespace
 
-void shared_expert_set_native_bf16(bool enabled) { native_bf16 = enabled; }
-bool shared_expert_native_bf16_enabled() { return native_bf16; }
+void shared_expert_set_native_bf16(bool enabled) { native_bf16.store(enabled, std::memory_order_relaxed); }
+bool shared_expert_native_bf16_enabled() { return native_bf16.load(std::memory_order_relaxed); }
 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
-    if (n_tok < 1 || n_tok > kVerifyMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
-        throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), native weights, scratch and a stream");
+    if (n_tok < 1 || n_tok > kVerifyMaxT || n_embd <= 0 || n_ff <= 0 || n_embd > INT_MAX || n_ff > INT_MAX ||
+        n_ff > INT_MAX / n_tok || !gate || !up || !out || (!x_q8_1_ready && !nw.x_q8_1 && !x) ||
+        (!gate_deferred && (!gate_inp_bf16 || !g || !x_bf16)) ||
+        !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
+        throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), valid dims, pointers, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
     if (!x_q8_1) {
@@ -415,7 +419,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 
 uint64_t shared_expert_scratch_bytes(int64_t n_ff) {
     const uint64_t a = ((uint64_t) n_ff * 4 + 15) & ~15ull;
-    const uint64_t q0 = ((uint64_t) (n_ff / 32) * 34 + 15) & ~15ull;
+    const uint64_t q0 = ((uint64_t) ((n_ff + 31) / 32) * 34 + 15) & ~15ull;
     const uint64_t qk = ((uint64_t) (n_ff / 256) * 292 + 15) & ~15ull;
     return a * 2 + q0 + qk + 32;
 }
@@ -428,7 +432,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32,
                    const NativeSharedWeights* native) {
     if (n_embd <= 0 || n_ff <= 0) return;
-    const bool use_native = native_bf16;
+    const bool use_native = native_bf16.load(std::memory_order_relaxed);
     const bool native_gate = native && native->gate_data && native_mmvq_supported(native->gate_type);
     const bool native_up = native && native->up_data && native_mmvq_supported(native->up_type);
     const bool native_down = native && native->down_data && native_mmvq_supported(native->down_type);
@@ -450,7 +454,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     cudaStream_t cs = (cudaStream_t) stream;
     uint8_t* p = (uint8_t*) scratch;
     const uint64_t a = ((uint64_t) n_ff * 4 + 15) & ~15ull;
-    const uint64_t q0 = ((uint64_t) (n_ff / 32) * 34 + 15) & ~15ull;
+    const uint64_t q0 = ((uint64_t) ((n_ff + 31) / 32) * 34 + 15) & ~15ull;
     const uint64_t qk = ((uint64_t) (n_ff / 256) * 292 + 15) & ~15ull;
     float* gate = (float*) p;
     float* up = (float*) (p + a);

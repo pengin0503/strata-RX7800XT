@@ -6,6 +6,8 @@
 #define STRATA_CORE_ZERO_COPY_MOE_MAILBOX_HPP
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -82,7 +84,9 @@ inline void bridge_to_common_doorbell_slab(
 inline void bridge_from_common_doorbell_slab(
     const strata::common::ZeroCopyDoorbellSlab& src,
     ZeroCopyDoorbellSlab& dst) noexcept {
-    dst.seq = static_cast<uint32_t>(src.seq.load(std::memory_order_acquire));
+    const uint64_t raw_seq = src.seq.load(std::memory_order_acquire);
+    constexpr uint64_t kMaxU32 = (std::numeric_limits<uint32_t>::max)();
+    dst.seq = static_cast<uint32_t>(raw_seq > kMaxU32 ? kMaxU32 : raw_seq);
     dst.flag = src.flag.load(std::memory_order_acquire);
     dst.flagA = src.flagA.load(std::memory_order_acquire);
     dst.flagB = src.flagB.load(std::memory_order_acquire);
@@ -123,8 +127,8 @@ struct alignas(kMailboxCacheLineBytes) ZeroCopyMoeMailboxSlot {
         const float* expert_weights,
         const float* hidden,
         std::size_t hidden_dim = kQwen4HiddenDim) noexcept {
-        const uint32_t clamped_cold = std::min(n_cold, static_cast<uint32_t>(kQwen4TopK));
-        const std::size_t copy_dim = (hidden != nullptr) ? std::min(hidden_dim, kQwen4HiddenDim) : 0u;
+        const uint32_t clamped_cold = (std::min)(n_cold, static_cast<uint32_t>(kQwen4TopK));
+        const std::size_t copy_dim = (hidden != nullptr) ? (std::min)(hidden_dim, kQwen4HiddenDim) : 0u;
 
         layer_id = layer;
         n_cold_experts = clamped_cold;
@@ -258,17 +262,20 @@ inline OverlapLatencyEstimate estimate_dual_stream_overlap_latency(
     OverlapLatencyEstimate out{};
     out.num_layers = cfg.num_layers;
 
-    const double wddm_us = std::max(0.0, cfg.wddm_sync_overhead_us);
-    const double doorbell_us = std::max(0.0, cfg.mailbox_doorbell_overhead_us);
-    const double gpu_compute_us = std::max(0.0, cfg.gpu_shared_expert_us) + std::max(0.0, cfg.gpu_hot_experts_us);
-    const double cpu_cold_us = std::max(0.0, cfg.cpu_cold_experts_us);
-    const double merge_us = std::max(0.0, cfg.deterministic_merge_us);
+    auto nonneg_finite = [](double v) noexcept -> double {
+        return (std::isfinite(v) && v > 0.0) ? v : 0.0;
+    };
+    const double wddm_us = nonneg_finite(cfg.wddm_sync_overhead_us);
+    const double doorbell_us = nonneg_finite(cfg.mailbox_doorbell_overhead_us);
+    const double gpu_compute_us = nonneg_finite(cfg.gpu_shared_expert_us) + nonneg_finite(cfg.gpu_hot_experts_us);
+    const double cpu_cold_us = nonneg_finite(cfg.cpu_cold_experts_us);
+    const double merge_us = nonneg_finite(cfg.deterministic_merge_us);
     const double cpu_mailbox_path_us = cpu_cold_us + 2.0 * doorbell_us;
 
     out.wddm_per_layer_us = gpu_compute_us + wddm_us + cpu_cold_us + merge_us;
-    out.mailbox_overlap_per_layer_us = std::max(gpu_compute_us, cpu_mailbox_path_us) + merge_us;
-    out.overlap_hidden_cpu_us_per_layer = std::min(gpu_compute_us, cpu_cold_us);
-    out.residual_cpu_wait_us_per_layer = std::max(0.0, cpu_mailbox_path_us - gpu_compute_us);
+    out.mailbox_overlap_per_layer_us = (std::max)(gpu_compute_us, cpu_mailbox_path_us) + merge_us;
+    out.overlap_hidden_cpu_us_per_layer = (std::min)(gpu_compute_us, cpu_cold_us);
+    out.residual_cpu_wait_us_per_layer = (std::max)(0.0, cpu_mailbox_path_us - gpu_compute_us);
     out.saved_per_layer_us = out.wddm_per_layer_us - out.mailbox_overlap_per_layer_us;
 
     const double layers_d = static_cast<double>(cfg.num_layers);

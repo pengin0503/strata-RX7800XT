@@ -84,7 +84,7 @@ bool igpu_fused_prompt_default(const char* gcn_arch, bool integrated, bool windo
 /// 0.00549 against the old default's 0.00621 (ratio 0.883 [0.829, 0.948]; first token 1.010 [0.672, 1.941]), prompts 11-14 % faster; 8K not measured.
 /// STRATA_HIP_PROMPT_F16=0 keeps the old route.  Inline: src/prefill/gemm.cu uses it without linking arch_defaults.cpp.
 inline bool prompt_f16_resolve(const char* env, const char* gcn_arch, bool integrated, bool windows) {
-    if (env != nullptr) return env[0] == '1';
+    if (env != nullptr) return std::strcmp(env, "1") == 0;
     if (integrated) return !windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1103");
     return strata::kernels::gfx_arch_is(gcn_arch, "gfx1030") || strata::kernels::gfx_arch_is(gcn_arch, "gfx1031") ||
            strata::kernels::gfx_arch_is(gcn_arch, "gfx1032");
@@ -94,7 +94,7 @@ inline bool prompt_f16_resolve(const char* env, const char* gcn_arch, bool integ
 /// kernel's THP mode is "always" (the request would add nothing, #771).  Inline: src/core/pinned.cu (strata_core) uses it without
 /// linking arch_defaults.cpp.
 inline bool arena_skip_thp_request(const char* no_arena_thp, bool thp_always, bool igpu_rule) {
-    if (no_arena_thp != nullptr) return no_arena_thp[0] != '0' || thp_always;   // the user's own value: 0 = ask for them, else skip
+    if (no_arena_thp != nullptr) return std::strcmp(no_arena_thp, "0") != 0 || thp_always;   // the user's own value: 0 = ask for them, else skip
     return thp_always || igpu_rule;
 }
 

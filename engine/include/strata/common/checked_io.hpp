@@ -104,6 +104,10 @@ class RoFileDescriptor {
   bool open(const std::string& path) noexcept {
     close();
 #if !defined(_WIN32)
+    if (path.empty() || path.find('\0') != std::string::npos) {
+      errno = EINVAL;
+      return false;
+    }
     int flags = O_RDONLY;
 #if defined(O_CLOEXEC)
     flags |= O_CLOEXEC;
@@ -123,8 +127,10 @@ class RoFileDescriptor {
   void close() noexcept {
 #if !defined(_WIN32)
     if (fd_ >= 0) {
+      const int saved_errno = errno;
       (void)::close(fd_);
       fd_ = -1;
+      errno = saved_errno;
     }
 #endif
   }
@@ -145,7 +151,7 @@ class RoFileDescriptor {
 #if !defined(_WIN32)
     if (fd_ < 0) return false;
     struct stat st{};
-    if (::fstat(fd_, &st) != 0 || st.st_size < 0) return false;
+    if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
     out_size = static_cast<uint64_t>(st.st_size);
     return true;
 #else
@@ -166,10 +172,12 @@ class RoFileDescriptor {
 
     auto* out = static_cast<unsigned char*>(dst);
     size_t done = 0U;
+    constexpr size_t kMaxPreadChunk = 0x7ffff000U;
     while (done < len) {
       const off_t cur_off =
           static_cast<off_t>(offset + static_cast<uint64_t>(done));
-      const ssize_t n = ::pread(fd_, out + done, len - done, cur_off);
+      const size_t chunk = (len - done > kMaxPreadChunk) ? kMaxPreadChunk : (len - done);
+      const ssize_t n = ::pread(fd_, out + done, chunk, cur_off);
       if (n > 0) {
         done += static_cast<size_t>(n);
         continue;
@@ -227,6 +235,10 @@ class BoundedFileCursor {
       if (err) *err = "unexpected EOF while reading binary stream";
       return false;
     }
+    if (n > 0U && dst == nullptr) {
+      if (err) *err = "null destination buffer while reading binary stream";
+      return false;
+    }
     if (n > 0U && !file_.pread_exact(dst, n, pos_)) {
       if (err) *err = "short read from binary file";
       return false;
@@ -242,7 +254,7 @@ class BoundedFileCursor {
   bool read_i8(int8_t& out, std::string* err = nullptr) {
     uint8_t raw = 0U;
     if (!read_u8(raw, err)) return false;
-    out = static_cast<int8_t>(raw);
+    std::memcpy(&out, &raw, sizeof(out));
     return true;
   }
 
@@ -257,7 +269,7 @@ class BoundedFileCursor {
   bool read_i16(int16_t& out, std::string* err = nullptr) {
     uint16_t raw = 0U;
     if (!read_u16(raw, err)) return false;
-    out = static_cast<int16_t>(raw);
+    std::memcpy(&out, &raw, sizeof(out));
     return true;
   }
 
@@ -274,7 +286,7 @@ class BoundedFileCursor {
   bool read_i32(int32_t& out, std::string* err = nullptr) {
     uint32_t raw = 0U;
     if (!read_u32(raw, err)) return false;
-    out = static_cast<int32_t>(raw);
+    std::memcpy(&out, &raw, sizeof(out));
     return true;
   }
 
@@ -292,7 +304,7 @@ class BoundedFileCursor {
   bool read_i64(int64_t& out, std::string* err = nullptr) {
     uint64_t raw = 0ULL;
     if (!read_u64(raw, err)) return false;
-    out = static_cast<int64_t>(raw);
+    std::memcpy(&out, &raw, sizeof(out));
     return true;
   }
 

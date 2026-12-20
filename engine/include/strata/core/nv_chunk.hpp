@@ -24,7 +24,7 @@ inline int64_t nv_chunk_ceiling(const char* env, bool defaults026) noexcept {
     if (defaults026) return 0;
     if (env == nullptr) return 32768;
     if (std::strcmp(env, "16") == 0) return 16384;
-    if (env[0] == '0') return 0;
+    if (std::strcmp(env, "0") == 0) return 0;
     return 32768;
 }
 
@@ -34,7 +34,7 @@ inline int64_t nv_chunk_ceiling(const char* env, bool defaults026) noexcept {
 /// Keep bare auto at 8192 (return 0) on <= 16.5 GiB GPUs unless the operator explicitly sets STRATA_NV_CHUNK.
 inline int64_t nv_chunk_ceiling_for_vram(const char* env, bool defaults026, uint64_t min_vram_bytes) noexcept {
     if (defaults026) return 0;
-    if (env == nullptr && min_vram_bytes > 0 && min_vram_bytes <= (16ull << 30) + (512ull << 20)) return 0;
+    if ((env == nullptr || env[0] == '\0') && min_vram_bytes > 0 && min_vram_bytes <= (16ull << 30) + (512ull << 20)) return 0;
     return nv_chunk_ceiling(env, defaults026);
 }
 

@@ -19,7 +19,7 @@ constexpr double kAdaptMidCoverageHigh = 0.65;   ///< ...and upper bound of the 
 
 /// The build's default for the mid-coverage curve: on for CUDA, off for HIP (measured, see above).
 constexpr bool adapt_mid_default_on() noexcept {
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     return false;
 #else
     return true;

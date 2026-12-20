@@ -211,6 +211,7 @@ inline constexpr bool is_valid_profile_id(SotaProfileId id) noexcept {
 }
 
 inline const char* read_env_cstr(const char* name) noexcept {
+    if (name == nullptr || name[0] == '\0') return nullptr;
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 4996)
@@ -462,7 +463,7 @@ inline SotaProfileValidationResult validate_profile_invariants(const SotaProfile
         fail("Profile canonical_name must not be empty.");
     } else if (valid_id && spec.canonical_name != sota_profile_name(spec.id)) {
         fail("Profile canonical_name must equal the exact canonical sota_profile_name(spec.id).");
-    } else if (try_parse_sota_profile_name(spec.canonical_name) != spec.id) {
+    } else if (valid_id && try_parse_sota_profile_name(spec.canonical_name) != spec.id) {
         fail("Profile canonical_name does not round-trip to spec.id.");
     }
 

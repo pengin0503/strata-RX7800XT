@@ -340,7 +340,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_bf16tc_kernel(GrMulti m, con
     __syncthreads();
     for (int i = t; i < T * PR; i += THREADS) {
         const int k = i / PR, r = i - k * PR;
-        if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
+        if (r >= LR && (blockIdx.x != 0 || (m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr))) continue;
         float sum = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
@@ -353,7 +353,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_bf16tc_kernel(GrMulti m, con
             const float x = sum / (float) HC;
             const float s = x / (1.0f + __expf(-x));
             lo_bf[k][r] = __bfloat16_as_ushort(__float2bfloat16_rn(s));
-        } else {
+        } else if (m.a[k].inject_out != nullptr) {
             m.a[k].inject_out[r - LR] = sum;
         }
     }
@@ -679,7 +679,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
             for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + LR + ir];
             sum = fmaf(rsS[k][c], p, sum);
         }
-        m.a[k].inject_out[ir] = sum;
+        if (m.a[k].inject_out != nullptr) m.a[k].inject_out[ir] = sum;
     }
     __syncthreads();
 
@@ -891,6 +891,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     } else gr_up_q8_kernel<T><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
 }
 void launch_q8(const GrMulti& m, float* scratch, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
+    if (m.T < 1 || m.T > 8) return;
     float* part = scratch;
     float* ssg = scratch + (size_t) m.T * Q8_NKC * PR;
     switch (m.T) {
@@ -901,7 +902,8 @@ void launch_q8(const GrMulti& m, float* scratch, cudaStream_t st, unsigned long 
         case 5: launch_q8_t<5>(m, part, ssg, st, stamp_buf, stamp_i0); break;
         case 6: launch_q8_t<6>(m, part, ssg, st, stamp_buf, stamp_i0); break;
         case 7: launch_q8_t<7>(m, part, ssg, st, stamp_buf, stamp_i0); break;
-        default: launch_q8_t<8>(m, part, ssg, st, stamp_buf, stamp_i0); break;
+        case 8: launch_q8_t<8>(m, part, ssg, st, stamp_buf, stamp_i0); break;
+        default: return;
     }
 }
 

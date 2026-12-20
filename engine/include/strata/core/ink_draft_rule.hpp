@@ -10,6 +10,7 @@
 // The numbers behind the two constants are in phaseA-tests/rel0223/sm120rows/RESULTS.md (RTX 5060 8 GB, RTX 5070 12 GB, RX 7900 XT, V100 / P100 / 2080 Ti, 3060 / 4060 Ti).
 #pragma once
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -48,9 +49,21 @@ inline InkDraftLoadOut ink_draft_load_rule(const InkDraftLoadIn& in) {
     InkDraftLoadOut o;
     if (in.user_off) { o.load = false; return o; }
     o.to_hybrid = in.full_without && !in.full_with;
-    o.tier_cut = (!in.full_without && in.tier_budget_mib > 0.0) ? in.drafter_mib / in.tier_budget_mib : 0.0;
+    const bool inputs_finite = std::isfinite(in.tier_budget_mib) && std::isfinite(in.drafter_mib);
+    if (!in.full_without) {
+        if (!inputs_finite || in.drafter_mib < 0.0) {
+            o.tier_cut = 1.0;
+        } else if (in.tier_budget_mib > 0.0) {
+            o.tier_cut = in.drafter_mib / in.tier_budget_mib;
+        } else if (in.drafter_mib > 0.0) {
+            o.tier_cut = 1.0;
+        }
+    }
     if (in.user_on) return o;                                          // asked for by name: never vetoed
-    if (o.to_hybrid || o.tier_cut >= kDraftTierCutLimit) { o.load = false; o.residency_veto = true; }
+    if (o.to_hybrid || !std::isfinite(o.tier_cut) || o.tier_cut >= kDraftTierCutLimit) {
+        o.load = false;
+        o.residency_veto = true;
+    }
     // 1b. BELOW sm_80: a hybrid load (some experts in host memory, drafter or not) never gets the default drafter, whatever the model. Measured on a 2080 Ti 11 GB, a P100 16 GB and a
     //     GTX 1080 Ti 11 GB (SQ-20 v2: plain decode 23.5 / 25.1 / 12.7 tok/s on prose against 16.3 / 22.1 / 9.2 with DFlash 2; IQ3_S on the 2080 Ti 32 against 23): every draft window reads more
     //     host experts than a plain step. A fully resident card (a V100 32 GB) keeps drafting. phaseA-tests/rel0223/nv-older/RESULTS.md.
@@ -63,12 +76,16 @@ inline InkDraftLoadOut ink_draft_load_rule(const InkDraftLoadIn& in) {
 // One line. The sentence start and the override are the same on every backend (the HIP line, AMD-RDNA32, reads "[ink-hip] DFlash 2 not loaded: it would move part of the model off the
 // card (the experts need X GiB, Y GiB fit with the drafter's Z MiB, W GiB without it): decode and prompt reading get slower than the drafter's gain. `--draft on` loads it anyway.")
 inline std::string ink_draft_veto_line(const char* prefix, const char* drafter, double experts_need_gib, double fit_with_gib, double drafter_mib, double fit_without_gib) {
-    char b[480];
-    std::snprintf(b, sizeof(b),
-                  "%s %s not loaded: it would move part of the model off the card (the experts need %.1f GiB, %.1f GiB fit with the drafter's %.0f MiB, %.1f GiB without it): "
-                  "decode and prompt reading get slower than the drafter's gain. `--draft on` loads it anyway.",
-                  prefix, drafter, experts_need_gib, fit_with_gib, drafter_mib, fit_without_gib);
-    return b;
+    const char* p = prefix ? prefix : "";
+    const char* d = drafter ? drafter : "";
+    const char* fmt =
+        "%s %s not loaded: it would move part of the model off the card (the experts need %.1f GiB, %.1f GiB fit with the drafter's %.0f MiB, %.1f GiB without it): "
+        "decode and prompt reading get slower than the drafter's gain. `--draft on` loads it anyway.";
+    const int needed = std::snprintf(nullptr, 0, fmt, p, d, experts_need_gib, fit_with_gib, drafter_mib, fit_without_gib);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    std::snprintf(out.data(), out.size() + 1, fmt, p, d, experts_need_gib, fit_with_gib, drafter_mib, fit_without_gib);
+    return out;
 }
 
 // Principle 2. `hybrid`: some experts live in host memory. `ctx_pos`: the position of the step's first token.

@@ -144,9 +144,17 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
 // 64 SMs and more, 1.02-1.04x / 1.03-1.06x at 48 to 63 (two blocks against four: a draw, slower on neither),
 // 1.28-1.31x / 1.28-1.30x at 39 to 47, 1.53-1.57x / 1.54-1.55x at 32 to 38.  Per call, from the current device (a
 // layer split can mix cards).
+inline int gdn_cuda_env_int(const char* v, int def) {
+    if (v == nullptr || v[0] == '\0') return def;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (errno == ERANGE || end == v || *end != '\0' || parsed < INT_MIN || parsed > INT_MAX) return def;
+    return (int) parsed;
+}
 bool gdn_keyhead_ok() {
     const char* v = std::getenv("STRATA_GDN_KEYHEAD");
-    if (v != nullptr && std::atoi(v) == 0) return false;
+    if (v != nullptr && v[0] != '\0' && gdn_cuda_env_int(v, 1) == 0) return false;
     static std::atomic<int> known[64]{};   // per device: 0 not asked yet, 1 yes, 2 no
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
@@ -496,7 +504,7 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
         // several waves and is expected to be slower than the default kernel; the architecture and shared-memory
         // tests stay)
         const char* chunked_v = std::getenv("STRATA_GDN_CHUNKED");
-        const bool any_sms_env = chunked_v != nullptr && std::atoi(chunked_v) >= 2;
+        const bool any_sms_env = gdn_cuda_env_int(chunked_v, 0) >= 2;
         const GdnProbe* pr = gdn_probe_get();   // tests only: the same as =2, per call
         const bool any_sms = any_sms_env || (pr != nullptr && pr->any_sms);
         if (strata::cc_major_of(major) < 8 || (!any_sms && sms < HK * (S / GDV)) || (size_t) strata::smem_optin_of(smem) < kChunkScanSmem)
@@ -514,8 +522,9 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
     {   // once a device
         static std::atomic<bool> attrs[64]{};
         if (!attrs[dev].load(std::memory_order_acquire)) {
-            cudaFuncSetAttribute(gdn_chunk_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkPrepSmem);
-            cudaFuncSetAttribute(gdn_chunk_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkScanSmem);
+            cudaError_t err = cudaFuncSetAttribute(gdn_chunk_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkPrepSmem);
+            if (err == cudaSuccess) err = cudaFuncSetAttribute(gdn_chunk_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkScanSmem);
+            if (err != cudaSuccess) { (void) cudaGetLastError(); return err; }
             attrs[dev].store(true, std::memory_order_release);
         }
     }
@@ -534,7 +543,7 @@ int gdn_tc_tiles() {
     const GdnProbe* pr = gdn_probe_get();
     if (pr != nullptr && pr->tc_tiles > 0) return pr->tc_tiles >= 2 ? 2 : 1;
     const char* v = std::getenv("STRATA_GDN_TC_TILES");
-    const int e = v ? std::atoi(v) : 0;
+    const int e = gdn_cuda_env_int(v, 0);
     if (e > 0) return e >= 2 ? 2 : 1;
     // automatic: two tiles when all 2 x 48 blocks fit the card in one wave (measured: PRO 5000 / 110 SMs rec 1.47x; A6000 / 84 SMs
     // is 1.25x SLOWER with two tiles, its 96 blocks need a second wave)
@@ -581,17 +590,22 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         static std::atomic<bool> attrs[3][64]{};
         const int ai = nm && split ? 2 : (split ? 1 : 0);
         if (!attrs[ai][dev].load(std::memory_order_acquire)) {
-            if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-            if (ai == 2) {
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-            } else if (split) {
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+            cudaError_t err = cudaSuccess;
+            if (ai == 1) err = cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+            if (err == cudaSuccess) {
+                if (ai == 2) {
+                    err = cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
+                    if (err == cudaSuccess) err = cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
+                    if (err == cudaSuccess) err = cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
+                } else if (split) {
+                    err = cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                    if (err == cudaSuccess) err = cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                    if (err == cudaSuccess) err = cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                } else {
+                    err = cudaFuncSetAttribute(gdn_tc_scan_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmem<false>);
+                }
             }
-            else cudaFuncSetAttribute(gdn_tc_scan_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmem<false>);
+            if (err != cudaSuccess) { (void) cudaGetLastError(); return err; }
             attrs[ai][dev].store(true, std::memory_order_release);
         }
     }

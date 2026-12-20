@@ -23,6 +23,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa requires Wave32 on RX 7800 XT 
 
 #include <atomic>
 #include <cfloat>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -70,9 +71,9 @@ void validate(const QsaShapes& s, const char* who) {
                      (long long) s.n_head, (long long) s.n_head_kv);
         std::exit(1);
     }
-    if (s.head_dim % 4 != 0) {
-        std::fprintf(stderr, "qsa: %s: head_dim %lld must be a multiple of 4 (the gather copies uint2)\n", who,
-                     (long long) s.head_dim);
+    if (s.head_dim % 32 != 0 || s.head_dim > 1024 || s.idx_dim > 1024) {
+        std::fprintf(stderr, "qsa: %s: head_dim %lld must be a multiple of 32 <= 1024 and idx_dim %lld <= 1024\n", who,
+                     (long long) s.head_dim, (long long) s.idx_dim);
         std::exit(1);
     }
     if (s.n_rot <= 0 || s.n_rot % 2 != 0 || s.n_rot > s.head_dim || s.n_rot > s.idx_dim) {
@@ -228,6 +229,7 @@ __global__ void __launch_bounds__(1024, 1) indexer_key_append_kernel(
     extern __shared__ __align__(16) double s_mean[];
     const int d = threadIdx.x;
     const int pos = (int) __ldg(pos_dev);
+    if (pos < 0) return;
     const int b = pos / r;
     const int slot = pos - b * r;
 
@@ -784,6 +786,7 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
     const size_t smem = (size_t) (max_ids + 32) * sizeof(float);
     static std::atomic<size_t> s_configured_dev[64] = {};
     static std::atomic<int> s_max_shared_dev[64] = {};
+    static std::mutex s_attend_smem_mu;
     int cur_dev = 0;
     if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev < 0 || cur_dev >= 64) {
         fail("qsa_attend: cudaGetDevice failed");
@@ -791,24 +794,30 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
     const int dev_idx = cur_dev;
     std::atomic<size_t>& s_configured = s_configured_dev[dev_idx];
     if (smem > s_configured.load(std::memory_order_acquire)) {
-        int max_shared = s_max_shared_dev[dev_idx].load(std::memory_order_acquire);
-        if (max_shared == 0) {
-            cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, cur_dev);
-            max_shared = strata::smem_optin_of(max_shared);
-            s_max_shared_dev[dev_idx].store(max_shared, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(s_attend_smem_mu);
+        if (smem > s_configured.load(std::memory_order_relaxed)) {
+            int max_shared = s_max_shared_dev[dev_idx].load(std::memory_order_relaxed);
+            if (max_shared == 0) {
+                if (cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, cur_dev) != cudaSuccess ||
+                    max_shared <= 0) {
+                    fail("qsa_attend: cudaDeviceGetAttribute(MaxSharedMemoryPerBlockOptin) failed");
+                }
+                max_shared = strata::smem_optin_of(max_shared);
+                s_max_shared_dev[dev_idx].store(max_shared, std::memory_order_release);
+            }
+            if (smem > static_cast<size_t>(max_shared)) {
+                std::fprintf(stderr, "qsa: qsa_attend: max_ids %lld needs %zu B of shared, over the %d B limit\n",
+                             (long long) max_ids, smem, max_shared);
+                std::exit(1);
+            }
+            const cudaError_t e =
+                cudaFuncSetAttribute(qsa_attend_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "qsa: qsa_attend: shared opt-in: %s\n", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            s_configured.store(smem, std::memory_order_release);
         }
-        if ((int) smem > max_shared) {
-            std::fprintf(stderr, "qsa: qsa_attend: max_ids %lld needs %zu B of shared, over the %d B limit\n",
-                         (long long) max_ids, smem, max_shared);
-            std::exit(1);
-        }
-        const cudaError_t e =
-            cudaFuncSetAttribute(qsa_attend_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "qsa: qsa_attend: shared opt-in: %s\n", cudaGetErrorString(e));
-            std::exit(1);
-        }
-        s_configured.store(smem, std::memory_order_release);
     }
     qsa_attend_kernel<<<(unsigned) s.n_head, (unsigned) s.head_dim, smem, (cudaStream_t) stream>>>(
         q, k_scratch, v_scratch, step, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, attn, weights);
@@ -819,7 +828,7 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
 
 void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s) {
     if (host_step == nullptr) return;
-    if (pos < 0) fail("qsa_step_fill: pos < 0");
+    if (pos < 0 || pos >= INT32_MAX || s.idx_block <= 0) fail("qsa_step_fill: invalid pos or idx_block");
     const int64_t n_kv = pos + 1;
     host_step[kStepPos] = (int32_t) pos;
     host_step[kStepNKv] = (int32_t) n_kv;

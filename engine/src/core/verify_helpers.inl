@@ -135,10 +135,20 @@ struct RouteResidentCfg {
                 std::fprintf(stderr, "route-resident: the counters could not be allocated on GPU %d; it runs without them\n", dev);
             }
         }
-        if (blocks.empty()) {
+        if (p != nullptr && blocks.empty()) {
             std::atexit([] {
                 RouteResidentCfg& c = route_resident_cfg();
-                for (const auto& kv : c.blocks) {
+                std::map<int, unsigned long long*> snap;
+                float snap_margin = 0.0f;
+                int snap_lo = 0, snap_hi = 0;
+                {
+                    std::lock_guard<std::mutex> lk(c.mu);
+                    snap = c.blocks;
+                    snap_margin = c.margin;
+                    snap_lo = c.lo;
+                    snap_hi = c.hi;
+                }
+                for (const auto& kv : snap) {
                     if (kv.second == nullptr) continue;
                     unsigned long long h[8] = {};   // (the counter block allocated above: 8 words)
                     if (cudaSetDevice(kv.first) != cudaSuccess ||
@@ -148,11 +158,11 @@ struct RouteResidentCfg {
                         continue;
                     }
                     char who[32] = "";
-                    if (c.blocks.size() > 1) std::snprintf(who, sizeof who, " (GPU %d)", kv.first);
+                    if (snap.size() > 1) std::snprintf(who, sizeof who, " (GPU %d)", kv.first);
                     std::fprintf(stderr, "route-resident%s: margin=%g ranks=%d-%d windows T>8 (prompt reads): tail_nonres=%llu swaps=%llu (%.1f%%) nonres_entries before=%llu after=%llu\n",
-                                 who, c.margin, c.lo, c.hi, h[0], h[1], h[0] ? 100.0 * h[1] / h[0] : 0.0, h[2], h[3]);
+                                 who, snap_margin, snap_lo, snap_hi, h[0], h[1], h[0] ? 100.0 * h[1] / h[0] : 0.0, h[2], h[3]);
                     std::fprintf(stderr, "route-resident%s: margin=%g ranks=%d-%d windows T<=8 (decode): tail_nonres=%llu swaps=%llu (%.1f%%) nonres_entries before=%llu after=%llu\n",
-                                 who, c.margin, c.lo, c.hi, h[4], h[5], h[4] ? 100.0 * h[5] / h[4] : 0.0, h[6], h[7]);
+                                 who, snap_margin, snap_lo, snap_hi, h[4], h[5], h[4] ? 100.0 * h[5] / h[4] : 0.0, h[6], h[7]);
                 }
             });
         }
@@ -310,7 +320,7 @@ inline cudaError_t prio_node_deps(cudaGraphNode_t node, cudaGraphNode_t* deps, s
 // STRATA_SIDE_MIXER=1 / =2: mixer branch streams (default 0 on HIP/Metal; 2 on CUDA sm_120 unless STRATA_SM120_PERF=0).
 inline int g_side_mixer() {
     const char* v_sm = std::getenv("STRATA_SIDE_MIXER");
-    const int env = v_sm != nullptr ? std::max(0, std::min(2, verify_helper_parse_int(v_sm, 0))) : -1;
+    const int env = v_sm != nullptr ? (std::max)(0, (std::min)(2, verify_helper_parse_int(v_sm, 0))) : -1;
     if (env >= 0) return env;
 #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
     return 0;
@@ -369,6 +379,8 @@ struct LmHeadLoraRuntime {
     void* d_b = nullptr;
     float* d_z = nullptr;
     int d_z_cap_t = 0;
+    int gpu_device = -1;
+    cudaStream_t d_z_stream = nullptr;
     bool gpu_ready = false;
     bool force_cpu = false;
     bool ready = false;
@@ -383,6 +395,8 @@ struct LmHeadLoraRuntime {
         if (d_b) { (void) cudaFree(d_b); d_b = nullptr; }
         if (d_a) { (void) cudaFree(d_a); d_a = nullptr; }
         d_z_cap_t = 0;
+        d_z_stream = nullptr;
+        gpu_device = -1;
         gpu_ready = false;
     }
 };
@@ -411,12 +425,15 @@ inline LmHeadLoraRuntime& lm_head_lora_runtime() {
                                                   : r.lora.b_f32.size() * sizeof(float);
                     const void* h_a = is_f16 ? (const void*) r.lora.a_f16.data() : (const void*) r.lora.a_f32.data();
                     const void* h_b = is_f16 ? (const void*) r.lora.b_f16.data() : (const void*) r.lora.b_f32.data();
+                    int dev = -1;
                     if (a_bytes > 0 && b_bytes > 0 &&
+                        cudaGetDevice(&dev) == cudaSuccess && dev >= 0 &&
                         cudaMalloc(&r.d_a, a_bytes) == cudaSuccess &&
                         cudaMalloc(&r.d_b, b_bytes) == cudaSuccess &&
                         cudaMemcpyAsync(r.d_a, h_a, a_bytes, cudaMemcpyHostToDevice, nullptr) == cudaSuccess &&
                         cudaMemcpyAsync(r.d_b, h_b, b_bytes, cudaMemcpyHostToDevice, nullptr) == cudaSuccess &&
                         verify_helper_sync_stream(nullptr) == cudaSuccess) {
+                        r.gpu_device = dev;
                         r.gpu_ready = true;
                     } else {
                         if (r.d_a) { cudaFree(r.d_a); r.d_a = nullptr; }
@@ -451,16 +468,21 @@ inline bool lm_head_lora_apply_device(LmHeadLoraRuntime& rt, const float* d_mixe
         }
         return true;
     }
-    if (rt.gpu_ready) {
+    int cur_dev = -1;
+    if (rt.gpu_ready && rt.gpu_device >= 0 && cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev == rt.gpu_device) {
         std::lock_guard<std::mutex> lk(rt.d_z_mu);
+        if (rt.d_z_stream != nullptr && rt.d_z_stream != cs) {
+            (void) verify_helper_sync_stream(rt.d_z_stream);
+        }
         if (T > rt.d_z_cap_t) {
             if (rt.d_z) {
                 (void) verify_helper_sync_stream(cs);
                 (void) cudaFree(rt.d_z);
                 rt.d_z = nullptr;
                 rt.d_z_cap_t = 0;
+                rt.d_z_stream = nullptr;
             }
-            const int cap = std::max(T, 16);
+            const int cap = (std::max)(T, 16);
             const size_t rank = (size_t) rt.lora.rank;
             if ((size_t) cap > (std::numeric_limits<size_t>::max)() / (rank * sizeof(float))) {
                 err = "verify: lm_head_lora GPU scratch size overflow";
@@ -477,6 +499,7 @@ inline bool lm_head_lora_apply_device(LmHeadLoraRuntime& rt, const float* d_mixe
         strata::kernels::lm_head_lora_apply_gpu(
             d_mixed, d_logits, rt.d_a, rt.d_b, rt.d_z, T, (int) rt.lora.rank, (int) n_embd, (int) n_vocab,
             rt.lora.effective_scale(rt.cfg.scale), is_f16, cs);
+        rt.d_z_stream = cs;
         applied = true;
         return true;
     }
@@ -621,7 +644,7 @@ bool sh_stream_on() {
 int early_ple_flag_mode() {
     if (::strata::platform::env_flag("STRATA_VERIFY_EARLY_PLE_FLAG")) {
         const int x = ::strata::platform::parse_env_int("STRATA_VERIFY_EARLY_PLE_FLAG", 0);
-        return x < 0 ? 0 : std::min(2, x);
+        return x < 0 ? 0 : (std::min)(2, x);
     }
 #if defined(STRATA_USE_HIP)
     return 2;
@@ -830,7 +853,7 @@ const unsigned long long g_split_wait_ns = [] {
     char* end = nullptr;
     const long long ms = std::strtoll(e, &end, 10);
     if (end == e) return 30000ull * 1000000ull;
-    if (errno == ERANGE && ms > 0) return (std::numeric_limits<unsigned long long>::max)();
+    if (errno == ERANGE) return ms > 0 ? (std::numeric_limits<unsigned long long>::max)() : 30000ull * 1000000ull;
     if (ms <= 0) return 0ull;
     constexpr unsigned long long kMaxMs = (std::numeric_limits<unsigned long long>::max)() / 1000000ull;
     const unsigned long long ums = static_cast<unsigned long long>(ms);

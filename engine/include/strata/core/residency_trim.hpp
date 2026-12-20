@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -19,13 +20,19 @@ namespace strata::core {
 /// layer.  Returns how many entries it took, appended to `evicted` in table order (a later grow puts those back).
 inline int64_t evict_slots_past(std::vector<int32_t>& res, int64_t live, int64_t lo_layer, int64_t hi_layer,
                                 int64_t n_expert, std::vector<std::pair<int32_t, int32_t>>& evicted) {
-    const size_t begin = (size_t) (lo_layer * n_expert);
-    const int64_t total = (int64_t) res.size();   // one sign for the comparisons below: a residency table never nears INT64_MAX.
-    const size_t cap = (size_t) ((hi_layer == INT64_MAX || hi_layer > total) ? total : hi_layer * n_expert);
+    if (n_expert <= 0 || hi_layer <= lo_layer) return 0;
+    const uint64_t ne = static_cast<uint64_t>(n_expert);
+    const uint64_t total = static_cast<uint64_t>(res.size());
+    const uint64_t max_layers = total / ne + (total % ne != 0 ? 1ull : 0ull);
+    const uint64_t lo = (lo_layer <= 0) ? 0ull : static_cast<uint64_t>(lo_layer);
+    const uint64_t hi = (hi_layer <= 0) ? 0ull : static_cast<uint64_t>(hi_layer);
+    const size_t begin = (lo >= max_layers) ? res.size() : static_cast<size_t>(lo * ne);
+    const size_t cap = (hi >= max_layers) ? res.size() : static_cast<size_t>(hi * ne);
+    const size_t max_i32 = static_cast<size_t>((std::numeric_limits<int32_t>::max)());
     int64_t n = 0;
-    for (size_t i = begin; i < res.size() && i < cap; ++i)
-        if (res[i] >= live) {
-            evicted.emplace_back((int32_t) i, res[i]);
+    for (size_t i = begin; i < res.size() && i < cap && i <= max_i32; ++i)
+        if (res[i] != kNotResident && res[i] >= live) {
+            evicted.emplace_back(static_cast<int32_t>(i), res[i]);
             res[i] = kNotResident;
             ++n;
         }

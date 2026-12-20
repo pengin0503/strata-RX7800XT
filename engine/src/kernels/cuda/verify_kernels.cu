@@ -156,7 +156,9 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) embedding_gather_dev_kernel(cons
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const unsigned long long token = (unsigned long long) tokens[t];
+    const int32_t tok = tokens[t];
+    if (tok < 0) return;
+    const unsigned long long token = (unsigned long long) tok;
     const uint8_t* c = codes + token * row_codes;
     const float* sc = scales + token * row_groups;
     const float* of = offsets ? offsets + token * row_groups : nullptr;
@@ -251,8 +253,8 @@ __global__ void __launch_bounds__(256) res_patch_kernel(int32_t* __restrict__ ta
 
 __global__ void __launch_bounds__(128) rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes,
                                    const unsigned long long* dst2) {
-    const int k = threadIdx.x;
-    if (k < *n) ptr[k] = dst2 != nullptr && dst2[k] != 0 ? dst2[k] : base + (unsigned long long) k * (unsigned long long) bytes;
+    for (int k = threadIdx.x; k < *n; k += blockDim.x)
+        ptr[k] = dst2 != nullptr && dst2[k] != 0 ? dst2[k] : base + (unsigned long long) k * (unsigned long long) bytes;
 }
 
 __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
@@ -293,7 +295,7 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 bool fetch_blobs_rebased(const unsigned long long* src, const int32_t* n, uint8_t* stage, int64_t blob_bytes,
                          const unsigned long long* dst2, unsigned long long* resolved, void* stream) {
     const int grid = fetch_tiles::blocks(blob_bytes);
-    if (!grid || !resolved || resolved == src || resolved == dst2) return false;
+    if (!grid || !src || !n || !stage || (reinterpret_cast<uintptr_t>(stage) & 15u) != 0u || !resolved || resolved == src || resolved == dst2) return false;
     fetch_blobs_rebased_kernel<<<grid, fetch_tiles::threads, 0, (cudaStream_t) stream>>>(
         src, n, reinterpret_cast<uint4*>(stage), (int) (blob_bytes / 16), dst2, resolved);
     check("fetch_blobs_rebased");
@@ -371,15 +373,23 @@ __global__ void __launch_bounds__(256) window_ids_kernel(int32_t* steps, int win
 
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream) {
     if (n <= 0 || !steps || !ids) return;
-    window_ids_kernel<false><<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride, nullptr);
-    check("window_ids");
+    for (int off = 0; off < n; off += 65535) {
+        const int batch = (n - off < 65535) ? (n - off) : 65535;
+        window_ids_kernel<false><<<dim3(8, (unsigned) batch), 256, 0, (cudaStream_t) stream>>>(
+            steps + (int64_t) off * 4, window, ids + (int64_t) off * ids_stride, (long long) ids_stride, nullptr);
+        check("window_ids");
+    }
 }
 
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream) {
     if (n <= 0 || !steps || !ids || !floor_cell) return;
-    window_ids_kernel<true><<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride, floor_cell);
-    check("window_ids_floor");
+    for (int off = 0; off < n; off += 65535) {
+        const int batch = (n - off < 65535) ? (n - off) : 65535;
+        window_ids_kernel<true><<<dim3(8, (unsigned) batch), 256, 0, (cudaStream_t) stream>>>(
+            steps + (int64_t) off * 4, window, ids + (int64_t) off * ids_stride, (long long) ids_stride, floor_cell);
+        check("window_ids_floor");
+    }
 }
 
 
@@ -927,13 +937,22 @@ void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip,
 void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
                                  void* stream) {
     if (n <= 0 || !dst || !src || !skip) return;
+    if (n > INT32_MAX) {
+        std::fprintf(stderr, "copy_i32_from_mapped_unless: n=%lld exceeds INT32_MAX\n", n);
+        std::exit(1);
+    }
     copy_i32_unless_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value);
     check("copy_i32_from_mapped_unless");
 }
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream) {
+    if (n <= 0 || !dst || !src || !skip) return;
+    if ((n & 3LL) != 0LL || (reinterpret_cast<uintptr_t>(dst) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(src) & 15u) != 0u) {
+        std::fprintf(stderr, "copy_or_zero_from_mapped: requires 16-byte alignment and n%%4==0 (n=%lld)\n", n);
+        std::exit(1);
+    }
     const long long n4 = n / 4;
-    if (n4 <= 0 || !dst || !src || !skip) return;
     const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
     copy_or_zero_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4, skip,
                                                                     value);
@@ -953,6 +972,10 @@ __global__ void __launch_bounds__(NT) wait_copy_i32_kernel(const volatile uint32
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream) {
     if (!flag) return;
+    if (n > INT32_MAX) {
+        std::fprintf(stderr, "wait_copy_i32_from_mapped: n=%lld exceeds INT32_MAX\n", (long long) n);
+        std::exit(1);
+    }
     const int count = (n > 0 && dst && src) ? (int) n : 0;
     if (count <= 32) {
         wait_copy_i32_kernel<32><<<1, 32, 0, (cudaStream_t) stream>>>(flag, value, dst, src, count);
@@ -1174,11 +1197,15 @@ __global__ void __launch_bounds__(1) gpu_stamp_kernel(unsigned long long* buf, i
 namespace {
 __global__ void __launch_bounds__(32) noop_kernel() {}
 }  // namespace
-void gpu_noop(void* stream) { noop_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(); }
+void gpu_noop(void* stream) {
+    noop_kernel<<<1, 32, 0, (cudaStream_t) stream>>>();
+    check("gpu_noop");
+}
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     if (!buf || i < 0) return;
     if (pdl_scope()) launch_pdl(gpu_stamp_kernel<true>, dim3(1), dim3(1), 0, (cudaStream_t) stream, buf, i);
     else gpu_stamp_kernel<false><<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
+    check("gpu_stamp");
 }
 
 namespace {

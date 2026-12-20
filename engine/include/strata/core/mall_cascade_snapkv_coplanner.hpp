@@ -41,7 +41,7 @@ inline constexpr std::uint64_t kMallCascadeSnapGiB = 1024ULL * 1024ULL * 1024ULL
 
 inline constexpr std::uint64_t kMallCascadeSnapRx7800XtMallSafeBytes = sota_common::kRx7800XtMallSafePinBytes;
 inline constexpr std::uint64_t kMallCascadeSnapRx7800XtVramSafeBytes = 14848ULL * kMallCascadeSnapMiB;
-inline constexpr std::uint64_t kMallCascadeSnapRtx3060L2SafeBytes = (24ULL * kMallCascadeSnapMiB) / 10ULL;
+inline constexpr std::uint64_t kMallCascadeSnapRtx3060L2SafeBytes = sota_common::kRtx3060L2SafePinBytes;
 inline constexpr std::uint64_t kMallCascadeSnapRtx3060VramSafeBytes = 11264ULL * kMallCascadeSnapMiB;
 
 inline constexpr std::uint64_t kMallCascadeSnapDualGpuCacheSafeBytes =
@@ -437,6 +437,14 @@ inline std::vector<float> mall_cascade_snap_pool_scores_1d(
             while (head < mq.size() && mq[head] < lo) ++head;
             pooled[i] = (head < mq.size()) ? clean[mq[head]] : 0.0f;
         }
+    } else if (kernel_size <= 32u) {
+        for (std::size_t i = 0u; i < length; ++i) {
+            const std::size_t lo = (i > half_left) ? (i - half_left) : 0u;
+            const std::size_t hi = (half_right >= (length - 1u - i)) ? (length - 1u) : (i + half_right);
+            double acc = 0.0;
+            for (std::size_t j = lo; j <= hi; ++j) acc += static_cast<double>(read_sanitized(j));
+            pooled[i] = static_cast<float>(acc / static_cast<double>((hi - lo) + 1u));
+        }
     } else {
         std::vector<double> prefix(length + 1u, 0.0);
         for (std::size_t i = 0u; i < length; ++i) {
@@ -635,7 +643,8 @@ public:
                                : static_cast<std::uint64_t>(raw_share));
                 const std::uint64_t share = std::min<std::uint64_t>(
                     static_cast<std::uint64_t>(requests[i].l2_tokens), std::min<std::uint64_t>(scaled, budget_left));
-                per_req_l2_cap[i] = static_cast<std::size_t>(share);
+                per_req_l2_cap[i] = static_cast<std::size_t>(
+                    (std::min)(share, static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)())));
                 allocated += share;
             }
             std::uint64_t rem = (total_l2_token_cap_u64 > allocated) ? (total_l2_token_cap_u64 - allocated) : 0ULL;

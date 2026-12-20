@@ -280,7 +280,7 @@ public:
 
     explicit SamDrafter(size_t reserve_tokens = 4096, size_t max_tokens = 65536)
         : max_tokens_(max_tokens >= 1024 ? max_tokens : 65536) {
-        const size_t res = std::min(reserve_tokens, max_tokens_);
+        const size_t res = (std::min)(reserve_tokens, max_tokens_);
         states_.reserve(res * 2 + 1);
         tokens_.reserve(res);
         states_.push_back(State{});
@@ -303,7 +303,8 @@ public:
 
     void append(const int32_t* toks, size_t n) {
         if (!toks || n == 0) return;
-        const size_t target_toks = std::min(tokens_.size() + n, max_tokens_);
+        const size_t rem = (tokens_.size() < max_tokens_) ? (max_tokens_ - tokens_.size()) : 0u;
+        const size_t target_toks = (n >= rem) ? max_tokens_ : (tokens_.size() + n);
         if (tokens_.capacity() < target_toks) tokens_.reserve(target_toks);
         const size_t target_states = target_toks * 2 + 1;
         if (states_.capacity() < target_states) states_.reserve(target_states);
@@ -326,7 +327,7 @@ public:
         const int end_pos = resolve_end_pos(match_state_, /*allow_tail=*/false);
         if (end_pos < 0 || static_cast<size_t>(end_pos + 1) >= tokens_.size()) return 0;
         const size_t start = static_cast<size_t>(end_pos + 1);
-        const size_t take = std::min(k, tokens_.size() - start);
+        const size_t take = (std::min)(k, tokens_.size() - start);
         std::memcpy(out, tokens_.data() + start, take * sizeof(int32_t));
         return static_cast<int>(take);
     }
@@ -337,7 +338,7 @@ public:
         const int end_pos = resolve_end_pos(match_state_, /*allow_tail=*/false);
         if (end_pos < 0 || static_cast<size_t>(end_pos + 1) >= tokens_.size()) return {};
         const size_t start = static_cast<size_t>(end_pos + 1);
-        const size_t take = std::min(k, tokens_.size() - start);
+        const size_t take = (std::min)(k, tokens_.size() - start);
         return std::vector<int32_t>(tokens_.begin() + static_cast<std::ptrdiff_t>(start),
                                     tokens_.begin() + static_cast<std::ptrdiff_t>(start + take));
     }
@@ -357,7 +358,7 @@ public:
         int produced = 0;
         const size_t n_tok = tokens_.size();
         for (int i = 1; i <= max_k; ++i) {
-            const size_t idx = static_cast<size_t>(end_pos + i);
+            const size_t idx = static_cast<size_t>(end_pos) + static_cast<size_t>(i);
             if (idx < n_tok) {
                 out[produced++] = tokens_[idx];
             } else if (safe_extra > 0 && (idx - n_tok) < static_cast<size_t>(safe_extra)) {
@@ -447,7 +448,7 @@ private:
     }
 
     void rebuild_sliding_half() {
-        const size_t keep = std::min(tokens_.size(), max_tokens_ / 2);
+        const size_t keep = (std::min)(tokens_.size(), max_tokens_ / 2);
         // Keep the storage and rebuild only the automaton. No transient
         // half-window vector and no second write of the retained tokens.
         std::memmove(tokens_.data(), tokens_.data() + (tokens_.size() - keep), keep * sizeof(int32_t));
@@ -507,18 +508,18 @@ inline HybridDraftDecision evaluate_sam_hybrid(int match_len, int draft_len, int
                                                bool is_dflash2 = false,
                                                int min_bypass_drafts = 2) noexcept {
     HybridDraftDecision d;
-    d.draft_len = std::max(0, draft_len);
-    d.match_len = std::max(0, match_len);
+    d.draft_len = (std::max)(0, draft_len);
+    d.match_len = (std::max)(0, match_len);
     const bool hybrid_on = swift_sam_hybrid_enabled();
     d.skip_threshold = hybrid_on ? swift_sam_hybrid_skip_min_active(is_dflash2) : (is_dflash2 ? 6 : 4);
-    const int eff_min = std::max(1, min_match);
+    const int eff_min = (std::max)(1, min_match);
     if (d.draft_len <= 0 || d.match_len < eff_min) {
         d.mode = HybridDraftMode::MtpOnly;
         return d;
     }
     if (hybrid_on &&
         d.match_len >= d.skip_threshold &&
-        d.draft_len >= std::max(1, min_bypass_drafts)) {
+        d.draft_len >= (std::max)(1, min_bypass_drafts)) {
         d.mode = HybridDraftMode::BypassMtp;
         return d;
     }
@@ -538,8 +539,8 @@ struct AdaptiveSpecController {
     float ema_decay = 0.85f;
 
     int update(float step_accept_rate, bool sam_strong_match) noexcept {
-        const int lo = std::max(1, min_k);
-        const int hi = std::max(lo, max_k);
+        const int lo = (std::max)(1, min_k);
+        const int hi = (std::max)(lo, max_k);
         current_k = std::clamp(current_k, lo, hi);
         if (!std::isfinite(step_accept_rate)) return current_k;
         const float decay = std::isfinite(ema_decay) ? std::clamp(ema_decay, 0.0f, 1.0f) : 0.85f;
@@ -551,11 +552,11 @@ struct AdaptiveSpecController {
 
         int target_k = current_k;
         if (sam_strong_match && ema_accept > 0.75f + margin) {
-            target_k = std::min(hi, current_k + 1);
+            target_k = (std::min)(hi, current_k + 1);
         } else if (ema_accept > 0.80f + margin) {
-            target_k = std::min(hi, current_k + 1);
+            target_k = (std::min)(hi, current_k + 1);
         } else if (ema_accept < 0.45f - margin) {
-            target_k = std::max(lo, current_k - 1);
+            target_k = (std::max)(lo, current_k - 1);
         }
         if (target_k != current_k) {
             current_k = target_k;
@@ -582,8 +583,8 @@ struct UnbiasedAdaptiveSpecController {
     float ema_eval = 4.00f;
 
     void configure(int start_k, int lo_k, int hi_k) noexcept {
-        min_k = std::max(1, lo_k);
-        max_k = std::max(min_k, hi_k);
+        min_k = (std::max)(1, lo_k);
+        max_k = (std::max)(min_k, hi_k);
         initial_k = std::clamp(start_k, min_k, max_k);
         reset_for_request();
     }
@@ -602,15 +603,17 @@ struct UnbiasedAdaptiveSpecController {
     }
 
     int observe(int drafts_offered, int accepted, bool sam_strong_match = false) noexcept {
-        const int lo = std::max(1, min_k);
-        const int hi = std::max(lo, max_k);
+        const int lo = (std::max)(1, min_k);
+        const int hi = (std::max)(lo, max_k);
         current_k = std::clamp(current_k, lo, hi);
         if (drafts_offered <= 0) return current_k;
         const int a = std::clamp(accepted, 0, drafts_offered);
-        const int n_eval = std::min(drafts_offered, a + 1);
+        const int n_eval = (std::min)(drafts_offered, a + 1);
         const float g = std::isfinite(gamma) ? std::clamp(gamma, 0.0f, 0.9999f) : 0.90f;
-        const float prev_acc = (std::isfinite(ema_acc) && ema_acc >= 0.0f) ? ema_acc : (prior_w * prior_p);
-        const float prev_eval = (std::isfinite(ema_eval) && ema_eval > 0.0f) ? ema_eval : prior_w;
+        const float sp = std::isfinite(prior_p) ? std::clamp(prior_p, 0.0f, 1.0f) : 0.70f;
+        const float sw = (std::isfinite(prior_w) && prior_w > 0.0f) ? prior_w : 4.0f;
+        const float prev_acc = (std::isfinite(ema_acc) && ema_acc >= 0.0f) ? ema_acc : (sw * sp);
+        const float prev_eval = (std::isfinite(ema_eval) && ema_eval > 0.0f) ? ema_eval : sw;
         ema_acc = g * prev_acc + static_cast<float>(a);
         ema_eval = g * prev_eval + static_cast<float>(n_eval);
         ++steps_since_switch;

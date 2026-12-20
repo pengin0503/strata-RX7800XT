@@ -229,7 +229,7 @@ STRATA_COUPLED_HD inline uint64_t gumbel_coupling_key(uint64_t seed, uint64_t sa
 STRATA_COUPLED_HD inline double gumbel_coupling_uniform(uint64_t seed, uint64_t sample_index, uint64_t step,
                                                         uint32_t token_id) noexcept {
     const uint64_t z = gumbel_coupling_key(seed, sample_index, step, 0u, token_id);
-    return (static_cast<double>(z >> 11u) + 0.5) * (1.0 / 9007199254740992.0);
+    return static_cast<double>((z >> 11u) | 1ull) * (1.0 / 9007199254740992.0);
 }
 
 /// Exponential E ~ Exp(1) = -log(U) keyed by (seed, sample_index + step, 0, token_id).
@@ -249,7 +249,7 @@ STRATA_COUPLED_HD inline int64_t coupled_draft_cell(int64_t p, int a, int j) noe
 
 /// The Philox counter the verify window will draw for the row that checks the draft made at MTP cell `cell`.
 STRATA_COUPLED_HD inline uint64_t coupled_draft_counter(int64_t cell) noexcept {
-    return cell < -1 ? 0ull : static_cast<uint64_t>(cell + 1);
+    return cell < -1 ? 0ull : static_cast<uint64_t>(cell) + 1ull;
 }
 
 /// The penalty window the draft layer and the target use: min(penalty_last_n, cap), 0 when penalties are off.
@@ -259,13 +259,13 @@ STRATA_COUPLED_HD inline int coupled_hist_len(int penalty_last_n, int cap) noexc
 }
 
 /// Where draft j's penalty window starts in the ring (base in [cap - h, cap), draft i at cap + i).
-STRATA_COUPLED_HD inline int coupled_hist_start(int cap, int j, int h) noexcept { return cap + j - h; }
+STRATA_COUPLED_HD inline int coupled_hist_start(int cap, int j, int h) noexcept { return (cap - h) + j; }
 
 /// Bounds check for draft j's penalty window inside a ring of size `cap + max_drafts`.
 STRATA_COUPLED_HD constexpr bool coupled_hist_valid(int cap, int j, int h, int max_drafts) noexcept {
     if (cap <= 0 || j < 0 || h < 0 || max_drafts < 0 || h > cap || j >= max_drafts) return false;
-    const int s = cap + j - h;
-    return s >= 0 && s + h <= cap + max_drafts;
+    const int64_t s = static_cast<int64_t>(cap) - h + j;
+    return s >= 0 && s + h <= static_cast<int64_t>(cap) + max_drafts;
 }
 
 /// The ring's base on the host: the last `h` tokens of (tail[0..n_tail), next), -1 padded in front, into

@@ -692,7 +692,7 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
         }
     }
     if (!head_screen_) {
-        if (n_dvocab_ <= 0 || (n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
+        if (n_dvocab_ <= 0 || n_dvocab_ > 4096LL * kernels::kDf2TopBlocks) { err = "dflash2: the head has too many rows for the top-k"; return false; }
         if ((uint64_t) n_dvocab_ > (std::numeric_limits<size_t>::max)() / ((uint64_t) kDrafts * 4ULL)) { err = "dflash2: draft logits size overflow"; return false; }
         if (!logits_) {
             if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
@@ -708,11 +708,17 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     const OnDevice on_device(device_);
     if (head == nullptr || !head->loaded()) { err = "dflash2: the drafter needs the native head (--native)"; return false; }
     const WeightRef* we = wt.find("token_embd.weight");
-    if (we == nullptr && native_embed() == nullptr) { err = "dflash2: token_embd.weight is missing"; return false; }   // (a later stage of a layer split may not carry it: the native table serves)
+    if (we == nullptr && native_embed() == nullptr) { err = "dflash2: token_embd.weight is missing"; return false; }
+    if (native_embed() == nullptr && we != nullptr &&
+        (we->code_bits <= 0 || we->code_bits > 8 || (8 % we->code_bits) != 0 || we->group_elems <= 0)) {
+        err = "dflash2: invalid token_embd quantization metadata";
+        return false;
+    }   // (a later stage of a layer split may not carry it: the native table serves)
     EmbedFn embed = [we](const int32_t* tok, int n, float* out, cudaStream_t cs) {
         if (const NativeEmbed* ne = native_embed()) {
             ne->gather_dev(tok, n, out, cs);
         } else if (we != nullptr) {
+            if (we->code_bits <= 0 || we->code_bits > 8 || (8 % we->code_bits) != 0 || we->group_elems <= 0) return;
             const auto* codes = (const uint8_t*) we->data;
             const auto* scales = (const float*) (codes + we->codes_bytes);
             const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;

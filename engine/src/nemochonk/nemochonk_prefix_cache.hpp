@@ -452,7 +452,10 @@ class CoupledHybridPrefixCache {
     ++stats_.evictions;
 
     node_by_id_.erase(map_it);
-    parent->children.erase(victim->chunk_key);
+    auto child_it = parent->children.find(victim->chunk_key);
+    if (child_it != parent->children.end()) {
+      parent->children.erase(child_it);
+    }
     if (is_evictable_leaf(parent)) add_to_evictable(parent);
     return true;
   }
@@ -653,23 +656,47 @@ class CoupledHybridPrefixCache {
     return pages;
   }
 
-  EvictableSubtreeSummary summarize_evictable_subtree(const RadixNode* node) const {
-    EvictableSubtreeSummary sum{};
-    sum.has_pin = (node->ref_count > 0U);
-    for (const auto& kv : node->children) {
-      const auto child_sum = summarize_evictable_subtree(kv.second.get());
-      sum.has_pin = sum.has_pin || child_sum.has_pin;
-      sum.evictable_vram += child_sum.evictable_vram;
-      sum.evictable_ram += child_sum.evictable_ram;
-    }
-    if (!sum.has_pin && node != root_.get()) {
-      sum.evictable_vram += node->dsa_kv_bytes;
-      if (node->has_gdp_snapshot) {
-        (node->gdp_tier == StateTier::Vram ? sum.evictable_vram : sum.evictable_ram) +=
-            node->gdp_state_bytes;
+  EvictableSubtreeSummary summarize_evictable_subtree(const RadixNode* root_node) const {
+    if (!root_node) return {};
+    struct Frame {
+      const RadixNode* node = nullptr;
+      bool expanded = false;
+    };
+    std::vector<Frame> stack;
+    stack.push_back({root_node, false});
+    std::unordered_map<const RadixNode*, EvictableSubtreeSummary> summaries;
+    while (!stack.empty()) {
+      Frame f = stack.back();
+      stack.pop_back();
+      if (!f.expanded) {
+        stack.push_back({f.node, true});
+        for (const auto& kv : f.node->children) {
+          stack.push_back({kv.second.get(), false});
+        }
+      } else {
+        EvictableSubtreeSummary sum{};
+        sum.has_pin = (f.node->ref_count > 0U);
+        for (const auto& kv : f.node->children) {
+          auto it = summaries.find(kv.second.get());
+          if (it != summaries.end()) {
+            sum.has_pin = sum.has_pin || it->second.has_pin;
+            sum.evictable_vram += it->second.evictable_vram;
+            sum.evictable_ram += it->second.evictable_ram;
+            summaries.erase(it);
+          }
+        }
+        if (!sum.has_pin && f.node != root_.get()) {
+          sum.evictable_vram += f.node->dsa_kv_bytes;
+          if (f.node->has_gdp_snapshot) {
+            (f.node->gdp_tier == StateTier::Vram ? sum.evictable_vram : sum.evictable_ram) +=
+                f.node->gdp_state_bytes;
+          }
+        }
+        summaries.emplace(f.node, sum);
       }
     }
-    return sum;
+    auto it = summaries.find(root_node);
+    return (it != summaries.end()) ? it->second : EvictableSubtreeSummary{};
   }
 
   bool can_fit_after_eviction(uint64_t needed_vram, uint64_t needed_ram) const {

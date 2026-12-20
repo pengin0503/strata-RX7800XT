@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
+#include <limits>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -168,11 +169,11 @@ struct Pr18SwitchboardFlags {
         // Manually enabled lossy features default safely to Gold-tier (never IQ2).
         if (f.mixed_cold_quant && f.cold_quant_format == ExpertQuantFormat::Q4_K_Full) {
             f.cold_quant_format = ExpertQuantFormat::IQ3_M;
-            f.kld_budget = std::max(f.kld_budget, kFixedBaselineKldGoldCap);
+            f.kld_budget = (std::max)(f.kld_budget, kFixedBaselineKldGoldCap);
         }
         if (f.qwen4_27b_dense_planner && f.pack_mode == Pr18PackMode::Off) {
             f.dense_mode = Qwen427BDenseMode::GoldDynamicMixedVram;
-            f.kld_budget = std::max(f.kld_budget, kFixedBaselineKldGoldCap);
+            f.kld_budget = (std::max)(f.kld_budget, kFixedBaselineKldGoldCap);
         }
         if (f.cold_dynamic_topk && f.kld_budget <= 0.0) {
             f.kld_budget = kFixedBaselineKldGoldCap;
@@ -184,7 +185,7 @@ struct Pr18SwitchboardFlags {
             if (f.remoe_tier == TrustKlTier::Disabled) {
                 f.remoe_tier = TrustKlTier::GoldAutoAccept;
             }
-            f.kld_budget = std::max(f.kld_budget, kFixedBaselineKldGoldCap);
+            f.kld_budget = (std::max)(f.kld_budget, kFixedBaselineKldGoldCap);
         } else {
             f.remoe_tier = TrustKlTier::Disabled;
         }
@@ -258,7 +259,10 @@ public:
     const Pr18SwitchboardFlags& flags() const noexcept { return flags_; }
     bool is_fast_path_off() const noexcept { return fast_path_off_; }
     bool model_loaded() const noexcept { return model_loaded_.load(std::memory_order_acquire); }
-    const ModelLoadSummary& last_load_summary() const noexcept { return last_load_summary_; }
+    ModelLoadSummary last_load_summary() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return last_load_summary_;
+    }
     const OnlineRouterHotsetTracker& hotset_tracker() const noexcept { return hotset_tracker_; }
     const RemoeTrustKlRouter& remoe_router() const noexcept { return remoe_router_; }
 
@@ -325,7 +329,7 @@ public:
             summary.fused_gdn_plan.active = false;
             summary.fused_gdn_plan.uses_hip_graphs = false;
             summary.fused_gdn_plan.delta_kld = 0.0;
-            summary.peak_vram_mib = std::min(safe_vram_cap_mib_, summary.elastic_plan.peak_vram_mib);
+            summary.peak_vram_mib = (std::min)(safe_vram_cap_mib_, summary.elastic_plan.peak_vram_mib);
             summary.estimated_delta_kld = 0.0;
             summary.kld_tier = FixedBaselineKldTier::GoldAutoAccept;
             last_load_summary_ = summary;
@@ -379,7 +383,7 @@ public:
             summary.fully_vram_resident = summary.dense_plan.fully_vram_resident;
             summary.peak_vram_mib = summary.dense_plan.enabled
                                         ? summary.dense_plan.peak_vram_mib
-                                        : std::min(safe_vram_cap_mib_, summary.elastic_plan.peak_vram_mib);
+                                        : (std::min)(safe_vram_cap_mib_, summary.elastic_plan.peak_vram_mib);
             summary.estimated_delta_kld = summary.dense_plan.delta_kld;
         } else {
             MixedColdQuantConfig k2_cfg{};
@@ -396,8 +400,8 @@ public:
             summary.estimated_delta_kld = k1_kld + k2_kld;
 
             summary.peak_vram_mib = flags_.mixed_cold_quant
-                                        ? std::min(safe_vram_cap_mib_,
-                                                   std::max(summary.elastic_plan.peak_vram_mib,
+                                        ? (std::min)(safe_vram_cap_mib_,
+                                                   (std::max)(summary.elastic_plan.peak_vram_mib,
                                                             summary.mixed_quant_plan.total_vram_mib))
                                         : summary.elastic_plan.peak_vram_mib;
             summary.fully_vram_resident =
@@ -439,11 +443,11 @@ public:
             plan.kv_cache_pool_mib = dp.kv_cache_allocated_mib;
             const double req_kv = (static_cast<double>(new_ctx_tokens) / 1024.0) *
                                   dense_cfg.int8_kv_mib_per_1k_tokens;
-            plan.host_kv_spill_mib = std::max(0.0, req_kv - dp.kv_cache_allocated_mib);
+            plan.host_kv_spill_mib = (std::max)(0.0, req_kv - dp.kv_cache_allocated_mib);
             plan.expert_cache_pool_mib = 0.0;
             plan.peak_vram_mib = dp.enabled ? dp.peak_vram_mib
-                                            : std::min(safe_vram_cap_mib_, plan.fixed_vram_mib);
-            plan.headroom_mib = std::max(0.0, safe_vram_cap_mib_ - plan.peak_vram_mib);
+                                            : (std::min)(safe_vram_cap_mib_, plan.fixed_vram_mib);
+            plan.headroom_mib = (std::max)(0.0, safe_vram_cap_mib_ - plan.peak_vram_mib);
             plan.resident_experts = dp.vram_pinned_layers;
             plan.total_experts = dp.total_layers;
             plan.vram_expert_coverage = (dp.total_layers > 0)
@@ -531,7 +535,12 @@ public:
         }
 
         if (flags_.cold_dynamic_topk) {
-            ColdDynamicTopKResult res = prune_cold_tail_experts(topk_candidates, cold_topk_cfg_);
+            ColdDynamicTopKConfig cfg_copy{};
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                cfg_copy = cold_topk_cfg_;
+            }
+            ColdDynamicTopKResult res = prune_cold_tail_experts(topk_candidates, cfg_copy);
             outcome.kept_experts = std::move(res.kept_experts);
             outcome.dropped_cold_expert_ids = std::move(res.dropped_cold_expert_ids);
             outcome.input_hot_count = res.input_hot_count;
@@ -655,11 +664,14 @@ private:
         return flags_.remoe_trustkl_router ? trust_kl_tier_name(flags_.remoe_tier) : "off";
     }
 
-    RouterStepResult make_disabled_router_result() const noexcept {
+    RouterStepResult make_disabled_router_result() const {
         RouterStepResult res{};
         res.delta_kld_vs_fixed_baseline = 0.0;
         res.applied_alpha = 0.0f;
-        res.current_lambda_kl = remoe_router_.current_lambda_kl();
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            res.current_lambda_kl = remoe_router_.current_lambda_kl();
+        }
         res.observed_tier = TrustKlTier::Disabled;
         return res;
     }
@@ -693,7 +705,9 @@ private:
         Rdna3MallConfig cfg{};
         const double clamped =
             (std::isfinite(safe_vram_cap_mib) && safe_vram_cap_mib > 0.0) ? safe_vram_cap_mib : 0.0;
-        cfg.safe_hip_vram_cap_mib = static_cast<std::uint64_t>(clamped);
+        cfg.safe_hip_vram_cap_mib = (clamped >= 18446744073709551616.0)
+            ? (std::numeric_limits<std::uint64_t>::max)()
+            : static_cast<std::uint64_t>(clamped);
         return cfg;
     }
 

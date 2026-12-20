@@ -50,16 +50,22 @@ struct ScriptTable {
 
 namespace detail {
 
+inline int hex_nibble(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
 inline bool hex_bytes(const std::string& h, std::string& out) {
     if (h.size() % 2 != 0) return false;
     out.clear();
     out.reserve(h.size() / 2);
     for (size_t i = 0; i < h.size(); i += 2) {
-        char* end = nullptr;
-        const std::string b = h.substr(i, 2);
-        const unsigned long v = std::strtoul(b.c_str(), &end, 16);
-        if (end != b.c_str() + 2) return false;
-        out.push_back(static_cast<char>(static_cast<unsigned char>(v)));
+        const int hi = hex_nibble(h[i]);
+        const int lo = hex_nibble(h[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<char>(static_cast<unsigned char>((hi << 4) | lo)));
     }
     return true;
 }
@@ -136,9 +142,15 @@ inline std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vo
             if (ok) t->bytes[static_cast<int32_t>(id)] = std::move(bytes);
         } else if (kind == "b") {
             std::string prefix;
-            const unsigned long cp = std::strtoul(b.c_str(), &end, 16);
+            bool cp_chars_ok = !b.empty();
+            for (char ch : b) {
+                if (hex_nibble(ch) < 0) { cp_chars_ok = false; break; }
+            }
+            errno = 0;
+            const unsigned long cp = cp_chars_ok ? std::strtoul(b.c_str(), &end, 16) : 0ul;
             std::vector<int32_t> ids;
-            ok = !b.empty() && *end == '\0' && hex_bytes(a, prefix) && !prefix.empty() && prefix.size() <= 3 &&
+            ok = cp_chars_ok && errno != ERANGE && *end == '\0' && cp <= 0x10FFFFul &&
+                 hex_bytes(a, prefix) && !prefix.empty() && prefix.size() <= 3 &&
                  list_of(c, 10, ids);
             for (int32_t id : ids) ok = ok && id >= 0 && id < n_vocab;
             if (ok) t->after[prefix].emplace_back(static_cast<uint32_t>(cp), std::move(ids));
@@ -167,8 +179,10 @@ inline std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vo
     if (!t->soft.empty()) {
         t->bans_soft = t->bans;
         for (const auto& [id, val] : t->soft) {
-            if (std::isfinite(t->bans_soft[static_cast<size_t>(id)])) {
-                t->bans_soft[static_cast<size_t>(id)] += val;
+            float& slot = t->bans_soft[static_cast<size_t>(id)];
+            if (std::isfinite(slot)) {
+                const float sum = slot + val;
+                slot = std::isfinite(sum) ? sum : (sum > 0.0f ? (std::numeric_limits<float>::max)() : -(std::numeric_limits<float>::max)());
             }
         }
     }
@@ -179,10 +193,10 @@ struct CachedScriptTable {
     uintmax_t size = 0;
     std::filesystem::file_time_type time{};
     int n_vocab = 0;
-    std::unique_ptr<ScriptTable> table;
+    std::shared_ptr<const ScriptTable> table;
 };
 
-inline const ScriptTable* table_at(const std::string& path, int n_vocab, std::string& err) {
+inline std::shared_ptr<const ScriptTable> table_at(const std::string& path, int n_vocab, std::string& err) {
     static std::mutex mu;
     static std::map<std::string, CachedScriptTable> cache;
     std::error_code ec;
@@ -195,7 +209,8 @@ inline const ScriptTable* table_at(const std::string& path, int n_vocab, std::st
     std::lock_guard<std::mutex> lock(mu);
     CachedScriptTable& c = cache[path];
     if (!c.table || c.size != size || c.time != time || c.n_vocab != n_vocab) {
-        c.table = read_table(path, n_vocab, err);
+        std::unique_ptr<ScriptTable> loaded = read_table(path, n_vocab, err);
+        c.table = std::shared_ptr<const ScriptTable>(std::move(loaded));
         if (!c.table) {
             cache.erase(path);
             return nullptr;
@@ -204,7 +219,7 @@ inline const ScriptTable* table_at(const std::string& path, int n_vocab, std::st
         c.time = time;
         c.n_vocab = n_vocab;
     }
-    return c.table.get();
+    return c.table;
 }
 
 }  // namespace detail
@@ -218,7 +233,9 @@ public:
     /// The table is read once per path and file (its size and time) and kept.
     bool start(const std::string& path, const std::string& allow, const std::string& pending, int n_vocab,
                std::string& err, bool in_code = false) {
-        table_ = nullptr;
+        table_.reset();
+        allow_.clear();
+        pending_.clear();
         in_code_ = in_code;
         code_toggled_ = false;
         tick_run_ = 0;
@@ -227,7 +244,7 @@ public:
             words_ = 0;
             return false;
         }
-        words_ = (n_vocab + 31) / 32;
+        words_ = (n_vocab - 1) / 32 + 1;
         std::string file;
         if (!detail::hex_bytes(path, file) || file.empty() ||
             (!allow.empty() && !detail::list_of(allow, 16, allow_)) ||
@@ -278,7 +295,8 @@ public:
         if (want_soft) {
             for (const auto& [id, val] : table_->soft) {
                 if (id >= 0 && static_cast<size_t>(id) < limit && std::isfinite(bias[static_cast<size_t>(id)])) {
-                    bias[static_cast<size_t>(id)] += val;
+                    const float sum = bias[static_cast<size_t>(id)] + val;
+                    bias[static_cast<size_t>(id)] = std::isfinite(sum) ? sum : (sum > 0.0f ? (std::numeric_limits<float>::max)() : -(std::numeric_limits<float>::max)());
                 }
             }
         }
@@ -372,7 +390,7 @@ private:
         return {};
     }
 
-    const ScriptTable* table_ = nullptr;
+    std::shared_ptr<const ScriptTable> table_;
     std::vector<uint32_t> allow_;   // sorted code points the conversation holds
     std::string pending_;           // the bytes of the character the reply has begun
     int words_ = 0;

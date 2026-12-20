@@ -155,7 +155,7 @@ constexpr uint64_t round_up_u64(uint64_t value, uint64_t align) noexcept {
 }  // namespace detail
 
 inline constexpr uint32_t kv_bytes_per_token_per_head(KvFormat fmt, uint32_t head_dim) noexcept {
-    if (head_dim == 0U) return 0U;
+    if (head_dim == 0U || head_dim > (0xFFFFFFFFU / 4U)) return 0U;
     const uint32_t n_blocks_32 = detail::ceil_div_u32(head_dim, 32U);
     switch (fmt) {
         case KvFormat::Fp16: return 4U * head_dim;
@@ -258,15 +258,21 @@ inline SplitKvPlan plan_flash_splitkv(const GpuArchProfile& arch, const SplitKvQ
 
     uint32_t max_splits_by_arch = 1U;
     if (base_blocks < max_target_blocks) {
-        const uint32_t floor_arch = static_cast<uint32_t>(std::max<uint64_t>(1ULL, max_target_blocks / base_blocks));
-        const uint32_t ceil_arch = static_cast<uint32_t>((max_target_blocks + base_blocks - 1ULL) / base_blocks);
-        max_splits_by_arch = std::max(floor_arch, ceil_arch);
+        const uint64_t max_blocks_fit = std::min<uint64_t>(max_target_blocks, 0xFFFFFFFFULL);
+        const uint64_t ceil_arch_u64 = (max_blocks_fit - 1ULL) / base_blocks + 1ULL;
+        max_splits_by_arch = static_cast<uint32_t>(std::min<uint64_t>(ceil_arch_u64, 0xFFFFFFFFULL));
     }
 
     uint32_t upper_splits = std::min(max_splits_by_chunk, max_splits_by_arch);
     if (query.max_splits > 0U) upper_splits = std::min(upper_splits, query.max_splits);
+    if (base_blocks > 0U) {
+        upper_splits = static_cast<uint32_t>(
+            std::min<uint64_t>(upper_splits, 0xFFFFFFFFULL / static_cast<uint64_t>(base_blocks)));
+    }
 
-    if (query.max_scratch_bytes > 0ULL && upper_splits > 1U) {
+    if (query.max_scratch_bytes == 0ULL) {
+        upper_splits = 1U;
+    } else if (upper_splits > 1U) {
         uint32_t lo = 1U, hi = upper_splits;
         while (lo < hi) {
             const uint32_t mid = lo + (hi - lo + 1U) / 2U;
@@ -386,15 +392,23 @@ struct SplitKvCombineReference {
                 const double w = static_cast<double>(partial_l[s]) * std::exp(static_cast<double>(partial_m[s]) - m_global);
                 acc += w * static_cast<double>(partial_o[static_cast<size_t>(s) * static_cast<size_t>(head_dim) + d]);
             }
-            const double val = acc * inv_l_global;
-            if (!std::isfinite(val)) {
+            const float out_val = static_cast<float>(acc * inv_l_global);
+            if (!std::isfinite(out_val)) {
                 std::memset(out_o, 0, static_cast<size_t>(head_dim) * sizeof(float));
                 return false;
             }
-            out_o[d] = static_cast<float>(val);
+            out_o[d] = out_val;
         }
 
-        if (out_lse != nullptr) *out_lse = static_cast<float>(m_global + std::log(l_global));
+        if (out_lse != nullptr) {
+            const float lse_f32 = static_cast<float>(m_global + std::log(l_global));
+            if (!std::isfinite(lse_f32)) {
+                std::memset(out_o, 0, static_cast<size_t>(head_dim) * sizeof(float));
+                *out_lse = -std::numeric_limits<float>::infinity();
+                return false;
+            }
+            *out_lse = lse_f32;
+        }
         return true;
     }
 

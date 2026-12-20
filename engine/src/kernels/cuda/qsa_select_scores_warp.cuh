@@ -45,7 +45,7 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
     const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
         // rows != nullptr: each query reads its own sequence's keys; else one set of keys for every query
-        const float4 kp = own ? float4{} : *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+        const float4 kp = (own || b >= top) ? float4{} : *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
@@ -147,7 +147,7 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
     const bool hi16 = (lane & 16) != 0, hi8 = (lane & 8) != 0;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
-        const float4 kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+        const float4 kp = b < top ? *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4) : float4{};
 #pragma unroll
         for (int qi = 0; qi < NQ; ++qi) {
             if (qi >= nq) break;
@@ -671,7 +671,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, (V <= 8 ? 4 : 2)) block_scor
 #pragma unroll
     for (int qi = 0; qi < NQ; ++qi) s_nbid_r[qi] = (int) s_nbid[qi];
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
-        const float4 kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+        const float4 kp = b < top ? *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4) : float4{};
         float v[V];
 #pragma unroll
         for (int qi = 0; qi < NQ; ++qi) {
@@ -727,16 +727,8 @@ static bool sm70_default_on(int major, int minor) {
 bool scores_thread_on() {
     const int env = env_tristate("STRATA_SCORES_THREAD");
     if (env >= 0) return env != 0;
-    static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (ok[dev] == 0) {
-        int major = 0, minor = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = (strata::sm75_default(major, minor) || sm70_default_on(major, minor)) ? 1 : 2;   // Turing / Volta
-    }
-    return ok[dev] == 1;
+    const QsaDeviceProps* p = qsa_current_device_props();
+    return p != nullptr && (strata::sm75_default(p->major, p->minor) || sm70_default_on(p->major, p->minor));
 }
 
 bool scores_halve_on() {
@@ -745,16 +737,8 @@ bool scores_halve_on() {
     return env > 0;
 #else
     if (env >= 0) return env != 0;
-    static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (ok[dev] == 0) {
-        int major = 0, minor = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = (strata::sm75_default(major, minor) || sm70_default_on(major, minor)) ? 1 : 2;   // Turing / Volta
-    }
-    return ok[dev] == 1;
+    const QsaDeviceProps* p = qsa_current_device_props();
+    return p != nullptr && (strata::sm75_default(p->major, p->minor) || sm70_default_on(p->major, p->minor));
 #endif
 }
 

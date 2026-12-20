@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -42,7 +43,12 @@ inline bool ple_resident_admit(std::optional<uint64_t> available, uint64_t table
 /// May the residency policy run at all?  STRATA_PLE_AUTO_RAM when it is set (0 off, anything else on: an explicit value wins), otherwise on
 /// except under STRATA_DEFAULTS=026 (`v026`: v0.2.6 had no such policy, the direct reads stayed).
 inline bool ple_auto_ram_allowed(const char* env_value, bool v026) {
-    if (env_value != nullptr) return std::atoi(env_value) != 0;
+    if (env_value != nullptr && env_value[0] != '\0') {
+        char* end = nullptr;
+        errno = 0;
+        const long long parsed = std::strtoll(env_value, &end, 10);
+        if (errno == 0 && end != env_value && *end == '\0') return parsed != 0;
+    }
     return !v026;
 }
 
@@ -79,7 +85,12 @@ inline ArenaRamVerdict arena_ram_verdict(uint64_t need, uint64_t available, uint
 /// (--shared-expert-arena) was named.  STRATA_ARENA_RAM_FALLBACK=0 turns it off (testers: the old behaviour, to compare).
 inline bool arena_ram_fallback_allowed(const char* env_value, bool ple_ram_by_hand, bool shared_arena) {
     if (ple_ram_by_hand || shared_arena) return false;
-    if (env_value != nullptr && env_value[0] != '\0') return std::atoi(env_value) != 0;
+    if (env_value != nullptr && env_value[0] != '\0') {
+        char* end = nullptr;
+        errno = 0;
+        const long long parsed = std::strtoll(env_value, &end, 10);
+        if (errno == 0 && end != env_value && *end == '\0') return parsed != 0;
+    }
     return true;
 }
 
@@ -124,7 +135,9 @@ inline bool meminfo_free_and_droppable(const std::string& meminfo_text, uint64_t
         uint64_t value = 0;
         if (!(fields >> key >> value)) continue;
         fields >> unit;
-        const uint64_t bytes = unit == "kB" ? value * 1024 : value;
+        const uint64_t bytes = (unit == "kB")
+            ? (value > UINT64_MAX / 1024ull ? UINT64_MAX : value * 1024ull)
+            : value;
         if (key == "MemFree:") { free_bytes = bytes; have_free = true; }
         else if (key == "Cached:") { cached = bytes; have_cached = true; }
         else if (key == "Buffers:") buffers = bytes;
@@ -384,10 +397,15 @@ public:
 
         if (!free_slots_.empty()) {
             const size_t slot = free_slots_.back();
+            lru_.push_front(key);
+            try {
+                entries_.emplace(key, ResidentEntry{slot, lru_.begin()});
+            } catch (...) {
+                lru_.pop_front();
+                throw;
+            }
             free_slots_.pop_back();
             std::memcpy(slab_.data() + slot * entry_bytes_, data, entry_bytes_);
-            lru_.push_front(key);
-            entries_.emplace(key, ResidentEntry{slot, lru_.begin()});
             ++admissions_;
             return true;
         }
@@ -439,9 +457,19 @@ public:
         lru_.erase(victim_lru_it);
         entries_.erase(victim_entry_it);
 
+        try {
+            lru_.push_front(key);
+            try {
+                entries_.emplace(key, ResidentEntry{reused_slot, lru_.begin()});
+            } catch (...) {
+                lru_.pop_front();
+                throw;
+            }
+        } catch (...) {
+            free_slots_.push_back(reused_slot);
+            throw;
+        }
         std::memcpy(slab_.data() + reused_slot * entry_bytes_, data, entry_bytes_);
-        lru_.push_front(key);
-        entries_.emplace(key, ResidentEntry{reused_slot, lru_.begin()});
         ++evictions_;
         ++admissions_;
         return true;
@@ -534,9 +562,14 @@ private:
             history_.erase(drop_key);
         }
         history_order_.push_front(key);
-        auto [ins_it, ok] = history_.emplace(key, HistoryEntry{1ull, now, 0ull, weight, history_order_.begin()});
-        (void) ok;
-        return ins_it->second;
+        try {
+            auto [ins_it, ok] = history_.emplace(key, HistoryEntry{1ull, now, 0ull, weight, history_order_.begin()});
+            (void) ok;
+            return ins_it->second;
+        } catch (...) {
+            history_order_.pop_front();
+            throw;
+        }
     }
 
     mutable std::mutex mu_;
@@ -585,14 +618,28 @@ public:
 
     size_t enqueue_draft_rows(const uint32_t* rows, size_t count, const PleHotTokenCache* ram_cache = nullptr) {
         if (rows == nullptr || count == 0u) return 0u;
-        std::lock_guard<std::mutex> lk(mu_);
-        size_t added = 0u;
-        for (size_t i = 0u; i < count; ++i) {
-            const uint32_t row = rows[i];
-            if (ram_cache != nullptr && ram_cache->contains(row)) {
-                ++cache_hit_skipped_;
-                continue;
+        // Pre-filter resident cache hits before locking mu_ to avoid cross-object lock nesting.
+        std::vector<uint32_t> miss_rows;
+        uint64_t cache_hits = 0ull;
+        const uint32_t* iter_rows = rows;
+        size_t iter_count = count;
+        if (ram_cache != nullptr) {
+            miss_rows.reserve(count);
+            for (size_t i = 0u; i < count; ++i) {
+                if (ram_cache->contains(rows[i])) {
+                    ++cache_hits;
+                } else {
+                    miss_rows.push_back(rows[i]);
+                }
             }
+            iter_rows = miss_rows.data();
+            iter_count = miss_rows.size();
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        cache_hit_skipped_ += cache_hits;
+        size_t added = 0u;
+        for (size_t i = 0u; i < iter_count; ++i) {
+            const uint32_t row = iter_rows[i];
             if (find_slot_locked_(row) != kNoSlot) {
                 ++dedup_skipped_;
                 continue;

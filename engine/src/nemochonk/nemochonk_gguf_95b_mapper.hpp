@@ -225,7 +225,8 @@ inline bool contains_icase(std::string_view haystack, std::string_view needle) n
 inline bool is_mtp_tensor_name(std::string_view name) noexcept {
   return name.starts_with("mtp.") || name.starts_with("mtp_") ||
          name.starts_with("nextn.") || name.starts_with("nextn_") ||
-         name.find(".mtp.") != std::string_view::npos;
+         name.find(".mtp.") != std::string_view::npos ||
+         name.find(".nextn.") != std::string_view::npos;
 }
 
 inline bool is_qscale_weight_name(std::string_view name) noexcept {
@@ -269,7 +270,7 @@ inline bool is_routed_expert_suffix(std::string_view full_name,
                                     std::optional<uint32_t>& out_expert_idx) noexcept {
   out_expert_idx.reset();
   if (is_shared_expert_name(full_name)) return false;
-  if (any_contains(full_name, {".exps.", "_exps."}) ||
+  if (any_contains(full_name, {".exps.", "_exps.", "_exps_"}) ||
       full_name.ends_with(".exps") || full_name.ends_with("_exps")) {
     return true;
   }
@@ -428,8 +429,9 @@ class Gguf95bMapper {
       res.sublayers[i].kind = kinds[i];
     }
 
-    if (auto blk_cnt = reader.get_u64(kKeyBlockCount); blk_cnt && *blk_cnt != kNumSublayers) {
-      res.errors.push_back("nemochonk.block_count mismatch (expected 72)");
+    if (auto blk_cnt = reader.get_u64(kKeyBlockCount);
+        blk_cnt && *blk_cnt != kNumSublayers && *blk_cnt != 40ULL) {
+      res.errors.push_back("nemochonk.block_count mismatch (expected 72 or upstream 40)");
     }
     if (auto exp_cnt = reader.get_u64(kKeyExpertCount); exp_cnt && *exp_cnt != kMoeNumRoutedExperts) {
       res.errors.push_back("nemochonk.expert_count mismatch (expected 512)");
@@ -590,9 +592,13 @@ class Gguf95bMapper {
       m.canonical_name = std::string(name) + "[E4M3_GRID_MARKER]";
       uint32_t sl_idx = 0U;
       std::string_view suffix;
-      if (detail::split_sublayer_name(name, sl_idx, suffix) && sl_idx < kNumSublayers) {
-        m.sublayer_index = sl_idx;
-        m.sublayer_kind = kinds[sl_idx];
+      if (detail::split_sublayer_name(name, sl_idx, suffix)) {
+        if (sl_idx < kNumSublayers) {
+          m.sublayer_index = sl_idx;
+          m.sublayer_kind = kinds[sl_idx];
+        } else {
+          res.errors.push_back("qscale_weight sublayer index out of range (>= 72): " + t.name);
+        }
       }
       return;
     }
@@ -704,7 +710,7 @@ class Gguf95bMapper {
         if (detail::any_contains(suffix, {"gate_inp", "router", "moe_gate"}) || suffix == "gate.weight") {
           assign(MappedTensorRole::MoeRouterGate, "moe.router.");
         } else {
-          assign(MappedTensorRole::MoeRouterGate, "moe.aux.");
+          assign(MappedTensorRole::Unknown, "moe.aux.");
         }
         return;
       }
@@ -722,7 +728,7 @@ class Gguf95bMapper {
     if (!reader.is_parsed() || qscale_t.codec_name != "F32" || qscale_t.num_elements != 1ULL) return;
     if (checked_add_u64(qscale_t.absolute_offset, qscale_t.byte_size) > reader.file_size()) return;
 
-    const size_t pos = qscale_t.name.find("qscale_weight");
+    const size_t pos = qscale_t.name.rfind("qscale_weight");
     if (pos == std::string::npos) return;
     std::string weight_name = qscale_t.name;
     weight_name.replace(pos, std::string_view("qscale_weight").size(), "weight");
@@ -749,6 +755,12 @@ class Gguf95bMapper {
       for (size_t i = 0; i < w_bytes.size() / sizeof(float); ++i) {
         float v = 0.0f;
         std::memcpy(&v, w_bytes.data() + i * sizeof(float), sizeof(float));
+        if (!std::isfinite(v)) {
+          res.qscale_guard.passed = false;
+          res.qscale_guard.error = "non-finite weight detected in F32 tensor " + weight_t->name;
+          res.errors.push_back(res.qscale_guard.error);
+          return;
+        }
         max_abs_w = std::max(max_abs_w, std::fabs(v));
       }
     } else {
@@ -758,7 +770,13 @@ class Gguf95bMapper {
         const uint32_t bits = static_cast<uint32_t>(raw) << 16U;
         float v = 0.0f;
         std::memcpy(&v, &bits, sizeof(float));
-        if (std::isfinite(v)) max_abs_w = std::max(max_abs_w, std::fabs(v));
+        if (!std::isfinite(v)) {
+          res.qscale_guard.passed = false;
+          res.qscale_guard.error = "non-finite weight detected in BF16 tensor " + weight_t->name;
+          res.errors.push_back(res.qscale_guard.error);
+          return;
+        }
+        max_abs_w = std::max(max_abs_w, std::fabs(v));
       }
     }
 

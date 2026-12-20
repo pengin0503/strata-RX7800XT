@@ -39,7 +39,11 @@ bool FileExpertSource::open_gguf(std::string& err) {
         role_bytes_.clear();
         role_file_.clear();
     };
-    if (n_layers_ <= 0 || n_expert_ <= 0 || lay.fmt.size() < (size_t) n_layers_ || lay.bytes.size() < (size_t) n_layers_) {
+    if (n_layers_ <= 0 || n_expert_ <= 0 ||
+        n_layers_ > (std::numeric_limits<int64_t>::max)() / 3 ||
+        n_layers_ > (std::numeric_limits<int64_t>::max)() / n_expert_ ||
+        lay.fmt.size() < (size_t) n_layers_ || lay.bytes.size() < (size_t) n_layers_ ||
+        layer_blob_bytes_.size() < (size_t) n_layers_) {
         err = "FileExpertSource: invalid GGUF expert layout geometry";
         return false;
     }
@@ -48,14 +52,26 @@ bool FileExpertSource::open_gguf(std::string& err) {
     role_file_.assign((size_t) (3 * n_layers_), 0);
     for (int64_t l = 0; l < n_layers_; ++l) {
         const auto& fm = lay.fmt[(size_t) l];
-        if (lay.bytes[(size_t) l] < fm.down_off) {
+        if (lay.bytes[(size_t) l] < fm.down_off ||
+            fm.up_off > fm.down_off || fm.up_off > fm.down_off - fm.up_off ||
+            lay.bytes[(size_t) l] > layer_blob_bytes_[(size_t) l]) {
             cleanup_maps();
-            err = "FileExpertSource: invalid GGUF down_off exceeds layer blob bytes";
+            err = "FileExpertSource: invalid GGUF expert role offsets exceed layer blob bytes";
             return false;
         }
         const uint64_t per[3] = {fm.up_off, fm.up_off, lay.bytes[(size_t) l] - fm.down_off};
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * l + r);
+            if (lay.gguf_file.size() > i && !lay.gguf_file[i].empty()) {
+                const std::filesystem::path rel_shard(lay.gguf_file[i]);
+                bool bad_rel = rel_shard.is_absolute();
+                for (const auto& part : rel_shard) if (part == "..") { bad_rel = true; break; }
+                if (bad_rel) {
+                    cleanup_maps();
+                    err = "FileExpertSource: invalid GGUF shard path in native_experts.txt: " + lay.gguf_file[i];
+                    return false;
+                }
+            }
             const std::string path = lay.gguf_file.size() > i && !lay.gguf_file[i].empty() ? dir + lay.gguf_file[i]
                                                                                             : gguf_;
             auto it = index.find(path);
@@ -243,15 +259,20 @@ void FileExpertSource::verify_blob(int64_t layer, int64_t expert, const uint8_t*
     // moment (counted, no verdict).  A MISMATCH is reported only when both buffered reads agree
     // with each other and differ from what read_direct delivered - that cannot be our buffer.
     thread_local std::vector<uint8_t> tmp, tmp2;
+    if ((size_t) layer >= layer_blob_bytes_.size()) return;
     const uint64_t blob = layer_blob_bytes_[(size_t) layer];
     verify_blob_n_.fetch_add(1, std::memory_order_relaxed);
     uint64_t at = 0;
     for (int r = 0; r < 3; ++r) {
         const size_t i = (size_t) (3 * layer + r);
+        if (i >= role_file_.size() || i >= role_bytes_.size() || i >= role_ptr_.size()) return;
         const size_t fi = (size_t) role_file_[i];
-        if (fi >= paths_.size()) return;   // not a mapped-GGUF pack
+        if (fi >= paths_.size() || fi >= maps_.size()) return;   // not a mapped-GGUF pack
         const uint64_t per = role_bytes_[i];
-        const uint64_t off = (uint64_t) (role_ptr_[i] - maps_[fi].base) + (uint64_t) expert * per;
+        if (per > blob - at) return;
+        const uint64_t off = (uint64_t) (reinterpret_cast<uintptr_t>(role_ptr_[i]) -
+                                         reinterpret_cast<uintptr_t>(maps_[fi].base)) +
+                             (uint64_t) expert * per;
         if (tmp.size() < (size_t) per) { tmp.resize((size_t) per); tmp2.resize((size_t) per); }
         std::memset(tmp.data(), 0, (size_t) per);
         std::memset(tmp2.data(), 0, (size_t) per);
@@ -342,8 +363,7 @@ void FileExpertSource::verify_blob(int64_t layer, int64_t expert, const uint8_t*
                 // v3 arbitration at the moment of a confirmed mismatch: map the same span through the
                 // memory manager (an independent channel; the view is created and closed here so the
                 // engine's unmapped direct state is untouched the rest of the time) and give a verdict.
-                if (verify_arb_n_.load(std::memory_order_relaxed) < 50) {
-                    verify_arb_n_.fetch_add(1, std::memory_order_relaxed);
+                if (verify_arb_n_.fetch_add(1, std::memory_order_relaxed) < 50) {
                     auto first_diff = [](const uint8_t* x, const uint8_t* y, uint64_t n) {
                         for (uint64_t i = 0; i < n; ++i)
                             if (x[i] != y[i]) return i;
@@ -453,7 +473,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
     }
     const size_t n_stage = stage_buf_.size();
     v = n_stage;
-    uint64_t oldest = std::numeric_limits<uint64_t>::max();
+    uint64_t oldest = (std::numeric_limits<uint64_t>::max)();
     const auto* const busy = stage_busy_.data();
     const uint64_t* const ep = stage_epoch_.data();
     const uint64_t* const used = stage_used_.data();
@@ -466,7 +486,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         }
     }
     if (v == n_stage) {
-        if (stage_blob_ == 0) return false;   // no buffer size is known: a zero-byte buffer would be a blob-sized overrun
+        if (stage_blob_ == 0 || stage_blob_ > (std::numeric_limits<size_t>::max)()) return false;   // no valid buffer size
         // Pinned, where the driver allows: a stage buffer is the source of the cache fill's cudaMemcpyAsync,
         // and a pageable source is staged through the driver's bounce buffer - an extra copy at a fraction of
         // the transfer rate, on the calling thread.  A failure falls back to pageable for this buffer.
@@ -482,7 +502,8 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         bool want_pin = pin_mode != 0;
         if (pin_mode < 0) {
             uint64_t avail = 0;
-            want_pin = STAGE_PIN_DEFAULT && available_memory_bytes(avail) && avail >= (uint64_t) stage_blob_ + kStagePinFloor;
+            want_pin = STAGE_PIN_DEFAULT && available_memory_bytes(avail) &&
+                       avail >= kStagePinFloor && avail - kStagePinFloor >= (uint64_t) stage_blob_;
         }
         void* p = nullptr;
         cudaError_t pin_err = cudaSuccess;
@@ -518,18 +539,20 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
 #endif
         }
         if (raw == nullptr) return false;
+        const size_t want_cap = stage_buf_.empty() ? 64u : (n_stage + 1u);
+        if (stage_buf_.capacity() < want_cap) stage_buf_.reserve(want_cap);
+        if (stage_ev_.capacity() < want_cap) stage_ev_.reserve(want_cap);
+        if (stage_ev_live_.capacity() < want_cap) stage_ev_live_.reserve(want_cap);
+        if (stage_key_.capacity() < want_cap) stage_key_.reserve(want_cap);
+        if (stage_epoch_.capacity() < want_cap) stage_epoch_.reserve(want_cap);
+        if (stage_used_.capacity() < want_cap) stage_used_.reserve(want_cap);
+        if (stage_busy_.capacity() < want_cap) stage_busy_.reserve(want_cap);
+        if (stage_pf_.capacity() < want_cap) stage_pf_.reserve(want_cap);
         if (stage_buf_.empty()) {
-            stage_buf_.reserve(64);
-            stage_ev_.reserve(64);
-            stage_ev_live_.reserve(64);
-            stage_key_.reserve(64);
-            stage_epoch_.reserve(64);
-            stage_used_.reserve(64);
-            stage_busy_.reserve(64);
-            stage_pf_.reserve(64);
             stage_of_.reserve(64);
             stage_idx_.reserve(64);
         }
+        stage_idx_.reserve(n_stage + 1u);
         stage_buf_.emplace_back(raw, StageBufFree{pinned});
         stage_idx_[raw] = stage_buf_.size() - 1;
         stage_ev_.push_back(nullptr);
@@ -559,15 +582,21 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         // last copy queued out of it (note_async_read) has finished.  Rare: the pool is sized so that a buffer asked
         // for has long been consumed; a wait here means the stream is more than a pool behind.
         if (v < stage_ev_live_.size() && stage_ev_live_[v]) {
-            stage_ev_live_[v] = 0;
             if (stage_ev_[v] != nullptr) {
                 const cudaError_t qrc = cudaEventQuery((cudaEvent_t) stage_ev_[v]);
                 if (qrc == cudaErrorNotReady) {
                     stage_fence_waits_.fetch_add(1, std::memory_order_relaxed);
-                    (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[v]);
+                    const cudaError_t src = cudaEventSynchronize((cudaEvent_t) stage_ev_[v]);
+                    if (src != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        return false;
+                    }
+                } else if (qrc != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
                 }
-                if (qrc != cudaSuccess) (void) cudaGetLastError();
             }
+            stage_ev_live_[v] = 0;
         }
     }
     stage_key_[v] = key;
@@ -626,8 +655,9 @@ uint64_t gate_cache_room() {
         if (read_small_file(path, buf, sizeof buf) == 0) return false;
         if (std::strncmp(buf, "max", 3) == 0) return false;
         char* end = nullptr;
+        errno = 0;
         v = std::strtoull(buf, &end, 10);
-        return end != buf && v > 0;
+        return errno == 0 && end != buf && v > 0;
     };
     static const std::string rel = [] {
         std::string out;
@@ -638,7 +668,7 @@ uint64_t gate_cache_room() {
         return out;
     }();
     uint64_t best = 0;
-    if (!rel.empty()) {
+    if (!rel.empty() && rel[0] == '/') {
         const std::string base = "/sys/fs/cgroup";
         std::string pbuf;
         pbuf.reserve(base.size() + rel.size() + 24);
@@ -676,7 +706,8 @@ uint64_t gate_cache_room() {
             }
             if (at_len == 0 || (at_len == 1 && rel[0] == '/')) break;
             const size_t cut = rel.find_last_of('/', at_len - 1);
-            at_len = (cut == 0 || cut == std::string::npos) ? 1 : cut;
+            if (cut == std::string::npos) break;
+            at_len = (cut == 0) ? 1 : cut;
         }
     }
     if (best > 0) return best;
@@ -685,8 +716,9 @@ uint64_t gate_cache_room() {
     if (mgot == 0) return 0;
     if (const char* pos = std::strstr(mbuf, "MemAvailable:")) {
         char* end = nullptr;
+        errno = 0;
         const uint64_t kb = std::strtoull(pos + 13, &end, 10);
-        if (end != pos + 13) return kb << 10;
+        if (errno == 0 && end != pos + 13 && kb <= ((std::numeric_limits<uint64_t>::max)() >> 10)) return kb << 10;
     }
     return detail::meminfo_bytes(std::string(mbuf, (size_t) mgot), "MemAvailable");
 #else
@@ -742,7 +774,7 @@ bool FileExpertSource::fill_stage(size_t v, int64_t layer, int64_t expert, uint8
 
 void FileExpertSource::publish_stage(size_t v, int64_t layer, bool ok, double us) {
     file_us_.fetch_add((uint64_t) us, std::memory_order_relaxed);
-    if (ok) {
+    if (ok && layer >= 0 && (size_t) layer < layer_blob_bytes_.size()) {
         file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
         file_blob_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
     }
@@ -769,14 +801,14 @@ void FileExpertSource::note_async_read(const uint8_t* blob, void* stream) {
         cudaEvent_t ev = nullptr;
         if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
             (void) cudaGetLastError();
-            (void) cudaStreamSynchronize((cudaStream_t) stream);   // no event: wait for the copy itself
+            if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) (void) cudaGetLastError();   // no event: wait for the copy itself
             return;
         }
         stage_ev_[v] = ev;
     }
     if (cudaEventRecord((cudaEvent_t) stage_ev_[v], (cudaStream_t) stream) != cudaSuccess) {
         (void) cudaGetLastError();
-        (void) cudaStreamSynchronize((cudaStream_t) stream);
+        if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) (void) cudaGetLastError();
         return;
     }
     stage_ev_live_[v] = 1;

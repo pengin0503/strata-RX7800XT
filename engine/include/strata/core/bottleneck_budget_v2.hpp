@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -131,11 +132,11 @@ inline BottleneckKind classify_dominant_bottleneck(double gddr6_ms, double cpu_m
                                                    double pcie_exposed_ms, double wddm_sync_ms,
                                                    double launch_ms) noexcept {
     const std::array<std::pair<BottleneckKind, double>, 5> comps = {{
-        {BottleneckKind::Gddr6Bandwidth, gddr6_ms},
-        {BottleneckKind::CpuMissStall, cpu_miss_ms},
-        {BottleneckKind::PciePrefetchExposed, pcie_exposed_ms},
-        {BottleneckKind::WddmMailboxSync, wddm_sync_ms},
-        {BottleneckKind::LaunchOverhead, launch_ms},
+        {BottleneckKind::Gddr6Bandwidth, non_negative(gddr6_ms)},
+        {BottleneckKind::CpuMissStall, non_negative(cpu_miss_ms)},
+        {BottleneckKind::PciePrefetchExposed, non_negative(pcie_exposed_ms)},
+        {BottleneckKind::WddmMailboxSync, non_negative(wddm_sync_ms)},
+        {BottleneckKind::LaunchOverhead, non_negative(launch_ms)},
     }};
     auto best = comps[0];
     for (std::size_t i = 1; i < comps.size(); ++i) {
@@ -175,10 +176,14 @@ inline StageBudgetV2Report evaluate_stage_budget_v2(const StageBudgetV2Input& in
     out.launch_overhead_ms = detail::non_negative(in.launch_overhead_ms);
     out.total_ms = out.component_sum_ms();
 
-    if (out.total_ms > 0.0) {
-        out.mtp_off_tok_s = 1000.0 / out.total_ms;
-        out.mtp_on_tok_s = out.mtp_off_tok_s * detail::positive_or_floor(in.mtp_speedup, 1.0);
-        out.ceiling_pct = (((active_gb / peak_gbps) * 1000.0) / out.total_ms) * 100.0;
+    if (std::isfinite(out.total_ms) && out.total_ms > 0.0) {
+        const double off_tok_s = 1000.0 / out.total_ms;
+        out.mtp_off_tok_s = std::isfinite(off_tok_s) ? off_tok_s : 0.0;
+        const double on_tok_s = out.mtp_off_tok_s * detail::positive_or_floor(in.mtp_speedup, 1.0);
+        out.mtp_on_tok_s = std::isfinite(on_tok_s) ? on_tok_s : 0.0;
+        const double ideal_ms = (active_gb / peak_gbps) * 1000.0;
+        const double ceil_pct = std::isfinite(ideal_ms) ? (ideal_ms / out.total_ms) * 100.0 : 0.0;
+        out.ceiling_pct = std::isfinite(ceil_pct) ? ceil_pct : 0.0;
     }
 
     out.dominant_bottleneck = detail::classify_dominant_bottleneck(

@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -105,9 +107,9 @@ int run_format(int fmt) {
                 !ck(cudaMalloc(&st, bytes), "stage") || !ck(cudaMalloc(&sl, bytes), "slots") || !ck(cudaMalloc(&bk, bytes), "back"))
                 return 2;
             std::memset(h, 0, bytes);
-            ck(cudaMemset(st, 0xA5, bytes), "stage junk");
-            ck(cudaMemset(sl, 0x5A, bytes), "slots junk");
-            ck(cudaMemset(bk, 0x00, bytes), "back zero");
+            if (!ck(cudaMemset(st, 0xA5, bytes), "stage junk") ||
+                !ck(cudaMemset(sl, 0x5A, bytes), "slots junk") ||
+                !ck(cudaMemset(bk, 0x00, bytes), "back zero")) return 2;
             host[w].a.push_back(h); host_dev[w].a.push_back(hd_ptr); stage[w].a.push_back(st); slots[w].a.push_back(sl);
             back[w].a.push_back(bk);
         }
@@ -127,8 +129,8 @@ int run_format(int fmt) {
         std::vector<float> K((size_t) (T * nkv * hd)), V(K.size());
         for (auto& x : K) x = nd(rng) * 3.0f;
         for (auto& x : V) x = nd(rng) * 3.0f;
-        ck(cudaMemcpy(dK, K.data(), K.size() * 4, cudaMemcpyHostToDevice), "K up");
-        ck(cudaMemcpy(dV, V.data(), V.size() * 4, cudaMemcpyHostToDevice), "V up");
+        if (!ck(cudaMemcpy(dK, K.data(), K.size() * 4, cudaMemcpyHostToDevice), "K up") ||
+            !ck(cudaMemcpy(dV, V.data(), V.size() * 4, cudaMemcpyHostToDevice), "V up")) return 2;
         // the uploads and the junk fills run on the legacy stream, which the two non-blocking streams do not wait for
         if (!ck(cudaDeviceSynchronize(), "uploads")) return 2;
         for (int w = 0; w < 2; ++w) {
@@ -144,11 +146,11 @@ int run_format(int fmt) {
                                            cs, host_w, &sp);
             if (w == 1) k::kv_unstage_to_host(as_attn(stage[w], fmt), hp, fmt, p0 / ps, (end + ps - 1) / ps, s, cs);
             // a reader on another stream, ordered only by an event recorded right after the append's calls
-            ck(cudaEventRecord(ev, cs), "event record");
-            ck(cudaStreamWaitEvent(rd, ev, 0), "reader wait");
+            if (!ck(cudaEventRecord(ev, cs), "event record") ||
+                !ck(cudaStreamWaitEvent(rd, ev, 0), "reader wait")) return 2;
             for (int i = 0; i < na; ++i) {
                 const size_t bytes = (size_t) ((end + ps - 1) / ps) * nkv * ps * arrs[(size_t) i].row;
-                ck(cudaMemcpyAsync(back[w].a[(size_t) i], host_dev[w].a[(size_t) i], bytes, cudaMemcpyDefault, rd), "read back");
+                if (!ck(cudaMemcpyAsync(back[w].a[(size_t) i], host_dev[w].a[(size_t) i], bytes, cudaMemcpyDefault, rd), "read back")) return 2;
             }
             if (!ck(cudaStreamSynchronize(rd), "reader sync")) return 2;
         }
@@ -158,8 +160,8 @@ int run_format(int fmt) {
         for (int i = 0; i < na; ++i) {
             const size_t rb = arrs[(size_t) i].row, bytes = (size_t) rows * rb;
             b0.resize(bytes); b1.resize(bytes);
-            ck(cudaMemcpy(b0.data(), back[0].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "back0");
-            ck(cudaMemcpy(b1.data(), back[1].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "back1");
+            if (!ck(cudaMemcpy(b0.data(), back[0].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "back0") ||
+                !ck(cudaMemcpy(b1.data(), back[1].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "back1")) return 2;
             int64_t d_host = 0, d_back = 0, d_zero = 0;
             for (int64_t pos = 0; pos < end; ++pos)
                 for (int64_t h = 0; h < nkv; ++h) {
@@ -171,8 +173,8 @@ int run_format(int fmt) {
                     for (size_t j = 0; j < rb; ++j) zero = zero && host[1].a[(size_t) i][r + j] == 0;
                     if (zero) ++d_zero;
                 }
-            ck(cudaMemcpy(b0.data(), slots[0].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "slots0");
-            ck(cudaMemcpy(b1.data(), slots[1].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "slots1");
+            if (!ck(cudaMemcpy(b0.data(), slots[0].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "slots0") ||
+                !ck(cudaMemcpy(b1.data(), slots[1].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "slots1")) return 2;
             const bool slots_eq = std::memcmp(b0.data(), b1.data(), bytes) == 0;
             const bool ok = d_host == 0 && d_back == 0 && d_zero == 0 && slots_eq;
             std::printf("%s chunk p0 %lld T %lld array %d: host rows differing %lld, read-back rows differing %lld, "
@@ -195,16 +197,26 @@ int run_format(int fmt) {
 
 int main(int argc, char** argv) {
     int dev = 0;
-    for (int i = 1; i + 1 < argc; ++i)
-        if (std::string(argv[i]) == "--device") dev = std::atoi(argv[i + 1]);
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--device") {
+            errno = 0;
+            char* end = nullptr;
+            const long v = std::strtol(argv[i + 1], &end, 10);
+            if (end == argv[i + 1] || *end != '\0' || errno == ERANGE || v < 0 || v > INT_MAX) {
+                std::fprintf(stderr, "kv_host_dma_parity: invalid --device '%s'\n", argv[i + 1]);
+                return 2;
+            }
+            dev = static_cast<int>(v);
+        }
+    }
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n <= dev) {
+    if (cudaGetDeviceCount(&n) != cudaSuccess || dev < 0 || n <= dev) {
         std::printf("kv_host_dma_parity: no GPU: skipped\n");
         return 77;
     }
     if (!ck(cudaSetDevice(dev), "device")) return 2;
     cudaDeviceProp p{};
-    cudaGetDeviceProperties(&p, dev);
+    if (!ck(cudaGetDeviceProperties(&p, dev), "device properties")) return 2;
     std::printf("kv_host_dma_parity: device %d %s (sm_%d%d)\n", dev, p.name, p.major, p.minor);
     int rc = 0;
     for (int fmt : {(int) k::kKvF16, (int) k::kKvInt8, (int) k::kKvQ4}) {

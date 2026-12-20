@@ -663,8 +663,9 @@ void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
         };
         const __m512i s01 = _mm512_add_epi32(q16(x0, 0), q16(x1, 16));
         const __m512i s23 = _mm512_add_epi32(q16(x2, 32), q16(x3, 48));
+        const float s = d * static_cast<float>(_mm512_reduce_add_epi32(_mm512_add_epi32(s01, s23)));
         out[b].d = d;
-        out[b].s = d * static_cast<float>(_mm512_reduce_add_epi32(_mm512_add_epi32(s01, s23)));
+        out[b].s = std::isfinite(s) ? s : 0.0f;
     }
 #elif defined(STRATA_SK_AVX2)
     const __m256 amask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
@@ -716,8 +717,9 @@ void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
             const __m128i hi = _mm_unpacklo_epi32(p2, p3);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(out[b].qs + k * 8), _mm_unpacklo_epi64(lo, hi));
         }
+        const float s = d * static_cast<float>(hsum_epi32_avx2(_mm256_add_epi32(sum0, sum1)));
         out[b].d = d;
-        out[b].s = d * static_cast<float>(hsum_epi32_avx2(_mm256_add_epi32(sum0, sum1)));
+        out[b].s = std::isfinite(s) ? s : 0.0f;
     }
 #else
     for (size_t b = 0; b < nb; ++b) {
@@ -741,8 +743,9 @@ void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
             out[b].qs[i] = static_cast<int8_t>(v);
             sum += v;
         }
+        const float s = d * static_cast<float>(sum);
         out[b].d = d;
-        out[b].s = d * static_cast<float>(sum);
+        out[b].s = std::isfinite(s) ? s : 0.0f;
     }
 #endif
 }

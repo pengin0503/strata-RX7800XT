@@ -36,7 +36,10 @@ native_shared_q8_swiglu_kernel(const Q80Block* wg, const Q80Block* wu,
     }
     g = warp_sum(g);
     u = warp_sum(u);
-    if (lane == 0) product[row] = __fmul_rn(__fdividef(g, __fadd_rn(1.0f, __expf(-g))), u);
+    if (lane == 0) {
+        const float sg = isfinite(g) ? __fdividef(g, __fadd_rn(1.0f, __expf(-g))) : (isnan(g) ? g : (g > 0.0f ? g : 0.0f));
+        product[row] = __fmul_rn(sg, u);
+    }
 }
 
 // Strong measured control: STRATA_Q8_WAVE=1's BPR=64, T=1, R=1
@@ -69,7 +72,10 @@ native_shared_q8_wave_swiglu_kernel(const Q80Block* wg, const Q80Block* wu,
     }
     g = warp_sum(g);
     u = warp_sum(u);
-    if (lane == 0) product[row] = __fmul_rn(__fdividef(g, __fadd_rn(1.0f, __expf(-g))), u);
+    if (lane == 0) {
+        const float sg = isfinite(g) ? __fdividef(g, __fadd_rn(1.0f, __expf(-g))) : (isnan(g) ? g : (g > 0.0f ? g : 0.0f));
+        product[row] = __fmul_rn(sg, u);
+    }
 }
 
 } // namespace

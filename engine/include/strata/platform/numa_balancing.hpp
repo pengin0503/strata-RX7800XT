@@ -78,9 +78,11 @@ inline std::string keep_scanner_off() {
     int mode = -1;
     if (syscall(SYS_get_mempolicy, &mode, nullptr, 0ul, nullptr, 0ul) != 0) mode = -1;
     if (!want_local(balancing, mode, keep)) return "";
-    if (syscall(SYS_set_mempolicy, kMpolLocal, nullptr, 0ul) != 0)
+    if (syscall(SYS_set_mempolicy, kMpolLocal, nullptr, 0ul) != 0) {
+        const int err = errno;
         return std::string("strata: numa: kernel.numa_balancing is on and MPOL_LOCAL could not be set (") +
-               std::strerror(errno) + "): GPU queues can stall while the kernel scans host memory";
+               std::strerror(err) + "): GPU queues can stall while the kernel scans host memory";
+    }
     std::string line = "strata: numa: kernel.numa_balancing is on: this process uses MPOL_LOCAL (the same placement, but "
                        "the kernel no longer scans the memory the GPU reads, which stalled the GPU queues; "
                        "STRATA_NUMA_BALANCING=keep: off)";

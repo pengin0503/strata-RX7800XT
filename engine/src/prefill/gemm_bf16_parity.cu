@@ -47,19 +47,25 @@ struct Shape {
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     int dev = 0, maj = 0, min = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+    if (!ok_or(cudaGetDevice(&dev), "cudaGetDevice") ||
+        !ok_or(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev), "cc major") ||
+        !ok_or(cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev), "cc minor"))
+        return 1;
     std::printf("gemm_bf16_parity: compute capability %d.%d\n", maj, min);
 
     cudaStream_t st = nullptr;
     if (!ok_or(cudaStreamCreate(&st), "stream")) return 1;
     strata::prefill::Gemm gemm;
     std::string err;
-    if (!gemm.init(st, 0, err)) { std::printf("FAIL: %s\n", err.c_str()); return 1; }
+    if (!gemm.init(st, 0, err)) { std::printf("FAIL: %s\n", err.c_str()); (void) cudaStreamDestroy(st); return 1; }
     cublasHandle_t h = nullptr;
-    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) { std::printf("FAIL: cublasCreate\n"); return 1; }
-    cublasSetStream(h, st);
+    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) { std::printf("FAIL: cublasCreate\n"); (void) cudaStreamDestroy(st); return 1; }
+    if (cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) {
+        std::printf("FAIL: cublasSetStream\n");
+        (void) cublasDestroy(h);
+        (void) cudaStreamDestroy(st);
+        return 1;
+    }
 
     const Shape shapes[] = {
         {4096, 320, 10240, 0, "hc down (activations sliced)"},
@@ -85,15 +91,26 @@ int main(int argc, char** argv) {
         uint16_t *dx = nullptr, *dxlo = nullptr, *dw = nullptr;
         float *dy = nullptr, *dr = nullptr;
         const size_t ybytes = (size_t) (s.T * ldy) * 4;
+        auto cleanup_shape = [&] {
+            (void) cudaFree(dx); (void) cudaFree(dxlo); (void) cudaFree(dw); (void) cudaFree(dy); (void) cudaFree(dr);
+        };
+        auto cleanup_all = [&] {
+            cleanup_shape();
+            (void) cublasDestroy(h);
+            (void) cudaStreamDestroy(st);
+        };
         bool ok = ok_or(cudaMalloc((void**) &dx, x.size() * 2), "x") && ok_or(cudaMalloc((void**) &dxlo, x.size() * 2), "xlo") &&
                   ok_or(cudaMalloc((void**) &dw, w.size() * 2), "w") && ok_or(cudaMalloc((void**) &dy, ybytes), "y") &&
                   ok_or(cudaMalloc((void**) &dr, ybytes), "ref");
-        if (!ok) return 1;
-        cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice);
-        cudaMemcpy(dxlo, xlo.data(), xlo.size() * 2, cudaMemcpyHostToDevice);
-        cudaMemcpy(dw, w.data(), w.size() * 2, cudaMemcpyHostToDevice);
-        cudaMemset(dy, 0, ybytes);
-        cudaMemset(dr, 0, ybytes);
+        if (!ok) { cleanup_all(); return 1; }
+        if (!ok_or(cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "copy x") ||
+            !ok_or(cudaMemcpy(dxlo, xlo.data(), xlo.size() * 2, cudaMemcpyHostToDevice), "copy xlo") ||
+            !ok_or(cudaMemcpy(dw, w.data(), w.size() * 2, cudaMemcpyHostToDevice), "copy w") ||
+            !ok_or(cudaMemset(dy, 0, ybytes), "zero y") ||
+            !ok_or(cudaMemset(dr, 0, ybytes), "zero ref")) {
+            cleanup_all();
+            return 1;
+        }
 
         // the product under test: X . W^T, then the low part added with beta = 1
         gemm.bf16(dx, dw, dy, s.T, s.N, s.K, ldy);
@@ -107,18 +124,22 @@ int main(int argc, char** argv) {
         };
         if (ref(dx, zero) != CUBLAS_STATUS_SUCCESS || ref(dxlo, one) != CUBLAS_STATUS_SUCCESS) {
             std::printf("FAIL: reference cublasGemmEx\n");
+            cleanup_all();
             return 1;
         }
-        if (!ok_or(cudaStreamSynchronize(st), "sync")) return 1;
+        if (!ok_or(cudaStreamSynchronize(st), "sync")) { cleanup_all(); return 1; }
         std::vector<float> y((size_t) (s.T * ldy)), r(y.size());
-        cudaMemcpy(y.data(), dy, ybytes, cudaMemcpyDeviceToHost);
-        cudaMemcpy(r.data(), dr, ybytes, cudaMemcpyDeviceToHost);
+        if (!ok_or(cudaMemcpy(y.data(), dy, ybytes, cudaMemcpyDeviceToHost), "download y") ||
+            !ok_or(cudaMemcpy(r.data(), dr, ybytes, cudaMemcpyDeviceToHost), "download ref")) {
+            cleanup_all();
+            return 1;
+        }
         double worst = 0.0, mag = 1e-30;
         int bad = 0;
         for (int64_t t = 0; t < s.T; ++t)
             for (int64_t c = 0; c < s.N; ++c) {
                 const float a = y[(size_t) (t * ldy + c)], b = r[(size_t) (t * ldy + c)];
-                if (!std::isfinite(a)) ++bad;
+                if (!std::isfinite(a) || !std::isfinite(b)) ++bad;
                 worst = std::max(worst, (double) std::fabs(a - b));
                 mag = std::max(mag, (double) std::fabs(b));
             }
@@ -135,10 +156,10 @@ int main(int argc, char** argv) {
         if (bench) {
             auto time = [&](auto&& f) {
                 for (int i = 0; i < 3; ++i) f();
-                cudaStreamSynchronize(st);
+                (void) ok_or(cudaStreamSynchronize(st), "bench warmup sync");
                 const auto t0 = std::chrono::steady_clock::now();
                 for (int i = 0; i < 20; ++i) f();
-                cudaStreamSynchronize(st);
+                (void) ok_or(cudaStreamSynchronize(st), "bench sync");
                 return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20;
             };
             const double us_gemm = time([&] { gemm.bf16(dx, dw, dy, s.T, s.N, s.K, ldy); });

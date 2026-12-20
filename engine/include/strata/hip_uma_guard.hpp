@@ -4,6 +4,7 @@
 // MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors.
 #pragma once
 
+#include <limits>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -90,7 +91,6 @@ inline HostMemInfo query_host_memory() noexcept {
                      std::sscanf(ln, "SUnreclaim: %llu kB", &v) == 1 ||
                      std::sscanf(ln, "KernelStack: %llu kB", &v) == 1 ||
                      std::sscanf(ln, "PageTables: %llu kB", &v) == 1 ||
-                     std::sscanf(ln, "Mlocked: %llu kB", &v) == 1 ||
                      std::sscanf(ln, "Percpu: %llu kB", &v) == 1 ||
                      std::sscanf(ln, "VmallocUsed: %llu kB", &v) == 1 ||
                      std::sscanf(ln, "GPUActive: %llu kB", &v) == 1) {
@@ -134,8 +134,10 @@ inline HostMemInfo query_host_memory() noexcept {
             }
             const unsigned long long non_file = cur > file_cache ? cur - file_cache : 0;
             const unsigned long long margin = 4ull << 30;
-            const uint64_t cg_avail = lim > non_file + margin ? static_cast<uint64_t>(lim - non_file - margin) : 0;
-            info.total_bytes = std::min(info.total_bytes, static_cast<uint64_t>(lim));
+            const uint64_t cg_avail = (lim > margin && (lim - margin) > non_file)
+                ? static_cast<uint64_t>(lim - margin - non_file)
+                : 0;
+            info.total_bytes = (std::min)(info.total_bytes, static_cast<uint64_t>(lim));
             if (info.avail_bytes == 0 || cg_avail < info.avail_bytes) info.avail_bytes = cg_avail;
         }
     }
@@ -255,13 +257,16 @@ struct GpuBuffer {
 inline hipError_t alloc_gpu_buffer(GpuBuffer& buf, size_t bytes, bool is_uma, bool prefer_uma_coherent = false) noexcept {
     buf = GpuBuffer{};
     if (bytes == 0) return hipSuccess;
+    if (bytes > (std::numeric_limits<size_t>::max)() - 4095ull) return hipErrorOutOfMemory;
     const size_t al_bytes = (bytes + 4095ull) & ~4095ull;
 
     bool use_uma_host = prefer_uma_coherent;
     if (is_uma && !use_uma_host) {
-        if (const char* e = std::getenv("STRATA_UMA_COHERENT")) {
-            if (std::atoi(e) != 0) use_uma_host = true;
-        }
+        static const bool env_uma_coherent = []() noexcept {
+            const char* e = std::getenv("STRATA_UMA_COHERENT");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        if (env_uma_coherent) use_uma_host = true;
     }
     if (is_uma && !use_uma_host) {
         size_t fr = 0, tot = 0;
@@ -269,7 +274,7 @@ inline hipError_t alloc_gpu_buffer(GpuBuffer& buf, size_t bytes, bool is_uma, bo
             // Leave >= 256 MiB carveout headroom; if carveout is smaller (e.g. 512 MiB - 4 GiB BIOS carveout on 780M / 890M),
             // route straight to coherent mapped GTT memory so we never fail with OOM or thrash carveout!
             const size_t headroom = 256ull << 20;
-            if (al_bytes + headroom > fr) {
+            if (al_bytes > fr || (fr - al_bytes) < headroom) {
                 use_uma_host = true;
             }
         }
@@ -284,8 +289,8 @@ inline hipError_t alloc_gpu_buffer(GpuBuffer& buf, size_t bytes, bool is_uma, bo
             buf.host_mapped = false;
             return hipSuccess;
         }
-        (void)hipGetLastError();
         if (!is_uma) return err;
+        (void)hipGetLastError();
         // On UMA/iGPU, hipMalloc OOM falls back automatically to coherent host-mapped GTT!
     }
 

@@ -4,6 +4,7 @@
 // `dot_ref` is the Generic scalar reference of every format.  A kernel is only returned when the CPU can run it.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "strata/quant/isa.hpp"
@@ -17,7 +18,7 @@ using DotFn = void (*)(int n, float* s, const void* w, const void* a);
 
 /// 4-row shared-activation dot: computes out[r] = dot(w_base + r * row_bytes, a) for r in 0..3 with bit-exact Arith::Avx2 sums,
 /// amortizing activation loads and bias sums 4x via AVX-512 VNNI VPDPBUSD.
-using DotX4Fn = void (*)(int n, float out[4], const void* w_base, size_t row_bytes, const void* a);
+using DotX4Fn = void (*)(int n, float out[4], const void* w_base, std::size_t row_bytes, const void* a);
 
 struct DotKernel {
     DotFn fn = nullptr;

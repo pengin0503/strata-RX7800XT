@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <string_view>
 
@@ -70,6 +69,7 @@ inline bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
 }
 
 // Dynamic runtime env flag parser (default OFF; NEVER static-const cached).
+// Caller contract: std::getenv is not synchronized against concurrent setenv/unsetenv.
 // Accepts "1", "true", "on", "yes" (case-insensitive, trimmed).
 inline bool env_flag_enabled(const char* name) noexcept {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
@@ -93,6 +93,7 @@ inline bool env_flag_enabled(const char* name) noexcept {
 
 // Dynamic runtime env flag explicit-false detector (for fail-closed default-ON guards
 // like STRATA_ZERO_SSD_PASS and STRATA_GDN_LINEAR_ONLY).
+// Caller contract: std::getenv is not synchronized against concurrent setenv/unsetenv.
 inline bool env_flag_explicitly_disabled(const char* name) noexcept {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
   (void)name;

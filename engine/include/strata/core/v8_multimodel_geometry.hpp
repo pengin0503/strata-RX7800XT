@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace strata {
 namespace core {
@@ -90,7 +91,7 @@ struct LayerKVSpec {
     int32_t qsa_budget_tokens = 0;      // 2048 for Qwen4 QSA
 
     double bytes_per_token(KvQuantFormat fmt) const {
-        if (kind == LayerAttnKind::GDN_LINEAR || kv_source_layer >= 0) {
+        if (kind == LayerAttnKind::GDN_LINEAR || kv_source_layer >= 0 || head_dim <= 0 || n_kv_heads <= 0) {
             return 0.0;
         }
         double base = kv_bytes_per_tok_head_d256(fmt) * (static_cast<double>(head_dim) / 256.0);
@@ -102,12 +103,12 @@ struct LayerKVSpec {
     }
 
     double kv_bytes_for_context(int64_t ctx_tokens, KvQuantFormat fmt) const {
-        if (kind == LayerAttnKind::GDN_LINEAR || kv_source_layer >= 0) {
+        if (kind == LayerAttnKind::GDN_LINEAR || kv_source_layer >= 0 || ctx_tokens <= 0) {
             return 0.0;
         }
         int64_t effective_tokens = ctx_tokens;
         if (kind == LayerAttnKind::SLIDING_WINDOW && sliding_window > 0) {
-            effective_tokens = std::min<int64_t>(ctx_tokens, sliding_window);
+            effective_tokens = (std::min<int64_t>)(ctx_tokens, sliding_window);
         }
         return static_cast<double>(effective_tokens) * bytes_per_token(fmt);
     }
@@ -123,7 +124,9 @@ struct StaticLookupTierSpec {
 
     double ram_gib() const {
         if (!enabled || param_count_millions == 0) return 0.0;
-        double eff_bits = std::max(bits_per_param, static_cast<double>(min_safe_bits));
+        const double min_b = static_cast<double>((std::max)(0, min_safe_bits));
+        const double safe_bits = std::isfinite(bits_per_param) ? bits_per_param : min_b;
+        double eff_bits = (std::max)(safe_bits, min_b);
         double bytes = static_cast<double>(param_count_millions) * 1e6 * (eff_bits / 8.0);
         return bytes / (1024.0 * 1024.0 * 1024.0);
     }
@@ -141,15 +144,22 @@ struct BlockFFNSpec {
 
     // Safe split-K buffer slot count (Strata #4843: avoids n_expert == 0 division/undersize bug)
     int32_t safe_split_k_slots() const {
-        return std::max(n_expert + 1, std::max(ssm_v_heads, 1));
+        const int64_t exp_plus = static_cast<int64_t>(n_expert) + 1;
+        const int64_t best = (std::max)(exp_plus, (std::max)(static_cast<int64_t>(ssm_v_heads), int64_t{1}));
+        const int64_t hi = static_cast<int64_t>((std::numeric_limits<int32_t>::max)());
+        return static_cast<int32_t>((std::min)(best, hi));
     }
 
     bool is_dense() const { return n_expert == 0; }
 
     int32_t effective_ffn_width(bool is_shared_kv_layer) const {
-        return (use_double_wide_mlp && is_shared_kv_layer)
-                   ? (intermediate_size * 2)
-                   : intermediate_size;
+        if (use_double_wide_mlp && is_shared_kv_layer) {
+            const int64_t doubled = static_cast<int64_t>(intermediate_size) * 2;
+            const int64_t hi = static_cast<int64_t>((std::numeric_limits<int32_t>::max)());
+            const int64_t lo = static_cast<int64_t>((std::numeric_limits<int32_t>::min)());
+            return static_cast<int32_t>((std::min)(hi, (std::max)(lo, doubled)));
+        }
+        return intermediate_size;
     }
 };
 
@@ -159,7 +169,7 @@ struct OutputLogitOp {
     bool  qkv_rmsnorm_unit_scale = false;  // true for Gemma 4/5 (attn_scale = 1.0)
 
     void apply_inplace(float* logits, size_t n) const {
-        if (final_logit_softcapping <= 0.0f || logits == nullptr || n == 0) {
+        if (!std::isfinite(final_logit_softcapping) || final_logit_softcapping <= 0.0f || logits == nullptr || n == 0) {
             return;
         }
         const float cap = final_logit_softcapping;
@@ -182,7 +192,7 @@ struct Gfx1101KernelPlan {
     // #30190: gqa_tok = max(1, Br / gqa_ratio) packs verify tokens + GQA heads into 16x16 WMMA
     int32_t folded_verify_tokens_per_tile() const {
         if (gqa_ratio <= 0) return 1;
-        return std::max(1, gqa_token_fold_br / gqa_ratio);
+        return (std::max)(1, gqa_token_fold_br / gqa_ratio);
     }
 
     // Reject FP8 weight quant on gfx1101 (no native FP8 WMMA -> Q8_0 strictly faster)
@@ -216,8 +226,9 @@ struct MultiModelProfile {
     bool                 has_mtp;
 
     double total_kv_gib(int64_t ctx_tokens, KvQuantFormat fmt) const {
-        int32_t active_global = std::max(0, n_global_or_qsa_layers);
-        int32_t active_swa = std::max(0, n_swa_layers - n_kv_shared_layers);
+        const int64_t active_global = (std::max)(int64_t{0}, static_cast<int64_t>(n_global_or_qsa_layers));
+        const int64_t shared_clamped = (std::max)(int64_t{0}, static_cast<int64_t>(n_kv_shared_layers));
+        const int64_t active_swa = (std::max)(int64_t{0}, static_cast<int64_t>(n_swa_layers) - shared_clamped);
         double bytes = static_cast<double>(active_global) * global_kv.kv_bytes_for_context(ctx_tokens, fmt)
                      + static_cast<double>(active_swa) * local_swa_kv.kv_bytes_for_context(ctx_tokens, fmt);
         return bytes / (1024.0 * 1024.0 * 1024.0);
@@ -225,7 +236,7 @@ struct MultiModelProfile {
 
     // Estimate <1s VMM RAM-cached model switch DMA time over PCIe 4.0 x16
     static double estimate_vmm_swap_seconds(double resident_vram_gib) {
-        if (resident_vram_gib <= 0.0) return 0.0;
+        if (!std::isfinite(resident_vram_gib) || resident_vram_gib <= 0.0) return 0.0;
         const double bytes_gb = resident_vram_gib * 1.073741824;
         return bytes_gb / Rx7800XtHardwareLimits::kPcie4x16BwGbs;
     }
@@ -384,6 +395,10 @@ inline MultiModelProfile get_model_profile(ModelProfileId id) {
             p.ffn = {5376, 21504, 21504, 0, 0, 0, false};
             p.ple = {false, true, 0, 0.0, 5};
             p.logit_op = {30.0f, true};
+            break;
+        default:
+            p.name = "unknown";
+            p.gguf_arch_key = "";
             break;
     }
     return p;

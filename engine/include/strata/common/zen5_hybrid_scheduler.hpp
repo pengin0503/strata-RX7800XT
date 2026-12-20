@@ -22,6 +22,9 @@
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include "strata/common/cpu_simd_utils.hpp"
+
+#include <set>
 #include <vector>
 
 namespace strata::common {
@@ -166,23 +169,7 @@ inline constexpr Zen5AdaptiveSpinPolicy plan_zen5_adaptive_spin(bool is_win11) n
         : Zen5AdaptiveSpinPolicy{false, 4096, 256, 10, true};
 }
 
-inline void cpu_relax_pause() noexcept {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    #if defined(__GNUC__) || defined(__clang__)
-        __builtin_ia32_pause();
-    #else
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-    #endif
-#elif defined(__aarch64__) || defined(_M_ARM64)
-    #if defined(__GNUC__) || defined(__clang__)
-        __asm__ __volatile__("yield" ::: "memory");
-    #else
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-    #endif
-#else
-    std::atomic_signal_fence(std::memory_order_seq_cst);
-#endif
-}
+// cpu_relax_pause() is shared from strata/common/cpu_simd_utils.hpp (single ODR definition).
 
 // ============================================================================
 // 3. 64B cache-line aligned lock-free SPSC structures
@@ -536,6 +523,9 @@ public:
 
     void set_worker_callback(ColdTaskFn fn) {
         std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        if (running_.load(std::memory_order_acquire)) {
+            return;
+        }
         task_fn_ = std::move(fn);
     }
 
@@ -545,13 +535,29 @@ public:
             return true;
         }
         stop_requested_.store(false, std::memory_order_release);
-        running_.store(true, std::memory_order_release);
         doorbell_.reset();
 
-        workers_.reserve(num_workers_);
-        for (uint32_t w = 0; w < num_workers_; ++w) {
-            workers_.emplace_back([this, w]() { worker_loop(w); });
+        try {
+            workers_.reserve(num_workers_);
+            for (uint32_t w = 0; w < num_workers_; ++w) {
+                workers_.emplace_back([this, w]() { worker_loop(w); });
+            }
+        } catch (...) {
+            stop_requested_.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> wlk(wait_mutex_);
+                cv_.notify_all();
+            }
+            for (auto& t : workers_) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+            workers_.clear();
+            running_.store(false, std::memory_order_release);
+            throw;
         }
+        running_.store(true, std::memory_order_release);
         return true;
     }
 
@@ -563,7 +569,10 @@ public:
             }
             stop_requested_.store(true, std::memory_order_release);
             doorbell_.flag.store(1, std::memory_order_release);
-            cv_.notify_all();
+            {
+                std::lock_guard<std::mutex> wlk(wait_mutex_);
+                cv_.notify_all();
+            }
         }
         for (auto& t : workers_) {
             if (t.joinable()) {
@@ -571,6 +580,15 @@ public:
             }
         }
         workers_.clear();
+        {
+            std::lock_guard<std::mutex> pop_lock(consumer_mutex_);
+            WorkItem stale{};
+            while (ring_.try_pop(stale)) {}
+        }
+        {
+            std::lock_guard<std::mutex> seq_lk(seq_mutex_);
+            in_flight_seqs_.clear();
+        }
         running_.store(false, std::memory_order_release);
     }
 
@@ -582,10 +600,16 @@ public:
         const uint64_t seq = next_submit_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
         slot->sequence = seq;
         WorkItem item{slot, seq};
+        {
+            std::lock_guard<std::mutex> seq_lk(seq_mutex_);
+            in_flight_seqs_.insert(seq);
+        }
 
         uint32_t spins = 0;
         while (!ring_.try_push(item)) {
             if (stop_requested_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> seq_lk(seq_mutex_);
+                in_flight_seqs_.erase(seq);
                 return false;
             }
             if (spins < spin_policy_.hot_spin_iters) {
@@ -598,7 +622,10 @@ public:
 
         doorbell_.seq.store(seq, std::memory_order_release);
         doorbell_.flagA.fetch_add(1, std::memory_order_release);
-        cv_.notify_one();
+        {
+            std::lock_guard<std::mutex> wlk(wait_mutex_);
+            cv_.notify_one();
+        }
         return true;
     }
 
@@ -606,7 +633,7 @@ public:
         const uint64_t hot_limit = spin_policy_.hot_spin_iters;
         const uint64_t yield_limit = hot_limit + static_cast<uint64_t>(spin_policy_.yield_spin_iters);
         uint64_t spins = 0;
-        while (completed_seq_.load(std::memory_order_acquire) < target_seq) {
+        while (!is_sequence_complete(target_seq)) {
             if (stop_requested_.load(std::memory_order_acquire)) {
                 return false;
             }
@@ -652,7 +679,11 @@ private:
             if (popped && item.slot != nullptr) {
                 idle_spins = 0;
                 if (task_fn_) {
-                    task_fn_(*item.slot);
+                    try {
+                        task_fn_(*item.slot);
+                    } catch (...) {
+                        // Never allow callback exceptions to invoke std::terminate().
+                    }
                 }
                 doorbell_.flagB.fetch_add(1, std::memory_order_release);
                 update_completed_seq(item.sequence);
@@ -675,11 +706,31 @@ private:
         }
     }
 
+    bool is_sequence_complete(uint64_t target_seq) const {
+        if (completed_seq_.load(std::memory_order_acquire) >= target_seq) {
+            return true;
+        }
+        std::lock_guard<std::mutex> seq_lk(seq_mutex_);
+        if (completed_seq_.load(std::memory_order_acquire) >= target_seq) {
+            return true;
+        }
+        return target_seq <= next_submit_seq_.load(std::memory_order_acquire) &&
+               in_flight_seqs_.find(target_seq) == in_flight_seqs_.end();
+    }
+
     void update_completed_seq(uint64_t seq) noexcept {
-        uint64_t prev = completed_seq_.load(std::memory_order_relaxed);
-        while (prev < seq &&
-               !completed_seq_.compare_exchange_weak(
-                   prev, seq, std::memory_order_release, std::memory_order_relaxed)) {
+        try {
+            std::lock_guard<std::mutex> seq_lk(seq_mutex_);
+            in_flight_seqs_.erase(seq);
+            const uint64_t watermark = in_flight_seqs_.empty()
+                ? next_submit_seq_.load(std::memory_order_acquire)
+                : (*in_flight_seqs_.begin() - 1ULL);
+            const uint64_t prev = completed_seq_.load(std::memory_order_relaxed);
+            if (watermark > prev) {
+                completed_seq_.store(watermark, std::memory_order_release);
+            }
+        } catch (...) {
+            // Never allow noexcept completion update to terminate the worker thread.
         }
     }
 
@@ -697,6 +748,8 @@ private:
 
     std::mutex lifecycle_mutex_{};
     std::mutex consumer_mutex_{};
+    mutable std::mutex seq_mutex_{};
+    std::set<uint64_t> in_flight_seqs_{};
     std::mutex wait_mutex_{};
     std::condition_variable cv_{};
 };
@@ -772,13 +825,26 @@ public:
             (env_.zen5_cold_enabled || env_.dual_stream_enabled);
 
         const bool submitted_async = use_cold_pool && cold_pool_->submit(&slot);
+        struct AsyncWaitGuard {
+            ColdWorkerPoolHarness* pool = nullptr;
+            uint64_t seq = 0;
+            bool pending = false;
+            ~AsyncWaitGuard() {
+                if (pending && pool != nullptr) {
+                    (void)pool->wait_for_sequence(seq);
+                }
+            }
+        } wait_guard{cold_pool_, slot.sequence, submitted_async};
 
         if (gpu_shared_and_hot_fn) {
             gpu_shared_and_hot_fn(slot);
         }
 
         if (submitted_async) {
-            cold_pool_->wait_for_sequence(slot.sequence);
+            wait_guard.pending = false;
+            if (!cold_pool_->wait_for_sequence(slot.sequence)) {
+                return false;
+            }
         } else if (cold_count > 0 && cpu_cold_fallback_fn) {
             cpu_cold_fallback_fn(slot);
         }

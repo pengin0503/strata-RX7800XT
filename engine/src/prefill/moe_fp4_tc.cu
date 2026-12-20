@@ -615,8 +615,8 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
 void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
              const int32_t* src, void* ha, float* dm, void* stream) {
     if (b.e1 <= b.e0 || n <= 0) return;
-    if (n_expert <= 0 || scratch == nullptr) {
-        std::fprintf(stderr, "fp4_tc::experts: invalid n_expert=%d or null scratch\n", n_expert);
+    if (n_expert <= 0 || scratch == nullptr || xa == nullptr || src == nullptr || ha == nullptr || dm == nullptr) {
+        std::fprintf(stderr, "fp4_tc::experts: invalid n_expert=%d or null buffer\n", n_expert);
         std::exit(1);
     }
     const DevState& d = dev_state();

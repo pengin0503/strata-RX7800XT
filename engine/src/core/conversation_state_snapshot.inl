@@ -106,6 +106,9 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         captured.live = std::move(storage->back());
         storage->pop_back();
         captured.live.stage_parts.clear();
+        captured.live.used = 0;
+        captured.live.pinned = false;
+        captured.live.plan = {};
     }
     captured.live.ids = view.ids; captured.live.imgs = view.images;
     const auto p1 = maybe_now();
@@ -137,10 +140,18 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // before the vector is freed (an eviction within the copy's ~70 ms), as `pending` does for the K/V.  The join is
     // selective: a no-op once the copy has landed or another checkpoint's is in flight.
     static char kPendingSentinel = 0;
-    if (live_staged)
-        captured.live_pending = std::shared_ptr<void>(&kPendingSentinel, [dst = (const void*) captured.live.gdn.data()](void*) {
+    if (live_staged) {
+        const void* dst = captured.live.gdn.data();
+        struct LiveJoinGuard {
+            const void* dst;
+            bool armed = true;
+            ~LiveJoinGuard() { if (armed) conversation_checkpoint_join(dst); }
+        } live_guard{dst};
+        captured.live_pending = std::shared_ptr<void>(&kPendingSentinel, [dst](void*) {
             conversation_checkpoint_join(dst);
         });
+        live_guard.armed = false;
+    }
     if (!live_saved) return false;
     const auto p3 = maybe_now();
     const int64_t upto = (int64_t) view.ids.size();
@@ -170,7 +181,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                   unchanged, reused_bytes)) return false;
         if (ptr) {
             const double kt = ms(k0, Clock::now());
-            kv_sum += kt; kv_max = std::max(kv_max, kt);
+            kv_sum += kt; kv_max = (std::max)(kv_max, kt);
         }
     }
     const long kv_faults_total = ptr ? conversation_trace::thread_minflt() - kf0 : 0;
@@ -205,7 +216,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // The draft's final cell may not have been computed when the output cap was
     // reached. Refresh that page even when the main prefix continued unchanged.
     if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
-                                       std::max<int64_t>(0, unchanged - 1), reused_bytes)) return false;
+                                       (std::max<int64_t>)(0, unchanged - 1), reused_bytes)) return false;
     abandon.on = false;
     std::shared_future<int> completion;
     if (staged && !conversation_park_async_launch(completion, error)) return false;
@@ -268,14 +279,14 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (ss.max_cells < 0) return fail(error, "invalid session cells");
-    uint64_t tokens = std::min<uint64_t>(max_tokens, (uint64_t) ss.max_cells);
+    uint64_t tokens = (std::min<uint64_t>)(max_tokens, (uint64_t) ss.max_cells);
     const size_t layers = owned_qsa(ss);
     if (layers && !ss.qsa_states) return fail(error, "invalid session running-state targets");
     // Token IDs are read before individual K/V parts. A page-rounded byte
     // limit may fit one extra logical token, or a later layer may be smaller.
     const auto bound = [&](const QsaState& st) {
         if (st.max_cells < 0) return false;
-        tokens = std::min<uint64_t>(tokens, (uint64_t) st.max_cells);
+        tokens = (std::min<uint64_t>)(tokens, (uint64_t) st.max_cells);
         return true;
     };
     for (size_t j = 0; j < layers; ++j)
@@ -357,7 +368,7 @@ bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConvers
         const std::array<ConversationBuffer*, 4> buffers = {
             &layer.image->k, &layer.image->v, &layer.image->k_scale, &layer.image->v_scale};
         for (size_t i = 0; i < buffers.size(); ++i) {
-            const size_t peak = buffers[i]->allocation_peak(std::max(layer.active_bytes[i], layer.incoming_bytes[i]));
+            const size_t peak = buffers[i]->allocation_peak((std::max)(layer.active_bytes[i], layer.incoming_bytes[i]));
             if (peak == SIZE_MAX || !add(image_bytes, peak) || !add(shared, buffers[i]->bytes()))
                 return fail(error, "swap K/V byte count overflow");
         }

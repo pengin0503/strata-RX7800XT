@@ -26,6 +26,7 @@ inline std::vector<const char*> own_only_default_switches(bool hip) {
 
 /// Whether `name` is on by default in such a build on the given backend.
 inline bool own_only_switch_on(const char* name, bool hip) {
+    if (name == nullptr) return false;
     for (const char* k : own_only_default_switches(hip))
         if (std::strcmp(k, name) == 0) return true;
     return false;
@@ -58,6 +59,7 @@ inline void own_only_apply_defaults(bool hip, Get get, Set set, std::vector<std:
 
 /// Whether `name` is in the environment because the build put it there (own_only_apply_defaults ran for it) and not because the user named it.
 inline bool own_only_set_by_build(const char* name, const std::vector<std::string>& recorded) {
+    if (name == nullptr) return false;
     for (const std::string& k : recorded)
         if (k == name) return true;
     return false;

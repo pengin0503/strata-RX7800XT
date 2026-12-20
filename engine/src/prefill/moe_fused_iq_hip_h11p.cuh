@@ -59,12 +59,14 @@ __device__ __forceinline__ nh_h16 nh_ld(const _Float16* p) {
 __device__ __forceinline__ uint32_t nh_cached_ld32(const uint8_t* p) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     if (((uintptr_t) p & 3u) == 0u) {
-        return *reinterpret_cast<const uint32_t*>(p);
+        uint32_t v;
+        __builtin_memcpy(&v, p, 4);
+        return v;
     }
-    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
-    const uint32_t lo = p16[0];
-    const uint32_t hi = p16[1];
-    return lo | (hi << 16);
+    uint16_t lo = 0, hi = 0;
+    __builtin_memcpy(&lo, p, 2);
+    __builtin_memcpy(&hi, p + 2, 2);
+    return (uint32_t) lo | ((uint32_t) hi << 16);
 #else
     return ld32(p);
 #endif
@@ -73,18 +75,23 @@ __device__ __forceinline__ uint2 nh_cached_ld64(const uint8_t* p) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     const uintptr_t a = (uintptr_t) p;
     if ((a & 7u) == 0u) {
-        const uint64_t v = *reinterpret_cast<const uint64_t*>(p);
+        uint64_t v;
+        __builtin_memcpy(&v, p, 8);
         return make_uint2((uint32_t) v, (uint32_t) (v >> 32));
     }
     if ((a & 3u) == 0u) {
-        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
-        return make_uint2(p32[0], p32[1]);
+        uint32_t v0, v1;
+        __builtin_memcpy(&v0, p, 4);
+        __builtin_memcpy(&v1, p + 4, 4);
+        return make_uint2(v0, v1);
     }
     // 2-byte aligned (a % 4 == 2): p + 2 is 4-byte aligned -> 3 aligned cached loads instead of 4.
-    const uint32_t h0 = *reinterpret_cast<const uint16_t*>(p);
-    const uint32_t mid = *reinterpret_cast<const uint32_t*>(p + 2);
-    const uint32_t h3 = *reinterpret_cast<const uint16_t*>(p + 6);
-    return make_uint2(h0 | (mid << 16), (mid >> 16) | (h3 << 16));
+    uint16_t h0 = 0, h3 = 0;
+    uint32_t mid = 0;
+    __builtin_memcpy(&h0, p, 2);
+    __builtin_memcpy(&mid, p + 2, 4);
+    __builtin_memcpy(&h3, p + 6, 2);
+    return make_uint2((uint32_t) h0 | (mid << 16), (mid >> 16) | ((uint32_t) h3 << 16));
 #else
     return ld64(p);
 #endif
@@ -489,7 +496,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                         return __int_as_float(__builtin_amdgcn_permlanex16(
                             __float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
                     });
-                    if constexpr (GU) v[i] = ((p.even < -88.0f) ? 0.0f : (p.even / (1.0f + __expf(-p.even)))) * p.odd;
+                    if constexpr (GU) { const float hv = ((p.even < -88.0f) ? 0.0f : (p.even / (1.0f + __expf(-p.even)))) * p.odd; v[i] = isfinite(hv) ? hv : 0.0f; }
                     else { v[2*i] = p.even; v[2*i+1] = p.odd; }
                 }
                 if (r < nrows) {
@@ -521,7 +528,8 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                                 __float_as_int(acc[mt][nt][i]), __float_as_int(acc[mt][nt][i]), 0x76543210u, 0xfedcba98u, false, false));
                             float gt = acc[mt][nt][i];
                             if constexpr (WT == T_NVFP4) { gt *= t_gate; up *= t_up; }
-                            hv[i] = ((gt < -88.0f) ? 0.0f : (gt / (1.0f + __expf(-gt)))) * up;
+                            const float raw_hv = ((gt < -88.0f) ? 0.0f : (gt / (1.0f + __expf(-gt)))) * up;
+                            hv[i] = isfinite(raw_hv) ? raw_hv : 0.0f;
                         }
                         const int r = 64 * wn + 16 * nt + l16;
                         if (hi == 0 && r < nrows) {

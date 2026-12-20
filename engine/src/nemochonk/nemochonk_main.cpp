@@ -67,6 +67,7 @@ struct CliOptions {
   uint32_t ctx = 131072U;
   double vram_experts_gb = kDesktopDefaultVramExpertsGib;
   double ram_experts_gb = kDesktopDefaultRamExpertsGib;
+  bool ram_experts_gb_explicit = false;
   uint32_t parallel = kDesktopDefaultParallel;
   uint32_t threads = kDesktopDefaultThreads;
   DesktopDraftMode draft = DesktopDraftMode::Mtp;
@@ -225,9 +226,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--sam-cascade") {
       if (!reject_inline_val(arg)) return false;
       opts.enable_sam_cascade = true;
+    } else if (arg == "--no-sam-cascade") {
+      if (!reject_inline_val(arg)) return false;
+      opts.enable_sam_cascade = false;
     } else if (arg == "--no-vision") {
       if (!reject_inline_val(arg)) return false;
       opts.no_vision = true;
+    } else if (arg == "--vision") {
+      if (!reject_inline_val(arg)) return false;
+      opts.no_vision = false;
     } else if (arg == "--warmup-tiles") {
       if (!reject_inline_val(arg)) return false;
       opts.warmup_tiles = true;
@@ -319,6 +326,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.ram_experts_gb = gb;
+      opts.ram_experts_gb_explicit = true;
     } else if (arg == "--ctx" || arg == "--max-context") {
       if (!need_val(arg, val)) return false;
       uint64_t v = 0;
@@ -472,7 +480,7 @@ EnginePipelineConfig build_engine_pipeline_config(const CliOptions& opts) {
   }
   if (opts.ram_mib_explicit) {
     cfg.ram_usable_bytes = opts.ram_mib * kBytesPerMiB;
-  } else if (std::isfinite(opts.ram_experts_gb) && opts.ram_experts_gb > 0.0) {
+  } else if (opts.ram_experts_gb_explicit && std::isfinite(opts.ram_experts_gb) && opts.ram_experts_gb > 0.0) {
     cfg.ram_usable_bytes = gib_to_bytes_clamped(opts.ram_experts_gb, kDdr5UsableRamBytes);
   }
   if (std::isfinite(opts.vram_experts_gb) && opts.vram_experts_gb > 0.0) {
@@ -652,7 +660,10 @@ int run_inspect_gguf(const CliOptions& opts) {
   Gguf95bMapper mapper;
   uint32_t next_custom_tid = 200U;
   for (const auto& cs : custom_specs) {
-    (void)mapper.register_custom_quant_type(next_custom_tid++, cs);
+    if (!mapper.register_custom_quant_type(next_custom_tid++, cs)) {
+      std::fprintf(stderr, "Error: failed to register custom quant codec '%s'\n", cs.name.c_str());
+      return 1;
+    }
   }
 
   AutoZeroSsdConfig cfg{};
@@ -1764,7 +1775,14 @@ int run_serve(const CliOptions& opts) {
   std::signal(SIGTERM, handle_signal);
 
   std::atomic<bool> watcher_done{false};
-  std::thread signal_watcher([&]() {
+  struct WatcherGuard {
+    std::atomic<bool>& done;
+    std::thread thr;
+    ~WatcherGuard() {
+      done.store(true, std::memory_order_release);
+      if (thr.joinable()) thr.join();
+    }
+  } watcher_guard{watcher_done, std::thread([&]() {
     while (!watcher_done.load(std::memory_order_acquire)) {
       if (g_stop_requested != 0) {
         http_server.stop();
@@ -1772,7 +1790,7 @@ int run_serve(const CliOptions& opts) {
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-  });
+  })};
 
   const Rdna3WmmaWarmupResult warmup_res = run_rdna3_wmma_tile_warmup(opts.warmup_tiles);
   const std::string_view pmode = prefix_caching_mode_name(opts.prefix_caching_mode);
@@ -1802,8 +1820,8 @@ int run_serve(const CliOptions& opts) {
 
   const bool served = http_server.serve(&err);
   watcher_done.store(true, std::memory_order_release);
-  if (signal_watcher.joinable()) {
-    signal_watcher.join();
+  if (watcher_guard.thr.joinable()) {
+    watcher_guard.thr.join();
   }
   if (!served) {
     std::fprintf(stderr, "Server error: %s\n", err.c_str());
@@ -1821,14 +1839,15 @@ int run_serve(const CliOptions& opts) {
 int main(int argc, char** argv) {
   CliOptions opts{};
   std::string err;
+  const char* prog_name = (argc > 0 && argv != nullptr && argv[0] != nullptr) ? argv[0] : "strata-nemochonk";
   if (!parse_cli(argc, argv, opts, err)) {
     std::fprintf(stderr, "CLI error: %s\n", err.c_str());
-    print_usage(argv[0]);
+    print_usage(prog_name);
     return 2;
   }
 
   if (opts.show_help) {
-    print_usage(argv[0]);
+    print_usage(prog_name);
     return 0;
   }
   if (opts.self_test) {

@@ -330,6 +330,9 @@ NC_BF16_HD float apply_gate_unary_f32(float z, GateUnaryOp op) {
 // Single-instruction RDNA 3 inverse square root (`v_rsq_f32`) for RMSNorm / L2-norm.
 // Guards non-positive/non-finite inputs to avoid NaN/Inf propagation.
 NC_BF16_HD float rdna3_rsq_f32(float var) {
+  if (var > 0.0f && !is_finite_f32(var)) {
+    return 0.0f;
+  }
   const float safe_var = (is_finite_f32(var) && var > 0.0f) ? var : kBf16DefaultRmsEps;
   return strata::gfx1101::math::rsq_f32(safe_var);
 }
@@ -424,11 +427,11 @@ inline float host_wave32_dpp_reduce_sum_f32(float lanes[kBf16Wave32Size]) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256, 4)
 void gdp_conv_state_bf16_fused_kernel(
-    const float* __restrict__ x_in,         // [batch, channels]
+    const float* x_in,                      // [batch, channels] (may alias y_out in-place)
     bf16_t* __restrict__ conv_state_bf16,   // [batch, channels, 3] (in/out)
     const float* __restrict__ weight,       // [channels, 4]
     const float* __restrict__ bias,         // [channels] or nullptr
-    float* __restrict__ y_out,              // [batch, channels]
+    float* y_out,                           // [batch, channels]
     uint32_t batch_size,
     uint32_t channels,
     uint32_t apply_silu) {
@@ -553,7 +556,8 @@ void gdp_prologue_bf16_fused_kernel(
     const float bias_a = (dt_bias != nullptr) ? sanitize_finite_f32(dt_bias[h]) : 0.0f;
     const float sp = safe_softplus_f32(raw_a + bias_a);
     const float neg_a = (a_log != nullptr) ? -exp_f32(sanitize_finite_f32(a_log[h])) : -1.0f;
-    const float g = fmax_f32(fmin_f32(sp * neg_a, 0.0f), decay_min);
+    const float raw_g = (sp == 0.0f) ? 0.0f : (sp * neg_a);
+    const float g = fmax_f32(fmin_f32(raw_g, 0.0f), decay_min);
     gate_out[bh] = g;
     beta_out[bh] = safe_sigmoid_f32(beta_raw[bh]);
   }
@@ -568,10 +572,10 @@ void gdp_prologue_bf16_fused_kernel(
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256, 4)
 void rms_norm_gated_w32_fused_kernel(
-    const float* __restrict__ x_in,         // [num_rows, dim]
-    const float* __restrict__ weight,       // [dim] or nullptr
-    const float* __restrict__ gate_in,      // [num_rows, dim]
-    float* __restrict__ out,                // [num_rows, dim]
+    const float* x_in,                      // [num_rows, dim] (may alias out in-place)
+    const float* weight,                    // [dim] or nullptr
+    const float* gate_in,                   // [num_rows, dim] (may alias out in-place)
+    float* out,                             // [num_rows, dim]
     uint32_t num_rows,
     uint32_t dim,
     float rms_eps,
@@ -632,10 +636,10 @@ void rms_norm_gated_w32_fused_kernel(
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256, 4)
 void cont_unary_mul_strided_w32_kernel(
-    const float* __restrict__ mul_in,       // contiguous [ne0, ne1, ne2, ne3]
-    const float* __restrict__ gate_base,    // strided view base pointer
+    const float* mul_in,                    // contiguous [ne0, ne1, ne2, ne3] (may alias out)
+    const float* gate_base,                 // strided view base pointer (may alias out when contiguous)
     StridedView4D gate_view,
-    float* __restrict__ out,                // contiguous [ne0, ne1, ne2, ne3]
+    float* out,                             // contiguous [ne0, ne1, ne2, ne3]
     uint32_t gate_op_u32) {
   const uint64_t ne0 = static_cast<uint64_t>(gate_view.ne[0]);
   const uint64_t ne1 = static_cast<uint64_t>(gate_view.ne[1]);
@@ -832,12 +836,31 @@ inline hipError_t launch_cont_unary_mul_strided_w32(
   if (mul_in == nullptr || gate_base == nullptr || out == nullptr) {
     return hipErrorInvalidValue;
   }
-  const uint64_t total = static_cast<uint64_t>(gate_view.ne[0]) *
-                         static_cast<uint64_t>(gate_view.ne[1]) *
-                         static_cast<uint64_t>(gate_view.ne[2]) *
-                         static_cast<uint64_t>(gate_view.ne[3]);
-  if (total == 0ull) {
-    return hipSuccess;
+  uint64_t total = 1ull;
+  for (int d = 0; d < 4; ++d) {
+    const uint64_t n = static_cast<uint64_t>(gate_view.ne[d]);
+    if (n == 0ull) {
+      return hipSuccess;
+    }
+    if (total > (std::numeric_limits<size_t>::max() / sizeof(float)) / n) {
+      return hipErrorInvalidValue;
+    }
+    total *= n;
+  }
+  uint64_t max_gate_off = gate_view.offset;
+  for (int d = 0; d < 4; ++d) {
+    const uint64_t span_n = static_cast<uint64_t>(gate_view.ne[d]) - 1ull;
+    if (span_n > 0ull && gate_view.stride[d] > (std::numeric_limits<uint64_t>::max() - max_gate_off) / span_n) {
+      return hipErrorInvalidValue;
+    }
+    max_gate_off += span_n * gate_view.stride[d];
+  }
+  if (max_gate_off >= std::numeric_limits<size_t>::max() / sizeof(float)) {
+    return hipErrorInvalidValue;
+  }
+  const size_t required_gate_bytes = static_cast<size_t>(max_gate_off + 1ull) * sizeof(float);
+  if (gate_buffer_bytes < required_gate_bytes) {
+    return hipErrorInvalidValue;
   }
   const size_t out_bytes = static_cast<size_t>(total) * sizeof(float);
   if (!can_fuse_alias_safe(out, out_bytes, mul_in, out_bytes) ||
@@ -1115,9 +1138,31 @@ inline bool cont_unary_mul_strided_w32(
   const uint64_t ne1 = static_cast<uint64_t>(gate_view.ne[1]);
   const uint64_t ne2 = static_cast<uint64_t>(gate_view.ne[2]);
   const uint64_t ne3 = static_cast<uint64_t>(gate_view.ne[3]);
-  const uint64_t total = ne0 * ne1 * ne2 * ne3;
-  if (total == 0ull) {
-    return true;
+  uint64_t total = 1ull;
+  for (int d = 0; d < 4; ++d) {
+    const uint64_t n = static_cast<uint64_t>(gate_view.ne[d]);
+    if (n == 0ull) {
+      return true;
+    }
+    if (total > (std::numeric_limits<size_t>::max() / sizeof(float)) / n) {
+      return false;
+    }
+    total *= n;
+  }
+  uint64_t max_gate_off = gate_view.offset;
+  for (int d = 0; d < 4; ++d) {
+    const uint64_t span_n = static_cast<uint64_t>(gate_view.ne[d]) - 1ull;
+    if (span_n > 0ull && gate_view.stride[d] > (std::numeric_limits<uint64_t>::max() - max_gate_off) / span_n) {
+      return false;
+    }
+    max_gate_off += span_n * gate_view.stride[d];
+  }
+  if (max_gate_off >= std::numeric_limits<size_t>::max() / sizeof(float)) {
+    return false;
+  }
+  const size_t required_gate_bytes = static_cast<size_t>(max_gate_off + 1ull) * sizeof(float);
+  if (gate_buffer_bytes < required_gate_bytes) {
+    return false;
   }
   const size_t out_bytes = static_cast<size_t>(total) * sizeof(float);
   if (!can_fuse_alias_safe(out, out_bytes, mul_in, out_bytes) ||

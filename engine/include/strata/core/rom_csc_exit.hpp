@@ -19,8 +19,10 @@ struct RomCscDetector {
 
 /// Linear residual score p = sigmoid(w^T h + b) evaluated on final-layer 2,048-d hidden state.
 inline float rom_csc_score_f32(const float* h, const float* w, size_t dim, float bias) noexcept {
+    if (dim > 0 && (!h || !w)) return 0.0f;
     float z = bias;
     for (size_t i = 0; i < dim; ++i) z += w[i] * h[i];
+    if (std::isnan(z)) return 0.0f;
     if (z >= 0.0f) {
         const float ez = std::exp(-z);
         return 1.0f / (1.0f + ez);
@@ -32,8 +34,14 @@ inline float rom_csc_score_f32(const float* h, const float* w, size_t dim, float
 /// Update streaming early-exit state; returns true when </think> should be injected.
 inline bool rom_csc_should_exit(RomCscDetector& det, float stop_prob, int think_tokens) noexcept {
     if (!det.enabled || think_tokens < det.min_think_tokens) return false;
+    if (!std::isfinite(stop_prob) || !std::isfinite(det.stop_threshold)) {
+        det.current_hits = 0;
+        return false;
+    }
     if (stop_prob >= det.stop_threshold) {
-        ++det.current_hits;
+        if (det.current_hits < det.consecutive_hits_required) {
+            ++det.current_hits;
+        }
         if (det.current_hits >= det.consecutive_hits_required) return true;
     } else {
         det.current_hits = 0;

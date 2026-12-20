@@ -156,7 +156,7 @@ void act_quant_q8_1(const float* x, int n, ActQ& a) {
         for (int j = 0; j < QKA; ++j) {
             const float t = xb[j] * inv;
             const float r = t + (t >= 0.f ? 0.5f : -0.5f);
-            int v = (int) r;
+            int v = std::isfinite(r) ? (int) r : -127;
             v = v < -127 ? -127 : (v > 127 ? 127 : v);
             q[j] = (int8_t) v;
             sum += v;

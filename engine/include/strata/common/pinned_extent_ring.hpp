@@ -18,7 +18,7 @@
 namespace strata::common {
 
 // ============================================================================
-// Staging Event Handle & Coalescing Pinned-Extent Table (O(1) Worst-Case Lookup)
+// Staging Event Handle & Coalescing Pinned-Extent Table (O(log MaxExtents) Lookup, external sync)
 // ============================================================================
 
 struct StagingEventHandle {
@@ -30,7 +30,8 @@ struct StagingEventHandle {
 template <typename AddrT, size_t MaxExtents = 64U>
 class PinnedExtentTable {
  public:
-  static_assert(std::is_unsigned_v<AddrT>, "PinnedExtentTable requires an unsigned AddrT");
+  static_assert(std::is_unsigned_v<AddrT> && !std::is_same_v<AddrT, bool>,
+                "PinnedExtentTable requires a non-bool unsigned AddrT");
   static constexpr size_t kMaxExtents = MaxExtents;
 
   struct Extent {
@@ -125,6 +126,10 @@ class StagingRingCursor {
 
   static_assert(BankCount > 0U, "StagingRingCursor requires BankCount > 0");
   static_assert(SlotsPerBank > 0U, "StagingRingCursor requires SlotsPerBank > 0");
+  static_assert(static_cast<uint64_t>(BankCount) <=
+                    static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) /
+                        static_cast<uint64_t>(SlotsPerBank),
+                "StagingRingCursor BankCount * SlotsPerBank overflows uint32_t");
 
   void reset() noexcept {
     cur_bank_ = 0U;

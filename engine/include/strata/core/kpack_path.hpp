@@ -40,8 +40,12 @@ inline std::string list_for(const std::string& pkg_dir) {
     }
     closedir(d);
     std::sort(names.begin(), names.end());
+    if (dir.find(':') != std::string::npos) return "";
     std::string out;
-    for (const auto& n : names) out += (out.empty() ? "" : ":") + dir + "/" + n;
+    for (const auto& n : names) {
+        if (n.find(':') != std::string::npos) continue;
+        out += (out.empty() ? "" : ":") + dir + "/" + n;
+    }
     return out;
 #endif
 }
@@ -53,10 +57,10 @@ inline std::string exe_dir() {
 #else
     char buf[4096];
     const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n <= 0) return "";
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf) - 1) return "";
     std::string p(buf, (size_t) n);
     const size_t s = p.rfind('/');
-    return s == std::string::npos ? std::string() : p.substr(0, s);
+    return s == std::string::npos ? std::string() : (s == 0 ? std::string("/") : p.substr(0, s));
 #endif
 }
 
@@ -70,7 +74,7 @@ inline std::string apply(const std::string& pkg_dir) {
     if (std::getenv("ROCM_KPACK_PATH") != nullptr) return "";
     const std::string v = list_for(pkg_dir);
     if (v.empty()) return "";
-    setenv("ROCM_KPACK_PATH", v.c_str(), 0);
+    if (setenv("ROCM_KPACK_PATH", v.c_str(), 0) != 0) return "";
     return v;
 #endif
 }

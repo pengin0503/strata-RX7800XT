@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -27,7 +28,7 @@ public:
     /// A KVA read approximated the cells [0, floor) of the prompt `ids` (at least `floor` tokens).
     template <class Token>
     void note(const Token* ids, int64_t floor) {
-        if (floor <= 0) return;
+        if (cap_ == 0 || ids == nullptr || floor <= 0) return;
         ++clock_;
         for (Entry& e : v_)
             if ((int64_t) e.ids.size() == floor && std::equal(e.ids.begin(), e.ids.end(), ids)) { e.used = clock_; return; }
@@ -46,12 +47,13 @@ public:
     /// prefix with a remembered read, over the remembered reads.  0 when the tokens match none.
     template <class Token>
     int64_t floor_for(const Token* ids, int64_t n) const {
+        if (ids == nullptr || n <= 0) return 0;
         int64_t best = 0;
         for (const Entry& e : v_) {
-            const int64_t m = std::min<int64_t>(n, (int64_t) e.ids.size());
+            const int64_t m = (std::min<int64_t>)(n, (int64_t) e.ids.size());
             int64_t i = 0;
             while (i < m && (int64_t) ids[i] == e.ids[(size_t) i]) ++i;
-            best = std::max(best, i);
+            best = (std::max)(best, i);
         }
         return best;
     }

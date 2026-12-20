@@ -109,13 +109,13 @@ inline std::size_t compute_swift_bounded_tree_budget(
         cap = std::min<std::size_t>(cap, swift_tree_max_nodes(cap));
     }
     if (kv_slot_bytes > 0u) {
-        const std::uint64_t safe_vram = std::min(available_vram_bytes, kSwiftRx7800XtDisplayCapBytes);
+        const std::uint64_t safe_vram = (std::min)(available_vram_bytes, kSwiftRx7800XtDisplayCapBytes);
         const std::uint64_t max_by_vram = safe_vram / kv_slot_bytes;
         if (max_by_vram == 0u) return 1u;
         cap = std::min<std::size_t>(cap, static_cast<std::size_t>(std::min<std::uint64_t>(max_by_vram, kParallelTreeMaxNodes)));
     }
     if (per_node_activation_bytes > 0u && mall_budget_bytes > 0u) {
-        const std::uint64_t safe_mall = std::min(mall_budget_bytes, kSwiftRx7800XtMallCapBytes);
+        const std::uint64_t safe_mall = (std::min)(mall_budget_bytes, kSwiftRx7800XtMallCapBytes);
         const std::uint64_t max_by_mall = safe_mall / per_node_activation_bytes;
         if (max_by_mall == 0u) return 1u;
         cap = std::min<std::size_t>(cap, static_cast<std::size_t>(std::min<std::uint64_t>(max_by_mall, kParallelTreeMaxNodes)));
@@ -205,7 +205,7 @@ inline std::int32_t deterministic_sample_categorical(const std::vector<double>& 
             }
         }
     }
-    return last_positive >= 0 ? last_positive : 0;
+    return last_positive;
 }
 
 }  // namespace parallel_tree_detail
@@ -441,7 +441,7 @@ inline CompiledTreeAttentionMask compile_tree_attention_mask(
         out.status = ParallelTreeStatus::EmptyTree;
         return out;
     }
-    const std::size_t effective_cap = std::min(max_nodes_cap, kParallelTreeMaxNodes);
+    const std::size_t effective_cap = (std::min)(max_nodes_cap, kParallelTreeMaxNodes);
     if (effective_cap == 0u || n > effective_cap) {
         out.status = ParallelTreeStatus::ExceedsMaxNodes;
         return out;
@@ -688,7 +688,9 @@ inline ParallelTreeVerifyResult solve_greedy_longest_path(
     const std::int32_t deepest_node = res.accepted_node_indices.back();
     res.bonus_token = target_argmax_tokens[static_cast<std::size_t>(deepest_node)];
     res.committed_tokens = res.accepted_draft_tokens;
-    res.committed_tokens.push_back(res.bonus_token);
+    if (res.bonus_token >= 0) {
+        res.committed_tokens.push_back(res.bonus_token);
+    }
     res.accepted_node_mask = acc_mask;
     res.rejected_node_mask = parallel_tree_detail::bitmask_for_n_nodes(n) & ~acc_mask;
     res.accepted_draft_count = res.accepted_draft_tokens.size();
@@ -753,7 +755,7 @@ inline ParallelTreeVerifyResult solve_stochastic_longest_path(
             res.status = ParallelTreeStatus::InvalidDistribution;
             return res;
         }
-        const double alpha = std::min(1.0, p / q);
+        const double alpha = (std::min)(1.0, p / q);
         node_passes[i] = (u < alpha);
     }
 
@@ -943,23 +945,30 @@ inline ParallelTreeVerifyResult solve_specinfer_tree_rejection(
             pv *= inv_p_sum;
         }
 
-        // Deterministic sibling ordering: descending draft_prob, then ascending node index.
-        ordered_children = mask.children[u];
-        std::sort(ordered_children.begin(), ordered_children.end(),
-                  [&](std::int32_t a, std::int32_t b) noexcept {
-                      const double qa = static_cast<double>(
-                          input.child_draft_prob[static_cast<std::size_t>(a)]);
-                      const double qb = static_cast<double>(
-                          input.child_draft_prob[static_cast<std::size_t>(b)]);
-                      if (qa != qb) {
-                          return qa > qb;
-                      }
-                      return a < b;
-                  });
-
-        std::int32_t accepted_child = -1;
         const bool has_full_q =
             (input.draft_probs.size() == n && input.draft_probs[u].size() == p_res.size());
+
+        // Deterministic sibling ordering:
+        // - With full draft_probs (SpecInfer i.i.d. stochastic tree verification), preserve
+        //   canonical node-index order so siblings stay statistically independent (sorting
+        //   by draft_prob introduces order-statistic bias and breaks Delta-KLD = 0).
+        // - Without full draft_probs, sort by descending draft_prob then ascending node index.
+        ordered_children = mask.children[u];
+        if (!has_full_q) {
+            std::sort(ordered_children.begin(), ordered_children.end(),
+                      [&](std::int32_t a, std::int32_t b) noexcept {
+                          const double qa = static_cast<double>(
+                              input.child_draft_prob[static_cast<std::size_t>(a)]);
+                          const double qb = static_cast<double>(
+                              input.child_draft_prob[static_cast<std::size_t>(b)]);
+                          if (qa != qb) {
+                              return qa > qb;
+                          }
+                          return a < b;
+                      });
+        }
+
+        std::int32_t accepted_child = -1;
         bool full_q_validated = false;
         double inv_q_sum = 0.0;
 
@@ -972,7 +981,7 @@ inline ParallelTreeVerifyResult solve_specinfer_tree_rejection(
             const std::size_t tok_u = static_cast<std::size_t>(tok);
             const double q_c = static_cast<double>(input.child_draft_prob[c]);
             const double p_tok = p_res[tok_u];
-            const double alpha = (p_tok > 0.0) ? std::min(1.0, p_tok / q_c) : 0.0;
+            const double alpha = (p_tok > 0.0) ? (std::min)(1.0, p_tok / q_c) : 0.0;
             const double u_draw = static_cast<double>(input.child_uniform_draw[c]);
 
             if (u_draw < alpha) {
@@ -981,7 +990,8 @@ inline ParallelTreeVerifyResult solve_specinfer_tree_rejection(
                 break;
             }
 
-            // Reject sibling: update residual distribution (hoists q_sum normalization once per node u).
+            // Reject sibling: update and renormalize residual distribution so multi-sibling
+            // SpecInfer rejection preserves exact target distribution (Delta-KLD = 0).
             if (has_full_q) {
                 if (!full_q_validated) {
                     double q_sum = 0.0;
@@ -998,12 +1008,20 @@ inline ParallelTreeVerifyResult solve_specinfer_tree_rejection(
                     full_q_validated = true;
                 }
                 const auto& q_u = input.draft_probs[u];
+                double res_sum = 0.0;
                 for (std::size_t v = 0; v < p_res.size(); ++v) {
                     const double q_norm = static_cast<double>(q_u[v]) * inv_q_sum;
-                    p_res[v] = std::max(0.0, p_res[v] - q_norm);
+                    p_res[v] = (std::max)(0.0, p_res[v] - q_norm);
+                    res_sum += p_res[v];
+                }
+                if (res_sum > 1e-12) {
+                    const double inv_res = 1.0 / res_sum;
+                    for (double& pv : p_res) {
+                        pv *= inv_res;
+                    }
                 }
             } else {
-                p_res[tok_u] = std::max(0.0, p_res[tok_u] - q_c);
+                p_res[tok_u] = (std::max)(0.0, p_res[tok_u] - q_c);
             }
         }
 

@@ -688,6 +688,7 @@ void launch_mmvq_multi_nc(dim3 grid, dim3 block, cudaStream_t s, const uint8_t* 
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
                  cudaStream_t s) {
+    if (n_out <= 0 || n_in <= 0 || ncols <= 0 || !W || !X || !y) return;
     const dim3 grid((unsigned) ((n_out + 3) / 4)), block(32, 4);
     if constexpr (!kSplit<TY>) mmvq_kernel<TY><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, ncols);
     else if (g_old_kernels || split_off<TY>()) mmvq_kernel<TY><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, ncols);
@@ -719,9 +720,9 @@ template<bool NT> __device__ __forceinline__ int ldb2(const void* x, int i32) {
         return *reinterpret_cast<const int*>(p);
     }
     const uint16_t* x16 = (const uint16_t*) x;
-    int x32 = ld16i<NT>(x16 + 2 * i32 + 0);
-    x32 |= ld16i<NT>(x16 + 2 * i32 + 1) << 16;
-    return x32;
+    const uint32_t lo = (uint32_t) (uint16_t) ld16i<NT>(x16 + 2 * i32 + 0);
+    const uint32_t hi = (uint32_t) (uint16_t) ld16i<NT>(x16 + 2 * i32 + 1);
+    return (int) (lo | (hi << 16));
 }
 template<bool NT> __device__ __forceinline__ int ld8i(const uint8_t* p) {
     if constexpr (NT) return (int) STRATA_NT_LOAD(p); else return (int) *p;
@@ -1052,7 +1053,8 @@ template<bool LT, bool LX, int RG, int RD, bool SL = false, bool FQ = false, boo
 void s26_launch_l(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                   const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
-    if (cap_groups <= 0 || nh <= 0 || L.n_ff <= 0 || L.n_embd <= 0) return;
+    if (cap_groups <= 0 || cap_groups > 65535 || nh <= 0 || L.n_ff <= 0 || L.n_embd <= 0) return;
+    if constexpr (LX) { if (L.n_embd / 32 > S26_XMAX || L.n_ff / 32 > S26_HMAX) return; }
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS * RG - 1) / (GU_ROWS * RG)), (unsigned) cap_groups);
     s26_gu_l_kernel<LT, LX, RG, SL, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     if (FQ) {

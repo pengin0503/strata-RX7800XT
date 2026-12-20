@@ -407,7 +407,7 @@ typedef struct {
 static_assert(sizeof(block_iq3_xxs) == 98, "block_iq3_xxs: 98 bytes per 256 values");
 
 // block_iq3_s: 9-bit grid indices, sign bytes, 4-bit scales
-#define IQ3S_N_SCALE QK_K/64
+#define IQ3S_N_SCALE (QK_K / 64)
 typedef struct {
     ggml_half d;
     uint8_t qs[QK_K/4];

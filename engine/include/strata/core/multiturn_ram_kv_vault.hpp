@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <unordered_map>
 #include <utility>
@@ -640,7 +641,11 @@ public:
             auto it = entries_.find(h);
             if (it == entries_.end() ||
                 it->second.model_fingerprint != geometry.model_fingerprint ||
-                it->second.kv_dtype != geometry.kv_dtype) {
+                it->second.kv_dtype != geometry.kv_dtype ||
+                it->second.layer_group_id != layer_group_id ||
+                it->second.parent_hash != parent_hash ||
+                it->second.block_index != b ||
+                static_cast<std::size_t>(it->second.token_count) != bt) {
                 break;
             }
             if (touch_on_match) touch_entry(it->second, lookup_tick);
@@ -840,6 +845,16 @@ private:
         const std::uint64_t tick = advance_tick(1ULL);
         auto existing = entries_.find(desc.block_hash);
         if (existing != entries_.end()) {
+            const auto& cur = existing->second;
+            if (cur.model_fingerprint != desc.model_fingerprint ||
+                cur.kv_dtype != desc.kv_dtype ||
+                cur.layer_group_id != desc.layer_group_id ||
+                cur.parent_hash != desc.parent_hash ||
+                cur.block_index != desc.block_index ||
+                cur.token_count != desc.token_count ||
+                cur.size_bytes != desc.size_bytes) {
+                return MultiTurnRamVaultStatus::InvalidBlock;
+            }
             touch_entry(existing->second, tick);
             if (static_cast<std::uint8_t>(desc.role) < static_cast<std::uint8_t>(existing->second.role)) {
                 existing->second.role = desc.role;

@@ -4,6 +4,7 @@
 // Hard invariants: STRATA_KV_FP8=0 (FP8 rejected), dynamic default-OFF STRATA_INCOHERENCE_DEQUANT.
 
 #include "sota_common_primitives.hpp"
+#include "strata_opt_common.hpp"
 
 #include <algorithm>
 #include <array>
@@ -87,6 +88,7 @@ inline const float* select_lut(std::uint8_t bits, bool gaussian_codebook, std::s
 }
 
 inline std::uint8_t nearest_code_index(float normalized_val, const float* lut, std::size_t lut_size) noexcept {
+    if (lut == nullptr || lut_size == 0u || !std::isfinite(normalized_val)) return 0u;
     std::size_t best_idx = 0u;
     float best_dist = std::fabs(normalized_val - lut[0]);
     for (std::size_t i = 1u; i < lut_size; ++i) {
@@ -97,7 +99,10 @@ inline std::uint8_t nearest_code_index(float normalized_val, const float* lut, s
 }
 
 inline constexpr std::size_t packed_payload_bytes(std::size_t count, std::uint8_t bits) noexcept {
-    return (count * static_cast<std::size_t>(bits) + 7u) / 8u;
+    if (count == 0u || bits == 0u) return 0u;
+    const std::size_t b = static_cast<std::size_t>(bits);
+    if (count > (std::numeric_limits<std::size_t>::max() - 7u) / b) return 0u;
+    return (count * b + 7u) / 8u;
 }
 
 inline void pack_code_at(std::uint8_t* out_packed,
@@ -106,6 +111,7 @@ inline void pack_code_at(std::uint8_t* out_packed,
                          std::uint8_t bits,
                          std::uint32_t code) noexcept {
     const std::size_t byte_idx = bit_pos >> 3u;
+    if (out_packed == nullptr || byte_idx >= out_bytes) return;
     const std::size_t bit_off = bit_pos & 7u;
     out_packed[byte_idx] = static_cast<std::uint8_t>(
         out_packed[byte_idx] | static_cast<std::uint8_t>((code << bit_off) & 0xFFu));
@@ -116,13 +122,15 @@ inline void pack_code_at(std::uint8_t* out_packed,
 }
 
 inline std::uint8_t unpack_code_at(const std::uint8_t* packed,
+                                   std::size_t in_bytes,
                                    std::size_t bit_pos,
                                    std::uint8_t bits,
                                    std::uint32_t mask) noexcept {
     const std::size_t byte_idx = bit_pos >> 3u;
+    if (packed == nullptr || byte_idx >= in_bytes) return 0u;
     const std::size_t bit_off = bit_pos & 7u;
     std::uint32_t val = static_cast<std::uint32_t>(packed[byte_idx]) >> bit_off;
-    if (bit_off + bits > 8u) {
+    if (bit_off + bits > 8u && (byte_idx + 1u) < in_bytes) {
         val |= static_cast<std::uint32_t>(packed[byte_idx + 1u]) << (8u - bit_off);
     }
     return static_cast<std::uint8_t>(val & mask);
@@ -134,7 +142,7 @@ inline bool incoherence_dequant_enabled() noexcept {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return false;
 #else
-    const char* raw = std::getenv(kEnvIncoherenceDequant);
+    const char* raw = ::strata::core::opt::detail::read_env_cstr(kEnvIncoherenceDequant);
     return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
 #endif
 }
@@ -143,7 +151,7 @@ inline bool incoherence_fp8_env_requested() noexcept {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return false;
 #else
-    const char* raw = std::getenv(kEnvIncoherenceKvFp8);
+    const char* raw = ::strata::core::opt::detail::read_env_cstr(kEnvIncoherenceKvFp8);
     if (raw == nullptr || raw[0] == '\0') return false;
     std::string_view sv(raw);
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
@@ -619,6 +627,10 @@ inline IncoherenceDecodedBlock decode_incoherence_block_f32(
         out.status = IncoherenceStatus::CorruptedBlock;
         return out;
     }
+    if (encoded.is_zero_block && encoded.scale > kIncoherenceZeroNormEps) {
+        out.status = IncoherenceStatus::CorruptedBlock;
+        return out;
+    }
     if (encoded.is_zero_block || encoded.scale <= kIncoherenceZeroNormEps) {
         out.weights.assign(n, 0.0f);
         out.status = IncoherenceStatus::Ok;
@@ -639,7 +651,7 @@ inline IncoherenceDecodedBlock decode_incoherence_block_f32(
     std::size_t bit_pos = 0u;
     for (std::size_t i = 0u; i < n; ++i) {
         const std::size_t idx =
-            incoherence_dequant_detail::unpack_code_at(packed_ptr, bit_pos, encoded.bits, mask);
+            incoherence_dequant_detail::unpack_code_at(packed_ptr, encoded.packed_codes.size(), bit_pos, encoded.bits, mask);
         if (idx >= lut_size) {
             out.weights.clear();
             out.status = IncoherenceStatus::CorruptedBlock;

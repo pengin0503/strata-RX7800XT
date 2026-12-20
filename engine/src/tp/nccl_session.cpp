@@ -132,9 +132,9 @@ void NcclSession::exchange(const float* input, float* output, size_t stride, siz
 void NcclSession::synchronize(cudaStream_t stream) {
     require_comm();
     const auto start = Clock::now();
-    cudaEvent_t event;
-    cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "TP event create");
+    cudaEvent_t event = nullptr;
     try {
+        cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "TP event create");
         cuda_check(cudaEventRecord(event, stream), "TP event record");
         for (;;) {
             const auto query = cudaEventQuery(event);
@@ -143,13 +143,13 @@ void NcclSession::synchronize(cudaStream_t stream) {
             if (expired(start)) throw std::runtime_error("TP stream: timeout");
             ncclResult_t state = ncclSuccess;
             ready(ncclCommGetAsyncError(comm_, &state), "NCCL stream status", start);
-            ready(state, "NCCL stream", start);
+            if (state != ncclSuccess && state != ncclInProgress) ready(state, "NCCL stream", start);
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     } catch (...) {
         // Abort before callers release buffers still owned by an unfinished collective.
         abort();
-        cudaEventDestroy(event);
+        if (event != nullptr) cudaEventDestroy(event);
         throw;
     }
     cuda_check(cudaEventDestroy(event), "TP event destroy");

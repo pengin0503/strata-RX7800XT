@@ -18,10 +18,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <string>
+#include <type_traits>
 
 namespace strata::core {
 
@@ -59,13 +61,16 @@ struct Rx7800XtVramCeiling {
     bool vmm_2mb_preferred;
 
     constexpr uint64_t vram_cap_bytes() const noexcept {
-        return vram_cap_mib * kRx7800XtMiB;
+        const uint64_t max_mib = (std::numeric_limits<uint64_t>::max)() / kRx7800XtMiB;
+        return vram_cap_mib > max_mib ? (std::numeric_limits<uint64_t>::max)() : vram_cap_mib * kRx7800XtMiB;
     }
     constexpr uint64_t safety_margin_bytes() const noexcept {
-        return safety_margin_mib * kRx7800XtMiB;
+        const uint64_t max_mib = (std::numeric_limits<uint64_t>::max)() / kRx7800XtMiB;
+        return safety_margin_mib > max_mib ? (std::numeric_limits<uint64_t>::max)() : safety_margin_mib * kRx7800XtMiB;
     }
     constexpr uint64_t safe_ceiling_bytes() const noexcept {
-        return safe_ceiling_mib * kRx7800XtMiB;
+        const uint64_t max_mib = (std::numeric_limits<uint64_t>::max)() / kRx7800XtMiB;
+        return safe_ceiling_mib > max_mib ? (std::numeric_limits<uint64_t>::max)() : safe_ceiling_mib * kRx7800XtMiB;
     }
 };
 
@@ -140,8 +145,10 @@ inline constexpr uint64_t add_sat_u64(uint64_t a, uint64_t b) noexcept {
 inline uint64_t kv_bytes_for_cells_rational(int64_t cells,
                                             uint64_t bytes_per_1k_num,
                                             uint64_t bytes_per_1k_den) noexcept {
-    if (cells <= 0 || bytes_per_1k_num == 0 || bytes_per_1k_den == 0) return 0;
+    if (cells <= 0) return 0;
     const uint64_t max_u64 = (std::numeric_limits<uint64_t>::max)();
+    if (bytes_per_1k_den == 0) return max_u64;
+    if (bytes_per_1k_num == 0) return 0;
     const uint64_t ucells = static_cast<uint64_t>(cells);
     if (bytes_per_1k_den > max_u64 / 1024ULL) return max_u64;
     const uint64_t denom = 1024ULL * bytes_per_1k_den;
@@ -152,9 +159,11 @@ inline uint64_t kv_bytes_for_cells_rational(int64_t cells,
     const uint64_t whole_num = full_1k * bytes_per_1k_num;
     const uint64_t whole_bytes = whole_num / bytes_per_1k_den;
     const uint64_t whole_rem = whole_num % bytes_per_1k_den;
-    const uint64_t rem_part_a = (whole_rem > max_u64 / 1024ULL) ? max_u64 : (whole_rem * 1024ULL);
-    const uint64_t rem_part_b = (rem_tok > max_u64 / bytes_per_1k_num) ? max_u64 : (rem_tok * bytes_per_1k_num);
-    const uint64_t total_rem_num = add_sat_u64(rem_part_a, rem_part_b);
+    if (whole_rem > max_u64 / 1024ULL || rem_tok > max_u64 / bytes_per_1k_num) return max_u64;
+    const uint64_t rem_part_a = whole_rem * 1024ULL;
+    const uint64_t rem_part_b = rem_tok * bytes_per_1k_num;
+    if (rem_part_b > max_u64 - rem_part_a) return max_u64;
+    const uint64_t total_rem_num = rem_part_a + rem_part_b;
     const uint64_t extra_bytes = (total_rem_num == 0ULL) ? 0ULL : ((total_rem_num - 1ULL) / denom + 1ULL);
     return add_sat_u64(whole_bytes, extra_bytes);
 }
@@ -217,11 +226,24 @@ ContextFitRx7800Xt context_that_fits_rx7800xt(int64_t max_cells,
                                               uint64_t room,
                                               Bytes&& bytes,
                                               int64_t step = 1024) {
+    auto safe_u64 = [](auto v) noexcept -> uint64_t {
+        using V = std::decay_t<decltype(v)>;
+        const uint64_t max_u64 = (std::numeric_limits<uint64_t>::max)();
+        if constexpr (std::is_floating_point_v<V>) {
+            if (!std::isfinite(v) || v < 0) return max_u64;
+            if (static_cast<long double>(v) >= static_cast<long double>(max_u64)) return max_u64;
+            return static_cast<uint64_t>(v);
+        } else if constexpr (std::is_signed_v<V>) {
+            return v < 0 ? max_u64 : static_cast<uint64_t>(v);
+        } else {
+            return static_cast<uint64_t>(v);
+        }
+    };
     ContextFitRx7800Xt out;
     out.room = room;
-    out.need = max_cells > 0 ? static_cast<uint64_t>(bytes(max_cells)) : 0ULL;
+    out.need = max_cells > 0 ? safe_u64(bytes(max_cells)) : 0ULL;
     if (max_cells <= 0 || step <= 0 || max_cells < step ||
-        static_cast<uint64_t>(bytes(step)) > room) {
+        safe_u64(bytes(step)) > room) {
         out.clamped = (max_cells > 0);
         return out;
     }
@@ -229,7 +251,7 @@ ContextFitRx7800Xt context_that_fits_rx7800xt(int64_t max_cells,
     int64_t hi = max_cells / step;
     while (lo < hi) {
         const int64_t mid = lo + (hi - lo + 1) / 2;
-        if (static_cast<uint64_t>(bytes(mid * step)) <= room) {
+        if (safe_u64(bytes(mid * step)) <= room) {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -280,7 +302,7 @@ inline ContextFitRx7800Xt plan_context_fit_rx7800xt(
 
 /// Lightweight self-contained prefill VRAM budget tracker adapted from XeStrata `vram_budget.hpp`.
 /// Enforces per-slot accounting against the RX 7800 XT OS safe ceiling with non-fatal optional
-/// slot reclamation in ascending priority order (Aux -> SplitK -> KvStageDoubleBuf -> GemmScratch).
+/// slot reclamation in ascending priority order (AuxScratch -> KvStageDoubleBuf -> SplitKWorkspace -> GemmScratch).
 enum class Rx7800XtBudgetSlot : uint8_t {
     GemmScratch      = 0,
     SplitKWorkspace  = 1,

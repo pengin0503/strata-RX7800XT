@@ -6,7 +6,7 @@
 //      and 550 MiB on <= 12.5 GiB recovers ~120-200 VRAM expert slots without starving verify graphs or DFlash2.
 //   2. Tiny-cache (< 25% of routed experts) anti-thrashing: when ExpertCache holds < 25% of total routed experts,
 //      default --adapt-swaps 96 exchanges ~2,000+ blobs over PCIe per short session and regresses decode by 14-26%
-//      on 8 GB & 12 GB cards (RTX 3070 8 GB, RTX 4070 Ti 12 GB, RTX 5070 12 GB). Dampening default swaps (20 when
+//      on 8 GB & 12 GB cards (RTX 3070 8 GB, RTX 4070 Ti 12 GB, RTX 5070 12 GB). Dampening default swaps (16 when
 //      < 12.5% resident, 32 when < 25%) and pinning the top 25% profile Zipf-head slots prevents PCIe thrashing
 //      while letting PCIe miss-sharing + RouterLookahead saturate the link.
 //   3. Automatic L3 CPU prefetch (STRATA_L3_PF=1): enabled by default when VRAM <= 13 GiB, > 50% of experts live
@@ -18,6 +18,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -73,7 +74,7 @@ inline int wddm_effective_reserve_mib(bool wddm_discrete, bool reserve_given, bo
                                       int cur_reserve_mib, uint64_t total_vram_bytes,
                                       const char* floor_env = nullptr) noexcept {
     if (!wddm_discrete || total_vram_bytes == 0) return cur_reserve_mib;
-    if (floor_env != nullptr && floor_env[0] == '0') return cur_reserve_mib;
+    if (floor_env != nullptr && floor_env[0] == '0' && floor_env[1] == '\0') return cur_reserve_mib;
     const int floor_mib = wddm_vram_safety_floor_mib(total_vram_bytes);
     if (cur_reserve_mib >= floor_mib) return cur_reserve_mib;
     if (!reserve_given || (vision && cur_reserve_mib == kDefaultReserveMib)) return floor_mib;
@@ -111,8 +112,8 @@ inline bool tiny_cache_rules_enabled(const char* env) noexcept { return env != n
 inline int low_vram_adapt_swaps(int cur_swaps, bool swaps_given, int64_t resident_slots, int64_t total_experts) noexcept {
     if (swaps_given || cur_swaps <= 0 || total_experts <= 0) return cur_swaps;
     if (resident_slots <= 0) return 0;
-    if (resident_slots * 8 < total_experts) return std::min(cur_swaps, 16);   // < 12.5% resident (typical 8-12 GB)
-    if (resident_slots * 4 < total_experts) return std::min(cur_swaps, 32);   // 12.5-25% resident (typical 12-16 GB)
+    if (resident_slots <= (total_experts - 1) / 8) return std::min(cur_swaps, 16);   // < 12.5% resident (typical 8-12 GB)
+    if (resident_slots <= (total_experts - 1) / 4) return std::min(cur_swaps, 32);   // 12.5-25% resident (typical 12-16 GB)
     return cur_swaps;
 }
 
@@ -122,8 +123,12 @@ inline int64_t low_vram_pin_slots(int64_t resident_slots, int64_t total_experts,
     if (resident_slots <= 0 || total_experts <= 0) return 0;
     double frac = 0.0;
     if (pin_env != nullptr && pin_env[0] != '\0') {
-        const double parsed = std::atof(pin_env);
-        frac = std::isfinite(parsed) ? std::max(0.0, std::min(0.75, parsed)) : 0.0;
+        errno = 0;
+        char* end = nullptr;
+        const double parsed = std::strtod(pin_env, &end);
+        frac = (errno == 0 && end != pin_env && *end == '\0' && std::isfinite(parsed))
+            ? std::max(0.0, std::min(0.75, parsed))
+            : 0.0;
     } else if (resident_slots <= (total_experts - 1) / 4) {
         frac = 0.25;
     }
@@ -135,9 +140,14 @@ inline int64_t low_vram_pin_slots(int64_t resident_slots, int64_t total_experts,
 /// Explicit env value always wins; when unset, auto-enables on <= 13 GiB GPUs with > 50% host experts and >= 8 workers.
 inline bool l3_pf_auto_default(const char* env, uint64_t total_vram_bytes, int64_t resident_slots,
                                int64_t total_experts, int pool_workers) noexcept {
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    if (env != nullptr && env[0] != '\0') {
+        errno = 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(env, &end, 10);
+        return errno == 0 && end != env && *end == '\0' && parsed != 0;
+    }
     if (total_vram_bytes == 0 || total_vram_bytes > kLowVram13GiB) return false;
-    if (total_experts <= 0 || resident_slots * 2 >= total_experts) return false;
+    if (total_experts <= 0 || resident_slots < 0 || resident_slots >= total_experts - resident_slots) return false;
     return pool_workers >= 8;
 }
 

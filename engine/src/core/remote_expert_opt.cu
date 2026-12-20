@@ -7,6 +7,7 @@
 #include "strata/kernels/window_limits.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace strata::core {
@@ -73,8 +74,14 @@ void copy_cpu_rows(float4* __restrict__ dst, const volatile float4* src, const i
     __syncthreads();
     const int64_t start = (int64_t) row * (H / 4);
     const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int i = threadIdx.x; i < H / 4; i += blockDim.x)
-        dst[start + i] = skip ? zero : const_cast<const float4*>(src)[start + i];
+    for (int i = threadIdx.x; i < H / 4; i += blockDim.x) {
+        if (skip) {
+            dst[start + i] = zero;
+        } else {
+            const volatile float4& s = src[start + i];
+            dst[start + i] = make_float4(s.x, s.y, s.z, s.w);
+        }
+    }
 }
 } // namespace
 
@@ -84,6 +91,7 @@ void RemoteExpertOpt::attach(RemoteExperts& remote) {
 }
 
 bool RemoteExpertOpt::init(std::string& err) {
+    if (h_sum_ != nullptr) return true;
     void* mapped = nullptr;
     if (!check(cudaHostAlloc((void**) &h_sum_, MAXT * (H + K) * sizeof(float),
                              cudaHostAllocPortable | cudaHostAllocMapped), err) ||
@@ -112,18 +120,27 @@ size_t RemoteExpertOpt::metadata_bytes() { return sizeof(ReduceMeta); }
 
 void RemoteExpertOpt::begin(const float* weights, int token_begin, int tokens) {
     weights_ = weights;
+    if (!h_sum_ || !h_mask_ || token_begin < 0 || tokens < 0 || token_begin > MAXT - tokens) {
+        token_begin_ = 0;
+        tokens_ = 0;
+        return;
+    }
     token_begin_ = token_begin;
     tokens_ = tokens;
-    std::memset(h_sum_ + token_begin * H, 0, tokens * H * sizeof(float));
-    std::memset(h_mask_ + token_begin * K, 0, tokens * K * sizeof(int32_t));
+    std::memset(h_sum_ + (int64_t) token_begin * H, 0, (size_t) tokens * (size_t) H * sizeof(float));
+    std::memset(h_mask_ + (int64_t) token_begin * K, 0, (size_t) tokens * (size_t) K * sizeof(int32_t));
 }
 
 void RemoteExpertOpt::prepare(const RemoteExperts& remote, void* metadata) const {
+    if (!metadata || !weights_ || tokens_ <= 0 || tokens_ > MAXT) return;
     auto* m = (ReduceMeta*) metadata;
-    std::fill(m->row, m->row + tokens_ * K, -1);
-    for (size_t i = 0; i < remote.original_row_.size(); ++i)
-        m->row[remote.original_row_[i]] = (int32_t) i;
-    std::memcpy(m->weight, weights_, tokens_ * K * sizeof(float));
+    const int nk = tokens_ * K;
+    std::fill(m->row, m->row + nk, -1);
+    for (size_t i = 0; i < remote.original_row_.size(); ++i) {
+        const int32_t r = remote.original_row_[i];
+        if (r >= 0 && r < nk) m->row[r] = (int32_t) i;
+    }
+    std::memcpy(m->weight, weights_, (size_t) nk * sizeof(float));
 }
 
 bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, std::string& err) {
@@ -135,6 +152,7 @@ bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, std::s
     const auto& p = *it;
     // finish() synchronizes this stream before the host reads h_out_. When mapped output is available,
     // write the reduced rows there directly, avoiding a separate device-to-host copy for every layer.
+    if (tokens_ <= 0 || tokens_ > MAXT) return true;
     float* sum = remote.zero_copy_ ? remote.z_out_ : p.sum;
     reduce_experts<<<dim3(((H / 4) + 255) / 256, tokens_), 256, 0, remote.stream_>>>(
         reinterpret_cast<const float4*>(remote.d_out_), (const ReduceMeta*) metadata,
@@ -145,14 +163,15 @@ bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, std::s
 }
 
 void RemoteExpertOpt::accumulate(const RemoteExperts& remote) {
+    if (!h_sum_ || !h_mask_ || !remote.h_out_ || tokens_ <= 0 || token_begin_ < 0 || token_begin_ > MAXT - tokens_) return;
     float* __restrict__ dst = h_sum_ + (int64_t) token_begin_ * H;
     const float* __restrict__ src = remote.h_out_;
     const int64_t total = (int64_t) tokens_ * H;
     for (int64_t i = 0; i < total; ++i) dst[i] += src[i];
-    int32_t* __restrict__ mask = h_mask_ + token_begin_ * K;
+    int32_t* __restrict__ mask = h_mask_ + (int64_t) token_begin_ * K;
     const uint8_t* __restrict__ owned = remote.owned_.data();
-    const int nk = tokens_ * K;
-    for (int i = 0; i < nk; ++i) mask[i] |= owned[i] != 0;
+    const size_t nk = (std::min)((size_t) tokens_ * (size_t) K, remote.owned_.size());
+    for (size_t i = 0; i < nk; ++i) mask[i] |= owned[i] != 0;
 }
 
 void RemoteExpertOpt::copy_rows(float* dst, const float* src, int token_begin, int tokens,
@@ -186,12 +205,18 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
     thread_local std::vector<uint8_t> resident;
     resident.assign(primary.size(), 0);
     for (size_t i = 0; i < primary.size(); ++i) resident[i] = primary[i] >= 0;
-    for (const auto& [i, slot] : pending) resident[(size_t) i] = 1;
+    for (const auto& [i, slot] : pending) {
+        if (i >= 0 && (size_t) i < resident.size()) resident[(size_t) i] = 1;
+    }
     for (const auto& p : peers_) {
         const auto& r = *p.remote;
-        for (int32_t l = 0; l < (int32_t) r.layers_present_.size(); ++l)
-            for (int32_t e = 0; e < r.n_expert_; ++e)
-                if (r.cache_.slot_of(l, e) >= 0) resident[(size_t) l * r.n_expert_ + e] = 1;
+        if (r.n_expert_ <= 0) continue;
+        for (int32_t l = 0; l < (int32_t) r.layers_present_.size(); ++l) {
+            const size_t base = (size_t) l * (size_t) r.n_expert_;
+            if (base >= resident.size()) break;
+            for (int32_t e = 0; e < r.n_expert_ && base + (size_t) e < resident.size(); ++e)
+                if (r.cache_.slot_of(l, e) >= 0) resident[base + (size_t) e] = 1;
+        }
     }
     struct Swap { float gain; int32_t layer, in, out; };
     std::string err;
@@ -202,17 +227,21 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
         swaps.clear();
         if (candidates.capacity() < (size_t) r.n_expert_) candidates.reserve((size_t) r.n_expert_);
         if (victims.capacity() < (size_t) r.n_expert_) victims.reserve((size_t) r.n_expert_);
+        const size_t min_vec_sz = (std::min)((std::min)(usage.size(), primary.size()), resident.size());
         for (int32_t l = 0; l < (int32_t) r.layers_present_.size(); ++l) {
             candidates.clear(); victims.clear();
-            const size_t base = (size_t) l * r.n_expert_;
+            if (r.n_expert_ <= 0) break;
+            const size_t base = (size_t) l * (size_t) r.n_expert_;
+            if (base >= min_vec_sz) break;
             float primary_cold = 1.0e30f;
-            for (int32_t e = 0; e < r.n_expert_; ++e) {
-                const float u = usage[base + e];
-                if (primary[base + e] >= 0) primary_cold = std::min(primary_cold, u);
+            for (int32_t e = 0; e < r.n_expert_ && base + (size_t) e < min_vec_sz; ++e) {
+                const float u = usage[base + (size_t) e];
+                if (!std::isfinite(u)) continue;
+                if (primary[base + (size_t) e] >= 0) primary_cold = (std::min)(primary_cold, u);
                 if (r.cache_.slot_of(l, e) >= 0) victims.emplace_back(u, e);
-                else if (!resident[base + e] && u >= 2.0f) candidates.emplace_back(u, e);
+                else if (!resident[base + (size_t) e] && u >= 2.0f) candidates.emplace_back(u, e);
             }
-            const size_t n = std::min(candidates.size(), victims.size());
+            const size_t n = (std::min)(candidates.size(), victims.size());
             if (!n) continue;
             std::sort(candidates.begin(), candidates.end(), [](auto& a, auto& b) { return a.first > b.first; });
             std::partial_sort(victims.begin(), victims.begin() + n, victims.end(),
@@ -220,25 +249,50 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
             for (size_t i = 0; i < n; ++i) {
                 if (victims[i].first > primary_cold) break;
                 if (candidates[i].first < victims[i].first + 1.5f) break;
-                swaps.push_back({candidates[i].first - victims[i].first, l, candidates[i].second, victims[i].second});
+                const float gain = candidates[i].first - victims[i].first;
+                if (!std::isfinite(gain)) continue;
+                swaps.push_back({gain, l, candidates[i].second, victims[i].second});
             }
         }
         std::sort(swaps.begin(), swaps.end(), [](auto& a, auto& b) { return a.gain > b.gain; });
         if ((int) swaps.size() > max_swaps) swaps.resize((size_t) max_swaps);
         if (swaps.empty()) continue;
+        bool blobs_ok = true;
+        for (const auto& s : swaps) {
+            if (source.blob(s.layer, s.in) == nullptr || r.cache_.slot_of(s.layer, s.out) < 0) {
+                blobs_ok = false;
+                break;
+            }
+        }
+        if (!blobs_ok) return false;
         const OnDevice on(r.device_);
+        size_t submitted = 0;
         for (const auto& s : swaps) {
             const uint8_t* in_blob = source.blob(s.layer, s.in);
-            if (!r.cache_.fill_slot(r.cache_.slot_of(s.layer, s.out), in_blob,
-                                    r.stream_, err, (int64_t) lay.blob_bytes(s.layer))) return false;
+            if (!in_blob || !r.cache_.fill_slot(r.cache_.slot_of(s.layer, s.out), in_blob,
+                                    r.stream_, err, (int64_t) lay.blob_bytes(s.layer))) {
+                if (submitted > 0 && cudaStreamSynchronize(r.stream_) == cudaSuccess) {
+                    for (size_t j = 0; j < submitted; ++j) {
+                        const auto& done = swaps[j];
+                        r.cache_.replace(done.layer, done.out, done.in);
+                        const size_t base = (size_t) done.layer * (size_t) r.n_expert_;
+                        if (base + (size_t) done.out < resident.size()) resident[base + (size_t) done.out] = 0;
+                        if (base + (size_t) done.in < resident.size()) resident[base + (size_t) done.in] = 1;
+                    }
+                }
+                return false;
+            }
             source.note_async_read(in_blob, r.stream_);   // #1237
+            ++submitted;
         }
-        if (!check(cudaStreamSynchronize(r.stream_), err)) return false;
+        if (!check(cudaStreamSynchronize(r.stream_), err)) {
+            return false;
+        }
         for (const auto& s : swaps) {
             r.cache_.replace(s.layer, s.out, s.in);
-            const size_t base = (size_t) s.layer * r.n_expert_;
-            resident[base + s.out] = 0;
-            resident[base + s.in] = 1;
+            const size_t base = (size_t) s.layer * (size_t) r.n_expert_;
+            if (base + (size_t) s.out < resident.size()) resident[base + (size_t) s.out] = 0;
+            if (base + (size_t) s.in < resident.size()) resident[base + (size_t) s.in] = 1;
         }
     }
     return true;

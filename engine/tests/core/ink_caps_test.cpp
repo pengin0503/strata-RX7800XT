@@ -72,7 +72,8 @@ int main() {
         CHECK(p.asked == 2);
         CHECK(!p.has_int8(-1, sm86));
         CHECK(p.asked == 2);
-        CHECK(p.has_int8(kInkCapDevices + 5, sm86));   // an index past the table shares the last slot instead of overflowing
+        CHECK(p.has_int8(kInkCapDevices + 5, sm86));   // an index past the table probes directly without aliasing or overflowing
+        CHECK(!p.has_int8(kInkCapDevices + 5, sm60));  // uncached: never aliases slot N-1
     }
     if (failed) { std::fprintf(stderr, "%d check(s) failed\n", failed); return 1; }
     std::puts("ink_caps_test: ok");

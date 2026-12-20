@@ -130,6 +130,7 @@ std::optional<uint64_t> available_host_bytes();
 /// parked in 8 GiB in the report), in steps of 256, and 0 (off) when less than 1024 would be left to give.  Unknown telemetry: 0.
 inline int64_t auto_conversation_cache_mib(std::optional<uint64_t> available, int64_t min_free_mib) {
     if (!available) return 0;
+    if (min_free_mib < 0) min_free_mib = 0;
     const int64_t usable = (int64_t) (*available >> 20) - min_free_mib;
     if (usable <= 0) return 0;
     int64_t mib = usable * 2 / 5;
@@ -178,7 +179,7 @@ EvictForRam evict_for_ram(Admit admit, Available available, Evict evict, size_t 
     }
     while (!r.fits && r.evicted < max_evictions) {
         const std::optional<uint64_t> before = available();
-        const size_t freed = evict();
+        const uint64_t freed = evict();
         if (freed == 0) break;
         ++r.evicted;
         r.fits = admit();

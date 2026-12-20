@@ -31,6 +31,7 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
     if (thread_.joinable()) { err = "RouterLookahead: already started"; return false; }
     if (src == nullptr || (!allow_cold_source && !src->warms())) { err = "RouterLookahead: the expert source does not warm"; return false; }
     if (n_embd <= 0 || n_expert <= 0 || n_embd % 8 != 0 ||
+        n_embd > (std::numeric_limits<int>::max)() || n_expert > (std::numeric_limits<int>::max)() ||
         (uint64_t) n_embd > (uint64_t) SIZE_MAX / (uint64_t) n_expert) {
         err = "RouterLookahead: n_embd is not a multiple of 8";
         return false;
@@ -62,12 +63,12 @@ void RouterLookahead::submit(int64_t layer, const float* x, int64_t n_tok, const
         // Zero-drop latest-submission overwrite: even when busy_ is true, overwrite the pending staging slot
         // (worker runs from work_x_ / work_res_) so the freshest L+1/L+2 prediction is never skipped!
         if (pending_) skipped_.fetch_add(1, std::memory_order_relaxed);  // superseded unstarted older layer
-        n_tok_ = std::min<int64_t>(n_tok, 8);
+        n_tok_ = (std::min<int64_t>)(n_tok, 8);
         std::memcpy(x_.data(), x, (size_t) (n_tok_ * n_embd_) * sizeof(float));
         layer_ = layer + 1;
         has_res_ = host_res != nullptr;
         if (has_res_) {   // the rows of layer + 1 .. + depth, as they are now: the table changes while this runs
-            const int64_t l1 = std::min<int64_t>(layer_ + depth_, (int64_t) routers_.size());
+            const int64_t l1 = (std::min<int64_t>)(layer_ + depth_, (int64_t) routers_.size());
             res_.assign(host_res + (size_t) (layer_ * n_expert_), host_res + (size_t) (l1 * n_expert_));
         }
         sub_gen_ = gen_.load(std::memory_order_relaxed);
@@ -77,7 +78,14 @@ void RouterLookahead::submit(int64_t layer, const float* x, int64_t n_tok, const
 }
 
 void RouterLookahead::enable_stats(int64_t n_layers) {
-    words_ = (n_expert_ + 63) / 64;
+    if (n_layers <= 0 || n_expert_ <= 0) return;
+    const int64_t w = (n_expert_ + 63) / 64;
+    if (w <= 0 || (uint64_t) n_layers > (std::numeric_limits<size_t>::max)() / (uint64_t) (3 * w) ||
+        (uint64_t) n_layers > (std::numeric_limits<size_t>::max)() / (uint64_t) kVoteN) return;
+    std::unique_lock<std::mutex> lk(mu_);
+    if (busy_) cv_.wait(lk, [&] { return !busy_; });
+    words_ = w;
+    stats_layers_ = n_layers;
     pmask_.reset(new std::atomic<uint64_t>[(size_t) (n_layers * 3 * words_)]);
     pstamp_.reset(new std::atomic<uint64_t>[(size_t) n_layers]);
     for (int64_t i = 0; i < n_layers * 3 * words_; ++i) pmask_[(size_t) i].store(0, std::memory_order_relaxed);
@@ -89,7 +97,7 @@ void RouterLookahead::enable_stats(int64_t n_layers) {
 
 // the dispatch thread: score the prediction made for `layer` against the experts it routes outside the GPU cache
 void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, const int32_t* host_res, int pcie_num) {
-    if (!stats_on_ || layer < 1 || layer >= (int64_t) routers_.size()) return;
+    if (!stats_on_ || layer < 1 || layer >= (int64_t) routers_.size() || layer >= stats_layers_) return;
     ++st_layers_;
     if (pstamp_[(size_t) layer].load(std::memory_order_acquire) != gen_.load(std::memory_order_relaxed) + 1) {
         ++st_nopred_;
@@ -120,11 +128,11 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
             vt[nv++] = v - 1;
         }
         // the misses in routing order (first appearance), the PCIe share = the last (n_miss * pcie_num / 256) of them
-        const int m = ((int) order_miss.size() * pcie_num) >> 8;
+        const int m = pcie_num > 0 ? (int) (((int64_t) order_miss.size() * (int64_t) pcie_num) >> 8) : 0;
         st_pch_ += (uint64_t) m;
         if (m > 0) {
             pcie_mask.assign((size_t) words_, 0);
-            const size_t suffix_start = order_miss.size() - (size_t) std::min<int>(m, (int) order_miss.size());
+            const size_t suffix_start = order_miss.size() - (size_t) (std::min<int>)(m, (int) order_miss.size());
             for (size_t i = suffix_start; i < order_miss.size(); ++i) {
                 const int32_t pe = order_miss[i];
                 pcie_mask[(size_t) (pe >> 6)] |= 1ull << (pe & 63);
@@ -132,7 +140,7 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
         }
         int seen = 0, hits = 0, covered = 0;
         for (int s = 0; s < 3; ++s) {
-            const int top = std::min(vm[s], nv);
+            const int top = (std::min)(vm[s], nv);
             for (; seen < top; ++seen) {
                 const int32_t e = vt[seen];
                 const size_t widx = (size_t) (e >> 6);
@@ -188,7 +196,7 @@ void RouterLookahead::run() {
     std::vector<float> logits((size_t) (8 * n_expert_));
     struct TopEntry { float val; int32_t idx; };
     std::vector<TopEntry> topk;
-    topk.reserve((size_t) std::min<int64_t>(k_ + 10, n_expert_));
+    topk.reserve((size_t) (std::min<int64_t>)(k_ + 10, n_expert_));
     std::vector<int64_t> want;
     // Validate a cached position against the current list, so clear() needs
     // no full expert-table reset. Vote order matches first occurrence too.
@@ -209,6 +217,7 @@ void RouterLookahead::run() {
 #endif
     for (;;) {
         int64_t layer, nt;
+        int depth_snap = 1;
         const int32_t* host_res;   // worker-owned snapshot starting at layer_
         ForesightSwap* fs;
         uint64_t sgen;
@@ -220,6 +229,7 @@ void RouterLookahead::run() {
             busy_ = true;
             layer = layer_;
             nt = n_tok_;
+            depth_snap = depth_;
             // Exchange ownership under the mailbox mutex. Both activation
             // vectors have room and live objects for the longest next submit.
             work_x_.swap(x_);
@@ -234,13 +244,15 @@ void RouterLookahead::run() {
         }
         const auto t0 = std::chrono::steady_clock::now();
         const int64_t layer0 = layer;
-        const int depth = src_ != nullptr && !src_->read_ahead_open() ? 1 : depth_;   // 149: the gate closed
+        const int depth = src_ != nullptr && !src_->read_ahead_open() ? 1 : depth_snap;   // 149: the gate closed
         for (int dj = 0; dj < depth && layer0 + dj < (int64_t) routers_.size(); ++dj) {
             layer = layer0 + dj;
             want.clear();
             wconf.clear();
             const bool scored = src_->wants_scores();
-            const int32_t* resident = host_res ? host_res + dj * n_expert_ : nullptr;
+            const int32_t* resident = (host_res && (size_t) (dj + 1) * (size_t) n_expert_ <= work_res_.size())
+                                          ? host_res + (size_t) dj * (size_t) n_expert_
+                                          : nullptr;
             // A fully resident snapshot has no possible warm or foresight
             // candidates. Still publish empty stats and notify the source.
             const bool all_resident = resident &&
@@ -281,11 +293,12 @@ void RouterLookahead::run() {
                 }
 #endif
             }
-            const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
-            const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
+            const bool do_stats = stats_on_ && dj == 0 && layer >= 0 && layer < stats_layers_;
+            const int kmax = do_stats ? (int) (std::min<int64_t>)(k_ + 10, n_expert_) : k_;
+            const int ks[3] = {k_, (int) (std::min<int64_t>)(k_ + 4, n_expert_), kmax};
             const float depth_scale = 1.0f / (float) (1u << dj);
             const float inv_k_depth = depth_scale / (float) k_;
-            if (stats_on_ && dj == 0) {
+            if (do_stats) {
                 sm.assign((size_t) (3 * words_), 0);
                 votes.clear();   // (sum of 64 - rank, expert)
             }
@@ -293,12 +306,15 @@ void RouterLookahead::run() {
                 const float* lt = logits.data() + (size_t) (t * n_expert_);
                 // Sequential single-pass top-kmax selection with a min-heap of size kmax:
                 // avoids per-token order[] refill and indirect loads on non-qualifying experts.
+                auto clean_logit = [](float v) noexcept -> float {
+                    return std::isnan(v) ? -(std::numeric_limits<float>::infinity)() : v;
+                };
                 topk.resize((size_t) kmax);
-                for (int e = 0; e < kmax; ++e) topk[(size_t) e] = {lt[e], e};
+                for (int e = 0; e < kmax; ++e) topk[(size_t) e] = {clean_logit(lt[e]), e};
                 if (kmax < (int) n_expert_) {
                     std::make_heap(topk.begin(), topk.end(), better);
                     for (int64_t e = kmax; e < n_expert_; ++e) {
-                        const float v = lt[(size_t) e];
+                        const float v = clean_logit(lt[(size_t) e]);
                         if (v > topk[0].val) {
                             topk[0] = {v, (int32_t) e};
                             // Sift down the new root in the min-heap (smallest logit at index 0).
@@ -334,17 +350,17 @@ void RouterLookahead::run() {
                             if (fresh) wconf.push_back(c);
                             else if (c > wconf[slot]) wconf[slot] = c;
                         }
-                        if (stats_on_ && dj == 0) {
+                        if (do_stats) {
                             if (fresh) votes.emplace_back(64 - j, (int32_t) e);
                             else votes[slot].first += 64 - j;
                         }
                     }
-                    if (stats_on_ && dj == 0)
+                    if (do_stats)
                         for (int s = 0; s < 3; ++s)
                             if (j < ks[s]) sm[(size_t) (s * words_ + (e >> 6))] |= 1ull << (e & 63);
                 }
             }
-            if (stats_on_ && dj == 0) {
+            if (do_stats) {
                 std::sort(votes.begin(), votes.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
                 for (int i = 0; i < kVoteN; ++i)
                     pvote_[(size_t) (layer * kVoteN + i)].store(i < (int) votes.size() ? votes[(size_t) i].second + 1 : 0,

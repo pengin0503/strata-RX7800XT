@@ -54,7 +54,7 @@ void Dflash2Drafter::copy_log_state_from(const Dflash2Drafter& src) {
 }
 
 void Dflash2Drafter::invalidate_ring() {
-    ++epoch_;
+    epoch_ = (epoch_ == (std::numeric_limits<int32_t>::max)()) ? 1 : (epoch_ + 1);
     ring_hi_ = 0;
     for (int64_t& t : slot_pos_) t = -1;
 }
@@ -67,10 +67,12 @@ void Dflash2Drafter::stash_push(Lineage&& l) {
 
 void Dflash2Drafter::log_stage(int64_t pos0, int n) {
     if (!log_on_ || pos0 < 0 || n <= 0) return;
-    const int clamped = std::min(n, kRows);
+    const int clamped = (std::min)(n, kRows);
+    if (pos0 > (int64_t) (std::numeric_limits<int32_t>::max)() - clamped) return;
     pend_pos0_ = pos0;
     pend_n_ = clamped;
-    for (int i = 0; i < clamped; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + i);
+    const uint64_t ep = static_cast<uint64_t>(static_cast<uint32_t>(epoch_)) << 32;
+    for (int i = 0; i < clamped; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = static_cast<int64_t>(ep | static_cast<uint32_t>(pos0 + i));
 }
 
 void Dflash2Drafter::log_flush() {
@@ -79,7 +81,7 @@ void Dflash2Drafter::log_flush() {
         pend_n_ = 0;
         return;
     }
-    const int clamped = std::min(pend_n_, kRows);
+    const int clamped = (std::min)(pend_n_, kRows);
     // Failure is unreachable for a validated, same-geometry drafter.
     if (!cur_.store(pend_pos0_, clamped, N_, h_logq_, h_logd_)) invalidate_ring();
     pend_pos0_ = -1;
@@ -94,10 +96,15 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     if (!ctx_batch_) ctx_batch_ = new CtxBatch();
     std::vector<int32_t>& pos = ctx_batch_->rb_pos_scratch;
     pos.clear();
-    const size_t est = hi > lo ? (size_t)std::min<int64_t>(hi-lo,kRing) : 0;
+    const size_t est = hi > lo ? (size_t)(std::min<int64_t>)(hi - lo, kRing) : 0;
     int64_t n_missing = 0;
+    const uint64_t ep_tag = static_cast<uint64_t>(static_cast<uint32_t>(epoch_)) << 32;
     for (int64_t p = lo; p < hi; ++p) {
-        if (slot_pos_[(size_t) (p % kRing)] == (((int64_t) epoch_ << 32) | p)) continue;   // the ring already holds this row
+        if (p > (int64_t) (std::numeric_limits<int32_t>::max)()) {
+            err = "dflash2: ring position exceeds int32 tag range";
+            return false;
+        }
+        if (slot_pos_[(size_t) (p % kRing)] == static_cast<int64_t>(ep_tag | static_cast<uint32_t>(p))) continue;   // the ring already holds this row
         if (cur_.logged(p)) {
             if (pos.empty() && pos.capacity() < est) pos.reserve(est);
             pos.push_back((int32_t) p);
@@ -115,10 +122,17 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
         err = "dflash2: ring rebuild exceeds staging capacity";
         return false;
     }
+    if (N_ <= 0 || (N_ % 32) != 0) {
+        err = "dflash2: invalid hidden size for ring rebuild";
+        return false;
+    }
     const size_t n_b = (size_t) N_, nb32 = (size_t) (N_ / 32);
     if (rb_q_ == nullptr) {
         if (cudaMalloc((void**) &rb_q_, (cap + kRows) * n_b) != cudaSuccess || cudaMalloc((void**) &rb_d_, (cap + kRows) * nb32 * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &rb_pos_, (cap + kRows) * sizeof(int32_t)) != cudaSuccess) {
+            cudaMalloc((void**) &rb_pos_, (cap + kRows) * sizeof(int32_t)) != cudaSuccess ||
+            cudaMemsetAsync(rb_q_, 0, (cap + kRows) * n_b, cs_) != cudaSuccess ||
+            cudaMemsetAsync(rb_d_, 0, (cap + kRows) * nb32 * sizeof(float), cs_) != cudaSuccess) {
+            (void) cudaStreamSynchronize(cs_);
             if (rb_q_) cudaFree(rb_q_);
             if (rb_d_) cudaFree(rb_d_);
             if (rb_pos_) cudaFree(rb_pos_);
@@ -127,13 +141,11 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
             err = "dflash2: the ring rebuild's scratch does not fit";
             return false;
         }
-        cudaMemsetAsync(rb_q_, 0, (cap + kRows) * n_b, cs_);
-        cudaMemsetAsync(rb_d_, 0, (cap + kRows) * nb32 * sizeof(float), cs_);
         rb_bytes_ = (cap + kRows) * (n_b + nb32 * sizeof(float) + sizeof(int32_t));
         vram_ += rb_bytes_;
     }
     auto* cb = ctx_batch_;
-    if (!cb->ensure_rb_host(std::max(cap, rows), n_b, nb32, err)) return false;
+    if (!cb->ensure_rb_host((std::max)(cap, rows), n_b, nb32, err)) return false;
     if (!cur_.gather(pos, n_b, cb->rb_hq, cb->rb_hd)) {
         err = "dflash2: inconsistent ring log layout";
         return false;
@@ -170,7 +182,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
         return false;
     }
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2: ring rebuild: ") + cudaGetErrorString(cudaGetLastError()); return false; }
-    for (int32_t p : pos) slot_pos_[(size_t) (p % kRing)] = ((int64_t) epoch_ << 32) | p;
+    for (int32_t p : pos) slot_pos_[(size_t) (p % kRing)] = static_cast<int64_t>(ep_tag | static_cast<uint32_t>(p));
     if (context_grid_probe_)
         std::fprintf(stderr, "strata dflash2: rebuild grid mode=%d rows=%zu tile=%d kv=%d\n",
                      context_grid_mode_, rows, batch, grids);
@@ -180,7 +192,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
 
 bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold, std::string& err) {
     if (!context_wait(err)) return false;
-    resume = ids != nullptr ? std::max<int64_t>(0, std::min(resume, n)) : 0;
+    resume = ids != nullptr ? (std::max<int64_t>)(0, (std::min)(resume, n)) : 0;
     if (cold) *cold = false;
     ++ring_stats.requests;
     last_rebuilt = last_missing = 0;

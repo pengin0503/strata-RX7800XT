@@ -207,9 +207,9 @@ struct AdaptiveAttnTuneArchSpec {
                lds_bytes_per_cu >= lds_bytes_per_block &&
                max_waves_per_cu > 0u &&
                max_blocks_per_cu > 0u &&
-               std::isnormal(mem_bandwidth_gbps) && mem_bandwidth_gbps > 0.0 &&
-               std::isnormal(compute_tflops_fp16) && compute_tflops_fp16 > 0.0 &&
-               std::isfinite(cache_bw_multiplier) && cache_bw_multiplier >= 1.0 &&
+               std::isnormal(mem_bandwidth_gbps) && mem_bandwidth_gbps > 0.0 && mem_bandwidth_gbps <= 1e9 &&
+               std::isnormal(compute_tflops_fp16) && compute_tflops_fp16 > 0.0 && compute_tflops_fp16 <= 1e9 &&
+               std::isfinite(cache_bw_multiplier) && cache_bw_multiplier >= 1.0 && cache_bw_multiplier <= 1e6 &&
                std::isfinite(split_k_reduce_overhead_us) && split_k_reduce_overhead_us >= 0.0;
     }
 };
@@ -739,6 +739,7 @@ private:
                                    (1.0 + (arch.cache_bw_multiplier - 1.0) * mall_ratio) *
                                    std::max(0.08, cu_sat) * (0.42 + 0.58 * occupancy) *
                                    kv_coalesce_eff * stage_hiding;
+        if (!std::isfinite(eff_bw_gbps) || eff_bw_gbps <= 0.0 || !std::isfinite(eff_bw_gbps * 1e9)) return out;
         const double mem_time_us = (kv_working_set_bytes * static_cast<double>(q_tiles) / (eff_bw_gbps * 1e9)) * 1e6;
 
         const double total_flops = 4.0 * static_cast<double>(geom.batch_size) * static_cast<double>(geom.n_q_heads) *
@@ -750,6 +751,7 @@ private:
             (0.45 + 0.55 * std::min(1.0, static_cast<double>(tile_area64) / 2048.0)) * (0.65 + 0.35 * q_fill_ratio);
         const double eff_tflops = arch.compute_tflops_fp16 * std::max(0.08, cu_sat) *
                                   (0.45 + 0.55 * occupancy) * tile_mma_eff;
+        if (!std::isfinite(eff_tflops) || eff_tflops <= 0.0 || !std::isfinite(eff_tflops * 1e12)) return out;
         const double compute_time_us = (total_flops / (eff_tflops * 1e12)) * 1e6;
 
         const double kernel_time_us =
@@ -785,7 +787,7 @@ private:
         const std::uint64_t effective_q_rows =
             static_cast<std::uint64_t>(geom.q_len) * static_cast<std::uint64_t>(geom.gqa_group_size());
         for (const std::uint32_t tq : kTileQCandidates) {
-            if (tq > 16u && static_cast<std::uint64_t>(tq) > effective_q_rows * 2u) continue;
+            if (tq > 16u && effective_q_rows < (static_cast<std::uint64_t>(tq) + 1ULL) / 2ULL) continue;
             if (!geom.is_decode() && tq < 16u && effective_q_rows >= 16u) continue;
             for (const std::uint32_t tkv : kTileKvCandidates) {
                 for (const std::uint32_t sk : kSplitKCandidates) {

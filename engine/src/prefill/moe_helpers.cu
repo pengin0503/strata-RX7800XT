@@ -78,7 +78,7 @@ copy16_kernel(const uint4* __restrict__ a, int64_t na, const uint4* __restrict__
         else if (i < n) c_dst[i - na - nb] = c[i - na - nb];
         else if (i < n + nz) ab_dst[na + nb + (i - n)] = make_uint4(0, 0, 0, 0);
         else if (i < n + 2 * nz) c_dst[nc + (i - n - nz)] = make_uint4(0, 0, 0, 0);
-        else if (i == n + 2 * nz && tail != nullptr) *tail_dst = *tail;
+        else if (i == n + 2 * nz && tail != nullptr && tail_dst != nullptr) *tail_dst = *tail;
     }
 }
 // copy16_kernel for an MMQ group: blockIdx.y is the expert (first + y); the last one (n - 1) also zeroes nz uint4
@@ -244,12 +244,14 @@ unsigned blocks_60cu(int64_t n, unsigned cap = kGfx1101GridCap) {
 // 144-149 included (128 weights; 34 / 26 / 30 / 42 / 50 / 58 bytes); tests/quant/type_geometry_oracle.cpp checks it against ggml's
 // own table.  An id the table does not know has no size here (0): no prompt path reads such a matrix.
 size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
+    if (rows <= 0 || cols <= 0) return 0;
     const ::strata::quant::TypeInfo* ti = ::strata::quant::type_info(t);
-    if (ti == nullptr) return 0;
+    if (ti == nullptr || ti->blck <= 0) return 0;
     return (size_t) rows * (size_t) (cols / ti->blck) * ti->bytes;
 }
 
 size_t q8_bytes(int64_t rows, int64_t cols) {
+    if (rows <= 0 || cols <= 0) return 0;
     return (size_t) rows * (size_t) pad512(cols) * kQ8_1MmqBytes / (4 * kQK8_1) + 128 * kQ8_1MmqBytes;
 }
 
@@ -270,20 +272,22 @@ void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const
             (const uint4*) gate, na, (const uint4*) up, na, (uint4*) gu_dst, (const uint4*) down, nc, (uint4*) d_dst,
             (const uint4*) tail, (uint4*) tail_dst, nz);
     } else {
-        if (tail) ck(cudaMemcpyAsync(tail_dst, tail, 16, cudaMemcpyDeviceToDevice, s), "gather_native tail");
+        if (tail && tail_dst) ck(cudaMemcpyAsync(tail_dst, tail, 16, cudaMemcpyDeviceToDevice, s), "gather_native tail");
         if (zero_bytes) {
             ck(cudaMemsetAsync((uint8_t*) gu_dst + 2 * gu_half_bytes, 0, zero_bytes, s), "gather_native zero gu");
             ck(cudaMemsetAsync((uint8_t*) d_dst + d_bytes, 0, zero_bytes, s), "gather_native zero d");
         }
         const int64_t na = (int64_t) gu_half_bytes, nc = (int64_t) d_bytes;
         const int64_t work = 2 * na + nc;
+        if (work > 0) {
 #if defined(__HIPCC__)
-        const unsigned grid = blocks_60cu(work);
+            const unsigned grid = blocks_60cu(work);
 #else
-        const unsigned grid = blocks(work);
+            const unsigned grid = blocks(work);
 #endif
-        copy1_kernel<<<grid, kHelperThreads, 0, s>>>((const uint8_t*) gate, na, (const uint8_t*) up, na,
-                                                     (uint8_t*) gu_dst, (const uint8_t*) down, nc, (uint8_t*) d_dst);
+            copy1_kernel<<<grid, kHelperThreads, 0, s>>>((const uint8_t*) gate, na, (const uint8_t*) up, na,
+                                                         (uint8_t*) gu_dst, (const uint8_t*) down, nc, (uint8_t*) d_dst);
+        }
     }
     ck(cudaGetLastError(), "gather_native");
 }
@@ -295,7 +299,10 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
     if (tail_off == 0) tail_dst = nullptr;
     uintptr_t a = (uintptr_t) gu_dst | (uintptr_t) d_dst | up_off | gu_half_bytes | down_off | d_bytes | gu_stride | d_stride |
                   tail_off | (uintptr_t) tail_dst | zero_bytes;
-    for (int q = g.first; q < g.n; ++q) a |= (uintptr_t) g.blob[q];
+    for (int q = g.first; q < g.n; ++q) {
+        if (g.blob[q] == nullptr) return false;
+        a |= (uintptr_t) g.blob[q];
+    }
     if (a % 16 != 0) return false;
     GroupArgs ga{};
     for (int q = g.first; q < g.n; ++q) ga.blob[q] = g.blob[q];
@@ -306,6 +313,7 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
     ga.tail_off = (int64_t) tail_off / 16;
     const int64_t na = (int64_t) gu_half_bytes / 16, nc = (int64_t) d_bytes / 16, nz = (int64_t) zero_bytes / 16;
     const int64_t work = 2 * na + nc + 2 * nz + (tail_dst != nullptr ? 1 : 0);
+    if (work <= 0) return true;
     const unsigned n_exp = (unsigned) (g.n - g.first);
 #if defined(__HIPCC__)
     const unsigned gx = blocks_60cu(work, std::max<unsigned>(1u, (kGfx1101GridCap + n_exp - 1u) / n_exp));

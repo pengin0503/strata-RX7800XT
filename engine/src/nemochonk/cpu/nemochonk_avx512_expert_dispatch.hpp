@@ -1364,6 +1364,9 @@ class ExpertDequantDotRegistry {
                                 ? row_stride_bytes_override
                                 : row_stride_bytes(codec_name, k);
     if (rows > 0U && k > 0U && stride == 0ULL) return false;
+    if (rows > 0U && stride > std::numeric_limits<size_t>::max() / static_cast<size_t>(rows)) {
+      return false;
+    }
     const DotRowFn fn = entry->dot_row;
     const size_t total_mat_bytes = static_cast<size_t>(rows) * static_cast<size_t>(stride);
     for (uint32_t r = 0; r < rows; ++r) {
@@ -1438,6 +1441,11 @@ inline bool run_bottleneck_expert_ffn(const ExpertDequantDotRegistry& registry,
   std::vector<float>& hidden = scratch_hidden ? *scratch_hidden : local_scratch;
   hidden.resize(dims.hidden_dim);
 
+  if (up_stride > std::numeric_limits<size_t>::max() / static_cast<size_t>(dims.hidden_dim) ||
+      down_stride > std::numeric_limits<size_t>::max() / static_cast<size_t>(dims.latent_dim)) {
+    return false;
+  }
+
   const DotRowFn fn = entry->dot_row;
   const size_t total_up_bytes = static_cast<size_t>(dims.hidden_dim) * static_cast<size_t>(up_stride);
   for (uint32_t j = 0; j < dims.hidden_dim; ++j) {
@@ -1471,6 +1479,20 @@ inline bool accumulate_routed_cold_experts_ffn(
     const BottleneckExpertDims& dims = BottleneckExpertDims{},
     bool zero_init_output = true) {
   if (!x_latent || !y_latent_accum || dims.latent_dim == 0U || dims.hidden_dim == 0U) return false;
+  {
+    const size_t latent_bytes = static_cast<size_t>(dims.latent_dim) * sizeof(float);
+    const uintptr_t x_beg = reinterpret_cast<uintptr_t>(x_latent);
+    const uintptr_t y_beg = reinterpret_cast<uintptr_t>(y_latent_accum);
+    if (latent_bytes > std::numeric_limits<uintptr_t>::max() - x_beg ||
+        latent_bytes > std::numeric_limits<uintptr_t>::max() - y_beg) {
+      return false;
+    }
+    const uintptr_t x_end = x_beg + latent_bytes;
+    const uintptr_t y_end = y_beg + latent_bytes;
+    if (!(y_end <= x_beg || x_end <= y_beg)) {
+      return false;
+    }
+  }
   if (zero_init_output) {
     std::fill_n(y_latent_accum, dims.latent_dim, 0.0f);
   }
@@ -1491,7 +1513,8 @@ inline bool accumulate_routed_cold_experts_ffn(
       return false;
     }
     for (uint32_t i = 0; i < dims.latent_dim; ++i) {
-      const float next = y_latent_accum[i] + route_w * expert_out[i];
+      const float base = sanitize_finite_f32(y_latent_accum[i]);
+      const float next = base + route_w * expert_out[i];
       y_latent_accum[i] = sanitize_finite_f32(next);
     }
   }

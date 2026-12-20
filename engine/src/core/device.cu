@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <limits>
 #include <cstring>
 #include <mutex>
 #include <string_view>
@@ -67,7 +68,10 @@ bool compiled_for(std::string_view arch) noexcept {
     while (a <= list.size()) {
         size_t b = list.find(',', a);
         if (b == std::string_view::npos) b = list.size();
-        if (b - a == arch.size() && list.substr(a, b - a) == arch) return true;
+        std::string_view tok = list.substr(a, b - a);
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+        if (tok == arch) return true;
         a = b + 1;
     }
     return false;
@@ -153,7 +157,7 @@ cudaError_t cached_device_properties(int ordinal, cudaDeviceProp& out) {
 }
 
 // Lock-free cache for process-immutable driver & runtime versions (0 = empty, 1 = populating, 2 = ready).
-cudaError_t cached_runtime_versions(int& driver_ver, int& runtime_ver) {
+cudaError_t cached_runtime_versions(int& driver_ver, int& runtime_ver, const char** failed_api = nullptr) {
     static int g_driver = 0;
     static int g_runtime = 0;
     static std::atomic<int> state{0};
@@ -169,7 +173,11 @@ cudaError_t cached_runtime_versions(int& driver_ver, int& runtime_ver) {
         int drv = 0;
         int rt = 0;
         cudaError_t e = cudaDriverGetVersion(&drv);
-        if (e == cudaSuccess) e = cudaRuntimeGetVersion(&rt);
+        if (e != cudaSuccess && failed_api) *failed_api = "cudaDriverGetVersion";
+        if (e == cudaSuccess) {
+            e = cudaRuntimeGetVersion(&rt);
+            if (e != cudaSuccess && failed_api) *failed_api = "cudaRuntimeGetVersion";
+        }
         if (e == cudaSuccess) {
             g_driver = drv;
             g_runtime = rt;
@@ -345,7 +353,8 @@ DeviceInfo device_info(int ordinal) {
     d.free_bytes = free_b;
     d.total_bytes = total_b;
 
-    check(detail::cached_runtime_versions(d.driver_version, d.runtime_version), "cudaRuntimeGetVersion");
+    const char* ver_api = "cudaRuntimeGetVersion";
+    check(detail::cached_runtime_versions(d.driver_version, d.runtime_version, &ver_api), ver_api);
 
     // The engine supports compute capability 7.5 and newer (Turing: the QSA scorer's tf32 mma has a portable
     // fp32-FMA fallback below sm_80, the tensor-core prompt kernels refuse and fall back).  Compiling for a
@@ -555,16 +564,23 @@ PooledSyncEvent SyncEventPool::acquire(int ordinal) {
 void SyncEventPool::release(void* handle, int ordinal) noexcept {
 #if !defined(STRATA_GPU_METAL)
     if (!handle) return;
-    if (ordinal >= 0 && ordinal < kMaxDevices) {
-        auto& bucket = detail::event_bucket(ordinal);
-        std::lock_guard<std::mutex> lock(bucket.mu);
-        if (bucket.free_events.size() < kMaxEventsPerDevice) {
-            try {
-                bucket.free_events.push_back(handle);
-                return;
-            } catch (...) {
-                // Fall through to destroy handle instead of terminating inside noexcept.
+    int cur_dev = -1;
+    if (ordinal >= 0 && ordinal < kMaxDevices &&
+        cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev == ordinal) {
+        const cudaError_t qerr = cudaEventQuery((cudaEvent_t) handle);
+        if (qerr == cudaSuccess) {
+            auto& bucket = detail::event_bucket(ordinal);
+            std::lock_guard<std::mutex> lock(bucket.mu);
+            if (bucket.free_events.size() < kMaxEventsPerDevice) {
+                try {
+                    bucket.free_events.push_back(handle);
+                    return;
+                } catch (...) {
+                    // Fall through to destroy handle instead of terminating inside noexcept.
+                }
             }
+        } else {
+            (void) cudaGetLastError();
         }
     }
     (void) cudaEventDestroy((cudaEvent_t) handle);
@@ -668,6 +684,7 @@ bool NonBlockingStream::is_ready() const {
 DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
     : capacity_(bytes), ordinal_(ordinal), poison_(poison) {
     if (bytes == 0) throw CudaError("DeviceArena of 0 bytes", -1);
+    if (bytes > std::numeric_limits<size_t>::max()) throw CudaError("DeviceArena size exceeds size_t", -1);
     ensure_device(ordinal);
     // One allocation for the whole region.  cudaMalloc of a large block is the thing that can fail late, so it
     // happens once, here, before anything depends on it.
@@ -722,8 +739,11 @@ void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
     if (align == 0 || (align & (align - 1)) != 0) {
         throw CudaError("DeviceArena::alloc alignment must be a power of two", -1);
     }
+    if (align - 1 > std::numeric_limits<uint64_t>::max() - used_) {
+        throw CudaError("DeviceArena::alloc alignment overflow", -1);
+    }
     const uint64_t start = (used_ + align - 1) & ~(align - 1);
-    if (start + bytes > capacity_) {
+    if (start > capacity_ || bytes > capacity_ - start) {
         char msg[256];
         std::snprintf(msg, sizeof(msg),
                       "DeviceArena out of memory: asked for %llu B at offset %llu (align %llu) in a %llu B "

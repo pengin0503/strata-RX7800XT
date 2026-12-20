@@ -377,7 +377,8 @@ __device__ __forceinline__ int nt_ld_b2_i32(const void* ptr, int i32) {
 }
 
 __device__ __forceinline__ void q4k_scale_min(const uint8_t* scales8, int bq8_offset, uint16_t aux[2]) {
-    const auto* scales = reinterpret_cast<const uint16_t*>(scales8);
+    uint16_t scales[6];
+    __builtin_memcpy(scales, scales8, sizeof(scales));
     const int j  = bq8_offset >> 1;
     const int jm = j & 1;
     const uint32_t s0 = scales[jm + 0];
@@ -494,7 +495,9 @@ verify_mmvq_q4k_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
             const int t        = (n_q8 == 16) ? (blk_flat >> 4) : (blk_flat >> 3);
             const int b        = (n_q8 == 16) ? (blk_flat & 15) : (blk_flat & 7);
             const VerifyBlockQ8_1* src_b = X + static_cast<std::size_t>(t) * xb + sb0 * 8 + b;
-            sx_qs[t][b][w_off] = reinterpret_cast<const int*>(src_b->qs)[w_off];
+            int w_tmp = 0;
+            __builtin_memcpy(&w_tmp, src_b->qs + w_off * 4, sizeof(int));
+            sx_qs[t][b][w_off] = w_tmp;
             if (w_off == 0) sx_ds[t][b] = src_b->ds;
         }
         gfx11_lds_barrier();
@@ -595,7 +598,9 @@ verify_mmvq_q80_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
             const int t        = (n_q8 == 8) ? (blk_flat >> 3) : (blk_flat / n_q8);
             const int b        = (n_q8 == 8) ? (blk_flat & 7)  : (blk_flat - t * n_q8);
             const VerifyBlockQ8_1* src_b = X + static_cast<std::size_t>(t) * xb + b0 + b;
-            sx_qs[t][b][w_off ^ (b >> 2)] = reinterpret_cast<const int*>(src_b->qs)[w_off];
+            int w_tmp = 0;
+            __builtin_memcpy(&w_tmp, src_b->qs + w_off * 4, sizeof(int));
+            sx_qs[t][b][w_off ^ (b >> 2)] = w_tmp;
             if (w_off == 0) sx_ds[t][b] = src_b->ds;
         }
         gfx11_lds_barrier();
@@ -670,7 +675,9 @@ verify_mmvq_s8k_packed_w32_kernel(const int8_t* __restrict__ q, const float* __r
             const int t        = blk_flat >> 3;
             const int b        = blk_flat & 7;
             const VerifyBlockQ8_1* src_b = X + static_cast<std::size_t>(t) * xb + sb * 8 + b;
-            sx_qs[t][b][w_off ^ (b >> 2)] = reinterpret_cast<const int*>(src_b->qs)[w_off];
+            int w_tmp = 0;
+            __builtin_memcpy(&w_tmp, src_b->qs + w_off * 4, sizeof(int));
+            sx_qs[t][b][w_off ^ (b >> 2)] = w_tmp;
             if (w_off == 0) sx_ds[t][b] = src_b->ds;
         }
         gfx11_lds_barrier();
@@ -744,7 +751,9 @@ verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
             const int t        = blk_flat >> 3;
             const int b        = blk_flat & 7;
             const VerifyBlockQ8_1* src_b = X + static_cast<std::size_t>(t) * xb + sb * 8 + b;
-            sx_qs[t][b][w_off ^ (b >> 2)] = reinterpret_cast<const int*>(src_b->qs)[w_off];
+            int w_tmp = 0;
+            __builtin_memcpy(&w_tmp, src_b->qs + w_off * 4, sizeof(int));
+            sx_qs[t][b][w_off ^ (b >> 2)] = w_tmp;
             if (w_off == 0) sx_ds[t][b] = src_b->ds;
         }
         gfx11_lds_barrier();
@@ -891,6 +900,11 @@ inline bool launch_verify_rejection_sampler(const float* target_logits,
         detail::verify_greedy_fused_w32_kernel<<<1, 512, 0, stream>>>(
             target_logits, win_ids, N, V, /*compute_top1_conf=*/(tau > 0.0f), d_out);
     } else {
+        // Full-vocab stochastic path does not apply top_p/min_p; reject so callers fall back
+        // rather than silently ignoring requested nucleus/min_p filtering.
+        if (sp.top_k <= 0 && (sp.top_p < 1.0f || sp.min_p > 0.0f)) {
+            return false;
+        }
         detail::verify_stochastic_exact_w32_kernel<<<1, 512, 0, stream>>>(
             target_logits, draft_probs, win_ids, N, V, sp, d_out);
     }

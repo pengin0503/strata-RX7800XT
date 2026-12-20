@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdlib>
 #include <cstdint>
@@ -20,8 +21,8 @@ namespace strata::core {
 
 inline constexpr bool kSpecKvCowRollbackZeroSsdPass = true;
 inline constexpr uint32_t kSpecKvRootNodeId = 0;
-inline constexpr uint32_t kSpecKvInvalidNodeId = std::numeric_limits<uint32_t>::max();
-inline constexpr uint32_t kSpecKvInvalidSlot = std::numeric_limits<uint32_t>::max();
+inline constexpr uint32_t kSpecKvInvalidNodeId = (std::numeric_limits<uint32_t>::max)();
+inline constexpr uint32_t kSpecKvInvalidSlot = (std::numeric_limits<uint32_t>::max)();
 inline constexpr uint32_t kSpecKvMaxPoolSlots = 1u << 24;
 
 inline bool spec_kv_cow_rollback_enabled() noexcept {
@@ -77,19 +78,29 @@ struct SpecKvCowConfig {
     // Dynamically caps max_draft_nodes when STRATA_SWIFT_TREE_SPEC=1 using
     // STRATA_SWIFT_TREE_MAX_NODES (never cached, clamped to [1, 64]).
     void apply_swift_tree_budget() noexcept {
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
         if (!sota_common::env_flag_enabled("STRATA_SWIFT_TREE_SPEC")) return;
         uint32_t cap = 64u;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
         const char* v = std::getenv("STRATA_SWIFT_TREE_MAX_NODES");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
         if (v != nullptr && v[0] != '\0') {
             char* end = nullptr;
+            errno = 0;
             const long long parsed = std::strtoll(v, &end, 10);
-            if (end != v && *end == '\0' && parsed > 0) {
+            if (errno == 0 && end != v && *end == '\0' && parsed > 0) {
                 cap = static_cast<uint32_t>(std::clamp<long long>(parsed, 1LL, 64LL));
             }
         }
         if (max_draft_nodes == 0 || max_draft_nodes > cap) {
             max_draft_nodes = cap;
         }
+#endif
     }
 };
 
@@ -161,17 +172,17 @@ public:
             return SpecKvStatus::InvalidConfig;
         }
 
-        cfg_ = cfg;
-        slot_meta_.resize(cfg_.total_slots);
-        free_slots_.reserve(cfg_.total_slots);
-        committed_slots_.reserve(std::min<uint32_t>(cfg_.max_sequence_slots, 4096u));
-        draft_nodes_.reserve(std::min<uint32_t>(cfg_.max_draft_nodes, 256u));
+        slot_meta_.resize(cfg.total_slots);
+        free_slots_.reserve(cfg.total_slots);
+        committed_slots_.reserve((std::min<uint32_t>)(cfg.max_sequence_slots, 4096u));
+        draft_nodes_.reserve((std::min<uint32_t>)(cfg.max_draft_nodes, 256u));
 
-        for (uint32_t i = 0; i < cfg_.total_slots; ++i) {
+        for (uint32_t i = 0; i < cfg.total_slots; ++i) {
             slot_meta_[i] = SpecKvSlotMeta{i, 0, 0, kSpecKvInvalidNodeId, SpecKvSlotState::Free};
-            free_slots_.push_back(cfg_.total_slots - 1u - i);
+            free_slots_.push_back(cfg.total_slots - 1u - i);
         }
 
+        cfg_ = cfg;
         valid_ = true;
         return SpecKvStatus::Ok;
     }
@@ -249,7 +260,7 @@ public:
     SpecKvStatus begin_speculative_tree() {
         if (!valid_) return SpecKvStatus::InvalidConfig;
         if (tree_active_) return SpecKvStatus::TreeAlreadyActive;
-        if (tree_epoch_ == std::numeric_limits<uint64_t>::max()) return SpecKvStatus::Overflow;
+        if (tree_epoch_ == (std::numeric_limits<uint64_t>::max)()) return SpecKvStatus::Overflow;
 
         base_committed_len_ = static_cast<uint32_t>(committed_slots_.size());
         draft_nodes_.clear();
@@ -280,7 +291,7 @@ public:
 
         const uint64_t next_depth_u64 = static_cast<uint64_t>(parent_depth) + 1ull;
         const uint64_t logical_pos_u64 = static_cast<uint64_t>(base_committed_len_) + next_depth_u64 - 1ull;
-        if (next_depth_u64 > std::numeric_limits<uint32_t>::max() ||
+        if (next_depth_u64 > (std::numeric_limits<uint32_t>::max)() ||
             logical_pos_u64 >= cfg_.max_sequence_slots) {
             return SpecKvStatus::Overflow;
         }
@@ -291,7 +302,7 @@ public:
 
         const size_t idx = draft_nodes_.size();
         if (idx == draft_nodes_.capacity()) {
-            draft_nodes_.reserve(std::max<size_t>(16u, draft_nodes_.capacity() * 2u));
+            draft_nodes_.reserve((std::max<size_t>)(16u, draft_nodes_.capacity() * 2u));
         }
         node_index_.reserve(idx + 1);
 

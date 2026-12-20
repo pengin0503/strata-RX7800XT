@@ -638,7 +638,7 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
     }
 }
 
-int g_il_pf = -1;   // native_mmvq_il_pf (tests, benchmarks): the variant for every launch; -1: STRATA_MMVQ_IL_PF
+std::atomic<int> g_il_pf{-1};   // native_mmvq_il_pf (tests, benchmarks): the variant for every launch; -1: STRATA_MMVQ_IL_PF
 int il_pf_env() {
     const char* v = std::getenv("STRATA_MMVQ_IL_PF");
     if (!v || v[0] == '\0' || mmvq_env_disabled(v)) return 0;
@@ -649,7 +649,8 @@ int il_pf_table(int type, int ncols, int n_out);   // the sm_80 table below: pf 
 // variant for every type and shape), and with the table its rows a warp (0: the rows table's)
 int il_pf_for(int type, int ncols, int n_out, int* rows) {
     *rows = 0;
-    if (g_il_pf >= 0) return g_il_pf;
+    const int forced_pf = g_il_pf.load(std::memory_order_relaxed);
+    if (forced_pf >= 0) return forced_pf;
     const int env = il_pf_env();
     if (env != 1) return env;
     const int t = il_pf_table(type, ncols, n_out);

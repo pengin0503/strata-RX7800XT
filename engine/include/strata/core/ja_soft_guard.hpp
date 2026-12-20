@@ -42,9 +42,10 @@ inline float ja_soft_guard_penalty(const char* env_override = nullptr) noexcept 
             static_cast<float>(env_double("STRATA_JA_SOFT_PENALTY", kDefaultJaSoftPenalty)));
     }
     if (*env_override == '\0') return kDefaultJaSoftPenalty;
+    errno = 0;
     char* end = nullptr;
     const float parsed = std::strtof(env_override, &end);
-    if (end == env_override || (*end != '\0' && !std::isspace(static_cast<unsigned char>(*end)))) {
+    if (errno != 0 || end == env_override || *end != '\0') {
         return kDefaultJaSoftPenalty;
     }
     return sanitize_soft_penalty(parsed);
@@ -372,9 +373,11 @@ private:
             if (on_opening_line_) {
                 if (c == '\n') {
                     on_opening_line_ = false;
+                    open_run_char_ = '\0';
+                    open_run_len_ = 0;
                     at_line_start_ = true;
                     leading_spaces_ = close_run_len_ = 0;
-                    closing_candidate_ = false;
+                    closing_candidate_ = closing_seen_ws_ = false;
                 } else if (c == fence_char_ && open_run_len_ > 0) {
                     sat_inc_u8(fence_len_);
                     sat_inc_u8(open_run_len_);
@@ -385,19 +388,24 @@ private:
             }
             if (c == '\n') {
                 if (closing_candidate_) {
-                    in_fenced_ = closing_candidate_ = false;
+                    in_fenced_ = closing_candidate_ = closing_seen_ws_ = false;
                     fence_char_ = '\0';
                     fence_len_ = 0;
+                    open_run_char_ = '\0';
+                    open_run_len_ = 0;
                 }
                 at_line_start_ = prev_was_newline_ = true;
                 leading_spaces_ = close_run_len_ = 0;
+                closing_seen_ws_ = false;
                 return;
             }
             if (closing_candidate_) {
-                if (c == fence_char_ && close_run_len_ >= fence_len_) {
+                if (!closing_seen_ws_ && c == fence_char_ && close_run_len_ >= fence_len_) {
                     sat_inc_u8(close_run_len_);
-                } else if (c != ' ' && c != '\t') {
-                    closing_candidate_ = at_line_start_ = false;
+                } else if (c == ' ' || c == '\t') {
+                    closing_seen_ws_ = true;
+                } else {
+                    closing_candidate_ = closing_seen_ws_ = at_line_start_ = false;
                     close_run_len_ = 0;
                 }
                 return;
@@ -491,7 +499,7 @@ private:
     }
 
     bool track_fences_ = true, track_inline_ = true;
-    bool in_fenced_ = false, on_opening_line_ = false, closing_candidate_ = false;
+    bool in_fenced_ = false, on_opening_line_ = false, closing_candidate_ = false, closing_seen_ws_ = false;
     char fence_char_ = '\0';
     uint8_t fence_len_ = 0;
     bool in_inline_ = false, inline_seen_newline_ = false;
@@ -638,8 +646,9 @@ public:
                 return false;
             }
             p = end + 1;
+            errno = 0;
             const float raw_val = std::strtof(p, &end);
-            if (end == p || !std::isfinite(raw_val) || (*end != '\0' && *end != ',')) {
+            if (errno != 0 || end == p || !std::isfinite(raw_val) || (*end != '\0' && *end != ',')) {
                 err = "invalid bias value in logit_bias string";
                 return false;
             }
@@ -651,17 +660,48 @@ public:
             if (*end == '\0') break;
             p = end + 1;
         }
-        target_ids_ = std::move(ids);
+        std::vector<std::pair<int32_t, float>> pairs;
+        pairs.reserve(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) pairs.emplace_back(ids[i], pens[i]);
+        std::stable_sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<int32_t> dedup_ids;
+        std::vector<float> dedup_pens;
+        dedup_ids.reserve(pairs.size());
+        dedup_pens.reserve(pairs.size());
+        all_same = true;
+        for (const auto& pr : pairs) {
+            if (!dedup_ids.empty() && dedup_ids.back() == pr.first) {
+                dedup_pens.back() = pr.second;
+            } else {
+                dedup_ids.push_back(pr.first);
+                dedup_pens.push_back(pr.second);
+            }
+        }
+        if (!dedup_pens.empty()) {
+            first_val = dedup_pens.front();
+            for (float v : dedup_pens) {
+                if (v != first_val) { all_same = false; break; }
+            }
+        }
+        target_ids_ = std::move(dedup_ids);
         if (all_same) {
             cfg_.penalty = first_val;
             custom_penalties_.clear();
         } else {
-            custom_penalties_ = std::move(pens);
+            custom_penalties_ = std::move(dedup_pens);
         }
         return true;
     }
 
     bool save_table_binary(const std::string& path, std::string& err) const {
+        if (target_ids_.size() > kMaxBinaryTableCount) {
+            err = "binary table count exceeds maximum";
+            return false;
+        }
+        if (!custom_penalties_.empty() && custom_penalties_.size() != target_ids_.size()) {
+            err = "custom_penalties size mismatch";
+            return false;
+        }
         std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
         if (!ofs) { err = "failed to open binary table for writing: " + path; return false; }
         BinaryHeader hdr{{kBinaryMagic[0], kBinaryMagic[1], kBinaryMagic[2], kBinaryMagic[3]},
@@ -690,6 +730,17 @@ public:
             err = "invalid JASB/JASG binary table header";
             return false;
         }
+        const uint64_t body_bytes = static_cast<uint64_t>(hdr.count) *
+            (sizeof(int32_t) + (((hdr.flags & 1u) != 0u) ? sizeof(float) : 0u));
+        const std::streampos cur_pos = ifs.tellg();
+        ifs.seekg(0, std::ios::end);
+        const std::streampos end_pos = ifs.tellg();
+        if (cur_pos < 0 || end_pos < cur_pos ||
+            static_cast<uint64_t>(end_pos - cur_pos) < body_bytes) {
+            err = "truncated binary table body";
+            return false;
+        }
+        ifs.seekg(cur_pos, std::ios::beg);
         std::vector<int32_t> ids(hdr.count);
         if (hdr.count > 0) {
             ifs.read(reinterpret_cast<char*>(ids.data()),

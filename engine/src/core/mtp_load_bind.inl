@@ -48,6 +48,7 @@ bool MtpDrafter::make_q4_dense(const uint8_t* blob, std::string& err) {
         total += aligned;
     }
     if (total == 0) return true;
+    if (blob == nullptr) { err = "mtp: --mtp-q4 missing dense source buffer"; return false; }
     std::vector<uint8_t> host((size_t) total);
     std::vector<float> row;
     row.reserve(max_cols);
@@ -95,14 +96,14 @@ bool MtpDrafter::make_q4_head(std::string& err, bool packed) {
     const size_t in_row = head_->row_bytes(), out_row = (size_t) (N / 32) * 18;
     namespace pack = strata::kernels::mtp_q4_packed;
     const int64_t chunk = packed ? pack::gather_rows_per_chunk(n_dvocab_, in_row) : n_dvocab_;
-    if (n_dvocab_ <= 0 || chunk <= 0 || in_row == 0 || (size_t) n_dvocab_ > SIZE_MAX / std::max(in_row, out_row)) {
+    if (n_dvocab_ <= 0 || chunk <= 0 || in_row == 0 || (size_t) n_dvocab_ > SIZE_MAX / (std::max)(in_row, out_row)) {
         err = "mtp: invalid draft head shape";
         return false;
     }
     // The generic host buffer mirrors the device allocation: one array
     // with enough room for either representation, not both. The packed
     // path instead reuses a small scratch buffer for each native gather.
-    std::vector<uint8_t> dst((size_t) n_dvocab_ * (packed ? out_row : std::max(in_row, out_row)));
+    std::vector<uint8_t> dst((size_t) n_dvocab_ * (packed ? out_row : (std::max)(in_row, out_row)));
     std::vector<uint8_t> scratch(packed ? (size_t) chunk * in_row : 0);
     auto* src = packed ? scratch.data() : dst.data();
     std::vector<float> row((size_t) N);
@@ -112,7 +113,7 @@ bool MtpDrafter::make_q4_head(std::string& err, bool packed) {
     const bool distill = mtp_distill::capture_path() || mtp_distill::head_path();
     const bool pack_now = packed && !distill;
     for (int64_t first = 0; first < n_dvocab_; first += chunk) {
-        const int64_t count = std::min(chunk, n_dvocab_ - first);
+        const int64_t count = (std::min)(chunk, n_dvocab_ - first);
         // Packed: dhead_ is sized for Q4 only, not the wider source. Reuse it
         // for each native gather, then upload the final packed rows once.
         if (packed)
@@ -506,7 +507,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             std::unique_ptr<uint8_t[]> chunk(new uint8_t[cap]);
             mtp_dense_io::Reader reader(f, nullptr);
             for (size_t off = 0; off < bytes;) {
-                const size_t n = std::min(cap, size_t(bytes - off));
+                const size_t n = (std::min)(cap, size_t(bytes - off));
                 if (!reader.read(chunk.get(), n)) {
                     (void) cudaFree(experts_);
                     experts_ = nullptr;
@@ -699,8 +700,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     };
     Bump count;
     carve(count);
-    if (count.used == 0 || count.used > SIZE_MAX) { err = "mtp: invalid drafter buffer size"; return false; }
-    if (cudaMalloc(&arena_, count.used) != cudaSuccess) { err = "mtp: buffers do not fit"; return false; }
+    if (count.overflow || count.used == 0 || count.used > SIZE_MAX) { err = "mtp: invalid drafter buffer size"; return false; }
+    if (cudaMalloc(&arena_, count.used) != cudaSuccess) { (void) cudaGetLastError(); err = "mtp: buffers do not fit"; return false; }
     if (count.used > 0 && cudaMemsetAsync(arena_, 0, count.used, cs_) != cudaSuccess) {
         (void) cudaGetLastError();
         (void) cudaFree(arena_);
@@ -711,6 +712,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     Bump real;
     real.base = (uint8_t*) arena_;
     carve(real);
+    if (real.overflow) {
+        (void) mtp_stream_sync(cs_);
+        (void) cudaFree(arena_);
+        arena_ = nullptr;
+        err = "mtp: drafter buffer layout overflow";
+        return false;
+    }
     vram_ += count.used;
     if (T > 0 && cap_ > 0) {
         if ((uint64_t) cap_ > (uint64_t(SIZE_MAX) / sizeof(int32_t)) / T) {
@@ -787,6 +795,7 @@ void MtpDrafter::record_top2(int j) {
     int64_t b1 = -1, b2 = -1;
     for (int64_t i = 0; i < nv; ++i) {
         const float v = lg_host_[(size_t) i];
+        if (std::isnan(v)) continue;
         if (b1 < 0 || v > lg_host_[(size_t) b1]) { b2 = b1; b1 = i; }
         else if (b2 < 0 || v > lg_host_[(size_t) b2]) b2 = i;
     }
@@ -924,6 +933,7 @@ bool MtpDrafter::setup_coupled(std::string& err, const MtpDrafter* shared) {
     }
     const size_t ring = (size_t) (kCoupledHistCap + max_t_) * sizeof(int32_t);
     auto rollback_coupled = [&]() {
+        if (cs_ && cring_) (void) mtp_stream_sync(cs_);
         (void) cudaGetLastError();
         if (dinv_ && !borrowed_inverse_) (void) cudaFree(dinv_);
         dinv_ = nullptr;
@@ -1156,7 +1166,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
 #endif
             const int64_t head_cap = packed ? strata::kernels::mtp_q4_packed::row_bytes
                                             : strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
-            if (row_bytes <= 0 || head_cap <= 0 || n_dvocab_ > INT64_MAX / std::max(row_bytes, head_cap) ||
+            if (row_bytes <= 0 || head_cap <= 0 || n_dvocab_ > INT64_MAX / (std::max)(row_bytes, head_cap) ||
                 uint64_t(n_dvocab_) > (SIZE_MAX - vocab_bytes - 15u) / uint64_t(std::max(row_bytes, head_cap))) {
                 err = "mtp: invalid draft head row span";
                 return false;
@@ -1221,7 +1231,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 }
                 ok_x = ok_x &&
                        (tmp_bytes == 0 ||
-                        cudaMemcpyAsync(dhead_, head_buf, tmp_bytes, cudaMemcpyDeviceToDevice, cs_) == cudaSuccess) &&
+                        cudaMemcpyPeerAsync(dhead_, device_, head_buf, head_dev, tmp_bytes, cs_) == cudaSuccess) &&
                        mtp_stream_sync(cs_);
                 {
                     const OnDevice on_head(head_dev);
@@ -1250,10 +1260,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             vram_ += (uint64_t) (n_dvocab_ * head_cap) + vocab_bytes;
             std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
                          (double) (n_dvocab_ * head_cap) / 1048576.0);
-            if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
-                dhead_plain_ = false;
+            if (dhead_type_ == 14 && (row_bytes % 210) == 0 && strata::kernels::native_q6_k_packed_enabled() &&
                 strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
-                                                  "MTP draft head");
+                                                  "MTP draft head")) {   // STRATA_Q6_PACKED=1
+                dhead_plain_ = false;
             }
             // STRATA_MTP_Q8_SM60=1: opt-in dynamic env toggle preserved for compatibility.
             if (dhead_type_ == GGML_Q8_0 && owns_draft_head_ && mtp_q8_sm60() && row_bytes == g_->n_embd / 32 * 34 &&

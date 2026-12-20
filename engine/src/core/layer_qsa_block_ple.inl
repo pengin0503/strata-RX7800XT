@@ -4,7 +4,7 @@
 // needs nothing from the layer it is called for beyond its index.
 static void dump_slot(float* dump, const ModelGeometry& g, int64_t layer, const float* src, uint64_t off,
                       uint64_t n, void* stream);
-bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,               const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,               std::string& err, float* dump) {    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    if (!x || !out || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0) {        err = "qsa_layer: invalid input/output pointers or geometry";        return false;    }    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows. */    if (st.max_cells <= 0 || pos < 0 || pos >= st.max_cells || pos_base < 0 || (int64_t) pos_base >= st.max_cells - pos) {        err = "qsa_layer: position is outside the RoPE table (" + std::to_string((long long) st.max_cells) + " rows)";        return false;    }    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
+bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,               const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,               std::string& err, float* dump) {    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    if (!x || !out || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || s.idx_block <= 0) {        err = "qsa_layer: invalid input/output pointers or geometry";        return false;    }    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows. */    if (st.max_cells <= 0 || pos < 0 || pos >= st.max_cells || pos_base < 0 || (int64_t) pos_base >= st.max_cells - pos) {        err = "qsa_layer: position is outside the RoPE table (" + std::to_string((long long) st.max_cells) + " rows)";        return false;    }    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
 const bool nat_qsa = native_qsa_enabled();
 const bool nat_rope = native_rope_enabled();
 const bool nat_indexer = native_qsa_indexer_enabled();
@@ -123,7 +123,7 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV
 }
 if (st.kv_q4) {
     strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
-} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (nat_indexer) {
+} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid && !st.kv_q4) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid && !st.kv_q4) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (nat_indexer) {
     try {
         native_qsa_indexer_append(b.idx_raw, st.step + kStepPos, pos_base,
             (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, rscale, stream);
@@ -223,10 +223,16 @@ uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db) {
     // Coalesce all 5 mapped pinned fields into a single cache-line-aligned allocation (saves 4 ROCm GPUVM mappings
     // and keeps h_seq / h_flag on separate 64-byte cache lines on Ryzen 7 9700X).
     auto align64 = [](size_t n) noexcept -> size_t { return (n + 63u) & ~size_t(63u); };
+    const size_t sz_x = align64((size_t) g.n_embd * 4);
+    const size_t sz_k = align64((size_t) k * 4);
+    if (sz_k > ((std::numeric_limits<size_t>::max)() - 128u) / 2u ||
+        sz_x > (std::numeric_limits<size_t>::max)() - 128u - 2u * sz_k) {
+        return 0;
+    }
     const size_t off_x   = 0;
-    const size_t off_ids = off_x + align64((size_t) g.n_embd * 4);
-    const size_t off_w   = off_ids + align64((size_t) k * 4);
-    const size_t off_seq = off_w + align64((size_t) k * 4);
+    const size_t off_ids = off_x + sz_x;
+    const size_t off_w   = off_ids + sz_k;
+    const size_t off_seq = off_w + sz_k;
     const size_t off_flg = off_seq + 64u;
     const size_t total   = off_flg + 64u;
     void* h_base = nullptr;
@@ -766,7 +772,7 @@ private:
 
     void ensure_budget_locked_(uint64_t budget_mib) {
         if (budget_mib == configured_mib_) return;
-        configured_mib_ = budget_mib;
+        configured_mib_ = 0ull;
         meta_.clear();
         slab_.clear();
         num_sets_ = 0u;
@@ -779,12 +785,18 @@ private:
         constexpr uint64_t kSlotTotalBytes = static_cast<uint64_t>(kEntryBytes + sizeof(Slot));
         const uint64_t max_entries = budget_bytes / kSlotTotalBytes;
         const uint64_t raw_sets = max_entries / kWays;
-        if (raw_sets == 0ull) return;
+        if (raw_sets == 0ull) {
+            configured_mib_ = budget_mib;
+            return;
+        }
         size_t sets = 1u;
         while ((sets << 1u) <= raw_sets && (sets << 1u) <= (1u << 16)) sets <<= 1u;
+        std::vector<Slot> new_meta(sets * kWays);
+        std::vector<float> new_slab(sets * kWays * kElems);
+        meta_.swap(new_meta);
+        slab_.swap(new_slab);
         num_sets_ = sets;
-        meta_.resize(num_sets_ * kWays);
-        slab_.resize(num_sets_ * kWays * kElems);
+        configured_mib_ = budget_mib;
     }
 
     std::mutex mu_;

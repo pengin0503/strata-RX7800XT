@@ -265,7 +265,7 @@ __device__ __forceinline__ int wave32_bcast0_i32(int v) {
 __device__ __forceinline__ float wave32_bcast_f32(float v, int src_lane = 0) {
 #if STRATA_HIP_DEVICE_WAVE32
     if (__builtin_constant_p(src_lane)) {
-        return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), src_lane));
+        return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), src_lane & 31));
     }
     return __shfl(v, src_lane, 32);
 #elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
@@ -401,44 +401,52 @@ __device__ __forceinline__ int wave32_scan_inc_i32(int v, int lane) {
 // Workgroup / block-wide FP32 sum reduction (16B-aligned LDS staging).
 template <int MaxWaves = 32>
 __device__ __forceinline__ float block_reduce_sum_f32(float v) {
+    static_assert(MaxWaves >= 1 && MaxWaves <= 32, "MaxWaves must be in [1, 32]");
     __shared__ alignas(16) float smem[MaxWaves];
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int nwarps = (static_cast<int>(blockDim.x) + 31) >> 5;
+    const int active_warps = nwarps < MaxWaves ? nwarps : MaxWaves;
     v = wave32_reduce_sum_f32(v);
     if (nwarps <= 1) return v;
-    if (lane == 0) smem[warp] = v;
+    if (lane == 0 && warp < MaxWaves) smem[warp] = v;
     hip_lds_barrier();
     if (warp == 0) {
-        float wv = (lane < nwarps) ? smem[lane] : 0.0f;
+        float wv = (lane < active_warps) ? smem[lane] : 0.0f;
         wv = wave32_reduce_sum_f32(wv);
         if (lane == 0) smem[0] = wv;
     }
     hip_lds_barrier();
-    return smem[0];
+    const float result = smem[0];
+    hip_lds_barrier();
+    return result;
 }
 
 // Workgroup / block-wide FP32 max reduction (16B-aligned LDS staging).
 template <int MaxWaves = 32>
 __device__ __forceinline__ float block_reduce_max_f32(float v) {
+    static_assert(MaxWaves >= 1 && MaxWaves <= 32, "MaxWaves must be in [1, 32]");
     __shared__ alignas(16) float smem[MaxWaves];
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int nwarps = (static_cast<int>(blockDim.x) + 31) >> 5;
+    const int active_warps = nwarps < MaxWaves ? nwarps : MaxWaves;
     v = wave32_reduce_max_f32(v);
     if (nwarps <= 1) return v;
-    if (lane == 0) smem[warp] = v;
+    if (lane == 0 && warp < MaxWaves) smem[warp] = v;
     hip_lds_barrier();
     if (warp == 0) {
         const float neg_inf = __int_as_float(static_cast<int>(0xff800000u));
-        float wv = (lane < nwarps) ? smem[lane] : neg_inf;
+        float wv = (lane < active_warps) ? smem[lane] : neg_inf;
         wv = wave32_reduce_max_f32(wv);
         if (lane == 0) smem[0] = wv;
     }
     hip_lds_barrier();
-    return smem[0];
+    const float result = smem[0];
+    hip_lds_barrier();
+    return result;
 }
 
 #else
@@ -474,6 +482,6 @@ inline int wave32_scan_inc_i32(int v, int lane) {
 #if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
 #define STRATA_HIP_LDS_BARRIER() (::strata::core::hip_lds_barrier())
 #else
-#define STRATA_HIP_LDS_BARRIER() __syncthreads()
+#define STRATA_HIP_LDS_BARRIER() ((void)0)
 #endif
 #endif

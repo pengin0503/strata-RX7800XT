@@ -63,7 +63,12 @@ constexpr bool region_holds(int64_t loan_k, int64_t region_k) {
 
 /// The scan's slot test (generate.cpp fits_one): `k` slots lent out of `slots`, `keep` kept, at most `pct` % when `cap`.
 constexpr bool loan_fits(int64_t k, int64_t slots, int64_t keep, int64_t pct, bool cap) {
-    return k > 0 && k + keep <= slots && !(cap && k * 100 > pct * slots);
+    if (k <= 0 || keep < 0 || keep > slots || k > slots - keep) return false;
+    if (!cap) return true;
+    if (pct <= 0) return false;
+    if (pct >= 100) return true;
+    const int64_t max_k = (slots / 100) * pct + ((slots % 100) * pct) / 100;
+    return k <= max_k;
 }
 
 /// The scan's bisection on the 256-token grid (generate.cpp biggest_chunk): the largest multiple of 256 up to `ceiling` that

@@ -284,7 +284,7 @@ bool staged_blobs_ok(const Batch& b, const NativeGeom& g) {
 int forced_ww() {
     const int forced = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_TILE");
-        const int t = v ? std::atoi(v) : 0;
+        const int t = iq_parse_env_int(v, 0);
         return t == 64 ? 4 : t == 128 ? 2 : 0;
     }();
     return forced;

@@ -46,7 +46,8 @@ void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         const float maxScalar = _mm_cvtss_f32( max4 );
 
         // Quantize these floats
-        const float d = std::isfinite(maxScalar) ? (maxScalar / 127.f) : 0.0f;
+        constexpr float kFp16Max = 65504.0f;
+        const float d = std::isfinite(maxScalar) ? std::fmin(kFp16Max, maxScalar / 127.f) : 0.0f;
         y[i].d = f2h(d);
         const float id = ( d > 0.0f && std::isfinite(127.f / maxScalar) ) ? 127.f / maxScalar : 0.0f;
         const __m256 mul = _mm256_set1_ps( id );
@@ -158,7 +159,8 @@ void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         const float max_scalar = _mm_cvtss_f32( max4 );
 
         // Quantize these floats
-        const float d = std::isfinite(max_scalar) ? (max_scalar / 127.f) : 0.0f;
+        constexpr float kFp16Max = 65504.0f;
+        const float d = std::isfinite(max_scalar) ? std::fmin(kFp16Max, max_scalar / 127.f) : 0.0f;
         y[i].d = f2h(d);
         const float id = ( d > 0.0f && std::isfinite(127.f / max_scalar) ) ? 127.f / max_scalar : 0.0f;
         const __m256 mul = _mm256_set1_ps( id );
@@ -183,7 +185,8 @@ void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
 
 #if defined(__AVX2__)
         // Compute the sum of the quants and set y[i].s
-        y[i].s = f2h(d * hsum_i32_8(_mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3))));
+        const float s_val = d * hsum_i32_8(_mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3)));
+        y[i].s = f2h(std::fmax(-kFp16Max, std::fmin(kFp16Max, s_val)));
 
         // Convert int32 to int16
         i0 = _mm256_packs_epi32( i0, i1 );	// 0, 1, 2, 3,  8, 9, 10, 11,  4, 5, 6, 7, 12, 13, 14, 15
@@ -212,7 +215,8 @@ void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         // Compute the sum of the quants and set y[i].s
         const __m128i s0 = _mm_add_epi32(_mm_add_epi32(ni0, ni1), _mm_add_epi32(ni2, ni3));
         const __m128i s1 = _mm_add_epi32(_mm_add_epi32(ni4, ni5), _mm_add_epi32(ni6, ni7));
-        y[i].s = f2h(d * hsum_i32_4(_mm_add_epi32(s0, s1)));
+        const float s_val = d * hsum_i32_4(_mm_add_epi32(s0, s1));
+        y[i].s = f2h(std::fmax(-kFp16Max, std::fmin(kFp16Max, s_val)));
 
         // Convert int32 to int16
         ni0 = _mm_packs_epi32( ni0, ni1 );

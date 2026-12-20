@@ -662,11 +662,13 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         }
         // gfx12 defaults that change the answers (gfx12_extra.hpp): the matrix-core QSA scorer from 28,672 tokens; its own line
         const auto vc = gfx12_value_changing_env(gcn_arch);
-        bool any = false, kq = false;
+        bool wmma_set = false, kq = false;
         for (const auto& kv : vc) {
+            if (kv.first == "STRATA_SELECT_ALT_MIN_TOKENS" && env_is_zero("STRATA_SELECT_WMMA")) continue;
             if (std::getenv(kv.first.c_str()) != nullptr) continue;
             set_default(kv);
-            if (kv.first == "STRATA_MMQ_KQ") kq = true; else any = true;
+            if (kv.first == "STRATA_MMQ_KQ") kq = true;
+            else if (kv.first == "STRATA_SELECT_WMMA") wmma_set = true;
         }
         if (kq && !mmq_built)   // a build without MMQ: the 'prompt kernels' line (prefill.cpp mmq_plan) follows in every such build once a prompt runs
             std::fprintf(stderr, "strata: gfx12 (RDNA4): a model with K-quant experts (Unsloth UD-Q4/Q5/Q6_K_XL) reads its prompt on Strata's own kernels; "
@@ -674,7 +676,7 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         else if (kq)   // the engine says nothing more on a pack without K-quant experts: the variable is never read there
             std::fprintf(stderr, "strata: gfx12 (RDNA4): a model with K-quant experts (Unsloth UD-Q4/Q5/Q6_K_XL) reads its prompt on llama.cpp's MMQ kernels (+10..17%% prompt speed on an R9700, "
                                  "first-token KL against the FP16 path about 0.03; STRATA_MMQ_KQ=0 or STRATA_GFX12_DEFAULTS=0 turns it off)\n");
-        if (any && !env_is_zero("STRATA_SELECT_WMMA"))
+        if (wmma_set && !env_is_zero("STRATA_SELECT_WMMA"))
             std::fprintf(stderr, "strata: gfx12 (RDNA4): the matrix-core QSA block scorer is on once a prompt is past 28,672 tokens (+5.7%% prompt speed at 98K on an R9700, shorter prompts unchanged; "
                                  "the first-token KL against the warp kernel is 0.002 on average above 30K; STRATA_SELECT_WMMA=0 or STRATA_GFX12_DEFAULTS=0 turns it off)\n");
         if (std::getenv("STRATA_GDN_CHUNKED") == nullptr && !env_is_zero("STRATA_GFX12_DEFAULTS")) {

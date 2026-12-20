@@ -627,6 +627,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
             gdn_rec_quad_kernel<<<HV * (S / QCB), QTH, 0, hs>>>(state, h, gate, beta, y, T);
             if (with_out)
                 gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, hs>>>(z, gamma, eps, y, y16, ld16);
+            check("gdn_recurrence (quad diag)");
         }
         return;
     }
@@ -895,7 +896,7 @@ __global__ void __launch_bounds__(32, 8) fewrows_record_kernel(uint8_t* rec, uns
         r[2] = 1;
         r[3] = 0;
     }
-    if (i < ne) r[4 + i] = o0 + i;
+    for (int j = i; j < ne; j += 32) r[4 + j] = o0 + j;
 }
 
 void fewrows_record(void* rec, const void* blob, int ne, int o0, void* stream) {
@@ -1148,6 +1149,11 @@ __global__ void __launch_bounds__(256, 4) f16_to_f32_wide_kernel(float4* __restr
     dst[2 * i] = make_float4(a.x, a.y, b.x, b.y);
     dst[2 * i + 1] = make_float4(c.x, c.y, e.x, e.y);
 }
+__global__ void __launch_bounds__(256, 4) f16_to_f32_scalar_kernel(float* __restrict__ dst, const uint16_t* __restrict__ src, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = __half2float(__ushort_as_half(src[i]));
+}
 }  // namespace
 
 void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
@@ -1171,16 +1177,19 @@ void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, co
 void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk, const int32_t* pair, const int32_t* tok,
                      const int32_t* start, const int32_t* list, int64_t n_tok, void* stream) {
     if (n_tok <= 0 || !sum || !rows || !wk || !pair || !tok || !start || !list) return;
-    if constexpr (N % 4 == 0) {
-        if (((reinterpret_cast<uintptr_t>(sum) | reinterpret_cast<uintptr_t>(rows)) & 15) == 0) {
-            peer_gather_add4_kernel<<<dim3((unsigned) (((N / 4) + 255) / 256), (unsigned) n_tok), 256, 0, (GpuStream) stream>>>(
-                reinterpret_cast<float4*>(sum), reinterpret_cast<const float4*>(rows), r0, wk, pair, tok, start, list);
-            check("peer_gather_add");
-            return;
+    const bool vec4 = (N % 4 == 0) && (((reinterpret_cast<uintptr_t>(sum) | reinterpret_cast<uintptr_t>(rows)) & 15) == 0);
+    for (int64_t off = 0; off < n_tok; off += 65535) {
+        const unsigned chunk = (unsigned) std::min<int64_t>(65535, n_tok - off);
+        if constexpr (N % 4 == 0) {
+            if (vec4) {
+                peer_gather_add4_kernel<<<dim3((unsigned) (((N / 4) + 255) / 256), chunk), 256, 0, (GpuStream) stream>>>(
+                    reinterpret_cast<float4*>(sum), reinterpret_cast<const float4*>(rows), r0, wk, pair, tok + off, start + off, list);
+                continue;
+            }
         }
+        peer_gather_add_kernel<<<dim3((unsigned) ((N + 255) / 256), chunk), 256, 0, (GpuStream) stream>>>(
+            sum, rows, r0, wk, pair, tok + off, start + off, list);
     }
-    peer_gather_add_kernel<<<dim3((unsigned) ((N + 255) / 256), (unsigned) n_tok), 256, 0, (GpuStream) stream>>>(
-        sum, rows, r0, wk, pair, tok, start, list);
     check("peer_gather_add");
 }
 
@@ -1201,8 +1210,12 @@ void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
 void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream) {
     const int64_t n8 = n >> 3;
     if (n8 <= 0 || !dst || !src) return;
-    f16_to_f32_wide_kernel<<<blocks_for(n8), 256, 0, (GpuStream) stream>>>(reinterpret_cast<float4*>(dst),
-                                                                           reinterpret_cast<const uint4*>(src), n8);
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15) == 0) {
+        f16_to_f32_wide_kernel<<<blocks_for(n8), 256, 0, (GpuStream) stream>>>(reinterpret_cast<float4*>(dst),
+                                                                               reinterpret_cast<const uint4*>(src), n8);
+    } else {
+        f16_to_f32_scalar_kernel<<<blocks_for(n8 << 3), 256, 0, (GpuStream) stream>>>(dst, src, n8 << 3);
+    }
     check("f16_to_f32_wide");
 }
 
@@ -1300,6 +1313,10 @@ int moe_combine_reuse(const char* flag, const void* Dm, const int32_t* slot, con
 void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
                    void* stream) {
     if (T <= 0 || !Dm16 || !slot || !w || !shared || !sg || !bo) return;
+    if (((reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) != 0) {
+        std::fprintf(stderr, "strata prefill: moe_combine16 requires 16-byte aligned shared and bo buffers\n");
+        std::exit(1);
+    }
     moe_combine16_kernel<<<blocks_for(T * (N / 4)), 256, 0, (GpuStream) stream>>>(
         Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
     check("moe_combine16");

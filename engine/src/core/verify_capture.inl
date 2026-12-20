@@ -100,15 +100,16 @@ bool Verifier::capture(int T, std::string& err) {
     if (const char* vn = std::getenv("STRATA_VERIFY_NODES"); vn != nullptr) {
         const int verify_nodes_mode = verify_helper_parse_int(vn, 0) >= 2 ? 2 : 1;
         size_t nn = 0;
-        hipGraphGetNodes(graph, nullptr, &nn);
+        if (hipGraphGetNodes(graph, nullptr, &nn) != hipSuccess) { (void) hipGetLastError(); nn = 0; }
         std::vector<hipGraphNode_t> nodes(nn);
-        hipGraphGetNodes(graph, nodes.data(), &nn);
+        if (nn > 0 && hipGraphGetNodes(graph, nodes.data(), &nn) != hipSuccess) { (void) hipGetLastError(); nodes.clear(); nn = 0; }
+        nodes.resize(nn);
         std::map<std::string, int> kinds;
         std::string seq;
         size_t shown = 0;
         for (hipGraphNode_t nd : nodes) {
-            hipGraphNodeType ty;
-            hipGraphNodeGetType(nd, &ty);
+            hipGraphNodeType ty{};
+            if (hipGraphNodeGetType(nd, &ty) != hipSuccess) { (void) hipGetLastError(); continue; }
             std::string name;
             if (ty == hipGraphNodeTypeKernel) {
                 hipKernelNodeParams kp{};
@@ -142,13 +143,14 @@ bool Verifier::capture(int T, std::string& err) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)   // a CUDA debug listing (node types, kernel names)
     if (std::getenv("STRATA_VERIFY_NODES") != nullptr) {   // what the window graph holds
         size_t nn = 0;
-        cudaGraphGetNodes(graph, nullptr, &nn);
+        if (cudaGraphGetNodes(graph, nullptr, &nn) != cudaSuccess) { (void) cudaGetLastError(); nn = 0; }
         std::vector<cudaGraphNode_t> nodes(nn);
-        cudaGraphGetNodes(graph, nodes.data(), &nn);
+        if (nn > 0 && cudaGraphGetNodes(graph, nodes.data(), &nn) != cudaSuccess) { (void) cudaGetLastError(); nodes.clear(); nn = 0; }
+        nodes.resize(nn);
         std::map<std::string, int> kinds;
         for (cudaGraphNode_t nd : nodes) {
-            cudaGraphNodeType ty;
-            cudaGraphNodeGetType(nd, &ty);
+            cudaGraphNodeType ty{};
+            if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess) { (void) cudaGetLastError(); continue; }
             std::string name = "type" + std::to_string((int) ty);
             if (ty == cudaGraphNodeTypeKernel) {
                 cudaKernelNodeParams kp{};
@@ -172,9 +174,9 @@ bool Verifier::capture(int T, std::string& err) {
 #if CUDART_VERSION >= 12030   // the programmatic (PDL) edges: CUDA allows them only from a kernel node to a kernel node
         size_t ne = 0;
 #if CUDART_VERSION >= 13000
-        cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &ne);
+        if (cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &ne) != cudaSuccess) { (void) cudaGetLastError(); ne = 0; }
 #else
-        cudaGraphGetEdges_v2(graph, nullptr, nullptr, nullptr, &ne);
+        if (cudaGraphGetEdges_v2(graph, nullptr, nullptr, nullptr, &ne) != cudaSuccess) { (void) cudaGetLastError(); ne = 0; }
 #endif
         std::vector<cudaGraphNode_t> from(ne), to(ne);
         std::vector<cudaGraphEdgeData> ed(ne);
@@ -208,11 +210,12 @@ bool Verifier::capture(int T, std::string& err) {
 #if defined(STRATA_USE_HIP)
     if (env_on("STRATA_LAUNCH_PROBE")) {   // how many nodes (about one AQL packet each) the window graph holds
         size_t nn = 0, nk = 0;
-        hipGraphGetNodes(graph, nullptr, &nn);
+        if (hipGraphGetNodes(graph, nullptr, &nn) != hipSuccess) { (void) hipGetLastError(); nn = 0; }
         std::vector<hipGraphNode_t> nodes(nn);
-        hipGraphGetNodes(graph, nodes.data(), &nn);
+        if (nn > 0 && hipGraphGetNodes(graph, nodes.data(), &nn) != hipSuccess) { (void) hipGetLastError(); nodes.clear(); nn = 0; }
+        nodes.resize(nn);
         for (hipGraphNode_t nd : nodes) {
-            hipGraphNodeType ty;
+            hipGraphNodeType ty{};
             if (hipGraphNodeGetType(nd, &ty) == hipSuccess && ty == hipGraphNodeTypeKernel) ++nk;
         }
         std::fprintf(stderr, "strata tdr-probe: the %d-token window graph has %zu nodes, %zu of them kernels\n", T, nn, nk);
@@ -399,7 +402,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
     last_t_ = T;
-    if (rs_on_ && T >= 1 && T <= 16) ++rs_win_[T];
+    if (rs_on_ && T >= 1 && T <= strata::kernels::kVerifyLongT) ++rs_win_[T];
     last_pos0_ = pos0;
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     staged_ = true;
@@ -418,7 +421,7 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
     double before[2][kProfPer];
     std::memcpy(before, prof_sum_, sizeof before);
     accumulate_profile_inner(stamps);
-    if (last_t_ >= 1 && last_t_ <= 16) {
+    if (last_t_ >= 1 && last_t_ <= strata::kernels::kVerifyLongT) {
         for (int k = 0; k < 2; ++k)
             for (int i = 0; i < kProfPer; ++i) prof_t_sum_[last_t_][k][i] += prof_sum_[k][i] - before[k][i];
         ++prof_t_win_[last_t_];
@@ -477,7 +480,7 @@ bool Verifier::adapt_gate_wait(int32_t layer, std::string& err) {
     uint32_t spins = 0;
     // each tier's counter climbs to the last layer it swaps this round, so an all-layers wait asks for that layer
     const AdaptGate& ag = *adapt_gate_;
-    const int32_t want = std::min(layer, ag.last), want_peer = std::min(layer, ag.peer_last);
+    const int32_t want = (std::min)(layer, ag.last), want_peer = (std::min)(layer, ag.peer_last);
     const bool wait_main = ag.last >= 0 && ((size_t) layer >= ag.has.size() || ag.has[(size_t) layer] != 0);
     const bool wait_peer = ag.peer_last >= 0 && ((size_t) layer >= ag.peer_has.size() || ag.peer_has[(size_t) layer] != 0);
     bool announced = false;   // the watchdog's label is set only once the wait really starts: no cost when the copies landed
@@ -530,14 +533,19 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, VerifyPrela
     prelaunched_ = 0;
     if (T < 1 || T > max_t_) { err = "verify: prelaunch window size out of range"; return false; }
     const int variant = verify_select_variant(pos0, T, cap_, false);  // split prelaunch never uses the dense variant
-    sel_dense_ = variant == 2;
-    sel_long_ = variant == 1;
     cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[variant][T] : exec_[variant][T];   // #871: the variant the previous stage refreshed
     if (exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    sel_dense_ = variant == 2;
+    sel_long_ = variant == 1;
     const Clock::time_point t0 = Clock::now();
+    const bool rs_counted = rs_on_ && T >= 1 && T <= strata::kernels::kVerifyLongT;
     stage_inputs(T, tokens, pos0);
+    auto rollback_stage = [&] {
+        staged_ = false;
+        if (rs_counted && rs_win_[T] > 0) --rs_win_[T];
+    };
     if (trace_h_ != nullptr && trace_n_ > 0) std::memset(trace_h_, 0, (size_t) trace_n_ * 8);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW-PRE", -1, -1, pos0 * 16 + T);
@@ -546,12 +554,14 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, VerifyPrela
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
-        !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
-    if (!gate.arm()) { err = "verify: parent cancelled split prelaunch"; return false; }
+        !adapt_gate_wait((int32_t) g_->n_layers, err)) { rollback_stage(); return false; }
+    if (!gate.arm()) { rollback_stage(); err = "verify: parent cancelled split prelaunch"; return false; }
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) {
+        (void) cudaGetLastError();
+        rollback_stage();
         (void) gate.cancel();   // submission was rejected, no wait to drain
         err = std::string("verify: launch: ") + cudaGetErrorString(le);
         return false;

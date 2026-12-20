@@ -7,11 +7,13 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace strata::core {
 
@@ -25,24 +27,31 @@ struct OctaveKvConfig {
 
 inline OctaveKvConfig octave_kv_from_env() noexcept {
     OctaveKvConfig cfg;
-    if (const char* v = std::getenv("STRATA_OCTAVE_KV"); v != nullptr && v[0] == '1') {
+    if (const char* v = std::getenv("STRATA_OCTAVE_KV"); v != nullptr && std::strcmp(v, "1") == 0) {
         cfg.enabled = true;
     }
-    if (const char* v = std::getenv("STRATA_OCTAVE_SINK"); v != nullptr && v[0] != '\0') {
-        const int s = std::atoi(v);
-        if (s >= 0 && s <= 64) cfg.sink_tokens = s;
-    }
-    if (const char* v = std::getenv("STRATA_OCTAVE_LOCAL"); v != nullptr && v[0] != '\0') {
-        const int l = std::atoi(v);
-        if (l >= 0 && l <= 1024) cfg.local_window = l;
-    }
+    auto parse_bounded = [](const char* v, int lo, int hi, int& dst) noexcept {
+        if (v == nullptr || v[0] == '\0') return;
+        char* end = nullptr;
+        errno = 0;
+        const long parsed = std::strtol(v, &end, 10);
+        if (errno == 0 && end != v && *end == '\0' && parsed >= lo && parsed <= hi) {
+            dst = static_cast<int>(parsed);
+        }
+    };
+    parse_bounded(std::getenv("STRATA_OCTAVE_SINK"), 0, 64, cfg.sink_tokens);
+    parse_bounded(std::getenv("STRATA_OCTAVE_LOCAL"), 0, 1024, cfg.local_window);
     return cfg;
 }
 
 /// Returns true if token `pos` in a sequence of `seq_len` tokens MUST remain in exact FP16 (never quantized).
 inline bool octave_kv_is_fp16_protected(int pos, int seq_len, const OctaveKvConfig& cfg) noexcept {
-    if (pos < cfg.sink_tokens) return true;
-    if (pos >= seq_len - cfg.local_window) return true;
+    const int64_t pos64 = static_cast<int64_t>(pos);
+    const int64_t seq64 = static_cast<int64_t>(seq_len);
+    const int64_t sink64 = (std::max)(int64_t{0}, static_cast<int64_t>(cfg.sink_tokens));
+    const int64_t win64 = (std::max)(int64_t{0}, static_cast<int64_t>(cfg.local_window));
+    if (pos64 < sink64) return true;
+    if (pos64 >= seq64 - win64) return true;
     return false;
 }
 
@@ -58,27 +67,33 @@ inline void octave_quantize_group32(const float* src, int bits, OctaveGroupMeta&
         meta.scale = 0.0f;
         return;
     }
-    const int clamped_bits = std::max(1, std::min(8, bits));
+    const int clamped_bits = (std::max)(1, (std::min)(8, bits));
     const int qmax = (1 << clamped_bits) - 1;
     auto sanitize = [](float v) noexcept -> float { return std::isfinite(v) ? v : 0.0f; };
     float mn = sanitize(src[0]);
     float mx = mn;
     for (int i = 1; i < 32; ++i) {
         const float v = sanitize(src[i]);
-        mn = std::min(mn, v);
-        mx = std::max(mx, v);
+        mn = (std::min)(mn, v);
+        mx = (std::max)(mx, v);
     }
     const double range = static_cast<double>(mx) - static_cast<double>(mn);
     meta.min_val = mn;
-    const double scale_d = (range > 1e-12) ? (range / static_cast<double>(qmax)) : 0.0;
+    const double max_f32 = static_cast<double>((std::numeric_limits<float>::max)());
+    const double scale_d = (range > 1e-12) ? (std::min)(range / static_cast<double>(qmax), max_f32) : 0.0;
     const float scale_f = static_cast<float>(scale_d);
     meta.scale = (std::isfinite(scale_f) && scale_f > 0.0f) ? scale_f : 0.0f;
     const double inv_s = (meta.scale > 0.0f) ? (1.0 / static_cast<double>(meta.scale)) : 0.0;
+    const double qmax_d = static_cast<double>(qmax);
     for (int i = 0; i < 32; ++i) {
         const double v = static_cast<double>(sanitize(src[i]));
         const double scaled = (v - static_cast<double>(mn)) * inv_s;
-        int q = std::isfinite(scaled) ? static_cast<int>(std::lround(scaled)) : 0;
-        q = std::max(0, std::min(qmax, q));
+        int q = 0;
+        if (std::isfinite(scaled)) {
+            const double clamped = (std::max)(0.0, (std::min)(qmax_d, scaled));
+            q = static_cast<int>(std::lround(clamped));
+        }
+        q = (std::max)(0, (std::min)(qmax, q));
         q_out[i] = static_cast<uint8_t>(q);
     }
 }

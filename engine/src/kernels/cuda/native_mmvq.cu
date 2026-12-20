@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <string>
@@ -128,6 +129,8 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     validate_stream(stream);
     // Columns are contiguous and n_in is a multiple of 32, so ncols columns quantize as one vector of
     // ncols * n_in elements: every 32-element block stays inside one column.
+    if (n_in > std::numeric_limits<int>::max() / ncols)
+        throw std::invalid_argument("native_quantize_q8_1: n_in * ncols overflows int");
     const int n_total = n_in * ncols;
     if (dev_class() == 4 && (reinterpret_cast<std::uintptr_t>(x) & 15u) == 0u &&
         mmvq_env_flag("STRATA_Q81_VEC4", true)) {
@@ -179,6 +182,8 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     validate_pointer(up);
     validate_pointer(x_q8_1);
     validate_stream(stream);
+    if (n_in > std::numeric_limits<int>::max() / ncols)
+        throw std::invalid_argument("native_swiglu_quantize_q8_1: n_in * ncols overflows int");
     const int n_total = n_in * ncols;
     if (dev_class() == 4 && (reinterpret_cast<std::uintptr_t>(gate) & 15u) == 0u &&
         (reinterpret_cast<std::uintptr_t>(up) & 15u) == 0u && mmvq_env_flag("STRATA_Q81_VEC4", true)) {
@@ -266,20 +271,22 @@ __global__ void __launch_bounds__(WARPS * WARP) q2_0_warp_rows_kernel(const Q20B
         }
 }
 bool q2_0_warp_rows_on() {
-    static int on[16] = {};   // by device ordinal: 0 unknown, 1 yes, -1 no
+    static std::atomic<int> on[16]{};   // by device ordinal: 0 unknown, 1 yes, -1 no
     const char* v_q2w = std::getenv("STRATA_Q2_WARP");
     const int env = (v_q2w && v_q2w[0] != '\0') ? (mmvq_env_disabled(v_q2w) ? 0 : (mmvq_env_enabled(v_q2w) ? 1 : 0)) : -1;
     if (env >= 0) return env == 1;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    if (on[dev] == 0) {
+    int st = on[dev].load(std::memory_order_acquire);
+    if (st == 0) {
         int maj = 0, mnr = 0;
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with STRATA_SM75_PERF=1
+        if (!ok) (void) cudaGetLastError();
+        st = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with STRATA_SM75_PERF=1
+        on[dev].store(st, std::memory_order_release);
     }
-    return on[dev] > 0;
+    return st > 0;
 }
 }  // namespace
 #endif
@@ -481,7 +488,7 @@ __device__ __forceinline__ void q8_wave32_block(const Q80Block* __restrict__ w, 
 #pragma unroll
                 for (int it = 0; it < NIT; ++it) {
                     const int kbx = 8 * vw + (lane >> 2) + 32 * it;
-                    if (kbx < BPR) {
+                    if (kbx < BPR && row0 + i < n_out) {
                         const Q81Block* xb = x + std::size_t(j) * BPR + kbx;
                         const uint64_t u64 = load_u64_b2(xb->qs, kqs);
                         int sumi = mmvq_dp4a(v[i][vw][it][0], static_cast<int>(static_cast<uint32_t>(u64)), 0);
@@ -529,7 +536,8 @@ bool q8_wave_on() {
     return yes;
 }
 bool native_q8_0_wave_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (ncols < 1 || ncols > 4 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 || !weights || !x_q8_1 || !y) return false;
+    if (ncols < 1 || ncols > 4 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 || !weights || !x_q8_1 || !y || !stream ||
+        (reinterpret_cast<std::uintptr_t>(y) & 3u) != 0u) return false;
     const auto* w = static_cast<const Q80Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
@@ -648,6 +656,8 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // multi-column pass is bitwise the single-column result (bench/micro/native_mmvq_multi.cpp), so the split changes no
     // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.
     if (ncols > MAX_NCOLS) {
+        if (!x_q8_1 || !y || n_in <= 0 || n_in % Q8K != 0 || n_out <= 0)
+            throw std::invalid_argument("native_mmvq: invalid dimensions or null buffer");
         const std::size_t col_blocks = std::size_t(n_in / Q8K);
         for (int j = 0; j < ncols; j += MAX_NCOLS) {
             const int nj = (ncols - j < MAX_NCOLS) ? (ncols - j) : MAX_NCOLS;

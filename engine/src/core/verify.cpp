@@ -210,7 +210,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const OnDevice on_device(device_);
     last_batch_ = false;
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
-    if (tokens == nullptr || out == nullptr || g_ == nullptr || ss_ == nullptr) { err = "verify: null input or uninitialized state"; return false; }
+    if (tokens == nullptr || out == nullptr || g_ == nullptr || ss_ == nullptr || wt_ == nullptr) { err = "verify: null input or uninitialized state"; return false; }
     // a layer split's hand-off buffers hold kVerifyMaxT rows
     if (T > kVerifyMaxT && (next_ != nullptr || lb_ > 0)) { err = "verify: windows past 8 tokens need one stage"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
@@ -592,7 +592,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (chain) {
         // The overlapped split: no host sync between the stages.  The next stage's GPU starts on this stage's flag;
         // this thread goes straight to serving the next stage's layers, and syncs this stage once the chain is done.
-        if (!nl.join(err)) return false;
+        if (!nl.join(err)) {
+            const OnDevice back(device_);
+            (void) verify_helper_sync_stream(cs_);
+            if (copy_used_) {
+                const cudaError_t cq = cudaStreamQuery(copy_);
+                if (cq == cudaErrorNotReady) (void) cudaStreamSynchronize(copy_);
+                else if (cq != cudaSuccess) (void) cudaGetLastError();
+                copy_used_ = false;
+            }
+            return false;
+        }
         ++windows;
         const bool ok = next_->run(T, tokens, pos0, pool, next_user_, out, err);
         nl.handed = ok;
@@ -600,7 +610,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const OnDevice back(device_);
         const cudaError_t se = verify_helper_sync_stream(cs_);
         if (copy_used_) {
-            if (cudaStreamQuery(copy_) == cudaErrorNotReady) (void) cudaStreamSynchronize(copy_);
+            const cudaError_t cq = cudaStreamQuery(copy_);
+            if (cq == cudaErrorNotReady) (void) cudaStreamSynchronize(copy_);
+            else if (cq != cudaSuccess) (void) cudaGetLastError();
             copy_used_ = false;
         }
         if (!ok) return false;
@@ -665,7 +677,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     if (copy_used_) {
         // cs_ already waited on all uploaded flagB layers; fast-path query avoids a blocking sync when copy_ is idle.
-        if (cudaStreamQuery(copy_) == cudaErrorNotReady) (void) cudaStreamSynchronize(copy_);
+        const cudaError_t cq = cudaStreamQuery(copy_);
+        if (cq == cudaErrorNotReady) (void) cudaStreamSynchronize(copy_);
+        else if (cq != cudaSuccess) (void) cudaGetLastError();
         copy_used_ = false;
     }
     if (h_bal_ != nullptr && !all_resident_ && !bal_paused_) pcie_balance_window(steps, G);
@@ -698,6 +712,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                                        g.n_embd, n_vocab_, cs_, lora_applied, err))
             return false;
     }
+    const int32_t* const saved_spec_q = spec_q_;
+    const int saved_spec_nq = spec_nq_;
     if (tail_submit == SampleTailSubmit::Deferred && head_sampling_ &&
         (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || lora_applied)) {
         if (!ensure_full_logits(err)) return false;
@@ -715,7 +731,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const int32_t* device_window =
                 reuse_ids && own_window_inputs && lb_ == 0 && le_ == g.n_layers && next_ == nullptr && !batch_rec_
                     ? tok_ : nullptr;
-            const int nq = measure ? spec_nq_ : std::min(spec_nq_, T - 1);
+            const int nq = measure ? spec_nq_ : (std::min)(spec_nq_, T - 1);
             const auto inputs = stage_verify_proposal_inputs<kVerifyMaxT>(T, nq, tokens, device_window, spec_q_, [&] {
                 if (d_spec_ == nullptr &&
                     cudaMalloc((void**) &d_spec_, (size_t) kVerifyMaxT * (1 + kSpecQStride) * sizeof(int32_t)) != cudaSuccess) {
@@ -884,6 +900,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return false;
         }
 #endif
+        spec_q_ = saved_spec_q;
+        spec_nq_ = saved_spec_nq;
         return run(T, tokens, pos0, pool, user, out, err);
     }
     ++windows;
@@ -899,7 +917,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 ? (max_cells - pos0 - T)
                 : 0;
         sota_in.kv_free_slots = static_cast<uint32_t>(
-            std::min<int64_t>(sota_rem_cells, static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
+            (std::min)(sota_rem_cells, static_cast<int64_t>((std::numeric_limits<uint32_t>::max)())));
         const auto sota_plan = strata::core::sota_verify_compute_step_plan(sota_in);
         strata::core::sota_verify_emit_telemetry_once("verify", &sota_plan);
     }

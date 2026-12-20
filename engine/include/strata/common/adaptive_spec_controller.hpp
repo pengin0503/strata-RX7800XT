@@ -296,7 +296,7 @@ public:
         int n = std::clamp(current_n_, cfg_.min_n, effective_max_n());
         if (remaining_tokens >= 0) {
             if (remaining_tokens <= 1) return 0;
-            n = std::min(n, remaining_tokens - 1);
+            n = (std::min)(n, remaining_tokens - 1);
         }
         return n;
     }
@@ -305,9 +305,9 @@ public:
     ///   al_ema = 0.85 * ema + 0.15 * accepted
     /// and adjusts draft width within [min_n, effective_max_n()].
     void observe(int accepted, int drafted = -1) noexcept {
-        const int clamped_accepted = std::max(0, accepted);
-        const int ref_drafted = (drafted > 0) ? drafted : std::max(1, current_n_);
-        const int bounded_accepted = std::min(clamped_accepted, ref_drafted);
+        const int clamped_accepted = (std::max)(0, accepted);
+        const int ref_drafted = (drafted > 0) ? drafted : (std::max)(1, current_n_);
+        const int bounded_accepted = (std::min)(clamped_accepted, ref_drafted);
 
         al_ema_ = cfg_.ema_retain * al_ema_ + cfg_.ema_alpha * static_cast<double>(bounded_accepted);
         if (!std::isfinite(al_ema_) || al_ema_ < 0.0) {
@@ -323,14 +323,14 @@ public:
             ++up_streak_;
             down_streak_ = 0;
             if (up_streak_ >= cfg_.step_up_patience) {
-                current_n_ = std::min(max_allowed, current_n_ + 1);
+                current_n_ = (std::min)(max_allowed, current_n_ + 1);
                 up_streak_ = 0;
             }
         } else if (al_ema_ < down_thresh && current_n_ > cfg_.min_n) {
             ++down_streak_;
             up_streak_ = 0;
             if (down_streak_ >= cfg_.step_down_patience) {
-                current_n_ = std::max(cfg_.min_n, current_n_ - 1);
+                current_n_ = (std::max)(cfg_.min_n, current_n_ - 1);
                 down_streak_ = 0;
             }
         } else {
@@ -460,16 +460,18 @@ public:
     /// subsequent tokens that were drafted under the previous phase's temperature.
     int bound_accepted(int proposed_accepted, bool phase_transition_occurred,
                        int transition_index) const noexcept {
-        const int clamped = std::max(0, proposed_accepted);
+        const int clamped = (std::max)(0, proposed_accepted);
         if (!phase_transition_occurred || transition_index < 0) return clamped;
-        return std::min(clamped, transition_index + 1);
+        if (transition_index == (std::numeric_limits<int>::max)()) return clamped;
+        return (std::min)(clamped, transition_index + 1);
     }
 
     /// Token-ID overload: inspects `draft_tokens[0 .. proposed_accepted - 1]` without mutating state
     /// and clamps accepted count at the first phase transition token (inclusive).
     int bound_accepted(int proposed_accepted, const std::vector<int32_t>& draft_tokens) const noexcept {
-        const int limit = std::min(std::max(0, proposed_accepted),
-                                   static_cast<int>(draft_tokens.size()));
+        const std::size_t max_int = static_cast<std::size_t>(std::numeric_limits<int>::max());
+        const int sz = static_cast<int>(std::min(draft_tokens.size(), max_int));
+        const int limit = (std::min)(std::max(0, proposed_accepted), sz);
         DecodePhase sim_phase = phase_;
         for (int i = 0; i < limit; ++i) {
             const int32_t tid = draft_tokens[static_cast<std::size_t>(i)];
@@ -487,8 +489,9 @@ public:
     /// without mutating state and clamps accepted count at the first phase transition (inclusive).
     int bound_accepted(int proposed_accepted,
                        const std::vector<std::string_view>& draft_pieces) const {
-        const int limit = std::min(std::max(0, proposed_accepted),
-                                   static_cast<int>(draft_pieces.size()));
+        const std::size_t max_int = static_cast<std::size_t>(std::numeric_limits<int>::max());
+        const int sz = static_cast<int>(std::min(draft_pieces.size(), max_int));
+        const int limit = (std::min)(std::max(0, proposed_accepted), sz);
         DecodePhase sim_phase = phase_;
         std::string sim_tail = tail_buf_;
         for (int i = 0; i < limit; ++i) {
@@ -656,7 +659,8 @@ inline int32_t sample_residual(const std::vector<double>& p,
 inline std::vector<double> logits_to_probs(const std::vector<float>& logits, double temp = 1.0) {
     std::vector<double> probs(logits.size(), 0.0);
     if (logits.empty()) return probs;
-    const double inv_t = (std::isfinite(temp) && temp > 0.0) ? (1.0 / temp) : 1.0;
+    const double raw_inv_t = (std::isfinite(temp) && temp > 0.0) ? (1.0 / temp) : 1.0;
+    const double inv_t = std::isfinite(raw_inv_t) ? raw_inv_t : (std::numeric_limits<double>::max)();
 
     std::size_t pos_inf_count = 0;
     double max_val = -std::numeric_limits<double>::infinity();
@@ -768,7 +772,7 @@ inline SpecVerifyResult verify_speculative_lossless(
                 q_d = (d_idx < step.draft_probs.size()) ? detail::sanitize_prob(step.draft_probs[d_idx]) : 0.0;
             }
 
-            const double alpha = (q_d > 0.0) ? std::min(1.0, p_d / q_d) : (p_d > 0.0 ? 1.0 : 0.0);
+            const double alpha = (q_d > 0.0) ? (std::min)(1.0, p_d / q_d) : (p_d > 0.0 ? 1.0 : 0.0);
             const double u_acc = next_u();
             if (u_acc < alpha) {
                 ++res.accepted_count;
@@ -852,7 +856,7 @@ struct SwiftDynSpecConfig {
         const int cd = detail::env_int_clamped(
             kEnvSwiftDynSpecCooldown, base.step_up_cooldown, 0, 32);
         base.step_up_cooldown = cd;
-        base.step_down_cooldown = std::min(base.step_down_cooldown, cd);
+        base.step_down_cooldown = (std::min)(base.step_down_cooldown, cd);
         return base;
     }
 };
@@ -967,7 +971,7 @@ public:
 
         const int k_used = std::clamp(drafted_k, 1, kSwiftDynSpecMaxK);
         const int a_clamped = std::clamp(accepted, 0, k_used);
-        const int trials = std::min(a_clamped + 1, k_used);
+        const int trials = (std::min)(a_clamped + 1, k_used);
 
         // Unbiased geometric acceptance EWMA.
         const double alpha = cfg_.accept_ema_alpha;
@@ -980,12 +984,14 @@ public:
         // Update measured cost EWMA (zero-cost and NaN/Inf guarded).
         const double ca = cfg_.cost_ema_alpha;
         if (std::isfinite(measured_residency_miss_us) && measured_residency_miss_us >= 0.0) {
-            residency_miss_us_ = (1.0 - ca) * residency_miss_us_ + ca * measured_residency_miss_us;
+            const double next = (1.0 - ca) * residency_miss_us_ + ca * measured_residency_miss_us;
+            if (std::isfinite(next) && next >= 0.0) residency_miss_us_ = next;
         }
         if (std::isfinite(measured_draft_us) && measured_draft_us > 0.0) {
             const double per_tok_draft = measured_draft_us / static_cast<double>(k_used);
             if (std::isfinite(per_tok_draft) && per_tok_draft > 0.0) {
-                draft_per_tok_us_ = (1.0 - ca) * draft_per_tok_us_ + ca * per_tok_draft;
+                const double next = (1.0 - ca) * draft_per_tok_us_ + ca * per_tok_draft;
+                if (std::isfinite(next) && next >= 0.0) draft_per_tok_us_ = next;
             }
         }
         if (std::isfinite(measured_verify_us) && measured_verify_us > 0.0) {
@@ -993,9 +999,10 @@ public:
             const double miss_est = residency_miss_us_ *
                                     (1.0 + cfg_.residency_miss_depth_scale * static_cast<double>(k_used));
             const double marginal_est = static_cast<double>(k_used) * verify_per_tok_us_;
-            const double implied_base = std::max(cfg_.min_round_cost_us,
+            const double implied_base = (std::max)(cfg_.min_round_cost_us,
                                                  measured_verify_us - marginal_est - miss_est);
-            verify_base_us_ = (1.0 - ca) * verify_base_us_ + ca * implied_base;
+            const double next = (1.0 - ca) * verify_base_us_ + ca * implied_base;
+            if (std::isfinite(next) && next >= cfg_.min_round_cost_us) verify_base_us_ = next;
         }
 
         // Blend draft-head entropy / confidence when supplied and finite.
@@ -1046,7 +1053,7 @@ public:
             down_streak_ = 0;
             if (rounds_since_switch_ >= cfg_.step_up_cooldown &&
                 up_streak_ >= cfg_.step_up_patience) {
-                current_k_ = std::min(cfg_.max_k, current_k_ + 1);
+                current_k_ = (std::min)(cfg_.max_k, current_k_ + 1);
                 rounds_since_switch_ = 0;
                 up_streak_ = 0;
                 ++switch_count_;
@@ -1059,14 +1066,14 @@ public:
                                    (rel_gain >= cfg_.emergency_gain_ratio) &&
                                    (current_k_ - best_k >= 2);
             if (emergency) {
-                current_k_ = std::max(cfg_.min_k, current_k_ - 2);
+                current_k_ = (std::max)(cfg_.min_k, current_k_ - 2);
                 rounds_since_switch_ = 0;
                 down_streak_ = 0;
                 ++switch_count_;
                 switched = true;
             } else if (rounds_since_switch_ >= cfg_.step_down_cooldown &&
                        down_streak_ >= cfg_.step_down_patience) {
-                current_k_ = std::max(cfg_.min_k, current_k_ - 1);
+                current_k_ = (std::max)(cfg_.min_k, current_k_ - 1);
                 rounds_since_switch_ = 0;
                 down_streak_ = 0;
                 ++switch_count_;
@@ -1087,7 +1094,7 @@ public:
         int k = std::clamp(current_k_, cfg_.min_k, cfg_.max_k);
         if (remaining_tokens >= 0) {
             if (remaining_tokens <= 1) return 0;
-            k = std::min(k, remaining_tokens - 1);
+            k = (std::min)(k, remaining_tokens - 1);
         }
         return k;
     }
@@ -1100,7 +1107,7 @@ public:
                     : std::clamp(fallback_k, cfg_.min_k, cfg_.max_k);
         if (remaining_tokens >= 0) {
             if (remaining_tokens <= 1) return 0;
-            k = std::min(k, remaining_tokens - 1);
+            k = (std::min)(k, remaining_tokens - 1);
         }
         return k;
     }
@@ -1152,7 +1159,7 @@ private:
         cfg.cost_ema_alpha = std::isfinite(cfg.cost_ema_alpha)
                                  ? std::clamp(cfg.cost_ema_alpha, 0.01, 1.0)
                                  : 0.20;
-        cfg.min_round_cost_us = pos_or(cfg.min_round_cost_us, 1.0);
+        cfg.min_round_cost_us = (std::max)(1e-6, pos_or(cfg.min_round_cost_us, 1.0));
         cfg.verify_base_us = pos_or(cfg.verify_base_us, 4800.0);
         cfg.draft_per_tok_us = nonneg_or(cfg.draft_per_tok_us, 350.0);
         cfg.verify_per_tok_us = nonneg_or(cfg.verify_per_tok_us, 280.0);

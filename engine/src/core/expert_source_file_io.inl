@@ -902,6 +902,7 @@ void FileExpertSource::close() {
         stage_pf_.clear();
         stage_pf_.shrink_to_fit();
         std::unordered_map<int64_t, size_t>().swap(stage_of_);
+        std::unordered_map<const uint8_t*, size_t>().swap(stage_idx_);
         zc_keys_.clear();
         zc_keys_.shrink_to_fit();
         async_todo_.clear();

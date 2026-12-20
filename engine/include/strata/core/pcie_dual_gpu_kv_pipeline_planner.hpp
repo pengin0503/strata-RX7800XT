@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace strata::core {
 
@@ -288,14 +289,14 @@ class DualGpuKvPipePlanner {
     hi_l0 = std::min<std::uint32_t>(hi_l0, work.num_layers - 1u);
 
     // Joint memory-bandwidth & compute throughput ratio (scale-invariant, overflow-safe).
-    const double bw_max = std::max(bw0, bw1);
+    const double bw_max = (std::max)(bw0, bw1);
     const double bw_share0 = (bw0 / bw_max) / ((bw0 / bw_max) + (bw1 / bw_max));
     const double blend = std::clamp(sota_common::sanitize_finite_f64(work.compute_blend, 0.0), 0.0, 1.0);
     const double tf0 = sota_common::sanitize_finite_f64(topo.gpu0.compute_tflops, 0.0);
     const double tf1 = sota_common::sanitize_finite_f64(topo.gpu1.compute_tflops, 0.0);
     double tf_share0 = bw_share0;
     if (tf0 > 0.0 && tf1 > 0.0) {
-      const double tf_max = std::max(tf0, tf1);
+      const double tf_max = (std::max)(tf0, tf1);
       tf_share0 = (tf0 / tf_max) / ((tf0 / tf_max) + (tf1 / tf_max));
     }
     double share0 = (blend > 0.0 && tf0 > 0.0 && tf1 > 0.0)
@@ -311,8 +312,8 @@ class DualGpuKvPipePlanner {
         static_cast<double>(lo_l0), static_cast<double>(hi_l0));
     const auto cand_a = std::clamp(static_cast<std::uint32_t>(std::floor(ideal_l0)), lo_l0, hi_l0);
     const auto cand_b = std::clamp(static_cast<std::uint32_t>(std::ceil(ideal_l0)), lo_l0, hi_l0);
-    const double bottleneck_a = std::max(cand_a * layer_ms_gpu0, (work.num_layers - cand_a) * layer_ms_gpu1);
-    const double bottleneck_b = std::max(cand_b * layer_ms_gpu0, (work.num_layers - cand_b) * layer_ms_gpu1);
+    const double bottleneck_a = (std::max)(cand_a * layer_ms_gpu0, (work.num_layers - cand_a) * layer_ms_gpu1);
+    const double bottleneck_b = (std::max)(cand_b * layer_ms_gpu0, (work.num_layers - cand_b) * layer_ms_gpu1);
     const std::uint32_t best_l0 = (bottleneck_b <= bottleneck_a) ? cand_b : cand_a;
     const std::uint32_t best_l1 = work.num_layers - best_l0;
 
@@ -328,12 +329,12 @@ class DualGpuKvPipePlanner {
     // Plan micro-batch count M to hide PCIe 4.0 x16 bounce transfer via pinned DDR5 staging.
     const double pcie0 = sota_common::sanitize_finite_f64(topo.gpu0.pcie_bw_gbps, 24.0);
     const double pcie1 = sota_common::sanitize_finite_f64(topo.gpu1.pcie_bw_gbps, 24.0);
-    const double eff_pcie_gbps = std::max(1.0, std::min(pcie0 > 0.0 ? pcie0 : 24.0,
+    const double eff_pcie_gbps = (std::max)(1.0, (std::min)(pcie0 > 0.0 ? pcie0 : 24.0,
                                                         pcie1 > 0.0 ? pcie1 : 24.0));
     const double hop_ms =
-        std::max(0.0, sota_common::sanitize_finite_f64(topo.pcie_hop_overhead_us, 18.0)) * 1.0e-3;
+        (std::max)(0.0, sota_common::sanitize_finite_f64(topo.pcie_hop_overhead_us, 18.0)) * 1.0e-3;
     const std::uint64_t pinned_cap =
-        std::min(topo.host_pinned_cap_bytes, sota_common::kHostPinnedSafeCapBytes);
+        (std::min)(topo.host_pinned_cap_bytes, sota_common::kHostPinnedSafeCapBytes);
     const std::uint32_t ring_depth = std::clamp(work.bounce_ring_depth, 2u, 4u);
     const std::uint32_t eff_batch = std::max<std::uint32_t>(1u, work.batch_tokens);
     const std::uint32_t max_m =
@@ -359,7 +360,7 @@ class DualGpuKvPipePlanner {
       const double t0_mb = stage0_ms / static_cast<double>(m);
       const double t1_mb = stage1_ms / static_cast<double>(m);
       const double tc_mb = (2.0 * static_cast<double>(payload_mb)) / (eff_pcie_gbps * 1.0e6) + hop_ms;
-      const double step_ms = std::max(std::max(t0_mb, t1_mb), tc_mb);
+      const double step_ms = (std::max)(std::max(t0_mb, t1_mb), tc_mb);
       const double pipe_ms = t0_mb + tc_mb + t1_mb + static_cast<double>(m - 1u) * step_ms;
       if (!std::isfinite(tc_mb) || !std::isfinite(pipe_ms)) {
         continue;
@@ -388,11 +389,11 @@ class DualGpuKvPipePlanner {
     const double n_t0 = (naive_l0 * layer_ms_gpu0) / static_cast<double>(best_m);
     const double n_t1 = ((work.num_layers - naive_l0) * layer_ms_gpu1) / static_cast<double>(best_m);
     const double naive_pipe_ms =
-        n_t0 + best_tc_ms + n_t1 + static_cast<double>(best_m - 1u) * std::max(std::max(n_t0, n_t1), best_tc_ms);
+        n_t0 + best_tc_ms + n_t1 + static_cast<double>(best_m - 1u) * (std::max)(std::max(n_t0, n_t1), best_tc_ms);
 
     out.status = DualGpuKvPipeStatus::PlannedDualGpu;
     out.dual_gpu_active = true;
-    out.pcie_overlap_hidden = (best_tc_ms <= std::max(t0_best, t1_best));
+    out.pcie_overlap_hidden = (best_tc_ms <= (std::max)(t0_best, t1_best));
     out.layers_gpu0 = best_l0;
     out.layers_gpu1 = best_l1;
     out.micro_batch_count = best_m;

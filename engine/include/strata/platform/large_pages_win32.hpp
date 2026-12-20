@@ -35,7 +35,7 @@ inline std::size_t align_up_large_page(std::size_t bytes, std::size_t granularit
     const std::size_t rem = bytes % granularity;
     if (rem == 0) return bytes;
     const std::size_t add = granularity - rem;
-    if (bytes > std::numeric_limits<std::size_t>::max() - add) return 0;
+    if (bytes > (std::numeric_limits<std::size_t>::max)() - add) return 0;
     return bytes + add;
 }
 

@@ -135,7 +135,11 @@ public:
         pos_ += (size_t)n;
         return s;
     }
-    std::string str() { return std::string(view()); }
+    std::string str(size_t max_len = (64u << 20)) {
+        std::string_view s = view();
+        if (s.size() > max_len) throw std::runtime_error("GGUF: string exceeds maximum length");
+        return std::string(s);
+    }
     void skip(size_t n) { need(n); pos_ += n; }
     size_t pos() const { return pos_; }
 
@@ -170,8 +174,9 @@ struct MetaValue {
     }
 };
 
-inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
+inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, size_t* node_budget = nullptr) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
+    if (node_budget && (*node_budget)-- == 0) throw std::runtime_error("GGUF: metadata node budget exceeded");
     MetaValue v;
     v.type = t;
     switch (t) {
@@ -225,7 +230,7 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         const uint64_t keep = (v.elem != MetaType::STRING && v.elem != MetaType::ARRAY && v.count <= 1024)
                                   ? v.count : std::min<uint64_t>(v.count, 64);
         v.items.reserve((size_t)keep);
-        for (uint64_t i = 0; i < keep; ++i) v.items.push_back(read_value(c, v.elem, depth + 1));
+        for (uint64_t i = 0; i < keep; ++i) v.items.push_back(read_value(c, v.elem, depth + 1, node_budget));
         const size_t tail = (size_t)(v.count - keep);
         if (!tail) break;
         switch (v.elem) {
@@ -237,7 +242,7 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
             for (size_t i = 0; i < tail; ++i) c.view();
             break;
         case MetaType::ARRAY:
-            for (size_t i = 0; i < tail; ++i) read_value(c, v.elem, depth + 1);
+            for (size_t i = 0; i < tail; ++i) read_value(c, v.elem, depth + 1, node_budget);
             break;
         }
         break;
@@ -301,6 +306,8 @@ public:
         return it == header_->meta.end() ? nullptr : &it->second;
     }
     const uint8_t* tensor_data(const TensorInfo& t) const {
+        if (header_->data_start > size_ || t.offset > size_ - header_->data_start)
+            throw std::runtime_error("GGUF: tensor offset out of bounds for " + t.name);
 #ifndef _WIN32
         // Map the already-stamped descriptor, never a second path lookup. Keep concurrent readers safe.
         if (deferred_) std::call_once(map_once_, [this] { map_payload(); });
@@ -327,7 +334,9 @@ private:
     };
 #ifndef _WIN32
     void map_payload() const {
-        void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+        if (size_ > (std::numeric_limits<size_t>::max)())
+            throw std::runtime_error("GGUF: file exceeds addressable memory");
+        void* p = mmap(nullptr, static_cast<size_t>(size_), PROT_READ, MAP_PRIVATE, fd_, 0);
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         if (size_ >= (2u << 20)) (void)madvise(p, size_, MADV_HUGEPAGE);
@@ -365,11 +374,11 @@ private:
         map_ = m;
         file_ = h;
 #else
-        int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+        int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) throw std::runtime_error("cannot open " + path_);
         fd_ = fd;
         struct stat st{};
-        if (fstat(fd, &st) != 0 || st.st_size < 0) throw std::runtime_error("fstat failed");
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) throw std::runtime_error("fstat failed or not a regular file");
         size_ = (uint64_t)st.st_size;
 #endif
         const char* cache_env = std::getenv("STRATA_GGUF_HEADER_CACHE");
@@ -434,7 +443,9 @@ private:
 #endif
     }
     void parse(Header& h) const {
-        Cursor c(base_, size_);
+        if (size_ > (std::numeric_limits<size_t>::max)())
+            throw std::runtime_error("GGUF: file exceeds addressable memory");
+        Cursor c(base_, static_cast<size_t>(size_));
         const uint32_t magic = c.read<uint32_t>();
         if (magic != 0x46554747u) throw std::runtime_error("not a GGUF file (bad magic)");
         h.version = c.read<uint32_t>();
@@ -445,10 +456,11 @@ private:
         if (n_tensors > (1u << 24) || n_kv > (1u << 24))
             throw std::runtime_error("GGUF: implausible tensor or metadata count");
 
+        size_t node_budget = (1u << 22);
         for (uint64_t i = 0; i < n_kv; ++i) {
-            std::string key = c.str();
+            std::string key = c.str(4096);
             MetaType t = (MetaType)c.read<uint32_t>();
-            const auto [it, added] = h.meta.emplace(std::move(key), read_value(c, t));
+            const auto [it, added] = h.meta.emplace(std::move(key), read_value(c, t, 0, &node_budget));
             if (!added) throw std::runtime_error("GGUF: duplicate metadata key '" + it->first + "' in " + path_);
         }
         // Even an empty-name, one-dimensional record needs a name length,
@@ -526,7 +538,7 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
 /// The family of the model whose metadata shard is `g` (Unknown when it has no or another architecture).
 inline ModelFamily model_family(const GgufFile& g) {
     const MetaValue* arch = g.get("general.architecture");
-    return arch ? model_family_from_arch(arch->s) : ModelFamily::Unknown;
+    return (arch && arch->type == MetaType::STRING) ? model_family_from_arch(arch->s) : ModelFamily::Unknown;
 }
 
 // A successful split check, not a second cache. Weak header identities keep neither the directory
@@ -847,6 +859,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     g = core::kCompiledGeometry;
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
+    if (arch->type != MetaType::STRING) return "general.architecture is not a string";
     if (arch->s != "qwen4exp") return "architecture is '" + arch->s + "', this engine requires 'qwen4exp'";
     const std::string p = "qwen4exp.";
     std::string err;
@@ -1028,7 +1041,7 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
             return std::string("qwen4exp.") + pin.key + " = " + std::to_string(g.*pin.field) +
                    ", the kernels are compiled for " + std::to_string(c.*pin.field);
     // one constant in the norm kernels; the files carry it as an f32, so compare at f32 precision
-    if (std::abs(g.rms_eps - c.rms_eps) > 1e-6 * c.rms_eps) {
+    if (!(std::abs(g.rms_eps - c.rms_eps) <= 1e-6 * c.rms_eps)) {
         char buf[160];
         std::snprintf(buf, sizeof buf, "qwen4exp.attention.layer_norm_rms_epsilon = %g, the kernels are compiled for %g",
                       g.rms_eps, c.rms_eps);
@@ -1043,6 +1056,7 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
+    if (arch->type != MetaType::STRING) return "general.architecture is not a string";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry

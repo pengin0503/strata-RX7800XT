@@ -110,7 +110,7 @@ conv_silu(float* __restrict__ history, const float* __restrict__ input,
     // The native SSM kernel adds its zero bias even when there is no bias input.
     sum = __fadd_rn(sum, 0.0f);
     raw_output[c] = sum;
-    silu_output[c] = sum / (1.0f + expf(-sum));
+    silu_output[c] = isfinite(sum) ? (sum / (1.0f + expf(-sum))) : (isnan(sum) ? sum : (sum > 0.0f ? sum : 0.0f));
 #pragma unroll
     for (int tap = 0; tap < 3; ++tap) history[c * 3 + tap] = values[tap + 1];
 }

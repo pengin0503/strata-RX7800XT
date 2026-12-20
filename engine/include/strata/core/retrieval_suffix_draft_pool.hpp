@@ -71,7 +71,7 @@ inline double compute_recency_decay(std::uint64_t current_pos,
                                     std::uint64_t match_end_pos,
                                     double half_life_tokens) noexcept {
     if (current_pos <= match_end_pos) return 1.0;
-    const double hl = (std::isfinite(half_life_tokens) && half_life_tokens > 1.0) ? half_life_tokens : 1024.0;
+    const double hl = (std::isfinite(half_life_tokens) && half_life_tokens > 0.0) ? half_life_tokens : 1024.0;
     return 1.0 / (1.0 + (static_cast<double>(current_pos - match_end_pos) / hl));
 }
 
@@ -391,7 +391,7 @@ public:
         total_tokens_ingested_ = next_pos;
 
         const std::uint64_t oldest = oldest_valid_pos();
-        const std::size_t max_len = std::min<std::size_t>(
+        const std::size_t max_len = (std::min<std::size_t>)(
             config_.max_match_len, static_cast<std::size_t>((next_pos - oldest) + 1ULL));
 
         std::uint64_t rolling = 0, power = 1;
@@ -450,14 +450,14 @@ public:
         }
         const std::size_t draft_limit = (max_draft_tokens == 0)
                                             ? config_.max_draft_tokens
-                                            : std::min(max_draft_tokens, config_.max_draft_tokens);
+                                            : (std::min)(max_draft_tokens, config_.max_draft_tokens);
         if (draft_limit == 0) {
             result.status = RetrievalSuffixStatus::InvalidInput;
             return result;
         }
 
         const std::uint64_t oldest = oldest_valid_pos();
-        const std::size_t max_len = std::min(config_.max_match_len, context_tokens.size());
+        const std::size_t max_len = (std::min)(config_.max_match_len, context_tokens.size());
         std::array<std::uint64_t, 65> suffix_hashes{};
         compute_suffix_hashes(context_tokens, max_len, suffix_hashes);
 
@@ -489,7 +489,7 @@ public:
                 for (auto& cand : candidates) {
                     if (cand.tokens == cont) {
                         cand.frequency += 1U;
-                        cand.most_recent_pos = std::max(cand.most_recent_pos, end_pos);
+                        cand.most_recent_pos = (std::max)(cand.most_recent_pos, end_pos);
                         cand.recency_sum += recency;
                         merged = true;
                         break;
@@ -559,20 +559,20 @@ public:
 
         const std::size_t depth_limit = (max_draft_depth == 0)
                                             ? config_.max_draft_tokens
-                                            : std::min(max_draft_depth, config_.max_draft_tokens);
+                                            : (std::min)(max_draft_depth, config_.max_draft_tokens);
         const std::size_t node_limit = (max_tree_nodes == 0)
                                            ? config_.max_tree_nodes
-                                           : std::min(max_tree_nodes, config_.max_tree_nodes);
+                                           : (std::min)(max_tree_nodes, config_.max_tree_nodes);
         const std::size_t branch_limit = (max_branching_factor == 0)
                                              ? config_.max_branching_factor
-                                             : std::min(max_branching_factor, config_.max_branching_factor);
+                                             : (std::min)(max_branching_factor, config_.max_branching_factor);
         if (depth_limit == 0 || node_limit == 0 || branch_limit == 0) {
             tree.status = RetrievalSuffixStatus::InvalidInput;
             return tree;
         }
 
         const std::uint64_t oldest = oldest_valid_pos();
-        const std::size_t max_len = std::min(config_.max_match_len, context_tokens.size());
+        const std::size_t max_len = (std::min)(config_.max_match_len, context_tokens.size());
         std::array<std::uint64_t, 65> suffix_hashes{};
         compute_suffix_hashes(context_tokens, max_len, suffix_hashes);
 
@@ -640,8 +640,8 @@ public:
                     }
                     TrieNode& node = trie[child_idx];
                     node.frequency += 1U;
-                    node.most_recent_pos = std::max(node.most_recent_pos, end_pos);
-                    node.best_suffix_len = std::max(node.best_suffix_len, len);
+                    node.most_recent_pos = (std::max)(node.most_recent_pos, end_pos);
+                    node.best_suffix_len = (std::max)(node.best_suffix_len, len);
                     node.recency_sum += recency;
                     cur = child_idx;
                 }
@@ -750,7 +750,7 @@ public:
     RetrievalSuffixPoolStats stats() const noexcept {
         RetrievalSuffixPoolStats s{};
         s.total_tokens_ingested = total_tokens_ingested_;
-        s.live_tokens_in_ring = std::min<std::uint64_t>(total_tokens_ingested_, config_.token_ring_capacity);
+        s.live_tokens_in_ring = (std::min<std::uint64_t>)(total_tokens_ingested_, config_.token_ring_capacity);
         s.ring_evictions = ring_evictions_;
         s.bucket_evictions = bucket_evictions_;
         s.stale_postings_reclaimed = stale_postings_reclaimed_;
@@ -911,7 +911,7 @@ private:
         if (end_pos < oldest_valid_pos() || end_pos >= total_tokens_ingested_ || max_tokens == 0) return;
         const std::size_t capped_max = static_cast<std::size_t>(std::min<std::uint64_t>(
             static_cast<std::uint64_t>(max_tokens),
-            std::min<std::uint64_t>(total_tokens_ingested_ - end_pos, config_.token_ring_capacity)));
+            (std::min<std::uint64_t>)(total_tokens_ingested_ - end_pos, config_.token_ring_capacity)));
         const std::uint32_t seq_id = ring_[ring_index(end_pos)].sequence_id;
         for (std::size_t step = 1; step <= capped_max; ++step) {
             const RetrievalSuffixRingSlot slot = ring_[ring_index(end_pos + step)];

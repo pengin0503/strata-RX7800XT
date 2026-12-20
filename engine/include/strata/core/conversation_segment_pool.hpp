@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -51,7 +52,7 @@ class LinuxSegmentPoolOs final : public SegmentPoolOs {
 public:
     void* reserve(size_t bytes) override {
         constexpr size_t huge = size_t(2) << 20;
-        if (bytes == 0 || bytes % huge != 0) return nullptr;
+        if (bytes == 0 || bytes % huge != 0 || bytes > std::numeric_limits<size_t>::max() - huge) return nullptr;
         void* raw = ::mmap(nullptr, bytes + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (raw == MAP_FAILED) return nullptr;
         const uintptr_t a = (reinterpret_cast<uintptr_t>(raw) + huge - 1) & ~(uintptr_t(huge) - 1);
@@ -118,7 +119,8 @@ public:
         base_ = static_cast<uint8_t*>(os_.reserve(usable));
         if (base_ == nullptr) return;
         n_ = usable / granule;
-        state_.assign(n_, kFreeCold);
+        try { state_.assign(n_, kFreeCold); }
+        catch (...) { os_.unreserve(base_, usable); base_ = nullptr; n_ = 0; throw; }
     }
     ~SegmentPool() override { if (base_) os_.unreserve(base_, n_ * granule); }
     SegmentPool(const SegmentPool&) = delete;
@@ -127,14 +129,17 @@ public:
     bool active() const { return base_ != nullptr; }
     size_t capacity() const { return n_ * granule; }
     bool contains(const void* p) const {
-        const uint8_t* b = static_cast<const uint8_t*>(p);
-        return base_ != nullptr && b >= base_ && b < base_ + n_ * granule;
+        if (base_ == nullptr || p == nullptr) return false;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(base_);
+        return addr >= lo && (addr - lo) < n_ * granule;
     }
 
     /// A range of at least `bytes` (nullptr when this request is not served: too small, no free run, pool inert)
     void* allocate(size_t bytes) {
         if (base_ == nullptr || bytes < min_alloc) return nullptr;
         const size_t need = granules_for(bytes);
+        if (need == 0 || need > n_) return nullptr;
         std::lock_guard<std::mutex> lk(mu_);
         size_t best = n_, best_len = 0;
         for (size_t i = 0; i < n_;) {
@@ -166,10 +171,12 @@ public:
     /// true when `p` is this pool's (then the range is free again, its pages still resident); false: not ours
     bool deallocate(void* p, size_t bytes) {
         if (!contains(p)) return false;
-        const size_t first = (static_cast<uint8_t*>(p) - base_) / granule;
+        const size_t offset = static_cast<size_t>(static_cast<uint8_t*>(p) - base_);
+        if (offset % granule != 0 || bytes < min_alloc) fatal("a freed range is not aligned or too small");
+        const size_t first = offset / granule;
         const size_t need = granules_for(bytes);
         std::lock_guard<std::mutex> lk(mu_);
-        if (first + need > n_ || live_requested_ < bytes) fatal("a freed range does not fit the pool");
+        if (need == 0 || need > n_ || first > n_ - need || live_requested_ < bytes) fatal("a freed range does not fit the pool");
         for (size_t i = first; i < first + need; ++i)
             if (state_[i] != kUsed) fatal("a freed range is not in use");
         for (size_t i = first; i < first + need; ++i) state_[i] = kFreeWarm;
@@ -193,7 +200,15 @@ public:
             }
         }
         if (count == 0) return 0;
-        const bool ok = os_.populate(base_ + first * granule, count * granule);
+        bool ok = false;
+        try {
+            ok = os_.populate(base_ + first * granule, count * granule);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (size_t i = first; i < first + count; ++i) state_[i] = kFreeCold;
+            populate_failed_ = true;
+            throw;
+        }
         std::lock_guard<std::mutex> lk(mu_);
         for (size_t i = first; i < first + count; ++i) state_[i] = ok ? kFreeWarm : kFreeCold;
         if (ok) resident_ += count; else populate_failed_ = true;
@@ -238,7 +253,7 @@ public:
 private:
     enum : uint8_t { kFreeCold = 0, kFreeWarm = 1, kUsed = 2, kFilling = 3 };
     static bool is_free(uint8_t s) { return s == kFreeCold || s == kFreeWarm; }
-    static size_t granules_for(size_t bytes) { return (bytes + granule - 1) / granule; }
+    static size_t granules_for(size_t bytes) { return (bytes / granule) + (bytes % granule != 0 ? 1u : 0u); }
     [[noreturn]] static void fatal(const char* what) {
         std::fprintf(stderr, "strata: conversation segment pool: %s\n", what);
         std::abort();
@@ -273,7 +288,9 @@ public:
     bool busy() const { std::lock_guard<std::mutex> lk(mu_); return want_ || running_; }
 private:
     void loop() {
-        if (on_start_) on_start_();
+        try {
+            if (on_start_) on_start_();
+        } catch (...) {}
         std::unique_lock<std::mutex> lk(mu_);
         for (;;) {
             cv_.wait(lk, [&] { return quit_ || want_; });
@@ -281,12 +298,14 @@ private:
             want_ = false;
             running_ = true;
             lk.unlock();
-            for (;;) {
-                const size_t allowed = permit_(SegmentPool::populate_step_bytes);
-                if (allowed < SegmentPool::granule) break;
-                if (pool_.populate_step(allowed) == 0) break;
-                { std::lock_guard<std::mutex> g(mu_); if (quit_) break; }
-            }
+            try {
+                for (;;) {
+                    const size_t allowed = permit_(SegmentPool::populate_step_bytes);
+                    if (allowed < SegmentPool::granule) break;
+                    if (pool_.populate_step(allowed) == 0) break;
+                    { std::lock_guard<std::mutex> g(mu_); if (quit_) break; }
+                }
+            } catch (...) {}
             lk.lock();
             running_ = false;
         }

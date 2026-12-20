@@ -125,25 +125,24 @@ __global__ void __launch_bounds__(256, 4) test_primitives_kernel(int* bad_count)
         const uint32_t q4 = static_cast<uint32_t>(tid) | (static_cast<uint32_t>((tid * 2654435761u) >> 16) << 16);
         const int2 vi = hip_iq4_lut16(q4);
         const int2 vf = hip_fp4_lut16(q4);
-        const auto* ix = reinterpret_cast<const int8_t*>(&vi.x);
-        const auto* iy = reinterpret_cast<const int8_t*>(&vi.y);
-        const auto* fx = reinterpret_cast<const int8_t*>(&vf.x);
-        const auto* fy = reinterpret_cast<const int8_t*>(&vf.y);
+        auto s8_at = [](int w, int b) -> int8_t {
+            return static_cast<int8_t>((static_cast<uint32_t>(w) >> (8 * b)) & 0xFFu);
+        };
         for (int b = 0; b < 4; ++b) {
             const uint32_t byte = (q4 >> (8 * b)) & 0xFFu;
-            if (ix[b] != kvalues_iq4nl[byte & 0xFu] || iy[b] != kvalues_iq4nl[byte >> 4]) ++bad;
-            if (fx[b] != kvalues_fp4[byte & 0xFu]   || fy[b] != kvalues_fp4[byte >> 4])   ++bad;
+            if (s8_at(vi.x, b) != kvalues_iq4nl[byte & 0xFu] || s8_at(vi.y, b) != kvalues_iq4nl[byte >> 4]) ++bad;
+            if (s8_at(vf.x, b) != kvalues_fp4[byte & 0xFu]   || s8_at(vf.y, b) != kvalues_fp4[byte >> 4])   ++bad;
         }
     }
     if (tid < 256 * 16) {
         const uint32_t g = iq3xxs_grid[tid >> 4];
         const uint32_t s4 = tid & 15;
         const int neg = hip_iq_sign_negate(g, s4);
-        const auto* gb = reinterpret_cast<const uint8_t*>(&g);
-        const auto* nb = reinterpret_cast<const int8_t*>(&neg);
         for (int b = 0; b < 4; ++b) {
-            const int expect = ((s4 >> b) & 1u) ? -static_cast<int>(gb[b]) : static_cast<int>(gb[b]);
-            if (nb[b] != expect) ++bad;
+            const uint32_t gb = (g >> (8 * b)) & 0xFFu;
+            const int8_t nb = static_cast<int8_t>((static_cast<uint32_t>(neg) >> (8 * b)) & 0xFFu);
+            const int expect = ((s4 >> b) & 1u) ? -static_cast<int>(gb) : static_cast<int>(gb);
+            if (nb != expect) ++bad;
         }
     }
     if (tid < 64 * 64) {
@@ -151,9 +150,12 @@ __global__ void __launch_bounds__(256, 4) test_primitives_kernel(int* bad_count)
         const uint32_t b2 = (b0 * 7 + 13) & 63, b3 = (b1 * 11 + 5) & 63;
         const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
         const int res = hip_sub32_bytes(packed);
-        const auto* rb = reinterpret_cast<const int8_t*>(&res);
-        if (rb[0] != static_cast<int>(b0) - 32 || rb[1] != static_cast<int>(b1) - 32 ||
-            rb[2] != static_cast<int>(b2) - 32 || rb[3] != static_cast<int>(b3) - 32) {
+        const int8_t r0 = static_cast<int8_t>((static_cast<uint32_t>(res) >> 0) & 0xFFu);
+        const int8_t r1 = static_cast<int8_t>((static_cast<uint32_t>(res) >> 8) & 0xFFu);
+        const int8_t r2 = static_cast<int8_t>((static_cast<uint32_t>(res) >> 16) & 0xFFu);
+        const int8_t r3 = static_cast<int8_t>((static_cast<uint32_t>(res) >> 24) & 0xFFu);
+        if (r0 != static_cast<int>(b0) - 32 || r1 != static_cast<int>(b1) - 32 ||
+            r2 != static_cast<int>(b2) - 32 || r3 != static_cast<int>(b3) - 32) {
             ++bad;
         }
     }
@@ -813,10 +815,18 @@ int main() {
 
             const double flops = 2.0 * s.T * s.N * s.K;
             const float ms_f16 = bench_ms([&] {
-                hip_unsloth_wmma_gemm_f16(dX, s.K, dW, s.K, dY, s.T, s.N, s.K, s.N, 0.0f, nullptr);
+                if (!hip_unsloth_wmma_gemm_f16(dX, s.K, dW, s.K, dY, s.T, s.N, s.K, s.N, 0.0f, nullptr)) {
+                    std::fprintf(stderr, "BENCH FAIL: hip_unsloth_wmma_gemm_f16 returned false\n");
+                    std::exit(1);
+                }
+                HIP_CHECK(hipGetLastError());
             });
             const float ms_bf16 = bench_ms([&] {
-                hip_unsloth_wmma_gemm_bf16(dX, s.K, dW, s.K, dY, s.T, s.N, s.K, s.N, 0.0f, nullptr);
+                if (!hip_unsloth_wmma_gemm_bf16(dX, s.K, dW, s.K, dY, s.T, s.N, s.K, s.N, 0.0f, nullptr)) {
+                    std::fprintf(stderr, "BENCH FAIL: hip_unsloth_wmma_gemm_bf16 returned false\n");
+                    std::exit(1);
+                }
+                HIP_CHECK(hipGetLastError());
             });
             std::printf("  WMMA FP16 (%dx%dx%d): %7.3f ms | %6.2f TFLOPS\n",
                         s.T, s.N, s.K, ms_f16, (flops / (ms_f16 * 1e-3)) / 1e12);
@@ -840,15 +850,39 @@ int main() {
             void* dW = nullptr;
             HIP_CHECK(hipMalloc(&dW, wbytes));
             HIP_CHECK(hipMemset(dW, 0x22, wbytes));
-            const float ms1 = bench_ms([&] { hip_unsloth_dp4a_mmvq(ty, dW, dX, dY, K, N, 1, 1.0f, nullptr); });
-            const float ms4 = bench_ms([&] { hip_unsloth_dp4a_mmvq(ty, dW, dX, dY, K, N, 4, 1.0f, nullptr); });
+            const float ms1 = bench_ms([&] {
+                if (!hip_unsloth_dp4a_mmvq(ty, dW, dX, dY, K, N, 1, 1.0f, nullptr)) {
+                    std::fprintf(stderr, "BENCH FAIL: hip_unsloth_dp4a_mmvq (T=1) returned false\n");
+                    std::exit(1);
+                }
+                HIP_CHECK(hipGetLastError());
+            });
+            const float ms4 = bench_ms([&] {
+                if (!hip_unsloth_dp4a_mmvq(ty, dW, dX, dY, K, N, 4, 1.0f, nullptr)) {
+                    std::fprintf(stderr, "BENCH FAIL: hip_unsloth_dp4a_mmvq (T=4) returned false\n");
+                    std::exit(1);
+                }
+                HIP_CHECK(hipGetLastError());
+            });
             const double bw1 = (static_cast<double>(wbytes) / (ms1 * 1e-3)) / 1e9;
             const double bw4 = (static_cast<double>(wbytes) / (ms4 * 1e-3)) / 1e9;
             std::printf("  DP4A %-7s | T=1: %6.1f us (%5.1f GB/s) | T=4: %6.1f us (%5.1f GB/s eff)\n",
                         type_name(ty), ms1 * 1e3f, bw1, ms4 * 1e3f, bw4);
             if (ty == 8 && hip_wmma_device_available()) {
-                const float ms8 = bench_ms([&] { hip_unsloth_wmma_q80_mmvq(dW, dX, dY, K, N, 8, nullptr); });
-                const float ms16 = bench_ms([&] { hip_unsloth_wmma_q80_mmvq(dW, dX, dY, K, N, 16, nullptr); });
+                const float ms8 = bench_ms([&] {
+                    if (!hip_unsloth_wmma_q80_mmvq(dW, dX, dY, K, N, 8, nullptr)) {
+                        std::fprintf(stderr, "BENCH FAIL: hip_unsloth_wmma_q80_mmvq (T=8) returned false\n");
+                        std::exit(1);
+                    }
+                    HIP_CHECK(hipGetLastError());
+                });
+                const float ms16 = bench_ms([&] {
+                    if (!hip_unsloth_wmma_q80_mmvq(dW, dX, dY, K, N, 16, nullptr)) {
+                        std::fprintf(stderr, "BENCH FAIL: hip_unsloth_wmma_q80_mmvq (T=16) returned false\n");
+                        std::exit(1);
+                    }
+                    HIP_CHECK(hipGetLastError());
+                });
                 const double tops16 = (2.0 * 16.0 * N * K / (ms16 * 1e-3)) / 1e12;
                 std::printf("  WMMA Q8_0 I8 | T=8: %6.1f us | T=16: %6.1f us (%.2f TOPS)\n",
                             ms8 * 1e3f, ms16 * 1e3f, tops16);
@@ -874,7 +908,11 @@ int main() {
             HIP_CHECK(hipMalloc(&dW, wbytes));
             HIP_CHECK(hipMemset(dW, 0x22, wbytes));
             const float ms = bench_ms([&] {
-                hip_unsloth_wmma_dequant_prefill(ty, dW, dX, K, dY, T, N, K, N, 1.0f, nullptr);
+                if (!hip_unsloth_wmma_dequant_prefill(ty, dW, dX, K, dY, T, N, K, N, 1.0f, nullptr)) {
+                    std::fprintf(stderr, "BENCH FAIL: hip_unsloth_wmma_dequant_prefill returned false\n");
+                    std::exit(1);
+                }
+                HIP_CHECK(hipGetLastError());
             });
             std::printf("  WMMA DeqPref %-7s | %6.3f ms | %6.2f TFLOPS\n",
                         type_name(ty), ms, (flops / (ms * 1e-3)) / 1e12);
@@ -926,12 +964,20 @@ int main() {
             HIP_CHECK(hipMemset(d_xq, 1, 4 * (n_embd / 32) * sizeof(block_q8_1)));
 
             const float ms1 = bench_ms([&] {
-                hip_unsloth_exp8_gu_fused(L, d_ptrs, d_gs1, d_ng, d_tok, n_grp, d_xq, d_hq, nullptr);
-                hip_unsloth_down_lds(L, d_ptrs, d_gs1, d_ng, d_dst, n_grp, d_hq, d_out, nullptr);
+                if (!hip_unsloth_exp8_gu_fused(L, d_ptrs, d_gs1, d_ng, d_tok, n_grp, d_xq, d_hq, nullptr) ||
+                    !hip_unsloth_down_lds(L, d_ptrs, d_gs1, d_ng, d_dst, n_grp, d_hq, d_out, nullptr)) {
+                    std::fprintf(stderr, "BENCH FAIL: exp8 (10x1) returned false\n");
+                    std::exit(1);
+                }
+                HIP_CHECK(hipGetLastError());
             });
             const float ms4 = bench_ms([&] {
-                hip_unsloth_exp8_gu_fused(L, d_ptrs, d_gs4, d_ng, d_tok, n_grp, d_xq, d_hq, nullptr);
-                hip_unsloth_down_lds(L, d_ptrs, d_gs4, d_ng, d_dst, n_grp, d_hq, d_out, nullptr);
+                if (!hip_unsloth_exp8_gu_fused(L, d_ptrs, d_gs4, d_ng, d_tok, n_grp, d_xq, d_hq, nullptr) ||
+                    !hip_unsloth_down_lds(L, d_ptrs, d_gs4, d_ng, d_dst, n_grp, d_hq, d_out, nullptr)) {
+                    std::fprintf(stderr, "BENCH FAIL: exp8 (10x4) returned false\n");
+                    std::exit(1);
+                }
+                HIP_CHECK(hipGetLastError());
             });
             const double tot_bytes = static_cast<double>(n_grp) * static_cast<double>(L.bytes);
             std::printf("  EXP8 %-7s (2560x%lld) | 10x1: %6.1f us (%5.1f GB/s) | 10x4: %6.1f us (%5.1f GB/s eff)\n",

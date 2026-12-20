@@ -21,12 +21,24 @@
 
 #include "strata/core/emulate.hpp"
 
+#include <cerrno>
 #include <cstdlib>
 
 namespace strata {
 
+namespace sm75_detail {
+inline bool parse_nonzero_int_env(const char* e) noexcept {
+    if (e == nullptr || e[0] == '\0') return false;
+    char* end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(e, &end, 10);
+    if (end == e || *end != '\0') return false;
+    return (errno == ERANGE) ? true : (parsed != 0);
+}
+}  // namespace sm75_detail
+
 /// the series is on: STRATA_SM75_PERF unset (the default since 0.2.23) or non-zero; =0 turns it off (dynamic)
-inline bool sm75_series_from(const char* e) { return e == nullptr || std::atoi(e) != 0; }
+inline bool sm75_series_from(const char* e) { return e == nullptr || sm75_detail::parse_nonzero_int_env(e); }
 inline bool sm75_series() {
     return sm75_series_from(std::getenv("STRATA_SM75_PERF"));
 }
@@ -40,8 +52,9 @@ inline bool sm75_default(int major, int minor) { return is_sm75(major, minor) &&
 /// a Turing switch with its own variable: `name` set means 0 off / anything else on (Turing only); unset follows the series
 inline bool sm75_switch(const char* name, int major, int minor) {
     if (!is_sm75(major, minor)) return false;
+    if (name == nullptr || name[0] == '\0') return sm75_series();
     const char* v = std::getenv(name);
-    return v != nullptr ? std::atoi(v) != 0 : sm75_series();
+    return v != nullptr ? sm75_detail::parse_nonzero_int_env(v) : sm75_series();
 }
 
 }  // namespace strata

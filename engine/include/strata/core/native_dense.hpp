@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <set>
 #include <string>
@@ -62,10 +63,10 @@ public:
     /// STRATA_HC_Q8=1: the hyper-connection down / up projections of the layers live only as Q8_0 (the bf16 copy is not
     /// loaded: `add_hc_skip` puts their rows in the arena's skip set, `load` quantizes them from the pack file).
     /// Whether the GGUF shards carry the hyper-connection down / up projections as Q8_0 (an Unsloth UD-* file; the GSQ-RCO packs keep them
-    /// BF16).  Reads the tensor directories only.  generate.cpp turns STRATA_HC_Q8 on by default on CUDA when this is true (owner yes 2026-11-07).
+    /// BF16).  Reads the tensor directories only.
     static bool gguf_carries_q8_hc(const std::vector<std::string>& shards);
-    /// The default rule itself: when STRATA_HC_Q8 is not set at all and the shards carry the projections as Q8_0, sets it to 1 (a value the
-    /// user set, also 0, is kept).  Returns whether it set it.  Must run before the first read of the switch (`hc_q8_requested`).
+    /// Intentional no-op under the Round-3 invariant lock: STRATA_HC_Q8 stays OFF by default unless explicitly opted in
+    /// with STRATA_HC_Q8=1 so BF16 hyper-connection precision is preserved. Always returns false.
     static bool apply_hc_q8_default(const std::vector<std::string>& shards);
     static bool hc_q8_requested();
     static bool add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip);
@@ -93,7 +94,9 @@ private:
     int hc_materialize_device_ = -1;
     size_t tensor_count_ = 0;
     void* exact_hc_up_slab_ = nullptr;
+    int exact_hc_up_device_ = -1;
     void* exact_hc_down_slab_ = nullptr;
+    int exact_hc_down_device_ = -1;
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;
     std::vector<uint64_t> layer_bytes_;   ///< uploaded bytes per layer

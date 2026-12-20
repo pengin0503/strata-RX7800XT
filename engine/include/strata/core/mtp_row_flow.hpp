@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <cstring>
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -34,6 +36,7 @@ struct MtpFrontCoverage {
     int64_t total = 0;
     unsigned seen = 0;
     void note(MtpFrontTrial mode, int rows) {
+        if (rows < 0 || unsigned(mode) >= 32u) return;
         total += rows;
         seen |= 1u << unsigned(mode);
     }
@@ -49,7 +52,7 @@ inline constexpr bool mtp_qkv_shape(int rows, int width, int kv, int q, int kt, 
 inline constexpr bool mtp_qkv_ready(unsigned mask) { return (mask & 4u) != 0; }
 template <class Project>
 void mtp_unfused_projections(unsigned mask, int count, Project project) {
-    for (int i = 0; i < count; ++i)
+    for (int i = 0; i < count && i < 32; ++i)
         if (!(mask & (1u << i))) project(i);
 }
 
@@ -62,13 +65,16 @@ struct MtpPrefillPacket {
     constexpr int64_t words(int64_t n) const {
         return chunk < 2 || chunk > 8 || n < 0 || n > INT32_MAX ? -1 : n + 2 * ((n+chunk-1)/chunk);
     }
-    constexpr int64_t offset(int64_t first) const { return first + 2*(first/chunk); }
+    constexpr int64_t offset(int64_t first) const {
+        return (chunk < 2 || chunk > 8 || first < 0) ? -1 : (first + 2 * (first / chunk));
+    }
     static void stage(int32_t* base, int32_t* ids, const int32_t* src, int rows, int32_t cell) {
         base[0] = cell;
         base[1] = 1;
         std::copy_n(src, rows, ids);
     }
     void encode(int32_t* dst, const int32_t* src, int64_t n, int64_t cell) const {
+        if (!dst || (!src && n > 0) || chunk < 2 || chunk > 8 || n < 0 || cell < 0 || cell > INT32_MAX - n) return;
         for (int64_t i=0; i<n; i+=chunk) {
             const int count = (int)std::min<int64_t>(chunk,n-i);
             stage(dst, dst+2, src+i, count, (int32_t)(cell+i));
@@ -82,7 +88,7 @@ struct MtpPrefillPacket {
 // the projection shapes and all K/V bytes actually consumed stay the same.
 // Callers validate cell0 >= 0 and n > 0 before forming any cell positions.
 inline constexpr int64_t mtp_first_live_chunk(int64_t n, int64_t cell0, int64_t floor, int chunk) {
-    if (floor <= cell0) return 0;
+    if (chunk <= 0 || floor <= cell0) return 0;
     const int64_t dead = floor - cell0;
     return dead >= n ? n : dead / chunk * chunk;
 }
@@ -110,7 +116,7 @@ struct MtpRowFlow {
     bool retain_tail = false;  // legacy front remains staged; do not copy the final residual
 
     bool pair_eligible(const char* flag, int steps, float min_p, bool rule, int64_t base, int64_t cap) const {
-        return direct && steps == 2 && min_p <= 0.f && !rule && flag && std::strcmp(flag, "1") == 0 &&
+        return direct && steps == 2 && min_p == 0.f && !rule && flag && std::strcmp(flag, "1") == 0 &&
                rows >= 1 && rows <= 8 && base >= 0 && base <= INT32_MAX - rows - 1 && base + rows < cap;
     }
 

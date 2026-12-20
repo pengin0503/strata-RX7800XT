@@ -31,8 +31,10 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 
 namespace strata::kernels {
 namespace {
@@ -43,13 +45,18 @@ constexpr int MAX_SHARED_HALVES = 4096;      // 8 KB of shared for x; n_embd 256
 // byte -> the four code values with the -1 bias already applied, in element order (bits 0,2,4,6).
 __constant__ float c_codes[256][4];
 
+std::mutex g_lut_mu;
 bool g_lut_ready[64] = {};   // per device: __constant__ memory is per device (a layer split runs on two)
 
 void ensure_lut() {
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) dev = 0;
-    if (g_lut_ready[dev]) return;
+    const cudaError_t de = cudaGetDevice(&dev);
+    if (de != cudaSuccess || dev < 0) {
+        std::fprintf(stderr, "s2_gemv_fast: cudaGetDevice failed: %s\n", cudaGetErrorString(de));
+        std::exit(1);
+    }
+    std::lock_guard<std::mutex> lock(g_lut_mu);
+    if (dev < 64 && g_lut_ready[dev]) return;
     float host[256][4];
     for (int b = 0; b < 256; ++b) {
         for (int k = 0; k < 4; ++k) {
@@ -61,7 +68,7 @@ void ensure_lut() {
         std::fprintf(stderr, "s2_gemv_fast: cudaMemcpyToSymbol failed: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
-    g_lut_ready[dev] = true;
+    if (dev < 64) g_lut_ready[dev] = true;
 }
 
 // One block per output row.  `staged` says whether x was copied to shared, so the SAME kernel covers both
@@ -128,6 +135,14 @@ void s2_gemv_fast(const uint16_t* x, const uint8_t* codes, const float* scales, 
         std::fprintf(stderr, "s2_gemv_fast: n_in %lld must be a multiple of %d\n", (long long) n_in, QK_S2);
         std::exit(1);
     }
+    if (threads_per_row < 1 || threads_per_row > 1024 || (threads_per_row & (threads_per_row - 1)) != 0) {
+        std::fprintf(stderr, "s2_gemv_fast: threads_per_row %d must be a power of two in 1..1024\n", threads_per_row);
+        std::exit(1);
+    }
+    if (!x || !codes || !scales || !y || n_out > INT32_MAX || (!stage_x && (reinterpret_cast<uintptr_t>(x) & 7u) != 0u)) {
+        std::fprintf(stderr, "s2_gemv_fast: invalid pointer, alignment, or n_out=%lld\n", (long long) n_out);
+        std::exit(1);
+    }
     ensure_lut();
     if (stage_x && n_in > MAX_SHARED_HALVES) {
         std::fprintf(stderr, "s2_gemv_fast: n_in %lld exceeds the %d-half shared staging limit\n",
@@ -142,6 +157,11 @@ void s2_gemv_fast(const uint16_t* x, const uint8_t* codes, const float* scales, 
     } else {
         s2_gemv_fast_kernel<false><<<(unsigned) n_out, threads_per_row, smem>>>(x, codes, scales, y, n_in, n_out,
                                                                               threads_per_row);
+    }
+    const cudaError_t le = cudaGetLastError();
+    if (le != cudaSuccess) {
+        std::fprintf(stderr, "s2_gemv_fast launch: %s\n", cudaGetErrorString(le));
+        std::exit(1);
     }
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) {

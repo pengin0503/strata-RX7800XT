@@ -53,7 +53,20 @@ inline double l2_norm_sq(const double* a, std::size_t dim) noexcept {
 }
 
 inline double l2_norm(const double* a, std::size_t dim) noexcept {
-    return std::sqrt(l2_norm_sq(a, dim));
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < dim; ++i) {
+        const double v = std::abs(a[i]);
+        if (!std::isfinite(v)) return v;
+        if (v > max_abs) max_abs = v;
+    }
+    if (max_abs == 0.0) return 0.0;
+    const double inv = 1.0 / max_abs;
+    double sum = 0.0;
+    for (std::size_t i = 0; i < dim; ++i) {
+        const double r = a[i] * inv;
+        sum += r * r;
+    }
+    return max_abs * std::sqrt(sum);
 }
 
 }  // namespace detail
@@ -143,7 +156,9 @@ public:
                                    std::size_t key_dim,
                                    std::size_t val_dim,
                                    double start_position = 0.0) const {
-        if (keys == nullptr || values == nullptr || count == 0 || key_dim == 0 || val_dim == 0) {
+        if (keys == nullptr || values == nullptr || count == 0 || key_dim == 0 || val_dim == 0 ||
+            count > std::numeric_limits<std::size_t>::max() / key_dim ||
+            count > std::numeric_limits<std::size_t>::max() / val_dim) {
             return DualSlotSplitResult{};
         }
         std::vector<KvSlot> tokens;
@@ -172,8 +187,14 @@ public:
         double total_mass = 0.0;
         for (const auto& it : items) {
             if (it.key.size() != kdim || it.value.size() != vdim ||
-                !std::isfinite(it.mass) || it.mass < 0.0) {
+                !std::isfinite(it.mass) || it.mass < 0.0 || !std::isfinite(it.phase_center)) {
                 return out;
+            }
+            for (double v : it.key) {
+                if (!std::isfinite(v)) return out;
+            }
+            for (double v : it.value) {
+                if (!std::isfinite(v)) return out;
             }
             total_mass += it.mass;
         }
@@ -386,6 +407,7 @@ public:
         out.key.resize(kdim, 0.0);
         out.value.resize(vdim, 0.0);
         const double m = a.mass + b.mass;
+        if (!std::isfinite(m) || m <= 0.0) return KvSlot{};
         const double inv_m = 1.0 / m;
         out.mass = m;
         out.phase_center = (a.mass * a.phase_center + b.mass * b.phase_center) * inv_m;
@@ -413,7 +435,7 @@ public:
         res.grouping_factor = grouping_factor_;
         res.k_p = k_p;
 
-        if (k_p > grouping_factor_) return res;
+        if (k_p > grouping_factor_ || residual_slots.size() != k_p) return res;
 
         if (k_p == 0) {
             res.edge_case = ResidualEdgeCase::EmptyZero;
@@ -454,9 +476,11 @@ public:
         double out_mass = 0.0;
         double out_moment = 0.0;
         for (const auto& s : res.slots) {
+            if (!std::isfinite(s.mass) || s.mass < 0.0 || !std::isfinite(s.phase_center)) return res;
             out_mass += s.mass;
             out_moment += s.mass * s.phase_center;
         }
+        if (!std::isfinite(out_mass) || !std::isfinite(out_moment)) return res;
         res.total_mass = out_mass;
         res.phase_center = (out_mass > 0.0) ? (out_moment / out_mass) : 0.0;
         res.valid = true;
@@ -528,8 +552,10 @@ public:
         if (res.violations_before > 0) {
             res.repaired = true;
             for (std::size_t d = 0; d < dim; ++d) {
-                if (!std::isfinite(slot_key[d])) {
-                    slot_key[d] = 0.5 * (min_coord[d] + max_coord[d]);
+                if (!std::isfinite(min_coord[d]) || !std::isfinite(max_coord[d]) || min_coord[d] > max_coord[d]) {
+                    slot_key[d] = 0.0;
+                } else if (!std::isfinite(slot_key[d])) {
+                    slot_key[d] = min_coord[d] + 0.5 * (max_coord[d] - min_coord[d]);
                 } else {
                     slot_key[d] = std::clamp(slot_key[d], min_coord[d], max_coord[d]);
                 }

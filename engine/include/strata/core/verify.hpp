@@ -48,6 +48,7 @@
 #include <map>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::core {
@@ -69,6 +70,7 @@ struct AdaptGate {
         const int32_t a = landed.load(std::memory_order_acquire);
         if (hland == nullptr) return a;
         const int32_t b = *hland;
+        std::atomic_thread_fence(std::memory_order_acquire);
         return a > b ? a : b;
     }
     /// The peer tier's copies (--peer-device with STRATA_ADAPT_OVERLAP=1): its own counter, raised on its refill stream
@@ -82,6 +84,7 @@ struct AdaptGate {
         const int32_t a = peer_landed.load(std::memory_order_acquire);
         if (peer_hland == nullptr) return a;
         const int32_t b = *peer_hland;
+        std::atomic_thread_fence(std::memory_order_acquire);
         return a > b ? a : b;
     }
 };
@@ -775,6 +778,7 @@ private:
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyLongT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
+    static_assert(strata::kernels::kVerifyLongT <= 32, "nf_mask_ must cover all rows");
     uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
     void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd

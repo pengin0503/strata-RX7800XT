@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <optional>
 #include <set>
+#include <type_traits>
 #include <utility>
 
 namespace strata::common {
@@ -30,6 +31,8 @@ inline constexpr uint64_t splitmix64_mix(uint64_t x) noexcept {
 
 template <typename TokenT>
 inline uint64_t hash_token_chunk_splitmix64(const TokenT* data, size_t count) noexcept {
+  static_assert(std::is_integral_v<TokenT> && sizeof(TokenT) <= sizeof(uint64_t),
+                "hash_token_chunk_splitmix64 requires integral TokenT <= 64 bits");
   if (data == nullptr || count == 0U) return 0x9E3779B97F4A7C15ULL;
   uint64_t h = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(count);
   for (size_t i = 0U; i < count; ++i) {
@@ -43,6 +46,8 @@ template <typename TokenT>
 inline uint64_t fnv1a64_tokens(const TokenT* data,
                                size_t count,
                                uint64_t seed = 14695981039346656037ULL) noexcept {
+  static_assert(std::is_integral_v<TokenT> && sizeof(TokenT) <= sizeof(uint64_t),
+                "fnv1a64_tokens requires integral TokenT <= 64 bits");
   uint64_t h = seed;
   if (data == nullptr || count == 0U) return h;
   for (size_t i = 0U; i < count; ++i) {
@@ -98,8 +103,14 @@ class LruLeafIndex {
   }
 
   void update_tick(uint64_t old_tick, uint64_t new_tick, uint64_t node_id) {
-    entries_.erase(Entry{old_tick, node_id});
-    entries_.emplace(new_tick, node_id);
+    if (old_tick == new_tick) return;
+    auto node = entries_.extract(Entry{old_tick, node_id});
+    if (!node.empty()) {
+      node.value().first = new_tick;
+      entries_.insert(std::move(node));
+    } else {
+      entries_.emplace(new_tick, node_id);
+    }
   }
 
   bool contains(uint64_t tick, uint64_t node_id) const noexcept {

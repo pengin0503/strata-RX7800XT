@@ -76,7 +76,7 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
         for (int i = t; i < TC_NB * IDX_DIM / 4; i += 128) {
             const int r = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
+            if (b0 + r < hi_nbid && b0 + r < max_blocks) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
             *reinterpret_cast<float4*>(sK + r * TC_KS + c * 4) = v;
         }
         STRATA_HIP_LDS_BARRIER();
@@ -343,8 +343,13 @@ __global__ void __launch_bounds__(256, 2) block_scores_simt_kernel(const float* 
     __shared__ __align__(16) float Qs[KC][QS];
     __shared__ __align__(16) float Ks[KC][KS];
     const int64_t q0 = (int64_t) blockIdx.y * QT, b0 = (int64_t) blockIdx.x * NB;
-    const int64_t qlast = (q0 + QT < nq ? q0 + QT : nq) - 1;
-    if (b0 >= __ldg(steps + qlast * kStepCount + kStepNBid)) return;
+    const int64_t qend = q0 + QT < nq ? q0 + QT : nq;
+    int64_t hi_nbid = 0;
+    for (int64_t qi = q0; qi < qend; ++qi) {
+        const int64_t nb = __ldg(steps + qi * kStepCount + kStepNBid);
+        if (nb > hi_nbid) hi_nbid = nb;
+    }
+    if (b0 >= hi_nbid) return;
     const int tid = threadIdx.x, tx = tid % CX, ty = tid / CX;
     float acc[8][TN] = {};
     for (int kc = 0; kc < IDX_DIM; kc += KC) {
@@ -423,8 +428,13 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
     __shared__ __align__(16) float Qs[S2_KC][QS];
     __shared__ __align__(16) float Ks[S2_KC][KS];
     const int64_t q0 = (int64_t) blockIdx.y * QT, b0 = (int64_t) blockIdx.x * NB;
-    const int64_t qlast = (q0 + QT < nq ? q0 + QT : nq) - 1;
-    if (b0 >= __ldg(steps + qlast * kStepCount + kStepNBid)) return;
+    const int64_t qend = q0 + QT < nq ? q0 + QT : nq;
+    int64_t hi_nbid = 0;
+    for (int64_t qi = q0; qi < qend; ++qi) {
+        const int64_t nb = __ldg(steps + qi * kStepCount + kStepNBid);
+        if (nb > hi_nbid) hi_nbid = nb;
+    }
+    if (b0 >= hi_nbid) return;
     const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
     float acc[RI][CJ];
 #pragma unroll

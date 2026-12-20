@@ -409,7 +409,7 @@ __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
     if (!last) return;
     __threadfence();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (warp >= m.T) return;
+    if (warp >= m.T || m.a[warp].q8_mixed == nullptr) return;
     const int c0 = d0 & ~31;
     const float xi = *reinterpret_cast<const volatile float*>(m.a[warp].mixed + c0 + lane);
     gr_quantize_q8_1_warp(xi, m.a[warp].q8_mixed, c0 >> 5, lane, m.use_vec4_sum(warp));
@@ -603,11 +603,15 @@ bool gr_up_wide_on() {
     int8_t v = per_dev[dev].load(std::memory_order_relaxed);
     if (!v) {
         int major = 0, minor = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        v = strata::gr_up_wide_default(false, major, minor, strata::qwen_defaults_026()) ? 2 : 1;
-        cudaGetLastError();
-        per_dev[dev].store(v, std::memory_order_relaxed);
+        const cudaError_t emaj = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        const cudaError_t emin = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        if (emaj == cudaSuccess && emin == cudaSuccess) {
+            v = strata::gr_up_wide_default(false, major, minor, strata::qwen_defaults_026()) ? 2 : 1;
+            per_dev[dev].store(v, std::memory_order_relaxed);
+        } else {
+            (void) cudaGetLastError();
+            return false;
+        }
     }
     return v == 2;
 #endif
@@ -861,7 +865,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_v3_kernel(GrMulti m, float
                 if (k >= MAX_T || (!EXACT_T && k >= T)) continue;
                 const FusedGrArgs& a = m.a[k];
                 const float4* R4 = reinterpret_cast<const float4*>(a.R + (size_t) c * N + (size_t) h * SL);
-                const float4* B4 = reinterpret_cast<const float4*>(a.bo_prev + (size_t) h * SL);
+                const float4* B4 = a.apply ? reinterpret_cast<const float4*>(a.bo_prev + (size_t) h * SL) : nullptr;
 #pragma unroll
                 for (int ii = 0; ii < NI; ++ii) {
                     const int i = t + ii * THREADS;
@@ -904,7 +908,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_v3_kernel(GrMulti m, float
         const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
         const float4* R4 = reinterpret_cast<const float4*>(a.R + (size_t) c * N + (size_t) h * SL);
         const float4* G4 = reinterpret_cast<const float4*>(a.w_norm + (size_t) c * N + (size_t) h * SL);
-        const float4* B4 = reinterpret_cast<const float4*>(a.bo_prev + (size_t) h * SL);
+        const float4* B4 = a.apply ? reinterpret_cast<const float4*>(a.bo_prev + (size_t) h * SL) : nullptr;
         float4* X4 = reinterpret_cast<float4*>(xs + (size_t) k * SL);
         for (int i = t; i < SL / 4; i += THREADS) {
             float4 r = R4[i];

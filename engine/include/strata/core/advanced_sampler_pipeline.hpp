@@ -383,9 +383,10 @@ private:
             const float v = scratch_.logits[i];
             if (std::isfinite(v)) {
                 const double w = std::exp(static_cast<double>(v) * inv_temp - max_scaled);
-                if (w > 0.0 && std::isfinite(w)) {
-                    scratch_.candidates.push_back({static_cast<int32_t>(i), static_cast<float>(w)});
-                    sum_exp += w;
+                const float wf = static_cast<float>(w);
+                if (wf > 0.0f && std::isfinite(wf)) {
+                    scratch_.candidates.push_back({static_cast<int32_t>(i), wf});
+                    sum_exp += static_cast<double>(wf);
                 }
             }
         }
@@ -433,14 +434,15 @@ private:
 
     void apply_xtc(SamplingStats& stats) noexcept {
         const size_t n = scratch_.candidates.size();
-        if (n <= 1 || rng_.next_uniform_float() >= config_.xtc_probability) return;
-        stats.xtc_triggered = true;
+        if (n <= 1 || !std::isfinite(config_.xtc_threshold) || config_.xtc_threshold < 0.0f ||
+            rng_.next_uniform_float() >= config_.xtc_probability) return;
 
         size_t drop_count = 0;
         while (drop_count + 1 < n && scratch_.candidates[drop_count].prob > config_.xtc_threshold) {
             ++drop_count;
         }
         if (drop_count > 0) {
+            stats.xtc_triggered = true;
             scratch_.candidates.erase(scratch_.candidates.begin(),
                                       scratch_.candidates.begin() + static_cast<std::ptrdiff_t>(drop_count));
             stats.xtc_removed = drop_count;

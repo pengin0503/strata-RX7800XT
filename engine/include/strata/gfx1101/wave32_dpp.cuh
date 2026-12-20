@@ -14,10 +14,10 @@
 //   - Clean C++20 host fallback when !defined(__HIP_DEVICE_COMPILE__).
 #pragma once
 
-#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 #include "strata/gfx1101/arch_and_mem.cuh"
@@ -42,23 +42,24 @@ enum class ReduceOrder : uint8_t {
 /// On GFX11 device: uses `__builtin_amdgcn_permlanex16` for Off==16 and
 /// `__builtin_amdgcn_update_dpp(..., bound_ctrl=true)` for Off in {1,2,4,8}.
 /// On host: returns `v` (single-lane identity).
-template <int Off>
+template <int Off, bool BoundCtrl = false>
 STRATA_GFX1101_HD uint32_t dpp_xor_b32(uint32_t v, uint32_t old_val = 0u) noexcept {
     static_assert(Off == 1 || Off == 2 || Off == 4 || Off == 8 || Off == 16,
                   "dpp_xor_b32<Off> requires Off in {1, 2, 4, 8, 16}");
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
     if constexpr (Off == 16) {
         return __builtin_amdgcn_permlanex16(
-            old_val, v, 0x76543210u, 0xfedcba98u, false, true);
+            old_val, v, 0x76543210u, 0xfedcba98u, false, BoundCtrl);
     } else {
-        // DPP16 row_xmask (0x160 | Off), row_mask=0xF, bank_mask=0xF, bound_ctrl=true.
+        // DPP16 row_xmask (0x160 | Off), row_mask=0xF, bank_mask=0xF.
+        // BoundCtrl=true zero-fills inactive lanes (safe for sums); BoundCtrl=false preserves old_val.
         return static_cast<uint32_t>(__builtin_amdgcn_update_dpp(
             static_cast<int>(old_val),
             static_cast<int>(v),
             0x160 | Off,
             0xF,
             0xF,
-            true));
+            BoundCtrl));
     }
 #elif defined(__HIP_DEVICE_COMPILE__)
     (void)old_val;
@@ -69,11 +70,11 @@ STRATA_GFX1101_HD uint32_t dpp_xor_b32(uint32_t v, uint32_t old_val = 0u) noexce
 #endif
 }
 
-/// Typed FP32 convenience wrapper over `dpp_xor_b32<Off>`.
-template <int Off>
+/// Typed FP32 convenience wrapper over `dpp_xor_b32<Off, BoundCtrl>`.
+template <int Off, bool BoundCtrl = false>
 STRATA_GFX1101_HD float dpp_xor_f32(float v, float old_val = 0.0f) noexcept {
     return std::bit_cast<float>(
-        dpp_xor_b32<Off>(std::bit_cast<uint32_t>(v), std::bit_cast<uint32_t>(old_val)));
+        dpp_xor_b32<Off, BoundCtrl>(std::bit_cast<uint32_t>(v), std::bit_cast<uint32_t>(old_val)));
 }
 
 // ============================================================================
@@ -90,17 +91,17 @@ STRATA_GFX1101_HD float reduce_sum_f32(float v) noexcept {
                   "reduce_sum_f32 requires SubWarp in {2, 4, 8, 16, 32}");
 #if defined(__HIP_DEVICE_COMPILE__)
     if constexpr (Order == ReduceOrder::Desc) {
-        if constexpr (SubWarp >= 32) v += dpp_xor_f32<16>(v, 0.0f);
-        if constexpr (SubWarp >= 16) v += dpp_xor_f32<8>(v, 0.0f);
-        if constexpr (SubWarp >= 8)  v += dpp_xor_f32<4>(v, 0.0f);
-        if constexpr (SubWarp >= 4)  v += dpp_xor_f32<2>(v, 0.0f);
-        if constexpr (SubWarp >= 2)  v += dpp_xor_f32<1>(v, 0.0f);
+        if constexpr (SubWarp >= 32) v += dpp_xor_f32<16, true>(v, 0.0f);
+        if constexpr (SubWarp >= 16) v += dpp_xor_f32<8, true>(v, 0.0f);
+        if constexpr (SubWarp >= 8)  v += dpp_xor_f32<4, true>(v, 0.0f);
+        if constexpr (SubWarp >= 4)  v += dpp_xor_f32<2, true>(v, 0.0f);
+        if constexpr (SubWarp >= 2)  v += dpp_xor_f32<1, true>(v, 0.0f);
     } else {
-        if constexpr (SubWarp >= 2)  v += dpp_xor_f32<1>(v, 0.0f);
-        if constexpr (SubWarp >= 4)  v += dpp_xor_f32<2>(v, 0.0f);
-        if constexpr (SubWarp >= 8)  v += dpp_xor_f32<4>(v, 0.0f);
-        if constexpr (SubWarp >= 16) v += dpp_xor_f32<8>(v, 0.0f);
-        if constexpr (SubWarp >= 32) v += dpp_xor_f32<16>(v, 0.0f);
+        if constexpr (SubWarp >= 2)  v += dpp_xor_f32<1, true>(v, 0.0f);
+        if constexpr (SubWarp >= 4)  v += dpp_xor_f32<2, true>(v, 0.0f);
+        if constexpr (SubWarp >= 8)  v += dpp_xor_f32<4, true>(v, 0.0f);
+        if constexpr (SubWarp >= 16) v += dpp_xor_f32<8, true>(v, 0.0f);
+        if constexpr (SubWarp >= 32) v += dpp_xor_f32<16, true>(v, 0.0f);
     }
     return v;
 #else
@@ -146,8 +147,8 @@ template <int Off>
 STRATA_GFX1101_HD double dpp_xor_f64(double v) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
     const uint64_t bits = std::bit_cast<uint64_t>(v);
-    const uint32_t lo = dpp_xor_b32<Off>(static_cast<uint32_t>(bits & 0xffffffffULL), 0u);
-    const uint32_t hi = dpp_xor_b32<Off>(static_cast<uint32_t>(bits >> 32u), 0u);
+    const uint32_t lo = dpp_xor_b32<Off, true>(static_cast<uint32_t>(bits & 0xffffffffULL), 0u);
+    const uint32_t hi = dpp_xor_b32<Off, true>(static_cast<uint32_t>(bits >> 32u), 0u);
     const uint64_t out = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
     return std::bit_cast<double>(out);
 #else
@@ -177,7 +178,7 @@ STRATA_GFX1101_HD double reduce_sum_f64(double v) noexcept {
 // ============================================================================
 
 struct ArgMaxF32 {
-    float   value = -3.402823466e+38f;
+    float   value = -std::numeric_limits<float>::infinity();
     int32_t index = -1;
 };
 
@@ -238,13 +239,12 @@ STRATA_GFX1101_HD uint32_t ballot_compact_rank(
     uint32_t* total_count = nullptr) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
     const uint64_t raw_mask = __ballot(pred ? 1 : 0);
-    const uint32_t wave_mask = static_cast<uint32_t>(raw_mask & 0xffffffffULL);
     if (total_count != nullptr) {
-        *total_count = static_cast<uint32_t>(__popc(wave_mask));
+        *total_count = static_cast<uint32_t>(__popcll(raw_mask));
     }
-    const uint32_t lower_mask =
-        (lane_id == 0u) ? 0u : ((lane_id >= 32u) ? 0xffffffffu : ((1u << lane_id) - 1u));
-    return static_cast<uint32_t>(__popc(wave_mask & lower_mask));
+    const uint64_t lower_mask =
+        (lane_id == 0u) ? 0ULL : ((lane_id >= 64u) ? ~0ULL : ((1ULL << lane_id) - 1ULL));
+    return static_cast<uint32_t>(__popcll(raw_mask & lower_mask));
 #else
     (void)lane_id;
     if (total_count != nullptr) {

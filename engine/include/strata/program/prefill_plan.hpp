@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -91,7 +93,8 @@ inline double miss_share(double r) {
 inline Cost price(const Host& h, const Tier& t, int64_t tokens, const Option& o) {
     Cost c;
     c.opt = o;
-    c.chunks = o.chunk > 0 ? (tokens + o.chunk - 1) / o.chunk : 1;
+    const int64_t safe_tok = (std::max)(int64_t{0}, tokens);
+    c.chunks = (safe_tok > 0 && o.chunk > 0) ? (1 + (safe_tok - 1) / o.chunk) : 1;
     const uint64_t unbacked = o.lend_bytes > o.lend_kept ? o.lend_bytes - o.lend_kept : 0;
     c.file_set = (double) t.file_tier + (double) unbacked + (double) t.extra_file;
     const double r = h.page_cache > 0 ? c.file_set / (double) h.page_cache : 1e9;   // unbuffered: nothing is cached
@@ -99,12 +102,26 @@ inline Cost price(const Host& h, const Tier& t, int64_t tokens, const Option& o)
     c.fits = h.page_cache > 0 && r <= 0.85;
     c.read_bytes = (double) c.chunks * c.file_set * c.miss;
     // a chunk streams every expert the GPU does not hold: the loan returns to that set for the length of the prompt
-    const double stream = std::max(0.0, (double) t.experts_total - (double) t.gpu_cache + (double) o.lend_bytes);
+    const double stream = (std::max)(0.0, (double) t.experts_total - (double) t.gpu_cache + (double) o.lend_bytes);
     double ring_pen = 1.0;
-    if (o.ring_full > 16 && o.ring < o.ring_full)
-        ring_pen = 1.0 + h.ring_loss * (1.0 - (double) (o.ring - 16) / (double) (o.ring_full - 16));
-    const double compute = (double) tokens / h.compute_tok_s * ring_pen;
-    c.seconds = compute + (double) c.chunks * stream / (h.h2d_gbps * 1e9) + c.read_bytes / (h.ssd_gbps * 1e9);
+    if (o.ring_full > 16 && o.ring < o.ring_full) {
+        const int64_t clamped_ring = (std::max)(int64_t{16}, o.ring);
+        ring_pen = 1.0 + h.ring_loss * (1.0 - (double) (clamped_ring - 16) / (double) (o.ring_full - 16));
+    }
+    const double compute = (h.compute_tok_s > 0.0 && std::isfinite(h.compute_tok_s))
+        ? ((double) safe_tok / h.compute_tok_s * ring_pen)
+        : (safe_tok > 0 ? std::numeric_limits<double>::infinity() : 0.0);
+    const double h2d_s = (stream > 0.0)
+        ? ((h.h2d_gbps > 0.0 && std::isfinite(h.h2d_gbps))
+            ? ((double) c.chunks * stream / (h.h2d_gbps * 1e9))
+            : std::numeric_limits<double>::infinity())
+        : 0.0;
+    const double ssd_s = (c.read_bytes > 0.0)
+        ? ((h.ssd_gbps > 0.0 && std::isfinite(h.ssd_gbps))
+            ? (c.read_bytes / (h.ssd_gbps * 1e9))
+            : std::numeric_limits<double>::infinity())
+        : 0.0;
+    c.seconds = compute + h2d_s + ssd_s;
     return c;
 }
 
@@ -128,7 +145,8 @@ inline Pick choose(const Host& h, const Tier& t, int64_t tokens, const std::vect
             (std::abs(c.seconds - p.best.seconds) <= 1e-9 && c.opt.chunk > p.best.opt.chunk))
             p.best = c;
     }
-    p.changed = p.best.opt.chunk != p.baseline.opt.chunk || p.best.opt.ring != p.baseline.opt.ring;
+    p.changed = p.best.opt.chunk != p.baseline.opt.chunk || p.best.opt.ring != p.baseline.opt.ring ||
+                p.best.opt.lend_bytes != p.baseline.opt.lend_bytes || p.best.opt.lend_kept != p.baseline.opt.lend_kept;
     if (p.changed && !(p.baseline.seconds - p.best.seconds >= min_gain * p.baseline.seconds &&
                        p.baseline.seconds - p.best.seconds >= min_save_s)) {
         p.best = p.baseline;
@@ -143,12 +161,18 @@ inline Pick choose(const Host& h, const Tier& t, int64_t tokens, const std::vect
 /// to 256, at most `cap`), so there is never a stub of a tail.
 inline int64_t balanced_chunk(int64_t tokens, int64_t cap, int64_t plan) {
     if (tokens <= 0 || cap <= 0) return 0;
-    const int64_t one = (tokens + 255) / 256 * 256;
-    if (plan <= 0 || plan >= cap || one <= cap) return std::min(one, cap);
+    const int64_t one = (tokens > (std::numeric_limits<int64_t>::max)() - 255)
+        ? cap : ((tokens + 255) / 256 * 256);
+    if (plan <= 0 || plan >= cap || one <= cap) return (std::min)(one, cap);
     // n chunks of the plan's size or a little less (never more: the loan the plan priced stays the loan), the first size whose last
     // chunk is at least 40% of a chunk; failing that, the one with the longest last chunk
-    const int64_t n = (tokens + plan - 1) / plan;
-    int64_t c = std::min((tokens + n - 1) / n + 255, plan + 255) / 256 * 256, best = c;
+    const int64_t plan_aligned = (plan / 256) * 256;
+    if (plan_aligned < 256) return (std::min)(plan, cap);
+    const int64_t n = 1 + (tokens - 1) / plan;
+    const int64_t even = 1 + (tokens - 1) / n;
+    const int64_t even_aligned = (even > (std::numeric_limits<int64_t>::max)() - 255)
+        ? plan_aligned : ((even + 255) / 256 * 256);
+    int64_t c = (std::min)(even_aligned, plan_aligned), best = c;
     double best_tail = -1;
     for (int k = 0; k < 8 && c >= 256; ++k, c -= 256) {
         const int64_t nn = (tokens + c - 1) / c, tail = tokens - (nn - 1) * c;

@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 
 namespace strata::prefill::fused::p1a {
@@ -153,10 +154,10 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     if (w >= ts[b.e1] - t0) return;
     const int2 tl = tiles[t0 + w];
     const int expert = tl.x;
+    if (expert < b.e0 || expert >= b.e1 || !b.blob[expert - b.e0]) return;
     if ((t0 + w - ts[expert]) & 1) return;
     const int t_local = 0;
     const int bucket_begin = tl.y;
-    if (expert < b.e0 || expert >= b.e1 || !b.blob[expert - b.e0]) return;
     const int bucket_rows = min(BN, off[expert + 1] - bucket_begin);
     const int num_sb = k >> 8;
     if (bucket_rows <= 0 || m <= 0 || num_sb <= 0) return;
@@ -308,11 +309,13 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
         if (j >= live_tok_tiles) continue;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            float product = acc[j][l + 4] * acc[j][l];
+            const float gt = acc[j][l];
+            float product = acc[j][l + 4] * gt;
             asm volatile("" : "+v"(product));
-            float value = product * (1.0f / (1.0f + __expf(-acc[j][l])));
+            float value = (gt < -88.0f) ? 0.0f : (product * (1.0f / (1.0f + __expf(-gt))));
             asm volatile("" : "+v"(value));
-            scratch[(j * 16 + sub_lane) * kPairStride + wave_id * 8 + 2 * l + half_id] = __float2half(value);
+            const float clamped = isnan(value) ? value : fminf(fmaxf(value, -65504.0f), 65504.0f);
+            scratch[(j * 16 + sub_lane) * kPairStride + wave_id * 8 + 2 * l + half_id] = __float2half(clamped);
         }
     }
     p1a_lds_barrier();
@@ -354,10 +357,10 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     if (w >= ts[b.e1] - t0) return;
     const int2 tl = tiles[t0 + w];
     const int expert = tl.x;
+    if (expert < b.e0 || expert >= b.e1 || !b.blob[expert - b.e0]) return;
     if ((t0 + w - ts[expert]) & 1) return;
     const int t_local = 0;
     const int bucket_begin = tl.y;
-    if (expert < b.e0 || expert >= b.e1 || !b.blob[expert - b.e0]) return;
     const int bucket_rows = min(BN, off[expert + 1] - bucket_begin);
     const int num_kb = k >> 5;
     if (bucket_rows <= 0 || m <= 0 || num_kb <= 0) return;
@@ -478,7 +481,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
 #pragma unroll
             for (int i = 0; i < 8; ++i)
                 scratch[(jj * 16 + sub_lane) * kOutStride + wave_id * 16 + 2 * i + half_id] =
-                    __float2half(fminf(fmaxf(acc[j][i], -65504.0f), 65504.0f));
+                    __float2half(isnan(acc[j][i]) ? acc[j][i] : fminf(fmaxf(acc[j][i], -65504.0f), 65504.0f));
         }
         p1a_lds_barrier();
 #pragma unroll
@@ -548,7 +551,11 @@ inline bool p1a_fast_flags() {
 
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t work_bound,
              const void* x16, const int32_t* src, void* h16, cudaStream_t s) {
-    if (b.e1 <= b.e0 || work_bound <= 0 || work_bound > 65535 || !ts || !tiles || !off || !x16 || !src || !h16) return;
+    if (b.e1 <= b.e0 || work_bound <= 0 || !ts || !tiles || !off || !x16 || !src || !h16) return;
+    if (work_bound > 65535) {
+        std::fprintf(stderr, "strata prefill p1a::gate_up: work_bound=%lld exceeds grid.y limit 65535\n", (long long) work_bound);
+        std::exit(1);
+    }
     const dim3 grid((unsigned) (kMoeFF / 64), (unsigned) work_bound);
     const bool fast = p1a_fast_flags();   // FL = 3: IL (interleaved dual-tile accumulators) + DB (XOR-swizzled double-buffered 32 KB LDS)
     if (g.gu_type == kQ5K) {
@@ -558,11 +565,20 @@ void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2*
         if (fast) pair_kernel<kQ4K, 0, 0, 3><<<grid, 256, 0, s>>>(b, g, ts, tiles, (const __half*) x16, off, src, (__half*) h16, kMoeFF, kMoeEmbd);
         else pair_kernel<kQ4K><<<grid, 256, 0, s>>>(b, g, ts, tiles, (const __half*) x16, off, src, (__half*) h16, kMoeFF, kMoeEmbd);
     }
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "strata prefill p1a::gate_up launch failed: %s\n", cudaGetErrorString(err));
+        std::exit(1);
+    }
 }
 
 void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t work_bound,
           const void* h16, void* d16, cudaStream_t s) {
-    if (b.e1 <= b.e0 || work_bound <= 0 || work_bound > 65535 || !ts || !tiles || !off || !h16 || !d16) return;
+    if (b.e1 <= b.e0 || work_bound <= 0 || !ts || !tiles || !off || !h16 || !d16) return;
+    if (work_bound > 65535) {
+        std::fprintf(stderr, "strata prefill p1a::down: work_bound=%lld exceeds grid.y limit 65535\n", (long long) work_bound);
+        std::exit(1);
+    }
     const dim3 grid((unsigned) ((kMoeEmbd + 127) / 128), (unsigned) work_bound);
     const bool fast = p1a_fast_flags();
     if (g.d_type == kQ80) {
@@ -571,6 +587,11 @@ void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* ti
     } else {
         if (fast) down_kernel<kQ51, 0, 0, 2, 3><<<grid, 256, 0, s>>>(b, g, ts, tiles, (const __half*) h16, off, (__half*) d16, kMoeEmbd, kMoeFF);
         else down_kernel<kQ51><<<grid, 256, 0, s>>>(b, g, ts, tiles, (const __half*) h16, off, (__half*) d16, kMoeEmbd, kMoeFF);
+    }
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "strata prefill p1a::down launch failed: %s\n", cudaGetErrorString(err));
+        std::exit(1);
     }
 }
 

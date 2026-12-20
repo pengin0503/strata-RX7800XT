@@ -255,6 +255,7 @@ inline bool fast_token_prefix_equal(const std::vector<int32_t>& a, const std::ve
 // Never truncates int64_t tokens and never produces false negatives.
 template<class Token>
 inline bool probe_points_match(const std::vector<int32_t>& a, const std::vector<Token>& b, size_t n) noexcept {
+    if (n == 0) return true;
     if constexpr (std::is_same_v<Token, int32_t> || std::is_same_v<Token, int64_t>) {
         if (static_cast<int64_t>(a[0]) != static_cast<int64_t>(b[0])) return false;
         if (static_cast<int64_t>(a[n - 1]) != static_cast<int64_t>(b[n - 1])) return false;
@@ -438,6 +439,7 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
     size_t whole = 0, other = 0;
     for (bool c : split.complete) (c ? whole : other) += 1;
     if (!split.complete.empty() && (whole != split.stage0.size() || other != split.rest.size())) return false;
+    if (split.complete.empty() && !split.rest.empty()) return false;
     if (split.complete.empty()) split.complete.assign(split.stage0.size(), true);   // a restored image: all whole
     for (size_t j = 0; j < split.stage0.size(); ++j)
         for (const auto& p : split.parts)
@@ -581,7 +583,7 @@ inline bool parse_conversation_cache_swap_block_mib(std::string_view text, int& 
 
 // The parser bounds this value; zero leaves the original switch/retain path alone.
 inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
-    return mib > 0 ? (static_cast<size_t>(mib) << 20) : 0;
+    return (mib > 0 && static_cast<size_t>(mib) <= (SIZE_MAX >> 20)) ? (static_cast<size_t>(mib) << 20) : 0;
 }
 
 class ConversationCache {
@@ -850,9 +852,10 @@ public:
             if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
                 ((deepest && !deepest->ids.empty() && checkpoint_held(*deepest, ids, images, checkpoints)) ||
                  live_extended_by(e, ids, images))) {
+                const size_t eb = e.bytes();
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
-                bytes_ -= e.bytes();
                 erase(i);
+                bytes_ -= eb;
                 ++dropped;
                 continue;
             }
@@ -898,11 +901,25 @@ public:
     bool put(SavedConversation&& image, size_t held = 0) {
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+        // Refuse before dropping superseded entries if protected entries alone prevent admission.
+        size_t protected_bytes = 0, protected_count = 0;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (is_protected(i)) {
+                const size_t eb = entries_[i].bytes();
+                protected_bytes = (protected_bytes > (std::numeric_limits<size_t>::max)() - eb)
+                                      ? (std::numeric_limits<size_t>::max)()
+                                      : (protected_bytes + eb);
+                ++protected_count;
+            }
+        }
+        if (protected_count >= slots_ || protected_bytes > budget_ - held - n) return false;
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;
-        entries_.push_back(std::move(image));
-        serials_.push_back(next_serial_++);
+        serials_.push_back(next_serial_);
+        try { entries_.push_back(std::move(image)); }
+        catch (...) { serials_.pop_back(); throw; }
         index_entry_first_tokens(entries_.back());
+        ++next_serial_;
         bytes_ += n;
         return true;
     }
@@ -969,7 +986,9 @@ private:
     // need more than the loop in make_room leaves them)
     void trim_pool(size_t incoming_and_held) {
         if (pool_ == nullptr) return;
-        const size_t total = bytes() + pool_->idle_bytes();
+        const size_t cur = bytes();
+        const size_t idle = pool_->idle_bytes();
+        const size_t total = (idle > SIZE_MAX - cur) ? SIZE_MAX : (cur + idle);
         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
     }
     // evict_oldest() without handing the memory back (make_room's loop)
@@ -978,8 +997,18 @@ private:
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (is_protected(i)) continue;
             bytes_ -= entries_[i].bytes();
+#if defined(STRATA_MIXED_SPLIT)
+            if (sink_ && !taking_ && on_drop) on_drop(entries_[i]);
+#endif
             SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
-            erase(i);
+            const bool suppress_drop = sink_ != nullptr;
+            if (suppress_drop) {
+                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+                serials_.erase(serials_.begin() + (std::ptrdiff_t) i);
+                rebuild_first_token_filter();
+            } else {
+                erase(i);
+            }
             ++evictions_;
             if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
             return true;

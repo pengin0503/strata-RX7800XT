@@ -15,7 +15,7 @@ public:
     static constexpr size_t capacity = 256;
     void clear() noexcept { entries_.fill({}); }
     void forget(uint64_t offset, const uint8_t* slot) noexcept {
-        full_pages(offset, slot, 2 * page, [&](uint64_t off, const uint8_t* data) { erase(off, data); });
+        full_pages(offset, slot, 3 * page, [&](uint64_t off, const uint8_t* data) { erase(off, data); });
     }
     void publish(uint64_t offset, const uint8_t* slot, size_t bytes) noexcept {
         full_pages(offset, slot, bytes, [&](uint64_t off, const uint8_t* data) { put(off, data); });

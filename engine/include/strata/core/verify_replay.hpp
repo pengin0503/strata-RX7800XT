@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include "strata/kernels/q6_head_reduce.hpp"
 
@@ -17,10 +18,10 @@ namespace strata::core {
 inline int verify_kv_rows(int requested, int mode, int64_t slots, int64_t cap,
                           int64_t page_size, int64_t idx_block) {
     if (mode != 1) return requested;
-    if (slots < 1024 || cap <= 0 || page_size <= 0 || idx_block <= 0) return 0;
+    if (requested <= 0 || slots < 1024 || cap <= 0 || page_size <= 0 || idx_block <= 0) return 0;
     const int64_t per_row = page_size == idx_block && page_size > 1
                                 ? (cap - 1) / page_size + 2 : cap;
-    return (int) std::min<int64_t>(requested, slots / per_row);
+    return (int) (std::min<int64_t>)(requested, slots / per_row);
 }
 
 // The block-prefix resolver can use the endpoints of each rank quad
@@ -52,7 +53,7 @@ public:
     template<class Gather, class Fence, class Abort>
     bool complete(Gather&& gather, Fence&& fence, Abort&& abort) {
         if (!pending_) return true;
-        if (!gather()) { abort(); return false; }
+        if (!gather()) { pending_ = false; abort(); return false; }
         fence();
         pending_ = false;
         return true;
@@ -94,12 +95,14 @@ struct QsaPageWaveCoverage {
     bool mixed = false;
     void note(int actual, int n) {
         if (actual < 0) return;
+        if (n < 0) { mixed = true; return; }
         if (mode >= 0 && mode != actual) mixed = true;
         mode = actual;
-        rows += n;
+        if (rows <= (std::numeric_limits<int64_t>::max)() - n) rows += n;
+        else mixed = true;
     }
     uint8_t complete(int64_t expected, bool dense) const {
-        return !mixed && mode >= 0 && expected > 0 && rows == expected
+        return !mixed && mode >= 0 && mode <= 252 && expected > 0 && rows == expected
             ? uint8_t(1 + mode + 2 * int(dense)) : uint8_t{0};
     }
 };
@@ -156,10 +159,14 @@ private:
 };
 
 inline uint32_t verify_nonfinite_mask(const volatile uint32_t* flags, int rows, int blocks) {
+    if (flags == nullptr || rows <= 0 || blocks <= 0) return 0;
     uint32_t mask = 0;
     for (int t = 0; t < rows && t < 32; ++t)
         for (int b = 0; b < blocks; ++b)
-            if (flags[t * blocks + b] != 0) { mask |= 1u << t; break; }
+            if (flags[static_cast<std::size_t>(t) * static_cast<std::size_t>(blocks) + static_cast<std::size_t>(b)] != 0) {
+                mask |= 1u << t;
+                break;
+            }
     return mask;
 }
 

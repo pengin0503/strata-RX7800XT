@@ -102,7 +102,7 @@
         const bool issuer_on = env_cfg::prefill_issuer_on();
         const int copy_event_every = [] {
             const char* v = std::getenv("STRATA_PREFILL_COPY_EVENT_EVERY");
-            return strata::prefill::copy_event_every_from(v ? std::atoi(v) : 1);
+            return strata::prefill::copy_event_every_from(pf_env::parse_int(v, 1));
         }();
         // STRATA_PREFILL_ROUTED_STREAM=1 (opt-in, routed_stream.hpp): the issuer keeps at most a few copies queued
         // ahead of the link (STRATA_PREFILL_ROUTED_STREAM_DEPTH, default 16), each layer's routing is published once

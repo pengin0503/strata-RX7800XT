@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdlib.h>
 #include <string_view>
 
 #if defined(_WIN32)
@@ -32,7 +33,9 @@ inline bool ascii_ieq(std::string_view a, std::string_view b) noexcept {
     for (std::size_t i = 0; i < a.size(); ++i) {
         const auto ca = static_cast<unsigned char>(a[i]);
         const auto cb = static_cast<unsigned char>(b[i]);
-        if (std::tolower(ca) != std::tolower(cb)) return false;
+        const auto fa = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca | 0x20u) : ca;
+        const auto fb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb | 0x20u) : cb;
+        if (fa != fb) return false;
     }
     return true;
 }
@@ -90,6 +93,7 @@ inline bool env_bool(const char* name, bool default_val = false) noexcept {
 /// existing binding for `k`.
 inline void setenv_opt(const char* k, const char* v, bool overwrite = false) noexcept {
     if (k == nullptr || k[0] == '\0' || v == nullptr) return;
+    const int saved_errno = errno;
 #if defined(_WIN32)
     if (overwrite || std::getenv(k) == nullptr) {
         (void) _putenv_s(k, v);
@@ -97,39 +101,54 @@ inline void setenv_opt(const char* k, const char* v, bool overwrite = false) noe
 #else
     (void) ::setenv(k, v, overwrite ? 1 : 0);
 #endif
+    errno = saved_errno;
 }
 
 /// Available host physical RAM in bytes (0 when unavailable on the current platform).
 /// Linux reads `MemAvailable:` from `/proc/meminfo`; Windows queries `GlobalMemoryStatusEx`.
 inline std::size_t host_avail_ram_bytes() noexcept {
 #if defined(__linux__)
+    const int saved_errno = errno;
+    std::size_t result = 0;
     if (std::FILE* f = std::fopen("/proc/meminfo", "rb")) {
         char line[256];
-        std::size_t kb = 0;
+        bool at_line_start = true;
         while (std::fgets(line, sizeof(line), f) != nullptr) {
-            if (std::strncmp(line, "MemAvailable:", 13) == 0) {
-                const int saved_errno = errno;
-                errno = 0;
-                char* endp = nullptr;
-                const unsigned long long v = std::strtoull(line + 13, &endp, 10);
-                const int parse_errno = errno;
-                errno = saved_errno;
-                if (parse_errno == 0 && endp != line + 13 &&
-                    v <= (std::numeric_limits<std::size_t>::max() >> 10)) {
-                    kb = static_cast<std::size_t>(v);
+            const std::size_t len = std::strlen(line);
+            const bool has_nl = (len > 0 && line[len - 1] == '\n');
+            if (at_line_start && std::strncmp(line, "MemAvailable:", 13) == 0) {
+                const char* p = line + 13;
+                while (*p == ' ' || *p == '\t') ++p;
+                if (*p >= '0' && *p <= '9') {
+                    errno = 0;
+                    char* endp = nullptr;
+                    const unsigned long long v = std::strtoull(p, &endp, 10);
+                    const int parse_errno = errno;
+                    if (parse_errno == 0 && endp != p &&
+                        v <= (std::numeric_limits<std::size_t>::max() >> 10)) {
+                        while (*endp == ' ' || *endp == '\t') ++endp;
+                        if (std::strncmp(endp, "kB", 2) == 0 &&
+                            (endp[2] == '\0' || endp[2] == '\n' || endp[2] == '\r' ||
+                             endp[2] == ' ' || endp[2] == '\t')) {
+                            result = static_cast<std::size_t>(v) << 10;
+                        }
+                    }
                 }
                 break;
             }
+            at_line_start = has_nl;
         }
         std::fclose(f);
-        if (kb > 0) return kb << 10;
     }
-    return 0;
+    errno = saved_errno;
+    return result;
 #elif defined(_WIN32)
     MEMORYSTATUSEX st{};
     st.dwLength = sizeof(st);
     if (GlobalMemoryStatusEx(&st) != 0) {
-        return static_cast<std::size_t>(st.ullAvailPhys);
+        constexpr auto kMaxSz =
+            static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max());
+        return static_cast<std::size_t>(st.ullAvailPhys > kMaxSz ? kMaxSz : st.ullAvailPhys);
     }
     return 0;
 #else

@@ -55,14 +55,18 @@
                 if (cudaDeviceCanAccessPeer(&can01, m.device, next_->impl_->device) == cudaSuccess &&
                     cudaDeviceCanAccessPeer(&can10, next_->impl_->device, m.device) == cudaSuccess && can01 && can10) {
                     int prevd = 0;
-                    cudaGetDevice(&prevd);
-                    cudaSetDevice(m.device);
-                    cudaError_t pe0 = cudaDeviceEnablePeerAccess(next_->impl_->device, 0);
-                    if (pe0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-                    cudaSetDevice(next_->impl_->device);
-                    cudaError_t pe1 = cudaDeviceEnablePeerAccess(m.device, 0);
-                    if (pe1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-                    cudaSetDevice(prevd);
+                    const bool have_prev = cudaGetDevice(&prevd) == cudaSuccess;
+                    cudaError_t pe0 = cudaErrorUnknown;
+                    cudaError_t pe1 = cudaErrorUnknown;
+                    if (cudaSetDevice(m.device) == cudaSuccess) {
+                        pe0 = cudaDeviceEnablePeerAccess(next_->impl_->device, 0);
+                        if (pe0 != cudaSuccess) (void) cudaGetLastError();
+                    }
+                    if (cudaSetDevice(next_->impl_->device) == cudaSuccess) {
+                        pe1 = cudaDeviceEnablePeerAccess(m.device, 0);
+                        if (pe1 != cudaSuccess) (void) cudaGetLastError();
+                    }
+                    if (have_prev) (void) cudaSetDevice(prevd);
                     p2p_stage = (pe0 == cudaSuccess || pe0 == cudaErrorPeerAccessAlreadyEnabled) &&
                                 (pe1 == cudaSuccess || pe1 == cudaErrorPeerAccessAlreadyEnabled);
                 }

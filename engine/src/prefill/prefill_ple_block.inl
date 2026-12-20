@@ -52,7 +52,7 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
                    bool ple_batch, bool recompute, cudaStream_t cs, PfTimer& pt, double& ms_ple, std::string& err, bool packed_q8 = false,
                    bool fuse_q8 = false, PleImageStats* images = nullptr, size_t distinct = 0) {
     if (images) *images = {};
-    if (distinct && (!fuse_q8 || !packed_q8 || N != 2048 || !strata::kernels::ple_q8_groups::valid(T, distinct))) {
+    if (distinct && (T <= 0 || !fuse_q8 || !packed_q8 || N != 2048 || !strata::kernels::ple_q8_groups::valid((size_t) T, distinct))) {
         err = "prefill PLE: invalid indexed image layout";
         return false;
     }
@@ -66,7 +66,7 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
         constexpr int64_t HD = strata::kernels::NG_HC_DIM;
         const bool low = bf16x2(m.f16_io);
         const uint64_t per_token = ple_batch_token_bytes(low, recompute);
-        const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+        const int64_t SB = (std::min)<int64_t>((std::min)<int64_t>(T, (int64_t) (m.region_bytes / per_token)), INT_MAX);
         if (T > 0 && SB <= 0) {
             err = "prefill PLE: scratch region too small for batched PLE";
             return false;

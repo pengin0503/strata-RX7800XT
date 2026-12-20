@@ -17,7 +17,7 @@ template<class Token, class IsEos>
 TerminalVerifyCommit terminal_verify_commit(bool deferred, int width, int kept, int64_t remaining,
                                              const Token* out, IsEos is_eos) {
     if (!deferred || width < 2 || kept < 1 || kept > width || remaining <= 0 || !out) return {};
-    const int exposed = static_cast<int>(std::min<int64_t>(kept, remaining));
+    const int exposed = static_cast<int>((std::min<int64_t>)(kept, remaining));
     for (int i = 0; i < exposed; ++i)
         if (is_eos(out[i])) return {TerminalVerifyStop::Eos, i + 1};
     if (kept >= remaining) return {TerminalVerifyStop::Budget, exposed};

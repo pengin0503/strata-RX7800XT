@@ -11,7 +11,7 @@ namespace strata::program {
 
 template <typename T>
 inline int64_t last_turn_boundary(const std::vector<T>& ids, int64_t resume, int64_t turn, int64_t tail_role) {
-    if (turn < 0) return -1;
+    if (turn < 0 || resume < -1) return -1;
     int64_t found = -1;
     for (int64_t i = int64_t(ids.size()) - 1; i > resume; --i)
         if (int64_t(ids[std::size_t(i)]) == turn) { found = i; break; }

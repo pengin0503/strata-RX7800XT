@@ -28,8 +28,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-
-#include "gfx1101_rdna3_isa_primitives.cuh"
 #include <cstring>
 
 #include "../nemochonk_config.hpp"
@@ -872,49 +870,15 @@ __global__ __launch_bounds__(kDeqGemvThreadsPerBlock, 4) void nemochonk_dequant_
   const uint8_t* __restrict__ row_ptr = weights + static_cast<uint64_t>(row) * row_bytes;
 
   auto device_unpack_block = [&](const uint8_t* blk_ptr, float* dst_lds) -> uint32_t {
-    switch (codec_id) {
-      case static_cast<uint16_t>(QuantCodecId::MXFP4): {
-        if (blk_bytes < kMxfp4BlockBytes || blk_elems < kMxfp4BlockElems) return 0u;
-        const float scale = e8m0_to_fp32_safe(blk_ptr[0]);
-        for (uint32_t i = 0u; i < 16u; ++i) {
-          const uint8_t p = blk_ptr[1u + i];
-          dst_lds[2u * i + 0u] = fp4_e2m1_decode(static_cast<uint8_t>(p & 0x0Fu)) * scale;
-          dst_lds[2u * i + 1u] = fp4_e2m1_decode(static_cast<uint8_t>((p >> 4u) & 0x0Fu)) * scale;
-        }
-        return kMxfp4BlockElems;
+    // Device-safe symmetric INT8 block unpacker ([uint16_t fp16_scale][int8_t qs[blk_elems]]).
+    if (blk_bytes == 2u + blk_elems) {
+      const float scale = fp16_to_fp32_safe(load_le_u16_unaligned(blk_ptr));
+      for (uint32_t i = 0u; i < blk_elems; ++i) {
+        dst_lds[i] = scale * static_cast<float>(static_cast<int8_t>(blk_ptr[2u + i]));
       }
-      case static_cast<uint16_t>(QuantCodecId::Q4_K): {
-        if (blk_bytes < kQ4KBytesPerBlock || blk_elems < kQkK) return 0u;
-        const float d = fp16_to_fp32_safe(load_le_u16_unaligned(blk_ptr));
-        const float dmin = fp16_to_fp32_safe(load_le_u16_unaligned(blk_ptr + 2u));
-        const uint8_t* sc_ptr = blk_ptr + 4u;
-        const uint8_t* qs_ptr = blk_ptr + 16u;
-        for (uint32_t sb = 0u; sb < 8u; ++sb) {
-          uint8_t sc = 0u, m = 0u;
-          q4k_unpack_scale_min(sb, sc_ptr, sc, m);
-          const float sf = d * static_cast<float>(sc);
-          const float mf = dmin * static_cast<float>(m);
-          const uint32_t chunk = sb >> 1u;
-          const uint32_t shift = (sb & 1u) * 4u;
-          for (uint32_t j = 0u; j < 32u; ++j) {
-            const float q = static_cast<float>((qs_ptr[chunk * 32u + j] >> shift) & 0x0Fu);
-            dst_lds[sb * 32u + j] = sf * q - mf;
-          }
-        }
-        return kQkK;
-      }
-      default: {
-        // Device-safe symmetric INT8 block unpacker ([uint16_t fp16_scale][int8_t qs[blk_elems]]).
-        if (blk_bytes >= 2u + blk_elems) {
-          const float scale = fp16_to_fp32_safe(load_le_u16_unaligned(blk_ptr));
-          for (uint32_t i = 0u; i < blk_elems; ++i) {
-            dst_lds[i] = scale * static_cast<float>(static_cast<int8_t>(blk_ptr[2u + i]));
-          }
-          return blk_elems;
-        }
-        return 0u;
-      }
+      return blk_elems;
     }
+    return 0u;
   };
 
   float acc = 0.0f;
@@ -927,6 +891,9 @@ __global__ __launch_bounds__(kDeqGemvThreadsPerBlock, 4) void nemochonk_dequant_
       }
     }
     __threadfence_block();
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_wave_barrier();
+#endif
 
     const uint32_t x_base = b * blk_elems;
     for (uint32_t i = lane; i < blk_elems; i += kDeqGemvWave32) {
@@ -935,6 +902,9 @@ __global__ __launch_bounds__(kDeqGemvThreadsPerBlock, 4) void nemochonk_dequant_
       acc += sanitize_finite_f32(wv * xv);
     }
     __threadfence_block();
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_wave_barrier();
+#endif
   }
 
   const float sum = wave32_reduce_sum_f32(acc);
@@ -958,7 +928,7 @@ inline hipError_t launch_nemochonk_dequant_gemv_gfx1101(QuantCodecId codec,
   if (weights == nullptr || x == nullptr || y == nullptr || M == 0u || K == 0u) {
     return hipErrorInvalidValue;
   }
-  const uint32_t grid_x = (M + kDeqGemvWavesPerBlock - 1u) / kDeqGemvWavesPerBlock;
+  const uint32_t grid_x = ((M - 1u) / kDeqGemvWavesPerBlock) + 1u;
   const dim3 grid(grid_x, 1u, 1u);
   const dim3 block(kDeqGemvThreadsPerBlock, 1u, 1u);
 
@@ -1001,6 +971,9 @@ inline hipError_t launch_nemochonk_dequant_gemv_gfx1101(QuantCodecId codec,
       const CustomQuantCodecEntry* entry = lookup_custom_quant_codec(*custom_table, raw_id);
       if (entry == nullptr || entry->block_elems == 0u || (K % entry->block_elems) != 0u) {
         return hipErrorInvalidValue;
+      }
+      if (entry->block_bytes != 2u + entry->block_elems) {
+        return hipErrorNotSupported;
       }
       hipLaunchKernelGGL(nemochonk_dequant_gemv_custom_gfx1101, grid, block, 0u, stream,
                          weights, x, y, M, K, raw_id, *custom_table);

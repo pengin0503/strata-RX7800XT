@@ -18,6 +18,10 @@
 #include "strata/kernels/sampler_edt_host.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <limits>
+#include <utility>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -39,8 +43,13 @@ inline bool parse_phase_ids_csv(const char* v, std::vector<int32_t>& out) {
     if (v == nullptr || *v == '\0') return true;
     for (const char* q = v; *q != '\0';) {
         char* qe = nullptr;
+        errno = 0;
         const long id = std::strtol(q, &qe, 10);
-        if (qe == q || id < 0 || id > INT32_MAX || (*qe != ',' && *qe != '\0')) {
+        if (qe == q || errno == ERANGE || id < 0 || id > INT32_MAX || (*qe != ',' && *qe != '\0')) {
+            out.clear();
+            return false;
+        }
+        if (*qe == ',' && qe[1] == '\0') {
             out.clear();
             return false;
         }
@@ -95,7 +104,7 @@ inline AutoPhaseProfile make_auto_phase_profile(
     std::vector<int32_t> end_ids = {}) {
     AutoPhaseProfile prof{};
     prof.answer_base = base;
-    if (base.greedy || base.temperature <= 0.0f) {
+    if (base.greedy || !std::isfinite(base.temperature) || base.temperature <= 0.0f) {
         return prof;
     }
 
@@ -146,6 +155,11 @@ inline SamplingPhase phase_after_tokens(const PhaseSampling& ps, const Tok* toke
     if (!ps.has_triggers() || tokens == nullptr) return init;
     SamplingPhase p = init;
     for (size_t i = 0; i < n; ++i) {
+        if constexpr (std::is_signed_v<Tok>) {
+            if (tokens[i] < 0 || tokens[i] > static_cast<Tok>((std::numeric_limits<int32_t>::max)())) continue;
+        } else {
+            if (tokens[i] > static_cast<Tok>((std::numeric_limits<int32_t>::max)())) continue;
+        }
         p = step_phase(ps, p, static_cast<int32_t>(tokens[i]));
     }
     return p;
@@ -155,7 +169,7 @@ inline SamplingPhase phase_after_tokens(const PhaseSampling& ps, const Tok* toke
 /// before entering a penalised phase (such as Think-only presence_penalty).
 inline int max_phase_penalty_last_n(const strata::kernels::EdtSamplerParams& base,
                                     const PhaseSampling& ps) noexcept {
-    if (base.greedy || base.temperature <= 0.0f) return 0;
+    if (base.greedy || !std::isfinite(base.temperature) || base.temperature <= 0.0f) return 0;
     const bool base_pen = base.penalty_repeat != 1.0f || base.penalty_freq != 0.0f || base.penalty_present != 0.0f;
     int max_n = (base_pen && base.penalty_last_n > 0) ? base.penalty_last_n : 0;
     if (ps.think_penalty_present > 0.0f) {
@@ -174,7 +188,7 @@ inline strata::kernels::EdtSamplerParams resolve_phase_sampling(
     SamplingPhase phase,
     bool grammar_active,
     int staged_hist_n = -1) noexcept {
-    if (base.greedy || base.temperature <= 0.0f || (!ps.active() && !base.edt)) {
+    if (base.greedy || !std::isfinite(base.temperature) || base.temperature <= 0.0f || (!ps.active() && !base.edt)) {
         return base;
     }
     strata::kernels::EdtSamplerParams sp = base;
@@ -202,8 +216,11 @@ inline strata::kernels::EdtSamplerParams resolve_phase_sampling(
     const bool has_pen = sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f;
     if (!has_pen || staged_hist_n == 0 || sp.greedy) {
         sp.penalty_last_n = 0;
-    } else if (staged_hist_n > 0 && sp.penalty_last_n > staged_hist_n) {
-        sp.penalty_last_n = staged_hist_n;
+    } else {
+        if (sp.penalty_last_n < 0) sp.penalty_last_n = 0;
+        if (staged_hist_n > 0 && sp.penalty_last_n > staged_hist_n) {
+            sp.penalty_last_n = staged_hist_n;
+        }
     }
     return sp;
 }

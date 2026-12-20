@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 
 namespace strata::core {
 
@@ -63,7 +64,7 @@ inline void progress_at(const char* where, int64_t detail = -1, int64_t chunk = 
     p.where.store(where, std::memory_order_relaxed);
     p.detail.store(detail, std::memory_order_relaxed);
     p.chunk.store(chunk, std::memory_order_relaxed);
-    p.since_ms.store(progress_now_ms(), std::memory_order_relaxed);
+    p.since_ms.store(progress_now_ms(), std::memory_order_release);
 }
 
 inline void progress_beat() { progress().beats.fetch_add(1, std::memory_order_relaxed); }
@@ -71,7 +72,18 @@ inline void progress_tick() { progress().ticks.fetch_add(1, std::memory_order_re
 /// A beat that also sets (seconds > 0) or clears (0) the allowance of a blocking step: the watchdog does not fire
 /// before the allowance ends, and fires at its end if nothing beat since.
 inline void progress_allow(int64_t seconds) {
-    progress().allow_until_ms.store(seconds > 0 ? progress_now_ms() + seconds * 1000 : 0, std::memory_order_relaxed);
+    int64_t until = 0;
+    if (seconds > 0) {
+        const int64_t now = progress_now_ms();
+        constexpr int64_t kMax = (std::numeric_limits<int64_t>::max)();
+        if (seconds > kMax / 1000) {
+            until = kMax;
+        } else {
+            const int64_t add_ms = seconds * 1000;
+            until = (now > kMax - add_ms) ? kMax : (now + add_ms);
+        }
+    }
+    progress().allow_until_ms.store(until, std::memory_order_release);
     progress_beat();
 }
 

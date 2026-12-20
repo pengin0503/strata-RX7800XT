@@ -5,7 +5,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
     // whose hand-off buffers hold kVerifyNarrowT rows, or set_handoff_rows' (a stage that hands rows on or takes them); a
     // batch window keeps kVerifyMaxT rows (the row tables below) when max_t is longer (--lookup-max-t)
-    if (const char* why = batch_rows_error(rows, S, pos, (int) slots_.size(), std::min(max_t_, kVerifyMaxT), hbase,
+    if (const char* why = batch_rows_error(rows, S, pos, (int) slots_.size(), (std::min)(max_t_, kVerifyMaxT), hbase,
                                            next_ != nullptr || lb_ > 0, handoff_rows_ > 0 ? handoff_rows_ : kVerifyNarrowT)) {
         err = why;
         return false;
@@ -28,9 +28,10 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
     const auto key = bkey(rows, S, hbase);
     bool evicted = false;
-    if (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_ &&
-        !evict_batch_graph(key, evicted, err))
-        return false;
+    while (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_) {
+        if (!evict_batch_graph(key, evicted, err)) return false;
+        if (!evicted) break;
+    }
     bm_used_[key] = ++bm_tick_;
     // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred)
     if (!capture_batch(rows, S, hbase, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
@@ -217,7 +218,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     }
     const cudaError_t se = verify_helper_sync_stream(cs_);
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
-    if (copy_used_) { (void) verify_helper_sync_stream(copy_); copy_used_ = false; }
+    if (copy_used_) {
+        copy_used_ = false;
+        const cudaError_t ce = verify_helper_sync_stream(copy_);
+        if (ce != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify batch copy: ") + cudaGetErrorString(ce); return false; }
+    }
     if (prof_on_) collect_profile();
     ++windows;
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err, tails);
@@ -230,6 +235,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
 }
 
 bool Verifier::commit_slots(std::string& err) {
+    if (!last_batch_ || last_t_ < 1 || last_t_ > strata::kernels::kWindowMaxT) {
+        err = "verify: commit_slots without a valid batch window";
+        return false;
+    }
     constexpr size_t kStackSlots = 64;
     int keep_stack[kStackSlots];
     const size_t n_slots = slots_.size();
@@ -249,7 +258,7 @@ bool Verifier::commit_slots(std::string& err) {
 
 bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     const OnDevice on_device(device_);
-    if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+    if (!last_batch_ || last_t_ < 1 || last_t_ > strata::kernels::kWindowMaxT) { err = "verify: commit_slots without a batch window"; return false; }
     if (keep == nullptr) { err = "verify: null keep array in commit_slot_prefixes"; return false; }
     const int S = last_t_;
     const Clock::time_point t0 = Clock::now();
@@ -303,11 +312,15 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
 
 bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) {
     if (next_ && !next_->set_slot_logit_bias(slot, bias, err)) return false;
+    if (g_ == nullptr) { err = "verify: uninitialized model geometry"; return false; }
     if (le_ >= 0 && le_ < g_->n_layers) return true;
     if (slot < 0 || slot >= (int) slot_bias_dev_.size()) return true;
     const OnDevice on_device(device_);
     if (bias.empty()) {
-        if (slot_bias_dev_[(size_t) slot]) cudaFree(slot_bias_dev_[(size_t) slot]);
+        if (slot_bias_dev_[(size_t) slot]) {
+            if (cs_ != nullptr) (void) verify_helper_sync_stream(cs_);
+            cudaFree(slot_bias_dev_[(size_t) slot]);
+        }
         slot_bias_dev_[(size_t) slot] = nullptr;
         slot_sp_[(size_t) slot].logit_bias = nullptr;
         return true;

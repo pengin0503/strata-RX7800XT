@@ -39,7 +39,9 @@ __device__ __forceinline__ int resolve_row(const DevArgs& a, int t, int nkv, int
     }
     if (a.page_table) {
         const int pg = slot / a.page_size;
-        return __ldg(a.page_table + static_cast<int64_t>(t) * a.pt_tok + pg) * a.page_size + (slot - pg * a.page_size);
+        const int page = __ldg(a.page_table + static_cast<int64_t>(t) * a.pt_tok + pg);
+        if (page < 0) return -1;
+        return page * a.page_size + (slot - pg * a.page_size);
     }
     return slot;
 }

@@ -281,7 +281,7 @@ public:
             !std::isfinite(cfg_.safe_hip_cap_mib) || cfg_.safe_hip_cap_mib <= 0.0) {
             return 0.0;
         }
-        return std::max(0.0, cfg_.safe_hip_cap_mib - allocated_mib);
+        return (std::max)(0.0, cfg_.safe_hip_cap_mib - allocated_mib);
     }
 
     Qwen427BDensePlan plan(Qwen427BDenseMode mode,
@@ -294,17 +294,22 @@ public:
         p.target_context_tokens = target_context_tokens;
         if (cfg_.num_layers <= 0 || !std::isfinite(cfg_.safe_hip_cap_mib) ||
             cfg_.safe_hip_cap_mib <= 0.0 || !std::isfinite(cfg_.hip_runtime_scratch_mib) ||
-            cfg_.hip_runtime_scratch_mib < 0.0) {
+            cfg_.hip_runtime_scratch_mib < 0.0 ||
+            !std::isfinite(cfg_.embed_params_b) || cfg_.embed_params_b < 0.0 ||
+            !std::isfinite(cfg_.output_head_params_b) || cfg_.output_head_params_b < 0.0 ||
+            !std::isfinite(cfg_.attention_params_b) || cfg_.attention_params_b < 0.0 ||
+            !std::isfinite(cfg_.ffn_params_b) || cfg_.ffn_params_b < 0.0 ||
+            !std::isfinite(cfg_.int8_kv_mib_per_1k_tokens) || cfg_.int8_kv_mib_per_1k_tokens < 0.0) {
             p.valid = false;
             p.fully_vram_resident = false;
             p.delta_kld = 0.0;
             p.kld_tier = FixedBaselineKldTier::Reject;
             return p;
         }
-        const int edge_each = std::max(0, cfg_.protected_edge_ffn_layers_each_side);
+        const int edge_each = (std::max)(0, cfg_.protected_edge_ffn_layers_each_side);
         p.total_layers = cfg_.num_layers;
-        p.protected_edge_ffn_layers = std::min(cfg_.num_layers, 2 * edge_each);
-        p.middle_ffn_layers = std::max(0, cfg_.num_layers - p.protected_edge_ffn_layers);
+        p.protected_edge_ffn_layers = static_cast<int>((std::min)(static_cast<std::int64_t>(cfg_.num_layers), static_cast<std::int64_t>(2) * static_cast<std::int64_t>(edge_each)));
+        p.middle_ffn_layers = (std::max)(0, cfg_.num_layers - p.protected_edge_ffn_layers);
         p.baseline_q4k_weights_gb = cfg_.fixed_baseline_q4k_gb();
         p.hip_scratch_mib = cfg_.hip_runtime_scratch_mib;
 
@@ -345,11 +350,12 @@ public:
                                               static_cast<double>(p.total_layers);
             const double per_layer_mib = Qwen427BDenseConfig::params_b_to_mib(per_layer_params_b, kDenseQ4KBpw);
 
-            const double kv_mib = std::min(req_kv_mib, 1024.0);
+            const double kv_mib = (std::min)(req_kv_mib, 1024.0);
             const double avail_for_layers =
-                std::max(0.0, cfg_.safe_hip_cap_mib - embed_head_mib - cfg_.hip_runtime_scratch_mib - kv_mib);
+                (std::max)(0.0, cfg_.safe_hip_cap_mib - embed_head_mib - cfg_.hip_runtime_scratch_mib - kv_mib);
             const int pinned = (per_layer_mib > 1e-9)
-                ? std::clamp(static_cast<int>(std::floor(avail_for_layers / per_layer_mib)), 0, p.total_layers)
+                ? static_cast<int>((std::min)(static_cast<double>(p.total_layers),
+                                              (std::max)(0.0, std::floor(avail_for_layers / per_layer_mib))))
                 : p.total_layers;
             const int streamed = p.total_layers - pinned;
 
@@ -362,7 +368,7 @@ public:
             p.weights_pcie_stream_mib = static_cast<double>(streamed) * per_layer_mib;
             p.kv_cache_allocated_mib = kv_mib;
             p.peak_vram_mib = p.weights_vram_mib + p.hip_scratch_mib + p.kv_cache_allocated_mib;
-            p.max_kv_headroom_mib = std::max(0.0, cfg_.safe_hip_cap_mib - p.weights_vram_mib - p.hip_scratch_mib);
+            p.max_kv_headroom_mib = (std::max)(0.0, cfg_.safe_hip_cap_mib - p.weights_vram_mib - p.hip_scratch_mib);
             p.max_vram_context_tokens =
                 compute_max_vram_context_tokens(p.max_kv_headroom_mib, cfg_.int8_kv_mib_per_1k_tokens);
 
@@ -379,7 +385,7 @@ public:
                                          : kQwen427BDensePcie4x16EffGBps;
             const double t_gpu = vram_gb / gddr_gbps;
             const double t_pcie = pcie_gb / pcie_gbps;
-            const double t_step = std::max(t_gpu, t_pcie) + 0.12 * std::min(t_gpu, t_pcie);
+            const double t_step = (std::max)(t_gpu, t_pcie) + 0.12 * (std::min)(t_gpu, t_pcie);
             p.estimated_decode_tok_s = (t_step > 1e-9) ? (1.0 / t_step) : 0.0;
             p.pcie_bottlenecked = (t_pcie > t_gpu);
             p.valid = (p.peak_vram_mib <= cfg_.safe_hip_cap_mib + 1e-6);
@@ -406,10 +412,10 @@ public:
             p.vram_pinned_layers = p.total_layers;
             p.pcie_streamed_layers = 0;
 
-            p.max_kv_headroom_mib = std::max(0.0, cfg_.safe_hip_cap_mib - p.weights_vram_mib - p.hip_scratch_mib);
+            p.max_kv_headroom_mib = (std::max)(0.0, cfg_.safe_hip_cap_mib - p.weights_vram_mib - p.hip_scratch_mib);
             p.max_vram_context_tokens =
                 compute_max_vram_context_tokens(p.max_kv_headroom_mib, cfg_.int8_kv_mib_per_1k_tokens);
-            p.kv_cache_allocated_mib = std::min(req_kv_mib, p.max_kv_headroom_mib);
+            p.kv_cache_allocated_mib = (std::min)(req_kv_mib, p.max_kv_headroom_mib);
             p.peak_vram_mib = p.weights_vram_mib + p.hip_scratch_mib + p.kv_cache_allocated_mib;
             p.fully_vram_resident = can_fit_100pct_vram(p.weights_vram_mib, p.kv_cache_allocated_mib, p.hip_scratch_mib);
 
@@ -424,6 +430,13 @@ public:
             p.estimated_decode_tok_s = (t_gpu > 1e-9) ? (1.0 / t_gpu) : 0.0;
             p.pcie_bottlenecked = false;
             p.valid = p.fully_vram_resident && (p.kld_tier == FixedBaselineKldTier::GoldAutoAccept);
+            return p;
+        }
+
+        if (mode != Qwen427BDenseMode::SilverDynamicMixedVram) {
+            p.valid = false;
+            p.fully_vram_resident = false;
+            p.kld_tier = FixedBaselineKldTier::Reject;
             return p;
         }
 
@@ -446,10 +459,10 @@ public:
         p.vram_pinned_layers = p.total_layers;
         p.pcie_streamed_layers = 0;
 
-        p.max_kv_headroom_mib = std::max(0.0, cfg_.safe_hip_cap_mib - p.weights_vram_mib - p.hip_scratch_mib);
+        p.max_kv_headroom_mib = (std::max)(0.0, cfg_.safe_hip_cap_mib - p.weights_vram_mib - p.hip_scratch_mib);
         p.max_vram_context_tokens =
             compute_max_vram_context_tokens(p.max_kv_headroom_mib, cfg_.int8_kv_mib_per_1k_tokens);
-        p.kv_cache_allocated_mib = std::min(req_kv_mib, p.max_kv_headroom_mib);
+        p.kv_cache_allocated_mib = (std::min)(req_kv_mib, p.max_kv_headroom_mib);
         p.peak_vram_mib = p.weights_vram_mib + p.hip_scratch_mib + p.kv_cache_allocated_mib;
         p.fully_vram_resident = can_fit_100pct_vram(p.weights_vram_mib, p.kv_cache_allocated_mib, p.hip_scratch_mib);
 

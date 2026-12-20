@@ -12,12 +12,25 @@
 // Canonical Wave32 sub-warp sum reduction (uses old=0, bound_ctrl=true DPP via wave32_shfl_xor_f32_sum on GFX11/12).
 template<int START_OFF>
 __device__ __forceinline__ float lds_wave32_sum_f32(float v) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDACC__)
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned mask = START_OFF >= 16 ? 0xffffffffu
+                        : START_OFF >= 8  ? (0x0000ffffu << (lane & 16u))
+                                          : (0x000000ffu << (lane & 24u));
+    if constexpr (START_OFF >= 16) v += __shfl_xor_sync(mask, v, 16, 32);
+    if constexpr (START_OFF >= 8)  v += __shfl_xor_sync(mask, v, 8, 32);
+    if constexpr (START_OFF >= 4)  v += __shfl_xor_sync(mask, v, 4, 32);
+    if constexpr (START_OFF >= 2)  v += __shfl_xor_sync(mask, v, 2, 32);
+    if constexpr (START_OFF >= 1)  v += __shfl_xor_sync(mask, v, 1, 32);
+    return v;
+#else
     if constexpr (START_OFF >= 16) v += ::strata::core::wave32_shfl_xor_f32_sum<16>(v);
     if constexpr (START_OFF >= 8)  v += ::strata::core::wave32_shfl_xor_f32_sum<8>(v);
     if constexpr (START_OFF >= 4)  v += ::strata::core::wave32_shfl_xor_f32_sum<4>(v);
     if constexpr (START_OFF >= 2)  v += ::strata::core::wave32_shfl_xor_f32_sum<2>(v);
     if constexpr (START_OFF >= 1)  v += ::strata::core::wave32_shfl_xor_f32_sum<1>(v);
     return v;
+#endif
 }
 template<int TD, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = STRATA_LDS_DEFAULT_NT(TD), int MIN_BLOCKS = 2>
 __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_n16_kernel(
@@ -452,6 +465,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_n64_ker
     STRATA_SHARED_ALIGN16(GT, sgrid, kGridN);
     __shared__ __align__(16) float res[LDS_NT][65];
     extern __shared__ __align__(16) int sx_raw[];
+    lds_nt = max(1, min(lds_nt, LDS_NT));
 
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
@@ -598,6 +612,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
     STRATA_SHARED_ALIGN16(GT, sgrid, kGridN);
     __shared__ __align__(16) float res[LDS_NT][65];  // +1 bank-conflict-free LDS padding (32 banks on RDNA3)
     extern __shared__ __align__(16) int sx_raw[];
+    lds_nt = max(1, min(lds_nt, LDS_NT));
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];

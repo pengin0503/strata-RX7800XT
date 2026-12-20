@@ -622,6 +622,7 @@ void swilu_quantize_q8_0(const float* gate, const float* up, float* gate_out, in
                          uint8_t* blocks, void* stream) {
     if (n <= 0) return;
     require_multiple("swilu_quantize_q8_0", n, QK8_0);
+    if (!gate || !up || !gate_out || !blocks) { std::fprintf(stderr, "swilu_quantize_q8_0: null pointer\n"); std::exit(1); }
     swilu_quantize_q8_0_dispatch(gate, up, gate_out, n, swilu_kind, blocks, nullptr, stream);
 }
 
@@ -629,8 +630,8 @@ void swilu_quantize_q8_0_scaled(const float* gate, const float* up, float* gate_
                                 uint8_t* blocks, float* scales, void* stream) {
     if (n <= 0) return;
     require_multiple("swilu_quantize_q8_0_scaled", n, QK8_0);
-    if (scales == nullptr) {
-        std::fprintf(stderr, "swilu_quantize_q8_0_scaled: scales is null\n");
+    if (!gate || !up || !gate_out || !blocks || scales == nullptr) {
+        std::fprintf(stderr, "swilu_quantize_q8_0_scaled: null pointer\n");
         std::exit(1);
     }
     swilu_quantize_q8_0_dispatch(gate, up, gate_out, n, swilu_kind, blocks, scales, stream);
@@ -640,6 +641,7 @@ void swilu_quantize_q8_K(const float* gate, const float* up, float* gate_out, in
                          uint8_t* blocks, void* stream) {
     if (n <= 0) return;
     require_multiple("swilu_quantize_q8_K", n, QK_K);
+    if (!gate || !up || !gate_out || !blocks) { std::fprintf(stderr, "swilu_quantize_q8_K: null pointer\n"); std::exit(1); }
     const long long nb = n / QK_K;
     const int threads = 64;                                  // 2 warps = 2 blocks of 256 pairs
     const unsigned grid = (unsigned) ((nb + 1) / 2);
@@ -654,6 +656,7 @@ void swilu_quantize_q8_K(const float* gate, const float* up, float* gate_out, in
 void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     if (n <= 0) return;
     require_multiple("quantize_q8_0", n, QK8_0);
+    if (!x || !blocks) { std::fprintf(stderr, "quantize_q8_0: null pointer\n"); std::exit(1); }
     const long long nb = n / QK8_0;
     const int threads = 128;
 #if STRATA_QA_WARP_Q8_0
@@ -677,8 +680,8 @@ void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
 void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_t n, void* stream) {
     if (n <= 0) return;
     require_multiple("quantize_q8_0_scaled", n, QK8_0);
-    if (scales == nullptr) {
-        std::fprintf(stderr, "quantize_q8_0_scaled: scales is null\n");
+    if (!x || !blocks || scales == nullptr) {
+        std::fprintf(stderr, "quantize_q8_0_scaled: null pointer\n");
         std::exit(1);
     }
     const long long nb = n / QK8_0;
@@ -714,6 +717,7 @@ bool enqueue_dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stre
 void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
     if (n <= 0) return;
     require_multiple("dequant_q8_0", n, QK8_0);
+    if (!blocks || !x) { std::fprintf(stderr, "dequant_q8_0: null pointer\n"); std::exit(1); }
     launch_dequant_q8_0(blocks, x, n, stream);
     check_launch("dequant_q8_0", stream);
 }
@@ -721,6 +725,7 @@ void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     if (n <= 0) return;
     require_multiple("quantize_q8_K", n, QK_K);
+    if (!x || !blocks) { std::fprintf(stderr, "quantize_q8_K: null pointer\n"); std::exit(1); }
     const long long nb = n / QK_K;
     if (STRATA_QA_WARP_Q8_0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u &&
         (reinterpret_cast<uintptr_t>(blocks) & 3u) == 0u && qa_env_flag("STRATA_Q8K_WAVE32", true)) {
@@ -738,6 +743,7 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
 void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream) {
     if (n <= 0) return;
     require_multiple("dequant_q8_K", n, QK_K);
+    if (!blocks || !x) { std::fprintf(stderr, "dequant_q8_K: null pointer\n"); std::exit(1); }
     const long long nb = n / QK_K;
     const int threads = 64;
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);

@@ -31,7 +31,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(nemochonk_runtime PRIVATE -Wall -Wextra -Wconversion -Werror)
   if(NEMOCHONK_ENABLE_ZEN5_AVX512)
     target_compile_options(nemochonk_headers INTERFACE
-      -mavx512f -mavx512bw -mavx512vl -mavx512vbmi -mavx512vnni)
+      $<$<COMPILE_LANGUAGE:CXX>:-mavx512f;-mavx512bw;-mavx512vl;-mavx512vbmi;-mavx512vnni>)
   endif()
 endif()
 

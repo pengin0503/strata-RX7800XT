@@ -13,7 +13,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -72,14 +76,47 @@ struct Args {
 std::vector<int64_t> parse_list(const char* s) {
     std::vector<int64_t> v;
     for (const char* p = s; *p;) {
+        errno = 0;
         char* e = nullptr;
         long long x = std::strtoll(p, &e, 10);
-        if (e == p) break;
-        if (*e == 'k' || *e == 'K') { x *= 1024; ++e; }
+        if (e == p || errno == ERANGE) { v.clear(); return v; }
+        if (*e == 'k' || *e == 'K') {
+            if (x > LLONG_MAX / 1024 || x < LLONG_MIN / 1024) { v.clear(); return v; }
+            x *= 1024;
+            ++e;
+        }
+        if (*e != '\0' && *e != ',') { v.clear(); return v; }
         v.push_back(x);
         p = *e == ',' ? e + 1 : e;
     }
     return v;
+}
+bool parse_int_strict(const char* s, int& out) {
+    if (!s || !*s) return false;
+    errno = 0;
+    char* e = nullptr;
+    long v = std::strtol(s, &e, 10);
+    if (errno == ERANGE || e == s || *e != '\0' || v < INT_MIN || v > INT_MAX) return false;
+    out = (int) v;
+    return true;
+}
+bool parse_u64_strict(const char* s, uint64_t& out) {
+    if (!s || !*s || s[0] == '-') return false;
+    errno = 0;
+    char* e = nullptr;
+    unsigned long long v = std::strtoull(s, &e, 10);
+    if (errno == ERANGE || e == s || *e != '\0') return false;
+    out = (uint64_t) v;
+    return true;
+}
+bool parse_f32_strict(const char* s, float& out) {
+    if (!s || !*s) return false;
+    errno = 0;
+    char* e = nullptr;
+    float v = std::strtof(s, &e);
+    if (errno == ERANGE || e == s || *e != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
 }
 int path_from_name(const std::string& n) {
     for (int p = 0; p < sp::kGdnPathCount; ++p)
@@ -120,8 +157,13 @@ Dev upload(const Fixture& f, int64_t chunk_max, int64_t ld16) {
     d.beta = dalloc<float>((size_t) chunk_max * HV);
     d.h = dalloc<float>((size_t) chunk_max * C);
     d.y = dalloc<float>((size_t) chunk_max * HV * S);
-    d.y16 = dalloc<uint16_t>((size_t) f.T * d.ld16 + 64);
-    ck(cudaMemset(d.y16, 0xAB, ((size_t) f.T * d.ld16 + 64) * 2), "memset y16 sentinel");
+    if (f.T <= 0 || d.ld16 <= 0 || (size_t) f.T > (SIZE_MAX / 2 - 64) / (size_t) d.ld16) {
+        std::fprintf(stderr, "gdn_harness: y16 buffer size overflow\n");
+        std::exit(2);
+    }
+    const size_t y16_elems = (size_t) f.T * (size_t) d.ld16 + 64;
+    d.y16 = dalloc<uint16_t>(y16_elems);
+    ck(cudaMemset(d.y16, 0xAB, y16_elems * 2), "memset y16 sentinel");
     d.flush = dalloc<char>(d.flush_bytes);
     return d;
 }
@@ -129,7 +171,7 @@ void release(Dev& d) {
     for (void* p : {(void*) d.qkv, (void*) d.ab, (void*) d.dt, (void*) d.ssm_a, (void*) d.conv_w, (void*) d.z, (void*) d.gamma,
                     (void*) d.state0, (void*) d.state, (void*) d.gate, (void*) d.beta, (void*) d.h, (void*) d.y,
                     (void*) d.y16, (void*) d.flush})
-        cudaFree(p);
+        (void) cudaFree(p);
     d = Dev();
 }
 
@@ -220,11 +262,11 @@ RunOut run_path(Dev& d, const Args& a, const std::vector<int64_t>& calls, int pa
     if (timed && r.eligible)
         for (size_t i = 0; i < ci; ++i) {
             float x = 0;
-            cudaEventElapsedTime(&x, ev[i * 4], ev[i * 4 + 1]); r.ms_gates += x;
-            cudaEventElapsedTime(&x, ev[i * 4 + 1], ev[i * 4 + 2]); r.ms_conv += x;
-            cudaEventElapsedTime(&x, ev[i * 4 + 2], ev[i * 4 + 3]); r.ms_rec += x;
+            ck(cudaEventElapsedTime(&x, ev[i * 4], ev[i * 4 + 1]), "elapsed gates"); r.ms_gates += x;
+            ck(cudaEventElapsedTime(&x, ev[i * 4 + 1], ev[i * 4 + 2]), "elapsed conv"); r.ms_conv += x;
+            ck(cudaEventElapsedTime(&x, ev[i * 4 + 2], ev[i * 4 + 3]), "elapsed rec"); r.ms_rec += x;
         }
-    for (auto e : ev) cudaEventDestroy(e);
+    for (auto e : ev) (void) cudaEventDestroy(e);
     if (download && r.eligible) {
         r.y16.resize((size_t) d.T * HV * S);
         if (d.ld16 == (int64_t) HV * S) {
@@ -439,25 +481,25 @@ int main(int argc, char** argv) {
                 a.ref_heads.push_back((int) x);
             }
         }
-        else if (k == "--reps") a.reps = std::atoi(val());
-        else if (k == "--warmup") a.warmup = std::atoi(val());
+        else if (k == "--reps") { if (!parse_int_strict(val(), a.reps)) { std::fprintf(stderr, "bad --reps\n"); return 2; } }
+        else if (k == "--warmup") { if (!parse_int_strict(val(), a.warmup)) { std::fprintf(stderr, "bad --warmup\n"); return 2; } }
         else if (k == "--any-sms") a.any_sms = true;
-        else if (k == "--gsb") a.gsb = std::atoi(val());
-        else if (k == "--tiles") a.tiles = std::atoi(val());
+        else if (k == "--gsb") { if (!parse_int_strict(val(), a.gsb)) { std::fprintf(stderr, "bad --gsb\n"); return 2; } }
+        else if (k == "--tiles") { if (!parse_int_strict(val(), a.tiles)) { std::fprintf(stderr, "bad --tiles\n"); return 2; } }
         else if (k == "--fallback-incumbent") a.fallback_incumbent = true;
         else if (k == "--ld16") {
             auto v = parse_list(val());
-            if (v.empty() || v[0] < 0) { std::fprintf(stderr, "bad --ld16\n"); return 2; }
+            if (v.empty() || v[0] < 0 || (v[0] != 0 && v[0] < (int64_t) HV * S)) { std::fprintf(stderr, "bad --ld16\n"); return 2; }
             a.ld16 = v[0];
         }
         else if (k == "--state") a.fx.state = val();
-        else if (k == "--v-scale") a.fx.v_scale = (float) std::atof(val());
-        else if (k == "--gate-scale") a.fx.gate_scale = (float) std::atof(val());
+        else if (k == "--v-scale") { if (!parse_f32_strict(val(), a.fx.v_scale)) { std::fprintf(stderr, "bad --v-scale\n"); return 2; } }
+        else if (k == "--gate-scale") { if (!parse_f32_strict(val(), a.fx.gate_scale)) { std::fprintf(stderr, "bad --gate-scale\n"); return 2; } }
         else if (k == "--coherent-keys") a.fx.coherent_keys = true;
         else if (k == "--alt-beta") a.fx.alt_beta = true;
         else if (k == "--tiny-k") a.fx.tiny_k = true;
         else if (k == "--stress") a.stress = true;
-        else if (k == "--seed") a.fx.seed = (uint64_t) std::atoll(val());
+        else if (k == "--seed") { if (!parse_u64_strict(val(), a.fx.seed)) { std::fprintf(stderr, "bad --seed\n"); return 2; } }
         else if (k == "--json") a.json = val();
         else if (k == "--label") a.label = val();
         else {
@@ -480,8 +522,8 @@ int main(int argc, char** argv) {
     cudaDeviceProp pr{};
     ck(cudaGetDeviceProperties(&pr, dev), "props");
     int drv = 0, rt = 0;
-    cudaDriverGetVersion(&drv);
-    cudaRuntimeGetVersion(&rt);
+    if (cudaDriverGetVersion(&drv) != cudaSuccess) { (void) cudaGetLastError(); drv = 0; }
+    if (cudaRuntimeGetVersion(&rt) != cudaSuccess) { (void) cudaGetLastError(); rt = 0; }
     std::printf("gdn_harness sha=%s device=%s sms=%d cc=%d.%d driver=%d runtime=%d smem_optin=%zu\n", GDN_HARNESS_SHA, pr.name,
                 pr.multiProcessorCount, pr.major, pr.minor, drv, rt, (size_t) pr.sharedMemPerBlockOptin);
     for (const char* e : {"STRATA_GDN_CHUNK", "STRATA_GDN_CHUNKED", "STRATA_GDN_TC", "STRATA_GDN_KEYHEAD", "STRATA_GDN_PIPELINE", "STRATA_GDN_REC_WARP",

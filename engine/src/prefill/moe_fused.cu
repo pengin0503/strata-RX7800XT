@@ -526,6 +526,7 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int2 tl = tb.tiles[t0 + w / NFB];
         const int fb = w % NFB, e = tl.x, row0 = tl.y, nrows = min(kTileRows, tb.off[e + 1] - row0);
+        if (nrows <= 0) continue;
         const uint8_t* blob = b.blob[e - b.e0];
         const int rbase = fb * WROWS;
         if (w != blockIdx.x) __syncthreads();                     // the previous item is done with the buffers
@@ -889,7 +890,7 @@ static int wgp_blocks(int occ) {
             errno = 0;
             char* end = nullptr;
             const long parsed = std::strtol(v, &end, 10);
-            if (errno != ERANGE && end != v && parsed > 0) env = (int) std::min<long>(parsed, 64L);
+            if (errno != ERANGE && end != v && *end == '\0' && parsed > 0) env = (int) std::min<long>(parsed, 64L);
         }
         cached.store(env, std::memory_order_relaxed);
     }
@@ -906,7 +907,7 @@ void init_dev_info(int dev, DevInfo& d) {
 #elif defined(__HIPCC__)
     {   // gfx11 (RDNA3 / RDNA3.5) with this build's code for it: the WMMA kernels
         cudaDeviceProp prop;
-        cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
+        if (cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
         hipFuncAttributes fa{};
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) ||
             hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(expert_w11_kernel<true>)) != hipSuccess) {
@@ -923,9 +924,12 @@ void init_dev_info(int dev, DevInfo& d) {
     }
 #else
     int major = 0, minor = 0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
     d.cc = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);   // STRATA_EMULATE_CC counts (tests)
     // Turing (sm_75): the same kernels with plain copies and m8n8k16 MMAs, opt-in (STRATA_PF_FUSED_SM75=1)
     const bool sm75 = [] {
@@ -959,8 +963,12 @@ void init_dev_info(int dev, DevInfo& d) {
 
 const DevInfo& dev_info() {
     int dev = 0;
-    cudaGetDevice(&dev);
-    const int idx = dev & 31;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        (void) cudaGetLastError();
+        static const DevInfo none{};
+        return none;
+    }
+    const int idx = dev;
     DevInfo& d = g_dev[idx];
     if (g_dev_done[idx].load(std::memory_order_acquire)) return d;
     std::lock_guard<std::mutex> lk(g_mu);
@@ -1050,8 +1058,8 @@ int h11p_pair_group_mode(int n_expert) {
 template<class Id>
 static bool group_impl(const Id* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
                        void* stream) {
-    if (n_expert < 1 || n_expert > 1024) {
-        std::fprintf(stderr, "prefill fused experts: %d experts (the grouping takes 1 to 1024)\n", n_expert);
+    if (n_expert < 1 || n_expert > 1024 || k <= 0) {
+        std::fprintf(stderr, "prefill fused experts: invalid n_expert=%d or k=%d (n_expert 1..1024, k > 0)\n", n_expert, k);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;

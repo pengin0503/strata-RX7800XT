@@ -36,8 +36,12 @@
             fused_router_plan_done = plan.used;
             if (plan.used) strata::dispatch::note("router: Swift T1 resident fused");
         } else if (native_router_batched) {
+            if (w_router->data == nullptr) {
+                err = "verify: router weight has null data";
+                return false;
+            }
             try {
-                if (w_sgi != nullptr)
+                if (w_sgi != nullptr && w_sgi->data != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
                                                              logits_ + tb * NE, NE, N, NE, n,
                                                              (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
@@ -192,6 +196,7 @@
             const WeightRef *wgi = w_sgi != nullptr ? w_sgi : need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                             *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
             if (!wgi || !wsg || !wsu || !wsd) return false;
+            if (wgi->data == nullptr) { err = "verify: shared expert gate input weight has null data"; return false; }
             if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
                 !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
                 return false;

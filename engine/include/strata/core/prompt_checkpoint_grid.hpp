@@ -15,11 +15,13 @@ namespace strata::core {
 /// chunks with a spacing of 16,384 gave checkpoints at 30,824 and 61,648 instead of 30,824, 46,236 and 61,648.)  A chunk
 /// that crosses several grid points still gives one checkpoint.  INT64_MAX: none (spacing off, or past the range).
 inline int64_t next_periodic_checkpoint(int64_t anchor, int64_t done, int64_t every) {
-    constexpr int64_t kNone = std::numeric_limits<int64_t>::max();
+    constexpr int64_t kNone = (std::numeric_limits<int64_t>::max)();
     if (every <= 0 || anchor < 0) return kNone;
-    const int64_t k = done < anchor ? 1 : (done - anchor) / every + 1;
-    if (k > (kNone - anchor) / every) return kNone;
-    return anchor + k * every;
+    const int64_t max_k = (kNone - anchor) / every;
+    if (done < anchor) return max_k >= 1 ? anchor + every : kNone;
+    const int64_t q = (done - anchor) / every;
+    if (q >= max_k) return kNone;
+    return anchor + (q + 1) * every;
 }
 
 }  // namespace strata::core

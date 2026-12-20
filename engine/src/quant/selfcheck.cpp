@@ -9,11 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
-
-#if defined(__AVX512F__)
-#include <immintrin.h>
-#endif
 
 #include "internal.hpp"
 #include "registry.hpp"
@@ -116,19 +113,14 @@ void make_act_into(Type act, int n, Rng& r, int mode, std::vector<uint8_t>& row)
             for (int j = 0; j < QK8_1; ++j) sum += b->qs[j] = q();
             b->d = kH1;
             b->s = fp32_to_fp16((float) sum);
-        } else {
+        } else if (act == Type::Q8_K) {
             block_q8_K* b = blk<block_q8_K>(row, i);
             b->d = 1.0f;
             for (int j = 0; j < QK_K; ++j) b->qs[j] = q();
             for (int g = 0; g < QK_K / 16; ++g) {
-#if defined(__AVX512F__)
-                const __m128i v8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b->qs + g * 16));
-                b->bsums[g] = (int16_t) _mm512_reduce_add_epi32(_mm512_cvtepi8_epi32(v8));
-#else
                 int sum = 0;
                 for (int j = 0; j < 16; ++j) sum += b->qs[g * 16 + j];
                 b->bsums[g] = (int16_t) sum;
-#endif
             }
         }
     }
@@ -257,6 +249,7 @@ bool check_dot(const DotKernel& k, std::string* why) {
         return false;
     }
 
+    if (k.act != Type::Q8_0 && k.act != Type::Q8_1 && k.act != Type::Q8_K) return false;
     const TypeInfo* ti = type_info(k.weight);
     const TypeInfo* ai = type_info(k.act);
     if (ti == nullptr || ai == nullptr || ti->blck <= 0 || ai->blck <= 0) return false;
@@ -381,6 +374,7 @@ bool selfcheck(const DotKernel& k, std::string* why) { return check_dot(k, why);
 bool selfcheck(const ActKernel& k, std::string* why) { return check_act(k, why); }
 
 const DotKernel* checked_dot_kernel(Type w, Arith a) noexcept {
+  try {
     const bool strict_gate = strict_kld_gate_enabled();
     if (strict_gate && is_forbidden_iq2_type(w)) {
         std::fprintf(stderr, "strata: quant fixed-baseline KLD gate rejected forbidden IQ2 type %d\n", (int) w);
@@ -395,9 +389,13 @@ const DotKernel* checked_dot_kernel(Type w, Arith a) noexcept {
         if (cached_verdict(kk, [k](std::string* why) { return check_dot(*k, why); })) return k;
     }
     return nullptr;
+  } catch (...) {
+    return nullptr;
+  }
 }
 
 const ActKernel* checked_act_kernel(Type act, Arith a) noexcept {
+  try {
     const bool strict_gate = strict_kld_gate_enabled();
     const Isa top = best_isa();
     for (int ii = (int) top; ii >= 0; --ii) {
@@ -408,6 +406,9 @@ const ActKernel* checked_act_kernel(Type act, Arith a) noexcept {
         ii = (int) k->isa;   // continue below the failed kernel's level
     }
     return nullptr;
+  } catch (...) {
+    return nullptr;
+  }
 }
 
 }  // namespace strata::quant

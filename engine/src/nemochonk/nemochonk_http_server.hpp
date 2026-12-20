@@ -311,16 +311,22 @@ class MiniJsonParser {
           case 'u': {
             uint32_t cp = 0;
             if (!parse_hex4(cp, err)) return false;
+            if (cp == 0U) return fail(err, "NUL escape not allowed in JSON string");
             if (cp >= 0xD800U && cp <= 0xDBFFU) {
               if (pos_ + 2U <= input_.size() && input_[pos_] == '\\' && input_[pos_ + 1U] == 'u') {
+                const size_t saved_pos = pos_;
                 pos_ += 2U;
                 uint32_t low = 0;
                 if (!parse_hex4(low, err)) return false;
                 if (low >= 0xDC00U && low <= 0xDFFFU) {
                   cp = 0x10000U + (((cp - 0xD800U) << 10U) | (low - 0xDC00U));
+                } else if (low >= 0xD800U && low <= 0xDBFFU) {
+                  pos_ = saved_pos;
+                  cp = 0xFFFDU;
                 } else {
+                  if (low == 0U) return fail(err, "NUL escape not allowed in JSON string");
                   append_utf8(0xFFFDU, out);
-                  cp = (low >= 0xD800U && low <= 0xDFFFU) ? 0xFFFDU : low;
+                  cp = low;
                 }
               } else {
                 cp = 0xFFFDU;
@@ -490,7 +496,9 @@ inline ParsedHeaders parse_headers(std::string_view header_block, size_t max_bod
       if (res.has_content_length && res.content_length != cl) {
         return fail(400, "conflicting duplicate Content-Length headers");
       }
-      if (cl > static_cast<uint64_t>(max_body_bytes)) return fail(413, "request payload exceeds 4 MiB limit");
+      if (cl > static_cast<uint64_t>(max_body_bytes)) {
+        return fail(413, "request payload exceeds " + std::to_string(max_body_bytes) + " byte limit");
+      }
       res.has_content_length = true;
       res.content_length = cl;
     }
@@ -652,7 +660,13 @@ class NemoChonkHttpServer {
       socklen_t cli_len = sizeof(cli_addr);
       const int cli_fd = ::accept(srv_fd, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
       if (cli_fd < 0) {
-        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK &&
+        const int accept_err = errno;
+        if (accept_err == EBADF || accept_err == EINVAL) break;
+        if (accept_err == EMFILE || accept_err == ENFILE) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          continue;
+        }
+        if (accept_err != EINTR && accept_err != EAGAIN && accept_err != EWOULDBLOCK &&
             stop_requested_.load(std::memory_order_acquire)) break;
         continue;
       }
@@ -669,6 +683,7 @@ class NemoChonkHttpServer {
       auto done_flag = std::make_shared<std::atomic<bool>>(false);
       try {
         std::lock_guard<std::mutex> wlock(workers_mutex_);
+        workers_.reserve(workers_.size() + 1U);
         workers_.push_back(WorkerSlot{
             std::thread([this, cli_fd, done_flag]() {
               ScopedFd fd_guard(cli_fd);
@@ -865,14 +880,18 @@ class NemoChonkHttpServer {
       }
 
       const size_t current_body = buf.size() - header_end;
-      if (current_body > cfg_.max_body_bytes) return send_err(413, "request payload exceeds 4 MiB limit");
+      if (current_body > cfg_.max_body_bytes) {
+        return send_err(413, "request payload exceeds " + std::to_string(cfg_.max_body_bytes) + " byte limit");
+      }
       const uint64_t expected_body = parsed_headers.has_content_length ? parsed_headers.content_length : 0ULL;
       if (static_cast<uint64_t>(current_body) >= expected_body) break;
     }
 
     if (!headers_parsed) return send_err(400, "incomplete HTTP request");
     const std::string_view body_view(buf.data() + header_end, buf.size() - header_end);
-    if (body_view.size() > cfg_.max_body_bytes) return send_err(413, "request payload exceeds 4 MiB limit");
+    if (body_view.size() > cfg_.max_body_bytes) {
+      return send_err(413, "request payload exceeds " + std::to_string(cfg_.max_body_bytes) + " byte limit");
+    }
     if (parsed_headers.has_content_length && static_cast<uint64_t>(body_view.size()) != parsed_headers.content_length) {
       return send_err(400, "HTTP body size does not match Content-Length");
     }
@@ -1162,16 +1181,22 @@ class NemoChonkHttpServer {
                                  http_detail::format_sse_chunk(id, created, req.model, build_delta_json(delta), fr)));
       };
 
-      if (callbacks_.chat_stream) {
-        callbacks_.chat_stream(req, emit);
-      } else {
-        const HttpChatResult res = callbacks_.chat_completion ? callbacks_.chat_completion(req) : default_chat_result(req);
-        if (!res.reasoning_content.empty()) { HttpStreamDelta d{}; d.reasoning_content = res.reasoning_content; if (!emit(d)) return; }
-        if (!res.content.empty()) { HttpStreamDelta d{}; d.content = res.content; if (!emit(d)) return; }
-        if (!res.tool_calls.empty()) { HttpStreamDelta d{}; d.tool_calls = res.tool_calls; if (!emit(d)) return; }
-        HttpStreamDelta fin{};
-        fin.finish_reason = (!res.tool_calls.empty() && res.finish_reason == "stop") ? std::string("tool_calls") : res.finish_reason;
-        if (!emit(fin)) return;
+      try {
+        if (callbacks_.chat_stream) {
+          callbacks_.chat_stream(req, emit);
+        } else {
+          const HttpChatResult res = callbacks_.chat_completion ? callbacks_.chat_completion(req) : default_chat_result(req);
+          if (!res.reasoning_content.empty()) { HttpStreamDelta d{}; d.reasoning_content = res.reasoning_content; if (!emit(d)) return; }
+          if (!res.content.empty()) { HttpStreamDelta d{}; d.content = res.content; if (!emit(d)) return; }
+          if (!res.tool_calls.empty()) { HttpStreamDelta d{}; d.tool_calls = res.tool_calls; if (!emit(d)) return; }
+          HttpStreamDelta fin{};
+          fin.finish_reason = (!res.tool_calls.empty() && res.finish_reason == "stop") ? std::string("tool_calls") : res.finish_reason;
+          if (!emit(fin)) return;
+        }
+      } catch (...) {
+        // Headers are already committed as 200 OK text/event-stream; terminate stream cleanly without writing HTTP 500.
+        (void)write_all(fd, "data: [DONE]\n\n");
+        return;
       }
 
       if (!saw_finish && !write_all(fd, http_detail::format_sse_frame(
@@ -1197,7 +1222,9 @@ class NemoChonkHttpServer {
     oss << "},\"finish_reason\":" << http_detail::json_string(finish_reason)
         << "}],\"usage\":{\"prompt_tokens\":" << res.prompt_tokens
         << ",\"completion_tokens\":" << res.completion_tokens
-        << ",\"total_tokens\":" << (res.prompt_tokens + res.completion_tokens) << "}}";
+        << ",\"total_tokens\":"
+        << (static_cast<uint64_t>(res.prompt_tokens) + static_cast<uint64_t>(res.completion_tokens))
+        << "}}";
     (void)write_all(fd, http_detail::build_http_response(200, "application/json", oss.str()));
   }
 #endif

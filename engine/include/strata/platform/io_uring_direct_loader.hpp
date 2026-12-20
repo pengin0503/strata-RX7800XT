@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <limits>
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
@@ -229,7 +230,7 @@ class IoUringDirectLoader {
         const uint64_t aligned_off = align_down(cur_off, kDirectAlignment);
         const size_t head_pad = static_cast<size_t>(cur_off - aligned_off);
         const size_t max_payload = cfg_.staging_buffer_bytes - head_pad;
-        const size_t take = std::min(remaining, max_payload);
+        const size_t take = (std::min)(remaining, max_payload);
         const size_t aligned_len = align_up(head_pad + take, kDirectAlignment);
 
         chunks.push_back(AlignedChunk{
@@ -534,13 +535,13 @@ class IoUringDirectLoader {
       return execute_chunks_pread(chunks, err);
     }
     const size_t max_in_flight =
-        std::min(staging_buffers_.size(), static_cast<size_t>(*sq_ring_entries_));
+        (std::min)(staging_buffers_.size(), static_cast<size_t>(*sq_ring_entries_));
     const uint32_t sq_mask = *sq_ring_mask_;
     const uint32_t cq_mask = *cq_ring_mask_;
 
     size_t cursor = 0U;
     while (cursor < chunks.size()) {
-      const size_t wave_count = std::min(max_in_flight, chunks.size() - cursor);
+      const size_t wave_count = (std::min)(max_in_flight, chunks.size() - cursor);
 
       uint32_t tail = __atomic_load_n(sq_tail_, __ATOMIC_RELAXED);
       for (size_t slot = 0; slot < wave_count; ++slot) {
@@ -582,12 +583,11 @@ class IoUringDirectLoader {
           const int saved_errno = errno;
           // Poison and tear down the ring immediately so the kernel cancels/drains any
           // in-flight DMA before staging_buffers_ can ever be reused or freed.
+          (void)saved_errno;
           ring_poisoned_ = true;
           teardown_io_uring();
           stats_.backend_used = IoBackend::kPreadFallback;
-          set_error(err, "IoUringDirectLoader: io_uring_enter failed: " +
-                             std::string(std::strerror(saved_errno)));
-          return false;
+          return execute_chunks_pread(chunks, err);
         }
 
         uint32_t head = __atomic_load_n(cq_head_, __ATOMIC_RELAXED);
@@ -598,11 +598,13 @@ class IoUringDirectLoader {
           if (slot < wave_count) {
             slot_results[slot] = cqe.res;
             if (cqe.res < 0 && first_error == 0) {
-              first_error = -cqe.res;
+              first_error = (cqe.res == (std::numeric_limits<int32_t>::min)())
+                                ? EIO
+                                : -cqe.res;
             }
+            ++completed;
           }
           ++head;
-          ++completed;
         }
         __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
       }

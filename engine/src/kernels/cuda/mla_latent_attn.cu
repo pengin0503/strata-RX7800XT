@@ -217,45 +217,52 @@ cudaError_t launch_k(Kern k, dim3 g, dim3 b, size_t smem, cudaStream_t st, bool 
 
 // Set max dynamic smem once per (kernel, device) with a lock-free fast path.
 template <typename K>
-void set_smem(K kernel, size_t bytes) {
-    if (bytes <= 48 * 1024) return;
+cudaError_t set_smem(K kernel, size_t bytes) {
+    if (bytes > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        bytes > static_cast<size_t>(dev_info().smem_optin))
+        return cudaErrorInvalidValue;
+    if (bytes <= 48 * 1024) return cudaSuccess;
     struct Entry { const void* key; int dev; };
     static Entry done[128];
     static std::atomic<int> n_done{0};
     static std::mutex mu;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    const cudaError_t dev_err = cudaGetDevice(&dev);
+    if (dev_err != cudaSuccess || dev < 0) {
         (void) cudaGetLastError();
-        return;
+        return dev_err != cudaSuccess ? dev_err : cudaErrorInvalidDevice;
     }
     const void* key = reinterpret_cast<const void*>(kernel);
     int n = n_done.load(std::memory_order_acquire);
-    for (int i = 0; i < n; ++i) if (done[i].key == key && done[i].dev == dev) return;
+    for (int i = 0; i < n; ++i) if (done[i].key == key && done[i].dev == dev) return cudaSuccess;
     std::lock_guard<std::mutex> lk(mu);
     n = n_done.load(std::memory_order_relaxed);
-    for (int i = 0; i < n; ++i) if (done[i].key == key && done[i].dev == dev) return;
+    for (int i = 0; i < n; ++i) if (done[i].key == key && done[i].dev == dev) return cudaSuccess;
     const cudaError_t attr_err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
     if (attr_err != cudaSuccess) {
         (void) cudaGetLastError();
-        return;
+        return attr_err;
     }
     if (n < 128) { done[n] = {key, dev}; n_done.store(n + 1, std::memory_order_release); }
+    return cudaSuccess;
 }
 
 template <int RM, int SR>
 cudaError_t launch_fast(const DevArgs& d, MlaCacheType type, dim3 grid, cudaStream_t st, bool pdl) {
     const size_t sm = fast_smem_bytes(RM);
+    cudaError_t e = cudaSuccess;
     switch (type) {
-        case MlaCacheType::kF32: set_smem(mla_fast_kernel<RM, SR, 0>, sm); return launch_k(mla_fast_kernel<RM, SR, 0>, grid, dim3(kThreads), sm, st, pdl, d);
-        case MlaCacheType::kF16: set_smem(mla_fast_kernel<RM, SR, 1>, sm); return launch_k(mla_fast_kernel<RM, SR, 1>, grid, dim3(kThreads), sm, st, pdl, d);
-        default: set_smem(mla_fast_kernel<RM, SR, 2>, sm); return launch_k(mla_fast_kernel<RM, SR, 2>, grid, dim3(kThreads), sm, st, pdl, d);
+        case MlaCacheType::kF32: e = set_smem(mla_fast_kernel<RM, SR, 0>, sm); return e != cudaSuccess ? e : launch_k(mla_fast_kernel<RM, SR, 0>, grid, dim3(kThreads), sm, st, pdl, d);
+        case MlaCacheType::kF16: e = set_smem(mla_fast_kernel<RM, SR, 1>, sm); return e != cudaSuccess ? e : launch_k(mla_fast_kernel<RM, SR, 1>, grid, dim3(kThreads), sm, st, pdl, d);
+        default: e = set_smem(mla_fast_kernel<RM, SR, 2>, sm); return e != cudaSuccess ? e : launch_k(mla_fast_kernel<RM, SR, 2>, grid, dim3(kThreads), sm, st, pdl, d);
     }
 }
 
 template <int CT, bool SPLIT, int MT>
 cudaError_t launch_tc_t(const DevArgs& d, dim3 grid, cudaStream_t st, bool pdl) {
     const size_t sm = tc_smem_bytes(CT == 1 || (CT == 2 && !SPLIT), MT, SPLIT);
-    set_smem(mla_tc_kernel<CT, SPLIT, MT>, sm);
+    const cudaError_t e = set_smem(mla_tc_kernel<CT, SPLIT, MT>, sm);
+    if (e != cudaSuccess) return e;
     return launch_k(mla_tc_kernel<CT, SPLIT, MT>, grid, dim3(kThreads), sm, st, pdl, d);
 }
 
@@ -270,8 +277,9 @@ cudaError_t launch_tc(const DevArgs& d, MlaCacheType type, bool split, bool mt32
 
 template <int NC>
 cudaError_t launch_generic(const DevArgs& d, dim3 grid, cudaStream_t st, bool pdl) {
-    const size_t sm = (static_cast<size_t>(d.R) * 9 + d.P + 16) * 4;
-    set_smem(mla_generic_kernel<NC>, sm);
+    const size_t sm = (static_cast<size_t>(d.R) * 9 + static_cast<size_t>(d.P) + 16) * 4;
+    const cudaError_t e = set_smem(mla_generic_kernel<NC>, sm);
+    if (e != cudaSuccess) return e;
     return launch_k(mla_generic_kernel<NC>, grid, dim3(kThreads), sm, st, pdl, d);
 }
 
@@ -297,7 +305,8 @@ cudaError_t launch_main(const MlaLatentArgs& a, const Chosen& c, bool direct, bo
     fill_dev(a, c, direct, zero_empty, part, pmd, &d);
     if (c.variant == kVarTcFast || c.variant == kVarTcSplit) return launch_tc(d, a.type, c.variant == kVarTcSplit, c.rm == 32, dim3(a.n_tok, ceil_div(a.n_head, c.rm), c.n_split), st, a.use_pdl);
     if (c.variant == kVarWmma) {
-        set_smem(mla_wmma_kernel, mw_smem_bytes());
+        const cudaError_t e = set_smem(mla_wmma_kernel, mw_smem_bytes());
+        if (e != cudaSuccess) return e;
         return launch_k(mla_wmma_kernel, dim3(a.n_tok, ceil_div(a.n_head, 16), c.n_split), dim3(kThreads), mw_smem_bytes(), st, a.use_pdl, d);
     }
     if (c.variant == kVarFast16) return launch_fast<16, 8>(d, a.type, dim3(a.n_tok, ceil_div(a.n_head, 16), c.n_split), st, a.use_pdl);
@@ -314,13 +323,13 @@ size_t pmd_floats_of(const MlaLatentArgs& a, int ns) { return static_cast<size_t
 
 cudaError_t get_buffers(const MlaLatentArgs& a, int ns, float** part, float** pmd) {
     *part = a.part; *pmd = a.pmd;
-    if (*part && *pmd) return cudaSuccess;
+    if (*part && *pmd) return (aligned16(*part) && aligned16(*pmd)) ? cudaSuccess : cudaErrorInvalidValue;
     const size_t pf = (part_floats_of(a, ns) + 63) & ~size_t(63), mf = pmd_floats_of(a, ns);
-    if (!a.workspace || a.workspace_bytes < (pf + mf) * 4) return cudaErrorInvalidValue;
+    if (!a.workspace || !aligned16(a.workspace) || a.workspace_bytes < (pf + mf) * 4) return cudaErrorInvalidValue;
     float* base = static_cast<float*>(a.workspace);
     if (!*part) *part = base;
     if (!*pmd) *pmd = base + pf;
-    return cudaSuccess;
+    return (aligned16(*part) && aligned16(*pmd)) ? cudaSuccess : cudaErrorInvalidValue;
 }
 
 cudaError_t launch_merge(const MlaLatentArgs& a, const Chosen& c, float* part, float* pmd, cudaStream_t st) {

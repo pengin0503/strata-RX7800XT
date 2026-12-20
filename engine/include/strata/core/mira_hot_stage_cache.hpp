@@ -45,9 +45,10 @@ inline bool parse_u64_strict(const char* v, bool allow_trailing_ws, uint64_t& ou
 inline bool parse_env_double(const char* name, double lo, double hi, bool lo_inclusive, double& out) noexcept {
     const char* v = strata::common::default_env_lookup(name);
     if (v == nullptr || v[0] == '\0') return false;
+    errno = 0;
     char* end = nullptr;
     const double val = std::strtod(v, &end);
-    if (end == v || *end != '\0' || !std::isfinite(val)) return false;
+    if (errno == ERANGE || end == v || *end != '\0' || !std::isfinite(val)) return false;
     if ((lo_inclusive ? (val < lo) : (val <= lo)) || val > hi) return false;
     out = val;
     return true;
@@ -150,26 +151,31 @@ public:
             cfg_.decay_window_steps = 64;
         }
 
-        n_layers_ = n_layers;
-        n_experts_ = n_experts;
-        total_cap_ = total_slots;
-        if (total_slots == 1) {
-            hot_cap_ = 1;
-            stage_cap_ = 0;
-        } else {
+        int32_t hot_cap = 1;
+        int32_t stage_cap = 0;
+        if (total_slots > 1) {
             int32_t hot = static_cast<int32_t>(std::floor(static_cast<double>(total_slots) * cfg_.hot_ratio));
             if (hot < 1) hot = 1;
             if (hot >= total_slots) hot = total_slots - 1;
-            hot_cap_ = hot;
-            stage_cap_ = total_slots - hot_cap_;
+            hot_cap = hot;
+            stage_cap = total_slots - hot_cap;
         }
 
-        slots_.assign(static_cast<size_t>(total_cap_), SlotEntry{});
-        for (int32_t i = 0; i < total_cap_; ++i) {
-            slots_[static_cast<size_t>(i)].partition =
-                (i < hot_cap_) ? MiraPartition::kHot : MiraPartition::kStage;
+        const size_t total_experts = static_cast<size_t>(n_layers) * static_cast<size_t>(n_experts);
+        std::vector<SlotEntry> new_slots(static_cast<size_t>(total_slots), SlotEntry{});
+        for (int32_t i = 0; i < total_slots; ++i) {
+            new_slots[static_cast<size_t>(i)].partition =
+                (i < hot_cap) ? MiraPartition::kHot : MiraPartition::kStage;
         }
-        residency_.assign(static_cast<size_t>(n_layers_ * n_experts_), -1);
+        std::vector<int32_t> new_residency(total_experts, -1);
+
+        n_layers_ = n_layers;
+        n_experts_ = n_experts;
+        total_cap_ = total_slots;
+        hot_cap_ = hot_cap;
+        stage_cap_ = stage_cap;
+        slots_.swap(new_slots);
+        residency_.swap(new_residency);
         return true;
     }
 
@@ -436,7 +442,7 @@ inline PerLayerHeterogeneousBudget compute_per_layer_heterogeneous_budget(
     uint64_t align_bytes = 256ULL,
     uint64_t guard_bytes = 0ULL) {
     PerLayerHeterogeneousBudget b;
-    const size_t n = std::min(layer_expert_bytes.size(), layer_slot_counts.size());
+    const size_t n = (std::min)(layer_expert_bytes.size(), layer_slot_counts.size());
     b.n_layers = static_cast<int64_t>(n);
     b.layer_bytes.assign(n, 0ULL);
 
@@ -452,7 +458,9 @@ inline PerLayerHeterogeneousBudget compute_per_layer_heterogeneous_budget(
         const uint64_t lbytes = sota_common::saturating_mul_u64(stride, slots);
         b.layer_bytes[l] = lbytes;
         b.exact_bytes = sota_common::saturating_add_u64(b.exact_bytes, lbytes);
-        b.total_slots += static_cast<int64_t>(slots);
+        const int64_t max_i64 = (std::numeric_limits<int64_t>::max)();
+        const int64_t add_slots = (slots > static_cast<uint64_t>(max_i64)) ? max_i64 : static_cast<int64_t>(slots);
+        b.total_slots = (b.total_slots > max_i64 - add_slots) ? max_i64 : (b.total_slots + add_slots);
         if (stride > max_stride) max_stride = stride;
         if (raw < min_raw) min_raw = raw;
         if (raw > max_raw) max_raw = raw;
@@ -514,7 +522,7 @@ inline std::vector<int64_t> plan_per_layer_slots_for_budget(
     }
     if (round_cost == 0ULL) return counts;
 
-    const uint64_t full_rounds = std::min<uint64_t>(
+    const uint64_t full_rounds = (std::min)(
         static_cast<uint64_t>(n_experts_per_layer), vram_budget_bytes / round_cost);
     uint64_t remaining = vram_budget_bytes - full_rounds * round_cost;
     for (size_t l = 0; l < n; ++l) {
@@ -579,23 +587,26 @@ inline SysfsVramInfo query_linux_amdgpu_sysfs_vram(
     uint64_t min_dgpu_total_bytes = kSysfsDiscreteGpuMinTotalBytes) noexcept {
     SysfsVramInfo best;
     if (drm_root == nullptr || drm_root[0] == '\0') return best;
+    try {
+        const std::string root(drm_root);
+        for (int card = 0; card < 16; ++card) {
+            const std::string base = root + "/card" + std::to_string(card) + "/device/";
+            uint64_t total = 0;
+            uint64_t used = 0;
+            if (!detail::read_sysfs_u64_file(base + "mem_info_vram_total", total)) continue;
+            if (total < min_dgpu_total_bytes) continue;   // Skip Ryzen iGPU / small carveouts
+            if (!detail::read_sysfs_u64_file(base + "mem_info_vram_used", used)) continue;
+            if (used > total) used = total;
 
-    const std::string root(drm_root);
-    for (int card = 0; card < 16; ++card) {
-        const std::string base = root + "/card" + std::to_string(card) + "/device/";
-        uint64_t total = 0;
-        uint64_t used = 0;
-        if (!detail::read_sysfs_u64_file(base + "mem_info_vram_total", total)) continue;
-        if (total < min_dgpu_total_bytes) continue;   // Skip Ryzen iGPU / small carveouts
-        if (!detail::read_sysfs_u64_file(base + "mem_info_vram_used", used)) continue;
-        if (used > total) used = total;
-
-        if (!best.ok || total > best.total_bytes) {
-            best.ok = true;
-            best.used_bytes = used;
-            best.total_bytes = total;
-            best.card_index = card;
+            if (!best.ok || total > best.total_bytes) {
+                best.ok = true;
+                best.used_bytes = used;
+                best.total_bytes = total;
+                best.card_index = card;
+            }
         }
+    } catch (...) {
+        return SysfsVramInfo{};
     }
     return best;
 }

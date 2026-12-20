@@ -18,6 +18,14 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 namespace strata::core {
@@ -277,7 +285,7 @@ bool scan_levels(const std::vector<fs::path>& dirs, const char* const* limit_nam
         }
         out.any_files = true;
         const CacheCredit credit = reclaimable_cache(dirs[i], current.n, v1, scratch);
-        if (i == 0) { out.root_current = current.n; out.root_credit = credit.inactive; }
+        if (!out.root_current) { out.root_current = current.n; out.root_credit = credit.inactive; }
         for (size_t k = 0; k < n_limits; ++k) {
             const Value& v = limits[k];
             if (v.kind != Value::number) continue;
@@ -523,8 +531,10 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
     scratch.reserve(4096);
     std::optional<uint64_t> available, total;
     if (!read_meminfo_avail_total(paths.meminfo, available, total, scratch)) return {};
-    if (const uint64_t arc = zfs_arc_reclaimable_bytes_with_scratch(paths.zfs_arcstats, scratch); arc > 0)   // #5519: the ZFS ARC gives its share back
+    if (const uint64_t arc = zfs_arc_reclaimable_bytes_with_scratch(paths.zfs_arcstats, scratch); arc > 0) { // #5519: the ZFS ARC gives its share back
         available = sat_add(*available, arc);
+        if (total && *available > *total) available = *total;
+    }
     CgroupScan cg;
     if (!scan_cgroups(paths, cg, scratch)) {
         // Without an operator cap the cgroup files are only an extra: the guard falls back to MemAvailable alone (what
@@ -546,8 +556,35 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
 }
 
 std::optional<HostMemoryReading> sample_host_memory() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (!::GlobalMemoryStatusEx(&ms)) return {};
+    const uint64_t total = static_cast<uint64_t>(ms.ullTotalPhys);
+    const uint64_t avail = static_cast<uint64_t>(ms.ullAvailPhys);
+    const uint64_t used = sat_sub(total, avail);
+    const uint64_t explicit_limit = memory_limit_bytes();
+    HostMemoryReading out{};
+    out.available = avail;
+    out.source = MemorySource::meminfo;
+    out.limit = total;
+    out.current = used;
+    out.credit = 0;
+    out.mem_available = avail;
+    if (explicit_limit != 0) {
+        const uint64_t cap_avail = sat_sub(explicit_limit, used);
+        if (cap_avail < out.available) {
+            out.available = cap_avail;
+            out.source = MemorySource::flag;
+            out.limit = explicit_limit;
+            out.current = used;
+        }
+    }
+    return out;
+#else
     // Ubuntu/Linux: /proc/meminfo MemAvailable counts only free + reclaimable RAM (never swap: 0 B SSD write invariant).
     return sample_host_memory(MemoryProbePaths{}, memory_limit_bytes());
+#endif
 }
 
 std::optional<uint64_t> available_host_bytes() {

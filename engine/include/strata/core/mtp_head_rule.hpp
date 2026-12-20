@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -52,11 +53,10 @@ constexpr int64_t mtp_draft_head_row_cap(int64_t head_row_bytes, int64_t n_embd,
     int64_t q4_row = 0;
     if (q4_head && n_embd > 0 && (n_embd % 32) == 0) {
         const int64_t blocks = n_embd / 32;
-        if (blocks <= std::numeric_limits<int64_t>::max() / 18) {
-            q4_row = blocks * 18;
-        }
+        constexpr int64_t kMaxI64 = (std::numeric_limits<int64_t>::max)();
+        q4_row = (blocks <= kMaxI64 / 18) ? (blocks * 18) : kMaxI64;
     }
-    return std::max(clamped_head, q4_row);
+    return (std::max)(clamped_head, q4_row);
 }
 
 /// Overflow-safe total byte size for an MTP draft head subset buffer of `n_subset_rows`.
@@ -67,7 +67,7 @@ constexpr uint64_t mtp_draft_head_total_bytes(int64_t head_row_bytes, int64_t n_
     if (row_cap <= 0) return 0u;
     const uint64_t r = static_cast<uint64_t>(row_cap);
     const uint64_t n = static_cast<uint64_t>(n_subset_rows);
-    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    constexpr uint64_t kMax = (std::numeric_limits<uint64_t>::max)();
     return (r > kMax / n) ? kMax : (r * n);
 }
 

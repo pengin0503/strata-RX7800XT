@@ -147,7 +147,7 @@ double host_gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
     z ^= z >> 31;
-    const double u = ((double) (z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    const double u = (double) ((z >> 11) | 1ull) * (1.0 / 9007199254740992.0);
     return -std::log(u);
 }
 

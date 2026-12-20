@@ -107,8 +107,8 @@ class ScopedFile {
   }
 
   static ScopedFile open_read(const std::string& path, std::string* err = nullptr) {
-    if (path.empty()) {
-      if (err) *err = "empty file path";
+    if (path.empty() || path.find('\0') != std::string::npos) {
+      if (err) *err = "empty or NUL-containing file path";
       return ScopedFile{};
     }
     std::FILE* fp = std::fopen(path.c_str(), "rb");
@@ -334,6 +334,7 @@ struct TensorExtent {
   std::vector<uint64_t> shape;
   uint64_t data_offset = 0;
   uint64_t data_size = 0;
+  bool has_data_size = false;
 };
 
 struct TensorValidationResult {
@@ -378,7 +379,8 @@ inline std::optional<uint64_t> primitive_dtype_bytes(std::string_view dtype) {
 
 inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
                                                      const QuantCodecRegistry& reg,
-                                                     uint64_t payload_size_bytes) {
+                                                     uint64_t payload_size_bytes,
+                                                     bool check_payload_bounds = false) {
   TensorValidationResult res{};
   if (t.name.empty()) {
     res.error = "tensor has empty name";
@@ -421,7 +423,8 @@ inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
     }
   }
 
-  const uint64_t effective_size = (t.data_size > 0) ? t.data_size : res.expected_min_bytes;
+  const uint64_t effective_size =
+      (t.has_data_size || t.data_size > 0) ? t.data_size : res.expected_min_bytes;
   if (effective_size < res.expected_min_bytes) {
     res.error = "tensor byte size smaller than expected minimum for " + t.name;
     return res;
@@ -434,7 +437,7 @@ inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
     return res;
   }
 
-  if (payload_size_bytes > 0 && res.end_offset > payload_size_bytes) {
+  if ((check_payload_bounds || payload_size_bytes > 0) && res.end_offset > payload_size_bytes) {
     res.error = "tensor end offset exceeds payload size for " + t.name;
     return res;
   }
@@ -576,24 +579,64 @@ class MiniJsonParser {
           case 'r': out.push_back('\r'); break;
           case 't': out.push_back('\t'); break;
           case 'u': {
-            if (pos_ + 4 > src_.size()) {
-              if (err) *err = "truncated unicode escape in JSON string";
-              return false;
-            }
-            // Keep ASCIIBMP codepoints safely, replace non-ASCII with '?'
-            uint32_t cp = 0;
-            for (size_t i = 0; i < 4; ++i) {
-              const char h = src_[pos_++];
-              cp <<= 4;
-              if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
-              else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(10 + (h - 'a'));
-              else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(10 + (h - 'A'));
-              else {
-                if (err) *err = "invalid hex digit in JSON unicode escape";
+            auto parse_u16 = [&](uint32_t& u) -> bool {
+              if (pos_ + 4 > src_.size()) {
+                if (err) *err = "truncated unicode escape in JSON string";
                 return false;
               }
+              u = 0U;
+              for (size_t i = 0; i < 4; ++i) {
+                const char h = src_[pos_++];
+                u <<= 4;
+                if (h >= '0' && h <= '9') u |= static_cast<uint32_t>(h - '0');
+                else if (h >= 'a' && h <= 'f') u |= static_cast<uint32_t>(10 + (h - 'a'));
+                else if (h >= 'A' && h <= 'F') u |= static_cast<uint32_t>(10 + (h - 'A'));
+                else {
+                  if (err) *err = "invalid hex digit in JSON unicode escape";
+                  return false;
+                }
+              }
+              return true;
+            };
+            uint32_t cp = 0U;
+            if (!parse_u16(cp)) return false;
+            if (cp >= 0xDC00U && cp <= 0xDFFFU) {
+              if (err) *err = "unpaired low surrogate in JSON string";
+              return false;
             }
-            out.push_back((cp < 0x80U) ? static_cast<char>(cp) : '?');
+            if (cp >= 0xD800U && cp <= 0xDBFFU) {
+              if (pos_ + 2 > src_.size() || src_[pos_] != '\\' || src_[pos_ + 1] != 'u') {
+                if (err) *err = "unpaired high surrogate in JSON string";
+                return false;
+              }
+              pos_ += 2;
+              uint32_t low = 0U;
+              if (!parse_u16(low)) return false;
+              if (low < 0xDC00U || low > 0xDFFFU) {
+                if (err) *err = "invalid low surrogate in JSON string";
+                return false;
+              }
+              cp = 0x10000U + (((cp - 0xD800U) << 10) | (low - 0xDC00U));
+            }
+            if (cp == 0U) {
+              if (err) *err = "NUL escape not allowed in JSON string";
+              return false;
+            }
+            if (cp < 0x80U) {
+              out.push_back(static_cast<char>(cp));
+            } else if (cp < 0x800U) {
+              out.push_back(static_cast<char>(0xC0U | (cp >> 6)));
+              out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+            } else if (cp < 0x10000U) {
+              out.push_back(static_cast<char>(0xE0U | (cp >> 12)));
+              out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+              out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+            } else {
+              out.push_back(static_cast<char>(0xF0U | (cp >> 18)));
+              out.push_back(static_cast<char>(0x80U | ((cp >> 12) & 0x3FU)));
+              out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+              out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+            }
             break;
           }
           default:
@@ -601,6 +644,10 @@ class MiniJsonParser {
             return false;
         }
       } else {
+        if (static_cast<unsigned char>(c) < 0x20U) {
+          if (err) *err = "unescaped control character in JSON string";
+          return false;
+        }
         out.push_back(c);
       }
     }
@@ -615,7 +662,15 @@ class MiniJsonParser {
       if (err) *err = "invalid JSON number";
       return false;
     }
-    while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
+    if (src_[pos_] == '0') {
+      ++pos_;
+      if (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') {
+        if (err) *err = "leading zero not allowed in JSON number";
+        return false;
+      }
+    } else {
+      while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
+    }
     if (pos_ < src_.size() && src_[pos_] == '.') {
       ++pos_;
       if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9') {
@@ -686,7 +741,10 @@ class MiniJsonParser {
       ++pos_;
       JsonValue val;
       if (!parse_value(val, depth, err)) return false;
-      out.obj_val.emplace(std::move(key), std::move(val));
+      if (!out.obj_val.emplace(std::move(key), std::move(val)).second) {
+        if (err) *err = "duplicate key in JSON object";
+        return false;
+      }
       skip_ws();
       if (pos_ < src_.size() && src_[pos_] == ',') {
         ++pos_;
@@ -878,7 +936,11 @@ inline bool parse_safetensors_index_json(std::string_view json_text,
     return false;
   }
   for (const auto& [tname, sval] : wm->obj_val) {
-    if (sval.kind != detail::JsonValue::Kind::String || sval.str_val.empty()) {
+    if (sval.kind != detail::JsonValue::Kind::String || sval.str_val.empty() ||
+        sval.str_val == "." || sval.str_val == ".." ||
+        sval.str_val.find('\0') != std::string::npos ||
+        sval.str_val.find('/') != std::string::npos ||
+        sval.str_val.find('\\') != std::string::npos) {
       if (err) *err = "invalid shard filename in weight_map for tensor: " + tname;
       return false;
     }
@@ -987,7 +1049,23 @@ inline bool parse_safetensors_file_header(const std::string& path,
     }
     ext.data_offset = start_off;
     ext.data_size = end_off - start_off;
+    ext.has_data_size = true;
     out_tensors.push_back(std::move(ext));
+  }
+  std::vector<std::pair<uint64_t, uint64_t>> spans;
+  spans.reserve(out_tensors.size());
+  for (const auto& t : out_tensors) {
+    if (t.data_size > 0U) {
+      spans.emplace_back(t.data_offset, t.data_offset + t.data_size);
+    }
+  }
+  std::sort(spans.begin(), spans.end());
+  for (size_t i = 1U; i < spans.size(); ++i) {
+    if (spans[i].first < spans[i - 1U].second) {
+      if (err) *err = "overlapping tensor data_offsets in safetensors header";
+      out_tensors.clear();
+      return false;
+    }
   }
   return true;
 }
@@ -1095,6 +1173,11 @@ inline MistralCheckpointValidationResult inspect_mistral_checkpoint_dir(
     TrunkScaleMode requested_scale_mode = TrunkScaleMode::E4M3GridRoundOnly,
     size_t max_json_bytes = 64ULL * 1024ULL * 1024ULL) {
   MistralCheckpointValidationResult res{};
+  if (dir_path.empty() || dir_path.find('\0') != std::string::npos) {
+    res.errors.push_back("empty or invalid checkpoint directory path");
+    res.valid = false;
+    return res;
+  }
   const std::string base =
       (!dir_path.empty() && dir_path.back() == '/') ? dir_path : (dir_path + "/");
 
@@ -1346,9 +1429,16 @@ inline GgufValidationResult validate_gguf_metadata(
   }
 
   std::set<std::string> codec_set;
+  std::set<std::string> seen_names;
+  std::vector<std::pair<uint64_t, uint64_t>> tensor_spans;
+  tensor_spans.reserve(meta.tensors.size());
   bool total_ovf = false;
 
   for (const auto& t : meta.tensors) {
+    if (!seen_names.insert(t.name).second) {
+      res.errors.push_back("duplicate GGUF tensor name: " + t.name);
+      continue;
+    }
     std::string codec = t.codec_name;
     if (codec.empty()) {
       auto mapped = mapper.resolve(t.ggml_type_id);
@@ -1367,10 +1457,15 @@ inline GgufValidationResult validate_gguf_metadata(
     ext.data_offset = t.offset;
     ext.data_size = t.declared_bytes;
 
-    const TensorValidationResult tv = validate_tensor_extent(ext, reg, meta.tensor_data_size);
+    const TensorValidationResult tv =
+        validate_tensor_extent(ext, reg, meta.tensor_data_size, /*check_payload_bounds=*/true);
     if (!tv.valid) {
       res.errors.push_back(tv.error);
       continue;
+    }
+
+    if (tv.end_offset > t.offset) {
+      tensor_spans.emplace_back(t.offset, tv.end_offset);
     }
 
     ++res.validated_tensors;
@@ -1382,6 +1477,13 @@ inline GgufValidationResult validate_gguf_metadata(
     res.total_tensor_bytes = checked_add_u64(res.total_tensor_bytes, sz, &total_ovf);
     if (total_ovf) {
       res.errors.push_back("total GGUF tensor bytes overflowed u64");
+      break;
+    }
+  }
+  std::sort(tensor_spans.begin(), tensor_spans.end());
+  for (size_t i = 1U; i < tensor_spans.size(); ++i) {
+    if (tensor_spans[i].first < tensor_spans[i - 1U].second) {
+      res.errors.push_back("overlapping GGUF tensor data ranges");
       break;
     }
   }
@@ -1601,7 +1703,8 @@ inline bool parse_gguf_file_header(const std::string& path,
   uint64_t data_start = cursor.pos();
   if (!strata::common::align_up_u64_checked(data_start, data_align, data_start) ||
       data_start > total_file_size) {
-    data_start = total_file_size;
+    if (err) *err = "GGUF aligned tensor data start exceeds file size";
+    return false;
   }
   out.tensor_data_size = total_file_size - data_start;
   return true;

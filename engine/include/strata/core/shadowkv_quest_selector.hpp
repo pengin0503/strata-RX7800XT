@@ -32,7 +32,8 @@ inline bool is_finite_vec(const float* data, std::size_t n) noexcept {
 }  // namespace shadowkv_quest_detail
 
 inline bool shadowkv_quest_enabled() noexcept {
-  return sota_common::env_flag_enabled(kShadowKvQuestEnvVar);
+  return !sota_common::runtime_invariants_violated() &&
+         sota_common::env_flag_enabled(kShadowKvQuestEnvVar);
 }
 
 inline bool shadowkv_dynamic_demotion_enabled() noexcept {
@@ -61,7 +62,7 @@ class QuestPageIndex {
     const std::size_t pages_sz = static_cast<std::size_t>(expected_pages);
     const std::size_t dim_sz = static_cast<std::size_t>(head_dim_);
     if (pages_sz > kMaxReservePages) return;
-    const std::size_t max_elems = std::min(k_min_.max_size(), k_max_.max_size());
+    const std::size_t max_elems = (std::min)(k_min_.max_size(), k_max_.max_size());
     if (pages_sz > max_elems / dim_sz || pages_sz > page_token_counts_.max_size()) return;
     const std::size_t elems = pages_sz * dim_sz;
     if (elems > kMaxReserveBytes / sizeof(float)) return;
@@ -82,7 +83,7 @@ class QuestPageIndex {
         return false;
       }
       const std::size_t offset = k_min_.size();
-      const std::size_t max_elems = std::min(k_min_.max_size(), k_max_.max_size());
+      const std::size_t max_elems = (std::min)(k_min_.max_size(), k_max_.max_size());
       if (dim > max_elems - offset) return false;
       const std::size_t new_elems = offset + dim;
       k_min_.reserve(new_elems);
@@ -265,7 +266,7 @@ class ShadowKvSparseSelector {
       return result;
     }
 
-    uint32_t effective_budget = std::min(cfg_.top_k_pages, total_pages);
+    uint32_t effective_budget = (std::min)(cfg_.top_k_pages, total_pages);
     if (cfg_.max_transfer_bytes > 0 && result.bytes_per_v_page > 0) {
       const uint64_t byte_capped = cfg_.max_transfer_bytes / result.bytes_per_v_page;
       if (byte_capped < static_cast<uint64_t>(effective_budget)) {
@@ -280,7 +281,7 @@ class ShadowKvSparseSelector {
       return result;
     }
 
-    const uint32_t sink_end = std::min(cfg_.sink_pages, total_pages);
+    const uint32_t sink_end = (std::min)(cfg_.sink_pages, total_pages);
     const uint32_t recent_begin = (cfg_.recent_pages >= total_pages) ? 0u : (total_pages - cfg_.recent_pages);
 
     std::vector<uint8_t> is_pinned(total_pages, 0);
@@ -308,9 +309,10 @@ class ShadowKvSparseSelector {
     }
 
     std::vector<float> all_scores;
-    if (query_ok) index.score_all_pages(query, dim, all_scores);
+    const bool scored = query_ok && index.score_all_pages(query, dim, all_scores) &&
+                        all_scores.size() == total_pages;
 
-    if (query_ok && chosen_ids.size() < effective_budget) {
+    if (scored && chosen_ids.size() < effective_budget) {
       const uint32_t dynamic_slots = effective_budget - static_cast<uint32_t>(chosen_ids.size());
       struct ScoredPage {
         float score;
@@ -321,7 +323,7 @@ class ShadowKvSparseSelector {
       for (uint32_t p = 0; p < total_pages; ++p) {
         if (!is_pinned[p]) candidates.push_back(ScoredPage{all_scores[p], p});
       }
-      const std::size_t take = std::min<std::size_t>(dynamic_slots, candidates.size());
+      const std::size_t take = (std::min<std::size_t>)(dynamic_slots, candidates.size());
       if (take > 0) {
         auto cmp = [](const ScoredPage& a, const ScoredPage& b) noexcept {
           return (a.score != b.score) ? (a.score > b.score) : (a.page_id < b.page_id);
@@ -373,9 +375,9 @@ class ShadowKvSparseSelector {
 
     dense.selected_page_ids.resize(total_pages);
     for (uint32_t p = 0; p < total_pages; ++p) dense.selected_page_ids[p] = p;
-    if (query_ok && total_pages > 0) {
-      index.score_all_pages(query, dim, dense.selected_scores);
-    } else {
+    if (!query_ok || total_pages == 0 ||
+        !index.score_all_pages(query, dim, dense.selected_scores) ||
+        dense.selected_scores.size() != total_pages) {
       dense.selected_scores.assign(total_pages, 0.0f);
     }
     finalize_budget_metrics(dense);
@@ -430,8 +432,8 @@ inline ShadowKvHotColdTransition plan_shadowkv_hot_cold_transitions(
   }
 
   const auto& cfg = selector.config();
-  const uint32_t budget = std::min(hot_page_budget, total_pages);
-  const uint32_t sink_end = std::min(cfg.sink_pages, total_pages);
+  const uint32_t budget = (std::min)(hot_page_budget, total_pages);
+  const uint32_t sink_end = (std::min)(cfg.sink_pages, total_pages);
   const uint32_t recent_begin = (cfg.recent_pages >= total_pages) ? 0u : (total_pages - cfg.recent_pages);
 
   std::vector<float> scores;
@@ -469,7 +471,7 @@ inline ShadowKvHotColdTransition plan_shadowkv_hot_cold_transitions(
       if (a.score != b.score) return a.score > b.score;
       return a.pid < b.pid;
     };
-    const std::size_t need = std::min<std::size_t>(budget - hot_used, cands.size());
+    const std::size_t need = (std::min<std::size_t>)(budget - hot_used, cands.size());
     if (need < cands.size()) {
       std::nth_element(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(need), cands.end(), cand_better);
       cands.resize(need);

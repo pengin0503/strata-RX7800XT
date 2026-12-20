@@ -357,9 +357,9 @@ STRATA_HYB_D h16_v wmma_acc_to_b(f8_v x, WmmaPermSel sel) noexcept {
 
 /// Loads 16 contiguous FP16 elements (32 B, 16-byte aligned) from LDS into a WMMA fragment.
 STRATA_HYB_D h16_v lds_load_h16(const f16_t* p) noexcept {
-    const uint4 a = *reinterpret_cast<const uint4*>(p);
-    const uint4 b = *reinterpret_cast<const uint4*>(p + 8);
-    const uint4 ab[2] = {a, b};
+    uint4 ab[2];
+    __builtin_memcpy(&ab[0], p, sizeof(uint4));
+    __builtin_memcpy(&ab[1], p + 8, sizeof(uint4));
     return __builtin_bit_cast(h16_v, ab);
 }
 
@@ -419,7 +419,7 @@ template <int Off, bool ZeroOutOfBounds = false>
 STRATA_HYB_D int32_t wave32_dpp_xor_i32(int32_t v) noexcept {
     static_assert(Off == 1 || Off == 2 || Off == 4 || Off == 8 || Off == 16,
                   "wave32_dpp_xor_i32 requires power-of-two offset in {1,2,4,8,16}");
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
     if constexpr (ZeroOutOfBounds) {
         if constexpr (Off == 16) {
             return static_cast<int32_t>(
@@ -478,7 +478,7 @@ STRATA_HYB_D float wave_max_f32(float v) noexcept {
 
 template <int Width = kWaveSize>
 STRATA_HYB_D float wave_inclusive_prefix_sum_f32(float v, int lane) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
     if constexpr (Width >= 2) {
         const float t = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int32_t, v), 0x111, 0xF, 0xF, true));
         if constexpr (Width < 16) { if ((lane & (Width - 1)) >= 1) v += t; } else { v += t; }
@@ -905,11 +905,13 @@ struct Gfx1101BlockIndexerTraits {
             }
         }
 
-        const int32_t k_l1 = hw::wave_sum_i32<kActiveLanes>(k_l1_lane);
+        // Reduce across full wave width so non-power-of-two kActiveLanes (e.g. IdxDim=96 -> 24)
+        // includes lanes 16..23; inactive lanes >= kActiveLanes hold 0.
+        const int32_t k_l1 = hw::wave_sum_i32<hw::kWaveSize>(k_l1_lane);
         float sc = HeadAggPolicy::init();
 #pragma unroll
         for (int h = 0; h < IdxHeads; ++h) {
-            const int32_t h_sum = hw::wave_sum_i32<kActiveLanes>(acc[h]);
+            const int32_t h_sum = hw::wave_sum_i32<hw::kWaveSize>(acc[h]);
             const float d = static_cast<float>(h_sum) * (s_q.scale[h] * s_k);
             sc = HeadAggPolicy::accumulate(sc, d, s_q.head_weight[h]);
         }
@@ -937,10 +939,12 @@ struct Gfx1101BlockIndexerTraits {
 #pragma unroll
             for (int it = 0; it < kDot4Iters; ++it) {
                 const int base = (it * kActiveLanes + lane) * 4;
-                const float4 kv = *reinterpret_cast<const float4*>(k_fp32_row + base);
+                float4 kv;
+                __builtin_memcpy(&kv, k_fp32_row + base, sizeof(float4));
 #pragma unroll
                 for (int h = 0; h < IdxHeads; ++h) {
-                    const float4 qv = *reinterpret_cast<const float4*>(q_fp32_lds + h * IdxDim + base);
+                    float4 qv;
+                    __builtin_memcpy(&qv, q_fp32_lds + h * IdxDim + base, sizeof(float4));
                     acc[h] = fmaf(qv.x, kv.x, acc[h]);
                     acc[h] = fmaf(qv.y, kv.y, acc[h]);
                     acc[h] = fmaf(qv.z, kv.z, acc[h]);
@@ -952,7 +956,7 @@ struct Gfx1101BlockIndexerTraits {
         float sc = HeadAggPolicy::init();
 #pragma unroll
         for (int h = 0; h < IdxHeads; ++h) {
-            const float d = hw::wave_sum_f32<kActiveLanes>(acc[h]);
+            const float d = hw::wave_sum_f32<hw::kWaveSize>(acc[h]);
             const float w = (head_weights != nullptr) ? head_weights[h] : 1.0f;
             sc = HeadAggPolicy::accumulate(sc, d, w);
         }

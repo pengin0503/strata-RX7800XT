@@ -353,8 +353,8 @@ bool CpuNemoChonkBackend::rmsnorm(const float* x,
     const float v = sanitize_f32(x[i]);
     sum_sq += static_cast<double>(v) * static_cast<double>(v);
   }
-  const float mean_sq = static_cast<float>(sum_sq / static_cast<double>(n));
-  const float inv_rms = 1.0f / std::sqrt(mean_sq + safe_eps);
+  const double mean_sq = sum_sq / static_cast<double>(n);
+  const float inv_rms = static_cast<float>(1.0 / std::sqrt(mean_sq + static_cast<double>(safe_eps)));
   for (uint32_t i = 0U; i < n; ++i) {
     const float w = (weight != nullptr) ? sanitize_f32(weight[i]) : 1.0f;
     out[i] = sanitize_f32(sanitize_f32(x[i]) * inv_rms * w);
@@ -502,8 +502,8 @@ bool CpuNemoChonkBackend::gdp_linear_step(uint32_t gdp_layer_idx,
     }
 
     // Mamba-2 RMSNorm + SiLU output gate
-    const float inv_rms =
-        1.0f / std::sqrt(static_cast<float>(sum_sq / static_cast<double>(v_dim)) + safe_eps);
+    const float inv_rms = static_cast<float>(
+        1.0 / std::sqrt((sum_sq / static_cast<double>(v_dim)) + static_cast<double>(safe_eps)));
     const float* zh = scratch_z_gate_.data() + static_cast<size_t>(h) * v_dim;
     float* out_h = scratch_gdp_heads_.data() + static_cast<size_t>(h) * v_dim;
     for (uint32_t v = 0U; v < v_dim; ++v) {
@@ -875,12 +875,16 @@ bool CpuNemoChonkBackend::lm_head_logits(const float* hidden_in,
   if (!initialized_ || !hidden_in || !lm_head_weight || !logits_out) return false;
   const uint32_t eff_vocab = (vocab_size != 0U) ? vocab_size : dims_.vocab_size;
   if (eff_vocab == 0U) return false;
+  std::less<const void*> ptr_lt{};
+  if (ptr_lt(hidden_in, logits_out + eff_vocab) && ptr_lt(logits_out, hidden_in + dims_.dim)) {
+    return false;
+  }
   gemv_f32(lm_head_weight, hidden_in, logits_out, eff_vocab, dims_.dim, lm_head_bias);
   return true;
 }
 
 bool CpuNemoChonkBackend::snapshot_state(NemoChonkStateSnapshot& out) const {
-  if (!initialized_) return false;
+  if (!initialized_ || !opts_.fp8_dsa_kv) return false;
   out.valid = false;
   out.seq_len = seq_len_;
   out.state_epoch = state_epoch_;
@@ -928,7 +932,8 @@ bool CpuNemoChonkBackend::snapshot_state(NemoChonkStateSnapshot& out) const {
 }
 
 bool CpuNemoChonkBackend::restore_state(const NemoChonkStateSnapshot& snap) {
-  if (!initialized_ || !snap.valid) return false;
+  if (!initialized_ || !opts_.fp8_dsa_kv || !snap.valid) return false;
+  if (snap.seq_len > max_ctx_) return false;
   if (snap.gdp_conv_states.size() != gdp_states_.size() ||
       snap.gdp_recurrent_states.size() != gdp_states_.size() ||
       snap.dsa_layer_seq_lens.size() != dsa_kv_.size() ||

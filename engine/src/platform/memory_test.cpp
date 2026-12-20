@@ -116,9 +116,14 @@ int main() {
     int fail = (lock_refused ? 0 : !(r.ok && r.locked_bytes == bytes)) | fail_keeps;
 #if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS pmc{};
-    GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);
-    std::printf("working set %llu MiB\n", (unsigned long long) (pmc.WorkingSetSize >> 20));
-    fail |= pmc.WorkingSetSize < bytes;
+    pmc.cb = sizeof pmc;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) {
+        std::printf("GetProcessMemoryInfo failed\n");
+        fail = 1;
+    } else {
+        std::printf("working set %llu MiB\n", (unsigned long long) (pmc.WorkingSetSize >> 20));
+        fail |= pmc.WorkingSetSize < bytes;
+    }
 #endif
     strata::platform::unlock_resident(p, bytes);
     std::free(p);

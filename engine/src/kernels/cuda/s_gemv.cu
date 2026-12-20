@@ -340,6 +340,14 @@ void s_gemv_split_impl(const uint16_t* x, const uint8_t* codes, const float* sca
         std::fprintf(stderr, "s_gemv_split: threads_per_row must be a power of two in 1..1024, got %d\n", threads_per_row);
         std::exit(1);
     }
+    if (form.has_offset && offset == nullptr) {
+        std::fprintf(stderr, "s_gemv_split: form.has_offset is true but offset is null\n");
+        std::exit(1);
+    }
+    if (form.group_elems <= 0 || n_in % form.group_elems != 0) {
+        std::fprintf(stderr, "s_gemv_split: n_in %lld is not a multiple of group_elems %d\n", (long long) n_in, form.group_elems);
+        std::exit(1);
+    }
     const int cb = (int) form.codebook;
     const int group_shift = checked_group_shift("s_gemv_split", form.group_elems, 4);
 #if defined(__HIP_PLATFORM_AMD__)
@@ -366,7 +374,15 @@ void s_gemv_split_impl(const uint16_t* x, const uint8_t* codes, const float* sca
             std::fprintf(stderr, "s_gemv_split: unsupported code_bits %d\n", form.code_bits);
             std::exit(1);
     }
-    if (sync) finish("s_gemv_split", nullptr);
+    if (sync) {
+        finish("s_gemv_split", nullptr);
+    } else {
+        const cudaError_t le = cudaGetLastError();
+        if (le != cudaSuccess) {
+            std::fprintf(stderr, "s_gemv_split launch: %s\n", cudaGetErrorString(le));
+            std::exit(1);
+        }
+    }
 }
 
 template <bool Q8K>
@@ -374,8 +390,12 @@ void s_gemv_q8_split_impl(const char* who, const uint8_t* x_q8, const uint8_t* c
                           const float* offset, float* y, int64_t n_in, int64_t n_out, const SForm& form,
                           void* stream) {
     if (n_in <= 0 || n_out <= 0) return;
+    if (form.has_offset && offset == nullptr) {
+        std::fprintf(stderr, "%s: form.has_offset is true but offset is null\n", who);
+        std::exit(1);
+    }
     constexpr int kBlk = Q8K ? Q8K_BLOCK_ELEMS : Q8_0_BLOCK_ELEMS;
-    if (Q8K && (form.group_elems <= 0 || n_in % form.group_elems != 0)) {
+    if (form.group_elems <= 0 || n_in % form.group_elems != 0) {
         std::fprintf(stderr, "%s: n_in %lld is not a multiple of group_elems %d\n", who, (long long) n_in, form.group_elems);
         std::exit(1);
     }
@@ -444,6 +464,10 @@ void s_gemv_split_async(const uint16_t* x, const uint8_t* codes, const float* sc
 void s_gemv_q8k(const uint8_t* x_q8k, const uint8_t* codes, const float* scales, const float* offset, float* y,
                 int64_t n_in, int64_t n_out, const SForm& form, void* stream) {
     if (n_in <= 0 || n_out <= 0) return;
+    if (form.has_offset && offset == nullptr) {
+        std::fprintf(stderr, "s_gemv_q8k: form.has_offset is true but offset is null\n");
+        std::exit(1);
+    }
     if (form.group_elems <= 0 || n_in % form.group_elems != 0) {
         std::fprintf(stderr, "s_gemv_q8k: n_in %lld is not a multiple of group_elems %d\n", (long long) n_in, form.group_elems);
         std::exit(1);

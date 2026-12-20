@@ -200,16 +200,27 @@ inline bool can_run_non_donating_rms_norm(
   if (!shortcut_moe_pos1 || num_elems == 0u) {
     return true;
   }
+  if (num_elems > std::numeric_limits<size_t>::max() / sizeof(float)) {
+    return false;
+  }
+  const uintptr_t bytes = static_cast<uintptr_t>(num_elems * sizeof(float));
   const uintptr_t res_begin = reinterpret_cast<uintptr_t>(residual_in);
-  const uintptr_t res_end = res_begin + num_elems * sizeof(float);
   const uintptr_t out_begin = reinterpret_cast<uintptr_t>(norm_out);
-  const uintptr_t out_end = out_begin + num_elems * sizeof(float);
+  if (bytes > std::numeric_limits<uintptr_t>::max() - res_begin ||
+      bytes > std::numeric_limits<uintptr_t>::max() - out_begin) {
+    return false;
+  }
+  const uintptr_t res_end = res_begin + bytes;
+  const uintptr_t out_end = out_begin + bytes;
   if (!(out_end <= res_begin || res_end <= out_begin)) {
     return false;
   }
   if (residual_sum_out != nullptr) {
     const uintptr_t sum_begin = reinterpret_cast<uintptr_t>(residual_sum_out);
-    const uintptr_t sum_end = sum_begin + num_elems * sizeof(float);
+    if (bytes > std::numeric_limits<uintptr_t>::max() - sum_begin) {
+      return false;
+    }
+    const uintptr_t sum_end = sum_begin + bytes;
     if (!(sum_end <= res_begin || res_end <= sum_begin)) {
       return false;
     }
@@ -296,7 +307,8 @@ void dsa_gfx11_splitk_decode_stage1_kernel(
   const int32_t split_id = static_cast<int32_t>(blockIdx.x);
   const int32_t head_id = static_cast<int32_t>(blockIdx.y);
   const int32_t batch_id = static_cast<int32_t>(blockIdx.z);
-  if (split_id >= num_splits || head_id >= num_heads || batch_id >= batch_size) {
+  if (num_splits <= 0 || num_selected_kv <= 0 ||
+      split_id >= num_splits || head_id >= num_heads || batch_id >= batch_size) {
     return;
   }
 
@@ -307,11 +319,17 @@ void dsa_gfx11_splitk_decode_stage1_kernel(
   const int32_t wave_id = tid >> 5;
   const int32_t lane = tid & 31;
 
-  const int32_t kv_per_split = (num_selected_kv + num_splits - 1) / num_splits;
-  const int32_t kv_begin = split_id * kv_per_split;
-  const int32_t kv_end = (kv_begin + kv_per_split < num_selected_kv)
-                             ? (kv_begin + kv_per_split)
-                             : num_selected_kv;
+  const int64_t kv_per_split_64 =
+      (static_cast<int64_t>(num_selected_kv) + static_cast<int64_t>(num_splits) - 1LL) /
+      static_cast<int64_t>(num_splits);
+  const int64_t kv_begin_64 = static_cast<int64_t>(split_id) * kv_per_split_64;
+  const int64_t kv_end_64 = (kv_begin_64 + kv_per_split_64 < static_cast<int64_t>(num_selected_kv))
+                                ? (kv_begin_64 + kv_per_split_64)
+                                : static_cast<int64_t>(num_selected_kv);
+  const int32_t kv_begin = (kv_begin_64 < static_cast<int64_t>(num_selected_kv))
+                               ? static_cast<int32_t>(kv_begin_64)
+                               : num_selected_kv;
+  const int32_t kv_end = static_cast<int32_t>(kv_end_64);
 
   const int64_t bh_idx = static_cast<int64_t>(batch_id) * num_heads + head_id;
   const int64_t bhs_idx = bh_idx * num_splits + split_id;
@@ -368,6 +386,10 @@ void dsa_gfx11_splitk_decode_stage1_kernel(
     __syncthreads();
 
     const float score = smem_score;
+    if (!isfinite(score)) {
+      __syncthreads();
+      continue;
+    }
     const float m_new = dsa_safe_fmax_f32(m_cur, score);
     const float alpha = (l_cur > 0.0f) ? dsa_safe_exp_f32(m_cur - m_new) : 0.0f;
     const float p = dsa_safe_exp_f32(score - m_new);
@@ -598,9 +620,18 @@ void top_k_per_row_decode_unsplit_strided_kernel(
          col += static_cast<int64_t>(kDsaSafeBlockThreads)) {
       const float v = logits[topk_strided_elem_offset_i64(row, stride0, col, stride1)];
       const int32_t c32 = static_cast<int32_t>(col);
-      const bool eligible =
-          (v < prev_threshold) || (v == prev_threshold && c32 > prev_idx);
-      if (eligible && (v > local_val || (v == local_val && (local_idx < 0 || c32 < local_idx)))) {
+      const bool v_nan = isnan(v);
+      const bool prev_nan = isnan(prev_threshold);
+      const bool local_nan = isnan(local_val);
+      const bool eligible = prev_nan
+                                ? (v_nan && c32 > prev_idx)
+                                : (v_nan || (v < prev_threshold) || (v == prev_threshold && c32 > prev_idx));
+      const bool better = (local_idx < 0)
+                              ? true
+                              : (v_nan != local_nan ? !v_nan
+                                                    : (!v_nan && v != local_val ? (v > local_val)
+                                                                                : (c32 < local_idx)));
+      if (eligible && better) {
         local_val = v;
         local_idx = c32;
       }
@@ -616,7 +647,11 @@ void top_k_per_row_decode_unsplit_strided_kernel(
         const int32_t ri = smem_best_idx[tid + static_cast<int32_t>(step)];
         const float lv = smem_best_val[tid];
         const int32_t li = smem_best_idx[tid];
-        if (ri >= 0 && (li < 0 || rv > lv || (rv == lv && ri < li))) {
+        const bool r_nan = isnan(rv);
+        const bool l_nan = isnan(lv);
+        const bool r_better =
+            (li < 0) || (r_nan != l_nan ? !r_nan : (!r_nan && rv != lv ? (rv > lv) : (ri < li)));
+        if (ri >= 0 && r_better) {
           smem_best_val[tid] = rv;
           smem_best_idx[tid] = ri;
         }
@@ -683,6 +718,9 @@ inline bool dsa_gfx11_single_pass_decode_ref(
           dot = dsa_safe_fma_f32(q_in[q_base + d], k_cache[k_base + d], dot);
         }
         const float score = dot * scale;
+        if (!std::isfinite(score)) {
+          continue;
+        }
         const float m_new = dsa_safe_fmax_f32(m_cur, score);
         const float alpha = (l_cur > 0.0f) ? dsa_safe_exp_f32(m_cur - m_new) : 0.0f;
         const float p = dsa_safe_exp_f32(score - m_new);
@@ -726,7 +764,9 @@ inline bool dsa_gfx11_splitk_decode_host(
   std::vector<float> partial_l(total_bhs, 0.0f);
   std::vector<float> partial_o(total_bhs * static_cast<size_t>(cfg.head_dim_v), 0.0f);
 
-  const int32_t kv_per_split = (cfg.num_selected_kv + cfg.num_splits - 1) / cfg.num_splits;
+  const int64_t kv_per_split_64 =
+      (static_cast<int64_t>(cfg.num_selected_kv) + static_cast<int64_t>(cfg.num_splits) - 1LL) /
+      static_cast<int64_t>(cfg.num_splits);
 
   // Stage 1: Split-K online softmax across arbitrary non-Po2 head_dim_qk
   for (int32_t b = 0; b < cfg.batch_size; ++b) {
@@ -735,8 +775,13 @@ inline bool dsa_gfx11_splitk_decode_host(
       const int64_t bh = static_cast<int64_t>(b) * cfg.num_heads + h;
       const int64_t q_base = bh * cfg.head_dim_qk;
       for (int32_t s = 0; s < cfg.num_splits; ++s) {
-        const int32_t kv_begin = s * kv_per_split;
-        const int32_t kv_end = std::min(kv_begin + kv_per_split, cfg.num_selected_kv);
+        const int64_t kv_begin_64 = static_cast<int64_t>(s) * kv_per_split_64;
+        const int64_t kv_end_64 =
+            std::min<int64_t>(kv_begin_64 + kv_per_split_64, static_cast<int64_t>(cfg.num_selected_kv));
+        const int32_t kv_begin = (kv_begin_64 < static_cast<int64_t>(cfg.num_selected_kv))
+                                     ? static_cast<int32_t>(kv_begin_64)
+                                     : cfg.num_selected_kv;
+        const int32_t kv_end = static_cast<int32_t>(kv_end_64);
         const size_t bhs = static_cast<size_t>(bh * cfg.num_splits + s);
         const size_t po_base = bhs * static_cast<size_t>(cfg.head_dim_v);
         if (kv_begin >= kv_end) {
@@ -756,6 +801,9 @@ inline bool dsa_gfx11_splitk_decode_host(
             dot = dsa_safe_fma_f32(q_in[q_base + d], k_cache[k_base + d], dot);
           }
           const float score = dot * scale;
+          if (!std::isfinite(score)) {
+            continue;
+          }
           const float m_new = dsa_safe_fmax_f32(m_cur, score);
           const float alpha = (l_cur > 0.0f) ? dsa_safe_exp_f32(m_cur - m_new) : 0.0f;
           const float p = dsa_safe_exp_f32(score - m_new);
@@ -903,7 +951,7 @@ inline bool dsa_non_donating_rms_norm_host(
   if (!can_run_non_donating_rms_norm(residual_in, norm_out, residual_sum_out, total, shortcut_moe_pos1)) {
     return false;
   }
-  const float safe_eps = (eps > 0.0f) ? eps : kDsaSafeDefaultRmsEps;
+  const float safe_eps = (std::isfinite(eps) && eps > 0.0f) ? eps : kDsaSafeDefaultRmsEps;
   for (int32_t r = 0; r < num_rows; ++r) {
     const int64_t base = static_cast<int64_t>(r) * dim;
     float sq_sum = 0.0f;
@@ -914,7 +962,8 @@ inline bool dsa_non_donating_rms_norm_host(
       }
       sq_sum = dsa_safe_fma_f32(s, s, sq_sum);
     }
-    const float inv_rms = 1.0f / dsa_safe_sqrt_f32(sq_sum / static_cast<float>(dim) + safe_eps);
+    const float mean_sq = std::isfinite(sq_sum) ? std::max(sq_sum / static_cast<float>(dim), 0.0f) : 0.0f;
+    const float inv_rms = 1.0f / dsa_safe_sqrt_f32(mean_sq + safe_eps);
     for (int32_t i = 0; i < dim; ++i) {
       const float s = x_in[base + i] + residual_in[base + i];
       const float w = (weight != nullptr) ? weight[i] : 1.0f;

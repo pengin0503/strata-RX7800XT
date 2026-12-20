@@ -1570,7 +1570,9 @@ public:
         }
         // Residency first (coordinator, 11-26): a drafter whose VRAM takes the model out of full residency (every expert in the card) costs more than it brings (the engine leaves the
         // all-GPU path for the hybrid one: 7900 XT, SQ-20: decode -20%, prefill -54%). Then DFlash 2 is not loaded unless `--draft on` (or STRATA_INK_DFLASH2_FORCE=1) asks for it.
-        if (has_df2_ && budget_free_limited && opts.vram_experts_gb < 0.0 && !opts.draft_forced && !std::getenv("STRATA_INK_DFLASH2_FORCE") && total_all_exp_bytes > vram_budget) {
+        const char* df2_force_env = std::getenv("STRATA_INK_DFLASH2_FORCE");
+        const bool df2_force_on = df2_force_env != nullptr && df2_force_env[0] == '1' && df2_force_env[1] == '\0';
+        if (has_df2_ && budget_free_limited && opts.vram_experts_gb < 0.0 && !opts.draft_forced && !df2_force_on && total_all_exp_bytes > vram_budget) {
             const size_t df2_bytes = df2_->footprint_bytes();
             if (total_all_exp_bytes <= vram_budget + df2_bytes) {
                 std::fprintf(stderr,

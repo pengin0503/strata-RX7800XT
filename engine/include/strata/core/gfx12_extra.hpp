@@ -42,7 +42,7 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     std::vector<std::pair<std::string, std::string>> t;
     if (!strata::kernels::gfx_arch_is_gfx12(gcn_arch)) return t;
     const char* off = std::getenv("STRATA_GFX12_DEFAULTS");
-    if (off != nullptr && off[0] == '0') return t;
+    if (off != nullptr && off[0] == '0' && off[1] == '\0') return t;
     if (defaults026) return t;
     t.push_back({"STRATA_HEAD_MIX_MULTI", "1"});
     return t;
@@ -56,7 +56,7 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_value_changing_env
     std::vector<std::pair<std::string, std::string>> t;
     if (!strata::kernels::gfx_arch_is_gfx12(gcn_arch)) return t;
     const char* off = std::getenv("STRATA_GFX12_DEFAULTS");
-    if (off != nullptr && off[0] == '0') return t;
+    if (off != nullptr && off[0] == '0' && off[1] == '\0') return t;
     if (defaults026) return t;
     t.push_back({"STRATA_SELECT_WMMA", "1"});
     t.push_back({"STRATA_SELECT_ALT_MIN_TOKENS", "28672"});

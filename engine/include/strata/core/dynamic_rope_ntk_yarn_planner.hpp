@@ -191,7 +191,7 @@ inline double yarn_mscale_part(double scale, double coeff) noexcept {
 inline double yarn_corr_dim(double n_rot, std::uint32_t even_dim, double base_freq,
                             std::uint64_t orig_ctx) noexcept {
   const double num = static_cast<double>(even_dim) *
-                     std::log(static_cast<double>(orig_ctx) / (kDynamicRopePlanTwoPi * n_rot));
+                     (std::log(static_cast<double>(orig_ctx)) - std::log(kDynamicRopePlanTwoPi) - std::log(n_rot));
   const double den = 2.0 * std::log(base_freq);
   if (!is_valid_pos_f64(den) || !std::isfinite(num)) return 0.0;
   return sota_common::sanitize_finite_f64(num / den, 0.0);
@@ -252,6 +252,7 @@ inline DynamicRopePlanResult dynamic_rope_plan_compute(
       !dynamic_rope_plan_detail::is_valid_supported_kv_format(model.kv_format) ||
       !dynamic_rope_plan_detail::is_valid_hw_profile(budget.hw_profile) ||
       !std::isfinite(scaling.attn_factor_override) ||
+      scaling.attn_factor_override < 0.0 ||
       (scaling.attn_factor_override > 0.0 &&
        !dynamic_rope_plan_detail::is_valid_pos_f64(scaling.attn_factor_override)) ||
       model.num_layers == 0u || model.num_kv_heads == 0u || model.head_dim == 0u ||
@@ -344,6 +345,9 @@ inline DynamicRopePlanResult dynamic_rope_plan_compute(
   res.attn_factor = 1.0;
 
   if (mode == DynamicRopePlanMode::None || raw_scale <= 1.0) {
+    if (scaling.attn_factor_override > 0.0) {
+      res.attn_factor = scaling.attn_factor_override;
+    }
     res.status = DynamicRopePlanStatus::Ok;
     return res;
   }
@@ -354,7 +358,7 @@ inline DynamicRopePlanResult dynamic_rope_plan_compute(
       res.status = DynamicRopePlanStatus::InvalidConfig;
       return res;
     }
-    const double ntk_mult = scaling.ntk_alpha * raw_scale - (scaling.ntk_alpha - 1.0);
+    const double ntk_mult = scaling.ntk_alpha * (raw_scale - 1.0) + 1.0;
     const double exp_pow = (res.rotary_even_dim > 2u)
                                ? (static_cast<double>(res.rotary_even_dim) /
                                   static_cast<double>(res.rotary_even_dim - 2u))

@@ -426,11 +426,14 @@ __global__ void __launch_bounds__(HD) kv_ring_kernel(const float* __restrict__ k
     __shared__ __align__(16) float y[HD];
     const size_t in_idx = ((size_t) r * heads + h) * HD + d;
     const float rot = df2_norm_rope_elem(kin[in_idx], gk[d], table, r, d, eps, red, y);
-    const int slot = (int) (pos[r] % slots);
+    int slot = (int) (pos[r] % slots);
+    if (slot < 0) slot += slots;
     const size_t at = ((size_t) h * slots + slot) * HD + d;
     kring[at] = rot;
     vring[at] = vin[in_idx];
-    if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
+    if (tag != nullptr && epoch_ptr != nullptr && h == 0 && d == 0) {
+        tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) (uint32_t) pos[r];
+    }
 }
 
 __global__ void __launch_bounds__(256) swiglu_quant_kernel(const float* __restrict__ gate, const float* __restrict__ up, int I, int8_t* __restrict__ xq, float* __restrict__ xd) {
@@ -710,10 +713,12 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
     // including masked V lanes; zero*Inf must not change to zero*zero.
     const bool prefix = causal && live_queries > 0 && live_queries < kDf2Rows;
     const int n_qgrp = nh >> 2;
-    if (nh <= 0 || n_qgrp <= 0 || nkv <= 0 || ring_slots <= 0 ||
+    if (nh <= 0 || (nh & 3) != 0 || n_qgrp <= 0 || nkv <= 0 || n_qgrp < nkv || (n_qgrp % nkv) != 0 ||
+        ring_slots <= 0 || window <= 0 || (tag != nullptr && epoch == nullptr) ||
         !q || !kring || !vring || !kblk || !vblk || !anchor_pos || !part || !xq || !xd) return;
+    const int attn_variant = g_attn_variant.load(std::memory_order_relaxed);
 #if defined(__HIP_PLATFORM_AMD__)
-    if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
+    if (attn_variant == 0 && df2_attn_wmma_enabled()) {
         const dim3 grid(n_qgrp, kDf2MaxChunks);
         if (prefix && live_queries <= 4)
             attn_part_wmma_gfx11_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv, causal);
@@ -725,12 +730,12 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
     const bool tc_env_ok = df2_env_attn_tc_ok();
     const Df2DevicePropsEntry* props = tc_env_ok ? df2_current_device_props() : nullptr;
     if (props != nullptr && props->cc_major >= 8 && nh == 32 && nkv == 8) {
-        attn_part_tc_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch);
+        attn_part_tc_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, attn_variant, tag, epoch, causal);
         check("attn_part_tc");
     } else
 #endif
     {
-        attn_part_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, nh, nkv, causal);
+        attn_part_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, attn_variant, tag, epoch, nh, nkv, causal);
         check("attn_part");
     }
     if (prefix)
@@ -742,7 +747,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream, int begin_row) {
-    if (rows <= 0 || H <= 0 || group <= 0 || !x || !dyn || !base || !h || !gamma || !xq || !xd) return;
+    if (rows <= 0 || rows > kDf2Rows || H <= 0 || (H & 31) != 0 || group <= 0 || (H % group) != 0 || !x || !dyn || !base || !h || !gamma || !xq || !xd) return;
     if (H > 3 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
     if (begin_row != 0 && (begin_row != 1 || rows >= kDf2Rows))
         throw std::invalid_argument("df2_conv_rms_quant: invalid absolute row span");
@@ -783,7 +788,7 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
 
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag, const int32_t* epoch) {
-    if (rows <= 0 || heads <= 0 || slots <= 0 || !kin || !vin || !gk || !pos || !table || !kring || !vring) return;
+    if (rows <= 0 || heads <= 0 || slots <= 0 || (tag != nullptr && epoch == nullptr) || !kin || !vin || !gk || !pos || !table || !kring || !vring) return;
     kv_ring_kernel<<<dim3((unsigned) rows, (unsigned) heads), HD, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
     check("kv_ring");
 }
@@ -814,7 +819,7 @@ void df2_swift_iota_rope(int32_t* pos, int32_t pos0, int rows, const double* inv
 }
 
 bool df2_swift_context_grid(const Df2Mat* mats, int n, const void* xq, const float* xd, int in, int cols, void* stream) {
-    if (!mats || !xq || !xd || cols <= 0 || (n != 1 && n != 2) || g_gemm_variant ||
+    if (!mats || !xq || !xd || cols <= 0 || (n != 1 && n != 2) || g_gemm_variant.load(std::memory_order_relaxed) ||
         !df2_swift_grid_shape(n, in, mats[0].n_out, n == 2 ? mats[1].n_out : 0, cols)) return false;
     Df2Segs segs{};
     segs.n = n;
@@ -843,8 +848,8 @@ bool df2_swift_context_grid(const Df2Mat* mats, int n, const void* xq, const flo
 }
 #endif
 
-void df2_gemm_variant(int v) { g_gemm_variant = v; }
-void df2_attention_variant(int v) { g_attn_variant = v; }
+void df2_gemm_variant(int v) { g_gemm_variant.store(v, std::memory_order_relaxed); }
+void df2_attention_variant(int v) { g_attn_variant.store(v, std::memory_order_relaxed); }
 
 static int df2_q4_auto(int rows) {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
@@ -952,7 +957,8 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     } else {
         const bool tc_gemm_env_ok = df2_env_gemm_tc_ok();
         const Df2DevicePropsEntry* props = tc_gemm_env_ok ? df2_current_device_props() : nullptr;
-        if (props != nullptr && props->cc_major >= 8 && g_gemm_variant == 0 && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
+        const int gv = g_gemm_variant.load(std::memory_order_relaxed);
+        if (props != nullptr && props->cc_major >= 8 && gv == 0 && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
             if (q4) {
                 gemm_tc_kernel<true><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
                 check("gemm4_tc");
@@ -966,12 +972,13 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
 #endif
     // Resolve variant, env overrides, and device properties once (hoisted out of the ncols > 8 chunk loop).
     int variant = 0;
+    const int gv = g_gemm_variant.load(std::memory_order_relaxed);
     if (q4) {
         const int tune4 = df2_env_gemm4();
-        variant = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
+        variant = gv != 0 ? gv : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
     } else {
         const int tune = df2_env_gemm();
-        variant = g_gemm_variant != 0 ? g_gemm_variant
+        variant = gv != 0 ? gv
                   : tune == 0         ? (rows % 32 == 0 ? 1 : 2)
                   : rows <= 1024      ? 20
                   : rows <= 3072      ? 13
@@ -995,7 +1002,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
 }
 
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream) {
-    if (count <= 0 || n_in < 32 || !blocks || !qs || !dpl) return;
+    if (count <= 0 || n_in < 512 || (n_in % 512) != 0 || !blocks || !qs || !dpl) return;
     q4_tile_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(blocks), static_cast<uint8_t*>(qs),
                                                                                          static_cast<__half*>(dpl), n_in, count);
     check("q4_tile");
@@ -1003,7 +1010,7 @@ void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream) {
     const int gx = (K / 32 + 7) / 8;
-    if (K <= 0 || ncols <= 0 || gx <= 0 || !x || !xq || !xd) return;
+    if (K <= 0 || (K & 31) != 0 || ncols <= 0 || gx <= 0 || !x || !xq || !xd) return;
     quant_rows_kernel<<<dim3((unsigned) gx, (unsigned) ncols), 256, 0, (cudaStream_t) stream>>>(x, K, static_cast<int8_t*>(xq), xd);
     check("quant_rows");
 }
@@ -1017,27 +1024,27 @@ void df2_mask_rms_quant(float* h, const float* gamma, float* xn, float eps, void
 #endif
 
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream) {
-    if (rows <= 0 || N <= 0 || !h || !gamma || !xq || !xd) return;
+    if (rows <= 0 || N <= 0 || (N & 31) != 0 || !h || !gamma || !xq || !xd) return;
     rms_quant_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(h, gamma, xn, N, eps, static_cast<int8_t*>(xq), xd);
     check("rms_quant");
 }
 
 void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream) {
     const int gx = (H / 32 + 7) / 8;
-    if (rows <= 0 || H <= 0 || group <= 0 || gx <= 0 || !x || !dyn || !base || !xq || !xd) return;
+    if (rows <= 0 || H <= 0 || (H & 31) != 0 || group <= 0 || (H % group) != 0 || gx <= 0 || !x || !dyn || !base || !xq || !xd) return;
     conv_quant_kernel<<<dim3((unsigned) gx, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, H, group, static_cast<int8_t*>(xq), xd);
     check("conv_quant");
 }
 
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream) {
     const int gx = (I / 32 + 7) / 8;
-    if (rows <= 0 || I <= 0 || gx <= 0 || !gate || !up || !xq || !xd) return;
+    if (rows <= 0 || I <= 0 || (I & 31) != 0 || gx <= 0 || !gate || !up || !xq || !xd) return;
     swiglu_quant_kernel<<<dim3((unsigned) gx, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
     check("swiglu_quant");
 }
 
 void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream) {
-    if (count <= 0 || n_in < 32 || !blocks || !qs || !dpl) return;
+    if (count <= 0 || n_in < 512 || (n_in % 512) != 0 || !blocks || !qs || !dpl) return;
     q8_tile_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(blocks), static_cast<int8_t*>(qs),
                                                                                       static_cast<__half*>(dpl), n_in, count);
     check("q8_tile");

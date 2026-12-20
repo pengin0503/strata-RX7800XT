@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -203,8 +204,10 @@ double max_rel_impl(const float* a, const RefT* b, size_t n) {
     ck(hipStreamSynchronize(s), "copy sync");
     double md = 0.0, mv = 0.0;
     for (size_t i = 0; i < n; ++i) {
-        md = std::max(md, std::fabs((double) x[i] - (double) y[i]));
-        mv = std::max(mv, std::fabs(RefIsFirst ? (double) x[i] : (double) y[i]));
+        const double d = std::fabs((double) x[i] - (double) y[i]);
+        const double v = std::fabs(RefIsFirst ? (double) x[i] : (double) y[i]);
+        if (std::isnan(d) || d > md) md = d;
+        if (std::isnan(v) || v > mv) mv = v;
     }
     return mv > 0.0 ? md / mv : md;
 }
@@ -275,7 +278,7 @@ int check_tc_stress(int64_t T, uint64_t seed) {
 
 int st_scale_exp(const std::vector<float>& m) {   // the prep's gtc_scale_exp on the host: max |m| into [2^14, 2^15)
     float mx = 0.0f;
-    for (float x : m) mx = std::max(mx, std::fabs(x));
+    for (float x : m) { const float a = std::fabs(x); if (std::isnan(a) || a > mx) mx = a; }
     if (mx == 0.0f) return 0;
     int e = 0;
     std::frexp(mx, &e);   // mx = f 2^e, f in [0.5, 1): floor(log2 mx) = e - 1
@@ -303,8 +306,10 @@ std::vector<float> st_download(const float* d, size_t n) {
 double st_max_rel(const std::vector<float>& got, const std::vector<double>& ref) {
     double md = 0.0, mv = 0.0;
     for (size_t i = 0; i < ref.size(); ++i) {
-        md = std::max(md, std::fabs((double) got[i] - ref[i]));
-        mv = std::max(mv, std::fabs(ref[i]));
+        const double d = std::fabs((double) got[i] - ref[i]);
+        const double v = std::fabs(ref[i]);
+        if (std::isnan(d) || d > md) md = d;
+        if (std::isnan(v) || v > mv) mv = v;
     }
     return mv > 0.0 ? md / mv : md;
 }
@@ -450,12 +455,12 @@ void bench(int64_t T, bool tc_only = false) {
     ck(hipEventCreate(&e1), "event");
     auto timed = [&](auto&& launch) {
         ck(hipMemcpy(state, in.state0, st * 4, hipMemcpyDeviceToDevice), "state");
-        hipEventRecord(e0);
+        ck(hipEventRecord(e0), "event e0");
         launch();
-        hipEventRecord(e1);
+        ck(hipEventRecord(e1), "event e1");
         ck(hipEventSynchronize(e1), "timed");
         float ms = 0.0f;
-        hipEventElapsedTime(&ms, e0, e1);
+        ck(hipEventElapsedTime(&ms, e0, e1), "elapsed");
         return ms;
     };
     const int warm = 3, rounds = T >= 16384 ? 10 : 20;
@@ -476,12 +481,14 @@ void bench(int64_t T, bool tc_only = false) {
     }
     const bool can_chunk = !tc_only && gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0) == hipSuccess &&
                            hipDeviceSynchronize() == hipSuccess;
+    if (!can_chunk) (void) hipGetLastError();
     if (can_chunk)
         run_alt(t_kc,
                 [&] { gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG)>>>(state, in.h, in.gate, in.beta, oc, in.T); },
                 [&] { ck(gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0), "chunked"); });
     const bool can_tc = gdn_rec_tc(state, in.h, in.gate, in.beta, oc, in.T, 0) == hipSuccess &&
                         hipDeviceSynchronize() == hipSuccess;
+    if (!can_tc) (void) hipGetLastError();
     if (can_tc)
         run_alt(t_tc,
                 [&] { gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG)>>>(state, in.h, in.gate, in.beta, oc, in.T); },
@@ -535,18 +542,19 @@ void chunked_sweep() {
         ck(hipEventCreate(&e1), "event");
         const bool can = gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0) == hipSuccess &&
                          hipDeviceSynchronize() == hipSuccess;
+        if (!can) (void) hipGetLastError();
         std::vector<float> t[2];
         for (int i = 0; can && i < 5 + 21; ++i)
             for (int j = 0; j < 2; ++j) {
                 const int v = (i + j) % 2;
                 ck(hipMemcpy(state, in.state0, st * 4, hipMemcpyDeviceToDevice), "state");
-                hipEventRecord(e0);
+                ck(hipEventRecord(e0), "event e0");
                 if (v == 0) gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG)>>>(state, in.h, in.gate, in.beta, oc, in.T);
                 else ck(gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0), "chunked");
-                hipEventRecord(e1);
+                ck(hipEventRecord(e1), "event e1");
                 ck(hipEventSynchronize(e1), "timed");
                 float ms = 0.0f;
-                hipEventElapsedTime(&ms, e0, e1);
+                ck(hipEventElapsedTime(&ms, e0, e1), "elapsed");
                 if (i >= 5) t[v].push_back(ms);
             }
         if (can) {
@@ -600,21 +608,21 @@ void scale(int64_t T) {
         for (int c = 0; c < kMaxLaunches; ++c) ck(hipMemcpy(state[c], in.state0, st * 4, hipMemcpyDeviceToDevice), "state");
         ck(hipDeviceSynchronize(), "sync");
         const int np = parts(cs.v), n = cs.b * np;
-        hipEventRecord(e0, stream[0]);
+        ck(hipEventRecord(e0, stream[0]), "event e0");
         for (int c = 0; c < n; ++c) {
             const int k = c % np, grid = sms / np + (k < sms % np ? 1 : 0);   // round c / np, part k
-            if (c > 0) hipStreamWaitEvent(stream[c], e0, 0);
+            if (c > 0) ck(hipStreamWaitEvent(stream[c], e0, 0), "wait e0");
             if (cs.v == kBefore)
                 gdn_rec_cols_pipe_kernel<<<grid, dim3(CB, RG), 0, stream[c]>>>(state[c], in.h, in.gate, in.beta, oc[c], T);
             else
                 gdn_rec_kh_kernel<<<grid, dim3(CB, RG), 0, stream[c]>>>(state[c], in.h, in.gate, in.beta, oc[c], T);
-            hipEventRecord(done[c], stream[c]);
+            ck(hipEventRecord(done[c], stream[c]), "event done");
         }
-        for (int c = 1; c < n; ++c) hipStreamWaitEvent(stream[0], done[c], 0);
-        hipEventRecord(e1, stream[0]);
+        for (int c = 1; c < n; ++c) ck(hipStreamWaitEvent(stream[0], done[c], 0), "wait done");
+        ck(hipEventRecord(e1, stream[0]), "event e1");
         ck(hipEventSynchronize(e1), "scale");
         float ms = 0.0f;
-        hipEventElapsedTime(&ms, e0, e1);
+        ck(hipEventElapsedTime(&ms, e0, e1), "elapsed");
         return ms;
     };
     const int warm = 2, rounds = 9;

@@ -30,8 +30,10 @@ namespace {
 #if !defined(__linux__)
 bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
 #if defined(_WIN32)
+    if (off > static_cast<uint64_t>((std::numeric_limits<__int64>::max)())) return false;
     return _fseeki64(fp, static_cast<__int64>(off), SEEK_SET) == 0;
 #else
+    if (off > static_cast<uint64_t>((std::numeric_limits<off_t>::max)())) return false;
     return fseeko(fp, static_cast<off_t>(off), SEEK_SET) == 0;
 #endif
 }
@@ -479,7 +481,7 @@ bool Hy4EngramReader::fetch_rows_f32(const uint64_t* global_row_ids, size_t n, f
         decode_raw_row(raw_row, out_f32 + m.out_idx * HY4_ENGRAM_ROW_DIM);
 
         // Insert into clock-eviction LRU
-        if (lru_cap_ > 0 && lru_map_.find(m.row_id) == lru_map_.end()) {
+        if (lru_cap_ > 0 && m.row_id != UINT64_MAX && lru_map_.find(m.row_id) == lru_map_.end()) {
             while (lru_ref_[lru_clock_]) {
                 lru_ref_[lru_clock_] = 0;
                 if (++lru_clock_ == lru_cap_) lru_clock_ = 0;

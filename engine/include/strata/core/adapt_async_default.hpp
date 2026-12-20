@@ -12,6 +12,9 @@
 // adaptive tier), so they never reach this.
 #pragma once
 
+#include <cerrno>
+#include <climits>
+#include <cmath>
 #include <cstdlib>
 
 namespace strata::core {
@@ -35,7 +38,14 @@ struct AdaptAsyncAuto {
 /// STRATA_ADAPT_ASYNC as the process sees it (-1 unset).
 inline int adapt_async_env() {
     const char* v = std::getenv("STRATA_ADAPT_ASYNC");
-    return v == nullptr || v[0] == '\0' ? -1 : std::atoi(v);
+    if (v == nullptr || v[0] == '\0') return -1;
+    char* end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || errno != 0 || parsed < INT_MIN || parsed > INT_MAX) return -1;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return -1;
+    return static_cast<int>(parsed);
 }
 
 /// true: the engine may choose the asynchronous tier by measurement.  `why_not` (may be null) gets a short reason otherwise.
@@ -77,17 +87,29 @@ public:
     AdaptAsyncSelf() = default;
     explicit AdaptAsyncSelf(const Config& c) : c_(c) {}
 
-    void arm() { phase_ = Phase::Measure; reset_sums(); }
+    void arm() {
+        phase_ = Phase::Measure;
+        reset_sums();
+        warmed_ = 0;
+        skipped_ = 0;
+        wait_frac_ = 0.0;
+        measure_ms_per_token_ = 0.0;
+        trial_ms_per_token_ = 0.0;
+        kept_ = false;
+    }
     Phase phase() const { return phase_; }
     bool trialing() const { return phase_ == Phase::Trial; }
     bool kept() const { return phase_ == Phase::Done && kept_; }
 
     /// One decode window.  Windows with no token (or a non-positive time) are ignored.
     Action window(double window_ms, double wait_ms, int tokens) {
-        if (tokens <= 0 || !(window_ms > 0.0)) return Action::None;
+        if (tokens <= 0 || !std::isfinite(window_ms) || !(window_ms > 0.0) ||
+            !std::isfinite(wait_ms) || wait_ms < 0.0) return Action::None;
         if (phase_ == Phase::Measure) {
             if (warmed_ < c_.warmup_windows) { ++warmed_; return Action::None; }
-            ms_ += window_ms; wait_ += wait_ms; tok_ += tokens; ++n_;
+            const double clamped_wait = wait_ms > window_ms ? window_ms : wait_ms;
+            if (!std::isfinite(ms_ + window_ms) || !std::isfinite(wait_ + clamped_wait)) return Action::None;
+            ms_ += window_ms; wait_ += clamped_wait; tok_ += tokens; ++n_;
             if (n_ < c_.measure_windows) return Action::None;
             measure_ms_per_token_ = ms_ / (double) tok_;
             wait_frac_ = ms_ > 0.0 ? wait_ / ms_ : 0.0;
@@ -98,6 +120,7 @@ public:
         }
         if (phase_ == Phase::Trial) {
             if (skipped_ < c_.trial_skip) { ++skipped_; return Action::None; }
+            if (!std::isfinite(ms_ + window_ms)) return Action::None;
             ms_ += window_ms; tok_ += tokens; ++n_;
             if (n_ < c_.trial_windows) return Action::None;
             trial_ms_per_token_ = ms_ / (double) tok_;

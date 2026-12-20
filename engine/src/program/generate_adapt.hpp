@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -27,7 +28,7 @@ uint64_t expert_arena_bytes(const Layout& layout) {
 // PleTable itself withholds up to another 2 GiB for CP2. Leave at least
 // 6 GiB here (8 GiB combined for Swift), or a larger explicit RAM floor.
 inline uint64_t cp2_room(uint64_t available, uint64_t arena, uint64_t keep) {
-    const uint64_t reserve = std::max<uint64_t>(6ull << 30, keep);
+    const uint64_t reserve = (std::max<uint64_t>)(6ull << 30, keep);
     if (!arena || arena >= available || reserve >= available - arena) return 0;
     return available - arena - reserve;
 }
@@ -132,16 +133,18 @@ struct Ranking {
         min_vict_ = std::numeric_limits<float>::infinity();
     }
     void candidate(float usage, int32_t expert) {
+        if (!std::isfinite(usage)) return;
         if (usage > max_cand_) max_cand_ = usage;
         cand.emplace_back(usage, expert);
     }
     void victim(float usage, int32_t expert) {
+        if (!std::isfinite(usage)) return;
         if (usage < min_vict_) min_vict_ = usage;
         vict.emplace_back(usage, expert);
     }
     void end_layer(int32_t layer, float min_gain) {
-        if (cand.empty() || vict.empty() || max_cand_ < min_vict_ + min_gain) return;
-        const size_t n = std::min(cand.size(), vict.size());
+        if (!std::isfinite(min_gain) || cand.empty() || vict.empty() || !(max_cand_ >= min_vict_ + min_gain)) return;
+        const size_t n = (std::min)(cand.size(), vict.size());
         if (n < cand.size()) {
             std::partial_sort(cand.begin(), cand.begin() + (ptrdiff_t) n, cand.end(),
                               [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -152,7 +155,7 @@ struct Ranking {
         std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) n, vict.end(),
                           [](const auto& a, const auto& b) { return a.first < b.first; });
         for (size_t i = 0; i < n; ++i) {
-            if (cand[i].first < vict[i].first + min_gain) break;
+            if (!(cand[i].first >= vict[i].first + min_gain)) break;
             swaps.push_back({cand[i].first - vict[i].first, layer, cand[i].second, vict[i].second});
         }
     }

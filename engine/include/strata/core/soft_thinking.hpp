@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace strata::core {
@@ -109,6 +110,7 @@ inline uint16_t f32_to_fp16(float f) noexcept {
         if (rem > half_bit || (rem == half_bit && (h_mant & 1u))) ++h_mant;
         return static_cast<uint16_t>(sign | h_mant);
     }
+    if (exp == -25 && mant > 0u) return static_cast<uint16_t>(sign | 1u);
     return sign;
 }
 
@@ -146,6 +148,11 @@ public:
     void configure(const SoftThinkingConfig& cfg) {
         cfg_ = cfg;
         if (cfg_.top_k == 0) cfg_.top_k = 1;
+        cfg_.min_p = std::isfinite(cfg_.min_p) ? std::clamp(cfg_.min_p, 0.0f, 1.0f) : 0.05f;
+        cfg_.cold_stop_entropy =
+            std::isfinite(cfg_.cold_stop_entropy) ? std::clamp(cfg_.cold_stop_entropy, 0.0f, 20.0f) : 0.15f;
+        cfg_.one_hot_eps =
+            std::isfinite(cfg_.one_hot_eps) ? std::clamp(cfg_.one_hot_eps, 0.0f, 1.0f) : 1e-6f;
         scratch_.resize(cfg_.top_k);
         reset_sequence();
     }
@@ -185,7 +192,7 @@ public:
     static void mix_embeddings(const Candidate* cands, size_t k,
                                const void* emb_table, EmbedDType dtype,
                                size_t n_embd, float* out_emb) noexcept {
-        if (k == 0 || n_embd == 0 || !emb_table || !out_emb) return;
+        if (!cands || k == 0 || n_embd == 0 || !emb_table || !out_emb) return;
         switch (dtype) {
             case EmbedDType::FP32:
                 mix_table<float>(cands, k, emb_table, n_embd, out_emb, [](float v) noexcept { return v; });
@@ -235,9 +242,11 @@ public:
         }
         if (!logits || vocab_size == 0) return make_discrete(sampled_token);
 
+        const size_t safe_vocab =
+            (std::min)(vocab_size, static_cast<size_t>((std::numeric_limits<int32_t>::max)()));
         const size_t cap = scratch_.size();
         size_t n = 0;
-        for (size_t i = 0; i < vocab_size; ++i) {
+        for (size_t i = 0; i < safe_vocab; ++i) {
             if (std::isfinite(logits[i])) {
                 insert_topk(n, cap, static_cast<int32_t>(i), logits[i]);
             }
@@ -268,10 +277,9 @@ private:
     static void mix_table(const Candidate* cands, size_t k, const void* emb_table,
                           size_t n_embd, float* out_emb, ToFloat to_f32) noexcept {
         const auto* table = static_cast<const ElemT*>(emb_table);
-        const float w0 = cands[0].value;
-        const ElemT* row0 = table + static_cast<size_t>(cands[0].token_id) * n_embd;
-        for (size_t d = 0; d < n_embd; ++d) out_emb[d] = w0 * to_f32(row0[d]);
-        for (size_t i = 1; i < k; ++i) {
+        std::fill_n(out_emb, n_embd, 0.0f);
+        for (size_t i = 0; i < k; ++i) {
+            if (cands[i].token_id < 0) continue;
             const float w = cands[i].value;
             const ElemT* row = table + static_cast<size_t>(cands[i].token_id) * n_embd;
             for (size_t d = 0; d < n_embd; ++d) out_emb[d] += w * to_f32(row[d]);
@@ -306,10 +314,12 @@ private:
 
     static int32_t argmax_logit(const float* logits, size_t vocab_size) noexcept {
         if (!logits || vocab_size == 0) return -1;
+        const size_t safe_vocab =
+            (std::min)(vocab_size, static_cast<size_t>((std::numeric_limits<int32_t>::max)()));
         size_t best = 0;
         float best_val = 0.0f;
         bool found = false;
-        for (size_t i = 0; i < vocab_size; ++i) {
+        for (size_t i = 0; i < safe_vocab; ++i) {
             if (std::isfinite(logits[i]) && (!found || logits[i] > best_val)) {
                 best_val = logits[i];
                 best = i;
@@ -369,7 +379,8 @@ private:
         res.entropy = std::isfinite(entropy) ? entropy : 0.0f;
         res.top1_prob = std::isfinite(scratch_[0].value) ? scratch_[0].value : 1.0f;
 
-        if (!weights_finite || !std::isfinite(entropy) || kept <= 1 ||
+        if (!emb_table || !out_emb || n_embd == 0 ||
+            !weights_finite || !std::isfinite(entropy) || kept <= 1 ||
             res.top1_prob >= (1.0f - cfg_.one_hot_eps) || entropy < cfg_.cold_stop_entropy) {
             ++stats_.discrete_steps;
             ++stats_.cold_stop_snaps;

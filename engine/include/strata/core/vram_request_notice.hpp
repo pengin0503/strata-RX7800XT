@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 
 namespace strata::core {
 
@@ -24,12 +25,22 @@ constexpr int64_t kVramRequestFallToleranceMiB = 64;
 constexpr bool vram_request_note_due(int64_t free_mib, int64_t startup_free_mib, int64_t safe_mib) {
     if (free_mib >= safe_mib) return false;
     if (startup_free_mib < 0) return true;
-    return free_mib < kVramRequestFloorMiB || free_mib + kVramRequestFallToleranceMiB <= startup_free_mib;
+    return free_mib < kVramRequestFloorMiB ||
+           (startup_free_mib >= kVramRequestFallToleranceMiB &&
+            free_mib <= startup_free_mib - kVramRequestFallToleranceMiB);
 }
 
 /// The --vram-reserve-mib the note suggests: the current reserve plus what is missing to the safe figure, to the next 64 MiB.
 constexpr int64_t vram_request_reserve_mib(int64_t reserve_mib, int64_t free_mib, int64_t safe_mib) {
-    return (reserve_mib + (safe_mib - free_mib) + 63) / 64 * 64;
+    constexpr int64_t kMaxI64 = (std::numeric_limits<int64_t>::max)();
+    constexpr int64_t kMaxAligned64 = (kMaxI64 / 64) * 64;
+    const int64_t base = reserve_mib > 0 ? reserve_mib : 0;
+    const int64_t eff_free = free_mib > 0 ? free_mib : 0;
+    const int64_t deficit = safe_mib > eff_free ? (safe_mib - eff_free) : 0;
+    if (base >= kMaxAligned64 - deficit) return kMaxAligned64;
+    const int64_t sum = base + deficit;
+    if (sum > kMaxI64 - 63) return kMaxAligned64;
+    return (sum + 63) / 64 * 64;
 }
 
 }  // namespace strata::core

@@ -27,8 +27,8 @@ STRATA_PROPOSAL_HD constexpr int clamp_proposal_depth(int k, int max_k) noexcept
 }
 
 STRATA_PROPOSAL_HD constexpr RowKind rowkind(int t, int T, int nq) noexcept {
-    return t == T - 1 ? (nq == T ? RowKind::NullTail : RowKind::PlainBonus)
-                      : (t < nq ? RowKind::MuOffer : RowKind::PointOffer);
+    return (T > 0 && t == T - 1) ? (nq == T ? RowKind::NullTail : RowKind::PlainBonus)
+                                 : (t < nq ? RowKind::MuOffer : RowKind::PointOffer);
 }
 #undef STRATA_PROPOSAL_HD
 // qbuf owns immutable masked mu, not a renormalized conditional proposal.

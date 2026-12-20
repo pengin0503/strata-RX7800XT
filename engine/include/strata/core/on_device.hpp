@@ -9,12 +9,30 @@ namespace strata::core {
 
 struct OnDevice {
     int previous = -1;
+    cudaError_t err = cudaSuccess;
     explicit OnDevice(int device) {
+        if (device < 0) return;
         int cur = 0;
-        if (device >= 0 && cudaGetDevice(&cur) == cudaSuccess && cur != device && cudaSetDevice(device) == cudaSuccess)
-            previous = cur;
+        err = cudaGetDevice(&cur);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        if (cur != device) {
+            err = cudaSetDevice(device);
+            if (err == cudaSuccess) {
+                previous = cur;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
     }
-    ~OnDevice() { if (previous >= 0) cudaSetDevice(previous); }
+    bool ok() const noexcept { return err == cudaSuccess; }
+    ~OnDevice() {
+        if (previous >= 0 && cudaSetDevice(previous) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+    }
     OnDevice(const OnDevice&) = delete;
     OnDevice& operator=(const OnDevice&) = delete;
 };

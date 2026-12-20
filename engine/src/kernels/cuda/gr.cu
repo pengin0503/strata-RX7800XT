@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 #include "strata/core/hip_wave32_primitives.cuh"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,8 +24,8 @@ namespace {
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int kGfx1101MaxGrid = 60 * 8;
-bool fp32_activations = false;
-bool native_mmvf = false;
+std::atomic<bool> fp32_activations{false};
+std::atomic<bool> native_mmvf{false};
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 constexpr unsigned long long kGrWarpFullMask = 0xFFFFFFFFull;
@@ -112,7 +113,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_norm_kernel(const float* __rest
     float* xnc = xn + (size_t) c * n_embd;
     uint16_t* xqc = xq + (size_t) c * n_embd;
 
-    const bool vec4 = (n_embd & 3) == 0 && (((uintptr_t) Rc | (uintptr_t) wc | (uintptr_t) xnc) & 15u) == 0;
+    const bool vec4 = (n_embd & 3) == 0 && (((uintptr_t) Rc | (uintptr_t) wc | (uintptr_t) xnc) & 15u) == 0 && (FP32_ACT || (((uintptr_t) xqc) & 7u) == 0);
     float ss = 0.0f;
     if (vec4) {
         const int n4 = n_embd >> 2;
@@ -270,7 +271,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_write_kernel(const float* __res
                                 const float* __restrict__ inject, int n_embd, int hc, float* __restrict__ out) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     float* w = (float*) smem_raw;
-    if ((int) threadIdx.x < hc) w[threadIdx.x] = 2.0f * sigmoid_f(__ldg(inject + threadIdx.x) / (float) hc);
+    for (int c = (int) threadIdx.x; c < hc; c += (int) blockDim.x) w[c] = 2.0f * sigmoid_f(__ldg(inject + c) / (float) hc);
     STRATA_HIP_LDS_BARRIER();
     if ((n_embd & 3) == 0 && (((uintptr_t) R | (uintptr_t) block_out | (uintptr_t) out) & 15u) == 0) {
         const int n4_embd = n_embd >> 2;
@@ -343,9 +344,9 @@ inline bool no_multi_gr() {
 
 }  // namespace
 
-void gr_set_fp32_activations(bool enabled) { fp32_activations = enabled; }
-void gr_set_native_mmvf(bool enabled) { native_mmvf = enabled; }
-bool gr_native_mmvf_enabled() { return native_mmvf; }
+void gr_set_fp32_activations(bool enabled) { fp32_activations.store(enabled, std::memory_order_relaxed); }
+void gr_set_native_mmvf(bool enabled) { native_mmvf.store(enabled, std::memory_order_relaxed); }
+bool gr_native_mmvf_enabled() { return native_mmvf.load(std::memory_order_relaxed); }
 
 size_t gr_workspace_init(const GrShapes& s, void* base, GrWorkspace& out) {
     const size_t hc_dim = (size_t) s.hc * (size_t) s.n_embd;
@@ -381,7 +382,7 @@ size_t gr_workspace_init(const GrShapes& s, void* base, GrWorkspace& out) {
 void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,
              const uint16_t* w_inject, float eps, const GrShapes& s, const GrWorkspace& ws, float* mixed,
              float* inject, void* stream) {
-    if (s.n_embd <= 0 || s.hc <= 0 || s.hc_lr <= 0) return;
+    if (s.n_embd <= 0 || s.hc <= 0 || s.hc_lr <= 0 || !R || !w_norm || !w_down || !w_up || !mixed || (w_inject && !inject)) return;
     if (ws.xn == nullptr || ws.xq == nullptr || ws.lq == nullptr || ws.gated == nullptr || ws.lo == nullptr) {
         std::fprintf(stderr, "gr_read: GrWorkspace is not initialised (see gr_workspace_init)\n");
         std::exit(1);
@@ -395,7 +396,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
     const int hc_dim = (int) (s.hc * s.n_embd);
     cudaStream_t st = (cudaStream_t) stream;
 
-    if (native_mmvf) {
+    if (native_mmvf.load(std::memory_order_relaxed)) {
         if ((hc_dim & 1) != 0 || (hc_lr & 1) != 0)
             throw std::invalid_argument("gr_read native MMVF requires even hc*n_embd and hc_lr");
         native_gr_rms_norm_weighted(R, w_norm, ws.xn, n_embd, hc, eps, stream);
@@ -405,7 +406,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         native_gr_pre_gated(ws.xn, ws.gated, mixed, n_embd, hc, w_inject != nullptr, stream);
         if (w_inject != nullptr)
             bf16_gemv_fp32_mmvf(ws.xn, w_inject, inject, hc_dim, hc, stream);
-    } else if (fp32_activations) {
+    } else if (fp32_activations.load(std::memory_order_relaxed)) {
         launch_gr_read_fallback<true, float>(R, w_norm, w_down, w_up, w_inject, eps, n_embd, hc, hc_lr, hc_dim,
                                              hc <= 4, ws, ws.xn, ws.lo, mixed, inject, st);
     } else {
@@ -420,7 +421,7 @@ void gr_read_multi(const float* R, const float* w_norm, const uint16_t* w_down, 
                    float* xn_multi, float* lo_multi, float* gated_multi, float* mixed, float* inject,
                    int n_tok, void* stream) {
     if (n_tok <= 0 || s.n_embd <= 0 || s.hc <= 0 || s.hc_lr <= 0) return;
-    if (!no_multi_gr() && native_mmvf && n_tok > 1 && xn_multi != nullptr && lo_multi != nullptr && gated_multi != nullptr) {
+    if (!no_multi_gr() && native_mmvf.load(std::memory_order_relaxed) && n_tok > 1 && xn_multi != nullptr && lo_multi != nullptr && gated_multi != nullptr) {
         const int n_embd = (int) s.n_embd, hc = (int) s.hc, hc_lr = (int) s.hc_lr;
         const int hc_dim = (int) (s.hc * s.n_embd);
         if ((hc_dim & 1) != 0 || (hc_lr & 1) != 0)
@@ -444,16 +445,21 @@ void gr_read_multi(const float* R, const float* w_norm, const uint16_t* w_down, 
 
 void gr_write(const float* R, const float* block_out, const float* inject, const GrShapes& s, float* R_out,
               void* stream) {
-    if (s.n_embd <= 0 || s.hc <= 0) return;
-    if (native_mmvf) {
+    if (s.n_embd <= 0 || s.hc <= 0 || !R || !block_out || !inject || !R_out) return;
+    if (native_mmvf.load(std::memory_order_relaxed)) {
         native_gr_post(R, block_out, inject, R_out, (int) s.n_embd, (int) s.hc, stream);
     } else {
+        const size_t smem_bytes = (size_t) s.hc * sizeof(float);
+        if (smem_bytes > 49152u) {
+            std::fprintf(stderr, "gr_write: hc=%lld exceeds 48KB shared memory limit\n", (long long) s.hc);
+            std::exit(1);
+        }
         const long long n = (long long) s.hc * s.n_embd;
         const bool vec4 = (s.n_embd & 3) == 0 && (((uintptr_t) R | (uintptr_t) block_out | (uintptr_t) R_out) & 15u) == 0;
         const long long work = vec4 ? (n >> 2) : n;
         int blocks = (int) ((work + THREADS - 1) / THREADS);
         if (blocks > kGfx1101MaxGrid) blocks = kGfx1101MaxGrid;
-        gr_write_kernel<<<blocks, THREADS, (size_t) s.hc * sizeof(float), (cudaStream_t) stream>>>(
+        gr_write_kernel<<<blocks, THREADS, smem_bytes, (cudaStream_t) stream>>>(
             R, block_out, inject, (int) s.n_embd, (int) s.hc, R_out);
     }
     check_gr_launch("gr_write", stream);
@@ -461,8 +467,8 @@ void gr_write(const float* R, const float* block_out, const float* inject, const
 
 void gr_write_multi(const float* R, const float* block_out, const float* inject, const GrShapes& s, float* R_out,
                     int n_tok, void* stream) {
-    if (n_tok <= 0 || s.n_embd <= 0 || s.hc <= 0) return;
-    if (!no_multi_gr() && native_mmvf && n_tok > 1) {
+    if (n_tok <= 0 || s.n_embd <= 0 || s.hc <= 0 || !R || !block_out || !inject || !R_out) return;
+    if (!no_multi_gr() && native_mmvf.load(std::memory_order_relaxed) && n_tok > 1) {
         native_gr_post_multi(R, block_out, inject, R_out, (int) s.n_embd, (int) s.hc, n_tok, stream);
         check_gr_launch("gr_write_multi", stream);
         return;

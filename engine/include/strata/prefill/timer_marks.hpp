@@ -14,7 +14,7 @@ namespace strata::prefill {
 
 /// A mark for `phase` is redundant when the newest recorded mark (ph[used - 1]) is already in that phase.
 inline bool timer_mark_repeats(const int* ph, size_t used, int phase) {
-    return used > 0 && ph[used - 1] == phase;
+    return ph != nullptr && used > 0 && ph[used - 1] == phase;
 }
 
 }  // namespace strata::prefill

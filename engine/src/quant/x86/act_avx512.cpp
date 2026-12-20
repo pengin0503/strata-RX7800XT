@@ -9,12 +9,8 @@
 #include "../registry.hpp"
 #include "strata/quant/act.hpp"
 
-#if defined(_MSC_VER) && !defined(__clang__) && defined(__AVX512VL__) && !defined(__AVX512VNNI__)
-#define __AVX512VNNI__ 1
-#endif
-
-#if !defined(_MSC_VER) && (!defined(__AVX512F__) || !defined(__AVX512BW__) || !defined(__AVX512VL__))
-#error "act_avx512.cpp needs AVX-512 F, BW, and VL"
+#if !defined(_MSC_VER) && (!defined(__AVX512F__) || !defined(__AVX512DQ__) || !defined(__AVX512BW__) || !defined(__AVX512VL__))
+#error "act_avx512.cpp needs AVX-512 F, DQ, BW, and VL"
 #endif
 
 // GCC <= 12 <avx512fintrin.h> implements _mm512_undefined_* as `__Y = __Y`, triggering -W(maybe-)uninitialized under -Werror.
@@ -78,6 +74,16 @@ static inline void store_q8k_bsums4(int16_t* dst, __m512i p512, __m512i sign80, 
     _mm_storel_epi64((__m128i*) dst, _mm_packs_epi32(pairs, pairs));
 }
 
+static constexpr float kFp16Max = 65504.0f;
+
+static inline float q8_clamp_fp16_pos(float v) noexcept {
+    return std::fmin(kFp16Max, v);
+}
+
+static inline float q8_clamp_fp16_sym(float v) noexcept {
+    return std::fmax(-kFp16Max, std::fmin(kFp16Max, v));
+}
+
 static inline float q8_safe_inv_127(float max_abs) noexcept {
     const float inv = (max_abs > 0.0f) ? (127.f / max_abs) : 0.0f;
     return std::isfinite(inv) ? inv : 0.0f;
@@ -118,7 +124,7 @@ void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
                 std::memset(y[i + 0].qs, 0, QK8_0);
             } else {
                 const float max_a = zmm_hmax_abs_pair(a0, a1, absm);
-                y[i + 0].d = f2h(max_a / 127.f);
+                y[i + 0].d = f2h(q8_clamp_fp16_pos(max_a / 127.f));
                 const __m512 mul_a = _mm512_set1_ps(q8_safe_inv_127(max_a));
                 _mm_storeu_si128((__m128i*) (y[i + 0].qs +  0), _mm512_cvtsepi32_epi8(zmm_scale_round_i32(a0, mul_a)));
                 _mm_storeu_si128((__m128i*) (y[i + 0].qs + 16), _mm512_cvtsepi32_epi8(zmm_scale_round_i32(a1, mul_a)));
@@ -128,7 +134,7 @@ void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
                 std::memset(y[i + 1].qs, 0, QK8_0);
             } else {
                 const float max_b = zmm_hmax_abs_pair(b0, b1, absm);
-                y[i + 1].d = f2h(max_b / 127.f);
+                y[i + 1].d = f2h(q8_clamp_fp16_pos(max_b / 127.f));
                 const __m512 mul_b = _mm512_set1_ps(q8_safe_inv_127(max_b));
                 _mm_storeu_si128((__m128i*) (y[i + 1].qs +  0), _mm512_cvtsepi32_epi8(zmm_scale_round_i32(b0, mul_b)));
                 _mm_storeu_si128((__m128i*) (y[i + 1].qs + 16), _mm512_cvtsepi32_epi8(zmm_scale_round_i32(b1, mul_b)));
@@ -138,8 +144,8 @@ void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
 
         const float max_a = zmm_hmax_abs_pair(a0, a1, absm);
         const float max_b = zmm_hmax_abs_pair(b0, b1, absm);
-        const float d_a = max_a / 127.f;
-        const float d_b = max_b / 127.f;
+        const float d_a = q8_clamp_fp16_pos(max_a / 127.f);
+        const float d_b = q8_clamp_fp16_pos(max_b / 127.f);
         y[i + 0].d = f2h(d_a);
         y[i + 1].d = f2h(d_b);
         const __m512 mul_a = _mm512_set1_ps(q8_safe_inv_127(max_a));
@@ -164,7 +170,7 @@ void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         }
 
         const float max_scalar = zmm_hmax_abs_pair(v0, v1, absm);
-        const float d = max_scalar / 127.f;
+        const float d = q8_clamp_fp16_pos(max_scalar / 127.f);
         y[i].d = f2h(d);
         const __m512 mul = _mm512_set1_ps(q8_safe_inv_127(max_scalar));
 
@@ -205,13 +211,13 @@ void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
                 std::memset(y[i + 0].qs, 0, QK8_1);
             } else {
                 const float max_a = zmm_hmax_abs_pair(a0, a1, absm);
-                const float d_a = max_a / 127.f;
+                const float d_a = q8_clamp_fp16_pos(max_a / 127.f);
                 y[i + 0].d = f2h(d_a);
                 const __m512 mul_a = _mm512_set1_ps(q8_safe_inv_127(max_a));
                 const __m512i ia0 = zmm_scale_round_i32(a0, mul_a);
                 const __m512i ia1 = zmm_scale_round_i32(a1, mul_a);
                 const int sumi_a = _mm512_reduce_add_epi32(_mm512_add_epi32(ia0, ia1));
-                y[i + 0].s = f2h(d_a * (float) sumi_a);
+                y[i + 0].s = f2h(q8_clamp_fp16_sym(d_a * (float) sumi_a));
                 _mm_storeu_si128((__m128i*) (y[i + 0].qs +  0), _mm512_cvtsepi32_epi8(ia0));
                 _mm_storeu_si128((__m128i*) (y[i + 0].qs + 16), _mm512_cvtsepi32_epi8(ia1));
             }
@@ -221,13 +227,13 @@ void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
                 std::memset(y[i + 1].qs, 0, QK8_1);
             } else {
                 const float max_b = zmm_hmax_abs_pair(b0, b1, absm);
-                const float d_b = max_b / 127.f;
+                const float d_b = q8_clamp_fp16_pos(max_b / 127.f);
                 y[i + 1].d = f2h(d_b);
                 const __m512 mul_b = _mm512_set1_ps(q8_safe_inv_127(max_b));
                 const __m512i ib0 = zmm_scale_round_i32(b0, mul_b);
                 const __m512i ib1 = zmm_scale_round_i32(b1, mul_b);
                 const int sumi_b = _mm512_reduce_add_epi32(_mm512_add_epi32(ib0, ib1));
-                y[i + 1].s = f2h(d_b * (float) sumi_b);
+                y[i + 1].s = f2h(q8_clamp_fp16_sym(d_b * (float) sumi_b));
                 _mm_storeu_si128((__m128i*) (y[i + 1].qs +  0), _mm512_cvtsepi32_epi8(ib0));
                 _mm_storeu_si128((__m128i*) (y[i + 1].qs + 16), _mm512_cvtsepi32_epi8(ib1));
             }
@@ -236,8 +242,8 @@ void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
 
         const float max_a = zmm_hmax_abs_pair(a0, a1, absm);
         const float max_b = zmm_hmax_abs_pair(b0, b1, absm);
-        const float d_a = max_a / 127.f;
-        const float d_b = max_b / 127.f;
+        const float d_a = q8_clamp_fp16_pos(max_a / 127.f);
+        const float d_b = q8_clamp_fp16_pos(max_b / 127.f);
         y[i + 0].d = f2h(d_a);
         y[i + 1].d = f2h(d_b);
         const __m512 mul_a = _mm512_set1_ps(q8_safe_inv_127(max_a));
@@ -249,8 +255,8 @@ void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         const __m512i ib1 = zmm_scale_round_i32(b1, mul_b);
         const int sumi_a = _mm512_reduce_add_epi32(_mm512_add_epi32(ia0, ia1));
         const int sumi_b = _mm512_reduce_add_epi32(_mm512_add_epi32(ib0, ib1));
-        y[i + 0].s = f2h(d_a * (float) sumi_a);
-        y[i + 1].s = f2h(d_b * (float) sumi_b);
+        y[i + 0].s = f2h(q8_clamp_fp16_sym(d_a * (float) sumi_a));
+        y[i + 1].s = f2h(q8_clamp_fp16_sym(d_b * (float) sumi_b));
         _mm_storeu_si128((__m128i*) (y[i + 0].qs +  0), _mm512_cvtsepi32_epi8(ia0));
         _mm_storeu_si128((__m128i*) (y[i + 0].qs + 16), _mm512_cvtsepi32_epi8(ia1));
         _mm_storeu_si128((__m128i*) (y[i + 1].qs +  0), _mm512_cvtsepi32_epi8(ib0));
@@ -267,14 +273,14 @@ void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         }
 
         const float max_scalar = zmm_hmax_abs_pair(v0, v1, absm);
-        const float d = max_scalar / 127.f;
+        const float d = q8_clamp_fp16_pos(max_scalar / 127.f);
         y[i].d = f2h(d);
         const __m512 mul = _mm512_set1_ps(q8_safe_inv_127(max_scalar));
 
         const __m512i i0 = zmm_scale_round_i32(v0, mul);
         const __m512i i1 = zmm_scale_round_i32(v1, mul);
         const int sumi = _mm512_reduce_add_epi32(_mm512_add_epi32(i0, i1));
-        y[i].s = f2h(d * (float) sumi);
+        y[i].s = f2h(q8_clamp_fp16_sym(d * (float) sumi));
         _mm_storeu_si128((__m128i*) (y[i].qs +  0), _mm512_cvtsepi32_epi8(i0));
         _mm_storeu_si128((__m128i*) (y[i].qs + 16), _mm512_cvtsepi32_epi8(i1));
     }

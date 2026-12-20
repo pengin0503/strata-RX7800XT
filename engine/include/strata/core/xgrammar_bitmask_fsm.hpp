@@ -22,7 +22,7 @@ inline constexpr std::size_t kXgrammarQwen4VocabSize = 248320u;
 inline constexpr std::size_t kXgrammarDefaultMaxJumpSteps = 32u;
 
 using XgrammarStateId = std::uint32_t;
-inline constexpr XgrammarStateId kXgrammarInvalidState = std::numeric_limits<XgrammarStateId>::max();
+inline constexpr XgrammarStateId kXgrammarInvalidState = (std::numeric_limits<XgrammarStateId>::max)();
 
 // Dynamic env toggle: default OFF; ONLY exact "1" enables (matches strata_opt_common::env_flag_enabled).
 inline bool xgrammar_bitmask_enabled() noexcept {
@@ -83,13 +83,13 @@ public:
     }
 
     void merge_or(const VocabBitmask& other) noexcept {
-        const std::size_t common = std::min(words_.size(), other.words_.size());
+        const std::size_t common = (std::min)(words_.size(), other.words_.size());
         for (std::size_t i = 0; i < common; ++i) words_[i] |= other.words_[i];
         mask_trailing_bits();
     }
 
     void intersect_and(const VocabBitmask& other) noexcept {
-        const std::size_t common = std::min(words_.size(), other.words_.size());
+        const std::size_t common = (std::min)(words_.size(), other.words_.size());
         for (std::size_t i = 0; i < common; ++i) words_[i] &= other.words_[i];
         std::fill(words_.begin() + static_cast<std::ptrdiff_t>(common), words_.end(), 0u);
         mask_trailing_bits();
@@ -116,7 +116,7 @@ public:
             if (w == 0u) continue;
             if (found || (w & (w - 1u)) != 0u) return false;
             const std::size_t pos = (wi << 5u) + static_cast<std::size_t>(std::countr_zero(w));
-            if (pos > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) return false;
+            if (pos > static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)())) return false;
             found = true;
             candidate = static_cast<std::uint32_t>(pos);
         }
@@ -128,7 +128,7 @@ public:
         BitmaskApplyResult result{};
         if (logits == nullptr || n == 0u || vocab_size_ == 0u) return result;
 
-        const std::size_t effective = std::min(n, vocab_size_);
+        const std::size_t effective = (std::min)(n, vocab_size_);
         result.effective_vocab = effective;
 
         const std::size_t full_words = effective >> 5u;
@@ -284,7 +284,7 @@ public:
                                               std::uint32_t end_token,
                                               XgrammarStateId next_state) {
         if (!is_valid_state(state) || vocab_size_ == 0u || begin_token >= end_token) return 0u;
-        const std::size_t limit = std::min<std::size_t>(end_token, vocab_size_);
+        const std::size_t limit = (std::min<std::size_t>)(end_token, vocab_size_);
         auto& s = states_[state];
         std::size_t added = 0u;
         for (std::size_t t = begin_token; t < limit; ++t) {

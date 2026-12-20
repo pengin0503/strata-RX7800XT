@@ -12,6 +12,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -106,9 +107,10 @@ inline std::string format_gpu_memory_report(const std::vector<Card>& cards, uint
 /// own estimate was off. Empty when the card has at least what was planned (nothing to explain).
 inline std::string planned_vs_free_text(int64_t planned_mib, int64_t free_mib) {
     if (planned_mib <= 0 || free_mib >= planned_mib) return {};
+    const int64_t clamped_free = (std::max<int64_t>)(free_mib, 0);
     return "the layer split planned to keep " + std::to_string((long long) planned_mib) + " MiB free here after loading; " +
-           std::to_string((long long) std::max<int64_t>(free_mib, 0)) + " MiB are free, so " +
-           std::to_string((long long) (planned_mib - std::max<int64_t>(free_mib, 0))) + " MiB went to something the plan did not count";
+           std::to_string((long long) clamped_free) + " MiB are free, so " +
+           std::to_string((long long) (planned_mib - clamped_free)) + " MiB went to something the plan did not count";
 }
 
 // ---------------------------------------------------------------------------------------------- the driver query
@@ -187,20 +189,33 @@ inline bool query_other_processes(const char* pci_bus_id, std::vector<Process>& 
             unsigned int count = (unsigned int) recs.size();
             int rc = call(dev, &count, recs.data());
             if (rc == 7 && count > recs.size()) {            // NVML_ERROR_INSUFFICIENT_SIZE: `count` is the number
-                recs.resize((size_t) count + 8);
-                count = (unsigned int) recs.size();
+                constexpr unsigned int kMaxNvmlProcs = 65536u;
+                const unsigned int capped = (std::min)(count, kMaxNvmlProcs);
+                try {
+                    recs.resize(static_cast<size_t>(capped) + 8u);
+                } catch (...) {
+                    continue;
+                }
+                count = static_cast<unsigned int>(recs.size());
                 rc = call(dev, &count, recs.data());
             }
             if (rc != 0) continue;
             ok = true;
             for (unsigned int i = 0; i < count && i < recs.size(); ++i) {
+                const uint64_t mib = recs[i].usedGpuMemory == detail::kNvmlNotAvailable
+                    ? 0u : static_cast<uint64_t>(recs[i].usedGpuMemory >> 20);
                 bool seen = false;
-                for (Process& p : out)
-                    if (p.pid == recs[i].pid) { seen = true; break; }
+                for (Process& p : out) {
+                    if (p.pid == recs[i].pid) {
+                        if (p.used_mib == 0 && mib != 0) p.used_mib = mib;
+                        seen = true;
+                        break;
+                    }
+                }
                 if (seen) continue;
                 Process p;
                 p.pid = recs[i].pid;
-                p.used_mib = recs[i].usedGpuMemory == detail::kNvmlNotAvailable ? 0 : (uint64_t) (recs[i].usedGpuMemory >> 20);
+                p.used_mib = mib;
                 if (n.name) {
                     char buf[260] = {};
                     if (n.name(p.pid, buf, (unsigned int) sizeof buf) == 0) p.name = buf;

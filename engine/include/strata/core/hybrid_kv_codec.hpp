@@ -13,8 +13,15 @@ inline bool hybrid_v_tq4_enabled() {
 // Only for persisted snapshots, not for the device block movers. Keep low
 // nibble 3 (K8V4) and the rotation bit. Old 3/19 images stored either codec
 // without saying which, so neither is safe to reinterpret across restarts.
+inline constexpr int kHybridFormatBase = 3;
+inline constexpr int kHybridFormatRotBit = 16;
+inline constexpr int kHybridFormatQ4Bit = 32;
+inline constexpr int kHybridFormatTq4Bit = 64;
+static_assert((kHybridFormatBase & (kHybridFormatRotBit | kHybridFormatQ4Bit | kHybridFormatTq4Bit)) == 0,
+              "hybrid snapshot format bits must be disjoint");
+
 constexpr int hybrid_snapshot_format(bool rotated, bool tq4) {
-    return 3 | (rotated ? 16 : 0) | (tq4 ? 64 : 32);
+    return kHybridFormatBase | (rotated ? kHybridFormatRotBit : 0) | (tq4 ? kHybridFormatTq4Bit : kHybridFormatQ4Bit);
 }
 
 } // namespace strata::core

@@ -397,6 +397,7 @@ bool iq128_down_supported(int type) noexcept {
 
 void iq128_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                    int nt, float* const* ff, int r0, int r1) {
+    if (!blob || !act || !ff || n <= 0 || nt <= 0 || r0 < 0 || r0 >= r1) return;
     switch (type) {
         case 18: gu_rows_nt<18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 21: gu_rows_nt<21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -408,7 +409,7 @@ void iq128_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void iq128_down_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                      float* const* out, int r0, int r1) {
-    if (nt <= 0 || r0 >= r1) return;
+    if (!w || !hq || !out || n <= 0 || nt <= 0 || r0 < 0 || r0 >= r1) return;
     if (type != 20 && type != 42) return;
     const int pf = prefetch_distance();
     if (type == 20) {
@@ -445,6 +446,7 @@ void iq128_down_rows(int type, const uint8_t* w, size_t row_bytes, int n, const 
 // (q8k_quant_parity checks it), including the NaN and degenerate-block behavior: `ax > amax` is false for a NaN
 // and max_ps returns its second operand for a NaN first one, and a zero block leaves bsums as the reference does.
 void q8k_quant_avx1(const float* x, void* vy, int64_t k) {
+    if (!x || !vy || k <= 0) return;
     block_q8_K* y = (block_q8_K*) vy;
     const int64_t nb = k / QK_K;
     if (nb <= 0) return;
@@ -458,9 +460,10 @@ void q8k_quant_avx1(const float* x, void* vy, int64_t k) {
         __m128 h = _mm_max_ps(m, _mm_movehl_ps(m, m));
         h = _mm_max_ss(h, _mm_movehdup_ps(h));
         const float amax = _mm_cvtss_f32(h);
-        if (!amax) {
+        if (!amax || !std::isfinite(amax)) {
             y[i].d = 0;
             std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
             continue;
         }
         float mx = 0.f;
@@ -473,6 +476,12 @@ void q8k_quant_avx1(const float* x, void* vy, int64_t k) {
                 mx = x[j + b];
                 break;
             }
+        }
+        if (mx == 0.f) {
+            y[i].d = 0;
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
         }
         const float iscale = -127.f / mx;
         const __m128 vis = _mm_set1_ps(iscale);

@@ -91,7 +91,9 @@ struct Gfx1101LaunchDims {
 inline BackendStatus validate_gfx1101_launch_dims(const Gfx1101LaunchDims& d) noexcept {
   if (d.grid_x == 0U || d.grid_y == 0U || d.grid_z == 0U ||
       d.grid_x > kGfx1101MaxGridX || d.grid_y > kGfx1101MaxGridY || d.grid_z > kGfx1101MaxGridZ ||
-      d.block_x == 0U || d.block_y == 0U || d.block_z == 0U) {
+      d.block_x == 0U || d.block_y == 0U || d.block_z == 0U ||
+      d.block_x > kGfx1101MaxBlockThreads || d.block_y > kGfx1101MaxBlockThreads ||
+      d.block_z > kGfx1101MaxBlockThreads) {
     return BackendStatus::InvalidLaunchDims;
   }
   const uint64_t tpb = static_cast<uint64_t>(d.block_x) * d.block_y * d.block_z;
@@ -158,17 +160,25 @@ inline HybridBudgetReport evaluate_zero_ssd_budget(const HybridBudgetConfig& cfg
   r.total_vram_hot_slots = kNumMoeLayers * cfg.vram_hot_experts_per_layer;
   r.total_ram_cold_slots = kNumMoeLayers * cold_per_layer;
 
+  auto sat_mul_u64 = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+    if (a == 0ULL || b == 0ULL) return 0ULL;
+    return (a > std::numeric_limits<uint64_t>::max() / b) ? std::numeric_limits<uint64_t>::max() : (a * b);
+  };
+  auto sat_add_u64 = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+    return (a > std::numeric_limits<uint64_t>::max() - b) ? std::numeric_limits<uint64_t>::max() : (a + b);
+  };
   r.vram_trunk_bytes = cfg.vram_trunk_and_shared_bytes;
   r.vram_gdp_state_bytes = kGdpTotalStateBytes;
   r.vram_dsa_kv_bytes = kv_layout.total_bytes;
-  r.vram_hot_experts_bytes = static_cast<uint64_t>(r.total_vram_hot_slots) * cfg.bytes_per_routed_expert;
-  r.vram_staging_bytes = static_cast<uint64_t>(cfg.h2d_ring_slots) * cfg.bytes_per_routed_expert;
-  r.vram_total_bytes = r.vram_trunk_bytes + r.vram_gdp_state_bytes + r.vram_dsa_kv_bytes +
-                       r.vram_hot_experts_bytes + r.vram_staging_bytes;
+  r.vram_hot_experts_bytes = sat_mul_u64(static_cast<uint64_t>(r.total_vram_hot_slots), cfg.bytes_per_routed_expert);
+  r.vram_staging_bytes = sat_mul_u64(static_cast<uint64_t>(cfg.h2d_ring_slots), cfg.bytes_per_routed_expert);
+  r.vram_total_bytes = sat_add_u64(
+      sat_add_u64(sat_add_u64(r.vram_trunk_bytes, r.vram_gdp_state_bytes), r.vram_dsa_kv_bytes),
+      sat_add_u64(r.vram_hot_experts_bytes, r.vram_staging_bytes));
 
-  r.ram_cold_experts_bytes = static_cast<uint64_t>(r.total_ram_cold_slots) * cfg.bytes_per_routed_expert;
-  r.ram_pinned_staging_bytes = static_cast<uint64_t>(cfg.h2d_ring_slots) * cfg.bytes_per_routed_expert;
-  r.ram_total_bytes = r.ram_cold_experts_bytes + r.ram_pinned_staging_bytes;
+  r.ram_cold_experts_bytes = sat_mul_u64(static_cast<uint64_t>(r.total_ram_cold_slots), cfg.bytes_per_routed_expert);
+  r.ram_pinned_staging_bytes = sat_mul_u64(static_cast<uint64_t>(cfg.h2d_ring_slots), cfg.bytes_per_routed_expert);
+  r.ram_total_bytes = sat_add_u64(r.ram_cold_experts_bytes, r.ram_pinned_staging_bytes);
 
   const uint64_t vram_ov = (r.vram_total_bytes > cfg.vram_safe_cap_bytes) ? (r.vram_total_bytes - cfg.vram_safe_cap_bytes) : 0ULL;
   const uint64_t ram_ov = (r.ram_total_bytes > cfg.ram_safe_cap_bytes) ? (r.ram_total_bytes - cfg.ram_safe_cap_bytes) : 0ULL;
@@ -240,6 +250,10 @@ class PinnedH2DRingBuffer {
   void release() {
 #ifdef NEMOCHONK_ENABLE_HIP
     for (auto& s : slots_) {
+      if (s.state == RingSlotState::InFlight && s.transfer_done != nullptr) {
+        (void)hipEventSynchronize(s.transfer_done);
+        s.state = RingSlotState::Free;
+      }
       if (s.transfer_done) { (void)hipEventDestroy(s.transfer_done); s.transfer_done = nullptr; }
       if (s.pinned_host_ptr) { (void)hipHostFree(s.pinned_host_ptr); s.pinned_host_ptr = nullptr; }
     }
@@ -313,8 +327,12 @@ class PinnedH2DRingBuffer {
     slot.sequence_id = next_seq_++;
 
 #ifdef NEMOCHONK_ENABLE_HIP
-    if (hipMemcpyAsync(dst_device_ptr, staging_ptr, static_cast<size_t>(byte_size), hipMemcpyHostToDevice, h2d_stream) != hipSuccess ||
-        hipEventRecord(slot.transfer_done, h2d_stream) != hipSuccess) {
+    if (hipMemcpyAsync(dst_device_ptr, staging_ptr, static_cast<size_t>(byte_size), hipMemcpyHostToDevice, h2d_stream) != hipSuccess) {
+      slot.state = RingSlotState::Free;
+      return BackendStatus::HipRuntimeError;
+    }
+    if (hipEventRecord(slot.transfer_done, h2d_stream) != hipSuccess) {
+      (void)hipStreamSynchronize(h2d_stream);
       slot.state = RingSlotState::Free;
       return BackendStatus::HipRuntimeError;
     }
@@ -539,11 +557,28 @@ class ColdExpertThreadPool {
   std::future<void> submit(std::function<void()> task) {
     auto promise = std::make_shared<std::promise<void>>();
     std::future<void> fut = promise->get_future();
-    if (workers_.empty()) { task(); promise->set_value(); return fut; }
+    auto run_guarded = [](std::function<void()>& t, const std::shared_ptr<std::promise<void>>& p) noexcept {
+      try {
+        t();
+        p->set_value();
+      } catch (...) {
+        p->set_exception(std::current_exception());
+      }
+    };
+    bool run_inline = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      if (stop_) { task(); promise->set_value(); return fut; }
-      tasks_.push([t = std::move(task), p = std::move(promise)]() mutable { t(); p->set_value(); });
+      if (stop_ || workers_.empty()) {
+        run_inline = true;
+      } else {
+        tasks_.push([t = std::move(task), p = promise, run_guarded]() mutable {
+          run_guarded(t, p);
+        });
+      }
+    }
+    if (run_inline) {
+      run_guarded(task, promise);
+      return fut;
     }
     cv_.notify_one();
     return fut;
@@ -749,11 +784,18 @@ inline bool can_run_non_donating_rms_norm(const float* residual_in, const float*
                                           const float* residual_sum_out, size_t num_elems, bool shortcut_moe_pos1) noexcept {
   if (!residual_in || !norm_out) return false;
   if (!shortcut_moe_pos1 || num_elems == 0U) return true;
-  const uintptr_t rb = reinterpret_cast<uintptr_t>(residual_in), re = rb + num_elems * sizeof(float);
-  const uintptr_t ob = reinterpret_cast<uintptr_t>(norm_out), oe = ob + num_elems * sizeof(float);
+  if (num_elems > std::numeric_limits<size_t>::max() / sizeof(float)) return false;
+  const uintptr_t bytes = static_cast<uintptr_t>(num_elems * sizeof(float));
+  const uintptr_t rb = reinterpret_cast<uintptr_t>(residual_in);
+  const uintptr_t ob = reinterpret_cast<uintptr_t>(norm_out);
+  if (bytes > std::numeric_limits<uintptr_t>::max() - rb ||
+      bytes > std::numeric_limits<uintptr_t>::max() - ob) return false;
+  const uintptr_t re = rb + bytes, oe = ob + bytes;
   if (!(oe <= rb || re <= ob)) return false;
   if (residual_sum_out) {
-    const uintptr_t sb = reinterpret_cast<uintptr_t>(residual_sum_out), se = sb + num_elems * sizeof(float);
+    const uintptr_t sb = reinterpret_cast<uintptr_t>(residual_sum_out);
+    if (bytes > std::numeric_limits<uintptr_t>::max() - sb) return false;
+    const uintptr_t se = sb + bytes;
     if (!(se <= rb || re <= sb)) return false;
   }
   return true;
@@ -1237,7 +1279,13 @@ inline BackendStatus gdp_fused_gates_decode_host_ref(const GdpFusedGatesDecodeDi
 
   GdpFusedGatesDecodeStats st{};
   const uint32_t nh = d.num_heads, dk = d.head_dim_k, dv = d.head_dim_v;
-  std::vector<float> qn(dk, 0.0f), kn(dk, 0.0f);
+  std::vector<float> qn, kn;
+  try {
+    qn.assign(dk, 0.0f);
+    kn.assign(dk, 0.0f);
+  } catch (const std::bad_alloc&) {
+    return BackendStatus::BudgetExceeded;
+  }
 
   for (uint32_t b = 0U; b < d.batch_size; ++b) {
     for (uint32_t s = 0U; s < d.spec_len; ++s) {
@@ -1447,7 +1495,12 @@ inline bool validate_fp8_paged_mqa_logits_config(const Fp8PagedMqaLogitsConfig& 
   if (!is_normal_fp8_paged_mqa_layout(cfg.cache_layout) || cfg.sparse_indexer_max_logits_mb == 0U || elem_bytes == 0U) {
     return false;
   }
-  return static_cast<uint64_t>(q_rows) * t_all * elem_bytes <= static_cast<uint64_t>(cfg.sparse_indexer_max_logits_mb) * kMiB;
+  const uint64_t limit_bytes = static_cast<uint64_t>(cfg.sparse_indexer_max_logits_mb) * kMiB;
+  const uint64_t rows_cols = static_cast<uint64_t>(q_rows) * static_cast<uint64_t>(t_all);
+  if (rows_cols > limit_bytes / static_cast<uint64_t>(elem_bytes)) {
+    return false;
+  }
+  return rows_cols * static_cast<uint64_t>(elem_bytes) <= limit_bytes;
 }
 
 // 7e. MTP Shortcut Pre-Norm Order Guard (Mistral5#13)
@@ -1637,6 +1690,14 @@ class HybridBackendCoordinator {
 
     std::vector<std::vector<float>> cold_outputs(n_cold);
     std::vector<std::future<void>> cold_futures;
+    struct ColdFuturesJoinGuard {
+      std::vector<std::future<void>>& futures;
+      ~ColdFuturesJoinGuard() noexcept {
+        for (auto& f : futures) {
+          if (f.valid()) f.wait();
+        }
+      }
+    } cold_join_guard{cold_futures};
     cold_futures.reserve(n_cold);
     for (size_t i = 0U; i < n_cold; ++i) {
       cold_outputs[i].assign(dim, 0.0f);
@@ -1705,7 +1766,9 @@ class HybridBackendCoordinator {
                                     ? HipKernelId::GdpBf16ConvStateFused
                                     : HipKernelId::GdpBf16ConvStateF32Rollback;
         if (desc.batch_size == 0U || desc.channels == 0U) { dispatch_stats_.record(kid); return BackendStatus::Ok; }
-        const size_t y_bytes = static_cast<size_t>(desc.batch_size) * desc.channels * sizeof(float);
+        const uint64_t y_elems = static_cast<uint64_t>(desc.batch_size) * static_cast<uint64_t>(desc.channels);
+        if (y_elems > std::numeric_limits<size_t>::max() / sizeof(float)) return BackendStatus::InvalidArgument;
+        const size_t y_bytes = static_cast<size_t>(y_elems) * sizeof(float);
         if (!can_fuse_alias_safe(desc.y_out, y_bytes, desc.x_in, y_bytes)) {
           ++dispatch_stats_.gdp_alias_safety_rejections;
           return BackendStatus::AliasSafetyViolation;
@@ -1771,7 +1834,9 @@ class HybridBackendCoordinator {
           return BackendStatus::Ok;
         }
         if (!desc.x_in || !desc.gate_in || !desc.out) return BackendStatus::InvalidArgument;
-        const size_t io_bytes = static_cast<size_t>(desc.num_rows) * desc.dim * sizeof(float);
+        const uint64_t io_elems = static_cast<uint64_t>(desc.num_rows) * static_cast<uint64_t>(desc.dim);
+        if (io_elems > std::numeric_limits<size_t>::max() / sizeof(float)) return BackendStatus::InvalidArgument;
+        const size_t io_bytes = static_cast<size_t>(io_elems) * sizeof(float);
         const size_t w_bytes = static_cast<size_t>(desc.dim) * sizeof(float);
         if (!can_fuse_alias_safe(desc.out, io_bytes, desc.x_in, io_bytes) ||
             !can_fuse_alias_safe(desc.out, io_bytes, desc.gate_in, io_bytes) ||
@@ -1795,15 +1860,31 @@ class HybridBackendCoordinator {
 
       case GdpBf16GatedNormOp::ContUnaryMulStridedW32: {
         if (!desc.mul_in || !desc.gate_base || !desc.out) return BackendStatus::InvalidArgument;
-        const uint64_t total = static_cast<uint64_t>(desc.gate_view.ne[0]) * desc.gate_view.ne[1] *
-                               desc.gate_view.ne[2] * desc.gate_view.ne[3];
-        if (total == 0ULL) { dispatch_stats_.record(HipKernelId::GdpContUnaryMulStridedW32); return BackendStatus::Ok; }
+        uint64_t total = 1ULL;
+        for (int d = 0; d < 4; ++d) {
+          const uint64_t n = static_cast<uint64_t>(desc.gate_view.ne[d]);
+          if (n == 0ULL) { dispatch_stats_.record(HipKernelId::GdpContUnaryMulStridedW32); return BackendStatus::Ok; }
+          if (total > (std::numeric_limits<size_t>::max() / sizeof(float)) / n) return BackendStatus::InvalidArgument;
+          total *= n;
+        }
         const size_t out_bytes = static_cast<size_t>(total) * sizeof(float);
         if (!can_fuse_alias_safe(desc.out, out_bytes, desc.mul_in, out_bytes) ||
             !can_fuse_strided_alias_safe(desc.out, out_bytes, desc.gate_base, desc.gate_buffer_bytes,
                                          is_contiguous_view_4d(desc.gate_view))) {
           ++dispatch_stats_.gdp_alias_safety_rejections;
           return BackendStatus::AliasSafetyViolation;
+        }
+        uint64_t max_gate_off = desc.gate_view.offset;
+        for (int d = 0; d < 4; ++d) {
+          const uint64_t span_n = static_cast<uint64_t>(desc.gate_view.ne[d]) - 1ULL;
+          if (span_n > 0ULL && desc.gate_view.stride[d] > (std::numeric_limits<uint64_t>::max() - max_gate_off) / span_n) {
+            return BackendStatus::InvalidArgument;
+          }
+          max_gate_off += span_n * desc.gate_view.stride[d];
+        }
+        if (max_gate_off >= std::numeric_limits<size_t>::max() / sizeof(float) ||
+            desc.gate_buffer_bytes < static_cast<size_t>(max_gate_off + 1ULL) * sizeof(float)) {
+          return BackendStatus::InvalidArgument;
         }
 #if !defined(__HIPCC__)
         if (!cont_unary_mul_strided_w32(desc.mul_in, desc.gate_base, desc.gate_buffer_bytes,
@@ -2086,7 +2167,12 @@ class HybridBackendCoordinator {
       return BackendStatus::Ok;
     }
 
-    const uint32_t n_groups = (cfg.tile_k + kMoeMxfp4GroupSize - 1U) / kMoeMxfp4GroupSize;
+#if defined(__HIPCC__)
+    if (strata::nemochonk::hip::warmup_rdna3_wmma_tiles(cfg, compute_stream_, &rep, nullptr) != hipSuccess) {
+      return BackendStatus::HipRuntimeError;
+    }
+#else
+    const uint32_t n_groups = ((cfg.tile_k - 1U) / kMoeMxfp4GroupSize) + 1U;
     std::vector<uint8_t> dummy_w(static_cast<size_t>(cfg.tile_n) * (cfg.tile_k / 2U), 0x22U);
     std::vector<uint8_t> dummy_s(static_cast<size_t>(cfg.tile_n) * n_groups, 127U);
 
@@ -2101,6 +2187,7 @@ class HybridBackendCoordinator {
     if (cfg.warm_m_skinny) { if (auto st = run_dummy(1U); st != BackendStatus::Ok) return st; rep.warmed_skinny_path = true; ++rep.tiles_warmed; }
     if (cfg.warm_m_narrow) { if (auto st = run_dummy(8U); st != BackendStatus::Ok) return st; rep.warmed_narrow_path = true; ++rep.tiles_warmed; }
     if (cfg.warm_m_wmma)   { if (auto st = run_dummy(16U); st != BackendStatus::Ok) return st; rep.warmed_wmma_16x16x16_path = true; ++rep.tiles_warmed; }
+#endif
 
     wmma_tiles_warmed_ = (rep.tiles_warmed > 0U);
     dispatch_stats_.record(HipKernelId::Rdna3WmmaTileWarmup);

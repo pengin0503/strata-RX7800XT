@@ -45,7 +45,8 @@ inline std::string parts(const OwnOnlySplit& s, int64_t layers, bool staged_name
     // the first part of the sentence's first clause carries "N of L layers"
     if (with_total && !out.empty()) {
         const size_t at = out.find(" on ");
-        out = out.substr(0, at) + " of " + std::to_string(layers) + " layers" + out.substr(at);
+        if (at != std::string::npos)
+            out = out.substr(0, at) + " of " + std::to_string(layers) + " layers" + out.substr(at);
     }
     return out;
 }

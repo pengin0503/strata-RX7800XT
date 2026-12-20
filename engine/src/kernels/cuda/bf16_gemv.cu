@@ -388,14 +388,21 @@ void bf16_gemv(const uint16_t* x, const uint16_t* w, float* y, int64_t n_in, int
     bf16_gemv_warp_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(x, w, y, n_in, n_out);
     finish(stream, "bf16_gemv(warp)");
 #else
+    auto checked_grid = [](int64_t g, const char* what) -> unsigned {
+        if (g <= 0 || g > 0x7fffffffLL) {
+            std::fprintf(stderr, "%s: grid dimension %lld out of range\n", what, (long long) g);
+            std::exit(1);
+        }
+        return (unsigned) g;
+    };
     if (n_out >= 64) {
         const int warps = THREADS / 32;
-        const unsigned grid = (unsigned) ((n_out + warps - 1) / warps);
+        const unsigned grid = checked_grid((n_out + warps - 1) / warps, "bf16_gemv(warp)");
         bf16_gemv_warp_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(x, w, y, n_in, n_out);
         finish(stream, "bf16_gemv(warp)");
         return;
     }
-    const unsigned grid = (unsigned) ((n_out + THREADS - 1) / THREADS);
+    const unsigned grid = checked_grid((n_out + THREADS - 1) / THREADS, "bf16_gemv");
     bf16_gemv_naive_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(x, w, y, n_in, n_out);
     finish(stream, "bf16_gemv");
 #endif
@@ -406,7 +413,12 @@ void bf16_gemv_pair(const uint16_t* x, const uint16_t* w1, float* y1, int64_t n_
     if (n_in <= 0 || (n_out1 <= 0 && n_out2 <= 0)) return;
     const int warps = THREADS / 32;
     const long long n_out = n_out1 > n_out2 ? n_out1 : n_out2;
-    const unsigned grid = (unsigned) ((n_out + warps - 1) / warps);
+    const int64_t grid64 = (n_out + warps - 1) / warps;
+    if (grid64 <= 0 || grid64 > 0x7fffffffLL) {
+        std::fprintf(stderr, "bf16_gemv_pair: grid dimension %lld out of range\n", (long long) grid64);
+        std::exit(1);
+    }
+    const unsigned grid = (unsigned) grid64;
     bf16_gemv_pair_warp_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(
         x, w1, y1, n_out1, w2, y2, n_out2, n_in);
     finish(stream, "bf16_gemv_pair");
@@ -429,9 +441,13 @@ void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_i
         finish(stream, "bf16_gemv_split(warp)");
         return;
     }
-    if (threads_per_row <= 0 || (threads_per_row & (threads_per_row - 1)) != 0) {
+    if (threads_per_row <= 0 || threads_per_row > 1024 || (threads_per_row & (threads_per_row - 1)) != 0) {
         std::fprintf(stderr, "bf16_gemv_split: threads_per_row %d must be a power of two (32 selects the "
                              "warp-per-row path)\n", threads_per_row);
+        std::exit(1);
+    }
+    if (n_out > 0x7fffffffLL) {
+        std::fprintf(stderr, "bf16_gemv_split: grid dimension %lld out of range\n", (long long) n_out);
         std::exit(1);
     }
     const unsigned grid = (unsigned) n_out;

@@ -824,10 +824,12 @@ bool hip_unsloth_wmma_gemm_bf16(const uint16_t* X, int64_t ldx, const uint16_t* 
 bool hip_unsloth_wmma_q80_mmvq(const void* W_q8_0, const void* X_q8_1, float* Y,
                                int n_in, int n_out, int ncols, void* stream) {
     if (!W_q8_0 || !X_q8_1 || !Y || n_in <= 0 || n_out <= 0) return false;
+    if (((reinterpret_cast<std::uintptr_t>(W_q8_0) & 1u) != 0) ||
+        ((reinterpret_cast<std::uintptr_t>(X_q8_1) & 3u) != 0)) return false;
     if ((n_in & 31) != 0 || ncols < 1 || ncols > 16) return false;
     if (!hip_wmma_device_available()) return false;
 
-    const unsigned blocks = static_cast<unsigned>((n_out + 63) >> 6);
+    const unsigned blocks = static_cast<unsigned>((static_cast<int64_t>(n_out) + 63) >> 6);
     hip_wmma_q80_mmvq_kernel<<<blocks, 128, 0, static_cast<hipStream_t>(stream)>>>(
         static_cast<const block_q8_0*>(W_q8_0), static_cast<const block_q8_1*>(X_q8_1),
         Y, n_in, n_out, ncols);

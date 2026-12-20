@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <utility>
 #include <vector>
@@ -114,14 +115,18 @@ class PrefillCausalTileScheduler {
     CausalTileSchedule out{};
     out.q_len = q_len;
     out.kv_offset = kv_offset;
-    out.kv_len = kv_offset + q_len;
     out.m_tile = (config.m_tile > 0) ? config.m_tile : 64u;
     out.n_tile = (config.n_tile > 0) ? config.n_tile : 64u;
     out.elision_enabled = config.enable_causal_tile_elision;
 
-    if (q_len == 0 || out.kv_len == 0) {
+    const uint64_t kv_len_64 =
+        static_cast<uint64_t>(kv_offset) + static_cast<uint64_t>(q_len);
+    if (q_len == 0 || kv_len_64 == 0 ||
+        kv_len_64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+      out.kv_len = 0;
       return out;
     }
+    out.kv_len = static_cast<uint32_t>(kv_len_64);
 
     out.m_blocks = ceil_div(q_len, out.m_tile);
     out.n_blocks = ceil_div(out.kv_len, out.n_tile);
@@ -137,14 +142,17 @@ class PrefillCausalTileScheduler {
 
     for (uint32_t m_idx = 0; m_idx < out.m_blocks; ++m_idx) {
       const uint32_t q_start = m_idx * out.m_tile;
-      const uint32_t q_end = std::min(q_len, q_start + out.m_tile);
+      const uint32_t q_end = static_cast<uint32_t>((std::min)(
+          static_cast<uint64_t>(q_len),
+          static_cast<uint64_t>(q_start) + static_cast<uint64_t>(out.m_tile)));
       const uint64_t abs_q_max =
           static_cast<uint64_t>(kv_offset) + static_cast<uint64_t>(q_end - 1u);
 
       // Maximum key tile index whose k_start <= abs_q_max.
-      const uint32_t max_active_n_end = std::min(
-          out.n_blocks,
-          static_cast<uint32_t>((abs_q_max / static_cast<uint64_t>(out.n_tile)) + 1u));
+      const uint64_t active_n_end_64 =
+          (abs_q_max / static_cast<uint64_t>(out.n_tile)) + 1u;
+      const uint32_t max_active_n_end = static_cast<uint32_t>((std::min)(
+          static_cast<uint64_t>(out.n_blocks), active_n_end_64));
       const uint32_t row_n_end = out.elision_enabled ? max_active_n_end : out.n_blocks;
 
       CausalRowSchedule row{};
@@ -161,7 +169,9 @@ class PrefillCausalTileScheduler {
 
       for (uint32_t n_idx = 0; n_idx < row_n_end; ++n_idx) {
         const uint32_t k_start = n_idx * out.n_tile;
-        const uint32_t k_end = std::min(out.kv_len, k_start + out.n_tile);
+        const uint32_t k_end = static_cast<uint32_t>((std::min)(
+            static_cast<uint64_t>(out.kv_len),
+            static_cast<uint64_t>(k_start) + static_cast<uint64_t>(out.n_tile)));
         const CausalTileKind kind = classify_tile(q_start, q_end, k_start, k_end, kv_offset);
 
         if (kind == CausalTileKind::FullUnmasked) {
@@ -306,7 +316,7 @@ class PrefixBlockHashReusePlanner {
     }
 
     const size_t prompt_full_blocks = prompt_tokens.size() / static_cast<size_t>(block_size_);
-    const size_t candidate_blocks = std::min(cached_blocks_.size(), prompt_full_blocks);
+    const size_t candidate_blocks = (std::min)(cached_blocks_.size(), prompt_full_blocks);
 
     uint64_t rolling = 0;
     uint32_t matched_blocks = 0;

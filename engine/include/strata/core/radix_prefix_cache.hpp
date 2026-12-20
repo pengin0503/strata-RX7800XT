@@ -296,7 +296,7 @@ public:
 
             if (lcp < child.edge_tokens.size()) {
                 const NodeId mid_id = split_node(child_id, lcp);
-                if (mid_id != kInvalidNodeId) res.last_node_id = mid_id;
+                res.last_node_id = mid_id;
                 break;
             }
             curr_id = child_id;
@@ -310,7 +310,8 @@ public:
             telemetry_.vram_tokens_reused += res.vram_matched_tokens;
             telemetry_.ram_tokens_reused += res.ram_matched_tokens;
             telemetry_.prefix_tokens_reused += res.matched_tokens;
-            if (auto_promote_to_vram && res.ram_matched_tokens > 0u && res.last_node_id != kRootNodeId) {
+            if (auto_promote_to_vram && res.ram_matched_tokens > 0u &&
+                res.last_node_id != kRootNodeId && res.last_node_id != kInvalidNodeId) {
                 (void)promote_to_vram(res.last_node_id);
             }
         } else {
@@ -413,8 +414,8 @@ public:
             }
         }
         if (ram_nodes.empty()) { res.ok = true; return res; }
+        if (blocks_needed_u64 > config_.vram_block_capacity) return res;
         const std::size_t blocks_needed = static_cast<std::size_t>(blocks_needed_u64);
-        if (blocks_needed > config_.vram_block_capacity) return res;
 
         const std::size_t headroom = sat_sub(config_.vram_block_capacity, vram_used_blocks_);
         if (blocks_needed > headroom) {

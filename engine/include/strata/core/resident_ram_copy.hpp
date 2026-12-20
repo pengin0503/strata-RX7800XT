@@ -25,7 +25,7 @@ inline constexpr const char* kEnvLearnedExpertPlacement = "STRATA_LEARNED_EXPERT
 /// Overflow-safe round-up to a 64B Zen 5 cache-line boundary.
 inline constexpr uint64_t align_up_cacheline_64(uint64_t bytes) noexcept {
     constexpr uint64_t kMask = static_cast<uint64_t>(kZen5CacheLineBytes - 1u);
-    if (bytes > std::numeric_limits<uint64_t>::max() - kMask) {
+    if (bytes > (std::numeric_limits<uint64_t>::max)() - kMask) {
         return 0u;  // overflow sentinel (< bytes for any overflowing input)
     }
     return (bytes + kMask) & ~kMask;
@@ -284,20 +284,21 @@ enum class ResidentBudgetFrom {
 inline std::string resident_clamp_line(ResidentBudgetFrom from, uint64_t budget, const char* limit, uint64_t available,
                                        uint64_t headroom, uint64_t clamped) {
     const double gib = 1073741824.0;
+    const char* lim = limit ? limit : "RAM";
     char line[512];
     switch (from) {
         case ResidentBudgetFrom::WhatFits:
             std::snprintf(line, sizeof line,
                           "FileExpertSource: room for the complement: %.2f GiB (%.2f GiB available %s "
                           "minus %.0f GiB headroom and a 0.25 GiB margin)\n",
-                          (double) clamped / gib, (double) available / gib, limit, (double) headroom / gib);
+                          (double) clamped / gib, (double) available / gib, lim, (double) headroom / gib);
             break;
         case ResidentBudgetFrom::Automatic:
             // the owner's wording (11-11).  It must not name --resident-budget-gib: on this path no such flag was given.
             std::snprintf(line, sizeof line,
                           "strata: the automatic RAM copy of %.2f GiB does not fit the available %s "
                           "(%.2f GiB minus %.0f GiB headroom and a 0.25 GiB margin); using %.2f GiB\n",
-                          (double) budget / gib, limit, (double) available / gib, (double) headroom / gib,
+                          (double) budget / gib, lim, (double) available / gib, (double) headroom / gib,
                           (double) clamped / gib);
             break;
         case ResidentBudgetFrom::Flag:
@@ -305,7 +306,7 @@ inline std::string resident_clamp_line(ResidentBudgetFrom from, uint64_t budget,
             std::snprintf(line, sizeof line,
                           "FileExpertSource: --resident-budget-gib %.2f exceeds available %s "
                           "(%.2f GiB minus %.0f GiB headroom and a 0.25 GiB margin): %.2f GiB\n",
-                          (double) budget / gib, limit, (double) available / gib, (double) headroom / gib,
+                          (double) budget / gib, lim, (double) available / gib, (double) headroom / gib,
                           (double) clamped / gib);
             break;
     }

@@ -446,7 +446,11 @@ class PagedKvDefragCompactor {
             return plan;
         }
         std::vector<PagedKvDefragHoleSpan> after_holes;
-        (void)analyze_tier(cfg, sim, tier, plan.projected_after, after_holes);
+        const PagedKvDefragStatus after_st = analyze_tier(cfg, sim, tier, plan.projected_after, after_holes);
+        if (after_st != PagedKvDefragStatus::Ok) {
+            plan.status = after_st;
+            return plan;
+        }
         if (plan.before.high_water_mark > plan.projected_after.high_water_mark) {
             plan.tail_blocks_reclaimed = plan.before.high_water_mark - plan.projected_after.high_water_mark;
         }
@@ -533,14 +537,16 @@ class PagedKvDefragCompactor {
             float ema;
             std::uint64_t step;
         };
+        if (std::isnan(needle_score_floor)) return out;
         std::vector<Cand> cands;
         cands.reserve(blocks.size());
         for (const auto& b : blocks) {
             if (b.tier != source_tier || !b.is_live() || b.locked || b.ref_count > 1u) continue;
             if (b.protected_sink_or_needle) continue;
             if (cfg.preserve_mall_pinned_blocks && b.pinned_in_mall) continue;
-            const float ema = sota_common::sanitize_finite_f32(b.attention_score_ema, 0.0f);
-            if (std::isfinite(needle_score_floor) && ema >= needle_score_floor) continue;
+            if (!std::isfinite(b.attention_score_ema)) continue;
+            const float ema = b.attention_score_ema;
+            if (ema >= needle_score_floor) continue;
             cands.push_back(Cand{b.physical_block_id, ema, b.last_access_step});
         }
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) noexcept {

@@ -12,6 +12,7 @@
 // - Zero unsafe DPP bound-control hazards
 // - alignas(16) enforced on every public/internal struct
 
+#include <cerrno>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -107,9 +108,13 @@ inline std::uint32_t parse_env_u32_uncached(const char* env_name,
   if (raw == nullptr || raw[0] == '\0') {
     return default_value;
   }
+  if (raw[0] == '-') {
+    return default_value;
+  }
+  errno = 0;
   char* end_ptr = nullptr;
   const unsigned long parsed = std::strtoul(raw, &end_ptr, 10);
-  if (end_ptr == raw || (end_ptr != nullptr && *end_ptr != '\0')) {
+  if (errno == ERANGE || end_ptr == raw || (end_ptr != nullptr && *end_ptr != '\0')) {
     return default_value;
   }
   if (parsed < static_cast<unsigned long>(min_val) ||
@@ -167,7 +172,7 @@ inline std::uint16_t fp32_to_fp16(float value) noexcept {
     const std::uint32_t mant = frac | 0x00800000U;
     const std::uint32_t shift = static_cast<std::uint32_t>(-14 - exp + 13);
     const std::uint32_t rounded = (mant + (1U << (shift - 1U))) >> shift;
-    return static_cast<std::uint16_t>(sign | (rounded & 0x03FFU));
+    return static_cast<std::uint16_t>(sign | rounded);
   }
   // Normal FP16 with round-to-nearest
   const std::uint32_t h_exp = static_cast<std::uint32_t>(exp + 15) << 10U;
@@ -243,8 +248,10 @@ inline BlockQ4_0 quantize_block_q4_0(const float* src32) noexcept {
   const float inv_d = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
 
   for (std::uint32_t i = 0U; i < 16U; ++i) {
-    const float f0 = src32[2U * i] * inv_d;
-    const float f1 = src32[2U * i + 1U] * inv_d;
+    const float raw0 = src32[2U * i] * inv_d;
+    const float raw1 = src32[2U * i + 1U] * inv_d;
+    const float f0 = std::isfinite(raw0) ? std::clamp(raw0, -7.0f, 7.0f) : 0.0f;
+    const float f1 = std::isfinite(raw1) ? std::clamp(raw1, -7.0f, 7.0f) : 0.0f;
     const int q0 = std::clamp(static_cast<int>(std::lround(f0)), -7, 7);
     const int q1 = std::clamp(static_cast<int>(std::lround(f1)), -7, 7);
     const std::uint8_t u0 = static_cast<std::uint8_t>(q0 + 8);
@@ -279,7 +286,9 @@ inline BlockQ8_0 quantize_block_q8_0(const float* src32) noexcept {
   const float inv_d = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
 
   for (std::uint32_t i = 0U; i < kQuantBlockElems; ++i) {
-    const int q = std::clamp(static_cast<int>(std::lround(src32[i] * inv_d)), -127, 127);
+    const float raw = src32[i] * inv_d;
+    const float clamped = std::isfinite(raw) ? std::clamp(raw, -127.0f, 127.0f) : 0.0f;
+    const int q = std::clamp(static_cast<int>(std::lround(clamped)), -127, 127);
     blk.qs[i] = static_cast<std::int8_t>(q);
   }
   return blk;
@@ -384,17 +393,28 @@ static_assert(alignof(BandwidthReport) >= 16U,
 inline double compute_softmax_kld(const float* p_ref,
                                   const float* q_approx,
                                   std::size_t n) noexcept {
+  if (n == 0U) {
+    return 0.0;
+  }
+  if (p_ref == nullptr || q_approx == nullptr) {
+    return std::numeric_limits<double>::quiet_NaN();
+  }
   constexpr double kEps = 1e-12;
   double kld = 0.0;
   for (std::size_t i = 0U; i < n; ++i) {
     const double p = static_cast<double>(p_ref[i]);
+    const double q_raw = static_cast<double>(q_approx[i]);
+    if (!std::isfinite(p) || !std::isfinite(q_raw)) {
+      return std::numeric_limits<double>::quiet_NaN();
+    }
     if (p <= kEps) {
       continue;
     }
-    const double q = std::max(static_cast<double>(q_approx[i]), kEps);
+    const double q = (std::max)(q_raw, kEps);
     kld += p * std::log(p / q);
   }
-  return std::max(0.0, kld);
+  return std::isfinite(kld) ? (std::max)(0.0, kld)
+                            : std::numeric_limits<double>::quiet_NaN();
 }
 
 inline KldDriftMetrics compute_logits_kld_metrics(const float* logits_ref,
@@ -404,11 +424,27 @@ inline KldDriftMetrics compute_logits_kld_metrics(const float* logits_ref,
   if (n == 0U) {
     return m;
   }
+  if (logits_ref == nullptr || logits_approx == nullptr) {
+    m.kld = std::numeric_limits<double>::quiet_NaN();
+    m.max_abs_prob_diff = std::numeric_limits<double>::quiet_NaN();
+    m.max_abs_value_drift = std::numeric_limits<double>::quiet_NaN();
+    m.cosine_similarity = std::numeric_limits<double>::quiet_NaN();
+    return m;
+  }
   double max_ref = -std::numeric_limits<double>::infinity();
   double max_app = -std::numeric_limits<double>::infinity();
   for (std::size_t i = 0U; i < n; ++i) {
-    max_ref = std::max(max_ref, static_cast<double>(logits_ref[i]));
-    max_app = std::max(max_app, static_cast<double>(logits_approx[i]));
+    const double lr = static_cast<double>(logits_ref[i]);
+    const double la = static_cast<double>(logits_approx[i]);
+    if (!std::isfinite(lr) || !std::isfinite(la)) {
+      m.kld = std::numeric_limits<double>::quiet_NaN();
+      m.max_abs_prob_diff = std::numeric_limits<double>::quiet_NaN();
+      m.max_abs_value_drift = std::numeric_limits<double>::quiet_NaN();
+      m.cosine_similarity = std::numeric_limits<double>::quiet_NaN();
+      return m;
+    }
+    max_ref = (std::max)(max_ref, lr);
+    max_app = (std::max)(max_app, la);
   }
   std::vector<float> p(n);
   std::vector<float> q(n);
@@ -432,8 +468,8 @@ inline KldDriftMetrics compute_logits_kld_metrics(const float* logits_ref,
     const double qi = static_cast<double>(q[i]) * inv_q;
     p[i] = static_cast<float>(pi);
     q[i] = static_cast<float>(qi);
-    m.max_abs_prob_diff = std::max(m.max_abs_prob_diff, std::fabs(pi - qi));
-    m.max_abs_value_drift = std::max(
+    m.max_abs_prob_diff = (std::max)(m.max_abs_prob_diff, std::fabs(pi - qi));
+    m.max_abs_value_drift = (std::max)(
         m.max_abs_value_drift,
         std::fabs(static_cast<double>(logits_ref[i]) -
                   static_cast<double>(logits_approx[i])));
@@ -443,7 +479,11 @@ inline KldDriftMetrics compute_logits_kld_metrics(const float* logits_ref,
   }
   m.kld = compute_softmax_kld(p.data(), q.data(), n);
   const double denom = std::sqrt(norm_p * norm_q);
-  m.cosine_similarity = (denom > 0.0) ? std::clamp(dot / denom, -1.0, 1.0) : 1.0;
+  if (!std::isfinite(denom) || !std::isfinite(dot)) {
+    m.cosine_similarity = std::numeric_limits<double>::quiet_NaN();
+  } else {
+    m.cosine_similarity = (denom > 0.0) ? std::clamp(dot / denom, -1.0, 1.0) : 1.0;
+  }
   return m;
 }
 
@@ -476,7 +516,10 @@ class TieredKvCompressionGuard {
     if (!config_.enabled || head_tier == ActiveHeadTier::Lossless) {
       return TokenTier::LosslessHot;
     }
-    if (seq_len <= config_.sink_tokens + config_.recent_window_tokens) {
+    const std::uint64_t protected_tokens =
+        static_cast<std::uint64_t>(config_.sink_tokens) +
+        static_cast<std::uint64_t>(config_.recent_window_tokens);
+    if (static_cast<std::uint64_t>(seq_len) <= protected_tokens) {
       return TokenTier::LosslessHot;
     }
     if (token_pos < config_.sink_tokens) {
@@ -524,8 +567,8 @@ class TieredKvCompressionGuard {
         if (config_.sticky_fallback_on_trip) {
           st.sticky_lossless = true;
         }
-        dec.triggered_instant_fallback = (prev_tier == ActiveHeadTier::TieredColdQ4_0) ||
-                                         true;
+        (void)prev_tier;
+        dec.triggered_instant_fallback = true;
       }
       dec.tier = ActiveHeadTier::Lossless;
       dec.reason = reason;
@@ -536,7 +579,10 @@ class TieredKvCompressionGuard {
       return dec;
     }
 
-    if (seq_len <= config_.sink_tokens + config_.recent_window_tokens) {
+    const std::uint64_t protected_tokens =
+        static_cast<std::uint64_t>(config_.sink_tokens) +
+        static_cast<std::uint64_t>(config_.recent_window_tokens);
+    if (static_cast<std::uint64_t>(seq_len) <= protected_tokens) {
       engage_fallback(FallbackReason::SequenceBelowColdThreshold, false, false);
       return dec;
     }
@@ -604,10 +650,13 @@ class TieredKvCompressionGuard {
     rep.total_kv_heads = config_.num_kv_heads;
 
     const std::uint32_t compressed_heads =
-        config_.enabled ? std::min(compressed_heads_override, config_.num_kv_heads)
+        config_.enabled ? (std::min)(compressed_heads_override, config_.num_kv_heads)
                         : 0U;
     rep.compressed_kv_heads = compressed_heads;
 
+    if (config_.head_dim == 0U || (config_.head_dim % kQuantBlockElems) != 0U) {
+      return rep;
+    }
     const std::uint32_t blocks_per_head_token = config_.head_dim / kQuantBlockElems;
     const std::size_t lossless_bytes_per_block =
         (config_.lossless_tier == LosslessTier::FP16) ? kFp16PackedBytesPerBlock
@@ -617,8 +666,11 @@ class TieredKvCompressionGuard {
     const std::uint64_t kv_factor = 2ULL;  // K + V
     const std::uint64_t layers = static_cast<std::uint64_t>(config_.num_layers);
 
-    if (seq_len <= config_.sink_tokens + config_.recent_window_tokens) {
-      rep.sink_tokens_protected = std::min(seq_len, config_.sink_tokens);
+    const std::uint64_t protected_tokens =
+        static_cast<std::uint64_t>(config_.sink_tokens) +
+        static_cast<std::uint64_t>(config_.recent_window_tokens);
+    if (static_cast<std::uint64_t>(seq_len) <= protected_tokens) {
+      rep.sink_tokens_protected = (std::min)(seq_len, config_.sink_tokens);
       rep.recent_tokens_protected = seq_len - rep.sink_tokens_protected;
       rep.cold_tokens = 0U;
     } else {
@@ -702,20 +754,23 @@ class TieredKvHeadBuffer {
   TieredKvHeadBuffer(std::uint32_t seq_len,
                      std::uint32_t head_dim,
                      LosslessTier lossless_tier = LosslessTier::FP16)
-      : seq_len_(seq_len),
-        head_dim_(head_dim),
-        blocks_per_token_(head_dim / kQuantBlockElems),
+      : seq_len_((head_dim > 0U && (head_dim % kQuantBlockElems) == 0U) ? seq_len : 0U),
+        head_dim_((head_dim > 0U && (head_dim % kQuantBlockElems) == 0U) ? head_dim : 0U),
+        blocks_per_token_(head_dim_ / kQuantBlockElems),
         lossless_tier_(lossless_tier),
         lossless_fp16_(lossless_tier == LosslessTier::FP16
-                           ? static_cast<std::size_t>(seq_len) * head_dim
+                           ? static_cast<std::size_t>(seq_len_) * head_dim_
                            : 0U),
         lossless_q8_(lossless_tier == LosslessTier::Q8_0
-                         ? static_cast<std::size_t>(seq_len) * blocks_per_token_
+                         ? static_cast<std::size_t>(seq_len_) * blocks_per_token_
                          : 0U),
-        cold_q4_(static_cast<std::size_t>(seq_len) * blocks_per_token_),
-        is_cold_compressed_(seq_len, 0U) {}
+        cold_q4_(static_cast<std::size_t>(seq_len_) * blocks_per_token_),
+        is_cold_compressed_(seq_len_, 0U) {}
 
   void write_token_lossless(std::uint32_t token_pos, const float* vec) {
+    if (token_pos >= seq_len_ || vec == nullptr || head_dim_ == 0U) {
+      return;
+    }
     if (lossless_tier_ == LosslessTier::FP16) {
       const std::size_t base = static_cast<std::size_t>(token_pos) * head_dim_;
       for (std::uint32_t d = 0U; d < head_dim_; ++d) {
@@ -762,6 +817,9 @@ class TieredKvHeadBuffer {
                   const TieredKvCompressionGuard& guard,
                   ActiveHeadTier head_tier,
                   float* out_vec) const {
+    if (token_pos >= seq_len_ || out_vec == nullptr || head_dim_ == 0U) {
+      return;
+    }
     const TokenTier tt = guard.classify_token(token_pos, seq_len_, head_tier);
     if (tt == TokenTier::ColdQ4_0 && is_cold_compressed_[token_pos] != 0U) {
       const std::size_t blk_base =
@@ -776,6 +834,9 @@ class TieredKvHeadBuffer {
   }
 
   void read_token_lossless_only(std::uint32_t token_pos, float* out_vec) const {
+    if (token_pos >= seq_len_ || out_vec == nullptr || head_dim_ == 0U) {
+      return;
+    }
     if (lossless_tier_ == LosslessTier::FP16) {
       const std::size_t base = static_cast<std::size_t>(token_pos) * head_dim_;
       for (std::uint32_t d = 0U; d < head_dim_; ++d) {
@@ -792,7 +853,7 @@ class TieredKvHeadBuffer {
   }
 
   bool is_token_compressed(std::uint32_t token_pos) const noexcept {
-    return is_cold_compressed_[token_pos] != 0U;
+    return token_pos < seq_len_ && is_cold_compressed_[token_pos] != 0U;
   }
 
  private:

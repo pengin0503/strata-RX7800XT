@@ -54,7 +54,7 @@ inline bool is_strictly_one_or_unset(const char* name) noexcept { return is_env_
 
 inline bool resolve_module_flag(const char* name, bool autopilot_on) noexcept {
   const char* v = opt::detail::read_env_cstr(name);
-  if (v != nullptr && v[1] == '\0') {
+  if (v != nullptr && v[0] != '\0' && v[1] == '\0') {
     if (v[0] == '1') return true;
     if (v[0] == '0') return false;
   }
@@ -100,9 +100,9 @@ inline std::uint32_t compute_splitkv_partitions(std::uint32_t seq_len,
                                                 std::uint32_t compute_units) noexcept {
   if (seq_len < 1024u || compute_units == 0u) return 1u;
   const std::uint32_t safe_heads = (kv_heads == 0u) ? 1u : kv_heads;
-  const std::uint32_t max_by_seq = std::max<std::uint32_t>(1u, seq_len / 256u);
+  const std::uint32_t max_by_seq = (std::max<std::uint32_t>)(1u, seq_len / 256u);
   const std::uint32_t desired = 1u + (compute_units - 1u) / safe_heads;
-  return std::clamp<std::uint32_t>(desired, 1u, std::min<std::uint32_t>(max_by_seq, 32u));
+  return std::clamp<std::uint32_t>(desired, 1u, (std::min<std::uint32_t>)(max_by_seq, 32u));
 }
 
 inline void split_two_way_budget(std::uint64_t budget, std::uint64_t a_want, std::uint64_t b_want,
@@ -110,18 +110,18 @@ inline void split_two_way_budget(std::uint64_t budget, std::uint64_t a_want, std
   a_out = 0ULL;
   b_out = 0ULL;
   if (budget == 0ULL || (a_want == 0ULL && b_want == 0ULL)) return;
-  if (a_want == 0ULL) { b_out = std::min(budget, b_want); return; }
-  if (b_want == 0ULL) { a_out = std::min(budget, a_want); return; }
+  if (a_want == 0ULL) { b_out = (std::min)(budget, b_want); return; }
+  if (b_want == 0ULL) { a_out = (std::min)(budget, a_want); return; }
   if (sota_common::saturating_add_u64(a_want, b_want) <= budget) { a_out = a_want; b_out = b_want; return; }
 
   const double a_d = static_cast<double>(a_want);
   const double denom = a_d + static_cast<double>(b_want);
   const double frac_a = (denom > 0.0 && std::isfinite(denom)) ? std::clamp(a_d / denom, 0.0, 1.0) : 0.5;
-  std::uint64_t alloc_a = std::min(scale_u64(budget, frac_a), std::min(a_want, budget));
+  std::uint64_t alloc_a = (std::min)(scale_u64(budget, frac_a), (std::min)(a_want, budget));
   std::uint64_t rem = budget - alloc_a;
-  const std::uint64_t alloc_b = std::min(b_want, rem);
+  const std::uint64_t alloc_b = (std::min)(b_want, rem);
   rem -= alloc_b;
-  if (rem > 0ULL && alloc_a < a_want) alloc_a += std::min(rem, a_want - alloc_a);
+  if (rem > 0ULL && alloc_a < a_want) alloc_a += (std::min)(rem, a_want - alloc_a);
   a_out = alloc_a;
   b_out = alloc_b;
 }
@@ -139,7 +139,7 @@ inline MallBudgetAllocation arbitrate_mall_budget(std::uint64_t effective_cap,
                                                   std::uint64_t ple_want,
                                                   std::uint64_t shadow_want) noexcept {
   MallBudgetAllocation alloc;
-  alloc.effective_cap_bytes = std::min(effective_cap, kSotaSafeMallPinCapBytes);
+  alloc.effective_cap_bytes = (std::min)(effective_cap, kSotaSafeMallPinCapBytes);
   const std::uint64_t cap = alloc.effective_cap_bytes;
   const std::uint32_t active = static_cast<std::uint32_t>(moe_want > 0ULL) +
                                static_cast<std::uint32_t>(ple_want > 0ULL) +
@@ -159,13 +159,13 @@ inline MallBudgetAllocation arbitrate_mall_budget(std::uint64_t effective_cap,
     return alloc;
   }
   if (non_moe_want == 0ULL) {
-    alloc.moe_budget_bytes = std::min(cap, moe_want);
+    alloc.moe_budget_bytes = (std::min)(cap, moe_want);
     return alloc;
   }
-  const std::uint64_t moe_floor = std::min<std::uint64_t>(moe_want, cap / 2ULL);
+  const std::uint64_t moe_floor = (std::min<std::uint64_t>)(moe_want, cap / 2ULL);
   split_two_way_budget(cap - moe_floor, ple_want, shadow_want,
                        alloc.ple_allocated_bytes, alloc.zen5_shadow_allocated_bytes);
-  alloc.moe_budget_bytes = std::min(moe_want, cap - (alloc.ple_allocated_bytes + alloc.zen5_shadow_allocated_bytes));
+  alloc.moe_budget_bytes = (std::min)(moe_want, cap - (alloc.ple_allocated_bytes + alloc.zen5_shadow_allocated_bytes));
   return alloc;
 }
 
@@ -667,9 +667,9 @@ class SotaRuntimeOrchestrator {
       rep.adaptive_softcap_kv_bypassed_gdn = flags_.adaptive_softcap_kv;
     }
 
-    const std::uint64_t effective_cap = std::min(
+    const std::uint64_t effective_cap = (std::min)(
         req.mall_cap_override_bytes,
-        std::min(hw_.rx7800xt_mall_pin_cap_bytes, kSotaSafeMallPinCapBytes));
+        (std::min)(hw_.rx7800xt_mall_pin_cap_bytes, kSotaSafeMallPinCapBytes));
     const auto alloc = sota_orch_detail::arbitrate_mall_budget(
         effective_cap,
         (flags_.mallpin_spec_moe || flags_.infinity_cache_tiler) ? req.moe_mall_requested_bytes : 0ULL,
@@ -695,13 +695,13 @@ class SotaRuntimeOrchestrator {
 
     std::uint32_t remaining = req.prompt_tokens;
     if (flags_.radix_prefix_cache && req.radix_prefix_matched_tokens > 0u) {
-      out.reused_prefix_tokens = std::min(remaining, req.radix_prefix_matched_tokens);
+      out.reused_prefix_tokens = (std::min)(remaining, req.radix_prefix_matched_tokens);
       remaining -= out.reused_prefix_tokens;
       out.use_radix_prefix_reuse = (out.reused_prefix_tokens > 0u);
     }
     if (flags_.cacheblend_rag && req.rag_chunk_count > 1u &&
         req.rag_reusable_tokens > 0u && remaining > 0u) {
-      const std::uint32_t rag_cover = std::min(remaining, req.rag_reusable_tokens);
+      const std::uint32_t rag_cover = (std::min)(remaining, req.rag_reusable_tokens);
       const double ratio = sota_orch_detail::clamp_finite(req.rag_hkvd_recompute_ratio, 0.0, 1.0, 0.15);
       const auto recompute = static_cast<std::uint32_t>(std::ceil(static_cast<double>(rag_cover) * ratio));
       const std::uint32_t saved = (rag_cover > recompute) ? (rag_cover - recompute) : 0u;
@@ -714,7 +714,7 @@ class SotaRuntimeOrchestrator {
         out.cascade_prefix_bypassed_gdn = true;
       } else if (req.cascade_shared_prefix_tokens > 0u &&
                  req.cascade_batch_cohort_size > 1u && remaining > 0u) {
-        out.cascade_shared_prefix_tokens = std::min(remaining, req.cascade_shared_prefix_tokens);
+        out.cascade_shared_prefix_tokens = (std::min)(remaining, req.cascade_shared_prefix_tokens);
         out.use_cascade_prefix_attn = (out.cascade_shared_prefix_tokens > 0u);
       }
     }
@@ -767,7 +767,7 @@ class SotaRuntimeOrchestrator {
         out.use_snapkv_heavy_hitter = true;
         out.snapkv_retained_tokens =
             (req.snapkv_target_budget_tokens > 0ULL)
-                ? std::min(req.context_tokens, req.snapkv_target_budget_tokens)
+                ? (std::min)(req.context_tokens, req.snapkv_target_budget_tokens)
                 : req.context_tokens;
       }
     }
@@ -779,13 +779,13 @@ class SotaRuntimeOrchestrator {
           sota_common::saturating_mul_u64(state_per_head, req.kv_heads), req.num_gdn_linear_layers);
     }
 
-    const std::uint64_t primary_cap = std::min(req.rx7800xt_available_kv_bytes, hw_.rx7800xt_safe_vram_bytes);
+    const std::uint64_t primary_cap = (std::min)(req.rx7800xt_available_kv_bytes, hw_.rx7800xt_safe_vram_bytes);
     const std::uint64_t primary_kv_room =
         (primary_cap > out.gdn_recurrent_state_bytes) ? (primary_cap - out.gdn_recurrent_state_bytes) : 0ULL;
     const double ret_ratio = sota_orch_detail::clamp_finite(req.retrieval_head_ratio, 0.05, 1.0, 0.25);
     const std::uint64_t q8_bytes_per_tok_head = sota_common::saturating_mul_u64(2ULL, req.head_dim);
     const std::uint64_t turbo3_bytes_per_tok_head =
-        std::max<std::uint64_t>(16ULL, (q8_bytes_per_tok_head * 7ULL) / 16ULL);
+        (std::max<std::uint64_t>)(16ULL, (q8_bytes_per_tok_head * 7ULL) / 16ULL);
     const std::uint64_t effective_kv_tokens =
         (out.use_snapkv_heavy_hitter && req.snapkv_target_budget_tokens > 0ULL)
             ? out.snapkv_retained_tokens
@@ -804,18 +804,18 @@ class SotaRuntimeOrchestrator {
         sota_common::saturating_mul_u64(retrieval_units, q8_bytes_per_tok_head),
         sota_common::saturating_mul_u64(streaming_units, turbo3_bytes_per_tok_head));
 
-    out.rx7800xt_hot_kv_bytes = std::min(total_kv_need, primary_kv_room);
+    out.rx7800xt_hot_kv_bytes = (std::min)(total_kv_need, primary_kv_room);
     std::uint64_t overflow = total_kv_need - out.rx7800xt_hot_kv_bytes;
 
     if (overflow > 0ULL && hw_.has_rtx3060 && hw_.rtx3060_safe_vram_bytes > 0ULL) {
       out.rtx3060_warm_kv_bytes =
-          std::min(overflow, std::min(req.rtx3060_available_kv_bytes, hw_.rtx3060_safe_vram_bytes));
+          (std::min)(overflow, (std::min)(req.rtx3060_available_kv_bytes, hw_.rtx3060_safe_vram_bytes));
       overflow -= out.rtx3060_warm_kv_bytes;
       out.use_dual_gpu_kv_tier = (out.rtx3060_warm_kv_bytes > 0ULL);
     }
     if (overflow > 0ULL) {
       out.pinned_ddr5_cold_kv_bytes =
-          std::min(overflow, std::min(req.pinned_ddr5_available_bytes, hw_.pinned_ddr5_bytes));
+          (std::min)(overflow, (std::min)(req.pinned_ddr5_available_bytes, hw_.pinned_ddr5_bytes));
       overflow -= out.pinned_ddr5_cold_kv_bytes;
       out.use_pinned_ddr5_tier = (out.pinned_ddr5_cold_kv_bytes > 0ULL);
     }
@@ -842,7 +842,7 @@ class SotaRuntimeOrchestrator {
     if (!env.all_ok()) { out.invariants_ok = false; return out; }
 
     const std::uint64_t mall_cap =
-        std::min(req.mall_pin_budget_bytes, std::min(hw_.rx7800xt_mall_pin_cap_bytes, kSotaSafeMallPinCapBytes));
+        (std::min)(req.mall_pin_budget_bytes, (std::min)(hw_.rx7800xt_mall_pin_cap_bytes, kSotaSafeMallPinCapBytes));
     const bool moe_mall_on = flags_.mallpin_spec_moe || flags_.infinity_cache_tiler;
     const std::uint64_t moe_want =
         (moe_mall_on && req.expert_weight_bytes > 0ULL)
@@ -861,7 +861,7 @@ class SotaRuntimeOrchestrator {
 
     if (moe_mall_on && req.expert_weight_bytes > 0ULL && mall_alloc.moe_budget_bytes >= req.expert_weight_bytes) {
       const auto pinned = static_cast<std::uint32_t>(
-          std::min<std::uint64_t>(mall_alloc.moe_budget_bytes / req.expert_weight_bytes, req.unique_experts_touched));
+          (std::min<std::uint64_t>)(mall_alloc.moe_budget_bytes / req.expert_weight_bytes, req.unique_experts_touched));
       out.mall_pinned_expert_count = pinned;
       out.mall_pinned_bytes = sota_common::saturating_mul_u64(pinned, req.expert_weight_bytes);
       out.use_mallpin_moe = (pinned > 0u);
@@ -878,13 +878,13 @@ class SotaRuntimeOrchestrator {
     std::uint32_t remaining_cold = req.cold_cpu_experts;
     if (remaining_cold > 0u && hw_.has_rtx3060 && req.expert_weight_bytes > 0ULL) {
       out.rtx3060_spilled_experts = static_cast<std::uint32_t>(
-          std::min<std::uint64_t>(req.rtx3060_spill_budget_bytes / req.expert_weight_bytes, remaining_cold));
+          (std::min<std::uint64_t>)(req.rtx3060_spill_budget_bytes / req.expert_weight_bytes, remaining_cold));
       remaining_cold -= out.rtx3060_spilled_experts;
       out.use_rtx3060_cold_spill = (out.rtx3060_spilled_experts > 0u);
     }
     if (remaining_cold > 0u) {
       out.zen5_overlap_expert_cap =
-          std::min(remaining_cold, (hw_.zen5_physical_cores == 0u) ? 1u : hw_.zen5_physical_cores);
+          (std::min)(remaining_cold, (hw_.zen5_physical_cores == 0u) ? 1u : hw_.zen5_physical_cores);
       out.zen5_threads_assigned = out.zen5_overlap_expert_cap;
     }
     out.hook_applied = true;
@@ -898,8 +898,8 @@ class SotaRuntimeOrchestrator {
 
     const double entropy = sota_orch_detail::clamp_finite(req.token_entropy_nats, 0.0, 12.0, 1.0);
     const double accept = sota_orch_detail::clamp_finite(req.recent_acceptance_rate, 0.0, 1.0, 0.5);
-    const std::uint32_t max_depth = std::max<std::uint32_t>(1u, req.max_draft_depth);
-    const std::uint32_t max_width = std::max<std::uint32_t>(1u, req.max_tree_width);
+    const std::uint32_t max_depth = (std::max<std::uint32_t>)(1u, req.max_draft_depth);
+    const std::uint32_t max_width = (std::max<std::uint32_t>)(1u, req.max_tree_width);
 
     double depth_scale = 0.5;
     if (entropy <= 0.5 && accept >= 0.70) {
@@ -917,22 +917,22 @@ class SotaRuntimeOrchestrator {
       out.strategy = SotaSpecStrategy::GrammarGuidedSpecTree;
       out.target_draft_depth = depth;
       out.target_tree_width = static_cast<std::uint32_t>(
-          std::min<std::uint64_t>(max_width, static_cast<std::uint64_t>(depth) * 2ULL));
+          (std::min<std::uint64_t>)(max_width, static_cast<std::uint64_t>(depth) * 2ULL));
       out.enable_jump_forward = true;
       out.enable_bitmask_pruning = true;
       out.hook_applied = true;
     } else if (req.has_eagle3_draft_head && flags_.eagle3_dynamic_tree) {
       out.strategy = SotaSpecStrategy::Eagle3DynamicTree;
       out.target_draft_depth = depth;
-      const std::uint32_t min_width = std::min<std::uint32_t>(2u, max_width);
+      const std::uint32_t min_width = (std::min<std::uint32_t>)(2u, max_width);
       out.target_tree_width = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
-          std::llround(static_cast<double>(max_width) * std::max(0.25, accept)),
+          std::llround(static_cast<double>(max_width) * (std::max)(0.25, accept)),
           static_cast<std::int64_t>(min_width), static_cast<std::int64_t>(max_width)));
       out.hook_applied = true;
     } else if (req.has_lookahead_ngram_hit && flags_.lookahead_decoding) {
       out.strategy = SotaSpecStrategy::LookaheadNgram;
       out.target_draft_depth = depth;
-      out.target_tree_width = std::min<std::uint32_t>(max_width, 4u);
+      out.target_tree_width = (std::min<std::uint32_t>)(max_width, 4u);
       out.hook_applied = true;
     } else if (flags_.entropy_adaptive_spec) {
       out.strategy = SotaSpecStrategy::EntropyAdaptiveLinear;
@@ -948,7 +948,7 @@ class SotaRuntimeOrchestrator {
         out.cascade_tier = SotaSpecCascadeTier::Tier0ZeroCostNgram;
         if (out.strategy == SotaSpecStrategy::BaselineNone) {
           out.target_draft_depth = depth;
-          out.target_tree_width = std::min<std::uint32_t>(max_width, 4u);
+          out.target_tree_width = (std::min<std::uint32_t>)(max_width, 4u);
         }
       } else if (!req.grammar_constrained && speedup < 1.05) {
         out.cascade_tier = SotaSpecCascadeTier::Tier2DirectAutoregressive;
@@ -960,7 +960,7 @@ class SotaRuntimeOrchestrator {
         out.cascade_tier = SotaSpecCascadeTier::Tier1FastMtpEagle;
         if (out.strategy == SotaSpecStrategy::BaselineNone) {
           out.target_draft_depth = depth;
-          out.target_tree_width = std::min<std::uint32_t>(max_width, 2u);
+          out.target_tree_width = (std::min<std::uint32_t>)(max_width, 2u);
         }
       } else {
         out.cascade_tier = SotaSpecCascadeTier::Tier2DirectAutoregressive;
@@ -1015,7 +1015,7 @@ class SotaRuntimeOrchestrator {
           (nv_bw > 0.0) ? sota_orch_detail::scale_u64(req.total_work_units, nv_bw / total_bw) : 0ULL;
       const std::uint64_t rem_after_nv = req.total_work_units - nv_units;
       const std::uint64_t cpu_units = (cpu_bw > 0.0)
-          ? std::min(rem_after_nv, sota_orch_detail::scale_u64(req.total_work_units, cpu_bw / total_bw))
+          ? (std::min)(rem_after_nv, sota_orch_detail::scale_u64(req.total_work_units, cpu_bw / total_bw))
           : 0ULL;
       out.rtx3060_work_units = nv_units;
       out.zen5_work_units = cpu_units;

@@ -584,11 +584,16 @@ class TekkenTokenizer {
                       uint32_t num_special_tokens = kDefaultNumSpecialTokens) {
     clear_tables();
     version_ = std::string(kTekkenVersion);
-    vocab_size_ = (vocab_size >= num_special_tokens + 256U) ? vocab_size : (num_special_tokens + 256U);
-    num_special_tokens_ = num_special_tokens;
+    const uint32_t safe_special =
+        std::min<uint32_t>(num_special_tokens, std::numeric_limits<uint32_t>::max() - 256U);
+    const uint64_t min_vocab = static_cast<uint64_t>(safe_special) + 256ULL;
+    vocab_size_ = (static_cast<uint64_t>(vocab_size) >= min_vocab)
+                      ? vocab_size
+                      : static_cast<uint32_t>(min_vocab);
+    num_special_tokens_ = safe_special;
 
     register_default_special_tokens();
-    ensure_byte_fallback_tokens();
+    (void)ensure_byte_fallback_tokens();
     rebuild_special_matcher();
     initialized_ = true;
   }
@@ -728,7 +733,10 @@ class TekkenTokenizer {
     }
 
     // Guarantee lossless 256-byte fallback coverage even for minimal tekken.json files.
-    next.ensure_byte_fallback_tokens();
+    if (!next.ensure_byte_fallback_tokens()) {
+      if (err) *err = "tekken.json vocab_size too small to assign all 256 byte-fallback tokens";
+      return false;
+    }
     next.rebuild_special_matcher();
     next.initialized_ = true;
 
@@ -955,14 +963,121 @@ class TekkenTokenizer {
     return out;
   }
 
-  // Convenience: formats with v15 chat template and encodes with control-token parsing.
+  // Convenience: formats with v15 chat template, emitting control tokens directly and encoding
+  // untrusted message/tool payloads with parse_special=false to prevent control-token injection.
   std::vector<uint32_t> encode_v15_chat_prompt(const std::vector<TekkenChatMessage>& messages,
                                                ReasoningEffort effort = ReasoningEffort::Low,
                                                std::string_view tools_json = {},
                                                bool add_generation_prompt = true) const {
-    const std::string prompt =
-        format_v15_chat_prompt(messages, effort, tools_json, add_generation_prompt);
-    return encode(prompt, /*add_bos=*/false, /*add_eos=*/false, /*parse_special=*/true);
+    std::vector<uint32_t> out;
+    out.reserve(256);
+
+    auto append_special = [&](std::string_view tok) {
+      const auto it = special_str_to_id_.find(std::string(tok));
+      if (it != special_str_to_id_.end()) {
+        out.push_back(it->second);
+      } else {
+        const auto enc = encode(tok, /*add_bos=*/false, /*add_eos=*/false, /*parse_special=*/false);
+        out.insert(out.end(), enc.begin(), enc.end());
+      }
+    };
+    auto append_plain = [&](std::string_view text) {
+      if (text.empty()) return;
+      const auto enc = encode(text, /*add_bos=*/false, /*add_eos=*/false, /*parse_special=*/false);
+      out.insert(out.end(), enc.begin(), enc.end());
+    };
+
+    append_special(kTokBos);
+
+    std::string system_body;
+    for (const auto& msg : messages) {
+      if (msg.role == ChatRole::System && !msg.content.empty()) {
+        if (!system_body.empty()) system_body.append("\n\n");
+        system_body.append(msg.content);
+      }
+    }
+
+    append_special(kTokSystemPrompt);
+    std::string sys_text = "reasoning_effort: ";
+    sys_text.append(reasoning_effort_to_string(effort));
+    if (!system_body.empty()) {
+      sys_text.push_back('\n');
+      sys_text.append(system_body);
+    }
+    append_plain(sys_text);
+    append_special(kTokSystemPromptEnd);
+
+    if (!tools_json.empty()) {
+      append_special(kTokAvailableTools);
+      append_plain(tools_json);
+      append_special(kTokAvailableToolsEnd);
+    }
+
+    ChatRole last_non_system_role = ChatRole::System;
+    for (const auto& msg : messages) {
+      switch (msg.role) {
+        case ChatRole::System:
+          break;
+        case ChatRole::User:
+          append_special(kTokInst);
+          append_plain(msg.content);
+          append_special(kTokInstEnd);
+          last_non_system_role = ChatRole::User;
+          break;
+        case ChatRole::Assistant:
+          if (!msg.reasoning_content.empty()) {
+            append_special(kTokThink);
+            append_plain(msg.reasoning_content);
+            append_special(kTokThinkEnd);
+          }
+          if (!msg.tool_calls_json.empty()) {
+            append_special(kTokToolCalls);
+            append_plain(msg.tool_calls_json);
+          }
+          if (!msg.content.empty()) {
+            append_plain(msg.content);
+          }
+          append_special(kTokEos);
+          last_non_system_role = ChatRole::Assistant;
+          break;
+        case ChatRole::Tool: {
+          append_special(kTokToolResults);
+          if (!msg.tool_call_id.empty() || !msg.name.empty()) {
+            std::string tool_json = "{\"";
+            bool need_comma = false;
+            if (!msg.tool_call_id.empty()) {
+              tool_json.append("call_id\":\"");
+              tool_json.append(tekken_detail::json_escape_string(msg.tool_call_id));
+              tool_json.push_back('"');
+              need_comma = true;
+            }
+            if (!msg.name.empty()) {
+              if (need_comma) tool_json.append(",\"");
+              tool_json.append("name\":\"");
+              tool_json.append(tekken_detail::json_escape_string(msg.name));
+              tool_json.push_back('"');
+              need_comma = true;
+            }
+            if (need_comma) tool_json.append(",\"");
+            tool_json.append("content\":\"");
+            tool_json.append(tekken_detail::json_escape_string(msg.content));
+            tool_json.append("\"}");
+            append_plain(tool_json);
+          } else {
+            append_plain(msg.content);
+          }
+          append_special(kTokToolResultsEnd);
+          last_non_system_role = ChatRole::Tool;
+          break;
+        }
+      }
+    }
+
+    if (add_generation_prompt && last_non_system_role != ChatRole::Assistant) {
+      append_special(kTokThink);
+    }
+
+    return out;
   }
 
  private:
@@ -990,6 +1105,12 @@ class TekkenTokenizer {
   void register_special_token(uint32_t id, std::string_view tok_str) {
     if (id >= num_special_tokens_ || tok_str.empty()) return;
     std::string s(tok_str);
+    if (auto old_str_it = special_id_to_str_.find(id); old_str_it != special_id_to_str_.end()) {
+      special_str_to_id_.erase(old_str_it->second);
+    }
+    if (auto old_id_it = special_str_to_id_.find(s); old_id_it != special_str_to_id_.end()) {
+      special_id_to_str_.erase(old_id_it->second);
+    }
     special_id_to_str_[id] = s;
     special_str_to_id_[std::move(s)] = id;
   }
@@ -1041,7 +1162,7 @@ class TekkenTokenizer {
     vocab_id_to_bytes_[token_id] = std::move(bytes);
   }
 
-  void ensure_byte_fallback_tokens() {
+  bool ensure_byte_fallback_tokens() {
     uint32_t next_free_id = num_special_tokens_;
     for (uint32_t b = 0; b < 256U; ++b) {
       if (byte_to_id_[b] != kInvalidByteId) continue;
@@ -1053,7 +1174,7 @@ class TekkenTokenizer {
         while (next_free_id < vocab_size_ && vocab_id_to_bytes_.find(next_free_id) != vocab_id_to_bytes_.end()) {
           ++next_free_id;
         }
-        if (next_free_id >= vocab_size_) continue;
+        if (next_free_id >= vocab_size_) return false;
         token_id = next_free_id++;
       }
       byte_to_id_[b] = token_id;
@@ -1062,6 +1183,7 @@ class TekkenTokenizer {
         bytes_to_rank_[std::move(single)] = token_id - num_special_tokens_;
       }
     }
+    return true;
   }
 
   void rebuild_special_matcher() {

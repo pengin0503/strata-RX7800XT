@@ -15,7 +15,10 @@
 
 #include "strata/common/adaptive_spec_controller.hpp"
 
+#include <cerrno>
 #include <cmath>
+#include <limits>
+#include <type_traits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -44,13 +47,23 @@ namespace phase_sampling_detail {
 inline bool parse_nonneg_float_strict(const char* s, float& out) noexcept {
     if (s == nullptr || s[0] == '\0') return false;
     char* end = nullptr;
+    errno = 0;
     const double v = std::strtod(s, &end);
-    if (end == s) return false;
+    if (end == s || errno == ERANGE) return false;
     while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
-    if (*end != '\0' || !std::isfinite(v) || v < 0.0) return false;
+    if (*end != '\0' || !std::isfinite(v) || v < 0.0 || std::signbit(v)) return false;
     const float f = static_cast<float>(v);
-    if (!std::isfinite(f)) return false;
+    if (!std::isfinite(f) || (v > 0.0 && f == 0.0f)) return false;
     out = f;
+    return true;
+}
+
+template <typename IntT>
+inline bool token_to_i64(IntT raw, int64_t& out) noexcept {
+    if constexpr (std::is_unsigned_v<IntT>) {
+        if (raw > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) return false;
+    }
+    out = static_cast<int64_t>(raw);
     return true;
 }
 
@@ -112,8 +125,9 @@ struct PhaseSamplingState {
     /// Build a `strata::common::PhaseAwareTempController` initialized from this state.
     PhaseAwareTempController to_controller(float fallback_temp = 0.6f) const {
         PhaseTempConfig cfg;
-        cfg.think_temp = static_cast<double>(think_temp >= 0.0f ? think_temp : fallback_temp);
-        cfg.answer_temp = static_cast<double>(answer_temp >= 0.0f ? answer_temp : fallback_temp);
+        const float safe_fb = (std::isfinite(fallback_temp) && fallback_temp >= 0.0f) ? fallback_temp : 0.6f;
+        cfg.think_temp = static_cast<double>((std::isfinite(think_temp) && think_temp >= 0.0f) ? think_temp : safe_fb);
+        cfg.answer_temp = static_cast<double>((std::isfinite(answer_temp) && answer_temp >= 0.0f) ? answer_temp : safe_fb);
         cfg.start_in_think = in_think;
         PhaseAwareTempController ctrl(cfg);
         std::vector<int32_t> open_ids;
@@ -133,7 +147,8 @@ struct PhaseSamplingState {
         transitions = 0;
         if (!prompt_ids || n == 0) return;
         for (std::size_t i = n; i-- > 0;) {
-            const int64_t tok = static_cast<int64_t>(prompt_ids[i]);
+            int64_t tok = 0;
+            if (!phase_sampling_detail::token_to_i64(prompt_ids[i], tok)) continue;
             if (think_start_id >= 0 && tok == static_cast<int64_t>(think_start_id)) {
                 in_think = true;
                 return;
@@ -153,24 +168,25 @@ struct PhaseSamplingState {
     /// Effective temperature for the current phase; returns `fallback_temp` unchanged when disabled.
     float effective_temp(float fallback_temp) const noexcept {
         if (!enabled) return fallback_temp;
-        if (in_think) return think_temp >= 0.0f ? think_temp : fallback_temp;
-        return answer_temp >= 0.0f ? answer_temp : fallback_temp;
+        if (in_think) return (std::isfinite(think_temp) && think_temp >= 0.0f) ? think_temp : fallback_temp;
+        return (std::isfinite(answer_temp) && answer_temp >= 0.0f) ? answer_temp : fallback_temp;
     }
 
     /// True if either phase requires stochastic (non-greedy) sampling.
     bool may_sample_stochastic(float base_temp) const noexcept {
-        if (base_temp > 0.0f) return true;
+        if (std::isfinite(base_temp) && base_temp > 0.0f) return true;
         if (!enabled) return false;
-        return think_temp > 0.0f || answer_temp > 0.0f;
+        return (std::isfinite(think_temp) && think_temp > 0.0f) ||
+               (std::isfinite(answer_temp) && answer_temp > 0.0f);
     }
 
     /// Advance phase state on a single emitted/accepted token; returns true iff phase flipped.
     bool observe_token(int64_t tok) noexcept {
         if (!enabled) return false;
         const bool prev = in_think;
-        if (think_start_id >= 0 && tok == static_cast<int64_t>(think_start_id)) {
+        if (!in_think && think_start_id >= 0 && tok == static_cast<int64_t>(think_start_id)) {
             in_think = true;
-        } else if (think_end_id >= 0 && tok == static_cast<int64_t>(think_end_id)) {
+        } else if (in_think && think_end_id >= 0 && tok == static_cast<int64_t>(think_end_id)) {
             in_think = false;
         }
         if (in_think != prev) {
@@ -187,7 +203,8 @@ struct PhaseSamplingState {
     int bound_accepted(int count, const IntT* outputs) const noexcept {
         if (!enabled || !outputs || count <= 0) return count;
         for (int i = 0; i < count; ++i) {
-            const int64_t tok = static_cast<int64_t>(outputs[i]);
+            int64_t tok = 0;
+            if (!phase_sampling_detail::token_to_i64(outputs[i], tok)) continue;
             if ((!in_think && think_start_id >= 0 && tok == static_cast<int64_t>(think_start_id)) ||
                 ( in_think && think_end_id   >= 0 && tok == static_cast<int64_t>(think_end_id))) {
                 return PhaseAwareTempController{}.bound_accepted(count, true, i);

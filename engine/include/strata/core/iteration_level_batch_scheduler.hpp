@@ -93,8 +93,13 @@ inline bool iter_batch_hc_q8_zero_compliant() noexcept {
 inline bool iter_batch_kv_fp8_zero_compliant() noexcept {
     return iter_batch_detail::env_zero_or_unset(kIterBatchKvFp8EnvVar);
 }
-inline bool iter_batch_policy_compliant() noexcept {
+inline bool iter_batch_ssd_zero_compliant() noexcept {
     return kIterBatchZeroSsdPass &&
+           !sota_common::env_flag_enabled("STRATA_ALLOW_SSD_KV_SPILL") &&
+           !sota_common::env_flag_explicitly_disabled("STRATA_ZERO_SSD_PASS");
+}
+inline bool iter_batch_policy_compliant() noexcept {
+    return iter_batch_ssd_zero_compliant() &&
            iter_batch_hc_q8_zero_compliant() &&
            iter_batch_kv_fp8_zero_compliant();
 }
@@ -223,7 +228,7 @@ inline IterBatchStatus iter_batch_validate_config(const IterBatchConfig& cfg) no
         cfg.tokens_per_block == 0u || cfg.bytes_per_kv_block == 0u ||
         cfg.total_gpu_kv_blocks == 0u || cfg.total_gpu_kv_blocks > kIterBatchMaxBlockPoolCap ||
         cfg.total_ram_kv_blocks > kIterBatchMaxBlockPoolCap ||
-        cfg.max_running_seqs == 0u || cfg.max_tokens_per_iter == 0u ||
+        cfg.max_running_seqs == 0u || cfg.max_running_seqs > kIterBatchMaxBlockPoolCap || cfg.max_tokens_per_iter == 0u ||
         cfg.max_prefill_chunk_tokens == 0u || cfg.min_prefill_chunk_tokens == 0u ||
         cfg.min_prefill_chunk_tokens > cfg.max_prefill_chunk_tokens ||
         cfg.hardware.total_vram_mib == 0u || cfg.hardware.safe_vram_cap_mib == 0u ||
@@ -437,6 +442,7 @@ public:
     [[nodiscard]] IterBatchStepResult step() {
         IterBatchStepResult result{};
         if (!valid()) { result.status = config_status_; return result; }
+        if (!iter_batch_ssd_zero_compliant()) { result.status = IterBatchStatus::SsdSwapForbidden; return result; }
         if (!iter_batch_hc_q8_zero_compliant()) { result.status = IterBatchStatus::HcQ8Forbidden; return result; }
         if (!iter_batch_kv_fp8_zero_compliant()) { result.status = IterBatchStatus::KvFp8Forbidden; return result; }
 
@@ -470,6 +476,13 @@ public:
             if (req.state != IterBatchRequestState::Running) continue;
             const std::uint32_t needed_total =
                 iter_batch_detail::blocks_for_tokens(req.computed_tokens() + 1u, cfg_.tokens_per_block);
+            if (needed_total > cfg_.total_gpu_kv_blocks) {
+                release_all_blocks(req);
+                if (running_seqs_ > 0u) --running_seqs_;
+                req.state = IterBatchRequestState::Completed;
+                result.status = IterBatchStatus::ExceedsVramCapacity;
+                continue;
+            }
             const std::uint32_t extra = needed_total > req.gpu_kv_blocks ? (needed_total - req.gpu_kv_blocks) : 0u;
             if (extra > free_gpu_kv_blocks() &&
                 !try_preempt_for_blocks(extra, req.request_id, effective_priority(req),

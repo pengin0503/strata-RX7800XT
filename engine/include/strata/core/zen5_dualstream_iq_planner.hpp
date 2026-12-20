@@ -86,7 +86,7 @@ inline constexpr std::uint64_t align_up_u64(std::uint64_t bytes, std::uint64_t a
     const std::uint64_t rem = bytes % alignment;
     if (rem == 0ULL) return bytes;
     const std::uint64_t add = alignment - rem;
-    const std::uint64_t max_v = std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t max_v = (std::numeric_limits<std::uint64_t>::max)();
     return (bytes > max_v - add) ? (max_v - (max_v % alignment)) : (bytes + add);
 }
 
@@ -95,11 +95,15 @@ inline constexpr bool is_power_of_two_u32(std::uint32_t v) noexcept {
 }
 
 inline constexpr bool is_finite_positive(double v) noexcept {
-    return v > 0.0 && v <= std::numeric_limits<double>::max();
+    return v > 0.0 && v <= (std::numeric_limits<double>::max)();
+}
+
+inline constexpr bool is_valid_bandwidth_gbps(double v) noexcept {
+    return v >= 1e-6 && v <= 1e6;
 }
 
 inline constexpr bool is_finite_nonneg(double v) noexcept {
-    return v >= 0.0 && v <= std::numeric_limits<double>::max();
+    return v >= 0.0 && v <= (std::numeric_limits<double>::max)();
 }
 
 inline double sanitize_nonneg(double v, double fallback = 0.0) noexcept {
@@ -137,9 +141,9 @@ struct Zen5CpuProfile {
                zen5_iq_detail::is_power_of_two_u32(cache_line_bytes) && cache_line_bytes >= 64u &&
                zen5_iq_detail::is_power_of_two_u32(odirect_alignment_bytes) &&
                odirect_alignment_bytes >= cache_line_bytes && avx512_row_granularity > 0u &&
-               zen5_iq_detail::is_finite_positive(ddr5_bandwidth_gbps) &&
-               zen5_iq_detail::is_finite_positive(odirect_read_bandwidth_gbps) &&
-               zen5_iq_detail::is_finite_positive(pcie_transfer_bandwidth_gbps) &&
+               zen5_iq_detail::is_valid_bandwidth_gbps(ddr5_bandwidth_gbps) &&
+               zen5_iq_detail::is_valid_bandwidth_gbps(odirect_read_bandwidth_gbps) &&
+               zen5_iq_detail::is_valid_bandwidth_gbps(pcie_transfer_bandwidth_gbps) &&
                zen5_iq_detail::is_finite_nonneg(sync_overhead_us);
     }
 
@@ -164,7 +168,7 @@ struct Zen5ThreadPartition {
     bool is_zero_smt_valid(const Zen5CpuProfile& profile) const noexcept {
         return !smt_enabled && total_active_threads > 0u &&
                total_active_threads <= profile.physical_cores &&
-               stream_a_compute_cores + stream_b_prefetch_cores == total_active_threads &&
+               static_cast<std::uint64_t>(stream_a_compute_cores) + stream_b_prefetch_cores == total_active_threads &&
                stream_a_core_ids.size() == stream_a_compute_cores &&
                stream_b_core_ids.size() == stream_b_prefetch_cores;
     }
@@ -309,7 +313,7 @@ public:
         }
 
         const Zen5QuantSpec spec = zen5_quant_spec(fmt);
-        const std::uint64_t k_dim = std::max(hidden_dim, intermediate_dim);
+        const std::uint64_t k_dim = (std::max)(hidden_dim, intermediate_dim);
         const std::uint64_t blocks_per_row = zen5_iq_detail::ceil_div_u64(k_dim, spec.block_weights);
         const std::uint64_t aligned_row_bytes =
             profile_.align_to_cache_line(sota_common::saturating_mul_u64(blocks_per_row, spec.block_bytes));
@@ -328,7 +332,7 @@ public:
         if (fixed_overhead < profile_.safe_l2_micro_tile_bytes) {
             const std::uint64_t max_rows =
                 (profile_.safe_l2_micro_tile_bytes - fixed_overhead) / per_row_footprint;
-            const std::uint64_t clamped_rows = std::min<std::uint64_t>(max_rows, intermediate_dim);
+            const std::uint64_t clamped_rows = (std::min<std::uint64_t>)(max_rows, intermediate_dim);
             if (clamped_rows >= profile_.avx512_row_granularity) {
                 const std::uint64_t gran = profile_.avx512_row_granularity;
                 rows_tile = static_cast<std::uint32_t>((clamped_rows / gran) * gran);
@@ -369,7 +373,7 @@ public:
         plan.rows_per_micro_tile = rows_tile;
         plan.micro_tiles_per_projection =
             static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                tiles_u64, std::numeric_limits<std::uint32_t>::max()));
+                tiles_u64, (std::numeric_limits<std::uint32_t>::max)()));
         plan.weight_bytes_per_row = aligned_row_bytes;
         plan.tile_weight_bytes = tile_w_bytes;
         plan.activation_bytes = act_bytes;
@@ -420,8 +424,11 @@ public:
         }
         if (!plan.l2_tile.fits_in_safe_l2) effective_ddr5_gbps *= 0.65;
 
+        const double mem_denom = effective_ddr5_gbps * 1000.0;
         const double mem_time_us =
-            static_cast<double>(plan.l2_tile.expert_total_weight_bytes) / (effective_ddr5_gbps * 1000.0);
+            (mem_denom > 0.0 && std::isfinite(mem_denom))
+                ? (static_cast<double>(plan.l2_tile.expert_total_weight_bytes) / mem_denom)
+                : 0.0;
         const Zen5QuantSpec spec = zen5_quant_spec(workload.quant_format);
         const double total_flops = 2.0 * static_cast<double>(workload.batch_tokens) *
                                    static_cast<double>(workload.num_projections) *
@@ -434,7 +441,7 @@ public:
 
         plan.per_expert_mem_time_us = zen5_iq_detail::sanitize_nonneg(mem_time_us);
         plan.per_expert_compute_time_us = zen5_iq_detail::sanitize_nonneg(compute_time_us);
-        plan.per_expert_time_us = std::max(plan.per_expert_mem_time_us, plan.per_expert_compute_time_us);
+        plan.per_expert_time_us = (std::max)(plan.per_expert_mem_time_us, plan.per_expert_compute_time_us);
 
         const std::uint64_t pcie_bytes = sota_common::saturating_mul_u64(
             4ULL, sota_common::saturating_mul_u64(workload.batch_tokens, workload.hidden_dim));
@@ -456,7 +463,7 @@ public:
 
         plan.uncapped_zen5_time_us = estimate_zen5_us(workload.requested_cold_experts);
         plan.uncapped_gpu_stall_us =
-            std::max(0.0, plan.uncapped_zen5_time_us - plan.rx7800xt_layer_time_us);
+            (std::max)(0.0, plan.uncapped_zen5_time_us - plan.rx7800xt_layer_time_us);
 
         std::uint32_t max_fitting = 0u;
         const double base_overhead_us = profile_.sync_overhead_us + plan.pcie_xfer_time_us;
@@ -468,7 +475,7 @@ public:
                     std::floor((effective_gpu_budget_us - base_overhead_us) / plan.per_expert_time_us);
                 if (std::isfinite(raw_k) && raw_k >= 0.0) {
                     max_fitting = static_cast<std::uint32_t>(
-                        std::min<double>(raw_k, static_cast<double>(workload.requested_cold_experts)));
+                        (std::min<double>)(raw_k, static_cast<double>(workload.requested_cold_experts)));
                     while (max_fitting > 0u && estimate_zen5_us(max_fitting) > effective_gpu_budget_us) {
                         --max_fitting;
                     }
@@ -480,7 +487,7 @@ public:
         plan.capped_out_experts = workload.requested_cold_experts - max_fitting;
         plan.zen5_compute_time_us = estimate_zen5_us(plan.scheduled_cold_experts);
         plan.gpu_overlap_slack_us =
-            std::max(0.0, plan.rx7800xt_layer_time_us - plan.zen5_compute_time_us);
+            (std::max)(0.0, plan.rx7800xt_layer_time_us - plan.zen5_compute_time_us);
         plan.valid = true;
         return plan;
     }
@@ -543,16 +550,16 @@ private:
 
         constexpr std::uint32_t kMaxDescriptorCount = 1024u;
         const std::uint32_t desc_count =
-            std::min(workload.predicted_next_layer_cold_experts, kMaxDescriptorCount);
+            (std::min)(workload.predicted_next_layer_cold_experts, kMaxDescriptorCount);
         pf.descriptors.reserve(desc_count);
 
         const std::uint32_t next_layer =
-            (workload.layer_index < std::numeric_limits<std::uint32_t>::max())
+            (workload.layer_index < (std::numeric_limits<std::uint32_t>::max)())
                 ? (workload.layer_index + 1u)
                 : workload.layer_index;
         const std::uint64_t align_bytes =
             is_odirect ? profile_.odirect_alignment_bytes : profile_.cache_line_bytes;
-        const std::uint64_t max_u64 = std::numeric_limits<std::uint64_t>::max();
+        const std::uint64_t max_u64 = (std::numeric_limits<std::uint64_t>::max)();
         const std::uint64_t max_aligned_offset =
             (align_bytes > 1ULL) ? (max_u64 - (max_u64 % align_bytes)) : max_u64;
 
@@ -569,8 +576,11 @@ private:
             per_expert_aligned, workload.predicted_next_layer_cold_experts);
         const double bw_gbps = is_odirect ? profile_.odirect_read_bandwidth_gbps
                                           : (profile_.ddr5_bandwidth_gbps * 0.125);
-        pf.estimated_prefetch_time_us =
-            static_cast<double>(pf.total_aligned_read_bytes) / (bw_gbps * 1000.0);
+        const double pf_denom = bw_gbps * 1000.0;
+        pf.estimated_prefetch_time_us = zen5_iq_detail::sanitize_nonneg(
+            (pf_denom > 0.0 && std::isfinite(pf_denom))
+                ? (static_cast<double>(pf.total_aligned_read_bytes) / pf_denom)
+                : 0.0);
         pf.hides_behind_gpu_layer = (pf.estimated_prefetch_time_us <= gpu_layer_time_us);
         return pf;
     }

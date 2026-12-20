@@ -50,12 +50,15 @@ inline std::size_t prefetch_block_nta(const void* src,
   }
   const std::size_t effective_bytes =
       (max_bytes_hint > 0U && max_bytes_hint < byte_size) ? max_bytes_hint : byte_size;
-  const auto* base = static_cast<const uint8_t*>(src);
+  const auto* base = static_cast<const std::uint8_t*>(src);
   std::size_t lines_issued = 0U;
-  for (std::size_t offset = 0U; offset < effective_bytes;
-       offset += kPrefetchCacheLineBytes) {
+  for (std::size_t offset = 0U; offset < effective_bytes;) {
     prefetch_nta_line(base + offset);
     ++lines_issued;
+    if (effective_bytes - offset <= kPrefetchCacheLineBytes) {
+      break;
+    }
+    offset += kPrefetchCacheLineBytes;
   }
   return lines_issued;
 }
@@ -63,6 +66,7 @@ inline std::size_t prefetch_block_nta(const void* src,
 // Copies [src, src + byte_size) into dst while issuing NTA lookahead prefetches
 // to avoid evicting hot activations/router tables from L3.
 // Safe for nullptr, byte_size == 0, unaligned addresses, and arbitrary sizes.
+// Precondition: [dst, dst + byte_size) and [src, src + byte_size) must not overlap.
 // Returns the number of bytes staged (0 on invalid arguments or zero size).
 inline std::size_t stage_block_nta(
     void* dst,
@@ -72,8 +76,8 @@ inline std::size_t stage_block_nta(
   if (!dst || !src || byte_size == 0U) {
     return 0U;
   }
-  auto* out = static_cast<uint8_t*>(dst);
-  const auto* in = static_cast<const uint8_t*>(src);
+  auto* out = static_cast<std::uint8_t*>(dst);
+  const auto* in = static_cast<const std::uint8_t*>(src);
   const std::size_t max_lines =
       std::numeric_limits<std::size_t>::max() / kPrefetchCacheLineBytes;
   const std::size_t safe_lines = std::min(lookahead_lines, max_lines);
@@ -104,7 +108,7 @@ inline std::size_t stage_block_nta(
 //   Optional cancellation: CLAIMING / PREFETCHING / READY -> IDLE
 // ============================================================================
 
-enum class PingPongSlotState : uint8_t {
+enum class PingPongSlotState : std::uint8_t {
   IDLE = 0,
   PREFETCHING = 1,
   READY = 2,

@@ -1863,15 +1863,14 @@ void PleReader::close() {
         // Delayed completions have also already left DirectFile's queue.
         size_t completed_cells = 0;
         for (const Completion& c : m.delayed) {
-            const uint32_t slot = (uint32_t)c.tag;
-            if (slot < m.inflight.size()) completed_cells += m.inflight[slot].io_cells;
+            if (c.tag < m.inflight.size()) completed_cells += m.inflight[(uint32_t)c.tag].io_cells;
         }
         while (m.free_slots.size() + completed_cells < m.inflight.size()) {
             Completion c[64];
             const int n = m.file.wait(c, 64, -1);
             if (n <= 0) break;
             for (int i = 0; i < n; ++i)
-                if (c[i].tag != DirectFile::WAKE_TAG) {
+                if (c[i].tag != DirectFile::WAKE_TAG && c[i].tag < m.inflight.size()) {
                     const uint32_t slot = (uint32_t)c[i].tag;
                     if (slot < m.inflight.size()) m.release_cells(slot, m.inflight[slot].io_cells);
                 }

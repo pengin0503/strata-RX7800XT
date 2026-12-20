@@ -360,7 +360,10 @@ bool native_moe_combine_hits_supported(const float* parts, const float* shared, 
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                          int n_tok, void* stream) {
-    if (!stream || !hits || !dst || !count || !weights || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
+    if (!stream || !hits || !dst || !count || !weights || n_embd > std::numeric_limits<int>::max() ||
+        !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) ||
+        ((uintptr_t) hits & 15u) != 0 || ((uintptr_t) weights & 3u) != 0 ||
+        ((uintptr_t) dst & 3u) != 0 || ((uintptr_t) count & 3u) != 0)
         throw std::invalid_argument("native MoE combine (hits added) requires k = 10, aligned spans, 1..8 tokens (16 in a wide build)");
     const int64_t n4 = n_embd >> 2;
     combine_k10_vec4_hits<false><<<dim3(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), (unsigned) n_tok),
@@ -373,8 +376,10 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
 void native_moe_combine_multi_rank_direct(const float* cpu, const float* hits, const int32_t* dst, const int32_t* count,
                                           const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                           int n_tok, void* stream) {
-    if (!stream || !cpu || !hits || !dst || !count || !weights || !output ||
-        !native_moe_combine_hits_supported(cpu, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
+    if (!stream || !cpu || !hits || !dst || !count || !weights || !output || n_embd > std::numeric_limits<int>::max() ||
+        !native_moe_combine_hits_supported(cpu, shared, output, n_embd, k, n_tok) ||
+        ((uintptr_t) hits & 15u) != 0 || ((uintptr_t) weights & 3u) != 0 ||
+        ((uintptr_t) dst & 3u) != 0 || ((uintptr_t) count & 3u) != 0)
         throw std::invalid_argument("native MoE rank-direct combine requires aligned nonnull spans and compiled top-k");
     const int64_t n4 = n_embd >> 2;
     combine_k10_vec4_hits<true><<<dim3(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), (unsigned) n_tok),
@@ -386,7 +391,7 @@ void native_moe_combine_multi_rank_direct(const float* cpu, const float* hits, c
 
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
+    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
     launch_moe_combine_impl<false, false>(parts, weights, shared, output, n_embd, k, n_tok, stream);
 }

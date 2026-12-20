@@ -21,13 +21,14 @@ public:
     const uint32_t* key(size_t slot) const noexcept { return keys_.data() + slot * Heads; }
     const uint8_t* raw(size_t slot, size_t rb) const noexcept { return raw_.data() + slot * Heads * rb; }
     const Ticket& ticket(size_t slot) const noexcept { return tickets_[root_[slot]]; }
-    void clear() noexcept { count_ = 0; }
+    void clear() noexcept { count_ = 0; active_rb_ = 0; }
 
     // Append only missing exact token keys, without touching existing slots.
     // Return false without submitting anything if the bounded store is full.
     template <class Reader>
     bool append(Reader& reader, const uint32_t* rows, size_t tokens, size_t rb) {
-        if (!rows || tokens > Capacity || rb == 0 || rb > MaxRowBytes) return false;
+        if (!rows || tokens > Capacity || rb == 0 || rb > MaxRowBytes ||
+            (count_ > 0 && rb != active_rb_)) return false;
         std::array<size_t, Capacity> missing;
         size_t n = 0;
         for (size_t t = 0; t < tokens; ++t) {
@@ -51,6 +52,7 @@ public:
                         bool extend, size_t* matched, bool* used) {
         const size_t old_count = count_;
         for (size_t i = 0; i < old_count; ++i) used[i] = false;
+        if (!rows || !matched || tokens > Capacity) return tokens;
         size_t misses = 0;
         for (size_t t = 0; t < tokens; ++t) {
             const size_t i = find(rows + t * Heads);
@@ -59,7 +61,7 @@ public:
             else ++misses;
         }
         if (!extend || !misses || misses == tokens || old_count == Capacity ||
-            rb == 0 || rb > MaxRowBytes) return misses;
+            rb == 0 || rb > MaxRowBytes || (old_count > 0 && rb != active_rb_)) return misses;
 
         std::array<size_t, Capacity> missing, new_slots;
         size_t n = 0;
@@ -112,12 +114,14 @@ private:
             root_[slot] = first;
         }
         status_[first] = 0;
+        if (count_ == 0) active_rb_ = rb;
         tickets_[first] = reader.issue(key(first), n * Heads, raw_.data() + first * Heads * rb);
         count_ += n;
         return true;
     }
 
     size_t count_ = 0;
+    size_t active_rb_ = 0;
     std::array<uint32_t, Capacity * Heads> keys_{};
     std::array<uint8_t, Capacity * Heads * MaxRowBytes> raw_{};
     std::array<Ticket, Capacity> tickets_{};

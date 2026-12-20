@@ -157,7 +157,7 @@
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
                         if (m.score_slab.compact) {
                             ++qsa_score_tiles;
-                            qsa_score_peak_pitch = std::max(qsa_score_peak_pitch, pitch);
+                            qsa_score_peak_pitch = (std::max)(qsa_score_peak_pitch, pitch);
                         }
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
@@ -272,7 +272,7 @@
                         const size_t need_ids = (size_t) std::max<int64_t>(m.T, T) * (size_t) m.cap * 4u;
                         auto ensure_buf = [](void** ptr, size_t& cap, size_t need) -> bool {
                             if (*ptr != nullptr && cap >= need) return true;
-                            if (*ptr != nullptr) { cudaFree(*ptr); *ptr = nullptr; cap = 0; }
+                            if (*ptr != nullptr) { (void) cudaFree(*ptr); *ptr = nullptr; cap = 0; }
                             if (cudaMalloc(ptr, need) != cudaSuccess) { (void) cudaGetLastError(); *ptr = nullptr; return false; }
                             cap = need;
                             return true;
@@ -286,7 +286,7 @@
                         round_f16(st.idx_pooled, pooled16, rows * s.idx_dim, m.cs);
                         round_f16(st.idx_dead, dead16, s.idx_dim, m.cs);
                         for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
-                            const int64_t nb = std::min(m.sel_batch, T - t0);
+                            const int64_t nb = (std::min)(m.sel_batch, T - t0);
                             const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
                             strata::kernels::qsa_block_scores(pooled16, dead16, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs);
@@ -429,7 +429,7 @@
                                                                    m.attn, T, m.cs)))
 #endif
                             for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
-                                const int64_t nb = std::min(m.attn_batch, T - t0);
+                                const int64_t nb = (std::min)(m.attn_batch, T - t0);
                                 strata::kernels::qsa_decode_attn_batch(m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
                                                                        m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
                                                                        s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);

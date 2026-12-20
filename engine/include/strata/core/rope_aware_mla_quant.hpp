@@ -190,7 +190,7 @@ struct RopeAwareKvToken {
   for (uint32_t i = 0; i < nope_dim; ++i) {
     const float v = k_nope[i];
     if (!std::isfinite(v)) return RopeAwareMlaStatus::kNonFiniteInput;
-    nope_max_abs = std::max(nope_max_abs, std::fabs(v));
+    nope_max_abs = (std::max)(nope_max_abs, std::fabs(v));
   }
 
   out_token.rope_dim = rope_dim;
@@ -243,8 +243,8 @@ struct RopeAwareKvToken {
     const std::vector<float>& k_nope,
     RopeAwareNopeFormat nope_format,
     RopeAwareKvToken& out_token) {
-  if (k_rope.size() > std::numeric_limits<uint32_t>::max() ||
-      k_nope.size() > std::numeric_limits<uint32_t>::max()) {
+  if (k_rope.size() > (std::numeric_limits<uint32_t>::max)() ||
+      k_nope.size() > (std::numeric_limits<uint32_t>::max)()) {
     out_token = RopeAwareKvToken{};
     return RopeAwareMlaStatus::kInvalidArgument;
   }
@@ -393,8 +393,8 @@ struct RopeAwareKvToken {
     const std::vector<float>& q_nope,
     const RopeAwareKvToken& token,
     float& out_dot) noexcept {
-  if (q_rope.size() > std::numeric_limits<uint32_t>::max() ||
-      q_nope.size() > std::numeric_limits<uint32_t>::max()) {
+  if (q_rope.size() > (std::numeric_limits<uint32_t>::max)() ||
+      q_nope.size() > (std::numeric_limits<uint32_t>::max)()) {
     out_dot = 0.0f;
     return RopeAwareMlaStatus::kInvalidArgument;
   }

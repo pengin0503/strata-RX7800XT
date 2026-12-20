@@ -685,7 +685,7 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
                                void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
-    if (!qsa_two_pass_on() || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
+    if (!qsa_two_pass_on() || max_blocks <= 0 || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
         nq > nq_cap || nq_cap > 4096 || !tp_device_ok())
         return false;
     const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks);
@@ -727,7 +727,7 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
                         void* scratch, void* stream) {
     if (nq <= 0 || scratch == nullptr) return;
     const size_t mark = (size_t) ((max_blocks + 31) / 32) * 4;
-    if (mark > 48 * 1024) {
+    if (max_blocks <= 0 || mark > 48 * 1024 - 128) {
         static std::atomic<bool> said{false};
         if (!said.exchange(true)) std::fprintf(stderr, "qsa two-pass check: %lld blocks are too many to check\n", (long long) max_blocks);
         return;

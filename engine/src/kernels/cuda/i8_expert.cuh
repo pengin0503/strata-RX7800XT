@@ -89,7 +89,7 @@ __device__ __forceinline__ float i8_half(uint32_t w) { return __half2float(__ush
 // The activation image of these kernels (the call's x rows and the H the gate/up epilogue writes): blocks of 32 values {float d; int8 q[32]}, 36 bytes (the q8_1 block's size, so the
 // tables and strides are unchanged), numbers as MMQ's quantizer (quantize_mmq_q8_1, layout D4): d_inv = 127 / amax, q = round(x * d_inv), d = 1 / d_inv, the scale kept in FP32.
 // (The q8_1 half2 would round d to FP16 - up to 2^-11 per block - and the kernels would differ from MMQ's output by more than float rounding.)  An all-zero block: q 0, d 0.
-__device__ __forceinline__ int8_t i8_code(float x, float d_inv, float amax) { return amax == 0.0f ? (int8_t) 0 : (int8_t) roundf(x * d_inv); }
+__device__ __forceinline__ int8_t i8_code(float x, float d_inv, float amax) { return (amax == 0.0f || !isfinite(x) || !isfinite(d_inv)) ? (int8_t) 0 : (int8_t) roundf(x * d_inv); }
 __device__ __forceinline__ void i8_put_scale(block_q8_1* b, float amax, float d_inv) { const uint32_t bits = __float_as_uint(amax == 0.0f ? 0.0f : 1.0f / d_inv); __builtin_memcpy(&b->ds, &bits, sizeof(bits)); }
 // Wave32 DPP in-register XOR shuffle/reduction helpers (RDNA3/4 Wave32, exact fallback on CUDA/Wave64).
 template <int O>
@@ -538,9 +538,11 @@ struct I8LastLaunch {
     int tile = 0, gu_err = 0, down_err = 0;
     size_t gu_bytes = 0, down_bytes = 0;
 };
+std::mutex g_i8_last_mu;
 I8LastLaunch g_i8_last;
 void i8_note_launch(bool gu, int tile, size_t bytes) {
     const int e = (int) cudaPeekAtLastError();
+    std::lock_guard<std::mutex> lk(g_i8_last_mu);
     g_i8_last.tile = tile;
     if (gu) { g_i8_last.gu_bytes = bytes; g_i8_last.gu_err = e; }
     else { g_i8_last.down_bytes = bytes; g_i8_last.down_err = e; }
@@ -551,8 +553,10 @@ void i8_launch_tm_g(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8Smem<T, TM, GG>::bytes;
 #if !defined(__HIPCC__)
     if (smem > 48 * 1024) {
-        cudaFuncSetAttribute(i8_kernel<T, GU, TM, false, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-        cudaFuncSetAttribute(i8_kernel<T, GU, TM, true, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        const cudaError_t ae = a.n8
+            ? cudaFuncSetAttribute(i8_kernel<T, GU, TM, true, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem)
+            : cudaFuncSetAttribute(i8_kernel<T, GU, TM, false, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        if (ae != cudaSuccess) (void) cudaGetLastError();
     }
 #endif
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
@@ -580,7 +584,7 @@ template <int T, bool GU>
 void i8b_launch(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8BSmem<T>::bytes;
 #if !defined(__HIPCC__)
-    if (smem > 48 * 1024) cudaFuncSetAttribute(i8b_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    if (smem > 48 * 1024 && cudaFuncSetAttribute(i8b_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) != cudaSuccess) (void) cudaGetLastError();
 #endif
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 64 : a.L.n_embd / 128));
     if constexpr (GU)

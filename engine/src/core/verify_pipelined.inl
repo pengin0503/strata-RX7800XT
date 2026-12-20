@@ -36,6 +36,10 @@ bool Verifier::capture_all(std::string& err) {
     } no_evict(no_window_eviction_);
     // Both select variants (plus the dense identity variant): pl_launch takes the one its window's context
     // needs, and nothing can be captured once pipelined windows are in flight.
+    struct ResetSel {
+        bool& d; int& l;
+        ~ResetSel() { d = false; l = 0; }
+    } reset_sel{sel_dense_, sel_long_};
     const bool long_on = select_long_on();
     for (int mode = 0; mode < 3; ++mode) {
         if (mode == 1 && !long_on) continue;
@@ -50,7 +54,8 @@ bool Verifier::capture_all(std::string& err) {
     if (!capture_commit(err)) return false;
     if ((ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) ||
         (ev_commit_ == nullptr && cudaEventCreateWithFlags(&ev_commit_, cudaEventDisableTiming) != cudaSuccess)) {
-        err = "verify: event create failed";
+        const cudaError_t ee = cudaGetLastError();
+        err = std::string("verify: event create failed: ") + cudaGetErrorString(ee);
         return false;
     }
     if (prof_on_ && prof_pin_ == nullptr && !prof_h_.empty() &&
@@ -122,7 +127,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         staged = pl_prev_[0] == ss.ple_prev[0] && pl_prev_[1] == ss.ple_prev[1];
     pl_prestaged_ = false;
     if (!staged) pl_stage(T, tokens, pos0, ss.ple_prev);
-    const int G = groups_[T] > 0 ? groups_[T] : 1;
+    const int G = groups_[T] == 2 ? 2 : 1;
     fl_T_ = T;
     fl_k_ = 0;
     fl_total_ = (le_ - lb_) * G;
@@ -136,10 +141,16 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-    if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
-    if (fl_prof_ && !prof_h_.empty()) (void) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
-    if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) {
-        err = "verify: event record failed" + released_note(release_gpu_waits(5000));
+    if (le != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    if (fl_prof_ && !prof_h_.empty() &&
+        cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        fl_prof_ = false;
+    }
+    const cudaError_t re = cudaEventRecord(ev_done_, cs_);
+    if (re != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("verify: event record failed: ") + cudaGetErrorString(re) + released_note(release_gpu_waits(5000));
         return false;
     }
     fl_active_ = true;
@@ -155,13 +166,14 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     // and the device switch (OnDevice: cudaGetDevice and two cudaSetDevice) made that a few driver calls each time:
     // 919 million passes before the host stalled inside one of those cudaSetDevice calls with both stages waiting
     // on it (0.1.41, Windows, an RTX 3060 + RTX 5070 Ti split).  The same answer as the loop below gives.
-    if (g_ == nullptr || ss_ == nullptr || h_flag_ == nullptr || (!ar_on() && h_seq_ == nullptr)) {
+    if (g_ == nullptr || ss_ == nullptr || h_flag_ == nullptr || h_flagA_ == nullptr || (!ar_on() && h_seq_ == nullptr)) {
         err = "verify: pipelined service state is uninitialized";
         return -1;
     }
     if (!ar_on() && *(volatile uint32_t*) h_seq_ < (uint32_t) (fl_k_ + 1)) {
         const double now = now_ms();
-        if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) return 0;
+        const double timeout_ms = static_cast<double>(verify_timeout_s().count()) * 1000.0;
+        if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= timeout_ms) return 0;
     }
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
@@ -200,13 +212,15 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
                 fl_flush_ms_ = now;
                 const cudaError_t q = cudaEventQuery(ev_done_);
                 if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < want) {
+                    if (q != cudaSuccess) (void) cudaGetLastError();
                     trace_ev("NEVER-RANG", fl_k_, l, (int64_t) q);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                     return -1;
                 }
             }
-            if (now - fl_since_ms_ > 20000.0) {   // #267: no spin kernel may outlive the engine
+            const double timeout_ms = static_cast<double>(verify_timeout_s().count()) * 1000.0;
+            if (now - fl_since_ms_ > timeout_ms) {   // #267: no spin kernel may outlive the engine
                 trace_ev("TIMEOUT", fl_k_, l, 0);
                 err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
                 return -1;
@@ -257,17 +271,19 @@ bool Verifier::done(std::string& err) {
     if (q == cudaErrorNotReady) {
         const double now = now_ms();
         if (now - fl_flush_ms_ > 2.0) { fl_flush_ms_ = now; }
-        if (now - fl_since_ms_ > 20000.0) {   // every layer served, and the graph still runs: #267 as above
+        const double timeout_ms = static_cast<double>(verify_timeout_s().count()) * 1000.0;
+        if (now - fl_since_ms_ > timeout_ms) {   // every layer served, and the graph still runs: #267 as above
             err = "verify: the window never finished" + released_note(release_gpu_waits(5000));
         }
         return false;
     }
-    if (q != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(q); return false; }
+    if (q != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: ") + cudaGetErrorString(q); return false; }
     if (copy_used_) {   // no host function of this window may raise flag B in the next one
         const cudaError_t cq = cudaStreamQuery(copy_);
         if (cq == cudaErrorNotReady) return false;
         copy_used_ = false;
         if (cq != cudaSuccess) {
+            (void) cudaGetLastError();
             err = std::string("verify: copy stream: ") + cudaGetErrorString(cq);
             return false;
         }
@@ -278,6 +294,10 @@ bool Verifier::done(std::string& err) {
 bool Verifier::pl_finish(int32_t* out, std::string& err) {
     using namespace strata::kernels;
     const OnDevice on_device(device_);
+    if (g_ == nullptr || (out != nullptr && h_out_ == nullptr)) {
+        err = "verify: pipelined finish state is uninitialized";
+        return false;
+    }
     const ModelGeometry& g = *g_;
     fl_active_ = false;
     if (fl_prof_) accumulate_profile(prof_pin_);
@@ -298,8 +318,10 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;
         sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = "verify: the head sampling failed";
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (se != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = std::string("verify: the head sampling failed: ") + cudaGetErrorString(se);
             return false;
         }
     }
@@ -324,16 +346,20 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
         cudaError_t q = cudaEventQuery(ev_commit_);
         if (q == cudaErrorNotReady) q = cudaEventSynchronize(ev_commit_);
         commit_live_ = false;
-        if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
+        if (q != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
     }
-    prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_t_, last_pos0_, false, ple_history_log_);
+    if (!prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_t_, last_pos0_, false, ple_history_log_)) {
+        err = "verify: invalid pipelined commit descriptor state";
+        return false;
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
     strata_store_fence();
 #endif
     const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
-    if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
-    if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
+    if (le != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+    const cudaError_t re = cudaEventRecord(ev_commit_, cs_);
+    if (re != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: event record failed: ") + cudaGetErrorString(re); return false; }
     commit_live_ = true;
     if (ple_stage())
         advance_verify_ple_history(ss_->ple_prev, last_tokens_, n_keep);

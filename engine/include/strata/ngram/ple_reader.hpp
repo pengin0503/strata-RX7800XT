@@ -18,6 +18,7 @@
 
 #include "strata/platform/direct_file.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>

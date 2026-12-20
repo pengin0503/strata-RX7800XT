@@ -6,7 +6,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace strata::program {
 
@@ -22,9 +24,11 @@ namespace strata::program {
 inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool beside_slots, int64_t chunk,
                                 int64_t chunks_per_piece) {
     if (!batch || piped) return 0;
-    chunk = std::max<int64_t>(chunk, 1);
+    chunk = (std::max<int64_t>)(chunk, 1);
     if (!layer_split || beside_slots) return chunk;
-    return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
+    if (chunks_per_piece <= 0) return 0;
+    constexpr int64_t kMaxI64 = (std::numeric_limits<int64_t>::max)();
+    return chunks_per_piece > kMaxI64 / chunk ? kMaxI64 : chunk * chunks_per_piece;
 }
 
 /// What a configuration has that keeps the concurrent read (STRATA_PIPED_CONCURRENT=1) off.
@@ -62,17 +66,23 @@ inline const char* concurrent_read_off(const ConcurrentReadSetup& s) {
 inline constexpr int64_t kPipedMaxChunks = 32;
 inline int64_t piped_read_piece(int64_t piece_tokens, int64_t chunk) {
     if (piece_tokens <= 0) return 0;
-    chunk = std::max<int64_t>(chunk, 1);
-    return std::clamp<int64_t>(piece_tokens / chunk, 1, kPipedMaxChunks) * chunk;
+    chunk = (std::max<int64_t>)(chunk, 1);
+    const int64_t n = std::clamp<int64_t>(piece_tokens / chunk, 1, kPipedMaxChunks);
+    constexpr int64_t kMaxI64 = (std::numeric_limits<int64_t>::max)();
+    return n > kMaxI64 / chunk ? kMaxI64 : n * chunk;
 }
 
 /// The slots' decode time between two pieces: share x the piece's time (STRATA_BATCH_DECODE_SHARE, the rule the
 /// one-GPU path uses between chunks), at most cap_ms (STRATA_PIPED_DECODE_MAX_MS; <= 0: no cap), at least floor_ms
 /// (STRATA_PIPED_DECODE_MIN_MS).
 inline double piped_decode_budget_ms(double piece_ms, double share, double cap_ms, double floor_ms) {
-    double b = std::max(0.0, share) * std::max(0.0, piece_ms);
-    if (cap_ms > 0.0) b = std::min(b, cap_ms);
-    return std::max(b, std::max(0.0, floor_ms));
+    const double safe_floor = (std::isfinite(floor_ms) && floor_ms > 0.0) ? floor_ms : 0.0;
+    const double s = (std::isfinite(share) && share > 0.0) ? share : 0.0;
+    const double pm = (std::isfinite(piece_ms) && piece_ms > 0.0) ? piece_ms : 0.0;
+    double b = s * pm;
+    if (!std::isfinite(b)) b = safe_floor;
+    if (std::isfinite(cap_ms) && cap_ms > 0.0) b = (std::min)(b, cap_ms);
+    return (std::max)(b, safe_floor);
 }
 
 /// Prompts arriving back to back: a piecewise read that starts within kPipedLeadInWindowMs + budget_ms of the
@@ -81,7 +91,7 @@ inline double piped_decode_budget_ms(double piece_ms, double share, double cap_m
 inline constexpr double kPipedLeadInWindowMs = 1000.0;
 inline bool piped_read_lead_in(bool enabled, bool beside_slots, double ms_since_prev_end, double budget_ms) {
     return enabled && beside_slots && ms_since_prev_end >= 0.0 &&
-           ms_since_prev_end <= kPipedLeadInWindowMs + std::max(0.0, budget_ms);
+           ms_since_prev_end <= kPipedLeadInWindowMs + ((std::isfinite(budget_ms) && budget_ms > 0.0) ? budget_ms : 0.0);
 }
 
 }  // namespace strata::program

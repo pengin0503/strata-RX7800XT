@@ -7,8 +7,12 @@
 #include <limits>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <dxgi1_4.h>
 #else
@@ -256,7 +260,7 @@ bool gpu_shared_memory_budget(const void* luid, uint64_t& budget, uint64_t& usag
     why = "no DXGI adapter has the CUDA device's LUID";
     for (UINT i = 0; !ok; ++i) {
         IDXGIAdapter1* a = nullptr;
-        if (factory->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND || a == nullptr) break;
+        if (FAILED(factory->EnumAdapters1(i, &a)) || a == nullptr) break;
         DXGI_ADAPTER_DESC1 d{};
         if (SUCCEEDED(a->GetDesc1(&d)) && std::memcmp(&d.AdapterLuid, luid, sizeof d.AdapterLuid) == 0) {
             IDXGIAdapter3* a3 = nullptr;

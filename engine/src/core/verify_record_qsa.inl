@@ -6,6 +6,7 @@
                     return false;
                 }
                 // Check every slot before the first per-row read (also the ungrouped fallback).
+                const QsaState& st = ss.qsa_states[qi];
                 if (batch_rec_) {
                     for (int t = tb; t < te; ++t) {
                         if (t + 1 < te) vr_prefetch_r(slots_[(size_t) brow_[t + 1]]);
@@ -13,9 +14,13 @@
                             err = "verify: invalid slot QSA layer index";
                             return false;
                         }
+                        const QsaState& slot_st = slot_ss(t).qsa_states[qi];
+                        if (slot_st.kv_rot != st.kv_rot || slot_st.kv_hybrid != st.kv_hybrid) {
+                            err = "verify: slot QSA KV rotation/hybrid mode mismatches stage session";
+                            return false;
+                        }
                     }
                 }
-                const QsaState& st = ss.qsa_states[qi];
                 if (!nat_rope && (!st.cos_tab || !st.sin_tab)) {
                     err = "verify: legacy RoPE needs a session angle table";
                     return false;
@@ -85,6 +90,7 @@
                             } else if (rows > 0 && HD > 0 &&
                                        cudaMemcpy2DAsync(qc, HD * sizeof(float), qg, 2 * HD * sizeof(float),
                                                          HD * sizeof(float), rows, cudaMemcpyDeviceToDevice, ns) != cudaSuccess) {
+                                (void) cudaGetLastError();
                                 err = "verify: the q/gate split failed";
                                 return false;
                             }
@@ -289,7 +295,7 @@
                         }
                         if (g_qsa_slots && !streamed) {
                             for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
-                                const int m = std::min(te - t0, kQsaAttnMaxSlots);
+                                const int m = (std::min)(te - t0, kQsaAttnMaxSlots);
                                 const float* pooled[kQsaAttnMaxSlots];
                                 const float* dead[kQsaAttnMaxSlots];
                                 for (int i = 0; i < m; ++i) {
@@ -369,7 +375,7 @@
                     idx_query(side_);
                     idx_select(side_);
                     note_prio_tail(side_, 1);
-                    if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
+                    if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { (void) cudaGetLastError(); err = "verify: the indexer's branch could not join"; return false; }
                 }
                 if (side_proj) {   // the queries beside the keys and values (fork b063c13)
                     if (q_il && !il_ready && n >= 2 && xq_ != nullptr && xil_ != nullptr) {   // the copy before the fork (mm(wk) / mm(wv) on cs reuse it)
@@ -377,7 +383,7 @@
                         il_ready = true;
                     }
                     if (!branch(pfork_, cs, side2_, "fork") || !q_chain(side2_)) return false;
-                    if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the queries' branch could not join"; return false; }
+                    if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { (void) cudaGetLastError(); err = "verify: the queries' branch could not join"; return false; }
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
@@ -473,6 +479,7 @@
                 if (stream_opt_ok) {
                     if (!sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                        (void) cudaGetLastError();
                         err = "verify: the indexer's branch could not join";
                         return false;
                     }
@@ -482,11 +489,12 @@
                                                                   step_ + tb * kStepCount, cap_, s, cs);
                     stamp(l, 12, grp);
                     if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                        (void) cudaGetLastError();
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
                     for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
-                        const int m = std::min(te - t0, kQsaAttnMaxSlots);
+                        const int m = (std::min)(te - t0, kQsaAttnMaxSlots);
                         QsaAttnSlotPools px;
                         for (int i = 0; i < m; ++i) px.p[i] = qsa_attn_pools(slot_ss(t0 + i).qsa_states[qi]);
                         if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
@@ -510,12 +518,14 @@
                     }
                     if (!sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                        (void) cudaGetLastError();
                         err = "verify: the indexer's branch could not join";
                         return false;
                     }
                     stamp(l, 11, grp);
                     stamp(l, 12, grp);
                     if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                        (void) cudaGetLastError();
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
@@ -529,17 +539,19 @@
                     // each step for all rows before the next is the per-row loop's result
                     if (sidem) {
                         if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                            (void) cudaGetLastError();
                             err = "verify: the indexer's branch could not join";
                             return false;
                         }
                         stamp(l, 11, grp);
                         stamp(l, 12, grp);
                         if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                            (void) cudaGetLastError();
                             err = "verify: the queries' branch could not join";
                             return false;
                         }
                         for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
-                            const int m = std::min(te - t0, kQsaAttnMaxSlots);
+                            const int m = (std::min)(te - t0, kQsaAttnMaxSlots);
                             QsaAttnSlotPools px;
                             for (int i = 0; i < m; ++i) px.p[i] = qsa_attn_pools(slot_ss(t0 + i).qsa_states[qi]);
                             if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
@@ -554,11 +566,12 @@
                         }
                     } else {
                         if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                            (void) cudaGetLastError();
                             err = "verify: the queries' branch could not join";
                             return false;
                         }
                         for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
-                            const int m = std::min(te - t0, kQsaAttnMaxSlots);
+                            const int m = (std::min)(te - t0, kQsaAttnMaxSlots);
                             const float* pooled[kQsaAttnMaxSlots];
                             const float* dead[kQsaAttnMaxSlots];
                             QsaAttnSlotPools px;
@@ -590,12 +603,14 @@
                 } else if (batch_rec_) {   // each slot's rows select and attend over its own K/V (slot_runs: a launch per run)
                     if (sidem) {
                         if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                            (void) cudaGetLastError();
                             err = "verify: the indexer's branch could not join";
                             return false;
                         }
                         stamp(l, 11, grp);
                     }
                     if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                        (void) cudaGetLastError();
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
@@ -622,10 +637,12 @@
                 } else {
                 if (!sidem) idx_select(cs);
                 else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
                     err = "verify: the indexer's branch could not join";
                     return false;
                 }
                 if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
                     err = "verify: the queries' branch could not join";
                     return false;
                 }
@@ -651,7 +668,7 @@
                                       sel_ + (size_t) (te - 1) * cap_, step_ + (te - 1) * kStepCount,
                                       1, cap_, s, cs, true);
                 for (int first = tb; first < te; first += run) {
-                    const int m = std::min(run, te - first);
+                    const int m = (std::min)(run, te - first);
                     auto* ids = sel_ + (size_t) first * cap_;
                     auto* steps = step_ + first * kStepCount;
                     auto* scratch = attn_scratch_ + (size_t) first * attn_scratch_floats_;

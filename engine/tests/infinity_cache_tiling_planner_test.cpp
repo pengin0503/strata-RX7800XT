@@ -59,8 +59,8 @@ void test_profiles_and_alignment() {
     CHECK(rtx.is_valid());
     CHECK(rtx.arch == MallGpuArch::Rtx3060Sm86);
     CHECK(rtx.l2_capacity_bytes == (3ULL << 20));
-    // 2.4 MiB = 2,516,582.4 bytes -> 2,516,582 bytes
-    CHECK(rtx.safe_pin_budget_bytes == 2516582ULL);
+    // Unified with sota_common::kRtx3060L2SafePinBytes (2457 KiB)
+    CHECK(rtx.safe_pin_budget_bytes == strata::core::sota_common::kRtx3060L2SafePinBytes);
     CHECK(rtx.cache_line_bytes == 128u);
 
     CHECK(rx.align_to_cache_line(0ULL) == 0ULL);
@@ -71,8 +71,8 @@ void test_profiles_and_alignment() {
     // Overflow-safe alignment near UINT64_MAX
     const std::uint64_t near_max = std::numeric_limits<std::uint64_t>::max() - 10ULL;
     const std::uint64_t aligned_max = rx.align_to_cache_line(near_max);
-    CHECK(aligned_max % 128ULL == 0ULL);
-    CHECK(aligned_max > (1ULL << 60));
+    CHECK(aligned_max >= near_max);
+    CHECK(aligned_max == std::numeric_limits<std::uint64_t>::max());
 
     ++g_tests_passed;
 }

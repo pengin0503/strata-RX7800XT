@@ -560,13 +560,20 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     static std::atomic<uint8_t> attr[64] = {};   // the shared-memory opt-in is per device (a layer split runs this on several)
     static std::atomic<int> t75[64] = {};        // 1: Turing (the kernel's single-stage layout, Smem2T), 2: not
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
     int is_t75 = t75[dev].load(std::memory_order_acquire);
     if (!is_t75) {
         int major = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        is_t75 = strata::cc_major_of(major) < 8 ? 1 : 2;   // STRATA_EMULATE_CC counts
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major <= 0) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        // Match the compile-time #if STRATA_PA_SM80 layout (Smem2 vs Smem2T) of the actual device arch,
+        // not STRATA_EMULATE_CC, so dynamic shared memory allocation never under-allocates on sm_86.
+        is_t75 = major < 8 ? 1 : 2;
         t75[dev].store(is_t75, std::memory_order_release);
     }
     const int bytes = (int) (is_t75 == 1 ? sizeof(Smem2T) : sizeof(Smem2));

@@ -204,7 +204,7 @@ inline std::uint32_t compute_waves_per_simd_occupancy(std::uint32_t estimated_vg
         waves_by_lds = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(arch.max_waves_per_simd, (total_waves + 3ULL) / 4ULL));
     }
-    return std::min(waves_by_vgpr, waves_by_lds);
+    return (std::min)(waves_by_vgpr, waves_by_lds);
 }
 
 }  // namespace wmma_detail
@@ -348,17 +348,23 @@ inline std::uint32_t lds_swizzle_offset(std::uint32_t row,
                                         std::uint32_t elem_bytes,
                                         std::uint32_t lds_banks = 32U) noexcept {
     if (stride_elems == 0U || elem_bytes == 0U || lds_banks == 0U) return 0U;
+    auto linear_sat = [](std::uint32_t r, std::uint32_t stride, std::uint32_t c) noexcept -> std::uint32_t {
+        const std::uint64_t off = static_cast<std::uint64_t>(r) * static_cast<std::uint64_t>(stride) +
+                                  static_cast<std::uint64_t>(c);
+        constexpr std::uint64_t kMaxU32 = (std::numeric_limits<std::uint32_t>::max)();
+        return off > kMaxU32 ? static_cast<std::uint32_t>(kMaxU32) : static_cast<std::uint32_t>(off);
+    };
     constexpr std::uint32_t kBankBytes = 4U;
     if (elem_bytes > kBankBytes || (kBankBytes % elem_bytes) != 0U || col >= stride_elems) {
-        return row * stride_elems + col;
+        return linear_sat(row, stride_elems, col);
     }
     const std::uint64_t row_bytes = static_cast<std::uint64_t>(stride_elems) * static_cast<std::uint64_t>(elem_bytes);
-    if (row_bytes < kBankBytes || (row_bytes % kBankBytes) != 0ULL) return row * stride_elems + col;
+    if (row_bytes < kBankBytes || (row_bytes % kBankBytes) != 0ULL) return linear_sat(row, stride_elems, col);
     const std::uint64_t bpr64 = row_bytes / kBankBytes;
-    if (bpr64 > static_cast<std::uint64_t>((std::numeric_limits<std::uint32_t>::max)())) return row * stride_elems + col;
+    if (bpr64 > static_cast<std::uint64_t>((std::numeric_limits<std::uint32_t>::max)())) return linear_sat(row, stride_elems, col);
 
     const std::uint32_t banks_per_row = static_cast<std::uint32_t>(bpr64);
-    if (!lds_is_power_of_two(banks_per_row) || !lds_is_power_of_two(lds_banks)) return row * stride_elems + col;
+    if (!lds_is_power_of_two(banks_per_row) || !lds_is_power_of_two(lds_banks)) return linear_sat(row, stride_elems, col);
 
     const std::uint32_t elems_per_bank = kBankBytes / elem_bytes;
     const std::uint32_t bank_col = col / elems_per_bank;
@@ -368,7 +374,8 @@ inline std::uint32_t lds_swizzle_offset(std::uint32_t row,
     const std::uint32_t swizzle_mask =
         (banks_per_row >= 8U) ? ((cycle_group << 1U) & (banks_per_row - 1U))
                               : (cycle_group & (banks_per_row - 1U));
-    return row * stride_elems + ((bank_col ^ swizzle_mask) * elems_per_bank + sub_elem);
+    const std::uint32_t swizzled_col = (bank_col ^ swizzle_mask) * elems_per_bank + sub_elem;
+    return linear_sat(row, stride_elems, swizzled_col);
 }
 
 inline std::uint32_t count_lds_bank_conflicts(const std::uint32_t* elem_offsets,
@@ -399,7 +406,7 @@ inline std::uint32_t count_lds_bank_conflicts(const std::uint32_t* elem_offsets,
             }
             if (!dup) ++distinct_words;
         }
-        if (distinct_words > 1U) max_conflicts = std::max(max_conflicts, distinct_words - 1U);
+        if (distinct_words > 1U) max_conflicts = (std::max)(max_conflicts, distinct_words - 1U);
     }
     return max_conflicts;
 }

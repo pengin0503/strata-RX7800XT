@@ -74,9 +74,10 @@ bool conversation_keeps_images(const ConversationCheckpoint& old, const std::vec
                                const std::vector<ConversationImageKey>& images) {
     if (old.imgs.empty()) return true;
     if (old.imgs.back().start < 0) return false;
-    const size_t through = static_cast<size_t>(old.imgs.back().start) + 1;
+    const uint64_t start_u = static_cast<uint64_t>(old.imgs.back().start);
+    if (start_u >= old.ids.size() || start_u >= ids.size()) return false;
+    const size_t through = static_cast<size_t>(start_u) + 1;
     return old.imgs.size() <= images.size() && std::equal(old.imgs.begin(), old.imgs.end(), images.begin()) &&
-           through <= old.ids.size() && through <= ids.size() &&
            std::equal(old.ids.data(), old.ids.data() + through, ids.data());
 }
 
@@ -126,8 +127,11 @@ bool ensure_secure_cache_dir(const fs::path& dir, std::string& err) {
         return true;
     }
     if (!fs::create_directories(dir, ec) || ec) {
-        err = "cannot create " + dir.string() + ": " + ec.message();
-        return false;
+        std::error_code check_ec;
+        if (ec || !fs::is_directory(fs::symlink_status(dir, check_ec)) || check_ec) {
+            err = "cannot create " + dir.string() + ": " + ec.message();
+            return false;
+        }
     }
 #if !defined(_WIN32)
     if (::chmod(dir.c_str(), 0700) != 0) {
@@ -1019,7 +1023,7 @@ struct FileReader {
         if (!read(hdr, sizeof(hdr))) return false;
         std::memcpy(&n, hdr, sizeof(n));
         codec = hdr[sizeof(n)];
-        if (n > left) return false;
+        if (n > left || n > (std::numeric_limits<size_t>::max)()) return false;
         if (codec == kCodecBlosc2 && !conversation_disk_can_compress()) {
             why = "compressed, and this build has no c-blosc2";
             return false;
@@ -1537,12 +1541,12 @@ std::shared_ptr<const ConversationDiskOrigin> ConversationDisk::origin(const Mat
 
 void ConversationDisk::discard_bad(const std::shared_ptr<const ConversationDiskOrigin>& origin) {
     if (!enabled_.load(std::memory_order_acquire) || !origin) return;
-    std::error_code ec;
-    if (fs::last_write_time(origin->path, ec) != origin->modified || ec) return;
     const auto name = origin->path.filename().string();
     bool removed = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        std::error_code ec;
+        if (fs::last_write_time(origin->path, ec) != origin->modified || ec) return;
         removed = remove_file_locked(origin->path);
     }
     std::fprintf(stderr, "strata: non-finite logits: %s conversation checkpoint %s\n",
@@ -1578,17 +1582,23 @@ bool ConversationDisk::load_path_unlocked(const fs::path& path, SavedConversatio
         error = "ConversationDisk disabled (opt_in_enabled=false; mix-s 0-SSD guard)";
         return false;
     }
+    BufferedStreamReader reader;
     auto reject = [&](const char* why) {
+        reader.close();
         error = path.filename().string() + ": " + why + " (deleted)";
         std::lock_guard<std::mutex> lk(mu_);
         remove_file_locked(path);
         return false;
     };
-    BufferedStreamReader reader;
     std::string io_err;
     if (!reader.open(path, io_err, /*header_only=*/false)) return reject("cannot open");
     Header h;
     if (!read_header(reader, h) || h.fingerprint != options_.fingerprint) return reject("unreadable header");
+    {
+        std::error_code sz_ec;
+        const uint64_t fsz = fs::file_size(path, sz_ec);
+        if (!sz_ec && !conversation_disk_can_compress() && h.payload > fsz) return reject("payload exceeds file size");
+    }
 #ifdef STRATA_HAVE_BLOSC2
     const WideAffinity wide;
 #endif

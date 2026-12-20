@@ -57,6 +57,11 @@ void s2_gemv(const uint16_t* x, const uint8_t* codes, const float* scales, float
     const int threads = 128;
     const long long blocks = (n_out + threads - 1) / threads;
     s2_gemv_kernel<<<(unsigned) blocks, threads>>>(x, codes, scales, y, n_in, n_out);
+    const cudaError_t le = cudaGetLastError();
+    if (le != cudaSuccess) {
+        std::fprintf(stderr, "s2_gemv launch: %s\n", cudaGetErrorString(le));
+        std::exit(1);
+    }
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "s2_gemv: %s\n", cudaGetErrorString(e));

@@ -39,7 +39,7 @@ public:
     }
 
     void append(int32_t id) {
-        if (index_.empty()) return;
+        if (index_.empty() || id < 0) return;
         if (cooldown_) --cooldown_;
         if (size_ >= 4) {
             // Before shifting, the last word is the old first proposal.

@@ -39,7 +39,7 @@ constexpr int kMmqTileColsStep = 8;
 /// Entries to add after a row table whose launch has at most `max_rows` rows for one expert: roundup(max_rows, J) + J.
 /// Returns false (and leaves *out alone) when `max_rows` is negative or the sum overflows.
 inline bool mmq_ids_margin_rows(int64_t max_rows, int tile_cols_max, int64_t* out) {
-    if (max_rows < 0 || tile_cols_max <= 0) return false;
+    if (!out || max_rows < 0 || tile_cols_max <= 0) return false;
     const int64_t J = tile_cols_max;
     const int64_t tiles = max_rows / J + (max_rows % J != 0 ? 1 : 0);
     if (tiles > INT64_MAX / J) return false;

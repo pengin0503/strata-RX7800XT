@@ -43,9 +43,9 @@ struct Gfx1101HardwareSpec {
 
     static constexpr double kFp16WmmaTflops = 61.3;
 
-    // Occupancy guardrail: stay <= 64 VGPRs/thread to avoid the 80-VGPR cliff.
+    // Occupancy guardrail: stay <= 64 VGPRs/thread; gfx1101 cliff (1536 VGPRs/SIMD, 24-VGPR granule) is 97U.
     static constexpr uint32_t kMaxVgprsPerThreadGuardrail = 64U;
-    static constexpr uint32_t kVgprOccupancyCliff = 80U;
+    static constexpr uint32_t kVgprOccupancyCliff = 97U;
 
     static constexpr bool vgpr_within_guardrail(uint32_t vgprs_per_thread) noexcept {
         return vgprs_per_thread > 0U && vgprs_per_thread <= kMaxVgprsPerThreadGuardrail;
@@ -56,7 +56,9 @@ struct Gfx1101HardwareSpec {
     }
 
     static constexpr uint32_t max_ctas_per_cu_by_lds(uint32_t lds_bytes_per_cta) noexcept {
-        return (lds_bytes_per_cta == 0U) ? kMaxWavesPerCu : (kLdsBytesPerCu / lds_bytes_per_cta);
+        if (lds_bytes_per_cta == 0U) return kMaxWavesPerCu;
+        const uint32_t by_lds = kLdsBytesPerCu / lds_bytes_per_cta;
+        return (by_lds < kMaxWavesPerCu) ? by_lds : kMaxWavesPerCu;
     }
 };
 
@@ -186,7 +188,7 @@ struct MallCacheHint {
 
 inline constexpr MallCacheHint cache_hint_for(MallCachePolicy policy) noexcept {
     return (policy == MallCachePolicy::NT_STREAMING)
-               ? MallCacheHint{1U, 1U, true}
+               ? MallCacheHint{1U, 0U, true}
                : MallCacheHint{0U, 0U, false};
 }
 
@@ -206,10 +208,17 @@ inline constexpr bool is_hot_pin_eligible(MallTensorClass tensor_class) noexcept
            tensor_class == MallTensorClass::DraftWeight;
 }
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRATA_RDNA3_HD __host__ __device__
+#else
+#define STRATA_RDNA3_HD
+#endif
+
 template <typename T>
-inline T nontemporal_load(const T* ptr) noexcept {
-    static_assert(std::is_trivially_copyable<T>::value,
-                  "nontemporal_load requires a trivially copyable type");
+STRATA_RDNA3_HD inline T nontemporal_load(const T* ptr) noexcept {
+    static_assert(std::is_trivially_copyable<T>::value &&
+                      (std::is_arithmetic<T>::value || std::is_pointer<T>::value),
+                  "nontemporal_load requires a scalar/arithmetic or pointer type");
 #if defined(__has_builtin)
 #if __has_builtin(__builtin_nontemporal_load)
 #if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
@@ -275,8 +284,11 @@ struct MallWorkingSetPlan {
         plan.long_context_kv_bypass =
             nt_enabled && (seq_kv_len >= kLongContextKvBypassThreshold);
 
+        auto sat_add = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+            return (b > (~uint64_t{0} - a)) ? ~uint64_t{0} : (a + b);
+        };
         const uint64_t hot_candidates =
-            dense_bytes + shared_expert_bytes + router_bytes + draft_bytes;
+            sat_add(sat_add(dense_bytes, shared_expert_bytes), sat_add(router_bytes, draft_bytes));
 
         if (hot_candidates <= plan.hot_pin_budget_bytes) {
             plan.hot_pin_used_bytes = hot_candidates;
@@ -287,9 +299,9 @@ struct MallWorkingSetPlan {
         }
 
         if (nt_enabled) {
-            plan.nt_streaming_bytes += cold_routed_expert_bytes;
+            plan.nt_streaming_bytes = sat_add(plan.nt_streaming_bytes, cold_routed_expert_bytes);
             if (plan.long_context_kv_bypass) {
-                plan.nt_streaming_bytes += kv_bytes;
+                plan.nt_streaming_bytes = sat_add(plan.nt_streaming_bytes, kv_bytes);
             }
         }
         return plan;

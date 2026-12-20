@@ -244,7 +244,12 @@ public:
             float markov_sum = 0.0f;
         };
         std::vector<Accum> accums;
-        accums.reserve((current_experts.size() + 1u) * static_cast<std::size_t>(max_fanout_));
+        const std::size_t fan = static_cast<std::size_t>(max_fanout_);
+        const std::size_t max_exp = static_cast<std::size_t>(num_experts_);
+        const std::size_t est = (fan == 0u || current_experts.size() >= max_exp / fan)
+            ? max_exp
+            : (std::min)(max_exp, (current_experts.size() + 1u) * fan);
+        accums.reserve(est);
 
         std::uint32_t valid_cur_count = 0u;
         std::vector<std::uint32_t> seen_cur;
@@ -543,8 +548,8 @@ public:
                 const double raw_nvme_us = pregated_detail::safe_transfer_us(req.expert_bytes, profile_.nvme_read_bw_gbps);
                 const double exposed_nvme_us = (raw_nvme_us >= pregated_detail::kUnavailableLatencyUs)
                     ? pregated_detail::kUnavailableLatencyUs
-                    : raw_nvme_us * (1.0 - overlap) + pregated_detail::sanitize_nonneg(profile_.nvme_read_overhead_us);
-                const double downstream_us = std::min(cpu_us, safe_add_latency(exposed_pcie_us, primary_gpu_us));
+                    : safe_add_latency(raw_nvme_us * (1.0 - overlap), pregated_detail::sanitize_nonneg(profile_.nvme_read_overhead_us));
+                const double downstream_us = (std::min)(cpu_us, safe_add_latency(exposed_pcie_us, primary_gpu_us));
                 d.target = ExecTarget::NvmeReadOnlyStream;
                 d.nvme_read_us = exposed_nvme_us;
                 d.read_only_odirect_hint = true;
@@ -582,7 +587,7 @@ public:
             }
             if (d.ssd_write_issued) ++plan.total_ssd_writes;
             plan.sum_estimated_us += d.estimated_us;
-            plan.max_expert_us = std::max(plan.max_expert_us, d.estimated_us);
+            plan.max_expert_us = (std::max)(plan.max_expert_us, d.estimated_us);
             plan.decisions.push_back(d);
         }
         return plan;
@@ -604,7 +609,7 @@ private:
         if (mem_us >= pregated_detail::kUnavailableLatencyUs || cmp_us >= pregated_detail::kUnavailableLatencyUs) {
             return pregated_detail::kUnavailableLatencyUs;
         }
-        return std::max(mem_us, cmp_us) + pregated_detail::sanitize_nonneg(overhead_us);
+        return (std::max)(mem_us, cmp_us) + pregated_detail::sanitize_nonneg(overhead_us);
     }
 
     static double safe_add_latency(double a, double b) noexcept {
@@ -612,7 +617,7 @@ private:
             return pregated_detail::kUnavailableLatencyUs;
         }
         const double s = a + b;
-        return std::isfinite(s) ? std::min(s, pregated_detail::kUnavailableLatencyUs)
+        return std::isfinite(s) ? (std::min)(s, pregated_detail::kUnavailableLatencyUs)
                                 : pregated_detail::kUnavailableLatencyUs;
     }
 

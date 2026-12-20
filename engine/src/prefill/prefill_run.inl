@@ -897,8 +897,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         auto bad = [&](const float* d, int64_t n_el) {
                             if (n_el <= 0) return int64_t(0);
                             std::vector<float> h((size_t) n_el);
-                            (void) cudaMemcpyAsync(h.data(), d, (size_t) n_el * 4, cudaMemcpyDeviceToHost, m.cs);
-                            (void) pf_sync_stream_fast((hipStream_t) m.cs);
+                            if (cudaMemcpyAsync(h.data(), d, (size_t) n_el * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                                pf_sync_stream_fast((hipStream_t) m.cs) != hipSuccess)
+                                return int64_t(-1);
                             int64_t c = 0;
                             for (float val : h) c += !std::isfinite(val);
                             return c;

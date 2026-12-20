@@ -24,7 +24,15 @@ struct VerifySampleTailJoin {
 
 template<class Submit, class Wait>
 auto join_verify_sample_tail(bool early, Submit submit, Wait wait) {
+    struct DrainOnThrow {
+        Wait& wait_fn;
+        bool active = true;
+        ~DrainOnThrow() {
+            if (active) (void)wait_fn();
+        }
+    } guard{wait, early};
     const auto result = early ? submit() : kernels::SampleTailSubmit::Deferred;
+    guard.active = false;
     // A failed submission can have queued the first half of the sampler.
     // In both success and failure, drain before releasing the graph inputs.
     return VerifySampleTailJoin<decltype(wait())>{wait(), result};

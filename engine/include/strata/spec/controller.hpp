@@ -16,6 +16,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::spec {
@@ -56,7 +57,10 @@ public:
     /// After verification: `accepted` of the `k` drafted tokens matched (a prefix).
     void observe(const Choice& c, int accepted, int lookup_match);
 
-    double mtp_accept(int position) const { return mtp_p_[position]; }     // position 0 = first draft token
+    double mtp_accept(int position) const {
+        if (position < 0 || position >= K_MAX) return 0.0;
+        return mtp_p_[static_cast<size_t>(position)];
+    }     // position 0 = first draft token
     double lookup_accept(int match) const { return lookup_q_[bucket(match)]; }
     const CostModel& cost() const { return cost_; }
 

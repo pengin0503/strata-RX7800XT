@@ -94,7 +94,9 @@ __device__ __forceinline__ uint2 kv_stream_load_b64_dlc(const void* ptr) {
     return make_uint2(static_cast<uint32_t>(out & 0xFFFFFFFFull),
                       static_cast<uint32_t>(out >> 32));
 #else
-    return *reinterpret_cast<const uint2*>(ptr);
+    uint2 out;
+    __builtin_memcpy(&out, ptr, sizeof(out));
+    return out;
 #endif
 }
 
@@ -108,7 +110,9 @@ __device__ __forceinline__ uint4 kv_stream_load_b128_dlc(const void* ptr) {
         : "memory");
     return make_uint4(out.x, out.y, out.z, out.w);
 #else
-    return *reinterpret_cast<const uint4*>(ptr);
+    uint4 out;
+    __builtin_memcpy(&out, ptr, sizeof(out));
+    return out;
 #endif
 }
 
@@ -508,7 +512,8 @@ split_kv_k8v4_stage1_kernel(const float* __restrict__ q_in,       // [n_head, HE
     const int gqa_group = n_head / n_kv_heads;
     if (gqa_group <= 0) return;
     const int kvh       = qh / gqa_group;
-    const int chunk     = (seq_len + num_splits - 1) / num_splits;
+    if (seq_len <= 0 || num_splits <= 0) return;
+    const int chunk     = (seq_len - 1) / num_splits + 1;
     const int t_start   = split * chunk;
     const int t_end     = (t_start + chunk < seq_len) ? (t_start + chunk) : seq_len;
 
@@ -698,7 +703,8 @@ inline ErrorT launch_split_kv_decode_hd(const SplitKvConfig& cfg, const float* q
 
 inline ErrorT launch_split_kv_decode(const SplitKvConfig& cfg, const float* q_in, const K8V4Pools& pools,
                                      const int32_t* sel_ids, float* scratch, float* out, StreamT stream) {
-    if (cfg.seq_len <= 0) return (ErrorT) 0;
+    if (cfg.seq_len < 0) return hipErrorInvalidValue;
+    if (cfg.seq_len == 0) return (ErrorT) 0;
     if (cfg.n_head <= 0 || cfg.n_head > 65535 || cfg.n_kv_heads <= 0 ||
         (cfg.n_head % cfg.n_kv_heads) != 0 || pools.page_size <= 0 ||
         q_in == nullptr || scratch == nullptr || out == nullptr ||

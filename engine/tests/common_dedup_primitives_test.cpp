@@ -188,6 +188,21 @@ void test_gfx1101_fast_math() {
     assert(clamped_relu2_f32(5.0f) == 25.0f);
     assert(clamped_relu2_f32(1000.0f) == 65504.0f);
     assert(clamped_relu2_f32(qnan) == 0.0f);
+    assert(clamped_relu2_f32(0.5f, -1.0f) == 0.0f);
+    assert(clamped_relu2_f32(1e20f, qnan) == 0.0f);
+    assert(clamped_relu2_f32(1e20f, pinf) == 0.0f);
+    // Regression: threshold/beta sanitization, extreme negative silu, turns [0, 1), rsq clamp
+    assert(std::isfinite(safe_softplus_f32(100.0f, 1.0f, qnan)));
+    assert(std::isfinite(safe_softplus_f32(100.0f, 1.0f, pinf)));
+    assert(safe_softplus_f32(-5.0f, 1.0f, -10.0f) >= 0.0f);
+    assert(std::isfinite(safe_softplus_f32(0.0f, 1e-39f)));
+    assert(safe_silu_f32(-std::numeric_limits<float>::max()) == 0.0f);
+    assert(std::isfinite(rsq_f32(-1.0f, -1.0f)));
+    assert(std::isfinite(rsq_f32(-1.0f, 0.0f)));
+    assert(std::isfinite(rsq_f32(-1.0f, qnan)));
+    assert(angle_f64_to_frac_turns(-std::ldexp(1.0, -52)) == 0.0f);
+    sincos_turns_f32(-std::ldexp(1.0f, -30), s, c);
+    assert(approx_eq(s, 0.0f, 1e-6f) && approx_eq(c, 1.0f, 1e-6f));
 }
 
 void test_gfx1101_quant_cvt() {
@@ -760,14 +775,21 @@ void test_sampling_http_line_protocol() {
     assert(parse_token_id_list("1,2,300", ids, &err) && ids.size() == 3u && ids[2] == 300);
     assert(!parse_token_id_list("", ids, &err));
     assert(!parse_token_id_list("1,2,", ids, &err));
+    assert(!parse_token_id_list("-1,2", ids, &err));
 
     CommonGenSamplingParams sp{};
     assert(parse_common_kv("temperature", "0.75", sp, err) == CommonKvStatus::Handled);
     assert(approx_eq(sp.temperature, 0.75f, 1e-6f));
+    assert(parse_common_kv("temperature", "1e-400", sp, err) == CommonKvStatus::Handled &&
+           sp.temperature == 0.0f && !std::signbit(sp.temperature));
+    assert(parse_common_kv("temperature", "-0.0", sp, err) == CommonKvStatus::Handled &&
+           sp.temperature == 0.0f && !std::signbit(sp.temperature));
     assert(parse_common_kv("top_k", "128", sp, err) == CommonKvStatus::Handled && sp.top_k == 64);
     assert(parse_common_kv("seed", "9876543210", sp, err) == CommonKvStatus::Handled &&
            sp.seed == 9876543210ULL);
+    sp.pen_repeat = 1.25f;
     assert(parse_common_kv("penalty_repeat", "0.0", sp, err) == CommonKvStatus::Error);
+    assert(sp.pen_repeat == 1.25f);
     assert(parse_common_kv("temperature", "nan", sp, err) == CommonKvStatus::Error);
     assert(parse_common_kv("engine_specific_flag", "1", sp, err) == CommonKvStatus::NotHandled);
 }
@@ -802,7 +824,9 @@ void test_platform_recipe_and_device_math() {
     assert(fnv1a_64("a", 1u) == 0xaf63dc4c8601ec8cULL);
     assert(fnv1a_64("foobar", 6u) == 0x85944171f73967e8ULL);
 #if defined(__linux__)
+    errno = EINVAL;
     assert(host_avail_ram_bytes() > 0u);
+    assert(errno == EINVAL);
 #endif
 
     // ModelArchRecipe::validate() and validate_layer()
@@ -853,9 +877,23 @@ void test_platform_recipe_and_device_math() {
     assert(approx_eq(swiglu_clamped_f32(10.0f, -10.0f, 4.0f, true),
                      4.0f * (-4.0f), 1e-6f));
 
+    // device_math edge cases: -Inf / +Inf / NaN / overflow
+    const float dm_qnan = std::numeric_limits<float>::quiet_NaN();
+    const float dm_ninf = -std::numeric_limits<float>::infinity();
+    assert(silu_f32(dm_ninf) == 0.0f);
+    assert(silu_f32(-89.0f) == 0.0f && !std::signbit(silu_f32(-89.0f)));
+    assert(std::isnan(silu_f32(dm_qnan)));
+    assert(sigmoid_f32(-89.0f) == 0.0f && sigmoid_f32(89.0f) == 1.0f);
+    assert(std::isnan(sigmoid_f32(dm_qnan)) && !std::signbit(sigmoid_f32(dm_qnan)));
+    assert(std::isnan(swiglu_clamped_f32(dm_qnan, 1.0f, 4.0f, true)));
+    assert(std::isnan(swiglu_clamped_f32(1.0f, dm_qnan, 4.0f, false)));
+    assert(std::isnan(swiglu_clamped_f32(1.0f, 2.0f, dm_qnan, true)));
+
     // gelu_tanh_f32 & gelu_erf_f32
     assert(gelu_tanh_f32(0.0f) == 0.0f);
     assert(gelu_erf_f32(0.0f) == 0.0f);
+    assert(gelu_tanh_f32(dm_ninf) == 0.0f);
+    assert(gelu_erf_f32(dm_ninf) == 0.0f);
     assert(approx_eq(gelu_tanh_f32(1.0f), 0.841192f, 1e-5f));
     assert(approx_eq(gelu_erf_f32(1.0f), 0.841345f, 1e-5f));
 }
@@ -1125,9 +1163,19 @@ void test_gguf_wire() {
         GgufCursor cur(f, static_cast<uint64_t>(dummy.size()));
         std::string err;
         assert(!cur.skip_value(static_cast<uint32_t>(GgufValueType::Uint32),
+                               kGgufMaxArrayDepth, &err));
+        assert(!cur.skip_value(static_cast<uint32_t>(GgufValueType::Uint32),
                                kGgufMaxArrayDepth + 1u, &err));
         assert(!cur.skip_value(99u, 0u, &err));
+        assert(min_bytes_for_gguf_value_type(static_cast<GgufValueType>(99u)) == 0ULL);
         std::fclose(f);
+    }
+    {
+        // Null file handle produces dedicated error message
+        GgufCursor cur(nullptr, 16ull);
+        std::string err;
+        assert(!cur.skip_bytes(1ull, &err));
+        assert(err.find("null") != std::string::npos);
     }
 }
 
@@ -1526,6 +1574,111 @@ void test_wave4_adversarial_edge_cases() {
     }
 }
 
+static void test_wave2_review_regressions() {
+    using namespace strata::common;
+    using namespace strata::quant;
+    using namespace strata::gfx1101::cvt;
+
+    // 1. checked_io.hpp: embedded NUL rejected, close preserves errno
+    {
+        RoFileDescriptor fd;
+        errno = EACCES;
+        assert(!fd.open(std::string("foo\0bar", 7u)));
+        assert(errno == EINVAL);
+    }
+
+    // 2. http_json_core.hpp: RFC 9110 tchar, U+2028/U+2029 escape, subnormal parse_f64_strict
+    {
+        assert(has_valid_header_token("X-Custom_Header.1"));
+        assert(!has_valid_header_token("Bad/Header"));
+        assert(!has_valid_header_token("Bad;Header"));
+        assert(!has_valid_header_token("Bad(Header)"));
+        assert(json_escape("\xe2\x80\xa8\xe2\x80\xa9") == "\\u2028\\u2029");
+        double dv = 0.0;
+        errno = EDOM;
+        assert(parse_f64_strict("1e-320", 0.0, 1.0, dv) && dv > 0.0);
+        assert(errno == EDOM);
+        assert(!parse_f64_strict("1e400", -1e308, 1e308, dv));
+    }
+
+    // 3. safetensors_core.hpp: Windows reserved device names, trailing dot/space, length & rank caps
+    {
+        assert(is_safe_shard_filename("model-00001-of-00002.safetensors"));
+        assert(!is_safe_shard_filename("CON"));
+        assert(!is_safe_shard_filename("nul.safetensors"));
+        assert(!is_safe_shard_filename("sub/COM1.bin"));
+        assert(!is_safe_shard_filename("shard.safetensors."));
+        assert(!is_safe_shard_filename("shard.safetensors "));
+        assert(!is_safe_shard_filename(std::string(4097u, 'a')));
+        uint64_t bytes = 99ULL;
+        std::vector<uint64_t> huge_rank(129u, 1ULL);
+        assert(!compute_exact_safetensors_byte_length("F32", huge_rank, bytes) && bytes == 0ULL);
+    }
+
+    // 4. sampling_primitives.hpp: finite logit repeat overflow guard & Inf-Inf NaN guard
+    {
+        float lg[2] = {1.0f, -3.3e38f};
+        std::vector<int> scratch;
+        PenaltyConfig cfg{};
+        cfg.repeat = 1e-40f;
+        const int toks1[1] = {0};
+        apply_penalty_window(lg, 2, cfg, toks1, 1, nullptr, 0, scratch);
+        assert(std::isfinite(lg[0]));
+
+        cfg.repeat = 1.1f;
+        const int toks2[1] = {1};
+        apply_penalty_window(lg, 2, cfg, toks2, 1, nullptr, 0, scratch);
+        assert(std::isfinite(lg[1]));
+
+        float inf_lg[1] = {std::numeric_limits<float>::infinity()};
+        cfg.repeat = 1.0f;
+        cfg.freq = 1e38f;
+        cfg.present = 0.0f;
+        const int toks3[1] = {0};
+        apply_penalty_window(inf_lg, 1, cfg, toks3, 1, nullptr, 0, scratch);
+        assert(!std::isnan(inf_lg[0]));
+    }
+
+    // 5. radix_cache_core.hpp: LruLeafIndex update_tick same-tick & extract
+    {
+        LruLeafIndex idx;
+        idx.insert(10ULL, 1ULL);
+        idx.update_tick(10ULL, 10ULL, 1ULL);
+        assert(idx.size() == 1u && idx.contains(10ULL, 1ULL));
+        idx.update_tick(10ULL, 20ULL, 1ULL);
+        assert(idx.size() == 1u && !idx.contains(10ULL, 1ULL) && idx.contains(20ULL, 1ULL));
+    }
+
+    // 6. static_thread_pool.hpp: const lvalue callable compiles and runs
+    {
+        StaticThreadPool pool(2u);
+        std::atomic<uint32_t> hits{0u};
+        const auto fn = [&](uint32_t /*wid*/, uint32_t b, uint32_t e) {
+            hits.fetch_add(e - b, std::memory_order_relaxed);
+        };
+        pool.parallel_for_static_with_worker(8u, fn);
+        assert(hits.load() == 8u);
+    }
+
+    // 7. quant_cvt.cuh: NaN payload parity with _Float16 and bit-level float_to_ordered_u32
+    {
+        const float snan_zero_top = std::bit_cast<float>(0x7F800001u);
+        assert(f32_to_f16_rne(snan_zero_top) == 0x7E00u);
+        const float sub = std::bit_cast<float>(0x00000001u);
+        assert(float_to_ordered_u32(sub) == 0x80000001u);
+        assert(float_to_ordered_u32(snan_zero_top) == 0u);
+    }
+
+    // 8. scalar_codecs.hpp: fp32_to_e8m0(+Inf/NaN), ue4m3_to_fp32(0xFF), e8m0_to_fp32_half(255)
+    {
+        assert(fp32_to_e8m0(std::numeric_limits<float>::infinity()) == 254u);
+        assert(fp32_to_e8m0(-std::numeric_limits<float>::infinity()) == 0u);
+        assert(fp32_to_e8m0(std::numeric_limits<float>::quiet_NaN()) == 0u);
+        assert(ue4m3_to_fp32(0xFFu) == 0.0f);
+        assert(e8m0_to_fp32_half(255u) == 0.0f);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1544,6 +1697,7 @@ int main() {
     test_radix_cache_core();
     test_pinned_extent_ring();
     test_wave4_adversarial_edge_cases();
-    std::printf("common_dedup_primitives_test: 15/15 test suites PASSED\n");
+    test_wave2_review_regressions();
+    std::printf("common_dedup_primitives_test: 16/16 test suites PASSED\n");
     return 0;
 }

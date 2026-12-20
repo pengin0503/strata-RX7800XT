@@ -203,7 +203,7 @@ inline bool bitplane_env() noexcept {
 // ActQ::qp / psum / pscale from q and scale: q2_avx2.cpp's bitplane_image, which is already pure SSE2/SSSE3
 // (shuffle_epi8, sad, unpack) - copied rather than shared so q2_avx2.cpp stays untouched.
 void bitplane_image(ActQ& a) {
-    if (a.nchunks % 4 != 0) { a.bp_pairs = 0; return; }
+    if (a.nchunks <= 0 || a.nchunks % 4 != 0) { a.bp_pairs = 0; return; }
     const int nblk = a.nchunks / 2;
     const __m128i shuf = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
     const __m128i bias = _mm_set1_epi8((char) 0x80);
@@ -236,6 +236,9 @@ void bitplane_image(ActQ& a) {
 
 void q2_0_gguf_rows_multi_avx1_legacy(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                       float* const* out, int r0, int r1) {
+    if (!w || !a || !out || nt <= 0 || nblocks <= 0) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     switch (nt) {
         case 1: rows<1>(w, row_bytes, nblocks, a, out, r0, r1); break;
         case 2: rows<2>(w, row_bytes, nblocks, a, out, r0, r1); break;
@@ -251,6 +254,9 @@ void q2_0_gguf_rows_multi_avx1_legacy(const uint8_t* w, size_t row_bytes, int nb
 
 void q2_0_gguf_rows_multi_avx1(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1) {
+    if (!w || !a || !out || nt <= 0 || nblocks <= 0) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     bool bp = bitplane_env() && nblocks % 2 == 0;
     for (int t = 0; t < nt && bp; ++t) bp = a[t]->bp_pairs == nblocks / 2;
     if (!bp) {
@@ -272,7 +278,9 @@ void q2_0_gguf_rows_multi_avx1(const uint8_t* w, size_t row_bytes, int nblocks, 
 }
 
 void act_quant_q8_1_avx1(const float* x, int n, ActQ& a) {
+    if (!x || n <= 0) { a.nchunks = 0; a.bp_pairs = 0; return; }
     a.nchunks = n / QKA;
+    if (a.nchunks > MAXC) a.nchunks = MAXC;
     const __m128 absmask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
     const __m128 half = _mm_set1_ps(0.5f), mhalf = _mm_set1_ps(-0.5f), zero = _mm_setzero_ps();
     const __m128i lo = _mm_set1_epi32(-127), hi = _mm_set1_epi32(127);

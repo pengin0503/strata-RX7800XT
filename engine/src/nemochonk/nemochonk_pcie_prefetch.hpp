@@ -341,7 +341,13 @@ class PciePrefetchEngine {
     return staging_reserved_bytes_ + static_cast<uint64_t>(hot_count_) * cfg_.expert_bytes;
   }
 
-  const PciePrefetchStats& stats() const noexcept { return stats_; }
+  PciePrefetchStats stats() const noexcept {
+    PciePrefetchStats snap = stats_;
+    snap.rejected_transitions = rejected_transitions_atomic_.load(std::memory_order_acquire);
+    snap.prefetches_scheduled = prefetches_scheduled_atomic_.load(std::memory_order_acquire);
+    snap.prefetches_cancelled = prefetches_cancelled_atomic_.load(std::memory_order_acquire);
+    return snap;
+  }
 
   PingPongSlotState slot_state(uint32_t slot_idx) const noexcept {
     if (slot_idx >= kPingPongSlotCount) return PingPongSlotState::IDLE;
@@ -389,13 +395,13 @@ class PciePrefetchEngine {
                            bool allow_cancel = false) noexcept {
     if (slot_idx >= kPingPongSlotCount ||
         !is_legal_slot_transition(expected, desired, allow_cancel)) {
-      ++stats_.rejected_transitions;
+      rejected_transitions_atomic_.fetch_add(1ULL, std::memory_order_relaxed);
       return false;
     }
     PingPongSlotState exp = expected;
     if (!slots_[slot_idx].state.compare_exchange_strong(
             exp, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
-      ++stats_.rejected_transitions;
+      rejected_transitions_atomic_.fetch_add(1ULL, std::memory_order_relaxed);
       return false;
     }
     return true;
@@ -430,8 +436,9 @@ class PciePrefetchEngine {
 
     // Acquire an IDLE ping-pong slot exclusively via IDLE -> CLAIMING before mutating fields.
     int32_t chosen_slot = -1;
+    const uint32_t hint_start = next_slot_hint_.load(std::memory_order_relaxed);
     for (uint32_t attempt = 0; attempt < kPingPongSlotCount; ++attempt) {
-      const uint32_t idx = (next_slot_hint_ + attempt) % kPingPongSlotCount;
+      const uint32_t idx = (hint_start + attempt) % kPingPongSlotCount;
       PingPongSlotState expected = PingPongSlotState::IDLE;
       if (slots_[idx].state.compare_exchange_strong(
               expected,
@@ -439,7 +446,7 @@ class PciePrefetchEngine {
               std::memory_order_acq_rel,
               std::memory_order_acquire)) {
         chosen_slot = static_cast<int32_t>(idx);
-        next_slot_hint_ = (idx + 1U) % kPingPongSlotCount;
+        next_slot_hint_.store((idx + 1U) % kPingPongSlotCount, std::memory_order_relaxed);
         break;
       }
     }
@@ -453,7 +460,7 @@ class PciePrefetchEngine {
     s.dma_bytes = 0;
     s.nta_staged_bytes = 0;
     s.nta_prefetched_lines = 0;
-    s.sequence_id = ++prefetch_seq_;
+    s.sequence_id = prefetch_seq_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
     s.hide_window_us = (custom_hide_window_us >= 0.0) ? custom_hide_window_us
                                                       : compute_hide_window_us(next_moe_layer);
 
@@ -477,7 +484,7 @@ class PciePrefetchEngine {
     s.dma_duration_us = estimate_dma_us(s.dma_bytes);
     // Publish populated metadata with release semantics (CLAIMING -> PREFETCHING).
     s.state.store(PingPongSlotState::PREFETCHING, std::memory_order_release);
-    ++stats_.prefetches_scheduled;
+    prefetches_scheduled_atomic_.fetch_add(1ULL, std::memory_order_relaxed);
     return chosen_slot;
   }
 
@@ -548,7 +555,7 @@ class PciePrefetchEngine {
   // Cancels an unused prefetch slot (PREFETCHING or READY -> IDLE).
   bool cancel_prefetch_slot(uint32_t slot_idx) noexcept {
     if (slot_idx >= kPingPongSlotCount) {
-      ++stats_.rejected_transitions;
+      rejected_transitions_atomic_.fetch_add(1ULL, std::memory_order_relaxed);
       return false;
     }
     PingPongSlotState cur = slots_[slot_idx].load_state();
@@ -562,12 +569,12 @@ class PciePrefetchEngine {
         slots_[slot_idx].nta_staged_bytes = 0;
         slots_[slot_idx].nta_prefetched_lines = 0;
         slots_[slot_idx].state.store(PingPongSlotState::IDLE, std::memory_order_release);
-        ++stats_.prefetches_cancelled;
+        prefetches_cancelled_atomic_.fetch_add(1ULL, std::memory_order_relaxed);
         return true;
       }
-      ++stats_.rejected_transitions;
+      rejected_transitions_atomic_.fetch_add(1ULL, std::memory_order_relaxed);
     } else {
-      ++stats_.rejected_transitions;
+      rejected_transitions_atomic_.fetch_add(1ULL, std::memory_order_relaxed);
     }
     return false;
   }
@@ -602,14 +609,18 @@ class PciePrefetchEngine {
           (void)complete_prefetch_slot(sidx);
         }
         if (try_transition_slot(sidx, PingPongSlotState::READY, PingPongSlotState::IN_USE, false)) {
-          res.acquired_slot = prefetched_slot;
-          res.prefetch_dma_bytes = s.dma_bytes;
-          const double hidden = std::min(s.dma_duration_us, s.hide_window_us);
-          const double exposed = std::max(0.0, s.dma_duration_us - s.hide_window_us);
-          res.hidden_dma_us += hidden;
-          res.exposed_stall_us += exposed;
-          stats_.prefetch_dma_bytes += s.dma_bytes;
-          stats_.dma_bytes_transferred += s.dma_bytes;
+          if (s.target_moe_layer != moe_layer) {
+            (void)end_moe_layer(prefetched_slot);
+          } else {
+            res.acquired_slot = prefetched_slot;
+            res.prefetch_dma_bytes = s.dma_bytes;
+            const double hidden = std::min(s.dma_duration_us, s.hide_window_us);
+            const double exposed = std::max(0.0, s.dma_duration_us - s.hide_window_us);
+            res.hidden_dma_us += hidden;
+            res.exposed_stall_us += exposed;
+            stats_.prefetch_dma_bytes += s.dma_bytes;
+            stats_.dma_bytes_transferred += s.dma_bytes;
+          }
         }
       }
     }
@@ -714,14 +725,14 @@ class PciePrefetchEngine {
     if (slot_idx < 0) return true;
     const uint32_t sidx = static_cast<uint32_t>(slot_idx);
     if (sidx >= kPingPongSlotCount) {
-      ++stats_.rejected_transitions;
+      rejected_transitions_atomic_.fetch_add(1ULL, std::memory_order_relaxed);
       return false;
     }
     PingPongSlotState expected = PingPongSlotState::IN_USE;
     if (!slots_[sidx].state.compare_exchange_strong(
             expected, PingPongSlotState::CLAIMING,
             std::memory_order_acq_rel, std::memory_order_acquire)) {
-      ++stats_.rejected_transitions;
+      rejected_transitions_atomic_.fetch_add(1ULL, std::memory_order_relaxed);
       return false;
     }
     slots_[sidx].expert_count = 0;
@@ -833,8 +844,9 @@ class PciePrefetchEngine {
     if (cand.tier == ExpertResidencyTier::VramHot || max_hot_experts_ == 0) return;
 
     if (hot_count_ < max_hot_experts_) {
-      // Strictly verify budget before committing.
-      if (vram_used_bytes() + cfg_.expert_bytes > cfg_.vram_budget_bytes) return;
+      // Strictly verify budget before committing (overflow-safe).
+      const uint64_t used_now = vram_used_bytes();
+      if (used_now > cfg_.vram_budget_bytes || cfg_.expert_bytes > cfg_.vram_budget_bytes - used_now) return;
       const uint32_t pool_idx = hot_count_++;
       storage_->hot_pool[pool_idx] = candidate_fidx;
       cand.hot_pool_index = pool_idx;
@@ -896,8 +908,11 @@ class PciePrefetchEngine {
   uint32_t max_hot_experts_ = 0;
   uint32_t hot_count_ = 0;
   uint64_t tick_ = 0;
-  uint64_t prefetch_seq_ = 0;
-  uint32_t next_slot_hint_ = 0;
+  std::atomic<uint64_t> prefetch_seq_{0};
+  std::atomic<uint32_t> next_slot_hint_{0};
+  std::atomic<uint64_t> rejected_transitions_atomic_{0};
+  std::atomic<uint64_t> prefetches_scheduled_atomic_{0};
+  std::atomic<uint64_t> prefetches_cancelled_atomic_{0};
   PciePrefetchStats stats_{};
 };
 

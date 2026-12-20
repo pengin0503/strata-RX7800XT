@@ -18,7 +18,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <cstdlib>
 #include <vector>
 
@@ -47,7 +50,8 @@ inline int64_t kv_grow_top_cap(int64_t slots, int64_t top_init, int64_t lo_after
                                int64_t min_loan_slots, bool can_retreat) {
     if (!can_retreat || slots <= 0) return top_init;
     const int64_t keep_loan = std::max<int64_t>(0, min_loan_slots);
-    const int64_t keep_floor = std::max<int64_t>(0, floor - std::max<int64_t>(0, lo_after_front));
+    const int64_t lo_clamped = std::max<int64_t>(0, lo_after_front);
+    const int64_t keep_floor = (floor > lo_clamped) ? (floor - lo_clamped) : 0;
     const int64_t tail_keep = std::max<int64_t>(keep_loan, keep_floor);
     return std::min<int64_t>(slots, std::max<int64_t>(top_init, slots - tail_keep));
 }
@@ -154,9 +158,10 @@ inline KvGrowBand kv_grow_plan_band(int64_t lo, int64_t top, int64_t slots, int6
                                     bool can_retreat, int64_t need_chunks, int64_t spare_chunks,
                                     FreeableFn&& freeable_chunks) {
     KvGrowBand b{lo, top};
-    while (spare_chunks + freeable_chunks(b.lo, b.top) < need_chunks && b.lo > floor) --b.lo;
+    const int64_t missing = (need_chunks > spare_chunks) ? (need_chunks - spare_chunks) : 0;
+    while (freeable_chunks(b.lo, b.top) < missing && b.lo > floor) --b.lo;
     const int64_t top_cap = kv_grow_top_cap(slots, top, b.lo, floor, min_loan_slots, can_retreat);
-    while (spare_chunks + freeable_chunks(b.lo, b.top) < need_chunks && b.top < top_cap) ++b.top;
+    while (freeable_chunks(b.lo, b.top) < missing && b.top < top_cap) ++b.top;
     const int64_t gained = freeable_chunks(b.lo, b.top);
     while (b.top > top && freeable_chunks(b.lo, b.top - 1) == gained) --b.top;
     while (b.lo < lo && freeable_chunks(b.lo + 1, b.top) == gained) ++b.lo;
@@ -246,7 +251,13 @@ inline KvGrowBand kv_grow_trim_bounds(int64_t lo, int64_t top, int64_t top_init,
 
 /// Parses an integer opt-in environment variable string: unset, empty, or "0" is OFF (false); non-zero is ON.
 inline bool kv_grow_parse_env_flag(const char* v) {
-    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    if (v == nullptr || v[0] == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || errno == ERANGE) return false;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    return *end == '\0' && parsed != 0;
 }
 
 /// Opt-in gate for PR #8212 heterogeneous `kvg_trim` refill + elastic adaptive tier arming (default OFF).
@@ -291,12 +302,20 @@ inline KvTrimTargetDecision kv_grow_trim_target(int64_t req_cells, int64_t curre
     }
     const int64_t base = std::max<int64_t>(0, req_cells);
     const int64_t pad = std::max<int64_t>(0, hold_pad);
-    const int64_t hold_cells = (hold_enabled && longest_parked_tokens > 0) ? (longest_parked_tokens + pad) : 0;
+    constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+    const int64_t hold_cells = (hold_enabled && longest_parked_tokens > 0)
+        ? ((longest_parked_tokens > kMaxI64 - pad) ? kMaxI64 : (longest_parked_tokens + pad))
+        : 0;
     d.want_cells = std::max<int64_t>(base, hold_cells);
-    int64_t target = std::max<int64_t>(step, ((d.want_cells + step - 1) / step) * step);
+    int64_t target = step;
+    if (d.want_cells > 0) {
+        const int64_t q = (d.want_cells - 1) / step;
+        target = (q >= kMaxI64 / step) ? kMaxI64 : ((q + 1) * step);
+        if (target < step) target = step;
+    }
     if (max_context > 0) target = std::min<int64_t>(max_context, target);
     d.target_cells = target;
-    d.should_trim = (current_cells >= target + 2 * step) && (kv_lo < kv_top);
+    d.should_trim = (current_cells >= target && step <= kMaxI64 / 2 && (current_cells - target) >= 2 * step) && (kv_lo < kv_top);
     return d;
 }
 
@@ -400,7 +419,7 @@ inline KvTrimRefillPlan kv_trim_plan_refill(int64_t lo0, int64_t lo1, int64_t kv
     for (size_t k = moves.size(); k-- > 0;) {
         const KvGrowMove& m = moves[k];
         if (m.src >= f0 && m.src < f1) {
-            if (!src_taken[(size_t) (m.src - f0)] && m.dst >= kv_top && m.dst < total_slots &&
+            if (!src_taken[(size_t) (m.src - f0)] && m.dst >= 0 && m.dst >= kv_top && m.dst < total_slots &&
                 !dst_freed[(size_t) m.dst]) {
                 const int32_t cur = slot_owner[(size_t) m.dst];
                 if (cur >= 0) {

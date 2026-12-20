@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 
 namespace strata::core {
@@ -301,7 +302,11 @@ inline double project_mtp_off_tok_s(double hit_rate,
                                     double gddr6_effective_gbps,
                                     double cpu_ddr5_effective_gbps,
                                     double cold_vram_bpw_ratio) noexcept {
-    if (gddr6_effective_gbps <= 0.0 || cpu_ddr5_effective_gbps <= 0.0 || active_bytes_per_tok_gb <= 0.0) {
+    if (!std::isfinite(hit_rate) || !std::isfinite(active_bytes_per_tok_gb) ||
+        !std::isfinite(dense_and_shared_fraction) || !std::isfinite(gddr6_effective_gbps) ||
+        !std::isfinite(cpu_ddr5_effective_gbps) || !std::isfinite(cold_vram_bpw_ratio) ||
+        gddr6_effective_gbps <= 0.0 || cpu_ddr5_effective_gbps <= 0.0 || active_bytes_per_tok_gb <= 0.0 ||
+        cold_vram_bpw_ratio < 0.0) {
         return 0.0;
     }
     const double clamped_hit = std::clamp(hit_rate, 0.0, 1.0);
@@ -340,7 +345,15 @@ inline MixedColdQuantPlan plan_mixed_cold_quant(const MixedColdQuantConfig& cfg)
         std::isfinite(cfg.full_precision_expert_mib) && cfg.full_precision_expert_mib > 0.0 &&
         std::isfinite(cfg.kld_budget) && cfg.kld_budget >= 0.0 &&
         std::isfinite(cfg.zipf_exponent) && cfg.zipf_exponent >= 0.0 &&
-        cfg.num_layers > 0 && cfg.experts_per_layer > 0;
+        std::isfinite(cfg.hot_expert_preserve_fraction) &&
+        std::isfinite(cfg.active_bytes_per_tok_gb) &&
+        std::isfinite(cfg.dense_and_shared_fraction) &&
+        std::isfinite(cfg.gddr6_effective_gbps) &&
+        std::isfinite(cfg.cpu_ddr5_effective_gbps) &&
+        cfg.num_layers > 0 && cfg.experts_per_layer > 0 &&
+        static_cast<std::int64_t>(cfg.num_layers) <=
+            static_cast<std::int64_t>((std::numeric_limits<int>::max)()) /
+                static_cast<std::int64_t>(cfg.experts_per_layer);
     if (!valid_inputs) {
         plan.plan_valid = false;
         plan.kld_tier = FixedBaselineKldTier::Reject;
@@ -353,14 +366,28 @@ inline MixedColdQuantPlan plan_mixed_cold_quant(const MixedColdQuantConfig& cfg)
                                              ? std::min(cfg.safe_hip_cap_mib, kRx7800XtSafeHipCapMiB)
                                              : cfg.safe_hip_cap_mib;
 
-    plan.total_model_experts = std::max(1, cfg.num_layers * cfg.experts_per_layer);
+    plan.total_model_experts = (std::max)(1, static_cast<int>(
+        static_cast<std::int64_t>(cfg.num_layers) * static_cast<std::int64_t>(cfg.experts_per_layer)));
     plan.fixed_vram_mib =
         cfg.attention_and_gdn_mib + cfg.shared_expert_and_embed_mib + cfg.kv_cache_and_scratch_mib;
+    if (!std::isfinite(plan.fixed_vram_mib)) {
+        plan.plan_valid = false;
+        plan.kld_tier = FixedBaselineKldTier::Reject;
+        plan.estimated_delta_kld = 1.0;
+        return plan;
+    }
 
-    const double expert_budget_mib = std::max(0.0, effective_hip_cap_mib - plan.fixed_vram_mib);
-    plan.baseline_vram_experts = std::min(
-        plan.total_model_experts,
-        static_cast<int>(std::floor(expert_budget_mib / cfg.full_precision_expert_mib)));
+    auto bounded_floor_to_int = [](double num, double den, int cap) noexcept -> int {
+        if (cap <= 0 || num <= 0.0 || !std::isfinite(den) || den <= 0.0) return 0;
+        const double q = std::floor(num / den);
+        if (!std::isfinite(q) || q >= static_cast<double>(cap)) return cap;
+        if (q <= 0.0) return 0;
+        return static_cast<int>(q);
+    };
+
+    const double expert_budget_mib = (std::max)(0.0, effective_hip_cap_mib - plan.fixed_vram_mib);
+    plan.baseline_vram_experts = bounded_floor_to_int(
+        expert_budget_mib, cfg.full_precision_expert_mib, plan.total_model_experts);
 
     plan.baseline_hit_rate = detail::zipf_cumulative_hit_rate(
         plan.baseline_vram_experts, plan.total_model_experts, cfg.zipf_exponent);
@@ -424,9 +451,8 @@ inline MixedColdQuantPlan plan_mixed_cold_quant(const MixedColdQuantConfig& cfg)
         std::max(0.0, expert_budget_mib - plan.hot_experts_vram_mib);
     const int max_remaining_model_experts =
         std::max(0, plan.total_model_experts - plan.hot_full_precision_experts);
-    plan.cold_compressed_vram_experts = std::min(
-        max_remaining_model_experts,
-        static_cast<int>(std::floor(remaining_vram_for_cold_mib / cold_expert_mib)));
+    plan.cold_compressed_vram_experts = bounded_floor_to_int(
+        remaining_vram_for_cold_mib, cold_expert_mib, max_remaining_model_experts);
 
     plan.cold_experts_vram_mib =
         static_cast<double>(plan.cold_compressed_vram_experts) * cold_expert_mib;

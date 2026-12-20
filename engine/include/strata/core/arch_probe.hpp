@@ -13,10 +13,13 @@ namespace strata::core {
 // `engine` = "strata-inkling" / "strata-hy4", `card` = the device name, `cuda_error` = cudaGetErrorString of the probe.
 inline std::string no_gpu_code_message(const std::string& engine, const std::string& card, int cc_major, int cc_minor,
                                        const std::string& cuda_error) {
-    const int cc = cc_major * 10 + cc_minor;
+    const bool valid_cc = (cc_major >= 1 && cc_minor >= 0 && cc_minor < 10 && cc_major <= 999);
+    const long long cc = static_cast<long long>(cc_major) * 10 + cc_minor;
     std::string m = "this " + engine + " has no GPU code for " + card + " (compute capability " + std::to_string(cc_major) + "." +
                     std::to_string(cc_minor) + "): " + cuda_error + ". ";
-    if (cc < 75) {
+    if (!valid_cc) {
+        m += "Reported compute capability is out of range; check the CUDA driver/device configuration.";
+    } else if (cc < 75) {
         m += "The CUDA 13 engine packages hold sm_75 and newer; a Pascal or Volta card needs the CUDA 12 engine package "
              "(setup: --cuda 12), or a build with CUDA 12.x and -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=" +
              std::to_string(cc);

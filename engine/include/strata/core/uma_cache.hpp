@@ -8,6 +8,8 @@
 // kept as asked (the engine warns).  STRATA_UMA_RESERVE_GIB=N sets the reserve (0 = no reserve: the old sizing).
 #pragma once
 
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 
@@ -18,9 +20,14 @@ namespace strata::core {
 inline uint64_t uma_desktop_reserve_bytes(uint64_t total_ram, const char* env_gib = std::getenv("STRATA_UMA_RESERVE_GIB")) {
     constexpr uint64_t GiB = 1ull << 30;
     if (env_gib != nullptr && env_gib[0] != '\0') {
+        errno = 0;
         char* end = nullptr;
         const double v = std::strtod(env_gib, &end);
-        if (end != env_gib && v >= 0.0) return (uint64_t) (v * (double) GiB);
+        if (errno == 0 && end != env_gib && *end == '\0' && std::isfinite(v) && v >= 0.0) {
+            const double bytes = v * static_cast<double>(GiB);
+            if (!std::isfinite(bytes) || bytes >= 18446744073709551616.0) return UINT64_MAX;
+            return static_cast<uint64_t>(bytes);
+        }
     }
     const uint64_t pct = total_ram / 100 * 8;
     return pct > 8 * GiB ? pct : 8 * GiB;

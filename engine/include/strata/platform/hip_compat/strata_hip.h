@@ -15,6 +15,14 @@
 #ifndef HIP_DISABLE_WARP_SYNC_BUILTINS
 #define HIP_DISABLE_WARP_SYNC_BUILTINS 1
 #endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 
@@ -159,7 +167,7 @@ template <typename T> inline hipError_t strata_host_alloc(T** p, size_t bytes, u
 #define cudaGraphNodeTypeMemset hipGraphNodeTypeMemset
 #define cudaKernelNodeParams hipKernelNodeParams
 #define cudaGraphKernelNodeGetParams hipGraphKernelNodeGetParams
-inline hipError_t cudaFuncGetName(const char** name, const void*) { *name = nullptr; return hipErrorNotSupported; }
+inline hipError_t cudaFuncGetName(const char** name, const void*) { if (name) *name = nullptr; return hipErrorNotSupported; }
 // A function, not a macro: the call sites pass kernels as cudaFuncSetAttribute(kernel<A, B, C>, ...) and a
 // function-like macro would split its arguments on the commas inside the template argument list (0.1.38's
 // hip_compat/cuda_runtime.h had this as a template function too; the macro broke fused_gr.cu on ROCm 7.2.1).
@@ -188,7 +196,14 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
     if (e != hipSuccess) return e;
     e = hipSetDevice(device);
     if (e != hipSuccess) return e;
-    if (hipSetDeviceFlags(device_flags) != hipSuccess) (void) hipGetLastError();   // context already active
+    const hipError_t fe = hipSetDeviceFlags(device_flags);
+    if (fe != hipSuccess) {
+        (void) hipGetLastError();
+        if (fe != hipErrorSetOnActiveProcess) {
+            (void) hipSetDevice(prev);
+            return fe;
+        }
+    }
     return hipSetDevice(prev);
 }
 
@@ -205,13 +220,18 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
 #define STRATA_SHFL_W_I(d, a, b, ...) b
 #define STRATA_SHFL_W_GIVEN(w) (w)
 #define STRATA_SHFL_W_DEFAULT(...) 32
-#define __all_sync(mask, pred) __all(pred)
-#define __any_sync(mask, pred) __any(pred)
-
 static __device__ __forceinline__ unsigned int strata_ballot32(int pred) {
     const unsigned long long b = __ballot(pred);
     return (unsigned int) (b >> (__lane_id() & 32u));
 }
+static __device__ __forceinline__ int strata_all_sync(unsigned int mask, int pred) {
+    return (strata_ballot32(pred) & mask) == (strata_ballot32(1) & mask);
+}
+static __device__ __forceinline__ int strata_any_sync(unsigned int mask, int pred) {
+    return (strata_ballot32(pred) & mask) != 0u;
+}
+#define __all_sync(mask, pred) strata_all_sync(static_cast<unsigned int>(mask), (pred))
+#define __any_sync(mask, pred) strata_any_sync(static_cast<unsigned int>(mask), (pred))
 #define __ballot_sync(mask, pred) (strata_ballot32(pred) & static_cast<unsigned int>(mask))
 #define __activemask() ((unsigned int) (__ballot(1) >> (__lane_id() & 32u)))
 
@@ -233,12 +253,19 @@ static __device__ __forceinline__ void strata_nanosleep(unsigned int ns) {
 
 // __dp4a(a, b, c): signed 8-bit dot product plus accumulator; gfx906 has v_dot4_i32_i8.
 static __device__ __forceinline__ int strata_dp4a(int a, int b, int c) {
-#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__GFX11__) || defined(__GFX12__)
+#if (defined(__GFX11__) || defined(__GFX12__)) && __has_builtin(__builtin_amdgcn_sudot4)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)
     return __builtin_amdgcn_sdot4(a, b, c, false);
 #else
     const int8_t* va = reinterpret_cast<const int8_t*>(&a);
     const int8_t* vb = reinterpret_cast<const int8_t*>(&b);
-    return c + va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2] + va[3] * vb[3];
+    uint32_t acc = static_cast<uint32_t>(c);
+    acc += static_cast<uint32_t>(static_cast<int32_t>(va[0]) * static_cast<int32_t>(vb[0]));
+    acc += static_cast<uint32_t>(static_cast<int32_t>(va[1]) * static_cast<int32_t>(vb[1]));
+    acc += static_cast<uint32_t>(static_cast<int32_t>(va[2]) * static_cast<int32_t>(vb[2]));
+    acc += static_cast<uint32_t>(static_cast<int32_t>(va[3]) * static_cast<int32_t>(vb[3]));
+    return static_cast<int>(acc);
 #endif
 }
 static __device__ __forceinline__ unsigned int strata_dp4a(unsigned int a, unsigned int b, unsigned int c) {

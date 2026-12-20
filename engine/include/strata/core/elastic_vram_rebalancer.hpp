@@ -17,20 +17,21 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace strata::core {
 
-constexpr double kWaveLRx7800XtSafeHipCapMiB = static_cast<double>(strata::common::kWin11WddmVramCapMiB);
-constexpr double kRx7800XtHardVramCeilingMiB = kWaveLRx7800XtSafeHipCapMiB;
-constexpr double kWaveLRx7800XtGddr6EffGBps = 486.72;  // 624 GB/s * 0.78 efficiency
-constexpr double kWaveLRyzen9700XDdr5EffGBps = 53.75;  // Host DDR5 effective GEMV bandwidth
+inline constexpr double kWaveLRx7800XtSafeHipCapMiB = static_cast<double>(strata::common::kWin11WddmVramCapMiB);
+inline constexpr double kRx7800XtHardVramCeilingMiB = kWaveLRx7800XtSafeHipCapMiB;
+inline constexpr double kWaveLRx7800XtGddr6EffGBps = 486.72;  // 624 GB/s * 0.78 efficiency
+inline constexpr double kWaveLRyzen9700XDdr5EffGBps = 53.75;  // Host DDR5 effective GEMV bandwidth
 
-constexpr std::uint32_t kElasticMinContextTokens = 4096u;
-constexpr std::uint32_t kElasticMaxContextTokens = 1048576u;
-constexpr std::uint64_t kHostDdr5MinOsHeadroomBytes = 4ull << 30;  // >= 4 GiB OS/WDDM headroom (0-SSD-wear)
-constexpr double kWaveLK1MeasuredDeltaKld = 0.000013;              // PR #18 K1 Cold-Miss Dynamic Top-K
+inline constexpr std::uint32_t kElasticMinContextTokens = 4096u;
+inline constexpr std::uint32_t kElasticMaxContextTokens = 1048576u;
+inline constexpr std::uint64_t kHostDdr5MinOsHeadroomBytes = 4ull << 30;  // >= 4 GiB OS/WDDM headroom (0-SSD-wear)
+inline constexpr double kWaveLK1MeasuredDeltaKld = 0.000013;              // PR #18 K1 Cold-Miss Dynamic Top-K
 
-constexpr std::array<std::uint32_t, 5> kSupportedElasticContextLengths = {
+inline constexpr std::array<std::uint32_t, 5> kSupportedElasticContextLengths = {
     4096u, 32768u, 131072u, 262144u, 1048576u,
 };
 
@@ -101,7 +102,7 @@ struct Win11Gfx1101SafetyAudit {
     static Win11Gfx1101SafetyAudit from_env(double requested_cap_mib = kRx7800XtHardVramCeilingMiB) noexcept {
         Win11Gfx1101SafetyAudit a;
         const char* hwq = strata::common::default_env_lookup(strata::common::kForbiddenEnvGpuMaxHwQueues);
-        a.gpu_max_hw_queues_set = (hwq != nullptr && hwq[0] != '\0');
+        a.gpu_max_hw_queues_set = (hwq != nullptr);
         a.hip_graph_enabled = strata::common::is_exact_one(
             strata::common::default_env_lookup(strata::common::kWin11HipGraphEnv));
         a.elastic_rebalance_enabled = elastic_vram_rebalance_enabled();
@@ -146,7 +147,9 @@ struct ElasticVramConfig {
     }
 
     constexpr int total_routed_experts() const noexcept {
-        return (num_layers > 0 && experts_per_layer > 0) ? (num_layers * experts_per_layer) : 0;
+        if (num_layers <= 0 || experts_per_layer <= 0) return 0;
+        if (experts_per_layer > std::numeric_limits<int>::max() / num_layers) return 0;
+        return num_layers * experts_per_layer;
     }
 
     bool fields_valid() const noexcept {
@@ -158,7 +161,8 @@ struct ElasticVramConfig {
                std::isfinite(static_kv_reservation_mib) && static_kv_reservation_mib >= 0.0 &&
                std::isfinite(int8_kv_mib_per_1k_tokens) && int8_kv_mib_per_1k_tokens >= 0.0 &&
                std::isfinite(full_precision_expert_mib) && full_precision_expert_mib > 0.0 &&
-               num_layers >= 0 && experts_per_layer >= 0;
+               num_layers >= 0 && experts_per_layer >= 0 &&
+               (num_layers == 0 || experts_per_layer <= std::numeric_limits<int>::max() / num_layers);
     }
 };
 
@@ -238,7 +242,9 @@ public:
         int max_by_vram = 0;
         if (cfg_.full_precision_expert_mib > 0.0 && std::isfinite(cfg_.full_precision_expert_mib)) {
             const double raw_cnt = std::floor(avail_for_experts / cfg_.full_precision_expert_mib);
-            if (std::isfinite(raw_cnt) && raw_cnt > 0.0) {
+            if (std::isinf(raw_cnt) && raw_cnt > 0.0) {
+                max_by_vram = plan.total_experts;
+            } else if (std::isfinite(raw_cnt) && raw_cnt > 0.0) {
                 const double capped = std::min(raw_cnt, static_cast<double>(plan.total_experts));
                 max_by_vram = static_cast<int>(capped);
             }
@@ -352,13 +358,18 @@ public:
     static double zipf_hit_rate(int resident_experts, int total_experts, double s) noexcept {
         if (total_experts <= 0 || resident_experts <= 0) return 0.0;
         if (resident_experts >= total_experts) return 1.0;
+        if (!std::isfinite(s) || s < 0.0 || s >= 1.0) return 0.0;
         const double num = std::pow(static_cast<double>(resident_experts), 1.0 - s);
         const double den = std::pow(static_cast<double>(total_experts), 1.0 - s);
-        return std::clamp(num / den, 0.0, 1.0);
+        if (!std::isfinite(num) || !std::isfinite(den) || den <= 0.0) return 0.0;
+        const double ratio = num / den;
+        return std::isfinite(ratio) ? std::clamp(ratio, 0.0, 1.0) : 0.0;
     }
 
     static double estimate_k2_delta_kld(JointColdQuantFormat fmt, double cold_quant_traffic_share) noexcept {
-        if (fmt == JointColdQuantFormat::Q4_K_Full || cold_quant_traffic_share <= 0.0) return 0.0;
+        if (fmt == JointColdQuantFormat::Q4_K_Full) return 0.0;
+        if (fmt == JointColdQuantFormat::IQ2_Forbidden) return std::numeric_limits<double>::infinity();
+        if (!std::isfinite(cold_quant_traffic_share) || cold_quant_traffic_share <= 0.0) return 0.0;
         const double base_sensitivity = (fmt == JointColdQuantFormat::IQ3_M) ? 0.0019 : 0.0058;
         return base_sensitivity * std::clamp(cold_quant_traffic_share, 0.0, 1.0);
     }
@@ -370,17 +381,24 @@ public:
                                 double dense_frac,
                                 double gddr6_gbps,
                                 double ddr5_gbps) noexcept {
+        if (!std::isfinite(gddr6_gbps) || !std::isfinite(ddr5_gbps) || !std::isfinite(active_gb) ||
+            !std::isfinite(vram_hit_rate) || !std::isfinite(pr16_gain) ||
+            !std::isfinite(k1_cold_miss_reduction) || !std::isfinite(dense_frac)) return 0.0;
         if (!(gddr6_gbps > 0.0) || !(ddr5_gbps > 0.0) || !(active_gb > 0.0)) return 0.0;
-        const double routed_frac = 1.0 - dense_frac;
-        const double gpu_gb = active_gb * (dense_frac + routed_frac * vram_hit_rate);
-        const double eff_cpu_miss_frac = routed_frac * (1.0 - vram_hit_rate) * (1.0 - k1_cold_miss_reduction);
+        const double safe_hit = std::clamp(vram_hit_rate, 0.0, 1.0);
+        const double safe_dense = std::clamp(dense_frac, 0.0, 1.0);
+        const double safe_k1 = std::clamp(k1_cold_miss_reduction, 0.0, 1.0);
+        const double safe_pr16 = std::max(0.0, pr16_gain);
+        const double routed_frac = 1.0 - safe_dense;
+        const double gpu_gb = active_gb * (safe_dense + routed_frac * safe_hit);
+        const double eff_cpu_miss_frac = routed_frac * (1.0 - safe_hit) * (1.0 - safe_k1);
         const double cpu_gb = active_gb * eff_cpu_miss_frac;
 
-        const double t_gpu = gpu_gb / (gddr6_gbps * (1.0 + 0.06 * pr16_gain));
-        const double t_cpu = cpu_gb / (ddr5_gbps * (1.0 + 0.22 * pr16_gain));
-        const double overlap = (pr16_gain > 0.0) ? 0.70 : 0.35;
+        const double t_gpu = gpu_gb / (gddr6_gbps * (1.0 + 0.06 * safe_pr16));
+        const double t_cpu = cpu_gb / (ddr5_gbps * (1.0 + 0.22 * safe_pr16));
+        const double overlap = (safe_pr16 > 0.0) ? 0.70 : 0.35;
         const double t_total = std::max(t_gpu, t_cpu) + (1.0 - overlap) * std::min(t_gpu, t_cpu);
-        return (t_total > 1e-9) ? (1.0 / t_total) : 0.0;
+        return (std::isfinite(t_total) && t_total > 1e-9) ? (1.0 / t_total) : 0.0;
     }
 
     JointOptimizerResult optimize(const JointOptimizerRequest& req) const noexcept {
@@ -434,18 +452,33 @@ public:
 
         if (req.enable_k2_mixed_cold_quant &&
             req.requested_cold_quant != JointColdQuantFormat::Q4_K_Full &&
+            req.requested_cold_quant != JointColdQuantFormat::IQ2_Forbidden &&
             remaining_kld_budget > 0.0) {
             const double cold_mib = full_mib * (joint_cold_quant_bpw(req.requested_cold_quant) / 4.85);
-            const int min_hot = std::max(1, static_cast<int>(std::ceil(
-                static_cast<double>(base_vram_experts) * std::clamp(req.hot_expert_preserve_fraction, 0.10, 1.0))));
+            if (!std::isfinite(cold_mib) || cold_mib <= 0.0) {
+                // Skip invalid cold expert sizing to avoid div-by-zero / cast UB.
+            } else {
+            const double hot_frac = std::isfinite(req.hot_expert_preserve_fraction)
+                ? std::clamp(req.hot_expert_preserve_fraction, 0.10, 1.0)
+                : 1.0;
+            const double min_hot_d = std::min(
+                static_cast<double>(base_vram_experts),
+                std::ceil(static_cast<double>(base_vram_experts) * hot_frac));
+            const int min_hot = std::max(1, static_cast<int>(min_hot_d));
 
             int best_total_resident = base_vram_experts;
             for (int hot = min_hot; hot <= base_vram_experts; ++hot) {
                 const double hot_vram = static_cast<double>(hot) * full_mib;
                 if (hot_vram > avail_expert_vram_mib) continue;
-                int max_cold = std::min(
-                    res.total_experts - hot,
-                    static_cast<int>(std::floor((avail_expert_vram_mib - hot_vram) / cold_mib)));
+                const double remain_mib = std::max(0.0, avail_expert_vram_mib - hot_vram);
+                const double raw_cold = std::floor(remain_mib / cold_mib);
+                const int cap_cold = std::max(0, res.total_experts - hot);
+                int max_cold = 0;
+                if (std::isinf(raw_cold) && raw_cold > 0.0) {
+                    max_cold = cap_cold;
+                } else if (std::isfinite(raw_cold) && raw_cold > 0.0) {
+                    max_cold = static_cast<int>(std::min(static_cast<double>(cap_cold), raw_cold));
+                }
                 while (max_cold > 0 &&
                        (vram_plan.fixed_vram_mib + res.kv_cache_pool_mib +
                         hot_vram + static_cast<double>(max_cold) * cold_mib) > cap_mib) {
@@ -465,6 +498,7 @@ public:
                     best_k2_kld = cand_k2_kld;
                     best_fmt = req.requested_cold_quant;
                 }
+            }
             }
         }
 

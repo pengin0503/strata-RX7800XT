@@ -101,7 +101,7 @@
                                 const char* e = std::getenv("STRATA_DBG_FEAT_LAYERS");
                                 std::string s = e ? e : "3,4,15,16,27,28,39,40";
                                 size_t i = 0;
-                                while (i < s.size()) { size_t j = s.find(',', i); if (j == std::string::npos) j = s.size(); int v = std::atoi(s.substr(i, j - i).c_str()); if (v >= 0 && v < 64) r[(size_t) v] = true; i = j + 1; }
+                                while (i < s.size()) { size_t j = s.find(',', i); if (j == std::string::npos) j = s.size(); const std::string tok = s.substr(i, j - i); errno = 0; char* end = nullptr; const long v = std::strtol(tok.c_str(), &end, 10); if (end != tok.c_str() && errno != ERANGE && v >= 0 && v < 64) r[(size_t) v] = true; i = j + 1; }
                                 return r;
                             }();
                             static int64_t posl[64] = {};
@@ -113,7 +113,9 @@
                                 if (f == nullptr) return mp;
                                 int32_t h[3];
                                 while (std::fread(h, 4, 3, f) == 3) {
-                                    Ovr o; o.ids.resize((size_t) h[2] * K); o.w.resize((size_t) h[2] * K);
+                                    if (h[2] < 0 || (size_t) h[2] > std::numeric_limits<size_t>::max() / (size_t) K) break;
+                                    const size_t n_ent = (size_t) h[2] * (size_t) K;
+                                    Ovr o; o.ids.resize(n_ent); o.w.resize(n_ent);
                                     if (std::fread(o.ids.data(), 4, o.ids.size(), f) != o.ids.size()) break;
                                     if (std::fread(o.w.data(), 4, o.w.size(), f) != o.w.size()) break;
                                     mp[{h[0], h[1]}] = std::move(o);
@@ -124,27 +126,36 @@
                             }();
                             const int32_t pos = (int32_t) posl[l & 63];
                             posl[l & 63] += T;
-                            cudaStreamSynchronize((cudaStream_t) m.cs);
+                            if (!pf_copy_ok(cudaStreamSynchronize((cudaStream_t) m.cs), err, "router debug sync")) return false;
                             if (ff != nullptr) {
                                 std::vector<int32_t> hid((size_t) T * K); std::vector<float> hw((size_t) T * K);
-                                cudaMemcpy(hid.data(), m.ids, hid.size() * 4, cudaMemcpyDeviceToHost);
-                                cudaMemcpy(hw.data(), m.w, hw.size() * 4, cudaMemcpyDeviceToHost);
+                                if (!pf_copy_ok(cudaMemcpy(hid.data(), m.ids, hid.size() * 4, cudaMemcpyDeviceToHost), err, "router debug ids download") ||
+                                    !pf_copy_ok(cudaMemcpy(hw.data(), m.w, hw.size() * 4, cudaMemcpyDeviceToHost), err, "router debug weights download"))
+                                    return false;
                                 std::vector<uint16_t> ids16(hid.size()), w16(hw.size());
-                                for (size_t i = 0; i < hid.size(); ++i) { ids16[i] = (uint16_t) hid[i]; const uint32_t b = *(const uint32_t*) &hw[i]; w16[i] = (b & 0x7fffffffu) > 0x7f800000u ? (uint16_t) ((b >> 16) | 64u) : (uint16_t) ((b + 0x8000u) >> 16); }
-                                const int32_t hd[4] = {(int32_t) l, pos, (int32_t) T, featl[(size_t) (l & 63)] ? 1 : 0};
-                                std::fwrite(hd, 4, 4, ff);
-                                std::fwrite(ids16.data(), 2, ids16.size(), ff);
-                                std::fwrite(w16.data(), 2, w16.size(), ff);   // bf16 weights
-                                if (hd[3]) {
-                                    std::vector<uint16_t> hx((size_t) T * N);
-                                    cudaMemcpy(hx.data(), m.mixed_bf, hx.size() * 2, cudaMemcpyDeviceToHost);
-                                    std::fwrite(hx.data(), 2, hx.size(), ff);
+                                for (size_t i = 0; i < hid.size(); ++i) {
+                                    ids16[i] = (uint16_t) hid[i];
+                                    uint32_t b = 0;
+                                    std::memcpy(&b, &hw[i], sizeof(b));
+                                    w16[i] = (b & 0x7fffffffu) > 0x7f800000u ? (uint16_t) ((b >> 16) | 64u) : (uint16_t) ((b + 0x8000u) >> 16);
                                 }
+                                const int32_t hd[4] = {(int32_t) l, pos, (int32_t) T, featl[(size_t) (l & 63)] ? 1 : 0};
+                                bool wr_ok = std::fwrite(hd, 4, 4, ff) == 4 &&
+                                             std::fwrite(ids16.data(), 2, ids16.size(), ff) == ids16.size() &&
+                                             std::fwrite(w16.data(), 2, w16.size(), ff) == w16.size();   // bf16 weights
+                                if (wr_ok && hd[3]) {
+                                    std::vector<uint16_t> hx((size_t) T * N);
+                                    if (!pf_copy_ok(cudaMemcpy(hx.data(), m.mixed_bf, hx.size() * 2, cudaMemcpyDeviceToHost), err, "router debug features download"))
+                                        return false;
+                                    wr_ok = std::fwrite(hx.data(), 2, hx.size(), ff) == hx.size();
+                                }
+                                (void) wr_ok;
                             }
                             auto it = ovr.find({(int32_t) l, pos});
                             if (it != ovr.end() && (int64_t) it->second.ids.size() == T * K) {
-                                cudaMemcpy(m.ids, it->second.ids.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice);
-                                cudaMemcpy(m.w, it->second.w.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice);
+                                if (!pf_copy_ok(cudaMemcpy(m.ids, it->second.ids.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice), err, "router override ids upload") ||
+                                    !pf_copy_ok(cudaMemcpy(m.w, it->second.w.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice), err, "router override weights upload"))
+                                    return false;
                             }
                         }
                     }

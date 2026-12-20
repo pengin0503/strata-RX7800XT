@@ -555,6 +555,18 @@ inline bool launch_ggml_gemv(
     int ggml_type, const uint8_t* W, std::size_t rb, const block_q8_1* X, float* Y,
     int n_in, int n_out, int ncols, float gscale, hipStream_t s) {
     if (!W || !X || !Y || rb == 0 || n_in <= 0 || (n_in & 255) != 0 || n_out <= 0 || ncols < 1) return false;
+    std::size_t min_rb = 0;
+    if (ggml_type == 12) {
+        if ((reinterpret_cast<std::uintptr_t>(W) & 3u) != 0 || (rb & 3u) != 0) return false;
+        min_rb = static_cast<std::size_t>(n_in / 256) * sizeof(block_q4_K);
+    } else if (ggml_type == 18) {
+        min_rb = static_cast<std::size_t>(n_in / 256) * sizeof(block_iq3_xxs);
+    } else if (ggml_type == 22) {
+        min_rb = static_cast<std::size_t>(n_in / 256) * sizeof(block_iq2_s);
+    } else {
+        return false;
+    }
+    if (rb < min_rb) return false;
     auto dispatch_ty = [&](auto ty_tag) {
         constexpr int TY = decltype(ty_tag)::value;
         const int n_items = (n_in / GgmlFusedTrait<TY>::qk) * GgmlFusedTrait<TY>::ipb;
@@ -650,7 +662,7 @@ template <int NT, bool FILE_FORM>
 inline void launch_s8_gemv_nt(
     const void* qv, const float* ep, int rows, int K,
     const float* x, float* out, int out_stride, int nv, hipStream_t s) {
-    if (!qv || (!FILE_FORM && !ep) || !x || !out || rows <= 0 || K <= 0 || (K & 255) != 0 || nv <= 0 || out_stride < rows) {
+    if (!qv || (!FILE_FORM && !ep) || !x || !out || rows <= 0 || K <= 0 || (K & 255) != 0 || nv <= 0 || nv > NT || out_stride < rows) {
         return;
     }
     const unsigned blocks = static_cast<unsigned>((rows + 7) / 8);

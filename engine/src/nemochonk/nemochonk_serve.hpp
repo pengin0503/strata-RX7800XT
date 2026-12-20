@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -363,13 +364,19 @@ inline HttpParseResult parse_http_headers(std::string_view header_block,
       }
       if (cl > static_cast<uint64_t>(max_payload_bytes)) {
         res.status_code = 413;
-        res.error = "request payload exceeds 4 MiB limit";
+        res.error = "request payload exceeds " + std::to_string(max_payload_bytes) + " byte limit";
         return res;
       }
       res.request.has_content_length = true;
       res.request.content_length = cl;
     }
-    res.request.headers[key] = std::string(raw_val);
+    auto hit = res.request.headers.find(key);
+    if (hit == res.request.headers.end() || key == "content-length") {
+      res.request.headers[key] = std::string(raw_val);
+    } else if (!raw_val.empty()) {
+      if (!hit->second.empty()) hit->second += ", ";
+      hit->second.append(raw_val.data(), raw_val.size());
+    }
     if (next_crlf == std::string_view::npos) break;
     pos = next_crlf + 2;
   }
@@ -413,7 +420,7 @@ inline HttpParseResult parse_http_request(std::string_view raw,
   if (body.size() > max_payload_bytes) {
     res.ok = false;
     res.status_code = 413;
-    res.error = "request payload exceeds 4 MiB limit";
+    res.error = "request payload exceeds " + std::to_string(max_payload_bytes) + " byte limit";
     return res;
   }
   if (res.request.has_content_length) {
@@ -653,7 +660,7 @@ inline std::string format_chat_completion_json(const ChatCompletionOutput& out) 
       << "\"usage\":{"
       << "\"prompt_tokens\":" << out.timings.prompt_tokens << ","
       << "\"completion_tokens\":" << out.timings.completion_tokens << ","
-      << "\"total_tokens\":" << (out.timings.prompt_tokens + out.timings.completion_tokens)
+      << "\"total_tokens\":" << (static_cast<uint64_t>(out.timings.prompt_tokens) + static_cast<uint64_t>(out.timings.completion_tokens))
       << "},"
       << "\"timings\":" << format_timings_json(out.timings) << ","
       << "\"metadata\":{"
@@ -849,13 +856,24 @@ class NemoChonkServer {
   const ZeroSsdPlanResult& plan_result() const noexcept { return plan_result_; }
   const QuantCodecRegistry& registry() const noexcept { return registry_; }
 
-  void set_telemetry(const Phase67Telemetry& telemetry) { telemetry_ = telemetry; }
+  void set_telemetry(const Phase67Telemetry& telemetry) {
+    std::lock_guard<std::mutex> lk(telemetry_mu_);
+    telemetry_ = telemetry;
+  }
   void set_telemetry_provider(TelemetryProviderFn provider) {
+    std::lock_guard<std::mutex> lk(telemetry_mu_);
     telemetry_provider_ = std::move(provider);
   }
 
   Phase67Telemetry current_telemetry() const {
-    Phase67Telemetry t = telemetry_provider_ ? telemetry_provider_() : telemetry_;
+    TelemetryProviderFn provider_copy;
+    Phase67Telemetry fallback_copy{};
+    {
+      std::lock_guard<std::mutex> lk(telemetry_mu_);
+      provider_copy = telemetry_provider_;
+      fallback_copy = telemetry_;
+    }
+    Phase67Telemetry t = provider_copy ? provider_copy() : fallback_copy;
     t.mall_64mib_residency.within_budget =
         t.mall_64mib_residency.within_budget &&
         (t.mall_64mib_residency.pinned_bytes <= t.mall_64mib_residency.budget_bytes);
@@ -955,7 +973,7 @@ class NemoChonkServer {
       }
       ScopedFd client_guard(cli_fd);
       configure_client_socket(cli_fd);
-      handle_client_socket(cli_fd);
+      handle_client_socket(cli_fd, stop_flag);
     }
     return true;
   }
@@ -1010,7 +1028,7 @@ class NemoChonkServer {
     return true;
   }
 
-  void handle_client_socket(int fd) {
+  void handle_client_socket(int fd, std::atomic<bool>* stop_flag = nullptr) {
     std::string buf;
     buf.reserve(4096);
     bool headers_parsed = false;
@@ -1023,6 +1041,11 @@ class NemoChonkServer {
 
     char chunk[4096];
     while (true) {
+      if (stop_flag && stop_flag->load()) {
+        early_error = make_json_error_response(503, "server shutting down");
+        has_early_error = true;
+        break;
+      }
       const auto now = std::chrono::steady_clock::now();
       if (now >= deadline) {
         early_error = make_json_error_response(408, "request read timed out");
@@ -1030,17 +1053,17 @@ class NemoChonkServer {
         break;
       }
       const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+      const int slice_ms = static_cast<int>(std::clamp<int64_t>(rem_ms, 1, 250));
       pollfd pfd{};
       pfd.fd = fd;
       pfd.events = POLLIN;
-      const int prc = ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(1, rem_ms)));
-      if (prc <= 0) {
-        if (prc < 0 && errno == EINTR) continue;
-        if (prc == 0) {
-          early_error = make_json_error_response(408, "request read timed out");
-          has_early_error = true;
-        }
+      const int prc = ::poll(&pfd, 1, slice_ms);
+      if (prc < 0) {
+        if (errno == EINTR) continue;
         break;
+      }
+      if (prc == 0) {
+        continue;
       }
       const ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
       if (n < 0) {
@@ -1055,6 +1078,16 @@ class NemoChonkServer {
         early_error = make_json_error_response(400, "NUL byte rejected in HTTP request");
         has_early_error = true;
         break;
+      }
+      if (!headers_parsed && buf.size() + nbytes > kMaxHeaderBytes + 4U) {
+        const std::string_view probe_new(chunk, nbytes);
+        if (buf.find("\r\n\r\n") == std::string::npos &&
+            probe_new.find("\r\n\r\n") == std::string_view::npos &&
+            buf.size() > kMaxHeaderBytes) {
+          early_error = make_json_error_response(431, "HTTP header section exceeds 64 KiB limit");
+          has_early_error = true;
+          break;
+        }
       }
       buf.append(chunk, nbytes);
 
@@ -1084,7 +1117,8 @@ class NemoChonkServer {
       if (headers_parsed) {
         const size_t current_body = buf.size() - header_end;
         if (current_body > cfg_.max_payload_bytes) {
-          early_error = make_json_error_response(413, "request payload exceeds 4 MiB limit");
+          early_error = make_json_error_response(
+              413, "request payload exceeds " + std::to_string(cfg_.max_payload_bytes) + " byte limit");
           has_early_error = true;
           break;
         }
@@ -1102,7 +1136,8 @@ class NemoChonkServer {
     } else {
       const size_t body_len = buf.size() - header_end;
       if (body_len > cfg_.max_payload_bytes) {
-        resp = make_json_error_response(413, "request payload exceeds 4 MiB limit");
+        resp = make_json_error_response(
+            413, "request payload exceeds " + std::to_string(cfg_.max_payload_bytes) + " byte limit");
       } else if (parsed_req.has_content_length && static_cast<uint64_t>(body_len) != parsed_req.content_length) {
         resp = make_json_error_response(400, "HTTP body size does not match Content-Length");
       } else if (!parsed_req.has_content_length && body_len > 0U) {
@@ -1274,6 +1309,10 @@ class NemoChonkServer {
               out.id, out.created, out.model,
               "{\"reasoning_content\":" + json_string(r_delta) + "}"));
         }
+        if (emitted_tokens >= creq.sampling.max_tokens) {
+          out.finish_reason = "length";
+          break;
+        }
       }
       if (!a_delta.empty()) {
         out.content += a_delta;
@@ -1283,10 +1322,10 @@ class NemoChonkServer {
               out.id, out.created, out.model,
               "{\"content\":" + json_string(a_delta) + "}"));
         }
-      }
-      if (emitted_tokens >= creq.sampling.max_tokens) {
-        out.finish_reason = "length";
-        break;
+        if (emitted_tokens >= creq.sampling.max_tokens) {
+          out.finish_reason = "length";
+          break;
+        }
       }
     }
 
@@ -1345,6 +1384,7 @@ class NemoChonkServer {
   QuantCodecRegistry registry_;
   GenerateChunksFn generator_;
   ZeroSsdPlanResult plan_result_{};
+  mutable std::mutex telemetry_mu_;
   Phase67Telemetry telemetry_{};
   TelemetryProviderFn telemetry_provider_{};
   std::atomic<uint64_t> req_counter_{0};

@@ -236,7 +236,12 @@ public:
             allocated.push_back(bid);
         }
 
-        sequences_.emplace(seq_id, SequenceState{initial_tokens, std::move(allocated)});
+        try {
+            sequences_.emplace(seq_id, SequenceState{initial_tokens, std::move(allocated)});
+        } catch (...) {
+            rollback_acquired_blocks(allocated);
+            throw;
+        }
         return PagedKvStatus::Ok;
     }
 
@@ -304,6 +309,12 @@ public:
             invalidate_block_hash(seq.block_table.back());
         }
 
+        try {
+            seq.block_table.reserve(seq.block_table.size() + extra_blocks);
+        } catch (...) {
+            rollback_acquired_blocks(newly_acquired);
+            throw;
+        }
         const uint32_t rem = static_cast<uint32_t>(new_total_tokens % config_.block_tokens);
         if (tail_is_partial) {
             blocks_[seq.block_table.back()].meta.num_filled_tokens =
@@ -338,8 +349,9 @@ public:
         }
 
         SequenceState dst{src.num_tokens, src.block_table};
-        for (uint32_t bid : dst.block_table) ++blocks_[bid].meta.ref_count;
-        sequences_.emplace(dst_seq_id, std::move(dst));
+        auto [inserted_it, inserted] = sequences_.emplace(dst_seq_id, std::move(dst));
+        (void)inserted;
+        for (uint32_t bid : inserted_it->second.block_table) ++blocks_[bid].meta.ref_count;
         ++total_forks_;
         return PagedKvStatus::Ok;
     }
@@ -431,9 +443,9 @@ public:
             if (cur_slot.meta.ref_count > 1) return PagedKvStatus::InvalidArgument;
             invalidate_block_hash(cur_bid);
         }
+        hash_to_block_.emplace(content_hash, cur_bid);
         cur_slot.meta.content_hash = content_hash;
         cur_slot.meta.has_content_hash = true;
-        hash_to_block_.emplace(content_hash, cur_bid);
         return PagedKvStatus::Ok;
     }
 
@@ -462,6 +474,7 @@ public:
         const uint32_t bid = hash_it->second;
         BlockSlot& slot = blocks_[bid];
         if (slot.meta.ref_count == std::numeric_limits<uint32_t>::max()) return PagedKvStatus::Overflow;
+        seq.block_table.reserve(seq.block_table.size() + 1u);
         if (slot.meta.ref_count == 0) {
             resurrect_evictable_block(bid);
         } else {
@@ -508,9 +521,10 @@ public:
         const float safe_score = sota_common::sanitize_finite_f32(score, 0.0f);
         const float alpha = sota_common::clamp_finite_f32(ema_alpha, 0.01f, 1.0f, 0.25f);
         auto& m = blocks_[block_id].meta;
-        m.attention_score_ema = (m.last_access_step == 0)
-                                    ? safe_score
-                                    : (alpha * safe_score + (1.0f - alpha) * m.attention_score_ema);
+        const float updated = (m.last_access_step == 0 || alpha >= 1.0f)
+                                  ? safe_score
+                                  : (alpha * safe_score + (1.0f - alpha) * m.attention_score_ema);
+        m.attention_score_ema = sota_common::sanitize_finite_f32(updated, 0.0f);
         m.last_access_step = step;
         return PagedKvStatus::Ok;
     }
@@ -707,14 +721,26 @@ private:
 
         const bool had_hash = old_slot.meta.has_content_hash;
         const uint64_t saved_hash = old_slot.meta.content_hash;
-        invalidate_block_hash(old_bid);
-        release_block_ref(old_bid);
-
         if (had_hash && config_.enable_prefix_caching) {
+            auto hash_it = hash_to_block_.find(saved_hash);
+            if (hash_it != hash_to_block_.end()) {
+                hash_it->second = new_bid;
+            } else {
+                try {
+                    hash_to_block_.emplace(saved_hash, new_bid);
+                } catch (...) {
+                    release_block_ref(new_bid);
+                    throw;
+                }
+            }
+            old_slot.meta.has_content_hash = false;
+            old_slot.meta.content_hash = 0;
             new_slot.meta.content_hash = saved_hash;
             new_slot.meta.has_content_hash = true;
-            hash_to_block_[saved_hash] = new_bid;
+        } else {
+            invalidate_block_hash(old_bid);
         }
+        release_block_ref(old_bid);
         seq.block_table[logical_block_idx] = new_bid;
         if (out_new_block_id) *out_new_block_id = new_bid;
         return PagedKvStatus::Ok;
@@ -843,13 +869,17 @@ private:
         ++total_frees_;
 
         if (config_.enable_prefix_caching && slot.meta.has_content_hash) {
-            pool.evictable_lru.push_back(bid);
-            slot.evictable_it = std::prev(pool.evictable_lru.end());
-            slot.in_evictable_lru = true;
-        } else {
-            slot.meta.num_filled_tokens = 0;
-            pool.uncached_free.push_back(bid);
+            try {
+                pool.evictable_lru.push_back(bid);
+                slot.evictable_it = std::prev(pool.evictable_lru.end());
+                slot.in_evictable_lru = true;
+                return;
+            } catch (...) {
+                invalidate_block_hash(bid);
+            }
         }
+        slot.meta.num_filled_tokens = 0;
+        pool.uncached_free.push_back(bid);
     }
 
     void rollback_acquired_blocks(const std::vector<uint32_t>& acquired) noexcept {

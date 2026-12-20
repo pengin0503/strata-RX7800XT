@@ -23,6 +23,7 @@ void name_this_thread(const char* base, int index = -1);
 #else
 inline void name_this_thread(const char* base, int index = -1) {
 #if defined(__linux__) || defined(__APPLE__)
+    if (base == nullptr) return;
     char name[64];
     if (index >= 0) std::snprintf(name, sizeof name, "%s-%d", base, index);
     else std::snprintf(name, sizeof name, "%s", base);

@@ -869,8 +869,10 @@ coupled_stage_kernel(const SamplerParams* __restrict__ mp, const int* __restrict
         dp->gumbel = (gumbel != 0) || coupled_eligible;
     }
     const int h = strata::core::coupled_hist_len(((const volatile SamplerParams*) mp)->penalty_last_n, cap);
-    const volatile int* vh = (const volatile int*) mh;
-    for (int i = cap - h + (int) threadIdx.x; i < cap; i += blockDim.x) ring[i] = vh[i];
+    if (mh != nullptr && ring != nullptr && h > 0) {
+        const volatile int* vh = (const volatile int*) mh;
+        for (int i = cap - h + (int) threadIdx.x; i < cap; i += blockDim.x) ring[i] = vh[i];
+    }
 }
 
 __global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(1024, 1)
@@ -1364,7 +1366,32 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     }
     const size_t shmem_bytes = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                                    ? (((size_t) n_vocab + 31u) / 32u) * sizeof(unsigned) : 0u;
+    constexpr size_t kMaxSamplerDynSmem =
+#if defined(__HIPCC__)
+        65536u - 2048u;
+#else
+        99u * 1024u - 2048u;
+#endif
+    if (shmem_bytes > kMaxSamplerDynSmem) {
+        std::fprintf(stderr, "sample_tokens: penalty bitset shmem %zu exceeds device limit %zu\n",
+                     shmem_bytes, kMaxSamplerDynSmem);
+        std::exit(1);
+    }
     const unsigned shmem = (unsigned) shmem_bytes;
+#if !defined(__HIPCC__)
+    if (shmem_bytes > 48u * 1024u - 2048u) {
+        auto opt_in_smem = [&](const void* fn) {
+            if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shmem_bytes) != cudaSuccess) {
+                std::fprintf(stderr, "sample_tokens: failed to opt in to %zu bytes dynamic smem: %s\n",
+                             shmem_bytes, cudaGetErrorString(cudaGetLastError()));
+                std::exit(1);
+            }
+        };
+        opt_in_smem((const void*) sampler_greedy_kernel);
+        opt_in_smem((const void*) sampler_kernel);
+        opt_in_smem((const void*) sampler_one_block_kernel);
+    }
+#endif
     if (p.greedy || !(p.temperature > 0.0f) || !std::isfinite(p.temperature)) {
 #if !defined(__HIPCC__)
         bool used_cluster = false;
@@ -1430,10 +1457,8 @@ template <bool Augmented>
 static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                                     const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
                                     void* stream) {
-    if constexpr (Augmented) {
-        if (n_tokens < 1 || n_q < 0 || n_q > n_tokens || (n_q > 0 && qbuf == nullptr) ||
-            (n_tokens > 1 && dtok == nullptr)) return false;
-    }
+    if (n_tokens < 1 || n_q < 0 || n_q > n_tokens || (n_q > 0 && qbuf == nullptr) ||
+        (n_tokens > 1 && dtok == nullptr)) return false;
     if (n_tokens <= 0 || n_vocab <= 0 || !logits || !out || p.greedy || !(p.temperature > 0.0f) || !std::isfinite(p.temperature)) return false;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) return false;
     const int k = sampled_k(p.top_k, n_vocab);
@@ -1444,6 +1469,12 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
     if (scratch == nullptr) return false;
     sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * kWarpSize, 0,
                                 (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks, scratch);
+    const cudaError_t e0 = cudaGetLastError();
+    if (e0 != cudaSuccess) {
+        if constexpr (Augmented) return false;
+        std::fprintf(stderr, "sample_tokens_spec part launch: %s\n", cudaGetErrorString(e0));
+        std::exit(1);
+    }
     spec_verify_merge_kernel<Augmented><<<(unsigned) n_tokens, kWarpSize, 0, (cudaStream_t) stream>>>(
         scratch, n_blocks, n_vocab, p, k, n_tokens, dtok, qbuf, n_q, out);
     const cudaError_t e = cudaGetLastError();

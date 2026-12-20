@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
@@ -73,7 +74,7 @@ inline uint64_t clamp_gfx1101_workspace_bytes(uint64_t requested_bytes, uint64_t
     if (!guard_enabled || !is_gfx1101_arch(arch)) return requested_bytes;
     if (live_vram_bytes >= kGfx1101SafeHipCapBytes) return 0ULL;
     const uint64_t headroom = kGfx1101SafeHipCapBytes - live_vram_bytes;
-    return std::min({requested_bytes, kGfx1101MallBytes, headroom});
+    return (std::min)({requested_bytes, kGfx1101MallBytes, headroom});
 }
 
 /// Recommended RX 7800 XT (gfx1101, 16 GiB VRAM / 64 MiB MALL) rocBLAS workspace size.
@@ -127,9 +128,10 @@ public:
                 return false;
             }
             if (solution != "default") {
+                errno = 0;
                 char* end = nullptr;
                 const long value = std::strtol(solution.c_str(), &end, 10);
-                if (!end || *end || value < INT_MIN || value > INT_MAX) {
+                if (!end || end == solution.c_str() || *end || errno == ERANGE || value < INT_MIN || value > INT_MAX) {
                     err = "invalid rocBLAS solution index at line " + std::to_string(line_number);
                     return false;
                 }

@@ -281,8 +281,8 @@ inline FusedGemvLaunchPlan plan_l1_fused_gemv(const Gfx1101ReuseBridgeConfig& cf
     plan.subwarp = 32U;
   }
   plan.rows_per_block = plan.threads_per_block / plan.subwarp;
-  plan.grid_x = (n_out + plan.rows_per_block - 1U) / plan.rows_per_block;
-  plan.col_launches = (ncols + 3U) / 4U;
+  plan.grid_x = ((n_out - 1U) / plan.rows_per_block) + 1U;
+  plan.col_launches = ((ncols - 1U) / 4U) + 1U;
   plan.lds_bytes = qc.l1_lds_bytes;
   plan.row_bytes = static_cast<std::size_t>(n_blocks) * static_cast<std::size_t>(qc.block_bytes);
   plan.valid = (plan.lds_bytes <= kReuseMaxLdsBytes && plan.grid_x > 0U);
@@ -336,8 +336,8 @@ inline WmmaPrefillLaunchPlan plan_l2_wmma_prefill(const Gfx1101ReuseBridgeConfig
   }
   plan.weight_format_code = qc.l2_weight_format_code;
 
-  const uint32_t num_m = (T + kWmmaTileM - 1U) / kWmmaTileM;
-  const uint32_t num_n = (N + kWmmaTileN - 1U) / kWmmaTileN;
+  const uint32_t num_m = ((T - 1U) / kWmmaTileM) + 1U;
+  const uint32_t num_n = ((N - 1U) / kWmmaTileN) + 1U;
   const uint64_t base_blocks = static_cast<uint64_t>(num_m) * static_cast<uint64_t>(num_n);
   if (base_blocks == 0ULL || base_blocks > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
     return plan;
@@ -386,13 +386,16 @@ struct K8V4SplitKvLaunchPlan {
 
 inline uint32_t compute_gfx1101_kv_splits(uint32_t seq_len, uint32_t n_head) noexcept {
   if (seq_len <= 128U || n_head == 0U) return 1U;
-  constexpr uint32_t kMinTokensPerSplit = 64U;
-  const uint32_t max_by_len = (seq_len + kMinTokensPerSplit - 1U) / kMinTokensPerSplit;
-  uint32_t splits = (kReuseTargetSplitKvWgs + n_head - 1U) / n_head;
-  if (splits < 1U) splits = 1U;
+  constexpr uint64_t kMinTokensPerSplit = 64ULL;
+  const uint64_t max_by_len =
+      (static_cast<uint64_t>(seq_len) + kMinTokensPerSplit - 1ULL) / kMinTokensPerSplit;
+  uint64_t splits =
+      (static_cast<uint64_t>(kReuseTargetSplitKvWgs) + static_cast<uint64_t>(n_head) - 1ULL) /
+      static_cast<uint64_t>(n_head);
+  if (splits < 1ULL) splits = 1ULL;
   if (splits > max_by_len) splits = max_by_len;
-  if (splits > kMaxKvSplits) splits = kMaxKvSplits;
-  return splits;
+  if (splits > static_cast<uint64_t>(kMaxKvSplits)) splits = static_cast<uint64_t>(kMaxKvSplits);
+  return static_cast<uint32_t>(splits);
 }
 
 inline K8V4SplitKvLaunchPlan plan_l3_k8v4_split_kv(const Gfx1101ReuseBridgeConfig& cfg,
@@ -513,7 +516,7 @@ inline SpecVerifyLaunchPlan plan_l4_spec_verify_smallbatch(const Gfx1101ReuseBri
   }
 
   plan.verify_quant_code = qc.l4_verify_quant_code;
-  plan.grid_x = (n_out + kMtpVerifyRowsPerBlock - 1U) / kMtpVerifyRowsPerBlock;
+  plan.grid_x = ((n_out - 1U) / kMtpVerifyRowsPerBlock) + 1U;
   // LDS staging matches verify_mmvq_q4k_w32_kernel / verify_mmvq_q80_w32_kernel:
   // Q4_K: sx_ds[N_TOK][16] (4 B) + sx_qs[N_TOK][16][10] (4 B)
   // Q8_0: sx_ds[N_TOK][8]  (4 B) + sx_qs[N_TOK][8][8]   (4 B)
@@ -673,10 +676,11 @@ inline BlockKvQ8_0 quantize_block_q8_0(const float* src) noexcept {
     const float ax = std::isfinite(src[i]) ? std::fabs(src[i]) : 0.0f;
     if (ax > amax) amax = ax;
   }
-  const float d = amax / 127.0f;
+  constexpr float kFp16MaxFinite = 65504.0f;
+  const float d = std::min(amax / 127.0f, kFp16MaxFinite);
   blk.d = f32_to_f16_bits(d);
   const float df = f16_bits_to_f32(blk.d);
-  const float inv_d = (df > 0.0f) ? (1.0f / df) : 0.0f;
+  const float inv_d = (df > 0.0f && std::isfinite(df)) ? (1.0f / df) : 0.0f;
   for (uint32_t i = 0U; i < kKvQuantBlockSize; ++i) {
     const float v = std::isfinite(src[i]) ? src[i] : 0.0f;
     const long q = std::lround(static_cast<double>(v * inv_d));
@@ -698,10 +702,11 @@ inline BlockKvQ4_0 quantize_block_q4_0(const float* src) noexcept {
       max_signed = v;
     }
   }
-  const float d = max_signed / -8.0f;
+  constexpr float kFp16MaxFinite = 65504.0f;
+  const float d = std::clamp(max_signed / -8.0f, -kFp16MaxFinite, kFp16MaxFinite);
   blk.d = f32_to_f16_bits(d);
   const float df = f16_bits_to_f32(blk.d);
-  const float inv_d = (df != 0.0f) ? (1.0f / df) : 0.0f;
+  const float inv_d = (df != 0.0f && std::isfinite(df)) ? (1.0f / df) : 0.0f;
 
   for (uint32_t j = 0U; j < 16U; ++j) {
     const float v0 = std::isfinite(src[j]) ? src[j] : 0.0f;
@@ -720,10 +725,11 @@ inline BlockKvF8E4M3 quantize_block_f8_e4m3(const float* src) noexcept {
     const float ax = std::isfinite(src[i]) ? std::fabs(src[i]) : 0.0f;
     if (ax > amax) amax = ax;
   }
-  const float d = amax / kFp8E4M3MaxFinite;
+  constexpr float kFp16MaxFinite = 65504.0f;
+  const float d = std::min(amax / kFp8E4M3MaxFinite, kFp16MaxFinite);
   blk.d = f32_to_f16_bits(d);
   const float df = f16_bits_to_f32(blk.d);
-  const float inv_d = (df > 0.0f) ? (1.0f / df) : 0.0f;
+  const float inv_d = (df > 0.0f && std::isfinite(df)) ? (1.0f / df) : 0.0f;
   for (uint32_t i = 0U; i < kKvQuantBlockSize; ++i) {
     const float v = std::isfinite(src[i]) ? src[i] : 0.0f;
     blk.qs[i] = f32_to_f8_e4m3(v * inv_d);
@@ -965,8 +971,9 @@ inline InlineKvAttnStatus flash_attention_inline_quant_kv_ref(
   if (!cfg.enable_inline_dequant_attn) {
     return InlineKvAttnStatus::DisabledByConfig;
   }
-  if (!q_in || !out || n_head == 0U || pool.n_kv_heads == 0U || (n_head % pool.n_kv_heads) != 0U ||
-      n_kv_active == 0U || pool.head_dim == 0U || (pool.head_dim % kKvQuantBlockSize) != 0U) {
+  if (!q_in || !out || !std::isfinite(attn_scale) || n_head == 0U || pool.n_kv_heads == 0U ||
+      (n_head % pool.n_kv_heads) != 0U || n_kv_active == 0U || pool.head_dim == 0U ||
+      (pool.head_dim % kKvQuantBlockSize) != 0U) {
     return InlineKvAttnStatus::InvalidArgument;
   }
   if (!kv_rows.empty()) {
@@ -1011,6 +1018,9 @@ inline InlineKvAttnStatus flash_attention_inline_quant_kv_ref(
         }
       }
       const float score = dot * attn_scale;
+      if (!std::isfinite(score)) {
+        continue;
+      }
 
       // Online softmax update
       const float m_new = std::max(m_run, score);
@@ -1056,8 +1066,9 @@ inline InlineKvAttnStatus flash_attention_unfused_fp16_materialized_ref(
     float attn_scale,
     float* out,
     uint64_t* materialized_scratch_bytes_out = nullptr) {
-  if (!q_in || !out || n_head == 0U || pool.n_kv_heads == 0U || (n_head % pool.n_kv_heads) != 0U ||
-      n_kv_active == 0U || pool.head_dim == 0U || (pool.head_dim % kKvQuantBlockSize) != 0U) {
+  if (!q_in || !out || !std::isfinite(attn_scale) || n_head == 0U || pool.n_kv_heads == 0U ||
+      (n_head % pool.n_kv_heads) != 0U || n_kv_active == 0U || pool.head_dim == 0U ||
+      (pool.head_dim % kKvQuantBlockSize) != 0U) {
     return InlineKvAttnStatus::InvalidArgument;
   }
   if (!kv_rows.empty()) {
@@ -1131,12 +1142,14 @@ inline InlineKvAttnStatus flash_attention_unfused_fp16_materialized_ref(
         dot += q_row[d] * f16_bits_to_f32(k_f16_scratch[base + d]);
       }
       scores[t] = dot * attn_scale;
-      if (scores[t] > max_score) max_score = scores[t];
+      if (std::isfinite(scores[t]) && scores[t] > max_score) max_score = scores[t];
     }
 
     float sum_exp = 0.0f;
     for (uint32_t t = 0U; t < n_kv_active; ++t) {
-      scores[t] = std::exp(scores[t] - max_score);
+      scores[t] = (std::isfinite(scores[t]) && std::isfinite(max_score))
+                      ? std::exp(scores[t] - max_score)
+                      : 0.0f;
       sum_exp += scores[t];
     }
     const float inv_sum = (sum_exp > 0.0f && std::isfinite(sum_exp)) ? (1.0f / sum_exp) : 0.0f;

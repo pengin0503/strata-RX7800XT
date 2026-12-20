@@ -80,7 +80,7 @@ public:
     template<class Suffix>
     bool prepare(int min_match, int budget, Suffix& suffix, int32_t* out) {
         budget_ = budget;
-        probe_ = min_match > 0 ? probe(budget, suffix, out) : Probe{};
+        probe_ = (min_match > 0 && budget > 0 && out != nullptr) ? probe(budget, suffix, out) : Probe{};
         return skip_draft_for_lookup(true, min_match, probe_.count, probe_.match);
     }
 

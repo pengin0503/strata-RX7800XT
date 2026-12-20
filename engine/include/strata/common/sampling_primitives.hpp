@@ -119,8 +119,19 @@ inline void apply_penalty_window(float* lg,
     for (int u = 0; u < n_used; ++u) {
       const uint16_t slot = used_slots[u];
       float& x = lg[static_cast<size_t>(keys[slot])];
-      if (use_repeat) x = (x > 0.0f) ? (x / cfg.repeat) : (x * cfg.repeat);
-      x -= pen_freq * static_cast<float>(counts[slot]) + pen_present;
+      if (use_repeat && std::isfinite(x)) {
+        const float scaled = (x > 0.0f) ? (x / cfg.repeat) : (x * cfg.repeat);
+        if (std::isfinite(scaled)) {
+          x = scaled;
+        } else {
+          x = (x > 0.0f) ? std::numeric_limits<float>::max()
+                         : std::numeric_limits<float>::lowest();
+        }
+      }
+      const float sub = pen_freq * static_cast<float>(counts[slot]) + pen_present;
+      if (std::isfinite(x) && std::isfinite(sub)) {
+        x -= sub;
+      }
     }
     return;
   }
@@ -140,8 +151,19 @@ inline void apply_penalty_window(float* lg,
     size_t b = a;
     while (b < scratch.size() && scratch[b] == scratch[a]) ++b;
     float& x = lg[static_cast<size_t>(scratch[a])];
-    if (use_repeat) x = (x > 0.0f) ? (x / cfg.repeat) : (x * cfg.repeat);
-    x -= pen_freq * static_cast<float>(b - a) + pen_present;
+    if (use_repeat && std::isfinite(x)) {
+      const float scaled = (x > 0.0f) ? (x / cfg.repeat) : (x * cfg.repeat);
+      if (std::isfinite(scaled)) {
+        x = scaled;
+      } else {
+        x = (x > 0.0f) ? std::numeric_limits<float>::max()
+                       : std::numeric_limits<float>::lowest();
+      }
+    }
+    const float sub = pen_freq * static_cast<float>(b - a) + pen_present;
+    if (std::isfinite(x) && std::isfinite(sub)) {
+      x -= sub;
+    }
     a = b;
   }
 }
@@ -218,7 +240,8 @@ inline uint32_t argmax_logits(const float* logits, size_t n, bool* out_has_valid
   uint32_t best_idx = 0U;
   float best_val = -std::numeric_limits<float>::infinity();
 
-  for (size_t i = 0U; i < n; ++i) {
+  const size_t limit = std::min<size_t>(n, static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
+  for (size_t i = 0U; i < limit; ++i) {
     const float v = logits[i];
     if (std::isnan(v)) continue;
     if (std::isinf(v) && v > 0.0f) {
@@ -287,7 +310,10 @@ class RepetitionLoopDetector {
   LoopDetectionStatus observe_text(std::string_view piece) {
     for (char ch : piece) {
       const unsigned char uc = static_cast<unsigned char>(ch);
-      if (std::isalnum(uc) || ch == '_') {
+      const bool is_ascii_alnum = (uc >= '0' && uc <= '9') ||
+                                  (uc >= 'A' && uc <= 'Z') ||
+                                  (uc >= 'a' && uc <= 'z');
+      if (is_ascii_alnum || ch == '_') {
         constexpr size_t kMaxPendingWordBytes = 65536U;
         if (pending_word_.size() < kMaxPendingWordBytes) {
           pending_word_.push_back(ch);
@@ -323,14 +349,14 @@ class RepetitionLoopDetector {
     bool in_digits = false;
     for (char ch : raw) {
       const unsigned char uc = static_cast<unsigned char>(ch);
-      if (std::isdigit(uc)) {
+      if (uc >= '0' && uc <= '9') {
         if (!in_digits) {
           out.push_back('#');
           in_digits = true;
         }
       } else {
         in_digits = false;
-        out.push_back(static_cast<char>(std::tolower(uc)));
+        out.push_back((uc >= 'A' && uc <= 'Z') ? static_cast<char>(uc + ('a' - 'A')) : ch);
       }
     }
     return out;

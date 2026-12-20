@@ -483,9 +483,10 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
                               int64_t n_q, void* stream) {
     if constexpr (!kPattnSupportedG) return false;
     if (n_q <= 0) return true;
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
-        !pools.page_table || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
-        pools.v_q4 != nullptr || !pools.k_scale || !pools.v_scale)
+    if (!q || !attn || s.head_dim != HD || s.n_head_kv <= 0 || s.page_size <= 0 ||
+        s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || cap > (int64_t) NCM * CHUNK ||
+        !scratch || !ids || !steps || !pools.page_table || pools.k_q == nullptr || pools.v_q == nullptr ||
+        pools.k_q4 != nullptr || pools.v_q4 != nullptr || !pools.k_scale || !pools.v_scale)
         return false;
     const cudaStream_t st = (cudaStream_t) stream;
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
@@ -493,7 +494,7 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
     if (n_chunks > NCM) return false;   // a longer selection keeps the usual path
     // the scratch holds the blocks of one batch of queries (probabilities, rows, m and l of every chunk), evenly split
     const uint64_t per_q = (uint64_t) s.n_head_kv * (uint64_t) n_chunks * PS_BLK;
-    const int64_t max_batch = (int64_t) (scratch_floats / per_q);
+    const int64_t max_batch = std::min<int64_t>((int64_t) (scratch_floats / per_q), 65535);
     if (max_batch < 1) return false;
     const int64_t n_batches = (n_q + max_batch - 1) / max_batch;
     const int64_t batch = (n_q + n_batches - 1) / n_batches;

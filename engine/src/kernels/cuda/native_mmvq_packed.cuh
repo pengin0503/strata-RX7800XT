@@ -193,6 +193,10 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
 }
 
 struct Q8Packed { const int8_t* qs; const half* d; int n_in, n_out; };
+std::mutex& q8_packed_mutex() {
+    static std::mutex mu;
+    return mu;
+}
 std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
     static std::unordered_map<const void*, Q8Packed> registry;
     return registry;
@@ -230,46 +234,49 @@ bool q8_packed_shape(int n_in, int n_out) {
 }
 
 bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    auto& registry = q8_packed_registry();
-#if !defined(__HIPCC__)
-    if ((q8_sm60_on() || q8_inplace_on()) && !registry.empty()) {
+    Q8Packed entry{};
+    {
+        std::lock_guard<std::mutex> lk(q8_packed_mutex());
+        auto& registry = q8_packed_registry();
+        if (registry.empty()) return false;
         const auto found = registry.find(weights);
-        if (found != registry.end() && found->second.n_in == n_in && found->second.n_out == n_out) {
-            validate_pointer(x_q8_1);
-            validate_pointer(y);
-            validate_stream(stream);
-            // (the kernel takes at most q8sm60::MAX_COLS columns; a 9..16-row window is run in passes, each column bitwise
-            // the one-column result, as native_mmvq does for more than MAX_NCOLS)
-            bool all = true;
-            for (int j = 0; all && j < ncols; j += q8sm60::MAX_COLS) {
-                const int nj = ncols - j < q8sm60::MAX_COLS ? ncols - j : q8sm60::MAX_COLS;
-                all = q8sm60::launch(found->second.qs, found->second.d,
-                                     static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K),
-                                     y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, static_cast<cudaStream_t>(stream));
-            }
-            if (all) {
-                launch_check();
-                return true;
-            }
-            if (static_cast<const void*>(found->second.qs) == weights) {
-                std::fprintf(stderr, "strata q8 inplace: q8sm60 declined in-place tensor (%d x %d, ncols=%d)\n",
-                             n_out, n_in, ncols);
-                std::abort();
-            }
-            // a shape the Pascal kernel declines: the exact packed kernel only where it was measured, else the GGUF layout
-            if (!q8_packed_shape(n_in, n_out)) return false;
+        if (found == registry.end()) return false;
+        entry = found->second;
+    }
+#if !defined(__HIPCC__)
+    if ((q8_sm60_on() || q8_inplace_on()) && entry.n_in == n_in && entry.n_out == n_out) {
+        validate_shape(n_in, ncols, 32);
+        validate_pointer(x_q8_1);
+        validate_pointer(y);
+        validate_stream(stream);
+        // (the kernel takes at most q8sm60::MAX_COLS columns; a 9..16-row window is run in passes, each column bitwise
+        // the one-column result, as native_mmvq does for more than MAX_NCOLS)
+        bool all = true;
+        for (int j = 0; all && j < ncols; j += q8sm60::MAX_COLS) {
+            const int nj = ncols - j < q8sm60::MAX_COLS ? ncols - j : q8sm60::MAX_COLS;
+            all = q8sm60::launch(entry.qs, entry.d,
+                                 static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K),
+                                 y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, static_cast<cudaStream_t>(stream));
         }
+        if (all) {
+            launch_check();
+            return true;
+        }
+        if (static_cast<const void*>(entry.qs) == weights) {
+            std::fprintf(stderr, "strata q8 inplace: q8sm60 declined in-place tensor (%d x %d, ncols=%d)\n",
+                         n_out, n_in, ncols);
+            std::abort();
+        }
+        // a shape the Pascal kernel declines: the exact packed kernel only where it was measured, else the GGUF layout
+        if (!q8_packed_shape(n_in, n_out)) return false;
     }
 #endif
-    if (registry.empty()) return false;
-    const auto found = registry.find(weights);
-    if (found == registry.end()) return false;
-    const bool in_place = static_cast<const void*>(found->second.qs) == weights;
-    if (found->second.n_in != n_in || found->second.n_out != n_out) {
+    const bool in_place = static_cast<const void*>(entry.qs) == weights;
+    if (entry.n_in != n_in || entry.n_out != n_out) {
         if (in_place) {
             std::fprintf(stderr,
                          "strata q8 inplace: shape mismatch on in-place tensor (registered %d x %d, called %d x %d, ncols=%d)\n",
-                         found->second.n_out, found->second.n_in, n_out, n_in, ncols);
+                         entry.n_out, entry.n_in, n_out, n_in, ncols);
             std::abort();
         }
         return false;
@@ -282,24 +289,24 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ncols) {
-        case 1: q8_packed_launch<1>(found->second, x, y, s); break;
-        case 2: q8_packed_launch<2>(found->second, x, y, s); break;
-        case 3: q8_packed_launch<3>(found->second, x, y, s); break;
-        case 4: q8_packed_launch<4>(found->second, x, y, s); break;
-        case 5: q8_packed_launch<5>(found->second, x, y, s); break;
-        case 6: q8_packed_launch<6>(found->second, x, y, s); break;
-        case 7: q8_packed_launch<7>(found->second, x, y, s); break;
-        case 8: q8_packed_launch<8>(found->second, x, y, s); break;
+        case 1: q8_packed_launch<1>(entry, x, y, s); break;
+        case 2: q8_packed_launch<2>(entry, x, y, s); break;
+        case 3: q8_packed_launch<3>(entry, x, y, s); break;
+        case 4: q8_packed_launch<4>(entry, x, y, s); break;
+        case 5: q8_packed_launch<5>(entry, x, y, s); break;
+        case 6: q8_packed_launch<6>(entry, x, y, s); break;
+        case 7: q8_packed_launch<7>(entry, x, y, s); break;
+        case 8: q8_packed_launch<8>(entry, x, y, s); break;
 #if STRATA_VERIFY_MAX_T > 8
-        case 9: q8_packed_launch<9>(found->second, x, y, s); break;
-        case 10: q8_packed_launch<10>(found->second, x, y, s); break;
-        case 11: q8_packed_launch<11>(found->second, x, y, s); break;
-        case 12: q8_packed_launch<12>(found->second, x, y, s); break;
+        case 9: q8_packed_launch<9>(entry, x, y, s); break;
+        case 10: q8_packed_launch<10>(entry, x, y, s); break;
+        case 11: q8_packed_launch<11>(entry, x, y, s); break;
+        case 12: q8_packed_launch<12>(entry, x, y, s); break;
 #if STRATA_VERIFY_MAX_T > 12
-        case 13: q8_packed_launch<13>(found->second, x, y, s); break;
-        case 14: q8_packed_launch<14>(found->second, x, y, s); break;
-        case 15: q8_packed_launch<15>(found->second, x, y, s); break;
-        case 16: q8_packed_launch<16>(found->second, x, y, s); break;
+        case 13: q8_packed_launch<13>(entry, x, y, s); break;
+        case 14: q8_packed_launch<14>(entry, x, y, s); break;
+        case 15: q8_packed_launch<15>(entry, x, y, s); break;
+        case 16: q8_packed_launch<16>(entry, x, y, s); break;
 #endif
 #endif
         default: throw std::invalid_argument("native MMVQ requires 1 <= ncols <= MAX_NCOLS");
@@ -524,6 +531,10 @@ struct Q6Packed {
     bool swift_rows = false;
     bool swift_act_cache = false;
 };
+std::mutex& q6_packed_mutex() {
+    static std::mutex mu;
+    return mu;
+}
 std::unordered_map<const void*, Q6Packed>& q6_packed_registry() {
     static std::unordered_map<const void*, Q6Packed> registry;
     return registry;
@@ -536,6 +547,7 @@ std::atomic<unsigned> swift_q6_row_regs{0};
 bool has_swift_q6_rows(const void* weights, int type) {
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
     if (type == 14 && swift_q6_row_regs.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(q6_packed_mutex());
         const auto& registry = q6_packed_registry();
         const auto it = registry.find(weights);
         return it != registry.end() && it->second.swift_rows;
@@ -580,12 +592,17 @@ void q6_packed_launch(const Q6Packed& w, const Q81Block* x, float* y, cudaStream
 }
 
 bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    auto& registry = q6_packed_registry();
-    if (registry.empty()) return false;
-    const auto found = registry.find(weights);
-    if (found == registry.end()) return false;
-    const bool match = found->second.n_in == n_in && found->second.n_out == n_out;
-    if (found->second.swift_rows) {
+    Q6Packed entry{};
+    {
+        std::lock_guard<std::mutex> lk(q6_packed_mutex());
+        auto& registry = q6_packed_registry();
+        if (registry.empty()) return false;
+        const auto found = registry.find(weights);
+        if (found == registry.end()) return false;
+        entry = found->second;
+    }
+    const bool match = entry.n_in == n_in && entry.n_out == n_out;
+    if (entry.swift_rows) {
         if (!match) throw std::invalid_argument("Swift Q6 row-packed head dimension mismatch");
     } else if (!match || g_q6_bypass || (ncols > 1 && !g_multi_exact)) return false;
     validate_shape(n_in, ncols, 256);
@@ -595,24 +612,24 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ncols) {
-        case 1: q6_packed_launch<1>(found->second, x, y, s); break;
-        case 2: q6_packed_launch<2>(found->second, x, y, s); break;
-        case 3: q6_packed_launch<3>(found->second, x, y, s); break;
-        case 4: q6_packed_launch<4>(found->second, x, y, s); break;
-        case 5: q6_packed_launch<5>(found->second, x, y, s); break;
-        case 6: q6_packed_launch<6>(found->second, x, y, s); break;
-        case 7: q6_packed_launch<7>(found->second, x, y, s); break;
-        case 8: q6_packed_launch<8>(found->second, x, y, s); break;
+        case 1: q6_packed_launch<1>(entry, x, y, s); break;
+        case 2: q6_packed_launch<2>(entry, x, y, s); break;
+        case 3: q6_packed_launch<3>(entry, x, y, s); break;
+        case 4: q6_packed_launch<4>(entry, x, y, s); break;
+        case 5: q6_packed_launch<5>(entry, x, y, s); break;
+        case 6: q6_packed_launch<6>(entry, x, y, s); break;
+        case 7: q6_packed_launch<7>(entry, x, y, s); break;
+        case 8: q6_packed_launch<8>(entry, x, y, s); break;
 #if STRATA_VERIFY_MAX_T > 8
-        case 9: q6_packed_launch<9>(found->second, x, y, s); break;
-        case 10: q6_packed_launch<10>(found->second, x, y, s); break;
-        case 11: q6_packed_launch<11>(found->second, x, y, s); break;
-        case 12: q6_packed_launch<12>(found->second, x, y, s); break;
+        case 9: q6_packed_launch<9>(entry, x, y, s); break;
+        case 10: q6_packed_launch<10>(entry, x, y, s); break;
+        case 11: q6_packed_launch<11>(entry, x, y, s); break;
+        case 12: q6_packed_launch<12>(entry, x, y, s); break;
 #if STRATA_VERIFY_MAX_T > 12
-        case 13: q6_packed_launch<13>(found->second, x, y, s); break;
-        case 14: q6_packed_launch<14>(found->second, x, y, s); break;
-        case 15: q6_packed_launch<15>(found->second, x, y, s); break;
-        case 16: q6_packed_launch<16>(found->second, x, y, s); break;
+        case 13: q6_packed_launch<13>(entry, x, y, s); break;
+        case 14: q6_packed_launch<14>(entry, x, y, s); break;
+        case 15: q6_packed_launch<15>(entry, x, y, s); break;
+        case 16: q6_packed_launch<16>(entry, x, y, s); break;
 #endif
 #endif
         default: throw std::invalid_argument("native MMVQ requires 1 <= ncols <= MAX_NCOLS");
@@ -646,16 +663,20 @@ bool native_q8_0_inplace_eligible(int n_in, int n_out) {
 }
 
 bool native_q8_0_is_inplace(const void* weights) {
+    if (!weights) return false;
+    std::lock_guard<std::mutex> lk(q8_packed_mutex());
     auto& reg = q8_packed_registry();
-    if (reg.empty() || !weights) return false;
+    if (reg.empty()) return false;
     const auto it = reg.find(weights);
     return it != reg.end() && static_cast<const void*>(it->second.qs) == weights;
 }
 
 bool native_q8_0_packed_lookup(const void* gguf_weights, const int8_t** qs, const void** d_half,
                                int* n_in, int* n_out) {
+    if (!gguf_weights) return false;
+    std::lock_guard<std::mutex> lk(q8_packed_mutex());
     auto& reg = q8_packed_registry();
-    if (reg.empty() || !gguf_weights) return false;
+    if (reg.empty()) return false;
     const auto it = reg.find(gguf_weights);
     if (it == reg.end()) return false;
     if (qs) *qs = it->second.qs;
@@ -688,7 +709,10 @@ bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* wha
     return false;
 #else
     if (!q8_sm60_on() || !weights || !native_q8_0_packed_eligible(n_in, n_out)) return false;
-    if (q8_packed_registry().count(weights)) return true;
+    {
+        std::lock_guard<std::mutex> lk(q8_packed_mutex());
+        if (q8_packed_registry().count(weights)) return true;
+    }
     const std::size_t count = std::size_t(n_in / 32) * std::size_t(n_out);
     if (count == 0) return false;
     const std::size_t bytes = count * 34;
@@ -708,8 +732,11 @@ bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* wha
         std::fprintf(stderr, "strata q8 sm60: packing the %s failed; it keeps the GGUF layout\n", what);
         return false;
     }
-    q8_packed_registry()[weights] = Q8Packed{qs, d, n_in, n_out};
-    q8_sm60_owned()[weights] = packed;
+    {
+        std::lock_guard<std::mutex> lk(q8_packed_mutex());
+        q8_packed_registry()[weights] = Q8Packed{qs, d, n_in, n_out};
+        q8_sm60_owned()[weights] = packed;
+    }
     if (!quiet)
         std::fprintf(stderr, "strata q8 sm60: packed %s (%d x %d, %.0f MiB more VRAM)\n", what, n_out, n_in,
                      double(bytes) / 1048576.0);
@@ -720,12 +747,17 @@ bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* wha
 
 void native_q8_0_sm60_release(const void* weights) {
     if (!weights) return;
-    auto& owned = q8_sm60_owned();
-    const auto it = owned.find(weights);
-    if (it == owned.end()) return;
-    q8_packed_registry().erase(weights);
-    if (it->second) cudaFree(it->second);
-    owned.erase(it);
+    void* to_free = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(q8_packed_mutex());
+        auto& owned = q8_sm60_owned();
+        const auto it = owned.find(weights);
+        if (it == owned.end()) return;
+        q8_packed_registry().erase(weights);
+        to_free = it->second;
+        owned.erase(it);
+    }
+    if (to_free) cudaFree(to_free);
 }
 
 void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out) {
@@ -743,13 +775,20 @@ void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_o
 void native_q8_0_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out) {
     validate_pointer(gguf_weights);
     validate_pointer(packed);
+    if ((reinterpret_cast<std::uintptr_t>(packed) & 7u) != 0u)
+        throw std::invalid_argument("Q8_0 packed: packed buffer must be 8-byte aligned");
     if (!native_q8_0_packed_eligible(n_in, n_out)) throw std::invalid_argument("Q8_0 packed: ineligible shape");
     const auto* qs = static_cast<const int8_t*>(packed);
+    std::lock_guard<std::mutex> lk(q8_packed_mutex());
     q8_packed_registry()[gguf_weights] =
         Q8Packed{qs, reinterpret_cast<const half*>(qs + std::size_t(n_in) * n_out), n_in, n_out};
 }
 
-void native_q8_0_packed_unregister(const void* gguf_weights) { if (!gguf_weights) return; q8_packed_registry().erase(gguf_weights); }
+void native_q8_0_packed_unregister(const void* gguf_weights) {
+    if (!gguf_weights) return;
+    std::lock_guard<std::mutex> lk(q8_packed_mutex());
+    q8_packed_registry().erase(gguf_weights);
+}
 
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what) {
 #if defined(__HIPCC__)
@@ -757,10 +796,13 @@ bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const ch
     return false;
 #else
     if (!q8_sm60_on() || !weights || !native_q8_0_packed_eligible(n_in, n_out)) return false;
-    if (q8_packed_registry().count(weights)) return true;
+    {
+        std::lock_guard<std::mutex> lk(q8_packed_mutex());
+        if (q8_packed_registry().count(weights)) return true;
+    }
     // The GGUF blocks are gone afterwards, so only where q8_packed_mmvq can never fall back to the GGUF-layout kernels
     // (every column count fits the kernel's shared-memory planes) and its 16-byte weight loads stay aligned
-    if (q8sm60::smem_bytes(q8sm60::MAX_COLS, n_in) > q8sm60::MAX_SMEM || reinterpret_cast<std::uintptr_t>(weights) % 16 != 0)
+    if (q8sm60::smem_bytes(q8sm60::MAX_COLS, n_in) > q8sm60::device_max_smem() || reinterpret_cast<std::uintptr_t>(weights) % 16 != 0)
         return native_q8_0_sm60_pack(weights, n_in, n_out, what);
     const std::size_t bytes = std::size_t(n_in / 32) * std::size_t(n_out) * 34;   // both layouts: 34 bytes per 32
     std::vector<uint8_t> blocks(bytes), planes(bytes);
@@ -780,7 +822,10 @@ bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const ch
         return false;
     }
     native_q8_0_packed_register(weights, weights, n_in, n_out);
-    q8_sm60_owned()[weights] = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(q8_packed_mutex());
+        q8_sm60_owned()[weights] = nullptr;
+    }
     return true;   // the caller says what it packed
 #endif
 }
@@ -794,8 +839,12 @@ bool native_q6_k_packed_inplace_enabled() {
 }
 
 bool native_q6_k_pack_in_place(void* weights, int n_in, int n_out, const char* what) {
-    if (!weights || n_in <= 0 || n_in % 256 || n_in / 256 < WARPS * WARP / 32 || n_out < 2048) return false;
-    if (q6_packed_registry().count(weights)) return true;
+    if (!weights || (reinterpret_cast<std::uintptr_t>(weights) & 3u) != 0u ||
+        n_in <= 0 || n_in % 256 || n_in / 256 < WARPS * WARP / 32 || n_out < 2048) return false;
+    {
+        std::lock_guard<std::mutex> lk(q6_packed_mutex());
+        if (q6_packed_registry().count(weights)) return true;
+    }
     const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
     const std::size_t bytes = nb * sizeof(Q6KBlock);
     std::vector<Q6KBlock> host(nb);
@@ -814,14 +863,21 @@ bool native_q6_k_pack_in_place(void* weights, int n_in, int n_out, const char* w
         std::memcpy(packed.data() + o_d + b * 2, &host[b].d, 2);
     }
     if (cudaMemcpy(weights, packed.data(), total, cudaMemcpyHostToDevice) != cudaSuccess) {
-        cudaGetLastError();
+        (void) cudaGetLastError();
+        const bool restored = cudaMemcpy(weights, host.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata: STRATA_Q6_PACKED_INPLACE write failed for %s; %s\n", what,
+                     restored ? "restored GGUF layout" : "failed to restore GGUF layout");
         return false;
     }
     auto* base = static_cast<uint8_t*>(weights);
-    q6_packed_registry()[weights] = Q6Packed{weights, reinterpret_cast<const int*>(base),
-                                             reinterpret_cast<const int*>(base + o_qh),
-                                             reinterpret_cast<const int8_t*>(base + o_sc),
-                                             reinterpret_cast<const half*>(base + o_d), n_in, n_out};
+    {
+        std::lock_guard<std::mutex> lk(q6_packed_mutex());
+        q6_packed_registry()[weights] = Q6Packed{weights, reinterpret_cast<const int*>(base),
+                                                 reinterpret_cast<const int*>(base + o_qh),
+                                                 reinterpret_cast<const int8_t*>(base + o_sc),
+                                                 reinterpret_cast<const half*>(base + o_d), n_in, n_out};
+    }
     std::fprintf(stderr, "strata: STRATA_Q6_PACKED_INPLACE=1 packed the %s in place (%d x %d, +0.0 MiB VRAM, saved %.1f MiB)\n",
                  what, n_out, n_in, total / 1048576.0);
     return true;
@@ -829,7 +885,10 @@ bool native_q6_k_pack_in_place(void* weights, int n_in, int n_out, const char* w
 
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what) {
     if (!weights || n_in <= 0 || n_in % 256 || n_in / 256 < WARPS * WARP / 32 || n_out < 2048) return false;
-    if (q6_packed_registry().count(weights)) return true;
+    {
+        std::lock_guard<std::mutex> lk(q6_packed_mutex());
+        if (q6_packed_registry().count(weights)) return true;
+    }
     const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
     const std::size_t bytes = nb * sizeof(Q6KBlock);
     std::vector<Q6KBlock> host(nb);
@@ -852,10 +911,13 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
         cudaFree(dev); cudaGetLastError(); return false;
     }
     auto* base = static_cast<uint8_t*>(dev);
-    q6_packed_registry()[weights] = Q6Packed{dev, reinterpret_cast<const int*>(base),
-                                             reinterpret_cast<const int*>(base + o_qh),
-                                             reinterpret_cast<const int8_t*>(base + o_sc),
-                                             reinterpret_cast<const half*>(base + o_d), n_in, n_out};
+    {
+        std::lock_guard<std::mutex> lk(q6_packed_mutex());
+        q6_packed_registry()[weights] = Q6Packed{dev, reinterpret_cast<const int*>(base),
+                                                 reinterpret_cast<const int*>(base + o_qh),
+                                                 reinterpret_cast<const int8_t*>(base + o_sc),
+                                                 reinterpret_cast<const half*>(base + o_d), n_in, n_out};
+    }
     std::fprintf(stderr, "strata: STRATA_Q6_PACKED=1 packed the %s (%d x %d, +%.1f MiB)\n", what, n_out, n_in,
                  total / 1048576.0);
     // STRATA_Q6P_SELFTEST=1: bitwise check against the GGUF-layout kernels (1..4 columns) and paired timings
@@ -902,8 +964,8 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
             native_q6_k_mmvq(weights, dx, (float*) ya, n_in, n_out, nc, s);
             g_q6_bypass = false;
             native_q6_k_mmvq(weights, dx, (float*) yb, n_in, n_out, nc, s);
-            mmvq_stream_sync(s);
-            if (cudaMemcpy(a.data(), ya, std::size_t(nc) * n_out * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            if (mmvq_stream_sync(s) != cudaSuccess ||
+                cudaMemcpy(a.data(), ya, std::size_t(nc) * n_out * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
                 cudaMemcpy(c.data(), yb, std::size_t(nc) * n_out * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
                 (void) cudaGetLastError();
                 same = false;
@@ -917,11 +979,17 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
                 for (int pass = 0; pass < 2; ++pass) {
                     const bool cand = (pass == 0) == (k % 2 == 1);
                     g_q6_bypass = !cand;
-                    cudaEventRecord(e0, s);
-                    for (int it = 0; it < 5; ++it) native_q6_k_mmvq(weights, dx, (float*) (cand ? yb : ya), n_in, n_out, nc, s);
-                    cudaEventRecord(e1, s);
-                    mmvq_event_sync(e1);
-                    float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+                    float ms = 0;
+                    if (cudaEventRecord(e0, s) == cudaSuccess) {
+                        for (int it = 0; it < 5; ++it) native_q6_k_mmvq(weights, dx, (float*) (cand ? yb : ya), n_in, n_out, nc, s);
+                        if (cudaEventRecord(e1, s) != cudaSuccess || mmvq_event_sync(e1) != cudaSuccess ||
+                            cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            ms = 0;
+                        }
+                    } else {
+                        (void) cudaGetLastError();
+                    }
                     (cand ? tc : tb).push_back(ms * 1000.0f / 5);
                 }
             }
@@ -938,11 +1006,17 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
                 for (int nc : {1, 2, 4}) {
                     std::vector<float> tc;
                     for (int k = 0; k < 7; ++k) {
-                        cudaEventRecord(e0, s);
-                        for (int it = 0; it < 5; ++it) native_q6_k_mmvq(weights, dx, (float*) yb, n_in, n_out, nc, s);
-                        cudaEventRecord(e1, s);
-                        mmvq_event_sync(e1);
-                        float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+                        float ms = 0;
+                        if (cudaEventRecord(e0, s) == cudaSuccess) {
+                            for (int it = 0; it < 5; ++it) native_q6_k_mmvq(weights, dx, (float*) yb, n_in, n_out, nc, s);
+                            if (cudaEventRecord(e1, s) != cudaSuccess || mmvq_event_sync(e1) != cudaSuccess ||
+                                cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                ms = 0;
+                            }
+                        } else {
+                            (void) cudaGetLastError();
+                        }
                         tc.push_back(ms * 1000.0f / 5);
                     }
                     std::sort(tc.begin(), tc.end());
@@ -1009,9 +1083,12 @@ SwiftQ6Pack native_swift_q6_pack_rows(void* weights, int n_in, int n_out, bool a
     if (!weights || (reinterpret_cast<uintptr_t>(weights) & 15u) ||
         !swift_q6_pack::shape(n_in, n_out) || !g_multi_exact) return SwiftQ6Pack::Unavailable;
     if (!swift_q6_is_gfx1101_wave32()) return SwiftQ6Pack::Unavailable;
-    auto& registry = q6_packed_registry();
-    if (auto it = registry.find(weights); it != registry.end()) {
-        return it->second.swift_rows ? SwiftQ6Pack::Ready : SwiftQ6Pack::Unavailable;
+    {
+        std::lock_guard<std::mutex> lk(q6_packed_mutex());
+        auto& registry = q6_packed_registry();
+        if (auto it = registry.find(weights); it != registry.end()) {
+            return it->second.swift_rows ? SwiftQ6Pack::Ready : SwiftQ6Pack::Unavailable;
+        }
     }
     cudaStream_t stream = nullptr;
     if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
@@ -1022,7 +1099,8 @@ SwiftQ6Pack native_swift_q6_pack_rows(void* weights, int n_in, int n_out, bool a
     // Allocate the dispatch record before touching device bytes. A bad_alloc
     // here can safely fall back to the unchanged loader.
     try {
-        registry.emplace(weights, Q6Packed{weights, reinterpret_cast<const int*>(base),
+        std::lock_guard<std::mutex> lk(q6_packed_mutex());
+        q6_packed_registry().emplace(weights, Q6Packed{weights, reinterpret_cast<const int*>(base),
             reinterpret_cast<const int*>(base + swift_q6_pack::qh_byte),
             reinterpret_cast<const int8_t*>(base + swift_q6_pack::scale_byte),
             reinterpret_cast<const half*>(base + swift_q6_pack::d_byte), n_in, n_out, true, act_cache});
@@ -1032,7 +1110,10 @@ SwiftQ6Pack native_swift_q6_pack_rows(void* weights, int n_in, int n_out, bool a
     }
     const int pack_blocks = n_out / swift_pack_rows_per_block;
     if (pack_blocks <= 0) {
-        registry.erase(weights);
+        {
+            std::lock_guard<std::mutex> lk(q6_packed_mutex());
+            q6_packed_registry().erase(weights);
+        }
         (void)cudaStreamDestroy(stream);
         return SwiftQ6Pack::Unavailable;
     }
@@ -1042,12 +1123,16 @@ SwiftQ6Pack native_swift_q6_pack_rows(void* weights, int n_in, int n_out, bool a
     const bool complete = submitted && (mmvq_stream_sync(stream) == cudaSuccess);
     (void)cudaStreamDestroy(stream);
     if (!submitted || !complete) {
-        registry.erase(weights);
+        std::lock_guard<std::mutex> lk(q6_packed_mutex());
+        q6_packed_registry().erase(weights);
         return SwiftQ6Pack::Failure;  // never fall back to a possibly overwritten GGUF row
     }
     // No caller dispatches this view during initialization. Publish only
     // after the contents and dispatch record are both ready.
-    swift_q6_row_regs.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(q6_packed_mutex());
+        swift_q6_row_regs.fetch_add(1, std::memory_order_release);
+    }
     std::fprintf(stderr, "strata native head: Swift Q6_K row-pack completed gfx1101\n");
     if (act_cache)
         std::fprintf(stderr, "strata native head: Swift Q6_K row-pack activation tile enabled for T=1\n");
@@ -1060,12 +1145,17 @@ SwiftQ6Pack native_swift_q6_pack_rows(void* weights, int n_in, int n_out, bool a
 
 void native_q6_k_unpack(const void* weights) {
     if (!weights) return;
-    auto& registry = q6_packed_registry();
-    const auto found = registry.find(weights);
-    if (found == registry.end()) return;
-    if (found->second.base != weights) cudaFree(found->second.base);
+    void* to_free = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(q6_packed_mutex());
+        auto& registry = q6_packed_registry();
+        const auto found = registry.find(weights);
+        if (found == registry.end()) return;
+        if (found->second.base != weights) to_free = found->second.base;
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-    if (found->second.swift_rows) swift_q6_row_regs.fetch_sub(1, std::memory_order_release);
+        if (found->second.swift_rows) swift_q6_row_regs.fetch_sub(1, std::memory_order_release);
 #endif
-    registry.erase(found);
+        registry.erase(found);
+    }
+    if (to_free) cudaFree(to_free);
 }

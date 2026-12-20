@@ -1174,7 +1174,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
     const bool split = gdn_split_env();
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v <= 0 || h_v % h_k || n_tok < 1 ||
-        n_tok > (split ? kVerifyMaxT : kVerifyLongT)) {
+        t_out_begin < 0 || n_tok > (split ? kVerifyMaxT : kVerifyLongT)) {
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
     }

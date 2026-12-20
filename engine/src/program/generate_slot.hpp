@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cmath>
+#include <cstdint>
+
 #include "strata/core/phase_sampling.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -50,7 +53,7 @@ struct SlotSampling {
 private:
     void set_temperature() noexcept {
         params.temperature = phase.effective_temp(params.temperature);
-        params.greedy = params.temperature <= 0.0f;
+        params.greedy = !std::isfinite(params.temperature) || params.temperature <= 0.0f;
     }
 };
 

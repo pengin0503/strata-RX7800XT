@@ -27,6 +27,8 @@
 // SOFTWARE.
 #pragma once
 
+#include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 
@@ -64,7 +66,13 @@ inline bool requested() {
 /// STRATA_PF_F16_BN=64|128 forces one.
 inline int pick_bn(int64_t n, int n_expert) {
     const char* v = std::getenv("STRATA_PF_F16_BN");
-    const int t = v ? std::atoi(v) : 0;
+    int t = 0;
+    if (v != nullptr && v[0] != '\0') {
+        errno = 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (errno != ERANGE && end != v && *end == '\0' && parsed >= INT_MIN && parsed <= INT_MAX) t = (int) parsed;
+    }
     const int forced = (t == kTileRows || t == 2 * kTileRows) ? t : 0;
     if (forced) return forced;
     return (double) n / (n_expert > 0 ? n_expert : 1) >= kTileRows ? 2 * kTileRows : kTileRows;
@@ -285,7 +293,8 @@ __device__ __forceinline__ void down_epilogue(const v8f (&acc)[BN / 16], uint8_t
         for (int q = 0; q < 8; ++q) {
             const int flat = q * 32 + lane, t = j * 16 + (flat >> 4);
             if constexpr (D16) {
-                const float v = fminf(fmaxf(tile[flat], -65504.0f), 65504.0f);
+                const float raw = tile[flat];
+                const float v = isnan(raw) ? raw : fminf(fmaxf(raw, -65504.0f), 65504.0f);
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
                 const float nx = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xF, 0xF, false));
 #else

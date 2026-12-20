@@ -334,44 +334,75 @@ struct BuiltinMtpWeights {
     if (cfg.n_routed_experts == 0U || cfg.moe_top_k == 0U || cfg.moe_expert_dim == 0U) {
       return fail("Invalid MTP MoE expert geometry.");
     }
+    if (!std::isfinite(cfg.rms_eps) || cfg.rms_eps <= 0.0f) {
+      return fail("Invalid MTP config: rms_eps must be finite and > 0.");
+    }
+    if (!std::isfinite(cfg.rope_theta) || cfg.rope_theta <= 0.0f) {
+      return fail("Invalid MTP config: rope_theta must be finite and > 0.");
+    }
+    if (!std::isfinite(cfg.moe_routed_scale)) {
+      return fail("Invalid MTP config: moe_routed_scale must be finite.");
+    }
+
+    auto checked_mul = [](size_t a, size_t b, size_t& out) -> bool {
+      if (a != 0U && b > std::numeric_limits<size_t>::max() / a) return false;
+      out = a * b;
+      return true;
+    };
 
     const size_t dim = cfg.dim;
     const size_t vocab = cfg.vocab_size;
-    const size_t q_dim = static_cast<size_t>(cfg.n_heads) * cfg.head_dim;
-    const size_t kv_dim = static_cast<size_t>(cfg.n_kv_heads) * cfg.head_dim;
+    size_t q_dim = 0U, kv_dim = 0U, vocab_dim = 0U, two_dim = 0U, eh_proj_sz = 0U;
+    size_t q_dim_dim = 0U, kv_dim_dim = 0U, n_exp_dim = 0U, exp_plane = 0U, exp_total = 0U;
     const size_t n_exp = cfg.n_routed_experts;
     const size_t exp_dim = cfg.moe_expert_dim;
+    if (!checked_mul(static_cast<size_t>(cfg.n_heads), cfg.head_dim, q_dim) ||
+        !checked_mul(static_cast<size_t>(cfg.n_kv_heads), cfg.head_dim, kv_dim) ||
+        !checked_mul(vocab, dim, vocab_dim) ||
+        !checked_mul(2U, dim, two_dim) ||
+        !checked_mul(dim, two_dim, eh_proj_sz) ||
+        !checked_mul(q_dim, dim, q_dim_dim) ||
+        !checked_mul(kv_dim, dim, kv_dim_dim) ||
+        !checked_mul(n_exp, dim, n_exp_dim) ||
+        !checked_mul(n_exp, exp_dim, exp_plane) ||
+        !checked_mul(exp_plane, dim, exp_total)) {
+      return fail("MTP weight tensor dimensions overflow size_t.");
+    }
 
-    if (tok_embd.size() != vocab * dim) return fail("tok_embd size mismatch.");
-    if (output.size() != vocab * dim) return fail("output lm_head size mismatch.");
+    if (tok_embd.size() != vocab_dim) return fail("tok_embd size mismatch.");
+    if (output.size() != vocab_dim) return fail("output lm_head size mismatch.");
     if (nextn_enorm.size() != dim) return fail("nextn.enorm size mismatch.");
     if (nextn_hnorm.size() != dim) return fail("nextn.hnorm size mismatch.");
-    if (nextn_eh_proj.size() != dim * 2U * dim) return fail("nextn.eh_proj size mismatch.");
+    if (nextn_eh_proj.size() != eh_proj_sz) return fail("nextn.eh_proj size mismatch.");
     if (nextn_shared_head_norm.size() != dim) return fail("nextn.shared_head_norm size mismatch.");
 
     if (attn_norm.size() != dim) return fail("attn_norm size mismatch.");
-    if (attn_q.size() != q_dim * dim) return fail("attn_q size mismatch.");
-    if (attn_k.size() != kv_dim * dim) return fail("attn_k size mismatch.");
-    if (attn_v.size() != kv_dim * dim) return fail("attn_v size mismatch.");
-    if (attn_output.size() != dim * q_dim) return fail("attn_output size mismatch.");
+    if (attn_q.size() != q_dim_dim) return fail("attn_q size mismatch.");
+    if (attn_k.size() != kv_dim_dim) return fail("attn_k size mismatch.");
+    if (attn_v.size() != kv_dim_dim) return fail("attn_v size mismatch.");
+    if (attn_output.size() != q_dim_dim) return fail("attn_output size mismatch.");
 
     if (ffn_norm.size() != dim) return fail("ffn_norm size mismatch.");
-    if (ffn_gate_inp.size() != n_exp * dim) return fail("ffn_gate_inp size mismatch.");
+    if (ffn_gate_inp.size() != n_exp_dim) return fail("ffn_gate_inp size mismatch.");
     if (!ffn_router_bias.empty() && ffn_router_bias.size() != n_exp) {
       return fail("ffn_router_bias size mismatch.");
     }
-    if (!ffn_gate_exps.empty() && ffn_gate_exps.size() != n_exp * exp_dim * dim) {
+    if (!ffn_gate_exps.empty() && ffn_gate_exps.size() != exp_total) {
       return fail("ffn_gate_exps size mismatch.");
     }
-    if (ffn_up_exps.size() != n_exp * exp_dim * dim) return fail("ffn_up_exps size mismatch.");
-    if (ffn_down_exps.size() != n_exp * dim * exp_dim) return fail("ffn_down_exps size mismatch.");
+    if (ffn_up_exps.size() != exp_total) return fail("ffn_up_exps size mismatch.");
+    if (ffn_down_exps.size() != exp_total) return fail("ffn_down_exps size mismatch.");
 
     if (cfg.moe_shared_dim > 0U) {
       const size_t sh = cfg.moe_shared_dim;
-      if (ffn_up_shexp.size() != sh * dim || ffn_down_shexp.size() != dim * sh) {
+      size_t sh_dim = 0U;
+      if (!checked_mul(sh, dim, sh_dim)) {
+        return fail("Shared expert weights dimensions overflow size_t.");
+      }
+      if (ffn_up_shexp.size() != sh_dim || ffn_down_shexp.size() != sh_dim) {
         return fail("Shared expert weights size mismatch.");
       }
-      if (!ffn_gate_shexp.empty() && ffn_gate_shexp.size() != sh * dim) {
+      if (!ffn_gate_shexp.empty() && ffn_gate_shexp.size() != sh_dim) {
         return fail("Shared expert gate weights size mismatch.");
       }
     }
@@ -555,9 +586,15 @@ class BuiltinMtpDrafter {
     }
 
     if (target_mode == MtpSourceMode::SeparateGguf) {
+      auto has_all_four = [&](const std::string& pfx) -> bool {
+        return separate_gguf->contains(pfx + "nextn.eh_proj.weight") &&
+               separate_gguf->contains(pfx + "nextn.enorm.weight") &&
+               separate_gguf->contains(pfx + "nextn.hnorm.weight") &&
+               separate_gguf->contains(pfx + "nextn.shared_head_norm.weight");
+      };
       std::string prefix = "blk.0.";
-      if (!separate_gguf->contains("blk.0.nextn.eh_proj.weight")) {
-        if (separate_gguf->contains("nextn.eh_proj.weight")) {
+      if (!has_all_four(prefix)) {
+        if (has_all_four("")) {
           prefix = "";
         } else {
           prefix = "blk." + std::to_string(cfg_.il) + ".";
@@ -565,6 +602,7 @@ class BuiltinMtpDrafter {
       }
       if (!detail::load_mtp_layer_from_table(*separate_gguf, main_gguf, prefix, cfg_, weights_,
                                              out_error)) {
+        reset_state();
         source_mode_ = MtpSourceMode::Disabled;
         loaded_ = false;
         return false;
@@ -578,6 +616,7 @@ class BuiltinMtpDrafter {
     const std::string prefix = "blk." + std::to_string(cfg_.il) + ".";
     if (!detail::load_mtp_layer_from_table(main_gguf, main_gguf, prefix, cfg_, weights_,
                                            out_error)) {
+      reset_state();
       source_mode_ = MtpSourceMode::Disabled;
       loaded_ = false;
       return false;
@@ -671,14 +710,17 @@ class BuiltinMtpDrafter {
     detail::apply_rope_inplace_mtp(k.data(), cfg_.n_kv_heads, cfg_.head_dim, pos, cfg_.rope_theta);
 
     // Update MTP layer KV cache at `pos` (truncate any stale speculative tail >= pos)
+    if (pos >= kMaxPositionEmbeddings || pos > k_cache_.size()) {
+      res.ok = false;
+      res.error = "MTP position out of bounds or non-contiguous with KV cache.";
+      return res;
+    }
     if (pos < k_cache_.size()) {
       k_cache_.resize(pos);
       v_cache_.resize(pos);
     }
-    while (k_cache_.size() < pos) {
-      k_cache_.emplace_back(kv_dim, 0.0f);
-      v_cache_.emplace_back(kv_dim, 0.0f);
-    }
+    k_cache_.reserve(k_cache_.size() + 1U);
+    v_cache_.reserve(v_cache_.size() + 1U);
     k_cache_.push_back(std::move(k));
     v_cache_.push_back(std::move(v));
 
@@ -903,6 +945,12 @@ class BuiltinMtpDrafter {
     }
 
     const uint32_t k = std::clamp(requested_k, kMtpMinDraftK, kMtpMaxDraftK);
+    if (static_cast<uint64_t>(start_pos) + static_cast<uint64_t>(k) >
+        static_cast<uint64_t>(kMaxPositionEmbeddings)) {
+      rollout.ok = false;
+      rollout.error = "MTP draft rollout exceeds max position embeddings.";
+      return rollout;
+    }
     rollout.mtp_active = true;
     rollout.draft_tokens.reserve(k);
     rollout.draft_logits.reserve(k);
@@ -980,6 +1028,11 @@ class BuiltinMtpDrafter {
       outcome.verify.all_accepted = false;
       outcome.verify.first_rejected_index = -1;
       outcome.verify.bonus_or_correction_token = tok;
+      if (base_pos >= kMaxPositionEmbeddings) {
+        outcome.ok = false;
+        outcome.error = "MTP base_pos exceeds max position embeddings.";
+        return outcome;
+      }
       outcome.verify.emitted_tokens = {tok};
       outcome.committed_kv_len = base_pos + 1U;
       outcome.next_draft_k = controller ? controller->current_draft_k() : 0U;
@@ -998,6 +1051,13 @@ class BuiltinMtpDrafter {
     }
 
     // Roll back MTP KV cache for any rejected speculative draft positions
+    if (static_cast<uint64_t>(base_pos) + static_cast<uint64_t>(outcome.verify.num_accepted) >
+        static_cast<uint64_t>(kMaxPositionEmbeddings)) {
+      outcome.ok = false;
+      outcome.error = "MTP committed KV length exceeds max position embeddings.";
+      truncate_kv(base_pos);
+      return outcome;
+    }
     const uint32_t accepted_kv_len = base_pos + outcome.verify.num_accepted;
     truncate_kv(accepted_kv_len);
     outcome.committed_kv_len = accepted_kv_len;

@@ -329,7 +329,10 @@ inline uint32_t ink_sm120_arch_parts(int family) {
     }
 }
 
-inline int ink_sm120_vram_gib(uint64_t bytes) { return (int)((bytes + (512ull << 20)) >> 30); }
+inline int ink_sm120_vram_gib(uint64_t bytes) {
+    const uint64_t gib = (bytes >> 30) + (((bytes & ((1ull << 30) - 1ull)) >= (512ull << 20)) ? 1ull : 0ull);
+    return (gib > 2147483647ull) ? 2147483647 : static_cast<int>(gib);
+}
 
 // The first row whose name, SM window and VRAM window all match. nullptr when no row matches (an unknown cc 12.0 card).
 inline const Sm120Row* ink_sm120_match(const Sm120Dev& d) {
@@ -374,13 +377,35 @@ struct Sm120Decision {
     std::string note;                 // one line for stderr, empty when there is nothing to say
 };
 
+inline int ink_sm120_parse_tri(const char* v) noexcept {
+    if (!v || !*v) return -1;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    const char* end = v;
+    while (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') ++end;
+    const size_t len = static_cast<size_t>(end - v);
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (len == 0 || *end != '\0') return -1;
+    auto eq_ci = [v, len](const char* lit) noexcept -> bool {
+        size_t i = 0;
+        for (; i < len && lit[i] != '\0'; ++i) {
+            char c = v[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != lit[i]) return false;
+        }
+        return i == len && lit[i] == '\0';
+    };
+    if (eq_ci("0") || eq_ci("false") || eq_ci("no") || eq_ci("off")) return 0;
+    if (eq_ci("1") || eq_ci("true") || eq_ci("yes") || eq_ci("on")) return 1;
+    return -1;
+}
+
 template <class Getenv>
 inline bool ink_sm120_flag(Getenv&& get, const char* name, const char* alias, int* tri) {
     const char* v = get(name);
     if ((!v || !*v) && alias) v = get(alias);
-    if (!v || !*v) { *tri = -1; return false; }
-    *tri = (v[0] == '0') ? 0 : 1;
-    return true;
+    const int parsed = ink_sm120_parse_tri(v);
+    *tri = parsed;
+    return parsed >= 0;
 }
 
 struct Sm120PartName { Sm120Part bit; const char* name; const char* alias; };
@@ -430,7 +455,7 @@ inline Sm120Decision ink_sm120_decide(const Sm120Dev& dev, Getenv&& env_get) {
         // the names are read with env_get("STRATA_...") calls so that tools/settings_register.py finds them (the register lists every setting the engine reads)
         auto flag_of = [](const char* a, const char* b, const char* c) -> int {
             const char* v = (a && *a) ? a : ((b && *b) ? b : ((c && *c) ? c : nullptr));
-            return v ? ((v[0] == '0') ? 0 : 1) : -1;
+            return ink_sm120_parse_tri(v);
         };
         master = flag_of(env_get("STRATA_INK_SM120"), env_get("STRATA_INK_RTX5090"), env_get("STRATA_INK_RTX5060TI"));
         exact = flag_of(env_get("STRATA_INK_SM120_EXACT"), env_get("STRATA_INK_RTX5090_EXACT"), env_get("STRATA_INK_RTX5060TI_EXACT"));
@@ -497,7 +522,7 @@ inline Sm120Decision ink_sm120_decide(const Sm120Dev& dev, Getenv&& env_get) {
         if (part_on == 0) return out;
         row = ink_sm120_row_by_id("5090");
         out.row = row;
-        out.mode = Sm120Decision::Fast;
+        out.mode = (exact == 1) ? Sm120Decision::Exact : Sm120Decision::Fast;
         out.parts = ink_sm120_compact_subparts(part_on & ~part_off, part_on | part_off) & ink_sm120_arch_parts(ink_sm120_family(dev));
         out.forced_on = part_on & ink_sm120_arch_parts(ink_sm120_family(dev));
         return out;
@@ -546,6 +571,7 @@ inline Sm120Decision ink_sm120_decide(const Sm120Dev& dev, Getenv&& env_get) {
 }
 
 inline int ink_sm120_moe_range(const Sm120Row& r, int M) {
+    if (r.n_moe <= 0) return 0;
     for (int i = 0; i < r.n_moe; ++i) if (M <= r.moe[i].m_max) return i;
     return r.n_moe - 1;
 }

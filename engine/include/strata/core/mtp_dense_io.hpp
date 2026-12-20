@@ -55,7 +55,7 @@ inline bool read_expert_index(std::istream& in, ExpertIndex& out, std::string& e
     }
     if (in.bad() || !in.eof()) { err = "mtp: reading experts.txt failed"; return false; }
     if ((next.format == "native" && (next.gu < 0 || next.down < 0)) ||
-        (next.format.empty() && (next.gu >= 0 || next.down >= 0))) {
+        ((next.format.empty() || next.format == "s2") && (next.gu >= 0 || next.down >= 0))) {
         err = "mtp: incomplete native format/gu_type/d_type in experts.txt";
         return false;
     }
@@ -188,12 +188,11 @@ public:
                         ::fseeko(in_, (off_t) range.source, SEEK_SET)) return false;
 #endif
                 }
-                n = std::min(n, range.bytes - used_);
+                n = (std::min)(n, range.bytes - used_);
                 if (!n) return false;
-                used_ += n;
-                if (used_ == range.bytes) { ++span_; used_ = 0; }
             }
-            left -= n;
+            const size_t chunk_n = n;
+            left -= chunk_n;
             while (n) {
                 errno = 0;
                 const size_t got = std::fread(dst, 1, n, in_);
@@ -201,6 +200,11 @@ public:
                 if (!n) break;
                 if (std::ferror(in_) && errno == EINTR) { std::clearerr(in_); continue; }
                 return false;
+            }
+            if (ranges_) {
+                const auto& range = ranges_->spans[span_];
+                used_ += chunk_n;
+                if (used_ == range.bytes) { ++span_; used_ = 0; }
             }
         }
         return true;
@@ -220,17 +224,24 @@ bool upload_pair(FILE* in, size_t bytes, uint8_t* stage, size_t cap,
     Reader reader(in, ranges);
     const char* failure = nullptr;
     int slot = 0;
-    for (size_t off = 0; off < bytes; slot ^= 1) {
-        const size_t left = bytes - off, n = std::min(cap, left);
-        if (off >= cap * 2 && !wait(slot)) { failure = " upload sync failed"; break; }
-        auto* buf = stage + slot * cap;
-        if (!reader.read(buf, n)) { failure = " is truncated or unreadable"; break; }
-        if (!push(slot, buf, off, n, left > 2 * cap)) { failure = " upload failed"; break; }
-        off += n;
+    bool drained = false;
+    try {
+        for (size_t off = 0; off < bytes; slot ^= 1) {
+            const size_t left = bytes - off, n = (std::min)(cap, left);
+            if (off >= cap * 2 && !wait(slot)) { failure = " upload sync failed"; break; }
+            auto* buf = stage + slot * cap;
+            if (!reader.read(buf, n)) { failure = " is truncated or unreadable"; break; }
+            if (!push(slot, buf, off, n, left > 2 * cap)) { failure = " upload failed"; break; }
+            off += n;
+        }
+    } catch (...) {
+        if (!drained) { drained = true; (void) drain(); }
+        throw;
     }
+    drained = true;
     if (!drain() && !failure) failure = " upload sync failed";
     if (!failure) return true;
-    err = std::string("mtp: ") + label + failure;
+    err = std::string("mtp: ") + (label ? label : "dense.bin") + failure;
     return false;
 }
 
@@ -244,12 +255,12 @@ bool read_chunks(FILE* in, size_t bytes, void* kept, Upload&& upload, std::strin
         err = "mtp: invalid dense.bin read";
         return false;
     }
-    const size_t cap = kept ? bytes : std::min(bytes, window_bytes);
+    const size_t cap = kept ? bytes : (std::min)(bytes, window_bytes);
     std::unique_ptr<uint8_t[]> stage(kept ? nullptr : new uint8_t[cap]);  // fread overwrites every uploaded byte
     auto* buf = kept ? static_cast<uint8_t*>(kept) : stage.get();
     Reader reader(in, ranges);
     for (size_t off = 0; off < bytes;) {
-        const size_t n = std::min(cap, bytes - off);
+        const size_t n = (std::min)(cap, bytes - off);
         if (!reader.read(buf, n)) {
             err = "mtp: dense.bin is truncated or unreadable";
             return false;

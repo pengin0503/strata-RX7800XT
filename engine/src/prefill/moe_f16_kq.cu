@@ -34,6 +34,7 @@
 #include "strata/quant/types.hpp"   // the type ids (GGUF's numbers, the same as ggml's): Strata's own table, no ggml.h
 
 #include <algorithm>
+#include <climits>
 
 namespace strata::prefill::fused::f16kq {
 namespace {
@@ -340,7 +341,8 @@ bool covers_down(int d_type) { return d_type == (int) strata::quant::Type::Q5_1;
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n,
              int n_expert, int64_t work_bound, const uint8_t* act, const int32_t* src, uint8_t* out, cudaStream_t s) {
     if (work_bound <= 0 || n <= 0) return;
-    const unsigned grid = (unsigned) std::max<int64_t>(1, work_bound * GU_NFB);
+    const int64_t grid_i64 = work_bound > (int64_t) UINT_MAX / GU_NFB ? (int64_t) UINT_MAX : work_bound * GU_NFB;
+    const unsigned grid = (unsigned) std::max<int64_t>(1, grid_i64);
     const bool q5k = g.gu_type == T_Q5_K;
     if (pick_bn(n, n_expert) == 2 * kTileRows) launch_gu<2 * kTileRows>(grid, q5k, b, g, ts, tiles, off, act, src, out, s);
     else launch_gu<kTileRows>(grid, q5k, b, g, ts, tiles, off, act, src, out, s);
@@ -349,7 +351,8 @@ void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2*
 void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n, int n_expert,
           int64_t work_bound, const uint8_t* h, float* dm, cudaStream_t s, bool d16) {
     if (work_bound <= 0 || n <= 0) return;
-    const unsigned grid = (unsigned) std::max<int64_t>(1, work_bound * D_NFB);
+    const int64_t grid_i64 = work_bound > (int64_t) UINT_MAX / D_NFB ? (int64_t) UINT_MAX : work_bound * D_NFB;
+    const unsigned grid = (unsigned) std::max<int64_t>(1, grid_i64);
     if (pick_bn(n, n_expert) == 2 * kTileRows) launch_down<2 * kTileRows>(grid, d16, b, g, ts, tiles, off, h, dm, s);
     else launch_down<kTileRows>(grid, d16, b, g, ts, tiles, off, h, dm, s);
 }

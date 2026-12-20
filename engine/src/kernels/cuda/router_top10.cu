@@ -1162,6 +1162,16 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         if (k2 > n_expert) k2 = n_expert;
         const int threads = router_threads(n_expert);
         const size_t smem = router_smem_bytes(n_expert);
+        constexpr size_t kMaxRouterDynSmem =
+#if defined(__HIPCC__)
+            kGfx1101MaxLdsBytes - kRouterStaticLdsBytes;
+#else
+            49152u - kRouterStaticLdsBytes;
+#endif
+        if (smem > kMaxRouterDynSmem) {
+            std::fprintf(stderr, "router_decoupled: dynamic smem %zu exceeds limit %zu\n", smem, kMaxRouterDynSmem);
+            std::exit(1);
+        }
         router_decoupled_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
             logits, n_tokens, n_expert, k, k1, k2, ids, weights);
         check_launch("router_decoupled", stream);
@@ -1185,6 +1195,16 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
     }
     const int threads = router_threads(n_expert);
     const size_t smem = router_smem_bytes(n_expert);
+    constexpr size_t kMaxRouterDynSmem =
+#if defined(__HIPCC__)
+        kGfx1101MaxLdsBytes - kRouterStaticLdsBytes;
+#else
+        49152u - kRouterStaticLdsBytes;
+#endif
+    if (smem > kMaxRouterDynSmem) {
+        std::fprintf(stderr, "router_top10: dynamic smem %zu exceeds limit %zu\n", smem, kMaxRouterDynSmem);
+        std::exit(1);
+    }
     router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
         logits, n_tokens, n_expert, k, ids, weights);
     check_launch("router_top10", stream);
@@ -1201,7 +1221,7 @@ bool router_top10_resident_plan(const float* logits, int n_tokens, int n_expert,
                                 int32_t* plan, long long capx, uint32_t* plan_err,
                                 uint32_t* arrivals, void* stream) {
 #if defined(__HIPCC__)
-    if (!logits || !ids || !weights || !res_layer || !plan) return false;
+    if (!logits || !ids || !weights || !res_layer || !plan || (reinterpret_cast<uintptr_t>(plan) & 7u) != 0u) return false;
     if (n_tokens <= 0 || n_tokens > 8 || n_expert <= 64 || n_expert > 256 || k <= 0 || k > 10) return false;
     const int n_entries = n_tokens * k;
     if (n_entries > 128 || capx < n_entries || !cache_base || (!slot_off && blob <= 0))
@@ -1259,7 +1279,7 @@ bool try_swift_router_t1_plan(const float* logits, int32_t* ids, float* weights,
                               int64_t n_expert, int64_t k, const SwiftRouterT1Plan& p, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_expert != 256 || k != 8 || !logits || !ids || !weights || !stream ||
-        !p.res_layer || !p.cache_base || (!p.slot_off && p.blob <= 0) || !p.plan || p.capx < 8 || !p.plan_err)
+        !p.res_layer || !p.cache_base || (!p.slot_off && p.blob <= 0) || !p.plan || (reinterpret_cast<uintptr_t>(p.plan) & 7u) != 0u || p.capx < 8 || !p.plan_err)
         return false;
     const auto env = load_router_env_config();
     if (env.hip_router_old || env.hip_logit_first || env.hip_fast_exp || env.dec_k1 > 0 || env.dec_k2 > 0)

@@ -32,12 +32,19 @@ std::atomic<uint64_t> g_vmm_live_bytes{0};
 
 uint64_t parse_mib_env_bytes(const char* name) {
     const char* cap_env = std::getenv(name);
-    if (cap_env == nullptr || cap_env[0] == '\0' || cap_env[0] == '-') return 0;
+    if (cap_env == nullptr || cap_env[0] == '\0') return 0;
+    if (cap_env[0] < '0' || cap_env[0] > '9') {
+        std::fprintf(stderr, "strata: ignoring invalid %s='%s'\n", name, cap_env);
+        return 0;
+    }
     char* endp = nullptr;
     errno = 0;
     const unsigned long long mib = std::strtoull(cap_env, &endp, 10);
     if (errno == 0 && endp != cap_env && *endp == '\0' && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
         return (uint64_t) mib << 20;
+    }
+    if (errno != 0 || endp == cap_env || *endp != '\0') {
+        std::fprintf(stderr, "strata: ignoring invalid %s='%s'\n", name, cap_env);
     }
     return 0;
 }
@@ -388,17 +395,24 @@ std::atomic<uint64_t> g_vmm_live_bytes{0};
 
 bool vmm_env_disabled() {
     const char* off = std::getenv("STRATA_HIP_VMM");
-    return off != nullptr && off[0] == '0';
+    return off != nullptr && off[0] == '0' && off[1] == '\0';
 }
 
 uint64_t parse_mib_env_bytes(const char* name) {
     const char* cap_env = std::getenv(name);
-    if (cap_env == nullptr || cap_env[0] == '\0' || cap_env[0] == '-') return 0;
+    if (cap_env == nullptr || cap_env[0] == '\0') return 0;
+    if (cap_env[0] < '0' || cap_env[0] > '9') {
+        std::fprintf(stderr, "strata: ignoring invalid %s='%s'\n", name, cap_env);
+        return 0;
+    }
     char* endp = nullptr;
     errno = 0;
     const unsigned long long mib = std::strtoull(cap_env, &endp, 10);
     if (errno == 0 && endp != cap_env && *endp == '\0' && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
         return (uint64_t) mib << 20;
+    }
+    if (errno != 0 || endp == cap_env || *endp != '\0') {
+        std::fprintf(stderr, "strata: ignoring invalid %s='%s'\n", name, cap_env);
     }
     return 0;
 }
@@ -526,8 +540,11 @@ void vmm_chunk_free(VmmChunk h) {
     const Api& a = api();
     if (a.ok) {
         const hipError_t e = hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
-        if (e != hipSuccess) fail("hipMemRelease", e);
-        release_live_bytes(a.gran);
+        if (e != hipSuccess) {
+            fail("hipMemRelease", e);
+        } else {
+            release_live_bytes(a.gran);
+        }
     }
 }
 
@@ -600,7 +617,7 @@ void VmmRange::release() {
                         if (h != 0) {
                             const hipError_t re = hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
                             if (re != hipSuccess) fail("hipMemRelease", re);
-                            ++freed_chunks;
+                            else ++freed_chunks;
                         }
                     }
                 });
@@ -727,19 +744,21 @@ void VmmRange::unmap_and_free_run(int64_t lo, int64_t hi) {
     const Api& a = api();
     const uint64_t gran = gran_ != 0 ? gran_ : a.gran;
     if (!a.ok || gran == 0) return;
+    uint64_t unmapped_chunks = 0;
     uint64_t freed_chunks = 0;
     if (hi - lo > 1 && unmap_contiguous_va(lo, hi)) {
         for (int64_t c = lo; c < hi; ++c) {
             const VmmChunk h = h_[static_cast<size_t>(c)];
             h_[static_cast<size_t>(c)] = 0;
             if (h != 0) {
+                ++unmapped_chunks;
                 const hipError_t re = hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
                 if (re != hipSuccess) fail("hipMemRelease", re);
-                ++freed_chunks;
+                else ++freed_chunks;
             }
         }
         access_bits_.clear_range(lo, hi);
-        const int64_t delta = static_cast<int64_t>(freed_chunks);
+        const int64_t delta = static_cast<int64_t>(unmapped_chunks);
         mapped_count_ = mapped_count_ >= delta ? (mapped_count_ - delta) : 0;
         if (freed_chunks > 0) release_live_bytes(freed_chunks * gran);
         return;

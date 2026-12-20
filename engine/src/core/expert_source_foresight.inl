@@ -79,9 +79,23 @@ bool fs_stream_sync_if_busy(cudaStream_t s) {
 
 bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
                          const std::vector<int>& devices, std::string& err) {
-    if (slots_per_layer <= 0 || layers <= 0 || experts <= 0 || (int64_t) card_of_layer.size() < layers) {
+    if (filler_.joinable()) {
+        err = "foresight swap already initialized";
+        return false;
+    }
+    if (slots_per_layer <= 0 || slots_per_layer > (std::numeric_limits<int16_t>::max)() ||
+        layers <= 0 || experts <= 0 || devices.empty() ||
+        (int64_t) card_of_layer.size() < layers ||
+        layers > (std::numeric_limits<int64_t>::max)() / slots_per_layer ||
+        layers > (std::numeric_limits<int64_t>::max)() / experts) {
         err = "invalid foresight swap dimensions";
         return false;
+    }
+    for (int64_t l = 0; l < layers; ++l) {
+        if (card_of_layer[(size_t) l] < 0 || card_of_layer[(size_t) l] >= (int) devices.size()) {
+            err = "invalid card_of_layer index";
+            return false;
+        }
     }
     fs_set_antithrash(this, expert_source_env_bool("STRATA_FS_ANTITHRASH", true));
     slots = slots_per_layer;
@@ -211,6 +225,7 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr)
     Slot& sl = slot[(size_t) (layer * slots + s)];
     if (!sl.ready) {
         if (!sl.loading || !sl.issued.load(std::memory_order_acquire)) { ++pending; return false; }
+        const OnDevice on_ev(layer_dev[(size_t) layer]);
         const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
         if (q != cudaSuccess) {
             if (q != cudaErrorNotReady) cudaGetLastError();
@@ -305,6 +320,7 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
         Slot& sl = slot[(size_t) (layer * slots + s)];
         if (sl.loading) {   // copied in but never asked for since: landed long ago -> an ordinary candidate
             if (sl.last_ref + (uint64_t) depth > now || !sl.issued.load(std::memory_order_acquire)) continue;
+            const OnDevice on_ev(layer_dev[(size_t) layer]);
             const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
             if (q != cudaSuccess) { if (q != cudaErrorNotReady) cudaGetLastError(); continue; }
             sl.loading = false;
@@ -379,7 +395,7 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     }
     auto* f = new ForesightSwap();
     f->budget = fs_env_int_clamped("STRATA_FS_BUDGET", 32, 1, (std::numeric_limits<int>::max)());
-    f->admit = fs_env_int_clamped("STRATA_FS_ADMIT", 1, 1, (std::numeric_limits<int>::max)());
+    f->admit = fs_env_int_clamped("STRATA_FS_ADMIT", 1, 1, 255);
     f->depth = fs_env_int_clamped("STRATA_FS_DEPTH", 4, 2, (std::numeric_limits<int>::max)());
     f->verify = expert_source_env_bool("STRATA_FS_VERIFY", false);
     std::string err;

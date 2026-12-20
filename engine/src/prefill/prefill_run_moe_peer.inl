@@ -20,8 +20,17 @@
                             }
                             if (P.sums) {   // the routing weights, and each peer row's routed pair (t * K + k)
                                 if (!pf_copy_ok(cudaMemcpyAsync(P.host_w, m.w, (size_t) T * K * 4, cudaMemcpyDeviceToHost, xs), err, "peer routing weight download")) return false;
-                                for (int64_t i = 0; i < T * K; ++i)
-                                    if (const int32_t r = slot_h[(size_t) i]; r >= peer_at) P.host_pair[r - peer_at] = (int32_t) i;
+                                for (int64_t i = 0; i < T * K; ++i) {
+                                    const int32_t r = slot_h[(size_t) i];
+                                    if (r >= peer_at) {
+                                        const int64_t idx = (int64_t) r - peer_at;
+                                        if (idx >= rows_peer) {
+                                            err = "prefill peer: host_pair index out of bounds";
+                                            return false;
+                                        }
+                                        P.host_pair[idx] = (int32_t) i;
+                                    }
+                                }
                             }
                             if (!pf_copy_ok(cudaEventRecord(P.ev_in, xs), err, "peer input fence")) return false;
                             PeerDevice peer_device;
@@ -36,7 +45,7 @@
                             pe.mark(kPeMoeIn, ps);
                             if (peer_i8) {
                                 if (P.p2p) {
-                                    if (!pf_copy_ok(cudaMemcpyPeerAsync(P.fr_xq, P.dev, m.fr_xq, prevd, (size_t) T * (size_t) (N / 32) * 36, ps), err, "peer quantized activation transfer")) return false;
+                                    if (!pf_copy_ok(cudaMemcpyPeerAsync(P.fr_xq, P.dev, m.fr_xq, prevd, (size_t) T * (((size_t) N + 31u) / 32u) * 36u, ps), err, "peer quantized activation transfer")) return false;
                                 } else {
                                     if (P.f16) f16_to_f32_wide(P.mixed, P.host_x16, T * N, ps);
                                     else copy_f32_wide(P.mixed, P.host_x, T * N, ps);

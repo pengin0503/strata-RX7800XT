@@ -38,7 +38,7 @@ inline bool plain_takes_discrete_floor(bool plain_pack_fused, bool discrete_cuda
 /// The floor stream_all_min() answers (no STRATA_PREFILL_STREAM_MIN): `share_limit` is the CPU share's limit when it is armed, else 0; `default_floor` the floor without it
 /// (prefill.cpp default_stream_floor()).  The old answer: the share's limit when armed, else the default floor.
 inline int64_t floor_with_share(bool takes_discrete_floor, int64_t share_limit, int64_t default_floor) {
-    if (takes_discrete_floor) return std::max(default_floor, kPlainDiscreteFloor);
+    if (takes_discrete_floor) return (std::max)(default_floor, kPlainDiscreteFloor);
     return share_limit > 0 ? share_limit : default_floor;
 }
 

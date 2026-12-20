@@ -338,7 +338,7 @@ void unpack_act_avx2(const uint8_t* p, int nb, TqAct& a) {
 
 void unpack_act(const void* q8_0, int n, TqAct& a) {
     const int nb = n / 32;
-    if (q8_0 == nullptr || nb <= 0) return;
+    if (q8_0 == nullptr || nb <= 0 || nb > kTqMaxN / 32) return;
     const uint8_t* p = static_cast<const uint8_t*>(q8_0);
 #if defined(STRATA_TQ_X86) && (defined(__GNUC__) || defined(__clang__))
     if (cpu_avx512_ok()) {
@@ -440,7 +440,8 @@ void rows_pair_on(TqIsa isa, int kb, const uint8_t* w, size_t row_bytes, int n, 
 void tq_rows(TqIsa isa, int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
              float* const* out, int r0, int r1) {
     if (!tq_isa_ok(isa)) std::abort();   // a caller bug: asked for an ISA this CPU does not have
-    if (nt <= 0 || r0 < 0 || r0 >= r1 || n <= 0) return;
+    if (!w || !act || !out || nt <= 0 || r0 < 0 || r0 >= r1 || n <= 0 || n > kTqMaxN) return;
+    if (!tq_supported(ggml_type)) return;
     const int16_t* tab = tq_state_table_for(ggml_type);
     const int kb = tq_kbits(ggml_type);
     const bool pair = ggml_type >= 147 && ggml_type <= 149;   // Gyro-L pair trellis: the AVX2 pair kernel (scalar is the reference)
@@ -458,7 +459,8 @@ void tq_rows(TqIsa isa, int ggml_type, const uint8_t* w, size_t row_bytes, int n
 void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                 const void* const* act, int nt, float* const* ff, int r0, int r1) {
     if (!tq_isa_ok(isa)) std::abort();
-    if (nt <= 0 || r0 < 0 || r0 >= r1 || n <= 0) return;
+    if (!blob || !act || !ff || nt <= 0 || r0 < 0 || r0 >= r1 || n <= 0 || n > kTqMaxN) return;
+    if (!tq_supported(ggml_type)) return;
     const int16_t* tab = tq_state_table_for(ggml_type);
     static thread_local AlignedScratch<float> gbuf, ubuf;
     const size_t nr = static_cast<size_t>(r1);   // row r of token t at [t * r1 + r]

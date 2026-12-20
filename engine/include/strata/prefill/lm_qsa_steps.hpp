@@ -10,8 +10,8 @@ namespace strata::prefill {
 // Pass both addresses explicitly through every prefiller helper that reads
 // the records. The original chunk scratch may be stale in the shared lane.
 struct PrefillQsaStepView {
-    const int32_t* host;
-    const int32_t* device;
+    const int32_t* host = nullptr;
+    const int32_t* device = nullptr;
 };
 
 // One LM layer walk, one stream, one full-size identity KV stage.
@@ -35,7 +35,9 @@ struct LmKvPrefix {
 // absolute ordinals even for split stages starting midway through a group.
 struct LmMixerOrdinals { int64_t qsa, gdn; };
 inline LmMixerOrdinals lm_mixer_ordinals(const core::ModelGeometry& g, int64_t layer) {
-    const int64_t before = layer < g.n_layers ? layer : g.n_layers;
+    if (g.qsa_interval <= 0) return {0, 0};
+    const int64_t clamped = layer < 0 ? 0 : layer;
+    const int64_t before = clamped < g.n_layers ? clamped : g.n_layers;
     const int64_t qsa = before / g.qsa_interval;
     return {qsa, before - qsa};
 }
@@ -49,6 +51,7 @@ inline void fill_prefill_qsa_steps(int32_t* dst, int64_t pos0, int64_t rows,
     using namespace strata::kernels;
     if (!dst || rows <= 0) return;
     if (s.idx_block != 4 || pos0 < 0 || pos0 > INT32_MAX - rows) {
+        if (pos0 > INT64_MAX - rows) return;
         for (int64_t row = 0; row < rows; ++row)
             scalar(dst + size_t(row) * kStepCount, pos0 + row, s);
         return;

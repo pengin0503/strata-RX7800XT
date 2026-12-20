@@ -55,17 +55,22 @@ public:
 
     void build_from_row_norms(const std::vector<float>& row_l2_norms,
                               int32_t block_size = kDefaultBlockSize) {
-        block_size_ = std::max<int32_t>(1, block_size);
+        block_size_ = (std::max)(int32_t{1}, block_size);
+        if (row_l2_norms.size() > static_cast<size_t>((std::numeric_limits<int32_t>::max)())) {
+            vocab_size_ = 0;
+            block_max_norms_.clear();
+            return;
+        }
         vocab_size_ = static_cast<int32_t>(row_l2_norms.size());
-        const int32_t num_blocks = (vocab_size_ + block_size_ - 1) / block_size_;
+        const int32_t num_blocks = (vocab_size_ == 0) ? 0 : ((vocab_size_ - 1) / block_size_ + 1);
         block_max_norms_.assign(static_cast<size_t>(num_blocks), 0.0f);
         for (int32_t b = 0; b < num_blocks; ++b) {
             const int32_t start = b * block_size_;
-            const int32_t end = std::min<int32_t>(vocab_size_, start + block_size_);
+            const int32_t end = start + (std::min)(vocab_size_ - start, block_size_);
             float mx = 0.0f;
             for (int32_t i = start; i < end; ++i) {
                 const float n = row_l2_norms[static_cast<size_t>(i)];
-                if (!std::isfinite(n)) {
+                if (!std::isfinite(n) || n < 0.0f) {
                     mx = std::numeric_limits<float>::infinity();
                     break;
                 }
@@ -117,7 +122,7 @@ public:
             }
             ++stats.blocks_evaluated;
             const int32_t start = b * block_size_;
-            const int32_t end = std::min<int32_t>(vocab_size_, start + block_size_);
+            const int32_t end = start + (std::min)(vocab_size_ - start, block_size_);
             for (int32_t i = start; i < end; ++i) {
                 const float v = eval_row_dot(i);
                 if (std::isfinite(v) && (v > best_val || (v == best_val && (best_id < 0 || i < best_id)))) {
@@ -159,17 +164,22 @@ public:
     static constexpr std::array<int32_t, 5> kCandidateWidths = {1, 2, 3, 4, 6};
 
     explicit RooflineAdaptiveSpecController(const AdaptiveSpecConfig& cfg = {})
-        : cfg_(cfg), current_t_(3), ewma_alpha_(0.60), rounds_since_switch_(0) {}
+        : cfg_(cfg), current_t_(3), ewma_alpha_(0.60), rounds_since_switch_(0) {
+        cfg_.ewma_decay = std::isfinite(cfg_.ewma_decay) ? std::clamp(cfg_.ewma_decay, 0.0, 1.0) : 0.15;
+        cfg_.switch_hysteresis =
+            std::isfinite(cfg_.switch_hysteresis) ? std::clamp(cfg_.switch_hysteresis, 0.0, 0.99) : 0.02;
+    }
 
     double modeled_bytes_per_commit(int32_t width_t, double alpha) const {
-        const double unique_mult = 32.0 * (1.0 - std::pow(31.0 / 32.0, static_cast<double>(width_t)));
+        const int32_t w = (std::max)(int32_t{1}, width_t);
+        const double unique_mult = 32.0 * (1.0 - std::pow(31.0 / 32.0, static_cast<double>(w)));
         const double target_b = cfg_.common_bytes + cfg_.routed_single_row_bytes * unique_mult;
-        const double draft_b = static_cast<double>(std::max<int32_t>(0, width_t - 1)) * cfg_.draft_step_bytes;
-        const double a = std::clamp(alpha, 0.0, 0.9999);
+        const double draft_b = static_cast<double>(w - 1) * cfg_.draft_step_bytes;
+        const double a = std::isfinite(alpha) ? std::clamp(alpha, 0.0, 0.9999) : 0.0;
         const double commits = (std::abs(1.0 - a) < 1e-9)
-                                   ? static_cast<double>(width_t)
-                                   : (1.0 - std::pow(a, static_cast<double>(width_t))) / (1.0 - a);
-        return (target_b + draft_b) / std::max(1.0, commits);
+                                   ? static_cast<double>(w)
+                                   : (1.0 - std::pow(a, static_cast<double>(w))) / (1.0 - a);
+        return (target_b + draft_b) / (std::max)(1.0, commits);
     }
 
     int32_t recommend_width() const {
@@ -182,8 +192,9 @@ public:
     void observe_round(int32_t proposed_drafts, int32_t accepted_drafts) {
         if (!cfg_.enabled) return;
         if (proposed_drafts > 0) {
-            const double clamped = static_cast<double>(std::clamp(accepted_drafts, 0, proposed_drafts));
-            const double round_alpha = clamped / static_cast<double>(proposed_drafts);
+            const int32_t accepted = std::clamp(accepted_drafts, 0, proposed_drafts);
+            const int32_t tested = (std::min)(accepted + 1, proposed_drafts);
+            const double round_alpha = static_cast<double>(accepted) / static_cast<double>(tested);
             ewma_alpha_ = (1.0 - cfg_.ewma_decay) * ewma_alpha_ + cfg_.ewma_decay * round_alpha;
         }
         ++rounds_since_switch_;
@@ -233,11 +244,16 @@ public:
                                       int32_t num_rows,
                                       int32_t top_k) {
         ExpertDedupPlan plan{};
-        const int32_t total = num_rows * top_k;
-        plan.total_raw_slots = total;
-        if (total <= 0 || static_cast<int32_t>(routed_ids.size()) < total) {
+        if (num_rows <= 0 || top_k <= 0) {
             return plan;
         }
+        const size_t n = static_cast<size_t>(num_rows);
+        const size_t k = static_cast<size_t>(top_k);
+        if (n > routed_ids.size() / k || n > static_cast<size_t>((std::numeric_limits<int32_t>::max)()) / k) {
+            return plan;
+        }
+        const int32_t total = static_cast<int32_t>(n * k);
+        plan.total_raw_slots = total;
 
         plan.unique_experts.assign(routed_ids.begin(), routed_ids.begin() + total);
         std::sort(plan.unique_experts.begin(), plan.unique_experts.end());

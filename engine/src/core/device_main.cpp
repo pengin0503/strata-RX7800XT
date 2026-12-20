@@ -96,7 +96,8 @@ int main(int argc, char** argv) {
         // #468 #461: which HIP runtime this process loaded - the one beside the exe, or an AMD driver's System32 copy
         if (HMODULE h = GetModuleHandleA("amdhip64_7.dll")) {
             char path[MAX_PATH] = {};
-            if (GetModuleFileNameA(h, path, MAX_PATH) > 0) std::printf("  HIP runtime         %s\n", path);
+            const DWORD n = GetModuleFileNameA(h, path, MAX_PATH);
+            if (n > 0 && n < MAX_PATH) std::printf("  HIP runtime         %s\n", path);
         }
 #endif
 

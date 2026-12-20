@@ -249,7 +249,7 @@
                                             m.fr_xq = nullptr;
                                         }
                                         m.fr_xq_rows = 0;
-                                        const size_t xb = (size_t) T * (size_t) (N / 32) * 36;
+                                        const size_t xb = (size_t) T * (((size_t) N + 31u) / 32u) * 36u;
                                         if (cudaMalloc(&m.fr_xq, xb) != cudaSuccess ||
                                             (m.fr_rec == nullptr && cudaMalloc((void**) &m.fr_rec, (size_t) m.g->n_expert * kFewRowsRecBytes) != cudaSuccess) ||
                                             (m.fr_scr == nullptr && cudaMalloc(&m.fr_scr, strata::kernels::native_expert_scratch_bytes(kFewRows, f.n_ff)) != cudaSuccess)) {

@@ -6,8 +6,8 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "dflash2_kernels.cuh requires Wave3
 
 constexpr int HD = kDf2Hd;
 static_assert(HD == 128, "dflash2_kernels assumes HD == 128");
-int g_gemm_variant = 0;   // bench only (df2_gemm_variant)
-int g_attn_variant = 0;   // bench only (df2_attention_variant)
+std::atomic<int> g_gemm_variant{0};   // bench only (df2_gemm_variant)
+std::atomic<int> g_attn_variant{0};   // bench only (df2_attention_variant)
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -647,7 +647,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
     const float* __restrict__ kblk, const float* __restrict__ vblk,
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
-    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
+    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, bool causal) {
 #if STRATA_DF2_TC_SM80
     __shared__ alignas(16) uint16_t Qs[32 * AS16];        // 8,704 B
     __shared__ alignas(16) union {
@@ -788,6 +788,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
             const int k = k0 + t, row = qi >> 2;
             bool ok = k < nkeys;
             if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];
+            else if (ok) ok = df2_block_key_visible(causal, row, k - nctx);
             Sc[qi * 33 + t] = ok ? val : -INFINITY;
         };
         store_sc(q0 + g,     kb0 + 2 * tig,     sc0[0]);

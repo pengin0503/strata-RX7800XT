@@ -13,8 +13,9 @@ namespace detail {
 // Keep the previous signed-min scan as the portable fallback. The residency
 // mirror contains slot IDs (including zero) or negative "not here" markers.
 inline bool any_nonresident_portable(const int32_t* r, size_t count) noexcept {
+    if (r == nullptr || count == 0) return false;
     int32_t lo = 0;
-    for (size_t i = 0; i < count; ++i) lo = std::min(lo, r[i]);
+    for (size_t i = 0; i < count; ++i) lo = (std::min)(lo, r[i]);
     return lo < 0;
 }
 
@@ -36,6 +37,7 @@ __attribute__((target("avx2"))) inline bool any_nonresident_avx2(const int32_t* 
 }  // namespace detail
 
 inline bool verify_any_nonresident(const int32_t* r, size_t count) noexcept {
+    if (r == nullptr || count == 0) return false;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (count >= 32 && __builtin_cpu_supports("avx2")) return detail::any_nonresident_avx2(r, count);
 #endif

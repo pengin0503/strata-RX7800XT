@@ -16,6 +16,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::quant {
@@ -50,6 +51,9 @@ inline constexpr float e8m0_to_fp32(uint8_t e) noexcept {
 
 /// Halved E8M0 (MXFP4) decoder matching ggml's ggml_e8m0_to_fp32_half convention.
 inline constexpr float e8m0_to_fp32_half(uint8_t e) noexcept {
+  if (e == 255u) {
+    return 0.0f;
+  }
   const uint32_t bits =
       (e < 2u) ? (uint32_t{0x00200000u} << e) : (static_cast<uint32_t>(e - 1u) << 23u);
   return std::bit_cast<float>(bits);
@@ -57,8 +61,12 @@ inline constexpr float e8m0_to_fp32_half(uint8_t e) noexcept {
 
 /// Encodes a positive float32 scale into the nearest power-of-two E8M0 exponent.
 inline uint8_t fp32_to_e8m0(float v) noexcept {
-  if (!std::isfinite(v) || v <= 0.0f) {
+  const uint32_t bits = std::bit_cast<uint32_t>(v);
+  if ((bits & 0x80000000u) != 0u || (bits & 0x7FFFFFFFu) == 0u) {
     return 0u;
+  }
+  if ((bits & 0x7F800000u) == 0x7F800000u) {
+    return (bits & 0x007FFFFFu) != 0u ? 0u : 254u;
   }
   int exp = 0;
   const float mant = std::frexp(v, &exp);  // v = mant * 2^exp, mant in [0.5, 1.0)
@@ -78,7 +86,8 @@ inline uint8_t fp32_to_e8m0(float v) noexcept {
 
 /// Halved UE4M3 (NVFP4 sub-block scale) formula matching ggml's ggml_table_f32_ue4m3.
 inline float ue4m3_formula(uint8_t b) noexcept {
-  if (b == 0u || b == 0x7Fu) {
+  const uint8_t u = static_cast<uint8_t>(b & 0x7Fu);
+  if (u == 0u || u == 0x7Fu) {
     return 0.0f;
   }
   const int exp = (static_cast<int>(b) >> 3) & 0xF;
@@ -93,7 +102,7 @@ inline float ue4m3_formula(uint8_t b) noexcept {
 inline float ue4m3_to_fp32(uint8_t b) noexcept {
   static const std::array<float, 256> kTable = []() {
     std::array<float, 256> t{};
-    for (size_t i = 0; i < 256u; ++i) {
+    for (std::size_t i = 0; i < 256u; ++i) {
       t[i] = ue4m3_formula(static_cast<uint8_t>(i));
     }
     return t;

@@ -16,8 +16,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -252,12 +254,13 @@ int check(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T, u
     const size_t n = (size_t) T * N;
     std::vector<float> a(n), b(n);
     std::vector<uint16_t> abf(n), bbf(n), ah(n), bh(n);
-    cudaMemcpy(a.data(), ref.mixed, n * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(b.data(), got.mixed, n * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(abf.data(), ref.bf, n * 2, cudaMemcpyDeviceToHost);
-    cudaMemcpy(bbf.data(), got.bf, n * 2, cudaMemcpyDeviceToHost);
-    cudaMemcpy(ah.data(), ref.h, n * 2, cudaMemcpyDeviceToHost);
-    cudaMemcpy(bh.data(), got.h, n * 2, cudaMemcpyDeviceToHost);
+    if (!ck(cudaMemcpy(a.data(), ref.mixed, n * 4, cudaMemcpyDeviceToHost), "download ref.mixed") ||
+        !ck(cudaMemcpy(b.data(), got.mixed, n * 4, cudaMemcpyDeviceToHost), "download got.mixed") ||
+        !ck(cudaMemcpy(abf.data(), ref.bf, n * 2, cudaMemcpyDeviceToHost), "download ref.bf") ||
+        !ck(cudaMemcpy(bbf.data(), got.bf, n * 2, cudaMemcpyDeviceToHost), "download got.bf") ||
+        !ck(cudaMemcpy(ah.data(), ref.h, n * 2, cudaMemcpyDeviceToHost), "download ref.h") ||
+        !ck(cudaMemcpy(bh.data(), got.h, n * 2, cudaMemcpyDeviceToHost), "download got.h"))
+        return 1;
     double md = 0, mv = 0;
     size_t bf_diff = 0, h_diff = 0, bit_diff = 0, nonfinite = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -286,7 +289,8 @@ int check(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T, u
     std::printf("%s %sT=%-6lld %s mixed max |diff| / max |value| %.2e, BF16 / FP16 images differing %.4f%% / %.4f%%; "
                 "vs FP64 (sampled): cuBLAS + mix %.2e, fused %.2e\n", bad ? "FAIL" : "ok  ", f16 ? "FP16 io " : "", (long long) T,
                 bit_diff == 0 && bf_diff == 0 && h_diff == 0 ? "bitwise " : "        ", rel,
-                100.0 * (double) bf_diff / (double) n, 100.0 * (double) h_diff / (double) n, ea / ev, eb / ev);
+                100.0 * (double) bf_diff / (double) std::max<size_t>(n, 1), 100.0 * (double) h_diff / (double) std::max<size_t>(n, 1),
+                ea / std::max(ev, 1e-30), eb / std::max(ev, 1e-30));
     return bad ? 1 : 0;
 }
 
@@ -298,46 +302,52 @@ float median(std::vector<float> v) {
 void bench(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T) {
     Inputs in(T, 7);
     Outputs o(T);
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    if (!ck(cudaEventCreate(&e0), "event e0") || !ck(cudaEventCreate(&e1), "event e1")) {
+        (void) cudaEventDestroy(e0); (void) cudaEventDestroy(e1);
+        return;
+    }
     std::vector<float> tp, tg, tm, tf;
     for (int i = 0; i < 23; ++i) {
         const bool fused_first = i & 1;   // alternate which runs first
         for (int k = 0; k < 2; ++k) {
             if ((k == 0) == fused_first) {
-                cudaEventRecord(e0, st);
+                if (!ck(cudaEventRecord(e0, st), "event e0")) break;
                 strata::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, o.mixed, o.bf, o.h, T, st);
-                cudaEventRecord(e1, st);
-                cudaEventSynchronize(e1);
-                float ms;
-                cudaEventElapsedTime(&ms, e0, e1);
+                if (!ck(cudaEventRecord(e1, st), "event e1") || !ck(cudaEventSynchronize(e1), "event sync")) break;
+                float ms = 0.0f;
+                if (!ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed")) break;
                 if (i >= 3) tf.push_back(ms);
             } else {
-                cudaEvent_t em;
-                cudaEventCreate(&em);
-                cudaEventRecord(e0, st);
-                gm.bf16(in.d_lo16, in.d_wu, gated, T, D, LR);
-                cudaEventRecord(em, st);
-                strata::prefill::gr_mix_r(in.d_R, in.d_rs, in.d_w, gated, o.mixed, o.bf, T, st, o.h);
-                cudaEventRecord(e1, st);
-                cudaEventSynchronize(e1);
-                float ms, msg;
-                cudaEventElapsedTime(&ms, e0, e1);
-                cudaEventElapsedTime(&msg, e0, em);
-                if (i >= 3) { tp.push_back(ms); tg.push_back(msg); tm.push_back(ms - msg); }
-                cudaEventDestroy(em);
+                cudaEvent_t em = nullptr;
+                if (!ck(cudaEventCreate(&em), "event em")) break;
+                const bool ok_rec = ck(cudaEventRecord(e0, st), "event e0");
+                if (ok_rec) {
+                    gm.bf16(in.d_lo16, in.d_wu, gated, T, D, LR);
+                    if (ck(cudaEventRecord(em, st), "event em")) {
+                        strata::prefill::gr_mix_r(in.d_R, in.d_rs, in.d_w, gated, o.mixed, o.bf, T, st, o.h);
+                        float ms = 0.0f, msg = 0.0f;
+                        if (ck(cudaEventRecord(e1, st), "event e1") && ck(cudaEventSynchronize(e1), "event sync") &&
+                            ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed") && ck(cudaEventElapsedTime(&msg, e0, em), "elapsed g")) {
+                            if (i >= 3) { tp.push_back(ms); tg.push_back(msg); tm.push_back(ms - msg); }
+                        }
+                    }
+                }
+                (void) cudaEventDestroy(em);
             }
         }
     }
-    const float p = median(tp), f = median(tf);
-    // the fused kernel's bytes: R and the outputs (FP32 + 3 x 16-bit), lo16 and w_up once
-    const double bytes = (double) T * D * 4 + (double) T * N * (4 + 6) + (double) T * LR * 2 + (double) D * LR * 2;
-    std::printf("  T=%-6lld default pair %.3f ms (up GEMM %.3f + gr_mix_r %.3f) | fused %.3f ms: %.2fx  "
-                "(fused: %.0f GB/s of its bytes, %.0f TFLOPS of its GEMM)\n", (long long) T, p, median(tg), median(tm),
-                f, p / f, bytes / f / 1e6, 2.0 * T * D * LR / f / 1e9);
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
+    if (!tp.empty() && !tf.empty()) {
+        const float p = median(tp), f = median(tf);
+        const double f_safe = f > 0.0f ? (double) f : 1e-9;
+        // the fused kernel's bytes: R and the outputs (FP32 + 3 x 16-bit), lo16 and w_up once
+        const double bytes = (double) T * D * 4 + (double) T * N * (4 + 6) + (double) T * LR * 2 + (double) D * LR * 2;
+        std::printf("  T=%-6lld default pair %.3f ms (up GEMM %.3f + gr_mix_r %.3f) | fused %.3f ms: %.2fx  "
+                    "(fused: %.0f GB/s of its bytes, %.0f TFLOPS of its GEMM)\n", (long long) T, p, median(tg), median(tm),
+                    f, p / f_safe, bytes / f_safe / 1e6, 2.0 * T * D * LR / f_safe / 1e9);
+    }
+    (void) cudaEventDestroy(e0);
+    (void) cudaEventDestroy(e1);
 }
 
 }  // namespace
@@ -364,7 +374,17 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--bench") do_bench = true;
         else if (std::string(argv[i]) == "--exact-q8") exact_q8 = true;
-        else if (std::string(argv[i]) == "--max-t" && i + 1 < argc) Tmax = std::atoll(argv[++i]);
+        else if (std::string(argv[i]) == "--max-t" && i + 1 < argc) {
+            errno = 0;
+            char* end = nullptr;
+            const char* arg = argv[++i];
+            const long long v = std::strtoll(arg, &end, 10);
+            if (errno == ERANGE || end == arg || *end != '\0' || v <= 0) {
+                std::printf("FAIL: invalid --max-t '%s'\n", arg);
+                return 2;
+            }
+            Tmax = v;
+        }
     }
     cudaStream_t st = nullptr;
     if (!ck(cudaStreamCreate(&st), "stream")) return 1;
@@ -397,7 +417,8 @@ int main(int argc, char** argv) {
         std::printf("--bench: the hyper-connection read's up projection + mix (medians of 20 alternating runs)\n");
         for (const int64_t T : {2048, 8192, 32768}) { if (T <= Tmax) bench(gm, st, gated, T); }
     }
-    cudaFree(gated);
+    (void) cudaFree(gated);
+    (void) cudaStreamDestroy(st);
     std::printf("gr_upmix_parity: %d failures\n", fails);
     return fails ? 1 : 0;
 }

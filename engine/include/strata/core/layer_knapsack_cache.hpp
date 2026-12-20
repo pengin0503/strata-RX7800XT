@@ -95,19 +95,36 @@ inline std::vector<std::vector<RankedExpert>> normalize_and_rank(
     std::vector<std::vector<RankedExpert>> ranked(n_layers);
     const double uniform_p = (n_experts > 0) ? (1.0 / static_cast<double>(n_experts)) : 0.0;
 
+    const std::size_t safe_experts = (std::min)(
+        n_experts, static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)()));
+    const double safe_uniform_p = (safe_experts > 0) ? (1.0 / static_cast<double>(safe_experts)) : 0.0;
+    (void)uniform_p;
+
     for (std::size_t l = 0; l < n_layers; ++l) {
         auto& row = ranked[l];
-        row.resize(n_experts);
-        double sum = 0.0;
+        row.resize(safe_experts);
+        double max_v = 0.0;
         const bool has_row = (l < freq.size());
-        for (std::size_t e = 0; e < n_experts; ++e) {
+        for (std::size_t e = 0; e < safe_experts; ++e) {
             double v = (has_row && e < freq[l].size()) ? freq[l][e] : 0.0;
             if (!std::isfinite(v) || v < 0.0) v = 0.0;
-            sum += v;
+            if (v > max_v) max_v = v;
             row[e] = RankedExpert{static_cast<std::uint32_t>(e), v};
         }
-        const double inv_sum = (sum > 0.0) ? (1.0 / sum) : 0.0;
-        for (auto& item : row) item.prob = (sum > 0.0) ? (item.prob * inv_sum) : uniform_p;
+        if (max_v > 0.0) {
+            double scaled_sum = 0.0;
+            for (auto& item : row) {
+                item.prob /= max_v;
+                scaled_sum += item.prob;
+            }
+            if (scaled_sum > 0.0 && std::isfinite(scaled_sum)) {
+                for (auto& item : row) item.prob /= scaled_sum;
+            } else {
+                for (auto& item : row) item.prob = safe_uniform_p;
+            }
+        } else {
+            for (auto& item : row) item.prob = safe_uniform_p;
+        }
         std::sort(row.begin(), row.end(), [](const RankedExpert& a, const RankedExpert& b) {
             return (a.prob != b.prob) ? (a.prob > b.prob) : (a.id < b.id);
         });
@@ -191,6 +208,8 @@ inline LayerKnapsackPlan plan_layer_knapsack_cache(
                 uniform_used += static_cast<std::uint64_t>(base_k) * c;
             }
         }
+    }
+    if (uniform_used <= cfg.vram_budget_bytes) {
         std::uint64_t rem = cfg.vram_budget_bytes - uniform_used;
         for (std::size_t l = 0; l < n_layers; ++l) {
             const std::uint64_t c = cost_of(l);

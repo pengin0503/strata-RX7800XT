@@ -320,7 +320,7 @@ inline float row_dot_oracle(const uint8_t* codes, const uint8_t* scales, const A
 template<int NT>
 inline void row_dot_multi(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, int nblocks,
                           float* res, const ExpertDispatchCfg& cfg) {
-    if (cfg.zmm) { row_dot_multi_z<NT>(codes, scales, a, nblocks, res, cfg); return; }
+    if (cfg.zmm || !cfg.vbmi) { row_dot_multi_z<NT>(codes, scales, a, nblocks, res, cfg); return; }
     __m256 acc[NT];
     float corr[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); corr[t] = 0.f; }
@@ -363,7 +363,15 @@ inline void act_quant_q8_1_fast(const float* x, int n, ActQ& a) {
         }
         const __m512 x0 = _mm512_loadu_ps(xb), x1 = _mm512_loadu_ps(xb + 16);
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_and_ps(x0, absmask), _mm512_and_ps(x1, absmask)));
-        const float s = amax > 0.f ? amax / 127.f : 0.f;
+        const bool valid = std::isfinite(amax) && amax > 0.f;
+        if (!valid) {
+            std::memset(a.q + k * QKA, 0, QKA);
+            a.scale[k] = 0.f;
+            a.sum[k] = 0;
+            a.hx[k] = 0.f;
+            continue;
+        }
+        const float s = amax / 127.f;
         const float inv = s > 0.f ? 1.f / s : 0.f;
         const __m512 vinv = _mm512_set1_ps(inv);
         const __m512 t0 = _mm512_mul_ps(x0, vinv), t1 = _mm512_mul_ps(x1, vinv);
@@ -501,6 +509,7 @@ void s2_expert_vnni_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScr
 void s2_expert_gu_rows(const uint8_t* blob, const ActQ& a1, float* ff, int r0, int r1) {
     if (!blob || !ff) return;
     if (r0 < 0) r0 = 0;
+    if (r1 > FF) r1 = FF;
     if (r0 >= r1) return;
     const ExpertDispatchCfg cfg = expert_dispatch_cfg();
     const int step = cfg.l2_tile
@@ -526,6 +535,7 @@ void s2_expert_gu_rows(const uint8_t* blob, const ActQ& a1, float* ff, int r0, i
 void s2_expert_down_rows(const uint8_t* blob, const ActQ& a2, float* out, int r0, int r1) {
     if (!blob || !out) return;
     if (r0 < 0) r0 = 0;
+    if (r1 > H) r1 = H;
     if (r0 >= r1) return;
     const ExpertDispatchCfg cfg = expert_dispatch_cfg();
     const int step = cfg.l2_tile
@@ -595,6 +605,7 @@ void s2_expert_gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, int n_t
                              int r1) {
     if (!blob || !a1 || !ff || n_tokens <= 0) return;
     if (r0 < 0) r0 = 0;
+    if (r1 > FF) r1 = FF;
     if (r0 >= r1) return;
     const ExpertDispatchCfg cfg = expert_dispatch_cfg();
     for (int t0 = 0; t0 < n_tokens; t0 += MAXT) {
@@ -607,6 +618,7 @@ void s2_expert_down_rows_multi(const uint8_t* blob, const ActQ* const* a2, int n
                                int r1) {
     if (!blob || !a2 || !out || n_tokens <= 0) return;
     if (r0 < 0) r0 = 0;
+    if (r1 > H) r1 = H;
     if (r0 >= r1) return;
     const ExpertDispatchCfg cfg = expert_dispatch_cfg();
     for (int t0 = 0; t0 < n_tokens; t0 += MAXT) {
@@ -714,7 +726,7 @@ void q2g_rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const
 
 void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                           float* const* out, int r0, int r1) {
-    if (!w || !a || !out || nt <= 0 || nblocks <= 0) return;
+    if (!w || !a || !out || nt <= 0 || nblocks <= 0 || nblocks > SC_GU) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
     const ExpertDispatchCfg cfg = expert_dispatch_cfg();

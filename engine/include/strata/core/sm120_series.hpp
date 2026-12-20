@@ -25,16 +25,18 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/emulate.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata {
 
 /// STRATA_SM120_PERF (read once): unset or anything but "0" = on
 inline bool sm120_series() {
-    const bool on = [] {
+    static const bool on = [] {
         const char* e = std::getenv("STRATA_SM120_PERF");
-        return e == nullptr || std::atoi(e) != 0;
+        return e == nullptr || std::strcmp(e, "0") != 0;
     }();
     return on;
 }
@@ -54,7 +56,13 @@ inline bool ple_batch_default(int cudart_version, bool hip, int major, int minor
 
 /// The decision: STRATA_PLE_BATCH wins in both directions (text that reads as 0 is off, anything else on, as before); unset is ple_batch_default.
 inline bool ple_batch_resolve(const char* env, int cudart_version, bool hip, int major, int minor) {
-    if (env != nullptr) return std::atoi(env) != 0;
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        errno = 0;
+        const long parsed = std::strtol(env, &end, 10);
+        if (errno == 0 && end != env && *end == '\0') return parsed != 0;
+        return true;
+    }
     return ple_batch_default(cudart_version, hip, major, minor);
 }
 
@@ -66,9 +74,9 @@ inline bool is_sm121(int major, int minor) { return cc_major_of(major) == 12 && 
 
 /// STRATA_SM121_PERF (read once): unset or anything but "0" = on.  The GB10 table of nv_defaults.cpp reads the same variable.
 inline bool sm121_series() {
-    const bool on = [] {
+    static const bool on = [] {
         const char* e = std::getenv("STRATA_SM121_PERF");
-        return e == nullptr || std::atoi(e) != 0;
+        return e == nullptr || std::strcmp(e, "0") != 0;
     }();
     return on;
 }
@@ -124,7 +132,12 @@ inline float route_prior_default(bool /*hip*/, bool /*integrated*/, double /*tot
 /// (atof; "0" and text that reads as 0 are off; "1.5" is what the Expert-settings row writes), unset is route_prior_default (0).
 inline float route_prior_resolve(const char* env, bool hip, bool integrated, double total_bytes, bool v026 = false) {
     if (env != nullptr) {
-        const float parsed = static_cast<float>(std::atof(env));
+        if (env[0] == '\0') return 0.0f;
+        char* end = nullptr;
+        errno = 0;
+        const double raw = std::strtod(env, &end);
+        if (errno != 0 || end == env || *end != '\0' || !std::isfinite(raw)) return 0.0f;
+        const float parsed = static_cast<float>(raw);
         return std::isfinite(parsed) ? parsed : 0.0f;
     }
     return route_prior_default(hip, integrated, total_bytes, v026);
@@ -136,8 +149,8 @@ inline float route_prior_resolve(const char* env, bool hip, bool integrated, dou
 /// 8 starts per arm, RTX 3090, IQ4_XS).  warm_env is STRATA_WINDOW_WARM (nullptr unset): "0" off, "1" on whatever the prior says; unset: on, except while the prior is on (prior > 0).
 /// The cost of skipping it is the graph build of a width that the policy first picks inside a request (tens of ms, once).
 inline bool window_warm_on(const char* warm_env, float prior) {
-    if (warm_env != nullptr && warm_env[0] == '0') return false;
-    if (warm_env != nullptr && warm_env[0] == '1') return true;
+    if (warm_env != nullptr && warm_env[0] == '0' && warm_env[1] == '\0') return false;
+    if (warm_env != nullptr && warm_env[0] == '1' && warm_env[1] == '\0') return true;
     return !(prior > 0.0f);
 }
 
@@ -161,16 +174,16 @@ inline bool mmvq_il_89_default(bool hip, int cc, bool v026 = false) { return !v0
 /// The two sm_80-only defaults of 0.2.7 (#3779: the wide dense dequant and the MMVQ-IL sm_80 tables, both bitwise the old output, measured on a
 /// CMP 170HX only) given the text of their variable (nullptr = unset): "1" on and "0" off win, unset is on unless STRATA_DEFAULTS=026.
 inline bool sm80_default_on(const char* env, bool v026 = false) {
-    if (env != nullptr && env[0] == '1') return true;
-    if (env != nullptr && env[0] == '0') return false;
+    if (env != nullptr && env[0] == '1' && env[1] == '\0') return true;
+    if (env != nullptr && env[0] == '0' && env[1] == '\0') return false;
     return !v026;
 }
 
 /// The answer for STRATA_MMVQ_IL_89 given the variable's text (nullptr = unset): "1" on and "0" off win over everything, anything else (unset,
 /// empty, other text) is the rule above.
 inline bool mmvq_il_89_resolve(const char* env, bool hip, int cc, bool v026 = false) {
-    if (env != nullptr && env[0] == '1') return true;
-    if (env != nullptr && env[0] == '0') return false;
+    if (env != nullptr && env[0] == '1' && env[1] == '\0') return true;
+    if (env != nullptr && env[0] == '0' && env[1] == '\0') return false;
     return mmvq_il_89_default(hip, cc, v026);
 }
 
@@ -192,7 +205,13 @@ inline bool prefill_layer_major_default(bool /*hip*/, int /*stages*/, bool /*v02
 /// text that reads as 0) is off, both win over everything; unset or empty is the rule above.  An explicit "1" is honoured on one GPU too (the
 /// opt-in of the first ports); a HIP build still declines at run time.
 inline bool prefill_layer_major_resolve(const char* env, bool hip, int stages, bool v026 = false) {
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        errno = 0;
+        const long parsed = std::strtol(env, &end, 10);
+        if (errno != 0 || end == env || *end != '\0') return false;
+        return parsed != 0;
+    }
     return prefill_layer_major_default(hip, stages, v026);
 }
 

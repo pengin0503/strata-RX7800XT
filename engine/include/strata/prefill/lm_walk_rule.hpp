@@ -18,7 +18,8 @@ namespace strata::prefill {
 
 /// the experts per layer the walk loops over: the model's, capped at the compiled shape's (the tables are sized for that many at most)
 inline int32_t lm_expert_count(int64_t model_n_expert, int64_t compiled_n_expert) {
-    return (int32_t) std::max<int64_t>(0, std::min(model_n_expert, compiled_n_expert));
+    const int64_t n = (std::max<int64_t>)(0, (std::min)(model_n_expert, compiled_n_expert));
+    return (int32_t) (std::min<int64_t>)(n, std::numeric_limits<int32_t>::max());
 }
 
 /// the experts of `layer` the prefetch streams, in id order: every id of the model's range that has no resident slot (`host_res`: n_layers x `n_expert` slots, -1
@@ -26,6 +27,7 @@ inline int32_t lm_expert_count(int64_t model_n_expert, int64_t compiled_n_expert
 template <class Pinned, class Visit>
 void visit_lm_streamed_experts(int64_t layer, int32_t n_expert, const int32_t* host_res, Pinned&& pinned, Visit&& visit) {
     if (layer < 0 || n_expert <= 0) return;
+    if (host_res != nullptr && uint64_t(layer) > std::numeric_limits<size_t>::max() / size_t(n_expert)) return;
     const auto* resident = host_res != nullptr ? host_res + size_t(layer) * size_t(n_expert) : nullptr;
     for (int32_t e = 0; e < n_expert; ++e)
         if ((!resident || resident[e] < 0) && !pinned(layer, e)) visit(e);

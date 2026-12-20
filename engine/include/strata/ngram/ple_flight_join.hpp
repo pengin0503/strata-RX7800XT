@@ -34,9 +34,9 @@ public:
 
     explicit PleFlightJoin(uint32_t depth) : extents_(depth) {
         size_t count = 128;
-        while (count < 4u * depth) count <<= 1;
+        while (count < size_t{4} * depth) count <<= 1;
         index_.resize(count);
-        uses_.resize(std::min(4096u, 8u * depth));
+        uses_.resize((std::min)(size_t{4096}, size_t{8} * depth));
         if (!uses_.empty()) free_ = 0;
         for (uint32_t i = 1; i < uses_.size(); ++i) uses_[i - 1].next = i;
     }
@@ -93,7 +93,7 @@ public:
             if (x.end != absent) uses_[x.end].next = i;
             else x.first = i;
             x.end = i;
-            x.required = std::max(x.required, u.offset + row_bytes);
+            x.required = (std::max)(x.required, u.offset + row_bytes);
             i = next;
         }
         pending = {};

@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 #ifndef NEMOCHONK_ENABLE_HIP
 #define NEMOCHONK_ENABLE_HIP 1
@@ -503,6 +504,11 @@ static_assert(kWideResiduals == 3U, "Expected NemoChonk kWideResiduals == 3");
 static_assert(kDispatchBlock256 % kDispatchWave32 == 0U, "Block size must be a Wave32 multiple");
 static_assert(kDispatchRouterBlock128 % kDispatchWave32 == 0U, "Router block must be a Wave32 multiple");
 
+inline std::mutex& global_hip_dispatch_stats_mutex() noexcept {
+  static std::mutex mu;
+  return mu;
+}
+
 HipDispatchStats& global_hip_dispatch_stats() noexcept {
   static HipDispatchStats instance{};
   return instance;
@@ -510,7 +516,10 @@ HipDispatchStats& global_hip_dispatch_stats() noexcept {
 
 inline void record_dispatch_stat(HipDispatchStats* stats, HipKernelId id) noexcept {
   HipDispatchStats& global = global_hip_dispatch_stats();
-  global.record(id);
+  {
+    std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
+    global.record(id);
+  }
   if (stats != nullptr && stats != &global) {
     stats->record(id);
   }
@@ -518,7 +527,10 @@ inline void record_dispatch_stat(HipDispatchStats* stats, HipKernelId id) noexce
 
 inline void record_alias_rejection(HipDispatchStats* stats) noexcept {
   HipDispatchStats& global = global_hip_dispatch_stats();
-  ++global.gdp_alias_safety_rejections;
+  {
+    std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
+    ++global.gdp_alias_safety_rejections;
+  }
   if (stats != nullptr && stats != &global) {
     ++stats->gdp_alias_safety_rejections;
   }
@@ -1390,7 +1402,10 @@ hipError_t dispatch_dsa_prefill_fused_gfx1101(
         const hipError_t err = hipGetLastError();
         if (err == hipSuccess) {
           record_dispatch_stat(stats, HipKernelId::DsaSparseMqaPrefill);
-          ++global_hip_dispatch_stats().dsa_sparse_mqa_prefill_mtp_fast_calls;
+          {
+            std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
+            ++global_hip_dispatch_stats().dsa_sparse_mqa_prefill_mtp_fast_calls;
+          }
           if (stats != nullptr && stats != &global_hip_dispatch_stats()) {
             ++stats->dsa_sparse_mqa_prefill_mtp_fast_calls;
           }
@@ -1579,8 +1594,11 @@ hipError_t dispatch_qwen4_inline_kv_attention_gfx1101(
     *desc.savings_out = local_savings;
   }
   record_dispatch_stat(stats, HipKernelId::Qwen4InlineKvAttention);
-  global_hip_dispatch_stats().qwen4_inline_kv_scratch_saved_bytes +=
-      local_savings.total_scratch_saved_bytes;
+  {
+    std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
+    global_hip_dispatch_stats().qwen4_inline_kv_scratch_saved_bytes +=
+        local_savings.total_scratch_saved_bytes;
+  }
   if (stats != nullptr && stats != &global_hip_dispatch_stats()) {
     stats->qwen4_inline_kv_scratch_saved_bytes += local_savings.total_scratch_saved_bytes;
   }
@@ -1777,7 +1795,7 @@ hipError_t dispatch_dsa_splitk_topk_safe(
 
     case DsaSplitKTopKSafeOp::Fp8IndexerLogitsI64: {
       if (desc.q_idx == nullptr || desc.head_weights == nullptr || desc.k_idx_fp8 == nullptr ||
-          desc.logits_out == nullptr || desc.num_rows <= 0 || desc.num_cols <= 0 ||
+          desc.logits_out == nullptr || desc.row_start < 0 || desc.num_rows <= 0 || desc.num_cols <= 0 ||
           desc.row_stride < desc.num_cols || desc.idx_heads <= 0 || desc.idx_dim <= 0) {
         return hipErrorInvalidValue;
       }
@@ -1839,8 +1857,8 @@ hipError_t dispatch_dsa_splitk_topk_safe(
 
     case DsaSplitKTopKSafeOp::TopKPerRowDecode: {
       if (desc.topk_logits == nullptr || desc.topk_indices_out == nullptr ||
-          desc.num_rows <= 0 || desc.width <= 0 || desc.stride1 <= 0 || desc.topk_k <= 0 ||
-          desc.topk_k > kDsaSafeTopKMaxSupportedK) {
+          desc.num_rows <= 0 || desc.width <= 0 || (desc.num_rows > 1 && desc.stride0 <= 0) ||
+          desc.stride1 <= 0 || desc.topk_k <= 0 || desc.topk_k > kDsaSafeTopKMaxSupportedK) {
         return hipErrorInvalidValue;
       }
       const TopKDecodeRoute route = select_topk_per_row_decode_route(desc.width, desc.stride1);
@@ -1880,12 +1898,18 @@ hipError_t dispatch_gdp_fused_gates_decode(
     const GdpFusedGatesDecodeDispatchDesc& desc,
     hipStream_t stream,
     HipDispatchStats* stats) {
+  const int32_t* state_slot_ids = (desc.slot_mapping != nullptr) ? desc.slot_mapping : desc.block_table;
   if (desc.spec_len < kGdpFusedGatesMinSpecLen || desc.spec_len > kGdpFusedGatesMaxSpecLen ||
       desc.batch_size == 0U || desc.num_heads == 0U || desc.head_dim_k == 0U ||
       desc.head_dim_v == 0U || desc.q_in == nullptr || desc.k_in == nullptr ||
       desc.v_in == nullptr || desc.alpha_in == nullptr || desc.beta_raw == nullptr ||
+      desc.a_log == nullptr || state_slot_ids == nullptr ||
       desc.ssm_state == nullptr || desc.out == nullptr) {
     return hipErrorInvalidValue;
+  }
+  // Kernel reads packed [alpha (nh), beta (3*nh)] from w_decay_beta; reject split buffers.
+  if (desc.beta_raw != desc.alpha_in + desc.num_heads) {
+    return hipErrorNotSupported;
   }
   const dim3 grid(desc.num_heads, desc.batch_size, 1U);
   const dim3 block(kDispatchBlock256, 1U, 1U);
@@ -1893,7 +1917,6 @@ hipError_t dispatch_gdp_fused_gates_decode(
   if (dim_err != hipSuccess) {
     return dim_err;
   }
-  const int32_t* state_slot_ids = (desc.slot_mapping != nullptr) ? desc.slot_mapping : desc.block_table;
   const float q_scale = 1.0f / std::sqrt(static_cast<float>(desc.head_dim_k));
   const int64_t nh = static_cast<int64_t>(desc.num_heads);
   hipLaunchKernelGGL(
@@ -1931,7 +1954,10 @@ hipError_t dispatch_gdp_fused_gates_decode(
     record_dispatch_stat(stats, HipKernelId::GdpFusedGatesDecode);
     const uint64_t saved =
         static_cast<uint64_t>(kGdpFusedGatesBaselineLaunches - kGdpFusedGatesFusedLaunches);
-    global_hip_dispatch_stats().phase7_gdp_launches_saved += saved;
+    {
+      std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
+      global_hip_dispatch_stats().phase7_gdp_launches_saved += saved;
+    }
     if (stats != nullptr && stats != &global_hip_dispatch_stats()) {
       stats->phase7_gdp_launches_saved += saved;
     }
@@ -1947,60 +1973,34 @@ hipError_t dispatch_moe_wmma_mxfp4_rdna3(
     const MoeWmmaMxfp4DispatchDesc& desc,
     hipStream_t stream,
     HipDispatchStats* stats) {
+  constexpr uint32_t kMaxI32 = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
   if (desc.num_tokens_m == 0U || desc.out_features_n == 0U || desc.in_features_k == 0U ||
+      desc.num_tokens_m > kMaxI32 || desc.out_features_n > kMaxI32 || desc.in_features_k > kMaxI32 ||
       (desc.in_features_k % 2U) != 0U || desc.activations == nullptr ||
       desc.mxfp4_weights == nullptr || desc.mxfp4_scales == nullptr || desc.output == nullptr) {
     return hipErrorInvalidValue;
   }
   const MoeWmmaMxfp4Path path = select_moe_wmma_mxfp4_path(desc.num_tokens_m);
-  const int32_t stage_i32 =
-      (desc.apply_activation && desc.activation == MoeActivationKind::ClampedRelu2NoMul) ? 0 : 1;
-
-  hipError_t err = hipSuccess;
   if (path == MoeWmmaMxfp4Path::SkinnyDecodeMLe5) {
-    const uint32_t n_blocks = (desc.out_features_n + 3U) / 4U;
-    if (desc.num_tokens_m > kGfx1101MaxGridY) {
+    const uint64_t n_blocks = (static_cast<uint64_t>(desc.out_features_n) + 3ULL) / 4ULL;
+    if (n_blocks > kGfx1101MaxGridX || desc.num_tokens_m > kGfx1101MaxGridY) {
       return hipErrorInvalidConfiguration;
     }
-    const dim3 grid(n_blocks, desc.num_tokens_m, 1U);
-    const dim3 block(kDispatchRouterBlock128, 1U, 1U);
-    const hipError_t dim_err = validate_hip_launch_dims(grid, block);
-    if (dim_err != hipSuccess) {
-      return dim_err;
-    }
-    hipLaunchKernelGGL(
-        moe_w4a16_skinny_decode_gemv_rdna3_kernel, grid, block, 0U, stream,
-        desc.activations, desc.mxfp4_weights, desc.mxfp4_scales,
-        static_cast<const float*>(nullptr), static_cast<const float*>(nullptr),
-        static_cast<const int32_t*>(nullptr), static_cast<const int32_t*>(nullptr),
-        static_cast<const float*>(nullptr), desc.output,
-        static_cast<int32_t>(desc.num_tokens_m), static_cast<int32_t>(desc.out_features_n),
-        static_cast<int32_t>(desc.in_features_k), 0, stage_i32, desc.relu2_clamp_max, 0);
-    err = hipGetLastError();
+    // Skinny-decode kernel requires non-null device routed_expert_ids and routed_token_ids metadata.
+    (void)stream;
+    (void)stats;
+    return hipErrorNotSupported;
   } else {
-    const uint32_t block_n = (desc.out_features_n >= 128U) ? 128U : 64U;
-    const uint32_t n_tiles = (desc.out_features_n + block_n - 1U) / block_n;
-    const uint32_t m_blocks = (desc.num_tokens_m + 63U) / 64U;
-    if (m_blocks > kGfx1101MaxGridY) {
+    const uint64_t block_n = (desc.out_features_n >= 128U) ? 128ULL : 64ULL;
+    const uint64_t n_tiles = (static_cast<uint64_t>(desc.out_features_n) + block_n - 1ULL) / block_n;
+    const uint64_t m_blocks = (static_cast<uint64_t>(desc.num_tokens_m) + 63ULL) / 64ULL;
+    if (n_tiles > kGfx1101MaxGridX || m_blocks > kGfx1101MaxGridY) {
       return hipErrorInvalidConfiguration;
     }
-    const dim3 grid(n_tiles, m_blocks, 1U);
-    const dim3 block(kDispatchBlock256, 1U, 1U);
-    const hipError_t dim_err = validate_hip_launch_dims(grid, block);
-    if (dim_err != hipSuccess) {
-      return dim_err;
-    }
-    hipLaunchKernelGGL(
-        moe_w4a16_prefill_rdna3_kernel, grid, block, 0U, stream,
-        desc.activations, desc.mxfp4_weights, desc.mxfp4_scales,
-        static_cast<const float*>(nullptr), static_cast<const float*>(nullptr),
-        static_cast<const int32_t*>(nullptr), static_cast<const uint32_t*>(nullptr),
-        static_cast<const int32_t*>(nullptr), static_cast<const int32_t*>(nullptr),
-        static_cast<const float*>(nullptr), desc.output,
-        static_cast<int32_t>(m_blocks), static_cast<int32_t>(desc.out_features_n),
-        static_cast<int32_t>(desc.in_features_k), block_n, 0, 0, stage_i32,
-        desc.relu2_clamp_max, 0);
-    err = hipGetLastError();
+    // Prefill WMMA kernel requires non-null device sorted-block metadata arrays.
+    (void)stream;
+    (void)stats;
+    return hipErrorNotSupported;
   }
 
   if (err == hipSuccess) {
@@ -2014,7 +2014,10 @@ hipError_t dispatch_moe_wmma_mxfp4_rdna3(
         ++s.phase7_moe_wmma_16x16x16_calls;
       }
     };
-    bump_path(global_hip_dispatch_stats());
+    {
+      std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
+      bump_path(global_hip_dispatch_stats());
+    }
     if (stats != nullptr && stats != &global_hip_dispatch_stats()) {
       bump_path(*stats);
     }
@@ -2129,7 +2132,10 @@ hipError_t dispatch_dequant_gemv(
   }
   const hipError_t err = hipGetLastError();
   if (err == hipSuccess) {
-    ++global_hip_dispatch_stats().total_dispatches;
+    {
+      std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
+      ++global_hip_dispatch_stats().total_dispatches;
+    }
     if (stats != nullptr && stats != &global_hip_dispatch_stats()) {
       ++stats->total_dispatches;
     }
@@ -2196,7 +2202,10 @@ hipError_t dispatch_wide_residual_rope(
         d_rope_x, d_positions, num_tokens, rope_num_heads, rope_head_dim, base_pos, rope_theta);
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
-    ++global_hip_dispatch_stats().total_dispatches;
+    {
+      std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
+      ++global_hip_dispatch_stats().total_dispatches;
+    }
     if (stats != nullptr && stats != &global_hip_dispatch_stats()) {
       ++stats->total_dispatches;
     }
@@ -2264,7 +2273,10 @@ hipError_t dispatch_decode_step_graph_or_aql(
     hipStream_t stream,
     HipDispatchStats* stats = nullptr) {
   auto bump_dispatch_stats = [stats](uint64_t count) noexcept {
-    global_hip_dispatch_stats().total_dispatches += count;
+    {
+      std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
+      global_hip_dispatch_stats().total_dispatches += count;
+    }
     if (stats != nullptr && stats != &global_hip_dispatch_stats()) {
       stats->total_dispatches += count;
     }

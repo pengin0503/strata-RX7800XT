@@ -29,16 +29,21 @@ public:
         : cap_(capacity > 0 ? capacity : 1), slots_(cap_) {}
 
     void save(int32_t token_pos, const void* gdn_state, size_t bytes) {
-        GdnSnapshotSlot& s = slots_[head_++ % cap_];
+        if (token_pos < 0 || (bytes > 0 && gdn_state == nullptr)) return;
+        std::vector<uint8_t> buf(bytes);
+        if (bytes > 0) std::memcpy(buf.data(), gdn_state, bytes);
+        GdnSnapshotSlot& s = slots_[head_];
+        s.state_bytes.swap(buf);
         s.token_pos = token_pos;
-        s.state_bytes.resize(bytes);
-        if (bytes > 0 && gdn_state != nullptr) std::memcpy(s.state_bytes.data(), gdn_state, bytes);
+        head_ = (head_ + 1) % cap_;
     }
 
     bool restore(int32_t token_pos, void* gdn_state_out, size_t bytes) const {
-        for (const auto& s : slots_) {
+        if (token_pos < 0 || (bytes > 0 && gdn_state_out == nullptr)) return false;
+        for (size_t offset = 1; offset <= cap_; ++offset) {
+            const GdnSnapshotSlot& s = slots_[(head_ + cap_ - offset) % cap_];
             if (s.token_pos == token_pos && s.state_bytes.size() == bytes) {
-                if (bytes > 0 && gdn_state_out != nullptr) std::memcpy(gdn_state_out, s.state_bytes.data(), bytes);
+                if (bytes > 0) std::memcpy(gdn_state_out, s.state_bytes.data(), bytes);
                 return true;
             }
         }
@@ -55,8 +60,10 @@ private:
 ///   S_{t-1} = (S_t - c_t * k_t^T) / alpha_t
 inline void gdn_tf_rewind_head_f32(float* S, const float* k, const float* c_t,
                                    size_t dv, size_t dk, float alpha_t) noexcept {
-    if (!S || !k || !c_t || dv == 0 || dk == 0 || !std::isfinite(alpha_t) || std::fabs(alpha_t) < 1e-12f) return;
+    if (!S || !k || !c_t || dv == 0 || dk == 0 || dv > (SIZE_MAX / dk) ||
+        !std::isfinite(alpha_t) || std::fabs(alpha_t) < 1e-12f) return;
     const float inv_alpha = 1.0f / alpha_t;
+    if (!std::isfinite(inv_alpha)) return;
     for (size_t i = 0; i < dv; ++i) {
         const float ci = c_t[i];
         float* row = S + i * dk;

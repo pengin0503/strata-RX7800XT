@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 
@@ -18,19 +20,32 @@ namespace strata::program {
 ///   env        STRATA_SPLIT_RING as read from the environment (nullptr = unset); 0 / non-numeric = the pinned-share rule
 ///   res_share  the share of (layer, expert) pairs resident in some stage cache, 0..1
 inline int split_ring_slots(const char* env, double res_share) {
-    const int ring = env != nullptr ? std::atoi(env) : (res_share >= 0.75 ? 96 : 0);
-    return ring > 0 ? ring : 0;
+    if (env == nullptr) return res_share >= 0.75 ? 96 : 0;
+    if (env[0] == '\0') return 0;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || errno == ERANGE || v <= 0 || v > INT_MAX) return 0;
+    return static_cast<int>(v);
 }
 
 /// The number of tail slots of a cache of `slots` slots whose bytes cover `need`.  `offsets` is the cache's per-slot
 /// byte-offset prefix sum (slots + 1 entries, `bytes` = offsets[slots]) or nullptr when every slot is `max_blob` bytes.
 inline int64_t split_lend_slots(int64_t slots, int64_t bytes, const uint64_t* offsets, uint64_t max_blob, uint64_t need) {
     if (offsets != nullptr) {
+        if (slots <= 0 || bytes <= 0 || need == 0) return 0;
+        const uint64_t total_u = static_cast<uint64_t>(bytes);
         int64_t k = 0;
-        while (k < slots && (uint64_t) (bytes - (int64_t) offsets[slots - k]) < need) ++k;
+        while (k < slots) {
+            const uint64_t off = offsets[slots - k];
+            const uint64_t tail = (off <= total_u) ? (total_u - off) : 0u;
+            if (tail >= need) break;
+            ++k;
+        }
         return k;
     }
-    return max_blob == 0 ? 0 : (int64_t) ((need + max_blob - 1) / max_blob);
+    if (max_blob == 0 || need == 0) return 0;
+    return static_cast<int64_t>((need - 1u) / max_blob + 1u);
 }
 
 /// A figure about one participant of a layer split's prompt path (its Prefill::bytes_needed, which the lend is sized

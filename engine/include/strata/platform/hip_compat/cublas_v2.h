@@ -22,5 +22,9 @@
 #define CUDA_R_16BF HIP_R_16BF
 // rocBLAS picks its own math and workspace; the NVIDIA-only knobs are accepted and ignored
 #define CUBLAS_DEFAULT_MATH 0
-#define cublasSetMathMode(handle, mode) HIPBLAS_STATUS_SUCCESS
-#define cublasSetWorkspace(handle, ptr, bytes) HIPBLAS_STATUS_SUCCESS
+inline hipblasStatus_t cublasSetMathMode(hipblasHandle_t handle, int /*mode*/) {
+    return handle ? HIPBLAS_STATUS_SUCCESS : HIPBLAS_STATUS_INVALID_VALUE;
+}
+inline hipblasStatus_t cublasSetWorkspace(hipblasHandle_t handle, void* /*ptr*/, size_t /*bytes*/) {
+    return handle ? HIPBLAS_STATUS_SUCCESS : HIPBLAS_STATUS_INVALID_VALUE;
+}

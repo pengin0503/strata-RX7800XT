@@ -582,11 +582,17 @@ class DirectFileZeroCopyBridge {
 
     while (delivered < length) {
       const uint64_t remaining_aligned = aligned_end - cur_aligned;
-      const size_t read_len = static_cast<size_t>(
-          std::min<uint64_t>(remaining_aligned, static_cast<uint64_t>(io_window_bytes_)));
+      const uint64_t active_window =
+          (bounce_buf_bytes_ > 0U) ? static_cast<uint64_t>(bounce_buf_bytes_)
+                                   : static_cast<uint64_t>(io_window_bytes_);
+      const size_t read_len = static_cast<size_t>(std::min<uint64_t>(remaining_aligned, active_window));
 
       size_t got = 0;
       if (!read_aligned_physical(cur_aligned, bounce_buf_, read_len, got, err)) {
+        return false;
+      }
+      if (got == 0U) {
+        set_err(err, "DirectFileZeroCopyBridge: unexpected EOF during streaming read");
         return false;
       }
 
@@ -595,8 +601,8 @@ class DirectFileZeroCopyBridge {
       const uint64_t slice_end_abs = std::min(win_valid_end, req_end);
 
       if (slice_end_abs <= slice_begin_abs) {
-        set_err(err, "DirectFileZeroCopyBridge: unexpected EOF during streaming read");
-        return false;
+        cur_aligned += static_cast<uint64_t>(got);
+        continue;
       }
 
       const size_t slice_offset_in_buf = static_cast<size_t>(slice_begin_abs - cur_aligned);
@@ -799,6 +805,7 @@ class DirectFileZeroCopyBridge {
       per_buf_bytes = align_u64;
     }
 
+    per_buf_bytes = std::min<uint64_t>(per_buf_bytes, 1ULL << 30U);
     strata::platform::IoUringConfig uring_cfg{};
     uring_cfg.queue_depth = req_qd;
     uring_cfg.staging_buffer_count = eff_bufs;
@@ -933,7 +940,9 @@ class DirectFileZeroCopyBridge {
       for (const strata::platform::ReadRequest& r : reqs) {
         const uint64_t aligned_start = (r.offset / align_u64) * align_u64;
         uint64_t aligned_end = 0ULL;
-      if (!align_up_checked(r.offset + static_cast<uint64_t>(r.length), align_u64, aligned_end)) return false;
+        if (!align_up_checked(r.offset + static_cast<uint64_t>(r.length), align_u64, aligned_end)) {
+          continue;
+        }
         evict_page_cache(aligned_start, aligned_end - aligned_start);
       }
     }
@@ -980,15 +989,15 @@ class DirectFileZeroCopyBridge {
       set_err(err, "DirectFileZeroCopyBridge: bounce buffer exceeds configured RAM cap");
       return false;
     }
-    io_window_bytes_ = static_cast<size_t>(clamped);
+    const size_t alloc_bytes = static_cast<size_t>(clamped);
 
-    void* ptr = alloc_aligned_slab(io_window_bytes_, sector_align_);
+    void* ptr = alloc_aligned_slab(alloc_bytes, sector_align_);
     if (ptr == nullptr) {
       set_err(err, "DirectFileZeroCopyBridge: failed to allocate aligned I/O bounce buffer");
       return false;
     }
     bounce_buf_ = static_cast<uint8_t*>(ptr);
-    bounce_buf_bytes_ = io_window_bytes_;
+    bounce_buf_bytes_ = alloc_bytes;
     stats_.current_inflight_ram_bytes += static_cast<uint64_t>(bounce_buf_bytes_);
     if (stats_.current_inflight_ram_bytes > stats_.max_inflight_ram_bytes) {
       stats_.max_inflight_ram_bytes = stats_.current_inflight_ram_bytes;

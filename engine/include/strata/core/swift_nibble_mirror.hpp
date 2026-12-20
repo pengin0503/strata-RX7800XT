@@ -37,18 +37,21 @@ static_assert(sizeof(MirrorHeader) == kMirrorHeaderBytes,
 inline void init_header(MirrorHeader& h, const std::vector<int>& experts) {
     h = MirrorHeader{};
     h.magic = kMirrorHeaderMagic;
-    const size_t cap = std::min(experts.size(), static_cast<size_t>(kExperts));
+    const size_t cap = (std::min)(experts.size(), static_cast<size_t>(kExperts));
     h.capacity = static_cast<uint32_t>(cap);
     std::memset(h.pad, 0, sizeof(h.pad));
     for (int i = 0; i < kExperts; ++i) h.slot_of[i] = -1;
     for (size_t s = 0; s < cap; ++s) {
         const int e = experts[s];
-        if (e >= 0 && e < kExperts) h.slot_of[e] = static_cast<int16_t>(s);
+        if (e >= 0 && e < kExperts && h.slot_of[e] < 0) h.slot_of[e] = static_cast<int16_t>(s);
     }
 }
 
 STRATA_NIB_HD inline constexpr size_t mirror_alloc_bytes(int n_experts) {
-    return n_experts <= 0 ? 0u : (kMirrorHeaderBytes + static_cast<size_t>(n_experts) * nibble::kGuBytes);
+    if (n_experts <= 0) return 0u;
+    const size_t n = static_cast<size_t>(n_experts);
+    if (n > (static_cast<size_t>(-1) - kMirrorHeaderBytes) / nibble::kGuBytes) return 0u;
+    return kMirrorHeaderBytes + n * nibble::kGuBytes;
 }
 
 // Resolves expert_id inside a mirror buffer. Returns nullptr if unmirrored
@@ -61,13 +64,19 @@ STRATA_NIB_HD inline const uint8_t* resolve_slot(const uint8_t* mirror, int expe
         invalid_magic = true;
         return nullptr;
     }
-    const auto* hdr = reinterpret_cast<const MirrorHeader*>(mirror);
-    if (hdr->magic != kMirrorHeaderMagic) {
+    uint32_t magic = 0;
+    uint32_t capacity = 0;
+    int16_t slot_raw = -1;
+    std::memcpy(&magic, mirror + offsetof(MirrorHeader, magic), sizeof(magic));
+    if (magic != kMirrorHeaderMagic) {
         invalid_magic = true;
         return nullptr;
     }
-    const int idx = static_cast<int>(hdr->slot_of[expert_id]);
-    if (idx < 0 || static_cast<uint32_t>(idx) >= hdr->capacity || static_cast<uint32_t>(idx) >= static_cast<uint32_t>(kExperts)) {
+    std::memcpy(&capacity, mirror + offsetof(MirrorHeader, capacity), sizeof(capacity));
+    std::memcpy(&slot_raw, mirror + offsetof(MirrorHeader, slot_of) + static_cast<size_t>(expert_id) * sizeof(int16_t),
+                sizeof(slot_raw));
+    const int idx = static_cast<int>(slot_raw);
+    if (idx < 0 || static_cast<uint32_t>(idx) >= capacity || static_cast<uint32_t>(idx) >= static_cast<uint32_t>(kExperts)) {
         return nullptr;
     }
     return mirror + kMirrorHeaderBytes + static_cast<size_t>(idx) * nibble::kGuBytes;
@@ -80,7 +89,7 @@ inline bool has_room_for(size_t free_bytes, int reserve_mib, size_t mirror_bytes
     constexpr size_t scratch = 16u << 20;
     if (mirror_bytes == 0 || v.raw_bytes > (3u << 20) || v.slot_bytes > (3u << 20)) return false;
     const uint64_t reserve = reserve_mib > 0 ? (uint64_t) reserve_mib << 20 : 0;
-    if (mirror_bytes > UINT64_MAX - reserve - scratch) return false;
+    if (reserve > UINT64_MAX - scratch || mirror_bytes > UINT64_MAX - reserve - scratch) return false;
     return free_bytes >= reserve + mirror_bytes + scratch;
 }
 
@@ -198,11 +207,11 @@ inline BudgetPlan plan_budget(int primary_layer, const char* layers_env, const c
     if (max_exp > 0 && max_exp < per_layer_cap) per_layer_cap = max_exp;
 
     if (budget_mib > 0) {
-        const size_t budget_bytes = static_cast<size_t>(budget_mib) << 20;
-        const size_t header_total = bp.layers.size() * kMirrorHeaderBytes;
+        const uint64_t budget_bytes = static_cast<uint64_t>(budget_mib) << 20;
+        const uint64_t header_total = static_cast<uint64_t>(bp.layers.size()) * static_cast<uint64_t>(kMirrorHeaderBytes);
         if (budget_bytes <= header_total) return bp;
-        const size_t total_slots = (budget_bytes - header_total) / nibble::kGuBytes;
-        const int budget_per_layer = static_cast<int>(total_slots / bp.layers.size());
+        const uint64_t total_slots = (budget_bytes - header_total) / static_cast<uint64_t>(nibble::kGuBytes);
+        const int budget_per_layer = static_cast<int>(total_slots / static_cast<uint64_t>(bp.layers.size()));
         if (budget_per_layer < 1) return bp;
         if (budget_per_layer < per_layer_cap) per_layer_cap = budget_per_layer;
     }
@@ -252,6 +261,16 @@ inline void publish_layer(int l, const uint8_t* codes) {
     if (codes != nullptr && active.codes == nullptr) {
         active.layer = l;
         active.codes = codes;
+    } else if (codes == nullptr && active.layer == l) {
+        active.layer = -1;
+        active.codes = nullptr;
+        for (int i = 0; i < kLayers; ++i) {
+            if (active.layer_codes[static_cast<size_t>(i)] != nullptr) {
+                active.layer = i;
+                active.codes = active.layer_codes[static_cast<size_t>(i)];
+                break;
+            }
+        }
     }
 }
 

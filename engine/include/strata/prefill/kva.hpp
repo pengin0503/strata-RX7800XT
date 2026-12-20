@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -123,7 +124,7 @@ struct KvaConfig {
             if (routine) *routine = true;
             return "the prompt is shorter than STRATA_KVA_MIN_PROMPT";
         }
-        if (n <= effective_suffix() + 64) {
+        if (n <= 64 || effective_suffix() >= n - 64) {
             if (routine) *routine = true;
             return "the suffix leaves too few positions to approximate";
         }
@@ -137,7 +138,11 @@ struct KvaConfig {
 inline int64_t kva_env_i64(const char* name, int64_t dflt) {
     const char* v = std::getenv(name);
     if (v == nullptr || *v == '\0') return dflt;
-    return (int64_t) std::atoll(v);
+    errno = 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || errno == ERANGE) return dflt;
+    return static_cast<int64_t>(parsed);
 }
 
 inline bool kva_env_flag(const char* name, bool dflt) {

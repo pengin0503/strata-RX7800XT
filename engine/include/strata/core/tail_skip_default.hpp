@@ -4,6 +4,7 @@
 // rank (only 7 is measured).  Header-only so a test can pin the rule.
 #pragma once
 
+#include <cerrno>
 #include <cstdlib>
 
 namespace strata::core {
@@ -13,17 +14,24 @@ constexpr int kTailSkipUnsetRank = 0;
 
 /// The rank an environment text means: not set -> kTailSkipUnsetRank (or STRATA_MOE_DECOUPLED_K1 when opt-in decoupled routing is active,
 /// so zero-weight tail ranks >= k1 skip PCIe & CPU miss execution automatically); a whole number from 1 to 9 -> itself; anything else -> 0.
+inline int tail_skip_parse_rank_prefix(const char* text) noexcept {
+    if (text == nullptr || text[0] == '\0') return 0;
+    errno = 0;
+    char* end = nullptr;
+    const long r = std::strtol(text, &end, 10);
+    return (errno == 0 && end != text && r > 0L && r < 10L) ? static_cast<int>(r) : 0;
+}
+
 inline int tail_skip_rank_from_text(const char* text) {
     if (text == nullptr) {
         const char* dec_k1 = std::getenv("STRATA_MOE_DECOUPLED_K1");
         if (dec_k1 != nullptr) {
-            const int k1 = std::atoi(dec_k1);
+            const int k1 = tail_skip_parse_rank_prefix(dec_k1);
             if (k1 > 0 && k1 < 10) return k1;
         }
         return kTailSkipUnsetRank;
     }
-    const int r = std::atoi(text);
-    return r > 0 && r < 10 ? r : 0;
+    return tail_skip_parse_rank_prefix(text);
 }
 
 }  // namespace strata::core

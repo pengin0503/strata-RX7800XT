@@ -12,7 +12,7 @@ bool Verifier::megakernel_stall_take() {
 void Verifier::megakernel_off() {
     g_mk_off.store(true, std::memory_order_relaxed);
     const OnDevice on(device_);
-    if (cs_) (void) cudaStreamSynchronize(cs_);
+    if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) (void) cudaGetLastError();
     mk_in_graph_ = false;
     for (auto& row : exec_)
         for (auto& e : row)
@@ -24,10 +24,12 @@ void Verifier::megakernel_off() {
 
 // set_pcie_balance: each stamped step's times into the model's fits (PcieModel::sample), solved once a window.
 void Verifier::pcie_balance_window(int64_t steps, int G) {
+    if (bal_ == nullptr || h_bal_ == nullptr || G <= 0 || steps <= 0) return;
     const volatile unsigned long long* st = h_bal_;
     PcieModel& M = *bal_;
     for (int64_t k = 0; k < steps; ++k) {
         const size_t i = (size_t) ((k / G) * 2 + k % G);
+        if (i >= bal_ok_.size()) break;
         if (!bal_ok_[i]) continue;
         const unsigned long long ta = st[4 * i], tb = st[4 * i + 1], tw = st[4 * i + 2];
         if (ta == 0 || tb < ta || tw < tb || tw - ta > 1000000000ull) continue;   // not stamped in this window
@@ -41,6 +43,7 @@ void Verifier::refresh_p2p_scatter_env() {
 }
 
 void Verifier::set_plan_slot(int grp) {
+    if (h_plan_ == nullptr || grp < 0 || grp > 1) return;
     const int64_t cap = sink_.cap;
     int32_t* base = h_plan_ + (size_t) grp * (size_t) plan_i32_;
     const int64_t i32 = 4 + (cap + 1) + cap + cap;
@@ -189,6 +192,7 @@ bool Verifier::read_logits_host(float* dst, int first, int count, std::string& e
     // caller-host storage. Always drain that stream before returning.
     const cudaError_t fence = cudaStreamSynchronize(cs_);
     if (copy != cudaSuccess || fence != cudaSuccess) {
+        (void) cudaGetLastError();
         logit_replay_.poison();
         err = std::string("verify logit copy: ") + cudaGetErrorString(copy == cudaSuccess ? fence : copy);
         return false;
@@ -238,7 +242,11 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
         }();
         if (fault.first > 0)
             for (int t = 0; t < T; ++t)
-                for (int64_t v = 0; v < n_vocab_; v += fault.first) h[(size_t) t * (size_t) n_vocab_ + (size_t) v] += fault.second;
+                for (int64_t v = 0; v < n_vocab_;) {
+                    h[(size_t) t * (size_t) n_vocab_ + (size_t) v] += fault.second;
+                    if (v > n_vocab_ - fault.first) break;
+                    v += fault.first;
+                }
     }
     // Read once per window. K=1 can reuse the argmax without a vocabulary sort.
     const int topk = verify_env_int_clamped("STRATA_LOGPOS_TOPK", 0, 0, 256);
@@ -269,10 +277,14 @@ bool Verifier::commit(int n_keep, std::string& err) {
     // A captured graph can outlive a switch change. Its own replay plan
     // determines whether the live state was advanced, never today's env.
     const bool self = replay_heads_.self_committed();
-    if (!prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_t_, last_pos0_, self, ple_history_log_)) {
+    if (self && last_t_ == 1) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
     } else {
+        if (!prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_t_, last_pos0_, false, ple_history_log_)) {
+            err = "verify: invalid commit descriptor state";
+            return false;
+        }
 #if defined(__linux__) && defined(STRATA_USE_HIP)
         std::atomic_thread_fence(std::memory_order_release);
 #else
@@ -280,36 +292,51 @@ bool Verifier::commit(int n_keep, std::string& err) {
 #endif
         // STRATA_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the
         // next commit, when the pair has long completed); printed every 300 commits
-        static struct CommitTiming {
+        struct CommitTiming {
             bool pending = false, failed = false;
             cudaEvent_t b = nullptr, e = nullptr;
             double ms = 0;
             int64_t n = 0;
-        } ct;
-        const bool timing_on = !ct.failed && verify_env_starts_with_one("STRATA_COMMIT_TIMING");
-        if (timing_on && ct.b == nullptr &&
-            (cudaEventCreate(&ct.b) != cudaSuccess || cudaEventCreate(&ct.e) != cudaSuccess)) {
-            if (ct.b != nullptr) { (void) cudaEventDestroy(ct.b); ct.b = nullptr; }
-            if (ct.e != nullptr) { (void) cudaEventDestroy(ct.e); ct.e = nullptr; }
-            ct.failed = true;
-            (void) cudaGetLastError();
+        };
+        static std::mutex ct_mu;
+        static std::map<int, CommitTiming> ct_by_dev;
+        cudaError_t le = cudaSuccess;
+        {
+            std::lock_guard<std::mutex> ct_lk(ct_mu);
+            CommitTiming& ct = ct_by_dev[device_];
+            const bool timing_on = !ct.failed && verify_env_starts_with_one("STRATA_COMMIT_TIMING");
+            if (timing_on && ct.b == nullptr &&
+                (cudaEventCreate(&ct.b) != cudaSuccess || cudaEventCreate(&ct.e) != cudaSuccess)) {
+                if (ct.b != nullptr) { (void) cudaEventDestroy(ct.b); ct.b = nullptr; }
+                if (ct.e != nullptr) { (void) cudaEventDestroy(ct.e); ct.e = nullptr; }
+                ct.failed = true;
+                (void) cudaGetLastError();
+            }
+            const bool timing_active = timing_on && !ct.failed && ct.b != nullptr && ct.e != nullptr;
+            if (timing_active && ct.pending) {
+                float ms = 0;
+                cudaError_t eq = cudaEventQuery(ct.e);
+                if (eq == cudaErrorNotReady) eq = cudaEventSynchronize(ct.e);
+                if (eq == cudaSuccess && cudaEventElapsedTime(&ms, ct.b, ct.e) == cudaSuccess) { ct.ms += ms; ++ct.n; }
+                else (void) cudaGetLastError();
+                ct.pending = false;
+                if (ct.n > 0 && ct.n % 300 == 0)
+                    std::fprintf(stderr, "strata verify: commit graph %.3f ms GPU on average over %lld commits\n", ct.ms / (double) ct.n,
+                                 (long long) ct.n);
+            }
+            if (commit_exec_ == nullptr) { err = "verify: commit graph not captured"; return false; }
+            bool b_ok = false;
+            if (timing_active) {
+                b_ok = cudaEventRecord(ct.b, cs_) == cudaSuccess;
+                if (!b_ok) (void) cudaGetLastError();
+            }
+            le = cudaGraphLaunch(commit_exec_, cs_);
+            if (timing_active && b_ok && le == cudaSuccess) {
+                if (cudaEventRecord(ct.e, cs_) == cudaSuccess) ct.pending = true;
+                else (void) cudaGetLastError();
+            }
         }
-        const bool timing_active = timing_on && !ct.failed && ct.b != nullptr && ct.e != nullptr;
-        if (timing_active && ct.pending) {
-            float ms = 0;
-            cudaError_t eq = cudaEventQuery(ct.e);
-            if (eq == cudaErrorNotReady) eq = cudaEventSynchronize(ct.e);
-            if (eq == cudaSuccess && cudaEventElapsedTime(&ms, ct.b, ct.e) == cudaSuccess) { ct.ms += ms; ++ct.n; }
-            ct.pending = false;
-            if (ct.n > 0 && ct.n % 300 == 0)
-                std::fprintf(stderr, "strata verify: commit graph %.3f ms GPU on average over %lld commits\n", ct.ms / (double) ct.n,
-                             (long long) ct.n);
-        }
-        if (commit_exec_ == nullptr) { err = "verify: commit graph not captured"; return false; }
-        if (timing_active) cudaEventRecord(ct.b, cs_);
-        const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
-        if (timing_active) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
-        if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+        if (le != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
         if (gdn_commit_log_used_ && last_t_ > 1) {
             ++recorded_gdn_commits_;
             // Count launched two-group windows, not candidate captures. A
@@ -326,10 +353,10 @@ bool Verifier::commit(int n_keep, std::string& err) {
 #endif
         ) {
             const cudaError_t se = cudaStreamSynchronize(cs_);
-            if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+            if (se != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
         } else {
             const cudaError_t re = cudaEventRecord(commit_done_, cs_);
-            if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
+            if (re != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
 #if defined(_WIN32)
             (void) cudaStreamQuery(cs_);
 #endif
@@ -374,7 +401,7 @@ bool Verifier::wait_commit(std::string& err) {
         commit_pending_ = false;
         cudaError_t se = cudaEventQuery(commit_done_);
         if (se == cudaErrorNotReady) se = cudaEventSynchronize(commit_done_);
-        if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+        if (se != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
     }
     return next_ == nullptr || next_->wait_commit(err);
 }

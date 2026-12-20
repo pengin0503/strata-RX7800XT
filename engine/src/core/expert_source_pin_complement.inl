@@ -3,6 +3,7 @@ namespace {
 inline uint64_t pin_complement_wddm_reserve_bytes() noexcept {
     const char* r = std::getenv("STRATA_WDDM_SHARED_RESERVE_MIB");
     uint64_t mib = 2048ull;
+    if (r != nullptr) while (*r == ' ' || *r == '\t' || *r == '\n' || *r == '\r') ++r;
     if (r != nullptr && *r != '\0' && *r != '-') {
         char* end = nullptr;
         errno = 0;
@@ -35,7 +36,10 @@ inline int pin_complement_guard_from_env() noexcept {
     const char* v = std::getenv("STRATA_PIN_GUARD");
     if (v == nullptr) return 1;
     long parsed = 0L;
-    return parse_env_long(v, parsed) ? (int) parsed : 0;
+    if (!parse_env_long(v, parsed)) return 0;
+    if (parsed < 0L) return 0;
+    if (parsed > 2L) return 2;
+    return (int) parsed;
 }
 #endif
 
@@ -650,7 +654,8 @@ bool FileExpertSource::pin_cache_complement(
                     constexpr uint64_t kRegStep = 2ull << 30;
                     bool reg_ok = false;
                     for (uint64_t want = start; want >= min_want && want > 0; want = want > kRegStep ? want - kRegStep : 0) {
-                        const uint64_t cw = trim_to_expert_boundary(want);
+                        uint64_t cw = trim_to_expert_boundary(want);
+                        if (cw < bytes) cw = trim_to_expert_boundary(cw & ~4095ull);
                         if (cw == 0) break;
                         if (cudaHostRegister(arena, (size_t) cw, cudaHostRegisterMapped | cudaHostRegisterPortable) ==
                             cudaSuccess) {
@@ -674,6 +679,7 @@ bool FileExpertSource::pin_cache_complement(
                     if (!reg_ok && stop_reason != nullptr && *stop_reason == nullptr)
                         *stop_reason = "the driver refused to page-lock it";
                 };
+                uint64_t paced_got = bytes;
                 if (paced) {
                     // #1250: the pages are taken in 1 GiB steps by ordinary page faults (which reclaim file cache as
                     // they need to), each only while the RAM available (the cgroup's room included) stays above the
@@ -722,6 +728,7 @@ bool FileExpertSource::pin_cache_complement(
                         }
                         got += step;
                     }
+                    paced_got = got;
                     const uint64_t w = trim_to_expert_boundary(got);
                     if (w > 0) register_prefix(w, 1ull, &stop);
                     lock_off = partial_pin;
@@ -747,10 +754,17 @@ bool FileExpertSource::pin_cache_complement(
                     note += std::string("; ") + msg;
                 }
                 if (!paced) lock_off = partial_pin;
-                // (paced: lock_off was set above)
+                // Advance past a non-page-aligned partial_pin so lock_resident never double-locks the boundary page.
+                if (lock_off > 0 && (lock_off & 4095ull) != 0) {
+                    lock_off = (lock_off <= (std::numeric_limits<uint64_t>::max)() - 4095ull)
+                                   ? (std::min<uint64_t>)(bytes, (lock_off + 4095ull) & ~4095ull)
+                                   : bytes;
+                }
+                // (paced: never mlock past the pages actually touched before the OOM guard stopped)
+                const uint64_t lock_end = paced ? paced_got : bytes;
                 const strata::platform::LockResult lr =
-                    lock_off < bytes ? strata::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off)
-                                     : strata::platform::LockResult{true, 0, ""};
+                    lock_off < lock_end ? strata::platform::lock_resident((uint8_t*) arena + lock_off, lock_end - lock_off)
+                                        : strata::platform::LockResult{true, 0, ""};
                 locked = lr.locked_bytes;
                 note += (note.empty() ? "" : "; ") + lr.note;
             }
@@ -839,10 +853,12 @@ bool FileExpertSource::pin_cache_complement(
 #if !defined(_WIN32)
             if (role_ptr_.empty()) {   // experts.bin; the GGUF in place leaves its pages to the OS
             const uint64_t layer_offset = layer_offsets_[(size_t) layer];
-            const uint64_t layer_bytes = blob_bytes * (uint64_t) n_expert_;
-            const uint64_t layer_end = layer_offset + layer_bytes;
+            const bool lb_ok = blob_bytes == 0 || (uint64_t) n_expert_ <= (std::numeric_limits<uint64_t>::max)() / blob_bytes;
+            const uint64_t layer_bytes = lb_ok ? blob_bytes * (uint64_t) n_expert_ : 0;
+            const bool le_ok = lb_ok && layer_offset <= mapped_bytes_ && layer_bytes <= mapped_bytes_ - layer_offset;
+            const uint64_t layer_end = le_ok ? layer_offset + layer_bytes : 0;
             const uint64_t page = (uint64_t) page_size;
-            if (layer_bytes > 0 && !unmapped_ && base_ != nullptr && layer_end <= mapped_bytes_) {
+            if (le_ok && layer_bytes > 0 && page > 0 && !unmapped_ && base_ != nullptr) {
                 const uint64_t advice_start = layer_offset - layer_offset % page;
                 const uint64_t end_remainder = layer_end % page;
                 const uint64_t extra = end_remainder == 0 ? 0 : page - end_remainder;
@@ -903,7 +919,7 @@ bool FileExpertSource::pin_cache_complement(
     if (pin_complement_verify_from_env() && host != nullptr && bytes > 0) {
         // tests: the copy's checksum (FNV-1a of each 1 GiB piece on its own thread, then of those), any reader
         constexpr uint64_t kPiece = 1ull << 30;
-        const size_t pieces = (size_t) ((bytes + kPiece - 1) / kPiece);
+        const size_t pieces = (size_t) ((bytes - 1) / kPiece + 1);
         std::vector<uint64_t> ph(pieces, 0);
         std::atomic<size_t> next_piece{0};
         auto hash_work = [&] {

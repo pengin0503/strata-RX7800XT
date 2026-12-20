@@ -41,7 +41,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     mmq::IdentityDemand mmq_identity;
     auto use_mmq_identity = [&] {
         mmq_identity.need(m.ids_identity != nullptr, [&] {
-            mmq::iota(m.ids_identity, (int64_t) mmq_ids_rows((size_t) m.T), m.cs);
+            const size_t n_rows = mmq_ids_rows((size_t) m.T);
+            if (n_rows > 0) mmq::iota(m.ids_identity, (int64_t) n_rows, m.cs);
         });
     };
     if (mmq_identity_mode != 1) use_mmq_identity();
@@ -149,8 +150,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             return false;
         }
         if (gi + 1 < (int64_t) flat.size()) {
-            if (pf_sync_event_fast(m.ple_copied[ple_buf ^ 1]) != hipSuccess) {
-                err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+            if (const cudaError_t st = pf_sync_event_fast(m.ple_copied[ple_buf ^ 1]); st != cudaSuccess) {
+                err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(st);
                 return false;
             }
             ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = gi + 1, b = ple_buf ^ 1] {
@@ -346,6 +347,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     uint64_t lm_mix_candidates = 0, retained_slot_supers = 0;
     for (size_t sci = 0; sci < supers.size(); ++sci) {
         const std::vector<LmSub>& subs = supers[sci];
+        if (subs.empty()) continue;
         int64_t Sn = 0;
         for (const LmSub& sb : subs) Sn = std::max(Sn, sb.t0 + sb.T);
         QsaRopeChunk lm_angles;
@@ -518,8 +520,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     ++stats_.chunks;
                     if (!dump_final_residuals_64(m.R, T, p0, c0, cs, err)) return false;
                     if (on_chunk || on_stage_chunk) {
-                        if (pf_sync_stream_fast((hipStream_t) cs) != hipSuccess) {
-                            err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+                        if (const cudaError_t st = pf_sync_stream_fast((hipStream_t) cs); st != cudaSuccess) {
+                            err = std::string("prefill: ") + cudaGetErrorString(st);
                             return false;
                         }
                         lm_mid_ = c != last_seg0 && last_seg0 >= 0;
@@ -824,7 +826,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_on && tap_super_rows > 0) {
-            if (pf_sync_stream_fast((hipStream_t) cs) != hipSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+            if (const cudaError_t st = pf_sync_stream_fast((hipStream_t) cs); st != cudaSuccess) { err = std::string("prefill: ") + cudaGetErrorString(st); return false; }
             if (!on_taps(tap_dev_, tap_super_rows, super_pos + tap_s0, err)) return false;
         }
 #endif
@@ -844,8 +846,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     }
     lm_mid_ = false;
     if (ple_next.valid()) ple_next.wait();
-    if (pf_sync_stream_fast((hipStream_t) cs) != hipSuccess) {
-        err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+    if (const cudaError_t st = pf_sync_stream_fast((hipStream_t) cs); st != cudaSuccess) {
+        err = std::string("prefill: ") + cudaGetErrorString(st);
         return false;
     }
     if (const cudaError_t cst = pf_sync_stream_fast(m.copy); cst != cudaSuccess) {

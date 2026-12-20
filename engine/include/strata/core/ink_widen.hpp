@@ -19,6 +19,8 @@ inline bool ink_dspark_wants_f32(const std::string& name, size_t rank, int wfmt)
 
 // n little-endian 16-bit values (BF16 when wfmt == 102, IEEE half when 103) widened to n floats at dst.
 inline void ink_widen16_to_f32(const uint8_t* src, int wfmt, size_t n, uint8_t* dst) {
+    if (n == 0 || src == nullptr || dst == nullptr) return;
+    if (wfmt != 102 && wfmt != 103) return;
     for (size_t i = 0; i < n; ++i) {
         const uint32_t h = static_cast<uint32_t>(src[2 * i]) | (static_cast<uint32_t>(src[2 * i + 1]) << 8);
         uint32_t u;

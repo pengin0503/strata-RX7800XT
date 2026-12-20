@@ -47,6 +47,8 @@
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/kfd_quiet.hpp"   // LOAD: the first prompt's buffers at init (integrated gfx11, Linux HIP)
 #include <atomic>
+#include <cstdint>
+#include <cstdlib>
 #if defined(__cpp_lib_atomic_wait)
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
 #endif
@@ -126,9 +128,11 @@ bool ple_batch_enabled() {
     int dev = 0, major = 0, minor = 0;
     if constexpr (!kHip) {
         if (env == nullptr) {
-            if (cudaGetDevice(&dev) == cudaSuccess) {
-                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+            if (cudaGetDevice(&dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+                major = 0;
+                minor = 0;
             }
             (void) cudaGetLastError();
         }
@@ -304,6 +308,7 @@ void down(const Layer&, void*) {}
 #endif
 
 #if defined(STRATA_GPU_METAL)
+#include <functional>
 // The Metal backend reads a prompt through its decode window (metal/src/engine/window.cpp): init keeps the chunk, run
 // hands over, draft_kv declines (the MTP hook reads the window's rows itself).
 namespace strata::metal_engine {

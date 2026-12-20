@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace strata::core {
 
@@ -27,9 +28,14 @@ constexpr size_t kCkptReadyMax = 4;              ///< a park needs the live stat
 inline ParkPoolPlan park_pool_plan(uint64_t cache_mib, uint64_t ckpt_bytes) {
     ParkPoolPlan p;
     if (cache_mib == 0) return p;
-    const size_t seg = std::min<uint64_t>(kSegpoolMaxMib, cache_mib / 4) / 64 * 64;
+    const size_t seg = static_cast<size_t>((std::min)(static_cast<uint64_t>(kSegpoolMaxMib), cache_mib / 4) / 64 * 64);
     p.segpool_mib = seg >= kSegpoolMinMib ? seg : 0;
-    if (ckpt_bytes > 0) p.ckpt_ready = (size_t) std::min<uint64_t>(kCkptReadyMax, (cache_mib << 20) / 12 / ckpt_bytes);
+    if (ckpt_bytes > 0) {
+        const uint64_t cache_bytes = (cache_mib > ((std::numeric_limits<uint64_t>::max)() >> 20))
+            ? (std::numeric_limits<uint64_t>::max)()
+            : (cache_mib << 20);
+        p.ckpt_ready = static_cast<size_t>((std::min)(static_cast<uint64_t>(kCkptReadyMax), cache_bytes / 12 / ckpt_bytes));
+    }
     return p;
 }
 

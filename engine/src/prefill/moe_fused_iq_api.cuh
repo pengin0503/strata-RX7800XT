@@ -476,7 +476,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     g_h11p_product_route = {};
 #endif
-    if (b.e1 <= b.e0 || (b.e1 - b.e0) > kMaxBatch || n <= 0 || n_expert <= 0 || !scratch || !src || !ha || !dm) return;
+    if (b.e0 < 0 || b.e1 <= b.e0 || b.e1 > n_expert || (b.e1 - b.e0) > kMaxBatch || n <= 0 || n_expert <= 0 || !scratch || !src || !ha || !dm) return;
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     const bool t75_missing = d.t75 && !t75_pair_ok(d, g.gu_type, g.d_type);   // (Turing: an instance that was not set up would fail to launch)
@@ -973,7 +973,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     g_h11p_product_route = {};
 #endif
-    if (b.e1 <= b.e0 || n <= 0 || n_expert <= 0 || !scratch || !xa || !src || !ha || !dm) return;
+    if (b.e0 < 0 || b.e1 <= b.e0 || b.e1 > n_expert || (b.e1 - b.e0) > kBatchRoom || n <= 0 || n_expert <= 0 || !scratch || !xa || !src || !ha || !dm) return;
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     // (no Q5_0 / K-quant / Q5_1 form of the NT = 256 kernels: native_supported keeps those layers off this path)

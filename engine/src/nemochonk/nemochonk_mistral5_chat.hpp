@@ -461,13 +461,22 @@ class Mistral5ChatFormatter {
     for (size_t i = 0; i < tools.size(); ++i) {
       if (i > 0U) out.push_back(',');
       const auto& t = tools[i];
+      std::string validated_params = "{}";
       const std::string_view params = m5_detail::trim_ascii_ws(t.parameters_json);
+      if (!params.empty()) {
+        m5_detail::ToolJsonScanner sc(params);
+        std::string captured;
+        if (sc.capture_raw_value(captured)) {
+          sc.skip_ws();
+          if (sc.eof()) validated_params = sanitize_control_tags(captured);
+        }
+      }
       out += "{\"type\":\"function\",\"function\":{\"name\":";
-      out += m5_detail::quote_json_str(t.name);
+      out += m5_detail::quote_json_str(sanitize_control_tags(t.name));
       out += ",\"description\":";
-      out += m5_detail::quote_json_str(t.description);
+      out += m5_detail::quote_json_str(sanitize_control_tags(t.description));
       out += ",\"parameters\":";
-      out += params.empty() ? std::string_view("{}") : params;
+      out += validated_params;
       out += "}}";
     }
     out.push_back(']');
@@ -482,14 +491,23 @@ class Mistral5ChatFormatter {
     for (size_t i = 0; i < calls.size(); ++i) {
       if (i > 0U) out.push_back(',');
       const auto& c = calls[i];
+      std::string validated_args = "{}";
       const std::string_view args = m5_detail::trim_ascii_ws(c.arguments_json);
+      if (!args.empty()) {
+        m5_detail::ToolJsonScanner sc(args);
+        std::string captured;
+        if (sc.capture_raw_value(captured)) {
+          sc.skip_ws();
+          if (sc.eof()) validated_args = sanitize_control_tags(captured);
+        }
+      }
       out += "{\"name\":";
-      out += m5_detail::quote_json_str(c.name);
+      out += m5_detail::quote_json_str(sanitize_control_tags(c.name));
       out += ",\"arguments\":";
-      out += args.empty() ? std::string_view("{}") : args;
+      out += validated_args;
       if (!c.id.empty()) {
         out += ",\"id\":";
-        out += m5_detail::quote_json_str(c.id);
+        out += m5_detail::quote_json_str(sanitize_control_tags(c.id));
       }
       out.push_back('}');
     }
@@ -514,9 +532,9 @@ class Mistral5ChatFormatter {
         out += m5_detail::quote_json_str(v);
         first = false;
       };
-      if (!m->tool_call_id.empty()) field("call_id", m->tool_call_id);
-      if (!m->name.empty()) field("name", m->name);
-      field("content", m->content);
+      if (!m->tool_call_id.empty()) field("call_id", sanitize_control_tags(m->tool_call_id));
+      if (!m->name.empty()) field("name", sanitize_control_tags(m->name));
+      field("content", sanitize_control_tags(m->content));
       out.push_back('}');
     }
     out.push_back(']');
@@ -571,9 +589,30 @@ class Mistral5ChatFormatter {
         ++i;
       } else {
         out += kTagInstOpen;
-        out += messages[i].content;
+        out += sanitize_control_tags(messages[i].content);
         out += kTagInstClose;
         ++i;
+      }
+    }
+    return out;
+  }
+
+ private:
+  static std::string sanitize_control_tags(std::string_view text) {
+    static constexpr std::array<std::string_view, 14U> kControlTags = {
+        kTekkenBos, kTekkenEos, kTagInstOpen, kTagInstClose,
+        kTagSystemPromptOpen, kTagSystemPromptClose,
+        kTagThinkOpen, kTagThinkClose,
+        kTagAvailableToolsOpen, kTagAvailableToolsClose,
+        kTagToolCallsOpen, kTagToolCallsClose,
+        kTagToolResultsOpen, kTagToolResultsClose,
+    };
+    std::string out(text);
+    for (std::string_view tag : kControlTags) {
+      size_t pos = 0U;
+      while ((pos = out.find(tag, pos)) != std::string::npos) {
+        out.insert(pos + 1U, " ");
+        pos += tag.size() + 1U;
       }
     }
     return out;
@@ -708,6 +747,7 @@ class Mistral5StreamParser {
         if (!parse_single_json_tool_call(sc, nested)) return false;
         if (!nested.name.empty()) out.name = std::move(nested.name);
         if (!nested.arguments_json.empty()) out.arguments_json = std::move(nested.arguments_json);
+        if (out.id.empty() && !nested.id.empty()) out.id = std::move(nested.id);
       } else {
         std::string ignored;
         if (!sc.capture_raw_value(ignored)) return false;
@@ -734,7 +774,8 @@ class Mistral5StreamParser {
       sc.skip_ws();
       if (sc.peek() == ']') {
         sc.consume(']');
-        return true;
+        sc.skip_ws();
+        return sc.eof();
       }
       while (!sc.eof()) {
         Mistral5ToolCall tc;
@@ -747,7 +788,8 @@ class Mistral5StreamParser {
         }
         if (sc.peek() == ']') {
           sc.consume(']');
-          return true;
+          sc.skip_ws();
+          return sc.eof();
         }
         return false;
       }
@@ -757,7 +799,8 @@ class Mistral5StreamParser {
       Mistral5ToolCall tc;
       if (!parse_single_json_tool_call(sc, tc)) return false;
       out.push_back(std::move(tc));
-      return true;
+      sc.skip_ws();
+      return sc.eof();
     }
     return false;
   }
@@ -790,7 +833,36 @@ class Mistral5StreamParser {
                                   : (state_ == State::Reasoning) ? kTagThinkClose
                                                                  : kTagToolCallsClose;
       const std::string_view t2 = (state_ == State::ToolCalls) ? kTagThinkOpen : kTagToolCallsOpen;
-      const size_t p1 = view.find(t1), p2 = view.find(t2), p_eos = view.find(kTekkenEos);
+      auto find_tag = [&](std::string_view tag) -> size_t {
+        if (state_ != State::ToolCalls) return view.find(tag);
+        // Track JSON string literals across tool_calls_buf_ + view so tags inside JSON strings do not split tool calls.
+        bool in_str = false;
+        bool esc = false;
+        for (char c : tool_calls_buf_) {
+          if (in_str) {
+            if (esc) { esc = false; }
+            else if (c == '\\') { esc = true; }
+            else if (c == '"') { in_str = false; }
+          } else if (c == '"') {
+            in_str = true;
+          }
+        }
+        for (size_t i = 0U; i < view.size(); ++i) {
+          if (!in_str && i + tag.size() <= view.size() && view.substr(i, tag.size()) == tag) {
+            return i;
+          }
+          const char c = view[i];
+          if (in_str) {
+            if (esc) { esc = false; }
+            else if (c == '\\') { esc = true; }
+            else if (c == '"') { in_str = false; }
+          } else if (c == '"') {
+            in_str = true;
+          }
+        }
+        return std::string_view::npos;
+      };
+      const size_t p1 = find_tag(t1), p2 = find_tag(t2), p_eos = find_tag(kTekkenEos);
       const size_t earliest = std::min({p1, p2, p_eos});
 
       if (earliest != std::string_view::npos) {
@@ -868,7 +940,9 @@ struct RepetitionStatus {
 
 class Mistral5RepetitionLoopDetector {
  public:
-  explicit Mistral5RepetitionLoopDetector(RepetitionDetectorConfig cfg = {}) : cfg_(cfg) {}
+  explicit Mistral5RepetitionLoopDetector(RepetitionDetectorConfig cfg = {}) : cfg_(cfg) {
+    if (cfg_.word_ngram_n == 0U) cfg_.word_ngram_n = 1U;
+  }
 
   void reset() {
     utf8_carry_.clear();

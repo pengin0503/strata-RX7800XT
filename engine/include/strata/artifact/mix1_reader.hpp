@@ -162,19 +162,24 @@ public:
         map_ = m;
         base_ = static_cast<const uint8_t*>(p);
 #else
-        int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+        int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) throw std::runtime_error("Mix1Reader: cannot open " + path_);
         struct stat st{};
-        if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
             ::close(fd);
-            throw std::runtime_error("Mix1Reader: fstat failed or empty file");
+            throw std::runtime_error("Mix1Reader: fstat failed, empty, or not a regular file");
         }
-        size_ = (uint64_t)st.st_size;
-        void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+        const uint64_t fsz = (uint64_t)st.st_size;
+        if (fsz > (std::numeric_limits<size_t>::max)()) {
+            ::close(fd);
+            throw std::runtime_error("Mix1Reader: file too large to map");
+        }
+        void* p = mmap(nullptr, static_cast<size_t>(fsz), PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) {
             ::close(fd);
             throw std::runtime_error("Mix1Reader: mmap failed");
         }
+        size_ = fsz;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         if (size_ >= (2u << 20)) (void)madvise(p, size_, MADV_HUGEPAGE);
 #endif
@@ -386,16 +391,22 @@ private:
             if (e.offset > size_ || e.nbytes > size_ - e.offset) {
                 throw std::runtime_error("Mix1Reader: tensor byte span out of file range for " + e.name);
             }
-            if (pfirst > pl_cnt || n_pl > pl_cnt - pfirst) {
-                throw std::runtime_error("Mix1Reader: plane span out of range for " + e.name);
+            if (pfirst > pl_cnt || n_pl > pl_cnt - pfirst ||
+                n_pl != static_cast<uint32_t>(encodings_[e.enc_index].n_planes)) {
+                throw std::runtime_error("Mix1Reader: plane span out of range or count mismatch for " + e.name);
             }
             e.planes.resize(n_pl);
             for (uint32_t p = 0; p < n_pl; ++p) {
                 const uint64_t pb = pl_off + (pfirst + p) * kMix1PlaneSize;
                 e.planes[p].offset = read_at<uint64_t>(pb + 0);
                 e.planes[p].nbytes = read_at<uint64_t>(pb + 8);
+                if (e.planes[p].offset > size_ || e.planes[p].nbytes > size_ - e.planes[p].offset) {
+                    throw std::runtime_error("Mix1Reader: plane span out of file range for " + e.name);
+                }
             }
-            by_name_.emplace(std::string_view(e.name), i);
+            if (!by_name_.emplace(std::string_view(e.name), i).second) {
+                throw std::runtime_error("Mix1Reader: duplicate entry name " + e.name);
+            }
         }
 
         // Parse vocab (section 5)
@@ -406,7 +417,10 @@ private:
         vocab_pad_ = 248044;
         const uint64_t voff = sec_off[5];
         const uint64_t vbytes = sec_cnt[5];
-        if (vbytes >= 128 && voff <= size_ && vbytes <= size_ - voff) {
+        if (vbytes > 0 && (vbytes < 128 || voff > size_ || vbytes > size_ - voff)) {
+            throw std::runtime_error("Mix1Reader: invalid vocab section");
+        }
+        if (vbytes >= 128) {
             const uint32_t nt = read_at<uint32_t>(voff + 4);
             const uint64_t tok_text_off = read_at<uint64_t>(voff + 16);
             vocab_bos_ = read_at<int32_t>(voff + 56);
@@ -416,8 +430,11 @@ private:
             if (nt > (1u << 22)) {
                 throw std::runtime_error("Mix1Reader: implausible vocab token count");
             }
-            if (nt > 0 && tok_text_off > 0 && tok_text_off <= size_ &&
-                static_cast<uint64_t>(nt) * 8u <= size_ - tok_text_off) {
+            if (nt > 0 && (tok_text_off < voff || tok_text_off > voff + vbytes ||
+                static_cast<uint64_t>(nt) * 8u > (voff + vbytes) - tok_text_off)) {
+                throw std::runtime_error("Mix1Reader: vocab token table out of bounds");
+            }
+            if (nt > 0) {
                 vocab_tokens_.resize(nt);
                 for (uint32_t i = 0; i < nt; ++i) {
                     const uint64_t rel = read_at<uint64_t>(tok_text_off + static_cast<uint64_t>(i) * 8u);

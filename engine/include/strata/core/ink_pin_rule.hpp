@@ -8,6 +8,8 @@
 // An unknown available RAM (0) pins up to 8 GiB on Windows and always on Linux, as before. The caller falls back to the pageable path with one INFO line
 // when this says no, or when the allocation fails.
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -26,8 +28,15 @@ inline InkPinRule ink_pin_rule(bool windows, uint64_t bytes, uint64_t avail, con
     constexpr uint64_t kFloor = 8 * GiB;   // available RAM that must remain after pinning (Windows)
     InkPinRule r;
     if (env_gib != nullptr && env_gib[0] != 0) {
-        const double n = std::atof(env_gib);
-        if (!std::isfinite(n) || !(n > 0.0)) { r.why = "STRATA_INK_PIN_GB=0 turns pinning off"; return r; }
+        errno = 0;
+        char* end = nullptr;
+        const double n = std::strtod(env_gib, &end);
+        while (end != nullptr && *end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        if (end == env_gib || (end != nullptr && *end != '\0') || errno == ERANGE || !std::isfinite(n)) {
+            r.why = "STRATA_INK_PIN_GB invalid";
+            return r;
+        }
+        if (!(n > 0.0)) { r.why = "STRATA_INK_PIN_GB=0 turns pinning off"; return r; }
         constexpr double kTwoPow64 = 18446744073709551616.0;
         const double scaled = n * static_cast<double>(GiB);
         r.cap = (!std::isfinite(scaled) || scaled >= kTwoPow64)

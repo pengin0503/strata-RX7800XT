@@ -64,8 +64,25 @@ bool split_path(const std::string& path, std::string& dir, std::string& leaf, st
         "/"
 #endif
     );
-    dir = cut == std::string::npos ? std::string() : path.substr(0, cut == 0 ? 1 : cut);
-    leaf = cut == std::string::npos ? path : path.substr(cut + 1);
+    if (cut == std::string::npos) {
+#ifdef _WIN32
+        if (path.size() >= 2 &&
+            ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+            path[1] == ':') {
+            dir = path.substr(0, 2);
+            leaf = path.substr(2);
+        } else {
+            dir.clear();
+            leaf = path;
+        }
+#else
+        dir.clear();
+        leaf = path;
+#endif
+    } else {
+        dir = path.substr(0, cut == 0 ? 1 : cut);
+        leaf = path.substr(cut + 1);
+    }
     if (leaf.empty() || leaf == "." || leaf == "..") { error = "session file: " + path + " names no file"; return false; }
     return true;
 }
@@ -105,10 +122,10 @@ public:
     // a new file that did not exist (CREATE_NEW: never an existing file or link)
     bool create_new(const std::wstring& path) {
         close_quietly();
-        refused_ = false; missing_ = false;
+        refused_ = false; missing_ = false; last_error_ = 0;
         h_ = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (h_ == INVALID_HANDLE_VALUE) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
+        if (h_ == INVALID_HANDLE_VALUE) { { const DWORD c_ = GetLastError(); last_error_ = c_; kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
         return true;
     }
     // a session to restore: the name itself is opened, never what a link or reparse point there points to; it must be
@@ -230,6 +247,7 @@ public:
     SessionError kind() const { return kind_; }
     // a validation refusal (a link, not a regular file, ...): bad input, not an I/O failure
     bool refused() const { return refused_; }
+    DWORD last_error_code() const { return last_error_; }
 private:
     void close_quietly() {
         if (h_ != INVALID_HANDLE_VALUE) {
@@ -238,6 +256,7 @@ private:
         }
     }
     HANDLE h_ = INVALID_HANDLE_VALUE;
+    DWORD last_error_ = 0;
     SessionError kind_ = SessionError::io;
     bool refused_ = false;
     bool missing_ = false;
@@ -265,7 +284,8 @@ public:
             if (!wide(temp_name(leaf_), name)) { error = "session file: temporary name conversion failed"; return false; }
             temp_ = prefix_ + name;
             if (f.create_new(temp_)) { own_ = true; return true; }
-            if (GetLastError() != ERROR_FILE_EXISTS && GetLastError() != ERROR_ALREADY_EXISTS) break;
+            const DWORD code = f.last_error_code();
+            if (code != ERROR_FILE_EXISTS && code != ERROR_ALREADY_EXISTS) break;
         }
         error = f.error();
         return false;

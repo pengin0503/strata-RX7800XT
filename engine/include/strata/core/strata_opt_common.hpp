@@ -7,6 +7,7 @@
 //
 // Portable C++17 header-only (Windows 11 MSVC/Clang-CL + Linux GCC).
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -27,6 +28,10 @@ inline constexpr std::uint64_t kRdna3MallBytes = 64ULL << 20;  // 64 MiB Infinit
 namespace detail {
 
 inline const char* read_env_cstr(const char* name) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    (void) name;
+    return nullptr;
+#else
     if (name == nullptr || name[0] == '\0') {
         return nullptr;
     }
@@ -39,6 +44,7 @@ inline const char* read_env_cstr(const char* name) noexcept {
 #pragma warning(pop)
 #endif
     return val;
+#endif
 }
 
 }  // namespace detail
@@ -56,8 +62,9 @@ inline double env_double(const char* name, double fallback) noexcept {
         return fallback;
     }
     char* end = nullptr;
+    errno = 0;
     const double parsed = std::strtod(v, &end);
-    if (end == v || *end != '\0' || !std::isfinite(parsed)) {
+    if (errno != 0 || end == v || *end != '\0' || !std::isfinite(parsed)) {
         return fallback;
     }
     return parsed;
@@ -70,10 +77,11 @@ inline int env_int(const char* name, int fallback) noexcept {
         return fallback;
     }
     char* end = nullptr;
+    errno = 0;
     const long long parsed = std::strtoll(v, &end, 10);
-    if (end == v || *end != '\0' ||
-        parsed < static_cast<long long>(std::numeric_limits<int>::min()) ||
-        parsed > static_cast<long long>(std::numeric_limits<int>::max())) {
+    if (errno != 0 || end == v || *end != '\0' ||
+        parsed < static_cast<long long>((std::numeric_limits<int>::min)()) ||
+        parsed > static_cast<long long>((std::numeric_limits<int>::max)())) {
         return fallback;
     }
     return static_cast<int>(parsed);

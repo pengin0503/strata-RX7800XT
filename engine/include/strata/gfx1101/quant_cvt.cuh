@@ -37,7 +37,7 @@ STRATA_GFX1101_HD uint16_t f32_to_f16_rne(float f) noexcept {
     if (abs_bits >= 0x7F800000u) {
         if (abs_bits > 0x7F800000u) {
             const uint32_t nan_payload = (abs_bits >> 13u) & 0x03FFu;
-            return static_cast<uint16_t>(sign | 0x7E00u | (nan_payload ? nan_payload : 1u));
+            return static_cast<uint16_t>(sign | 0x7E00u | nan_payload);
         }
         return static_cast<uint16_t>(sign | 0x7C00u);
     }
@@ -310,10 +310,13 @@ STRATA_GFX1101_HD int32_t sudot4_safe(int32_t a, int32_t b, int32_t acc) noexcep
 /// (`a < b` => `float_to_ordered_u32(a) < float_to_ordered_u32(b)`).
 /// Normalizes `-0.0f` to `+0.0f`; maps NaN to `0u`.
 STRATA_GFX1101_HD uint32_t float_to_ordered_u32(float f) noexcept {
-    if (f != f) {
+    uint32_t bits = std::bit_cast<uint32_t>(f);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
         return 0u;
     }
-    const uint32_t bits = std::bit_cast<uint32_t>(f + 0.0f);
+    if (bits == 0x80000000u) {
+        bits = 0u;
+    }
     return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 

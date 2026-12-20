@@ -101,7 +101,7 @@ struct Stager {
     bool init(size_t blob_bytes, int nthreads, bool defer = false) {
         if (const char* v = env_cfg::stager_ring_raw()) kRing = std::clamp(pf_env::parse_int(v, kRing), 2, 256);
         deferred_blob_bytes = blob_bytes;
-        deferred_nthreads = std::max(1, nthreads);
+        deferred_nthreads = (std::max)(1, nthreads);
         if (defer) return true;
         return ensure_init();
     }
@@ -147,7 +147,7 @@ struct Stager {
         }
         // Dynamically read once per Stager lifetime (zero static env caching).
         const bool keep = pf_env::parse_int(std::getenv("STRATA_AUX_STAGER"), 1) == 0;
-        const int n_workers = std::max(1, deferred_nthreads);
+        const int n_workers = (std::max)(1, deferred_nthreads);
         threads.reserve((size_t) n_workers);
         for (int t = 0; t < n_workers; ++t)
             threads.emplace_back([this, keep] {
@@ -188,7 +188,7 @@ struct Stager {
                 // pp-opt: a run of up to `batch` consecutive jobs (batch <= kRing, so the earliest unfinished run
                 // never waits for a buffer of its own)
                 int k = 1;
-                const int want = std::clamp(batch, 1, std::min(kMaxBatch, kRing));
+                const int want = std::clamp(batch, 1, (std::min)(kMaxBatch, kRing));
                 const int j = claim(seen, want, k);
                 if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
                 for (int i = j; i < j + k; ++i) {
@@ -257,7 +257,7 @@ struct Stager {
             if ((uint32_t) (cur >> 32) != g) return -1;
             const int n = (int) ((cur >> 16) & 0xffff), j = (int) (cur & 0xffff);
             if (j >= n) return -1;
-            k = std::min(want, n - j);
+            k = (std::min)(want, n - j);
             if (head.compare_exchange_weak(cur, cur + (uint64_t) k, std::memory_order_acq_rel, std::memory_order_acquire))
                 return j;
         }
@@ -432,23 +432,24 @@ struct PeerPrefill {
     ~PeerPrefill() {
         if (dev < 0) return;
         int prev = 0;
-        cudaGetDevice(&prev);
-        cudaSetDevice(dev);
-        if (s) (void) pf_env::sync_stream_fast(s);
-        if (s_out) (void) pf_env::sync_stream_fast(s_out);
-        if (s_cp) (void) pf_env::sync_stream_fast(s_cp);
-        ctx.reset();
-        up_ring.release();
-        for (void* p : owned) cudaFree(p);
-        if (ev_done) cudaEventDestroy(ev_done);
-        for (cudaEvent_t e : ev_grp) if (e) cudaEventDestroy(e);
-        for (cudaEvent_t e : ev_dm) if (e) cudaEventDestroy(e);
-        for (cudaEvent_t e : pcopied) if (e) cudaEventDestroy(e);
-        for (cudaEvent_t e : pused) if (e) cudaEventDestroy(e);
-        if (s_cp) cudaStreamDestroy(s_cp);
-        if (s_out) cudaStreamDestroy(s_out);
-        if (s) cudaStreamDestroy(s);
-        cudaSetDevice(prev);
+        const bool have_prev = cudaGetDevice(&prev) == cudaSuccess;
+        if (cudaSetDevice(dev) == cudaSuccess) {
+            if (s) (void) pf_env::sync_stream_fast(s);
+            if (s_out) (void) pf_env::sync_stream_fast(s_out);
+            if (s_cp) (void) pf_env::sync_stream_fast(s_cp);
+            ctx.reset();
+            up_ring.release();
+            for (void* p : owned) (void) cudaFree(p);
+            if (ev_done) (void) cudaEventDestroy(ev_done);
+            for (cudaEvent_t e : ev_grp) if (e) (void) cudaEventDestroy(e);
+            for (cudaEvent_t e : ev_dm) if (e) (void) cudaEventDestroy(e);
+            for (cudaEvent_t e : pcopied) if (e) (void) cudaEventDestroy(e);
+            for (cudaEvent_t e : pused) if (e) (void) cudaEventDestroy(e);
+            if (s_cp) (void) cudaStreamDestroy(s_cp);
+            if (s_out) (void) cudaStreamDestroy(s_out);
+            if (s) (void) cudaStreamDestroy(s);
+        }
+        if (have_prev) (void) cudaSetDevice(prev);
         if (ev_in) cudaEventDestroy(ev_in);
         if (x_stream) { (void) pf_env::sync_stream_fast(x_stream); cudaStreamDestroy(x_stream); }
         if (ev_x) cudaEventDestroy(ev_x);

@@ -306,9 +306,10 @@ public:
         if (row_bytes == 0U) {
             return true;
         }
-        const std::size_t required_in = unique_count_ * row_bytes;
-        const std::size_t required_out = entry_count_ * row_bytes;
-        if (unique_row_bytes.size() < required_in || out_window_bytes.size() < required_out) {
+        if (unique_count_ > 0U && row_bytes > unique_row_bytes.size() / unique_count_) {
+            return false;
+        }
+        if (entry_count_ > 0U && row_bytes > out_window_bytes.size() / entry_count_) {
             return false;
         }
 

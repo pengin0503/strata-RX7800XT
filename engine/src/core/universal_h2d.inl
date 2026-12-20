@@ -84,6 +84,8 @@ struct UniversalDoubleBufH2D {
         raw = aligned = nullptr;
         reserved = buf_cap = 0;
         owner = -1;
+        next_buf = 0;
+        completed_batch();
     }
 
     ~UniversalDoubleBufH2D() {
@@ -130,7 +132,7 @@ struct UniversalDoubleBufH2D {
             err = "UniversalDoubleBufH2D: ring is poisoned after an unfenced pinned DMA failure";
             return false;
         }
-        const size_t exact = want_bytes ? align_up_zen5_cl(std::min(want_bytes, kMallCapHalfBufferBytes)) : 0;
+        const size_t exact = want_bytes ? align_up_zen5_cl((std::min)(want_bytes, kMallCapHalfBufferBytes)) : 0;
         if (must_drain && !drain(err)) return false;
         if (!copy_stream) {
             auto e = cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking);
@@ -150,23 +152,23 @@ struct UniversalDoubleBufH2D {
             (growth == H2DStagingGrowth::Environment && universal_h2d_growth_enabled());
         size_t target = exact;
         if (geometric && reserved != 0) {
-            target = std::max(exact, align_up_zen5_cl(std::min(
+            target = (std::max)(exact, align_up_zen5_cl((std::min)(
                 reserved + reserved / 2, kMallCapHalfBufferBytes)));
         }
         if (preferred_bytes > target) {
-            target = align_up_zen5_cl(std::min(preferred_bytes, kMallCapHalfBufferBytes));
+            target = align_up_zen5_cl((std::min)(preferred_bytes, kMallCapHalfBufferBytes));
         }
         if (!drain(err)) return false;
         if (raw) {
             const auto e = cudaFreeHost(raw);
+            if (e != cudaSuccess) return fail("pinned free", e, err);
             raw = aligned = nullptr;
             reserved = buf_cap = 0;
-            if (e != cudaSuccess) return fail("pinned free", e, err);
         }
         // A single allocation including alignment slack. Even if the base is misaligned at
         // the limit, reduce stride by one line rather than exceeding the global 52 MiB budget.
         constexpr size_t mask = kZen5CacheLineBytes - 1;
-        size_t bytes = std::min(2 * target + mask, kMallCapTotalStagingBytes);
+        size_t bytes = (std::min)(2 * target + mask, kMallCapTotalStagingBytes);
         void* allocation = nullptr;
         auto e = cudaHostAlloc(&allocation, bytes, cudaHostAllocDefault);
         if (e == cudaErrorMemoryAllocation && target != exact) {
@@ -174,7 +176,7 @@ struct UniversalDoubleBufH2D {
             // OOM, without leaving the recoverable allocation error latched.
             (void) cudaGetLastError();
             target = exact;
-            bytes = std::min(2 * target + mask, kMallCapTotalStagingBytes);
+            bytes = (std::min)(2 * target + mask, kMallCapTotalStagingBytes);
             allocation = nullptr;
             e = cudaHostAlloc(&allocation, bytes, cudaHostAllocDefault);
         }
@@ -217,7 +219,7 @@ struct UniversalDoubleBufH2D {
         const void* prev_pinned_ptr = nullptr;
         for (int i = 0; i < count; ++i) {
             if (!parts[i].n) continue;
-            largest = std::max(largest, (size_t) parts[i].n);
+            largest = (std::max)(largest, (size_t) parts[i].n);
             if (direct && parts[i].p != prev_pinned_ptr) {
                 direct = is_pinned_host_ptr(parts[i].p);
                 if (direct) prev_pinned_ptr = parts[i].p;
@@ -247,7 +249,7 @@ struct UniversalDoubleBufH2D {
                 if (!p.n) continue;
                 if (p.at != prev_end) run = 0;
                 run += static_cast<size_t>(std::min<uint64_t>(p.n, kPackPreferredCap - run));
-                preferred = std::max(preferred, run);
+                preferred = (std::max)(preferred, run);
                 prev_end = p.at + p.n;
                 if (preferred == kPackPreferredCap) break;
             }
@@ -294,7 +296,7 @@ struct UniversalDoubleBufH2D {
                 continue;
             }
             for (size_t off = 0; off < part.n;) {
-                const size_t step = std::min((size_t) part.n - off, buf_cap);
+                const size_t step = (std::min)((size_t) part.n - off, buf_cap);
                 const int b = next_buf;
                 uint8_t* slot = aligned + b * buf_cap;
                 if (pending[b]) {
@@ -328,7 +330,7 @@ struct UniversalDoubleBufH2D {
             }
         }
         if (end < cap) {
-            e = cudaMemsetAsync(dst + end, 0, std::min<size_t>(512, cap - end), copy_stream);
+            e = cudaMemsetAsync(dst + end, 0, (std::min)(size_t{512}, cap - end), copy_stream);
             if (e != cudaSuccess) return reject("tail clear", e);
             active.store(true, std::memory_order_release);
         }

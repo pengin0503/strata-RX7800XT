@@ -231,8 +231,9 @@ public:
         for (int i = 0; i < take_hist; ++i) {
             ctx[ctx_len++] = token_at(h_off + i);
         }
+        const int base_off = (std::max)(0, n_base - kCtxCap);
         for (int i = 0; i < keep_base; ++i) {
-            ctx[ctx_len++] = base[i];
+            ctx[ctx_len++] = base[base_off + i];
         }
         if (ctx_len < min_order_) return 0;
 
@@ -438,9 +439,9 @@ public:
     void index_upto(const int32_t* tokens, int end) {
         if (tokens == nullptr || end <= upto_) return;
         if (static_cast<size_t>(end) > prev_.size()) {
-            const size_t doubled = (prev_.size() <= static_cast<size_t>(std::numeric_limits<int>::max() / 2))
+            const size_t doubled = (prev_.size() <= static_cast<size_t>((std::numeric_limits<int>::max)() / 2))
                                        ? (prev_.size() * 2)
-                                       : static_cast<size_t>(std::numeric_limits<int>::max());
+                                       : static_cast<size_t>((std::numeric_limits<int>::max)());
             reset((std::max)(end, static_cast<int>(doubled)));
         }
         for (; upto_ < end; ++upto_) {
@@ -711,7 +712,8 @@ private:
 
     bool match_rule(const Rule& r, const std::vector<int32_t>& ids, int at,
                     int32_t (&caps)[kMaxSlots]) const noexcept {
-        if (r.nf <= 0 || at < 0 || at + r.nf > input_end_) return false;
+        const int lim = (std::min)(input_end_, static_cast<int>(ids.size()));
+        if (r.nf <= 0 || at < 0 || at > lim || r.nf > lim - at) return false;
         for (int k = 0; k < r.nf; ++k) {
             const int sid = static_cast<int>(r.from_slot_id[static_cast<size_t>(k)]);
             const size_t pos = static_cast<size_t>(at) + static_cast<size_t>(k);
@@ -965,7 +967,11 @@ public:
             n_prompt = 0;
         }
         input_end_ = static_cast<int>(n_prompt);
-        index_.reset(static_cast<int>(n_prompt) + (std::max)(64, max_extra_tokens));
+        const int64_t cap64 = static_cast<int64_t>(n_prompt) +
+                              static_cast<int64_t>((std::max)(64, max_extra_tokens));
+        const int cap = static_cast<int>(
+            (std::min)(cap64, static_cast<int64_t>((std::numeric_limits<int>::max)())));
+        index_.reset(cap);
         edit_.reset(input_end_);
         cur_ = -1;
         last_src_ = -1;
@@ -1050,6 +1056,10 @@ public:
             }
         }
         const int end = static_cast<int>(ids_.size());
+        if (accepted < 0 || accepted >= end) {
+            cur_ = -1;
+            return;
+        }
         const int n_emitted = accepted + 1;
         const int start_emitted = end - n_emitted;
         if (prop.source_pos >= 0 && start_emitted >= 0 &&
@@ -1390,7 +1400,7 @@ public:
     /// Observe outcome of a copy or edit pass (`rows_used` includes frontier).
     void observe(int rows_used, int accepted, int drafted, bool is_edit,
                  double pass_ms) {
-        if (!enabled_ || !std::isfinite(pass_ms) || pass_ms < 0.0) return;
+        if (!enabled_ || accepted < 0 || !std::isfinite(pass_ms) || pass_ms < 0.0) return;
         const bool full = drafted > 0 && accepted == drafted;
         if (rows_used > base_width_) {
             const int slot = width_slot(rows_used);
@@ -1591,7 +1601,7 @@ private:
     static constexpr double kPriorN = 4.0;
 
     static void ema(double& v, int& n, double x) noexcept {
-        if (!std::isfinite(x)) return;
+        if (!std::isfinite(x) || x < 0.0) return;
         v = (n == 0) ? x : v + kAlpha * (x - v);
         n = (std::min)(n + 1, 1 << 20);
     }

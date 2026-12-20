@@ -95,7 +95,7 @@ inline void mmq_resident_sort_order(int64_t routes, const std::vector<int32_t>& 
     const bool use_tiers = layer_resident != nullptr || layer_pinned != nullptr;
     // Comparator defines a strict total order on unique expert IDs (ties broken by a < b), so in-place std::sort
     // produces the exact same permutation as std::stable_sort with zero per-step temporary heap allocation.
-    std::sort(order.begin(), order.begin() + (ptrdiff_t) std::min(span, order.size()), [&](int32_t a, int32_t b) {
+    std::sort(order.begin(), order.begin() + (ptrdiff_t) (std::min)(span, order.size()), [&](int32_t a, int32_t b) {
         if (use_tiers) {
             const int ta = mmq_expert_tier(a, layer_resident, layer_pinned);
             const int tb = mmq_expert_tier(b, layer_resident, layer_pinned);
@@ -188,7 +188,7 @@ template<class TokenAt, class Place>
 inline int32_t mmq_compact_csr_impl(int32_t rows, std::vector<int32_t>& slot, std::vector<int32_t>& fill,
                                     int32_t* table, TokenAt token_at, Place place) {
     int32_t nu = 0;
-    const auto cap = std::min(slot.size(), size_t(rows));
+    const auto cap = (std::min)(slot.size(), size_t(rows));
     if (fill.size() < cap) fill.resize(cap);
     for (int32_t r = 0; r < rows; ++r) {
         const int32_t t = token_at(r);

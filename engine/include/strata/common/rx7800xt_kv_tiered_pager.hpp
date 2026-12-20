@@ -146,7 +146,9 @@ struct ModelKvConstraintPolicy {
     KvPrecision default_tier1_precision = KvPrecision::Q8_0;
 
     constexpr uint32_t effective_kv_values_per_head_token() const noexcept {
-        return (compact_kv_stride > 0u) ? compact_kv_stride : (2u * head_dim);
+        if (compact_kv_stride > 0u) return compact_kv_stride;
+        const uint64_t doubled = 2ULL * static_cast<uint64_t>(head_dim);
+        return static_cast<uint32_t>(doubled > UINT32_MAX ? UINT32_MAX : doubled);
     }
 
     constexpr bool is_precision_allowed(KvPrecision p) const noexcept {
@@ -195,7 +197,7 @@ struct ModelKvConstraintPolicy {
             bits_per_value(eff);
         const double bytes_d = (total_bits + 7.0) / 8.0;
         if (bytes_d <= 0.0) return 0ULL;
-        if (bytes_d >= static_cast<double>(UINT64_MAX)) return UINT64_MAX;
+        if (!std::isfinite(bytes_d) || bytes_d >= 18446744073709551616.0) return UINT64_MAX;
         return static_cast<uint64_t>(bytes_d);
     }
 
@@ -237,7 +239,7 @@ struct ModelKvConstraintPolicy {
         uint32_t swa_window = 1024u) noexcept {
         return ModelKvConstraintPolicy{
             ModelFamilyKind::Gemma4_Swa, n_swa_layers, n_kv_heads_in, head_dim_in, 0u, swa_window,
-            true, true, false, true, false, false, false,
+            true, true, false, false, false, false, false,
             KvPrecision::F16, KvPrecision::Q8_0
         };
     }
@@ -385,6 +387,14 @@ public:
                 accumulate_bytes(p.tier, p.byte_size, /*add=*/false);
                 p.tier = KvTier::Tier0_VramProtected;
                 p.precision = assign_precision(p.tier, policy_.default_tier0_precision);
+                const uint64_t calc = policy_.page_bytes_per_layer(p.token_count, p.precision);
+                p.byte_size = static_cast<uint32_t>(
+                    std::min<uint64_t>(calc, std::numeric_limits<uint32_t>::max()));
+                accumulate_bytes(p.tier, p.byte_size, /*add=*/true);
+            } else if (!protect && p.tier == KvTier::Tier0_VramProtected) {
+                accumulate_bytes(p.tier, p.byte_size, /*add=*/false);
+                p.tier = KvTier::Tier1_VramCompressed;
+                p.precision = assign_precision(p.tier, policy_.default_tier1_precision);
                 const uint64_t calc = policy_.page_bytes_per_layer(p.token_count, p.precision);
                 p.byte_size = static_cast<uint32_t>(
                     std::min<uint64_t>(calc, std::numeric_limits<uint32_t>::max()));
@@ -542,8 +552,13 @@ public:
                 const uint64_t headroom = b.demand_bytes - b.quota_bytes;
                 if (headroom == 0ULL) continue;
                 const double w = (total_salience > 0.0) ? std::max(b.salience_sum, 1e-6) : 1.0;
-                const uint64_t share = static_cast<uint64_t>(
-                    static_cast<double>(remaining) * (w / active_weight));
+                const double share_d = static_cast<double>(remaining) * (w / active_weight);
+                const uint64_t share =
+                    (!std::isfinite(share_d) || share_d <= 0.0)
+                        ? 0ULL
+                        : ((share_d >= static_cast<double>(remaining))
+                               ? remaining
+                               : static_cast<uint64_t>(share_d));
                 const uint64_t grant = std::min(headroom, std::min(share, remaining - newly_added));
                 b.quota_bytes += grant;
                 newly_added += grant;
@@ -595,7 +610,7 @@ public:
             while (layer_used < b.quota_bytes) {
                 const uint64_t rem_quota = b.quota_bytes - layer_used;
                 size_t best_idx = n;
-                float best_score = -1.0f;
+                float best_score = -std::numeric_limits<float>::infinity();
                 for (size_t i = 0; i < n; ++i) {
                     if (selected[i]) continue;
                     const KvPageDescriptor* cand = tier2_all[b.begin_idx + i];
@@ -640,9 +655,17 @@ public:
             result.promoted_page_ids.push_back(p->page_id);
             if (cfg_.coalesce_h2d_dma_runs && !result.coalesced_h2d_runs.empty()) {
                 DmaPromotionRun& back = result.coalesced_h2d_runs.back();
+                const bool pid_contiguous =
+                    back.page_count <= (UINT32_MAX - back.start_page_id) &&
+                    back.start_page_id + back.page_count == p->page_id;
+                const bool host_contiguous =
+                    back.total_bytes <= (UINT64_MAX - back.host_src_offset_bytes) &&
+                    back.host_src_offset_bytes + back.total_bytes == p->host_offset_bytes;
+                const bool vram_contiguous =
+                    back.total_bytes <= (UINT64_MAX - back.vram_dst_offset_bytes) &&
+                    back.vram_dst_offset_bytes + back.total_bytes == p->vram_offset_bytes;
                 if (back.layer_id == p->layer_id &&
-                    back.start_page_id + back.page_count == p->page_id &&
-                    back.host_src_offset_bytes + back.total_bytes == p->host_offset_bytes) {
+                    pid_contiguous && host_contiguous && vram_contiguous) {
                     back.page_count += 1u;
                     back.total_bytes = kv_pager_detail::sat_add_u64(back.total_bytes, p->byte_size);
                     back.page_ids.push_back(p->page_id);

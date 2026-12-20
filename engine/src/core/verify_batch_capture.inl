@@ -60,7 +60,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
-    if (cudaMalloc(&d, a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4) != cudaSuccess) {
+    if (cudaMalloc(&d, a + (uint64_t) S * (std::max<int64_t>)(nQ, 1) * TS * 4) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "verify: the batch buffers do not fit";
         return false;
     }
@@ -91,8 +92,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     const auto key = bkey(rows, S, hbase);
-    cudaGraphExec_t& ex = exec_bm_[key];
-    if (ex != nullptr) return true;
+    if (const auto it = exec_bm_.find(key); it != exec_bm_.end() && it->second != nullptr) return true;
     if (!verify_batch_ensure_alesha_scratch(ss_, max_t_, alesha_a_prelude_, alesha_s_prev_, err)) return false;
     (void) strata::core::take_pending_cuda_error("verify_batch_capture");
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -116,9 +116,11 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
         err = !ok ? rerr : std::string("verify: end batch capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    cudaGraphExec_t ex = nullptr;
     const bool made = instantiate_evicting(ex, graph, key, "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    exec_bm_[key] = ex;
     replay_heads_.remember(ex, bitplane);
     verify_batch_preupload_graph(ex, cs_);
     char list[128] = "";
@@ -134,8 +136,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
     if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
     const auto key = bkey(rows, S, hbase);
-    cudaGraphExec_t& cex = commit_bm_[key];
-    if (cex != nullptr) return true;
+    if (const auto it = commit_bm_.find(key); it != commit_bm_.end() && it->second != nullptr) return true;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
@@ -240,9 +241,13 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         err = std::string("verify: batch commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    cudaGraphExec_t cex = nullptr;
     const bool made = instantiate_evicting(cex, graph, key, "verify: batch commit instantiate: ", err);
     cudaGraphDestroy(graph);
-    if (made) verify_batch_preupload_graph(cex, cs_);
+    if (made) {
+        commit_bm_[key] = cex;
+        verify_batch_preupload_graph(cex, cs_);
+    }
     return made;
 }
 
@@ -262,6 +267,7 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
     uint64_t bytes = (nS * CB * 4 + 255) & ~255ull;
     for (uint64_t f : floats) bytes += (f * 4 + 255) & ~255ull;
     if (cudaMalloc(&dc_arena_, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "verify: the saved commit rows (" + std::to_string(bytes >> 20) + " MiB) do not fit";
         return false;
     }
@@ -286,11 +292,22 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
 bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& err) {
     using namespace strata::kernels;
     const auto key = bkey(rows, S, hbase);
-    cudaGraphExec_t& sex = save_bm_[key];
-    cudaGraphExec_t& cex = dcommit_bm_[key];
-    if (sex != nullptr && cex != nullptr) return true;
-    if (sex != nullptr) { (void) cudaGraphExecDestroy(sex); sex = nullptr; }
-    if (cex != nullptr) { (void) cudaGraphExecDestroy(cex); cex = nullptr; }
+    const auto sit = save_bm_.find(key);
+    const auto cit = dcommit_bm_.find(key);
+    if (sit != save_bm_.end() && sit->second != nullptr && cit != dcommit_bm_.end() && cit->second != nullptr) return true;
+    if ((sit != save_bm_.end() && sit->second != nullptr) || (cit != dcommit_bm_.end() && cit->second != nullptr)) {
+        (void) verify_batch_sync_stream(cs_);
+        if (sit != save_bm_.end()) {
+            if (sit->second != nullptr) (void) cudaGraphExecDestroy(sit->second);
+            save_bm_.erase(sit);
+        }
+        if (cit != dcommit_bm_.end()) {
+            if (cit->second != nullptr) (void) cudaGraphExecDestroy(cit->second);
+            dcommit_bm_.erase(cit);
+        }
+    }
+    cudaGraphExec_t sex = nullptr;
+    cudaGraphExec_t cex = nullptr;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
@@ -415,10 +432,13 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
             ok = false;
         }
         if (!finish(cex, ok, "verify: deferred commit capture: ")) {
+            if (sex != nullptr) { (void) cudaGraphExecDestroy(sex); sex = nullptr; }
             if (ok && err.empty()) err = "verify: deferred commit capture failed";
             return false;
         }
     }
+    save_bm_[key] = sex;
+    dcommit_bm_[key] = cex;
     return true;
 }
 
@@ -434,11 +454,17 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     staging_deferred_ = false;
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
     const auto key = bkey(rows, S, hbase);
-    const auto exec = exec_bm_[key];
+    const auto eit = exec_bm_.find(key);
+    const auto sit = save_bm_.find(key);
+    if (eit == exec_bm_.end() || eit->second == nullptr || sit == save_bm_.end() || sit->second == nullptr) {
+        err = "verify: batch launch missing captured graph";
+        return false;
+    }
+    const auto exec = eit->second;
     begin_head_replay(exec);
     cudaError_t le = cudaGraphLaunch(exec, cs_);
-    if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
-    le = cudaGraphLaunch(save_bm_[key], cs_);   // the rows the commit replays, kept for it
+    if (le != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    le = cudaGraphLaunch(sit->second, cs_);   // the rows the commit replays, kept for it
     if (le != cudaSuccess) {
         err = std::string("verify: batch save launch: ") + cudaGetErrorString(le) + released_note(release_gpu_waits(5000));
         return false;
@@ -456,6 +482,10 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                                  const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
+    if (rows == nullptr || keep == nullptr || tokens == nullptr || pos == nullptr || h_commitd_ == nullptr || S < 1) {
+        err = "verify: invalid deferred commit inputs";
+        return false;
+    }
     const auto it = dcommit_bm_.find(bkey(rows, S, hbase));
     if (it == dcommit_bm_.end() || it->second == nullptr) { err = "verify: a deferred commit without its window"; return false; }
     const int64_t CB = 2 + max_t_;
@@ -464,6 +494,10 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
     for (int t = 0; t < S;) {
         const int first = t;
         while (t < S && rows[t] == rows[first]) ++t;
+        if (rows[first] < 0 || (size_t) rows[first] >= slots_.size()) {
+            err = "verify: deferred commit slot index out of range";
+            return false;
+        }
         const int n = keep[rows[first]];
         if (n < 1 || n > t - first) { err = "verify: accepted prefix is outside its slot group"; return false; }
         int32_t* c = h_commitd_ + (size_t) rows[first] * CB;
@@ -619,9 +653,10 @@ void Verifier::apply_node_priorities(cudaGraph_t graph, int T) {
     if (cudaDeviceGetStreamPriorityRange(&lo, &hi) != cudaSuccess) { (void) cudaGetLastError(); return; }
     auto histogram = [&](std::map<int, int>& h) {
         size_t nn = 0;
-        cudaGraphGetNodes(graph, nullptr, &nn);
+        if (cudaGraphGetNodes(graph, nullptr, &nn) != cudaSuccess) { (void) cudaGetLastError(); h.clear(); return; }
         std::vector<cudaGraphNode_t> nodes(nn);
-        cudaGraphGetNodes(graph, nodes.data(), &nn);
+        if (nn > 0 && cudaGraphGetNodes(graph, nodes.data(), &nn) != cudaSuccess) { (void) cudaGetLastError(); h.clear(); return; }
+        nodes.resize(nn);
         h.clear();
         for (cudaGraphNode_t nd : nodes) {
             cudaGraphNodeType ty;
@@ -655,7 +690,7 @@ void Verifier::apply_node_priorities(cudaGraph_t graph, int T) {
                     else (void) cudaGetLastError();
                 }
                 size_t nd_n = 0;
-                prio_node_deps(nd, nullptr, &nd_n);
+                if (prio_node_deps(nd, nullptr, &nd_n) != cudaSuccess) { (void) cudaGetLastError(); nd_n = 0; }
                 if (nd_n > 0) {
                     if (deps.size() < nd_n) deps.resize(nd_n);
                     if (prio_node_deps(nd, deps.data(), &nd_n) == cudaSuccess)

@@ -215,7 +215,7 @@ __global__ void __launch_bounds__(256, 4) gdn_conv_kernel(float* __restrict__ cs
     acc += x[c] * w[dc - 1];                                // the new input lands in the LAST tap
     out[c] = acc;
     for (int i = 0; i < dc - 2; ++i) st[i] = st[i + 1];     // slide: drop the oldest, append the newest
-    st[dc - 2] = x[c];
+    if (dc >= 2) st[dc - 2] = x[c];
 }
 
 /// `build_gdn_l2_norm`, one warp per row: x / sqrt(sum(x^2) + eps) over the last axis.
@@ -340,12 +340,10 @@ inline void finish_gdn(void* stream, const char* what) {
         std::exit(1);
     }
 #else
-    if (stream == nullptr) {
-        const cudaError_t e = cudaDeviceSynchronize();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-            std::exit(1);
-        }
+    const cudaError_t e = (stream == nullptr) ? cudaDeviceSynchronize() : cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
     }
 #endif
 }
@@ -354,7 +352,7 @@ inline void finish_gdn(void* stream, const char* what) {
 
 void gdn_step(float* state, const float* q, const float* k, const float* v, const float* gate,
               const float* beta, float* o, const GdnShapes& s, void* stream) {
-    if (s.S <= 0 || s.h_k <= 0 || s.h_v <= 0) return;
+    if (s.S <= 0 || s.h_k <= 0 || s.h_v <= 0 || !state || !q || !k || !v || !gate || !beta || !o) return;
     if (s.S > 128) {
         std::fprintf(stderr, "gdn_step: S = %lld exceeds the staged 128 (`ks`/`qs` are [8][128])\n",
                      (long long) s.S);
@@ -369,7 +367,7 @@ void gdn_step(float* state, const float* q, const float* k, const float* v, cons
 
 void gdn_conv_step(float* conv_state, const float* x, const float* kW, float* out, int64_t channels,
                    int64_t d_conv, void* stream) {
-    if (channels <= 0 || d_conv < 1) return;
+    if (channels <= 0 || d_conv < 1 || !x || !kW || !out || (d_conv > 1 && !conv_state)) return;
     const int blocks = (int) ((channels + 255) / 256);
     gdn_conv_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(conv_state, x, kW, out, (int) channels,
                                                                (int) d_conv);
@@ -377,7 +375,7 @@ void gdn_conv_step(float* conv_state, const float* x, const float* kW, float* ou
 }
 
 void gdn_l2_norm(float* x, int64_t rows, int64_t cols, float eps, void* stream) {
-    if (rows <= 0 || cols <= 0) return;
+    if (rows <= 0 || cols <= 0 || !x) return;
     if (cols > 1024) {
         std::fprintf(stderr, "gdn_l2_norm: cols = %lld exceeds the 1024-wide warp reduction\n", (long long) cols);
         std::exit(1);
@@ -401,7 +399,7 @@ void gdn_beta_gate(float* beta, int64_t h_v, void* stream) {
 
 void gdn_out_norm(const float* o, const float* z, const float* ssm_norm, float* y, int64_t h_v, int64_t S,
                   float eps, void* stream) {
-    if (h_v <= 0 || S <= 0) return;
+    if (h_v <= 0 || S <= 0 || !o || !z || !ssm_norm || !y) return;
     gdn_out_norm_kernel<<<(unsigned) h_v, 32, 0, (cudaStream_t) stream>>>(o, z, ssm_norm, y, (int) S, eps);
     finish_gdn(stream, "gdn_out_norm");
 }

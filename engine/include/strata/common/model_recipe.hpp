@@ -41,9 +41,13 @@ struct LayerBlockRecipe {
 };
 
 struct TensorNameRule {
-    std::string_view canonical_role{};
-    std::string_view pattern{};
+    std::string_view canonical_role{};  // Non-owning; caller must ensure lifetime.
+    std::string_view pattern{};         // Non-owning; caller must ensure lifetime.
     bool required = true;
+
+    constexpr bool validate() const noexcept {
+        return !canonical_role.empty() && !pattern.empty();
+    }
 };
 
 struct ModelArchRecipe {
@@ -62,7 +66,11 @@ struct ModelArchRecipe {
     constexpr bool is_moe() const noexcept { return num_experts > 0; }
 
     constexpr std::uint32_t gqa_group_size() const noexcept {
-        return num_kv_heads > 0 ? (num_q_heads / num_kv_heads) : 0;
+        if (num_kv_heads == 0 || num_q_heads < num_kv_heads ||
+            (num_q_heads % num_kv_heads) != 0) {
+            return 0;
+        }
+        return num_q_heads / num_kv_heads;
     }
 
     constexpr bool validate() const noexcept {
@@ -71,6 +79,16 @@ struct ModelArchRecipe {
         if (head_dim == 0 || num_q_heads == 0 || num_kv_heads == 0) return false;
         if (num_q_heads < num_kv_heads || (num_q_heads % num_kv_heads) != 0) return false;
         if (max_context == 0) return false;
+        switch (rope_kind) {
+            case RopeKind::NeoX:
+            case RopeKind::Normal:
+            case RopeKind::MRoPe:
+            case RopeKind::YaRn:
+                if ((head_dim % 2u) != 0u) return false;
+                break;
+            default:
+                return false;
+        }
         if (num_experts > 0) {
             if (top_k == 0 || top_k > num_experts) return false;
         } else {
@@ -82,8 +100,31 @@ struct ModelArchRecipe {
     constexpr bool validate_layer(const LayerBlockRecipe& layer) const noexcept {
         if (!validate()) return false;
         if (layer.layer_idx >= num_layers) return false;
-        const bool layer_is_moe =
-            (layer.ffn == FfnKind::MoeSwiGlu || layer.ffn == FfnKind::MoeSqReLu);
+        switch (layer.attn) {
+            case AttentionKind::Gqa:
+            case AttentionKind::Mla:
+            case AttentionKind::SparseDsa:
+            case AttentionKind::Qsa:
+            case AttentionKind::Gdn:
+            case AttentionKind::Gdp:
+            case AttentionKind::SlidingWindow:
+                break;
+            default:
+                return false;
+        }
+        bool layer_is_moe = false;
+        switch (layer.ffn) {
+            case FfnKind::DenseSwiGlu:
+            case FfnKind::DenseGeGlu:
+                layer_is_moe = false;
+                break;
+            case FfnKind::MoeSwiGlu:
+            case FfnKind::MoeSqReLu:
+                layer_is_moe = true;
+                break;
+            default:
+                return false;
+        }
         if (layer_is_moe && !is_moe()) return false;
         if (!layer_is_moe && layer.has_shared_expert) return false;
         return true;

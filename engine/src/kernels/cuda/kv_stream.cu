@@ -102,12 +102,15 @@ __device__ __forceinline__ int wave32_inclusive_scan_i32(int x, int lane) {
 #endif
 }
 
-void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
+void check_err(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "kv_stream: %s: %s\n", what, cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+void check(const char* what) {
+    check_err(cudaGetLastError(), what);
 }
 
 // Guard non-capturable async H2D/D2H DMA helpers against accidental stream capture (Windows ROCm 10.2
@@ -753,6 +756,10 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
     }
     const cudaStream_t cs = (cudaStream_t) stream;
     guard_not_capturing(cs, "kv_ring_restore");
+    if (host.cold.active()) {
+        std::fprintf(stderr, "kv_stream: kv_ring_restore does not support packed cold host pools\n");
+        std::exit(1);
+    }
     // Ring invariant: only the newest `n_slots` blocks can be resident simultaneously; avoid redundant H2D overwrites.
     const int64_t start_b = (b1 - b0 > n_slots) ? (b1 - n_slots) : b0;
     const Runs r = runs_of(slots, host, fmt, s);
@@ -765,8 +772,7 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
             uint8_t* const dst_p = r.dst[a] + (size_t) sl * len64;
             const uint8_t* const src_p = r.src[a] + (size_t) b * len64;
             if (dst_p == src_p) continue;
-            if (cudaMemcpyAsync(dst_p, src_p, (size_t) run * len64, cudaMemcpyDefault, cs) != cudaSuccess)
-                check("ring restore");
+            check_err(cudaMemcpyAsync(dst_p, src_p, (size_t) run * len64, cudaMemcpyDefault, cs), "ring restore");
         }
         b += run;
     }
@@ -786,8 +792,7 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     for (int a = 0; a < r.n; ++a) {
         if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0 || r.dst[a] == r.src[a]) continue;
         const size_t bytes = (size_t) n_blocks * (size_t) r.len[a];
-        if (cudaMemcpyAsync(r.dst[a], r.src[a], bytes, cudaMemcpyDefault, cs) != cudaSuccess)
-            check("stage");
+        check_err(cudaMemcpyAsync(r.dst[a], r.src[a], bytes, cudaMemcpyDefault, cs), "stage");
     }
 }
 
@@ -811,8 +816,7 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
         const size_t len64 = (size_t) r.len[a];
         const size_t off = (size_t) b0 * len64;
         const size_t bytes = (size_t) (b1 - b0) * len64;
-        if (cudaMemcpyAsync((void*) (r.src[a] + off), r.dst[a] + off, bytes, cudaMemcpyDefault, cs) != cudaSuccess)
-            check("unstage");
+        check_err(cudaMemcpyAsync((void*) (r.src[a] + off), r.dst[a] + off, bytes, cudaMemcpyDefault, cs), "unstage");
     }
 }
 

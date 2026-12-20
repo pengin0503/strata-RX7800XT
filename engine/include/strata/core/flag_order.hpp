@@ -20,6 +20,7 @@ namespace strata::core {
 
 /// Flag B only rises: a host function of an earlier layer may run after a later layer already raised it directly.
 inline void flag_raise_max(uint32_t* flag, uint32_t value) {
+    if (flag == nullptr) return;
 #if defined(_WIN32)
     volatile long* f = (volatile long*) flag;
     long cur = *f;
@@ -66,6 +67,7 @@ inline cudaError_t raise_flag_b_ordered(bool copies_queued, cudaStream_t copy, F
         flag_raise_max(flag, value);
         return cudaSuccess;
     }
+    if (slot == nullptr || flag == nullptr) return cudaErrorInvalidValue;
     slot->flag = flag;
     slot->value = value;
     if (!completion) return cudaLaunchHostFunc(copy, [](void* p) {
@@ -74,6 +76,8 @@ inline cudaError_t raise_flag_b_ordered(bool copies_queued, cudaStream_t copy, F
     }, slot);
     slot->completion = completion;
     slot->generation = ++completion->issued;
+    // Deliberately do NOT roll back completion->issued on failure: a failed launch
+    // must keep completed != issued so subsequent empty plans stay fail-closed.
     return cudaLaunchHostFunc(copy, [](void* p) {
         FlagRaise* s = (FlagRaise*) p;
         auto* completion = s->completion;

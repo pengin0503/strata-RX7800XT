@@ -347,11 +347,12 @@ struct SmallTraits<IQ4NLBlock, 4> {
     }
 };
 
-bool g_multi_exact = true;
+std::atomic<bool> g_multi_exact{true};
 // B6 STRATA_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
-int g_b6_rows = -1;
+std::atomic<int> g_b6_rows{-1};
 int b6_rows_mode() {
-    if (g_b6_rows >= 0) return g_b6_rows;
+    const int forced_b6 = g_b6_rows.load(std::memory_order_relaxed);
+    if (forced_b6 >= 0) return forced_b6;
     const char* v = std::getenv("STRATA_B6_MMVQ_ROWS");
     if (!v || v[0] == '\0' || mmvq_env_disabled(v)) return 0;
     char* end = nullptr;
@@ -508,6 +509,8 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 4 = gfx1101, 0 = the re
     if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
         if (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) c = 1;
         else if (strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101") && p.warpSize == 32) c = 4;
+    } else {
+        (void) cudaGetLastError();
     }
 #else
     int major = 0, minor = 0;
@@ -515,9 +518,10 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 4 = gfx1101, 0 = the re
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
         if (major == 8 && minor == 6) c = 2;
         else if (major == 12 && minor == 0) c = 3;
+    } else {
+        (void) cudaGetLastError();
     }
 #endif
-    (void) cudaGetLastError();
     cls[dev].store(c + 1, std::memory_order_release);
     return c;
 }

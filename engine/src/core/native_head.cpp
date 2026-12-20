@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -67,7 +68,13 @@ void ck_cuda(cudaError_t e, const char* what) {
 
 bool env_nonzero(const char* name) noexcept {
     const char* s = std::getenv(name);
-    return s != nullptr && s[0] != '\0' && s[0] != '0';
+    if (s == nullptr || s[0] == '\0') return false;
+    if (std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 || std::strcmp(s, "FALSE") == 0 ||
+        std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0 ||
+        std::strcmp(s, "no") == 0 || std::strcmp(s, "NO") == 0) {
+        return false;
+    }
+    return true;
 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
 bool env_int_nonzero(const char* name) noexcept {
@@ -84,7 +91,7 @@ bool env_q8_sm60()       { return env_nonzero("STRATA_Q8_SM60"); }
 bool env_head_host_off() { return env_nonzero("STRATA_HEAD_HOST_OFF"); }
 bool env_embed_vram() {
     const char* s = std::getenv("STRATA_EMBED_VRAM");
-    return s != nullptr && s[0] == '1';
+    return s != nullptr && std::strcmp(s, "1") == 0;
 }
 
 // Match the trunk metadata and all expert shapes/types, not a filename.
@@ -249,11 +256,13 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             if (p01 && p10) {
                 cudaError_t e0 = cudaDeviceEnablePeerAccess(peer_device, 0);
                 if (e0 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); e0 = cudaSuccess; }
+                else if (e0 != cudaSuccess) { (void) cudaGetLastError(); }
                 cudaError_t e1 = cudaSuccess;
                 {
                     ScopedDev on1(peer_device);
                     e1 = cudaDeviceEnablePeerAccess(dev0, 0);
                     if (e1 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); e1 = cudaSuccess; }
+                    else if (e1 != cudaSuccess) { (void) cudaGetLastError(); }
                 }
                 if (e0 == cudaSuccess && e1 == cudaSuccess) {
                     const int rows0 = (int) (n_out / 2), rows1 = (int) (n_out - rows0);
@@ -344,7 +353,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             void* hp = nullptr;
             void* dp = nullptr;
             if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
-                cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
+                cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess && dp != nullptr) {
                 strata::platform::advise_willneed(raw, bytes);
                 if (bytes > 0) std::memcpy(hp, raw, bytes);
                 host = hp;
@@ -410,7 +419,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                 const char* selftest = std::getenv("STRATA_Q6P_SELFTEST");
                 pending_swift_q6_rows_ = strata::kernels::swift_q6_pack::shape(n_in_, n_out_) &&
                     strata::kernels::head_screen::enabled(std::getenv("STRATA_SWIFT_Q6_PACK_ROWS")) &&
-                    !(selftest && (*selftest == '1' || *selftest == '2')) && swift_head_model(model);
+                    !(selftest && (std::strcmp(selftest, "1") == 0 || std::strcmp(selftest, "2") == 0)) && swift_head_model(model);
 #endif
             } else {
                 strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
@@ -455,6 +464,12 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 bool NativeHead::finalize_q6_pack(std::string& err, bool dflash2_raw_head) {
     if (!pending_q6_inplace_ || weights_ == nullptr || host_ != nullptr || type_ != 14) return true;
     ScopedDev on0(device_);
+    int current = -1;
+    if (cudaGetDevice(&current) != cudaSuccess || current != device_) {
+        (void) cudaGetLastError();
+        err = "native head: unable to select the Q6_K weight device for packing";
+        return false;
+    }
     pending_q6_inplace_ = false;
     if (pending_swift_q6_rows_) {
         pending_swift_q6_rows_ = false;
@@ -463,11 +478,6 @@ bool NativeHead::finalize_q6_pack(std::string& err, bool dflash2_raw_head) {
             // may already have captured a kernel against the raw view.
             std::fprintf(stderr, "strata native head: Swift Q6_K row-pack unavailable with DFlash2; retaining GGUF rows\n");
             return true;
-        }
-        int current = -1;
-        if (cudaGetDevice(&current) != cudaSuccess || current != device_) {
-            err = "native head: unable to select the Swift Q6_K weight device for packing";
-            return false;
         }
         using namespace strata::kernels;
         const bool act_cache = head_screen::enabled(std::getenv("STRATA_SWIFT_Q6_PACK_ACT_CACHE"));
@@ -490,7 +500,7 @@ bool NativeHead::finalize_q6_pack(std::string& err, bool dflash2_raw_head) {
 
 bool NativeHead::to_host(std::string& err) {
     if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && env_q8_sm60())) return false;   // (repacked/split stays in VRAM)
-    if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
+    ScopedDev on0(device_);
     if (!current_device_spill_allowed()) return false;   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;
     void* dp = nullptr;
@@ -500,7 +510,7 @@ bool NativeHead::to_host(std::string& err) {
         return false;
     }
     UploadStream up;
-    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess ||
+    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || dp == nullptr ||
         (bytes_ > 0 && (cudaMemcpyAsync(hp, weights_, bytes_, cudaMemcpyDeviceToHost, up.s) != cudaSuccess ||
                         up.sync() != cudaSuccess))) {
         (void) cudaGetLastError();
@@ -508,6 +518,7 @@ bool NativeHead::to_host(std::string& err) {
         err = "native head: the head could not be moved to host memory";
         return false;
     }
+    if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
     cudaFree(weights_);
     weights_ = dp;
     host_ = hp;
@@ -579,8 +590,8 @@ bool NativeHead::run_batch(const float* mixed, float* logits, int n_tok, void* s
     }
     try {
         const bool wave32_opt = lm_head_wave32_opt_enabled();
-        for (int off = 0; off < n_tok; off += kBatchScratchCols) {
-            const int chunk = std::min(kBatchScratchCols, n_tok - off);
+        for (int64_t off = 0; off < static_cast<int64_t>(n_tok); off += kBatchScratchCols) {
+            const int chunk = static_cast<int>((std::min)(static_cast<int64_t>(kBatchScratchCols), static_cast<int64_t>(n_tok) - off));
             const float* const x_ptr = mixed + (size_t) off * (size_t) n_in_;
             float* const y_ptr = logits + (size_t) off * (size_t) n_out_;
             const bool use_il = wave32_opt && chunk >= 2 && scratch_il_ != nullptr &&
@@ -718,7 +729,10 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
 
 void NativeHead::run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
                                   void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0) const {
-    if (!is_split() || HT <= 0) throw std::runtime_error("run_verify_split: split head not active");
+    if (!is_split() || !xq || !head_logits_dev0 || !m_out_row || !stream0 ||
+        h0 < 0 || HT <= 0 || HT > max_split_t_ || h0 > max_split_t_ - HT) {
+        throw std::runtime_error("run_verify_split: invalid split head arguments or inactive split head");
+    }
     auto cs0 = static_cast<cudaStream_t>(stream0);
     auto ps = static_cast<cudaStream_t>(peer_stream_);
     const size_t q8_bytes = (size_t) strata::kernels::native_q8_1_bytes(n_in_, HT);
@@ -790,10 +804,10 @@ bool NativeHead::materialize_logits(float* logits, int T, void* stream0, std::st
 // ================================ plan v0.3 P6: THE NATIVE EMBEDDING ================================
 
 namespace {
-const NativeEmbed* g_embed = nullptr;
+std::atomic<const NativeEmbed*> g_embed{nullptr};
 }
-void set_native_embed(const NativeEmbed* e) { g_embed = e; }
-const NativeEmbed* native_embed() { return g_embed; }
+void set_native_embed(const NativeEmbed* e) { g_embed.store(e, std::memory_order_release); }
+const NativeEmbed* native_embed() { return g_embed.load(std::memory_order_acquire); }
 
 NativeEmbed::~NativeEmbed() {
     if (host_) cudaFreeHost(host_);
@@ -915,7 +929,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                 std::fprintf(stderr, "strata: native embedding: no device alias for the mapped table, kept in VRAM\n");
             }
 #else
-            if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess) {
+            if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess || d == nullptr) {
                 (void) cudaGetLastError();
                 (void) cudaFreeHost(host_);
                 host_ = nullptr;
@@ -932,6 +946,8 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         n_vocab_ = n_vocab;
         return true;
     } catch (const std::exception& e) {
+        row_ = 0;
+        bytes_ = 0;
         err = std::string("native embedding: ") + e.what();
         return false;
     }

@@ -21,6 +21,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <cmath>
 #include <cstring>
@@ -80,7 +81,14 @@ constexpr bool is_forbidden_iq2_gguf_type(uint32_t gguf_type) noexcept {
 }
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
 int64_t blk_layer_index(const std::string& name) noexcept {
-    return name.rfind("blk.", 0) == 0 ? std::strtoll(name.c_str() + 4, nullptr, 10) : -1;
+    if (name.rfind("blk.", 0) != 0) return -1;
+    const char* start = name.c_str() + 4;
+    if (!std::isdigit(static_cast<unsigned char>(*start))) return -1;
+    char* end = nullptr;
+    errno = 0;
+    const long long layer = std::strtoll(start, &end, 10);
+    if (errno != 0 || end == start || *end != '.' || layer < 0 || layer >= 4096) return -1;
+    return static_cast<int64_t>(layer);
 }
 bool in_range(const std::string& name) noexcept {
     if (g_layer_lb < 0) return true;
@@ -103,12 +111,12 @@ bool hc_q8_env() {
 // STRATA_HC_Q8_ALL_STAGES=1: the Q8_0 hyper-connection rows of every layer are copied to every stage (the behaviour before #3559)
 bool hc_q8_stage_local() {
     const char* v = std::getenv("STRATA_HC_Q8_ALL_STAGES");
-    return !(v != nullptr && v[0] == '1');
+    return !(v != nullptr && std::strcmp(v, "1") == 0);
 }
 // STRATA_HC_Q8_INJECT=1: the F32 inject rows get a Q8_0 copy too (S25)
 bool hc_q8_inject_env() {
     const char* v = std::getenv("STRATA_HC_Q8_INJECT");
-    return v != nullptr && v[0] == '1';
+    return v != nullptr && std::strcmp(v, "1") == 0;
 }
 bool hc_q8_name_sv(std::string_view name) noexcept {
     if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;   // S25: the final mixer too
@@ -382,6 +390,7 @@ bool NativeDense::keep_unquantized_ple_key(const std::string& pack_dir, std::set
 
 // STRATA_HC_Q8 without a bf16 copy: the two dequantization scratches (one bf16 matrix each) of `hc_bf16_view`, per device,
 // allocated by `load` - never on first use, so a graph capture cannot meet the allocation
+static std::mutex g_hc_mu;
 static void* g_hc_scratch[64][2][2] = {};     // [device][class][slot]
 static cudaEvent_t g_hc_ev[64][2] = {};        // [device][slot]: the prompt path's last reader of the slot
 static bool g_hc_ev_set[64][2] = {};
@@ -394,10 +403,18 @@ NativeDense::~NativeDense() {
 
 void NativeDense::release() {
     release_native();
-    if (exact_hc_up_slab_) (void) cudaFree(exact_hc_up_slab_);
+    if (exact_hc_up_slab_) {
+        OnDevice on(exact_hc_up_device_);
+        (void) cudaFree(exact_hc_up_slab_);
+    }
     exact_hc_up_slab_ = nullptr;
-    if (exact_hc_down_slab_) (void) cudaFree(exact_hc_down_slab_);
+    exact_hc_up_device_ = -1;
+    if (exact_hc_down_slab_) {
+        OnDevice on(exact_hc_down_device_);
+        (void) cudaFree(exact_hc_down_slab_);
+    }
     exact_hc_down_slab_ = nullptr;
+    exact_hc_down_device_ = -1;
     layer_bytes_.clear();
     bytes_ = 0;
     allocated_ = 0;
@@ -407,15 +424,20 @@ void NativeDense::release_native() {
     if (hc_materialize_) {
         const int d = hc_materialize_device_;
         OnDevice on(d);
+        cudaEvent_t ev_to_destroy[2] = {nullptr, nullptr};
         if (d >= 0 && d < 64) {
+            std::lock_guard<std::mutex> lock(g_hc_mu);
             for (auto& slots : g_hc_scratch[d])
                 for (void*& slot : slots) slot = nullptr;
             g_hc_stride[d] = 0;
             for (int i = 0; i < 2; ++i) {
-                if (g_hc_ev[d][i]) (void) cudaEventDestroy(g_hc_ev[d][i]);
+                ev_to_destroy[i] = g_hc_ev[d][i];
                 g_hc_ev[d][i] = nullptr;
                 g_hc_ev_set[d][i] = false;
             }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (ev_to_destroy[i]) (void) cudaEventDestroy(ev_to_destroy[i]);
         }
         (void) cudaFree(hc_materialize_);
         hc_materialize_ = nullptr;
@@ -715,9 +737,21 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                 }
                 max_in = (std::max)(max_in, (int) ref.ne0);
-                total += bytes * copies;
-                allocated += alloc_bytes(bytes) * copies;
-                account_layer(tensor.name, bytes * copies);
+                const uint64_t ab = alloc_bytes(bytes);
+                if (copies > 1 && (bytes > (std::numeric_limits<uint64_t>::max)() / copies ||
+                                   ab > (std::numeric_limits<uint64_t>::max)() / copies)) {
+                    err = "native dense: byte count overflow for " + tensor.name;
+                    return false;
+                }
+                const uint64_t total_add = bytes * copies;
+                const uint64_t alloc_add = ab * copies;
+                total = (total > (std::numeric_limits<uint64_t>::max)() - total_add)
+                            ? (std::numeric_limits<uint64_t>::max)()
+                            : (total + total_add);
+                allocated = (allocated > (std::numeric_limits<uint64_t>::max)() - alloc_add)
+                                ? (std::numeric_limits<uint64_t>::max)()
+                                : (allocated + alloc_add);
+                account_layer(tensor.name, total_add);
                 // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
                 // copy stays: the prompt path's GEMMs read it).
                 DevicePtr packed;
@@ -934,14 +968,18 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (materialize) {
             auto* base = static_cast<uint8_t*>(materialize.release());
             const int dev = materialize_device;
-            for (int cls = 0; cls < 2; ++cls)
-                for (int slot = 0; slot < 2; ++slot)
-                    g_hc_scratch[dev][cls][slot] = base + (cls * 2 + slot) * materialize_stride;
-            for (int slot = 0; slot < 2; ++slot) {
-                g_hc_ev[dev][slot] = hc_events.events[slot];
-                hc_events.events[slot] = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(g_hc_mu);
+                for (int cls = 0; cls < 2; ++cls)
+                    for (int slot = 0; slot < 2; ++slot)
+                        g_hc_scratch[dev][cls][slot] = base + (cls * 2 + slot) * materialize_stride;
+                for (int slot = 0; slot < 2; ++slot) {
+                    g_hc_ev[dev][slot] = hc_events.events[slot];
+                    g_hc_ev_set[dev][slot] = false;
+                    hc_events.events[slot] = nullptr;
+                }
+                g_hc_stride[dev] = materialize_stride;
             }
-            g_hc_stride[dev] = materialize_stride;
             hc_materialize_ = base;
             hc_materialize_device_ = dev;
         }
@@ -1124,6 +1162,9 @@ bool NativeDense::load_exact_hc_q8(const std::vector<std::string>& shards, Weigh
         }
         // Do all potentially throwing work before publishing any borrowed pointer.
         layer_bytes_.resize(std::max(layer_bytes_.size(), h::kLayers));
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess) { (void) cudaGetLastError(); cur_dev = -1; }
+        (down ? exact_hc_down_device_ : exact_hc_up_device_) = cur_dev;
         storage = slab.release();
         for (size_t i = 0; i < sources.size(); ++i) {
             auto& target = down ? sources[i].dst->hc_down_exact_q8 : sources[i].dst->hc_up_exact_q8;
@@ -1153,9 +1194,15 @@ bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>
     if (!f) return false;
     char line[1024], name[256];
     while (std::fgets(line, sizeof line, f)) {
-        if (line[0] == '#' || std::sscanf(line, "%255s", name) != 1) continue;
-        const std::string_view n(name);
-        if (n.starts_with("blk.") && hc_q8_name_sv(n) && (n.ends_with("_down.weight") || n.ends_with("_up.weight"))) skip.emplace(n);
+        const bool truncated = std::strchr(line, '\n') == nullptr && !std::feof(f);
+        if (line[0] != '#' && std::sscanf(line, "%255s", name) == 1) {
+            const std::string_view n(name);
+            if (n.starts_with("blk.") && hc_q8_name_sv(n) && (n.ends_with("_down.weight") || n.ends_with("_up.weight"))) skip.emplace(n);
+        }
+        if (truncated) {
+            int ch = 0;
+            while ((ch = std::fgetc(f)) != EOF && ch != '\n') {}
+        }
     }
     std::fclose(f);
     return true;
@@ -1170,10 +1217,21 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
     if (dev < 0 || dev >= 64 || slot < 0 || slot > 1 || cls < 0 || cls > 1) return nullptr;
-    void* buf = g_hc_scratch[dev][cls][slot];
-    if (buf == nullptr || uint64_t(w.elements) > g_hc_stride[dev] / 2) return nullptr;
+    void* buf = nullptr;
+    cudaEvent_t wait_ev = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_hc_mu);
+        buf = g_hc_scratch[dev][cls][slot];
+        if (buf == nullptr || uint64_t(w.elements) > g_hc_stride[dev] / 2) return nullptr;
+        if (cls == 0 && g_hc_ev_set[dev][slot]) wait_ev = g_hc_ev[dev][slot];
+    }
     // the prompt path: the scratch may still be read by a GEMM another stream enqueued (batch serving: several slots' prompts)
-    if (cls == 0 && g_hc_ev_set[dev][slot]) cudaStreamWaitEvent((cudaStream_t) stream, g_hc_ev[dev][slot], 0);
+    if (wait_ev != nullptr) {
+        if (cudaStreamWaitEvent((cudaStream_t) stream, wait_ev, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+    }
     strata::kernels::fused_gr_dequant_q8_0((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
     return (const uint16_t*) buf;
 }
@@ -1182,8 +1240,13 @@ void NativeDense::hc_bf16_release(void* stream, int slot, int cls) {
     int dev = 0;
     if (cls != 0 || slot < 0 || slot > 1) return;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    if (dev < 0 || dev >= 64 || g_hc_ev[dev][slot] == nullptr) return;
-    cudaEventRecord(g_hc_ev[dev][slot], (cudaStream_t) stream);
-    g_hc_ev_set[dev][slot] = true;
+    if (dev < 0 || dev >= 64) return;
+    std::lock_guard<std::mutex> lock(g_hc_mu);
+    if (g_hc_ev[dev][slot] == nullptr) return;
+    if (cudaEventRecord(g_hc_ev[dev][slot], (cudaStream_t) stream) == cudaSuccess) {
+        g_hc_ev_set[dev][slot] = true;
+    } else {
+        (void) cudaGetLastError();
+    }
 }
 } // namespace strata::core

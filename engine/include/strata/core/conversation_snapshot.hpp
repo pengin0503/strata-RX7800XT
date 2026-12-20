@@ -6,7 +6,12 @@
 #include "strata/core/session.hpp"
 
 #include <string>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <future>
+#include <vector>
 
 namespace strata::core {
 

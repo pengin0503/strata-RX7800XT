@@ -30,6 +30,9 @@ inline bool kv_host_dma_use(bool on, bool staged, bool stage_present) { return o
 
 #include <cmath>
 #include <cstdlib>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::core {
@@ -51,11 +54,25 @@ inline bool kv_host_dma_dynamic_demotion_enabled() noexcept {
 #else
     auto env_true = [](const char* name) noexcept -> bool {
         const char* raw = std::getenv(name);
-        if (!raw || raw[0] == '\0') return false;
-        return std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 ||
-               std::strcmp(raw, "TRUE") == 0 || std::strcmp(raw, "on") == 0 ||
-               std::strcmp(raw, "ON") == 0 || std::strcmp(raw, "yes") == 0 ||
-               std::strcmp(raw, "YES") == 0;
+        if (!raw) return false;
+        while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+        if (*raw == '\0') return false;
+        const char* end_s = raw + std::strlen(raw);
+        while (end_s > raw && std::isspace(static_cast<unsigned char>(end_s[-1]))) --end_s;
+        const size_t len = static_cast<size_t>(end_s - raw);
+        auto eq_ci = [&](const char* lit) noexcept -> bool {
+            const size_t n = std::strlen(lit);
+            if (len != n) return false;
+            for (size_t i = 0; i < n; ++i) {
+                if (std::tolower(static_cast<unsigned char>(raw[i])) != lit[i]) return false;
+            }
+            return true;
+        };
+        if (eq_ci("1") || eq_ci("true") || eq_ci("on") || eq_ci("yes")) return true;
+        errno = 0;
+        char* ep = nullptr;
+        const long v = std::strtol(raw, &ep, 10);
+        return errno == 0 && ep == end_s && v != 0;
     };
     if (env_true("STRATA_KV_FP8") || env_true("STRATA_HC_Q8") || env_true("STRATA_ALLOW_SSD_KV_SPILL")) {
         return false;

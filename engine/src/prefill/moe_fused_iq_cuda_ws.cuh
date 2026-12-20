@@ -77,7 +77,10 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
                 const uint32_t gw = gs[i];
                 const __half2 lo = __floats2half2_rn((float) (gw & 255), (float) ((gw >> 8) & 255)),
                               hi = __floats2half2_rn((float) ((gw >> 16) & 255), (float) (gw >> 24));
-                htab[i] = make_uint2(*(const uint32_t*) &lo, *(const uint32_t*) &hi);
+                uint32_t lo_u = 0, hi_u = 0;
+                __builtin_memcpy(&lo_u, &lo, 4);
+                __builtin_memcpy(&hi_u, &hi, 4);
+                htab[i] = make_uint2(lo_u, hi_u);
             } else {        // four sign bits as the F16 sign-bit masks of the two half2
                 const uint32_t sg = (uint32_t) (i - NE);
                 htab[i] = make_uint2(((sg & 1) << 15) | ((sg & 2) << 30), ((sg & 4) << 13) | ((sg & 8) << 28));
@@ -94,7 +97,10 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
                 h[j] = __float2half_rn((sg >> j) & 1 ? -v : v);
             }
             const __half2 lo = __halves2half2(h[0], h[1]), hi = __halves2half2(h[2], h[3]);
-            htab[i] = make_uint2(*(const uint32_t*) &lo, *(const uint32_t*) &hi);
+            uint32_t lo_u = 0, hi_u = 0;
+            __builtin_memcpy(&lo_u, &lo, 4);
+            __builtin_memcpy(&hi_u, &hi, 4);
+            htab[i] = make_uint2(lo_u, hi_u);
         }
     }
     __syncthreads();
@@ -189,10 +195,13 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
                                 e0 = htab[i0 * 16 + (s8 & 15)];
                                 e1 = htab[i1 * 16 + (s8 >> 4)];
                             }
-                            const __half2 a0 = __hmul2(*(const __half2*) &e0.x, sc), b0 = __hmul2(*(const __half2*) &e0.y, sc),
-                                          a1 = __hmul2(*(const __half2*) &e1.x, sc), b1 = __hmul2(*(const __half2*) &e1.y, sc);
-                            lo[2 * l] = *(const uint32_t*) &a0; hi[2 * l] = *(const uint32_t*) &b0;
-                            lo[2 * l + 1] = *(const uint32_t*) &a1; hi[2 * l + 1] = *(const uint32_t*) &b1;
+                            __half2 e0x, e0y, e1x, e1y;
+                            __builtin_memcpy(&e0x, &e0.x, 4); __builtin_memcpy(&e0y, &e0.y, 4);
+                            __builtin_memcpy(&e1x, &e1.x, 4); __builtin_memcpy(&e1y, &e1.y, 4);
+                            const __half2 a0 = __hmul2(e0x, sc), b0 = __hmul2(e0y, sc),
+                                          a1 = __hmul2(e1x, sc), b1 = __hmul2(e1y, sc);
+                            __builtin_memcpy(&lo[2 * l], &a0, 4); __builtin_memcpy(&hi[2 * l], &b0, 4);
+                            __builtin_memcpy(&lo[2 * l + 1], &a1, 4); __builtin_memcpy(&hi[2 * l + 1], &b1, 4);
                         }
                         uint4* d = (uint4*) (wt + buf * WT_BYTES + ur * WLDH + 64 * (uj0 + u));
 #pragma unroll
@@ -299,14 +308,18 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
                     }
 #pragma unroll
                     for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-                    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                    const float inv_raw = (am > 0.0f && isfinite(am)) ? (127.0f / am) : 0.0f;
+                    const float inv = isfinite(inv_raw) ? inv_raw : 0.0f;
                     const int r = nb0 + 8 * n + 2 * tig + c;
                     if (r < nrows) {
                         uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (blk >> 1) * AB;
                         const int hh = blk & 1;
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) __float2int_rn(h[i] * inv);
-                        if (g == 0) *(float*) (o + 64 + 4 * hh) = am / 127.0f;
+                        for (int i = 0; i < 4; ++i) {
+                            const int q = (inv > 0.0f && isfinite(h[i])) ? max(-127, min(127, __float2int_rn(h[i] * inv))) : 0;
+                            o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) q;
+                        }
+                        if (g == 0) *(float*) (o + 64 + 4 * hh) = (inv > 0.0f) ? (am / 127.0f) : 0.0f;
                     }
                 }
             }

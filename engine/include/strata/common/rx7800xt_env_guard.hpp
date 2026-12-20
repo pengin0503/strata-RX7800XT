@@ -90,7 +90,7 @@ inline constexpr PlatformKind detect_host_platform() noexcept {
 }
 
 inline constexpr const PlatformCaps& get_platform_caps(PlatformKind kind) noexcept {
-    return (kind == PlatformKind::Win11Wddm) ? kWin11WddmCaps : kLinuxRocmCaps;
+    return (kind == PlatformKind::LinuxRocm) ? kLinuxRocmCaps : kWin11WddmCaps;
 }
 
 inline constexpr const PlatformCaps& host_platform_caps() noexcept {
@@ -106,10 +106,15 @@ inline constexpr const PlatformCaps& host_platform_caps() noexcept {
 using EnvLookupFn = const char* (*)(const char* name);
 
 inline const char* default_env_lookup(const char* name) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    (void) name;
+    return nullptr;
+#else
     if (name == nullptr) {
         return nullptr;
     }
     return std::getenv(name);
+#endif
 }
 
 inline bool is_exact_one(const char* value) noexcept {
@@ -217,7 +222,7 @@ struct Rx7800XtEnvFlags {
     }
 
     constexpr double baseline_delta_kld() const noexcept {
-        return any_enabled() ? 0.0 : kDefaultOptInDeltaKld;
+        return kDefaultOptInDeltaKld;
     }
 };
 
@@ -252,7 +257,9 @@ inline bool contains_ascii_icase(std::string_view haystack, std::string_view nee
         for (std::size_t j = 0; j < needle.size(); ++j) {
             const auto a = static_cast<unsigned char>(haystack[i + j]);
             const auto b = static_cast<unsigned char>(needle[j]);
-            if (std::tolower(a) != std::tolower(b)) {
+            const auto la = (a >= 'A' && a <= 'Z') ? static_cast<unsigned char>(a + ('a' - 'A')) : a;
+            const auto lb = (b >= 'A' && b <= 'Z') ? static_cast<unsigned char>(b + ('a' - 'A')) : b;
+            if (la != lb) {
                 match = false;
                 break;
             }
@@ -449,7 +456,11 @@ inline constexpr const ModelFamilyConstraints& get_model_family_policy(
 inline bool is_weight_quant_allowed(
     ModelFamilyPolicy policy,
     std::string_view weight_quant) noexcept {
-    const auto& spec = get_model_family_policy(policy);
+    const auto idx = static_cast<std::size_t>(policy);
+    if (idx >= kModelFamilyPolicies.size()) {
+        return false;
+    }
+    const auto& spec = kModelFamilyPolicies[idx];
     if (spec.forbid_iq2 && is_iq2_quant(weight_quant)) {
         return false;
     }
@@ -459,7 +470,11 @@ inline bool is_weight_quant_allowed(
 inline bool is_kv_quant_allowed(
     ModelFamilyPolicy policy,
     std::string_view kv_quant) noexcept {
-    const auto& spec = get_model_family_policy(policy);
+    const auto idx = static_cast<std::size_t>(policy);
+    if (idx >= kModelFamilyPolicies.size()) {
+        return false;
+    }
+    const auto& spec = kModelFamilyPolicies[idx];
     if (spec.forbid_iq2 && is_iq2_quant(kv_quant)) {
         return false;
     }

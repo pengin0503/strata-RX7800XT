@@ -8,12 +8,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 namespace strata::core {
 
 // Exact membership for the common low IDs. High IDs need only compare
 // against previous rows, never allocate a bitset sized to all loaded slots.
 inline bool batch_slot_seen(const int* rows, int t, uint64_t& seen) {
+    if (!rows || t < 0) return false;
     const unsigned slot = static_cast<unsigned>(rows[t]);
     if (slot < 64) {
         const uint64_t bit = uint64_t{1} << slot;
@@ -48,14 +50,16 @@ inline SlotPenaltyTail slot_penalty_tail(const int32_t* ids, int64_t n, int64_t 
 /// another stage (a layer split), so [hbase, hbase + S) must fit the `handoff_rows` rows of the hand-off buffers.
 inline const char* batch_rows_error(const int* rows, int S, const int64_t* pos, int n_slots, int max_t, int hbase,
                                     bool via_handoff, int handoff_rows) {
-    if (S < 1 || S > max_t || hbase < 0 || (via_handoff && hbase + S > handoff_rows))
+    if (!rows || !pos || S < 1 || S > max_t || hbase < 0 ||
+        (via_handoff && (handoff_rows < S || hbase > handoff_rows - S)))
         return "verify: batch rows out of range (init_slots)";
     uint64_t seen = 0;
     for (int t = 0; t < S; ++t) {
         if (rows[t] < 0 || rows[t] >= n_slots) return "verify: a batch row's slot is out of range";
         if ((t == 0 || rows[t - 1] != rows[t]) && batch_slot_seen(rows, t, seen))
             return "verify: a slot's proposed rows must be contiguous";
-        if (t > 0 && rows[t] == rows[t - 1] && pos[t] != pos[t - 1] + 1)
+        if (t > 0 && rows[t] == rows[t - 1] &&
+            (pos[t - 1] == std::numeric_limits<int64_t>::max() || pos[t] != pos[t - 1] + 1))
             return "verify: proposed rows must have consecutive positions";
     }
     return nullptr;

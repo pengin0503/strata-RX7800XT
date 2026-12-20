@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include "strata/prefill/qsa_rope_layout.hpp"
 #include "strata/prefill/qsa_score_slab.hpp"
 

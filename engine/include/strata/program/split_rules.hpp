@@ -7,6 +7,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -67,7 +69,7 @@ inline std::vector<int64_t> share_floors(const std::vector<int64_t>& room, int64
     int64_t sum = 0;
     for (size_t i = 0; i < room.size(); ++i) {
         const double share = (room[i] > 0 ? (double) room[i] : 0.0) / total * (double) n_layers;
-        floors[i] = std::max<int64_t>(kMinStageLayers, (int64_t) share);   // truncated: the floors sum to <= n_layers
+        floors[i] = (std::max<int64_t>)(kMinStageLayers, (int64_t) share);   // truncated: the floors sum to <= n_layers
         sum += floors[i];
     }
     while (sum > n_layers) {   // only through the kMinStageLayers lift of a small share
@@ -131,7 +133,7 @@ inline size_t pick_with_headroom(const std::vector<Placement>& c, double tol) {
     const double limit = c[best].ms + c[best].ms * (tol > 0.0 ? tol : 0.0);
     size_t pick = best;
     for (size_t i = 0; i < c.size(); ++i) {
-        if (c[i].ms > limit) continue;
+        if (!(c[i].ms <= limit)) continue;
         if (c[i].min_spare > c[pick].min_spare || (c[i].min_spare == c[pick].min_spare && c[i].ms < c[pick].ms))
             pick = i;
     }
@@ -154,7 +156,7 @@ inline double link_scale_min_resolve(const char* env) {
     if (env == nullptr || env[0] == '\0') return kLinkScaleMin;
     char* end = nullptr;
     const double v = std::strtod(env, &end);
-    return end != env && v >= 1.0 ? v : kLinkScaleMin;
+    return end != env && *end == '\0' && std::isfinite(v) && v >= 1.0 ? v : kLinkScaleMin;
 }
 
 /// Per stage: the factor on its miss term, from the probed H2D GB/s of each stage (<= 0: not probed -> 1.0).
@@ -189,10 +191,14 @@ inline bool later_stage_empty(const std::vector<int64_t>& held) {
 template <class Session>
 inline int64_t min_spare(const std::vector<int64_t>& cuts, int64_t n_layers, const std::vector<int64_t>& room,
                          const std::vector<int64_t>& need_prefix, Session&& session) {
+    if (n_layers < 0 || room.size() <= cuts.size() || need_prefix.size() <= static_cast<size_t>(n_layers)) {
+        return INT64_MIN;
+    }
     int64_t lo = INT64_MAX;
     for (size_t i = 0; i <= cuts.size(); ++i) {
         const int64_t lb = i == 0 ? 0 : cuts[i - 1];
         const int64_t le = i < cuts.size() ? cuts[i] : n_layers;
+        if (lb < 0 || le < lb || le > n_layers) return INT64_MIN;
         const int64_t spare = room[i] - session(lb, le) - (need_prefix[(size_t) le] - need_prefix[(size_t) lb]);
         if (spare < lo) lo = spare;
     }
@@ -221,7 +227,7 @@ inline double fewer_cards_pct_resolve(const char* env) {
     if (env == nullptr || env[0] == '\0') return kFewerCardsPct;
     char* end = nullptr;
     const double v = std::strtod(env, &end);
-    return end != env && v >= 0.0 ? v : kFewerCardsPct;
+    return end != env && *end == '\0' && std::isfinite(v) && v >= 0.0 ? v : kFewerCardsPct;
 }
 
 /// Returns `cuts` without its first `drop` stages.  Each removed stage gets a cut of 0, thus its layers go to the next
@@ -257,12 +263,17 @@ inline int fewer_cards(double ms_all, const std::vector<double>& ms_without, dou
 /// Terminal the card roles (the cards to leave out set to Off: `strata launch --gpu-roles`, docs/MULTI_GPU.md). Advice only: nothing changes.
 inline std::string fewer_cards_advice(const std::string& gone, const std::string& kept, const std::vector<int>& kept_devs, double ms, double ms_all,
                                       const std::string& ks) {
-    char head[512];
-    std::snprintf(head, sizeof head,
-                  "strata generate: layer split auto: FEWER CARDS - without %s, the same model predicts %.1f ms per decode window. This is %.0f%% less than K=%s "
-                  "(%.1f ms). A decode window passes each card in turn, so a much slower card can cost more time than its expert cache saves. The model predicts "
-                  "decode only, not the prompt read: measure both before you leave a card out. ",
-                  gone.c_str(), ms, ms_all > 0.0 ? 100.0 * (1.0 - ms / ms_all) : 0.0, ks.c_str(), ms_all);
+    const double pct = ms_all > 0.0 ? 100.0 * (1.0 - ms / ms_all) : 0.0;
+    const char* fmt =
+        "strata generate: layer split auto: FEWER CARDS - without %s, the same model predicts %.1f ms per decode window. This is %.0f%% less than K=%s "
+        "(%.1f ms). A decode window passes each card in turn, so a much slower card can cost more time than its expert cache saves. The model predicts "
+        "decode only, not the prompt read: measure both before you leave a card out. ";
+    const int needed = std::snprintf(nullptr, 0, fmt, gone.c_str(), ms, pct, ks.c_str(), ms_all);
+    std::string head;
+    if (needed > 0) {
+        head.resize(static_cast<size_t>(needed));
+        std::snprintf(head.data(), static_cast<size_t>(needed) + 1u, fmt, gone.c_str(), ms, pct, ks.c_str(), ms_all);
+    }
     std::string how;
     if (kept_devs.size() == 1) {
         how = "To try it, start the engine on " + kept + " alone: `--gpu " + std::to_string(kept_devs[0]) + "` and no `--layer-split`";
@@ -273,7 +284,7 @@ inline std::string fewer_cards_advice(const std::string& gone, const std::string
     }
     how += ". In the Terminal set the card(s) named above as left out to Off in the card roles (`strata launch --gpu-roles`, docs/MULTI_GPU.md). "
            "The CUDA numbers follow the card order of this start. STRATA_SPLIT_FEWER_PCT=0 turns this line off.";
-    return std::string(head) + how;
+    return head + how;
 }
 
 }  // namespace strata::program::split_rules

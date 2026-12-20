@@ -44,8 +44,10 @@ constexpr int64_t tail_need(int64_t tokens, int64_t chunk, int64_t floor) {
 /// keep one layout), at most floor - 1 (today's size), 0 for no need.
 constexpr int64_t tail_layout(int64_t need, int64_t floor) {
     if (need <= 0 || floor <= 1) return 0;
-    const int64_t grid = (need + 255) / 256 * 256;
-    return grid < floor - 1 ? grid : floor - 1;
+    if (need >= floor - 1) return floor - 1;
+    const int64_t blocks = (need - 1) / 256 + 1;
+    if (blocks > (floor - 1) / 256) return floor - 1;
+    return blocks * 256;
 }
 
 /// The tail a layout for a segment is carved with (what lend asks the layout for).

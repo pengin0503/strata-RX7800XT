@@ -110,31 +110,32 @@ namespace {
 
 constexpr float EPS = 1e-6f;
 
-bool env_flag_1(const char* name) noexcept {
-    const char* v = std::getenv(name);
-    return v != nullptr && v[0] == '1';
-}
 bool env_flag_exact_1(const char* name) noexcept {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+bool env_flag_1(const char* name) noexcept {
+    return env_flag_exact_1(name);
 }
 bool env_flag_exact_0(const char* name) noexcept {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '0' && v[1] == '\0';
 }
-bool env_flag_nonempty_nonzero(const char* name) noexcept {
-    const char* v = std::getenv(name);
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
-}
 // Safe bounded tri-state integer env parser (no static latching, no raw atoi):
-// returns -1 when unset/empty, 0 when parsed integer is 0 or non-numeric, 1 when non-zero.
+// returns -1 when unset/empty, 0 when parsed integer is 0 or invalid/overflow, 1 when non-zero.
 int env_tristate_int(const char* name) noexcept {
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return -1;
+    errno = 0;
     char* end = nullptr;
     const long parsed = std::strtol(v, &end, 10);
-    if (end == v) return 0;
+    if (end == v || errno == ERANGE) return 0;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0') return 0;
     return parsed != 0 ? 1 : 0;
+}
+bool env_flag_nonempty_nonzero(const char* name) noexcept {
+    return env_tristate_int(name) > 0;
 }
 bool env_flag_nonzero(const char* name, bool default_val) noexcept {
     const int st = env_tristate_int(name);
@@ -158,9 +159,20 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 struct Bump {
     uint8_t* base = nullptr;
     uint64_t used = 0;
+    bool overflow = false;
     template <typename T> T* take(uint64_t n) {
+        constexpr uint64_t kMax = (std::numeric_limits<uint64_t>::max)();
+        if (overflow || n > (kMax - 255ull) / sizeof(T)) {
+            overflow = true;
+            return nullptr;
+        }
+        const uint64_t step = (n * sizeof(T) + 255ull) & ~255ull;
+        if (step > kMax - used) {
+            overflow = true;
+            return nullptr;
+        }
         T* p = base ? (T*) (base + used) : nullptr;
-        used += (n * sizeof(T) + 255) & ~255ull;
+        used += step;
         return p;
     }
 };
@@ -252,7 +264,7 @@ const char* mtp_ggml_type_name(int t) {
 bool file_size_bytes(const std::string& path, uint64_t& out_bytes) {
 #if defined(__linux__)
     struct stat st{};
-    if (stat(path.c_str(), &st) != 0 || st.st_size < 0) return false;
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
     out_bytes = (uint64_t) st.st_size;
     return true;
 #else
@@ -275,8 +287,11 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     if (!file_size_bytes(rt_dir + "/experts.bin", exp_bytes)) return base_mib;
     const uint64_t s2_bytes = (uint64_t) strata::core::kCompiledGeometry.n_expert * strata::kernels::cpu::BLOB;
     if (exp_bytes <= s2_bytes) return base_mib;
-    const uint64_t extra_mib = ((exp_bytes - s2_bytes) + (1ull << 20) - 1ull) >> 20;
-    return base_mib + (int64_t) extra_mib;
+    const uint64_t diff = exp_bytes - s2_bytes;
+    const uint64_t extra_mib = ((diff - 1ull) >> 20) + 1ull;
+    const int64_t max_i64 = (std::numeric_limits<int64_t>::max)();
+    const uint64_t room = (base_mib < max_i64) ? static_cast<uint64_t>(max_i64 - base_mib) : 0ull;
+    return (extra_mib >= room) ? max_i64 : (base_mib + static_cast<int64_t>(extra_mib));
 }
 
 bool MtpDrafter::record_tail() {
@@ -326,7 +341,8 @@ float mtp_adaptive_env_f(const char* name, float def, float lo, float hi) noexce
 int mtp_adaptive_spec_cap_enabled(MtpAdaptiveSpec& st, int64_t p, int a, int max_steps) noexcept {
     if (max_steps <= 1) return max_steps;
     const float lo = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_LO", 0.45f, 0.05f, 0.90f);
-    const float hi = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_HI", 0.62f, lo + 0.05f, 0.98f);
+    const float hi_def = (std::max)(0.62f, (std::min)(0.98f, lo + 0.05f));
+    const float hi = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_HI", hi_def, lo + 0.05f, 0.98f);
     return st.cap(p, a, max_steps, lo, hi);
 }
 }  // namespace
@@ -398,6 +414,10 @@ const uint16_t* MtpDrafter::bf16(MtpDenseId id) const {
     return reinterpret_cast<const uint16_t*>(dense_ + dense_plan_[id].off);
 }
 const void* MtpDrafter::wq(MtpDenseId id, int& type) const {
+    if (size_t(id) >= kMtpDenseQ8Count) {
+        type = -1;
+        return nullptr;
+    }
     if (dense4_ != nullptr) {
         type = GGML_Q4_0;
         return dense4_ + q4_off_[size_t(id)];

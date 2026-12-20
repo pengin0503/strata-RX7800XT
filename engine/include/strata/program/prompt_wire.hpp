@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <limits>
+#include <type_traits>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -37,6 +38,7 @@ inline bool write_summary_ids(std::FILE* file, const std::vector<int64_t>& ids) 
 // Advance only over key=value fields. The first other field (GENI path or
 // potentially multi-MiB token CSV) must stay in the input buffer, uncopied.
 inline bool read_prompt_key(char*& p, std::string& tok, size_t& eq) {
+    if (!p) return false;
     while (*p == ' ') ++p;
     const size_t key_len = std::strcspn(p, "= ");
     if (p[key_len] != '=') return false;
@@ -55,8 +57,12 @@ inline bool read_command_int(char*& p, Int& result) {
     errno = 0;
     char* end = nullptr;
     const auto value = std::strtoll(p, &end, 10);
-    if (end == p || errno == ERANGE || value < (std::numeric_limits<Int>::min)() ||
-        value > (std::numeric_limits<Int>::max)() || (*end && *end != ' ' && *end != '\t')) return false;
+    if (end == p || errno == ERANGE || (*end && *end != ' ' && *end != '\t')) return false;
+    if constexpr (std::is_signed_v<Int>) {
+        if (value < (std::numeric_limits<Int>::min)() || value > (std::numeric_limits<Int>::max)()) return false;
+    } else {
+        if (value < 0 || static_cast<unsigned long long>(value) > (std::numeric_limits<Int>::max)()) return false;
+    }
     while (*end == ' ' || *end == '\t') ++end;
     p = end;
     result = static_cast<Int>(value);
@@ -266,7 +272,7 @@ inline bool parse_i64_stream(std::istream& in, std::vector<int64_t>& out, std::s
 // immutable prompt owner. Avoid retaining excess parser reserve (a padded
 // CSV can be much larger than its ID count) beyond the old copy high water.
 inline void adopt_prompt_ids(std::vector<int64_t>& current, std::vector<int64_t>& parsed) {
-    if (parsed.capacity() <= std::max(current.capacity(), parsed.size()))
+    if (parsed.capacity() <= (std::max)(current.capacity(), parsed.size()))
         current.swap(parsed);
     else
         current = parsed;
@@ -344,7 +350,7 @@ public:
             // The validated prefix is already in previous_. Only narrow
             // the new IDs; cap geometric vector growth at the protocol limit.
             if (previous_.capacity() < total)
-                previous_.reserve(std::max<size_t>(total, std::min(capacity_, previous_.capacity() * 2)));
+                previous_.reserve((std::max<size_t>)(total, (std::min)(capacity_, previous_.capacity() * 2)));
             previous_.insert(previous_.end(), ids.begin() + previous_.size(), ids.end());
         } else {
             previous_.assign(ids.begin(), ids.end());

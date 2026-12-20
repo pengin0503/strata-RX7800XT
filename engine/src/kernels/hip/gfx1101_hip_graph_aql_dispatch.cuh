@@ -312,13 +312,19 @@ public:
     }
 
     /// Ring the hardware (or simulated) HSA doorbell with the latest write index.
+    /// Uses a monotonic CAS max so concurrent MPSC producers never regress the doorbell.
     void ring_doorbell(uint64_t write_idx) noexcept {
         mmio_store_fence();
+        uint64_t cur = doorbell_value_.load(std::memory_order_acquire);
+        while (write_idx > cur &&
+               !doorbell_value_.compare_exchange_weak(
+                   cur, write_idx, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        }
+        const uint64_t effective_idx = (write_idx > cur) ? write_idx : cur;
         if (hw_doorbell_mmio_ != nullptr) {
-            __atomic_store_n(hw_doorbell_mmio_, write_idx, __ATOMIC_RELEASE);
+            __atomic_store_n(hw_doorbell_mmio_, effective_idx, __ATOMIC_RELEASE);
             mmio_store_fence();
         }
-        doorbell_value_.store(write_idx, std::memory_order_release);
         doorbell_ring_count_.fetch_add(1u, std::memory_order_relaxed);
     }
 
@@ -760,21 +766,18 @@ public:
         if (!captured_) {
             return false;
         }
-        if (aql_queue != nullptr) {
-            if (aql_queue->available_space() < captured_nodes_.size()) {
+        if (aql_queue != nullptr && !captured_nodes_.empty()) {
+            std::vector<AqlKernelDispatchPacket> batch;
+            batch.reserve(captured_nodes_.size());
+            for (const DecodeKernelNode& node : captured_nodes_) {
+                batch.push_back(node.aql_packet);
+            }
+            const AqlEnqueueResult res =
+                aql_queue->enqueue_batch_single_doorbell(batch.data(), batch.size());
+            if (!res.ok()) {
                 return false;
             }
-            AqlEnqueueResult last{};
-            for (const DecodeKernelNode& node : captured_nodes_) {
-                last = aql_queue->enqueue_no_doorbell(node.aql_packet);
-                if (!last.ok()) {
-                    return false;
-                }
-            }
-            if (!captured_nodes_.empty()) {
-                aql_queue->ring_doorbell(last.packet_index);
-                stats_.aql_doorbell_rings += 1u;
-            }
+            stats_.aql_doorbell_rings += 1u;
         }
 
         for (const DecodeKernelNode& node : captured_nodes_) {
@@ -821,6 +824,7 @@ public:
         capture_guard.active = false;
         err = hip_api_.end_capture(stream, &hip_graph_);
         if (err != hipSuccess) {
+            destroy_hip_handles();
             return err;
         }
         err = hip_api_.instantiate(&hip_graph_exec_, hip_graph_, nullptr, nullptr, 0u);
@@ -875,6 +879,7 @@ private:
             (void)hip_api_.destroy_graph(hip_graph_);
             hip_graph_ = nullptr;
         }
+        captured_ = false;
     }
 
     HipGraphRuntimeApi hip_api_{};

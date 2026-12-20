@@ -54,7 +54,7 @@ inline constexpr std::uint64_t align_up_u64(std::uint64_t bytes, std::uint32_t a
     if (rem == 0ULL) return bytes;
     const std::uint64_t add = align - rem;
     const std::uint64_t max_v = std::numeric_limits<std::uint64_t>::max();
-    return (bytes > max_v - add) ? (max_v - (max_v % align)) : (bytes + add);
+    return (bytes > max_v - add) ? max_v : (bytes + add);
 }
 
 inline constexpr std::uint32_t largest_pow2_lt_u32(std::uint32_t v) noexcept {
@@ -98,7 +98,7 @@ struct MallCacheProfile {
 
     static constexpr MallCacheProfile rtx3060_l2_3mb() noexcept {
         return {MallGpuArch::Rtx3060Sm86, "sm_86", sota_common::kRtx3060L2Bytes,
-                ((3ULL << 20) * 4ULL) / 5ULL, 128u, sota_common::kRtx3060SmCount,
+                sota_common::kRtx3060L2SafePinBytes, 128u, sota_common::kRtx3060SmCount,
                 4u, 360.0, 1400.0, 1.8, 8.0, 4.4};
     }
 
@@ -107,8 +107,10 @@ struct MallCacheProfile {
     }
 
     constexpr bool is_valid() const noexcept {
-        return l2_capacity_bytes > 0ULL && safe_pin_budget_bytes > 0ULL &&
+        return arch_name != nullptr && compute_units > 0u && default_swizzle_group_m > 0u &&
+               l2_capacity_bytes > 0ULL && safe_pin_budget_bytes > 0ULL &&
                safe_pin_budget_bytes <= l2_capacity_bytes && cache_line_bytes > 0u &&
+               (cache_line_bytes & (cache_line_bytes - 1u)) == 0u &&
                mall_detail::is_finite_double(vram_bandwidth_gbps) && vram_bandwidth_gbps > 0.0 &&
                mall_detail::is_finite_double(mall_bandwidth_gbps) && mall_bandwidth_gbps > 0.0 &&
                mall_detail::is_finite_double(vram_to_mall_latency_ratio) && vram_to_mall_latency_ratio >= 1.0 &&
@@ -221,6 +223,9 @@ inline TileLocalityMetrics measure_tile_locality(std::uint32_t grid_m,
     TileLocalityMetrics m{};
     if (grid_m == 0u || grid_n == 0u) return m;
     const std::uint64_t total = static_cast<std::uint64_t>(grid_m) * static_cast<std::uint64_t>(grid_n);
+    constexpr std::uint64_t kMaxLocalityTiles = 1ULL << 20;
+    constexpr std::uint32_t kMaxLocalityWindow = 4096u;
+    if (total == 0ULL || total > kMaxLocalityTiles || window_size > kMaxLocalityWindow) return m;
     m.valid = true;
     m.total_tiles = total;
 
@@ -258,6 +263,7 @@ inline TileLocalityMetrics measure_tile_locality(std::uint32_t grid_m,
         std::uint32_t um = 0u, un = 0u;
         for (std::uint32_t k = 0u; k < eff_window; ++k) {
             const auto& c = coords[static_cast<std::size_t>(start + k)];
+            if (!c.valid || c.tile_m >= grid_m || c.tile_n >= grid_n) continue;
             if (m_seen[c.tile_m] != stamp) { m_seen[c.tile_m] = stamp; ++um; }
             if (n_seen[c.tile_n] != stamp) { n_seen[c.tile_n] = stamp; ++un; }
         }
@@ -391,11 +397,16 @@ inline MallResidencyPlan plan_mall_residency(std::uint64_t weight_bytes,
         estimate_memory_latency_multiplier(plan.estimated_mall_hit_rate, vram_miss, pcie_fraction, profile);
 
     const double no_pcie_lat = estimate_memory_latency_multiplier(base_hit_rate, 1.0 - base_hit_rate, 0.0, profile);
-    plan.pcie_penalty_factor = (no_pcie_lat > 0.0) ? (plan.effective_latency_multiplier / no_pcie_lat) : 1.0;
+    const double raw_pcie_pen = (no_pcie_lat > 0.0 && std::isfinite(no_pcie_lat))
+                                    ? (plan.effective_latency_multiplier / no_pcie_lat)
+                                    : 1.0;
+    plan.pcie_penalty_factor = std::isfinite(raw_pcie_pen) ? raw_pcie_pen : 1.0;
 
     const double bw_ratio = profile.mall_bandwidth_gbps / profile.vram_bandwidth_gbps;
-    const double rel_time = (plan.estimated_mall_hit_rate / bw_ratio) + vram_miss +
-                            (pcie_fraction * profile.pcie_to_vram_latency_ratio);
+    const double rel_time = (bw_ratio > 0.0 && std::isfinite(bw_ratio))
+                                ? ((plan.estimated_mall_hit_rate / bw_ratio) + vram_miss +
+                                   (pcie_fraction * profile.pcie_to_vram_latency_ratio))
+                                : 0.0;
     plan.estimated_bw_amplification = (rel_time > 0.0 && std::isfinite(rel_time)) ? (1.0 / rel_time) : 1.0;
 
     if (plan.pcie_spill_bytes > 0ULL) plan.tier = MallResidencyTier::PcieSpillPenalty;

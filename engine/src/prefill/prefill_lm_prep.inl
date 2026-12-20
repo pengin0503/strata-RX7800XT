@@ -35,7 +35,12 @@ bool lm_even_env() {   // even super-chunks (STRATA_PREFILL_LM_EVEN=0: the large
 
 int64_t lm_tokens_env() {   // the super-chunk's target size (0: the default)
     const char* e = std::getenv("STRATA_PREFILL_LM_TOKENS");
-    return e ? (int64_t) std::atoll(e) : (int64_t) 0;
+    if (e == nullptr || e[0] == '\0') return 0;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(e, &end, 10);
+    if (end == e || *end != '\0' || errno == ERANGE) return 0;
+    return (int64_t) v;
 }
 int lm_r_env() {            // 0 auto, 1 vram, 2 host
     const char* e = std::getenv("STRATA_PREFILL_LM_R");
@@ -48,8 +53,11 @@ int lm_r_env() {            // 0 auto, 1 vram, 2 host
 int64_t lm_margin_bytes(bool by_default) {
     const char* e = std::getenv("STRATA_PREFILL_LM_MARGIN_MIB");
     if (e != nullptr && e[0] != '\0') {
-        const int64_t mib = (int64_t) std::atoll(e);
-        if (mib >= 0) {
+        errno = 0;
+        char* end = nullptr;
+        const long long parsed = std::strtoll(e, &end, 10);
+        if (end != e && *end == '\0' && errno != ERANGE && parsed >= 0) {
+            const int64_t mib = (int64_t) parsed;
             constexpr int64_t kMaxMib = (INT64_MAX >> 20);
             const int64_t clamped = mib > kMaxMib ? kMaxMib : mib;
             return clamped << 20;
@@ -225,12 +233,24 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
 #endif
     const bool keep_fp32_mix = swift_mix_mode != 1;
     constexpr uint64_t step_bytes = strata::kernels::kStepCount * sizeof(int32_t);
-    const auto dev_bytes = [&](int64_t s, bool r_dev) {
-        const uint64_t per = (uint64_t) ((keep_fp32_mix ? 2 : 1) * N + HC + 2 * K) * 4 +
-                             (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
-        return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
-               (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0) +
-               (qsa_steps_reuse ? uint64_t(s) * step_bytes + 256 : 0);
+    const auto sat_add_u64 = [](uint64_t a, uint64_t b) -> uint64_t {
+        return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
+    };
+    const auto sat_mul_u64 = [](uint64_t a, uint64_t b) -> uint64_t {
+        return (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) ? std::numeric_limits<uint64_t>::max() : a * b;
+    };
+    const auto dev_bytes = [&](int64_t s, bool r_dev) -> uint64_t {
+        if (s <= 0) return 0u;
+        const uint64_t per = (uint64_t) ((keep_fp32_mix ? 2 : 1) * N + HC + 2 * K) * 4u +
+                             (uint64_t) N * 2u + (r_dev ? (uint64_t) D * 4u : 0u);
+        uint64_t total_u = sat_mul_u64((uint64_t) s, per);
+        const int64_t sk = (s > std::numeric_limits<int64_t>::max() / K) ? std::numeric_limits<int64_t>::max() : s * K;
+        total_u = sat_add_u64(total_u, sat_mul_u64((uint64_t) lm_table_ints(sk, G), 4u));
+        total_u = sat_add_u64(total_u, 4096u);
+        if (!r_dev) total_u = sat_add_u64(total_u, sat_add_u64(sat_mul_u64((uint64_t) m.T, (uint64_t) D * 4u), 256u));
+        if (fz) total_u = sat_add_u64(total_u, sat_add_u64((uint64_t) fused::act_bytes(s, N), 256u));
+        if (qsa_steps_reuse) total_u = sat_add_u64(total_u, sat_add_u64(sat_mul_u64((uint64_t) s, step_bytes), 256u));
+        return total_u;
     };
     size_t free_b = 0, total_b = 0;
     query_vram_free(free_b, total_b);
@@ -238,8 +258,9 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     m.lm.free_mib = (int64_t) (free_b >> 20);
     auto fit = [&](bool r_dev) {   // the largest super-chunk (a multiple of the chunk) that fits `room`
         if (room <= 0) return (int64_t) 0;
+        const uint64_t room_u = (uint64_t) room;
         int64_t s = S;
-        while (s >= min_s && (int64_t) dev_bytes(s, r_dev) > room) s -= m.T;
+        while (s >= min_s && dev_bytes(s, r_dev) > room_u) s -= m.T;
         return s >= min_s ? s : (int64_t) 0;
     };
     // a stage after the first: its rows arrive in R_host (the previous stage writes them there), so they stay there
@@ -461,6 +482,7 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     int64_t total = 0;
     for (const Seg& sg : segs) {
         if (sg.n < 0 || (sg.n > 0 && sg.tokens == nullptr)) { err = "prefill: invalid prompt segment"; return false; }
+        if (sg.n > std::numeric_limits<int64_t>::max() - total) { err = "prefill: prompt length overflow"; return false; }
         total += sg.n;
     }
     if (total <= 0) { err = "prefill: empty prompt"; return false; }

@@ -26,6 +26,7 @@ inline WinHipRisky win_hip_risky_decide(bool asked, bool windows, bool hip, cons
 
 /// The start-up line for a refused setting (`setting`: "--adapt-async 1" or "STRATA_ADAPT_OVERLAP=1").
 inline std::string win_hip_refused_line(const char* setting) {
+    if (setting == nullptr) setting = "";
     const bool async_tier = std::strcmp(setting, "--adapt-async 1") == 0;
     return std::string("strata: ") + setting + " is off on Windows with an AMD card: " +
            (async_tier ? "it reset the display driver there during long answers."
@@ -35,6 +36,7 @@ inline std::string win_hip_refused_line(const char* setting) {
 
 /// The start-up line when the override is set and the setting is on as asked.
 inline std::string win_hip_warning_line(const char* setting) {
+    if (setting == nullptr) setting = "";
     return std::string("strata: STRATA_WIN_HIP_RISKY=1: ") + setting +
            " is on as asked, on Windows with an AMD card; it has reset the display driver or ended requests with a GPU fault there.";
 }

@@ -45,9 +45,11 @@ inline bool is_env_zero_or_unset(const char* name) noexcept {
 }
 
 inline bool resolve_module_flag(const char* name, bool autopilot_on) noexcept {
-    if (env_flag_enabled(name)) return true;
     const char* v = opt::detail::read_env_cstr(name);
-    return (v != nullptr && v[0] == '0' && v[1] == '\0') ? false : autopilot_on;
+    if (v == nullptr || v[0] == '\0') return autopilot_on;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    if (sota_common::env_flag_explicitly_disabled(name)) return false;
+    return autopilot_on;
 }
 
 inline std::atomic<bool>& telemetry_emitted_flag() noexcept {
@@ -183,7 +185,7 @@ inline SotaMtpDraftPlan sota_mtp_plan_draft_step(
     plan.active = true;
 
     const std::uint32_t clamped_steps =
-        (input.max_draft_steps > 0) ? static_cast<std::uint32_t>(std::min<std::int32_t>(input.max_draft_steps, 16))
+        (input.max_draft_steps > 0) ? static_cast<std::uint32_t>((std::min<std::int32_t>)(input.max_draft_steps, 16))
                                     : 0u;
     plan.effective_draft_steps = clamped_steps;
 
@@ -224,11 +226,11 @@ inline SotaMtpDraftPlan sota_mtp_plan_draft_step(
             req.ple_row_bytes = (input.ple_ready && input.ple_hidden_dim > 0u)
                                     ? ple_row_bytes_for_dim(input.ple_hidden_dim, PleQuantFormat::Q5_1)
                                     : 0u;
-            req.layer_l_compute_us = std::max(0.0, sota_common::sanitize_finite_f64(input.layer_compute_us, 0.0));
+            req.layer_l_compute_us = (std::max)(0.0, sota_common::sanitize_finite_f64(input.layer_compute_us, 0.0));
             req.request_ssd_offload = input.request_ssd_offload;
 
             if (input.active_tokens != nullptr && input.active_token_count > 0u) {
-                const std::size_t n_tok = std::min(input.active_token_count, sota_mtp_detail::kMaxHookActiveTokens);
+                const std::size_t n_tok = (std::min)(input.active_token_count, sota_mtp_detail::kMaxHookActiveTokens);
                 req.layer_l_tokens.reserve(n_tok);
                 for (std::size_t i = 0u; i < n_tok; ++i) {
                     if (input.active_tokens[i] >= 0) {
@@ -241,7 +243,7 @@ inline SotaMtpDraftPlan sota_mtp_plan_draft_step(
 
             if (input.predicted_moe_experts > 0u && input.moe_expert_weight_bytes > 0u) {
                 const std::uint32_t n_exp =
-                    std::min(input.predicted_moe_experts, sota_mtp_detail::kMaxHookPredictedExperts);
+                    (std::min)(input.predicted_moe_experts, sota_mtp_detail::kMaxHookPredictedExperts);
                 req.layer_l1_experts.reserve(n_exp);
                 for (std::uint32_t e = 0u; e < n_exp; ++e) {
                     req.layer_l1_experts.push_back(PredictedMoeExpert{
@@ -257,7 +259,7 @@ inline SotaMtpDraftPlan sota_mtp_plan_draft_step(
                 sota_common::saturating_add_u64(mp.pinned_layer_l_ple_bytes, mp.pinned_layer_l1_ple_bytes);
             plan.pinned_moe_bytes = mp.pinned_layer_l1_moe_bytes;
             if (mp.total_pinned_bytes > effective_cap) plan.invariants_ok = false;
-            plan.total_pinned_bytes = std::min(mp.total_pinned_bytes, effective_cap);
+            plan.total_pinned_bytes = (std::min)(mp.total_pinned_bytes, effective_cap);
             plan.ram_spill_bytes = mp.total_ram_spill_bytes;
             plan.ssd_io_bytes = 0u;
             plan.zero_ssd_pass_enforced = mp.zero_ssd_pass_verified && (mp.ssd_io_bytes == 0u);
@@ -266,9 +268,10 @@ inline SotaMtpDraftPlan sota_mtp_plan_draft_step(
             plan.prefetch_hidden_ratio =
                 std::clamp(sota_common::sanitize_finite_f64(mp.prefetch_hidden_ratio, 0.0), 0.0, 1.0);
             plan.exposed_ple_stall_us =
-                std::max(0.0, sota_common::sanitize_finite_f64(mp.exposed_ple_stall_us, 0.0));
+                (std::max)(0.0, sota_common::sanitize_finite_f64(mp.exposed_ple_stall_us, 0.0));
         } catch (...) {
             plan.ple_mall_prefetch_active = false;
+            plan.invariants_ok = false;
             plan.ssd_io_bytes = 0u;
         }
     } else if (input.request_ssd_offload) {
@@ -284,9 +287,9 @@ inline SotaMtpDraftPlan sota_mtp_plan_draft_step(
         } else {
             try {
                 Eagle3TreeConfig tcfg{};
-                tcfg.max_depth = std::min<std::size_t>(plan.effective_draft_steps, kEagle3DefaultMaxDepth);
+                tcfg.max_depth = (std::min<std::size_t>)(plan.effective_draft_steps, kEagle3DefaultMaxDepth);
                 tcfg.max_nodes = kEagle3DefaultMaxNodes;
-                tcfg.top_b_per_level = std::min<std::size_t>(kEagle3DefaultTopBPerLevel, 4u);
+                tcfg.top_b_per_level = (std::min<std::size_t>)(kEagle3DefaultTopBPerLevel, 4u);
                 tcfg.min_cum_prob = kEagle3DefaultMinCumProb;
 
                 const std::int32_t root_tok = (input.root_token_id >= 0) ? input.root_token_id : 0;
@@ -318,9 +321,8 @@ inline bool sota_mtp_emit_telemetry_once(
     const SotaMtpDraftPlan& plan,
     const char* site = "mtp",
     std::FILE* stream = stderr) noexcept {
-    if (!sota_mtp_hook_active()) return false;
+    if (stream == nullptr || !sota_mtp_hook_active()) return false;
     if (sota_mtp_detail::telemetry_emitted_flag().exchange(true, std::memory_order_acq_rel)) return false;
-    if (stream == nullptr) return true;
     const char* safe_site = (site != nullptr && site[0] != '\0') ? site : "mtp";
     std::fprintf(
         stream,

@@ -412,9 +412,12 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
 }
 
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
-    if (!stream || n_tok < 1 || !valid(logits, std::size_t(n_tok) * 512 * 4) || !valid(ids, std::size_t(n_tok) * 10 * 4) ||
-        !valid(weights, std::size_t(n_tok) * 10 * 4))
-        throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
+    const std::size_t l_bytes = std::size_t(n_tok) * 512 * 4;
+    const std::size_t iw_bytes = std::size_t(n_tok) * 10 * 4;
+    if (!stream || n_tok < 1 || !valid(logits, l_bytes) || !valid(ids, iw_bytes) ||
+        !valid(weights, iw_bytes) || overlap(logits, l_bytes, ids, iw_bytes) ||
+        overlap(logits, l_bytes, weights, iw_bytes) || overlap(ids, iw_bytes, weights, iw_bytes))
+        throw std::invalid_argument("native router (multi) requires a stream and aligned disjoint [n,512]/[n,10] buffers");
     launch_route_multi<512, 10>(logits, ids, weights, n_tok, stream);
 }
 
@@ -426,11 +429,13 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         else native_router_top10_multi(logits, ids, weights, n_tok, stream);
         return;
     }
+    const std::size_t l_bytes = std::size_t(n_tok) * std::size_t(n_expert) * 4;
+    const std::size_t iw_bytes = std::size_t(n_tok) * std::size_t(k) * 4;
     if (!stream || n_tok < 1 || !native_router_topk_supported(n_expert, k) ||
-        !valid(logits, std::size_t(n_tok) * std::size_t(n_expert) * 4) ||
-        !valid(ids, std::size_t(n_tok) * std::size_t(k) * 4) ||
-        !valid(weights, std::size_t(n_tok) * std::size_t(k) * 4))
-        throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
+        !valid(logits, l_bytes) || !valid(ids, iw_bytes) || !valid(weights, iw_bytes) ||
+        overlap(logits, l_bytes, ids, iw_bytes) || overlap(logits, l_bytes, weights, iw_bytes) ||
+        overlap(ids, iw_bytes, weights, iw_bytes))
+        throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned disjoint buffers");
     launch_route_multi<256, 8>(logits, ids, weights, n_tok, stream);
 }
 
@@ -449,7 +454,13 @@ void native_swift_route_resident(const float* logits, int32_t* ids, float* weigh
 
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
                            int rank_lo, int rank_hi, unsigned long long* stats, void* stream) {
-    if (!stream || n_tok < 1 || !res_layer) throw std::invalid_argument("native_route_resident: bad arguments");
+    if (!stream || n_tok < 1 || !std::isfinite(margin) || margin < 0.0f ||
+        rank_lo < 0 || rank_lo > rank_hi || rank_lo >= 10 ||
+        !valid(logits, std::size_t(n_tok) * 512 * 4) || !valid(ids, std::size_t(n_tok) * 10 * 4) ||
+        !valid(weights, std::size_t(n_tok) * 10 * 4) || !valid(res_layer, 512 * 4) ||
+        (stats != nullptr && ((reinterpret_cast<std::uintptr_t>(stats) & 7u) != 0u ||
+                              !valid(stats, 4 * sizeof(unsigned long long)))))
+        throw std::invalid_argument("native_route_resident: bad arguments");
     route_resident_k<<<unsigned(n_tok), 32, 0, static_cast<cudaStream_t>(stream)>>>(
         logits, ids, weights, res_layer, n_tok, margin, rank_lo, rank_hi, stats);
     check_cuda_launch();

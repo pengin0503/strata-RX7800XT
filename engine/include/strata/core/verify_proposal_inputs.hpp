@@ -18,7 +18,11 @@ struct VerifyProposalInputs {
 template<int MaxT, class Acquire, class Upload>
 VerifyProposalInputs stage_verify_proposal_inputs(int T, int nq, const int32_t* host_window,
     const int32_t* device_window, const int32_t* host_q, Acquire acquire, Upload upload) {
-    const bool need_staging = device_window == nullptr || nq > 0;
+    if (MaxT <= 0 || T < 0 || T > MaxT || nq < 0 || nq > MaxT) return {};
+    const bool need_drafts = T > 1 && device_window == nullptr;
+    if (need_drafts && host_window == nullptr) return {};
+    if (nq > 0 && host_q == nullptr) return {};
+    const bool need_staging = need_drafts || nq > 0;
     int32_t* staging = need_staging ? acquire() : nullptr;
     if (need_staging && staging == nullptr) return {};
     const int32_t* drafts = nullptr;

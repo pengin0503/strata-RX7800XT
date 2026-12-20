@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 #include "strata/core/hip_wave32_primitives.cuh"
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -178,8 +179,14 @@ __device__ __forceinline__ uint16_t q4_group(float x, uint8_t& byte) {
 
 // Opt-in (default OFF, ΔKLD=0.0 when off): FP32-only 4-bit Gaussian Lloyd-Max V quantization for K8+TQ4(V).
 bool kv_v_tq4_enabled() {
-    const char* v = std::getenv("STRATA_KV_V_TQ4");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    static std::atomic<int> cached{-1};
+    int val = cached.load(std::memory_order_relaxed);
+    if (val < 0) {
+        const char* v = std::getenv("STRATA_KV_V_TQ4");
+        val = (v != nullptr && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+        cached.store(val, std::memory_order_relaxed);
+    }
+    return val != 0;
 }
 
 // One 32-value group in one Wave32 (lane = element): FP32-only 4-bit Gaussian Lloyd-Max quantization
@@ -350,8 +357,16 @@ void need_256(const QsaShapes& s, const char* what) {
 
 void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
     if (n_rows <= 0) return;
+    if (!src || !dst) {
+        std::fprintf(stderr, "fwht256: null pointer\n");
+        std::exit(1);
+    }
     const int rows_per_block = 4;
     const int64_t num_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+    if (num_blocks > 0x7fffffffLL) {
+        std::fprintf(stderr, "fwht256: grid blocks %lld exceeds limit\n", (long long) num_blocks);
+        std::exit(1);
+    }
     fwht256_kernel<<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
         src, dst, n_rows, 1.0f / 16.0f);
     check("fwht256 launch");
@@ -362,6 +377,14 @@ void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
                         void* stream, const KvHostPools* host) {
     if (n_steps <= 0) return;
     need_256(s, "kv_append_q4");
+    if (!k_q4 || !page_table || !step || !kcur || (v_q4 != nullptr && !vcur)) {
+        std::fprintf(stderr, "kv_append_q4: null pointer\n");
+        std::exit(1);
+    }
+    if (s.n_head_kv > 0x7fffffffLL) {
+        std::fprintf(stderr, "kv_append_q4: n_head_kv exceeds grid limit\n");
+        std::exit(1);
+    }
     const bool v_only = (v_q4 != nullptr && v_q4 == k_q4 && vcur == kcur);
     const int planes = (v_q4 == nullptr || v_only) ? 1 : 2;
     if ((int64_t) n_steps * planes > 65535) {
@@ -387,6 +410,14 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
                   const float* V, const QsaShapes& s, void* stream, const KvHostPools* host, const KvHostPools* stage) {
     if (T <= 0) return;
     need_256(s, "kv_append_q4");
+    if (!k_q4 || !page_table || !K || (v_q4 != nullptr && !V)) {
+        std::fprintf(stderr, "kv_append_q4: null pointer\n");
+        std::exit(1);
+    }
+    if (T > 0x7fffffffLL || s.n_head_kv > 65535) {
+        std::fprintf(stderr, "kv_append_q4: grid dimensions exceed limit\n");
+        std::exit(1);
+    }
     const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0));
     cudaStream_t cs = (cudaStream_t) stream;
     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
@@ -404,7 +435,7 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
                        uint16_t* v_scratch, void* stream) {
     if (max_ids <= 0) return;
     need_256(s, "kv_gather_q4");
-    if (!k_q4 || !page_table || !ids || !step || !k_scratch) {
+    if (!k_q4 || !v_q4 || !page_table || !ids || !step || !k_scratch || !v_scratch) {
         std::fprintf(stderr, "kv_gather_q4: null pointer\n");
         std::exit(1);
     }

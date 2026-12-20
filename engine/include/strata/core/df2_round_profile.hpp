@@ -15,10 +15,10 @@ namespace strata::core {
 template<class Event>
 struct Df2RoundProfile {
     // Start, context (4+2L), block (3+13L), head (4); pack validation caps L at 8.
-    static constexpr size_t capacity = 1 + 4 + 3 + 4 + 15*8;
+    static constexpr std::size_t capacity = 1 + 4 + 3 + 4 + 15*8;
     std::array<Event,capacity> events{};
     std::vector<std::pair<std::string_view,double>> total;
-    int64_t rounds = 0, dropped = 0;
+    std::int64_t rounds = 0, dropped = 0;
 
     void start() {
         used = 0;
@@ -29,6 +29,7 @@ struct Df2RoundProfile {
     template<class Create, class Record>
     void stamp(const char* name, Create create, Record record) {
         if (!recording || !valid) return;
+        if (!name) { valid = false; return; }
         if (used == capacity) { valid = false; return; }
         auto& ev = events[used];
         if ((!ev && (!create(ev) || !ev)) || !record(ev)) { valid = false; return; }
@@ -40,15 +41,17 @@ struct Df2RoundProfile {
     template<class Elapsed>
     bool harvest(Elapsed elapsed) {
         seal();
-        if (!valid || used < 2) { ++dropped; return false; }
-        for (size_t i = 1; i < used; ++i) {
+        if (!valid || used < 2) { valid = false; used = 0; ++dropped; return false; }
+        for (std::size_t i = 1; i < used; ++i) {
             float& dt = times[i];
             if (!elapsed(events[i-1],events[i],dt) || !std::isfinite(dt) || dt < 0) {
+                valid = false;
+                used = 0;
                 ++dropped;
                 return false;
             }
         }
-        for (size_t i = 1; i < used; ++i) {
+        for (std::size_t i = 1; i < used; ++i) {
             auto& slot = slots[i];
             if (slot >= total.size() || total[slot].first.data() != names[i]) {
                 const std::string_view name(names[i]);
@@ -58,15 +61,17 @@ struct Df2RoundProfile {
             }
             total[slot].second += times[i];
         }
+        valid = false;
+        used = 0;
         ++rounds;
         return true;
     }
 
 private:
     bool valid = false, recording = false;
-    size_t used = 0;
+    std::size_t used = 0;
     std::array<const char*,capacity> names{};
-    std::array<size_t,capacity> slots{};
+    std::array<std::size_t,capacity> slots{};
     std::array<float,capacity> times{};
 };
 

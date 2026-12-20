@@ -231,7 +231,7 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const double inv_t = 1.0 / static_cast<double>(sp.temperature);
-    const bool use_filtered_topk = (sp.top_k > 0 && sp.top_k <= kMaxTopK);
+    const bool use_filtered_topk = (sp.top_k > 0);
     const int K_cap = (sp.top_k > 0 && sp.top_k < kMaxTopK) ? sp.top_k : kMaxTopK;
 
     if (tid == 0) {

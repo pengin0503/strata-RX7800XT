@@ -16,10 +16,12 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 
@@ -28,7 +30,12 @@ namespace strata::core {
 /// The mode: STRATA_DMA_BATCH (0, 1, 2); unset = the engine's default (`default_mode`, read dynamically).
 inline int dma_batch_mode(int default_mode = 0) noexcept {
     const char* e = std::getenv("STRATA_DMA_BATCH");
-    return e != nullptr && e[0] != '\0' ? std::atoi(e) : default_mode;
+    if (e == nullptr || e[0] == '\0') return default_mode;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(e, &end, 10);
+    if (errno != 0 || end == e || *end != '\0' || v < 0 || v > 2) return default_mode;
+    return static_cast<int>(v);
 }
 
 namespace detail {
@@ -41,20 +48,36 @@ inline constexpr bool has_batch_api = false;
 
 // A registered Windows host pointer may differ from its device-visible alias; the batch API needs the alias
 // (cudaMemcpyAsync(kind=HostToDevice) resolves it itself).  The experts' blobs are fixed, so each is looked up once.
+struct DevicePtrKey {
+    int dev = 0;
+    const void* ptr = nullptr;
+    bool operator==(const DevicePtrKey& o) const noexcept { return dev == o.dev && ptr == o.ptr; }
+};
+struct DevicePtrKeyHash {
+    std::size_t operator()(const DevicePtrKey& k) const noexcept {
+        return std::hash<const void*>{}(k.ptr) ^ (std::hash<int>{}(k.dev) * 0x9E3779B9u);
+    }
+};
+
 inline cudaError_t host_alias(const void* p, const void** out) {
+    if (!p || !out) return cudaErrorInvalidValue;
+    int dev = 0;
+    const cudaError_t de = cudaGetDevice(&dev);
+    if (de != cudaSuccess) { (void) cudaGetLastError(); return de; }
+    const DevicePtrKey key{dev, p};
     static std::mutex mu;
-    static std::unordered_map<const void*, const void*> cache;
+    static std::unordered_map<DevicePtrKey, const void*, DevicePtrKeyHash> cache;
     {
         std::lock_guard<std::mutex> lk(mu);
-        const auto it = cache.find(p);
+        const auto it = cache.find(key);
         if (it != cache.end()) { *out = it->second; return cudaSuccess; }
     }
     void* alias = nullptr;
     const cudaError_t e = cudaHostGetDevicePointer(&alias, const_cast<void*>(p), 0);
-    if (e != cudaSuccess) return e;
+    if (e != cudaSuccess) { (void) cudaGetLastError(); return e; }
     std::lock_guard<std::mutex> lk(mu);
-    cache.emplace(p, alias);
-    *out = alias;
+    const auto [it, _] = cache.emplace(key, alias);
+    *out = it->second;
     return cudaSuccess;
 }
 
@@ -64,12 +87,13 @@ inline cudaError_t host_alias(const void* p, const void** out) {
 /// blobs and the destinations disjoint; the caller keeps them alive until the stream completes.  Ordering with
 /// earlier and later work on the stream is that of the copies one by one.  Returns the first error (the loop
 /// continues past none: the first failing copy ends it).
-inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
+inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const std::size_t* bytes, std::size_t n,
                               cudaStream_t stream, int batch_mode) {
     if (n == 0) return cudaSuccess;
+    if (!dst || !src || !bytes) return cudaErrorInvalidValue;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
-    constexpr size_t cap = 128;
-    if (batch_mode != 0 && n > 1 && n <= cap) {
+    constexpr std::size_t cap = 128;
+    if ((batch_mode == 1 || batch_mode == 2) && n > 1 && n <= cap) {
         std::array<const void*, cap> srcs{};
         bool aliased = true;
         for (size_t i = 0; i < n; ++i)
@@ -105,13 +129,15 @@ inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const si
 }
 
 /// The verifier's form: `n` blobs of `bytes` each into consecutive slots of `dst`.
-inline cudaError_t copy_expert_blobs(uint8_t* dst, const uint8_t* const* src, int n, size_t bytes,
+inline cudaError_t copy_expert_blobs(std::uint8_t* dst, const std::uint8_t* const* src, int n, std::size_t bytes,
                                      cudaStream_t stream, int batch_mode) {
-    if (n <= 0) return cudaSuccess;
-    constexpr size_t cap = 128;
-    if (!detail::has_batch_api || batch_mode == 0 || n == 1 || (size_t) n > cap) {   // the old loop, with no staging of its own
+    if (n <= 0 || bytes == 0) return cudaSuccess;
+    if (!dst || !src) return cudaErrorInvalidValue;
+    if (bytes > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(n)) return cudaErrorInvalidValue;
+    constexpr std::size_t cap = 128;
+    if (!detail::has_batch_api || (batch_mode != 1 && batch_mode != 2) || n == 1 || static_cast<std::size_t>(n) > cap) {   // the old loop, with no staging of its own
         for (int i = 0; i < n; ++i) {
-            const cudaError_t e = cudaMemcpyAsync(dst + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, stream);
+            const cudaError_t e = cudaMemcpyAsync(dst + static_cast<std::size_t>(i) * bytes, src[i], bytes, cudaMemcpyHostToDevice, stream);
             if (e != cudaSuccess) return e;
         }
         return cudaSuccess;

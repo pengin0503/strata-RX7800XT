@@ -2,13 +2,23 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace strata::core {
 // A committed input row must correspond to an output the caller can expose.
 // The last exposed output remains the next unconsumed token, as in the scalar loop.
+inline int64_t serve_sat_sub_i64(int64_t a, int64_t b) noexcept {
+    constexpr int64_t kMax = (std::numeric_limits<int64_t>::max)();
+    constexpr int64_t kMin = (std::numeric_limits<int64_t>::min)();
+    if (b < 0 && a > kMax + b) return kMax;
+    if (b > 0 && a < kMin + b) return kMin;
+    return a - b;
+}
+
 template<class Token, class IsEos>
 int serve_stop_bound(int accepted, int64_t remaining, const Token* outputs, IsEos is_eos) {
-    const int count = static_cast<int>(std::min<int64_t>(accepted, std::max<int64_t>(0, remaining)));
+    const int count = static_cast<int>((std::min<int64_t>)((std::max<int64_t>)(0, accepted), (std::max<int64_t>)(0, remaining)));
+    if (count > 0 && outputs == nullptr) return 0;
     for (int i = 0; i < count; ++i)
         if (is_eos(outputs[i])) return i + 1;
     return count;
@@ -22,10 +32,12 @@ int serve_stop_bound(int accepted, int64_t remaining, const Token* outputs, IsEo
 template<class Token>
 int64_t serve_hold_remaining(int accepted, int64_t produced, int64_t max_new, int64_t hold_n, int64_t hold_id,
                              const Token* outputs) {
-    if (hold_n <= 0 || hold_id < 0) return max_new - produced;
-    const int64_t cap = std::min(max_new, hold_n) - produced;
-    for (int64_t i = 0; i < accepted && i < cap; ++i)
-        if (static_cast<int64_t>(outputs[i]) == hold_id) return max_new - produced;
+    if (hold_n <= 0 || hold_id < 0) return serve_sat_sub_i64(max_new, produced);
+    const int64_t cap = serve_sat_sub_i64((std::min)(max_new, hold_n), produced);
+    if (outputs != nullptr) {
+        for (int64_t i = 0; i < accepted && i < cap; ++i)
+            if (static_cast<int64_t>(outputs[i]) == hold_id) return serve_sat_sub_i64(max_new, produced);
+    }
     return cap;
 }
 
@@ -47,7 +59,7 @@ inline SlotHold slot_hold_from(long long hold_n, long long hold_id, bool on) {
     return h;
 }
 // the tokens a slot may emit in all before its next window decides again (max_new, or the hold while it is on)
-inline int64_t slot_cap(int64_t max_new, const SlotHold& h) { return h.on ? std::min(max_new, h.n) : max_new; }
+inline int64_t slot_cap(int64_t max_new, const SlotHold& h) { return h.on ? (std::min)(max_new, h.n) : max_new; }
 // a token y was emitted: the hold is over when it is ID
 inline void slot_hold_emitted(SlotHold& h, int64_t y) {
     if (h.on && y == h.id) h.on = false;

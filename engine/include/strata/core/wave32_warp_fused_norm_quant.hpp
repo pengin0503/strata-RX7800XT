@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 #include <vector>
 #endif
@@ -198,7 +199,7 @@ inline Wave32FusedNormQuantPlan wave32_fnq_make_fallback(
   plan.target = req.target;
   plan.reduce_kind = Wave32FusedNormQuantReduceKind::ScalarFallback;
   plan.quant_format = req.quant_format;
-  plan.lanes_per_wave = Wave32FusedNormQuantGetHwSpec(req.target).lane_width;
+  plan.lanes_per_wave = wave32_fnq_valid_target(req.target) ? Wave32FusedNormQuantGetHwSpec(req.target).lane_width : 0u;
   plan.vec_width_elems = 1u;
   plan.bandwidth_reduction_ratio = 1.0;
   return plan;
@@ -362,8 +363,9 @@ inline Wave32FusedNormQuantRowResult Wave32FusedNormQuantExecuteHostRow(
     return res;
   }
 
+  if (!std::isfinite(eps)) res.had_non_finite = true;
   const float safe_eps =
-      (std::isfinite(eps) && std::fpclassify(eps) != FP_SUBNORMAL && eps > 0.0f) ? eps : 1e-6f;
+      (std::isfinite(eps) && std::fpclassify(eps) != FP_SUBNORMAL && eps > 0.0f) ? eps : 1e-5f;
   double sum_sq = 0.0;
   for (std::size_t i = 0; i < hidden_dim; ++i) {
     if (!std::isfinite(input[i])) res.had_non_finite = true;

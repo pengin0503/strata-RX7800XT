@@ -117,11 +117,11 @@ inline int64_t image_lend_floor_rows(const std::vector<int32_t>& slot_of, const 
                                      int64_t live, size_t row0, size_t row1) {
     int64_t floor = 0;
     if (live <= 0 || in_ram.empty()) return floor;
-    const size_t end = (std::min)({row1, slot_of.size(), in_ram.size()});
+    const size_t end = (std::min)(row1, slot_of.size());
     for (size_t i = row0; i < end; ++i) {
         const int64_t s = slot_of[i];
         if (s < 0 || s >= live) continue;
-        if (in_ram[i] == 0) floor = (std::max<int64_t>)(floor, s + 1);
+        if (i >= in_ram.size() || in_ram[i] == 0) floor = (std::max<int64_t>)(floor, s + 1);
     }
     return (std::min)(floor, live);
 }
@@ -370,6 +370,7 @@ public:
 
         uint64_t span_bytes = 0;
         for (const auto& sp : chosen_spans) {
+            if (sp.first == nullptr) continue;
             if (sp.second > (std::numeric_limits<uint64_t>::max)() - span_bytes) {
                 out.reject_reason = VisionLoanRejectReason::VramBudgetExceeded;
                 ++acct_.total_rejects;

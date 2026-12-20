@@ -24,6 +24,7 @@ struct PrefillDebugTail {
 // Do not let a partial diagnostic file stand for a successful observation.
 template<class Emit>
 bool write_prefill_dump(const char* path, const char* mode, const char* label, std::string& err, Emit&& emit) {
+    if (!path || !mode || !label) { err = "prefill dump: null argument"; return false; }
     struct Close {
         void operator()(std::FILE* f) const { (void) std::fclose(f); }
     };

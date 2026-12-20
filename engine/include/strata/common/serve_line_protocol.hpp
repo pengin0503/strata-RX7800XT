@@ -25,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace strata::common {
@@ -45,7 +46,6 @@ class AsyncLineInput {
     std::condition_variable ready;
     std::deque<std::string> lines;
     std::string spare;  // 1-slot recycled line buffer to avoid per-request reallocations
-    bool eof = false;
   };
 
   std::shared_ptr<State> state_ = std::make_shared<State>();
@@ -90,7 +90,7 @@ class AsyncLineInput {
           state->lines.push_back(std::move(line));
           state->has_lines.store(true, std::memory_order_release);
           line.clear();
-          if (state->spare.capacity() > 0U) {
+          if (state->spare.capacity() > line.capacity()) {
             line.swap(state->spare);
             line.clear();
           }
@@ -99,7 +99,7 @@ class AsyncLineInput {
         if (quit) break;
       }
       std::lock_guard<std::mutex> lk(state->mutex);
-      state->eof = true;
+      std::string{}.swap(state->spare);
       state->eof_flag.store(true, std::memory_order_release);
       state->ready.notify_all();
     }).detach();
@@ -129,13 +129,15 @@ class AsyncLineInput {
   bool at_eof() const {
     if (!state_->eof_flag.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lk(state_->mutex);
-    return state_->eof && state_->lines.empty();
+    return state_->eof_flag.load(std::memory_order_relaxed) && state_->lines.empty();
   }
 
   // Blocking pop; returns false at EOF with no queued lines remaining.
   bool next(std::string& out) {
     std::unique_lock<std::mutex> lk(state_->mutex);
-    state_->ready.wait(lk, [this] { return !state_->lines.empty() || state_->eof; });
+    state_->ready.wait(lk, [this] {
+      return !state_->lines.empty() || state_->eof_flag.load(std::memory_order_relaxed);
+    });
     if (state_->lines.empty()) return false;
     pop_front_locked(*state_, out);
     return true;
@@ -145,7 +147,9 @@ class AsyncLineInput {
   template <typename Rep, typename Period>
   bool wait_next_for(std::string& out, std::chrono::duration<Rep, Period> timeout) {
     std::unique_lock<std::mutex> lk(state_->mutex);
-    if (!state_->ready.wait_for(lk, timeout, [this] { return !state_->lines.empty() || state_->eof; })) {
+    if (!state_->ready.wait_for(lk, timeout, [this] {
+          return !state_->lines.empty() || state_->eof_flag.load(std::memory_order_relaxed);
+        })) {
       return false;
     }
     if (state_->lines.empty()) return false;
@@ -213,6 +217,13 @@ inline bool parse_token_id_list(std::string_view ids,
       if (err) *err = "bad token id list";
       return false;
     }
+    if constexpr (std::is_signed_v<IntT>) {
+      if (v < 0) {
+        out.clear();
+        if (err) *err = "bad token id list";
+        return false;
+      }
+    }
     out.push_back(v);
     p = ptr;
     if (p < end) {
@@ -278,14 +289,18 @@ inline CommonKvStatus parse_common_kv(std::string_view key,
     char* fe = nullptr;
     const int saved_errno = errno;
     errno = 0;
-    const double d = std::strtod(buf, &fe);
+    double d = std::strtod(buf, &fe);
     const int parse_errno = errno;
     errno = saved_errno;
-    if (parse_errno == ERANGE || fe == buf || *fe != '\0' || !std::isfinite(d) ||
-        std::abs(d) > static_cast<double>(std::numeric_limits<float>::max())) {
+    const bool float_overflow =
+        !std::isfinite(d) ||
+        std::abs(d) > static_cast<double>(std::numeric_limits<float>::max());
+    if (fe == buf || *fe != '\0' || float_overflow ||
+        (parse_errno == ERANGE && std::abs(d) > 1.0)) {
       err = "invalid or non-finite value for " + std::string(key);
       return false;
     }
+    if (d == 0.0) d = 0.0;  // canonicalize -0.0 to +0.0
     dst = static_cast<float>(d);
     return true;
   };
@@ -352,11 +367,13 @@ inline CommonKvStatus parse_common_kv(std::string_view key,
     return CommonKvStatus::Handled;
   }
   if (key == "penalty_repeat") {
-    if (!chk_f(out.pen_repeat)) return CommonKvStatus::Error;
-    if (!(out.pen_repeat > 0.0f)) {
+    float pr = 0.0f;
+    if (!chk_f(pr)) return CommonKvStatus::Error;
+    if (!(pr > 0.0f)) {
       err = "penalty_repeat must be > 0";
       return CommonKvStatus::Error;
     }
+    out.pen_repeat = pr;
     return CommonKvStatus::Handled;
   }
   if (key == "penalty_freq") {

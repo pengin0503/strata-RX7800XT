@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -50,11 +51,18 @@ public:
     int device() const { return device_; }
 
     /// Whether the peer holds (layer, expert) right now.
-    bool has(int64_t layer, int64_t expert) const { return res_[(size_t) (layer * n_expert_ + expert)] >= 0; }
+    bool has(int64_t layer, int64_t expert) const {
+        if (device_ < 0 || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+        const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        return idx < res_.size() && res_[idx] >= 0;
+    }
 
     /// The device address of (layer, expert)'s blob on the peer, or null when it is not resident.
     const uint8_t* slot_ptr(int64_t layer, int64_t expert) {
-        const int32_t sl = res_[(size_t) (layer * n_expert_ + expert)];
+        if (device_ < 0 || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
+        const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        if (idx >= res_.size()) return nullptr;
+        const int32_t sl = res_[idx];
         return sl >= 0 ? cache_.device_slot(sl) : nullptr;
     }
     /// Whether the primary (device 0) and the peer can read each other's memory directly (NVLink / PCIe P2P).

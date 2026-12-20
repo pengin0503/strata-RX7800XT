@@ -11,7 +11,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <utility>
 #include <vector>
 
 namespace strata::core {
@@ -177,15 +176,17 @@ public:
             reset_invalid_();
             return false;
         }
-        config_ = cfg;
-        config_.retrieval_threshold  = detail::duo_clamp_finite(cfg.retrieval_threshold, 0.0, 1.0, 0.5);
-        config_.retrieval_head_ratio = detail::duo_clamp_finite(cfg.retrieval_head_ratio, 0.0, 1.0, 0.35);
-        config_.ema_alpha            = detail::duo_clamp_finite(cfg.ema_alpha, 1e-6, 1.0, 0.1);
-        config_.min_retrieval_heads_per_layer = std::min(config_.min_retrieval_heads_per_layer, config_.num_kv_heads);
+        DuoAttentionConfig next_cfg = cfg;
+        next_cfg.retrieval_threshold  = detail::duo_clamp_finite(cfg.retrieval_threshold, 0.0, 1.0, 0.5);
+        next_cfg.retrieval_head_ratio = detail::duo_clamp_finite(cfg.retrieval_head_ratio, 0.0, 1.0, 0.35);
+        next_cfg.ema_alpha            = detail::duo_clamp_finite(cfg.ema_alpha, 1e-6, 1.0, 0.1);
+        next_cfg.min_retrieval_heads_per_layer = std::min(next_cfg.min_retrieval_heads_per_layer, next_cfg.num_kv_heads);
 
-        const double init_score = config_.default_retrieval_uncalibrated ? 1.0 : 0.0;
-        const DuoHeadRole init_role = config_.default_retrieval_uncalibrated ? DuoHeadRole::Retrieval : DuoHeadRole::Streaming;
-        heads_.assign(static_cast<size_t>(total), DuoHeadState{init_score, 0.0, 0.0, 0.0, 0U, false, init_role});
+        const double init_score = next_cfg.default_retrieval_uncalibrated ? 1.0 : 0.0;
+        const DuoHeadRole init_role = next_cfg.default_retrieval_uncalibrated ? DuoHeadRole::Retrieval : DuoHeadRole::Streaming;
+        std::vector<DuoHeadState> new_heads(static_cast<size_t>(total), DuoHeadState{init_score, 0.0, 0.0, 0.0, 0U, false, init_role});
+        config_ = next_cfg;
+        heads_.swap(new_heads);
         valid_ = true;
         reclassify();
         return true;
@@ -284,9 +285,11 @@ public:
                     eligible, static_cast<size_t>(std::ceil(static_cast<double>(eligible) * config_.retrieval_head_ratio)));
             }
             std::stable_sort(order.begin(), order.end(), [this](size_t lhs, size_t rhs) {
-                return (heads_[lhs].gate_score != heads_[rhs].gate_score)
-                           ? (heads_[lhs].gate_score > heads_[rhs].gate_score)
-                           : (lhs < rhs);
+                const double a = heads_[lhs].gate_score;
+                const double b = heads_[rhs].gate_score;
+                if (a > b) return true;
+                if (a < b) return false;
+                return lhs < rhs;
             });
             for (size_t rank = 0; rank < eligible; ++rank) {
                 heads_[order[rank]].role = (rank < target_retrieval) ? DuoHeadRole::Retrieval : DuoHeadRole::Streaming;
@@ -392,7 +395,7 @@ public:
         ok &= detail::duo_mul_u64_checked(duo_tok, req.bytes_per_token_per_head, out.duo_kv_bytes);
 
         out.overflow_clamped = !ok;
-        out.saved_bytes = (out.full_kv_bytes >= out.duo_kv_bytes) ? (out.full_kv_bytes - out.duo_kv_bytes) : 0U;
+        out.saved_bytes = (!out.overflow_clamped && out.full_kv_bytes >= out.duo_kv_bytes) ? (out.full_kv_bytes - out.duo_kv_bytes) : 0U;
         if (out.full_kv_bytes > 0U && !out.overflow_clamped) {
             const double pct = (static_cast<double>(out.saved_bytes) / static_cast<double>(out.full_kv_bytes)) * 100.0;
             out.reduction_percent = out.bandwidth_reduction_percent = detail::duo_clamp_finite(pct, 0.0, 100.0, 0.0);
@@ -440,9 +443,11 @@ private:
             if (retr >= floor_n) continue;
             std::stable_sort(streaming_candidates.begin(), streaming_candidates.end(),
                              [this, base](uint32_t a, uint32_t b) {
-                                 return (heads_[base + a].gate_score != heads_[base + b].gate_score)
-                                            ? (heads_[base + a].gate_score > heads_[base + b].gate_score)
-                                            : (a < b);
+                                 const double sa = heads_[base + a].gate_score;
+                                 const double sb = heads_[base + b].gate_score;
+                                 if (sa > sb) return true;
+                                 if (sa < sb) return false;
+                                 return a < b;
                              });
             const uint32_t needed = floor_n - retr;
             for (uint32_t i = 0U; i < needed && i < streaming_candidates.size(); ++i) {

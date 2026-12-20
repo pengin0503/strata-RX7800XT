@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
     int32_t hdr[4];
     if (std::fread(hdr, 4, 4, f) != 4) { std::fprintf(stderr, "case file header is cut short\n"); std::fclose(f); return 2; }
     const int n_ctx = hdr[0], anchor = hdr[1], vp = hdr[2];
-    if (n_ctx < 1 || vp < 1 || n_ctx > (1 << 20) || vp > (1 << 24)) {
+    if (n_ctx < 2 || vp < 1 || n_ctx > (1 << 20) || vp > (1 << 24)) {
         std::fprintf(stderr, "invalid case header: n_ctx=%d vp=%d\n", n_ctx, vp);
         std::fclose(f);
         return 2;
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
         }
         const double cs = dot / std::sqrt(na * nb + 1e-30);
         if (!std::isfinite(cs)) min_cos = -1.0;
-        else min_cos = std::min(min_cos, cs);
+        else min_cos = (std::min)(min_cos, cs);
         std::printf("row %d: cos %.5f  norm ratio %.4f\n", r, cs, std::sqrt(na / (nb + 1e-30)));
     }
     int same = 0;

@@ -199,6 +199,12 @@ __device__ __forceinline__ void lds_barrier() {
 #endif
 // AMD's sleep instruction accepts only 0..15; the synchronization loops use it as a
 // backoff hint, so use its smallest portable delay independently of CUDA cycle counts.
-#define __nanosleep(cycles) __builtin_amdgcn_s_sleep(1)
+namespace strata::hip_compat {
+__device__ __forceinline__ void nanosleep(unsigned int cycles) {
+    (void)cycles;
+    __builtin_amdgcn_s_sleep(1);
+}
+}  // namespace strata::hip_compat
+#define __nanosleep(cycles) (::strata::hip_compat::nanosleep(static_cast<unsigned int>(cycles)))
 
 #endif  // defined(__HIPCC__)

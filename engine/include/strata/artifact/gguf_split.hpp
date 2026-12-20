@@ -7,7 +7,9 @@
 // is now an error that names it.
 #pragma once
 
+#include <cstddef>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -22,13 +24,22 @@ namespace strata {
 // a shard is missing.
 inline std::vector<std::string> gguf_split_paths(const std::string& any) {
     static const char tag[] = "-of-";
-    const size_t at = any.rfind(tag);
-    // "...-NNNNN-of-MMMMM.gguf": five digits before the tag, five after it, then the extension
-    if (at == std::string::npos || at < 6 || any[at - 6] != '-' || any.size() != at + 4 + 5 + 5 ||
-        any.compare(at + 9, 5, ".gguf") != 0)
+    const std::size_t at = any.rfind(tag);
+    // "...-NNNNN-of-MMMMM.gguf": non-empty stem, five digits before the tag, five after it, then ".gguf"
+    auto eq_gguf_icase = [&](std::size_t off) {
+        static constexpr char kExt[5] = {'.', 'g', 'g', 'u', 'f'};
+        for (std::size_t i = 0; i < 5; ++i) {
+            char c = any[off + i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+            if (c != kExt[i]) return false;
+        }
+        return true;
+    };
+    if (at == std::string::npos || at < 7 || any[at - 7] == '/' || any[at - 7] == '\\' ||
+        any[at - 6] != '-' || any.size() != at + 4 + 5 + 5 || !eq_gguf_icase(at + 9))
         return {any};
     int no = 0, n = 0;
-    for (size_t i = 0; i < 5; ++i) {
+    for (std::size_t i = 0; i < 5; ++i) {
         const char a = any[at - 5 + i], b = any[at + 4 + i];
         if (a < '0' || a > '9' || b < '0' || b > '9') return {any};
         no = no * 10 + (a - '0');
@@ -36,15 +47,21 @@ inline std::vector<std::string> gguf_split_paths(const std::string& any) {
     }
     if (n < 1 || no < 1 || no > n) return {any};
     std::vector<std::string> out;
-    out.reserve((size_t)n);
     for (int i = 1; i <= n; ++i) {
         char num[12];
         std::snprintf(num, sizeof num, "%05d", i);
         std::string p = any;
         p.replace(at - 5, 5, num);
-        if (!std::ifstream(p, std::ios::binary))
+#if defined(__cpp_char8_t)
+        const std::filesystem::path fsp(std::u8string_view(reinterpret_cast<const char8_t*>(p.data()), p.size()));
+#else
+        const std::filesystem::path fsp = std::filesystem::u8path(p);
+#endif
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(fsp, ec) || ec || !std::ifstream(fsp, std::ios::binary))
             throw std::runtime_error("missing model shard " + p + " (shard " + std::to_string(i) + " of " +
                                      std::to_string(n) + "; is the download complete?)");
+        if (i == 1 && n > 1 && n <= 1024) out.reserve(static_cast<std::size_t>(n));
         out.push_back(std::move(p));
     }
     return out;

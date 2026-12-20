@@ -207,7 +207,7 @@ void hit_grouped_s2_impl(const uint8_t* blob_base, const int32_t* slot_index, co
                          const float* x_scales, int tok_div, void* scratch, float* out, void* stream,
                          const char* gu_tag, const char* swiglu_tag, const char* down_tag) {
     if (cap <= 0) return;
-    if (!blob_base || !slot_index || !dst_index || !x_q8_0 || !scratch || !out || cap > INT32_MAX) {
+    if (!blob_base || !slot_index || !dst_index || !x_q8_0 || !scratch || !out || blob_bytes <= 0 || cap > INT32_MAX / (2 * FF)) {
         std::fprintf(stderr, "%s: invalid null buffer or cap=%lld\n", gu_tag, (long long) cap);
         std::exit(1);
     }
@@ -321,7 +321,7 @@ void moe_hit_grouped_s2(const uint8_t* blob_base, const int32_t* slot_index, con
 
 void moe_hit_select(const int32_t* ids, const int32_t* res_row, int k, int n_expert, int32_t* slot, int32_t* dst,
                     int32_t* count, void* stream) {
-    if (k < 1 || k > 32) { std::fprintf(stderr, "moe_hit_select: k must be 1..32\n"); std::exit(1); }
+    if (k < 1 || k > 32 || n_expert <= 0 || !ids || !res_row || !slot || !dst || !count) { std::fprintf(stderr, "moe_hit_select: invalid arguments\n"); std::exit(1); }
     hit_select_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(ids, res_row, k, n_expert, slot, dst, count);
     check("moe_hit_select", stream);
 }
@@ -336,7 +336,7 @@ void moe_hit_grouped_s2_dev(const uint8_t* blob_base, const int32_t* slot_index,
 
 void moe_hit_select_multi(const int32_t* ids, const int32_t* res_row, int n, int n_expert, int32_t* slot, int32_t* dst,
                           int32_t* count, void* stream) {
-    if (n < 1 || n > 128) { std::fprintf(stderr, "moe_hit_select_multi: n must be 1..128\n"); std::exit(1); }
+    if (n < 1 || n > 128 || n_expert <= 0 || !ids || !res_row || !slot || !dst || !count) { std::fprintf(stderr, "moe_hit_select_multi: invalid arguments\n"); std::exit(1); }
     hit_select_multi_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, res_row, n, n_expert, slot, dst, count);
     check("moe_hit_select_multi", stream);
 }
@@ -352,7 +352,7 @@ void moe_hit_grouped_s2_multi(const uint8_t* blob_base, const int32_t* slot_inde
 void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream) {
-    if (n < 1 || n > 128) { std::fprintf(stderr, "moe_group_resident: n must be 1..128\n"); std::exit(1); }
+    if (n < 1 || n > 128 || k_per_tok <= 0 || blob <= 0 || !ids || !base || !grp_ptr || !grp_start || !counts || !ent_dst || !ent_tok) { std::fprintf(stderr, "moe_group_resident: invalid arguments\n"); std::exit(1); }
     group_resident_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob, grp_ptr,
                                                                grp_start, counts, ent_dst, ent_tok);
     check("moe_group_resident", stream);
@@ -378,6 +378,7 @@ void moe_grouped_s2_wide(const unsigned long long* grp_ptr, const int32_t* grp_s
 void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const int32_t* count, int64_t cap,
                  int64_t n_embd, void* stream) {
     if (cap <= 0 || n_embd <= 0) return;
+    if (!parts || !hit_out || !dst || !count || cap > 65535 || n_embd > INT32_MAX) { std::fprintf(stderr, "moe_hit_add: invalid arguments\n"); std::exit(1); }
     cudaStream_t cs = (cudaStream_t) stream;
     if ((n_embd & 3) == 0 && is_aligned16(parts) && is_aligned16(hit_out)) {
         const int n4 = (int) (n_embd >> 2);

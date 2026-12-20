@@ -29,9 +29,15 @@ public:
 
     bool submit(cudaGraphExec_t graph, cudaStream_t stream, int device,
                 std::atomic<bool>& pending, cudaError_t& error) {
+        if (graph == nullptr) {
+            error = cudaErrorInvalidValue;
+            pending.store(false, std::memory_order_release);
+            return false;
+        }
         std::lock_guard<std::mutex> lock(mu_);
         if (job_.pending || stop_) return false;
         if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+        pending.store(true, std::memory_order_release);
         job_ = Job{graph, stream, device, &pending, &error};
         work_.notify_one();
         return true;
@@ -59,6 +65,7 @@ private:
             lock.unlock();
             auto error = cudaSetDevice(job.device);
             if (error == cudaSuccess) error = cudaGraphLaunch(job.graph, job.stream);
+            if (error != cudaSuccess) (void) cudaGetLastError();
             lock.lock();
             *job.error = error;
             job.pending->store(false, std::memory_order_release);
@@ -115,7 +122,9 @@ public:
         // Even an inline launch returns before the graph has consumed its
         // doorbells. Release on abandoned service, but not for a rejected
         // submission. A pending worker may itself be blocked on these waits.
-        if (!finished_ && release_waits_ && status() == cudaSuccess) release_waits_();
+        if (!finished_ && release_waits_ && status() == cudaSuccess) {
+            try { release_waits_(); } catch (...) {}
+        }
         join_worker();
     }
 

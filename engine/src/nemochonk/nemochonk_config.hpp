@@ -138,6 +138,7 @@ inline PatternSummary parse_hybrid_pattern(std::string_view pattern,
         if (out_kinds) out_kinds->push_back(SublayerKind::DenseFfn);
         break;
       default:
+        if (out_kinds) out_kinds->clear();
         s.valid = false;
         return s;
     }
@@ -149,14 +150,18 @@ inline PatternSummary parse_hybrid_pattern(std::string_view pattern,
 }
 
 inline bool validate_trunk_scale_mode(TrunkScaleMode mode, std::string* reason = nullptr) {
-  if (mode == TrunkScaleMode::InvalidMultiplyScale) {
-    if (reason) {
+  if (mode == TrunkScaleMode::E4M3GridRoundOnly || mode == TrunkScaleMode::PreConvertedDirect) {
+    return true;
+  }
+  if (reason) {
+    if (mode == TrunkScaleMode::InvalidMultiplyScale) {
       *reason = "Forbidden qscale_weight rescaling: NemoChonk BF16 trunk qscale_weight is an E4M3 "
                 "grid marker (max|W/scale|==448), not a dequantization multiplier.";
+    } else {
+      *reason = "Unrecognized TrunkScaleMode enum value.";
     }
-    return false;
   }
-  return true;
+  return false;
 }
 
 inline std::vector<std::string> audit_sampling_config(const SamplingConfig& cfg) {

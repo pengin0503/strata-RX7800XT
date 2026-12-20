@@ -142,7 +142,7 @@ struct DppReductionSchedule {
             return sched;
         }
 
-        sched.block_threads = std::min(threads_per_block, kDppMaxBlockThreads);
+        sched.block_threads = (std::min)(threads_per_block, kDppMaxBlockThreads);
         sched.num_waves = (sched.block_threads + kDppWaveSize - 1u) / kDppWaveSize;
         sched.needs_inter_wave_lds = (sched.block_threads > kDppWaveSize);
         if (sched.needs_inter_wave_lds) {
@@ -189,6 +189,7 @@ struct DppReductionSchedule {
 struct DppDualVendorDispatch {
     DppReductionSchedule rdna3_gfx1101{};
     DppReductionSchedule ampere_sm86{};
+    DppReductionSchedule scalar_fallback{};
     bool env_enabled = false;
 
     static DppDualVendorDispatch build(
@@ -197,11 +198,14 @@ struct DppDualVendorDispatch {
         DppCrossHalfMode gfx1101_cross_half = DppCrossHalfMode::PermlaneX16) noexcept {
         return {DppReductionSchedule::plan(DppTargetArch::Gfx1101Rdna3Wave32, op, block_threads, gfx1101_cross_half),
                 DppReductionSchedule::plan(DppTargetArch::Sm86AmpereWarp32, op, block_threads, gfx1101_cross_half),
+                DppReductionSchedule::plan(DppTargetArch::GenericScalarFallback, op, block_threads, gfx1101_cross_half),
                 wave32_dpp_reduce_enabled()};
     }
 
     const DppReductionSchedule& for_arch(DppTargetArch arch) const noexcept {
-        return (arch == DppTargetArch::Sm86AmpereWarp32) ? ampere_sm86 : rdna3_gfx1101;
+        if (arch == DppTargetArch::Sm86AmpereWarp32) return ampere_sm86;
+        if (arch == DppTargetArch::GenericScalarFallback) return scalar_fallback;
+        return rdna3_gfx1101;
     }
 };
 
@@ -296,7 +300,7 @@ inline T simulate_wave32_reduce(const std::array<T, kDppWaveSize>& lanes, T iden
 
 inline std::uint32_t normalize_block_threads(std::uint32_t block_threads) noexcept {
     if (block_threads == 0u) return kDppWaveSize;
-    const std::uint32_t clamped = std::min(block_threads, kDppMaxBlockThreads);
+    const std::uint32_t clamped = (std::min)(block_threads, kDppMaxBlockThreads);
     return ((clamped + kDppWaveSize - 1u) / kDppWaveSize) * kDppWaveSize;
 }
 
@@ -474,7 +478,7 @@ inline DppRmsNormResult wave32_dpp_rmsnorm(
             res.status = DppNumericStatus::InfDetected;
             return res;
         }
-        max_abs = std::max(max_abs, std::fabs(input[i]));
+        max_abs = (std::max)(max_abs, std::fabs(input[i]));
     }
 
     const float safe_eps = (std::isfinite(eps) && eps > 0.0f) ? eps : 0.0f;

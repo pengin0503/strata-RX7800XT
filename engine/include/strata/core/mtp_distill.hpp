@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 namespace strata::core::mtp_distill {
 
 inline const char* setting(const char* key) {
+    if (!key || !*key) return nullptr;
     const char* v = std::getenv(key);
     return v && *v ? v : nullptr;
 }
@@ -39,6 +41,7 @@ inline uint32_t crc(const void* data, size_t bytes, uint32_t previous = 0) {
         }
         return t;
     }();
+    if (!data || bytes == 0) return previous;
     auto p = static_cast<const uint8_t*>(data);
     uint32_t c = ~previous;
     for (size_t i = 0; i < bytes; ++i) c = (c >> 8) ^ table[(c ^ p[i]) & 255];
@@ -53,6 +56,10 @@ inline Header header(int width, int vocab, const std::vector<int32_t>& ids, cons
 
 inline bool load(const char* path, const Header& expected, std::vector<uint8_t>& q4, std::string& err,
                  size_t* modified = nullptr) {
+    if (!path || !*path) {
+        err = "mtp distill: missing sidecar path";
+        return false;
+    }
     std::unique_ptr<FILE, int (*)(FILE*)> f(std::fopen(path, "rb"), &std::fclose);
     char magic[8];
     Header h;
@@ -68,7 +75,7 @@ inline bool load(const char* path, const Header& expected, std::vector<uint8_t>&
     std::array<uint8_t, 1024 * 18> chunk;
     uint32_t checksum = 0;
     for (size_t first = 0; first < q4.size();) {
-        const size_t bytes = std::min(chunk.size(), q4.size() - first);
+        const size_t bytes = (std::min)(chunk.size(), q4.size() - first);
         if (std::fread(chunk.data(), 1, bytes, f.get()) != bytes) {
             err = "mtp distill: invalid sidecar size or CRC";
             return false;
@@ -109,36 +116,54 @@ struct Capture {
     int written = 0;
     bool pending() const { return position >= 0; }
     bool write(const void* src, size_t bytes) {
-        return std::fwrite(src, 1, bytes, file.get()) == bytes;
+        return file && std::fwrite(src, 1, bytes, file.get()) == bytes;
     }
     bool open(const char* path, const Header& h, const std::vector<int32_t>& tokens,
               const std::vector<uint8_t>& base, std::string& err) {
         if (file) { err = "mtp distill: capture requires a single drafter"; return false; }
+        if (!path || !*path) { err = "mtp distill: missing capture path"; return false; }
         if (!h[0] || h[0] % 32 || h[1] < 2 || h[1] != tokens.size() || h[1] > h[2] ||
             uint64_t(h[0] / 32) * 18 * h[1] != base.size() ||
             std::any_of(tokens.begin(), tokens.end(), [&](int32_t id) { return id < 0 || uint32_t(id) >= h[2]; })) {
             err = "mtp distill: invalid draft shape or token IDs";
             return false;
         }
-        file.reset(std::fopen(path, "wbx"));  // never replace a previous capture
-        if (!file || !write("SMTPCAP1", 8) || !write(h.data(), 20) ||
-            !write(tokens.data(), tokens.size() * 4) || !write(base.data(), base.size()) || std::fflush(file.get())) {
+        std::vector<int32_t> next_ids = tokens;
+        std::vector<uint8_t> next_xq(static_cast<size_t>(h[0] / 32u) * 36u);
+        std::vector<float> next_target(h[2]);
+        std::vector<float> next_subset(next_ids.size());
+        std::unique_ptr<FILE, int (*)(FILE*)> tmp(std::fopen(path, "wbx"), &std::fclose);
+        auto write_tmp = [&](const void* src, size_t n) {
+            return tmp && std::fwrite(src, 1, n, tmp.get()) == n;
+        };
+        if (!tmp || !write_tmp("SMTPCAP1", 8) || !write_tmp(h.data(), 20) ||
+            !write_tmp(tokens.data(), tokens.size() * 4) || !write_tmp(base.data(), base.size()) ||
+            std::fflush(tmp.get())) {
             err = "mtp distill: cannot create a fresh capture file";
             return false;
         }
-        ids = tokens;
-        xq.resize(h[0] / 32 * 36);
-        target.resize(h[2]);
-        subset.resize(ids.size());
+        ids = std::move(next_ids);
+        xq = std::move(next_xq);
+        target = std::move(next_target);
+        subset = std::move(next_subset);
+        file = std::move(tmp);
         return true;
     }
     bool commit(int64_t pos, int32_t token, std::string& err) {
-        if (!pending() || pos != position || token != anchor) {
+        if (!file || !pending() || pos != position || token != anchor) {
             err = "mtp distill: verifier position/anchor does not match the pending draft";
             return false;
         }
+        if (subset.size() < ids.size() || target.empty()) {
+            err = "mtp distill: capture buffers not initialized";
+            return false;
+        }
         for (size_t i = 0; i < ids.size(); ++i) {
-            subset[i] = target[ids[i]];
+            if (ids[i] < 0 || static_cast<size_t>(ids[i]) >= target.size()) {
+                err = "mtp distill: token ID out of teacher vocab bounds";
+                return false;
+            }
+            subset[i] = target[static_cast<size_t>(ids[i])];
             if (!std::isfinite(subset[i])) { err = "mtp distill: nonfinite teacher"; return false; }
         }
         if (!write(&position, 8) || !write(&anchor, 4) || !write(xq.data(), xq.size()) ||

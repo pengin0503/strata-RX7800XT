@@ -2,6 +2,8 @@
 
 #include "strata/common/rx7800xt_os_mem_guard.hpp"
 
+#include <cmath>
+#include <cerrno>
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -202,8 +204,15 @@ struct alignas(16) TensorResidencySpec {
         if (size_bytes == 0) {
             return 0;
         }
-        return ((size_bytes + kMallCacheLineBytes - 1ULL) / kMallCacheLineBytes) *
-               kMallCacheLineBytes;
+        const uint64_t rem = size_bytes % kMallCacheLineBytes;
+        if (rem == 0) {
+            return size_bytes;
+        }
+        const uint64_t pad = kMallCacheLineBytes - rem;
+        if (size_bytes > (std::numeric_limits<uint64_t>::max)() - pad) {
+            return (std::numeric_limits<uint64_t>::max)();
+        }
+        return size_bytes + pad;
     }
 
     bool must_bypass() const noexcept {
@@ -211,12 +220,16 @@ struct alignas(16) TensorResidencySpec {
     }
 
     double baseline_gddr6_bytes_per_token() const noexcept {
-        const double mr = std::clamp(baseline_miss_rate, 0.0, 1.0);
+        const double mr = std::isfinite(baseline_miss_rate)
+            ? std::clamp(baseline_miss_rate, 0.0, 1.0)
+            : 0.0;
         return static_cast<double>(per_token_access_bytes) * mr;
     }
 
     double pinned_gddr6_bytes_per_token() const noexcept {
-        const double mr = std::clamp(pinned_miss_rate, 0.0, 1.0);
+        const double mr = std::isfinite(pinned_miss_rate)
+            ? std::clamp(pinned_miss_rate, 0.0, 1.0)
+            : 0.0;
         return static_cast<double>(per_token_access_bytes) * mr;
     }
 
@@ -322,9 +335,16 @@ inline uint64_t parse_env_u64(const char* raw, uint64_t default_val) noexcept {
     if (raw == nullptr || raw[0] == '\0') {
         return default_val;
     }
+    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) {
+        ++raw;
+    }
+    if (*raw == '\0' || *raw == '-') {
+        return default_val;
+    }
+    errno = 0;
     char* end = nullptr;
     const unsigned long long val = std::strtoull(raw, &end, 10);
-    if (end == raw) {
+    if (errno == ERANGE || end == raw) {
         return default_val;
     }
     while (*end != '\0') {
@@ -337,7 +357,13 @@ inline uint64_t parse_env_u64(const char* raw, uint64_t default_val) noexcept {
 }
 
 inline uint64_t ceil_div_u64(uint64_t a, uint64_t b) noexcept {
-    return (a + b - 1ULL) / b;
+    if (b == 0ULL) {
+        return 0ULL;
+    }
+    if (a == 0ULL) {
+        return 0ULL;
+    }
+    return 1ULL + (a - 1ULL) / b;
 }
 
 }  // namespace detail
@@ -355,7 +381,7 @@ inline MallResidencyConfig load_config_from_env() noexcept {
         kDefaultMallCapBytes / kMiB);
     const uint64_t max_safe_mib =
         (cfg.mall_total_bytes - cfg.min_headroom_bytes) / kMiB;
-    const uint64_t clamped_mib = std::min(cap_mib, max_safe_mib);
+    const uint64_t clamped_mib = (std::min)(cap_mib, max_safe_mib);
     cfg.mall_cap_bytes = clamped_mib * kMiB;
     return cfg;
 }
@@ -388,12 +414,18 @@ public:
         uint64_t pinned_bytes = 0;
         bool zero_stream_pollute = true;
         bool zero_unpinned_thrash = true;
+        bool pinned_overflow = false;
 
         for (const auto& a : assignments) {
             const bool stream_cat = is_streaming_category(a.category);
             if (a.is_pinned != 0) {
                 ++rep.pinned_count;
-                pinned_bytes += a.aligned_size_bytes;
+                if (a.aligned_size_bytes > (std::numeric_limits<uint64_t>::max)() - pinned_bytes) {
+                    pinned_bytes = (std::numeric_limits<uint64_t>::max)();
+                    pinned_overflow = true;
+                } else {
+                    pinned_bytes += a.aligned_size_bytes;
+                }
                 if (stream_cat || a.policy != CachePolicy::PinMallResident ||
                     a.hint.nt != 0 || a.hint.mall_bypass != 0) {
                     zero_stream_pollute = false;
@@ -422,8 +454,8 @@ public:
         }
 
         rep.total_pinned_bytes = pinned_bytes;
-        rep.pinned_within_cap = (pinned_bytes <= rep.effective_cap_bytes);
-        rep.headroom_bytes = (pinned_bytes <= cfg.mall_total_bytes)
+        rep.pinned_within_cap = !pinned_overflow && (pinned_bytes <= rep.effective_cap_bytes);
+        rep.headroom_bytes = (!pinned_overflow && pinned_bytes <= cfg.mall_total_bytes)
                                  ? (cfg.mall_total_bytes - pinned_bytes)
                                  : 0ULL;
         rep.headroom_satisfied = (rep.headroom_bytes >= cfg.min_headroom_bytes);
@@ -459,7 +491,7 @@ public:
 
         // Deterministic canonical order by tensor_id ascending.
         std::vector<TensorResidencySpec> sorted = specs;
-        std::sort(sorted.begin(), sorted.end(),
+        std::stable_sort(sorted.begin(), sorted.end(),
                   [](const TensorResidencySpec& a, const TensorResidencySpec& b) {
                       return a.tensor_id < b.tensor_id;
                   });
@@ -587,22 +619,29 @@ public:
         m.pinned_mall_bytes = plan.total_pinned_bytes;
         m.streaming_bypass_bytes = plan.total_streaming_bytes;
 
-        const double saved_mb =
+        const double safe_base =
+            (std::isfinite(baseline_dram_mb_per_tok) && baseline_dram_mb_per_tok > 0.0)
+                ? baseline_dram_mb_per_tok
+                : 0.0;
+        m.baseline_dram_mb_per_tok = safe_base;
+        const double raw_saved_mb =
             plan.enabled ? (plan.total_saved_gddr6_bytes_per_token / kDecimalMB) : 0.0;
-        m.saved_dram_mb_per_tok = std::min(saved_mb, baseline_dram_mb_per_tok);
+        const double saved_mb =
+            (std::isfinite(raw_saved_mb) && raw_saved_mb > 0.0) ? raw_saved_mb : 0.0;
+        m.saved_dram_mb_per_tok = (std::min)(saved_mb, safe_base);
         m.scheduled_dram_mb_per_tok =
-            std::max(0.0, baseline_dram_mb_per_tok - m.saved_dram_mb_per_tok);
+            (std::max)(0.0, safe_base - m.saved_dram_mb_per_tok);
         m.traffic_reduction_pct =
-            (baseline_dram_mb_per_tok > 0.0)
-                ? (100.0 * m.saved_dram_mb_per_tok / baseline_dram_mb_per_tok)
+            (safe_base > 0.0)
+                ? (100.0 * m.saved_dram_mb_per_tok / safe_base)
                 : 0.0;
 
         const double raw_mb_s = config_.gddr6_raw_bw_gbs * 1000.0;
         const double emp_mb_s = config_.gddr6_emp_bw_gbs * 1000.0;
 
-        if (baseline_dram_mb_per_tok > 0.0) {
-            m.baseline_raw_tok_s = raw_mb_s / baseline_dram_mb_per_tok;
-            m.baseline_emp_tok_s = emp_mb_s / baseline_dram_mb_per_tok;
+        if (safe_base > 0.0) {
+            m.baseline_raw_tok_s = raw_mb_s / safe_base;
+            m.baseline_emp_tok_s = emp_mb_s / safe_base;
         }
         if (m.scheduled_dram_mb_per_tok > 0.0) {
             m.scheduled_raw_tok_s = raw_mb_s / m.scheduled_dram_mb_per_tok;
@@ -629,26 +668,39 @@ private:
         }
 
         const uint64_t g = static_cast<uint64_t>(granule_bytes);
-        const size_t cap_units = static_cast<size_t>(budget_bytes / g);
-        if (cap_units == 0) {
+        const uint64_t cap_units_u64 = budget_bytes / g;
+        if (cap_units_u64 == 0ULL ||
+            cap_units_u64 >= (std::numeric_limits<size_t>::max)()) {
             return 0ULL;
         }
+        const size_t cap_units = static_cast<size_t>(cap_units_u64);
 
         const size_t n = candidate_indices.size();
+        const size_t stride = cap_units + 1;
+        if (n >= (std::numeric_limits<size_t>::max)() ||
+            (n + 1) > (std::numeric_limits<size_t>::max)() / stride) {
+            return 0ULL;
+        }
         std::vector<size_t> weights(n, 0);
         std::vector<uint64_t> values(n, 0);
+        constexpr double kMaxU64Double = 18446744073709549568.0;
         for (size_t i = 0; i < n; ++i) {
             const auto& t = sorted[candidate_indices[i]];
             const uint64_t aligned = t.aligned_size_bytes();
             const uint64_t units = detail::ceil_div_u64(aligned, g);
             weights[i] = (units > cap_units) ? (cap_units + 1) : static_cast<size_t>(units);
             // Integer byte value for exact deterministic comparison (no FP drift).
-            values[i] = static_cast<uint64_t>(
-                t.saved_gddr6_bytes_per_token_if_pinned() + 0.5);
+            const double saved = t.saved_gddr6_bytes_per_token_if_pinned();
+            if (!std::isfinite(saved) || saved <= 0.0) {
+                values[i] = 0ULL;
+            } else if (saved >= kMaxU64Double) {
+                values[i] = (std::numeric_limits<uint64_t>::max)();
+            } else {
+                values[i] = static_cast<uint64_t>(saved + 0.5);
+            }
         }
 
         // dp[i][w] = max saved bytes using first i items within w granules.
-        const size_t stride = cap_units + 1;
         std::vector<uint64_t> dp((n + 1) * stride, 0ULL);
         std::vector<uint8_t> take((n + 1) * stride, 0);
 
@@ -661,7 +713,11 @@ private:
                 uint64_t best = dp[prev_row + w];
                 uint8_t took = 0;
                 if (wt <= w && val > 0) {
-                    const uint64_t cand = dp[prev_row + (w - wt)] + val;
+                    const uint64_t prev_val = dp[prev_row + (w - wt)];
+                    const uint64_t cand =
+                        (prev_val > (std::numeric_limits<uint64_t>::max)() - val)
+                            ? (std::numeric_limits<uint64_t>::max)()
+                            : (prev_val + val);
                     if (cand > best) {
                         best = cand;
                         took = 1;
@@ -690,7 +746,7 @@ private:
             if (take[i * stride + w] != 0) {
                 const size_t orig_idx = candidate_indices[i - 1];
                 const uint64_t item_bytes = sorted[orig_idx].aligned_size_bytes();
-                if (used_bytes + item_bytes <= budget_bytes) {
+                if (item_bytes <= budget_bytes - used_bytes) {
                     selected[orig_idx] = 1;
                     used_bytes += item_bytes;
                 }

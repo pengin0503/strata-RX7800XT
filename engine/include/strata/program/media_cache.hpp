@@ -136,7 +136,14 @@ private:
         }
         const std::string id = epoch_ + std::to_string(++serial_);
         entries_.push_front({id, std::move(block), has_hash, content_hash});
-        if (has_hash) hash_index_[content_hash] = entries_.begin();
+        if (has_hash) {
+            try {
+                hash_index_[content_hash] = entries_.begin();
+            } catch (...) {
+                entries_.pop_front();
+                throw;
+            }
+        }
         bytes_ += bytes;
         return id;
     }
@@ -289,8 +296,11 @@ inline bool read_geni_media_file(const std::string& path, int64_t expected_dim, 
                   std::to_string(static_cast<long long>(expected_dim)) + ")";
             return false;
         }
+        constexpr uint64_t kMaxStreamBytes = static_cast<uint64_t>(
+            (std::min)(static_cast<uint64_t>((std::numeric_limits<size_t>::max)()),
+                       static_cast<uint64_t>((std::numeric_limits<std::streamsize>::max)())));
         if (static_cast<uint64_t>(hdr[1]) >
-            (std::numeric_limits<size_t>::max)() / sizeof(float) / static_cast<uint64_t>(hdr[4])) {
+            kMaxStreamBytes / sizeof(float) / static_cast<uint64_t>(hdr[4])) {
             err = "bad embeddings file";
             return false;
         }

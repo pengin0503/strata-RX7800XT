@@ -13,8 +13,10 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -26,8 +28,8 @@ namespace strata::kernels {
 namespace {
 
 constexpr int THREADS = 256;
-bool native_bf16 = false;
-bool native_postops = false;
+std::atomic<bool> native_bf16{false};
+std::atomic<bool> native_postops{false};
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 constexpr unsigned long long kPleWarpFullMask = 0xffffffffull;
@@ -368,8 +370,9 @@ void ple_history_advance_evict(float* hist, const float* normalized, float* evic
     if (!stream) throw std::invalid_argument("ple_history_advance_evict: explicit stream required");
     if (overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float),
                 normalized, (size_t) NG_HC_DIM * sizeof(float)) ||
-        overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float), evicted, (size_t) NG_HC_DIM * sizeof(float)))
-        throw std::invalid_argument("ple_history_advance_evict: history overlaps normalized input or eviction log");
+        overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float), evicted, (size_t) NG_HC_DIM * sizeof(float)) ||
+        (evicted != nullptr && overlap(normalized, (size_t) NG_HC_DIM * sizeof(float), evicted, (size_t) NG_HC_DIM * sizeof(float))))
+        throw std::invalid_argument("ple_history_advance_evict: history, normalized input, or eviction log overlap");
     const auto cs = (cudaStream_t) stream;
     const unsigned blocks = (NG_HC_DIM + THREADS - 1) / THREADS;
     if (evicted)
@@ -535,7 +538,11 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
 
 void ple_block_projected(const float* projected_key, const float* projected_value, const float* hidden,
                          const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream) {
-    if (!projected_key || !projected_value || !hidden || !hist_rows || !out.result || !scratch) return;
+    if (!projected_key || !projected_value || !hidden || !hist_rows || !out.result || !scratch || !stream) return;
+    const size_t scratch_bytes = ((size_t) 5 * NG_HC_DIM + NG_N_EMBD + NG_HC) * sizeof(float);
+    if (overlap(scratch, scratch_bytes, out.result, (size_t) NG_HC_DIM * sizeof(float)) ||
+        (out.normalized && overlap(scratch, scratch_bytes, out.normalized, (size_t) NG_HC_DIM * sizeof(float))))
+        throw std::invalid_argument("ple_block_projected: scratch overlaps output");
     const int n_embd = NG_N_EMBD, hc_dim = NG_HC_DIM;
     float* d_key = (float*) scratch;
     float* d_query = d_key + hc_dim;
@@ -550,9 +557,15 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
 }
 
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
+    if (rows <= 0) return;
+    if (!raw || !out || rows > std::numeric_limits<int64_t>::max() / PLE_HEAD_DIM)
+        throw std::invalid_argument("ple_iq4nl_dequant: null pointer or row count overflow");
     const int64_t n = rows * PLE_HEAD_DIM;
-    if (n <= 0) return;
-    ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+    const int64_t blocks = (n + 255) / 256;
+    if (blocks > 0x7fffffffLL)
+        throw std::invalid_argument("ple_iq4nl_dequant: grid blocks exceed limit");
+    ple_iq4nl_dequant_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+    ck(cudaGetLastError(), "ple_iq4nl_dequant launch");
 }
 
 }  // namespace strata::kernels

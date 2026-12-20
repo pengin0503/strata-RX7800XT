@@ -29,9 +29,12 @@ __device__ __forceinline__ void i8x4_h2(uint32_t w, __half2 sc, uint32_t& lo, ui
     const uint32_t c = w ^ 0x80808080u;
     const __half2 m = __floats2half2_rn(1152.0f, 1152.0f);
     const uint32_t l = __byte_perm(c, 0x64646464u, 0x4140), h = __byte_perm(c, 0x64646464u, 0x4342);
-    const __half2 lv = __hmul2(__hsub2(*(const __half2*) &l, m), sc), hv = __hmul2(__hsub2(*(const __half2*) &h, m), sc);
-    lo = *(const uint32_t*) &lv;
-    hi = *(const uint32_t*) &hv;
+    __half2 lh, hh;
+    __builtin_memcpy(&lh, &l, 4);
+    __builtin_memcpy(&hh, &h, 4);
+    const __half2 lv = __hmul2(__hsub2(lh, m), sc), hv = __hmul2(__hsub2(hh, m), sc);
+    __builtin_memcpy(&lo, &lv, 4);
+    __builtin_memcpy(&hi, &hv, 4);
 }
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -78,7 +81,7 @@ __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF
 #endif
 
 // ---- the load stage: a 32-value sub-block's bytes into registers, then int8 and scales
-__device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *(const uint16_t*) p; }
+__device__ __forceinline__ uint32_t ld16(const uint8_t* p) { uint16_t v; __builtin_memcpy(&v, p, 2); return v; }
 #if defined(__HIPCC__)
 __device__ __forceinline__ uint32_t ld32(const uint8_t* p) {
     uint32_t v;
@@ -158,7 +161,9 @@ __device__ __forceinline__ void table16(uint32_t q4, const uint32_t (&t)[4], uin
 
 // 32 bits at a 2-byte aligned address (one load when 4-byte aligned).
 __device__ __forceinline__ uint32_t ld32a(const uint8_t* p) {
-    return ((uintptr_t) p & 3) == 0 ? *(const uint32_t*) p : ld32(p);
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
 }
 
 // Raw bytes of sub-block `ib` of the block at `bp`.

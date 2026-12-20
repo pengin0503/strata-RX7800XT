@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -38,7 +39,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_rope RDNA3/RDNA4 path requi
 
 __device__ __forceinline__ float warp_sum(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, true));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
@@ -174,6 +175,7 @@ int mrope_dev() {
     return d;
 }
 struct RopeReg { RopeTab tab; RopeScaling scaling; };
+std::mutex& rope_tab_mutex() { static std::mutex mu; return mu; }
 RopeReg rope_tab[kMropeDevices] = {};
 bool same_scaling(const RopeScaling& a, const RopeScaling& b) {
     return a.type == b.type && a.freq_base == b.freq_base && a.factor == b.factor && a.freq_scale_in == b.freq_scale_in &&
@@ -190,14 +192,17 @@ RopeLaunchCtx make_rope_ctx(const RopeScaling& scaling, int n_rot, void* stream)
 void mrope_table_set(const int32_t* device_table) { mrope_tab[mrope_dev()].store(device_table, std::memory_order_relaxed); }
 const int32_t* mrope_table() { return mrope_tab[mrope_dev()].load(std::memory_order_relaxed); }
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling) {
+    std::lock_guard<std::mutex> lk(rope_tab_mutex());
     rope_tab[mrope_dev()] = RopeReg{RopeTab{cos_tab, sin_tab, max_pos}, scaling};
 }
 void rope_table_release(const float* cos_tab) {
+    std::lock_guard<std::mutex> lk(rope_tab_mutex());
     for (RopeReg& r : rope_tab)
         if (cos_tab != nullptr && r.tab.cos == cos_tab) r = RopeReg{};
 }
 RopeTab rope_table_for(const RopeScaling& scaling) {
     if (!rope_table_requested(std::getenv("STRATA_ROPE_TABLE"))) return {};
+    std::lock_guard<std::mutex> lk(rope_tab_mutex());
     const RopeReg& r = rope_tab[mrope_dev()];
     return r.tab.cos != nullptr && same_scaling(r.scaling, scaling) ? r.tab : RopeTab{};
 }
@@ -245,6 +250,18 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
         reinterpret_cast<std::uintptr_t>(x) % 4 || reinterpret_cast<std::uintptr_t>(gamma) % 4 ||
         reinterpret_cast<std::uintptr_t>(out) % 4 || reinterpret_cast<std::uintptr_t>(positions) % 4)
         throw std::invalid_argument("native_qsa_rms_norm_rope: invalid arguments");
+    const std::size_t x_bytes = (std::size_t(rows - 1) * std::size_t(in_stride) + std::size_t(head_dim)) * sizeof(float);
+    const std::size_t out_bytes = std::size_t(rows) * std::size_t(head_dim) * sizeof(float);
+    const std::size_t gamma_bytes = std::size_t(head_dim) * sizeof(float);
+    const int n_tok = layout.heads ? (rows / layout.heads) : 1;
+    const std::size_t pos_bytes = (n_tok > 1 ? (std::size_t(n_tok - 1) * std::size_t(layout.pitch) + 1) : 1) * sizeof(int);
+    if (reinterpret_cast<std::uintptr_t>(x) > std::numeric_limits<std::uintptr_t>::max() - x_bytes ||
+        reinterpret_cast<std::uintptr_t>(out) > std::numeric_limits<std::uintptr_t>::max() - out_bytes ||
+        reinterpret_cast<std::uintptr_t>(gamma) > std::numeric_limits<std::uintptr_t>::max() - gamma_bytes ||
+        reinterpret_cast<std::uintptr_t>(positions) > std::numeric_limits<std::uintptr_t>::max() - pos_bytes ||
+        ((x != out || in_stride != head_dim) && overlaps(x, x_bytes, out, out_bytes)) ||
+        overlaps(gamma, gamma_bytes, out, out_bytes) || overlaps(positions, pos_bytes, out, out_bytes))
+        throw std::invalid_argument("native_qsa_rms_norm_rope: invalid or overlapping buffer spans");
     const auto ctx = make_rope_ctx(scaling, n_rot, stream);
     // X covers one token's heads. Dense windows keep a single grid row.
     const int width = layout.heads ? layout.heads : rows;

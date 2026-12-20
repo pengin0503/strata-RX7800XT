@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -61,10 +62,9 @@ struct AdapterSidecarConfig {
     std::string format       = "alesha-v3";
 
     int max_trained_slot() const noexcept {
-        const int s = max_trained_passes - 2;
-        if (s < 0) return 0;
-        if (s >= kMaxExtraPasses) return kMaxExtraPasses - 1;
-        return s;
+        if (max_trained_passes <= 2) return 0;
+        if (max_trained_passes >= kMaxExtraPasses + 1) return kMaxExtraPasses - 1;
+        return max_trained_passes - 2;
     }
 };
 
@@ -159,7 +159,10 @@ public:
     const AdapterSidecarConfig& config() const noexcept { return cfg_; }
     AdapterSidecarConfig& mutable_config() noexcept { return cfg_; }
     const WorkspaceEntryWeights& entry() const noexcept { return entry_; }
-    const CrossPassMixerWeights& mixer(int idx) const noexcept { return mixers_[idx]; }
+    const CrossPassMixerWeights& mixer(int idx) const {
+        if (idx < 0 || idx >= kNumMixers) throw std::out_of_range("alesha_v3 mixer index out of range");
+        return mixers_[static_cast<std::size_t>(idx)];
+    }
 
     void apply_workspace_entry(const float* s_prev,
                                const float* a,

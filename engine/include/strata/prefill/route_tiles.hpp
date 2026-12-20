@@ -33,7 +33,9 @@ template<int K = 0>
 __host__ __device__
 #endif
 constexpr int32_t route_source(int32_t route, int k) {
-    return static_cast<uint32_t>(route) / (K > 0 ? K : k);
+    const int div = (K > 0 ? K : k);
+    if (div <= 0 || route < 0) return 0;
+    return static_cast<int32_t>(static_cast<uint32_t>(route) / static_cast<uint32_t>(div));
 }
 
 constexpr RouteTiles route_tiles(int64_t n, int experts) {

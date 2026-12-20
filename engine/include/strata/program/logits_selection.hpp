@@ -1,6 +1,7 @@
 #pragma once
 
 #include <charconv>
+#include <system_error>
 #include <cstdint>
 #include <string_view>
 

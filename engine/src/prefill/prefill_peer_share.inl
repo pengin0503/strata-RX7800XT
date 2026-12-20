@@ -53,10 +53,10 @@ bool Prefill::set_stage_helper(Prefill* helper, std::string& err) {
         ok = hipEventCreateWithFlags(&pp->ev_in, hipEventDisableTiming) == hipSuccess;
     }
     int prev = 0;
-    (void) hipGetDevice(&prev);
+    const bool have_prev = hipGetDevice(&prev) == hipSuccess;
     pp->dev = h.device;
-    (void) hipSetDevice(pp->dev);
-    ok = ok && hipStreamCreateWithFlags(&pp->s, hipStreamNonBlocking) == hipSuccess &&
+    ok = ok && hipSetDevice(pp->dev) == hipSuccess &&
+         hipStreamCreateWithFlags(&pp->s, hipStreamNonBlocking) == hipSuccess &&
          hipStreamCreateWithFlags(&pp->s_out, hipStreamNonBlocking) == hipSuccess &&
          hipStreamCreateWithFlags(&pp->s_cp, hipStreamNonBlocking) == hipSuccess &&
          hipEventCreateWithFlags(&pp->ev_done, hipEventDisableTiming) == hipSuccess;
@@ -70,7 +70,7 @@ bool Prefill::set_stage_helper(Prefill* helper, std::string& err) {
         ok = hipEventCreateWithFlags(&pp->pcopied[(size_t) i], hipEventDisableTiming) == hipSuccess &&
              hipEventCreateWithFlags(&pp->pused[(size_t) i], hipEventDisableTiming) == hipSuccess;
     if (ok) peer_had_signs(*pp);   // APR: on the helper's device
-    (void) hipSetDevice(prev);
+    if (have_prev) (void) hipSetDevice(prev);
     if (!ok) { err = "prefill: the layer split's prompt help (streams and events)"; return false; }
     helper_ = helper;
     m.help_pp = std::move(pp);
@@ -93,29 +93,8 @@ bool Prefill::bind_stage_helper(int64_t T) {
         h.grp_gu == nullptr || h.grp_d == nullptr || !h.mmq_ctx || h.ring <= STAGE)
         return false;
     PeerPrefill& P = *m.help_pp;
-    P.T_max = T;
-    P.cap_rows = T * K;
-    P.G = T;
-    P.mixed = h.mixed;
-    P.Xq_g = h.Xq;
-    P.Hq_g = h.Hq;
-    P.GU_g = h.GU;
-    P.H_g = h.H;
-    P.Dm_b[0] = h.Dm;
-    P.Dm_b[1] = h.Dm + (size_t) T * N;
-    P.src = h.src_dev;
-    P.ident = h.ids_identity;
-    P.bounds = h.bounds_dev;
-    P.bounds_capacity = bounds_ints(h.g->n_expert);
-    P.grp_gu = h.grp_gu;
-    P.grp_d = h.grp_d;
-    P.run_ctx = h.mmq_ctx.get();
-    P.RP = std::min(h.ring, kSplitHelpRing);
-    P.pstage.assign(h.stage_dev, h.stage_dev + P.RP);
-    P.plive.assign((size_t) P.RP, 0);
-    P.dm_live[0] = P.dm_live[1] = false;
-    P.out_pending = false;
-    P.ps_frac = frac;
+    const size_t ids_rows = mmq_ids_rows((size_t) T);
+    if (ids_rows == 0) return false;
     if (!P.p2p) {   // grown once to the largest chunk it helped
         auto grow = [](auto*& p, size_t& cap, size_t n) {
             if (cap >= n) return true;
@@ -135,8 +114,31 @@ bool Prefill::bind_stage_helper(int64_t T) {
             !grow(P.host_src, P.host_src_cap, (size_t) T * K) || !grow(P.host_bounds, bounds_cap, PeerPrefill::kHostBounds))
             return false;
     }
+    P.T_max = T;
+    P.cap_rows = T * K;
+    P.G = T;
+    P.mixed = h.mixed;
+    P.Xq_g = h.Xq;
+    P.Hq_g = h.Hq;
+    P.GU_g = h.GU;
+    P.H_g = h.H;
+    P.Dm_b[0] = h.Dm;
+    P.Dm_b[1] = h.Dm + (size_t) T * N;
+    P.src = h.src_dev;
+    P.ident = h.ids_identity;
+    P.bounds = h.bounds_dev;
+    P.bounds_capacity = bounds_ints(h.g->n_expert);
+    P.grp_gu = h.grp_gu;
+    P.grp_d = h.grp_d;
+    P.run_ctx = h.mmq_ctx.get();
+    P.RP = (std::min)(h.ring, kSplitHelpRing);
+    P.pstage.assign(h.stage_dev, h.stage_dev + P.RP);
+    P.plive.assign((size_t) P.RP, 0);
+    P.dm_live[0] = P.dm_live[1] = false;
+    P.out_pending = false;
+    P.ps_frac = frac;
     const core::OnDevice on(P.dev);
-    mmq::iota(P.ident, (int64_t) mmq_ids_rows((size_t) T), P.s);
+    mmq::iota(P.ident, (int64_t) ids_rows, P.s);
     return true;
 }
 
@@ -198,19 +200,30 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     pp->cap_rows = std::max<int64_t>(1, std::min<int64_t>(cap_rows, m.T_max * K));
     const int64_t R = pp->cap_rows;
     if (hipEventCreateWithFlags(&pp->ev_in, hipEventDisableTiming) != hipSuccess) { err = "prefill peer: event"; return false; }
+    auto cleanup_primary = [&] {
+        if (pp->ev_x) { (void) hipEventDestroy(pp->ev_x); pp->ev_x = nullptr; }
+        if (pp->x_stream) { (void) hipStreamDestroy(pp->x_stream); pp->x_stream = nullptr; }
+        if (pp->ev_in) { (void) hipEventDestroy(pp->ev_in); pp->ev_in = nullptr; }
+    };
     if (!pp->p2p) {
         static std::atomic<int> peer_xs_cache{-1};
         if (pf_env::cached_bool(peer_xs_cache, "STRATA_PF_PEER_XSTREAM", true) &&
             (hipStreamCreateWithFlags(&pp->x_stream, hipStreamNonBlocking) != hipSuccess ||
              hipEventCreateWithFlags(&pp->ev_x, hipEventDisableTiming) != hipSuccess)) {
+            cleanup_primary();
             err = "prefill peer: copy stream";
             return false;
         }
     }
     int prev = 0;
-    (void) hipGetDevice(&prev);
-    pp->dev = peer->device();
-    (void) hipSetDevice(pp->dev);
+    const bool have_prev = hipGetDevice(&prev) == hipSuccess;
+    const int target_dev = peer->device();
+    if (hipSetDevice(target_dev) != hipSuccess) {
+        cleanup_primary();
+        err = "prefill peer: device select";
+        return false;
+    }
+    pp->dev = target_dev;
     bool ok = hipStreamCreateWithFlags(&pp->s, hipStreamNonBlocking) == hipSuccess &&
               hipEventCreateWithFlags(&pp->ev_done, hipEventDisableTiming) == hipSuccess;
     {
@@ -345,7 +358,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         if (ok) host(pp->host_src, pp->host_src_cap, (size_t) pp->cap_rows);
         if (ok) host(pp->host_bounds, bounds_cap, PeerPrefill::kHostBounds);
         if (!ok) {
-            (void) hipSetDevice(prev);
+            if (have_prev) (void) hipSetDevice(prev);
             err = "prefill peer: the host route's pinned buffers (" +
                   std::to_string(((size_t) pp->cap_rows * N * 4 + (size_t) m.T_max * N * 4) >> 20) + " MiB) do not fit in RAM";
             return false;
@@ -353,7 +366,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     }
     size_t fb = 0, tb = 0;
     query_vram_free(fb, tb);
-    (void) hipSetDevice(prev);
+    if (have_prev) (void) hipSetDevice(prev);
     if (!ok) { err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib or lower --peer-prefill-rows)"; return false; }
     std::fprintf(stderr, "strata prefill: peer GPU %d computes its experts' rows of each prompt chunk (up to %lld rows per "
                          "layer%s%s); %zu MiB left free on it\n", pp->dev, (long long) pp->cap_rows,
@@ -433,7 +446,8 @@ int64_t pipe_floor() {
     if (res <= 0) {
         const char* v = std::getenv("STRATA_PREFILL_PIPE_FLOOR");
         const int64_t x = (v != nullptr && v[0] != '\0') ? pf_env::parse_i64(v, 512) : 512;
-        res = std::clamp<int64_t>((x + 255) / 256 * 256, 256, 4096);
+        const int64_t clamped = std::clamp<int64_t>(x, 256, 4096);
+        res = std::clamp<int64_t>((clamped + 255) / 256 * 256, 256, 4096);
         cached.store(res, std::memory_order_release);
     }
     return res;

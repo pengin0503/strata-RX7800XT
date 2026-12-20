@@ -9,6 +9,7 @@ namespace strata::core {
 /// The larger sizes cost the most VRAM and are asked for least often, and a freed size is captured again when it is
 /// next needed.  0: nothing to free.
 inline int pick_window_victim(const bool* have, int max_t, int keep, int pinned) {
+    if (have == nullptr || max_t < 1) return 0;
     for (int t = max_t; t >= 1; --t) {
         if (t == keep || t == pinned || !have[t]) continue;
         return t;

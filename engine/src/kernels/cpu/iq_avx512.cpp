@@ -81,11 +81,25 @@ struct IqRuntimeCfg {
 // Trivial constant-initialized atomics + TLS (zero namespace-scope runtime constructors in AVX-512 TU; #391 safe).
 // Refreshes once per batch epoch when inside NativeEnvBatchScope, or on every standalone call when epoch == 0.
 alignas(64) std::atomic<uint64_t> g_iq_batch_epoch{0};
-alignas(64) std::atomic<uint64_t> g_iq_batch_seq{0};
-IqRuntimeCfg g_iq_batch_cfg{false, 2048, false, false};
+alignas(64) std::atomic<uint64_t> g_iq_batch_packed{0};
 inline thread_local IqRuntimeCfg tl_iq_cfg{false, 2048, false, false};
 inline thread_local uint64_t tl_iq_epoch{0};
 
+inline uint64_t iq_pack_cfg(const IqRuntimeCfg& c) noexcept {
+    return (1ull << 63)
+         | (static_cast<uint64_t>(static_cast<uint32_t>(c.prefetch_ahead)) << 3)
+         | (c.zen5_l2_tile ? 4ull : 0ull)
+         | (c.zen5_nta_pf ? 2ull : 0ull)
+         | (c.gather ? 1ull : 0ull);
+}
+inline IqRuntimeCfg iq_unpack_cfg(uint64_t v) noexcept {
+    IqRuntimeCfg c{};
+    c.gather = (v & 1ull) != 0;
+    c.zen5_nta_pf = (v & 2ull) != 0;
+    c.zen5_l2_tile = (v & 4ull) != 0;
+    c.prefetch_ahead = static_cast<int>(static_cast<uint32_t>((v >> 3) & 0xffffffffull));
+    return c;
+}
 inline void iq_refresh_cfg_uncached(IqRuntimeCfg& dst) noexcept {
     dst.gather = iq_gather_env();
     dst.prefetch_ahead = iq_prefetch_env();
@@ -96,17 +110,11 @@ inline void iq_refresh_cfg() noexcept {
     const uint64_t ep = g_iq_batch_epoch.load(std::memory_order_acquire);
     if (ep != 0) {
         if (tl_iq_epoch != ep) {
-            for (int tries = 0; tries < 4; ++tries) {
-                const uint64_t s1 = g_iq_batch_seq.load(std::memory_order_acquire);
-                if (s1 & 1ull) continue;
-                const IqRuntimeCfg snap = g_iq_batch_cfg;
-                std::atomic_thread_fence(std::memory_order_acquire);
-                const uint64_t s2 = g_iq_batch_seq.load(std::memory_order_relaxed);
-                if (s1 == s2 && g_iq_batch_epoch.load(std::memory_order_acquire) == ep) {
-                    tl_iq_cfg = snap;
-                    tl_iq_epoch = ep;
-                    return;
-                }
+            const uint64_t packed = g_iq_batch_packed.load(std::memory_order_acquire);
+            if (g_iq_batch_epoch.load(std::memory_order_acquire) == ep && (packed & (1ull << 63)) != 0) {
+                tl_iq_cfg = iq_unpack_cfg(packed);
+                tl_iq_epoch = ep;
+                return;
             }
             iq_refresh_cfg_uncached(tl_iq_cfg);
             tl_iq_epoch = 0;
@@ -795,11 +803,11 @@ static bool has_vpopcnt() {
 #if defined(_MSC_VER)
         int r[4];
         __cpuidex(r, 7, 0);
-        return ((r[2] >> 14) & 1) != 0;   // AVX512_VPOPCNTDQ
+        return ((r[2] >> 14) & 1) != 0 && ((r[1] >> 31) & 1) != 0;   // AVX512_VPOPCNTDQ + AVX512VL
 #else
         unsigned a, b, c, d;
         __cpuid_count(7, 0, a, b, c, d);
-        return ((c >> 14) & 1u) != 0;
+        return ((c >> 14) & 1u) != 0 && ((b >> 31) & 1u) != 0;
 #endif
     }();
     return ok;
@@ -807,7 +815,8 @@ static bool has_vpopcnt() {
 
 void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
-    if (!blob || !act || !ff || nt <= 0 || n < 0 || (n > 0 && gu_row == 0) || !act[0] || !ff[0]) return;
+    if (!blob || !act || !ff || nt <= 0 || n < 0 || (n > 0 && gu_row == 0)) return;
+    for (int t = 0; t < nt; ++t) if (!act[t] || !ff[t]) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
     iq_refresh_cfg();
@@ -828,7 +837,8 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 // The linked ggml AVX2 singleton order, for the formats validated against its production dot.
 void iq512_reference_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                              const void* const* act, int nt, float* const* ff, int r0, int r1) {
-    if (!blob || !act || !ff || nt <= 0 || n < 0 || (n > 0 && gu_row == 0) || !act[0] || !ff[0]) return;
+    if (!blob || !act || !ff || nt <= 0 || n < 0 || (n > 0 && gu_row == 0)) return;
+    for (int t = 0; t < nt; ++t) if (!act[t] || !ff[t]) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
     iq_refresh_cfg();
@@ -844,7 +854,8 @@ void iq512_reference_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_
 
 void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
-    if (!w || !act || !out || nt <= 0 || n < 0 || (n > 0 && row_bytes == 0) || !act[0] || !out[0]) return;
+    if (!w || !act || !out || nt <= 0 || n < 0 || (n > 0 && row_bytes == 0)) return;
+    for (int t = 0; t < nt; ++t) if (!act[t] || !out[t]) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
     iq_refresh_cfg();
@@ -866,12 +877,13 @@ bool iq512_gather_on() noexcept { return iq_gather_env(); }
 
 bool iq512x_supported(int type) noexcept {
     if (type == 19 || type == 29) return cpu_vnni_ok();
-    return has_vpopcnt() && (type == 16 || type == 17 || type == 18 || type == 21 || type == 22);
+    return has_vpopcnt() && cpu_vnni_ok() && (type == 16 || type == 17 || type == 18 || type == 21 || type == 22);
 }
 
 void iq512x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                  int r0, int r1) {
-    if (!w || !act || !out || nt <= 0 || n < 0 || (n > 0 && row_bytes == 0) || !act[0] || !out[0]) return;
+    if (!w || !act || !out || nt <= 0 || n < 0 || (n > 0 && row_bytes == 0)) return;
+    for (int t = 0; t < nt; ++t) if (!act[t] || !out[t]) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
     iq_refresh_cfg();
@@ -956,12 +968,13 @@ void gu_fused_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int 
 
 bool iq512f_supported(int type) noexcept {
     if (type == 19 || type == 29) return cpu_vnni_ok();
-    return has_vpopcnt() && (type == 16 || type == 17 || type == 18 || type == 21 || type == 22);
+    return has_vpopcnt() && cpu_vnni_ok() && (type == 16 || type == 17 || type == 18 || type == 21 || type == 22);
 }
 
 void iq512_fused_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                          float* const* ff, int r0, int r1) {
-    if (!blob || !act || !ff || nt <= 0 || n < 0 || (n > 0 && gu_row == 0) || !act[0] || !ff[0]) return;
+    if (!blob || !act || !ff || nt <= 0 || n < 0 || (n > 0 && gu_row == 0)) return;
+    for (int t = 0; t < nt; ++t) if (!act[t] || !ff[t]) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
     iq_refresh_cfg();
@@ -979,7 +992,8 @@ void iq512_fused_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up
 
 
 void q50_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out, int r0, int r1) {
-    if (!w || !hq || !out || nt <= 0 || n < 0 || (n > 0 && row_bytes == 0) || !hq[0] || !out[0]) return;
+    if (!w || !hq || !out || nt <= 0 || n < 0 || (n > 0 && row_bytes == 0)) return;
+    for (int t = 0; t < nt; ++t) if (!hq[t] || !out[t]) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
     iq_refresh_cfg();
@@ -987,10 +1001,9 @@ void q50_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* co
 }
 
 void iq512_env_batch_begin(uint64_t epoch) noexcept {
-    g_iq_batch_seq.fetch_add(1, std::memory_order_acq_rel);
-    std::atomic_thread_fence(std::memory_order_release);
-    iq_refresh_cfg_uncached(g_iq_batch_cfg);
-    g_iq_batch_seq.fetch_add(1, std::memory_order_release);
+    IqRuntimeCfg cfg{};
+    iq_refresh_cfg_uncached(cfg);
+    g_iq_batch_packed.store(iq_pack_cfg(cfg), std::memory_order_release);
     g_iq_batch_epoch.store(epoch, std::memory_order_release);
 }
 

@@ -16,32 +16,32 @@
 namespace strata::program {
 
 struct AdaptiveCopyRange {
-    size_t lo = 0, hi = 0;   ///< the batch being copied in / just landed
-    size_t bi = 0;           ///< where the next batch starts
+    std::size_t lo = 0, hi = 0;   ///< the batch being copied in / just landed
+    std::size_t bi = 0;           ///< where the next batch starts
 
     void clear() { lo = hi = bi = 0; }
 
     /// Serial loop, step 2: the next batch is [bi, bi + batch) of `total` swaps (all the rest when batch == 0, the arena's
     /// cap otherwise).  Never past `total`, and an overflowing sum is the end.
-    void next_batch(size_t total, size_t batch) {
-        lo = std::min(bi, total);
+    void next_batch(std::size_t total, std::size_t batch) {
+        lo = (std::min)(bi, total);
         hi = total;
         if (batch > 0 && batch < total - lo) hi = lo + batch;
         bi = hi;
     }
 
     /// Pipelined loop, step 2: the whole round is one batch, whatever an earlier round left here.
-    void whole_round(size_t total) {
+    void whole_round(std::size_t total) {
         lo = 0;
         hi = bi = total;
     }
 
     /// Step 3 on the serial rule: more batches of the round still to copy in.
-    bool more(size_t total) const { return bi < total; }
+    bool more(std::size_t total) const { return bi < total; }
 
     /// Step 3: the swaps that landed.  `pipelined` is this tick's rule; the range is the whole round on that one.
-    size_t landed_begin(bool pipelined) const { return pipelined ? 0 : lo; }
-    size_t landed_end(bool pipelined, size_t total) const { return pipelined ? total : hi; }
+    std::size_t landed_begin(bool pipelined) const { return pipelined ? 0 : lo; }
+    std::size_t landed_end(bool pipelined, std::size_t total) const { return pipelined ? total : hi; }
 };
 
 }  // namespace strata::program

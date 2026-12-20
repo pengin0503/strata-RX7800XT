@@ -266,10 +266,10 @@ struct Options {
     // T=5. No width clamp or policy override to make compact storage fit.
     bool permits_compact_mtp_window() const {
         const bool mtp_ok = !mtp.empty() && (draft.empty() || draft == "mtp");
-        const bool df2_ok = draft == "dflash2" && !draft_model.empty() && draft_cap <= 8;
+        const bool df2_ok = draft == "dflash2" && !draft_model.empty() && draft_cap >= 0 && draft_cap <= 8;
         return (mtp_ok || df2_ok) && !draft_auto && !spec_split && spec >= 2 && spec <= 8 &&
             (mtp_max_t == 0 || (mtp_max_t >= 2 && mtp_max_t <= spec)) &&
-            lookup_chain == 0 && lookup_max_t == 0 && pipeline_windows <= 0 &&
+            lookup_chain == 0 && lookup_max_t <= 0 && pipeline_windows <= 0 &&
             spec_oracle.empty() && spec_follow.empty() && spec_corrupt == 0;
     }
 
@@ -279,7 +279,7 @@ struct Options {
         return !serve && !vision && batch == 0 && peer_device < 0 && !native_dense_gguf.empty() &&
             !keep_canonical && kv == "int8" && rows > 0 && rows == (int64_t) tokens.size() - 1 &&
             spec >= 2 && mtp_max_t == 1 && mtp.empty() && draft.empty() && suffix_draft == 0 &&
-            lookup_chain == 0 && lookup_max_t == 0 && spec_oracle.empty() && spec_follow.empty() &&
+            lookup_chain == 0 && lookup_max_t <= 0 && spec_oracle.empty() && spec_follow.empty() &&
             spec_corrupt == 0 && pipeline_windows <= 0 && !stage_timing &&
             dump_layers.empty() && dump_halves.empty() && dump_routing.empty() && dump_mixed.empty() &&
             dump_residual.empty() && dump_final_r.empty() && dump_logits.empty();
@@ -291,7 +291,7 @@ inline bool load_script_ban_file(const std::string& path, int64_t n_vocab, std::
     out.clear();
     banned_count = 0;
     if (path.empty()) return true;
-    if (n_vocab <= 0 || static_cast<uint64_t>(n_vocab) > (std::numeric_limits<size_t>::max)() / sizeof(float)) {
+    if (n_vocab <= 0 || static_cast<uint64_t>(n_vocab) > std::vector<float>().max_size()) {
         err = "invalid vocabulary size";
         return false;
     }
@@ -305,6 +305,10 @@ inline bool load_script_ban_file(const std::string& path, int64_t n_vocab, std::
     int64_t lineno = 0;
     while (std::getline(in, line)) {
         ++lineno;
+        if (line.find('\0') != std::string::npos) {
+            err = "embedded NUL byte on line " + std::to_string(static_cast<long long>(lineno));
+            return false;
+        }
         const size_t hash = line.find('#');
         if (hash != std::string::npos) line.resize(hash);
         const char* p = line.c_str();

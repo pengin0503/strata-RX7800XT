@@ -110,7 +110,7 @@ inline uint64_t clamp_gfx1101_workspace_bytes(uint64_t requested_bytes, uint64_t
     if (!guard_enabled || !is_gfx1101_arch(arch)) return requested_bytes;
     if (live_vram_bytes >= kGfx1101SafeHipCapBytes) return 0ULL;
     const uint64_t headroom = kGfx1101SafeHipCapBytes - live_vram_bytes;
-    return std::min({requested_bytes, kGfx1101MallBytes, headroom});
+    return (std::min)({requested_bytes, kGfx1101MallBytes, headroom});
 }
 
 /// Recommended RX 7800 XT (gfx1101, 16 GiB VRAM / 64 MiB MALL) hipBLASLt workspace size.
@@ -121,7 +121,16 @@ inline uint64_t recommend_gfx1101_workspace_bytes(uint64_t live_vram_bytes, bool
 /// Compute FP32 Split-K partial-reduction workspace bytes for (T, N, split_k).
 inline uint64_t splitk_workspace_bytes(int64_t T, int64_t N, int split_k) {
     if (T <= 0 || N <= 0 || split_k <= 1) return 0ULL;
-    return static_cast<uint64_t>(split_k) * static_cast<uint64_t>(T) * static_cast<uint64_t>(N) * sizeof(float);
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+    const uint64_t sk_u = static_cast<uint64_t>(split_k);
+    const uint64_t t_u = static_cast<uint64_t>(T);
+    const uint64_t n_u = static_cast<uint64_t>(N);
+    if (t_u > kMaxU64 / sk_u) return kMaxU64;
+    const uint64_t st = sk_u * t_u;
+    if (n_u > kMaxU64 / st) return kMaxU64;
+    const uint64_t stn = st * n_u;
+    if (stn > kMaxU64 / sizeof(float)) return kMaxU64;
+    return stn * sizeof(float);
 }
 
 /// Recommend a Split-K factor for small-M prefill GEMMs on gfx1101 (60 CUs, 64 MiB MALL, 14848 MiB cap).
@@ -132,13 +141,15 @@ inline int recommend_gfx1101_splitk(int64_t T, int64_t N, int64_t K, uint64_t li
     if (T > 32) return 1;  // large-M prefill already saturates 60 CUs without Split-K
     if (live_vram_bytes >= kGfx1101SafeHipCapBytes) return 1;
     const uint64_t headroom = kGfx1101SafeHipCapBytes - live_vram_bytes;
-    const uint64_t max_ws = std::min(kGfx1101MallBytes, headroom);
-    const int64_t tiles = ((T + 15) / 16) * ((N + 63) / 64);
-    constexpr int64_t kMaxWavesPerGrid = static_cast<int64_t>(4 * kGfx1101CuCount);  // 240 blocks across 60 CUs
+    const uint64_t max_ws = (std::min)(kGfx1101MallBytes, headroom);
+    const uint64_t t_tiles = (static_cast<uint64_t>(T) - 1ULL) / 16ULL + 1ULL;
+    const uint64_t n_tiles = (static_cast<uint64_t>(N) - 1ULL) / 64ULL + 1ULL;
+    constexpr uint64_t kMaxWavesPerGrid = static_cast<uint64_t>(4 * kGfx1101CuCount);  // 240 blocks across 60 CUs
+    const uint64_t tiles = (t_tiles > kMaxWavesPerGrid / n_tiles) ? (kMaxWavesPerGrid + 1ULL) : (t_tiles * n_tiles);
     int best = 1;
     for (int sk : {2, 4, 8}) {
         if ((K % (sk * 32)) != 0 || (K / sk) < 256) continue;
-        if (tiles * sk > kMaxWavesPerGrid && best > 1) break;
+        if (tiles > kMaxWavesPerGrid / static_cast<uint64_t>(sk) && best > 1) break;
         if (splitk_workspace_bytes(T, N, sk) <= max_ws) best = sk;
     }
     return best;

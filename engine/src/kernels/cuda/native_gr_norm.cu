@@ -223,8 +223,8 @@ void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, f
     constexpr int kMaxGridY = 65535;
     const std::size_t tok_stride = std::size_t(n_rows) * std::size_t(n_cols);
     const bool vec4_req = norm_vec4_enabled() && (n_cols & 3) == 0 && norm_aligned16(gamma);
-    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
-        const int chunk = (n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY;
+    for (int64_t t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+        const int chunk = static_cast<int>((n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY);
         const dim3 grid{unsigned(n_rows), unsigned(chunk), 1u};
         const float* in_ptr = input + std::size_t(t0) * tok_stride;
         float* out_ptr = output + std::size_t(t0) * tok_stride;

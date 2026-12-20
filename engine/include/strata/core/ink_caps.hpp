@@ -15,8 +15,8 @@ namespace strata::core {
 
 constexpr int kInkCapDevices = 64;
 
-inline bool ink_cap_int8_tc(int major) { return major >= 8; }
-inline bool ink_cap_wmma_f16(int major) { return major == 7; }  // Volta sm_70 (V100) and Turing sm_75 (RTX 2080 Ti)
-inline bool ink_cap_sm120(int major, int minor) { return major == 12 && (minor == 0 || minor == 1); }
+inline constexpr bool ink_cap_int8_tc(int major) noexcept { return major >= 8; }
+inline constexpr bool ink_cap_wmma_f16(int major) noexcept { return major == 7; }  // Volta sm_70 (V100) and Turing sm_75 (RTX 2080 Ti)
+inline constexpr bool ink_cap_sm120(int major, int minor) noexcept { return major == 12 && (minor == 0 || minor == 1); }
 
 }  // namespace strata::core

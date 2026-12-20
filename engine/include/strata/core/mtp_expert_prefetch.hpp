@@ -64,8 +64,8 @@ inline std::size_t mtp_prefetch_traffic_cap_bytes_from_env() noexcept {
         }
     }
 
-    const unsigned long long max_sz = static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max());
-    if (base > max_sz / mult) return std::numeric_limits<std::size_t>::max();
+    const unsigned long long max_sz = static_cast<unsigned long long>((std::numeric_limits<std::size_t>::max)());
+    if (base > max_sz / mult) return (std::numeric_limits<std::size_t>::max)();
     return static_cast<std::size_t>(base * mult);
 }
 
@@ -101,6 +101,7 @@ struct MtpPrefetchConfig {
                cutoff_layer >= 0 && cutoff_layer <= n_layers &&
                std::isfinite(min_confidence) && min_confidence >= 0.0 && min_confidence <= 1.0 &&
                std::isfinite(pcie_bw_gbps) && pcie_bw_gbps > 0.0 &&
+               std::isfinite(pcie_bw_gbps * 1.0e9) && std::isfinite(single_expert_transfer_ms()) &&
                expert_blob_bytes > 0 &&
                safe_vram_cap_mib > 0 && safe_vram_cap_mib <= kMtpUbuntuDisplayCapMiB &&
                std::isfinite(layer_compute_ms) && layer_compute_ms >= 0.0 &&
@@ -243,8 +244,12 @@ public:
             if (actual_bytes == 0u) actual_bytes = cfg_.expert_blob_bytes;
         }
         const std::uint64_t b = static_cast<std::uint64_t>(actual_bytes);
-        stats_.round_wasted_bytes += b;
-        stats_.total_wasted_bytes += b;
+        auto sat_add = [](std::uint64_t a, std::uint64_t x) noexcept -> std::uint64_t {
+            constexpr std::uint64_t kMax = (std::numeric_limits<std::uint64_t>::max)();
+            return (x > kMax - a) ? kMax : (a + x);
+        };
+        stats_.round_wasted_bytes = sat_add(stats_.round_wasted_bytes, b);
+        stats_.total_wasted_bytes = sat_add(stats_.total_wasted_bytes, b);
     }
 
     std::vector<PrefetchIntent> schedule(const std::vector<ExpertPrediction>& predictions) {
@@ -329,14 +334,14 @@ public:
                     ++stats_.filtered_duplicate;
                     continue;
                 }
-                batch_gen_marks_[idx] = batch_gen_;
             } else {
                 const std::uint64_t key = make_key(pred.layer_id, pred.expert_id);
                 if (hot_resident_.find(key) != hot_resident_.end()) {
                     ++stats_.filtered_resident_hot;
                     continue;
                 }
-                if (inflight_keys_.find(key) != inflight_keys_.end() || !batch_seen_.insert(key).second) {
+                if (inflight_keys_.find(key) != inflight_keys_.end() ||
+                    batch_seen_.find(key) != batch_seen_.end()) {
                     ++stats_.filtered_duplicate;
                     continue;
                 }
@@ -350,8 +355,16 @@ public:
             const std::size_t blob_bytes =
                 (pred.expert_bytes > 0) ? pred.expert_bytes : cfg_.expert_blob_bytes;
             const double clamped_conf = std::clamp(pred.confidence, 0.0, 1.0);
-            const std::uint64_t expected_waste = static_cast<std::uint64_t>(
-                std::ceil(static_cast<double>(blob_bytes) * (1.0 - clamped_conf)));
+            auto expected_waste_u64 = [](std::size_t bytes, double conf) noexcept -> std::uint64_t {
+                if (conf <= 0.0) return static_cast<std::uint64_t>(bytes);
+                if (conf >= 1.0) return 0ULL;
+                const double w = std::ceil(static_cast<double>(bytes) * (1.0 - conf));
+                if (!std::isfinite(w) || w >= static_cast<double>(bytes)) {
+                    return static_cast<std::uint64_t>(bytes);
+                }
+                return (w <= 0.0) ? 0ULL : static_cast<std::uint64_t>(w);
+            };
+            const std::uint64_t expected_waste = expected_waste_u64(blob_bytes, clamped_conf);
 
             if (wasted_cap > 0u) {
                 const std::uint64_t cap_u64 = static_cast<std::uint64_t>(wasted_cap);
@@ -377,18 +390,34 @@ public:
             const PrefetchIntent intent{
                 pred.layer_id, pred.expert_id, pred.confidence,
                 pred.horizon_step, blob_bytes, next_seq_id_++};
-            queue_.push_back(intent);
+            const std::size_t prev_q_size = queue_.size();
+            const std::uint64_t key = use_flat_ ? 0ULL : make_key(pred.layer_id, pred.expert_id);
+            bool inserted_inflight = false;
+            try {
+                if (!use_flat_) {
+                    inserted_inflight = inflight_keys_.insert(key).second;
+                    batch_seen_.insert(key);
+                }
+                queue_.push_back(intent);
+                scheduled.push_back(intent);
+            } catch (...) {
+                if (queue_.size() > prev_q_size) queue_.pop_back();
+                if (inserted_inflight) inflight_keys_.erase(key);
+                throw;
+            }
             if (use_flat_) {
                 const std::size_t idx = flat_index(pred.layer_id, pred.expert_id);
                 inflight_bits_[idx >> 6] |= (1ULL << (idx & 63u));
-            } else {
-                inflight_keys_.insert(make_key(pred.layer_id, pred.expert_id));
+                batch_gen_marks_[idx] = batch_gen_;
             }
-            scheduled.push_back(intent);
+            auto sat_add = [](std::uint64_t a, std::uint64_t x) noexcept -> std::uint64_t {
+                constexpr std::uint64_t kMax = (std::numeric_limits<std::uint64_t>::max)();
+                return (x > kMax - a) ? kMax : (a + x);
+            };
             ++stats_.intents_scheduled;
-            stats_.round_prefetch_bytes += static_cast<std::uint64_t>(blob_bytes);
-            stats_.total_prefetch_bytes += static_cast<std::uint64_t>(blob_bytes);
-            round_pending_expected_waste_ += expected_waste;
+            stats_.round_prefetch_bytes = sat_add(stats_.round_prefetch_bytes, static_cast<std::uint64_t>(blob_bytes));
+            stats_.total_prefetch_bytes = sat_add(stats_.total_prefetch_bytes, static_cast<std::uint64_t>(blob_bytes));
+            round_pending_expected_waste_ = sat_add(round_pending_expected_waste_, expected_waste);
             if (queue_.size() > stats_.peak_queue_depth) {
                 stats_.peak_queue_depth = static_cast<std::uint64_t>(queue_.size());
             }
@@ -405,8 +434,15 @@ public:
         for (std::size_t i = 0; i < queue_.size(); ++i) {
             if (queue_[i].layer_id == layer_id) {
                 const double clamped_conf = std::clamp(queue_[i].confidence, 0.0, 1.0);
-                const std::uint64_t exp_waste = static_cast<std::uint64_t>(
-                    std::ceil(static_cast<double>(queue_[i].bytes) * (1.0 - clamped_conf)));
+                const std::uint64_t exp_waste = [&]() noexcept -> std::uint64_t {
+                    if (clamped_conf <= 0.0) return static_cast<std::uint64_t>(queue_[i].bytes);
+                    if (clamped_conf >= 1.0) return 0ULL;
+                    const double w = std::ceil(static_cast<double>(queue_[i].bytes) * (1.0 - clamped_conf));
+                    if (!std::isfinite(w) || w >= static_cast<double>(queue_[i].bytes)) {
+                        return static_cast<std::uint64_t>(queue_[i].bytes);
+                    }
+                    return (w <= 0.0) ? 0ULL : static_cast<std::uint64_t>(w);
+                }();
                 if (round_pending_expected_waste_ >= exp_waste) {
                     round_pending_expected_waste_ -= exp_waste;
                 } else {

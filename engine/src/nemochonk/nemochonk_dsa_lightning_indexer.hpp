@@ -261,7 +261,7 @@ class DsaIndexerKeyCache {
 
  private:
   uint8_t* grow_slot(uint32_t layer_idx, bool valid_src) {
-    if (layer_idx >= layers_.size() || !valid_src) return nullptr;
+    if (layer_idx >= layers_.size() || !valid_src || cfg_.indexer_dim == 0U) return nullptr;
     auto& buf = layers_[layer_idx];
     const size_t old_size = buf.size();
     buf.resize(old_size + static_cast<size_t>(cfg_.indexer_dim));
@@ -379,9 +379,19 @@ class DsaLightningIndexer {
           for (uint32_t d = 0U; d < cfg_.indexer_dim; ++d) {
             dot += static_cast<double>(q_h[d]) * static_cast<double>(k_dequant[d]);
           }
+          if (!std::isfinite(dot)) {
+            total_score = std::numeric_limits<double>::quiet_NaN();
+            break;
+          }
           total_score += static_cast<double>(head_weights[h]) * (dot > 0.0 ? dot : 0.0);
         }
-        row_scores[t] = std::isfinite(total_score) ? static_cast<float>(total_score) : neg_inf;
+        if (!std::isfinite(total_score)) {
+          row_scores[t] = neg_inf;
+        } else {
+          const double max_f32 = static_cast<double>(std::numeric_limits<float>::max());
+          const double clamped = std::clamp(total_score, -max_f32, max_f32);
+          row_scores[t] = static_cast<float>(clamped);
+        }
       }
 
       const size_t row_off = static_cast<size_t>(qi) * static_cast<size_t>(n_kv);

@@ -194,7 +194,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     const bool lfuse_gate = lfuse && g_lfuse_gate();
     const bool lfuse_pair = lfuse && g_lfuse_pair();
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
-    if (!batch_rec_) groups_[T] = G;
+    struct GroupsGuard {
+        int* slot = nullptr;
+        int prev = 0;
+        bool committed = false;
+        ~GroupsGuard() { if (!committed && slot != nullptr) *slot = prev; }
+    } groups_guard;
+    if (!batch_rec_) { groups_guard.slot = &groups_[T]; groups_guard.prev = groups_[T]; groups_[T] = G; }
     // Programmatic dependent launch (pdl.hpp; sm_90+, opt-in: STRATA_DF_PDL=1): the window's quantizations and dense
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
@@ -906,7 +912,7 @@ std::string Verifier::profile_by_t_report() {
                                           "router (proj+topk)"};
     std::string out;
     char b[96];
-    for (int T = 1; T <= 16; ++T) {
+    for (int T = 1; T <= strata::kernels::kVerifyLongT; ++T) {
         if (prof_t_win_[T] == 0) continue;
         double total = 0;
         std::snprintf(b, sizeof b, "T%d (n=%lld):", T, (long long) prof_t_win_[T]);
@@ -952,7 +958,7 @@ std::string Verifier::route_stats_report() {
     const bool layers = mode && std::strcmp(mode, "1:layers") == 0;
     std::string out;
     char b[160];
-    for (int T = 1; T <= 16; ++T) {
+    for (int T = 1; T <= strata::kernels::kVerifyLongT; ++T) {
         if (rs_win_[T] == 0) continue;
         double row[16] = {};
         for (int64_t l = 0; l < L; ++l)

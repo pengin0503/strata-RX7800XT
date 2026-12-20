@@ -3,6 +3,7 @@
 
 #include <cuda_runtime.h>
 
+#include <mutex>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -18,13 +19,22 @@ constexpr int kDevices = 64;
 struct DevTables { float* dir = nullptr; float* s = nullptr; int* on = nullptr; };
 DevTables g_dev[kDevices];
 std::vector<float> g_dir_host, g_s_host;
+std::mutex g_cvec_mu;
 int cur_device() {
-    int d = 0;
-    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kDevices) d = 0;
+    int d = -1;
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kDevices) {
+        (void) cudaGetLastError();
+        return -1;
+    }
     return d;
 }
-bool upload_here(std::string& err) {
-    DevTables& t = g_dev[cur_device()];
+bool upload_here_locked(std::string& err) {
+    const int d = cur_device();
+    if (d < 0) {
+        err = "control vector: invalid CUDA device";
+        return false;
+    }
+    DevTables& t = g_dev[d];
     if (t.dir != nullptr) return true;
     const int flag = g_on_host ? 1 : 0;
     if (cudaMalloc(&t.dir, g_dir_host.size() * sizeof(float)) != cudaSuccess ||
@@ -32,6 +42,10 @@ bool upload_here(std::string& err) {
         cudaMemcpy(t.dir, g_dir_host.data(), g_dir_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(t.s, g_s_host.data(), g_s_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(t.on, &flag, sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (t.dir != nullptr) cudaFree(t.dir);
+        if (t.s != nullptr) cudaFree(t.s);
+        if (t.on != nullptr) cudaFree(t.on);
+        (void) cudaGetLastError();
         err = "control vector: device allocation failed";
         t = DevTables{};
         return false;
@@ -116,25 +130,39 @@ const Cvec& cvec() { return g_cvec; }
 
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
                  int64_t n_embd, int64_t hc, std::string& err) {
-    if (n_embd < 1 || n_embd > (int64_t) THREADS * MAXK) { err = "control vector: unsupported n_embd"; return false; }
+    if (n_embd < 1 || n_embd > (int64_t) THREADS * MAXK || hc < 1) { err = "control vector: unsupported n_embd"; return false; }
     if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
+    std::lock_guard<std::mutex> lk(g_cvec_mu);
     int prev = 0;   // a new vector replaces the old one on every device
-    cudaGetDevice(&prev);
+    const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
+    if (!have_prev) (void) cudaGetLastError();
+    g_cvec = Cvec{};
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].dir == nullptr) continue;
-        cudaSetDevice(d);
-        cudaDeviceSynchronize();
-        cudaFree(g_dev[d].dir);
-        cudaFree(g_dev[d].s);
-        cudaFree(g_dev[d].on);
+        if (cudaSetDevice(d) == cudaSuccess) {
+            (void) cudaDeviceSynchronize();
+            (void) cudaFree(g_dev[d].dir);
+            (void) cudaFree(g_dev[d].s);
+            (void) cudaFree(g_dev[d].on);
+        }
+        (void) cudaGetLastError();
         g_dev[d] = DevTables{};
     }
-    cudaSetDevice(prev);
+    if (have_prev && cudaSetDevice(prev) != cudaSuccess) (void) cudaGetLastError();
     g_dir_host = dir;
     g_s_host = s;
     g_on_host = true;
-    if (!upload_here(err)) return false;
-    const DevTables& t = g_dev[cur_device()];
+    if (!upload_here_locked(err)) {
+        g_on_host = false;
+        return false;
+    }
+    const int d = cur_device();
+    if (d < 0) {
+        g_on_host = false;
+        err = "control vector: invalid CUDA device";
+        return false;
+    }
+    const DevTables& t = g_dev[d];
     g_cvec.dir = t.dir;
     g_cvec.s = t.s;
     g_cvec.on = t.on;
@@ -148,9 +176,13 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     return true;
 }
 
-bool cvec_replicate(std::string& err) { return !g_cvec.loaded() || upload_here(err); }
+bool cvec_replicate(std::string& err) {
+    std::lock_guard<std::mutex> lk(g_cvec_mu);
+    return !g_cvec.loaded() || upload_here_locked(err);
+}
 
 void cvec_set_enabled(bool on) {
+    std::lock_guard<std::mutex> lk(g_cvec_mu);
     if (!g_cvec.loaded() || on == g_on_host) return;
     int prev = 0;
     const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
@@ -170,11 +202,17 @@ void cvec_set_enabled(bool on) {
     if (all_ok) g_on_host = on;
 }
 
-bool cvec_enabled() { return g_cvec.loaded() && g_on_host; }
+bool cvec_enabled() {
+    std::lock_guard<std::mutex> lk(g_cvec_mu);
+    return g_cvec.loaded() && g_on_host;
+}
 
 bool cvec_tables(const float** dir, const float** s, const int** on) {
-    if (!g_cvec.loaded()) return false;
-    const DevTables& t = g_dev[cur_device()];
+    std::lock_guard<std::mutex> lk(g_cvec_mu);
+    if (!g_cvec.loaded() || dir == nullptr || s == nullptr || on == nullptr) return false;
+    const int d = cur_device();
+    if (d < 0) return false;
+    const DevTables& t = g_dev[d];
     if (t.dir == nullptr) return false;
     *dir = t.dir; *s = t.s; *on = t.on;
     return true;
@@ -182,9 +220,18 @@ bool cvec_tables(const float** dir, const float** s, const int** on) {
 
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
                 int64_t inj_ld, bool write, void* stream) {
+    std::lock_guard<std::mutex> lk(g_cvec_mu);
     if (!g_cvec.loaded() || T < 1) return;
-    const DevTables& t = g_dev[cur_device()];
-    if (t.dir == nullptr) throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
+    if (R == nullptr || (write && (bo == nullptr || inj == nullptr)) ||
+        layer < 0 || (size_t) layer >= g_cvec.steered.size() ||
+        T > 65535 || g_cvec.hc <= 0) {
+        throw std::runtime_error("cvec_apply: invalid arguments");
+    }
+    const int d = cur_device();
+    if (d < 0 || g_dev[d].dir == nullptr) {
+        throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
+    }
+    const DevTables& t = g_dev[d];
     const dim3 grid((unsigned) g_cvec.hc, (unsigned) T);
     cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
                                                             (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,

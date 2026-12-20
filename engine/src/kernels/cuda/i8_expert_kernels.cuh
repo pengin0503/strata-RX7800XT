@@ -136,6 +136,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
     if (bisect == 1) return;   // research (STRATA_I8_BISECT = n): return at point n, uniform over the block (the HIP fault hunt)
     const int K = GU ? (int) L.n_embd : (int) L.n_ff;
     const int ns = K / I8_KS;
+    if (ns <= 0) return;
     const size_t wrb = GU ? L.gu_row : L.d_row;
 
     if constexpr (i8_grid_words(T) > 4 && !GG) {
@@ -479,6 +480,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int K = GU ? (int) L.n_embd : (int) L.n_ff;
     const int ns = K / I8B_KS;
+    if (ns <= 0) return;
     const size_t wrb = GU ? L.gu_row : L.d_row;
 
     if constexpr (i8_grid_words(T) > 4) {

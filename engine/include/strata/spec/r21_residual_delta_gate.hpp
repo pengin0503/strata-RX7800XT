@@ -94,9 +94,9 @@ public:
     explicit ResidualDeltaGate(const TrackBConfig& cfg = TrackBConfig{})
         : config_(cfg), layers_(cfg.num_layers) {
         if (config_.num_layers > 0) {
-            const std::uint32_t prefix = std::max<std::uint32_t>(1u, config_.anchor_prefix_layers);
-            const std::uint32_t suffix = std::max<std::uint32_t>(1u, config_.anchor_suffix_layers);
-            const std::uint32_t prefix_end = std::min(prefix, config_.num_layers);
+            const std::uint32_t prefix = (std::max)(1u, config_.anchor_prefix_layers);
+            const std::uint32_t suffix = (std::max)(1u, config_.anchor_suffix_layers);
+            const std::uint32_t prefix_end = (std::min)(prefix, config_.num_layers);
             const std::uint32_t suffix_start =
                 (suffix >= config_.num_layers) ? 0u : (config_.num_layers - suffix);
 
@@ -235,7 +235,7 @@ public:
             trip_kill_switch(KillSwitchReason::NeedleCheckFailed);
             return GateDecision{false, 0.0f, BlockReason::KillSwitchTripped};
         }
-        if (latest_kld_ > config_.max_kld_budget) {
+        if (!(latest_kld_ <= config_.max_kld_budget)) {
             trip_kill_switch(KillSwitchReason::KldBudgetExceeded);
             return GateDecision{false, 0.0f, BlockReason::KldBudgetExceeded};
         }
@@ -262,20 +262,21 @@ public:
             trip_kill_switch(KillSwitchReason::NeedleCheckFailed);
             return GateDecision{false, 0.0f, BlockReason::KillSwitchTripped};
         }
-        if (latest_kld_ > config_.max_kld_budget) {
+        if (!(latest_kld_ <= config_.max_kld_budget)) {
             trip_kill_switch(KillSwitchReason::KldBudgetExceeded);
             return GateDecision{false, 0.0f, BlockReason::KldBudgetExceeded};
         }
 
         if (!std::isfinite(h_l2_norm) || !std::isfinite(delta_l2_norm) ||
-            h_l2_norm < 0.0f || delta_l2_norm < 0.0f) {
+            h_l2_norm < 0.0f || delta_l2_norm < 0.0f ||
+            !std::isfinite(config_.residual_norm_eps) || config_.residual_norm_eps <= 0.0f) {
             trip_kill_switch(KillSwitchReason::NonFiniteMetric);
             current_step_consecutive_bypasses_ = 0;
             return GateDecision{false, std::numeric_limits<float>::quiet_NaN(),
                                 BlockReason::NonFiniteNorm};
         }
 
-        const float safe_eps = std::max(config_.residual_norm_eps, 1e-12f);
+        const float safe_eps = (std::max)(config_.residual_norm_eps, 1e-12f);
         const float rel_norm = delta_l2_norm / (h_l2_norm + safe_eps);
         return evaluate_relative_norm(layer_idx, rel_norm);
     }
@@ -315,7 +316,7 @@ private:
             st.ema_relative_delta = rel_norm;
             st.has_observation = true;
         } else {
-            const float alpha = std::clamp(config_.ema_alpha, 0.0f, 1.0f);
+            const float alpha = std::isfinite(config_.ema_alpha) ? std::clamp(config_.ema_alpha, 0.0f, 1.0f) : 0.0f;
             st.ema_relative_delta = alpha * rel_norm + (1.0f - alpha) * st.ema_relative_delta;
         }
         ++st.total_observations;
@@ -327,7 +328,7 @@ private:
         }
 
         ++st.consecutive_saturated;
-        const std::uint32_t min_steps = std::max<std::uint32_t>(1u, config_.min_consecutive_saturated_steps);
+        const std::uint32_t min_steps = (std::max)(1u, config_.min_consecutive_saturated_steps);
         if (st.consecutive_saturated < min_steps) {
             current_step_consecutive_bypasses_ = 0;
             return GateDecision{false, rel_norm, BlockReason::InsufficientConsecutiveSaturation};
@@ -448,7 +449,7 @@ public:
                 entropy -= p * log_p;
             }
         }
-        return static_cast<float>(std::max(0.0, entropy));
+        return static_cast<float>((std::max)(0.0, entropy));
     }
 
     [[nodiscard]] ShortlistDecision select_from_entropy(float entropy_nats) noexcept {
@@ -463,7 +464,7 @@ public:
             return ShortlistDecision{full_vocab, true, entropy_nats,
                                      DecisionReason::GateDisabled};
         }
-        if (kill_switch_tripped_ || !needle_passed_ || latest_kld_ > config_.max_kld_budget) {
+        if (kill_switch_tripped_ || !needle_passed_ || !(latest_kld_ <= config_.max_kld_budget)) {
             if (!kill_switch_tripped_) {
                 trip_kill_switch(!needle_passed_ ? KillSwitchReason::NeedleCheckFailed
                                                  : KillSwitchReason::KldBudgetExceeded);
@@ -477,7 +478,7 @@ public:
                                      DecisionReason::NonFiniteEntropy};
         }
 
-        if (entropy_nats > config_.high_entropy_fallback_threshold) {
+        if (!(entropy_nats <= config_.high_entropy_fallback_threshold)) {
             return ShortlistDecision{full_vocab, true, entropy_nats,
                                      DecisionReason::HighEntropyFullFallback};
         }

@@ -104,6 +104,21 @@ inline std::uint64_t causal_radix_cacheblend_hash_tokens(
     return detail::cacheblend_fnv_finish(detail::cacheblend_fnv_feed(h, tokens));
 }
 
+inline std::uint64_t causal_radix_cacheblend_hash_tokens_secondary(
+    std::span<const std::int32_t> tokens) noexcept {
+    if (tokens.empty()) return 0ULL;
+    std::uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<std::uint64_t>(tokens.size()) * 0xBF58476D1CE4E5B9ULL);
+    for (std::int32_t tok : tokens) {
+        h ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(tok)) + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+        h *= 0x94D049BB133111EBULL;
+    }
+    h ^= h >> 30U;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27U;
+    h *= 0x94D049BB133111EBULL;
+    return h ^ (h >> 31U);
+}
+
 struct CausalRadixCacheBlendConfig {
     double hkvd_recompute_ratio = kCausalRadixCacheBlendDefaultHkvdRatio;
     std::size_t boundary_tokens_per_chunk = kCausalRadixCacheBlendDefaultBoundaryTokens;
@@ -189,8 +204,13 @@ inline std::vector<std::size_t> causal_radix_cacheblend_select_hkvd_indices(
 
     const double ratio = causal_radix_cacheblend_sanitize_ratio(hkvd_recompute_ratio);
     const std::size_t clamped_boundary = std::min(n, boundary_tokens);
-    const std::size_t hkvd_budget =
-        std::min(n, static_cast<std::size_t>(std::ceil(static_cast<double>(n) * ratio)));
+    std::size_t hkvd_budget = 0U;
+    if (ratio >= 1.0) {
+        hkvd_budget = n;
+    } else if (ratio > 0.0) {
+        const double scaled = std::ceil(static_cast<double>(n) * ratio);
+        hkvd_budget = (scaled >= static_cast<double>(n)) ? n : static_cast<std::size_t>(scaled);
+    }
 
     const std::size_t front = (clamped_boundary / 2U) + (clamped_boundary & 1U);
     const std::size_t back = clamped_boundary - front;
@@ -281,7 +301,7 @@ public:
                 split_node->edge_tokens.assign(
                     child->edge_tokens.begin(),
                     child->edge_tokens.begin() + static_cast<std::ptrdiff_t>(common));
-                split_node->kv_handle = kv_handle;
+                split_node->kv_handle = 0ULL;
                 split_node->last_access_tick = tick;
 
                 std::unique_ptr<RadixNode> old_child = std::move(it->second);
@@ -339,8 +359,10 @@ public:
                                      std::uint64_t chunk_id = 0ULL) {
         if (tokens.empty() || config_.max_rag_chunk_entries == 0U) return 0ULL;
         const std::uint64_t hash = causal_radix_cacheblend_hash_tokens(tokens);
+        const std::uint64_t hash2 = causal_radix_cacheblend_hash_tokens_secondary(tokens);
         auto it = rag_index_.find(hash);
         if (it != rag_index_.end()) {
+            it->second->secondary_hash = hash2;
             it->second->token_count = tokens.size();
             it->second->cached_start_pos = cached_start_pos;
             it->second->kv_handle = kv_handle;
@@ -349,7 +371,7 @@ public:
             return hash;
         }
 
-        rag_lru_.push_front(RagChunkEntry{hash, tokens.size(), cached_start_pos, kv_handle, chunk_id});
+        rag_lru_.push_front(RagChunkEntry{hash, hash2, tokens.size(), cached_start_pos, kv_handle, chunk_id});
         rag_index_.emplace(hash, rag_lru_.begin());
         enforce_rag_lru_cap();
         return hash;
@@ -381,7 +403,9 @@ public:
 
             if (common > 0U) {
                 child->last_access_tick = tick;
-                result.kv_handle = child->kv_handle;
+                if (common == edge_len && child->is_registered_end) {
+                    result.kv_handle = child->kv_handle;
+                }
                 pos += common;
             }
             if (common < edge_len) break;
@@ -514,6 +538,7 @@ private:
 
     struct RagChunkEntry {
         std::uint64_t content_hash = 0ULL;
+        std::uint64_t secondary_hash = 0ULL;
         std::size_t token_count = 0U;
         std::size_t cached_start_pos = 0U;
         std::uint64_t kv_handle = 0ULL;
@@ -561,7 +586,9 @@ private:
 
             if (common > 0U) {
                 child->last_access_tick = tick;
-                result.kv_handle = child->kv_handle;
+                if (common == edge_len && child->is_registered_end) {
+                    result.kv_handle = child->kv_handle;
+                }
                 matched += common;
             }
             if (common < edge_len) break;
@@ -593,8 +620,13 @@ private:
                                   std::size_t& effective_hkvd,
                                   std::size_t& total_recompute) const noexcept {
         boundary = std::min(len, config_.boundary_tokens_per_chunk);
-        const std::size_t raw_hkvd = static_cast<std::size_t>(
-            std::ceil(static_cast<double>(len) * config_.hkvd_recompute_ratio));
+        std::size_t raw_hkvd = 0U;
+        if (config_.hkvd_recompute_ratio >= 1.0) {
+            raw_hkvd = len;
+        } else if (config_.hkvd_recompute_ratio > 0.0) {
+            const double scaled = std::ceil(static_cast<double>(len) * config_.hkvd_recompute_ratio);
+            raw_hkvd = (scaled >= static_cast<double>(len)) ? len : static_cast<std::size_t>(scaled);
+        }
         total_recompute = std::min(len, causal_radix_cacheblend_sat_add(raw_hkvd, boundary));
         effective_hkvd = (total_recompute >= boundary) ? (total_recompute - boundary) : 0U;
     }
@@ -619,10 +651,12 @@ private:
         if (chunk_tokens.empty()) return;
         const std::size_t len = chunk_tokens.size();
         const std::uint64_t hash = causal_radix_cacheblend_hash_tokens(chunk_tokens);
+        const std::uint64_t hash2 = causal_radix_cacheblend_hash_tokens_secondary(chunk_tokens);
 
         if (allow_rag_lookup) {
             auto it = rag_index_.find(hash);
-            if (it != rag_index_.end() && it->second->token_count == len) {
+            if (it != rag_index_.end() && it->second->token_count == len &&
+                it->second->secondary_hash == hash2) {
                 rag_lru_.splice(rag_lru_.begin(), rag_lru_, it->second);
                 const RagChunkEntry& entry = *(it->second);
 
@@ -715,8 +749,9 @@ private:
         plan.speedup_vs_cacheblend_only = cb_d / eff_d;
 
         if (plan.total_tokens > plan.effective_compute_tokens) {
-            stats_.cumulative_tokens_saved +=
-                static_cast<std::uint64_t>(plan.total_tokens - plan.effective_compute_tokens);
+            stats_.cumulative_tokens_saved = causal_radix_cacheblend_sat_add(
+                stats_.cumulative_tokens_saved,
+                static_cast<std::uint64_t>(plan.total_tokens - plan.effective_compute_tokens));
         }
     }
 

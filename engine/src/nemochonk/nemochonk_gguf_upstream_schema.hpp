@@ -382,9 +382,9 @@ inline void validate_exact_u32_kv(const GgufReader& reader,
   }
 }
 
-inline std::optional<float> get_f32_or_f64(const GgufValue& kv) noexcept {
-  if (auto f = kv.as_f32()) return *f;
-  if (auto d = kv.as_f64()) return static_cast<float>(*d);
+inline std::optional<double> get_f32_or_f64(const GgufValue& kv) noexcept {
+  if (auto f = kv.as_f32()) return static_cast<double>(*f);
+  if (auto d = kv.as_f64()) return *d;
   return std::nullopt;
 }
 
@@ -534,7 +534,9 @@ inline UpstreamValidationResult validate_upstream_nemochonk_gguf(
     if (const auto val = hh->as_u64_widening(); !val) {
       res.errors.emplace_back("nemochonk.ssm.householder_count must be an unsigned integer");
     } else {
-      res.ssm_householder_count = static_cast<uint32_t>(*val);
+      if (*val <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        res.ssm_householder_count = static_cast<uint32_t>(*val);
+      }
       if (*val != static_cast<uint64_t>(kUpstreamSsmHouseholderCount)) {
         res.errors.push_back("invalid nemochonk.ssm.householder_count " + std::to_string(*val) +
                              " (expected 3)");
@@ -546,7 +548,7 @@ inline UpstreamValidationResult validate_upstream_nemochonk_gguf(
 
   if (const GgufValue* dm = reader.get_kv(kKeySsmDecayMin)) {
     const auto val = detail::get_f32_or_f64(*dm);
-    if (!val || !std::isfinite(*val) || *val < 0.0f || *val >= 1.0f) {
+    if (!val || !std::isfinite(*val) || *val < 0.0 || *val >= 1.0) {
       res.errors.emplace_back("invalid nemochonk.ssm.decay_min (expected finite float in [0, 1))");
     }
   } else if (req) {
@@ -575,7 +577,8 @@ inline UpstreamValidationResult validate_upstream_nemochonk_gguf(
   if (const GgufValue* ews = reader.get_kv(kKeyExpertWeightsScale)) {
     const auto val = detail::get_f32_or_f64(*ews);
     if (!val || !std::isfinite(*val) ||
-        std::fabs(*val - kUpstreamExpertWeightsScale) > kUpstreamExpertWeightsScaleTol) {
+        std::fabs(*val - static_cast<double>(kUpstreamExpertWeightsScale)) >
+            static_cast<double>(kUpstreamExpertWeightsScaleTol)) {
       res.errors.emplace_back("invalid nemochonk.expert_weights_scale (expected ~3.16)");
     }
   } else if (req) {
@@ -612,12 +615,13 @@ inline UpstreamValidationResult validate_upstream_nemochonk_gguf(
       if (options.reject_unknown_tensors) res.errors.push_back("unrecognized upstream tensor name: " + t.name);
       continue;
     }
+    if (m.block_id && *m.block_id > kUpstreamBuiltinMtpBlockId) {
+      res.errors.push_back("tensor block index exceeds upstream max blk.40: " + t.name);
+      continue;
+    }
     ++res.matched_tensor_count;
-    if (m.block_id) {
-      if (*m.block_id > kUpstreamBuiltinMtpBlockId) {
-        res.errors.push_back("tensor block index exceeds upstream max blk.40: " + t.name);
-      }
-      if (*m.block_id == kUpstreamBuiltinMtpBlockId) res.has_any_blk40_tensor = true;
+    if (m.block_id && *m.block_id == kUpstreamBuiltinMtpBlockId) {
+      res.has_any_blk40_tensor = true;
     }
     if (m.kind == UpstreamTensorKind::MtpNextn) found_mtp_nextn.insert(m.suffix);
     if (m.is_routed_expert) {

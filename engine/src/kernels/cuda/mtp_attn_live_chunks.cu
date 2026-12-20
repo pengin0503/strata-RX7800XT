@@ -80,6 +80,12 @@ void launch_mtp_attn_live_chunks(const float* q, const QsaAttnPools& pools, cons
                                  const int32_t* step, const QsaShapes& s, float scale,
                                  float* part_acc, float* part_m, float* part_l,
                                  int n_chunks, int groups, int kv_mode, bool nt_kv, void* stream) {
+    if (!q || !pools.page_table || !ids || !step || !part_acc || !part_m || !part_l ||
+        groups <= 0 || s.n_head_kv <= 0 || s.n_head_kv > 65535 || s.page_size <= 0 ||
+        n_chunks <= 0 || kv_mode < 0 || kv_mode > 4) {
+        std::fprintf(stderr, "launch_mtp_attn_live_chunks: invalid arguments\n");
+        std::exit(1);
+    }
     const dim3 grid((unsigned) groups, (unsigned) s.n_head_kv, 1);
     auto launch = [&](auto tag) {
         constexpr int M = decltype(tag)::value;
@@ -93,6 +99,11 @@ void launch_mtp_attn_live_chunks(const float* q, const QsaAttnPools& pools, cons
         case 2: launch(std::integral_constant<int, 2>{}); break;
         case 1: launch(std::integral_constant<int, 1>{}); break;
         default: launch(std::integral_constant<int, 0>{}); break;
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "launch_mtp_attn_live_chunks: %s\n", cudaGetErrorString(e));
+        std::exit(1);
     }
 }
 }  // namespace strata::kernels

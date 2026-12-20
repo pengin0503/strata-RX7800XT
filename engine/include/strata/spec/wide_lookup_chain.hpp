@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
 #include <cstdint>
 
 namespace strata::spec {
@@ -11,7 +12,7 @@ inline constexpr int kLegacyLookupChain = 7;
 
 inline constexpr int lookup_chain_budget(int requested, int prefix, int room, bool wide) noexcept {
     if (requested <= 0 || prefix < 1 || room <= prefix) return 0;
-    return std::min(wide ? requested : std::min(requested, kLegacyLookupChain), room - prefix);
+    return (std::min)(wide ? requested : (std::min)(requested, kLegacyLookupChain), room - prefix);
 }
 
 struct WideLookupChainUse {
@@ -25,11 +26,16 @@ struct WideLookupChainUse {
     // committed prefix. A wider graph, a filler, or a rejected tail is not
     // evidence that any extra token was accepted.
     void record(int prefix, int continuation, int kept) noexcept {
-        if (continuation <= kLegacyLookupChain) return;
+        if (prefix < 0 || continuation <= kLegacyLookupChain) return;
         ++windows;
-        max_width = std::max(max_width, prefix + continuation);
-        offered_beyond_legacy += continuation - kLegacyLookupChain;
-        committed_beyond_legacy += std::clamp(kept - prefix - kLegacyLookupChain, 0, continuation - kLegacyLookupChain);
+        const int64_t width64 = static_cast<int64_t>(prefix) + static_cast<int64_t>(continuation);
+        const int clamped_width = static_cast<int>(
+            (std::min)(width64, static_cast<int64_t>((std::numeric_limits<int>::max)())));
+        max_width = (std::max)(max_width, clamped_width);
+        const int64_t extra = static_cast<int64_t>(continuation) - kLegacyLookupChain;
+        offered_beyond_legacy += extra;
+        const int64_t kept_extra = static_cast<int64_t>(kept) - static_cast<int64_t>(prefix) - kLegacyLookupChain;
+        committed_beyond_legacy += std::clamp(kept_extra, int64_t{0}, extra);
     }
 };
 

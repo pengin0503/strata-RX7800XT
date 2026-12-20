@@ -18,6 +18,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 
@@ -32,10 +34,13 @@ inline bool pipe_adapt_auto(const char* value) { return value != nullptr && std:
 /// STRATA_PIPE_ADAPT_EVERY's value -> the interval in group windows; 0 (off: the pipelined path adapts nothing, as before)
 /// when unset, empty, not a number, 0 or negative.  `auto`: the interval it starts from.
 inline int pipe_adapt_every(const char* value) {
-    if (value == nullptr) return 0;
+    if (value == nullptr || value[0] == '\0') return 0;
     if (pipe_adapt_auto(value)) return kPipeAdaptStart;
-    const int n = std::atoi(value);
-    return n > 0 ? n : 0;
+    char* end = nullptr;
+    errno = 0;
+    const long n = std::strtol(value, &end, 10);
+    if (end == value || errno == ERANGE || n <= 0 || n > INT_MAX) return 0;
+    return static_cast<int>(n);
 }
 
 /// An opt-in switch of the slot read (STRATA_SLOT_READ, STRATA_SLOT_READ_WIDE, STRATA_SLOT_READ_AHEAD): on only when set to something
@@ -54,8 +59,10 @@ inline bool slot_read_ahead_on(const char* slot_read, const char* wide, const ch
 /// twice the interval, up to kPipeAdaptMax.  In between it stays.
 inline int pipe_adapt_next(int every, long long swaps, int cap) {
     if (every <= 0 || cap <= 0) return every;
-    if (swaps * 4 >= (long long) cap * 3) return std::max(kPipeAdaptMin, every / 2);
-    if (swaps * 4 <= (long long) cap) return std::min(kPipeAdaptMax, every * 2);
+    if (swaps >= ((long long) cap * 3 + 3) / 4) return (std::max)(kPipeAdaptMin, every / 2);
+    if (swaps <= (long long) cap / 4) {
+        return every >= kPipeAdaptMax / 2 ? kPipeAdaptMax : (std::min)(kPipeAdaptMax, every * 2);
+    }
     return every;
 }
 
@@ -72,7 +79,7 @@ struct PipeAdapt {
 
 /// A round is due: the loop starts no new group, and runs the round once nothing is in flight.
 inline bool pipe_adapt_due(const PipeAdapt& p) {
-    return p.every > 0 && p.tier_on && !p.async_tier && !p.prompt_read && !p.swaps_pending && p.windows - p.last >= p.every;
+    return p.every > 0 && p.tier_on && !p.async_tier && !p.prompt_read && !p.swaps_pending && p.windows >= p.last && (p.windows - p.last) >= p.every;
 }
 
 /// What kept `auto` from pipelining.
@@ -114,7 +121,7 @@ inline bool nv_serial_wanted(const char* env_value, bool defaults_026) {
 inline int auto_groups(int later_stages, int batch) {
     int best = 1;
     if (later_stages <= 0) return best;
-    for (int d = 2; d <= later_stages + 1 && d <= batch; ++d)
+    for (int d = 2; d <= batch && d - 1 <= later_stages; ++d)
         if (batch % d == 0) best = d;
     return best;
 }

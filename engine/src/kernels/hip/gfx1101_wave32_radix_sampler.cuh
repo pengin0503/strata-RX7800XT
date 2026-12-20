@@ -6,7 +6,7 @@
 // engine/src/kernels/hip/gfx1101_wave32_radix_sampler.cuh
 // Shared GPU-Resident AMD RDNA3 (gfx1101 / RX 7800 XT / Wave32) Radix-Select
 // Top-P / Min-P / Top-K Sampler for BOTH:
-//   - Mistral 5 NemoChonk-Nano-95B-A7B (vocab = 131,072; defaults: temp=1.0, top_p=1.0, min_p=0.005)
+//   - Mistral 5 NemoChonk-Nano-95B-A7B (vocab = 262,144; defaults: temp=1.0, top_p=1.0, min_p=0.005)
 //   - Qwen4 (vocab = 151,936 and vocab = 248,320; full temp / top_p / top_k / min_p)
 //
 // Zero-PCIe-Roundtrip Architecture:
@@ -38,6 +38,10 @@
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32,
+              "gfx1101_wave32_radix_sampler.cuh requires Wave32 compilation");
+#endif
 #define STRATA_SAMPLER_HD __host__ __device__ __forceinline__
 #define STRATA_SAMPLER_D  __device__ __forceinline__
 #else
@@ -438,9 +442,8 @@ STRATA_SAMPLER_D int32_t wave32_dpp_min_i32(int32_t v) noexcept {
 }
 
 #if defined(__HIP_DEVICE_COMPILE__)
-STRATA_SAMPLER_D void lds_atomic_add_f64(double* addr, double val) noexcept {
-    unsigned long long* ull_addr = reinterpret_cast<unsigned long long*>(addr);
-    unsigned long long old_bits = *ull_addr;
+STRATA_SAMPLER_D void lds_atomic_add_f64(unsigned long long* ull_addr, double val) noexcept {
+    unsigned long long old_bits = atomicCAS(ull_addr, 0ULL, 0ULL);
     unsigned long long assumed = 0ULL;
     do {
         assumed = old_bits;
@@ -492,7 +495,7 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
     // All __shared__ arrays are strictly 16-byte aligned (TheRock#10272 safe).
     // Total LDS footprint: ~3.6 KiB (well below 32 KiB single-buffer sweetspot).
     __shared__ __align__(16) uint32_t sh_bin_count[kRadixBins];
-    __shared__ __align__(16) double   sh_bin_mass[kRadixBins];
+    __shared__ __align__(16) unsigned long long sh_bin_mass_bits[kRadixBins];
     __shared__ __align__(16) float    sh_wave_max[kWavesPerBlock];
     __shared__ __align__(16) int32_t  sh_wave_idx[kWavesPerBlock];
     __shared__ __align__(16) double   sh_wave_sum[kWavesPerBlock];
@@ -868,7 +871,7 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
                 (pass == 0) ? 0u : (0xFFFFFFFFu << static_cast<uint32_t>(32 - pass * 8));
 
             sh_bin_count[tid] = 0u;
-            sh_bin_mass[tid]  = 0.0;
+            sh_bin_mass_bits[tid] = 0ULL;
             __syncthreads();
 
             for (int32_t base = 0; base < V; base += kBlockThreads) {
@@ -879,7 +882,7 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
                     if ((key & prefix_mask) == prefix_key) {
                         const uint32_t bin = (key >> shift) & 0xFFu;
                         atomicAdd(&sh_bin_count[bin], 1u);
-                        detail::lds_atomic_add_f64(&sh_bin_mass[bin], w);
+                        detail::lds_atomic_add_f64(&sh_bin_mass_bits[bin], w);
                     }
                 }
             }
@@ -894,7 +897,7 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
                     if (sh_bin_count[b] > 0u) {
                         last_nonempty = static_cast<uint32_t>(b);
                     }
-                    const double bm = sh_bin_mass[b];
+                    const double bm = __longlong_as_double(static_cast<long long>(sh_bin_mass_bits[b]));
                     if (sh_bin_count[b] > 0u && (cum_mass + bm >= remaining_mass)) {
                         chosen_bin = static_cast<uint32_t>(b);
                         remaining_mass -= cum_mass;
@@ -1024,7 +1027,7 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
         if (lane == 0) {
             sh_wave_sum[warp] = wave_total;
         }
-        sh_bin_mass[tid] = w;  // Reuse 256-slot FP64 LDS buffer for exact lane scan
+        sh_bin_mass_bits[tid] = static_cast<unsigned long long>(__double_as_longlong(w));  // Reuse 256-slot FP64 LDS buffer for exact lane scan
         __syncthreads();
 
         if (tid == 0) {
@@ -1038,7 +1041,7 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
                 const int32_t lim = ((base + kBlockThreads) < V) ? kBlockThreads : (V - base);
                 int32_t last_nz = -1;
                 for (int32_t t = 0; t < lim; ++t) {
-                    const double wt = sh_bin_mass[t];
+                    const double wt = __longlong_as_double(static_cast<long long>(sh_bin_mass_bits[t]));
                     if (wt > 0.0) {
                         last_nz = base + t;
                         sh_scalar_u32[11] = static_cast<uint32_t>(base + t);
@@ -1057,7 +1060,7 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
             } else if (chunk_sum > 0.0) {
                 const int32_t lim = ((base + kBlockThreads) < V) ? kBlockThreads : (V - base);
                 for (int32_t t = lim - 1; t >= 0; --t) {
-                    if (sh_bin_mass[t] > 0.0) {
+                    if (__longlong_as_double(static_cast<long long>(sh_bin_mass_bits[t])) > 0.0) {
                         sh_scalar_u32[11] = static_cast<uint32_t>(base + t);
                         break;
                     }

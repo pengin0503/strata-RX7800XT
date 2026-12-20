@@ -18,12 +18,16 @@
 #endif
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
+#if !defined(_WIN32)
+#include <sys/types.h>
+#endif
 
 namespace strata::common {
 
@@ -106,7 +110,7 @@ inline constexpr uint64_t min_bytes_for_gguf_value_type(GgufValueType t) noexcep
     case GgufValueType::Array:   // minimum 4-byte elem_type + 8-byte count
       return 12ULL;
   }
-  return 1ULL;
+  return 0ULL;
 }
 
 struct GgufHeader {
@@ -156,8 +160,27 @@ class GgufCursor {
       return false;
     }
     if (n > 0U) {
-      if (!dst || !file_ || std::fread(dst, 1U, n, file_) != n) {
-        if (err) *err = "short read from GGUF file";
+      if (!dst || !file_) {
+        if (err) *err = "null buffer or GGUF file handle";
+        return false;
+      }
+      const int saved_errno = errno;
+      errno = 0;
+      const size_t got = std::fread(dst, 1U, n, file_);
+      const int read_errno = errno;
+      errno = saved_errno;
+      if (got != n) {
+        pos_ += static_cast<uint64_t>(got);
+        if (err) {
+          if (std::feof(file_)) {
+            *err = "unexpected EOF while reading GGUF file";
+          } else if (std::ferror(file_)) {
+            *err = "I/O error while reading GGUF file (errno=" +
+                   std::to_string(read_errno) + ")";
+          } else {
+            *err = "short read from GGUF file";
+          }
+        }
         return false;
       }
     }
@@ -171,20 +194,34 @@ class GgufCursor {
       return false;
     }
     if (n == 0ULL) return true;
+    if (!file_) {
+      if (err) *err = "null GGUF file handle";
+      return false;
+    }
+    const int saved_errno = errno;
+    errno = 0;
 #if defined(_WIN32)
-    if (!file_ || n > static_cast<uint64_t>(std::numeric_limits<long long>::max())) {
+    if (n > static_cast<uint64_t>(std::numeric_limits<long long>::max())) {
+      errno = saved_errno;
       if (err) *err = "GGUF skip offset exceeds long long range";
       return false;
     }
-    if (_fseeki64(file_, static_cast<long long>(n), SEEK_CUR) != 0) {
+    const int seek_rc = _fseeki64(file_, static_cast<long long>(n), SEEK_CUR);
 #else
-    if (!file_ || n > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+    if (n > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+      errno = saved_errno;
       if (err) *err = "GGUF skip offset exceeds off_t range";
       return false;
     }
-    if (::fseeko(file_, static_cast<off_t>(n), SEEK_CUR) != 0) {
+    const int seek_rc = ::fseeko(file_, static_cast<off_t>(n), SEEK_CUR);
 #endif
-      if (err) *err = "failed to seek forward in GGUF file";
+    const int seek_errno = errno;
+    errno = saved_errno;
+    if (seek_rc != 0) {
+      if (err) {
+        *err = "failed to seek forward in GGUF file (errno=" +
+               std::to_string(seek_errno) + ")";
+      }
       return false;
     }
     pos_ += n;
@@ -317,6 +354,7 @@ class GgufCursor {
       if (err) *err = "GGUF string length exceeds addressable size_t";
       return false;
     }
+    const uint64_t prev_kv_bytes_used = kv_bytes_used_;
     if (charge_kv_budget) {
       uint64_t billed_bytes = 0ULL;
       if (!checked_add_u64(len, 8ULL, billed_bytes) || !charge_kv_bytes(billed_bytes, err)) {
@@ -326,6 +364,7 @@ class GgufCursor {
     }
     out.assign(static_cast<size_t>(len), '\0');
     if (len > 0ULL && !read_bytes(out.data(), static_cast<size_t>(len), err)) {
+      kv_bytes_used_ = prev_kv_bytes_used;
       out.clear();
       return false;
     }
@@ -335,7 +374,7 @@ class GgufCursor {
   bool skip_value(uint32_t vtype,
                   uint32_t depth = 0U,
                   std::string* err = nullptr) {
-    if (depth > limits_.max_array_depth) {
+    if (depth >= limits_.max_array_depth) {
       if (err) *err = "GGUF array nesting depth exceeds safety limit";
       return false;
     }

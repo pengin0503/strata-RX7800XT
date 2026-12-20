@@ -558,13 +558,14 @@ void dequant_iq1_m(const block_iq1_m* STRATA_RESTRICT x, float* STRATA_RESTRICT 
 
     float delta[4];
     uint16_t idx[4];
-    iq1m_scale_t scale;
 
     for (int64_t i = 0; i < nb; ++i) {
         uint16_t sc[4];
         std::memcpy(sc, x[i].scales, sizeof(sc));
-        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
-        const float d = fp16_to_fp32(scale.f16);
+        const uint16_t scale_u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+        ggml_half scale_f16{};
+        std::memcpy(&scale_f16, &scale_u16, sizeof(scale_f16));
+        const float d = fp16_to_fp32(scale_f16);
 
         const uint8_t* qs = x[i].qs;
         const uint8_t* qh = x[i].qh;

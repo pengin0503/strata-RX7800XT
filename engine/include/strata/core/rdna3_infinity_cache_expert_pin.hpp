@@ -140,13 +140,13 @@ class Rdna3InfinityCacheExpertPinPlanner {
 public:
     explicit Rdna3InfinityCacheExpertPinPlanner(Rdna3MallConfig config = Rdna3MallConfig{}) noexcept
         : config_(config) {
-        const uint64_t hard_cap = std::min(config_.total_mall_bytes, kRx7800XtSafeMallPinCapBytes);
+        const uint64_t hard_cap = (std::min)(config_.total_mall_bytes, kRx7800XtSafeMallPinCapBytes);
         if (config_.safe_pin_budget_bytes > hard_cap) {
             config_.safe_pin_budget_bytes = hard_cap;
         }
         constexpr uint64_t kDisplayVramCapMiB = 15360ULL;
         if (config_.safe_hip_vram_cap_mib == 0u || config_.safe_hip_vram_cap_mib > kDisplayVramCapMiB) {
-            config_.safe_hip_vram_cap_mib = std::min(kRx7800XtSafeHipVramCapMiB, kDisplayVramCapMiB);
+            config_.safe_hip_vram_cap_mib = (std::min)(kRx7800XtSafeHipVramCapMiB, kDisplayVramCapMiB);
         }
     }
 
@@ -163,8 +163,12 @@ public:
         summary.total_mall_bytes = config_.total_mall_bytes;
         summary.mall_pin_budget_bytes = config_.safe_pin_budget_bytes;
         summary.reserved_activation_kv_bytes = config_.total_mall_bytes - config_.safe_pin_budget_bytes;
-        summary.baseline_gddr6_bw_gbs = config_.gddr6_bandwidth_gbs;
-        summary.effective_aggregate_bw_gbs = config_.gddr6_bandwidth_gbs;
+        const double safe_gddr6_bw =
+            (std::isfinite(config_.gddr6_bandwidth_gbs) && config_.gddr6_bandwidth_gbs > 0.0)
+                ? config_.gddr6_bandwidth_gbs
+                : kRx7800XtGddr6BandwidthGBs;
+        summary.baseline_gddr6_bw_gbs = safe_gddr6_bw;
+        summary.effective_aggregate_bw_gbs = safe_gddr6_bw;
         summary.assignments.resize(tensors.size());
 
         auto make_assignment = [](const MallTensorDescriptor& t, MallCachePolicy policy, bool pinned) {
@@ -274,7 +278,7 @@ public:
             const auto& t = tensors[idx];
             const double expected_read = static_cast<double>(st.size_bytes) * st.prob;
             total_read_bytes += expected_read;
-            const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+            const uint64_t max_u64 = (std::numeric_limits<uint64_t>::max)();
             summary.bypassed_bytes = (t.size_bytes > max_u64 - summary.bypassed_bytes)
                                          ? max_u64
                                          : (summary.bypassed_bytes + t.size_bytes);

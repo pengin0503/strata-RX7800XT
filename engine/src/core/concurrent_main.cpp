@@ -19,7 +19,9 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -63,10 +65,23 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
+        auto parse_pos_int = [](const char* s, int lo, int hi, int& out) -> bool {
+            if (!s || *s == '\0') return false;
+            errno = 0;
+            char* end = nullptr;
+            const long v = std::strtol(s, &end, 10);
+            if (errno != 0 || end == s || *end != '\0' || v < lo || v > hi) return false;
+            out = static_cast<int>(v);
+            return true;
+        };
         if (a == "--file") path = val();
-        else if (a == "--experts") experts = std::atoi(val());
-        else if (a == "--cpu-threads") cpu_threads = std::atoi(val());
-        else if (a == "--gpu-roles") gpu_roles = std::atoi(val());
+        else if (a == "--experts") {
+            if (!parse_pos_int(val(), 1, 1000000, experts)) { std::fprintf(stderr, "--experts must be in 1..1000000\n"); return 2; }
+        } else if (a == "--cpu-threads") {
+            if (!parse_pos_int(val(), 1, 1024, cpu_threads)) { std::fprintf(stderr, "--cpu-threads must be in 1..1024\n"); return 2; }
+        } else if (a == "--gpu-roles") {
+            if (!parse_pos_int(val(), 1, 10000000, gpu_roles)) { std::fprintf(stderr, "--gpu-roles must be in 1..10000000\n"); return 2; }
+        }
         else {
             std::fprintf(stderr, "usage: strata-concurrent --file experts.bin [--experts N] "
                                  "[--cpu-threads N] [--gpu-roles N]\n");
@@ -83,6 +98,11 @@ int main(int argc, char** argv) {
     const uint64_t role_codes = (uint64_t) n_out * n_in / 4;
     const uint64_t plane_bytes = role_codes;      // the CPU loop reads the same planes
 
+    int dev_count = 0;
+    if (const cudaError_t de = cudaGetDeviceCount(&dev_count); de != cudaSuccess || dev_count <= 0) {
+        std::fprintf(stderr, "no usable GPU device: %s\n", cudaGetErrorString(de));
+        return 1;
+    }
     strata::core::PinnedArena arena((uint64_t) experts * role_codes);
     if (!arena.valid()) { std::fprintf(stderr, "arena allocation failed\n"); return 1; }
     {
@@ -90,8 +110,9 @@ int main(int argc, char** argv) {
         if (!f) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); return 1; }
         for (int i = 0; i < experts; ++i) {
             f.seekg((std::streamoff) i * 1382400LL);
+            if (!f) { std::fprintf(stderr, "seek failed on expert %d\n", i); return 1; }
             f.read((char*) arena.data() + (uint64_t) i * role_codes, (std::streamsize) role_codes);
-            if ((uint64_t) f.gcount() != role_codes) { std::fprintf(stderr, "short read\n"); return 1; }
+            if (!f || (uint64_t) f.gcount() != role_codes) { std::fprintf(stderr, "short read on expert %d\n", i); return 1; }
         }
     }
     std::printf("arena %.2f GiB pinned; %d CPU threads; %d GPU roles\n",
@@ -154,6 +175,7 @@ int main(int argc, char** argv) {
             check(cudaStreamWaitEvent(s_comp, ev_copy[cur], 0), "wait copy");
             strata::kernels::s_gemv_split_async(d_x, buf[cur], d_scales, nullptr, d_y, n_in, n_out, form, 32,
                                                 (void*) s_comp);
+            check(cudaGetLastError(), "gemv launch");
             check(cudaEventRecord(ev_comp[cur], s_comp), "comp event");
         }
         check(cudaStreamSynchronize(s_comp), "sync comp");

@@ -164,9 +164,13 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
         auto& slot = hc_req8_scratch_table().slots[dev];
         scratch_lock = std::unique_lock<std::mutex>(slot.mu);
         if (w->elements > slot.cap) {
+            if (w->elements > std::numeric_limits<size_t>::max() / 2u) {
+                err = "prefill: the STRATA_HC_REQ8 scratch size overflow";
+                return false;
+            }
             if (slot.ptr) {
                 pf_sync_stream_or_device(sync_stream);
-                cudaFree(slot.ptr);
+                (void) cudaFree(slot.ptr);
                 slot.ptr = nullptr;
                 slot.cap = 0;
             }
@@ -207,6 +211,9 @@ const char* const kPeNames[kPeCount] = {"idle", "moe in", "moe gemm", "moe out"}
 template <int kCount, bool kDedupeRepeats = false, bool kPeerDevice = false>
 class PrefillEventTimer {
 public:
+    PrefillEventTimer() = default;
+    PrefillEventTimer(const PrefillEventTimer&) = delete;
+    PrefillEventTimer& operator=(const PrefillEventTimer&) = delete;
     bool on = env_cfg::prefill_timing();
     int dev = -1;
     std::vector<cudaEvent_t> ev;
@@ -231,7 +238,7 @@ public:
             ph.push_back(0);
         }
         ph[used] = phase;
-        cudaEventRecord(ev[used], s);
+        if (cudaEventRecord(ev[used], s) != cudaSuccess) return;
         ++used;
     }
 
@@ -376,9 +383,10 @@ bool try_batched_embed_gather(ImplT& m, const core::ModelGeometry& g, const int6
         (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
          (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
         batched = false;
+    if (batched && (size_t) T > m.tok_host.size()) batched = false;
     for (int64_t t = 0; batched && t < T; ++t) {
         const int64_t tok = tokens[c0 + t];
-        if ((embd_rows && embd_rows[p0 + t]) || tok < 0 || (wemb && tok >= wemb->ne1)) batched = false;
+        if ((embd_rows && embd_rows[p0 + t]) || tok < 0 || tok > INT32_MAX || (wemb && tok >= wemb->ne1)) batched = false;
         else m.tok_host[(size_t) t] = (int32_t) tok;
     }
     if (batched) {
@@ -504,6 +512,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     if (T <= 0) return true;
     const GdnRunEnv fallback_env = gdn_env ? GdnRunEnv{} : GdnRunEnv::load();
     const GdnRunEnv& ge = gdn_env ? *gdn_env : fallback_env;
+    if (gdn_index < gdn_ord0) { err = "prefill GDN: invalid layer ordinal"; return false; }
     pt.mark(kPfGdn, cs);
     float* state = gdn_state_base + (size_t) (gdn_index - gdn_ord0) * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
@@ -808,7 +817,7 @@ bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernel
 #endif
             if (!tensor && !pattn)
                 for (int64_t sub = 0; sub < span.rows; sub += m.attn_batch) {
-                    const int64_t nr = std::min(m.attn_batch, span.rows - sub);
+                    const int64_t nr = (std::min)(m.attn_batch, span.rows - sub);
                     qsa_decode_attn_batch(q + sub * kQW, pools, ids + sub * m.cap, steps + sub * kStepCount,
                                           m.cap, s, m.attn_scratch, out + sub * kQW, nr, cs);
                 }
@@ -968,8 +977,14 @@ struct KvaTap {
             return false;
         }
         if (T == 0) return true;
-        host.resize((size_t) T * D);
-        if (cudaMemcpyAsync(host.data(), R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+        if (T > std::numeric_limits<int64_t>::max() / D ||
+            (uint64_t) (T * D) > std::numeric_limits<size_t>::max() / 4u) {
+            err = "kva capture: buffer size overflow";
+            return false;
+        }
+        const size_t n = (size_t) (T * D);
+        host.resize(n);
+        if (cudaMemcpyAsync(host.data(), R, n * 4u, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
             pf_sync_stream_fast((hipStream_t) cs) != hipSuccess) {
             err = "kva capture: the residual copy failed";
             return false;
@@ -998,7 +1013,10 @@ struct KvaTap {
                 return false;
             }
         }
-        std::fflush(p);
+        if (std::fflush(p) != 0) {
+            err = "kva capture: flush failed for " + path(layer);
+            return false;
+        }
         next_pos[(size_t) layer] = p0 + T;
         return true;
     }
@@ -1013,8 +1031,15 @@ struct KvaTap {
             if (p == nullptr) { err = "kva oracle: cannot read " + path(layer); return false; }
         }
         if (T == 0) return true;
-        const int64_t n = T * D;
         const int64_t esz = fp32 ? 4 : 2;
+        if (T > std::numeric_limits<int64_t>::max() / D ||
+            (uint64_t) (T * D) > std::numeric_limits<size_t>::max() / 4u ||
+            p0 > std::numeric_limits<int64_t>::max() / D ||
+            (p0 * D) > std::numeric_limits<int64_t>::max() / esz) {
+            err = "kva oracle: offset or buffer size overflow";
+            return false;
+        }
+        const int64_t n = T * D;
         const long long off = (long long) ((int64_t) p0 * D * esz);
 #if defined(_WIN32)
         const bool seek_ok = _fseeki64(p, off, SEEK_SET) == 0;

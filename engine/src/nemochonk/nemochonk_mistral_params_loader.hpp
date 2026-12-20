@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -183,8 +184,10 @@ inline bool read_optional_f32(const detail::JsonValue& obj,
   const auto* v = obj.find(key);
   if (!v) return false;
   double parsed = 0.0;
-  if (!v->as_f64(parsed) || !std::isfinite(parsed)) {
-    errors.push_back(std::string(context) + ": field '" + key + "' must be a finite number");
+  if (!v->as_f64(parsed) || !std::isfinite(parsed) ||
+      std::fabs(parsed) > static_cast<double>(std::numeric_limits<float>::max()) ||
+      !std::isfinite(static_cast<float>(parsed))) {
+    errors.push_back(std::string(context) + ": field '" + key + "' must be a finite float32 number");
     return false;
   }
   out = static_cast<float>(parsed);
@@ -271,7 +274,10 @@ inline MistralParamsLoadResult parse_and_validate_mistral_params_95b(std::string
   mistral_loader_detail::read_required_u32(root, "vocab_size", p.vocab_size, res.errors, "params.json");
 
   mistral_loader_detail::read_optional_u32(root, "hidden_dim", p.hidden_dim, res.errors, "params.json");
-  mistral_loader_detail::read_optional_f32(root, "rope_theta", p.rope_theta, res.errors, "params.json");
+  if (mistral_loader_detail::read_optional_f32(root, "rope_theta", p.rope_theta, res.errors, "params.json") &&
+      p.rope_theta <= 0.0f) {
+    res.errors.push_back("params.json: 'rope_theta' must be > 0");
+  }
   mistral_loader_detail::read_optional_u32(
       root, "max_position_embeddings", p.max_position_embeddings, res.errors, "params.json");
 
@@ -352,8 +358,11 @@ inline MistralParamsLoadResult parse_and_validate_mistral_params_95b(std::string
 
     mistral_loader_detail::read_optional_u32(
         *moe_v, "expert_hidden_dim", p.moe.expert_hidden_dim, res.errors, "params.json.moe");
-    mistral_loader_detail::read_optional_f32(
-        *moe_v, "routed_scale", p.moe.routed_scale, res.errors, "params.json.moe");
+    if (mistral_loader_detail::read_optional_f32(
+            *moe_v, "routed_scale", p.moe.routed_scale, res.errors, "params.json.moe") &&
+        p.moe.routed_scale < 0.0f) {
+      res.errors.push_back("params.json.moe: 'routed_scale' must be >= 0");
+    }
   }
 
   // Wide residual block (required)
@@ -366,11 +375,14 @@ inline MistralParamsLoadResult parse_and_validate_mistral_params_95b(std::string
                                              p.wide_residual.hyper_connection_count,
                                              res.errors,
                                              "params.json.wide_residual");
-    mistral_loader_detail::read_optional_f32(*wr_v,
-                                             "retention_init",
-                                             p.wide_residual.retention_init,
-                                             res.errors,
-                                             "params.json.wide_residual");
+    if (mistral_loader_detail::read_optional_f32(*wr_v,
+                                                 "retention_init",
+                                                 p.wide_residual.retention_init,
+                                                 res.errors,
+                                                 "params.json.wide_residual") &&
+        (p.wide_residual.retention_init < 0.0f || p.wide_residual.retention_init > 1.0f)) {
+      res.errors.push_back("params.json.wide_residual: 'retention_init' must be in [0, 1]");
+    }
   }
 
   // GDP block (required)
@@ -792,16 +804,21 @@ inline ConsolidatedIndexPlan parse_consolidated_index_95b(
     }
   } else {
     plan.exact_tensor_size_accounting = false;
+    if (opts.zero_ssd_budget_bytes > 0ULL && plan.declared_total_size_bytes == 0ULL) {
+      plan.errors.push_back(
+          "cannot verify 0-SSD RAM budget: missing metadata.total_size and per-tensor sizes");
+      return plan;
+    }
     if (opts.no_vision && has_declared_vision_bytes &&
         declared_vision_bytes <= plan.declared_total_size_bytes) {
       plan.skipped_vision_weight_bytes = declared_vision_bytes;
       plan.active_weight_bytes = plan.declared_total_size_bytes - declared_vision_bytes;
+    } else if (summed_vision_bytes > plan.declared_total_size_bytes) {
+      plan.errors.push_back("summed vision weight bytes exceed metadata.total_size");
+      return plan;
     } else {
       plan.skipped_vision_weight_bytes = summed_vision_bytes;
-      plan.active_weight_bytes =
-          (summed_vision_bytes <= plan.declared_total_size_bytes)
-              ? (plan.declared_total_size_bytes - summed_vision_bytes)
-              : plan.declared_total_size_bytes;
+      plan.active_weight_bytes = plan.declared_total_size_bytes - summed_vision_bytes;
     }
   }
 
@@ -950,6 +967,8 @@ inline TekkenV15LoadResult parse_and_validate_tekken_v15(std::string_view json_t
       bool found_think_close = false;
       bool found_inst_open = false;
       bool found_inst_close = false;
+      std::unordered_set<uint32_t> seen_special_ranks;
+      seen_special_ranks.reserve(st->arr_val.size());
       for (const auto& item : st->arr_val) {
         if (item.kind != detail::JsonValue::Kind::Object) {
           res.errors.push_back("tekken.json special_tokens entry must be an object");
@@ -961,6 +980,10 @@ inline TekkenV15LoadResult parse_and_validate_tekken_v15(std::string_view json_t
         if (!rank_v || !rank_v->as_u32(rank) ||
             (h.default_num_special_tokens > 0U && rank >= h.default_num_special_tokens)) {
           res.errors.push_back("tekken.json special_tokens entry has missing or out-of-bounds rank");
+          break;
+        }
+        if (!seen_special_ranks.insert(rank).second) {
+          res.errors.push_back("tekken.json special_tokens contains duplicate rank");
           break;
         }
         if (!tok_v || tok_v->kind != detail::JsonValue::Kind::String) {
@@ -986,6 +1009,8 @@ inline TekkenV15LoadResult parse_and_validate_tekken_v15(std::string_view json_t
     } else {
       h.vocab_array_count = vocab->arr_val.size();
       if (validate_vocab_entries) {
+        std::unordered_set<uint32_t> seen_vocab_ranks;
+        seen_vocab_ranks.reserve(vocab->arr_val.size());
         for (const auto& entry : vocab->arr_val) {
           if (entry.kind != detail::JsonValue::Kind::Object) {
             res.errors.push_back("tekken.json vocab entry must be an object");
@@ -997,6 +1022,10 @@ inline TekkenV15LoadResult parse_and_validate_tekken_v15(std::string_view json_t
           if (!rank_v || !rank_v->as_u32(rank) ||
               (h.default_vocab_size > 0U && rank >= h.default_vocab_size)) {
             res.errors.push_back("tekken.json vocab entry has missing or out-of-bounds rank");
+            break;
+          }
+          if (!seen_vocab_ranks.insert(rank).second) {
+            res.errors.push_back("tekken.json vocab contains duplicate rank");
             break;
           }
           if (!b64_v || b64_v->kind != detail::JsonValue::Kind::String) {

@@ -8,7 +8,7 @@
                             "prompt non-finite check readback")) return false;
             for (float v : h) {
                 out.count += !std::isfinite(v);
-                if (std::isfinite(v)) out.max_abs = std::max(out.max_abs, std::fabs(v));
+                if (std::isfinite(v)) out.max_abs = (std::max)(out.max_abs, std::fabs(v));
             }
             return true;
         };
@@ -28,8 +28,8 @@
         if (has_gdn) { std::fprintf(stderr, "; GDN state 0"); print_bad(gdn); }
         std::fprintf(stderr, "\n");
     }
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
-        err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+    if (const cudaError_t cst = cudaStreamSynchronize(m.cs); cst != cudaSuccess) {
+        err = std::string("prefill: ") + cudaGetErrorString(cst);
         return false;
     }
     // (PR #121) an expert copy that failed on the copy stream surfaces here, not in the next request
@@ -104,7 +104,7 @@
                              "waiting for each chunk %.0f ms, after each chunk (the draft layer, progress) %.0f ms, "
                              "PLE %.0f ms\n", host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple);
         if (pe.on) {
-            int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
+            int pd = 0; const bool have_pd = cudaGetDevice(&pd) == cudaSuccess; if (cudaSetDevice(pe.dev) == cudaSuccess) { (void) cudaStreamSynchronize(m.pp->s); pe.fold(); } if (have_pd) (void) cudaSetDevice(pd);
             std::string pl;
             for (int i = 0; i < kPeCount; ++i) {
                 std::snprintf(b, sizeof b, " %s %.0f", kPeNames[i], pe.ms[i]);

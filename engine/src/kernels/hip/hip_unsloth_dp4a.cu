@@ -494,7 +494,7 @@ void dispatch_mmvq_nc(unsigned blocks, hipStream_t s, int nc,
 template <int TY>
 void launch_dp4a_mmvq_ty(const uint8_t* W, std::size_t rb, const block_q8_1* X, float* Y,
                          int n_in, int n_out, int ncols, float gscale, hipStream_t s) {
-    const unsigned blocks = static_cast<unsigned>((n_out + 7) >> 3);
+    const unsigned blocks = static_cast<unsigned>((static_cast<int64_t>(n_out) + 7) >> 3);
     const int xs = n_in >> 5;
     bool use_dsy = false;
     if constexpr (TY == 12 || TY == 13) {
@@ -506,7 +506,7 @@ void launch_dp4a_mmvq_ty(const uint8_t* W, std::size_t rb, const block_q8_1* X, 
         const block_q8_1* xc = X + static_cast<std::size_t>(c0) * xs;
         float* yc = Y + static_cast<std::size_t>(c0) * n_out;
         if (nc == 1 && allow_r2) {
-            const unsigned r2_blocks = static_cast<unsigned>((n_out + 15) >> 4);
+            const unsigned r2_blocks = static_cast<unsigned>((static_cast<int64_t>(n_out) + 15) >> 4);
             if (use_dsy) hip_dp4a_mmvq_r2_kernel<TY, true><<<r2_blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale);
             else         hip_dp4a_mmvq_r2_kernel<TY, false><<<r2_blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale);
             continue;
@@ -816,7 +816,8 @@ bool hip_unsloth_exp8_gu_fused(const HipExpertLayout& L, const unsigned long lon
     // CRITICAL GUARD: Hadamard-folded down weights MUST NOT fuse SwiGLU+q8_1 directly without rotation!
     if (L.had_block != 0) return false;
     if (cap_groups <= 0 || L.n_embd <= 0 || (L.n_embd % 32) != 0 || L.n_ff <= 0 || (L.n_ff % 32) != 0) return false;
-    if (hip_quant_row_bytes(L.gu_type, L.n_embd) == 0u) return false;
+    const std::size_t gu_expected = hip_quant_row_bytes(L.gu_type, L.n_embd);
+    if (gu_expected == 0u || L.gu_row < gu_expected) return false;
     if (!grp_ptr || !grp_start || !n_groups || !ent_tok || !x_q8_1 || !h_q8_1) return false;
 
     const unsigned gy = static_cast<unsigned>(std::min<int64_t>(cap_groups, kMaxGridY));
@@ -858,7 +859,8 @@ bool hip_unsloth_down_lds(const HipExpertLayout& L, const unsigned long long* gr
                           const int32_t* ent_dst, int64_t cap_groups,
                           const void* h_q8_1, float* out, void* stream) {
     if (cap_groups <= 0 || L.n_embd <= 0 || L.n_ff <= 0 || (L.n_ff % 32) != 0) return false;
-    if (hip_quant_row_bytes(L.d_type, L.n_ff) == 0u) return false;
+    const std::size_t d_expected = hip_quant_row_bytes(L.d_type, L.n_ff);
+    if (d_expected == 0u || L.d_row < d_expected) return false;
     if (!grp_ptr || !grp_start || !n_groups || !ent_dst || !h_q8_1 || !out) return false;
 
     const unsigned gy = static_cast<unsigned>(std::min<int64_t>(cap_groups, kMaxGridY));

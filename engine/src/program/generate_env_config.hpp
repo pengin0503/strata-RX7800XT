@@ -35,30 +35,39 @@ inline bool is_eq1(const char* key) {
 
 inline int parse_int(const char* s, int def = 0) noexcept {
     if (s == nullptr || s[0] == '\0') return def;
+    const int saved_errno = errno;
     char* end = nullptr;
     errno = 0;
     const long v = std::strtol(s, &end, 10);
+    const int err = errno;
+    errno = saved_errno;
     if (end == s) return def;
     if (v > (std::numeric_limits<int>::max)()) return (std::numeric_limits<int>::max)();
     if (v < (std::numeric_limits<int>::min)()) return (std::numeric_limits<int>::min)();
-    if (errno == ERANGE) return v < 0 ? (std::numeric_limits<int>::min)() : (std::numeric_limits<int>::max)();
+    if (err == ERANGE) return v < 0 ? (std::numeric_limits<int>::min)() : (std::numeric_limits<int>::max)();
     return static_cast<int>(v);
 }
 
 inline int64_t parse_i64(const char* s, int64_t def = 0) noexcept {
     if (s == nullptr || s[0] == '\0') return def;
+    const int saved_errno = errno;
     char* end = nullptr;
     errno = 0;
     const long long v = std::strtoll(s, &end, 10);
+    const int err = errno;
+    errno = saved_errno;
     if (end == s) return def;
+    if (err == ERANGE) return v < 0 ? (std::numeric_limits<int64_t>::min)() : (std::numeric_limits<int64_t>::max)();
     return static_cast<int64_t>(v);
 }
 
 inline double parse_double(const char* s, double def = 0.0) noexcept {
     if (s == nullptr || s[0] == '\0') return def;
+    const int saved_errno = errno;
     char* end = nullptr;
     errno = 0;
     const double v = std::strtod(s, &end);
+    errno = saved_errno;
     if (end == s || !std::isfinite(v)) return def;
     return v;
 }
@@ -66,8 +75,8 @@ inline double parse_double(const char* s, double def = 0.0) noexcept {
 // ---- Dynamic STRATA_* environment helpers (evaluated freshly per call; zero static caching) ----
 
 inline bool env_is_set(const char* k) noexcept { return std::getenv(k) != nullptr; }
-inline bool env_eq1(const char* k) noexcept { const char* v = std::getenv(k); return v != nullptr && v[0] == '1'; }
-inline bool env_set_ne0(const char* k) noexcept { const char* v = std::getenv(k); return v != nullptr && v[0] != '0'; }
+inline bool env_eq1(const char* k) noexcept { return detail::is_eq1(k); }
+inline bool env_set_ne0(const char* k) noexcept { const char* v = std::getenv(k); return v != nullptr && v[0] != '\0' && v[0] != '0'; }
 inline bool env_set_nonempty_ne0(const char* k) noexcept { const char* v = std::getenv(k); return v != nullptr && v[0] != '\0' && v[0] != '0'; }
 inline bool env_default_on(const char* k) noexcept { const char* v = std::getenv(k); return v == nullptr || v[0] != '0'; }
 inline bool env_flag_nonzero(const char* k) noexcept { const char* v = std::getenv(k); return v != nullptr && parse_int(v, 0) != 0; }

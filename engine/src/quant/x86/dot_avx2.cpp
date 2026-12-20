@@ -10,6 +10,10 @@
 #include "../registry.hpp"
 #include "strata/quant/dot.hpp"
 
+#if !defined(_MSC_VER) && (!defined(__AVX2__) || !defined(__FMA__) || !defined(__F16C__))
+#error "dot_avx2.cpp needs AVX2, FMA, and F16C"
+#endif
+
 namespace strata::quant {
 namespace avx2 {
 
@@ -23,20 +27,19 @@ alignas(16) static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 
 
 #define STRATA_DOT1_GUARD(BLK)                             \
     if (s == nullptr) [[unlikely]] return;                 \
-    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] { \
+    if (n <= 0 || (n % (BLK)) != 0 || vx == nullptr || vy == nullptr) [[unlikely]] { \
         *s = 0.0f;                                         \
         return;                                            \
     }                                                      \
-    assert(n % (BLK) == 0);                                \
     const int nb = n / (BLK)
 
 #define STRATA_DOTX4_GUARD(BLK, ROW_T)                     \
     if (out == nullptr) [[unlikely]] return;               \
-    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] { \
+    if (n <= 0 || (n % (BLK)) != 0 || w_base == nullptr || vy == nullptr || \
+        row_bytes > (SIZE_MAX / 3u)) [[unlikely]] {        \
         out[0] = out[1] = out[2] = out[3] = 0.0f;          \
         return;                                            \
     }                                                      \
-    assert(n % (BLK) == 0);                                \
     const int nb = n / (BLK);                              \
     const uint8_t* wb = (const uint8_t*) w_base;           \
     const ROW_T* rows[4] = {                               \
@@ -78,9 +81,14 @@ static inline void load_q8k_qs_ymm8(const int8_t* qs, __m256i out[8]) {
     }
 }
 
-static inline __m256 dot_q8_0_block_avx2(__m256i qx, __m256i qy, __m256i ones) {
-    const __m256i p16 = _mm256_maddubs_epi16(_mm256_abs_epi8(qx), _mm256_sign_epi8(qy, qx));
-    return _mm256_cvtepi32_ps(_mm256_madd_epi16(ones, p16));
+static inline __m256 dot_q8_0_block_avx2(__m256i qx, __m256i qy, __m256i /*ones*/) {
+    // Exact signed 16-bit widening avoids _mm256_sign_epi8(-128, -128) 8-bit wrap.
+    const __m256i lo = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(qx)),
+                                         _mm256_cvtepi8_epi16(_mm256_castsi256_si128(qy)));
+    const __m256i hi = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(qx, 1)),
+                                         _mm256_cvtepi8_epi16(_mm256_extracti128_si256(qy, 1)));
+    const __m256i sum32 = _mm256_permute4x64_epi64(_mm256_hadd_epi32(lo, hi), _MM_SHUFFLE(3, 1, 2, 0));
+    return _mm256_cvtepi32_ps(sum32);
 }
 
 static inline void q4k_avx2_pair_step(const uint8_t* q4_ptr, __m256i q8l, __m256i q8h,

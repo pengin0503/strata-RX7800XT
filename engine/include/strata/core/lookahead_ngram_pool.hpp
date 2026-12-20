@@ -140,7 +140,10 @@ inline LookaheadVerifyResult verify_lookahead_branches_greedy(
 
     const auto& winning_branch = branches[best_branch_idx];
     const auto& winning_argmax = target_argmax_per_branch[best_branch_idx];
-    result.matched_branch_index = static_cast<std::int32_t>(best_branch_idx);
+    result.matched_branch_index =
+        (best_branch_idx <= static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()))
+            ? static_cast<std::int32_t>(best_branch_idx)
+            : (std::numeric_limits<std::int32_t>::max)();
     result.matched_draft_tokens = best_match_len;
     result.has_bonus_token = best_has_bonus;
     result.accepted_tokens.reserve(best_match_len + (best_has_bonus ? 1u : 0u));
@@ -156,6 +159,11 @@ class LookaheadNgramPool {
 public:
     explicit LookaheadNgramPool(LookaheadPoolConfig cfg = LookaheadPoolConfig{}) noexcept
         : config_(cfg), valid_(cfg.is_valid()) {}
+
+    LookaheadNgramPool(const LookaheadNgramPool&) = delete;
+    LookaheadNgramPool& operator=(const LookaheadNgramPool&) = delete;
+    LookaheadNgramPool(LookaheadNgramPool&&) = default;
+    LookaheadNgramPool& operator=(LookaheadNgramPool&&) = default;
 
     static constexpr bool is_valid_config(const LookaheadPoolConfig& cfg) noexcept { return cfg.is_valid(); }
     bool is_valid() const noexcept { return valid_; }
@@ -318,10 +326,16 @@ private:
         auto it = entries_.find(leading_token);
         if (it == entries_.end()) {
             evict_lru_key_if_needed();
+            std::list<LookaheadBranch> conts;
+            conts.push_front(std::move(continuation));
             key_lru_.push_front(leading_token);
-            KeyBucket bucket{key_lru_.begin(), {}};
-            bucket.continuations.push_front(std::move(continuation));
-            entries_.emplace(leading_token, std::move(bucket));
+            try {
+                KeyBucket bucket{key_lru_.begin(), std::move(conts)};
+                entries_.emplace(leading_token, std::move(bucket));
+            } catch (...) {
+                key_lru_.pop_front();
+                throw;
+            }
             ++total_ngrams_;
             ++stats_.ngrams_inserted;
             return true;

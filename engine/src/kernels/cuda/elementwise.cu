@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -302,6 +303,8 @@ __device__ __forceinline__ float silu_op(float v) {
         if (v <= -88.0f) return 0.0f;
         return __fdividef(v, 1.0f + __expf(-v));
     } else {
+        if (isnan(v)) return v;
+        if (!isfinite(v)) return v > 0.0f ? v : 0.0f;
         const double d = (double) v;
         return (float) (d / (1.0 + exp(-d)));
     }
@@ -609,7 +612,7 @@ copy_from_mapped_multi_kernel(MappedCopies a, MappedGrid grid) {
 
 template <bool Bf16>
 void f32_to_half16_bulk_impl(const char* what, const float* x, uint16_t* y, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !x || !y) return;
     if (n >= 4 && x != nullptr && y != nullptr && ((uintptr_t) x & 15u) == 0u && ((uintptr_t) y & 7u) == 0u) {
         const int64_t work = (n >> 2) + ((n & 3) ? 1 : 0);
         to_half16_f4_kernel<Bf16><<<grid_for(work), THREADS, 0, (cudaStream_t) stream>>>(x, y, n);
@@ -624,7 +627,7 @@ void f32_to_half16_bulk_impl(const char* what, const float* x, uint16_t* y, int6
 void embedding_gather(const uint8_t* codes, const float* scales, const float* offsets,
                       int64_t n, int code_bits, int code_bias, int group_elems,
                       float* out, void* stream) {
-    if (n <= 0 || code_bits <= 0 || code_bits > 8 || (8 % code_bits) != 0 || group_elems <= 0) return;
+    if (n <= 0 || !codes || !scales || !offsets || !out || code_bits <= 0 || code_bits > 8 || (8 % code_bits) != 0 || group_elems <= 0) return;
     if (n >= 4 && out != nullptr && ((uintptr_t) out & 15u) == 0u && (group_elems & 3) == 0) {
         const int64_t work = (n >> 2) + ((n & 3) ? 1 : 0);
         embedding_gather_f4_kernel<<<grid_for(work), THREADS, 0, (cudaStream_t) stream>>>(
@@ -638,7 +641,7 @@ void embedding_gather(const uint8_t* codes, const float* scales, const float* of
 
 void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* gate, int64_t n_tokens,
               int64_t h_v, void* stream) {
-    if (n_tokens <= 0 || h_v <= 0) return;
+    if (n_tokens <= 0 || h_v <= 0 || !alpha || !dt || !ssm_a || !gate) return;
     const int64_t n = n_tokens * h_v;
     if ((h_v & 3) == 0 && is_aligned_f4(alpha, gate, n) && is_aligned_f4(dt, ssm_a, h_v)) {
         const int64_t n4 = n >> 2;
@@ -651,7 +654,7 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
 }
 
 void scale_inplace(float* x, int64_t n, float s, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !x) return;
     if (n >= 4 && ptrs_aligned_16(x, x)) {
         const int64_t work = (n >> 2) + ((n & 3) ? 1 : 0);
         scale_f4_kernel<<<grid_for(work), THREADS, 0, (cudaStream_t) stream>>>(x, n, s);
@@ -662,7 +665,7 @@ void scale_inplace(float* x, int64_t n, float s, void* stream) {
 }
 
 void add_inplace(float* dst, const float* src, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !dst || !src) return;
     if (n >= 4 && ptrs_aligned_16(dst, src)) {
         const int64_t work = (n >> 2) + ((n & 3) ? 1 : 0);
         add_f4_kernel<<<grid_for(work), THREADS, 0, (cudaStream_t) stream>>>(dst, src, n);
@@ -681,7 +684,7 @@ void f32_to_bf16_bulk(const float* x, uint16_t* y, int64_t n, void* stream) {
 }
 
 void silu_inplace(float* x, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || !x) return;
     const bool fast_act = universal_fused_act_enabled();
     if (n >= 4 && ptrs_aligned_16(x, x)) {
         const int64_t work = (n >> 2) + ((n & 3) ? 1 : 0);
@@ -710,7 +713,7 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
 
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream) {
-    if (rows <= 0 || width <= 0) return;
+    if (rows <= 0 || width <= 0 || !hit_rows || !count) return;
     require_aligned_f4("copy_rows_from_mapped", dst, src, width);
     copy_rows_from_mapped_kernel<true><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count);
@@ -719,7 +722,7 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
 
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
-    if (rows <= 0 || width <= 0) return;
+    if (rows <= 0 || width <= 0 || !hit_rows || !count) return;
     require_aligned_f4("copy_rows_from_mapped_after", dst, src, width);
     copy_rows_from_mapped_kernel<true><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count, (const volatile uint32_t*) flag, value);
@@ -748,7 +751,7 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
 void doorbell_publish_value(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k,
                             float* x_out, int32_t* ids_out, float* weights_out, uint32_t* d_seq, uint32_t value,
                             void* stream) {
-    if (k < 0 || k > 1024) { std::fprintf(stderr, "doorbell_publish: k out of range\n"); std::exit(1); }
+    if (k < 0 || k > 1024 || n < 0 || n > INT_MAX || !d_seq || (n > 0 && (!x || !x_out)) || (k > 0 && (!ids || !ids_out))) { std::fprintf(stderr, "doorbell_publish: invalid arguments\n"); std::exit(1); }
     doorbell_publish_kernel<true><<<1, 1024, 0, (cudaStream_t) stream>>>(
         x, ids, weights, (int) n, (int) k, x_out, ids_out, weights_out, d_seq, value);
     check_launch("doorbell_publish_value");
@@ -756,7 +759,7 @@ void doorbell_publish_value(const float* x, const int32_t* ids, const float* wei
 
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream) {
-    if (k < 0 || k > 1024) { std::fprintf(stderr, "doorbell_publish: k out of range\n"); std::exit(1); }
+    if (k < 0 || k > 1024 || n < 0 || n > INT_MAX || !d_seq || (n > 0 && (!x || !x_out)) || (k > 0 && (!ids || !ids_out))) { std::fprintf(stderr, "doorbell_publish: invalid arguments\n"); std::exit(1); }
     doorbell_publish_kernel<false><<<1, 1024, 0, (cudaStream_t) stream>>>(
         x, ids, weights, (int) n, (int) k, x_out, ids_out, weights_out, d_seq, 0u);
     check_launch("doorbell_publish");
@@ -764,7 +767,7 @@ void doorbell_publish(const float* x, const int32_t* ids, const float* weights, 
 
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
-    if (k < 0 || k > 1024) { std::fprintf(stderr, "doorbell_publish_res: k out of range\n"); std::exit(1); }
+    if (k < 0 || k > 1024 || n < 0 || n > INT_MAX || !d_seq || (n > 0 && (!x || !x_out)) || (k > 0 && (!ids || !ids_out))) { std::fprintf(stderr, "doorbell_publish_res: invalid arguments\n"); std::exit(1); }
     doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
         x, ids, d_res, n_expert, (int) n, (int) k, x_out, ids_out, d_seq);
     check_launch("doorbell_publish_res");
@@ -816,6 +819,7 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     MappedGrid grid{};
     int widest = 0;
     for (int i = 0; i < n; ++i) {
+        if (copies[i].words > 0 && (!copies[i].dst || !copies[i].src)) return;
         a.c[i] = copies[i];
         const int start = grid.total;
         grid.add(i, copies[i].words);
@@ -852,7 +856,7 @@ void doorbell_ring(uint32_t* d_seq, void* stream) {
 }
 
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream) {
-    if (rows <= 0 || cols <= 0) return;
+    if (rows <= 0 || cols <= 0 || !x) return;
     constexpr unsigned warps_per_block = 4;
     const unsigned grid = (unsigned) ((rows + warps_per_block - 1) / warps_per_block);
     if (cols > 256 && universal_fused_act_enabled() && is_aligned_f4(x, w ? w : x, cols)) {

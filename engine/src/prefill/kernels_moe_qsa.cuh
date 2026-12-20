@@ -605,10 +605,10 @@ __device__ __forceinline__ um_f8 um_wmma_h(um_h16 a, um_h16 b, um_f8 c) {
 __device__ __forceinline__ um_h16 um_frag_h(const uint16_t* p) { return um_frag_t<um_h16>(p); }
 __device__ __forceinline__ uint4 um_image(uint4 v, bool f16) {
     if (f16) {
-        uint32_t* w32 = reinterpret_cast<uint32_t*>(&v);
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-            w32[j] = (uint32_t) bf_to_hf_conv((uint16_t) (w32[j] & 0xffffu)) | ((uint32_t) bf_to_hf_conv((uint16_t) (w32[j] >> 16)) << 16);
+        auto cvt = [](uint32_t w) -> uint32_t {
+            return (uint32_t) bf_to_hf_conv((uint16_t) (w & 0xffffu)) | ((uint32_t) bf_to_hf_conv((uint16_t) (w >> 16)) << 16);
+        };
+        v.x = cvt(v.x); v.y = cvt(v.y); v.z = cvt(v.z); v.w = cvt(v.w);
     }
     return v;
 }
@@ -619,6 +619,7 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(
         const uint16_t* __restrict__ lo16, const std::conditional_t<Planar, uint8_t, uint16_t>* __restrict__ wu,
         const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
         float* __restrict__ mixed, uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
+    if (T <= 0) return;
     __shared__ __align__(16) uint16_t sB[HC * UM_D][UM_LD];
     static_assert(UM_D == 16 && (UM_LD % 8) == 0 && sizeof(sB) <= 65536u,
                   "gr_upmix_kernel LDS tile alignment and gfx1101 64 KiB/CU bound");
@@ -872,7 +873,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
     auto stage = [&](int kc, int buf) {
         for (int i = tid; i < UC_BM * (UC_KC >> 3); i += 256) {
             const int r = i >> 2, q = i & 3;
-            const int64_t t = t0 + r < T ? t0 + r : T - 1;
+            const int64_t t = T > 0 ? (t0 + r < T ? t0 + r : T - 1) : 0;
             uc_cp16(&sA[buf][r][q << 3], lo16 + t * LR + kc * UC_KC + (q << 3));
         }
         for (int i = tid; i < HC * UC_BD * (UC_KC >> 3); i += 256) {

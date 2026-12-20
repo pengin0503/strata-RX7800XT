@@ -75,7 +75,7 @@ struct HeteroDeviceSpec {
 
     static constexpr HeteroDeviceSpec ryzen9700x_zen5(bool is_present = true) noexcept {
         return {HeteroDeviceTier::HostZen5Cpu, "AMD Ryzen 7 9700X", "zen5_avx512", is_present,
-                75.0, 0.0, 25.0, 0.0, 92.0, 64ULL * 1024ULL * 1024ULL * 1024ULL,
+                75.0, 0.0, 25.0, 0.0, 92.0, sota_common::kHostDdr5Bytes,
                 std::numeric_limits<std::uint64_t>::max()};
     }
 };
@@ -233,7 +233,7 @@ class HeteroZeroBubbleBalancer {
                 l_fixed += sp.pcie_roundtrip_latency_us;
                 if (safe_pcie_bytes > 0.0) {
                     if (!is_finite_positive(sp.pcie_bw_gbs)) continue;
-                    nvidia_pcie_cost_per_unit = safe_pcie_bytes / (sp.pcie_bw_gbs * 1000.0);
+                    nvidia_pcie_cost_per_unit = (safe_pcie_bytes / sp.pcie_bw_gbs) / 1000.0;
                     c_unit += nvidia_pcie_cost_per_unit;
                 }
             }
@@ -513,7 +513,8 @@ class HeteroZeroBubbleBalancer {
             st.currently_throttled = true;
             ++st.throttle_events;
             st.thermal_scale = std::max(config_.min_thermal_scale, st.thermal_scale * config_.thermal_derate_factor);
-        } else if (m.work_units > 0u && is_finite_positive(m.measured_time_us)) {
+        } else if (m.work_units > 0u && is_finite_positive(m.measured_time_us) &&
+                   is_finite_positive(m.temperature_c) && m.temperature_c < sp.throttle_temp_c) {
             st.currently_throttled = false;
             st.thermal_scale = std::min(1.0, st.thermal_scale + config_.thermal_recovery_step);
         }
@@ -524,10 +525,11 @@ class HeteroZeroBubbleBalancer {
 
         double fixed_lat = sp.launch_overhead_us, pcie_transfer_us = 0.0;
         if (tier == HeteroDeviceTier::SecondaryNvidiaGpu) {
+            if (!is_finite_nonneg(m.pcie_transfer_bytes_per_unit)) return;
             fixed_lat += sp.pcie_roundtrip_latency_us;
             if (is_finite_positive(m.pcie_transfer_bytes_per_unit) && is_finite_positive(sp.pcie_bw_gbs)) {
-                pcie_transfer_us = (static_cast<double>(m.work_units) * m.pcie_transfer_bytes_per_unit) /
-                                   (sp.pcie_bw_gbs * 1000.0);
+                pcie_transfer_us = (static_cast<double>(m.work_units) * (m.pcie_transfer_bytes_per_unit / sp.pcie_bw_gbs)) / 1000.0;
+                if (!std::isfinite(pcie_transfer_us)) return;
             }
         }
         const double net_compute_us = std::max(m.measured_time_us * 0.10, m.measured_time_us - fixed_lat - pcie_transfer_us);
@@ -537,7 +539,8 @@ class HeteroZeroBubbleBalancer {
         if (!is_finite_positive(observed_bw)) return;
 
         const double min_sane = std::min(kHeteroMinEffectiveBwGbs, sp.peak_bw_gbs);
-        const double max_sane = std::max(min_sane, sp.peak_bw_gbs * 1.5);
+        const double raw_max_sane = sp.peak_bw_gbs * 1.5;
+        const double max_sane = std::isfinite(raw_max_sane) ? std::max(min_sane, raw_max_sane) : std::max(min_sane, sp.peak_bw_gbs);
         observed_bw = std::clamp(observed_bw, min_sane, max_sane);
 
         const double next_ema = config_.ema_alpha * observed_bw + (1.0 - config_.ema_alpha) * st.ema_bw_gbs;

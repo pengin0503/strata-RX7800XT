@@ -181,7 +181,7 @@ void dot_q4_0_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
     svfloat32_t sumv0 = svdup_n_f32(0.0f);
     svfloat32_t sumv1 = svdup_n_f32(0.0f);
 
-    const int vector_length = ggml_cpu_get_sve_cnt()*8;
+    const int vector_length = static_cast<int>(svcntb())*8;
 
     // VLA Implementation using switch case
     switch (vector_length) {
@@ -859,7 +859,7 @@ void dot_q8_0_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
     svfloat32_t sumv0 = svdup_n_f32(0.0f);
     svfloat32_t sumv1 = svdup_n_f32(0.0f);
 
-    const int vector_length = ggml_cpu_get_sve_cnt()*8;
+    const int vector_length = static_cast<int>(svcntb())*8;
 
     //VLA Implementation for SVE
     switch (vector_length) {
@@ -942,19 +942,15 @@ void dot_q8_0_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
                     const block_q8_0 * STRATA_RESTRICT y0 = &y[ib + 0];
                     const block_q8_0 * STRATA_RESTRICT y1 = &y[ib + 1];
 
-                    //load 32 int8_t in first half of vector and put another 32 int8_t in second vector lower bits
-                    // and add them to make one 64 element vector
-                    // load x
+                    // Load x0->qs (32 bytes) and x1->qs (32 bytes) separately and splice into one 64-byte vector
+                    // without cross-subobject pointer arithmetic across block_q8_0::d.
                     const svint8_t qx_32 = svld1_s8(ph32, x0->qs);
-                          svint8_t qx_64 = svld1_s8(pl32, x0->qs + 2);
+                    const svint8_t qx_hi = svld1_s8(ph32, x1->qs);
+                    const svint8_t qx_64 = svsplice_s8(ph32, qx_32, qx_hi);
 
-                    qx_64 = svadd_s8_x(svptrue_b8(), qx_32, qx_64);
-
-                    // load y
                     const svint8_t qy_32 = svld1_s8(ph32, y0->qs);
-                          svint8_t qy_64 = svld1_s8(pl32, y0->qs + 2);
-
-                    qy_64 = svadd_s8_x(svptrue_b8(), qy_32, qy_64);
+                    const svint8_t qy_hi = svld1_s8(ph32, y1->qs);
+                    const svint8_t qy_64 = svsplice_s8(ph32, qy_32, qy_hi);
 
                     // scale creation
                     const float32_t deq1 = h2f(x0->d)*h2f(y0->d);
@@ -1266,6 +1262,7 @@ void dot_q2_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
     UNUSED(by);
     UNUSED(bs);
 
+    assert(n % QK_K == 0);
     const block_q2_K* STRATA_RESTRICT x = (const block_q2_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
@@ -1512,8 +1509,8 @@ void dot_q2_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
             break;
 
         default:
-            assert(false && "Unsupported vector length");
-            break;
+            generic::dot_q2_K_q8_K_generic(n, s, vx, vy);
+            return;
     }
 
 #elif __ARM_NEON
@@ -1779,8 +1776,8 @@ void dot_q3_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
                     sum += d * (svaddv_s32(svptrue_pat_b32(SV_VL8), sumi1_1));
                 } break;
             default:
-                assert(false && "Unsupported vector length");
-                break;
+                generic::dot_q3_K_q8_K_generic(n, s, vx, vy);
+                return;
         }
     }
     *s = sum;
@@ -1915,7 +1912,7 @@ void dot_q4_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
 
     uint32_t utmp[4];
 #ifdef __ARM_FEATURE_SVE
-    const int vector_length = ggml_cpu_get_sve_cnt()*8;
+    const int vector_length = static_cast<int>(svcntb())*8;
 #endif
 
 #if defined(__ARM_FEATURE_SVE) && defined(__ARM_FEATURE_MATMUL_INT8)
@@ -1944,9 +1941,9 @@ void dot_q4_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
                     svbool_t pg128_all  = svptrue_pat_b8(SV_VL16);
                     for (int i = 0; i < nb; ++i) {
                         svfloat32_t vy_d = svuzp1_f32(svdup_n_f32(vy0[i].d), svdup_n_f32(vy1[i].d));
-                        svfloat32_t vx_d = svzip1_f32(svdup_n_f32(GGML_FP16_TO_FP32(vx0[i].d)), svdup_n_f32(GGML_FP16_TO_FP32(vx1[i].d)));
+                        svfloat32_t vx_d = svzip1_f32(svdup_n_f32(h2f(vx0[i].d)), svdup_n_f32(h2f(vx1[i].d)));
                         svfloat32_t svsuper_block_scales = svmul_f32_x(pg128_all, vy_d, vx_d);
-                        svfloat32_t vx_dmins = svzip1_f32(svdup_n_f32(GGML_FP16_TO_FP32(vx0[i].dmin)), svdup_n_f32(GGML_FP16_TO_FP32(vx1[i].dmin)));
+                        svfloat32_t vx_dmins = svzip1_f32(svdup_n_f32(h2f(vx0[i].dmin)), svdup_n_f32(h2f(vx1[i].dmin)));
                         svfloat32_t vy_dmins = svuzp1_f32(svdup_n_f32(vy0[i].d), svdup_n_f32(vy1[i].d));
                         svfloat32_t svdmins = svmul_n_f32_x(pg128_all, svmul_f32_x(pg128_all, vy_dmins, vx_dmins), -1);
                         const uint8_t * STRATA_RESTRICT q4_0 = vx0[i].qs;
@@ -1963,8 +1960,11 @@ void dot_q4_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
                         sum_tmp1 = svuzp1(lo, hi);
                         sum_tmp2 = svuzp2(lo, hi);
                         svint16_t svq8sums_1 = svadd_s16_x(pg128_all, sum_tmp1, sum_tmp2);
-                        svuint32_t decoded_scales0 = ggml_decode_q4scales_and_mins_for_mmla((const uint32_t *)vx0[i].scales);
-                        svuint32_t decoded_scales1 = ggml_decode_q4scales_and_mins_for_mmla((const uint32_t *)vx1[i].scales);
+                        uint32_t sc0_u32[3], sc1_u32[3];
+                        std::memcpy(sc0_u32, vx0[i].scales, sizeof(sc0_u32));
+                        std::memcpy(sc1_u32, vx1[i].scales, sizeof(sc1_u32));
+                        svuint32_t decoded_scales0 = ggml_decode_q4scales_and_mins_for_mmla(sc0_u32);
+                        svuint32_t decoded_scales1 = ggml_decode_q4scales_and_mins_for_mmla(sc1_u32);
                         svuint32x2_t decoded_scales = svcreate2_u32(decoded_scales0, decoded_scales1);
                         svst2_u32(pg128_all, new_utmp.u32, decoded_scales);
                         svint16_t svmins8_0 = svreinterpret_s16_u16(svunpklo_u16(svreinterpret_u8_u32(svuzp1_u32(svld1_u32(vmins_mask1, new_utmp.u32+4), svdup_n_u32(0)))));
@@ -2052,19 +2052,22 @@ void dot_q4_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
                         svint32_t acc_sumif1 = svdup_n_s32(0);
                         svint32_t acc_sumif2 = svdup_n_s32(0);
                         svint8_t l0, l1, l2, l3, r0, r1, r2, r3;
-                        svfloat32_t vx_d = svzip1_f32(svdup_n_f32(GGML_FP16_TO_FP32(vx0[i].d)), svdup_n_f32(GGML_FP16_TO_FP32(vx1[i].d)));
+                        svfloat32_t vx_d = svzip1_f32(svdup_n_f32(h2f(vx0[i].d)), svdup_n_f32(h2f(vx1[i].d)));
                         svfloat64_t vy_d_tmp = svreinterpret_f64_f32(svuzp1_f32(svdup_n_f32(vy0[i].d), svdup_n_f32(vy1[i].d)));
                         svfloat32_t vy_d = svreinterpret_f32_f64(svuzp1_f64(vy_d_tmp, vy_d_tmp));
                         svfloat32_t svsuper_block_scales = svmul_f32_z(pg32_4, vy_d, vx_d);
-                        svfloat32_t vx_dmins = svzip1_f32(svdup_n_f32(GGML_FP16_TO_FP32(vx0[i].dmin)), svdup_n_f32(GGML_FP16_TO_FP32(vx1[i].dmin)));
+                        svfloat32_t vx_dmins = svzip1_f32(svdup_n_f32(h2f(vx0[i].dmin)), svdup_n_f32(h2f(vx1[i].dmin)));
                         svfloat64_t vy_dmins_tmp = svreinterpret_f64_f32(svuzp1_f32(svdup_n_f32(vy0[i].d), svdup_n_f32(vy1[i].d)));
                         svfloat32_t vy_dmins = svreinterpret_f32_f64(svuzp1_f64(vy_dmins_tmp, vy_dmins_tmp));
                         svfloat32_t svdmins = svmul_n_f32_x(pg32_4, svmul_f32_x(pg32_4, vx_dmins, vy_dmins), -1);
                         svint16_t rc1 = svuzp1_s16(svld1_s16(pg256_all, vy0[i].bsums), svld1_s16(pg256_all, vy1[i].bsums));
                         svint16_t rc2 = svuzp2_s16(svld1_s16(pg256_all, vy0[i].bsums), svld1_s16(pg256_all, vy1[i].bsums));
                         svint16_t svq8sums = svadd_s16_x(pg256_all, rc1, rc2);
-                        svuint32_t decoded_scales0 = ggml_decode_q4scales_and_mins_for_mmla((const uint32_t *)vx0[i].scales);
-                        svuint32_t decoded_scales1 = ggml_decode_q4scales_and_mins_for_mmla((const uint32_t *)vx1[i].scales);
+                        uint32_t sc0_u32[3], sc1_u32[3];
+                        std::memcpy(sc0_u32, vx0[i].scales, sizeof(sc0_u32));
+                        std::memcpy(sc1_u32, vx1[i].scales, sizeof(sc1_u32));
+                        svuint32_t decoded_scales0 = ggml_decode_q4scales_and_mins_for_mmla(sc0_u32);
+                        svuint32_t decoded_scales1 = ggml_decode_q4scales_and_mins_for_mmla(sc1_u32);
                         svuint32x2_t decoded_scales = svcreate2_u32(decoded_scales0, decoded_scales1);
                         svst2_u32(pg8_16, new_utmp.u32, decoded_scales);
                         svint16_t new_svq8sums_0 = svreinterpret_s16_u64(svtrn1_u64(svreinterpret_u64_s16(svq8sums), svreinterpret_u64_s16(svq8sums)));
@@ -2342,8 +2345,8 @@ void dot_q4_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
                     sumf += d * (svaddv_s32(svptrue_pat_b32(SV_VL8), svadd_s32_x(svptrue_pat_b32(SV_VL8), sumi1, sumi2)));
                 } break;
             default:
-                assert(false && "Unsupported vector length");
-                break;
+                generic::dot_q4_K_q8_K_generic(n, s, vx, vy);
+                return;
         }
     }
     *s = sumf;
@@ -2544,7 +2547,7 @@ void dot_q6_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
     const int nb = n / QK_K;
 
 #ifdef __ARM_FEATURE_SVE
-    const int vector_length = ggml_cpu_get_sve_cnt()*8;
+    const int vector_length = static_cast<int>(svcntb())*8;
 #endif
 #if defined(__ARM_FEATURE_SVE) && defined(__ARM_FEATURE_MATMUL_INT8)
     if (nrc == 2) {
@@ -2573,19 +2576,19 @@ void dot_q6_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
                         const int8_t * STRATA_RESTRICT scale1 = vx1[i].scales;
 
                         svfloat32_t vy_d = svuzp1_f32(svdup_n_f32(vy0[i].d), svdup_n_f32(vy1[i].d));
-                        svfloat32_t vx_d = svzip1_f32(svdup_n_f32(GGML_FP16_TO_FP32(vx0[i].d)), svdup_n_f32(GGML_FP16_TO_FP32(vx1[i].d)));
+                        svfloat32_t vx_d = svzip1_f32(svdup_n_f32(h2f(vx0[i].d)), svdup_n_f32(h2f(vx1[i].d)));
                         svfloat32_t svsuper_block_scales = svmul_f32_x(pg128_all, vy_d, vx_d);
                         // process q8sum summation 128 bit route
                         const svint16_t q8sums_01 = svld1_s16(pg128_all, vy0[i].bsums);
                         const svint16_t q8sums_02 = svld1_s16(pg128_all, vy0[i].bsums + 8);
                         const svint16_t q8sums_11 = svld1_s16(pg128_all, vy1[i].bsums);
                         const svint16_t q8sums_12 = svld1_s16(pg128_all, vy1[i].bsums + 8);
-                        const svint64x2_t q6scales_0_tmp = svld2_s64(pg128_all, (const int64_t *)scale0);
-                        const svint16_t q6scales_01 = svunpklo_s16(svreinterpret_s8_s64(svget2_s64(q6scales_0_tmp, 0)));
-                        const svint16_t q6scales_02 = svunpklo_s16(svreinterpret_s8_s64(svget2_s64(q6scales_0_tmp, 1)));
-                        const svint64x2_t q6scales_1_tmp = svld2_s64(pg128_all, (const int64_t *)scale1);
-                        const svint16_t q6scales_11 = svunpklo_s16(svreinterpret_s8_s64(svget2_s64(q6scales_1_tmp, 0)));
-                        const svint16_t q6scales_12 = svunpklo_s16(svreinterpret_s8_s64(svget2_s64(q6scales_1_tmp, 1)));
+                        const svint8_t q6scales_0_raw = svld1_s8(pg128_all, scale0);
+                        const svint16_t q6scales_01 = svunpklo_s16(q6scales_0_raw);
+                        const svint16_t q6scales_02 = svunpkhi_s16(q6scales_0_raw);
+                        const svint8_t q6scales_1_raw = svld1_s8(pg128_all, scale1);
+                        const svint16_t q6scales_11 = svunpklo_s16(q6scales_1_raw);
+                        const svint16_t q6scales_12 = svunpkhi_s16(q6scales_1_raw);
                         const svint64_t prod = svdup_n_s64(0);
 
                         svint32_t isum_tmp1 = svreinterpret_s32_s64(svdot_s64(svdot_s64(prod, q8sums_01, q6scales_01), q8sums_02, q6scales_02));
@@ -2657,7 +2660,7 @@ void dot_q6_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
 
                         const int8_t * STRATA_RESTRICT scale0 = vx0[i].scales;
                         const int8_t * STRATA_RESTRICT scale1 = vx1[i].scales;
-                        svfloat32_t vx_d = svzip1_f32(svdup_n_f32(GGML_FP16_TO_FP32(vx0[i].d)), svdup_n_f32(GGML_FP16_TO_FP32(vx1[i].d)));
+                        svfloat32_t vx_d = svzip1_f32(svdup_n_f32(h2f(vx0[i].d)), svdup_n_f32(h2f(vx1[i].d)));
                         svfloat64_t vy_d_tmp = svreinterpret_f64_f32(svuzp1_f32(svdup_n_f32(vy0[i].d), svdup_n_f32(vy1[i].d)));
                         svfloat32_t vy_d = svreinterpret_f32_f64(svuzp1_f64(vy_d_tmp, vy_d_tmp));
                         svfloat32_t svsuper_block_scales = svmul_f32_x(pg32_4, vy_d, vx_d);
@@ -2954,10 +2957,10 @@ void dot_q6_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
                         svint8_t q8bytes_4 = svld1_s8(pg8_16, q8+48);
                         q8 += 64;
 
-                        q6h_1 = svand_u8_x(pg16_8, mone, svlsl_n_u8_x(pg16_8, qhbits_1, 4));
-                        q6h_2 = svand_u8_x(pg16_8, mone, svlsl_n_u8_x(pg16_8, qhbits_2, 4));
-                        q6h_3 = svand_u8_x(pg16_8, mone, svlsl_n_u8_x(pg16_8, qhbits_1, 2));
-                        q6h_4 = svand_u8_x(pg16_8, mone, svlsl_n_u8_x(pg16_8, qhbits_2, 2));
+                        q6h_1 = svand_u8_x(pg8_16, mone, svlsl_n_u8_x(pg8_16, qhbits_1, 4));
+                        q6h_2 = svand_u8_x(pg8_16, mone, svlsl_n_u8_x(pg8_16, qhbits_2, 4));
+                        q6h_3 = svand_u8_x(pg8_16, mone, svlsl_n_u8_x(pg8_16, qhbits_1, 2));
+                        q6h_4 = svand_u8_x(pg8_16, mone, svlsl_n_u8_x(pg8_16, qhbits_2, 2));
                         q6bytes_1 = svreinterpret_s8_u8(svorr_u8_x(pg8_16, svand_u8_x(pg8_16, q6bits_1, m4b), q6h_1));
                         q6bytes_2 = svreinterpret_s8_u8(svorr_u8_x(pg8_16, svand_u8_x(pg8_16, q6bits_2, m4b), q6h_2));
                         q6bytes_3 = svreinterpret_s8_u8(svorr_u8_x(pg8_16, svand_u8_x(pg8_16, q6bits_3, m4b), q6h_3));
@@ -2974,10 +2977,10 @@ void dot_q6_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
                         q8bytes_4 = svld1_s8(pg8_16, q8+48);
                         q8 += 64;
 
-                        q6h_1 = svand_u8_x(pg16_8, mone, qhbits_1);
-                        q6h_2 = svand_u8_x(pg16_8, mone, qhbits_2);
-                        q6h_3 = svand_u8_x(pg16_8, mone, svlsr_n_u8_x(pg16_8, qhbits_1, 2));
-                        q6h_4 = svand_u8_x(pg16_8, mone, svlsr_n_u8_x(pg16_8, qhbits_2, 2));
+                        q6h_1 = svand_u8_x(pg8_16, mone, qhbits_1);
+                        q6h_2 = svand_u8_x(pg8_16, mone, qhbits_2);
+                        q6h_3 = svand_u8_x(pg8_16, mone, svlsr_n_u8_x(pg8_16, qhbits_1, 2));
+                        q6h_4 = svand_u8_x(pg8_16, mone, svlsr_n_u8_x(pg8_16, qhbits_2, 2));
                         q6bytes_1 = svreinterpret_s8_u8(svorr_u8_x(pg8_16, svlsr_n_u8_x(pg8_16, q6bits_1, 4), q6h_1));
                         q6bytes_2 = svreinterpret_s8_u8(svorr_u8_x(pg8_16, svlsr_n_u8_x(pg8_16, q6bits_2, 4), q6h_2));
                         q6bytes_3 = svreinterpret_s8_u8(svorr_u8_x(pg8_16, svlsr_n_u8_x(pg8_16, q6bits_3, 4), q6h_3));
@@ -3264,7 +3267,8 @@ void dot_iq1_m_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
         const int8_t   * q8 = y[i].qs;
         const uint8_t  * qs = x[i].qs;
         const uint8_t  * qh = x[i].qh;
-        const uint16_t * sc = (const uint16_t *)x[i].scales;
+        uint16_t sc[4];
+        std::memcpy(sc, x[i].scales, sizeof(sc));
 
         scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
 
@@ -3288,8 +3292,9 @@ void dot_iq1_m_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
             const int32x4_t p2 = vpaddq_s32(ggml_vdotq_s32(mzero, q1b.val[2], q8b.val[2]), ggml_vdotq_s32(mzero, q1b.val[3], q8b.val[3]));
             const int32x4_t p12 = vpaddq_s32(p1, p2);
 
-            const uint32_t * qh32 = (const uint32_t *)qh; // we are 4-byte aligned, so we can do that
-            aux32 = ((qh32[0] >> 3) & 0x01010101) | ((qh32[0] >> 6) & 0x02020202);
+            uint32_t qh32;
+            std::memcpy(&qh32, qh, sizeof(qh32));
+            aux32 = ((qh32 >> 3) & 0x01010101) | ((qh32 >> 6) & 0x02020202);
 
             const int32x4_t p3 = vpaddq_s32(ggml_vdotq_s32(mzero, deltas.val[aux8[0]], q8b.val[0]), ggml_vdotq_s32(mzero, deltas.val[aux8[1]], q8b.val[1]));
             const int32x4_t p4 = vpaddq_s32(ggml_vdotq_s32(mzero, deltas.val[aux8[2]], q8b.val[2]), ggml_vdotq_s32(mzero, deltas.val[aux8[3]], q8b.val[3]));
@@ -3499,7 +3504,7 @@ void dot_iq2_s_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
 
         const uint8_t * STRATA_RESTRICT qs = x[i].qs;
         const uint8_t * STRATA_RESTRICT qh = x[i].qh;
-        const uint16_t * STRATA_RESTRICT signs = (const uint16_t *)(x[i].qs + QK_K/8);
+        const uint8_t * STRATA_RESTRICT signs = x[i].qs + QK_K/8;
         const int8_t  * STRATA_RESTRICT q8 = y[i].qs;
 
         int sumi1 = 0, sumi2 = 0;
@@ -3515,7 +3520,10 @@ void dot_iq2_s_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
                                      vld1_s8((const int8_t *)(iq2s_grid + (qs[7] | ((qh[ib32+1] << 2) & 0x300)))));
             qs += 8;
 
-            vs.val[0] = vreinterpretq_u8_u32(vdupq_n_u32(signs[0] | ((uint32_t) signs[1] << 16)));
+            uint32_t signs01, signs23;
+            std::memcpy(&signs01, signs + 0, sizeof(signs01));
+            std::memcpy(&signs23, signs + 4, sizeof(signs23));
+            vs.val[0] = vreinterpretq_u8_u32(vdupq_n_u32(signs01));
             vs.val[1] = vandq_u8(ggml_vqtbl1q_u8(vs.val[0], mask1.val[1]), mask2);
             vs.val[0] = vandq_u8(ggml_vqtbl1q_u8(vs.val[0], mask1.val[0]), mask2);
             vs.val[0] = vceqq_u8(vs.val[0], mask2);
@@ -3524,13 +3532,13 @@ void dot_iq2_s_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
             q2s.val[0] = vmulq_s8(vreinterpretq_s8_u8(vorrq_u8(vs.val[0], m1)), q2s.val[0]);
             q2s.val[1] = vmulq_s8(vreinterpretq_s8_u8(vorrq_u8(vs.val[1], m1)), q2s.val[1]);
 
-            vs.val[0] = vreinterpretq_u8_u32(vdupq_n_u32(signs[2] | ((uint32_t) signs[3] << 16)));
+            vs.val[0] = vreinterpretq_u8_u32(vdupq_n_u32(signs23));
             vs.val[1] = vandq_u8(ggml_vqtbl1q_u8(vs.val[0], mask1.val[1]), mask2);
             vs.val[0] = vandq_u8(ggml_vqtbl1q_u8(vs.val[0], mask1.val[0]), mask2);
             vs.val[0] = vceqq_u8(vs.val[0], mask2);
             vs.val[1] = vceqq_u8(vs.val[1], mask2);
 
-            signs += 4;
+            signs += 8;
 
             q2s.val[2] = vmulq_s8(vreinterpretq_s8_u8(vorrq_u8(vs.val[0], m1)), q2s.val[2]);
             q2s.val[3] = vmulq_s8(vreinterpretq_s8_u8(vorrq_u8(vs.val[1], m1)), q2s.val[3]);
@@ -3673,7 +3681,7 @@ void dot_iq3_s_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
         const float d = h2f(x[i].d) * y[i].d;
         const uint8_t * STRATA_RESTRICT qs = x[i].qs;
         const uint8_t * STRATA_RESTRICT qh = x[i].qh;
-        const uint16_t * STRATA_RESTRICT signs = (const uint16_t *)x[i].signs;
+        const uint8_t * STRATA_RESTRICT signs = x[i].signs;
         const int8_t   * STRATA_RESTRICT q8 = y[i].qs;
 
         memcpy(scales32, x[i].scales, 4);
@@ -3697,7 +3705,10 @@ void dot_iq3_s_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
                                                         iq3s_grid[idx.index[6]], iq3s_grid[idx.index[7]]);
 
 
-            vs.val[0] = vreinterpretq_u8_u32(vdupq_n_u32(signs[0] | ((uint32_t) signs[1] << 16)));
+            uint32_t signs01, signs23;
+            std::memcpy(&signs01, signs + 0, sizeof(signs01));
+            std::memcpy(&signs23, signs + 4, sizeof(signs23));
+            vs.val[0] = vreinterpretq_u8_u32(vdupq_n_u32(signs01));
             vs.val[1] = vandq_u8(ggml_vqtbl1q_u8(vs.val[0], mask1.val[1]), mask2);
             vs.val[0] = vandq_u8(ggml_vqtbl1q_u8(vs.val[0], mask1.val[0]), mask2);
             vs.val[0] = vorrq_u8(vceqq_u8(vs.val[0], mask2), m1);
@@ -3706,13 +3717,13 @@ void dot_iq3_s_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
             q3s.val[0] = vmulq_s8(vreinterpretq_s8_u8(vs.val[0]), vreinterpretq_s8_u32(aux32x4_0));
             q3s.val[1] = vmulq_s8(vreinterpretq_s8_u8(vs.val[1]), vreinterpretq_s8_u32(aux32x4_1));
 
-            vs.val[0] = vreinterpretq_u8_u32(vdupq_n_u32(signs[2] | ((uint32_t) signs[3] << 16)));
+            vs.val[0] = vreinterpretq_u8_u32(vdupq_n_u32(signs23));
             vs.val[1] = vandq_u8(ggml_vqtbl1q_u8(vs.val[0], mask1.val[1]), mask2);
             vs.val[0] = vandq_u8(ggml_vqtbl1q_u8(vs.val[0], mask1.val[0]), mask2);
             vs.val[0] = vorrq_u8(vceqq_u8(vs.val[0], mask2), m1);
             vs.val[1] = vorrq_u8(vceqq_u8(vs.val[1], mask2), m1);
 
-            signs += 4;
+            signs += 8;
 
             q3s.val[2] = vmulq_s8(vreinterpretq_s8_u8(vs.val[0]), vreinterpretq_s8_u32(aux32x4_2));
             q3s.val[3] = vmulq_s8(vreinterpretq_s8_u8(vs.val[1]), vreinterpretq_s8_u32(aux32x4_3));

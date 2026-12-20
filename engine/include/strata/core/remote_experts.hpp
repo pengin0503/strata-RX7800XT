@@ -38,7 +38,7 @@ public:
     bool begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                int64_t k, const int32_t* kind, const int32_t* primary_res,
                std::string& err);
-    bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
+    bool owns(int64_t index) const { return index >= 0 && (size_t) index < owned_.size() && owned_[(size_t) index] != 0; }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const { return cache_.slot_of(layer, expert) >= 0; }
     bool optimized_decode() const { return remote_opt_ != nullptr; }
@@ -120,7 +120,10 @@ public:
 
     /// Whether any helper's VRAM cache holds (layer, expert) right now.
     bool from_helper(int64_t layer, int64_t expert) const {
-        for (const RemoteExperts* h : helpers_) if (h->holds(layer, (int32_t) expert)) return true;
+        if (layer < 0 || expert < 0 || expert > INT32_MAX) return false;
+        for (const RemoteExperts* h : helpers_) {
+            if (h != nullptr && h->holds(layer, (int32_t) expert)) return true;
+        }
         return false;
     }
     /// Blobs / bytes this source has taken from the helpers so far (the per-request evidence line).

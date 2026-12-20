@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <stdexcept>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -435,7 +436,7 @@ public:
           n_experts_(n_experts),
           ema_alpha_(clamp_alpha(ema_alpha)),
           decay_base_(1.0 - ema_alpha_),
-          total_slots_(static_cast<std::size_t>(n_layers) * static_cast<std::size_t>(n_experts)),
+          total_slots_(checked_total_slots(n_layers, n_experts)),
           ema_scores_(total_slots_, 0.0),
           last_step_(total_slots_, 0),
           layer_steps_(n_layers, 0) {}
@@ -447,14 +448,19 @@ public:
     // Advance logical step for a single layer in O(1).
     void advance_layer_step(std::uint32_t layer, std::uint64_t delta = 1) noexcept {
         if (layer < n_layers_) {
-            layer_steps_[layer] += delta;
+            const std::uint64_t cur = layer_steps_[layer];
+            layer_steps_[layer] = (delta > std::numeric_limits<std::uint64_t>::max() - cur)
+                                      ? std::numeric_limits<std::uint64_t>::max()
+                                      : (cur + delta);
         }
     }
 
     // Advance logical step across all layers.
     void advance_all_steps(std::uint64_t delta = 1) noexcept {
         for (std::uint64_t& s : layer_steps_) {
-            s += delta;
+            s = (delta > std::numeric_limits<std::uint64_t>::max() - s)
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : (s + delta);
         }
     }
 
@@ -546,18 +552,28 @@ public:
         for (std::uint32_t l = 0; l < n_layers_; ++l) {
             const std::size_t base = static_cast<std::size_t>(l) * static_cast<std::size_t>(n_experts_);
             const std::uint64_t cur_step = layer_steps_[l];
-            double sum_f = 0.0;
-            double sum_f2 = 0.0;
+            double max_f = 0.0;
             for (std::uint32_t e = 0; e < n_experts_; ++e) {
                 const double f = decayed_value(base + e, cur_step);
-                sum_f += f;
-                sum_f2 += f * f;
+                if (std::isfinite(f) && f > max_f) max_f = f;
+            }
+            double sum_f = 0.0;
+            double sum_f2 = 0.0;
+            if (max_f > 0.0) {
+                const double inv_max = 1.0 / max_f;
+                for (std::uint32_t e = 0; e < n_experts_; ++e) {
+                    const double f = decayed_value(base + e, cur_step);
+                    if (!std::isfinite(f) || f <= 0.0) continue;
+                    const double r = f * inv_max;
+                    sum_f += r;
+                    sum_f2 += r * r;
+                }
             }
             double eff_n = 1.0;
-            if (sum_f > 0.0 && sum_f2 > 0.0) {
+            if (sum_f > 0.0 && sum_f2 > 0.0 && std::isfinite(sum_f) && std::isfinite(sum_f2)) {
                 eff_n = std::clamp((sum_f * sum_f) / sum_f2, 1.0, static_cast<double>(n_experts_));
             }
-            layer_demand[l] = (sum_f > 0.0) ? eff_n : 1.0;
+            layer_demand[l] = (max_f > 0.0) ? eff_n : 1.0;
             total_demand += layer_demand[l];
         }
 
@@ -586,7 +602,7 @@ public:
                 }
             }
 
-            std::uint32_t leftover = remaining - assigned;
+            std::uint32_t leftover = (remaining > assigned) ? (remaining - assigned) : 0u;
             if (leftover > 0 && !eligible.empty()) {
                 auto cmp = [&](std::uint32_t a, std::uint32_t b) {
                     if (remainders[a] != remainders[b]) return remainders[a] > remainders[b];
@@ -635,6 +651,16 @@ public:
     }
 
 private:
+    static std::size_t checked_total_slots(std::uint32_t n_layers, std::uint32_t n_experts) {
+        if (n_layers == 0 || n_experts == 0) return 0;
+        const std::size_t l = static_cast<std::size_t>(n_layers);
+        const std::size_t e = static_cast<std::size_t>(n_experts);
+        if (l > std::numeric_limits<std::size_t>::max() / e) {
+            throw std::overflow_error("ZipfEmaHotsetTracker: n_layers * n_experts overflows size_t");
+        }
+        return l * e;
+    }
+
     static double clamp_alpha(double alpha) noexcept {
         return std::isfinite(alpha) ? std::clamp(alpha, 1e-6, 1.0) : 0.05;
     }
@@ -646,10 +672,13 @@ private:
 
     double decayed_value(std::size_t idx, std::uint64_t cur_step) const noexcept {
         const double val = ema_scores_[idx];
-        if (val == 0.0) return 0.0;
+        if (!std::isfinite(val) || val == 0.0) return 0.0;
         const std::uint64_t prev = last_step_[idx];
         if (cur_step <= prev) return val;
-        return val * std::pow(decay_base_, static_cast<double>(cur_step - prev));
+        const double factor = std::pow(decay_base_, static_cast<double>(cur_step - prev));
+        if (!std::isfinite(factor) || factor <= 0.0) return 0.0;
+        const double out = val * factor;
+        return std::isfinite(out) ? out : 0.0;
     }
 
     std::uint32_t n_layers_ = 0;
@@ -816,7 +845,7 @@ public:
         for (std::size_t i = 0; i < sort_limit; ++i) {
             const std::size_t idx = cold_indices[i];
             const double next_dropped = dropped_mass + probs[idx];
-            if (0.5 * next_dropped * next_dropped > cfg_.kld_cap) break;
+            if (next_dropped >= 1.0 || -std::log1p(-next_dropped) > cfg_.kld_cap) break;
             drop_mask[idx] = 1u;
             dropped_mass = next_dropped;
             ++drops;
@@ -824,7 +853,7 @@ public:
 
         if (drops == 0) return res;
 
-        const double kld_est = 0.5 * dropped_mass * dropped_mass;
+        const double kld_est = (dropped_mass < 1.0) ? -std::log1p(-dropped_mass) : std::numeric_limits<double>::infinity();
         const double surviving_prob_sum = 1.0 - dropped_mass;
         if (!std::isfinite(kld_est) || kld_est > cfg_.kld_cap ||
             !std::isfinite(surviving_prob_sum) || surviving_prob_sum <= 0.0) {

@@ -28,9 +28,9 @@ __global__ void fill_f16(__half* p, int64_t n, unsigned seed, float scale) {
     x ^= x >> 16; x *= 2246822519u; x ^= x >> 13; x *= 3266489917u; x ^= x >> 16;
     p[i] = __float2half(((float) (x & 0xffff) / 32768.0f - 1.0f) * scale);
 }
-__global__ void count_diff(const unsigned* a, const unsigned* b, int64_t n, unsigned* out) {
+__global__ void count_diff(const float* a, const float* b, int64_t n, unsigned* out) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n && a[i] != b[i]) atomicAdd(out, 1u);
+    if (i < n && __float_as_uint(a[i]) != __float_as_uint(b[i])) atomicAdd(out, 1u);
 }
 bool ok(cudaError_t e, const char* what) {
     if (e != cudaSuccess) std::printf("FAIL: %s: %s\n", what, cudaGetErrorString(e));
@@ -47,9 +47,10 @@ int main(int argc, char** argv) {
         quick |= a == "--quick"; full |= a == "--full"; bench |= a == "--bench";
     }
     int dev = 0, maj = 0, min = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+    if (!ok(cudaGetDevice(&dev), "cudaGetDevice") ||
+        !ok(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev), "cc major") ||
+        !ok(cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev), "cc minor"))
+        return 1;
     std::printf("gemm_f32_parity: compute capability %d.%d\n", maj, min);
     cudaStream_t st = nullptr;
     if (!ok(cudaStreamCreate(&st), "stream")) return 1;
@@ -62,9 +63,8 @@ int main(int argc, char** argv) {
     const int64_t TMAX = 8192;
     unsigned* cnt = nullptr;
     if (!ok(cudaMalloc((void**) &cnt, 4), "counter")) return 1;
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    if (!ok(cudaEventCreate(&e0), "event e0") || !ok(cudaEventCreate(&e1), "event e1")) return 1;
     long long cases = 0, bad_cases = 0;
     for (const Shape& s : shapes) {
         const int64_t N = s.N, K = s.K;
@@ -90,11 +90,12 @@ int main(int argc, char** argv) {
             gemm.f16(X, W, Ya, T, N, K);
             strata::prefill::gemm_set_dense_f32(1);
             gemm.f16(X, W, Yb, T, N, K);
-            cudaMemsetAsync(cnt, 0, 4, st);
-            count_diff<<<(unsigned) ((T * N + 255) / 256), 256, 0, st>>>((const unsigned*) Ya, (const unsigned*) Yb, T * N, cnt);
+            if (!ok(cudaMemsetAsync(cnt, 0, 4, st), "cnt memset")) return 1;
+            count_diff<<<(unsigned) ((T * N + 255) / 256), 256, 0, st>>>(Ya, Yb, T * N, cnt);
             unsigned nd = 0;
-            cudaMemcpyAsync(&nd, cnt, 4, cudaMemcpyDeviceToHost, st);
-            if (!ok(cudaStreamSynchronize(st), "sync")) return 1;
+            if (!ok(cudaMemcpyAsync(&nd, cnt, 4, cudaMemcpyDeviceToHost, st), "cnt copy") ||
+                !ok(cudaStreamSynchronize(st), "sync"))
+                return 1;
             ++cases;
             if (nd) { if (!bad) first_bad = T; ++bad; bad_outputs += nd; }
         }
@@ -109,21 +110,23 @@ int main(int argc, char** argv) {
                 for (int on = 0; on < 2; ++on) {
                     strata::prefill::gemm_set_dense_f32(on);
                     gemm.f16(X, W, Ya, T, N, K);
-                    cudaEventRecord(e0, st);
+                    if (!ok(cudaEventRecord(e0, st), "bench e0")) return 1;
                     for (int i = 0; i < 3; ++i) gemm.f16(X, W, Ya, T, N, K);
-                    cudaEventRecord(e1, st);
-                    cudaEventSynchronize(e1);
+                    if (!ok(cudaEventRecord(e1, st), "bench e1") || !ok(cudaEventSynchronize(e1), "bench sync")) return 1;
                     float t = 0;
-                    cudaEventElapsedTime(&t, e0, e1);
+                    if (!ok(cudaEventElapsedTime(&t, e0, e1), "bench elapsed")) return 1;
                     ms[on] = t / 3;
                 }
                 std::printf("BENCH %-10s T %5lld | cuBLAS FP16 %7.2f ms | FP32 copies %7.2f ms (the conversions included) | %.2fx\n", s.what, (long long) T, ms[0],
-                            ms[1], ms[0] / ms[1]);
+                            ms[1], ms[1] > 0.0 ? ms[0] / ms[1] : 0.0);
             }
         }
         cudaFree(W); cudaFree(X); cudaFree(Ya); cudaFree(Yb);
     }
     strata::prefill::gemm_set_dense_f32(-1);
+    (void) cudaEventDestroy(e0); (void) cudaEventDestroy(e1);
+    (void) cudaFree(cnt);
+    (void) cudaStreamDestroy(st);
     std::printf("gemm_f32_parity: %lld sizes, %s\n", cases, bad_cases ? "FAILED" : "OK (bitwise)");
     return bad_cases ? 1 : 0;
 }

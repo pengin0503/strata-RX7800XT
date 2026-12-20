@@ -32,6 +32,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -340,11 +341,17 @@ public:
             ++gen_;
         }
         cv_start_.notify_all();
-        fn(0u);
+        std::exception_ptr err;
+        try {
+            fn(0u);
+        } catch (...) {
+            err = std::current_exception();
+        }
         std::unique_lock<std::mutex> lk(mu_);
         cv_done_.wait(lk, [&] { return remaining_.load(std::memory_order_acquire) == 0; });
         cur_fn_ = nullptr;
         cur_ctx_ = nullptr;
+        if (err) std::rethrow_exception(err);
     }
 
 private:

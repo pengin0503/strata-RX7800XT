@@ -106,7 +106,16 @@ inline bool is_persist_name(const std::string& n) {
 using LockHandle = HANDLE;
 inline LockHandle no_lock() { return INVALID_HANDLE_VALUE; }
 inline LockHandle try_lock(const std::filesystem::path& p) {
-    return CreateFileW(p.wstring().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(p.wstring().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (GetFileInformationByHandle(h, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            CloseHandle(h);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    return h;
 }
 inline void unlock(LockHandle h) { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
 inline unsigned long own_pid() { return (unsigned long) _getpid(); }
@@ -273,8 +282,13 @@ public:
                 (persist && spill_detail::is_persist_name(p.filename().string()) && p.filename().string() != keep))) continue;
             const spill_detail::LockHandle h = spill_detail::try_lock(p / ".lock");
             if (h == spill_detail::no_lock()) continue;   // a live engine holds it (or it cannot be checked): kept
+#if defined(_WIN32)
             spill_detail::unlock(h);
             std::filesystem::remove_all(p, e2);
+#else
+            std::filesystem::remove_all(p, e2);
+            spill_detail::unlock(h);
+#endif
             if (!e2) ++n;
         }
         return n;
@@ -361,28 +375,43 @@ public:
             f = ns_.file_for(serial);
         }
         size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error);
-        if (!ok) {
+        bool ok = false;
+        Entry e;
+        try {
+            ok = session_file_write(f.string(), image, id, written, error);
+            if (!ok) {
+                std::error_code ec;
+                std::filesystem::remove(f, ec);
+            } else {
+                e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
+                e.live = stub(image.live);
+                e.checkpoints.reserve(image.checkpoints.size());
+                for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+            }
+        } catch (...) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        }
-        Entry e;
-        if (ok) {
-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
-            e.live = stub(image.live);
-            e.checkpoints.reserve(image.checkpoints.size());
-            for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+            std::lock_guard<std::mutex> lk(mu_);
+            budget_.finish(need, 0);
+            throw;
         }
         std::lock_guard<std::mutex> lk(mu_);
         budget_.finish(need, ok ? written : 0);
-        if (ok && ns_.persistent() && !meta_write(f, e, id)) {
+        if (!ok) return false;
+        if (e.bytes > budget_.cap) {
+            std::error_code ec;
+            std::filesystem::remove(f, ec);
+            budget_.drop(written);
+            error = "serialized entry exceeds spill budget";
+            return false;
+        }
+        if (ns_.persistent() && !meta_write(f, e, id)) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
             budget_.drop(written);
             error = "the entry's index file could not be written";
             return false;
         }
-        if (!ok) return false;
         e.used = ++tick_;
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
         for (size_t i = entries_.size(); i-- > 0;)
@@ -417,12 +446,14 @@ public:
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
                      std::string& error) {
         std::filesystem::path f;
+        bool keep = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             f = entries_[i].file;
-            if (ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
+            keep = ns_.persistent();
+            if (keep) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 entries_[i].used = ++tick_;
                 std::error_code ec;
                 std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
@@ -431,7 +462,6 @@ public:
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             }
         }
-        const bool keep = persistent_now();
         SavedConversation image;
         size_t read = 0;
         const bool ok = session_file_read(f.string(), id, image, read, error, limits);
@@ -508,13 +538,13 @@ private:
         const size_t n = e.live.ids.size();
         if (n == 0 || e.cvec != cvec || n > ids.size() ||
             !std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) return false;
-        for (const auto& k : e.live.imgs) {   // its pictures are the first ones of the image's
-            bool found = false;
-            for (const auto& m : imgs) if (m == k) { found = true; break; }
-            if (!found) return false;
-        }
         size_t within = 0;
-        for (const auto& m : imgs) if (m.start < (int64_t) n) ++within;
+        for (const auto& m : imgs) {
+            if (m.start < (int64_t) n) {
+                if (within >= e.live.imgs.size() || !(e.live.imgs[within] == m)) return false;
+                ++within;
+            }
+        }
         return within == e.live.imgs.size();
     }
     static bool superseded_by(const Entry& e, const SavedConversation& image) {
@@ -595,14 +625,20 @@ private:
             uint64_t serial = 0;
             std::error_code e2;
             const fs::path sess = fs::path(p).replace_extension(".session");
-            bool good = serial_of(p, serial) && fs::is_regular_file(sess, e2) && fs::is_regular_file(p, e2);
+            bool good = serial_of(p, serial) && serial != (std::numeric_limits<uint64_t>::max)() &&
+                        !fs::is_symlink(p, e2) && !fs::is_symlink(sess, e2) &&
+                        fs::is_regular_file(sess, e2) && fs::is_regular_file(p, e2);
             Found f;
             if (good) {
                 std::string b;
                 if (std::FILE* fp = spill_detail::fopen_path(p, "rb")) {
                     char buf[65536];
                     size_t n;
-                    while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) { b.append(buf, n); if (b.size() > (size_t(1) << 28)) break; }
+                    while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) {
+                        b.append(buf, n);
+                        if (b.size() > (size_t(1) << 28)) { good = false; break; }
+                    }
+                    if (std::ferror(fp)) good = false;
                     std::fclose(fp);
                 } else good = false;
                 Rd r{b};
@@ -616,7 +652,7 @@ private:
                            get_ckpt(r, f.e.live, f.e.bytes);
                     const uint64_t nc = good ? r.pod<uint64_t>() : 0;
                     for (uint64_t i = 0; good && i < nc; ++i) { ConversationCheckpoint c; good = get_ckpt(r, c, f.e.bytes); if (good) f.e.checkpoints.push_back(std::move(c)); }
-                    good = good && !r.bad;
+                    good = good && !r.bad && r.at == b.size();
                 }
                 if (good) { f.e.serial = serial; f.e.file = sess; f.t = fs::last_write_time(p, e2); good = !e2; }
             }
@@ -633,11 +669,13 @@ private:
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
         for (auto& f : found) {
             f.e.used = ++tick_;
-            if (f.e.serial >= next_serial_) next_serial_ = f.e.serial + 1;
-            budget_.used += f.e.bytes;
+            if (f.e.serial >= next_serial_ && f.e.serial < (std::numeric_limits<uint64_t>::max)()) {
+                next_serial_ = f.e.serial + 1;
+            }
+            budget_.used = SpillBudget::sat_add(budget_.used, f.e.bytes);
             entries_.push_back(std::move(f.e));
         }
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (the cap is now smaller than what was kept)
+        while (budget_.over() && !entries_.empty()) drop_locked(lru_locked());   // (the cap is now smaller than what was kept)
         return entries_.size();
     }
     void drop_locked(size_t i) {
@@ -686,7 +724,7 @@ public:
     };
     /// `on_start`: runs first on the writer thread (the serve loop lowers its priority there: spill_detail::lower_thread_priority)
     explicit BackgroundWriter(std::function<uint64_t(const Item&)> write, std::function<void()> on_start = {})
-        : write_(std::move(write)), on_start_(std::move(on_start)), th_([this] { if (on_start_) on_start_(); run(); }) {}
+        : write_(std::move(write)), on_start_(std::move(on_start)), th_([this] { try { if (on_start_) on_start_(); } catch (...) {} run(); }) {}
     BackgroundWriter(const BackgroundWriter&) = delete;
     BackgroundWriter& operator=(const BackgroundWriter&) = delete;
     /// what is queued is not written (the namespace goes with the process); a write in flight finishes first

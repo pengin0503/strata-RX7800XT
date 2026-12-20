@@ -739,12 +739,21 @@ bool valid_attn_geom(const QsaShapes& s, int64_t cap, const float* q, const floa
            s.page_size > 0 && cap > 0 && cap <= INT32_MAX && q && attn && scratch && ids && steps;
 }
 
+bool valid_attn_pools(const QsaAttnPools& p, int kv_mode) {
+    if (!p.page_table) return false;
+    if (kv_mode == 3 || kv_mode == 4) return p.k_q && p.k_scale && p.v_q4;
+    if (kv_mode == 2) return p.k_q4 && p.v_q4;
+    if (kv_mode == 1 || kv_mode == kKvModeFp8) return p.k_q && p.v_q && p.k_scale && p.v_scale;
+    return p.k_pool && p.v_pool;
+}
+
 }  // namespace
 
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return;
-    if (!valid_attn_geom(s, cap, q, attn, scratch, ids, steps) || !pools.page_table || n_q > 65535) {
+    if (!valid_attn_geom(s, cap, q, attn, scratch, ids, steps) ||
+        !valid_attn_pools(pools, attn_kernel_mode(pools)) || n_q > 65535) {
         std::fprintf(stderr, "qsa_decode_attn_batch: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
@@ -822,7 +831,7 @@ bool try_mtp_attn_live_chunks(const float* q, const QsaAttnPools& pools, const i
     const AttnScratchLayout L = make_scratch_layout(cap, s, scratch, /*batched=*/true);
     const int mode = attn_kernel_mode(pools);
     if (mode == kKvModeFp8) return false;
-    if (!pools.k_pool && !pools.k_q && !pools.k_q4) return false;
+    if (!valid_attn_pools(pools, mode)) return false;
     if (mode_trial == 0) {
         if (observed) *observed = 0;
         return false; // eligible, matched ordinary attention
@@ -861,11 +870,12 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     const int kv_mode = attn_kernel_mode(pools.p[0]);
     const bool tq4 = (kv_mode == 4);
     for (int64_t z = 0; z < n_q; ++z) {
-        if (!pools.p[z].page_table) {
-            std::fprintf(stderr, "qsa_decode_attn_slots: missing page table\n");
+        const int z_mode = (z == 0) ? kv_mode : attn_kernel_mode_with_tq4(pools.p[z], tq4);
+        if (!valid_attn_pools(pools.p[z], z_mode)) {
+            std::fprintf(stderr, "qsa_decode_attn_slots: incomplete KV pools\n");
             std::exit(1);
         }
-        if (z > 0 && attn_kernel_mode_with_tq4(pools.p[z], tq4) != kv_mode) return false;
+        if (z > 0 && z_mode != kv_mode) return false;
     }
 #if defined(STRATA_ATTN_PRE75_BUILT)
     const bool use_rdna3_dpp = rdna3_dpp_attn();
@@ -934,7 +944,8 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     const bool use_rdna3_dpp = rdna3_dpp_attn();
     bool per_row = !use_rdna3_dpp && kv_mode != kKvModeFp8 && lane_cell_attn();
     for (int64_t r = 0; !per_row && r < n_q; ++r) {
-        if (!rows.p[r].page_table || (r > 0 && attn_kernel_mode_with_tq4(rows.p[r], tq4) != kv_mode)) per_row = true;
+        const int r_mode = (r == 0) ? kv_mode : attn_kernel_mode_with_tq4(rows.p[r], tq4);
+        if (!valid_attn_pools(rows.p[r], r_mode) || (r > 0 && r_mode != kv_mode)) per_row = true;
     }
 #if defined(STRATA_ATTN_PRE75_BUILT)
     bool use_pre75 = !per_row && use_rdna3_dpp;
@@ -997,11 +1008,7 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         std::exit(1);
     }
     const int kv_mode = attn_kernel_mode(pools);
-    if ((kv_mode == 3 || kv_mode == 4)
-            ? (!pools.k_scale || !pools.v_q4)
-            : (kv_mode == 2 ? (!pools.v_q4)
-                            : ((kv_mode == 1 || kv_mode == kKvModeFp8) ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
-                                                                       : (!pools.k_pool || !pools.v_pool)))) {
+    if (!valid_attn_pools(pools, kv_mode)) {
         std::fprintf(stderr, "qsa_decode_attn: incomplete KV pools\n");
         std::exit(1);
     }
@@ -1048,9 +1055,10 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int daily_chunk,
                                  void* stream) {
-    if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head_kv <= 0 ||
+    if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head_kv <= 0 || s.page_size <= 0 ||
         s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || cap > INT32_MAX || !scratch ||
-        !q || !ids || !steps || !pools.page_table || (daily_chunk != 0 && daily_chunk != 1)) {
+        !q || !ids || !steps || !valid_attn_pools(pools, attn_kernel_mode(pools)) ||
+        (daily_chunk != 0 && daily_chunk != 1)) {
         std::fprintf(stderr, "qsa_decode_attn_chunks_only: unsupported geometry or missing buffers\n");
         std::exit(1);
     }

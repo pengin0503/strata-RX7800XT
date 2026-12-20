@@ -87,7 +87,7 @@ __host__ __device__
 #endif
 constexpr int64_t gdn_bundle_gate(int tile, int head, int lane, int64_t rows) {
     const int64_t i = int64_t(tile) * 64 * 32 + (head - 32) * 128 + lane;
-    return head >= 32 && head < 48 && i < rows * 32 ? i : -1;
+    return head >= 32 && head < 48 && rows > 0 && i >= 0 && i / 32 < rows ? i : -1;
 }
 #if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__

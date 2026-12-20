@@ -283,9 +283,9 @@ inline Zen5ShadowPrefetchPlan compute_zen5_nt_prefetch_plan(
     if (vectors > 0ULL && target_lines > vectors) target_lines = vectors;
 
     const std::uint64_t nt_threshold = (host.l2_bytes / host.physical_cores) / 2ULL;
-    const double stream_us = static_cast<double>(aligned) / (host.ddr5_bandwidth_gbps * 1000.0);
+    const double stream_us = (static_cast<double>(aligned) / host.ddr5_bandwidth_gbps) / 1000.0;
 
-    plan.valid = std::isfinite(stream_us);
+    plan.valid = std::isfinite(stream_us) && (aligned == 0ULL || stream_us > 0.0);
     plan.raw_bytes = raw_bytes;
     plan.aligned_bytes = aligned;
     plan.l3_aligned_slot_bytes = l3_slot;
@@ -546,6 +546,31 @@ public:
                 return ShadowCacheStatus::RejectedCapacityNoNvme;
             }
             if (e.tier == ShadowTier::Tier2Zen5Ddr5Shadow) {
+                // Pre-validate second hop (T1 -> T0) before committing T2 -> T1 to avoid partial state mutation.
+                if (e.prefer_rtx3060_secondary || !can_fit_rx7800xt_vram(e.aligned_bytes)) {
+                    return ShadowCacheStatus::HysteresisHeld;
+                }
+                if (!mall_cooldown_ready(e)) {
+                    ++cooldown_blocked_transitions_;
+                    return ShadowCacheStatus::BlockedByCooldown;
+                }
+                if (!can_fit_mall(e.aligned_bytes)) {
+                    const std::uint64_t mall_cap = topology_.rx7800xt.mall_usable_pin_cap_bytes;
+                    const std::uint64_t free_mall = (mall_used_bytes_ <= mall_cap) ? (mall_cap - mall_used_bytes_) : 0ULL;
+                    std::uint64_t reclaimable = 0ULL;
+                    for (const auto& kv : entries_) {
+                        const ShadowCacheEntry& cand = kv.second;
+                        if (cand.block_id == e.block_id || cand.tier != ShadowTier::Tier0MallHotPin ||
+                            !mall_cooldown_ready(cand) ||
+                            e.heat_score < cand.heat_score + policy_.mall_eviction_hysteresis_margin) {
+                            continue;
+                        }
+                        reclaimable = sota_common::saturating_add_u64(reclaimable, cand.aligned_bytes);
+                    }
+                    if (sota_common::saturating_add_u64(free_mall, reclaimable) < e.aligned_bytes) {
+                        return ShadowCacheStatus::HysteresisHeld;
+                    }
+                }
                 const ShadowCacheStatus t1_st = promote_t2_to_t1_internal(e, nullptr);
                 if (t1_st != ShadowCacheStatus::Ok) return t1_st;
             }
@@ -557,6 +582,20 @@ public:
                        : promote_t2_to_t1_internal(e, nullptr);
         }
         if (e.tier == ShadowTier::Tier0MallHotPin) {
+            // Pre-validate second hop (T1 -> T2) before committing T0 -> T1 to avoid partial demotion.
+            if (!pcie_cooldown_ready(e)) {
+                ++cooldown_blocked_transitions_;
+                return ShadowCacheStatus::BlockedByCooldown;
+            }
+            if (!e.has_ddr5_shadow_mirror && !can_fit_ddr5(e.ddr5_slot_bytes)) {
+                ++nvme_spill_rejections_;
+                return ShadowCacheStatus::RejectedCapacityNoNvme;
+            }
+            const bool needs_d2h = (!e.has_ddr5_shadow_mirror) || e.shadow_mirror_dirty;
+            if (needs_d2h && !can_transfer_pcie(e.aligned_bytes)) {
+                ++pcie_bw_blocked_transitions_;
+                return ShadowCacheStatus::BlockedByPcieBandwidth;
+            }
             const ShadowCacheStatus d0 = demote_t0_to_t1_internal(e, nullptr);
             if (d0 != ShadowCacheStatus::Ok) return d0;
         }

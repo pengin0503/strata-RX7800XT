@@ -83,7 +83,7 @@ inline size_t env_prefetch_ahead(size_t dflt = 16u) noexcept {
     char* end = nullptr;
     const unsigned long long n = std::strtoull(v, &end, 10);
     if (errno != 0 || end == v || *end != '\0' || n == 0u) return dflt;
-    return static_cast<size_t>(std::min<unsigned long long>(n, 64ull));
+    return static_cast<size_t>((std::min<unsigned long long>)(n, 64ull));
 }
 
 inline bool zen5_avx512_table_env_enabled() noexcept {
@@ -227,7 +227,7 @@ inline float fp16_bits_to_f32(uint16_t h) noexcept {
             f = (sign << 31) | (exp << 23) | (man << 13);
         }
     } else if (exp == 31u) {
-        f = (sign << 31) | 0x7F800000u | (man << 13);
+        f = (sign << 31) | 0x7F800000u | (man ? ((man << 13) | 0x00400000u) : 0u);
     } else {
         f = (sign << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
     }
@@ -778,10 +778,10 @@ inline void gather_dequant_ram_table(
         return;
     }
 
-    const size_t ahead = (prefetch_ahead > 0u) ? std::min<size_t>(prefetch_ahead, 64u) : 0u;
+    const size_t ahead = (prefetch_ahead > 0u) ? (std::min<size_t>)(prefetch_ahead, 64u) : 0u;
     // Stage 1: Fire upfront random-DRAM prefetches into Zen 5 LFBs in parallel.
     // For single-token PLE (n_rows == 16, ahead == 16), all 16 random cache lines overlap simultaneously.
-    const size_t pre_init = std::min(n_rows, ahead);
+    const size_t pre_init = (std::min)(n_rows, ahead);
     for (size_t i = 0; i < pre_init; ++i) {
         const uint64_t rid = static_cast<uint64_t>(row_ids[i]);
         if (rid < table_rows) {

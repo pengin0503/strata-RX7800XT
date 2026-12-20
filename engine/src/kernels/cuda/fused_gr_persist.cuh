@@ -87,8 +87,8 @@ __device__ __forceinline__ bool grid_sync(unsigned* bar, unsigned long long tick
         if (vb[48] != 0u) ab = 1;
         s_abort = ab;
     }
-    __syncthreads();
     __threadfence();
+    __syncthreads();
     return s_abort == 0;
 #else
     __shared__ int s_abort;
@@ -298,8 +298,8 @@ struct DevState {
     double* partd = nullptr;
     double* sspd = nullptr;
     unsigned* bar = nullptr;
-    int max_t = 0;      // 0: off on this card
-    bool tried = false;
+    std::atomic<int> max_t{0};      // 0: off on this card
+    std::atomic<bool> tried{false};
 };
 DevState g_dev[64];
 using KFn = void (*)(PArgs);
@@ -352,12 +352,21 @@ bool env_on() {
 void fused_gr_persist_init() {
     if (!hcp::env_on()) return;
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64 || hcp::g_dev[dev].tried) return;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (hcp::g_dev[dev].tried.load(std::memory_order_acquire)) return;
+    static std::mutex persist_mu;
+    std::lock_guard<std::mutex> lk(persist_mu);
     hcp::DevState& st = hcp::g_dev[dev];
-    st.tried = true;
+    if (st.tried.load(std::memory_order_relaxed)) return;
+    st.tried.store(true, std::memory_order_release);
     cudaDeviceProp prop{};
-    cudaGetDeviceProperties(&prop, dev);
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
     if (prop.warpSize != 32) {
         std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: the kernel is written for 32-lane waves "
                              "(this card runs %d)\n", dev, prop.warpSize);
@@ -507,7 +516,7 @@ void fused_gr_persist_init() {
                              "multiprocessors (the check timed out)\n", dev, mp);
         return;
     }
-    st.max_t = max_t;
+    st.max_t.store(max_t, std::memory_order_release);
     std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1: the verifier's hyper-connection read runs as one "
                          "persistent kernel (80 blocks on %d multiprocessors, up to %d tokens; %d token counts timed out in "
                          "the check; checked against the default read, max relative difference %.2g)\n", dev, mp, max_t,
@@ -517,10 +526,12 @@ void fused_gr_persist_init() {
 bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
     if (!a || n_tok < 1 || n_tok > kFusedGrMaxT || a[0].up_fp16 || !hcp::env_on()) return false;
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
     const hcp::DevState& st = hcp::g_dev[dev];
-    if (n_tok > st.max_t) return false;
+    if (n_tok > st.max_t.load(std::memory_order_acquire)) return false;
     if (a[0].q8_down != nullptr || a[0].q8_up != nullptr) return false;    // STRATA_HC_Q8: the default read
     if (a[0].s_down != nullptr || a[0].s_up != nullptr) return false;      // #5560 STRATA_HC_REQ8: int8 rows + scales, the default read (it knows them)
     for (int t = 0; t < n_tok; ++t)

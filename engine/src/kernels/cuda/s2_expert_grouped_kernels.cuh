@@ -248,7 +248,7 @@ __device__ __forceinline__ int load_x_chunk(const uint8_t* __restrict__ xb, int 
 #pragma unroll
         for (int j = 0; j < 8; ++j) v[j] = p[j];
     }
-    v[8] = off != 0 ? p[8] : 0u;
+    v[8] = off == 2 ? (unsigned) *(const uint16_t*) (xb + 32) : (off != 0 ? p[8] : 0u);
     unsigned n[8];
     int hx = 0;
 #pragma unroll
@@ -912,7 +912,7 @@ group_resident_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, con
     if (i == 0) {
         int gi = 0, acc = 0;
         for (int j = 0; j < n; ++j)
-            if (first_s[j] == j) {
+            if (first_s[j] == j && e_s[j] >= 0) {
                 gidx_s[j] = gi;
                 gstart_s[gi] = acc;
                 grp_ptr[gi] = (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
@@ -925,7 +925,7 @@ group_resident_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, con
         counts[1] = acc;
     }
     s2_sync_lds();
-    if (i < n) {
+    if (i < n && e_s[first] >= 0 && k_per_tok > 0) {
         const int at = gstart_s[gidx_s[first]] + rank;
         ent_dst[at] = i;
         ent_tok[at] = i / k_per_tok;

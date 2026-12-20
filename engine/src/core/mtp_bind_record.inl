@@ -32,7 +32,8 @@ struct MtpProf {
         h.assign((size_t) kMpSlots * kMpGraphs, 0);
     }
     void stamp(int i, cudaStream_t cs) const {
-        if (on && d != nullptr && base >= 0) strata::kernels::gpu_stamp(d, base * kMpSlots + i, cs);
+        if (on && d != nullptr && base >= 0 && base < kMpGraphs && i >= 0 && i < kMpSlots)
+            strata::kernels::gpu_stamp(d, base * kMpSlots + i, cs);
     }
     void collect(int n_steps_run) {   // after the round's sync: the round graph and steps 1..n_steps_run-1
         if (!on || d == nullptr || h.empty()) return;
@@ -204,7 +205,7 @@ bool MtpDrafter::record_front(int T, int row0, const float* residual, cudaStream
         if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
             ne->gather_dev(tok_, T, emb_, cs);
         } else {
-            if (we->code_bits <= 0 || we->code_bits > 8 || (8 / we->code_bits) == 0 || we->group_elems <= 0) {
+            if (we->data == nullptr || we->ne0 <= 0 || we->code_bits <= 0 || we->code_bits > 8 || (8 / we->code_bits) == 0 || we->group_elems <= 0) {
                 err = "mtp: invalid token_embd quantization parameters";
                 return false;
             }
@@ -385,7 +386,8 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
                              MtpFrontTrial* shared_q81, bool* published, int* live_attention) {
     if (live_attention) *live_attention = -1;
     using namespace strata::kernels;
-    if (g_ == nullptr || ss_ == nullptr || wt_ == nullptr || step_row < 0) {
+    if (g_ == nullptr || ss_ == nullptr || wt_ == nullptr || step_row < 0 ||
+        (flow.direct && (flow.rows < 1 || flow.rows > max_t_))) {
         err = "mtp: record_rest arguments out of range";
         return false;
     }
@@ -469,6 +471,7 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
         cudaStream_t sh_cs = cs;
         if (branch_on) {
             if (cudaEventRecord(sh_fork_, cs) != cudaSuccess || cudaStreamWaitEvent(side_, sh_fork_, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
                 err = "mtp: the shared expert's branch";
                 return false;
             }
@@ -484,7 +487,7 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
         };
         if (branch_on) {
             shared_rows();
-            if (cudaEventRecord(sh_join_, side_) != cudaSuccess) { err = "mtp: the shared expert's branch"; return false; }
+            if (cudaEventRecord(sh_join_, side_) != cudaSuccess) { (void) cudaGetLastError(); err = "mtp: the shared expert's branch"; return false; }
         }
         // #783 PR-c (stuchapin909): a multi-token window routes in two launches (one router GEMV reading the weight once,
         // one top-10 over all rows - each row bitwise the single-token call) and combines in one
@@ -604,7 +607,7 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
         if (dhead_q4_packed_ && !coupled_rec_ && !top2_env() && mtp_q4_fused_argmax_on()) {
             const char* order_flag = std::getenv("STRATA_MTP_Q4_ORDERED");
             const bool only_ids = draft_ids_only();
-            const bool ordered = !only_ids && mtp_q4_packed::ordered_eligible(order_flag, (int) nv, T);
+            const bool ordered = !only_ids && sub && dvocab_ != nullptr && mtp_q4_packed::ordered_eligible(order_flag, (int) nv, T);
             if (ordered) {
                 mtp_q4_packed::project_ordered_argmax_prob(dhead_, xq_, (int) nv, dvocab_,
                                                            head_logits_, out_ids_, probs_, cs);

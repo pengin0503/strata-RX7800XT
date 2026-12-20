@@ -44,7 +44,7 @@ enum class WmmaInputDtype : uint8_t {
 ///   - RDNA3 (gfx11): interleaved `2 * i + (lane >> 4)`
 ///   - RDNA4 (gfx12): contiguous  `(lane >> 4) * 8 + i`
 STRATA_GFX1101_HD constexpr int wmma_d_row(int i, int lane) noexcept {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__)
     return (lane >> 4) * 8 + i;
 #else
     return 2 * i + (lane >> 4);
@@ -130,19 +130,21 @@ STRATA_GFX1101_HD std::array<float, 8> wmma_f32_16x16x16(
         return std::bit_cast<std::array<float, 8>>(d_vec);
     }
 #else
-    float dot = 0.0f;
-    for (std::size_t k = 0u; k < 16u; ++k) {
-        const float av = (Dtype == WmmaInputDtype::F16)
-                             ? strata::gfx1101::cvt::f16_to_f32(a_frag[k])
-                             : strata::gfx1101::cvt::bf16_to_f32(a_frag[k]);
-        const float bv = (Dtype == WmmaInputDtype::F16)
-                             ? strata::gfx1101::cvt::f16_to_f32(b_frag[k])
-                             : strata::gfx1101::cvt::bf16_to_f32(b_frag[k]);
-        dot += av * bv;
-    }
     std::array<float, 8> out = c_acc;
-    for (std::size_t i = 0u; i < 8u; ++i) {
-        out[i] += dot;
+    for (std::size_t k = 0u; k < 16u; ++k) {
+        float av = 0.0f;
+        float bv = 0.0f;
+        if constexpr (Dtype == WmmaInputDtype::F16) {
+            av = strata::gfx1101::cvt::f16_to_f32(a_frag[k]);
+            bv = strata::gfx1101::cvt::f16_to_f32(b_frag[k]);
+        } else {
+            av = strata::gfx1101::cvt::bf16_to_f32(a_frag[k]);
+            bv = strata::gfx1101::cvt::bf16_to_f32(b_frag[k]);
+        }
+        const float prod = av * bv;
+        for (std::size_t i = 0u; i < 8u; ++i) {
+            out[i] += prod;
+        }
     }
     return out;
 #endif

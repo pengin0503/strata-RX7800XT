@@ -130,7 +130,8 @@ inline size_t expert_source_env_size(const char* name, size_t default_val, size_
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return default_val;
     long parsed = 0;
-    if (!parse_env_long(v, parsed) || parsed < (long) min_val) return min_val;
+    if (!parse_env_long(v, parsed)) return default_val;
+    if (parsed < 0 || (size_t) parsed < min_val) return min_val;
     return (size_t) parsed;
 }
 

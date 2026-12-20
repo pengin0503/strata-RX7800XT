@@ -151,8 +151,8 @@ inline bool write_sve1_record(const std::string& out_path, const OutLike& out, s
         std::fwrite(hdr, sizeof(hdr), 1, f) == 1 &&
         std::fwrite(out.main.data(), sizeof(float) * static_cast<size_t>(dim),
                     static_cast<size_t>(rows), f) == static_cast<size_t>(rows);
-    std::fclose(f);
-    if (!ok) {
+    const bool close_ok = (std::fclose(f) == 0);
+    if (!ok || !close_ok) {
         err = "short write to " + out_path;
         return false;
     }
@@ -259,7 +259,7 @@ public:
                 res.error = "image token count overflow";
                 return res;
             }
-            if (eff_max > 0 && n_tok > eff_max + eff_max / 8) {
+            if (eff_max > 0 && n_tok > eff_max && (n_tok - eff_max) > eff_max / 8) {
                 res.error = "the picture became " + std::to_string(static_cast<long long>(n_tok)) +
                             " image tokens, over the limit of " +
                             std::to_string(static_cast<long long>(eff_max)) + " (vision.max_tokens)";
@@ -296,9 +296,15 @@ public:
                 VisionEncoder& vis;
                 ReturnFn& ret;
                 std::string& rerr;
-                ~LoanGuard() {
-                    vis.detach();
-                    if (!ret(rerr) && rerr.empty()) rerr = "restoring borrowed expert-cache slots failed";
+                ~LoanGuard() noexcept {
+                    try {
+                        vis.detach();
+                        if (!ret(rerr) && rerr.empty()) rerr = "restoring borrowed expert-cache slots failed";
+                    } catch (const std::exception& ex) {
+                        if (rerr.empty()) rerr = (ex.what() && ex.what()[0] != '\0') ? ex.what() : "restoring borrowed expert-cache slots failed";
+                    } catch (...) {
+                        if (rerr.empty()) rerr = "restoring borrowed expert-cache slots failed";
+                    }
                 }
             } guard{vision_dyn, return_fn, ret_err};
 
@@ -310,7 +316,7 @@ public:
                     try {
                         out = vision_dyn.encode(item.rgb.data(), item.sz.w, item.sz.h);
                     } catch (const std::exception& ex) {
-                        fail = ex.what();
+                        fail = (ex.what() && ex.what()[0] != '\0') ? ex.what() : "vision encode failed";
                         break;
                     }
                     const int64_t out_rows = out.rows;

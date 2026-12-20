@@ -14,7 +14,7 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
         for (int j = 0; j < i; ++j)
             if (items[j].slot == sl) return false;
         if (sl->device_ != device_ || sl->window_ != window_ || sl->cap_ != cap_ || sl->g_ != g_) return false;
-        if (sl->max_t_ < 2 || std::min(sl->max_t_ - 1, sl->max_drafts_) != 1) return false;
+        if (sl->max_t_ < 2 || (std::min)(sl->max_t_ - 1, sl->max_drafts_) != 1) return false;
         if (sl->coupled_active_ || sl->cell_floor_enabled() || sl->chain_live_ || sl->experts_lent_) return false;
         if (sl->rr_res_ != nullptr) return false;
         if (sl->hnorm_stream_ != hnorm_stream_ || sl->q4_ != q4_ || sl->q4_head_ != q4_head_ ||
@@ -31,8 +31,8 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
 
 bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
     if (bm_ready_) return true;
-    const int cap_m = std::min(std::min(max_t_, strata::kernels::kFusedGrMaxT),
-                               std::min(strata::kernels::kQsaAttnMaxSlots, 8));
+    const int cap_m = (std::min)(std::min(max_t_, strata::kernels::kFusedGrMaxT),
+                               (std::min)(strata::kernels::kQsaAttnMaxSlots, 8));
     if (cap_m < 2 || g_ == nullptr) { err = "mtp batch: max_t < 2"; return false; }
     const ModelGeometry& g = *g_;
     const uint64_t M = (uint64_t) cap_m, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc;
@@ -86,6 +86,11 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
     };
     Bump count;
     carve(count);
+    if (count.overflow || count.used == 0 || count.used > SIZE_MAX) {
+        cleanup();
+        err = "mtp batch: staging buffer size overflow";
+        return false;
+    }
     if (cudaMalloc(&bm_arena_, count.used) != cudaSuccess) {
         (void) cudaGetLastError();
         cleanup();
@@ -101,6 +106,12 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
     Bump real;
     real.base = (uint8_t*) bm_arena_;
     carve(real);
+    if (real.overflow) {
+        (void) mtp_stream_sync(cs_);
+        cleanup();
+        err = "mtp batch: staging buffer layout overflow";
+        return false;
+    }
     vram_ += count.used;
     bm_max_t_ = cap_m;
     bm_ready_ = true;
@@ -129,7 +140,7 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
         if (const NativeEmbed* ne = native_embed()) {
             ne->gather_dev(tok_d, T, emb_, cs);
         } else {
-            if (we->code_bits <= 0 || we->code_bits > 8 || (8 / we->code_bits) == 0 || we->group_elems <= 0) {
+            if (we->data == nullptr || we->ne0 <= 0 || we->code_bits <= 0 || we->code_bits > 8 || (8 / we->code_bits) == 0 || we->group_elems <= 0) {
                 err = "mtp batch: invalid token_embd quantization parameters";
                 return false;
             }
@@ -403,39 +414,52 @@ bool MtpDrafter::capture_batch_slots(const MtpSlotFronts& plan, unsigned mask, b
     using namespace strata::kernels;
     const int64_t NH = g_->n_head;
     const int M = bm_max_t_;
-    if (!eager && cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "mtp batch: begin capture";
-        return false;
+    if (!eager) {
+        const cudaError_t cap_e = cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal);
+        if (cap_e != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = std::string("mtp batch: begin capture: ") + cudaGetErrorString(cap_e);
+            return false;
+        }
     }
-    if (n_cu > 0) {
-        const MappedCopy in[6] = {
-            {bm_tok_, m_bm_tok_, n_cu},
-            {bm_step_, m_bm_step_, (int64_t) n_cu * 4},
-            {bm_pos_, m_bm_pos_, (int64_t) n_cu * NH},
-            {bm_tok_ + M, m_bm_tok_ + M, n_acc},
-            {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) n_acc * 4},
-            {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) n_acc * NH},
-        };
-        copy_from_mapped_multi(in, 6, cs_);
-    } else {
-        const MappedCopy in[3] = {
-            {bm_tok_ + M, m_bm_tok_ + M, n_acc},
-            {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) n_acc * 4},
-            {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) n_acc * NH},
-        };
-        copy_from_mapped_multi(in, 3, cs_);
+    bool ok = false;
+    try {
+        if (n_cu > 0) {
+            const MappedCopy in[6] = {
+                {bm_tok_, m_bm_tok_, n_cu},
+                {bm_step_, m_bm_step_, (int64_t) n_cu * 4},
+                {bm_pos_, m_bm_pos_, (int64_t) n_cu * NH},
+                {bm_tok_ + M, m_bm_tok_ + M, n_acc},
+                {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) n_acc * 4},
+                {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) n_acc * NH},
+            };
+            copy_from_mapped_multi(in, 6, cs_);
+        } else {
+            const MappedCopy in[3] = {
+                {bm_tok_ + M, m_bm_tok_ + M, n_acc},
+                {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) n_acc * 4},
+                {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) n_acc * NH},
+            };
+            copy_from_mapped_multi(in, 3, cs_);
+        }
+        ok = plan.record([&](bool catchup, int rows, bool omit) {
+            const int off = catchup ? 0 : M;
+            return record_front_slots(rows, bm_tok_ + off, bm_step_ + off * 4, bm_pos_ + off * NH,
+                                      catchup ? bm_Rin_cu_ : bm_Rin_acc_, catchup ? states_cu : states_acc, cs_, err, omit);
+        });
+        if (ok)
+            ok = record_rest_slots(n_acc, bm_step_ + M * 4, bm_pos_ + M * NH, states_acc, cs_, err);
+    } catch (const std::exception& e) {
+        err = std::string("mtp batch: ") + e.what();
+        ok = false;
+    } catch (...) {
+        err = "mtp batch: unknown exception during capture";
+        ok = false;
     }
-    bool ok = plan.record([&](bool catchup, int rows, bool omit) {
-        const int off = catchup ? 0 : M;
-        return record_front_slots(rows, bm_tok_ + off, bm_step_ + off * 4, bm_pos_ + off * NH,
-                                  catchup ? bm_Rin_cu_ : bm_Rin_acc_, catchup ? states_cu : states_acc, cs_, err, omit);
-    });
-    if (ok)
-        ok = record_rest_slots(n_acc, bm_step_ + M * 4, bm_pos_ + M * NH, states_acc, cs_, err);
     if (eager) { out_exec = nullptr; return ok; }
     cudaGraphExec_t exec = nullptr;
     if (!finish_capture(cs_, ok, exec, "batch slots", err)) return false;
-    bm_graphs_.insert(key, exec);
+    bm_graphs_.insert(key, exec, [](cudaGraphExec_t e) { if (e) cudaGraphExecDestroy(e); });
     out_exec = exec;
     return true;
 }
@@ -472,7 +496,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
     const bool profile_or_timing = env_flag_1("STRATA_MTP_PROFILE") || env_flag_1("STRATA_DRAFT_TIMING");
     const bool ab_probe = env_flag_1("STRATA_AB_DECODE_PROBE");
     for (int base = 0; base < n_items; base += M) {
-        const int chunk = std::min(M, n_items - base);
+        const int chunk = (std::min)(M, n_items - base);
         QsaState* states_cu[8] = {};
         QsaState* states_acc[8] = {};
         int cu_items[8] = {};
@@ -515,6 +539,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 if (cudaMemcpyAsync(bm_Rin_cu_ + (size_t) c * HCN, it.R_rows, hcn_bytes,
                                     cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
                     err = std::string("mtp batch: staging catch-up R failed: ") + cudaGetErrorString(cudaGetLastError());
+                    (void) mtp_stream_sync(cs_);
                     return false;
                 }
             }
@@ -524,6 +549,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 if (cudaMemcpyAsync(bm_Rin_acc_ + (size_t) i * HCN, it.R_rows + (size_t) a * HCN, hcn_bytes,
                                     cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
                     err = std::string("mtp batch: staging accepted R failed: ") + cudaGetErrorString(cudaGetLastError());
+                    (void) mtp_stream_sync(cs_);
                     return false;
                 }
             }
@@ -533,6 +559,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             if (!capture()) return false;
         } else if (cudaGraphLaunch(exec, cs_) != cudaSuccess) {
             err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
+            (void) mtp_stream_sync(cs_);
             return false;
         }
         (void) cudaStreamQuery(cs_);

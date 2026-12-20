@@ -26,6 +26,8 @@ struct Packet {
     const char* error = nullptr;
 };
 
+static_assert(sizeof(float) == sizeof(int32_t), "gated_proposal assumes 32-bit float");
+
 inline float probability(const int32_t* row, int entry) {
     float p;
     std::memcpy(&p, row + kEntries + entry, sizeof(p));
@@ -33,6 +35,7 @@ inline float probability(const int32_t* row, int entry) {
 }
 
 inline float mass_at(const int32_t* row, int id) {
+    if (!row || id < 0) return 0.0f;
     for (int i = 0; i < kEntries && row[i] >= 0; ++i)
         if (row[i] == id) return probability(row, i);
     return 0.0f;
@@ -42,7 +45,8 @@ inline float mass_at(const int32_t* row, int id) {
 // only entries at or above theta; otherwise retain the rescue token as well.
 inline bool mask_row(const int32_t* raw, int32_t* masked, float theta, int rescue_id, int vocab) {
     if (!raw || !masked || !std::isfinite(theta) || theta < 0.0f || vocab <= 0) return false;
-    std::memcpy(masked, raw, kStride * sizeof(int32_t));
+    std::array<int32_t, kStride> tmp{};
+    std::memcpy(tmp.data(), raw, kStride * sizeof(int32_t));
     int n = 0;
     for (; n < kEntries && raw[n] >= 0; ++n) {
         const float q = probability(raw, n);
@@ -51,14 +55,16 @@ inline bool mask_row(const int32_t* raw, int32_t* masked, float theta, int rescu
             if (raw[j] == raw[n]) return false;
         if (!(q >= theta || raw[n] == rescue_id)) {
             const float zero = 0.0f;
-            std::memcpy(masked + kEntries + n, &zero, sizeof(zero));
+            std::memcpy(tmp.data() + kEntries + n, &zero, sizeof(zero));
         }
     }
-    return n > 0;
+    if (n <= 0) return false;
+    std::memmove(masked, tmp.data(), kStride * sizeof(int32_t));
+    return true;
 }
 
 inline bool draw_matches(const int32_t* raw, int d, float score, int vocab) {
-    if (d < 0 || d >= vocab || !std::isfinite(score)) return false;
+    if (!raw || d < 0 || d >= vocab || !std::isfinite(score)) return false;
     const float q = mass_at(raw, d);
     return q > 0.0f && std::memcmp(&q, &score, sizeof(q)) == 0;
 }
@@ -76,7 +82,7 @@ inline bool make_packet(Packet& out, const int32_t* raw_q, const int32_t* drafts
         return false;
     };
     if (capacity < 1 || capacity > kRows || budget < 0 || budget >= capacity || n_generated < 0 ||
-        n_generated > budget || !std::isfinite(theta) || theta < 0.0f) return fail("invalid attempt budget/count");
+        n_generated > budget || vocab <= 0 || !std::isfinite(theta) || theta < 0.0f) return fail("invalid attempt budget/count");
     if (initial) {
         if (n_generated != 0) return fail("initial window has stale attempts");
         return true; // No proposal attempt: ordinary single-row sampling.
@@ -105,7 +111,7 @@ inline bool make_packet(Packet& out, const int32_t* raw_q, const int32_t* drafts
         const int32_t* raw = raw_q + (size_t) j * kStride;
         int32_t* mu = out.mu.data() + (size_t) j * kStride;
         if (j > 0 && !mask_row(raw, mu, theta, -1, vocab)) return fail("invalid later q");
-        if (!draw_matches(raw, drafts[j], scores[j], vocab)) return fail("raw q(D) differs from own-score dprob");
+        if (j > 0 && !draw_matches(raw, drafts[j], scores[j], vocab)) return fail("raw q(D) differs from own-score dprob");
         out.attempts = j + 1;
         const bool offer = scores[j] >= theta;
         if (!offer) {

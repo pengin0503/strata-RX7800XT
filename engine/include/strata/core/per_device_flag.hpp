@@ -7,38 +7,52 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <type_traits>
 
 namespace strata::core {
 
 template <int N = 64>
 class PerDeviceFlag {
+    static_assert(N > 0, "PerDeviceFlag: N must be positive");
 public:
     /// The answer for device `dev`: supports both `probe(dev)` (per_device_flag API) and `probe()` (ink_caps API).
     template <class Probe>
     bool get(int dev, Probe&& probe) {
+        if (dev < 0) return false;
         if constexpr (std::is_invocable_v<Probe, int>) {
-            if (dev < 0 || dev >= N) return probe(dev);
-            signed char v = v_[dev].load(std::memory_order_relaxed);
+            if (dev >= N) return probe(dev);
+            const auto idx = static_cast<std::size_t>(dev);
+            signed char v = v_[idx].load(std::memory_order_acquire);
             if (v == 0) {
-                v = probe(dev) ? 2 : 1;
-                v_[dev].store(v, std::memory_order_relaxed);
+                const signed char computed = probe(dev) ? 2 : 1;
+                signed char expected = 0;
+                if (v_[idx].compare_exchange_strong(expected, computed, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    v = computed;
+                } else {
+                    v = expected;
+                }
             }
             return v == 2;
         } else {
-            if (dev < 0) return false;
-            if (dev >= N) dev = N - 1;
-            signed char v = v_[dev].load(std::memory_order_relaxed);
+            if (dev >= N) return probe();
+            const auto idx = static_cast<std::size_t>(dev);
+            signed char v = v_[idx].load(std::memory_order_acquire);
             if (v == 0) {
-                v = probe() ? 2 : 1;
-                v_[dev].store(v, std::memory_order_relaxed);
+                const signed char computed = probe() ? 2 : 1;
+                signed char expected = 0;
+                if (v_[idx].compare_exchange_strong(expected, computed, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    v = computed;
+                } else {
+                    v = expected;
+                }
             }
             return v == 2;
         }
     }
 
 private:
-    std::atomic<signed char> v_[N] = {};   // 0 not asked yet, 1 no, 2 yes
+    std::atomic<signed char> v_[static_cast<std::size_t>(N)] = {};   // 0 not asked yet, 1 no, 2 yes
 };
 
 }  // namespace strata::core

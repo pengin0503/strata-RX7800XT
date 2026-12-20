@@ -147,8 +147,8 @@ bool check_experts_gguf_files(const std::string& gguf, const strata::kernels::cp
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
-            if (fm.down_off > blob) {
-                err = "native_experts.txt has invalid blob layout (down_off > blob) at layer " + std::to_string(l);
+            if (fm.down_off > blob || fm.up_off > fm.down_off || fm.up_off > fm.down_off - fm.up_off) {
+                err = "native_experts.txt has invalid blob layout (up_off/down_off) at layer " + std::to_string(l);
                 return false;
             }
             const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
@@ -242,11 +242,18 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
     (void) unbuffered;
 #endif
     auto worker = [&]() {
-        // Linux POSIX pread() directly into chunk buffer: avoids stdio double-buffering and extra lseek syscalls.
+#if defined(_WIN32)
+        struct FileCloser {
+            std::FILE* fp = nullptr;
+            ~FileCloser() { if (fp != nullptr) std::fclose(fp); }
+        } file;
+#else
+        // POSIX pread() directly into chunk buffer: avoids stdio double-buffering and extra lseek syscalls.
         struct FdCloser {
             int fd = -1;
             ~FdCloser() { if (fd >= 0) ::close(fd); }
         } file;
+#endif
         std::string open_name;
         std::vector<uint8_t> buf;
         for (;;) {
@@ -260,7 +267,12 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
             }
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
-            if (fm.down_off > blob) {
+            if (fm.down_off > blob || fm.up_off > fm.down_off || fm.up_off > fm.down_off - fm.up_off) {
+                bad.store(true, std::memory_order_relaxed);
+                return;
+            }
+            if (pad != nullptr && ((size_t) l >= pad->dst_off.size() || (size_t) l >= pad->stride.size() ||
+                                   blob > pad->stride[(size_t) l])) {
                 bad.store(true, std::memory_order_relaxed);
                 return;
             }
@@ -275,6 +287,11 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 // the handle is kept while consecutive roles share a file (every layer of a v3 pack)
                 const std::string name = expert_gguf_file(gguf, lay, l, r);
                 if (name != open_name) {
+#if defined(_WIN32)
+                    if (file.fp != nullptr) { std::fclose(file.fp); file.fp = nullptr; }
+                    file.fp = std::fopen(name.c_str(), "rb");
+                    if (file.fp == nullptr) { bad.store(true, std::memory_order_relaxed); return; }
+#else
                     if (file.fd >= 0) { ::close(file.fd); file.fd = -1; }
                     for (;;) {
                         file.fd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
@@ -284,12 +301,25 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
 #if defined(__linux__)
                     (void) ::posix_fadvise(file.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
+#endif
                     open_name = name;
                 }
-                const int fd = file.fd;
                 const uint64_t src = lay.gguf_off[(size_t) (3 * l + r)];
                 const uint64_t total = per[r] * (uint64_t) lay.n_expert;
-                const uint64_t chunk_experts = std::min<uint64_t>(16, (uint64_t) lay.n_expert);
+#if defined(_WIN32)
+                if (src > (uint64_t) (std::numeric_limits<long long>::max)() ||
+                    total > (uint64_t) (std::numeric_limits<long long>::max)() - src) {
+                    bad.store(true, std::memory_order_relaxed);
+                    return;
+                }
+#else
+                if (src > (uint64_t) (std::numeric_limits<off_t>::max)() ||
+                    total > (uint64_t) (std::numeric_limits<off_t>::max)() - src) {
+                    bad.store(true, std::memory_order_relaxed);
+                    return;
+                }
+#endif
+                const uint64_t chunk_experts = (std::min<uint64_t>)(16, (uint64_t) lay.n_expert);
                 const uint64_t chunk = per[r] * chunk_experts;           // up to 16 experts per read
                 if (chunk > (std::numeric_limits<size_t>::max)()) {
                     bad.store(true, std::memory_order_relaxed);
@@ -297,7 +327,15 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 }
                 if (buf.size() < (size_t) chunk) buf.resize((size_t) chunk);
                 for (uint64_t done = 0; done < total; done += chunk) {
-                    const uint64_t n = std::min<uint64_t>(chunk, total - done);
+                    const uint64_t n = (std::min<uint64_t>)(chunk, total - done);
+#if defined(_WIN32)
+                    if (STRATA_FSEEK64(file.fp, src + done) != 0 ||
+                        std::fread(buf.data(), 1, (size_t) n, file.fp) != (size_t) n) {
+                        bad.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+#else
+                    const int fd = file.fd;
                     uint64_t got = 0;
                     while (got < n) {
                         const ssize_t rbytes = ::pread(fd, buf.data() + got, (size_t) (n - got),
@@ -310,6 +348,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         if (rbytes == 0) { bad.store(true, std::memory_order_relaxed); return; }
                         got += (uint64_t) rbytes;
                     }
+#endif
                     const uint64_t count = n / per[r];
                     const uint64_t e0 = done / per[r];
                     for (uint64_t k = 0; k < count; ++k) {
@@ -318,7 +357,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 }
 #if defined(__linux__)
                 if (unbuffered) {
-                    (void) ::posix_fadvise(fd, (off_t) src, (off_t) total, POSIX_FADV_DONTNEED);
+                    (void) ::posix_fadvise(file.fd, (off_t) src, (off_t) total, POSIX_FADV_DONTNEED);
                 }
 #endif
             }
@@ -326,9 +365,12 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
     };
     std::vector<std::thread> pool;
     if (threads > 1) pool.reserve((size_t) (threads - 1));
-    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+    for (int i = 1; i < threads; ++i) {
+        try { pool.emplace_back(worker); }
+        catch (const std::exception&) { break; }
+    }
     worker();
-    for (auto& t : pool) t.join();
+    for (auto& t : pool) if (t.joinable()) t.join();
     if (bad) {
         st.seconds = -1.0;
         st.ok = false;

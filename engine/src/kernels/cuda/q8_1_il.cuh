@@ -16,6 +16,7 @@ namespace {
 // NC columns of the block-major (PM false) or position-major copy: u(b, p, o) = int p of q8_1 block b of every column,
 // scales(b, o) = their scales
 template <int NC, bool PM> struct Q81Il {
+    static_assert(NC >= 2 && NC <= 8, "Q81Il requires 2 <= NC <= 8");
     static constexpr int CP = native_q8_1_il_cp(NC);
     const int* __restrict__ q;
     const float* __restrict__ d;
@@ -142,6 +143,7 @@ struct Q81IlParts {
     const float* d;
 };
 inline Q81IlParts q8_1_il_parts(const void* x_il, int n_in, int ncols) {
+    if (n_in < 0 || ncols < 2 || ncols > 8) return {nullptr, nullptr, nullptr};
     const std::size_t words = std::size_t(n_in / 32) * 8 * std::size_t(native_q8_1_il_cp(ncols));
     const int* bm = static_cast<const int*>(x_il);
     return {bm, bm + words, reinterpret_cast<const float*>(bm + 2 * words)};

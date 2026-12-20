@@ -411,7 +411,9 @@ inline DraftLmHeadMemoryMetrics estimate_rx7800xt_draft_lm_head_metrics(
   const uint64_t row_scale = draft_lm_head_row_scale_bytes(mode, hidden_size);
   m.bytes_per_row = row_payload + row_scale;
 
-  m.fp32_total_bytes = full_v * h * 4ULL;
+  bool fp32_ovf = false;
+  m.fp32_total_bytes = checked_mul_u64(checked_mul_u64(full_v, h, &fp32_ovf), 4ULL, &fp32_ovf);
+  if (fp32_ovf) m.fp32_total_bytes = std::numeric_limits<uint64_t>::max();
   m.weight_payload_bytes = eff_v * row_payload;
   m.scale_metadata_bytes = eff_v * row_scale;
   m.total_bytes = m.weight_payload_bytes + m.scale_metadata_bytes;
@@ -694,13 +696,16 @@ class QuantizedDraftLmHead {
         const float a = std::fabs(detail::sanitize_f32_qlm(row[c]));
         if (a > amax) amax = a;
       }
-      const float scale = (amax > 0.0f) ? (amax / kDraftLmHeadFp8E4M3MaxF32) : 1.0f;
-      const float inv_scale = (amax > 0.0f) ? (1.0f / scale) : 0.0f;
+      const double scale_d = (amax > 0.0f)
+                                 ? (static_cast<double>(amax) / static_cast<double>(kDraftLmHeadFp8E4M3MaxF32))
+                                 : 1.0;
+      const float scale = (scale_d > 0.0 && std::isfinite(scale_d)) ? static_cast<float>(scale_d) : 1.0f;
+      const double inv_scale_d = (amax > 0.0f && scale_d > 0.0 && std::isfinite(scale_d)) ? (1.0 / scale_d) : 0.0;
       fp8_row_scales_[r] = scale;
 
       uint8_t* dst = fp8_codes_.data() + r * h;
       for (size_t c = 0U; c < h; ++c) {
-        dst[c] = detail::encode_fp8_e4m3fn(detail::sanitize_f32_qlm(row[c]) * inv_scale);
+        dst[c] = detail::encode_fp8_e4m3fn(static_cast<float>(static_cast<double>(detail::sanitize_f32_qlm(row[c])) * inv_scale_d));
       }
     }
   }
@@ -760,9 +765,9 @@ class QuantizedDraftLmHead {
             max_v = val;
           }
         }
-        const float d = max_v / -8.0f;
+        const float d = std::clamp(max_v / -8.0f, -65504.0f, 65504.0f);
         const uint16_t d_fp16 = detail::f32_to_f16_bits(d);
-        const float d_quant = detail::f16_bits_to_f32(d_fp16);
+        const float d_quant = strata::quant::fp16_to_fp32_finite(d_fp16);
         const float inv_d = (d_quant != 0.0f) ? (1.0f / d_quant) : 0.0f;
 
         Q4_0Block32 blk{};
@@ -829,7 +834,7 @@ class QuantizedDraftLmHead {
         double acc = 0.0;
         for (size_t b = 0U; b < blocks_per_row; ++b) {
           const Q4_0Block32& blk = row_blks[b];
-          const double d = static_cast<double>(detail::f16_bits_to_f32(blk.d_fp16));
+          const double d = static_cast<double>(strata::quant::fp16_to_fp32_finite(blk.d_fp16));
           const float* hx = hidden + b * kDraftLmHeadBlockSize;
           double blk_dot = 0.0;
           for (size_t j = 0U; j < 16U; ++j) {

@@ -485,6 +485,7 @@ bool can_append_x4(const int8_t* k_q, const int8_t* v_q, const float* kcur, cons
     if (host != nullptr) {
         if (host->k_q != nullptr && (reinterpret_cast<uintptr_t>(host->k_q) & 3u) != 0u) return false;
         if (host->v_q != nullptr && (reinterpret_cast<uintptr_t>(host->v_q) & 3u) != 0u) return false;
+        if (host->cold.active() && ((host->cold.begin & 3u) != 0u || (host->cold.saved_per_pool() & 3u) != 0u)) return false;
     }
     return true;
 }
@@ -539,6 +540,14 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
                        const QsaShapes& s, uint16_t* k_scratch, uint16_t* v_scratch, void* stream) {
     validate(s, "kv_gather_q8");
     if (max_ids <= 0) return;
+    if (!k_q || !v_q || !k_scale || !v_scale || !page_table || !ids || !step || !k_scratch || !v_scratch) {
+        std::fprintf(stderr, "kv_q8: kv_gather_q8: null pointer\n");
+        std::exit(1);
+    }
+    if ((((reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 7u) != 0u)) {
+        std::fprintf(stderr, "kv_q8: kv_gather_q8: k_scratch/v_scratch must be 8-byte aligned\n");
+        std::exit(1);
+    }
     const uint64_t bytes_per_cell = 2ULL * (static_cast<uint64_t>(s.head_dim) +
                                             static_cast<uint64_t>(s.head_dim / KV_Q8_GROUP) * 2ULL);
     const uint64_t kv_bytes = estimate_kv_working_set_bytes(1, max_ids, s.n_head_kv, bytes_per_cell);

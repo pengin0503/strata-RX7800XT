@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -46,16 +47,18 @@ void check_shared_init(int64_t T, std::mt19937& g) {
     float *d_sh = dalloc<float>(shared.size()), *d_sg = dalloc<float>(sg.size()), *d_acc = dalloc<float>(shared.size());
     up(d_sh, shared);
     up(d_sg, sg);
-    cudaMemset(d_acc, 0xff, shared.size() * 4);
-    strata::prefill::moe_shared_init(d_sh, d_sg, d_acc, T, nullptr);
-    ck(cudaDeviceSynchronize(), "sync");
-    ck(cudaMemcpy(got.data(), d_acc, got.size() * 4, cudaMemcpyDeviceToHost), "download");
+    bool cuda_ok = ck(cudaMemset(d_acc, 0xff, shared.size() * 4), "memset");
+    if (cuda_ok) {
+        strata::prefill::moe_shared_init(d_sh, d_sg, d_acc, T, nullptr);
+        cuda_ok = ck(cudaDeviceSynchronize(), "sync") &&
+                  ck(cudaMemcpy(got.data(), d_acc, got.size() * 4, cudaMemcpyDeviceToHost), "download");
+    }
     double worst = 0;
     for (size_t i = 0; i < got.size(); ++i) {
         const double scale = std::fabs(ref[i]) + 1e-6;
         worst = std::fmax(worst, std::fabs((double) got[i] - ref[i]) / scale);
     }
-    const bool ok = worst < 1e-5;
+    const bool ok = cuda_ok && worst < 1e-5;
     std::printf("moe_shared_init T=%lld: worst relative error %.2e %s\n", (long long) T, worst, ok ? "ok" : "FAIL");
     fails += ok ? 0 : 1;
     cudaFree(d_sh);
@@ -119,18 +122,19 @@ void check_scatter(int64_t tokens, int64_t rows, int max_per_tok, uint32_t seed)
     up(d_uo, u_off);
     up(d_ur, u_rows);
     std::vector<float> got1(acc0.size()), got2(acc0.size());
-    for (int run = 0; run < 2; ++run) {
+    bool cuda_ok = true;
+    for (int run = 0; run < 2 && cuda_ok; ++run) {
         up(d_acc, acc0);
         strata::prefill::moe_scatter_add(d_Dm, d_ut, d_uo, d_ur, d_w, nu, d_acc, nullptr);
-        ck(cudaDeviceSynchronize(), "sync");
-        ck(cudaMemcpy((run ? got2 : got1).data(), d_acc, acc0.size() * 4, cudaMemcpyDeviceToHost), "download");
+        cuda_ok = ck(cudaDeviceSynchronize(), "sync") &&
+                  ck(cudaMemcpy((run ? got2 : got1).data(), d_acc, acc0.size() * 4, cudaMemcpyDeviceToHost), "download");
     }
     size_t diff = 0, diff_runs = 0;
     for (size_t i = 0; i < ref.size(); ++i) {
         diff += std::memcmp(&ref[i], &got1[i], 4) != 0;
         diff_runs += std::memcmp(&got1[i], &got2[i], 4) != 0;
     }
-    const bool ok = diff == 0 && diff_runs == 0;
+    const bool ok = cuda_ok && diff == 0 && diff_runs == 0;
     std::printf("moe_scatter_add tokens=%lld rows=%lld (<= %d per token, %lld tokens in the group): %zu values differ from the host "
                 "chain, %zu differ between two launches %s\n", (long long) tokens, (long long) rows, max_per_tok, (long long) nu,
                 diff, diff_runs, ok ? "ok" : "FAIL");

@@ -4,6 +4,9 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cerrno>
+#include <limits>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -94,7 +97,7 @@ unsigned long long xgetbv0() {
 }  // namespace
 
 bool cpu_isa_free() {                                    // STRATA_FORCE_AVX2 and the ISA cap, shared by the probes
-    if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
+    if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1' && f[1] == '\0') return false;
     return cpu_isa_cap() >= 3;
 }
 
@@ -403,7 +406,19 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     L.n_expert = n_expert;
     std::ifstream in(pack_dir + "/native_experts.txt");
     if (!in) {
-        L.total = (uint64_t) n_layers * (uint64_t) n_expert * (uint64_t) BLOB;
+        const uint64_t nl = (uint64_t) n_layers;
+        const uint64_t ne = (uint64_t) n_expert;
+        const uint64_t blob_sz = (uint64_t) BLOB;
+        if (ne > 0 && nl > std::numeric_limits<uint64_t>::max() / ne) {
+            err = "expert_layout: layer * expert count overflows uint64_t";
+            return false;
+        }
+        const uint64_t nle = nl * ne;
+        if (blob_sz > 0 && nle > std::numeric_limits<uint64_t>::max() / blob_sz) {
+            err = "expert_layout: total pack bytes overflow uint64_t";
+            return false;
+        }
+        L.total = nle * blob_sz;
         hadamard_set({});
         g_layout = L;
         return true;
@@ -425,7 +440,15 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 // would misread, so it is refused rather than parsed as far as the known columns go.
                 static const char tag[] = "# strata native experts v";
                 if (line.compare(0, sizeof tag - 1, tag) == 0) {
-                    L.version = std::atoi(line.c_str() + sizeof tag - 1);
+                    const char* start = line.c_str() + sizeof tag - 1;
+                    char* end = nullptr;
+                    errno = 0;
+                    const long v = std::strtol(start, &end, 10);
+                    if (errno == ERANGE || end == start || v < 1 || v > INT_MAX) {
+                        err = "native_experts.txt: invalid format version in header";
+                        return false;
+                    }
+                    L.version = static_cast<int>(v);
                     if (L.version < 1 || L.version > kExpertLayoutVersion) {
                         err = "native_experts.txt is v" + std::to_string(L.version) + "; this engine reads up to v" +
                               std::to_string(kExpertLayoutVersion) + " (the pack was written by a newer tools/"
@@ -438,8 +461,11 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 // default, so the header wins.
                 const size_t at = line.find("(n_expert ");
                 if (at != std::string::npos) {
-                    const int64_t parsed = std::atoll(line.c_str() + at + 10);
-                    if (parsed <= 0) {
+                    const char* start = line.c_str() + at + 10;
+                    char* end = nullptr;
+                    errno = 0;
+                    const long long parsed = std::strtoll(start, &end, 10);
+                    if (errno == ERANGE || end == start || parsed <= 0) {
                         err = "native_experts.txt: invalid n_expert in header";
                         return false;
                     }
@@ -509,7 +535,18 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             err = "native_experts.txt: layer " + std::to_string(l) + " is missing or not contiguous";
             return false;
         }
-        at += L.bytes[(size_t) l] * (uint64_t) L.n_expert;
+        const uint64_t lb = L.bytes[(size_t) l];
+        const uint64_t ne = (uint64_t) L.n_expert;
+        if (ne > 0 && lb > std::numeric_limits<uint64_t>::max() / ne) {
+            err = "native_experts.txt: layer " + std::to_string(l) + " byte size overflows uint64_t";
+            return false;
+        }
+        const uint64_t layer_total = lb * ne;
+        if (layer_total > std::numeric_limits<uint64_t>::max() - at) {
+            err = "native_experts.txt: total pack size overflows uint64_t";
+            return false;
+        }
+        at += layer_total;
     }
     L.total = at;
     // v5: Agention's Hadamard-folded experts (prism.hadamard, hadamard.hpp).  The pack must say which layers are

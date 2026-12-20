@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -76,14 +77,20 @@ public:
         if (!enabled()) return;
         std::lock_guard<std::mutex> lk(mu_);
         TensorCount& t = tensors_[scope][format];
-        t.count += count;
-        t.bytes += bytes;
+        constexpr uint64_t kMaxU64 = (std::numeric_limits<uint64_t>::max)();
+        t.count = (count > kMaxU64 - t.count) ? kMaxU64 : (t.count + count);
+        t.bytes = (bytes > kMaxU64 - t.bytes) ? kMaxU64 : (t.bytes + bytes);
         mark(true);
     }
 
     /// The document as text (the same text write() stores).
     std::string json(const std::string& stage) const {
         std::lock_guard<std::mutex> lk(mu_);
+        return json_locked(stage);
+    }
+
+private:
+    std::string json_locked(const std::string& stage) const {
         std::string o = "{\n  \"manifest_version\": 1,\n  \"stage\": " + quote(stage) + ",\n  \"engine\": {";
         bool first = true;
         for (const auto& [k, v] : engine_) { o += (first ? "\n    " : ",\n    ") + quote(k) + ": " + quote(v); first = false; }
@@ -114,11 +121,20 @@ public:
         return o;
     }
 
+public:
     /// Writes the document next to the target and renames it over (a reader never sees half a file).  False: not enabled,
     /// or the file could not be written (said once on stderr; the run goes on).
     bool write(const std::string& stage) {
         if (!enabled()) return false;
-        const std::string text = json(stage), tmp = file_ + ".tmp";
+        std::lock_guard<std::mutex> wlk(write_mu_);
+        uint64_t snap_ver = 0;
+        std::string text;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            snap_ver = version_;
+            text = json_locked(stage);
+        }
+        const std::string tmp = file_ + ".tmp";
         std::FILE* f = std::fopen(tmp.c_str(), "wb");
         bool ok = f != nullptr && std::fwrite(text.data(), 1, text.size(), f) == text.size();
         if (f != nullptr) ok = std::fclose(f) == 0 && ok;
@@ -130,16 +146,22 @@ public:
             std::remove(file_.c_str());
             if (std::FILE* g = std::fopen(file_.c_str(), "wb")) {
                 ok = std::fwrite(text.data(), 1, text.size(), g) == text.size();
-                std::fclose(g);
+                ok = (std::fclose(g) == 0) && ok;
             }
 #endif
         }
-        if (!ok && !warned_) {
-            warned_ = true;
+        bool should_warn = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!ok && !warned_) {
+                warned_ = true;
+                should_warn = true;
+            }
+            if (ok && snap_ver == version_) dirty_ = false;
+        }
+        if (should_warn) {
             std::fprintf(stderr, "strata: STRATA_MANIFEST: cannot write %s\n", file_.c_str());
         }
-        std::lock_guard<std::mutex> lk(mu_);
-        if (ok) dirty_ = false;
         return ok;
     }
     /// Writes again only when something was recorded since the last write.
@@ -170,10 +192,12 @@ public:
     }
 
 private:
-    void mark(bool changed) { if (changed) dirty_ = true; }   // callers hold mu_
+    void mark(bool changed) { if (changed) { dirty_ = true; ++version_; } }   // callers hold mu_
 
     std::string file_;
     mutable std::mutex mu_;
+    mutable std::mutex write_mu_;
+    uint64_t version_ = 0;
     std::map<std::string, std::string> engine_;
     std::map<std::string, int64_t> budgets_;
     std::map<std::pair<std::string, std::string>, PathEntry> paths_;

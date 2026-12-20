@@ -152,7 +152,14 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, Laye
         {"indexer.k_proj.weight", g.n_embd, g.idx_key_dim, Family::Qsa},
     };
     for (const Want2& w : want2) {
-        if (!family_matches(w.family, qsa)) continue;
+        if (!family_matches(w.family, qsa)) {
+            if (idx.find(w.suffix) != nullptr) {
+                err = "layer " + std::to_string(layer) + ": unexpected " + (qsa ? "GDN" : "QSA") +
+                      " tensor " + v.name(w.suffix) + " on " + (qsa ? "QSA" : "GDN") + " layer";
+                return false;
+            }
+            continue;
+        }
         int64_t want_elems = 0;
         if (w.ne0 <= 0 || w.ne1 <= 0 || !checked_mul_i64(w.ne0, w.ne1, want_elems)) {
             err = "layer " + std::to_string(layer) + ": invalid required shape for " + v.name(w.suffix);
@@ -162,6 +169,10 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, Laye
         if (r == nullptr) return false;
         if (r->ne0 != w.ne0) return fail(err, v, w.suffix, "ne0", r->ne0, w.ne0);
         if (r->ne1 != w.ne1) return fail(err, v, w.suffix, "ne1", r->ne1, w.ne1);
+        if (r->bytes == 0) {
+            err = "layer " + std::to_string(layer) + ": " + v.name(w.suffix) + " has 0 bytes";
+            return false;
+        }
     }
 
     // 1-D set: F32 except ffn_gate_inp_shexp.weight (BF16).
@@ -178,7 +189,14 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, Laye
         {"indexer.k_norm.weight", g.idx_key_dim, WeightKind::F32, Family::Qsa},
     };
     for (const Want1& w : want1) {
-        if (!family_matches(w.family, qsa)) continue;
+        if (!family_matches(w.family, qsa)) {
+            if (idx.find(w.suffix) != nullptr) {
+                err = "layer " + std::to_string(layer) + ": unexpected " + (qsa ? "GDN" : "QSA") +
+                      " tensor " + v.name(w.suffix) + " on " + (qsa ? "QSA" : "GDN") + " layer";
+                return false;
+            }
+            continue;
+        }
         const WeightRef* r = require_tensor(v, idx, w.suffix, err);
         if (r == nullptr) return false;
         if (w.elements <= 0) {
@@ -202,7 +220,7 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, Laye
             err = buf;
             return false;
         }
-        if (r->bytes != 0 && r->bytes < want_bytes) {
+        if (r->bytes < want_bytes) {
             char buf[512];
             std::snprintf(buf, sizeof buf,
                           "layer %lld: %s is truncated (%llu B < %llu B required)",

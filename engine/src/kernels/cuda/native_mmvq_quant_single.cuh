@@ -197,10 +197,12 @@ __global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n
     pdl_trigger();   // PDL (pdl.hpp): the projection after this one may start loading its weights
     pdl_wait();
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
-    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
-    const float xi = x[i];
+    if ((i & ~31) >= n_in) return; // warp-uniform exit before warp reductions
+    const bool active = i < n_in;
+    const float xi = active ? x[i] : 0.0f;
     const float amax = warp_max(fabsf(xi));
     const float sum = warp_sum(xi);
+    if (!active) return;
     const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp - the same bits for every finite block
     const int8_t q = q8_1_quant(xi, d, amax);
     y[i / Q8K].qs[i % Q8K] = q;
@@ -212,11 +214,16 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
                                                    const float* __restrict__ up,
                                                    Q81Block* __restrict__ y, int n_in) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
-    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
-    const float gi = gate[i];
-    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
+    if ((i & ~31) >= n_in) return; // warp-uniform exit before warp reductions
+    const bool active = i < n_in;
+    float xi = 0.0f;
+    if (active) {
+        const float gi = gate[i];
+        xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
+    }
     const float amax = warp_max(fabsf(xi));
     const float sum = warp_sum(xi);
+    if (!active) return;
     const float d = q8_1_finite(amax / 127.0f);   // #606, as native_quantize_q8_1_kernel: finite blocks bit for bit
     const int8_t q = q8_1_quant(xi, d, amax);
     y[i / Q8K].qs[i % Q8K] = q;
@@ -245,19 +252,23 @@ __global__ void qsa_gate_vec4_kernel(const float* __restrict__ attn, const float
     // Each head fills an integral number of Wave32 groups (128 floats).
     // No lane exits while a neighbour still needs its shuffle.
     const int tid = int(blockIdx.x) * Threads + int(threadIdx.x);
-    if ((tid >> 3) >= n_blocks) return;
-    const int head = tid / (HD / 4);
-    const size_t gate_index = size_t(tid) + size_t(head + 1) * (HD / 4);
-    const float4 a = reinterpret_cast<const float4*>(attn)[tid];
-    const float4 g = reinterpret_cast<const float4*>(q_full)[gate_index];
-    float4 v = make_float4(qsa_gate_value(a.x, g.x), qsa_gate_value(a.y, g.y),
-                           qsa_gate_value(a.z, g.z), qsa_gate_value(a.w, g.w));
+    if (((tid & ~31) >> 3) >= n_blocks) return; // warp-uniform exit before sub8 warp reductions
+    const bool active = (tid >> 3) < n_blocks;
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (active) {
+        const int head = tid / (HD / 4);
+        const size_t gate_index = size_t(tid) + size_t(head + 1) * (HD / 4);
+        const float4 a = reinterpret_cast<const float4*>(attn)[tid];
+        const float4 g = reinterpret_cast<const float4*>(q_full)[gate_index];
+        v = make_float4(qsa_gate_value(a.x, g.x), qsa_gate_value(a.y, g.y),
+                        qsa_gate_value(a.z, g.z), qsa_gate_value(a.w, g.w));
 #if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-    // Preserve the staged FP32 gate result before the Q8_1 sum. HIP can
-    // otherwise contract the final product with the first reduction add.
-    asm("" : "+v"(v.x), "+v"(v.y), "+v"(v.z), "+v"(v.w));
+        // Preserve the staged FP32 gate result before the Q8_1 sum. HIP can
+        // otherwise contract the final product with the first reduction add.
+        asm("" : "+v"(v.x), "+v"(v.y), "+v"(v.z), "+v"(v.w));
 #endif
-    store_q81_vec4(v, y, tid >> 3, tid & 7, true);
+    }
+    store_q81_vec4(v, y, tid >> 3, tid & 7, active);
 }
 
 // RDNA3 Wave32 float4-vectorized Q8_1 quantization: 8 lanes per 32-element block (4 blocks/Wave32),

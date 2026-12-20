@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -29,7 +31,10 @@ inline const char* style_name(Style s) {
 }
 
 inline int layer_of(int requested, Style s) {
-    return s == Style::BlockInput ? (requested + 1) : requested;
+    if (s == Style::BlockInput) {
+        return requested < (std::numeric_limits<int>::max)() ? (requested + 1) : requested;
+    }
+    return requested;
 }
 
 inline bool valid_requested(int requested, Style, int n_layers) {
@@ -50,8 +55,8 @@ inline std::vector<int> stage_layers(const std::vector<int>& requested, Style s,
 }
 
 // Offset into the concatenated tap vector for stage [lb, le).
-inline size_t slot0(const std::vector<int>& requested, Style s, int lb, int n_layers) {
-    size_t n = 0;
+inline std::size_t slot0(const std::vector<int>& requested, Style s, int lb, int n_layers) {
+    std::size_t n = 0;
     for (int r : requested) {
         if (!valid_requested(r, s, n_layers)) continue;
         if (layer_of(r, s) < lb) ++n;
@@ -59,8 +64,8 @@ inline size_t slot0(const std::vector<int>& requested, Style s, int lb, int n_la
     return n;
 }
 
-inline size_t total(const std::vector<int>& requested, Style s, int n_layers) {
-    size_t n = 0;
+inline std::size_t total(const std::vector<int>& requested, Style s, int n_layers) {
+    std::size_t n = 0;
     for (int r : requested) {
         if (valid_requested(r, s, n_layers)) ++n;
     }
@@ -83,6 +88,11 @@ inline std::optional<Style> resolve_default(std::string_view cli_style,
             source.find("radixark") != std::string::npos) style = Style::BlockInput;
     }
     if (requested.empty() || total(requested, style, n_layers) != requested.size()) return std::nullopt;
+    for (std::size_t i = 0; i < requested.size(); ++i) {
+        for (std::size_t j = i + 1; j < requested.size(); ++j) {
+            if (requested[i] == requested[j]) return std::nullopt;
+        }
+    }
     return style;
 }
 

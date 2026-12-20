@@ -60,8 +60,11 @@ public:
     bool empty() const { return size_ == 0; }
     size_t segment_count() const { return segments_.size(); }
     size_t bytes() const {
+        if (segments_.capacity() > SIZE_MAX / sizeof(Segment)) return SIZE_MAX;
         size_t n = segments_.capacity() * sizeof(Segment);
-        for (const auto& segment : segments_) n += segment.capacity();
+        for (const auto& segment : segments_) {
+            if (!add(n, segment.capacity())) return SIZE_MAX;
+        }
         return n;
     }
     // Includes the old directory while reserve allocates its replacement.
@@ -115,7 +118,7 @@ public:
             size_ = n;
         }
     }
-    void pop_back() { resize(size_ - 1); }
+    void pop_back() { if (size_) resize(size_ - 1); }
     // resize() without the zero fill of what it adds (the fresh pages are not touched here): only for a caller that
     // writes every added byte before anything reads it (STRATA_PARK_ASYNC's background copy)
     void resize_for_overwrite(size_t n) { resize_impl(n, nullptr); }
@@ -135,6 +138,7 @@ public:
         return visit_impl(*this, offset, count, fn);
     }
     bool read(void* target, size_t offset, size_t count) const {
+        if (count && !target) return false;
         return visit(offset, count, [&](const uint8_t* p, size_t n, size_t at) {
             std::memcpy(static_cast<uint8_t*>(target) + (at - offset), p, n);
             return true;
@@ -161,7 +165,10 @@ private:
         template<class U> struct rebind { using other = DefaultInit<U>; };
         DefaultInit() = default;
         template<class U> DefaultInit(const DefaultInit<U>&) noexcept {}
-        T* allocate(size_t n) { return static_cast<T*>(conversation_buffer_detail::segment_alloc(n * sizeof(T))); }
+        T* allocate(size_t n) {
+            if (n > SIZE_MAX / sizeof(T)) throw std::bad_array_new_length();
+            return static_cast<T*>(conversation_buffer_detail::segment_alloc(n * sizeof(T)));
+        }
         void deallocate(T* p, size_t n) noexcept { conversation_buffer_detail::segment_free(p, n * sizeof(T)); }
         template<class U> void construct(U* p) { ::new ((void*) p) U; }
         template<class U, class... A> void construct(U* p, A&&... a) { ::new ((void*) p) U(std::forward<A>(a)...); }

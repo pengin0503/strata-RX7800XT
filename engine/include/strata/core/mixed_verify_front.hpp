@@ -45,15 +45,18 @@ public:
     }
     template <class Fn>
     bool invoke(Fn&& fn, const char* what, std::string& err) {
+        const char* label = what ? what : "step";
         err.clear();
         try {
             if (fn()) return true;
-            if (err.empty()) err = std::string("verify mixed split: ") + what + " failed";
+            if (err.empty()) err = std::string("verify mixed split: ") + label + " failed";
         } catch (const std::exception& e) {
-            err = std::string("verify mixed split: ") + what + ": " + e.what();
+            err = std::string("verify mixed split: ") + label + ": " + e.what();
         } catch (...) {
-            err = std::string("verify mixed split: ") + what + " threw";
+            err = std::string("verify mixed split: ") + label + " threw";
         }
+        phase_ = MixedVerifyPhase::Faulted;
+        active_ = false;
         return false;
     }
     bool active() const noexcept { return active_; }

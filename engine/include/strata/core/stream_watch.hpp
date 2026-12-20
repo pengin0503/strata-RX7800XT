@@ -42,17 +42,31 @@ public:
     /// no stream is watched (the stall is elsewhere).  `what` names the work ("the prompt's GPU work", prefill.cpp).
     template <class Query>
     void report(std::FILE* f, Query&& query) {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (const Slot& s : slots_) {
-            if (!s.used) continue;
+        if (f == nullptr) return;
+        struct Snapshot {
+            std::string what;
+            void* stream = nullptr;
+            int device = -1;
+        };
+        Snapshot snap[kSlots];
+        int count_snap = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const Slot& s : slots_) {
+                if (!s.used) continue;
+                snap[count_snap++] = {s.what ? std::string(s.what) : std::string("(unnamed)"), s.stream, s.device};
+            }
+        }
+        for (int i = 0; i < count_snap; ++i) {
+            const Snapshot& s = snap[i];
             std::string why;
             const StreamState st = query(s.stream, s.device, why);
             if (st == StreamState::finished)
-                std::fprintf(f, "  %s (GPU %d) had finished, but the engine was still waiting for it\n", s.what, s.device);
+                std::fprintf(f, "  %s (GPU %d) had finished, but the engine was still waiting for it\n", s.what.c_str(), s.device);
             else if (st == StreamState::working)
-                std::fprintf(f, "  %s (GPU %d) was still running\n", s.what, s.device);
+                std::fprintf(f, "  %s (GPU %d) was still running\n", s.what.c_str(), s.device);
             else
-                std::fprintf(f, "  the state of %s could not be read: %s\n", s.what, why.c_str());
+                std::fprintf(f, "  the state of %s could not be read: %s\n", s.what.c_str(), why.c_str());
         }
     }
 

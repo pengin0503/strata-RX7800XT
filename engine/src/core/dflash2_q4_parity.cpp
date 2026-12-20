@@ -36,6 +36,7 @@ uint16_t f2h(float f) {   // IEEE half, round to nearest even (the d of a block 
         if (rem > half || (rem == half && (r & 1))) ++r;
         return (uint16_t) (sign | r);
     }
+    if (e == 143 && m != 0) return (uint16_t) (sign | 0x7e00u);
     if (e >= 31) return (uint16_t) (sign | 0x7c00u);
     uint32_t r = ((uint32_t) e << 10) | (m >> 13);
     const uint32_t rem = m & 0x1fffu;
@@ -121,7 +122,7 @@ int main() {
             strata::kernels::df2_q4_tile(tmp, dev_w[m], dev_w[m] + (size_t) n_out * n_in / 2, n_in, (int64_t) n_out * nb, nullptr);
             ck(cudaGetLastError(), "df2_q4_tile launch");
             ck(cudaDeviceSynchronize(), "df2_q4_tile sync");
-            cudaFree(tmp);
+            ck(cudaFree(tmp), "cudaFree tmp");
             ck(cudaMalloc((void**) &dev_y[m], (size_t) 8 * n_out * 4), "cudaMalloc dev_y");
         }
         std::vector<float> x((size_t) 8 * n_in);
@@ -167,14 +168,14 @@ int main() {
                         }
                         const double got = y[(size_t) c * n_out + r];
                         if (!std::isfinite(got) || !std::isfinite(ref)) nonfinite = true;
-                        else worst = std::max(worst, std::fabs(got - ref));
-                        big = std::max(big, std::fabs(ref));
+                        else worst = (std::max)(worst, std::fabs(got - ref));
+                        big = (std::max)(big, std::fabs(ref));
                     }
             }
-            const bool ok = !nonfinite && worst <= 2e-5 * std::max(big, 1e-9);
+            const bool ok = !nonfinite && worst <= 2e-5 * (std::max)(big, 1e-9);
             ++total;
             if (!ok) ++bad;
-            std::printf("n_in %5d mats %d rows %5d cols %d: max |kernel - cpu| %.3g of %.3g (%.2g)  %s\n", n_in, nm, cs.n_out[0], ncols, worst, big, worst / std::max(big, 1e-9), ok ? "ok" : "MISMATCH");
+            std::printf("n_in %5d mats %d rows %5d cols %d: max |kernel - cpu| %.3g of %.3g (%.2g)  %s\n", n_in, nm, cs.n_out[0], ncols, worst, big, worst / (std::max)(big, 1e-9), ok ? "ok" : "MISMATCH");
         }
         for (int m = 0; m < nm; ++m) { cudaFree(dev_w[m]); cudaFree(dev_y[m]); }
         cudaFree(dx); cudaFree(dxq); cudaFree(dxd);

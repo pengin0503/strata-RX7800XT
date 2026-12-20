@@ -19,6 +19,8 @@
 #include <string>
 
 #if defined(__linux__)
+#include <cerrno>
+#include <climits>
 #include <dirent.h>
 #include <unistd.h>
 #endif
@@ -56,19 +58,23 @@ inline int64_t gpu_pause_read_ms(const std::string& path) {
 /// <root>/<pid>); -1 when there is none, or any one of them cannot be read (a partial sum would undercount).
 inline int64_t gpu_pause_ms(const char* root, long pid) {
 #if defined(__linux__)
+    if (root == nullptr) return -1;
     const std::string dir = std::string(root) + "/" + std::to_string(pid);
     DIR* d = opendir(dir.c_str());
     if (d == nullptr) return -1;
     int64_t sum = 0;
     int gpus = 0;
     bool bad = false;
+    errno = 0;
     while (const dirent* e = readdir(d)) {
-        if (std::strncmp(e->d_name, "stats_", 6) != 0) continue;
+        if (std::strncmp(e->d_name, "stats_", 6) != 0) { errno = 0; continue; }
         const int64_t v = gpu_pause_read_ms(dir + "/" + e->d_name + "/evicted_ms");
-        if (v < 0) { bad = true; break; }
+        if (v < 0 || v > INT64_MAX - sum) { bad = true; break; }
         sum += v;
         ++gpus;
+        errno = 0;
     }
+    if (!bad && errno != 0) bad = true;
     closedir(d);
     return bad || gpus == 0 ? -1 : sum;
 #else

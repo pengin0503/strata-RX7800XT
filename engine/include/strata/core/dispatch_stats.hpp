@@ -16,6 +16,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -26,7 +27,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <vector>
 
 namespace strata::dispatch {
 
@@ -87,7 +87,7 @@ public:
     }
     // a free-text path / reason; owned once per distinct text, looked up without allocating
     void note(const char* text, uint64_t n = 1) {
-        if (!on_) return;
+        if (!on_ || text == nullptr) return;
         const std::string_view name(text);
         const uint16_t sc = scope();
         NoteCacheEntry* cached = nullptr;
@@ -104,7 +104,8 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         auto it = intern_.find(name);
         if (it == intern_.end()) {
-            const auto id = (uint16_t) names_.size();
+            if (names_.size() >= UINT16_MAX) return;
+            const auto id = static_cast<uint16_t>(names_.size());
             names_.emplace_back(name);
             it = intern_.emplace(names_.back(), id).first;
         }
@@ -115,8 +116,8 @@ public:
     }
     void graph_launch(int T, int kind) {   // kind: 0 all-resident graph, 1 doorbell (partial) graph, 2 other
         if (!on_) return;
-        if (T < 0 || T > 63) return;
-        launches_[T][kind & 3].fetch_add(1, std::memory_order_relaxed);
+        if (T < 0 || T > 63 || kind < 0 || kind >= 4) return;
+        launches_[T][kind].fetch_add(1, std::memory_order_relaxed);
     }
     void graph_capture(int T, int kind) { note_capture_(T, kind); }
 
@@ -126,7 +127,7 @@ public:
         bool first = true;
         for (int t = 0; t < 64; ++t)
             for (int k = 0; k < 4; ++k) {
-                const uint64_t n = launches_[t][k].load();
+                const uint64_t n = launches_[t][k].load(std::memory_order_relaxed);
                 if (n == 0) continue;
                 char b[96];
                 std::snprintf(b, sizeof b, "%s\"T%d/k%d\": %llu", first ? "" : ", ", t, k, (unsigned long long) n);
@@ -138,14 +139,33 @@ public:
             const Key& k = kv.first;
             char b[512];
             const int sc = k.scope == 0 ? -1 : (k.scope - 1) / 4, kd = k.scope == 0 ? -1 : (k.scope - 1) % 4;
-            if (k.cat == kStr)
-                std::snprintf(b, sizeof b, "%s  {\"scope\": [%d, %d], \"cat\": \"str\", \"key\": \"%s\", \"n\": %llu}", first ? "" : ",\n",
-                              sc, kd, k.var < names_.size() ? names_[k.var].c_str() : "?", (unsigned long long) kv.second.load(std::memory_order_relaxed));
-            else
+            if (k.cat == kStr) {
+                const std::string& raw = k.var < names_.size() ? names_[k.var] : std::string("?");
+                std::snprintf(b, sizeof b, "%s  {\"scope\": [%d, %d], \"cat\": \"str\", \"key\": \"", first ? "" : ",\n", sc, kd);
+                o += b;
+                for (unsigned char ch : raw) {
+                    if (ch == '"') o += "\\\"";
+                    else if (ch == '\\') o += "\\\\";
+                    else if (ch == '\n') o += "\\n";
+                    else if (ch == '\r') o += "\\r";
+                    else if (ch == '\t') o += "\\t";
+                    else if (ch < 0x20u) {
+                        char esc[8];
+                        std::snprintf(esc, sizeof esc, "\\u%04x", static_cast<unsigned>(ch));
+                        o += esc;
+                    } else {
+                        o.push_back(static_cast<char>(ch));
+                    }
+                }
+                std::snprintf(b, sizeof b, "\", \"n\": %llu}", (unsigned long long) kv.second.load(std::memory_order_relaxed));
+                o += b;
+            } else {
                 std::snprintf(b, sizeof b,
                               "%s  {\"scope\": [%d, %d], \"cat\": %u, \"var\": %u, \"type\": %u, \"ncols\": %u, \"n_in\": %u, \"n_out\": %u, \"n\": %llu}",
                               first ? "" : ",\n", sc, kd, k.cat, k.var, k.t, k.ncols, k.n_in, k.n_out, (unsigned long long) kv.second.load(std::memory_order_relaxed));
-            o += b; first = false;
+                o += b;
+            }
+            first = false;
         }
         o += "\n ]\n}\n";
         return o;
@@ -160,7 +180,7 @@ public:
 private:
     Stats() {
         const char* e = std::getenv("STRATA_DISPATCH_STATS");
-        on_ = e == nullptr || e[0] != '0';
+        on_ = e == nullptr || std::strcmp(e, "0") != 0;
         const char* fast = std::getenv("STRATA_DISPATCH_FAST_COUNT");
         fast_count_ = on_ && fast != nullptr && std::strcmp(fast, "1") == 0;
         for (auto& r : launches_) for (auto& c : r) c.store(0);
@@ -190,7 +210,13 @@ private:
 // RAII: while alive, this thread's counts go to the bin of a T-token graph of the given kind
 struct Scope {
     uint16_t prev;
-    Scope(int T, int kind) : prev(Stats::scope()) { Stats::scope() = (uint16_t) (1 + T * 4 + (kind & 3)); }
+    Scope(int T, int kind) : prev(Stats::scope()) {
+        Stats::scope() = (T >= 0 && T < 16383)
+            ? static_cast<uint16_t>(1 + T * 4 + (kind & 3))
+            : uint16_t{0};
+    }
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
     ~Scope() { Stats::scope() = prev; }
 };
 
@@ -205,9 +231,10 @@ inline void kernel(Cat cat, int variant, int type, int n_in, int n_out, int ncol
 inline void note(const char* text) { Stats::get().note(text); }
 inline void notef(const char* fmt, long a = 0, long b = 0, long c = 0) {
     Stats& s = Stats::get();
-    if (!s.on()) return;
+    if (!s.on() || fmt == nullptr) return;
     char buf[200];
-    std::snprintf(buf, sizeof buf, fmt, a, b, c);
+    const int len = std::snprintf(buf, sizeof buf, fmt, a, b, c);
+    if (len < 0) return;
     s.note(buf);
 }
 

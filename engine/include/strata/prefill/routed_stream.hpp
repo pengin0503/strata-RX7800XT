@@ -19,6 +19,8 @@
 // Header-only so the walk and its bookkeeping are tested on the CPU (tests/prefill/routed_stream_test.cpp).
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -31,12 +33,27 @@ constexpr int kDefaultDepth = 16;   // about 28 MB of 1.7 MB blobs, 2.4 ms of a 
 constexpr int kMaxDepth = 256;
 
 // STRATA_PREFILL_ROUTED_STREAM: unset, empty or 0 is off; any other number is on.
-inline bool enabled_from(const char* v) { return v != nullptr && v[0] != '\0' && std::atoi(v) != 0; }
+inline bool enabled_from(const char* v) {
+    if (v == nullptr || v[0] == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return false;
+    if (errno == ERANGE) return true;
+    return parsed != 0;
+}
 
 // STRATA_PREFILL_ROUTED_STREAM_DEPTH: the copies kept queued ahead of the link (default 16, clamped to 1..256).
 inline int depth_from(const char* v) {
     if (v == nullptr || v[0] == '\0') return kDefaultDepth;
-    return std::clamp(std::atoi(v), 1, kMaxDepth);
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return 1;
+    if (errno == ERANGE) return parsed > 0 ? kMaxDepth : 1;
+    if (parsed < 1) return 1;
+    if (parsed > kMaxDepth) return kMaxDepth;
+    return static_cast<int>(parsed);
 }
 
 // Whether a chunk takes the routed walk.  The routed walk records a copied event for every copy it issues, but it does

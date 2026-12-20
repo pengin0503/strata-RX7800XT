@@ -88,7 +88,9 @@ struct FrontierSamplerConfig {
 namespace detail {
 
 inline bool env_trailing_ok(const char* end, const char* start) noexcept {
-    return end != start && (*end == '\0' || std::isspace(static_cast<unsigned char>(*end)) != 0);
+    if (end == start || end == nullptr) return false;
+    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)) != 0) ++end;
+    return *end == '\0';
 }
 
 inline bool parse_env_flag_1(const char* env_name, const char* override_val = nullptr) noexcept {
@@ -235,6 +237,7 @@ inline double compute_top_m_probs_and_entropy(const CandidateLogit* sorted_top_m
         sum_exp += e;
     }
     if (sum_exp <= 0.0 || !std::isfinite(sum_exp)) {
+        std::fill_n(probs_out.data(), active_m, 0.0);
         entropy_out = 0.0;
         return 0.0;
     }
@@ -328,8 +331,11 @@ inline size_t apply_ccd_contrastive_pass(float* upper_logits,
             if (!skip_writeback) upper_logits[idx] = neg_inf;
             return;
         }
+        (void) one_plus_alpha;
         const float ll = lower_logits[idx];
-        const float adj = one_plus_alpha * lu - safe_alpha * (std::isfinite(ll) ? ll : lu);
+        const double l_lo = std::isfinite(ll) ? static_cast<double>(ll) : static_cast<double>(lu);
+        const float adj = static_cast<float>(
+            static_cast<double>(lu) + static_cast<double>(safe_alpha) * (static_cast<double>(lu) - l_lo));
         const float safe_adj = std::isfinite(adj) ? adj : neg_inf;
         if (!skip_writeback) upper_logits[idx] = safe_adj;
         ++plausible_count;
@@ -400,7 +406,8 @@ inline FrontierSamplerConfig frontier_sampler_config_from_env() noexcept {
     cfg.edt_n = detail::parse_env_float("STRATA_SAMPLER_EDT_N", kDefaultEdtN, 1e-4f, 0.9999f);
     cfg.edt_theta = detail::parse_env_float("STRATA_SAMPLER_EDT_THETA", kDefaultEdtTheta, 0.0f, 20.0f);
     cfg.edt_t_min = detail::parse_env_float("STRATA_SAMPLER_EDT_T_MIN", kDefaultEdtTMin, 1e-3f, 5.0f);
-    cfg.edt_t_max = detail::parse_env_float("STRATA_SAMPLER_EDT_T_MAX", kDefaultEdtTMax, cfg.edt_t_min, 10.0f);
+    cfg.edt_t_max = detail::parse_env_float(
+        "STRATA_SAMPLER_EDT_T_MAX", std::max(kDefaultEdtTMax, cfg.edt_t_min), cfg.edt_t_min, 10.0f);
 
     cfg.ccd_enabled = detail::parse_env_flag_1("STRATA_SAMPLER_CCD");
     cfg.ccd_alpha = detail::parse_env_float("STRATA_SAMPLER_CCD_ALPHA", kDefaultCcdAlpha, 0.0f, 5.0f);
@@ -451,8 +458,8 @@ inline size_t apply_ees(float* logits,
                         size_t vocab_size,
                         size_t top_m,
                         FrontierSamplerScratch& scratch) {
-    if (logits == nullptr || vocab_size == 0) return 0;
-    const size_t effective_m = std::min(vocab_size, std::max<size_t>(top_m, 1));
+    if (logits == nullptr || vocab_size == 0 || top_m == 0) return 0;
+    const size_t effective_m = std::min(vocab_size, top_m);
     const size_t active_m = detail::select_top_m_descending(logits, vocab_size, effective_m, scratch.top_m);
     if (active_m <= 1) {
         if (active_m == 1 && vocab_size > 1) {
@@ -509,7 +516,8 @@ inline float apply_edt(float* logits,
 
     const float t_eff = compute_edt_temperature(
         entropy, cfg.edt_t0, cfg.edt_n, cfg.edt_theta, cfg.edt_t_min, cfg.edt_t_max);
-    const float inv_t = (t_eff > 0.0f && std::isfinite(t_eff)) ? (1.0f / t_eff) : 1.0f;
+    const float raw_inv = (t_eff > 0.0f && std::isfinite(t_eff)) ? (1.0f / t_eff) : 1.0f;
+    const float inv_t = std::isfinite(raw_inv) ? raw_inv : 1.0f;
     detail::scale_finite_logits(logits, vocab_size, inv_t);
     return t_eff;
 }
@@ -558,7 +566,8 @@ inline FrontierSamplerResult apply_frontier_sampler(float* logits,
                                                     FrontierSamplerScratch& scratch,
                                                     const float* lower_logits = nullptr) {
     FrontierSamplerResult res;
-    if (!cfg.any_enabled() || logits == nullptr || vocab_size == 0) {
+    const bool eff_ccd = cfg.ccd_enabled && (lower_logits != nullptr);
+    if (!(eff_ccd || cfg.edt_enabled || cfg.ees_enabled) || logits == nullptr || vocab_size == 0) {
         return res;
     }
     res.passthrough = false;
@@ -609,9 +618,13 @@ inline FrontierSamplerResult apply_frontier_sampler(float* logits,
         res.edt_t_eff = t_eff;
         res.edt_applied = true;
 
-        const float inv_t = (t_eff > 0.0f && std::isfinite(t_eff)) ? (1.0f / t_eff) : 1.0f;
+        const float raw_inv = (t_eff > 0.0f && std::isfinite(t_eff)) ? (1.0f / t_eff) : 1.0f;
+        const float inv_t = std::isfinite(raw_inv) ? raw_inv : 1.0f;
         if (cfg.ees_enabled) {
-            for (size_t i = 0; i < active_m; ++i) scratch.top_m[i].logit *= inv_t;
+            for (size_t i = 0; i < active_m; ++i) {
+                const float scaled = scratch.top_m[i].logit * inv_t;
+                scratch.top_m[i].logit = std::isfinite(scaled) ? scaled : -std::numeric_limits<float>::infinity();
+            }
             cached_p_top1 = detail::compute_top_m_probs_and_entropy(
                 scratch.top_m.data(), active_m, scratch.probs, cached_entropy);
         } else {

@@ -94,15 +94,26 @@ inline uint64_t packed_weight_bytes(uint64_t num_params,
   if (num_params == 0 || spec.block_size == 0) return 0;
   // Round param count up to whole blocks.
   const uint64_t bs = static_cast<uint64_t>(spec.block_size);
+  bool ovf = false;
   const uint64_t blocks = (num_params / bs) + ((num_params % bs) != 0 ? 1ULL : 0ULL);
-  const uint64_t padded_params = checked_mul_u64(blocks, bs, overflow);
+  const uint64_t padded_params = checked_mul_u64(blocks, bs, &ovf);
+  if (ovf) {
+    if (overflow) *overflow = true;
+    return std::numeric_limits<uint64_t>::max();
+  }
 
   // Payload bytes from bits_per_weight_x1000: ceil(padded_params * bpw_x1000 / 8000).
-  const uint64_t milli_bits = checked_mul_u64(padded_params, spec.bits_per_weight_x1000, overflow);
-  if (overflow && *overflow) return std::numeric_limits<uint64_t>::max();
+  const uint64_t milli_bits = checked_mul_u64(padded_params, spec.bits_per_weight_x1000, &ovf);
+  if (ovf) {
+    if (overflow) *overflow = true;
+    return std::numeric_limits<uint64_t>::max();
+  }
   const uint64_t payload_bytes = (milli_bits / 8000ULL) + ((milli_bits % 8000ULL) != 0 ? 1ULL : 0ULL);
-  const uint64_t scale_bytes = checked_mul_u64(blocks, spec.scale_bytes_per_block, overflow);
-  if (overflow && *overflow) return std::numeric_limits<uint64_t>::max();
+  const uint64_t scale_bytes = checked_mul_u64(blocks, spec.scale_bytes_per_block, &ovf);
+  if (ovf) {
+    if (overflow) *overflow = true;
+    return std::numeric_limits<uint64_t>::max();
+  }
 
   if (payload_bytes > std::numeric_limits<uint64_t>::max() - scale_bytes) {
     if (overflow) *overflow = true;
@@ -129,7 +140,8 @@ class QuantCodecRegistry {
   QuantCodecRegistry() { register_builtins(); }
 
   bool register_codec(const QuantFormatSpec& spec) {
-    if (spec.name.empty() || spec.block_size == 0 || spec.bits_per_weight_x1000 == 0) {
+    if (spec.name.empty() || spec.block_size == 0 || spec.bits_per_weight_x1000 == 0 ||
+        spec.alignment_bytes == 0) {
       return false;
     }
     codecs_[spec.name] = spec;

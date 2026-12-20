@@ -254,9 +254,19 @@ inline void draft_dist_from_device(const DraftDeviceOut& raw, DraftDist& dst) {
             std::memcpy(&qf, &fb, sizeof(float));
             dst.q[k] = static_cast<double>(qf);
         }
+        if (!std::isfinite(dst.q[k]) || dst.q[k] < 0.0) {
+            dst.status = -1;
+            dst.count = 0;
+            return;
+        }
         sum += dst.q[k];
     }
-    if (raw.q_is_fp64 == 0 && sum > 0.0) {
+    if (!(sum > 0.0) || !std::isfinite(sum)) {
+        dst.status = -1;
+        dst.count = 0;
+        return;
+    }
+    if (raw.q_is_fp64 == 0) {
         for (int k = 0; k < raw.count; ++k) dst.q[k] /= sum;
     }
 }
@@ -297,7 +307,7 @@ STRATA_TRAV_HD inline double trav_open_uniform(uint64_t seed, uint64_t base, uin
     uint64_t z = trav_mix(seed ^ kTravKeyTree);
     z = trav_mix(z ^ base);
     z = trav_mix(z + node * 16u + static_cast<uint64_t>(c));
-    return (static_cast<double>(z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    return static_cast<double>((z >> 11) | 1ull) * (1.0 / 9007199254740992.0);
 }
 
 // ================================================================== DraftDist validation & construction
@@ -603,6 +613,7 @@ STRATA_TRAV_HD inline void rrs_draw_rheo_u(DraftDist* s, double ut, int nkids, i
 }
 
 STRATA_TRAV_HD inline void rrs_draw_rheo(DraftDist* s, uint64_t node, int nkids, int m) {
+    if (s == nullptr) return;
     const double ut = trav_open_uniform(s->seed, s->base, node, kTravKeyTailC);
     rrs_draw_rheo_u(s, ut, nkids, m);
 }
@@ -763,6 +774,10 @@ STRATA_TRAV_HD inline bool rrs_decide_over(const DraftDist& s, const C& cs, uint
         }
         for (int k = 0; k < s.count; ++k) r[k] /= z;
         so /= z;
+        if (!trav_finite(so)) {
+            direct = true;
+            break;
+        }
         qr[i] = 0.0;
     }
     const double u = trav_uniform(seed, pos, kTravKeyResid);
@@ -956,8 +971,13 @@ STRATA_TRAV_STRICT STRATA_TRAV_HD inline uint64_t trav_mass(float v, float top, 
     y = y + 1.0f;
     const uint32_t mant = static_cast<uint32_t>(y * 8388608.0f);
     const int sh = qbits + n - 23;
-    if (sh >= 64) return 0;
-    if (sh >= 0) return static_cast<uint64_t>(mant) << sh;
+    if (sh >= 64) return (std::numeric_limits<uint64_t>::max)();
+    if (sh >= 0) {
+        if (static_cast<uint64_t>(mant) > ((std::numeric_limits<uint64_t>::max)() >> sh)) {
+            return (std::numeric_limits<uint64_t>::max)();
+        }
+        return static_cast<uint64_t>(mant) << sh;
+    }
     return sh > -32 ? static_cast<uint64_t>(mant >> -sh) : 0;
 }
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -971,7 +991,7 @@ STRATA_TRAV_HD inline double trav_u2d(uint64_t x) {
 
 STRATA_TRAV_HD inline uint64_t trav_d2u(double d) {
     if (!(d > 0.0) || !trav_finite(d)) return 0;
-    if (d >= 18446744073709551616.0) return std::numeric_limits<uint64_t>::max();
+    if (d >= 18446744073709551616.0) return (std::numeric_limits<uint64_t>::max)();
     const uint32_t hi = static_cast<uint32_t>(d * (1.0 / 4294967296.0));
     const double lo = d - static_cast<double>(hi) * 4294967296.0;
     const uint32_t lo_u = lo > 0.0 ? static_cast<uint32_t>(lo) : 0u;
@@ -1019,12 +1039,13 @@ STRATA_TRAV_HD inline void trav_row_law_fixed(const int32_t* ids, const float* v
     for (int k = 0; k < kTravMaxK; ++k) o->pq[k] = 0;
     o->off = 0;
     o->sum = 0;
+    const int cmax = cnt < kTravMaxK ? cnt : kTravMaxK;
     for (int64_t j = 0; j < n; ++j) {
         if (ids[j] < 0 || val[j] == neg_inf) continue;
         const uint64_t m = trav_mass(val[j], top, qb);
         o->sum += m;
-        const int k = trav_slot(sid, cnt, ids[j]);
-        if (k < cnt) o->pq[k] += m;
+        const int k = trav_slot(sid, cmax, ids[j]);
+        if (k < cmax) o->pq[k] += m;
         else o->off += m;
     }
 }
@@ -1055,12 +1076,13 @@ STRATA_TRAV_HD inline void trav_row_law_fp64(const int32_t* ids, const float* va
     for (int k = 0; k < kTravMaxK; ++k) o->pq[k] = 0.0;
     o->off = 0.0;
     o->sum = 0.0;
+    const int cmax = cnt < kTravMaxK ? cnt : kTravMaxK;
     for (int64_t j = 0; j < n; ++j) {
         if (ids[j] < 0 || val[j] == neg_inf) continue;
         const double w = std::exp(static_cast<double>(val[j]) - static_cast<double>(top));
         o->sum += w;
-        const int k = trav_slot(sid, cnt, ids[j]);
-        if (k < cnt) o->pq[k] += w;
+        const int k = trav_slot(sid, cmax, ids[j]);
+        if (k < cmax) o->pq[k] += w;
         else o->off += w;
     }
 }

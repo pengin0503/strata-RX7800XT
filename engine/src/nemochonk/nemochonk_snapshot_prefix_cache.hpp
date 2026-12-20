@@ -279,19 +279,22 @@ class SnapshotBlockPool {
   uint32_t capacity(BlockKind kind) const noexcept {
     if (kind == BlockKind::DsaKv) return max_kv_blocks_;
     if (kind == BlockKind::GdpState) return max_state_blocks_;
-    return max_kv_blocks_ + max_state_blocks_;
+    const uint64_t sum = static_cast<uint64_t>(max_kv_blocks_) + static_cast<uint64_t>(max_state_blocks_);
+    return static_cast<uint32_t>(std::min<uint64_t>(sum, std::numeric_limits<uint32_t>::max()));
   }
 
   uint32_t free_count(BlockKind kind) const noexcept {
     if (kind == BlockKind::DsaKv) return static_cast<uint32_t>(free_kv_blocks_.size());
     if (kind == BlockKind::GdpState) return static_cast<uint32_t>(free_state_blocks_.size());
-    return static_cast<uint32_t>(free_kv_blocks_.size() + free_state_blocks_.size());
+    const uint64_t sum = static_cast<uint64_t>(free_kv_blocks_.size()) + static_cast<uint64_t>(free_state_blocks_.size());
+    return static_cast<uint32_t>(std::min<uint64_t>(sum, std::numeric_limits<uint32_t>::max()));
   }
 
   uint32_t allocated_count(BlockKind kind) const noexcept {
     if (kind == BlockKind::DsaKv) return allocated_kv_blocks_;
     if (kind == BlockKind::GdpState) return allocated_state_blocks_;
-    return allocated_kv_blocks_ + allocated_state_blocks_;
+    const uint64_t sum = static_cast<uint64_t>(allocated_kv_blocks_) + static_cast<uint64_t>(allocated_state_blocks_);
+    return static_cast<uint32_t>(std::min<uint64_t>(sum, std::numeric_limits<uint32_t>::max()));
   }
 
   // Allocate a fresh block with ref_cnt = 1, cache_held = 0. Returns kInvalidBlockId if exhausted.
@@ -814,7 +817,12 @@ class SnapshotIndex {
       }
 
       // Existing node is a KV-only ancestor whose GDP state was previously evicted.
-      // Re-attach the new GDP state without duplicating KV blocks.
+      // Verify the supplied KV chain matches the existing node's chain before re-attaching GDP state.
+      const auto existing_kv = assemble_kv_chain(existing.id);
+      if (existing_kv != cand.full_kv_blocks) {
+        res.error = "KV block chain mismatch when re-attaching GDP state to existing ancestor.";
+        return res;
+      }
       if (cand.gdp_state_block != kInvalidBlockId) {
         if (!pool_.retain_cache(cand.gdp_state_block)) {
           res.error = "Failed to retain GDP state block on existing KV-only ancestor.";
@@ -848,7 +856,13 @@ class SnapshotIndex {
            (hint->block_pos <= prefix_hashes->size() &&
             hint->prefix_hash == (*prefix_hashes)[static_cast<size_t>(hint->block_pos - 1U)]));
       if (hint != nullptr && hint->block_pos < block_pos && hash_ok) {
-        parent_id = hint->id;
+        const auto hint_kv = assemble_kv_chain(hint->id);
+        const bool kv_prefix_ok =
+            hint_kv.size() <= cand.full_kv_blocks.size() &&
+            std::equal(hint_kv.begin(), hint_kv.end(), cand.full_kv_blocks.begin());
+        if (kv_prefix_ok) {
+          parent_id = hint->id;
+        }
       }
     }
     if (prefix_hashes != nullptr && prefix_hashes->size() >= static_cast<size_t>(block_pos)) {
@@ -987,6 +1001,13 @@ class SnapshotIndex {
     // their shared KV blocks intact.
     if (!victim.children.empty()) {
       step.preserved_kv_for_children = true;
+      if (victim.pin_count == 0U && is_resumable(victim)) {
+        if (victim.superseded) {
+          push_to_superseded_fifo(victim);
+        } else {
+          push_to_eligible_lru_mru(victim);
+        }
+      }
       return step;
     }
 
@@ -1530,7 +1551,10 @@ class SnapshotPrefixCache {
 
   void clear() {
     index_.clear();
-    pool_.reset(cfg_.max_kv_blocks, cfg_.max_state_blocks);
+    if (pool_.allocated_count(BlockKind::Any) == 0U) {
+      pool_.reset(cfg_.max_kv_blocks, cfg_.max_state_blocks);
+    }
+    stats_ = {};
   }
 
  private:

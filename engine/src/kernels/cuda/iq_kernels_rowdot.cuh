@@ -16,21 +16,47 @@ __device__ __forceinline__ float iq_shfl_xor_f32(float v) {
 }
 template<int START_OFF>
 __device__ __forceinline__ float iq_dpp_sum_f32(float v) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDACC__)
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned mask = START_OFF >= 16 ? 0xffffffffu
+                        : START_OFF >= 8  ? (0x0000ffffu << (lane & 16u))
+                                          : (0x000000ffu << (lane & 24u));
+    if constexpr (START_OFF >= 16) v += __shfl_xor_sync(mask, v, 16, 32);
+    if constexpr (START_OFF >= 8)  v += __shfl_xor_sync(mask, v, 8, 32);
+    if constexpr (START_OFF >= 4)  v += __shfl_xor_sync(mask, v, 4, 32);
+    if constexpr (START_OFF >= 2)  v += __shfl_xor_sync(mask, v, 2, 32);
+    if constexpr (START_OFF >= 1)  v += __shfl_xor_sync(mask, v, 1, 32);
+    return v;
+#else
     if constexpr (START_OFF >= 16) v += iq_shfl_xor_f32<16>(v);
     if constexpr (START_OFF >= 8)  v += iq_shfl_xor_f32<8>(v);
     if constexpr (START_OFF >= 4)  v += iq_shfl_xor_f32<4>(v);
     if constexpr (START_OFF >= 2)  v += iq_shfl_xor_f32<2>(v);
     if constexpr (START_OFF >= 1)  v += iq_shfl_xor_f32<1>(v);
     return v;
+#endif
 }
 template<int START_OFF>
 __device__ __forceinline__ float iq_dpp_max_f32(float v) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDACC__)
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned mask = START_OFF >= 16 ? 0xffffffffu
+                        : START_OFF >= 8  ? (0x0000ffffu << (lane & 16u))
+                                          : (0x000000ffu << (lane & 24u));
+    if constexpr (START_OFF >= 16) v = fmaxf(v, __shfl_xor_sync(mask, v, 16, 32));
+    if constexpr (START_OFF >= 8)  v = fmaxf(v, __shfl_xor_sync(mask, v, 8, 32));
+    if constexpr (START_OFF >= 4)  v = fmaxf(v, __shfl_xor_sync(mask, v, 4, 32));
+    if constexpr (START_OFF >= 2)  v = fmaxf(v, __shfl_xor_sync(mask, v, 2, 32));
+    if constexpr (START_OFF >= 1)  v = fmaxf(v, __shfl_xor_sync(mask, v, 1, 32));
+    return v;
+#else
     if constexpr (START_OFF >= 16) v = fmaxf(v, iq_shfl_xor_f32<16>(v));
     if constexpr (START_OFF >= 8)  v = fmaxf(v, iq_shfl_xor_f32<8>(v));
     if constexpr (START_OFF >= 4)  v = fmaxf(v, iq_shfl_xor_f32<4>(v));
     if constexpr (START_OFF >= 2)  v = fmaxf(v, iq_shfl_xor_f32<2>(v));
     if constexpr (START_OFF >= 1)  v = fmaxf(v, iq_shfl_xor_f32<1>(v));
     return v;
+#endif
 }
 template<int O>
 __device__ __forceinline__ uint32_t iq_shfl_xor_u32(uint32_t v) {

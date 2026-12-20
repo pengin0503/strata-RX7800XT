@@ -13,10 +13,15 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_pointer(x_il);
+    const std::uintptr_t il_align = (ncols == 2) ? 7u : 15u;
+    if ((reinterpret_cast<std::uintptr_t>(x_il) & il_align) != 0u)
+        throw std::invalid_argument("native_quantize_q8_1_il: x_il must be 8/16-byte aligned");
     validate_stream(stream);
     const int cp = native_q8_1_il_cp(ncols);
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
     const int64_t n_total64 = static_cast<int64_t>(n_in) * ncols;
+    if (n_total64 > std::numeric_limits<int>::max())
+        throw std::invalid_argument("native_quantize_q8_1_il: n_in * ncols overflows int");
     const int n_total = static_cast<int>(n_total64);
     native_quantize_q8_1_il_kernel<<<static_cast<unsigned>((n_total64 + QUANT_THREADS - 1) / QUANT_THREADS), QUANT_THREADS, 0,
                                      static_cast<cudaStream_t>(stream)>>>(
@@ -30,10 +35,15 @@ void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols,
     if (ncols < 2 || ncols > 8) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 8");
     validate_pointer(x_q8_1);
     validate_pointer(x_il);
+    const std::uintptr_t il_align = (ncols == 2) ? 7u : 15u;
+    if ((reinterpret_cast<std::uintptr_t>(x_il) & il_align) != 0u)
+        throw std::invalid_argument("native_q8_1_interleave: x_il must be 8/16-byte aligned");
     validate_stream(stream);
     const int nb = n_in / Q8K, cp = native_q8_1_il_cp(ncols);
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
     const int64_t n_total64 = static_cast<int64_t>(nb) * 8 * ncols;
+    if (n_total64 > std::numeric_limits<int>::max())
+        throw std::invalid_argument("native_q8_1_interleave: total elements overflow int");
     const int n_total = static_cast<int>(n_total64);
     native_q8_1_interleave_kernel<<<static_cast<unsigned>((n_total64 + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const Q81Block*>(x_q8_1), const_cast<int*>(parts.bm), const_cast<int*>(parts.pm),
@@ -418,10 +428,10 @@ int il_pf_table(int type, int ncols, int n_out) {
     }
     return 0;
 }
-int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
+std::atomic<int> g_tune_rows{0};   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
 }  // namespace
-void native_mmvq_il_tune(int rows) { g_tune_rows = rows; }
-void native_mmvq_il_pf(int pf) { g_il_pf = pf; }
+void native_mmvq_il_tune(int rows) { g_tune_rows.store(rows, std::memory_order_relaxed); }
+void native_mmvq_il_pf(int pf) { g_il_pf.store(pf, std::memory_order_relaxed); }
 
 namespace {
 #if !defined(__HIPCC__)
@@ -488,6 +498,11 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     validate_pointer(weights);
     if (ncols == 1) x_il = x_q8_1;   // one column: the plain blocks, no interleaved copy
     validate_pointer(x_il);
+    if (ncols >= 2) {
+        const std::uintptr_t il_align = (ncols == 2) ? 7u : 15u;
+        if ((reinterpret_cast<std::uintptr_t>(x_il) & il_align) != 0u)
+            throw std::invalid_argument("native_mmvq_il: x_il must be 8/16-byte aligned");
+    }
     validate_pointer(y);
     validate_stream(stream);
     const auto s = static_cast<cudaStream_t>(stream);

@@ -5,7 +5,7 @@ inline long verify_init_parse_long(const char* s, long fallback = 0) noexcept {
     errno = 0;
     char* end = nullptr;
     const long v = std::strtol(s, &end, 10);
-    return (end != s && errno != ERANGE && errno == 0) ? v : fallback;
+    return (end != s && *end == '\0' && errno == 0) ? v : fallback;
 }
 
 inline void verify_init_parse_tap_layers(const char* tl, int max_layer_excl, std::vector<int>& dst) {
@@ -72,11 +72,17 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     return true;
 }
 
+static std::mutex& verify_trace_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
 void Verifier::trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const {
     if (!g_trace) return;
     auto rd = [](const uint32_t* p) { return p ? *(const volatile uint32_t*) p : 0u; };
-    TraceEv& e = g_trace_ring[g_trace_next.fetch_add(1) % kTraceN];
-    e = {trace_now_ns(), this, windows, step, layer, aux, rd(h_seq_), rd(h_flag_), rd(h_flagA_), rd(h_flagB_), what};
+    const TraceEv ev{trace_now_ns(), this, windows, step, layer, aux, rd(h_seq_), rd(h_flag_), rd(h_flagA_), rd(h_flagB_), what};
+    std::lock_guard<std::mutex> lk(verify_trace_mu());
+    g_trace_ring[g_trace_next.fetch_add(1) % kTraceN] = ev;
 }
 
 void Verifier::trace_dump(std::FILE* f) const {
@@ -85,13 +91,18 @@ void Verifier::trace_dump(std::FILE* f) const {
                                           "k/v rope", "kv append", "q", "scores+topk", "kv-resolve", "attention",
                                           "gate", "", "out-proj", "router+ring", "shared", "waitA", "VRAM hits", "waitB",
                                           "PCIe grp", "waitCPU", "combine", "", "head", "", "", "", "", "", "", "router done"};
-    const uint64_t end = g_trace_next.load();
-    const uint64_t n = end < 160 ? end : 160;
+    std::vector<TraceEv> snap;
+    {
+        std::lock_guard<std::mutex> lk(verify_trace_mu());
+        const uint64_t end = g_trace_next.load();
+        const uint64_t n = end < 160 ? end : 160;
+        snap.reserve((size_t) n);
+        for (uint64_t i = end - n; i < end; ++i) snap.push_back(g_trace_ring[i % kTraceN]);
+    }
     std::fprintf(f, "strata verify trace (#649): the last %llu handshake events (host clock, us before the last; "
-                    "words: seq = GPU rang, flag = CPU served, A = plan, B = copies)\n", (unsigned long long) n);
-    const int64_t t_last = n ? g_trace_ring[(end - 1) % kTraceN].t_ns : 0;
-    for (uint64_t i = end - n; i < end; ++i) {
-        const TraceEv& e = g_trace_ring[i % kTraceN];
+                    "words: seq = GPU rang, flag = CPU served, A = plan, B = copies)\n", (unsigned long long) snap.size());
+    const int64_t t_last = snap.empty() ? 0 : snap.back().t_ns;
+    for (const TraceEv& e : snap) {
         if (e.what == nullptr) continue;
         std::fprintf(f, "  %10.1f %-20s v%p window %lld step %lld layer %lld aux %lld | seq %u flag %u A %u B %u\n",
                      (double) (t_last - e.t_ns) / 1000.0, e.what, e.who, (long long) e.window, (long long) e.step,
@@ -312,6 +323,12 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
                 err = "verify: the tap gather stream could not be created";
                 return false;
             }
+            if (v->tap_dev_ == nullptr || row0 > v->max_t_ || rows > v->max_t_ - row0 ||
+                (size_t) nv > (std::numeric_limits<size_t>::max)() / ((size_t) N * sizeof(float)) ||
+                (size_t) rows > (std::numeric_limits<size_t>::max)() / ((size_t) nv * (size_t) N * sizeof(float))) {
+                err = "verify: tap gather host bounds/overflow";
+                return false;
+            }
             int slot0 = 0;
             for (int l : tap_req_) if (l >= 0 && l < g_->n_layers - 1 && l < v->lb_) ++slot0;
             if (nv == nt_all && slot0 == 0) {
@@ -361,6 +378,13 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
                 return false;
             }
             // this stage's first tap among all of them: the requested layers below its first layer
+            if (v->tap_dev_ == nullptr || row0 > v->max_t_ || rows > v->max_t_ - row0 ||
+                dst_row0 > (std::numeric_limits<int>::max)() - rows ||
+                (size_t) nv > (std::numeric_limits<size_t>::max)() / ((size_t) N * sizeof(float)) ||
+                (size_t) rows > (std::numeric_limits<size_t>::max)() / ((size_t) nv * (size_t) N * sizeof(float))) {
+                err = "verify: tap gather bounds/overflow";
+                return false;
+            }
             int slot0 = 0;
             for (int l : tap_req_) if (l >= 0 && l < g_->n_layers - 1 && l < v->lb_) ++slot0;
             if (nv == nt_all && slot0 == 0) {
@@ -393,7 +417,7 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
 
 // STRATA_TAP_FILE: one record per row of the window: int32 position, int32 input token, then n_taps x n_embd floats
 void Verifier::tap_write(int T, const int32_t* tokens, int64_t pos0) {
-    if (tap_file_ == nullptr) return;
+    if (tap_file_ == nullptr || g_ == nullptr || tokens == nullptr || T <= 0 || T > max_t_) return;
     const float* src = h_tap_;
     size_t per = tap_layers_.size() * (size_t) g_->n_embd;
     if (tap_split_) {   // a layer split - every stage's rows come to the host through the drafter's gather
@@ -402,10 +426,14 @@ void Verifier::tap_write(int T, const int32_t* tokens, int64_t pos0) {
         src = tap_split_host_.data();
         per = (size_t) tap_total() * (size_t) g_->n_embd;
     }
+    if (src == nullptr) return;
     for (int t = 0; t < T; ++t) {
         const int32_t hdr[2] = {(int32_t) (pos0 + t), tokens[t]};
-        std::fwrite(hdr, sizeof hdr, 1, tap_file_);
-        std::fwrite(src + (size_t) t * per, sizeof(float), per, tap_file_);
+        if (std::fwrite(hdr, sizeof hdr, 1, tap_file_) != 1 ||
+            std::fwrite(src + (size_t) t * per, sizeof(float), per, tap_file_) != per) {
+            std::fprintf(stderr, "strata: STRATA_TAP_FILE write failed\n");
+            break;
+        }
     }
     std::fflush(tap_file_);
 }
@@ -678,6 +706,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             tap_layers_ = tap_plan::stage_layers(tap_req_, style, lb_, le_, g.n_layers);
         } else {
             verify_init_parse_tap_layers(std::getenv("STRATA_TAP_LAYERS"), (int) g.n_layers - 1, tap_layers_);
+            std::sort(tap_layers_.begin(), tap_layers_.end());
+            tap_layers_.erase(std::unique(tap_layers_.begin(), tap_layers_.end()), tap_layers_.end());
         }
         tap_slot_.assign((size_t) g.n_layers, -1);
         for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
@@ -696,8 +726,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             tap_file_ = std::fopen(tap_path, "wb");
             if (tap_file_ == nullptr) { err = std::string("verify: cannot write STRATA_TAP_FILE ") + tap_path; return false; }
             const int32_t hdr[4] = {0x50415453 /* 'STAP' */, 1, (int32_t) N, (int32_t) nt};
-            std::fwrite(hdr, sizeof hdr, 1, tap_file_);
-            for (int l : tap_layers_) { const int32_t v = l; std::fwrite(&v, sizeof v, 1, tap_file_); }
+            bool hdr_ok = std::fwrite(hdr, sizeof hdr, 1, tap_file_) == 1;
+            for (int l : tap_layers_) { const int32_t v = l; if (std::fwrite(&v, sizeof v, 1, tap_file_) != 1) hdr_ok = false; }
+            if (!hdr_ok) { std::fclose(tap_file_); tap_file_ = nullptr; err = "verify: failed writing STRATA_TAP_FILE header"; return false; }
             std::fprintf(stderr, "strata: STRATA_TAP_FILE %s: %zu taps of %lld floats per row\n", tap_path, nt, (long long) N);
         }
         tap_on_ = true;
@@ -707,8 +738,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tap_file_ = std::fopen(tap_split_path, "wb");
         if (tap_file_ == nullptr) { err = std::string("verify: cannot write STRATA_TAP_FILE ") + tap_split_path; return false; }
         const int32_t hdr[4] = {0x50415453 /* 'STAP' */, 1, (int32_t) N, (int32_t) nt_all};
-        std::fwrite(hdr, sizeof hdr, 1, tap_file_);
-        for (int l : tap_req_) { const int32_t v = l; std::fwrite(&v, sizeof v, 1, tap_file_); }
+        bool hdr_ok = std::fwrite(hdr, sizeof hdr, 1, tap_file_) == 1;
+        for (int l : tap_req_) { const int32_t v = l; if (std::fwrite(&v, sizeof v, 1, tap_file_) != 1) hdr_ok = false; }
+        if (!hdr_ok) { std::fclose(tap_file_); tap_file_ = nullptr; err = "verify: failed writing STRATA_TAP_FILE header"; return false; }
         tap_split_host_.assign((size_t) T * nt_all * (size_t) N, 0.0f);
         tap_split_ = true;
         std::fprintf(stderr, "strata: STRATA_TAP_FILE %s: %zu taps of %lld floats per row (layer split: gathered from every stage)\n", tap_split_path, nt_all, (long long) N);
@@ -972,7 +1004,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const int qcols = (int) std::min<uint64_t>(T, (uint64_t) strata::kernels::kVerifyMaxT);
         xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
         sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
-        xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, qcols)));   // 147-verify: 5-8 columns too
+        xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, (std::max)(4, qcols)));   // 147-verify: 5-8 columns too
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
         gdn_commit_log_ = record_gdn_commit ? b.take<float>(nG * T * (ZV + HV)) : nullptr;

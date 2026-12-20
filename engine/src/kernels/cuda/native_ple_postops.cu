@@ -465,6 +465,21 @@ void native_ple_postops_batch_impl(float* key, float* hidden, const float* value
         (size_t(T) * D + 255) / 256 > std::numeric_limits<unsigned>::max())
         throw std::invalid_argument(Snap ? "native PLE postops batch (snapshots): batch size overflows grid dimensions"
                                          : "native PLE postops batch: batch size overflows grid dimensions");
+    const size_t t_d_bytes = size_t(T) * D * sizeof(float);
+    const size_t t_n_bytes = size_t(T) * N * sizeof(float);
+    const size_t t_h_bytes = size_t(T) * H * sizeof(float);
+    validate({key, t_d_bytes, 4});
+    validate({hidden, t_d_bytes, 4});
+    validate({value, t_n_bytes, 4});
+    validate({history, size_t(D) * HISTORY * sizeof(float), 4});
+    validate({query_norm, t_d_bytes, 4});
+    validate({gated, t_d_bytes, 4});
+    validate({gate, t_h_bytes, 4});
+    if constexpr (Snap) validate({snap, size_t(T) * D * HISTORY * sizeof(float), 4});
+    validate({w.norm_key, size_t(N) * sizeof(float), 4});
+    validate({w.norm_query, size_t(N) * sizeof(float), 4});
+    validate({w.norm_conv, size_t(N) * sizeof(float), 4});
+    validate({w.conv1d_f16, size_t(D) * TAP * sizeof(uint16_t), 2});
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(size_t(T) * H);
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
@@ -531,6 +546,19 @@ void native_ple_postops_batch_recompute(float* key, float* hidden, const float* 
     if (size_t(T) * H > std::numeric_limits<unsigned>::max() ||
         (size_t(T) * D + 255) / 256 > std::numeric_limits<unsigned>::max())
         throw std::invalid_argument("native PLE postops batch (recomputed gate): batch size overflows grid dimensions");
+    const size_t t_d_bytes = size_t(T) * D * sizeof(float);
+    const size_t t_n_bytes = size_t(T) * N * sizeof(float);
+    const size_t t_h_bytes = size_t(T) * H * sizeof(float);
+    validate({key, t_d_bytes, 4});
+    validate({hidden, t_d_bytes, 4});
+    validate({value, t_n_bytes, 4});
+    validate({history, size_t(D) * HISTORY * sizeof(float), 4});
+    validate({query_norm, t_d_bytes, 4});
+    validate({gate, t_h_bytes, 4});
+    validate({w.norm_key, size_t(N) * sizeof(float), 4});
+    validate({w.norm_query, size_t(N) * sizeof(float), 4});
+    validate({w.norm_conv, size_t(N) * sizeof(float), 4});
+    validate({w.conv1d_f16, size_t(D) * TAP * sizeof(uint16_t), 2});
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(size_t(T) * H);
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
@@ -557,12 +585,29 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
 void native_ple_postops_batch_evict(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                     float* query_norm, float* gated, float* gate, int T, float* evicted,
                                     int base, void* stream) {
-    if (!stream || T <= 0 || base < 0 || !key || !hidden || !value || !history || !query_norm || !gated || !gate ||
+    if (!stream || T <= 0 || base < 0 || base > std::numeric_limits<int>::max() - T ||
+        !key || !hidden || !value || !history || !query_norm || !gated || !gate ||
         ((T > 1 || base > 0) && !evicted) || !w.norm_key || !w.norm_query || !w.norm_conv || !w.conv1d_f16)
         throw std::invalid_argument("native PLE postops batch (eviction log): null input, empty batch, or bad base");
     if (size_t(T) * H > std::numeric_limits<unsigned>::max() ||
         (size_t(T) * D + 255) / 256 > std::numeric_limits<unsigned>::max())
         throw std::invalid_argument("native PLE postops batch (eviction log): batch size overflows grid dimensions");
+    const size_t t_d_bytes = size_t(T) * D * sizeof(float);
+    const size_t t_n_bytes = size_t(T) * N * sizeof(float);
+    const size_t t_h_bytes = size_t(T) * H * sizeof(float);
+    validate({key, t_d_bytes, 4});
+    validate({hidden, t_d_bytes, 4});
+    validate({value, t_n_bytes, 4});
+    validate({history, size_t(D) * HISTORY * sizeof(float), 4});
+    validate({query_norm, t_d_bytes, 4});
+    validate({gated, t_d_bytes, 4});
+    validate({gate, t_h_bytes, 4});
+    if (evicted != nullptr && (T > 1 || base > 0))
+        validate({evicted, size_t(base + T - 1) * D * sizeof(float), 4});
+    validate({w.norm_key, size_t(N) * sizeof(float), 4});
+    validate({w.norm_query, size_t(N) * sizeof(float), 4});
+    validate({w.norm_conv, size_t(N) * sizeof(float), 4});
+    validate({w.conv1d_f16, size_t(D) * TAP * sizeof(uint16_t), 2});
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(size_t(T) * H);
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);

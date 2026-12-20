@@ -1008,7 +1008,8 @@ inline SoftcapQuantStatus dequantize_head_kv(
       const std::uint8_t* k_src = block.quant_k_data.data() + qi * block.head_dim;
       for (std::size_t d = 0; d < block.head_dim; ++d) {
         const auto& p = block.k_channel_params[d];
-        k_dst[d] = p.zero_point + static_cast<float>(k_src[d]) * p.scale;
+        k_dst[d] = static_cast<float>(
+            static_cast<double>(p.zero_point) + static_cast<double>(k_src[d]) * static_cast<double>(p.scale));
       }
     } else if (block.mode == AsymmetricKvMode::K4V4) {
       const std::uint8_t* k_src = block.quant_k_data.data() + qi * packed_row_bytes;
@@ -1018,7 +1019,8 @@ inline SoftcapQuantStatus dequantize_head_kv(
         const std::uint8_t q =
             ((d & 1u) == 0u) ? static_cast<std::uint8_t>(byte & 0x0Fu)
                              : static_cast<std::uint8_t>((byte >> 4u) & 0x0Fu);
-        k_dst[d] = p.zero_point + static_cast<float>(q) * p.scale;
+        k_dst[d] = static_cast<float>(
+            static_cast<double>(p.zero_point) + static_cast<double>(q) * static_cast<double>(p.scale));
       }
     }
 
@@ -1029,7 +1031,8 @@ inline SoftcapQuantStatus dequantize_head_kv(
       const std::uint8_t q =
           ((d & 1u) == 0u) ? static_cast<std::uint8_t>(byte & 0x0Fu)
                            : static_cast<std::uint8_t>((byte >> 4u) & 0x0Fu);
-      v_dst[d] = vp.zero_point + static_cast<float>(q) * vp.scale;
+      v_dst[d] = static_cast<float>(
+          static_cast<double>(vp.zero_point) + static_cast<double>(q) * static_cast<double>(vp.scale));
     }
   }
 

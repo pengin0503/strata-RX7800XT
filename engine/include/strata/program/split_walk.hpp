@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 namespace strata::program::split_walk {
 
@@ -79,6 +80,7 @@ inline int64_t next_kv_window(int64_t current, int64_t ctx, int64_t min_cells) {
 /// drafter), `per_layer_mib` what a layer costs on a card (its dense weights and its session), `relief_mib` what the later steps can still give back (the drafter and the head
 /// moved off).  False means even the whole walk does not fit: the split should run on fewer cards.
 inline bool split_feasible(const int64_t* room_mib, int n, int64_t layers, int64_t per_layer_mib, int64_t relief_mib) {
+    if (n <= 0 || room_mib == nullptr) return false;
     int64_t total = relief_mib;
     for (int i = 0; i < n; ++i) total += room_mib[i];
     return total >= per_layer_mib * layers;
@@ -88,12 +90,35 @@ inline bool split_feasible(const int64_t* room_mib, int n, int64_t layers, int64
 /// context, the reserve and, for the card that carries them, the head and the drafter): that gives every layer the same cache bytes on every card.  At least 2 layers a card,
 /// summing to `layers`.  Used when the walk chooses the split before any card has loaded anything, so CUDA0's weights can be trimmed too.
 inline void proportional_layers(const int64_t* room_mib, int n, int64_t layers, int64_t* out) {
+    if (n <= 0 || room_mib == nullptr || out == nullptr) return;
+    if (n == 1) {
+        out[0] = layers;
+        return;
+    }
     int64_t total = 0;
-    for (int i = 0; i < n; ++i) total += std::max<int64_t>(room_mib[i], 1);
+    constexpr int64_t kMaxI64 = (std::numeric_limits<int64_t>::max)();
+    for (int i = 0; i < n; ++i) {
+        const int64_t w = (std::max<int64_t>)(room_mib[i], 1);
+        total = (total > kMaxI64 - w) ? kMaxI64 : (total + w);
+    }
     int64_t given = 0;
+    const bool can_floor_two = (layers >= 2 * static_cast<int64_t>(n));
     for (int i = 0; i + 1 < n; ++i) {
-        const int64_t w = std::max<int64_t>(room_mib[i], 1);
-        out[i] = std::max<int64_t>(2, (layers * w + total / 2) / total);
+        const int64_t w = (std::max<int64_t>)(room_mib[i], 1);
+        int64_t raw = 0;
+        if (layers > 0 && w <= kMaxI64 / layers && layers * w <= kMaxI64 - total / 2) {
+            raw = (layers * w + total / 2) / total;
+        } else {
+            raw = static_cast<int64_t>(static_cast<long double>(layers) * static_cast<long double>(w) /
+                                       static_cast<long double>(total) + 0.5L);
+        }
+        int64_t take = (std::max<int64_t>)(2, raw);
+        if (can_floor_two) {
+            const int64_t rem_min = 2 * static_cast<int64_t>(n - 1 - i);
+            const int64_t max_take = layers - given - rem_min;
+            if (take > max_take) take = max_take;
+        }
+        out[i] = take;
         given += out[i];
     }
     out[n - 1] = layers - given;

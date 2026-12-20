@@ -19,6 +19,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -277,15 +279,19 @@ struct State {
             slab_tried = true;
             size_t budget = 3072ull << 20;   // 3 GiB default slab if card has >= 7 GiB free VRAM
             if (const char* v = std::getenv("STRATA_PF_MXFP8_CACHE_MIB"); v != nullptr && v[0] != '\0') {
-                const int64_t mib = std::atoll(v);
-                budget = (mib > 0) ? ((mib > (1ll << 30)) ? (size_t) (1ull << 50) : ((size_t) mib << 20)) : 0u;
+                errno = 0;
+                char* end = nullptr;
+                const long long mib = std::strtoll(v, &end, 10);
+                budget = (end != v && errno != ERANGE && mib > 0)
+                             ? ((mib > (1ll << 30)) ? (size_t) (1ull << 50) : ((size_t) mib << 20))
+                             : 0u;
             }
             if (budget > 0) {
                 size_t fb = 0, tb = 0;
                 const size_t reserve = 4ull << 30;
                 if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
                     if (fb > reserve + (256ull << 20)) {
-                        const size_t want = std::min<size_t>(budget, fb - reserve);
+                        const size_t want = (std::min)<size_t>(budget, fb - reserve);
                         if (cudaMalloc((void**) &slab, want) == cudaSuccess) {
                             slab_cap = want;
                             slab_used = 0;
@@ -334,6 +340,7 @@ struct State {
 
     bool direct_dequant_to_mxfp8(int ggml_type, const void* w_blocks, int rows, int K, uint8_t* dst_fp8,
                                  uint8_t* dst_sf, cudaStream_t s) {
+        if (!w_blocks || !dst_fp8 || !dst_sf) return false;
         if (ggml_type != 8 && ggml_type != 14) return false;
         if (ggml_type == 14 && (K & 255) != 0) return false;
         int nb, kb_pad, rows_pad;
@@ -408,11 +415,11 @@ struct State {
                 CachedAlgo ca{};
                 cublasLtMatmulPreference_t pref = nullptr;
                 if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
-                    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
-                                                         sizeof(ws_bytes));
                     cublasLtMatmulHeuristicResult_t hr{};
                     int nres = 0;
-                    if (cublasLtMatmulAlgoGetHeuristic(lt, desc, lA, lB, lC, lC, pref, 1, &hr, &nres) ==
+                    if (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
+                                                             sizeof(ws_bytes)) == CUBLAS_STATUS_SUCCESS &&
+                        cublasLtMatmulAlgoGetHeuristic(lt, desc, lA, lB, lC, lC, pref, 1, &hr, &nres) ==
                             CUBLAS_STATUS_SUCCESS &&
                         nres > 0) {
                         ca.ok = true;
@@ -440,8 +447,15 @@ struct State {
                 bool w_is_bf16, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s,
                 bool (*dequant_fn)(void*, uint16_t*), void* dequant_ctx, uint16_t* dequant_buf) {
         // Gate N >= 1024 and T >= min_t (default 4096 where MXFP8 compute beats FP16+side-dequant; warm cache hits run at T >= 512).
+        if (!X || !Y) return false;
         const char* min_t_v = std::getenv("STRATA_PF_MXFP8_MIN_T");
-        const int64_t min_t = (min_t_v != nullptr && min_t_v[0] != '\0') ? (int64_t) std::atoll(min_t_v) : (int64_t) 4096;
+        int64_t min_t = 4096;
+        if (min_t_v != nullptr && min_t_v[0] != '\0') {
+            errno = 0;
+            char* end = nullptr;
+            const long long parsed = std::strtoll(min_t_v, &end, 10);
+            if (end != min_t_v && errno != ERANGE) min_t = (int64_t) parsed;
+        }
         uint8_t* p_wfp8 = nullptr;
         uint8_t* p_wsf = nullptr;
         const bool hit = find_cached(w_key, w_type, N, K, p_wfp8, p_wsf);
@@ -504,7 +518,11 @@ struct State {
 inline bool enabled() {
     const char* v = std::getenv("STRATA_PF_MXFP8");
     // opt-in: E4M3 3-bit mantissa can perturb greedy logits on Q8_0/BF16 dense layers
-    if (v == nullptr || v[0] == '\0' || std::atoi(v) == 0) return false;
+    if (v == nullptr || v[0] == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || errno == ERANGE || parsed == 0) return false;
     static std::atomic<int> dev_ok[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {

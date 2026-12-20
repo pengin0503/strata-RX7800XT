@@ -1035,7 +1035,12 @@ public:
         new_entry.replay_count = 0u;
 
         lru_list_.push_front(new_entry);
-        index_.emplace(key, lru_list_.begin());
+        try {
+            index_.emplace(key, lru_list_.begin());
+        } catch (...) {
+            lru_list_.pop_front();
+            throw;
+        }
 
         current_vram_bytes_ += meta_bytes;
         if (current_vram_bytes_ > peak_vram_bytes_) {

@@ -200,7 +200,7 @@ template<int TG, int TD, bool LX, int RG, int RD, bool TS>
 void s27_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                 const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
-    if (cap_groups <= 0 || nh <= 0 || L.n_ff <= 0 || L.n_embd <= 0) return;
+    if (cap_groups <= 0 || cap_groups > 65535 || nh <= 0 || L.n_ff <= 0 || L.n_embd <= 0) return;
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS * RG - 1) / (GU_ROWS * RG)), (unsigned) cap_groups);
     s27_gu_kernel<TG, LX, RG, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
@@ -297,6 +297,7 @@ template<int TG, int R, int MINB>
 void expdec_gu_r(int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
                  float* gate, float* up) {
+    if (gy <= 0 || gy > 65535 || L.n_ff <= 0) return;
     const int nrow = 2 * (int) L.n_ff;
     const int rb = expdec_rows_per_block(nrow, 16 * R, cap_groups, g_expdec_rb.load(std::memory_order_relaxed));
     const dim3 grid((unsigned) ((nrow + rb - 1) / rb), (unsigned) gy);
@@ -365,6 +366,7 @@ bool expdec_gu(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cuda
 template<int TD, int R>
 void expdec_down_r(int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                    const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L, float* out) {
+    if (gy <= 0 || gy > 65535 || L.n_embd <= 0) return;
     constexpr int LANES = TD == 20 ? 8 : 16;
     const int nrow = (int) L.n_embd;
     const int rb = expdec_rows_per_block(nrow, (256 / LANES) * R, cap_groups, g_expdec_drb.load(std::memory_order_relaxed));
@@ -425,7 +427,7 @@ bool sm86_down_ws(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, c
                   const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                   const int32_t* ent_dst, const block_q8_1* hq, float* out) {
     const int mode = sm86_down_ws_mode();
-    if (mode == 0 || g_old_kernels || g_no_sub16_gu || !sm86_down_ws_ok(L)) return false;
+    if (gy <= 0 || gy > 65535 || mode == 0 || g_old_kernels || g_no_sub16_gu || !sm86_down_ws_ok(L)) return false;
     if (mode == 5 && L.d_type != 42) return false;
     sm86_down_ws_note(L, mode, s, gy, cap_groups);
     if (L.d_type == 20) {

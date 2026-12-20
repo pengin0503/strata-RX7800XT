@@ -235,6 +235,7 @@
         // every forked side stream to join back into cs before cudaStreamEndCapture).
         if (sh_fork || l2pf_forked) {
             if (cudaStreamWaitEvent(cs, ev_join_, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
                 err = "verify: side stream join wait failed";
                 return false;
             }
@@ -282,6 +283,7 @@
 #else   // builds without the DFlash2 kernels (Metal, SYCL): the research dump's per-row path
             for (int t = tb; t < te; ++t) {
                 if (cudaMemcpyAsync(tap_scratch_, Rt(t), (size_t) HC * N * 4, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                    (void) cudaGetLastError();
                     err = "verify: tap residual copy failed";
                     return false;
                 }
@@ -348,6 +350,7 @@
         }
         flush_pending();
         if (T > 0 && r_bytes > 0 && cudaMemcpyAsync(alesha_a_prelude_, Rt(0), (size_t) T * r_bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            (void) cudaGetLastError();
             err = "verify: alesha-v3 prelude copy failed";
             return false;
         }
@@ -388,6 +391,7 @@
             }
             if (!next_clear) flush_pending();
             if (T > 0 && r_bytes > 0 && cudaMemcpyAsync(alesha_s_prev_, Rt(0), (size_t) T * r_bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                (void) cudaGetLastError();
                 err = "verify: alesha-v3 state copy failed";
                 return false;
             }
@@ -407,6 +411,7 @@
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
             handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
                             hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);   // the test word only with the hook on
+            groups_guard.committed = true;
             return true;
         }
         const MappedCopy ranges[3] = {
@@ -414,6 +419,7 @@
             {hout + (size_t) T * HC * N, bo_, (int64_t) T * N},
             {hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC}};
         copy_split_handoff(ranges, cs, multi_handoff);
+        groups_guard.committed = true;
         return true;
     }
 
@@ -453,7 +459,7 @@
             if (flags) strata::kernels::logits_nonfinite_rows(logits, count, (int) n_vocab_, flags, cs);
         };
       for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
-        const int HT = std::min(T - h0, kFusedGrMaxT);   // this chunk's columns: h0 .. h0 + HT
+        const int HT = (std::min)(T - h0, kFusedGrMaxT);   // this chunk's columns: h0 .. h0 + HT
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
         // (no pending write, no inject)
         const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_loaded;
@@ -462,6 +468,10 @@
         if (head_loaded)   // the head matrix itself is counted by native_mmvq / native_mmvq_il (n_out = the vocabulary)
             strata::dispatch::notef("head: type %ld, T=%ld columns, vocabulary %ld", (long) head_->type(), (long) T, (long) n_vocab_);
         if (mix_q8 || fuse_head_gr || (head_mix_multi && head_loaded)) {
+            if (hn->data == nullptr || (!mix_q8 && (hd->data == nullptr || hu->data == nullptr))) {
+                err = "verify: an output_hc_* weight has null data";
+                return false;
+            }
             if (!mix_q8 && !fuse_head_gr &&
                 (hn->kind != WeightKind::F32 || hd->kind != WeightKind::Bf16InF32 || hu->kind != WeightKind::Bf16InF32)) {
                 err = "verify: the output_hc_* weights have the wrong engine forms";
@@ -595,4 +605,5 @@
             if (exact_down_receipt.complete(G)) *hc_input |= HcInputStage::kExactDown;
         }
     }
+    groups_guard.committed = true;
     return true;

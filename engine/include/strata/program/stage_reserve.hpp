@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 namespace strata::program::stage_reserve {
 
@@ -52,7 +53,19 @@ inline int64_t reserve_mib(const Inputs& in) {
 
 /// The room the cache may use: the free bytes less the reserve, never below 0.
 inline int64_t room_bytes(int64_t free_bytes, const Inputs& in) {
-    return std::max<int64_t>(free_bytes - (reserve_mib(in) << 20), 0);
+    if (free_bytes <= 0) return 0;
+    const int64_t res_mib = reserve_mib(in);
+    constexpr int64_t kMib = int64_t{1} << 20;
+    if (res_mib <= 0) {
+        const int64_t neg_mib = (res_mib == (std::numeric_limits<int64_t>::min)())
+            ? (std::numeric_limits<int64_t>::max)() : -res_mib;
+        if (neg_mib > ((std::numeric_limits<int64_t>::max)() - free_bytes) / kMib) {
+            return (std::numeric_limits<int64_t>::max)();
+        }
+        return free_bytes + neg_mib * kMib;
+    }
+    if (res_mib > free_bytes / kMib) return 0;
+    return free_bytes - res_mib * kMib;
 }
 
 }  // namespace strata::program::stage_reserve

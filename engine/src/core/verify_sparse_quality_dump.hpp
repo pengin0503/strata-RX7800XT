@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <limits>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -34,7 +35,11 @@ struct Range {
             ? r : Range{};
     }
     std::pair<int, int> rows(std::int64_t anchor, int count) const noexcept {
-        const auto lo = std::max(first, anchor), hi = std::min(stop, anchor + count);
+        if (count <= 0) return {0, 0};
+        const auto end = anchor > (std::numeric_limits<std::int64_t>::max)() - count
+            ? (std::numeric_limits<std::int64_t>::max)()
+            : anchor + count;
+        const auto lo = (std::max)(first, anchor), hi = (std::min)(stop, end);
         return hi > lo ? std::make_pair(int(lo - anchor), int(hi - lo)) : std::make_pair(0, 0);
     }
 };
@@ -47,6 +52,7 @@ public:
     template <class Read>
     bool append(std::FILE* f, std::int64_t anchor, int width, std::int64_t vocab, Read&& read) {
         if (failed_ || !f || !range_.valid() || vocab != kSwiftVocab ||
+            seq_ == (std::numeric_limits<std::int32_t>::max)() ||
             width < 1 || width > kMaxRows || anchor < 0 || anchor > kMaxPosition - width ||
             (seq_ == 0 ? width != 1 : (anchor <= prev_ || anchor > prev_ + prev_width_))) {
             failed_ = true;
@@ -71,7 +77,7 @@ public:
         if (!prefix || std::fwrite(header, sizeof header, 1, f) != 1 ||
             std::fwrite(&anchor, sizeof anchor, 1, f) != 1 ||
             (count && std::fwrite(values_.data(), sizeof(float), values_.size(), f) != values_.size()) ||
-            (count && std::fflush(f) != 0)) {
+            ((count || seq_ == 0) && std::fflush(f) != 0)) {
             failed_ = true;
             return false;
         }

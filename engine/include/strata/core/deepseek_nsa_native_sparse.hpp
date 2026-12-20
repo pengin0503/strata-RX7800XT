@@ -336,7 +336,8 @@ public:
         const std::uint64_t bpt = static_cast<std::uint64_t>(bytes_per_kv_token);
         m.full_kv_bytes = sota_common::saturating_mul_u64(static_cast<std::uint64_t>(seq_len), bpt);
         m.sparse_kv_bytes = sota_common::saturating_mul_u64(static_cast<std::uint64_t>(total_sparse), bpt);
-        m.decode_bandwidth_speedup = (m.sparse_kv_bytes > 0u)
+        const bool kv_saturated = (m.full_kv_bytes == UINT64_MAX || m.sparse_kv_bytes == UINT64_MAX);
+        m.decode_bandwidth_speedup = (m.sparse_kv_bytes > 0u && !kv_saturated)
                                          ? (static_cast<double>(m.full_kv_bytes) /
                                             static_cast<double>(m.sparse_kv_bytes))
                                          : m.token_access_reduction;
@@ -386,6 +387,7 @@ public:
         dense.used_sparse_routing = false;
         dense.metrics.seq_len = seq_len;
         dense.metrics.selected_tokens = seq_len;
+        dense.metrics.window_tokens = seq_len;
         dense.metrics.total_sparse_tokens = seq_len;
         dense.metrics.full_kv_bytes = sota_common::saturating_mul_u64(
             static_cast<std::uint64_t>(seq_len), static_cast<std::uint64_t>(bytes_per_kv_token));

@@ -411,7 +411,15 @@ struct SafetensorsAdapter {
                 uint64_t off = align64(sec1_total_bytes);
                 uint64_t sz  = st_t.end - st_t.begin;
                 const bool widen = strata::core::ink_dspark_wants_f32(name, st_t.shape.size(), wfmt);
+                if (widen && ((sz & 1ull) != 0ull || sz > (std::numeric_limits<uint64_t>::max() / 2ull))) {
+                    err = "invalid dspark safetensors byte length for F32 widening";
+                    return false;
+                }
                 const uint64_t dst_bytes = widen ? sz * 2 : sz;
+                if (off > std::numeric_limits<uint64_t>::max() - dst_bytes) {
+                    err = "dspark safetensors arena size overflow";
+                    return false;
+                }
                 TInfoT ti;
                 // Backends ask for "dspark.<name>" (#6762): put the prefix on a plain mtp.safetensors name.
                 ti.name = strata::core::ink_dspark_name(name);

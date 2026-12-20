@@ -5,6 +5,7 @@
 // set either by hand, STRATA_PCIE_AUTO_SPLIT=0/1 decides whether a CUDA layer split refines its shares too.  #4007: on by default on discrete
 // gfx103x (pcie_auto_hip_default).  Pure functions, no GPU.
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -17,8 +18,9 @@ namespace strata {
 inline bool pcie_env_nonzero(const char* env) {
     if (env == nullptr || env[0] == 0) return false;
     char* end = nullptr;
+    errno = 0;
     const long v = std::strtol(env, &end, 10);
-    return end != env && v != 0;
+    return errno == 0 && end != env && *end == '\0' && v != 0;
 }
 
 /// The shipped ceiling and the 0.95 of the rule that follows the pool.
@@ -35,8 +37,13 @@ inline double pcie_pool_k(double r, bool k_rule) {
 
 /// The share for a link of `link` GB/s against a pool of `r` GB/s, rounded to 0.05, between 0.10 and `ceiling`.
 inline double pcie_share_for(double link, double r, double ceiling, bool k_rule) {
-    const double raw = link / (link + pcie_pool_k(r, k_rule) * r);
-    return std::min(ceiling, std::max(0.10, std::round(raw * 20.0) / 20.0));
+    const double safe_ceil = std::isfinite(ceiling) ? (std::min)(1.0, (std::max)(0.10, ceiling)) : kPcieCeilingShipped;
+    if (!std::isfinite(link) || link <= 0.0) return 0.10;
+    if (!std::isfinite(r) || r <= 0.0) return safe_ceil;
+    const double denom = link + pcie_pool_k(r, k_rule) * r;
+    if (!std::isfinite(denom) || denom <= 0.0) return 0.10;
+    const double raw = link / denom;
+    return (std::min)(safe_ceil, (std::max)(0.10, std::round(raw * 20.0) / 20.0));
 }
 
 /// Does PcieAuto also refine a layer split's shares?  `env` is STRATA_PCIE_AUTO_SPLIT (nullptr when unset): an explicit value wins either way.
@@ -67,8 +74,12 @@ inline bool pcie_auto_hip_default(const char* gcn_arch, bool discrete, bool v026
 /// The ceiling.  STRATA_PCIE_SHARE_MAX (nullptr unset) wins (clamped 0.10..1.0); unset: 0.95 on a discrete card, 0.60 otherwise.
 inline double pcie_share_ceiling(bool discrete, bool v026, const char* env) {
     if (env != nullptr && env[0] != 0) {
-        const double parsed = std::atof(env);
-        if (std::isfinite(parsed)) return std::min(1.0, std::max(0.10, parsed));
+        char* end = nullptr;
+        errno = 0;
+        const double parsed = std::strtod(env, &end);
+        if (errno == 0 && end != env && *end == '\0' && std::isfinite(parsed)) {
+            return (std::min)(1.0, (std::max)(0.10, parsed));
+        }
     }
     return discrete && !v026 ? kPcieCeilingFollow : kPcieCeilingShipped;
 }
@@ -92,8 +103,9 @@ inline double pcie_share_for_fast(double link, double r, double ceiling, bool k_
 }
 
 inline double pcie_start_frac_fast(double gbps, double base, bool fast_link) {
+    if (!std::isfinite(gbps) || gbps <= 0.0) return base;
     if (fast_link && gbps >= kPcieFastLinkMinGbps) return 1.0;
-    return gbps <= 0.0 ? base : base * std::min(1.0, gbps / 20.0);
+    return base * (std::min)(1.0, gbps / 20.0);
 }
 
 }  // namespace strata

@@ -2,6 +2,7 @@
 #include "strata/spec/controller.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -54,16 +55,18 @@ struct PreparedCost {
         const size_t idx = static_cast<size_t>(k_clamped);
         const double dense = dense_ms * sanitize_nonneg(model.dense_ratio[idx]);
         const double raw_u = model.distinct_ratio[idx];
-        const double u = std::isfinite(raw_u) ? std::max(kMinStepMs, raw_u) : 1.0;
-        const double uses_per_expert = std::max(1.0, static_cast<double>(n) / u);
-        const double cpu = cpu_miss_scaled * u * (1.0 + extra * (uses_per_expert - 1.0));
+        const double u = std::isfinite(raw_u) ? (std::max)(kMinStepMs, raw_u) : 1.0;
+        const double uses_per_expert = (std::max)(1.0, static_cast<double>(n) / u);
+        const double cpu = (cpu_miss_scaled == 0.0)
+                               ? 0.0
+                               : (cpu_miss_scaled * u * (1.0 + extra * (uses_per_expert - 1.0)));
         return dense + cpu + sync_ms;
     }
 
     static inline double finish_ms(double base, int k_eff, double draft_per_tok) noexcept {
         const double total = base + static_cast<double>(k_eff) * draft_per_tok;
         if (!std::isfinite(total)) return (std::numeric_limits<double>::max)();
-        return std::max(total, kMinStepMs);
+        return (std::max)(total, kMinStepMs);
     }
 };
 
@@ -76,21 +79,24 @@ double CostModel::step_ms(int k, bool mtp) const {
     // CPU misses: distinct experts grow as U(n); each extra token routed to a missed expert adds a fraction of a
     // read. Tokens per distinct expert = n / U(n)-ratio (U measured in units of one token's 10 experts).
     const double raw_u = distinct_ratio[static_cast<size_t>(n - 1)];
-    const double u = std::isfinite(raw_u) ? std::max(kMinStepMs, raw_u) : 1.0;
-    const double uses_per_expert = std::max(1.0, static_cast<double>(n) / u);
+    const double u = std::isfinite(raw_u) ? (std::max)(kMinStepMs, raw_u) : 1.0;
+    const double uses_per_expert = (std::max)(1.0, static_cast<double>(n) / u);
     const double hr = sanitize_unit(hit_rate, 0.0);
     const double extra = sanitize_nonneg(extra_use_cost);
-    const double cpu = (1.0 - hr) * sanitize_nonneg(cpu_all_miss_ms) * u * (1.0 + extra * (uses_per_expert - 1.0));
+    const double miss_ms = (1.0 - hr) * sanitize_nonneg(cpu_all_miss_ms);
+    const double cpu = (miss_ms == 0.0)
+                           ? 0.0
+                           : (miss_ms * u * (1.0 + extra * (uses_per_expert - 1.0)));
     const double draft = static_cast<double>(k_eff) * sanitize_nonneg(mtp ? mtp_draft_ms : lookup_draft_ms);
     const double total = dense + cpu + sanitize_nonneg(sync_ms) + draft;
     // Overflow means prohibitively expensive, not a near-free winning window.
     if (!std::isfinite(total)) return (std::numeric_limits<double>::max)();
-    return std::max(total, kMinStepMs);
+    return (std::max)(total, kMinStepMs);
 }
 
 Controller::Controller(CostModel cost, double min_gain, double ema)
     : cost_(cost),
-      min_gain_((std::isfinite(min_gain) && min_gain >= 0.0) ? min_gain : 0.0),
+      min_gain_((!std::isnan(min_gain) && min_gain >= 0.0) ? min_gain : 0.0),
       ema_((std::isfinite(ema) && ema > 0.0) ? std::clamp(ema, 1e-4, 1.0) : 0.05) {
     // Priors: MTP per-position acceptance from flyweight's measurement on this model (0.86 per draft); lookup by
     // match length from the offline replay (2026-09-23-suffix-lookup). Both are then learned per session.
@@ -159,12 +165,12 @@ Choice Controller::choose(int lookup_available, int lookup_match, bool mtp_ready
 
 void Controller::observe(const Choice& c, int accepted, int lookup_match) {
     if ((c.source != Source::Mtp && c.source != Source::Lookup) || c.k <= 0) return;
-    const int k_eff = std::min(c.k, K_MAX);
+    const int k_eff = (std::min)(c.k, K_MAX);
     accepted = std::clamp(accepted, 0, k_eff);
     // Avoid per-round std::getenv when every drafted token was accepted (no rejection decay path).
     const bool rejected = accepted < k_eff;
     const bool fast_throttle = rejected && ewma_fast_throttle_enabled();
-    const double alpha_reject = fast_throttle ? std::min(1.0, ema_ * 2.0) : ema_;
+    const double alpha_reject = fast_throttle ? (std::min)(1.0, ema_ * 2.0) : ema_;
     // Positions 0..accepted-1 were accepted given their prefix; position `accepted` (if drafted) was rejected.
     if (c.source == Source::Mtp) {
         for (int i = 0; i < accepted; ++i) {
@@ -178,7 +184,7 @@ void Controller::observe(const Choice& c, int accepted, int lookup_match) {
             const double prev_rej = sanitize_unit(mtp_p_[static_cast<size_t>(accepted)], 0.0);
             const double anchor = sanitize_unit(prev_rej + alpha_reject * (0.0 - prev_rej), 0.0);
             mtp_p_[static_cast<size_t>(accepted)] = anchor;
-            const double tail_alpha = fast_throttle ? std::min(1.0, ema_ * 1.5) : ema_;
+            const double tail_alpha = fast_throttle ? (std::min)(1.0, ema_ * 1.5) : ema_;
             for (int i = accepted + 1; i < K_MAX; ++i) {
                 const double prev = sanitize_unit(mtp_p_[static_cast<size_t>(i)], 0.0);
                 if (prev > anchor) {

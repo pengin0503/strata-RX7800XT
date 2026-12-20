@@ -495,11 +495,11 @@ inline const NativeExpertCfg* native_batch_cfg_ptr() noexcept {
     thread_local uint64_t tl_ep = 0;
     thread_local NativeExpertCfg tl_snap{};
     if (tl_ep != ep) {
-        const NativeExpertCfg snap = g_native_batch_slots[ep & 3u];
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (g_native_batch_epoch.load(std::memory_order_acquire) != ep) return nullptr;
-        tl_snap = snap;
-        tl_ep = ep;
+        std::lock_guard<std::mutex> lk(native_batch_mu());
+        const uint64_t cur = g_native_batch_epoch.load(std::memory_order_relaxed);
+        if (cur == 0) return nullptr;
+        tl_snap = g_native_batch_slots[cur & 3u];
+        tl_ep = cur;
     }
     return &tl_snap;
 }
@@ -659,13 +659,11 @@ void act_dump_record(int layer, int kind, const float* v, int64_t n) {
     std::lock_guard<std::mutex> lk(d.mu);
     ActAcc& a = d.acc[{layer, kind}];
     if (a.n == 0) {
+        size_t cov_elems = 0;
+        if (d.cov && mul_overflow_size((size_t) n, (size_t) n, cov_elems)) return;
         a.n = n;
         a.sq.assign((size_t) n, 0.0);
-        if (d.cov) {
-            size_t cov_elems = 0;
-            if (mul_overflow_size((size_t) n, (size_t) n, cov_elems)) return;
-            a.cov.assign(cov_elems, 0.0);
-        }
+        if (d.cov) a.cov.assign(cov_elems, 0.0);
     } else if (a.n != n) {
         return;
     }

@@ -227,6 +227,7 @@ private:
     std::map<std::string, WeightRef> table_;
     LoadReport report_;
     std::string pack_dir_;
+    std::vector<std::unique_ptr<void, void (*)(void*)>> owned_dev_;
 };
 
 }  // namespace strata::core

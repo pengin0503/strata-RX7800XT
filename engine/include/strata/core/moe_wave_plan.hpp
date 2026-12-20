@@ -100,7 +100,9 @@ inline MoeWavePlan plan_moe_waves(
     }
 
     auto score_of = [&](int32_t e) -> float {
-        return (static_cast<size_t>(e) < w_pe.size()) ? w_pe[static_cast<size_t>(e)] : 0.0f;
+        if (static_cast<size_t>(e) >= w_pe.size()) return 0.0f;
+        const float v = w_pe[static_cast<size_t>(e)];
+        return std::isnan(v) ? 0.0f : v;
     };
 
     // Sort residents DESCENDING by w_pe so hottest prompt-end residents are pinned first.
@@ -138,7 +140,8 @@ inline MoeWavePlan plan_moe_waves(
         // Choose W >= 2 waves; pin budget P = floor((W * S - U) / (W - 1)) clamped to [0, min(nR, S - 1)].
         // Ensure at least 1 unpinned slot exists for streaming misses.
         const int wave_cap_hint = (max_wave_slots > 0) ? std::min(S, max_wave_slots) : S;
-        const int min_waves_for_m = std::max(1, (nM + wave_cap_hint - 1) / wave_cap_hint);
+        const int min_waves_for_m = static_cast<int>(std::max<int64_t>(
+            1, (static_cast<int64_t>(nM) + wave_cap_hint - 1) / wave_cap_hint));
         W = std::max(2, min_waves_for_m + (nR > 0 ? 1 : 0));
         // Pinning formula: across W total waves (1 resident wave + (W-1) cold waves),
         // keeping P residents pinned leaves (S - P) slots per cold wave, holding (W-1)*(S - P) >= nM ->

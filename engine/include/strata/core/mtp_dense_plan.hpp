@@ -46,8 +46,12 @@ constexpr std::string_view mtp_dense_kind(MtpDenseId id) {
         case MtpDenseId::EmbedNorm: case MtpDenseId::HiddenNorm:
         case MtpDenseId::QueryNorm: case MtpDenseId::KeyNorm: case MtpDenseId::AttnNorm:
         case MtpDenseId::MlpNorm: case MtpDenseId::FinalNorm: return "f32";
-        case MtpDenseId::Count: return {};
-        default: return "bf16";
+        case MtpDenseId::Router: case MtpDenseId::SharedScalar:
+        case MtpDenseId::AttnDown: case MtpDenseId::AttnUp: case MtpDenseId::AttnInject:
+        case MtpDenseId::MlpDown: case MtpDenseId::MlpUp: case MtpDenseId::MlpInject:
+        case MtpDenseId::FinalDown: case MtpDenseId::FinalUp: return "bf16";
+        case MtpDenseId::Count:
+        default: return {};
     }
 }
 

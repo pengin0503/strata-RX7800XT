@@ -1,7 +1,7 @@
 // include/strata/quant/fp16.hpp - IEEE half <-> float, scalar and exact (own-stack phase 2).
 //
 // The same values as F16C's VCVTPH2PS / VCVTPS2PH and ggml's table for every finite input (fp16 -> fp32 is exact; fp32 -> fp16 rounds to nearest even; a NaN
-// comes out as 0x7E00).  quant_parity checks both over every fp16 value and 4M random floats.
+// comes out as 0x7E00 or 0xFE00 preserving sign).  quant_parity checks both over every fp16 value and 4M random floats.
 #pragma once
 
 #include <cmath>
@@ -33,12 +33,16 @@ inline float fp16_to_fp32(uint16_t h) {
 }
 
 inline uint16_t fp32_to_fp16(float f) {
-    const float scale_to_inf = f32_from_bits(0x77800000u);    // 2^112
-    const float scale_to_zero = f32_from_bits(0x08800000u);   // 2^-110
-    float base = (std::fabs(f) * scale_to_inf) * scale_to_zero;
     const uint32_t w = f32_to_bits(f);
     const uint32_t shl1_w = w + w;
     const uint32_t sign = w & 0x80000000u;
+    // Early integer overflow/Inf/NaN guard immune to -ffast-math / -fassociative-math.
+    if (shl1_w >= 0x8EFFE000u) {
+        return (uint16_t) ((sign >> 16) | (shl1_w > 0xFF000000u ? 0x7E00u : 0x7C00u));
+    }
+    const float scale_to_inf = f32_from_bits(0x77800000u);    // 2^112
+    const float scale_to_zero = f32_from_bits(0x08800000u);   // 2^-110
+    float base = (std::fabs(f) * scale_to_inf) * scale_to_zero;
     uint32_t bias = shl1_w & 0xFF000000u;
     if (bias < 0x71000000u) bias = 0x71000000u;
     base = f32_from_bits((bias >> 1) + 0x07800000u) + base;

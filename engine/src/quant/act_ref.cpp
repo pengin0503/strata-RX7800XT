@@ -102,14 +102,15 @@ void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int
             continue;
         }
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
-        const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
+        constexpr float kFp16Max = 65504.0f;
+        const float d = std::isfinite(amax) ? std::fmin(kFp16Max, amax / ((1 << 7) - 1)) : 0.0f;
         const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
         y[i].d = act_fp32_to_fp16(d);
         const __m512 vid = _mm512_set1_ps(id);
         const __m512i q0 = avx512_roundf_epi32(_mm512_mul_ps(v0, vid));
         const __m512i q1 = avx512_roundf_epi32(_mm512_mul_ps(v1, vid));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs), _mm512_cvtepi32_epi8(q0));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + 16), _mm512_cvtepi32_epi8(q1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs), _mm512_cvtsepi32_epi8(q0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + 16), _mm512_cvtsepi32_epi8(q1));
 #else
         float amax = 0.0f; // absolute max
         bool has_nonfinite = false;
@@ -126,15 +127,16 @@ void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int
             continue;
         }
 
-        const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
+        constexpr float kFp16Max = 65504.0f;
+        const float d = std::isfinite(amax) ? std::fmin(kFp16Max, amax / ((1 << 7) - 1)) : 0.0f;
         const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
 
         y[i].d = act_fp32_to_fp16(d);
 
         for (int j = 0; j < QK8_0; ++j) {
-            const float x0 = x[i*QK8_0 + j]*id;
+            const float x0 = std::fmax(-127.0f, std::fmin(127.0f, x[i*QK8_0 + j]*id));
 
-            y[i].qs[j] = roundf(x0);
+            y[i].qs[j] = static_cast<int8_t>(roundf(x0));
         }
 #endif
     }
@@ -161,16 +163,18 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
             continue;
         }
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
-        const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
+        constexpr float kFp16Max = 65504.0f;
+        const float d = std::isfinite(amax) ? std::fmin(kFp16Max, amax / ((1 << 7) - 1)) : 0.0f;
         const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
         y[i].d = act_fp32_to_fp16(d);
         const __m512 vid = _mm512_set1_ps(id);
-        const __m128i qb0 = _mm512_cvtepi32_epi8(avx512_roundf_epi32(_mm512_mul_ps(v0, vid)));
-        const __m128i qb1 = _mm512_cvtepi32_epi8(avx512_roundf_epi32(_mm512_mul_ps(v1, vid)));
+        const __m128i qb0 = _mm512_cvtsepi32_epi8(avx512_roundf_epi32(_mm512_mul_ps(v0, vid)));
+        const __m128i qb1 = _mm512_cvtsepi32_epi8(avx512_roundf_epi32(_mm512_mul_ps(v1, vid)));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs), qb0);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + 16), qb1);
         const int sum = _mm512_reduce_add_epi32(_mm512_add_epi32(_mm512_cvtepi8_epi32(qb0), _mm512_cvtepi8_epi32(qb1)));
-        y[i].s = act_fp32_to_fp16(sum * d);
+        const float s = std::fmax(-kFp16Max, std::fmin(kFp16Max, sum * d));
+        y[i].s = act_fp32_to_fp16(s);
 #else
         float amax = 0.0f; // absolute max
         bool has_nonfinite = false;
@@ -188,7 +192,8 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
             continue;
         }
 
-        const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
+        constexpr float kFp16Max = 65504.0f;
+        const float d = std::isfinite(amax) ? std::fmin(kFp16Max, amax / ((1 << 7) - 1)) : 0.0f;
         const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
 
         y[i].d = act_fp32_to_fp16(d);
@@ -196,17 +201,18 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
         int sum = 0;
 
         for (int j = 0; j < QK8_1/2; ++j) {
-            const float v0 = x[i*QK8_1           + j]*id;
-            const float v1 = x[i*QK8_1 + QK8_1/2 + j]*id;
+            const float v0 = std::fmax(-127.0f, std::fmin(127.0f, x[i*QK8_1           + j]*id));
+            const float v1 = std::fmax(-127.0f, std::fmin(127.0f, x[i*QK8_1 + QK8_1/2 + j]*id));
 
-            y[i].qs[          j] = roundf(v0);
-            y[i].qs[QK8_1/2 + j] = roundf(v1);
+            y[i].qs[          j] = static_cast<int8_t>(roundf(v0));
+            y[i].qs[QK8_1/2 + j] = static_cast<int8_t>(roundf(v1));
 
             sum += y[i].qs[          j];
             sum += y[i].qs[QK8_1/2 + j];
         }
 
-        y[i].s = act_fp32_to_fp16(sum*d);
+        const float s = std::fmax(-kFp16Max, std::fmin(kFp16Max, sum * d));
+        y[i].s = act_fp32_to_fp16(s);
 #endif
     }
 }
@@ -361,7 +367,8 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
                 if (m1 != 0) max = xb[16 + act_ctz16(static_cast<unsigned>(m1))];
             }
         }
-        const float d  = std::isfinite(max) ? (max / -8) : 0.0f;
+        constexpr float kFp16Max = 65504.0f;
+        const float d  = std::isfinite(max) ? std::fmax(-kFp16Max, std::fmin(kFp16Max, max / -8)) : 0.0f;
         const float id = (d != 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
         y[i].d = act_fp32_to_fp16(d);
         const __m512 vid = _mm512_set1_ps(id);
@@ -391,7 +398,8 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
             continue;
         }
 
-        const float d  = std::isfinite(max) ? (max / -8) : 0.0f;
+        constexpr float kFp16Max = 65504.0f;
+        const float d  = std::isfinite(max) ? std::fmax(-kFp16Max, std::fmin(kFp16Max, max / -8)) : 0.0f;
         const float id = (d != 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
 
         y[i].d = act_fp32_to_fp16(d);

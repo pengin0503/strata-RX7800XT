@@ -36,7 +36,7 @@ inline constexpr uint64_t kDefaultKvBytesPerToken = 16384ULL;    // 16 KiB/token
 inline constexpr uint32_t kMinSpecTokens = 1U;
 inline constexpr uint32_t kMaxSpecTokens = 6U;
 inline constexpr uint32_t kDefaultBlockTokens = 16U;
-inline constexpr uint32_t kInvalidBlockId = std::numeric_limits<uint32_t>::max();
+inline constexpr uint32_t kInvalidBlockId = (std::numeric_limits<uint32_t>::max)();
 
 enum class InitStatus : uint8_t {
     Ok = 0,
@@ -73,7 +73,7 @@ inline uint64_t read_env_vram_safe_cap_mib(bool display_attached) noexcept {
     if (errno != 0 || endptr == raw || *endptr != '\0' || parsed == 0ULL) {
         return hard_ceiling;
     }
-    return std::min<uint64_t>(static_cast<uint64_t>(parsed), hard_ceiling);
+    return (std::min)(static_cast<uint64_t>(parsed), hard_ceiling);
 }
 
 // Deterministic SplitMix64 step used for exact recurrent GDN state fingerprinting & verification.
@@ -210,17 +210,17 @@ public:
         VramBudgetReport r{};
         const uint64_t hard_ceiling_mib =
             cfg.display_attached ? kDisplaySafeCapMiB : kHeadlessSafeCapMiB;
-        const uint64_t effective_cap_mib = std::min<uint64_t>(cfg.safe_cap_mib, hard_ceiling_mib);
+        const uint64_t effective_cap_mib = (std::min)(cfg.safe_cap_mib, hard_ceiling_mib);
         r.safe_cap_bytes = effective_cap_mib * kMiB;
         r.base_reserved_bytes = cfg.base_vram_reserved_bytes;
 
         const uint64_t block_bytes =
-            static_cast<uint64_t>(cfg.block_tokens) * cfg.kv_bytes_per_token;
-        r.kv_pool_bytes = static_cast<uint64_t>(cfg.num_physical_blocks) * block_bytes;
-        r.gdn_ring_bytes = static_cast<uint64_t>(cfg.gdn_ring_depth) * cfg.gdn_state_bytes;
-        r.metadata_bytes =
-            static_cast<uint64_t>(cfg.num_physical_blocks) * sizeof(PhysicalBlockMeta) +
-            static_cast<uint64_t>(cfg.gdn_ring_depth) * sizeof(GdnStateSlot);
+            saturating_mul(static_cast<uint64_t>(cfg.block_tokens), cfg.kv_bytes_per_token);
+        r.kv_pool_bytes = saturating_mul(static_cast<uint64_t>(cfg.num_physical_blocks), block_bytes);
+        r.gdn_ring_bytes = saturating_mul(static_cast<uint64_t>(cfg.gdn_ring_depth), cfg.gdn_state_bytes);
+        r.metadata_bytes = saturating_add(
+            saturating_mul(static_cast<uint64_t>(cfg.num_physical_blocks), sizeof(PhysicalBlockMeta)),
+            saturating_mul(static_cast<uint64_t>(cfg.gdn_ring_depth), sizeof(GdnStateSlot)));
 
         // Overflow-safe summation.
         const uint64_t sum1 = saturating_add(r.base_reserved_bytes, r.kv_pool_bytes);
@@ -236,7 +236,9 @@ public:
         if (cfg.max_spec_tokens < kMinSpecTokens || cfg.max_spec_tokens > kMaxSpecTokens ||
             cfg.gdn_ring_depth < cfg.max_spec_tokens + 1U || cfg.block_tokens == 0U ||
             cfg.num_physical_blocks == 0U || cfg.kv_bytes_per_token == 0U ||
-            cfg.gdn_state_bytes == 0U) {
+            cfg.gdn_state_bytes == 0U ||
+            static_cast<size_t>(cfg.num_physical_blocks) >
+                (std::numeric_limits<size_t>::max)() / static_cast<size_t>(cfg.block_tokens)) {
             return InitStatus::InvalidConfig;
         }
 
@@ -360,14 +362,18 @@ public:
             if (prefix_index_.find(hash) != prefix_index_.end()) {
                 continue;
             }
+            prefix_lru_.push_front(PrefixCacheEntry{hash, phys, 0U});
+            try {
+                prefix_index_.emplace(hash, prefix_lru_.begin());
+            } catch (...) {
+                prefix_lru_.pop_front();
+                throw;
+            }
             meta.content_hash = hash;
             meta.last_touch_tick = ++tick_;
             meta.refcount += 1U;
             meta.in_prefix_cache = 1U;
             meta.state = static_cast<uint8_t>(BlockState::PrefixPinned);
-
-            prefix_lru_.push_front(PrefixCacheEntry{hash, phys, 0U});
-            prefix_index_[hash] = prefix_lru_.begin();
             ++metrics_.prefix_pins;
             ++pinned_now;
         }
@@ -400,8 +406,11 @@ public:
         if (!initialized_ || checkpoint_.active) {
             return false;
         }
+        if (draft_tokens.size() < kMinSpecTokens || draft_tokens.size() > config_.max_spec_tokens) {
+            return false;
+        }
         const uint32_t t = static_cast<uint32_t>(draft_tokens.size());
-        if (t < kMinSpecTokens || t > config_.max_spec_tokens) {
+        if (seq_len_ > (std::numeric_limits<uint32_t>::max)() - t) {
             return false;
         }
 
@@ -436,6 +445,11 @@ public:
                 // Roll back cleanly on unexpected failure.
                 rollback_to_checkpoint_blocks_internal(checkpoint_.committed_num_blocks);
                 seq_len_ = checkpoint_.committed_seq_len;
+                if (!block_table_.empty()) {
+                    const uint32_t tail_rem = seq_len_ % config_.block_tokens;
+                    block_meta_[block_table_.back()].token_count =
+                        (tail_rem == 0U) ? config_.block_tokens : tail_rem;
+                }
                 logical_tokens_.resize(seq_len_);
                 checkpoint_.active = false;
                 return false;
@@ -474,6 +488,11 @@ public:
         // O(1) logical-to-physical block-table rollback + tail block refcount reclamation.
         const uint32_t reclaimed = rollback_to_checkpoint_blocks_internal(final_num_blocks);
         seq_len_ = final_seq_len;
+        if (!block_table_.empty()) {
+            const uint32_t tail_rem = final_seq_len % config_.block_tokens;
+            block_meta_[block_table_.back()].token_count =
+                (tail_rem == 0U) ? config_.block_tokens : tail_rem;
+        }
         logical_tokens_.resize(final_seq_len);
 
         // O(1) GDN ring-index swap to the exact post-accepted state (Delta-KLD = 0.0).
@@ -566,7 +585,15 @@ public:
         rep.free_blocks = free_list_.size();
         rep.prefix_cached_blocks = prefix_lru_.size();
 
-        std::vector<uint32_t> expected_refs(config_.num_physical_blocks, 0U);
+        std::vector<uint32_t> expected_refs;
+        std::vector<uint32_t> free_seen;
+        try {
+            expected_refs.assign(config_.num_physical_blocks, 0U);
+            free_seen.assign(config_.num_physical_blocks, 0U);
+        } catch (const std::bad_alloc&) {
+            rep.ok = false;
+            return rep;
+        }
         for (uint32_t phys : block_table_) {
             if (phys < config_.num_physical_blocks) {
                 expected_refs[phys] += 1U;
@@ -583,8 +610,6 @@ public:
         uint64_t active_unique = 0ULL;
         uint64_t leaks = 0ULL;
         uint64_t double_frees = 0ULL;
-
-        std::vector<uint32_t> free_seen(config_.num_physical_blocks, 0U);
         for (uint32_t phys : free_list_) {
             if (phys >= config_.num_physical_blocks || free_seen[phys] != 0U) {
                 ++double_frees;
@@ -626,17 +651,27 @@ private:
     static constexpr uint64_t kInitialGdnDigest = 0x517cc1b727220a95ULL;
 
     static uint64_t saturating_add(uint64_t a, uint64_t b) noexcept {
-        if (std::numeric_limits<uint64_t>::max() - a < b) {
-            return std::numeric_limits<uint64_t>::max();
+        if ((std::numeric_limits<uint64_t>::max)() - a < b) {
+            return (std::numeric_limits<uint64_t>::max)();
         }
         return a + b;
+    }
+
+    static uint64_t saturating_mul(uint64_t a, uint64_t b) noexcept {
+        if (a == 0ULL || b == 0ULL) {
+            return 0ULL;
+        }
+        if (a > (std::numeric_limits<uint64_t>::max)() / b) {
+            return (std::numeric_limits<uint64_t>::max)();
+        }
+        return a * b;
     }
 
     uint32_t blocks_for_tokens(uint32_t n_tokens) const noexcept {
         if (n_tokens == 0U) {
             return 0U;
         }
-        return (n_tokens + config_.block_tokens - 1U) / config_.block_tokens;
+        return 1U + (n_tokens - 1U) / config_.block_tokens;
     }
 
     uint32_t allocate_block_internal() {
@@ -700,7 +735,14 @@ private:
     }
 
     bool append_single_token_internal(uint64_t tok) {
+        if (seq_len_ == (std::numeric_limits<uint32_t>::max)()) {
+            return false;
+        }
         const uint32_t offset = seq_len_ % config_.block_tokens;
+        if (offset == 0U) {
+            block_table_.reserve(block_table_.size() + 1U);
+        }
+        logical_tokens_.reserve(logical_tokens_.size() + 1U);
         if (offset == 0U) {
             const uint32_t phys = allocate_block_internal();
             if (phys == kInvalidBlockId) {

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -46,6 +47,9 @@ struct Df2HostLog {
         // or the span a store is about to overwrite. Neither owner can
         // subsequently observe stale bytes via gather().
         std::shared_ptr<Chunk> without(size_t first, size_t end) const {
+            if (first > end) first = end;
+            if (end > chunk_rows) end = chunk_rows;
+            if (first > end) first = end;
             auto next = std::make_shared<Chunk>(swift ? 2048 : 0);
             if (!swift) {
                 next->q = q;
@@ -80,8 +84,9 @@ struct Df2HostLog {
 
     bool logged(int64_t pos) const {
         if (pos < 0) return false;
-        const size_t c = (size_t)pos / chunk_rows;
-        return c < chunks.size() && chunks[c] && chunks[c]->ok[(size_t)pos % chunk_rows];
+        const uint64_t c = static_cast<uint64_t>(pos) / chunk_rows;
+        if (c >= chunks.size()) return false;
+        return chunks[static_cast<size_t>(c)] && chunks[static_cast<size_t>(c)]->ok[static_cast<size_t>(static_cast<uint64_t>(pos) % chunk_rows)];
     }
 
     uint64_t bytes() const {
@@ -102,14 +107,23 @@ struct Df2HostLog {
 
     bool store(int64_t pos, int rows, size_t width, const int8_t* q, const float* d) {
         if (pos < 0 || rows <= 0 || !q || !d || (width != 2048 && width != 2560)) return false;
+        const uint64_t p0 = static_cast<uint64_t>(pos);
+        const uint64_t row_cnt = static_cast<uint64_t>(rows);
+        if (row_cnt > std::numeric_limits<uint64_t>::max() - p0) return false;
+        const uint64_t end64 = p0 + row_cnt;
+        if (end64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return false;
         const size_t scales = width / 32;
-        for (size_t p = (size_t)pos, end = p + (size_t)rows; p < end;) {
+        const uint64_t first_c = p0 / chunk_rows;
+        const uint64_t last_c = (end64 - 1) / chunk_rows;
+        for (uint64_t c = first_c; c <= last_c && c < chunks.size(); ++c) {
+            if (chunks[static_cast<size_t>(c)] && chunks[static_cast<size_t>(c)]->width() != width) return false;
+        }
+        for (size_t p = static_cast<size_t>(p0), end = static_cast<size_t>(end64); p < end;) {
             const size_t c = p / chunk_rows, r = p % chunk_rows;
             const size_t count = std::min(end - p, chunk_rows - r);
             if (chunks.size() <= c) chunks.resize(c + 1);
             auto& ch = chunks[c];
             if (!ch) ch = std::make_shared<Chunk>(width);
-            else if (ch->width() != width) return false;
             else if (ch.use_count() > 1) ch = ch->without(r, r+count);
             std::memcpy(ch->codes() + r * width, q, count * width);
             std::memcpy(ch->scales() + r * scales, d, count * scales * sizeof(float));
@@ -127,12 +141,13 @@ struct Df2HostLog {
         if (!q || !d || (width != 2048 && width != 2560)) return false;
         const size_t scales = width / 32;
         for (size_t i = 0; i < pos.size();) {
+            if (pos[i] < 0) return false;
             const size_t p = (size_t)pos[i], c = p / chunk_rows, r = p % chunk_rows;
             if (c >= chunks.size() || !chunks[c] || chunks[c]->width() != width) return false;
             const auto& ch = *chunks[c];
             size_t count = 0;
             const size_t limit = std::min(pos.size() - i, chunk_rows - r);
-            while (count < limit && (size_t)pos[i + count] == p + count) {
+            while (count < limit && pos[i + count] >= 0 && (size_t)pos[i + count] == p + count) {
                 if (!ch.ok[r + count]) return false;
                 ++count;
             }
@@ -144,9 +159,11 @@ struct Df2HostLog {
     }
 
     void truncate(int64_t keep) {
-        const size_t n = (size_t)std::max<int64_t>(0, keep);
-        const size_t c = n / chunk_rows, r = n % chunk_rows;
-        if (c >= chunks.size()) return;
+        if (keep <= 0) { chunks.clear(); return; }
+        const uint64_t n64 = static_cast<uint64_t>(keep);
+        const uint64_t c64 = n64 / chunk_rows;
+        if (c64 >= chunks.size()) return;
+        const size_t c = static_cast<size_t>(c64), r = static_cast<size_t>(n64 % chunk_rows);
         chunks.resize(c + 1);
         auto& ch = chunks[c];
         if (r == 0) { ch.reset(); return; }
@@ -195,13 +212,14 @@ public:
 // With no log, only tiles intersecting the retained ring matter. Keep the
 // first partial tile intact; the optional tail plan can reduce it further.
 inline constexpr int64_t df2_first_context_batch(bool logging, int64_t n, int slots, int batch) {
-    return logging || n <= slots ? 0 : ((n - slots) / batch) * batch;
+    return logging || batch <= 0 || slots < 0 || n <= slots ? 0 : ((n - slots) / batch) * batch;
 }
 
 // A deferred-tap batch crosses the pinned ring at most once. Callers
 // supply a nonnegative absolute position and 1..ring live rows.
 struct Df2DeferredReplaySpan { int slot, first, second; };
 inline constexpr Df2DeferredReplaySpan df2_deferred_replay_span(int64_t pos, int rows, int ring) {
+    if (ring <= 0 || rows <= 0 || pos < 0) return {0, 0, 0};
     const int slot = (int)(pos % ring);
     const int first = std::min(rows, ring - slot);
     return {slot, first, rows - first};
@@ -224,7 +242,7 @@ inline constexpr int df2_warm_graphs(bool compact, int drafts) {
 // can be dropped. With logging, fc and hidden_norm still feed every log row.
 struct Df2ContextTail { int drop_fc, drop_kv; };
 inline constexpr Df2ContextTail df2_context_tail(bool enabled, bool logging, int64_t remaining, int rows, int slots) {
-    if (!enabled || remaining <= slots) return {0, 0};
+    if (!enabled || slots < 0 || rows <= 0 || remaining <= slots) return {0, 0};
     const int dead = (int)std::min<int64_t>(remaining - slots, rows) / 8 * 8;
     return {logging ? 0 : dead, dead};
 }

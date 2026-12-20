@@ -543,7 +543,7 @@ size_t device_free_bytes() {
 ExpertCache::~ExpertCache() { close(); }
 
 namespace ec_test {   // strata/core/expert_cache_refuse.hpp: tests only, null in the engine
-bool (*refuse_segment_call)(const char* call, int64_t seg) = nullptr;
+bool (*refuse_segment_call)(const char* call, std::int64_t seg) = nullptr;
 }  // namespace ec_test
 
 
@@ -572,10 +572,10 @@ bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
 #endif
 
 namespace {
-bool g_cache_vmm = false;   // set_vmm
+std::atomic<bool> g_cache_vmm{false};   // set_vmm
 }  // namespace
 
-void ExpertCache::set_vmm(bool enabled) { g_cache_vmm = enabled; }
+void ExpertCache::set_vmm(bool enabled) { g_cache_vmm.store(enabled, std::memory_order_relaxed); }
 
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
                        std::string& err) {
@@ -696,7 +696,7 @@ bool ExpertCache::open_storage(uint64_t want, int64_t n_slots, int64_t n_layers,
 #endif
     if (seg_req_ > 0) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
-    } else if (g_cache_vmm && vmm_available()) {
+    } else if (g_cache_vmm.load(std::memory_order_relaxed) && vmm_available()) {
         // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
         if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {

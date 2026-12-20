@@ -25,6 +25,7 @@ std::optional<T> number(const char* s) {
     if (!s) return std::nullopt;
     s = skip_space(s);
     if (!*s) return std::nullopt;
+    static_assert(!std::is_same_v<T, bool>, "number<bool> is not supported");
     if constexpr (std::is_integral_v<T>) {
         if (*s == '+') {
             ++s;
@@ -38,7 +39,7 @@ std::optional<T> number(const char* s) {
         char* end = nullptr;
         errno = 0;
         const double value = std::strtod(s, &end);
-        if (end == s || *skip_space(end) || errno == ERANGE || !std::isfinite(value) ||
+        if (end == s || *skip_space(end) || (value == 0.0 && errno == ERANGE) || !std::isfinite(value) ||
             std::abs(value) > (std::numeric_limits<T>::max)()) return std::nullopt;
         const auto narrowed = static_cast<T>(value);
         if (value != 0 && narrowed == 0) return std::nullopt;

@@ -71,7 +71,8 @@ public:
     void complete(int stage, Clock::time_point now) {
         if (!valid(stage)) return;
         auto& since = active_[(std::size_t) stage];
-        if (!since || now < *since) return;
+        if (!since) return;
+        if (now < *since) { since.reset(); return; }
         in_flight_us_[(std::size_t) stage] +=
             std::chrono::duration_cast<std::chrono::microseconds>(now - *since).count();
         since.reset();
@@ -83,10 +84,12 @@ public:
         const auto elapsed = std::max<int64_t>(1,
             std::chrono::duration_cast<std::chrono::microseconds>(now - *started_).count());
         for (std::size_t stage = 0; stage < active_.size(); ++stage) {
-            if (!active_[stage]) continue;
-            in_flight_us_[stage] += std::chrono::duration_cast<std::chrono::microseconds>(
-                now - *active_[stage]).count();
-            active_[stage] = now;
+            if (!active_[stage] || now < *active_[stage]) continue;
+            const auto delta = std::chrono::duration_cast<std::chrono::microseconds>(now - *active_[stage]);
+            if (delta.count() > 0) {
+                in_flight_us_[stage] += delta.count();
+                *active_[stage] += delta;
+            }
         }
         StageInFlightSample result{elapsed, in_flight_us_};
         for (auto& value : result.in_flight_us) value = std::clamp(value, (int64_t) 0, elapsed);

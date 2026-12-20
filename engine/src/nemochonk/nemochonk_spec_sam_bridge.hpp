@@ -532,6 +532,12 @@ class FrSpecMallPruner {
       }
     }
 
+    if (dedup.size() > static_cast<size_t>(max_hot_vocab_size())) {
+      if (out_error) {
+        *out_error = "FR-Spec hot lm_head slice exceeds RX 7800 XT MALL budget.";
+      }
+      return false;
+    }
     const uint64_t req_bytes = static_cast<uint64_t>(dedup.size()) * cfg_.bytes_per_row;
     if (req_bytes > cfg_.hot_slice_limit_bytes || req_bytes > cfg_.mall_budget_bytes) {
       if (out_error) {
@@ -617,7 +623,12 @@ class FrSpecMallPruner {
   }
 
   uint64_t hot_slice_bytes() const noexcept {
-    return static_cast<uint64_t>(hot_vocab_ids_.size()) * cfg_.bytes_per_row;
+    if (cfg_.bytes_per_row == 0ULL) return 0ULL;
+    const uint64_t n = static_cast<uint64_t>(hot_vocab_ids_.size());
+    if (n > std::numeric_limits<uint64_t>::max() / cfg_.bytes_per_row) {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    return n * cfg_.bytes_per_row;
   }
 
   double hot_slice_mib() const noexcept {
@@ -625,6 +636,10 @@ class FrSpecMallPruner {
   }
 
   bool fits_mall_budget() const noexcept {
+    if (cfg_.bytes_per_row == 0ULL) return false;
+    if (static_cast<uint64_t>(hot_vocab_ids_.size()) > cfg_.hot_slice_limit_bytes / cfg_.bytes_per_row) {
+      return false;
+    }
     const uint64_t b = hot_slice_bytes();
     return b <= cfg_.hot_slice_limit_bytes && b <= cfg_.mall_budget_bytes;
   }
@@ -1003,7 +1018,7 @@ class NemoChonkSpecSamBridge {
 
     res.stage = CascadeStage::BuiltinMtpFrSpec;
     res.bypassed_mtp = false;
-    res.fr_spec_applied = fr_spec_.is_active();
+    res.fr_spec_applied = false;
     res.draft_tokens.reserve(k_target);
     res.draft_logits.reserve(k_target);
 
@@ -1021,8 +1036,9 @@ class NemoChonkSpecSamBridge {
       }
 
       std::vector<float> draft_row;
-      if (fr_spec_.is_active()) {
+      if (fr_spec_.is_active() && step_out.logits.size() == fr_spec_.config().vocab_size) {
         fr_spec_.prune_logits(step_out.logits, draft_row);
+        res.fr_spec_applied = true;
       } else {
         draft_row = std::move(step_out.logits);
       }
@@ -1067,7 +1083,7 @@ class NemoChonkSpecSamBridge {
 
     // Non-speculative fallback (drafted_k == 0)
     if (draft.draft_tokens.empty()) {
-      if (target_logits.empty()) {
+      if (target_logits.empty() || target_logits[0].empty()) {
         out.ok = false;
         out.error = "Missing target_logits[0] for non-speculative fallback.";
         return out;

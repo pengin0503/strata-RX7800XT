@@ -127,7 +127,7 @@ bool sliced_pin_limit(uint64_t& limit, std::string& why) {
     std::string err = "no CUDA device properties";
     if (cudaGetDevice(&dev) == cudaSuccess && cached_device_props(dev, p) &&
         strata::platform::gpu_shared_memory_budget(p.luid, budget, usage, err)) {
-        limit = budget > usage + 4 * GiB ? budget - usage - 4 * GiB : 0;
+        limit = (budget > 4 * GiB && budget - 4 * GiB > usage) ? (budget - usage - 4 * GiB) : 0;
         std::snprintf(buf, sizeof buf, "the GPU's shared-memory budget %.1f GiB - %.1f GiB in use - 4 GiB",
                       (double) budget / GiB, (double) usage / GiB);
         why = buf;
@@ -171,7 +171,7 @@ bool claim_alias(void* host, uint64_t n, std::vector<void*>& claims, std::string
     GetSystemInfo(&si);
     const uint64_t gran = si.dwAllocationGranularity;                 // where VirtualAlloc can start a reservation
     const uint64_t top = (uint64_t) si.lpMaximumApplicationAddress;  // nothing of the process lies above
-    const uint64_t a = (uint64_t) d, end = std::min<uint64_t>(a + n, top);
+    const uint64_t a = (uint64_t) d, end = (n > top || a > top - n) ? top : (a + n);
     std::vector<void*> got;
     MEMORY_BASIC_INFORMATION mbi;
     char msg[256] = "";
@@ -765,18 +765,26 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
 #ifdef _WIN32
     constexpr uint64_t kAlign = 4096;
     if (!dst || layer_off.size() != layer_bytes.size() || ((uintptr_t) dst % kAlign) != 0 ||
-        chunk == 0 || chunk % kAlign != 0) return st;
+        chunk == 0 || chunk % kAlign != 0 ||
+        chunk > (uint64_t) (std::numeric_limits<DWORD>::max)() ||
+        layer_off.size() > (size_t) ((std::numeric_limits<int>::max)() - 1)) return st;
     struct Piece { uint64_t off, n; int layer; };
     std::vector<Piece> pieces;
     uint64_t total_pieces = 0;
-    for (size_t L = 0; L < layer_bytes.size(); ++L)
-        total_pieces += layer_bytes[L] / chunk + (layer_bytes[L] % chunk != 0 ? 1ULL : 0ULL);
+    for (size_t L = 0; L < layer_bytes.size(); ++L) {
+        const uint64_t lp = layer_bytes[L] / chunk + (layer_bytes[L] % chunk != 0 ? 1ULL : 0ULL);
+        if (lp > (std::numeric_limits<uint64_t>::max)() - total_pieces) return st;
+        total_pieces += lp;
+    }
+    if (total_pieces > (uint64_t) (std::numeric_limits<size_t>::max)()) return st;
     pieces.reserve((size_t) total_pieces);
     uint64_t bytes = 0;
     for (size_t L = 0; L < layer_off.size(); ++L) {
         if (layer_off[L] % kAlign != 0 || layer_bytes[L] % kAlign != 0) return st;
+        if (layer_bytes[L] > (std::numeric_limits<uint64_t>::max)() - layer_off[L]) return st;
+        if (layer_bytes[L] > (std::numeric_limits<uint64_t>::max)() - bytes) return st;
         for (uint64_t p = 0; p < layer_bytes[L]; p += chunk)
-            pieces.push_back({layer_off[L] + p, std::min<uint64_t>(chunk, layer_bytes[L] - p), (int) L});
+            pieces.push_back({layer_off[L] + p, (std::min)(chunk, layer_bytes[L] - p), (int) L});
         bytes += layer_bytes[L];
     }
     if (threads < 1) threads = 1;
@@ -847,11 +855,16 @@ bool experts_unbuffered(const std::vector<std::string>& files, uint64_t arena_by
     const char* env = std::getenv("STRATA_UNBUFFERED_LOAD");
     if (env != nullptr && env[0] != '\0') {
         why = std::string("STRATA_UNBUFFERED_LOAD=") + env;
-        return env[0] != '0';
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "FALSE") == 0 ||
+            std::strcmp(env, "off") == 0 || std::strcmp(env, "OFF") == 0) return false;
+        return true;
     }
 #ifdef _WIN32
     LARGE_INTEGER freq{}, a{}, b{};
-    QueryPerformanceFrequency(&freq);
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+        why = "QueryPerformanceFrequency unavailable";
+        return false;
+    }
     constexpr DWORD kRead = 64 << 10;
     constexpr int kSamples = 16;
     std::unique_ptr<uint8_t[]> buf(new uint8_t[kRead]);
@@ -867,7 +880,7 @@ bool experts_unbuffered(const std::vector<std::string>& files, uint64_t arena_by
                                nullptr);
         if (h == INVALID_HANDLE_VALUE) continue;
         LARGE_INTEGER size{};
-        GetFileSizeEx(h, &size);
+        if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0) { CloseHandle(h); continue; }
         total_bytes += (uint64_t) size.QuadPart;
         // random offsets: a probe must not find the blocks an earlier probe put into the cache
         for (int i = 0; i < kSamples && (uint64_t) size.QuadPart > 2ull * kRead; ++i) {
@@ -1029,7 +1042,7 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
             if (failed.load(std::memory_order_relaxed)) break;
             const uint64_t L = next_layer.fetch_add(1, std::memory_order_relaxed);
             if (L >= layers) break;
-            if (ready != nullptr)      // the slice must be registered before its pages are touched
+            if (ready != nullptr && L < (uint64_t) (std::numeric_limits<int>::max)())      // the slice must be registered before its pages are touched
                 while (ready->load(std::memory_order_acquire) <= (int) L + 1) std::this_thread::yield();
             const uint64_t off = layer_off[(size_t) L];
             uint64_t remaining = layer_bytes[(size_t) L];
@@ -1244,6 +1257,7 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
         return st;
     }
 
+    st.bytes = (bytes - (bytes % chunk)) * (uint64_t) iters;
     // one untimed pass so the first transfer's page-fault and setup cost is not in the measurement
     cudaError_t e = cudaSuccess;
     bool warm_launched = false;

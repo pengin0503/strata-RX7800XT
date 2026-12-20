@@ -93,7 +93,7 @@ inline ThreadCopyHandles& thread_copy_handles() {
 /// first use.
 inline cudaError_t private_stream_for_dev(int dev, cudaStream_t& s) {
     std::vector<cudaStream_t>& streams = thread_copy_handles().streams;
-    if (dev < 0) dev = 0;
+    if (dev < 0) return cudaErrorInvalidDevice;
     if ((size_t) dev >= streams.size()) streams.resize((size_t) dev + 1, nullptr);
     if (!streams[(size_t) dev]) {
         CopyHandlePool& p = copy_handle_pool();
@@ -192,7 +192,7 @@ inline void assign_beating(V& out, const V& src) {
     using T = typename V::value_type;
     if (&out == &src) return;
     if (src.empty()) { out.clear(); return; }
-    const size_t step = std::max<size_t>(1, ((size_t) 1 << 20) / sizeof(T));
+    const size_t step = (std::max<size_t>)(1, ((size_t) 1 << 20) / sizeof(T));
     const long slow_us = test_slow_copy_us();
     // The large byte and token vectors can be constructed directly by range
     // insert. resize would zero-touch the entire new extent before the first
@@ -200,7 +200,7 @@ inline void assign_beating(V& out, const V& src) {
     if constexpr (std::is_trivially_copyable_v<T> && !std::is_integral_v<T>) {
         out.resize(src.size());
         for (size_t at = 0; at < src.size(); at += step) {
-            const size_t cnt = std::min(src.size() - at, step);
+            const size_t cnt = (std::min)(src.size() - at, step);
             std::memcpy(out.data() + at, src.data() + at, cnt * sizeof(T));
             if (slow_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(slow_us));
             core::progress_beat();
@@ -210,7 +210,7 @@ inline void assign_beating(V& out, const V& src) {
         out.reserve(src.size());
         for (size_t at = 0; at < src.size(); at += step) {
             out.insert(out.end(), src.begin() + (std::ptrdiff_t) at,
-                       src.begin() + (std::ptrdiff_t) std::min(src.size(), at + step));
+                       src.begin() + (std::ptrdiff_t) (std::min)(src.size(), at + step));
             if (slow_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(slow_us));
             core::progress_beat();
         }
@@ -262,7 +262,10 @@ inline void copy_checkpoint_into(ConversationCheckpoint& o, const ConversationCh
 /// `storage` (optional): dropped checkpoints whose vectors the copies go into, taken from its back while it lasts
 inline std::vector<ConversationCheckpoint> copy_checkpoints_beating(const std::vector<ConversationCheckpoint>& cs,
                                                                     std::vector<ConversationCheckpoint>* storage = nullptr) {
-    for (const auto& c : cs) core::conversation_checkpoint_join(c.gdn.data());
+    for (const auto& c : cs) {
+        core::conversation_checkpoint_join(c.gdn.data());
+        for (const auto& part : c.stage_parts) core::conversation_checkpoint_join(part.gdn.data());
+    }
     std::vector<ConversationCheckpoint> out;
     out.reserve(cs.size());
     for (const auto& c : cs) {

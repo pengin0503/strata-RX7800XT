@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,8 +30,9 @@ public:
     static constexpr int kMaxGroups = 64;
 
     PipeProbe(int n_stages, size_t n_groups)
-        : n_(std::min(n_stages, kMaxStages)), n_groups_(n_groups) {
-        timing_ = std::getenv("STRATA_P4_TIMING") != nullptr;
+        : n_((std::max)(0, (std::min)(n_stages, kMaxStages))), n_groups_(n_groups) {
+        const char* tm = std::getenv("STRATA_P4_TIMING");
+        timing_ = (tm != nullptr && tm[0] != '\0' && std::strcmp(tm, "0") != 0);
         const char* tr = std::getenv("STRATA_P4_TRACE");
         if (tr != nullptr) {
             const char* path = (tr[0] == '\0' || std::strcmp(tr, "1") == 0) ? "strata-p4-trace.csv" : tr;
@@ -90,7 +92,7 @@ public:
     void launched(int k, int group, Time before) {
         if (!on() || k < 0 || k >= n_) return;
         const Time t = Clock::now();
-        launch_ms_ += ms(t - before);
+        launch_ms_[k] += ms(t - before);
         at_[k] = t;
         launched_[k] = true;
         if (group >= 0 && group < kMaxGroups) left_[group] = t;
@@ -104,26 +106,29 @@ public:
     /// Print and reset (the batch summary line calls it when the loop goes idle).
     void flush() {
         if (!timing_) return;
-        const double ticks = (double) std::max(1LL, ticks_);
-        std::fprintf(stderr, "strata p4: pump %.3f ms/tick over %lld ticks; stage-busy %.2f of %d; group wait %.1f ms;\n",
-                     pump_ms_ / ticks, ticks_, busy_ / ticks, n_, q_n_ ? q_wait_ / (double) q_n_ : 0.0);
+        const double ticks = (double) (std::max)(1LL, ticks_);
+        std::fprintf(stderr, "strata p4: pump %.3f ms/tick (poll %.3f ms) over %lld ticks; stage-busy %.2f of %d; group wait %.1f ms;\n",
+                     pump_ms_ / ticks, poll_ms_ / ticks, ticks_, busy_ / ticks, n_, q_n_ ? q_wait_ / (double) q_n_ : 0.0);
         for (int k = 0; k < n_; ++k) {
             const double n = win_n_[k] ? (double) win_n_[k] : 1.0;
             std::fprintf(stderr, "strata p4:   s%d windows %lld  win %.2f ms  cycle %.2f ms  gap %.2f ms  busy %.0f%%  launch %.2f ms\n",
                          k, win_n_[k], win_ms_[k] / n, cycle_ms_[k] / n, gap_ms_[k] / n,
-                         100.0 * win_ms_[k] / std::max(1e-9, span_ms_), launch_ms_ / n);
+                         100.0 * win_ms_[k] / (std::max)(1e-9, span_ms_), launch_ms_[k] / n);
         }
         std::fprintf(stderr, "strata p4:   verdict work %.2f ms/window; inflight groups avg %.2f of %zu\n",
-                     verdict_ms_ / std::max(1.0, (double) verdict_n_), inflight_ / ticks, n_groups_);
+                     verdict_ms_ / (std::max)(1.0, (double) verdict_n_), inflight_ / ticks, n_groups_);
         for (int k = 1; k < n_; ++k)
             std::fprintf(stderr, "strata p4:   s%d free ticks: with a group waiting %lld, starved %lld\n", k, starve_idle_[k],
                          starve_none_[k]);
-        pump_ms_ = poll_ms_ = launch_ms_ = verdict_ms_ = busy_ = inflight_ = q_wait_ = 0;
+        pump_ms_ = poll_ms_ = verdict_ms_ = busy_ = inflight_ = q_wait_ = 0;
         ticks_ = verdict_n_ = q_n_ = 0;
         for (int k = 0; k < kMaxStages; ++k) {
-            win_ms_[k] = cycle_ms_[k] = gap_ms_[k] = 0;
+            win_ms_[k] = cycle_ms_[k] = gap_ms_[k] = launch_ms_[k] = 0;
             win_n_[k] = starve_idle_[k] = starve_none_[k] = 0;
+            at_[k] = last_launch_[k] = done_at_[k] = Time{};
+            launched_[k] = false;
         }
+        for (int g = 0; g < kMaxGroups; ++g) left_[g] = Time{};
         span_ms_ = 0;
     }
 
@@ -135,9 +140,9 @@ private:
     size_t n_groups_ = 0;
     bool timing_ = false;
     std::FILE* trace_ = nullptr;
-    double pump_ms_ = 0, poll_ms_ = 0, launch_ms_ = 0, verdict_ms_ = 0, busy_ = 0, inflight_ = 0, q_wait_ = 0, span_ms_ = 0;
+    double pump_ms_ = 0, poll_ms_ = 0, verdict_ms_ = 0, busy_ = 0, inflight_ = 0, q_wait_ = 0, span_ms_ = 0;
     long long ticks_ = 0, verdict_n_ = 0, q_n_ = 0;
-    double win_ms_[kMaxStages] = {}, cycle_ms_[kMaxStages] = {}, gap_ms_[kMaxStages] = {};
+    double win_ms_[kMaxStages] = {}, cycle_ms_[kMaxStages] = {}, gap_ms_[kMaxStages] = {}, launch_ms_[kMaxStages] = {};
     long long win_n_[kMaxStages] = {}, starve_idle_[kMaxStages] = {}, starve_none_[kMaxStages] = {};
     Time at_[kMaxStages] = {}, last_launch_[kMaxStages] = {}, done_at_[kMaxStages] = {};
     bool launched_[kMaxStages] = {};

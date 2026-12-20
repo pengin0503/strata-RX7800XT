@@ -16,8 +16,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
+#include <cerrno>
 #include <cstdlib>
 #include <string_view>
 #include <vector>
@@ -50,17 +52,25 @@ struct ColdDynamicTopKConfig {
         cfg.max_cold_drops = static_cast<int>(qwen_cfg.max_drops);
         cfg.min_active_experts = static_cast<int>(qwen_cfg.min_active_experts);
         if (const char* v = strata::common::default_env_lookup("STRATA_COLD_TOPK_MAX_DROPS"); v != nullptr && v[0] != '\0') {
-            const int parsed = std::atoi(v);
-            if (parsed >= 0 && parsed <= 8) cfg.max_cold_drops = parsed;
+            char* end = nullptr;
+            errno = 0;
+            const long long parsed = std::strtoll(v, &end, 10);
+            if (errno == 0 && end != v && *end == '\0' && parsed >= 0 && parsed <= 8) {
+                cfg.max_cold_drops = static_cast<int>(parsed);
+            }
         }
         if (const char* v = strata::common::default_env_lookup("STRATA_COLD_TOPK_MIN_ACTIVE"); v != nullptr && v[0] != '\0') {
-            const int parsed = std::atoi(v);
-            if (parsed >= 1 && parsed <= 32) cfg.min_active_experts = parsed;
+            char* end = nullptr;
+            errno = 0;
+            const long long parsed = std::strtoll(v, &end, 10);
+            if (errno == 0 && end != v && *end == '\0' && parsed >= 1 && parsed <= 32) {
+                cfg.min_active_experts = static_cast<int>(parsed);
+            }
         }
         if (const char* v = strata::common::default_env_lookup("STRATA_COLD_TOPK_MIN_WEIGHT"); v != nullptr && v[0] != '\0') {
             char* end = nullptr;
             const double parsed = std::strtod(v, &end);
-            if (end != v && std::isfinite(parsed) && parsed > 0.0 && parsed < 1.0) cfg.weight_threshold = parsed;
+            if (end != v && *end == '\0' && std::isfinite(parsed) && parsed > 0.0 && parsed < 1.0) cfg.weight_threshold = parsed;
         }
         return cfg;
     }
@@ -118,17 +128,21 @@ inline int prune_cold_tail_window_host(int32_t* ids, float* weights, const int32
         const std::size_t row_off = static_cast<std::size_t>(t) * static_cast<std::size_t>(k);
         int32_t* row_ids = ids + row_off;
         float* row_w = weights + row_off;
+        if (!std::isfinite(cfg.weight_threshold) || cfg.weight_threshold <= 0.0 || cfg.weight_threshold >= 1.0) return 0;
+        const int min_active = std::max(0, cfg.min_active_experts);
+        const int max_drops = std::max(0, cfg.max_cold_drops);
         float orig_sum = 0.0f;
         int active = 0;
         for (int r = 0; r < k; ++r) {
-            if (row_ids[r] >= 0 && row_ids[r] < n_expert && row_w[r] > 0.0f) {
+            if (row_ids[r] >= 0 && row_ids[r] < n_expert && std::isfinite(row_w[r]) && row_w[r] > 0.0f) {
                 orig_sum += row_w[r];
                 ++active;
             }
         }
-        if (orig_sum <= 0.0f || active <= cfg.min_active_experts) continue;
-        const int allowed = std::min(cfg.max_cold_drops, active - cfg.min_active_experts);
+        if (!std::isfinite(orig_sum) || orig_sum <= 0.0f || active <= min_active) continue;
+        const int allowed = std::min(max_drops, active - min_active);
         const float thresh_abs = static_cast<float>(cfg.weight_threshold) * orig_sum;
+        if (!std::isfinite(thresh_abs) || thresh_abs <= 0.0f) continue;
         bool dropped[32] = {};
         int drops = 0;
         for (int step = 0; step < allowed; ++step) {
@@ -141,7 +155,7 @@ inline int prune_cold_tail_window_host(int32_t* ids, float* weights, const int32
                 if (eid < 0 || eid >= n_expert) continue;
                 if (res_layer[eid] >= 0) continue;  // VRAM-resident hot expert: NEVER prune
                 const float wr = row_w[r];
-                if (wr <= 0.0f || wr >= thresh_abs) continue;
+                if (!std::isfinite(wr) || wr <= 0.0f || !(wr < thresh_abs)) continue;
                 if (best_r < 0 || wr < best_w || (wr == best_w && eid < best_id)) {
                     best_r = r;
                     best_w = wr;
@@ -158,15 +172,17 @@ inline int prune_cold_tail_window_host(int32_t* ids, float* weights, const int32
             if (dropped[r]) {
                 row_ids[r] = -1;
                 row_w[r] = 0.0f;
-            } else if (row_ids[r] >= 0 && row_ids[r] < n_expert && row_w[r] > 0.0f) {
+            } else if (row_ids[r] >= 0 && row_ids[r] < n_expert && std::isfinite(row_w[r]) && row_w[r] > 0.0f) {
                 kept_sum += row_w[r];
             }
         }
-        if (kept_sum > 0.0f) {
+        if (std::isfinite(kept_sum) && kept_sum > 0.0f) {
             const float scale = orig_sum / kept_sum;
-            for (int r = 0; r < k; ++r) {
-                if (!dropped[r] && row_ids[r] >= 0 && row_ids[r] < n_expert && row_w[r] > 0.0f) {
-                    row_w[r] *= scale;
+            if (std::isfinite(scale)) {
+                for (int r = 0; r < k; ++r) {
+                    if (!dropped[r] && row_ids[r] >= 0 && row_ids[r] < n_expert && std::isfinite(row_w[r]) && row_w[r] > 0.0f) {
+                        row_w[r] *= scale;
+                    }
                 }
             }
         }
@@ -185,12 +201,13 @@ inline ColdDynamicTopKResult prune_cold_tail_experts(
     std::vector<RoutedExpertCandidate> normalized = candidates;
     double total_weight = 0.0;
     for (const auto& c : normalized) {
-        if (c.weight > 0.0) total_weight += c.weight;
+        if (std::isfinite(c.weight) && c.weight > 0.0) total_weight += c.weight;
     }
+    const bool valid_total = std::isfinite(total_weight) && total_weight > 0.0;
     const double uniform = 1.0 / static_cast<double>(normalized.size());
     for (auto& c : normalized) {
-        c.weight = (total_weight > 0.0)
-                       ? ((c.weight > 0.0) ? (c.weight / total_weight) : 0.0)
+        c.weight = valid_total
+                       ? ((std::isfinite(c.weight) && c.weight > 0.0) ? (c.weight / total_weight) : 0.0)
                        : uniform;
         if (c.is_vram_hot) {
             ++res.input_hot_count;
@@ -227,9 +244,11 @@ inline ColdDynamicTopKResult prune_cold_tail_experts(
                   return normalized[a].expert_id < normalized[b].expert_id;
               });
 
-    const int max_drops_by_floor =
-        std::max(0, static_cast<int>(normalized.size()) - cfg.min_active_experts);
-    const int allowed_drops = std::min(std::max(0, cfg.max_cold_drops), max_drops_by_floor);
+    const std::size_t min_active_sz = static_cast<std::size_t>(std::max(0, cfg.min_active_experts));
+    const std::size_t floor_drops_sz =
+        (normalized.size() > min_active_sz) ? (normalized.size() - min_active_sz) : 0U;
+    const std::size_t max_drops_sz = static_cast<std::size_t>(std::max(0, cfg.max_cold_drops));
+    const int allowed_drops = static_cast<int>(std::min(max_drops_sz, floor_drops_sz));
 
     std::vector<bool> drop_mask(normalized.size(), false);
     int drops = 0;
@@ -316,13 +335,18 @@ inline double hash_unit_signed(std::uint64_t seed) noexcept {
 inline std::vector<double> softmax_stable(const std::vector<double>& logits) {
     std::vector<double> probs(logits.size(), 0.0);
     if (logits.empty()) return probs;
-    const double max_v = *std::max_element(logits.begin(), logits.end());
+    double max_v = -std::numeric_limits<double>::infinity();
+    for (double x : logits) {
+        if (!std::isfinite(x)) return probs;
+        if (x > max_v) max_v = x;
+    }
+    if (!std::isfinite(max_v)) return probs;
     double sum = 0.0;
     for (std::size_t i = 0; i < logits.size(); ++i) {
         probs[i] = std::exp(logits[i] - max_v);
         sum += probs[i];
     }
-    if (sum > 0.0) {
+    if (std::isfinite(sum) && sum > 0.0) {
         for (double& p : probs) p /= sum;
     }
     return probs;
@@ -335,8 +359,9 @@ inline double kl_divergence(const std::vector<double>& p_base,
     constexpr double kEps = 1e-15;
     for (std::size_t i = 0; i < p_base.size(); ++i) {
         const double p = p_base[i];
-        if (p > kEps) {
-            kl += p * std::log(p / std::max(p_test[i], kEps));
+        const double q = p_test[i];
+        if (std::isfinite(p) && std::isfinite(q) && p > kEps) {
+            kl += p * std::log(p / std::max(kEps, q));
         }
     }
     return (kl < 0.0) ? 0.0 : kl;
@@ -353,6 +378,9 @@ inline Qwen4ColdPruningSimReport simulate_qwen4_40layer_cold_pruning(
     constexpr std::array<double, 8> kBaseTop8Profile = {
         0.310, 0.220, 0.165, 0.115, 0.085, 0.068, 0.021, 0.016};
 
+    if (sim_cfg.num_layers <= 0 || sim_cfg.num_tokens <= 0 || sim_cfg.top_k <= 0) {
+        return report;
+    }
     const int V = std::max(8, sim_cfg.vocab_channels);
     const double layer_residual_scale = 1.0 / std::sqrt(static_cast<double>(sim_cfg.num_layers));
     ColdDynamicTopKConfig exact_cfg = sim_cfg.pruning_cfg;

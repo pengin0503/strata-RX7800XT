@@ -56,7 +56,7 @@ inline size_t swift_tree_max_nodes(size_t fallback = kUbTreeDefaultSwiftMaxNodes
     char* end = nullptr;
     const long long parsed = std::strtoll(v, &end, 10);
     if (end == v || *end != '\0' || parsed <= 0) return clamped_fb;
-    const size_t as_sz = static_cast<size_t>(std::min<long long>(parsed, static_cast<long long>(kUbTreeHardMaxNodes)));
+    const size_t as_sz = static_cast<size_t>((std::min)(parsed, static_cast<long long>(kUbTreeHardMaxNodes)));
     return std::clamp<size_t>(as_sz, 1u, kUbTreeHardMaxNodes);
 }
 
@@ -71,24 +71,25 @@ inline size_t ubtree_compute_bounded_node_budget(size_t requested_max_nodes,
                                                  double per_node_act_mib = 0.25,
                                                  double mall_budget_mib = kUbTreeRx7800XtMallCapMiB) noexcept {
     if (requested_max_nodes == 0u) return 0u;
-    size_t cap = std::min<size_t>(requested_max_nodes, kUbTreeHardMaxNodes);
+    size_t cap = (std::min)(requested_max_nodes, kUbTreeHardMaxNodes);
     if (swift_tree_spec_enabled()) {
-        cap = std::min<size_t>(cap, swift_tree_max_nodes(cap));
+        cap = (std::min)(cap, swift_tree_max_nodes(cap));
     }
-    if (std::isfinite(free_vram_mib) && std::isfinite(per_node_kv_mib) && per_node_kv_mib > 0.0) {
+    if (!std::isfinite(free_vram_mib)) return 1u;
+    if (std::isfinite(per_node_kv_mib) && per_node_kv_mib > 0.0) {
         const double safe_vram = std::clamp(free_vram_mib, 0.0, kUbTreeRx7800XtDisplayCapMiB);
         const double max_by_vram = std::floor(safe_vram / per_node_kv_mib);
         if (max_by_vram < 1.0) return 1u;
-        cap = std::min<size_t>(cap, static_cast<size_t>(std::min<double>(max_by_vram, static_cast<double>(kUbTreeHardMaxNodes))));
+        cap = (std::min)(cap, static_cast<size_t>((std::min)(max_by_vram, static_cast<double>(kUbTreeHardMaxNodes))));
     }
     if (std::isfinite(mall_budget_mib) && mall_budget_mib > 0.0 &&
         std::isfinite(per_node_act_mib) && per_node_act_mib > 0.0) {
-        const double safe_mall = std::min(mall_budget_mib, kUbTreeRx7800XtMallCapMiB);
+        const double safe_mall = (std::min)(mall_budget_mib, kUbTreeRx7800XtMallCapMiB);
         const double max_by_mall = std::floor(safe_mall / per_node_act_mib);
         if (max_by_mall < 1.0) return 1u;
-        cap = std::min<size_t>(cap, static_cast<size_t>(std::min<double>(max_by_mall, static_cast<double>(kUbTreeHardMaxNodes))));
+        cap = (std::min)(cap, static_cast<size_t>((std::min)(max_by_mall, static_cast<double>(kUbTreeHardMaxNodes))));
     }
-    return std::max<size_t>(1u, cap);
+    return (std::max)(size_t{1u}, cap);
 }
 
 struct UbTreeNode {
@@ -121,10 +122,10 @@ inline std::vector<UbTreeNode> ubtree_prune_to_budget(const std::vector<UbTreeNo
     }
     if (order.empty()) return {};
 
-    const size_t keep = std::min(max_nodes, order.size());
+    const size_t keep = (std::min)(max_nodes, order.size());
     if (order.size() > keep) {
         auto safe_lp = [](float lp) noexcept {
-            return std::isnan(lp) ? -std::numeric_limits<float>::infinity() : lp;
+            return std::isfinite(lp) ? (std::min)(lp, 0.0f) : -std::numeric_limits<float>::infinity();
         };
         std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(keep), order.end(),
                           [&](size_t a, size_t b) noexcept {
@@ -151,10 +152,11 @@ inline UbTreeCompiledBudget ubtree_prune_connected_budget(const std::vector<UbTr
                                                           size_t max_nodes,
                                                           int32_t max_depth = -1) {
     UbTreeCompiledBudget out{};
-    const size_t cap = std::min<size_t>(max_nodes, kUbTreeHardMaxNodes);
+    const size_t cap = (std::min)(max_nodes, kUbTreeHardMaxNodes);
     if (cap == 0u || candidates.empty()) return out;
 
     const size_t n = candidates.size();
+    if (n > static_cast<size_t>((std::numeric_limits<int32_t>::max)())) return out;
     // Find the first valid root (parent_idx == -1 and depth == 0)
     size_t root_old = n;
     for (size_t i = 0; i < n; ++i) {
@@ -199,7 +201,7 @@ inline UbTreeCompiledBudget ubtree_prune_connected_budget(const std::vector<UbTr
     }
 
     auto safe_lp = [](float lp) noexcept {
-        return std::isfinite(lp) ? std::min(lp, 0.0f) : -std::numeric_limits<float>::infinity();
+        return std::isfinite(lp) ? (std::min)(lp, 0.0f) : -std::numeric_limits<float>::infinity();
     };
 
     // Greedy frontier expansion (highest cumulative log_prob among children of selected nodes)
@@ -225,7 +227,7 @@ inline UbTreeCompiledBudget ubtree_prune_connected_budget(const std::vector<UbTr
     }
 
     std::vector<size_t> frontier;
-    frontier.reserve(std::min<size_t>(n, cap * 2));
+    frontier.reserve((std::min)(n, cap * 2));
     for (size_t child = first_child[root_old]; child != n; child = next_sibling[child]) {
         frontier.push_back(child);
     }
@@ -292,14 +294,17 @@ inline UbTreeCompiledBudget ubtree_prune_connected_budget(const std::vector<UbTr
 inline size_t block_verify_accept_len(const float* p_target, const float* q_draft, const float* u_draws, size_t L) noexcept {
     if (L == 0 || !p_target || !q_draft || !u_draws) return 0;
     size_t best_accepted = 0;
-    double cum_ratio = 1.0;
+    double cum_prod = 1.0;
     for (size_t i = 0; i < L; ++i) {
         if (!std::isfinite(p_target[i]) || p_target[i] <= 0.0f) break;
         const double qi = (std::isfinite(q_draft[i]) && q_draft[i] > 1e-12f)
                               ? static_cast<double>(q_draft[i])
                               : 1e-12;
-        cum_ratio = std::min(1.0, cum_ratio * (static_cast<double>(p_target[i]) / qi));
-        if (std::isfinite(u_draws[i]) && u_draws[i] >= 0.0f && static_cast<double>(u_draws[i]) <= cum_ratio) {
+        const double next_prod = cum_prod * (static_cast<double>(p_target[i]) / qi);
+        cum_prod = std::isfinite(next_prod) ? (std::min)(next_prod, 1e300) : 1e300;
+        const double thresh = (std::min)(1.0, cum_prod);
+        if (std::isfinite(u_draws[i]) && u_draws[i] >= 0.0f && u_draws[i] < 1.0f &&
+            static_cast<double>(u_draws[i]) < thresh) {
             best_accepted = i + 1;
         }
     }

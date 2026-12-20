@@ -19,7 +19,9 @@ public:
     template<class State>
     static Key key(State* const* states, int n, unsigned catchup_mask, bool omit) {
         Key k{};
-        k[0] = (uintptr_t(n) << 9) | (uintptr_t(omit) << 8) | catchup_mask;
+        if (n < 0 || n > kMax || (n > 0 && states == nullptr)) return k;
+        const uintptr_t safe_mask = uintptr_t(catchup_mask) & ((uintptr_t(1) << kMax) - 1u);
+        k[0] = (uintptr_t(n) << 9) | (uintptr_t(omit) << 8) | safe_mask;
         for (int i = 0; i < n; ++i) k[1 + i] = reinterpret_cast<uintptr_t>(states[i]);
         return k;
     }
@@ -37,19 +39,29 @@ public:
             auto victim = graphs_.begin();
             for (auto u = graphs_.begin(); u != graphs_.end(); ++u)
                 if (u->second.used < victim->second.used) victim = u;
-            retire(victim->second.exec);
+            Exec old = victim->second.exec;
             graphs_.erase(victim);
+            retire(old);
         }
         return Exec{};
     }
 
-    void insert(const Key& k, Exec exec) { graphs_.emplace(k, Entry{exec, ++tick_}); }
+    bool insert(const Key& k, Exec exec) {
+        return graphs_.emplace(k, Entry{exec, ++tick_}).second;
+    }
+
+    template<class Retire>
+    void insert(const Key& k, Exec exec, Retire retire) {
+        auto [it, ok] = graphs_.emplace(k, Entry{exec, ++tick_});
+        if (!ok) retire(exec);
+    }
 
     template<class Retire>
     void clear(Retire retire) {
-        for (auto& kv : graphs_) retire(kv.second.exec);
-        graphs_.clear();
+        decltype(graphs_) doomed;
+        doomed.swap(graphs_);
         tick_ = 0;
+        for (auto& kv : doomed) retire(kv.second.exec);
     }
 private:
     std::map<Key, Entry> graphs_;

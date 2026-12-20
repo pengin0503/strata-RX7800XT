@@ -226,6 +226,13 @@ inline bool parse_meminfo_line(std::string_view line, std::string_view key, uint
         val = val * 10ULL + digit;
         rest.remove_prefix(1);
     }
+    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+        rest.remove_prefix(1);
+    }
+    while (!rest.empty() && (rest.back() == ' ' || rest.back() == '\t')) {
+        rest.remove_suffix(1);
+    }
+    if (!rest.empty() && rest != "kB") return false;
     out_kib = val;
     return true;
 }
@@ -268,17 +275,39 @@ inline LinuxMemInfo parse_proc_meminfo_string(std::string_view content) noexcept
 
 inline LinuxMemInfo read_proc_meminfo(const char* path = "/proc/meminfo") noexcept {
     if (!path) return LinuxMemInfo{};
+    const int saved_errno = errno;
     std::FILE* f = std::fopen(path, "r");
-    if (!f) return LinuxMemInfo{};
+    if (!f) {
+        errno = saved_errno;
+        return LinuxMemInfo{};
+    }
 
+    constexpr size_t kMaxMeminfoBytes = 64u * 1024u;
     std::string buf;
     char chunk[1024];
-    for (;;) {
-        const size_t n = std::fread(chunk, 1, sizeof(chunk), f);
-        if (n > 0) buf.append(chunk, n);
-        if (n < sizeof(chunk)) break;
+    bool io_error = false;
+    bool overflow = false;
+    try {
+        for (;;) {
+            const size_t n = std::fread(chunk, 1, sizeof(chunk), f);
+            if (n > 0) {
+                if (n > kMaxMeminfoBytes - buf.size()) {
+                    overflow = true;
+                    break;
+                }
+                buf.append(chunk, n);
+            }
+            if (n < sizeof(chunk)) {
+                io_error = (std::ferror(f) != 0);
+                break;
+            }
+        }
+    } catch (...) {
+        io_error = true;
     }
     std::fclose(f);
+    errno = saved_errno;
+    if (io_error || overflow) return LinuxMemInfo{};
     return parse_proc_meminfo_string(buf);
 }
 
@@ -295,7 +324,10 @@ struct ZeroSsdCheckResult {
 };
 
 inline bool verify_swap_used_zero(const LinuxMemInfo& info) noexcept {
-    return info.parsed_ok() && info.swap_used_kib() == 0ULL;
+    return info.parsed_ok() &&
+           info.has_swap_total && info.has_swap_free &&
+           info.swap_free_kib <= info.swap_total_kib &&
+           info.swap_used_kib() == 0ULL;
 }
 
 inline bool verify_swap_used_zero(const char* meminfo_path = "/proc/meminfo") noexcept {
@@ -312,7 +344,9 @@ inline ZeroSsdCheckResult verify_linux_zero_ssd_budget(
     res.mem_available_mib    = info.mem_available_mib();
     res.requested_ram_mib    = requested_ram_mib;
     res.ram_cap_mib          = ram_cap_mib;
-    res.swap_zero            = res.meminfo_valid && (res.swap_used_kib == 0ULL);
+    const bool swap_valid    = info.has_swap_total && info.has_swap_free &&
+                               (info.swap_free_kib <= info.swap_total_kib);
+    res.swap_zero            = res.meminfo_valid && swap_valid && (res.swap_used_kib == 0ULL);
     res.within_ram_cap       = (requested_ram_mib <= ram_cap_mib);
     res.within_mem_available = res.meminfo_valid && (requested_ram_mib <= res.mem_available_mib);
     res.ok = res.meminfo_valid && res.swap_zero && res.within_ram_cap && res.within_mem_available;
@@ -668,6 +702,14 @@ public:
 
     void observe_dxgi_free(uint64_t dxgi_free_bytes) noexcept {
         std::lock_guard<std::mutex> lock(mu_);
+        const auto now = std::chrono::steady_clock::now();
+        if (reclaim_hold_active_) {
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - last_free_tp_).count();
+            if (elapsed_ms >= 0 && static_cast<uint64_t>(elapsed_ms) >= cooldown_ms_) {
+                reclaim_hold_active_ = false;
+            }
+        }
         const uint64_t prev_free = last_dxgi_free_bytes_;
         last_dxgi_free_bytes_ = dxgi_free_bytes;
         has_dxgi_observation_ = true;
@@ -678,7 +720,7 @@ public:
             if (drop >= reclaim_hold_threshold_bytes_ || reclaim_hold_active_) {
                 ++sawtooth_events_;
                 reclaim_hold_active_ = true;
-                last_free_tp_ = std::chrono::steady_clock::now();
+                last_free_tp_ = now;
             }
         }
     }
@@ -769,6 +811,14 @@ inline Win32LargePagePlan advise_win32_large_pages(
 
     plan.use_large_pages       = plan.enabled && (requested_bytes >= min_large_page_arena_bytes);
     plan.page_size_bytes       = plan.use_large_pages ? kWin32LargePageBytes : kWin32StandardPageBytes;
+    if (requested_bytes > UINT64_MAX - (plan.page_size_bytes - 1ULL)) {
+        plan.use_large_pages = false;
+        plan.aligned_bytes = 0ULL;
+        plan.page_count = 0ULL;
+        plan.internal_waste_bytes = 0ULL;
+        plan.recommended_mem_flags = kWin32MemCommit | kWin32MemReserve;
+        return plan;
+    }
     plan.aligned_bytes         = detail::align_up_u64(requested_bytes, plan.page_size_bytes);
     plan.page_count            = plan.aligned_bytes / plan.page_size_bytes;
     plan.internal_waste_bytes  = plan.aligned_bytes - requested_bytes;

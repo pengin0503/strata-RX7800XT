@@ -33,7 +33,9 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         auto parse_u64 = [](const char* s, uint64_t lo, uint64_t hi, uint64_t& out) -> bool {
-            if (!s || *s == '\0' || *s == '-') return false;
+            if (!s) return false;
+            while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v') ++s;
+            if (*s == '\0' || *s == '-') return false;
             errno = 0;
             char* end = nullptr;
             const unsigned long long v = std::strtoull(s, &end, 10);
@@ -93,6 +95,10 @@ int main(int argc, char** argv) {
         if (!arena->valid()) { std::fprintf(stderr, "arena allocation failed\n"); return 1; }
         dst = arena->data();
     } else {
+        if (bytes > (std::numeric_limits<size_t>::max)()) {
+            std::fprintf(stderr, "requested arena size exceeds size_t\n");
+            return 2;
+        }
         raw_buf.reset(static_cast<uint8_t*>(std::malloc(static_cast<size_t>(bytes))));
         if (!raw_buf) { std::fprintf(stderr, "malloc failed\n"); return 1; }
         dst = raw_buf.get();
@@ -128,7 +134,7 @@ int main(int argc, char** argv) {
             const int iters = (int) (g >= bytes ? 3 : (bytes / g >= 8 ? 8 : 3));
             const strata::core::StreamStats ss =
                 strata::core::stream_bandwidth(dst, (bytes / g) * g, g, iters);
-            if (ss.seconds < 0) continue;
+            if (ss.seconds <= 0.0) continue;
             std::printf("  %-18s chunk %8.2f MB  %6.2f GB/s  (%.3f GiB in %.3f s)\n", names[i],
                         (double) g / 1e6, ss.gib_per_second() * 1.073741824,
                         (double) ss.bytes / (1024.0 * 1024 * 1024), ss.seconds);
@@ -157,7 +163,11 @@ int main(int argc, char** argv) {
     // The projection is the number the phase's <= 60 s target is about, and it is printed as a projection
     // rather than as the result, because at --layers 2 this program has NOT loaded 33.97 GB.
     const double full = 33973862400.0;
-    std::printf("projection for the full %.2f GiB at this rate: %.1f s\n", full / (1024.0 * 1024 * 1024),
-                full / (1024.0 * 1024 * 1024) / (st.gib_per_second() > 0 ? st.gib_per_second() : 1e-9));
+    if (st.gib_per_second() > 0.0) {
+        std::printf("projection for the full %.2f GiB at this rate: %.1f s\n", full / (1024.0 * 1024 * 1024),
+                    full / (1024.0 * 1024 * 1024) / st.gib_per_second());
+    } else {
+        std::printf("projection for the full %.2f GiB at this rate: n/a\n", full / (1024.0 * 1024 * 1024));
+    }
     return 0;
 }

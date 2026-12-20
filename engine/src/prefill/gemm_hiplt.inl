@@ -601,8 +601,12 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
                 int best_v = -1;
                 const std::string prefix = arch + "-hipblaslt-";
                 std::error_code ec;
-                for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
-                    if (ec || !ent.is_regular_file(ec)) continue;
+                for (auto it = std::filesystem::directory_iterator(dir, ec);
+                     !ec && it != std::filesystem::directory_iterator();
+                     it.increment(ec)) {
+                    const auto& ent = *it;
+                    std::error_code fec;
+                    if (!ent.is_regular_file(fec) || fec) continue;
                     const std::string nm = ent.path().filename().string();
                     if (nm.rfind(prefix, 0) != 0 || nm.size() <= prefix.size() + 4 || nm.substr(nm.size() - 4) != ".txt") continue;
                     const int fv = parse_int_safe(nm.c_str() + prefix.size(), -1);

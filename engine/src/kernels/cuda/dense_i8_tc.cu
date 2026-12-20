@@ -516,7 +516,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_prefill_kernel(
             }
             __syncthreads();
 
-            if ((v0 || v1) && (n0 + tok_base < T)) {
+            if ((m0 + wm * 16 < N) && (n0 + tok_base < T)) {
                 eval_kchunk_tc<GTYPE, NTILES_W>(w0, w1, v0, v1, nb_here, k_blk0, my_xq, my_dx, my_xs, g, tig, acc, s_grid);
             }
             __syncthreads();
@@ -634,7 +634,9 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     if ((n_in % align_k) != 0) return false;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    const unsigned grid = (unsigned) ((n_out + 15) / 16);
+    const int64_t grid64 = ((int64_t) n_out + 15) / 16;
+    if (grid64 <= 0 || grid64 > 0x7fffffffLL) return false;
+    const unsigned grid = (unsigned) grid64;
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
 
@@ -664,7 +666,13 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
 }
 
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K) {
-    return (size_t) T * (size_t) (K / 32) * sizeof(Q81Block);
+    if (T <= 0 || K <= 0 || (K % 32) != 0) return 0;
+    const size_t t_u = (size_t) T;
+    const size_t kb_u = (size_t) (K / 32);
+    if (t_u > SIZE_MAX / kb_u) return 0;
+    const size_t total_blocks = t_u * kb_u;
+    if (total_blocks > SIZE_MAX / sizeof(Q81Block)) return 0;
+    return total_blocks * sizeof(Q81Block);
 }
 
 bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blocks, float* Y,
@@ -676,9 +684,12 @@ bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blo
     const int align_k = (ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
     if ((K % align_k) != 0) return false;
     if (ldy <= 0) ldy = N;
+    if (ldy < N) return false;
 
     const size_t need = dense_i8_tc_prefill_scratch_bytes(T, K);
-    if (scratch_bytes < need) return false;
+    if (need == 0 || scratch_bytes < need) return false;
+    const int64_t gx64 = (T + 63) / 64;
+    if (gx64 <= 0 || gx64 > 0x7fffffffLL) return false;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     auto* xq = reinterpret_cast<Q81Block*>(scratch);
@@ -686,7 +697,7 @@ bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blo
     const unsigned q_grid = (unsigned) std::min<int64_t>((total_blocks + 7) / 8, 0x7fffffffLL);
     quantize_f16_to_q8_1_kernel<<<q_grid, 256, 0, s>>>(X_f16, xq, total_blocks);
 
-    const unsigned gx = (unsigned) ((T + 63) / 64);
+    const unsigned gx = (unsigned) gx64;
     const unsigned gy = (unsigned) std::min<int64_t>((N + 63) / 64, 65535LL);
     const dim3 grid(gx, gy);
     const auto* w = reinterpret_cast<const uint8_t*>(W_blocks);

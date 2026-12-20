@@ -382,12 +382,13 @@ public:
         if (idx < 0 || idx >= kExtDrafterMaxDrafts) {
             return false;
         }
-        if (rec.status != 1 || rec.count < 1 || rec.count > kExtDrafterMaxDraftDistK) {
+        if (rec.status != 1 || rec.x < 0 || rec.count < 1 || rec.count > kExtDrafterMaxDraftDistK) {
             return false;
         }
         double sum = 0.0;
         for (int k = 0; k < rec.count; ++k) {
-            if (!std::isfinite(rec.q[static_cast<std::size_t>(k)]) ||
+            if (rec.ids[static_cast<std::size_t>(k)] < 0 ||
+                !std::isfinite(rec.q[static_cast<std::size_t>(k)]) ||
                 rec.q[static_cast<std::size_t>(k)] < 0.0) {
                 return false;
             }
@@ -606,10 +607,7 @@ public:
         plan.enabled = true;
 
         // 2. Validate numeric inputs (reject NaN/Inf/negative)
-        const bool gdn_active = cfg.has_gdn_recurrent_state ||
-                                cfg.gdn_layers > 0 ||
-                                (std::isfinite(cfg.gdn_recurrent_state_mib) &&
-                                 cfg.gdn_recurrent_state_mib > 0.0);
+        const bool gdn_active = cfg.has_gdn_recurrent_state || cfg.gdn_layers > 0;
 
         if (!detail::is_valid_non_negative(cfg.base_model_weights_mib) ||
             !detail::is_valid_non_negative(cfg.kv_and_runtime_mib) ||
@@ -657,8 +655,11 @@ public:
         double chosen_head_mib = 0.0;
         bool head_admitted = false;
         if (cfg.head_mode == ExternalDraftHeadMode::On) {
+            if (!(opt_head_mib > 0.0)) {
+                return reject(AdmissionStatus::RejectedInvalidInput, true);
+            }
             chosen_head_mib = opt_head_mib;
-            head_admitted = (opt_head_mib > 0.0);
+            head_admitted = true;
         } else if (cfg.head_mode == ExternalDraftHeadMode::Auto && opt_head_mib > 0.0) {
             // Mirror XeStrata XESTRATA_BDRAFT_SHEAD=auto: include optional head
             // only if it fits strictly inside usable_vram_ceiling_mib (0-SSD).
@@ -671,6 +672,9 @@ public:
 
         const double drafter_total = core_drafter_vram + chosen_head_mib;
         const double total_vram = base_vram + drafter_total;
+        if (!std::isfinite(base_vram) || !std::isfinite(core_drafter_vram) || !std::isfinite(total_vram)) {
+            return reject(AdmissionStatus::RejectedInvalidInput, true);
+        }
 
         plan.base_and_gdn_vram_mib = base_vram;
         plan.drafter_vram_mib = drafter_total;

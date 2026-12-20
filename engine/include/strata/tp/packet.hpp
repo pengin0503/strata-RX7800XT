@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strata/tp/limits.hpp"
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -31,6 +32,8 @@ public:
 
 template<class T, std::enable_if_t<std::is_arithmetic_v<T> || std::is_enum_v<T>, int> = 0>
 void write(Packet& p, const T& value) {
+    static_assert(std::endian::native == std::endian::little, "strata::tp::Packet requires little-endian wire format");
+    static_assert(!std::is_same_v<std::remove_cv_t<T>, long double>, "long double is not portable on the wire");
     if constexpr (std::is_same_v<T, bool>) {
         const uint8_t wire = value ? 1 : 0;
         p.append(&wire, sizeof wire);
@@ -48,6 +51,8 @@ template<class T> void write(Packet& p, const std::vector<T>& values) {
         if constexpr (std::is_same_v<T, bool>) {
             for (bool value : values) write(p, value);
         } else if constexpr (std::is_arithmetic_v<T>) {
+            static_assert(std::endian::native == std::endian::little, "strata::tp::Packet requires little-endian wire format");
+            static_assert(!std::is_same_v<std::remove_cv_t<T>, long double>, "long double is not portable on the wire");
             if (values.size() > max_prompt_bytes / sizeof(T))
                 throw std::runtime_error("MPI vector data exceeds the command limit");
             p.append(values.data(), values.size() * sizeof(T));
@@ -73,7 +78,9 @@ public:
     }
     template<class T, std::enable_if_t<std::is_arithmetic_v<T> || std::is_enum_v<T>, int> = 0>
     T scalar() {
+        static_assert(std::endian::native == std::endian::little, "strata::tp::PacketReader requires little-endian wire format");
         static_assert(!std::is_same_v<T, bool>, "read a wire bool with boolean()");
+        static_assert(!std::is_same_v<std::remove_cv_t<T>, long double>, "long double is not portable on the wire");
         T value; take(&value, sizeof value); return value;
     }
     bool boolean() {
@@ -87,7 +94,8 @@ public:
         return n;
     }
     template<class T> std::vector<T> vector() {
-        static_assert(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>);
+        static_assert(std::endian::native == std::endian::little, "strata::tp::PacketReader requires little-endian wire format");
+        static_assert(std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !std::is_same_v<std::remove_cv_t<T>, long double>);
         const auto n = count();
         if (size_t(n) > bytes_.size() / sizeof(T)) throw std::runtime_error("truncated MPI vector");
         std::vector<T> values(n); take(values.data(), size_t(n) * sizeof(T)); return values;

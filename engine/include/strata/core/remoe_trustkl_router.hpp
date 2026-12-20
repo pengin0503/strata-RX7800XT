@@ -184,7 +184,7 @@ inline double compute_exact_router_kld(const float* baseline_logits,
 namespace detail {
 
 inline double kld_from_phot_alpha(double p_hot, double alpha) noexcept {
-  if (!std::isfinite(alpha)) return std::numeric_limits<double>::infinity();
+  if (!std::isfinite(alpha) || !std::isfinite(p_hot)) return std::numeric_limits<double>::infinity();
   if (alpha <= 0.0 || p_hot <= 0.0 || p_hot >= 1.0) return 0.0;
   const double log_term = alpha + std::log(p_hot + (1.0 - p_hot) * std::exp(-alpha));
   return std::max(0.0, log_term - alpha * p_hot);
@@ -310,8 +310,9 @@ class RemoeTrustKlRouter {
     }
     p_hot = std::clamp(p_hot, 0.0, 1.0);
 
-    const double hard_cap = std::min(config_.effective_kld_cap(), kRemoeHardRejectKld);
-    const double target_cap = hard_cap * std::clamp(config_.safety_margin, 0.5, 1.0);
+    const double hard_cap = (std::min)(config_.effective_kld_cap(), kRemoeHardRejectKld);
+    const double margin = std::isfinite(config_.safety_margin) ? std::clamp(config_.safety_margin, 0.5, 1.0) : 0.98;
+    const double target_cap = hard_cap * margin;
 
     double alpha = static_cast<double>(config_.raw_alpha_reuse);
     if (lambda_kl_ > 1.0) {
@@ -340,8 +341,11 @@ class RemoeTrustKlRouter {
       alpha = lo;
       const double ratio = (target_cap > 0.0) ? std::min(10.0, est_kld / target_cap) : 10.0;
       lambda_kl_ = std::min(64.0, lambda_kl_ * (1.0 + adapt_rate * (ratio - 1.0)));
-    } else if (lambda_kl_ > config_.lambda_kl) {
-      lambda_kl_ = std::max(config_.lambda_kl, lambda_kl_ * 0.96);
+    } else {
+      const double base_lambda = detail::sanitize_lambda_kl(config_.lambda_kl);
+      if (lambda_kl_ > base_lambda) {
+        lambda_kl_ = (std::max)(base_lambda, lambda_kl_ * 0.96);
+      }
     }
 
     const float applied_alpha_f = static_cast<float>(alpha);
@@ -516,6 +520,10 @@ inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& par
                                                        const Qwen4SimMetrics* baseline_ref = nullptr) {
   detail::RemoeSplitMix64 rng(params.seed);
 
+  if (params.num_experts > 0u &&
+      params.num_layers > (std::numeric_limits<std::size_t>::max)() / params.num_experts) {
+    return Qwen4SimMetrics{};
+  }
   const std::size_t total_le = params.num_layers * params.num_experts;
   std::vector<float> base_prior(total_le, 0.0f);
   std::vector<float> topic_state(total_le, 0.0f);

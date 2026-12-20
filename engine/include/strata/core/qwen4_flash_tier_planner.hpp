@@ -16,7 +16,9 @@
 #include "strata/kernels/ngq2_ple_avx512.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace strata::core {
 
@@ -79,10 +81,19 @@ inline Qwen4FlashTierPlan plan_qwen4_flash_3tier(
     constexpr double kMiB = 1024.0 * 1024.0;
 
     Qwen4FlashTierPlan p{};
+    if (!std::isfinite(routed_bpw) || routed_bpw <= 0.0 ||
+        !std::isfinite(hw.vram_safe_cap_gib) || hw.vram_safe_cap_gib < 0.0 ||
+        !std::isfinite(hw.host_ram_total_gib) || hw.host_ram_total_gib < 0.0 ||
+        !std::isfinite(hw.host_ram_os_reserve_gib) || hw.host_ram_os_reserve_gib < 0.0) {
+        return p;
+    }
 
     // Single routed SwiGLU expert: 3 * n_embd * n_ff_expert parameters
     const double params_per_expert = 3.0 * static_cast<double>(g.n_embd) * static_cast<double>(g.n_ff_expert);
     const double bytes_per_expert = params_per_expert * (routed_bpw / 8.0);
+    if (!std::isfinite(bytes_per_expert) || bytes_per_expert <= 0.0) {
+        return p;
+    }
     p.expert_size_mib = bytes_per_expert / kMiB;
 
     const double total_routed_experts = static_cast<double>(g.n_layers) * static_cast<double>(g.n_experts);
@@ -97,14 +108,17 @@ inline Qwen4FlashTierPlan plan_qwen4_flash_3tier(
     // 12 QSA layers * 2 KV heads * 256 dim * 2 (K+V) * ctx * bytes_per_elem
     const double kv_bytes_per_elem = octave_kv_q4 ? 0.5625 : 1.0625;  // Q4_0 vs Q8_0
     const double qsa_kv_bytes = static_cast<double>(g.n_qsa_layers) * 2.0 * 256.0 * 2.0 *
-                                static_cast<double>(ctx_tokens) * kv_bytes_per_elem;
+                                static_cast<double>((std::max)(0, ctx_tokens)) * kv_bytes_per_elem;
     const double gdn_state_bytes = static_cast<double>(g.n_gdn_layers) * 32.0 * 128.0 * 128.0 * 2.0;
     p.vram_kv_and_gdn_gib = (qsa_kv_bytes + gdn_state_bytes) / kGiB;
     p.vram_non_expert_gib = resident_core_gib + p.vram_kv_and_gdn_gib;
 
     // Remaining VRAM for MIRA 2-tier (HOT + STAGE) routed expert cache
-    p.vram_expert_budget_gib = std::max(0.0, hw.vram_safe_cap_gib - p.vram_non_expert_gib);
-    p.vram_expert_slots_total = static_cast<uint32_t>((p.vram_expert_budget_gib * kGiB) / bytes_per_expert);
+    p.vram_expert_budget_gib = (std::max)(0.0, hw.vram_safe_cap_gib - p.vram_non_expert_gib);
+    const double raw_slots = (p.vram_expert_budget_gib * kGiB) / bytes_per_expert;
+    p.vram_expert_slots_total = (!std::isfinite(raw_slots) || raw_slots <= 0.0)
+        ? 0u
+        : static_cast<uint32_t>((std::min)(raw_slots, static_cast<double>((std::numeric_limits<uint32_t>::max)())));
     const MiraSlotSplit split = mira_compute_split(p.vram_expert_slots_total, mira_cfg);
     p.vram_expert_slots_hot = split.hot_slots;
     p.vram_expert_slots_stage = split.stage_slots;
@@ -113,15 +127,15 @@ inline Qwen4FlashTierPlan plan_qwen4_flash_3tier(
     p.ple_bf16_gib = (static_cast<double>(g.ple_params) * 2.0) / kGiB;
     p.ple_ngq2_gib = (static_cast<double>(g.ple_params) * (strata::kernels::ngq2_ple::kQwen4Ngq2Bpp / 8.0)) / kGiB;
 
-    const double usable_ram_gib = std::max(0.0, hw.host_ram_total_gib - hw.host_ram_os_reserve_gib);
+    const double usable_ram_gib = (std::max)(0.0, hw.host_ram_total_gib - hw.host_ram_os_reserve_gib);
     p.ple_fits_host_ram = (p.ple_ngq2_gib <= usable_ram_gib * 0.60);
 
     // Remaining host RAM after pinning/caching compressed PLE (if kept in RAM)
     const double ram_after_ple = p.ple_fits_host_ram ? (usable_ram_gib - p.ple_ngq2_gib) : usable_ram_gib;
-    p.host_ram_expert_cache_gib = std::max(0.0, ram_after_ple);
+    p.host_ram_expert_cache_gib = (std::max)(0.0, ram_after_ple);
 
     const double in_memory_experts_gib = p.vram_expert_budget_gib + p.host_ram_expert_cache_gib;
-    p.nvme_cold_spill_gib = std::max(0.0, p.routed_experts_total_gib - in_memory_experts_gib);
+    p.nvme_cold_spill_gib = (std::max)(0.0, p.routed_experts_total_gib - in_memory_experts_gib);
     p.requires_nvme_tier = (p.nvme_cold_spill_gib > 0.01);
     p.lookahead_prefetch_experts = g.n_routed_active;
     return p;

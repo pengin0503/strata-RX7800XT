@@ -17,14 +17,14 @@
 // sign and stride bugs, which are the failure modes a dequantizer actually has. It is deliberately
 // not a correctness-vs-ggml test - that needs ggml linked, which is P1.S3's next step.
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
-
-#define STRATA_GGUF_MAIN_DISABLED 1
 #include "strata/artifact/gguf_reader.hpp"
 
 namespace strata {
@@ -62,7 +62,7 @@ inline float bf16_to_fp32(uint16_t h) {
 }
 
 inline uint16_t read_u16(const uint8_t* p) {
-    return (uint16_t)(p[0] | (p[1] << 8));
+    return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
 }
 
 // ---- Q2_0: 64 elements from an 18-byte block. Mirrors dequantize_row_q2_0 (ggml master 3cf03257).
@@ -245,14 +245,22 @@ inline void dequantize_q3_K(const uint8_t* block, float* out) {
     const float d_all = fp16_to_fp32(read_u16(block + 108));
 
     const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
-    uint32_t aux[4] = {0, 0, 0, 0};
-    std::memcpy(aux, block + 96, 12);
+    auto read_le32 = [](const uint8_t* s) -> uint32_t {
+        return (uint32_t)s[0] | ((uint32_t)s[1] << 8) | ((uint32_t)s[2] << 16) | ((uint32_t)s[3] << 24);
+    };
+    uint32_t aux[4] = {read_le32(block + 96), read_le32(block + 100), read_le32(block + 104), 0};
     const uint32_t tmp = aux[2];
     aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
     aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
     aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
     aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
-    const int8_t* scales = (const int8_t*)aux;
+    int8_t scales[16];
+    for (int k = 0; k < 4; ++k) {
+        scales[k * 4 + 0] = (int8_t)((aux[k] >> 0) & 0xFFu);
+        scales[k * 4 + 1] = (int8_t)((aux[k] >> 8) & 0xFFu);
+        scales[k * 4 + 2] = (int8_t)((aux[k] >> 16) & 0xFFu);
+        scales[k * 4 + 3] = (int8_t)((aux[k] >> 24) & 0xFFu);
+    }
 
     float* y = out;
     int is = 0;
@@ -296,13 +304,20 @@ inline void dequantize_iq4_xs(const uint8_t* block, float* out) {
 }
 // ---- element types
 inline void dequantize_f32(const uint8_t* p, float* out, int n) {
-    std::memcpy(out, p, (size_t)n * 4);
+    if (n <= 0) return;
+    const size_t count = static_cast<size_t>(n);
+    if (count > std::numeric_limits<size_t>::max() / 4) return;
+    std::memcpy(out, p, count * 4);
 }
 inline void dequantize_f16(const uint8_t* p, float* out, int n) {
-    for (int i = 0; i < n; ++i) out[i] = fp16_to_fp32(read_u16(p + 2 * i));
+    if (n <= 0) return;
+    const size_t count = static_cast<size_t>(n);
+    for (size_t i = 0; i < count; ++i) out[i] = fp16_to_fp32(read_u16(p + i * 2));
 }
 inline void dequantize_bf16(const uint8_t* p, float* out, int n) {
-    for (int i = 0; i < n; ++i) out[i] = bf16_to_fp32(read_u16(p + 2 * i));
+    if (n <= 0) return;
+    const size_t count = static_cast<size_t>(n);
+    for (size_t i = 0; i < count; ++i) out[i] = bf16_to_fp32(read_u16(p + i * 2));
 }
 
 } // namespace strata

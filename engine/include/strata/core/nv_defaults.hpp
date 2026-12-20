@@ -17,6 +17,7 @@
 // switches; the table is used only when every visible CUDA device has the same compute capability.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -41,8 +42,9 @@ bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes);
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor);
 /// The same with the answer of STRATA_DEFAULTS=026 given (the sm_121 table is empty then), so a test can check both without the environment.
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026);
-/// The same for a main card with `main_vram_bytes` of memory: a card of compute capability 12.x with at most kAdaptFetchMaxVramBytes also gets
-/// STRATA_ADAPT_FETCH=2 (adapt_fetch_default_card).  main_vram_bytes = 0 (the two overloads above) leaves it out.
+/// The same for a main card with `main_vram_bytes` of memory: a card of compute capability 12.x with at most kAdaptFetchMaxVramBytes (16 GiB),
+/// or sm_86/sm_89 with at most kAdaptFetchLowVramBytes (13 GiB), also gets STRATA_ADAPT_FETCH=2 (adapt_fetch_default_card).
+/// main_vram_bytes = 0 (the two overloads above) leaves it out.
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes);
 
 /// Sets `nv_default_env(major, minor)` in this process's environment where the user has not set the variable, prints one line to
@@ -50,12 +52,12 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes = 0);
 /// Whether apply_nv_defaults put STRATA_ADAPT_FETCH in the environment (it was the default, not the user's setting); the engine's lines about the switch say so.
 /// (Inline, so a build that does not link nv_defaults.cpp - Metal, SYCL - still compiles the engine's lines: it reads false there.)
-inline bool& adapt_fetch_default_flag() { static bool v = false; return v; }
-inline bool adapt_fetch_is_default() { return adapt_fetch_default_flag(); }
+inline std::atomic<bool>& adapt_fetch_default_flag() { static std::atomic<bool> v{false}; return v; }
+inline bool adapt_fetch_is_default() { return adapt_fetch_default_flag().load(std::memory_order_relaxed); }
 
 /// Whether apply_nv_defaults put STRATA_GDN_SPLIT in the environment (the sm_70 table), as opposed to the user's own setting.
-inline bool& gdn_split_default_flag() { static bool v = false; return v; }
-inline bool gdn_split_is_default() { return gdn_split_default_flag(); }
+inline std::atomic<bool>& gdn_split_default_flag() { static std::atomic<bool> v{false}; return v; }
+inline bool gdn_split_is_default() { return gdn_split_default_flag().load(std::memory_order_relaxed); }
 
 /// #6747: STRATA_GDN_SPLIT=1 keeps kVerifyMaxT token rows per thread and has no batched commit, so a window past kVerifyMaxT tokens
 /// (the 12-token --lookup-max-t default of the 8-row build) cannot use it: the first such window ended the engine with

@@ -19,6 +19,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -76,13 +77,26 @@ __global__ void s2_gemv_quads_kernel(const uint16_t* __restrict__ x, const uint8
 void s2_gemv_quads(const uint16_t* x, const uint8_t* codes, const float* scales, float* y, int64_t n_in,
                    int64_t n_out, int threads_per_row) {
     if (n_in <= 0 || n_out <= 0) return;
-    if (n_in % 4 != 0) {
-        std::fprintf(stderr, "s2_gemv_quads: n_in %lld is not a multiple of 4\n", (long long) n_in);
+    if (n_in % 4 != 0 || n_in % QK_S2 != 0) {
+        std::fprintf(stderr, "s2_gemv_quads: n_in %lld must be a multiple of %d\n", (long long) n_in, QK_S2);
+        std::exit(1);
+    }
+    if (threads_per_row < 1 || threads_per_row > 1024 || (threads_per_row & (threads_per_row - 1)) != 0) {
+        std::fprintf(stderr, "s2_gemv_quads: threads_per_row %d must be a power of two in 1..1024\n", threads_per_row);
+        std::exit(1);
+    }
+    if (!x || !codes || !scales || !y || (reinterpret_cast<uintptr_t>(x) & 7u) != 0u) {
+        std::fprintf(stderr, "s2_gemv_quads: invalid pointer or 8-byte alignment for x\n");
         std::exit(1);
     }
     const size_t smem = (size_t) threads_per_row * sizeof(float);
     s2_gemv_quads_kernel<<<(unsigned) n_out, threads_per_row, smem>>>(x, codes, scales, y, n_in, n_out,
                                                                      threads_per_row);
+    const cudaError_t le = cudaGetLastError();
+    if (le != cudaSuccess) {
+        std::fprintf(stderr, "s2_gemv_quads launch: %s\n", cudaGetErrorString(le));
+        std::exit(1);
+    }
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "s2_gemv_quads: %s\n", cudaGetErrorString(e));

@@ -29,7 +29,7 @@ inline std::array<RoutedExpertPick, kMoeTopK> route_512_top10_normalized_sigmoid
     uint32_t num_experts = kMoeNumRoutedExperts,
     float routed_scale = kMoeRoutedScale) {
   std::array<RoutedExpertPick, kMoeTopK> out{};
-  if (!logits || num_experts < kMoeTopK) return out;
+  if (!logits || num_experts < kMoeTopK || num_experts > 65536U) return out;
 
   std::vector<float> sig(num_experts, 0.0f);
   std::vector<float> score(num_experts, -std::numeric_limits<float>::infinity());
@@ -103,7 +103,7 @@ class ZeroSsdExpertTierCache {
     if (expert_id >= kMoeNumRoutedExperts) return false;
     ++tick_;
     last_used_[expert_id] = tick_;
-    ++hit_count_[expert_id];
+    if (hit_count_[expert_id] < std::numeric_limits<uint32_t>::max()) ++hit_count_[expert_id];
 
     if (tier_[expert_id] == ExpertResidencyTier::VramHot) {
       ++vram_hits_;

@@ -20,7 +20,8 @@ inline std::string ascii_lower(std::string_view sv) {
   std::string out;
   out.reserve(sv.size());
   for (char c : sv) {
-    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    const unsigned char uc = static_cast<unsigned char>(c);
+    out.push_back((uc >= 'A' && uc <= 'Z') ? static_cast<char>(uc + ('a' - 'A')) : c);
   }
   return out;
 }
@@ -78,13 +79,18 @@ inline bool parse_f64_strict(std::string_view s,
   const char first = s.front();
   if (!(first == '-' || (first >= '0' && first <= '9'))) return false;
   for (char c : s) {
-    if (std::isspace(static_cast<unsigned char>(c)) || c == 'x' || c == 'X') return false;
+    const unsigned char uc = static_cast<unsigned char>(c);
+    if (uc <= 0x20U || uc == 0x7FU || c == 'x' || c == 'X') return false;
   }
   std::string buf(s);
+  const int saved_errno = errno;
   errno = 0;
   char* endptr = nullptr;
   const double v = std::strtod(buf.c_str(), &endptr);
-  if (errno == ERANGE || !endptr || endptr != buf.c_str() + buf.size() ||
+  const int parse_errno = errno;
+  errno = saved_errno;
+  const bool overflow = (parse_errno == ERANGE && !std::isfinite(v));
+  if (overflow || !endptr || endptr != buf.c_str() + buf.size() ||
       !std::isfinite(v) || !(v >= min_val && v <= max_val)) {
     return false;
   }
@@ -94,8 +100,9 @@ inline bool parse_f64_strict(std::string_view s,
 
 inline std::string json_escape(std::string_view s) {
   std::string out;
-  out.reserve(s.size() + 8U);
-  for (char ch : s) {
+  out.reserve(s.size() + (s.size() / 4U) + 8U);
+  for (size_t i = 0U; i < s.size(); ++i) {
+    const char ch = s[i];
     const unsigned char c = static_cast<unsigned char>(ch);
     switch (c) {
       case '"': out += "\\\""; break;
@@ -111,6 +118,12 @@ inline std::string json_escape(std::string_view s) {
           out += "\\u00";
           out.push_back(kHex[(c >> 4U) & 0x0FU]);
           out.push_back(kHex[c & 0x0FU]);
+        } else if (c == 0xE2U && i + 2U < s.size() &&
+                   static_cast<unsigned char>(s[i + 1U]) == 0x80U &&
+                   (static_cast<unsigned char>(s[i + 2U]) == 0xA8U ||
+                    static_cast<unsigned char>(s[i + 2U]) == 0xA9U)) {
+          out += (static_cast<unsigned char>(s[i + 2U]) == 0xA8U) ? "\\u2028" : "\\u2029";
+          i += 2U;
         } else {
           out.push_back(ch);
         }
@@ -131,9 +144,19 @@ inline std::string json_string(std::string_view s) {
 
 inline bool has_valid_header_token(std::string_view sv) noexcept {
   if (sv.empty()) return false;
+  // RFC 9110 Section 5.6.2 tchar.
   for (char ch : sv) {
     const unsigned char c = static_cast<unsigned char>(ch);
-    if (c <= 0x20U || c >= 0x7FU || c == ':') return false;
+    const bool is_alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    const bool is_digit = (c >= '0' && c <= '9');
+    if (is_alpha || is_digit) continue;
+    switch (ch) {
+      case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+      case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+        break;
+      default:
+        return false;
+    }
   }
   return true;
 }
@@ -141,7 +164,7 @@ inline bool has_valid_header_token(std::string_view sv) noexcept {
 inline bool has_disallowed_control_chars(std::string_view sv) noexcept {
   for (char ch : sv) {
     const unsigned char c = static_cast<unsigned char>(ch);
-    if (c == '\0' || (c < 0x20U && c != '\t') || c == 0x7FU) return true;
+    if ((c < 0x20U && c != '\t') || c == 0x7FU) return true;
   }
   return false;
 }
@@ -152,6 +175,7 @@ inline std::string_view http_status_text(int code) noexcept {
     case 400: return "Bad Request";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
+    case 408: return "Request Timeout";
     case 413: return "Payload Too Large";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";

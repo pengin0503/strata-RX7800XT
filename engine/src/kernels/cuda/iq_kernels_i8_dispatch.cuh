@@ -57,6 +57,7 @@ void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 size_t native_expert_i8_smem_limit() noexcept { return i8_smem_limit(); }
 
 NativeExpertI8Launch native_expert_i8_last_launch() noexcept {
+    std::lock_guard<std::mutex> lk(g_i8_last_mu);
     return {g_i8_last.tile, g_i8_last.gu_bytes, g_i8_last.down_bytes, g_i8_last.gu_err, g_i8_last.down_err};
 }
 
@@ -111,20 +112,21 @@ int native_expert_i8_few_rows_limit() noexcept {
 }
 
 size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, int64_t n_ff) {
+    if (cap_entries < 0 || cap_groups < 0 || n_ff < 0) return 0;
     const size_t hqb = ((size_t) cap_entries * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255;   // as native_expert_i8 carves it
     return hqb + (size_t) (cap_groups + 1) * sizeof(int32_t);
 }
 
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (!i8_d_iquant_type(L.d_type) || i8_iq_down_enabled()) &&
-           !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
+           !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd > 0 && L.n_ff > 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
 }
 
 void native_expert_i8_quantize(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
+    if (n_rows <= 0 || n_cols <= 0 || !x || !y) return;
     const long long n = (long long) n_rows * n_cols;
-    if (n <= 0) return;
     if (n_cols % 32 != 0) { std::fprintf(stderr, "native_expert_i8_quantize: %lld columns\n", (long long) n_cols); std::exit(1); }
     i8_quantize_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
     check("native_expert_i8_quantize");
@@ -156,7 +158,7 @@ __global__ void __launch_bounds__(128) i8_put_record_kernel(const I8RecArg a, ui
 
 bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void* stream) {
     if (bytes == 0) return true;
-    if (bytes > kI8PutRecordMax || bytes % 4 != 0 || dst == nullptr) return false;
+    if (bytes > kI8PutRecordMax || bytes % 4 != 0 || dst == nullptr || src == nullptr) return false;
     I8RecArg a{};
     std::memcpy(a.w, src, bytes);
     i8_put_record_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(a, (uint32_t*) dst, (int) (bytes / 4));
@@ -206,6 +208,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     while (tm > 2 && i8_smem_bytes(L.gu_type, L.d_type, tm, gg) > smem_limit) tm = tm == 8 || tm == 5 ? 4 : tm - 1;
     const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
+    check("native_expert_i8/tiles");
     const int i8_bisect = i8_env_int("STRATA_I8_BISECT", 0);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_bisect, i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0 (kept dynamic for native_i8_parity)

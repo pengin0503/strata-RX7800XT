@@ -1242,7 +1242,7 @@ inline constexpr int8_t clamp_q8k_i8(int8_t v) noexcept {
 // Trailing elements in a partial final superblock are zero-padded for tail safety.
 inline void quantize_f32_to_q8_k(const float* src, uint32_t n, BlockQ8K* dst) noexcept {
   if (src == nullptr || dst == nullptr || n == 0U) return;
-  const uint32_t num_blocks = (n + kZen5QuantSuperblockElems - 1U) / kZen5QuantSuperblockElems;
+  const uint32_t num_blocks = ((n - 1U) / kZen5QuantSuperblockElems) + 1U;
   for (uint32_t b = 0; b < num_blocks; ++b) {
     BlockQ8K& out = dst[b];
     const uint32_t base = b * kZen5QuantSuperblockElems;
@@ -1263,6 +1263,12 @@ inline void quantize_f32_to_q8_k(const float* src, uint32_t n, BlockQ8K* dst) no
     }
 
     const float iscale = 127.0f / amax;
+    if (!std::isfinite(iscale) || iscale <= 0.0f) {
+      out.d = 0.0f;
+      std::memset(out.qs, 0, sizeof(out.qs));
+      std::memset(out.bsums, 0, sizeof(out.bsums));
+      continue;
+    }
     out.d = amax / 127.0f;
     for (uint32_t i = 0; i < count; ++i) {
       const float v = sanitize_finite_f32(src[base + i]);
@@ -1343,7 +1349,7 @@ inline float zen5_superblock_dot_driver(const uint8_t* weights,
 inline float iq3_xxs_block_scalar_dot_f32(const BlockIQ3XXS& blk,
                                           const BlockQ8K& act,
                                           uint32_t active_elems) noexcept {
-  const float d = fp16_to_fp32(blk.d) * sanitize_finite_f32(act.d) * 0.25f;
+  const float d = sanitize_finite_f32(fp16_to_fp32(blk.d)) * sanitize_finite_f32(act.d) * 0.25f;
   if (d == 0.0f || active_elems == 0U) return 0.0f;
   const uint32_t limit = std::min<uint32_t>(active_elems, kZen5QuantSuperblockElems);
 
@@ -1390,7 +1396,7 @@ inline float iq3_xxs_scalar_ref_dot_f32(const uint8_t* weights,
 inline float iq2_s_block_scalar_dot_f32(const BlockIQ2S& blk,
                                         const BlockQ8K& act,
                                         uint32_t active_elems) noexcept {
-  const float d = fp16_to_fp32(blk.d) * sanitize_finite_f32(act.d) * 0.125f;
+  const float d = sanitize_finite_f32(fp16_to_fp32(blk.d)) * sanitize_finite_f32(act.d) * 0.125f;
   if (d == 0.0f || active_elems == 0U) return 0.0f;
   const uint32_t limit = std::min<uint32_t>(active_elems, kZen5QuantSuperblockElems);
 
@@ -1446,8 +1452,8 @@ inline float q4_k_block_scalar_dot_f32(const BlockQ4K& blk,
                                        const BlockQ8K& act,
                                        uint32_t active_elems) noexcept {
   const float yd = sanitize_finite_f32(act.d);
-  const float d_all = fp16_to_fp32(blk.d) * yd;
-  const float dmin_all = fp16_to_fp32(blk.dmin) * yd;
+  const float d_all = sanitize_finite_f32(fp16_to_fp32(blk.d)) * yd;
+  const float dmin_all = sanitize_finite_f32(fp16_to_fp32(blk.dmin)) * yd;
   if ((d_all == 0.0f && dmin_all == 0.0f) || active_elems == 0U) return 0.0f;
   const uint32_t limit = std::min<uint32_t>(active_elems, kZen5QuantSuperblockElems);
 
@@ -1535,7 +1541,7 @@ inline int32_t zen5_hsum_epi32(__m512i v) noexcept {
 
 inline float iq3_xxs_block_vbmi_vnni_dot_f32(const BlockIQ3XXS& blk,
                                              const BlockQ8K& act) noexcept {
-  const float d = fp16_to_fp32(blk.d) * sanitize_finite_f32(act.d) * 0.25f;
+  const float d = sanitize_finite_f32(fp16_to_fp32(blk.d)) * sanitize_finite_f32(act.d) * 0.25f;
   if (d == 0.0f) return 0.0f;
 
   const __m512i v_zero = _mm512_setzero_si512();
@@ -1581,7 +1587,7 @@ inline float iq3_xxs_block_vbmi_vnni_dot_f32(const BlockIQ3XXS& blk,
 
 inline float iq2_s_block_vbmi_vnni_dot_f32(const BlockIQ2S& blk,
                                            const BlockQ8K& act) noexcept {
-  const float d = fp16_to_fp32(blk.d) * sanitize_finite_f32(act.d) * 0.125f;
+  const float d = sanitize_finite_f32(fp16_to_fp32(blk.d)) * sanitize_finite_f32(act.d) * 0.125f;
   if (d == 0.0f) return 0.0f;
 
   const __m512i v_zero = _mm512_setzero_si512();
@@ -1641,8 +1647,8 @@ inline float q4_k_block_vbmi_vnni_dot_f32(const BlockQ4K& blk,
                                           const BlockQ8K& act,
                                           __m512i v_q4_lut64) noexcept {
   const float yd = sanitize_finite_f32(act.d);
-  const float d_all = fp16_to_fp32(blk.d) * yd;
-  const float dmin_all = fp16_to_fp32(blk.dmin) * yd;
+  const float d_all = sanitize_finite_f32(fp16_to_fp32(blk.d)) * yd;
+  const float dmin_all = sanitize_finite_f32(fp16_to_fp32(blk.dmin)) * yd;
   if (d_all == 0.0f && dmin_all == 0.0f) return 0.0f;
 
   uint8_t sc[8]{};

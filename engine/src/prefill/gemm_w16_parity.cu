@@ -98,16 +98,16 @@ int main() {
         for (const int64_t T : Ts) {
             std::vector<uint8_t> out[2];
             for (int on = 0; on < 2; ++on) {
-                setenv("STRATA_PF_W16_CACHE_MIB", on ? "auto" : "0", 1);
+                if (setenv("STRATA_PF_W16_CACHE_MIB", on ? "auto" : "0", 1) != 0) { std::printf("FAIL: setenv\n"); return 1; }
                 strata::prefill::Gemm gemm;          // a fresh one reads the variable at its first native()
                 std::string err;
                 if (!gemm.init(st, scratch_elems, err)) { std::printf("FAIL: %s\n", err.c_str()); return 1; }
-                cudaMemset(Y[on], 0xff, (size_t) T * max_n * 4);
+                if (!ok(cudaMemset(Y[on], 0xff, (size_t) T * max_n * 4), "Y memset")) return 1;
                 for (int rep = 0; rep < (on ? 2 : 1); ++rep)   // cached: the first call fills the cache, the second reads it
                     gemm.native(X, qts[w.s.qt].type, w.dev, Y[on], T, w.s.N, w.s.K, max_n, 0.0f);
                 if (!ok(cudaStreamSynchronize(st), "run") || !ok(cudaDeviceSynchronize(), "device")) return 1;
                 out[on].resize((size_t) T * max_n * 4);
-                cudaMemcpy(out[on].data(), Y[on], out[on].size(), cudaMemcpyDeviceToHost);
+                if (!ok(cudaMemcpy(out[on].data(), Y[on], out[on].size(), cudaMemcpyDeviceToHost), "download Y")) return 1;
             }
             long long diff = 0;
             for (int64_t r = 0; r < T; ++r)
@@ -122,6 +122,9 @@ int main() {
     }
     std::printf("gemm_w16_parity: %d production (shape, type, T) combinations checked, %d differ; head (not part of the verdict) %s\n", checked, bad,
                 bad_other ? "differs" : "equal");
+    (void) cudaFree(X); (void) cudaFree(Y[0]); (void) cudaFree(Y[1]);
+    for (Weight& w : ws) (void) cudaFree(w.dev);
+    (void) cudaStreamDestroy(st);
     std::printf("gemm_w16_parity: %s\n", bad ? "FAILED" : "OK");
     return bad ? 1 : 0;
 }

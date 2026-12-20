@@ -336,6 +336,7 @@ uint64_t gdn_set_bytes(size_t T) {
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t score_cells, int64_t attn_batch,
                        const strata::kernels::QsaShapes& s) {
+    if (cap < 0 || score_cells < 0 || attn_batch < 0) return ~uint64_t(0);
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * kKvW, ok); a.take<float>(T * kKvW, ok); a.take<float>(T * kQFull, ok); a.take<float>(T * kQW, ok);
     a.take<float>(T * kIdxK, ok); a.take<float>(T * kIdxQW, ok); a.take<float>(T * kQW, ok);
@@ -550,7 +551,7 @@ const MmqPlan& mmq_plan() {
                 if (!mmq::tab_fits(gt, kFF2) || !mmq::tab_fits(dt, N)) continue;
                 if (mmq::overread_bytes(gt, N) != 0 || mmq::overread_bytes(dt, kFF) > mmq::kSlotGuard) continue;
                 if (f.up_off != mmq::matrix_bytes(gt, kFF2, N) / 2 || f.down_off != 2 * f.up_off) continue;
-                if (mmq::matrix_bytes(dt, N, kFF) != f.bytes - f.down_off) continue;
+                if (f.down_off > f.bytes || mmq::matrix_bytes(dt, N, kFF) != f.bytes - f.down_off) continue;
                 p.direct[(size_t) l] = 1;
                 p.d_over[(size_t) l] = (uint32_t) mmq::overread_bytes(dt, kFF);
                 ++nd;
@@ -623,15 +624,17 @@ struct MoeRange { int32_t a, b, rel; };
 
 int64_t group_cap_rows(size_t T, int64_t n_expert) {
     const int64_t forced = pf_env::parse_i64(std::getenv("STRATA_PF_GROUP_CAP"), 0);
-    if (forced > 0) return std::max<int64_t>(forced, (int64_t) T);
-    const uint64_t ne = (uint64_t) std::max<int64_t>(n_expert, 1);
-    const uint64_t k_grp = (uint64_t) K * (uint64_t) MMQ_GROUP;
     const uint64_t t_u = (uint64_t) T;
+    const uint64_t i64_max = (uint64_t) std::numeric_limits<int64_t>::max();
+    if (forced > 0) return (int64_t) (std::min)<uint64_t>((std::max)<uint64_t>((uint64_t) forced, t_u), i64_max);
+    if (t_u > ~uint64_t(0) - 63ull) return std::numeric_limits<int64_t>::max();
+    const uint64_t ne = (uint64_t) (std::max)<int64_t>(n_expert, 1);
+    const uint64_t k_grp = (uint64_t) K * (uint64_t) MMQ_GROUP;
     const uint64_t avg = (t_u > ~uint64_t(0) / k_grp) ? (t_u / ne) * k_grp : (t_u * k_grp) / ne;
     const uint64_t cap_u = (avg > (~uint64_t(0) - 63ull - t_u) / 3ull)
-                               ? (uint64_t) std::numeric_limits<int64_t>::max()
+                               ? i64_max
                                : ((t_u + 3ull * avg + 63ull) / 64ull) * 64ull;
-    return (int64_t) std::min<uint64_t>(cap_u, (uint64_t) std::numeric_limits<int64_t>::max());
+    return (int64_t) (std::min)<uint64_t>(cap_u, i64_max);
 }
 
 size_t bounds_ints(int64_t n_expert) {
@@ -656,8 +659,10 @@ bool fused_layout(size_t T, bool src) {
 
 template <class F>
 void p1a_report(const std::vector<F>& fmt, size_t l, bool took) {
+    static std::mutex mu;
     static std::vector<int> seen;
     static bool said = false;
+    std::lock_guard<std::mutex> lk(mu);
     if (said || fmt.empty()) return;
     if (seen.empty()) seen.assign(fmt.size(), -1);
     if (l < seen.size() && seen[l] < 0) seen[l] = took ? 1 : 0;
@@ -726,6 +731,7 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
 }
 
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
+    if (n_expert < 0) return ~uint64_t(0);
     const MmqPlan& mp = mmq_plan();
     const MoeBufs mb = moe_bufs(T, n_expert, fused, tail);
     Alloc a; a.count_only = true; bool ok = true;

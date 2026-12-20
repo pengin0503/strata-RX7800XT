@@ -1685,8 +1685,13 @@ struct InkHybridEngine {
             h_sec4_pageable = (uint8_t*)p;
         }
 #endif
-        std::fprintf(stderr, "[InkHybrid] host expert arena %.2f GB allocated as pageable RAM + pinned bounce ring (avail=%.1f GB)\n",
-                     (double)bytes / 1e9, (double)avail / 1e9);
+        if (h_sec4_pageable != nullptr) {
+            std::fprintf(stderr, "[InkHybrid] host expert arena %.2f GB allocated as pageable RAM + pinned bounce ring (avail=%.1f GB)\n",
+                         (double)bytes / 1e9, (double)avail / 1e9);
+        } else {
+            std::fprintf(stderr, "[InkHybrid] host expert arena %.2f GB pageable RAM allocation FAILED (avail=%.1f GB)\n",
+                         (double)bytes / 1e9, (double)avail / 1e9);
+        }
         return h_sec4_pageable;
     }
 

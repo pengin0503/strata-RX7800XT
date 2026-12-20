@@ -21,7 +21,11 @@ namespace neon {
 
 // Vector-accumulated NEON dotprod Q4_K x Q8_K: eliminates 7 inner-loop vaddvq_s32 stalls per superblock (bit-exact).
 void dot_q4_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
+    if (s == nullptr) return;
+    if (n <= 0 || (n % QK_K) != 0 || vx == nullptr || vy == nullptr) {
+        *s = 0.0f;
+        return;
+    }
     const block_q4_K* STRATA_RESTRICT x = (const block_q4_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
     const int nb = n / QK_K;
@@ -86,7 +90,11 @@ void dot_q4_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 
 // Vector-accumulated NEON dotprod Q5_K x Q8_K (bit-exact).
 void dot_q5_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
+    if (s == nullptr) return;
+    if (n <= 0 || (n % QK_K) != 0 || vx == nullptr || vy == nullptr) {
+        *s = 0.0f;
+        return;
+    }
     const block_q5_K* STRATA_RESTRICT x = (const block_q5_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
     const int nb = n / QK_K;
@@ -162,7 +170,11 @@ void dot_q5_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 
 // Vector-accumulated NEON dotprod IQ4_XS x Q8_K (bit-exact).
 void dot_iq4_xs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
+    if (s == nullptr) return;
+    if (n <= 0 || (n % QK_K) != 0 || vx == nullptr || vy == nullptr) {
+        *s = 0.0f;
+        return;
+    }
     const block_iq4_xs* STRATA_RESTRICT x = (const block_iq4_xs*) vx;
     const block_q8_K*   STRATA_RESTRICT y = (const block_q8_K*) vy;
     const int nb = n / QK_K;
@@ -210,7 +222,11 @@ void dot_iq4_xs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RES
 
 // Prefetched NEON dotprod Q8_0 x Q8_0 (bit-exact).
 void dot_q8_0_q8_0_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
-    assert(n % QK8_0 == 0);
+    if (s == nullptr) return;
+    if (n <= 0 || (n % QK8_0) != 0 || vx == nullptr || vy == nullptr) {
+        *s = 0.0f;
+        return;
+    }
     const int nb = n / QK8_0;
     const block_q8_0* STRATA_RESTRICT x = (const block_q8_0*) vx;
     const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*) vy;

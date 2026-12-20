@@ -16,10 +16,12 @@ struct Origin { int row, feature; };
 
 // Same group-M traversal as pfg, over pairs of 64 gate/up columns.
 STRATA_SHARED_PFG_HD constexpr Origin block_origin(int block, int rows) {
-    const int mt = (rows + kM - 1) / kM;
+    if (rows <= 0 || block < 0) return {0, 0};
+    const int mt = (rows - 1) / kM + 1;
     const int nt = kFeatures / kN;
     const int first_m = block / (kGroupM * nt) * kGroupM;
     const int remaining = mt - first_m;
+    if (remaining <= 0) return {0, 0};
     const int gm = remaining < kGroupM ? remaining : kGroupM;
     const int rem = block % (kGroupM * nt);
     return {(first_m + rem % gm) * kM, (rem / gm) * kN};

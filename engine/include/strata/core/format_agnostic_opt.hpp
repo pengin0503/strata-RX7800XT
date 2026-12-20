@@ -11,32 +11,39 @@
 //
 // Header-only C++17, no device types, safe to include from both engines and CPU tests.
 
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <string>
 
 namespace strata::core {
 
 namespace format_agnostic_detail {
 
 inline bool env_is_one(const char* name) noexcept {
+    if (name == nullptr || name[0] == '\0') return false;
     const char* v = std::getenv(name);
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
            std::strcmp(v, "FALSE") != 0;
 }
 
 inline bool env_is_explicit_zero(const char* name) noexcept {
+    if (name == nullptr || name[0] == '\0') return false;
     const char* v = std::getenv(name);
     return v != nullptr && (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0);
 }
 
 inline double env_prob_01(const char* name) noexcept {
+    if (name == nullptr || name[0] == '\0') return 0.0;
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return 0.0;
     char* end = nullptr;
+    errno = 0;
     const double d = std::strtod(v, &end);
-    if (end == v || !std::isfinite(d) || d <= 0.0) return 0.0;
+    if (errno != 0 || end == v || !std::isfinite(d) || d <= 0.0) return 0.0;
+    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)) != 0) ++end;
+    if (*end != '\0') return 0.0;
     return d > 1.0 ? 1.0 : d;
 }
 
@@ -103,12 +110,21 @@ inline Rx7800XtSafetyStatus audit_rx7800xt_win11_invariants() noexcept {
     Rx7800XtSafetyStatus st;
     const char* hwq = std::getenv("GPU_MAX_HW_QUEUES");
     st.gpu_max_hw_queues_unset = (hwq == nullptr || hwq[0] == '\0');
-    const char* hg = std::getenv("STRATA_HIP_GRAPH");
-    st.hip_graph_disabled = (hg == nullptr || std::strcmp(hg, "0") == 0);
+    st.hip_graph_disabled = !format_agnostic_detail::env_is_one("STRATA_HIP_GRAPH");
     const char* cap = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
     if (cap != nullptr && cap[0] != '\0') {
-        st.safe_cap_mib = std::atoi(cap);
-        st.safe_cap_within_limit = (st.safe_cap_mib > 0 && st.safe_cap_mib <= 14848);
+        char* end = nullptr;
+        errno = 0;
+        const long parsed = std::strtol(cap, &end, 10);
+        while (end && *end != '\0' && std::isspace(static_cast<unsigned char>(*end)) != 0) ++end;
+        if (errno == 0 && end != cap && end != nullptr && *end == '\0' &&
+            parsed > 0 && parsed <= 14848) {
+            st.safe_cap_mib = static_cast<int>(parsed);
+            st.safe_cap_within_limit = true;
+        } else {
+            st.safe_cap_mib = 0;
+            st.safe_cap_within_limit = false;
+        }
     }
     return st;
 }

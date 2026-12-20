@@ -6,6 +6,7 @@ int2* split_scratch(void* stream, size_t entries, bool may_allocate = true) {
         int2* ptr;
         size_t entries;
         size_t failed;
+        uint32_t fail_cooldown;
     };
     static Mutex mu;
     static std::vector<Slot> slots;
@@ -41,14 +42,17 @@ int2* split_scratch(void* stream, size_t entries, bool may_allocate = true) {
     Slot* slot = nullptr;
     for (Slot& s : slots) if (s.device == device && s.stream == stream) { slot = &s; break; }
     if (slot == nullptr) {
-        slots.push_back({device, stream, nullptr, 0, 0});
+        slots.push_back({device, stream, nullptr, 0, 0, 0});
         slot = &slots.back();
     }
     if (slot->entries >= entries) {
         publish_fast(slot->ptr, slot->entries);
         return slot->ptr;
     }
-    if (slot->failed != 0 && entries >= slot->failed) return nullptr;
+    if (slot->failed != 0 && entries >= slot->failed && slot->fail_cooldown > 0) {
+        --slot->fail_cooldown;
+        return nullptr;
+    }
     constexpr size_t kCap = (size_t) kSplitMaxRows * kSplitMaxBlocks * kSelMax;
     size_t want = 2 * slot->entries < kCap ? 2 * slot->entries : kCap;
     if (want < entries) want = entries;
@@ -59,12 +63,15 @@ int2* split_scratch(void* stream, size_t entries, bool may_allocate = true) {
         if (cudaMalloc(&ptr, want * sizeof(int2)) != cudaSuccess) {
             (void) cudaGetLastError();
             slot->failed = entries;
+            slot->fail_cooldown = 64u;
             return nullptr;
         }
     }
     if (slot->ptr != nullptr) retired.push_back(slot->ptr);
     slot->ptr = ptr;
     slot->entries = want;
+    slot->failed = 0;
+    slot->fail_cooldown = 0;
     publish_fast(ptr, want);
     return ptr;
 }

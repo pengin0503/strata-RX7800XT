@@ -27,13 +27,13 @@ namespace strata::core {
 inline bool gfx11_defaults_disabled(bool defaults026) noexcept {
     if (defaults026) return true;
     const char* off = std::getenv("STRATA_GFX11_DEFAULTS");
-    return off != nullptr && off[0] == '0';
+    return off != nullptr && off[0] == '0' && off[1] == '\0';
 }
 
 inline bool gfx11_wmma_defaults_disabled(bool defaults026) noexcept {
     if (gfx11_defaults_disabled(defaults026)) return true;
     const char* woff = std::getenv("STRATA_GFX11_WMMA_DEFAULTS");
-    return woff != nullptr && woff[0] == '0';
+    return woff != nullptr && woff[0] == '0' && woff[1] == '\0';
 }
 
 /// Bitwise-exact prompt and decode switches for discrete RDNA3 (gfx1100 / gfx1101 / gfx1102).
@@ -76,13 +76,12 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         // and PAL SDMA enables async DMA copy engines on Windows WDDM so H2D expert transfers overlap compute waves.
         t.push_back({"STRATA_VERIFY_ASYNC_LAUNCH", "1"});
         t.push_back({"GPU_ENABLE_PAL_SDMA", "1"});
-        // STRATA_GFX1101_V7=1 (opt-in, default OFF): RX 7800 XT Windows 11 v7.0 low-latency & zero-SSD-I/O bundle.
-        // Uses safe GPU_MAX_HW_QUEUES=1 (never 6 per TheRock #9306); user overrides always take precedence.
+        // STRATA_GFX1101_V7=1 (opt-in, default OFF): RX 7800 XT (gfx1101) Windows 11 v7.0 low-latency & zero-SSD-I/O bundle.
+        // Hard RDNA3 rule: never auto-set GPU_MAX_HW_QUEUES (1 serializes async SDMA/streams; 6 risks contention).
         const char* v7 = std::getenv("STRATA_GFX1101_V7");
-        if (v7 != nullptr && v7[0] == '1') {
+        if (v7 != nullptr && v7[0] == '1' && v7[1] == '\0' && gcn_arch != nullptr && std::strstr(gcn_arch, "gfx1101") != nullptr) {
             t.push_back({"STRATA_PLE_RAM_NOPIN", "1"});
             t.push_back({"STRATA_PCIE_MIN1", "1"});
-            t.push_back({"GPU_MAX_HW_QUEUES", "1"});
             t.push_back({"GPU_STREAMOPS_CP_WAIT", "1"});
             t.push_back({"HSA_ENABLE_SDMA_GPU_POLL", "1"});
             t.push_back({"PAL_ALWAYS_RESIDENT", "1"});
@@ -93,7 +92,7 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         // Wave 17 Linux ROCm 10.2 parity: STRATA_GFX1101_V7=1 (opt-in, default OFF) applies the Linux-valid
         // low-latency & zero-SSD-I/O subset while omitting Windows-only PAL flags and harmful GPU_MAX_HW_QUEUES=1.
         const char* v7 = std::getenv("STRATA_GFX1101_V7");
-        if (v7 != nullptr && v7[0] == '1') {
+        if (v7 != nullptr && v7[0] == '1' && v7[1] == '\0' && gcn_arch != nullptr && std::strstr(gcn_arch, "gfx1101") != nullptr) {
             t.push_back({"STRATA_PLE_RAM_NOPIN", "1"});
             t.push_back({"STRATA_PCIE_MIN1", "1"});
             t.push_back({"GPU_STREAMOPS_CP_WAIT", "1"});
@@ -176,7 +175,7 @@ inline bool gfx11_prefill_share_default(const char* gcn_arch) noexcept {
 inline int64_t gfx11_chunk_ceiling(const char* env, bool defaults026 = false) noexcept {
     if (env == nullptr || env[0] == '\0') return defaults026 ? 0 : 32768;
     if (std::strcmp(env, "16") == 0) return 16384;
-    if (env[0] == '0') return 0;
+    if (env[0] == '0' && env[1] == '\0') return 0;
     return 32768;
 }
 

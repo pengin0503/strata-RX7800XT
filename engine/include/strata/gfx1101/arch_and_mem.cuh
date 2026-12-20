@@ -172,7 +172,7 @@ STRATA_GFX1101_HD Load128 global_load_b128_dlc(const void* ptr) noexcept {
     __asm__ volatile(
         "global_load_b128 %0, %1, off dlc\n\t"
         "s_waitcnt vmcnt(0)"
-        : "=v"(raw)
+        : "=&v"(raw)
         : "v"(ptr)
         : "memory");
     out.w0 = raw[0];
@@ -193,7 +193,7 @@ STRATA_GFX1101_HD uint64_t global_load_b64_dlc(const void* ptr) noexcept {
     __asm__ volatile(
         "global_load_b64 %0, %1, off dlc\n\t"
         "s_waitcnt vmcnt(0)"
-        : "=v"(out)
+        : "=&v"(out)
         : "v"(ptr)
         : "memory");
 #else
@@ -210,7 +210,7 @@ STRATA_GFX1101_HD uint32_t global_load_b32_dlc(const void* ptr) noexcept {
     __asm__ volatile(
         "global_load_b32 %0, %1, off dlc\n\t"
         "s_waitcnt vmcnt(0)"
-        : "=v"(out)
+        : "=&v"(out)
         : "v"(ptr)
         : "memory");
 #else
@@ -230,7 +230,7 @@ STRATA_GFX1101_HD Load128 global_load_b128_mall_cached(const void* ptr) noexcept
     __asm__ volatile(
         "global_load_b128 %0, %1, off\n\t"
         "s_waitcnt vmcnt(0)"
-        : "=v"(raw)
+        : "=&v"(raw)
         : "v"(ptr)
         : "memory");
     out.w0 = raw[0];

@@ -427,9 +427,12 @@ inline MallKvLoraStatus pack_qkv_lora_a_f32(std::span<const float> a_q,
     if (hidden_dim == 0U) return MallKvLoraStatus::kInvalidConfig;
 
     uint64_t expected_u64 = 0ULL, total_u64 = 0ULL;
+    const uint64_t max_float_elems = (std::min)(
+        static_cast<uint64_t>((std::numeric_limits<std::ptrdiff_t>::max)()),
+        static_cast<uint64_t>((std::numeric_limits<size_t>::max)() / sizeof(float)));
     if (!mall_checked_mul_u64(rank, hidden_dim, expected_u64) ||
         !mall_checked_mul_u64(expected_u64, 3ULL, total_u64) ||
-        total_u64 > std::numeric_limits<size_t>::max()) {
+        total_u64 > max_float_elems) {
         return MallKvLoraStatus::kOverflow;
     }
     const size_t expected = static_cast<size_t>(expected_u64);
@@ -475,7 +478,8 @@ inline MallKvLoraStatus apply_fused_qkv_lora_f32(std::span<const float> x,
         !mall_checked_mul_u64(kv_dim, rank, bkv_sz) ||
         !mall_checked_mul_u64(num_tokens, q_dim, q_sz) ||
         !mall_checked_mul_u64(num_tokens, kv_dim, kv_sz) ||
-        !mall_checked_mul_u64(rank, 3ULL, inter_sz)) {
+        !mall_checked_mul_u64(rank, 3ULL, inter_sz) ||
+        inter_sz > static_cast<uint64_t>((std::numeric_limits<size_t>::max)() / sizeof(double))) {
         return MallKvLoraStatus::kOverflow;
     }
     if (x.size() != x_sz || a_qkv_packed.size() != a_tot_sz ||

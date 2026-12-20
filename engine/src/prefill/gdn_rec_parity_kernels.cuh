@@ -659,8 +659,8 @@ constexpr GdnGpuErr kGdnOom = hipErrorOutOfMemory;
 inline GdnGpuErr gdn_get_dev(int* d) { return hipGetDevice(d); }
 inline void gdn_clear_err() { (void) hipGetLastError(); }
 inline GdnGpuErr gdn_malloc(void** p, size_t n) { return hipMalloc(p, n); }
-template <typename F> inline void gdn_set_smem_attr(F fn, size_t bytes) {
-    (void) hipFuncSetAttribute(reinterpret_cast<const void*>(fn), hipFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+template <typename F> inline GdnGpuErr gdn_set_smem_attr(F fn, size_t bytes) {
+    return hipFuncSetAttribute(reinterpret_cast<const void*>(fn), hipFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
 }
 #else
 using GdnGpuErr = cudaError_t;
@@ -671,8 +671,8 @@ constexpr GdnGpuErr kGdnOom = cudaErrorMemoryAllocation;
 inline GdnGpuErr gdn_get_dev(int* d) { return cudaGetDevice(d); }
 inline void gdn_clear_err() { (void) cudaGetLastError(); }
 inline GdnGpuErr gdn_malloc(void** p, size_t n) { return cudaMalloc(p, n); }
-template <typename F> inline void gdn_set_smem_attr(F fn, size_t bytes) {
-    (void) cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+template <typename F> inline GdnGpuErr gdn_set_smem_attr(F fn, size_t bytes) {
+    return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
 }
 #endif
 
@@ -702,9 +702,10 @@ inline int gdn_chunked_env_mode() {
     if (v >= 0) return v;
     int parsed = 0;
     if (const char* s = std::getenv("STRATA_GDN_CHUNKED"); s != nullptr && *s != '\0') {
+        errno = 0;
         char* end = nullptr;
         const long val = std::strtol(s, &end, 10);
-        if (end != s && val > 0) parsed = val > 255 ? 255 : (int) val;
+        if (errno == 0 && end != s && *end == '\0' && val > 0) parsed = val > 255 ? 255 : (int) val;
     }
     cached.store(parsed, std::memory_order_release);
     return parsed;
@@ -728,8 +729,9 @@ GdnGpuErr gdn_rec_chunked(float* state, const float* h, const float* gate, const
     {
         static std::atomic<bool> attrs[64]{};
         if (!attrs[dev].load(std::memory_order_acquire)) {
-            gdn_set_smem_attr(gdn_chunk_prep_kernel, kChunkPrepSmem);
-            gdn_set_smem_attr(gdn_chunk_scan_kernel, kChunkScanSmem);
+            GdnGpuErr err = gdn_set_smem_attr(gdn_chunk_prep_kernel, kChunkPrepSmem);
+            if (err == kGdnOk) err = gdn_set_smem_attr(gdn_chunk_scan_kernel, kChunkScanSmem);
+            if (err != kGdnOk) { gdn_clear_err(); return err; }
             attrs[dev].store(true, std::memory_order_release);
         }
     }
@@ -738,7 +740,11 @@ GdnGpuErr gdn_rec_chunked(float* state, const float* h, const float* gate, const
         gdn_chunk_prep_kernel<<<dim3((unsigned) nch, HK), 256, kChunkPrepSmem, s>>>(h, gate, beta, tm, pm, gm, t0, T);
         gdn_chunk_scan_kernel<<<dim3(HK, S / GDV), 128 * VPK, kChunkScanSmem, s>>>(state, h, beta, tm, pm, gm, y, t0, nch, T);
     }
-    return kGdnOk;
+#if defined(__HIPCC__)
+    return hipGetLastError();
+#else
+    return cudaGetLastError();
+#endif
 }
 
 #include "gdn_tc.cuh"
@@ -759,7 +765,8 @@ GdnGpuErr gdn_rec_tc(float* state, const float* h, const float* gate, const floa
     {
         static std::atomic<bool> attrs[64]{};
         if (!attrs[dev].load(std::memory_order_acquire)) {
-            gdn_set_smem_attr(gdn_tc_scan_kernel<false>, kTcScanSmem<false>);
+            const GdnGpuErr err = gdn_set_smem_attr(gdn_tc_scan_kernel<false>, kTcScanSmem<false>);
+            if (err != kGdnOk) { gdn_clear_err(); return err; }
             attrs[dev].store(true, std::memory_order_release);
         }
     }
@@ -768,7 +775,7 @@ GdnGpuErr gdn_rec_tc(float* state, const float* h, const float* gate, const floa
         gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
         gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
     }
-    return kGdnOk;
+    return cudaGetLastError();
 #endif
 }
 
@@ -992,7 +999,7 @@ template <int NT> __device__ float st_max_abs(const float (&c)[NT][4]) {
 #pragma unroll
     for (int j = 0; j < NT; ++j)
 #pragma unroll
-        for (int q = 0; q < 4; ++q) m = fmaxf(m, fabsf(c[j][q]));
+        for (int q = 0; q < 4; ++q) { const float a = fabsf(c[j][q]); if (isnan(a) || a > m) m = a; }
     return gtc_warp_max(m);
 }
 __global__ void __launch_bounds__(32) st_state_kernel(const float* a, const float* k, float* out) {

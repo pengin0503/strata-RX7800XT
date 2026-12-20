@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <span>
 #include <unordered_map>
@@ -685,7 +686,8 @@ public:
     void update(const DraftlessSpecVerifyFeedback& fb) {
         if (!cfg_.is_valid()) return;
         ++state_.total_updates;
-        if ((fb.was_grammar_only_bypass && !fb.was_probe) || fb.drafted_tokens == 0u) return;
+        if (((fb.was_grammar_only_bypass || state_.mode == DraftlessSpecControllerMode::BypassZeroOverhead) && !fb.was_probe) ||
+            fb.drafted_tokens == 0u) return;
 
         const double step_rate = draftless_spec_detail::clamp_unit(
             static_cast<double>(std::min(fb.accepted_tokens, fb.drafted_tokens)) /
@@ -888,7 +890,9 @@ public:
             if (tree.root_mask != 0u) {
                 const std::uint32_t child_mask = (current_parent == kDraftlessSpecInvalidParent)
                                                      ? tree.root_mask
-                                                     : tree.nodes[static_cast<std::size_t>(current_parent)].children_mask;
+                                                     : ((current_parent >= 0 && static_cast<std::size_t>(current_parent) < tree.nodes.size())
+                                                            ? tree.nodes[static_cast<std::size_t>(current_parent)].children_mask
+                                                            : 0u);
                 for (std::uint32_t m = child_mask; m != 0u; m &= (m - 1u)) {
                     const auto idx = static_cast<std::size_t>(std::countr_zero(m));
                     if (idx < tree.nodes.size() && tree.nodes[idx].token_id == expected_tok) {
@@ -950,7 +954,9 @@ private:
                                                  ? tree.root_mask
                                                  : tree.nodes[static_cast<std::size_t>(curr_parent)].children_mask;
             for (std::uint32_t m = child_mask; m != 0u; m &= (m - 1u)) {
-                auto& node = tree.nodes[static_cast<std::size_t>(std::countr_zero(m))];
+                const auto idx = static_cast<std::size_t>(std::countr_zero(m));
+                if (idx >= tree.nodes.size()) continue;
+                auto& node = tree.nodes[idx];
                 if (node.token_id == tok) {
                     existing_id = static_cast<std::int32_t>(node.node_id);
                     node.source_mask = static_cast<std::uint8_t>(node.source_mask | src_bit);

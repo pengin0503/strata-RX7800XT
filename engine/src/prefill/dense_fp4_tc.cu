@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -234,8 +235,8 @@ __global__ void __launch_bounds__(NT, 2) dense_fp4_tc_kernel(const uint8_t* __re
         cp_commit();
     };
 
-    for (int n0 = (int) blockIdx.y * BM; n0 < N; n0 += (int) gridDim.y * BM) {
-        const int nrows = min(BM, N - n0);
+    for (int64_t n0 = (int64_t) blockIdx.y * BM; n0 < N; n0 += (int64_t) gridDim.y * BM) {
+        const int nrows = (int) min((int64_t) BM, (int64_t) N - n0);
         if (nrows <= 0) break;
 
         const uint8_t* const wr0 = (rl + 0 < nrows) ? (w_base + (size_t) (n0 + rl + 0) * w_row_bytes) : nullptr;
@@ -370,6 +371,7 @@ struct DevState {
     bool ok = false;
     uint8_t* act_buf = nullptr;
     size_t act_cap = 0;
+    cudaStream_t last_stream = nullptr;
     bool logged = false;
 };
 
@@ -426,7 +428,13 @@ bool available() {
 
 bool enabled() {
     const char* v = std::getenv("STRATA_PF_DENSE_FP4");
-    const bool env_on = (v == nullptr || v[0] == '\0') ? true : (std::atoi(v) != 0);
+    bool env_on = true;
+    if (v != nullptr && v[0] != '\0') {
+        errno = 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (errno != ERANGE && end != v && *end == '\0') env_on = parsed != 0;
+    }
     return env_on && available();
 }
 
@@ -449,27 +457,34 @@ bool gemm_f16_nvfp4(const uint16_t* X_f16, const void* W_nvfp4, float* Y, int64_
 
     const int64_t nblk = T * (K / K_STEP);
     const size_t need = (size_t) nblk * ACT_BLK;
-    uint8_t* x_act = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (need > st.act_cap || st.act_buf == nullptr) {
-            if (st.act_buf != nullptr) {
-                cudaFree(st.act_buf);
-                st.act_buf = nullptr;
-                st.act_cap = 0;
-            }
-            if (need > ~(size_t) 65535u) return false;
-            const size_t alloc = (need + 65535u) & ~(size_t) 65535u;
-            if (cudaMalloc((void**) &st.act_buf, alloc) != cudaSuccess) {
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (st.act_buf != nullptr && st.last_stream != cs) {
+        if (cudaStreamSynchronize(st.last_stream) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    if (need > st.act_cap || st.act_buf == nullptr) {
+        if (st.act_buf != nullptr) {
+            if (cudaStreamSynchronize(cs) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return false;
             }
-            st.act_cap = alloc;
+            (void) cudaFree(st.act_buf);
+            st.act_buf = nullptr;
+            st.act_cap = 0;
         }
-        x_act = st.act_buf;
+        if (need > ~(size_t) 65535u) return false;
+        const size_t alloc = (need + 65535u) & ~(size_t) 65535u;
+        if (cudaMalloc((void**) &st.act_buf, alloc) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        st.act_cap = alloc;
     }
+    uint8_t* x_act = st.act_buf;
 
-    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const unsigned qgrid = (unsigned) std::min<int64_t>((nblk + 7) / 8, 0x7fffffffLL);
     quant_f16_to_nvfp4_kernel<<<qgrid, 256, 0, cs>>>(X_f16, nblk, x_act);
     if (cudaGetLastError() != cudaSuccess) return false;
@@ -480,14 +495,12 @@ bool gemm_f16_nvfp4(const uint16_t* X_f16, const void* W_nvfp4, float* Y, int64_
     dense_fp4_tc_kernel<<<dgrid, NT, 0, cs>>>(static_cast<const uint8_t*>(W_nvfp4), x_act, Y, (int) N, (int) T,
                                               (int) K, (int) ldy, beta);
     if (cudaGetLastError() != cudaSuccess) return false;
+    st.last_stream = cs;
 
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (!st.logged) {
-            st.logged = true;
-            std::fprintf(stderr, "strata prefill: Blackwell mxf4nvf4 Tensor Core dense NVFP4 GEMM active "
-                                 "(STRATA_PF_DENSE_FP4=0 disables)\n");
-        }
+    if (!st.logged) {
+        st.logged = true;
+        std::fprintf(stderr, "strata prefill: Blackwell mxf4nvf4 Tensor Core dense NVFP4 GEMM active "
+                             "(STRATA_PF_DENSE_FP4=0 disables)\n");
     }
     return true;
 }

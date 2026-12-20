@@ -81,8 +81,10 @@ inline bool ring_bytes_on() {
 inline uint64_t pf_vram_cap_bytes() {
     const char* e = std::getenv("STRATA_PF_VRAM_CAP_MIB");
     if (e == nullptr || e[0] == '\0') return 0;
-    const long long mib = std::atoll(e);
-    if (mib <= 0) return 0;
+    errno = 0;
+    char* end = nullptr;
+    const long long mib = std::strtoll(e, &end, 10);
+    if (end == e || errno == ERANGE || mib <= 0) return 0;
     const uint64_t bytes = (uint64_t) std::min<long long>(mib, 1ll << 34) << 20;
     static std::atomic<uint64_t> last_logged{0};
     if (last_logged.exchange(bytes, std::memory_order_relaxed) != bytes) {
@@ -207,7 +209,7 @@ static int handoff_pipe_pieces() {
 // rows [r0, r0 + nr) of piece i of a T-row chunk in P pieces (the same split on both sides of a hand-off)
 static void handoff_piece(int64_t T, int P, int i, int64_t& r0, int64_t& nr) {
     if (P <= 0 || T <= 0 || i < 0) { r0 = 0; nr = 0; return; }
-    const int64_t per = (T + P - 1) / P;
+    const int64_t per = (T - 1) / P + 1;
     r0 = std::min<int64_t>(T, (int64_t) i * per);
     nr = std::min<int64_t>(T, r0 + per) - r0;
 }
@@ -268,7 +270,12 @@ struct HandWorker {
 static int64_t pf_switch_min_t() {   // S23: STRATA_PF_SWITCH_MIN_T=N - the rounding-level prompt switches only on chunks of
     // N or more tokens (shorter prompts keep the default numerics, and their outputs; the switches pay on long ones)
     const char* e = std::getenv("STRATA_PF_SWITCH_MIN_T");
-    return e ? (int64_t) std::atoll(e) : (int64_t) 0;
+    if (e == nullptr || e[0] == '\0') return 0;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(e, &end, 10);
+    if (end == e || errno == ERANGE) return 0;
+    return (int64_t) v;
 }
 // STRATA_PF_DM16 (gfx11, the F16 fused expert kernels): the down rows go to the combine as FP16 instead of FP32 (half the bytes written and read)
 inline bool pf_dm16() {

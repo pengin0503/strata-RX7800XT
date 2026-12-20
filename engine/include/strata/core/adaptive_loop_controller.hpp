@@ -14,8 +14,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 
 namespace strata::core {
 
@@ -38,22 +40,32 @@ inline AdaptiveLoopConfig adaptive_loop_config_from_env(int configured_max_passe
     if (const char* v = std::getenv("STRATA_ALESHA_V3_THINK_ONLY"); v && v[0] == '1') {
         cfg.think_only = true;
         cfg.enabled = true;
+        cfg.entropy_t2 = 0.0f;
     }
     if (const char* v = std::getenv("STRATA_ALESHA_V3_ENTROPY_T2"); v && v[0] != '\0') {
-        const float x = std::strtof(v, nullptr);
-        if (x > 0.0f) cfg.entropy_t2 = x;
+        char* end = nullptr;
+        errno = 0;
+        const float x = std::strtof(v, &end);
+        if (end != v && *end == '\0' && errno == 0 && std::isfinite(x) && x >= 0.0f) cfg.entropy_t2 = x;
     }
     if (const char* v = std::getenv("STRATA_ALESHA_V3_ENTROPY_T3"); v && v[0] != '\0') {
-        const float x = std::strtof(v, nullptr);
-        if (x > cfg.entropy_t2) cfg.entropy_t3 = x;
+        char* end = nullptr;
+        errno = 0;
+        const float x = std::strtof(v, &end);
+        if (end != v && *end == '\0' && errno == 0 && std::isfinite(x) && x > cfg.entropy_t2) cfg.entropy_t3 = x;
     }
+    if (cfg.entropy_t3 <= cfg.entropy_t2) cfg.entropy_t3 = cfg.entropy_t2 + 1.0f;
     if (const char* v = std::getenv("STRATA_ALESHA_V3_MARGIN_T3"); v && v[0] != '\0') {
-        const float x = std::strtof(v, nullptr);
-        if (x >= 0.0f) cfg.margin_t3 = x;
+        char* end = nullptr;
+        errno = 0;
+        const float x = std::strtof(v, &end);
+        if (end != v && *end == '\0' && errno == 0 && std::isfinite(x) && x >= 0.0f) cfg.margin_t3 = x;
     }
     if (const char* v = std::getenv("STRATA_ALESHA_V3_HOLD_TOKENS"); v && v[0] != '\0') {
-        const int h = std::atoi(v);
-        if (h >= 0 && h <= 64) cfg.hold_tokens = h;
+        char* end = nullptr;
+        errno = 0;
+        const long h = std::strtol(v, &end, 10);
+        if (end != v && *end == '\0' && errno == 0 && h >= 0 && h <= 64) cfg.hold_tokens = static_cast<int>(h);
     }
     return cfg;
 }
@@ -68,9 +80,15 @@ struct TokenUncertainty {
 inline TokenUncertainty compute_topk_uncertainty(const float* topk_logits, size_t k) noexcept {
     TokenUncertainty u{};
     if (!topk_logits || k == 0) return u;
-    float mx1 = -1e30f, mx2 = -1e30f;
+    float mx1 = -std::numeric_limits<float>::infinity();
+    float mx2 = -std::numeric_limits<float>::infinity();
     for (size_t i = 0; i < k; ++i) {
         const float v = topk_logits[i];
+        if (!std::isfinite(v)) {
+            u.entropy_nats = std::numeric_limits<float>::quiet_NaN();
+            u.top1_top2_margin = 0.0f;
+            return u;
+        }
         if (v > mx1) {
             mx2 = mx1;
             mx1 = v;
@@ -78,10 +96,10 @@ inline TokenUncertainty compute_topk_uncertainty(const float* topk_logits, size_
             mx2 = v;
         }
     }
-    u.top1_top2_margin = (k >= 2) ? (mx1 - mx2) : 1e9f;
+    u.top1_top2_margin = (k >= 2 && std::isfinite(mx2)) ? (mx1 - mx2) : 1e9f;
     float sum_e = 0.0f;
     for (size_t i = 0; i < k; ++i) sum_e += std::exp(topk_logits[i] - mx1);
-    if (sum_e <= 0.0f) return u;
+    if (!std::isfinite(sum_e) || sum_e <= 0.0f) return u;
     float h = 0.0f;
     const float inv = 1.0f / sum_e;
     for (size_t i = 0; i < k; ++i) {
@@ -100,13 +118,16 @@ struct AdaptiveLoopStats {
     double average_passes() const noexcept {
         const uint64_t tot = t1_tokens + t2_tokens + t3_tokens;
         if (tot == 0) return 1.0;
-        return static_cast<double>(t1_tokens + 2 * t2_tokens + 3 * t3_tokens) / static_cast<double>(tot);
+        return (static_cast<double>(t1_tokens) + 2.0 * static_cast<double>(t2_tokens) +
+                3.0 * static_cast<double>(t3_tokens)) / static_cast<double>(tot);
     }
 };
 
 class AdaptiveLoopController {
 public:
-    explicit AdaptiveLoopController(AdaptiveLoopConfig cfg = {}) noexcept : cfg_(cfg) {}
+    explicit AdaptiveLoopController(AdaptiveLoopConfig cfg = {}) noexcept : cfg_(cfg) {
+        cfg_.max_passes = std::max(1, std::min(cfg_.max_passes, 3));
+    }
 
     /// Select number of alesha-v3 passes T_t in [1..cfg_.max_passes] for the next token.
     /// When cfg_.enabled == false, always returns fixed_passes unchanged (strict default-OFF).
@@ -137,6 +158,8 @@ public:
 
         if (desired > held_passes_) {
             held_passes_ = desired;
+            hold_remaining_ = cfg_.hold_tokens;
+        } else if (desired == held_passes_ && held_passes_ > 1) {
             hold_remaining_ = cfg_.hold_tokens;
         } else if (hold_remaining_ > 0) {
             --hold_remaining_;

@@ -37,31 +37,45 @@ constexpr size_t ple_cp2_row_bytes(size_t dim) noexcept {
 /// Quantize one FP32 PLE row into uniform 2-bit centroid format (4 iterations of 1-D Lloyd-Max k-means).
 inline void ple_cp2_quantize_row(const float* src, size_t dim, uint8_t* dst) noexcept {
     if (src == nullptr || dst == nullptr || dim == 0) return;
-    float mn = src[0], mx = src[0];
-    for (size_t i = 1; i < dim; ++i) {
-        mn = std::min(mn, src[i]);
-        mx = std::max(mx, src[i]);
+    bool have_finite = false;
+    double mn = 0.0, mx = 0.0;
+    for (size_t i = 0; i < dim; ++i) {
+        if (!std::isfinite(src[i])) continue;
+        const double v = static_cast<double>(src[i]);
+        if (!have_finite) {
+            mn = mx = v;
+            have_finite = true;
+        } else {
+            mn = (std::min)(mn, v);
+            mx = (std::max)(mx, v);
+        }
     }
     PleCp2RowHeader hdr{};
-    const float span = mx - mn;
+    if (!have_finite) {
+        std::memcpy(dst, &hdr, sizeof(hdr));
+        std::memset(dst + sizeof(hdr), 0, (dim + 3u) / 4u);
+        return;
+    }
+    const double span = mx - mn;
     for (int c = 0; c < 4; ++c) {
-        hdr.centroids[c] = mn + span * (static_cast<float>(c) + 0.5f) * 0.25f;
+        hdr.centroids[c] = static_cast<float>(mn + span * (static_cast<double>(c) + 0.5) * 0.25);
     }
     // 4 fast Lloyd-Max refinement iterations
     for (int it = 0; it < 4; ++it) {
-        float sum[4] = {0, 0, 0, 0};
+        double sum[4] = {0.0, 0.0, 0.0, 0.0};
         uint32_t cnt[4] = {0, 0, 0, 0};
-        const float t0 = 0.5f * (hdr.centroids[0] + hdr.centroids[1]);
-        const float t1 = 0.5f * (hdr.centroids[1] + hdr.centroids[2]);
-        const float t2 = 0.5f * (hdr.centroids[2] + hdr.centroids[3]);
+        const double t0 = 0.5 * (static_cast<double>(hdr.centroids[0]) + static_cast<double>(hdr.centroids[1]));
+        const double t1 = 0.5 * (static_cast<double>(hdr.centroids[1]) + static_cast<double>(hdr.centroids[2]));
+        const double t2 = 0.5 * (static_cast<double>(hdr.centroids[2]) + static_cast<double>(hdr.centroids[3]));
         for (size_t i = 0; i < dim; ++i) {
-            const float x = src[i];
+            if (!std::isfinite(src[i])) continue;
+            const double x = static_cast<double>(src[i]);
             const int b = (x >= t1) ? ((x >= t2) ? 3 : 2) : ((x >= t0) ? 1 : 0);
             sum[b] += x;
             ++cnt[b];
         }
         for (int c = 0; c < 4; ++c) {
-            if (cnt[c] > 0) hdr.centroids[c] = sum[c] / static_cast<float>(cnt[c]);
+            if (cnt[c] > 0) hdr.centroids[c] = static_cast<float>(sum[c] / static_cast<double>(cnt[c]));
         }
     }
     std::memcpy(dst, &hdr, sizeof(hdr));

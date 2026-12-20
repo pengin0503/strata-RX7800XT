@@ -57,7 +57,8 @@ bool parse_peer_env_int(const char* name, int& out) {
     char* end = nullptr;
     errno = 0;
     const long parsed = std::strtol(v, &end, 10);
-    if (end == v || errno == ERANGE) return false;
+    if (end == v || *end != '\0' || errno == ERANGE ||
+        parsed < (std::numeric_limits<int>::min)() || parsed > (std::numeric_limits<int>::max)()) return false;
     out = (int) parsed;
     return true;
 }
@@ -224,6 +225,9 @@ void PeerExperts::close() {
     resident_ = 0;
     launched_rows_ = 0;
     launched_direct_ = false;
+    res_.clear();
+    n_layers_ = 0;
+    n_expert_ = 0;
     pending_.clear();
     row_of_.clear();
     ticks_.clear();
@@ -252,7 +256,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         return false;
     }
     if (n_layers <= 0 || n_expert <= 0 ||
-        (uint64_t) n_layers > (uint64_t) (std::numeric_limits<size_t>::max)() / (uint64_t) n_expert) {
+        (uint64_t) n_layers > (uint64_t) (std::numeric_limits<int32_t>::max)() / (uint64_t) n_expert) {
         err = "peer experts: invalid layer/expert dimensions";
         return false;
     }
@@ -457,7 +461,6 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
             gscratch.eid_group[(size_t) eid] = g;
             m.ptr[g] = (unsigned long long) cache_.device_slot(slot);
             gcount[g] = 0;
-            ++experts_;
         }
         entry_group[i] = g;
         ++gcount[g];
@@ -509,6 +512,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         try {
             strata::kernels::scatter_rows_f32(d_out_, out, dm->out_row, rows, H, s);
         } catch (const std::exception& e) { err = std::string("peer experts: scatter: ") + e.what(); return false; }
+        experts_ += groups;
         entries_ += rows;
         launched_rows_ = rows;
         launched_direct_ = true;
@@ -517,6 +521,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     if (!ck(cudaMemcpyAsync(h_out_, d_out_, (size_t) rows * H * sizeof(float), cudaMemcpyDeviceToHost, s),
             "results", err))
         return false;
+    experts_ += groups;
     entries_ += rows;
     launched_rows_ = rows;
     return true;
@@ -616,7 +621,13 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const int32_t slot = res_[out];
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
-        if (gated && issued_layer >= 0 && issued_layer != s.layer && !tick(issued_layer)) return false;
+        if (gated && issued_layer >= 0 && issued_layer != s.layer && !tick(issued_layer)) {
+            (void) cudaStreamSynchronize(refill_);
+            if (h_gate_ != nullptr) *h_gate_ = (int32_t) n_layers_;
+            gate_landed_->store((int32_t) n_layers_, std::memory_order_release);
+            if (!pending_.empty()) (void) cudaEventRecord(refill_ev_, refill_);
+            return false;
+        }
         const size_t bb = (size_t) lay.blob_bytes(s.layer);
         if (bb > 0 && !ck(cudaMemcpyAsync(cache_.device_slot(slot), b, bb, cudaMemcpyHostToDevice,
                                           refill_), "refill", err)) {
@@ -637,7 +648,13 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
     }
-    if (gated && issued_layer >= 0 && !tick(issued_layer)) return false;
+    if (gated && issued_layer >= 0 && !tick(issued_layer)) {
+        (void) cudaStreamSynchronize(refill_);
+        if (h_gate_ != nullptr) *h_gate_ = (int32_t) n_layers_;
+        gate_landed_->store((int32_t) n_layers_, std::memory_order_release);
+        if (!pending_.empty()) (void) cudaEventRecord(refill_ev_, refill_);
+        return false;
+    }
     if (!ck(cudaEventRecord(refill_ev_, refill_), "refill event", err)) return false;
 #if defined(_WIN32)
     // #2188: hand the copies and their landing signals to the GPU now (WDDM batches a stream's work until a driver

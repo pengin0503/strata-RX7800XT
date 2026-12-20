@@ -60,7 +60,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
-    if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
+    if (per_worker_.load(std::memory_order_acquire)) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
         if (id < 0 || id >= n_) return;
         // Guard against a worker that captured an older epoch before leaving park and woke into a newer per_worker_ batch
         // (or saw per_worker_=true while head_ still holds an already-exhausted normal batch with hi >= hn).
@@ -252,7 +252,7 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
     const int64_t dg_b = dg ? now_ns() : 0;
     mode_ = mode;
     njobs_ = n_tasks;
-    per_worker_ = per_worker;
+    per_worker_.store(per_worker, std::memory_order_release);
     if (dg) dg_pub_ns_.store(now_ns(), std::memory_order_relaxed);   // before the publish: the workers' wake starts here
     const uint32_t e = begin_batch(n_tasks);
     if (host_works_ && !per_worker) drain(-1, host_scratch_, e);
@@ -432,7 +432,7 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
     pf_abort_.store(false, std::memory_order_relaxed);
     mode_ = 9;
     njobs_ = n_;
-    per_worker_ = true;
+    per_worker_.store(true, std::memory_order_release);
     pf_inflight_ = true;
     (void) begin_batch(n_);   // not waited for: the next batch of any kind stops it (wait_parked)
 }
@@ -549,7 +549,7 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
     const bool dg = diag_pool_on();
     const auto t_a = dg ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     wait_parked("before a batch");
-    per_worker_ = false;
+    per_worker_.store(false, std::memory_order_release);
     const auto t_b = dg ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     jobs_ = jobs;
     njobs_ = n;

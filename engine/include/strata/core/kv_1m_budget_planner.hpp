@@ -78,7 +78,8 @@ inline bool eval_opt_in_env(const char* name, const char* env_override = nullptr
 }
 
 inline uint32_t clamp_double_to_u32(double v) noexcept {
-    if (!std::isfinite(v) || v <= 0.0) return 0u;
+    if (std::isnan(v) || v <= 0.0) return 0u;
+    if (!std::isfinite(v)) return UINT32_MAX;
     constexpr double kMaxU32 = static_cast<double>(UINT32_MAX);
     return (v >= kMaxU32) ? UINT32_MAX : static_cast<uint32_t>(v);
 }
@@ -154,12 +155,14 @@ inline constexpr uint64_t kv_bytes_per_cell(KvQuantFormat fmt, int64_t n_head_kv
     if (n_head_kv <= 0 || head_dim <= 0) return 0u;
     const uint64_t nh = static_cast<uint64_t>(n_head_kv);
     const uint64_t hd = static_cast<uint64_t>(head_dim);
-    const uint64_t k_q8 = detail::sat_add_u64_ce(hd, detail::sat_mul_u64_ce(hd / 64u, 2u));
+    const uint64_t k_q8_blocks = (hd / 64u) + ((hd % 64u != 0u) ? 1u : 0u);
+    const uint64_t v_q4_blocks = (hd / 32u) + ((hd % 32u != 0u) ? 1u : 0u);
+    const uint64_t k_q8 = detail::sat_add_u64_ce(hd, detail::sat_mul_u64_ce(k_q8_blocks, 2u));
     switch (fmt) {
         case KvQuantFormat::Int8:
             return detail::sat_mul_u64_ce(nh, detail::sat_mul_u64_ce(k_q8, 2u));
         case KvQuantFormat::K8V4:
-            return detail::sat_mul_u64_ce(nh, detail::sat_add_u64_ce(k_q8, detail::sat_mul_u64_ce(hd / 32u, 18u)));
+            return detail::sat_mul_u64_ce(nh, detail::sat_add_u64_ce(k_q8, detail::sat_mul_u64_ce(v_q4_blocks, 18u)));
         case KvQuantFormat::OctaveK3V4: {
             // (248 * hd) / 256 without overflow: hd - ((8 * hd + 255) / 256) is not identical for remainder;
             // decompose hd = 256*q + r => (248*hd)/256 = 248*q + (248*r)/256 (never overflows).
@@ -529,12 +532,20 @@ inline CoreBudgetOut solve_core_budget(const CoreBudgetSpec& s, const BudgetHard
     const double full_kv_mib = compute_kv_total_mib_raw(
         o.safe_ctx, s.kv_fmt, s.n_qsa_layers, s.n_head_kv, s.head_dim, s.fp16_sink_tokens, s.fp16_local_win);
     bool stream_kv = false;
-    if (s.kv_policy == KvPlacementPolicy::ForceHostStreamSeparated) {
-        stream_kv = true;
-    } else if (s.kv_policy == KvPlacementPolicy::AutoStreamOnOverflow) {
-        const double vram_if_resident = vram_base_mib + o.vram_gdn_state_mib + o.vram_indexer_mib +
-                                        o.vram_photon_mib + o.vram_drafter_mib + full_kv_mib;
-        stream_kv = (full_kv_mib > autostream_thr_mib) || (vram_if_resident > vram_cap_mib);
+    switch (s.kv_policy) {
+        case KvPlacementPolicy::ForceVramResident:
+            stream_kv = false;
+            break;
+        case KvPlacementPolicy::ForceHostStreamSeparated:
+            stream_kv = true;
+            break;
+        case KvPlacementPolicy::AutoStreamOnOverflow:
+        default: {
+            const double vram_if_resident = vram_base_mib + o.vram_gdn_state_mib + o.vram_indexer_mib +
+                                            o.vram_photon_mib + o.vram_drafter_mib + full_kv_mib;
+            stream_kv = (full_kv_mib > autostream_thr_mib) || (vram_if_resident > vram_cap_mib);
+            break;
+        }
     }
     o.kv_streamed_from_host = stream_kv;
 
@@ -687,11 +698,14 @@ inline Kv1mBudgetPlan plan_qwen4_35b_1m_budget(
     Kv1mBudgetPlan p{};
     detail::populate_common_plan(p, o, kv_fmt, drafter, idx_mode, hw);
     p.ple_fmt                       = ple_fmt;
-    p.vram_dense_workspace_mib      = hw.dense_and_workspace_vram_mib;
+    auto nonneg_val = [](double v) noexcept -> double {
+        return (std::isfinite(v) && v > 0.0) ? v : 0.0;
+    };
+    p.vram_dense_workspace_mib      = nonneg_val(hw.dense_and_workspace_vram_mib);
     p.vram_fixed_total_mib          = o.vram_fixed_total_mib;
     p.vram_expert_budget_mib        = o.vram_item_budget_mib;
     p.total_routed_experts          = total_experts;
-    p.expert_size_mib               = expert_size_mib;
+    p.expert_size_mib               = nonneg_val(expert_size_mib);
     p.vram_resident_experts         = o.vram_resident_items;
     p.host_ram_experts              = o.host_ram_items;
     p.nvme_spill_experts            = o.nvme_spill_items;
@@ -725,10 +739,13 @@ inline Dense27bBudgetPlan plan_qwen4_27b_dense_budget(
 
     Dense27bBudgetPlan p{};
     detail::populate_common_plan(p, o, kv_fmt, drafter, idx_mode, hw);
-    p.vram_workspace_mib      = g.workspace_vram_mib;
+    auto nonneg_val = [](double v) noexcept -> double {
+        return (std::isfinite(v) && v > 0.0) ? v : 0.0;
+    };
+    p.vram_workspace_mib      = nonneg_val(g.workspace_vram_mib);
     p.vram_weights_mib        = o.vram_items_mib;
     p.total_layers            = total_layers;
-    p.layer_size_mib          = layer_size_mib;
+    p.layer_size_mib          = nonneg_val(layer_size_mib);
     p.vram_resident_layers    = o.vram_resident_items;
     p.host_ram_layers         = o.host_ram_items;
     p.nvme_spill_layers       = o.nvme_spill_items;

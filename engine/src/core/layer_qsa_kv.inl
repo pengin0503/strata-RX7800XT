@@ -161,7 +161,13 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
 bool qsa_kv_elastic() { return g_kv_elastic; }
 int64_t qsa_kv_elastic_cells() {
     int64_t cells = std::numeric_limits<int64_t>::max();
-    for (const auto& p : g_pools) cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
+    for (const auto& p : g_pools) {
+        const int64_t ms = pool_slots_mapped(*p);
+        const int64_t mc = (p->page_size > 0 && ms > std::numeric_limits<int64_t>::max() / p->page_size)
+            ? std::numeric_limits<int64_t>::max()
+            : ms * p->page_size;
+        cells = std::min<int64_t>(cells, mc);
+    }
     return cells;
 }
 int64_t qsa_kv_elastic_need(int64_t cells) {
@@ -346,11 +352,21 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
         else if (st.kv_int8) pool->per_slot = {slot_rows * s.head_dim, slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * scale_row};
         else pool->per_slot = {slot_rows * s.head_dim * 2, slot_rows * s.head_dim * 2};
         const uint64_t G = strata::core::vmm_granularity();
+        if (G == 0) {
+            std::fprintf(stderr, "strata: the elastic K/V granularity is zero\n");
+            return 0;
+        }
         pool->off.reserve(pool->per_slot.size());
         uint64_t at = 0;
         for (const uint64_t b : pool->per_slot) {
             pool->off.push_back(at);
-            at += ((uint64_t) p.slots * b + G - 1) / G * G;
+            if (p.slots < 0 || (b > 0 && (uint64_t) p.slots > std::numeric_limits<uint64_t>::max() / b)) return 0;
+            const uint64_t raw_bytes = (uint64_t) p.slots * b;
+            const uint64_t chunks = raw_bytes / G + ((raw_bytes % G != 0) ? 1ull : 0ull);
+            if (chunks > std::numeric_limits<uint64_t>::max() / G) return 0;
+            const uint64_t aligned = chunks * G;
+            if (at > std::numeric_limits<uint64_t>::max() - aligned) return 0;
+            at += aligned;
         }
         pool->n_slots = p.slots;
         pool->page_size = s.page_size;

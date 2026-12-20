@@ -69,6 +69,8 @@ __device__ __forceinline__ float silu_op(float x) {
         if (x <= -88.0f) return 0.0f;
         return __fdividef(x, 1.0f + __expf(-x));
     } else {
+        if (isnan(x)) return x;
+        if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
         return x / (1.0f + expf(-x));
     }
 }
@@ -291,7 +293,7 @@ void native_gr_pre_gated_multi(const float* xn, float* gate, float* mixed,
     constexpr int kMaxGridY = 65535;
     const float scale = 1.0f / float(hc);
     const bool vec4 = (n_embd & 3) == 0 && is_aligned_16_host(xn) && is_aligned_16_host(gate) && is_aligned_16_host(mixed);
-    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+    for (int64_t t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
         const unsigned chunk = unsigned((n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY);
         const std::size_t xg_off = std::size_t(t0) * std::size_t(n_embd) * std::size_t(hc);
         const std::size_t m_off = std::size_t(t0) * std::size_t(n_embd);
@@ -323,13 +325,20 @@ void native_gr_post_multi(const float* residual, const float* block_out, const f
     check_shape(n_embd, hc);
     check_pointer(residual); check_pointer(block_out); check_pointer(inject); check_pointer(output);
     if (n_tok < 1) return;
+    if (r_stride < 0 || b_stride < 0 || i_stride < 0)
+        throw std::invalid_argument("native GR postops require non-negative strides");
+    if (n_tok > 1) {
+        const long long max_stride = std::numeric_limits<long long>::max() / static_cast<long long>(n_tok - 1);
+        if (r_stride > max_stride || b_stride > max_stride || i_stride > max_stride)
+            throw std::invalid_argument("native GR postops stride offset overflows");
+    }
     const bool fast_act = universal_fused_act_enabled();
     auto st = static_cast<cudaStream_t>(stream);
     constexpr int kMaxGridY = 65535;
     const float scale = 1.0f / float(hc);
     const bool vec4 = (n_embd & 3) == 0 && (r_stride % 4 == 0) && (b_stride % 4 == 0) &&
         is_aligned_16_host(residual) && is_aligned_16_host(block_out) && is_aligned_16_host(output);
-    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+    for (int64_t t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
         const unsigned chunk = unsigned((n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY);
         const long long r_off = static_cast<long long>(t0) * r_stride;
         const long long b_off = static_cast<long long>(t0) * b_stride;

@@ -556,8 +556,8 @@ inline CascadeLseMergeResult merge_lse_states_multi(const std::vector<CascadeLse
     for (std::size_t i = 1u; i < states.size(); ++i) {
         CascadeLseMergeResult step = merge_lse_states(acc, states[i]);
         if (!step.ok) return step;
-        acc = std::move(step.state);
-        res = step;
+        acc = step.state;
+        res = std::move(step);
     }
     res.state = std::move(acc);
     res.ok = true;

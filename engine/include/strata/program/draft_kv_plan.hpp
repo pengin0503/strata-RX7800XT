@@ -9,13 +9,20 @@
 // Pure (no GPU, no environment read): generate.cpp passes in what it knows.
 #pragma once
 
+#include <cerrno>
 #include <cstdlib>
 
 namespace strata::program::draft_kv {
 
 /// `STRATA_SPLIT_MTP_BATCH`'s value: any whole number other than 0 turns it on; unset, empty, `0` and text
 /// that is not a number leave it off.
-inline bool split_env_on(const char* value) { return value != nullptr && std::atoi(value) != 0; }
+inline bool split_env_on(const char* value) {
+    if (value == nullptr || value[0] == '\0') return false;
+    char* end = nullptr;
+    errno = 0;
+    const long long n = std::strtoll(value, &end, 10);
+    return end != value && *end == '\0' && errno != ERANGE && n != 0;
+}
 
 struct Plan {
     bool try_batched = false;      ///< call Prefill::draft_kv for this chunk

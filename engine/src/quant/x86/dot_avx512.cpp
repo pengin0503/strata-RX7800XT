@@ -20,8 +20,8 @@
 #define __AVX512VNNI__ 1
 #endif
 
-#if !defined(_MSC_VER) && (!defined(__AVX512VNNI__) || !defined(__AVX512VL__) || !defined(__AVX512BW__))
-#error "dot_avx512.cpp needs AVX-512 BW, VL, and VNNI"
+#if !defined(_MSC_VER) && (!defined(__AVX512VNNI__) || !defined(__AVX512VL__) || !defined(__AVX512BW__) || !defined(__FMA__) || !defined(__F16C__))
+#error "dot_avx512.cpp needs AVX-512 BW, VL, VNNI, FMA, and F16C"
 #endif
 
 // GCC <= 12 <avx512fintrin.h> implements _mm512_undefined_* as `__Y = __Y`, triggering -W(maybe-)uninitialized under -Werror.
@@ -150,14 +150,21 @@ static inline float hsum_float_4(__m128 v) {
 }
 
 static inline __m256i vnni_dot_i8_256(__m256i zero, __m256i qx, __m256i qy) {
-    return _mm256_dpbusd_epi32(zero, _mm256_abs_epi8(qx), _mm256_sign_epi8(qy, qx));
+    // Bias qx into uint8 [0, 255] via XOR 0x80: sum((qx+128)*qy) - sum(128*qy) is exact for all int8 including (-128, -128).
+    const __m256i c80 = _mm256_set1_epi8((char) 0x80);
+    const __m256i ux = _mm256_xor_si256(qx, c80);
+    const __m256i prod = _mm256_dpbusd_epi32(zero, ux, qy);
+    const __m256i bias = _mm256_dpbusd_epi32(zero, c80, qy);
+    return _mm256_sub_epi32(prod, bias);
 }
 
 static inline __m512i vnni_dot_i8_512(__m512i zero, __m512i qx, __m512i qy) {
-    const __m512i ax = _mm512_abs_epi8(qx);
-    const __mmask64 neg = _mm512_movepi8_mask(qx);
-    const __m512i sy = _mm512_mask_sub_epi8(qy, neg, zero, qy);
-    return _mm512_dpbusd_epi32(zero, ax, sy);
+    // Bias qx into uint8 [0, 255] via XOR 0x80: exact in int32 for all int8 including (-128, -128).
+    const __m512i c80 = _mm512_set1_epi8((char) 0x80);
+    const __m512i ux = _mm512_xor_si512(qx, c80);
+    const __m512i prod = _mm512_dpbusd_epi32(zero, ux, qy);
+    const __m512i bias = _mm512_dpbusd_epi32(zero, c80, qy);
+    return _mm512_sub_epi32(prod, bias);
 }
 
 static inline __m256i unpack_k45_scales_mins(const uint8_t* scales) {
@@ -176,7 +183,7 @@ static inline __m256i unpack_k45_scales_mins(const uint8_t* scales) {
 
 static inline __m128i load_q8k_bsums_hadd(const int16_t* bsums) {
     const __m256i q8sums = _mm256_loadu_si256((const __m256i*) bsums);
-    return _mm256_cvtepi32_epi16(_mm256_madd_epi16(q8sums, _mm256_set1_epi16(1)));
+    return _mm256_cvtsepi32_epi16(_mm256_madd_epi16(q8sums, _mm256_set1_epi16(1)));
 }
 
 static inline void load_q8k_qs_zmm4(const int8_t* qs, __m512i out[4]) {

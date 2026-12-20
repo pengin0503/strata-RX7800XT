@@ -69,7 +69,9 @@ inline constexpr uint32_t clamp_zen5_thread_count(uint32_t requested_threads) no
 }
 
 inline constexpr uint32_t align_up_cache_line_floats(uint32_t count) noexcept {
-  return ((count + kZen5CacheLineFloats - 1U) / kZen5CacheLineFloats) * kZen5CacheLineFloats;
+  if (count == 0U) return 0U;
+  if (count > std::numeric_limits<uint32_t>::max() - (kZen5CacheLineFloats - 1U)) return 0U;
+  return (((count - 1U) / kZen5CacheLineFloats) + 1U) * kZen5CacheLineFloats;
 }
 
 inline void zen5_cpu_pause() noexcept {
@@ -192,6 +194,7 @@ class Zen5ColdExpertExecutor {
   }
 
   const Zen5WorkerAccumulator& worker_accumulator(uint32_t worker_id) const noexcept {
+    assert(worker_id < pool_.num_threads());
     return worker_accumulators_[worker_id];
   }
 
@@ -209,16 +212,18 @@ class Zen5ColdExpertExecutor {
     const auto* entry = registry.find(codec_name);
     if (!entry || !entry->dot_row || !matrix_weights || !act || !out) return false;
     if (rows == 0U) return true;
+    const uint64_t default_stride = registry.row_stride_bytes(codec_name, k);
     const uint64_t stride = (row_stride_bytes_override != 0ULL)
                                 ? row_stride_bytes_override
-                                : registry.row_stride_bytes(codec_name, k);
-    if (k > 0U && stride == 0ULL) return false;
+                                : default_stride;
+    if (k > 0U && (stride == 0ULL || (default_stride > 0ULL && stride < default_stride))) return false;
+    if (stride > std::numeric_limits<size_t>::max() / static_cast<size_t>(rows)) return false;
 
     const DotRowFn fn = entry->dot_row;
     const uint64_t act_bytes = static_cast<uint64_t>(k) * sizeof(float);
     const uint32_t tile_rows =
         compute_l3_row_tile(stride, act_bytes, pool_.num_threads(), tiling_);
-    const uint32_t num_tiles = (rows + tile_rows - 1U) / tile_rows;
+    const uint32_t num_tiles = ((rows - 1U) / tile_rows) + 1U;
     const uint32_t pf_dist = tiling_.prefetch_distance_rows;
     const size_t stride_sz = static_cast<size_t>(stride);
     const bool use_nt_store = (static_cast<size_t>(rows) >= kZen5NonTemporalStoreMinFloats) &&
@@ -276,6 +281,20 @@ class Zen5ColdExpertExecutor {
     if (!x_latent || !y_latent_accum || dims.latent_dim == 0U || dims.hidden_dim == 0U) {
       return false;
     }
+    {
+      const size_t latent_bytes = static_cast<size_t>(dims.latent_dim) * sizeof(float);
+      const uintptr_t x_beg = reinterpret_cast<uintptr_t>(x_latent);
+      const uintptr_t y_beg = reinterpret_cast<uintptr_t>(y_latent_accum);
+      if (latent_bytes > std::numeric_limits<uintptr_t>::max() - x_beg ||
+          latent_bytes > std::numeric_limits<uintptr_t>::max() - y_beg) {
+        return false;
+      }
+      const uintptr_t x_end = x_beg + latent_bytes;
+      const uintptr_t y_end = y_beg + latent_bytes;
+      if (!(y_end <= x_beg || x_end <= y_beg)) {
+        return false;
+      }
+    }
     if (zero_init_output) {
       std::fill_n(y_latent_accum, dims.latent_dim, 0.0f);
     }
@@ -311,6 +330,10 @@ class Zen5ColdExpertExecutor {
       const uint64_t down_s =
           (ew.down_row_stride_bytes != 0ULL) ? ew.down_row_stride_bytes : default_down_stride;
       if (up_s == 0ULL || down_s == 0ULL) return false;
+      if ((default_up_stride > 0ULL && up_s < default_up_stride) ||
+          (default_down_stride > 0ULL && down_s < default_down_stride)) {
+        return false;
+      }
 
       max_up_stride = std::max(max_up_stride, up_s);
       max_down_stride = std::max(max_down_stride, down_s);
@@ -326,6 +349,11 @@ class Zen5ColdExpertExecutor {
     // Allocate cache-line-padded per-expert scratch buffers (reused across dispatches).
     const uint32_t hidden_stride = align_up_cache_line_floats(dims.hidden_dim);
     const uint32_t latent_stride = align_up_cache_line_floats(dims.latent_dim);
+    if (hidden_stride < dims.hidden_dim || latent_stride < dims.latent_dim ||
+        static_cast<size_t>(hidden_stride) > std::numeric_limits<size_t>::max() / static_cast<size_t>(num_active) ||
+        static_cast<size_t>(latent_stride) > std::numeric_limits<size_t>::max() / static_cast<size_t>(num_active)) {
+      return false;
+    }
     const size_t needed_hidden =
         static_cast<size_t>(num_active) * static_cast<size_t>(hidden_stride);
     const size_t needed_out =
@@ -346,7 +374,8 @@ class Zen5ColdExpertExecutor {
       const uint64_t up_act_bytes = static_cast<uint64_t>(dims.latent_dim) * sizeof(float);
       const uint32_t up_tile_rows =
           compute_l3_row_tile(max_up_stride, up_act_bytes, pool_.num_threads(), tiling_);
-      const uint32_t tiles_per_expert = (dims.hidden_dim + up_tile_rows - 1U) / up_tile_rows;
+      const uint32_t tiles_per_expert = ((dims.hidden_dim - 1U) / up_tile_rows) + 1U;
+      if (tiles_per_expert > std::numeric_limits<uint32_t>::max() / num_active) return false;
       const uint32_t total_tiles = num_active * tiles_per_expert;
 
       pool_.parallel_for_static(total_tiles, [&](uint32_t tile_begin, uint32_t tile_end) {
@@ -377,7 +406,8 @@ class Zen5ColdExpertExecutor {
       const uint64_t down_act_bytes = static_cast<uint64_t>(dims.hidden_dim) * sizeof(float);
       const uint32_t down_tile_rows =
           compute_l3_row_tile(max_down_stride, down_act_bytes, pool_.num_threads(), tiling_);
-      const uint32_t tiles_per_expert = (dims.latent_dim + down_tile_rows - 1U) / down_tile_rows;
+      const uint32_t tiles_per_expert = ((dims.latent_dim - 1U) / down_tile_rows) + 1U;
+      if (tiles_per_expert > std::numeric_limits<uint32_t>::max() / num_active) return false;
       const uint32_t total_tiles = num_active * tiles_per_expert;
 
       pool_.parallel_for_static(total_tiles, [&](uint32_t tile_begin, uint32_t tile_end) {
@@ -409,7 +439,7 @@ class Zen5ColdExpertExecutor {
     // Uses per-worker alignas(64) tile accumulators and non-temporal streaming stores on
     // large outputs -> zero false sharing and exact bit-identical IEEE-754 results (Delta-KLD = 0.0).
     const uint32_t reduce_tile = Zen5WorkerAccumulator::kTileFloats; // 64 floats (256 B) per tile
-    const uint32_t num_reduce_tiles = (dims.latent_dim + reduce_tile - 1U) / reduce_tile;
+    const uint32_t num_reduce_tiles = ((dims.latent_dim - 1U) / reduce_tile) + 1U;
     const bool use_nt_store =
         (static_cast<size_t>(dims.latent_dim) >= kZen5NonTemporalStoreMinFloats) &&
         ((reinterpret_cast<uintptr_t>(y_latent_accum) & (kZen5CacheLineBytes - 1U)) == 0U);
@@ -423,7 +453,7 @@ class Zen5ColdExpertExecutor {
             const uint32_t count = i_end - i_begin;
             for (uint32_t c = 0U; c < count; ++c) {
               const uint32_t i = i_begin + c;
-              float acc = y_latent_accum[i];
+              float acc = sanitize_finite_f32(y_latent_accum[i]);
               for (uint32_t e = 0; e < num_active; ++e) {
                 const float route_w = active_experts_[e].route_weight;
                 const float expert_val =

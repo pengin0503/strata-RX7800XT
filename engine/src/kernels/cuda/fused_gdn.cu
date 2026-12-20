@@ -213,7 +213,7 @@ inline void check_cuda(const char* tag) {
 
 void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, void* stream) {
-    if (!history || !qkv || !conv_w || !h || channels <= 0 || channels % S != 0 || qk_heads < 0 || qk_heads > channels / S) {
+    if (!history || !qkv || !conv_w || !h || (reinterpret_cast<std::uintptr_t>(conv_w) & 15u) != 0u || channels <= 0 || channels % S != 0 || qk_heads < 0 || qk_heads > channels / S) {
         std::fprintf(stderr, "fused_gdn_conv_l2: invalid arguments\n");
         std::exit(1);
     }
@@ -223,7 +223,7 @@ void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, fl
 
 void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, void* stream) {
-    if (!x || !w_alpha || !w_beta || !dt || !ssm_a || !gate || !beta || n_embd % 8 != 0 || h_v <= 0) {
+    if (!x || !w_alpha || !w_beta || !dt || !ssm_a || !gate || !beta || n_embd <= 0 || n_embd % 8 != 0 || h_v <= 0 || ((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(w_alpha) | reinterpret_cast<std::uintptr_t>(w_beta)) & 15u) != 0u) {
         std::fprintf(stderr, "fused_gdn_ab: invalid arguments\n");
         std::exit(1);
     }
@@ -679,7 +679,7 @@ namespace {
 template <bool SILU>
 void step_norm(float* state, const float* q, const float* k, const float* v, const float* gate, const float* beta,
                const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream) {
-    if (!state || !q || !k || !v || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v <= 0 || h_v % h_k) {
+    if (!state || !q || !k || !v || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v <= 0 || h_v % h_k || ((reinterpret_cast<std::uintptr_t>(q) | reinterpret_cast<std::uintptr_t>(k)) & 15u) != 0u) {
         std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
         std::exit(1);
     }

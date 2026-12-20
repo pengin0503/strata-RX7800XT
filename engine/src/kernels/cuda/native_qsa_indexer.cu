@@ -262,7 +262,9 @@ void validate_indexer_params(void* stream, const QsaShapes& s, int64_t max_cells
 void validate_indexer_spans(const float* raw, const int32_t* pos_dev, int pos_stride, int n_steps,
                             const float* gamma, const float* tail, const float* dead, const float* pooled,
                             const int32_t* block_pos, int64_t max_cells) {
-    const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * std::size_t(pos_stride) + 1) * 4;
+    if (n_steps > 1 && pos_stride < 0)
+        throw std::invalid_argument("native QSA indexer: negative pos_stride");
+    const std::size_t pos_span = (n_steps == 1 || pos_stride == 0) ? 4 : (std::size_t(n_steps - 1) * std::size_t(pos_stride) + 1) * 4;
     const Span spans[7] = {
         {raw, std::size_t(n_steps) * D * 4}, {pos_dev, pos_span}, {gamma, D * 4},
         {tail, (R - 1) * D * 4}, {dead, D * 4}, {pooled, std::size_t(max_cells / R + 1) * D * 4}, {block_pos, 4}};
@@ -328,14 +330,22 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& s,
                                             int64_t max_cells, const RopeScaling& scaling, void* stream) {
     if (n_steps <= 0 || n_layers <= 0) return;
-    if (n_layers > QsaIndexerLayers::kMax)
+    if (n_layers > QsaIndexerLayers::kMax || raw_stride < 0 || !raw0)
         throw std::invalid_argument("native QSA indexer (layers): bad geometry, layer count or parameters");
     validate_indexer_params(stream, s, max_cells, pos_base, epsilon, scaling,
         "native QSA indexer (layers): bad geometry, layer count or parameters");
-    for (int i = 0; i < n_layers; ++i)
+    for (int i = 0; i < n_layers; ++i) {
         validate_indexer_spans(raw0 + std::size_t(i) * std::size_t(raw_stride), relative_pos_device, pos_stride,
                                n_steps, layers.gamma[i], layers.tail[i], layers.dead[i], layers.pooled[i],
                                layers.block_pos[i], max_cells);
+        if (layers.tail_src[i] != nullptr) {
+            const Span src_span{layers.tail_src[i], (R - 1) * D * 4};
+            const Span dst_span{layers.tail[i], (R - 1) * D * 4};
+            validate(src_span);
+            if (layers.tail_src[i] != layers.tail[i] && overlaps(src_span, dst_span))
+                throw std::invalid_argument("native QSA indexer (layers): tail_src overlaps tail");
+        }
+    }
     const auto ctx = make_rope_ctx(scaling, stream);
     STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, append_layers, n_layers, THREADS, ctx.st, raw0, (long long) raw_stride,
         relative_pos_device, pos_stride, n_steps, pos_base, epsilon, layers, int(max_cells), ctx.theta_scale,
@@ -384,10 +394,12 @@ bool native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
 #else
     (void) swift_wave;
 #endif
-    if (p0 == 0)
+    if (p0 == 0) {
         STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, append_first, 1, THREADS, ctx.st, raw, gamma, epsilon, b.dead, b.pooled,
             ctx.theta_scale, ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor,
             ctx.k.attn_factor, ctx.mtab, ctx.rt);
+        check_cuda_launch();
+    }
 #if defined(__HIPCC__) && defined(__linux__)
     int mode = -1;
     const char* opt = std::getenv("STRATA_PF_QSA_INDEX_TAIL");
@@ -418,10 +430,12 @@ bool native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
 #else
     (void) layer;
 #endif
-    if (hi >= first)
+    if (hi >= first) {
         STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, append_blocks, unsigned(hi - first + 1), THREADS, ctx.st, raw, p0, pos_base,
             gamma, epsilon, b.tail, b.dead, b.pooled, b.block_pos, first, hi, ctx.theta_scale, ctx.k.freq_scale,
             ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor, ctx.mtab, ctx.rt, QsaTailWritePlan{});
+        check_cuda_launch();
+    }
     append_tail<<<R - 1, D, 0, ctx.st>>>(raw, n, p0, b.tail);
     check_cuda_launch();
 #if defined(__HIPCC__) && defined(__linux__)

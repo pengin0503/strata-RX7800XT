@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -68,11 +69,20 @@ inline int swift_spec_depth_cap(bool is_rx7800xt_partial_residency,
     if (const char* env_max = std::getenv("STRATA_SWIFT_DYN_SPEC_MAX_K");
         env_max != nullptr && env_max[0] != '\0') {
         char* end = nullptr;
+        const int saved_errno = errno;
+        errno = 0;
         const long long parsed = std::strtoll(env_max, &end, 10);
-        if (end != env_max && *end == '\0' &&
-            parsed >= static_cast<long long>(std::numeric_limits<int>::min()) &&
-            parsed <= static_cast<long long>(std::numeric_limits<int>::max())) {
-            cap = clamp_swift_spec_depth(static_cast<int>(parsed));
+        const int parse_errno = errno;
+        errno = saved_errno;
+        if (end != env_max && *end == '\0') {
+            if (parse_errno == ERANGE) {
+                cap = (parsed == std::numeric_limits<long long>::min())
+                    ? kSwiftDynSpecMinDepth
+                    : kSwiftDynSpecMaxDepth;
+            } else if (parsed >= static_cast<long long>(std::numeric_limits<int>::min()) &&
+                       parsed <= static_cast<long long>(std::numeric_limits<int>::max())) {
+                cap = clamp_swift_spec_depth(static_cast<int>(parsed));
+            }
         }
     }
 

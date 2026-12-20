@@ -442,8 +442,14 @@ inline hipError_t launch_nemochonk_moe_router_top10_gfx1101(
     return hipErrorInvalidValue;
   }
 
+  const uint64_t blocks =
+      (static_cast<uint64_t>(num_tokens) + static_cast<uint64_t>(kRouterWavesPerBlock) - 1ull) /
+      static_cast<uint64_t>(kRouterWavesPerBlock);
+  if (blocks > 0x7FFFFFFFull) {
+    return hipErrorInvalidConfiguration;
+  }
   const dim3 block(kRouterThreadsPerBlock, 1u, 1u);
-  const dim3 grid((num_tokens + kRouterWavesPerBlock - 1u) / kRouterWavesPerBlock, 1u, 1u);
+  const dim3 grid(static_cast<uint32_t>(blocks), 1u, 1u);
   hipLaunchKernelGGL(nemochonk_moe_router_top10_gfx1101_kernel,
                      grid,
                      block,

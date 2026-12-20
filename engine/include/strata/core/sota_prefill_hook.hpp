@@ -68,8 +68,7 @@ inline bool is_env_char_or_unset(const char* name, char expected) noexcept {
 }
 
 inline bool is_explicit_zero(const char* name) noexcept {
-    const char* v = opt::detail::read_env_cstr(name);
-    return v != nullptr && v[0] == '0' && v[1] == '\0';
+    return sota_common::env_flag_explicitly_disabled(name);
 }
 
 struct PrefillInvariantStatus {
@@ -277,7 +276,10 @@ static_assert(std::is_trivially_copyable_v<SotaPrefillChunkPlan>,
     plan.fp8_rejected = inv.fp8_viol;
     plan.hc_q8_rejected = inv.hc_q8_viol;
     plan.ssd_spill_rejected = inv.ssd_viol;
-    if (inv.ssd_viol) plan.zero_ssd_pass_enforced = false;
+    if (inv.ssd_viol) {
+        plan.zero_ssd_pass_enforced = false;
+        plan.ssd_spill_bytes = input.ssd_spill_bytes;
+    }
 
     const SotaPrefillEffectiveFlags flags = sota_prefill_read_effective_flags();
     if (!flags.any_active() || !inv.ok) return plan;
@@ -287,7 +289,7 @@ static_assert(std::is_trivially_copyable_v<SotaPrefillChunkPlan>,
         const std::uint32_t hw_safe_vram_cap =
             sota_prefill_hook_detail::default_safe_vram_cap_mib(input.target_arch);
         const std::uint32_t vram_cap =
-            (input.vram_cap_mib > 0u) ? std::min(input.vram_cap_mib, hw_safe_vram_cap) : hw_safe_vram_cap;
+            (input.vram_cap_mib > 0u) ? (std::min)(input.vram_cap_mib, hw_safe_vram_cap) : hw_safe_vram_cap;
         const std::uint32_t aligned_budget = align_token_budget_to_tile(
             (input.requested_token_budget > 0u) ? input.requested_token_budget : kChunkedPrefillDefaultBudget,
             kChunkedPrefillWmmaTile);
@@ -314,25 +316,26 @@ static_assert(std::is_trivially_copyable_v<SotaPrefillChunkPlan>,
                 bool matched_req = false;
                 for (const ScheduledSlice& sl : step.prefill_slices) {
                     if (sl.request_id == input.request_id) {
-                        req_chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        req_chunk = static_cast<std::uint32_t>((std::min<std::uint64_t>)(
                             sota_common::saturating_add_u64(req_chunk, sl.num_tokens),
                             (std::numeric_limits<std::uint32_t>::max)()));
                         req_finished = req_finished || sl.finishes_prefill;
                         matched_req = true;
                     }
                 }
-                plan.planned_chunk_tokens = matched_req ? req_chunk : step.prefill_tokens_scheduled;
-                plan.finishes_prefill =
-                    matched_req ? req_finished : ((remaining > 0u) && (step.prefill_tokens_scheduled >= remaining));
+                plan.planned_chunk_tokens = matched_req ? req_chunk : 0u;
+                plan.finishes_prefill = matched_req ? req_finished : false;
             } catch (...) {
                 plan.chunked_prefill_active = false;
+                plan.effective_token_budget = 0u;
+                plan.vram_headroom_mib = 0u;
             }
         } else {
             const std::uint32_t headroom =
                 (vram_cap > input.vram_used_mib) ? (vram_cap - input.vram_used_mib) : 0u;
             plan.vram_headroom_mib = headroom;
             const std::uint32_t floor_mib = input.vram_safety_floor_mib;
-            const std::uint32_t soft_mib = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            const std::uint32_t soft_mib = static_cast<std::uint32_t>((std::min<std::uint64_t>)(
                 sota_common::saturating_mul_u64(floor_mib, 2ULL),
                 (std::numeric_limits<std::uint32_t>::max)()));
             const std::uint32_t avail_after_decode =
@@ -350,8 +353,8 @@ static_assert(std::is_trivially_copyable_v<SotaPrefillChunkPlan>,
                     const auto scaled = static_cast<std::uint32_t>(
                         std::floor(static_cast<double>(avail_after_decode) * ratio));
                     const std::uint32_t min_quantum =
-                        std::min<std::uint32_t>(kChunkedPrefillWmmaTile, avail_after_decode);
-                    vram_cap_tokens = std::min(avail_after_decode, std::max(scaled, min_quantum));
+                        (std::min<std::uint32_t>)(kChunkedPrefillWmmaTile, avail_after_decode);
+                    vram_cap_tokens = (std::min)(avail_after_decode, (std::max)(scaled, min_quantum));
                 }
                 if (!std::isfinite(input.kv_mib_per_token) || input.kv_mib_per_token < 0.0 ||
                     std::fpclassify(input.kv_mib_per_token) == FP_SUBNORMAL) {
@@ -368,7 +371,7 @@ static_assert(std::is_trivially_copyable_v<SotaPrefillChunkPlan>,
                     }
                 }
             }
-            plan.planned_chunk_tokens = std::min(remaining, vram_cap_tokens);
+            plan.planned_chunk_tokens = (std::min)(remaining, vram_cap_tokens);
             plan.finishes_prefill = (remaining > 0u) && (plan.planned_chunk_tokens >= remaining);
         }
     }
@@ -436,7 +439,7 @@ static_assert(std::is_trivially_copyable_v<SotaPrefillChunkPlan>,
         const std::uint64_t m_rows =
             (plan.planned_chunk_tokens > 0u)
                 ? static_cast<std::uint64_t>(plan.planned_chunk_tokens)
-                : static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, input.active_decode_tokens));
+                : static_cast<std::uint64_t>((std::max<std::uint32_t>)(1u, input.active_decode_tokens));
         const WmmaDispatchPlan wplan = plan_wmma_dispatch(
             m_rows, input.gemm_n, input.gemm_k, sota_prefill_hook_detail::to_wmma_arch(input.target_arch),
             input.wmma_dtype);
@@ -462,8 +465,9 @@ inline bool sota_prefill_emit_telemetry_once(
     const char* tag = "prefill",
     const SotaPrefillChunkPlan* plan_ptr = nullptr,
     std::FILE* out = stderr) noexcept {
+    if (out == nullptr) return false;
     auto& emitted = sota_prefill_hook_detail::telemetry_emitted_flag();
-    if (emitted.load(std::memory_order_relaxed) || !sota_prefill_hook_active()) return false;
+    if (emitted.load(std::memory_order_acquire) || !sota_prefill_hook_active()) return false;
     bool expected = false;
     if (!emitted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return false;
 

@@ -7,6 +7,8 @@
 #ifndef STRATA_PREFILL_ENV_CONFIG_HPP
 #define STRATA_PREFILL_ENV_CONFIG_HPP
 
+#include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -177,8 +179,11 @@ inline bool ple_preissue_on() {
 inline int64_t ple_warm_chunk() {
     const char* v = raw("STRATA_PLE_WARM_CHUNK");
     if (v == nullptr || v[0] == '\0' || is_false_token(v)) return 0;
-    const int64_t n = static_cast<int64_t>(std::strtoll(v, nullptr, 10));
-    return n > 0 ? n : 0;
+    errno = 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || errno == ERANGE || parsed <= 0) return 0;
+    return static_cast<int64_t>(parsed);
 }
 
 // ---- Streamed MoE issuer & fused-batch release flags (all dynamically read) ----
@@ -214,8 +219,11 @@ inline bool prefill_copy_wait_dedupe(bool routed_stream_requested) {
 inline int pf_batch_override() {
     const char* v = raw("STRATA_PF_BATCH");
     if (v == nullptr || v[0] == '\0' || is_false_token(v)) return 0;
-    const int n = static_cast<int>(std::strtol(v, nullptr, 10));
-    return n > 0 ? n : 0;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || errno == ERANGE || parsed <= 0 || parsed > INT_MAX) return 0;
+    return static_cast<int>(parsed);
 }
 
 inline bool pf_step_sync() {
@@ -334,17 +342,32 @@ inline bool dump_moe_layer_all() {
 
 inline int dump_moe_layer_index() {
     const char* e = dump_moe_layer_raw();
-    return e != nullptr ? static_cast<int>(std::strtol(e, nullptr, 10)) : 0;
+    if (e == nullptr || e[0] == '\0') return 0;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(e, &end, 10);
+    if (end == e || errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX) return 0;
+    return static_cast<int>(parsed);
 }
 
 inline long long qsa_dump_last() {
     const char* e = raw("STRATA_QSA_DUMP_LAST");
-    return e != nullptr ? std::strtoll(e, nullptr, 10) : 4096LL;
+    if (e == nullptr || e[0] == '\0') return 4096LL;
+    errno = 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(e, &end, 10);
+    if (end == e || errno == ERANGE) return 4096LL;
+    return parsed;
 }
 
 inline int qsa_dump_layer() {
     const char* e = raw("STRATA_QSA_DUMP_LAYER");
-    return e != nullptr ? static_cast<int>(std::strtol(e, nullptr, 10)) : -1;
+    if (e == nullptr || e[0] == '\0') return -1;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(e, &end, 10);
+    if (end == e || errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX) return -1;
+    return static_cast<int>(parsed);
 }
 
 // ---- Per-run thread-local env snapshot for hot GEMM / prefill dispatch ----
@@ -372,12 +395,20 @@ struct RunEnvSnapshot {
 
 inline int parse_int_or_zero(const char* v) {
     if (v == nullptr || v[0] == '\0') return 0;
-    return static_cast<int>(std::strtol(v, nullptr, 10));
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX) return 0;
+    return static_cast<int>(parsed);
 }
 
 inline int64_t parse_i64_or_zero(const char* v) {
     if (v == nullptr || v[0] == '\0') return 0;
-    return static_cast<int64_t>(std::strtoll(v, nullptr, 10));
+    errno = 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || errno == ERANGE) return 0;
+    return static_cast<int64_t>(parsed);
 }
 
 inline bool env_bool_default_off(const char* name) {

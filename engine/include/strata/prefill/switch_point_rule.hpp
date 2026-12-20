@@ -41,8 +41,8 @@ struct Constants {
 
 /// Share of the non-resident experts no token of a chunk of T tokens routes to.
 inline double uncovered(int64_t T, const Constants& k) {
-    if (T <= 0) return 1.0;
-    return std::min(1.0, std::pow((double) T / k.t0, -k.gamma));
+    if (T <= 0 || !std::isfinite(k.t0) || !(k.t0 > 0.0) || !std::isfinite(k.gamma)) return 1.0;
+    return (std::min)(1.0, std::pow((double) T / k.t0, -k.gamma));
 }
 
 /// Milliseconds the staged walk saves over the streamed walk for a chunk of T tokens on a card with X non-resident experts (negative: it costs).
@@ -70,7 +70,7 @@ struct Card {
     double link_gbps = 12.2;   // the start-up host-to-device probe, GB/s
     int sm = 84;               // multiprocessor count
 };
-inline bool card_known(const Card& c) { return c.blob_mb > 0.0 && c.link_gbps > 0.0 && c.sm > 0; }
+inline bool card_known(const Card& c) { return std::isfinite(c.blob_mb) && c.blob_mb > 0.0 && std::isfinite(c.link_gbps) && c.link_gbps > 0.0 && c.sm > 0; }
 inline Constants constants_for(const Card& c) {
     Constants k;
     const double copy = (c.blob_mb / c.link_gbps) / (3.19 / 12.2);
@@ -83,7 +83,7 @@ inline Constants constants_for(const Card& c) {
 inline int64_t floor_for_card(int64_t resident_slots, int64_t total_pairs, const Card& c) {
     if (!card_known(c)) return kFloorDefault;
     const int64_t first = floor_for(resident_slots, total_pairs, constants_for(c));
-    return std::max<int64_t>(kFloorDefault, first - kGrid);
+    return (std::max<int64_t>)(kFloorDefault, first - kGrid);
 }
 /// With the share on, the staged walk's limit is the floor times this ratio. Measured share-on break-even / share-off crossing: RTX A4000 2.9K / 1.93K = 1.50, RTX A6000 6.19K / 4.18K = 1.48,
 /// R9700 2.5K / 1.5K = 1.67 (not covered by this rule). Against this rule's own floors as the engine printed them (A6000 3,584, A4000 2,048) the same break-evens are 1.73 and 1.42, so no single ratio
@@ -93,7 +93,9 @@ inline constexpr double kShareRatio = 1.6;
 /// The share's limit for a card whose floor moved: floor x kShareRatio on the grid; 0 (the share's own default stays) when the floor is the default.
 inline int64_t share_limit_for(int64_t floor) {
     if (floor <= kFloorDefault) return 0;
-    return std::min<int64_t>(2 * kFloorMax, ((int64_t) ((double) floor * kShareRatio) / kGrid) * kGrid);
+    const double scaled = (double) floor * kShareRatio;
+    if (!std::isfinite(scaled) || scaled >= (double) (2 * kFloorMax)) return 2 * kFloorMax;
+    return (std::min<int64_t>)(2 * kFloorMax, ((int64_t) scaled / kGrid) * kGrid);
 }
 
 // ---- the class the rule is on for by default ----

@@ -108,17 +108,23 @@ __global__ void __launch_bounds__(256) nibx_gu_kernel(const unsigned long long* 
     }
 }
 
-int g_nibx_occ = 0;   // the last attribute query's resident blocks per SM
+std::atomic<int> g_nibx_occ{0};   // the last attribute query's resident blocks per SM
 
 template<int TG, int RB>
 void nibx_launch_one(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                      const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, float* gate, float* up,
                      cudaFuncAttributes* attr) {
     if (attr) {
-        cudaFuncGetAttributes(attr, nibx_gu_kernel<TG, RB>);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&g_nibx_occ, nibx_gu_kernel<TG, RB>, 256, 0);
+        if (cudaFuncGetAttributes(attr, nibx_gu_kernel<TG, RB>) != cudaSuccess) (void) cudaGetLastError();
+        int occ = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, nibx_gu_kernel<TG, RB>, 256, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            occ = 0;
+        }
+        g_nibx_occ.store(occ, std::memory_order_relaxed);
         return;
     }
+    if (grid.y == 0) return;
     nibx_gu_kernel<TG, RB><<<dim3(80 / RB, grid.y), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, gate, up);
 }
 

@@ -17,6 +17,7 @@ namespace strata::kernels::cpu::detail {
 inline bool set_thread_group_affinity(int core, int worker) {
     if (core < 0) return false;
     GROUP_AFFINITY target{};
+    if ((core & 63) >= (int) (sizeof(KAFFINITY) * 8)) return false;
     target.Group = (WORD) (core / 64);
     target.Mask = KAFFINITY(1) << (core & 63);
     if (SetThreadGroupAffinity(GetCurrentThread(), &target, nullptr)) return true;
@@ -38,6 +39,7 @@ inline bool get_thread_cpu_sets(std::vector<ULONG>& ids) {
 
 // CPU Set IDs are opaque: find the entry by both group and group-relative processor number.
 inline bool cpu_set_for_core(int core, ULONG& id) {
+    if (core < 0) { SetLastError(ERROR_INVALID_PARAMETER); return false; }
     ULONG bytes = 0;
     if (!GetSystemCpuSetInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0) &&
         GetLastError() != ERROR_INSUFFICIENT_BUFFER) return false;

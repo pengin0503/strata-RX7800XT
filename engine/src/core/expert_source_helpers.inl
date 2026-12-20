@@ -48,14 +48,17 @@ bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s
     if (!sample(available)) return false;
     if (!(max_wait_s > 0.0) || !(step_s > 0.0) || !std::isfinite(max_wait_s) || !std::isfinite(step_s))
         return available >= need;
+    const double safe_note_s = (std::isfinite(note_s) && note_s > 0.0) ? note_s : step_s;
     double next_note = 0.0;
     while (available < need && waited < max_wait_s) {
         if (progress && waited >= next_note) {
             progress(waited, available);
-            next_note = waited + note_s;
+            next_note = waited + safe_note_s;
         }
         sleep(step_s);
-        waited += step_s;
+        const double next_waited = waited + step_s;
+        if (next_waited <= waited) { waited = max_wait_s; break; }
+        waited = next_waited;
         if (!sample(available)) return false;
     }
     return available >= need;
@@ -360,6 +363,7 @@ namespace {
 #if defined(__linux__)
 bool parse_cgroup_memory_stat_text(const std::string& text, uint64_t current,
                                    detail::CgroupMemoryStat& stat) {
+    detail::CgroupMemoryStat parsed{};
     bool inactive_file = false, file_dirty = false, file_writeback = false, file = false;
     const char* cur = text.data();
     const char* const end = cur + text.size();
@@ -385,25 +389,26 @@ bool parse_cgroup_memory_stat_text(const std::string& text, uint64_t current,
         if (klen == 13 && std::memcmp(kstart, "inactive_file", 13) == 0) {
             if (inactive_file) return false;
             inactive_file = true;
-            stat.inactive_file = (uint64_t) value;
+            parsed.inactive_file = (uint64_t) value;
         } else if (klen == 10 && std::memcmp(kstart, "file_dirty", 10) == 0) {
             if (file_dirty) return false;
             file_dirty = true;
-            stat.file_dirty = (uint64_t) value;
+            parsed.file_dirty = (uint64_t) value;
         } else if (klen == 14 && std::memcmp(kstart, "file_writeback", 14) == 0) {
             if (file_writeback) return false;
             file_writeback = true;
-            stat.file_writeback = (uint64_t) value;
+            parsed.file_writeback = (uint64_t) value;
         } else if (klen == 4 && std::memcmp(kstart, "file", 4) == 0) {   // 149: optional (every v2 kernel has it); 0 = inactive_file alone
             if (file) return false;
             file = true;
-            stat.file = (uint64_t) value;
+            parsed.file = (uint64_t) value;
         }
         cur = nl ? nl + 1 : end;
     }
     if (!inactive_file || !file_dirty || !file_writeback) return false;
-    stat.current = current;
-    stat.valid = true;
+    parsed.current = current;
+    parsed.valid = true;
+    stat = parsed;
     return true;
 }
 
@@ -546,18 +551,26 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
         // Vast's containers): the root is the v1 tree, it has no cgroup.controllers, and the "0::" path is not in it.
         // That line is no v2 limit then; the v1 branch below reads the memory controller.  (Before, this returned false
         // and --resident-budget-gib was ignored: "cannot determine available memory".)
-        if (!std::filesystem::exists(root / "cgroup.controllers")) continue;
+        auto is_under_root = [](const std::string& p, const std::string& r) -> bool {
+            if (p == r) return true;
+            if (p.size() <= r.size() || p.rfind(r, 0) != 0) return false;
+            return !r.empty() && (r.back() == '/' || p[r.size()] == '/');
+        };
+        std::error_code fs_ec;
+        if (!std::filesystem::exists(root / "cgroup.controllers", fs_ec) || fs_ec) continue;
         auto path = (root / line.substr(4)).lexically_normal();
-        if (path.string().rfind(root_str, 0) != 0) { m.why = "the process's cgroup path leaves the cgroup mount"; return false; }
+        if (!is_under_root(path.string(), root_str)) { m.why = "the process's cgroup path leaves the cgroup mount"; return false; }
         // #5196: a process whose "0::" path is not in this mount (a container without a cgroup namespace of its own: its
         // /proc/self/cgroup names the host's path, while /sys/fs/cgroup is its own group) - the mount's root is that group.
         // On a real v2 host the root has no memory.max and imposes nothing, so MemAvailable alone applies then.
-        if (!std::filesystem::is_directory(path)) path = root;
+        fs_ec.clear();
+        if (!std::filesystem::is_directory(path, fs_ec) || fs_ec) path = root;
         v2 = true;
-        while (path.string().rfind(root_str, 0) == 0) {
+        while (is_under_root(path.string(), root_str)) {
             // A group without a memory.max has no memory controller (it is not in its parent's subtree_control) and no limit
             // of its own; its parents are read.  (Before: "cannot determine available memory" on such a host, with free RAM.)
-            if (!std::filesystem::exists(path / "memory.max")) {
+            fs_ec.clear();
+            if (!std::filesystem::exists(path / "memory.max", fs_ec) || fs_ec) {
                 if (path == root) break;
                 path = path.parent_path();
                 continue;
@@ -595,8 +608,13 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
         // visible (no mount in this namespace) is skipped - MemAvailable alone, as with no cgroup at all.
         const std::filesystem::path mroot = root / "memory";
         const std::string mroot_str = mroot.string();
+        auto is_under_mroot = [&](const std::string& p) -> bool {
+            if (p == mroot_str) return true;
+            if (p.size() <= mroot_str.size() || p.rfind(mroot_str, 0) != 0) return false;
+            return !mroot_str.empty() && (mroot_str.back() == '/' || p[mroot_str.size()] == '/');
+        };
         auto path = (mroot / v1_path.substr(v1_path.rfind('/', 0) == 0 ? 1 : 0)).lexically_normal();
-        while (path.string().rfind(mroot_str, 0) == 0) {
+        while (is_under_mroot(path.string())) {
             std::ifstream limit_file(path / "memory.limit_in_bytes"), usage_file(path / "memory.usage_in_bytes");
             uint64_t cap = 0, usage = 0;
             if (limit_file >> cap && usage_file >> usage && cap < (1ull << 62)) {
@@ -607,12 +625,14 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
                 stat_text.reserve(2048);
                 if (std::FILE* sf = std::fopen((path / "memory.stat").string().c_str(), "rb")) {
                     char sbuf[4096];
+                    bool read_err = false;
                     for (;;) {
                         const size_t sn = std::fread(sbuf, 1, sizeof sbuf, sf);
                         if (sn > 0) stat_text.append(sbuf, sn);
-                        if (sn < sizeof sbuf) break;
+                        if (sn < sizeof sbuf) { read_err = std::ferror(sf) != 0; break; }
                     }
                     std::fclose(sf);
+                    if (read_err) stat_text.clear();
                 }
                 bytes = std::min(bytes, strata::core::arena_cgroup_room_v1(cap, usage, stat_text, inactive_only).room);
                 m.cgroup_limit = std::min(m.cgroup_limit, cap);
@@ -765,7 +785,13 @@ struct NumaComplementPlacement {
         if (!plan.on || plan.test) return;
         free_before = node_free();
         const char* why = nullptr;
-        if (role_bytes.size() != 3 * blob_bytes.size()) why = "this pack has no per-role byte sizes (not a GGUF-mapped native pack)";
+        if (n_expert <= 0) why = "invalid expert count for NUMA placement";
+        else if (blob_bytes.size() > (std::numeric_limits<size_t>::max)() / 3 ||
+                 role_bytes.size() != 3 * blob_bytes.size())
+            why = "this pack has no per-role byte sizes (not a GGUF-mapped native pack)";
+        else if (blob_bytes.size() > (std::numeric_limits<size_t>::max)() / (size_t) n_expert ||
+                 offsets.size() != blob_bytes.size() * (size_t) n_expert)
+            why = "complement offsets size does not match layer/expert geometry";
         for (size_t l = 0; why == nullptr && l < blob_bytes.size(); ++l) {
             const uint64_t r0 = role_bytes[3 * l], r1 = role_bytes[3 * l + 1], r2 = role_bytes[3 * l + 2];
             if (r0 > std::numeric_limits<uint64_t>::max() - r1 ||
@@ -814,10 +840,14 @@ struct NumaComplementPlacement {
     void touch_step(uint8_t* arena, uint64_t lo, uint64_t hi) {
         // CBA: two threads spawned per 1 GiB step (~50 spawns per start); long-lived touchers if the spawn ever shows
         auto touch = [&](int k) {
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(core[k], &set);
-            if (sched_setaffinity(0, sizeof set, &set) != 0) pin_failed = true;
+            if (core[k] >= 0 && core[k] < CPU_SETSIZE) {
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                CPU_SET(core[k], &set);
+                if (sched_setaffinity(0, sizeof set, &set) != 0) pin_failed = true;
+            } else {
+                pin_failed = true;
+            }
             const auto& rs = ranges[k];
             auto it = std::partition_point(rs.begin(), rs.end(), [&](const auto& r) { return r.second <= lo; });
             for (; it != rs.end() && it->first < hi; ++it)
@@ -942,9 +972,12 @@ struct NumaComplementPlacement {
 /// #286: an unbuffered file handle - a HANDLE on Windows, an O_DIRECT descriptor (as a pointer-sized integer) on Linux.
 void close_direct(void* h) {
 #if defined(_WIN32)
+    if (h == nullptr || (HANDLE) h == INVALID_HANDLE_VALUE) return;
     CloseHandle((HANDLE) h);
 #else
-    ::close((int) (intptr_t) h);
+    if (h == nullptr) return;
+    const int fd = (int) (intptr_t) h;
+    if (fd >= 0) ::close(fd);
 #endif
 }
 
@@ -1034,6 +1067,7 @@ bool file_tier_probe(const std::vector<std::string>& paths, double& direct_bps, 
             const int nthreads = mode == 0 ? kDirectThreads : kCachedThreads;
             th.reserve((size_t) nthreads);
             for (int t = 0; t < nthreads; ++t) {
+                try {
                 th.emplace_back([&] {
                     void* buf = nullptr;
                     if (mode == 0 && posix_memalign(&buf, 4096, kRegion) != 0) { failed = 1; return; }
@@ -1050,8 +1084,9 @@ bool file_tier_probe(const std::vector<std::string>& paths, double& direct_bps, 
                     }
                     std::free(buf);
                 });
+                } catch (const std::exception&) { failed.store(1, std::memory_order_relaxed); break; }
             }
-            for (std::thread& x : th) x.join();
+            for (std::thread& x : th) if (x.joinable()) x.join();
             const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             if (failed.load() != 0 || bytes.load() == 0 || secs <= 0) { ok = false; break; }
             const double bps = (double) bytes.load() / secs;

@@ -15,6 +15,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #if !defined(_WIN32)
 #include <dlfcn.h>
@@ -25,7 +26,7 @@ namespace strata::core {
 /// Queries `volta_forever_version()` via `dlsym(RTLD_DEFAULT, ...)` on POSIX without linking against any library.
 /// Returns nullptr when volta-forever is not loaded in the current process.
 inline const char* volta_forever_version_str() noexcept {
-#if !defined(_WIN32)
+#if !defined(_WIN32) && defined(RTLD_DEFAULT)
     using Fn = const char* (*)();
     void* sym = dlsym(RTLD_DEFAULT, "volta_forever_version");
     if (sym != nullptr) {
@@ -43,10 +44,20 @@ inline bool volta_forever_active_from(const char* explicit_env,
                                       const char* ld_preload_env,
                                       const char* dlsym_version,
                                       const char* vf_env = nullptr) noexcept {
+    auto is_falsey = [](const char* s) noexcept {
+        return std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 ||
+               std::strcmp(s, "FALSE") == 0 || std::strcmp(s, "off") == 0 ||
+               std::strcmp(s, "OFF") == 0 || std::strcmp(s, "no") == 0 ||
+               std::strcmp(s, "NO") == 0;
+    };
     if (explicit_env != nullptr && explicit_env[0] != '\0') {
-        return explicit_env[0] != '0';
+        if (is_falsey(explicit_env)) return false;
+        return std::strcmp(explicit_env, "1") == 0 || std::strcmp(explicit_env, "true") == 0 ||
+               std::strcmp(explicit_env, "TRUE") == 0 || std::strcmp(explicit_env, "on") == 0 ||
+               std::strcmp(explicit_env, "ON") == 0 || std::strcmp(explicit_env, "yes") == 0 ||
+               std::strcmp(explicit_env, "YES") == 0;
     }
-    if (vf_env != nullptr && vf_env[0] != '\0' && std::strcmp(vf_env, "0") != 0) {
+    if (vf_env != nullptr && vf_env[0] != '\0' && !is_falsey(vf_env)) {
         return true;
     }
     if (dlsym_version != nullptr && dlsym_version[0] != '\0') {
@@ -59,10 +70,17 @@ inline bool volta_forever_active_from(const char* explicit_env,
 }
 
 inline bool volta_forever_active() noexcept {
-    return volta_forever_active_from(std::getenv("STRATA_VOLTA_FOREVER"),
-                                     std::getenv("LD_PRELOAD"),
+    auto copy_env = [](const char* key) -> std::string {
+        const char* v = std::getenv(key);
+        return v ? std::string(v) : std::string{};
+    };
+    const std::string explicit_s = copy_env("STRATA_VOLTA_FOREVER");
+    const std::string ld_preload_s = copy_env("LD_PRELOAD");
+    const std::string vf_s = copy_env("VOLTA_FOREVER");
+    return volta_forever_active_from(explicit_s.empty() ? nullptr : explicit_s.c_str(),
+                                     ld_preload_s.empty() ? nullptr : ld_preload_s.c_str(),
                                      volta_forever_version_str(),
-                                     std::getenv("VOLTA_FOREVER"));
+                                     vf_s.empty() ? nullptr : vf_s.c_str());
 }
 
 /// Under volta-forever on V100 (sm_70 masquerading as sm_75 to CUDA 13), native dp4a MMQ prefill runs ~1.95x faster
@@ -84,11 +102,11 @@ inline bool apply_default_cuda_module_loading() noexcept {
     if (std::getenv("CUDA_MODULE_LOADING") == nullptr) {
         const char* mode = default_cuda_module_loading(vf);
 #if defined(_WIN32)
-        _putenv_s("CUDA_MODULE_LOADING", mode);
+        const int rc = _putenv_s("CUDA_MODULE_LOADING", mode);
 #else
-        setenv("CUDA_MODULE_LOADING", mode, 0);
+        const int rc = setenv("CUDA_MODULE_LOADING", mode, 0);
 #endif
-        return vf;
+        return (rc == 0) && vf;
     }
     return false;
 }

@@ -346,8 +346,14 @@ public:
     void submit(int64_t layer, const float* x, int64_t n_tok, const int32_t* host_res);
     /// STRATA_IO_PREFETCH_DEPTH: how many layers ahead of `layer` are predicted and warmed (default 1, the next layer).
     /// A deeper one predicts layer + j from layer's input, which is less exact the further it looks.
-    void set_depth(int d) { depth_ = d < 1 ? 1 : d > 4 ? 4 : d; }
-    int depth() const { return depth_; }
+    void set_depth(int d) {
+        std::lock_guard<std::mutex> lk(mu_);
+        depth_ = d < 1 ? 1 : d > 4 ? 4 : d;
+    }
+    int depth() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return depth_;
+    }
     /// STRATA_LOOKAHEAD_STATS=1 (measurement only): remember each prediction (top k, k+4 and k+10 per token) and let the
     /// dispatch score it against the experts the next layer really routes outside the GPU cache.
     void enable_stats(int64_t n_layers);
@@ -366,7 +372,7 @@ private:
     int depth_ = 1;
     ExpertSource* src_ = nullptr;
     std::thread thread_;
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::condition_variable cv_;
     bool quit_ = false, pending_ = false, busy_ = false;
     int64_t layer_ = -1, n_tok_ = 0;
@@ -382,6 +388,7 @@ private:
     // STRATA_LOOKAHEAD_STATS
     bool stats_on_ = false;
     int64_t words_ = 0;
+    int64_t stats_layers_ = 0;
     std::unique_ptr<std::atomic<uint64_t>[]> pmask_;   // [layer][3 sizes][words]
     std::unique_ptr<std::atomic<uint64_t>[]> pstamp_;  // [layer]: gen + 1 of the prediction (0 = none)
     std::unique_ptr<std::atomic<int32_t>[]> pvote_;    // [layer][kVoteN]: experts by votes, expert + 1 (0 = none)
@@ -447,6 +454,7 @@ struct PcieModel {
     }
     /// One layer's times: the pool's `p` with `n_c` CPU and `n_p` PCIe experts, the GPU's `gpu` (ms).
     void sample(int n_c, int n_p, double p, double gpu) {
+        if (!std::isfinite(p) || !std::isfinite(gpu)) return;
         constexpr double lam = 0.995;   // ~200 layers' memory: a few windows
         if (n_c == 0) mean(p0, np0, p);
         else {
@@ -477,7 +485,7 @@ struct PcieModel {
             for (int k = 0; k < 3 && ok; ++k) {   // Gauss-Jordan, partial pivot
                 int piv = k;
                 for (int i = k + 1; i < 3; ++i) if (std::abs(M[i][k]) > std::abs(M[piv][k])) piv = i;
-                if (std::abs(M[piv][k]) < 1e-12) { ok = false; break; }
+                if (!std::isfinite(M[piv][k]) || std::abs(M[piv][k]) < 1e-12) { ok = false; break; }
                 for (int j = 0; j < 4; ++j) std::swap(M[k][j], M[piv][j]);
                 for (int i = 0; i < 3; ++i) {
                     if (i == k) continue;
@@ -493,7 +501,7 @@ struct PcieModel {
         }
         if (ngpu >= 8 && ngpu_p >= 4) {
             const double det = C[0][0] * C[1][1] - C[0][1] * C[1][0];
-            if (std::abs(det) > 1e-12) {
+            if (std::isfinite(det) && std::abs(det) > 1e-12) {
                 g0 = std::max((D[0] * C[1][1] - C[0][1] * D[1]) / det, 0.0);
                 g = std::max((C[0][0] * D[1] - C[1][0] * D[0]) / det, 0.0);
             }

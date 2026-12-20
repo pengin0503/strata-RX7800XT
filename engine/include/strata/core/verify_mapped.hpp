@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace strata::core {
 
@@ -16,9 +17,10 @@ namespace strata::core {
 // keep the existing global single-copy fallback a complete rollback.
 inline bool verify_multi_copy(const char* name) {
 #if defined(STRATA_USE_HIP)
+    if (name == nullptr) return false;
     const char* v = std::getenv(name);
     const char* global = std::getenv("STRATA_MTP_MULTI_COPY");
-    return v && std::strcmp(v, "1") == 0 && !(global && *global == '0');
+    return v && std::strcmp(v, "1") == 0 && !(global && std::strcmp(global, "0") == 0);
 #else
     (void) name;
     return false;
@@ -31,6 +33,7 @@ inline bool verify_multi_copy(const char* name) {
 inline void copy_commit_ranges(const int* rows, int S, int64_t stride, int32_t* dst, const int32_t* src,
                                void* stream, bool multi) {
     using namespace strata::kernels;
+    if (S <= 0 || stride <= 0 || rows == nullptr || dst == nullptr || src == nullptr) return;
     MappedCopy batch[8];
     int n = 0;
     int64_t last_slot = -1;
@@ -42,12 +45,14 @@ inline void copy_commit_ranges(const int* rows, int S, int64_t stride, int32_t* 
         n = 0;
     };
     for (int t = 0; t < S; ++t) {
+        if (rows[t] < 0) continue;
         if (t && rows[t] == rows[t - 1]) continue;
-        if (multi && n && static_cast<int64_t>(rows[t]) == last_slot + 1) {
+        if (multi && n && static_cast<int64_t>(rows[t]) == last_slot + 1 &&
+            batch[n - 1].words <= (std::numeric_limits<int64_t>::max)() - stride) {
             batch[n - 1].words += stride;
         } else {
             if (n == 8) flush();
-            const size_t at = static_cast<size_t>(rows[t]) * stride;
+            const size_t at = static_cast<size_t>(rows[t]) * static_cast<size_t>(stride);
             batch[n++] = {dst + at, src + at, stride};
         }
         last_slot = rows[t];
@@ -62,7 +67,7 @@ template <typename Source>
 inline void copy_tail_snapshots(const int* rows, int first, int end, int64_t layers, int64_t layer,
                                 int64_t width, float* dst, Source source, void* stream) {
     using namespace strata::kernels;
-    if (width <= 0) return;
+    if (first >= end || width <= 0 || layers <= 0 || layer < 0 || layer >= layers || rows == nullptr || dst == nullptr) return;
     MappedCopy batch[8];
     int n = 0;
     auto flush = [&] {
@@ -72,8 +77,9 @@ inline void copy_tail_snapshots(const int* rows, int first, int end, int64_t lay
         n = 0;
     };
     for (int t = first; t < end; ++t) {
+        if (rows[t] < 0) continue;
         if (t != first && rows[t] == rows[t - 1]) continue;
-        batch[n++] = {dst + (static_cast<size_t>(rows[t]) * layers + layer) * width, source(t), width};
+        batch[n++] = {dst + (static_cast<size_t>(rows[t]) * static_cast<size_t>(layers) + static_cast<size_t>(layer)) * static_cast<size_t>(width), source(t), width};
         if (n == 8) flush();
     }
     flush();
@@ -83,7 +89,7 @@ inline void copy_tail_snapshots(const int* rows, int first, int end, int64_t lay
 // not allocate them; it expands the step's position directly on-device.
 inline void stage_verify_rope_positions(int32_t* dst, int64_t pitch, int64_t row,
                                         int64_t nh, int64_t nkv, int64_t iq, int32_t cell) {
-    if (!dst) return;
+    if (!dst || pitch < 0 || row < 0 || row >= pitch || nh < 0 || nkv < 0 || iq < 0) return;
     std::fill_n(dst + row * nh, nh, cell);
     std::fill_n(dst + pitch * nh + row * nkv, nkv, cell);
     std::fill_n(dst + pitch * (nh + nkv) + row * iq, iq, cell);
@@ -97,20 +103,22 @@ inline void copy_window_inputs(int T, int64_t mt, int64_t nh, int64_t nkv, int64
     using namespace strata::kernels;
     MappedCopy batch[5];
     int n = 0;
-    if (tok) batch[n++] = {tok, m_tok, T};
-    batch[n++] = {step, m_step, T * step_count};
+    if (tok && m_tok && T > 0) batch[n++] = {tok, m_tok, T};
+    if (step && m_step && T > 0 && step_count > 0) batch[n++] = {step, m_step, T * step_count};
     // The per-token (non-batched) RoPE variants also read NKV and IQ words
     // from each NH row. If either is wider, preserve the full original span.
-    if (T < mt && nh > 0 && nkv >= 0 && iq >= 0 && nkv <= nh && iq <= nh) {
-        batch[n++] = {pos, m_pos, T * nh};
-        if (nkv) batch[n++] = {pos + mt * nh, m_pos + mt * nh, T * nkv};
-        const int64_t off = mt * (nh + nkv);
-        if (iq) batch[n++] = {pos + off, m_pos + off, T * iq};
-    } else {
-        batch[n++] = {pos, m_pos, mt * (nh + nkv + iq)};
-        if (batch[n - 1].words == 0) --n;
+    if (pos && m_pos) {
+        if (T > 0 && T < mt && nh > 0 && nkv >= 0 && iq >= 0 && nkv <= nh && iq <= nh) {
+            batch[n++] = {pos, m_pos, T * nh};
+            if (nkv) batch[n++] = {pos + mt * nh, m_pos + mt * nh, T * nkv};
+            const int64_t off = mt * (nh + nkv);
+            if (iq) batch[n++] = {pos + off, m_pos + off, T * iq};
+        } else if (mt > 0 && nh >= 0 && nkv >= 0 && iq >= 0) {
+            const int64_t words = mt * (nh + nkv + iq);
+            if (words > 0) batch[n++] = {pos, m_pos, words};
+        }
     }
-    copy_from_mapped_multi(batch, n, stream);
+    if (n > 0) copy_from_mapped_multi(batch, n, stream);
 }
 
 }  // namespace strata::core

@@ -83,6 +83,7 @@ void experts(const strata::prefill::fused::Batch& b, const strata::prefill::fuse
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -554,7 +555,7 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_kernel(Batch b, NativeGeom g
     __shared__ __align__(16) uint8_t s_wsc[2][2][WR];                     //                 512 B
     __shared__ __align__(16) uint8_t s_asc[2][2][TR];                     //                 512 B
     __shared__ __align__(16) int32_t s_row[TR];                           //                 512 B
-    __shared__ alignas(16) uint32_t s_grid[grid_words<WT>()];
+    extern __shared__ uint32_t s_grid[];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -767,6 +768,7 @@ const DevState& dev_state() {
     static std::atomic<bool> done[32]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        (void) cudaGetLastError();
         static const DevState none{};
         return none;
     }
@@ -781,13 +783,19 @@ const DevState& dev_state() {
             const int mj = strata::cc_major_of(major);
             const int mn = strata::cc_minor_of(minor);
             if (kShapeOk && mj == 12 && (mn == 0 || mn == 1) && sms > 0) {
-                int occ = 0;
-                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, fp8_mxf_tc_kernel<T_IQ3_S, true>, NT, 0) ==
+                constexpr size_t iq3s_smem = (size_t) grid_words<T_IQ3_S>() * sizeof(uint32_t);
+                constexpr size_t iq2s_smem = (size_t) grid_words<T_IQ2_S>() * sizeof(uint32_t);
+                int occ3 = 0, occ2 = 0;
+                if (cudaFuncSetAttribute(fp8_mxf_tc_kernel<T_IQ2_S, true>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int) iq2s_smem) == cudaSuccess &&
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ3, fp8_mxf_tc_kernel<T_IQ3_S, true>, NT, iq3s_smem) ==
                         cudaSuccess &&
-                    occ > 0) {
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ2, fp8_mxf_tc_kernel<T_IQ2_S, true>, NT, iq2s_smem) ==
+                        cudaSuccess &&
+                    occ3 > 0 && occ2 > 0) {
                     st.ok = true;
                     st.sms = sms;
-                    st.occ = occ;
+                    st.occ = std::min(occ3, occ2);
                 } else {
                     (void) cudaGetLastError();
                 }
@@ -818,7 +826,11 @@ bool available() { return dev_state().ok; }
 
 bool wanted(int gu_type, int d_type) {
     const char* v = std::getenv("STRATA_PF_MXFP8_MOE");
-    if (v == nullptr || v[0] == '\0' || std::atoi(v) == 0) return false;   // opt-in: TR=128 wins at >=8K prompts; keep lossless W4A8 default for 2K prompts
+    if (v == nullptr || v[0] == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (errno == ERANGE || end == v || *end != '\0' || parsed == 0) return false;   // opt-in: TR=128 wins at >=8K prompts; keep lossless W4A8 default for 2K prompts
     return available() && gu_covered(gu_type) && d_covered(d_type);
 }
 
@@ -829,6 +841,7 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
         std::exit(1);
     }
     if (rows <= 0 || cols == 0) return;
+    if (x == nullptr || xa == nullptr) { std::fprintf(stderr, "fp8_mxf_tc::quantize_act: null buffer\n"); std::exit(1); }
     const int64_t blocks_per_row = cols / K_STEP;
     static constexpr int64_t kMaxGridX = 0x7fffffffLL;
     if (rows > (kMaxGridX * 8) / blocks_per_row) {
@@ -846,6 +859,10 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
 void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
              const int32_t* src, void* ha, float* dm, void* stream) {
     if (b.e1 <= b.e0 || n <= 0) return;
+    if (n_expert <= 0 || scratch == nullptr || xa == nullptr || src == nullptr || ha == nullptr || dm == nullptr) {
+        std::fprintf(stderr, "fp8_mxf_tc::experts: invalid n_expert=%d or null buffer\n", n_expert);
+        std::exit(1);
+    }
     const DevState& d = dev_state();
     if (!d.ok || !gu_covered(g.gu_type) || !d_covered(g.d_type)) {
         std::fprintf(stderr, "fp8_mxf_tc::experts: unsupported types %d / %d\n", g.gu_type, g.d_type);
@@ -858,18 +875,18 @@ void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const
     const unsigned grid_d = (unsigned) std::max<int64_t>(1, std::min<int64_t>(tiles * (D_ROWS_N / WR), (int64_t) d.sms * d.occ));
 
     switch (g.gu_type) {
-        case T_IQ3_S:   fp8_mxf_tc_kernel<T_IQ3_S, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
-        case T_IQ3_XXS: fp8_mxf_tc_kernel<T_IQ3_XXS, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
-        case T_IQ2_S:   fp8_mxf_tc_kernel<T_IQ2_S, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
-        case T_IQ4_XS:  fp8_mxf_tc_kernel<T_IQ4_XS, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
-        case T_Q4_K:    fp8_mxf_tc_kernel<T_Q4_K, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
-        case T_Q5_K:    fp8_mxf_tc_kernel<T_Q5_K, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
-        default:        fp8_mxf_tc_kernel<T_Q8_0, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
+        case T_IQ3_S:   fp8_mxf_tc_kernel<T_IQ3_S, true><<<grid_gu, NT, (size_t) grid_words<T_IQ3_S>() * sizeof(uint32_t), s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
+        case T_IQ3_XXS: fp8_mxf_tc_kernel<T_IQ3_XXS, true><<<grid_gu, NT, (size_t) grid_words<T_IQ3_XXS>() * sizeof(uint32_t), s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
+        case T_IQ2_S:   fp8_mxf_tc_kernel<T_IQ2_S, true><<<grid_gu, NT, (size_t) grid_words<T_IQ2_S>() * sizeof(uint32_t), s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
+        case T_IQ4_XS:  fp8_mxf_tc_kernel<T_IQ4_XS, true><<<grid_gu, NT, (size_t) grid_words<T_IQ4_XS>() * sizeof(uint32_t), s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
+        case T_Q4_K:    fp8_mxf_tc_kernel<T_Q4_K, true><<<grid_gu, NT, (size_t) grid_words<T_Q4_K>() * sizeof(uint32_t), s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
+        case T_Q5_K:    fp8_mxf_tc_kernel<T_Q5_K, true><<<grid_gu, NT, (size_t) grid_words<T_Q5_K>() * sizeof(uint32_t), s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
+        default:        fp8_mxf_tc_kernel<T_Q8_0, true><<<grid_gu, NT, (size_t) grid_words<T_Q8_0>() * sizeof(uint32_t), s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
     }
     switch (g.d_type) {
-        case T_IQ4_NL:  fp8_mxf_tc_kernel<T_IQ4_NL, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm); break;
-        case T_Q5_1:    fp8_mxf_tc_kernel<T_Q5_1, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm); break;
-        default:        fp8_mxf_tc_kernel<T_Q8_0, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm); break;
+        case T_IQ4_NL:  fp8_mxf_tc_kernel<T_IQ4_NL, false><<<grid_d, NT, (size_t) grid_words<T_IQ4_NL>() * sizeof(uint32_t), s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm); break;
+        case T_Q5_1:    fp8_mxf_tc_kernel<T_Q5_1, false><<<grid_d, NT, (size_t) grid_words<T_Q5_1>() * sizeof(uint32_t), s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm); break;
+        default:        fp8_mxf_tc_kernel<T_Q8_0, false><<<grid_d, NT, (size_t) grid_words<T_Q8_0>() * sizeof(uint32_t), s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm); break;
     }
     ck(cudaGetLastError(), "experts");
 }

@@ -9,9 +9,10 @@ inline void copy_split_handoff(const strata::kernels::MappedCopy (&ranges)[3], v
     using namespace strata::kernels;
     if (multi) {
         for (const auto& c : ranges)
-            multi = multi && c.words > 0 && (c.words & 3) == 0 &&
-                    (reinterpret_cast<uintptr_t>(c.dst) & 15u) == 0 &&
-                    (reinterpret_cast<uintptr_t>(c.src) & 15u) == 0;
+            multi = multi && c.dst != nullptr && c.src != nullptr &&
+                    c.words > 0 && (c.words & 3) == 0 &&
+                    (reinterpret_cast<std::uintptr_t>(c.dst) & 15u) == 0 &&
+                    (reinterpret_cast<std::uintptr_t>(c.src) & 15u) == 0;
     }
     if (multi) copy_from_mapped_multi(ranges, 3, stream);
     else for (const auto& c : ranges)

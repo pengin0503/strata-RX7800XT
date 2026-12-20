@@ -8,7 +8,9 @@
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -55,16 +57,23 @@ inline std::uint32_t ple_mall_queue_depth(std::uint32_t default_depth = kPleMall
     const int parsed = env_int(kEnvPleMallQueueDepth, -1);
     if (parsed <= 0) return fallback;
     const std::uint32_t u = static_cast<std::uint32_t>(parsed);
-    return std::min(u, cap);
+    return (std::min)(u, cap);
 }
 
 inline std::uint64_t ple_mall_ram_cache_mib(std::uint64_t default_mib = kPleMallDefaultRamCacheMib,
                                             std::uint64_t max_mib = kPleMallMaxRamCacheMib) noexcept {
-    const std::uint64_t fallback = std::min(default_mib, max_mib);
-    const int parsed = env_int(kEnvPleMallRamCacheMib, -1);
-    if (parsed < 0) return fallback;
-    if (parsed == 0) return 0ULL;
-    return std::min<std::uint64_t>(static_cast<std::uint64_t>(parsed), max_mib);
+    const std::uint64_t fallback = (std::min)(default_mib, max_mib);
+    const char* raw = std::getenv(kEnvPleMallRamCacheMib);
+    if (raw == nullptr || raw[0] == '\0') return fallback;
+    while (*raw == ' ' || *raw == '\t') ++raw;
+    if (*raw == '\0' || *raw == '-') return fallback;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long parsed = std::strtoull(raw, &end, 10);
+    if (end == raw || errno == ERANGE) return fallback;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return fallback;
+    return (std::min)(static_cast<std::uint64_t>(parsed), max_mib);
 }
 
 enum class PleMallTargetArch : std::uint8_t {
@@ -96,15 +105,15 @@ enum class PleMallPlanStatus : std::uint8_t {
 };
 
 inline constexpr std::uint64_t ple_mall_sat_add(std::uint64_t a, std::uint64_t b) noexcept {
-    return (a > std::numeric_limits<std::uint64_t>::max() - b)
-               ? std::numeric_limits<std::uint64_t>::max()
+    return (a > (std::numeric_limits<std::uint64_t>::max)() - b)
+               ? (std::numeric_limits<std::uint64_t>::max)()
                : (a + b);
 }
 
 inline constexpr std::uint64_t ple_mall_sat_mul(std::uint64_t a, std::uint64_t b) noexcept {
     if (a == 0u || b == 0u) return 0u;
-    if (a > std::numeric_limits<std::uint64_t>::max() / b)
-        return std::numeric_limits<std::uint64_t>::max();
+    if (a > (std::numeric_limits<std::uint64_t>::max)() / b)
+        return (std::numeric_limits<std::uint64_t>::max)();
     return a * b;
 }
 
@@ -309,23 +318,25 @@ public:
             for (std::uint32_t tok : out.layer_l_dedup.unique_token_ids) covered.insert(tok);
             for (std::uint32_t tok : out.layer_l1_dedup.unique_token_ids) covered.insert(tok);
 
-            out.mtp_draft_dedup.raw_token_count = static_cast<std::uint64_t>(req.mtp_draft_tokens.size());
+            std::uint64_t inspected = 0ULL;
             out.mtp_draft_dedup.unique_token_ids.reserve(
-                std::min<std::size_t>(req.mtp_draft_tokens.size(), static_cast<std::size_t>(out.effective_queue_depth)));
+                (std::min)(req.mtp_draft_tokens.size(), static_cast<std::size_t>(out.effective_queue_depth)));
             for (std::uint32_t tok : req.mtp_draft_tokens) {
                 if (out.mtp_draft_dedup.unique_token_ids.size() >= static_cast<std::size_t>(out.effective_queue_depth)) {
                     break;
                 }
+                ++inspected;
                 if (covered.insert(tok).second) {
                     out.mtp_draft_dedup.unique_token_ids.push_back(tok);
                 }
             }
+            out.mtp_draft_dedup.raw_token_count = inspected;
             finalize_dedup_result_(out.mtp_draft_dedup, req.ple_row_bytes);
         }
 
         const std::uint64_t total_unique_ple_tokens = ple_mall_sat_add(
             out.layer_l1_dedup.unique_token_count, out.mtp_draft_dedup.unique_token_count);
-        out.ram_cache_ple_hit_tokens = std::min(req.ram_cache_hit_tokens, total_unique_ple_tokens);
+        out.ram_cache_ple_hit_tokens = (std::min)(req.ram_cache_hit_tokens, total_unique_ple_tokens);
         out.direct_io_ple_miss_tokens = total_unique_ple_tokens - out.ram_cache_ple_hit_tokens;
 
         if (req.ple_row_bytes == 0u && req.layer_l1_experts.empty()) {
@@ -454,14 +465,14 @@ public:
                     out.ple_prefetch_transfer_us = raw_transfer_us;
                 } else {
                     sanitized = true;
-                    out.ple_prefetch_transfer_us = std::numeric_limits<double>::max();
+                    out.ple_prefetch_transfer_us = (std::numeric_limits<double>::max)();
                 }
             } else {
                 sanitized = true;
                 out.ple_prefetch_transfer_us = config_.async_launch_overhead_us;
             }
-            out.hidden_ple_transfer_us = std::min(out.ple_prefetch_transfer_us, compute_us);
-            out.exposed_ple_stall_us = std::max(0.0, out.ple_prefetch_transfer_us - compute_us);
+            out.hidden_ple_transfer_us = (std::min)(out.ple_prefetch_transfer_us, compute_us);
+            out.exposed_ple_stall_us = (std::max)(0.0, out.ple_prefetch_transfer_us - compute_us);
             out.prefetch_hidden_ratio = (out.ple_prefetch_transfer_us > 0.0)
                                             ? ple_mall_clamp01(out.hidden_ple_transfer_us / out.ple_prefetch_transfer_us)
                                             : 1.0;

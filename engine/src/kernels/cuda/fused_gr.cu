@@ -59,10 +59,11 @@ static void check_fgr_launch(const char* tag) {
 }
 
 #if STRATA_GR_FAST_BUILD
-int g_gr_fast = -1;   // fused_gr_set_fast (the bench); -1 = STRATA_GR_FAST, else the card's default
+std::atomic<int> g_gr_fast{-1};   // fused_gr_set_fast (the bench); -1 = STRATA_GR_FAST, else the card's default
 static bool gr_fast() {
     const int env = fgr_env_bool_tri("STRATA_GR_FAST");
-    if (g_gr_fast >= 0) return g_gr_fast != 0;
+    const int forced = g_gr_fast.load(std::memory_order_relaxed);
+    if (forced >= 0) return forced != 0;
     if (env >= 0) return env != 0;
 #if defined(__HIPCC__)
     return true;
@@ -71,9 +72,9 @@ static bool gr_fast() {
 #endif
 }
 #else
-int g_gr_fast = -1;
+std::atomic<int> g_gr_fast{-1};
 #endif
-void fused_gr_set_fast(int on) { g_gr_fast = on; }
+void fused_gr_set_fast(int on) { g_gr_fast.store(on, std::memory_order_relaxed); }
 
 // STRATA_GR_V3: stream-split hyper-connection read (gr_down_v3_kernel / gr_up_v3_kernel).
 // Default ON on discrete sm_120 (>13 GiB) unless STRATA_SM120_PERF=0; never on HIP.
@@ -118,19 +119,18 @@ static int v3_pf_mask() {
     return v - 1;
 #endif
 }
-static int g_v3_pf_force = -1;   // fused_gr_v3_pf (tests, benchmarks): the mask for every read; -1 = STRATA_GR_V3_PF
+static std::atomic<int> g_v3_pf_force{-1};   // fused_gr_v3_pf (tests, benchmarks): the mask for every read; -1 = STRATA_GR_V3_PF
 
 // Dynamic shared memory opt-in and carveout belong to each device, not the process.
 template <class F>
 static void set_attr_once_per_device(std::atomic<bool> (&done)[64], F&& set) {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); set(); return; }
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); (void) set(); return; }
     if (done[dev].load(std::memory_order_acquire)) return;
     static std::mutex mu;
     std::lock_guard<std::mutex> lk(mu);
     if (!done[dev].load(std::memory_order_relaxed)) {
-        set();
-        done[dev].store(true, std::memory_order_release);
+        if (set()) done[dev].store(true, std::memory_order_release);
     }
 }
 
@@ -154,8 +154,10 @@ static void gr_down_v3_optin_launch(const GrMulti& m, float* part, float* ssg, c
     constexpr size_t sm = (size_t) K * N * sizeof(float);
     static std::atomic<bool> done[64] = {};
     set_attr_once_per_device(done, [] {
-        cudaFuncSetAttribute(gr_down_v3_kernel<1, K, true, R2V, PF, RB>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
-        cudaFuncSetAttribute(gr_down_v3_kernel<1, K, true, R2V, PF, RB>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        const cudaError_t e1 = cudaFuncSetAttribute(gr_down_v3_kernel<1, K, true, R2V, PF, RB>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
+        (void) cudaFuncSetAttribute(gr_down_v3_kernel<1, K, true, R2V, PF, RB>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        if (e1 != cudaSuccess) (void) cudaGetLastError();
+        return e1 == cudaSuccess;
     });
     gr_down_v3_kernel<1, K, true, R2V, PF, RB><<<dim3(LR / (WARPS * R2V) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
 }
@@ -264,7 +266,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
             : (x.up_exact_q8 ? x.w_down && !x.q8_down && (x.w_up || exact_up)
                              : (x.w_down && x.w_up) || (x.q8_down && x.q8_up));
         if (!x.R || !x.w_norm || !projections || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
-            (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
+            (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out || (x.inject_out != nullptr && x.inj_prev == x.inject_out))) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
             x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down ||
             x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject ||
             x.up_fp16 != a[0].up_fp16 || x.up_exact_q8 != a[0].up_exact_q8 ||
@@ -315,14 +317,17 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
 #if defined(__HIPCC__)
     const auto device = GrReadDevice::query(dev3);
 #else
-    cudaGetDevice(&dev3);
+    if (cudaGetDevice(&dev3) != cudaSuccess) { (void) cudaGetLastError(); dev3 = -1; }
     const GrReadDevice device{};
 #endif
     const bool v3 = v3_env >= 0 ? v3_env == 1 : gr_v3_default_on(dev3);
     if (v3) {
         if (dev3 >= 0 && dev3 < 64 && split3[dev3].load(std::memory_order_acquire) == 0) {
             int optin = 0;
-            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev3);
+            if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev3) != cudaSuccess) {
+                (void) cudaGetLastError();
+                optin = 0;
+            }
             const int limit = optin > 0 ? optin : 48 * 1024;
             const int need1 = (int) (kFusedGrMaxT * N * sizeof(float)), need6 = (int) (6 * N * sizeof(float)),
                       need5 = (int) (5 * N * sizeof(float)), need2 = need1 / 2;
@@ -331,27 +336,31 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
                 cudaFuncSetAttribute(gr_down_v3_kernel<1, kFusedGrMaxT, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, need1) == cudaSuccess &&
                 cudaFuncSetAttribute(gr_down_v3_kernel<1, 6, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, need6) == cudaSuccess &&
                 cudaFuncSetAttribute(gr_down_v3_kernel<1, 5, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, need5) == cudaSuccess) {
+                bool ok8 = true;
                 if (kFusedGrMaxT >= 8) {   // the exact 7- and 8-token instantiations (STRATA_GR_R2: rows per warp 1 / 2 / 4)
                     const int need7 = (int) (7 * N * sizeof(float)), need8 = (int) (8 * N * sizeof(float));
-                    cudaFuncSetAttribute(gr_down_v3_kernel<1, 5, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, need5);
-                    cudaFuncSetAttribute(gr_down_v3_kernel<1, 6, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, need6);
-                    cudaFuncSetAttribute(gr_down_v3_kernel<1, 7, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, need7);
-                    cudaFuncSetAttribute(gr_down_v3_kernel<1, 7, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, need7);
-                    cudaFuncSetAttribute(gr_down_v3_kernel<1, 7, true, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, need7);
-                    cudaFuncSetAttribute(gr_down_v3_kernel<1, 8, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, need8);
-                    cudaFuncSetAttribute(gr_down_v3_kernel<1, 8, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, need8);
-                    cudaFuncSetAttribute(gr_down_v3_kernel<1, 8, true, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, need8);
+                    ok8 =
+                        cudaFuncSetAttribute(gr_down_v3_kernel<1, 5, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, need5) == cudaSuccess &&
+                        cudaFuncSetAttribute(gr_down_v3_kernel<1, 6, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, need6) == cudaSuccess &&
+                        cudaFuncSetAttribute(gr_down_v3_kernel<1, 7, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, need7) == cudaSuccess &&
+                        cudaFuncSetAttribute(gr_down_v3_kernel<1, 7, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, need7) == cudaSuccess &&
+                        cudaFuncSetAttribute(gr_down_v3_kernel<1, 7, true, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, need7) == cudaSuccess &&
+                        cudaFuncSetAttribute(gr_down_v3_kernel<1, 8, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, need8) == cudaSuccess &&
+                        cudaFuncSetAttribute(gr_down_v3_kernel<1, 8, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, need8) == cudaSuccess &&
+                        cudaFuncSetAttribute(gr_down_v3_kernel<1, 8, true, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, need8) == cudaSuccess;
                 }
-                const void* carve_fns[] = {
-                    (const void*) gr_down_v3_kernel<1, 1, true>, (const void*) gr_down_v3_kernel<1, 2, true>,
-                    (const void*) gr_down_v3_kernel<1, 3, true>, (const void*) gr_down_v3_kernel<1, 4, true>,
-                    (const void*) gr_down_v3_kernel<1, 5, true>, (const void*) gr_down_v3_kernel<1, 6, true>,
-                    (const void*) gr_down_v3_kernel<1, 4, false>, (const void*) gr_down_v3_kernel<1, kFusedGrMaxT, false>,
-                };
-                for (const void* fn : carve_fns) {
-                    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                if (ok8) {
+                    const void* carve_fns[] = {
+                        (const void*) gr_down_v3_kernel<1, 1, true>, (const void*) gr_down_v3_kernel<1, 2, true>,
+                        (const void*) gr_down_v3_kernel<1, 3, true>, (const void*) gr_down_v3_kernel<1, 4, true>,
+                        (const void*) gr_down_v3_kernel<1, 5, true>, (const void*) gr_down_v3_kernel<1, 6, true>,
+                        (const void*) gr_down_v3_kernel<1, 4, false>, (const void*) gr_down_v3_kernel<1, kFusedGrMaxT, false>,
+                    };
+                    for (const void* fn : carve_fns) {
+                        (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    }
+                    split = 1;
                 }
-                split = 1;
             } else if (need2 <= limit)
                 // #375 (kenh0u): the S = 2 split (a 64 KB opt-in card: Turing) disagrees with itself in gr_parity
                 // (graph replay vs direct call) - such a card keeps the default read until that split is fixed
@@ -368,7 +377,8 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         strata::dispatch::kernel(strata::dispatch::kHc, 20 + split, 0, N, LR, n_tok);   // BW-MEASURE: the stream-split (v3) bf16 read; it declines Q8 weights (s_down set)
         const size_t sm = (size_t) n_tok * (N / split) * sizeof(float);
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
-        const int pfm = g_v3_pf_force >= 0 ? g_v3_pf_force : v3_pf_mask();
+        const int forced_pf = g_v3_pf_force.load(std::memory_order_relaxed);
+        const int pfm = forced_pf >= 0 ? forced_pf : v3_pf_mask();
         const int r2 = (n_tok >= 5) ? gr_r2() : 0;
         if ((pfm & 128) != 0 && n_tok >= 5 && gr_down_rb_dispatch_k<2>(n_tok, m, part, ssg, st)) {}
         else if ((pfm & 256) != 0 && gr_down_rb_dispatch_k<4>(n_tok, m, part, ssg, st)) {}
@@ -452,7 +462,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
 // The multi read for a window of up to kFusedGrWideT tokens.  Up to kFusedGrMaxT tokens it is the read above untouched
 // (the same kernels, the same bits).  A wider window (9..16 rows: the batch groups of a four-card split) is read in
 // slices of at most kFusedGrMaxT tokens, in order on the stream.
-void fused_gr_v3_pf(int mask) { g_v3_pf_force = mask; }
+void fused_gr_v3_pf(int mask) { g_v3_pf_force.store(mask, std::memory_order_relaxed); }
 // The bench only: registers, spills, shared memory and resident blocks a multiprocessor of the v3 kernels (T = 4) on the current card, one line each.
 void fused_gr_v3_print_resources() {
 #if defined(__HIPCC__)
@@ -552,11 +562,13 @@ __global__ void __launch_bounds__(256, 4) gr_dequant_q8_0_kernel(const uint8_t* 
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream) {
     if (n_blocks <= 0 || !q8 || !bf16) return;
     gr_dequant_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8, bf16, n_blocks);
+    check_fgr_launch("fused_gr_dequant_q8_0");
 }
 
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream) {
     if (n_blocks <= 0 || !bf16 || !out) return;
     gr_quantize_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(bf16, out, n_blocks);
+    check_fgr_launch("fused_gr_quantize_q8_0");
 }
 
 __global__ void hc_exact_fp16_to_bf16_kernel(const uint16_t* __restrict__ src,
@@ -571,7 +583,7 @@ __global__ void hc_exact_fp16_to_bf16_kernel(const uint16_t* __restrict__ src,
 }
 
 void hc_exact_fp16_to_bf16(const uint16_t* src, uint16_t* dst, size_t n, void* stream) {
-    if (!n) return;
+    if (!n || !src || !dst) return;
     hc_exact_fp16_to_bf16_kernel<<<unsigned((n - 1) / 256 + 1), 256, 0, (cudaStream_t) stream>>>(src, dst, n);
     check_fgr_launch("hc_exact_fp16_to_bf16");
 }
@@ -629,8 +641,10 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
     if (kDownDynXn) {
         static std::atomic<bool> done[64] = {};   // the attribute belongs to each device, not the process (a layer split runs this on several cards)
         set_attr_once_per_device(done, [] {
-            cudaFuncSetAttribute(gr_down_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) down_smem);
-            cudaFuncSetAttribute(gr_down_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) down_smem);
+            const cudaError_t e1 = cudaFuncSetAttribute(gr_down_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) down_smem);
+            const cudaError_t e2 = cudaFuncSetAttribute(gr_down_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) down_smem);
+            if (e1 != cudaSuccess || e2 != cudaSuccess) (void) cudaGetLastError();
+            return e1 == cudaSuccess && e2 == cudaSuccess;
         });
     }
     if (a.s_down != nullptr) {   // STRATA_HC_REQ8
@@ -815,17 +829,17 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
 int fused_gr_variant() { return gr_variant_for({}); }
 
 void fused_gr_check() {
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = -1; }
     (void) gr_v3_default_on(dev);   // decided here, before any graph capture asks
     rdna_gr_init();                 // HIP, STRATA_GR_FUSED=1: the fused read's barrier word, allocated outside any capture (#6730 / #6760)
 #if !defined(__HIPCC__)
     {
-        static bool q8_carve_done[64] = {};
-        if (dev >= 0 && dev < 64 && !q8_carve_done[dev]) {
+        static std::atomic<bool> q8_carve_done[64] = {};
+        set_attr_once_per_device(q8_carve_done, [] {
             configure_q8_sm70_carveout();
-            q8_carve_done[dev] = true;
-        }
+            return true;
+        });
     }
 #endif
     if (dev < 0 || dev >= 64 || g_variant[dev].load() > 0) return;
@@ -901,6 +915,7 @@ __global__ void __launch_bounds__(256, 4) hc_q8_bf16_kernel(const int8_t* __rest
 void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream) {
     if (n <= 0 || !codes || !scales || !out) return;
     hc_q8_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const int8_t*) codes, scales, out, n);
+    check_fgr_launch("hc_q8_to_bf16");
 }
 
 #include "fused_gr_persist.cuh"

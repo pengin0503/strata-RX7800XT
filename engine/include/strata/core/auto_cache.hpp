@@ -15,6 +15,7 @@
 // So the reserve is now honest: the cache leaves `reserve + kLateAllocMib`, and the card ends with about the reserve.
 #pragma once
 
+#include <climits>
 #include <cstdint>
 
 namespace strata::core {
@@ -49,9 +50,19 @@ struct AutoCacheSlots {
 /// `min_slots` after it: a small card keeps the sizing it had (its reserve is lowered further elsewhere, #496), never a smaller cache than it can work with.
 inline AutoCacheSlots auto_cache_slots(int64_t free_b, int64_t reserve_b, int64_t blob, int64_t min_slots, int64_t late_mib = kLateAllocMib) {
     AutoCacheSlots r;
-    if (blob <= 0) return r;
-    const int64_t plain = (free_b - reserve_b) / blob;
-    const int64_t late = late_mib > 0 ? (free_b - reserve_b - (late_mib << 20)) / blob : plain;
+    if (blob <= 0 || free_b <= reserve_b) return r;
+    const uint64_t avail = static_cast<uint64_t>(free_b) - static_cast<uint64_t>(reserve_b);
+    const uint64_t blob_u = static_cast<uint64_t>(blob);
+    const uint64_t plain_u = avail / blob_u;
+    const uint64_t max_i64 = static_cast<uint64_t>(INT64_MAX);
+    const int64_t plain = plain_u > max_i64 ? INT64_MAX : static_cast<int64_t>(plain_u);
+    int64_t late = plain;
+    if (late_mib > 0) {
+        const uint64_t late_u = static_cast<uint64_t>(late_mib);
+        const uint64_t late_b = late_u > (UINT64_MAX >> 20) ? UINT64_MAX : (late_u << 20);
+        const uint64_t late_s = avail > late_b ? (avail - late_b) / blob_u : 0ULL;
+        late = late_s > max_i64 ? INT64_MAX : static_cast<int64_t>(late_s);
+    }
     if (late_mib > 0 && late >= min_slots && late > 0) {
         r.slots = late;
         r.late_priced = true;

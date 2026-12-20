@@ -56,7 +56,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __re
     const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int32_t* st = steps + (int64_t) q * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
-    if (n_kv <= width) return;
+    if (width <= 0 || n_kv <= width) return;
     const int64_t nb = n_bid + 1, b0 = (int64_t) blockIdx.x * SP_CH;
     uint32_t prefix = 0;
     int above = 0;
@@ -97,7 +97,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_count_kernel(const float* __r
     const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int32_t* st = steps + (int64_t) q * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
-    if (n_kv <= width) return;
+    if (width <= 0 || n_kv <= width) return;
     const int pa = g_sp_state[3][q][0], ab = g_sp_state[3][q][1];
     int d, ab2;
     sp_digit(g_sp_hist[q][3], (int) width, ab, d, ab2, s_buf);
@@ -135,6 +135,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_emit_kernel(const float* __re
     const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int32_t* st = steps + (int64_t) q * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    if (width <= 0) return;
     int32_t* out = ids + (int64_t) q * cap;
     const int64_t nb = n_bid + 1, b0 = (int64_t) blockIdx.x * SP_CH;
     if (n_kv <= width) {                               // everything is selected: the identity, ascending
@@ -218,30 +219,31 @@ bool topk_split_device() {
     static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
     static const int env = env_tristate("STRATA_TOPK_SPLIT");
     if (env == 0) return false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (ok[dev] == 0) {
-        int major = 0, minor = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = (env == 1 || strata::sm75_default(major, minor)) ? 1 : 2;   // Turing, STRATA_SM75_PERF=1
-    }
-    return ok[dev] == 1;
+    (void) ok;
+    const QsaDeviceProps* p = qsa_current_device_props();
+    return p != nullptr && (env == 1 || strata::sm75_default(p->major, p->minor));
 }
 
 bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                           int32_t* ids, cudaStream_t s) {
+    if (max_blocks <= 0) return false;
     const int64_t nch = (max_blocks + SP_CH - 1) / SP_CH;
-    if (nq < 1 || nq > SP_MAXQ || nch > SP_MAXCH) return false;
-    static void* hist_ptr[64] = {};
+    if (nq < 1 || nq > SP_MAXQ || nch < 1 || nch > SP_MAXCH) return false;
+    static std::atomic<void*> hist_ptr[64] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (hist_ptr[dev] == nullptr && cudaGetSymbolAddress(&hist_ptr[dev], g_sp_hist) != cudaSuccess) {
-        cudaGetLastError();
-        hist_ptr[dev] = nullptr;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    void* hp = hist_ptr[dev].load(std::memory_order_acquire);
+    if (hp == nullptr) {
+        if (cudaGetSymbolAddress(&hp, g_sp_hist) != cudaSuccess || hp == nullptr) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        hist_ptr[dev].store(hp, std::memory_order_release);
+    }
+    if (cudaMemsetAsync(hp, 0, (size_t) nq * 4 * 256 * sizeof(int), s) != cudaSuccess) {
+        (void) cudaGetLastError();
         return false;
     }
-    if (cudaMemsetAsync(hist_ptr[dev], 0, (size_t) nq * 4 * 256 * sizeof(int), s) != cudaSuccess) return false;
     const dim3 grid((unsigned) nch, (unsigned) nq);
     topk_split_hist_kernel<0><<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
     topk_split_hist_kernel<1><<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
@@ -249,6 +251,7 @@ bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq,
     topk_split_hist_kernel<3><<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
     topk_split_count_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
     topk_split_emit_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks, cap, ids);
+    if (cudaGetLastError() != cudaSuccess) return false;
     return true;
 }
 #endif
@@ -303,7 +306,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x;
     if (n_kv <= width) {
-        if (t == 0) g_tk_fail[qi] = 0;
+        if (t == 0 && qi < TS_MAXQ) g_tk_fail[qi] = 0;
         for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
         return;
     }
@@ -313,7 +316,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     int ts = TS_STRIDE;                           // the sampling stride: a function of nb, so uniform over the CTA
     while (ts < TS_STRIDE_MAX && nb > (int64_t) TS_CAP * ts) ts <<= 1;
     const int ns = (int) ((nb + ts - 1) / ts);
-    if (ns > TS_CAP) { if (t == 0) g_tk_fail[qi] = 1; return; }
+    if (ns > TS_CAP) { if (t == 0 && qi < TS_MAXQ) g_tk_fail[qi] = 1; return; }
     // 1. the bound: the KS-th largest of every ts-th block's key (a block without cells counts as the smallest key)
     for (int i = t; i < ns; i += TK_T) {
         const int64_t b = (int64_t) i * ts;
@@ -362,10 +365,10 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     STRATA_HIP_LDS_BARRIER();
     const int n = s_cnt;
     if (n > TS_CAP || s_cells < width) {   // the bound was too low or too high: the wide kernel takes this query
-        if (t == 0) g_tk_fail[qi] = 1;
+        if (t == 0 && qi < TS_MAXQ) g_tk_fail[qi] = 1;
         return;
     }
-    if (t == 0) g_tk_fail[qi] = 0;
+    if (t == 0 && qi < TS_MAXQ) g_tk_fail[qi] = 0;
     // 3. block_topk_kernel's threshold over the candidates (weighted)
     prefix = 0;
     int above = 0;
@@ -456,15 +459,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
 bool topk_sample_on() {
     static const int env = env_tristate("STRATA_TOPK_SAMPLE");
     if (env >= 0) return env != 0;
-    static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (ok[dev] == 0) {
-        int major = 0, minor = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = (strata::sm75_default(major, minor) || sm70_default_on(major, minor)) ? 1 : 2;
-    }
-    return ok[dev] == 1;
+    const QsaDeviceProps* p = qsa_current_device_props();
+    return p != nullptr && (strata::sm75_default(p->major, p->minor) || sm70_default_on(p->major, p->minor));
 }
 #endif

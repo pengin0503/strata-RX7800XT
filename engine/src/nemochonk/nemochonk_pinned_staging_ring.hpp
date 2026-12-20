@@ -136,12 +136,14 @@ class PinnedStagingRing {
 
   // Register a pinned host weight-file offset extent [offset, offset + len).
   bool register_pinned_offset_extent(uint64_t offset, uint64_t len) noexcept {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     return offset_extents_.register_range(offset, len);
   }
 
   // Register a pinned spare host pointer extent [ptr, ptr + len).
   bool register_pinned_spare_extent(const void* ptr, size_t len) noexcept {
     if (ptr == nullptr || len == 0) return false;
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     return spare_extents_.register_range(addr, static_cast<uintptr_t>(len));
   }
@@ -154,40 +156,61 @@ class PinnedStagingRing {
 
   // Pure-C++ O(1) range check across registered pinned offset extents.
   bool offset_pinned(uint64_t offset, uint64_t len) const noexcept {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     return offset_extents_.contains(offset, len);
   }
 
   // Pure-C++ O(1) range check across registered pinned spare host pointer extents.
   bool spare_pinned(const void* ptr, size_t len) const noexcept {
     if (ptr == nullptr || len == 0) return false;
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     return spare_extents_.contains(addr, static_cast<uintptr_t>(len));
   }
 
   bool is_transfer_pinned(const SwapTransferRequest& req) const noexcept {
     if (req.bytes == 0 || req.src_host == nullptr) return false;
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (req.use_offset_check) {
-      if (offset_pinned(req.src_offset, static_cast<uint64_t>(req.bytes))) {
+      if (offset_extents_.contains(req.src_offset, static_cast<uint64_t>(req.bytes))) {
         return true;
       }
     }
-    return spare_pinned(req.src_host, req.bytes);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(req.src_host);
+    return spare_extents_.contains(addr, static_cast<uintptr_t>(req.bytes));
   }
 
-  size_t offset_extent_count() const noexcept { return offset_extents_.size(); }
-  size_t spare_extent_count() const noexcept { return spare_extents_.size(); }
+  size_t offset_extent_count() const noexcept {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return offset_extents_.size();
+  }
+  size_t spare_extent_count() const noexcept {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return spare_extents_.size();
+  }
 
   size_t slot_capacity_bytes() const noexcept { return slot_capacity_bytes_; }
-  size_t staging_bytes_allocated() const noexcept { return adapt_stage_bytes_; }
-  bool is_staging_allocated() const noexcept { return adapt_stage_ != nullptr; }
-  uint32_t active_bank() const noexcept { return ring_cursor_.cur_bank(); }
+  size_t staging_bytes_allocated() const noexcept {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return adapt_stage_bytes_;
+  }
+  bool is_staging_allocated() const noexcept {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return adapt_stage_ != nullptr;
+  }
+  uint32_t active_bank() const noexcept {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return ring_cursor_.cur_bank();
+  }
 
   bool bank_busy(uint32_t bank_idx) const noexcept {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     return ring_cursor_.bank_busy(bank_idx);
   }
 
   const StagingEventHandle& bank_event(uint32_t bank_idx) const noexcept {
-    return ring_cursor_.bank_event(bank_idx < kStagingBankCount ? bank_idx : 0U);
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return ring_cursor_.bank_event(bank_idx);
   }
 
   const PinnedStagingStats& stats() const noexcept { return stats_; }
@@ -477,6 +500,12 @@ class PinnedStagingRing {
     (void)ring_cursor_.flip_bank();
     ++res.bank_flips;
     ++stats_.bank_flips;
+    if (!ok) {
+      // Recording the fence failed; drain synchronously so a stale event cannot falsely protect the bank.
+      if (sync_bank(bank)) {
+        ++res.bank_waits;
+      }
+    }
     return ok;
   }
 

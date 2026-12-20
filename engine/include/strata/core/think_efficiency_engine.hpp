@@ -12,6 +12,7 @@
 #include "strata/core/v7_think_controls.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -33,8 +34,8 @@ public:
         : ctl_(ctl),
           close_think_id_(close_think_token_id),
           hesitation_ids_(std::move(hesitation_token_ids)) {
-        swi_.enabled = (ctl.swireasoning_entropy_h > 0.0f);
-        swi_.fixed_threshold = ctl.swireasoning_entropy_h;
+        swi_.enabled = (std::isfinite(ctl.swireasoning_entropy_h) && ctl.swireasoning_entropy_h > 0.0f);
+        swi_.fixed_threshold = swi_.enabled ? ctl.swireasoning_entropy_h : 0.0f;
     }
 
     void set_rom_csc(const RomCscDetector& det) noexcept { rom_ = det; }
@@ -44,21 +45,26 @@ public:
     ThinkStepAction step(bool in_think_block, int think_tokens_generated,
                          float prev_entropy_nats, float rom_stop_prob = 0.0f) noexcept {
         ThinkStepAction act{};
-        if (!in_think_block) return act;
+        if (!in_think_block) {
+            rom_.current_hits = 0;
+            swi_.in_latent_mode = false;
+            swi_.latent_steps = 0;
+            return act;
+        }
 
         // 1. Hesitation penalty on overthinking markers inside <think>
-        if (ctl_.hesitation_penalty < 0.0f && !hesitation_ids_.empty()) {
+        if (std::isfinite(ctl_.hesitation_penalty) && ctl_.hesitation_penalty < 0.0f && !hesitation_ids_.empty()) {
             act.apply_hesitation_penalty = true;
             act.hesitation_delta = ctl_.hesitation_penalty;
         }
 
         // 2. Soft-to-Hard </think> budget ramp (85%..100% of think_hard_cap)
         if (ctl_.think_hard_cap > 0 && close_think_id_ >= 0) {
-            const int soft_start = (ctl_.think_hard_cap * 85) / 100;
+            const int soft_start = static_cast<int>((static_cast<int64_t>(ctl_.think_hard_cap) * 85) / 100);
             if (think_tokens_generated >= ctl_.think_hard_cap) {
                 act.force_close_think = true;
             } else if (think_tokens_generated >= soft_start) {
-                const int span = std::max(1, ctl_.think_hard_cap - soft_start);
+                const int span = (std::max)(1, ctl_.think_hard_cap - soft_start);
                 const float frac = static_cast<float>(think_tokens_generated - soft_start) / static_cast<float>(span);
                 act.close_think_logit_boost = 1.0f + 7.0f * frac;  // +1.0 .. +8.0 logit ramp
             }
@@ -70,7 +76,7 @@ public:
         }
 
         // 4. SwiReasoning latent-thought entropy switch
-        if (ctl_.swireasoning_entropy_h > 0.0f) {
+        if (std::isfinite(ctl_.swireasoning_entropy_h) && ctl_.swireasoning_entropy_h > 0.0f) {
             act.enter_latent_thought = swireasoning_step(swi_, prev_entropy_nats);
         }
 

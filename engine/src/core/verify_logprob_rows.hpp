@@ -61,8 +61,12 @@ inline void choose_logprob_topk(const float* row, int64_t vocab, int64_t k, std:
 inline bool write_logprob_rows(const float* logits, int64_t vocab, const int32_t* targets,
                                int T, int64_t pos0, int32_t extra_id, int topk,
                                std::FILE* out, std::string& err) {
+    if (logits == nullptr || targets == nullptr || out == nullptr || vocab <= 0 || T <= 0) {
+        err = "window_logprobs: invalid arguments";
+        return false;
+    }
     const bool has_extra = extra_id >= 0 && extra_id < vocab;
-    const auto k = std::min<int64_t>(topk, vocab);
+    const auto k = (std::min)(static_cast<int64_t>(topk), vocab);
     thread_local std::vector<int32_t> order;
     for (int t = 0; t < T; ++t) {
         const float* row = logits + (size_t) t * (size_t) vocab;
@@ -88,12 +92,12 @@ inline bool write_logprob_rows(const float* logits, int64_t vocab, const int32_t
         if (masked_score) {
             double sum_without = sums.without;
             double pivot = maxv;
-            if (sum_without < std::numeric_limits<double>::min()) {
+            if (sum_without < (std::numeric_limits<double>::min)()) {
                 // An overwhelmingly likely extra token can underflow every
                 // other exponential. Recenter the masked distribution only then.
                 pivot = -std::numeric_limits<double>::infinity();
                 for (int64_t v = 0; v < vocab; ++v)
-                    if (v != extra_id) pivot = std::max(pivot, (double) row[v]);
+                    if (v != extra_id) pivot = (std::max)(pivot, (double) row[v]);
                 if (std::isfinite(pivot)) {
                     sum_without = 0.0;
                     for (int64_t v = 0; v < vocab; ++v)

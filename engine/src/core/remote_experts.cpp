@@ -114,7 +114,7 @@ bool remote_env_flag(const char* name, bool default_on) {
     char* end = nullptr;
     errno = 0;
     const long parsed = std::strtol(v, &end, 10);
-    if (end != v && errno != ERANGE) return parsed != 0;
+    if (end != v && *end == '\0' && errno != ERANGE) return parsed != 0;
     return default_on;
 }
 
@@ -166,20 +166,20 @@ void RemoteExperts::close() {
     if (scope.ok) {
         if (stream_ != nullptr) cudaStreamSynchronize(stream_);
         if (read_stream_ != nullptr) cudaStreamSynchronize(read_stream_);
-        cache_.close();
-        free_dev(d_x_);
-        free_dev(d_out_);
-        free_dev(d_q8_);
-        free_dev(d_scales_);
-        free_dev(d_xr_);
-        free_dev(d_scratch_);
-        free_dev(d_meta_);
-        free_host(h_x_);
-        free_host(h_out_);
-        free_host(h_meta_);
-        if (stream_ != nullptr) { cudaStreamDestroy(stream_); stream_ = nullptr; }
-        if (read_stream_ != nullptr) { cudaStreamDestroy(read_stream_); read_stream_ = nullptr; }
     }
+    cache_.close();
+    free_dev(d_x_);
+    free_dev(d_out_);
+    free_dev(d_q8_);
+    free_dev(d_scales_);
+    free_dev(d_xr_);
+    free_dev(d_scratch_);
+    free_dev(d_meta_);
+    free_host(h_x_);
+    free_host(h_out_);
+    free_host(h_meta_);
+    if (stream_ != nullptr) { cudaStreamDestroy(stream_); stream_ = nullptr; }
+    if (read_stream_ != nullptr) { cudaStreamDestroy(read_stream_); read_stream_ = nullptr; }
     device_ = -1;
     stream_ = nullptr;
     read_stream_ = nullptr;
@@ -225,13 +225,13 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     if (!check(cudaMemGetInfo(&free_bytes, &total_bytes), "free memory", err, device)) { close(); return false; }
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     // RX 7800 XT (gfx1101) Win11 WDDM Safe HIP Cap awareness: never exceed 14848 MiB.
-    const uint64_t usable_bytes = std::min<uint64_t>((uint64_t) free_bytes, kRx7800XtSafeHipCapBytes);
+    const uint64_t usable_bytes = (std::min)(static_cast<uint64_t>(free_bytes), kRx7800XtSafeHipCapBytes);
 #else
     const uint64_t usable_bytes = (uint64_t) free_bytes;
 #endif
     uint64_t needed = 0;
     std::vector<std::pair<int32_t, int32_t>> selected;
-    selected.reserve((size_t) std::min<uint64_t>((uint64_t) slots, total_pairs));
+    selected.reserve(static_cast<size_t>((std::min)(static_cast<uint64_t>(slots), total_pairs)));
     std::vector<uint8_t> picked(claimed.size(), 0);
     for (const auto& pair : ranked) {
         if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
@@ -276,16 +276,19 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         }
     }
     const auto& first = selected.front();
-    if (!cache_.verify_slot(cache_.slot_of(first.first, first.second), source.blob(first.first, first.second),
+    const uint8_t* verify_blob = source.blob(first.first, first.second);
+    if (verify_blob == nullptr ||
+        !cache_.verify_slot(cache_.slot_of(first.first, first.second), verify_blob,
                             err, (int64_t) lay.blob_bytes(first.first))) {
+        if (verify_blob == nullptr) err = "missing expert blob during verify";
         err = dev_prefix(device) + err;
         close(); return false;
     }
 
     int64_t ff = FF;
     if (lay.native)
-        for (const auto& f : lay.fmt) ff = std::max<int64_t>(ff, f.n_ff);
-    const size_t scratch = std::max<size_t>(
+        for (const auto& f : lay.fmt) ff = (std::max)(ff, static_cast<int64_t>(f.n_ff));
+    const size_t scratch = (std::max)(
         (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, ff),
         strata::kernels::native_expert_scratch_bytes(CAP, ff));
     const size_t meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
@@ -377,6 +380,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     }
     const uint32_t gen = gscratch.gen;
     const int32_t* layer_primary_res = primary_res ? (primary_res + (size_t) layer * (size_t) n_expert_) : nullptr;
+    const uint64_t computed_before = computed_;
     std::fill(group_of_.begin(), group_of_.begin() + n, -1);
     for (int64_t i = 0; i < n; ++i) {
         const int32_t e = ids[i];
@@ -440,6 +444,8 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         groups_ = 0;
         group_id_.clear();
         original_row_.clear();
+        std::fill(owned_.begin(), owned_.begin() + n, 0);
+        computed_ = computed_before;
     };
     DeviceScope scope(device_);
     if (!scope.ok) { reset_pending(); err = scope.error(device_); return false; }
@@ -545,6 +551,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
         hit[i] = 1;
     }
     if (queued && !check(cudaStreamSynchronize(read_stream_), "cache read wait", err, device_)) {
+        std::fprintf(stderr, "strata: %s (asynchronous D2H drain failed)\n", err.c_str());
         std::fill(hit, hit + n, 0);
         return false;
     }
@@ -552,7 +559,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
 }
 
 bool RemotePrefillSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
-    if (dst != nullptr && from_helper(layer, expert)) {
+    if (dst != nullptr && layer >= 0 && layer <= INT32_MAX && expert >= 0 && expert <= INT32_MAX && from_helper(layer, expert)) {
         const int32_t l = (int32_t) layer, e = (int32_t) expert;
         uint8_t* d = dst;
         std::string err;

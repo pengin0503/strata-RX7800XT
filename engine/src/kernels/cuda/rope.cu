@@ -170,7 +170,12 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
         std::fprintf(stderr, "rope_neox_apply: n_rot %d must be even and <= head_dim %d\n", n_rot, head_dim);
         std::exit(1);
     }
-    const unsigned grid = (unsigned) ((rows + kRopeWarpsPerBlock - 1) / kRopeWarpsPerBlock);
+    const int64_t grid_i64 = (rows + kRopeWarpsPerBlock - 1) / kRopeWarpsPerBlock;
+    if (grid_i64 <= 0 || grid_i64 > 0x7fffffffLL) {
+        std::fprintf(stderr, "rope_neox_apply: grid %lld out of range\n", (long long) grid_i64);
+        std::exit(1);
+    }
+    const unsigned grid = (unsigned) grid_i64;
     rope_neox_kernel<<<grid, kRopeThreads, 0, (cudaStream_t) stream>>>(x, out, rows, head_dim, n_rot, cos_tab,
                                                                        sin_tab, pos, mrope_table());
     const cudaError_t e = cudaGetLastError();
@@ -179,7 +184,13 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
         std::exit(1);
     }
 #if !defined(__HIP_PLATFORM_AMD__)
-    if (stream == nullptr) cudaDeviceSynchronize();
+    if (stream == nullptr) {
+        const cudaError_t se = cudaDeviceSynchronize();
+        if (se != cudaSuccess) {
+            std::fprintf(stderr, "rope_neox_apply sync: %s\n", cudaGetErrorString(se));
+            std::exit(1);
+        }
+    }
 #endif
 }
 

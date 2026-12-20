@@ -3,6 +3,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRATA_SWIFT_HD __host__ __device__
@@ -24,7 +25,10 @@ struct SwiftMidTopK {
         return end != fraction && *end == '\0' && m >= .92f && m < 1.f ? SwiftMidTopK{m} : SwiftMidTopK{};
     }
     static SwiftMidTopK from_env() {
-        return parse(std::getenv("STRATA_SWIFT_TOPK_MID"), std::getenv("STRATA_SWIFT_TOPK_MASS"));
+        const char* mid_raw = std::getenv("STRATA_SWIFT_TOPK_MID");
+        std::string mid_copy = mid_raw ? std::string(mid_raw) : std::string();
+        const char* mass_raw = std::getenv("STRATA_SWIFT_TOPK_MASS");
+        return parse(mid_raw ? mid_copy.c_str() : nullptr, mass_raw);
     }
     static bool geometry(int layers, int experts, int k, int embd, int ff) {
         return layers == 40 && experts == 256 && k == 8 && embd == 2048 && ff == 512;

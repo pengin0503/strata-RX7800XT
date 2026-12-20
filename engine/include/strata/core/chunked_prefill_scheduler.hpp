@@ -451,7 +451,9 @@ public:
                 const std::uint32_t aligned = (chunk / cfg_.tile_alignment) * cfg_.tile_alignment;
                 if (aligned > 0u) {
                     chunk = aligned;
-                } else if (!plan.anti_starvation_triggered) {
+                } else if (!plan.anti_starvation_triggered &&
+                           !(cfg_.max_prefill_starvation_steps > 0u &&
+                             st->starved_steps >= cfg_.max_prefill_starvation_steps)) {
                     continue;
                 }
             }
@@ -596,8 +598,14 @@ private:
     static ChunkedPrefillConfig sanitize_config(ChunkedPrefillConfig cfg) noexcept {
         if (cfg.tile_alignment == 0u) cfg.tile_alignment = 1u;
         if (cfg.min_prefill_chunk == 0u) cfg.min_prefill_chunk = 1u;
+        if (cfg.vram_safety_floor_mib > cfg.vram_cap_mib) {
+            cfg.vram_safety_floor_mib = cfg.vram_cap_mib;
+        }
         if (cfg.vram_throttle_headroom_mib < cfg.vram_safety_floor_mib) {
             cfg.vram_throttle_headroom_mib = cfg.vram_safety_floor_mib;
+        }
+        if (cfg.vram_throttle_headroom_mib > cfg.vram_cap_mib) {
+            cfg.vram_throttle_headroom_mib = cfg.vram_cap_mib;
         }
         cfg.kv_mib_per_token = sota_common::sanitize_finite_f64(cfg.kv_mib_per_token, 0.0);
         if (cfg.kv_mib_per_token < 0.0) cfg.kv_mib_per_token = 0.0;

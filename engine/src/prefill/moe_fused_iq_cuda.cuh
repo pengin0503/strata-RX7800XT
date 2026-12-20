@@ -364,7 +364,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         if (dec) load_stage(0, raw);
         if (dec && TWO_PASS && 2 < NS) issue(2);
         put(raw, 0);
-        if (dec) load_stage(1, raw);
+        if (dec && 1 < NS) load_stage(1, raw);
         // a warp whose rows are all past the tile's end only takes part in the loads
         const bool on0 = nb0 < nrows, on1 = nb0 + 8 < nrows;
         float acc[4][2][4];

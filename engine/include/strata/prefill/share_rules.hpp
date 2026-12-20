@@ -67,23 +67,29 @@ constexpr int kLinkNt = 32;                    // the share's expert width when 
 constexpr int kLinkNtWide = 64;
 constexpr double kLinkPoolRef = 22.0;          // the pool the 3.4 was measured with (EPYC 9B14: 22 workers)
 inline double link_pool_factor(int workers) {
-    return workers > 0 ? std::min(1.0, std::pow((double) workers / kLinkPoolRef, 0.15)) : 1.0;
+    return workers > 0 ? (std::min)(1.0, std::pow((double) workers / kLinkPoolRef, 0.15)) : 1.0;
 }
 /// The rule from the stream floor F (ms) itself: one card's F is (experts not on it) x blob / link; a layer split's is the sum over its stages, because a chunk passes through every stage in turn.
 inline LinkRule link_rule_floor(double f, int pool_workers) {
     LinkRule r;
-    if (!(f > 0.0)) return r;
+    if (!std::isfinite(f) || !(f > 0.0)) return r;
     r.floor_ms = f;
     const double t = f <= kLinkKneeMs ? kLinkTokensPerFloorMs * f : kLinkTokensPerFloorMs * kLinkKneeMs + kLinkTokensPerMsAbove * (f - kLinkKneeMs);
-    int64_t lim = (int64_t) (t * link_pool_factor(pool_workers)) / kShareLimitGrid * kShareLimitGrid;
-    lim = std::min<int64_t>(kShareLimitMax, std::max<int64_t>(kShareLimitNew, lim));
+    const double scaled = t * link_pool_factor(pool_workers);
+    int64_t lim = kShareLimitMax;
+    if (std::isfinite(scaled) && scaled < (double) kShareLimitMax) {
+        const int64_t raw = scaled > 0.0 ? (int64_t) scaled : 0;
+        lim = raw / kShareLimitGrid * kShareLimitGrid;
+    }
+    lim = (std::min<int64_t>)(kShareLimitMax, (std::max<int64_t>)(kShareLimitNew, lim));
     r.limit = lim;
     r.nt = lim > kShareLimitNew ? (f >= kLinkWideFloorMs ? kLinkNtWide : kLinkNt) : 0;
     r.arm = true;
     return r;
 }
 inline LinkRule link_rule(const LinkRuleIn& in) {
-    if (!(in.link_gbps > 0.0) || in.total <= 0 || in.resident < 0 || in.resident >= in.total || !(in.blob_mb > 0.0)) return LinkRule{};
+    if (!std::isfinite(in.link_gbps) || !(in.link_gbps > 0.0) || in.total <= 0 || in.resident < 0 || in.resident >= in.total ||
+        !std::isfinite(in.blob_mb) || !(in.blob_mb > 0.0)) return LinkRule{};
     return link_rule_floor((double) (in.total - in.resident) * in.blob_mb / in.link_gbps, in.pool_workers);
 }
 /// STRATA_PREFILL_CPU_SHARE_AUTO as the engine reads it: -1 unset (or empty), 1 for exactly "1", 0 for any other value.
@@ -142,15 +148,15 @@ inline ShareVerdict default_share_memory_verdict(const ShareMemory& m) {
     ShareVerdict v;
     const double gib = 1073741824.0;
     char buf[300];
-    if (m.avail_ram != kUnknown && m.avail_ram < m.buffer_bytes + kShareRamMargin) {
+    if (m.avail_ram != kUnknown && (m.buffer_bytes > m.avail_ram || m.avail_ram - m.buffer_bytes < kShareRamMargin)) {
         std::snprintf(buf, sizeof buf, "only %.1f GiB of RAM is free (the share needs %.2f GiB and %.1f GiB left over)",
                       (double) m.avail_ram / gib, (double) m.buffer_bytes / gib, (double) kShareRamMargin / gib);
         v.arm = false;
-    } else if (m.avail_commit != kUnknown && m.avail_commit < m.buffer_bytes + kShareCommitFloor) {
+    } else if (m.avail_commit != kUnknown && (m.buffer_bytes > m.avail_commit || m.avail_commit - m.buffer_bytes < kShareCommitFloor)) {
         std::snprintf(buf, sizeof buf, "only %.1f GiB of the Windows commit limit is left (the share needs %.2f GiB and %.1f GiB left over)",
                       (double) m.avail_commit / gib, (double) m.buffer_bytes / gib, (double) kShareCommitFloor / gib);
         v.arm = false;
-    } else if (m.inplace_bytes > 0 && m.avail_ram != kUnknown && m.inplace_bytes + kShareRamMargin > m.avail_ram) {
+    } else if (m.inplace_bytes > 0 && m.avail_ram != kUnknown && (m.inplace_bytes > m.avail_ram || m.avail_ram - m.inplace_bytes < kShareRamMargin)) {
         std::snprintf(buf, sizeof buf, "the experts it would read are %.1f GiB of file pages and only %.1f GiB of RAM is free to keep them",
                       (double) m.inplace_bytes / gib, (double) m.avail_ram / gib);
         v.arm = false;

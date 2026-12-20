@@ -41,8 +41,12 @@ void MpiRuntime::require_active() const {
 void MpiRuntime::check(int result, const char* operation) {
     if (result == MPI_SUCCESS) return;
     char message[MPI_MAX_ERROR_STRING]; int length = 0;
-    MPI_Error_string(result, message, &length);
-    fail(std::string(operation) + ": " + std::string(message, length));
+    if (MPI_Error_string(result, message, &length) == MPI_SUCCESS &&
+        length > 0 && length <= MPI_MAX_ERROR_STRING) {
+        fail(std::string(operation) + ": " + std::string(message, static_cast<size_t>(length)));
+    } else {
+        fail(std::string(operation) + ": MPI error " + std::to_string(result));
+    }
 }
 
 void MpiRuntime::wait(MPI_Request& request, const char* operation, bool idle, bool short_poll) {

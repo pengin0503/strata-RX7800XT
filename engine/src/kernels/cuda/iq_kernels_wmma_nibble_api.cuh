@@ -4,11 +4,12 @@ namespace strata::core::nibble {
 
 #if STRATA_NIBBLE_KERNELS_BUILT
 namespace {
-int g_rev_ready[64];   // per device: 0 not built, 1 built, 2 a grid entry not unique (refused)
+std::atomic<int> g_rev_ready[64];   // per device: 0 not built, 1 built, 2 a grid entry not unique (refused)
 
 bool rev_ready() {
     int dev = 0;
-    return cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_rev_ready[dev] == 1;
+    return cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 &&
+           g_rev_ready[dev].load(std::memory_order_acquire) == 1;
 }
 }  // namespace
 #endif
@@ -21,8 +22,9 @@ int prepare(void* stream) {
 #else
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return (int) cudaErrorInvalidDevice;
 #endif
-    if (g_rev_ready[dev] == 1) return 0;
-    if (g_rev_ready[dev] == 2) return (int) cudaErrorInvalidValue;
+    const int state = g_rev_ready[dev].load(std::memory_order_acquire);
+    if (state == 1) return 0;
+    if (state == 2) return (int) cudaErrorInvalidValue;
     cudaStream_t s = (cudaStream_t) stream;
     strata::kernels::nib_rev_clear_kernel<<<(strata::kernels::kNibRev22 + 255) / 256, 256, 0, s>>>();
     strata::kernels::nib_rev_fill_kernel<<<(1024 + 256 + 512 + 255) / 256, 256, 0, s>>>();
@@ -31,7 +33,7 @@ int prepare(void* stream) {
     if (e == cudaSuccess) e = cudaStreamSynchronize(s);
     if (e == cudaSuccess) e = cudaMemcpyFromSymbol(&bad, strata::kernels::g_nib_rev_bad, sizeof bad);
     if (e != cudaSuccess) return (int) e;
-    g_rev_ready[dev] = bad == 0 ? 1 : 2;
+    g_rev_ready[dev].store(bad == 0 ? 1 : 2, std::memory_order_release);
     return bad == 0 ? 0 : (int) cudaErrorInvalidValue;
 #else
     (void) stream;
@@ -517,7 +519,7 @@ bool w2_on() {
 
 bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, int K, const void* X, int ldx,
                          const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream) {
-    if (n_out % WG_BN != 0 || n_experts <= 0 || max_rows <= 0 || ldy % 4 != 0) return false;
+    if (!W || !X || !bounds || !Y || n_out <= 0 || K <= 0 || n_out % WG_BN != 0 || n_experts <= 0 || max_rows <= 0 || ldy % 4 != 0) return false;
     {   // the tiles are tensor-core kernels: a pre-Volta card has no body for them (the sm_60 pass compiles them empty)
         int cur = 0, major = 0;
         if (cudaGetDevice(&cur) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, cur) != cudaSuccess ||
@@ -543,20 +545,26 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
     const bool nl = ty == 20 && K % 256 != 0;   // IQ4_NL down (K=640): there is no WK=256 path for this K
     if (q20 || nl ? K % 128 != 0 : (K % 256 != 0 || !is_iq(ty))) return false;
     const size_t row_bytes = iq_row_bytes(ty, K);
+    if (ldx % 8 != 0 || ((uintptr_t) X & 15u) != 0u || ((uintptr_t) Y & 15u) != 0u) return false;
     const int mt = (max_rows + WG_MT * WG_BM - 1) / (WG_MT * WG_BM);   // row chunks per expert
+    if ((long long) n_experts * mt > 65535) return false;
     const dim3 grid((unsigned) (n_out / WG_BN), (unsigned) (n_experts * mt));
     cudaStream_t s = (cudaStream_t) stream;
     auto smem = [](int wk) { return (size_t) WG_BN * (wk + 8) * 2 + (size_t) WG_BM * (WG_XK + 8) * 2; };
     // the shared-memory attribute belongs to the current device, so it is set on each card: with one flag for the
     // process a layer split's second card launched without it and the prompt stopped ("the WMMA expert tiles could not launch")
-    static bool attr[64];
+    static std::atomic<bool> attr[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!attr[dev]) {
-        cudaFuncSetAttribute(gemm_iq_f16_grouped_kernel<256, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem(256));
-        cudaFuncSetAttribute(gemm_iq_f16_grouped_kernel<128, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem(128));
-        cudaFuncSetAttribute(gemm_iq_f16_grouped_kernel<128, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem(128));
-        attr[dev] = true;
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        const cudaError_t e1 = cudaFuncSetAttribute(gemm_iq_f16_grouped_kernel<256, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem(256));
+        const cudaError_t e2 = cudaFuncSetAttribute(gemm_iq_f16_grouped_kernel<128, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem(128));
+        const cudaError_t e3 = cudaFuncSetAttribute(gemm_iq_f16_grouped_kernel<128, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem(128));
+        if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        attr[dev].store(true, std::memory_order_release);
     }
     if (q20)
         gemm_iq_f16_grouped_kernel<128, true><<<grid, WG_THREADS, smem(128), s>>>(ty, (const uint8_t*) W, expert_bytes, row_bytes, K,

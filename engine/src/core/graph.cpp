@@ -117,6 +117,7 @@ bool CapturedGraph::end_unchecked(void* stream, std::string& err) {
 
     e = cudaEventCreateWithFlags(&done_, cudaEventDisableTiming);
     if (e != cudaSuccess || done_ == nullptr) {
+        (void) cudaStreamSynchronize((cudaStream_t) stream);
         reset();
         return e != cudaSuccess ? fail(err, "cudaEventCreateWithFlags", e)
                                 : (err = "end: cudaEventCreateWithFlags returned null event", false);
@@ -236,7 +237,12 @@ bool GraphRegistry::record_shape(const ShapeGraphKey& key,
         graphs_.reserve(effective_max);
     }
     lru_order_.push_front(key);
-    graphs_.emplace(key, Entry{std::move(g), lru_order_.begin(), est_vram_bytes});
+    try {
+        graphs_.emplace(key, Entry{std::move(g), lru_order_.begin(), est_vram_bytes});
+    } catch (...) {
+        lru_order_.pop_front();
+        throw;
+    }
     current_vram_bytes_ += est_vram_bytes;
     ++captures_;
     return true;
@@ -303,7 +309,7 @@ bool GraphRegistry::launch_shape(const ShapeGraphKey& key, int timeout_ms, std::
 }
 
 void GraphRegistry::sync_before_destroy() const {
-    if (stream_ != nullptr && !graphs_.empty()) {
+    if (!graphs_.empty()) {
         (void) cudaStreamSynchronize((cudaStream_t) stream_);
     }
 }

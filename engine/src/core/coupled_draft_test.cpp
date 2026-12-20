@@ -92,7 +92,7 @@ double legacy_gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
     z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
     z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
     z ^= z >> 31u;
-    const double u = (static_cast<double>(z >> 11u) + 0.5) * (1.0 / 9007199254740992.0);
+    const double u = static_cast<double>((z >> 11u) | 1ull) * (1.0 / 9007199254740992.0);
     return -std::log(u);
 }
 

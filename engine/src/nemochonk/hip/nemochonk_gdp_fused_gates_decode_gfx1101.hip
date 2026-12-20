@@ -290,7 +290,7 @@ NC_GDP_FUSED_HD float gdp_compute_log_decay_f32(
   const float x = gdp_fused_sanitize_f32(alpha_logit) + gdp_fused_sanitize_f32(dt_bias);
   const float sp = gdp_stable_softplus_f32(x);
   const float a_exp = gdp_fused_exp_f32(gdp_fused_sanitize_f32(a_log));
-  float log_decay = -a_exp * sp;
+  float log_decay = (sp == 0.0f) ? 0.0f : (-a_exp * sp);
   if (has_decay_lower_bound && log_decay < decay_lower_bound) {
     log_decay = decay_lower_bound;
   }
@@ -816,7 +816,8 @@ inline hipError_t launch_gdp_gates_fused_gfx1101(
   if (w_decay_beta == nullptr || a_log == nullptr || log_decay_out == nullptr || beta_out == nullptr) {
     return hipErrorInvalidValue;
   }
-  if (params.num_tokens < 0 || params.num_heads <= 0 || params.num_beta_per_head <= 0) {
+  if (params.num_tokens < 0 || params.num_heads <= 0 || params.num_beta_per_head <= 0 ||
+      params.alpha_col_offset < 0 || params.alpha_head_stride < 0 || params.beta_head_stride < 0) {
     return hipErrorInvalidValue;
   }
   if (params.num_tokens == 0) {
@@ -830,6 +831,9 @@ inline hipError_t launch_gdp_gates_fused_gfx1101(
       gdp_resolve_w_row_stride(params.w_row_stride, params.num_heads, params.num_beta_per_head);
   const int64_t beta_off = gdp_resolve_beta_col_offset(
       params.beta_col_offset, params.alpha_col_offset, params.alpha_head_stride, params.num_heads);
+  if (beta_off < 0) {
+    return hipErrorInvalidValue;
+  }
   const uint64_t total = static_cast<uint64_t>(params.num_tokens) * static_cast<uint64_t>(params.num_heads);
   const uint64_t blocks = (total + static_cast<uint64_t>(kGdpFusedBlockThreads) - 1ull) /
                           static_cast<uint64_t>(kGdpFusedBlockThreads);
@@ -885,7 +889,8 @@ inline hipError_t launch_fused_recurrent_gdp_decode_gfx1101(
     return hipErrorInvalidValue;
   }
   if (params.batch_size < 0 || params.num_heads <= 0 || params.spec_len < 1 ||
-      params.spec_len > kGdpFusedMaxSpecLen || params.num_state_slots <= 0) {
+      params.spec_len > kGdpFusedMaxSpecLen || params.num_state_slots <= 0 ||
+      params.alpha_col_offset < 0 || params.alpha_head_stride < 0 || params.beta_head_stride < 0) {
     return hipErrorInvalidValue;
   }
   if (params.batch_size == 0) {
@@ -902,6 +907,9 @@ inline hipError_t launch_fused_recurrent_gdp_decode_gfx1101(
       gdp_resolve_w_row_stride(params.w_row_stride, params.num_heads, kGdpFusedHouseholderOrder);
   const int64_t beta_off = gdp_resolve_beta_col_offset(
       params.beta_col_offset, params.alpha_col_offset, params.alpha_head_stride, params.num_heads);
+  if (beta_off < 0) {
+    return hipErrorInvalidValue;
+  }
 
   hipLaunchKernelGGL(
       fused_recurrent_gdp_decode_gfx1101_kernel,
@@ -983,7 +991,8 @@ inline bool fused_gdp_gates_host(
   if (w_decay_beta == nullptr || a_log == nullptr || log_decay_out == nullptr || beta_out == nullptr) {
     return false;
   }
-  if (params.num_tokens < 0 || params.num_heads <= 0 || params.num_beta_per_head <= 0) {
+  if (params.num_tokens < 0 || params.num_heads <= 0 || params.num_beta_per_head <= 0 ||
+      params.alpha_col_offset < 0 || params.alpha_head_stride < 0 || params.beta_head_stride < 0) {
     return false;
   }
 
@@ -991,6 +1000,9 @@ inline bool fused_gdp_gates_host(
       gdp_resolve_w_row_stride(params.w_row_stride, params.num_heads, params.num_beta_per_head);
   const int64_t beta_off = gdp_resolve_beta_col_offset(
       params.beta_col_offset, params.alpha_col_offset, params.alpha_head_stride, params.num_heads);
+  if (beta_off < 0) {
+    return false;
+  }
 
   for (int32_t t = 0; t < params.num_tokens; ++t) {
     const bool skip_slot = (params.slot_ids != nullptr) &&
@@ -1054,7 +1066,8 @@ inline bool fused_recurrent_gdp_decode_host(
     return false;
   }
   if (params.batch_size < 0 || params.num_heads <= 0 || params.spec_len < 1 ||
-      params.spec_len > kGdpFusedMaxSpecLen || params.num_state_slots <= 0) {
+      params.spec_len > kGdpFusedMaxSpecLen || params.num_state_slots <= 0 ||
+      params.alpha_col_offset < 0 || params.alpha_head_stride < 0 || params.beta_head_stride < 0) {
     return false;
   }
 
@@ -1062,6 +1075,9 @@ inline bool fused_recurrent_gdp_decode_host(
       gdp_resolve_w_row_stride(params.w_row_stride, params.num_heads, kGdpFusedHouseholderOrder);
   const int64_t beta_off = gdp_resolve_beta_col_offset(
       params.beta_col_offset, params.alpha_col_offset, params.alpha_head_stride, params.num_heads);
+  if (beta_off < 0) {
+    return false;
+  }
   const float eff_q_scale =
       (params.q_scale > 0.0f) ? params.q_scale : (1.0f / std::sqrt(static_cast<float>(kGdpFusedQkDim)));
 

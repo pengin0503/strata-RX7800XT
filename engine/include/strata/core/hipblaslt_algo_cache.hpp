@@ -200,11 +200,12 @@ class HipblasLtSecondaryLayouts {
 public:
     template <class Create, class Launch, class Destroy>
     bool run(int m, bool capturing, Create create, Launch launch, Destroy destroy) {
-        if (b_ && m == m_) return launch(b_, c_);
+        if (b_ && c_ && m == m_) return launch(b_, c_);
 
         Layout b = nullptr, c = nullptr;
-        const bool ok = create(b, c) && launch(b, c);
-        if (ok && !capturing && !b_) {
+        const bool created = create(b, c);
+        const bool ok = created && b && c && launch(b, c);
+        if (ok && !capturing && !b_ && !c_) {
             m_ = m;
             b_ = b;
             c_ = c;
@@ -274,15 +275,17 @@ public:
             std::lock_guard<std::mutex> lock(mu_);
             const auto it = index_.find(key);
             if (it != index_.end()) {
-                evicted.splice(evicted.end(), lru_, it->second);
-                index_.erase(it);
-            }
-            lru_.emplace_front(key, std::move(value));
-            try {
-                index_.emplace(key, lru_.begin());
-            } catch (...) {
-                lru_.pop_front();
-                throw;
+                evicted.emplace_back(it->second->first, std::move(it->second->second));
+                it->second->second = std::move(value);
+                lru_.splice(lru_.begin(), lru_, it->second);
+            } else {
+                lru_.emplace_front(key, std::move(value));
+                try {
+                    index_.emplace(key, lru_.begin());
+                } catch (...) {
+                    lru_.pop_front();
+                    throw;
+                }
             }
             evict_overflow_locked(evicted);
         }

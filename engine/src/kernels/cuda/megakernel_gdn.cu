@@ -15,6 +15,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
@@ -344,7 +345,7 @@ __device__ __forceinline__ bool wave0() { return threadIdx.x < WARP; }
 __device__ __forceinline__ unsigned one0() { return threadIdx.x == 0 ? 1u : 0u; }
 
 __device__ __forceinline__ int grab(unsigned* next, int* slot, unsigned k) {
-    if (wave0()) *slot = (int) __builtin_amdgcn_readfirstlane(atomicAdd(next, threadIdx.x == 0 ? k : 0u));
+    if (threadIdx.x == 0) *slot = (int) atomicAdd(next, k);
     __syncthreads();
     const int it = __builtin_amdgcn_readfirstlane(*slot);
     __syncthreads();
@@ -373,7 +374,7 @@ __device__ __forceinline__ void phase_wait(unsigned* done, unsigned items, unsig
 __device__ __forceinline__ void items_done(unsigned* done, unsigned n, bool all_fence = true) {
     __syncthreads();
     if (all_fence) __threadfence();
-    if (wave0()) __hip_atomic_fetch_add(done, threadIdx.x == 0 ? n : 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    if (threadIdx.x == 0) __hip_atomic_fetch_add(done, n, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 
 template <class Body>
@@ -409,7 +410,9 @@ __device__ __forceinline__ void mk_exit(const MkGdnArgs& a) {
     __syncthreads();
     __threadfence();
     if (wave0()) {
-        const unsigned out = __builtin_amdgcn_readfirstlane(atomicAdd(a.counters + 14, one0()));
+        unsigned out = 0u;
+        if (threadIdx.x == 0) out = atomicAdd(a.counters + 14, 1u);
+        out = __builtin_amdgcn_readfirstlane(out);
         if (out + 1 == gridDim.x) {
             __threadfence();
             if (threadIdx.x < 15) __hip_atomic_store(a.counters + threadIdx.x, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -429,7 +432,7 @@ __global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
     unsigned* done = a.counters;
     const Q81Block* xq = (const Q81Block*) a.xq;
     const Q81Block* yq = (const Q81Block*) a.yq;
-    if (wave0()) atomicAdd(a.counters + 6, one0());
+    if (threadIdx.x == 0) atomicAdd(a.counters + 6, 1u);
     if (a.phases <= 0) { mk_exit(a); return; }
 
     // Phase 0: q8_1 input quantization
@@ -439,7 +442,7 @@ __global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
             quant_body(a.x, (Q81Block*) a.xq, T * N, it * (TH / QUANT_THREADS) + tid / QUANT_THREADS, tid % QUANT_THREADS);
         });
     }
-    if (blockIdx.x == 0 && wave0()) atomicMax(a.counters + 5, 1u);
+    if (blockIdx.x == 0 && threadIdx.x == 0) atomicMax(a.counters + 5, 1u);
     if (a.phases <= 1) { mk_exit(a); return; }
 
     // Phase 1: qkv + z Q8_0 projections and alpha/beta BF16 gates
@@ -495,19 +498,28 @@ __global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
     mk_exit(a);
 }
 
-int g_grid[64][2][9] = {};
+std::atomic<int> g_grid[64][2][9] = {};
 
 template <int NCOLS, bool MAP>
 void launch_m(const MkGdnArgs& a, cudaStream_t s) {
     int dev = 0;
-    cudaGetDevice(&dev);
-    const int d = (dev >= 0 && dev < 64) ? dev : 0;
-    int& g_grid_n = g_grid[d][MAP ? 1 : 0][NCOLS];
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        dev = 0;
+    }
+    std::atomic<int>& g_grid_slot = g_grid[dev][MAP ? 1 : 0][NCOLS];
+    int g_grid_n = g_grid_slot.load(std::memory_order_acquire);
     if (g_grid_n == 0) {
         int cus = 0, per = 0;
-        cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
+        if (cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cus = 0;
+        }
         const int eff_cus = cus > 0 ? cus : kGfx1101CUs;
-        (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, mk_gdn_kernel<NCOLS, MAP>, TH, 0);
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, mk_gdn_kernel<NCOLS, MAP>, TH, 0) != hipSuccess) {
+            (void) cudaGetLastError();
+            per = 0;
+        }
 #if defined(_WIN32)
         constexpr bool kWin = true;
 #else
@@ -515,6 +527,7 @@ void launch_m(const MkGdnArgs& a, cudaStream_t s) {
 #endif
         const PersistentGridPlan plan = compute_safe_persistent_grid(eff_cus, per > 0 ? per : 1, 0, kWin);
         g_grid_n = plan.safe_blocks > 0 ? plan.safe_blocks : 8;
+        g_grid_slot.store(g_grid_n, std::memory_order_release);
     }
     mk_gdn_kernel<NCOLS, MAP><<<a.grid > 0 ? a.grid : g_grid_n, TH, 0, s>>>(a);
 }
@@ -541,7 +554,12 @@ unsigned* mk_counters_alloc() {
 
 void mk_gdn_dense(const MkGdnArgs& a, int n_tok, void* stream) {
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-    if (n_tok < 1 || n_tok > 8 || a.counters == nullptr) {
+    if (n_tok < 1 || n_tok > 8 || a.counters == nullptr ||
+        (a.phases > 0 && (a.n_embd <= 0 || a.n_embd % 32 != 0 || a.conv_channels <= 0 || a.conv_channels % S != 0 ||
+                          a.value_dim <= 0 || a.value_dim % S != 0 || a.h_k <= 0 || a.h_v <= 0 || a.h_v % a.h_k != 0 ||
+                          !a.x || !a.xq || !a.yq || !a.w_qkv || !a.w_z || !a.w_out || !a.qkv || !a.z || !a.hist ||
+                          !a.w_conv || !a.h || !a.w_alpha || !a.w_beta || !a.dt || !a.ssm_a || !a.gate || !a.beta ||
+                          !a.state || !a.gamma || !a.y || !a.bo))) {
         std::fprintf(stderr, "mk_gdn_dense: invalid arguments\n");
         std::exit(1);
     }

@@ -107,10 +107,14 @@ __device__ int g_f16_range_on = 0;
 __device__ unsigned g_f16_range_max = 0;
 __device__ unsigned long long g_f16_range_over = 0;
 __device__ __forceinline__ void f16_range_note(float f) {
+    if (isnan(f)) {
+        atomicAdd(&g_f16_range_over, 1ull);
+        return;
+    }
     const float a = fabsf(f);
     const unsigned bits = __float_as_uint(a);
     if (bits > g_f16_range_max) atomicMax(&g_f16_range_max, bits);
-    if (a > 65504.0f || isnan(f)) atomicAdd(&g_f16_range_over, 1ull);
+    if (a > 65504.0f) atomicAdd(&g_f16_range_over, 1ull);
 }
 #endif
 __device__ __forceinline__ uint16_t hf_sat_value(float f) {

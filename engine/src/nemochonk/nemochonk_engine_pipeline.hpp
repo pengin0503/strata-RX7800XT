@@ -476,6 +476,7 @@ class NemoChonk95BEngine {
 
   bool load_gguf_or_synthetic(const std::string& path_or_empty = {}, std::string* err = nullptr,
                               const GgufReaderLimits& gguf_limits = GgufReaderLimits{}) {
+    std::lock_guard<std::recursive_mutex> lock(generate_mutex_);
     auto fail = [&](std::string msg) -> bool {
       if (err) *err = std::move(msg);
       loaded_ = false;
@@ -587,6 +588,7 @@ class NemoChonk95BEngine {
   }
 
   StrataDesktopStatusSnapshot desktop_status_snapshot() const {
+    std::lock_guard<std::recursive_mutex> lock(generate_mutex_);
     StrataDesktopLaunchConfig dcfg{};
     dcfg.host = config_.host;
     dcfg.port = config_.port;
@@ -621,15 +623,18 @@ class NemoChonk95BEngine {
   }
 
   bool open_model_shard_direct(const std::string& shard_path, std::string* err = nullptr) {
+    std::lock_guard<std::recursive_mutex> lock(generate_mutex_);
     return direct_file_bridge_.open(shard_path, err);
   }
 
   bool read_model_shard_direct(uint64_t offset, void* dst, size_t length, std::string* err = nullptr) {
+    std::lock_guard<std::recursive_mutex> lock(generate_mutex_);
     return direct_file_bridge_.read_range(offset, dst, length, err);
   }
 
   // RDNA3 (gfx1101) Wave32 16x16x16 WMMA tile warmup hook (vllm#69480).
   WmmaTileWarmupResult warmup_wmma_tiles() {
+    std::lock_guard<std::recursive_mutex> lock(generate_mutex_);
     const auto t0 = std::chrono::steady_clock::now();
     constexpr std::array<uint32_t, 5U> kMBuckets = {1U, 16U, 32U, 64U, 128U};
     constexpr uint32_t kKernelFamilies = 3U;
@@ -667,6 +672,16 @@ class NemoChonk95BEngine {
   }
 
   PipelinePhase6Telemetry phase6_telemetry() const noexcept {
+    try {
+      std::lock_guard<std::recursive_mutex> lock(generate_mutex_);
+      return phase6_telemetry_locked();
+    } catch (...) {
+      return PipelinePhase6Telemetry{};
+    }
+  }
+
+ private:
+  PipelinePhase6Telemetry phase6_telemetry_locked() const noexcept {
     PipelinePhase6Telemetry t{};
     const DirectIoStats& dstats = direct_file_bridge_.stats();
     t.direct_file_enabled = config_.enable_direct_file_io;
@@ -745,7 +760,9 @@ class NemoChonk95BEngine {
     return t;
   }
 
+ public:
   std::string telemetry_summary_json() const {
+    std::lock_guard<std::recursive_mutex> lock(generate_mutex_);
     const auto b2s = [](bool v) noexcept -> const char* { return v ? "true" : "false"; };
     const SpecSamBridgeStats& sstats = sam_cascade_.stats();
     const PinnedStagingStats& pstats = staging_ring_->stats();
@@ -815,6 +832,7 @@ class NemoChonk95BEngine {
   }
 
   std::string status_json() const {
+    std::lock_guard<std::recursive_mutex> lock(generate_mutex_);
     std::string base = generate_strata_desktop_status_json(desktop_status_snapshot());
     const std::string telem = telemetry_summary_json();
     if (!base.empty() && base.back() == '}' && telem.size() > 2U && telem.front() == '{' && telem.back() == '}') {
@@ -828,7 +846,7 @@ class NemoChonk95BEngine {
 
   ChatGenerationResponse generate_chat(const ChatGenerationRequest& request,
                                        const ChatStreamCallback& stream_callback = nullptr) {
-    std::lock_guard<std::mutex> gen_lock(generate_mutex_);
+    std::lock_guard<std::recursive_mutex> gen_lock(generate_mutex_);
     ChatGenerationResponse resp{};
     auto fail = [&](std::string msg) -> ChatGenerationResponse {
       resp.ok = false;
@@ -960,17 +978,30 @@ class NemoChonk95BEngine {
     loop_backend.begin_speculative = [](uint32_t, uint32_t) -> bool {
       return true;
     };
+    std::vector<uint64_t> state_hash_history;
+    state_hash_history.push_back(state_hash);
     loop_backend.rollback_state = [&](uint32_t target_seq_len) -> bool {
       if (target_seq_len > logical_seq_len) return false;
       logical_seq_len = target_seq_len;
+      if (static_cast<size_t>(target_seq_len) < state_hash_history.size()) {
+        state_hash_history.resize(static_cast<size_t>(target_seq_len) + 1U);
+        state_hash = state_hash_history.back();
+      }
       return true;
     };
     loop_backend.step_forward = [&](uint32_t start_pos, std::span<const TokenId> tokens, bool return_all_logits,
                                     std::vector<std::vector<float>>& out_logits) -> bool {
       if (tokens.empty()) return false;
       out_logits.clear();
+      if (static_cast<size_t>(start_pos) < state_hash_history.size()) {
+        state_hash_history.resize(static_cast<size_t>(start_pos) + 1U);
+        state_hash = state_hash_history.back();
+      } else if (static_cast<size_t>(start_pos) >= state_hash_history.size()) {
+        state_hash_history.resize(static_cast<size_t>(start_pos) + 1U, state_hash);
+      }
       for (size_t i = 0; i < tokens.size(); ++i) {
         state_hash = hash_mix(state_hash, (static_cast<uint64_t>(start_pos + static_cast<uint32_t>(i)) << 32U) | tokens[i]);
+        state_hash_history.push_back(state_hash);
       }
       logical_seq_len = start_pos + static_cast<uint32_t>(tokens.size());
 
@@ -1111,8 +1142,12 @@ class NemoChonk95BEngine {
     }
 
     if (use_prefix_cache && snapshot_prefix_cache_ && snapshot_prefix_cache_->is_valid()) {
-      snap_pin_guard.dismiss();
-      commit_request_snapshot_cache(prompt_tokens, loop_res.output_tokens, snap_match, pinned_snap_node_id, state_hash);
+      bool pin_transferred = false;
+      commit_request_snapshot_cache(prompt_tokens, loop_res.output_tokens, snap_match,
+                                    pinned_snap_node_id, state_hash, &pin_transferred);
+      if (pin_transferred) {
+        snap_pin_guard.dismiss();
+      }
     }
 
     last_active_context_tokens_ = loop_res.final_seq_len;
@@ -1355,7 +1390,8 @@ class NemoChonk95BEngine {
   void commit_request_snapshot_cache(const std::vector<TokenId>& prompt_tokens,
                                      const std::vector<TokenId>& output_tokens,
                                      const SnapshotMatchResult& snap_match,
-                                     NodeId pinned_snap_node_id, uint64_t gdp_checksum) {
+                                     NodeId pinned_snap_node_id, uint64_t gdp_checksum,
+                                     bool* pin_transferred_out = nullptr) {
     if (!snapshot_prefix_cache_ || !snapshot_prefix_cache_->is_valid()) return;
     const uint32_t block_sz = snapshot_prefix_cache_->block_size_tokens();
     if (block_sz == 0U) return;
@@ -1369,6 +1405,7 @@ class NemoChonk95BEngine {
     req_snap.pinned_hit_node_id = pinned_snap_node_id;
     req_snap.prefix_hashes = compute_chained_prefix_hashes(full_tokens, block_sz);
     if (total_aligned_blocks == 0U) {
+      if (pin_transferred_out) *pin_transferred_out = true;
       (void)snapshot_prefix_cache_->cache_blocks_on_free(req_snap);
       return;
     }
@@ -1418,6 +1455,7 @@ class NemoChonk95BEngine {
         req_snap.decode_candidate.gdp_state_checksum = gdp_checksum ^ static_cast<uint64_t>(total_aligned_blocks);
       }
     }
+    if (pin_transferred_out) *pin_transferred_out = true;
     (void)snapshot_prefix_cache_->cache_blocks_on_free(req_snap);
   }
 
@@ -1674,7 +1712,7 @@ class NemoChonk95BEngine {
   std::vector<cpu::BottleneckExpertWeights> fixture_experts_;
   std::vector<uint8_t> staging_dst_scratch_;
   std::unordered_map<GdpSnapshotId, SavedPrefixState> saved_prefix_states_;
-  mutable std::mutex generate_mutex_;
+  mutable std::recursive_mutex generate_mutex_;
 };
 
 using NemoChonkEnginePipeline = NemoChonk95BEngine;

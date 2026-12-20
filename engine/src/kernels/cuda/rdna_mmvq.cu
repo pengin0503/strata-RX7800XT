@@ -685,7 +685,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_fused_
 template <int FMT, bool NT, bool UseDsY = false>
 void kq_launch_slice_nt(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     if (n_out <= 0 || ncols <= 0) return;
-    const unsigned blocks = (unsigned) ((n_out + 7) / 8);
+    const unsigned blocks = (unsigned) (((uint64_t) n_out + 7u) / 8u);
     constexpr int U1 = (FMT == 21 ? 2 : 5);
     constexpr int U3 = (FMT == 21 ? 2 : 3);
     constexpr int U5 = 2;
@@ -920,7 +920,7 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
                 return false;
         }
     }
-    return true;
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -932,7 +932,7 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
     if ((reinterpret_cast<uintptr_t>(xq) & 3u) != 0u || (reinterpret_cast<uintptr_t>(w) & 1u) != 0u) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* x = static_cast<const Q81*>(xq);
-    const unsigned blocks = (unsigned) ((n_out + 7) / 8);
+    const unsigned blocks = (unsigned) (((uint64_t) n_out + 7u) / 8u);
     cudaStream_t s = (cudaStream_t) stream;
     const int xs = n_in / 32;
     const bool use_v2 = (env_bits & kEnvQ6kV2) != 0u;
@@ -952,7 +952,7 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
             if (rows == 1) launch.template operator()<1>();
             else launch.template operator()<2>();
             qr::note_wide_route(rows == 1 ? qr::WideRoute::wide1 : qr::WideRoute::wide2);
-            return true;
+            return cudaGetLastError() == cudaSuccess;
         }
         // The reference must pass the same gfx/shape checks. A different
         // route reached on B is never reported as proof of A.
@@ -969,7 +969,7 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
         float* yc = y + (size_t) c0 * n_out;
         q6k_launch_slice_nt<false>(use_head_w32, use_v2, blocks, nc, s, wb, xc, yc, n_in, n_out);
     }
-    return true;
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool rdna_q6_head_dpp_mmvq(const void* w, const void* xq, float* y,
@@ -983,7 +983,7 @@ bool rdna_q6_head_dpp_mmvq(const void* w, const void* xq, float* y,
     strata::dispatch::kernel(strata::dispatch::kHead, 43, 14, n_in, n_out, 1);
     rdna_q6k_head_w32_kernel<1, false, 1, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(
         static_cast<const uint8_t*>(w), static_cast<const Q81*>(xq), y, n_in, n_out);
-    return true;
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -996,10 +996,10 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
     if ((arch_flags & 2u) == 0u) {
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_q80_mmvq(w, xq, y, n_in, n_out, ncols, stream);
     }
-    const unsigned blocks = (unsigned) ((n_out + 63) / 64);
+    const unsigned blocks = (unsigned) (((uint64_t) n_out + 63u) / 64u);
     rdna_q80_wmma_t8_kernel<false><<<blocks, 128, 0, (cudaStream_t) stream>>>(
         static_cast<const Q80*>(w), static_cast<const Q81*>(xq), y, n_in, n_out, ncols);
-    return true;
+    return cudaGetLastError() == cudaSuccess;
 }
 
 namespace {
@@ -1193,7 +1193,7 @@ bool rdna_q6_head_reduce(const void* w, const void* xq, float* scratch, int32_t*
         case 1: launch.template operator()<1>(); break;
         default: launch.template operator()<0>(); break;
     }
-    return true;
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool rdna_kq_fused_mmvq(int type,
@@ -1202,11 +1202,16 @@ bool rdna_kq_fused_mmvq(int type,
                         const void* w2, float* y2, int r2,
                         const void* x_q8_1, int n_in, int ncols, void* stream) {
     if ((type != 12 && type != 13) || !w0 || !y0 || r0 <= 0 || !w1 || !y1 || r1 <= 0 ||
+        (r2 > 0 && (!w2 || !y2)) || r2 < 0 ||
         !x_q8_1 || !stream || n_in <= 0 || (n_in % QK) != 0 || ncols < 2 || ncols > 8) return false;
     if (!rdna_q6k_enabled()) return false;
-    const int b0 = (r0 + 7) / 8;
-    const int b1 = b0 + (r1 + 7) / 8;
-    const int total = b1 + (r2 > 0 ? (r2 + 7) / 8 : 0);
+    const uint64_t b0_u = ((uint64_t) r0 + 7u) / 8u;
+    const uint64_t b1_u = b0_u + ((uint64_t) r1 + 7u) / 8u;
+    const uint64_t total_u = b1_u + (r2 > 0 ? ((uint64_t) r2 + 7u) / 8u : 0u);
+    if (total_u == 0u || total_u > 0x7fffffffu) return false;
+    const int b0 = (int) b0_u;
+    const int b1 = (int) b1_u;
+    const int total = (int) total_u;
     KqFusedArgs args{
         static_cast<const uint8_t*>(w0), y0, r0, b0,
         static_cast<const uint8_t*>(w1), y1, r1, b1,

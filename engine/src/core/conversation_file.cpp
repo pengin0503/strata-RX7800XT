@@ -273,8 +273,8 @@ bool get_payload(In& in, SavedConversation& s) {
     s.cvec = cvec == 1;
     if (!get_checkpoint(in, s.live)) return false;
     uint64_t n = 0;
-    // a checkpoint is at least 8 counts + used = 72 bytes; a K/V layer at least 7 + 5 = 96
-    if (!in.count(n, 72, in.limits.max_checkpoints)) return false;
+    // a checkpoint is at least 8 uint64_t counts = 64 bytes; a K/V layer at least 7 + 5 = 96
+    if (!in.count(n, 64, in.limits.max_checkpoints)) return false;
     s.checkpoints.resize((size_t) n);
     for (auto& c : s.checkpoints) if (!get_checkpoint(in, c)) return false;
     if (!in.count(n, 96, in.limits.max_kv_layers)) return false;
@@ -491,7 +491,11 @@ std::vector<SessionModelFile> session_mtp_pack_files(const std::string& mtp, con
     std::string gguf = mtp_gguf;
     if (gguf.empty()) {   // the same path window.cpp resolves: strip trailing slashes, cut at the last '/'
         std::string d = mtp;
-        while (!d.empty() && d.back() == '/') d.pop_back();
+        while (!d.empty() && (d.back() == '/'
+#if defined(_WIN32)
+            || d.back() == '\\'
+#endif
+            )) d.pop_back();
         const size_t s = d.rfind('/');
 #if defined(_WIN32)
         const size_t w = d.rfind('\\');

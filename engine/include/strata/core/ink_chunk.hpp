@@ -11,7 +11,9 @@
 // of the others), so the chunk is capped by the slot count.
 #pragma once
 
+#include <cmath>
 #include <initializer_list>
+#include <limits>
 
 namespace strata::core {
 
@@ -25,6 +27,7 @@ constexpr double kInkChunkMarginMiB = 1500.0;    // left free after the runner: 
 // chunk must not take, or the K/V cannot grow on the card and its tail goes to host RAM (RTX 4090, UD-Q4_K_XL, 2 slots at 32K: decode at 30K tokens
 // fell from 91 to 36 tok/s, 3 slots 14.7, with the K/V on the card 87).
 inline double ink_chunk_need_mib(int chunk, double kv_grow_mib = 0.0) {
+    if (!std::isfinite(kv_grow_mib)) return std::numeric_limits<double>::infinity();
     return kInkChunkBaseMiB + kInkChunkMiBPerToken * (chunk > kInkChunkDefault ? chunk - kInkChunkDefault : 0) + kInkChunkMarginMiB
            + (kv_grow_mib > 0.0 ? kv_grow_mib : 0.0);
 }
@@ -35,13 +38,14 @@ inline double ink_chunk_need_mib(int chunk, double kv_grow_mib = 0.0) {
 // bigger chunk costs the decoders and does not read the long prompt faster. So: 2048 for 1-3 slots, 1024 for 4-15 slots, the old 512 from 16 slots up;
 // 4096 is left to --chunk (RTX 5090 bench: 10.7K tok/s against 10.5K at 2048, flat).
 inline int ink_chunk_cap_for_slots(int slots) {
-    if (slots >= 16) return kInkChunkDefault;
+    if (slots <= 0 || slots >= 16) return kInkChunkDefault;
     return slots >= 4 ? 1024 : 2048;
 }
 
 // The largest of 2048 / 1024 / 512 that fits `free_after_load_mib` and the slot cap; 512 when the memory is not known (< 0).
 inline int ink_auto_chunk(double free_after_load_mib, int slots, double kv_grow_mib = 0.0) {
-    if (free_after_load_mib < 0.0) return kInkChunkDefault;
+    if (!std::isfinite(free_after_load_mib) || free_after_load_mib < 0.0 || !std::isfinite(kv_grow_mib))
+        return kInkChunkDefault;
     const int cap = ink_chunk_cap_for_slots(slots);
     for (int c : {2048, 1024}) {
         if (c <= cap && free_after_load_mib >= ink_chunk_need_mib(c, kv_grow_mib)) return c;

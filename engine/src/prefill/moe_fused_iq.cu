@@ -55,6 +55,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <climits>
 #include <vector>
 #include <cstdio>
 #include <cstdlib>
@@ -373,20 +375,22 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                     float am = 0.0f;
 #pragma unroll 8
                     for (int j = 0; j < 32; ++j) am = fmaxf(am, fabsf(hs[r][32 * hh + j]));
-                    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                    const float inv_raw = (am > 0.0f && isfinite(am)) ? (127.0f / am) : 0.0f;
+                    const float inv = isfinite(inv_raw) ? inv_raw : 0.0f;
                     uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (size_t) fb * AB;
                     uint32_t wd[8] = {};
                     int csum = 0;
 #pragma unroll
                     for (int j = 0; j < 32; ++j) {
-                        const int c = __float2int_rn(hs[r][32 * hh + j] * inv);
+                        const float vj = hs[r][32 * hh + j];
+                        const int c = (inv > 0.0f && isfinite(vj)) ? max(-127, min(127, __float2int_rn(vj * inv))) : 0;
                         csum += c;
                         wd[j >> 2] |= (uint32_t) (uint8_t) (int8_t) c << (8 * (j & 3));
                     }
                     uint4* o4 = reinterpret_cast<uint4*>(o + 32 * hh);
                     o4[0] = make_uint4(wd[0], wd[1], wd[2], wd[3]);
                     o4[1] = make_uint4(wd[4], wd[5], wd[6], wd[7]);
-                    *reinterpret_cast<float*>(o + 64 + 4 * hh) = am / 127.0f;
+                    *reinterpret_cast<float*>(o + 64 + 4 * hh) = (inv > 0.0f) ? (am / 127.0f) : 0.0f;
                     *reinterpret_cast<float*>(o + 72 + 4 * hh) = (float) csum;   // (the formats with a minimum)
                 }
             }

@@ -23,7 +23,10 @@ struct SwiftNibbleMirror {
             return *this;
         }
         ~DeviceBytes() { if (p) (void) cudaFree(p); }
-        cudaError_t alloc(size_t bytes) { return cudaMalloc((void**) &p, bytes); }
+        cudaError_t alloc(size_t bytes) {
+            if (p) { (void) cudaFree(p); p = nullptr; }
+            return cudaMalloc((void**) &p, bytes);
+        }
     };
     std::vector<DeviceBytes> layer_buffers;
 
@@ -93,10 +96,9 @@ struct SwiftNibbleMirror {
 
         SWIFT_TRY(nib::prepare(nullptr));
         const size_t per_layer_alloc = m::mirror_alloc_bytes((int) bp.experts_per_layer.size());
-        layer_buffers.clear();
-        layer_buffers.resize(bp.layers.size());
+        std::vector<DeviceBytes> staged_buffers(bp.layers.size());
         for (size_t li = 0; li < bp.layers.size(); ++li) {
-            SWIFT_TRY(layer_buffers[li].alloc(per_layer_alloc));
+            SWIFT_TRY(staged_buffers[li].alloc(per_layer_alloc));
         }
 
         // Compare actual paired experts with a permuted plan so a sorted/unsorted
@@ -184,7 +186,7 @@ struct SwiftNibbleMirror {
             const int l = bp.layers[li];
             const auto& v = v_plans[li];
             const auto& raw = raw_plans[li];
-            uint8_t* mirror_base = layer_buffers[li].p;
+            uint8_t* mirror_base = staged_buffers[li].p;
             SWIFT_TRY(cudaMemcpy(mirror_base, &hdr, sizeof(hdr), cudaMemcpyHostToDevice));
 
             const unsigned long long ptrs[] = {
@@ -244,7 +246,15 @@ struct SwiftNibbleMirror {
             }
         }
 #undef SWIFT_TRY
+        bool had_published = false;
+        for (const auto& b : layer_buffers) {
+            if (b.p) { had_published = true; break; }
+        }
+        if (had_published) {
+            (void) cudaDeviceSynchronize();
+        }
         m::clear_all();
+        layer_buffers = std::move(staged_buffers);
         for (size_t li = 0; li < bp.layers.size(); ++li) {
             m::publish_layer(bp.layers[li], layer_buffers[li].p);
         }

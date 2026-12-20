@@ -2,7 +2,9 @@
 // Matches tools/squant/codecs.py & src/quant/sk_codecs.cpp bit-for-bit on [1536, 1536] LatentMoE experts.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #include <cuda_fp16.h>
@@ -12,7 +14,7 @@ namespace strata::quant::sk_gpu {
 constexpr int QK_S  = 256;
 constexpr int SUB_G = 64;
 
-__device__ __constant__ int8_t kS125CodebookDev[32][4] = {
+static __device__ __constant__ int8_t kS125CodebookDev[32][4] = {
     {-1, -1, -1, -1}, {-1, -1, -1,  1}, {-1, -1,  1, -1}, {-1, -1,  1,  1},
     {-1,  1, -1, -1}, {-1,  1, -1,  1}, {-1,  1,  1, -1}, {-1,  1,  1,  1},
     { 1, -1, -1, -1}, { 1, -1, -1,  1}, { 1, -1,  1, -1}, { 1, -1,  1,  1},
@@ -23,7 +25,7 @@ __device__ __constant__ int8_t kS125CodebookDev[32][4] = {
     { 0,  0, -2, -2}, { 2, -2,  0,  0}, { 0,  0,  2, -2}, { 2,  0,  2,  0},
 };
 
-struct BlockQ8_1_G64_Dev {
+struct alignas(64) BlockQ8_1_G64_Dev {
     int8_t qs[64];
     float d;
     float s;
@@ -46,25 +48,26 @@ __device__ __forceinline__ int dp4a_i8(int a, int b, int c) {
 
 // Warp-per-row GEMV kernel for S4_K (Band 0 Hot experts in VRAM on RTX 5070 / 5080 / 5090 / PRO 6000!)
 // Each warp (32 lanes) processes 1 row of ncols=1536 (6 super-blocks of 256 weights).
-__global__ void gemv_s4k_q8_1_kernel(
+static __global__ void gemv_s4k_q8_1_kernel(
     const uint8_t* __restrict__ weights,
     const BlockQ8_1_G64_Dev* __restrict__ x,
     float* __restrict__ out,
     int nrows,
     int ncols) {
+    if ((blockDim.x & 31) != 0) return;
     const int row = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
     const int lane = threadIdx.x & 31;
     if (row >= nrows) return;
 
     const int n_sb = ncols / QK_S;
-    const uint8_t* row_ptr = weights + static_cast<size_t>(row) * (n_sb * 134);
+    const uint8_t* row_ptr = weights + static_cast<std::size_t>(row) * (static_cast<std::size_t>(n_sb) * 134u);
     float acc = 0.0f;
 
     for (int s = 0; s < n_sb; ++s) {
         const uint8_t* blk = row_ptr + s * 134;
         __half D_h;
-        memcpy(&D_h, blk, 2);
-        const float D = __half2float(D_h);
+        std::memcpy(&D_h, blk, 2);
+        const float D = ((__half_as_ushort(D_h) & 0x7C00u) == 0x7C00u) ? 0.0f : __half2float(D_h);
         const uint8_t* u = blk + 2;
         const uint8_t* pl = blk + 6;  // 128 B = 256 x 4-bit nibbles
 
@@ -82,7 +85,7 @@ __global__ void gemv_s4k_q8_1_kernel(
             uint8_t b1 = pl[byte_off + 2 * k + 1];
             int w4 = (int)(b0 & 0x0F) | ((int)(b0 >> 4) << 8) | ((int)(b1 & 0x0F) << 16) | ((int)(b1 >> 4) << 24);
             int x4;
-            memcpy(&x4, xb.qs + in_g + 4 * k, 4);
+            std::memcpy(&x4, xb.qs + in_g + 4 * k, 4);
             isum = dp4a_i8(w4, x4, isum);
         }
         // Warp-reduce across the 8 lanes belonging to sub-group g

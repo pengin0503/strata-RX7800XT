@@ -23,17 +23,31 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#include <vector>
 
 #include "strata/kernels/gfx_arch.hpp"
 
 namespace strata::amd_community {
 
 /// STRATA_AMD_COMMUNITY_TUNING: on by default; "0", "off", "false" or "no" turns every change below off.
+inline bool is_gfx103x(const char* gcn_arch) {
+    return gcn_arch != nullptr && std::strncmp(gcn_arch, "gfx103", 6) == 0 &&
+           gcn_arch[6] >= '0' && gcn_arch[6] <= '9' &&
+           (gcn_arch[7] == '\0' || gcn_arch[7] == ':');
+}
+
 inline bool tuning_on() {
     const char* v = std::getenv("STRATA_AMD_COMMUNITY_TUNING");
     if (v == nullptr || v[0] == '\0') return true;
-    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "no") == 0);
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    std::string norm;
+    for (; *v != '\0'; ++v) {
+        const unsigned char c = static_cast<unsigned char>(*v);
+        norm.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+    }
+    while (!norm.empty() && (norm.back() == ' ' || norm.back() == '\t' || norm.back() == '\r' || norm.back() == '\n')) {
+        norm.pop_back();
+    }
+    return !(norm == "0" || norm == "off" || norm == "false" || norm == "no");
 }
 
 /// The dot product change is compiled in unless the build says otherwise (cmake -DSTRATA_AMD_COMMUNITY_TUNING=OFF defines
@@ -74,28 +88,29 @@ inline bool rocblas_table_allowed(const std::string& arch, const std::string& ve
 
 /// #3073: is the simt2 selector the default of this device?  gfx103x only (RX 6000), with the switch on.
 inline bool select_simt2_default(const char* gcn_arch) {
-    return tuning_on() && gcn_arch != nullptr && std::strncmp(gcn_arch, "gfx103", 6) == 0;
+    return tuning_on() && is_gfx103x(gcn_arch);
 }
 
-/// The one engine-log line.  Empty for every card the changes do not concern (anything but gfx1010 and gfx1030), so other cards log nothing.
+/// The one engine-log line.  Empty for every card the changes do not concern (anything but gfx1010 and gfx103x), so other cards log nothing.
 inline std::string startup_line(const char* gcn_arch) {
     const bool g1010 = strata::kernels::gfx_arch_is(gcn_arch, "gfx1010");
     const bool g1030 = strata::kernels::gfx_arch_is(gcn_arch, "gfx1030");
-    const bool g103x = gcn_arch != nullptr && std::strncmp(gcn_arch, "gfx103", 6) == 0;
+    const bool g103x = is_gfx103x(gcn_arch);
     if (!g1010 && !g103x) return {};
+    const bool on = tuning_on();
     std::string s = "strata: AMD community tuning (STRATA_AMD_COMMUNITY_TUNING=0 turns it off): ";
     if (g1010) {
         if (!dot4_gfx1010_built())
             s += "off in this build (gfx1010 dot4: portable loop)";
-        else if (!tuning_on())
+        else if (!on)
             s += "set to 0, but this gfx1010 build has the SDWA dot4 compiled in; rebuild with -DSTRATA_AMD_COMMUNITY_TUNING=OFF to drop it";
         else
             s += "gfx1010 dot4 uses the SDWA sequence (#4855, community-tested only)";
     } else if (!g1030) {   // gfx1031 / gfx1032: only the selector default applies
-        s += tuning_on() ? "on: the simt2 QSA selector is the default (STRATA_SELECT_SIMT=0 or 1 overrides) (#3073, community-tested only)"
-                         : "off: the selector keeps the warp kernel";
+        s += on ? "on: the simt2 QSA selector is the default (STRATA_SELECT_SIMT=0 or 1 overrides) (#3073, community-tested only)"
+                : "off: the selector keeps the warp kernel";
     } else {
-        if (!tuning_on())
+        if (!on)
             s += "off: the community rocBLAS tables (gfx1030, rocBLAS 5.4.0.ad84daa81c and 5.2.0.dabb6df2b98-dirty) are not loaded and the QSA selector keeps the warp kernel";
         else
             s += "on: community rocBLAS tables for gfx1030 are loaded when the running rocBLAS is exactly 5.4.0.ad84daa81c or "

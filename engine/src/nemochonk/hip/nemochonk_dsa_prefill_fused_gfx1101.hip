@@ -695,13 +695,16 @@ void dsa_indexer_scores_tiled_w32(
     return;
   }
 
-  const uint32_t q_tok = q_tile_start + q_local;
-  const uint32_t q_pos = q_offset + q_tok;
-  const uint32_t max_q_pos_in_tile = q_offset + q_tile_start + q_tile_len - 1u;
+  const uint64_t q_tok = static_cast<uint64_t>(q_tile_start) + static_cast<uint64_t>(q_local);
+  const uint64_t q_pos = static_cast<uint64_t>(q_offset) + q_tok;
+  const uint64_t max_q_pos_in_tile =
+      static_cast<uint64_t>(q_offset) + static_cast<uint64_t>(q_tile_start) +
+      static_cast<uint64_t>(q_tile_len) - 1ull;
 
   // Early causal tile-skip: skip any KV tile strictly after max_q_pos_in_tile
   // (and any KV tile strictly after this query's own causal position).
-  if (causal != 0u && (k_tile_start > max_q_pos_in_tile || k_tile_start > q_pos)) {
+  if (causal != 0u && (static_cast<uint64_t>(k_tile_start) > max_q_pos_in_tile ||
+                       static_cast<uint64_t>(k_tile_start) > q_pos)) {
     const uint32_t tid_skip = threadIdx.x;
     if (tid_skip < kIndexerKvTile) {
       const uint32_t k_pos = k_tile_start + tid_skip;
@@ -942,7 +945,8 @@ void gdp_conv_silu_l2_strided_w32(
   float scale = 1.0f;
   if (apply_l2) {
     const float sum_sq = prefill_wave32_sum(local_sum_sq);
-    scale = rsqrtf(sum_sq + l2_eps);
+    const float safe_eps = (isfinite(l2_eps) && l2_eps > 0.0f) ? l2_eps : kGdpDefaultL2Eps;
+    scale = rsqrtf(sum_sq + safe_eps);
   }
 
 #pragma unroll
@@ -974,16 +978,23 @@ inline hipError_t launch_dsa_sparse_mqa_prefill_w32(
     float sm_scale,
     bool causal,
     hipStream_t stream) {
-  if (num_q_tokens == 0u || num_heads == 0u || head_dim == 0u ||
+  if (q == nullptr || k_cache == nullptr || v_cache == nullptr ||
+      k_idx == nullptr || out == nullptr ||
+      num_q_tokens == 0u || num_heads == 0u || head_dim == 0u ||
       head_dim > kPrefillDsaHeadDim || (head_dim % kPrefillWaveSize) != 0u ||
       t_all == 0u || kv_stride < head_dim || topk == 0u) {
     return hipErrorInvalidValue;
   }
 
   if (num_q_tokens < kPrefillDsaMtpFastThreshold) {
-    const uint32_t total_qh = num_q_tokens * num_heads;
-    const uint32_t num_blocks =
-        (total_qh + kPrefillWavesPerBlock - 1u) / kPrefillWavesPerBlock;
+    const uint64_t total_qh = static_cast<uint64_t>(num_q_tokens) * static_cast<uint64_t>(num_heads);
+    const uint64_t num_blocks_64 =
+        (total_qh + static_cast<uint64_t>(kPrefillWavesPerBlock) - 1ull) /
+        static_cast<uint64_t>(kPrefillWavesPerBlock);
+    if (num_blocks_64 > 0x7FFFFFFFull) {
+      return hipErrorInvalidConfiguration;
+    }
+    const uint32_t num_blocks = static_cast<uint32_t>(num_blocks_64);
     hipLaunchKernelGGL(
         dsa_sparse_mqa_prefill_mtp_fast_w32,
         dim3(num_blocks, 1u, 1u),
@@ -1048,13 +1059,21 @@ inline hipError_t launch_dsa_indexer_scores_tiled_w32(
     bool use_relu,
     bool causal,
     hipStream_t stream) {
-  if (q_tile_len == 0u || q_tile_len > kIndexerQTile || t_all == 0u ||
+  if (q_idx == nullptr || k_idx == nullptr || idx_head_weights == nullptr ||
+      tile_scores_out == nullptr ||
+      q_tile_len == 0u || q_tile_len > kIndexerQTile || t_all == 0u ||
       num_idx_heads == 0u || num_idx_heads > kIndexerNumHeads ||
       idx_head_dim == 0u || idx_head_dim > kIndexerHeadDim ||
       (idx_head_dim % kPrefillWaveSize) != 0u) {
     return hipErrorInvalidValue;
   }
-  const uint32_t num_kv_tiles = (t_all + kIndexerKvTile - 1u) / kIndexerKvTile;
+  const uint64_t num_kv_tiles_64 =
+      (static_cast<uint64_t>(t_all) + static_cast<uint64_t>(kIndexerKvTile) - 1ull) /
+      static_cast<uint64_t>(kIndexerKvTile);
+  if (num_kv_tiles_64 > 0x7FFFFFFFull) {
+    return hipErrorInvalidConfiguration;
+  }
+  const uint32_t num_kv_tiles = static_cast<uint32_t>(num_kv_tiles_64);
   hipLaunchKernelGGL(
       dsa_indexer_scores_tiled_w32,
       dim3(num_kv_tiles, q_tile_len, 1u),
@@ -1097,17 +1116,44 @@ inline hipError_t launch_gdp_conv_silu_l2_strided_w32(
     uint32_t v_dim,
     float l2_eps,
     hipStream_t stream) {
-  if (num_tokens == 0u || num_qk_heads == 0u || num_v_heads == 0u ||
+  if (in_proj == nullptr || conv_weight == nullptr || q_out == nullptr ||
+      k_out == nullptr || v_out == nullptr ||
+      num_tokens == 0u || num_qk_heads == 0u || num_v_heads == 0u ||
       qk_dim == 0u || qk_dim > kGdpPrefillQkDim || (qk_dim % kPrefillWaveSize) != 0u ||
       v_dim == 0u || v_dim > kGdpPrefillQkDim || (v_dim % kPrefillWaveSize) != 0u) {
     return hipErrorInvalidValue;
   }
-  const uint32_t total_heads = 2u * num_qk_heads + num_v_heads;
-  const uint32_t head_blocks =
-      (total_heads + kPrefillWavesPerBlock - 1u) / kPrefillWavesPerBlock;
-  if (head_blocks > 65535u || num_tokens > 0x7FFFFFFFu) {
+  const uint64_t q_span = static_cast<uint64_t>(num_qk_heads) * static_cast<uint64_t>(qk_dim);
+  const uint64_t v_span = static_cast<uint64_t>(num_v_heads) * static_cast<uint64_t>(v_dim);
+  if (static_cast<uint64_t>(q_offset) + q_span > static_cast<uint64_t>(in_proj_stride) ||
+      static_cast<uint64_t>(k_offset) + q_span > static_cast<uint64_t>(in_proj_stride) ||
+      static_cast<uint64_t>(v_offset) + v_span > static_cast<uint64_t>(in_proj_stride)) {
+    return hipErrorInvalidValue;
+  }
+  if (num_tokens > 1u && conv_state_in != nullptr && conv_state_out != nullptr) {
+    const uint64_t total_ch = 2ull * q_span + v_span;
+    const uint64_t state_bytes = total_ch * static_cast<uint64_t>(kGdpPrefillConvStateLen) * sizeof(float);
+    const uintptr_t in_beg = reinterpret_cast<uintptr_t>(conv_state_in);
+    const uintptr_t out_beg = reinterpret_cast<uintptr_t>(conv_state_out);
+    if (state_bytes > std::numeric_limits<uintptr_t>::max() - in_beg ||
+        state_bytes > std::numeric_limits<uintptr_t>::max() - out_beg) {
+      return hipErrorInvalidValue;
+    }
+    const uintptr_t in_end = in_beg + static_cast<uintptr_t>(state_bytes);
+    const uintptr_t out_end = out_beg + static_cast<uintptr_t>(state_bytes);
+    if (!(out_end <= in_beg || in_end <= out_beg)) {
+      return hipErrorInvalidValue;
+    }
+  }
+  const uint64_t total_heads_64 =
+      2ull * static_cast<uint64_t>(num_qk_heads) + static_cast<uint64_t>(num_v_heads);
+  const uint64_t head_blocks_64 =
+      (total_heads_64 + static_cast<uint64_t>(kPrefillWavesPerBlock) - 1ull) /
+      static_cast<uint64_t>(kPrefillWavesPerBlock);
+  if (head_blocks_64 > 65535ull || num_tokens > 0x7FFFFFFFu) {
     return hipErrorInvalidConfiguration;
   }
+  const uint32_t head_blocks = static_cast<uint32_t>(head_blocks_64);
   hipLaunchKernelGGL(
       gdp_conv_silu_l2_strided_w32,
       dim3(num_tokens, head_blocks, 1u),
@@ -1502,6 +1548,13 @@ inline void gdp_conv_silu_l2_strided_w32_host(
       num_qk_heads == 0u || num_v_heads == 0u || qk_dim == 0u || v_dim == 0u) {
     return;
   }
+  const uint64_t q_span_chk = static_cast<uint64_t>(num_qk_heads) * static_cast<uint64_t>(qk_dim);
+  const uint64_t v_span_chk = static_cast<uint64_t>(num_v_heads) * static_cast<uint64_t>(v_dim);
+  if (static_cast<uint64_t>(q_offset) + q_span_chk > static_cast<uint64_t>(in_proj_stride) ||
+      static_cast<uint64_t>(k_offset) + q_span_chk > static_cast<uint64_t>(in_proj_stride) ||
+      static_cast<uint64_t>(v_offset) + v_span_chk > static_cast<uint64_t>(in_proj_stride)) {
+    return;
+  }
 
   const uint32_t q_total = num_qk_heads * qk_dim;
   const uint32_t k_total = num_qk_heads * qk_dim;
@@ -1562,7 +1615,8 @@ inline void gdp_conv_silu_l2_strided_w32_host(
         }
 
         if (apply_l2) {
-          const float inv_norm = 1.0f / std::sqrt(sum_sq + l2_eps);
+          const float safe_eps = (std::isfinite(l2_eps) && l2_eps > 0.0f) ? l2_eps : kGdpDefaultL2Eps;
+          const float inv_norm = 1.0f / std::sqrt(sum_sq + safe_eps);
           for (uint32_t d = 0u; d < hdim; ++d) {
             head_dst[d] *= inv_norm;
           }

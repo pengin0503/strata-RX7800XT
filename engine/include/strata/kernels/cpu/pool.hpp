@@ -318,7 +318,7 @@ private:
     void prefetch_task(int j);
     void native_rows(int e, int r0, int r1);
     bool static_slices_ = false;
-    bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
+    std::atomic<bool> per_worker_{false}; // this batch's tasks are per worker (release-published, acquire-read)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
     std::atomic<bool> pf_abort_{false};
     detail::L3PrefetchPublication pf_picks_;

@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 
 namespace strata::core {
 
@@ -24,11 +25,16 @@ inline void set_serve_error_line(bool on) { g_serve_error_line.store(on, std::me
 
 // `what`: the check's own name ("prefill copy_i32"); `text`: the runtime's error text ("out of memory").
 [[noreturn]] inline void exit_device_error(const char* what, const char* text) {
-    std::fprintf(stderr, "%s: %s\n", what, text);
-    if (!g_serve_error_line.load(std::memory_order_relaxed)) std::exit(1);
-    std::fprintf(stderr, "strata serve: fatal GPU error (%s: %s): the engine ends so that the server can start it again\n", what, text);
+    static std::mutex exit_mu;
+    std::lock_guard<std::mutex> lk(exit_mu);
+    const bool serve = g_serve_error_line.load(std::memory_order_relaxed);
+    const char* safe_what = what ? what : "(null)";
+    const char* safe_text = text ? text : "(null)";
+    std::fprintf(stderr, "%s: %s\n", safe_what, safe_text);
+    if (!serve) std::exit(1);
+    std::fprintf(stderr, "strata serve: fatal GPU error (%s: %s): the engine ends so that the server can start it again\n", safe_what, safe_text);
     std::fflush(stderr);
-    std::printf("ERR fatal GPU error: %s: %s\n", what, text);
+    std::printf("ERR fatal GPU error: %s: %s\n", safe_what, safe_text);
     std::fflush(stdout);
     std::_Exit(3);
 }

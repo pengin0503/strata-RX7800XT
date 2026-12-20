@@ -7,7 +7,8 @@
 namespace strata::prefill {
 
 struct QsaTerminalUse {
-    bool residual, taps, routes, diagnostics, split, paged, approximate, cpu_share;
+    bool residual = false, taps = false, routes = false, diagnostics = false,
+         split = false, paged = false, approximate = false, cpu_share = false;
 };
 
 struct QsaTerminalPlan {

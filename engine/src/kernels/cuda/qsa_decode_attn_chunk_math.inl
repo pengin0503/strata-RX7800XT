@@ -124,7 +124,7 @@
         spt[lane][h] = ea;
         spt[lane + 32][h] = eb;
         const float l = warp_sum(ea + eb);
-        if (lane == 0) { part_m[slot * G + h] = isfinite(m) ? m : -FLT_MAX; part_l[slot * G + h] = isfinite(l) ? l : 0.0f; }
+        if (lane == 0) { part_m[(size_t) slot * G + h] = isfinite(m) ? m : -FLT_MAX; part_l[(size_t) slot * G + h] = isfinite(l) ? l : 0.0f; }
     }
     STRATA_HIP_LDS_BARRIER();
     // values: thread t owns dimension t for all G heads (4-cell batched V loads, broadcast float4 spt fold, prescaled V).

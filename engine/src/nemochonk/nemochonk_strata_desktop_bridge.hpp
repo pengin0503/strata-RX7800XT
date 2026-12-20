@@ -219,11 +219,16 @@ inline double compute_dsa_kv_gib(uint32_t max_context, bool fp8_dsa_kv = true) n
 
 inline bool is_valid_host_token(std::string_view host) noexcept {
   if (host.empty() || host.size() > 253U) return false;
+  const bool bracketed = (host.front() == '[' || host.back() == ']');
+  if (bracketed) {
+    if (host.size() < 3U || host.front() != '[' || host.back() != ']') return false;
+    host = host.substr(1U, host.size() - 2U);
+  }
   for (unsigned char c : host) {
     if (c <= 0x20U || c >= 0x7FU) return false;
     const bool ok =
         (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-        c == '.' || c == '-' || c == ':' || c == '[' || c == ']';
+        c == '.' || c == '-' || c == ':';
     if (!ok) return false;
   }
   return true;
@@ -289,6 +294,20 @@ inline ZeroSsdSafetyReport enforce_zero_ssd_safety(
           " GiB) + DSA KV fits within the " + format_fixed_double(bounds.vram_total_cap_gib, 2) +
           " GiB RX 7800 XT 0-SSD VRAM cap.");
     }
+  }
+
+  // Clamp negative or non-finite expert budgets to 0.0 GiB before upper-bound checks.
+  if (!std::isfinite(cfg.vram_experts_gb) || cfg.vram_experts_gb < 0.0) {
+    rep.vram_experts_clamped = true;
+    rep.effective_vram_experts_gib = 0.0;
+    cfg.vram_experts_gb = 0.0;
+    rep.warnings.push_back("Clamped invalid negative/non-finite --vram-experts-gb to 0.00 GiB.");
+  }
+  if (!std::isfinite(cfg.ram_experts_gb) || cfg.ram_experts_gb < 0.0) {
+    rep.ram_experts_clamped = true;
+    rep.effective_ram_experts_gib = 0.0;
+    cfg.ram_experts_gb = 0.0;
+    rep.warnings.push_back("Clamped invalid negative/non-finite --ram-experts-gb to 0.00 GiB.");
   }
 
   // Clamp vram-experts-gb so vram-experts-gb + trunk + DSA KV <= 14.45 GiB.
@@ -561,8 +580,14 @@ inline ServerConfig to_server_config(const StrataDesktopLaunchConfig& cfg,
       (cfg.safety.ram_cap_gib > 0.0 && std::isfinite(cfg.safety.ram_cap_gib))
           ? std::min(cfg.ram_experts_gb, cfg.safety.ram_cap_gib)
           : cfg.ram_experts_gb;
-  srv.budget.vram_budget_bytes = static_cast<uint64_t>(std::max(0.0, vram_cap_gib) * kBytesPerGib);
-  srv.budget.ram_budget_bytes = static_cast<uint64_t>(std::max(0.0, ram_cap_gib) * kBytesPerGib);
+  auto gib_to_bytes_safe = [](double gib) noexcept -> uint64_t {
+    if (!std::isfinite(gib) || gib <= 0.0) return 0ULL;
+    const double max_gib = static_cast<double>(std::numeric_limits<uint64_t>::max()) / kBytesPerGib;
+    if (gib >= max_gib) return std::numeric_limits<uint64_t>::max();
+    return static_cast<uint64_t>(gib * kBytesPerGib);
+  };
+  srv.budget.vram_budget_bytes = gib_to_bytes_safe(vram_cap_gib);
+  srv.budget.ram_budget_bytes = gib_to_bytes_safe(ram_cap_gib);
 
   // Estimate hot experts per layer from effective vram_experts_gb using hot_expert_codec.
   auto hot_spec = registry.find(srv.quant_plan.hot_expert_codec);

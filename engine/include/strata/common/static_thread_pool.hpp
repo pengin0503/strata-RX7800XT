@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -76,7 +77,7 @@ inline uint32_t compute_l3_row_tile(uint64_t row_stride_bytes,
                                     uint64_t activation_bytes,
                                     uint32_t num_threads,
                                     const L3TilingConfig& cfg = L3TilingConfig{}) noexcept {
-  const uint32_t threads = clamp_pool_thread_count(num_threads);
+  const uint32_t threads = std::max<uint32_t>(1u, num_threads);
   const uint32_t min_rows = std::max<uint32_t>(kCacheLineFloats, cfg.min_tile_rows);
   const uint32_t max_rows = std::max<uint32_t>(min_rows, cfg.max_tile_rows);
   if (row_stride_bytes == 0ull) return min_rows;
@@ -150,6 +151,7 @@ class StaticThreadPool {
   uint32_t spin_pause_iters() const noexcept { return spin_pause_iters_; }
 
   const WorkerSlot& worker_slot(uint32_t worker_id) const noexcept {
+    assert(worker_id < num_threads_);
     return worker_slots_[worker_id];
   }
 
@@ -158,8 +160,11 @@ class StaticThreadPool {
   void parallel_for_static_with_worker(uint32_t total_items, Fn&& fn) {
     if (total_items == 0u) return;
     if (num_threads_ == 1u || total_items == 1u) {
+      struct CountGuard {
+        std::atomic<uint64_t>* counter;
+        ~CountGuard() noexcept { counter->fetch_add(1ull, std::memory_order_relaxed); }
+      } cg{&worker_slots_[0].jobs_executed};
       fn(0u, 0u, total_items);
-      worker_slots_[0].jobs_executed.fetch_add(1ull, std::memory_order_relaxed);
       return;
     }
 
@@ -167,7 +172,7 @@ class StaticThreadPool {
     JobThunk thunk = [](void* ctx, uint32_t worker_id, uint32_t begin, uint32_t end) {
       (*static_cast<FnDecayed*>(ctx))(worker_id, begin, end);
     };
-    void* ctx = static_cast<void*>(&fn);
+    void* ctx = const_cast<void*>(static_cast<const void*>(std::addressof(fn)));
 
     std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
     pending_exception_ = nullptr;
@@ -188,10 +193,20 @@ class StaticThreadPool {
       }
     } guard{this, next_gen};
 
-    dispatch_.generation.store(next_gen, std::memory_order_seq_cst);
-    if (dispatch_.sleeping_workers.load(std::memory_order_seq_cst) > 0u) {
-      std::lock_guard<std::mutex> state_lock(state_mutex_);
-      cv_start_.notify_all();
+    {
+      // Lock state_mutex_ before bumping generation so a throwing lock cannot
+      // leave sleeping workers un-notified while WaitGuard waits on next_gen.
+      if (dispatch_.sleeping_workers.load(std::memory_order_seq_cst) > 0u) {
+        std::lock_guard<std::mutex> state_lock(state_mutex_);
+        dispatch_.generation.store(next_gen, std::memory_order_seq_cst);
+        cv_start_.notify_all();
+      } else {
+        dispatch_.generation.store(next_gen, std::memory_order_seq_cst);
+        if (dispatch_.sleeping_workers.load(std::memory_order_seq_cst) > 0u) {
+          std::lock_guard<std::mutex> state_lock(state_mutex_);
+          cv_start_.notify_all();
+        }
+      }
     }
 
     uint32_t begin0 = 0u;
@@ -334,9 +349,13 @@ class StaticThreadPool {
   }
 
   void capture_exception(std::exception_ptr ex) noexcept {
-    std::lock_guard<std::mutex> lock(exception_mutex_);
-    if (!pending_exception_) {
-      pending_exception_ = std::move(ex);
+    try {
+      std::lock_guard<std::mutex> lock(exception_mutex_);
+      if (!pending_exception_) {
+        pending_exception_ = std::move(ex);
+      }
+    } catch (...) {
+      // Never call std::terminate() from noexcept exception capture.
     }
   }
 

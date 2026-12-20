@@ -8,6 +8,7 @@
 // 10-15 tok/s, v1.1.15 -> v1.1.17).  commit_growth: the bytes the page files may still grow by.
 #pragma once
 
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 
@@ -101,7 +102,7 @@ inline uint64_t commit_available(uint64_t avail_now, uint64_t growth) {
 /// or when the settings cannot be read.  STRATA_COMMIT_GROWTH=0: 0 (as v1.1.17 counted).
 inline uint64_t commit_growth(uint64_t ram_total) {
 #if defined(_WIN32)
-    if (const char* v = std::getenv("STRATA_COMMIT_GROWTH"); v != nullptr && std::atoi(v) == 0) return 0;
+    if (const char* v = std::getenv("STRATA_COMMIT_GROWTH"); v != nullptr && std::strcmp(v, "0") == 0) return 0;
     // the setting, through advapi32 as loaded (RegGetValueW), so no program links it for this
     using Get = LONG(WINAPI*)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD);
     HMODULE m = LoadLibraryA("advapi32.dll");
@@ -125,7 +126,10 @@ inline uint64_t commit_growth(uint64_t ram_total) {
         // "<path> [<initial MB> <maximum MB>]"
         std::wstring s(e), path = s.substr(0, s.find(L' '));
         unsigned long long init_mb = 0, max_mb = 0;
-        if (s.size() > path.size()) std::swscanf(s.c_str() + path.size(), L"%llu %llu", &init_mb, &max_mb);
+        if (s.size() > path.size() && std::swscanf(s.c_str() + path.size(), L"%llu %llu", &init_mb, &max_mb) != 2) {
+            init_mb = 0;
+            max_mb = 0;
+        }
         const bool managed = path.rfind(L"?:", 0) == 0 || (init_mb == 0 && max_mb == 0);
         if (path.rfind(L"?:", 0) == 0) path = std::wstring(sysdrive) + path.substr(2);
         if (path.size() < 3 || path[1] != L':') continue;
@@ -140,7 +144,9 @@ inline uint64_t commit_growth(uint64_t ram_total) {
             now = ((uint64_t) fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
             FindClose(h);
         }
-        uint64_t most = managed ? (std::max)(3 * ram_total, uint64_t{4} << 30) : (uint64_t) max_mb << 20;
+        const uint64_t three_ram = ram_total > UINT64_MAX / 3 ? UINT64_MAX : 3 * ram_total;
+        const uint64_t fixed_max = max_mb > (UINT64_MAX >> 20) ? UINT64_MAX : static_cast<uint64_t>(max_mb) << 20;
+        uint64_t most = managed ? (std::max)(three_ram, uint64_t{4} << 30) : fixed_max;
         if (managed) most = (std::min)(most, total_b.QuadPart / 8);
         const uint64_t keep = total_b.QuadPart / 10;
         const uint64_t room = free_b.QuadPart > keep ? free_b.QuadPart - keep : 0;

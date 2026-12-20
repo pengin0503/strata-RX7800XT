@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <limits>
 #include <cstdint>
 #include <list>
 #include <unordered_map>
@@ -280,7 +282,11 @@ public:
 
         // Safety Rail 2: Config validity check (up to 64 layers for 64-bit DMA mask).
         if (config_.num_layers == 0 || config_.num_layers > 64 ||
-            config_.ops_per_layer == 0 || config_.ring_depth == 0) {
+            config_.ops_per_layer == 0 || config_.ring_depth == 0 ||
+            config_.ops_per_layer > ((std::numeric_limits<uint32_t>::max)() - config_.head_tail_ops) / config_.num_layers ||
+            !std::isfinite(config_.eager_launch_overhead_us) || config_.eager_launch_overhead_us < 0.0 ||
+            !std::isfinite(config_.graph_launch_overhead_us) || config_.graph_launch_overhead_us < 0.0 ||
+            !std::isfinite(config_.sync_barrier_overhead_us) || config_.sync_barrier_overhead_us < 0.0) {
             return make_fallback_plan(std::move(plan), FallbackReason::InvalidConfig);
         }
 
@@ -363,7 +369,10 @@ private:
     };
 
     uint32_t compute_eager_op_count() const noexcept {
-        return config_.num_layers * config_.ops_per_layer + config_.head_tail_ops;
+        const uint64_t prod = static_cast<uint64_t>(config_.num_layers) * static_cast<uint64_t>(config_.ops_per_layer);
+        const uint64_t max_u32 = (std::numeric_limits<uint32_t>::max)();
+        if (prod >= max_u32 || config_.head_tail_ops > max_u32 - prod) return static_cast<uint32_t>(max_u32);
+        return static_cast<uint32_t>(prod + config_.head_tail_ops);
     }
 
     std::vector<SupernodeSegment> build_supernode_segments(
@@ -445,7 +454,12 @@ private:
         }
 
         lru_order_.push_front(CacheEntry{key, dma_mask, segments});
-        cache_map_[key] = lru_order_.begin();
+        try {
+            cache_map_[key] = lru_order_.begin();
+        } catch (...) {
+            lru_order_.pop_front();
+            throw;
+        }
     }
 
     PartitionPlan make_fallback_plan(PartitionPlan plan, FallbackReason reason) {

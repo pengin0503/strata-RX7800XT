@@ -66,8 +66,7 @@ struct SotaExpertCacheFlags {
 namespace sota_ec_detail {
 
 inline bool is_explicit_zero(const char* name) noexcept {
-    const char* v = opt::detail::read_env_cstr(name);
-    return v != nullptr && v[0] == '0' && v[1] == '\0';
+    return sota_common::env_flag_explicitly_disabled(name);
 }
 
 inline bool is_unset_or_zero(const char* name) noexcept {
@@ -187,7 +186,8 @@ inline SotaExpertCachePrefetchPlan sota_expert_cache_plan_prefetch(
         out.status = SotaExpertCacheHookStatus::Fp8Rejected;
         return out;
     }
-    if (!req.force_plan_when_env_off && !sota_expert_cache_hook_active()) return out;
+    const SotaExpertCacheFlags env_flags = sota_expert_cache_read_flags();
+    if (!req.force_plan_when_env_off && !env_flags.any_active()) return out;
 
     if (sota_ec_detail::fp8_env_violation()) {
         out.fp8_rejected = true;
@@ -209,7 +209,7 @@ inline SotaExpertCachePrefetchPlan sota_expert_cache_plan_prefetch(
         return out;
     }
 
-    out.flags = sota_expert_cache_read_flags();
+    out.flags = env_flags;
     if (req.force_plan_when_env_off && !out.flags.any_active()) {
         out.flags.mallpin_spec_moe = true;
         out.flags.pregated_moe_sched = true;
@@ -221,10 +221,11 @@ inline SotaExpertCachePrefetchPlan sota_expert_cache_plan_prefetch(
 
     const std::uint64_t hw_cap = sota_ec_detail::cap_bytes_for_target(req.target_gpu);
     out.effective_cache_pin_cap_bytes =
-        std::min(req.requested_mall_budget_bytes == 0u ? hw_cap : req.requested_mall_budget_bytes, hw_cap);
+        (std::min)(req.requested_mall_budget_bytes == 0u ? hw_cap : req.requested_mall_budget_bytes, hw_cap);
 
     if (req.draft_nodes.empty() && req.current_layer_experts.empty() &&
         req.layer_l_tokens.empty() && req.layer_l1_predicted_experts.empty()) {
+        if (out.ssd_offload_blocked) out.invariants_ok = false;
         out.status = out.ssd_offload_blocked ? SotaExpertCacheHookStatus::SsdOffloadBlocked
                                              : SotaExpertCacheHookStatus::EmptyWorkload;
         return out;
@@ -238,7 +239,7 @@ inline SotaExpertCachePrefetchPlan sota_expert_cache_plan_prefetch(
         mp_cfg.enable_zen5_cpu_spillover = req.enable_zen5_cpu_spillover;
         out.mallpin_plan = MallPinSpeculativeMoePlanner(mp_cfg).plan(req.draft_nodes);
         out.mallpin_ran = true;
-        out.total_pinned_bytes = std::max(out.total_pinned_bytes, out.mallpin_plan.stats.max_microbatch_mall_bytes);
+        out.total_pinned_bytes = (std::max)(out.total_pinned_bytes, out.mallpin_plan.stats.max_microbatch_mall_bytes);
     }
 
     if (out.flags.pregated_moe_sched) {
@@ -309,7 +310,7 @@ inline SotaExpertCachePrefetchPlan sota_expert_cache_plan_prefetch(
         ple_req.ple_row_bytes = req.ple_row_bytes;
         ple_req.layer_l_tokens = req.layer_l_tokens;
         ple_req.layer_l1_prefetch_tokens = req.layer_l1_prefetch_tokens;
-        ple_req.layer_l_compute_us = std::max(0.0, sota_common::sanitize_finite_f64(req.layer_l_compute_us, 0.0));
+        ple_req.layer_l_compute_us = (std::max)(0.0, sota_common::sanitize_finite_f64(req.layer_l_compute_us, 0.0));
         ple_req.request_ssd_offload = req.request_ssd_offload;
 
         if (!req.layer_l1_predicted_experts.empty()) {
@@ -317,8 +318,9 @@ inline SotaExpertCachePrefetchPlan sota_expert_cache_plan_prefetch(
         } else if (!out.predicted_next_experts.empty()) {
             ple_req.layer_l1_experts.reserve(out.predicted_next_experts.size());
             for (const auto& c : out.predicted_next_experts) {
-                ple_req.layer_l1_experts.push_back(
-                    PredictedMoeExpert{c.expert_id, req.expert_blob_bytes, static_cast<double>(c.confidence), false});
+                ple_req.layer_l1_experts.push_back(PredictedMoeExpert{
+                    c.expert_id, req.expert_blob_bytes,
+                    std::isfinite(c.confidence) ? static_cast<double>(c.confidence) : 0.0, false});
             }
         } else if (!req.draft_nodes.empty()) {
             std::unordered_set<std::uint32_t> seen;
@@ -337,11 +339,13 @@ inline SotaExpertCachePrefetchPlan sota_expert_cache_plan_prefetch(
             out.ple_mall_ran = true;
             out.ssd_offload_blocked = out.ssd_offload_blocked || out.ple_mall_plan.ssd_offload_blocked;
             out.ssd_io_bytes = out.ple_mall_plan.ssd_io_bytes;
-            out.total_pinned_bytes = std::max(out.total_pinned_bytes, out.ple_mall_plan.total_pinned_bytes);
+            out.total_pinned_bytes = (std::max)(out.total_pinned_bytes, out.ple_mall_plan.total_pinned_bytes);
         }
     }
 
-    if (out.total_pinned_bytes > out.effective_cache_pin_cap_bytes) out.invariants_ok = false;
+    if (out.total_pinned_bytes > out.effective_cache_pin_cap_bytes || out.ssd_offload_blocked) {
+        out.invariants_ok = false;
+    }
     out.status = out.ssd_offload_blocked ? SotaExpertCacheHookStatus::SsdOffloadBlocked
                                          : SotaExpertCacheHookStatus::Ok;
     return out;

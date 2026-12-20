@@ -17,13 +17,15 @@
 namespace strata::core {
 
 inline bool ink_dspark_layout_check(const std::set<std::string>& plain_names, std::string* why = nullptr) {
+    if (why) why->clear();
     static const char* const kRequired[] = {
         "fuse_weight", "mask_embed", "markov_head.hidden_out.weight", "markov_head.hidden_out.bias", "markov_head.dflare_norm.weight",
         "markov_head.markov_w1.weight", "layers.0.self_attn.q_proj.weight", "layers.0.dflare_norm.weight"};
     for (const char* r : kRequired) {
         if (!plain_names.count(r)) {
             if (why) {
-                const bool mainline = plain_names.count("markov_w2.weight") || plain_names.count("blk.0.ctx_mix.weight") || plain_names.count("markov_ctx_mix.weight");
+                const bool mainline = plain_names.count("markov_w2.weight") || plain_names.count("blk.0.ctx_mix.weight") ||
+                                      plain_names.count("layers.0.ctx_mix.weight") || plain_names.count("markov_ctx_mix.weight");
                 *why = std::string("missing '") + r + "'" + (mainline ? " (the llama.cpp mainline dflash layout: ctx_mix / markov_w2)" : "");
             }
             return false;

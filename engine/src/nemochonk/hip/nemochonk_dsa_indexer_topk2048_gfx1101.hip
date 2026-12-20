@@ -382,8 +382,9 @@ nemochonk_dsa_indexer_score_paged_gfx1101(
 
     // Coalesced 128-byte Wave32 load: 32 lanes x 4 bytes (uint32_t) = 128 FP8 bytes.
     const uint64_t byte_off = dsa_idx_k_offset_bytes(phys_page, dsa_layer, slot);
-    const uint32_t* k_u32_ptr = reinterpret_cast<const uint32_t*>(kv_pool + byte_off);
-    const uint32_t packed = k_u32_ptr[lane];
+    uint32_t packed = 0U;
+    std::memcpy(&packed, kv_pool + byte_off + static_cast<uint64_t>(lane) * sizeof(uint32_t),
+                sizeof(uint32_t));
 
     const float k0 = fp8_e4m3_to_f32(static_cast<uint8_t>(packed & 0xFFU)) * idx_k_scale;
     const float k1 = fp8_e4m3_to_f32(static_cast<uint8_t>((packed >> 8) & 0xFFU)) * idx_k_scale;
@@ -549,7 +550,8 @@ nemochonk_dsa_sparse_mqa_decode_gfx1101(
 
     // Coalesced 256-byte Wave32 load of K (32 lanes x 8 FP8 bytes = uint2 per lane).
     const uint64_t k_off = dsa_k_offset_bytes(phys_page, dsa_layer, slot);
-    const uint2 k_pk = reinterpret_cast<const uint2*>(kv_pool + k_off)[lane];
+    uint2 k_pk{0U, 0U};
+    std::memcpy(&k_pk, kv_pool + k_off + static_cast<uint64_t>(lane) * sizeof(uint2), sizeof(uint2));
 
     float dot_local = 0.0f;
     dot_local += q_reg[0] * (fp8_e4m3_to_f32(static_cast<uint8_t>(k_pk.x & 0xFFU)) * k_scale);
@@ -568,7 +570,8 @@ nemochonk_dsa_sparse_mqa_decode_gfx1101(
 
     // Coalesced 256-byte Wave32 load of V (32 lanes x 8 FP8 bytes = uint2 per lane).
     const uint64_t v_off = dsa_v_offset_bytes(phys_page, dsa_layer, slot);
-    const uint2 v_pk = reinterpret_cast<const uint2*>(kv_pool + v_off)[lane];
+    uint2 v_pk{0U, 0U};
+    std::memcpy(&v_pk, kv_pool + v_off + static_cast<uint64_t>(lane) * sizeof(uint2), sizeof(uint2));
 
     acc[0] = acc[0] * alpha + beta * (fp8_e4m3_to_f32(static_cast<uint8_t>(v_pk.x & 0xFFU)) * v_scale);
     acc[1] = acc[1] * alpha + beta * (fp8_e4m3_to_f32(static_cast<uint8_t>((v_pk.x >> 8) & 0xFFU)) * v_scale);
@@ -649,7 +652,9 @@ inline hipError_t launch_dsa_indexer_score_paged_gfx1101(
     float idx_k_scale,
     bool use_relu,
     hipStream_t stream) {
-  if (seq_len == 0U || seq_len > kMaxContextTokens || dsa_layer >= kNumDsaLayers) {
+  if (q_idx == nullptr || idx_head_weights == nullptr || kv_pool == nullptr ||
+      block_table == nullptr || scores_out == nullptr ||
+      seq_len == 0U || seq_len > kMaxContextTokens || dsa_layer >= kNumDsaLayers) {
     return hipErrorInvalidValue;
   }
   const uint32_t num_pages = (seq_len + kPageSizeTokens - 1U) / kPageSizeTokens;
@@ -713,7 +718,9 @@ inline hipError_t launch_dsa_sparse_mqa_decode_gfx1101(
     float k_scale,
     float v_scale,
     hipStream_t stream) {
-  if (seq_len == 0U || seq_len > kMaxContextTokens || dsa_layer >= kNumDsaLayers ||
+  if (q_heads == nullptr || kv_pool == nullptr || block_table == nullptr ||
+      selected_pos == nullptr || out_heads == nullptr ||
+      seq_len == 0U || seq_len > kMaxContextTokens || dsa_layer >= kNumDsaLayers ||
       num_selected == 0U) {
     return hipErrorInvalidValue;
   }

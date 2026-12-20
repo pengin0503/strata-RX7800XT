@@ -123,7 +123,9 @@ inline bool duo_turbo_quest_validate_no_fp8(
 }
 
 inline bool duo_turbo_quest_enabled() noexcept {
-    return duo_turbo_quest_fp8_env_clean() && sota_common::env_flag_enabled(kDuoTurboQuestEnvVar);
+    return duo_turbo_quest_fp8_env_clean() &&
+           !sota_common::runtime_invariants_violated() &&
+           sota_common::env_flag_enabled(kDuoTurboQuestEnvVar);
 }
 
 inline constexpr uint64_t dtq_bytes_per_token_fp16(uint32_t head_dim) noexcept {
@@ -516,7 +518,7 @@ class DuoTurboQuestCascade {
             pg.k_min.assign(key_vec.begin(), key_vec.end());
             pg.k_max.assign(key_vec.begin(), key_vec.end());
             pg.desc.has_quest_bounds = true;
-            pg.desc.token_count = 1U;
+            if (pg.desc.token_count == 0U) pg.desc.token_count = 1U;
         } else {
             for (uint32_t i = 0U; i < d; ++i) {
                 if (key_vec[i] < pg.k_min[i]) pg.k_min[i] = key_vec[i];

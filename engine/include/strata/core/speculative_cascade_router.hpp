@@ -250,9 +250,9 @@ public:
         if (is_tier1_probe_outcome) probe_in_flight_ = false;
 
         double alpha = is_tier1_probe_outcome
-                           ? std::max(config_.ema_alpha, config_.probe_recovery_alpha)
+                           ? (std::max)(config_.ema_alpha, config_.probe_recovery_alpha)
                            : config_.ema_alpha;
-        const double eff_alpha = (st.sample_count == 0u) ? std::max(alpha, 0.50) : alpha;
+        const double eff_alpha = (st.sample_count == 0u) ? (std::max)(alpha, 0.50) : alpha;
         st.ema_accepted_tokens = spec_cascade_detail::ema_blend(
             st.ema_accepted_tokens, clamped_acc, eff_alpha, min_acc, spec_cascade_detail::kMaxAcceptedTokens);
         st.ema_step_time_us = spec_cascade_detail::ema_blend(
@@ -275,6 +275,11 @@ public:
                         telemetry_.probe_recoveries = sota_common::saturating_add_u64(telemetry_.probe_recoveries, 1u);
                     }
                 }
+            } else if (is_tier1_probe_outcome && t1_speedup >= config_.min_speedup_threshold) {
+                steps_in_tier2_since_probe_ = 0u;
+                active_tier_ = SpecCascadeTier::FastMtpEagleDraft;
+                cooldown_remaining_ = config_.hysteresis_cooldown_steps;
+                telemetry_.probe_recoveries = sota_common::saturating_add_u64(telemetry_.probe_recoveries, 1u);
             } else if (stats_[1].sample_count >= config_.min_samples_before_demote &&
                        t1_speedup < config_.min_speedup_threshold) {
                 tier1_demoted_ = true;
@@ -422,7 +427,7 @@ private:
         using namespace spec_cascade_detail;
         cfg.ema_alpha = sanitize_range(cfg.ema_alpha, kMinEmaAlpha, kMaxEmaAlpha, 0.20);
         cfg.probe_recovery_alpha = sanitize_range(
-            cfg.probe_recovery_alpha, cfg.ema_alpha, kMaxEmaAlpha, std::max(cfg.ema_alpha, 0.50));
+            cfg.probe_recovery_alpha, cfg.ema_alpha, kMaxEmaAlpha, (std::max)(cfg.ema_alpha, 0.50));
         cfg.min_speedup_threshold = sanitize_range(
             cfg.min_speedup_threshold, kMinSpeedupThreshold, kMaxSpeedupThreshold, 1.05);
         cfg.hysteresis_margin = sanitize_range(

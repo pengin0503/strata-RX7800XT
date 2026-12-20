@@ -10,7 +10,7 @@
 //
 // WHY THIS IS SEPARATE FROM `f16_bits.hpp`: fp16 and bf16 are not two spellings of one idea.  fp16 has 5
 // exponent bits and 10 mantissa bits; bf16 has 8 and 7.  A conversion routine written for one and reused for
-// the other is wrong in a way that produces plausible numbers - bf16's 2^-9 relative precision looks like a
+// the other is wrong in a way that produces plausible numbers - bf16's 2^-8 relative precision looks like a
 // small fp16 error and is not small at all next to fp16's 2^-11.
 //
 // `gr.cu` carried a private copy of `f32_to_bf16_bits` until this header existed.  It now includes this.
@@ -27,7 +27,10 @@
 
 namespace strata::kernels {
 
-/// Round-to-nearest-even f32 -> bf16, returned as raw bits in the LOW half of the uint16.
+static_assert(sizeof(float) == sizeof(uint32_t) && sizeof(float) == 4,
+              "bf16_bits.hpp requires 32-bit IEEE-754 float");
+
+/// Round-to-nearest-even f32 -> bf16, returned as raw 16-bit BF16 bits.
 ///
 /// **A NaN IS PASSED THROUGH, QUIETED, AS `ggml_compute_fp32_to_bf16` DOES.**  The rounding add alone
 /// carries out of the mantissa for a NaN: 0x7FFFFFFF became 0x8000 (-0) and 0x7F800001 became 0x7F80 (+inf), so
@@ -69,3 +72,5 @@ STRATA_BF16_HD inline void unpack_bf16x4(uint2 w, float out[4]) {
 #endif
 
 }  // namespace strata::kernels
+
+#undef STRATA_BF16_HD

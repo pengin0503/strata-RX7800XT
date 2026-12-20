@@ -621,7 +621,8 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
     return false;
 #else
     if (n_q <= 0) return true;
-    if (!q || !attn || !scratch || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
+    if (!q || !attn || !scratch || s.head_dim != HD || s.n_head_kv <= 0 || s.page_size <= 0 || s.n_head_kv > 65535 || s.n_head > 65535 ||
+        s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
         pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
         pools.k_q4 != nullptr || pools.v_q4 != nullptr)
         return false;
@@ -631,9 +632,13 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
     int dev_cc = cc[dev].load(std::memory_order_acquire);
     if (dev_cc == 0) {
         int major = 0, minor = 0, sm_count = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            major <= 0 || sm_count <= 0) {
+            (void) cudaGetLastError();
+            return false;
+        }
         sms[dev].store(sm_count, std::memory_order_relaxed);
         dev_cc = 10 * major + minor;
         cc[dev].store(dev_cc, std::memory_order_release);
@@ -652,7 +657,8 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
     const int64_t chunks_cap = (cap + CH2 - 1) / CH2;
     int64_t nsp = (2 * (int64_t) sms[dev].load(std::memory_order_relaxed) + n_q * s.n_head_kv - 1) / (n_q * s.n_head_kv);
     nsp = std::max<int64_t>(1, std::min<int64_t>({nsp, 20, chunks_cap}));
-    if ((uint64_t) (n_q * nsp * s.n_head * (HD + 2)) > scratch_floats) return false;   // the caller's scratch
+    const uint64_t per_split = (uint64_t) s.n_head * (uint64_t) (HD + 2);
+    if ((uint64_t) n_q > scratch_floats / per_split || (uint64_t) nsp > scratch_floats / ((uint64_t) n_q * per_split)) return false;   // the caller's scratch
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     cudaStream_t st = (cudaStream_t) stream;
     decode_attn_i8_split_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) nsp), THREADS, bytes, st>>>(
@@ -789,8 +795,9 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_q <= 0 || q == nullptr || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
-        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
-        cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(policy_rows > 0 ? policy_rows : n_q, cap))
+        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head_kv > 0 && s.page_size > 0 &&
+        s.n_head == (int64_t) G * s.n_head_kv && cap > 0 && ids && steps && pools.page_table &&
+        hip_wmma_usable(policy_rows > 0 ? policy_rows : n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16, policy_rows);
 #else
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream; (void) policy_rows;
@@ -807,8 +814,9 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 #elif defined(__HIPCC__)
     // Direct HIP RDNA3/4 WMMA fast path: skip CUDA compute-capability attribute queries completely.
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
-        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
-        cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(policy_rows > 0 ? policy_rows : n_q, cap))
+        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head_kv > 0 && s.page_size > 0 &&
+        s.n_head == (int64_t) G * s.n_head_kv && cap > 0 && ids && steps && pools.page_table &&
+        hip_wmma_usable(policy_rows > 0 ? policy_rows : n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream, nullptr, nullptr, 0, policy_rows);
     return false;
 #else
@@ -846,7 +854,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         turing = dev_cc < 80;
         t75 = dev_cc == 75;       // a Turing card, or one run as such (STRATA_EMULATE_CC=75, STRATA_QSA_WARP=1)
     }
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
+    if (s.head_dim != HD || s.n_head_kv <= 0 || s.page_size <= 0 || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4.  STRATA_PROMPT_ATTN_Q4=0: the old kernel (A/B)

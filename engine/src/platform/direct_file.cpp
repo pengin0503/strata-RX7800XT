@@ -302,7 +302,16 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     // Completions of reads that finish synchronously are still queued to the port, so every issued read
     // produces exactly one packet; `wait` is the only completion path.
     const int n = io_threads(4);
-    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
+    try {
+        impl_->pool.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
+        }
+    } catch (const std::exception& e) {
+        close();
+        err = std::string("DirectFile: failed to start I/O worker threads: ") + e.what();
+        return false;
+    }
     return true;
 }
 
@@ -343,9 +352,14 @@ void DirectFile::close() {
             }
         }
     }
-    if (impl_->port != nullptr) CloseHandle(impl_->port);
+    HANDLE port_to_close = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        port_to_close = impl_->port;
+        impl_->port = nullptr;
+    }
+    if (port_to_close != nullptr) CloseHandle(port_to_close);
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
-    impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
     impl_->in_flight.store(0, std::memory_order_release);
     impl_->size = 0;
@@ -423,6 +437,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
 }
 
 void DirectFile::wake() {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     if (impl_->port != nullptr) PostQueuedCompletionStatus(impl_->port, 0, kWakeKey, nullptr);
 }
 
@@ -486,7 +501,7 @@ struct DirectFile::Impl {
     uint32_t subpage_align = 0;
 
 #if defined(__linux__)
-    bool use_aio = false;
+    std::atomic<bool> use_aio{false};
     aio_context_t aio_ctx = 0;
     int wake_efd = -1;
     std::mutex wake_mu;         // only touched on wake() / WAKE_TAG reap / close(), never on read submit/reap
@@ -609,12 +624,12 @@ struct DirectFile::Impl {
             aio_ctx = 0;
             return false;
         }
-        use_aio = true;
+        use_aio.store(true, std::memory_order_release);
         return true;
     }
 
     void destroy_aio() noexcept {
-        use_aio = false;
+        use_aio.store(false, std::memory_order_release);
         wake_armed.store(false, std::memory_order_release);
         if (aio_ctx != 0) {
             sys_io_destroy(aio_ctx);
@@ -787,7 +802,7 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 
 void DirectFile::close() {
 #if defined(__linux__)
-    if (impl_->use_aio || impl_->aio_ctx != 0 || impl_->wake_efd >= 0) impl_->destroy_aio();
+    if (impl_->use_aio.load(std::memory_order_acquire) || impl_->aio_ctx != 0 || impl_->wake_efd >= 0) impl_->destroy_aio();
 #endif
     impl_->stop_pool();
     if (impl_->fd >= 0) ::close(impl_->fd);
@@ -817,7 +832,7 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
     }
 
 #if defined(__linux__)
-    if (impl_->use_aio) {
+    if (impl_->use_aio.load(std::memory_order_acquire)) {
         constexpr int kMaxChunk = 128;
         alignas(64) struct iocb cbs[kMaxChunk];
         struct iocb* ptrs[kMaxChunk];
@@ -987,15 +1002,17 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
 
 void DirectFile::wake() {
 #if defined(__linux__)
-    if (impl_->use_aio) {
+    if (impl_->use_aio.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(impl_->wake_mu);
         if (impl_->wake_efd >= 0 && !impl_->wake_pending) {
-            impl_->wake_pending = true;
             uint64_t one = 1;
             ssize_t r = 0;
             do {
                 r = ::write(impl_->wake_efd, &one, sizeof(one));
             } while (r < 0 && errno == EINTR);
+            if (r == static_cast<ssize_t>(sizeof(one)) || (r < 0 && errno == EAGAIN)) {
+                impl_->wake_pending = true;
+            }
         }
         return;
     }
@@ -1012,7 +1029,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
     if (out == nullptr || max <= 0 || !is_open()) return 0;
 
 #if defined(__linux__)
-    if (impl_->use_aio) {
+    if (impl_->use_aio.load(std::memory_order_acquire)) {
         if (impl_->has_aio_reaped.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> rlk(impl_->aio_reaped_mu);
             if (!impl_->aio_reaped.empty()) {

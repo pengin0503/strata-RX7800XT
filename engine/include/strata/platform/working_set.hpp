@@ -142,8 +142,13 @@ inline uint64_t cma_free_bytes_from_meminfo(const std::string& path = "/proc/mem
     while (std::getline(in, line)) {
         if (line.rfind("CmaFree:", 0) == 0) {
             std::istringstream iss(line.substr(8));
+            iss >> std::ws;
+            const int ch = iss.peek();
+            if (ch < '0' || ch > '9') return 0;
             uint64_t kib = 0;
-            if (iss >> kib) return kib * 1024ull;
+            if ((iss >> kib) && kib <= (std::numeric_limits<uint64_t>::max)() / 1024ull) {
+                return kib * 1024ull;
+            }
             return 0;
         }
     }
@@ -228,8 +233,15 @@ inline Win32WorkingSetQuota& win32_working_set_quota() {
 
 inline std::string apply_win32_working_set(Win32WorkingSetQuota& q, uint64_t previous) {
     const uint64_t min_ws = q.ledger.minimum();
+    if (min_ws > (std::numeric_limits<SIZE_T>::max)()) {
+        q.ledger.refused(previous);
+        return "SetProcessWorkingSetSizeEx: requested working set exceeds SIZE_T";
+    }
     const uint64_t min_plus = WorkingSetLedger::sat_add(min_ws, WorkingSetLedger::kSlack);
-    const SIZE_T max_ws = (std::max)(q.max0, static_cast<SIZE_T>(min_plus));
+    const SIZE_T min_plus_sz = min_plus > (std::numeric_limits<SIZE_T>::max)()
+        ? (std::numeric_limits<SIZE_T>::max)()
+        : static_cast<SIZE_T>(min_plus);
+    const SIZE_T max_ws = (std::max)(q.max0, min_plus_sz);
     const DWORD flags =
         q.ledger.held() == 0 ? q.flags0 : (QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
     if (SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(min_ws), max_ws, flags)) {
@@ -341,15 +353,17 @@ inline PageLockOutcome lock_pages_resident(void* p, uint64_t bytes,
     for (uint64_t off = 0; off < bytes; off += chunk) {
         const uint64_t n = (bytes - off < chunk) ? (bytes - off) : chunk;
         int rc = ::mlock(base + off, static_cast<size_t>(n));
-        if (rc != 0 && (errno == ENOMEM || errno == EPERM) && !raised) {
+        int mlock_err = (rc != 0) ? errno : 0;
+        if (rc != 0 && (mlock_err == ENOMEM || mlock_err == EPERM) && !raised) {
             raised = true;
             if (try_raise_soft_memlock_to_hard()) {
                 out.raised_soft_limit = true;
                 rc = ::mlock(base + off, static_cast<size_t>(n));
+                mlock_err = (rc != 0) ? errno : 0;
             }
         }
         if (rc != 0) {
-            const int err = errno;
+            const int err = mlock_err;
             out.error_code = err;
             out.ok = (off > 0);
             out.full = false;

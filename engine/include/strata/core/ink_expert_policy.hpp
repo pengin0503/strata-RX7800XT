@@ -13,6 +13,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -28,7 +29,7 @@ struct InkExpertPolicyCfg {
 
 // swap cap for a card that holds `resident` of `total` experts (low_vram_rules.hpp: tiny caches move little per round)
 inline int ink_policy_swaps_cap(int resident, int total, int base_cap) {
-    if (total <= 0) return 0;
+    if (total <= 0 || base_cap <= 0 || resident < 0) return 0;
     const double frac = (double)resident / (double)total;
     if (frac < 0.125) return std::min(base_cap, 16);
     if (frac < 0.25) return std::min(base_cap, 32);
@@ -47,6 +48,10 @@ public:
     // at the start (-1 = empty slot).
     void init(int n_keys, const std::vector<int>& pinned, const std::vector<int>& slot_owner, const InkExpertPolicyCfg& cfg = {}) {
         cfg_ = cfg;
+        if (!std::isfinite(cfg_.decay) || cfg_.decay < 0.0f) cfg_.decay = 0.0f;
+        if (!std::isfinite(cfg_.min_gain) || cfg_.min_gain < 0.0f) cfg_.min_gain = 0.0f;
+        if (!std::isfinite(cfg_.usage_floor)) cfg_.usage_floor = 0.0f;
+        if (n_keys < 0) n_keys = 0;
         n_keys_ = n_keys;
         use_.assign((size_t)n_keys, 0.0f);
         state_.assign((size_t)n_keys, kOut);
@@ -66,7 +71,8 @@ public:
     // How many of the first experts of a starting order are pinned: pin_frac of the card, at least one when there is a card.
     static int pin_count(int resident, float pin_frac) {
         if (resident <= 0) return 0;
-        const int n = (int)((double)resident * (double)std::max(0.0f, std::min(0.75f, pin_frac)));
+        const float f = std::isfinite(pin_frac) ? std::max(0.0f, std::min(0.75f, pin_frac)) : 0.0f;
+        const int n = (int)((double)resident * (double)f);
         return std::max(1, n);
     }
 
@@ -81,11 +87,20 @@ public:
     float usage(int key) const { return (key >= 0 && key < n_keys_) ? use_[(size_t)key] : 0.0f; }
 
     void add_use(int key, float w = 1.0f) {
-        if (key >= 0 && key < n_keys_) use_[(size_t)key] += w;
+        if (key >= 0 && key < n_keys_ && std::isfinite(w)) {
+            const float next = use_[(size_t)key] + w;
+            if (std::isfinite(next)) use_[(size_t)key] = next;
+        }
     }
     // Add a whole count array (e.g. the counters copied back from the card).
     void add_counts(const float* c, int n) {
-        for (int i = 0; i < n && i < n_keys_; ++i) use_[(size_t)i] += c[i];
+        if (!c || n <= 0) return;
+        for (int i = 0; i < n && i < n_keys_; ++i) {
+            if (std::isfinite(c[i])) {
+                const float next = use_[(size_t)i] + c[i];
+                if (std::isfinite(next)) use_[(size_t)i] = next;
+            }
+        }
     }
 
     // One round: plan the swaps and decay the usage. The picture of what is resident is updated at once.
@@ -116,7 +131,10 @@ public:
                 ++si;
             }
         }
-        for (auto& u : use_) u *= cfg_.decay;
+        for (auto& u : use_) {
+            u = std::isfinite(u) ? (u * cfg_.decay) : 0.0f;
+            if (!std::isfinite(u)) u = 0.0f;
+        }
         return out;
     }
 

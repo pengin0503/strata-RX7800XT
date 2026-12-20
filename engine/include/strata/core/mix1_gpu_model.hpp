@@ -16,7 +16,9 @@
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -161,7 +163,17 @@ public:
         if (safe_cap_mib == 0) {
             const char* env_cap = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
             if (env_cap && env_cap[0] != '\0') {
-                safe_cap_mib = static_cast<uint64_t>(std::strtoull(env_cap, nullptr, 10));
+                if (env_cap[0] == '-') {
+                    throw std::runtime_error("Mix1GpuModel: invalid negative STRATA_HIP_SAFE_CAP_MIB");
+                }
+                errno = 0;
+                char* end = nullptr;
+                const unsigned long long parsed = std::strtoull(env_cap, &end, 10);
+                if (errno == ERANGE || end == env_cap || *end != '\0' || parsed == 0 ||
+                    parsed > ((std::numeric_limits<uint64_t>::max)() >> 20)) {
+                    throw std::runtime_error("Mix1GpuModel: invalid STRATA_HIP_SAFE_CAP_MIB");
+                }
+                safe_cap_mib = static_cast<uint64_t>(parsed);
             } else {
 #ifdef _WIN32
                 safe_cap_mib = 14848;  // Win11 WDDM cap
@@ -169,6 +181,10 @@ public:
                 safe_cap_mib = 15360;  // Ubuntu Linux display cap (15872 headless)
 #endif
             }
+        }
+        constexpr uint64_t kMaxMib = (std::numeric_limits<uint64_t>::max)() >> 20;
+        if (safe_cap_mib > kMaxMib || kv_reserve_mib > kMaxMib) {
+            throw std::runtime_error("Mix1GpuModel: MiB cap/reserve overflow");
         }
 
         reader_.open(mix_path);
@@ -216,10 +232,11 @@ public:
         if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
             throw std::runtime_error("Mix1GpuModel: hipMemGetInfo failed");
         }
-        const uint64_t used_b = static_cast<uint64_t>(total_b - free_b);
+        const uint64_t used_b = (total_b > free_b) ? static_cast<uint64_t>(total_b - free_b) : 0u;
         const uint64_t cap_b = safe_cap_mib << 20;
         const uint64_t reserve_b = kv_reserve_mib << 20;
-        const uint64_t avail_for_model = (cap_b > used_b + reserve_b) ? (cap_b - used_b - reserve_b) : 0;
+        const uint64_t avail_for_model =
+            (cap_b > used_b && (cap_b - used_b) > reserve_b) ? (cap_b - used_b - reserve_b) : 0u;
         if (avail_for_model < non_expert_bytes) {
             throw std::runtime_error(
                 "Mix1GpuModel: insufficient VRAM for non-expert weights (" +
@@ -252,7 +269,7 @@ public:
         host_experts_ = 0;
         for (int idx : order) {
             const uint64_t eb = exp_bytes[idx];
-            if (vram_bytes + eb <= avail_for_model) {
+            if (eb <= avail_for_model - vram_bytes) {
                 in_vram[idx] = 1;
                 vram_bytes += eb;
                 ++vram_experts_;
@@ -266,6 +283,7 @@ public:
             throw std::runtime_error("Mix1GpuModel: hipMalloc failed for " + std::to_string(vram_bytes >> 20) + " MiB");
         }
         arena_bytes_ = vram_bytes;
+        try {
 
         if (host_bytes > 0) {
             if (hipHostMalloc(reinterpret_cast<void**>(&h_host_arena_), host_bytes, hipHostMallocMapped) != hipSuccess) {
@@ -347,6 +365,7 @@ public:
             } else if (enc.scheme == "plain" && !enc.planes.empty() && enc.planes[0].dtype_id == 12) {
                 uint64_t nb = 0;
                 const auto* p64 = reinterpret_cast<const int64_t*>(reader_.plane_ptr(e, "codes", &nb));
+                if (!p64 || nb == 0) continue;
                 const size_t n64 = static_cast<size_t>(nb / 8u);
                 if (ends_with(e.name, ".ple_embedding.layer_multipliers")) {
                     ple_mult_.assign(n64, 0);
@@ -363,10 +382,20 @@ public:
                 strata::kernels::Mix1ExpertDesc desc{};
                 desc.codes = to_vram ? upload_vram(e, "codes") : upload_host(e, "codes");
                 desc.scale = reinterpret_cast<const float*>(to_vram ? upload_vram(e, "scale") : upload_host(e, "scale"));
+                if (enc.planes.empty()) {
+                    throw std::runtime_error("Mix1GpuModel: empty planes for expert " + e.name);
+                }
                 desc.bits = enc.planes[0].code_bits();
                 if (e.slot == 0) h_gu_tabs[e.layer][e.expert] = desc;
                 else if (e.slot == 1) h_dn_tabs[e.layer][e.expert] = desc;
             } else if (e.layer >= 0 && e.layer < kNumLayers && enc.scheme == "mix.mad1") {
+                if (enc.planes.empty()) {
+                    throw std::runtime_error("Mix1GpuModel: empty planes for mad1 " + e.name);
+                }
+                if (e.rows() > static_cast<uint64_t>((std::numeric_limits<int>::max)()) ||
+                    e.cols() > static_cast<uint64_t>((std::numeric_limits<int>::max)())) {
+                    throw std::runtime_error("Mix1GpuModel: tensor dimensions overflow int for " + e.name);
+                }
                 Mix1Mad1Matrix m{};
                 m.d_codes = upload_vram(e, "codes");
                 m.d_scale = upload_vram(e, "scale");
@@ -484,25 +513,36 @@ public:
         for (int l = 0; l < kNumLayers; ++l) {
             const size_t tb = kNumExperts * sizeof(strata::kernels::Mix1ExpertDesc);
             auto* d_gu = reinterpret_cast<strata::kernels::Mix1ExpertDesc*>(d_arena_ + vram_cur);
-            (void)hipMemcpy(d_gu, h_gu_tabs[l].data(), tb, hipMemcpyHostToDevice);
+            if (hipMemcpy(d_gu, h_gu_tabs[l].data(), tb, hipMemcpyHostToDevice) != hipSuccess) {
+                throw std::runtime_error("Mix1GpuModel: hipMemcpy failed for gate_up expert table");
+            }
             layers_[l].d_gate_up_table = d_gu;
             vram_cur += tb;
 
             auto* d_dn = reinterpret_cast<strata::kernels::Mix1ExpertDesc*>(d_arena_ + vram_cur);
-            (void)hipMemcpy(d_dn, h_dn_tabs[l].data(), tb, hipMemcpyHostToDevice);
+            if (hipMemcpy(d_dn, h_dn_tabs[l].data(), tb, hipMemcpyHostToDevice) != hipSuccess) {
+                throw std::runtime_error("Mix1GpuModel: hipMemcpy failed for down expert table");
+            }
             layers_[l].d_down_table = d_dn;
             vram_cur += tb;
         }
-        (void)hipDeviceSynchronize();
+        if (hipDeviceSynchronize() != hipSuccess) {
+            throw std::runtime_error("Mix1GpuModel: hipDeviceSynchronize failed after load");
+        }
 
         const auto t1 = std::chrono::steady_clock::now();
         load_sec_ = std::chrono::duration<double>(t1 - t0).count();
+        } catch (...) {
+            release();
+            throw;
+        }
     }
 
     // Dequantize one embedding row [embed_dim_] from host mmap (i8 + bf16 group-128 scale, plain domain).
     void embed_row_f32(int token_id, float* out) const {
-        if (!h_embed_codes_ || !h_embed_scales_ || token_id < 0 || token_id >= embed_vocab_) {
-            throw std::runtime_error("Mix1GpuModel::embed_row_f32: invalid token id " + std::to_string(token_id));
+        if (!out || !h_embed_codes_ || !h_embed_scales_ || embed_dim_ <= 0 || (embed_dim_ % 128) != 0 ||
+            token_id < 0 || token_id >= embed_vocab_) {
+            throw std::runtime_error("Mix1GpuModel::embed_row_f32: invalid buffer or token id " + std::to_string(token_id));
         }
         const int n_blk = embed_dim_ / 128;
         const int8_t* row_c = h_embed_codes_ + static_cast<size_t>(token_id) * embed_dim_;
@@ -528,6 +568,12 @@ public:
         embed_vocab_ = 0;
         embed_dim_ = 0;
         layers_.clear();
+        mixer_ = Mix1HcWeights{};
+        lm_head_ = Mix1LmHeadWeights{};
+        ple_mult_.clear();
+        ple_offsets_.clear();
+        ple_vocabs_.clear();
+        load_sec_ = 0.0;
         reader_.close();
     }
 

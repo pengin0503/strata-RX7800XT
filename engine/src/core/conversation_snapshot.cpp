@@ -602,10 +602,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                         return true;
                     })) {
                     if (any_queued_d2h) drain_queued_on_error();
+                    image.dev_tag = 0;
                     return false;
                 }
             }
-            if (reused_bytes) *reused_bytes += keep;
+            if (reused_bytes) *reused_bytes = (keep > SIZE_MAX - *reused_bytes) ? SIZE_MAX : (*reused_bytes + keep);
             continue;
         }
         if (a.slot != nullptr) {
@@ -633,6 +634,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                         return true;
                     })) {
                     if (any_queued_d2h) drain_queued_on_error();
+                    image.dev_tag = 0;
                     return false;
                 }
             } else {
@@ -643,16 +645,17 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                         return transfer_queued(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
                     })) {
                     if (any_queued_d2h) drain_queued_on_error();
+                    image.dev_tag = 0;
                     return false;
                 }
             }
-            if (reused_bytes) *reused_bytes += keep;
+            if (reused_bytes) *reused_bytes = (keep > SIZE_MAX - *reused_bytes) ? SIZE_MAX : (*reused_bytes + keep);
             continue;
         }
         // Fast skip for zero-byte or fully unchanged prefix parts (no resize_for_overwrite/device query/visit needed).
         if (delta == 0) {
             if (dst[i]->size() != sizes[i]) dst[i]->resize_for_overwrite(sizes[i]);
-            if (reused_bytes) *reused_bytes += keep;
+            if (reused_bytes) *reused_bytes = (keep > SIZE_MAX - *reused_bytes) ? SIZE_MAX : (*reused_bytes + keep);
             continue;
         }
         // STRATA_PARK_ASYNC: device bytes go to the VRAM stage now and into the buffer on the background thread
@@ -683,9 +686,10 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         }
         if (!copied) {
             if (any_queued_d2h) drain_queued_on_error();
+            image.dev_tag = 0;
             return false;
         }
-        if (reused_bytes) *reused_bytes += keep;
+        if (reused_bytes) *reused_bytes = (keep > SIZE_MAX - *reused_bytes) ? SIZE_MAX : (*reused_bytes + keep);
     }
     if (!host_spans.empty()) {
         const auto tc0 = tick();
@@ -697,7 +701,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const auto ts0 = tick();
         const bool ok = sync_queued(error);
         if (trace) kv_save_trace().copy += elapsed_ms(ts0, tick());
-        if (!ok) return false;
+        if (!ok) { image.dev_tag = 0; return false; }
     }
     return true;
 }

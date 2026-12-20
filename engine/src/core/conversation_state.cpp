@@ -75,7 +75,7 @@ struct PrivateStreamGuard {
 
 // The session's carve (#216): `qsa_states` keeps global ordinals and holds the owned ones
 // [qsa_ord0, qsa_ord0 + qsa_alloc); `gdn_state` holds `gdn_alloc` rows. A whole-model session owns every layer.
-size_t owned_qsa(const SessionState& ss) { return (size_t) std::max<int64_t>(ss.qsa_alloc, 0); }
+size_t owned_qsa(const SessionState& ss) { return (size_t) (std::max<int64_t>)(ss.qsa_alloc, 0); }
 const QsaState& owned(const SessionState& ss, size_t j) { return ss.qsa_states[(size_t) ss.qsa_ord0 + j]; }
 
 bool image_keys(const std::vector<ConversationImageKey>& images, size_t tokens) {
@@ -99,7 +99,7 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
         size_t pooled_bytes = 0;
         if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
             st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
-            (tokens && tokens / (uint64_t) block >= (uint64_t) std::max<int64_t>(0, st.idx_pooled_rows)) ||
+            (tokens && tokens / (uint64_t) block >= (uint64_t) (std::max<int64_t>)(0, st.idx_pooled_rows)) ||
             !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim, sizeof(float)}))
             return fail(error, "invalid indexer running-state target");
     }
@@ -449,7 +449,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
                         pend_k[s] = 0;
                     };
                     for (size_t o = 0; e == cudaSuccess && o < n; o += PIECE) {
-                        const size_t k = std::min(PIECE, n - o);
+                        const size_t k = (std::min)(PIECE, n - o);
                         land(slot_idx);
                         if (e == cudaSuccess) e = cudaMemcpyAsync((uint8_t*) host + o, stage + o, k, cudaMemcpyDeviceToHost, st);
                         if (e == cudaSuccess) e = cudaEventRecord(done[slot_idx], st);
@@ -502,10 +502,13 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     }();
     if (atr) std::fprintf(stderr, "strata parktrace: save small copies %.2f ms\n",
         elapsed_ms(s0, std::chrono::steady_clock::now()));
-    if (!ok && staged) {
-        // Ensure background GDN DMA completes before returning failure so caller never frees c.gdn while in flight.
-        conversation_checkpoint_join(c.gdn.data());
-        staged = false;
+    if (!ok) {
+        if (staged) {
+            // Ensure background GDN DMA completes before returning failure so caller never frees c.gdn while in flight.
+            conversation_checkpoint_join(c.gdn.data());
+            staged = false;
+        }
+        c.dev_tag = 0;
     }
     return ok;
 }

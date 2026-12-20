@@ -13,7 +13,7 @@ namespace strata::core {
 class VerifyLogitReplay {
 public:
     struct Result { bool ok, complete; int submitted; };
-    void reset() noexcept { chunks_ = 0; split_ready_ = poisoned_ = false; }
+    void reset() noexcept { chunks_ = 0; t_ = 0; chunk_ = 0; split_ready_ = poisoned_ = false; }
     void poison() noexcept { poisoned_ = true; }
     bool poisoned() const noexcept { return poisoned_; }
     bool split_ready() const noexcept { return split_ready_; }
@@ -23,6 +23,8 @@ public:
         if (poisoned_ || T <= 0 || T > 32 || first < 0 || first >= T ||
             count <= 0 || count > T - first || chunk <= 0)
             return {false, false, 0};
+        if (t_ == 0) { t_ = T; chunk_ = chunk; }
+        else if (T != t_ || chunk != chunk_) return {false, false, 0};
         const int groups = (T - 1) / chunk + 1;
         const int lo = selective ? first / chunk : 0;
         const int hi = selective ? (first + count - 1) / chunk + 1 : groups;
@@ -31,7 +33,7 @@ public:
             const uint32_t bit = uint32_t{1} << group;
             if (chunks_ & bit) continue;
             const int base = group * chunk;
-            if (!submit(base, std::min(T - base, chunk))) {
+            if (!submit(base, (std::min)(T - base, chunk))) {
                 poison();
                 return {false, false, submitted};
             }
@@ -52,6 +54,8 @@ public:
     }
 private:
     uint32_t chunks_ = 0;
+    int t_ = 0;
+    int chunk_ = 0;
     bool split_ready_ = false;
     bool poisoned_ = false;
 };
@@ -62,8 +66,8 @@ struct VerifySplitLogitsLayout {
     size_t left, right;
     bool valid(int T) const noexcept {
         return T > 0 && left > 0 && right >= left &&
-            left <= std::numeric_limits<size_t>::max() - right &&
-            left + right <= std::numeric_limits<size_t>::max() / size_t(T);
+            left <= (std::numeric_limits<size_t>::max)() - right &&
+            left + right <= (std::numeric_limits<size_t>::max)() / size_t(T);
     }
 
     template<class Copy>

@@ -30,7 +30,7 @@ inline constexpr uint32_t kBlockRows = 256u;
 inline constexpr uint32_t kBlocksPerSuperblock = kSuperblockRows / kBlockRows;  // 4
 
 constexpr uint32_t ceil_div_u32(uint32_t n, uint32_t d) noexcept {
-  return (n + d - 1u) / d;
+  return (n == 0u || d == 0u) ? 0u : ((n - 1u) / d + 1u);
 }
 
 inline constexpr uint32_t kDefaultSuperblockCount =
@@ -129,12 +129,12 @@ class alignas(16) MtpDraftHeadExactPruner {
   static constexpr uint32_t kBigramTopK = 4u;
 
   struct alignas(16) BigramSlot {
-    uint32_t prev_token = std::numeric_limits<uint32_t>::max();
+    uint32_t prev_token = (std::numeric_limits<uint32_t>::max)();
     std::array<uint32_t, kBigramTopK> next_tokens = {
-        std::numeric_limits<uint32_t>::max(),
-        std::numeric_limits<uint32_t>::max(),
-        std::numeric_limits<uint32_t>::max(),
-        std::numeric_limits<uint32_t>::max()};
+        (std::numeric_limits<uint32_t>::max)(),
+        (std::numeric_limits<uint32_t>::max)(),
+        (std::numeric_limits<uint32_t>::max)(),
+        (std::numeric_limits<uint32_t>::max)()};
     uint8_t count = 0u;
     uint8_t next_write = 0u;
     uint16_t pad = 0u;
@@ -151,6 +151,12 @@ class alignas(16) MtpDraftHeadExactPruner {
 
   // Build 2-level max-norm hierarchy from precomputed per-row L2 norms (length V).
   void build_from_row_norms(std::span<const float> row_l2_norms) {
+    if (row_l2_norms.size() > static_cast<size_t>((std::numeric_limits<uint32_t>::max)())) {
+      header_ = {};
+      block_max_norms_.clear();
+      superblock_max_norms_.clear();
+      return;
+    }
     const uint32_t vocab = static_cast<uint32_t>(row_l2_norms.size());
     header_.vocab_size = vocab;
     header_.superblock_rows = kSuperblockRows;
@@ -167,11 +173,15 @@ class alignas(16) MtpDraftHeadExactPruner {
 
     for (uint32_t b = 0u; b < header_.num_blocks; ++b) {
       const uint32_t row_begin = b * kBlockRows;
-      const uint32_t row_end = std::min(vocab, row_begin + kBlockRows);
+      const uint32_t row_end = (std::min)(vocab, row_begin + kBlockRows);
       float bmax = 0.0f;
       for (uint32_t r = row_begin; r < row_end; ++r) {
         const float n = row_l2_norms[r];
-        if (std::isfinite(n) && n > bmax) {
+        if (!std::isfinite(n) || n < 0.0f) {
+          bmax = std::numeric_limits<float>::infinity();
+          break;
+        }
+        if (n > bmax) {
           bmax = n;
         }
       }
@@ -187,6 +197,10 @@ class alignas(16) MtpDraftHeadExactPruner {
   void build_from_dense_weights(const float* weights_row_major,
                                 uint32_t vocab_size,
                                 uint32_t hidden_dim) {
+    if (weights_row_major == nullptr && vocab_size > 0u && hidden_dim > 0u) {
+      build_from_row_norms({});
+      return;
+    }
     std::vector<float> row_norms(vocab_size, 0.0f);
     for (uint32_t r = 0u; r < vocab_size; ++r) {
       const float* row = weights_row_major + static_cast<size_t>(r) * hidden_dim;
@@ -206,7 +220,7 @@ class alignas(16) MtpDraftHeadExactPruner {
     BigramSlot& slot = bigram_table_[hash_token(prev_token)];
     if (slot.prev_token != prev_token) {
       slot.prev_token = prev_token;
-      slot.next_tokens.fill(std::numeric_limits<uint32_t>::max());
+      slot.next_tokens.fill((std::numeric_limits<uint32_t>::max)());
       slot.next_tokens[0] = next_token;
       slot.count = 1u;
       slot.next_write = 1u % kBigramTopK;
@@ -228,8 +242,8 @@ class alignas(16) MtpDraftHeadExactPruner {
 
   void clear_bigrams() noexcept {
     for (auto& slot : bigram_table_) {
-      slot.prev_token = std::numeric_limits<uint32_t>::max();
-      slot.next_tokens.fill(std::numeric_limits<uint32_t>::max());
+      slot.prev_token = (std::numeric_limits<uint32_t>::max)();
+      slot.next_tokens.fill((std::numeric_limits<uint32_t>::max)());
       slot.count = 0u;
       slot.next_write = 0u;
     }
@@ -257,7 +271,7 @@ class alignas(16) MtpDraftHeadExactPruner {
   [[nodiscard]] MtpDraftHeadPruneStats find_argmax(
       float hidden_l2_norm,
       RowDotFn&& row_dot_fn,
-      uint32_t prev_token_id = std::numeric_limits<uint32_t>::max(),
+      uint32_t prev_token_id = (std::numeric_limits<uint32_t>::max)(),
       std::span<const uint32_t> suffix_candidates = {}) const {
     MtpDraftHeadPruneStats stats{};
     const uint32_t vocab = header_.vocab_size;
@@ -300,7 +314,7 @@ class alignas(16) MtpDraftHeadExactPruner {
     std::array<uint32_t, 32> seen_seeds{};
     uint32_t seen_count = 0u;
     const uint32_t seed_cap =
-        std::min<uint32_t>(config_.max_warmstart_seeds,
+        (std::min)(config_.max_warmstart_seeds,
                            static_cast<uint32_t>(seen_seeds.size()));
 
     auto try_seed = [&](uint32_t cand_id) {
@@ -322,7 +336,7 @@ class alignas(16) MtpDraftHeadExactPruner {
     }
 
     if (config_.enable_bigram_warmstart &&
-        prev_token_id != std::numeric_limits<uint32_t>::max()) {
+        prev_token_id != (std::numeric_limits<uint32_t>::max)()) {
       const BigramSlot& slot = bigram_table_[hash_token(prev_token_id)];
       if (slot.prev_token == prev_token_id) {
         for (uint8_t i = 0u; i < slot.count; ++i) {
@@ -332,13 +346,13 @@ class alignas(16) MtpDraftHeadExactPruner {
     }
 
     // Phase 2: 2-level Cauchy-Schwarz hierarchical scan.
-    const float rel_scale = 1.0f + std::max(0.0f, config_.cauchy_schwarz_rel_eps);
-    const float abs_eps = std::max(0.0f, config_.cauchy_schwarz_abs_eps);
+    const float rel_scale = 1.0f + (std::max)(0.0f, config_.cauchy_schwarz_rel_eps);
+    const float abs_eps = (std::max)(0.0f, config_.cauchy_schwarz_abs_eps);
     const float scaled_h_norm = hidden_l2_norm * rel_scale;
 
     for (uint32_t sb = 0u; sb < header_.num_superblocks; ++sb) {
       const uint32_t b_begin = sb * kBlocksPerSuperblock;
-      const uint32_t b_end = std::min(header_.num_blocks, b_begin + kBlocksPerSuperblock);
+      const uint32_t b_end = (std::min)(header_.num_blocks, b_begin + kBlocksPerSuperblock);
 
       if (config_.enable_superblock_level) {
         const float sb_upper = superblock_max_norms_[sb] * scaled_h_norm + abs_eps;
@@ -357,7 +371,7 @@ class alignas(16) MtpDraftHeadExactPruner {
         }
 
         const uint32_t row_begin = b * kBlockRows;
-        const uint32_t row_end = std::min(vocab, row_begin + kBlockRows);
+        const uint32_t row_end = (std::min)(vocab, row_begin + kBlockRows);
         for (uint32_t r = row_begin; r < row_end; ++r) {
           update_best(r, row_dot_fn(r));
         }
@@ -375,8 +389,12 @@ class alignas(16) MtpDraftHeadExactPruner {
       const float* weights_row_major,
       uint32_t hidden_dim,
       const float* hidden_vec,
-      uint32_t prev_token_id = std::numeric_limits<uint32_t>::max(),
+      uint32_t prev_token_id = (std::numeric_limits<uint32_t>::max)(),
       std::span<const uint32_t> suffix_candidates = {}) const {
+    if ((hidden_dim > 0u && (hidden_vec == nullptr || weights_row_major == nullptr)) ||
+        header_.vocab_size == 0u) {
+      return MtpDraftHeadPruneStats{};
+    }
     double h_sq = 0.0;
     for (uint32_t d = 0u; d < hidden_dim; ++d) {
       const double v = static_cast<double>(hidden_vec[d]);
@@ -498,11 +516,13 @@ class alignas(16) MtpKvCatchupDeltaPlanner {
   // target hidden state and committed token) and false for speculative steps >= 1.
   void record_draft_kv_write(uint32_t row_pos,
                              bool used_verified_target_hidden) noexcept {
+    const uint32_t next_pos =
+        (row_pos < (std::numeric_limits<uint32_t>::max)()) ? (row_pos + 1u) : row_pos;
     if (used_verified_target_hidden && row_pos == clean_kv_len_) {
-      clean_kv_len_ = row_pos + 1u;
+      clean_kv_len_ = next_pos;
     }
-    if (row_pos + 1u > draft_kv_len_) {
-      draft_kv_len_ = row_pos + 1u;
+    if (next_pos > draft_kv_len_) {
+      draft_kv_len_ = next_pos;
     }
   }
 
@@ -518,10 +538,15 @@ class alignas(16) MtpKvCatchupDeltaPlanner {
   // `accepted_count` is the number of accepted speculative draft tokens in [0, K].
   [[nodiscard]] MtpKvCatchupPlan plan_catchup(uint32_t accepted_count) const noexcept {
     const uint32_t clamped_accepted =
-        std::min<uint32_t>(accepted_count, config_.max_draft_tokens);
+        (std::min)(accepted_count, static_cast<uint32_t>(config_.max_draft_tokens));
     // Total committed prefix length (root token at round_base_pos + accepted drafts).
-    const uint32_t committed_len = round_base_pos_ + 1u + clamped_accepted;
-    const uint32_t naive_rows = clamped_accepted + 1u;
+    const uint64_t committed64 = static_cast<uint64_t>(round_base_pos_) + 1ULL +
+                                 static_cast<uint64_t>(clamped_accepted);
+    const uint32_t committed_len = static_cast<uint32_t>(
+        (std::min)(committed64, static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())));
+    const uint32_t naive_rows =
+        (clamped_accepted < (std::numeric_limits<uint32_t>::max)()) ? (clamped_accepted + 1u)
+                                                                    : clamped_accepted;
 
     MtpKvCatchupPlan plan{};
     plan.round_base_pos = round_base_pos_;
@@ -540,7 +565,7 @@ class alignas(16) MtpKvCatchupDeltaPlanner {
       return plan;
     }
 
-    const uint32_t preserved_clean = std::min(clean_kv_len_, committed_len);
+    const uint32_t preserved_clean = (std::min)(clean_kv_len_, committed_len);
     const uint32_t dirty_rows =
         (committed_len > preserved_clean) ? (committed_len - preserved_clean) : 0u;
 

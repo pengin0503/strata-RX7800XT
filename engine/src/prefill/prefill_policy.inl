@@ -39,7 +39,7 @@ inline bool staged_group_gather() {
 // STRATA_PREFILL_STREAM_AHEAD=0 keeps the previous routed-only upload schedule (A/B).
 inline bool stream_ahead_enabled() {
     const char* v = std::getenv("STRATA_PREFILL_STREAM_AHEAD");
-    return v == nullptr || std::atoi(v) != 0;
+    return v == nullptr || pf_env::parse_int(v, 1) != 0;
 }
 // Step 3: from this chunk size on, every non-resident expert of every layer streams in a fixed order through a
 // ring_slots()-slot ring (nearly all 512 are routed at such a chunk), so the copy engine keeps working through the
@@ -385,7 +385,7 @@ inline bool plain_discrete_floor_now() {
 }
 inline int64_t stream_all_min() {
     const char* e = std::getenv("STRATA_PREFILL_STREAM_MIN");
-    const int64_t env = e != nullptr ? (int64_t) std::atoll(e) : (int64_t) -1;
+    const int64_t env = e != nullptr ? pf_env::parse_i64(e, -1) : (int64_t) -1;
     if (env >= 0) return env;
 #if defined(STRATA_PF_OWN_ONLY)
     const bool discrete = plain_discrete_floor_now();
@@ -431,7 +431,11 @@ inline double cpu_share_explicit() {   // -2: the variable is not set; -1: measu
     const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE");
     if (e == nullptr) return -2.0;
     if (std::strcmp(e, "auto") == 0) return -1.0;
-    return std::clamp(std::atof(e), 0.0, 1.0);
+    errno = 0;
+    char* end = nullptr;
+    const double parsed = std::strtod(e, &end);
+    if (end == e || errno == ERANGE || !std::isfinite(parsed)) return 0.0;
+    return std::clamp(parsed, 0.0, 1.0);
 }
 inline double cpu_share_env() {   // -1: measured
     const double v = cpu_share_explicit();
@@ -446,7 +450,7 @@ inline bool cpu_share_on() { return cpu_share_env() != 0.0; }
 // 1067 3.74 -> 2.64 s, 2012 4.33 -> 4.22 s, 3.2-3.5K unchanged (the whole chain 36.0 -> 29.7 s).
 inline bool pf_peer_cpu() {
     const char* e = std::getenv("STRATA_PF_PEER_CPU");
-    return e != nullptr && std::atoi(e) != 0;
+    return e != nullptr && pf_env::parse_int(e, 0) != 0;
 }
 // STRATA_PREFILL_CPU_SHARE_NT (BW-3 / BW-4, opt-in): the most tokens of a chunk one expert may route and still be the CPU share's to take.  Default 0 = the pool's MAXT (8): only
 // the experts a few tokens route to, as since 0.1.41.  N > 8: the CPU also takes experts of up to N tokens (cheapest first, as before); the pool runs such an expert as jobs of MAXT
@@ -456,7 +460,7 @@ int g_share_nt_arch = 0;   // BW-H: the link rule's expert width (share_rules::l
 inline int cpu_share_nt() {
     const char* e = env_cfg::cpu_share_nt_raw();
     const bool explicit_nt = e != nullptr;
-    const int env_n = explicit_nt ? std::atoi(e) : 0;
+    const int env_n = explicit_nt ? pf_env::parse_int(e, 0) : 0;
     const int n = (!explicit_nt && g_share_nt_arch > 0 && g_share_default && cpu_share_explicit() == -2.0) ? g_share_nt_arch : env_n;
     return n <= strata::kernels::cpu::MAXT ? (int) strata::kernels::cpu::MAXT : std::min(n, 256);
 }
@@ -468,7 +472,7 @@ int64_t g_share_limit_arch = 0;   // AMD-Q: the default limit of a gfx12 card (s
 inline int64_t cpu_share_max() {
     const char* e = env_cfg::cpu_share_max_raw();
     const bool explicit_max = e != nullptr;
-    const int64_t v = explicit_max ? std::max<int64_t>(kStreamAllMinDefault, (int64_t) std::atoll(e)) : (int64_t) 3072;
+    const int64_t v = explicit_max ? (std::max)<int64_t>(kStreamAllMinDefault, pf_env::parse_i64(e, 3072)) : (int64_t) 3072;
     // its measured range; STRATA_PF_PEER_CPU's is 3072 (see pf_peer_cpu)
     if (g_share_default && cpu_share_explicit() == -2.0 && !explicit_max && !pf_peer_cpu())   // the default-armed share: share_rules::default_share_limit (STRATA_PREFILL_CPU_SHARE_MAX=1024 restores the old 1,024)
         return g_share_limit_arch > 0 ? g_share_limit_arch : strata::prefill::share_rules::default_share_limit();

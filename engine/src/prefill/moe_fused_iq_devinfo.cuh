@@ -59,7 +59,10 @@ int host_astages() {
     int v = per[dev].load(std::memory_order_relaxed);
     if (!v) {
         int major = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return ASTAGES;
+        }
         v = strata::cc_major_of(major) < 8 ? 2 : ASTAGES;
         per[dev].store(v, std::memory_order_relaxed);
     }
@@ -103,8 +106,9 @@ template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false> bool setup
     const size_t sm = smem_bytes(T, WW, host_astages(), NT, F16, GU);
     {   // the block's shared memory on the card as the code sees it (STRATA_EMULATE_CC=75 on a bigger card: 64 KB, so the Turing set-up does not accept what a real Turing card refuses)
         int dev = 0, optin = 0;
-        cudaGetDevice(&dev);
-        if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && sm > (size_t) strata::smem_optin_of(optin)) return false;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+            sm > (size_t) strata::smem_optin_of(optin)) return false;
     }
     if (cudaFuncSetAttribute(native_kernel<T, GU, WW, NT, F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess)
         return false;
@@ -132,9 +136,17 @@ bool f16c_requested() {
     const char* v = std::getenv("STRATA_PF_FUSED_F16");
     return v != nullptr && v[0] == '1';
 }
+inline int iq_parse_env_int(const char* v, int def) {
+    if (v == nullptr || v[0] == '\0') return def;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (errno == ERANGE || end == v || *end != '\0' || parsed < INT_MIN || parsed > INT_MAX) return def;
+    return (int) parsed;
+}
 bool nt256_requested() {
     const char* v = std::getenv("STRATA_PF_FUSED_NT");
-    return (v != nullptr && std::atoi(v) == 256) || f16c_requested();
+    return iq_parse_env_int(v, 0) == 256 || f16c_requested();
 }
 bool ws_requested() {
     const char* v = std::getenv("STRATA_PF_FUSED_WS");
@@ -168,10 +180,17 @@ template <int T, bool GU> bool setup_nt(int& occ) {
 // answers 1 block for these kernels where 2 run side by side - so the grid was half the GPU's room.  gfx1151 (20
 // WGPs), 8192 tokens x top 10, IQ3_S / IQ4_NL, one layer: 1 block per WGP 60.7 ms, 2 44.7, 3 49.9, 4 45.2 (the same
 // work items and arithmetic: the results do not change).  STRATA_PF_OCC=N sets the blocks per WGP (an experiment knob).
+inline int iq_parse_env_int(const char* v, int def) {
+    if (v == nullptr || v[0] == '\0') return def;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (errno == ERANGE || end == v || *end != '\0' || parsed < INT_MIN || parsed > INT_MAX) return def;
+    return (int) parsed;
+}
 static int wgp_blocks(int occ) {
     const int env = [] {
-        const char* v = std::getenv("STRATA_PF_OCC");
-        return v != nullptr ? std::atoi(v) : 0;
+        return iq_parse_env_int(std::getenv("STRATA_PF_OCC"), 0);
     }();
     return env > 0 ? std::min(env, 64) : 2 * std::max(occ, 1);
 }
@@ -184,8 +203,7 @@ static int wgp_blocks(int occ) {
 static int occ_blocks(bool w12, int type, bool gu) {
     (void) w12;
     const int env = [] {
-        const char* v = std::getenv("STRATA_PF_OCC_W");
-        return v != nullptr ? std::atoi(v) : 0;
+        return iq_parse_env_int(std::getenv("STRATA_PF_OCC_W"), 0);
     }();
     if (env > 0) return std::min(env, 64);
     // gfx11 too (gfx1151, IQ2_S gate/up: 235 VGPRs and 37,120 B of LDS leave room for 3 blocks of 8 waves per WGP; a grid of 4 per WGP
@@ -204,7 +222,7 @@ void init_dev_info(int dev, DevInfo& d) {
     return;
 #elif defined(__HIPCC__)
     {   // gfx11 / gfx12 with this build's code: the WMMA kernels (one occupancy for all: the same shape and LDS budget)
-        cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
+        if (cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
         cudaDeviceProp prop;
         hipFuncAttributes fa{};
         const bool props = cudaGetDeviceProperties(&prop, dev) == cudaSuccess;
@@ -234,8 +252,11 @@ void init_dev_info(int dev, DevInfo& d) {
     }
 #else
     int major = 0, minor = 0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
     d.s120 = strata::sm120_default(major, minor);   // (takes the raw attributes, as is_sm120 does)
     d.s121 = major == 12 && minor == 1;             // GB10 (DGX Spark): its own tile threshold, see pick_ww
     // the sm_86 rule class (raw attributes, as s120; fused_tile::s86_class: compute capability 8.6, and since 11-12 8.0 and 8.9): STRATA_PF_FUSED_SM86=0 is a diagnostic for bug reports (MMQ on these cards again); it goes with MMQ
@@ -243,7 +264,7 @@ void init_dev_info(int dev, DevInfo& d) {
     d.s86 = strata::prefill::fused_tile::s86_class(major, minor, sm86_off);
     major = strata::cc_major_of(major);   // STRATA_EMULATE_CC counts (tests)
     minor = strata::cc_minor_of(minor);
-    cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
+    if (cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
     // Turing (sm_75): the same kernels with plain copies and m8n8k16 MMAs, opt-in (STRATA_PF_FUSED_SM75=1)
     const bool sm75 = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75"); return v != nullptr && v[0] == '1'; }();
     if (major < 8 && !(major == 7 && minor == 5 && sm75)) return;
@@ -375,8 +396,12 @@ void init_dev_info(int dev, DevInfo& d) {
 
 const DevInfo& dev_info() {
     int dev = 0;
-    cudaGetDevice(&dev);
-    const int idx = dev & 31;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        (void) cudaGetLastError();
+        static const DevInfo none{};
+        return none;
+    }
+    const int idx = dev;
     DevInfo& d = g_dev[idx];
     if (g_dev_done[idx].load(std::memory_order_acquire)) return d;
     std::lock_guard<std::mutex> lk(g_mu);

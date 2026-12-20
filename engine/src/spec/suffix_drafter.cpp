@@ -188,7 +188,7 @@ int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
         }
         if (best_len == max_match) break;
     }
-    if (best_len < min_match) return 0;
+    if (best_len < eff_min) return 0;
     last_match = best_len;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
@@ -628,8 +628,8 @@ size_t SuffixDrafter::ingest_prompt_prefix(const int64_t* ids, size_t prefix_len
         // Fast path for monotonically growing chunks of the same in-flight prompt.
         // Boundary checks catch an unexpected prompt switch after cancellation.
         if (hist_.size() > prefix_len ||
-            (!hist_.empty() && (hist_.front() != static_cast<int32_t>(ids[0]) ||
-                                hist_.back() != static_cast<int32_t>(ids[hist_.size() - 1])))) {
+            (!hist_.empty() && (static_cast<int64_t>(hist_.front()) != ids[0] ||
+                                static_cast<int64_t>(hist_.back()) != ids[hist_.size() - 1]))) {
             prompt_prefix_active_ = false;
         }
     }

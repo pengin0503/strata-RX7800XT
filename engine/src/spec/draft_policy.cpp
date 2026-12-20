@@ -56,19 +56,17 @@ FixedEnv fixed_env() {
     c.on = e != nullptr && e[0] == '1' && e[1] == '\0';
     if (const char* tab = std::getenv("STRATA_SPEC_FIXED_TABLE"); c.on && tab != nullptr && tab[0] != '\0') {
         for (const char* q = tab; *q != '\0' && c.n < DraftPolicy::kMaxT;) {
-            errno = 0;
-            char* end = nullptr;
-            const double v = std::strtod(q, &end);
-            const char* tail = end;
-            while (tail != nullptr && *tail != '\0' && *tail != ',' &&
-                   std::isspace(static_cast<unsigned char>(*tail))) {
-                ++tail;
-            }
-            const bool clean_sep = (tail != nullptr && (*tail == '\0' || *tail == ','));
-            const bool ok = (end != q && errno != ERANGE && clean_sep && std::isfinite(v) && v > 0.0);
+            const char* seg_end = q;
+            while (*seg_end != '\0' && *seg_end != ',') ++seg_end;
+            const char* s = q;
+            while (s < seg_end && std::isspace(static_cast<unsigned char>(*s))) ++s;
+            const char* e_trim = seg_end;
+            while (e_trim > s && std::isspace(static_cast<unsigned char>(*(e_trim - 1)))) --e_trim;
+            double v = 0.0;
+            const auto fc = std::from_chars(s, e_trim, v);
+            const bool ok = (s < e_trim && fc.ec == std::errc() && fc.ptr == e_trim && std::isfinite(v) && v > 0.0);
             c.ms[c.n++] = ok ? v : 0.0;
-            while (*q != '\0' && *q != ',') ++q;
-            if (*q == ',') ++q;
+            q = (*seg_end == ',') ? (seg_end + 1) : seg_end;
         }
     }
     return c;
@@ -376,7 +374,7 @@ CostLearner::Verdict CostLearner::check(int64_t min_rounds, int min_n) const {
             const auto [ptr, cnt] = pool_slice(f, l, !eff);
             double med = 0.0;
             size_t spikes = 0;
-            const double tm = ((int) cnt >= 2 * need)
+            const double tm = (cnt >= 2u * static_cast<size_t>(need))
                                   ? trimmed_mean_with_median_and_spikes(ptr, cnt, med, spikes)
                                   : trimmed_mean(ptr, cnt);
             if (!is_valid_ms(tm)) continue;
@@ -387,7 +385,7 @@ CostLearner::Verdict CostLearner::check(int64_t min_rounds, int min_n) const {
             }
             prev_ms = tm;
             prev_t = t;
-            if ((int) cnt < 2 * need) continue;
+            if (cnt < 2u * static_cast<size_t>(need)) continue;
             const size_t h = cnt / 2;
             const double a = trimmed_mean(ptr, h);
             const double c = trimmed_mean(ptr + h, cnt - h);
@@ -626,8 +624,14 @@ bool write_cost_file(const std::string& path, const CostFile& c, std::string& wh
             }
         }
         f << std::setprecision(3);
-        if (std::isfinite(c.cpu_share) && c.cpu_share >= 0.0) f << "share " << std::min(c.cpu_share, 1.0) << "\n";
-        if (std::isfinite(c.pcie_frac) && c.pcie_frac >= 0.0) f << "pcie " << std::min(c.pcie_frac, 1.0) << "\n";
+        if (std::isfinite(c.cpu_share) && c.cpu_share >= 0.0) {
+            const double sh = (std::min)(c.cpu_share, 1.0);
+            f << "share " << (sh == 0.0 ? 0.0 : sh) << "\n";
+        }
+        if (std::isfinite(c.pcie_frac) && c.pcie_frac >= 0.0) {
+            const double pc = (std::min)(c.pcie_frac, 1.0);
+            f << "pcie " << (pc == 0.0 ? 0.0 : pc) << "\n";
+        }
         f << "end\n";
         f.close();   // include delayed errors from the final flush/close before rename
         if (!f) { why = "could not write the file"; fs::remove(tmp, ec); return false; }
@@ -640,7 +644,8 @@ bool write_cost_file(const std::string& path, const CostFile& c, std::string& wh
 void mark_learned_real(CostFile& cf) {
     for (int k = 0; k < CostLearner::kCtxBuckets; ++k) {
         std::vector<double>& tab = cf.tables[(size_t) k];
-        for (size_t i = 0; i < tab.size(); ++i) {
+        const size_t lim = (std::min)(tab.size(), static_cast<size_t>(CostLearner::kMaxT));
+        for (size_t i = 0; i < lim; ++i) {
             const double v = std::round(tab[i] * 1000.0) / 1000.0;
             if (!is_valid_ms(v)) continue;   // never for a valid table; the size then stays not real (held, as before)
             tab[i] = v;
@@ -653,7 +658,7 @@ void mark_learned_real(CostFile& cf) {
 // ---------------------------------------------------------------------------------------------------- DraftPolicy
 
 DraftPolicy::DraftPolicy(int max_t, double margin)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(std::isfinite(margin) ? margin : 0.0) {
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_((std::isfinite(margin) && margin > 0.0) ? margin : 0.0) {
     const FixedEnv& f = fixed_env();
     if (f.on)
         for (int k = 0; k < kCtxBuckets; ++k) set_fixed_costs(f.n > 0 ? f.ms : nullptr, f.n, k);
@@ -910,7 +915,8 @@ bool DraftPolicy::explore_ok() const {
 }
 
 int DraftPolicy::explore_next(int reach, int skip) const {
-    if (learner_.rounds() + learner_.late_rounds() < kExploreAfter || forced_total_ >= kExploreBudget) return 0;
+    const int64_t r_tot = static_cast<int64_t>(learner_.rounds()) + static_cast<int64_t>(learner_.late_rounds());
+    if (r_tot < kExploreAfter || forced_total_ >= kExploreBudget) return 0;
     const double age = busy_age_ < 0.0 ? 0.0 : busy_age_;
     const bool fresh = age <= CostLearner::kFreshS;
     bool se_known = false, se_val = false;
@@ -1400,7 +1406,7 @@ void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, doubl
     // the MTP part is an ordinary MTP window as far as its own drafts go
     const int mtp_acc = std::min(accepted, t_mtp - 1);
     ema_step(mtp_tok_[t_mtp], mtp_n_[t_mtp], kTokAlpha, mtp_acc + 1.0);
-    if (accepted < t_mtp - 1) return;   // the chain was never reached: it says nothing about the lookup
+    if (k <= 0 || accepted < t_mtp - 1) return;   // the chain was never reached: it says nothing about the lookup
     const int b = bucket(match), ok = accepted - (t_mtp - 1);
     cok_[b] = kDecay * cok_[b] + ok;
     cbad_[b] = kDecay * cbad_[b] + (ok < k ? 1.0 : 0.0);

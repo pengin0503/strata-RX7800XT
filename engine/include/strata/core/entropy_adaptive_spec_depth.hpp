@@ -2,7 +2,7 @@
 // engine/include/strata/core/entropy_adaptive_spec_depth.hpp
 // Wave32-Entropy-Spec: Single-pass Wave32 associative entropy estimator & adaptive speculative depth controller.
 
-#include "sota_common_primitives.hpp"
+#include "strata/core/sota_common_primitives.hpp"
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
@@ -11,7 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#if __cplusplus >= 202002L
 #include <span>
+#endif
 #include <vector>
 
 namespace strata::core {
@@ -179,10 +181,11 @@ struct Wave32EntropyLaneState {
             return out;
         }
 
+        const double temp = (std::isfinite(temperature) && temperature > 0.0) ? temperature : 1.0;
         const double m = std::max(a.max_logit, b.max_logit);
         out.max_logit = m;
-        const double da = (temperature == 1.0) ? (a.max_logit - m) : ((a.max_logit - m) / temperature);
-        const double db = (temperature == 1.0) ? (b.max_logit - m) : ((b.max_logit - m) / temperature);
+        const double da = (temp == 1.0) ? (a.max_logit - m) : ((a.max_logit - m) / temp);
+        const double db = (temp == 1.0) ? (b.max_logit - m) : ((b.max_logit - m) / temp);
 
         double d_total = 0.0, s_total = 0.0;
         if (std::isfinite(da)) {
@@ -423,10 +426,12 @@ public:
         return out;
     }
 
+#if __cplusplus >= 202002L
     static DraftLogitEntropyMetrics compute_logit_entropy_wave32(
         std::span<const float> logits, double temperature = 1.0) noexcept {
         return compute_logit_entropy_wave32(logits.data(), logits.size(), temperature);
     }
+#endif
 
     static DraftLogitEntropyMetrics compute_logit_entropy_wave32(
         const std::vector<float>& logits, double temperature = 1.0) noexcept {
@@ -457,18 +462,26 @@ public:
                                          double measured_miss_us = 0.0) noexcept {
         record_verify_outcome(drafted, accepted);
         const double la = config_.latency_ema_alpha;
+        const double current_miss_us =
+            (std::isfinite(measured_miss_us) && measured_miss_us >= 0.0) ? measured_miss_us : 0.0;
         if (std::isfinite(measured_miss_us) && measured_miss_us >= 0.0) {
-            measured_miss_base_us_ =
-                (1.0 - la) * measured_miss_base_us_ + la * measured_miss_us;
+            const double next_miss =
+                (1.0 - la) * measured_miss_base_us_ + la * current_miss_us;
+            if (std::isfinite(next_miss) && next_miss >= 0.0) {
+                measured_miss_base_us_ = next_miss;
+            }
         }
         if (std::isfinite(measured_verify_us) && measured_verify_us > 0.0) {
             const double extra_nodes = static_cast<double>(drafted);
             const double marginal = extra_nodes *
                                     (config_.verify_node_latency_us + config_.residency_miss_per_node_us);
             const double implied_base =
-                std::max(config_.min_step_latency_us, measured_verify_us - marginal - measured_miss_base_us_);
-            measured_verify_base_us_ =
+                std::max(config_.min_step_latency_us, measured_verify_us - marginal - current_miss_us);
+            const double next_base =
                 (1.0 - la) * measured_verify_base_us_ + la * implied_base;
+            if (std::isfinite(next_base) && next_base >= config_.min_step_latency_us) {
+                measured_verify_base_us_ = next_base;
+            }
         }
     }
 
@@ -652,7 +665,8 @@ public:
     template <typename FloatT>
     EntropyAdaptiveSpecPlan plan_step_gated(const FloatT* logits, std::size_t vocab_size,
                                             double temperature = 1.0) const noexcept {
-        if (!entropy_spec_depth_enabled() && !swift_dyn_spec_depth_enabled()) {
+        const bool enabled = entropy_spec_depth_enabled() || swift_dyn_spec_depth_enabled();
+        if (!enabled) {
             EntropyAdaptiveSpecPlan fixed{};
             fixed.target_depth = config_.fixed_fallback_depth;
             fixed.target_beam_width = config_.fixed_fallback_beam_width;
@@ -669,7 +683,9 @@ public:
             fixed.regime = EntropySpecRegime::EnvDisabledFixed;
             return fixed;
         }
-        return plan_step(logits, vocab_size, temperature);
+        EntropyAdaptiveSpecPlan plan = plan_step(logits, vocab_size, temperature);
+        plan.env_enabled = enabled;
+        return plan;
     }
 
     EntropySpecHaltDecision evaluate_early_stop(std::uint32_t current_depth,
@@ -814,7 +830,10 @@ private:
             measured_miss_base_us_ +
             static_cast<double>(depth) * config_.draft_step_latency_us +
             extra_nodes * (config_.verify_node_latency_us + config_.residency_miss_per_node_us);
-        if (!std::isfinite(total) || total < config_.min_step_latency_us) {
+        if (!std::isfinite(total)) {
+            return std::max(config_.min_step_latency_us, config_.verify_base_latency_us);
+        }
+        if (total < config_.min_step_latency_us) {
             return config_.min_step_latency_us;
         }
         return total;

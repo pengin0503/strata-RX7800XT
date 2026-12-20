@@ -28,17 +28,16 @@ struct ArchProfile {
 
 bool off(const char* name) noexcept {
     const char* v = std::getenv(name);
-    return v != nullptr && v[0] == '0';
+    return v != nullptr && v[0] == '0' && v[1] == '\0';
 }
 
 bool set_env_if_unset(const char* key, const char* val) {
     if (key == nullptr || key[0] == '\0' || std::getenv(key) != nullptr) return false;
 #if defined(_WIN32)
-    _putenv_s(key, val);
+    return _putenv_s(key, val) == 0;
 #else
-    setenv(key, val, 0);
+    return setenv(key, val, 0) == 0;
 #endif
-    return true;
 }
 
 // sm_86 (Ampere: mj == 8 && mn == 6): 148-nv + 0.2.19/0.2.20 bit-exact stack; QFUSE/HC_Q8/ADAPT_NOWAIT stay opt-in.
@@ -139,8 +138,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
     if (!prof || off(prof->off_env) || (prof->skip_on_026 && defaults026)) return t;
     t.reserve(prof->count + (prof->has_adapt_fetch ? 1u : 0u));
     for (size_t i = 0; i < prof->count; ++i) t.emplace_back(prof->entries[i].key, prof->entries[i].val);
-    if (prof->has_adapt_fetch) {
-        if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
+    if (prof->has_adapt_fetch && !defaults026) {
+        if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     }
     return t;
@@ -166,10 +165,16 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
         const char* off_env = prof ? prof->off_env : "STRATA_SM60_PERF";
         const bool exact = (prof ? prof->is_exact : true) && !fetch_set;
         const bool honors_026 = prof ? prof->skip_on_026 : false;
+        const char* fetch_msg = "";
+        if (fetch_set) {
+            fetch_msg = (cc == 86 || cc == 89)
+                ? "; ADAPT_FETCH is on because this card has 13 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off"
+                : "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off";
+        }
         std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
                      label, set.size(), exact ? "exact " : "", off_env,
                      honors_026 ? ", as does STRATA_DEFAULTS=026" : "",
-                     fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
+                     fetch_msg);
         for (size_t i = 0; i < set.size(); ++i) {
             const char* name = (set[i].size() > 7 && set[i].compare(0, 7, "STRATA_") == 0)
                                    ? set[i].c_str() + 7 : set[i].c_str();
@@ -188,8 +193,8 @@ std::vector<std::pair<std::string, std::string>> nv_kq_default_env(int min_major
     std::vector<std::pair<std::string, std::string>> t;
     if (defaults026 || strata::cc_of(min_major, min_minor) / 10 < 8) return t;
     const char* sw = std::getenv("STRATA_NV_KQ_DEFAULT");
-    if (sw != nullptr && sw[0] == '0') return t;
-    if (!kNvKqDefaultOn && !(sw != nullptr && sw[0] == '1')) return t;
+    if (sw != nullptr && sw[0] == '0' && sw[1] == '\0') return t;
+    if (!kNvKqDefaultOn && !(sw != nullptr && sw[0] == '1' && sw[1] == '\0')) return t;
     t.reserve(1);
     t.push_back({"STRATA_MMQ_KQ", "1"});
     return t;
@@ -243,7 +248,7 @@ std::vector<std::string> apply_nv_kq_default(int min_major, int min_minor, bool 
 
 void apply_spec_adapt_default(int major, int minor) {
     if (strata::cc_of(major, minor) != 86) return;   // opt-in on sm_86 only (STRATA_SPEC_ADAPT_SM86=1)
-    if (const char* v = std::getenv("STRATA_SPEC_ADAPT_SM86"); v == nullptr || v[0] != '1') return;
+    if (const char* v = std::getenv("STRATA_SPEC_ADAPT_SM86"); v == nullptr || v[0] != '1' || v[1] != '\0') return;
     if (off("STRATA_SM86_PERF")) return;
     for (const auto& p : kSpecAdaptDefaults) (void) set_env_if_unset(p.key, p.val);
 }

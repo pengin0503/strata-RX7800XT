@@ -59,8 +59,8 @@ inline bool rms_norm(const float* x, const float* weight, float* out, uint32_t d
     const double v = static_cast<double>(x[d]);
     sum_sq += v * v;
   }
-  const float inv_rms =
-      static_cast<float>(1.0 / std::sqrt(sum_sq / static_cast<double>(dim) + static_cast<double>(eps)));
+  const double denom = sum_sq / static_cast<double>(dim) + static_cast<double>(eps);
+  const float inv_rms = (denom > 0.0) ? static_cast<float>(1.0 / std::sqrt(denom)) : 0.0f;
   for (uint32_t d = 0U; d < dim; ++d) {
     out[d] = weight ? (x[d] * inv_rms * weight[d]) : (x[d] * inv_rms);
   }

@@ -40,27 +40,67 @@ namespace v15_detail {
 inline bool is_balanced_json_fragment(std::string_view sv) {
   const std::string_view t = m5_detail::trim_ascii_ws(sv);
   if (t.empty()) return false;
-  bool in_string = false, escaped = false;
-  std::string stack;
-  for (const char c : t) {
-    if (in_string) {
-      if (escaped) escaped = false;
-      else if (c == '\\') escaped = true;
-      else if (c == '"') in_string = false;
-      continue;
+  m5_detail::ToolJsonScanner sc(t);
+  std::string raw;
+  if (!sc.capture_raw_value(raw)) return false;
+  sc.skip_ws();
+  return sc.eof();
+}
+
+inline std::string neutralize_v15_control_tags(std::string_view sv) {
+  static constexpr std::array<std::string_view, 15> kControlTags = {
+      kV15BosToken,
+      kV15EosToken,
+      kV15TagSystemPromptOpen,
+      kV15TagSystemPromptClose,
+      kV15TagAvailableToolsOpen,
+      kV15TagAvailableToolsClose,
+      kV15TagModelSettingsOpen,
+      kV15TagModelSettingsClose,
+      kV15TagInstOpen,
+      kV15TagInstClose,
+      kV15TagImg,
+      kV15TagThinkOpen,
+      kV15TagThinkClose,
+      kV15TagToolCalls,
+      kV15TagArgs,
+  };
+  static constexpr std::array<std::string_view, 2> kToolResTags = {
+      kV15TagToolResultsOpen,
+      kV15TagToolResultsClose,
+  };
+  std::string out;
+  out.reserve(sv.size());
+  size_t i = 0U;
+  while (i < sv.size()) {
+    size_t matched = 0U;
+    for (const std::string_view tag : kControlTags) {
+      if (i + tag.size() <= sv.size() && sv.compare(i, tag.size(), tag) == 0) {
+        matched = tag.size();
+        break;
+      }
     }
-    if (c == '"') {
-      in_string = true;
-    } else if (c == '{') {
-      stack.push_back('}');
-    } else if (c == '[') {
-      stack.push_back(']');
-    } else if (c == '}' || c == ']') {
-      if (stack.empty() || stack.back() != c) return false;
-      stack.pop_back();
+    if (matched == 0U) {
+      for (const std::string_view tag : kToolResTags) {
+        if (i + tag.size() <= sv.size() && sv.compare(i, tag.size(), tag) == 0) {
+          matched = tag.size();
+          break;
+        }
+      }
+    }
+    if (matched > 0U) {
+      // Insert zero-width space after the opening '[' or '<' so Tekken special-token matching
+      // cannot recognize injected control tags while keeping human-readable text intact.
+      out.push_back(sv[i]);
+      out += "\xE2\x80\x8B";
+      out.append(sv.data() + i + 1U, matched - 1U);
+      i += matched;
+    } else {
+      out.push_back(sv[i]);
+      ++i;
     }
   }
-  return !in_string && !escaped && stack.empty();
+  return out;
 }
 
 }  // namespace v15_detail
@@ -201,7 +241,7 @@ class Mistral5V15Template {
               res.prompt += ",\"description\":";
               res.prompt += m5_detail::quote_json_str(tool.description);
               res.prompt += ",\"parameters\":";
-              res.prompt += params_out;
+              res.prompt += v15_detail::neutralize_v15_control_tags(params_out);
               res.prompt += "}}";
               if (t + 1U < opts.tools.size()) res.prompt += ", ";
             }
@@ -223,7 +263,7 @@ class Mistral5V15Template {
                 return fail("Invalid JSON in json_schema");
               }
               res.prompt += "\"json_schema\":";
-              res.prompt += schema_trimmed;
+              res.prompt += v15_detail::neutralize_v15_control_tags(schema_trimmed);
               res.prompt.push_back(',');
             }
           }
@@ -234,7 +274,7 @@ class Mistral5V15Template {
         }
 
         if (is_first) res.prompt += kV15TagInstOpen;
-        if (!append_content(message, ns_state, res.prompt, res.error)) return fail();
+        if (!append_content(message, ns_state, res.prompt, res.error, /*neutralize_tags=*/true)) return fail();
         if (is_last) res.prompt += kV15TagInstClose;
       } else if (message.role == "assistant") {
         if (!message.reasoning_content.empty()) {
@@ -250,9 +290,11 @@ class Mistral5V15Template {
           for (const auto& call : pending_calls) {
             const std::string_view args_trimmed = m5_detail::trim_ascii_ws(call.arguments_json);
             res.prompt += kV15TagToolCalls;
-            res.prompt += call.name;
+            res.prompt += v15_detail::neutralize_v15_control_tags(call.name);
             res.prompt += kV15TagArgs;
-            res.prompt += args_trimmed.empty() ? std::string_view("{}") : args_trimmed;
+            res.prompt += args_trimmed.empty()
+                              ? std::string("{}")
+                              : v15_detail::neutralize_v15_control_tags(args_trimmed);
           }
           if (!message.prefix) res.prompt += opts.eos_token;
         }
@@ -271,7 +313,7 @@ class Mistral5V15Template {
           auto emit_result = [&](const V15Message* result_msg) -> bool {
             ContentState fresh{};
             res.prompt += kV15TagToolResultsOpen;
-            if (!append_content(*result_msg, fresh, res.prompt, res.error)) return false;
+            if (!append_content(*result_msg, fresh, res.prompt, res.error, /*neutralize_tags=*/true)) return false;
             res.prompt += kV15TagToolResultsClose;
             return true;
           };
@@ -308,12 +350,14 @@ class Mistral5V15Template {
   static bool append_content(const V15Message& message,
                              ContentState& state,
                              std::string& out,
-                             std::string& out_error) {
+                             std::string& out_error,
+                             bool neutralize_tags = false) {
     std::string_view sep = state.text ? std::string_view("\n\n") : std::string_view("");
     if (message.content_parts.empty()) {
       if (!message.content.empty()) {
         out += sep;
-        out += message.content;
+        out += neutralize_tags ? v15_detail::neutralize_v15_control_tags(message.content)
+                               : message.content;
         state.text = true;
       }
       return true;
@@ -323,7 +367,8 @@ class Mistral5V15Template {
       if (part.type == V15ContentPartType::Text) {
         if (!part.text.empty()) {
           out += sep;
-          out += part.text;
+          out += neutralize_tags ? v15_detail::neutralize_v15_control_tags(part.text)
+                                 : part.text;
           sep = "";
           state.text = true;
         }
@@ -585,14 +630,22 @@ class Mistral5V15StreamParser {
           break;
         }
         if (args_is_compound_) {
-          if (!args_in_string_ && i + kV15EosToken.size() <= buf_.size() &&
-              buf_.compare(i, kV15EosToken.size(), kV15EosToken) == 0) {
-            incomplete_tool_call_ = true;
-            buf_.erase(0U, i);
-            state_ = State::Normal;
-            completed = false;
-            consumed = 0U;
-            break;
+          if (!args_in_string_) {
+            if (i + kV15EosToken.size() <= buf_.size() &&
+                buf_.compare(i, kV15EosToken.size(), kV15EosToken) == 0) {
+              incomplete_tool_call_ = true;
+              buf_.erase(0U, i);
+              state_ = State::Normal;
+              completed = false;
+              consumed = 0U;
+              break;
+            }
+            if (!is_flush) {
+              const size_t rem = buf_.size() - i;
+              if (rem < kV15EosToken.size() && kV15EosToken.compare(0U, rem, buf_.data() + i, rem) == 0) {
+                break;
+              }
+            }
           }
           current_tool_args_.push_back(c);
           consumed = i + 1U;
@@ -628,9 +681,33 @@ class Mistral5V15StreamParser {
         continue;
       }
       if (args_started_ && !args_is_compound_) {
-        const size_t stop_pos = std::min({buf_.find(kV15TagToolCalls, consumed),
-                                          buf_.find(kLegacyToolCallsClose, consumed),
-                                          buf_.find(kV15EosToken, consumed)});
+        size_t stop_pos = std::string::npos;
+        bool in_str = args_in_string_;
+        bool esc = args_escaped_;
+        size_t safe_scan_end = consumed;
+        for (size_t j = consumed; j < buf_.size(); ++j) {
+          if (!in_str) {
+            if ((j + kV15TagToolCalls.size() <= buf_.size() &&
+                 buf_.compare(j, kV15TagToolCalls.size(), kV15TagToolCalls) == 0) ||
+                (j + kLegacyToolCallsClose.size() <= buf_.size() &&
+                 buf_.compare(j, kLegacyToolCallsClose.size(), kLegacyToolCallsClose) == 0) ||
+                (j + kV15EosToken.size() <= buf_.size() &&
+                 buf_.compare(j, kV15EosToken.size(), kV15EosToken) == 0)) {
+              stop_pos = j;
+              break;
+            }
+          }
+          const char ch = buf_[j];
+          if (in_str) {
+            if (esc) esc = false;
+            else if (ch == '\\') esc = true;
+            else if (ch == '"') in_str = false;
+          } else if (ch == '"') {
+            in_str = true;
+          }
+          safe_scan_end = j + 1U;
+        }
+        (void)safe_scan_end;
         if (stop_pos != std::string::npos) {
           current_tool_args_.append(buf_.data() + consumed, stop_pos - consumed);
           buf_.erase(0U, stop_pos);

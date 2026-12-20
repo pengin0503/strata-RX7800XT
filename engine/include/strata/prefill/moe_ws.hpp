@@ -42,7 +42,10 @@ struct alignas(16) Chunk {
 };
 constexpr int kChunkRows = 64;
 /// The most chunks a layer of `rows` routed rows over at most `n_expert` experts makes.
-inline size_t max_chunks(int64_t rows, int64_t n_expert) { return (size_t) (rows / kChunkRows + n_expert); }
+inline size_t max_chunks(int64_t rows, int64_t n_expert) {
+    if (rows <= 0 || n_expert <= 0) return 0;
+    return (size_t) (rows / kChunkRows) + (size_t) n_expert;
+}
 /// The chunks of the n experts of `order` (expert e has cnt[e] rows from bounds[j], j its position), the largest
 /// expert first (the long CTAs start first); returns their number (<= max_chunks).
 size_t chunks(const int32_t* order, size_t n, const int32_t* cnt, const int32_t* bounds, Chunk* out);

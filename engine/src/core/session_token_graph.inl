@@ -18,10 +18,14 @@ inline bool token_graph_ascii_iequals_n(const char* a, size_t n, const char* b) 
 
 inline int token_graph_parse_nonneg_int(const char* raw, int default_val) noexcept {
     if (raw == nullptr || raw[0] == '\0') return default_val;
+    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
+    if (*raw == '\0') return default_val;
+    errno = 0;
     char* end = nullptr;
     const long v = std::strtol(raw, &end, 10);
-    if (end == raw) return default_val;
-    if (v < 0L) return 0;
+    if (end == raw || errno == ERANGE || v < 0L) return default_val;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0') return default_val;
     if (v > 2147483647L) return 2147483647;
     return static_cast<int>(v);
 }
@@ -31,8 +35,7 @@ inline int token_graph_flush_us_env() noexcept {
 }
 
 inline bool token_graph_strict_fence_env() noexcept {
-    const char* e = std::getenv("STRATA_VERIFY_STRICT_FENCE");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
+    return ::strata::platform::env_bool("STRATA_VERIFY_STRICT_FENCE", false);
 }
 
 inline cudaError_t token_graph_sync_stream(cudaStream_t cs) noexcept {
@@ -100,9 +103,10 @@ inline uint64_t token_graph_state_signature(const SessionState& s, const float* 
     // (which mutate QsaState fields in-place without moving s.qsa_states) always invalidate stale graphs.
     const QsaState* const qsa_states = s.qsa_states;
     const int64_t n_qsa = s.qsa_alloc;
-    if (qsa_states != nullptr && n_qsa > 0) {
+    h0 = token_graph_fold64(h0, static_cast<uint64_t>(s.qsa_ord0));
+    if (qsa_states != nullptr && n_qsa > 0 && s.qsa_ord0 >= 0) {
         for (int64_t i = 0; i < n_qsa; ++i) {
-            const QsaState& q = qsa_states[static_cast<size_t>(i)];
+            const QsaState& q = qsa_states[static_cast<size_t>(s.qsa_ord0 + i)];
             h0 = token_graph_fold64(h0, reinterpret_cast<uintptr_t>(q.k_pool));
             h1 = token_graph_fold64(h1, reinterpret_cast<uintptr_t>(q.v_pool));
             h0 = token_graph_fold64(h0, reinterpret_cast<uintptr_t>(q.k_q));
@@ -364,6 +368,7 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
     // every layer to read them before the next launch overwrote them, and a per-layer sync would report the
     // serialised time rather than the graph's.
     const int64_t n = g.n_layers;
+    if (n > (std::numeric_limits<int64_t>::max)() / 4) { err = "session_replay_stages: too many layers"; return false; }
     EventGuard events((size_t) (n * 4));
     if (!events.create_all()) { err = "session_replay_stages: event create"; return false; }
     auto& ev = events.ev;
@@ -383,9 +388,12 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
     ms_ffn = 0; ms_post = 0;
     for (int64_t l = 0; l < n; ++l) {
         float a = 0, b = 0, c = 0;
-        cudaEventElapsedTime(&a, ev[(size_t) (l * 4 + 0)], ev[(size_t) (l * 4 + 1)]);
-        cudaEventElapsedTime(&b, ev[(size_t) (l * 4 + 1)], ev[(size_t) (l * 4 + 2)]);
-        cudaEventElapsedTime(&c, ev[(size_t) (l * 4 + 2)], ev[(size_t) (l * 4 + 3)]);
+        if (cudaEventElapsedTime(&a, ev[(size_t) (l * 4 + 0)], ev[(size_t) (l * 4 + 1)]) != cudaSuccess ||
+            cudaEventElapsedTime(&b, ev[(size_t) (l * 4 + 1)], ev[(size_t) (l * 4 + 2)]) != cudaSuccess ||
+            cudaEventElapsedTime(&c, ev[(size_t) (l * 4 + 2)], ev[(size_t) (l * 4 + 3)]) != cudaSuccess) {
+            err = "session_replay_stages: event elapsed time failed";
+            return false;
+        }
         mixer_per_layer[(size_t) l] = (double) a;
         ms_ffn += b; ms_post += c;
     }
@@ -434,7 +442,10 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
         return false;
     }
     float v = 0;
-    cudaEventElapsedTime(&v, events.ev[0], events.ev[1]);
+    if (cudaEventElapsedTime(&v, events.ev[0], events.ev[1]) != cudaSuccess) {
+        err = "session_replay_stage_sweep: event elapsed time failed";
+        return false;
+    }
     ms = (double) v;
     return true;
 }
@@ -472,6 +483,10 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
             if (p != nullptr) (void) cudaFree(p);
         }
     } dev_free{saved, cs, false};
+    if (n > (std::numeric_limits<int64_t>::max)() / 6) {
+        err = "session_replay_stage_prefixes: too many layers";
+        return false;
+    }
     EventGuard events((size_t) (n * 6));
     if (!events.create_all()) {
         err = "session_replay_stage_prefixes: event create";
@@ -517,11 +532,14 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
     float t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0;
     for (int64_t l = 0; l < n; ++l) {
         float a = 0, b = 0, c = 0, d = 0, e = 0;
-        cudaEventElapsedTime(&a, ev[(size_t) (l * 6 + 0)], ev[(size_t) (l * 6 + 1)]);
-        cudaEventElapsedTime(&b, ev[(size_t) (l * 6 + 1)], ev[(size_t) (l * 6 + 2)]);
-        cudaEventElapsedTime(&c, ev[(size_t) (l * 6 + 2)], ev[(size_t) (l * 6 + 3)]);
-        cudaEventElapsedTime(&d, ev[(size_t) (l * 6 + 3)], ev[(size_t) (l * 6 + 4)]);
-        cudaEventElapsedTime(&e, ev[(size_t) (l * 6 + 4)], ev[(size_t) (l * 6 + 5)]);
+        if (cudaEventElapsedTime(&a, ev[(size_t) (l * 6 + 0)], ev[(size_t) (l * 6 + 1)]) != cudaSuccess ||
+            cudaEventElapsedTime(&b, ev[(size_t) (l * 6 + 1)], ev[(size_t) (l * 6 + 2)]) != cudaSuccess ||
+            cudaEventElapsedTime(&c, ev[(size_t) (l * 6 + 2)], ev[(size_t) (l * 6 + 3)]) != cudaSuccess ||
+            cudaEventElapsedTime(&d, ev[(size_t) (l * 6 + 3)], ev[(size_t) (l * 6 + 4)]) != cudaSuccess ||
+            cudaEventElapsedTime(&e, ev[(size_t) (l * 6 + 4)], ev[(size_t) (l * 6 + 5)]) != cudaSuccess) {
+            err = "session_replay_stage_prefixes: event elapsed time failed";
+            return false;
+        }
         t1 += a; t2 += b; t3 += c; t4 += d; t5 += e;
         mixer_per_layer[(size_t) l] = (double) c;   // prefix 3 IS the mixer: stages 0..2
     }
@@ -566,7 +584,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         err = "session_capture_token: invalid model or QSA state";
         return false;
     }
-    if (parts_dev == nullptr || y_miss_host == nullptr || parts_bytes < sizeof(float)) {
+    if (parts_dev == nullptr || y_miss_host == nullptr || parts_bytes < sizeof(float) || (parts_bytes % sizeof(float)) != 0) {
         err = "session_capture_token: parts buffers are required";
         return false;
     }
@@ -718,6 +736,10 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
                 ++tg.flushes;
                 const cudaError_t q = cudaStreamQuery(cs);
                 if (q != cudaErrorNotReady && *seq < want) {
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    strata_store_fence();
+                    *flag = static_cast<uint32_t>(g.n_layers);
+                    strata_store_fence();
                     err.assign("session_run_token: layer ");
                     token_graph_append_i64(err, l);
                     err.append(" never rang (");
@@ -727,6 +749,11 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
                 }
             }
             if (now - t0 > std::chrono::seconds(20)) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                strata_store_fence();
+                *flag = static_cast<uint32_t>(g.n_layers);
+                strata_store_fence();
+                (void) token_graph_sync_stream(cs);
                 err.assign("session_run_token: timed out waiting for layer ");
                 token_graph_append_i64(err, l);
                 return false;

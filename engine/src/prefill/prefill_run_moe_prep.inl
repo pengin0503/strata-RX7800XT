@@ -132,7 +132,7 @@
                         }
                         pt.fold();
                         if (pe.on && m.pp != nullptr) {   // the peer's marks so far are done: the primary waited for its last rows
-                            int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
+                            int pd = 0; const bool have_pd = cudaGetDevice(&pd) == cudaSuccess; if (cudaSetDevice(pe.dev) == cudaSuccess) { (void) cudaStreamSynchronize(m.pp->s); pe.fold(); } if (have_pd) (void) cudaSetDevice(pd);
                         }
                         if (defer_shared) {
                             pt.mark(kPfRouter, cs);   // keep the existing router+shared timing attribution
@@ -366,15 +366,25 @@
                             dumped_moe = true;
                             if (dump_all) ++dump_next;
                             std::vector<float> x((size_t) (T * N));
-                            cudaMemcpyAsync(x.data(), m.mixed, x.size() * sizeof(float), cudaMemcpyDeviceToHost, m.cs);
-                            cudaStreamSynchronize(m.cs);
-                            const std::string dump_path = dump_all ? std::string(dump_moe) + ".L" + std::to_string(l) : std::string(dump_moe);
-                            if (std::FILE* f = std::fopen(dump_path.c_str(), "wb")) {
-                                const int64_t hdr[3] = {(int64_t) T, (int64_t) N, (int64_t) K};
-                                std::fwrite(hdr, sizeof hdr, 1, f);
-                                std::fwrite(x.data(), sizeof(float), x.size(), f);
-                                std::fwrite(ids_h, sizeof(int32_t), (size_t) (T * K), f);
-                                std::fclose(f);
+                            if (cudaMemcpyAsync(x.data(), m.mixed, x.size() * sizeof(float), cudaMemcpyDeviceToHost, m.cs) == cudaSuccess &&
+                                cudaStreamSynchronize(m.cs) == cudaSuccess) {
+                                const std::string dump_path = dump_all ? std::string(dump_moe) + ".L" + std::to_string(l) : std::string(dump_moe);
+                                if (std::FILE* f = std::fopen(dump_path.c_str(), "wb")) {
+                                    const int64_t hdr[3] = {(int64_t) T, (int64_t) N, (int64_t) K};
+                                    bool wr_ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 &&
+                                                 std::fwrite(x.data(), sizeof(float), x.size(), f) == x.size();
+                                    if (wr_ok) {
+                                        if (byte_ids) {
+                                            std::vector<int32_t> ids32((size_t) (T * K));
+                                            for (size_t j = 0; j < ids32.size(); ++j) ids32[j] = (int32_t) ids8[j];
+                                            wr_ok = std::fwrite(ids32.data(), sizeof(int32_t), ids32.size(), f) == ids32.size();
+                                        } else {
+                                            wr_ok = std::fwrite(ids_h, sizeof(int32_t), (size_t) (T * K), f) == (size_t) (T * K);
+                                        }
+                                    }
+                                    (void) wr_ok;
+                                    (void) std::fclose(f);
+                                }
                             }
                         }
                         n_order = order.size();

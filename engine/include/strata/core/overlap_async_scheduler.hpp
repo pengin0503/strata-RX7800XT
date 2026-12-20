@@ -145,22 +145,28 @@ struct OverlapPipelineTelemetry {
         return us;
     }
 
+    static void accumulate_finite_us(double& acc, double delta) noexcept {
+        const double next = acc + delta;
+        if (std::isfinite(next)) acc = next;
+    }
+
     void record_step(double step_cpu_prep_us,
                      double step_gpu_exec_us,
                      bool was_overlapped = true) noexcept {
         const double c = sanitize_timing_us(step_cpu_prep_us, &invalid_timing_samples_guarded);
         const double g = sanitize_timing_us(step_gpu_exec_us, &invalid_timing_samples_guarded);
-        cpu_prep_us += c;
-        gpu_exec_us += g;
-        exposed_cpu_stall_us += std::max(0.0, c - g);
-        hidden_cpu_us += std::min(c, g);
+        accumulate_finite_us(cpu_prep_us, c);
+        accumulate_finite_us(gpu_exec_us, g);
+        accumulate_finite_us(exposed_cpu_stall_us, (std::max)(0.0, c - g));
+        accumulate_finite_us(hidden_cpu_us, (std::min)(c, g));
         ++steps_completed;
         if (was_overlapped) ++overlapped_steps;
     }
 
     double overlap_efficiency() const noexcept {
         if (!std::isfinite(cpu_prep_us) || cpu_prep_us <= 0.0) return 0.0;
-        if (!std::isfinite(exposed_cpu_stall_us) || exposed_cpu_stall_us < 0.0) return 1.0;
+        if (!std::isfinite(exposed_cpu_stall_us)) return 0.0;
+        if (exposed_cpu_stall_us < 0.0) return 1.0;
         const double eff = 1.0 - (exposed_cpu_stall_us / cpu_prep_us);
         return std::isfinite(eff) ? std::clamp(eff, 0.0, 1.0) : 0.0;
     }
@@ -310,7 +316,10 @@ public:
         std::unordered_map<std::uint64_t, std::int32_t> token_by_req;
         token_by_req.reserve(comp_slot.entries.size() * 2u + 1u);
         for (std::size_t i = 0u; i < comp_slot.entries.size(); ++i) {
-            token_by_req[comp_slot.entries[i].request_id] = sampled_tokens[i];
+            if (!token_by_req.emplace(comp_slot.entries[i].request_id, sampled_tokens[i]).second) {
+                result.status = OverlapStatus::InvalidState;
+                return result;
+            }
         }
         return finish_resolve_locked(comp_idx, completed_step, token_by_req, resolve_us, result);
     }
@@ -338,7 +347,12 @@ public:
 
         std::unordered_map<std::uint64_t, std::int32_t> token_by_req;
         token_by_req.reserve(sampled_tokens.size() * 2u + 1u);
-        for (const auto& st : sampled_tokens) token_by_req[st.request_id] = st.token_id;
+        for (const auto& st : sampled_tokens) {
+            if (!token_by_req.emplace(st.request_id, st.token_id).second) {
+                result.status = OverlapStatus::InvalidState;
+                return result;
+            }
+        }
         return finish_resolve_locked(comp_idx, completed_step, token_by_req, resolve_us, result);
     }
 
@@ -390,7 +404,7 @@ public:
     }
 
 private:
-    static constexpr std::size_t kInvalidSlot = std::numeric_limits<std::size_t>::max();
+    static constexpr std::size_t kInvalidSlot = (std::numeric_limits<std::size_t>::max)();
 
     std::size_t find_slot_by_step_locked(std::uint64_t step_id) const noexcept {
         for (std::size_t i = 0u; i < kNumSlots; ++i) {
@@ -437,9 +451,11 @@ private:
         const std::unordered_map<std::uint64_t, std::int32_t>& token_by_req,
         double resolve_us,
         OverlapResolveResult& result) {
-        telemetry_.resolve_us += OverlapPipelineTelemetry::sanitize_timing_us(
-            resolve_us, &telemetry_.invalid_timing_samples_guarded);
         resolve_speculative_partner_locked(comp_idx, completed_step, token_by_req, result);
+        OverlapPipelineTelemetry::accumulate_finite_us(
+            telemetry_.resolve_us,
+            OverlapPipelineTelemetry::sanitize_timing_us(
+                resolve_us, &telemetry_.invalid_timing_samples_guarded));
         last_completed_step_id_ = completed_step;
         has_completed_any_step_ = true;
         slots_[comp_idx].reset(comp_idx);
@@ -464,6 +480,7 @@ private:
                  : next_slot.has_unresolved_placeholders());
         if (!partner_depends) return;
 
+        result.cancelled_request_ids.reserve(next_slot.entries.size());
         result.had_speculative_next_batch = true;
         result.resolved_next_step_id = next_slot.step_id;
 

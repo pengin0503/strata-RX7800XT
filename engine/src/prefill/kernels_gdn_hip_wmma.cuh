@@ -31,6 +31,8 @@ inline int gdn_parse_env_int(const char* v, int def) {
     char* end = nullptr;
     const long parsed = std::strtol(v, &end, 10);
     if (end == v) return def;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return def;
     if ((errno == ERANGE && parsed == LONG_MAX) || parsed > (long) INT_MAX) return INT_MAX;
     if ((errno == ERANGE && parsed == LONG_MIN) || parsed < (long) INT_MIN) return INT_MIN;
     return (int) parsed;
@@ -41,6 +43,8 @@ inline int64_t gdn_parse_env_i64(const char* v, int64_t def) {
     char* end = nullptr;
     const long long parsed = std::strtoll(v, &end, 10);
     if (end == v) return def;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return def;
     if (errno == ERANGE) return parsed < 0 ? INT64_MIN : INT64_MAX;
     return (int64_t) parsed;
 }
@@ -849,13 +853,20 @@ void* gdn_split_tp_buf(size_t bytes, hipStream_t s) {
     static thread_local void* ptr = nullptr;
     static thread_local size_t cap = 0;
     static thread_local int dev = -1;
+    static thread_local hipStream_t last_stream = nullptr;
+    if (ptr && cur_dev == dev && last_stream != nullptr && last_stream != s) {
+        if (hipStreamSynchronize(last_stream) != hipSuccess) (void) hipGetLastError();
+    }
     if (bytes > cap || cur_dev != dev) {
         if (ptr) {
             if (dev >= 0 && dev != cur_dev) {
-                (void) hipSetDevice(dev);
-                (void) hipDeviceSynchronize();
-                (void) hipFree(ptr);
-                (void) hipSetDevice(cur_dev);
+                if (hipSetDevice(dev) == hipSuccess) {
+                    (void) hipDeviceSynchronize();
+                    (void) hipFree(ptr);
+                    (void) hipSetDevice(cur_dev);
+                } else {
+                    (void) hipGetLastError();
+                }
             } else {
                 if (hipStreamQuery(s) != hipSuccess) {
                     (void) hipGetLastError();
@@ -864,11 +875,12 @@ void* gdn_split_tp_buf(size_t bytes, hipStream_t s) {
                 (void) hipFree(ptr);
             }
         }
-        ptr = nullptr; cap = 0; dev = -1;
+        ptr = nullptr; cap = 0; dev = -1; last_stream = nullptr;
         if (hipMalloc(&ptr, bytes) != hipSuccess) { (void) hipGetLastError(); return nullptr; }
         cap = bytes;
         dev = cur_dev;
     }
+    last_stream = s;
     return ptr;
 }
 bool gdn_chunked_split_on() {
@@ -1041,7 +1053,7 @@ inline uint8_t gdn_gfx_wmma_arch_bits(int dev) {
     uint8_t bits = cache[dev].load(std::memory_order_acquire);
     if (bits != 0) return bits;
     hipDeviceProp_t p{};
-    if (hipGetDeviceProperties(&p, dev) != hipSuccess) return 0;
+    if (hipGetDeviceProperties(&p, dev) != hipSuccess) { (void) hipGetLastError(); return 0; }
     bits = 1u | (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ? 2u : 0u) |
            (strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName) ? 4u : 0u) |
            (p.warpSize == 32 && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101") ? 8u : 0u);
@@ -1053,7 +1065,7 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
     if (!state || !h || !gate || !beta || !z || !gamma || !y || !y16) return false;
     if (T < kGdnWmmaMin || ld16 < (int64_t) HV * S || ld16 % 8 != 0) return false;
     int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess) return false;
+    if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
     const uint8_t arch_bits = gdn_gfx_wmma_arch_bits(dev);
     const bool gfx11 = (arch_bits & 2u) != 0;
     const bool gfx12 = (arch_bits & 4u) != 0;
@@ -1063,6 +1075,7 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
     const int chunked_env = use_bf16_mma ? 1 : gdn_chunked_env();
     if (!use_bf16_mma && chunked_env <= 0 && !(gfx12 && gdn_chunked_auto_with_env(T, chunked_env))) return false;
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
+    if (nch <= 0 || nch > 65535) return false;
     if (gfx12) {
         _Float16* tp = reinterpret_cast<_Float16*>(y);
         gdn_w12_prep_kernel<false><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, nullptr, gate, beta, tp, T);
@@ -1074,12 +1087,14 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
         else
             gdn_w12_scan_kernel<false, false><<<HV, GW_NW * 32, 0, s>>>(state, h, nullptr, gate, beta, z, gamma,
                                                                         reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
+        check("gdn_rec_wmma (gfx12)");
         return true;
     }
     if (use_bf16_mma)
         gdn_launch_gfx11_wmma<false, true>(state, h, nullptr, gate, beta, z, gamma, eps, y, y16, T, s, ld16);
     else
         gdn_launch_gfx11_wmma<false, false>(state, h, nullptr, gate, beta, z, gamma, eps, y, y16, T, s, ld16);
+    check("gdn_rec_wmma (gfx11)");
     return true;
 }
 bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
@@ -1089,7 +1104,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     if (ld16 < (int64_t) HV * S || ld16 % 8 != 0) return false;
     int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess) return false;
+    if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
     const uint8_t arch_bits = gdn_gfx_wmma_arch_bits(dev);
     const bool gfx11 = (arch_bits & 2u) != 0;
     const bool gfx12 = (arch_bits & 4u) != 0;
@@ -1109,13 +1124,15 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
             use_gfx11 = T >= gfx11_min_t;
         }
     }
-    const bool use_gfx12 = gfx12 && T >= kGdnW12MinT && (chunked_env >= 0 || gdn_chunked_auto_with_env(T, chunked_env));
+    const bool use_gfx12 = gfx12 && T >= kGdnW12MinT && (chunked_env > 0 || gdn_chunked_auto_with_env(T, chunked_env));
     if (!use_gfx11 && !use_gfx12) return false;
     hipStream_t s = (hipStream_t) stream;
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
+    const int64_t conv_y = (T + CONV_TILE - 1) / CONV_TILE;
+    if (nch <= 0 || nch > 65535 || conv_y <= 0 || conv_y > 65535) return false;
     _Float16* tp = reinterpret_cast<_Float16*>(y);
     _Float16* h16 = reinterpret_cast<_Float16*>(hbuf);
-    const dim3 conv_grid(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE));
+    const dim3 conv_grid(C / 128, (unsigned) conv_y);
     const bool gfx1101_wave32 = (arch_bits & 8u) != 0;
     const bool swizzle = use_gfx11 ? rdna3_wmma_swizzle_enabled() : false;
     const bool split = use_gfx11 ? gdn_chunked_split_on() : false;

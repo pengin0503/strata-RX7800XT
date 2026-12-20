@@ -465,7 +465,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     const int n_here = min(CHUNK, n_ids - c0);
     const int slot = kvh * n_chunks + chunk;
     if (n_here <= 0) {
-        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+        if (t < G) { part_m[(size_t) slot * G + t] = -FLT_MAX; part_l[(size_t) slot * G + t] = 0.0f; }
         return;
     }
     // Opt-in gfx906 batched attention: a bijective XOR of query dimensions in LDS only. It swaps the two
@@ -572,7 +572,7 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_q8_v3_kerne
     const int n_here = min(CHUNK, n_ids - c0);
     const int slot = kvh * n_chunks + chunk;
     if (n_here <= 0) {
-        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+        if (t < G) { part_m[(size_t) slot * G + t] = -FLT_MAX; part_l[(size_t) slot * G + t] = 0.0f; }
         return;
     }
     stage_q_and_srow<true>(q, p, ids, kvh, n_kv_heads, page_size, c0, n_here, t, sq, srow);
@@ -613,7 +613,7 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_q8_v3_kerne
         spt[lane][h] = ea;
         spt[lane + 32][h] = eb;
         const float l = warp_sum_down(ea + eb);
-        if (lane == 0) { part_m[slot * G + h] = isfinite(m) ? m : -FLT_MAX; part_l[slot * G + h] = isfinite(l) ? l : 0.0f; }
+        if (lane == 0) { part_m[(size_t) slot * G + h] = isfinite(m) ? m : -FLT_MAX; part_l[(size_t) slot * G + h] = isfinite(l) ? l : 0.0f; }
     }
     STRATA_HIP_LDS_BARRIER();
     float acc[G];
@@ -675,7 +675,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     const int n_here = min(CHUNK, n_ids - c0);
     const int slot = kvh * n_chunks + chunk;
     if (n_here <= 0) {
-        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+        if (t < G) { part_m[(size_t) slot * G + t] = -FLT_MAX; part_l[(size_t) slot * G + t] = 0.0f; }
         return;
     }
     stage_q_and_srow<true>(q, p, ids, kvh, n_kv_heads, page_size, c0, n_here, t, sq, srow);
@@ -755,7 +755,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         spt[lane][h] = ea;
         spt[lane + 32][h] = eb;
         const float l = warp_sum_down(ea + eb);
-        if (lane == 0) { part_m[slot * G + h] = isfinite(m) ? m : -FLT_MAX; part_l[slot * G + h] = isfinite(l) ? l : 0.0f; }
+        if (lane == 0) { part_m[(size_t) slot * G + h] = isfinite(m) ? m : -FLT_MAX; part_l[(size_t) slot * G + h] = isfinite(l) ? l : 0.0f; }
     }
     STRATA_HIP_LDS_BARRIER();
     // values: thread t owns dimension t for all 12 heads.

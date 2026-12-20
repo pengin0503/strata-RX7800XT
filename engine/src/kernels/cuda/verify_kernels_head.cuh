@@ -791,6 +791,7 @@ void draft_top_prob(const float* logits, int n_rows, int n_vocab, int32_t* ids, 
     const bool split = multi_block_head_ops();
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (split && dvocab) {
+        if (!logits || !ids || !probs || !scratch) return;
         row_top_prob_split_kernel<true><<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0,
                                           (cudaStream_t) stream>>>(logits, n_vocab, ids, probs, (TopRow*) scratch, dvocab);
         check("draft_top_prob");
@@ -1007,6 +1008,17 @@ void lm_head_lora_apply_gpu(const float* d_mixed, float* d_logits, const void* d
     const dim3 grid_a((unsigned) rank, (unsigned) T);
     const dim3 grid_b((unsigned) ((n_vocab + 255) / 256), (unsigned) T);
     const size_t shmem_b = (size_t) rank * sizeof(float);
+    constexpr size_t kMaxLoraDynSmem =
+#if defined(__HIPCC__)
+        65536u;
+#else
+        49152u;
+#endif
+    if (shmem_b > kMaxLoraDynSmem) {
+        std::fprintf(stderr, "lm_head_lora_apply_gpu: dynamic smem %zu (rank=%d) exceeds limit %zu\n",
+                     shmem_b, rank, kMaxLoraDynSmem);
+        std::exit(1);
+    }
     if (is_f16) {
         lm_head_lora_proj_a_kernel<true><<<grid_a, 256, 0, cs>>>(d_mixed, d_a, d_z, rank, n_embd);
         check("lm_head_lora_proj_a");

@@ -44,7 +44,7 @@ inline long anon_huge_kb() {
 inline std::string sys_line(const char* path) {
     std::string out = "?";
 #if defined(__linux__)
-    if (std::FILE* f = std::fopen(path, "r")) {
+    if (path != nullptr) if (std::FILE* f = std::fopen(path, "r")) {
         char line[256];
         if (std::fgets(line, sizeof line, f)) {
             out = line;
@@ -67,7 +67,8 @@ inline long page_size() {
 }
 inline const void* brk_end() {
 #if defined(__linux__)
-    return ::sbrk(0);
+    void* b = ::sbrk(0);
+    return b == reinterpret_cast<void*>(-1) ? nullptr : b;
 #else
     return nullptr;
 #endif
@@ -76,7 +77,9 @@ inline const void* brk_end() {
 /// Where `p` sits against the C heap's break: "brk" below sbrk(0) (the main heap), "map" above it (a mapping)
 inline const char* where(const void* p) {
 #if defined(__linux__)
-    return (const char*) p < (const char*) ::sbrk(0) ? "brk" : "map";
+    void* b = ::sbrk(0);
+    if (b == reinterpret_cast<void*>(-1)) return "?";
+    return reinterpret_cast<std::uintptr_t>(p) < reinterpret_cast<std::uintptr_t>(b) ? "brk" : "map";
 #else
     (void) p;
     return "?";

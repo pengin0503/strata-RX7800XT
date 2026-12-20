@@ -322,7 +322,7 @@ class BoundedFileCursor {
   }
 
   bool read_value(GgufValueType vtype, GgufValue& out, uint32_t depth, std::string* err) {
-    if (depth > limits_.max_array_depth) {
+    if (depth >= limits_.max_array_depth) {
       if (err) *err = "GGUF array nesting depth exceeds safety limit";
       return false;
     }
@@ -720,6 +720,7 @@ class GgufReader {
     }
 
     path_ = path;
+    file_ = std::move(f);
     file_size_ = total_file_size;
     version_ = version;
     alignment_ = alignment;
@@ -820,14 +821,16 @@ class GgufReader {
       return false;
     }
 
-    ScopedFile f = ScopedFile::open_read(path_, err);
-    if (!f.is_open()) return false;
-    if (::fseeko(f.get(), static_cast<off_t>(t->absolute_offset), SEEK_SET) != 0) {
+    if (!file_.is_open()) {
+      if (err) *err = "GGUF file handle is not open";
+      return false;
+    }
+    if (::fseeko(file_.get(), static_cast<off_t>(t->absolute_offset), SEEK_SET) != 0) {
       if (err) *err = "failed to seek to GGUF tensor offset";
       return false;
     }
     out.resize(static_cast<size_t>(t->byte_size));
-    if (t->byte_size > 0ULL && !f.read_exact(out.data(), out.size())) {
+    if (t->byte_size > 0ULL && !file_.read_exact(out.data(), out.size())) {
       out.clear();
       if (err) *err = "short read while reading GGUF tensor payload";
       return false;
@@ -892,6 +895,7 @@ class GgufReader {
 
   void reset_parsed_state() {
     parsed_ = false;
+    file_.close();
     path_.clear();
     file_size_ = 0;
     version_ = 0;
@@ -947,6 +951,7 @@ class GgufReader {
 
   bool parsed_ = false;
   std::string path_;
+  mutable ScopedFile file_;
   uint64_t file_size_ = 0;
   uint32_t version_ = 0;
   uint64_t alignment_ = kGgufDefaultAlignment;

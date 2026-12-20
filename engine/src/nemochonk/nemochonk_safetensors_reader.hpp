@@ -111,6 +111,10 @@ inline bool compute_exact_safetensors_byte_length(std::string_view dtype,
   out_num_elements = 0;
   out_expected_bytes = 0;
 
+  if (shape.size() > 128U) {
+    if (err) *err = "tensor shape rank exceeds safety cap (128)";
+    return false;
+  }
   uint64_t elems = 1ULL;
   for (uint64_t dim : shape) {
     if (!strata::common::checked_mul_u64(elems, dim, elems)) {
@@ -299,6 +303,10 @@ class SafetensorsShardReader {
       return false;
     }
 
+    if (header_len > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+      if (err) *err = "safetensors header length exceeds host size_t: " + path;
+      return false;
+    }
     std::string header_json(static_cast<size_t>(header_len), '\0');
     if (!f.read_exact(header_json.data(), header_json.size())) {
       if (err) *err = "failed to read safetensors header JSON: " + path;
@@ -508,8 +516,9 @@ class SafetensorsShardReader {
       if (err) *err = "tensor byte length exceeds host size_t: " + std::string(name);
       return false;
     }
-    if (desc->file_offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
-      if (err) *err = "tensor file offset exceeds off_t range: " + std::string(name);
+    const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (desc->file_offset > max_off || desc->byte_length > max_off - desc->file_offset) {
+      if (err) *err = "tensor file range exceeds off_t range: " + std::string(name);
       return false;
     }
 

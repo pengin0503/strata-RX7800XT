@@ -7,6 +7,7 @@
 #include "nemochonk_quant_codec.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -162,6 +163,18 @@ struct NemoChonkModelDims {
         c_gdp != num_gdp_layers || c_dsa != num_dsa_layers ||
         c_moe != num_moe_layers || c_dense != num_dense_layers) {
       return fail("hybrid_pattern layer counts do not match declared sublayer counts");
+    }
+    if (!std::isfinite(rms_eps) || rms_eps <= 0.0f) {
+      return fail("rms_eps must be finite and > 0");
+    }
+    if (!std::isfinite(rope_theta) || rope_theta <= 0.0f) {
+      return fail("rope_theta must be finite and > 0");
+    }
+    if (!std::isfinite(wide_residual_retention_init)) {
+      return fail("wide_residual_retention_init must be finite");
+    }
+    if (!std::isfinite(moe_routed_scale)) {
+      return fail("moe_routed_scale must be finite");
     }
     return true;
   }

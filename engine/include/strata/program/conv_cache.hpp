@@ -120,9 +120,9 @@ inline bool rewind_keep(const int32_t* live, int64_t live_n, const int64_t* prom
                         int64_t max_suffix) {
     if (max_suffix <= 0 || resume <= 0 || live == nullptr || prompt == nullptr) return false;
     if (live_n <= resume || live_n - resume > max_suffix) return false;
-    if (resume * 2 < live_n) return false;   // the shared prefix must be the bulk of the conversation
+    if (resume < live_n - resume) return false;   // the shared prefix must be the bulk of the conversation
     for (int64_t i = 0; i < resume; ++i)
-        if (live[i] != (int32_t) prompt[i]) return false;
+        if (static_cast<int64_t>(live[i]) != prompt[i]) return false;
     return true;
 }
 
@@ -131,7 +131,7 @@ inline bool rewind_keep(const int32_t* live, int64_t live_n, const int64_t* prom
 /// the chain's token counts.  Never the root, the newest or a pinned item; the tail rule first, as above.
 inline size_t spread_victim(const int64_t* lens, const uint64_t* stamps, size_t n, int64_t cap, const bool* tail,
                             const bool* pinned) {
-    if (n >= 3 && cap >= 2) {
+    if (lens != nullptr && n >= 3 && cap >= 2) {
         auto candidate = [&](size_t i) { return !(pinned && pinned[i]); };
         if (tail != nullptr)
             for (size_t i = 1; i + 1 < n; ++i)
@@ -140,7 +140,9 @@ inline size_t spread_victim(const int64_t* lens, const uint64_t* stamps, size_t 
         double best = 0;
         for (size_t i = 1; i + 1 < n; ++i) {
             if (!candidate(i)) continue;
-            const double gap = double(lens[i + 1] - lens[i - 1]) / double(lens[n - 1] - lens[i - 1]);
+            const double den = double(lens[n - 1]) - double(lens[i - 1]);
+            if (!(den > 0.0)) continue;
+            const double gap = (double(lens[i + 1]) - double(lens[i - 1])) / den;
             if (v == n || gap < best) { v = i; best = gap; }
         }
         if (v != n) return v;

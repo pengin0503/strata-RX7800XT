@@ -27,6 +27,7 @@ inline bool copy_event_due(size_t idx, size_t total, int every) {
 /// well.  Precondition: k < recorded.
 template <class IsRecorded>
 inline size_t copy_event_entry(size_t k, size_t recorded, IsRecorded is_recorded) {
+    if (recorded == 0) return 0;
     for (size_t r = k; r < recorded; ++r)
         if (is_recorded(r)) return r;
     return recorded - 1;
@@ -38,7 +39,7 @@ inline size_t copy_event_entry(size_t k, size_t recorded, IsRecorded is_recorded
 /// first flush, and when the ring is longer than one MMQ group of `group` experts, because a flush of a whole ring would
 /// re-record the event right after the previous slot's wait.
 inline bool copy_wait_dedupe_ok(size_t idx, int ring, int group, int rel, int prev_rel) {
-    return ring > group && idx > (size_t) ring && rel == prev_rel;
+    return ring > 0 && group >= 0 && ring > group && idx > (size_t) ring && rel == prev_rel;
 }
 
 }  // namespace strata::prefill

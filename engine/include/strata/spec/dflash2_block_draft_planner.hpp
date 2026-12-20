@@ -197,11 +197,12 @@ inline double compute_spec_speedup(double expected_accepted,
     if (!std::isfinite(expected_accepted) || !std::isfinite(draft_cost_ratio) || !std::isfinite(verify_overhead)) {
         return 1.0;
     }
-    const double step_cost = std::max(0.0, draft_cost_ratio) + std::max(0.0, verify_overhead);
+    const double step_cost = (std::max)(0.0, draft_cost_ratio) + (std::max)(0.0, verify_overhead);
     if (step_cost <= 0.0) {
         return 1.0;
     }
-    return std::max(1.0, expected_accepted / step_cost);
+    const double sp = expected_accepted / step_cost;
+    return std::isfinite(sp) ? (std::max)(1.0, sp) : 1.0;
 }
 
 inline DFlash2Plan plan_dflash2_spec_decode(const DFlash2PlannerRequest& req,
@@ -213,7 +214,7 @@ inline DFlash2Plan plan_dflash2_spec_decode(const DFlash2PlannerRequest& req,
     const double margin = (std::isfinite(req.vram_headroom_margin_mib) && req.vram_headroom_margin_mib > 0.0)
                               ? req.vram_headroom_margin_mib
                               : 0.0;
-    const double effective_cap = std::max(0.0, safe_cap - margin);
+    const double effective_cap = (std::max)(0.0, safe_cap - margin);
 
     plan.safe_hip_cap_mib = safe_cap;
     plan.base_vram_mib = req.target.base_vram_mib();
@@ -226,10 +227,10 @@ inline DFlash2Plan plan_dflash2_spec_decode(const DFlash2PlannerRequest& req,
     plan.delta_kld = 0.0;
 
     // Reference sequential EAGLE-3 speedup for comparison
-    const int eagle3_n = std::max(0, req.target.eagle3_n_max);
-    const int dflash2_n = std::max(0, req.target.dflash2_n_max);
+    const int eagle3_n = (std::max)(0, req.target.eagle3_n_max);
+    const int dflash2_n = (std::max)(0, req.target.dflash2_n_max);
     const double eagle3_seq_cost =
-        static_cast<double>(eagle3_n) * std::max(0.0, req.target.eagle3_step_ratio);
+        static_cast<double>(eagle3_n) * (std::max)(0.0, req.target.eagle3_step_ratio);
     plan.sequential_eagle3_speedup = compute_spec_speedup(
         req.target.eagle3_expected_accepted, eagle3_seq_cost, req.target.target_verify_overhead);
 
@@ -243,14 +244,16 @@ inline DFlash2Plan plan_dflash2_spec_decode(const DFlash2PlannerRequest& req,
     }
 
     const double dflash2_total_add =
-        std::max(0.0, std::isfinite(req.dflash2_drafter_mib) ? req.dflash2_drafter_mib : 0.0) +
-        std::max(0.0, std::isfinite(req.dflash2_scratch_mib) ? req.dflash2_scratch_mib : 0.0);
+        (std::max)(0.0, std::isfinite(req.dflash2_drafter_mib) ? req.dflash2_drafter_mib : 0.0) +
+        (std::max)(0.0, std::isfinite(req.dflash2_scratch_mib) ? req.dflash2_scratch_mib : 0.0);
     const double eagle3_total_add =
-        std::max(0.0, std::isfinite(req.eagle3_drafter_mib) ? req.eagle3_drafter_mib : 0.0) +
-        std::max(0.0, std::isfinite(req.eagle3_scratch_mib) ? req.eagle3_scratch_mib : 0.0);
+        (std::max)(0.0, std::isfinite(req.eagle3_drafter_mib) ? req.eagle3_drafter_mib : 0.0) +
+        (std::max)(0.0, std::isfinite(req.eagle3_scratch_mib) ? req.eagle3_scratch_mib : 0.0);
 
     // 1. Primary path: DFlash-2 single-pass parallel block-diffusion drafter
     if (req.dflash2_checkpoint_available && dflash2_n > 0 &&
+        std::isfinite(dflash2_total_add) &&
+        std::isfinite(plan.base_vram_mib + dflash2_total_add) &&
         (plan.base_vram_mib + dflash2_total_add) <= effective_cap) {
         plan.active = true;
         plan.vram_fit = true;
@@ -273,6 +276,8 @@ inline DFlash2Plan plan_dflash2_spec_decode(const DFlash2PlannerRequest& req,
 
     // 2. Automatic fallback: EAGLE-3 sequential drafter (~0.75 GiB Q4_K_M / Q8_0)
     if (req.allow_eagle3_fallback && eagle3_n > 0 &&
+        std::isfinite(eagle3_total_add) &&
+        std::isfinite(plan.base_vram_mib + eagle3_total_add) &&
         (plan.base_vram_mib + eagle3_total_add) <= effective_cap) {
         plan.active = true;
         plan.vram_fit = true;
@@ -335,11 +340,13 @@ public:
         : cfg_(cfg),
           enabled_(is_spec_ewma_throttle_enabled(env_override)),
           ewma_alpha_(std::clamp(std::isfinite(cfg.initial_alpha) ? cfg.initial_alpha : 0.78, 0.0, 1.0)),
-          current_depth_(std::max(0, cfg.n_max)) {
-        cfg_.n_max = std::max(0, cfg_.n_max);
+          current_depth_((std::max)(0, cfg.n_max)) {
+        cfg_.n_max = (std::max)(0, cfg_.n_max);
         cfg_.ema_up = std::clamp(std::isfinite(cfg_.ema_up) ? cfg_.ema_up : 0.12, 0.01, 1.0);
         cfg_.ema_down = std::clamp(std::isfinite(cfg_.ema_down) ? cfg_.ema_down : 0.30, 0.01, 1.0);
-        cfg_.min_speedup_gain = std::isfinite(cfg_.min_speedup_gain) ? cfg_.min_speedup_gain : 1.04;
+        cfg_.min_speedup_gain = (std::isfinite(cfg_.min_speedup_gain) && cfg_.min_speedup_gain >= 1.0)
+                                    ? cfg_.min_speedup_gain
+                                    : 1.04;
         cfg_.draft_pass_ratio = (std::isfinite(cfg_.draft_pass_ratio) && cfg_.draft_pass_ratio >= 0.0)
                                     ? cfg_.draft_pass_ratio
                                     : 0.16;
@@ -349,7 +356,7 @@ public:
         cfg_.verify_per_tok_slope = (std::isfinite(cfg_.verify_per_tok_slope) && cfg_.verify_per_tok_slope >= 0.0)
                                         ? cfg_.verify_per_tok_slope
                                         : 0.015;
-        cfg_.widen_cooldown_steps = std::max(0, cfg_.widen_cooldown_steps);
+        cfg_.widen_cooldown_steps = (std::max)(0, cfg_.widen_cooldown_steps);
         if (enabled_) {
             current_depth_ = select_optimal_depth(ewma_alpha_);
         }
@@ -373,11 +380,11 @@ public:
         if (eff_proposed <= 0) {
             // Vanilla step (k == 0): slowly probe back toward k=1 after cooldown so we don't lock out forever
             ++vanilla_probe_steps_;
-            const int64_t probe_thresh = std::max<int64_t>(4, static_cast<int64_t>(cfg_.widen_cooldown_steps) * 2);
+            const int64_t probe_thresh = (std::max<int64_t>)(4, static_cast<int64_t>(cfg_.widen_cooldown_steps) * 2);
             if (static_cast<int64_t>(vanilla_probe_steps_) >= probe_thresh) {
                 vanilla_probe_steps_ = 0;
-                ewma_alpha_ = std::min(0.55, ewma_alpha_ + 0.10);
-                current_depth_ = std::min(1, cfg_.n_max);
+                ewma_alpha_ = (std::min)(0.55, ewma_alpha_ + 0.10);
+                current_depth_ = (std::min)(1, cfg_.n_max);
             }
             return;
         }
@@ -396,7 +403,7 @@ public:
             // Hysteresis before widening to avoid oscillation on spiky prompts
             ++widen_streak_;
             if (widen_streak_ >= cfg_.widen_cooldown_steps) {
-                current_depth_ = std::min(current_depth_ + 1, target_k);
+                current_depth_ = (std::min)(current_depth_ + 1, target_k);
                 widen_streak_ = 0;
             }
         } else {
@@ -422,11 +429,11 @@ public:
         }
         const double e = expected_tokens_for_depth(k, alpha);
         const double draft_cost = cfg_.parallel_block_draft
-                                      ? std::max(0.0, cfg_.draft_pass_ratio)
-                                      : static_cast<double>(k) * std::max(0.0, cfg_.draft_pass_ratio);
-        const double verify_cost = std::max(1.0, cfg_.verify_base_overhead +
-                                                     static_cast<double>(k - 1) * std::max(0.0, cfg_.verify_per_tok_slope));
-        return e / std::max(1e-6, draft_cost + verify_cost);
+                                      ? (std::max)(0.0, cfg_.draft_pass_ratio)
+                                      : static_cast<double>(k) * (std::max)(0.0, cfg_.draft_pass_ratio);
+        const double verify_cost = (std::max)(1.0, cfg_.verify_base_overhead +
+                                                     static_cast<double>(k - 1) * (std::max)(0.0, cfg_.verify_per_tok_slope));
+        return e / (std::max)(1e-6, draft_cost + verify_cost);
     }
 
 private:
@@ -448,7 +455,7 @@ private:
     double ewma_alpha_ = 0.78;
     int current_depth_ = 0;
     int widen_streak_ = 0;
-    int vanilla_probe_steps_ = 0;
+    int64_t vanilla_probe_steps_ = 0;
 };
 
 // =============================================================================
@@ -478,14 +485,14 @@ inline MtpCumWindowPlan plan_mtp_cum_window(int max_t,
         return out;
     }
     const int64_t room = (max_cells - pos) - static_cast<int64_t>(accepted_row);
-    const int64_t lim = std::min<int64_t>(
-        static_cast<int64_t>(std::min(max_t - 1, max_drafts)),
+    const int64_t lim = (std::min<int64_t>)(
+        static_cast<int64_t>((std::min)(max_t - 1, max_drafts)),
         room);
-    out.max_steps = static_cast<int>(std::max<int64_t>(0, lim));
+    out.max_steps = static_cast<int>((std::max<int64_t>)(0, lim));
     if (out.max_steps == 0 || draft_tokens.empty()) {
         return out;
     }
-    const int avail = static_cast<int>(std::min<std::size_t>(
+    const int avail = static_cast<int>((std::min<std::size_t>)(
         static_cast<std::size_t>(out.max_steps), draft_tokens.size()));
     for (int i = 0; i < avail; ++i) {
         out.emitted_drafts = i + 1;
@@ -546,35 +553,46 @@ inline void verify_exact_rejection_marginal_span(const double* p,
     }
     const double inv_p = 1.0 / p_sum;
     const double inv_q = 1.0 / q_sum;
+    if (!std::isfinite(inv_p) || !std::isfinite(inv_q)) {
+        return;
+    }
 
     double alpha = 0.0;
     double z_residual = 0.0;
     for (std::size_t i = 0; i < vocab; ++i) {
         const double pi = finite_pos_or_zero(p[i]) * inv_p;
         const double qi = finite_pos_or_zero(q[i]) * inv_q;
-        alpha += std::min(pi, qi);
-        z_residual += std::max(0.0, pi - qi);
+        alpha += (std::min)(pi, qi);
+        z_residual += (std::max)(0.0, pi - qi);
     }
 
     const double inv_z = (z_residual > 0.0) ? ((1.0 - alpha) / z_residual) : 0.0;
+    if (!std::isfinite(inv_z)) {
+        return;
+    }
     double kld = 0.0;
     double max_diff = 0.0;
     for (std::size_t i = 0; i < vocab; ++i) {
         const double pi = finite_pos_or_zero(p[i]) * inv_p;
         const double qi = finite_pos_or_zero(q[i]) * inv_q;
-        const double accept_prob = (qi > 0.0) ? std::min(1.0, pi / qi) : 0.0;
+        const double accept_prob = (qi > 0.0) ? (std::min)(1.0, pi / qi) : 0.0;
         const double p_accept = qi * accept_prob;
-        const double p_resample = std::max(0.0, pi - qi) * inv_z;
+        const double p_resample = (std::max)(0.0, pi - qi) * inv_z;
         const double p_out = p_accept + p_resample;
 
-        max_diff = std::max(max_diff, std::abs(p_out - pi));
+        const double diff = std::abs(p_out - pi);
+        if (!std::isfinite(diff)) return;
+        max_diff = (std::max)(max_diff, diff);
         if (pi > 0.0 && p_out > 0.0) {
-            kld += pi * std::log(pi / p_out);
+            const double term = pi * std::log(pi / p_out);
+            if (!std::isfinite(term)) return;
+            kld += term;
         }
     }
+    if (!std::isfinite(kld)) return;
 
     // Clamp tiny floating-point rounding below 1e-14 to exact 0.0
-    out_delta_kld = (std::abs(kld) < 1e-14) ? 0.0 : std::max(0.0, kld);
+    out_delta_kld = (std::abs(kld) < 1e-14) ? 0.0 : (std::max)(0.0, kld);
     out_max_abs_diff = max_diff;
 }
 
@@ -602,7 +620,7 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
     uint64_t seed = 20261206ULL) {
     RejectionSamplingResult res{};
     res.total_steps = num_steps;
-    const int n_eff = std::max(0, n_max);
+    const int n_eff = (std::max)(0, n_max);
 
     // Construct a realistic peaked target distribution p over vocab size V=16
     constexpr std::size_t kVocab = 16;
@@ -643,7 +661,7 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
     std::array<double, kVocab> residual{};
     double z_res = 0.0;
     for (std::size_t i = 0; i < kVocab; ++i) {
-        residual[i] = std::max(0.0, p[i] - q[i]);
+        residual[i] = (std::max)(0.0, p[i] - q[i]);
         z_res += residual[i];
     }
     if (z_res > 0.0) {
@@ -675,8 +693,8 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
             ++total_draft_proposed;
 
             const double ratio = (q[draft_tok] > 0.0) ? (p[draft_tok] / q[draft_tok]) : 0.0;
-            const double accept_prob = std::min(1.0, ratio);
-            if (u01(rng) <= accept_prob) {
+            const double accept_prob = (std::min)(1.0, ratio);
+            if (u01(rng) < accept_prob) {
                 ++accepted_in_block;
                 ++total_draft_accepted;
                 ++emp_counts[draft_tok];
@@ -696,7 +714,7 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
         }
 
         // Every verify step emits (accepted_in_block + 1) lossless tokens
-        total_emitted += static_cast<uint64_t>(accepted_in_block + 1);
+        total_emitted += static_cast<uint64_t>(accepted_in_block) + 1ULL;
     }
 
     res.total_emitted_tokens = total_emitted;

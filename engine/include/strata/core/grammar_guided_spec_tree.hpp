@@ -211,6 +211,7 @@ public:
     std::size_t num_states() const noexcept { return states_.size(); }
 
     GrammarStateId add_state(bool accepting = false) {
+        if (states_.size() >= kInvalidGrammarState) return kInvalidGrammarState;
         const auto id = static_cast<GrammarStateId>(states_.size());
         states_.push_back(State{GrammarBitmask(vocab_size_, false), {}, accepting});
         return id;
@@ -606,7 +607,7 @@ public:
                     continue;
                 }
                 tree.stats.draft_candidates_evaluated += eff;
-                tree.stats.draft_candidates_masked_by_grammar += (logits.size() - allowed);
+                tree.stats.draft_candidates_masked_by_grammar += (eff - allowed);
 
                 legal.clear();
                 legal.reserve(allowed);
@@ -903,7 +904,8 @@ inline ConstrainedTreeVerifyResult verify_constrained_tree_greedy(
     GrammarStateId root_state,
     const std::vector<std::int32_t>& base_prefix,
     const std::function<std::vector<float>(const std::vector<std::int32_t>&)>& target_logits_fn) {
-    if (tree.empty() || !target_logits_fn) {
+    if (tree.empty() || !target_logits_fn || !fsm.is_valid_state(root_state) ||
+        tree.children.size() < tree.num_nodes()) {
         ConstrainedTreeVerifyResult empty_res{};
         empty_res.final_grammar_state = root_state;
         return empty_res;

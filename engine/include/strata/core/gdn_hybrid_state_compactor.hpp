@@ -36,10 +36,16 @@ inline std::uint64_t ceil_div_u64(std::uint64_t num, std::uint64_t den) noexcept
 inline bool gdn_hybrid_fp8_invariant_ok() noexcept {
     const char* v = opt::detail::read_env_cstr(kEnvGdnHybridKvFp8);
     if (v == nullptr || v[0] == '\0') return true;
-    return sota_common::ascii_iequals(v, "0") ||
-           sota_common::ascii_iequals(v, "false") ||
-           sota_common::ascii_iequals(v, "off") ||
-           sota_common::ascii_iequals(v, "no");
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    if (*v == '\0') return true;
+    std::string_view sv(v);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    return sota_common::ascii_iequals(sv, "0") ||
+           sota_common::ascii_iequals(sv, "false") ||
+           sota_common::ascii_iequals(sv, "off") ||
+           sota_common::ascii_iequals(sv, "no");
 }
 
 // Dynamic env toggle: exact "1" enables and requires STRATA_KV_FP8 == 0.
@@ -232,6 +238,7 @@ public:
             !sota_common::checked_mul_u64(hk, cfg.gdn_head_dim_v, rec_elems)) {
             return false;
         }
+        if (cfg.gdn_conv_channels > 0u && cfg.gdn_conv_kernel == 0u) return false;
         if (cfg.gdn_conv_channels > 0u && cfg.gdn_conv_kernel > 1u &&
             !sota_common::checked_mul_u64(
                 cfg.gdn_conv_channels, static_cast<std::uint64_t>(cfg.gdn_conv_kernel - 1u),
@@ -330,10 +337,18 @@ public:
                 if (layer.eviction_requested) gdn_eviction_requested = true;
             } else if (layer.kind == LayerAttentionKind::FullSoftmaxAttention) {
                 ++softmax_count;
+                if (layer.eviction_requested && !cfg.allow_softmax_kv_eviction) {
+                    result.status = GdnCompactorStatus::InvalidConfig;
+                    return result;
+                }
             } else {
                 result.status = GdnCompactorStatus::InvalidConfig;
                 return result;
             }
+        }
+        if (cfg.layers.size() > std::numeric_limits<std::uint32_t>::max()) {
+            result.status = GdnCompactorStatus::OverflowDetected;
+            return result;
         }
 
         result.total_layers = static_cast<std::uint32_t>(cfg.layers.size());
@@ -421,6 +436,8 @@ public:
 
         if (result.total_gdn_state_bytes > result.primary_available_kv_vram_bytes) {
             result.status = GdnCompactorStatus::InsufficientVramForGdnStates;
+            result.gdn_fits_in_mall = (result.total_gdn_state_bytes <= hw.primary_mall_bytes);
+            result.gdn_placement = GdnPlacementTier::Unplaced;
             result.ssd_spill_bytes =
                 result.total_gdn_state_bytes - result.primary_available_kv_vram_bytes;
             return result;
@@ -470,9 +487,14 @@ public:
             result.context_capacity_multiplier =
                 static_cast<double>(result.compacted_max_context_tokens) /
                 static_cast<double>(result.uniform_max_context_tokens);
-        } else if (result.compacted_max_context_tokens > 0ULL) {
+        } else if (result.compacted_max_context_tokens > 0ULL &&
+                   result.total_available_kv_vram_bytes > 0ULL) {
+            const double softmax_share =
+                static_cast<double>(result.donated_softmax_vram_bytes) /
+                static_cast<double>(result.total_available_kv_vram_bytes);
             result.context_capacity_multiplier =
-                static_cast<double>(result.total_layers) / static_cast<double>(softmax_count);
+                softmax_share * (static_cast<double>(result.total_layers) /
+                                 static_cast<double>(softmax_count));
         } else {
             result.context_capacity_multiplier = 1.0;
         }

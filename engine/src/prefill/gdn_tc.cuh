@@ -40,7 +40,7 @@ constexpr int GTC_VP = S + 4;     // f32 v rows: lane (gid, tig) reads word 264 
 constexpr int GTC_PP = GCH + 8;   // f16 T / P rows: an 80-B stride, 8 rows on distinct 16-B lanes
 constexpr int GTC_CW = S / 16;    // consumer warps a block: 16 value columns each
 static_assert(GTC_CW > 0 && (GTC_CW * 32) % 32 == 0, "gdn_tc.cuh: consumer threads must be a positive multiple of warp size 32");
-static_assert(S % 16 == 0 && GCH == 32, "gdn_tc.cuh: expected S multiple of 16 and GCH == 32");
+static_assert(S == 128 && GCH == 32, "gdn_tc.cuh: expected S == 128 and GCH == 32");
 static_assert(HK > 0 && (HK & (HK - 1)) == 0 && VPK > 0 && HV > 0, "gdn_tc.cuh: HK must be a power of two and VPK/HV positive");
 // dynamic shared memory a block, two buffers each: k / q hi / lo, v, (z), T hi / lo, P hi / lo, the token scalars
 // (beta, exp(gamma), exp(gL - gamma), gamma) as float4, (the norm's o^2 partials), T's scale 2^-et: 124,944 B
@@ -185,12 +185,11 @@ __device__ __forceinline__ int gtc_tile_scale_exp(const float (&t)[4][4]) {
 }
 // x0, x1 -> packed f16 hi (x0 in the low half) and lo = f16(x - hi): x - hi is exact in f32 (hi carries x's exponent)
 __device__ __forceinline__ void gtc_split_f16x2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
-    union { __half2 h; uint32_t u; } cv;
-    cv.h = __floats2half2_rn(x0, x1);
-    hi = cv.u;
-    const float2 r = __half22float2(cv.h);
-    cv.h = __floats2half2_rn(x0 - r.x, x1 - r.y);
-    lo = cv.u;
+    const __half2 h0 = __floats2half2_rn(x0, x1);
+    __builtin_memcpy(&hi, &h0, sizeof(hi));
+    const float2 r = __half22float2(h0);
+    const __half2 h1 = __floats2half2_rn(x0 - r.x, x1 - r.y);
+    __builtin_memcpy(&lo, &h1, sizeof(lo));
 }
 // four consecutive elements of an f16 hi / lo row from a float4 x scale (an 8-byte store each)
 __device__ __forceinline__ void gtc_split_store4(uint16_t* hi, uint16_t* lo, float4 v, float scale) {
@@ -394,20 +393,21 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
 #pragma unroll
         for (int t = 0; t < GCH; ++t) {
             const float gt = __shfl_sync(0xffffffffu, gam, t);
-            const float p = (i <= t ? expf(gt - gam) * sqk[t * GTP + i] : 0.0f) * 256.0f;
+            const float p = (i <= t ? expf(fminf(fmaxf(gt - gam, -80.0f), 20.0f)) * sqk[t * GTP + i] : 0.0f) * 256.0f;
             const __half hi = __float2half_rn(p);
             Ph[t * GCH + i] = __half_as_ushort(hi);
             Pl[t * GCH + i] = __half_as_ushort(__float2half_rn(p - __half2float(hi)));
         }
         const float gL = __shfl_sync(0xffffffffu, gam, GCH - 1);
-        sc[((int64_t) ch * HV + vh) * GCH + i] = make_float4(b, expf(gam), expf(gL - gam), gam);
+        sc[((int64_t) ch * HV + vh) * GCH + i] = make_float4(
+            b, expf(fminf(fmaxf(gam, -80.0f), 20.0f)), expf(fminf(fmaxf(gL - gam, -80.0f), 20.0f)), gam);
         return;
     }
     float* a = sa + j * GCH * GTP;
 #pragma unroll
     for (int t = 0; t < GCH; ++t) {
         const float gt = __shfl_sync(0xffffffffu, gam, t), bt = __shfl_sync(0xffffffffu, b, t);
-        a[t * GTP + i] = i < t ? bt * expf(gt - gam) * skk[t * GTP + i] : (i == t ? 1.0f : 0.0f);
+        a[t * GTP + i] = i < t ? bt * expf(fminf(fmaxf(gt - gam, -80.0f), 20.0f)) * skk[t * GTP + i] : (i == t ? 1.0f : 0.0f);
     }
     __syncwarp();
     // T = (I + A)^-1 by forward substitution, row by row: T[t][i] = -sum_{k < t} A[t][k] T[k][i] over the finished
@@ -515,6 +515,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         }
         if (parts & 2) {
             constexpr int VP_STRIDE = S / NTL / 4;
+            static_assert(VP_STRIDE > 0 && (VP_STRIDE & (VP_STRIDE - 1)) == 0, "gdn_tc.cuh: VP_STRIDE must be power of two");
 #pragma unroll
             for (int m = 0; m < GCH * VP_STRIDE / NT; ++m) {
                 const int p = tid + NT * m, t = p / VP_STRIDE, r = (p & (VP_STRIDE - 1)) << 2;

@@ -36,6 +36,7 @@ public:
     // dst (device) <- bytes from src (host, any kind of memory); src is free to change when this returns
     cudaError_t h2d(void* dst, const void* src, size_t bytes, cudaStream_t s) {
         if (bytes == 0) return cudaSuccess;
+        if (dst == nullptr || src == nullptr) return cudaErrorInvalidValue;
         void* stage = acquire(bytes);
         if (stage == nullptr) return direct(dst, src, bytes, s);
         std::memcpy(stage, src, bytes);
@@ -60,8 +61,8 @@ public:
     }
 
     cudaError_t submit(void* dst, const void* stage, size_t bytes, cudaStream_t s) {
-        Slot* sl = acquired_;
-        acquired_ = nullptr;
+        Slot* sl = (acquired_ != nullptr && stage == acquired_->p) ? acquired_ : nullptr;
+        if (sl != nullptr) acquired_ = nullptr;
         cudaError_t e = cudaMemcpyAsync(dst, stage, bytes, cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) {
             // A failed runtime call can surface earlier asynchronous errors.
@@ -93,6 +94,7 @@ public:
     // dst (pageable host) <- device bytes; the stream is drained and the bytes are in dst on return
     cudaError_t d2h_sync(void* dst, const void* src, size_t bytes, cudaStream_t s) {
         if (bytes == 0) return cudaSuccess;
+        if (dst == nullptr || src == nullptr) return cudaErrorInvalidValue;
         void* stage = acquire(bytes);
         Slot* sl = stage != nullptr ? acquired_ : nullptr;
         if (sl != nullptr) {
@@ -170,9 +172,9 @@ private:
     }
     static bool free_slot(Slot& sl) {
         if (!sl.p) return true;
-        sl.cap = 0;
         if (cudaFreeHost(sl.p) != cudaSuccess) { cudaGetLastError(); return false; }
         sl.p = nullptr;
+        sl.cap = 0;
         return true;
     }
     static bool ensure_slot(Slot& sl, size_t bytes) {
@@ -215,7 +217,7 @@ private:
     }
     static bool pageable_forced() noexcept {
         const char* e = std::getenv("STRATA_TEST_PAGEABLE");
-        return e != nullptr && e[0] == '1';
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
     }
     Slot slots_[kSlots];
     Slot* acquired_ = nullptr;

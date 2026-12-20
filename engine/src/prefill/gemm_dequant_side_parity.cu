@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -83,15 +84,14 @@ int main() {
         !ok(cudaMalloc((void**) &Y[1], (size_t) T * max_n * 4 * ws.size()), "Y1"))
         return 1;
     fill_f16<<<(unsigned) ((T * max_k + 255) / 256), 256, 0, st>>>((__half*) X, T * max_k, 17u, 2.0f);
-    cudaMemset(busy, 0, (size_t) busy_n * 4);
-    if (!ok(cudaStreamSynchronize(st), "fill")) return 1;
+    if (!ok(cudaMemset(busy, 0, (size_t) busy_n * 4), "busy memset") || !ok(cudaStreamSynchronize(st), "fill")) return 1;
 
     int bad = 0;
     for (int busy_iters : {0, 20000}) {
         for (int side = 0; side < 2; ++side) {
             std::string e2;
             if (!gemm.set_dequant_side(side ? scratch2 : nullptr, e2)) { std::printf("FAIL: set_dequant_side: %s\n", e2.c_str()); return 1; }
-            cudaMemset(Y[side], 0xff, (size_t) T * max_n * 4 * ws.size());
+            if (!ok(cudaMemset(Y[side], 0xff, (size_t) T * max_n * 4 * ws.size()), "Y memset")) return 1;
             for (int round = 0; round < 3; ++round)   // the scratch parity of the second round differs from the first
                 for (size_t i = 0; i < ws.size(); ++i) {
                     if (busy_iters) spin<<<(unsigned) ((busy_n + 255) / 256), 256, 0, st>>>(busy, busy_n, busy_iters);
@@ -100,8 +100,9 @@ int main() {
             if (!ok(cudaStreamSynchronize(st), "run") || !ok(cudaDeviceSynchronize(), "device")) return 1;
         }
         std::vector<uint8_t> a((size_t) T * max_n * 4 * ws.size()), b(a.size());
-        cudaMemcpy(a.data(), Y[0], a.size(), cudaMemcpyDeviceToHost);
-        cudaMemcpy(b.data(), Y[1], b.size(), cudaMemcpyDeviceToHost);
+        if (!ok(cudaMemcpy(a.data(), Y[0], a.size(), cudaMemcpyDeviceToHost), "download Y0") ||
+            !ok(cudaMemcpy(b.data(), Y[1], b.size(), cudaMemcpyDeviceToHost), "download Y1"))
+            return 1;
         for (size_t i = 0; i < ws.size(); ++i) {
             // the written part of the output: T rows of N floats at stride max_n
             long long diff = 0;
@@ -115,7 +116,11 @@ int main() {
             if (diff) ++bad;
         }
     }
-    gemm.set_dequant_side(nullptr, err);
+    if (!gemm.set_dequant_side(nullptr, err)) { std::printf("FAIL: reset set_dequant_side: %s\n", err.c_str()); ++bad; }
+    (void) cudaFree(X); (void) cudaFree(busy); (void) cudaFree(Y[0]); (void) cudaFree(Y[1]);
+    for (Weight& w : ws) (void) cudaFree(w.dev);
+    (void) cudaFree(scratch2);
+    (void) cudaStreamDestroy(st);
     std::printf("gemm_dequant_side_parity: %s\n", bad ? "FAILED" : "OK");
     return bad ? 1 : 0;
 }

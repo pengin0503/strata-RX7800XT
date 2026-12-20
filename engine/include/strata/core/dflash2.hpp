@@ -23,7 +23,9 @@
 #include <cuda_runtime.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <functional>
 #include <memory>
 #include <string>
@@ -58,7 +60,7 @@ public:
     /// copied over once, so the drafter can sit on the first stage's card.
     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device = -1);
     /// STRATA_DF2_HEAD=native (CUDA / HIP): bind() ignores the vocabulary file and runs the draft head on the target's whole head (no pruned copy).
-    static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && e[0] == 'n'; }
+    static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && std::string_view(e) == "native"; }
     /// STRATA_DF2_HEAD_SCREEN_2BIT=1 (pruned 95K 2-bit screen) or 2 (reuse NativeHead 248K 2-bit screen, 0 extra weight VRAM).
     static int head_screen_2bit_mode() {
         const char* e = std::getenv("STRATA_DF2_HEAD_SCREEN_2BIT");
@@ -97,7 +99,10 @@ public:
     float* defer_rows(int64_t pos0, int n, std::string& err);
     bool has_deferred() const { return dpend_hi_ > dpend_lo_; }
     int64_t deferred_hi() const { return dpend_hi_; }
-    const float* deferred_row(int64_t pos) const { return dpend_ + (size_t) (pos % kRing2048) * (size_t) (taps_.size() * (size_t) N_); }
+    const float* deferred_row(int64_t pos) const {
+        if (!dpend_ || pos < dpend_lo_ || pos >= dpend_hi_ || pos < 0 || N_ <= 0) return nullptr;
+        return dpend_ + static_cast<std::size_t>(pos % kRing2048) * (taps_.size() * static_cast<std::size_t>(N_));
+    }
     /// Replays the held rows below `upto` (at most the last 2047 of them) into the ring and drops them from the run (rows from `upto` on stay held).
     bool catch_up(int64_t upto, std::string& err);
     void clear_deferred() { dpend_lo_ = dpend_hi_ = 0; }
@@ -191,7 +196,11 @@ private:
     struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     const Tensor& find(const std::string& name) const;
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
-    const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
+    const float* f32(const std::string& name) const {
+        const Tensor& t = find(name);
+        if (!blob_ || t.dtype != "f32" || (t.off % alignof(float)) != 0) return nullptr;
+        return reinterpret_cast<const float*>(blob_ + t.off);
+    }
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);

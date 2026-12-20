@@ -315,9 +315,13 @@ void nemochonk_rope_neox_1m_gfx1101(
   const uint32_t head_idx = linear_pair / half_dim;
   const uint32_t pair_idx = linear_pair - head_idx * half_dim;
 
-  const uint32_t raw_pos = (positions != nullptr) ? positions[tok] : (base_pos + tok);
+  const uint64_t raw_pos = (positions != nullptr)
+                               ? static_cast<uint64_t>(positions[tok])
+                               : (static_cast<uint64_t>(base_pos) + static_cast<uint64_t>(tok));
   const uint32_t clamped_pos =
-      (raw_pos <= kMaxPositionEmbeddings) ? raw_pos : kMaxPositionEmbeddings;
+      (raw_pos <= static_cast<uint64_t>(kMaxPositionEmbeddings))
+          ? static_cast<uint32_t>(raw_pos)
+          : kMaxPositionEmbeddings;
 
   const double theta_d =
       (isfinite(theta) && theta > 1.0f) ? static_cast<double>(theta) : static_cast<double>(kRopeTheta);

@@ -3,6 +3,8 @@
 // file-cache credit (portable C++17 header, testable on any OS with synthetic fixture directories).
 #pragma once
 
+#include <limits>
+#include <cerrno>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -36,9 +38,11 @@ inline bool read_u64_file(const std::string& path, uint64_t& out) {
         out = kUnlimited;
         return true;
     }
+    if (tok.empty() || tok[0] < '0' || tok[0] > '9') return false;
+    errno = 0;
     char* end = nullptr;
     const unsigned long long v = std::strtoull(tok.c_str(), &end, 10);
-    if (end == tok.c_str() || *end != '\0') return false;
+    if (errno != 0 || end == tok.c_str() || *end != '\0') return false;
     out = (v >= kMaxSaneLimit) ? kUnlimited : static_cast<uint64_t>(v);
     return true;
 }
@@ -60,15 +64,20 @@ inline uint64_t reclaimable_from_stat(const std::string& stat_path, bool v2) {
         } else {
             if (key == "total_inactive_file") { inactive_file = val; saw_total_inactive = true; }
             else if (key == "inactive_file" && !saw_total_inactive) inactive_file = val;
-            else if (key == "total_mapped_file" || key == "mapped_file") file_mapped = std::max(file_mapped, val);
-            else if (key == "total_dirty" || key == "dirty") file_dirty = std::max(file_dirty, val);
-            else if (key == "total_writeback" || key == "writeback") file_writeback = std::max(file_writeback, val);
+            else if (key == "total_mapped_file" || key == "mapped_file") file_mapped = (std::max)(file_mapped, val);
+            else if (key == "total_dirty" || key == "dirty") file_dirty = (std::max)(file_dirty, val);
+            else if (key == "total_writeback" || key == "writeback") file_writeback = (std::max)(file_writeback, val);
         }
     }
+    const auto sat_add = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        return a > (std::numeric_limits<uint64_t>::max)() - b
+                   ? (std::numeric_limits<uint64_t>::max)()
+                   : a + b;
+    };
     // Conservative credit: clean unmapped inactive file cache (plus active_file when unmapped on v2) that the kernel
     // reclaims before invoking OOM.
-    const uint64_t gross = v2 ? (inactive_file + active_file) : inactive_file;
-    const uint64_t held = file_mapped + file_dirty + file_writeback;
+    const uint64_t gross = v2 ? sat_add(inactive_file, active_file) : inactive_file;
+    const uint64_t held = sat_add(sat_add(file_mapped, file_dirty), file_writeback);
     return gross > held ? (gross - held) : 0;
 }
 
@@ -90,18 +99,18 @@ inline void tighten_dir(const std::string& dir, bool v2, CgroupRoom& room) {
     const std::string lim_file = dir + (v2 ? "/memory.max" : "/memory.limit_in_bytes");
     uint64_t lim = kUnlimited;
     if (!read_u64_file(lim_file, lim) || lim == kUnlimited || lim == 0) return;
-    room.limit_bytes = std::min(room.limit_bytes, lim);
+    room.limit_bytes = (std::min)(room.limit_bytes, lim);
 
     const std::string cur_file = dir + (v2 ? "/memory.current" : "/memory.usage_in_bytes");
     uint64_t cur = 0;
     if (!read_u64_file(cur_file, cur)) {
-        room.available_bytes = std::min(room.available_bytes, lim);
+        room.available_bytes = (std::min)(room.available_bytes, lim);
         return;
     }
     const uint64_t reclaimable = reclaimable_from_stat(dir + "/memory.stat", v2);
     const uint64_t eff_used = cur > reclaimable ? (cur - reclaimable) : 0;
     const uint64_t avail = lim > eff_used ? (lim - eff_used) : 0;
-    room.available_bytes = std::min(room.available_bytes, avail);
+    room.available_bytes = (std::min)(room.available_bytes, avail);
 }
 
 }  // namespace detail
@@ -186,7 +195,9 @@ inline bool in_cgroup_memory_limit(uint64_t host_total_bytes = 0,
 
 /// Converts a GiB figure to exact bytes using 2^30 (fixing decimal 1e9 under-allocation).
 constexpr uint64_t gib_to_bytes(double gib) noexcept {
-    return gib > 0.0 ? static_cast<uint64_t>(gib * static_cast<double>(kGiB)) : 0ULL;
+    if (!(gib > 0.0)) return 0ULL;
+    if (gib >= static_cast<double>(uint64_t{1} << 34)) return kUnlimited;
+    return static_cast<uint64_t>(gib * static_cast<double>(kGiB));
 }
 
 }  // namespace strata::platform::cgroup_mem

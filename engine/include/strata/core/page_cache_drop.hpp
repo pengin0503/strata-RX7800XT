@@ -20,11 +20,13 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -47,7 +49,7 @@ namespace page_cache_drop {
 /// STRATA_NO_ARENA_CACHE_DROP: anything but empty or 0 turns the give-back off.
 inline bool off_by_env() {
     const char* e = std::getenv("STRATA_NO_ARENA_CACHE_DROP");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
+    return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
 }
 
 /// Whether the engine gives the cache back: Linux, the device class set the flag, the switch is not set.
@@ -69,8 +71,9 @@ inline std::atomic<uint64_t>& advised_bytes() {
 /// is empty, the descriptor is not valid or the kernel refused; never an error for the caller.
 inline bool drop_range(int fd, uint64_t off, uint64_t len) {
 #if defined(__linux__)
-    if (fd < 0 || len == 0) return false;
-    if (::posix_fadvise(fd, (off_t) off, (off_t) len, POSIX_FADV_DONTNEED) != 0) return false;
+    const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
+    if (fd < 0 || len == 0 || off > max_off || len > max_off) return false;
+    if (::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(len), POSIX_FADV_DONTNEED) != 0) return false;
     advised_bytes().fetch_add(len, std::memory_order_relaxed);
     return true;
 #else
@@ -97,6 +100,7 @@ inline bool drop_file(const std::string& path) {
 /// One value of /proc/meminfo in bytes ("Cached", "MemFree" ...); 0 where it cannot be read.
 inline uint64_t meminfo_bytes(const char* key) {
 #if defined(__linux__)
+    if (key == nullptr || key[0] == '\0') return 0;
     std::FILE* f = std::fopen("/proc/meminfo", "r");
     if (f == nullptr) return 0;
     char line[256];
@@ -104,7 +108,13 @@ inline uint64_t meminfo_bytes(const char* key) {
     uint64_t v = 0;
     while (std::fgets(line, sizeof line, f) != nullptr) {
         if (std::strncmp(line, key, n) == 0 && line[n] == ':') {
-            v = (uint64_t) std::strtoull(line + n + 1, nullptr, 10) * 1024ull;
+            char* end = nullptr;
+            errno = 0;
+            const unsigned long long kib = std::strtoull(line + n + 1, &end, 10);
+            if (errno == 0 && end != line + n + 1 &&
+                kib <= (std::numeric_limits<uint64_t>::max)() / 1024ull) {
+                v = static_cast<uint64_t>(kib) * 1024ull;
+            }
             break;
         }
     }

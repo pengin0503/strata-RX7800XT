@@ -15,7 +15,9 @@ namespace strata::prefill {
 
 /// Tokens the FP16 expert buffers (Xs, Hh) hold for a chunk of `chunk` tokens.  `fused_layout`: prefill.cpp's fused_layout(chunk); `stream_floor` = stream_all_min().
 constexpr int64_t fp16_buf_tokens(int64_t chunk, bool fused_layout, int64_t stream_floor) {
-    return fused_layout ? std::min<int64_t>(chunk, stream_floor - 1) : chunk;
+    const int64_t c = chunk > 0 ? chunk : 0;
+    const int64_t cap = stream_floor > 0 ? stream_floor - 1 : 0;
+    return fused_layout ? (std::min)(c, cap) : c;
 }
 
 }  // namespace strata::prefill

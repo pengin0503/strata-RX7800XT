@@ -142,7 +142,7 @@ inline PolicyStatus validate_linear_only_topology(VerifyTopology topology,
 /// `conf <= 0`: full `cap`. Non-finite or out-of-range probabilities are clamped to [0, 1].
 inline int df2_window(const float* probs, int cap, double conf) noexcept {
     if (cap <= 1) return 1;
-    if (conf <= 0.0 || probs == nullptr) return cap;
+    if (!(conf > 0.0) || probs == nullptr) return cap;
     int t = 1;
     double chain = 1.0;
     while (t < cap) {
@@ -176,6 +176,9 @@ inline void pava_nondecreasing(const double* val, const double* wt, int n, doubl
     double blk_w[kStackCap] = {};
     int blk_c[kStackCap] = {};
     int nb = 0;
+    for (int i = lim; i < n; ++i) {
+        out[i] = std::isfinite(val[i]) ? val[i] : 0.0;
+    }
     for (int i = 0; i < lim; ++i) {
         double v = std::isfinite(val[i]) ? val[i] : 0.0;
         double w = (std::isfinite(wt[i]) && wt[i] > 0.0) ? wt[i] : 1.0;
@@ -274,7 +277,7 @@ public:
     explicit OnlineDraftPolicy(OnlinePolicyConfig cfg = OnlinePolicyConfig{}) noexcept
         : cfg_(cfg),
           max_t_(std::clamp(cfg.max_t, 1, kMaxT)),
-          margin_(cfg.margin) {
+          margin_((std::isfinite(cfg.margin) && cfg.margin >= 0.0) ? cfg.margin : 0.0) {
         if (cfg_.cost_aware_off) {
             mode_ = Mode::kOff;
         } else if (cfg_.cost_aware_always) {
@@ -453,7 +456,7 @@ public:
                     ? (1.0 - kTokAlpha) * df2_tok_[static_cast<std::size_t>(t)] + kTokAlpha * got
                     : got;
             df2_n_[static_cast<std::size_t>(t)] += 1.0;
-        } else if (draft_steps != 0) {
+        } else if (d_steps != 0) {
             const double got = static_cast<double>(acc) + 1.0;
             mtp_tok_[static_cast<std::size_t>(t)] =
                 mtp_n_[static_cast<std::size_t>(t)] > 0.0
@@ -728,15 +731,16 @@ private:
         const double ds = static_cast<double>((std::max)(0, draft_steps));
         double w = 1.0;
         double sample_ms = round_ms;
-        if (cost_aware() && cost_n_[b][ti] >= kProbes && round_ms > 3.0 * cost_[b][ti]) {
+        if (cost_aware() && cost_n_[b][ti] >= kProbes && cost_[b][ti] > 0.0 &&
+            (round_ms / cost_[b][ti]) > 3.0) {
             w = 0.1;
         } else if (draft_steps == 1 && mode_ != Mode::kOff) {
             const MonoCycleModel& m = mono_[b];
-            if (cost_n_[b][ti] >= 2.0 && round_ms > 2.5 * cost_[b][ti]) {
+            if (cost_n_[b][ti] >= 2.0 && cost_[b][ti] > 0.0 && (round_ms / cost_[b][ti]) > 2.5) {
                 w = 0.1;
             } else if (cost_n_[b][ti] <= 0.0 && m.n >= 2.0) {
                 const double pred = m.t_base + m.t_draft + verify_phi(t) * m.t_verify;
-                if (pred > 0.0 && round_ms > 2.5 * pred) {
+                if (pred > 0.0 && std::isfinite(pred) && (round_ms / pred) > 2.5) {
                     // First-use HIPGraph capture spike on a newly visited block width:
                     // clamp initial seed near prediction to avoid poisoning the width.
                     sample_ms = 1.35 * pred;
@@ -966,7 +970,9 @@ public:
 
     explicit RequestDrafterBandit(bool enabled = false, double second_margin = 0.99,
                                   int min_tokens = kMinTokens) noexcept
-        : enabled_(enabled), second_margin_(second_margin), min_tokens_(min_tokens) {}
+        : enabled_(enabled),
+          second_margin_((std::isfinite(second_margin) && second_margin > 0.0) ? second_margin : 0.99),
+          min_tokens_((std::max)(1, min_tokens)) {}
 
     bool enabled() const noexcept { return enabled_; }
     void set_enabled(bool on) noexcept { enabled_ = on; }
@@ -1022,6 +1028,7 @@ public:
             return;
         }
         const double speed = static_cast<double>(committed) / (decode_ms / 1000.0);
+        if (!std::isfinite(speed) || speed <= 0.0) return;
         auto it = cells_.find(kind);
         if (it == cells_.end()) {
             if (cells_.size() >= kMaxCells) return;
@@ -1036,6 +1043,7 @@ public:
     }
 
     double tps(std::uint64_t kind, std::int64_t pos, Arm arm) const noexcept {
+        if (static_cast<int>(arm) < 0 || static_cast<int>(arm) >= kArms) return 0.0;
         auto it = cells_.find(kind);
         if (it == cells_.end()) return 0.0;
         return it->second.b[static_cast<std::size_t>(depth_bucket(pos))].tps[arm];

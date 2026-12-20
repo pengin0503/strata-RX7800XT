@@ -62,8 +62,8 @@ struct Eagle3TreeConfig {
         if (swift_tree_spec_enabled()) {
             const std::size_t cap = swift_tree_max_nodes(base.max_nodes);
             base.max_nodes = std::min(base.max_nodes, cap);
-            if (base.max_nodes == 0u) base.max_nodes = 1u;
         }
+        if (base.max_nodes == 0u) base.max_nodes = 1u;
         if (base.max_nodes > kEagle3MaxTreeNodes) base.max_nodes = kEagle3MaxTreeNodes;
         return base;
     }
@@ -161,7 +161,8 @@ struct TreeAttentionTopology {
 
     std::vector<std::int32_t> path_to_root(std::size_t node_idx) const {
         std::vector<std::int32_t> path;
-        if (node_idx >= parent_idx.size()) return path;
+        if (node_idx >= parent_idx.size() ||
+            node_idx > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) return path;
         std::int32_t curr = static_cast<std::int32_t>(node_idx);
         for (std::size_t guard = 0;
              curr >= 0 && static_cast<std::size_t>(curr) < parent_idx.size() && guard <= parent_idx.size();
@@ -287,7 +288,7 @@ public:
                 valid_dedup.clear();
                 for (const DraftCandidate& cand : raw) {
                     ++result.stats.candidates_evaluated;
-                    if (!std::isfinite(cand.log_prob)) {
+                    if (cand.token_id < 0 || !std::isfinite(cand.log_prob)) {
                         ++result.stats.pruned_invalid_logprob;
                         continue;
                     }
@@ -389,7 +390,15 @@ public:
             const std::size_t old_i = kept_indices[new_i];
             old_to_new[old_i] = static_cast<std::int32_t>(new_i);
             DraftTreeNode node = all_nodes[old_i];
-            node.parent_idx = (new_i == 0) ? -1 : old_to_new[static_cast<std::size_t>(node.parent_idx)];
+            if (new_i == 0) {
+                node.parent_idx = -1;
+            } else {
+                const std::int32_t mapped =
+                    (node.parent_idx >= 0 && static_cast<std::size_t>(node.parent_idx) < old_to_new.size())
+                        ? old_to_new[static_cast<std::size_t>(node.parent_idx)]
+                        : -1;
+                node.parent_idx = mapped;
+            }
             result.stats.max_reached_depth = std::max(result.stats.max_reached_depth, node.depth);
             result.nodes.push_back(node);
         }
@@ -485,7 +494,8 @@ inline TreeVerifyResult verify_tree_greedy_from_scores(
         std::int32_t best_id = -1;
         float best_val = -std::numeric_limits<float>::infinity();
         for (std::size_t v = 0; v < scores.size(); ++v) {
-            if (std::isfinite(scores[v]) && (best_id < 0 || scores[v] > best_val)) {
+            if (v <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) &&
+                std::isfinite(scores[v]) && (best_id < 0 || scores[v] > best_val)) {
                 best_val = scores[v];
                 best_id = static_cast<std::int32_t>(v);
             }
@@ -589,14 +599,18 @@ inline TreeVerifyResult verify_tree_lossless(
         const std::vector<double>& dist = residual;
         const double u_res = rng.next_uniform01() * (use_res ? res_sum : 1.0);
         double cdf = 0.0;
-        std::int32_t sampled_tok = static_cast<std::int32_t>(vocab_size - 1u);
+        std::int32_t last_positive_v = 0;
+        std::int32_t sampled_tok = -1;
         for (std::size_t v = 0; v < vocab_size; ++v) {
+            if (v > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) break;
+            if (dist[v] > 0.0) last_positive_v = static_cast<std::int32_t>(v);
             cdf += dist[v];
             if (u_res < cdf) {
                 sampled_tok = static_cast<std::int32_t>(v);
                 break;
             }
         }
+        if (sampled_tok < 0) sampled_tok = last_positive_v;
         result.bonus_token = sampled_tok;
         result.has_bonus_token = true;
         break;

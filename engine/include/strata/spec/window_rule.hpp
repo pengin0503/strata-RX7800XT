@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <climits>
+#include <cerrno>
 #include <algorithm>
 
 namespace strata::spec {
@@ -19,7 +21,7 @@ namespace strata::spec {
 /// them. Subtract those first, without adding to a near-limit position.
 inline constexpr int verify_room(int cap, int64_t pos, int64_t cells, int followup = 0) noexcept {
     if (cap <= 0 || pos < 0 || pos >= cells || followup < 0 || cells - pos <= followup) return 0;
-    return static_cast<int>(std::min<int64_t>(cap, cells - pos - followup));
+    return static_cast<int>((std::min<int64_t>)(cap, cells - pos - followup));
 }
 
 struct WindowRuleIn {
@@ -56,25 +58,44 @@ inline bool skip_draft_for_lookup(bool df2_active, int min_match, int lookup_k, 
 
 /// STRATA_DF2_LOOKUP_SKIP=N (match length in tokens; 0 = off).  `build_default`: what a build without the variable uses (Metal 8, others 0 until measured).
 inline int df2_lookup_skip_min(int build_default) {
-    static const int v = [build_default] {
+    struct EnvCache {
+        bool present = false;
+        int val = 0;
+    };
+    static const EnvCache cached = [] {
+        EnvCache r{};
         const char* e = std::getenv("STRATA_DF2_LOOKUP_SKIP");
-        return e != nullptr && e[0] != '\0' ? std::atoi(e) : build_default;
+        if (e == nullptr || e[0] == '\0') return r;
+        errno = 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(e, &end, 10);
+        if (end == e || *end != '\0' || errno == ERANGE || parsed < 0 || parsed > INT_MAX) return r;
+        r.present = true;
+        r.val = static_cast<int>(parsed);
+        return r;
     }();
-    return v;
+    return cached.present ? cached.val : build_default;
 }
 
 inline int choose_window(const WindowRuleIn& in) {
+    const int cap = (std::max)(1, in.cap);
     int T = in.start;
     if (cost_window_applies(in.use_mtp, in.spec_cost, in.df2_active, in.first_window)) {
-        T = std::clamp(in.chain_rows, 1, in.cap);
+        T = std::clamp(in.chain_rows, 1, cap);
     } else if (in.draft_on && in.spec_min_p > 0.0 && in.dprob != nullptr) {
         T = 1;
-        while (T < in.cap && in.dprob[T - 1] >= (float) in.spec_min_p) ++T;
+        while (T < cap && static_cast<double>(in.dprob[T - 1]) >= in.spec_min_p) ++T;
     }
     if (in.df2_active && in.draft_conf > 0.0 && in.dprob != nullptr) {   // DFlash2's own confidence: every draft so far holds
         T = 1;
         double chain = 1.0;
-        while (T < in.cap && (chain *= (double) in.dprob[T - 1]) >= in.draft_conf) ++T;
+        while (T < cap) {
+            const double raw_p = static_cast<double>(in.dprob[T - 1]);
+            const double p = std::isfinite(raw_p) ? std::clamp(raw_p, 0.0, 1.0) : 0.0;
+            chain *= p;
+            if (chain < in.draft_conf) break;
+            ++T;
+        }
     }
     return T;
 }

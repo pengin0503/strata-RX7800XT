@@ -96,15 +96,16 @@ public:
         b.reset();
     }
 
-    void start_async(const FileExpertSource* owner, size_t count, std::function<void()> fn) {
+    bool start_async(const FileExpertSource* owner, size_t count, std::function<void()> fn) {
         auto b = submit(count, std::move(fn));
-        if (!b) return;
+        if (!b) return false;
         std::lock_guard<std::mutex> lk(async_mu_);
         for (auto& kv : active_async_) {
-            if (kv.first == owner) { kv.second = std::move(b); return; }
+            if (kv.first == owner) { kv.second = std::move(b); return true; }
         }
         active_async_.emplace_back(owner, std::move(b));
         has_async_.store(true, std::memory_order_release);
+        return true;
     }
 
     bool wait_async(const FileExpertSource* owner) {
@@ -186,7 +187,10 @@ inline int cold_overlap_env() noexcept {
     const char* v = std::getenv("STRATA_COLD_OVERLAP");
     if (v == nullptr || v[0] == '\0') return -1;
     long parsed = 0;
-    return parse_env_long(v, parsed) ? (int) parsed : 0;
+    if (!parse_env_long(v, parsed)) return 0;
+    if (parsed < 0L) return 0;
+    if (parsed > 4L) return 4;
+    return (int) parsed;
 }
 
 inline bool fetch_pvm_enabled() noexcept {
@@ -386,9 +390,12 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
         int64_t cur = async_end_ns_.load(std::memory_order_relaxed);
         while (ns > cur && !async_end_ns_.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {}
     };
-    const size_t nt = direct ? std::min<size_t>(4, (async_todo_.size() + 15) / 16)
-                             : std::min<size_t>(async_todo_.size(), (size_t) std::max(1, fetch_threads_));
-    fetch_worker_pool().start_async(this, nt, std::move(work));
+    const size_t nt = direct ? (std::min<size_t>)(4, (async_todo_.size() + 15) / 16)
+                             : (std::min<size_t>)(async_todo_.size(), (size_t) (std::max)(1, fetch_threads_));
+    if (!fetch_worker_pool().start_async(this, nt, work)) {
+        // Pool shut down or worker spawn failed: run synchronously so stage_busy_ never deadlocks wait_landed.
+        work();
+    }
     return np;
 }
 
@@ -541,6 +548,7 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
         }
         for (int r = 0; r < 3; ++r) {
             const size_t k = (size_t) (3 * l + r);
+            if (k >= role_ptr_.size() || k >= role_bytes_.size() || role_ptr_[k] == nullptr || role_bytes_[k] == 0) continue;
             strata::platform::advise_willneed(role_ptr_[k] + (size_t) ((uint64_t) e * role_bytes_[k]), role_bytes_[k]);
         }
     }
@@ -600,7 +608,7 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
             for (const Fill& f : todo)
                 for (int r = 0; r < 3; ++r) {
                     const size_t i = (size_t) (3 * f.layer + r);
-                    if (role_bytes_[i] == 0) continue;
+                    if (i >= role_ptr_.size() || i >= role_bytes_.size() || role_ptr_[i] == nullptr || role_bytes_[i] == 0) continue;
                     ranges.push_back({(PVOID) (role_ptr_[i] + (size_t) ((uint64_t) f.e * role_bytes_[i])),
                                       (SIZE_T) role_bytes_[i]});
                 }
@@ -661,8 +669,9 @@ uint64_t FileExpertSource::expert_bytes() const {
 namespace {
 std::vector<wchar_t> win32_utf8_to_wide(const std::string& path) {
     const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-    std::vector<wchar_t> w((size_t) (wide > 0 ? wide : 1), L'\0');
-    if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), wide);
+    if (wide <= 0) return std::vector<wchar_t>(1, L'\0');
+    std::vector<wchar_t> w((size_t) wide, L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), wide) <= 0) w[0] = L'\0';
     return w;
 }
 
@@ -884,15 +893,17 @@ bool FileExpertSource::drop_mapping(std::string& why) {
         // copied into pinned host memory at load, the dense weights and the head into VRAM, the PLE table has its own
         // reader), so every shard goes: with one mapped, NTFS runs the unbuffered reads of that file one at a time
         if (unmapped_) { why = "already closed"; return true; }
+        bool all_ok = true;
         for (Map& m : maps_) {
             if (m.closed) continue;
-            if (m.base != nullptr && !UnmapViewOfFile((LPCVOID) m.base)) { why = "UnmapViewOfFile failed"; return false; }
+            if (m.base != nullptr && !UnmapViewOfFile((LPCVOID) m.base)) { all_ok = false; continue; }
             m.closed = true;   // m.base stays: the read offsets are taken from it
             if (m.mapping != nullptr) CloseHandle((HANDLE) m.mapping);
             m.mapping = nullptr;
             if (m.file != nullptr) CloseHandle((HANDLE) m.file);
             m.file = nullptr;
         }
+        if (!all_ok) { why = "UnmapViewOfFile failed"; return false; }
         unmapped_ = true;
         char note[160];
         std::snprintf(note, sizeof note, "%zu GGUF shard%s unmapped; every expert outside RAM and VRAM is read unbuffered",
@@ -960,11 +971,13 @@ uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, i
             if (!role_ptr_.empty()) {
                 for (int r = 0; r < 3; ++r) {
                     const size_t i = (size_t) (3 * l + r);
+                    if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
                     const uint64_t per = role_bytes_[i];
+                    if (role_ptr_[i] == nullptr || per == 0) continue;
+                    const int rf = role_file_[i];
+                    if (rf < 0 || (size_t) rf >= maps_.size() || maps_[(size_t) rf].closed || maps_[(size_t) rf].base == nullptr) continue;
                     const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * per);
-                    const size_t f = (size_t) role_file_[i];
-                    if (f >= maps_.size() || maps_[f].closed) continue;
-                    enqueue(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
+                    enqueue(p, per, maps_[(size_t) rf].fd, (uint64_t) (p - maps_[(size_t) rf].base));
                 }
             } else if (const uint8_t* b = mapped_blob(l, e)) {
                 enqueue(b, layer_blob_bytes_[(size_t) l], fd_, (uint64_t) (b - base_));
@@ -1007,10 +1020,12 @@ bool FileExpertSource::drop_mapping_verified(std::string& why) {
     if (layer_blob_bytes_.empty() || layer_blob_bytes_[0] == 0 || n_layers_ <= 0 || n_expert_ <= 0) return drop_mapping(why);
     std::vector<uint8_t> ref((size_t) layer_blob_bytes_[0]);
     if (!role_ptr_.empty()) {
+        if (role_ptr_.size() < 3 || role_bytes_.size() < 3) { why = "incomplete role metadata"; return false; }
         uint64_t at = 0;
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) r;
             const uint64_t per = role_bytes_[i];
+            if (role_ptr_[i] == nullptr || per > ref.size() - at) { why = "invalid role slice bounds"; return false; }
             std::memcpy(ref.data() + at, role_ptr_[i], (size_t) per);
             at += per;
         }
@@ -1047,10 +1062,12 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint8_t> ref((size_t) layer_blob_bytes_[0]);
     if (!role_ptr_.empty()) {
+        if (role_ptr_.size() < 3 || role_bytes_.size() < 3) { why = "incomplete role metadata"; return false; }
         uint64_t at = 0;
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) r;
             const uint64_t per = role_bytes_[i];
+            if (role_ptr_[i] == nullptr || per > ref.size() - at) { why = "invalid role slice bounds"; return false; }
             std::memcpy(ref.data() + at, role_ptr_[i], (size_t) per);
             at += per;
         }
@@ -1063,7 +1080,9 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
     // the view(s), the section(s) and the handle(s) all go (both experts.bin and GGUF shards in place).
     if (!maps_.empty()) {
         for (Map& m : maps_) {
-            if (!m.closed && m.base != nullptr) UnmapViewOfFile((LPCVOID) m.base);
+            if (!m.closed && m.base != nullptr && !UnmapViewOfFile((LPCVOID) m.base)) {
+                std::fprintf(stderr, "FileExpertSource: UnmapViewOfFile failed during startup unbuffered switch\n");
+            }
             m.closed = true;   // m.base stays for offset arithmetic until map_view remaps
             if (m.mapping != nullptr) CloseHandle((HANDLE) m.mapping);
             m.mapping = nullptr;
@@ -1071,7 +1090,9 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
             m.file = nullptr;
         }
     } else {
-        UnmapViewOfFile((LPCVOID) base_);
+        if (!UnmapViewOfFile((LPCVOID) base_)) {
+            std::fprintf(stderr, "FileExpertSource: UnmapViewOfFile failed during startup unbuffered switch\n");
+        }
         if (mapping_ != nullptr) CloseHandle((HANDLE) mapping_);
         mapping_ = nullptr;
         if (file_ != nullptr) CloseHandle((HANDLE) file_);
@@ -1138,8 +1159,15 @@ void FileExpertSource::release_startup_stage() {
     for (size_t i = 0; i < stage_ev_.size(); ++i) {
         if (i < stage_ev_live_.size() && stage_ev_live_[i] && stage_ev_[i] != nullptr) {
             const cudaError_t qrc = cudaEventQuery((cudaEvent_t) stage_ev_[i]);
-            if (qrc == cudaErrorNotReady) (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[i]);
-            if (qrc != cudaSuccess) (void) cudaGetLastError();
+            if (qrc == cudaErrorNotReady) {
+                const cudaError_t src = cudaEventSynchronize((cudaEvent_t) stage_ev_[i]);
+                if (src != cudaSuccess) {
+                    std::fprintf(stderr, "FileExpertSource: release_startup_stage event sync failed: %s\n", cudaGetErrorString(src));
+                    (void) cudaGetLastError();
+                }
+            } else if (qrc != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
             stage_ev_live_[i] = 0;
         }
     }

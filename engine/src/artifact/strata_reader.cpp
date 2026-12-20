@@ -187,7 +187,13 @@ std::unique_ptr<ManifestIndex> build_manifest_index(const std::string& json) {
                         if (ec == std::errc() && ptr == json.data() + e) {
                             ent.is_uint = true;
                             ent.uint_val = val;
+                        } else if (ec == std::errc::result_out_of_range) {
+                            ent.is_uint = true;
+                            ent.uint_val = UINT64_MAX;
                         }
+                    } else {
+                        ent.is_uint = true;
+                        ent.uint_val = UINT64_MAX;
                     }
                 }
                 i = e;
@@ -460,6 +466,11 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
     // Release compressed Section 0 before sizing the expert directory.
     std::unique_ptr<ManifestIndex> manifest_idx;
     if (hdr_.sections[0].byte_length) {
+        if (hdr_.sections[0].byte_length > kMaxManifestBytes + STRATA_PAGE_SIZE_16K) {
+            err = "Section 0 compressed manifest exceeds size limit";
+            close();
+            return false;
+        }
         std::vector<uint8_t> s0;
         if (!read_section(0, s0, err)) {
             close();

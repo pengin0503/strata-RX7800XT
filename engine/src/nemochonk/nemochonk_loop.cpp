@@ -29,8 +29,9 @@ std::vector<float> compute_rms_norm_f32(std::span<const float> x,
     const double dv = std::isfinite(v) ? static_cast<double>(v) : 0.0;
     sum_sq += dv * dv;
   }
+  const double safe_eps = (std::isfinite(rms_eps) && rms_eps > 0.0f) ? static_cast<double>(rms_eps) : 1.0e-5;
   const double mean_sq = sum_sq / static_cast<double>(x.size());
-  const double inv_rms = 1.0 / std::sqrt(mean_sq + static_cast<double>(rms_eps));
+  const double inv_rms = 1.0 / std::sqrt(mean_sq + safe_eps);
   for (size_t i = 0; i < x.size(); ++i) {
     const double xv = std::isfinite(x[i]) ? static_cast<double>(x[i]) : 0.0;
     const double wv = (i < weight.size() && std::isfinite(weight[i]))
@@ -45,21 +46,23 @@ std::vector<float> compute_softmax_probs_f32(std::span<const float> logits, floa
   std::vector<float> probs(logits.size(), 0.0f);
   if (logits.empty()) return probs;
 
-  const float eff_temp = (std::isfinite(temperature) && temperature > 0.0f) ? temperature : 1.0f;
-  const float inv_temp = 1.0f / eff_temp;
-  float max_scaled = -std::numeric_limits<float>::infinity();
+  const double eff_temp = (std::isfinite(temperature) && temperature > 0.0f)
+                              ? static_cast<double>(temperature)
+                              : 1.0;
+  const double inv_temp = 1.0 / eff_temp;
+  double max_logit = -std::numeric_limits<double>::infinity();
   for (float v : logits) {
-    if (std::isfinite(v)) {
-      const float s = v * inv_temp;
-      if (s > max_scaled) max_scaled = s;
+    if (std::isfinite(v) && static_cast<double>(v) > max_logit) {
+      max_logit = static_cast<double>(v);
     }
   }
-  if (!std::isfinite(max_scaled)) return probs;
+  if (!std::isfinite(max_logit)) return probs;
 
   double sum_exp = 0.0;
   for (size_t i = 0; i < logits.size(); ++i) {
     if (std::isfinite(logits[i])) {
-      const double e = std::exp(static_cast<double>(logits[i] * inv_temp - max_scaled));
+      const double scaled = (static_cast<double>(logits[i]) - max_logit) * inv_temp;
+      const double e = (scaled < -700.0) ? 0.0 : std::exp(scaled);
       probs[i] = static_cast<float>(e);
       sum_exp += e;
     }
@@ -133,15 +136,44 @@ TokenId default_sample_token(std::span<const float> logits, const SamplingConfig
   const bool apply_top_p =
       std::isfinite(sampling.top_p) && sampling.top_p > 0.0f && sampling.top_p < 1.0f;
 
-  double cum_prob = 0.0;
+  size_t keep_count = 0U;
+  double filtered_mass = 0.0;
   for (size_t i = 0; i < candidates.size(); ++i) {
     if (candidates[i].first < min_p_thresh && i > 0U) break;
-    cum_prob += static_cast<double>(candidates[i].first);
-    if (!apply_top_p || cum_prob >= static_cast<double>(sampling.top_p)) {
-      return candidates.front().second;
+    filtered_mass += static_cast<double>(candidates[i].first);
+    keep_count = i + 1U;
+    if (apply_top_p && filtered_mass >= static_cast<double>(sampling.top_p)) {
+      break;
     }
   }
-  return candidates.front().second;
+  if (keep_count <= 1U || filtered_mass <= 0.0) {
+    return candidates.front().second;
+  }
+
+  // Deterministic seeded multinomial draw over the filtered [0..keep_count) nucleus.
+  uint64_t h = 0x9E3779B97F4A7C15ULL;
+  auto mix64 = [&](uint64_t x) {
+    h ^= x + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+  };
+  mix64(static_cast<uint64_t>(logits.size()));
+  for (size_t i = 0; i < std::min<size_t>(keep_count, 8U); ++i) {
+    uint32_t bits = 0U;
+    std::memcpy(&bits, &candidates[i].first, sizeof(bits));
+    mix64((static_cast<uint64_t>(candidates[i].second) << 32U) | bits);
+  }
+  h ^= (h >> 30U);
+  h *= 0xBF58476D1CE4E5B9ULL;
+  h ^= (h >> 27U);
+  h *= 0x94D049BB133111EBULL;
+  h ^= (h >> 31U);
+  const double u = static_cast<double>(h >> 11U) * (1.0 / 9007199254740992.0);
+  const double target = u * filtered_mass;
+  double acc = 0.0;
+  for (size_t i = 0; i < keep_count; ++i) {
+    acc += static_cast<double>(candidates[i].first);
+    if (target < acc) return candidates[i].second;
+  }
+  return candidates[keep_count - 1U].second;
 }
 
 // ============================================================================
@@ -1008,8 +1040,15 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
         has_corr_token = true;
       }
 
+      uint32_t emitted_accepted = 0U;
+      for (uint32_t i = 0; i < accepted; ++i) {
+        emit_token(drafts[i], &stopped);
+        ++emitted_accepted;
+        if (stopped) break;
+      }
+
       uint32_t rolled_back = 0;
-      if (!session.checkpoint().finalize_speculative_verify(accepted, &rolled_back)) {
+      if (!session.checkpoint().finalize_speculative_verify(emitted_accepted, &rolled_back)) {
         return fail("HybridStateCheckpoint::finalize_speculative_verify failed.");
       }
       result.mtp_total_rolled_back += rolled_back;
@@ -1023,7 +1062,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
       // Per-token SnapshotPrefixCache MTP rollback on partial/full draft rejection.
       if (snap_enabled) {
         if (rolled_back > 0U) {
-          const size_t committed_len = pre_verify_snap_len + 1U + static_cast<size_t>(accepted);
+          const size_t committed_len = pre_verify_snap_len + 1U + static_cast<size_t>(emitted_accepted);
           snap_token_seq.resize(committed_len);
           const size_t kept_kv_blocks = std::max<size_t>(
               pre_verify_kv_blocks,
@@ -1044,7 +1083,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
       }
 
       // Phase 6/7 live wiring: HiSparseHostKvPool append + 2-level sparse retrieval + MALL.
-      const uint32_t committed_tokens = 1U + accepted;
+      const uint32_t committed_tokens = 1U + emitted_accepted;
       if (cfg.enable_hisparse_kv && hisparse_kv_pool_ && hisparse_kv_pool_->is_valid()) {
         (void)hisparse_kv_pool_->append_bulk_rows(committed_tokens,
                                                   /*promote_tail_local_window=*/true);
@@ -1057,11 +1096,6 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
 
       session.mtp_controller().observe(actual_k, accepted);
       normal_steps_since_disable = 0;
-
-      for (uint32_t i = 0; i < accepted; ++i) {
-        emit_token(drafts[i], &stopped);
-        if (stopped) break;
-      }
 
       if (!stopped && has_corr_token) {
         emit_token(corr_token, &stopped);

@@ -32,9 +32,10 @@ public:
     // Owner drains the stream before release, as for its other events.
     template<class Destroy>
     void release(Destroy destroy) {
-        if (event_) destroy(event_);
+        Event ev = event_;
         event_ = Event{};
         drained();
+        if (ev) destroy(ev);
     }
 
 private:

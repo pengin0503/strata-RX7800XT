@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -242,10 +243,10 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
                        bool with_rope) {
     clamp_layer_range(g, layer_lo, layer_hi);
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t I = (std::max<int64_t>)(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
-    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
-    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
+    const int64_t q_n = (std::max<int64_t>)(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
+    const int64_t gdn_n = (std::max<int64_t>)((layer_hi - layer_lo) - (std::max<int64_t>)(q_hi - q_lo, 0), 0);
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
@@ -264,9 +265,13 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     clamp_layer_range(g, layer_lo, layer_hi);
     uint8_t* p = (uint8_t*) base;
     uint64_t used = 0;
-    auto take = [&](uint64_t bytes) {
+    bool arena_overflow = false;
+    auto take = [&](uint64_t bytes) -> uint8_t* {
+        if (bytes > UINT64_MAX - used) { arena_overflow = true; return p; }
         uint8_t* r = p + used;
-        used = align_up(used + bytes, SESSION_STATE_ALIGN);
+        const uint64_t sum = used + bytes;
+        if (sum > UINT64_MAX - (SESSION_STATE_ALIGN - 1)) { arena_overflow = true; return p; }
+        used = align_up(sum, SESSION_STATE_ALIGN);
         return r;
     };
 
@@ -274,13 +279,13 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t I = (std::max<int64_t>)(g.qsa_interval, 1);
     const int64_t q_n_range = layer_hi / I - layer_lo / I;
     s.qsa_ord0 = layer_lo / I;
     if (g.n_qsa_layers() > 0 && s.qsa_ord0 >= g.n_qsa_layers()) s.qsa_ord0 = g.n_qsa_layers() - 1;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+    s.qsa_alloc = (std::max<int64_t>)(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
     s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    s.gdn_alloc = (std::max<int64_t>)((layer_hi - layer_lo) - q_n_range, 0);
 
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
@@ -324,9 +329,20 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         static_cast<size_t>(strata::kernels::QsaTokenLayout(g.n_head).words) * sizeof(int32_t);
     s.dispatch.n_head = static_cast<size_t>(g.n_head);
     s.dispatch.qsa_interval = I;
-    s.dispatch.parts_bytes = static_cast<size_t>(k) * static_cast<size_t>(g.n_embd) * sizeof(float);
-    s.dispatch.residual_elems = static_cast<size_t>(g.hc) * static_cast<size_t>(g.n_embd);
-    s.dispatch.valid = true;
+    size_t parts_elems = 0, parts_bytes = 0, residual_elems = 0;
+    const bool dims_ok = !arena_overflow && k >= 0 && g.n_embd >= 0 && g.hc >= 0 &&
+                         checked_mul_size(static_cast<size_t>(k), static_cast<size_t>(g.n_embd), parts_elems) &&
+                         checked_mul_size(parts_elems, sizeof(float), parts_bytes) &&
+                         checked_mul_size(static_cast<size_t>(g.hc), static_cast<size_t>(g.n_embd), residual_elems);
+    s.dispatch.parts_bytes = dims_ok ? parts_bytes : 0u;
+    s.dispatch.residual_elems = dims_ok ? residual_elems : 0u;
+    s.dispatch.valid = dims_ok;
+    if (arena_overflow) {
+        session_release(s);
+        delete[] s.qsa_states;
+        s.qsa_states = nullptr;
+        return 0;
+    }
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     strata::core::sota_session_emit_startup_banner_if_active("session");
 #endif
@@ -405,7 +421,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
 /// the direct and captured paths so the two cannot disagree about which slice a layer owns.
 void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
     if (is_qsa_layer(g, layer)) return;
-    const int64_t I = s.dispatch.valid ? s.dispatch.qsa_interval : std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t I = s.dispatch.valid ? s.dispatch.qsa_interval : (std::max<int64_t>)(g.qsa_interval, 1);
     const uint64_t stride = s.dispatch.valid ? s.dispatch.gdn_state_stride : gdn_state_floats(g);
     const uint64_t conv_off = s.dispatch.valid ? s.dispatch.gdn_conv_offset : gdn_conv_offset_floats(g);
     const int64_t gdn_index = layer - layer / I;
@@ -454,6 +470,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
     }
     gr.split_captured = split;
     gr.n = 0;
+    gr.cap = g.n_layers;
     auto cleanup_capture = [&]() {
         destroy_graph_array(gr.execs, g.n_layers);
         destroy_graph_array(gr.posts, g.n_layers);
@@ -463,6 +480,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
         gr.split_captured = false;
         gr.parts_dev = nullptr;
         gr.n = 0;
+        gr.cap = 0;
         gr.captured = false;
     };
 
@@ -477,6 +495,11 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
         return false;
     }
 
+    if (layer_lo < layer_hi && s.qsa_states == nullptr) {
+        cleanup_capture();
+        err = "session_capture: QSA state array is null";
+        return false;
+    }
     int64_t qsa_index = s.qsa_ord0;
     for (int64_t l = layer_lo; l < layer_hi; ++l) {
         gdn_point_at(g, l, s);
@@ -601,14 +624,16 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, 
 }
 
 void session_graphs_free(SessionGraphs& gr) {
-    destroy_graph_array(gr.execs, gr.n);
-    destroy_graph_array(gr.posts, gr.n);
-    destroy_graph_array(gr.preA, gr.n);
-    destroy_graph_array(gr.preB, gr.n);
-    for (int k = 0; k < 5; ++k) destroy_graph_array(gr.preP[k], gr.n);
+    const int64_t destroy_n = gr.cap > 0 ? gr.cap : gr.n;
+    destroy_graph_array(gr.execs, destroy_n);
+    destroy_graph_array(gr.posts, destroy_n);
+    destroy_graph_array(gr.preA, destroy_n);
+    destroy_graph_array(gr.preB, destroy_n);
+    for (int k = 0; k < 5; ++k) destroy_graph_array(gr.preP[k], destroy_n);
     gr.split_captured = false;
     gr.parts_dev = nullptr;
     gr.n = 0;
+    gr.cap = 0;
     gr.captured = false;
 }
 
@@ -902,12 +927,20 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
                    std::string& err) {
     cudaStream_t cs = (cudaStream_t) stream;
     const int64_t n_layers = g.n_layers;
-    const int64_t qsa_interval = s.dispatch.valid ? s.dispatch.qsa_interval : std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t qsa_interval = s.dispatch.valid ? s.dispatch.qsa_interval : (std::max<int64_t>)(g.qsa_interval, 1);
     const int64_t qsa_target = qsa_interval - 1;
     const uint64_t gdn_stride = s.dispatch.valid ? s.dispatch.gdn_state_stride : gdn_state_floats(g);
     const uint64_t gdn_conv_off = s.dispatch.valid ? s.dispatch.gdn_conv_offset : gdn_conv_offset_floats(g);
     const PleRun* const ple_ptr = s.ple.ready() ? &s.ple : nullptr;
+    if (s.layer_lo != 0 || s.layer_hi != g.n_layers || s.gdn_ord0 != 0 || s.qsa_ord0 != 0) {
+        err = "session_token: split-range sessions are not supported";
+        return false;
+    }
     QsaState* const qsa_states = s.qsa_states;
+    if (n_layers > 0 && qsa_states == nullptr) {
+        err = "session_token: QSA state array is null";
+        return false;
+    }
     QsaState* const qsa_primary_state = qsa_states != nullptr ? &qsa_states[s.qsa_primary()] : nullptr;
     int64_t qsa_index = 0;
     int64_t gdn_index = 0;

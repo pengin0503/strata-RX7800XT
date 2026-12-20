@@ -168,6 +168,7 @@ public:
 
         uint64_t total_unique_mall_bytes = 0ULL;
         std::unordered_set<uint32_t> oversized_experts;
+        bool total_mall_saturated = false;
         for (const auto& [eid, freq] : expert_freq) {
             (void)freq;
             const uint64_t ebytes = size_of(eid);
@@ -175,6 +176,9 @@ public:
                 oversized_experts.insert(eid);
                 result.expert_target_map[eid] = MallPinExecTarget::Rx7800XtDirectVram;
             } else {
+                if (total_unique_mall_bytes > (std::numeric_limits<uint64_t>::max)() - ebytes) {
+                    total_mall_saturated = true;
+                }
                 total_unique_mall_bytes = saturating_add_u64(total_unique_mall_bytes, ebytes);
             }
         }
@@ -211,7 +215,7 @@ public:
             };
 
             for (const auto& c : cold) {
-                if (rem_mall <= config_.mall_pin_budget_bytes) break;
+                if (!total_mall_saturated && rem_mall <= config_.mall_pin_budget_bytes) break;
                 MallPinExecTarget chosen = MallPinExecTarget::Rx7800XtMallPinned;
                 bool assigned = false;
                 if (config_.prefer_rtx3060_over_zen5) {
@@ -234,7 +238,9 @@ public:
                     result.stats.zen5_cpu_spill_bytes = saturating_add_u64(result.stats.zen5_cpu_spill_bytes, c.bytes);
                 }
                 result.stats.unique_vram_loads = saturating_add_u64(result.stats.unique_vram_loads, 1ULL);
-                rem_mall = (rem_mall >= c.bytes) ? (rem_mall - c.bytes) : 0ULL;
+                if (!total_mall_saturated) {
+                    rem_mall = (rem_mall >= c.bytes) ? (rem_mall - c.bytes) : 0ULL;
+                }
             }
         }
 
@@ -336,7 +342,7 @@ public:
             while (remaining_count > 0U) {
                 size_t best_idx = clean_nodes.size(), best_inter = 0U;
                 double best_jaccard = -1.0;
-                uint64_t best_delta = std::numeric_limits<uint64_t>::max();
+                uint64_t best_delta = (std::numeric_limits<uint64_t>::max)();
 
                 for (size_t i = 0; i < clean_nodes.size(); ++i) {
                     if (scheduled[i]) continue;
@@ -374,7 +380,7 @@ public:
             result.stats.rx7800xt_vram_load_bytes = saturating_add_u64(
                 result.stats.rx7800xt_vram_load_bytes, saturating_add_u64(batch.mall_pinned_bytes, batch.direct_vram_bytes));
             result.stats.unique_vram_loads = saturating_add_u64(result.stats.unique_vram_loads, batch.unique_vram_loads);
-            result.stats.max_microbatch_mall_bytes = std::max(result.stats.max_microbatch_mall_bytes, batch.mall_pinned_bytes);
+            result.stats.max_microbatch_mall_bytes = (std::max)(result.stats.max_microbatch_mall_bytes, batch.mall_pinned_bytes);
             result.micro_batches.push_back(std::move(batch));
         }
 

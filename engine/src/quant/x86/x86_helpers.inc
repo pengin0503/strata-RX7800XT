@@ -56,7 +56,7 @@ static inline __m256i mul_add_epi8(const __m256i x, const __m256i y) {
 // spread 32 bits to 32 bytes { 0x00, 0xFF }
 static inline __m256i bytes_from_bits_32(const uint8_t * x) {
     uint32_t x32;
-    memcpy(&x32, x, sizeof(uint32_t));
+    std::memcpy(&x32, x, sizeof(uint32_t));
 #if defined(__AVX512BW__) && defined(__AVX512VL__)
     return _mm256_movm_epi8((__mmask32) x32);
 #else
@@ -164,7 +164,7 @@ static inline __m128i mul_add_epi8_sse(const __m128i x, const __m128i y) {
 // spread 32 bits to 32 bytes { 0x00, 0xFF }
 static inline __m256i bytes_from_bits_32(const uint8_t * x) {
     uint32_t x32;
-    memcpy(&x32, x, sizeof(uint32_t));
+    std::memcpy(&x32, x, sizeof(uint32_t));
     const __m128i shuf_maskl = _mm_set_epi64x(0x0101010101010101, 0x0000000000000000);
     const __m128i shuf_maskh = _mm_set_epi64x(0x0303030303030303, 0x0202020202020202);
     __m128i bytesl = _mm_shuffle_epi8(_mm_set1_epi32(x32), shuf_maskl);
@@ -247,13 +247,13 @@ static inline __m256 mul_sum_i8_quad_float(const __m128i x_1_0, const __m128i x_
 }
 
 // quad fp16 delta calculation
-static inline __m256 quad_fp16_delta_float(const float x0, const float y0, const float x1, const float y1) {
+static inline __m256 quad_fp16_delta_float(const uint16_t x0, const uint16_t y0, const uint16_t x1, const uint16_t y1) {
     // h2f is faster than Intel F16C
     return _mm256_set_m128(_mm_set1_ps(h2f(x1) * h2f(y1)),
                            _mm_set1_ps(h2f(x0) * h2f(y0)));
 }
 
-static inline __m256 quad_mx_delta_float(const uint8_t x0, const float y0, const uint8_t x1, const float y1) {
+static inline __m256 quad_mx_delta_float(const uint8_t x0, const uint16_t y0, const uint8_t x1, const uint16_t y1) {
     return _mm256_set_m128(_mm_set1_ps(e8m0_to_fp32_half(x1) * h2f(y1)),
                            _mm_set1_ps(e8m0_to_fp32_half(x0) * h2f(y0)));
 }
@@ -261,7 +261,7 @@ static inline __m256 quad_mx_delta_float(const uint8_t x0, const float y0, const
 #elif defined(__SSSE3__)
 static inline __m128i bytes_from_bits_16(const uint8_t * x) {
     uint16_t x16;
-    memcpy(&x16, x, sizeof(uint16_t));
+    std::memcpy(&x16, x, sizeof(uint16_t));
 
     const __m128i shuf_mask = _mm_set_epi64x(0x0101010101010101, 0x0000000000000000);
     __m128i bytes = _mm_shuffle_epi8(_mm_set1_epi16((short) x16), shuf_mask);

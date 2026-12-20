@@ -22,9 +22,9 @@ class AdaptiveMtpController {
   explicit AdaptiveMtpController(uint32_t initial_k = 2,
                                  uint32_t max_k = 3,
                                  float ema_alpha = 0.25f)
-      : current_k_(std::min<uint32_t>(initial_k, max_k)),
+      : current_k_(std::min<uint32_t>(initial_k, std::min<uint32_t>(max_k, 3U))),
         max_k_(std::min<uint32_t>(max_k, 3U)),
-        ema_alpha_(std::clamp(ema_alpha, 0.05f, 0.95f)) {}
+        ema_alpha_(std::isfinite(ema_alpha) ? std::clamp(ema_alpha, 0.05f, 0.95f) : 0.25f) {}
 
   uint32_t current_draft_k() const { return current_k_; }
   float ema_accept_rate() const { return ema_accept_; }
@@ -87,7 +87,7 @@ class ThinkStreamTracker {
     }
 
     std::string text = pending_;
-    text.append(chunk.data(), chunk.size());
+    if (!chunk.empty()) text.append(chunk.data(), chunk.size());
     pending_.clear();
 
     while (!text.empty()) {

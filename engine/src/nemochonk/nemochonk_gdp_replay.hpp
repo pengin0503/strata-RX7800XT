@@ -29,16 +29,49 @@ struct GdpReplayConfig {
   bool conv_apply_silu = true;                 // Apply SiLU after depthwise causal conv1d
 
   bool valid() const noexcept {
+    if (dim == 0U || num_qk_heads == 0U || num_v_heads == 0U ||
+        (num_v_heads % num_qk_heads != 0U) || qk_dim == 0U || v_dim == 0U ||
+        conv_kernel < 1U || n_upd != kGdpHouseholderOrder ||
+        !std::isfinite(l2_norm_eps) || l2_norm_eps <= 0.0f ||
+        !std::isfinite(rms_norm_eps) || rms_norm_eps <= 0.0f ||
+        !std::isfinite(ssm_decay_min) || ssm_decay_min > 0.0f) {
+      return false;
+    }
+    auto checked_mul = [](uint64_t a, uint64_t b, uint64_t& out) -> bool {
+      if (a != 0ULL && b > std::numeric_limits<uint64_t>::max() / a) return false;
+      out = a * b;
+      return true;
+    };
+    const uint64_t u32_max = std::numeric_limits<uint32_t>::max();
+    const uint64_t sz_max = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
     const uint64_t pend_tok = static_cast<uint64_t>(n_rs_seq) + 1ULL;
-    const uint64_t pend_upd = pend_tok * static_cast<uint64_t>(n_upd);
-    return dim > 0U && num_qk_heads > 0U && num_v_heads > 0U &&
-           (num_v_heads % num_qk_heads == 0U) && qk_dim > 0U && v_dim > 0U &&
-           conv_kernel >= 1U && n_upd == kGdpHouseholderOrder &&
-           pend_tok <= std::numeric_limits<uint32_t>::max() &&
-           pend_upd <= std::numeric_limits<uint32_t>::max() &&
-           std::isfinite(l2_norm_eps) && l2_norm_eps > 0.0f &&
-           std::isfinite(rms_norm_eps) && rms_norm_eps > 0.0f &&
-           std::isfinite(ssm_decay_min) && ssm_decay_min <= 0.0f;
+    uint64_t pend_upd = 0ULL;
+    uint64_t qk_tot = 0ULL, v_tot = 0ULL, two_qk = 0ULL, qkv_tot = 0ULL;
+    uint64_t state_plane = 0ULL, state_tot = 0ULL, conv_tot = 0ULL;
+    uint64_t w_qkv_tot = 0ULL, w_out_tot = 0ULL, w_head_tot = 0ULL;
+    uint64_t pend_k_tot = 0ULL, pend_v_tot = 0ULL;
+    if (!checked_mul(pend_tok, static_cast<uint64_t>(n_upd), pend_upd) ||
+        pend_tok > u32_max || pend_upd > u32_max) {
+      return false;
+    }
+    if (!checked_mul(num_qk_heads, qk_dim, qk_tot) || qk_tot > u32_max ||
+        !checked_mul(num_v_heads, v_dim, v_tot) || v_tot > u32_max ||
+        !checked_mul(2ULL, qk_tot, two_qk) ||
+        two_qk > u32_max - v_tot) {
+      return false;
+    }
+    qkv_tot = two_qk + v_tot;
+    if (!checked_mul(qk_dim, v_dim, state_plane) ||
+        !checked_mul(num_v_heads, state_plane, state_tot) || state_tot > sz_max ||
+        !checked_mul(qkv_tot, static_cast<uint64_t>(conv_kernel - 1U), conv_tot) || conv_tot > sz_max ||
+        !checked_mul(qkv_tot, dim, w_qkv_tot) || w_qkv_tot > sz_max ||
+        !checked_mul(v_tot, dim, w_out_tot) || w_out_tot > sz_max ||
+        !checked_mul(num_v_heads, dim, w_head_tot) || w_head_tot > sz_max ||
+        !checked_mul(pend_upd, qk_dim, pend_k_tot) || pend_k_tot > sz_max ||
+        !checked_mul(pend_upd, v_dim, pend_v_tot) || pend_v_tot > sz_max) {
+      return false;
+    }
+    return true;
   }
 
   uint32_t max_pending_tokens() const noexcept {
@@ -145,7 +178,8 @@ inline void l2_normalize_f32(const float* in, float* out, uint32_t n, float eps)
     const float v = sanitize_f32(in[i]);
     sum_sq += static_cast<double>(v) * static_cast<double>(v);
   }
-  const float inv_norm = 1.0f / std::sqrt(static_cast<float>(sum_sq) + eps);
+  const float inv_norm =
+      static_cast<float>(1.0 / std::sqrt(sum_sq + static_cast<double>(eps)));
   for (uint32_t i = 0U; i < n; ++i) {
     out[i] = sanitize_f32(in[i]) * inv_norm;
   }
@@ -657,8 +691,8 @@ class GdpRecurrentReplayLayer {
       for (uint32_t v = 0U; v < v_dim; ++v) {
         sum_sq += static_cast<double>(oh[v]) * static_cast<double>(oh[v]);
       }
-      const float inv_rms =
-          1.0f / std::sqrt(static_cast<float>(sum_sq / static_cast<double>(v_dim)) + cfg_.rms_norm_eps);
+      const float inv_rms = static_cast<float>(
+          1.0 / std::sqrt((sum_sq / static_cast<double>(v_dim)) + static_cast<double>(cfg_.rms_norm_eps)));
 
       for (uint32_t v = 0U; v < v_dim; ++v) {
         const float norm_w = (weights.ssm_norm != nullptr) ? detail::sanitize_f32(weights.ssm_norm[v]) : 1.0f;

@@ -701,13 +701,16 @@ void dot_q8_0_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
         const __m256i y2 = _mm256_loadu_si256((const __m256i*) y[ib + 2].qs);
         const __m256i y3 = _mm256_loadu_si256((const __m256i*) y[ib + 3].qs);
 
-        const __m512i ax01 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_sign_epi8(x0, x0)), _mm256_sign_epi8(x1, x1), 1);
-        const __m512i sy01 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_sign_epi8(y0, x0)), _mm256_sign_epi8(y1, x1), 1);
-        const __m512i ax23 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_sign_epi8(x2, x2)), _mm256_sign_epi8(x3, x3), 1);
-        const __m512i sy23 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_sign_epi8(y2, x2)), _mm256_sign_epi8(y3, x3), 1);
+        const __m512i c80 = _mm512_set1_epi8((char) 0x80);
+        const __m512i x01 = _mm512_inserti64x4(_mm512_castsi256_si512(x0), x1, 1);
+        const __m512i y01 = _mm512_inserti64x4(_mm512_castsi256_si512(y0), y1, 1);
+        const __m512i x23 = _mm512_inserti64x4(_mm512_castsi256_si512(x2), x3, 1);
+        const __m512i y23 = _mm512_inserti64x4(_mm512_castsi256_si512(y2), y3, 1);
 
-        const __m512i p01 = _mm512_dpbusd_epi32(zero512, ax01, sy01);
-        const __m512i p23 = _mm512_dpbusd_epi32(zero512, ax23, sy23);
+        const __m512i p01 = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero512, _mm512_xor_si512(x01, c80), y01),
+                                             _mm512_dpbusd_epi32(zero512, c80, y01));
+        const __m512i p23 = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero512, _mm512_xor_si512(x23, c80), y23),
+                                             _mm512_dpbusd_epi32(zero512, c80, y23));
 
         acc0 = _mm512_fmadd_ps(_mm512_permutexvar_ps(perm01, ds), _mm512_cvtepi32_ps(p01), acc0);
         acc1 = _mm512_fmadd_ps(_mm512_permutexvar_ps(perm23, ds), _mm512_cvtepi32_ps(p23), acc1);
@@ -718,9 +721,12 @@ void dot_q8_0_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
         const __m256i x1 = _mm256_loadu_si256((const __m256i*) x[ib + 1].qs);
         const __m256i y0 = _mm256_loadu_si256((const __m256i*) y[ib + 0].qs);
         const __m256i y1 = _mm256_loadu_si256((const __m256i*) y[ib + 1].qs);
-        const __m512i ax01 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_sign_epi8(x0, x0)), _mm256_sign_epi8(x1, x1), 1);
-        const __m512i sy01 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_sign_epi8(y0, x0)), _mm256_sign_epi8(y1, x1), 1);
-        acc0 = _mm512_fmadd_ps(d01, _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(zero512, ax01, sy01)), acc0);
+        const __m512i c80 = _mm512_set1_epi8((char) 0x80);
+        const __m512i x01 = _mm512_inserti64x4(_mm512_castsi256_si512(x0), x1, 1);
+        const __m512i y01 = _mm512_inserti64x4(_mm512_castsi256_si512(y0), y1, 1);
+        const __m512i p01 = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero512, _mm512_xor_si512(x01, c80), y01),
+                                             _mm512_dpbusd_epi32(zero512, c80, y01));
+        acc0 = _mm512_fmadd_ps(d01, _mm512_cvtepi32_ps(p01), acc0);
     }
     const __m512 acc_sum = _mm512_add_ps(acc0, acc1);
     __m256 acc_tail = _mm256_add_ps(_mm512_castps512_ps256(acc_sum), _mm512_extractf32x8_ps(acc_sum, 1));
@@ -1202,6 +1208,7 @@ void dot_nvfp4_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
 }
 
 void dot_q2_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    assert(n % QK_K == 0);
 
     const block_q2_K* STRATA_RESTRICT x = (const block_q2_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -2349,7 +2356,7 @@ void dot_iq1_m_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
 
     const int nb = n / QK_K;
 
-    iq1m_scale_t scale;
+    uint16_t scale_u16 = 0;
 
 #if defined __AVX2__
 
@@ -2370,7 +2377,7 @@ void dot_iq1_m_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
         uint16_t sc[4];
         std::memcpy(sc, x[i].scales, sizeof(sc));
 
-        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+        scale_u16 = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
         // Extract 3-bit scales (16 values)
         __m256i scales = _mm256_set1_epi64x((long long) load_u64_unaligned(x[i].scales));
         scales = _mm256_srlv_epi64(scales, scales_shift);
@@ -2441,7 +2448,7 @@ void dot_iq1_m_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
             qs += 8; qh += 4;
         }
 
-        const __m256 d = _mm256_set1_ps(y[i].d * h2f(scale.f16));
+        const __m256 d = _mm256_set1_ps(y[i].d * h2f(scale_u16));
 
         accum1 = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi1), accum1);
         accum2 = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi2), accum2);
@@ -2463,7 +2470,7 @@ void dot_iq1_m_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
         uint16_t sc[4];
         std::memcpy(sc, x[i].scales, sizeof(sc));
 
-        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+        scale_u16 = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
 
         __m128i sumi1_0 = _mm_setzero_si128();
         __m128i sumi1_1 = _mm_setzero_si128();
@@ -2528,7 +2535,7 @@ void dot_iq1_m_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
             qs += 8; qh += 4;
         }
 
-        const __m256 d = _mm256_set1_ps(y[i].d * h2f(scale.f16));
+        const __m256 d = _mm256_set1_ps(y[i].d * h2f(scale_u16));
 
         accum1 = _mm256_add_ps(_mm256_mul_ps(d, _mm256_cvtepi32_ps(MM256_SET_M128I(sumi1_1, sumi1_0))), accum1);
         accum2 = _mm256_add_ps(_mm256_mul_ps(d, _mm256_cvtepi32_ps(MM256_SET_M128I(sumi2_1, sumi2_0))), accum2);
@@ -3266,12 +3273,7 @@ void dot_iq3_s_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
     const __m256i idx_shift = _mm256_set_epi32(1, 2, 3, 4, 5, 6, 7, 8);
     const __m256i idx_mask  = _mm256_set1_epi32(256);
 
-    typedef union {
-        __m256i  vec[2];
-        uint32_t index[16];
-    } index_t;
-
-    index_t idx;
+    alignas(32) uint32_t idx[16];
 
     __m256 accumf = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
@@ -3286,23 +3288,22 @@ void dot_iq3_s_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
             const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
             const __m256i q8_2 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
             const __m256i idx_l = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)qs)); qs += 16;
-            idx.vec[0] = _mm256_set1_epi32(qh[ib32+0]);
-            idx.vec[1] = _mm256_set1_epi32(qh[ib32+1]);
-            idx.vec[0] = _mm256_and_si256(_mm256_sllv_epi32(idx.vec[0], idx_shift), idx_mask);
-            idx.vec[1] = _mm256_and_si256(_mm256_sllv_epi32(idx.vec[1], idx_shift), idx_mask);
-            idx.vec[0] = _mm256_or_si256(idx.vec[0], _mm256_cvtepi16_epi32(_mm256_castsi256_si128(idx_l)));
-            idx.vec[1] = _mm256_or_si256(idx.vec[1], _mm256_cvtepi16_epi32(_mm256_extractf128_si256(idx_l, 1)));
+            __m256i idx_v0 = _mm256_set1_epi32(qh[ib32+0]);
+            __m256i idx_v1 = _mm256_set1_epi32(qh[ib32+1]);
+            idx_v0 = _mm256_and_si256(_mm256_sllv_epi32(idx_v0, idx_shift), idx_mask);
+            idx_v1 = _mm256_and_si256(_mm256_sllv_epi32(idx_v1, idx_shift), idx_mask);
+            idx_v0 = _mm256_or_si256(idx_v0, _mm256_cvtepi16_epi32(_mm256_castsi256_si128(idx_l)));
+            idx_v1 = _mm256_or_si256(idx_v1, _mm256_cvtepi16_epi32(_mm256_extractf128_si256(idx_l, 1)));
+            _mm256_store_si256((__m256i *)(idx + 0), idx_v0);
+            _mm256_store_si256((__m256i *)(idx + 8), idx_v1);
 
-            // At leat on my CPU (Ryzen 7950X), using _mm256_i32gather_epi32 is slower than _mm256_set_epi32. Strange.
-            //const __m256i q2_1 = _mm256_i32gather_epi32((const int *)iq3s_grid, idx.vec[0], 4);
-            //const __m256i q2_2 = _mm256_i32gather_epi32((const int *)iq3s_grid, idx.vec[1], 4);
             const __m256i q2_1 = _mm256_set_epi32(
-                    iq3s_grid[idx.index[7]], iq3s_grid[idx.index[6]], iq3s_grid[idx.index[5]], iq3s_grid[idx.index[4]],
-                    iq3s_grid[idx.index[3]], iq3s_grid[idx.index[2]], iq3s_grid[idx.index[1]], iq3s_grid[idx.index[0]]
+                    iq3s_grid[idx[7]], iq3s_grid[idx[6]], iq3s_grid[idx[5]], iq3s_grid[idx[4]],
+                    iq3s_grid[idx[3]], iq3s_grid[idx[2]], iq3s_grid[idx[1]], iq3s_grid[idx[0]]
             );
             const __m256i q2_2 = _mm256_set_epi32(
-                    iq3s_grid[idx.index[15]], iq3s_grid[idx.index[14]], iq3s_grid[idx.index[13]], iq3s_grid[idx.index[12]],
-                    iq3s_grid[idx.index[11]], iq3s_grid[idx.index[10]], iq3s_grid[idx.index[ 9]], iq3s_grid[idx.index[ 8]]
+                    iq3s_grid[idx[15]], iq3s_grid[idx[14]], iq3s_grid[idx[13]], iq3s_grid[idx[12]],
+                    iq3s_grid[idx[11]], iq3s_grid[idx[10]], iq3s_grid[idx[ 9]], iq3s_grid[idx[ 8]]
             );
 
             __m256i aux256 = _mm256_set1_epi32((int) load_u32_unaligned(signs));
@@ -3351,12 +3352,7 @@ void dot_iq3_s_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
     const __m128i idx_mul_1 = _mm_set_epi32(2, 4, 8, 16);
     const __m128i idx_mask  = _mm_set1_epi32(256);
 
-    typedef union {
-        __m128i  vec[4];
-        uint32_t index[16];
-    } index_t;
-
-    index_t idx;
+    alignas(16) uint32_t idx[16];
 
     __m256 accumf = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
@@ -3377,25 +3373,30 @@ void dot_iq3_s_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
             const __m128i qs_tmp = _mm_loadu_si128((const __m128i *)qs);
             const __m128i idx_l_0 = _mm_cvtepu8_epi16(qs_tmp);
             const __m128i idx_l_1 = _mm_cvtepu8_epi16(_mm_srli_si128(qs_tmp, 8)); qs += 16;
-            idx.vec[0] = _mm_set1_epi32(qh[ib32+0]);
-            idx.vec[1] = idx.vec[0];
-            idx.vec[2] = _mm_set1_epi32(qh[ib32+1]);
-            idx.vec[3] = idx.vec[2];
+            __m128i idx_v0 = _mm_set1_epi32(qh[ib32+0]);
+            __m128i idx_v1 = idx_v0;
+            __m128i idx_v2 = _mm_set1_epi32(qh[ib32+1]);
+            __m128i idx_v3 = idx_v2;
 
-            idx.vec[0] = _mm_and_si128(_mm_mullo_epi32(idx.vec[0], idx_mul_0), idx_mask);
-            idx.vec[1] = _mm_and_si128(_mm_mullo_epi32(idx.vec[1], idx_mul_1), idx_mask);
-            idx.vec[2] = _mm_and_si128(_mm_mullo_epi32(idx.vec[2], idx_mul_0), idx_mask);
-            idx.vec[3] = _mm_and_si128(_mm_mullo_epi32(idx.vec[3], idx_mul_1), idx_mask);
+            idx_v0 = _mm_and_si128(_mm_mullo_epi32(idx_v0, idx_mul_0), idx_mask);
+            idx_v1 = _mm_and_si128(_mm_mullo_epi32(idx_v1, idx_mul_1), idx_mask);
+            idx_v2 = _mm_and_si128(_mm_mullo_epi32(idx_v2, idx_mul_0), idx_mask);
+            idx_v3 = _mm_and_si128(_mm_mullo_epi32(idx_v3, idx_mul_1), idx_mask);
 
-            idx.vec[0] = _mm_or_si128(idx.vec[0], _mm_cvtepi16_epi32(idx_l_0));
-            idx.vec[1] = _mm_or_si128(idx.vec[1], _mm_cvtepi16_epi32(_mm_srli_si128(idx_l_0, 8)));
-            idx.vec[2] = _mm_or_si128(idx.vec[2], _mm_cvtepi16_epi32(idx_l_1));
-            idx.vec[3] = _mm_or_si128(idx.vec[3], _mm_cvtepi16_epi32(_mm_srli_si128(idx_l_1, 8)));
+            idx_v0 = _mm_or_si128(idx_v0, _mm_cvtepi16_epi32(idx_l_0));
+            idx_v1 = _mm_or_si128(idx_v1, _mm_cvtepi16_epi32(_mm_srli_si128(idx_l_0, 8)));
+            idx_v2 = _mm_or_si128(idx_v2, _mm_cvtepi16_epi32(idx_l_1));
+            idx_v3 = _mm_or_si128(idx_v3, _mm_cvtepi16_epi32(_mm_srli_si128(idx_l_1, 8)));
 
-            const __m128i q2_1_0 = _mm_set_epi32(iq3s_grid[idx.index[3]], iq3s_grid[idx.index[2]], iq3s_grid[idx.index[1]], iq3s_grid[idx.index[0]]);
-            const __m128i q2_1_1 = _mm_set_epi32(iq3s_grid[idx.index[7]], iq3s_grid[idx.index[6]], iq3s_grid[idx.index[5]], iq3s_grid[idx.index[4]]);
-            const __m128i q2_2_0 = _mm_set_epi32(iq3s_grid[idx.index[11]], iq3s_grid[idx.index[10]], iq3s_grid[idx.index[9]], iq3s_grid[idx.index[8]]);
-            const __m128i q2_2_1 = _mm_set_epi32(iq3s_grid[idx.index[15]], iq3s_grid[idx.index[14]], iq3s_grid[idx.index[13]], iq3s_grid[idx.index[12]]);
+            _mm_store_si128((__m128i *)(idx +  0), idx_v0);
+            _mm_store_si128((__m128i *)(idx +  4), idx_v1);
+            _mm_store_si128((__m128i *)(idx +  8), idx_v2);
+            _mm_store_si128((__m128i *)(idx + 12), idx_v3);
+
+            const __m128i q2_1_0 = _mm_set_epi32(iq3s_grid[idx[3]], iq3s_grid[idx[2]], iq3s_grid[idx[1]], iq3s_grid[idx[0]]);
+            const __m128i q2_1_1 = _mm_set_epi32(iq3s_grid[idx[7]], iq3s_grid[idx[6]], iq3s_grid[idx[5]], iq3s_grid[idx[4]]);
+            const __m128i q2_2_0 = _mm_set_epi32(iq3s_grid[idx[11]], iq3s_grid[idx[10]], iq3s_grid[idx[9]], iq3s_grid[idx[8]]);
+            const __m128i q2_2_1 = _mm_set_epi32(iq3s_grid[idx[15]], iq3s_grid[idx[14]], iq3s_grid[idx[13]], iq3s_grid[idx[12]]);
 
             __m128i aux128_0 = _mm_set1_epi32((int) load_u32_unaligned(signs));
             __m128i aux128_1 = aux128_0;

@@ -49,7 +49,7 @@ inline constexpr std::uint64_t kZeroCopyTreeShadowZen5L3Bytes = 32ULL << 20;
 inline constexpr std::uint64_t kZeroCopyTreeShadowZen5CacheLineBytes = 64ULL;
 inline constexpr std::uint64_t kZeroCopyTreeShadowZen5L3PageAlignBytes = 4096ULL;
 
-inline constexpr std::uint32_t kZeroCopyTreeShadowInvalidNode = std::numeric_limits<std::uint32_t>::max();
+inline constexpr std::uint32_t kZeroCopyTreeShadowInvalidNode = (std::numeric_limits<std::uint32_t>::max)();
 inline constexpr std::uint32_t kZeroCopyTreeShadowMaxPoolSlots = 1u << 24;
 
 namespace zerocopy_tree_shadow_detail {
@@ -80,7 +80,7 @@ inline constexpr std::uint32_t round_up_u32(std::uint32_t value, std::uint32_t a
     const std::uint32_t rem = value % align;
     if (rem == 0u) return value;
     const std::uint32_t pad = align - rem;
-    const std::uint32_t max_v = std::numeric_limits<std::uint32_t>::max();
+    const std::uint32_t max_v = (std::numeric_limits<std::uint32_t>::max)();
     return (value > max_v - pad) ? max_v : (value + pad);
 }
 
@@ -645,13 +645,15 @@ private:
 
     ZeroCopyTreeShadowStatus validate_and_initialize(const ZeroCopyTreeShadowConfig& cfg) {
         if (cfg.allow_ssd_spill) return ZeroCopyTreeShadowStatus::ForbiddenSsdSpill;
-        if (cfg.total_kv_slots == 0u || cfg.total_kv_slots > kZeroCopyTreeShadowMaxPoolSlots ||
+        const bool valid_backend = (cfg.hw.backend == ZeroCopyTreeShadowBackend::Rx7800XtGfx1101 ||
+                                    cfg.hw.backend == ZeroCopyTreeShadowBackend::Rtx3060Sm86);
+        if (!valid_backend || cfg.total_kv_slots == 0u || cfg.total_kv_slots > kZeroCopyTreeShadowMaxPoolSlots ||
             cfg.initial_committed_slots > cfg.total_kv_slots || cfg.hw.lane_width != 32u ||
             cfg.hw.zen5_page_align_bytes == 0ULL ||
             (cfg.hw.zen5_page_align_bytes % kZeroCopyTreeShadowZen5CacheLineBytes) != 0ULL ||
-            !std::isfinite(cfg.hw.vram_bandwidth_gbps) || cfg.hw.vram_bandwidth_gbps <= 0.0 ||
-            !std::isfinite(cfg.hw.pcie_h2d_bandwidth_gbps) || cfg.hw.pcie_h2d_bandwidth_gbps <= 0.0 ||
-            !std::isfinite(cfg.hw.zen5_ddr5_bandwidth_gbps) || cfg.hw.zen5_ddr5_bandwidth_gbps <= 0.0 ||
+            !std::isfinite(cfg.hw.vram_bandwidth_gbps) || cfg.hw.vram_bandwidth_gbps < 1e-6 ||
+            !std::isfinite(cfg.hw.pcie_h2d_bandwidth_gbps) || cfg.hw.pcie_h2d_bandwidth_gbps < 1e-6 ||
+            !std::isfinite(cfg.hw.zen5_ddr5_bandwidth_gbps) || cfg.hw.zen5_ddr5_bandwidth_gbps < 1e-6 ||
             !std::isfinite(cfg.hw.base_verify_kernel_us) || cfg.hw.base_verify_kernel_us < 0.0 ||
             !std::isfinite(cfg.hw.per_layer_token_verify_us) || cfg.hw.per_layer_token_verify_us < 0.0 ||
             !std::isfinite(cfg.hw.dma_setup_overhead_us) || cfg.hw.dma_setup_overhead_us < 0.0) {
@@ -704,7 +706,7 @@ private:
         const double u = zerocopy_tree_shadow_detail::clamp_unit(node.uniform_draw);
         if (p <= 0.0) return false;
         if (q <= 0.0) return true;
-        return u < std::min(1.0, p / q);
+        return u < (std::min)(1.0, p / q);
     }
 
     ZeroCopyTreeShadowCommitPlan build_commit_plan(
@@ -820,9 +822,13 @@ private:
 
             const std::uint64_t aligned = zerocopy_tree_shadow_detail::align_up_u64(
                 c.raw_size_bytes, config_.hw.zen5_page_align_bytes);
-            const double ddr5_us = static_cast<double>(aligned) / (config_.hw.zen5_ddr5_bandwidth_gbps * 1e3);
-            const double pcie_us = static_cast<double>(aligned) / (config_.hw.pcie_h2d_bandwidth_gbps * 1e3);
-            const double effective_us = std::max(ddr5_us, pcie_us) + config_.hw.dma_setup_overhead_us;
+            const double ddr5_us = (static_cast<double>(aligned) / config_.hw.zen5_ddr5_bandwidth_gbps) / 1e3;
+            const double pcie_us = (static_cast<double>(aligned) / config_.hw.pcie_h2d_bandwidth_gbps) / 1e3;
+            const double effective_us = (std::max)(ddr5_us, pcie_us) + config_.hw.dma_setup_overhead_us;
+            if (!std::isfinite(effective_us)) {
+                ++plan.window_deferred_count;
+                continue;
+            }
 
             eligible.push_back(RankedCandidate{
                 i, zerocopy_tree_shadow_detail::clamp_unit(c.predicted_routing_prob),
@@ -892,8 +898,8 @@ private:
             sota_common::saturating_add_u64(plan.existing_pinned_bytes, plan.newly_pinned_bytes);
         plan.pin_cap_respected = (plan.total_pinned_bytes_after <= plan.fast_cache_pin_cap_bytes);
         plan.scheduled_pcie_us = used_window_us;
-        plan.hidden_pcie_us = std::min(plan.scheduled_pcie_us, plan.verify_window_us);
-        plan.exposed_pcie_us = std::max(0.0, plan.scheduled_pcie_us - plan.verify_window_us);
+        plan.hidden_pcie_us = (std::min)(plan.scheduled_pcie_us, plan.verify_window_us);
+        plan.exposed_pcie_us = (std::max)(0.0, plan.scheduled_pcie_us - plan.verify_window_us);
         plan.hidden_pcie_latency_ratio =
             (plan.total_requested_pcie_us > 0.0)
                 ? zerocopy_tree_shadow_detail::clamp_unit(plan.hidden_pcie_us / plan.total_requested_pcie_us)

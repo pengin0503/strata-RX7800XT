@@ -210,8 +210,10 @@ __global__ void __launch_bounds__(256, 4) quant_act_nat_kernel(const float* __re
         float a0 = iq_wmax32(fabsf(v0));
         float a1 = iq_wmax32(fabsf(v1));
         uint8_t* out = xa + w * AB;
-        const int c0 = (a0 > 0.0f && isfinite(a0)) ? max(-127, min(127, __float2int_rn(v0 * (127.0f / a0)))) : 0;
-        const int c1 = (a1 > 0.0f && isfinite(a1)) ? max(-127, min(127, __float2int_rn(v1 * (127.0f / a1)))) : 0;
+        const float inv0 = (a0 > 0.0f && isfinite(a0)) ? (127.0f / a0) : 0.0f;
+        const float inv1 = (a1 > 0.0f && isfinite(a1)) ? (127.0f / a1) : 0.0f;
+        const int c0 = (inv0 > 0.0f && isfinite(inv0)) ? max(-127, min(127, __float2int_rn(v0 * inv0))) : 0;
+        const int c1 = (inv1 > 0.0f && isfinite(inv1)) ? max(-127, min(127, __float2int_rn(v1 * inv1))) : 0;
         out[lane] = (uint8_t) (int8_t) c0;
         out[32 + lane] = (uint8_t) (int8_t) c1;
         const int s0 = iq_wsum32_i32(c0);
@@ -280,7 +282,8 @@ __global__ void __launch_bounds__(256, 4) rot_quant_h_kernel(const float* __rest
         for (int k = 0; k < 4; ++k) {
             const float vk = isfinite(v[k]) ? v[k] : 0.0f;
             const float am = iq_wmax32(fabsf(vk));
-            const int code = (am > 0.0f && isfinite(am)) ? max(-127, min(127, __float2int_rn(vk * (127.0f / am)))) : 0;
+            const float inv = (am > 0.0f && isfinite(am)) ? (127.0f / am) : 0.0f;
+            const int code = (inv > 0.0f && isfinite(inv)) ? max(-127, min(127, __float2int_rn(vk * inv))) : 0;
             const int cs = iq_wsum32_i32(code);
             uint8_t* o = ha + row * H_ROW_BYTES + ((128 * b + 32 * k) / 64) * AB;
             const int hh = k & 1;

@@ -297,7 +297,7 @@ inline CompactSelectedBlocksResult compact_selected_blocks(
 
     if (ascending) {
         // O(N) single-pass deduplication & remapping for ascending cell IDs.
-        out.unique_block_ids.reserve(std::min<size_t>(
+        out.unique_block_ids.reserve((std::min)(
             selected_cells.size(),
             (max_blocks > 0) ? static_cast<size_t>(max_blocks) : selected_cells.size()));
 
@@ -323,9 +323,15 @@ inline CompactSelectedBlocksResult compact_selected_blocks(
             }
 
             if (!out.unique_block_ids.empty() && out.unique_block_ids.back() == blk) {
-                const int32_t local_slot = static_cast<int32_t>(out.unique_block_ids.size() - 1);
-                out.remapped_cells[i] = local_slot * idx_block + off;
-                ++out.valid_cell_count;
+                const size_t local_slot_sz = out.unique_block_ids.size() - 1;
+                const int32_t max_slot = ((std::numeric_limits<int32_t>::max)() - off) / idx_block;
+                if (local_slot_sz <= static_cast<size_t>(max_slot)) {
+                    out.remapped_cells[i] = static_cast<int32_t>(local_slot_sz) * idx_block + off;
+                    ++out.valid_cell_count;
+                } else {
+                    out.overflowed = true;
+                    ++out.dropped_overflow_cells;
+                }
             } else {
                 ++out.dropped_overflow_cells;
             }
@@ -342,7 +348,9 @@ inline CompactSelectedBlocksResult compact_selected_blocks(
         std::sort(blocks.begin(), blocks.end());
         blocks.erase(std::unique(blocks.begin(), blocks.end()), blocks.end());
 
-        out.total_unique_blocks_seen = static_cast<int32_t>(blocks.size());
+        out.total_unique_blocks_seen = (blocks.size() > static_cast<size_t>((std::numeric_limits<int32_t>::max)()))
+            ? (std::numeric_limits<int32_t>::max)()
+            : static_cast<int32_t>(blocks.size());
         if (blocks.size() > cap) {
             out.overflowed = true;
             blocks.resize(cap);
@@ -356,9 +364,15 @@ inline CompactSelectedBlocksResult compact_selected_blocks(
             const int32_t off = cell % idx_block;
             auto it = std::lower_bound(out.unique_block_ids.begin(), out.unique_block_ids.end(), blk);
             if (it != out.unique_block_ids.end() && *it == blk) {
-                const int32_t local_slot = static_cast<int32_t>(it - out.unique_block_ids.begin());
-                out.remapped_cells[i] = local_slot * idx_block + off;
-                ++out.valid_cell_count;
+                const size_t local_slot_sz = static_cast<size_t>(it - out.unique_block_ids.begin());
+                const int32_t max_slot = ((std::numeric_limits<int32_t>::max)() - off) / idx_block;
+                if (local_slot_sz <= static_cast<size_t>(max_slot)) {
+                    out.remapped_cells[i] = static_cast<int32_t>(local_slot_sz) * idx_block + off;
+                    ++out.valid_cell_count;
+                } else {
+                    out.overflowed = true;
+                    ++out.dropped_overflow_cells;
+                }
             } else {
                 ++out.dropped_overflow_cells;
             }
@@ -440,18 +454,26 @@ inline QsaHostKvDmaEstimate estimate_qsa_host_kv_dma(
 
     // Decimal GB/s = 1e9 bytes/sec -> bytes / (GB/s * 1e6) = milliseconds
     const double bytes_per_ms = spec.pcie_bandwidth_gbps * 1.0e6;
+    if (!std::isfinite(bytes_per_ms) || bytes_per_ms <= 0.0) {
+        return est;
+    }
     est.raw_dma_ms_per_layer = static_cast<double>(est.bytes_per_layer) / bytes_per_ms;
     est.raw_dma_ms_per_token = static_cast<double>(est.bytes_per_token) / bytes_per_ms;
+    if (!std::isfinite(est.raw_dma_ms_per_layer)) est.raw_dma_ms_per_layer = 0.0;
+    if (!std::isfinite(est.raw_dma_ms_per_token)) est.raw_dma_ms_per_token = 0.0;
 
     const double overlap = std::clamp(
         std::isfinite(spec.double_buffer_overlap_ratio) ? spec.double_buffer_overlap_ratio : 0.0,
         0.0, 1.0);
-    const double launch_ms = (std::isfinite(spec.per_layer_launch_overhead_us) && spec.per_layer_launch_overhead_us > 0.0)
-                                 ? (spec.per_layer_launch_overhead_us * static_cast<double>(spec.n_qsa_layers) * 1.0e-3)
-                                 : 0.0;
-    est.effective_dma_ms_per_token = est.raw_dma_ms_per_token * (1.0 - overlap) + launch_ms;
-    if (est.effective_dma_ms_per_token > 0.0) {
-        est.dma_ceiling_tok_per_sec = 1000.0 / est.effective_dma_ms_per_token;
+    const double raw_launch_ms = (std::isfinite(spec.per_layer_launch_overhead_us) && spec.per_layer_launch_overhead_us > 0.0)
+                                     ? (spec.per_layer_launch_overhead_us * static_cast<double>(spec.n_qsa_layers) * 1.0e-3)
+                                     : 0.0;
+    const double launch_ms = std::isfinite(raw_launch_ms) ? raw_launch_ms : 0.0;
+    const double eff_ms = est.raw_dma_ms_per_token * (1.0 - overlap) + launch_ms;
+    est.effective_dma_ms_per_token = std::isfinite(eff_ms) ? eff_ms : 0.0;
+    if (std::isfinite(est.effective_dma_ms_per_token) && est.effective_dma_ms_per_token > 0.0) {
+        const double ceil_tps = 1000.0 / est.effective_dma_ms_per_token;
+        est.dma_ceiling_tok_per_sec = std::isfinite(ceil_tps) ? ceil_tps : 0.0;
     }
     return est;
 }
@@ -541,7 +563,9 @@ inline QsaHostKvSafetyVerdict verify_qsa_host_kv_zero_ssd_safety(
         v.host_ram_used_bytes = qsa_sat_add_u64(spec.os_reserve_bytes, spec.host_weights_and_runtime_bytes);
         v.host_ram_fits = (v.host_ram_used_bytes != kMaxU64) && (v.host_ram_used_bytes <= spec.host_ram_total_bytes);
         v.host_ram_headroom_bytes = v.host_ram_fits ? (spec.host_ram_total_bytes - v.host_ram_used_bytes) : 0ULL;
-        v.ssd_spill_bytes = v.host_ram_fits ? 0ULL : (v.host_ram_used_bytes - spec.host_ram_total_bytes);
+        v.ssd_spill_bytes = v.host_ram_fits
+            ? 0ULL
+            : ((v.host_ram_used_bytes == kMaxU64) ? kMaxU64 : (v.host_ram_used_bytes - spec.host_ram_total_bytes));
         v.vram_scratch_fits = true;
         v.pinned_cap_ok = true;
         v.zero_ssd_safe = v.host_ram_fits;
@@ -584,7 +608,9 @@ inline QsaHostKvSafetyVerdict verify_qsa_host_kv_zero_ssd_safety(
     v.host_ram_fits = (v.host_kv_bytes != kMaxU64) && (v.host_ram_used_bytes != kMaxU64) &&
                       (v.host_ram_used_bytes <= spec.host_ram_total_bytes);
     v.host_ram_headroom_bytes = v.host_ram_fits ? (spec.host_ram_total_bytes - v.host_ram_used_bytes) : 0ULL;
-    v.ssd_spill_bytes = v.host_ram_fits ? 0ULL : (v.host_ram_used_bytes - spec.host_ram_total_bytes);
+    v.ssd_spill_bytes = v.host_ram_fits
+        ? 0ULL
+        : ((v.host_kv_bytes == kMaxU64 || v.host_ram_used_bytes == kMaxU64) ? kMaxU64 : (v.host_ram_used_bytes - spec.host_ram_total_bytes));
 
     v.vram_scratch_bytes = scratch.total_bytes;
     v.vram_saved_bytes = (v.host_kv_bytes > v.vram_scratch_bytes)
@@ -617,7 +643,7 @@ struct QsaDynamicHotColdBudget {
     uint64_t hot_vram_bytes = 0;
     uint64_t cold_host_ram_bytes = 0;
     uint64_t mall_pinned_bytes = 0;
-    bool within_display_cap = true;      ///< hot_vram_bytes + base_vram_bytes <= 15360 MiB
+    bool within_display_cap = true;      ///< hot_vram_bytes <= 15360 MiB (budget must already exclude base_vram_bytes)
     bool within_mall_pin_cap = true;     ///< mall_pinned_bytes <= 52 MiB
     bool zero_leak_accounting = true;    ///< pinned_hot + dynamic_hot + cold_host_ram == total_blocks
 };

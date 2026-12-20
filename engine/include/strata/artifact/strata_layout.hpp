@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 
 namespace strata::artifact {
@@ -36,7 +37,8 @@ struct Probe {
     StrataSectionEntry sec[STRATA_NUM_SECTIONS]{};
     bool aligned = true;   // every non-empty section starts on the layout's page
     bool ids = true;       // section_id == index for all six
-    bool ranges = true;    // non-empty: >= 4 KiB, no overflow, ends inside the file (when its size is known), no overlap
+    bool sane_ranges = true;  // non-empty: >= 4 KiB, no overflow, no overlap (excludes EOF truncation)
+    bool ranges = true;       // sane_ranges plus ends inside the file (when its size is known)
     bool any_section = false;  // at least one section has bytes
     std::string why;       // first thing that failed
     bool strict() const { return aligned && ids && ranges && any_section; }
@@ -44,6 +46,13 @@ struct Probe {
 
 inline Probe probe_table(const uint8_t* frame, size_t table_off, uint64_t page, uint64_t file_size) {
     Probe p;
+    if (page == 0) {
+        p.aligned = false;
+        p.sane_ranges = false;
+        p.ranges = false;
+        p.why = "zero page size";
+        return p;
+    }
     for (int i = 0; i < STRATA_NUM_SECTIONS; ++i)
         std::memcpy(&p.sec[i], frame + table_off + i * sizeof(StrataSectionEntry), sizeof(StrataSectionEntry));
     auto fail = [&](bool& flag, const std::string& msg) {
@@ -59,20 +68,22 @@ inline Probe probe_table(const uint8_t* frame, size_t table_off, uint64_t page, 
         if (s.file_offset % page != 0)
             fail(p.aligned, "Section " + std::to_string(i) + " is not " + std::to_string(page / 1024) + " KiB aligned (offset " +
                                 std::to_string(s.file_offset) + ")");
-        if (s.file_offset < STRATA_PAGE_SIZE || s.file_offset + s.byte_length < s.file_offset)
+        if (s.file_offset < STRATA_PAGE_SIZE || s.file_offset + s.byte_length < s.file_offset) {
+            p.sane_ranges = false;
             fail(p.ranges, "Section " + std::to_string(i) + " has an impossible offset " + std::to_string(s.file_offset));
-        else if (file_size != 0 && s.file_offset + s.byte_length > file_size)
+        } else if (file_size != 0 && s.file_offset + s.byte_length > file_size)
             fail(p.ranges, "Section " + std::to_string(i) + " ends past the end of the file (truncated file?)");
     }
-    if (p.ranges) {
+    if (p.sane_ranges) {
         // At most 15 pairs. No sort or temporary pointer array needed, and the first failure names
         // the two section ids directly even when the file stores them out of order.
-        for (int i = 0; i < STRATA_NUM_SECTIONS && p.ranges; ++i) {
+        for (int i = 0; i < STRATA_NUM_SECTIONS && p.sane_ranges; ++i) {
             const auto& a = p.sec[i];
             if (!a.byte_length) continue;
             for (int j = 0; j < i; ++j) {
                 const auto& b = p.sec[j];
                 if (b.byte_length && a.file_offset < b.file_offset + b.byte_length && b.file_offset < a.file_offset + a.byte_length) {
+                    p.sane_ranges = false;
                     fail(p.ranges, "Sections " + std::to_string(b.section_id) + " and " + std::to_string(a.section_id) + " overlap");
                     break;
                 }
@@ -89,7 +100,7 @@ inline Probe probe_table(const uint8_t* frame, size_t table_off, uint64_t page, 
 // False with `err` set on any header that is neither layout; `out` is only touched on success.
 inline bool strata_parse_header_frame(const uint8_t* frame, size_t frame_len, uint64_t file_size, StrataHeader& out, std::string& err) {
     static const uint8_t kMagic[8] = {'S', 'T', 'R', 'A', 'T', 'A', 0x00, 0x01};
-    if (frame_len < STRATA_HEADER_NEED) {
+    if (!frame || frame_len < STRATA_HEADER_NEED) {
         err = "Short .strata header frame";
         return false;
     }
@@ -117,7 +128,7 @@ inline bool strata_parse_header_frame(const uint8_t* frame, size_t frame_len, ui
     if (b.strict()) {
         pick = &b;
         h.layout = StrataLayout::Page16K;
-    } else if (a.aligned && a.ids && a.any_section) {
+    } else if (a.aligned && a.ids && a.any_section && a.sane_ranges) {
         // the old rule (4 KiB aligned) plus section_id == index, which every writer sets, and at least one section: a torn
         // or foreign 16 KiB header read at 0x10 comes out as empty sections and must not pass as an old file with nothing in it
         pick = &a;
@@ -151,12 +162,20 @@ inline bool strata_section3_entry_count(const StrataHeader& h, uint64_t s3_bytes
             err = "Section 3 (" + std::to_string(s3_bytes) + " B) does not match the manifest's " + std::to_string(manifest_n) + " expert entries";
             return false;
         }
+        if (manifest_n > std::numeric_limits<size_t>::max()) {
+            err = "Section 3 entry count exceeds addressable size_t";
+            return false;
+        }
         n = static_cast<size_t>(manifest_n);
         return true;
     }
     if (s3_bytes % entry != 0) {
         err = has_order ? "Section 3 v1.1 byte_length not a multiple of 34 B (32 B entry + 2 B vram_load_order)"
                         : "Section 3 byte_length not a multiple of 32 B StrataExpertEntry";
+        return false;
+    }
+    if (exact > std::numeric_limits<size_t>::max()) {
+        err = "Section 3 entry count exceeds addressable size_t";
         return false;
     }
     n = static_cast<size_t>(exact);
@@ -212,7 +231,7 @@ inline bool strata_manifest_top_value(const std::string& json, const char* key, 
             ++depth;
             ++i;
         } else if (c == '}' || c == ']') {
-            --depth;
+            if (depth > 0) --depth;
             ++i;
         } else if (c == '"') {
             // A top-level value (e.g. a long chat template) is not a key. Keep at most enough

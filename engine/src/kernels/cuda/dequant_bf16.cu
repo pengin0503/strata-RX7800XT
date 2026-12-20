@@ -489,7 +489,7 @@ template <typename T>
 void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, T* out, void* stream,
             int64_t ld = 0) {
     int be = 0, bb = 0;
-    if (!geometry(type, be, bb) || cols % be != 0 || rows <= 0) {
+    if (blocks == nullptr || out == nullptr || row0 < 0 || cols <= 0 || !geometry(type, be, bb) || cols % be != 0 || rows <= 0) {
         std::fprintf(stderr, "dequant: unsupported type %d or shape %lld x %lld\n", type, (long long) rows,
                      (long long) cols);
         std::exit(1);
@@ -598,6 +598,11 @@ void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows,
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream) {
     if (iq_only(ggml_type)) {
+        if (blocks == nullptr || out == nullptr || row0 < 0 || rows <= 0 || cols <= 0) {
+            std::fprintf(stderr, "dequant_f16: invalid arguments
+");
+            std::exit(1);
+        }
         iq_dequant_f16(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,
                        out, stream);
         return;
@@ -616,6 +621,11 @@ bool dequant_f16_ld(int ggml_type, const void* blocks, int64_t row0, int64_t row
 
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream) {
     if (iq_only(ggml_type)) {
+        if (blocks == nullptr || out == nullptr || row0 < 0 || rows <= 0 || cols <= 0) {
+            std::fprintf(stderr, "dequant_f32: invalid arguments
+");
+            std::exit(1);
+        }
         iq_dequant_f32(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,
                        out, stream);
         return;

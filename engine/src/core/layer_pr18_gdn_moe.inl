@@ -31,7 +31,7 @@ void pr18_ensure_model_loaded(Pr18RuntimeHooks& hooks) {
     std::lock_guard<std::mutex> lock(pr18_layer_hooks_mutex());
     if (!once.load(std::memory_order_relaxed)) {
         if (!hooks.model_loaded()) (void) hooks.on_model_load(kRx7800XtSafeHipCapMiB, false, 32768u);
-        once.store(true, std::memory_order_release);
+        if (hooks.model_loaded()) once.store(true, std::memory_order_release);
     }
 }
 

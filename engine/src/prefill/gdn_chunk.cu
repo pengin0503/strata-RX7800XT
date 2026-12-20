@@ -671,16 +671,17 @@ struct Ws {
         cap = 0;
         cudaGetLastError();
         const size_t mat = chunks * kChunkMatElems;
-        if (cudaMalloc((void**) &A, mat * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &P, mat * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &gcum, (size_t) chunks * CH * HV * sizeof(float)) != cudaSuccess) {
+        cudaError_t err = cudaMalloc((void**) &A, mat * sizeof(float));
+        if (err == cudaSuccess) err = cudaMalloc((void**) &P, mat * sizeof(float));
+        if (err == cudaSuccess) err = cudaMalloc((void**) &gcum, (size_t) chunks * CH * HV * sizeof(float));
+        if (err != cudaSuccess) {
             int dev = 0;
-            cudaGetDevice(&dev);
+            (void) cudaGetDevice(&dev);
             size_t fb = 0, tb = 0;
-            cudaMemGetInfo(&fb, &tb);
+            (void) cudaMemGetInfo(&fb, &tb);
             std::fprintf(stderr, "gdn_chunk: workspace alloc failed (%zu chunks, device %d, %.1f of %.1f MiB free): %s\n",
                          chunks, dev, (double) fb / 1048576.0, (double) tb / 1048576.0,
-                         cudaGetErrorString(cudaGetLastError()));
+                         cudaGetErrorString(err));
             std::exit(1);
         }
         cap = chunks;
@@ -700,17 +701,19 @@ Ws& ws(int dev) {
 
 #if !defined(__HIPCC__)
 int gdn_chunk_cc_of(int dev) {
-    static int cc[64] = {};
+    static std::atomic<int> cc[64]{};
     if (dev < 0 || dev >= 64) return 0;
-    if (cc[dev] == 0) {
+    int v = cc[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
             cudaGetLastError();
             return 0;
         }
-        cc[dev] = p.major * 10 + p.minor;
+        v = p.major * 10 + p.minor;
+        cc[dev].store(v, std::memory_order_relaxed);
     }
-    return cc[dev];
+    return v;
 }
 
 #if defined(STRATA_EXPERIMENTAL_SM60)
@@ -811,12 +814,19 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     }
     auto prof_end = [&](int idx, bool restart) {
         if (!prof) return;
-        cudaEventRecord(pe1, cs);
-        if (cudaEventQuery(pe1) == cudaErrorNotReady) cudaEventSynchronize(pe1);
+        if (cudaEventRecord(pe1, cs) != cudaSuccess) { (void) cudaGetLastError(); prof = false; return; }
+        const cudaError_t q = cudaEventQuery(pe1);
+        if (q == cudaErrorNotReady) {
+            if (cudaEventSynchronize(pe1) != cudaSuccess) { (void) cudaGetLastError(); prof = false; return; }
+        } else if (q != cudaSuccess) {
+            (void) cudaGetLastError();
+            prof = false;
+            return;
+        }
         float dt = 0.0f;
-        cudaEventElapsedTime(&dt, pe0, pe1);
-        ms[idx] += dt;
-        if (restart) cudaEventRecord(pe0, cs);
+        if (cudaEventElapsedTime(&dt, pe0, pe1) == cudaSuccess) ms[idx] += dt;
+        else (void) cudaGetLastError();
+        if (restart && cudaEventRecord(pe0, cs) != cudaSuccess) { (void) cudaGetLastError(); prof = false; }
     };
     // One dynamic hint per invocation, not one getenv per 2048-token
     // segment. A short final segment still uses its own byte threshold.

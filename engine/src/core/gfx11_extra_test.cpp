@@ -173,9 +173,9 @@ int main() {
 
         put_var("STRATA_GFX1101_V7", "1");
         const auto v7_win = gfx11_discrete_exact_env("gfx1101", false, true);
-        CHECK(v7_win.size() == 34);
+        CHECK(v7_win.size() == 33);
         CHECK(has_kv(v7_win, "STRATA_PLE_RAM_NOPIN", "1"));
-        CHECK(has_kv(v7_win, "GPU_MAX_HW_QUEUES", "1"));
+        CHECK(!has_kv(v7_win, "GPU_MAX_HW_QUEUES", "1"));
         CHECK(!has_kv(v7_win, "GPU_MAX_HW_QUEUES", "6"));
         unset_var("STRATA_GFX1101_V7");
 

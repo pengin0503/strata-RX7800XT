@@ -30,8 +30,6 @@
 #include <cstring>
 #include <vector>
 
-#include "gfx1101_rdna3_isa_primitives.cuh"
-
 #include "../nemochonk_config.hpp"
 
 #if __has_include("strata/gfx1101/arch_and_mem.cuh")
@@ -617,9 +615,9 @@ void moe_w4a16_prefill_rdna3_kernel(
       float val = 0.0f;
       if (row < valid_rows && k_global < static_cast<uint32_t>(k_dim)) {
         const int32_t src_row = (stage == MoeGemmStage::kGemm1ClampedRelu2NoMul)
-                                    ? block_token_ids[blk_idx * static_cast<int32_t>(kMoeWmmaBlockM) +
+                                    ? block_token_ids[static_cast<uint64_t>(blk_idx) * static_cast<uint64_t>(kMoeWmmaBlockM) +
                                                       static_cast<int32_t>(row)]
-                                    : block_routed_rows[blk_idx * static_cast<int32_t>(kMoeWmmaBlockM) +
+                                    : block_routed_rows[static_cast<uint64_t>(blk_idx) * static_cast<uint64_t>(kMoeWmmaBlockM) +
                                                         static_cast<int32_t>(row)];
         val = activations[static_cast<uint64_t>(src_row) * static_cast<uint64_t>(k_dim) + k_global];
       }
@@ -747,13 +745,14 @@ void moe_w4a16_prefill_rdna3_kernel(
       if (row_in_blk >= valid_rows) {
         continue;
       }
-      const int32_t blk_entry =
-          blk_idx * static_cast<int32_t>(kMoeWmmaBlockM) + static_cast<int32_t>(row_in_blk);
+      const uint64_t blk_entry =
+          static_cast<uint64_t>(blk_idx) * static_cast<uint64_t>(kMoeWmmaBlockM) +
+          static_cast<uint64_t>(row_in_blk);
       const int32_t dst_row = block_routed_rows[blk_entry];
       float val = acc[nt][r];
       if (stage == MoeGemmStage::kGemm1ClampedRelu2NoMul) {
         val = moe_clamped_relu2_no_mul(val, clamp_limit);
-      } else if (apply_router_weights != 0) {
+      } else if (apply_router_weights != 0 && block_router_weights != nullptr) {
         val *= block_router_weights[blk_entry];
       }
       output[static_cast<uint64_t>(dst_row) * static_cast<uint64_t>(n_dim) + n_global] = val;
@@ -925,13 +924,14 @@ inline bool build_sorted_expert_blocks(
   entries.reserve(static_cast<size_t>(routed_rows));
   for (int32_t r = 0; r < routed_rows; ++r) {
     const int32_t eid = routed_expert_ids[r];
-    if (eid < 0 || eid >= num_experts) {
+    const int32_t tid = routed_token_ids[r];
+    if (eid < 0 || eid >= num_experts || tid < 0) {
       return false;
     }
     RowEntry e{};
     e.expert_id = eid;
     e.routed_row = r;
-    e.token_id = routed_token_ids[r];
+    e.token_id = tid;
     e.weight = (router_weights != nullptr) ? router_weights[r] : 1.0f;
     entries.push_back(e);
   }
@@ -1021,16 +1021,27 @@ inline bool moe_w4a16_prefill_rdna3(
     return false;
   }
 
-  const int32_t routed_rows =
-      (params.routed_rows > 0) ? params.routed_rows : (params.num_tokens * params.top_k);
-  if (routed_rows <= 0) {
+  const uint64_t routed_rows_u64 =
+      (params.routed_rows > 0)
+          ? static_cast<uint64_t>(params.routed_rows)
+          : (static_cast<uint64_t>(params.num_tokens) * static_cast<uint64_t>(params.top_k));
+  if (routed_rows_u64 == 0u ||
+      routed_rows_u64 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
     return false;
   }
+  const int32_t routed_rows = static_cast<int32_t>(routed_rows_u64);
 
   std::vector<SortedMoeBlock> blocks;
   if (!build_sorted_expert_blocks(routed_expert_ids, routed_token_ids, router_weights,
                                   routed_rows, params.num_experts, &blocks)) {
     return false;
+  }
+  if (params.stage == MoeGemmStage::kGemm1ClampedRelu2NoMul) {
+    for (int32_t r = 0; r < routed_rows; ++r) {
+      if (routed_token_ids[r] < 0 || routed_token_ids[r] >= params.num_tokens) {
+        return false;
+      }
+    }
   }
 
   const MoeKernelPath path = select_rdna3_moe_path(params.num_tokens, routed_rows);

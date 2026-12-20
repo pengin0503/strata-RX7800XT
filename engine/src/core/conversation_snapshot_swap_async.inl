@@ -269,6 +269,7 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
         if (end > 0) {
             for (size_t i = 0; i < 4; ++i) {
                 if (saved[i]->empty()) continue;
+                if (saved[i]->size() % size_t(end) != 0) return false;
                 const size_t page_bytes = saved[i]->size() / size_t(end);
                 if (!kv_ring_verify_spans(end, st.n_slots, [&](int64_t page, int64_t slot, int64_t rows) {
                         const size_t start = size_t(page) * page_bytes;
@@ -485,7 +486,7 @@ size_t conversation_park_vram_release_all() {
             ++w;
             continue;
         }
-        freed += v.slots[r]->cap;
+        freed = (v.slots[r]->cap > SIZE_MAX - freed) ? SIZE_MAX : (freed + v.slots[r]->cap);
         vram_kv_free(*v.slots[r]);
     }
     v.slots.resize(w);
@@ -496,7 +497,7 @@ size_t conversation_park_vram_release_all() {
         (void) cudaFree(a.stage);
         if (cur != a.dev) (void) cudaSetDevice(cur);
         (void) cudaGetLastError();
-        freed += a.cap;
+        freed = (a.cap > SIZE_MAX - freed) ? SIZE_MAX : (freed + a.cap);
         a.stage = nullptr; a.cap = 0;
     }
     return freed;

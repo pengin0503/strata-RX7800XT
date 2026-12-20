@@ -63,8 +63,9 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (a == "--tpr") {
-            if (!parse_pos_int(val(), 1, 1024, threads_per_row)) {
-                std::fprintf(stderr, "--tpr must be an integer in 1..1024\n");
+            if (!parse_pos_int(val(), 1, 1024, threads_per_row) ||
+                (threads_per_row & (threads_per_row - 1)) != 0) {
+                std::fprintf(stderr, "--tpr must be a power of two in 1..1024\n");
                 return 2;
             }
         } else if (a == "--help" || a == "-h") {

@@ -46,16 +46,18 @@ STRATA_GFX1101_HD float sanitize_finite_f32(float x, float fallback = 0.0f) noex
 /// input guard (`min_clamp` default `1e-30f`).
 STRATA_GFX1101_HD float rsq_f32(float x, float min_clamp = kDefaultRsqClamp) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
-    const float safe_x = (isfinite(x) && x > min_clamp) ? x : min_clamp;
+    const float safe_clamp = (isfinite(min_clamp) && min_clamp > 0.0f) ? min_clamp : kDefaultRsqClamp;
+    const float safe_x = (isfinite(x) && x > safe_clamp) ? x : safe_clamp;
 #if defined(__GFX11__)
     float inv = 0.0f;
-    __asm__ volatile("v_rsq_f32 %0, %1" : "=v"(inv) : "v"(safe_x));
+    __asm__("v_rsq_f32 %0, %1" : "=v"(inv) : "v"(safe_x));
     return inv;
 #else
     return rsqrtf(safe_x);
 #endif
 #else
-    const float safe_x = (std::isfinite(x) && x > min_clamp) ? x : min_clamp;
+    const float safe_clamp = (std::isfinite(min_clamp) && min_clamp > 0.0f) ? min_clamp : kDefaultRsqClamp;
+    const float safe_x = (std::isfinite(x) && x > safe_clamp) ? x : safe_clamp;
     return 1.0f / std::sqrt(safe_x);
 #endif
 }
@@ -78,7 +80,7 @@ STRATA_GFX1101_HD float rsq_f32_raw(float x) noexcept {
 STRATA_GFX1101_HD float exp2_f32(float x) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
     float out = 0.0f;
-    __asm__ volatile("v_exp_f32 %0, %1" : "=v"(out) : "v"(x));
+    __asm__("v_exp_f32 %0, %1" : "=v"(out) : "v"(x));
     return out;
 #elif defined(__HIP_DEVICE_COMPILE__)
     return exp2f(x);
@@ -116,13 +118,15 @@ STRATA_GFX1101_HD float angle_f64_to_frac_turns(double angle_rad) noexcept {
         return 0.0f;
     }
     const double raw_turns = angle_rad * kInvTwoPiF64;
-    return static_cast<float>(raw_turns - floor(raw_turns));
+    const float frac = static_cast<float>(raw_turns - floor(raw_turns));
+    return (frac >= 1.0f) ? 0.0f : frac;
 #else
     if (!std::isfinite(angle_rad)) {
         return 0.0f;
     }
     const double raw_turns = angle_rad * kInvTwoPiF64;
-    return static_cast<float>(raw_turns - std::floor(raw_turns));
+    const float frac = static_cast<float>(raw_turns - std::floor(raw_turns));
+    return (frac >= 1.0f) ? 0.0f : frac;
 #endif
 }
 
@@ -135,11 +139,14 @@ STRATA_GFX1101_HD void sincos_turns_f32(float turns, float& out_sin, float& out_
 #else
     safe_turns -= std::floor(safe_turns);
 #endif
+    if (safe_turns >= 1.0f) {
+        safe_turns = 0.0f;
+    }
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
     float s = 0.0f;
     float c = 1.0f;
-    __asm__ volatile("v_sin_f32 %0, %1" : "=v"(s) : "v"(safe_turns));
-    __asm__ volatile("v_cos_f32 %0, %1" : "=v"(c) : "v"(safe_turns));
+    __asm__("v_sin_f32 %0, %1" : "=v"(s) : "v"(safe_turns));
+    __asm__("v_cos_f32 %0, %1" : "=v"(c) : "v"(safe_turns));
     out_sin = s;
     out_cos = c;
 #elif defined(__HIP_DEVICE_COMPILE__)
@@ -185,6 +192,9 @@ STRATA_GFX1101_HD float safe_sigmoid_f32(float x) noexcept {
 /// Overflow- and NaN-safe SiLU (Swish): `x * sigmoid(x)`.
 STRATA_GFX1101_HD float safe_silu_f32(float x) noexcept {
     const float sx = sanitize_finite_f32(x, 0.0f);
+    if (sx < -88.0f) {
+        return 0.0f;
+    }
     return sx * safe_sigmoid_f32(sx);
 }
 
@@ -196,9 +206,11 @@ STRATA_GFX1101_HD float safe_softplus_f32(
     float threshold = 20.0f) noexcept {
     const float sx = sanitize_finite_f32(x, 0.0f);
     const float raw_b = sanitize_finite_f32(beta, 1.0f);
-    const float sb = (raw_b > 0.0f) ? raw_b : 1.0f;
+    const float sb = (raw_b >= 1.0e-30f) ? raw_b : 1.0f;
+    const float raw_t = sanitize_finite_f32(threshold, 20.0f);
+    const float st = (raw_t < 0.0f) ? 0.0f : ((raw_t > 88.0f) ? 88.0f : raw_t);
     const float bx = sb * sx;
-    if (bx > threshold) {
+    if (bx > st) {
         return sx;
     }
     if (bx < -88.0f) {
@@ -215,11 +227,12 @@ STRATA_GFX1101_HD float safe_softplus_f32(
 /// (default `max_val = 65504.0f` for FP16 downstream safety).
 STRATA_GFX1101_HD float clamped_relu2_f32(float x, float max_val = 65504.0f) noexcept {
     const float sx = sanitize_finite_f32(x, 0.0f);
-    if (sx <= 0.0f) {
+    const float safe_max = sanitize_finite_f32(max_val, 0.0f);
+    if (sx <= 0.0f || safe_max <= 0.0f) {
         return 0.0f;
     }
     const float sq = sx * sx;
-    return (sq > max_val) ? max_val : sq;
+    return (sq > safe_max) ? safe_max : sq;
 }
 
 }  // namespace strata::gfx1101::math

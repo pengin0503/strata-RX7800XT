@@ -129,6 +129,7 @@ inline uint16_t float_to_fp16(float value) noexcept {
   if (exp == 128) return static_cast<uint16_t>(sign | (mant == 0 ? 0x7C00u : (0x7E00u | (mant >> 13))));
   if (exp > 15) return static_cast<uint16_t>(sign | 0x7BFFu);
   if (exp < -14) {
+    if (exp == -25 && mant > 0u) return static_cast<uint16_t>(sign | 1u);
     if (exp < -24) return static_cast<uint16_t>(sign);
     mant |= 0x800000u;
     const uint32_t shift = static_cast<uint32_t>(-14 - exp + 13);
@@ -717,6 +718,7 @@ inline void dequant_lloyd_4bit_block(const uint8_t* idx, float scale, float* out
 // ============================================================================
 
 inline void qjl_pack_signs_scalar(const float* proj, uint8_t* out_signs, int dim) noexcept {
+  if (!proj || !out_signs || dim <= 0) return;
   const int n_bytes = dim / 8;
   for (int b = 0; b < n_bytes; ++b) {
     uint8_t mask = 0u;
@@ -831,6 +833,7 @@ inline float dot_qjl_1bit_residual_avx2(const float* q_qjl, const uint8_t* k_sig
 #endif  // STRATA_TQ_X86_SIMD
 
 inline void qjl_pack_signs(const float* proj, uint8_t* out_signs, int dim) noexcept {
+  if (!proj || !out_signs || dim <= 0) return;
 #if STRATA_TQ_X86_SIMD
   const TurboQuantSimdIsa isa = detect_turboquant_simd_isa();
   if (isa == TurboQuantSimdIsa::AVX512F && dim >= 16 && (dim & 15) == 0) {
@@ -920,7 +923,11 @@ inline bool quantize_k_rotated_q8(const float* k_in, int dim,
   std::vector<float> heap_rot;
   float* rot = stack_rot;
   if (dim > 256) {
-    heap_rot.resize(static_cast<std::size_t>(dim));
+    try {
+      heap_rot.resize(static_cast<std::size_t>(dim));
+    } catch (...) {
+      return false;
+    }
     rot = heap_rot.data();
   }
   for (int i = 0; i < dim; ++i) {
@@ -930,7 +937,7 @@ inline bool quantize_k_rotated_q8(const float* k_in, int dim,
   if (!rht_forward_inplace(rot, dim, seed)) return false;
 
   float max_abs = 0.0f;
-  for (int i = 0; i < dim; ++i) max_abs = std::max(max_abs, std::fabs(rot[i]));
+  for (int i = 0; i < dim; ++i) max_abs = (std::max)(max_abs, std::fabs(rot[i]));
 
   if (!std::isfinite(max_abs) || max_abs <= kZeroNormEpsilon) {
     *out_scale_f32 = 0.0f;
@@ -1089,7 +1096,7 @@ inline float dot_turboquant_3bit_mse_only(const PreparedQueryTurboQuant& pq,
                                           const QuantizedKeyTurboQuant3Qjl& qk) noexcept {
   if (!is_supported_head_dim(qk.dim) || pq.dim != qk.dim) return 0.0f;
   const float k_norm = fp16_to_float(qk.k_norm_f16);
-  if (k_norm <= kZeroNormEpsilon) return 0.0f;
+  if (!std::isfinite(k_norm) || k_norm <= kZeroNormEpsilon) return 0.0f;
 
   alignas(64) uint8_t idx[256];
   alignas(64) float recon[256];
@@ -1103,16 +1110,19 @@ inline float dot_turboquant_3bit_mse_only(const PreparedQueryTurboQuant& pq,
   for (int i = 0; i < qk.dim; ++i) {
     acc += static_cast<double>(pq.q_rot[i]) * static_cast<double>(recon[i]);
   }
-  return static_cast<float>(acc);
+  const float out = static_cast<float>(acc);
+  return std::isfinite(out) ? out : 0.0f;
 }
 
 inline float dot_turboquant_3bit_qjl_unbiased(const PreparedQueryTurboQuant& pq,
                                               const QuantizedKeyTurboQuant3Qjl& qk) noexcept {
+  const float k_norm = fp16_to_float(qk.k_norm_f16);
+  if (!std::isfinite(k_norm) || k_norm <= kZeroNormEpsilon) return 0.0f;
   const float mse_dot = dot_turboquant_3bit_mse_only(pq, qk);
-  if (fp16_to_float(qk.k_norm_f16) <= kZeroNormEpsilon) return 0.0f;
   const float r_norm = fp16_to_float(qk.r_norm_f16);
   const float qjl_corr = dot_qjl_1bit_residual(pq.q_qjl, qk.qjl_signs, r_norm, qk.dim);
-  return mse_dot + qjl_corr;
+  const float total = mse_dot + qjl_corr;
+  return std::isfinite(total) ? total : 0.0f;
 }
 
 struct QuantizedValuePacked {
@@ -1366,7 +1376,7 @@ struct TurboQuantTierPolicy {
   }
 
   uint64_t compressed_kv_bytes_per_head(uint32_t head_dim) const noexcept {
-    if (head_dim == 0) return 0ULL;
+    if (head_dim == 0 || head_dim > static_cast<uint32_t>((std::numeric_limits<int>::max)())) return 0ULL;
     const uint64_t scale_bytes = use_fp16_scales ? 2ULL : 4ULL;
     const int v_bits = (value_format == KvQuantFormat::LLOYD_MAX_3BIT) ? 3 : 4;
     const uint32_t eff_group = (v_group_size == 0 || v_group_size > head_dim || (head_dim % v_group_size) != 0)
@@ -1382,9 +1392,9 @@ struct TurboQuantTierPolicy {
     KvMemoryCompressionStats stats{};
     if (total_tokens == 0 || head_dim == 0 || num_kv_heads == 0 || num_layers == 0 || !is_valid(false)) return stats;
 
-    const uint32_t actual_sink = std::min(sink_tokens, total_tokens);
+    const uint32_t actual_sink = (std::min)(sink_tokens, total_tokens);
     const uint32_t remaining = total_tokens - actual_sink;
-    const uint32_t actual_recent = std::min(recent_window, remaining);
+    const uint32_t actual_recent = (std::min)(recent_window, remaining);
     const uint32_t actual_middle = remaining - actual_recent;
 
     stats.sink_token_count = actual_sink;
@@ -1580,7 +1590,7 @@ inline RotatedQ4ErrorBounds evaluate_rotated_q4_roundtrip(const float* ref,
       return b;
     }
     const double d = r - a;
-    b.max_abs_error = std::max(b.max_abs_error, std::fabs(d));
+    b.max_abs_error = (std::max)(b.max_abs_error, std::fabs(d));
     err_sq += d * d;
     ref_sq += r * r;
     app_sq += a * a;
@@ -1588,7 +1598,7 @@ inline RotatedQ4ErrorBounds evaluate_rotated_q4_roundtrip(const float* ref,
   }
   b.nmse = (ref_sq > 1e-12) ? (err_sq / ref_sq) : err_sq;
   const double denom = std::sqrt(ref_sq) * std::sqrt(app_sq);
-  b.cosine_similarity = (denom > 1e-12) ? (dot / denom) : 1.0;
+  b.cosine_similarity = (denom > 1e-12) ? (dot / denom) : (err_sq <= 1e-12 ? 1.0 : 0.0);
   // For unit-scaled attention logits z = (q . k) / sqrt(d), E[(delta z)^2] = NMSE / 2 -> KLD <= 0.5 * NMSE.
   b.estimated_kld_upper_bound = 0.5 * b.nmse;
   b.within_kld_budget = (b.nmse <= 0.012 && b.cosine_similarity >= 0.992 &&

@@ -1,0 +1,231 @@
+/**
+ * Managed local launcher for `strata-glimmer --serve` (Muse Glimmer 1.5-30B on RX 7800 XT).
+ * Exposes start/stop/status/LoRA scale controls for the Strata Desktop App and registers
+ * the running OpenAI-compatible SSE endpoint into `modelProviders`.
+ */
+import { spawn } from 'node:child_process';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+
+const DEFAULT_HOST = '127.0.0.1';
+const DEFAULT_PORT = 8088;
+const DEFAULT_CTX = 262144;
+
+function findGlimmerBinary(repoRoot) {
+  const envBin = process.env.STRATA_GLIMMER_BIN;
+  if (envBin && existsSync(envBin)) return envBin;
+  const candidates = [
+    join(repoRoot, 'build-glimmer-ninja', 'strata-glimmer'),
+    join(repoRoot, 'build-linux-hip', 'engine', 'src', 'glimmer', 'strata-glimmer'),
+    join(homedir(), 'Strata', 'build-glimmer-ninja', 'strata-glimmer'),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return candidates[0];
+}
+
+function findModelDir() {
+  const envDir = process.env.STRATA_GLIMMER_MODEL_DIR;
+  if (envDir && existsSync(envDir)) return envDir;
+  const homeDir = join(homedir(), 'muse-glimmer-1.5');
+  return existsSync(homeDir) ? homeDir : '';
+}
+
+function discoverAssets(modelDir) {
+  const assets = {
+    modelDir,
+    baseModel: '',
+    dflashModel: '',
+    loras: [],
+  };
+  if (!modelDir || !existsSync(modelDir)) return assets;
+  const baseCandidate = join(modelDir, 'IQ3_XXS', 'Muse-Glimmer-1.5-30B-IQ3_XXS.gguf');
+  if (existsSync(baseCandidate)) assets.baseModel = baseCandidate;
+  const dfCandidate = join(modelDir, 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf');
+  if (existsSync(dfCandidate)) assets.dflashModel = dfCandidate;
+
+  try {
+    for (const entry of readdirSync(modelDir)) {
+      if (/lora/i.test(entry) && /\.gguf$/i.test(entry)) {
+        assets.loras.push({
+          name: entry.replace(/\.gguf$/i, ''),
+          path: join(modelDir, entry),
+        });
+      }
+    }
+  } catch {
+    // ignore read errors
+  }
+  assets.loras.sort((a, b) => a.name.localeCompare(b.name));
+  return assets;
+}
+
+export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
+  const repoRoot = resolve(rootDir || join(process.cwd(), '..', '..'));
+  let child = null;
+  let activeConfig = null;
+  let lastError = '';
+
+  const baseUrlOf = (port = DEFAULT_PORT) => `http://${DEFAULT_HOST}:${port}`;
+
+  async function probeLive(port = DEFAULT_PORT) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 1500);
+      const res = await fetch(`${baseUrlOf(port)}/v1/status`, { signal: ctrl.signal });
+      clearTimeout(t);
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    }
+  }
+
+  function ensureProviderRegistered(port, ctx) {
+    if (!modelProviders) return;
+    try {
+      const { connections } = modelProviders.list();
+      const targetUrl = `${baseUrlOf(port)}/v1`;
+      const existing = connections.find(
+        c => c.provider === 'strata-glimmer' || c.baseUrl === targetUrl,
+      );
+      modelProviders.save({
+        ...(existing ? { id: existing.id } : {}),
+        kind: 'provider',
+        provider: 'strata-glimmer',
+        name: 'Muse Glimmer 1.5-30B (Local RX 7800 XT)',
+        baseUrl: targetUrl,
+        protocol: 'openai-chat',
+        apiKey: '',
+        models: [
+          {
+            id: 'muse-glimmer-1.5-30b',
+            name: 'Muse Glimmer 1.5-30B (DFlash-2 · 256K)',
+            contextMax: ctx,
+            maxOutput: 8192,
+            vision: false,
+            reasoning: true,
+          },
+        ],
+      });
+    } catch {
+      // best effort registration
+    }
+  }
+
+  async function status() {
+    const binPath = findGlimmerBinary(repoRoot);
+    const assets = discoverAssets(findModelDir());
+    const port = activeConfig?.port ?? DEFAULT_PORT;
+    const live = await probeLive(port);
+    return {
+      running: Boolean(live),
+      managedPid: child && !child.killed ? child.pid : null,
+      binPath,
+      binExists: existsSync(binPath),
+      port,
+      baseUrl: `${baseUrlOf(port)}/v1`,
+      assets,
+      live,
+      activeConfig,
+      lastError,
+    };
+  }
+
+  async function start(opts = {}) {
+    const binPath = findGlimmerBinary(repoRoot);
+    if (!existsSync(binPath)) {
+      throw new Error(`strata-glimmer binary not found at ${binPath}. Build with tools/FAST-BUILD-GLIMMER-LINUX.sh.`);
+    }
+    const assets = discoverAssets(findModelDir());
+    const modelPath = opts.modelPath || assets.baseModel;
+    if (!modelPath || !existsSync(modelPath)) {
+      throw new Error(`Muse Glimmer GGUF model not found: ${modelPath || '(unset)'}`);
+    }
+    const port = Number.isInteger(opts.port) && opts.port > 0 ? opts.port : DEFAULT_PORT;
+    const ctx = Number.isInteger(opts.ctx) && opts.ctx >= 4096 ? opts.ctx : DEFAULT_CTX;
+    const useDflash2 = opts.dflash2 !== false;
+    const dflashPath = useDflash2 ? (opts.dflashModelPath || assets.dflashModel) : '';
+    const loras = Array.isArray(opts.loras) ? opts.loras : [];
+
+    // Stop any previously managed instance first
+    await stop();
+
+    const args = ['--serve', '--host', DEFAULT_HOST, '--port', String(port), '--ctx', String(ctx), '--model', modelPath];
+    if (dflashPath && existsSync(dflashPath)) {
+      args.push('--dflash-model', dflashPath);
+    }
+    for (const item of loras) {
+      const p = typeof item === 'string' ? item : item?.path;
+      const sc = typeof item === 'object' && Number.isFinite(item?.scale) ? item.scale : 1.0;
+      if (p && existsSync(p)) {
+        args.push('--lora', sc === 1.0 ? p : `${p}:${sc}`);
+      }
+    }
+
+    const env = { ...process.env };
+    delete env.STRATA_DRIVE_TEMP;
+    delete env.GPU_MAX_HW_QUEUES;
+    delete env.HSA_OVERRIDE_GFX_VERSION;
+    const rocmLibs = '/opt/rocm/lib:/opt/rocm/core-10.2/lib';
+    env.LD_LIBRARY_PATH = env.LD_LIBRARY_PATH ? `${rocmLibs}:${env.LD_LIBRARY_PATH}` : rocmLibs;
+
+    lastError = '';
+    activeConfig = { port, ctx, modelPath, dflashPath, loras: loras.map(l => (typeof l === 'string' ? { path: l, scale: 1.0 } : l)) };
+    const proc = spawn(binPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = proc;
+
+    let stderrTail = '';
+    proc.stderr?.on('data', chunk => {
+      stderrTail = (stderrTail + String(chunk)).slice(-2000);
+    });
+    proc.on('exit', code => {
+      if (child === proc) child = null;
+      if (code && code !== 0) lastError = stderrTail.trim() || `strata-glimmer exited with code ${code}`;
+    });
+
+    // Wait up to 30s for /v1/status to report ok
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+      if (proc.exitCode !== null) {
+        throw new Error(stderrTail.trim() || `strata-glimmer exited early (code ${proc.exitCode})`);
+      }
+      const live = await probeLive(port);
+      if (live && live.status === 'ok') {
+        ensureProviderRegistered(port, ctx);
+        return await status();
+      }
+      await new Promise(r => setTimeout(r, 250));
+    }
+    throw new Error(`Timed out waiting for strata-glimmer on port ${port}`);
+  }
+
+  async function stop() {
+    if (!child) return await status();
+    const proc = child;
+    child = null;
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    await new Promise(r => setTimeout(r, 400));
+    return await status();
+  }
+
+  async function updateLoraScale(index, scale) {
+    const port = activeConfig?.port ?? DEFAULT_PORT;
+    const res = await fetch(`${baseUrlOf(port)}/v1/lora`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ index, scale }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data?.error?.message || 'Failed to update LoRA scale');
+    return data;
+  }
+
+  return { status, start, stop, updateLoraScale, basename };
+}

@@ -9,6 +9,7 @@ import { makePrivate } from './private-file.mjs';
 import { cancelOnAbort } from './stream-abort.mjs';
 
 export const PROVIDER_CATALOG = [
+  { id: 'strata-glimmer', name: 'Strata Glimmer · Muse 1.5-30B (Local)', baseUrl: 'http://127.0.0.1:8088/v1', protocol: 'openai-chat', localNoKey: true },
   { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', protocol: 'openai-responses' },
   { id: 'anthropic', name: 'Anthropic', baseUrl: 'https://api.anthropic.com/v1', protocol: 'anthropic' },
   { id: 'deepseek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com', protocol: 'openai-chat' },
@@ -151,7 +152,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     // An unchanged blank key means keep it; changing the destination requires a new key.
     const apiKey = body.clearKey ? '' : text(body.apiKey, 4096) || (sameDestination ? existing.apiKey : '') || '';
     if (/[\r\n]/.test(apiKey)) fail('The API key contains an invalid character.');
-    if (kind === 'provider' && !apiKey) fail('Enter this provider’s API key.');
+    if (kind === 'provider' && !catalog?.localNoKey && !apiKey) fail('Enter this provider’s API key.');
     const rows = Array.isArray(body.models) ? body.models : [];
     if (rows.length > 100) fail('Add up to 100 models to one connection.');
     const models = rows.map(row => {

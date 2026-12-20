@@ -1,0 +1,228 @@
+import { useEffect, useState } from 'react';
+import { api } from '../lib/client';
+import { Btn, ErrorNotice } from './ui';
+
+interface GlimmerLoraAsset {
+  name: string;
+  path: string;
+}
+
+interface GlimmerLiveLora {
+  index: number;
+  path: string;
+  scale: number;
+}
+
+interface GlimmerLiveStatus {
+  status: string;
+  model: string;
+  dflash2: boolean;
+  repacked16: boolean;
+  kv_global_q8: boolean;
+  max_ctx: number;
+  glob_kv_cap: number;
+  vram_free_mib: number;
+  vram_total_mib: number;
+  loras: GlimmerLiveLora[];
+}
+
+interface GlimmerStatusPayload {
+  running: boolean;
+  managedPid: number | null;
+  binPath: string;
+  binExists: boolean;
+  port: number;
+  baseUrl: string;
+  assets: {
+    modelDir: string;
+    baseModel: string;
+    dflashModel: string;
+    loras: GlimmerLoraAsset[];
+  };
+  live: GlimmerLiveStatus | null;
+  lastError: string;
+}
+
+const CTX_OPTIONS = [
+  { label: '256K (Q8_0 Global KV)', value: 262144 },
+  { label: '128K (Q8_0 Global KV)', value: 131072 },
+  { label: '64K (Q8_0 Global KV)', value: 65536 },
+  { label: '32K (FP16 KV)', value: 32768 },
+];
+
+export function GlimmerLocalCard() {
+  const [st, setSt] = useState<GlimmerStatusPayload | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [ctx, setCtx] = useState(262144);
+  const [dflash2, setDflash2] = useState(true);
+  const [selectedLoras, setSelectedLoras] = useState<Record<string, number>>({});
+
+  async function refresh() {
+    try {
+      const data = await api.get<GlimmerStatusPayload>('/api/glimmer/status');
+      setSt(data);
+      if (data.lastError) setErr(data.lastError);
+    } catch {
+      // ignore when endpoint is unavailable in isolated unit tests
+    }
+  }
+
+  useEffect(() => {
+    void refresh();
+  }, []);
+
+  if (!st || (!st.binExists && !st.assets.baseModel && !st.running)) {
+    return null;
+  }
+
+  const toggleLora = (path: string) => {
+    setSelectedLoras(prev => {
+      const next = { ...prev };
+      if (path in next) delete next[path];
+      else next[path] = 1.0;
+      return next;
+    });
+  };
+
+  async function handleStart() {
+    setBusy(true);
+    setErr('');
+    try {
+      const loras = Object.entries(selectedLoras).map(([path, scale]) => ({ path, scale }));
+      const data = await api.post<GlimmerStatusPayload>('/api/glimmer/start', {
+        ctx,
+        dflash2,
+        loras,
+      });
+      setSt(data);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleStop() {
+    setBusy(true);
+    setErr('');
+    try {
+      const data = await api.post<GlimmerStatusPayload>('/api/glimmer/stop', {});
+      setSt(data);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLiveLoraScale(index: number, scale: number) {
+    try {
+      await api.post('/api/glimmer/lora', { index, scale });
+      await refresh();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  return (
+    <section
+      className="card"
+      aria-label="Muse Glimmer 1.5-30B Local GPU"
+      style={{
+        padding: '16px 20px',
+        border: '1px solid var(--st-border, rgba(255,255,255,0.12))',
+        borderRadius: '12px',
+        background: 'var(--st-surface, rgba(255,255,255,0.03))',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '12px',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+        <div>
+          <strong style={{ fontSize: '15px' }}>Muse Glimmer 1.5-30B (Local RX 7800 XT)</strong>
+          <p className="xs muted" style={{ margin: '2px 0 0' }}>
+            {st.running && st.live
+              ? `Running on ${st.baseUrl} · DFlash-2 ${st.live.dflash2 ? 'ON' : 'OFF'} · Ctx ${Math.round(st.live.max_ctx / 1024)}K · VRAM free ${st.live.vram_free_mib} MiB`
+              : `Stopped · Ready to launch with DFlash-2 + 256K Q8_0 Global KV + LoRA stacking`}
+          </p>
+        </div>
+        <div style={{ display: 'flex', gap: '8px' }}>
+          {st.running ? (
+            <Btn size="sm" variant="danger" disabled={busy} onClick={() => void handleStop()}>
+              {busy ? 'Stopping…' : 'Stop Glimmer'}
+            </Btn>
+          ) : (
+            <Btn size="sm" variant="primary" disabled={busy || !st.binExists || !st.assets.baseModel} onClick={() => void handleStart()}>
+              {busy ? 'Starting…' : 'Start Glimmer (256K)'}
+            </Btn>
+          )}
+        </div>
+      </div>
+
+      {!st.running ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
+            <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <span>Context:</span>
+              <select
+                value={ctx}
+                onChange={e => setCtx(Number(e.target.value))}
+                style={{
+                  background: 'var(--st-bg, #111)',
+                  color: 'inherit',
+                  border: '1px solid var(--st-border, rgba(255,255,255,0.16))',
+                  borderRadius: '6px',
+                  padding: '4px 8px',
+                }}
+              >
+                {CTX_OPTIONS.map(o => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+              <input type="checkbox" checked={dflash2} onChange={e => setDflash2(e.target.checked)} />
+              <span>DFlash-2 Speculative Drafter (2× decode)</span>
+            </label>
+          </div>
+          {st.assets.loras.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              <span className="xs muted">LoRA Adapters (check 1 or more to stack):</span>
+              {st.assets.loras.map(l => {
+                const checked = l.path in selectedLoras;
+                return (
+                  <label key={l.path} className="small" style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
+                    <input type="checkbox" checked={checked} onChange={() => toggleLora(l.path)} />
+                    <span>{l.name}</span>
+                  </label>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+      ) : st.live && st.live.loras.length > 0 ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          <span className="xs muted">Active LoRAs (live scale adjustment, no reload):</span>
+          {st.live.loras.map(l => (
+            <div key={l.index} style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <span className="small" style={{ minWidth: '220px' }}>{l.path.split('/').pop()}</span>
+              <input
+                type="range"
+                min={0}
+                max={2}
+                step={0.1}
+                value={l.scale}
+                onChange={e => void handleLiveLoraScale(l.index, Number(e.target.value))}
+              />
+              <span className="xs muted">{l.scale.toFixed(1)}×</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {err ? <ErrorNotice message={err} onDismiss={() => setErr('')} /> : null}
+    </section>
+  );
+}

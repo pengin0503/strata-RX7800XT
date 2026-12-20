@@ -13,8 +13,12 @@
 #include <hip/hip_runtime.h>
 #endif
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -22,11 +26,14 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -453,27 +460,46 @@ class GlimmerE2EGpuRunner {
       }
     }
 
+    const char* kvq8_env = std::getenv("STRATA_GLIMMER_KV_Q8");
+    if (kvq8_env != nullptr) {
+      use_q8_global_kv_ = (kvq8_env[0] != '0');
+    } else {
+      use_q8_global_kv_ = (max_ctx_ > 32768U);  // Auto-enable Q8_0 Global KV above 32K (256K = 1,768 MiB, Lean Thm 78)
+    }
+
     const size_t kv_dim = static_cast<size_t>(cfg_.num_kv_heads) * cfg_.head_dim;
-    const size_t swa_layer_elems = static_cast<size_t>(cfg_.swa_window) * kv_dim;
-    const size_t glob_layer_elems = static_cast<size_t>(max_ctx_) * kv_dim;
-    const size_t total_kv_elems =
-        (static_cast<size_t>(GlimmerConfig::kNumSwaLayers) * swa_layer_elems +
-         static_cast<size_t>(GlimmerConfig::kNumGlobalLayers) * glob_layer_elems) * 2ULL;
-    kv_slab_bytes_ = total_kv_elems * sizeof(uint16_t);
-    if (hipMalloc(&d_kv_slab_, kv_slab_bytes_) != hipSuccess) {
-      err = "hipMalloc failed for KV cache";
+    swa_cap_ = cfg_.swa_window + 16U;  // 2064 slots (Lean Thm 75: M=16 verify non-aliasing)
+    const size_t swa_layer_bytes = static_cast<size_t>(swa_cap_) * kv_dim * sizeof(uint16_t);
+    auto align256 = [](size_t n) { return (n + 255ULL) & ~255ULL; };
+    const size_t swa_stride = align256(swa_layer_bytes);
+    swa_kv_slab_bytes_ = static_cast<size_t>(GlimmerConfig::kNumSwaLayers) * swa_stride * 2ULL;
+    if (hipMalloc(&d_swa_kv_slab_, swa_kv_slab_bytes_) != hipSuccess) {
+      err = "hipMalloc failed for SWA KV cache";
       return false;
     }
-    (void)hipMemset(d_kv_slab_, 0, kv_slab_bytes_);
+    (void)hipMemset(d_swa_kv_slab_, 0, swa_kv_slab_bytes_);
 
-    d_k_caches_.resize(cfg_.num_layers);
-    d_v_caches_.resize(cfg_.num_layers);
-    size_t kv_off = 0;
-    auto* kv_u16 = static_cast<uint16_t*>(d_kv_slab_);
-    for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
-      const size_t layer_elems = GlimmerConfig::is_global_layer(l) ? glob_layer_elems : swa_layer_elems;
-      d_k_caches_[l] = kv_u16 + kv_off; kv_off += layer_elems;
-      d_v_caches_[l] = kv_u16 + kv_off; kv_off += layer_elems;
+    d_k_caches_.assign(cfg_.num_layers, nullptr);
+    d_v_caches_.assign(cfg_.num_layers, nullptr);
+    d_k_caches_q8_.assign(cfg_.num_layers, nullptr);
+    d_v_caches_q8_.assign(cfg_.num_layers, nullptr);
+    {
+      size_t swa_off = 0;
+      auto* swa_u8 = static_cast<uint8_t*>(d_swa_kv_slab_);
+      for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+        if (!GlimmerConfig::is_global_layer(l)) {
+          d_k_caches_[l] = reinterpret_cast<uint16_t*>(swa_u8 + swa_off); swa_off += swa_stride;
+          d_v_caches_[l] = reinterpret_cast<uint16_t*>(swa_u8 + swa_off); swa_off += swa_stride;
+        }
+      }
+    }
+
+    const bool prealloc_kv = (std::getenv("STRATA_GLIMMER_PREALLOC_KV") != nullptr &&
+                              std::getenv("STRATA_GLIMMER_PREALLOC_KV")[0] == '1');
+    const uint32_t init_glob_cap =
+        (use_q8_global_kv_ && !prealloc_kv) ? std::min<uint32_t>(max_ctx_, 32768U) : max_ctx_;
+    if (!alloc_or_grow_global_kv(init_glob_cap, err)) {
+      return false;
     }
 
     const size_t H = cfg_.hidden_size;
@@ -509,6 +535,57 @@ class GlimmerE2EGpuRunner {
 
     auto t1 = std::chrono::steady_clock::now();
     load_time_s_ = std::chrono::duration<double>(t1 - t0).count();
+    return true;
+  }
+
+  bool alloc_or_grow_global_kv(uint32_t new_cap, std::string& err) {
+    if (new_cap <= glob_kv_cap_ && d_kv_slab_ != nullptr) return true;
+    const size_t kv_dim = static_cast<size_t>(cfg_.num_kv_heads) * cfg_.head_dim;
+    const size_t per_tok_bytes = use_q8_global_kv_
+        ? (static_cast<size_t>(cfg_.num_kv_heads) * 136ULL)
+        : (kv_dim * sizeof(uint16_t));
+    auto align256 = [](size_t n) { return (n + 255ULL) & ~255ULL; };
+    const size_t new_stride = align256(static_cast<size_t>(new_cap) * per_tok_bytes);
+    const size_t new_bytes = static_cast<size_t>(GlimmerConfig::kNumGlobalLayers) * new_stride * 2ULL;
+
+    void* new_slab = nullptr;
+    if (hipMalloc(&new_slab, new_bytes) != hipSuccess) {
+      err = "hipMalloc failed for Global KV cache (" + std::to_string(new_bytes / (1024ULL * 1024ULL)) + " MiB)";
+      return false;
+    }
+    (void)hipMemsetAsync(new_slab, 0, new_bytes, stream_);
+
+    const size_t old_copy_bytes = static_cast<size_t>(glob_kv_cap_) * per_tok_bytes;
+    auto* dst_u8 = static_cast<uint8_t*>(new_slab);
+    size_t off = 0;
+    for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+      if (!GlimmerConfig::is_global_layer(l)) continue;
+      uint8_t* nk = dst_u8 + off; off += new_stride;
+      uint8_t* nv = dst_u8 + off; off += new_stride;
+      if (d_kv_slab_ != nullptr && old_copy_bytes > 0) {
+        const void* ok = use_q8_global_kv_ ? static_cast<const void*>(d_k_caches_q8_[l])
+                                           : static_cast<const void*>(d_k_caches_[l]);
+        const void* ov = use_q8_global_kv_ ? static_cast<const void*>(d_v_caches_q8_[l])
+                                           : static_cast<const void*>(d_v_caches_[l]);
+        (void)hipMemcpyAsync(nk, ok, old_copy_bytes, hipMemcpyDeviceToDevice, stream_);
+        (void)hipMemcpyAsync(nv, ov, old_copy_bytes, hipMemcpyDeviceToDevice, stream_);
+      }
+      if (use_q8_global_kv_) {
+        d_k_caches_q8_[l] = nk;
+        d_v_caches_q8_[l] = nv;
+      } else {
+        d_k_caches_[l] = reinterpret_cast<uint16_t*>(nk);
+        d_v_caches_[l] = reinterpret_cast<uint16_t*>(nv);
+      }
+    }
+    (void)hipStreamSynchronize(stream_);
+    if (d_kv_slab_ != nullptr) (void)hipFree(d_kv_slab_);
+    d_kv_slab_ = new_slab;
+    glob_kv_cap_ = new_cap;
+    kv_slab_bytes_ = swa_kv_slab_bytes_ + new_bytes;
+    // Invalidate captured HIP graphs if KV base pointers changed
+    if (decode_graph_exec_) { (void)hipGraphExecDestroy(decode_graph_exec_); decode_graph_exec_ = nullptr; }
+    if (verify_graph_exec_) { (void)hipGraphExecDestroy(verify_graph_exec_); verify_graph_exec_ = nullptr; }
     return true;
   }
 
@@ -657,7 +734,17 @@ class GlimmerE2EGpuRunner {
           e2e_hip::launch_gemv_iq3xxs_q8_1(lw.w_gate, d_xq8_, d_gate_, Q, H, stream_);
           apply_lora_proj(l, 3, d_norm_, d_gate_, H, Q);
 
-          if (indirect) {
+          if (is_global && use_q8_global_kv_) {
+            const int32_t* pos_ptr = indirect ? &d_step_state_->pos : nullptr;
+            df2_hip::launch_qknorm_kvstore_q8_batched(
+                d_q_, d_k_, d_v_, lw.attn_q_norm, lw.attn_k_norm,
+                d_k_caches_q8_[l], d_v_caches_q8_[l], 1, pos,
+                static_cast<int>(cfg_.num_q_heads), static_cast<int>(cfg_.num_kv_heads),
+                static_cast<int>(max_ctx_), eps, stream_, pos_ptr);
+            df2_hip::launch_gqa_attn_causal_gated_q8_batched(
+                d_q_, d_gate_, d_k_caches_q8_[l], d_v_caches_q8_[l],
+                d_attn_out_, nullptr, 1, pos, static_cast<int>(max_ctx_), stream_, pos_ptr);
+          } else if (indirect) {
             e2e_hip::launch_qknorm_rope_kvstore_indirect(
                 d_q_, d_k_, d_v_, lw.attn_q_norm, lw.attn_k_norm,
                 d_k_caches_[l], d_v_caches_[l], d_step_state_,
@@ -1141,9 +1228,9 @@ class GlimmerE2EGpuRunner {
     auto af = [](auto*& p, size_t n) -> bool { return hipMalloc(&p, n * sizeof(*p)) == hipSuccess; };
     if (!af(df2_.d_toks, M) || !af(df2_.d_h, M * H) || !af(df2_.d_norm, M * H) ||
         !af(df2_.d_norm_f16, M * H) || !af(df2_.d_dyn, M * 1664ULL) || !af(df2_.d_conv_f16, M * H) ||
-        !af(df2_.d_q, M * 4096ULL) || !af(df2_.d_k, 256ULL * 1024ULL) || !af(df2_.d_v, 256ULL * 1024ULL) ||
+        !af(df2_.d_q, M * 4096ULL) || !af(df2_.d_k, 64ULL * 1024ULL) || !af(df2_.d_v, 64ULL * 1024ULL) ||
         !af(df2_.d_attn_f16, M * 4096ULL) || !af(df2_.d_proj, M * H) || !af(df2_.d_ffn_f16, M * I) ||
-        !af(df2_.d_g_f32, 256ULL * H) || !af(df2_.d_g_f16, 256ULL * H) ||
+        !af(df2_.d_g_f32, 64ULL * H) || !af(df2_.d_g_f16, 64ULL * H) ||
         !af(df2_.d_logits, (M - 1ULL) * V) || !af(df2_.d_sel_gate, (M - 1ULL) * 256ULL) ||
         !af(df2_.d_part_v, (M - 1ULL) * 64ULL * 16ULL) || !af(df2_.d_part_i, (M - 1ULL) * 64ULL * 16ULL) ||
         !af(df2_.d_top16_v, (M - 1ULL) * 16ULL) || !af(df2_.d_top16_i, (M - 1ULL) * 16ULL)) {
@@ -1153,7 +1240,87 @@ class GlimmerE2EGpuRunner {
     }
 
     df2_.loaded = true;
+    const char* rep_env = std::getenv("STRATA_GLIMMER_REPACK16");
+    if (rep_env == nullptr || rep_env[0] != '0') {
+      repack_weights_tile16_soa();
+    }
     return true;
+  }
+
+  // Load-time 16-row Tile-SOA weight repack (0 B extra permanent VRAM, <=16 MiB transient, Lean Thm 77)
+  void repack_weights_tile16_soa() {
+    if (repacked16_) return;
+    auto t0 = std::chrono::steady_clock::now();
+    constexpr size_t kTmpBytes = 16ULL * 1024ULL * 1024ULL;
+    uint8_t* d_tmp = nullptr;
+    if (hipMalloc(&d_tmp, kTmpBytes) != hipSuccess) return;
+
+    auto repack_iq3 = [&](const uint8_t* w_const, int N, int K) {
+      auto* w = const_cast<uint8_t*>(w_const);
+      const size_t nb = static_cast<size_t>(K >> 8);
+      const size_t row_bytes = nb * 98ULL;
+      int chunk_rows = static_cast<int>(kTmpBytes / row_bytes) & ~15;
+      if (chunk_rows < 16) chunk_rows = 16;
+      for (int r0 = 0; r0 < N; r0 += chunk_rows) {
+        const int cur_n = std::min(chunk_rows, N - r0);
+        const size_t off = static_cast<size_t>(r0) * row_bytes;
+        const size_t bytes = static_cast<size_t>(cur_n) * row_bytes;
+        df2_hip::launch_repack_iq3xxs_tile16_soa(w + off, d_tmp, cur_n, K, stream_);
+        (void)hipMemcpyAsync(w + off, d_tmp, bytes, hipMemcpyDeviceToDevice, stream_);
+      }
+    };
+
+    auto repack_q4k = [&](const uint8_t* w_const, int N, int K) {
+      auto* w = const_cast<uint8_t*>(w_const);
+      const size_t nb = static_cast<size_t>(K >> 8);
+      const size_t row_bytes = nb * 144ULL;
+      int chunk_rows = static_cast<int>(kTmpBytes / row_bytes) & ~15;
+      if (chunk_rows < 16) chunk_rows = 16;
+      for (int r0 = 0; r0 < N; r0 += chunk_rows) {
+        const int cur_n = std::min(chunk_rows, N - r0);
+        const size_t off = static_cast<size_t>(r0) * row_bytes;
+        const size_t bytes = static_cast<size_t>(cur_n) * row_bytes;
+        df2_hip::launch_repack_q4k_tile16_soa(w + off, d_tmp, cur_n, K, stream_);
+        (void)hipMemcpyAsync(w + off, d_tmp, bytes, hipMemcpyDeviceToDevice, stream_);
+      }
+    };
+
+    const int H = static_cast<int>(cfg_.hidden_size);
+    const int Q = static_cast<int>(cfg_.num_q_heads * cfg_.head_dim);
+    const int I = static_cast<int>(cfg_.intermediate_size);
+    const int V = static_cast<int>(cfg_.vocab_size);
+
+    for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+      const auto& lw = layers_[l];
+      repack_iq3(lw.w_q, Q, H);
+      repack_iq3(lw.w_gate, Q, H);
+      repack_iq3(lw.w_o, H, Q);
+      repack_iq3(lw.w_ffn_gate, I, H);
+      repack_iq3(lw.w_ffn_up, I, H);
+      repack_iq3(lw.w_ffn_down, H, I);
+    }
+    repack_q4k(d_lm_head_, V, H);
+
+    if (df2_.loaded) {
+      repack_q4k(df2_.d_fc, H, 5 * H);
+      for (int l = 0; l < df2_.num_layers; ++l) {
+        const auto& lw = df2_.layers[static_cast<size_t>(l)];
+        repack_q4k(lw.wq, 4096, H);
+        repack_q4k(lw.wk, 1024, H);
+        repack_q4k(lw.wv, 1024, H);
+        repack_q4k(lw.wo, H, 4096);
+        repack_q4k(lw.ffn_gate, I, H);
+        repack_q4k(lw.ffn_up, I, H);
+        repack_q4k(lw.ffn_down, H, I);
+      }
+    }
+
+    (void)hipStreamSynchronize(stream_);
+    (void)hipFree(d_tmp);
+    repacked16_ = true;
+    auto t1 = std::chrono::steady_clock::now();
+    const double rep_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::printf("[REPACK16] Tile-SOA 16-row repack complete in %.1f ms (0 B extra VRAM)\n", rep_ms);
   }
 
   bool ensure_batched_scratch(int max_m) {
@@ -1244,7 +1411,7 @@ class GlimmerE2EGpuRunner {
       }
 
       const bool is_global = GlimmerConfig::is_global_layer(l);
-      const int kv_cap = is_global ? static_cast<int>(max_ctx_) : static_cast<int>(cfg_.swa_window);
+      const int kv_cap = is_global ? static_cast<int>(glob_kv_cap_) : static_cast<int>(swa_cap_);
       const bool has_ffn_gu_lora = has_loras && [&]() {
         for (const auto& ad : loras_) {
           if (ad->layers[l][5].d_a || ad->layers[l][6].d_a) return true;
@@ -1265,7 +1432,7 @@ class GlimmerE2EGpuRunner {
         df2_hip::launch_gemm_wmma_q8_0(lw.w_v, d_bnorm_f16_, d_bv_, M, KV, H, stream_);
         df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_gate, d_bxq8_, d_bgate_, M, Q, H, stream_);
       } else {
-        df2_hip::launch_gemm_wmma_iq3xxs_pair(lw.w_q, lw.w_gate, d_bnorm_f16_, d_bq_, d_bgate_, M, Q, H, stream_);
+        df2_hip::launch_gemm_wmma_iq3xxs_pair(lw.w_q, lw.w_gate, d_bnorm_f16_, d_bq_, d_bgate_, M, Q, H, stream_, repacked16_);
         df2_hip::launch_gemm_wmma_q8_0(lw.w_k, d_bnorm_f16_, d_bk_, M, KV, H, stream_);
         df2_hip::launch_gemm_wmma_q8_0(lw.w_v, d_bnorm_f16_, d_bv_, M, KV, H, stream_);
       }
@@ -1276,23 +1443,35 @@ class GlimmerE2EGpuRunner {
         apply_loras_batched(l, 3, d_bnorm_, d_bgate_, M, H, Q);
       }
 
-      df2_hip::launch_qknorm_rope_kvstore_batched(
-          d_bq_, d_bk_, d_bv_, lw.attn_q_norm, lw.attn_k_norm,
-          d_k_caches_[l], d_v_caches_[l], M, start_pos,
-          static_cast<int>(cfg_.num_q_heads), static_cast<int>(cfg_.num_kv_heads), kv_cap,
-          /*apply_rope=*/is_global ? 0 : 1, /*is_neox=*/0,
-          cfg_.rope_theta_local, GlimmerConfig::kPreNormEps, stream_, d_pos_ptr);
+      if (is_global && use_q8_global_kv_) {
+        df2_hip::launch_qknorm_kvstore_q8_batched(
+            d_bq_, d_bk_, d_bv_, lw.attn_q_norm, lw.attn_k_norm,
+            d_k_caches_q8_[l], d_v_caches_q8_[l], M, start_pos,
+            static_cast<int>(cfg_.num_q_heads), static_cast<int>(cfg_.num_kv_heads), kv_cap,
+            GlimmerConfig::kPreNormEps, stream_, d_pos_ptr);
+        df2_hip::launch_gqa_attn_causal_gated_q8_batched(
+            d_bq_, d_bgate_, d_k_caches_q8_[l], d_v_caches_q8_[l],
+            has_loras ? d_battn_f32_ : nullptr, d_battn_f16_,
+            M, start_pos, kv_cap, stream_, d_pos_ptr);
+      } else {
+        df2_hip::launch_qknorm_rope_kvstore_batched(
+            d_bq_, d_bk_, d_bv_, lw.attn_q_norm, lw.attn_k_norm,
+            d_k_caches_[l], d_v_caches_[l], M, start_pos,
+            static_cast<int>(cfg_.num_q_heads), static_cast<int>(cfg_.num_kv_heads), kv_cap,
+            /*apply_rope=*/is_global ? 0 : 1, /*is_neox=*/0,
+            cfg_.rope_theta_local, GlimmerConfig::kPreNormEps, stream_, d_pos_ptr);
 
-      df2_hip::launch_gqa_attn_causal_gated_batched(
-          d_bq_, d_bgate_, d_k_caches_[l], d_v_caches_[l],
-          has_loras ? d_battn_f32_ : nullptr, d_battn_f16_,
-          M, start_pos, is_global ? 0 : 1, static_cast<int>(cfg_.swa_window), kv_cap, stream_, d_pos_ptr);
+        df2_hip::launch_gqa_attn_causal_gated_batched(
+            d_bq_, d_bgate_, d_k_caches_[l], d_v_caches_[l],
+            has_loras ? d_battn_f32_ : nullptr, d_battn_f16_,
+            M, start_pos, is_global ? 0 : 1, static_cast<int>(cfg_.swa_window), kv_cap, stream_, d_pos_ptr);
+      }
 
       if (use_sudot4_m16) {
         df2_hip::launch_quantize_f16_to_q8_1_batched(d_battn_f16_, d_bxq8_, M, Q, stream_);
         df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_o, d_bxq8_, d_bproj_, M, H, Q, stream_);
       } else {
-        df2_hip::launch_gemm_wmma_iq3xxs(lw.w_o, d_battn_f16_, d_bproj_, M, H, Q, stream_);
+        df2_hip::launch_gemm_wmma_iq3xxs(lw.w_o, d_battn_f16_, d_bproj_, M, H, Q, stream_, repacked16_);
       }
       if (has_loras) apply_loras_batched(l, 4, d_battn_f32_, d_bproj_, M, Q, H);
 
@@ -1309,8 +1488,8 @@ class GlimmerE2EGpuRunner {
           df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_ffn_gate, d_bxq8_, d_bffn_gate_, M, I, H, stream_);
           df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_ffn_up, d_bxq8_, d_bffn_up_, M, I, H, stream_);
         } else {
-          df2_hip::launch_gemm_wmma_iq3xxs(lw.w_ffn_gate, d_bnorm_f16_, d_bffn_gate_, M, I, H, stream_);
-          df2_hip::launch_gemm_wmma_iq3xxs(lw.w_ffn_up, d_bnorm_f16_, d_bffn_up_, M, I, H, stream_);
+          df2_hip::launch_gemm_wmma_iq3xxs_pair(
+              lw.w_ffn_gate, lw.w_ffn_up, d_bnorm_f16_, d_bffn_gate_, d_bffn_up_, M, I, H, stream_, repacked16_);
         }
         apply_loras_batched(l, 5, d_bnorm_, d_bffn_gate_, M, H, I);
         apply_loras_batched(l, 6, d_bnorm_, d_bffn_up_, M, H, I);
@@ -1323,7 +1502,7 @@ class GlimmerE2EGpuRunner {
         } else {
           df2_hip::launch_gemm_wmma_iq3xxs_fused_gate_up_silu(
               lw.w_ffn_gate, lw.w_ffn_up, d_bnorm_f16_,
-              has_loras ? d_bffn_gate_ : nullptr, d_bffn_f16_, M, I, H, stream_);
+              has_loras ? d_bffn_gate_ : nullptr, d_bffn_f16_, M, I, H, stream_, repacked16_);
         }
       }
 
@@ -1331,7 +1510,7 @@ class GlimmerE2EGpuRunner {
         df2_hip::launch_quantize_f16_to_q8_1_batched(d_bffn_f16_, d_bxq8_, M, I, stream_);
         df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_ffn_down, d_bxq8_, d_bproj_, M, H, I, stream_);
       } else {
-        df2_hip::launch_gemm_wmma_iq3xxs(lw.w_ffn_down, d_bffn_f16_, d_bproj_, M, H, I, stream_);
+        df2_hip::launch_gemm_wmma_iq3xxs(lw.w_ffn_down, d_bffn_f16_, d_bproj_, M, H, I, stream_, repacked16_);
       }
       if (has_loras) apply_loras_batched(l, 7, d_bffn_gate_, d_bproj_, M, I, H);
 
@@ -1350,14 +1529,14 @@ class GlimmerE2EGpuRunner {
       df2_hip::launch_rmsnorm_batched_f16(d_bx_, d_output_norm_, nullptr, d_bnorm_f16_,
                                           M, H, GlimmerConfig::kPreNormEps, stream_);
       df2_hip::launch_gemm_wmma_q4k(d_lm_head_, d_bnorm_f16_, d_blogits_, M, V, H,
-                                    cfg_.output_multiplier, cfg_.final_logit_softcap, stream_);
+                                    cfg_.output_multiplier, cfg_.final_logit_softcap, stream_, repacked16_);
       df2_hip::launch_argmax_batched_f32(d_blogits_, M, V, d_bargmax_, stream_);
     } else if (compute_last_logit) {
       df2_hip::launch_rmsnorm_batched_f16(d_bx_ + static_cast<size_t>(M - 1) * H,
                                           d_output_norm_, nullptr, d_bnorm_f16_,
                                           1, H, GlimmerConfig::kPreNormEps, stream_);
       df2_hip::launch_gemm_wmma_q4k(d_lm_head_, d_bnorm_f16_, d_blogits_, 1, V, H,
-                                    cfg_.output_multiplier, cfg_.final_logit_softcap, stream_);
+                                    cfg_.output_multiplier, cfg_.final_logit_softcap, stream_, repacked16_);
       df2_hip::launch_argmax_batched_f32(d_blogits_, 1, V, d_bargmax_, stream_);
     }
   }
@@ -1365,6 +1544,15 @@ class GlimmerE2EGpuRunner {
   void forward_batched(const int32_t* tokens, int M, int start_pos,
                        bool capture_df2_taps, bool logits_all,
                        std::vector<int32_t>& out_argmax) {
+    const int needed_pos_end = start_pos + M;
+    if (needed_pos_end > static_cast<int>(glob_kv_cap_) && glob_kv_cap_ < max_ctx_) {
+      uint32_t new_cap = glob_kv_cap_;
+      while (new_cap < static_cast<uint32_t>(needed_pos_end) && new_cap < max_ctx_) {
+        new_cap = std::min<uint32_t>(max_ctx_, new_cap * 2U);
+      }
+      std::string grow_err;
+      (void)alloc_or_grow_global_kv(new_cap, grow_err);
+    }
     ensure_batched_scratch(std::max(M, 16));
     (void)hipMemcpyAsync(d_btoks_, tokens, static_cast<size_t>(M) * sizeof(int32_t),
                          hipMemcpyHostToDevice, stream_);
@@ -1408,13 +1596,13 @@ class GlimmerE2EGpuRunner {
     if (!df2_.loaded || L <= 0) return;
     const int H = static_cast<int>(cfg_.hidden_size);
     const uint16_t* taps_ptr = d_btaps_f16_ + static_cast<size_t>(tap_row_offset) * (5ULL * H);
-    df2_hip::launch_gemm_wmma_q4k(df2_.d_fc, taps_ptr, df2_.d_g_f32, L, H, 5 * H, 1.0f, 0.0f, stream_);
+    df2_hip::launch_gemm_wmma_q4k(df2_.d_fc, taps_ptr, df2_.d_g_f32, L, H, 5 * H, 1.0f, 0.0f, stream_, repacked16_);
     df2_hip::launch_rmsnorm_batched_f16(df2_.d_g_f32, df2_.d_enc_norm, nullptr, df2_.d_g_f16,
                                         L, H, df2_.eps, stream_);
     for (int l = 0; l < df2_.num_layers; ++l) {
       const auto& lw = df2_.layers[static_cast<size_t>(l)];
-      df2_hip::launch_gemm_wmma_q4k(lw.wk, df2_.d_g_f16, df2_.d_k, L, 1024, H, 1.0f, 0.0f, stream_);
-      df2_hip::launch_gemm_wmma_q4k(lw.wv, df2_.d_g_f16, df2_.d_v, L, 1024, H, 1.0f, 0.0f, stream_);
+      df2_hip::launch_gemm_wmma_q4k(lw.wk, df2_.d_g_f16, df2_.d_k, L, 1024, H, 1.0f, 0.0f, stream_, repacked16_);
+      df2_hip::launch_gemm_wmma_q4k(lw.wv, df2_.d_g_f16, df2_.d_v, L, 1024, H, 1.0f, 0.0f, stream_, repacked16_);
       df2_hip::launch_df2_inject_kv(df2_.d_k, df2_.d_v, lw.k_norm,
                                     df2_.d_k_ring[static_cast<size_t>(l)],
                                     df2_.d_v_ring[static_cast<size_t>(l)],
@@ -1443,9 +1631,9 @@ class GlimmerE2EGpuRunner {
       df2_hip::launch_df2_conv(df2_.d_norm, df2_.d_dyn, lw.attn_conv_base,
                                nullptr, df2_.d_conv_f16, M, H, 0, stream_);
 
-      df2_hip::launch_gemm_wmma_q4k(lw.wq, df2_.d_conv_f16, df2_.d_q, M, 4096, H, 1.0f, 0.0f, stream_);
-      df2_hip::launch_gemm_wmma_q4k(lw.wk, df2_.d_conv_f16, df2_.d_k, M, 1024, H, 1.0f, 0.0f, stream_);
-      df2_hip::launch_gemm_wmma_q4k(lw.wv, df2_.d_conv_f16, df2_.d_v, M, 1024, H, 1.0f, 0.0f, stream_);
+      df2_hip::launch_gemm_wmma_q4k(lw.wq, df2_.d_conv_f16, df2_.d_q, M, 4096, H, 1.0f, 0.0f, stream_, repacked16_);
+      df2_hip::launch_gemm_wmma_q4k(lw.wk, df2_.d_conv_f16, df2_.d_k, M, 1024, H, 1.0f, 0.0f, stream_, repacked16_);
+      df2_hip::launch_gemm_wmma_q4k(lw.wv, df2_.d_conv_f16, df2_.d_v, M, 1024, H, 1.0f, 0.0f, stream_, repacked16_);
 
       df2_hip::launch_qknorm_rope_kvstore_batched(
           df2_.d_q, df2_.d_k, df2_.d_v, lw.q_norm, lw.k_norm, nullptr, nullptr,
@@ -1457,7 +1645,7 @@ class GlimmerE2EGpuRunner {
           df2_.d_k_ring[static_cast<size_t>(l)], df2_.d_v_ring[static_cast<size_t>(l)],
           df2_.d_attn_f16, M, ctx_len, df2_.swa_window, df2_.kv_cap, stream_, d_ctx_ptr);
 
-      df2_hip::launch_gemm_wmma_q4k(lw.wo, df2_.d_attn_f16, df2_.d_proj, M, H, 4096, 1.0f, 0.0f, stream_);
+      df2_hip::launch_gemm_wmma_q4k(lw.wo, df2_.d_attn_f16, df2_.d_proj, M, H, 4096, 1.0f, 0.0f, stream_, repacked16_);
       df2_hip::launch_df2_conv(df2_.d_proj, df2_.d_dyn, lw.attn_conv_base,
                                df2_.d_h, nullptr, M, H, 1, stream_);
 
@@ -1468,8 +1656,8 @@ class GlimmerE2EGpuRunner {
                                nullptr, df2_.d_conv_f16, M, H, 0, stream_);
 
       df2_hip::launch_gemm_wmma_q4k_fused_gate_up_silu(
-          lw.ffn_gate, lw.ffn_up, df2_.d_conv_f16, df2_.d_ffn_f16, M, I, H, stream_);
-      df2_hip::launch_gemm_wmma_q4k(lw.ffn_down, df2_.d_ffn_f16, df2_.d_proj, M, H, I, 1.0f, 0.0f, stream_);
+          lw.ffn_gate, lw.ffn_up, df2_.d_conv_f16, df2_.d_ffn_f16, M, I, H, stream_, repacked16_);
+      df2_hip::launch_gemm_wmma_q4k(lw.ffn_down, df2_.d_ffn_f16, df2_.d_proj, M, H, I, 1.0f, 0.0f, stream_, repacked16_);
       df2_hip::launch_df2_conv(df2_.d_proj, df2_.d_dyn, lw.ffn_conv_base,
                                df2_.d_h, nullptr, M, H, 1, stream_);
     }
@@ -1483,7 +1671,7 @@ class GlimmerE2EGpuRunner {
     const bool use_tgt_scale = (ls_env != nullptr && ls_env[0] != '0');
     const float lm_mult = use_tgt_scale ? cfg_.output_multiplier : 1.0f;
     const float lm_cap = (use_tgt_scale && ls_env[0] != '2') ? cfg_.final_logit_softcap : 0.0f;
-    df2_hip::launch_gemm_wmma_q4k(d_lm_head_, slots_f16, df2_.d_logits, M_slots, V, H, lm_mult, lm_cap, stream_);
+    df2_hip::launch_gemm_wmma_q4k(d_lm_head_, slots_f16, df2_.d_logits, M_slots, V, H, lm_mult, lm_cap, stream_, repacked16_);
     df2_hip::launch_gemm_wmma_bf16(df2_.d_sel_hidden, slots_f16, df2_.d_sel_gate,
                                    M_slots, df2_.selector_rank, H, stream_);
 
@@ -1561,7 +1749,7 @@ class GlimmerE2EGpuRunner {
     int32_t next_tok = 0;
     if (use_wmma_pf) {
       const int total_p = static_cast<int>(prompt_ids.size());
-      const int chunk_sz = 256;
+      const int chunk_sz = 64;  // Matches PF64 WMMA tile; saves ~90 MiB scratch VRAM at 256K ctx!
       const int df2_commit_start = std::max(0, total_p - df2_.swa_window);
       for (int off = 0; off < total_p; off += chunk_sz) {
         const int cur_m = std::min(chunk_sz, total_p - off);
@@ -1694,6 +1882,161 @@ class GlimmerE2EGpuRunner {
     }
   }
 
+  // Format OpenAI chat messages using Muse Glimmer 1.5 ATEM special tokens
+  std::vector<int32_t> encode_chat_messages(const std::vector<std::pair<std::string, std::string>>& messages) const {
+    std::vector<int32_t> ids;
+    ids.push_back(GlimmerConfig::kBosTokenId);  // 200000
+    auto append_text = [&](const std::string& s) {
+      if (!tokenizer_loaded_ || s.empty()) return;
+      std::vector<int32_t> enc;
+      if (tokenizer_.encode(s, enc, false)) {
+        ids.insert(ids.end(), enc.begin(), enc.end());
+      }
+    };
+    for (const auto& [role, content] : messages) {
+      ids.push_back(GlimmerConfig::kStartTokenId);    // 200022 (<|start|>)
+      append_text(role);
+      ids.push_back(GlimmerConfig::kMessageTokenId);  // 200023 (<|message|>)
+      append_text(content);
+      ids.push_back(GlimmerConfig::kEotTokenId);      // 200008 (<|eot|>)
+    }
+    ids.push_back(GlimmerConfig::kStartTokenId);      // 200022
+    append_text("assistant");
+    ids.push_back(GlimmerConfig::kMessageTokenId);    // 200023
+    return ids;
+  }
+
+  std::string decode_tokens(const std::vector<int32_t>& ids) const {
+    if (!tokenizer_loaded_ || ids.empty()) return "";
+    return tokenizer_.decode(ids, false);
+  }
+
+  bool set_lora_scale(size_t idx, float new_scale) {
+    if (idx >= loras_.size()) return false;
+    auto& ad = loras_[idx];
+    ad->user_scale = new_scale;
+    if (ad->tok_embd.d_a && ad->tok_embd.rank > 0) {
+      ad->tok_embd.scale = (ad->alpha / static_cast<float>(ad->tok_embd.rank)) * new_scale;
+    }
+    for (auto& layer_arr : ad->layers) {
+      for (auto& p : layer_arr) {
+        if (p.d_a && p.rank > 0) {
+          p.scale = (ad->alpha / static_cast<float>(p.rank)) * new_scale;
+        }
+      }
+    }
+    // Invalidate captured HIP graphs so new scale is baked in
+    if (decode_graph_exec_) { (void)hipGraphExecDestroy(decode_graph_exec_); decode_graph_exec_ = nullptr; }
+    if (verify_graph_exec_) { (void)hipGraphExecDestroy(verify_graph_exec_); verify_graph_exec_ = nullptr; }
+    return true;
+  }
+
+  std::string status_json() const {
+    size_t free_b = 0, total_b = 0;
+    (void)hipMemGetInfo(&free_b, &total_b);
+    std::ostringstream oss;
+    oss << "{\"status\":\"ok\",\"model\":\"muse-glimmer-1.5-30b\",\"arch\":\"muse_glimmer_1_5\""
+        << ",\"dflash2\":" << (df2_.loaded ? "true" : "false")
+        << ",\"repacked16\":" << (repacked16_ ? "true" : "false")
+        << ",\"kv_global_q8\":" << (use_q8_global_kv_ ? "true" : "false")
+        << ",\"max_ctx\":" << max_ctx_
+        << ",\"glob_kv_cap\":" << glob_kv_cap_
+        << ",\"vram_free_mib\":" << (free_b / (1024ULL * 1024ULL))
+        << ",\"vram_total_mib\":" << (total_b / (1024ULL * 1024ULL))
+        << ",\"loras\":[";
+    for (size_t i = 0; i < loras_.size(); ++i) {
+      if (i > 0) oss << ",";
+      oss << "{\"index\":" << i << ",\"path\":\"" << loras_[i]->path
+          << "\",\"scale\":" << loras_[i]->user_scale << "}";
+    }
+    oss << "]}";
+    return oss.str();
+  }
+
+  // Real GPU streaming generation (WMMA PF64 prefill + DFlash-2 or Plain decode)
+  // Calls `on_tokens(new_ids)` after every verified block / token. Returns finish_reason ("stop" or "length").
+  std::string generate_stream(
+      const std::vector<int32_t>& prompt_ids,
+      uint32_t max_new_tokens,
+      const std::function<bool(const std::vector<int32_t>&)>& on_tokens,
+      uint32_t& out_gen_count) {
+    out_gen_count = 0;
+    if (prompt_ids.empty() || max_new_tokens == 0) return "stop";
+
+    // Truncate if prompt exceeds max_ctx_ - 32
+    const int max_p = std::max(1, static_cast<int>(max_ctx_) - 32);
+    const int total_p = std::min(static_cast<int>(prompt_ids.size()), max_p);
+    const int chunk_sz = 64;
+    const int df2_commit_start = std::max(0, total_p - df2_.swa_window);
+
+    int32_t next_tok = 0;
+    for (int off = 0; off < total_p; off += chunk_sz) {
+      const int cur_m = std::min(chunk_sz, total_p - off);
+      const bool last_chunk = (off + cur_m == total_p);
+      const bool need_taps = df2_.loaded && (off + cur_m > df2_commit_start);
+      std::vector<int32_t> argmax_out(last_chunk ? 1 : 0);
+      forward_batched(prompt_ids.data() + off, cur_m, off, need_taps, false, argmax_out);
+      if (need_taps) {
+        const int c_beg = std::max(off, df2_commit_start);
+        df2_commit_context(off + cur_m - c_beg, c_beg, c_beg - off);
+      }
+      if (last_chunk) next_tok = argmax_out[0];
+    }
+    (void)hipStreamSynchronize(stream_);
+
+    auto is_stop = [](int32_t t) {
+      return t == GlimmerConfig::kEosTokenId || t == GlimmerConfig::kEotTokenId;
+    };
+    if (is_stop(next_tok)) return "stop";
+
+    ++out_gen_count;
+    if (!on_tokens({next_tok})) return "stop";
+
+    int pos = total_p;
+    if (df2_.loaded) {
+      std::vector<int32_t> block16;
+      std::vector<int32_t> verify_argmax;
+      while (out_gen_count < max_new_tokens && pos + df2_.block_size < static_cast<int>(max_ctx_)) {
+        df2_draft_block(next_tok, pos, block16);
+        forward_batched(block16.data(), df2_.block_size, pos, /*capture_taps=*/true,
+                        /*logits_all=*/true, verify_argmax);
+        int accepted = 0;
+        while (accepted < df2_.block_size - 1 &&
+               verify_argmax[static_cast<size_t>(accepted)] == block16[static_cast<size_t>(accepted + 1)]) {
+          ++accepted;
+        }
+        const int L = accepted + 1;
+        df2_commit_context(L, pos, 0);
+        (void)hipStreamSynchronize(stream_);
+
+        std::vector<int32_t> chunk;
+        chunk.reserve(static_cast<size_t>(L));
+        bool hit_stop = false;
+        for (int k = 0; k < L && out_gen_count < max_new_tokens; ++k) {
+          const int32_t tok = verify_argmax[static_cast<size_t>(k)];
+          if (is_stop(tok)) {
+            hit_stop = true;
+            break;
+          }
+          chunk.push_back(tok);
+          next_tok = tok;
+          ++out_gen_count;
+        }
+        pos += L;
+        if (!chunk.empty() && !on_tokens(chunk)) return "stop";
+        if (hit_stop) return "stop";
+      }
+    } else {
+      while (out_gen_count < max_new_tokens && pos + 1 < static_cast<int>(max_ctx_)) {
+        next_tok = forward_token(next_tok, pos++, true);
+        if (is_stop(next_tok)) return "stop";
+        ++out_gen_count;
+        if (!on_tokens({next_tok})) return "stop";
+      }
+    }
+    return "length";
+  }
+
   void release() {
     if (decode_graph_exec_) { (void)hipGraphExecDestroy(decode_graph_exec_); decode_graph_exec_ = nullptr; }
     if (verify_graph_exec_) { (void)hipGraphExecDestroy(verify_graph_exec_); verify_graph_exec_ = nullptr; }
@@ -1704,6 +2047,7 @@ class GlimmerE2EGpuRunner {
     if (stream_) { (void)hipStreamDestroy(stream_); stream_ = nullptr; }
     auto free_ptr = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     free_ptr(d_weights_slab_);
+    free_ptr(d_swa_kv_slab_);
     free_ptr(d_kv_slab_);
     free_ptr(d_x_);
     free_ptr(d_norm_);
@@ -1737,8 +2081,11 @@ class GlimmerE2EGpuRunner {
   hipStream_t stream_ = nullptr;
   void* d_weights_slab_ = nullptr;
   size_t weights_slab_bytes_ = 0;
+  void* d_swa_kv_slab_ = nullptr;
+  size_t swa_kv_slab_bytes_ = 0;
   void* d_kv_slab_ = nullptr;
   size_t kv_slab_bytes_ = 0;
+  uint32_t glob_kv_cap_ = 0;
 
   const uint8_t* d_tok_embd_ = nullptr;
   const float* d_output_norm_ = nullptr;
@@ -1746,6 +2093,10 @@ class GlimmerE2EGpuRunner {
   std::vector<LayerDevicePtrs> layers_;
   std::vector<uint16_t*> d_k_caches_;
   std::vector<uint16_t*> d_v_caches_;
+  std::vector<uint8_t*> d_k_caches_q8_;
+  std::vector<uint8_t*> d_v_caches_q8_;
+  uint32_t swa_cap_ = 2064;
+  bool use_q8_global_kv_ = false;
   std::vector<std::unique_ptr<LoadedLoraGpu>> loras_;
 
   float* d_x_ = nullptr;
@@ -1772,6 +2123,7 @@ class GlimmerE2EGpuRunner {
   bool use_q8_1_ = true;
   bool use_fdot2_ = false;
   bool use_hip_graph_ = true;
+  bool repacked16_ = false;
 
   DFlash2GpuModel df2_{};
   int batched_cap_ = 0;
@@ -1812,19 +2164,19 @@ int run_e2e_gpu_cli(const E2ERunRequest& req) {
     std::cerr << "Error loading model on GPU: " << err << "\n";
     return 1;
   }
-  for (const auto& [lpath, lscale] : req.loras) {
-    if (!runner.attach_lora(lpath, lscale, err)) {
-      std::cerr << "Error attaching LoRA (" << lpath << "): " << err << "\n";
-      return 1;
-    }
-    std::cout << "[LORA] Attached " << lpath << " (scale=" << lscale << ")\n";
-  }
   if (!req.dflash_model_path.empty()) {
     if (!runner.attach_dflash2(req.dflash_model_path, err)) {
       std::cerr << "Error attaching DFlash-2 (" << req.dflash_model_path << "): " << err << "\n";
       return 1;
     }
     std::cout << "[DFLASH2] Attached " << req.dflash_model_path << "\n";
+  }
+  for (const auto& [lpath, lscale] : req.loras) {
+    if (!runner.attach_lora(lpath, lscale, err)) {
+      std::cerr << "Error attaching LoRA (" << lpath << "): " << err << "\n";
+      return 1;
+    }
+    std::cout << "[LORA] Attached " << lpath << " (scale=" << lscale << ")\n";
   }
   if (req.verify_gpu_cpu) {
     if (!runner.verify_gpu_vs_cpu(GlimmerConfig::kBosTokenId)) {
@@ -1838,6 +2190,460 @@ int run_e2e_gpu_cli(const E2ERunRequest& req) {
     }
     runner.generate_and_bench(req.prompt_text, req.max_tokens, rep == 0U);
   }
+  return 0;
+#else
+  (void)req;
+  std::cerr << "Error: strata-glimmer was built without STRATA_ENABLE_HIP\n";
+  return 1;
+#endif
+}
+
+namespace {
+
+std::string serve_json_escape(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 16U);
+  for (unsigned char ch : s) {
+    switch (ch) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (ch < 0x20U) {
+          static constexpr char kHex[] = "0123456789abcdef";
+          out += "\\u00";
+          out.push_back(kHex[(ch >> 4U) & 0x0FU]);
+          out.push_back(kHex[ch & 0x0FU]);
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+bool serve_send_all(int fd, std::string_view data) {
+  size_t sent = 0U;
+  while (sent < data.size()) {
+    const int flags =
+#ifdef MSG_NOSIGNAL
+        MSG_NOSIGNAL
+#else
+        0
+#endif
+        ;
+    const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, flags);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      return false;
+    }
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+void serve_send_json(int fd, int status, std::string_view status_text, std::string_view body) {
+  std::ostringstream hdr;
+  hdr << "HTTP/1.1 " << status << " " << status_text << "\r\n"
+      << "Content-Type: application/json\r\n"
+      << "Access-Control-Allow-Origin: *\r\n"
+      << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+      << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+      << "Content-Length: " << body.size() << "\r\n"
+      << "Connection: close\r\n\r\n";
+  const std::string h = hdr.str();
+  (void)serve_send_all(fd, h);
+  (void)serve_send_all(fd, body);
+}
+
+// Minimal JSON string extractor starting at `pos` pointing at '"'
+bool parse_json_str(const std::string& src, size_t& pos, std::string& out) {
+  if (pos >= src.size() || src[pos] != '"') return false;
+  ++pos;
+  out.clear();
+  while (pos < src.size()) {
+    char c = src[pos++];
+    if (c == '"') return true;
+    if (c == '\\' && pos < src.size()) {
+      char e = src[pos++];
+      switch (e) {
+        case '"': case '\\': case '/': out.push_back(e); break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'u': {
+          if (pos + 4 <= src.size()) {
+            uint32_t cp = 0;
+            for (int k = 0; k < 4; ++k) {
+              char h = src[pos++];
+              cp <<= 4;
+              if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
+              else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(10 + h - 'a');
+              else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(10 + h - 'A');
+            }
+            if (cp <= 0x7FU) out.push_back(static_cast<char>(cp));
+            else if (cp <= 0x7FFU) {
+              out.push_back(static_cast<char>(0xC0U | (cp >> 6)));
+              out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+            } else {
+              out.push_back(static_cast<char>(0xE0U | (cp >> 12)));
+              out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+              out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+            }
+          }
+          break;
+        }
+        default: out.push_back(e); break;
+      }
+    } else {
+      out.push_back(c);
+    }
+  }
+  return false;
+}
+
+struct ParsedChatReq {
+  std::vector<std::pair<std::string, std::string>> messages;
+  uint32_t max_tokens = 1024U;
+  bool stream = false;
+  std::string model = "muse-glimmer-1.5-30b";
+};
+
+bool parse_openai_chat_request(const std::string& body, ParsedChatReq& out) {
+  // Parse "stream": true/false
+  auto find_key = [&](const std::string& key, size_t start = 0) -> size_t {
+    const std::string pat = "\"" + key + "\"";
+    size_t p = body.find(pat, start);
+    if (p == std::string::npos) return std::string::npos;
+    p = body.find(':', p + pat.size());
+    if (p == std::string::npos) return std::string::npos;
+    ++p;
+    while (p < body.size() && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n')) ++p;
+    return p;
+  };
+
+  if (size_t p = find_key("stream"); p != std::string::npos) {
+    out.stream = (body.compare(p, 4, "true") == 0);
+  }
+  for (const char* k : {"max_completion_tokens", "max_tokens"}) {
+    if (size_t p = find_key(k); p != std::string::npos) {
+      long v = std::strtol(body.c_str() + p, nullptr, 10);
+      if (v > 0 && v <= 131072) {
+        out.max_tokens = static_cast<uint32_t>(v);
+        break;
+      }
+    }
+  }
+  if (size_t p = find_key("model"); p != std::string::npos && body[p] == '"') {
+    std::string m;
+    if (parse_json_str(body, p, m) && !m.empty()) out.model = m;
+  }
+
+  // Parse "messages": [ { "role": "...", "content": "..." | [{"type":"text","text":"..."}] }, ... ]
+  size_t mp = find_key("messages");
+  if (mp == std::string::npos || mp >= body.size() || body[mp] != '[') return false;
+  ++mp;
+  while (mp < body.size()) {
+    size_t obj_start = body.find('{', mp);
+    size_t arr_end = body.find(']', mp);
+    if (obj_start == std::string::npos || (arr_end != std::string::npos && arr_end < obj_start)) break;
+    // Find matching '}' tracking strings & nested braces
+    int depth = 0;
+    bool in_str = false;
+    size_t pos = obj_start;
+    for (; pos < body.size(); ++pos) {
+      char c = body[pos];
+      if (in_str) {
+        if (c == '\\') ++pos;
+        else if (c == '"') in_str = false;
+      } else {
+        if (c == '"') in_str = true;
+        else if (c == '{') ++depth;
+        else if (c == '}') {
+          --depth;
+          if (depth == 0) break;
+        }
+      }
+    }
+    if (pos >= body.size()) break;
+    const std::string obj = body.substr(obj_start, pos - obj_start + 1);
+    std::string role = "user";
+    std::string content;
+    size_t rp = obj.find("\"role\"");
+    if (rp != std::string::npos) {
+      rp = obj.find(':', rp + 6);
+      if (rp != std::string::npos) {
+        rp = obj.find('"', rp + 1);
+        if (rp != std::string::npos) (void)parse_json_str(obj, rp, role);
+      }
+    }
+    size_t cp = obj.find("\"content\"");
+    if (cp != std::string::npos) {
+      cp = obj.find(':', cp + 9);
+      if (cp != std::string::npos) {
+        ++cp;
+        while (cp < obj.size() && (obj[cp] == ' ' || obj[cp] == '\t' || obj[cp] == '\r' || obj[cp] == '\n')) ++cp;
+        if (cp < obj.size() && obj[cp] == '"') {
+          (void)parse_json_str(obj, cp, content);
+        } else if (cp < obj.size() && obj[cp] == '[') {
+          // Multi-part OpenAI content array: concatenate all "text": "..." parts
+          size_t tp = cp;
+          while ((tp = obj.find("\"text\"", tp)) != std::string::npos) {
+            tp = obj.find(':', tp + 6);
+            if (tp == std::string::npos) break;
+            tp = obj.find('"', tp + 1);
+            if (tp == std::string::npos) break;
+            std::string part;
+            if (parse_json_str(obj, tp, part)) {
+              if (!content.empty()) content += "\n";
+              content += part;
+            }
+          }
+        }
+      }
+    }
+    out.messages.emplace_back(std::move(role), std::move(content));
+    mp = pos + 1;
+  }
+  return !out.messages.empty();
+}
+
+}  // namespace
+
+int run_e2e_gpu_serve(const E2EServeRequest& req) {
+#ifdef STRATA_ENABLE_HIP
+  if (req.model_path.empty()) {
+    std::cerr << "Error: --serve with GPU requires --model PATH\n";
+    return 1;
+  }
+  GlimmerE2EGpuRunner runner;
+  std::string err;
+  if (!runner.load_model(req.model_path, req.max_ctx, err)) {
+    std::cerr << "Error loading model on GPU: " << err << "\n";
+    return 1;
+  }
+  if (!req.dflash_model_path.empty()) {
+    if (!runner.attach_dflash2(req.dflash_model_path, err)) {
+      std::cerr << "Error attaching DFlash-2 (" << req.dflash_model_path << "): " << err << "\n";
+      return 1;
+    }
+    std::cout << "[DFLASH2] Attached " << req.dflash_model_path << "\n";
+  }
+  for (const auto& [lpath, lscale] : req.loras) {
+    if (!runner.attach_lora(lpath, lscale, err)) {
+      std::cerr << "Error attaching LoRA (" << lpath << "): " << err << "\n";
+      return 1;
+    }
+    std::cout << "[LORA] Attached " << lpath << " (scale=" << lscale << ")\n";
+  }
+
+  static volatile std::sig_atomic_t g_stop = 0;
+  auto sig_fn = [](int) { g_stop = 1; };
+  std::signal(SIGINT, sig_fn);
+  std::signal(SIGTERM, sig_fn);
+
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (listen_fd < 0) {
+    std::cerr << "Error: socket() failed\n";
+    return 1;
+  }
+  int opt = 1;
+  (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(req.port);
+  if (::inet_pton(AF_INET, req.host.c_str(), &addr.sin_addr) != 1 ||
+      ::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+      ::listen(listen_fd, 16) != 0) {
+    std::cerr << "Error: bind/listen failed on " << req.host << ":" << req.port << "\n";
+    ::close(listen_fd);
+    return 1;
+  }
+
+  std::cout << "[GLIMMER-SERVE] Listening on http://" << req.host << ":" << req.port
+            << " | status=" << runner.status_json() << "\n" << std::flush;
+
+  uint64_t req_seq = 0;
+  while (g_stop == 0) {
+    pollfd pfd{};
+    pfd.fd = listen_fd;
+    pfd.events = POLLIN;
+    const int pr = ::poll(&pfd, 1, 200);
+    if (pr <= 0 || (pfd.revents & POLLIN) == 0) continue;
+
+    sockaddr_in peer{};
+    socklen_t plen = sizeof(peer);
+    int cfd = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&peer), &plen);
+    if (cfd < 0) continue;
+
+    // Read full HTTP request (headers + Content-Length body)
+    std::string raw;
+    raw.reserve(4096);
+    char buf[4096];
+    size_t header_end = std::string::npos;
+    size_t content_len = 0;
+    while (raw.size() < 4U * 1024U * 1024U) {
+      ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      raw.append(buf, static_cast<size_t>(n));
+      if (header_end == std::string::npos) {
+        header_end = raw.find("\r\n\r\n");
+        if (header_end != std::string::npos) {
+          std::string hdrs = raw.substr(0, header_end);
+          for (char& c : hdrs) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+          size_t cl = hdrs.find("content-length:");
+          if (cl != std::string::npos) {
+            content_len = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10));
+          }
+        }
+      }
+      if (header_end != std::string::npos && raw.size() >= header_end + 4U + content_len) break;
+    }
+
+    if (header_end == std::string::npos) {
+      ::close(cfd);
+      continue;
+    }
+    const size_t line_end = raw.find("\r\n");
+    const std::string req_line = raw.substr(0, line_end);
+    const size_t sp1 = req_line.find(' ');
+    const size_t sp2 = (sp1 != std::string::npos) ? req_line.find(' ', sp1 + 1) : std::string::npos;
+    const std::string method = (sp1 != std::string::npos) ? req_line.substr(0, sp1) : "";
+    std::string path = (sp1 != std::string::npos && sp2 != std::string::npos)
+        ? req_line.substr(sp1 + 1, sp2 - sp1 - 1) : "/";
+    if (size_t q = path.find('?'); q != std::string::npos) path.resize(q);
+    const std::string body = raw.substr(header_end + 4U, content_len);
+
+    if (method == "OPTIONS") {
+      serve_send_json(cfd, 200, "OK", "{}");
+    } else if (method == "GET" && (path == "/health" || path == "/v1/status" || path == "/status")) {
+      serve_send_json(cfd, 200, "OK", runner.status_json());
+    } else if (method == "GET" && (path == "/v1/models" || path == "/models")) {
+      std::ostringstream oss;
+      oss << "{\"object\":\"list\",\"data\":[{\"id\":\"muse-glimmer-1.5-30b\",\"object\":\"model\","
+          << "\"created\":1766188800,\"owned_by\":\"meta-strata-rx7800xt\","
+          << "\"context_window\":" << req.max_ctx << "}]}";
+      serve_send_json(cfd, 200, "OK", oss.str());
+    } else if (method == "GET" && path == "/v1/lora") {
+      serve_send_json(cfd, 200, "OK", runner.status_json());
+    } else if (method == "POST" && path == "/v1/lora") {
+      size_t ip = body.find("\"index\"");
+      size_t sp = body.find("\"scale\"");
+      if (ip != std::string::npos && sp != std::string::npos) {
+        size_t ic = body.find(':', ip);
+        size_t sc = body.find(':', sp);
+        if (ic != std::string::npos && sc != std::string::npos) {
+          size_t idx = static_cast<size_t>(std::strtoull(body.c_str() + ic + 1, nullptr, 10));
+          float scale = std::strtof(body.c_str() + sc + 1, nullptr);
+          if (runner.set_lora_scale(idx, scale)) {
+            serve_send_json(cfd, 200, "OK", runner.status_json());
+          } else {
+            serve_send_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"LoRA index out of range\"}}");
+          }
+        } else {
+          serve_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON\"}}");
+        }
+      } else {
+        serve_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Expected index and scale\"}}");
+      }
+    } else if (method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")) {
+      ParsedChatReq chat_req;
+      if (!parse_openai_chat_request(body, chat_req)) {
+        serve_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid messages payload\"}}");
+      } else {
+        const std::string cid = "chatcmpl-glimmer-" + std::to_string(++req_seq);
+        const auto prompt_ids = runner.encode_chat_messages(chat_req.messages);
+        uint32_t gen_count = 0;
+
+        if (chat_req.stream) {
+          const std::string sse_hdr =
+              "HTTP/1.1 200 OK\r\n"
+              "Content-Type: text/event-stream; charset=utf-8\r\n"
+              "Cache-Control: no-cache\r\n"
+              "Access-Control-Allow-Origin: *\r\n"
+              "Connection: close\r\n\r\n";
+          (void)serve_send_all(cfd, sse_hdr);
+
+          std::vector<int32_t> all_gen;
+          size_t emitted_bytes = 0;
+          const std::string finish = runner.generate_stream(
+              prompt_ids, chat_req.max_tokens,
+              [&](const std::vector<int32_t>& chunk) -> bool {
+                all_gen.insert(all_gen.end(), chunk.begin(), chunk.end());
+                const std::string full = runner.decode_tokens(all_gen);
+                if (full.size() <= emitted_bytes) return true;
+                // Trim trailing incomplete UTF-8 multibyte sequence so streaming never emits U+FFFD
+                size_t safe_end = full.size();
+                size_t scan = full.size();
+                size_t trail = 0;
+                while (trail < 4 && scan > emitted_bytes) {
+                  unsigned char c = static_cast<unsigned char>(full[scan - 1]);
+                  if ((c & 0x80U) == 0) break;  // ASCII complete
+                  if ((c & 0xC0U) == 0xC0U) {   // UTF-8 leading byte at scan - 1
+                    size_t need = ((c & 0xE0U) == 0xC0U) ? 2 : ((c & 0xF0U) == 0xE0U) ? 3 : 4;
+                    if (trail + 1 < need) safe_end = scan - 1;
+                    break;
+                  }
+                  ++trail;
+                  --scan;
+                }
+                if (safe_end <= emitted_bytes) return true;
+                const std::string delta = full.substr(emitted_bytes, safe_end - emitted_bytes);
+                emitted_bytes = safe_end;
+                std::ostringstream frame;
+                frame << "data: {\"id\":\"" << cid << "\",\"object\":\"chat.completion.chunk\","
+                      << "\"model\":\"" << serve_json_escape(chat_req.model) << "\","
+                      << "\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
+                      << serve_json_escape(delta) << "\"},\"finish_reason\":null}]}\n\n";
+                return serve_send_all(cfd, frame.str());
+              },
+              gen_count);
+
+          std::ostringstream done;
+          done << "data: {\"id\":\"" << cid << "\",\"object\":\"chat.completion.chunk\","
+               << "\"model\":\"" << serve_json_escape(chat_req.model) << "\","
+               << "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << finish << "\"}],"
+               << "\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
+               << ",\"completion_tokens\":" << gen_count
+               << ",\"total_tokens\":" << (prompt_ids.size() + gen_count) << "}}\n\n"
+               << "data: [DONE]\n\n";
+          (void)serve_send_all(cfd, done.str());
+        } else {
+          std::vector<int32_t> all_gen;
+          const std::string finish = runner.generate_stream(
+              prompt_ids, chat_req.max_tokens,
+              [&](const std::vector<int32_t>& chunk) -> bool {
+                all_gen.insert(all_gen.end(), chunk.begin(), chunk.end());
+                return true;
+              },
+              gen_count);
+          const std::string full_text = runner.decode_tokens(all_gen);
+          std::ostringstream resp;
+          resp << "{\"id\":\"" << cid << "\",\"object\":\"chat.completion\","
+               << "\"model\":\"" << serve_json_escape(chat_req.model) << "\","
+               << "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+               << serve_json_escape(full_text) << "\"},\"finish_reason\":\"" << finish << "\"}],"
+               << "\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
+               << ",\"completion_tokens\":" << gen_count
+               << ",\"total_tokens\":" << (prompt_ids.size() + gen_count) << "}}";
+          serve_send_json(cfd, 200, "OK", resp.str());
+        }
+      }
+    } else {
+      serve_send_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"Not Found\"}}");
+    }
+    ::close(cfd);
+  }
+
+  ::close(listen_fd);
   return 0;
 #else
   (void)req;

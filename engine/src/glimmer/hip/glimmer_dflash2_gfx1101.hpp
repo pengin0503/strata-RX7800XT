@@ -20,6 +20,20 @@ namespace strata::glimmer::df2_hip {
 
 #ifdef STRATA_ENABLE_HIP
 
+// --- Load-Time 16-Row Tile-SOA Weight Repack (0 B extra permanent VRAM, Lean Thm 77) ---
+
+void launch_repack_iq3xxs_tile16_soa(
+    const uint8_t* d_src_iq3xxs,
+    uint8_t* d_dst_repack16,
+    int N, int K,
+    hipStream_t stream);
+
+void launch_repack_q4k_tile16_soa(
+    const uint8_t* d_src_q4k,
+    uint8_t* d_dst_repack16,
+    int N, int K,
+    hipStream_t stream);
+
 // --- Unified Batched RDNA3 FP16 WMMA GEMM Kernels (X: [M, K] FP16, Y: [M, N] FP32) ---
 
 void launch_gemm_wmma_iq3xxs(
@@ -27,7 +41,8 @@ void launch_gemm_wmma_iq3xxs(
     const uint16_t* d_x_f16,
     float* d_y_f32,
     int M, int N, int K,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool repacked16 = false);
 
 void launch_gemm_wmma_iq3xxs_pair(
     const uint8_t* d_w0_iq3xxs,
@@ -36,7 +51,8 @@ void launch_gemm_wmma_iq3xxs_pair(
     float* d_y0_f32,
     float* d_y1_f32,
     int M, int N, int K,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool repacked16 = false);
 
 void launch_gemm_wmma_iq3xxs_fused_gate_up_silu(
     const uint8_t* d_w_gate_iq3xxs,
@@ -45,7 +61,8 @@ void launch_gemm_wmma_iq3xxs_fused_gate_up_silu(
     float* d_out_f32,      // optional (may be nullptr if no FFN Down LoRA)
     uint16_t* d_out_f16,
     int M, int N, int K,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool repacked16 = false);
 
 void launch_gemm_wmma_q4k(
     const uint8_t* d_w_q4k,
@@ -54,7 +71,8 @@ void launch_gemm_wmma_q4k(
     int M, int N, int K,
     float output_mult,     // 1.0f for normal GEMM; logit_scale for LM-head
     float softcap,         // 0.0f for normal GEMM; 20.0f for target LM-head
-    hipStream_t stream);
+    hipStream_t stream,
+    bool repacked16 = false);
 
 void launch_gemm_wmma_q4k_fused_gate_up_silu(
     const uint8_t* d_w_gate_q4k,
@@ -62,7 +80,8 @@ void launch_gemm_wmma_q4k_fused_gate_up_silu(
     const uint16_t* d_x_f16,
     uint16_t* d_out_f16,
     int M, int N, int K,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool repacked16 = false);
 
 void launch_gemm_wmma_q8_0(
     const uint8_t* d_w_q8_0,
@@ -179,6 +198,38 @@ void launch_gqa_attn_causal_gated_batched(
     int start_pos,
     int is_swa,
     int swa_window,
+    int kv_cap,
+    hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr);
+
+// --- 256K Global Q8_0 KV Cache Ops (136 B/head = 4x f16 scales + 128x int8, Lean Thm 78) ---
+
+void launch_qknorm_kvstore_q8_batched(
+    float* d_q,              // [M, n_q_heads * 128]
+    float* d_k,              // [M, n_kv_heads * 128]
+    const float* d_v,        // [M, n_kv_heads * 128]
+    const float* d_q_norm,   // [128]
+    const float* d_k_norm,   // [128]
+    uint8_t* d_k_cache_q8,   // [kv_cap, n_kv_heads, 136]
+    uint8_t* d_v_cache_q8,   // [kv_cap, n_kv_heads, 136]
+    int M,
+    int start_pos,
+    int n_q_heads,
+    int n_kv_heads,
+    int kv_cap,
+    float eps,
+    hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr);
+
+void launch_gqa_attn_causal_gated_q8_batched(
+    const float* d_q,        // [M, 32 * 128]
+    const float* d_gate,     // [M, 32 * 128]
+    const uint8_t* d_k_cache_q8,
+    const uint8_t* d_v_cache_q8,
+    float* d_out_f32,        // optional (may be nullptr)
+    uint16_t* d_out_f16,     // optional (may be nullptr)
+    int M,
+    int start_pos,
     int kv_cap,
     hipStream_t stream,
     const int32_t* d_pos_ptr = nullptr);

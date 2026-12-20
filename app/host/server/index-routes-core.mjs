@@ -29,6 +29,7 @@ import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.m
 import { fileResponseHeaders } from './chat-files.mjs';
 import { InvalidJsonError, PayloadTooLargeError, error, json, readRaw, sameSecret } from './util.mjs';
 import { isPathInsideRoot, readJsonObject, safeDecodeURIComponent, safeParseJsonObject } from './index-static.mjs';
+import { createGlimmerLauncher } from './glimmer-launcher.mjs';
 
 const READ_ONLY_METHODS = new Set(['GET', 'OPTIONS']);
 const ACTIVE_REQUEST_STATES = new Set(['queued', 'generating']);
@@ -112,6 +113,7 @@ export function createCoreApiRoutes(ctx) {
     shutdown,
     state,
   } = ctx;
+  const glimmerLauncher = createGlimmerLauncher({ rootDir: resolve(ROOT, '..', '..'), modelProviders });
 
   const resolvedDefaultWorkspace = resolve(WORKSPACE);
 
@@ -317,6 +319,25 @@ export function createCoreApiRoutes(ctx) {
     ['POST /api/model-providers', async (req, res) => {
       try { return json(res, 200, withPictureAnswers(modelProviders.save(await readJsonObject(req)))); }
       catch (err) { return error(res, 400, err.message); }
+    }],
+    // --- Muse Glimmer 1.5-30B (RX 7800 XT local GPU server: DFlash-2 + 256K Q8_0 + LoRAs) ---------
+    ['GET /api/glimmer/status', async (_req, res) => {
+      try { return json(res, 200, await glimmerLauncher.status()); }
+      catch (err) { return error(res, 500, err?.message ?? 'Glimmer status failed.'); }
+    }],
+    ['POST /api/glimmer/start', async (req, res) => {
+      try { return json(res, 200, await glimmerLauncher.start(await readJsonObject(req))); }
+      catch (err) { return error(res, 400, err?.message ?? 'Failed to start Muse Glimmer.'); }
+    }],
+    ['POST /api/glimmer/stop', async (_req, res) => {
+      try { return json(res, 200, await glimmerLauncher.stop()); }
+      catch (err) { return error(res, 400, err?.message ?? 'Failed to stop Muse Glimmer.'); }
+    }],
+    ['POST /api/glimmer/lora', async (req, res) => {
+      try {
+        const body = await readJsonObject(req);
+        return json(res, 200, await glimmerLauncher.updateLoraScale(Number(body.index ?? 0), Number(body.scale ?? 1.0)));
+      } catch (err) { return error(res, 400, err?.message ?? 'Failed to update LoRA scale.'); }
     }],
     ['POST /api/artifacts/open', async (req, res) => {
       const body = await readJsonObject(req, 30 * 1024 * 1024);

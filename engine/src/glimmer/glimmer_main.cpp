@@ -1379,6 +1379,19 @@ int main(int argc, char** argv) {
     return strata::glimmer::e2e::run_e2e_gpu_cli(req);
   }
 
+  if (opts.serve && !opts.model_path.empty()) {
+    strata::glimmer::e2e::E2EServeRequest sreq{};
+    sreq.model_path = opts.model_path;
+    sreq.dflash_model_path = opts.dflash_model_path;
+    sreq.host = opts.host;
+    sreq.port = opts.port;
+    sreq.max_ctx = opts.context_len.value_or(262144U);
+    for (const auto& ad : opts.adapters) {
+      if (ad.kind == "lora") sreq.loras.emplace_back(ad.path, ad.scale);
+    }
+    return strata::glimmer::e2e::run_e2e_gpu_serve(sreq);
+  }
+
   if (!opts.inspect_gguf_path.empty()) {
     strata::glimmer::GlimmerGgufSummary summary;
     if (!strata::glimmer::inspect_glimmer_gguf(opts.inspect_gguf_path, summary, err)) {

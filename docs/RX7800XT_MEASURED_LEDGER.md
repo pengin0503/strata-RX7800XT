@@ -1338,6 +1338,24 @@ All runs on stock RX 7800 XT Display (`15360 MiB`), `--kv int8`, `dflash2-q4.df2
   - `s_W[64][100]` uint16 LDS weight staging (`verify` regressed `64 → 120.5 ms`), `1`-Wave32/block zero-LDS `M=16` WMMA (`64 → 129.9 ms`), `sudot4 M=16` (`64 → 85.4 ms`, compute-bound on `18.7 TOPS` `v_dot4` vs `74.65 TFLOPS` FP16 WMMA), `BN=32` `27 KiB` coop LDS dequant (`64 → 83.9 ms`).
   - Confirmed DFlash-2 A/B invariants: `embd_norm=0 > 1` (`3.53` vs `3.26`), `selector=1 > 0` (`3.53` vs `3.34`), `target_layers=[2,14,26,38,50]` (`3.53` vs `2.82`), `logit_scale=1.0/cap=0` (`3.53` vs `2.40`), `RoPE=NEOX > NORM` (`3.53` vs `2.49`).
 
+### Session 11 Part 3 (2026-12-20) — **16-Row Tile-SOA Weight Repack (`84.16 tok/s` Code / `77.60 tok/s` Fable LoRA) + 256K `Q8_0` Global KV (`1,846.6 MiB` full / `299.6 MiB` auto-grow) + Real GPU SSE `--serve` + Strata Desktop App Integration & Lean 4 Theorems 77–80 (`97` Proved)**
+
+- **Lean 4 Formal Proofs (`proofs/lean/StrataOptProofs.lean`, Theorems 77–80, `97/97 PASS`, `0 sorry / 0 axiom / 0 warnings`):**
+  - 16-row Tile-SOA `IQ3_XXS`/`Q4_K` load-time weight repack bijection & `0 B` extra permanent VRAM invariance (Thm 77), 256K `Q8_0` Global 13-layer KV (`1,768 MiB` exact) + 39-layer FP16 SWA (`79 MiB`) VRAM residency fit `14,696 MiB ≤ 15,360 MiB` (Thm 78), single-read tiled Batched LoRA LDS fit `8,192 B ≤ 65,536 B` (Thm 79), and overlapped side-stream DFlash-2 context commit ordering (Thm 80).
+- **Measured RX 7800 XT Results (`Display 15360 MiB`, `SWAP = (0, 0)`, 100% bit-exact greedy parity vs Plain):**
+  - **16-Row Tile-SOA Repack (`REPACK16`, `67.7 ms` load repack, `0 B` extra VRAM, `≤ 16 MiB` transient) + Fast Single-Read Tiled Batched LoRA:**
+    - DFlash-2 Code (Plain, 256 tok): **`84.16 tok/s`** (`+5.8%` vs `79.54`; `verify = 54.53 ms`, `draft = 7.67 ms`, `ctx = 0.92 ms`, `avg_accept = 5.31 tok/r`, 100% bit-exact token IDs).
+    - DFlash-2 + Fable 5.1 Coder LoRA (`F16, r=16`, 256 tok): **`77.60 tok/s`** (`+5.5%` vs `73.54`; `avg_accept = 6.07 tok/r`, `verify = 69.89 ms`).
+    - DFlash-2 + 256K Context (`--ctx 262144`) + **2 Stacked LoRAs (`Fable 5.1 Coder + Uncensored`)**: **`58.22 tok/s`** (`verify = 69.72 ms/r`, `kv = 299.6 MiB` auto-grow 32K→256K, `VRAM free = 2,886 MiB`, `SWAP = (0, 0)`).
+    - DFlash-2 + 256K Full Preallocated (`STRATA_GLIMMER_PREALLOC_KV=1 --ctx 262144`, 0 LoRA): **`kv = 1,846.6 MiB`**, `VRAM free = 1,542 MiB`, **`verify = 52.74 ms/r`**, `SWAP = (0, 0)`, and **3,112-token Needle retrieval beyond 2048 SWA window PASS** (`Q8_0` Global layers verified!).
+  - **Real GPU OpenAI-Compatible SSE Server (`strata-glimmer --serve --model ...`) + Strata Desktop App Integration:**
+    - Live UTF-8-safe SSE streaming `/v1/chat/completions`, `/v1/models`, `/v1/status`, `/health`, and `0 ms` hot LoRA scale updates via `POST /v1/lora` (no model reload).
+    - Integrated into Strata Desktop App (`app/host/server/glimmer-launcher.mjs`, `model-providers.mjs`, `index-routes-core.mjs`, `app/host/src/components/GlimmerLocalCard.tsx`, `Serving.tsx`, `tools/SERVE-GLIMMER-DESKTOP.sh`): `tsc --noEmit` PASS, `vite build` PASS (`2.93s`), `model-providers.test.mjs` **7/7 PASS**.
+- **Rejected & Reverted (Do Not Repeat):**
+  - `s_sign_mask[16]` LDS LUT + `#pragma unroll 2` on `ib32` inside `REPACK16` WMMA: regressed `verify` `54.53 → 59.47 ms` (extra LDS bank conflicts + reduced ILP).
+  - Pre-allocating full 256K KV (`1,847 MiB`) + 2 LoRAs (`209 MiB`) simultaneously on Display GPU (~`1.5 GiB` desktop compositor overhead): pushed total VRAM past Display TTM eviction threshold (`verify` regressed `69 → 284 ms`); fixed via auto-growing `Q8_0` Global KV (`32K → 64K → 128K → 256K`, `VRAM free = 2,886 MiB`) + `16 MiB` repack buffer.
+- **All Gates PASS:** `glimmer_test_suite` **115/115**, `strata-glimmer --self-test` **20/20**, `--verify-gpu-cpu` **8/8** (`cosine = 0.99999993–1.00000000`), Lean 4 **97/97**, `ci_hardware_free_all.py --quick` **8/8**, `app/host` typecheck + build + **7/7** tests, `SWAP = (0, 0)`.
+
 
 
 

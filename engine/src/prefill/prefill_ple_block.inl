@@ -11,6 +11,12 @@ constexpr bool ple_batch_budget_ok(uint64_t bytes, bool low, bool recompute) {
     return bytes / ple_batch_token_bytes(recompute && low, recompute) >= 64;
 }
 
+// Compute the capacity in unsigned units, then narrow after the int row cap.
+constexpr int64_t ple_batch_rows(int64_t tokens, uint64_t scratch_rows) {
+    constexpr uint64_t max_rows = (std::numeric_limits<int>::max)();
+    return (std::min)(tokens, static_cast<int64_t>((std::min)(scratch_rows, max_rows)));
+}
+
 // An LM slot carries either the usual FP32 rows or the exact Q8_0
 // image accepted by run_ple_block(). The gather owns its slot until the
 // future completes; the compute stream then owns the upload/consume order.
@@ -66,7 +72,7 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
         constexpr int64_t HD = strata::kernels::NG_HC_DIM;
         const bool low = bf16x2(m.f16_io);
         const uint64_t per_token = ple_batch_token_bytes(low, recompute);
-        const int64_t SB = (std::min)<int64_t>((std::min)<int64_t>(T, (int64_t) (m.region_bytes / per_token)), INT_MAX);
+        const int64_t SB = ple_batch_rows(T, m.region_bytes / per_token);
         if (T > 0 && SB <= 0) {
             err = "prefill PLE: scratch region too small for batched PLE";
             return false;

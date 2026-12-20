@@ -160,10 +160,12 @@ struct UniversalDoubleBufH2D {
         }
         if (!drain(err)) return false;
         if (raw) {
+            // The runtime can report a previous async error. Do not retry a
+            // potentially completed free or reuse storage with unknown ownership.
             const auto e = cudaFreeHost(raw);
-            if (e != cudaSuccess) return fail("pinned free", e, err);
             raw = aligned = nullptr;
             reserved = buf_cap = 0;
+            if (e != cudaSuccess) return fail("pinned free", e, err);
         }
         // A single allocation including alignment slack. Even if the base is misaligned at
         // the limit, reduce stride by one line rather than exceeding the global 52 MiB budget.

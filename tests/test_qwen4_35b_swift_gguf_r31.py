@@ -78,7 +78,9 @@ class TestRound31QualityWiringAndSlimming(unittest.TestCase):
         # The safety contract is device ownership, not a particular loop layout.
         self.assertRegex(release, re.compile(
             r"const int d = hc_materialize_device_;.*?OnDevice\s+on\(d\);"
-            r".*?cudaEventDestroy\(g_hc_ev\[d\]\[i\]\).*?cudaFree\(hc_materialize_\)", re.S))
+            r".*?std::lock_guard<std::mutex> lock\(g_hc_mu\);"
+            r".*?ev_to_destroy\[i\] = g_hc_ev\[d\]\[i\];\s*g_hc_ev\[d\]\[i\] = nullptr;"
+            r".*?cudaEventDestroy\(ev_to_destroy\[i\]\).*?cudaFree\(hc_materialize_\)", re.S))
 
         q4m = (ROOT / "engine/src/q4lite/q4_model.cu").read_text(encoding="utf-8")
         self.assertIn("clear_ro_ssd_stager(this);", q4m)

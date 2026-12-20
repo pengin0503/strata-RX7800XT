@@ -72,7 +72,7 @@ class TestAdvT01EngineCoreInvariants(unittest.TestCase):
 
         vmm_src = (REPO_ROOT / "engine/src/core/vmm.cpp").read_text(encoding="utf-8")
         self.assertEqual(
-            vmm_src.count("cap_env[0] == '-'"),
+            vmm_src.count("if (cap_env[0] < '0' || cap_env[0] > '9')"),
             2,
             "Both CUDA and HIP parse_mib_env_bytes must reject negative prefixes",
         )

@@ -353,7 +353,10 @@ inline bool read_sve1_file(const std::string& in_path, VisionOut& out, std::stri
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> f(std::fopen(in_path.c_str(), "rb"), &std::fclose);
+    struct FileCloser {
+        void operator()(std::FILE* file) const noexcept { std::fclose(file); }
+    };
+    std::unique_ptr<std::FILE, FileCloser> f(std::fopen(in_path.c_str(), "rb"));
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif

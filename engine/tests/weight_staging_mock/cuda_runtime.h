@@ -9,7 +9,7 @@ namespace staging_mock {
 struct Copy { void* dst; const void* src; size_t bytes; };
 struct Event { int owner; size_t copies; };
 inline int device = 0;
-inline size_t events_destroyed = 0;
+inline size_t events_destroyed = 0, allocations_freed = 0;
 inline std::deque<Copy> queue;
 inline bool fail_record = false, fail_stream = false;
 inline size_t pinned = 0, copies = 0, done = 0, syncs = 0, sync_copies = 0;
@@ -40,7 +40,7 @@ inline int cudaHostAlloc(void** p, size_t n, int) {
     staging_mock::pinned = n;
     return cudaMalloc(p, n);
 }
-inline int cudaFree(void* p) { std::free(p); return 0; }
+inline int cudaFree(void* p) { if (p) ++staging_mock::allocations_freed; std::free(p); return 0; }
 inline int cudaFreeHost(void* p) {
     if (!staging_mock::queue.empty()) std::abort();
     return cudaFree(p);

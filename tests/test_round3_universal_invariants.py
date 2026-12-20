@@ -129,7 +129,7 @@ class TestRound3UniversalInvariants(unittest.TestCase):
         # One allocation with shared alignment slack, capped *including* padding.
         self.assertIn("kMallCapTotalStagingBytes = 52ULL * 1024ULL * 1024ULL", ring)
         self.assertIn("kMallCapHalfBufferBytes = kMallCapTotalStagingBytes / 2ULL", ring)
-        self.assertIn("bytes = std::min(2 * target + mask, kMallCapTotalStagingBytes)", ring)
+        self.assertIn("bytes = (std::min)(2 * target + mask, kMallCapTotalStagingBytes)", ring)
         self.assertIn("cudaHostAlloc(&allocation, bytes, cudaHostAllocDefault)", ring)
         self.assertIn("buf_cap = ((bytes - skip) / 2) & ~mask", ring)
 

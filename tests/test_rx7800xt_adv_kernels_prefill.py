@@ -812,7 +812,9 @@ class TestAdvR2T03KernelsDeep(unittest.TestCase):
         self.assertIn("auto cleanup_selftest = [&]()", src)
         self.assertIn("if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess)", src)
         self.assertIn("if (cudaMalloc(&dx, hx.size() * sizeof(Q81Block)) != cudaSuccess", src)
-        self.assertIn("if (cudaMemcpy(a.data(), ya, std::size_t(nc) * n_out * 4, cudaMemcpyDeviceToHost) != cudaSuccess", src)
+        self.assertRegex(src, r"if \(mmvq_stream_sync\(s\) != cudaSuccess \|\|\s*"
+                             r"cudaMemcpy\(a\.data\(\), ya, std::size_t\(nc\) \* n_out \* 4, cudaMemcpyDeviceToHost\) != cudaSuccess \|\|\s*"
+                             r"cudaMemcpy\(c\.data\(\), yb, std::size_t\(nc\) \* n_out \* 4, cudaMemcpyDeviceToHost\) != cudaSuccess\)")
         for i, line in enumerate(src.splitlines(), 1):
             s = line.strip()
             if s.startswith("//"):

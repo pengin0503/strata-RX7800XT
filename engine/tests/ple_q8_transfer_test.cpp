@@ -10,6 +10,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -95,6 +96,10 @@ struct Model {
 };
 #define STRATA_USE_HIP 1
 #include "engine/src/prefill/prefill_ple_block.inl"
+static_assert(ple_batch_rows(64, 0) == 0);
+static_assert(ple_batch_rows(64, 3) == 3);
+static_assert(ple_batch_rows(64, UINT64_MAX) == 64);
+static_assert(ple_batch_rows(INT64_MAX, UINT64_MAX) == (std::numeric_limits<int>::max)());
 }  // namespace
 
 namespace strata::kernels {

@@ -626,15 +626,15 @@ int64_t group_cap_rows(size_t T, int64_t n_expert) {
     const int64_t forced = pf_env::parse_i64(std::getenv("STRATA_PF_GROUP_CAP"), 0);
     const uint64_t t_u = (uint64_t) T;
     const uint64_t i64_max = (uint64_t) std::numeric_limits<int64_t>::max();
-    if (forced > 0) return (int64_t) (std::min)<uint64_t>((std::max)<uint64_t>((uint64_t) forced, t_u), i64_max);
+    if (forced > 0) return (int64_t) std::min<uint64_t>(std::max<uint64_t>((uint64_t) forced, t_u), i64_max);
     if (t_u > ~uint64_t(0) - 63ull) return std::numeric_limits<int64_t>::max();
-    const uint64_t ne = (uint64_t) (std::max)<int64_t>(n_expert, 1);
+    const uint64_t ne = (uint64_t) std::max<int64_t>(n_expert, 1);
     const uint64_t k_grp = (uint64_t) K * (uint64_t) MMQ_GROUP;
     const uint64_t avg = (t_u > ~uint64_t(0) / k_grp) ? (t_u / ne) * k_grp : (t_u * k_grp) / ne;
     const uint64_t cap_u = (avg > (~uint64_t(0) - 63ull - t_u) / 3ull)
                                ? i64_max
                                : ((t_u + 3ull * avg + 63ull) / 64ull) * 64ull;
-    return (int64_t) (std::min)<uint64_t>(cap_u, i64_max);
+    return (int64_t) std::min<uint64_t>(cap_u, i64_max);
 }
 
 size_t bounds_ints(int64_t n_expert) {

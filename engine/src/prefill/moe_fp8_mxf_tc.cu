@@ -555,7 +555,8 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_kernel(Batch b, NativeGeom g
     __shared__ __align__(16) uint8_t s_wsc[2][2][WR];                     //                 512 B
     __shared__ __align__(16) uint8_t s_asc[2][2][TR];                     //                 512 B
     __shared__ __align__(16) int32_t s_row[TR];                           //                 512 B
-    extern __shared__ uint32_t s_grid[];
+    // IQ2_S consumes the table via uint2 loads; preserve the static layout's alignment.
+    extern __shared__ __align__(16) uint32_t s_grid[];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;

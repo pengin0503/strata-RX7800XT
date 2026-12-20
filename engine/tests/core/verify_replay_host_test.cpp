@@ -170,14 +170,14 @@ void proposal_device_inputs() {
                     std::copy_n(src, entries, dst);
                     return true;
                 });
-            const bool need_buffer = !reuse || nq > 0;
+            const bool need_buffer = (!reuse && T > 1) || nq > 0;
             const bool alloc_ok = !need_buffer || fail != 1;
             const bool ids_attempted = alloc_ok && !reuse && T > 1;
             const bool ids_ok = !ids_attempted || fail != 2;
             const bool q_attempted = alloc_ok && ids_ok && nq > 0;
             const bool q_ok = !q_attempted || fail != 3;
             check(allocs == (int) need_buffer && ids == (int) ids_attempted && qs == (int) q_attempted,
-                  "one fewer draft upload (and zero q allocation for point-only reuse)");
+                  "stage only missing draft IDs or nonempty q rows");
             check(got.ready == (alloc_ok && ids_ok && q_ok), "no sampler on staging error");
             if (!got.ready) continue;
             if (T > 1) {
@@ -254,6 +254,7 @@ void launch_worker_reuse() {
     }
     check(releases == 1 && verify_mock_release.load(), "abandoned reused launch released before join");
     verify_mock_blocked_exec = nullptr;
+    const auto cleared = verify_mock_cleared_errors.load();
     {
         HostGraphLaunch bad(&ok, nullptr, -1, true, [] {}, &worker);
         check(bad.finish() == cudaErrorInvalidValue, "reused worker propagates device error");
@@ -263,6 +264,7 @@ void launch_worker_reuse() {
         HostGraphLaunch bad(&fail, nullptr, 0, true, [] {}, &worker);
         check(bad.finish() == verify_mock_launch_failure, "reused worker propagates launch error");
     }
+    check(verify_mock_cleared_errors.load() == cleared + 2, "worker clears both latched errors");
     {
         HostGraphLaunch launch(&ok, nullptr, 0, true, [] {}, &worker);
         check(launch.finish() == cudaSuccess, "worker reusable after error and abandonment");

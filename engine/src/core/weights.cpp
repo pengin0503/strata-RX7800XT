@@ -1490,7 +1490,9 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         err = "STRATA_HC_REQ8: upload failed";
         return false;
     }
-    owned_dev_.emplace_back(dev_guard.release(), [](void* p) { if (p) (void) cudaFree(p); });
+    // Keep the guard armed until vector insertion succeeds.
+    owned_dev_.emplace_back(dev_guard.p, [](void* p) { if (p) (void) cudaFree(p); });
+    (void) dev_guard.release();
     for (const auto& pc : todo) {
         pc.w->data = pc.codes;
         pc.w->q8_scale = pc.scales;

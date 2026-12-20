@@ -62,10 +62,11 @@ inline std::vector<uint32_t> select_dsa_topk_positions(const std::vector<float>&
   std::vector<uint32_t> indices(n);
   std::iota(indices.begin(), indices.end(), 0U);
 
+  // Non-finite entries rank as the lowest score with the same tie rule.
   auto cmp = [&indexer_scores](uint32_t a, uint32_t b) {
-    const float sa = !std::isnan(indexer_scores[a]) ? indexer_scores[a]
+    const float sa = std::isfinite(indexer_scores[a]) ? indexer_scores[a]
                                                     : -std::numeric_limits<float>::infinity();
-    const float sb = !std::isnan(indexer_scores[b]) ? indexer_scores[b]
+    const float sb = std::isfinite(indexer_scores[b]) ? indexer_scores[b]
                                                     : -std::numeric_limits<float>::infinity();
     if (sa != sb) return sa > sb;
     return a < b;

@@ -472,7 +472,7 @@ int64_t g_share_limit_arch = 0;   // AMD-Q: the default limit of a gfx12 card (s
 inline int64_t cpu_share_max() {
     const char* e = env_cfg::cpu_share_max_raw();
     const bool explicit_max = e != nullptr;
-    const int64_t v = explicit_max ? (std::max)<int64_t>(kStreamAllMinDefault, pf_env::parse_i64(e, 3072)) : (int64_t) 3072;
+    const int64_t v = explicit_max ? std::max<int64_t>(kStreamAllMinDefault, pf_env::parse_i64(e, 3072)) : (int64_t) 3072;
     // its measured range; STRATA_PF_PEER_CPU's is 3072 (see pf_peer_cpu)
     if (g_share_default && cpu_share_explicit() == -2.0 && !explicit_max && !pf_peer_cpu())   // the default-armed share: share_rules::default_share_limit (STRATA_PREFILL_CPU_SHARE_MAX=1024 restores the old 1,024)
         return g_share_limit_arch > 0 ? g_share_limit_arch : strata::prefill::share_rules::default_share_limit();

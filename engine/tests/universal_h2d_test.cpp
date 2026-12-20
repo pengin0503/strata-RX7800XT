@@ -30,7 +30,7 @@ std::deque<Transfer> dma;
 int legacy_wait = -1, legacy_sync = 0;
 int current = 0, submitted = 0, completed = 0, waits = 0, drains = 0, allocations = 0;
 int fail_copy = -1;
-bool fail_publish = false, shutdown_runtime = false;
+bool fail_publish = false, shutdown_runtime = false, free_reports_error = false;
 int reverse_waits = 0, forward_waits = 0, event_records = 0;
 bool fail_record = false, fail_sync = false, fail_wait = false, fail_tail = false;
 size_t pinned = 0;
@@ -60,7 +60,7 @@ int cudaFreeHost(void* p) {
     CHECK(dma.empty() && pinned);
     pinned = 0;
     std::free(static_cast<uint8_t*>(p) - 1);
-    return 0;
+    return free_reports_error ? 1 : cudaSuccess;
 }
 void complete(int seq) {
     CHECK(seq >= 0 && seq <= submitted);
@@ -449,5 +449,18 @@ int main() {
     CHECK(current == 1 && !pinned && dma.empty());
 #endif
     growth_cases();
+    {
+        UniversalDoubleBufH2D ring;
+        std::string err;
+        CHECK(ring.ensure_capacity(64, current, err));
+        free_reports_error = true;
+        CHECK(!ring.ensure_capacity(128, current, err));
+        free_reports_error = false;
+        // A free call can report a prior async error, even though the old
+        // allocation is gone. Retrying must not touch or free that address.
+        CHECK(!pinned && !ring.raw && !ring.aligned && ring.reserved == 0 && ring.buf_cap == 0);
+        CHECK(ring.ensure_capacity(128, current, err));
+    }
+    CHECK(!pinned && dma.empty());
     std::puts("universal H2D: mixed parts, reuse, split devices, failures and 52 MiB cap passed");
 }

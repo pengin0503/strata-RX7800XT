@@ -406,7 +406,12 @@ int main() {
             const auto* sc = reinterpret_cast<const uint8_t*>(ref->q8_scale);
             for (size_t i = blocks*4; i < padded_scales; ++i) CHECK(sc[i] == 0);
         }
-        CHECK(cudaFree(const_cast<void*>(table.find(down)->data)) == cudaSuccess);
+        // The table owns the allocation backing both refs. A reload drops it
+        // once; manually freeing either ref would violate that ownership.
+        const size_t freed = staging_mock::allocations_freed;
+        CHECK(load(rows, pack, 1, &skip));
+        CHECK(staging_mock::allocations_freed == freed + 1);
+        CHECK(!table.find(down)->resident && !table.find(up)->resident);
     }
     std::puts("weight_staging_test: PASS");
 }

@@ -524,8 +524,8 @@ void hip_cublas_gemm_or_fallback(void* handle, void* stream, const uint16_t* X, 
                          "switching fallback to HIP kernel\n",
                          kBf16 ? "BF16" : "F16", (int) st, (long long) N, (long long) T, (long long) K);
         }
-        const unsigned grid_x = static_cast<unsigned>((std::min)<int64_t>(N, 65535));
-        const unsigned grid_y = static_cast<unsigned>((std::min)<int64_t>(T, 65535));
+        const unsigned grid_x = static_cast<unsigned>(std::min<int64_t>(N, 65535));
+        const unsigned grid_y = static_cast<unsigned>(std::min<int64_t>(T, 65535));
         dim3 grid(grid_x, grid_y);
         hip_gemm_fallback_kernel<kBf16><<<grid, 256, 0, (cudaStream_t) stream>>>(X, W, Y, T, N, K, ldy, ldx_eff, beta);
         return;
@@ -562,12 +562,12 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         // the only accumulating BF16 product is the BF16X2 low part, which bf16x2_mode() turns off with this path
         if (beta != 0.0f) { std::fprintf(stderr, "prefill gemm: an accumulating BF16 GEMM on the FP16 prompt path\n"); std::exit(1); }
         const uint16_t* const Xu = (ldx > 0 && ldx != K) ? unpad_x(X, T, K, ldx) : X;
-        const int64_t rows = (scratch_ != nullptr && scratch_elems_ > 0) ? (std::min)<int64_t>(N, scratch_elems_ / K) : 0;
+        const int64_t rows = (scratch_ != nullptr && scratch_elems_ > 0) ? std::min<int64_t>(N, scratch_elems_ / K) : 0;
         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = (std::min)(rows, N - r0);
             const int64_t elems = n * K;
-            const unsigned blocks = (std::max)<unsigned>(1u, static_cast<unsigned>((std::min)<int64_t>(1024, (elems + 255) / 256)));
+            const unsigned blocks = std::max<unsigned>(1u, static_cast<unsigned>(std::min<int64_t>(1024, (elems + 255) / 256)));
             bf16_to_f16_rows<<<blocks, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, elems);
             f16_inplace(Xu, scratch_, Y + r0, T, n, K, ldy);
         }

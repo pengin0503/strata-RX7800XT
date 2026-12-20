@@ -291,7 +291,7 @@ struct State {
                 const size_t reserve = 4ull << 30;
                 if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
                     if (fb > reserve + (256ull << 20)) {
-                        const size_t want = (std::min)<size_t>(budget, fb - reserve);
+                        const size_t want = std::min<size_t>(budget, fb - reserve);
                         if (cudaMalloc((void**) &slab, want) == cudaSuccess) {
                             slab_cap = want;
                             slab_used = 0;

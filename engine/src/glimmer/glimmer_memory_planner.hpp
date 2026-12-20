@@ -1,0 +1,554 @@
+#pragma once
+
+#include "glimmer_config.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <string_view>
+
+namespace strata::glimmer::mem {
+
+inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+inline constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+
+// Exact add-on byte constants (RX 7800 XT 16 GiB target stack)
+inline constexpr uint64_t kDFlash2Q4_0Bytes = 1589137900ULL;      // 1.48 GiB (bartowski Q4_0)
+inline constexpr uint64_t kMmprojQ4KMBytes = 1664299827ULL;       // 1.55 GiB (Unsloth Q4_K_M)
+inline constexpr uint64_t kCoderDistillLoraBytes = 200ULL * kMiB; // 209,715,200 B (Fable-5.1 Coder LoRA FP16)
+inline constexpr uint64_t kCoderDistillLoraQ8Bytes = 107ULL * kMiB; // ~106.2 MiB (Q8_0 LoRA)
+inline constexpr uint64_t kRefusalControlVecBytes = 1426063ULL;   // 1.36 MiB (refusal-direction CV)
+
+[[nodiscard]] constexpr uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
+  const uint64_t mx = std::numeric_limits<uint64_t>::max();
+  return (a > mx - b) ? mx : (a + b);
+}
+
+// Exact parameter counts for Muse Glimmer 1.5 30B (52L text decoder = 27.854B)
+struct ModelParams {
+  static constexpr uint64_t kAttnQ =
+      uint64_t{GlimmerConfig::kHiddenSize} * GlimmerConfig::kQDim;   // 27,262,976
+  static constexpr uint64_t kAttnK =
+      uint64_t{GlimmerConfig::kHiddenSize} * GlimmerConfig::kKvDim;  //  1,703,936
+  static constexpr uint64_t kAttnV =
+      uint64_t{GlimmerConfig::kHiddenSize} * GlimmerConfig::kKvDim;  //  1,703,936
+  static constexpr uint64_t kAttnO =
+      uint64_t{GlimmerConfig::kQDim} * GlimmerConfig::kHiddenSize;   // 27,262,976
+  static constexpr uint64_t kAttnGate =
+      uint64_t{GlimmerConfig::kHiddenSize} * GlimmerConfig::kQDim;   // 27,262,976
+  static constexpr uint64_t kFfnEach =
+      uint64_t{GlimmerConfig::kHiddenSize} * GlimmerConfig::kIntermediateSize; // 132,907,008
+  static constexpr uint64_t kLayerMat =
+      kAttnQ + kAttnK + kAttnV + kAttnO + kAttnGate + (3ULL * kFfnEach);       // 483,917,824
+  static constexpr uint64_t kLayerNorm = 4ULL * GlimmerConfig::kHiddenSize;    // 26,624 (4 block norms)
+  static constexpr uint64_t kEmbed =
+      uint64_t{GlimmerConfig::kVocabSize} * GlimmerConfig::kHiddenSize;        // 1,344,831,488
+  static constexpr uint64_t kLmHead = kEmbed;
+  static constexpr uint64_t kKvElemsPerTokLayer =
+      2ULL * GlimmerConfig::kNumKvHeads * GlimmerConfig::kHeadDim;             // 512
+};
+
+enum class WeightQuant : uint8_t {
+  kBf16,
+  kQ8_0,
+  kQ6_K,
+  kQ5_K,
+  kQ4_K,            // Official Meta QAD lossless Q4_K (15.69 GB)
+  kQ4_K_M,
+  kIq4Xs,
+  kQ3_K_M,
+  kIq3S,            // Sweet spot for full-VRAM RX 7800 XT 16 GiB (12.52 GB)
+  kIq3Xxs,
+  kQ2_K,
+  kIq2M,            // Sweet spot for full-VRAM RTX 3060 12 GiB (9.85 GB)
+  kIq2S,
+  kIq2Xs,
+  kIq2Xxs,
+  kKldqQ3KM,        // Akahsizrr KLDQ-v4 MCKP-Q3_K_M (12.74 GiB, Mean KL 0.0309, Top-1 92.98%)
+  kKldqIq3S,        // Akahsizrr KLDQ-v4 MCKP-IQ3_S  (11.66 GiB, pairs with dflash-Q4_0 = 13.14 GiB)
+  kUdQ3KXl,         // Unsloth UD-Q3_K_XL            (13.15 GiB, Mean KL 0.0309, Top-1 92.33%)
+  kMagnitudeIq3Xxs  // magnitudedev IQ3_XXS scale-only QAD (11.29 GB, Eval KL 0.06468 vs Q4_K 0.09468, Top-1 92.481%)
+};
+
+enum class KvFormat : uint8_t {
+  kQ4_0,    // Recommended 64K-128K Global KV (18 B / 32 elems: 234 MiB @ 64K, 468 MiB @ 128K)
+  kQ4_1,    // Recommended Global KV (llama.cpp PR #35154: 20 B / 32 elems)
+  kFp8E4M3,
+  kQ8_0,    // Recommended 32K-128K Global KV on Magnitude IQ3_XXS (34 B / 32 elems: 221 MiB @ 32K, 884 MiB @ 128K)
+  kK8V4,    // Asymmetric K=Q8_0 (34 B) + V=Q4_0 (18 B) = 416 B/tok/L (saves 416 MiB @ 256K, unlocks 512K Headless)
+  kFp16     // Recommended Local SWA KV (78.00 MiB fixed for 39L x 2048)
+};
+
+enum class Residency : uint8_t {
+  kDisabled = 0,
+  kGpuVram = 1,
+  kPinnedHostRam = 2,
+  kAuto = 3
+};
+
+struct QuantSpec {
+  std::string_view name;
+  uint32_t block_elems;
+  uint32_t block_bytes;
+  uint64_t measured_file_bytes;
+  bool is_mixed_recipe;
+};
+
+struct QuantQualityMeta {
+  double mean_kl = 0.0;
+  double top1_pct = 0.0;
+};
+
+[[nodiscard]] constexpr QuantSpec get_quant_spec(WeightQuant q) noexcept {
+  switch (q) {
+    case WeightQuant::kBf16:            return {"BF16",              1,   2,   55730000000ULL, false};
+    case WeightQuant::kQ8_0:            return {"Q8_0",              32,  34,  29610000000ULL, false};
+    case WeightQuant::kQ6_K:            return {"Q6_K",              256, 210, 22870000000ULL, false};
+    case WeightQuant::kQ5_K:            return {"Q5_K",              256, 176, 19810000000ULL, true};
+    case WeightQuant::kQ4_K:            return {"Q4_K",              256, 144, 15690000000ULL, false};
+    case WeightQuant::kQ4_K_M:          return {"Q4_K_M",            256, 144, 16940000000ULL, true};
+    case WeightQuant::kIq4Xs:           return {"IQ4_XS",            256, 136, 15220000000ULL, true};
+    case WeightQuant::kQ3_K_M:          return {"Q3_K_M",            256, 110, 13680000000ULL, true};
+    case WeightQuant::kIq3S:            return {"IQ3_S",             256, 110, 12520000000ULL, true};
+    case WeightQuant::kIq3Xxs:          return {"IQ3_XXS",           256, 98,  11140000000ULL, true};
+    case WeightQuant::kQ2_K:            return {"Q2_K",              256, 84,  10690000000ULL, true};
+    case WeightQuant::kIq2M:            return {"IQ2_M",             256, 86,   9850000000ULL, true};
+    case WeightQuant::kIq2S:            return {"IQ2_S",             256, 82,   9130000000ULL, true};
+    case WeightQuant::kIq2Xs:           return {"IQ2_XS",            256, 74,   8710000000ULL, true};
+    case WeightQuant::kIq2Xxs:          return {"IQ2_XXS",           256, 66,   7960000000ULL, true};
+    case WeightQuant::kKldqQ3KM:        return {"KLDQ-v4-Q3_K_M",    256, 110, 13679470510ULL, true};
+    case WeightQuant::kKldqIq3S:        return {"KLDQ-v4-IQ3_S",     256, 110, 12519829668ULL, true};
+    case WeightQuant::kUdQ3KXl:         return {"UD-Q3_K_XL",        256, 114, 14119704986ULL, true};
+    case WeightQuant::kMagnitudeIq3Xxs: return {"Magnitude-IQ3_XXS", 256, 98,  11290000000ULL, true};
+  }
+  return {"Q4_K", 256, 144, 15690000000ULL, false};
+}
+
+[[nodiscard]] constexpr QuantQualityMeta get_quant_quality(WeightQuant q) noexcept {
+  switch (q) {
+    case WeightQuant::kKldqQ3KM:        return {0.0309,  92.98};
+    case WeightQuant::kUdQ3KXl:         return {0.0309,  92.33};
+    case WeightQuant::kMagnitudeIq3Xxs: return {0.06468, 92.481};
+    default:                            return {0.0, 0.0};
+  }
+}
+
+[[nodiscard]] inline bool parse_weight_quant(std::string_view s, WeightQuant& out) noexcept {
+  if (s == "BF16" || s == "bf16") { out = WeightQuant::kBf16; return true; }
+  if (s == "Q8_0" || s == "q8_0") { out = WeightQuant::kQ8_0; return true; }
+  if (s == "Q6_K" || s == "q6_k") { out = WeightQuant::kQ6_K; return true; }
+  if (s == "Q5_K" || s == "q5_k") { out = WeightQuant::kQ5_K; return true; }
+  if (s == "Q4_K" || s == "q4_k") { out = WeightQuant::kQ4_K; return true; }
+  if (s == "Q4_K_M" || s == "q4_k_m") { out = WeightQuant::kQ4_K_M; return true; }
+  if (s == "IQ4_XS" || s == "iq4_xs") { out = WeightQuant::kIq4Xs; return true; }
+  if (s == "Q3_K_M" || s == "q3_k_m") { out = WeightQuant::kQ3_K_M; return true; }
+  if (s == "IQ3_S" || s == "iq3_s") { out = WeightQuant::kIq3S; return true; }
+  if (s == "IQ3_XXS" || s == "iq3_xxs") { out = WeightQuant::kIq3Xxs; return true; }
+  if (s == "Q2_K" || s == "q2_k") { out = WeightQuant::kQ2_K; return true; }
+  if (s == "IQ2_M" || s == "iq2_m") { out = WeightQuant::kIq2M; return true; }
+  if (s == "IQ2_S" || s == "iq2_s") { out = WeightQuant::kIq2S; return true; }
+  if (s == "IQ2_XS" || s == "iq2_xs") { out = WeightQuant::kIq2Xs; return true; }
+  if (s == "IQ2_XXS" || s == "iq2_xxs") { out = WeightQuant::kIq2Xxs; return true; }
+  if (s == "KLDQ-v4-Q3_K_M" || s == "kldq-v4-q3_k_m" || s == "MCKP-Q3_K_M" || s == "mckp-q3_k_m") {
+    out = WeightQuant::kKldqQ3KM;
+    return true;
+  }
+  if (s == "KLDQ-v4-IQ3_S" || s == "kldq-v4-iq3_s" || s == "MCKP-IQ3_S" || s == "mckp-iq3_s") {
+    out = WeightQuant::kKldqIq3S;
+    return true;
+  }
+  if (s == "UD-Q3_K_XL" || s == "ud-q3_k_xl") {
+    out = WeightQuant::kUdQ3KXl;
+    return true;
+  }
+  if (s == "Magnitude-IQ3_XXS" || s == "magnitude-iq3_xxs" || s == "magnitude-iq3xxs") {
+    out = WeightQuant::kMagnitudeIq3Xxs;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] constexpr uint64_t layer_bytes_exact(WeightQuant q) noexcept {
+  const auto s = get_quant_spec(q);
+  const uint64_t mat_bytes = (ModelParams::kLayerMat / s.block_elems) * s.block_bytes;
+  return mat_bytes + (ModelParams::kLayerNorm * 4ULL);
+}
+
+[[nodiscard]] constexpr uint64_t kv_bytes(uint32_t layers, uint32_t tokens,
+                                          KvFormat fmt) noexcept {
+  const uint64_t elems = uint64_t{layers} * tokens * ModelParams::kKvElemsPerTokLayer;
+  switch (fmt) {
+    case KvFormat::kQ4_0:    return (elems / 32ULL) * 18ULL;
+    case KvFormat::kQ4_1:    return (elems / 32ULL) * 20ULL;
+    case KvFormat::kFp8E4M3: return elems;
+    case KvFormat::kQ8_0:    return (elems / 32ULL) * 34ULL;
+    case KvFormat::kK8V4:    return (elems / 64ULL) * 52ULL;  // K=34B + V=18B per 64 KV elems
+    case KvFormat::kFp16:    return elems * 2ULL;
+  }
+  return elems * 2ULL;
+}
+
+[[nodiscard]] constexpr uint64_t activation_buffer_bytes(
+    uint32_t ubatch = 512,
+    uint32_t verify_tokens = 16,
+    uint64_t backend_workspace = 256ULL * kMiB) noexcept {
+  const uint64_t ffn = uint64_t{ubatch} * GlimmerConfig::kIntermediateSize * 4ULL * 2ULL;
+  const uint64_t hid = uint64_t{ubatch} * GlimmerConfig::kHiddenSize * 4ULL * 4ULL;
+  const uint64_t attn = uint64_t{ubatch} * GlimmerConfig::kQDim * 4ULL * 2ULL;
+  const uint64_t logits = uint64_t{verify_tokens} * GlimmerConfig::kVocabSize * 4ULL;
+  return ffn + hid + attn + logits + backend_workspace;
+}
+
+// ============================================================================
+// Target Hardware Profiles (RX 7800 XT gfx1101 primary + RTX 3060 sm_86 preserved)
+// ============================================================================
+struct TargetHardware {
+  std::string_view name;
+  std::string_view arch;
+  uint64_t vram_total_bytes;
+  uint64_t vram_reserve_bytes;
+  uint64_t ram_total_bytes;
+  uint64_t host_runtime_bytes;
+  uint64_t mall_cache_bytes;
+  double vram_bw_gbs;
+};
+
+inline constexpr TargetHardware kRx7800XtDesktop{
+    "AMD Radeon RX 7800 XT (Desktop)", "gfx1101",
+    16ULL * kGiB, 768ULL * kMiB, 32ULL * kGiB, 512ULL * kMiB, 64ULL * kMiB, 624.0};
+
+inline constexpr TargetHardware kRx7800XtHeadless{
+    "AMD Radeon RX 7800 XT (Headless)", "gfx1101",
+    16ULL * kGiB, 512ULL * kMiB, 64ULL * kGiB, 512ULL * kMiB, 64ULL * kMiB, 624.0};
+
+// Preserved untouched per user constraint
+inline constexpr TargetHardware kRtx3060_12G{
+    "NVIDIA GeForce RTX 3060 12GB", "sm_86",
+    12ULL * kGiB, 768ULL * kMiB, 32ULL * kGiB, 512ULL * kMiB, 3ULL * kMiB, 360.0};
+
+struct PlanRequest {
+  WeightQuant quant = WeightQuant::kMagnitudeIq3Xxs;
+  uint32_t context_len = 131072;
+  KvFormat swa_kv_fmt = KvFormat::kFp16;
+  KvFormat global_kv_fmt = KvFormat::kQ8_0;
+  Residency dflash2 = Residency::kGpuVram;
+  uint64_t dflash2_bytes = kDFlash2Q4_0Bytes;
+  Residency vision = Residency::kDisabled;
+  uint64_t vision_bytes = kMmprojQ4KMBytes;
+  Residency lora = Residency::kDisabled;
+  uint64_t lora_bytes = kCoderDistillLoraBytes;
+  Residency control_vector = Residency::kDisabled;
+  uint64_t control_vector_bytes = kRefusalControlVecBytes;
+  uint32_t ubatch = 512;
+  uint64_t vram_safety_floor_bytes = 0ULL;  // 0 => defaults to hw.vram_reserve_bytes
+  bool enforce_zero_ssd = true;
+};
+
+struct ResidencyPlan {
+  bool feasible = false;
+  uint32_t gpu_layers = 0;
+  uint32_t ram_layers = 0;
+  uint64_t vram_used = 0;
+  uint64_t vram_usable = 0;
+  uint64_t vram_margin = 0;
+  uint64_t ram_pinned = 0;
+  uint64_t kv_swa_bytes = 0;
+  uint64_t kv_glob_bytes = 0;
+  uint64_t act_bytes = 0;
+  uint64_t adapter_vram_bytes = 0;
+  Residency resolved_vision = Residency::kDisabled;
+};
+
+[[nodiscard]] constexpr ResidencyPlan plan_0ssd(const TargetHardware& hw,
+                                                const PlanRequest& req) noexcept {
+  ResidencyPlan p{};
+  const auto spec = get_quant_spec(req.quant);
+  const uint64_t usable_vram =
+      hw.vram_total_bytes - std::min(hw.vram_total_bytes, hw.vram_reserve_bytes);
+  p.vram_usable = usable_vram;
+  const uint64_t per_layer = layer_bytes_exact(req.quant);
+
+  p.kv_swa_bytes = kv_bytes(GlimmerConfig::kNumSwaLayers,
+                            GlimmerConfig::kSwaWindow, req.swa_kv_fmt);
+  p.kv_glob_bytes = kv_bytes(GlimmerConfig::kNumGlobalLayers,
+                             req.context_len, req.global_kv_fmt);
+  p.act_bytes = activation_buffer_bytes(
+      req.ubatch, req.dflash2 == Residency::kDisabled ? 1U : DFlash2Config::kBlockSize);
+  p.adapter_vram_bytes = sat_add_u64(
+      (req.lora == Residency::kGpuVram ? req.lora_bytes : 0ULL),
+      (req.control_vector == Residency::kGpuVram ? req.control_vector_bytes : 0ULL));
+
+  uint64_t vram_aux = sat_add_u64(p.kv_swa_bytes, p.kv_glob_bytes);
+  vram_aux = sat_add_u64(vram_aux, p.act_bytes);
+  vram_aux = sat_add_u64(vram_aux, p.adapter_vram_bytes);
+  vram_aux = sat_add_u64(vram_aux, req.dflash2 == Residency::kGpuVram ? req.dflash2_bytes : 0ULL);
+
+  const uint64_t total_weights = spec.measured_file_bytes;
+  const uint64_t safety_floor =
+      (req.vram_safety_floor_bytes > 0ULL) ? req.vram_safety_floor_bytes : hw.vram_reserve_bytes;
+
+  // Resolve Vision (mmproj) Residency::kAuto:
+  // Place mmproj in GPU VRAM iff ALL 52 model layers + aux + mmproj leave >= safety_floor margin;
+  // otherwise auto-fallback to Pinned Host DDR5 RAM.
+  Residency eff_vision = req.vision;
+  if (req.vision == Residency::kAuto) {
+    const uint64_t needed_with_gpu_vision =
+        sat_add_u64(sat_add_u64(vram_aux, total_weights), req.vision_bytes);
+    if (needed_with_gpu_vision <= usable_vram &&
+        (usable_vram - needed_with_gpu_vision) >= safety_floor) {
+      eff_vision = Residency::kGpuVram;
+    } else {
+      eff_vision = Residency::kPinnedHostRam;
+    }
+  }
+  p.resolved_vision = eff_vision;
+
+  vram_aux = sat_add_u64(vram_aux, eff_vision == Residency::kGpuVram ? req.vision_bytes : 0ULL);
+
+  if (vram_aux > usable_vram) {
+    return p;
+  }
+
+  const uint64_t vram_for_weights = usable_vram - vram_aux;
+
+  if (total_weights <= vram_for_weights) {
+    p.gpu_layers = GlimmerConfig::kNumLayers;
+    p.ram_layers = 0;
+    p.vram_used = sat_add_u64(vram_aux, total_weights);
+  } else {
+    const uint64_t deficit = total_weights - vram_for_weights;
+    const uint64_t offload_layers = (deficit + per_layer - 1ULL) / per_layer;
+    if (offload_layers > GlimmerConfig::kNumLayers) {
+      return p;
+    }
+    p.ram_layers = static_cast<uint32_t>(offload_layers);
+    p.gpu_layers = GlimmerConfig::kNumLayers - p.ram_layers;
+    const uint64_t offloaded_bytes = std::min(total_weights, uint64_t{p.ram_layers} * per_layer);
+    p.vram_used = sat_add_u64(vram_aux, total_weights - offloaded_bytes);
+  }
+
+  uint64_t ram_p = sat_add_u64(hw.host_runtime_bytes, uint64_t{p.ram_layers} * per_layer);
+  ram_p = sat_add_u64(ram_p, req.dflash2 == Residency::kPinnedHostRam ? req.dflash2_bytes : 0ULL);
+  ram_p = sat_add_u64(ram_p, eff_vision == Residency::kPinnedHostRam ? req.vision_bytes : 0ULL);
+  ram_p = sat_add_u64(ram_p, req.lora == Residency::kPinnedHostRam ? req.lora_bytes : 0ULL);
+  ram_p = sat_add_u64(ram_p, req.control_vector == Residency::kPinnedHostRam ? req.control_vector_bytes : 0ULL);
+  p.ram_pinned = ram_p;
+
+  const bool ram_ok = !req.enforce_zero_ssd || (p.ram_pinned <= hw.ram_total_bytes);
+  if (p.vram_used <= usable_vram && ram_ok) {
+    p.feasible = true;
+    p.vram_margin = usable_vram - p.vram_used;
+  }
+  return p;
+}
+
+// ============================================================================
+// Auto-Profile Modes (Chat vs Coder) for RX 7800 XT 16 GiB
+// ============================================================================
+enum class ProfileMode : uint8_t {
+  kChat = 0,   // reasoning_effort=low|medium, Magnitude IQ3_XXS or KLDQ-v4 MCKP-Q3_K_M
+  kCoder = 1   // reasoning_effort=high|xhigh, Magnitude IQ3_XXS + DFlash-2 Q4_0 + Coder LoRA
+};
+
+struct AutoTuneProfile {
+  ProfileMode mode;
+  std::string_view default_effort;
+  std::string_view alt_effort;
+  WeightQuant recommended_quant;
+  bool enable_lora;
+  bool enable_dflash2;
+  bool enable_control_vector;
+  KvFormat global_kv_32k;
+  KvFormat global_kv_long;
+};
+
+[[nodiscard]] constexpr AutoTuneProfile get_auto_tune_profile(ProfileMode mode) noexcept {
+  if (mode == ProfileMode::kCoder) {
+    return AutoTuneProfile{
+        ProfileMode::kCoder,
+        "high",
+        "xhigh",
+        WeightQuant::kMagnitudeIq3Xxs,
+        /*enable_lora=*/true,
+        /*enable_dflash2=*/true,
+        /*enable_control_vector=*/true,
+        KvFormat::kQ8_0,
+        KvFormat::kQ8_0,
+    };
+  }
+  return AutoTuneProfile{
+      ProfileMode::kChat,
+      "low",
+      "medium",
+      WeightQuant::kKldqQ3KM,
+      /*enable_lora=*/false,
+      /*enable_dflash2=*/false,
+      /*enable_control_vector=*/true,
+      KvFormat::kQ8_0,
+      KvFormat::kQ4_0,
+  };
+}
+
+// ============================================================================
+// Preserved Phase 1 Presets (RX 7800 XT + RTX 3060 sm_86 untouched)
+// ============================================================================
+[[nodiscard]] constexpr PlanRequest preset_7800xt_iq3s_dflash_128k() noexcept {
+  PlanRequest r{};
+  r.quant = WeightQuant::kIq3S;
+  r.context_len = 131072;
+  r.swa_kv_fmt = KvFormat::kFp16;
+  r.global_kv_fmt = KvFormat::kQ4_1;
+  r.dflash2 = Residency::kGpuVram;
+  r.dflash2_bytes = 1880000000ULL;
+  r.vision = Residency::kDisabled;
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_7800xt_q4k_partial_dflash_128k() noexcept {
+  PlanRequest r{};
+  r.quant = WeightQuant::kQ4_K;
+  r.context_len = 131072;
+  r.swa_kv_fmt = KvFormat::kFp16;
+  r.global_kv_fmt = KvFormat::kQ4_1;
+  r.dflash2 = Residency::kGpuVram;
+  r.dflash2_bytes = 1880000000ULL;
+  r.vision = Residency::kDisabled;
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_rtx3060_iq2m_128k() noexcept {
+  PlanRequest r{};
+  r.quant = WeightQuant::kIq2M;
+  r.context_len = 131072;
+  r.swa_kv_fmt = KvFormat::kFp16;
+  r.global_kv_fmt = KvFormat::kQ4_0;
+  r.dflash2 = Residency::kDisabled;
+  r.vision = Residency::kDisabled;
+  return r;
+}
+
+// ============================================================================
+// Phase 2 & Phase 3 RX 7800 XT 16 GiB Target Stack Presets
+// ============================================================================
+[[nodiscard]] constexpr PlanRequest preset_7800xt_magnitude_iq3xxs(
+    uint32_t context_len = 131072,
+    bool enable_dflash2 = true,
+    bool enable_lora = true,
+    bool enable_control_vector = true,
+    bool enable_mmproj_cpu = false) noexcept {
+  PlanRequest r{};
+  r.quant = WeightQuant::kMagnitudeIq3Xxs;
+  r.context_len = context_len;
+  r.swa_kv_fmt = KvFormat::kFp16;
+  // Magnitude IQ3_XXS (11.29 GB) leaves enough VRAM for full Q8_0 Global KV even at 131K!
+  r.global_kv_fmt = (context_len <= 131072U) ? KvFormat::kQ8_0 : KvFormat::kQ4_0;
+  r.dflash2 = enable_dflash2 ? Residency::kGpuVram : Residency::kDisabled;
+  r.dflash2_bytes = kDFlash2Q4_0Bytes;
+  r.vision = enable_mmproj_cpu ? Residency::kPinnedHostRam : Residency::kDisabled;
+  r.vision_bytes = kMmprojQ4KMBytes;
+  r.lora = enable_lora ? Residency::kGpuVram : Residency::kDisabled;
+  r.lora_bytes = kCoderDistillLoraBytes;
+  r.control_vector = enable_control_vector ? Residency::kGpuVram : Residency::kDisabled;
+  r.control_vector_bytes = kRefusalControlVecBytes;
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_7800xt_kldq_q3km(
+    uint32_t context_len = 32768,
+    bool enable_lora = true,
+    bool enable_control_vector = true,
+    bool enable_mmproj_cpu = false) noexcept {
+  PlanRequest r{};
+  r.quant = WeightQuant::kKldqQ3KM;
+  r.context_len = context_len;
+  r.swa_kv_fmt = KvFormat::kFp16;
+  r.global_kv_fmt = (context_len <= 32768U) ? KvFormat::kQ8_0 : KvFormat::kQ4_0;
+  r.dflash2 = Residency::kDisabled;
+  r.vision = enable_mmproj_cpu ? Residency::kPinnedHostRam : Residency::kDisabled;
+  r.vision_bytes = kMmprojQ4KMBytes;
+  r.lora = enable_lora ? Residency::kGpuVram : Residency::kDisabled;
+  r.lora_bytes = kCoderDistillLoraBytes;
+  r.control_vector = enable_control_vector ? Residency::kGpuVram : Residency::kDisabled;
+  r.control_vector_bytes = kRefusalControlVecBytes;
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_7800xt_kldq_iq3s_dflash_q40(
+    uint32_t context_len = 32768,
+    bool enable_lora = true,
+    bool enable_control_vector = true) noexcept {
+  PlanRequest r{};
+  r.quant = WeightQuant::kKldqIq3S;
+  r.context_len = context_len;
+  r.swa_kv_fmt = KvFormat::kFp16;
+  r.global_kv_fmt = (context_len <= 32768U) ? KvFormat::kQ8_0 : KvFormat::kQ4_0;
+  r.dflash2 = Residency::kGpuVram;
+  r.dflash2_bytes = kDFlash2Q4_0Bytes;
+  r.vision = Residency::kDisabled;
+  r.lora = enable_lora ? Residency::kGpuVram : Residency::kDisabled;
+  r.lora_bytes = kCoderDistillLoraBytes;
+  r.control_vector = enable_control_vector ? Residency::kGpuVram : Residency::kDisabled;
+  r.control_vector_bytes = kRefusalControlVecBytes;
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_7800xt_unsloth_ud_q3kxl_mmproj_cpu(
+    uint32_t context_len = 32768,
+    bool enable_lora = false,
+    bool enable_control_vector = false) noexcept {
+  PlanRequest r{};
+  r.quant = WeightQuant::kUdQ3KXl;
+  r.context_len = context_len;
+  r.swa_kv_fmt = KvFormat::kFp16;
+  r.global_kv_fmt = (context_len <= 32768U) ? KvFormat::kQ8_0 : KvFormat::kQ4_0;
+  r.dflash2 = Residency::kDisabled;
+  r.vision = Residency::kPinnedHostRam;  // --no-mmproj-offload -> CPU pinned RAM
+  r.vision_bytes = kMmprojQ4KMBytes;
+  r.lora = enable_lora ? Residency::kGpuVram : Residency::kDisabled;
+  r.lora_bytes = kCoderDistillLoraBytes;
+  r.control_vector = enable_control_vector ? Residency::kGpuVram : Residency::kDisabled;
+  r.control_vector_bytes = kRefusalControlVecBytes;
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest build_7800xt_auto_profile(
+    ProfileMode mode,
+    uint32_t context_len = 32768,
+    bool enable_mmproj_cpu = false) noexcept {
+  if (mode == ProfileMode::kCoder) {
+    return preset_7800xt_magnitude_iq3xxs(
+        context_len, /*dflash2=*/true, /*lora=*/true, /*cv=*/true, enable_mmproj_cpu);
+  }
+  return preset_7800xt_kldq_q3km(context_len, /*lora=*/false, /*cv=*/true, enable_mmproj_cpu);
+}
+
+// Compile-time invariants (Phase 1 + Phase 2 + Phase 3 RX 7800 XT + RTX 3060 preserved)
+static_assert(kv_bytes(39, 2048, KvFormat::kFp16) == 81788928ULL,
+              "39 SWA layers x 2048 tokens FP16 must equal 78.00 MiB");
+static_assert(kv_bytes(39, 2048, KvFormat::kFp16) + kv_bytes(13, 32768, KvFormat::kQ8_0) == 299ULL * kMiB);
+static_assert(kv_bytes(39, 2048, KvFormat::kFp16) + kv_bytes(13, 65536, KvFormat::kQ4_0) == 312ULL * kMiB);
+static_assert(kv_bytes(39, 2048, KvFormat::kFp16) + kv_bytes(13, 131072, KvFormat::kQ4_0) == 546ULL * kMiB);
+
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_iq3s_dflash_128k()).feasible);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_iq3s_dflash_128k()).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_q4k_partial_dflash_128k()).feasible);
+static_assert(plan_0ssd(kRtx3060_12G, preset_rtx3060_iq2m_128k()).feasible);
+static_assert(plan_0ssd(kRtx3060_12G, preset_rtx3060_iq2m_128k()).gpu_layers == 52);
+
+// Magnitude IQ3_XXS (11.29 GB): 52/52 GPU + DFlash-2 + LoRA + CV + full Q8_0 131K KV with >1.5 GiB margin!
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_magnitude_iq3xxs(65536)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_magnitude_iq3xxs(131072)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_magnitude_iq3xxs(131072)).vram_margin >= 1536ULL * kMiB);
+
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_kldq_q3km(32768)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_kldq_q3km(131072)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_kldq_iq3s_dflash_q40(32768)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_kldq_iq3s_dflash_q40(131072)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_unsloth_ud_q3kxl_mmproj_cpu(32768)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_unsloth_ud_q3kxl_mmproj_cpu(131072)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtHeadless, build_7800xt_auto_profile(ProfileMode::kCoder, 131072)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtHeadless, build_7800xt_auto_profile(ProfileMode::kChat, 131072)).gpu_layers == 52);
+
+}  // namespace strata::glimmer::mem

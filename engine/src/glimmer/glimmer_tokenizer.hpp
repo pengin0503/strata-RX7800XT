@@ -1,0 +1,715 @@
+#pragma once
+// ============================================================================
+// Muse Glimmer 1.5 30B — Track 2: GGUF-Embedded Byte-Level BPE Tokenizer
+//
+// Features:
+//   - Parses tokenizer.ggml.tokens, tokenizer.ggml.merges,
+//     tokenizer.ggml.token_type, bos_token_id, eos_token_id directly from a
+//     GGUF v2/v3 stream or memory buffer via strata::common::GgufCursor
+//     (read-only reuse of strata/common/gguf_wire.hpp).
+//   - Hard DoS bounds via TokenizerLimits (max vocab, merges, token bytes,
+//     input prompt bytes).
+//   - GPT-2 byte-to-Unicode bijection + longest-match special-token splitter
+//     (protects against forged control tokens when allow_special == false).
+//   - O(N log N) doubly-linked-list + min-heap BPE merge loop (no O(N^2) blowup).
+//   - RFC 3629 Utf8StreamDecoder buffering incomplete 2/3/4-byte Japanese and
+//     emoji UTF-8 sequences across incremental SSE chunks.
+//   - SyntheticTokenizer factory for deterministic CPU CI tests.
+// ============================================================================
+
+#include "glimmer_config.hpp"
+#include "strata/common/gguf_wire.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <queue>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace strata::glimmer::tokenizer {
+
+struct TokenizerLimits {
+  uint32_t max_vocab_size = 202048U;
+  uint32_t max_merges = 400000U;
+  uint32_t max_token_bytes = 4096U;
+  uint32_t max_merge_bytes = 8192U;
+  uint64_t max_total_kv_bytes = 64ULL * 1024ULL * 1024ULL;
+  size_t max_input_bytes = 1024U * 1024U;  // 1 MiB prompt DoS cap
+};
+
+// ============================================================================
+// GPT-2 Byte <-> Unicode Bijection (for Byte-Level BPE)
+// ============================================================================
+class ByteUnicodeTable {
+ public:
+  ByteUnicodeTable() {
+    bool is_direct[256] = {};
+    for (int b = 33; b <= 126; ++b) is_direct[b] = true;
+    for (int b = 161; b <= 172; ++b) is_direct[b] = true;
+    for (int b = 174; b <= 255; ++b) is_direct[b] = true;
+
+    uint32_t next_cp = 256U;
+    for (uint32_t b = 0U; b < 256U; ++b) {
+      const uint32_t cp = is_direct[b] ? b : next_cp++;
+      byte_to_utf8_[b] = encode_codepoint(cp);
+      cp_to_byte_[cp] = static_cast<uint8_t>(b);
+    }
+  }
+
+  [[nodiscard]] const std::string& byte_to_utf8(uint8_t b) const noexcept {
+    return byte_to_utf8_[b];
+  }
+
+  [[nodiscard]] bool utf8_to_bytes(std::string_view text, std::string& out) const {
+    out.clear();
+    out.reserve(text.size());
+    size_t i = 0U;
+    while (i < text.size()) {
+      uint32_t cp = 0U;
+      size_t adv = 0U;
+      if (!decode_one_utf8(text.substr(i), cp, adv)) {
+        out.push_back(text[i]);
+        ++i;
+        continue;
+      }
+      const auto it = cp_to_byte_.find(cp);
+      if (it != cp_to_byte_.end()) {
+        out.push_back(static_cast<char>(it->second));
+      } else {
+        out.append(text.data() + i, adv);
+      }
+      i += adv;
+    }
+    return true;
+  }
+
+ private:
+  static std::string encode_codepoint(uint32_t cp) {
+    std::string s;
+    if (cp <= 0x7FU) {
+      s.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFU) {
+      s.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+      s.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0xFFFFU) {
+      s.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+      s.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+      s.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else {
+      s.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+      s.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+      s.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+      s.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+    return s;
+  }
+
+  static bool decode_one_utf8(std::string_view s, uint32_t& cp, size_t& adv) noexcept {
+    if (s.empty()) return false;
+    const uint8_t c0 = static_cast<uint8_t>(s[0]);
+    if (c0 < 0x80U) {
+      cp = c0;
+      adv = 1U;
+      return true;
+    }
+    if ((c0 & 0xE0U) == 0xC0U && s.size() >= 2U) {
+      const uint8_t c1 = static_cast<uint8_t>(s[1]);
+      if ((c1 & 0xC0U) != 0x80U) return false;
+      cp = ((static_cast<uint32_t>(c0 & 0x1FU) << 6U) | static_cast<uint32_t>(c1 & 0x3FU));
+      adv = 2U;
+      return cp >= 0x80U;
+    }
+    if ((c0 & 0xF0U) == 0xE0U && s.size() >= 3U) {
+      const uint8_t c1 = static_cast<uint8_t>(s[1]);
+      const uint8_t c2 = static_cast<uint8_t>(s[2]);
+      if ((c1 & 0xC0U) != 0x80U || (c2 & 0xC0U) != 0x80U) return false;
+      cp = (static_cast<uint32_t>(c0 & 0x0FU) << 12U) |
+           (static_cast<uint32_t>(c1 & 0x3FU) << 6U) |
+           static_cast<uint32_t>(c2 & 0x3FU);
+      adv = 3U;
+      return cp >= 0x800U && (cp < 0xD800U || cp > 0xDFFFU);
+    }
+    if ((c0 & 0xF8U) == 0xF0U && s.size() >= 4U) {
+      const uint8_t c1 = static_cast<uint8_t>(s[1]);
+      const uint8_t c2 = static_cast<uint8_t>(s[2]);
+      const uint8_t c3 = static_cast<uint8_t>(s[3]);
+      if ((c1 & 0xC0U) != 0x80U || (c2 & 0xC0U) != 0x80U || (c3 & 0xC0U) != 0x80U) {
+        return false;
+      }
+      cp = (static_cast<uint32_t>(c0 & 0x07U) << 18U) |
+           (static_cast<uint32_t>(c1 & 0x3FU) << 12U) |
+           (static_cast<uint32_t>(c2 & 0x3FU) << 6U) |
+           static_cast<uint32_t>(c3 & 0x3FU);
+      adv = 4U;
+      return cp >= 0x10000U && cp <= 0x10FFFFU;
+    }
+    return false;
+  }
+
+  std::array<std::string, 256> byte_to_utf8_{};
+  std::unordered_map<uint32_t, uint8_t> cp_to_byte_{};
+};
+
+// ============================================================================
+// RFC 3629 Incremental UTF-8 Stream Decoder (Safe for Japanese / Emoji SSE)
+// ============================================================================
+class Utf8StreamDecoder {
+ public:
+  void reset() noexcept { pending_.clear(); }
+
+  // Feeds raw token bytes and returns only complete valid UTF-8 codepoints.
+  // Invalid byte sequences are replaced with U+FFFD; trailing incomplete
+  // multi-byte sequences (1..3 bytes) are buffered for the next token.
+  [[nodiscard]] std::string feed(std::string_view bytes) {
+    pending_.append(bytes.data(), bytes.size());
+    std::string out;
+    out.reserve(pending_.size());
+
+    size_t i = 0U;
+    const size_t n = pending_.size();
+    while (i < n) {
+      const uint8_t c0 = static_cast<uint8_t>(pending_[i]);
+      if (c0 < 0x80U) {
+        out.push_back(static_cast<char>(c0));
+        ++i;
+        continue;
+      }
+      size_t expected = 0U;
+      if (c0 >= 0xC2U && c0 <= 0xDFU) {
+        expected = 2U;
+      } else if (c0 >= 0xE0U && c0 <= 0xEFU) {
+        expected = 3U;
+      } else if (c0 >= 0xF0U && c0 <= 0xF4U) {
+        expected = 4U;
+      } else {
+        append_fffd(out);
+        ++i;
+        continue;
+      }
+
+      if (i + expected > n) {
+        // Check if existing continuation bytes are already invalid
+        bool bad_prefix = false;
+        for (size_t k = 1U; i + k < n; ++k) {
+          const uint8_t ck = static_cast<uint8_t>(pending_[i + k]);
+          if ((ck & 0xC0U) != 0x80U) {
+            bad_prefix = true;
+            break;
+          }
+        }
+        if (bad_prefix) {
+          append_fffd(out);
+          ++i;
+          continue;
+        }
+        break;  // Wait for remaining bytes in next chunk
+      }
+
+      if (validate_sequence(pending_.data() + i, expected)) {
+        out.append(pending_.data() + i, expected);
+        i += expected;
+      } else {
+        append_fffd(out);
+        ++i;
+      }
+    }
+
+    pending_.erase(0U, i);
+    return out;
+  }
+
+  // Flushes any incomplete trailing bytes at stream end as U+FFFD.
+  [[nodiscard]] std::string flush() {
+    std::string out;
+    if (!pending_.empty()) {
+      append_fffd(out);
+      pending_.clear();
+    }
+    return out;
+  }
+
+  [[nodiscard]] bool has_pending() const noexcept { return !pending_.empty(); }
+
+ private:
+  static void append_fffd(std::string& out) {
+    out.push_back(static_cast<char>(0xEFU));
+    out.push_back(static_cast<char>(0xBFU));
+    out.push_back(static_cast<char>(0xBDU));
+  }
+
+  static bool validate_sequence(const char* p, size_t len) noexcept {
+    const uint8_t c0 = static_cast<uint8_t>(p[0]);
+    const uint8_t c1 = static_cast<uint8_t>(p[1]);
+    if ((c1 & 0xC0U) != 0x80U) return false;
+    if (len == 2U) return true;
+    const uint8_t c2 = static_cast<uint8_t>(p[2]);
+    if ((c2 & 0xC0U) != 0x80U) return false;
+    if (len == 3U) {
+      if (c0 == 0xE0U && c1 < 0xA0U) return false;  // overlong
+      if (c0 == 0xEDU && c1 >= 0xA0U) return false; // surrogate U+D800..U+DFFF
+      return true;
+    }
+    const uint8_t c3 = static_cast<uint8_t>(p[3]);
+    if ((c3 & 0xC0U) != 0x80U) return false;
+    if (c0 == 0xF0U && c1 < 0x90U) return false;    // overlong
+    if (c0 == 0xF4U && c1 > 0x8FU) return false;    // > U+10FFFF
+    return true;
+  }
+
+  std::string pending_;
+};
+
+// ============================================================================
+// GlimmerBpeTokenizer
+// ============================================================================
+class GlimmerBpeTokenizer {
+ public:
+  // Builds a deterministic byte-level tokenizer directly from vocab + merges.
+  [[nodiscard]] bool load_from_vocab(std::vector<std::string> tokens,
+                                     std::vector<std::string> merges,
+                                     std::vector<int32_t> token_types = {},
+                                     int32_t bos_id = GlimmerConfig::kBosTokenId,
+                                     int32_t eos_id = GlimmerConfig::kEosTokenId,
+                                     const TokenizerLimits& limits = {},
+                                     std::string* err = nullptr) {
+    if (tokens.empty() || tokens.size() > limits.max_vocab_size) {
+      if (err) *err = "vocab size empty or exceeds TokenizerLimits::max_vocab_size";
+      return false;
+    }
+    if (merges.size() > limits.max_merges) {
+      if (err) *err = "merge count exceeds TokenizerLimits::max_merges";
+      return false;
+    }
+    for (const auto& t : tokens) {
+      if (t.size() > limits.max_token_bytes) {
+        if (err) *err = "token byte length exceeds TokenizerLimits::max_token_bytes";
+        return false;
+      }
+    }
+
+    vocab_ = std::move(tokens);
+    token_types_ = std::move(token_types);
+    if (token_types_.size() != vocab_.size()) {
+      token_types_.assign(vocab_.size(), 1);  // 1 = NORMAL
+    }
+    bos_id_ = bos_id;
+    eos_id_ = eos_id;
+    limits_ = limits;
+
+    token_to_id_.clear();
+    token_to_id_.reserve(vocab_.size());
+    for (auto& bucket : special_buckets_) bucket.clear();
+    special_ids_.clear();
+
+    for (size_t i = 0; i < vocab_.size(); ++i) {
+      const int32_t id = static_cast<int32_t>(i);
+      token_to_id_.emplace(vocab_[i], id);
+      // GGUF token_type: 3 = CONTROL, 4 = USER_DEFINED
+      if ((token_types_[i] == 3 || token_types_[i] == 4) && !vocab_[i].empty()) {
+        special_ids_[id] = true;
+        special_buckets_[static_cast<uint8_t>(vocab_[i][0])].emplace_back(vocab_[i], id);
+      }
+    }
+    for (auto& bucket : special_buckets_) {
+      std::sort(bucket.begin(), bucket.end(), [](const auto& a, const auto& b) {
+        return a.first.size() > b.first.size();  // longest-match first
+      });
+    }
+
+    merge_ranks_.clear();
+    merge_ranks_.reserve(merges.size());
+    for (size_t r = 0; r < merges.size(); ++r) {
+      const auto& m = merges[r];
+      if (m.size() > limits.max_merge_bytes) continue;
+      const size_t sp = m.find(' ');
+      if (sp == std::string::npos || sp == 0U || sp + 1U >= m.size()) continue;
+      const auto it_l = token_to_id_.find(m.substr(0U, sp));
+      const auto it_r = token_to_id_.find(m.substr(sp + 1U));
+      if (it_l == token_to_id_.end() || it_r == token_to_id_.end()) continue;
+      const uint64_t key = pack_pair(static_cast<uint32_t>(it_l->second),
+                                     static_cast<uint32_t>(it_r->second));
+      merge_ranks_.emplace(key, static_cast<uint32_t>(r));
+    }
+
+    loaded_ = true;
+    return true;
+  }
+
+  // Loads tokenizer metadata directly from a GGUF v2/v3 file via GgufCursor.
+  [[nodiscard]] bool load_from_gguf_file(const std::string& path,
+                                         const TokenizerLimits& limits = {},
+                                         std::string* err = nullptr) {
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (fp == nullptr) {
+      if (err) *err = "failed to open GGUF file for tokenizer";
+      return false;
+    }
+    if (std::fseek(fp, 0, SEEK_END) != 0) {
+      std::fclose(fp);
+      if (err) *err = "fseek failed on GGUF file";
+      return false;
+    }
+    const long sz = std::ftell(fp);
+    if (sz <= 0 || std::fseek(fp, 0, SEEK_SET) != 0) {
+      std::fclose(fp);
+      if (err) *err = "invalid GGUF file size";
+      return false;
+    }
+
+    strata::common::GgufCursorLimits clim{};
+    clim.max_string_bytes = limits.max_merge_bytes;
+    clim.max_array_elements = std::max(limits.max_vocab_size, limits.max_merges);
+    clim.max_total_kv_bytes = limits.max_total_kv_bytes;
+
+    strata::common::GgufCursor cursor(fp, static_cast<uint64_t>(sz), clim);
+    strata::common::GgufHeader hdr{};
+    if (!cursor.read_header(hdr, err)) {
+      std::fclose(fp);
+      return false;
+    }
+
+    std::vector<std::string> tokens;
+    std::vector<std::string> merges;
+    std::vector<int32_t> token_types;
+    int32_t bos_id = GlimmerConfig::kBosTokenId;
+    int32_t eos_id = GlimmerConfig::kEosTokenId;
+
+    for (uint64_t i = 0; i < hdr.kv_count; ++i) {
+      std::string key;
+      if (!cursor.read_string(key, true, err)) {
+        std::fclose(fp);
+        return false;
+      }
+      uint32_t vtype_raw = 0U;
+      if (!cursor.read_u32(vtype_raw, err) ||
+          !strata::common::is_valid_gguf_value_type(vtype_raw)) {
+        std::fclose(fp);
+        if (err) *err = "invalid GGUF KV value type";
+        return false;
+      }
+      const auto vtype = static_cast<strata::common::GgufValueType>(vtype_raw);
+
+      if (key == "tokenizer.ggml.tokens" && vtype == strata::common::GgufValueType::Array) {
+        if (!read_string_array(cursor, limits.max_vocab_size, limits.max_token_bytes, tokens, err)) {
+          std::fclose(fp);
+          return false;
+        }
+      } else if (key == "tokenizer.ggml.merges" && vtype == strata::common::GgufValueType::Array) {
+        if (!read_string_array(cursor, limits.max_merges, limits.max_merge_bytes, merges, err)) {
+          std::fclose(fp);
+          return false;
+        }
+      } else if (key == "tokenizer.ggml.token_type" && vtype == strata::common::GgufValueType::Array) {
+        if (!read_i32_array(cursor, limits.max_vocab_size, token_types, err)) {
+          std::fclose(fp);
+          return false;
+        }
+      } else if (key == "tokenizer.ggml.bos_token_id" && vtype == strata::common::GgufValueType::Uint32) {
+        uint32_t v = 0U;
+        if (!cursor.read_u32(v, err)) { std::fclose(fp); return false; }
+        bos_id = static_cast<int32_t>(v);
+      } else if (key == "tokenizer.ggml.eos_token_id" && vtype == strata::common::GgufValueType::Uint32) {
+        uint32_t v = 0U;
+        if (!cursor.read_u32(v, err)) { std::fclose(fp); return false; }
+        eos_id = static_cast<int32_t>(v);
+      } else {
+        if (!cursor.skip_value(vtype_raw, 0U, err)) {
+          std::fclose(fp);
+          return false;
+        }
+      }
+    }
+
+    std::fclose(fp);
+    return load_from_vocab(std::move(tokens), std::move(merges), std::move(token_types),
+                           bos_id, eos_id, limits, err);
+  }
+
+  // Encodes UTF-8 text into BPE token IDs.
+  // When allow_special == false, untrusted user text cannot forge control tokens.
+  [[nodiscard]] bool encode(std::string_view text,
+                            std::vector<int32_t>& out_ids,
+                            bool allow_special = false,
+                            std::string* err = nullptr) const {
+    out_ids.clear();
+    if (!loaded_) {
+      if (err) *err = "tokenizer not loaded";
+      return false;
+    }
+    if (text.size() > limits_.max_input_bytes) {
+      if (err) *err = "input text exceeds TokenizerLimits::max_input_bytes";
+      return false;
+    }
+
+    size_t pos = 0U;
+    size_t seg_start = 0U;
+    while (pos < text.size()) {
+      if (allow_special) {
+        const auto& bucket = special_buckets_[static_cast<uint8_t>(text[pos])];
+        int32_t matched_id = -1;
+        size_t matched_len = 0U;
+        for (const auto& [sp_str, sp_id] : bucket) {
+          if (text.size() - pos >= sp_str.size() &&
+              std::memcmp(text.data() + pos, sp_str.data(), sp_str.size()) == 0) {
+            matched_id = sp_id;
+            matched_len = sp_str.size();
+            break;
+          }
+        }
+        if (matched_id >= 0) {
+          if (pos > seg_start) {
+            encode_bpe_segment(text.substr(seg_start, pos - seg_start), out_ids);
+          }
+          out_ids.push_back(matched_id);
+          pos += matched_len;
+          seg_start = pos;
+          continue;
+        }
+      }
+      ++pos;
+    }
+    if (seg_start < text.size()) {
+      encode_bpe_segment(text.substr(seg_start), out_ids);
+    }
+    return true;
+  }
+
+  // Decodes a single token ID into raw UTF-8 bytes (control tokens omitted unless include_special).
+  [[nodiscard]] std::string decode_token_bytes(int32_t token_id,
+                                               bool include_special = false) const {
+    if (!loaded_ || token_id < 0 || static_cast<size_t>(token_id) >= vocab_.size()) {
+      return {};
+    }
+    const auto it = special_ids_.find(token_id);
+    if (it != special_ids_.end() && it->second) {
+      return include_special ? vocab_[static_cast<size_t>(token_id)] : std::string{};
+    }
+    std::string raw;
+    (void)byte_table_.utf8_to_bytes(vocab_[static_cast<size_t>(token_id)], raw);
+    return raw;
+  }
+
+  [[nodiscard]] std::string decode(std::span<const int32_t> ids,
+                                   bool include_special = false) const {
+    Utf8StreamDecoder dec;
+    std::string out;
+    for (int32_t id : ids) {
+      out += dec.feed(decode_token_bytes(id, include_special));
+    }
+    out += dec.flush();
+    return out;
+  }
+
+  [[nodiscard]] bool is_loaded() const noexcept { return loaded_; }
+  [[nodiscard]] size_t vocab_size() const noexcept { return vocab_.size(); }
+  [[nodiscard]] int32_t bos_token_id() const noexcept { return bos_id_; }
+  [[nodiscard]] int32_t eos_token_id() const noexcept { return eos_id_; }
+
+  // Deterministic 268-token synthetic byte-level BPE tokenizer for CPU tests.
+  [[nodiscard]] static GlimmerBpeTokenizer make_synthetic() {
+    GlimmerBpeTokenizer tok;
+    ByteUnicodeTable bt;
+    std::vector<std::string> vocab;
+    std::vector<int32_t> types;
+    vocab.reserve(268U);
+    types.reserve(268U);
+    for (uint32_t b = 0U; b < 256U; ++b) {
+      vocab.push_back(bt.byte_to_utf8(static_cast<uint8_t>(b)));
+      types.push_back(1);
+    }
+    // Common ASCII merge tokens
+    vocab.push_back("th");   types.push_back(1);  // 256
+    vocab.push_back("the");  types.push_back(1);  // 257
+    vocab.push_back("he");   types.push_back(1);  // 258
+    vocab.push_back("llo");  types.push_back(1);  // 259
+    vocab.push_back("hello");types.push_back(1);  // 260
+    vocab.push_back("ll");   types.push_back(1);  // 261
+    // Special control tokens
+    vocab.push_back("<|begin_of_text|>"); types.push_back(3);  // 262
+    vocab.push_back("<|end_of_text|>");   types.push_back(3);  // 263
+    vocab.push_back("<|eot|>");           types.push_back(3);  // 264
+    vocab.push_back("<|eom|>");           types.push_back(3);  // 265
+    vocab.push_back("<|image|>");         types.push_back(3);  // 266
+    vocab.push_back("<|thought|>");       types.push_back(3);  // 267
+
+    std::vector<std::string> merges = {
+        "t h",
+        "th e",
+        "h e",
+        "l l",
+        "ll o",
+        "he llo",
+    };
+    (void)tok.load_from_vocab(std::move(vocab), std::move(merges), std::move(types), 262, 263);
+    return tok;
+  }
+
+ private:
+  static constexpr uint64_t pack_pair(uint32_t a, uint32_t b) noexcept {
+    return (static_cast<uint64_t>(a) << 32U) | static_cast<uint64_t>(b);
+  }
+
+  static bool read_string_array(strata::common::GgufCursor& cursor,
+                                uint32_t max_elems,
+                                uint32_t max_str_bytes,
+                                std::vector<std::string>& out,
+                                std::string* err) {
+    uint32_t elem_type = 0U;
+    uint64_t count = 0ULL;
+    if (!cursor.read_u32(elem_type, err) || !cursor.read_u64(count, err)) return false;
+    if (elem_type != static_cast<uint32_t>(strata::common::GgufValueType::String)) {
+      if (err) *err = "expected string array in GGUF tokenizer";
+      return false;
+    }
+    if (count > max_elems) {
+      if (err) *err = "GGUF tokenizer string array exceeds safety limit";
+      return false;
+    }
+    out.clear();
+    out.reserve(static_cast<size_t>(count));
+    for (uint64_t i = 0; i < count; ++i) {
+      std::string s;
+      if (!cursor.read_string(s, true, err)) return false;
+      if (s.size() > max_str_bytes) {
+        if (err) *err = "GGUF tokenizer string element exceeds byte cap";
+        return false;
+      }
+      out.push_back(std::move(s));
+    }
+    return true;
+  }
+
+  static bool read_i32_array(strata::common::GgufCursor& cursor,
+                             uint32_t max_elems,
+                             std::vector<int32_t>& out,
+                             std::string* err) {
+    uint32_t elem_type = 0U;
+    uint64_t count = 0ULL;
+    if (!cursor.read_u32(elem_type, err) || !cursor.read_u64(count, err)) return false;
+    if (elem_type != static_cast<uint32_t>(strata::common::GgufValueType::Int32)) {
+      if (err) *err = "expected int32 array in GGUF tokenizer.ggml.token_type";
+      return false;
+    }
+    if (count > max_elems) {
+      if (err) *err = "GGUF token_type array exceeds safety limit";
+      return false;
+    }
+    out.resize(static_cast<size_t>(count));
+    for (uint64_t i = 0; i < count; ++i) {
+      int32_t v = 0;
+      if (!cursor.read_i32(v, err)) return false;
+      out[static_cast<size_t>(i)] = v;
+    }
+    return true;
+  }
+
+  struct SymbolNode {
+    int32_t id = -1;
+    int32_t prev = -1;
+    int32_t next = -1;
+    uint32_t ver = 0U;
+    bool alive = true;
+  };
+
+  struct MergeCand {
+    uint32_t rank = 0U;
+    int32_t left_idx = 0;
+    uint32_t left_ver = 0U;
+    uint32_t right_ver = 0U;
+    bool operator>(const MergeCand& o) const noexcept {
+      if (rank != o.rank) return rank > o.rank;
+      return left_idx > o.left_idx;
+    }
+  };
+
+  void encode_bpe_segment(std::string_view seg, std::vector<int32_t>& out_ids) const {
+    if (seg.empty()) return;
+    std::vector<SymbolNode> nodes;
+    nodes.reserve(seg.size());
+    for (size_t i = 0; i < seg.size(); ++i) {
+      const std::string& sym = byte_table_.byte_to_utf8(static_cast<uint8_t>(seg[i]));
+      const auto it = token_to_id_.find(sym);
+      if (it == token_to_id_.end()) continue;
+      const int32_t idx = static_cast<int32_t>(nodes.size());
+      SymbolNode node{};
+      node.id = it->second;
+      node.prev = idx - 1;
+      node.next = -1;
+      if (idx > 0) nodes[static_cast<size_t>(idx - 1)].next = idx;
+      nodes.push_back(node);
+    }
+    if (nodes.empty()) return;
+
+    std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<MergeCand>> pq;
+    auto push_if_mergeable = [&](int32_t left_idx) {
+      if (left_idx < 0) return;
+      const auto& ln = nodes[static_cast<size_t>(left_idx)];
+      if (!ln.alive || ln.next < 0) return;
+      const auto& rn = nodes[static_cast<size_t>(ln.next)];
+      if (!rn.alive) return;
+      const uint64_t key = pack_pair(static_cast<uint32_t>(ln.id), static_cast<uint32_t>(rn.id));
+      const auto it = merge_ranks_.find(key);
+      if (it != merge_ranks_.end()) {
+        pq.push(MergeCand{it->second, left_idx, ln.ver, rn.ver});
+      }
+    };
+
+    for (size_t i = 0; i + 1U < nodes.size(); ++i) {
+      push_if_mergeable(static_cast<int32_t>(i));
+    }
+
+    while (!pq.empty()) {
+      const MergeCand cand = pq.top();
+      pq.pop();
+      auto& ln = nodes[static_cast<size_t>(cand.left_idx)];
+      if (!ln.alive || ln.ver != cand.left_ver || ln.next < 0) continue;
+      const int32_t right_idx = ln.next;
+      auto& rn = nodes[static_cast<size_t>(right_idx)];
+      if (!rn.alive || rn.ver != cand.right_ver) continue;
+
+      std::string merged = vocab_[static_cast<size_t>(ln.id)] + vocab_[static_cast<size_t>(rn.id)];
+      const auto it_merged = token_to_id_.find(merged);
+      if (it_merged == token_to_id_.end()) continue;
+
+      ln.id = it_merged->second;
+      ++ln.ver;
+      ln.next = rn.next;
+      rn.alive = false;
+      if (ln.next >= 0) {
+        nodes[static_cast<size_t>(ln.next)].prev = cand.left_idx;
+      }
+      push_if_mergeable(ln.prev);
+      push_if_mergeable(cand.left_idx);
+    }
+
+    int32_t cur = 0;
+    while (cur >= 0) {
+      if (nodes[static_cast<size_t>(cur)].alive) {
+        out_ids.push_back(nodes[static_cast<size_t>(cur)].id);
+      }
+      cur = nodes[static_cast<size_t>(cur)].next;
+    }
+  }
+
+  bool loaded_ = false;
+  int32_t bos_id_ = GlimmerConfig::kBosTokenId;
+  int32_t eos_id_ = GlimmerConfig::kEosTokenId;
+  TokenizerLimits limits_{};
+  ByteUnicodeTable byte_table_{};
+  std::vector<std::string> vocab_;
+  std::vector<int32_t> token_types_;
+  std::unordered_map<std::string, int32_t> token_to_id_;
+  std::unordered_map<uint64_t, uint32_t> merge_ranks_;
+  std::unordered_map<int32_t, bool> special_ids_;
+  std::array<std::vector<std::pair<std::string, int32_t>>, 256> special_buckets_{};
+};
+
+}  // namespace strata::glimmer::tokenizer

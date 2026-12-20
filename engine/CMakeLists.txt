@@ -1346,6 +1346,12 @@ if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_
   add_subdirectory(src/inkling2)
 endif()
 
+# ---- strata-glimmer: opt-in Muse Glimmer 1.5 30B standalone binary & test suite ----
+option(STRATA_BUILD_GLIMMER "Build strata-glimmer: Muse Glimmer 1.5 30B engine (src/glimmer)" OFF)
+if(STRATA_BUILD_GLIMMER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/CMakeLists.txt")
+  add_subdirectory(src/glimmer)
+endif()
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")

@@ -1367,6 +1367,7 @@ int main(int argc, char** argv) {
   if (opts.run_gpu) {
     strata::glimmer::e2e::E2ERunRequest req{};
     req.model_path = opts.model_path;
+    req.dflash_model_path = opts.dflash_model_path;
     req.prompt_text = opts.prompt_text;
     req.max_ctx = opts.context_len.value_or(4096U);
     req.max_tokens = opts.max_tokens;

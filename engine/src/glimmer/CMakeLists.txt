@@ -91,6 +91,7 @@ if(GLIMMER_ENABLE_HIP)
     hip/glimmer_qad_int4_gemm_gfx1101.hip
     hip/glimmer_mckp_q3k_iq3s_gfx1101.hip
     hip/glimmer_e2e_gfx1101.hip
+    hip/glimmer_dflash2_gfx1101.hip
   )
   set_target_properties(glimmer_hip PROPERTIES
     HIP_STANDARD 20

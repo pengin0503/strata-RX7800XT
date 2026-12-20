@@ -14,6 +14,7 @@ namespace strata::glimmer::e2e {
 
 struct E2ERunRequest {
   std::string model_path;
+  std::string dflash_model_path;
   std::string prompt_text;
   uint32_t max_ctx = 4096U;
   uint32_t max_tokens = 32U;

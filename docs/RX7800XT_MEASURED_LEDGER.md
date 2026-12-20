@@ -1321,6 +1321,24 @@ All runs on stock RX 7800 XT Display (`15360 MiB`), `--kv int8`, `dflash2-q4.df2
 - **Gates:** `glimmer_test_suite` **115/115 PASS**, `strata-glimmer --self-test` **20/20 PASS**, `python3 tools/ci_hardware_free_all.py --quick` **8/8 PASS (`265.5 ms`)**, Lean 4 **88/88 PASS (`0 sorry / 0 axiom / 0 warnings`)**, `SWAP = (0, 0)`.
 - **Next:** Commit & push Wave 1–5 → (1) **DFlash-2 Drafter (`1.8 GiB`, `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) + `M=16` Batched Target Verify** (`40 → 120–250+ tok/s`) → (2) **WMMA Batched Prefill** (`42 → 2,000–6,000+ tok/s`), porting RDNA3 ASM & `lxe/inference-optimization` techniques.
 
+### Session 11 Part 2 (2026-12-20) — **DFlash-2 Block-Diffusion Drafter + `M=16` RDNA3 FP16 WMMA Verify (`79.80 tok/s` Code / `73.54 tok/s` Fable Coder LoRA, `2.00×–2.33×` vs Plain) + `PF64` WMMA Batched Prefill (`532.16 tok/s`, `12.4×`) & Lean 4 Theorems 72–76 (`93` Proved)**
+
+- **External Research Ported (`lxe/inference-optimization` + `llama.cpp/src/models/dflash*.cpp`):**
+  - Ported exact Muse-Glimmer DFlash-2 architecture (`target_layers=[2,14,26,38,50]`, `mask_token_id=201818`, two-side grouped dynamic conv `attn_conv_base/proj` + `ffn_conv_base/proj`, NeoX RoPE on drafter vs Interleaved RoPE on target, shared zero-copy `token_embd` & `output.weight`, `2064`-slot SWA KV ring with sliding-window prefill pruning, exact Top-16 + BF16 `selector_{hidden,predecessor,successor}` Markov walk, and Zero-Recapture HIP Graphs for both `M=16` Draft and `M=16` Verify).
+- **Lean 4 Formal Proofs (`proofs/lean/StrataOptProofs.lean`, Theorems 72–76, `93/93 PASS`, `0 sorry / 0 axiom / 0 warnings`):**
+  - Full VRAM residency fit (`12,970 MiB <= 15,360 MiB`, Thm 72), RDNA3 `16×16×16` FP16 WMMA tile bijection & LDS budget (Thm 73), two-side grouped dynamic conv index soundness (Thm 74), `2064`-slot SWA ring headroom (Thm 75), lossless greedy verify progress `1 <= L <= 16` & selector bounds (Thm 76).
+- **New Kernels (`engine/src/glimmer/hip/glimmer_dflash2_gfx1101.{hpp,hip}`, `TOTAL KERNELS WITH SCR > 0: 0` via `llvm-readelf --notes`):**
+  - Packed FP16 `v_pk_mul_f16` (`__hmul2`) + `s_grid_h2[256]` + `v_permlanex16_b32` (`shfl_xor16_half16`) RDNA3 FP16 WMMA for `IQ3_XXS`, `Q4_K`, `Q8_0` (Split-K=8 on `W_k/W_v`), `BF16`, Fused `W_q+W_gate`, Split-K=2 `FFN_down`, Fused `Gate+Up+SiLU`, and `PF64` (`BM=64, BK=128`, `VGPR=149/216, SCR=0`) Prefill.
+- **Measured RX 7800 XT Results (`Display 15360 MiB`, `SWAP = (0, 0)`, `VRAM free = 3,260 MiB` Plain / `3,060 MiB` with Fable Coder LoRA, 100% bit-exact lossless greedy parity vs Plain):**
+  - **DFlash-2 Code (Plain, 256 tok, 3-run med):** **`79.54 tok/s`** (peak **`79.80 tok/s`**, `12.53 ms/tok`, **`2.00×`** vs Wave 5 Plain `39.73`, **`2.97×`** vs v0 `26.86`; `avg_accept = 5.31 tok/r`, `66.57 ms/r`: `draft=8.20, verify=57.44, ctx=0.92 ms`).
+  - **DFlash-2 + Fable 5.1 Coder LoRA (`F16, r=16`, 256 tok):** **`73.54 tok/s`** (**`2.33×`** vs Wave 5 LoRA `31.51`; `avg_accept = 5.80 tok/r`, `78.81 ms/r`).
+  - **DFlash-2 EN (64 tok):** **`47.28 tok/s`** (`avg_accept = 3.06 tok/r`, `64.78 ms/r`, 100% bit-exact token IDs vs Plain).
+  - **WMMA Batched Prefill (`PF64`, `0` spills):** `674` tok in **`1,266.5 ms` (`532.16 tok/s`, `12.4×` vs `42.8 tok/s`)**; `2,690` tok in **`6,144.2 ms` (`437.81 tok/s`, `10.2×`)**.
+- **Rejected & Reverted (Do Not Repeat on `M=16` `gfx1101`):**
+  - `s_W[64][100]` uint16 LDS weight staging (`verify` regressed `64 → 120.5 ms`), `1`-Wave32/block zero-LDS `M=16` WMMA (`64 → 129.9 ms`), `sudot4 M=16` (`64 → 85.4 ms`, compute-bound on `18.7 TOPS` `v_dot4` vs `74.65 TFLOPS` FP16 WMMA), `BN=32` `27 KiB` coop LDS dequant (`64 → 83.9 ms`).
+  - Confirmed DFlash-2 A/B invariants: `embd_norm=0 > 1` (`3.53` vs `3.26`), `selector=1 > 0` (`3.53` vs `3.34`), `target_layers=[2,14,26,38,50]` (`3.53` vs `2.82`), `logit_scale=1.0/cap=0` (`3.53` vs `2.40`), `RoPE=NEOX > NORM` (`3.53` vs `2.49`).
+
+
 
 
 

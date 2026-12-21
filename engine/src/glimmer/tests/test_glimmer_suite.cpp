@@ -1235,11 +1235,9 @@ void test_phase4_k8v4_prefix_snapshot_and_lora_dflash_hooks() {
     assert(std::isfinite(v));
   }
 
-  assert(hook_slot_for_layer(1U) == 0);
-  assert(hook_slot_for_layer(13U) == 1);
-  assert(hook_slot_for_layer(26U) == 2);
-  assert(hook_slot_for_layer(39U) == 3);
-  assert(hook_slot_for_layer(51U) == 4);
+  for (uint32_t s = 0U; s < DFlash2Config::kNumHookLayers; ++s) {
+    assert(hook_slot_for_layer(DFlash2Config::kTargetLayerIds[s]) == static_cast<int32_t>(s));
+  }
   assert(hook_slot_for_layer(4U) == -1);
   static_assert(sizeof(DeviceHookRingState) == 64U);
   static_assert(DFlash2Config::kNumHookLayers * GlimmerConfig::kHiddenSize * sizeof(uint16_t) == 66560ULL);

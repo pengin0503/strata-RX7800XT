@@ -587,7 +587,7 @@ inline void global_q8_splitk_sim(
         o[static_cast<std::size_t>(d)] = std::fma(part_o[po_base + static_cast<std::size_t>(d)], w, o[static_cast<std::size_t>(d)]);
       }
     }
-    const float inv_l = (global_l > 0.0f && isfinite(global_l)) ? (1.0f / global_l) : 0.0f;
+    const float inv_l = (global_l > 0.0f && std::isfinite(global_l)) ? (1.0f / global_l) : 0.0f;
     const std::size_t q_base = static_cast<std::size_t>(qh) * kHeadDim;
     for (int d = 0; d < kHeadDim; ++d) {
       const float g = Gate[q_base + static_cast<std::size_t>(d)];
@@ -768,7 +768,7 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_reduce_w3_kernel(
 #pragma unroll
   for (int s = 0; s < kSplits; ++s) {
     const size_t ml_idx = static_cast<size_t>(s) * 32ULL + static_cast<size_t>(qh);
-    if (part_l[ml_idx] > 0.0f && isfinite(part_m[ml_idx])) {
+    if (part_l[ml_idx] > 0.0f && std::isfinite(part_m[ml_idx])) {
       global_max = fmaxf(global_max, part_m[ml_idx]);
     }
   }
@@ -779,7 +779,7 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_reduce_w3_kernel(
   for (int s = 0; s < kSplits; ++s) {
     const size_t ml_idx = static_cast<size_t>(s) * 32ULL + static_cast<size_t>(qh);
     const float l = part_l[ml_idx];
-    if (!(l > 0.0f) || !isfinite(part_m[ml_idx])) continue;
+    if (!(l > 0.0f) || !std::isfinite(part_m[ml_idx])) continue;
     const float w = exp2f((part_m[ml_idx] - global_max) * kQ8Log2E);
     global_l += l * w;
     const size_t po_off = ml_idx * 128ULL + static_cast<size_t>(lane * 4);
@@ -789,7 +789,7 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_reduce_w3_kernel(
     o3 = fmaf(part_o[po_off + 3], w, o3);
   }
 
-  const float inv_l = (global_l > 0.0f && isfinite(global_l)) ? (1.0f / global_l) : 0.0f;
+  const float inv_l = (global_l > 0.0f && std::isfinite(global_l)) ? (1.0f / global_l) : 0.0f;
   const size_t q_off = static_cast<size_t>(qh) * 128ULL + static_cast<size_t>(lane * 4);
   const float vals[4] = {o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l};
 #pragma unroll

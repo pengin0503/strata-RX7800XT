@@ -49,7 +49,7 @@
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #define STRATA_W7_MG_HD __host__ __device__ __forceinline__
-#define STRATA_W7_MG_D  __device__ __forceinline__
+#define STRATA_W7_MG_D  __host__ __device__ __forceinline__
 #else
 #define STRATA_W7_MG_HD inline
 #define STRATA_W7_MG_D  inline

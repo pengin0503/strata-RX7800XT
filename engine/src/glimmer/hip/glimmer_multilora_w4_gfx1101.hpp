@@ -39,6 +39,12 @@
 
 namespace strata::glimmer::multilora_w4 {
 
+#if defined(__HIPCC__)
+#define STRATA_ML_W4_HD __host__ __device__
+#else
+#define STRATA_ML_W4_HD
+#endif
+
 inline constexpr int kMaxAdapters = 4;
 inline constexpr int kMaxRankPerAdapter = 64;
 inline constexpr int kMaxRSum = kMaxAdapters * kMaxRankPerAdapter;  // 256
@@ -84,12 +90,12 @@ struct MultiLoraAdapterDesc {
   float alpha = 1.0f;         // LoRA alpha
   float user_scale = 1.0f;    // optional runtime multiplier (0 => hot-bypass)
 
-  [[nodiscard]] inline float effective_scale() const noexcept {
+  [[nodiscard]] STRATA_ML_W4_HD inline float effective_scale() const noexcept {
     if (rank <= 0) return 0.0f;
     return user_scale * (alpha / static_cast<float>(rank));
   }
 
-  [[nodiscard]] inline bool active() const noexcept {
+  [[nodiscard]] STRATA_ML_W4_HD inline bool active() const noexcept {
     if (d_a == nullptr || d_b == nullptr) return false;
     if (rank <= 0 || rank > kMaxRankPerAdapter) return false;
     const float s = effective_scale();
@@ -113,7 +119,7 @@ struct MultiLoraStackedDesc {
     return count;
   }
 
-  [[nodiscard]] inline int active_r_sum() const noexcept {
+  [[nodiscard]] STRATA_ML_W4_HD inline int active_r_sum() const noexcept {
     int r_sum = 0;
     const int n = (num_adapters < kMaxAdapters) ? num_adapters : kMaxAdapters;
     for (int a = 0; a < n; ++a) {

@@ -44,7 +44,7 @@
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_W10_INLINE __device__ __forceinline__
+#define GLIMMER_W10_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #define GLIMMER_W10_INLINE __host__ __device__ inline
 #else
@@ -288,7 +288,7 @@ __device__ __forceinline__ void rdna3_mma_f16_f16_x2_w10(
 // Device Wave32 kernel wrapper for paired FP16 WMMA (x2) over K_tiles.
 // Grid:  (n_tile_pairs, m_tiles, 1)
 // Block: (32, 1, 1) -- 1 Wave32 per workgroup, SCR = 0 B, VGPR <= 64.
-__global__ __launch_bounds__(32, 4) void glimmer_w10_dual_wmma_x2_kernel(
+static __global__ __launch_bounds__(32, 4) void glimmer_w10_dual_wmma_x2_kernel(
     const _Float16* __restrict__ a_ptr,
     const _Float16* __restrict__ b0_ptr,
     const _Float16* __restrict__ b1_ptr,
@@ -336,7 +336,7 @@ __global__ __launch_bounds__(32, 4) void glimmer_w10_dual_wmma_x2_kernel(
 // Device Wave32 single-pass fused QK-RMSNorm + RoPE-256 + INT8 quant kernel.
 // Grid:  (num_heads, 1, 1)
 // Block: (32, 1, 1) -- 1 Wave32 per head, 8 elements per lane, 0 B LDS/HBM.
-__global__ __launch_bounds__(32, 4) void glimmer_fused_qknorm_rope256_i8_w10_kernel(
+static __global__ __launch_bounds__(32, 4) void glimmer_fused_qknorm_rope256_i8_w10_kernel(
     const float* __restrict__ in_qk,
     const float* __restrict__ norm_w,
     const float* __restrict__ cos_tbl,

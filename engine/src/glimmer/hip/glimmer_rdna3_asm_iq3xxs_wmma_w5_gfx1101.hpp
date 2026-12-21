@@ -52,7 +52,7 @@
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define IQ3W5_INLINE __device__ __forceinline__
+#define IQ3W5_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #define IQ3W5_INLINE __host__ __device__ inline
 #else

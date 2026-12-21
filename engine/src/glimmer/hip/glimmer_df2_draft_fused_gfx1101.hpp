@@ -772,7 +772,7 @@ inline void launch_df2_conv_s0_vec4_f16(
       d_x_f32, d_dyn_f32, d_base_f32, d_out_f16, M, H);
 }
 
-inline void launch_df2_conv_s1_res_rmsnorm_f16(
+void launch_df2_conv_s1_res_rmsnorm_f16(
     const float* d_x_f32, const float* d_dyn_f32, const float* d_base_f32,
     float* d_res_f32, const float* d_w_next,
     float* d_out_f32, uint16_t* d_out_f16,

@@ -31,13 +31,15 @@ namespace strata::glimmer::e2e_hip {
 namespace {
 
 __device__ __forceinline__ float wave32_sum(float v) {
-  // Wave s11p38: gfx1101 Wave32 permlanex16 + DPP row_xmask reduction (0 LDS, 0 ds_bpermute).
+  // gfx1101 Wave32 permlanex16 + DPP suffix scan, then broadcast lane 0 (1 ds_bpermute).
 #if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
   v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
   v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x108, 0xf, 0xf, true));
   v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x104, 0xf, 0xf, true));
   v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x102, 0xf, 0xf, true));
   v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x101, 0xf, 0xf, true));
+  // DPP sequence is a per-16-lane suffix scan; lane 0 holds the full wave sum.
+  v = __shfl(v, 0, 32);
 #else
   v += __shfl_xor(v, 16, 32);
   v += __shfl_xor(v, 8, 32);
@@ -55,6 +57,8 @@ __device__ __forceinline__ float wave32_max(float v) {
   v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x104, 0xf, 0xf, true)));
   v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x102, 0xf, 0xf, true)));
   v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x101, 0xf, 0xf, true)));
+  // DPP suffix scan; broadcast the reduced maximum from lane 0.
+  v = __shfl(v, 0, 32);
 #else
   v = fmaxf(v, __shfl_xor(v, 16, 32));
   v = fmaxf(v, __shfl_xor(v, 8, 32));

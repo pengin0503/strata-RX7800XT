@@ -39,7 +39,7 @@
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_W8_INLINE __device__ __forceinline__
+#define GLIMMER_W8_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #define GLIMMER_W8_INLINE __host__ __device__ inline
 #else
@@ -431,7 +431,7 @@ GLIMMER_W8_INLINE void expand_q8_block32_to_f16(
   return res;
 }
 
-#if defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
+#if defined(__HIPCC__)
 // Device kernel: one work-item expands 4 consecutive int8 values (1x uint32_t)
 // using hardware v_perm_b32 0/2 & 1/3 byte-pair packing into shared FP16 buffer.
 __global__ inline void glimmer_oneshot_expand_q8_0_to_f16_w8_kernel(

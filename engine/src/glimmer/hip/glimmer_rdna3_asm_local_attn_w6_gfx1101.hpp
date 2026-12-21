@@ -67,7 +67,7 @@ static_assert(kScratchBytes == 0, "SCR must be 0 B");
 static_assert(kLdsBytes == 0, "LDS must be 0 B");
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_W6_LA_INLINE __device__ __forceinline__
+#define GLIMMER_W6_LA_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #define GLIMMER_W6_LA_INLINE __host__ __device__ inline
 #else
@@ -482,7 +482,7 @@ inline void local_attn_q8_verify_m16_host_w6(
 // ============================================================================
 #if defined(__HIPCC__)
 template <int kHeadDim = kDefaultHeadDim>
-__global__ void __launch_bounds__(32) glimmer_local_attn_q8_asm_w6_kernel(
+static __global__ void __launch_bounds__(32) glimmer_local_attn_q8_asm_w6_kernel(
     const float* __restrict__ q_f32,       // [verify_m, num_q_heads, kHeadDim]
     const float* __restrict__ new_k_f32,   // [verify_m, num_kv_heads, kHeadDim]
     const float* __restrict__ new_v_f32,   // [verify_m, num_kv_heads, kHeadDim]

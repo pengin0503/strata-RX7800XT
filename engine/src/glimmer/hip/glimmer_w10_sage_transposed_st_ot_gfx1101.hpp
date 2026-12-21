@@ -46,9 +46,11 @@
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_W10_INLINE __device__ __forceinline__
+#define GLIMMER_W10_SAGE_INLINE __host__ __device__ __forceinline__
+#elif defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
+#define GLIMMER_W10_SAGE_INLINE __host__ __device__ inline
 #else
-#define GLIMMER_W10_INLINE inline
+#define GLIMMER_W10_SAGE_INLINE inline
 #endif
 
 namespace strata::glimmer::w10_sage_st_ot {
@@ -144,25 +146,25 @@ using f16x16_t = _Float16 __attribute__((ext_vector_type(16)));
 using f32x8_t = float __attribute__((ext_vector_type(8)));
 
 // INT8 WMMA 16x16x16 (Wave32) using signed/signed mode (neg_a=1, neg_b=1).
-GLIMMER_W10_INLINE i32x8_t wmma_i32_16x16x16_iu8_gfx1101(
+GLIMMER_W10_SAGE_INLINE i32x8_t wmma_i32_16x16x16_iu8_gfx1101(
     u32x4_t a_frag, u32x4_t b_frag, i32x8_t c_frag) noexcept {
   return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_frag, true, b_frag, c_frag, false);
 }
 
 // FP16 WMMA 16x16x16 (Wave32) accumulating into FP32.
-GLIMMER_W10_INLINE f32x8_t wmma_f32_16x16x16_f16_gfx1101(
+GLIMMER_W10_SAGE_INLINE f32x8_t wmma_f32_16x16x16_f16_gfx1101(
     f16x16_t a_frag, f16x16_t b_frag, f32x8_t c_frag) noexcept {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, c_frag);
 }
 
 // Fast packed 4-element dot product via v_dot4_i32_iu8 (offset-binary safe for INT8 -> UINT8).
-GLIMMER_W10_INLINE int32_t dot4_i32_iu8_gfx1101(
+GLIMMER_W10_SAGE_INLINE int32_t dot4_i32_iu8_gfx1101(
     uint32_t a_u8x4, uint32_t b_u8x4, int32_t acc) noexcept {
   return strata::rdna3::dot4_iu8(a_u8x4, b_u8x4, acc);
 }
 
 // Base-2 exponential via native v_exp_f32.
-GLIMMER_W10_INLINE float v_exp2_f32_gfx1101(float x) noexcept {
+GLIMMER_W10_SAGE_INLINE float v_exp2_f32_gfx1101(float x) noexcept {
   float y = 0.0f;
   asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
   return y;
@@ -180,7 +182,7 @@ GLIMMER_W10_INLINE float v_exp2_f32_gfx1101(float x) noexcept {
 }
 
 // Host fallback for packed base-2 exponential.
-[[nodiscard]] GLIMMER_W10_INLINE float exp2_base2_w10(float x) noexcept {
+[[nodiscard]] GLIMMER_W10_SAGE_INLINE float exp2_base2_w10(float x) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
   return v_exp2_f32_gfx1101(x);
 #else
@@ -189,7 +191,7 @@ GLIMMER_W10_INLINE float v_exp2_f32_gfx1101(float x) noexcept {
 }
 
 // Symmetric INT8 quantization for a single row of length head_dim.
-GLIMMER_W10_INLINE float quantize_row_sym_i8(
+GLIMMER_W10_SAGE_INLINE float quantize_row_sym_i8(
     const float* src, int head_dim, int8_t* dst) noexcept {
   float max_abs = 0.0f;
   for (int d = 0; d < head_dim; ++d) {

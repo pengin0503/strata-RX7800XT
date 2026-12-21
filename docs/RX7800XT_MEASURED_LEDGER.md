@@ -1356,6 +1356,20 @@ All runs on stock RX 7800 XT Display (`15360 MiB`), `--kv int8`, `dflash2-q4.df2
   - Pre-allocating full 256K KV (`1,847 MiB`) + 2 LoRAs (`209 MiB`) simultaneously on Display GPU (~`1.5 GiB` desktop compositor overhead): pushed total VRAM past Display TTM eviction threshold (`verify` regressed `69 → 284 ms`); fixed via auto-growing `Q8_0` Global KV (`32K → 64K → 128K → 256K`, `VRAM free = 2,886 MiB`) + `16 MiB` repack buffer.
 - **All Gates PASS:** `glimmer_test_suite` **115/115**, `strata-glimmer --self-test` **20/20**, `--verify-gpu-cpu` **8/8** (`cosine = 0.99999993–1.00000000`), Lean 4 **97/97**, `ci_hardware_free_all.py --quick` **8/8**, `app/host` typecheck + build + **7/7** tests, `SWAP = (0, 0)`.
 
+---
+
+### Session 11 Part 8 (2026-12-21) — Wave32 DPP Reduction Broadcast Fix + FP16 IQ3 A-Swap + Opt-in Int8-WMMA IQ3 Verify (`verify 50.59 -> 45.72 ms/r`, 128 tok `86.24 -> 94.38 tok/s`)
+
+- **Full Report:** [docs/research/RX7800XT_GLIMMER_IQ3_I8_WMMA_2026_12_21.md](research/RX7800XT_GLIMMER_IQ3_I8_WMMA_2026_12_21.md)
+- **Critical Correctness Fix:** `warp_sum32` (`glimmer_dflash2_gfx1101.hip`) and `wave32_sum` / `wave32_max` (`glimmer_e2e_gfx1101.hip`) used DPP `update_dpp(0x108/0x104/0x102/0x101)` as an all-lane reduction, but on `gfx1101` it produced a per-16-lane suffix scan (full sum only in lane 0/16). Added one `v = __shfl(v, 0, 32)` broadcast. Restored `--verify-gpu-cpu` **8/8 PASS** (`rmsnorm_blk0` `max_abs_err 660.9 -> 0.0`, all cosines `0.99999993–1.00000000`) and corrected real model output/quality.
+- **FP16 IQ3_XXS A-Swap:** Replaced `is_hi` B-fragment selects with lane-dependent A-fragment K offsets in single/pair/fused_gu WMMA (`M<=16, REPACK16`), bit-exact greedy tokens, ~0.7–0.9 ms/r verify gain.
+- **Opt-in int8-WMMA IQ3 Verify (`STRATA_GLIMMER_IQ3_I8_WMMA=1`, default OFF):** Signed-grid 4096-entry LDS LUT + per-32-block int8 activation quantization + `v_wmma_i32_16x16x16_iu8` for fused_gu / pair / single; single uses internal split-2 K-block double buffering; gated to verify (`M<=16 && repacked16_ && (logits_all || !compute_last_logit)`) so prefill stays FP16.
+  - 64 tok (3-run med): default `verify=50.59 ms/r, draft=7.64, round=58.23, acc=3.32, 56.94 tok/s`; i8 `verify=45.72 ms/r (-9.6%), draft=7.65, round=53.37, acc=3.00, 56.24 tok/s`.
+  - 128 tok (3-run med): default `verify=51.17 ms/r, draft=7.73, round=58.90, acc=5.08, 86.24 tok/s`; i8 `verify=46.14 ms/r (-9.8%), draft=7.69, round=53.83, acc=5.08, 94.38 tok/s (+9.4%)`.
+  - Quality proxy (FP16 prefill, first 16-row verify logits over V=202048, 4 prompts): **KL mean 0.000305 / median 0.000260 / p95 0.000986 / max 0.001739**, argmax **64/64**. Full KLD / Needle gate still required before enabling by default.
+- **Rejected/Reverted:** direct global A (53.4 ms/r), packed global A (62.2 ms/r), unsigned 256-LUT + SWAR sign (48.7 ms/r), unroll4 (57.2 ms/r), split2 pair (pair 98.8 -> 110.4 us, reverted). split2 single kept (141.1 -> 127.6 us). Next candidate: reduce single VGPR 241 (<=224) to recover 2-block occupancy, extend exact FP16 A-swap to Q4_K/LM-head/draft.
+- **Gates (final):** `strata-glimmer --self-test` **20/20**, `glimmer_test_suite` **130/130**, `--verify-gpu-cpu` **8/8**, `ci_hardware_free_all.py --quick` **12 PASS / 0 FAIL / 2 SKIPPED**, `/proc/swaps` empty (`SWAP = (0, 0)`).
+
 
 
 

@@ -170,7 +170,7 @@ struct Rdna3OccupancyReport {
 // 4. RDNA3 (gfx1101, Wave32) Native Inline ISA Primitives
 // ============================================================================
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_RDNA3_INLINE __device__ __forceinline__
+#define GLIMMER_RDNA3_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #define GLIMMER_RDNA3_INLINE __host__ __device__ inline
 #else

@@ -48,7 +48,7 @@
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_W11_INLINE __device__ __forceinline__
+#define GLIMMER_W11_INLINE __host__ __device__ __forceinline__
 #else
 #define GLIMMER_W11_INLINE inline
 #endif

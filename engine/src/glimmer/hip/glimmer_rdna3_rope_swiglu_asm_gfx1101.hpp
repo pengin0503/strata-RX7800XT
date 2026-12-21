@@ -35,7 +35,7 @@ inline constexpr uint32_t kHalfWaveSize = 16U;
 inline constexpr float kLog2E = 1.44269504088896340736F;  // log2(e)
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_RDNA3_P13_INLINE __device__ __forceinline__
+#define GLIMMER_RDNA3_P13_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #define GLIMMER_RDNA3_P13_INLINE __host__ __device__ inline
 #else

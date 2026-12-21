@@ -267,6 +267,87 @@ class GlimmerAdaptiveDraftW3 {
 
 #ifdef STRATA_ENABLE_HIP
 // ============================================================================
+// Local Q4_K WMMA helpers (self-contained; mirrors df2_draft_fuse_detail)
+// ============================================================================
+using half16_t = _Float16 __attribute__((ext_vector_type(16)));
+using float8_t = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ void get_scale_min_k4(
+    int j, const uint8_t* q, uint8_t& sc, uint8_t& m) {
+  if (j < 4) {
+    sc = q[j] & 63U;
+    m = q[j + 4] & 63U;
+  } else {
+    sc = (q[j + 4] & 0x0FU) | ((q[j - 4] >> 6) << 4);
+    m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+  }
+}
+
+__device__ __forceinline__ half16_t shfl_xor16_half16(half16_t v) {
+  union {
+    half16_t h;
+    uint32_t u[8];
+  } src, dst;
+  src.h = v;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    dst.u[i] = static_cast<uint32_t>(__shfl_xor(static_cast<int>(src.u[i]), 16, 32));
+  }
+  return dst.h;
+}
+
+__device__ __forceinline__ half16_t load_a_frag_global(
+    const uint16_t* X, int gm, int M, int K, int k_off) {
+  union {
+    half16_t h;
+    uint4 u[2];
+  } tmp;
+  if (gm < M) {
+    const uint4* p = reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm) * K + k_off);
+    tmp.u[0] = p[0];
+    tmp.u[1] = p[1];
+  } else {
+    tmp.u[0] = {0u, 0u, 0u, 0u};
+    tmp.u[1] = {0u, 0u, 0u, 0u};
+  }
+  return tmp.h;
+}
+
+__device__ __forceinline__ half16_t dequant_q4k_16(
+    const uint8_t* qs16, float d_sc, float dm_m, int hi_nibble) {
+  half16_t b;
+  const uint32_t* p32 = reinterpret_cast<const uint32_t*>(qs16);
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    uint32_t q4 = p32[w];
+    if (hi_nibble) q4 >>= 4;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float qv = static_cast<float>((q4 >> (8 * j)) & 0x0FU);
+      b[w * 4 + j] = static_cast<_Float16>(fmaf(d_sc, qv, -dm_m));
+    }
+  }
+  return b;
+}
+
+__device__ __forceinline__ half16_t dequant_q4k_16_u4(
+    uint4 q16, float d_sc, float dm_m, int hi_nibble) {
+  half16_t b;
+  const uint32_t words[4] = {q16.x, q16.y, q16.z, q16.w};
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    uint32_t q4 = words[w];
+    if (hi_nibble) q4 >>= 4;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float qv = static_cast<float>((q4 >> (8 * j)) & 0x0FU);
+      b[w * 4 + j] = static_cast<_Float16>(fmaf(d_sc, qv, -dm_m));
+    }
+  }
+  return b;
+}
+
+// ============================================================================
 // Device Kernels (gfx1101, Wave32, SCR = 0 B, zero dynamic allocation)
 // ============================================================================
 

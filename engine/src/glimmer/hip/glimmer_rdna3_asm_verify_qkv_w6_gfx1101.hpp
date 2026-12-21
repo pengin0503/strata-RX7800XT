@@ -59,7 +59,7 @@
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define VQKV_W6_INLINE __device__ __forceinline__
+#define VQKV_W6_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #define VQKV_W6_INLINE __host__ __device__ inline
 #else
@@ -566,7 +566,7 @@ inline void verify_qkv_fused_m16_ref(
 //    with ZERO intermediate HBM writes.
 // ============================================================================
 #if defined(__HIPCC__)
-__global__ __launch_bounds__(32, 1) void glimmer_verify_qkv_fused_asm_w6_kernel(
+static __global__ __launch_bounds__(32, 1) void glimmer_verify_qkv_fused_asm_w6_kernel(
     const float* __restrict__ x,          // [M, hidden]
     const float* __restrict__ rms_norm_w, // [hidden]
     const _Float16* __restrict__ w_qkv,   // [n_q + n_k + n_v, hidden]

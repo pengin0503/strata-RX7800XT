@@ -9,6 +9,12 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(__HIPCC__)
+#define STRATA_RDNA3_HD __host__ __device__
+#else
+#define STRATA_RDNA3_HD
+#endif
+
 namespace strata::rdna3 {
 
 inline constexpr int kGfx1101WaveSize = 32;
@@ -52,7 +58,7 @@ inline int env_int(const char* name, int default_val, int min_val, int max_val) 
     return static_cast<int>(parsed);
 }
 
-inline float f16_to_f32(uint16_t h) noexcept {
+STRATA_RDNA3_HD inline float f16_to_f32(uint16_t h) noexcept {
     const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
     uint32_t exp = (h >> 10) & 0x1Fu;
     uint32_t mant = h & 0x03FFu;
@@ -79,7 +85,7 @@ inline float f16_to_f32(uint16_t h) noexcept {
     return out;
 }
 
-inline uint16_t f32_to_f16(float f) noexcept {
+STRATA_RDNA3_HD inline uint16_t f32_to_f16(float f) noexcept {
     uint32_t bits = 0;
     std::memcpy(&bits, &f, sizeof(bits));
     const uint32_t sign = (bits >> 16) & 0x8000u;
@@ -106,14 +112,14 @@ inline uint16_t f32_to_f16(float f) noexcept {
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | (rounded >> 13));
 }
 
-inline float bf16_to_f32(uint16_t b) noexcept {
+STRATA_RDNA3_HD inline float bf16_to_f32(uint16_t b) noexcept {
     const uint32_t bits = static_cast<uint32_t>(b) << 16;
     float out = 0.0f;
     std::memcpy(&out, &bits, sizeof(out));
     return out;
 }
 
-inline uint16_t f32_to_bf16(float f) noexcept {
+STRATA_RDNA3_HD inline uint16_t f32_to_bf16(float f) noexcept {
     uint32_t bits = 0;
     std::memcpy(&bits, &f, sizeof(bits));
     if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
@@ -125,7 +131,7 @@ inline uint16_t f32_to_bf16(float f) noexcept {
 }
 
 // Guarded RDNA3 gfx1101 inline-ASM primitives (NEVER v_dot4_i32_i8).
-inline uint32_t perm_b32(uint32_t hi, uint32_t lo, uint32_t sel) noexcept {
+STRATA_RDNA3_HD inline uint32_t perm_b32(uint32_t hi, uint32_t lo, uint32_t sel) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     uint32_t dst = 0;
     asm("v_perm_b32 %0, %1, %2, %3"
@@ -150,7 +156,7 @@ inline uint32_t perm_b32(uint32_t hi, uint32_t lo, uint32_t sel) noexcept {
 #endif
 }
 
-inline uint32_t bfe_u32(uint32_t src, uint32_t offset, uint32_t width) noexcept {
+STRATA_RDNA3_HD inline uint32_t bfe_u32(uint32_t src, uint32_t offset, uint32_t width) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     uint32_t dst = 0;
     asm("v_bfe_u32 %0, %1, %2, %3"
@@ -164,7 +170,7 @@ inline uint32_t bfe_u32(uint32_t src, uint32_t offset, uint32_t width) noexcept 
 #endif
 }
 
-inline int32_t dot4_iu8(uint32_t a_i8x4, uint32_t b_u8x4, int32_t acc) noexcept {
+STRATA_RDNA3_HD inline int32_t dot4_iu8(uint32_t a_i8x4, uint32_t b_u8x4, int32_t acc) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     int32_t dst = acc;
     asm("v_dot4_i32_iu8 %0, %1, %2, %0"
@@ -181,7 +187,7 @@ inline int32_t dot4_iu8(uint32_t a_i8x4, uint32_t b_u8x4, int32_t acc) noexcept 
 #endif
 }
 
-inline void dual_fmac(float& acc0, float a0, float b0,
+STRATA_RDNA3_HD inline void dual_fmac(float& acc0, float a0, float b0,
                       float& acc1, float a1, float b1) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     acc0 = __fmaf_rn(a0, b0, acc0);
@@ -192,25 +198,25 @@ inline void dual_fmac(float& acc0, float a0, float b0,
 #endif
 }
 
-inline void dual_fmac_fma(
+STRATA_RDNA3_HD inline void dual_fmac_fma(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
     dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
-inline void lds_only_barrier() noexcept {
+STRATA_RDNA3_HD inline void lds_only_barrier() noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     asm volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
 #endif
 }
 
-inline void gl0_inv() noexcept {
+STRATA_RDNA3_HD inline void gl0_inv() noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     asm volatile("buffer_gl0_inv" ::: "memory");
 #endif
 }
 
-inline void sleep_wave() noexcept {
+STRATA_RDNA3_HD inline void sleep_wave() noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     asm volatile("s_sleep 1" ::: "memory");
 #endif

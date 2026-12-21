@@ -40,7 +40,7 @@ inline constexpr uint32_t kDppOpsPerDot2Wave32 = 64U;  // 2 FP16 MACs/lane * 32 
 inline constexpr uint16_t kSwizzleXor16Offset = 0x401FU;  // AND=0x1F, OR=0x00, XOR=16
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_RDNA3_DPP_INLINE __device__ __forceinline__
+#define GLIMMER_RDNA3_DPP_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #define GLIMMER_RDNA3_DPP_INLINE __host__ __device__ inline
 #else

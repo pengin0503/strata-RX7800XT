@@ -53,7 +53,7 @@ static_assert(kScratchBytes == 0U, "SCR must be 0 B");
 static_assert(kLdsBytes == 0U, "LDS must be 0 B");
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_W6_DF2_INLINE __device__ __forceinline__
+#define GLIMMER_W6_DF2_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #define GLIMMER_W6_DF2_INLINE __host__ __device__ inline
 #else
@@ -87,22 +87,16 @@ GLIMMER_W6_DF2_INLINE void rdna3_vopd_rope_pair_f32(
     float s,
     float& out0,
     float& out1) noexcept {
+  // Structured mul + FMA lets LLVM's RDNA3 VOPD pass pair these into
+  // v_dual_mul_f32 / v_dual_fmac_f32 with valid dst and VGPR-bank constraints.
+  const float p0 = x0 * c;
+  const float p1 = x1 * c;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    float neg_x1 = -x1;
-    float p0 = 0.0F;
-    float p1 = 0.0F;
-    asm volatile(
-        "v_dual_mul_f32 %0, %2, %4 :: v_dual_mul_f32 %1, %3, %4\n\t"
-        "v_dual_fmac_f32 %0, %5, %6 :: v_dual_fmac_f32 %1, %2, %6"
-        : "=&v"(p0), "=&v"(p1)
-        : "v"(x0), "v"(x1), "v"(c), "v"(neg_x1), "v"(s));
-    out0 = p0;
-    out1 = p1;
+  out0 = __fmaf_rn(-x1, s, p0);
+  out1 = __fmaf_rn(x0, s, p1);
 #else
-    const float p0 = x0 * c;
-    const float p1 = x1 * c;
-    out0 = std::fmaf(-x1, s, p0);
-    out1 = std::fmaf(x0, s, p1);
+  out0 = std::fmaf(-x1, s, p0);
+  out1 = std::fmaf(x0, s, p1);
 #endif
 }
 
@@ -239,7 +233,7 @@ GLIMMER_W6_DF2_INLINE void rdna3_vopd_rope_pair_f32(
 // 7. Fused DFlash-2 Drafter Kernel (0 B LDS, SCR = 0 B) + Host Reference
 // ============================================================================
 #if defined(__HIPCC__)
-extern "C" __global__ __launch_bounds__(32) void glimmer_df2_draft_asm_w6_kernel(
+static __global__ __launch_bounds__(32) void glimmer_df2_draft_asm_w6_kernel(
     const float* __restrict__ rope_x0,
     const float* __restrict__ rope_x1,
     const float* __restrict__ rope_cos,

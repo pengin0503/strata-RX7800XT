@@ -70,7 +70,7 @@ static_assert(kScratchBytes == 0, "SCR must be 0 B");
 static_assert(kLdsBytes == 0, "LDS must be 0 B");
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_W5_Q8_INLINE __device__ __forceinline__
+#define GLIMMER_W5_Q8_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #define GLIMMER_W5_Q8_INLINE __host__ __device__ inline
 #else
@@ -432,7 +432,7 @@ inline void merge_splitk16_lse_host_w5(
 // Each Wave32 block merges kSplits (up to 16) partial attention states for one
 // Q head with dim = 128 (4 elements/lane across 32 lanes, processed as 2 VOPD pairs).
 template <int kSplits = kDefaultSplitK, int kDim = kDefaultHeadDim>
-__global__ void __launch_bounds__(32) glimmer_global_q8_asm_w5_kernel(
+static __global__ void __launch_bounds__(32) glimmer_global_q8_asm_w5_kernel(
     const float* __restrict__ part_m,   // [kSplits, num_q_heads]
     const float* __restrict__ part_l,   // [kSplits, num_q_heads]
     const float* __restrict__ part_o,   // [kSplits, num_q_heads, kDim]

@@ -66,6 +66,24 @@ void launch_gemm_wmma_iq3xxs_fused_gate_up_silu(
     hipStream_t stream,
     bool repacked16 = false);
 
+// --- Experimental IQ3_XXS signed-grid x Q8_1 int8 WMMA path ---
+void init_iq3_signed_grid();
+void launch_quantize_f16_to_i8_packed(
+    const uint16_t* d_x_f16, int8_t* d_q, float* d_scale,
+    int M, int K, hipStream_t stream);
+void launch_gemm_wmma_iq3xxs_i8_fused_gate_up_silu(
+    const uint8_t* d_w_gate, const uint8_t* d_w_up,
+    const int8_t* d_xq8, const float* d_xscale,
+    float* d_out_f32, uint16_t* d_out_f16,
+    int M, int N, int K, hipStream_t stream);
+
+void launch_gemm_wmma_iq3xxs_i8(
+    const uint8_t* d_w, const int8_t* d_xq8, const float* d_xscale,
+    float* d_y_f32, int M, int N, int K, hipStream_t stream);
+void launch_gemm_wmma_iq3xxs_i8_pair(
+    const uint8_t* d_w0, const uint8_t* d_w1,
+    const int8_t* d_xq8, const float* d_xscale,
+    float* d_y0, float* d_y1, int M, int N, int K, hipStream_t stream);
 void launch_gemm_wmma_q4k(
     const uint8_t* d_w_q4k,
     const uint16_t* d_x_f16,

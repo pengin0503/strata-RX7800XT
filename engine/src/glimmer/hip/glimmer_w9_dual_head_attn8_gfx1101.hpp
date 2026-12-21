@@ -46,7 +46,7 @@
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_W9_INLINE __device__ __forceinline__
+#define GLIMMER_W9_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #define GLIMMER_W9_INLINE __host__ __device__ inline
 #else
@@ -396,7 +396,7 @@ __device__ __forceinline__ float v_exp2_f32_w9(float x) noexcept {
 //   K: [num_kv_heads, kv_len, head_dim]
 //   V: [num_kv_heads, kv_len, head_dim]
 //   O: [num_q_heads, batch_tokens, head_dim]
-__global__ __launch_bounds__(32, 4) void glimmer_w9_dual_head_attn8_kernel(
+static __global__ __launch_bounds__(32, 4) void glimmer_w9_dual_head_attn8_kernel(
     const _Float16* __restrict__ q_ptr,
     const _Float16* __restrict__ k_ptr,
     const _Float16* __restrict__ v_ptr,

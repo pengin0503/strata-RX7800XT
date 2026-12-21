@@ -41,7 +41,7 @@ inline constexpr uint16_t kSwizzleXor16Offset = 0x401FU; // AND=0x1F, OR=0x00, X
 inline constexpr uint32_t kLdsBytesPerReduce = 0U;
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_RDNA3_P14_INLINE __device__ __forceinline__
+#define GLIMMER_RDNA3_P14_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #define GLIMMER_RDNA3_P14_INLINE __host__ __device__ inline
 #else

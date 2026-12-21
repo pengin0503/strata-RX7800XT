@@ -43,9 +43,9 @@
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_W9_INLINE __device__ __forceinline__
+#define GLIMMER_W9_INLINE __host__ __device__ __forceinline__
 #else
-#define GLIMMER_W9_INLINE inline
+#define GLIMMER_W9_INLINE __host__ __device__ inline
 #endif
 
 namespace strata::glimmer::w9_verify_rows8_head {

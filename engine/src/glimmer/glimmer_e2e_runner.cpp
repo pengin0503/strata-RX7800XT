@@ -647,6 +647,8 @@ class GlimmerE2EGpuRunner {
     use_lora_shared_x_ = env_default_off("STRATA_GLIMMER_LORA_SHARED_X");
     use_lora_packed_ = env_default_off("STRATA_GLIMMER_LORA_PACKED");
     use_df2_draft_fuse_ = env_default_off("STRATA_GLIMMER_DF2_DRAFT_FUSE");
+    use_iq3_i8_wmma_ = env_default_off("STRATA_GLIMMER_IQ3_I8_WMMA");
+    if (use_iq3_i8_wmma_) df2_hip::init_iq3_signed_grid();
     prefix_cache_.swa_window = static_cast<int>(cfg_.swa_window);
     prefix_cache_.has_q8_global_kv = use_q8_global_kv_;
     prefix_cache_.invalidate(lora_epoch_);
@@ -708,6 +710,15 @@ class GlimmerE2EGpuRunner {
     if (verify_post_tap_graph_exec_) { (void)hipGraphExecDestroy(verify_post_tap_graph_exec_); verify_post_tap_graph_exec_ = nullptr; }
     if (verify_tree_graph_exec_) { (void)hipGraphExecDestroy(verify_tree_graph_exec_); verify_tree_graph_exec_ = nullptr; }
     return true;
+  }
+
+  void destroy_target_graphs() {
+    if (decode_graph_exec_) { (void)hipGraphExecDestroy(decode_graph_exec_); decode_graph_exec_ = nullptr; }
+    if (verify_graph_exec_) { (void)hipGraphExecDestroy(verify_graph_exec_); verify_graph_exec_ = nullptr; }
+    if (verify_pre_tap_graph_exec_) { (void)hipGraphExecDestroy(verify_pre_tap_graph_exec_); verify_pre_tap_graph_exec_ = nullptr; }
+    if (verify_post_tap_graph_exec_) { (void)hipGraphExecDestroy(verify_post_tap_graph_exec_); verify_post_tap_graph_exec_ = nullptr; }
+    if (verify_tree_graph_exec_) { (void)hipGraphExecDestroy(verify_tree_graph_exec_); verify_tree_graph_exec_ = nullptr; }
+    if (draft_graph_exec_) { (void)hipGraphExecDestroy(draft_graph_exec_); draft_graph_exec_ = nullptr; }
   }
 
   bool attach_lora(const std::string& lora_path, float user_scale, std::string& err) {
@@ -1491,6 +1502,14 @@ class GlimmerE2EGpuRunner {
       return false;
     }
     blora_tmp_cap_floats_ = M * runner_w2::kBloraTmpFloatsPerM;
+    if (use_iq3_i8_wmma_) {
+      const size_t max_k = std::max(H, I);
+      if (!af(d_bq8_i8_, M * max_k) ||
+          !af(d_bq8_scale_, M * (max_k / 32ULL))) {
+        free_batched_scratch();
+        return false;
+      }
+    }
     if (use_ze_tree_ && !d_tree_depth_) {
       const size_t kTreeNodes = df2_tree::kMaxTreeNodes;  // 16
       if (!af(d_tree_depth_, kTreeNodes) ||
@@ -1542,6 +1561,7 @@ class GlimmerE2EGpuRunner {
     fp(d_bffn_gate_); fp(d_bffn_up_); fp(d_bffn_f16_);
     fp(d_blogits_); fp(d_bargmax_); fp(d_blm_part_v_); fp(d_blm_part_i_);
     fp(d_blora_tmp_); fp(d_btaps_f16_); fp(d_bxq8_);
+    fp(d_bq8_i8_); fp(d_bq8_scale_);
     fp(d_tree_depth_); fp(d_tree_masks_); fp(d_accepted_nodes_);
     fp(d_btaps_compact_f16_); fp(d_tree_kv_slab_);
     blora_tmp_cap_floats_ = 0;
@@ -1713,7 +1733,15 @@ class GlimmerE2EGpuRunner {
         df2_hip::launch_gemm_wmma_q8_0_kv_pair(lw.w_k, lw.w_v, d_bnorm_f16_, d_bk_, d_bv_, M, KV, H, stream_);
         df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_gate, d_bxq8_, d_bgate_, M, Q, H, stream_);
       } else {
-        df2_hip::launch_gemm_wmma_iq3xxs_pair(lw.w_q, lw.w_gate, d_bnorm_f16_, d_bq_, d_bgate_, M, Q, H, stream_, repacked16_);
+        if (use_iq3_i8_wmma_ && M <= 16 && repacked16_ && (logits_all || !compute_last_logit)) {
+          df2_hip::launch_quantize_f16_to_i8_packed(
+              d_bnorm_f16_, d_bq8_i8_, d_bq8_scale_, M, H, stream_);
+          df2_hip::launch_gemm_wmma_iq3xxs_i8_pair(
+              lw.w_q, lw.w_gate, d_bq8_i8_, d_bq8_scale_,
+              d_bq_, d_bgate_, M, Q, H, stream_);
+        } else {
+          df2_hip::launch_gemm_wmma_iq3xxs_pair(lw.w_q, lw.w_gate, d_bnorm_f16_, d_bq_, d_bgate_, M, Q, H, stream_, repacked16_);
+        }
         df2_hip::launch_gemm_wmma_q8_0_kv_pair(lw.w_k, lw.w_v, d_bnorm_f16_, d_bk_, d_bv_, M, KV, H, stream_);
       }
       if (has_loras) {
@@ -1780,7 +1808,12 @@ class GlimmerE2EGpuRunner {
         }
       }
 
-      if (use_sudot4_m16) {
+      if (use_iq3_i8_wmma_ && M <= 16 && repacked16_ && (logits_all || !compute_last_logit)) {
+        df2_hip::launch_quantize_f16_to_i8_packed(
+            d_battn_f16_, d_bq8_i8_, d_bq8_scale_, M, Q, stream_);
+        df2_hip::launch_gemm_wmma_iq3xxs_i8(
+            lw.w_o, d_bq8_i8_, d_bq8_scale_, d_bproj_, M, H, Q, stream_);
+      } else if (use_sudot4_m16) {
         df2_hip::launch_quantize_f16_to_q8_1_batched(d_battn_f16_, d_bxq8_, M, Q, stream_);
         df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_o, d_bxq8_, d_bproj_, M, H, Q, stream_);
       } else {
@@ -1826,7 +1859,13 @@ class GlimmerE2EGpuRunner {
         }
         df2_hip::launch_silu_mul_batched_f16(d_bffn_gate_, d_bffn_up_, d_bffn_gate_, d_bffn_f16_, M * I, stream_);
       } else {
-        if (use_sudot4_m16) {
+        if (use_iq3_i8_wmma_ && M <= 16 && repacked16_ && (logits_all || !compute_last_logit)) {
+          df2_hip::launch_quantize_f16_to_i8_packed(
+              d_bnorm_f16_, d_bq8_i8_, d_bq8_scale_, M, H, stream_);
+          df2_hip::launch_gemm_wmma_iq3xxs_i8_fused_gate_up_silu(
+              lw.w_ffn_gate, lw.w_ffn_up, d_bq8_i8_, d_bq8_scale_,
+              has_loras ? d_bffn_gate_ : nullptr, d_bffn_f16_, M, I, H, stream_);
+        } else if (use_sudot4_m16) {
           df2_hip::launch_gemm_sudot4_iq3xxs_fused_gu_silu_m16(
               lw.w_ffn_gate, lw.w_ffn_up, d_bxq8_,
               has_loras ? d_bffn_gate_ : nullptr, d_bffn_f16_, M, I, H, stream_);
@@ -1837,7 +1876,12 @@ class GlimmerE2EGpuRunner {
         }
       }
 
-      if (use_sudot4_m16) {
+      if (use_iq3_i8_wmma_ && M <= 16 && repacked16_ && (logits_all || !compute_last_logit)) {
+        df2_hip::launch_quantize_f16_to_i8_packed(
+            d_bffn_f16_, d_bq8_i8_, d_bq8_scale_, M, I, stream_);
+        df2_hip::launch_gemm_wmma_iq3xxs_i8(
+            lw.w_ffn_down, d_bq8_i8_, d_bq8_scale_, d_bproj_, M, H, I, stream_);
+      } else if (use_sudot4_m16) {
         df2_hip::launch_quantize_f16_to_q8_1_batched(d_bffn_f16_, d_bxq8_, M, I, stream_);
         df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_ffn_down, d_bxq8_, d_bproj_, M, H, I, stream_);
       } else {
@@ -3060,6 +3104,9 @@ class GlimmerE2EGpuRunner {
   bool use_lora_shared_x_ = false;
   bool use_lora_packed_ = false;
   bool use_df2_draft_fuse_ = false;
+  bool use_iq3_i8_wmma_ = false;
+  int8_t* d_bq8_i8_ = nullptr;
+  float* d_bq8_scale_ = nullptr;
   float ze_tree_margin_ = 2.0f;
   uint32_t ze_tree_max_branches_ = 4;
   int32_t* d_tree_depth_ = nullptr;

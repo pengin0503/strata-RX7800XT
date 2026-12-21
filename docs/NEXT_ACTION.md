@@ -1,5 +1,19 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## Session 11 Part 8 Update (2026-12-21 — DPP Reduction Fix + FP16 A-Swap + Opt-in int8-WMMA IQ3 Verify)
+
+> Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2, Muse Glimmer 1.5-30B IQ3_XXS + DFlash-2 INT4 Q4_K, fixed prompt (`Write a C++20 function...`), `--ctx 4096 --temp 0`, `SWAP = (0, 0)`.
+
+- **Critical fix:** Wave32 DPP sum/max reductions (`warp_sum32`, `wave32_sum`, `wave32_max`) were suffix scans, not broadcast to all lanes. Added `__shfl(v, 0, 32)` broadcast; `--verify-gpu-cpu` restored **8/8 PASS** (`cosine 0.99999993–1.00000000`), model output quality corrected.
+- **FP16 IQ3 A-swap:** Exact lane-dependent A K-offset swap in single/pair/fused_gu WMMA; bit-exact tokens, verify ~0.7–0.9 ms/r faster.
+- **Opt-in int8-WMMA IQ3 verify (`STRATA_GLIMMER_IQ3_I8_WMMA=1`, default OFF):** Signed-grid LUT + Q8 activation + `v_wmma_i32_16x16x16_iu8` for verify (`M<=16 && repacked16_ && (logits_all || !compute_last_logit)`); prefill remains FP16.
+  - 128 tok (3-run med): verify **51.17 -> 46.14 ms/r (-9.8%)**, draft 7.73 -> 7.69, round 58.90 -> 53.83, accept 5.08 both, **86.24 -> 94.38 tok/s (+9.4%)**.
+  - 64 tok (3-run med): verify **50.59 -> 45.72 ms/r (-9.6%)**, but accept 3.32 -> 3.00, 56.94 -> 56.24 tok/s.
+  - Quality proxy (4 prompts, first 16-row verify full logits): KL mean **0.000305**, median 0.000260, p95 0.000986, max 0.001739, argmax 64/64. Still opt-in until full KLD / Needle 3/3 gate.
+- **Gates:** self-test 20/20, `glimmer_test_suite` 130/130, `--verify-gpu-cpu` 8/8, `ci_hardware_free_all.py --quick` 12 PASS / 0 FAIL / 2 SKIPPED, `/proc/swaps` empty.
+- **Rejected (do not repeat):** global-A i8 loads (53.4/62.2 ms/r), 256-entry unsigned LUT+SWAR (48.7 ms/r), unroll4 (57.2 ms/r), split2 pair (pair 98.8 -> 110.4 us, reverted).
+- **Next:** (1) reduce i8 single-kernel VGPR 241 (<=224) for 2-block occupancy; (2) extend FP16 A-swap to Q4_K/LM-head/draft; (3) full KLD/Needle gate before i8 default-ON; (4) record complete measurements in [docs/research/RX7800XT_GLIMMER_IQ3_I8_WMMA_2026_12_21.md](research/RX7800XT_GLIMMER_IQ3_I8_WMMA_2026_12_21.md).
+
 ## Session 11 Part 7 Update (on top of Part 6 — 10-Parallel Review Fixes, CI Cleanup, Lean 123/123)
 
 > Baseline (`2c82284`, Part 3 measured on RX 7800 XT `gfx1101`, `Display 15360 MiB`, `SWAP = (0, 0)`): DFlash-2 Code **`84.16 tok/s`** (`verify = 54.53 ms`, `draft = 7.67 ms`, `ctx = 0.92 ms`), Fable 5.1 Coder LoRA **`77.60 tok/s`**, 256K + 2 Stacked LoRAs **`58.22 tok/s`**, `PF64` prefill **`532.16 tok/s`** (674 tok) / **`437.81 tok/s`** (2,690 tok), Lean 4 **`97/97 PASS`**.

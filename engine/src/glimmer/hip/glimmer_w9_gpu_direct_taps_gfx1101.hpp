@@ -100,22 +100,28 @@ static_assert(sizeof(Vec4u32) == 16ULL, "128-bit vector must be 16 bytes");
   return v;
 }
 
+#if defined(__HIPCC__)
+__host__ __device__ __forceinline__ void store_vec4_u16(uint16_t* ptr, const Vec4u32& v) noexcept {
+  std::memcpy(ptr, &v, sizeof(Vec4u32));
+}
+#else
 inline void store_vec4_u16(uint16_t* ptr, const Vec4u32& v) noexcept {
   std::memcpy(ptr, &v, sizeof(Vec4u32));
 }
+#endif
 
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-__device__ __forceinline__ void gfx1101_gl0_inv() noexcept {
+#if defined(__HIPCC__)
+__host__ __device__ __forceinline__ void gfx1101_gl0_inv() noexcept {
   // Delegates to shared gfx1101 buffer_gl0_inv primitive.
   strata::rdna3::gl0_inv();
 }
 
-__device__ __forceinline__ uint32_t gfx1101_perm_identity(uint32_t word) noexcept {
+__host__ __device__ __forceinline__ uint32_t gfx1101_perm_identity(uint32_t word) noexcept {
   // Delegates to shared gfx1101 v_perm_b32 primitive.
   return strata::rdna3::perm_b32(word, word, 0x03020100U);
 }
 
-__device__ __forceinline__ Vec4u32 load_vec4_u16_device(const uint16_t* ptr) noexcept {
+__host__ __device__ __forceinline__ Vec4u32 load_vec4_u16_device(const uint16_t* ptr) noexcept {
   const Vec4u32 raw = *reinterpret_cast<const Vec4u32*>(ptr);
   Vec4u32 out{};
   out.x = gfx1101_perm_identity(raw.x);
@@ -273,7 +279,7 @@ inline void copy_row_vec4_u16(
 #if defined(__HIPCC__)
 // Wave32 GPU kernel: one thread per 128-bit chunk (or scalar tail) across
 // [n_committed, kNumTapGroups, hidden]. Zero LDS, zero scratch pointer.
-__global__ void glimmer_gpu_direct_gather_taps_w9_kernel(
+static __global__ void glimmer_gpu_direct_gather_taps_w9_kernel(
     TargetTapArenaBinding binding,
     uint16_t* __restrict__ drafter_input,
     const uint16_t* __restrict__ anchor_embed_src,

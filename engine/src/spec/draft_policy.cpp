@@ -1,6 +1,7 @@
 // src/spec/draft_policy.cpp - see include/strata/spec/draft_policy.hpp.
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/sam_drafter.hpp"
+#include "swift_spec_unified_dispatch.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -50,7 +51,7 @@ struct FixedEnv {
     double ms[DraftPolicy::kMaxT] = {};
     int n = 0;
 };
-FixedEnv fixed_env() {
+FixedEnv fixed_env_uncached() {
     FixedEnv c;
     const char* e = std::getenv("STRATA_SPEC_FIXED");
     c.on = e != nullptr && e[0] == '1' && e[1] == '\0';
@@ -69,6 +70,11 @@ FixedEnv fixed_env() {
             q = (*seg_end == ',') ? (seg_end + 1) : seg_end;
         }
     }
+    return c;
+}
+
+const FixedEnv& fixed_env() {
+    static const FixedEnv c = fixed_env_uncached();
     return c;
 }
 
@@ -1408,8 +1414,10 @@ void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, doubl
     ema_step(mtp_tok_[t_mtp], mtp_n_[t_mtp], kTokAlpha, mtp_acc + 1.0);
     if (k <= 0 || accepted < t_mtp - 1) return;   // the chain was never reached: it says nothing about the lookup
     const int b = bucket(match), ok = accepted - (t_mtp - 1);
+    const bool full_chain_accept = unified_dispatch::Spec0236Context::should_skip_rollback(
+        static_cast<uint32_t>(ok), static_cast<uint32_t>(k));
     cok_[b] = kDecay * cok_[b] + ok;
-    cbad_[b] = kDecay * cbad_[b] + (ok < k ? 1.0 : 0.0);
+    cbad_[b] = kDecay * cbad_[b] + (full_chain_accept ? 0.0 : 1.0);
 }
 
 
@@ -1431,13 +1439,14 @@ bool batch_mtp_compute_auto_arena_capacity(size_t free_bytes, size_t extra_margi
     if (out_capacity_bytes == nullptr) return false;
     *out_capacity_bytes = 0u;
     if (free_bytes == 0u) return false;
+    const PartialMtpConfig mtp_plan = plan_partial_mtp_for_vram(static_cast<uint64_t>(free_bytes));
     constexpr size_t kMaxSz = ~size_t{0u};
     const size_t margin = (extra_margin_bytes <= (kMaxSz - kBatchMtpAutoArenaMarginBytes))
                               ? (kBatchMtpAutoArenaMarginBytes + extra_margin_bytes)
                               : kMaxSz;
     if (extra_margin_bytes != 0u && free_bytes <= margin) return false;
     const size_t cap = (free_bytes > margin) ? (free_bytes - margin) : (free_bytes / 2u);
-    if (cap == 0u) return false;
+    if (cap == 0u || mtp_plan.hot_experts == 0u) return false;
     *out_capacity_bytes = cap;
     return true;
 }

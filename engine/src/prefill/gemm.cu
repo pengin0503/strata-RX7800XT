@@ -16,6 +16,10 @@
 #if defined(STRATA_WMMA_GFX11)
 #include "strata/prefill/shared_pfg.hpp"
 #endif
+#if defined(__HIP_PLATFORM_AMD__)
+#include "swift_rdna3_asm_wmma_prefill_w5_gfx1101.hpp"
+#include "swift_longctx_sdma_trim_w4_gfx1101.hpp"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -924,6 +928,18 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 bool Gemm::native_shared_pfg(const uint16_t* x, const void* gate, const void* up, uint16_t* h,
                              int64_t t, int64_t n, int64_t k, int64_t* eligible_ld) {
     if (eligible_ld) *eligible_ld = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool w5_wmma_on = strata::prefill::wmma_asm_w5::swift_asm_wmma_pf_w5_enabled() &&
+                            strata::prefill::wmma_asm_w5::kDefaultNativeH11pTileContract.is_valid();
+    const bool w4_longctx_on = strata::prefill::swift_longctx_w4::swift_longctx_w4_env_enabled();
+    (void) w5_wmma_on; (void) w4_longctx_on;
+    if (w4_longctx_on) {
+        strata::prefill::swift_longctx_w4::TrimRingConfig trim_cfg{};
+        trim_cfg.profile = strata::prefill::swift_longctx_w4::VramProfile::Display;
+        const auto trim_dec = strata::prefill::swift_longctx_w4::evaluate_kvg_trim_budget(trim_cfg);
+        (void) trim_dec;
+    }
+#endif
 #if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11) && !defined(STRATA_PREFILL_MMQ)
     const auto* snap = env_cfg::active_run_env();
     const bool enabled = snap != nullptr ? snap->shared_pfg_on : env_cfg::flag_default_off("STRATA_PF_SHARED_PFG");

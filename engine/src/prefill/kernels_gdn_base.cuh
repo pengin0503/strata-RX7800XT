@@ -8,11 +8,26 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kernels_gdn_base.cuh requires RDNA
 static_assert(S == 128 && S % 32 == 0, "kernels_gdn_base.cuh: expected S == 128 for RX 7800 XT Wave32 layout");
 
 // ---------------------------------------------------------------- GDN
+// Wave s11p37: finite-guarded exp/SiLU/rsqrt helpers for active gfx1101 GDN base kernels.
+__device__ __forceinline__ float gdn_base_safe_exp(float x) {
+    if (!isfinite(x)) return 0.0f;
+    return __expf(fminf(fmaxf(x, -80.0f), 80.0f));
+}
+__device__ __forceinline__ float gdn_base_safe_silu(float s) {
+    if (!isfinite(s) || s <= -80.0f) return 0.0f;
+    if (s >= 80.0f) return s;
+    return s / (1.0f + __expf(-s));
+}
+__device__ __forceinline__ float gdn_base_safe_rsqrt(float ss, float eps) {
+    const float d = ss + fmaxf(eps, 1e-12f);
+    return (d > 0.0f && isfinite(d)) ? rsqrtf(d) : 0.0f;
+}
 struct GdnGatePair { float gate, beta; };
 __device__ __forceinline__ GdnGatePair gdn_make_gate(const float* ab, const float* dt, const float* ssm_a,
                                                    int64_t t, int h) {
     const float v = ab[t * (int64_t) (2 * HV) + h] + dt[h];
-    return {(v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h],
+    const float sp = !isfinite(v) ? 0.0f : (v > 20.0f ? v : (v < -80.0f ? 0.0f : log1pf(__expf(v))));
+    return {sp * ssm_a[h],
             sigm(ab[t * (int64_t) (2 * HV) + HV + h])};
 }
 __device__ __forceinline__ void gdn_gate_at(const float* ab, const float* dt, const float* ssm_a,
@@ -44,7 +59,7 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_kernel(float* __restrict__ hi
     for (int64_t t = 0; t < T; ++t) {
         const float x = qkv[t * C + c];
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-        h[t * C + c] = s / (1.0f + __expf(-s));
+        h[t * C + c] = gdn_base_safe_silu(s);
         v0 = v1; v1 = v2; v2 = x;
     }
     hist[c * 3] = v0; hist[c * 3 + 1] = v1; hist[c * 3 + 2] = v2;
@@ -71,14 +86,14 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_tiled_kernel(const float* __r
     for (int64_t t = t0; t < t1; ++t) {
         const float x = qkv[t * C + c];
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-        h[t * C + c] = s / (1.0f + __expf(-s));
+        h[t * C + c] = gdn_base_safe_silu(s);
         v0 = v1; v1 = v2; v2 = x;
     }
 }
 
 // Aurora (S23, opt-in STRATA_GDN_CONVL2=1): gdn_conv_tiled_kernel with gdn_l2_kernel folded in.  A block's 128 threads
 // (4 Wave32 waves) are the 128 channels of one head, so for the q / k heads (block < 2 HK) the norm's sum of squares is
-// the block's: the same warp_sum, the same four partials added in the same order, the same v * rsqrtf(ss + eps) on the
+// the block's: the same warp_sum, the same four partials added in the same order, the same v * gdn_base_safe_rsqrt(ss, eps) on the
 // same stored value. This version rereads h for both the reduction and the final store (16 tokens per round).
 __global__ void __launch_bounds__(128, 4) gdn_conv_l2_kernel(const float* __restrict__ hist,
                                                              const float* __restrict__ qkv,
@@ -97,7 +112,7 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_l2_kernel(const float* __rest
     for (int64_t t = t0; t < t1; ++t) {   // gdn_conv_tiled_kernel's loop, verbatim
         const float x = qkv[t * C + c];
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-        h[t * C + c] = s / (1.0f + __expf(-s));
+        h[t * C + c] = gdn_base_safe_silu(s);
         v0 = v1; v1 = v2; v2 = x;
     }
     if (blockIdx.x >= 2 * HK) return;   // v channels: no norm
@@ -118,7 +133,7 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_l2_kernel(const float* __rest
         __syncthreads();
         for (int j = 0; j < n; ++j) {
             const float ss = part[j][0] + part[j][1] + part[j][2] + part[j][3];
-            h[(tb + j) * C + c] = h[(tb + j) * C + c] * rsqrtf(ss + eps);
+            h[(tb + j) * C + c] = h[(tb + j) * C + c] * gdn_base_safe_rsqrt(ss, eps);
         }
         if (tb + 16 < t1) __syncthreads();
     }
@@ -149,7 +164,7 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_reg_l2_kernel(
         const float s01 = __fmaf_rn(v0, wf.x, __fmul_rn(v1, wf.y));
         const float s = __fmaf_rn(x, wf.w, __fmaf_rn(v2, wf.z, s01));
         v0 = v1; v1 = v2; v2 = x;
-        return s / (1.0f + __expf(-s));
+        return gdn_base_safe_silu(s);
     };
     if (blockIdx.x >= 2 * HK) {
         for (int64_t t = t0; t < t1; ++t) h[t * C + c] = silu(qkv[t * C + c]);
@@ -178,7 +193,7 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_reg_l2_kernel(
         for (int j = 0; j < strip; ++j) {
             if (tb + j >= t1) break;
             const float ss = part[b][j][0] + part[b][j][1] + part[b][j][2] + part[b][j][3];
-            h[(tb + j) * C + c] = val[j] * rsqrtf(ss + eps);
+            h[(tb + j) * C + c] = val[j] * gdn_base_safe_rsqrt(ss, eps);
         }
     }
 }
@@ -221,12 +236,12 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_w_kernel(const float* __restr
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float s = a0[i] * wr[i].x + a1[i] * wr[i].y + a2[i] * wr[i].z + xv[i] * wr[i].w;
-            o[i] = s / (1.0f + __expf(-s));
+            o[i] = gdn_base_safe_silu(s);
             sq = fmaf(o[i], o[i], sq);
         }
         if (norm) {
             sq = warp_sum(sq);
-            const float rn = rsqrtf(sq + eps);
+            const float rn = gdn_base_safe_rsqrt(sq, eps);
 #pragma unroll
             for (int i = 0; i < 4; ++i) o[i] *= rn;
         }
@@ -262,7 +277,7 @@ __global__ void __launch_bounds__(S, 4) gdn_l2_kernel(float* __restrict__ h, flo
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
     __syncthreads();
     const float ss = part[0] + part[1] + part[2] + part[3];
-    x[threadIdx.x] = v * rsqrtf(ss + eps);
+    x[threadIdx.x] = v * gdn_base_safe_rsqrt(ss, eps);
 }
 
 constexpr int RG = 4, RPG = S / RG;
@@ -298,7 +313,7 @@ __global__ void __launch_bounds__(S) gdn_rec_cols_warp_kernel(float* __restrict_
         float p2 = __shfl_sync(full, kv, (l & 7) + 16);
         float p3 = __shfl_sync(full, kv, (l & 7) + 24);
         const float kv_col = ((p0 + p1) + p2) + p3;
-        const float g = __expf(gate[t * HV + head]);
+        const float g = gdn_base_safe_exp(gate[t * HV + head]);
         const float delta = (ht[2 * HK * S + head * S + col] - g * kv_col) * beta[t * HV + head];
         float o = 0.0f;
 #pragma unroll
@@ -341,7 +356,7 @@ __global__ void __launch_bounds__(S * RG, 2) gdn_rec_kernel(float* __restrict__ 
         if (t > 0) __syncthreads();
         if (tid < S) { sq[tid] = ht[qh * S + tid]; sk[tid] = ht[HK * S + qh * S + tid]; }
         __syncthreads();
-        const float g = __expf(gate[t * HV + head]);
+        const float g = gdn_base_safe_exp(gate[t * HV + head]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
@@ -402,7 +417,7 @@ __global__ void __launch_bounds__(CB * RG, 4) gdn_rec_cols_kernel(float* __restr
         if (t > 0) __syncthreads();
         if (tid < S) { sq[tid] = ht[qh * S + tid]; sk[tid] = ht[HK * S + qh * S + tid]; }
         __syncthreads();
-        const float g = __expf(gate[t * HV + head]);
+        const float g = gdn_base_safe_exp(gate[t * HV + head]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
@@ -433,7 +448,7 @@ __global__ void __launch_bounds__(CB * RG, 4) gdn_rec_cols_pipe_kernel(float* __
                                                                        const float* __restrict__ beta,
                                                                        float* __restrict__ oc_out, int64_t T) {
     constexpr int NT = CB * RG, LPT = S / NT;   // threads, q/k rows loaded per thread
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))&& !defined(STRATA_HIP_GFX906)
     constexpr bool kWave32Readlane = (CB == 32 && RG == 4 && LPT == 1 && RPG == 32);
 #else
     constexpr bool kWave32Readlane = false;

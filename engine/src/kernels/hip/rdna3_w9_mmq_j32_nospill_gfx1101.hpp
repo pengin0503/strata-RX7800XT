@@ -32,6 +32,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include "rdna3_gfx1101_common.hpp"
 #include <type_traits>
 
 #if defined(__HIPCC__)
@@ -69,11 +70,7 @@ inline constexpr int kTargetLdsBytes = 0;
 //   - "0" -> disabled.
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_W9_MMQ_J32_NOSPILL");
-    if (v == nullptr || v[0] == '\0') {
-        return true;
-    }
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_W9_MMQ_J32_NOSPILL", true);
 }
 
 // ============================================================================
@@ -164,20 +161,7 @@ STRATA_W9_MMQ_HD int32_t rdna3_dot4_iu8(
     uint32_t u_packed,
     uint32_t s_packed,
     int32_t acc) noexcept {
-    int32_t res = acc;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("v_dot4_i32_iu8 %0, %1, %2, %3"
-                 : "=v"(res)
-                 : "v"(u_packed), "v"(s_packed), "v"(acc));
-#else
-    for (uint32_t k = 0u; k < 4u; ++k) {
-        const int32_t u = static_cast<int32_t>((u_packed >> (k * 8u)) & 0xFFu);
-        const int32_t s = static_cast<int32_t>(
-            static_cast<int8_t>((s_packed >> (k * 8u)) & 0xFFu));
-        res += u * s;
-    }
-#endif
-    return res;
+    return strata::rdna3::dot4_iu8(s_packed, u_packed, acc);
 }
 
 /// Exact signed int8x4 dot product lowered purely onto `v_dot4_i32_iu8`:
@@ -204,14 +188,7 @@ STRATA_W9_MMQ_HD void rdna3_dual_fmac_f32(
     float& acc1,
     float a1,
     float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("v_dual_fmac_f32 %0, %2, %3 :: v_dual_fmac_f32 %1, %4, %5"
-                 : "+v"(acc0), "+v"(acc1)
-                 : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
-#else
-    acc0 = (a0 * b0) + acc0;
-    acc1 = (a1 * b1) + acc1;
-#endif
+    strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
 // ============================================================================

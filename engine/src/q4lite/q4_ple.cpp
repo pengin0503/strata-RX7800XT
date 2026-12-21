@@ -1,5 +1,6 @@
 // src/q4lite/q4_ple.cpp - see include/strata/q4lite/q4_ple.hpp
 #include "strata/q4lite/q4_ple.hpp"
+#include "../kernels/cpu/ple_avx2_wired_bridge.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -147,6 +148,41 @@ void PleHash::rows(const int32_t* tok, int n, const int32_t* ctx, uint32_t* out)
             }
         }
     }
+}
+
+// Runtime-dispatched PLE gather/dequant entrypoints wired to ple_avx2_wired_bridge.hpp.
+// Uses AVX2+FMA software-prefetched kernels when compiled with __AVX2__ && __FMA__
+// (and STRATA_PLE_AVX2_GATHER != "0"), otherwise exact scalar fallback.
+bool ple_avx2_gather_enabled() noexcept {
+    namespace pb = strata::kernels::cpu::ple_bridge;
+    return pb::kHaveAvx2Fma && pb::ple_avx2_gather_enabled();
+}
+
+const char* ple_avx2_gather_backend_name() noexcept {
+    namespace pb = strata::kernels::cpu::ple_bridge;
+    return ple_avx2_gather_enabled() ? pb::kActiveBackendName : "scalar-fallback";
+}
+
+void ple_gather_dequant_q4_0(const uint8_t* embd_table,
+                             size_t row_bytes,
+                             const int32_t* token_ids,
+                             size_t num_tokens,
+                             size_t dim,
+                             const float* row_scales,
+                             float* out) noexcept {
+    strata::kernels::cpu::ple_bridge::ple_gather_dequant_q4_0(
+        embd_table, row_bytes, token_ids, num_tokens, dim, row_scales, out);
+}
+
+void ple_gather_dequant_iq4_nl(const uint8_t* embd_table,
+                               size_t row_bytes,
+                               const int32_t* token_ids,
+                               size_t num_tokens,
+                               size_t dim,
+                               const float* row_scales,
+                               float* out) noexcept {
+    strata::kernels::cpu::ple_bridge::ple_gather_dequant_iq4_nl(
+        embd_table, row_bytes, token_ids, num_tokens, dim, row_scales, out);
 }
 
 }  // namespace strata::q4lite

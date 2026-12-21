@@ -45,8 +45,8 @@ constexpr unsigned int kQsaWarpFullMask = 0xffffffffu;
 // Wave 24: RDNA3/RDNA4 (gfx11/gfx12) in-register Wave32 DPP (permlanex16 + row_xmask),
 // eliminating ds_bpermute LDS traffic in hot block-scorer and top-k warp reductions.
 // Excluded on gfx906 (Wave64 / STRATA_HIP_GFX906) and non-HIP (CUDA) builds.
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-#define STRATA_QSA_DPP_W32 1
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
+    #define STRATA_QSA_DPP_W32 1
 #else
 #define STRATA_QSA_DPP_W32 0
 #endif
@@ -199,7 +199,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
         const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
         float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
 d = qsa_warp_sum_f32(d);
-        score += d > 0.0f ? d : 0.0f;
+        score += (isfinite(d) && d > 0.0f) ? d : 0.0f;
     }
     if (lane == 0) {
         if (b == n_bid && n_kv % R != 0) score += 1e9f;

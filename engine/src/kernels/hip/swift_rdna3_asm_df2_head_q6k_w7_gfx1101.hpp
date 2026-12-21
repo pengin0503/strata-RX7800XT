@@ -37,6 +37,8 @@
 #include <cstdlib>
 #include <limits>
 
+#include "rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #define STRATA_W7_DF2_HD __host__ __device__ __forceinline__
@@ -84,16 +86,7 @@ inline bool env_enabled() noexcept {
 /// Extracts a bitfield of width `width` starting at `offset` from `src`.
 /// On gfx1101 device: issues `v_bfe_u32`.
 STRATA_W7_DF2_HD uint32_t rdna3_bfe_u32(uint32_t src, uint32_t offset, uint32_t width) noexcept {
-    uint32_t out = 0u;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("v_bfe_u32 %0, %1, %2, %3"
-                 : "=v"(out)
-                 : "v"(src), "v"(offset), "v"(width));
-#else
-    const uint32_t mask = (width >= 32u) ? 0xFFFFFFFFu : ((1u << width) - 1u);
-    out = (src >> (offset & 31u)) & mask;
-#endif
-    return out;
+    return strata::rdna3::bfe_u32(src, offset & 31u, width);
 }
 
 /// Computes `(a << shift) | b`.
@@ -161,20 +154,7 @@ STRATA_W7_DF2_HD int32_t rdna3_dot4_iu8(
     uint32_t u_packed,
     uint32_t s_packed,
     int32_t acc) noexcept {
-    int32_t res = acc;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("v_dot4_i32_iu8 %0, %1, %2, %3"
-                 : "=v"(res)
-                 : "v"(u_packed), "v"(s_packed), "v"(acc));
-#else
-    for (int k = 0; k < 4; ++k) {
-        const int32_t u = static_cast<int32_t>((u_packed >> (k * 8)) & 0xFFu);
-        const int32_t s = static_cast<int32_t>(
-            static_cast<int8_t>((s_packed >> (k * 8)) & 0xFFu));
-        res += u * s;
-    }
-#endif
-    return res;
+    return strata::rdna3::dot4_iu8(s_packed, u_packed, acc);
 }
 
 /// Exact Q6_K 4-element dot product using unsigned 6-bit weights `u6x4 in [0, 63]`
@@ -323,15 +303,7 @@ inline float swift_df2_head_q6k_block_dot_w7_host(
 STRATA_W7_DF2_HD void rdna3_vopd_dual_fmac_f32(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile(
-        "v_dual_fmac_f32 %0, %2, %3 :: v_dual_fmac_f32 %1, %4, %5"
-        : "+v"(acc0), "+v"(acc1)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
-#else
-    acc0 = std::fmaf(a0, b0, acc0);
-    acc1 = std::fmaf(a1, b1, acc1);
-#endif
+    strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
 /// Fast reciprocal square root via `v_rsq_f32` + 1 Newton-Raphson refinement

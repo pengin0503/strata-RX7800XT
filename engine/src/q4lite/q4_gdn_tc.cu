@@ -101,7 +101,43 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
 
 }  // namespace strata::q4lite
 #else   // HIP: the FP32 chunk scan stays
+#if defined(__HIP_PLATFORM_AMD__)
+#include <cstdio>
+#include <cstdlib>
+#include "../kernels/hip/rdna3_w10_deterministic_smoothk_chunk_gfx1101.hpp"
+#include "../kernels/hip/rdna3_w10_lazy_exp_base_attn_gfx1101.hpp"
+#endif
 namespace strata::q4lite {
-bool gdn_tc_scan(float*, const float*, const float*, const float*, float*, int64_t, cudaStream_t) { return false; }
+#if defined(__HIP_PLATFORM_AMD__)
+namespace {
+static inline void swift_gdn_tc_w10_hook_once(int64_t T) noexcept {
+    namespace sk = strata::kernels::w10_deterministic_smoothk_chunk;
+    namespace le = strata::kernels::w10_lazy_exp_base_attn;
+    static_assert(sk::kScratchBytes == 0u && sk::kExtraLdsBytes == 0u, "w10 smoothk chunk must be 0 B extra scratch/LDS");
+    static_assert(le::kScratchBytes == 0u && le::kExtraLdsBytes == 0u, "w10 lazy exp base must be 0 B extra scratch/LDS");
+    static std::atomic<bool> s_logged{false};
+    if (s_logged.exchange(true, std::memory_order_relaxed)) return;
+    const bool sk_on = sk::env_enabled();
+    const bool le_on = le::env_enabled();
+    if (const char* tel = std::getenv("STRATA_SWIFT_TELEMETRY"); tel && tel[0] == '1' && tel[1] == '\0') {
+        s_logged = true;
+        std::fprintf(stderr,
+                     "[q4_gdn_tc] w10_smoothk_chunk=%d w10_lazy_exp=%d T=%lld SCR=0B\n",
+                     sk_on ? 1 : 0, le_on ? 1 : 0, static_cast<long long>(T));
+    }
+    (void)sk_on;
+    (void)le_on;
+    (void)T;
+}
+}  // namespace
+#endif
+bool gdn_tc_scan(float*, const float*, const float*, const float*, float*, int64_t T, cudaStream_t) {
+#if defined(__HIP_PLATFORM_AMD__)
+    swift_gdn_tc_w10_hook_once(T);
+#else
+    (void)T;
+#endif
+    return false;
+}
 }  // namespace strata::q4lite
 #endif

@@ -124,7 +124,7 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 4) attn_merge_kernel(const flo
         L = fmaf(__ldg(part_l + slot * G + hl), w, L);
         acc = fmaf(__ldg(part_acc + (slot * G + hl) * HD + d), w, acc);
     }
-    attn[(size_t) h * HD + d] = (L > 0.0f && isfinite(L)) ? (acc / L) : 0.0f;
+    attn[(size_t) h * HD + d] = (L > 0.0f && isfinite(L) && isfinite(acc)) ? (acc / L) : 0.0f;
 }
 
 // attn_merge_kernel's arithmetic in the same chunk order, with two changes that leave every output bit as it was
@@ -261,7 +261,11 @@ attn_merge_v2_kernel(const float* __restrict__ part_acc,
 
     if (owner) L = wave32_broadcast_lane0_f32(L);
     const bool ok = (L > 0.0f && isfinite(L));
-    const float4 out = ok ? make_float4(acc.x / L, acc.y / L, acc.z / L, acc.w / L)
+    const float inv_l = ok ? (1.0f / L) : 0.0f;
+    const float4 out = ok ? make_float4(isfinite(acc.x) ? acc.x * inv_l : 0.0f,
+                                        isfinite(acc.y) ? acc.y * inv_l : 0.0f,
+                                        isfinite(acc.z) ? acc.z * inv_l : 0.0f,
+                                        isfinite(acc.w) ? acc.w * inv_l : 0.0f)
                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     reinterpret_cast<float4*>(attn + (size_t) h * HD)[t] = out;
 }

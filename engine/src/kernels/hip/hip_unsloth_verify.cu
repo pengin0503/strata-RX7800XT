@@ -24,6 +24,12 @@
 #include <random>
 #include <vector>
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "gfx1101_fused_gdp_verify_dedup.cuh"
+#include "gfx1101_spec_verify_smallbatch.cuh"
+#include "gfx1101_spec_verify_smallbatch_sampler.cuh"
+#endif
+
 using namespace strata::kernels::hip_unsloth;
 
 namespace {
@@ -438,6 +444,36 @@ float bench_ms(Fn&& fn, int warmup = 5, int iters = 30) {
     return avg > 1e-6f ? avg : 1e-6f;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+static_assert(strata::hip_gfx1101::kWaveSize == 32 &&
+                  strata::hip_gfx1101::kKernelScratchBytes == 0u,
+              "gfx1101_fused_gdp_verify_dedup must preserve Wave32 and SCR=0 B");
+
+inline uint32_t verify_gfx1101_s11p29_contracts() noexcept {
+    uint32_t mask = 0u;
+    if (strata::hip_gfx1101::gdp_fused_stride(1) > 0) {
+        const int32_t topk[2 * strata::hip_gfx1101::kMaxExpertsPerToken] = {
+            0, 1, 2, 3, 4, 5, 6, 7,
+            0, 1, 4, 5, 8, 9, 10, 11,
+        };
+        strata::hip_gfx1101::VerifyExpertDedupPlan plan{};
+        if (strata::hip_gfx1101::build_verify_expert_dedup_plan_k8(topk, 2, plan)) {
+            mask |= (1u << 0);
+        }
+    }
+    const auto g = strata::kernels::hip_gfx1101_verify::check_guardrails(0.0f);
+    (void) g;
+    if (strata::kernels::hip_gfx1101_verify::smallbatch_verify_enabled(0.0f)) mask |= (1u << 1);
+    if (strata::kernels::hip_gfx1101_verify::swift_tree_spec_enabled() &&
+        strata::kernels::hip_gfx1101_verify::swift_tree_max_nodes(16) > 0) {
+        mask |= (1u << 2);
+    }
+    // Reference sampler launcher symbol from gfx1101_spec_verify_smallbatch_sampler.cuh
+    (void) &strata::kernels::hip_gfx1101_verify::launch_verify_rejection_sampler;
+    return mask;
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -449,6 +485,10 @@ int main() {
     std::printf("Device %d: %s | gcnArchName: %s | CUs: %d | WMMA=%d | EXP8_AUTO=%d\n\n",
                 dev, prop.name, prop.gcnArchName, prop.multiProcessorCount,
                 hip_wmma_device_available() ? 1 : 0, hip_exp8_auto_enabled(dev) ? 1 : 0);
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint32_t s11p29_verify_mask = verify_gfx1101_s11p29_contracts();
+    std::printf("[CONTRACT] gfx1101 s11p29 verify mask=0x%x (SCR=0 B)\n\n", s11p29_verify_mask);
+#endif
 
     int failures = 0;
     std::mt19937 rng(42);

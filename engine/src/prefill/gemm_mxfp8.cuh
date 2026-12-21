@@ -98,7 +98,15 @@ __global__ void __launch_bounds__(256) quant_16_to_mxfp8_kernel(const uint16_t* 
 
     float amax = fabsf(v);
 #pragma unroll
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__GFX11__) || defined(__gfx1101__)) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(amax), __float_as_int(amax), 0x76543210u, 0xfedcba98u, false, false)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(amax), __float_as_int(amax), 0x168, 0xF, 0xF, false)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(amax), __float_as_int(amax), 0x164, 0xF, 0xF, false)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(amax), __float_as_int(amax), 0x162, 0xF, 0xF, false)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(amax), __float_as_int(amax), 0x161, 0xF, 0xF, false)));
+#else
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#endif
 
     uint8_t ue8m0 = 1u;
     float inv = 0.0f;

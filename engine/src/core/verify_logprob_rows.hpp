@@ -13,24 +13,32 @@ namespace strata::core::detail {
 struct LogprobSums { double sum = 0.0, without = 0.0; };
 
 inline LogprobSums logprob_ordered_sums(const float* row, int64_t vocab, double maxv, int64_t omit) {
+    // Wave s11p33: Neumaier compensated FP64 summation eliminates O(V*eps) drift across 248k-262k vocab.
+    auto neumaier = [](double& sum, double& comp, double v) noexcept {
+        const double t = sum + v;
+        comp += (std::fabs(sum) >= std::fabs(v)) ? ((sum - t) + v) : ((v - t) + sum);
+        sum = t;
+    };
     LogprobSums r;
+    double sum_c = 0.0, without_c = 0.0;
     if (omit < 0) {
-        for (int64_t i = 0; i < vocab; ++i) r.sum += std::exp(double(row[i]) - maxv);
+        for (int64_t i = 0; i < vocab; ++i) neumaier(r.sum, sum_c, std::exp(double(row[i]) - maxv));
+        r.sum += sum_c;
         return r;
     }
-    // Both streams add the same terms as before in ascending token-ID
-    // order. Split around the only masked token, not around SIMD blocks.
     for (int64_t i = 0; i < omit; ++i) {
         const double e = std::exp(double(row[i]) - maxv);
-        r.sum += e;
-        r.without += e;
+        neumaier(r.sum, sum_c, e);
+        neumaier(r.without, without_c, e);
     }
-    r.sum += std::exp(double(row[omit]) - maxv);
+    neumaier(r.sum, sum_c, std::exp(double(row[omit]) - maxv));
     for (int64_t i = omit + 1; i < vocab; ++i) {
         const double e = std::exp(double(row[i]) - maxv);
-        r.sum += e;
-        r.without += e;
+        neumaier(r.sum, sum_c, e);
+        neumaier(r.without, without_c, e);
     }
+    r.sum += sum_c;
+    r.without += without_c;
     return r;
 }
 
@@ -73,9 +81,26 @@ inline bool write_logprob_rows(const float* logits, int64_t vocab, const int32_t
         const int32_t tgt = targets[t];
         if (tgt < 0 || tgt >= vocab) continue;
         int64_t top = 0;
-        for (int64_t v = 1; v < vocab; ++v)
-            if (row[v] > row[top]) top = v;
-        const double maxv = row[top];
+        float top_val = row[0];
+        // Wave s11p38: fast-fail NaN/+Inf anywhere in the row during the max scan.
+        bool row_bad = std::isnan(top_val) || (std::isinf(top_val) && top_val > 0.0f);
+        for (int64_t v = 1; v < vocab && !row_bad; ++v) {
+            const float rv = row[v];
+            if (std::isnan(rv) || (std::isinf(rv) && rv > 0.0f)) {
+                row_bad = true;
+                break;
+            }
+            if (rv > top_val) {
+                top = v;
+                top_val = rv;
+            }
+        }
+        const double maxv = row_bad ? static_cast<double>(NAN) : static_cast<double>(top_val);
+        // Wave s11p34: fail fast on non-finite maxv before launching 262k std::exp calls.
+        if (!std::isfinite(maxv)) {
+            err = "window_logprobs: invalid logits at position " + std::to_string(pos0 + t);
+            return false;
+        }
         const bool masked_score = has_extra && tgt != extra_id;
         const auto sums = logprob_ordered_sums(row, vocab, maxv, masked_score ? extra_id : -1);
         const double sum = sums.sum;
@@ -92,16 +117,30 @@ inline bool write_logprob_rows(const float* logits, int64_t vocab, const int32_t
         if (masked_score) {
             double sum_without = sums.without;
             double pivot = maxv;
-            if (sum_without < (std::numeric_limits<double>::min)()) {
+            // Wave s11p33: widen recenter trigger to 1e-16 so masked distributions keep full mantissa precision.
+            if (sum_without < 1.0e-16) {
                 // An overwhelmingly likely extra token can underflow every
                 // other exponential. Recenter the masked distribution only then.
                 pivot = -std::numeric_limits<double>::infinity();
                 for (int64_t v = 0; v < vocab; ++v)
                     if (v != extra_id) pivot = (std::max)(pivot, (double) row[v]);
                 if (std::isfinite(pivot)) {
-                    sum_without = 0.0;
-                    for (int64_t v = 0; v < vocab; ++v)
-                        if (v != extra_id) sum_without += std::exp((double) row[v] - pivot);
+                    // Wave s11p34: Neumaier compensated FP64 summation on recentered masked row.
+                    double s_acc = 0.0;
+                    double s_comp = 0.0;
+                    for (int64_t v = 0; v < vocab; ++v) {
+                        if (v != extra_id) {
+                            const double term = std::exp((double) row[v] - pivot);
+                            const double t_sum = s_acc + term;
+                            if (std::fabs(s_acc) >= std::fabs(term)) {
+                                s_comp += (s_acc - t_sum) + term;
+                            } else {
+                                s_comp += (term - t_sum) + s_acc;
+                            }
+                            s_acc = t_sum;
+                        }
+                    }
+                    sum_without = s_acc + s_comp;
                 }
             }
             if (sum_without > 0.0) without = ((double) row[tgt] - pivot) - std::log(sum_without);

@@ -30,6 +30,8 @@
 //       #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
 #pragma once
 
+#include "../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -70,8 +72,7 @@ inline constexpr bool env_disabled_value(const char* env) noexcept {
 
 /// Aggressive default-ON switch: STRATA_SWIFT_ASM_HEAD2BIT_W6 (default 1; exact "0" disables).
 inline bool swift_asm_head2bit_w6_enabled() noexcept {
-    const char* env = std::getenv("STRATA_SWIFT_ASM_HEAD2BIT_W6");
-    return !env_disabled_value(env);
+    const char* v = std::getenv("STRATA_SWIFT_ASM_HEAD2BIT_W6"); return !(v && v[0] == '0' && v[1] == '\0');
 }
 
 inline constexpr bool is_supported_screen_k(int k) noexcept {
@@ -122,21 +123,7 @@ STRATA_SWIFT_W6_INLINE int32_t rdna3_dot4_i32_iu8(
     uint32_t src_i8x4,
     uint32_t src_u8x4,
     int32_t acc) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("v_dot4_i32_iu8 %0, %1, %2, %0"
-                 : "+v"(acc)
-                 : "v"(src_i8x4), "v"(src_u8x4));
-    return acc;
-#else
-    int32_t sum = acc;
-    for (uint32_t k = 0u; k < 4u; ++k) {
-        const uint32_t shift = k * 8u;
-        const int32_t a = static_cast<int32_t>(static_cast<int8_t>((src_i8x4 >> shift) & 0xFFu));
-        const int32_t b = static_cast<int32_t>(static_cast<uint8_t>((src_u8x4 >> shift) & 0xFFu));
-        sum += a * b;
-    }
-    return sum;
-#endif
+    return strata::rdna3::dot4_iu8(src_i8x4, src_u8x4, acc);
 }
 
 /// Unpacks 16 x 2-bit weights from a single uint32_t and accumulates 16 MACs

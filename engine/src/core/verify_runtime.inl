@@ -260,6 +260,13 @@ bool Verifier::commit(int n_keep, std::string& err) {
 #if defined(STRATA_GPU_METAL)
     return strata::metal_engine::window_commit(metal_, n_keep, err);
 #endif
+    if (strata::kernels::KvDiskRegistry::instance().active_count() > 0) {
+        if (auto backing = strata::kernels::KvDiskRegistry::instance().find_session(ss_);
+            backing != nullptr && backing->has_error()) {
+            err = "verify: kv_disk failed (" + backing->last_error() + "); the window is discarded; restart the engine";
+            return false;
+        }
+    }
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
 #if defined(STRATA_MIXED_SPLIT)
@@ -365,6 +372,14 @@ bool Verifier::commit(int n_keep, std::string& err) {
     }
     if (ple_stage())   // stages that share one session must advance it once
         advance_verify_ple_history(ss_->ple_prev, last_tokens_, n_keep);
+    if (next_ == nullptr && strata::kernels::KvDiskRegistry::instance().active_count() > 0) {
+        if (auto backing = strata::kernels::KvDiskRegistry::instance().find_session(ss_)) {
+            const int64_t committed_blocks = (last_pos0_ + n_keep) / qsa_shapes(*g_).page_size;
+            if (!backing->flush_all_layers(committed_blocks, strata::kernels::kKvDiskDecodeFlushBatch, err)) {
+                return false;
+            }
+        }
+    }
     ms_commit += ms_since(t0);
 #if defined(STRATA_MIXED_SPLIT)
     if (front_step.active()) {

@@ -25,6 +25,7 @@
 // ============================================================================
 
 #include "glimmer_global_q8_w3_gfx1101.hpp"
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
 
 #include <algorithm>
 #include <array>
@@ -81,9 +82,7 @@ static_assert(kQ8SplitKKvFp8W4 == 0, "STRATA_KV_FP8 must remain 0");
 
 // --- Opt-in Runtime Flag (default 0) ----------------------------------------
 inline bool is_global_q8_w4_enabled() {
-  const char* env = std::getenv("STRATA_GLIMMER_GLOBAL_Q8_W4");
-  if (env == nullptr || env[0] == '\0') return false;
-  return env[0] == '1';
+  return strata::rdna3::env_enabled("STRATA_GLIMMER_GLOBAL_Q8_W4", false);
 }
 
 // --- Adaptive Split-K Selector (SK in {1, 4, 8, 16}, zero hipMalloc) --------

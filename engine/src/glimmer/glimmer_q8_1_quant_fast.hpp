@@ -93,7 +93,7 @@ inline void write_le_u16(uint8_t* p, uint16_t v) noexcept {
     if (mant == 0U) {
       return 0.0f;
     }
-    const float val = std::ldexp(static_cast<float>(mant), -24);
+    const float val = static_cast<float>(mant) * (1.0f / 16777216.0f);
     return (sign != 0U) ? -val : val;
   }
   const uint32_t f32_bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
@@ -184,13 +184,17 @@ inline void quantize_block_q8_1_scalar(const float* src, uint8_t* dst_blk) noexc
   int8_t qs[kBlockSize];
   for (size_t j = 0U; j < kBlockSize; ++j) {
     const float scaled = clean[j] * inv_d;
-    const int32_t q_raw = static_cast<int32_t>(std::lround(scaled));
-    const int32_t q_clamped = std::clamp(q_raw, -127, 127);
+    // Wave s11p33/s11p39: Clamp in float BEFORE int32_t cast to prevent UB/sign-flip on outliers,
+    // matching AVX2 _mm256_cvtps_epi32 bit-for-bit on exact .5 ties.
+    const float rounded = std::clamp(std::nearbyint(scaled), -127.0f, 127.0f);
+    const int32_t q_clamped = std::isfinite(rounded) ? static_cast<int32_t>(rounded) : 0;
     qs[j] = static_cast<int8_t>(q_clamped);
     sum_qs += q_clamped;
   }
 
-  const float s = d_q * static_cast<float>(sum_qs);
+  const float s = static_cast<float>(std::clamp(
+      static_cast<double>(d_q) * static_cast<double>(sum_qs),
+      -static_cast<double>(kFp16Max), static_cast<double>(kFp16Max)));
   const uint16_t s_bits = fp32_to_fp16_rne_safe(s);
 
   write_le_u16(dst_blk, d_bits);
@@ -254,15 +258,15 @@ inline void quantize_block_q8_1_avx2(const float* src, uint8_t* dst_blk) noexcep
   s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
   const int32_t sum_qs = _mm_cvtsi128_si32(s128);
 
-  // Pack 4x8 int32 -> 32 int8 (order-preserving across 128-bit lanes).
+  // Wave s11p34: Pack 4x8 int32 -> 32 int8 using 1x vpermd instead of 3x vpermq.
   const __m256i p01 = _mm256_packs_epi32(q0, q1);
   const __m256i p23 = _mm256_packs_epi32(q2, q3);
-  const __m256i perm01 = _mm256_permute4x64_epi64(p01, _MM_SHUFFLE(3, 1, 2, 0));
-  const __m256i perm23 = _mm256_permute4x64_epi64(p23, _MM_SHUFFLE(3, 1, 2, 0));
-  const __m256i packed = _mm256_permute4x64_epi64(_mm256_packs_epi16(perm01, perm23),
-                                                  _MM_SHUFFLE(3, 1, 2, 0));
+  const __m256i packed = _mm256_permutevar8x32_epi32(
+      _mm256_packs_epi16(p01, p23), _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
 
-  const float s = d_q * static_cast<float>(sum_qs);
+  const float s = static_cast<float>(std::clamp(
+      static_cast<double>(d_q) * static_cast<double>(sum_qs),
+      -static_cast<double>(kFp16Max), static_cast<double>(kFp16Max)));
   const uint16_t s_bits = fp32_to_fp16_rne_safe(s);
 
   write_le_u16(dst_blk, d_bits);
@@ -446,7 +450,10 @@ struct Q8_1ErrorMetrics {
     for (size_t j = 0U; j < kBlockSize; ++j) {
       sum_qs += static_cast<int32_t>(qs[j]);
     }
-    const uint16_t expected_s_bits = fp32_to_fp16_rne_safe(d * static_cast<float>(sum_qs));
+    const float expected_s = static_cast<float>(std::clamp(
+        static_cast<double>(d) * static_cast<double>(sum_qs),
+        -static_cast<double>(kFp16Max), static_cast<double>(kFp16Max)));
+    const uint16_t expected_s_bits = fp32_to_fp16_rne_safe(expected_s);
     if (s_bits != expected_s_bits) {
       return false;
     }
@@ -479,8 +486,9 @@ struct Q8_1ErrorMetrics {
     sum_sq += v * v;
   }
   const double mean_sq = sum_sq / static_cast<double>(n);
-  const float inv_rms = static_cast<float>(
-      1.0 / std::sqrt(mean_sq + static_cast<double>(safe_eps)));
+  // Wave s11p39: Guard denom == 0 (when eps == 0 and input is all zeros) to avoid +Inf/NaN.
+  const double denom = mean_sq + static_cast<double>(safe_eps);
+  const float inv_rms = (denom > 0.0) ? static_cast<float>(1.0 / std::sqrt(denom)) : 0.0f;
 
   alignas(32) float buf[kBlockSize];
   const float* w_ptr = w_norm.data();

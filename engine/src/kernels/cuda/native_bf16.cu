@@ -59,7 +59,7 @@ constexpr unsigned int kMmvfWarpMask = 0xffffffffu;
 
 // Dual-backend Wave32 butterfly reduction: RDNA3/4 DPP on HIP (gfx1101), __shfl_xor_sync on CUDA (sm_86+).
 __device__ __forceinline__ float mmvf_warp_sum(float value) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     value += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(value), __float_as_int(value), 0x76543210u, 0xfedcba98u, false, false));
     value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x168, 0xf, 0xf, true));
     value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x164, 0xf, 0xf, true));

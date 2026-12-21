@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "rdna3_gfx1101_common.hpp"
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
@@ -59,9 +60,7 @@ inline constexpr bool kGroupQHeadsOnRdna3 = false;
 //   - "0" -> disabled (falls back to naive GELU / hardware division).
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_W9_GELU_ERFC_FASTMOD");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_W9_GELU_ERFC_FASTMOD", true);
 }
 
 // ============================================================================

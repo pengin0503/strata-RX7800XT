@@ -227,7 +227,20 @@ class IVisionEncoderBackend {
       strata::core::VisionOut& out,
       VisionDispatchStats& stats,
       std::string* err = nullptr) = 0;
+
+  // Wave s11p39: Dynamic runtime Vision RAM offload hooks (RX 7800 XT 16 GB).
+  // When text-only / idle, GPU-resident mmproj (~1.55 GiB Q4) can be evicted to host RAM
+  // and reloaded on demand before the next image turn.
+  [[nodiscard]] virtual bool is_gpu_resident() const noexcept { return false; }
+  [[nodiscard]] virtual uint64_t resident_vram_bytes() const noexcept { return 0ULL; }
+  [[nodiscard]] virtual bool evict_to_host_ram(std::string* /*err*/) noexcept { return false; }
+  [[nodiscard]] virtual bool reload_to_device(std::string* /*err*/) noexcept { return false; }
 };
+
+[[nodiscard]] inline bool vision_dynamic_offload_enabled() noexcept {
+  const char* v = std::getenv("STRATA_GLIMMER_VISION_DYNAMIC_OFFLOAD");
+  return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+}
 
 class SyntheticCpuVisionBackend final : public IVisionEncoderBackend {
  public:
@@ -470,8 +483,15 @@ class GlimmerVisionPipeline {
 
     const auto audit = guard::audit_glimmer_runtime(ain, mall);
     rep.vram_guard_ok = audit.ok;
+    // Wave s11p39: Only add mmproj_weight_bytes back when the planner actually charged it to GPU VRAM.
+    const uint64_t pre_mmproj_margin =
+        (plan.resolved_vision == mem::Residency::kGpuVram)
+            ? (plan.vram_margin <= std::numeric_limits<uint64_t>::max() - cfg_.mmproj_weight_bytes
+                   ? plan.vram_margin + cfg_.mmproj_weight_bytes
+                   : std::numeric_limits<uint64_t>::max())
+            : plan.vram_margin;
     const vision::VisionMode guard_mode = vision::resolve_vision_mode(
-        cli_mode, plan.vram_margin + cfg_.mmproj_weight_bytes, cfg_,
+        cli_mode, pre_mmproj_margin, cfg_,
         limits_.vram_safety_floor_bytes);
 
     if (audit.ok && guard_mode == vision::VisionMode::kGpu) {
@@ -639,9 +659,44 @@ class GlimmerVisionPipeline {
     return VisionPipelineStatus::kOk;
   }
 
+  // Wave s11p39: Evict idle GPU Vision weights to host RAM during text-only turns.
+  [[nodiscard]] uint64_t evict_if_idle(IVisionEncoderBackend* gpu_backend,
+                                       std::string* err = nullptr) noexcept {
+    if (gpu_backend == nullptr || !vision_dynamic_offload_enabled()) return 0ULL;
+    if (!gpu_backend->is_gpu_resident()) return 0ULL;
+    const uint64_t freed = gpu_backend->resident_vram_bytes();
+    if (gpu_backend->evict_to_host_ram(err)) {
+      evicted_to_ram_ = true;
+      evicted_bytes_last_ = freed;
+      ++dynamic_evict_count_;
+      return freed;
+    }
+    return 0ULL;
+  }
+
+  // Wave s11p39: Reload evicted Vision weights back to GPU before an image turn.
+  [[nodiscard]] bool ensure_loaded_for_image_turn(IVisionEncoderBackend* gpu_backend,
+                                                  std::string* err = nullptr) noexcept {
+    if (gpu_backend == nullptr || active_mode_ != vision::VisionMode::kGpu) return false;
+    if (gpu_backend->is_gpu_resident()) {
+      evicted_to_ram_ = false;
+      return true;
+    }
+    if (!evicted_to_ram_) return true;
+    if (gpu_backend->reload_to_device(err)) {
+      evicted_to_ram_ = false;
+      ++dynamic_reload_count_;
+      return true;
+    }
+    return false;
+  }
+
   [[nodiscard]] vision::VisionMode active_mode() const noexcept { return active_mode_; }
   [[nodiscard]] const vision::PerceptionConfig& config() const noexcept { return cfg_; }
   [[nodiscard]] const VisionDispatchStats& stats() const noexcept { return stats_; }
+  [[nodiscard]] bool is_evicted_to_ram() const noexcept { return evicted_to_ram_; }
+  [[nodiscard]] uint64_t dynamic_evict_count() const noexcept { return dynamic_evict_count_; }
+  [[nodiscard]] uint64_t dynamic_reload_count() const noexcept { return dynamic_reload_count_; }
 
  private:
   vision::PerceptionConfig cfg_{};
@@ -649,6 +704,10 @@ class GlimmerVisionPipeline {
   vision::VisionMode active_mode_ = vision::VisionMode::kCpuOffload;
   SyntheticCpuVisionBackend cpu_backend_{};
   VisionDispatchStats stats_{};
+  bool evicted_to_ram_ = false;
+  uint64_t evicted_bytes_last_ = 0ULL;
+  uint64_t dynamic_evict_count_ = 0ULL;
+  uint64_t dynamic_reload_count_ = 0ULL;
 };
 
 }  // namespace strata::glimmer::vision_pipeline

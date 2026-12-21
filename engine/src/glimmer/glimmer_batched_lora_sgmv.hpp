@@ -22,6 +22,9 @@
 
 #include "glimmer_config.hpp"
 #include "glimmer_lora_adapter.hpp"
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 #include <array>
 #include <cmath>
@@ -148,6 +151,190 @@ namespace detail {
   return sanitize_f32(lora::read_lora_elem(base, row, col, cols, dt), sanitized_count);
 }
 
+#if defined(__AVX2__) && defined(__FMA__)
+// Wave s11p37: specialized FP32 & Q8_0 AVX2/FMA shrink/expand kernels eliminating per-element switch(dt).
+[[nodiscard]] inline float dot_fp32_avx2(const float* xm,
+                                         const uint8_t* a_row_bytes,
+                                         uint32_t in_dim,
+                                         uint32_t& san) noexcept {
+  const __m256 v_exp_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000));
+  __m256 acc = _mm256_setzero_ps();
+  uint32_t i = 0;
+  for (; i + 8U <= in_dim; i += 8U) {
+    const __m256 vx = _mm256_loadu_ps(xm + i);
+    alignas(32) float a_tmp[8];
+    std::memcpy(a_tmp, a_row_bytes + static_cast<std::size_t>(i) * sizeof(float), sizeof(a_tmp));
+    const __m256 va = _mm256_load_ps(a_tmp);
+    const __m256 mx = _mm256_cmp_ps(_mm256_and_ps(vx, v_exp_mask), v_exp_mask, _CMP_EQ_OQ);
+    const __m256 ma = _mm256_cmp_ps(_mm256_and_ps(va, v_exp_mask), v_exp_mask, _CMP_EQ_OQ);
+    const int bmx = _mm256_movemask_ps(mx);
+    const int bma = _mm256_movemask_ps(ma);
+    if (__builtin_expect((bmx | bma) != 0, 0)) {
+      san += static_cast<uint32_t>(__builtin_popcount(static_cast<unsigned>(bmx)) +
+                                   __builtin_popcount(static_cast<unsigned>(bma)));
+      acc = _mm256_fmadd_ps(_mm256_andnot_ps(mx, vx), _mm256_andnot_ps(ma, va), acc);
+    } else {
+      acc = _mm256_fmadd_ps(vx, va, acc);
+    }
+  }
+  __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+  float sum = _mm_cvtss_f32(s);
+  for (; i < in_dim; ++i) {
+    float av = 0.0f;
+    std::memcpy(&av, a_row_bytes + static_cast<std::size_t>(i) * sizeof(float), sizeof(float));
+    sum += sanitize_f32(xm[i], san) * sanitize_f32(av, san);
+  }
+  return sanitize_f32(sum, san);
+}
+
+inline void expand_fp32_avx2(const float* zm, const uint8_t* b_ptr, float* ym,
+                             uint32_t out_dim, uint32_t rank,
+                             float eff_scale, uint32_t& san) noexcept {
+  const __m256 v_exp_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000));
+  for (uint32_t o = 0; o < out_dim; ++o) {
+    const uint8_t* br = b_ptr + static_cast<std::size_t>(o) * rank * sizeof(float);
+    __m256 acc = _mm256_setzero_ps();
+    uint32_t r = 0;
+    for (; r + 8U <= rank; r += 8U) {
+      const __m256 vz = _mm256_loadu_ps(zm + r);
+      alignas(32) float b_tmp[8];
+      std::memcpy(b_tmp, br + static_cast<std::size_t>(r) * sizeof(float), sizeof(b_tmp));
+      const __m256 vb = _mm256_load_ps(b_tmp);
+      const __m256 mb = _mm256_cmp_ps(_mm256_and_ps(vb, v_exp_mask), v_exp_mask, _CMP_EQ_OQ);
+      const int bmb = _mm256_movemask_ps(mb);
+      if (__builtin_expect(bmb != 0, 0)) {
+        san += static_cast<uint32_t>(__builtin_popcount(static_cast<unsigned>(bmb)));
+        acc = _mm256_fmadd_ps(vz, _mm256_andnot_ps(mb, vb), acc);
+      } else {
+        acc = _mm256_fmadd_ps(vz, vb, acc);
+      }
+    }
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    float sum = _mm_cvtss_f32(s);
+    for (; r < rank; ++r) {
+      float bv = 0.0f;
+      std::memcpy(&bv, br + static_cast<std::size_t>(r) * sizeof(float), sizeof(float));
+      sum += zm[r] * sanitize_f32(bv, san);
+    }
+    const float delta = sanitize_f32(eff_scale * sum, san);
+    const float updated = ym[o] + delta;
+    ym[o] = std::isfinite(updated) ? updated : sanitize_f32(updated, san);
+  }
+}
+
+#if defined(__F16C__)
+[[nodiscard]] inline float dot_q8_0_avx2(const float* xm,
+                                         const uint8_t* a_row,
+                                         uint32_t in_dim,
+                                         uint32_t& san) noexcept {
+  const __m256 v_exp_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000));
+  const std::size_t n_blocks = (in_dim + lora::kQ8_0BlockElems - 1U) / lora::kQ8_0BlockElems;
+  __m256 acc = _mm256_setzero_ps();
+  for (std::size_t b = 0; b < n_blocks; ++b) {
+    const uint8_t* bp = a_row + b * lora::kQ8_0BlockBytes;
+    uint16_t d_bits = 0U;
+    std::memcpy(&d_bits, bp, sizeof(uint16_t));
+    const float d = _cvtsh_ss(d_bits);
+    const std::size_t base = b * lora::kQ8_0BlockElems;
+    const std::size_t rem = std::min<std::size_t>(lora::kQ8_0BlockElems, in_dim - base);
+    if (__builtin_expect(!std::isfinite(d), 0)) {
+      for (std::size_t j = 0; j < rem; ++j) {
+        (void)sanitize_f32(xm[base + j], san);
+        (void)sanitize_f32(static_cast<float>(static_cast<int8_t>(bp[2 + j])) * d, san);
+      }
+      continue;
+    }
+    const __m256 vd = _mm256_set1_ps(d);
+    if (__builtin_expect(rem == 32U, 1)) {
+      const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+      const float* xp = xm + base;
+      for (std::size_t k = 0; k < 32U; k += 8U) {
+        const __m256 qf = _mm256_mul_ps(
+            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+                _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + k)))),
+            vd);
+        const __m256 vx = _mm256_loadu_ps(xp + k);
+        const __m256 mx = _mm256_cmp_ps(_mm256_and_ps(vx, v_exp_mask), v_exp_mask, _CMP_EQ_OQ);
+        const int bmx = _mm256_movemask_ps(mx);
+        if (__builtin_expect(bmx != 0, 0)) {
+          san += static_cast<uint32_t>(__builtin_popcount(static_cast<unsigned>(bmx)));
+          acc = _mm256_fmadd_ps(_mm256_andnot_ps(mx, vx), qf, acc);
+        } else {
+          acc = _mm256_fmadd_ps(vx, qf, acc);
+        }
+      }
+    } else {
+      float sub = 0.0f;
+      for (std::size_t j = 0; j < rem; ++j) {
+        sub += sanitize_f32(xm[base + j], san) *
+               sanitize_f32(static_cast<float>(static_cast<int8_t>(bp[2 + j])) * d, san);
+      }
+      acc = _mm256_add_ps(acc, _mm256_set_ps(0, 0, 0, 0, 0, 0, 0, sub));
+    }
+  }
+  const __m128 lo = _mm256_castps256_ps128(acc);
+  const __m128 hi = _mm256_extractf128_ps(acc, 1);
+  __m128 s = _mm_add_ps(lo, hi);
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+  return sanitize_f32(_mm_cvtss_f32(s), san);
+}
+
+inline void expand_q8_0_avx2(const float* zm, const uint8_t* b_ptr, float* ym,
+                             uint32_t out_dim, uint32_t rank,
+                             float eff_scale, uint32_t& san) noexcept {
+  const std::size_t blocks_per_row = (out_dim + lora::kQ8_0BlockElems - 1U) / lora::kQ8_0BlockElems;
+  alignas(32) float acc_blk[32];
+  for (std::size_t b = 0; b < blocks_per_row; ++b) {
+    const std::size_t base = b * lora::kQ8_0BlockElems;
+    const std::size_t rem = std::min<std::size_t>(lora::kQ8_0BlockElems, out_dim - base);
+    if (__builtin_expect(rem == 32U, 1)) {
+      __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+      __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+      for (uint32_t r = 0; r < rank; ++r) {
+        const uint8_t* bp = b_ptr + (static_cast<std::size_t>(r) * blocks_per_row + b) * lora::kQ8_0BlockBytes;
+        uint16_t d_bits = 0U;
+        std::memcpy(&d_bits, bp, sizeof(uint16_t));
+        const float d = _cvtsh_ss(d_bits);
+        if (__builtin_expect(!std::isfinite(d), 0)) { san += 32U; continue; }
+        const __m256 vz = _mm256_set1_ps(zm[r] * d);
+        const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+        a0 = _mm256_fmadd_ps(vz, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs +  0)))), a0);
+        a1 = _mm256_fmadd_ps(vz, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs +  8)))), a1);
+        a2 = _mm256_fmadd_ps(vz, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 16)))), a2);
+        a3 = _mm256_fmadd_ps(vz, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 24)))), a3);
+      }
+      const __m256 vsc = _mm256_set1_ps(eff_scale);
+      _mm256_store_ps(acc_blk +  0, _mm256_mul_ps(a0, vsc));
+      _mm256_store_ps(acc_blk +  8, _mm256_mul_ps(a1, vsc));
+      _mm256_store_ps(acc_blk + 16, _mm256_mul_ps(a2, vsc));
+      _mm256_store_ps(acc_blk + 24, _mm256_mul_ps(a3, vsc));
+      for (std::size_t j = 0; j < 32U; ++j) {
+        const float delta = sanitize_f32(acc_blk[j], san);
+        const float updated = ym[base + j] + delta;
+        ym[base + j] = std::isfinite(updated) ? updated : sanitize_f32(updated, san);
+      }
+    } else {
+      for (std::size_t j = 0; j < rem; ++j) {
+        const uint32_t o = static_cast<uint32_t>(base + j);
+        float acc = 0.0f;
+        for (uint32_t r = 0; r < rank; ++r) {
+          acc += zm[r] * read_weight_sanitized(b_ptr, r, o, out_dim, lora::LoraDtype::kQ8_0, san);
+        }
+        const float delta = sanitize_f32(eff_scale * acc, san);
+        const float updated = ym[o] + delta;
+        ym[o] = std::isfinite(updated) ? updated : sanitize_f32(updated, san);
+      }
+    }
+  }
+}
+#endif
+#endif
+
 }  // namespace detail
 
 // Punica / SGMV-style grouped multi-adapter batched LoRA addition:
@@ -269,15 +456,37 @@ namespace detail {
       }
       const float* xm = X_batch + static_cast<std::size_t>(m) * in_dim;
       float* zm = z_scratch.data() + static_cast<std::size_t>(m) * kMaxBatchedRank;
-      for (uint32_t r = 0U; r < rank; ++r) {
-        float acc = 0.0f;
-        for (uint32_t i = 0U; i < in_dim; ++i) {
-          const float xv = detail::sanitize_f32(xm[i], res.sanitized_nonfinite);
-          const float av = detail::read_weight_sanitized(
-              a_ptr, r, i, in_dim, dt, res.sanitized_nonfinite);
-          acc += xv * av;
+#if defined(__AVX2__) && defined(__FMA__)
+      if (dt == lora::LoraDtype::kFp32) {
+        for (uint32_t r = 0U; r < rank; ++r) {
+          zm[r] = detail::dot_fp32_avx2(
+              xm, a_ptr + static_cast<std::size_t>(r) * in_dim * sizeof(float), in_dim, res.sanitized_nonfinite);
         }
-        zm[r] = detail::sanitize_f32(acc, res.sanitized_nonfinite);
+      }
+#if defined(__F16C__)
+      else if (dt == lora::LoraDtype::kQ8_0) {
+        const auto* a_q8 = static_cast<const uint8_t*>(a_ptr);
+        const std::size_t row_bytes =
+            ((in_dim + lora::kQ8_0BlockElems - 1U) / lora::kQ8_0BlockElems) * lora::kQ8_0BlockBytes;
+        for (uint32_t r = 0U; r < rank; ++r) {
+          zm[r] = detail::dot_q8_0_avx2(
+              xm, a_q8 + static_cast<std::size_t>(r) * row_bytes, in_dim, res.sanitized_nonfinite);
+        }
+      }
+#endif
+      else
+#endif
+      {
+        for (uint32_t r = 0U; r < rank; ++r) {
+          float acc = 0.0f;
+          for (uint32_t i = 0U; i < in_dim; ++i) {
+            const float xv = detail::sanitize_f32(xm[i], res.sanitized_nonfinite);
+            const float av = detail::read_weight_sanitized(
+                a_ptr, r, i, in_dim, dt, res.sanitized_nonfinite);
+            acc += xv * av;
+          }
+          zm[r] = detail::sanitize_f32(acc, res.sanitized_nonfinite);
+        }
       }
     }
 
@@ -290,20 +499,37 @@ namespace detail {
       float* ym = Y_batch + static_cast<std::size_t>(m) * out_dim;
       const float eff_scale = eff_scales[m];
 
-      for (uint32_t o = 0U; o < out_dim; ++o) {
-        float acc = 0.0f;
-        for (uint32_t r = 0U; r < rank; ++r) {
-          const float bv = (dt == lora::LoraDtype::kQ8_0)
-                               ? detail::read_weight_sanitized(
-                                     b_ptr, r, o, out_dim, dt, res.sanitized_nonfinite)
-                               : detail::read_weight_sanitized(
-                                     b_ptr, o, r, rank, dt, res.sanitized_nonfinite);
-          acc += zm[r] * bv;
+#if defined(__AVX2__) && defined(__FMA__)
+      if (dt == lora::LoraDtype::kFp32) {
+        detail::expand_fp32_avx2(
+            zm, b_ptr, ym, out_dim, rank, eff_scale,
+            res.sanitized_nonfinite);
+      }
+#if defined(__F16C__)
+      else if (dt == lora::LoraDtype::kQ8_0) {
+        detail::expand_q8_0_avx2(
+            zm, static_cast<const uint8_t*>(b_ptr), ym, out_dim, rank, eff_scale,
+            res.sanitized_nonfinite);
+      }
+#endif
+      else
+#endif
+      {
+        for (uint32_t o = 0U; o < out_dim; ++o) {
+          float acc = 0.0f;
+          for (uint32_t r = 0U; r < rank; ++r) {
+            const float bv = (dt == lora::LoraDtype::kQ8_0)
+                                 ? detail::read_weight_sanitized(
+                                       b_ptr, r, o, out_dim, dt, res.sanitized_nonfinite)
+                                 : detail::read_weight_sanitized(
+                                       b_ptr, o, r, rank, dt, res.sanitized_nonfinite);
+            acc += zm[r] * bv;
+          }
+          const float delta = detail::sanitize_f32(eff_scale * acc, res.sanitized_nonfinite);
+          const float updated = ym[o] + delta;
+          ym[o] = std::isfinite(updated) ? updated
+                                         : detail::sanitize_f32(updated, res.sanitized_nonfinite);
         }
-        const float delta = detail::sanitize_f32(eff_scale * acc, res.sanitized_nonfinite);
-        const float updated = ym[o] + delta;
-        ym[o] = std::isfinite(updated) ? updated
-                                       : detail::sanitize_f32(updated, res.sanitized_nonfinite);
       }
     }
   }

@@ -13,11 +13,38 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/gfx1101_kv_k5v4_flash_decode.cuh"
+#include "../kernels/hip/gfx1101_kv_k8v4_hadamard.cuh"
+#include "swift_rdna3_asm_qsa_k5v4_w6_gfx1101.hpp"
+#endif
 
 namespace strata::q4lite {
 
 namespace {
 constexpr uint64_t kDriverKeepBytes = 1ull << 30;   // free card memory the KV growth leaves alone (graphs, scratch, driver)
+
+#if defined(__HIP_PLATFORM_AMD__)
+static inline void kv_elastic_gfx1101_hook_once(int64_t cells) noexcept {
+    namespace fd = strata::kernels::hip_k5v4::flash_decode;
+    namespace k8 = strata::kernels::hip_k8v4;
+    namespace qsa = strata::q4lite::swift_rdna3_asm_qsa_k5v4_w6;
+    static_assert(qsa::kScratchBytes == 0 && qsa::kLdsBytes == 0, "qsa k5v4 w6 must be 0 B scratch/LDS");
+    static_assert(fd::kWaveSize == 32 && k8::kWaveSize == 32, "gfx1101 KV headers require Wave32");
+    static bool s_logged = false;
+    if (s_logged) return;
+    const bool qsa_on = qsa::swift_rdna3_asm_qsa_k5v4_w6_enabled();
+    const int k8_splits = k8::compute_gfx1101_splits(static_cast<int>(cells > 0 ? cells : 1), 32);
+    if (const char* tel = std::getenv("STRATA_SWIFT_TELEMETRY"); tel && tel[0] == '1' && tel[1] == '\0') {
+        s_logged = true;
+        std::fprintf(stderr,
+                     "[q4_kv_elastic] k5v4_sink=%d k8v4_splits=%d qsa_k5v4_w6=%d SCR=0B STRATA_KV_FP8=0\n",
+                     fd::kDefaultSinkTokens, k8_splits, qsa_on ? 1 : 0);
+    }
+    (void)k8_splits;
+    (void)qsa_on;
+}
+#endif
 }
 
 struct KvElastic::Impl {
@@ -26,8 +53,14 @@ struct KvElastic::Impl {
         uint64_t per_cell = 0, full = 0;
         int64_t total_chunks = 0, mapped = 0, init_chunks = 0;
         int64_t chunks_for(int64_t cells, uint64_t gran) const noexcept {
-            const uint64_t b = static_cast<uint64_t>(cells > 0 ? cells : 0) * per_cell;
-            return std::min<int64_t>(total_chunks, static_cast<int64_t>((b + gran - 1) / gran));
+            if (cells <= 0 || per_cell == 0 || gran == 0) return 0;
+            const uint64_t uc = static_cast<uint64_t>(cells);
+            if (uc > std::numeric_limits<uint64_t>::max() / per_cell) return total_chunks;
+            const uint64_t b = uc * per_cell;
+            const uint64_t chunks = (b > std::numeric_limits<uint64_t>::max() - (gran - 1))
+                                        ? (b / gran + 1ULL)
+                                        : ((b + gran - 1) / gran);
+            return std::min<int64_t>(total_chunks, static_cast<int64_t>(std::min<uint64_t>(chunks, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))));
         }
     };
     std::vector<std::unique_ptr<P>> pools;
@@ -112,7 +145,11 @@ bool KvElastic::init(const std::vector<Pool>& pools, int64_t init_cells, std::st
         I.pools.push_back(std::move(q));
     }
     I.recompute_stats();
-    return ensure(init_cells, err);
+    if (!ensure(init_cells, err)) {
+        release();
+        return false;
+    }
+    return true;
 }
 
 uint8_t* KvElastic::pool(int i) const {
@@ -142,6 +179,9 @@ uint64_t KvElastic::tail_bytes(int64_t active_cells) const {
 }
 
 bool KvElastic::ensure(int64_t cells, std::string& err) {
+#if defined(__HIP_PLATFORM_AMD__)
+    kv_elastic_gfx1101_hook_once(cells);
+#endif
     Impl& I = *p_;
     if (__builtin_expect(cells <= I.cached_cells && !I.pools.empty(), 1)) return true;
     int64_t total_delta = 0, from_driver = 0;
@@ -166,6 +206,7 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
         const int64_t rest = total_delta - from_driver;
         if (rest > 0 && !src_->take(rest, h)) {
             for (auto x : h) core::vmm_chunk_free(x);
+            h.clear();
             err = "the KV cannot grow to " + std::to_string(cells) + " cells: no expert chunk left to give (the card is too small for this context)";
             return false;
         }

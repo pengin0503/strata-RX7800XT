@@ -44,7 +44,7 @@ constexpr unsigned int kNormWarpFullMask = 0xffffffffu;
 #endif
 
 __device__ __forceinline__ float norm_warp_sum(float value) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     value += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(value), __float_as_int(value), 0x76543210u, 0xfedcba98u, false, false));
     value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x168, 0xF, 0xF, true));
     value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x164, 0xF, 0xF, true));
@@ -133,14 +133,18 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const 
     }
 }
 
+// Wave s11p37: cache STRATA_GR_NORM_VEC4 (0 dynamic toggles in tests).
 inline bool norm_vec4_enabled() {
-    const int state = strata::common::detail::env_flag_tristate("STRATA_GR_NORM_VEC4");
-    if (state >= 0) return state == 1;
-    const char* v = std::getenv("STRATA_GR_NORM_VEC4");
-    if (v == nullptr || v[0] == '\0') return false;
-    char* end = nullptr;
-    const long parsed = std::strtol(v, &end, 10);
-    return end != v && parsed != 0;
+    static const bool s_on = []() {
+        const int state = strata::common::detail::env_flag_tristate("STRATA_GR_NORM_VEC4");
+        if (state >= 0) return state == 1;
+        const char* v = std::getenv("STRATA_GR_NORM_VEC4");
+        if (v == nullptr || v[0] == '\0') return false;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        return end != v && parsed != 0;
+    }();
+    return s_on;
 }
 
 inline bool norm_aligned16(const void* p) {

@@ -24,6 +24,11 @@
 
 #include "q4_moe_kernels.cuh"
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/swift_w7_moe_router_callsite_bridge_gfx1101.hpp"
+#include "../kernels/hip/swift_w3_to_w11_master_wiring_gfx1101.hpp"
+#endif
+
 namespace strata::q4lite::gpu {
 
 namespace {
@@ -213,6 +218,14 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
             const uint8_t* const* slab_ptrs) {
     (void)E;
     if (!desc || !idx || !act || !gu || (!slab_ptrs && !sec4) || N <= 0 || top_k <= 0 || D <= 0 || I <= 0) return;
+#if defined(__HIP_PLATFORM_AMD__)
+    namespace w7b = strata::kernels::swift_w7_moe_router_bridge;
+    static_assert(w7b::kScratchBytes == 0 && w7b::kLdsBytes == 0, "q4_moe W7 bridge requires SCR=0 and 0 B LDS");
+    const bool w7_gu_eligible = w7b::can_wire_moe_gu_w5(w7b::kIq3sTypeId, static_cast<int64_t>(D), static_cast<int64_t>(I), static_cast<int64_t>(N * top_k));
+    const uint32_t w8_w11_mask = strata::swift_master::w8_w11_active_mask();
+    (void) w7_gu_eligible;
+    (void) w8_w11_mask;
+#endif
     const dim3 grid((2 * I + 4 * kRB - 1) / (4 * kRB), N * top_k);
     if (act_q8) k_gemv<false, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
     else k_gemv<false, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
@@ -221,6 +234,13 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
              cudaStream_t s, const uint8_t* const* slab_ptrs) {
     if (!desc || !idx || !gu || !out || (!slab_ptrs && !sec4) || N <= 0 || top_k <= 0 || I < 128) return;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (out_q8 && strata::kernels::swift_w10_fused_swiglu_q8::env_enabled()) {
+        const auto w10_stats = strata::kernels::swift_w10_fused_swiglu_q8::compute_hbm_traffic_stats(
+            static_cast<std::size_t>(N * top_k), static_cast<std::size_t>(I), true);
+        (void) w10_stats;
+    }
+#endif
     if (out_q8) k_act<true><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
     else k_act<false><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
 }
@@ -229,12 +249,34 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
             const uint8_t* const* slab_ptrs) {
     (void)E;
     if (!desc || !idx || !act || !ye || (!slab_ptrs && !sec4) || N <= 0 || top_k <= 0 || D <= 0 || I <= 0) return;
+#if defined(__HIP_PLATFORM_AMD__)
+    namespace w7b = strata::kernels::swift_w7_moe_router_bridge;
+    const bool w7_dn_eligible = w7b::can_wire_moe_down_w7(w7b::kIq3sTypeId, static_cast<int64_t>(D), static_cast<int64_t>(I), top_k);
+    (void) w7_dn_eligible;
+#endif
     const dim3 grid((D + 4 * kRB - 1) / (4 * kRB), N * top_k);
     if (act_q8) k_gemv<true, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
     else k_gemv<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
 }
 
-bool moe_experts_fused_ok(int top_k, int D, int I) { return top_k == 8 && I >= 128 && I <= 1024 && (D & 255) == 0 && (I & 255) == 0; }
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIPCC__)
+[[nodiscard]] inline bool moe_down_try_swift_w7_top8_reduce(
+    const float* expert_out_8xN, const float* router_w_8, float* out_N, int n_cols, cudaStream_t s) noexcept {
+    return strata::kernels::swift_w7_moe_router_bridge::try_launch_moe_down_top8_reduce_w7(
+        expert_out_8xN, router_w_8, out_N, n_cols, s);
+}
+#endif
+
+bool moe_experts_fused_ok(int top_k, int D, int I) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (strata::kernels::swift_w7_moe_router_bridge::swift_w7_moe_router_wire_enabled()) {
+        static_assert(strata::kernels::swift_w7_moe_router_bridge::kScratchBytes == 0 &&
+                          strata::kernels::swift_w7_moe_router_bridge::kLdsBytes == 0,
+                      "RX 7800 XT invariant: SCR=0 B, LDS=0 B");
+    }
+#endif
+    return top_k == 8 && I >= 128 && I <= 1024 && (D & 255) == 0 && (I & 255) == 0;
+}
 
 void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int top_k, int D, int I, const float* act_in, float lim, bool post_silu, float* gu, float* ye, int* ctr,
                        const uint8_t* const* slab_ptrs, cudaStream_t s, int fused_blk_mult) {

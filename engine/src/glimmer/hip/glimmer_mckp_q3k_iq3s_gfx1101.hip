@@ -10,6 +10,7 @@
 #include "glimmer_rdna3_p15_pk_f16_kquant_asm_gfx1101.hpp"
 #include "glimmer_rdna3_p16_kquant_norm_asm_gfx1101.hpp"
 #include "glimmer_rdna3_p17_gqa16_qknorm_asm_gfx1101.hpp"
+#include "glimmer_w7_hotpath_dispatch_gfx1101.hpp"
 // glimmer_mckp_q3k_iq3s_gfx1101.hip
 // Target: AMD Radeon RX 7800 XT (gfx1101, RDNA3, Wave32, 16x16x16 FP16 WMMA, 64 MiB MALL)
 // Build: hipcc -std=c++20 -O3 --offload-arch=gfx1101 -mno-wavefrontsize64
@@ -834,18 +835,16 @@ void glimmer_centered_rmsnorm_quant_q8_1_gfx1101(
   const int lane = static_cast<int>(threadIdx.x);
   __shared__ float s_x[H];
 
-  double local_sq = 0.0;
+  float local_sq = 0.0f;
   for (int i = lane; i < H; i += 32) {
     const float v = strata::gfx1101::math::sanitize_finite_f32(static_cast<float>(x_in[i]));
     s_x[i] = v;
-    local_sq += static_cast<double>(v) * static_cast<double>(v);
+    local_sq = fmaf(v, v, local_sq);
   }
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    local_sq += __shfl_xor(local_sq, offset, 32);
-  }
-  const float inv_rms = (local_sq >= 0.0 && isfinite(local_sq))
-                            ? static_cast<float>(1.0 / sqrt(local_sq / static_cast<double>(H) +
-                                                            static_cast<double>(eps)))
+  local_sq = strata::gfx1101::wave32::reduce_sum_f32(local_sq);
+  const float safe_eps = (isfinite(eps) && eps > 0.0f) ? eps : 1e-6f;
+  const float inv_rms = (local_sq >= 0.0f && isfinite(local_sq))
+                            ? rsqrtf(local_sq / static_cast<float>(H) + safe_eps)
                             : 0.0f;
 
   for (int b = 0; b < NBLK; ++b) {
@@ -853,9 +852,7 @@ void glimmer_centered_rmsnorm_quant_q8_1_gfx1101(
     const float w = 1.0f + strata::gfx1101::math::sanitize_finite_f32(norm_w[idx]);
     const float nv = strata::gfx1101::math::sanitize_finite_f32(s_x[idx] * inv_rms * w);
     float amax = fabsf(nv);
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      amax = fmaxf(amax, __shfl_xor(amax, offset, 32));
-    }
+    amax = strata::gfx1101::wave32::reduce_max_f32(amax);
     const float d = (amax > 1e-7f && isfinite(amax)) ? (amax / 127.0f) : 0.0f;
     const float inv_d = (d > 1e-7f && isfinite(1.0f / d)) ? (1.0f / d) : 0.0f;
     int32_t q = __float2int_rn(nv * inv_d);
@@ -910,18 +907,16 @@ void glimmer_post_ffw_norm_res_cvec_hook_q8_1_gfx1101(
   const int lane = static_cast<int>(threadIdx.x);
   __shared__ float s_buf[H];
 
-  double sq = 0.0;
+  float sq = 0.0f;
   for (int i = lane; i < H; i += 32) {
     const float v = strata::gfx1101::math::sanitize_finite_f32(static_cast<float>(ffw_out[i]));
     s_buf[i] = v;
-    sq += static_cast<double>(v) * static_cast<double>(v);
+    sq = fmaf(v, v, sq);
   }
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    sq += __shfl_xor(sq, offset, 32);
-  }
-  const float inv_rms = (sq >= 0.0 && isfinite(sq))
-                            ? static_cast<float>(1.0 / sqrt(sq / static_cast<double>(H) +
-                                                            static_cast<double>(post_eps)))
+  sq = strata::gfx1101::wave32::reduce_sum_f32(sq);
+  const float safe_post_eps = (isfinite(post_eps) && post_eps > 0.0f) ? post_eps : 1e-6f;
+  const float inv_rms = (sq >= 0.0f && isfinite(sq))
+                            ? rsqrtf(sq / static_cast<float>(H) + safe_post_eps)
                             : 0.0f;
 
   const bool cvec_active =
@@ -946,7 +941,7 @@ void glimmer_post_ffw_norm_res_cvec_hook_q8_1_gfx1101(
     }
   }
 
-  double next_sq = 0.0;
+  float next_sq = 0.0f;
   for (int i = lane; i < H; i += 32) {
     const float pw = 1.0f + strata::gfx1101::math::sanitize_finite_f32(post_ffw_norm_w[i]);
     const float normed = strata::gfx1101::math::sanitize_finite_f32(s_buf[i] * inv_rms * pw);
@@ -965,18 +960,16 @@ void glimmer_post_ffw_norm_res_cvec_hook_q8_1_gfx1101(
                       (static_cast<size_t>(rslot) * 5ULL + static_cast<size_t>(matched_hook_slot)) * H;
       dst[i] = h16;
     }
-    next_sq += static_cast<double>(h) * static_cast<double>(h);
+    next_sq = fmaf(h, h, next_sq);
   }
 
   if (next_pre_attn_norm_w == nullptr || next_q8_1_out == nullptr) return;
 
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    next_sq += __shfl_xor(next_sq, offset, 32);
-  }
+  next_sq = strata::gfx1101::wave32::reduce_sum_f32(next_sq);
+  const float safe_next_eps = (isfinite(next_eps) && next_eps > 0.0f) ? next_eps : 1e-6f;
   const float next_inv_rms =
-      (next_sq >= 0.0 && isfinite(next_sq))
-          ? static_cast<float>(1.0 / sqrt(next_sq / static_cast<double>(H) +
-                                          static_cast<double>(next_eps)))
+      (next_sq >= 0.0f && isfinite(next_sq))
+          ? rsqrtf(next_sq / static_cast<float>(H) + safe_next_eps)
           : 0.0f;
 
   for (int b = 0; b < NBLK; ++b) {
@@ -984,9 +977,7 @@ void glimmer_post_ffw_norm_res_cvec_hook_q8_1_gfx1101(
     const float nw = 1.0f + strata::gfx1101::math::sanitize_finite_f32(next_pre_attn_norm_w[idx]);
     const float nv = strata::gfx1101::math::sanitize_finite_f32(s_buf[idx] * next_inv_rms * nw);
     float amax = fabsf(nv);
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      amax = fmaxf(amax, __shfl_xor(amax, offset, 32));
-    }
+    amax = strata::gfx1101::wave32::reduce_max_f32(amax);
     const float d = (amax > 1e-7f && isfinite(amax)) ? (amax / 127.0f) : 0.0f;
     const float inv_d = (d > 1e-7f && isfinite(1.0f / d)) ? (1.0f / d) : 0.0f;
     int32_t q = __float2int_rn(nv * inv_d);
@@ -4261,6 +4252,19 @@ void glimmer_rdna3_fused_gated_attn_swa_decode_gfx1101(
       rdna3_p17::rdna3_fast_sigmoid_mul_f32(o2 * inv_sum, g2));
   out_ptr[d_base + 3] = strata::gfx1101::math::sanitize_finite_f32(
       rdna3_p17::rdna3_fast_sigmoid_mul_f32(o3 * inv_sum, g3));
+}
+
+// Active W7-W11 dispatch bridge helpers (gfx1101, Wave32, SCR = 0 B)
+[[nodiscard]] inline bool mckp_w7_w11_hotpath_active() noexcept {
+  const auto st = strata::glimmer::w7_hotpath::probe_w8_w11_arm_status();
+  return st.master_enabled &&
+         strata::glimmer::w7_hotpath::count_active_w8_w11_arms(st) > 0;
+}
+
+[[nodiscard]] inline int mckp_w8_select_wmma_row_tile(
+    int n_rows, int n_cus = 60, bool allow_4096_16row = false) noexcept {
+  return strata::glimmer::w7_hotpath::select_wmma_row_tile_w8_via_w7(
+      n_rows, n_cus, allow_4096_16row);
 }
 
 }  // namespace strata::glimmer::hip_kernels

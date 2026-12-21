@@ -3,12 +3,16 @@
 #if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
 #include "swift_w7_q4lite_callsite_bridge_gfx1101.hpp"
 #endif
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/swift_w3_to_w11_master_wiring_gfx1101.hpp"
+#endif
 #include "strata/core/hip_wave32_primitives.cuh"
 
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <cstring>
 #include <fstream>
@@ -375,6 +379,20 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
     char b[200];
     std::snprintf(b, sizeof b, "loop T=%d core=[%d,%d) coda=%d (%s) mixer rank %d, %zu LoRA pairs", passes, core_start_, core_end_, coda_n_, coda.c_str(), rank_mix_, core_.size() / 2 + coda_.size() / 2);
     summary_ = b;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (const char* tel = std::getenv("STRATA_SWIFT_TELEMETRY"); tel && tel[0] == '1' && tel[1] == '\0') {
+        const uint32_t m_all  = strata::swift_master::master_active_mask();
+        const uint32_t m_w811 = strata::swift_master::w8_w11_active_mask();
+        const bool gdn_dec = (m_w811 & (1u << strata::swift_bridge::kW11FusedGdnDecInplace)) != 0u;
+        const bool gdn_w11 = (m_w811 & (1u << strata::swift_bridge::kW11GdnChunkWmmaNospill)) != 0u;
+        const bool qsa_w11 = (m_w811 & (1u << strata::swift_bridge::kW11DeferredMoeHcQsa)) != 0u;
+        std::fprintf(stderr,
+                     "[swift_master][q4_loop] active=%u/%u mask=0x%06X w11_gdn_dec=%d w11_gdn_wmma=%d w11_qsa=%d\n",
+                     strata::swift_master::master_active_count(m_all),
+                     strata::swift_master::kTotalMasterArmCount,
+                     m_all, gdn_dec ? 1 : 0, gdn_w11 ? 1 : 0, qsa_w11 ? 1 : 0);
+    }
+#endif
     return true;
 }
 

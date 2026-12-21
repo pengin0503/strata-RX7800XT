@@ -168,13 +168,16 @@ __device__ __forceinline__ uint16_t q4_group(float x, uint8_t& byte) {
     kvq4_absmax_step<4>(amax, mval);
     kvq4_absmax_step<2>(amax, mval);
     kvq4_absmax_step<1>(amax, mval);
+    // Wave s11p33: quantize against stored FP16 scale df to eliminate systematic scale-rounding drift.
     const float d = clamp_q4_scale(mval * -0.125f);
-    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    const uint16_t dbits = f16_from_f32(d);
+    const float df = f32_from_f16(dbits);
+    const float id = (df != 0.0f) ? (1.0f / df) : 0.0f;
     const int q = __float2int_rz(xf * id + 8.5f);
     const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
     const uint8_t qhi = (uint8_t) kvq4_shfl_down16_u32((unsigned int) qc);
     byte = (uint8_t) (qc | (qhi << 4));
-    return f16_from_f32(d);
+    return dbits;
 }
 
 // Opt-in (default OFF, ΔKLD=0.0 when off): FP32-only 4-bit Gaussian Lloyd-Max V quantization for K8+TQ4(V).

@@ -32,6 +32,8 @@
 #include <cstring>
 #include <limits>
 
+#include "rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #define STRATA_W5_T4_HD __host__ __device__ __forceinline__
@@ -102,8 +104,7 @@ constexpr float waves_per_cu(int n_out, int waves_per_row = kWavesPerRow) noexce
 // BF16 / BF16x2 host+device bit-exact helpers
 // ---------------------------------------------------------------------------
 STRATA_W5_T4_HD float f32_from_bf16(uint16_t b) noexcept {
-    const uint32_t u = static_cast<uint32_t>(b) << 16;
-    return std::bit_cast<float>(u);
+    return strata::rdna3::bf16_to_f32(b);
 }
 
 STRATA_W5_T4_HD uint16_t bf16_from_f32(float f) noexcept {
@@ -112,9 +113,7 @@ STRATA_W5_T4_HD uint16_t bf16_from_f32(float f) noexcept {
     if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
         return static_cast<uint16_t>((u >> 16) | 0x0040u);
     }
-    // IEEE-754 round-to-nearest-even
-    const uint32_t rounding_bias = 0x00007FFFu + ((u >> 16) & 1u);
-    return static_cast<uint16_t>((u + rounding_bias) >> 16);
+    return strata::rdna3::f32_to_bf16(f);
 }
 
 STRATA_W5_T4_HD constexpr uint32_t pack_bf16x2(uint16_t lo, uint16_t hi) noexcept {

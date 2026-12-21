@@ -88,11 +88,24 @@ struct VocabBitmask202k {
   // sampling never receives an all--INF vector.
   // Returns true if masking was applied, false if the safe fallback triggered.
   bool apply_to_logits(std::span<float> logits) const noexcept {
-    if (allowed_count() == 0U) {
+    const size_t n = std::min(logits.size(), kVocabSize);
+    if (n == 0U) {
       return false;
     }
-
-    const size_t n = std::min(logits.size(), kVocabSize);
+    // Wave s11p39: Verify at least one allowed bit exists inside [0, n) so partial logits
+    // can never be masked to all -INF (which produces NaN in softmax).
+    bool any_in_range = false;
+    const size_t chk_words = n >> 6U;
+    for (size_t wi = 0; wi < chk_words; ++wi) {
+      if (words[wi] != 0ULL) { any_in_range = true; break; }
+    }
+    if (!any_in_range && (n & 63U) != 0U) {
+      const uint64_t tail_mask = (1ULL << (n & 63U)) - 1ULL;
+      any_in_range = (words[chk_words] & tail_mask) != 0ULL;
+    }
+    if (!any_in_range) {
+      return false;
+    }
     const float neg_inf = -std::numeric_limits<float>::infinity();
 
     const size_t full_words = n >> 6U;

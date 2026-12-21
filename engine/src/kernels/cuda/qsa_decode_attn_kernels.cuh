@@ -10,7 +10,11 @@
 
 // Safe online-softmax exp helper: bit-exact __expf for finite diffs, NaN/Inf-safe otherwise.
 __device__ __forceinline__ float safe_expf_fast(float diff) {
-    return isfinite(diff) ? __expf(diff) : (diff > 0.0f ? FLT_MAX : 0.0f);
+    // Wave s11p34: branchless clamp; NaN/-Inf/underflow fail (diff >= -103.972077f) -> 0.0f,
+    // +Inf/positive clamp to 0.0f -> __expf(0.0f) == 1.0f. Zero wave divergence on gfx1101.
+    const float clamped = fminf(fmaxf(diff, -103.972077f), 0.0f);
+    const float e = __expf(clamped);
+    return (diff >= -103.972077f) ? e : 0.0f;
 }
 
 
@@ -61,7 +65,9 @@ __device__ __forceinline__ float warp_sum_down(float v) {
 }
 
 __device__ __forceinline__ float wave32_broadcast_lane0_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    return __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(v)));
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     return __shfl(v, 0, 32);
 #else
     return __shfl_sync(0xffffffffu, v, 0, 32);

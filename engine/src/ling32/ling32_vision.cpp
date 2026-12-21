@@ -5,6 +5,10 @@
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/device_math.cuh"
 #include "strata/ling32/ling32_json.hpp"
+#if defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || \
+    (defined(__has_include) && __has_include(<cuda_runtime.h>))
+#include "ling32_vision_run.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +41,11 @@
 #endif
 
 namespace strata::ling32 {
+
+#if defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || \
+    (defined(__has_include) && __has_include(<cuda_runtime.h>))
+static_assert(sizeof(MmPositions) > 0 && sizeof(MmPrompt) > 0, "ling32_vision_run.hpp wired");
+#endif
 
 // ================================================================================================ weights
 uint64_t VisionWeights::bytes() const {

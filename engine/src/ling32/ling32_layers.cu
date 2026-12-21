@@ -7,6 +7,11 @@
 #include "strata/kernels/device_math.cuh"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/platform/host_helpers.hpp"
+#if defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || \
+    (defined(__has_include) && __has_include(<cuda_runtime.h>))
+#include "ling32_engine.hpp"
+#include "ling32_spec.hpp"
+#endif
 
 #include <cuda_fp16.h>
 
@@ -27,6 +32,14 @@
 
 namespace strata::ling32::gpu {
 namespace {
+
+#if defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || \
+    (defined(__has_include) && __has_include(<cuda_runtime.h>))
+static_assert(::strata::ling32::kGfx1101CUs == 60, "ling32_engine.hpp wired");
+static_assert(::strata::ling32::kGfx1101WaveSize == 32, "ling32_engine.hpp wired");
+static_assert((sizeof(::strata::ling32::SpecDevState) % 64) == 0, "ling32_spec.hpp wired");
+static_assert(alignof(::strata::ling32::SpecCfgDev) == 32, "ling32_spec.hpp wired");
+#endif
 
 #include "ling32_layers_part1.cuh"
 #include "ling32_layers_part2.cuh"

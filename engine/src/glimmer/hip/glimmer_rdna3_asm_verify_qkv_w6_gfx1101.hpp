@@ -48,6 +48,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -392,15 +394,7 @@ inline void wmma_f32_16x16x16_f16_host_ref(
 VQKV_W6_INLINE void rdna3_vopd_dual_fmac_f32(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-  // Emit back-to-back RN FMAs so LLVM's RDNA3 VOPD pass pairs into
-  // v_dual_fmac_f32 while satisfying VGPR even/odd bank constraints.
-  acc0 = __fmaf_rn(a0, b0, acc0);
-  acc1 = __fmaf_rn(a1, b1, acc1);
-#else
-  acc0 = std::fmaf(a0, b0, acc0);
-  acc1 = std::fmaf(a1, b1, acc1);
-#endif
+  strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
 // Single interleaved RoPE pair rotation via dual-issue VOPD v_dual_fmac_f32:
@@ -687,7 +681,13 @@ __global__ __launch_bounds__(32, 1) void glimmer_verify_qkv_fused_asm_w6_kernel(
       const int p = hd_col >> 1;
       const float c = cos_row[p];
       const float s = sin_row[p];
-      float partner = __shfl_xor(xn, 1);
+      float partner = xn;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+      asm volatile("v_mov_b32_dpp %0, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"
+                   : "=v"(partner) : "v"(xn));
+#else
+      partner = __shfl_xor(xn, 1);
+#endif
       float ro = 0.0f;
       if ((hd_col & 1) == 0) {
         float dummy = 0.0f;

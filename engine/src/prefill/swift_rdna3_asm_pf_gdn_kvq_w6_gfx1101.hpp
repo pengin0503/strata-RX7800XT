@@ -22,6 +22,8 @@
 //   - ZERO device malloc during HIP-Graph capture
 //   - SCR = 0 B, 0 B extra LDS beyond 64 KiB block
 
+#include "../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -51,7 +53,7 @@ constexpr bool parse_swift_asm_pf_gdn_kvq_w6_env(const char* v) noexcept {
 }
 
 inline bool swift_asm_pf_gdn_kvq_w6_enabled_uncached() noexcept {
-    return parse_swift_asm_pf_gdn_kvq_w6_env(std::getenv("STRATA_SWIFT_ASM_PF_GDN_KVQ_W6"));
+    return strata::rdna3::env_enabled("STRATA_SWIFT_ASM_PF_GDN_KVQ_W6", true);
 }
 
 inline bool swift_asm_pf_gdn_kvq_w6_enabled() noexcept {
@@ -138,75 +140,11 @@ static_assert(kDefaultContractW6.is_valid(), "W6 GDN+KVQ contract must satisfy a
 // IEEE-754 FP16 <-> FP32 bit conversion (round-to-nearest-even, NaN/Inf safe)
 // ============================================================================
 STRATA_GDN_KVQ_W6_HD uint16_t f32_to_fp16_bits(float f) noexcept {
-    uint32_t x = 0;
-    std::memcpy(&x, &f, sizeof(x));
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    const uint32_t exp  = (x >> 23) & 0xFFu;
-    const uint32_t mant = x & 0x7FFFFFu;
-
-    if (exp == 0xFFu) {
-        return static_cast<uint16_t>(sign | 0x7C00u | (mant != 0u ? 0x0200u : 0u));
-    }
-    const int32_t new_exp = static_cast<int32_t>(exp) - 127 + 15;
-    if (new_exp >= 31) {
-        return static_cast<uint16_t>(sign | 0x7C00u);
-    }
-    if (new_exp <= 0) {
-        if (new_exp < -10) {
-            return static_cast<uint16_t>(sign);
-        }
-        const uint32_t m = mant | 0x00800000u;
-        const uint32_t shift = static_cast<uint32_t>(14 - new_exp);
-        const uint32_t round_bit = 1u << (shift - 1u);
-        uint32_t q = m >> shift;
-        const uint32_t rem = m & ((1u << shift) - 1u);
-        if (rem > round_bit || (rem == round_bit && (q & 1u))) {
-            ++q;
-        }
-        return static_cast<uint16_t>(sign | q);
-    }
-    uint32_t h_exp  = static_cast<uint32_t>(new_exp);
-    uint32_t h_mant = mant >> 13;
-    const uint32_t rem = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (h_mant & 1u))) {
-        ++h_mant;
-        if (h_mant == 0x0400u) {
-            h_mant = 0u;
-            ++h_exp;
-            if (h_exp >= 31u) {
-                return static_cast<uint16_t>(sign | 0x7C00u);
-            }
-        }
-    }
-    return static_cast<uint16_t>(sign | (h_exp << 10) | h_mant);
+    return strata::rdna3::f32_to_f16(f);
 }
 
 STRATA_GDN_KVQ_W6_HD float fp16_bits_to_f32(uint16_t h) noexcept {
-    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
-    const uint32_t exp  = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x03FFu;
-    uint32_t out = 0;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            out = sign;
-        } else {
-            uint32_t m = mant;
-            int32_t e = -14;
-            while ((m & 0x0400u) == 0u) {
-                m <<= 1;
-                --e;
-            }
-            m &= 0x03FFu;
-            out = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
-        }
-    } else if (exp == 31u) {
-        out = sign | 0x7F800000u | (mant ? 0x00400000u : 0u);
-    } else {
-        out = sign | ((exp - 15u + 127u) << 23) | (mant << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &out, sizeof(f));
-    return f;
+    return strata::rdna3::f16_to_f32(h);
 }
 
 STRATA_GDN_KVQ_W6_HD float round_f32_to_f16_f32(float x) noexcept {
@@ -296,15 +234,7 @@ STRATA_GDN_KVQ_W6_HD float rdna3_rcp_f32(float x) noexcept {
 STRATA_GDN_KVQ_W6_HD void rdna3_dual_fmac_f32(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile(
-        "v_dual_fmac_f32 %0, %2, %3 :: v_dual_fmac_f32 %1, %4, %5\n"
-        : "+v"(acc0), "+v"(acc1)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
-#else
-    acc0 = std::fma(a0, b0, acc0);
-    acc1 = std::fma(a1, b1, acc1);
-#endif
+    strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
 // 5) Pack 4 signed bytes into one 32-bit word via RDNA3 `v_perm_b32`.
@@ -314,15 +244,8 @@ STRATA_GDN_KVQ_W6_HD uint32_t rdna3_perm_b32_pack_4xi8(
                         (static_cast<uint32_t>(static_cast<uint8_t>(b1)) << 8);
     const uint32_t hi = static_cast<uint32_t>(static_cast<uint8_t>(b2)) |
                         (static_cast<uint32_t>(static_cast<uint8_t>(b3)) << 8);
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    uint32_t out = 0;
     // Selector 0x05040100: take bytes 0,1 from src1 (lo) and bytes 0,1 from src0 (hi).
-    const uint32_t sel = 0x05040100u;
-    asm volatile("v_perm_b32 %0, %1, %2, %3" : "=v"(out) : "v"(hi), "v"(lo), "v"(sel));
-    return out;
-#else
-    return lo | (hi << 16);
-#endif
+    return strata::rdna3::perm_b32(hi, lo, 0x05040100u);
 }
 
 // 6) Wave32 DPP reduction primitives (`v_add_f32_dpp` & `v_max_f32_dpp`) on gfx1101.

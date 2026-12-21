@@ -41,6 +41,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "rdna3_gfx1101_common.hpp"
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
@@ -83,9 +84,7 @@ inline constexpr uint32_t kPermMmaSwap16 = 0x01000302u;
 //   - "0" -> disabled.
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_W8_MMQ_Q8_REPACK");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_W8_MMQ_Q8_REPACK", true);
 }
 
 // ============================================================================
@@ -139,16 +138,7 @@ STRATA_W8_MMQ_HD uint32_t rdna3_bfe_u32(
     uint32_t src,
     uint32_t offset,
     uint32_t width) noexcept {
-    uint32_t out = 0u;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("v_bfe_u32 %0, %1, %2, %3"
-                 : "=v"(out)
-                 : "v"(src), "v"(offset), "v"(width));
-#else
-    const uint32_t mask = (width >= 32u) ? 0xFFFFFFFFu : ((1u << width) - 1u);
-    out = (src >> (offset & 31u)) & mask;
-#endif
-    return out;
+    return strata::rdna3::bfe_u32(src, offset, width);
 }
 
 /// Selects 4 bytes from `{src1 (bytes 4..7), src0 (bytes 0..3)}` according to `sel`.
@@ -157,30 +147,7 @@ STRATA_W8_MMQ_HD uint32_t rdna3_perm_b32(
     uint32_t src1,
     uint32_t src0,
     uint32_t sel) noexcept {
-    uint32_t out = 0u;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("v_perm_b32 %0, %1, %2, %3"
-                 : "=v"(out)
-                 : "v"(src1), "v"(src0), "v"(sel));
-#else
-    const uint64_t combined =
-        (static_cast<uint64_t>(src1) << 32) | static_cast<uint64_t>(src0);
-    uint32_t r = 0u;
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t s = (sel >> (i * 8)) & 0xFFu;
-        uint32_t byte_val = 0u;
-        if (s < 8u) {
-            byte_val = static_cast<uint32_t>((combined >> (s * 8u)) & 0xFFu);
-        } else if (s == 0x0Cu) {
-            byte_val = 0x00u;
-        } else {
-            byte_val = 0xFFu;
-        }
-        r |= (byte_val << (i * 8));
-    }
-    out = r;
-#endif
-    return out;
+    return strata::rdna3::perm_b32(src1, src0, sel);
 }
 
 /// Unsigned-byte x Signed-byte 4-element dot product:
@@ -190,20 +157,7 @@ STRATA_W8_MMQ_HD int32_t rdna3_dot4_iu8(
     uint32_t u_packed,
     uint32_t s_packed,
     int32_t acc) noexcept {
-    int32_t res = acc;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("v_dot4_i32_iu8 %0, %1, %2, %3"
-                 : "=v"(res)
-                 : "v"(u_packed), "v"(s_packed), "v"(acc));
-#else
-    for (int k = 0; k < 4; ++k) {
-        const int32_t u = static_cast<int32_t>((u_packed >> (k * 8)) & 0xFFu);
-        const int32_t s = static_cast<int32_t>(
-            static_cast<int8_t>((s_packed >> (k * 8)) & 0xFFu));
-        res += u * s;
-    }
-#endif
-    return res;
+    return strata::rdna3::dot4_iu8(s_packed, u_packed, acc);
 }
 
 /// Exact signed int8x4 dot product lowered purely onto `v_dot4_i32_iu8`:

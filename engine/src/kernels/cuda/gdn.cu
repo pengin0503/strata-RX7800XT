@@ -23,39 +23,66 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "gdn.cu requires gfx1101 Wave32");
 constexpr int JTHREADS = 32;   ///< threads along j, the state's fast axis
 constexpr int MAX_H = 1;       ///< heads staged in shared memory per block
 
-__device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigmoid_f(float x) {
+    if (!isfinite(x)) return x > 0.0f ? 1.0f : 0.0f;
+    if (x >= 88.0f) return 1.0f;
+    if (x <= -88.0f) return 0.0f;
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float gdn_safe_decay_exp(float g) {
+    if (!isfinite(g)) return 0.0f;
+    return expf(fminf(fmaxf(g, -80.0f), 0.0f));
+}
+
+__device__ __forceinline__ float gdn_safe_rsqrt(float denom) {
+    return (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+}
 
 __device__ __forceinline__ bool is_aligned_16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
+// Wave s11p35: Pure-FP32 Neumaier double-float (48-bit mantissa precision, zero FP64 instructions on RDNA3).
+struct GdnFp32Dd {
+    float hi;
+    float lo;
+};
+
+__device__ __forceinline__ GdnFp32Dd gdn_dd_add(GdnFp32Dd a, float x) {
+    const float t = a.hi + x;
+    const float c = (fabsf(a.hi) >= fabsf(x)) ? ((a.hi - t) + x) : ((x - t) + a.hi);
+    return {t, a.lo + c};
+}
+
+__device__ __forceinline__ GdnFp32Dd gdn_dd_merge(GdnFp32Dd a, GdnFp32Dd b) {
+    GdnFp32Dd r = gdn_dd_add(a, b.hi);
+    r.lo += b.lo;
+    return r;
+}
+
 template <int O>
-__device__ __forceinline__ double shfl_xor_f64(double v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    int halves[2];
-    __builtin_memcpy(halves, &v, sizeof(double));
+__device__ __forceinline__ float shfl_xor_f32_dpp(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
+    int bits = __float_as_int(v);
     if constexpr (O == 16) {
-        halves[0] = __builtin_amdgcn_permlanex16(halves[0], halves[0], 0x76543210u, 0xfedcba98u, false, false);
-        halves[1] = __builtin_amdgcn_permlanex16(halves[1], halves[1], 0x76543210u, 0xfedcba98u, false, false);
+        bits = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
     } else {
-        halves[0] = __builtin_amdgcn_update_dpp(0, halves[0], 0x160 | O, 0xF, 0xF, true);
-        halves[1] = __builtin_amdgcn_update_dpp(0, halves[1], 0x160 | O, 0xF, 0xF, true);
+        bits = __builtin_amdgcn_update_dpp(0, bits, 0x160 | O, 0xF, 0xF, true);
     }
-    double out;
-    __builtin_memcpy(&out, halves, sizeof(double));
-    return out;
+    return __int_as_float(bits);
 #else
     return __shfl_xor_sync(0xFFFFFFFFu, v, O);
 #endif
 }
 
-__device__ __forceinline__ double warp_sum_f64(double v) {
-    v += shfl_xor_f64<16>(v);
-    v += shfl_xor_f64<8>(v);
-    v += shfl_xor_f64<4>(v);
-    v += shfl_xor_f64<2>(v);
-    v += shfl_xor_f64<1>(v);
-    return v;
+__device__ __forceinline__ float warp_sum_dd_f32(GdnFp32Dd v) {
+    v = gdn_dd_merge(v, {shfl_xor_f32_dpp<16>(v.hi), shfl_xor_f32_dpp<16>(v.lo)});
+    v = gdn_dd_merge(v, {shfl_xor_f32_dpp<8>(v.hi),  shfl_xor_f32_dpp<8>(v.lo)});
+    v = gdn_dd_merge(v, {shfl_xor_f32_dpp<4>(v.hi),  shfl_xor_f32_dpp<4>(v.lo)});
+    v = gdn_dd_merge(v, {shfl_xor_f32_dpp<2>(v.hi),  shfl_xor_f32_dpp<2>(v.lo)});
+    v = gdn_dd_merge(v, {shfl_xor_f32_dpp<1>(v.hi),  shfl_xor_f32_dpp<1>(v.lo)});
+    return v.hi + v.lo;
 }
 
 /// One step of the recurrence.  One thread per (h, j) column of the state.
@@ -99,7 +126,7 @@ __global__ void __launch_bounds__(JTHREADS, 8) gdn_step_kernel(float* __restrict
     if (j >= S) return;
 
     // Uniform per-head scalars loaded via RDNA3 scalar path (zero LDS traffic).
-    const float dec = expf(gate[h]);
+    const float dec = gdn_safe_decay_exp(gate[h]);
     const float b = beta[h];
     float* col = state + static_cast<size_t>(h) * S + j;        // (S, h_v, S) with j fastest
     const size_t stride = static_cast<size_t>(h_v) * S;
@@ -141,7 +168,7 @@ __global__ void __launch_bounds__(JTHREADS, 8) gdn_step_kernel(float* __restrict
             qs[hi][i] = q[src * S + i];
         }
         if (threadIdx.x == 0) {
-            dec_s[hi] = expf(gate[h]);
+            dec_s[hi] = gdn_safe_decay_exp(gate[h]);
             beta_s[hi] = beta[h];
         }
     }
@@ -219,6 +246,7 @@ __global__ void __launch_bounds__(256, 4) gdn_conv_kernel(float* __restrict__ cs
 }
 
 /// `build_gdn_l2_norm`, one warp per row: x / sqrt(sum(x^2) + eps) over the last axis.
+/// Wave s11p35: Pure-FP32 Neumaier double-float + Wave32 DPP + rsqrtf (zero FP64 on RDNA3).
 __global__ void __launch_bounds__(32, 8) gdn_l2_kernel(float* __restrict__ x, int cols, float eps) {
     const int row = blockIdx.x;
     float* p = x + (size_t) row * cols;
@@ -227,12 +255,11 @@ __global__ void __launch_bounds__(32, 8) gdn_l2_kernel(float* __restrict__ x, in
     if (cols == 128 && is_aligned_16(p)) {
         float4* p4 = reinterpret_cast<float4*>(p);
         float4 v = p4[lane];
-        double acc = static_cast<double>(v.x) * static_cast<double>(v.x)
-                   + static_cast<double>(v.y) * static_cast<double>(v.y)
-                   + static_cast<double>(v.z) * static_cast<double>(v.z)
-                   + static_cast<double>(v.w) * static_cast<double>(v.w);
-        const double ssum = warp_sum_f64(acc);
-        const float inv = static_cast<float>(1.0 / sqrt(ssum + static_cast<double>(eps)));
+        GdnFp32Dd acc{0.0f, 0.0f};
+        acc = gdn_dd_add(acc, fmaf(v.x, v.x, v.y * v.y));
+        acc = gdn_dd_add(acc, fmaf(v.z, v.z, v.w * v.w));
+        const float ssum = warp_sum_dd_f32(acc);
+        const float inv = gdn_safe_rsqrt(ssum + eps);
         v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
         p4[lane] = v;
         return;
@@ -240,16 +267,14 @@ __global__ void __launch_bounds__(32, 8) gdn_l2_kernel(float* __restrict__ x, in
     if ((cols & 3) == 0 && is_aligned_16(p)) {
         const int c4 = cols >> 2;
         float4* p4 = reinterpret_cast<float4*>(p);
-        double acc = 0.0;
+        GdnFp32Dd acc{0.0f, 0.0f};
         for (int i = lane; i < c4; i += 32) {
             const float4 v = p4[i];
-            acc += static_cast<double>(v.x) * static_cast<double>(v.x)
-                 + static_cast<double>(v.y) * static_cast<double>(v.y)
-                 + static_cast<double>(v.z) * static_cast<double>(v.z)
-                 + static_cast<double>(v.w) * static_cast<double>(v.w);
+            acc = gdn_dd_add(acc, fmaf(v.x, v.x, v.y * v.y));
+            acc = gdn_dd_add(acc, fmaf(v.z, v.z, v.w * v.w));
         }
-        const double ssum = warp_sum_f64(acc);
-        const float inv = static_cast<float>(1.0 / sqrt(ssum + static_cast<double>(eps)));
+        const float ssum = warp_sum_dd_f32(acc);
+        const float inv = gdn_safe_rsqrt(ssum + eps);
         for (int i = lane; i < c4; i += 32) {
             float4 v = p4[i];
             v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
@@ -258,14 +283,15 @@ __global__ void __launch_bounds__(32, 8) gdn_l2_kernel(float* __restrict__ x, in
         return;
     }
 #endif
-    double acc = 0.0;
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) acc += (double) p[i] * (double) p[i];
-    const double ssum = warp_sum_f64(acc);
-    const float inv = (float) (1.0 / sqrt(ssum + (double) eps));
+    GdnFp32Dd acc{0.0f, 0.0f};
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) acc = gdn_dd_add(acc, p[i] * p[i]);
+    const float ssum = warp_sum_dd_f32(acc);
+    const float inv = gdn_safe_rsqrt(ssum + eps);
     for (int i = threadIdx.x; i < cols; i += blockDim.x) p[i] *= inv;
 }
 
 /// y = rms_norm(o, eps) * ssm_norm * sigmoid(z), one warp per head, norm over that head's S values.
+/// Wave s11p35: Pure-FP32 Neumaier double-float + Wave32 DPP + rsqrtf (zero FP64 on RDNA3).
 __global__ void __launch_bounds__(32, 8) gdn_out_norm_kernel(const float* __restrict__ o, const float* __restrict__ z,
                                     const float* __restrict__ ssm_norm, float* __restrict__ y, int S,
                                     float eps) {
@@ -273,18 +299,18 @@ __global__ void __launch_bounds__(32, 8) gdn_out_norm_kernel(const float* __rest
     const float* po = o + (size_t) h * S;
     const float* pz = z + (size_t) h * S;
     float* py = y + (size_t) h * S;
+    const float inv_s = (S > 0) ? (1.0f / static_cast<float>(S)) : 0.0f;
 #if defined(__HIP_PLATFORM_AMD__)
     const int lane = static_cast<int>(threadIdx.x);
     if (S == 128 && is_aligned_16(po) && is_aligned_16(pz) && is_aligned_16(ssm_norm) && is_aligned_16(py)) {
         const float4 ov = reinterpret_cast<const float4*>(po)[lane];
         const float4 zv = reinterpret_cast<const float4*>(pz)[lane];
         const float4 nv = reinterpret_cast<const float4*>(ssm_norm)[lane];
-        const double acc = static_cast<double>(ov.x) * static_cast<double>(ov.x)
-                         + static_cast<double>(ov.y) * static_cast<double>(ov.y)
-                         + static_cast<double>(ov.z) * static_cast<double>(ov.z)
-                         + static_cast<double>(ov.w) * static_cast<double>(ov.w);
-        const double ssum = warp_sum_f64(acc);
-        const float inv = static_cast<float>(1.0 / sqrt(ssum / static_cast<double>(S) + static_cast<double>(eps)));
+        GdnFp32Dd acc{0.0f, 0.0f};
+        acc = gdn_dd_add(acc, fmaf(ov.x, ov.x, ov.y * ov.y));
+        acc = gdn_dd_add(acc, fmaf(ov.z, ov.z, ov.w * ov.w));
+        const float ssum = warp_sum_dd_f32(acc);
+        const float inv = gdn_safe_rsqrt(fmaf(ssum, inv_s, eps));
         float4 yv;
         yv.x = ov.x * inv * nv.x * sigmoid_f(zv.x);
         yv.y = ov.y * inv * nv.y * sigmoid_f(zv.y);
@@ -299,16 +325,14 @@ __global__ void __launch_bounds__(32, 8) gdn_out_norm_kernel(const float* __rest
         const float4* pz4 = reinterpret_cast<const float4*>(pz);
         const float4* pn4 = reinterpret_cast<const float4*>(ssm_norm);
         float4* py4 = reinterpret_cast<float4*>(py);
-        double acc = 0.0;
+        GdnFp32Dd acc{0.0f, 0.0f};
         for (int i = lane; i < s4; i += 32) {
             const float4 ov = po4[i];
-            acc += static_cast<double>(ov.x) * static_cast<double>(ov.x)
-                 + static_cast<double>(ov.y) * static_cast<double>(ov.y)
-                 + static_cast<double>(ov.z) * static_cast<double>(ov.z)
-                 + static_cast<double>(ov.w) * static_cast<double>(ov.w);
+            acc = gdn_dd_add(acc, fmaf(ov.x, ov.x, ov.y * ov.y));
+            acc = gdn_dd_add(acc, fmaf(ov.z, ov.z, ov.w * ov.w));
         }
-        const double ssum = warp_sum_f64(acc);
-        const float inv = static_cast<float>(1.0 / sqrt(ssum / static_cast<double>(S) + static_cast<double>(eps)));
+        const float ssum = warp_sum_dd_f32(acc);
+        const float inv = gdn_safe_rsqrt(fmaf(ssum, inv_s, eps));
         for (int i = lane; i < s4; i += 32) {
             const float4 ov = po4[i];
             const float4 zv = pz4[i];
@@ -323,10 +347,10 @@ __global__ void __launch_bounds__(32, 8) gdn_out_norm_kernel(const float* __rest
         return;
     }
 #endif
-    double acc = 0.0;
-    for (int i = threadIdx.x; i < S; i += blockDim.x) acc += (double) po[i] * (double) po[i];
-    const double ssum = warp_sum_f64(acc);
-    const float inv = (float) (1.0 / sqrt(ssum / (double) S + (double) eps));
+    GdnFp32Dd acc{0.0f, 0.0f};
+    for (int i = threadIdx.x; i < S; i += blockDim.x) acc = gdn_dd_add(acc, po[i] * po[i]);
+    const float ssum = warp_sum_dd_f32(acc);
+    const float inv = gdn_safe_rsqrt(fmaf(ssum, inv_s, eps));
     for (int i = threadIdx.x; i < S; i += blockDim.x)
         py[i] = po[i] * inv * ssm_norm[i] * sigmoid_f(pz[i]);
 }

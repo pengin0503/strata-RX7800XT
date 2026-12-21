@@ -52,6 +52,11 @@
 
 #include "native_qsa_gate.cuh"
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#include "../hip/swift_w7_kq_gr_callsite_bridge_gfx1101.hpp"
+#include "../hip/swift_w8_to_w11_unified_bridge_gfx1101.hpp"
+#endif
+
 namespace strata::kernels {
 
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
@@ -368,6 +373,15 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_mmvq_args(n_in, n_out, ncols, 256, weights, x_q8_1, y, stream);
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    const bool w7_q4k_ok =
+        strata::kernels::swift_w7_kq_gr_bridge::w7_kq_bridge_eligible(12, n_in, n_out, ncols);
+    const uint32_t w8_11_q4k_mask = strata::swift_bridge::w8_to_w11_active_mask();
+    const bool w8_mul24_on =
+        (w8_11_q4k_mask & (1u << strata::swift_bridge::kW8Mul24KquantWmma)) != 0u;
+    (void) w7_q4k_ok;
+    (void) w8_mul24_on;
+#endif
     if (rdna_kq_mmvq(12, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     dispatch_large_tail<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream,
         [&](const Q81Block* x, cudaStream_t s, dim3 threads) {
@@ -383,6 +397,11 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
     validate_mmvq_args(n_in, n_out, ncols, 256, weights, x_q8_1, y, stream);
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    const bool w7_q6k_ok =
+        strata::kernels::swift_w7_kq_gr_bridge::w7_kq_bridge_eligible(14, n_in, n_out, ncols);
+    (void) w7_q6k_ok;
+#endif
     if (rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     dispatch_large_tail<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream,
         [&](const Q81Block* x, cudaStream_t s, dim3 threads) {

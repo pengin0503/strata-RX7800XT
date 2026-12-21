@@ -169,6 +169,9 @@ STRATA_ENV_RAW(adapt_fetch_margin_raw, "STRATA_ADAPT_FETCH_MARGIN")
 STRATA_ENV_SET(adapt_fetch_verify_on, "STRATA_ADAPT_FETCH_VERIFY")
 STRATA_ENV_SET(cold_overlap_on, "STRATA_COLD_OVERLAP")
 STRATA_ENV_SET(head_host_off, "STRATA_HEAD_HOST_OFF")
+STRATA_ENV_RAW(kv_disk_dir_raw, "STRATA_KV_DISK_DIR")
+STRATA_ENV_EQ1(kv_fp8_on, "STRATA_KV_FP8")
+STRATA_ENV_EQ1(hc_q8_env_on, "STRATA_HC_Q8")
 
 /// Per-turn / per-request snapshot of dynamic STRATA_* flags consulted inside
 /// tight decode, adaptation, refill, and slot loops. Always refreshed via

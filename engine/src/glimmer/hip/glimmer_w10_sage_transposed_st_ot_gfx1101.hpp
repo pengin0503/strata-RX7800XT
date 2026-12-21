@@ -35,6 +35,8 @@
 #include <limits>
 #include <vector>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -89,24 +91,12 @@ static_assert(kMaxVgprBudget <= 64U,
 // ============================================================================
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W10_SAGE_ST_OT";
 
-[[nodiscard]] inline bool parse_env_default_on(const char* val) noexcept {
-  if (val == nullptr || val[0] == '\0') {
-    return true;
-  }
-  if (std::strcmp(val, "0") == 0 ||
-      std::strcmp(val, "false") == 0 ||
-      std::strcmp(val, "FALSE") == 0 ||
-      std::strcmp(val, "no") == 0 ||
-      std::strcmp(val, "NO") == 0 ||
-      std::strcmp(val, "off") == 0 ||
-      std::strcmp(val, "OFF") == 0) {
+[[nodiscard]] inline bool w10_sage_st_ot_enabled() noexcept {
+  if (const char* v = std::getenv(kEnvVar);
+      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
     return false;
   }
-  return true;
-}
-
-[[nodiscard]] inline bool w10_sage_st_ot_enabled() noexcept {
-  return parse_env_default_on(std::getenv(kEnvVar));
+  return strata::rdna3::env_enabled(kEnvVar, true);
 }
 
 // ============================================================================
@@ -172,18 +162,13 @@ GLIMMER_W10_INLINE f32x8_t wmma_f32_16x16x16_f16_gfx1101(
 // Fast packed 4-element dot product via v_dot4_i32_iu8 (offset-binary safe for INT8 -> UINT8).
 GLIMMER_W10_INLINE int32_t dot4_i32_iu8_gfx1101(
     uint32_t a_u8x4, uint32_t b_u8x4, int32_t acc) noexcept {
-  int32_t res = acc;
-  asm volatile(
-      "v_dot4_i32_iu8 %0, %1, %2, %3\n"
-      : "=v"(res)
-      : "v"(a_u8x4), "v"(b_u8x4), "v"(acc));
-  return res;
+  return strata::rdna3::dot4_iu8(a_u8x4, b_u8x4, acc);
 }
 
 // Base-2 exponential via native v_exp_f32.
 GLIMMER_W10_INLINE float v_exp2_f32_gfx1101(float x) noexcept {
   float y = 0.0f;
-  asm volatile("v_exp_f32 %0, %1\n" : "=v"(y) : "v"(x));
+  asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
   return y;
 }
 
@@ -194,75 +179,7 @@ GLIMMER_W10_INLINE float v_exp2_f32_gfx1101(float x) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
   return __half2float(__float2half(x));
 #else
-  uint32_t fbits = 0;
-  std::memcpy(&fbits, &x, sizeof(fbits));
-  const uint32_t sign = (fbits >> 16) & 0x8000U;
-  const int32_t exp = static_cast<int32_t>((fbits >> 23) & 0xFFU) - 127 + 15;
-  uint32_t mant = fbits & 0x007FFFFFU;
-
-  uint16_t h = 0;
-  if (exp <= 0) {
-    if (exp < -10) {
-      h = static_cast<uint16_t>(sign);
-    } else {
-      mant |= 0x00800000U;
-      const int shift = 14 - exp;
-      uint32_t half_mant = mant >> shift;
-      const uint32_t rem_mask = (1U << shift) - 1U;
-      const uint32_t rem = mant & rem_mask;
-      const uint32_t midway = 1U << (shift - 1);
-      if (rem > midway || (rem == midway && (half_mant & 1U) != 0U)) {
-        ++half_mant;
-      }
-      h = static_cast<uint16_t>(sign | half_mant);
-    }
-  } else if (exp >= 31) {
-    h = static_cast<uint16_t>(sign | 0x7C00U | (mant != 0U && exp == 143 ? 0x0200U : 0U));
-  } else {
-    uint32_t half_mant = mant >> 13;
-    const uint32_t rem = mant & 0x1FFFU;
-    if (rem > 0x1000U || (rem == 0x1000U && (half_mant & 1U) != 0U)) {
-      ++half_mant;
-      if (half_mant == 0x0400U) {
-        half_mant = 0;
-        const int32_t new_exp = exp + 1;
-        if (new_exp >= 31) {
-          h = static_cast<uint16_t>(sign | 0x7C00U);
-        } else {
-          h = static_cast<uint16_t>(sign | (static_cast<uint32_t>(new_exp) << 10));
-        }
-        goto convert_back;
-      }
-    }
-    h = static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | half_mant);
-  }
-
-convert_back:
-  const uint32_t hsign = (static_cast<uint32_t>(h) & 0x8000U) << 16;
-  const uint32_t hexp = (h >> 10) & 0x1FU;
-  const uint32_t hmant = h & 0x03FFU;
-  uint32_t out_bits = 0;
-  if (hexp == 0U) {
-    if (hmant == 0U) {
-      out_bits = hsign;
-    } else {
-      int e = -14;
-      uint32_t m = hmant;
-      while ((m & 0x0400U) == 0U) {
-        m <<= 1;
-        --e;
-      }
-      m &= 0x03FFU;
-      out_bits = hsign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
-    }
-  } else if (hexp == 31U) {
-    out_bits = hsign | 0x7F800000U | (hmant << 13);
-  } else {
-    out_bits = hsign | ((hexp + 112U) << 23) | (hmant << 13);
-  }
-  float out = 0.0f;
-  std::memcpy(&out, &out_bits, sizeof(out));
-  return out;
+  return strata::rdna3::f16_to_f32(strata::rdna3::f32_to_f16(x));
 #endif
 }
 
@@ -285,8 +202,9 @@ GLIMMER_W10_INLINE float quantize_row_sym_i8(
       max_abs = a;
     }
   }
-  const float scale = (max_abs > kQuantEps) ? (max_abs / kInt8Max) : 1.0f;
-  const float inv_scale = (max_abs > kQuantEps) ? (kInt8Max / max_abs) : 0.0f;
+  const bool valid_max = std::isfinite(max_abs) && (max_abs > kQuantEps);
+  const float scale = valid_max ? (max_abs / kInt8Max) : 1.0f;
+  const float inv_scale = valid_max ? (kInt8Max / max_abs) : 0.0f;
   for (int d = 0; d < head_dim; ++d) {
     int qv = static_cast<int>(std::nearbyint(src[d] * inv_scale));
     if (qv > 127) qv = 127;
@@ -600,7 +518,7 @@ inline bool sage_transposed_st_ot_attn_w10(
 
       // Finalize: normalize by lane-local l_q and transpose O^T[d, q_local] -> O[q_local, d].
       for (int qi = 0; qi < q_valid; ++qi) {
-        const float inv_l = (l_q[qi] > 0.0f) ? (1.0f / l_q[qi]) : 0.0f;
+        const float inv_l = (l_q[qi] > 0.0f && std::isfinite(l_q[qi])) ? (1.0f / l_q[qi]) : 0.0f;
         float* o_dst = o + q_head_base + static_cast<std::size_t>(q_base + qi) * d_dim;
         for (int d = 0; d < d_dim; ++d) {
           o_dst[d] = o_t[static_cast<std::size_t>(d) * kWmmaM + qi] * inv_l;

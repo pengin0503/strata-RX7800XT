@@ -48,7 +48,7 @@ constexpr int A_STRIDE = 48;
 #if defined(STRATA_DENSE_FP4_DEV)
 template <int O>
 __device__ __forceinline__ float warp_xor_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     const int x = __float_as_int(v);
     if constexpr (O == 16)
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
@@ -427,7 +427,7 @@ bool available() {
 }
 
 bool enabled() {
-    const char* v = std::getenv("STRATA_PF_DENSE_FP4");
+    static const char* v = std::getenv("STRATA_PF_DENSE_FP4");
     bool env_on = true;
     if (v != nullptr && v[0] != '\0') {
         errno = 0;

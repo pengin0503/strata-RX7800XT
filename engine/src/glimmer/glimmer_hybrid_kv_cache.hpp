@@ -386,14 +386,18 @@ class HybridKvCacheManager {
       if (bid >= blocks_.size()) continue;
       auto& meta = blocks_[bid];
       if (meta.ref_count > 0U) --meta.ref_count;
-      if (meta.ref_count == 0U && meta.prefix_hash == 0ULL) {
+      if (meta.ref_count == 0U) {
+        // Wave s11p39: Release MALL hot pin even for sealed prefix pages once unreferenced
+        // so long conversations cannot permanently leak 64 MiB MALL pin quota.
         if (meta.state == BlockState::kPinnedHotMall) unpin_hot_page_mall(bid);
-        meta.state = BlockState::kFree;
+        if (meta.prefix_hash == 0ULL) {
+          meta.state = BlockState::kFree;
         meta.valid_tokens = 0;
         if (meta.tier == MemoryTier::kVramDevice) {
           free_vram_.push_back(bid);
         } else if (meta.tier == MemoryTier::kHostPinnedDdr5) {
           free_host_.push_back(bid);
+        }
         }
       }
     }
@@ -409,13 +413,31 @@ class HybridKvCacheManager {
   // Evicts the least-recently-used unreferenced sealed prefix page via strata::common::LruLeafIndex.
   // Pages still referenced by an active sequence (ref_count > 0) are NEVER evicted to prevent aliasing.
   [[nodiscard]] bool evict_oldest_prefix_page() {
-    const auto oldest = prefix_lru_.oldest();
-    if (!oldest.has_value()) return false;
-    const uint64_t tick = oldest->first;
-    const BlockId bid = static_cast<BlockId>(oldest->second);
-    if (bid >= blocks_.size()) return false;
+    // Wave s11p39: Avoid head-of-line eviction stall when the oldest prefix page is still
+    // referenced (ref_count > 0): bump its tick to the back of LRU and check the next candidate.
+    const size_t max_probes = std::min<size_t>(prefix_lru_.size(), 16U);
+    uint64_t tick = 0ULL;
+    BlockId bid = kInvalidBlock;
+    bool found = false;
+    for (size_t probe = 0; probe < max_probes; ++probe) {
+      const auto oldest = prefix_lru_.oldest();
+      if (!oldest.has_value()) return false;
+      const uint64_t cand_tick = oldest->first;
+      const BlockId cand_bid = static_cast<BlockId>(oldest->second);
+      if (cand_bid >= blocks_.size()) return false;
+      auto& cand_meta = blocks_[cand_bid];
+      if (cand_meta.ref_count == 0U) {
+        tick = cand_tick;
+        bid = cand_bid;
+        found = true;
+        break;
+      }
+      prefix_lru_.erase(cand_tick, cand_bid);
+      cand_meta.last_use_tick = ++lru_tick_;
+      prefix_lru_.insert(cand_meta.last_use_tick, cand_bid);
+    }
+    if (!found) return false;
     auto& meta = blocks_[bid];
-    if (meta.ref_count > 0U) return false;
     prefix_lru_.erase(tick, bid);
     if (meta.prefix_hash != 0ULL) {
       prefix_index_.erase(meta.prefix_hash);

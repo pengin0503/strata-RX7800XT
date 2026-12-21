@@ -13,6 +13,7 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "kv_disk_backing.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/fuse_decode.hpp"
 #include "strata/kernels/rope.hpp"
@@ -35,6 +36,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "../kernels/hip/swift_w3_to_w11_master_wiring_gfx1101.hpp"
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 #include "strata/kernels/cpu/swift_layout.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -57,6 +59,13 @@
 #include <mutex>
 #include <vector>
 namespace strata::core {
+inline uint32_t layer_swift_master_active_mask() noexcept {
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+    return ::strata::swift_master::master_active_mask();
+#else
+    return ::strata::swift_master::w8_w11_active_mask() << ::strata::swift_master::kW3W4ArmCount;
+#endif
+}
 #include "layer_pr18_gdn_moe.inl"
 #include "layer_qsa_kv.inl"
 #include "layer_qsa_block_ple.inl"

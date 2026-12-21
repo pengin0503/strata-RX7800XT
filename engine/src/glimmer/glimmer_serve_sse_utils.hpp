@@ -41,7 +41,7 @@ inline void append_utf8_codepoint(std::string& out, uint32_t cp) {
     out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
     out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
     out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  } else {
+  } else if (cp <= 0x10FFFFU) {
     out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
     out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
     out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
@@ -466,7 +466,8 @@ struct StreamMetrics {
   double df2_avg_accept = 0.0;
 
   [[nodiscard]] size_t total_tokens() const noexcept {
-    return prompt_tokens + completion_tokens;
+    const size_t mx = std::numeric_limits<size_t>::max();
+    return (completion_tokens > mx - prompt_tokens) ? mx : (prompt_tokens + completion_tokens);
   }
 
   [[nodiscard]] double tok_per_s() const noexcept {

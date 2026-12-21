@@ -38,7 +38,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_rope RDNA3/RDNA4 path requi
 #endif
 
 __device__ __forceinline__ float warp_sum(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, true));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
@@ -209,8 +209,12 @@ RopeTab rope_table_for(const RopeScaling& scaling) {
 void native_rope_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_rope_enabled() { return enabled.load(std::memory_order_relaxed); }
 bool native_norm_rope_usable(int head_dim, int n_rot) {
-    const char* off = std::getenv("STRATA_NO_NORM_ROPE");
-    if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
+    // Wave s11p37: cache STRATA_NO_NORM_ROPE (0 dynamic toggles; STRATA_ROPE_TABLE stays dynamic).
+    static const bool s_disabled = []() {
+        const char* off = std::getenv("STRATA_NO_NORM_ROPE");
+        return off != nullptr && off[0] != '\0' && off[0] != '0';
+    }();
+    if (s_disabled) return false;
 #if defined(__HIPCC__)
     const bool on = strata::core::resolve_fusion_flag("STRATA_NORM_ROPE", /*fallback_mega_fuse=*/true);
 #else

@@ -41,6 +41,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "rdna3_gfx1101_common.hpp"
+#include "gdn_numerical_guard_gfx1101.hpp"
 #include <cstring>
 
 #if defined(__HIPCC__)
@@ -77,9 +79,7 @@ inline constexpr bool        kNoCaptureAlloc   = true;
 //   - "0" -> disabled.
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_SWIFT_W11_FUSED_GDN_DEC_INPLACE");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_SWIFT_W11_FUSED_GDN_DEC_INPLACE", true);
 }
 
 // ============================================================================
@@ -130,65 +130,11 @@ struct GdnDecStats {
 // IEEE-754 Binary16 Conversion Helpers (RNE, safe bit-casts)
 // ============================================================================
 STRATA_W11_HD std::uint16_t fp32_to_fp16_rne_safe(float f) noexcept {
-    std::uint32_t bits = 0u;
-    std::memcpy(&bits, &f, sizeof(bits));
-    const std::uint32_t sign = (bits >> 16u) & 0x8000u;
-    const std::uint32_t exp  = (bits >> 23u) & 0xffu;
-    const std::uint32_t mant = bits & 0x7fffffu;
-
-    if (exp == 0xffu) {
-        if (mant != 0u) return static_cast<std::uint16_t>(sign | 0x7e00u);
-        return static_cast<std::uint16_t>(sign | 0x7c00u);
-    }
-    const int new_exp = static_cast<int>(exp) - 127 + 15;
-    if (new_exp >= 31) {
-        return static_cast<std::uint16_t>(sign | 0x7c00u);
-    }
-    if (new_exp <= 0) {
-        if (new_exp < -10) return static_cast<std::uint16_t>(sign);
-        const std::uint32_t m = mant | 0x800000u;
-        const std::uint32_t shift = static_cast<std::uint32_t>(14 - new_exp);
-        const std::uint32_t half = 1u << (shift - 1u);
-        std::uint32_t res = m >> shift;
-        const std::uint32_t rem = m & ((1u << shift) - 1u);
-        if (rem > half || (rem == half && (res & 1u) != 0u)) ++res;
-        return static_cast<std::uint16_t>(sign | res);
-    }
-    std::uint32_t res = (static_cast<std::uint32_t>(new_exp) << 10u) | (mant >> 13u);
-    const std::uint32_t rem = mant & 0x1fffu;
-    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u) != 0u)) {
-        ++res;
-    }
-    return static_cast<std::uint16_t>(sign | res);
+    return strata::rdna3::f32_to_f16(f);
 }
 
 STRATA_W11_HD float fp16_to_fp32_safe(std::uint16_t h) noexcept {
-    const std::uint32_t sign = (static_cast<std::uint32_t>(h) & 0x8000u) << 16u;
-    const std::uint32_t exp  = (static_cast<std::uint32_t>(h) >> 10u) & 0x1fu;
-    const std::uint32_t mant = static_cast<std::uint32_t>(h) & 0x3ffu;
-
-    std::uint32_t out = 0u;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            out = sign;
-        } else {
-            int e = -14;
-            std::uint32_t m = mant;
-            while ((m & 0x400u) == 0u) {
-                m <<= 1u;
-                --e;
-            }
-            m &= 0x3ffu;
-            out = sign | (static_cast<std::uint32_t>(e + 127) << 23u) | (m << 13u);
-        }
-    } else if (exp == 31u) {
-        out = sign | 0x7f800000u | (mant << 13u);
-    } else {
-        out = sign | ((exp + 112u) << 23u) | (mant << 13u);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &out, sizeof(f));
-    return f;
+    return strata::rdna3::f16_to_f32(h);
 }
 
 // ============================================================================
@@ -267,15 +213,7 @@ STRATA_W11_D float rdna3_wave32_butterfly_max(float val) noexcept {
 STRATA_W11_D void rdna3_dual_fmac_f32(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile(
-        "v_dual_fmac_f32 %0, %2, %3 :: v_dual_fmac_f32 %1, %4, %5"
-        : "+v"(acc0), "+v"(acc1)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
-#else
-    acc0 = std::fma(a0, b0, acc0);
-    acc1 = std::fma(a1, b1, acc1);
-#endif
+    strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
 // ============================================================================
@@ -307,7 +245,8 @@ STRATA_W11_HD void compute_alpha_beta_gates(
     float a_log,
     float& out_g,
     float& out_beta) noexcept {
-    out_g    = -std::exp(a_log) * softplus_f32(raw_alpha + dt_bias);
+    // Wave s11p33: prevent -Inf * 0.0f = NaN and enforce contractive log-gate in [-80, 0].
+    out_g    = strata::kernels::gdn_num::safe_gdn_log_gate(raw_alpha, dt_bias, a_log);
     out_beta = sigmoid_f32(raw_beta);
 }
 
@@ -653,7 +592,8 @@ __global__ STRATA_W11_LB_512_1 void gdn_dec_inplace_w11_kernel(
     const float al    = a_log ? a_log[hv] : 0.0f;
     float g_val = 0.0f, beta_val = 0.0f;
     compute_alpha_beta_gates(raw_a, raw_b, db, al, g_val, beta_val);
-    const float decay = expf(g_val);
+    // Wave s11p34: Cody-Waite contractive decay guard (<= 1 ULP, 0 NaN/Inf).
+    const float decay = strata::kernels::gdn_num::safe_gdn_decay(g_val);
 
     // Causal conv1d + SiLU + L2 norm for Q and K
     float q_sq = 0.0f, k_sq = 0.0f;
@@ -731,18 +671,42 @@ __global__ STRATA_W11_LB_512_1 void gdn_dec_inplace_w11_kernel(
         v_val = rdna3_wave32_butterfly_sum(v_val);
 
         const std::size_t row_off = head_off + static_cast<std::size_t>(r) * head_k_dim;
-        float stk = 0.0f;
-        for (int d = lane; d < head_k_dim; d += kWaveSize) {
-            stk = fmaf(state_in[row_off + d] * decay, s_k[d], stk);
-        }
-        stk = rdna3_wave32_butterfly_sum(stk);
-        const float delta = (v_val - stk) * beta_val;
-
+        // Wave s11p34: cache s_scaled in registers for head_k_dim <= 128 (halves global state_in loads)
+        // and sanitize writeback with finite/bounded state guard.
         float yr = 0.0f;
-        for (int d = lane; d < head_k_dim; d += kWaveSize) {
-            const float sn = fmaf(delta, s_k[d], state_in[row_off + d] * decay);
-            state_out[row_off + d] = sn;
-            yr = fmaf(sn, s_q[d], yr);
+        if (head_k_dim <= 128) {
+            float s_scaled[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float stk = 0.0f;
+            int idx = 0;
+            for (int d = lane; d < head_k_dim; d += kWaveSize, ++idx) {
+                const float sd = state_in[row_off + d] * decay;
+                s_scaled[idx] = sd;
+                stk = fmaf(sd, s_k[d], stk);
+            }
+            stk = rdna3_wave32_butterfly_sum(stk);
+            const float delta = (v_val - stk) * beta_val;
+
+            idx = 0;
+            for (int d = lane; d < head_k_dim; d += kWaveSize, ++idx) {
+                const float sn = strata::kernels::gdn_num::sanitize_state_elem(
+                    fmaf(delta, s_k[d], s_scaled[idx]));
+                state_out[row_off + d] = sn;
+                yr = fmaf(sn, s_q[d], yr);
+            }
+        } else {
+            float stk = 0.0f;
+            for (int d = lane; d < head_k_dim; d += kWaveSize) {
+                stk = fmaf(state_in[row_off + d] * decay, s_k[d], stk);
+            }
+            stk = rdna3_wave32_butterfly_sum(stk);
+            const float delta = (v_val - stk) * beta_val;
+
+            for (int d = lane; d < head_k_dim; d += kWaveSize) {
+                const float sn = strata::kernels::gdn_num::sanitize_state_elem(
+                    fmaf(delta, s_k[d], state_in[row_off + d] * decay));
+                state_out[row_off + d] = sn;
+                yr = fmaf(sn, s_q[d], yr);
+            }
         }
         yr = rdna3_wave32_butterfly_sum(yr) * q_scale;
         if (lane == 0) s_y[r] = yr;

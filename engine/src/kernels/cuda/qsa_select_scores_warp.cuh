@@ -170,7 +170,7 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
             r += qsa_shfl_xor_f32<2>(r);
             r += qsa_shfl_xor_f32<1>(r);
             // lane 8h holds head h's full sum: gather to lane 0 and add the relus in head order, as the warp kernel
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
             const float s1 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(r), 8));
             const float s2 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(r), 16));
             const float s3 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(r), 24));
@@ -694,7 +694,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, (V <= 8 ? 4 : 2)) block_scor
         qsa_halve_step<1>(v, cnt, lane);
         // lane l holds value j = l >> SH = qi * 4 + h; the head-0 lane of each query gathers heads 1-3
         const int j = lane >> SH, qi = j >> 2;
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
         const float d1 = qsa_shfl_xor_f32<(1 << SH)>(v[0]);
         const float d2 = qsa_shfl_xor_f32<(2 << SH)>(v[0]);
         const float d3 = qsa_shfl_xor_f32<(1 << SH)>(d2);

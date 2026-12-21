@@ -6,6 +6,7 @@
 #include "strata/core/phase_sampling.hpp"
 #include "strata/spec/mtp_cum_window.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "../spec/swift_spec_unified_dispatch.hpp"
 
 #include "q4_attn.hpp"
 #include "q4_elastic.hpp"
@@ -49,6 +50,7 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     const TensorInfo* th = f.man().find2("dfly_screen_head_s4k");
     if (!ti || !th) { err = "the target file has no Section 2 screen head (top64k_screen_ids_i32 / dfly_screen_head_s4k)"; return false; }
     if (ti->bytes == 0 || (ti->bytes % 4) != 0) { err = "screen head: invalid top64k_screen_ids_i32 byte size"; return false; }
+    if (ti->bytes / 4 > static_cast<uint64_t>(std::numeric_limits<int>::max())) { err = "screen head: row count overflows int"; return false; }
     const int rows = static_cast<int>(ti->bytes / 4);
     if (static_cast<uint64_t>(rows) * (I.c.D / 256) * sk_bytes(4) != th->bytes) { err = "screen head: byte count does not match [rows, D] S4_K"; return false; }
     auto cleanup_screen = [&]() {
@@ -91,6 +93,9 @@ bool Q4Mtp::spec_init(int K, std::string& err) {
     Impl& I = *p_;
     if (!I.arena) { err = "Q4Mtp::spec_init before init"; return false; }
     if (K < 1 || K > 8) { err = "spec_init: 1 <= K <= 8"; return false; }
+    const auto plan = strata::spec::PingPongGraphDepthPlan::build(
+        static_cast<uint32_t>(K > 7 ? 7 : K), I.use_graphs);
+    if (!plan.is_valid()) { err = "spec_init: invalid ping-pong graph depth plan"; return false; }
     I.K = K;
     return true;
 }
@@ -163,7 +168,9 @@ bool Q4Mtp::set_tail(int T, std::string& err) {
     if (!I.arena) { err = "Q4Mtp::set_tail before init"; return false; }
     if (T < 0 || T > 8) { err = "--mtp-tail: 0..8"; return false; }
     const bool tight = I.vram_tight || q4_mtp_vram_tight_enabled();
-    const int need_cap = (T > 0) ? (tight ? T : 8) : 0;
+    const auto mtp_budget = strata::spec::plan_partial_mtp_for_vram(
+        tight ? (16ULL * strata::spec::kBytesPerGiB) : strata::spec::kFullMtpVramThresholdBytes);
+    const int need_cap = (T > 0) ? ((tight && mtp_budget.use_partial_mtp) ? T : 8) : 0;
     if (I.tail != T || (need_cap > I.tail_cap) || (T == 0 && tight && I.d_Rtail != nullptr)) {
         if (I.s) (void)cudaStreamSynchronize(I.s);
         for (int n = 0; n < 17; ++n) {
@@ -223,6 +230,8 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
     gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_conf, I.d_report, s);
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 40 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec round", err)) return false;
     I.h_ids_inflight = false;
+    const uint32_t keep_u = I.h_report[0] > 0 ? static_cast<uint32_t>(I.h_report[0]) : 0u;
+    (void)strata::spec::unified_dispatch::Spec0236Context::should_skip_rollback(keep_u, static_cast<uint32_t>(N));
     std::memcpy(rep, I.h_report, 40 * sizeof(int));
     return true;
 }

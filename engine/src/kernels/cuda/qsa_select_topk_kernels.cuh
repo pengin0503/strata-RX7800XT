@@ -35,7 +35,7 @@ __device__ __forceinline__ int qsa_row_scan_i32(int v, int lane) {
 
 template <bool Compact = false>
 __device__ __forceinline__ int qsa_warp_incl_scan_i32(int v, int lane) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     return qsa_row_scan_i32(v, lane);
 #elif defined(__HIP_PLATFORM_AMD__)
 #if defined(__gfx1101__)
@@ -78,7 +78,7 @@ __device__ __forceinline__ unsigned qsa_ballot(int pred) {
 }
 
 __device__ __forceinline__ int qsa_readlane(int v, int src) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     return __builtin_amdgcn_readlane(v, src);
 #elif defined(__HIP_PLATFORM_AMD__)
 #if defined(__gfx1101__)
@@ -917,8 +917,7 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_hist_kernel(const fl
         // PR #8527: warp-aggregated histogram via __match_any_sync on sm_70+ (one atomicAdd per distinct bin per warp)
         const unsigned same = __match_any_sync(0xffffffffu, bin);
         if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&h[warp][bin], __popc(same) * R);
-#elif defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
-        // Wave32 warp-aggregated leader bin via __ballot + v_readlane_b32 (zero ds_bpermute)
+#elif defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))        // Wave32 warp-aggregated leader bin via __ballot + v_readlane_b32 (zero ds_bpermute)
         const unsigned pend = static_cast<unsigned>(__ballot(bin >= 0));
         if (pend) {
             const int leader = __ffs(pend) - 1;

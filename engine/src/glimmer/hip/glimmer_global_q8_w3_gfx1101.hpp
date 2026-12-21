@@ -587,7 +587,7 @@ inline void global_q8_splitk_sim(
         o[static_cast<std::size_t>(d)] = std::fma(part_o[po_base + static_cast<std::size_t>(d)], w, o[static_cast<std::size_t>(d)]);
       }
     }
-    const float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
+    const float inv_l = (global_l > 0.0f && isfinite(global_l)) ? (1.0f / global_l) : 0.0f;
     const std::size_t q_base = static_cast<std::size_t>(qh) * kHeadDim;
     for (int d = 0; d < kHeadDim; ++d) {
       const float g = Gate[q_base + static_cast<std::size_t>(d)];
@@ -601,12 +601,30 @@ inline void global_q8_splitk_sim(
 
 #if defined(__HIPCC__)
 // --- gfx1101 Wave32 Device Helpers & Kernels (SCR = 0 B, STRATA_KV_FP8=0) ---
+inline constexpr float kQ8Log2E = 1.44269504088896340736f;
+
 __device__ __forceinline__ float w3_warp_sum32(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+  float peer = 0.0f;
+  uint32_t bcast = 0u;
+  asm volatile(
+      "v_add_f32_dpp %0, %0, %0 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+      "v_add_f32_dpp %0, %0, %0 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+      "v_add_f32_dpp %0, %0, %0 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+      "v_add_f32_dpp %0, %0, %0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+      "v_permlanex16_b32 %1, %0, -1, -1\n\t"
+      "v_add_f32 %0, %0, %1\n\t"
+      "v_readlane_b32 %2, %0, 15\n\t"
+      "v_mov_b32 %0, %2\n\t"
+      : "+v"(v), "=&v"(peer), "=&s"(bcast));
+  return v;
+#else
 #pragma unroll
   for (int offset = 16; offset >= 1; offset >>= 1) {
     v += __shfl_xor(v, offset, 32);
   }
   return v;
+#endif
 }
 
 // Loads 16 B (4 x uint32_t) safely from Q8_0 quant payload (ptr = head + 8 + c*16).
@@ -699,8 +717,8 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_adaptive_vec4_kernel(
     dot = w3_warp_sum32(dot);
 
     const float new_max = fmaxf(m_max, dot);
-    const float alpha = expf(m_max - new_max);
-    const float p = expf(dot - new_max);
+    const float alpha = exp2f((m_max - new_max) * kQ8Log2E);
+    const float p = exp2f((dot - new_max) * kQ8Log2E);
     l_sum = l_sum * alpha + p;
     o0 *= alpha;
     o1 *= alpha;
@@ -750,7 +768,7 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_reduce_w3_kernel(
 #pragma unroll
   for (int s = 0; s < kSplits; ++s) {
     const size_t ml_idx = static_cast<size_t>(s) * 32ULL + static_cast<size_t>(qh);
-    if (part_l[ml_idx] > 0.0f) {
+    if (part_l[ml_idx] > 0.0f && isfinite(part_m[ml_idx])) {
       global_max = fmaxf(global_max, part_m[ml_idx]);
     }
   }
@@ -761,8 +779,8 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_reduce_w3_kernel(
   for (int s = 0; s < kSplits; ++s) {
     const size_t ml_idx = static_cast<size_t>(s) * 32ULL + static_cast<size_t>(qh);
     const float l = part_l[ml_idx];
-    if (l <= 0.0f) continue;
-    const float w = expf(part_m[ml_idx] - global_max);
+    if (!(l > 0.0f) || !isfinite(part_m[ml_idx])) continue;
+    const float w = exp2f((part_m[ml_idx] - global_max) * kQ8Log2E);
     global_l += l * w;
     const size_t po_off = ml_idx * 128ULL + static_cast<size_t>(lane * 4);
     o0 = fmaf(part_o[po_off + 0], w, o0);
@@ -771,7 +789,7 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_reduce_w3_kernel(
     o3 = fmaf(part_o[po_off + 3], w, o3);
   }
 
-  const float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
+  const float inv_l = (global_l > 0.0f && isfinite(global_l)) ? (1.0f / global_l) : 0.0f;
   const size_t q_off = static_cast<size_t>(qh) * 128ULL + static_cast<size_t>(lane * 4);
   const float vals[4] = {o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l};
 #pragma unroll

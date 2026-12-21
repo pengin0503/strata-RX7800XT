@@ -791,7 +791,13 @@ router_top10_w32_256_resident_plan_kernel(const float* __restrict__ logits, int 
     if (s_bad) {
         if (tid == 0) {
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
-            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+            if (plan_err != nullptr) {
+#if defined(STRATA_USE_HIP)
+                __hip_atomic_store(plan_err, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+                *plan_err = 1; __threadfence_system();
+#endif
+            }
         }
         return;
     }
@@ -958,6 +964,7 @@ router_top10_fast_kernel(const float* __restrict__ logits, int n_tokens, int n_e
         }
     } else {
         if (lane < nsel) { ids[(size_t) t * k + lane] = my_id; weights[(size_t) t * k + lane] = my_w; }
+        else if (lane < k) { ids[(size_t) t * k + lane] = 0; weights[(size_t) t * k + lane] = 0.0f; }
         __threadfence();
         if (lane == 0) {
             float* row_w = weights + (size_t) t * k;

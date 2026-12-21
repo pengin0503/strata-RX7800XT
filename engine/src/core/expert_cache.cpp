@@ -9,6 +9,7 @@
 #include "strata/core/mira_hot_stage_cache.hpp"
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 #include "strata/core/sota_expert_cache_hook.hpp"
+#include "../kernels/hip/swift_w8_to_w11_unified_bridge_gfx1101.hpp"
 #endif
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
@@ -617,6 +618,19 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
                      "strata: STRATA_LAYER_KNAPSACK_CACHE=1: knapsack budget active (requested=%.2f GiB, clamped=%.2f GiB, layers=%lld, experts=%lld)\n",
                      (double) want / 1073741824.0, (double) clamped / 1073741824.0,
                      (long long) n_layers, (long long) n_expert);
+    }
+    if (blob_bytes > 1) {
+        static std::atomic<bool> w8_w11_logged{false};
+        if (!w8_w11_logged.exchange(true, std::memory_order_relaxed)) {
+            namespace sb = strata::swift_bridge;
+            const uint32_t mask = sb::w8_to_w11_active_mask();
+            const uint32_t active = sb::w8_to_w11_active_count(mask);
+            const bool deferred_moe_hc_qsa = (mask & (1u << sb::kW11DeferredMoeHcQsa)) != 0u;
+            std::fprintf(stderr,
+                         "strata: [swift_bridge][expert_cache] active=%u/%u mask=0x%05X "
+                         "deferred_moe_hc_qsa=%d SCR=0B\n",
+                         active, sb::kW8ToW11ArmCount, mask, deferred_moe_hc_qsa ? 1 : 0);
+        }
     }
 #endif
     return true;

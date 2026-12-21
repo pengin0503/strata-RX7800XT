@@ -182,16 +182,34 @@ struct CandidateEdge {
   float cum_log_prob = -std::numeric_limits<float>::infinity();
 };
 
+struct StackFrontier {
+  static constexpr uint32_t kCap = SpecTokenTree::kMaxNodes * DFlash2Config::kSelectorTopK;
+  std::array<CandidateEdge, kCap> data{};
+  uint32_t size = 0U;
+  void push_back(const CandidateEdge& e) noexcept {
+    if (size < kCap) data[size++] = e;
+  }
+  bool empty() const noexcept { return size == 0U; }
+  void erase_at(uint32_t idx) noexcept {
+    if (idx + 1U < size) data[idx] = data[size - 1U];
+    if (size > 0U) --size;
+  }
+};
+
 inline void collect_top_edges_for_node(
     int32_t parent_idx,
     float parent_cum_log_prob,
     const dflash2::DraftCandidateDist& dist,
     const TreeExpandConfig& cfg,
-    std::vector<CandidateEdge>& out_edges) {
+    StackFrontier& out_edges) noexcept {
   const uint32_t lim = std::min<uint32_t>(dist.count, DFlash2Config::kSelectorTopK);
+  const float safe_min_cum =
+      (std::isfinite(cfg.min_cum_prob) && cfg.min_cum_prob > 0.0f) ? cfg.min_cum_prob : 0.0f;
+  const float safe_min_step =
+      (std::isfinite(cfg.min_step_prob) && cfg.min_step_prob > 0.0f) ? cfg.min_step_prob : 0.0f;
   const float log_min_cum =
-      (cfg.min_cum_prob > 0.0f) ? std::log(cfg.min_cum_prob)
-                                : -std::numeric_limits<float>::infinity();
+      (safe_min_cum > 0.0f) ? std::log(safe_min_cum)
+                            : -std::numeric_limits<float>::infinity();
 
   std::array<std::pair<float, uint32_t>, DFlash2Config::kSelectorTopK> sorted{};
   uint32_t valid_count = 0U;
@@ -221,7 +239,7 @@ inline void collect_top_edges_for_node(
   const uint32_t take = std::min<uint32_t>(valid_count, cfg.branch_top_k);
   for (uint32_t i = 0U; i < take; ++i) {
     const float p = sorted[i].first;
-    if (p < cfg.min_step_prob) continue;
+    if (p < safe_min_step) continue;
     const float cum_lp = parent_cum_log_prob + std::log(std::max(p, 1e-12f));
     if (cum_lp < log_min_cum) continue;
     out_edges.push_back(CandidateEdge{
@@ -280,8 +298,8 @@ template <typename DistProvider>
     return tree;
   }
 
-  std::vector<detail::CandidateEdge> frontier;
-  frontier.reserve(SpecTokenTree::kMaxNodes * 4U);
+  // Wave s11p38: stack-allocated frontier eliminates per-step heap allocation.
+  detail::StackFrontier frontier{};
 
   auto expand_node = [&](uint32_t node_idx) {
     if (tree.depth[node_idx] >= cfg.max_depth) return;
@@ -296,19 +314,19 @@ template <typename DistProvider>
 
   while (tree.node_count < max_nodes && !frontier.empty()) {
     // Select globally highest cumulative log-prob candidate edge (best-first pruning).
-    auto best_it = std::max_element(frontier.begin(), frontier.end(),
-                                    [](const detail::CandidateEdge& a,
-                                       const detail::CandidateEdge& b) {
-                                      if (a.cum_log_prob != b.cum_log_prob) {
-                                        return a.cum_log_prob < b.cum_log_prob;
-                                      }
-                                      if (a.step_prob != b.step_prob) {
-                                        return a.step_prob < b.step_prob;
-                                      }
-                                      return a.token_id > b.token_id;
-                                    });
-    const detail::CandidateEdge chosen = *best_it;
-    frontier.erase(best_it);
+    uint32_t best_idx = 0U;
+    for (uint32_t fi = 1U; fi < frontier.size; ++fi) {
+      const auto& a = frontier.data[best_idx];
+      const auto& b = frontier.data[fi];
+      const bool b_better = (a.cum_log_prob != b.cum_log_prob)
+                                ? (a.cum_log_prob < b.cum_log_prob)
+                                : ((a.step_prob != b.step_prob)
+                                       ? (a.step_prob < b.step_prob)
+                                       : (a.token_id > b.token_id));
+      if (b_better) best_idx = fi;
+    }
+    const detail::CandidateEdge chosen = frontier.data[best_idx];
+    frontier.erase_at(best_idx);
 
     const int32_t new_idx =
         tree.add_child(chosen.parent_idx, chosen.token_id, chosen.step_prob, max_nodes);
@@ -521,8 +539,12 @@ struct TreeVerifyResult {
       q_c = std::max(q_c, 1e-12f);
 
       const float r_c = residual_buf[c_tok];
-      const float accept_prob = std::clamp(r_c / q_c, 0.0f, 1.0f);
-      if (uni(rng) <= accept_prob) {
+      // Wave s11p34: P0 strict lossless rejection check (never accept r_c == 0 when uni == 0).
+      const double accept_prob =
+          (std::isfinite(r_c) && std::isfinite(q_c) && r_c > 0.0f && q_c > 0.0f)
+              ? std::min(1.0, static_cast<double>(r_c) / static_cast<double>(q_c))
+              : 0.0;
+      if (static_cast<double>(uni(rng)) < accept_prob) {
         cur = c_idx;
         res.accepted_node_indices[res.accepted_path_len] = c_idx;
         res.accepted_tokens[res.accepted_path_len] = c_tok;
@@ -533,14 +555,33 @@ struct TreeVerifyResult {
       if (tree.has_proposal_dist[cur]) {
         const auto& q_dist = tree.proposal_dists[cur];
         const uint32_t lim = std::min<uint32_t>(q_dist.count, DFlash2Config::kSelectorTopK);
+        // Wave s11p38: deduplicate q_dist by token_id (keep max prob) so duplicate entries
+        // cannot subtract mass twice from residual_buf.
+        std::array<uint32_t, DFlash2Config::kSelectorTopK> seen_tok{};
+        std::array<float, DFlash2Config::kSelectorTopK> seen_prob{};
+        uint32_t seen_cnt = 0U;
         for (uint32_t qi = 0U; qi < lim; ++qi) {
           const uint32_t qt = q_dist.token_ids[qi];
           const float qp = q_dist.probs[qi];
-          if (qt < residual_buf.size() && std::isfinite(qp) && qp > 0.0f) {
-            residual_buf[qt] = std::max(0.0f, residual_buf[qt] - qp);
+          if (qt >= residual_buf.size() || !std::isfinite(qp) || qp <= 0.0f) continue;
+          bool found = false;
+          for (uint32_t si = 0U; si < seen_cnt; ++si) {
+            if (seen_tok[si] == qt) {
+              if (qp > seen_prob[si]) seen_prob[si] = qp;
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            seen_tok[seen_cnt] = qt;
+            seen_prob[seen_cnt] = qp;
+            ++seen_cnt;
           }
         }
-      } else {
+        for (uint32_t si = 0U; si < seen_cnt; ++si) {
+          residual_buf[seen_tok[si]] = std::max(0.0f, residual_buf[seen_tok[si]] - seen_prob[si]);
+        }
+      } else if (std::isfinite(r_c) && std::isfinite(q_c)) {
         residual_buf[c_tok] = std::max(0.0f, r_c - q_c);
       }
     }
@@ -548,9 +589,11 @@ struct TreeVerifyResult {
     if (!accepted_child) {
       double res_sum = 0.0;
       for (float v : residual_buf) {
-        res_sum += static_cast<double>(v);
+        if (std::isfinite(v) && v > 0.0f) {
+          res_sum += static_cast<double>(v);
+        }
       }
-      if (res_sum <= 1e-12) {
+      if (!std::isfinite(res_sum) || res_sum <= 1e-12) {
         res.bonus_token = detail::sample_categorical_safe(p_row, uni(rng));
       } else {
         res.bonus_token = detail::sample_categorical_safe(residual_buf, uni(rng));

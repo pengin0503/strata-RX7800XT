@@ -30,11 +30,33 @@
 #include "glimmer_rdna3_asm_lmhead_lora_w5_gfx1101.hpp"
 #include "glimmer_rdna3_asm_local_attn_w6_gfx1101.hpp"
 #include "glimmer_rdna3_asm_verify_qkv_w6_gfx1101.hpp"
+#include "glimmer_mall_tile_swizzle_gfx1101.hpp"
+#include "../glimmer_radix_topk_safe_sample.hpp"
+
+// Wave 8-11 host/runtime headers (engine/src/glimmer/)
+#include "../glimmer_w8_exclusive_vram_arena_gfx1101.hpp"
+#include "../glimmer_w9_q4k_scale_probe_bf16_sel_gfx1101.hpp"
+#include "../glimmer_w9_sse_keepalive_pcache_4g_gfx1101.hpp"
+#include "../glimmer_w10_vram_reserve_curve_pinned_load_gfx1101.hpp"
+#include "../glimmer_w11_qsa_gen_skip_fadvise_gfx1101.hpp"
+
+// Wave 8-11 HIP/kernel headers (engine/src/glimmer/hip/)
+#include "glimmer_w8_dflash_window_inject_gfx1101.hpp"
+#include "glimmer_w8_oneshot_expand_f16_gfx1101.hpp"
+#include "glimmer_w8_wmma_mins_32row_gfx1101.hpp"
+#include "glimmer_w9_dual_head_attn8_gfx1101.hpp"
+#include "glimmer_w9_gpu_direct_taps_gfx1101.hpp"
+#include "glimmer_w9_verify_rows8_head_gfx1101.hpp"
+#include "glimmer_w10_dual_wmma_x2_rope256_gfx1101.hpp"
+#include "glimmer_w10_sage_transposed_st_ot_gfx1101.hpp"
+#include "glimmer_w11_dflash2_flat_qsa_gfx1101.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
 
 #if defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -563,6 +585,178 @@ struct DispatchResult {
         vocab_size, apply_softcap20);
   }
   return DispatchResult{true, kRoute, "routed_w5_lmhead_lora_argmax"};
+}
+
+// ============================================================================
+// 10. Wired MALL 32 MiB Infinity Cache 2D Tile Swizzle & Persistent WGP Helper
+//     Routes through strata::glimmer::mall_swizzle (gfx1101, 60 CUs, Wave32).
+// ============================================================================
+static_assert(mall_swizzle::kGfx1101Cus == kNumCus,
+              "MALL swizzle CU count must match RX 7800 XT gfx1101 (60 CUs)");
+static_assert(mall_swizzle::kGfx1101WaveSize == kWaveSize,
+              "MALL swizzle wave size must match gfx1101 Wave32");
+static_assert(mall_swizzle::kGfx1101MallUsableBytes == 24ULL * 1024ULL * 1024ULL,
+              "MALL usable budget must be 24 MiB (75% of 32 MiB)");
+
+[[nodiscard]] GLIMMER_W7_HD constexpr mall_swizzle::MallTileCoord
+mall_swizzle_tile_2d_w7(uint32_t linear_id,
+                        uint32_t tiles_m,
+                        uint32_t tiles_n,
+                        uint32_t group_m) noexcept {
+  return mall_swizzle::swizzle_mall_tile_2d(
+      linear_id, tiles_m, tiles_n, group_m);
+}
+
+[[nodiscard]] GLIMMER_W7_HD constexpr uint32_t
+mall_unswizzle_tile_2d_w7(uint32_t tile_m,
+                          uint32_t tile_n,
+                          uint32_t tiles_m,
+                          uint32_t tiles_n,
+                          uint32_t group_m) noexcept {
+  return mall_swizzle::unswizzle_mall_tile_2d(
+      tile_m, tile_n, tiles_m, tiles_n, group_m);
+}
+
+[[nodiscard]] GLIMMER_W7_HD constexpr uint32_t
+mall_recommend_group_m_w7(uint32_t tiles_m,
+                          uint32_t tiles_n,
+                          uint64_t tile_bytes_b) noexcept {
+  return mall_swizzle::recommend_mall_group_m(tiles_m, tiles_n, tile_bytes_b);
+}
+
+[[nodiscard]] GLIMMER_W7_HD constexpr uint32_t
+mall_persistent_grid_size_w7(uint64_t total_tiles,
+                             uint32_t wgs_per_wgp = 1U) noexcept {
+  return mall_swizzle::persistent_grid_size_gfx1101(total_tiles, wgs_per_wgp);
+}
+
+// ============================================================================
+// 11. Wired Deterministic 11+11+10 Radix Top-K & Safe Non-Finite Sampling
+//     Routes through strata::glimmer (0.2.36 / 0.2.36.1 port, <= 12 KiB hist).
+// ============================================================================
+static_assert(kRadixPass0Bits + kRadixPass1Bits + kRadixPass2Bits == 32U,
+              "Radix top-k passes must partition all 32 float order bits");
+static_assert(kRadixHistBytesTotal <= 16384U,
+              "Radix top-k histogram must fit in <= 16 KiB");
+
+[[nodiscard]] inline uint32_t deterministic_radix_topk_w7(
+    const float* scores,
+    uint32_t n,
+    uint32_t k,
+    uint32_t* out_indices,
+    float* out_values) {
+  return deterministic_radix_topk_11_11_10(scores, n, k, out_indices, out_values);
+}
+
+[[nodiscard]] inline size_t sanitize_logits_w7(float* logits,
+                                               size_t vocab_size) noexcept {
+  return sanitize_logits_inplace(logits, vocab_size);
+}
+
+[[nodiscard]] inline SafeSampleDistribution safe_topk_topp_normalize_w7(
+    const float* logits,
+    size_t n,
+    uint32_t top_k,
+    float top_p,
+    float min_p,
+    float temperature) {
+  return safe_topk_topp_normalize(logits, n, top_k, top_p, min_p, temperature);
+}
+
+// ============================================================================
+// 12. Unified Wave 8-11 Optimizations Facade (14 headers, SCR = 0 B / Wave32)
+// ============================================================================
+inline constexpr int32_t kW8ToW11HeaderCount = 14;
+static_assert(kW8ToW11HeaderCount == 14,
+              "Must wire all 14 Glimmer W8-W11 headers into hotpath dispatch");
+static_assert(w8_dflash_window::kScratchBytes == 0ULL && w8_dflash_window::kLdsBytes == 0ULL);
+static_assert(w8_oneshot_f16::kScratchBytes == 0ULL && w8_oneshot_f16::kLdsBytes == 0ULL);
+static_assert(w8_wmma_mins::kWaveSize == kWaveSize);
+static_assert(w9_dual_head_attn8::kWaveSize == kWaveSize);
+static_assert(w9_gpu_direct_taps::kScratchBytes == 0ULL);
+static_assert(w9_verify_rows8_head::kScratchBytes == 0ULL && w9_verify_rows8_head::kWaveSize == kWaveSize);
+static_assert(w10_dual_wmma_x2_rope256::kWaveSize == kWaveSize);
+static_assert(w10_sage_st_ot::kScratchBytes == 0ULL && w10_sage_st_ot::kSoftmaxLdsBytes == 0ULL);
+static_assert(w11_dflash2_flat_qsa::kScratchBytes == 0ULL && w11_dflash2_flat_qsa::kUsesForbiddenDot4 == 0U);
+static_assert(w11_qsa_gen_skip_fadvise::kZeroScratchBytes == 0ULL);
+
+struct W8ToW11ArmStatus {
+  bool master_enabled = false;
+  bool w8_exclusive_vram_arena = false;
+  bool w8_dflash_window_inject = false;
+  bool w8_oneshot_expand_f16 = false;
+  bool w8_wmma_mins_32row = false;
+  bool w9_q4k_scale_probe_bf16 = false;
+  bool w9_sse_keepalive_pcache_4g = false;
+  bool w9_dual_head_attn8 = false;
+  bool w9_gpu_direct_taps = false;
+  bool w9_verify_rows8_head = false;
+  bool w10_vram_reserve_curve_pinload = false;
+  bool w10_dual_wmma_x2_rope256 = false;
+  bool w10_sage_transposed_st_ot = false;
+  bool w11_qsa_gen_skip_fadvise = false;
+  bool w11_dflash2_flat_qsa = false;
+};
+
+[[nodiscard]] inline W8ToW11ArmStatus probe_w8_w11_arm_status() noexcept {
+  W8ToW11ArmStatus s{};
+  const bool master = w7_hotpath_enabled();
+  s.master_enabled = master;
+  if (!master) {
+    return s;
+  }
+  s.w8_exclusive_vram_arena = w8_arena::env_exclusive_arena_enabled();
+  s.w8_dflash_window_inject = w8_dflash_window::dflash_window_inject_enabled();
+  s.w8_oneshot_expand_f16 = w8_oneshot_f16::oneshot_expand_f16_enabled();
+  s.w8_wmma_mins_32row = w8_wmma_mins::w8_wmma_mins_32row_enabled();
+  s.w9_q4k_scale_probe_bf16 = w9_q4k_bf16::env_w9_scale_probe_bf16_enabled();
+  s.w9_sse_keepalive_pcache_4g = w9_sse_pcache::env_sse_pcache_4g_enabled();
+  s.w9_dual_head_attn8 = w9_dual_head_attn8::w9_dual_head_attn8_enabled();
+  s.w9_gpu_direct_taps = w9_gpu_direct_taps::gpu_direct_taps_enabled();
+  s.w9_verify_rows8_head = w9_verify_rows8_head::w9_verify_rows8_head_enabled();
+  s.w10_vram_reserve_curve_pinload = w10_vram_pinload::env_w10_vram_curve_pinload_enabled();
+  s.w10_dual_wmma_x2_rope256 = w10_dual_wmma_x2_rope256::w10_dual_wmma_x2_enabled();
+  s.w10_sage_transposed_st_ot = w10_sage_st_ot::w10_sage_st_ot_enabled();
+  s.w11_qsa_gen_skip_fadvise = w11_qsa_gen_skip_fadvise::env_w11_qsa_gen_skip_fadvise_enabled();
+  s.w11_dflash2_flat_qsa = w11_dflash2_flat_qsa::w11_dflash2_flat_qsa_enabled();
+  return s;
+}
+
+[[nodiscard]] constexpr int32_t count_active_w8_w11_arms(
+    const W8ToW11ArmStatus& s) noexcept {
+  int32_t count = 0;
+  count += s.w8_exclusive_vram_arena ? 1 : 0;
+  count += s.w8_dflash_window_inject ? 1 : 0;
+  count += s.w8_oneshot_expand_f16 ? 1 : 0;
+  count += s.w8_wmma_mins_32row ? 1 : 0;
+  count += s.w9_q4k_scale_probe_bf16 ? 1 : 0;
+  count += s.w9_sse_keepalive_pcache_4g ? 1 : 0;
+  count += s.w9_dual_head_attn8 ? 1 : 0;
+  count += s.w9_gpu_direct_taps ? 1 : 0;
+  count += s.w9_verify_rows8_head ? 1 : 0;
+  count += s.w10_vram_reserve_curve_pinload ? 1 : 0;
+  count += s.w10_dual_wmma_x2_rope256 ? 1 : 0;
+  count += s.w10_sage_transposed_st_ot ? 1 : 0;
+  count += s.w11_qsa_gen_skip_fadvise ? 1 : 0;
+  count += s.w11_dflash2_flat_qsa ? 1 : 0;
+  return count;
+}
+
+[[nodiscard]] constexpr uint64_t compute_vram_reserve_mib_w10_via_w7(
+    uint64_t live_free_mib) noexcept {
+  return w10_vram_pinload::compute_vram_safety_reserve_mib_w10(live_free_mib);
+}
+
+[[nodiscard]] GLIMMER_W7_HD constexpr int select_wmma_row_tile_w8_via_w7(
+    int n_rows,
+    int n_cus = static_cast<int>(kNumCus),
+    bool allow_4096_16row = false) noexcept {
+  return w8_wmma_mins::select_wmma_row_tile_w8(n_rows, n_cus, allow_4096_16row);
+}
+
+[[nodiscard]] GLIMMER_W7_HD constexpr int select_head_tile_rows_w9_via_w7(
+    int n_rows) noexcept {
+  return w9_verify_rows8_head::select_head_tile_rows_w9(n_rows);
 }
 
 }  // namespace strata::glimmer::w7_hotpath

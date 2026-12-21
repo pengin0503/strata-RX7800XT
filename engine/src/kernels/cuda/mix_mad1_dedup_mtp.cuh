@@ -17,7 +17,7 @@ __device__ __forceinline__ void mix_dedup_lds_barrier() {
 
 // Pure Wave32 DPP float sum reduction (permlanex16 + mov_dpp row_xmask): zero ds_bpermute traffic on GFX11/GFX12.
 __device__ __forceinline__ float mix_dedup_wave32_sum_dpp(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, true));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, true));
@@ -37,7 +37,7 @@ __device__ __forceinline__ float mix_dedup_wave32_sum_dpp(float v) {
 
 // Pure Wave32 DPP int32 max reduction (permlanex16 + mov_dpp row_xmask).
 __device__ __forceinline__ int mix_dedup_wave32_max_i32_dpp(int v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     v = max(v, __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false));
     v = max(v, __builtin_amdgcn_update_dpp(v, v, 0x168, 0xf, 0xf, false));
     v = max(v, __builtin_amdgcn_update_dpp(v, v, 0x164, 0xf, 0xf, false));

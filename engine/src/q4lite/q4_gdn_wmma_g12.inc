@@ -66,7 +66,7 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __res
             if (j < n) {
                 const float x = qkv[(tb + j) * C + c];
                 const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-                val[j] = s / (1.0f + __expf(-s));
+                val[j] = gw_safe_silu(s);
                 v0 = v1; v1 = v2; v2 = x;
             }
         }
@@ -74,13 +74,12 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __res
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
                 float sq = val[j] * val[j];
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o);
+                sq = strata::core::wave32_reduce_sum_f32(sq);
                 if ((threadIdx.x & 31) == 0) part[j][threadIdx.x >> 5] = sq;
             }
             __syncthreads();
 #pragma unroll
-            for (int j = 0; j < 16; ++j) val[j] *= rsqrtf(part[j][0] + part[j][1] + part[j][2] + part[j][3] + eps);
+            for (int j = 0; j < 16; ++j) val[j] *= gw_safe_rsqrt(part[j][0] + part[j][1] + part[j][2] + part[j][3], eps);
             __syncthreads();
         }
 #pragma unroll
@@ -131,11 +130,7 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_w12_prep_kernel(const float* 
     if (l < GW_CK) {   // past the end: gate 0, beta 0
         const bool ok = t0 + l < T;
         float g = ok ? gate[(t0 + l) * HV + vh] : 0.0f;
-#pragma unroll
-        for (int o = 1; o < GW_CK; o <<= 1) {
-            const float u = __shfl_up(g, o, GW_CK);
-            if (l >= o) g += u;
-        }
+        g = strata::core::wave32_prefix_sum_16_f32(g, l);
         sg[w][l] = g;
         sb[w][l] = ok ? beta[(t0 + l) * HV + vh] : 0.0f;
     }
@@ -144,8 +139,8 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_w12_prep_kernel(const float* 
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
         const int t = 8 * hi + v;
-        sa[w][t * GW_CK + c] = c < t ? sb[w][t] * __expf(sg[w][t] - sg[w][c]) * kk[v] : 0.0f;
-        out[GW_CK * GW_CK + t * GW_CK + c] = (_Float16) (c <= t ? __expf(sg[w][t] - sg[w][c]) * qk[v] : 0.0f);
+        sa[w][t * GW_CK + c] = c < t ? sb[w][t] * gw_safe_decay_exp(sg[w][t] - sg[w][c]) * kk[v] : 0.0f;
+        out[GW_CK * GW_CK + t * GW_CK + c] = (_Float16) (c <= t ? gw_safe_decay_exp(sg[w][t] - sg[w][c]) * qk[v] : 0.0f);
     }
     __syncthreads();
     if (l < GW_CK) {   // lane c: column c of T = (I + A)^-1 by forward substitution
@@ -246,11 +241,7 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_w12_scan_kernel(float* __restr
             if (threadIdx.x < GW_CK) {   // past the end: gate 0, beta 0
                 const bool ok = t0 + l < T;
                 float g = ok ? cur.g : 0.0f;
-#pragma unroll
-                for (int o = 1; o < GW_CK; o <<= 1) {
-                    const float u = __shfl_up(g, o, GW_CK);
-                    if (l >= o) g += u;
-                }
+                g = strata::core::wave32_prefix_sum_16_f32(g, l);
                 sg[l] = g;
                 sb[l] = ok ? cur.b : 0.0f;
             }
@@ -281,27 +272,29 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_w12_scan_kernel(float* __restr
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const int t = 8 * hi + v;
-            y[v] = sb[t] * (sv[t * S + col] - __expf(sg[t]) * x[v]);
+            y[v] = sb[t] * (sv[t * S + col] - gw_safe_decay_exp(sg[t]) * x[v]);
         }
         const gw_f8 d = gw_mma12(gw_ld8(st_ + c * GW_CK + 8 * hi), gw_acc_to_b12(y), gw_f8{});
         gw_f8 o;
 #pragma unroll
-        for (int v = 0; v < 8; ++v) o[v] = __expf(sg[8 * hi + v]) * qs[v];
+        for (int v = 0; v < 8; ++v) o[v] = gw_safe_decay_exp(sg[8 * hi + v]) * qs[v];
         o = gw_mma12(gw_ld8(sp_ + c * GW_CK + 8 * hi), gw_acc_to_b12(d), o);
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             o[v] *= out_scale;
             float p = o[v] * o[v];
-#pragma unroll
-            for (int m = 1; m < 16; m <<= 1) p += __shfl_xor(p, m);
+            p = strata::core::wave32_shfl_xor_f32_sum<1>(p);
+            p = strata::core::wave32_shfl_xor_f32_sum<2>(p);
+            p = strata::core::wave32_shfl_xor_f32_sum<4>(p);
+            p = strata::core::wave32_shfl_xor_f32_sum<8>(p);
             if (c == 0) sn[(8 * hi + v) * GW_NW + w] = p;
         }
         const float gl = sg[GW_CK - 1];
         gw_f8 dd;
 #pragma unroll
-        for (int v = 0; v < 8; ++v) dd[v] = __expf(gl - sg[8 * hi + v]) * d[v];
+        for (int v = 0; v < 8; ++v) dd[v] = gw_safe_decay_exp(gl - sg[8 * hi + v]) * d[v];
         const gw_h8 db = gw_acc_to_b12(dd);
-        const float eg = __expf(gl);
+        const float eg = gw_safe_decay_exp(gl);
 #pragma unroll
         for (int j = 0; j < S / 16; ++j) s[j] = gw_mma12(gw_ld8(skt + (16 * j + c) * GW_CK + 8 * hi), db, s[j] * eg);
         gw12_barrier<LB>();   // (2) the sums of o^2
@@ -311,7 +304,7 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_w12_scan_kernel(float* __restr
             const int t = 8 * hi + v;
             const gw_f4 n0 = *reinterpret_cast<const gw_f4*>(&sn[t * GW_NW]), n1 = *reinterpret_cast<const gw_f4*>(&sn[t * GW_NW + 4]);
             const float ss = n0[0] + n0[1] + n0[2] + n0[3] + n1[0] + n1[1] + n1[2] + n1[3];
-            so[t * S + col] = o[v] * rsqrtf(ss * (1.0f / S) + eps) * g_col;
+            so[t * S + col] = o[v] * gw_safe_rsqrt(ss * (1.0f / S), eps) * g_col;
         }
     }
     __asm__ volatile("" ::"v"(touched));

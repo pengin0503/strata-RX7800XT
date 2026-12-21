@@ -7,6 +7,10 @@
 #include "strata/platform/host_helpers.hpp"
 #include "strata/platform/memory.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/rdna3_w10_gpu_flag_sync_sdma_q8_gfx1101.hpp"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -788,6 +792,18 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
             return false;
         }
         int buf = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+        namespace w10_sdma = strata::kernels::w10_gpu_flag_sync_sdma_q8;
+        static_assert(w10_sdma::kScratchBytes == 0u && w10_sdma::kCaptureAllocBytes == 0u &&
+                      w10_sdma::kExtraLdsBytes == 0u && w10_sdma::kWaveSize == 32,
+                      "gfx1101 W10 SDMA flag-sync invariant violated");
+        const bool w10_sdma_on = w10_sdma::env_enabled();
+        const uint32_t w10_init_slot = w10_sdma::SdmaQ8OverlapPlan::ring_slot_for_chunk(0u);
+        const uint32_t w10_init_buf = w10_sdma::SdmaQ8OverlapPlan::buffer_idx_for_chunk(0u);
+        (void) w10_sdma_on;
+        (void) w10_init_slot;
+        (void) w10_init_buf;
+#endif
         size_t i = 0;
         bool ok = true;
         while (i < n && ok) {

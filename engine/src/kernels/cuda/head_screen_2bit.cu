@@ -654,16 +654,37 @@ swift_screen_rescore_kernel(const uint8_t* __restrict__ rows, const Q81BlockLoca
 // All 256 lanes carry a valid candidate (K=256 or 512), so no dummy
 // candidate can win a tie. A wave-local butterfly plus one cross-wave
 // exchange replaces the 256-way LDS tree, preserving the same comparison.
+template <int Delta>
+__device__ __forceinline__ int screen_xor_i32(int x) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
+    if constexpr (Delta == 16) {
+        return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        // Identity self-fill (old = x, bound_ctrl = false): zero-fill would corrupt negative-score argmax!
+        return __builtin_amdgcn_update_dpp(x, x, 0x160 | Delta, 0xF, 0xF, false);
+    }
+#else
+    return __shfl_xor(x, Delta, 32);
+#endif
+}
+
+template <int Delta>
+__device__ __forceinline__ head_screen::Winner screen_wave_max_step(head_screen::Winner a) {
+    const head_screen::Winner b = {
+        __int_as_float(screen_xor_i32<Delta>(__float_as_int(a.score))),
+        screen_xor_i32<Delta>(a.id),
+        screen_xor_i32<Delta>(a.bad)};
+    return head_screen::combine(a, b);
+}
+
+// Wave s11p35: Replace 15x DS-pipe __shfl_xor with RDNA3 permlanex16 + in-register DPP (old=x, bound_ctrl=false).
 template <int StartDelta = 16>
 __device__ __forceinline__ head_screen::Winner screen_wave_max(head_screen::Winner a) {
-#pragma unroll
-    for (int delta = StartDelta; delta; delta >>= 1) {
-        const head_screen::Winner b = {
-            __shfl_xor(a.score, delta, 32),
-            __shfl_xor(a.id, delta, 32),
-            __shfl_xor(a.bad, delta, 32)};
-        a = head_screen::combine(a, b);
-    }
+    if constexpr (StartDelta >= 16) a = screen_wave_max_step<16>(a);
+    if constexpr (StartDelta >= 8)  a = screen_wave_max_step<8>(a);
+    if constexpr (StartDelta >= 4)  a = screen_wave_max_step<4>(a);
+    if constexpr (StartDelta >= 2)  a = screen_wave_max_step<2>(a);
+    if constexpr (StartDelta >= 1)  a = screen_wave_max_step<1>(a);
     return a;
 }
 

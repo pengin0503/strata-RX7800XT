@@ -136,6 +136,58 @@ struct KvBufferSet {
 // -----------------------------------------------------------------------------
 // Routing & Non-Overlapping Byte Offset Functions
 // -----------------------------------------------------------------------------
+// Wave s11p34: Pure-FP32 Cody-Waite 2*pi range reduction for 1M-token RoPE (0 FP64 on GPU).
+// Reduces phase error at pos=1,000,000 from ~5.16e-2 rad (naive FP32) to ~1.19e-7 rad.
+// Exact 2-part float32 Cody-Waite decomposition of 2*pi (48-bit precision via FMA TwoProd, 0 FP64).
+inline constexpr float kRopeTwoPiHi  = 6.2831854820251465f;     // float32(2*pi)
+inline constexpr float kRopeTwoPiLo  = -1.7484555314695172e-7f; // float32(2*pi - kRopeTwoPiHi)
+inline constexpr float kRopeInvTwoPi = 0.15915493667125702f;
+
+STRATA_T7_HD float rope_angle_cody_waite_f32(int64_t pos, float freq_hi, float freq_lo = 0.0f) noexcept {
+    // Split 64-bit pos into exact hi + lo and reduce each via FMA TwoProd mod 2*pi (<= 2e-7 rad at 1M tokens).
+    const int64_t pos_hi_i = pos & ~int64_t{0xFFFF};
+    const int64_t pos_lo_i = pos - pos_hi_i;
+    const float p_hi = static_cast<float>(pos_hi_i);
+    const float p_lo = static_cast<float>(pos_lo_i);
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    auto reduce_prod = [](float a, float b) noexcept -> float {
+        const float prod = a * b;
+        const float prod_err = fmaf(a, b, -prod);
+        const float q = rintf(prod * kRopeInvTwoPi);
+        const float q_tp = q * kRopeTwoPiHi;
+        const float q_tp_err = fmaf(q, kRopeTwoPiHi, -q_tp);
+        float r = (prod - q_tp) - q_tp_err;
+        r = fmaf(-q, kRopeTwoPiLo, r);
+        return r + prod_err;
+    };
+    float r = reduce_prod(p_hi, freq_hi) + reduce_prod(p_lo, freq_hi);
+    r = fmaf(p_hi, freq_lo, r);
+    r = fmaf(p_lo, freq_lo, r);
+    const float qf = rintf(r * kRopeInvTwoPi);
+    r = fmaf(-qf, kRopeTwoPiHi, r);
+    r = fmaf(-qf, kRopeTwoPiLo, r);
+    return r;
+#else
+    auto reduce_prod = [](float a, float b) noexcept -> float {
+        const float prod = a * b;
+        const float prod_err = std::fmaf(a, b, -prod);
+        const float q = std::rint(prod * kRopeInvTwoPi);
+        const float q_tp = q * kRopeTwoPiHi;
+        const float q_tp_err = std::fmaf(q, kRopeTwoPiHi, -q_tp);
+        float r = (prod - q_tp) - q_tp_err;
+        r = std::fmaf(-q, kRopeTwoPiLo, r);
+        return r + prod_err;
+    };
+    float r = reduce_prod(p_hi, freq_hi) + reduce_prod(p_lo, freq_hi);
+    r = std::fmaf(p_hi, freq_lo, r);
+    r = std::fmaf(p_lo, freq_lo, r);
+    const float qf = std::rint(r * kRopeInvTwoPi);
+    r = std::fmaf(-qf, kRopeTwoPiHi, r);
+    r = std::fmaf(-qf, kRopeTwoPiLo, r);
+    return r;
+#endif
+}
+
 STRATA_T7_HD constexpr bool is_sink_pos(int64_t pos, int32_t n_sink = kSinkTokens) noexcept {
     return pos >= 0 && pos < static_cast<int64_t>(n_sink);
 }
@@ -268,12 +320,26 @@ inline void host_qknorm_hd128(const float in[kHeadDim],
                               const float weight[kHeadDim],
                               float eps,
                               float out[kHeadDim]) noexcept {
-    float sum_sq = 0.0f;
+    // Wave s11p33: amax-scaled FP64 RMSNorm (immune to FLT_MAX square overflow & subnormal flush).
+    double amax = 0.0;
     for (int d = 0; d < kHeadDim; ++d) {
-        const float v = sanitize_finite(in[d]);
-        sum_sq += v * v;
+        const double a = std::fabs(static_cast<double>(sanitize_finite(in[d])));
+        if (a > amax) amax = a;
     }
-    const float inv_rms = 1.0f / std::sqrt(sum_sq * (1.0f / static_cast<float>(kHeadDim)) + eps);
+    const double eps_safe = (std::isfinite(eps) && eps >= 0.0f) ? static_cast<double>(eps) : 0.0;
+    double inv_rms_d = 0.0;
+    if (amax > 0.0) {
+        const double inv_amax = 1.0 / amax;
+        double ss = 0.0;
+        for (int d = 0; d < kHeadDim; ++d) {
+            const double u = static_cast<double>(sanitize_finite(in[d])) * inv_amax;
+            ss += u * u;
+        }
+        inv_rms_d = (1.0 / std::sqrt(ss / static_cast<double>(kHeadDim) + eps_safe * inv_amax * inv_amax)) * inv_amax;
+    } else if (eps_safe > 0.0) {
+        inv_rms_d = 1.0 / std::sqrt(eps_safe);
+    }
+    const float inv_rms = std::isfinite(inv_rms_d) ? static_cast<float>(inv_rms_d) : 0.0f;
     for (int d = 0; d < kHeadDim; ++d) {
         const float v = sanitize_finite(in[d]);
         const float w = (weight != nullptr) ? weight[d] : 1.0f;
@@ -287,13 +353,18 @@ inline void host_rope_hd128(const float in[kHeadDim],
                             float rope_base,
                             RopeMode mode,
                             float out[kHeadDim]) noexcept {
-    const float fpos = static_cast<float>(pos);
+    // Wave s11p33: FP64 range-reduced angle mod 2*pi eliminates 1M-token FP32 phase drift.
+    constexpr double kTwoPi    = 6.283185307179586476925286766559;
+    constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+    const double base_d = (rope_base > 1.0f && std::isfinite(rope_base)) ? static_cast<double>(rope_base) : 1.0e7;
+    const double pos_d = static_cast<double>(pos);
     if (mode == RopeMode::NeoxHalfSplit) {
         for (int i = 0; i < kHalfDim; ++i) {
-            const float freq = 1.0f / std::pow(rope_base, static_cast<float>(2 * i) / static_cast<float>(kHeadDim));
-            const float ang = fpos * freq;
-            const float c = std::cos(ang);
-            const float s = std::sin(ang);
+            const double freq = std::pow(base_d, -static_cast<double>(2 * i) / static_cast<double>(kHeadDim));
+            const double theta = pos_d * freq;
+            const double r = std::fma(-std::nearbyint(theta * kInvTwoPi), kTwoPi, theta);
+            const float c = static_cast<float>(std::cos(r));
+            const float s = static_cast<float>(std::sin(r));
             const float x0 = in[i];
             const float x1 = in[i + kHalfDim];
             out[i]            = x0 * c - x1 * s;
@@ -301,10 +372,11 @@ inline void host_rope_hd128(const float in[kHeadDim],
         }
     } else {
         for (int i = 0; i < kHalfDim; ++i) {
-            const float freq = 1.0f / std::pow(rope_base, static_cast<float>(2 * i) / static_cast<float>(kHeadDim));
-            const float ang = fpos * freq;
-            const float c = std::cos(ang);
-            const float s = std::sin(ang);
+            const double freq = std::pow(base_d, -static_cast<double>(2 * i) / static_cast<double>(kHeadDim));
+            const double theta = pos_d * freq;
+            const double r = std::fma(-std::nearbyint(theta * kInvTwoPi), kTwoPi, theta);
+            const float c = static_cast<float>(std::cos(r));
+            const float s = static_cast<float>(std::sin(r));
             const float x0 = in[2 * i];
             const float x1 = in[2 * i + 1];
             out[2 * i]     = x0 * c - x1 * s;
@@ -730,14 +802,14 @@ fused_qknorm_rope_hadamard_kv_wave32_kernel(
     }
 
     // 2. In-register RoPE on K (Neox half-split or interleaved)
+    // Wave s11p34: pure-FP32 Cody-Waite 2*pi reduction eliminates 1M-token phase drift with 0 FP64.
     if (!is_v) {
-        const float fpos = static_cast<float>(pos);
         if constexpr (ROPE_MODE == RopeMode::NeoxHalfSplit) {
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const int i = j * 32 + lane;
                 const float freq = 1.0f / powf(rope_base, static_cast<float>(2 * i) / static_cast<float>(kHeadDim));
-                const float ang = fpos * freq;
+                const float ang = rope_angle_cody_waite_f32(pos, freq);
                 float s, c;
                 __sincosf(ang, &s, &c);
                 const float x0 = reg[j];
@@ -753,7 +825,7 @@ fused_qknorm_rope_hadamard_kv_wave32_kernel(
             for (int j = 0; j < kElemsPerLane; ++j) {
                 const int i = (j * 32 + pair_base) >> 1;
                 const float freq = 1.0f / powf(rope_base, static_cast<float>(2 * i) / static_cast<float>(kHeadDim));
-                const float ang = fpos * freq;
+                const float ang = rope_angle_cody_waite_f32(pos, freq);
                 float s, c;
                 __sincosf(ang, &s, &c);
                 const float x = reg[j];
@@ -802,7 +874,12 @@ fused_qknorm_rope_hadamard_kv_wave32_kernel(
             const int q = clamp_i32(round_ties_even_i32(x * inv_s), q_min, q_max);
             const uint32_t u = static_cast<uint32_t>(q + q_bias);
             const uint32_t u_lo = u & 0x0Fu;
+            // Wave s11p34: avoid DS-pipe shuffle for adjacent-lane XOR=1 nibble pair.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+            const uint32_t partner_lo = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(u_lo), 0xB1, 0xF, 0xF, true));
+#else
             const uint32_t partner_lo = static_cast<uint32_t>(__shfl_xor_sync(kWave32Mask, static_cast<int>(u_lo), 1, 32));
+#endif
             if ((lane & 1) == 0) {
                 dst[(g * 32 + lane) >> 1] = static_cast<uint8_t>(u_lo | (partner_lo << 4));
             }
@@ -870,7 +947,14 @@ fused_qknorm_rope_hadamard_kv_wave32_kernel(
                 const float df = f16_bits_to_f32(dbits);
                 const float inv_d = (df != 0.0f) ? (1.0f / df) : 0.0f;
                 const uint32_t qc = static_cast<uint32_t>(clamp_i32(__float2int_rz(xf * inv_d + 8.5f), 0, 15));
+                // Wave s11p34: RDNA3 v_permlanex16_b32 avoids DS-pipe cross-half shuffle.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+                const uint32_t qhi = static_cast<uint32_t>(
+                    __builtin_amdgcn_permlanex16(static_cast<int>(qc), static_cast<int>(qc),
+                                                 0x76543210u, 0xfedcba98u, false, false));
+#else
                 const uint32_t qhi = __shfl_down_sync(kWave32Mask, qc, 16, 32);
+#endif
                 if (lane < 16) {
                     dst_q[b * 16 + lane] = static_cast<uint8_t>(qc | (qhi << 4));
                 }

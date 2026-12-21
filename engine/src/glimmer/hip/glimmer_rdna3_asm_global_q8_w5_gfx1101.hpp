@@ -35,6 +35,8 @@
 #include <cstdlib>
 #include <limits>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #endif
@@ -79,11 +81,7 @@ static_assert(kLdsBytes == 0, "LDS must be 0 B");
 // 2. Default-ON Runtime Flag: STRATA_GLIMMER_ASM_GLOBAL_Q8_W5
 // ============================================================================
 [[nodiscard]] inline bool is_asm_global_q8_w5_enabled() noexcept {
-    const char* env = std::getenv("STRATA_GLIMMER_ASM_GLOBAL_Q8_W5");
-    if (env == nullptr || env[0] == '\0') {
-        return true;  // Aggressive default-ON for Wave 5
-    }
-    return !(env[0] == '0' && env[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_GLIMMER_ASM_GLOBAL_Q8_W5", true);
 }
 
 // ============================================================================
@@ -126,21 +124,7 @@ static_assert(kLdsBytes == 0, "LDS must be 0 B");
     int32_t acc,
     uint32_t src_i8x4,
     uint32_t src_u8x4) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("v_dot4_i32_iu8 %0, %1, %2, %0"
-                 : "+v"(acc)
-                 : "v"(src_i8x4), "v"(src_u8x4));
-    return acc;
-#else
-    int32_t sum = acc;
-    for (uint32_t k = 0U; k < 4U; ++k) {
-        const uint32_t shift = k * 8U;
-        const int32_t a = static_cast<int32_t>(static_cast<int8_t>((src_i8x4 >> shift) & 0xFFU));
-        const int32_t b = static_cast<int32_t>(static_cast<uint8_t>((src_u8x4 >> shift) & 0xFFU));
-        sum += a * b;
-    }
-    return sum;
-#endif
+    return strata::rdna3::dot4_iu8(src_i8x4, src_u8x4, acc);
 }
 
 // Computes exact signed-int8 x signed-int8 dot product over `dim` elements
@@ -199,7 +183,7 @@ static_assert(kLdsBytes == 0, "LDS must be 0 B");
 [[nodiscard]] GLIMMER_W5_Q8_INLINE float rdna3_fast_exp2_f32(float x) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     float res = 0.0f;
-    asm volatile("v_exp_f32 %0, %1" : "=v"(res) : "v"(x));
+    asm("v_exp_f32 %0, %1" : "=v"(res) : "v"(x));
     return res;
 #else
     return std::exp2f(x);
@@ -322,15 +306,7 @@ GLIMMER_W5_Q8_INLINE void rdna3_vopd_dual_fmac_f32(
     float& acc1,
     float a1,
     float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    // Paired FMAs lower to VOPD v_dual_fmac_f32 on gfx1101 with LLVM obeying
-    // even/odd destination register and operand bank constraints.
-    acc0 = __fmaf_rn(a0, b0, acc0);
-    acc1 = __fmaf_rn(a1, b1, acc1);
-#else
-    acc0 = std::fmaf(a0, b0, acc0);
-    acc1 = std::fmaf(a1, b1, acc1);
-#endif
+    strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
 GLIMMER_W5_Q8_INLINE void rdna3_vopd_v_accum_pair(

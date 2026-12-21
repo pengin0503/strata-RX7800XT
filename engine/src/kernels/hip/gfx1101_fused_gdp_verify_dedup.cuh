@@ -39,7 +39,10 @@ namespace strata::hip_gfx1101 {
 // Architecture & Kernel Constants (RX 7800 XT gfx1101, Wave32)
 // ============================================================================
 
+#ifndef STRATA_HIP_GFX1101_KWAVESIZE_DEFINED
+#define STRATA_HIP_GFX1101_KWAVESIZE_DEFINED
 inline constexpr int kWaveSize = 32;
+#endif
 inline constexpr int kBlockThreads = 256;
 inline constexpr int kWarpsPerBlock = kBlockThreads / kWaveSize;  // 8
 
@@ -517,7 +520,7 @@ inline bool fused_gdp_t1_to_8_ref_f32(
             auto wave32_sum = [](std::array<float, kWaveSize> lanes) noexcept -> float {
                 for (int off = 16; off > 0; off >>= 1) {
                     std::array<float, kWaveSize> next{};
-                    for (int l = 0; l < kWaveSize; ++l) {
+                    for (int l = 0; l < static_cast<int>(kWaveSize); ++l) {
                         next[static_cast<std::size_t>(l)] =
                             lanes[static_cast<std::size_t>(l)] +
                             lanes[static_cast<std::size_t>(l ^ off)];
@@ -531,7 +534,7 @@ inline bool fused_gdp_t1_to_8_ref_f32(
                 const float* kh = s_k.data() + hh * kGdpDk;
                 const float* vh = s_v.data() + hh * kGdpDv;
                 std::array<float, kWaveSize> k_lanes{};
-                for (int l = 0; l < kWaveSize; ++l) {
+                for (int l = 0; l < static_cast<int>(kWaveSize); ++l) {
                     const float x0 = kh[l * 4 + 0];
                     const float x1 = kh[l * 4 + 1];
                     const float x2 = kh[l * 4 + 2];
@@ -544,7 +547,7 @@ inline bool fused_gdp_t1_to_8_ref_f32(
                 for (int r = 0; r < kGdpDv; ++r) {
                     float* sr = s_reg.data() + static_cast<std::size_t>(r) * kGdpDk;
                     std::array<float, kWaveSize> kv_lanes{};
-                    for (int l = 0; l < kWaveSize; ++l) {
+                    for (int l = 0; l < static_cast<int>(kWaveSize); ++l) {
                         const int base = l * 4;
                         kv_lanes[static_cast<std::size_t>(l)] =
                             sr[base + 0] * (kh[base + 0] * kinv) +
@@ -560,7 +563,7 @@ inline bool fused_gdp_t1_to_8_ref_f32(
             }
 
             std::array<float, kWaveSize> q_lanes{};
-            for (int l = 0; l < kWaveSize; ++l) {
+            for (int l = 0; l < static_cast<int>(kWaveSize); ++l) {
                 const float x0 = s_q[static_cast<std::size_t>(l * 4 + 0)];
                 const float x1 = s_q[static_cast<std::size_t>(l * 4 + 1)];
                 const float x2 = s_q[static_cast<std::size_t>(l * 4 + 2)];
@@ -572,7 +575,7 @@ inline bool fused_gdp_t1_to_8_ref_f32(
             for (int r = 0; r < kGdpDv; ++r) {
                 const float* sr = s_reg.data() + static_cast<std::size_t>(r) * kGdpDk;
                 std::array<float, kWaveSize> o_lanes{};
-                for (int l = 0; l < kWaveSize; ++l) {
+                for (int l = 0; l < static_cast<int>(kWaveSize); ++l) {
                     const int base = l * 4;
                     o_lanes[static_cast<std::size_t>(l)] =
                         sr[base + 0] * (s_q[static_cast<std::size_t>(base + 0)] * qinv) +
@@ -597,10 +600,10 @@ inline bool fused_gdp_t1_to_8_ref_f32(
                 const std::size_t idx = static_cast<std::size_t>(h) * kGdpDv + r;
                 const float g = s_o[static_cast<std::size_t>(r)] * gdp_silu_f32(gate[idx]);
                 s_g[static_cast<std::size_t>(r)] = g;
-                if (r < kWaveSize) {
+                if (r < static_cast<int>(kWaveSize)) {
                     w0_lanes[static_cast<std::size_t>(r)] = g * g;
                 } else {
-                    w1_lanes[static_cast<std::size_t>(r - kWaveSize)] = g * g;
+                    w1_lanes[static_cast<std::size_t>(r - static_cast<int>(kWaveSize))] = g * g;
                 }
             }
             const float sum_sq = wave32_sum(w0_lanes) + wave32_sum(w1_lanes);

@@ -26,10 +26,33 @@
 #include <unistd.h>
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/gfx1101_hybrid_attn_traits.cuh"
+#endif
+
 namespace strata::q4lite {
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "q4_elastic.cu requires RDNA3 Wave32");
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
+static inline void elastic_hybrid_attn_traits_hook_once(int n_tokens) noexcept {
+    namespace ha = strata::kernels::hip::hybrid_attn;
+    static std::atomic<bool> s_logged{false};
+    if (s_logged.exchange(true, std::memory_order_relaxed)) return;
+    const auto cfg = ha::hybrid_attn_gate_from_env();
+    const bool enabled = ha::hybrid_attn_traits_enabled();
+    if (const char* tel = std::getenv("STRATA_SWIFT_TELEMETRY"); tel && tel[0] == '1' && tel[1] == '\0') {
+        s_logged = true;
+        std::fprintf(stderr,
+                     "[q4_elastic] hybrid_attn_traits=%d gate_enabled=%d tokens=%d SCR=0B\n",
+                     enabled ? 1 : 0, cfg.enabled ? 1 : 0, n_tokens);
+    }
+    (void)cfg;
+    (void)enabled;
+    (void)n_tokens;
+}
 #endif
 
 __global__ void __launch_bounds__(128, 4) count_route_kernel(const int* __restrict__ ridx, int n_pairs, size_t base, int n_exp, float* __restrict__ cnt) {
@@ -882,6 +905,9 @@ void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
 // ExpertTracker: every few dozen forward() calls the stream is synchronised, the routed-expert counts are read and cleared, the decayed scores updated, and hot experts of the RAM tier are swapped
 // with cold experts of the card prefix (same slab size, so the slots stay as they are).  The expert on the card goes to the RAM tier's slot first (device to host), then the hot one is copied in.
 bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
+#if defined(__HIP_PLATFORM_AMD__)
+    elastic_hybrid_attn_traits_hook_once(n_tokens);
+#endif
     if (!p_ || !p_->track_on) return true;
     Impl& I = *p_;
     I.tokens_pending += I.prev_n;

@@ -94,8 +94,8 @@ __device__ __forceinline__ uint32_t pack_f16x2(float a, float b) {
     return (uint32_t) f16_from_f32(a) | ((uint32_t) f16_from_f32(b) << 16);
 }
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-#define STRATA_QSA_DPP_W32 1
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
+    #define STRATA_QSA_DPP_W32 1
 #else
 #define STRATA_QSA_DPP_W32 0
 #endif
@@ -150,8 +150,16 @@ __global__ void __launch_bounds__(THREADS, 4) kv_append_kernel(
     int kv_heads, int head_dim, int page_size, KvHostPools host) {
     const long long pos = (long long) __ldg(step + kStepPos);
     if (pos < 0) return;
-    const long long log_page = pos / page_size;
-    const long long pos_in_page = pos - log_page * page_size;
+    long long log_page, pos_in_page;
+    const unsigned int ps = static_cast<unsigned int>(page_size);
+    if (ps > 0u && (ps & (ps - 1u)) == 0u) {
+        const unsigned int shift = static_cast<unsigned int>(__ffs(static_cast<int>(ps)) - 1);
+        log_page = pos >> shift;
+        pos_in_page = pos & static_cast<long long>(ps - 1u);
+    } else {
+        log_page = pos / page_size;
+        pos_in_page = pos - log_page * page_size;
+    }
     const long long page = (long long) __ldg(table + log_page);
     if constexpr (VEC_ELEMS == 8) {
         const int per = head_dim >> 3;
@@ -619,9 +627,10 @@ __global__ void __launch_bounds__(256, 4) qsa_gate_apply_impl_kernel(
     if (i >= (long long) n_head * head_dim) return;
     const int h = (int) (i / head_dim);
     const int d = (int) (i - (long long) h * head_dim);
-    const double g = (double) __ldg(q_full + ((size_t) h * 2 * head_dim) + head_dim + d);
-    const double sig = 1.0 / (1.0 + exp(-g));
-    const float val = (float) ((double) __ldg(attn + i) * sig);
+    // Wave s11p36: eliminate device FP64 exp() in hot QSA gate epilogue
+    const float g = __ldg(q_full + ((size_t) h * 2 * head_dim) + head_dim + d);
+    const float sig = isfinite(g) ? (1.0f / (1.0f + __expf(-fminf(fmaxf(g, -88.0f), 88.0f)))) : (g > 0.0f ? 1.0f : 0.0f);
+    const float val = __ldg(attn + i) * sig;
     if constexpr (ToF16) {
         out[i] = f16_from_f32(val);
     } else {

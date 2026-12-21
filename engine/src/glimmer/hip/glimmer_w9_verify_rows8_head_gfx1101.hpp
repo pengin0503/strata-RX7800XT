@@ -33,6 +33,8 @@
 #include <cstring>
 #include <limits>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 #define GLIMMER_W9_HD __host__ __device__
@@ -84,24 +86,12 @@ static_assert(kVgprBudget <= 64U && kEstimatedTotalVgprs <= kVgprBudget,
 // ============================================================================
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W9_VERIFY_ROWS8_HEAD";
 
-[[nodiscard]] inline bool parse_env_default_on(const char* val) noexcept {
-  if (val == nullptr || val[0] == '\0') {
-    return true;
-  }
-  if (std::strcmp(val, "0") == 0 ||
-      std::strcmp(val, "false") == 0 ||
-      std::strcmp(val, "FALSE") == 0 ||
-      std::strcmp(val, "no") == 0 ||
-      std::strcmp(val, "NO") == 0 ||
-      std::strcmp(val, "off") == 0 ||
-      std::strcmp(val, "OFF") == 0) {
+[[nodiscard]] inline bool w9_verify_rows8_head_enabled() noexcept {
+  if (const char* v = std::getenv(kEnvVar);
+      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
     return false;
   }
-  return true;
-}
-
-[[nodiscard]] inline bool w9_verify_rows8_head_enabled() noexcept {
-  return parse_env_default_on(std::getenv(kEnvVar));
+  return strata::rdna3::env_enabled(kEnvVar, true);
 }
 
 // ============================================================================
@@ -181,10 +171,7 @@ GLIMMER_W9_INLINE void vopd_fmac_pair_w9(
     float& acc1,
     float x1) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-  asm volatile(
-      "v_dual_fmac_f32 %0, %2, %3 :: v_dual_fmac_f32 %1, %2, %4"
-      : "+v"(acc0), "+v"(acc1)
-      : "v"(w), "v"(x0), "v"(x1));
+  strata::rdna3::dual_fmac(acc0, w, x0, acc1, w, x1);
 #else
   acc0 = std::fma(w, x0, acc0);
   acc1 = std::fma(w, x1, acc1);

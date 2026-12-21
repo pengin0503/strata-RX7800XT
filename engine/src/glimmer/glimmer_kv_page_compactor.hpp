@@ -256,6 +256,7 @@ class HeavyHitterPageTracker {
   }
 
   void register_page(uint32_t logical_page_idx, PageId phys_id, float initial_score = 0.0f) {
+    if (logical_page_idx == std::numeric_limits<uint32_t>::max()) return;
     ensure_size(logical_page_idx + 1U);
     auto& e = entries_[logical_page_idx];
     e.logical_page_idx = logical_page_idx;
@@ -438,8 +439,10 @@ class KvPageCompactor {
     }
 
     const uint32_t logical_len = static_cast<uint32_t>(page_table_.size());
-    std::vector<uint32_t> candidates;
-    candidates.reserve(logical_len);
+    // Wave s11p38: reuse hoisted scratch buffers across eviction & compaction passes.
+    auto& candidates = evict_candidates_scratch_;
+    candidates.clear();
+    if (candidates.capacity() < logical_len) candidates.reserve(logical_len);
     for (uint32_t lidx = 0U; lidx < logical_len; ++lidx) {
       const PageId pid = page_table_[lidx];
       if (pid == kInvalidPage) continue;
@@ -447,7 +450,14 @@ class KvPageCompactor {
       candidates.push_back(lidx);
     }
 
-    std::sort(candidates.begin(), candidates.end(), [this](uint32_t a, uint32_t b) noexcept {
+    const uint32_t needed = target_free_pages - pool_.free_pages();
+    const uint32_t to_evict =
+        static_cast<uint32_t>(std::min<size_t>(needed, candidates.size()));
+    // Wave s11p34: O(N log K) partial_sort instead of full O(N log N) sort for cold page eviction.
+    std::partial_sort(candidates.begin(),
+                      candidates.begin() + static_cast<std::ptrdiff_t>(to_evict),
+                      candidates.end(),
+                      [this](uint32_t a, uint32_t b) noexcept {
       const auto* ea = tracker_.entry(a);
       const auto* eb = tracker_.entry(b);
       if (ea->heavy_hitter_score != eb->heavy_hitter_score) {
@@ -458,10 +468,6 @@ class KvPageCompactor {
       }
       return a < b;
     });
-
-    const uint32_t needed = target_free_pages - pool_.free_pages();
-    const uint32_t to_evict =
-        static_cast<uint32_t>(std::min<size_t>(needed, candidates.size()));
     res.evicted_phys_ids.reserve(to_evict);
     res.evicted_logical_indices.reserve(to_evict);
 
@@ -496,8 +502,9 @@ class KvPageCompactor {
       return res;
     }
 
-    // Build reverse lookup: physical page -> logical page index.
-    std::vector<uint32_t> phys_to_logical(pool_.max_pages(), kInvalidLogical);
+    // Build reverse lookup: physical page -> logical page index (reused member scratch).
+    auto& phys_to_logical = phys_to_logical_scratch_;
+    phys_to_logical.assign(pool_.max_pages(), kInvalidLogical);
     const uint32_t logical_len = static_cast<uint32_t>(page_table_.size());
     for (uint32_t lidx = 0U; lidx < logical_len; ++lidx) {
       const PageId pid = page_table_[lidx];
@@ -578,6 +585,8 @@ class KvPageCompactor {
   KvPagePool pool_;
   HeavyHitterPageTracker tracker_;
   std::vector<PageId> page_table_;
+  std::vector<uint32_t> evict_candidates_scratch_;
+  std::vector<uint32_t> phys_to_logical_scratch_;
 };
 
 }  // namespace strata::glimmer::kv_compact

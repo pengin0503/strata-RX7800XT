@@ -3,6 +3,13 @@
 #include "q4_env.hpp"
 #include "q4_tier.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/swift_hipgraph_contract_w4_gfx1101.hpp"
+#include "../kernels/hip/swift_rdna3_asm_persistent_dispatch_w6_gfx1101.hpp"
+#include "../kernels/hip/swift_w11_deferred_moe_hc_qsa_gfx1101.hpp"
+#include "../kernels/hip/rdna3_w9_gelu_erfc_tail_fastmod_gfx1101.hpp"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -505,7 +512,35 @@ void GpuModel::release() {
     experts.clear();
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+static inline bool q4_model_swift_contracts_active_gfx1101(size_t num_layers) {
+    namespace hg_w4 = strata::kernels::swift_hipgraph_w4;
+    namespace ps_w6 = strata::kernels::swift_asm_persistent_w6;
+    namespace dm_w11 = strata::kernels::swift_w11_deferred_moe_hc_qsa;
+    namespace ge_w9 = strata::kernels::w9_gelu_erfc_fastmod;
+    static_assert(hg_w4::kRequiredScratchBytes == 0u && hg_w4::kWaveSize == 32u, "W4 hipgraph contract");
+    static_assert(ps_w6::kScratchBytes == 0u && ps_w6::kLdsBytes == 0u && ps_w6::kWaveSize == 32u, "W6 persistent contract");
+    static_assert(dm_w11::kScratchBytes == 0u && dm_w11::kLdsBytes == 0u && dm_w11::kWaveSize == 32, "W11 deferred MoE contract");
+    static_assert(ge_w9::kScratchBytes == 0u && ge_w9::kExtraLdsBytes == 0u && ge_w9::kWaveSize == 32, "W9 GELU/fastmod contract");
+    const bool hg_on = hg_w4::swift_graph_guard_w4_enabled();
+    const bool ps_on = ps_w6::env_enabled();
+    const auto ps_layout = ps_w6::compute_single_slab_layout();
+    const bool dm_on = dm_w11::env_enabled();
+    const auto dm_stats = dm_w11::compute_deferred_moe_launch_stats(num_layers > 0 ? num_layers : dm_w11::kA3bLayers, dm_w11::kA3bHiddenDim, dm_on);
+    const bool ge_on = ge_w9::env_enabled();
+    const float ge_probe = ge_w9::rdna3_gelu_exact_w9(-6.0f, ge_on);
+    (void) ps_layout;
+    (void) dm_stats;
+    (void) ge_probe;
+    return hg_on || ps_on || dm_on || ge_on;
+}
+#endif
+
 std::string GpuModel::report() const {
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool swift_contracts_on = q4_model_swift_contracts_active_gfx1101(layers.size());
+    (void) swift_contracts_on;
+#endif
     char b[256];
     std::snprintf(b, sizeof b, "q4lite: trunk %.2f GiB, experts %.2f GiB, %zu layers, load %.1f s", trunk_bytes / 1073741824.0, expert_bytes / 1073741824.0, layers.size(), load_seconds);
     return b;

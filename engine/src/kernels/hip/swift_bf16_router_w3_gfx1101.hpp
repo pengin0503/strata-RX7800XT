@@ -30,6 +30,8 @@
 #include <cstring>
 #include <limits>
 
+#include "rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #include "strata/core/hip_wave32_primitives.cuh"
 #endif
@@ -82,18 +84,11 @@ constexpr bool meets_60cu_wave_occupancy(int n_out, int waves_per_row = kWavesPe
 }
 
 inline float f32_from_bf16_host(uint16_t b) noexcept {
-    uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
+    return strata::rdna3::bf16_to_f32(b);
 }
 
 inline uint16_t bf16_from_f32_host(float f) noexcept {
-    uint32_t u = 0u;
-    std::memcpy(&u, &f, sizeof(u));
-    // Round-to-nearest-even (IEEE-754) to uint16_t BF16
-    uint32_t rounding_bias = 0x00007fffu + ((u >> 16) & 1u);
-    return static_cast<uint16_t>((u + rounding_bias) >> 16);
+    return strata::rdna3::f32_to_bf16(f);
 }
 
 inline double safe_exp_shifted_host(float logit, float mx) noexcept {

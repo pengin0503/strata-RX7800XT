@@ -29,6 +29,9 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/nvfp4_prefill_mode.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "rdna3_w8_branchless_overfetch_pipe_gfx1101.hpp"
+#endif
 
 #define STRATA_FUSED_GEO_N_EMBD 2048
 #define STRATA_FUSED_GEO_N_FF 512
@@ -151,6 +154,11 @@ bool native_layer_ext(int gu_type, int d_type) {
 // K = 512), the plain launch (no occupancy variant: the K-quant kernels spill under the cap).  The H the first writes, with the code sums the minimum terms read, is the second's input.
 void experts_native_ext(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa, const int32_t* src, void* ha,
                         float* dm, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool w8_overfetch_on = strata::prefill::w8_overfetch::w8_branchless_overfetch_enabled() &&
+                                 strata::prefill::w8_overfetch::kDefaultNativeH11pOverfetchContract.is_valid();
+    (void) w8_overfetch_on;
+#endif
     if (!is_kq_down_pair(g.gu_type, g.d_type)) {
         experts_native(b, g, n_expert, n, scratch, xa, src, ha, dm, stream);
         return;

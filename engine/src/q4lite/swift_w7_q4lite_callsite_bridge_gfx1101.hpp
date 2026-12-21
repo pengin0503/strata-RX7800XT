@@ -24,6 +24,7 @@
 //     with exact C++20 host fallbacks.
 #pragma once
 
+#include "../kernels/hip/rdna3_gfx1101_common.hpp"
 #include "swift_rdna3_asm_gdn_state_w6_gfx1101.hpp"
 #include "swift_rdna3_asm_qsa_k5v4_w6_gfx1101.hpp"
 #include "../spec/swift_rdna3_asm_head2bit_w6_gfx1101.hpp"
@@ -88,17 +89,17 @@ inline constexpr bool env_is_unset_or_zero(const char* v) noexcept {
 
 /// Master default-ON switch: STRATA_SWIFT_W7_Q4LITE_WIRE (default = 1; "0" disables).
 inline bool wire_enabled() noexcept {
-    return !env_is_explicit_zero(std::getenv("STRATA_SWIFT_W7_Q4LITE_WIRE"));
+    return strata::rdna3::env_enabled("STRATA_SWIFT_W7_Q4LITE_WIRE", true);
 }
 
 /// Safety assertion helper: STRATA_KV_FP8 must be unset/empty/"0".
 inline bool kv_fp8_disabled() noexcept {
-    return env_is_unset_or_zero(std::getenv("STRATA_KV_FP8"));
+    return !strata::rdna3::env_enabled("STRATA_KV_FP8", false);
 }
 
 /// Safety assertion helper: STRATA_HC_Q8 must be unset/empty/"0".
 inline bool hc_q8_disabled() noexcept {
-    return env_is_unset_or_zero(std::getenv("STRATA_HC_Q8"));
+    return !strata::rdna3::env_enabled("STRATA_HC_Q8", false);
 }
 
 /// Full HIP-Graph capture safety check for Wave 7 q4lite callsite wiring.

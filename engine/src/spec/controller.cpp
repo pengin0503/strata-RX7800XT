@@ -1,5 +1,6 @@
 // src/spec/controller.cpp - see include/strata/spec/controller.hpp.
 #include "strata/spec/controller.hpp"
+#include "swift_spec_unified_dispatch.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -24,6 +25,13 @@ inline double sanitize_unit(double v, double fallback = 0.0) noexcept {
 // rejections so hard prompts throttle draft depth down faster without hurting steady-state recovery.
 bool ewma_fast_throttle_enabled() noexcept {
     const char* e = std::getenv("STRATA_SPEC_EWMA_FAST_THROTTLE");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+
+// Opt-in (default OFF): STRATA_SPEC_0236_POLICY=1 gates MTP depth extension using the
+// Strata 0.2.36 RenewalRewardDraftGate alongside the controller's baseline rate comparison.
+bool spec_0236_policy_enabled() noexcept {
+    const char* e = std::getenv("STRATA_SPEC_0236_POLICY");
     return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
@@ -146,12 +154,23 @@ Choice Controller::choose(int lookup_available, int lookup_match, bool mtp_ready
         }
     }
     if (mtp_ready) {
+        // Wave s11p39: kSpec0236Policy is statically set in kStrata0236Mask; avoid scanning unrelated env vars.
+        const bool gate_0236 = spec_0236_policy_enabled() &&
+                               ((unified_dispatch::kStrata0236Mask & (1u << unified_dispatch::kSpec0236Policy)) != 0u);
         double e = 1.0, run = 1.0;
+        double prev_base = pc.base_ms(0);
         for (int k = 1; k <= K_MAX; ++k) {
             const double pi = sanitize_unit(mtp_p_[static_cast<size_t>(k - 1)], 0.0);
+            const double b = (k <= lk) ? cached_base[k] : pc.base_ms(k);
+            if (gate_0236 && k > 1) {
+                const auto dec = RenewalRewardDraftGate::evaluate(
+                    e, run, pi, static_cast<double>(k - 1) * pc.mtp_draft_ms,
+                    pc.mtp_draft_ms, prev_base, b, true);
+                if (!dec.continue_drafting) break;
+            }
             run *= pi;
             e += run;
-            const double b = (k <= lk) ? cached_base[k] : pc.base_ms(k);
+            prev_base = b;
             consider_dt(Source::Mtp, k, e, PreparedCost::finish_ms(b, k, pc.mtp_draft_ms));
         }
     }
@@ -168,7 +187,9 @@ void Controller::observe(const Choice& c, int accepted, int lookup_match) {
     const int k_eff = (std::min)(c.k, K_MAX);
     accepted = std::clamp(accepted, 0, k_eff);
     // Avoid per-round std::getenv when every drafted token was accepted (no rejection decay path).
-    const bool rejected = accepted < k_eff;
+    const bool skip_rollback = unified_dispatch::Spec0236Context::should_skip_rollback(
+        static_cast<uint32_t>(accepted), static_cast<uint32_t>(k_eff));
+    const bool rejected = !skip_rollback;
     const bool fast_throttle = rejected && ewma_fast_throttle_enabled();
     const double alpha_reject = fast_throttle ? (std::min)(1.0, ema_ * 2.0) : ema_;
     // Positions 0..accepted-1 were accepted given their prefix; position `accepted` (if drafted) was rejected.

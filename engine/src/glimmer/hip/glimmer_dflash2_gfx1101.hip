@@ -51,6 +51,7 @@ static inline bool read_env_bool(const char* name, bool default_val) {
 #include "glimmer_w10_sage_transposed_st_ot_gfx1101.hpp"
 #include "glimmer_w10_dual_wmma_x2_rope256_gfx1101.hpp"
 #include "glimmer_w11_dflash2_flat_qsa_gfx1101.hpp"
+#include "glimmer_df2_int4_dispatch_gfx1101.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -66,10 +67,19 @@ using half16_t = _Float16 __attribute__((ext_vector_type(16)));
 using float8_t = float __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ float warp_sum32(float v) {
+  // Wave s11p38: gfx1101 Wave32 permlanex16 + DPP row_xmask reduction (0 LDS, 0 ds_bpermute).
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+  v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x108, 0xf, 0xf, true));
+  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x104, 0xf, 0xf, true));
+  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x102, 0xf, 0xf, true));
+  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x101, 0xf, 0xf, true));
+#else
 #pragma unroll
   for (int o = 16; o >= 1; o >>= 1) {
     v += __shfl_xor(v, o, 32);
   }
+#endif
   return v;
 }
 
@@ -104,7 +114,12 @@ __device__ __forceinline__ half16_t shfl_xor16_half16(half16_t v) {
   src.h = v;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    dst.u[i] = static_cast<uint32_t>(__builtin_amdgcn_permlanex16(
+        static_cast<int>(src.u[i]), static_cast<int>(src.u[i]), 0x76543210u, 0xfedcba98u, false, false));
+#else
     dst.u[i] = static_cast<uint32_t>(__shfl_xor(static_cast<int>(src.u[i]), 16, 32));
+#endif
   }
   return dst.h;
 }
@@ -1971,9 +1986,12 @@ __global__ void __launch_bounds__(32) gqa_attn_causal_gated_batched_kernel(
                 q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1));
     dot = warp_sum32(dot);
 
+    if (!isfinite(dot)) continue;
     const float new_max = fmaxf(m_max, dot);
-    const float alpha = expf(m_max - new_max);
-    const float p = expf(dot - new_max);
+    const float d_old = m_max - new_max;
+    const float d_cur = dot - new_max;
+    const float alpha = (isfinite(d_old) && d_old > -88.0f) ? expf(d_old) : 0.0f;
+    const float p = (isfinite(d_cur) && d_cur > -88.0f) ? expf(d_cur) : 0.0f;
     l_sum = l_sum * alpha + p;
     o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
     m_max = new_max;
@@ -1987,7 +2005,7 @@ __global__ void __launch_bounds__(32) gqa_attn_causal_gated_batched_kernel(
     o3 = fmaf(p, __half2float(__high2half(vh1)), o3);
   }
 
-  const float inv_l = 1.0f / l_sum;
+  const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
   float vals[4] = {o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l};
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -2112,9 +2130,12 @@ __global__ void __launch_bounds__(32) gqa_attn_causal_gated_q8_batched_kernel(
     float dot = dk * (q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
     dot = warp_sum32(dot);
 
+    if (!isfinite(dot)) continue;
     const float new_max = fmaxf(m_max, dot);
-    const float alpha = expf(m_max - new_max);
-    const float p = expf(dot - new_max);
+    const float d_old = m_max - new_max;
+    const float d_cur = dot - new_max;
+    const float alpha = (isfinite(d_old) && d_old > -88.0f) ? expf(d_old) : 0.0f;
+    const float p = (isfinite(d_cur) && d_cur > -88.0f) ? expf(d_cur) : 0.0f;
     l_sum = l_sum * alpha + p;
     o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
     m_max = new_max;
@@ -2128,7 +2149,7 @@ __global__ void __launch_bounds__(32) gqa_attn_causal_gated_q8_batched_kernel(
     o3 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((v4 >> 24) & 0xFFU)), o3);
   }
 
-  const float inv_l = 1.0f / l_sum;
+  const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
   float vals[4] = {o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l};
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -2377,9 +2398,12 @@ __global__ void __launch_bounds__(32) gqa_attn_q8_splitk_decode_kernel(
     float dot = dk * (q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
     dot = warp_sum32(dot);
 
+    if (!isfinite(dot)) continue;
     const float new_max = fmaxf(m_max, dot);
-    const float alpha = expf(m_max - new_max);
-    const float p = expf(dot - new_max);
+    const float d_old = m_max - new_max;
+    const float d_cur = dot - new_max;
+    const float alpha = (isfinite(d_old) && d_old > -88.0f) ? expf(d_old) : 0.0f;
+    const float p = (isfinite(d_cur) && d_cur > -88.0f) ? expf(d_cur) : 0.0f;
     l_sum = l_sum * alpha + p;
     o0 *= alpha;
     o1 *= alpha;
@@ -2677,9 +2701,12 @@ __global__ void __launch_bounds__(32) gqa_attn_tree_gated_batched_kernel(
                 q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1));
     dot = warp_sum32(dot);
 
+    if (!isfinite(dot)) continue;
     const float new_max = fmaxf(m_max, dot);
-    const float alpha = expf(m_max - new_max);
-    const float p = expf(dot - new_max);
+    const float d_old = m_max - new_max;
+    const float d_cur = dot - new_max;
+    const float alpha = (isfinite(d_old) && d_old > -88.0f) ? expf(d_old) : 0.0f;
+    const float p = (isfinite(d_cur) && d_cur > -88.0f) ? expf(d_cur) : 0.0f;
     l_sum = l_sum * alpha + p;
     o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
     m_max = new_max;
@@ -2706,9 +2733,12 @@ __global__ void __launch_bounds__(32) gqa_attn_tree_gated_batched_kernel(
                 q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1));
     dot = warp_sum32(dot);
 
+    if (!isfinite(dot)) continue;
     const float new_max = fmaxf(m_max, dot);
-    const float alpha = expf(m_max - new_max);
-    const float p = expf(dot - new_max);
+    const float d_old = m_max - new_max;
+    const float d_cur = dot - new_max;
+    const float alpha = (isfinite(d_old) && d_old > -88.0f) ? expf(d_old) : 0.0f;
+    const float p = (isfinite(d_cur) && d_cur > -88.0f) ? expf(d_cur) : 0.0f;
     l_sum = l_sum * alpha + p;
     o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
     m_max = new_max;
@@ -2784,9 +2814,12 @@ __global__ void __launch_bounds__(32) gqa_attn_tree_gated_q8_batched_kernel(
     float dot = dk * (q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
     dot = warp_sum32(dot);
 
+    if (!isfinite(dot)) continue;
     const float new_max = fmaxf(m_max, dot);
-    const float alpha = expf(m_max - new_max);
-    const float p = expf(dot - new_max);
+    const float d_old = m_max - new_max;
+    const float d_cur = dot - new_max;
+    const float alpha = (isfinite(d_old) && d_old > -88.0f) ? expf(d_old) : 0.0f;
+    const float p = (isfinite(d_cur) && d_cur > -88.0f) ? expf(d_cur) : 0.0f;
     l_sum = l_sum * alpha + p;
     o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
     m_max = new_max;
@@ -2816,9 +2849,12 @@ __global__ void __launch_bounds__(32) gqa_attn_tree_gated_q8_batched_kernel(
     float dot = dk * (q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
     dot = warp_sum32(dot);
 
+    if (!isfinite(dot)) continue;
     const float new_max = fmaxf(m_max, dot);
-    const float alpha = expf(m_max - new_max);
-    const float p = expf(dot - new_max);
+    const float d_old = m_max - new_max;
+    const float d_cur = dot - new_max;
+    const float alpha = (isfinite(d_old) && d_old > -88.0f) ? expf(d_old) : 0.0f;
+    const float p = (isfinite(d_cur) && d_cur > -88.0f) ? expf(d_cur) : 0.0f;
     l_sum = l_sum * alpha + p;
     o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
     m_max = new_max;
@@ -3267,9 +3303,12 @@ __global__ void __launch_bounds__(32) df2_bidir_attn_gqa4_kernel(
                 q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1));
     dot = warp_sum32(dot);
 
+    if (!isfinite(dot)) continue;
     const float new_max = fmaxf(m_max, dot);
-    const float alpha = expf(m_max - new_max);
-    const float p = expf(dot - new_max);
+    const float d_old = m_max - new_max;
+    const float d_cur = dot - new_max;
+    const float alpha = (isfinite(d_old) && d_old > -88.0f) ? expf(d_old) : 0.0f;
+    const float p = (isfinite(d_cur) && d_cur > -88.0f) ? expf(d_cur) : 0.0f;
     l_sum = l_sum * alpha + p;
     o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
     m_max = new_max;
@@ -3290,9 +3329,12 @@ __global__ void __launch_bounds__(32) df2_bidir_attn_gqa4_kernel(
                 q2 * K_blk[bk_off + 2] + q3 * K_blk[bk_off + 3];
     dot = warp_sum32(dot);
 
+    if (!isfinite(dot)) continue;
     const float new_max = fmaxf(m_max, dot);
-    const float alpha = expf(m_max - new_max);
-    const float p = expf(dot - new_max);
+    const float d_old = m_max - new_max;
+    const float d_cur = dot - new_max;
+    const float alpha = (isfinite(d_old) && d_old > -88.0f) ? expf(d_old) : 0.0f;
+    const float p = (isfinite(d_cur) && d_cur > -88.0f) ? expf(d_cur) : 0.0f;
     l_sum = l_sum * alpha + p;
     o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
     m_max = new_max;
@@ -3303,7 +3345,7 @@ __global__ void __launch_bounds__(32) df2_bidir_attn_gqa4_kernel(
     o3 = fmaf(p, V_blk[bk_off + 3], o3);
   }
 
-  const float inv_l = 1.0f / l_sum;
+  const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
   out_f16[q_off + 0] = __half_as_ushort(__float2half(o0 * inv_l));
   out_f16[q_off + 1] = __half_as_ushort(__float2half(o1 * inv_l));
   out_f16[q_off + 2] = __half_as_ushort(__float2half(o2 * inv_l));
@@ -4482,9 +4524,12 @@ __global__ void __launch_bounds__(32) gqa_attn_q8_splitk_decode_kernel(
     float dot = dk * (q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
     dot = warp_sum32(dot);
 
+    if (!isfinite(dot)) continue;
     const float new_max = fmaxf(m_max, dot);
-    const float alpha = expf(m_max - new_max);
-    const float p = expf(dot - new_max);
+    const float d_old = m_max - new_max;
+    const float d_cur = dot - new_max;
+    const float alpha = (isfinite(d_old) && d_old > -88.0f) ? expf(d_old) : 0.0f;
+    const float p = (isfinite(d_cur) && d_cur > -88.0f) ? expf(d_cur) : 0.0f;
     l_sum = l_sum * alpha + p;
     o0 *= alpha;
     o1 *= alpha;
@@ -6335,5 +6380,32 @@ bool launch_df2_draft_head_int4_g16(
   }
 }
 
+// Active DFlash2 INT4-G16 dispatch hook (caller-owned scratch, zero capture alloc, SCR=0 B).
+inline bool dispatch_df2_draft_head_int4_g16_runtime(
+    const uint32_t* d_q_pack,
+    const uint16_t* d_u_pack,
+    const float* d_d_row,
+    const int8_t* d_signs,
+    const float* d_x,
+    float* d_out,
+    int n_in,
+    int64_t n_out,
+    int64_t stride_n,
+    int n_batch,
+    const Df2Int4G16Scratch& scratch,
+    hipStream_t stream) {
+  return launch_df2_draft_head_int4_g16_if_enabled(
+      d_q_pack, d_u_pack, d_d_row, d_signs, d_x, d_out,
+      n_in, n_out, stride_n, n_batch, scratch, stream);
+}
+
+[[nodiscard]] inline constexpr Df2OccupancyAudit df2_int4_occupancy_probe_gfx1101() noexcept {
+  return df2_audit_gfx1101_occupancy(64, 8192, 0, 128);
+}
+
+[[nodiscard]] inline bool df2_w7_draft_route_enabled_gfx1101() noexcept {
+  return strata::glimmer::w7_hotpath::route_enabled(
+      strata::glimmer::w7_hotpath::W7RouteId::kDraftDf2Q4kSwigluW6);
+}
 
 }  // namespace strata::glimmer::df2_hip

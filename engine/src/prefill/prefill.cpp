@@ -55,6 +55,8 @@
 #endif
 #include "mmq_resident_sort.hpp"
 #include "prefill_env_config.hpp"
+#include "swift_prefill_w3w4_unified_wiring_gfx1101.hpp"
+#include "swift_w7_prefill_callsite_bridge_gfx1101.hpp"
 #include "wmma_gemm.h"
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/mtp.hpp"
@@ -81,6 +83,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "../core/kv_disk_backing.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/layer.hpp"
@@ -342,5 +345,90 @@ namespace strata::prefill {
 #include "prefill_run.inl"
 #include "prefill_lm_prep.inl"
 #include "prefill_lm_run.inl"
+
+// Track 7 (S11P28) — Unified Prefill Runtime Wiring Hooks (RX 7800 XT / gfx1101).
+// All arms preserve SCR == 0 B, STRATA_KV_FP8=0, STRATA_HC_Q8=0, zero dot4,
+// zero static scratch pointers, and zero dynamic device alloc during HIP-Graph capture.
+uint32_t prefill_w3w4_wiring_active_mask() noexcept {
+    return w7_bridge::w7_w3w4_active_mask();
+}
+
+std::string prefill_w3w4_wiring_summary() {
+    return w7_bridge::w7_w3w4_summary();
+}
+
+bool prefill_w7_bridge_active() noexcept {
+    return w7_bridge::swift_w7_prefill_wire_enabled();
+}
+
+bool prefill_w8_overfetch_active() noexcept {
+    return w7_bridge::w7_w8_branchless_overfetch_active();
+}
+
+bool prefill_tail_vec4_active() noexcept {
+    return w7_bridge::w7_tail_vec4_active();
+}
+
+bool prefill_qsa_prompt_attn_w2_active() noexcept {
+    return w7_bridge::w7_qsa_prompt_attn_w2_active();
+}
+
+w3w4_wiring::longctx_w4::TrimRingDecision prefill_eval_longctx_sdma_trim(
+    const w3w4_wiring::longctx_w4::TrimRingConfig& cfg) noexcept {
+    return w7_bridge::w7_dispatch_evaluate_kvg_trim_budget(cfg);
+}
+
+w3w4_wiring::longctx_w4::CoalesceResult prefill_coalesce_sdma_spans(
+    const std::vector<uint32_t>& page_ids,
+    uint32_t max_span_pages = w3w4_wiring::longctx_w4::kDefaultMaxSpanPages,
+    uint32_t max_stride_pages = 1u) {
+    return w7_bridge::w7_dispatch_coalesce_sdma_page_spans(page_ids, max_span_pages, max_stride_pages);
+}
+
+bool prefill_dispatch_shared_epilogue_w3(
+    const float* shared_out,
+    const float* sg,
+    float* acc_out,
+    int M, int N, int lds_in, int lds_out) noexcept {
+    return w7_bridge::w7_dispatch_shared_epilogue_sigmoid_w3(
+        shared_out, sg, acc_out, M, N, lds_in, lds_out);
+}
+
+bool prefill_dispatch_hcdown_silu_w3(
+    const uint16_t* X, int ldx,
+    const uint16_t* Wd, const uint16_t* Wi,
+    int nd, int ni,
+    uint16_t* lo_bf16, float* inj,
+    int M, int K, float inv_hc) noexcept {
+    return w7_bridge::w7_dispatch_hcdown_silu_w3_ref(
+        X, ldx, Wd, Wi, nd, ni, lo_bf16, inj, M, K, inv_hc);
+}
+
+bool prefill_dispatch_gdn_chunk64_w6(
+    const float* q, const float* k, const float* v,
+    const float* g, const float* h_init, float* y_out,
+    int chunk_len, int dim_k, int dim_v,
+    float* s_out = nullptr,
+    w7_bridge::w6::GdnWmmaChunk64Stats* out_stats = nullptr) noexcept {
+    return w7_bridge::w7_gdn_chunk64_causal_dispatch(
+        q, k, v, g, h_init, y_out, chunk_len, dim_k, dim_v, s_out, out_stats);
+}
+
+bool prefill_dispatch_fused_kvq8_w6(
+    const float* q_in, const float* k_in, const float* v_in,
+    const float* q_weight, const float* k_weight,
+    float* q_out,
+    w7_bridge::w6::Q8_0Block* k_q8_out,
+    w7_bridge::w6::Q8_0Block* v_q8_out,
+    int n_tokens, int n_q_heads, int n_kv_heads, int head_dim,
+    int pos_offset, float eps, float rope_theta,
+    int* out_clamped = nullptr) noexcept {
+    return w7_bridge::w7_fused_qknorm_rope_kvq8_dispatch(
+        q_in, k_in, v_in, q_weight, k_weight,
+        q_out, k_q8_out, v_q8_out,
+        n_tokens, n_q_heads, n_kv_heads, head_dim,
+        pos_offset, eps, rope_theta, out_clamped);
+}
+
 }  // namespace strata::prefill
 

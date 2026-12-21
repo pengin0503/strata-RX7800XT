@@ -26,6 +26,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #endif
@@ -171,27 +173,11 @@ GLIMMER_W6_DF2_INLINE void rdna3_vopd_rope_pair_f32(
            (static_cast<uint32_t>(w7 & 0xFU) << 28U);
 }
 
-[[nodiscard]] constexpr uint32_t host_perm_b32(
+[[nodiscard]] inline uint32_t host_perm_b32(
     uint32_t src0,
     uint32_t src1,
     uint32_t sel) noexcept {
-    uint32_t out = 0U;
-    for (uint32_t i = 0U; i < 4U; ++i) {
-        const uint32_t code = (sel >> (i * 8U)) & 0xFFU;
-        uint32_t byte_val = 0U;
-        if (code < 4U) {
-            byte_val = (src1 >> (code * 8U)) & 0xFFU;
-        } else if (code < 8U) {
-            byte_val = (src0 >> ((code - 4U) * 8U)) & 0xFFU;
-        } else if (code < 12U) {
-            const uint32_t bit = ((src1 >> 31U) & 1U);
-            byte_val = bit ? 0xFFU : 0x00U;
-        } else {
-            byte_val = 0U;
-        }
-        out |= (byte_val << (i * 8U));
-    }
-    return out;
+    return strata::rdna3::perm_b32(src0, src1, sel);
 }
 
 // ============================================================================

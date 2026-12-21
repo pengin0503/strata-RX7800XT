@@ -23,20 +23,22 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "rdna3_gfx1101_common.hpp"
+
 namespace strata::kernels::swift_hipgraph_w4 {
 
 // ---------------------------------------------------------------------------
 // Hardware & contract constants (RX 7800 XT / gfx1101 / Wave32)
 // ---------------------------------------------------------------------------
-inline constexpr uint32_t    kWaveSize              = 32u;
-inline constexpr uint32_t    kNumCUs                = 60u;
+inline constexpr uint32_t    kWaveSize              = static_cast<uint32_t>(strata::rdna3::kGfx1101WaveSize);
+inline constexpr uint32_t    kNumCUs                = static_cast<uint32_t>(strata::rdna3::kGfx1101CuCount);
 inline constexpr std::size_t kMallAlignBytes        = 256u;
 inline constexpr uint32_t    kMaxVgprPerThread      = 256u;
 inline constexpr uint32_t    kVgprTier4Waves        = 128u;
 inline constexpr uint32_t    kVgprTier3Waves        = 176u;
 inline constexpr uint32_t    kMaxLdsBytesTwoWgPerCU = 32768u;
 inline constexpr uint32_t    kMaxLdsBytesPerCU      = 65536u;
-inline constexpr uint32_t    kRequiredScratchBytes  = 0u;
+inline constexpr uint32_t    kRequiredScratchBytes  = static_cast<uint32_t>(strata::rdna3::kGfx1101ScratchBytes);
 
 static_assert(kWaveSize == 32u, "gfx1101 Wave32 required");
 static_assert(kNumCUs == 60u, "RX 7800 XT has 60 CUs");

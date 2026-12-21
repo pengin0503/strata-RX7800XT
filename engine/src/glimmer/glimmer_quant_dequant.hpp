@@ -67,8 +67,8 @@ namespace strata::glimmer::quant {
       // +0.0 or -0.0 -> canonical +0.0f
       return 0.0f;
     }
-    // Subnormal binary16: (-1)^s * 2^-14 * (mant / 1024)
-    const float val = std::ldexp(static_cast<float>(mant), -24);
+    // Subnormal binary16: (-1)^s * 2^-14 * (mant / 1024) (exact power-of-2 multiply, no libm)
+    const float val = static_cast<float>(mant) * (1.0f / 16777216.0f);
     return (sign != 0U) ? -val : val;
   }
   const uint32_t f32_bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
@@ -88,23 +88,27 @@ namespace strata::glimmer::quant {
 }
 
 [[nodiscard]] inline uint16_t fp32_to_fp16_safe(float f) noexcept {
-  if (!std::isfinite(f) || f == 0.0f) return 0U;
   uint32_t bits = 0U;
   std::memcpy(&bits, &f, sizeof(bits));
   const uint16_t sign = static_cast<uint16_t>((bits >> 16U) & 0x8000U);
-  const int32_t exp = static_cast<int32_t>((bits >> 23U) & 0xFFU) - 127;
-  uint32_t mant = bits & 0x7FFFFFU;
-  if (exp > 15) return static_cast<uint16_t>(sign | 0x7BFFU);  // clamp max finite
-  if (exp < -24) return 0U;
-  if (exp < -14) {
-    mant |= 0x800000U;
-    const uint32_t shift = static_cast<uint32_t>(-14 - exp + 13);
-    const uint16_t sub = static_cast<uint16_t>(mant >> shift);
-    return (sub == 0U) ? 0U : static_cast<uint16_t>(sign | sub);
+  const uint32_t mag = bits & 0x7FFFFFFFU;
+  // Wave s11p34: single-range branchless normal FP16 RNE fast path (mag in [2^-14, 65504]).
+  if ((mag - 0x38800000U) < (0x477FF000U - 0x38800000U)) {
+    const uint32_t rounded = mag + 0xC8000FFFU + ((mag >> 13U) & 1U);
+    return static_cast<uint16_t>(sign | static_cast<uint16_t>(rounded >> 13U));
   }
-  const uint16_t hexp = static_cast<uint16_t>((exp + 15) << 10);
-  const uint16_t hmant = static_cast<uint16_t>(mant >> 13U);
-  return static_cast<uint16_t>(sign | hexp | hmant);
+  if ((mag & 0x7F800000U) == 0x7F800000U || mag == 0U) return 0U;  // NaN/Inf/0 -> 0
+  if (mag >= 0x477FF000U) return static_cast<uint16_t>(sign | 0x7BFFU);  // clamp max finite
+  if (mag < 0x33000000U) return 0U;  // below half of min FP16 subnormal
+  // Subnormal RNE path: mag in [2^-25, 2^-14)
+  const int32_t exp = static_cast<int32_t>(mag >> 23U) - 127;
+  const uint32_t mant = (mag & 0x7FFFFFU) | 0x800000U;
+  const uint32_t shift = static_cast<uint32_t>(-14 - exp + 13);
+  const uint32_t half = 1U << (shift - 1U);
+  const uint32_t rem = mant & ((1U << shift) - 1U);
+  uint32_t sub = mant >> shift;
+  if (rem > half || (rem == half && (sub & 1U) != 0U)) ++sub;
+  return (sub == 0U) ? 0U : static_cast<uint16_t>(sign | static_cast<uint16_t>(sub));
 }
 
 // ============================================================================

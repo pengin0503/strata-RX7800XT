@@ -83,6 +83,8 @@
 #include "../../include/strata/common/http_json_core.hpp"
 #endif
 
+#include "hip/glimmer_w7_hotpath_dispatch_gfx1101.hpp"
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1365,6 +1367,14 @@ int main(int argc, char** argv) {
   }
 
   if (opts.run_gpu) {
+    const auto w8_11 = strata::glimmer::w7_hotpath::probe_w8_w11_arm_status();
+    const int32_t active_arms = strata::glimmer::w7_hotpath::count_active_w8_w11_arms(w8_11);
+    const uint32_t mall_group_m = strata::glimmer::w7_hotpath::mall_recommend_group_m_w7(
+        64U, 64U, 1024ULL * 1024ULL);
+    std::cout << "[W7-W11] dispatch_master=" << (w8_11.master_enabled ? 1 : 0)
+              << " active_arms=" << active_arms << "/"
+              << strata::glimmer::w7_hotpath::kW8ToW11HeaderCount
+              << " mall_group_m=" << mall_group_m << "\n";
     strata::glimmer::e2e::E2ERunRequest req{};
     req.model_path = opts.model_path;
     req.dflash_model_path = opts.dflash_model_path;

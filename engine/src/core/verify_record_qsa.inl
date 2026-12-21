@@ -190,7 +190,8 @@
                 };
                 // Precompute batch QSA slot groups & mode flags so selection, resolve, and attention can be batched
                 // across distinct slots (even with kv_mode==1 streamed KV).
-                bool stream_opt_ok = batch_qsa_stream_opt && te > tb;
+                bool stream_opt_ok = batch_qsa_stream_opt && te > tb &&
+                                     (strata::kernels::KvDiskRegistry::instance().active_count() == 0);
                 strata::kernels::QsaScoreGroups sg;
                 strata::kernels::KvResolveGroups rg;
                 sg.ng = 0;
@@ -627,6 +628,16 @@
                             qsa_block_topk(scores_ + (size_t) first * max_blocks_, step_ + first * kStepCount, m, max_blocks_,
                                            cap_, s, sel_ + (size_t) first * cap_, cs);
                         }
+#if defined(STRATA_USE_HIP)
+                        if (strata::kernels::KvDiskRegistry::instance().active_count() > 0) {
+                            if (const auto dref = strata::kernels::KvDiskRegistry::instance().find_layer(&sx); dref.valid())
+                                strata::kernels::kv_stream_resolve_disk_dispatch(
+                                    sx.map, qsa_attn_pools(sx), sx.host, dref.backing->dev_for_layer(dref.layer_id),
+                                    dref.layer_id, sel_ + (size_t) first * cap_, step_ + first * kStepCount, m, cap_, s, cs);
+                            else
+                                qsa_kv_resolve(sx, *g_, sel_ + (size_t) first * cap_, step_ + first * kStepCount, m, cap_, cs);
+                        } else
+#endif
                         qsa_kv_resolve(sx, *g_, sel_ + (size_t) first * cap_, step_ + first * kStepCount, m, cap_, cs);
                         const QsaAttnPools px = qsa_attn_pools(sx);
                         qsa_decode_attn_batch(qcur_ + first * NH * HD, px, sel_ + (size_t) first * cap_,
@@ -663,10 +674,25 @@
                     !sel_dense_, st.kv_mode, n, cap_, s.page_size, s.idx_block);
                 if (sparse_page_scan)
                     strata::dispatch::note("verify: Swift streamed KV block-prefix page scan recorded");
-                if (dense_kv)
+#if defined(STRATA_USE_HIP)
+                const auto disk_ref =
+                    (strata::kernels::KvDiskRegistry::instance().active_count() > 0)
+                        ? strata::kernels::KvDiskRegistry::instance().find_layer(&st)
+                        : strata::kernels::KvDiskRegistry::LayerBinding{};
+#endif
+                if (dense_kv) {
+#if defined(STRATA_USE_HIP)
+                    if (disk_ref.valid())
+                        strata::kernels::kv_stream_resolve_disk_dispatch(
+                            st.map, pools, st.host, disk_ref.backing->dev_for_layer(disk_ref.layer_id),
+                            disk_ref.layer_id, sel_ + (size_t) (te - 1) * cap_, step_ + (te - 1) * kStepCount,
+                            1, cap_, s, cs);
+                    else
+#endif
                     kv_stream_resolve(st.map, pools, st.host, qsa_kv_format(st),
                                       sel_ + (size_t) (te - 1) * cap_, step_ + (te - 1) * kStepCount,
                                       1, cap_, s, cs, true);
+                }
                 for (int first = tb; first < te; first += run) {
                     const int m = (std::min)(run, te - first);
                     auto* ids = sel_ + (size_t) first * cap_;
@@ -674,6 +700,13 @@
                     auto* scratch = attn_scratch_ + (size_t) first * attn_scratch_floats_;
                     auto* q = qcur_ + first * NH * HD;
                     auto* dst = attn_ + first * NH * HD;
+#if defined(STRATA_USE_HIP)
+                    if (!dense_kv && disk_ref.valid())
+                        strata::kernels::kv_stream_resolve_disk_dispatch(
+                            st.map, pools, st.host, disk_ref.backing->dev_for_layer(disk_ref.layer_id),
+                            disk_ref.layer_id, ids, steps, m, cap_, s, cs);
+                    else
+#endif
                     if (sparse_page_scan)
                         kv_stream_resolve(st.map, pools, st.host, qsa_kv_format(st),
                                           ids, steps, m, cap_, s, cs, true);

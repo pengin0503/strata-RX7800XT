@@ -13,6 +13,20 @@
 #include "ling32_kernels.hpp"
 #include "strata/kernels/fwht.cuh"
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/swift_bf16_router_w3_gfx1101.hpp"
+#include "../kernels/hip/swift_moe_decode_w3_gfx1101.hpp"
+#include "../kernels/hip/swift_moe_q81_parity_w4_gfx1101.hpp"
+#include "../kernels/hip/swift_rdna3_asm_bf16_router_w5_gfx1101.hpp"
+#include "../kernels/hip/swift_rdna3_asm_gr_hc_vopd_w5_gfx1101.hpp"
+#include "../kernels/hip/swift_rdna3_asm_kq_vopd_w5_gfx1101.hpp"
+#include "../kernels/hip/swift_rdna3_asm_moe_iq3s_w5_gfx1101.hpp"
+#include "../kernels/hip/swift_w9_split_gate_up_mmvq_gfx1101.hpp"
+#include "../kernels/hip/swift_w10_fused_swiglu_q8_epilogue_gfx1101.hpp"
+#include "../kernels/hip/swift_w11_no_sh_fork_fused_router_gfx1101.hpp"
+#include "../kernels/hip/swift_w11_vec4_moe_combine_gfx1101.hpp"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -747,6 +761,35 @@ private:
         wave32_on_ = env_is_one("STRATA_Q4_MIXERS_WAVE32") && mixers_dev_is_warp32(dev_);
         gdn_qkv_legacy_copy_ = env_starts_one("STRATA_Q4_GDN_QKV_LEGACY_COPY");
         eager_verify_opt_ = env_default_on("STRATA_Q4_EAGER_VERIFY_OPT");
+#if defined(__HIP_PLATFORM_AMD__)
+        namespace sw3_br = strata::kernels::swift_w3;
+        namespace sw3_moe = strata::kernels::swift_moe_w3;
+        namespace sw4_q81 = strata::kernels::swift_moe_q81_w4;
+        namespace sw5_br = strata::kernels::swift_w5;
+        namespace sw5_gr = strata::kernels::swift_asm_gr_hc_vopd_w5;
+        namespace sw5_kq = strata::kernels::swift_rdna3_asm_kq_vopd_w5;
+        namespace sw5_iq = strata::kernels::swift_asm_moe_iq3s_w5;
+        namespace sw9_gu = strata::kernels::swift_w9_split_gate_up_mmvq;
+        namespace sw10_ep = strata::kernels::swift_w10_fused_swiglu_q8;
+        namespace sw11_rf = strata::kernels::swift_w11_no_sh_fork_fused_router;
+        namespace sw11_v4 = strata::kernels::swift_w11_vec4_moe_combine;
+        static_assert(sw3_br::kScratchBytes == 0 && sw3_moe::kScratchBytes == 0 && sw3_moe::kLdsBytes == 0, "W3 scratch/LDS invariant");
+        static_assert(sw4_q81::kScratchBytes == 0 && sw4_q81::kLdsBytes == 0 && sw4_q81::kWaveSize == 32, "W4 Q8_1 parity invariant");
+        static_assert(sw5_br::kScratchBytes == 0 && sw5_gr::kScratchBytes == 0u && sw5_kq::kScratchBytes == 0 && sw5_iq::kScratchBytes == 0, "W5 scratch invariant");
+        static_assert(sw9_gu::kScratchBytes == 0u && sw10_ep::kScratchBytes == 0u && sw11_v4::kScratchBytes == 0u, "W9-W11 scratch invariant");
+        const bool w3_br_on = sw3_br::swift_bf16_router_w3_enabled();
+        const bool w5_br_on = sw5_br::swift_asm_bf16_router_w5_enabled();
+        const bool w5_gr_on = sw5_gr::env_enabled();
+        const bool w5_iq_on = sw5_iq::swift_asm_moe_iq3s_w5_enabled();
+        const bool w9_gu_on = sw9_gu::env_enabled() && sw9_gu::should_split_gate_up_mmvq_w9(D_ > 0 ? D_ : 2048, 1);
+        const bool w10_ep_on = sw10_ep::env_enabled();
+        const bool w11_rf_on = sw11_rf::env_enabled();
+        const auto w11_sched = sw11_rf::build_shared_expert_schedule(std::max(1, nl_), w11_rf_on);
+        const bool w11_v4_on = sw11_v4::env_enabled();
+        (void) w3_br_on; (void) w5_br_on; (void) w5_gr_on; (void) w5_iq_on;
+        (void) w9_gu_on; (void) w10_ep_on; (void) w11_sched; (void) w11_v4_on;
+        (void) sw3_moe::kQ81BlockBytes; (void) sw4_q81::kQ81BlockBytes; (void) sw5_kq::kWaveSize;
+#endif
     }
     int dev_ = 0;
     bool wave32_on_ = false, gdn_qkv_legacy_copy_ = false, eager_verify_opt_ = true;

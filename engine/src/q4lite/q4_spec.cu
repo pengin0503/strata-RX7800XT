@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "q4_env.hpp"
+#include "../spec/swift_spec_unified_dispatch.hpp"
 
 namespace strata::q4lite::gpu {
 
@@ -693,8 +694,22 @@ void spec_tree_accept(const int* target_argmax, const int* token_ids, const std:
     if (N <= 0 || !target_argmax || !token_ids || !children_mask) return;
     int eff_n = (N > 64) ? 64 : N;
     if (swift_tree_spec_enabled()) {
+        const uint32_t mask = strata::spec::unified_dispatch::active_module_mask();
         const int cap = swift_tree_max_nodes(eff_n);
         if (eff_n > cap) eff_n = cap;
+#if defined(__HIP_PLATFORM_AMD__)
+        if ((mask & (1u << strata::spec::unified_dispatch::kSwiftDf2OverlapW3)) != 0u) {
+            const auto plan = strata::spec::PingPongGraphDepthPlan::build(
+                static_cast<uint32_t>(eff_n > 7 ? 7 : eff_n), true);
+            if (!plan.is_valid()) return;
+        }
+#else
+        if ((mask & (1u << strata::spec::unified_dispatch::kPartialMtpBudget)) != 0u) {
+            const auto plan = strata::spec::PingPongGraphDepthPlan::build(
+                static_cast<uint32_t>(eff_n > 7 ? 7 : eff_n), false);
+            if (!plan.is_valid()) return;
+        }
+#endif
     }
     spec_tree_accept_kernel<<<1, 32, 0, s>>>(
         target_argmax, token_ids, children_mask, eff_n, keep, accepted_nodes, accepted_mask, next_tok);

@@ -342,7 +342,7 @@ __global__ void __launch_bounds__(1024, 1) hadamard_rows_kernel(const T* __restr
     float v = ld_f<T>(x + at);
     if (signs) v *= signs[col];
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))&& !defined(STRATA_HIP_GFX906)
     if (n > 1)  { const float p = ::strata::core::wave32_shfl_xor_f32<1>(v);  v = (i & 1)  == 0 ? (v + p) : (p - v); }
     if (n > 2)  { const float p = ::strata::core::wave32_shfl_xor_f32<2>(v);  v = (i & 2)  == 0 ? (v + p) : (p - v); }
     if (n > 4)  { const float p = ::strata::core::wave32_shfl_xor_f32<4>(v);  v = (i & 4)  == 0 ? (v + p) : (p - v); }

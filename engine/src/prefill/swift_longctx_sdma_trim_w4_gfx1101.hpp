@@ -19,6 +19,8 @@
 //
 // Opt-in toggle: STRATA_SWIFT_LONGCTX_W4=0|1 (default 0 for safe A/B).
 
+#include "../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -45,7 +47,7 @@ inline bool swift_longctx_w4_env_enabled() noexcept {
     static std::atomic<int> cached{-1};
     int c = cached.load(std::memory_order_relaxed);
     if (c < 0) {
-        c = parse_swift_longctx_w4_env(std::getenv("STRATA_SWIFT_LONGCTX_W4")) ? 1 : 0;
+        c = strata::rdna3::env_enabled("STRATA_SWIFT_LONGCTX_W4", false) ? 1 : 0;
         cached.store(c, std::memory_order_relaxed);
     }
     return c != 0;

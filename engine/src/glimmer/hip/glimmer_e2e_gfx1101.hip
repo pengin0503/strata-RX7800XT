@@ -15,6 +15,8 @@
 #include "../glimmer_w9_sse_keepalive_pcache_4g_gfx1101.hpp"
 #include "../glimmer_w10_vram_reserve_curve_pinned_load_gfx1101.hpp"
 #include "../glimmer_w11_qsa_gen_skip_fadvise_gfx1101.hpp"
+#include "../rdna3_vgpr_audit.hpp"
+#include "glimmer_w7_hotpath_dispatch_gfx1101.hpp"
 
 #ifndef GGML_COMMON_DECL_HIP
 #define GGML_COMMON_DECL_HIP
@@ -29,20 +31,37 @@ namespace strata::glimmer::e2e_hip {
 namespace {
 
 __device__ __forceinline__ float wave32_sum(float v) {
+  // Wave s11p38: gfx1101 Wave32 permlanex16 + DPP row_xmask reduction (0 LDS, 0 ds_bpermute).
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+  v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x108, 0xf, 0xf, true));
+  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x104, 0xf, 0xf, true));
+  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x102, 0xf, 0xf, true));
+  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x101, 0xf, 0xf, true));
+#else
   v += __shfl_xor(v, 16, 32);
   v += __shfl_xor(v, 8, 32);
   v += __shfl_xor(v, 4, 32);
   v += __shfl_xor(v, 2, 32);
   v += __shfl_xor(v, 1, 32);
+#endif
   return v;
 }
 
 __device__ __forceinline__ float wave32_max(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+  v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
+  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x108, 0xf, 0xf, true)));
+  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x104, 0xf, 0xf, true)));
+  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x102, 0xf, 0xf, true)));
+  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x101, 0xf, 0xf, true)));
+#else
   v = fmaxf(v, __shfl_xor(v, 16, 32));
   v = fmaxf(v, __shfl_xor(v, 8, 32));
   v = fmaxf(v, __shfl_xor(v, 4, 32));
   v = fmaxf(v, __shfl_xor(v, 2, 32));
   v = fmaxf(v, __shfl_xor(v, 1, 32));
+#endif
   return v;
 }
 
@@ -500,9 +519,12 @@ void gqa16_attn_gated_kernel(
                 q3 * f16_bits_to_f32(kc[lane + 96]);
     const float score = wave32_sum(dot) * inv_sqrt_d;
 
+    if (!isfinite(score)) continue;
     const float m_new = fmaxf(m_loc, score);
-    const float alpha = (l_loc > 0.0f) ? expf(m_loc - m_new) : 0.0f;
-    const float p = expf(score - m_new);
+    const float d_old = m_loc - m_new;
+    const float d_cur = score - m_new;
+    const float alpha = (l_loc > 0.0f && isfinite(d_old) && d_old > -88.0f) ? expf(d_old) : 0.0f;
+    const float p = (isfinite(d_cur) && d_cur > -88.0f) ? expf(d_cur) : 0.0f;
     l_loc = l_loc * alpha + p;
     o0 = o0 * alpha + p * f16_bits_to_f32(vc[lane]);
     o1 = o1 * alpha + p * f16_bits_to_f32(vc[lane + 32]);
@@ -1943,9 +1965,12 @@ void gqa16_attn_gated_indirect_kernel(
                 q3 * f16_bits_to_f32(kc[lane + 96]);
     const float score = wave32_sum(dot) * inv_sqrt_d;
 
+    if (!isfinite(score)) continue;
     const float m_new = fmaxf(m_loc, score);
-    const float alpha = (l_loc > 0.0f) ? expf(m_loc - m_new) : 0.0f;
-    const float p = expf(score - m_new);
+    const float d_old = m_loc - m_new;
+    const float d_cur = score - m_new;
+    const float alpha = (l_loc > 0.0f && isfinite(d_old) && d_old > -88.0f) ? expf(d_old) : 0.0f;
+    const float p = (isfinite(d_cur) && d_cur > -88.0f) ? expf(d_cur) : 0.0f;
     l_loc = l_loc * alpha + p;
     o0 = o0 * alpha + p * f16_bits_to_f32(vc[lane]);
     o1 = o1 * alpha + p * f16_bits_to_f32(vc[lane + 32]);
@@ -2016,6 +2041,17 @@ void launch_gqa16_attn_gated_indirect(
     float* d_out, const StepStateDev* d_state, int is_swa, int swa_window, hipStream_t stream) {
   hipLaunchKernelGGL(gqa16_attn_gated_indirect_kernel, dim3(32), dim3(128), 0, stream,
                      d_q, d_gate, d_k_cache, d_v_cache, d_out, d_state, is_swa, swa_window);
+}
+
+// Active RDNA3 (gfx1101, Wave32, granule=16) VGPR budget & SCR=0 B contract probe.
+[[nodiscard]] inline constexpr strata::glimmer::roofline::VgprCliffAdvice
+e2e_vgpr_budget_probe_gfx1101(int32_t num_regs) noexcept {
+  return strata::glimmer::roofline::rdna_vgpr_audit("gfx1101", num_regs);
+}
+
+[[nodiscard]] inline strata::glimmer::w7_hotpath::W8ToW11ArmStatus
+e2e_w7_hotpath_probe_gfx1101() noexcept {
+  return strata::glimmer::w7_hotpath::probe_w8_w11_arm_status();
 }
 
 }  // namespace strata::glimmer::e2e_hip

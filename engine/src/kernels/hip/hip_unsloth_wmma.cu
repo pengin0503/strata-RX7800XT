@@ -24,6 +24,16 @@
 #include <cstdlib>
 #include <type_traits>
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "rdna3_gfx1101_common.hpp"
+#include "gfx1101_fused_dequant_gemv.cuh"
+#include "rdna3_w8_mmq_q8_repack_gfx1101.hpp"
+#include "rdna3_w8_mul24_kquant_wmma_gfx1101.hpp"
+#include "rdna3_w9_mmq_j32_nospill_gfx1101.hpp"
+#include "rdna3_w10_zero_repack_wmma_d128_d256_gfx1101.hpp"
+#include "rdna3_w11_lds_only_barrier_shuf_t_gfx1101.hpp"
+#endif
+
 namespace strata::kernels::hip_unsloth {
 
 namespace {
@@ -65,6 +75,46 @@ uint32_t hip_device_arch_flags(int dev) {
 bool hip_device_is_wmma(int dev) {
     return (hip_device_arch_flags(dev) & kArchFlagWmma) != 0u;
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+static_assert(strata::kernels::rdna3_w8_mmq_q8_repack::kWaveSize == 32 &&
+                  strata::kernels::rdna3_w8_mmq_q8_repack::kScratchBytes == 0u,
+              "rdna3_w8_mmq_q8_repack must preserve Wave32 and SCR=0 B");
+static_assert(strata::kernels::w8_mul24_kquant_wmma::kWaveSize == 32 &&
+                  strata::kernels::w8_mul24_kquant_wmma::kScratchBytes == 0u,
+              "rdna3_w8_mul24_kquant_wmma must preserve Wave32 and SCR=0 B");
+static_assert(strata::kernels::rdna3_w9_mmq_j32_nospill::kWaveSize == 32 &&
+                  strata::kernels::rdna3_w9_mmq_j32_nospill::kTargetScratchBytes == 0,
+              "rdna3_w9_mmq_j32_nospill must preserve Wave32 and SCR=0 B");
+static_assert(strata::kernels::rdna3_w10_zero_repack_wmma::kWaveSize == 32 &&
+                  strata::kernels::rdna3_w10_zero_repack_wmma::kScratchBytes == 0 &&
+                  strata::kernels::rdna3_w10_zero_repack_wmma::kRepackLdsBytes == 0,
+              "rdna3_w10_zero_repack_wmma must preserve Wave32, zero repack LDS, and SCR=0 B");
+static_assert(strata::kernels::w11_lds_only_barrier_shuf_t::kWaveSize == 32 &&
+                  strata::kernels::w11_lds_only_barrier_shuf_t::kScratchBytes == 0u,
+              "rdna3_w11_lds_only_barrier_shuf_t must preserve Wave32 and SCR=0 B");
+
+inline uint32_t gfx1101_wmma_s11p29_dispatch_mask() noexcept {
+    uint32_t mask = 0u;
+    if (strata::kernels::gfx1101::fused_gemv_enabled()) mask |= (1u << 0);
+    if (strata::kernels::rdna3_w8_mmq_q8_repack::env_enabled()) mask |= (1u << 1);
+    if (strata::kernels::w8_mul24_kquant_wmma::env_enabled()) mask |= (1u << 2);
+    if (strata::kernels::rdna3_w9_mmq_j32_nospill::env_enabled() &&
+        strata::kernels::rdna3_w9_mmq_j32_nospill::get_default_budget().estimated_scratch_bytes == 0) {
+        mask |= (1u << 3);
+    }
+    if (strata::kernels::rdna3_w10_zero_repack_wmma::env_enabled() &&
+        strata::kernels::rdna3_w10_zero_repack_wmma::ZeroRepackWmmaAttn<128>::budget().scratch_bytes == 0 &&
+        strata::kernels::rdna3_w10_zero_repack_wmma::ZeroRepackWmmaAttn<256>::budget().scratch_bytes == 0) {
+        mask |= (1u << 4);
+    }
+    if (strata::kernels::w11_lds_only_barrier_shuf_t::env_enabled() &&
+        strata::kernels::w11_lds_only_barrier_shuf_t::q8_kv_wgs_per_cu(true) >= 3u) {
+        mask |= (1u << 5);
+    }
+    return mask;
+}
+#endif
 
 // ===========================================================================
 // 1. Dense FP16 / BF16 Wave32 WMMA GEMM (supports BOTH gfx11* and gfx12*)
@@ -358,6 +408,10 @@ bool dispatch_dense_wmma(const uint16_t* X, int64_t ldx, const uint16_t* W, int6
     if (ldy <= 0) ldy = N;
     if (ldx < K || ldw < K || ldy < N || (ldx & 7) != 0 || (ldw & 7) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(X) & 15u) != 0u || (reinterpret_cast<uintptr_t>(W) & 15u) != 0u) return false;
+
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) gfx1101_wmma_s11p29_dispatch_mask();
+#endif
 
     hipStream_t s = static_cast<hipStream_t>(stream);
     const auto* Xe = reinterpret_cast<const ElemT*>(X);
@@ -829,6 +883,12 @@ bool hip_unsloth_wmma_q80_mmvq(const void* W_q8_0, const void* X_q8_1, float* Y,
     if ((n_in & 31) != 0 || ncols < 1 || ncols > 16) return false;
     if (!hip_wmma_device_available()) return false;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) gfx1101_wmma_s11p29_dispatch_mask();
+    (void) strata::kernels::rdna3_w8_mmq_q8_repack::env_enabled();
+    (void) strata::kernels::rdna3_w9_mmq_j32_nospill::get_default_budget();
+#endif
+
     const unsigned blocks = static_cast<unsigned>((static_cast<int64_t>(n_out) + 63) >> 6);
     hip_wmma_q80_mmvq_kernel<<<blocks, 128, 0, static_cast<hipStream_t>(stream)>>>(
         static_cast<const block_q8_0*>(W_q8_0), static_cast<const block_q8_1*>(X_q8_1),
@@ -841,6 +901,12 @@ bool hip_unsloth_wmma_dequant_prefill(int ggml_type, const void* W_quant, const 
                                       int64_t ldy, float global_scale, void* stream) {
     if (!W_quant || !X_f16 || !Y || T <= 0 || N <= 0 || K <= 0 || T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
     if (!hip_wmma_device_available()) return false;
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) gfx1101_wmma_s11p29_dispatch_mask();
+    (void) strata::kernels::w8_mul24_kquant_wmma::env_enabled();
+    (void) strata::kernels::rdna3_w10_zero_repack_wmma::ZeroRepackWmmaAttn<128>::budget();
+    (void) strata::kernels::w11_lds_only_barrier_shuf_t::q8_kv_wgs_per_cu(true);
+#endif
     if (ldx <= 0) ldx = K;
     if (ldy <= 0) ldy = N;
     const int k_align = (ggml_type == 8 || ggml_type == 40) ? 64 : 256;

@@ -21,6 +21,9 @@
 #include "strata/kernels/native_flash_attn.hpp"
 #include <cuda_runtime.h>
 #include "strata/core/hip_wave32_primitives.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../hip/gfx1101_cuh_kv_k5v4_dp4a_bridge.hpp"
+#endif
 #include <cuda_fp16.h>
 #include <cfloat>
 #include <cstddef>
@@ -61,7 +64,7 @@ __device__ __forceinline__ float fa_shfl_xor(float x) {
 }
 
 template<int Width> __device__ __forceinline__ float warp_sum(float x) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     if constexpr (Width >= 32) x += fa_shfl_xor<16>(x);
     if constexpr (Width >= 16) x += fa_shfl_xor<8>(x);
     if constexpr (Width >= 8)  x += fa_shfl_xor<4>(x);
@@ -78,7 +81,7 @@ template<int Width> __device__ __forceinline__ float warp_sum(float x) {
 
 template<int StartOffset = 16, int EndOffset = 1>
 __device__ __forceinline__ float warp_max_down(float x) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     if constexpr (StartOffset >= 16 && EndOffset <= 16) x = fmaxf(x, fa_shfl_xor<16>(x));
     if constexpr (StartOffset >= 8  && EndOffset <= 8)  x = fmaxf(x, fa_shfl_xor<8>(x));
     if constexpr (StartOffset >= 4  && EndOffset <= 4)  x = fmaxf(x, fa_shfl_xor<4>(x));
@@ -93,8 +96,11 @@ __device__ __forceinline__ float warp_max_down(float x) {
 #endif
 }
 
+// Wave s11p37: clamped finite-safe expf ([-103.972077f, 0.0f] avoids subnormal/Inf spikes).
 __device__ __forceinline__ float safe_expf(float diff) {
-    return isfinite(diff) ? expf(diff) : (diff > 0.0f ? FLT_MAX : 0.0f);
+    if (!isfinite(diff)) return diff > 0.0f ? FLT_MAX : 0.0f;
+    const float clamped = fminf(fmaxf(diff, -103.972077f), 0.0f);
+    return expf(clamped);
 }
 
 // D=256,ncols=1,F16/F16; 128 threads, nthreads_KQ=nthreads_V=8,
@@ -176,7 +182,7 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
         score = safe_expf(score - maximum);
         sum = sum * rescale + score;
         tile[tid] = score;
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
         __builtin_amdgcn_wave_barrier();
 #else
         __syncwarp();
@@ -285,6 +291,21 @@ void native_flash_attn_short_step(const float* q, const uint16_t* k, const uint1
                           {step, kStepCount * 4, 4}, {output, (std::size_t) kNH * 256 * 4, 4},
                           {status, 4, 4}, {mask, 256 * 2, 2}};
     validate_spans(spans, mask ? 7 : 6);
+#if defined(__HIP_PLATFORM_AMD__)
+    namespace bridge_b = strata::kernels::gfx1101_bridge_b;
+    constexpr auto kContract = bridge_b::get_contract();
+    static_assert(kContract.wave_size == 32, "native_flash_attn k5v4 bridge requires Wave32");
+    static_assert(kContract.scratch_bytes == 0u, "native_flash_attn k5v4 bridge requires SCR = 0 B");
+    static_assert(kContract.kv_fp8 == 0, "native_flash_attn k5v4 bridge requires STRATA_KV_FP8 = 0");
+    static_assert(kContract.flash_k5v4_hd256_w4_lds_bytes <= bridge_b::flash_k5v4::kMaxLdsBytes,
+                  "native_flash_attn k5v4 LDS exceeds 8 KiB");
+    const bool k5v4_bridge_eligible =
+        shapes.head_dim == 256 && shapes.n_head_kv > 0 &&
+        (shapes.n_head % shapes.n_head_kv) == 0 &&
+        max_context >= 1 && max_context <= 256 &&
+        bridge_b::flash_k5v4::flash_decode_persistent_scratch_bytes() == 0u;
+    (void)k5v4_bridge_eligible;
+#endif
     attend<<<kNH, dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(q, reinterpret_cast<const half*>(k),
         reinterpret_cast<const half*>(v), step, max_context, 256, 0.0625f, output, status, reinterpret_cast<const half*>(mask));
     const auto result = cudaGetLastError();

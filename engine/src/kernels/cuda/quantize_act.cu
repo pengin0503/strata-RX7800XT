@@ -29,6 +29,10 @@
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../hip/gfx1101_cuh_prefill_gdp_swiglu_bridge.hpp"
+#endif
+
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -146,10 +150,11 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_kernel(const float
         out[0] = (uint8_t) (d16bits & 0xFF);
         out[1] = (uint8_t) (d16bits >> 8);
     }
-    double q = rint((double) xi / (double) d32);
-    if (q > 127.0) q = 127.0;
-    if (q < -128.0) q = -128.0;
-    out[2 + lane] = (uint8_t) (int8_t) (isfinite(q) ? q : 0.0);
+    const float inv_d = (d32 > 0.0f && isfinite(d32)) ? (1.0f / d32) : 0.0f;
+    float q = rintf(xi * inv_d);
+    if (q > 127.0f) q = 127.0f;
+    if (q < -128.0f) q = -128.0f;
+    out[2 + lane] = (uint8_t) (int8_t) (isfinite(q) ? q : 0.0f);
 }
 
 // HIP Wave32 float4-vectorized Q8_0 quantization: 8 lanes/block (4 blocks/Wave32), 3-op DPP absmax, packed 32-bit store (bit-exact).
@@ -177,11 +182,12 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_vec4_kernel(const 
         out[0] = (uint8_t) (d16bits & 0xFF);
         out[1] = (uint8_t) (d16bits >> 8);
     }
-    auto qbyte = [d32](float xi) -> uint32_t {
-        double q = rint((double) xi / (double) d32);
-        if (q > 127.0) q = 127.0;
-        if (q < -128.0) q = -128.0;
-        return (uint32_t) (uint8_t) (int8_t) (isfinite(q) ? q : 0.0);
+    const float inv_d = (d32 > 0.0f && isfinite(d32)) ? (1.0f / d32) : 0.0f;
+    auto qbyte = [inv_d](float xi) -> uint32_t {
+        float q = rintf(xi * inv_d);
+        if (q > 127.0f) q = 127.0f;
+        if (q < -128.0f) q = -128.0f;
+        return (uint32_t) (uint8_t) (int8_t) (isfinite(q) ? q : 0.0f);
     };
     const uint32_t packed = qbyte(v.x) | (qbyte(v.y) << 8) | (qbyte(v.z) << 16) | (qbyte(v.w) << 24);
     __builtin_memcpy(out + 2 + sub * 4, &packed, 4);
@@ -382,7 +388,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_K_w32_kernel(const f
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int qi = nearest_int_dev(__fmul_rn(iscale, vals[i]));
-        q[i] = (int8_t) min(127, qi);
+        q[i] = (int8_t) max(-127, min(127, qi));
         sum8 += (int) q[i];
     }
     qs32[lane * 2] = (uint32_t) (uint8_t) q[0] | ((uint32_t) (uint8_t) q[1] << 8) |
@@ -391,7 +397,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_K_w32_kernel(const f
                          ((uint32_t) (uint8_t) q[6] << 16) | ((uint32_t) (uint8_t) q[7] << 24);
     const int sum16 = sum8 + wave32_xor_i32<1>(sum8);
     if ((lane & 1) == 0) bsums[lane >> 1] = (int16_t) sum16;
-    if (lane == 0) *reinterpret_cast<float*>(out) = 1.0f / iscale;
+    if (lane == 0) *reinterpret_cast<float*>(out) = (iscale != 0.0f && isfinite(iscale)) ? (1.0f / iscale) : 0.0f;
 }
 
 __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) dequant_q8_K_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x,
@@ -482,10 +488,11 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) swilu_quantize_q8_0_kernel(const
             out[0] = (uint8_t) (d16bits & 0xFF);
             out[1] = (uint8_t) (d16bits >> 8);
         }
-        double q = rint((double) v / (double) d32);
-        if (q > 127.0) q = 127.0;
-        if (q < -128.0) q = -128.0;
-        out[2 + lane] = (uint8_t) (int8_t) (isfinite(q) ? q : 0.0);
+        const float inv_d = (d32 > 0.0f && isfinite(d32)) ? (1.0f / d32) : 0.0f;
+        float q = rintf(v * inv_d);
+        if (q > 127.0f) q = 127.0f;
+        if (q < -128.0f) q = -128.0f;
+        out[2 + lane] = (uint8_t) (int8_t) (isfinite(q) ? q : 0.0f);
     }
 #else
     __shared__ __align__(16) float p[4][Q8_0_BLOCK];                     // one row per warp (4 warps per block)
@@ -766,5 +773,33 @@ void quantize_act_images(const float* x, int64_t n, uint8_t* q8_0_blocks, uint8_
     quantize_images_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, q8_0_blocks, q8_K_blocks, bf16, n);
     check_launch("quantize_act_images", stream);
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+// Track 4: Real runtime callsite hooks into gfx1101_cuh_prefill_gdp_swiglu_bridge.hpp
+// (fused SwiGLU + Wave32 DPP absmax + dynamic Q8_1 quantizer).
+std::size_t gfx1101_swiglu_q8_1_row_bytes(std::size_t inter_dim) noexcept {
+    return strata::gfx1101::cuh_bridge_a::q8_1_row_bytes(inter_dim);
+}
+
+bool gfx1101_swiglu_q8_1_dispatch_fp16(std::span<const uint16_t> gate_bits,
+                                       std::span<const uint16_t> up_bits,
+                                       std::span<uint8_t> dst_bytes,
+                                       std::size_t rows,
+                                       std::size_t inter_dim) noexcept {
+    namespace b = strata::gfx1101::cuh_bridge_a;
+    return b::fused_swiglu_q8_1_host_wave32<b::InputDType::FP16>(
+        gate_bits, up_bits, dst_bytes, rows, inter_dim);
+}
+
+bool gfx1101_swiglu_q8_1_dispatch_bf16(std::span<const uint16_t> gate_bits,
+                                       std::span<const uint16_t> up_bits,
+                                       std::span<uint8_t> dst_bytes,
+                                       std::size_t rows,
+                                       std::size_t inter_dim) noexcept {
+    namespace b = strata::gfx1101::cuh_bridge_a;
+    return b::fused_swiglu_q8_1_host_wave32<b::InputDType::BF16>(
+        gate_bits, up_bits, dst_bytes, rows, inter_dim);
+}
+#endif
 
 }  // namespace strata::kernels

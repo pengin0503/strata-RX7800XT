@@ -46,6 +46,15 @@ DEFAULT_VGPR_LIMIT: int = 96
 DEFAULT_PERSISTENT_VGPR_LIMIT: int = 64
 
 HEADER_GLOB_PATTERNS: tuple[str, ...] = (
+    "engine/src/kernels/hip/gfx1101_cuh_prefill_gdp_swiglu_bridge.hpp",
+    "engine/src/kernels/hip/gfx1101_cuh_kv_k5v4_dp4a_bridge.hpp",
+    "engine/src/kernels/hip/gfx1101_moe_smallbatch_bitmask_csr.cuh",
+    "engine/src/kernels/hip/rdna3_gfx1101_common.hpp",
+    "engine/src/kernels/hip/swift_w8_to_w11_unified_bridge_gfx1101.hpp",
+    "engine/src/kernels/hip/swift_w3_to_w11_master_wiring_gfx1101.hpp",
+    "engine/src/prefill/swift_prefill_w3w4_unified_wiring_gfx1101.hpp",
+    "engine/src/spec/swift_spec_unified_dispatch.hpp",
+    "engine/src/kernels/cpu/ple_avx2_wired_bridge.hpp",
     "engine/src/kernels/hip/swift_rdna3_asm_*.hpp",
     "engine/src/q4lite/swift_rdna3_asm_*.hpp",
     "engine/src/spec/swift_rdna3_asm_*.hpp",
@@ -72,6 +81,7 @@ HEADER_GLOB_PATTERNS: tuple[str, ...] = (
     "engine/src/kernels/hip/swift_w11_*_gfx1101.hpp",
     "engine/src/glimmer/hip/glimmer_w11_*_gfx1101.hpp",
     "engine/src/glimmer/glimmer_w11_*_gfx1101.hpp",
+    "engine/src/kernels/hip/kv_stream_disk_gfx1101.hpp",
 )
 
 PROTECTED_PATH_PREFIXES: tuple[str, ...] = (

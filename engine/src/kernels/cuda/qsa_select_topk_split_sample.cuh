@@ -493,23 +493,33 @@ __device__ __forceinline__ uint32_t order_key_bf16_hip(uint16_t raw_bf16) {
 }
 
 // Exclusive scan across TK_T (1024) threads using ROCm 10.2 64-bit warp mask (kQsaWarpFullMask).
-__device__ __forceinline__ int ts_block_scan_hip(int v, int* s_w, int& out_total) {
-    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
-    int x = v;
+__device__ __forceinline__ int ts_wave32_scan_inc_i32(int v, int lane) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    v += __builtin_amdgcn_update_dpp(0, v, 0x111, 0xf, 0xf, true);  // row_shr:1
+    v += __builtin_amdgcn_update_dpp(0, v, 0x112, 0xf, 0xf, true);  // row_shr:2
+    v += __builtin_amdgcn_update_dpp(0, v, 0x114, 0xf, 0xf, true);  // row_shr:4
+    v += __builtin_amdgcn_update_dpp(0, v, 0x118, 0xf, 0xf, true);  // row_shr:8
+    const int carry = __builtin_amdgcn_readlane(v, 15);
+    if (lane >= 16) v += carry;
+    return v;
+#else
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(kQsaWarpFullMask, x, o);
-        if (lane >= o) x += y;
+        const int y = __shfl_up_sync(kQsaWarpFullMask, v, o);
+        if (lane >= o) v += y;
     }
+    return v;
+#endif
+}
+
+__device__ __forceinline__ int ts_block_scan_hip(int v, int* s_w, int& out_total) {
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int x = ts_wave32_scan_inc_i32(v, lane);
     if (lane == 31) s_w[w] = x;
     STRATA_HIP_LDS_BARRIER();
     if (w == 0) {
         int y = (lane < TK_T / 32) ? s_w[lane] : 0;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int z = __shfl_up_sync(kQsaWarpFullMask, y, o);
-            if (lane >= o) y += z;
-        }
+        y = ts_wave32_scan_inc_i32(y, lane);
         if (lane < TK_T / 32) s_w[lane] = y;
     }
     STRATA_HIP_LDS_BARRIER();

@@ -29,6 +29,9 @@
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "q4_mtp_reserve.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/swift_w3_to_w11_master_wiring_gfx1101.hpp"
+#endif
 
 #ifdef _WIN32
 #include <io.h>
@@ -267,6 +270,17 @@ int main(int argc, char** argv) {
     if (!need_full_logits) eo.logits_rows = std::max(slots_asked, need_spec_rows ? 16 : 1);
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+#if defined(__HIP_PLATFORM_AMD__)
+    if (strata::platform::env_flag("STRATA_SWIFT_TELEMETRY") || strata::platform::env_flag("STRATA_VERBOSE")) {
+        const uint32_t m_all = strata::swift_master::master_active_mask();
+        std::fprintf(stderr,
+                     "[swift_master][q4_main] active=%u/%u mask=0x%06X w8_w11_all_on=%d\n",
+                     strata::swift_master::master_active_count(m_all),
+                     strata::swift_master::kTotalMasterArmCount,
+                     m_all,
+                     strata::swift_master::master_default_on_w8_w11_all_active() ? 1 : 0);
+    }
+#endif
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
     std::printf("q4lite: mixers state arena %.1f MiB for %d slot(s)\n", eng.state_bytes() / 1048576.0, eng.slots());
     ElasticExperts el_experts;

@@ -2,6 +2,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/kv_ring_verify_spans.hpp"
 #include "strata/platform/host_helpers.hpp"
+#include "kv_disk_backing.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -109,6 +110,11 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
+    if (strata::kernels::KvDiskRegistry::instance().active_count() > 0 &&
+        strata::kernels::KvDiskRegistry::instance().find_layer(&st).valid()) {
+        error = "conversation snapshot: disk-backed KV (--kv-disk) does not support conversation parking/restoration";
+        return false;
+    }
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
@@ -613,12 +619,29 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             VramKvSlot& s = *a.slot;
             const bool fits = src[i] != nullptr && sizes[i] > 0 && sizes[i] <= s.cap && s.used <= s.cap - sizes[i] &&
                               (st.kv_mode == 0 || on_device(src[i]));
+            const auto rollback_slot_tag = [&]() {
+                const uint64_t old_tag = image.dev_tag;
+                if (old_tag != 0) {
+                    auto it = s.layer_parts.find(old_tag);
+                    if (it != s.layer_parts.end()) {
+                        for (int p_idx = 0; p_idx < 3; ++p_idx) {
+                            if ((it->second.present_mask & static_cast<uint8_t>(1u << p_idx)) != 0u &&
+                                it->second.bytes[p_idx] <= s.used) {
+                                s.used -= it->second.bytes[p_idx];
+                            }
+                        }
+                        s.layer_parts.erase(it);
+                    }
+                    vram_kv().slot_by_layer_tag.erase(old_tag);
+                }
+                image.dev_tag = 0;
+            };
             if (fits) {
                 const size_t at0 = s.used;
                 const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(s.p) + at0, src[i], sizes[i], true);
                 if (e != cudaSuccess) {
                     if (any_queued_d2h) drain_queued_on_error();
-                    image.dev_tag = 0;
+                    rollback_slot_tag();
                     error = std::string("conversation snapshot slot copy: ") + cudaGetErrorString(e);
                     return false;
                 }
@@ -634,7 +657,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                         return true;
                     })) {
                     if (any_queued_d2h) drain_queued_on_error();
-                    image.dev_tag = 0;
+                    rollback_slot_tag();
                     return false;
                 }
             } else {
@@ -645,7 +668,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                         return transfer_queued(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
                     })) {
                     if (any_queued_d2h) drain_queued_on_error();
-                    image.dev_tag = 0;
+                    rollback_slot_tag();
                     return false;
                 }
             }

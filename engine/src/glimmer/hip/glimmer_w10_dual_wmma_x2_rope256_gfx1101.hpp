@@ -33,6 +33,8 @@
 #include <cstring>
 #include <limits>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -98,24 +100,12 @@ static_assert(kAFragLoadReductionFactor == 2U,
 // ============================================================================
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W10_DUAL_WMMA_X2";
 
-[[nodiscard]] inline bool parse_env_default_on(const char* val) noexcept {
-  if (val == nullptr || val[0] == '\0') {
-    return true;
-  }
-  if (std::strcmp(val, "0") == 0 ||
-      std::strcmp(val, "false") == 0 ||
-      std::strcmp(val, "FALSE") == 0 ||
-      std::strcmp(val, "no") == 0 ||
-      std::strcmp(val, "NO") == 0 ||
-      std::strcmp(val, "off") == 0 ||
-      std::strcmp(val, "OFF") == 0) {
+[[nodiscard]] inline bool w10_dual_wmma_x2_enabled() noexcept {
+  if (const char* v = std::getenv(kEnvVar);
+      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
     return false;
   }
-  return true;
-}
-
-[[nodiscard]] inline bool w10_dual_wmma_x2_enabled() noexcept {
-  return parse_env_default_on(std::getenv(kEnvVar));
+  return strata::rdna3::env_enabled(kEnvVar, true);
 }
 
 // ============================================================================
@@ -239,14 +229,24 @@ __device__ __forceinline__ float rdna3_ds_swizzle_xor_f32(float val) noexcept {
                 "kXorMask must be a Wave32 butterfly power-of-two");
   const uint32_t bits = __float_as_uint(val);
   uint32_t out_bits = 0U;
-  // ds_swizzle_b32 offset encoding for XOR mode: 0x8000 | (kXorMask << 10)
-  // Using xor_mask = kXorMask with or_mask = 0, and_mask = 31.
-  constexpr uint32_t kOffset = 0x8000U | (kXorMask << 10);
-  asm volatile(
-      "ds_swizzle_b32 %0, %1 offset:%2\n\t"
-      "s_waitcnt lgkmcnt(0)\n\t"
-      : "=v"(out_bits)
-      : "v"(bits), "i"(kOffset));
+  // Wave s11p36 P0 fix: ds_swizzle_b32 bitfield XOR mode has offset[15]=0,
+  // XOR=kXorMask, OR=0, AND=0x1F (0x401f, 0x201f, 0x101f, 0x081f, 0x041f).
+  if constexpr (kXorMask == 16U) {
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x401f\n\ts_waitcnt lgkmcnt(0)\n\t"
+                 : "=v"(out_bits) : "v"(bits));
+  } else if constexpr (kXorMask == 8U) {
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x201f\n\ts_waitcnt lgkmcnt(0)\n\t"
+                 : "=v"(out_bits) : "v"(bits));
+  } else if constexpr (kXorMask == 4U) {
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x101f\n\ts_waitcnt lgkmcnt(0)\n\t"
+                 : "=v"(out_bits) : "v"(bits));
+  } else if constexpr (kXorMask == 2U) {
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x081f\n\ts_waitcnt lgkmcnt(0)\n\t"
+                 : "=v"(out_bits) : "v"(bits));
+  } else {
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x041f\n\ts_waitcnt lgkmcnt(0)\n\t"
+                 : "=v"(out_bits) : "v"(bits));
+  }
   return __uint_as_float(out_bits);
 }
 
@@ -271,10 +271,7 @@ __device__ __forceinline__ void rdna3_rope_pair_dual_fmac_f32(
   float r0 = x0 * c;
   float r1 = x1 * c;
   const float neg_x1 = -x1;
-  asm volatile(
-      "v_dual_fmac_f32 %0, %2, %3 :: v_dual_fmac_f32 %1, %4, %3\n\t"
-      : "+v"(r0), "+v"(r1)
-      : "v"(neg_x1), "v"(s), "v"(x0));
+  strata::rdna3::dual_fmac(r0, neg_x1, s, r1, x0, s);
   y0 = r0;
   y1 = r1;
 }
@@ -401,8 +398,9 @@ __global__ __launch_bounds__(32, 4) void glimmer_fused_qknorm_rope256_i8_w10_ker
   m = fmaxf(m, rdna3_ds_swizzle_xor_f32<2U>(m));
   m = fmaxf(m, rdna3_ds_swizzle_xor_f32<1U>(m));
 
-  const float scale = (m > 0.0f) ? (m * (1.0f / kInt8MaxAbs)) : 1.0f;
-  const float inv_scale = (m > 0.0f) ? (kInt8MaxAbs / m) : 0.0f;
+  const bool valid_m = (m > 0.0f) && isfinite(m);
+  const float scale = valid_m ? (m * (1.0f / kInt8MaxAbs)) : 1.0f;
+  const float inv_scale = valid_m ? (kInt8MaxAbs / m) : 0.0f;
   if (lane == 0U && out_scales != nullptr) {
     out_scales[head] = scale;
   }

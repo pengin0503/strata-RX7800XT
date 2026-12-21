@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "rdna3_gfx1101_common.hpp"
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
@@ -62,9 +63,7 @@ inline constexpr uint32_t kDefaultMaxWaitSpins = 1024u;
 //   - "0" -> disabled (falls back to serial host-synchronized path).
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_W10_GPU_FLAG_SYNC_SDMA_Q8");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_W10_GPU_FLAG_SYNC_SDMA_Q8", true);
 }
 
 // ============================================================================
@@ -73,7 +72,7 @@ inline bool env_enabled() noexcept {
 // ============================================================================
 STRATA_W10_GFS_HD void gfx1101_buffer_gl0_inv_w10() noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("buffer_gl0_inv" ::: "memory");
+    strata::rdna3::gl0_inv();
 #else
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
 #endif
@@ -83,7 +82,7 @@ STRATA_W10_GFS_HD void gfx1101_s_sleep_w10(uint32_t ticks) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     // RDNA3 `s_sleep` requires a literal immediate operand.
     if (ticks <= 1u) {
-        asm volatile("s_sleep 1" ::: "memory");
+        strata::rdna3::sleep_wave();
     } else if (ticks <= 2u) {
         asm volatile("s_sleep 2" ::: "memory");
     } else if (ticks <= 4u) {

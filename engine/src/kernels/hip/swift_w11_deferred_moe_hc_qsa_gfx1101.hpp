@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "rdna3_gfx1101_common.hpp"
 #include <cstring>
 
 #if defined(__HIPCC__)
@@ -65,9 +66,7 @@ inline constexpr float       kDefaultRopeTheta           = 10000.0f;
 //   - "0" -> disabled (`false`).
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_SWIFT_W11_DEFERRED_MOE_HC_QSA");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_SWIFT_W11_DEFERRED_MOE_HC_QSA", true);
 }
 
 // ============================================================================
@@ -87,66 +86,16 @@ STRATA_W11_T5_HD float sanitize_f32(float x) noexcept {
 STRATA_W11_T5_HD std::uint16_t fp32_to_fp16_rne(float f) noexcept {
     f = sanitize_f32(f);
     if (f == 0.0f) return 0u;
-    std::uint32_t bits = 0u;
-    std::memcpy(&bits, &f, sizeof(bits));
-    const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16u) & 0x8000u);
-    const std::int32_t  exp  = static_cast<std::int32_t>((bits >> 23u) & 0xFFu) - 127;
-    std::uint32_t       mant = bits & 0x007FFFFFu;
-
-    if (exp > 15) {
-        return static_cast<std::uint16_t>(sign | 0x7BFFu);  // clamp to max finite fp16
+    const std::uint16_t h = strata::rdna3::f32_to_f16(f);
+    if ((h & 0x7C00u) == 0x7C00u) {
+        return static_cast<std::uint16_t>((h & 0x8000u) | 0x7BFFu);
     }
-    if (exp >= -14) {
-        const std::uint32_t he    = static_cast<std::uint32_t>(exp + 15);
-        const std::uint32_t hm    = mant >> 13u;
-        const std::uint32_t rem   = mant & 0x1FFFu;
-        const std::uint32_t round = (rem > 0x1000u) || (rem == 0x1000u && (hm & 1u));
-        std::uint32_t res = (he << 10u) + hm + round;
-        if (res >= 0x7C00u) res = 0x7BFFu;
-        return static_cast<std::uint16_t>(sign | res);
-    }
-    if (exp >= -24) {
-        const std::uint32_t shift = static_cast<std::uint32_t>(-14 - exp);
-        mant |= 0x00800000u;
-        const std::uint32_t hm    = mant >> (shift + 13u);
-        const std::uint32_t mask  = (1u << (shift + 13u)) - 1u;
-        const std::uint32_t half  = 1u << (shift + 12u);
-        const std::uint32_t rem   = mant & mask;
-        const std::uint32_t round = (rem > half) || (rem == half && (hm & 1u));
-        return static_cast<std::uint16_t>(sign | (hm + round));
-    }
-    return sign;
+    return h;
 }
 
 STRATA_W11_T5_HD float fp16_to_fp32(std::uint16_t h) noexcept {
-    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16u;
-    const std::uint32_t exp  = (h >> 10u) & 0x1Fu;
-    std::uint32_t       mant = h & 0x03FFu;
-
-    if (exp == 0u) {
-        if (mant == 0u) {
-            float out = 0.0f;
-            std::memcpy(&out, &sign, sizeof(out));
-            return out;
-        }
-        std::int32_t e = -14;
-        while ((mant & 0x0400u) == 0u) {
-            mant <<= 1u;
-            --e;
-        }
-        mant &= 0x03FFu;
-        const std::uint32_t fbits = sign | (static_cast<std::uint32_t>(e + 127) << 23u) | (mant << 13u);
-        float out = 0.0f;
-        std::memcpy(&out, &fbits, sizeof(out));
-        return out;
-    }
-    if (exp == 31u) {
-        return 0.0f;  // sanitize Inf/NaN
-    }
-    const std::uint32_t fbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
-    float out = 0.0f;
-    std::memcpy(&out, &fbits, sizeof(out));
-    return out;
+    if (((h >> 10u) & 0x1Fu) == 0x1Fu) return 0.0f;
+    return strata::rdna3::f16_to_f32(h);
 }
 
 // ============================================================================
@@ -157,15 +106,7 @@ STRATA_W11_T5_HD float fp16_to_fp32(std::uint16_t h) noexcept {
 STRATA_W11_T5_HD void rdna3_dual_fmac_f32(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile(
-        "v_dual_fmac_f32 %0, %2, %3 :: v_dual_fmac_f32 %1, %4, %5"
-        : "+v"(acc0), "+v"(acc1)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
-#else
-    acc0 = std::fmaf(a0, b0, acc0);
-    acc1 = std::fmaf(a1, b1, acc1);
-#endif
+    strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
 STRATA_W11_T5_D float rdna3_swizzle_xor_f32(float v, std::uint32_t offset_imm) noexcept {
@@ -173,23 +114,22 @@ STRATA_W11_T5_D float rdna3_swizzle_xor_f32(float v, std::uint32_t offset_imm) n
     std::uint32_t in_bits = 0u;
     std::uint32_t out_bits = 0u;
     std::memcpy(&in_bits, &v, sizeof(in_bits));
+    // Wave s11p34: AMDGCN bitmode XOR requires bit 15 (0x8000 | (xor_mask << 10) | 0x1F);
+    // removed dead overwritten QUAD_PERM op.
     if (offset_imm == 16u) {
-        asm volatile("ds_swizzle_b32 %0, %1 offset:swizzle(QUAD_PERM,3,2,1,0)"
-                     : "=v"(out_bits) : "v"(in_bits));
-        // Full lane XOR 16 on Wave32 via exact swizzle XOR encoding (0x401F).
-        asm volatile("ds_swizzle_b32 %0, %1 offset:0x401f"
+        asm volatile("ds_swizzle_b32 %0, %1 offset:0xc01f"
                      : "=v"(out_bits) : "v"(in_bits));
     } else if (offset_imm == 8u) {
-        asm volatile("ds_swizzle_b32 %0, %1 offset:0x201f"
+        asm volatile("ds_swizzle_b32 %0, %1 offset:0xa01f"
                      : "=v"(out_bits) : "v"(in_bits));
     } else if (offset_imm == 4u) {
-        asm volatile("ds_swizzle_b32 %0, %1 offset:0x101f"
+        asm volatile("ds_swizzle_b32 %0, %1 offset:0x901f"
                      : "=v"(out_bits) : "v"(in_bits));
     } else if (offset_imm == 2u) {
-        asm volatile("ds_swizzle_b32 %0, %1 offset:0x081f"
+        asm volatile("ds_swizzle_b32 %0, %1 offset:0x881f"
                      : "=v"(out_bits) : "v"(in_bits));
     } else {
-        asm volatile("ds_swizzle_b32 %0, %1 offset:0x041f"
+        asm volatile("ds_swizzle_b32 %0, %1 offset:0x841f"
                      : "=v"(out_bits) : "v"(in_bits));
     }
     float out = 0.0f;
@@ -216,11 +156,11 @@ STRATA_W11_T5_D float rdna3_wave32_swizzle_sum_f32(float v) noexcept {
 
 STRATA_W11_T5_D float rdna3_wave32_swizzle_max_f32(float v) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    v = (v > rdna3_swizzle_xor_f32(v, 16u)) ? v : rdna3_swizzle_xor_f32(v, 16u);
-    v = (v > rdna3_swizzle_xor_f32(v, 8u))  ? v : rdna3_swizzle_xor_f32(v, 8u);
-    v = (v > rdna3_swizzle_xor_f32(v, 4u))  ? v : rdna3_swizzle_xor_f32(v, 4u);
-    v = (v > rdna3_swizzle_xor_f32(v, 2u))  ? v : rdna3_swizzle_xor_f32(v, 2u);
-    v = (v > rdna3_swizzle_xor_f32(v, 1u))  ? v : rdna3_swizzle_xor_f32(v, 1u);
+    float p = rdna3_swizzle_xor_f32(v, 16u); v = (v > p) ? v : p;
+    p = rdna3_swizzle_xor_f32(v, 8u);        v = (v > p) ? v : p;
+    p = rdna3_swizzle_xor_f32(v, 4u);        v = (v > p) ? v : p;
+    p = rdna3_swizzle_xor_f32(v, 2u);        v = (v > p) ? v : p;
+    p = rdna3_swizzle_xor_f32(v, 1u);        v = (v > p) ? v : p;
     return v;
 #else
     return v;

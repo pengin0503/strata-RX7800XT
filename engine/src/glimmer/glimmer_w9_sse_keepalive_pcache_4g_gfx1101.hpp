@@ -196,9 +196,13 @@ class SseKeepaliveTracker {
     phase_ = phase;
     last_activity_ms_ = start_ms;
     const uint64_t step = (poll_step_ms == 0ULL) ? interval_ms_ : poll_step_ms;
-    const uint64_t end_ms = start_ms + duration_ms;
+    // Wave s11p39: Overflow-safe deadline/step progression.
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    const uint64_t end_ms = (duration_ms > max_u64 - start_ms) ? max_u64 : (start_ms + duration_ms);
 
-    for (uint64_t t = start_ms + step; t <= end_ms; t += step) {
+    for (uint64_t t = (step > max_u64 - start_ms) ? max_u64 : (start_ms + step);
+         t <= end_ms;
+         t = (step > max_u64 - t) ? max_u64 : (t + step)) {
       if (host_lock_held) {
         on_unlock_during_wait(t);
       }
@@ -369,9 +373,9 @@ class PromptCacheBudget4GiB {
       index_.erase(existing);
     }
 
-    // Evict least-recently-used entries until the new entry fits.
+    // Evict least-recently-used entries until the new entry fits (overflow-safe).
     const uint64_t budget = effective_budget_bytes();
-    while (!lru_.empty() && used_bytes_ + bytes > budget) {
+    while (!lru_.empty() && (bytes > budget || used_bytes_ > budget - bytes)) {
       evict_lru_one();
     }
 
@@ -405,6 +409,13 @@ class PromptCacheBudget4GiB {
     remove_iter(it->second);
     index_.erase(it);
     return true;
+  }
+
+  // Wave s11p39: Optional RAM-demotion hook fired before dropping an LRU conversation cache entry.
+  using DemoteFn = void (*)(uint64_t entry_id, uint64_t bytes, void* user_ctx) noexcept;
+  void set_demote_callback(DemoteFn fn, void* user_ctx) noexcept {
+    demote_fn_ = fn;
+    demote_ctx_ = user_ctx;
   }
 
   void clear() noexcept {
@@ -525,11 +536,17 @@ class PromptCacheBudget4GiB {
     const auto back_it = std::prev(lru_.end());
     const uint64_t id = back_it->entry_id;
     const uint64_t bytes = back_it->bytes;
+    if (demote_fn_ != nullptr) {
+      demote_fn_(id, bytes, demote_ctx_);
+    }
     remove_iter(back_it);
     index_.erase(id);
     ++evictions_;
     evicted_bytes_ += bytes;
   }
+
+  DemoteFn demote_fn_ = nullptr;
+  void* demote_ctx_ = nullptr;
 
   void evict_to_budget() noexcept {
     const uint64_t budget = effective_budget_bytes();

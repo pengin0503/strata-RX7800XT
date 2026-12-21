@@ -41,6 +41,10 @@
 #include "moe_p1a.hpp"
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/gfx1101_cuh_prefill_gdp_swiglu_bridge.hpp"
+#endif
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -540,5 +544,37 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
 }  // namespace
 #if !defined(STRATA_FUSED_DECODE_ONLY)
 #include "moe_fused_iq_api.cuh"
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
+// Track 4: Real runtime callsite hooks into gfx1101_cuh_prefill_gdp_swiglu_bridge.hpp
+// (bucketed Wave32 WMMA prefill selection + SwiGLU Q8_1 epilogue sizing/dispatch).
+inline bool gfx1101_prefill_bucket_plan(uint32_t expert_tokens,
+                                        uint32_t out_counts[5],
+                                        uint32_t* out_padding_waste,
+                                        uint32_t* out_tail_bucket_m) noexcept {
+    namespace b = strata::gfx1101::cuh_bridge_a;
+    const b::PrefillTokenBucket bucket = b::select_prefill_token_bucket(expert_tokens);
+    const b::BucketTileSpec spec = b::get_bucket_tile_spec(bucket);
+    if (spec.lds_bytes > 32u * 1024u || spec.scratch_bytes != 0u) return false;
+    if (out_counts != nullptr) b::decompose_expert_tokens_to_buckets(expert_tokens, out_counts);
+    if (out_padding_waste != nullptr) *out_padding_waste = b::bucket_padding_waste(expert_tokens);
+    if (out_tail_bucket_m != nullptr) *out_tail_bucket_m = spec.bucket_m;
+    return true;
+}
+
+inline std::size_t gfx1101_swiglu_q8_row_bytes(std::size_t inter_dim) noexcept {
+    return strata::gfx1101::cuh_bridge_a::q8_1_row_bytes(inter_dim);
+}
+
+inline bool gfx1101_swiglu_q8_1_epilogue_fp16(std::span<const uint16_t> gate_bits,
+                                              std::span<const uint16_t> up_bits,
+                                              std::span<uint8_t> dst_bytes,
+                                              std::size_t rows,
+                                              std::size_t inter_dim) noexcept {
+    namespace b = strata::gfx1101::cuh_bridge_a;
+    return b::fused_swiglu_q8_1_host_wave32<b::InputDType::FP16>(
+        gate_bits, up_bits, dst_bytes, rows, inter_dim);
+}
 #endif
 }  // namespace strata::prefill::fused

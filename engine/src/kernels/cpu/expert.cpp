@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -90,9 +91,12 @@ void quantize_oracle_q8_0(const float* x, int n, ActQ& a) {
         max4 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
         max4 = _mm_max_ss(max4, _mm_movehdup_ps(max4));
         const float amax = _mm_cvtss_f32(max4);
-        const float d = amax / 127.0f;
+        // Wave s11p38: guard NaN/Inf/subnormal amax so inv scale never overflows to Inf/NaN.
+        const bool amax_ok = std::isfinite(amax) && amax > 1.0e-35f;
+        const float safe_amax = amax_ok ? amax : 0.0f;
+        const float d = safe_amax / 127.0f;
         const uint16_t half_d = (uint16_t) _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(d), 0));
-        const __m256 inverse = _mm256_set1_ps(amax != 0.0f ? 127.0f / amax : 0.0f);
+        const __m256 inverse = _mm256_set1_ps(amax_ok ? 127.0f / safe_amax : 0.0f);
         v0 = _mm256_round_ps(_mm256_mul_ps(v0, inverse), _MM_FROUND_TO_NEAREST_INT);
         v1 = _mm256_round_ps(_mm256_mul_ps(v1, inverse), _MM_FROUND_TO_NEAREST_INT);
         v2 = _mm256_round_ps(_mm256_mul_ps(v2, inverse), _MM_FROUND_TO_NEAREST_INT);
@@ -150,10 +154,17 @@ inline float hsum_ps(__m256 v) {
 // The sum order differs from the 256-bit kernel (last-bit differences); the verify window and plain decode both
 // use this kernel, so speculative decode still reproduces plain decode exactly.
 // Dynamic env check (no namespace-scope runtime constructor in AVX-512 TU; hoisted once per entry point).
+// Wave s11p37: relaxed atomic cache (zero static constructor in AVX-512 TU; no test dynamically toggles STRATA_CPU_YMM).
 inline bool use_zmm() noexcept {
+    static std::atomic<int8_t> cached{-1};
+    const int8_t c = cached.load(std::memory_order_relaxed);
+    if (c >= 0) return c != 0;
     const char* v = std::getenv("STRATA_CPU_YMM");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '1' && v[1] == '\0') && std::strtol(v, nullptr, 10) == 0;
+    const bool z = (v == nullptr || v[0] == '\0')
+                       ? true
+                       : (!(v[0] == '1' && v[1] == '\0') && std::strtol(v, nullptr, 10) == 0);
+    cached.store(z ? 1 : 0, std::memory_order_relaxed);
+    return z;
 }
 
 // Per-dispatch mutable snapshot (zero static env cache, zero AVX-512 static constructors).

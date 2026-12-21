@@ -12,6 +12,7 @@
 #include "hip/glimmer_dflash2_gfx1101.hpp"
 #include "hip/glimmer_e2e_gfx1101.hpp"
 #include "glimmer_runner_w2_wiring.hpp"
+#include "hip/glimmer_w7_hotpath_dispatch_gfx1101.hpp"
 
 #ifdef STRATA_ENABLE_HIP
 #include <hip/hip_runtime.h>
@@ -118,8 +119,9 @@ struct GgufParsedFile {
 
     const auto* base = static_cast<const uint8_t*>(mmap_base);
     size_t pos = 0;
+    // Wave s11p38: overflow-safe bounds checks in GGUF parser.
     auto rd = [&](void* dst, size_t n) -> bool {
-      if (pos + n > file_size) return false;
+      if (n > file_size - pos) return false;
       std::memcpy(dst, base + pos, n);
       pos += n;
       return true;
@@ -128,7 +130,7 @@ struct GgufParsedFile {
     auto rd_u64 = [&](uint64_t& v) { return rd(&v, 8); };
     auto rd_str = [&](std::string& s) -> bool {
       uint64_t len = 0;
-      if (!rd_u64(len) || pos + len > file_size) return false;
+      if (!rd_u64(len) || len > static_cast<uint64_t>(file_size - pos)) return false;
       s.assign(reinterpret_cast<const char*>(base + pos), static_cast<size_t>(len));
       pos += static_cast<size_t>(len);
       return true;
@@ -149,8 +151,8 @@ struct GgufParsedFile {
           if (!rd_u32(et) || !rd_u64(cnt)) return false;
           static constexpr size_t kSz[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
           if (et < 13 && kSz[et] > 0) {
+            if (cnt > static_cast<uint64_t>((file_size - pos) / kSz[et])) return false;
             const size_t bytes = static_cast<size_t>(cnt) * kSz[et];
-            if (pos + bytes > file_size) return false;
             if (key && (et == 4 || et == 5) && cnt <= 64) {
               std::vector<int32_t> vals(static_cast<size_t>(cnt));
               std::memcpy(vals.data(), base + pos, bytes);
@@ -162,7 +164,7 @@ struct GgufParsedFile {
           if (et == 8) {
             for (uint64_t i = 0; i < cnt; ++i) {
               uint64_t sl = 0;
-              if (!rd_u64(sl) || pos + sl > file_size) return false;
+              if (!rd_u64(sl) || sl > static_cast<uint64_t>(file_size - pos)) return false;
               pos += static_cast<size_t>(sl);
             }
             return true;
@@ -192,8 +194,9 @@ struct GgufParsedFile {
         err = "failed reading GGUF KV";
         return false;
       }
-      if (k == "general.alignment" && kv_u64.count(k)) alignment = kv_u64[k];
+      if (k == "general.alignment" && kv_u64.count(k) && kv_u64[k] > 0ULL) alignment = kv_u64[k];
     }
+    if (alignment == 0ULL) alignment = 32ULL;
     for (uint64_t i = 0; i < n_tensors; ++i) {
       GgufTensorEntry e{};
       if (!rd_str(e.name) || !rd_u32(e.n_dims) || e.n_dims > 4) {
@@ -203,13 +206,34 @@ struct GgufParsedFile {
       uint64_t ne = 1;
       for (uint32_t d = 0; d < e.n_dims; ++d) {
         if (!rd_u64(e.dims[d])) return false;
+        if (e.dims[d] > 0ULL && ne > (std::numeric_limits<uint64_t>::max() / e.dims[d])) {
+          err = "tensor element count overflow";
+          return false;
+        }
         ne *= e.dims[d];
       }
       if (!rd_u32(e.qtype) || !rd_u64(e.offset)) return false;
       e.n_bytes = tensor_nbytes(e.qtype, ne);
       tensors.emplace(e.name, std::move(e));
     }
-    data_offset = (static_cast<uint64_t>(pos) + alignment - 1ULL) / alignment * alignment;
+    const uint64_t pos_u64 = static_cast<uint64_t>(pos);
+    if (alignment - 1ULL > std::numeric_limits<uint64_t>::max() - pos_u64) {
+      err = "gguf data_offset overflow";
+      return false;
+    }
+    data_offset = ((pos_u64 + alignment - 1ULL) / alignment) * alignment;
+    if (data_offset > static_cast<uint64_t>(file_size)) {
+      err = "gguf data_offset exceeds file_size";
+      return false;
+    }
+    for (const auto& kv : tensors) {
+      const auto& te = kv.second;
+      if (te.offset > static_cast<uint64_t>(file_size) - data_offset ||
+          te.n_bytes > static_cast<uint64_t>(file_size) - data_offset - te.offset) {
+        err = "gguf tensor exceeds file bounds: " + te.name;
+        return false;
+      }
+    }
     return true;
   }
 
@@ -252,6 +276,9 @@ struct LoadedLoraGpu {
   LoraPairDevice tok_embd{};
   std::vector<std::array<LoraPairDevice, 8>> layers;
 
+  LoadedLoraGpu() = default;
+  LoadedLoraGpu(const LoadedLoraGpu&) = delete;
+  LoadedLoraGpu& operator=(const LoadedLoraGpu&) = delete;
   ~LoadedLoraGpu() { release(); }
   void release() {
     if (d_slab) { (void)hipFree(d_slab); d_slab = nullptr; }
@@ -292,6 +319,9 @@ struct DFlash2GpuModel {
 
   void* d_slab = nullptr;
   size_t slab_bytes = 0;
+  // Wave s11p39: Pinned host RAM mirror for zero-D2H drafter offload during long prefill.
+  void* h_slab_pinned = nullptr;
+  bool slab_offloaded = false;
   void* d_kv_slab = nullptr;
   size_t kv_bytes = 0;
 
@@ -334,15 +364,39 @@ struct DFlash2GpuModel {
   DFlash2GpuModel(DFlash2GpuModel&&) = delete;
   DFlash2GpuModel& operator=(DFlash2GpuModel&&) = delete;
 
+  // Wave s11p39: Update all DFlash-2 device tensor pointers when d_slab moves to a new VA.
+  void rebind_slab_ptrs(const uint8_t* old_base, const uint8_t* new_base) noexcept {
+    if (!old_base || !new_base || old_base == new_base) return;
+    auto rebase = [old_base, new_base](auto& p) {
+      if (p) {
+        const auto off = static_cast<size_t>(reinterpret_cast<const uint8_t*>(p) - old_base);
+        p = reinterpret_cast<std::decay_t<decltype(p)>>(const_cast<uint8_t*>(new_base + off));
+      }
+    };
+    rebase(d_fc); rebase(d_enc_norm); rebase(d_out_norm);
+    rebase(d_sel_hidden); rebase(d_sel_pred); rebase(d_sel_succ);
+    for (auto& L : layers) {
+      rebase(L.wq); rebase(L.wk); rebase(L.wv); rebase(L.wo);
+      rebase(L.ffn_gate); rebase(L.ffn_up); rebase(L.ffn_down);
+      rebase(L.attn_conv_proj); rebase(L.ffn_conv_proj);
+      rebase(L.attn_norm); rebase(L.ffn_norm);
+      rebase(L.q_norm); rebase(L.k_norm);
+      rebase(L.attn_conv_base); rebase(L.ffn_conv_base);
+    }
+  }
+
   void release() {
     auto fp = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     fp(d_slab); fp(d_kv_slab);
+    if (h_slab_pinned) { (void)hipHostFree(h_slab_pinned); h_slab_pinned = nullptr; }
     fp(d_toks); fp(d_h); fp(d_norm); fp(d_norm_f16); fp(d_dyn); fp(d_conv_f16);
     fp(d_q); fp(d_k); fp(d_v); fp(d_attn_f16); fp(d_proj); fp(d_ffn_f16);
     fp(d_g_f32); fp(d_g_f16); fp(d_logits); fp(d_sel_gate);
     fp(d_part_v); fp(d_part_i); fp(d_top16_v); fp(d_top16_i);
+    d_fc = nullptr; d_enc_norm = nullptr; d_out_norm = nullptr;
+    d_sel_hidden = nullptr; d_sel_pred = nullptr; d_sel_succ = nullptr;
     layers.clear(); d_k_ring.clear(); d_v_ring.clear();
-    slab_bytes = 0; kv_bytes = 0; loaded = false;
+    slab_bytes = 0; kv_bytes = 0; slab_offloaded = false; loaded = false;
   }
 };
 
@@ -555,7 +609,8 @@ class GlimmerE2EGpuRunner {
     const char* ze_env = std::getenv("STRATA_GLIMMER_ZE_TREE");
     use_ze_tree_ = (ze_env != nullptr && ze_env[0] == '1');  // default OFF (0)
     if (const char* m_env = std::getenv("STRATA_GLIMMER_ZE_TREE_MARGIN")) {
-      ze_tree_margin_ = std::max(0.0f, std::strtof(m_env, nullptr));
+      const float mv = std::strtof(m_env, nullptr);
+      if (std::isfinite(mv)) ze_tree_margin_ = std::max(0.0f, mv);
     }
     if (const char* b_env = std::getenv("STRATA_GLIMMER_ZE_TREE_MAX_BRANCHES")) {
       const long v = std::strtol(b_env, nullptr, 10);
@@ -665,6 +720,7 @@ class GlimmerE2EGpuRunner {
     if (lf.kv_f32.count("adapter.lora.alpha")) adapter->alpha = lf.kv_f32["adapter.lora.alpha"];
     else if (lf.kv_f32.count("adapter.lora_alpha")) adapter->alpha = lf.kv_f32["adapter.lora_alpha"];
     else adapter->alpha = 1.0f;
+    if (!std::isfinite(adapter->alpha)) adapter->alpha = 1.0f;
 
     size_t total_bytes = 0;
     std::vector<std::pair<std::string, size_t>> layout;
@@ -1205,6 +1261,13 @@ class GlimmerE2EGpuRunner {
       const int shift = std::atoi(ts);
       for (int i = 0; i < 5; ++i) df2_.target_layers[i] += shift;
     }
+    // Wave s11p39: Validate GGUF metadata before allocating fixed-size DFlash-2 rings/scratch.
+    if (df2_.num_layers <= 0 || df2_.num_layers > 64 ||
+        df2_.block_size < 1 || df2_.block_size > 16 ||
+        df2_.swa_window <= 0 || df2_.swa_window > (1 << 20)) {
+      err = "invalid DFlash-2 metadata bounds (layers/block_size/swa_window)";
+      return false;
+    }
     df2_.kv_cap = df2_.swa_window + df2_.block_size;  // 2064 (Lean Thm 75)
 
     size_t total_bytes = 0;
@@ -1642,7 +1705,8 @@ class GlimmerE2EGpuRunner {
                                             d_bnorm_f16_, M, H, GlimmerConfig::kPreNormEps, stream_);
       }
 
-      const bool use_sudot4_m16 = (M <= 16) && (std::getenv("STRATA_GLIMMER_M16_SUDOT4") != nullptr);
+      static const bool s_sudot4_m16_env = (std::getenv("STRATA_GLIMMER_M16_SUDOT4") != nullptr);
+      const bool use_sudot4_m16 = (M <= 16) && s_sudot4_m16_env;
       if (use_sudot4_m16) {
         df2_hip::launch_quantize_f16_to_q8_1_batched(d_bnorm_f16_, d_bxq8_, M, H, stream_);
         df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_q, d_bxq8_, d_bq_, M, Q, H, stream_);
@@ -1828,7 +1892,8 @@ class GlimmerE2EGpuRunner {
       }
     }
     if (!ensure_batched_scratch(std::max(M, 16))) {
-      std::fprintf(stderr, "ERROR: ensure_batched_scratch failed\n");
+      std::fprintf(stderr, "ERROR: ensure_batched_scratch failed (M=%d)\n", M);
+      return;
     }
     (void)hipMemcpyAsync(d_btoks_, tokens, static_cast<size_t>(M) * sizeof(int32_t),
                          hipMemcpyHostToDevice, stream_);
@@ -1930,8 +1995,9 @@ class GlimmerE2EGpuRunner {
     }
 
     if (logits_all) {
-      out_argmax.resize(static_cast<size_t>(M));
-      (void)hipMemcpyAsync(out_argmax.data(), d_bargmax_, static_cast<size_t>(M) * sizeof(int32_t),
+      const size_t copy_m = std::min<size_t>(static_cast<size_t>(M), 16ULL);
+      out_argmax.resize(copy_m);
+      (void)hipMemcpyAsync(out_argmax.data(), d_bargmax_, copy_m * sizeof(int32_t),
                            hipMemcpyDeviceToHost, stream_);
       (void)hipStreamSynchronize(stream_);
     } else if (!out_argmax.empty()) {
@@ -1941,8 +2007,122 @@ class GlimmerE2EGpuRunner {
   }
 
   // Commit L rows from d_btaps_f16_[row_offset .. row_offset+L-1] into DFlash-2 KV ring
+  // Wave s11p39: Compute exact batched scratch footprint for chunk size M.
+  [[nodiscard]] size_t estimate_batched_scratch_bytes(int max_m) const noexcept {
+    const size_t M = static_cast<size_t>(std::max(max_m, 16));
+    const size_t H = cfg_.hidden_size;
+    const size_t Q = static_cast<size_t>(cfg_.num_q_heads) * cfg_.head_dim;
+    const size_t KV = static_cast<size_t>(cfg_.num_kv_heads) * cfg_.head_dim;
+    const size_t I = cfg_.intermediate_size;
+    const size_t V = cfg_.vocab_size;
+    const size_t M_logits = std::min<size_t>(M, 16ULL);
+    const size_t lm_tiles = (V + 31ULL) / 32ULL;
+    const size_t lin =
+        M * (sizeof(int32_t) +
+             H * (2ULL * sizeof(float) + sizeof(uint16_t) + sizeof(float)) +
+             Q * (3ULL * sizeof(float) + sizeof(uint16_t)) +
+             KV * (2ULL * sizeof(float)) +
+             I * (2ULL * sizeof(float) + sizeof(uint16_t)) +
+             runner_w2::kBloraTmpFloatsPerM * sizeof(float) +
+             5ULL * H * sizeof(uint16_t) +
+             (std::max(H, I) / 32ULL) * 36ULL);
+    const size_t fixed_logits =
+        M_logits * (V * sizeof(float) + sizeof(int32_t) +
+                    lm_tiles * (sizeof(float) + sizeof(int32_t)));
+    return lin + fixed_logits;
+  }
+
+  // Wave s11p39: VRAM-headroom-aware prefill chunk selector (512 -> 256 -> 128 -> 64).
+  // Env STRATA_GLIMMER_PREFILL_CHUNK: unset/"auto" selects dynamically; explicit int selects up to cap.
+  [[nodiscard]] int select_prefill_chunk_sz(int remaining_tokens) const noexcept {
+    int requested = 512;
+    if (const char* ev = std::getenv("STRATA_GLIMMER_PREFILL_CHUNK")) {
+      if (ev[0] != '\0' && std::strcmp(ev, "auto") != 0 && std::strcmp(ev, "AUTO") != 0) {
+        const int parsed = std::atoi(ev);
+        if (parsed >= 64) {
+          requested = std::min(512, (parsed / 64) * 64);
+        } else if (parsed > 0) {
+          return 64;
+        }
+      }
+    }
+    if (remaining_tokens <= 64) return 64;
+    int prompt_cap = 64;
+    if (remaining_tokens > 256) prompt_cap = 512;
+    else if (remaining_tokens > 128) prompt_cap = 256;
+    else prompt_cap = 128;
+    const int upper = std::min(requested, prompt_cap);
+
+    size_t free_b = 0, total_b = 0;
+    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) return 64;
+    constexpr size_t kSafetyFloorBytes = 512ULL * 1024ULL * 1024ULL;
+    const size_t cur_bytes = (batched_cap_ > 0) ? estimate_batched_scratch_bytes(batched_cap_) : 0ULL;
+    const size_t usable = (free_b + cur_bytes > kSafetyFloorBytes)
+                              ? (free_b + cur_bytes - kSafetyFloorBytes)
+                              : 0ULL;
+    static constexpr int kLadder[4] = {512, 256, 128, 64};
+    for (int cand : kLadder) {
+      if (cand <= upper && estimate_batched_scratch_bytes(cand) <= usable) {
+        return cand;
+      }
+    }
+    return 64;
+  }
+
+  // Wave s11p39: Offload DFlash-2 weights (~1.74 GiB) to pinned host RAM during long prefill.
+  void offload_df2_weights_for_prefill(int uncached_prompt_tokens) {
+    if (!df2_.loaded || df2_.slab_offloaded || !df2_.d_slab || df2_.slab_bytes == 0) return;
+    int min_tokens = df2_.swa_window + 2048;
+    if (const char* ev = std::getenv("STRATA_GLIMMER_DF2_PREFILL_OFFLOAD_MIN")) {
+      const int parsed = std::atoi(ev);
+      if (parsed <= 0) return;
+      min_tokens = parsed;
+    }
+    if (uncached_prompt_tokens < min_tokens) return;
+    if (ctx_inflight_) { (void)hipStreamSynchronize(stream_ctx_); ctx_inflight_ = false; }
+    (void)hipStreamSynchronize(stream_);
+    if (!df2_.h_slab_pinned) {
+      if (hipHostMalloc(&df2_.h_slab_pinned, df2_.slab_bytes, hipHostMallocDefault) != hipSuccess) {
+        df2_.h_slab_pinned = nullptr;
+        return;
+      }
+      if (hipMemcpy(df2_.h_slab_pinned, df2_.d_slab, df2_.slab_bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+        (void)hipHostFree(df2_.h_slab_pinned);
+        df2_.h_slab_pinned = nullptr;
+        return;
+      }
+    }
+    if (draft_graph_exec_) {
+      (void)hipGraphExecDestroy(draft_graph_exec_);
+      draft_graph_exec_ = nullptr;
+    }
+    (void)hipFree(df2_.d_slab);
+    df2_.slab_offloaded = true;
+    // Keep old d_slab VA stored in df2_.d_slab temporarily only? No, null it and track old base.
+    df2_offloaded_old_base_ = static_cast<const uint8_t*>(df2_.d_slab);
+    df2_.d_slab = nullptr;
+  }
+
+  void restore_df2_weights_from_ram() {
+    if (!df2_.loaded || !df2_.slab_offloaded || !df2_.h_slab_pinned) return;
+    void* new_slab = nullptr;
+    if (hipMalloc(&new_slab, df2_.slab_bytes) != hipSuccess) {
+      std::fprintf(stderr, "ERROR: hipMalloc failed restoring DFlash-2 weights (%zu MiB)\n",
+                   df2_.slab_bytes / (1024 * 1024));
+      return;
+    }
+    if (hipMemcpyAsync(new_slab, df2_.h_slab_pinned, df2_.slab_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) {
+      (void)hipFree(new_slab);
+      return;
+    }
+    df2_.rebind_slab_ptrs(df2_offloaded_old_base_, static_cast<const uint8_t*>(new_slab));
+    df2_.d_slab = new_slab;
+    df2_offloaded_old_base_ = nullptr;
+    df2_.slab_offloaded = false;
+  }
+
   void df2_commit_context_on_stream(int L, int start_pos, int tap_row_offset, hipStream_t s) {
-    if (!df2_.loaded || L <= 0) return;
+    if (!df2_.loaded || df2_.slab_offloaded || L <= 0) return;
     const int H = static_cast<int>(cfg_.hidden_size);
     const uint16_t* taps_ptr = d_btaps_f16_ + static_cast<size_t>(tap_row_offset) * (5ULL * H);
     df2_hip::launch_gemm_wmma_q4k(df2_.d_fc, taps_ptr, df2_.d_g_f32, L, H, 5 * H, 1.0f, 0.0f, s, repacked16_);
@@ -2087,12 +2267,15 @@ class GlimmerE2EGpuRunner {
     const int I = static_cast<int>(cfg_.intermediate_size);
     const int V = static_cast<int>(cfg_.vocab_size);
 
-    const char* emb_env = std::getenv("STRATA_GLIMMER_DF2_EMBD_NORM");
-    const int apply_emb_norm = (emb_env != nullptr && emb_env[0] == '1') ? 1 : 0;
+    // Wave s11p37: cache static DF2 env flags (0 dynamic toggles in tests).
+    static const int apply_emb_norm = []() {
+      const char* emb_env = std::getenv("STRATA_GLIMMER_DF2_EMBD_NORM");
+      return (emb_env != nullptr && emb_env[0] == '1') ? 1 : 0;
+    }();
     df2_hip::launch_embd_q4k_batched(d_tok_embd_, df2_.d_toks, df2_.d_h, M, H,
                                      apply_emb_norm, df2_.eps, stream_);
 
-    const int df2_neox = (std::getenv("STRATA_GLIMMER_DF2_ROPE_NORM") != nullptr) ? 0 : 1;
+    static const int df2_neox = (std::getenv("STRATA_GLIMMER_DF2_ROPE_NORM") != nullptr) ? 0 : 1;
     bool attn_norm_ready = false;
     for (int l = 0; l < df2_.num_layers; ++l) {
       const auto& lw = df2_.layers[static_cast<size_t>(l)];
@@ -2166,12 +2349,18 @@ class GlimmerE2EGpuRunner {
 
     const int M_slots = M - 1;  // 15 slots (indices 1..15)
     const uint16_t* slots_f16 = df2_.d_norm_f16 + H;
-    const char* ls_env = std::getenv("STRATA_GLIMMER_DF2_LOGIT_SCALE");
-    const bool use_tgt_scale = (ls_env != nullptr && ls_env[0] != '0');
+    static const int s_ls_mode = []() {
+      const char* ls_env = std::getenv("STRATA_GLIMMER_DF2_LOGIT_SCALE");
+      if (ls_env == nullptr || ls_env[0] == '0') return 0;
+      return (ls_env[0] == '2') ? 2 : 1;
+    }();
+    const bool use_tgt_scale = (s_ls_mode != 0);
     const float lm_mult = use_tgt_scale ? cfg_.output_multiplier : 1.0f;
-    const float lm_cap = (use_tgt_scale && ls_env[0] != '2') ? cfg_.final_logit_softcap : 0.0f;
-    const char* sel_env = std::getenv("STRATA_GLIMMER_DF2_SELECTOR");
-    const int use_selector = (sel_env == nullptr || sel_env[0] != '0') ? 1 : 0;
+    const float lm_cap = (s_ls_mode == 1) ? cfg_.final_logit_softcap : 0.0f;
+    static const int use_selector = []() {
+      const char* sel_env = std::getenv("STRATA_GLIMMER_DF2_SELECTOR");
+      return (sel_env == nullptr || sel_env[0] != '0') ? 1 : 0;
+    }();
     if (df2_lmhead_fused_ == 2 && !use_selector && lm_cap <= 0.0f) {
       df2_hip::launch_df2_lmhead_q4k_top2_and_select(
           d_lm_head_, slots_f16, df2_.d_logits, df2_.d_sel_gate,
@@ -2269,19 +2458,23 @@ class GlimmerE2EGpuRunner {
     int32_t next_tok = 0;
     if (use_wmma_pf) {
       const int total_p = static_cast<int>(prompt_ids.size());
-      const int chunk_sz = 64;  // Matches PF64 WMMA tile; saves ~90 MiB scratch VRAM at 256K ctx!
+      offload_df2_weights_for_prefill(total_p);
+      const int chunk_sz = select_prefill_chunk_sz(total_p);
       const int df2_commit_start = std::max(0, total_p - df2_.swa_window);
       for (int off = 0; off < total_p; off += chunk_sz) {
         const int cur_m = std::min(chunk_sz, total_p - off);
         const bool last_chunk = (off + cur_m == total_p);
         const bool need_taps = df2_.loaded && (off + cur_m > df2_commit_start);
+        if (need_taps && df2_.slab_offloaded) {
+          restore_df2_weights_from_ram();
+        }
         std::vector<int32_t> argmax_out(last_chunk ? 1 : 0);
         forward_batched(prompt_ids.data() + off, cur_m, off, need_taps, false, argmax_out);
         if (need_taps) {
           const int c_beg = std::max(off, df2_commit_start);
           df2_commit_context(off + cur_m - c_beg, c_beg, c_beg - off);
         }
-        if (last_chunk) next_tok = argmax_out[0];
+        if (last_chunk && !argmax_out.empty()) next_tok = argmax_out[0];
       }
     } else {
       for (size_t i = 0; i < prompt_ids.size(); ++i) {
@@ -2420,8 +2613,13 @@ class GlimmerE2EGpuRunner {
       (void)hipMemcpy(h_logits.data(), d_logits_, cfg_.vocab_size * sizeof(float), hipMemcpyDeviceToHost);
       std::vector<int32_t> idx(cfg_.vocab_size);
       for (uint32_t i = 0; i < cfg_.vocab_size; ++i) idx[i] = static_cast<int32_t>(i);
-      std::partial_sort(idx.begin(), idx.begin() + 8, idx.end(),
-                        [&](int32_t a, int32_t b) { return h_logits[a] > h_logits[b]; });
+      const size_t top_n = std::min<size_t>(8U, idx.size());
+      std::partial_sort(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(top_n), idx.end(),
+                        [&](int32_t a, int32_t b) {
+                          const float la = std::isfinite(h_logits[a]) ? h_logits[a] : -1e30f;
+                          const float lb = std::isfinite(h_logits[b]) ? h_logits[b] : -1e30f;
+                          return la > lb;
+                        });
       std::printf("  [DIAG] Top-8 logits (last step): ");
       for (int k = 0; k < 8; ++k) {
         std::printf("(%d:%.3f) ", idx[k], h_logits[idx[k]]);
@@ -2569,7 +2767,8 @@ class GlimmerE2EGpuRunner {
     const auto reuse = prefix_cache_.plan_reuse(active_prompt, lora_epoch_);
     const int start_off = static_cast<int>(reuse.reuse_len);
 
-    const int chunk_sz = 64;
+    offload_df2_weights_for_prefill(total_p - start_off);
+    const int chunk_sz = select_prefill_chunk_sz(total_p - start_off);
     const int df2_commit_start = std::max(0, total_p - df2_.swa_window);
 
     const auto t_prefill_start = std::chrono::steady_clock::now();
@@ -2578,13 +2777,16 @@ class GlimmerE2EGpuRunner {
       const int cur_m = std::min(chunk_sz, total_p - off);
       const bool last_chunk = (off + cur_m == total_p);
       const bool need_taps = df2_.loaded && (off + cur_m > df2_commit_start);
+      if (need_taps && df2_.slab_offloaded) {
+        restore_df2_weights_from_ram();
+      }
       std::vector<int32_t> argmax_out(last_chunk ? 1 : 0);
       forward_batched(active_prompt.data() + off, cur_m, off, need_taps, false, argmax_out);
       if (need_taps) {
         const int c_beg = std::max(off, df2_commit_start);
         df2_commit_context(off + cur_m - c_beg, c_beg, c_beg - off);
       }
-      if (last_chunk) next_tok = argmax_out[0];
+      if (last_chunk && !argmax_out.empty()) next_tok = argmax_out[0];
     }
     (void)hipStreamSynchronize(stream_);
     const auto t_decode_start = std::chrono::steady_clock::now();
@@ -2628,6 +2830,8 @@ class GlimmerE2EGpuRunner {
     if (df2_.loaded) {
       std::vector<int32_t> block16;
       std::vector<int32_t> verify_argmax;
+      std::vector<int32_t> chunk;
+      chunk.reserve(static_cast<size_t>(df2_.block_size));
       while (out_gen_count < max_new_tokens && pos + df2_.block_size < static_cast<int>(max_ctx_)) {
         df2_draft_block(next_tok, pos, block16);
         df2_tree::TreeSpec16 tree{};
@@ -2643,8 +2847,7 @@ class GlimmerE2EGpuRunner {
                 tree.tokens[vr.accepted_node_indices[static_cast<size_t>(k)]]);
           }
 
-          std::vector<int32_t> chunk;
-          chunk.reserve(static_cast<size_t>(L));
+          chunk.clear();
           bool hit_stop = false;
           for (int k = 0; k < L && out_gen_count < max_new_tokens; ++k) {
             const int32_t tok = vr.accepted_tokens[static_cast<size_t>(k)];
@@ -2678,8 +2881,7 @@ class GlimmerE2EGpuRunner {
             kv_gen_tokens.push_back(block16[static_cast<size_t>(k)]);
           }
 
-          std::vector<int32_t> chunk;
-          chunk.reserve(static_cast<size_t>(L));
+          chunk.clear();
           bool hit_stop = false;
           for (int k = 0; k < L && out_gen_count < max_new_tokens; ++k) {
             const int32_t tok = verify_argmax[static_cast<size_t>(k)];
@@ -2697,13 +2899,15 @@ class GlimmerE2EGpuRunner {
         }
       }
     } else {
+      std::vector<int32_t> single_tok(1, 0);
       while (out_gen_count < max_new_tokens && pos + 1 < static_cast<int>(max_ctx_)) {
         const int32_t fed_tok = next_tok;
         next_tok = forward_token(fed_tok, pos++, true);
         kv_gen_tokens.push_back(fed_tok);
         if (is_stop(next_tok)) return finish_turn("stop");
         ++out_gen_count;
-        if (!on_tokens({next_tok})) return finish_turn("stop");
+        single_tok[0] = next_tok;
+        if (!on_tokens(single_tok)) return finish_turn("stop");
       }
     }
     return finish_turn("length");
@@ -2818,6 +3022,7 @@ class GlimmerE2EGpuRunner {
   bool repacked16_ = false;
 
   DFlash2GpuModel df2_{};
+  const uint8_t* df2_offloaded_old_base_ = nullptr;
   int batched_cap_ = 0;
   int32_t* d_btoks_ = nullptr;
   float* d_bx_ = nullptr;
@@ -2885,6 +3090,15 @@ int run_e2e_gpu_cli(const E2ERunRequest& req) {
   if (!runner.load_model(req.model_path, req.max_ctx, err)) {
     std::cerr << "Error loading model on GPU: " << err << "\n";
     return 1;
+  }
+  {
+    const auto w8_11 = strata::glimmer::w7_hotpath::probe_w8_w11_arm_status();
+    const int32_t active_arms = strata::glimmer::w7_hotpath::count_active_w8_w11_arms(w8_11);
+    const uint64_t reserve_mib = strata::glimmer::w7_hotpath::compute_vram_reserve_mib_w10_via_w7(
+        strata::glimmer::w10_vram_pinload::kRx7800XtTypicalLiveFreeMiB);
+    std::cout << "[W7-W11] master=" << (w8_11.master_enabled ? 1 : 0)
+              << " active_arms=" << active_arms << "/" << strata::glimmer::w7_hotpath::kW8ToW11HeaderCount
+              << " w10_reserve_mib=" << reserve_mib << "\n";
   }
   if (!req.dflash_model_path.empty()) {
     if (!runner.attach_dflash2(req.dflash_model_path, err)) {
@@ -3181,6 +3395,8 @@ int run_e2e_gpu_serve(const E2EServeRequest& req) {
           }
         }
       }
+      constexpr size_t kMaxHttpBodyBytesLoop = 4U * 1024U * 1024U;
+      if (content_len > kMaxHttpBodyBytesLoop) break;
       if (header_end != std::string::npos && raw.size() >= header_end + 4U + content_len) break;
     }
 

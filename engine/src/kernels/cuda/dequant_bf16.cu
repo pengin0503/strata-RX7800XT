@@ -356,12 +356,15 @@ inline bool parse_env_nonzero(const char* v, bool dflt) {
 }
 #if defined(__HIPCC__)
 bool hip_dequant_wide_env() {
-    return parse_env_nonzero(std::getenv("STRATA_HIP_DEQUANT_WIDE"), true);  // RDNA3 (gfx1101) Wave32: default ON
+    static const bool s_hip_wide = parse_env_nonzero(std::getenv("STRATA_HIP_DEQUANT_WIDE"), true);  // RDNA3 (gfx1101) Wave32: default ON
+    return s_hip_wide;
 }
 #endif
 bool dequant_wide_on() {
-    const char* v_env = std::getenv("STRATA_DEQUANT_WIDE");
-    const int env = (v_env != nullptr && v_env[0] != '\0') ? (parse_env_nonzero(v_env, false) ? 1 : 0) : -1;
+    static const int env = []() {
+        const char* v_env = std::getenv("STRATA_DEQUANT_WIDE");
+        return (v_env != nullptr && v_env[0] != '\0') ? (parse_env_nonzero(v_env, false) ? 1 : 0) : -1;
+    }();
     const int mode = g_dequant_wide.load(std::memory_order_acquire);
     if (mode >= 0) return mode != 0;
     if (env >= 0) return env != 0;

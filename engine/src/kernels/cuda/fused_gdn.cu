@@ -128,8 +128,10 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S * RG, 2) gdn_step_norm_kernel(float* 
         const float denom = fmaxf(ss / (float) S + eps, kGdnSubnormalFloor);
         const float scale = isfinite(denom) ? rsqrtf(denom) : 0.0f;
         const float zz = z[head * S + col];
-        if constexpr (SILU) y[head * S + col] = oc * scale * gamma[col] * (zz / (1.0f + __expf(-zz)));
-        else y[head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+        const float gate_z = SILU
+            ? ((!isfinite(zz) || zz <= -80.0f) ? 0.0f : (zz >= 80.0f ? zz : (zz / (1.0f + __expf(-zz)))))
+            : (!isfinite(zz) ? 0.0f : (zz <= -80.0f ? 0.0f : (zz >= 80.0f ? 1.0f : (1.0f / (1.0f + __expf(-zz))))));
+        y[head * S + col] = oc * scale * gamma[col] * gate_z;
     }
 }
 
@@ -145,7 +147,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S, 4) gdn_conv_l2_kernel(float* __restr
     hist[c * 3] = v1;
     hist[c * 3 + 1] = v2;
     hist[c * 3 + 2] = x;
-    float y = sum / (1.0f + __expf(-sum));
+    float y = (!isfinite(sum) || sum <= -80.0f) ? 0.0f : (sum >= 80.0f ? sum : (sum / (1.0f + __expf(-sum))));
     if ((int) blockIdx.x < qk_heads) {
         const float sq = gdn_wave32_sum(y * y);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
@@ -178,10 +180,10 @@ __device__ __forceinline__ void gdn_ab_row_impl(int row, int lane, const float* 
     acc = gdn_wave32_sum(acc);
     if (lane != 0) return;
     if (is_beta) {
-        beta[r] = 1.0f / (1.0f + __expf(-acc));
+        beta[r] = !isfinite(acc) ? 0.0f : (acc <= -80.0f ? 0.0f : (acc >= 80.0f ? 1.0f : (1.0f / (1.0f + __expf(-acc)))));
     } else {
         const float v = acc + dt[r];
-        const float sp = v > 20.0f ? v : (v < -88.0f ? 0.0f : log1pf(__expf(v)));
+        const float sp = !isfinite(v) ? 0.0f : (v > 20.0f ? v : (v < -88.0f ? 0.0f : log1pf(__expf(v))));
         gate[r] = sp * ssm_a[r];
     }
 }

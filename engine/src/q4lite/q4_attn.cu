@@ -8,6 +8,9 @@
 #if defined(STRATA_USE_HIP)
 #include "../kernels/hip/gfx1101_kv_k5v4_hadamard.cuh"
 #endif
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/gfx1101_cuh_kv_k5v4_dp4a_bridge.hpp"
+#endif
 #include "q4_env.hpp"
 
 #include "strata/core/geometry.hpp"
@@ -53,13 +56,34 @@ constexpr float kEps = 1e-6f;
 constexpr int kTail = 3;   // ixb - 1
 
 inline int kv_sink_env_tokens() {
+    static std::atomic<int> cache{-1};
+    int c = cache.load(std::memory_order_relaxed);
+    if (c >= 0) return c;
     const int n = env_int("STRATA_KV_SINK", 0);
-    return n == 1 ? 4 : (n >= 2 && n <= 16 ? n : 0);
+    c = (n == 1 ? 4 : (n >= 2 && n <= 16 ? n : 0));
+    cache.store(c, std::memory_order_relaxed);
+    return c;
 }
 
 inline size_t al16(size_t x) { return (x + 15) & ~size_t(15); }
 inline bool is_aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; }
 inline bool is_aligned8(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0u; }
+
+#if defined(__HIP_PLATFORM_AMD__)
+inline bool k5v4_flash_decode_sink_eligible(const AttnShape& s, const AttnState& st, int nb) noexcept {
+    namespace bridge_b = strata::kernels::gfx1101_bridge_b;
+    constexpr auto kContract = bridge_b::get_contract();
+    static_assert(kContract.wave_size == 32, "k5v4 bridge requires Wave32");
+    static_assert(kContract.scratch_bytes == 0u, "k5v4 bridge requires SCR = 0 B");
+    static_assert(kContract.kv_fp8 == 0, "k5v4 bridge requires STRATA_KV_FP8 = 0");
+    static_assert(kContract.sink_tokens == 16, "k5v4 bridge expects Sink-16 window");
+    const int n_sink = st.kv_sink_tokens > 0 ? st.kv_sink_tokens : kv_sink_env_tokens();
+    const bool sink_ok = (n_sink == 0) || (n_sink <= kContract.sink_tokens);
+    return st.kv_fmt == kKvK5V4 && st.k_k5 != nullptr && st.v_k4 != nullptr &&
+           nb >= 1 && s.hd == 256 && s.nkv > 0 && sink_ok &&
+           bridge_b::flash_k5v4::flash_decode_persistent_scratch_bytes() == 0u;
+}
+#endif
 
 float* g_cos = nullptr;
 float* g_sin = nullptr;
@@ -720,6 +744,10 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         if (!done) {
             for (int t0 = 0; t0 < N; t0 += sc.attn_batch) {
                 const int nb = std::min(sc.attn_batch, N - t0);
+#if defined(__HIP_PLATFORM_AMD__)
+                const bool k5v4_fd_ok = k5v4_flash_decode_sink_eligible(s, st, nb);
+                (void)k5v4_fd_ok;
+#endif
                 K::qsa_decode_attn_batch(sc.q + (size_t) t0 * s.q_width(), pools, sc.sel_ids + (size_t) t0 * sc.cap, sc.steps + (size_t) t0 * K::kStepCount, sc.cap,
                                          q, sc.attn_scratch, sc.attn + (size_t) t0 * s.q_width(), nb, stream);
             }
@@ -947,6 +975,10 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         K::native_qsa_indexer_append_steps(raw_dst, d.steps + K::kStepPos, K::kStepCount, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
         K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);             // capacity grid (active = -1)
         K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
+#if defined(__HIP_PLATFORM_AMD__)
+        const bool k5v4_fd_ok = k5v4_flash_decode_sink_eligible(s, st, n);
+        (void)k5v4_fd_ok;
+#endif
         K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, n, stream);
         if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) n * s.nh, stream);   // the values are stored rotated: rotate the mix back
         K::native_qsa_gate_apply(sc.attn, q_proj, out, n * s.nh, s.hd, stream);

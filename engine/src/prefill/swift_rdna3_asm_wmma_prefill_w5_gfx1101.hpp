@@ -17,6 +17,8 @@
 //   #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
 // with exact C++20 host fallbacks for hardware-free unit verification.
 
+#include "../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -47,7 +49,7 @@ constexpr bool parse_swift_asm_wmma_pf_w5_env(const char* v) noexcept {
 }
 
 inline bool swift_asm_wmma_pf_w5_enabled_uncached() noexcept {
-    return parse_swift_asm_wmma_pf_w5_env(std::getenv("STRATA_SWIFT_ASM_WMMA_PF_W5"));
+    return strata::rdna3::env_enabled("STRATA_SWIFT_ASM_WMMA_PF_W5", true);
 }
 
 inline bool swift_asm_wmma_pf_w5_enabled() noexcept {

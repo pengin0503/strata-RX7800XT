@@ -38,6 +38,11 @@
 #include <limits>
 #include <stdexcept>
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../hip/swift_w7_moe_router_callsite_bridge_gfx1101.hpp"
+#include "../hip/swift_w3_to_w11_master_wiring_gfx1101.hpp"
+#endif
+
 namespace strata::kernels {
 namespace {
 constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;   // 10 for Flash-Next: the combine kernels below are written for exactly this many ranks (<= 16: the hit mask is an int)
@@ -61,12 +66,16 @@ __device__ __forceinline__ void moe_sync_lds() {
     STRATA_HIP_LDS_BARRIER();
 }
 
+// Wave s11p37: cache STRATA_MOE_DECOUPLED_K1 (0 dynamic toggles in tests).
 inline bool decoupled_skip_zero_enabled() {
-    const char* v = std::getenv("STRATA_MOE_DECOUPLED_K1");
-    if (v == nullptr || v[0] == '\0') return false;
-    char* end = nullptr;
-    const long parsed = std::strtol(v, &end, 10);
-    return end != v && parsed > 0;
+    static const bool s_on = []() {
+        const char* v = std::getenv("STRATA_MOE_DECOUPLED_K1");
+        if (v == nullptr || v[0] == '\0') return false;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        return end != v && parsed > 0;
+    }();
+    return s_on;
 }
 
 inline bool is_vec4_combine_eligible(const float* parts, const float* shared, const float* output,
@@ -115,7 +124,8 @@ combine(const float* __restrict__ parts, const float* __restrict__ weights,
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
 #endif
-        const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
+        const float sg_v = sg[tk];
+        const float g = !isfinite(sg_v) ? 0.0f : (sg_v <= -80.0f ? 0.0f : (sg_v >= 80.0f ? 1.0f : __fdividef(1.0f, 1.0f + __expf(-sg_v))));
 #if defined(__HIPCC__)
         const float sh = shared[col] * g;
 #else
@@ -177,7 +187,8 @@ combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ we
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
 #endif
-        const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
+        const float sg_v = sg[tk];
+        const float g = !isfinite(sg_v) ? 0.0f : (sg_v <= -80.0f ? 0.0f : (sg_v >= 80.0f ? 1.0f : __fdividef(1.0f, 1.0f + __expf(-sg_v))));
 #if defined(__HIPCC__)
         sum.x += sh.x * g;
         sum.y += sh.y * g;
@@ -213,7 +224,7 @@ combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restric
     if (nh > 0) {
         if (threadIdx.x == 0) hit_mask = 0;
         moe_sync_lds();
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
         unsigned local_mask = 0u;
         for (int h = threadIdx.x; h < nh; h += blockDim.x) {
             const int r = dst[h];
@@ -293,12 +304,30 @@ void launch_moe_combine_impl(const float* parts, const float* weights, const flo
     const bool skip_zero = decoupled_skip_zero_enabled();
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
 #if defined(__HIP_PLATFORM_AMD__)
-    constexpr bool kAllowVec4 = true;
+    namespace w7b = strata::kernels::swift_w7_moe_router_bridge;
+    static_assert(w7b::kScratchBytes == 0 && w7b::kLdsBytes == 0,
+                  "native_moe W7 bridge requires SCR=0 B and 0 B LDS");
+    static_assert(strata::kernels::swift_w11_vec4_moe_combine::kScratchBytes == 0 &&
+                      strata::kernels::swift_w11_vec4_moe_combine::kLdsBytes == 0,
+                  "native_moe W11 vec4 combine requires SCR=0 B and 0 B LDS");
+    static_assert(strata::kernels::swift_w11_deferred_moe_hc_qsa::kScratchBytes == 0 &&
+                      strata::kernels::swift_w11_deferred_moe_hc_qsa::kLdsBytes == 0,
+                  "native_moe W11 deferred combine requires SCR=0 B and 0 B LDS");
+    const bool kAllowVec4 = strata::kernels::swift_w11_vec4_moe_combine::env_enabled();
 #else
     constexpr bool kAllowVec4 = !ZADD;
 #endif
     if (!parts || !weights || !output)
         throw std::invalid_argument("native MoE combine requires non-null parts, weights, and output");
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIPCC__)
+    if constexpr (!ZADD && !GATED) {
+        if (k == w7b::kTopK && n_tok == 1 && shared == nullptr &&
+            w7b::try_launch_moe_down_top8_reduce_w7(parts, weights, output, static_cast<int>(n_embd), cs)) {
+            check_moe_launch();
+            return;
+        }
+    }
+#endif
     constexpr int kMaxGridY = 65535;
     const bool use_vec4 = kAllowVec4 && is_vec4_combine_eligible(parts, shared, output, n_embd, k);
     for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {

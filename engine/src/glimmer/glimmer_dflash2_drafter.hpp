@@ -19,6 +19,9 @@
 #include "glimmer_runtime_engine.hpp"
 
 #include <algorithm>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -103,25 +106,28 @@ class GlimmerDFlash2Drafter final : public runtime::IDFlash2Drafter {
     const size_t h = weights_.hidden_size;
     const size_t m = static_cast<size_t>(actual_k) + 1U;  // [anchor, mask_1..mask_k]
 
+    // Wave s11p37: reuse member scratch buffers across draft_block() calls (zero per-call heap churn).
+    const size_t q_dim_init = static_cast<size_t>(weights_.num_q_heads) * weights_.head_dim;
+    const size_t kv_dim_init = static_cast<size_t>(weights_.num_kv_heads) * weights_.head_dim;
+    thread_local ScratchBuffers scratch_;
+    scratch_.ensure(m, h, q_dim_init, kv_dim_init, weights_.intermediate_size, shared_.vocab_size);
+
     // 1. Project 5-slot target hook features -> [H] context vector via Centered RMSNorm
-    std::vector<float> hook_ctx(h, 0.0f);
+    auto& hook_ctx = scratch_.hook_ctx;
+    std::fill(hook_ctx.begin(), hook_ctx.begin() + static_cast<std::ptrdiff_t>(h), 0.0f);
     const size_t hook_in_dim = static_cast<size_t>(weights_.num_hooks) * h;
     if (hook_features.size() >= hook_in_dim && weights_.hook_proj_w.size() == h * hook_in_dim) {
-      for (size_t r = 0; r < h; ++r) {
-        double acc = 0.0;
-        const float* wrow = weights_.hook_proj_w.data() + r * hook_in_dim;
-        for (size_t c = 0; c < hook_in_dim; ++c) {
-          acc += static_cast<double>(wrow[c]) * static_cast<double>(hook_features[c]);
-        }
-        hook_ctx[r] = static_cast<float>(acc);
-      }
-      std::vector<float> normed(h, 0.0f);
-      cpu::centered_rmsnorm(hook_ctx, weights_.hook_norm_w, normed, GlimmerConfig::kPreNormEps, GlimmerConfig::kBlockNormWeightShift);
-      hook_ctx.swap(normed);
+      matvec_span(weights_.hook_proj_w, hook_features.data(), scratch_.hook_normed.data(), h, hook_in_dim);
+      cpu::centered_rmsnorm(
+          std::span<const float>(scratch_.hook_normed.data(), h),
+          weights_.hook_norm_w,
+          std::span<float>(hook_ctx.data(), h),
+          GlimmerConfig::kPreNormEps, GlimmerConfig::kBlockNormWeightShift);
     }
 
     // 2. Build parallel block [anchor_embed, mask_embed + pos_bias + hook_ctx ...]
-    std::vector<float> seq(m * h, 0.0f);
+    auto& seq = scratch_.seq;
+    std::fill(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(m * h), 0.0f);
     const uint32_t anchor_tok =
         (last_token >= 0 && static_cast<uint32_t>(last_token) < shared_.vocab_size)
             ? static_cast<uint32_t>(last_token)
@@ -144,13 +150,15 @@ class GlimmerDFlash2Drafter final : public runtime::IDFlash2Drafter {
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(weights_.head_dim));
     const size_t i_dim = weights_.intermediate_size;
 
-    std::vector<float> normed(m * h);
-    std::vector<float> q_buf(m * q_dim);
-    std::vector<float> k_buf((m + 1U) * kv_dim);  // m self tokens + 1 hook context slot
-    std::vector<float> v_buf((m + 1U) * kv_dim);
-    std::vector<float> attn_out(m * q_dim);
-    std::vector<float> proj_out(h);
-    std::vector<float> gate(i_dim), up(i_dim), ffn_mid(i_dim);
+    auto& normed = scratch_.normed;
+    auto& q_buf = scratch_.q_buf;
+    auto& k_buf = scratch_.k_buf;
+    auto& v_buf = scratch_.v_buf;
+    auto& attn_out = scratch_.attn_out;
+    auto& proj_out = scratch_.proj_out;
+    auto& gate = scratch_.gate;
+    auto& up = scratch_.up;
+    auto& ffn_mid = scratch_.ffn_mid;
 
     for (const auto& lw : weights_.layers) {
       for (size_t t = 0; t < m; ++t) {
@@ -166,9 +174,10 @@ class GlimmerDFlash2Drafter final : public runtime::IDFlash2Drafter {
       matvec(lw.w_v, hook_ctx.data(), v_buf.data() + m * kv_dim, kv_dim, h);
 
       // Bidirectional GQA self-attention + hook cross-attention
-      std::fill(attn_out.begin(), attn_out.end(), 0.0f);
+      std::fill(attn_out.begin(), attn_out.begin() + static_cast<std::ptrdiff_t>(m * q_dim), 0.0f);
       const size_t total_kv = m + 1U;
-      std::vector<float> scores(total_kv, 0.0f);
+      auto& scores = scratch_.scores;
+      std::fill(scores.begin(), scores.begin() + static_cast<std::ptrdiff_t>(total_kv), 0.0f);
       for (size_t t = 0; t < m; ++t) {
         for (size_t qh = 0; qh < weights_.num_q_heads; ++qh) {
           const size_t kvh = qh / gqa;
@@ -213,8 +222,8 @@ class GlimmerDFlash2Drafter final : public runtime::IDFlash2Drafter {
     }
 
     // 4. Shared target Output RMSNorm (0.0 shift) + Shared target LM Head -> greedy tokens + probs
-    std::vector<float> final_h(h);
-    std::vector<float> logits(shared_.vocab_size);
+    auto& final_h = scratch_.final_h;
+    auto& logits = scratch_.logits;
     out_draft_tokens.reserve(actual_k);
     out_draft_probs.reserve(actual_k);
 
@@ -320,6 +329,28 @@ class GlimmerDFlash2Drafter final : public runtime::IDFlash2Drafter {
                           float* y,
                           size_t rows,
                           size_t cols) noexcept {
+#if defined(__AVX2__) && defined(__FMA__)
+    for (size_t r = 0; r < rows; ++r) {
+      const float* wr = w.data() + r * cols;
+      __m256 acc0 = _mm256_setzero_ps();
+      __m256 acc1 = _mm256_setzero_ps();
+      size_t c = 0;
+      for (; c + 16 <= cols; c += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + c), _mm256_loadu_ps(x + c), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + c + 8), _mm256_loadu_ps(x + c + 8), acc1);
+      }
+      for (; c + 8 <= cols; c += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + c), _mm256_loadu_ps(x + c), acc0);
+      }
+      acc0 = _mm256_add_ps(acc0, acc1);
+      __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1));
+      s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+      s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+      float sum = _mm_cvtss_f32(s);
+      for (; c < cols; ++c) sum += wr[c] * x[c];
+      y[r] = std::isfinite(sum) ? sum : 0.0f;
+    }
+#else
     for (size_t r = 0; r < rows; ++r) {
       double acc = 0.0;
       const float* wr = w.data() + r * cols;
@@ -328,10 +359,49 @@ class GlimmerDFlash2Drafter final : public runtime::IDFlash2Drafter {
       }
       y[r] = std::isfinite(acc) ? static_cast<float>(acc) : 0.0f;
     }
+#endif
   }
+
+  struct ScratchBuffers {
+    std::vector<float> hook_ctx;
+    std::vector<float> hook_normed;
+    std::vector<float> seq;
+    std::vector<float> normed;
+    std::vector<float> q_buf;
+    std::vector<float> k_buf;
+    std::vector<float> v_buf;
+    std::vector<float> attn_out;
+    std::vector<float> proj_out;
+    std::vector<float> gate;
+    std::vector<float> up;
+    std::vector<float> ffn_mid;
+    std::vector<float> scores;
+    std::vector<float> final_h;
+    std::vector<float> logits;
+
+    void ensure(size_t m, size_t h, size_t q_dim, size_t kv_dim, size_t i_dim, size_t vocab) {
+      auto grow = [](std::vector<float>& v, size_t n) { if (v.size() < n) v.resize(n, 0.0f); };
+      grow(hook_ctx, h);
+      grow(hook_normed, h);
+      grow(seq, m * h);
+      grow(normed, m * h);
+      grow(q_buf, m * q_dim);
+      grow(k_buf, (m + 1U) * kv_dim);
+      grow(v_buf, (m + 1U) * kv_dim);
+      grow(attn_out, m * q_dim);
+      grow(proj_out, h);
+      grow(gate, i_dim);
+      grow(up, i_dim);
+      grow(ffn_mid, i_dim);
+      grow(scores, m + 1U);
+      grow(final_h, h);
+      grow(logits, vocab);
+    }
+  };
 
   DFlash2DrafterWeightsF32 weights_;
   SharedTargetEmbeddingViews shared_;
+
 };
 
 }  // namespace strata::glimmer::dflash2

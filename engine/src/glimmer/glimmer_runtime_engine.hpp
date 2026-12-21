@@ -321,22 +321,41 @@ class GlimmerCpuBackend final : public IGlimmerBackend {
     if (seq_len_ >= GlimmerConfig::kMaxContext) return false;
     const uint32_t tok = static_cast<uint32_t>(token_id);
 
-    std::vector<float> hidden(h, 0.0f);
+    // Wave s11p38: reuse hoisted member scratch buffers (eliminates 14 heap allocs/token).
+    auto ensure_zero = [](std::vector<float>& buf, size_t n) {
+      if (buf.size() != n) buf.resize(n);
+      std::fill(buf.begin(), buf.end(), 0.0f);
+    };
+    if (scratch_hidden_.size() != h) scratch_hidden_.resize(h);
+    auto& hidden = scratch_hidden_;
     std::copy_n(weights_.tok_embeddings.data() + static_cast<size_t>(tok) * h, h, hidden.data());
 
-    std::vector<float> x_norm(h, 0.0f);
-    std::vector<float> q_buf(q_dim, 0.0f);
-    std::vector<float> k_buf(kv_dim, 0.0f);
-    std::vector<float> v_buf(kv_dim, 0.0f);
-    std::vector<float> gate_buf(q_dim, 0.0f);
-    std::vector<float> attn_out(q_dim, 0.0f);
-    std::vector<float> o_out(h, 0.0f);
-    std::vector<float> o_norm(h, 0.0f);
-    std::vector<float> ffn_gate(i_dim, 0.0f);
-    std::vector<float> ffn_up(i_dim, 0.0f);
-    std::vector<float> ffn_mid(i_dim, 0.0f);
-    std::vector<float> ffn_down(h, 0.0f);
-    std::vector<float> ffn_norm(h, 0.0f);
+    ensure_zero(scratch_x_norm_, h);
+    ensure_zero(scratch_q_buf_, q_dim);
+    ensure_zero(scratch_k_buf_, kv_dim);
+    ensure_zero(scratch_v_buf_, kv_dim);
+    ensure_zero(scratch_gate_buf_, q_dim);
+    ensure_zero(scratch_attn_out_, q_dim);
+    ensure_zero(scratch_o_out_, h);
+    ensure_zero(scratch_o_norm_, h);
+    ensure_zero(scratch_ffn_gate_, i_dim);
+    ensure_zero(scratch_ffn_up_, i_dim);
+    ensure_zero(scratch_ffn_mid_, i_dim);
+    ensure_zero(scratch_ffn_down_, h);
+    ensure_zero(scratch_ffn_norm_, h);
+    auto& x_norm = scratch_x_norm_;
+    auto& q_buf = scratch_q_buf_;
+    auto& k_buf = scratch_k_buf_;
+    auto& v_buf = scratch_v_buf_;
+    auto& gate_buf = scratch_gate_buf_;
+    auto& attn_out = scratch_attn_out_;
+    auto& o_out = scratch_o_out_;
+    auto& o_norm = scratch_o_norm_;
+    auto& ffn_gate = scratch_ffn_gate_;
+    auto& ffn_up = scratch_ffn_up_;
+    auto& ffn_mid = scratch_ffn_mid_;
+    auto& ffn_down = scratch_ffn_down_;
+    auto& ffn_norm = scratch_ffn_norm_;
 
     const uint32_t next_seq_len = seq_len_ + 1U;
 
@@ -441,6 +460,20 @@ class GlimmerCpuBackend final : public IGlimmerBackend {
   std::vector<std::vector<float>> v_cache_;
   std::vector<float> hook_features_;
   uint32_t seq_len_ = 0U;
+  std::vector<float> scratch_hidden_;
+  std::vector<float> scratch_x_norm_;
+  std::vector<float> scratch_q_buf_;
+  std::vector<float> scratch_k_buf_;
+  std::vector<float> scratch_v_buf_;
+  std::vector<float> scratch_gate_buf_;
+  std::vector<float> scratch_attn_out_;
+  std::vector<float> scratch_o_out_;
+  std::vector<float> scratch_o_norm_;
+  std::vector<float> scratch_ffn_gate_;
+  std::vector<float> scratch_ffn_up_;
+  std::vector<float> scratch_ffn_mid_;
+  std::vector<float> scratch_ffn_down_;
+  std::vector<float> scratch_ffn_norm_;
 };
 
 // ============================================================================
@@ -479,7 +512,11 @@ class GlimmerInferenceEngine {
 
     backend_->reset_kv_cache();
     std::vector<float> logits(vocab_size_, 0.0f);
-    std::vector<float> probs(vocab_size_, 0.0f);
+    // Wave s11p38: hoisted DFlash-2 verify scratch (also removed unused probs alloc).
+    std::vector<int32_t> draft_tokens_scratch;
+    std::vector<float> draft_probs_scratch;
+    std::vector<float> target_probs_flat_scratch;
+    std::vector<std::span<const float>> target_spans_scratch;
 
     // 1. Prefill prompt tokens
     uint32_t pos = 0U;
@@ -532,8 +569,10 @@ class GlimmerInferenceEngine {
         const uint32_t draft_len = std::min<uint32_t>(
             std::min<uint32_t>(rem, DFlash2Config::kMaxDraftTokens), 4U);
         if (draft_len > 0U) {
-          std::vector<int32_t> draft_tokens;
-          std::vector<float> draft_probs;
+          auto& draft_tokens = draft_tokens_scratch;
+          auto& draft_probs = draft_probs_scratch;
+          draft_tokens.clear();
+          draft_probs.clear();
           drafter_->draft_block(next_tok, draft_len, backend_->last_hook_features(),
                                 draft_tokens, draft_probs);
           bool draft_valid = (draft_tokens.size() == draft_len && draft_probs.size() == draft_len);
@@ -545,8 +584,8 @@ class GlimmerInferenceEngine {
           }
           if (draft_valid) {
             const uint32_t base_pos = pos;
-            std::vector<float> target_probs_flat(static_cast<size_t>(draft_len + 1U) * vocab_size_,
-                                                 0.0f);
+            auto& target_probs_flat = target_probs_flat_scratch;
+            target_probs_flat.assign(static_cast<size_t>(draft_len + 1U) * vocab_size_, 0.0f);
             // Verify step 0 (next_tok) + draft_tokens[0..draft_len-1]
             if (!backend_->forward_token(next_tok, pos, logits, lora_stack_, cvec_rt_)) {
               return false;
@@ -576,7 +615,8 @@ class GlimmerInferenceEngine {
               draft_blk.proposal_dists[k].probs[0] = draft_probs[k];
               draft_blk.proposal_dists[k].count = 1U;
             }
-            std::vector<std::span<const float>> target_spans;
+            auto& target_spans = target_spans_scratch;
+            target_spans.clear();
             target_spans.reserve(static_cast<size_t>(draft_blk.draft_len) + 1U);
             for (uint32_t k = 0; k <= draft_blk.draft_len; ++k) {
               target_spans.emplace_back(

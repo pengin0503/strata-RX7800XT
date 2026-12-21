@@ -143,6 +143,7 @@ class RadixPrefixCache {
     size_t pos = 0U;
     NodeId deepest_match = 0U;
     const size_t usable_tokens = usable_pages * cfg_.page_tokens;
+    out.matched_page_ids.reserve(usable_pages);
 
     while (pos < usable_tokens) {
       const uint64_t key = hash_first_page(tokens.subspan(pos, cfg_.page_tokens));
@@ -150,9 +151,11 @@ class RadixPrefixCache {
       if (child_id == kInvalidNode) break;
 
       Node& child = nodes_[child_id];
-      const size_t raw_lcp = strata::common::common_prefix_length(
-          child.edge_tokens.data(), child.edge_tokens.size(),
-          tokens.data() + pos, usable_tokens - pos);
+      // Wave s11p34: first cfg_.page_tokens already verified by find_child_matching_first_page.
+      const size_t skip = std::min<size_t>(cfg_.page_tokens, child.edge_tokens.size());
+      const size_t raw_lcp = skip + strata::common::common_prefix_length(
+          child.edge_tokens.data() + skip, child.edge_tokens.size() - skip,
+          tokens.data() + pos + skip, (usable_tokens - pos) - skip);
       const size_t aligned_lcp = align_down_page(raw_lcp);
       if (aligned_lcp == 0U) break;
 
@@ -548,7 +551,8 @@ class RadixPrefixCache {
 
   [[nodiscard]] bool ensure_page_capacity(size_t needed_pages, InsertResult& res) {
     if (needed_pages > cfg_.max_pages) return false;
-    while (used_pages_ + needed_pages > cfg_.max_pages) {
+    // Wave s11p39: Overflow-safe subtraction check.
+    while (used_pages_ > cfg_.max_pages - needed_pages) {
       const size_t before = used_pages_;
       if (!evict_lru_leaf(&res.freed_page_ids)) {
         return false;
@@ -575,9 +579,19 @@ class RadixPrefixCache {
     if (!free_list_.empty()) {
       id = free_list_.back();
       free_list_.pop_back();
-      nodes_[id] = Node{};
-      nodes_[id].id = id;
-      nodes_[id].alive = true;
+      // Wave s11p38: reset scalar fields and .clear() containers to preserve heap capacity.
+      Node& n = nodes_[id];
+      n.id = id;
+      n.parent = kInvalidNode;
+      n.edge_tokens.clear();
+      n.page_ids.clear();
+      n.children.clear();
+      n.ref_count = 0U;
+      n.last_access_tick = 0ULL;
+      n.lru_prev = kInvalidNode;
+      n.lru_next = kInvalidNode;
+      n.in_lru = false;
+      n.alive = true;
     } else {
       if (nodes_.size() >= cfg_.max_nodes) return kInvalidNode;
       id = static_cast<NodeId>(nodes_.size());

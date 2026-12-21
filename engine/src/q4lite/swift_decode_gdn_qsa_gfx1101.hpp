@@ -22,6 +22,8 @@
 //        associative online-softmax partial merge for (m, l, acc) tuples (0 B LDS, 0 WG barriers
 //        for single-wave heads). Safe against -inf / -FLT_MAX masked slots and large logit offsets.
 
+#include "../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
@@ -44,8 +46,7 @@ inline constexpr float kNegInfSentinel = -FLT_MAX;
 // Opt-in runtime env gate (default 0 / OFF)
 // ---------------------------------------------------------------------------
 inline bool swift_dec_gdn_qsa_w2_enabled() {
-    const char* v = std::getenv("STRATA_SWIFT_DEC_GDN_QSA_W2");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    return strata::rdna3::env_enabled("STRATA_SWIFT_DEC_GDN_QSA_W2", false);
 }
 
 // ---------------------------------------------------------------------------

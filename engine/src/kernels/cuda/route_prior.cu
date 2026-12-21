@@ -36,7 +36,7 @@ static_assert(kRoutePriorLdsBytes <= kGfx1101MaxLdsBytes,
 
 template <int O>
 __device__ __forceinline__ int rp_shfl_xor_i32(int v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     if constexpr (O == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
@@ -49,7 +49,7 @@ __device__ __forceinline__ int rp_shfl_xor_i32(int v) {
 
 template <int O>
 __device__ __forceinline__ float rp_shfl_xor_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     return __int_as_float(rp_shfl_xor_i32<O>(__float_as_int(v)));
 #else
     return __shfl_xor_sync(kWarpFullMask, v, O, 32);
@@ -151,8 +151,11 @@ route_prior_k(const float* __restrict__ logits, const int32_t* __restrict__ res,
     // finite-positive.  Otherwise - a fully degenerate row, or a partially degenerate one where the prior can
     // rank only k < 10 entries - the whole row keeps the router's own top-10 and its weights.
     if (lane < kRoutePriorTopK && sel_n == kRoutePriorTopK && isfinite(sel_sum) && sel_sum > 0.0f) {
+        // Wave s11p34: branchless pure-FP32 kRouterRenormFloor (exact 2^-14 in binary32); zero FP64 on gfx1101.
+        constexpr float kRouterRenormFloorF32 = 6.103515625e-5f;
+        const float denom = fmaxf(sel_sum, kRouterRenormFloorF32);
         id[lane] = sel_id;
-        w[lane] = isfinite(sel_p) ? (sel_p / sel_sum) : 0.0f;
+        w[lane] = isfinite(sel_p) ? (sel_p / denom) : 0.0f;
     }
 }
 

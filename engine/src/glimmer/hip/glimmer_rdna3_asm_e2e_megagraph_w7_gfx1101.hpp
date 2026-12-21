@@ -44,6 +44,8 @@
 #include <queue>
 #include <vector>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #define STRATA_W7_MG_HD __host__ __device__ __forceinline__
@@ -96,9 +98,7 @@ inline constexpr std::array<uint32_t, 4> kSleepBackoffLadder = {1u, 2u, 4u, 8u};
 //   - "0" -> disabled.
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_GLIMMER_ASM_MEGAGRAPH_W7");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_GLIMMER_ASM_MEGAGRAPH_W7", true);
 }
 
 // ============================================================================
@@ -176,7 +176,7 @@ STRATA_W7_MG_D void rdna3_w7_wait_vmcnt0() noexcept {
 /// across all 60 CUs without tearing down the persistent mega-graph.
 STRATA_W7_MG_D void rdna3_w7_buffer_gl0_inv() noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("buffer_gl0_inv" ::: "memory");
+    strata::rdna3::gl0_inv();
 #else
     std::atomic_thread_fence(std::memory_order_acq_rel);
 #endif
@@ -187,7 +187,7 @@ STRATA_W7_MG_D void rdna3_w7_buffer_gl0_inv() noexcept {
 STRATA_W7_MG_D void rdna3_w7_sleep_backoff(uint32_t sleep_units = 1u) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     if (sleep_units <= 1u) {
-        asm volatile("s_sleep 1" ::: "memory");
+        strata::rdna3::sleep_wave();
     } else if (sleep_units <= 2u) {
         asm volatile("s_sleep 2" ::: "memory");
     } else if (sleep_units <= 4u) {

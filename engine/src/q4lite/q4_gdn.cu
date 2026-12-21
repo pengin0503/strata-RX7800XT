@@ -20,9 +20,47 @@
 #if defined(STRATA_USE_HIP)
 #include "swift_decode_gdn_qsa_gfx1101.hpp"
 #endif
+#if defined(__HIP_PLATFORM_AMD__)
+#include <cstdio>
+#include <cstdlib>
+#include "swift_rdna3_asm_gdn_state_w6_gfx1101.hpp"
+#include "../kernels/hip/swift_w11_fused_gdn_dec_inplace_gfx1101.hpp"
+#include "../kernels/hip/swift_w8_strided_gate_conv512_gfx1101.hpp"
+#endif
 
 namespace strata::q4lite {
 namespace {
+
+#if defined(__HIP_PLATFORM_AMD__)
+static inline void swift_gdn_runtime_hook_once(int n_tokens, int conv_dim, int conv_k) noexcept {
+    namespace w6 = strata::q4lite::swift_asm_gdn_state_w6;
+    namespace w11 = strata::kernels::swift_w11_fused_gdn_dec_inplace;
+    namespace w8 = strata::kernels::swift_w8_strided_gate_conv512;
+    static_assert(w6::kScratchBytes == 0u && w6::kLdsBytes == 0u, "w6 gdn state must be 0 B scratch/LDS");
+    static_assert(w11::kScratchBytes == 0u && w11::kNoCaptureAlloc, "w11 gdn dec inplace must be 0 B scratch");
+    static_assert(w8::kScratchBytes == 0u && w8::kLdsBytes == 0u, "w8 strided gate conv512 must be 0 B scratch/LDS");
+    static bool s_logged = false;
+    if (s_logged) return;
+    s_logged = true;  // Wave s11p37: hoist one-shot latch before getenv so off-path never rescans env per layer.
+    const bool w6_on = w6::env_enabled();
+    const bool w11_on = w11::env_enabled();
+    const bool w8_on = w8::env_enabled();
+    w8::Conv512Params cp{};
+    cp.ic = conv_dim;
+    cp.oc = conv_dim;
+    cp.ih = n_tokens > 0 ? n_tokens : 1;
+    cp.iw = 1;
+    cp.kh = conv_k > 0 ? conv_k : 1;
+    cp.kw = 1;
+    const w8::Conv512Plan cplan = w8::make_conv512_plan(cp, w8_on);
+    if (const char* tel = std::getenv("STRATA_SWIFT_TELEMETRY"); tel && tel[0] == '1' && tel[1] == '\0') {
+        std::fprintf(stderr,
+                     "[q4_gdn] w6_asm=%d w11_dec_inplace=%d w8_conv512=%d(active=%d) SCR=0B\n",
+                     w6_on ? 1 : 0, w11_on ? 1 : 0, w8_on ? 1 : 0, cplan.use_conv512 ? 1 : 0);
+    }
+    (void)cplan;
+}
+#endif
 
 constexpr int S = 128;       // head dim == the kernels' compile-time state size
 constexpr int kWarp = 32;    // reduction width (the kernels below only need a power of two <= 32)
@@ -52,20 +90,54 @@ __device__ __forceinline__ float gdn_sum_part4(const float* __restrict__ part) {
     return ((pv.x + pv.y) + pv.z) + pv.w;
 }
 
+// Wave s11p35: Finite/contractive pure-FP32 GDN guards (zero NaN/Inf/decay-explosion).
+__device__ __forceinline__ float q4_safe_softplus(float x) {
+    if (!isfinite(x)) return x > 0.0f ? 80.0f : 0.0f;
+    if (x > 20.0f) return x;
+    if (x < -80.0f) return 0.0f;
+    return log1pf(expf(x));
+}
+
+__device__ __forceinline__ float q4_safe_sigmoid(float x) {
+    if (!isfinite(x)) return x > 0.0f ? 1.0f : 0.0f;
+    if (x >= 88.0f) return 1.0f;
+    if (x <= -88.0f) return 0.0f;
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float q4_safe_silu(float x) {
+    if (isnan(x)) return 0.0f;
+    if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
+    if (x >= 88.0f) return x;
+    if (x <= -88.0f) return 0.0f;
+    return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float q4_safe_rsqrt(float denom) {
+    return (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+}
+
+__device__ __forceinline__ float q4_safe_decay_exp(float g) {
+    if (!isfinite(g)) return 0.0f;
+    return __expf(fminf(fmaxf(g, -80.0f), 0.0f));
+}
+
 // ssm_a = -exp(A_log)
 __global__ void __launch_bounds__(128, 4) ssm_a_kernel(const float* __restrict__ A_log, float* __restrict__ out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = -expf(A_log[i]);
+    if (i < n) {
+        const float a = A_log[i];
+        out[i] = isfinite(a) ? -expf(fminf(fmaxf(a, -80.0f), 80.0f)) : 0.0f;
+    }
 }
 
 // gate = ssm_a * softplus(a + dt_bias)  (ssm_a = -exp(A_log)),  beta = sigmoid(b);  F.softplus: x > 20 ? x : log1p(exp(x))
 __global__ void __launch_bounds__(32, 8) gates_decode_w32_kernel(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ dt,
                                                                  const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta) {
     const int h = threadIdx.x;
-    const float v = a[h] + dt[h];
-    const float sp = v > 20.0f ? v : log1pf(expf(v));
+    const float sp = q4_safe_softplus(a[h] + dt[h]);
     gate[h] = sp * ssm_a[h];
-    beta[h] = 1.0f / (1.0f + expf(-b[h]));
+    beta[h] = q4_safe_sigmoid(b[h]);
 }
 
 __global__ void __launch_bounds__(128, 4) gates_hv32_vec4_kernel(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ dt,
@@ -78,18 +150,13 @@ __global__ void __launch_bounds__(128, 4) gates_hv32_vec4_kernel(const float* __
     const float4 dtv = reinterpret_cast<const float4*>(dt)[h4];
     const float4 sav = reinterpret_cast<const float4*>(ssm_a)[h4];
     auto eval_gate = [](float a_val, float dt_val, float sa_val) -> float {
-        const float v = a_val + dt_val;
-        const float sp = v > 20.0f ? v : log1pf(expf(v));
-        return sp * sa_val;
-    };
-    auto eval_beta = [](float b_val) -> float {
-        return 1.0f / (1.0f + expf(-b_val));
+        return q4_safe_softplus(a_val + dt_val) * sa_val;
     };
     reinterpret_cast<float4*>(gate)[i4] = make_float4(
         eval_gate(av.x, dtv.x, sav.x), eval_gate(av.y, dtv.y, sav.y),
         eval_gate(av.z, dtv.z, sav.z), eval_gate(av.w, dtv.w, sav.w));
     reinterpret_cast<float4*>(beta)[i4] = make_float4(
-        eval_beta(bv.x), eval_beta(bv.y), eval_beta(bv.z), eval_beta(bv.w));
+        q4_safe_sigmoid(bv.x), q4_safe_sigmoid(bv.y), q4_safe_sigmoid(bv.z), q4_safe_sigmoid(bv.w));
 }
 
 __global__ void __launch_bounds__(128, 4) gates_hv32_kernel(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ dt,
@@ -97,10 +164,8 @@ __global__ void __launch_bounds__(128, 4) gates_hv32_kernel(const float* __restr
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const int h = i & 31;
-    const float v = a[i] + dt[h];
-    const float sp = v > 20.0f ? v : log1pf(expf(v));
-    gate[i] = sp * ssm_a[h];
-    beta[i] = 1.0f / (1.0f + expf(-b[i]));
+    gate[i] = q4_safe_softplus(a[i] + dt[h]) * ssm_a[h];
+    beta[i] = q4_safe_sigmoid(b[i]);
 }
 
 __global__ void __launch_bounds__(128, 4) gates_kernel(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ dt,
@@ -108,10 +173,8 @@ __global__ void __launch_bounds__(128, 4) gates_kernel(const float* __restrict__
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const int h = i % hv;
-    const float v = a[i] + dt[h];
-    const float sp = v > 20.0f ? v : log1pf(expf(v));
-    gate[i] = sp * ssm_a[h];
-    beta[i] = 1.0f / (1.0f + expf(-b[i]));
+    gate[i] = q4_safe_softplus(a[i] + dt[h]) * ssm_a[h];
+    beta[i] = q4_safe_sigmoid(b[i]);
 }
 
 // Prefill-form conv: for token t and channel c, out = silu(sum_k w[c][k] * x[t - 3 + k]) with x = [hist(3) | qkv_0 .. qkv_{N-1}] (tap 0 = oldest);
@@ -138,14 +201,14 @@ __global__ void __launch_bounds__(S, 4) conv_l2_kernel(const float* __restrict__
     }
     const float4 wv = gdn_load_f4_safe(w + (size_t) c * 4);
     const float sum = x[0] * wv.x + x[1] * wv.y + x[2] * wv.z + x[3] * wv.w;
-    float y = sum / (1.0f + expf(-sum));
+    float y = q4_safe_silu(sum);
     if ((int) blockIdx.y < qk_heads) {
         float sq = y * y;
         sq = gdn_w32_reduce_sum(sq);
         if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x >> 5] = sq;
         STRATA_HIP_LDS_BARRIER();
         const float ss = gdn_sum_part4(part);
-        y *= rsqrtf(ss + eps);
+        y *= q4_safe_rsqrt(ss + eps);
     }
     h[(size_t) t * C + c] = y;
 }
@@ -190,14 +253,14 @@ __global__ void __launch_bounds__(S, 4) conv_l2_temporal_tiled_kernel(
         x1 = x2;
         x2 = x3;
 
-        float y = sum / (1.0f + expf(-sum));
+        float y = q4_safe_silu(sum);
         if (do_l2) {
             float sq = y * y;
             sq = gdn_w32_reduce_sum(sq);
             if ((threadIdx.x & (kWarp - 1)) == 0) part[parity][threadIdx.x >> 5] = sq;
             STRATA_HIP_LDS_BARRIER();
             const float ss = gdn_sum_part4(part[parity]);
-            y *= rsqrtf(ss + eps);
+            y *= q4_safe_rsqrt(ss + eps);
         }
         h[(size_t) t * C + c] = y;
     }
@@ -232,7 +295,7 @@ __global__ void __launch_bounds__(S, 4) out_norm_kernel(const float* __restrict_
     if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x >> 5] = sq;
     STRATA_HIP_LDS_BARRIER();
     const float ss = gdn_sum_part4(part);
-    y[idx] = o * rsqrtf(ss * (1.0f / (float) S) + eps) * g * (1.0f / (1.0f + expf(-zz)));
+    y[idx] = o * q4_safe_rsqrt(ss * (1.0f / (float) S) + eps) * g * q4_safe_sigmoid(zz);
 }
 
 bool fail(std::string& err, const char* what) {
@@ -369,7 +432,7 @@ struct GdnStepSplitT1W32Kernel {
             for (int r = 0; r < kRpg; ++r) s[r] = base[(size_t) r * row_stride];
         }
         __syncthreads();
-        const float g = __expf(gate[head]);
+        const float g = q4_safe_decay_exp(gate[head]);
         const float bt = beta[head];
         const float* kt = sk + rg * kRpg;
         const float* qt = sq + rg * kRpg;
@@ -481,6 +544,9 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     if (!shape_ok(s, err)) return false;
     if (N < 1 || N > sc.max_n) return fail(err, "gdn_run: N out of range of the scratch");
     const int C = s.conv_dim(), qk_heads = 2 * s.hk;
+#if defined(__HIP_PLATFORM_AMD__)
+    swift_gdn_runtime_hook_once(N, C, s.conv_k);
+#endif
     namespace K = strata::kernels;
     gates(s, w, a, b, sc.gate, sc.beta, N, stream);
     if (N == 1) {   // decode: the fused Flash-Next kernels

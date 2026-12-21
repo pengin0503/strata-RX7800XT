@@ -38,6 +38,8 @@
 #include <span>
 #include <vector>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 #define GLIMMER_W11_HD __host__ __device__
@@ -82,24 +84,12 @@ static_assert(kUsesStaticScratchPtr == 0U, "Static scratch pointer is disallowed
 // ============================================================================
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W11_DFLASH2_FLAT_QSA";
 
-[[nodiscard]] inline bool parse_env_default_on(const char* val) noexcept {
-  if (val == nullptr || val[0] == '\0') {
-    return true;
-  }
-  if (std::strcmp(val, "0") == 0 ||
-      std::strcmp(val, "false") == 0 ||
-      std::strcmp(val, "FALSE") == 0 ||
-      std::strcmp(val, "no") == 0 ||
-      std::strcmp(val, "NO") == 0 ||
-      std::strcmp(val, "off") == 0 ||
-      std::strcmp(val, "OFF") == 0) {
+[[nodiscard]] inline bool w11_dflash2_flat_qsa_enabled() noexcept {
+  if (const char* v = std::getenv(kEnvVar);
+      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
     return false;
   }
-  return true;
-}
-
-[[nodiscard]] inline bool w11_dflash2_flat_qsa_enabled() noexcept {
-  return parse_env_default_on(std::getenv(kEnvVar));
+  return strata::rdna3::env_enabled(kEnvVar, true);
 }
 
 // ============================================================================
@@ -110,50 +100,18 @@ inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W11_DFLASH2_FLAT_QSA";
 [[nodiscard]] GLIMMER_W11_INLINE uint32_t decode_bitfield_u32(
     uint32_t packed, uint32_t bit_offset, uint32_t bit_width) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-  uint32_t result = 0U;
-  asm volatile(
-      "v_bfe_u32 %0, %1, %2, %3\n"
-      : "=v"(result)
-      : "v"(packed), "v"(bit_offset), "v"(bit_width));
-  return result;
+  return strata::rdna3::bfe_u32(packed, bit_offset, bit_width);
 #else
-  const uint32_t offset = bit_offset & 31U;
-  const uint32_t width = bit_width & 31U;
-  if (width == 0U) {
-    return 0U;
-  }
-  if (offset + width >= 32U) {
-    return packed >> offset;
-  }
-  const uint32_t mask = (1U << width) - 1U;
-  return (packed >> offset) & mask;
+  return strata::rdna3::bfe_u32(packed, bit_offset & 31U, bit_width & 31U);
 #endif
 }
 
 [[nodiscard]] GLIMMER_W11_INLINE uint32_t permute_bytes_b32(
     uint32_t src0_hi, uint32_t src1_lo, uint32_t selector) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-  uint32_t result = 0U;
-  asm volatile(
-      "v_perm_b32 %0, %1, %2, %3\n"
-      : "=v"(result)
-      : "v"(src0_hi), "v"(src1_lo), "v"(selector));
-  return result;
+  return strata::rdna3::perm_b32(src0_hi, src1_lo, selector);
 #else
-  uint32_t result = 0U;
-  for (uint32_t i = 0U; i < 4U; ++i) {
-    const uint32_t sel = (selector >> (i * 8U)) & 0xFFU;
-    uint32_t byte_val = 0U;
-    if (sel < 4U) {
-      byte_val = (src1_lo >> (sel * 8U)) & 0xFFU;
-    } else if (sel < 8U) {
-      byte_val = (src0_hi >> ((sel - 4U) * 8U)) & 0xFFU;
-    } else {
-      byte_val = 0U;
-    }
-    result |= (byte_val << (i * 8U));
-  }
-  return result;
+  return strata::rdna3::perm_b32(src0_hi, src1_lo, selector);
 #endif
 }
 
@@ -528,6 +486,8 @@ class ContiguousFlatFlashView {
       uint32_t expected_stride_bytes,
       bool env_enabled = w11_dflash2_flat_qsa_enabled()) noexcept {
     decision_ = FlatViewDecision{};
+    // Wave s11p39: Preserve expected_stride_bytes on fallback so resolve_token_addr never uses 1 B.
+    decision_.stride_bytes = expected_stride_bytes;
 
     if (!env_enabled) {
       decision_.reason = FlatViewFallbackReason::kEnvDisabled;

@@ -8,6 +8,7 @@
 #include "strata/core/format_agnostic_opt.hpp"
 #include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pin_budget.hpp"
+#include "../spec/strata_0236_partial_mtp_budget.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/core/coupled_draft.hpp"
@@ -292,6 +293,18 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     const int64_t max_i64 = (std::numeric_limits<int64_t>::max)();
     const uint64_t room = (base_mib < max_i64) ? static_cast<uint64_t>(max_i64 - base_mib) : 0ull;
     return (extra_mib >= room) ? max_i64 : (base_mib + static_cast<int64_t>(extra_mib));
+}
+
+[[maybe_unused]] inline ::strata::spec::PartialMtpConfig mtp_partial_budget_for_vram(
+    uint64_t total_vram_bytes,
+    uint32_t requested_depth,
+    bool use_anchor_reuse = false) noexcept {
+    const ::strata::spec::PartialMtpConfig cfg =
+        ::strata::spec::plan_partial_mtp_for_vram(total_vram_bytes);
+    const ::strata::spec::PingPongGraphDepthPlan plan =
+        ::strata::spec::PingPongGraphDepthPlan::build(requested_depth, use_anchor_reuse);
+    (void) plan.is_valid();
+    return cfg;
 }
 
 bool MtpDrafter::record_tail() {

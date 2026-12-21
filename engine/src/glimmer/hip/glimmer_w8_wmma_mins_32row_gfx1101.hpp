@@ -28,6 +28,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -87,24 +89,12 @@ static_assert(kUsesStaticScratchPtr == 0U, "Static scratch pointer is forbidden"
 // ============================================================================
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W8_WMMA_MINS_32ROW";
 
-[[nodiscard]] inline bool parse_env_default_on(const char* val) noexcept {
-  if (val == nullptr || val[0] == '\0') {
-    return true;
-  }
-  if (std::strcmp(val, "0") == 0 ||
-      std::strcmp(val, "false") == 0 ||
-      std::strcmp(val, "FALSE") == 0 ||
-      std::strcmp(val, "no") == 0 ||
-      std::strcmp(val, "NO") == 0 ||
-      std::strcmp(val, "off") == 0 ||
-      std::strcmp(val, "OFF") == 0) {
+[[nodiscard]] inline bool w8_wmma_mins_32row_enabled() noexcept {
+  if (const char* v = std::getenv(kEnvVar);
+      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
     return false;
   }
-  return true;
-}
-
-[[nodiscard]] inline bool w8_wmma_mins_32row_enabled() noexcept {
-  return parse_env_default_on(std::getenv(kEnvVar));
+  return strata::rdna3::env_enabled(kEnvVar, true);
 }
 
 // ============================================================================
@@ -133,68 +123,11 @@ inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W8_WMMA_MINS_32ROW";
 // 4. IEEE-754 Binary16 Conversion Helpers (host-exact, zero UB)
 // ============================================================================
 [[nodiscard]] GLIMMER_W8_HD inline uint16_t f32_to_f16_bits(float value) noexcept {
-  uint32_t bits = 0U;
-  std::memcpy(&bits, &value, sizeof(bits));
-  const uint32_t sign = (bits >> 16) & 0x8000U;
-  const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFU) - 127 + 15;
-  uint32_t mant = bits & 0x007FFFFFU;
-
-  if (exp >= 31) {
-    // Overflow / Inf / NaN
-    if (((bits >> 23) & 0xFFU) == 0xFFU && mant != 0U) {
-      return static_cast<uint16_t>(sign | 0x7E00U);
-    }
-    return static_cast<uint16_t>(sign | 0x7C00U);
-  }
-  if (exp <= 0) {
-    if (exp < -10) {
-      return static_cast<uint16_t>(sign);
-    }
-    mant = (mant | 0x00800000U) >> (1 - exp);
-    // Round to nearest even
-    const uint32_t rounded = (mant + 0x00001000U + ((mant >> 13) & 1U)) >> 13;
-    return static_cast<uint16_t>(sign | rounded);
-  }
-  // Round to nearest even
-  const uint32_t round_add = 0x00000FFFU + ((mant >> 13) & 1U);
-  mant += round_add;
-  int32_t out_exp = exp;
-  if (mant & 0x00800000U) {
-    mant = 0U;
-    ++out_exp;
-    if (out_exp >= 31) {
-      return static_cast<uint16_t>(sign | 0x7C00U);
-    }
-  }
-  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(out_exp) << 10) | (mant >> 13));
+  return strata::rdna3::f32_to_f16(value);
 }
 
 [[nodiscard]] GLIMMER_W8_HD inline float f16_bits_to_f32(uint16_t h) noexcept {
-  const uint32_t sign = (static_cast<uint32_t>(h & 0x8000U)) << 16;
-  uint32_t exp = (h >> 10) & 0x1FU;
-  uint32_t mant = h & 0x03FFU;
-  uint32_t out = 0U;
-
-  if (exp == 0U) {
-    if (mant == 0U) {
-      out = sign;
-    } else {
-      exp = 1U;
-      while ((mant & 0x0400U) == 0U) {
-        mant <<= 1;
-        --exp;
-      }
-      mant &= 0x03FFU;
-      out = sign | ((exp + (127U - 15U)) << 23) | (mant << 13);
-    }
-  } else if (exp == 31U) {
-    out = sign | 0x7F800000U | (mant << 13);
-  } else {
-    out = sign | ((exp + (127U - 15U)) << 23) | (mant << 13);
-  }
-  float res = 0.0f;
-  std::memcpy(&res, &out, sizeof(res));
-  return res;
+  return strata::rdna3::f16_to_f32(h);
 }
 
 [[nodiscard]] GLIMMER_W8_HD inline float round_to_f16_f32(float x) noexcept {
@@ -249,10 +182,12 @@ struct WeightKSuperBlock {
       amax = v;
     }
   }
-  const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
-  const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+  const bool valid_amax = std::isfinite(amax) && (amax > 0.0f);
+  const float d = valid_amax ? (amax / 127.0f) : 0.0f;
+  const float inv_d = (valid_amax && d > 0.0f && std::isfinite(d)) ? (1.0f / d) : 0.0f;
   for (int i = 0; i < kSuperBlockSize; ++i) {
-    const long q = std::lround(x256[i] * inv_d);
+    const float scaled = x256[i] * inv_d;
+    const long q = std::isfinite(scaled) ? std::lround(scaled) : 0L;
     const long clamped = std::max(-127L, std::min(127L, q));
     q256_out[i] = static_cast<int8_t>(clamped);
   }
@@ -320,7 +255,8 @@ GLIMMER_W8_INLINE void apply_postloop_mins_wmma_16x16x16(
     const float d1 = src1_cols[out_col].d;
     for (int i = 0; i < 8; ++i) {
       const int out_row = i * 2 + half;
-      c_tile[out_row * c_stride + out_col] -= w_rows[out_row].dmin * d1 * c_frag[i];
+      const float corr = w_rows[out_row].dmin * d1 * c_frag[i];
+      if (isfinite(corr)) c_tile[out_row * c_stride + out_col] -= corr;
     }
   }
 #else
@@ -340,7 +276,8 @@ GLIMMER_W8_INLINE void apply_postloop_mins_wmma_16x16x16(
         const float b_f16 = round_to_f16_f32(src1_cols[n].subblock_sums[k]);
         acc += a_f16[k] * b_f16;
       }
-      c_tile[m * c_stride + n] -= dmin * src1_cols[n].d * acc;
+      const float corr = dmin * src1_cols[n].d * acc;
+      if (std::isfinite(corr)) c_tile[m * c_stride + n] -= corr;
     }
   }
 #endif
@@ -521,7 +458,9 @@ inline void dispatch_q4k5k_wmma_w8(
     stats->selected_row_tile = tile_rows;
   }
 
-  for (int r = 0; r < n_rows; r += tile_rows) {
+  // Wave s11p39: Advance r by actual executed tile width so 32-row tail never skips rows.
+  for (int r = 0; r < n_rows; ) {
+    int step = 16;
     if (!use_w8) {
       matmul_q4k5k_16row_per_subblock_fma(
           out + r * out_stride, out_stride, n_cols, weights + r, q1_cols, src1_cols);
@@ -531,10 +470,12 @@ inline void dispatch_q4k5k_wmma_w8(
     } else if (tile_rows == 32 && (r + 32) <= n_rows) {
       matmul_q4k5k_32row_dual_tile_postloop_wmma(
           out + r * out_stride, out_stride, n_cols, weights + r, q1_cols, src1_cols, stats);
+      step = 32;
     } else {
       matmul_q4k5k_16row_postloop_wmma(
           out + r * out_stride, out_stride, n_cols, weights + r, q1_cols, src1_cols, stats);
     }
+    r += step;
   }
 }
 

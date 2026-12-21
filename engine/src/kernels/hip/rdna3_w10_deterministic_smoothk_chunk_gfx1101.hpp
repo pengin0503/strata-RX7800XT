@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "rdna3_gfx1101_common.hpp"
 #include <vector>
 
 #if defined(__HIPCC__)
@@ -60,9 +61,7 @@ inline constexpr std::size_t kScratchBytes = 0u;
 //   - "0" -> disabled (skips SmoothK centering & log2(e) scale fusion).
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_W10_DETERMINISTIC_SMOOTHK");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_W10_DETERMINISTIC_SMOOTHK", true);
 }
 
 // ============================================================================
@@ -122,33 +121,24 @@ STRATA_W10_DSK_HD uint32_t rdna3_ds_swizzle_xor_b32(uint32_t val) noexcept {
 // sel[23:16], sel[31:24]. Selector >= 8 yields 0x00 or 0xFF (MSB sign fill).
 STRATA_W10_DSK_HD uint32_t rdna3_perm_b32(uint32_t src0, uint32_t src1, uint32_t sel) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    uint32_t out = 0u;
-    asm volatile("v_perm_b32 %0, %1, %2, %3"
-                 : "=v"(out)
-                 : "v"(src0), "v"(src1), "v"(sel));
-    return out;
+    return strata::rdna3::perm_b32(src0, src1, sel);
 #else
-    uint8_t bytes[8] = {
-        static_cast<uint8_t>((src1 >> 0) & 0xFFu),
-        static_cast<uint8_t>((src1 >> 8) & 0xFFu),
-        static_cast<uint8_t>((src1 >> 16) & 0xFFu),
-        static_cast<uint8_t>((src1 >> 24) & 0xFFu),
-        static_cast<uint8_t>((src0 >> 0) & 0xFFu),
-        static_cast<uint8_t>((src0 >> 8) & 0xFFu),
-        static_cast<uint8_t>((src0 >> 16) & 0xFFu),
-        static_cast<uint8_t>((src0 >> 24) & 0xFFu),
-    };
+    if (((sel & 0xF8F8F8F8u) == 0u)) {
+        return strata::rdna3::perm_b32(src0, src1, sel);
+    }
     uint32_t out = 0u;
     for (int i = 0; i < 4; ++i) {
         const uint32_t s = (sel >> (i * 8)) & 0xFFu;
-        uint8_t b = 0u;
-        if (s < 8u) {
-            b = bytes[s];
+        uint32_t b = 0u;
+        if (s < 4u) {
+            b = (src1 >> (s * 8u)) & 0xFFu;
+        } else if (s < 8u) {
+            b = (src0 >> ((s - 4u) * 8u)) & 0xFFu;
         } else {
-            const uint32_t idx = (s >= 0x0Cu) ? 7u : 3u;
-            b = (bytes[idx] & 0x80u) ? 0xFFu : 0x00u;
+            const uint32_t ref = (s >= 0x0Cu) ? src0 : src1;
+            b = (ref & 0x80000000u) ? 0xFFu : 0x00u;
         }
-        out |= (static_cast<uint32_t>(b) << (i * 8));
+        out |= (b << (i * 8));
     }
     return out;
 #endif

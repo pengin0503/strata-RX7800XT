@@ -119,7 +119,8 @@ struct alignas(64) DeviceSamplerParams {
   uint32_t reserved[6]{};
 
   [[nodiscard]] GLIMMER_SAMPLER_HD constexpr bool is_greedy() const noexcept {
-    return temperature <= 1e-6f;
+    // Wave s11p33: NaN temperature fails `temperature > 1e-6f`, safely routing to greedy.
+    return !(temperature > 1e-6f) || !(temperature == temperature);
   }
 };
 
@@ -222,10 +223,11 @@ namespace detail {
 
 [[nodiscard]] GLIMMER_SAMPLER_HD GLIMMER_SAMPLER_INLINE float sanitize_logit(
     float x) noexcept {
+  // Wave s11p33: unified host/device finite sentinel prevents host/device divergence.
 #if defined(__HIPCC__)
   return isfinite(x) ? x : -1.0e30f;
 #else
-  return std::isfinite(x) ? x : -std::numeric_limits<float>::infinity();
+  return std::isfinite(x) ? x : -1.0e30f;
 #endif
 }
 
@@ -265,15 +267,19 @@ inline void apply_repetition_penalty(std::vector<float>& work_logits,
     return;
   }
   const size_t vocab = work_logits.size();
+  const float inv_pen = 1.0f / repeat_penalty;
+  // Wave s11p34: deduplicate recent_tokens so repeated tokens are penalized once, not exponentially.
+  std::vector<int32_t> uniq;
+  uniq.reserve(recent_tokens.size());
   for (int32_t tok : recent_tokens) {
-    if (tok < 0 || static_cast<size_t>(tok) >= vocab) continue;
+    if (tok >= 0 && static_cast<size_t>(tok) < vocab) uniq.push_back(tok);
+  }
+  std::sort(uniq.begin(), uniq.end());
+  uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+  for (int32_t tok : uniq) {
     float& v = work_logits[static_cast<size_t>(tok)];
     if (!std::isfinite(v)) continue;
-    if (v > 0.0f) {
-      v /= repeat_penalty;
-    } else {
-      v *= repeat_penalty;
-    }
+    v = (v > 0.0f) ? (v * inv_pen) : (v * repeat_penalty);
   }
 }
 
@@ -316,13 +322,18 @@ inline void apply_repetition_penalty(std::vector<float>& work_logits,
   const float inv_temp =
       params.is_greedy() ? 1.0f : (1.0f / std::max(params.temperature, 1e-6f));
 
-  // Unnormalized exp probabilities & sum
-  out_candidates.reserve(vocab);
+  // Wave s11p34: pre-prune logits below min_p logit cutoff (when top_p disabled or min_p active)
+  // and skip underflowed scaled < -88.0f before calling std::exp (~1000x fewer exp calls on 262k vocab).
+  const bool has_min_p_cut = std::isfinite(params.min_p) && params.min_p > 0.0f && params.min_p < 1.0f;
+  const float min_p_scaled_cut = has_min_p_cut ? std::log(params.min_p) : -88.0f;
+  const float exp_cutoff = std::max(-88.0f, min_p_scaled_cut - 1e-4f);
+  out_candidates.reserve(std::min<size_t>(vocab, has_min_p_cut ? 256U : 4096U));
   double raw_sum = 0.0;
   for (size_t i = 0; i < vocab; ++i) {
     const float v = eff_logits[i];
     if (!std::isfinite(v)) continue;
     const float scaled = (v - max_logit) * inv_temp;
+    if (scaled < exp_cutoff) continue;
     const float w = std::exp(scaled);
     if (std::isfinite(w) && w > 0.0f) {
       out_candidates.push_back(Candidate{static_cast<int32_t>(i), v, w});
@@ -679,8 +690,10 @@ struct alignas(16) TileReductionState {
   uint32_t pad;
 };
 
+// Wave s11p34: P0 fix — reduce full online (max, sum_exp) per thread without dropping grid-stride elements,
+// plus greedy fast-path that skips all expf() and sum shuffles.
 __device__ __forceinline__ TileReductionState wave32_reduce_argmax_sumexp(
-    float val, int32_t idx, float temp_inv) noexcept {
+    float val, float local_sum, int32_t idx, float temp_inv, bool is_greedy) noexcept {
   float local_max = val;
   int32_t local_idx = idx;
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -692,12 +705,17 @@ __device__ __forceinline__ TileReductionState wave32_reduce_argmax_sumexp(
     }
   }
   const float wave_max = __shfl(local_max, 0, 32);
-  const float e = (val > -1.0e29f) ? expf((val - wave_max) * temp_inv) : 0.0f;
-  float sum_e = e;
+  const int32_t wave_idx = __shfl(local_idx, 0, 32);
+  if (is_greedy) {
+    return TileReductionState{wave_max, 1.0f, wave_idx, 0U};
+  }
+  float sum_e = (val > -1.0e29f && local_sum > 0.0f)
+                    ? (local_sum * expf((val - wave_max) * temp_inv))
+                    : 0.0f;
   for (int offset = 16; offset > 0; offset >>= 1) {
     sum_e += __shfl_down(sum_e, offset, 32);
   }
-  return TileReductionState{wave_max, sum_e, __shfl(local_idx, 0, 32), 0U};
+  return TileReductionState{wave_max, sum_e, wave_idx, 0U};
 }
 
 // Stage 1: Reduce each vocab tile (256 threads = 8 Wave32s) into partial max/sumexp.
@@ -712,20 +730,28 @@ __global__ void glimmer_sampler_stage1_wave32_kernel(
   const uint32_t tid = threadIdx.x;
   const uint32_t bid = blockIdx.x;
   const uint32_t gidx = bid * kBlockThreads + tid;
-  const float temp_inv = params.is_greedy() ? 1.0f : (1.0f / fmaxf(params.temperature, 1e-6f));
+  const bool greedy = params.is_greedy();
+  const float temp_inv = greedy ? 1.0f : (1.0f / fmaxf(params.temperature, 1e-6f));
 
   float local_max = -1.0e30f;
+  float local_sum = 0.0f;
   int32_t local_idx = 0;
   for (uint32_t i = gidx; i < params.vocab_size; i += gridDim.x * kBlockThreads) {
     const float v = detail::sanitize_logit(logits[i]);
     if (v > local_max) {
+      if (!greedy && local_max > -1.0e29f) {
+        local_sum *= expf((local_max - v) * temp_inv);
+      }
       local_max = v;
       local_idx = static_cast<int32_t>(i);
+      if (!greedy && v > -1.0e29f) local_sum += 1.0f;
+    } else if (!greedy && v > -1.0e29f) {
+      local_sum += expf((v - local_max) * temp_inv);
     }
   }
 
   const TileReductionState wave_res =
-      wave32_reduce_argmax_sumexp(local_max, local_idx, temp_inv);
+      wave32_reduce_argmax_sumexp(local_max, local_sum, local_idx, temp_inv, greedy);
   const uint32_t lane = tid & 31U;
   const uint32_t wave_id = tid >> 5U;
   if (lane == 0U) smem[wave_id] = wave_res;
@@ -812,20 +838,59 @@ __global__ void glimmer_sampler_stage2_wave32_kernel(
   }
   g_sum = __shfl(g_sum, 0, 32);
 
-  if (lane == 0U) {
-    const float u = Philox4x32::uniform_open01(params.seed, params.step_counter, 0U, 0U);
-    float target = u * g_sum;
-    int32_t picked = g_idx;
-    for (uint32_t i = 0U; i < params.vocab_size; ++i) {
-      const float v = detail::sanitize_logit(logits[i]);
-      if (v <= -1.0e29f) continue;
-      target -= expf((v - g_max) * temp_inv);
-      if (target <= 0.0f) {
-        picked = static_cast<int32_t>(i);
-        break;
-      }
+  // Wave s11p37: guard null/zero partials + Wave32 all-lane coalesced Hillis-Steele scan (32x fewer serial steps).
+  const bool invalid_stage1 = (num_partials == 0U || partials == nullptr || !(g_sum > 0.0f) || g_max <= -1.0e29f);
+  if (invalid_stage1) {
+    if (lane == 0U) {
+      out_result->accepted_tokens[0] = g_idx;
+      out_result->accepted_count = 1U;
+      out_result->bonus_emitted = 0U;
     }
-    out_result->accepted_tokens[0] = picked;
+    return;
+  }
+
+  const float u = Philox4x32::uniform_open01(params.seed, params.step_counter, 0U, 0U);
+  const float target = u * g_sum;
+  float running_sum = 0.0f;
+  int32_t picked = g_idx;
+  int32_t last_valid = g_idx;
+  bool found = false;
+
+  for (uint32_t base = 0U; base < params.vocab_size; base += kWaveSizeGfx1101) {
+    const uint32_t idx = base + lane;
+    const float v = (idx < params.vocab_size) ? detail::sanitize_logit(logits[idx]) : -1.0e30f;
+    float w = 0.0f;
+    if (v > -1.0e29f) {
+      const float scaled = (v - g_max) * temp_inv;
+      if (scaled >= -88.0f) w = expf(scaled);
+    }
+
+    float prefix = w;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const float n = __shfl_up(prefix, offset, 32);
+      if (lane >= static_cast<uint32_t>(offset)) prefix += n;
+    }
+
+    const unsigned long long valid_mask = __ballot(w > 0.0f && idx < params.vocab_size);
+    if (valid_mask != 0ULL) {
+      const uint32_t hi_lane = 63U - static_cast<uint32_t>(__clzll(valid_mask));
+      last_valid = static_cast<int32_t>(base + hi_lane);
+    }
+
+    const bool hit = (w > 0.0f) && (idx < params.vocab_size) && ((running_sum + prefix) >= target);
+    const unsigned long long hit_mask = __ballot(hit);
+    if (hit_mask != 0ULL) {
+      const uint32_t win_lane = static_cast<uint32_t>(__ffsll(hit_mask) - 1);
+      picked = static_cast<int32_t>(base + win_lane);
+      found = true;
+      break;
+    }
+    running_sum += __shfl(prefix, 31, 32);
+  }
+
+  if (lane == 0U) {
+    out_result->accepted_tokens[0] = found ? picked : last_valid;
     out_result->accepted_count = 1U;
     out_result->bonus_emitted = 0U;
   }

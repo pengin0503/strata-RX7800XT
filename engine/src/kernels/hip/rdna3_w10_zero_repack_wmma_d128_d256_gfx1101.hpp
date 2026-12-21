@@ -35,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "rdna3_gfx1101_common.hpp"
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -70,11 +71,7 @@ inline constexpr int kScratchBytes = 0;
 //   - "0" -> disabled.
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_W10_ZERO_REPACK_WMMA_D128_256");
-    if (v == nullptr || v[0] == '\0') {
-        return true;
-    }
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_W10_ZERO_REPACK_WMMA_D128_256", true);
 }
 
 // ============================================================================
@@ -92,107 +89,17 @@ STRATA_W10_ZR_HD uint32_t rdna3_v_perm_b32(
     uint32_t src0,
     uint32_t src1,
     uint32_t sel) noexcept {
-    uint32_t out = 0u;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("v_perm_b32 %0, %1, %2, %3"
-                 : "=v"(out)
-                 : "v"(src0), "v"(src1), "v"(sel));
-#else
-    const uint64_t combined =
-        (static_cast<uint64_t>(src0) << 32u) | static_cast<uint64_t>(src1);
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        const uint32_t code = (sel >> (i * 8u)) & 0xFFu;
-        uint32_t byte_val = 0u;
-        if (code == 0x0Cu) {
-            byte_val = 0x00u;
-        } else if (code == 0x0Du) {
-            byte_val = 0xFFu;
-        } else if (code < 8u) {
-            byte_val = static_cast<uint32_t>((combined >> (code * 8u)) & 0xFFu);
-        } else {
-            // Mirror hardware MSB-sign-extension fill for selector >= 8 (except 0x0C/0x0D).
-            const uint32_t ref_idx = (code < 12u) ? (code - 4u) : 7u;
-            const uint32_t ref_byte =
-                static_cast<uint32_t>((combined >> (ref_idx * 8u)) & 0xFFu);
-            byte_val = (ref_byte & 0x80u) ? 0xFFu : 0x00u;
-        }
-        out |= (byte_val << (i * 8u));
-    }
-#endif
-    return out;
+    return strata::rdna3::perm_b32(src0, src1, sel);
 }
 
 /// Software IEEE-754 binary16 (FP16) -> FP32 conversion for host fallback.
 STRATA_W10_ZR_HD float f16_bits_to_f32(uint16_t h) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(h >> 15u) << 31u;
-    const uint32_t exp = static_cast<uint32_t>((h >> 10u) & 0x1Fu);
-    const uint32_t mant = static_cast<uint32_t>(h & 0x03FFu);
-    uint32_t bits = 0u;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            bits = sign;
-        } else {
-            // Subnormal FP16 -> normalized FP32
-            uint32_t m = mant;
-            int32_t e = -14;
-            while ((m & 0x0400u) == 0u) {
-                m <<= 1u;
-                --e;
-            }
-            m &= 0x03FFu;
-            bits = sign | (static_cast<uint32_t>(e + 127) << 23u) | (m << 13u);
-        }
-    } else if (exp == 31u) {
-        bits = sign | 0x7F800000u | (mant << 13u);
-    } else {
-        bits = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
+    return strata::rdna3::f16_to_f32(h);
 }
 
 /// Software IEEE-754 FP32 -> binary16 (FP16) round-to-nearest-even conversion.
 STRATA_W10_ZR_HD uint16_t f32_to_f16_bits(float f) noexcept {
-    uint32_t bits = 0u;
-    std::memcpy(&bits, &f, sizeof(bits));
-    const uint32_t sign = (bits >> 16u) & 0x8000u;
-    const int32_t exp = static_cast<int32_t>((bits >> 23u) & 0xFFu) - 127 + 15;
-    uint32_t mant = bits & 0x007FFFFFu;
-
-    if (((bits >> 23u) & 0xFFu) == 0xFFu) {
-        // Inf or NaN
-        return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
-    }
-    if (exp <= 0) {
-        if (exp < -10) {
-            return static_cast<uint16_t>(sign);
-        }
-        mant = (mant | 0x00800000u) >> static_cast<uint32_t>(1 - exp);
-        if ((mant & 0x00001000u) != 0u) {
-            mant += 0x00002000u;
-        }
-        return static_cast<uint16_t>(sign | (mant >> 13u));
-    }
-    if (exp >= 31) {
-        return static_cast<uint16_t>(sign | 0x7C00u);
-    }
-    // Round to nearest, ties to even
-    const uint32_t round_bit = 0x00001000u;
-    const uint32_t sticky = mant & 0x00000FFFu;
-    const uint32_t lsb = (mant >> 13u) & 1u;
-    if ((mant & round_bit) != 0u && (sticky != 0u || lsb != 0u)) {
-        mant += round_bit;
-        if ((mant & 0x00800000u) != 0u) {
-            mant = 0u;
-            const int32_t new_exp = exp + 1;
-            if (new_exp >= 31) {
-                return static_cast<uint16_t>(sign | 0x7C00u);
-            }
-            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(new_exp) << 10u));
-        }
-    }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u));
+    return strata::rdna3::f32_to_f16(f);
 }
 
 /// RDNA3 Wave32 16x16x16 FP16->FP32 WMMA tile multiply-accumulate:

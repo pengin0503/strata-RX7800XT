@@ -106,7 +106,9 @@ __device__ __forceinline__ float warp_sum8(const float (&a)[8], int lane) {
     d += strata::core::wave32_shfl_xor_f32_sum<2>(d);
     return d + strata::core::wave32_shfl_xor_f32_sum<1>(d);
 }
-__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigmoidf_(float x) {
+    return isfinite(x) ? (1.0f / (1.0f + __expf(-fminf(fmaxf(x, -88.0f), 88.0f)))) : (x > 0.0f ? 1.0f : 0.0f);
+}
 
 // 8 bf16 packed in a uint4, unpacked to two float4 once when reused across tokens.
 struct Bf16x8 { float4 a, b; };

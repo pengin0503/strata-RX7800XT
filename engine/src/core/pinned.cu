@@ -8,6 +8,9 @@
 #if defined(STRATA_USE_HIP) && defined(__linux__)   // kfd_quiet NOREG scope: Linux HIP only, every other build keeps its old text
 #include "strata/core/kfd_quiet.hpp"   // NOREG: the arena's mode and its lock (the Radeon 780M class, Linux HIP)
 #endif
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../prefill/swift_longctx_sdma_trim_w4_gfx1101.hpp"
+#endif
 #include <cstddef>
 
 #include <cuda_runtime.h>
@@ -588,6 +591,28 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     }
     registered_bytes = total;
     registered_slices = (int) pin_ranges.size();
+#if defined(__HIP_PLATFORM_AMD__)
+    if (strata::prefill::swift_longctx_w4::swift_longctx_w4_env_enabled() && !pin_ranges.empty()) {
+        namespace w4 = strata::prefill::swift_longctx_w4;
+        std::vector<uint32_t> page_ids;
+        const size_t sample_n = std::min<size_t>(pin_ranges.size(), 64u);
+        page_ids.reserve(sample_n);
+        for (size_t i = 0; i < sample_n; ++i) {
+            page_ids.push_back(static_cast<uint32_t>(pin_ranges[i].first / kPage));
+        }
+        const w4::CoalesceResult cr = w4::coalesce_sdma_page_spans(page_ids, w4::kDefaultMaxSpanPages, 1u);
+        static std::atomic<bool> w4_logged{false};
+        if (!w4_logged.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "strata: [swift_longctx_w4][pinned] coalesced=%zu/%zu descriptors "
+                         "(cap=%lld MiB, min_headroom=%lld MiB, ring_slots=%zu)\n",
+                         cr.coalesced_descriptors, cr.raw_descriptors,
+                         static_cast<long long>(w4::kDisplaySafeCapMiB),
+                         static_cast<long long>(w4::kMinFreeHeadroomMiB),
+                         w4::kSdmaRingSlots);
+        }
+    }
+#endif
     // the holes stay resident through the working-set lock, as the sliced fallback does for its tail
     locked_ranges.reserve(pin_ranges.size() + 1);
     uint64_t cur = 0, hole_bytes = 0;

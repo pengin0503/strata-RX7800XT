@@ -42,6 +42,11 @@ import subprocess
 import sys
 from typing import Any, Mapping, Sequence
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+import rx7800xt_ab_orchestrator_common as _common
+
 SCHEMA_VERSION: str = "1.0"
 SESSION_TAG: str = "session11_part19"
 TARGET_GPU: str = "gfx1101"
@@ -100,13 +105,7 @@ _RE_FORBIDDEN_ISA: dict[str, re.Pattern[str]] = {
 }
 
 
-class InvariantViolationError(ValueError):
-    """Raised when a locked RX 7800 XT measurement invariant is violated."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
+InvariantViolationError = _common.InvariantViolationError
 
 
 @dataclass(frozen=True)
@@ -248,24 +247,10 @@ AB_ARMS: tuple[AbArmSpec, ...] = (
 )
 
 
-@dataclass
-class ScrAuditResult:
-    ok: bool
-    source: str
-    kernels_checked: int = 0
-    max_scratch_bytes: int = 0
-    offenders: list[dict[str, Any]] = field(default_factory=list)
-    error: str | None = None
+ScrAuditResult = _common.ScrAuditResult
 
 
-@dataclass
-class AsmDisasmAuditResult:
-    ok: bool
-    source: str
-    counts: dict[str, int] = field(default_factory=dict)
-    missing_mnemonics: list[str] = field(default_factory=list)
-    forbidden_hits: dict[str, int] = field(default_factory=dict)
-    error: str | None = None
+AsmDisasmAuditResult = _common.AsmDisasmAuditResult
 
 
 @dataclass
@@ -307,173 +292,42 @@ class ArmPlanResult:
 
 def select_arms(engine: str) -> list[AbArmSpec]:
     """Filter A/B arms by engine ('swift', 'glimmer', or 'all')."""
-    norm = engine.strip().lower()
-    if norm == "mix" or "strata-mix" in norm:
-        raise InvariantViolationError(
-            "FORBIDDEN_ENGINE_MIX",
-            "Engine 'mix' / 'strata-mix' is explicitly excluded from Session 11 Part 19.",
-        )
-    if norm not in ("swift", "glimmer", "all"):
-        raise InvariantViolationError(
-            "INVALID_ENGINE",
-            f"Unsupported engine '{engine}'. Expected one of: swift, glimmer, all.",
-        )
-    if norm == "all":
-        return list(AB_ARMS)
-    return [arm for arm in AB_ARMS if arm.engine == norm]
+    return _common.select_arms_for_pool(engine, AB_ARMS, part_label="Session 11 Part 19", check_strata_mix=True)
 
 
-def assert_no_mix_references(arms: Sequence[AbArmSpec], cmds: Sequence[Sequence[str]] = ()) -> None:
+def assert_no_mix_references(arms: Sequence[Any], cmds: Sequence[Sequence[str]] = ()) -> None:
     """Guarantee ZERO mix / strata-mix targets appear in arm specs or generated commands."""
-    for arm in arms:
-        if arm.engine not in ALLOWED_ENGINES:
-            raise InvariantViolationError(
-                "FORBIDDEN_ENGINE_MIX",
-                f"Arm '{arm.arm_id}' has disallowed engine '{arm.engine}'.",
-            )
-        toggle_text = " ".join(var for var, _, _ in arm.env_toggles)
-        combined = f"{arm.arm_id} {toggle_text} {arm.description}".lower()
-        for tok in FORBIDDEN_PATH_TOKENS:
-            if tok.lower() in combined:
-                raise InvariantViolationError(
-                    "FORBIDDEN_PATH_MIX",
-                    f"Arm '{arm.arm_id}' references forbidden mix token '{tok}'.",
-                )
-    for cmd in cmds:
-        joined = " ".join(cmd).lower()
-        for tok in FORBIDDEN_PATH_TOKENS:
-            if tok.lower() in joined:
-                raise InvariantViolationError(
-                    "FORBIDDEN_PATH_MIX",
-                    f"Command references forbidden mix token '{tok}': {joined}",
-                )
-
-
-def enforce_locked_env(
-    base_env: Mapping[str, str],
-    arm_overrides: Mapping[str, str],
-) -> dict[str, str]:
-    """Validate locked invariants (STRATA_KV_FP8=0, STRATA_HC_Q8=0, GPU_MAX_HW_QUEUES unset)."""
-    env = dict(base_env)
-    for forbidden in FORBIDDEN_ENV_VARS:
-        if forbidden in env and str(env[forbidden]).strip() != "":
-            raise InvariantViolationError(
-                f"FORBIDDEN_ENV_{forbidden}",
-                f"Locked invariant violated: {forbidden}={env[forbidden]!r} must be unset.",
-            )
-        if forbidden in arm_overrides and str(arm_overrides[forbidden]).strip() != "":
-            raise InvariantViolationError(
-                f"FORBIDDEN_ENV_{forbidden}",
-                f"Arm attempts to set forbidden env var {forbidden}={arm_overrides[forbidden]!r}.",
-            )
-    for key, required_val in LOCKED_ENV_INVARIANTS.items():
-        if key in env and str(env[key]).strip() != required_val:
-            raise InvariantViolationError(
-                f"INVARIANT_{key}",
-                f"Locked invariant violated: {key}={env[key]!r} (required {required_val!r}).",
-            )
-        env[key] = required_val
-    for var, val in arm_overrides.items():
-        if var in LOCKED_ENV_INVARIANTS and str(val) != LOCKED_ENV_INVARIANTS[var]:
-            raise InvariantViolationError(
-                f"INVARIANT_{var}",
-                f"Arm attempts to override locked invariant {var}={val!r}.",
-            )
-        env[var] = str(val)
-    return env
-
-
-def read_vmstat_swap(vmstat_path: str | Path = "/proc/vmstat") -> tuple[int, int]:
-    """Read (pswpin, pswpout) counters from /proc/vmstat."""
-    path = Path(vmstat_path)
-    text = path.read_text(encoding="utf-8")
-    values: dict[str, int] = {}
-    for match in _RE_VMSTAT_LINE.finditer(text):
-        values[match.group(1)] = int(match.group(2))
-    if "pswpin" not in values or "pswpout" not in values:
-        raise InvariantViolationError(
-            "VMSTAT_PARSE_ERROR",
-            f"Could not find pswpin/pswpout in {path}.",
-        )
-    return values["pswpin"], values["pswpout"]
-
-
-def check_swap_delta(
-    before: tuple[int, int],
-    after: tuple[int, int],
-) -> tuple[int, int]:
-    """Compute SWAP_DELTA=(in_delta, out_delta) and hard-fail unless (0, 0)."""
-    delta = (after[0] - before[0], after[1] - before[1])
-    if delta != (0, 0):
-        raise InvariantViolationError(
-            "SWAP_DELTA_NONZERO",
-            f"Locked invariant violated: SWAP_DELTA={delta} (required (0, 0)).",
-        )
-    return delta
-
-
-def hash_token_ids(token_ids: Sequence[int]) -> str:
-    """Compute deterministic SHA-256 hash of a greedy token ID sequence."""
-    payload = json.dumps([int(t) for t in token_ids], separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
-def verify_token_hash_parity(
-    control_hash: str,
-    candidate_hash: str,
-    arm_id: str,
-) -> bool:
-    """Hard-fail if greedy token ID SHA-256 hashes differ between A and B arms."""
-    if not control_hash or not candidate_hash:
-        raise InvariantViolationError(
-            "TOKEN_HASH_MISSING",
-            f"Arm '{arm_id}' missing greedy token ID hash.",
-        )
-    if control_hash != candidate_hash:
-        raise InvariantViolationError(
-            "TOKEN_HASH_MISMATCH",
-            f"Arm '{arm_id}' greedy token ID hash mismatch: control={control_hash} != candidate={candidate_hash}.",
-        )
-    return True
-
-
-def parse_llvm_readelf_notes_scr(notes_text: str, source: str = "llvm-readelf --notes") -> ScrAuditResult:
-    """Parse llvm-readelf --notes output and enforce SCR == 0 B for every kernel."""
-    current_kernel = "<unknown>"
-    kernels_checked = 0
-    max_scratch = 0
-    offenders: list[dict[str, Any]] = []
-
-    for raw_line in notes_text.splitlines():
-        line = raw_line.strip()
-        kmatch = _RE_KERNEL_NAME.search(line)
-        if kmatch:
-            current_kernel = kmatch.group(1)
-        smatch = _RE_SCRATCH_KV.search(line)
-        if smatch:
-            scr_bytes = int(smatch.group(1))
-            kernels_checked += 1
-            if scr_bytes > max_scratch:
-                max_scratch = scr_bytes
-            if scr_bytes > 0:
-                offenders.append({"kernel": current_kernel, "scratch_bytes": scr_bytes})
-
-    ok = len(offenders) == 0
-    error = None
-    if offenders:
-        first = offenders[0]
-        error = (
-            f"SCR>0 detected in {len(offenders)} kernel(s); "
-            f"first={first['kernel']} ({first['scratch_bytes']} B)."
-        )
-    return ScrAuditResult(
-        ok=ok,
-        source=source,
-        kernels_checked=kernels_checked,
-        max_scratch_bytes=max_scratch,
-        offenders=offenders,
-        error=error,
+    _common.assert_no_mix_references(
+        arms,
+        cmds,
+        allowed_engines=ALLOWED_ENGINES,
+        forbidden_path_tokens=FORBIDDEN_PATH_TOKENS,
     )
+
+
+def enforce_locked_env(base_env: Mapping[str, str], arm_overrides: Mapping[str, str]) -> dict[str, str]:
+    """Validate locked invariants (STRATA_KV_FP8=0, STRATA_HC_Q8=0, GPU_MAX_HW_QUEUES unset)."""
+    return _common.enforce_locked_env(
+        base_env,
+        arm_overrides,
+        forbidden_env_vars=FORBIDDEN_ENV_VARS,
+        locked_env_invariants=LOCKED_ENV_INVARIANTS,
+    )
+
+
+read_vmstat_swap = _common.read_vmstat_swap
+
+
+check_swap_delta = _common.check_swap_delta
+
+
+hash_token_ids = _common.hash_token_ids
+
+
+verify_token_hash_parity = _common.verify_token_hash_parity
+
+
+parse_llvm_readelf_notes_scr = _common.parse_llvm_readelf_notes_scr
 
 
 def audit_rdna3_asm_disasm(
@@ -482,104 +336,19 @@ def audit_rdna3_asm_disasm(
     source: str = "rdna3_disasm",
     required_mnemonics: Sequence[str] = REQUIRED_RDNA3_ISA_TOKENS,
 ) -> AsmDisasmAuditResult:
-    """Audit gfx1101 disassembly for real RDNA3 inline-ASM emission and reject v_dot4_i32_i8.
-
-    Checks for:
-      - Required RDNA3 ISA tokens:
-        v_dual_, v_dot4_i32_iu8, v_dot2_f32_bf16, v_wmma_, v_pk_fma_f16, v_add_f32_dpp
-      - Forbidden ISA token (rejected on any hit):
-        v_dot4_i32_i8
-    """
-    counts: dict[str, int] = {}
-    missing: list[str] = []
-    for tok in required_mnemonics:
-        pat = _RE_REQUIRED_ISA.get(tok)
-        if pat is None:
-            pat = re.compile(
-                rf"\b{re.escape(tok)}" if tok.endswith("_") else rf"\b{re.escape(tok)}\b",
-                re.IGNORECASE,
-            )
-        hit_count = len(pat.findall(disasm_text))
-        counts[tok] = hit_count
-        if hit_count == 0:
-            missing.append(tok)
-
-    forbidden_hits: dict[str, int] = {}
-    for tok, pat in _RE_FORBIDDEN_ISA.items():
-        hit_count = len(pat.findall(disasm_text))
-        if hit_count > 0:
-            forbidden_hits[tok] = hit_count
-
-    errors: list[str] = []
-    if forbidden_hits:
-        joined_forb = ", ".join(f"{k} (x{v})" for k, v in forbidden_hits.items())
-        errors.append(f"Forbidden RDNA3 ISA instruction(s) detected: {joined_forb}.")
-    if missing:
-        errors.append(f"Missing required RDNA3 ISA mnemonic(s): {', '.join(missing)}.")
-
-    ok = not forbidden_hits and not missing
-    return AsmDisasmAuditResult(
-        ok=ok,
+    """Audit gfx1101 disassembly for required RDNA3 inline-ASM tokens and reject forbidden ones."""
+    return _common.audit_rdna3_asm_disasm(
+        disasm_text,
         source=source,
-        counts=counts,
-        missing_mnemonics=missing,
-        forbidden_hits=forbidden_hits,
-        error=" ".join(errors) if errors else None,
+        required_mnemonics=required_mnemonics,
+        forbidden_mnemonics=FORBIDDEN_RDNA3_ISA_TOKENS,
     )
 
 
-def run_llvm_readelf_scr_audit(elf_path: str | Path) -> ScrAuditResult:
-    """Run `llvm-readelf --notes <elf_path>` and enforce SCR == 0 B."""
-    path = Path(elf_path)
-    if not path.is_file():
-        return ScrAuditResult(
-            ok=False,
-            source=str(path),
-            error=f"ELF binary not found: {path}",
-        )
-    readelf = shutil.which("llvm-readelf")
-    if readelf is None:
-        return ScrAuditResult(
-            ok=False,
-            source=str(path),
-            error="llvm-readelf not found in PATH.",
-        )
-    proc = subprocess.run(
-        [readelf, "--notes", str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    if proc.returncode != 0:
-        return ScrAuditResult(
-            ok=False,
-            source=str(path),
-            error=f"llvm-readelf failed (rc={proc.returncode}): {proc.stderr.strip()}",
-        )
-    return parse_llvm_readelf_notes_scr(proc.stdout, source=str(path))
+run_llvm_readelf_scr_audit = _common.run_llvm_readelf_scr_audit
 
 
-def compute_delta(
-    reference_tok_s: float | None,
-    candidate_tok_s: float | None,
-    reference_ms: float | None = None,
-    candidate_ms: float | None = None,
-) -> dict[str, float | None]:
-    """Compute exact tok/s and ms deltas against a reference without fabricating values."""
-    d_tps: float | None = None
-    d_pct: float | None = None
-    d_ms: float | None = None
-    if reference_tok_s is not None and candidate_tok_s is not None and reference_tok_s > 0.0:
-        d_tps = round(candidate_tok_s - reference_tok_s, 4)
-        d_pct = round((candidate_tok_s - reference_tok_s) / reference_tok_s * 100.0, 2)
-    if reference_ms is not None and candidate_ms is not None:
-        d_ms = round(candidate_ms - reference_ms, 4)
-    return {
-        "delta_tok_s": d_tps,
-        "delta_pct": d_pct,
-        "delta_ms": d_ms,
-    }
+compute_delta = _common.compute_delta
 
 
 def build_arm_command(
@@ -594,34 +363,17 @@ def build_arm_command(
     prompt_file: str,
 ) -> list[str]:
     """Construct the exact command line for an arm (Swift or Glimmer only)."""
-    if arm.engine == "swift":
-        return [
-            swift_bin,
-            "--model",
-            swift_model,
-            "--tokens-file",
-            prompt_file,
-            "--ctx",
-            str(arm.default_context),
-        ]
-    if arm.engine == "glimmer":
-        cmd = [
-            glimmer_bin,
-            "--model",
-            glimmer_model,
-            "--drafter",
-            glimmer_drafter,
-            "--prompt",
-            prompt_file,
-            "--ctx",
-            str(arm.default_context),
-        ]
-        if arm.arm_id in ("glimmer_asm_global_q8_w5", "glimmer_asm_lmhead_lora_w5"):
-            cmd.extend(["--lora", glimmer_lora])
-        return cmd
-    raise InvariantViolationError(
-        "FORBIDDEN_ENGINE_MIX",
-        f"Unsupported engine '{arm.engine}' for arm '{arm.arm_id}'.",
+    return _common.build_arm_command(
+        arm.engine,
+        default_context=arm.default_context,
+        include_lora=(arm.arm_id in ('glimmer_asm_global_q8_w5', 'glimmer_asm_lmhead_lora_w5')),
+        swift_bin=swift_bin,
+        glimmer_bin=glimmer_bin,
+        swift_model=swift_model,
+        glimmer_model=glimmer_model,
+        glimmer_drafter=glimmer_drafter,
+        glimmer_lora=glimmer_lora,
+        prompt_file=prompt_file,
     )
 
 
@@ -687,66 +439,7 @@ def build_plan(
     return results
 
 
-def apply_measurements(
-    plan: Sequence[ArmPlanResult],
-    measurements: Mapping[str, Mapping[str, Any]],
-) -> list[ArmPlanResult]:
-    """Attach real measured values and auto-compute deltas against ledger baselines."""
-    for item in plan:
-        meas = measurements.get(item.arm_id)
-        if meas is None:
-            continue
-        c_tps = meas.get("control_tok_s")
-        n_tps = meas.get("candidate_tok_s")
-        c_ms = meas.get("control_ms")
-        n_ms = meas.get("candidate_ms")
-        item.control_tok_s = float(c_tps) if c_tps is not None else None
-        item.candidate_tok_s = float(n_tps) if n_tps is not None else None
-        item.control_ms = float(c_ms) if c_ms is not None else None
-        item.candidate_ms = float(n_ms) if n_ms is not None else None
-
-        if "swap_before" in meas and "swap_after" in meas:
-            sb = tuple(int(x) for x in meas["swap_before"])
-            sa = tuple(int(x) for x in meas["swap_after"])
-            delta = check_swap_delta((sb[0], sb[1]), (sa[0], sa[1]))
-            item.swap_delta = [delta[0], delta[1]]
-
-        if "scr_max_bytes" in meas and meas["scr_max_bytes"] is not None:
-            scr = int(meas["scr_max_bytes"])
-            if scr > 0:
-                raise InvariantViolationError(
-                    "SCR_AUDIT_FAILED",
-                    f"Arm '{item.arm_id}' reported SCR={scr} B (> 0).",
-                )
-            item.scr_max_bytes = scr
-
-        if "control_token_ids" in meas and "candidate_token_ids" in meas:
-            item.control_token_hash = hash_token_ids(meas["control_token_ids"])
-            item.candidate_token_hash = hash_token_ids(meas["candidate_token_ids"])
-            item.token_parity_ok = verify_token_hash_parity(
-                item.control_token_hash,
-                item.candidate_token_hash,
-                item.arm_id,
-            )
-
-        base_d = compute_delta(
-            item.baseline_tok_s,
-            item.candidate_tok_s,
-            item.baseline_ms,
-            item.candidate_ms,
-        )
-        item.delta_vs_baseline_tok_s = base_d["delta_tok_s"]
-        item.delta_vs_baseline_pct = base_d["delta_pct"]
-        item.delta_vs_baseline_ms = base_d["delta_ms"]
-
-        ctrl_d = compute_delta(
-            item.control_tok_s,
-            item.candidate_tok_s,
-        )
-        item.delta_vs_control_tok_s = ctrl_d["delta_tok_s"]
-        item.delta_vs_control_pct = ctrl_d["delta_pct"]
-        item.status = "PASS"
-    return list(plan)
+apply_measurements = _common.apply_measurements
 
 
 def render_markdown_ledger(report: Mapping[str, Any]) -> str:
@@ -987,11 +680,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _write_optional_outputs(report: Mapping[str, Any], md: str, json_out: str, md_out: str) -> None:
-    if json_out:
-        Path(json_out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    if md_out:
-        Path(md_out).write_text(md, encoding="utf-8")
+_write_optional_outputs = _common.write_optional_outputs
 
 
 def main(argv: Sequence[str] | None = None) -> int:

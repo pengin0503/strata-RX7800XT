@@ -6,6 +6,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/hc_fp16.hpp"
 #include "strata/platform/memory.hpp"
+#include "../glimmer/glimmer_w10_vram_reserve_curve_pinned_load_gfx1101.hpp"
 
 #include <charconv>
 #include <string_view>
@@ -860,6 +861,26 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     if (pool > 0 && arena_base == nullptr) {
         err = "arena_base is null for non-empty pool";
         return false;
+    }
+    {
+        namespace vp = strata::glimmer::w10_vram_pinload;
+        if (vp::env_w10_vram_curve_pinload_enabled()) {
+            const uint64_t req_mib = (pool + vp::kMiB - 1ULL) / vp::kMiB;
+            const vp::VramBudgetReport br =
+                vp::evaluate_vram_budget_w10(vp::kRx7800XtTypicalLiveFreeMiB, req_mib, true);
+            static const bool vp_logged = [&]() noexcept {
+                std::fprintf(stderr,
+                             "strata: [glimmer_w10_vram_pinload][weights] curve_reserve=%llu MiB "
+                             "recovered=%llu MiB usable=%llu MiB req=%llu MiB full_graph=%d SCR=0B\n",
+                             static_cast<unsigned long long>(br.curve_reserve_mib),
+                             static_cast<unsigned long long>(br.recovered_mib),
+                             static_cast<unsigned long long>(br.usable_vram_mib),
+                             static_cast<unsigned long long>(br.model_required_mib),
+                             br.full_resident_hip_graph ? 1 : 0);
+                return true;
+            }();
+            (void) vp_logged;
+        }
     }
     // Validate and plan the kept rows before allocating pinned storage.
     WeightTable next;

@@ -460,6 +460,9 @@ public:
     if (token_id == SpecialTokens::kStart) {
       buf_.clear();
       header_buf_.clear();
+      in_invoke_ = false;
+      current_tool_name_.clear();
+      current_param_name_.clear();
       state_ = State::kInHeader;
       return;
     }
@@ -470,11 +473,13 @@ public:
 
     // Normal text token payload (never interpret control tokens from piece)
     if (state_ == State::kInHeader) {
-      header_buf_.append(piece);
-      if (header_buf_.size() > kMaxHeaderBytes) {
+      // Wave s11p39: Reject oversized header piece before allocating into header_buf_.
+      if (piece.size() > kMaxHeaderBytes || header_buf_.size() > kMaxHeaderBytes - piece.size()) {
         out.push_back(StreamEvent{StreamEventKind::kError, {}, "header exceeds limit", tool_count_});
         state_ = State::kDone;
+        return;
       }
+      header_buf_.append(piece);
       return;
     }
     if (state_ == State::kInReasoning) {

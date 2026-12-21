@@ -41,6 +41,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -274,21 +276,7 @@ IQ3W5_INLINE uint32_t rdna3_iq3xxs_sign_flip_i8x4_vgpr(
 // ============================================================================
 IQ3W5_INLINE int32_t rdna3_v_dot4_i32_iu8(
     int32_t acc, uint32_t a_u8x4, uint32_t b_i8x4) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-  int32_t dst = 0;
-  asm volatile("v_dot4_i32_iu8 %0, %1, %2, %3"
-               : "=v"(dst)
-               : "v"(a_u8x4), "v"(b_i8x4), "v"(acc));
-  return dst;
-#else
-  int32_t sum = acc;
-  for (uint32_t i = 0U; i < 4U; ++i) {
-    const uint8_t au = static_cast<uint8_t>((a_u8x4 >> (i * 8U)) & 0xFFU);
-    const int8_t bs = static_cast<int8_t>((b_i8x4 >> (i * 8U)) & 0xFFU);
-    sum += static_cast<int32_t>(au) * static_cast<int32_t>(bs);
-  }
-  return sum;
-#endif
+  return strata::rdna3::dot4_iu8(b_i8x4, a_u8x4, acc);
 }
 
 // ============================================================================
@@ -343,15 +331,7 @@ inline void wmma_i32_16x16x16_iu8_host_ref(
 IQ3W5_INLINE void rdna3_vopd_dual_fmac_f32(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-  // Emit back-to-back RN FMAs so LLVM's RDNA3 VOPD pass pairs into
-  // v_dual_fmac_f32 while respecting even/odd dst & VGPR bank rules.
-  acc0 = __fmaf_rn(a0, b0, acc0);
-  acc1 = __fmaf_rn(a1, b1, acc1);
-#else
-  acc0 = std::fmaf(a0, b0, acc0);
-  acc1 = std::fmaf(a1, b1, acc1);
-#endif
+  strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
 // Direct-store Split-K=2 epilogue using dual-issue VOPD v_dual_fmac_f32.

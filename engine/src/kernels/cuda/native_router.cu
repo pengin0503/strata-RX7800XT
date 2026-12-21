@@ -36,6 +36,11 @@
 #include <cstdlib>
 #include <stdexcept>
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../hip/swift_w7_moe_router_callsite_bridge_gfx1101.hpp"
+#include "../hip/swift_w3_to_w11_master_wiring_gfx1101.hpp"
+#endif
+
 namespace strata::kernels {
 namespace {
 std::atomic<bool> enabled{false};
@@ -246,8 +251,8 @@ inline void decoupled_env_params(int n_expert, int k, bool& active, int& k1, int
         if (end == s) return 0;
         return parsed > INT32_MAX ? INT32_MAX : (parsed < INT32_MIN ? INT32_MIN : static_cast<int>(parsed));
     };
-    const int env_k1 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K1"));
-    const int env_k2 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K2"));
+    static const int env_k1 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K1"));
+    static const int env_k2 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K2"));
     active = (env_k1 > 0 || env_k2 > 0);
     if (!active) return;
     k1 = (env_k1 > 0 && env_k1 <= k) ? env_k1 : k;
@@ -274,6 +279,22 @@ void launch_route_multi(const float* logits, int32_t* ids, float* weights, int n
     int k1 = K, k2 = K;
     decoupled_env_params(NE, K, dec_active, k1, k2);
     const auto st = static_cast<cudaStream_t>(stream);
+#if defined(__HIP_PLATFORM_AMD__)
+    namespace w7b = strata::kernels::swift_w7_moe_router_bridge;
+    static_assert(w7b::kScratchBytes == 0 && w7b::kLdsBytes == 0,
+                  "native_router W7 bridge requires SCR=0 B and 0 B LDS");
+    static_assert(strata::kernels::swift_w11_no_sh_fork_fused_router::kWaveSize == 32,
+                  "native_router W11 fused router requires Wave32");
+    const bool w11_fused_router_on = strata::kernels::swift_w11_no_sh_fork_fused_router::env_enabled();
+    (void) w11_fused_router_on;
+#if defined(__HIPCC__)
+    if (!dec_active && w7b::can_wire_router_top8_w5(n_tok, NE, K) &&
+        w7b::try_launch_router_top8_w5<true>(logits, n_tok, NE, K, ids, weights, st)) {
+        check_cuda_launch();
+        return;
+    }
+#endif
+#endif
     if (n_tok <= 16) {
         if (dec_active)
             route_decode_k<NE, K, true><<<unsigned(n_tok), 32, 0, st>>>(logits, ids, weights, k1, k2);

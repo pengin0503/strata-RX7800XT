@@ -82,6 +82,11 @@ inline bool rdna3_wmma_swizzle_enabled() {
     return gdn_parse_env_int(std::getenv("STRATA_RDNA3_WMMA_SWIZZLE"), 0) > 0;
 }
 template <int GroupSize = 8>
+__device__ __forceinline__ float gw_safe_exp(float x) {
+    // Wave s11p36: contractive GDN decay clamp prevents NaN/Inf explosion
+    return isfinite(x) ? __expf(fminf(fmaxf(x, -80.0f), 0.0f)) : 0.0f;
+}
+
 __device__ __forceinline__ void rdna3_swizzle_tile_id(
     int bx, int by, int grid_x, int grid_y, int& out_m_blk, int& out_n_blk) {
     const int linear = by * grid_x + bx;
@@ -298,7 +303,7 @@ __global__ void __launch_bounds__(32 * GW_VPK, 4) gdn_wmma_prep_kernel(const flo
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
         const int t = 2 * v + hi;
-        const float decay = (c <= t) ? __expf(sg[w][t] - sg_c) : 0.0f;
+        const float decay = (c <= t) ? gw_safe_exp(sg[w][t] - sg_c) : 0.0f;
         sa[w][t * GW_SA_LD + c] = (c < t) ? (sb[w][t] * decay * kk[v]) : 0.0f;
         out[GW_CK * GW_CK + t * GW_CK + c] = Traits::from_f32((c <= t) ? (decay * qk[v]) : 0.0f);
     }
@@ -364,7 +369,7 @@ __global__ void __launch_bounds__(64, 4) gdn_gram_once_kernel(const _Float16* __
         const float last = sg[w][hi][GW_CK - 1];
         auto* f = reinterpret_cast<float*>(chunk + vh * 2 * tile);
         float prefix, suffix;
-        gdn_scan_decay(prefix, suffix, g, last, [](float x) { return __expf(x); });
+        gdn_scan_decay(prefix, suffix, g, last, [](float x) { return gw_safe_exp(x); });
         f[gdn_factor_slot(0, c)] = prefix;
         f[gdn_factor_slot(1, c)] = suffix;
         f[gdn_factor_slot(2, c)] = b;
@@ -378,7 +383,7 @@ __global__ void __launch_bounds__(64, 4) gdn_gram_once_kernel(const _Float16* __
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const int t = 2 * v + hi;
-            const float decay = (c <= t) ? __expf(sg[w][pass][t] - sg_c) : 0.0f;
+            const float decay = (c <= t) ? gw_safe_exp(sg[w][pass][t] - sg_c) : 0.0f;
             sa[w][pass][t * GW_SA_LD + c] = (c < t) ? (sb[w][pass][t] * decay * kk[v]) : 0.0f;
             if constexpr (CausalP || Factors) {
                 if (c <= t) out[tile + t * GW_CK + c] = GwTraits<false>::from_f32(decay * qk[v]);
@@ -566,7 +571,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
                         // Exactly the first 16 lanes are active. Lane 15 has the
                         // padded DPP prefix, not necessarily the last live one.
                         const float last = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(g), GW_CK - 1));
-                        gdn_scan_decay(sg[l], sg[GW_CK + l], g, last, [](float x) { return __expf(x); });
+                        gdn_scan_decay(sg[l], sg[GW_CK + l], g, last, [](float x) { return gw_safe_exp(x); });
                     } else {
                         sg[l] = g;
                     }
@@ -598,7 +603,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const int t = 2 * v + hi;
-            esg[v] = DecayOnce ? sg[t] : __expf(sg[t]);
+            esg[v] = DecayOnce ? sg[t] : gw_safe_exp(sg[t]);
             if constexpr (HalfV) {
                 // Keep the same explicit half->float conversion as the
                 // reference, including half subnormals. Do not form a
@@ -634,10 +639,10 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const int t = 2 * v + hi;
-            dd[v] = (DecayOnce ? sg[GW_CK + t] : __expf(gl - sg[t])) * d[v];
+            dd[v] = (DecayOnce ? sg[GW_CK + t] : gw_safe_exp(gl - sg[t])) * d[v];
         }
         const Vec16 db = gw_acc_to_b<BF16>(dd, ps);
-        const float eg = DecayOnce ? gl : __expf(gl);
+        const float eg = DecayOnce ? gl : gw_safe_exp(gl);
 #pragma unroll
         for (int j = 0; j < S / 16; ++j) s[j] = Traits::mma(gw_ld<BF16>(skt + (16 * j + c) * GW_SKT_LD), db, s[j] * eg);
         gw_lds_barrier();
@@ -812,7 +817,7 @@ __global__ void __launch_bounds__(128, 2) gdn_wmma_scan_split_kernel(float* __re
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const int t = 2 * v + hi;
-            esg[v] = __expf(sg[t]);
+            esg[v] = gw_safe_exp(sg[t]);
             yv[v] = sb[t] * (sv[t * GW_SV_SPLIT_LD + col_local] - esg[v] * x[v]);
         }
         const gw_f8 d = Traits::mma(gw_ld<BF16>(st_ + c * GW_CK), gw_acc_to_b<BF16>(yv, ps), gw_f8{});
@@ -828,9 +833,9 @@ __global__ void __launch_bounds__(128, 2) gdn_wmma_scan_split_kernel(float* __re
         const float gl = sg[GW_CK - 1];
         gw_f8 dd;
 #pragma unroll
-        for (int v = 0; v < 8; ++v) dd[v] = __expf(gl - sg[2 * v + hi]) * d[v];
+        for (int v = 0; v < 8; ++v) dd[v] = gw_safe_exp(gl - sg[2 * v + hi]) * d[v];
         const Vec16 db = gw_acc_to_b<BF16>(dd, ps);
-        const float eg = __expf(gl);
+        const float eg = gw_safe_exp(gl);
         if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(1); }
 #pragma unroll
         for (int j = 0; j < S / 16; ++j) s[j] = Traits::mma(gw_ld<BF16>(skt + (16 * j + c) * GW_SKT_LD), db, s[j] * eg);
@@ -1301,6 +1306,6 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_kernel(const float* __restr
     if ((col & 31) == 0) wsum[col >> 5] = sp;
     STRATA_HIP_LDS_BARRIER();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float v = oc * rsqrtf(ss * (1.0f / (float) S) + eps) * g_col * sigm(z_at);
+    const float v = oc * (isfinite(ss) ? rsqrtf(fmaxf(ss * (1.0f / (float) S), 0.0f) + eps) : 0.0f) * g_col * sigm(z_at);
     y16[(size_t) t * ld16 + (size_t) head * S + col] = hf(v);
 }

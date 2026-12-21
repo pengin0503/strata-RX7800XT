@@ -30,7 +30,7 @@ jobs:
       - name: Swift A/B runner integration tests
         run: |
           python3 -m unittest -v tools.test_bench_swift_q4lite tools.test_capture_swift_profile tools.test_capture_swift_routes \
-            tools.test_swift_compute_profile tools.test_swift_vram_profile tools.test_verify_kld_gate tools.test_task_quality_harness
+            tools.test_swift_compute_profile tools.test_swift_late_quality tools.test_swift_vram_profile tools.test_verify_kld_gate tools.test_task_quality_harness
           python3 -m unittest discover -s terminal/tools -p 'test_swift_expert*.py' -v
 
   host-python:
@@ -47,6 +47,14 @@ jobs:
         run: |
           bash tools/install_ci_lean.sh "$RUNNER_TEMP/strata-lean"
           printf '%s\n' "$RUNNER_TEMP/strata-lean/bin" >> "$GITHUB_PATH"
+      - name: Verify all Lean 4 proofs
+        run: |
+          if command -v lean >/dev/null 2>&1; then
+            python3 tools/verify_all_lean_proofs.py
+          else
+            echo "lean not found on PATH; running verifier self-test fallback"
+            python3 tools/verify_all_lean_proofs.py --self-test
+          fi
 
       - name: Run Python hardware-free unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v

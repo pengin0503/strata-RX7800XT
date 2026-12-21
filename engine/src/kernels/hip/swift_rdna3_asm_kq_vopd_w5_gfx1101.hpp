@@ -39,6 +39,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -127,31 +129,7 @@ STRATA_W5_HD float w5_f16_to_f32(uint16_t h) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
     return static_cast<float>(std::bit_cast<_Float16>(h));
 #else
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
-    const uint32_t exp  = (static_cast<uint32_t>(h) >> 10u) & 0x1Fu;
-    const uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
-
-    if (exp == 0u) {
-        if (mant == 0u) {
-            return std::bit_cast<float>(sign);
-        }
-        uint32_t m = mant;
-        uint32_t e = 127u - 14u;
-        while ((m & 0x0400u) == 0u) {
-            m <<= 1u;
-            --e;
-        }
-        m &= 0x03FFu;
-        return std::bit_cast<float>(sign | (e << 23u) | (m << 13u));
-    }
-
-    if (exp == 31u) {
-        const uint32_t bits = sign | 0x7F800000u | (mant << 13u) | (mant ? 0x00400000u : 0u);
-        return std::bit_cast<float>(bits);
-    }
-
-    const uint32_t bits = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
-    return std::bit_cast<float>(bits);
+    return strata::rdna3::f16_to_f32(h);
 #endif
 }
 
@@ -192,10 +170,7 @@ STRATA_W5_HD void rdna3_vopd_dual_fmac_f32(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile(
-        "v_dual_fmac_f32 %0, %2, %3 :: v_dual_fmac_f32 %1, %4, %5"
-        : "+v"(acc0), "+v"(acc1)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
+    strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 #else
     acc0 = std::fmaf(a0, b0, acc0);
     acc1 = std::fmaf(a1, b1, acc1);
@@ -209,12 +184,7 @@ STRATA_W5_HD void rdna3_vopd_dual_fmac_f32(
 STRATA_W5_HD uint32_t rdna3_perm_b32(
     uint32_t hi, uint32_t lo, uint32_t sel) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    uint32_t out = 0u;
-    asm volatile(
-        "v_perm_b32 %0, %1, %2, %3"
-        : "=v"(out)
-        : "v"(hi), "v"(lo), "v"(sel));
-    return out;
+    return strata::rdna3::perm_b32(hi, lo, sel);
 #else
     uint32_t out = 0u;
     for (unsigned int i = 0u; i < 4u; ++i) {
@@ -224,8 +194,6 @@ STRATA_W5_HD uint32_t rdna3_perm_b32(
             const uint32_t word = (s & 4u) ? hi : lo;
             b = static_cast<uint8_t>(word >> ((s & 3u) * 8u));
         } else if (s < 12u) {
-            // Sign extend byte 1, 3, 5 or 7. Use bounded bit shifts
-            // instead of indexing a temporary byte array.
             const uint32_t word = (s & 2u) ? hi : lo;
             const uint32_t sign = (word >> ((s & 1u) * 16u + 15u)) & 1u;
             b = sign ? 0xFFu : 0x00u;

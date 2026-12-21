@@ -1,13 +1,58 @@
 #include "glimmer_cpu_backend.hpp"
+#include "rdna3_vgpr_audit.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <string>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 namespace strata::glimmer::cpu {
 
 namespace {
+
+#if defined(__AVX2__) && defined(__FMA__)
+[[nodiscard]] inline __m256 sanitize_finite_ps(__m256 v) noexcept {
+  const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+  const __m256i vi = _mm256_castps_si256(v);
+  const __m256i is_inf_or_nan = _mm256_cmpeq_epi32(_mm256_and_si256(vi, exp_mask), exp_mask);
+  return _mm256_andnot_ps(_mm256_castsi256_ps(is_inf_or_nan), v);
+}
+
+[[nodiscard]] inline float hsum256_ps(__m256 v) noexcept {
+  __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+  return _mm_cvtss_f32(s);
+}
+
+[[nodiscard]] inline double hsum256_pd(__m256d v) noexcept {
+  __m128d s = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
+  s = _mm_add_sd(s, _mm_unpackhi_pd(s, s));
+  return _mm_cvtsd_f64(s);
+}
+
+[[nodiscard]] inline __m256 fast_exp_avx2(__m256 x) noexcept {
+  const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+  const __m256 ln2_hi = _mm256_set1_ps(0.693145751953125f);
+  const __m256 ln2_lo = _mm256_set1_ps(1.428606765330187045e-6f);
+  x = _mm256_max_ps(_mm256_set1_ps(-87.33654475f), _mm256_min_ps(_mm256_set1_ps(88.72283905f), x));
+  const __m256 z = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256 r = _mm256_fnmadd_ps(z, ln2_hi, x);
+  r = _mm256_fnmadd_ps(z, ln2_lo, r);
+  __m256 p = _mm256_set1_ps(1.0f / 720.0f);
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 120.0f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 24.0f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 6.0f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+  const __m256i n = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(z), _mm256_set1_epi32(127)), 23);
+  return _mm256_mul_ps(p, _mm256_castsi256_ps(n));
+}
+#endif
 
 [[nodiscard]] inline float safe_exp_diff(float a, float b) noexcept {
   if (!std::isfinite(a) || !std::isfinite(b)) return 0.0f;
@@ -41,19 +86,44 @@ void centered_rmsnorm(std::span<const float> x,
   const size_t n = x.size();
   if (n == 0 || w.size() != n || y.size() != n || !std::isfinite(eps) || eps < 0.0f) return;
   const double safe_eps = (eps > 0.0f) ? static_cast<double>(eps) : 1e-12;
+  const float* xp = x.data();
+  const float* wp = w.data();
+  float* yp = y.data();
+  size_t i = 0;
   double sum_sq = 0.0;
-  for (size_t i = 0; i < n; ++i) {
-    const double v = std::isfinite(x[i]) ? static_cast<double>(x[i]) : 0.0;
+#if defined(__AVX2__) && defined(__FMA__)
+  __m256d acc0 = _mm256_setzero_pd(), acc1 = _mm256_setzero_pd();
+  for (; i + 8U <= n; i += 8U) {
+    const __m256 vx = sanitize_finite_ps(_mm256_loadu_ps(xp + i));
+    const __m256d lo = _mm256_cvtps_pd(_mm256_castps256_ps128(vx));
+    const __m256d hi = _mm256_cvtps_pd(_mm256_extractf128_ps(vx, 1));
+    acc0 = _mm256_fmadd_pd(lo, lo, acc0);
+    acc1 = _mm256_fmadd_pd(hi, hi, acc1);
+  }
+  sum_sq = hsum256_pd(_mm256_add_pd(acc0, acc1));
+#endif
+  for (; i < n; ++i) {
+    const double v = std::isfinite(xp[i]) ? static_cast<double>(xp[i]) : 0.0;
     sum_sq += v * v;
   }
   const double denom = sum_sq / static_cast<double>(n) + safe_eps;
   const float inv_rms = (std::isfinite(denom) && denom > 0.0)
                             ? static_cast<float>(1.0 / std::sqrt(denom))
                             : 0.0f;
-  for (size_t i = 0; i < n; ++i) {
-    const float xv = std::isfinite(x[i]) ? x[i] : 0.0f;
-    const float wv = std::isfinite(w[i]) ? w[i] : 0.0f;
-    y[i] = xv * inv_rms * (weight_shift + wv);
+  i = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+  const __m256 v_inv = _mm256_set1_ps(inv_rms);
+  const __m256 v_shift = _mm256_set1_ps(weight_shift);
+  for (; i + 8U <= n; i += 8U) {
+    const __m256 vx = sanitize_finite_ps(_mm256_loadu_ps(xp + i));
+    const __m256 vw = sanitize_finite_ps(_mm256_loadu_ps(wp + i));
+    _mm256_storeu_ps(yp + i, _mm256_mul_ps(_mm256_mul_ps(vx, v_inv), _mm256_add_ps(v_shift, vw)));
+  }
+#endif
+  for (; i < n; ++i) {
+    const float xv = std::isfinite(xp[i]) ? xp[i] : 0.0f;
+    const float wv = std::isfinite(wp[i]) ? wp[i] : 0.0f;
+    yp[i] = xv * inv_rms * (weight_shift + wv);
   }
 }
 
@@ -67,43 +137,97 @@ void qk_norm_and_rope_head(std::span<float> head_vec,
   const size_t d = head_vec.size();
   if (d == 0 || (d % 2U) != 0 || !std::isfinite(eps) || eps < 0.0f) return;
   const double safe_eps = (eps > 0.0f) ? static_cast<double>(eps) : 1e-12;
+  float* hv = head_vec.data();
 
-  // 1. Weightless RMSNorm
+  // 1. Weightless RMSNorm (fused with optional query scale; RoPE is linear orthogonal)
+  size_t i = 0;
   double sum_sq = 0.0;
-  for (size_t i = 0; i < d; ++i) {
-    const double v = std::isfinite(head_vec[i]) ? static_cast<double>(head_vec[i]) : 0.0;
+#if defined(__AVX2__) && defined(__FMA__)
+  __m256d acc0 = _mm256_setzero_pd(), acc1 = _mm256_setzero_pd();
+  for (; i + 8U <= d; i += 8U) {
+    const __m256 vx = sanitize_finite_ps(_mm256_loadu_ps(hv + i));
+    const __m256d lo = _mm256_cvtps_pd(_mm256_castps256_ps128(vx));
+    const __m256d hi = _mm256_cvtps_pd(_mm256_extractf128_ps(vx, 1));
+    acc0 = _mm256_fmadd_pd(lo, lo, acc0);
+    acc1 = _mm256_fmadd_pd(hi, hi, acc1);
+  }
+  sum_sq = hsum256_pd(_mm256_add_pd(acc0, acc1));
+#endif
+  for (; i < d; ++i) {
+    const double v = std::isfinite(hv[i]) ? static_cast<double>(hv[i]) : 0.0;
     sum_sq += v * v;
   }
   const double denom = sum_sq / static_cast<double>(d) + safe_eps;
-  const float inv_rms = (std::isfinite(denom) && denom > 0.0)
-                            ? static_cast<float>(1.0 / std::sqrt(denom))
-                            : 0.0f;
-  for (size_t i = 0; i < d; ++i) {
-    const float hv = std::isfinite(head_vec[i]) ? head_vec[i] : 0.0f;
-    head_vec[i] = hv * inv_rms;
+  float scale = (std::isfinite(denom) && denom > 0.0)
+                    ? static_cast<float>(1.0 / std::sqrt(denom))
+                    : 0.0f;
+  if (is_query) {
+    scale *= (qk_scale_factor / std::sqrt(static_cast<float>(d)));
   }
 
-  // 2. Split-half NeoX RoPE (Local SWA layers only; skipped on Global NoPE layers)
+  // 2. Split-half NeoX RoPE with thread_local inv_freq + cos/sin cache across heads
   if (apply_rope && std::isfinite(rope_theta) && rope_theta > 0.0f) {
     const size_t half = d / 2U;
-    for (size_t i = 0; i < half; ++i) {
-      const double exponent = -2.0 * static_cast<double>(i) / static_cast<double>(d);
-      const double freq = std::pow(static_cast<double>(rope_theta), exponent);
-      const double angle = static_cast<double>(abs_pos) * freq;
-      const float c = static_cast<float>(std::cos(angle));
-      const float s = static_cast<float>(std::sin(angle));
-      const float x0 = head_vec[i];
-      const float x1 = head_vec[i + half];
-      head_vec[i] = x0 * c - x1 * s;
-      head_vec[i + half] = x0 * s + x1 * c;
+    struct RopeCache {
+      size_t d = 0;
+      float theta = 0.0f;
+      uint32_t abs_pos = std::numeric_limits<uint32_t>::max();
+      bool has_pos = false;
+      std::vector<double> inv_freq;
+      std::vector<float> cos_tab;
+      std::vector<float> sin_tab;
+    };
+    thread_local RopeCache cache;
+    if (cache.d != d || cache.theta != rope_theta) {
+      cache.d = d;
+      cache.theta = rope_theta;
+      cache.has_pos = false;
+      cache.inv_freq.resize(half);
+      cache.cos_tab.resize(half);
+      cache.sin_tab.resize(half);
+      const double inv_d = -2.0 / static_cast<double>(d);
+      for (size_t k = 0; k < half; ++k) {
+        cache.inv_freq[k] = std::pow(static_cast<double>(rope_theta), inv_d * static_cast<double>(k));
+      }
     }
-  }
-
-  // 3. Apply qk_scale_factor / sqrt(head_dim) to Query
-  if (is_query) {
-    const float eff_scale = qk_scale_factor / std::sqrt(static_cast<float>(d));
-    for (size_t i = 0; i < d; ++i) {
-      head_vec[i] *= eff_scale;
+    if (!cache.has_pos || cache.abs_pos != abs_pos) {
+      cache.abs_pos = abs_pos;
+      cache.has_pos = true;
+      const double pos_d = static_cast<double>(abs_pos);
+      for (size_t k = 0; k < half; ++k) {
+        const double angle = pos_d * cache.inv_freq[k];
+        cache.cos_tab[k] = static_cast<float>(std::cos(angle));
+        cache.sin_tab[k] = static_cast<float>(std::sin(angle));
+      }
+    }
+    size_t k = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 v_scale = _mm256_set1_ps(scale);
+    for (; k + 8U <= half; k += 8U) {
+      const __m256 x0 = _mm256_mul_ps(sanitize_finite_ps(_mm256_loadu_ps(hv + k)), v_scale);
+      const __m256 x1 = _mm256_mul_ps(sanitize_finite_ps(_mm256_loadu_ps(hv + k + half)), v_scale);
+      const __m256 c = _mm256_loadu_ps(cache.cos_tab.data() + k);
+      const __m256 s = _mm256_loadu_ps(cache.sin_tab.data() + k);
+      _mm256_storeu_ps(hv + k, _mm256_fnmadd_ps(x1, s, _mm256_mul_ps(x0, c)));
+      _mm256_storeu_ps(hv + k + half, _mm256_fmadd_ps(x1, c, _mm256_mul_ps(x0, s)));
+    }
+#endif
+    for (; k < half; ++k) {
+      const float x0 = (std::isfinite(hv[k]) ? hv[k] : 0.0f) * scale;
+      const float x1 = (std::isfinite(hv[k + half]) ? hv[k + half] : 0.0f) * scale;
+      hv[k] = x0 * cache.cos_tab[k] - x1 * cache.sin_tab[k];
+      hv[k + half] = x0 * cache.sin_tab[k] + x1 * cache.cos_tab[k];
+    }
+  } else {
+    size_t k = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 v_scale = _mm256_set1_ps(scale);
+    for (; k + 8U <= d; k += 8U) {
+      _mm256_storeu_ps(hv + k, _mm256_mul_ps(sanitize_finite_ps(_mm256_loadu_ps(hv + k)), v_scale));
+    }
+#endif
+    for (; k < d; ++k) {
+      hv[k] = (std::isfinite(hv[k]) ? hv[k] : 0.0f) * scale;
     }
   }
 }
@@ -135,7 +259,13 @@ void gated_gqa_decode_f32(std::span<const float> q_scaled,
           ? (seq_len - swa_window_or_zero)
           : 0U;
 
-  std::vector<float> acc(head_dim, 0.0f);
+  alignas(32) float stack_acc[256];
+  std::vector<float> heap_acc;
+  float* acc = stack_acc;
+  if (head_dim > 256U) {
+    heap_acc.resize(head_dim);
+    acc = heap_acc.data();
+  }
 
   for (uint32_t qh = 0; qh < num_q_heads; ++qh) {
     const uint32_t kvh = qh / gqa_group;
@@ -143,7 +273,7 @@ void gated_gqa_decode_f32(std::span<const float> q_scaled,
 
     float m_run = -std::numeric_limits<float>::infinity();
     float l_run = 0.0f;
-    std::fill(acc.begin(), acc.end(), 0.0f);
+    std::fill(acc, acc + head_dim, 0.0f);
 
     for (uint32_t t = start_pos; t < seq_len; ++t) {
       const size_t kv_off =
@@ -152,29 +282,79 @@ void gated_gqa_decode_f32(std::span<const float> q_scaled,
       const float* v_ptr = v_cache.data() + kv_off;
 
       float dot = 0.0f;
-      for (uint32_t d = 0; d < head_dim; ++d) {
+      uint32_t d = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+      __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+      for (; d + 16U <= head_dim; d += 16U) {
+        d0 = _mm256_fmadd_ps(_mm256_loadu_ps(q_ptr + d), _mm256_loadu_ps(k_ptr + d), d0);
+        d1 = _mm256_fmadd_ps(_mm256_loadu_ps(q_ptr + d + 8U), _mm256_loadu_ps(k_ptr + d + 8U), d1);
+      }
+      for (; d + 8U <= head_dim; d += 8U) {
+        d0 = _mm256_fmadd_ps(_mm256_loadu_ps(q_ptr + d), _mm256_loadu_ps(k_ptr + d), d0);
+      }
+      dot = hsum256_ps(_mm256_add_ps(d0, d1));
+#endif
+      for (; d < head_dim; ++d) {
         dot += q_ptr[d] * k_ptr[d];
       }
       if (!std::isfinite(dot)) {
         continue;
       }
 
-      const float m_new = std::isfinite(m_run) ? std::max(m_run, dot) : dot;
-      const float alpha = safe_exp_diff(m_run, m_new);
-      const float beta = safe_exp_diff(dot, m_new);
-      l_run = l_run * alpha + beta;
-      m_run = m_new;
-
-      for (uint32_t d = 0; d < head_dim; ++d) {
-        const float vv = std::isfinite(v_ptr[d]) ? v_ptr[d] : 0.0f;
-        acc[d] = acc[d] * alpha + beta * vv;
+      if (!std::isfinite(m_run) || dot > m_run) {
+        const float alpha = std::isfinite(m_run) ? safe_exp_diff(m_run, dot) : 0.0f;
+        l_run = l_run * alpha + 1.0f;
+        m_run = dot;
+        uint32_t dv = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+        const __m256 v_alpha = _mm256_set1_ps(alpha);
+        for (; dv + 8U <= head_dim; dv += 8U) {
+          const __m256 vv = sanitize_finite_ps(_mm256_loadu_ps(v_ptr + dv));
+          _mm256_storeu_ps(acc + dv, _mm256_fmadd_ps(_mm256_loadu_ps(acc + dv), v_alpha, vv));
+        }
+#endif
+        for (; dv < head_dim; ++dv) {
+          const float vv = std::isfinite(v_ptr[dv]) ? v_ptr[dv] : 0.0f;
+          acc[dv] = acc[dv] * alpha + vv;
+        }
+      } else {
+        const float beta = safe_exp_diff(dot, m_run);
+        l_run += beta;
+        uint32_t dv = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+        const __m256 v_beta = _mm256_set1_ps(beta);
+        for (; dv + 8U <= head_dim; dv += 8U) {
+          const __m256 vv = sanitize_finite_ps(_mm256_loadu_ps(v_ptr + dv));
+          _mm256_storeu_ps(acc + dv, _mm256_fmadd_ps(v_beta, vv, _mm256_loadu_ps(acc + dv)));
+        }
+#endif
+        for (; dv < head_dim; ++dv) {
+          const float vv = std::isfinite(v_ptr[dv]) ? v_ptr[dv] : 0.0f;
+          acc[dv] += beta * vv;
+        }
       }
     }
 
     const float inv_l = (l_run > 0.0f && std::isfinite(l_run)) ? (1.0f / l_run) : 0.0f;
     const float* g_ptr = gate_act.data() + static_cast<size_t>(qh) * head_dim;
     float* out_ptr = out.data() + static_cast<size_t>(qh) * head_dim;
-    for (uint32_t d = 0; d < head_dim; ++d) {
+    uint32_t d = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 v_inv_l = _mm256_set1_ps(inv_l);
+    const __m256 v_one = _mm256_set1_ps(1.0f), v_zero = _mm256_setzero_ps();
+    const __m256 v_half = _mm256_set1_ps(0.5f);
+    const __m256 v_pos80 = _mm256_set1_ps(80.0f), v_neg80 = _mm256_set1_ps(-80.0f);
+    for (; d + 8U <= head_dim; d += 8U) {
+      const __m256 gx = _mm256_loadu_ps(g_ptr + d);
+      const __m256 nan_mask = _mm256_cmp_ps(gx, gx, _CMP_UNORD_Q);
+      __m256 sig = _mm256_div_ps(v_one, _mm256_add_ps(v_one, fast_exp_avx2(_mm256_sub_ps(v_zero, gx))));
+      sig = _mm256_blendv_ps(sig, v_one, _mm256_cmp_ps(gx, v_pos80, _CMP_GE_OQ));
+      sig = _mm256_blendv_ps(sig, v_zero, _mm256_cmp_ps(gx, v_neg80, _CMP_LE_OQ));
+      sig = _mm256_blendv_ps(sig, v_half, nan_mask);
+      _mm256_storeu_ps(out_ptr + d, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(acc + d), v_inv_l), sig));
+    }
+#endif
+    for (; d < head_dim; ++d) {
       const float g = safe_sigmoid(g_ptr[d]); // elementwise sigmoid(gate_proj)
       out_ptr[d] = (acc[d] * inv_l) * g;
     }
@@ -186,8 +366,26 @@ void swiglu_f32(std::span<const float> gate,
                 std::span<float> out) noexcept {
   const size_t n = gate.size();
   if (up.size() != n || out.size() != n) return;
-  for (size_t i = 0; i < n; ++i) {
-    out[i] = safe_silu(gate[i]) * up[i];
+  const float* gp = gate.data();
+  const float* up_p = up.data();
+  float* op = out.data();
+  size_t i = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+  const __m256 v_one = _mm256_set1_ps(1.0f), v_zero = _mm256_setzero_ps();
+  const __m256 v_pos80 = _mm256_set1_ps(80.0f), v_neg80 = _mm256_set1_ps(-80.0f);
+  for (; i + 8U <= n; i += 8U) {
+    const __m256 g = _mm256_loadu_ps(gp + i);
+    const __m256 u = _mm256_loadu_ps(up_p + i);
+    const __m256 nan_mask = _mm256_cmp_ps(g, g, _CMP_UNORD_Q);
+    __m256 silu = _mm256_div_ps(g, _mm256_add_ps(v_one, fast_exp_avx2(_mm256_sub_ps(v_zero, g))));
+    silu = _mm256_blendv_ps(silu, g, _mm256_cmp_ps(g, v_pos80, _CMP_GT_OQ));
+    silu = _mm256_blendv_ps(silu, v_zero, _mm256_cmp_ps(g, v_neg80, _CMP_LT_OQ));
+    silu = _mm256_blendv_ps(silu, v_zero, nan_mask);
+    _mm256_storeu_ps(op + i, _mm256_mul_ps(silu, u));
+  }
+#endif
+  for (; i < n; ++i) {
+    op[i] = safe_silu(gp[i]) * up_p[i];
   }
 }
 
@@ -283,33 +481,42 @@ int32_t sample_top_k_top_p(std::span<const float> logits,
     return static_cast<int32_t>(best);
   }
 
-  std::vector<float> scaled(logits.size(), 0.0f);
-  const float inv_t = 1.0f / temperature;
-  for (size_t i = 0; i < logits.size(); ++i) {
-    scaled[i] = std::isfinite(logits[i]) ? (logits[i] * inv_t) : -1e9f;
-  }
-  std::vector<float> probs(logits.size(), 0.0f);
-  softmax_f32(scaled, probs);
+  struct SamplerScratch {
+    std::vector<float> scaled;
+    std::vector<float> probs;
+    std::vector<uint32_t> idx;
+  };
+  thread_local SamplerScratch sc;
+  const size_t n = logits.size();
+  if (sc.scaled.size() < n) sc.scaled.resize(n);
+  if (sc.probs.size() < n) sc.probs.resize(n);
+  if (sc.idx.size() < n) sc.idx.resize(n);
 
-  std::vector<size_t> idx(logits.size());
-  for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
-  const size_t k = (top_k > 0U && top_k < idx.size()) ? static_cast<size_t>(top_k) : idx.size();
-  std::partial_sort(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(k), idx.end(),
-                    [&](size_t a, size_t b) { return probs[a] > probs[b]; });
-  idx.resize(k);
+  const float inv_t = 1.0f / temperature;
+  for (size_t i = 0; i < n; ++i) {
+    sc.scaled[i] = std::isfinite(logits[i]) ? (logits[i] * inv_t) : -1e9f;
+  }
+  softmax_f32(std::span<const float>(sc.scaled.data(), n), std::span<float>(sc.probs.data(), n));
+
+  const float* pp = sc.probs.data();
+  for (size_t i = 0; i < n; ++i) sc.idx[i] = static_cast<uint32_t>(i);
+  const size_t k = (top_k > 0U && top_k < n) ? static_cast<size_t>(top_k) : n;
+  std::partial_sort(sc.idx.begin(), sc.idx.begin() + static_cast<std::ptrdiff_t>(k),
+                    sc.idx.begin() + static_cast<std::ptrdiff_t>(n),
+                    [pp](uint32_t a, uint32_t b) { return pp[a] > pp[b]; });
 
   const float clamped_p = std::isfinite(top_p) ? std::clamp(top_p, 0.01f, 1.0f) : 1.0f;
   double cum = 0.0;
   size_t cut = 0U;
-  for (; cut < idx.size(); ++cut) {
-    cum += static_cast<double>(probs[idx[cut]]);
+  for (; cut < k; ++cut) {
+    cum += static_cast<double>(pp[sc.idx[cut]]);
     if (cum >= static_cast<double>(clamped_p)) {
       ++cut;
       break;
     }
   }
   if (cut == 0U) cut = 1U;
-  if (cut > idx.size()) cut = idx.size();
+  if (cut > k) cut = k;
 
   rng_state = rng_state * 6364136223846793005ULL + 1442695040888963407ULL;
   const double u =
@@ -317,10 +524,10 @@ int32_t sample_top_k_top_p(std::span<const float> logits,
   const double target = u * cum;
   double acc = 0.0;
   for (size_t i = 0; i < cut; ++i) {
-    acc += static_cast<double>(probs[idx[i]]);
-    if (acc >= target) return static_cast<int32_t>(idx[i]);
+    acc += static_cast<double>(pp[sc.idx[i]]);
+    if (acc >= target) return static_cast<int32_t>(sc.idx[i]);
   }
-  return static_cast<int32_t>(idx[cut - 1U]);
+  return static_cast<int32_t>(sc.idx[cut - 1U]);
 }
 
 bool run_cpu_backend_self_test(std::string* err) {
@@ -367,6 +574,13 @@ bool run_cpu_backend_self_test(std::string* err) {
   swiglu_f32(g_ext, u_ext, s_out);
   if (!std::isfinite(s_out[0]) || s_out[0] != 0.0f || std::fabs(s_out[2] - 100.0f) > 1e-4f) {
     if (err) *err = "swiglu_f32 extreme-value stability check failed";
+    return false;
+  }
+
+  // 5. RDNA3 (gfx1101, Wave32, granule=16) VGPR budget / SCR=0 contract probe
+  constexpr auto vgpr_probe = roofline::rdna_vgpr_audit("gfx1101", 64);
+  if (roofline::rdna_vgpr_granule("gfx1101") != 16 || vgpr_probe.waves_per_simd != 16) {
+    if (err) *err = "rdna3_vgpr_audit gfx1101 contract probe failed";
     return false;
   }
   return true;

@@ -39,6 +39,8 @@
 #include <cstring>
 #include <vector>
 
+#include "rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -280,28 +282,7 @@ static_assert(sizeof(HostQ81Block) == kQ81BlockBytes, "Q8_1 block must be 36 byt
     __builtin_memcpy(&hv, &h, sizeof(hv));
     return __half2float(hv);
 #else
-    const uint32_t sign = static_cast<uint32_t>(h >> 15) << 31;
-    uint32_t exp        = (h >> 10) & 0x1Fu;
-    uint32_t mant       = h & 0x03FFu;
-    uint32_t out;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            out = sign;
-        } else {
-            exp = 1u;
-            while ((mant & 0x0400u) == 0u) {
-                mant <<= 1;
-                --exp;
-            }
-            mant &= 0x03FFu;
-            out = sign | ((exp + 112u) << 23) | (mant << 13);
-        }
-    } else if (exp == 31u) {
-        out = sign | 0x7F800000u | (mant << 13);
-    } else {
-        out = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    return std::bit_cast<float>(out);
+    return strata::rdna3::f16_to_f32(h);
 #endif
 }
 

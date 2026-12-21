@@ -36,6 +36,10 @@
 
 #include <hip/hip_fp16.h>
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/gfx1101_universal_wmma_prefill.cuh"
+#endif
+
 #include "strata/quant/types.hpp"   // the type ids (GGUF's numbers, the same as ggml's): Strata's own table, no ggml.h
 
 #include <algorithm>
@@ -594,5 +598,17 @@ void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* ti
         std::exit(1);
     }
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+bool p1a_universal_wmma_enabled() noexcept {
+    return strata::kernels::gfx1101_wmma::universal_wmma_prefill_enabled();
+}
+
+bool try_dispatch_universal_wmma_prefill(
+    const strata::kernels::gfx1101_wmma::UniversalPrefillArgs& args) noexcept {
+    if (!strata::kernels::gfx1101_wmma::universal_wmma_prefill_enabled()) return false;
+    return strata::kernels::gfx1101_wmma::launch_universal_wmma_prefill(args);
+}
+#endif
 
 }  // namespace strata::prefill::fused::p1a

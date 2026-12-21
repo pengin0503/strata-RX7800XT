@@ -35,7 +35,10 @@ namespace strata::hip_gfx1101 {
 // 1. gfx1101 (RX 7800 XT) Hardware Constants
 // ============================================================================
 
+#ifndef STRATA_HIP_GFX1101_KWAVESIZE_DEFINED
+#define STRATA_HIP_GFX1101_KWAVESIZE_DEFINED
 inline constexpr uint32_t kWaveSize = 32u;
+#endif
 inline constexpr uint32_t kWmmaM = 16u;
 inline constexpr uint32_t kWmmaN = 16u;
 inline constexpr uint32_t kWmmaK = 16u;

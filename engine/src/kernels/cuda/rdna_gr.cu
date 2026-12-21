@@ -44,6 +44,7 @@ void rdna_gr_init();
 #include "../hip/rdna_gr_t26_lowvgpr_gfx1101.hpp"
 #if defined(__gfx1101__)
 #include "../hip/swift_w7_kq_gr_callsite_bridge_gfx1101.hpp"
+#include "../hip/swift_w8_to_w11_unified_bridge_gfx1101.hpp"
 #endif
 namespace {
 
@@ -1395,6 +1396,15 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     const bool fine_up = reader.fine;
     const int rw = gr_down_rw_requested();
     const int rows = m.a[0].w_inject ? PR : LR;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    const bool w7_gr_hc_ok = is_gfx1101 &&
+        strata::kernels::swift_w7_kq_gr_bridge::w7_gr_hc_bridge_eligible(N, HC, LR, T);
+    const uint32_t w8_11_mask = strata::swift_bridge::w8_to_w11_active_mask();
+    const bool w11_deferred_hc =
+        (w8_11_mask & (1u << strata::swift_bridge::kW11DeferredMoeHcQsa)) != 0u;
+    (void) w7_gr_hc_ok;
+    (void) w11_deferred_hc;
+#endif
     if constexpr (T <= 6 && N == 2048 && LR == 256 && HC == 4) {
         if (m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64 && rw == 2) {
             const bool bf16_fused_env = rdna_gr_env_bool("STRATA_GR_BF16_FUSED", false);

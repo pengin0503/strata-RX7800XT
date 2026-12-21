@@ -127,7 +127,7 @@ __device__ __forceinline__ float gtc_pow2(int e) { return __int_as_float((e + 12
 // the power of two that puts m = max |x| >= 0 in [2^14, 2^15): f16 hi never overflows (65504) and the low part of
 // every entry within 2^-17 of the max stays normal; clamped so that the compensating powers stay far from f32's range
 __device__ __forceinline__ int gtc_scale_exp(float m) {
-    if (m == 0.0f) return 0;
+    if (m == 0.0f || !isfinite(m)) return 0;
     const int e = 14 - ((__float_as_int(m) >> 23) - 127);
     return e < -40 ? -40 : (e > 40 ? 40 : e);
 }
@@ -657,12 +657,12 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                     float ss = 0.0f;
 #pragma unroll
                     for (int w = 0; w < GTC_CW; ++w) ss += rss[w * GCH + t];
-                    const float rn = rsqrtf(ss / (float) S + eps);
+                    const float denom_rn = fmaxf(ss / (float) S + eps, 1e-12f); const float rn = isfinite(denom_rn) ? rsqrtf(denom_rn) : 0.0f;
 #pragma unroll
                     for (int hc = 0; hc < 2; ++hc) {
                         const int col = c0 + gid + 8 * hc;
                         const float zz = zr[nt][e + 2 * hc];
-                        const float v = ot[nt][e + 2 * hc] * rn * gm2[hc] * (1.0f / (1.0f + __expf(-zz)));
+                        const float v = ot[nt][e + 2 * hc] * rn * gm2[hc] * (1.0f / (1.0f + __expf(-fminf(fmaxf(zz, -88.0f), 88.0f))));
                         y16[(c_t0 + t) * ld16 + (size_t) vh * S + col] = __half_as_ushort(__float2half_rn(v));
                     }
                 }

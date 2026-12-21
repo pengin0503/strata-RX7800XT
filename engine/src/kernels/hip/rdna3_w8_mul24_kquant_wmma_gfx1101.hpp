@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "rdna3_gfx1101_common.hpp"
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
@@ -125,9 +126,7 @@ static_assert(kQ6KMaxAbsScaledDot == 8388608 &&
 //   - "0" -> disabled (falls back to 32-bit integer multiply).
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_W8_MUL24_KQUANT_WMMA");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_W8_MUL24_KQUANT_WMMA", true);
 }
 
 // ============================================================================
@@ -197,14 +196,7 @@ STRATA_W8_MUL24_HD int32_t rdna3_mad_i32_i24(int32_t a, int32_t b, int32_t c) no
 STRATA_W8_MUL24_HD void rdna3_dual_fmac_f32(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("v_dual_fmac_f32 %0, %2, %3 :: v_dual_fmac_f32 %1, %4, %5"
-                 : "+v"(acc0), "+v"(acc1)
-                 : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
-#else
-    acc0 = std::fmaf(a0, b0, acc0);
-    acc1 = std::fmaf(a1, b1, acc1);
-#endif
+    strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
 // ============================================================================

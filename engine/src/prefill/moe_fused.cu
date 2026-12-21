@@ -25,6 +25,11 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/gfx1101_bucketed_wmma_prefill.cuh"
+#include "../kernels/hip/gfx1101_fused_swiglu_q8_quant.cuh"
+#endif
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -281,6 +286,11 @@ __device__ __forceinline__ void h11p_scan_table(Tables tb, int E, int c, int nt,
     if (w == 0) {
         const bool live = lane < (Bounds ? 16 : 24) && (lane & 7) < nw;
         const int total = h11p_inclusive8(live ? sh[lane] : 0, lane, [](int x, int delta) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+            if (delta == 1) return __builtin_amdgcn_update_dpp(0, x, 0x111, 0xF, 0xF, true);
+            if (delta == 2) return __builtin_amdgcn_update_dpp(0, x, 0x112, 0xF, 0xF, true);
+            if (delta == 4) return __builtin_amdgcn_update_dpp(0, x, 0x114, 0xF, 0xF, true);
+#endif
             return __shfl_up_sync(kWarpFullMask, x, delta);
         });
         if (live) sh[lane] = total;
@@ -1166,5 +1176,30 @@ void experts(const Batch& b, int n_expert, int64_t n, const void* scratch, const
 #endif
     ck(cudaGetLastError(), "experts");
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+strata::hip_gfx1101::BucketTileSpec gfx1101_select_prefill_bucket_spec(uint32_t m) noexcept {
+    const auto b = strata::hip_gfx1101::select_prefill_token_bucket(m);
+    const auto spec = strata::hip_gfx1101::get_bucket_tile_spec(b);
+    return spec;
+}
+
+bool try_launch_gfx1101_swiglu_q8_fp16(
+    const uint16_t* gate,
+    const uint16_t* up,
+    uint8_t* dst_q8_1,
+    std::size_t rows,
+    std::size_t inter_dim,
+    void* stream) noexcept {
+    if (!dev_info().route_gfx1101) return false;
+    if (!gate || !up || !dst_q8_1 || rows == 0u ||
+        inter_dim == 0u || (inter_dim % strata::gfx1101::swiglu_q8::kBlockSize) != 0u) {
+        return false;
+    }
+    return strata::gfx1101::swiglu_q8::launch_fused_swiglu_q8_1_wave32<
+               strata::gfx1101::swiglu_q8::InputDType::FP16>(
+               gate, up, dst_q8_1, rows, inter_dim, static_cast<hipStream_t>(stream)) == hipSuccess;
+}
+#endif
 
 }  // namespace strata::prefill::fused

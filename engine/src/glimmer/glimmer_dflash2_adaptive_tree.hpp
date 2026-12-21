@@ -394,9 +394,18 @@ class AdaptiveTreeTopologyController {
       const float miss = 1.0f - p;
       const float conf_scale = std::clamp(p * 1.4f, 0.0f, 1.0f);
       const float entropy_damp = 1.0f - 0.35f * spread;
-      const float width_gain = 1.0f - std::pow(0.72f, static_cast<float>(width - 1U));
+      // Wave s11p34: constexpr LUT avoids std::pow in per-step tree topology scoring.
+      static constexpr std::array<float, 16> kPow072 = {
+          1.0f, 0.72f, 0.5184f, 0.373248f, 0.26873856f, 0.19349176f,
+          0.13931407f, 0.10030613f, 0.07222041f, 0.05199870f, 0.03743906f,
+          0.02695612f, 0.01940841f, 0.01397405f, 0.01006132f, 0.00724415f};
+      const uint32_t exp_idx = width - 1U;
+      const float p072 = (exp_idx < kPow072.size())
+                             ? kPow072[exp_idx]
+                             : std::pow(0.72f, static_cast<float>(exp_idx));
+      const float width_gain = 1.0f - p072;
       const float extra_capture = conf_scale * entropy_damp * 0.75f * width_gain;
-      return std::clamp(p + miss * extra_capture, p, 0.99f);
+      return std::clamp(p + miss * extra_capture, p, std::max(p, 0.99f));
     };
 
     switch (preset) {
@@ -584,7 +593,7 @@ class AdaptiveTreeTopologyController {
     if (!std::isfinite(cfg.deep_chain_accept_threshold)) cfg.deep_chain_accept_threshold = 0.75f;
     if (!std::isfinite(cfg.balanced_accept_threshold)) cfg.balanced_accept_threshold = 0.35f;
     if (!std::isfinite(cfg.wide_fan_accept_threshold)) cfg.wide_fan_accept_threshold = 0.20f;
-    if (!std::isfinite(cfg.switch_throughput_margin)) cfg.switch_throughput_margin = 0.04f;
+    if (!std::isfinite(cfg.switch_throughput_margin)) cfg.switch_throughput_margin = 0.01f;
     cfg.switch_throughput_margin = std::clamp(cfg.switch_throughput_margin, 0.0f, 0.5f);
     cfg.hysteresis_steps = std::max<uint32_t>(cfg.hysteresis_steps, 1U);
     return cfg;

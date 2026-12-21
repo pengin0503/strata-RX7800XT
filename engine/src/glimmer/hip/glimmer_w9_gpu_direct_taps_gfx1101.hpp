@@ -31,6 +31,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #endif
@@ -71,24 +73,12 @@ static_assert(kUsesStaticScratchPtr == 0U, "Static scratch pointer is forbidden"
 // ============================================================================
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W9_GPU_DIRECT_TAPS";
 
-[[nodiscard]] inline bool parse_env_default_on(const char* val) noexcept {
-  if (val == nullptr || val[0] == '\0') {
-    return true;
-  }
-  if (std::strcmp(val, "0") == 0 ||
-      std::strcmp(val, "false") == 0 ||
-      std::strcmp(val, "FALSE") == 0 ||
-      std::strcmp(val, "no") == 0 ||
-      std::strcmp(val, "NO") == 0 ||
-      std::strcmp(val, "off") == 0 ||
-      std::strcmp(val, "OFF") == 0) {
+[[nodiscard]] inline bool gpu_direct_taps_enabled() noexcept {
+  if (const char* v = std::getenv(kEnvVar);
+      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
     return false;
   }
-  return true;
-}
-
-[[nodiscard]] inline bool gpu_direct_taps_enabled() noexcept {
-  return parse_env_default_on(std::getenv(kEnvVar));
+  return strata::rdna3::env_enabled(kEnvVar, true);
 }
 
 // ============================================================================
@@ -120,15 +110,13 @@ inline void store_vec4_u16(uint16_t* ptr, const Vec4u32& v) noexcept {
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
 __device__ __forceinline__ void gfx1101_gl0_inv() noexcept {
-  asm volatile("buffer_gl0_inv\n\t" ::: "memory");
+  // Delegates to shared gfx1101 buffer_gl0_inv primitive.
+  strata::rdna3::gl0_inv();
 }
 
 __device__ __forceinline__ uint32_t gfx1101_perm_identity(uint32_t word) noexcept {
-  uint32_t out;
-  asm volatile("v_perm_b32 %0, %1, %1, %2"
-               : "=v"(out)
-               : "v"(word), "v"(0x03020100U));
-  return out;
+  // Delegates to shared gfx1101 v_perm_b32 primitive.
+  return strata::rdna3::perm_b32(word, word, 0x03020100U);
 }
 
 __device__ __forceinline__ Vec4u32 load_vec4_u16_device(const uint16_t* ptr) noexcept {

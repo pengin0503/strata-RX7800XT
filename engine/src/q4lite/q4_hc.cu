@@ -23,6 +23,11 @@ namespace dk = strata::ling32::gpu::dev;
 
 #include "q4_hc_kernels.cuh"
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#include "../kernels/hip/swift_w7_kq_gr_callsite_bridge_gfx1101.hpp"
+#include "../kernels/hip/swift_w8_to_w11_unified_bridge_gfx1101.hpp"
+#endif
+
 namespace strata::q4lite::gpu {
 
 namespace {
@@ -127,6 +132,15 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
     const uint32_t flags = (env_flags & kHcEnvValid) ? env_flags : hc_resolve_env_flags();
     const bool fuse_xr = (xr != nullptr) && ((D & 127) == 0);
     const float inv_hc = 1.0f / static_cast<float>(hc);
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    const bool w7_hc_eligible =
+        strata::kernels::swift_w7_kq_gr_bridge::w7_gr_hc_bridge_eligible(D, hc, rank, N);
+    const uint32_t w8_11_hc_mask = strata::swift_bridge::w8_to_w11_active_mask();
+    const bool w11_deferred_hc_on =
+        (w8_11_hc_mask & (1u << strata::swift_bridge::kW11DeferredMoeHcQsa)) != 0u;
+    (void) w7_hc_eligible;
+    (void) w11_deferred_hc_on;
+#endif
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     if ((flags & kHcEnvWave32) && hc == 4 && D == 2048 && rank == 256 &&
         is_aligned16(h) && is_aligned16(norm_w) && is_aligned16(t) && is_aligned16(x) &&

@@ -10,6 +10,9 @@
 
 #include "strata/kernels/hip_unsloth_dp4a.hpp"
 #include "strata/kernels/hip_unsloth_wmma.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "gfx1101_cuh_kv_k5v4_dp4a_bridge.hpp"
+#endif
 
 #define GGML_COMMON_DECL_HIP
 #define GGML_COMMON_IMPL_HIP
@@ -28,6 +31,26 @@ constexpr int kMaxGridY = 65535;
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "hip_unsloth_dp4a requires RDNA3 Wave32 (gfx1101)");
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
+inline constexpr bool kDp4aBridgeIu8Only =
+    strata::kernels::gfx1101_bridge_b::get_contract().use_iu8_dot4_only;
+static_assert(strata::kernels::gfx1101_bridge_b::kWaveSize == 32,
+              "hip_unsloth_dp4a bridge requires Wave32");
+static_assert(strata::kernels::gfx1101_bridge_b::kScratchBytes == 0u,
+              "hip_unsloth_dp4a bridge requires SCR = 0 B");
+static_assert(strata::kernels::gfx1101_bridge_b::kKvFp8Enabled == 0,
+              "hip_unsloth_dp4a bridge requires STRATA_KV_FP8 = 0");
+static_assert(kDp4aBridgeIu8Only,
+              "hip_unsloth_dp4a bridge must enforce v_dot4_i32_iu8 only on RDNA3");
+
+// Compile-time and host-safe RDNA3 DP4A bridge hook (v_dot4_i32_iu8 semantics).
+__host__ __device__ __forceinline__ int32_t hip_dp4a_bridge_iu8_ref(uint32_t a_i8,
+                                                                    uint32_t b_u8,
+                                                                    int32_t c) noexcept {
+    return strata::kernels::gfx1101_bridge_b::dot4_i32_iu8_ref(a_i8, b_u8, c);
+}
 #endif
 
 #if defined(__gfx1101__)
@@ -789,6 +812,9 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_down_lds_kernel(
 bool hip_unsloth_dp4a_mmvq(int ggml_type, const void* W_quant, const void* X_q8_1, float* Y,
                            int n_in, int n_out, int ncols, float global_scale, void* stream) {
     if (!W_quant || !X_q8_1 || !Y || n_in <= 0 || n_out <= 0 || ncols < 1) return false;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (!kDp4aBridgeIu8Only) return false;
+#endif
     const std::size_t rb = hip_quant_row_bytes(ggml_type, n_in);
     if (rb == 0u) return false;
 

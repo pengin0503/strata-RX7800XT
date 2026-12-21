@@ -666,7 +666,7 @@ __device__ __forceinline__ void dws_row40(const uint8_t* row, const block_q8_1* 
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
         s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x164, 0xF, 0xF, true));
         s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x162, 0xF, 0xF, true));
         s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x161, 0xF, 0xF, true));
@@ -738,7 +738,7 @@ __device__ __forceinline__ void dws_row20(const uint8_t* row, const block_q8_1* 
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         s[c] = __fadd_rn(s[c], s16[c]);
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
         s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x168, 0xF, 0xF, true));
         s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x164, 0xF, 0xF, true));
         s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x162, 0xF, 0xF, true));

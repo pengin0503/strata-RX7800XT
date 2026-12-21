@@ -110,6 +110,13 @@ GtcScratch gdn_tc_scratch() {
 __device__ __forceinline__ float gtc_warp_max(float v) {
 #if STRATA_GDN_TC_SM80
     return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(v)));
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__GFX11__) || defined(__gfx1101__)) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x164, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x162, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xF, 0xF, false)));
+    return v;
 #else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
@@ -631,9 +638,15 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
                     float ps = ot[nt][e] * ot[nt][e] + ot[nt][e + 2] * ot[nt][e + 2];
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__GFX11__) || defined(__gfx1101__)) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+                    ps += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(ps), 0x164, 0xF, 0xF, true));
+                    ps += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(ps), 0x168, 0xF, 0xF, true));
+                    ps += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(ps), 0x76543210u, 0xfedcba98u, false, true));
+#else
                     ps += __shfl_xor_sync(0xffffffffu, ps, 4);
                     ps += __shfl_xor_sync(0xffffffffu, ps, 8);
                     ps += __shfl_xor_sync(0xffffffffu, ps, 16);
+#endif
                     if (gid == 0) rss[warp * GCH + 8 * nt + 2 * tig + e] = ps;
                 }
         } else {

@@ -9,10 +9,34 @@
 #include "q4_env.hpp"
 
 #include "ling32_kernels.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+#include <cstdio>
+#include <cstdlib>
+#include "../kernels/hip/gfx1101_fused_qknorm_rope_kvquant.cuh"
+#endif
 
 namespace strata::q4lite::gpu {
 
 namespace {
+
+#if defined(__HIP_PLATFORM_AMD__)
+static inline void glue_fused_t7_qknorm_hook_once(int n_tokens, int head_dim) noexcept {
+    namespace t7 = strata::kernels::hip_fused_t7;
+    static_assert(t7::kScratchBytes == 0 && t7::kKernelLdsBytes == 0, "fused t7 qknorm/rope/kv must be 0 B scratch/LDS");
+    static_assert(t7::kWaveSize == 32 && t7::kSinkTokens == 16, "fused t7 requires Wave32 and Sink-16");
+    static std::atomic<bool> s_logged{false};
+    if (s_logged.exchange(true, std::memory_order_relaxed)) return;
+    const bool hd_match = (head_dim == t7::kHeadDim);
+    if (const char* tel = std::getenv("STRATA_SWIFT_TELEMETRY"); tel && tel[0] == '1' && tel[1] == '\0') {
+        s_logged = true;
+        std::fprintf(stderr,
+                     "[q4_glue] fused_t7_qknorm_rope_kvquant hd=%d hd_match=%d tokens=%d sink=%d SCR=0B\n",
+                     head_dim, hd_match ? 1 : 0, n_tokens, t7::kSinkTokens);
+    }
+    (void)hd_match;
+    (void)n_tokens;
+}
+#endif
 
 inline bool dev_is_warp32(int dev) {
     static std::atomic<int> cache[64];
@@ -32,8 +56,16 @@ inline bool dev_is_warp32(int dev) {
 }
 
 // ---- RDNA3 gfx1101 Wave32 toggle (default ON, ΔKLD = 0.0, STRATA_Q4_SPEC_WAVE32=0 disables) + Wave64-safe guard
+inline bool glue_env_cached(std::atomic<int>& slot, const char* name, bool default_on) {
+    const int c = slot.load(std::memory_order_relaxed);
+    if (c != 0) return c == 2;
+    const bool v = default_on ? env_default_on(name) : env_is_one(name);
+    slot.store(v ? 2 : 1, std::memory_order_relaxed);
+    return v;
+}
 inline bool spec_wave32_enabled() {
-    if (!env_default_on("STRATA_Q4_SPEC_WAVE32")) return false;
+    static std::atomic<int> cache{0};
+    if (!glue_env_cached(cache, "STRATA_Q4_SPEC_WAVE32", true)) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     return dev_is_warp32(dev);
@@ -88,8 +120,13 @@ __device__ __forceinline__ float block_sum_w32(float v, float* sh) {
     return sh[0];
 }
 
-__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
-__device__ __forceinline__ float siluf_(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigmoidf_(float x) {
+    return 1.0f / (1.0f + expf(-fminf(fmaxf(x, -88.0f), 88.0f)));
+}
+__device__ __forceinline__ float siluf_(float x) {
+    if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
+    return x / (1.0f + expf(-fminf(fmaxf(x, -88.0f), 88.0f)));
+}
 
 // block-wide sum of v over blockDim.x threads (<= 1024); every thread gets the result
 __device__ __forceinline__ float block_sum(float v, float* sh) {
@@ -400,7 +437,7 @@ __global__ void __launch_bounds__(256, 4) ple_gate_kernel(const float* __restric
     float acc = 0.0f;
     for (int d = threadIdx.x; d < D; d += blockDim.x) acc += key_n[base + d] * q_n[base + d];
     acc = block_sum(acc, sh);
-    float gate = acc / sqrtf(static_cast<float>(D));
+    float gate = (D > 0 && isfinite(acc)) ? (acc / sqrtf(static_cast<float>(D))) : 0.0f;
     const float sgn = gate > 0.0f ? 1.0f : (gate < 0.0f ? -1.0f : 0.0f);
     gate = sqrtf(fmaxf(fabsf(gate), 1e-6f)) * sgn;
     const float sg = sigmoidf_(gate);
@@ -421,7 +458,7 @@ __global__ void __launch_bounds__(256, 4) ple_gate_w32_kernel(const float* __res
         acc += kv.x * qv.x + kv.y * qv.y + kv.z * qv.z + kv.w * qv.w;
     }
     acc = block_sum_w32(acc, sh);
-    float gate = acc / sqrtf(static_cast<float>(D));
+    float gate = (D > 0 && isfinite(acc)) ? (acc / sqrtf(static_cast<float>(D))) : 0.0f;
     const float sgn = gate > 0.0f ? 1.0f : (gate < 0.0f ? -1.0f : 0.0f);
     gate = sqrtf(fmaxf(fabsf(gate), 1e-6f)) * sgn;
     const float sg = sigmoidf_(gate);
@@ -637,6 +674,9 @@ bool ple_norm_gate_norm_fused(const float* ple_key, const float* norm_key, const
                               const float* value, const float* norm_conv, int N, int hc, int D, float eps,
                               float* gv, float* gvn, cudaStream_t s) {
     if (N <= 0 || hc <= 0 || D <= 0 || (D & 3) != 0) return false;
+#if defined(__HIP_PLATFORM_AMD__)
+    glue_fused_t7_qknorm_hook_once(N, D);
+#endif
     if (!is_aligned16(ple_key) || !is_aligned16(norm_key) || !is_aligned16(h) || !is_aligned16(norm_query) ||
         !is_aligned16(value) || !is_aligned16(norm_conv) || !is_aligned16(gv) || !is_aligned16(gvn) ||
         !spec_wave32_enabled()) {
@@ -702,7 +742,7 @@ __global__ void __launch_bounds__(256, 4) ple_conv_hist_n1_w32_kernel(
 
 void ple_conv_add(float* h, const float* gv, const float* gvn, const float* w, float* hist, float* scratch, int N, int ch, int K, int dil, cudaStream_t s) {
     const int H = (K - 1) * dil;
-    const bool legacy_hist = env_is_one("STRATA_Q4_PLE_HIST_LEGACY_COPY");
+    const bool legacy_hist = ([]() { static std::atomic<int> c{0}; return glue_env_cached(c, "STRATA_Q4_PLE_HIST_LEGACY_COPY", false); }());
     const bool vec4_w32 = (ch & 3) == 0 && is_aligned16(h) && is_aligned16(gv) && is_aligned16(gvn) && spec_wave32_enabled();
     if (N == 1 && !legacy_hist && H > 0 && H <= 16 && vec4_w32) {
         ple_conv_hist_n1_w32_kernel<<<((ch >> 2) + 255) / 256, 256, 0, s>>>(h, gv, gvn, w, hist, ch, K, dil);
@@ -990,7 +1030,7 @@ void argmax_rows_par(const float* logits, int N, int V, int* out, int slot, cuda
 }
 
 void argmax_rows_q4(const float* logits, int N, int V, int* out, int slot, cudaStream_t s) {
-    if (env_default_on("STRATA_Q4_D_ARGMAX")) argmax_rows_par(logits, N, V, out, slot, s);
+    if (([]() { static std::atomic<int> c{0}; return glue_env_cached(c, "STRATA_Q4_D_ARGMAX", true); }())) argmax_rows_par(logits, N, V, out, slot, s);
     else strata::ling32::gpu::argmax_rows(logits, N, V, out, s);
 }
 

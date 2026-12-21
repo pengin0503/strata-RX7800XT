@@ -28,6 +28,9 @@
 #include <limits>
 #include <span>
 #include <vector>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 namespace strata::glimmer::lmhead {
 
@@ -56,7 +59,8 @@ static_assert(kQ6KRowBytes == 5460U, "Q6_K LM-head row size must be 5,460 bytes"
 // Numeric & Ordering Helpers
 // ============================================================================
 [[nodiscard]] inline float sanitize_logit_f32(float x) noexcept {
-  if (std::isnan(x)) {
+  // Wave s11p38: guard both NaN and +Inf so a non-finite overflow cannot hijack top-k.
+  if (std::isnan(x) || (std::isinf(x) && x > 0.0f)) {
     return -std::numeric_limits<float>::infinity();
   }
   return x;
@@ -75,8 +79,41 @@ static_assert(kQ6KRowBytes == 5460U, "Q6_K LM-head row size must be 5,460 bytes"
 [[nodiscard]] inline float dot_row_f32(const float* x,
                                        const float* w_row,
                                        uint32_t hidden_size) noexcept {
+  // Wave s11p38: 4-accumulator AVX2+FMA FP32 dot product (32 floats/iter) with scalar tail.
+  uint32_t j = 0U;
   float acc = 0.0f;
-  for (uint32_t j = 0; j < hidden_size; ++j) {
+#if defined(__AVX2__) && defined(__FMA__)
+  __m256 v0 = _mm256_setzero_ps();
+  __m256 v1 = _mm256_setzero_ps();
+  __m256 v2 = _mm256_setzero_ps();
+  __m256 v3 = _mm256_setzero_ps();
+  for (; j + 32U <= hidden_size; j += 32U) {
+    v0 = _mm256_fmadd_ps(_mm256_loadu_ps(x + j), _mm256_loadu_ps(w_row + j), v0);
+    v1 = _mm256_fmadd_ps(_mm256_loadu_ps(x + j + 8U), _mm256_loadu_ps(w_row + j + 8U), v1);
+    v2 = _mm256_fmadd_ps(_mm256_loadu_ps(x + j + 16U), _mm256_loadu_ps(w_row + j + 16U), v2);
+    v3 = _mm256_fmadd_ps(_mm256_loadu_ps(x + j + 24U), _mm256_loadu_ps(w_row + j + 24U), v3);
+  }
+  __m256 vs = _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3));
+  for (; j + 8U <= hidden_size; j += 8U) {
+    vs = _mm256_fmadd_ps(_mm256_loadu_ps(x + j), _mm256_loadu_ps(w_row + j), vs);
+  }
+  __m128 hi = _mm256_extractf128_ps(vs, 1);
+  __m128 lo = _mm256_castps256_ps128(vs);
+  __m128 sum4 = _mm_add_ps(lo, hi);
+  sum4 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+  sum4 = _mm_add_ss(sum4, _mm_shuffle_ps(sum4, sum4, 1));
+  acc = _mm_cvtss_f32(sum4);
+#else
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  for (; j + 4U <= hidden_size; j += 4U) {
+    acc0 += x[j] * w_row[j];
+    acc1 += x[j + 1U] * w_row[j + 1U];
+    acc2 += x[j + 2U] * w_row[j + 2U];
+    acc3 += x[j + 3U] * w_row[j + 3U];
+  }
+  acc = (acc0 + acc1) + (acc2 + acc3);
+#endif
+  for (; j < hidden_size; ++j) {
     acc += x[j] * w_row[j];
   }
   return sanitize_logit_f32(acc);
@@ -128,9 +165,9 @@ struct TopKBuffer {
       return;
     }
     const TopKCandidate cand{token_id, sanitize_logit_f32(logit)};
-    sorted = false;
 
     if (count < capacity) {
+      sorted = false;
       items[count] = cand;
       sift_up(count);
       ++count;
@@ -139,6 +176,7 @@ struct TopKBuffer {
 
     // Min-heap root is the worst element currently retained.
     if (candidate_better(cand, items[0])) {
+      sorted = false;
       items[0] = cand;
       sift_down(0U);
     }
@@ -541,6 +579,7 @@ struct ShortlistScoreResult {
 
   res.shortlist_accepted = false;
   res.fell_back_to_exact = true;
+  res.shortlist_top1_prob = 0.0f;
   res.total_rows_scored += exact_stats.rows_scored;
   res.argmax_token_id = res.topk.items[0].token_id;
   res.top1_logit = res.topk.items[0].logit;

@@ -147,7 +147,7 @@ __global__ void __launch_bounds__(32 * GW_VPK, 2) gdn_wmma_prep_kernel(const flo
         const float kk_v = (GW_VPK == 1 || w == 0) ? kk[v] : s_kk[t * GW_CK + c];
         const float qk_v = (GW_VPK == 1 || w == 0) ? qk[v] : s_qk[t * GW_CK + c];
         if (c <= t) {
-            const float decay = __expf(sg[w][t] - g_c);
+            const float decay = gw_safe_decay_exp(sg[w][t] - g_c);
             sa[w][t * GW_CK + c] = c < t ? sb[w][t] * decay * kk_v : 0.0f;
             out[GW_CK * GW_CK + t * GW_CK + c] = (_Float16) (decay * qk_v);
         } else {
@@ -367,7 +367,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const int t = 2 * v + hi;
-            const float eg_t = __expf(sg[t]);
+            const float eg_t = gw_safe_decay_exp(sg[t]);
             exp_sg[v] = eg_t;
             y[v] = sb[t] * (sv[t * S + col] - eg_t * x[v]);
         }
@@ -389,9 +389,9 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
         const float gl = sg[GW_CK - 1];
         gw_f8 dd;
 #pragma unroll
-        for (int v = 0; v < 8; ++v) dd[v] = __expf(gl - sg[2 * v + hi]) * d[v];
+        for (int v = 0; v < 8; ++v) dd[v] = gw_safe_decay_exp(gl - sg[2 * v + hi]) * d[v];
         const gw_h16 db = gw_acc_to_b(dd, ps);
-        const float eg = __expf(gl);
+        const float eg = gw_safe_decay_exp(gl);
 #pragma unroll
         for (int j = 0; j < S / 16; ++j) s[j] = gw_mma(gw_ld(skt + (16 * j + c) * GW_CK), db, s[j] * eg);
         gw_lds_barrier();   // (2) the sums of o^2
@@ -401,7 +401,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
             const int t = 2 * v + hi;
             const gw_f4 n0 = *reinterpret_cast<const gw_f4*>(&sn[t * GW_NW]), n1 = *reinterpret_cast<const gw_f4*>(&sn[t * GW_NW + 4]);
             const float ss = n0[0] + n0[1] + n0[2] + n0[3] + n1[0] + n1[1] + n1[2] + n1[3];
-            so[t * S + col] = o[v] * rsqrtf(ss * (1.0f / S) + eps) * g_col;
+            so[t * S + col] = o[v] * gw_safe_rsqrt(ss * (1.0f / S), eps) * g_col;
         }
     }
     __asm__ volatile("" ::"v"(touched));

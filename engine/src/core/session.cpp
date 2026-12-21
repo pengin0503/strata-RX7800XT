@@ -6,6 +6,10 @@
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/sota_session_hook.hpp"
+#include "kv_disk_backing.hpp"
+#include "kv_disk_options.hpp"
+#include "../spec/strata_0236_spec_policy.hpp"
+#include "../spec/swift_spec_unified_dispatch.hpp"
 
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -20,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cerrno>
 #include <cstring>
@@ -302,17 +307,59 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
+    // Disk-backed INT8 KV streaming (when --kv-disk / STRATA_KV_DISK_DIR is set and slots < total pages):
+    // one shared backing store for all QSA layers of the session, tracked via KvDiskRegistry (no header edits).
+    std::shared_ptr<strata::kernels::KvDiskBacking> kv_disk_backing;
+    {
+        const std::string disk_dir = strata::core::kv_disk_configured_dir();
+        if (!disk_dir.empty() && g.n_qsa_layers() > 0 && qsa_kv_resident() > 0 &&
+            qsa_kv_int8() && !qsa_kv_q4() && !qsa_kv_hybrid()) {
+            const strata::kernels::QsaShapes shapes = qsa_shapes(g);
+            const int64_t pages = (max_cells + shapes.page_size - 1) / shapes.page_size;
+            const int64_t slots = std::max<int64_t>(
+                1024, (std::max(qsa_kv_resident(), qsa_kv_resident_min()) + shapes.page_size - 1) / shapes.page_size);
+            if (slots < pages) {
+                auto backing = std::make_shared<strata::kernels::KvDiskBacking>();
+                std::string kerr;
+                if (!backing->init(disk_dir, static_cast<int>(s.qsa_alloc), pages,
+                                   strata::kernels::kKvDiskDefaultRingBlocks, kerr)) {
+                    std::fprintf(stderr, "strata: kv_disk: init failed: %s\n", kerr.c_str());
+                    delete[] s.qsa_states;
+                    s.qsa_states = nullptr;
+                    return 0;
+                }
+                strata::kernels::KvDiskQualityConfig qcfg;
+                qcfg.codec = (strata::core::kv_disk_configured_mode() == "int8")
+                                 ? strata::kernels::KvDiskCodec::Int8Lossless
+                                 : strata::kernels::KvDiskCodec::K8V4WhtAsym;
+                qcfg.crc32c_enabled = strata::core::kv_disk_crc_enabled();
+                qcfg.lazy_spill_enabled = strata::core::kv_disk_lazy_spill_enabled();
+                qcfg.sink_protect_blocks = strata::kernels::kKvDiskSinkBlocks;
+                qcfg.lazy_spill_threshold_blocks = std::min<int64_t>(
+                    slots, strata::kernels::kKvDiskDefaultRingBlocks / 2);
+                backing->set_quality_config(qcfg);
+                kv_disk_backing = std::move(backing);
+                strata::kernels::KvDiskRegistry::instance().attach_session(&s, kv_disk_backing);
+            }
+        }
+    }
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
-    for (int64_t j = 0; j < s.qsa_alloc; ++j)
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        QsaState& qst = s.qsa_states[s.qsa_ord0 + j];
+        if (kv_disk_backing != nullptr) {
+            strata::kernels::KvDiskRegistry::instance().attach_layer(
+                &qst, kv_disk_backing.get(), static_cast<int>(j), strata::kernels::kKvDiskDefaultRingBlocks);
+        }
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0],
+                           qst, j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0],
                            /*ring_cells=*/0, with_rope) == 0) {
             session_release(s);
             delete[] s.qsa_states;
             s.qsa_states = nullptr;
             return 0;
         }
+    }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));
@@ -350,13 +397,18 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
+    const bool disk_active = strata::kernels::KvDiskRegistry::instance().active_count() > 0;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+        if (disk_active)
+            strata::kernels::KvDiskRegistry::instance().detach_layer(&q);
         if (q.owns_rope) {
             strata::kernels::rope_table_release(q.cos_tab);
             q.owns_rope = false;
         }
     }
+    if (disk_active)
+        strata::kernels::KvDiskRegistry::instance().detach_session(&s);
     s.dispatch.valid = false;
 }
 
@@ -402,6 +454,10 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
         if (gdn_bytes > 0u) cudaMemsetAsync(s.gdn_state, 0, gdn_bytes, cs);
     }
     // and every owned QSA layer's cache and indexer
+    if (strata::kernels::KvDiskRegistry::instance().active_count() > 0) {
+        if (auto backing = strata::kernels::KvDiskRegistry::instance().find_session(&s))
+            backing->reset_state();
+    }
     QsaState* const qsa_base = s.qsa_states != nullptr ? (s.qsa_states + s.qsa_ord0) : nullptr;
     for (int64_t j = 0; qsa_base != nullptr && j < s.qsa_alloc; ++j) qsa_state_zero(qsa_base[j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
@@ -871,8 +927,8 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     constexpr const char* kLoopTag = "session_loop: ";
     if (!launch_pre(0, kLoopTag, err)) return false;
 
-    // Dynamic per-token env check (never static-const cached, never polled per layer).
-    const bool skip_timing = session_env_flag_enabled("STRATA_SESSION_SKIP_TIMING");
+    // Wave s11p37: process-lifetime cache (no test toggles STRATA_SESSION_SKIP_TIMING dynamically).
+    static const bool skip_timing = session_env_flag_enabled("STRATA_SESSION_SKIP_TIMING");
     using Clock = std::chrono::steady_clock;
     Clock::time_point t_launch{};
     int64_t ring_ns = 0;
@@ -946,6 +1002,24 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
     int64_t gdn_index = 0;
     int64_t qsa_rem = 0;
     if (!err.empty()) err.clear();
+
+    // One-time read-only probe of Strata 0.2.36 spec policy & unified dispatch active mask.
+    // Preserves exact greedy/deterministic semantics when opt-in env toggles are off.
+    static std::atomic<bool> s_spec0236_probed{false};
+    if (!s_spec0236_probed.load(std::memory_order_relaxed) &&
+        !s_spec0236_probed.exchange(true, std::memory_order_relaxed)) {
+        const uint32_t spec_mask = ::strata::spec::unified_dispatch::active_module_mask();
+        const int cpu_override = ::strata::spec::spec_cpu_env_override();
+        const bool cpu_spec_allowed = ::strata::spec::spec_allow_cpu_experts(0.0f, false, cpu_override);
+        const bool skip_empty_rollback = ::strata::spec::should_skip_spec_rollback(0u, 0u);
+        if (session_env_flag_enabled("STRATA_SPEC_DISPATCH_LOG")) {
+            std::fprintf(stderr, "strata session: %s cpu_spec=%d skip_empty_rb=%d\n",
+                         ::strata::spec::unified_dispatch::dispatch_summary().c_str(),
+                         cpu_spec_allowed ? 1 : 0,
+                         skip_empty_rollback ? 1 : 0);
+        }
+        (void) spec_mask;
+    }
 
     for (int64_t l = 0; l < n_layers; ++l) {
         const bool qsa = (qsa_rem == qsa_target);

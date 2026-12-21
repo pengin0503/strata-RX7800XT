@@ -13,6 +13,11 @@
 
 #include <cstdint>
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#include "../kernels/hip/swift_w7_kq_gr_callsite_bridge_gfx1101.hpp"
+#include "../kernels/hip/swift_w8_to_w11_unified_bridge_gfx1101.hpp"
+#endif
+
 namespace strata::q4lite::gpu {
 
 namespace {
@@ -67,7 +72,8 @@ __device__ __forceinline__ float q4_w32_sum_dpp(float v) {
 }
 
 __device__ __forceinline__ void load_s8f_lane(const uint8_t* sbp, int g, int idx0, float& eff, uint2& w) {
-    const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
+    const float Dh_raw = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
+    const float Dh = isfinite(Dh_raw) ? Dh_raw : 0.0f;
     eff = Dh * q4_div255(static_cast<uint32_t>(sbp[2 + g]));
     const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
     const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
@@ -286,7 +292,8 @@ void launch_s8(const void* qv, const float* ep, int rows, int K, const float* x,
 template <bool FILE>
 void dispatch_s8(const void* qv, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s, int nt_hip_opt) {
 #if defined(STRATA_USE_HIP)
-    const bool nt_hip = (nt_hip_opt >= 0) ? (nt_hip_opt != 0) : env_is_one("STRATA_Q4_GEMV_NT_HIP");
+    static const bool s_nt_hip_env = env_is_one("STRATA_Q4_GEMV_NT_HIP");
+    const bool nt_hip = (nt_hip_opt >= 0) ? (nt_hip_opt != 0) : s_nt_hip_env;
 #else
     (void) nt_hip_opt;
     const bool nt_hip = false;
@@ -320,7 +327,13 @@ constexpr int kSwFwhtBpt = 8;
 constexpr int kSwFwhtMaxSlots = 512;
 __device__ unsigned g_sw_fwht_ctr[kSwFwhtMaxSlots];
 
-__device__ __forceinline__ float siluf_sw(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float siluf_sw(float x) {
+    if (isnan(x)) return 0.0f;
+    if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
+    if (x >= 88.0f) return x;
+    if (x <= -88.0f) return 0.0f;
+    return x / (1.0f + expf(-x));
+}
 
 // Paired gate+up dot over file-form S8_K rows: shares activation float4 loads across Wg and Wu with bit-identical accumulation order.
 template <int NT, int UNR = (NT <= 4 ? 2 : 1)>
@@ -467,6 +480,16 @@ __global__ void __launch_bounds__(128, 4) k_fwht128_tile(
 void gemv2_swiglu_fwht128_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const float* act, int N,
                              float* tmp, float* out, int out_stride, cudaStream_t s) {
     if (N <= 0 || rows <= 0) return;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    const bool w9_split_gu_ok =
+        strata::kernels::swift_w9_split_gate_up_mmvq::env_enabled() &&
+        strata::kernels::swift_w9_split_gate_up_mmvq::should_split_gate_up_mmvq_w9(K, N);
+    const uint32_t w8_11_gemv_mask = strata::swift_bridge::w8_to_w11_active_mask();
+    const bool w11_vec4_combine_on =
+        (w8_11_gemv_mask & (1u << strata::swift_bridge::kW11Vec4MoeCombine)) != 0u;
+    (void) w9_split_gu_ok;
+    (void) w11_vec4_combine_on;
+#endif
     const int tiles = rows >> 7;
     if (tiles <= 0) return;
     const int grid_y = (N <= 1) ? N : ((N <= 4) ? (N + 3) / 4 : (N + 7) / 8);
@@ -491,6 +514,10 @@ void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* o
 
 void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s, int nt_hip_opt) {
     if (N <= 0 || rows <= 0 || K <= 0 || !q || !ep || !x || !out) return;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    const bool w9_split_env = strata::kernels::swift_w9_split_gate_up_mmvq::env_enabled();
+    (void) w9_split_env;
+#endif
     dispatch_s8<false>(q, ep, rows, K, x, N, out, out_stride, s, nt_hip_opt);
 }
 

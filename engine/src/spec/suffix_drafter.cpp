@@ -1,6 +1,7 @@
 // src/spec/suffix_drafter.cpp - see include/strata/spec/suffix_drafter.hpp.
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/sam_drafter.hpp"
+#include "swift_spec_unified_dispatch.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -514,8 +515,11 @@ void SuffixDrafter::configure_from_env() {
     periodic_ = repeat && std::strcmp(repeat, "1") == 0;
     const char* probe = std::getenv("STRATA_SHELF_NGRAM_PROBE");
     shelf_probe_ = probe && std::strcmp(probe, "1") == 0;
-    if (shelf_probe_)
-        std::fprintf(stderr, "strata Shelf ngram: index=%d periodic=%d\n", !shelf2_.empty(), periodic_);
+    if (shelf_probe_) {
+        const std::string dispatch_info = unified_dispatch::dispatch_summary();
+        std::fprintf(stderr, "strata Shelf ngram: index=%d periodic=%d [%s]\n",
+                     !shelf2_.empty(), periodic_, dispatch_info.c_str());
+    }
     cons_single_ = std::max(0, read_int("STRATA_SUFFIX_CONS", cons_single_, 0));
     digit0_ = read_int("STRATA_SUFFIX_DIGIT0", digit0_, -1);
     bool want_sam = false;
@@ -924,7 +928,12 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     if (nn > 0 && nn >= nl) return use_number();
     if (nl > 0) last_source_ = 1;
 
-    if (shadow_sam_on_ && total > static_cast<size_t>(min_match_) && !(nl >= max_k && last_match_ >= 12)) {
+    // Wave s11p37: sink dynamically-toggled swift_df2_overlap_w3_enabled() inside shadow_sam_on_ guard.
+    if (shadow_sam_on_ && total > static_cast<size_t>(min_match_) &&
+        !(nl >= max_k &&
+          last_match_ >= ((SharedNgram8Cache::enabled() || swift_df2_overlap_w3_enabled())
+                              ? static_cast<int>(DualOrderSuffixDrafter::kLongOrder)
+                              : 12))) {
         sync_shadow_sam();
         int32_t sb[kStackToksCap];
         int sm = 0;

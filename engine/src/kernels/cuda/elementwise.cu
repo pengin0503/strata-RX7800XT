@@ -39,7 +39,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "elementwise.cu requires Wave32 (gf
 #define STRATA_EW_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
 #define STRATA_EW_DPP_WAVE32 1
 #else
 #define STRATA_EW_DPP_WAVE32 0
@@ -303,10 +303,12 @@ __device__ __forceinline__ float silu_op(float v) {
         if (v <= -88.0f) return 0.0f;
         return __fdividef(v, 1.0f + __expf(-v));
     } else {
+        // Wave s11p35: Pure-FP32 clamped expf (zero FP64 on RDNA3; identical precision for |v| <= 88).
         if (isnan(v)) return v;
         if (!isfinite(v)) return v > 0.0f ? v : 0.0f;
-        const double d = (double) v;
-        return (float) (d / (1.0 + exp(-d)));
+        if (v >= 88.0f) return v;
+        if (v <= -88.0f) return 0.0f;
+        return v / (1.0f + expf(-v));
     }
 }
 

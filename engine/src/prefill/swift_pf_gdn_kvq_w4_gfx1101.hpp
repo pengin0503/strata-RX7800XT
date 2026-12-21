@@ -17,6 +17,8 @@
 //   - ZERO hipMalloc during HIP-Graph capture
 //   - SCR = 0 B
 
+#include "../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -44,7 +46,7 @@ inline bool gdn_kvq_w4_env_enabled() noexcept {
     static std::atomic<int> cached{-1};
     int c = cached.load(std::memory_order_relaxed);
     if (c < 0) {
-        c = parse_gdn_kvq_w4_env(std::getenv("STRATA_PF_GDN_KVQ_W4")) ? 1 : 0;
+        c = strata::rdna3::env_enabled("STRATA_PF_GDN_KVQ_W4", false) ? 1 : 0;
         cached.store(c, std::memory_order_relaxed);
     }
     return c != 0;

@@ -33,6 +33,8 @@
 #include <cstdlib>
 #include <limits>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #endif
@@ -76,11 +78,7 @@ static_assert(kLdsBytes == 0, "LDS must be 0 B");
 // 2. Default-ON Runtime Flag: STRATA_GLIMMER_ASM_LOCAL_ATTN_W6
 // ============================================================================
 [[nodiscard]] inline bool is_asm_local_attn_w6_enabled() noexcept {
-    const char* env = std::getenv("STRATA_GLIMMER_ASM_LOCAL_ATTN_W6");
-    if (env == nullptr || env[0] == '\0') {
-        return true;  // Aggressive default-ON for Wave 6
-    }
-    return !(env[0] == '0' && env[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_GLIMMER_ASM_LOCAL_ATTN_W6", true);
 }
 
 // ============================================================================
@@ -201,21 +199,7 @@ static_assert(kLdsBytes == 0, "LDS must be 0 B");
     int32_t acc,
     uint32_t src_i8x4,
     uint32_t src_u8x4) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("v_dot4_i32_iu8 %0, %1, %2, %0"
-                 : "+v"(acc)
-                 : "v"(src_i8x4), "v"(src_u8x4));
-    return acc;
-#else
-    int32_t sum = acc;
-    for (uint32_t k = 0U; k < 4U; ++k) {
-        const uint32_t shift = k * 8U;
-        const int32_t a = static_cast<int32_t>(static_cast<int8_t>((src_i8x4 >> shift) & 0xFFU));
-        const int32_t b = static_cast<int32_t>(static_cast<uint8_t>((src_u8x4 >> shift) & 0xFFU));
-        sum += a * b;
-    }
-    return sum;
-#endif
+    return strata::rdna3::dot4_iu8(src_i8x4, src_u8x4, acc);
 }
 
 // Exact signed-int8 x signed-int8 dot product using v_dot4_i32_iu8 + XOR-0x80 bias:
@@ -348,14 +332,7 @@ GLIMMER_W6_LA_INLINE void rdna3_online_softmax_update(
 GLIMMER_W6_LA_INLINE void rdna3_vopd_dual_fmac_f32(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    // Paired FMAs lower to VOPD v_dual_fmac_f32 on gfx1101.
-    acc0 = __fmaf_rn(a0, b0, acc0);
-    acc1 = __fmaf_rn(a1, b1, acc1);
-#else
-    acc0 = std::fmaf(a0, b0, acc0);
-    acc1 = std::fmaf(a1, b1, acc1);
-#endif
+    strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
 GLIMMER_W6_LA_INLINE void rdna3_vopd_v_accum_vec_q8(

@@ -411,9 +411,10 @@ class GlimmerPosixHttpServer {
     }
 
     // 5. Dispatch through GlimmerHttpRouter and serialize HTTP/1.1 response
+    // Wave s11p39: Use strict JSON boolean lookup instead of naive substring match.
     if (method == "POST" && target == "/v1/chat/completions" &&
-        router_.has_inference_engine() && body.find("\"stream\"") != std::string::npos &&
-        body.find("true") != std::string::npos) {
+        router_.has_inference_engine() &&
+        strata::glimmer::detail::json_extract_bool(body, "stream").value_or(false)) {
       const std::string hdr =
           "HTTP/1.1 200 OK\r\n"
           "Content-Type: text/event-stream\r\n"
@@ -428,10 +429,10 @@ class GlimmerPosixHttpServer {
         char hex[32];
         const int hlen = std::snprintf(hex, sizeof(hex), "%zx\r\n", frame.size());
         if (hlen <= 0) return false;
-        std::string chunk(hex, static_cast<size_t>(hlen));
-        chunk.append(frame.data(), frame.size());
-        chunk.append("\r\n");
-        return send_all(fd, chunk);
+        // Wave s11p39: Avoid per-frame heap allocation on SSE chunks.
+        return send_all(fd, std::string_view(hex, static_cast<size_t>(hlen))) &&
+               send_all(fd, frame) &&
+               send_all(fd, "\r\n");
       };
       const bool completed = router_.handle_chat_completions_stream(body, send_chunk);
       if (completed) {

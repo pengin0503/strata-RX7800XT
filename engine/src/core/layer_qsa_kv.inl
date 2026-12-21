@@ -323,6 +323,8 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
     bool host_via_register = false;
     uint64_t host_bytes_added = 0;
     auto rollback_init = [&]() {
+        if (strata::kernels::KvDiskRegistry::instance().active_count() > 0)
+            strata::kernels::KvDiskRegistry::instance().detach_layer(&st);
         st.host_step = nullptr;  // interior pointer into host_pos
         if (st.host_pos != nullptr) { (void) cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
         if (st.host_cpu_base != nullptr) {
@@ -334,9 +336,7 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
             st.host = strata::kernels::KvHostPools{};
         }
         if (elastic_pushed && !g_pools.empty()) {
-#if defined(STRATA_USE_HIP)
-            (void) init_stream.sync();  // a later host allocation can fail with pool fills still queued
-#endif
+            (void) init_stream.sync();  // Wave s11p39: sync on both HIP and CUDA before destroying pool
             g_pools.pop_back();
             st.kv_elastic = -1;
         }
@@ -381,6 +381,7 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
         if (full_qsa && kv_grow_tight_enabled()) pool_start_frontier(*pool);
 #endif
         if (!pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; }, init_stream.s)) {
+            (void) init_stream.sync();
             std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
             return 0;
         }
@@ -473,13 +474,26 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
     if (p.mode != 0) {
+        const auto disk_entry = (strata::kernels::KvDiskRegistry::instance().active_count() > 0)
+                                    ? strata::kernels::KvDiskRegistry::instance().find_layer(&st)
+                                    : strata::kernels::KvDiskRegistry::LayerBinding{};
+        const bool disk_mode =
+            (p.mode == 1 && st.kv_int8 && !st.kv_q4 && !st.kv_hybrid && disk_entry.valid());
+        const int64_t code_blocks =
+            disk_mode ? (disk_entry.ring_blocks > 0 ? disk_entry.ring_blocks : strata::kernels::kKvDiskDefaultRingBlocks) : pages;
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
+        const uint64_t code_rows = (uint64_t) code_blocks * s.n_head_kv * s.page_size;
         // Allocate the final packed image directly; host aliases embedded in graphs never move.
-        if (p.mode == 1 && st.kv_int8 && g_kv_cold_prompt > 0 && g_kv_cold_prompt <= max_cells &&
+        if (!disk_mode && p.mode == 1 && st.kv_int8 && g_kv_cold_prompt > 0 && g_kv_cold_prompt <= max_cells &&
             s.n_head_kv == 2 && s.head_dim == 256 && s.page_size == 4 && !strata::kernels::kv_fp8_enabled())
             st.host.cold = strata::kernels::kv_cold_span(g_kv_cold_prompt, st.map.hot);
         const uint64_t saved = st.host.cold.saved_per_pool();
-        const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256 - 2 * saved;
+        const uint64_t scale_elems_per_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP);
+        const uint64_t bytes =
+            disk_mode
+                ? (2u * code_rows * (uint64_t) s.head_dim +
+                   2u * hrows * scale_elems_per_row * sizeof(uint16_t) + 4u * 256u)
+                : ((uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4u * 256u - 2u * saved);
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
         if ((h = kv_host_alloc(bytes, &host_via_register)) == nullptr ||
@@ -503,16 +517,32 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
         Cursor hc{d};
         if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+            st.host.k_scale = hc.take<uint16_t>(hrows * scale_elems_per_row);
             st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
         } else if (st.kv_q4) {
             st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
             st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
         } else if (st.kv_int8) {
-            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim - saved);
-            st.host.v_q = hc.take<int8_t>(hrows * s.head_dim - saved);
-            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-            st.host.v_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+            st.host.k_q = hc.take<int8_t>(code_rows * s.head_dim - saved);
+            st.host.v_q = hc.take<int8_t>(code_rows * s.head_dim - saved);
+            st.host.k_scale = hc.take<uint16_t>(hrows * scale_elems_per_row);
+            st.host.v_scale = hc.take<uint16_t>(hrows * scale_elems_per_row);
+            if (disk_mode) {
+                Cursor hh{h};
+                int8_t* h_kq = hh.take<int8_t>(code_rows * s.head_dim);
+                int8_t* h_vq = hh.take<int8_t>(code_rows * s.head_dim);
+                uint16_t* h_ks = hh.take<uint16_t>(hrows * scale_elems_per_row);
+                uint16_t* h_vs = hh.take<uint16_t>(hrows * scale_elems_per_row);
+                std::string kerr;
+                if (!disk_entry.backing->register_layer(disk_entry.layer_id, h_kq, h_vq, h_ks, h_vs, kerr)) {
+                    std::fprintf(stderr, "strata: kv_disk: register_layer(%d): %s\n",
+                                 disk_entry.layer_id, kerr.c_str());
+                    rollback_init();
+                    return 0;
+                }
+            } else if (disk_entry.valid()) {
+                strata::kernels::KvDiskRegistry::instance().detach_layer(&st);
+            }
         } else {
             st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
@@ -681,6 +711,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
+    if (strata::kernels::KvDiskRegistry::instance().active_count() > 0) {
+        if (const auto disk = strata::kernels::KvDiskRegistry::instance().find_layer(&st); disk.valid())
+            disk.backing->rewind_blocks(disk.layer_id, 0);
+    }
     if (st.idx_pooled_rows > 0) {
         const size_t tail = (size_t) (s.idx_block - 1) * s.idx_dim * sizeof(float);
         const size_t dead = (size_t) s.idx_dim * sizeof(float);
@@ -724,6 +758,16 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream) {
     if (st.kv_mode != 1) return;
+#if defined(STRATA_USE_HIP)
+    if (strata::kernels::KvDiskRegistry::instance().active_count() > 0) {
+        if (const auto disk = strata::kernels::KvDiskRegistry::instance().find_layer(&st); disk.valid()) {
+            strata::kernels::kv_stream_resolve_disk_dispatch(
+                st.map, qsa_attn_pools(st), st.host, disk.backing->dev_for_layer(disk.layer_id),
+                disk.layer_id, ids, steps, n_q, cap, qsa_shapes(g), stream);
+            return;
+        }
+    }
+#endif
     strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
 }

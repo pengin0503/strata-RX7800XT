@@ -188,38 +188,69 @@ namespace detail {
       return res;
     }
 
-    const float raw_p = p_row[tok];
-    const float p_tok = (std::isfinite(raw_p) && raw_p > 0.0f) ? raw_p : 0.0f;
-    const float q_tok = std::max(draft.proposal_dists[i].prob_of(tok), 1e-12f);
-    const float accept_prob = std::clamp(p_tok / q_tok, 0.0f, 1.0f);
-    if (uni(rng) <= accept_prob) {
+    // Wave s11p33: exact FP64 lossless rejection sampling (never accept q==0 or p==0; strict `<`).
+    const double p_tok = (std::isfinite(p_row[tok]) && p_row[tok] > 0.0f) ? static_cast<double>(p_row[tok]) : 0.0;
+    const double q_raw = static_cast<double>(draft.proposal_dists[i].prob_of(tok));
+    const double accept_prob = (p_tok > 0.0 && std::isfinite(q_raw) && q_raw > 0.0)
+                                   ? std::min(1.0, p_tok / q_raw)
+                                   : 0.0;
+    const double u_acc = static_cast<double>(uni(rng));
+    if (u_acc < accept_prob) {
       ++res.accepted_count;
       continue;
     }
 
-    // Sample replacement from exact normalized residual max(0, p_i - q_i)
+    // Wave s11p34: O(V) single-cursor residual sampling (sort <=16 proposal entries on stack,
+    // eliminating O(V * kSelectorTopK) inner scan per rejection).
+    struct QEntry { uint32_t tok; double prob; };
+    std::array<QEntry, DFlash2Config::kSelectorTopK> q_sorted{};
+    uint32_t q_n = 0U;
+    const auto& qd = draft.proposal_dists[i];
+    const uint32_t q_lim = std::min<uint32_t>(qd.count, DFlash2Config::kSelectorTopK);
+    for (uint32_t j = 0U; j < q_lim; ++j) {
+      const float qp = qd.probs[j];
+      if (std::isfinite(qp) && qp > 0.0f) {
+        q_sorted[q_n++] = QEntry{qd.token_ids[j], static_cast<double>(qp)};
+      }
+    }
+    std::sort(q_sorted.begin(), q_sorted.begin() + static_cast<std::ptrdiff_t>(q_n),
+              [](const QEntry& a, const QEntry& b) noexcept { return a.tok < b.tok; });
+    // Keep first occurrence per token_id to match prob_of(v) semantics.
+    uint32_t q_uniq = 0U;
+    for (uint32_t j = 0U; j < q_n; ++j) {
+      if (q_uniq == 0U || q_sorted[j].tok != q_sorted[q_uniq - 1U].tok) {
+        q_sorted[q_uniq++] = q_sorted[j];
+      }
+    }
+
     double residual_sum = 0.0;
     uint32_t last_pos = 0U;
+    uint32_t qc = 0U;
     for (uint32_t v = 0; v < p_row.size(); ++v) {
-      const float pv = (std::isfinite(p_row[v]) && p_row[v] > 0.0f) ? p_row[v] : 0.0f;
-      const float w = std::max(0.0f, pv - draft.proposal_dists[i].prob_of(v));
-      if (w > 0.0f) {
-        residual_sum += static_cast<double>(w);
+      while (qc < q_uniq && q_sorted[qc].tok < v) ++qc;
+      const double qv = (qc < q_uniq && q_sorted[qc].tok == v) ? q_sorted[qc].prob : 0.0;
+      const double pv = (std::isfinite(p_row[v]) && p_row[v] > 0.0f) ? static_cast<double>(p_row[v]) : 0.0;
+      const double w = pv - qv;
+      if (w > 0.0) {
+        residual_sum += w;
         last_pos = v;
       }
     }
 
-    if (residual_sum <= 1e-12) {
+    if (!(residual_sum > 0.0) || !std::isfinite(residual_sum)) {
       res.bonus_token = detail::sample_categorical_safe(p_row, uni(rng));
     } else {
       double r = static_cast<double>(uni(rng)) * residual_sum;
       uint32_t picked = last_pos;
+      qc = 0U;
       for (uint32_t v = 0; v < p_row.size(); ++v) {
-        const float pv = (std::isfinite(p_row[v]) && p_row[v] > 0.0f) ? p_row[v] : 0.0f;
-        const float w = std::max(0.0f, pv - draft.proposal_dists[i].prob_of(v));
-        if (w > 0.0f) {
-          r -= static_cast<double>(w);
-          if (r <= 0.0) {
+        while (qc < q_uniq && q_sorted[qc].tok < v) ++qc;
+        const double qv = (qc < q_uniq && q_sorted[qc].tok == v) ? q_sorted[qc].prob : 0.0;
+        const double pv = (std::isfinite(p_row[v]) && p_row[v] > 0.0f) ? static_cast<double>(p_row[v]) : 0.0;
+        const double w = pv - qv;
+        if (w > 0.0) {
+          r -= w;
+          if (r < 0.0) {
             picked = v;
             break;
           }
@@ -263,7 +294,7 @@ class AdaptiveSpecController {
 
   AdaptiveSpecController() : width_ctrl_(make_common_cfg(cfg_)) {}
   explicit AdaptiveSpecController(Config cfg)
-      : cfg_(cfg), width_ctrl_(make_common_cfg(cfg_)) {}
+      : cfg_(sanitize_cfg(cfg)), width_ctrl_(make_common_cfg(cfg_)) {}
 
   void set_regime(SpecRegime regime) noexcept {
     cfg_.regime = regime;
@@ -360,6 +391,14 @@ class AdaptiveSpecController {
   }
 
  private:
+  static Config sanitize_cfg(Config c) noexcept {
+    // Wave s11p38: clamp ema_alpha to (0, 1] so NaN/out-of-range alpha cannot poison EMAs.
+    if (!std::isfinite(c.ema_alpha) || c.ema_alpha <= 0.0f || c.ema_alpha > 1.0f) {
+      c.ema_alpha = 0.15f;
+    }
+    return c;
+  }
+
   static strata::common::AdaptiveDraftConfig make_common_cfg(const Config& c) noexcept {
     strata::common::AdaptiveDraftConfig ac{};
     ac.family = strata::common::SpecModelFamily::Custom;
@@ -421,10 +460,13 @@ class DFlash2KvCowBridge {
   [[nodiscard]] strata::core::SpecKvCommitSummary commit_verified(
       const VerifyResult& res) {
     const uint32_t acc = std::min<uint32_t>(res.accepted_count, DFlash2Config::kMaxDraftTokens);
-    std::vector<uint32_t> path;
-    path.reserve(acc);
-    for (uint32_t i = 1u; i <= acc; ++i) path.push_back(i);
-    return cow_.commit_accepted_path_detailed(path);
+    // Wave s11p34: reuse pre-reserved path_scratch_ (zero per-commit heap allocations).
+    path_scratch_.clear();
+    if (path_scratch_.capacity() < DFlash2Config::kMaxDraftTokens) {
+      path_scratch_.reserve(DFlash2Config::kMaxDraftTokens);
+    }
+    for (uint32_t i = 1u; i <= acc; ++i) path_scratch_.push_back(i);
+    return cow_.commit_accepted_path_detailed(path_scratch_);
   }
 
   [[nodiscard]] bool verify_invariants() const noexcept { return cow_.verify_invariants(); }
@@ -442,6 +484,7 @@ class DFlash2KvCowBridge {
   }
 
   strata::core::SpecKvCowRollbackManager cow_;
+  std::vector<uint32_t> path_scratch_;
 };
 
 // ============================================================================
@@ -477,8 +520,9 @@ struct RooflineEstimate {
 // Inline DFlash-2 Hook Ring Descriptor (Zero Extra Kernel Launch)
 // 5 hook layers x 6656 hidden x 2 B (FP16) = 65.00 KiB/tok, 1.0156 MiB for M=16.
 // ============================================================================
-inline constexpr std::array<uint32_t, DFlash2Config::kNumHookLayers> kDefaultHookLayers = {
-    1U, 13U, 26U, 39U, 51U};
+// Wave s11p34: P0 alignment with DFlash2Config::kTargetLayerIds {1, 13, 25, 37, 49}.
+inline constexpr std::array<uint32_t, DFlash2Config::kNumHookLayers> kDefaultHookLayers =
+    DFlash2Config::kTargetLayerIds;
 
 [[nodiscard]] constexpr int32_t hook_slot_for_layer(uint32_t layer_idx) noexcept {
   for (uint32_t s = 0; s < DFlash2Config::kNumHookLayers; ++s) {
@@ -500,7 +544,10 @@ struct alignas(64) DeviceHookRingState {
   uint32_t write_slot = 0U;
   uint32_t enabled = 0U;
   uint32_t hidden_size = GlimmerConfig::kHiddenSize;
-  uint32_t hook_layers[DFlash2Config::kNumHookLayers]{1U, 13U, 26U, 39U, 51U};
+  uint32_t hook_layers[DFlash2Config::kNumHookLayers]{
+      DFlash2Config::kTargetLayerIds[0], DFlash2Config::kTargetLayerIds[1],
+      DFlash2Config::kTargetLayerIds[2], DFlash2Config::kTargetLayerIds[3],
+      DFlash2Config::kTargetLayerIds[4]};
   uint32_t reserved[5]{};
 };
 static_assert(sizeof(DeviceHookRingState) == 64U);

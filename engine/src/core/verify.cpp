@@ -44,6 +44,7 @@
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
+#include "../spec/strata_0236_dual_suffix_drafter.hpp"
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 #include "strata/core/sota_verify_hook.hpp"
 #endif
@@ -89,6 +90,7 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "kv_disk_backing.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -217,6 +219,20 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (ss.qsa_states == nullptr) { err = "verify: uninitialized QSA state"; return false; }
+    if (strata::kernels::KvDiskRegistry::instance().active_count() > 0) {
+        if (auto backing = strata::kernels::KvDiskRegistry::instance().find_session(&ss)) {
+            if (backing->has_error()) {
+                err = "verify: kv_disk failed (" + backing->last_error() + "); the window is discarded; restart the engine";
+                return false;
+            }
+            bool rewound = false;
+            if (!backing->prepare_decode_pos(pos0, qsa_shapes(g).page_size, rewound, err)) return false;
+            if (rewound) {
+                for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+                    strata::kernels::kv_stream_reset(ss.qsa_states[ss.qsa_ord0 + j].map, cs_);
+            }
+        }
+    }
     const int64_t max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
     if (pos0 < 0 || pos0 > max_cells - T) { err = "verify: the window runs past the context"; return false; }
 #if defined(STRATA_MIXED_SPLIT)
@@ -268,7 +284,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     if (!capture(T, err) || !capture_commit(err)) return false;
     begin_head_replay(ar_off_ ? exec_nr_[sel_variant_now][T] : exec_[sel_variant_now][T]);
-    const bool threaded_launch = verify_env_starts_with_one("STRATA_VERIFY_ASYNC_LAUNCH");
+    static const bool threaded_launch = verify_env_starts_with_one("STRATA_VERIFY_ASYNC_LAUNCH");
     // The instrumented launch itself can wait for service. A split's helper
     // must not be joined before serving it, so in that mode use serial stages
     // with each stage's own HostGraphLaunch. Ordinary splits still overlap.
@@ -290,7 +306,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
         ss.ple.table->prefetch_verify_window(tokens, (size_t) T, ss.ple_prev, ss.ple.consts, ple_rows,
-                                              PlePredecessors::Chained, verify_env_flag_nonzero("STRATA_PLE_BATCH_PREFETCH"));
+                                              PlePredecessors::Chained, []() { static const bool v = verify_env_flag_nonzero("STRATA_PLE_BATCH_PREFETCH"); return v; }());
         if (strata::core::is_mtp_expert_prefetch_enabled()) {
             static std::atomic<bool> logged_mtp_pf{false};
             if (!logged_mtp_pf.exchange(true, std::memory_order_relaxed)) {
@@ -314,7 +330,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         verify_write_doorbell((volatile uint32_t*) h_flag_, 1);
         flag_raised = true;
     }
-    const bool probe_on = verify_env_flag_nonzero("STRATA_LAUNCH_PROBE");
+    static const bool probe_on = verify_env_flag_nonzero("STRATA_LAUNCH_PROBE");
     static std::atomic<int> probe_count{0};
     const int probe_idx = probe_on && !pre ? probe_count.fetch_add(1) : -1;
     const bool probe_this = probe_idx >= 0 && probe_idx < 12;
@@ -364,7 +380,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
-        HostGraphLaunchWorker* reuse_worker = threaded_launch && verify_env_flag_nonzero("STRATA_VERIFY_REUSE_LAUNCH_THREAD")
+        static const bool reuse_launch_thread = verify_env_flag_nonzero("STRATA_VERIFY_REUSE_LAUNCH_THREAD");
+        HostGraphLaunchWorker* reuse_worker = threaded_launch && reuse_launch_thread
             ? &launch_worker_ : nullptr;
         launch_o.emplace(ar_off_ ? exec_nr_[sel_variant_now][T] : exec_[sel_variant_now][T], cs_, device_, threaded_launch,
                          [this] { if (!released_.load()) (void) release_gpu_waits(5000); }, reuse_worker);
@@ -487,6 +504,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
                 if (now - a <= verify_timeout + std::chrono::seconds(5)) continue;
                 // #267: the caller ends the engine; no spin kernel may outlive it
+                if (strata::kernels::KvDiskRegistry::instance().active_count() > 0) {
+                    if (auto backing = strata::kernels::KvDiskRegistry::instance().find_session(ss_);
+                        backing != nullptr && backing->has_error()) {
+                        trace_ev("KV-DISK-ERR", k, l, 0);
+                        const bool drained = release_gpu_waits(5000);
+                        err = "verify: kv_disk failed (" + backing->last_error() + "); the window is discarded; restart the engine" + released_note(drained);
+                        return false;
+                    }
+                }
                 trace_ev("TIMEOUT", k, l, (int64_t) (launch_o ? launch_o->query() : cudaStreamQuery(cs_)));
                 if (g_trace) {
                     diag(stderr);   // the words and the breadcrumbs before the release ...
@@ -582,7 +608,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     if (!pre) {
         if (do_ple && ple_flag_mode != 0 && graph_launched) {
-            const bool trace_early = verify_env_eq_one("STRATA_AB_TRACE_EARLY_PLE");
+            static const bool trace_early = verify_env_eq_one("STRATA_AB_TRACE_EARLY_PLE");
             static std::atomic<bool> traced{false};
             if (trace_early && !traced.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr, "strata verify: Swift early PLE graph mode=%d\n", ple_flag_mode);
@@ -642,7 +668,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // to remove, and only if its graph already writes the actual logits.
     const bool enqueue_tail = [&] {
         if (!sampled || !head_sampling_ || measure || spec_q_ != nullptr || spec_nq_ != 0) return false;
-        const bool enabled = verify_env_eq_one("STRATA_VERIFY_SAMPLE_TAIL");
+        static const bool enabled = verify_env_eq_one("STRATA_VERIFY_SAMPLE_TAIL");
         return enabled && VerifySampleTailIn{
             lb_ == 0 && le_ == g.n_layers && next_ == nullptr && !pre && !batch_rec_ &&
                 head_ && head_->loaded() && !head_->is_split(),
@@ -666,6 +692,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const cudaError_t se = cudaStreamSynchronize(cs_);
 #endif
     trace_ev("SYNCED", -1, -1, (int64_t) se);
+    if (strata::kernels::KvDiskRegistry::instance().active_count() > 0) {
+        if (auto backing = strata::kernels::KvDiskRegistry::instance().find_session(ss_);
+            backing != nullptr && backing->has_error()) {
+            (void) cudaGetLastError();
+            err = "verify: kv_disk failed (" + backing->last_error() + "); the window is discarded; restart the engine";
+            return false;
+        }
+    }
     if (se != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
@@ -700,7 +734,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return false;
     }
     if (tail_submit == SampleTailSubmit::Queued) {
-        const bool trace = verify_env_eq_one("STRATA_VERIFY_SAMPLE_TAIL_TRACE");
+        static const bool trace = verify_env_eq_one("STRATA_VERIFY_SAMPLE_TAIL_TRACE");
         static std::atomic<bool> reported{false};
         if (trace && !reported.exchange(true, std::memory_order_relaxed))
             std::fprintf(stderr, "strata verify: same-stream sampled tail joined in one fence\n");
@@ -727,7 +761,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // embedding gather. That buffer has no writers until the next
             // verify window, and the sampler's draft slice excludes the root.
             // Do not borrow a split/prelaunched/batch window's token staging.
-            const bool reuse_ids = verify_env_eq_one("STRATA_VERIFY_PROPOSAL_REUSE_IDS");
+            static const bool reuse_ids = verify_env_eq_one("STRATA_VERIFY_PROPOSAL_REUSE_IDS");
             const int32_t* device_window =
                 reuse_ids && own_window_inputs && lb_ == 0 && le_ == g.n_layers && next_ == nullptr && !batch_rec_
                     ? tok_ : nullptr;
@@ -770,7 +804,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return false;
         }
         if (reused_drafts) {
-            const bool trace = verify_env_eq_one("STRATA_VERIFY_PROPOSAL_REUSE_IDS_TRACE");
+            static const bool trace = verify_env_eq_one("STRATA_VERIFY_PROPOSAL_REUSE_IDS_TRACE");
             static std::atomic<bool> reported{false};
             if (trace && !reported.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr, "strata verify: proposal reused staged draft IDs without reupload\n");
@@ -803,8 +837,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // the same place STRATA_DBG_NAN copies from).  One record is
     // {int32 magic, int32 T, int32 n_vocab, int32 record, int64 position}, then T * n_vocab FP32 rows; row 0 is
     // the window's first position (the last prompt token of a prefill), which is what a KL comparison wants.
-    if (const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP"); logits_path != nullptr && logits_path[0] != '\0') {
-        const char* const range = std::getenv("STRATA_LOGITS_DUMP_RANGE");
+    static const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP");
+    static const char* const range = std::getenv("STRATA_LOGITS_DUMP_RANGE");
+    if (logits_path != nullptr && logits_path[0] != '\0') {
         if (range != nullptr) {
             bool captured = false;
 #if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -1034,6 +1069,18 @@ void Verifier::report_qsa_wide_masks(int T) const {
     else
         std::fprintf(stderr, "strata verify: QSA wide masks mode=%d rows=%d layers=10 pitch=%lld\n", route - 1, T,
                      (long long) max_blocks_);
+}
+
+[[maybe_unused]] inline size_t verify_dual_suffix_propose_tail(
+    const ::strata::spec::DualOrderSuffixDrafter& drafter,
+    const int32_t* mtp_tail,
+    size_t mtp_len,
+    int32_t* out_ext,
+    size_t max_ext,
+    ::strata::spec::DualOrderSuffixDrafter::MatchMeta* out_meta = nullptr) {
+    static_assert(::strata::spec::DualOrderSuffixDrafter::kShortOrder == 3u);
+    static_assert(::strata::spec::DualOrderSuffixDrafter::kLongOrder == 8u);
+    return drafter.propose_after(mtp_tail, mtp_len, out_ext, max_ext, out_meta);
 }
 
 #include "verify_runtime.inl"

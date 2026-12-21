@@ -20,6 +20,8 @@
 //   - STRATA_KV_FP8=0, STRATA_HC_Q8=0
 #pragma once
 
+#include "../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -34,8 +36,7 @@ namespace strata::spec {
 
 /// Opt-in environment gate: STRATA_SWIFT_DF2_OVERLAP_W3=0|1 (default 0 / false).
 inline bool swift_df2_overlap_w3_enabled() noexcept {
-    const char* env = std::getenv("STRATA_SWIFT_DF2_OVERLAP_W3");
-    return env != nullptr && env[0] == '1' && env[1] == '\0';
+    return strata::rdna3::env_enabled("STRATA_SWIFT_DF2_OVERLAP_W3", false);
 }
 
 /// Bounded exponential backoff policy for single-lane host-flag polling.

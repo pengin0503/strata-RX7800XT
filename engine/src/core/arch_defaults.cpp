@@ -11,6 +11,7 @@
 #include "strata/core/sota_runtime_orchestrator.hpp"
 #include "strata/core/sota_universal_profile_bridge.hpp"
 #include "swift_1m_resident_planner.hpp"
+#include "../kernels/hip/swift_w3_to_w11_master_wiring_gfx1101.hpp"
 #endif
 
 #include "strata/kernels/gfx_arch.hpp"
@@ -812,6 +813,15 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
     apply_sota_profile_defaults(set);
     apply_sota_universal_profile_defaults(set);
     apply_gfx1101_swift_s11_defaults(gcn_arch, integrated, kWinHost, set);
+    if (!integrated && strata::kernels::gfx_arch_is(gcn_arch, "gfx1101")) {
+        static const bool sm_logged = []() {
+            namespace sm = strata::swift_master;
+            const std::string summary = sm::master_summary();
+            std::fprintf(stderr, "strata: [swift_master][arch_defaults] %s SCR=0B\n", summary.c_str());
+            return true;
+        }();
+        (void) sm_logged;
+    }
     if (hipblaslt_algo_cache_enabled()) {
         std::fprintf(stderr,
                      "strata: hipBLASLt shape-keyed algo cache enabled (LRU cap=%zu, M-bucketed, quantization-agnostic)\n",

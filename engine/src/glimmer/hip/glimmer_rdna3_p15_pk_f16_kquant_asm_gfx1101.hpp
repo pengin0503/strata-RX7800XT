@@ -203,7 +203,11 @@ GLIMMER_RDNA3_P15_HD float rdna3_wave32_dpp_softmax_norm(float logit,
         : "+v"(m), "=&v"(tmp), "=&s"(bcast));
     out_max = m;
 
-    const float e = expf(logit - out_max);
+    constexpr float kLog2E = 1.44269504088896340736f;
+    float e = 0.0f;
+    const float scaled = (logit - out_max) * kLog2E;
+    asm volatile("v_exp_f32 %0, %1" : "=v"(e) : "v"(scaled));
+    if (!__builtin_isfinite(e)) e = 0.0f;
 
     float s = e;
     // 5-stage Wave32 DPP sum reduction (0 B LDS).
@@ -218,7 +222,7 @@ GLIMMER_RDNA3_P15_HD float rdna3_wave32_dpp_softmax_norm(float logit,
         "v_mov_b32 %0, %2\n\t"
         : "+v"(s), "=&v"(tmp), "=&s"(bcast));
 
-    out_inv_sum = 1.0f / s;
+    out_inv_sum = (s > 0.0f && __builtin_isfinite(s)) ? (1.0f / s) : 0.0f;
     return e * out_inv_sum;
 #else
     // Single-lane scalar host fallback (no peer lanes in scalar execution).

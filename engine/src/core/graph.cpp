@@ -3,6 +3,7 @@
 #include "strata/core/pending_cuda_error.hpp"
 
 #include "strata/platform/cpu_relax.hpp"
+#include "../kernels/hip/swift_hipgraph_contract_w4_gfx1101.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -15,10 +16,29 @@ bool fail(std::string& err, const char* what, cudaError_t e) {
     return false;
 }
 
+bool hipgraph_w4_contract_ok(std::string& err) {
+    namespace w4 = ::strata::kernels::swift_hipgraph_w4;
+    if (!w4::swift_graph_guard_w4_enabled()) return true;
+    constexpr w4::Gfx1101KernelSpec kBaseSpec{
+        "strata_hipgraph_capture_contract",
+        /*block_x=*/w4::kWaveSize,
+        /*vgpr_count=*/w4::kVgprTier4Waves,
+        /*lds_bytes=*/0u,
+        /*scratch_bytes=*/w4::kRequiredScratchBytes,
+    };
+    const w4::Gfx1101ContractReport report = w4::Gfx1101KernelContract::validate(kBaseSpec);
+    if (!report.ok()) {
+        err = std::string("HIP graph W4 contract violation: ") + w4::contract_status_name(report.status);
+        return false;
+    }
+    return true;
+}
+
 // Strict Win11 ROCm 10 HIP Graph OFF guard (STRATA_HIP_GRAPH=0) to prevent
 // 0xC0000374 heap corruption during capture, instantiation, or teardown.
 // Guarded to HIP builds only so CUDA (e.g. RTX 3060 sm_86) graphs are never blocked.
 bool hip_graph_blocked(std::string& err) {
+    if (!hipgraph_w4_contract_ok(err)) return true;
 #if (defined(_WIN32) && defined(STRATA_USE_HIP)) || (defined(_WIN32) && defined(__HIP_PLATFORM_AMD__))
     err = "HIP graphs are strictly disabled on Windows 11 ROCm 10 (STRATA_HIP_GRAPH=0)";
     return true;
@@ -29,7 +49,6 @@ bool hip_graph_blocked(std::string& err) {
     }
     return false;
 #else
-    (void) err;
     return false;
 #endif
 }

@@ -41,6 +41,8 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #define STRATA_W5_GR_HC_HD __host__ __device__ __forceinline__
@@ -87,10 +89,7 @@ STRATA_W5_GR_HC_HD void rdna3_vopd_dual_fmac_f32(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile(
-        "v_dual_fmac_f32 %0, %2, %3 :: v_dual_fmac_f32 %1, %4, %5"
-        : "+v"(acc0), "+v"(acc1)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
+    strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 #else
     acc0 = std::fmaf(a0, b0, acc0);
     acc1 = std::fmaf(a1, b1, acc1);

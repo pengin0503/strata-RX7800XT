@@ -35,6 +35,8 @@
 #include <span>
 #include <vector>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 namespace strata::glimmer::w8_dflash_window {
 
 // ============================================================================
@@ -62,24 +64,12 @@ static_assert(kUsesStaticScratchPtr == 0U, "Static scratch pointer is forbidden"
 // ============================================================================
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W8_DFLASH_WIN_INJECT";
 
-[[nodiscard]] inline bool parse_env_default_on(const char* val) noexcept {
-  if (val == nullptr || val[0] == '\0') {
-    return true;
-  }
-  if (std::strcmp(val, "0") == 0 ||
-      std::strcmp(val, "false") == 0 ||
-      std::strcmp(val, "FALSE") == 0 ||
-      std::strcmp(val, "no") == 0 ||
-      std::strcmp(val, "NO") == 0 ||
-      std::strcmp(val, "off") == 0 ||
-      std::strcmp(val, "OFF") == 0) {
+[[nodiscard]] inline bool dflash_window_inject_enabled() noexcept {
+  if (const char* v = std::getenv(kEnvVar);
+      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
     return false;
   }
-  return true;
-}
-
-[[nodiscard]] inline bool dflash_window_inject_enabled() noexcept {
-  return parse_env_default_on(std::getenv(kEnvVar));
+  return strata::rdna3::env_enabled(kEnvVar, true);
 }
 
 // ============================================================================

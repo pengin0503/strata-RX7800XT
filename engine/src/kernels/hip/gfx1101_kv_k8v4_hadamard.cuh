@@ -409,7 +409,8 @@ __device__ __forceinline__ void unpack_k8_wave32(const K8V4Pools& p, int64_t row
     }
 #pragma unroll
     for (int g = 0; g < kGroups; ++g) {
-        const float sc = f16_bits_to_f32(sbits[g]);
+        const float sc_raw = f16_bits_to_f32(sbits[g]);
+        const float sc = isfinite(sc_raw) ? sc_raw : 0.0f;
         k_reg[2 * g]     = (float) kv_stream_load_i8_dlc(kq + (2 * g) * 32 + lane) * sc;
         k_reg[2 * g + 1] = (float) kv_stream_load_i8_dlc(kq + (2 * g + 1) * 32 + lane) * sc;
     }
@@ -456,7 +457,8 @@ __device__ __forceinline__ void unpack_v4_wave32(const K8V4Pools& p, int64_t row
     const bool hi_nib  = (lane >= 16);
 #pragma unroll
     for (int b = 0; b < kBlocks; ++b) {
-        const float d = f16_bits_to_f32(sbits[b]);
+        const float d_raw = f16_bits_to_f32(sbits[b]);
+        const float d = isfinite(d_raw) ? d_raw : 0.0f;
         const uint8_t packed = kv_stream_load_u8_dlc(vq + b * 16 + byte_idx);
         const int q = hi_nib ? ((int)(packed >> 4) - 8) : ((int)(packed & 0x0Fu) - 8);
         v_reg[b] = (float) q * d;

@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "rdna3_gfx1101_common.hpp"
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
@@ -62,9 +63,7 @@ inline constexpr float kLog2e = 1.44269504088896340736f;
 //   - "0" -> disabled (falls back to interleaved 32-VGPR path).
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_SWIFT_W9_SPLIT_GATE_UP_MMVQ");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_SWIFT_W9_SPLIT_GATE_UP_MMVQ", true);
 }
 
 // ============================================================================

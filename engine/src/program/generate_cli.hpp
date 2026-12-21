@@ -5,6 +5,7 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/phase_sampling.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "../core/kv_disk_options.hpp"
 
 #include <algorithm>
 #include <array>
@@ -80,7 +81,11 @@ struct Options {
     bool ple_sync_submit = false;
     std::string kv = "fp16";          // fp16|int8|q4_0|k8v4
     int64_t kv_resident = 0;          // resident cells per QSA layer (0 = all in VRAM)
-    bool kv_grow = false;             // elastic K/V (--kv-grow, STRATA_KV_GROW=1)
+    bool kv_grow = false;
+    std::string kv_disk_dir;          // --kv-disk DIR (empty = off; fallback STRATA_KV_DISK_DIR)
+    std::string kv_disk_mode = "k8v4-wht";  // --kv-disk-mode k8v4-wht|int8 (default k8v4-wht)
+    bool kv_disk_crc = true;          // --kv-disk-crc 1|0 (CRC32C per-block integrity, default 1)
+    bool kv_disk_lazy = true;         // --kv-disk-lazy 1|0 (lazy spill threshold, default 1)             // elastic K/V (--kv-grow, STRATA_KV_GROW=1)
     std::string dump_residual;
     std::string dump_mixed;
     std::string dump_layers;
@@ -367,6 +372,12 @@ inline void usage() {
                  "  --kv fp16|int8|q4_0|k8v4  KV storage format (default fp16)\n"
                  "  --kv-resident N      KV streaming: keep N cells per QSA layer in VRAM (0 = all in VRAM)\n"
                  "  --kv-grow            elastic K/V allocation as context grows (STRATA_KV_GROW=1/0)\n"
+                 "  --kv-disk DIR        disk-backed INT8 KV streaming: store committed K/V blocks in DIR instead of\n"
+                 "                       holding the full K/V in RAM (requires --kv int8, explicit --kv-resident N,\n"
+                 "                       single active conversation)\n"
+                 "  --kv-disk-mode MODE  k8v4-wht (default: bit-exact K + WHT-16 asym V4, -25% SSD) or int8\n"
+                 "  --kv-disk-crc 1|0    per-block CRC32C disk integrity verification (default 1)\n"
+                 "  --kv-disk-lazy 1|0   defer SSD writes while context fits in hot budget (default 1)\n"
                  "  --stream-token       enqueue token work on session stream\n"
                  "  --check-logits       copy and finite-check all logits in stream-token path\n"
                  "  --gr-fp32-activations  CUDA-oracle GR activation precision\n"

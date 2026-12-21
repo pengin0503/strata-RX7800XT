@@ -26,6 +26,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #ifdef __HIPCC__
 #include <hip/hip_runtime.h>
 #define DRAFTW4_HD __host__ __device__

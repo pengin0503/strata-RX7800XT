@@ -139,7 +139,7 @@ __device__ __forceinline__ void mma_s8_m16n8k16(int32_t (&d)[4], uint32_t a0, ui
 // with exact __shfl_xor_sync fallback on CUDA and Wave64.
 template <int O>
 __device__ __forceinline__ float dense_i8_xmov_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     static_assert(O == 1 || O == 2 || O == 4 || O == 8 || O == 16, "invalid Wave32 XOR mask");
     const int vi = __float_as_int(v);
     if constexpr (O == 16) {

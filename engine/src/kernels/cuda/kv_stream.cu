@@ -10,6 +10,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/qsa_page_candidates.hpp"
+#include "../hip/kv_stream_disk_gfx1101.hpp"
 
 #include <cuda_runtime.h>
 
@@ -832,6 +833,28 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
     r.overflow = c[3] != 0;
     r.overflow_count = (uint32_t) c[3];
     return r;
+}
+
+void kv_stream_resolve_disk_dispatch(KvStreamMap m, const QsaAttnPools& slots, const KvHostPools& host,
+                                     const KvDiskDev& disk, int layer, const int32_t* ids, const int32_t* steps,
+                                     int64_t n_q, int64_t cap, const QsaShapes& s, void* stream) {
+    kv_stream_resolve_disk(
+        m, slots, host, disk, layer, ids, steps, n_q, cap, s, stream, nullptr,
+        [](KvStreamMap lm, const int32_t* lids, const int32_t* lsteps, int64_t ln_q, int64_t lcap,
+           const QsaShapes& ls, void* lstream) {
+            const cudaStream_t cs = static_cast<cudaStream_t>(lstream);
+            resolve_kernel<<<1, 256, 0, cs>>>(lm, lids, lsteps, ln_q, lcap, ls.page_size, false);
+        });
+}
+
+void kv_disk_pack_from_stage_dispatch(const QsaAttnPools& stage, int64_t stage_off, int64_t count,
+                                      const KvDiskDev& disk, void* stream) {
+    kv_disk_pack_from_stage(stage, stage_off, count, disk, stream);
+}
+
+void kv_disk_unpack_to_stage_dispatch(const QsaAttnPools& stage, int64_t stage_off, int64_t count,
+                                      const KvDiskDev& disk, void* stream) {
+    kv_disk_unpack_to_stage(stage, stage_off, count, disk, stream);
 }
 
 }  // namespace strata::kernels

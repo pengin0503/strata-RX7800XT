@@ -90,11 +90,16 @@ __device__ __forceinline__ float i8_half(uint32_t w) { return __half2float(__ush
 // tables and strides are unchanged), numbers as MMQ's quantizer (quantize_mmq_q8_1, layout D4): d_inv = 127 / amax, q = round(x * d_inv), d = 1 / d_inv, the scale kept in FP32.
 // (The q8_1 half2 would round d to FP16 - up to 2^-11 per block - and the kernels would differ from MMQ's output by more than float rounding.)  An all-zero block: q 0, d 0.
 __device__ __forceinline__ int8_t i8_code(float x, float d_inv, float amax) { return (amax == 0.0f || !isfinite(x) || !isfinite(d_inv)) ? (int8_t) 0 : (int8_t) roundf(x * d_inv); }
-__device__ __forceinline__ void i8_put_scale(block_q8_1* b, float amax, float d_inv) { const uint32_t bits = __float_as_uint(amax == 0.0f ? 0.0f : 1.0f / d_inv); __builtin_memcpy(&b->ds, &bits, sizeof(bits)); }
+// Wave s11p37: finite-guarded scale write (zero-safe on amax==0 or non-finite d_inv).
+__device__ __forceinline__ void i8_put_scale(block_q8_1* b, float amax, float d_inv) {
+    const float d = (amax > 0.0f && isfinite(amax) && d_inv > 0.0f && isfinite(d_inv)) ? (1.0f / d_inv) : 0.0f;
+    const uint32_t bits = __float_as_uint(d);
+    __builtin_memcpy(&b->ds, &bits, sizeof(bits));
+}
 // Wave32 DPP in-register XOR shuffle/reduction helpers (RDNA3/4 Wave32, exact fallback on CUDA/Wave64).
 template <int O>
 __device__ __forceinline__ float i8_shfl_xor_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     static_assert(O == 1 || O == 2 || O == 4 || O == 8 || O == 16, "invalid Wave32 XOR mask");
     const int vi = __float_as_int(v);
     if constexpr (O == 16)
@@ -117,10 +122,11 @@ __device__ __forceinline__ float i8_dpp_max_f32(float v) {
 __global__ void __launch_bounds__(256, 4) i8_quantize_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n) {   // n a multiple of 32: a warp is whole blocks
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float xi = x[i];
+    const float xi_raw = x[i];
+    const float xi = isfinite(xi_raw) ? xi_raw : 0.0f;
     float amax = fabsf(xi);
     amax = i8_dpp_max_f32<16>(amax);
-    const float d_inv = 127.0f / amax;
+    const float d_inv = (amax > 0.0f && isfinite(amax)) ? (127.0f / amax) : 0.0f;
     const long long ib = i / 32, iqs = i % 32;
     y[ib].qs[iqs] = i8_code(xi, d_inv, amax);
     if (iqs == 0) i8_put_scale(&y[ib], amax, d_inv);

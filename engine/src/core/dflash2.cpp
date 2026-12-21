@@ -14,6 +14,7 @@
 #include "strata/kernels/cpu/swift_layout.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/head_screen_2bit.hpp"
+#include "../spec/swift_rdna3_asm_head2bit_w6_gfx1101.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -841,9 +842,14 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
     standard_embed_ = true;
     if (head_screen_ != nullptr) {
-        std::fprintf(stderr, "strata dflash2: %lld-token 2-bit screened draft head (%.1f MiB VRAM, K=%d, exact Q6_K rescore -> top-16), drafter %.0f MiB of VRAM (%s weights)\n",
+        const bool w6_enabled = ::strata::spec::swift_w6::swift_asm_head2bit_w6_enabled();
+        const bool w6_k_ok = ::strata::spec::swift_w6::is_supported_screen_k(head_screen_k_) &&
+                             (::strata::spec::swift_w6::kScratchBytes == 0) &&
+                             (::strata::spec::swift_w6::kLdsBytes == 0) &&
+                             (::strata::spec::swift_w6::kDynamicAllocBytes == 0);
+        std::fprintf(stderr, "strata dflash2: %lld-token 2-bit screened draft head (%.1f MiB VRAM, K=%d, exact Q6_K rescore -> top-16, w6_asm=%d k_ok=%d), drafter %.0f MiB of VRAM (%s weights)\n",
                      (long long) n_dvocab_, (double) kernels::head_screen_2bit_bytes(head_screen_) / 1048576.0,
-                     head_screen_k_, (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+                     head_screen_k_, w6_enabled ? 1 : 0, w6_k_ok ? 1 : 0, (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     } else {
         std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
                      (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");

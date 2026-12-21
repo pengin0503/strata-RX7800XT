@@ -3826,6 +3826,10 @@ int main(int argc, char** argv) {
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") o.kv = next("--kv");
         else if (a == "--kv-resident") o.kv_resident = next_i64("--kv-resident");
+        else if (a == "--kv-disk") o.kv_disk_dir = next("--kv-disk");
+        else if (a == "--kv-disk-mode") o.kv_disk_mode = next("--kv-disk-mode");
+        else if (a == "--kv-disk-crc") o.kv_disk_crc = (next_i64("--kv-disk-crc") != 0);
+        else if (a == "--kv-disk-lazy") o.kv_disk_lazy = (next_i64("--kv-disk-lazy") != 0);
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -5249,6 +5253,26 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    strata::core::kv_disk_set_configured_dir(o.kv_disk_dir);
+    strata::core::kv_disk_set_mode(o.kv_disk_mode);
+    strata::core::kv_disk_set_crc_enabled(o.kv_disk_crc);
+    strata::core::kv_disk_set_lazy_spill_enabled(o.kv_disk_lazy);
+    {
+        strata::core::KvDiskOptionInput kdi;
+        kdi.kv_disk_dir = strata::core::kv_disk_configured_dir();
+        kdi.kv_format = (o.kv == "int8") ? 1 : 0;
+        kdi.kv_resident_tokens = o.kv_resident;
+        kdi.max_active_slots = o.batch > 1 ? o.batch : 1;
+        kdi.conv_park_enabled = (o.conversation_cache_mib > 0) || !o.conversation_spill_dir.empty();
+        kdi.split_mode = !o.layer_split.empty();
+        kdi.kv_fp8_enabled = strata::program::env_cfg::kv_fp8_on();
+        kdi.hc_q8_enabled = strata::program::env_cfg::hc_q8_env_on();
+        std::string kv_disk_err;
+        if (!strata::core::kv_disk_validate_options(kdi, kv_disk_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", kv_disk_err.c_str());
+            return 2;
+        }
+    }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -24570,7 +24594,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata pipeline calibration (p_on decile: on/scored):%s\n", cal.c_str());
                     cal.clear();
                     for (int i = 0; i < 11; ++i) {
-                        std::snprintf(b, sizeof b, " %.2f", pl_cal.on[i] / pl_cal.n[i]);
+                        std::snprintf(b, sizeof b, " %.2f", pl_cal.n[i] > 0.0 ? pl_cal.on[i] / pl_cal.n[i] : 0.0);
                         cal += b;
                     }
                     std::fprintf(stderr, "strata pipeline gate table (on-path share by p_on decile, then lookups):%s\n", cal.c_str());

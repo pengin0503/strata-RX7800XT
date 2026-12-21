@@ -30,6 +30,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -64,53 +66,11 @@ static_assert(kLdsIntermMaxBytes == 16384U, "LDS intermediate budget must be 16 
 // Portable IEEE-754 FP16 <-> FP32 helpers (host-safe, zero dependencies)
 // ============================================================================
 [[nodiscard]] inline float w4_fp16_to_fp32(uint16_t h) noexcept {
-  const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000U) << 16U;
-  uint32_t exp = (static_cast<uint32_t>(h) >> 10U) & 0x1FU;
-  uint32_t mant = static_cast<uint32_t>(h) & 0x03FFU;
-  uint32_t f_bits = 0U;
-  if (exp == 0U) {
-    if (mant == 0U) {
-      f_bits = sign;
-    } else {
-      exp = 1U;
-      while ((mant & 0x0400U) == 0U) {
-        mant <<= 1U;
-        --exp;
-      }
-      mant &= 0x03FFU;
-      f_bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
-    }
-  } else if (exp == 31U) {
-    f_bits = sign | 0x7F800000U | (mant << 13U);
-  } else {
-    f_bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
-  }
-  float out = 0.0f;
-  std::memcpy(&out, &f_bits, sizeof(float));
-  return out;
+  return strata::rdna3::f16_to_f32(h);
 }
 
 [[nodiscard]] inline uint16_t w4_fp32_to_fp16(float f) noexcept {
-  uint32_t bits = 0U;
-  std::memcpy(&bits, &f, sizeof(uint32_t));
-  const uint32_t sign = (bits >> 16U) & 0x8000U;
-  int32_t exp = static_cast<int32_t>((bits >> 23U) & 0xFFU) - 127 + 15;
-  uint32_t mant = bits & 0x007FFFFFU;
-  if (exp <= 0) {
-    if (exp < -10) return static_cast<uint16_t>(sign);
-    mant = (mant | 0x00800000U) >> static_cast<uint32_t>(1 - exp);
-    return static_cast<uint16_t>(sign | ((mant + 0x00001000U) >> 13U));
-  }
-  if (exp >= 31) {
-    return static_cast<uint16_t>(sign | 0x7C00U | (mant ? 0x0200U : 0U));
-  }
-  const uint32_t rounded = mant + 0x00001000U;
-  if (rounded & 0x00800000U) {
-    ++exp;
-    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00U);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10U));
-  }
-  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10U) | (rounded >> 13U));
+  return strata::rdna3::f32_to_f16(f);
 }
 
 // ============================================================================

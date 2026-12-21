@@ -70,8 +70,34 @@
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
                     const bool staged = !m.kv_paged && st.kv_mode == 1;
+#if defined(STRATA_USE_HIP)
+                    const auto disk_ref =
+                        (staged && strata::kernels::KvDiskRegistry::instance().active_count() > 0)
+                            ? strata::kernels::KvDiskRegistry::instance().find_layer(&st)
+                            : strata::kernels::KvDiskRegistry::LayerBinding{};
+#endif
                     if (staged && terminal.needs_prefix(l, p0, s.page_size)) {
                         pt.mark(kPfKvStage, cs);
+#if defined(STRATA_USE_HIP)
+                        if (disk_ref.valid()) {
+                            const int64_t n_prior = (p0 + s.page_size - 1) / s.page_size;
+                            const strata::kernels::QsaAttnPools stage_pools = pools_of(m.stage, m.ident_table);
+                            const auto ddev = disk_ref.backing->dev_for_layer(disk_ref.layer_id);
+                            if (n_prior > 0) {
+                                int64_t loaded = 0;
+                                const int64_t chunk_cap = disk_ref.backing->staging_blocks();
+                                while (loaded < n_prior) {
+                                    const int64_t cnt = std::min(n_prior - loaded, chunk_cap);
+                                    if (!disk_ref.backing->stage_to_device(disk_ref.layer_id, loaded, cnt,
+                                                                           disk_ref.backing->staging_k_buf(),
+                                                                           disk_ref.backing->staging_v_buf(), err))
+                                        return false;
+                                    strata::kernels::kv_disk_unpack_to_stage_dispatch(stage_pools, loaded, cnt, ddev, m.cs);
+                                    loaded += cnt;
+                                }
+                            }
+                        } else
+#endif
                         if (kv_pending == qsa_index) {
                             if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
                                 err = "prefill: waiting for KV prefetch";
@@ -91,6 +117,50 @@
                     // it).  CUDA: the default (core/kv_host_dma.hpp: the kernel's own stores to the host copy ran at
                     // about 0.24 GB/s, 50 us a prompt token); STRATA_KV_HOST_DMA=0 gives the kernel's stores back.
                     run_qsa_kv_append(m, st, s, T, p0, staged, cs);
+#if defined(STRATA_USE_HIP)
+                    if (disk_ref.valid()) {
+                        const int64_t b0 = p0 / s.page_size;
+                        const int64_t b_complete = (p0 + T) / s.page_size;
+                        const int64_t cur_flushed = disk_ref.backing->flushed_blocks(disk_ref.layer_id);
+                        if (b0 < cur_flushed) {
+                            disk_ref.backing->rewind_blocks(disk_ref.layer_id, b0);
+                        } else if (b0 > cur_flushed) {
+                            if (!disk_ref.backing->flush_committed(disk_ref.layer_id, b0, 1, err)) return false;
+                        }
+                        const strata::kernels::QsaAttnPools stage_pools = pools_of(m.stage, m.ident_table);
+                        const auto ddev = disk_ref.backing->dev_for_layer(disk_ref.layer_id);
+                        if (b_complete > b0) {
+                            int64_t written = b0;
+                            const int64_t chunk_cap = disk_ref.backing->staging_blocks();
+                            while (written < b_complete) {
+                                const int64_t cnt = std::min(b_complete - written, chunk_cap);
+                                strata::kernels::kv_disk_pack_from_stage_dispatch(stage_pools, written, cnt, ddev, m.cs);
+                                if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                                    err = "prefill: kv_disk pack stream sync failed";
+                                    return false;
+                                }
+                                if (!disk_ref.backing->flush_from_stage(disk_ref.layer_id, written, cnt,
+                                                                        disk_ref.backing->staging_k_buf(),
+                                                                        disk_ref.backing->staging_v_buf(), err))
+                                    return false;
+                                written += cnt;
+                            }
+                        }
+                        if ((p0 + T) % s.page_size != 0) {
+                            strata::kernels::kv_disk_pack_from_stage_dispatch(stage_pools, b_complete, 1, ddev, m.cs);
+                            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                                err = "prefill: kv_disk tail pack sync failed";
+                                return false;
+                            }
+                            if (!disk_ref.backing->copy_tail_block_to_ring(disk_ref.layer_id, b_complete,
+                                                                           disk_ref.backing->staging_k_buf(),
+                                                                           disk_ref.backing->staging_v_buf())) {
+                                err = "prefill: kv_disk copy_tail_block_to_ring failed";
+                                return false;
+                            }
+                        }
+                    }
+#endif
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
                     if (l == terminal.layer) terminal_kv = T;
                     if (!state_only) run_qsa_query_prep(m, st, wqn, wiqn, T, p0, cs, query,

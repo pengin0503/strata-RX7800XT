@@ -50,6 +50,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 namespace strata::glimmer::cascade {
 
@@ -760,10 +763,77 @@ inline void attention_stage_f32(
     return;
   }
 
-  std::vector<double> acc(head_dim, 0.0);
+  alignas(32) double stack_acc[256] = {};
+  std::vector<double> heap_acc;
+  double* acc = stack_acc;
+  if (head_dim > 256U) {
+    heap_acc.assign(head_dim, 0.0);
+    acc = heap_acc.data();
+  }
   double m = -std::numeric_limits<double>::infinity();
   double l = 0.0;
 
+#if defined(__AVX2__) && defined(__FMA__)
+  const size_t vec8_end = head_dim & ~size_t{7U};
+  const size_t vec4_end = head_dim & ~size_t{3U};
+  const __m128i exp_mask = _mm_set1_epi32(0x7F800000);
+  auto load4_finite_pd = [&](const float* ptr) noexcept -> __m256d {
+    const __m128 raw = _mm_loadu_ps(ptr);
+    const __m128i nf = _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(raw), exp_mask), exp_mask);
+    return _mm256_cvtps_pd(_mm_andnot_ps(_mm_castsi128_ps(nf), raw));
+  };
+  for (size_t t = 0U; t < kv_len; ++t) {
+    const float* kt = k_base + t * head_dim;
+    const float* vt = v_base + t * head_dim;
+    __m256d dot0 = _mm256_setzero_pd();
+    __m256d dot1 = _mm256_setzero_pd();
+    size_t d = 0U;
+    for (; d < vec8_end; d += 8U) {
+      dot0 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(q + d)),
+                             _mm256_cvtps_pd(_mm_loadu_ps(kt + d)), dot0);
+      dot1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(q + d + 4U)),
+                             _mm256_cvtps_pd(_mm_loadu_ps(kt + d + 4U)), dot1);
+    }
+    const __m256d dsum = _mm256_add_pd(dot0, dot1);
+    __m128d d128 = _mm_add_pd(_mm256_castpd256_pd128(dsum), _mm256_extractf128_pd(dsum, 1));
+    d128 = _mm_add_sd(d128, _mm_unpackhi_pd(d128, d128));
+    double dot = _mm_cvtsd_f64(d128);
+    for (; d < head_dim; ++d) {
+      dot += static_cast<double>(q[d]) * static_cast<double>(kt[d]);
+    }
+    const double s = dot * static_cast<double>(scale);
+    if (!std::isfinite(s)) continue;
+
+    if (s > m) {
+      const double rescale = (l > 0.0) ? std::exp(m - s) : 0.0;
+      const __m256d v_rescale = _mm256_set1_pd(rescale);
+      size_t dv = 0U;
+      for (; dv < vec4_end; dv += 4U) {
+        const __m256d ad = _mm256_loadu_pd(acc + dv);
+        _mm256_storeu_pd(acc + dv, _mm256_fmadd_pd(ad, v_rescale, load4_finite_pd(vt + dv)));
+      }
+      for (; dv < head_dim; ++dv) {
+        const double vd = std::isfinite(vt[dv]) ? static_cast<double>(vt[dv]) : 0.0;
+        acc[dv] = acc[dv] * rescale + vd;
+      }
+      l = l * rescale + 1.0;
+      m = s;
+    } else {
+      const double w = std::exp(s - m);
+      const __m256d v_w = _mm256_set1_pd(w);
+      size_t dv = 0U;
+      for (; dv < vec4_end; dv += 4U) {
+        const __m256d ad = _mm256_loadu_pd(acc + dv);
+        _mm256_storeu_pd(acc + dv, _mm256_fmadd_pd(v_w, load4_finite_pd(vt + dv), ad));
+      }
+      for (; dv < head_dim; ++dv) {
+        const double vd = std::isfinite(vt[dv]) ? static_cast<double>(vt[dv]) : 0.0;
+        acc[dv] += w * vd;
+      }
+      l += w;
+    }
+  }
+#else
   for (size_t t = 0U; t < kv_len; ++t) {
     const float* kt = k_base + t * head_dim;
     const float* vt = v_base + t * head_dim;
@@ -777,18 +847,21 @@ inline void attention_stage_f32(
     if (s > m) {
       const double rescale = (l > 0.0) ? std::exp(m - s) : 0.0;
       for (size_t d = 0U; d < head_dim; ++d) {
-        acc[d] = acc[d] * rescale + static_cast<double>(vt[d]);
+        const double vd = std::isfinite(vt[d]) ? static_cast<double>(vt[d]) : 0.0;
+        acc[d] = acc[d] * rescale + vd;
       }
       l = l * rescale + 1.0;
       m = s;
     } else {
       const double w = std::exp(s - m);
       for (size_t d = 0U; d < head_dim; ++d) {
-        acc[d] += w * static_cast<double>(vt[d]);
+        const double vd = std::isfinite(vt[d]) ? static_cast<double>(vt[d]) : 0.0;
+        acc[d] += w * vd;
       }
       l += w;
     }
   }
+#endif
 
   if (l > 0.0 && std::isfinite(l)) {
     const double inv_l = 1.0 / l;

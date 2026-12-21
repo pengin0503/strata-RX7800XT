@@ -20,6 +20,11 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "prefill_tail_fusion_gfx1101.hpp"
 #endif
+#if defined(__HIP_PLATFORM_AMD__)
+#include "qsa_prompt_attn_wave2_gfx1101.hpp"
+#include "swift_pf_gdn_kvq_w4_gfx1101.hpp"
+#include "swift_rdna3_asm_pf_gdn_kvq_w6_gfx1101.hpp"
+#endif
 #include "strata/kernels/router_top10.hpp"
 #if !defined(__HIPCC__)
 #include "strata/core/emulate.hpp"
@@ -113,6 +118,13 @@ inline int pf_env_gdn_convl2() { static std::atomic<int> c{INT_MIN}; return pf_e
 inline bool pf_env_gdn_rec_heads() { static std::atomic<int> c{-1}; return pf_env_present_cached(c, "STRATA_GDN_REC_HEADS"); }
 inline bool pf_env_gdn_pipeline() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_PIPELINE", true); }
 inline bool pf_env_gdn_head() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_HEAD", false); }
+// Wave s11p37: cached dispatch env helpers (0 dynamic toggles in tests).
+inline bool pf_env_gr_upmix_4s() { static std::atomic<int> c{-1}; return pf_env_int_cached(c, "STRATA_PF_GR_UPMIX_4S", 0) == 1; }
+inline int  pf_env_gr_upmix_v2() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_PF_GR_UPMIX_V2", 1); }
+inline bool pf_env_gr_write_4s() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_PF_GR_WRITE_4S", true); }
+inline bool pf_env_gdn_reg_l2()  { static std::atomic<int> c{-1}; return pf_env_int_cached(c, "STRATA_PF_GDN_REG_L2", 0) == 1; }
+inline bool pf_env_kv_ab_probe() { static std::atomic<int> c{-1}; return pf_env_int_cached(c, "STRATA_PF_KV_AB_PROBE", 0) == 1; }
+inline bool pf_env_qsa_pair_reload() { const char* e = std::getenv("STRATA_PF_QSA_PAIR_RELOAD"); return e && e[0] == '1'; }
 #if defined(__HIPCC__)
 inline int pf_env_gdn_pp() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_PP", 0); }
 inline bool pf_env_gdn_noy() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_NOY", false); }
@@ -137,6 +149,13 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage, int64_t stage_page0) {
     if (T <= 0 || page_size <= 0 || !K || !V || !page_table) return;
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool qsa_w2_on = strata::prefill::qsa_pair_w2::env_enabled();
+    const bool kvq_w4_on = strata::prefill::gdn_kvq_w4::gdn_kvq_w4_env_enabled();
+    const bool gdn_w6_on = strata::prefill::gdn_kvq_asm_w6::swift_asm_pf_gdn_kvq_w6_enabled() &&
+                           strata::prefill::gdn_kvq_asm_w6::kDefaultContractW6.is_valid();
+    (void) qsa_w2_on; (void) kvq_w4_on; (void) gdn_w6_on;
+#endif
     const dim3 grid((unsigned) T, 2, 8);
     const auto h = host ? *host : strata::kernels::KvHostPools{};
     const auto s = stage ? *stage : strata::kernels::KvHostPools{};
@@ -370,11 +389,10 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return hipGetDeviceProperties(&p, d) == hipSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
     });
     if (!gfx11) return false;
-    const char* v2_env = std::getenv("STRATA_PF_GR_UPMIX_V2");
+    const int v2_mode = pf_env_gr_upmix_v2();
 #if defined(__HIP_PLATFORM_AMD__)
-    const char* u4s_env = std::getenv("STRATA_PF_GR_UPMIX_4S");
-    if (u4s_env && u4s_env[0] == '1' && HC == 4 && T > 0 && T <= 0xffffffffLL) {
-        const bool nt_r = !(v2_env && v2_env[0] == '2');
+    if (pf_env_gr_upmix_4s() && HC == 4 && T > 0 && T <= 0xffffffffLL) {
+        const bool nt_r = (v2_mode != 2);
         const bool f16_act = (dev >= 0 && dev < 64) && g_act_f16_host[dev].load(std::memory_order_acquire) != 0;
         if (f16_act) {
             if (nt_r) gr_upmix_4s_kernel<true, true><<<(unsigned) T, 256, 0, (GpuStream) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
@@ -393,7 +411,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
                         (((reinterpret_cast<uintptr_t>(lo16) | reinterpret_cast<uintptr_t>(w_up)) & 15u) == 0u);
     if (use_v2) {
         const dim3 grid(N / UM2_D, (unsigned) v2_grid_y);
-        const bool nt_r = !(v2_env && v2_env[0] == '2');
+        const bool nt_r = !(v2_mode == 2);
         // Track host-side f16_io state matching set_act_f16()
         const bool f16_act = (dev >= 0 && dev < 64) && g_act_f16_host[dev].load(std::memory_order_acquire) != 0;
         if (f16_act) {
@@ -478,8 +496,7 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
     if (N == 2048 && HC == 4 && xn16_lo == nullptr &&
         (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0u &&
         (((uintptr_t) xn16) & 7u) == 0u && (eff_ldx & 3) == 0) {
-        const char* env = std::getenv("STRATA_PF_GR_WRITE_4S");
-        if (!env || env[0] != '0') {
+        if (pf_env_gr_write_4s()) {
             gr_write_norm_rs_4s_kernel<<<(unsigned) T, 256, 0, (GpuStream) stream>>>(
                 R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, eff_ldx, f16img ? 1 : 0);
             check("gr_write_norm_rs_4s");
@@ -584,11 +601,9 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
         const bool fused = fused_mode != 0;
 #if defined(__HIPCC__) && defined(__linux__)
         if (fused_mode == 1 && T >= 4096) {
-            const char* opt = std::getenv("STRATA_PF_GDN_REG_L2");
-            const bool active = opt && std::strcmp(opt, "1") == 0 &&
+            const bool active = pf_env_gdn_reg_l2() &&
                                 gdn_conv_reg_l2(history, qkv, conv_w, h, T, eps, stream);
-            const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-            if (probe && std::strcmp(probe, "1") == 0 && (active || gdn_reg_eligible(T))) {
+            if (pf_env_kv_ab_probe() && (active || gdn_reg_eligible(T))) {
                 static std::atomic_flag said = ATOMIC_FLAG_INIT;
                 if (!said.test_and_set(std::memory_order_relaxed))
                     std::fprintf(stderr, "strata prefill: gfx1101 GDN register L2 active=%d T=%lld C=%d HK=%d HV=%d\n",
@@ -874,8 +889,7 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
     if (const char* mode = std::getenv("STRATA_PF_MOE_ROUTE_WAVE8")) {
         const int picked = moe_route_wave8(mode, logits, ids, weights, T, n_expert, stream);
         if (picked >= 0) {
-            const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-            if (probe && std::strcmp(probe, "1") == 0)
+            if (pf_env_kv_ab_probe())
                 std::fprintf(stderr, "strata prefill: gfx1101 MoE route wave8 mode=%d rows=%lld experts=256 topk=8\n",
                              picked, (long long) T);
             if (picked == 1) return;
@@ -1401,8 +1415,7 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 
 #if defined(__HIPCC__) && defined(__linux__)
 static bool qsa_pair_reload_gfx1101() {
-    const char* opt = std::getenv("STRATA_PF_QSA_PAIR_RELOAD");
-    if (!opt || std::strcmp(opt, "1") != 0) return false;
+    if (!pf_env_qsa_pair_reload()) return false;
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
     static std::atomic<int> capable[64]{};

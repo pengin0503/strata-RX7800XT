@@ -31,6 +31,9 @@
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #endif
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/gfx1101_cuh_prefill_gdp_swiglu_bridge.hpp"
+#endif
 
 // STRATA_WMMA_GFX11 is defined by the BUILD (CMakeLists.txt, from CMAKE_HIP_ARCHITECTURES), not inferred
 // from compiler macros, so host and device passes agree uniformly.
@@ -836,6 +839,14 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
 #endif
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
+#if defined(__HIP_PLATFORM_AMD__)
+    {
+        namespace b = strata::gfx1101::cuh_bridge_a;
+        const b::PrefillTokenBucket bucket = b::select_prefill_token_bucket(static_cast<uint32_t>(T));
+        const b::BucketTileSpec spec = b::get_bucket_tile_spec(bucket);
+        if (spec.lds_bytes > 32u * 1024u || spec.scratch_bytes != 0u) return false;
+    }
+#endif
     const int acc = beta == 1.0f ? 1 : 0;
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
     const char* bk64_env = std::getenv("STRATA_PF_BK64");

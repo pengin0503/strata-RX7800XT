@@ -14,6 +14,9 @@
 #include "ling32_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/mrope.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/swift_w3_to_w11_master_wiring_gfx1101.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -422,6 +425,13 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         reset();
     }
     select_slot(0);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (env_is_one("STRATA_SWIFT_TELEMETRY") || env_is_one("STRATA_VERBOSE")) {
+        const std::string s_master = strata::swift_master::master_summary();
+        std::fprintf(stderr, "[swift_master][q4_engine] %s invariants=[SCR=0B KV_FP8=0 HC_Q8=0]\n",
+                     s_master.c_str());
+    }
+#endif
     return true;
 }
 

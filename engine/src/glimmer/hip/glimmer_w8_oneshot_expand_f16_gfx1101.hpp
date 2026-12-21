@@ -28,6 +28,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -89,24 +91,12 @@ static_assert(kUsesStaticScratchPtr == 0U, "Static scratch pointer is forbidden"
 // ============================================================================
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W8_ONESHOT_EXPAND_F16";
 
-[[nodiscard]] inline bool parse_env_default_on(const char* val) noexcept {
-  if (val == nullptr || val[0] == '\0') {
-    return true;
-  }
-  if (std::strcmp(val, "0") == 0 ||
-      std::strcmp(val, "false") == 0 ||
-      std::strcmp(val, "FALSE") == 0 ||
-      std::strcmp(val, "no") == 0 ||
-      std::strcmp(val, "NO") == 0 ||
-      std::strcmp(val, "off") == 0 ||
-      std::strcmp(val, "OFF") == 0) {
+[[nodiscard]] inline bool oneshot_expand_f16_enabled() noexcept {
+  if (const char* v = std::getenv(kEnvVar);
+      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
     return false;
   }
-  return true;
-}
-
-[[nodiscard]] inline bool oneshot_expand_f16_enabled() noexcept {
-  return parse_env_default_on(std::getenv(kEnvVar));
+  return strata::rdna3::env_enabled(kEnvVar, true);
 }
 
 // ============================================================================
@@ -216,79 +206,11 @@ compute_reuse_accounting(ProjectionGroup group,
 // 4. Portable IEEE-754 binary16 (FP16) Bit Conversion Helpers (C++20)
 // ============================================================================
 [[nodiscard]] GLIMMER_W8_HD inline float f16_bits_to_f32(uint16_t h) noexcept {
-  const uint32_t sign = static_cast<uint32_t>(h & 0x8000U) << 16U;
-  uint32_t exp = static_cast<uint32_t>((h >> 10U) & 0x1FU);
-  uint32_t mant = static_cast<uint32_t>(h & 0x03FFU);
-
-  uint32_t out_bits = 0U;
-  if (exp == 0U) {
-    if (mant == 0U) {
-      out_bits = sign;
-    } else {
-      // Subnormal binary16 -> normal binary32
-      exp = 1U;
-      while ((mant & 0x0400U) == 0U) {
-        mant <<= 1U;
-        --exp;
-      }
-      mant &= 0x03FFU;
-      out_bits = sign | ((exp + (127U - 15U)) << 23U) | (mant << 13U);
-    }
-  } else if (exp == 31U) {
-    out_bits = sign | 0x7F800000U | (mant << 13U);
-  } else {
-    out_bits = sign | ((exp + (127U - 15U)) << 23U) | (mant << 13U);
-  }
-  return std::bit_cast<float>(out_bits);
+  return strata::rdna3::f16_to_f32(h);
 }
 
 [[nodiscard]] GLIMMER_W8_HD inline uint16_t f32_to_f16_bits(float f) noexcept {
-  const uint32_t x = std::bit_cast<uint32_t>(f);
-  const uint32_t sign = (x >> 16U) & 0x8000U;
-  const uint32_t exp_bits = (x >> 23U) & 0xFFU;
-  const uint32_t mant = x & 0x007FFFFFU;
-
-  if (exp_bits == 0xFFU) {
-    if (mant != 0U) {
-      return static_cast<uint16_t>(sign | 0x7E00U);  // quiet NaN
-    }
-    return static_cast<uint16_t>(sign | 0x7C00U);    // infinity
-  }
-
-  const int32_t exp = static_cast<int32_t>(exp_bits) - 127 + 15;
-  if (exp >= 31) {
-    return static_cast<uint16_t>(sign | 0x7C00U);    // overflow -> inf
-  }
-  if (exp <= 0) {
-    if (exp < -10) {
-      return static_cast<uint16_t>(sign);            // underflow -> +/-0
-    }
-    // Subnormal rounding to nearest-even
-    const uint32_t full_mant = mant | 0x00800000U;
-    const uint32_t shift = static_cast<uint32_t>(14 - exp);
-    uint32_t half_mant = full_mant >> shift;
-    const uint32_t rem = full_mant & ((1U << shift) - 1U);
-    const uint32_t halfway = 1U << (shift - 1U);
-    if (rem > halfway || (rem == halfway && (half_mant & 1U) != 0U)) {
-      ++half_mant;
-    }
-    return static_cast<uint16_t>(sign | half_mant);
-  }
-
-  uint32_t half_mant = mant >> 13U;
-  const uint32_t rem = mant & 0x1FFFU;
-  if (rem > 0x1000U || (rem == 0x1000U && (half_mant & 1U) != 0U)) {
-    ++half_mant;
-    if (half_mant == 0x0400U) {
-      half_mant = 0U;
-      const int32_t next_exp = exp + 1;
-      if (next_exp >= 31) {
-        return static_cast<uint16_t>(sign | 0x7C00U);
-      }
-      return static_cast<uint16_t>(sign | (static_cast<uint32_t>(next_exp) << 10U));
-    }
-  }
-  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10U) | half_mant);
+  return strata::rdna3::f32_to_f16(f);
 }
 
 // ============================================================================
@@ -307,15 +229,8 @@ GLIMMER_W8_INLINE void rdna3_pack_byte_pairs_02_13(
     uint32_t& pair02,
     uint32_t& pair13) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-  uint32_t p02 = 0U;
-  uint32_t p13 = 0U;
-  const uint32_t zero = 0U;
-  asm volatile("v_perm_b32 %0, %1, %2, %3"
-               : "=v"(p02)
-               : "v"(zero), "v"(packed_i8x4), "v"(kPermSel02));
-  asm volatile("v_perm_b32 %0, %1, %2, %3"
-               : "=v"(p13)
-               : "v"(zero), "v"(packed_i8x4), "v"(kPermSel13));
+  const uint32_t p02 = strata::rdna3::perm_b32(0U, packed_i8x4, kPermSel02);
+  const uint32_t p13 = strata::rdna3::perm_b32(0U, packed_i8x4, kPermSel13);
   // Single mask-and-or normalization guarantees zeroed high bytes per lane.
   pair02 = (p02 & kBytePairMask0213) | 0U;
   pair13 = (p13 & kBytePairMask0213) | 0U;

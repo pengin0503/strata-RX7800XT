@@ -4,6 +4,7 @@
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #if defined(__HIP_PLATFORM_AMD__)
 #include "../../spec/swift_df2_overlap_w3_gfx1101.hpp"
+#include "../hip/gfx1101_cuh_prefill_gdp_swiglu_bridge.hpp"
 #endif
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/fetch_tiles.hpp"
@@ -1095,7 +1096,7 @@ __global__ void __launch_bounds__(128, 4) swift_mall_cold_kernel(
 
 namespace {
 inline int env_l2_pf_blocks() {
-    return std::max(1, std::min(vk_parse_env_int("STRATA_L2_PF_BLOCKS", 8), 64));
+    static const int v = std::max(1, std::min(vk_parse_env_int("STRATA_L2_PF_BLOCKS", 8), 64)); return v;
 }
 }  // namespace
 
@@ -1120,7 +1121,7 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
     if (total == 0) return;
     const unsigned blocks = (unsigned) env_l2_pf_blocks();
 #if defined(__HIPCC__)
-    const int l2_pf_mode = vk_parse_env_int("STRATA_L2_PF", 0);
+    static const int l2_pf_mode = vk_parse_env_int("STRATA_L2_PF", 0);
     if (l2_pf_mode == 2) {
         l2_prefetch_coalesced_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(s);
         check("l2_prefetch_ranges");
@@ -1183,6 +1184,29 @@ void route_marginal_stats(const int32_t* ids, int n, int k, unsigned long long* 
     route_marginal_stats_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(ids, n, k, acc);
     check("route_marginal_stats");
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+// Track 4: Real runtime callsite hooks into gfx1101_cuh_prefill_gdp_swiglu_bridge.hpp
+// (verify expert deduplication plan + fused GDP T=1..8 Wave32 dispatch).
+bool gfx1101_build_verify_dedup_plan(const int32_t* expert_ids, int n_tokens, int k_per_token,
+                                     strata::gfx1101::cuh_bridge_a::VerifyExpertDedupPlan& out_plan) noexcept {
+    return strata::gfx1101::cuh_bridge_a::build_verify_expert_dedup_plan(
+        expert_ids, n_tokens, k_per_token, out_plan);
+}
+
+int gfx1101_launch_fused_gdp_verify(const float* fused_in, int T,
+                                    float* q_state, const float* q_weight,
+                                    float* k_state, const float* k_weight,
+                                    float* v_state, const float* v_weight,
+                                    const float* A_log, const float* dt_bias,
+                                    float* ssm_state, const float* o_norm_w,
+                                    float* out, int H,
+                                    float decay_lower_bound, float eps) {
+    return strata::gfx1101::cuh_bridge_a::launch_fused_gdp_t1_to_8_wave32(
+        fused_in, T, q_state, q_weight, k_state, k_weight, v_state, v_weight,
+        A_log, dt_bias, ssm_state, o_norm_w, out, H, decay_lower_bound, eps);
+}
+#endif
 
 void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* index, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -1273,7 +1297,7 @@ bool pdl_supported() {
         hw_cap[dev].store(cap, std::memory_order_relaxed);
     }
     if (cap < 0) return false;
-    const int env_mode = env_tristate("STRATA_DF_PDL");
+    static const int env_mode = env_tristate("STRATA_DF_PDL");
     if (env_mode == 0) return false;
     if (env_mode > 0) return true;
     return strata::sm12x_default(cap >> 4, cap & 0xf, strata::kGb10DfPdl);
@@ -1307,7 +1331,7 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
     // every node the next captured node will depend on is a kernel (CUDA allows a programmatic edge only between two
     // kernel nodes): never after a memcpy, memset, host or event node.  A join of branches gives several kernels, a
     // programmatic edge from each; STRATA_DF_PDL=2 allows a single predecessor only.
-    const int mode = vk_parse_env_int("STRATA_DF_PDL", 1);
+    static const int mode = vk_parse_env_int("STRATA_DF_PDL", 1);
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     const cudaGraphNode_t* deps = nullptr;
     const cudaGraphEdgeData* edges = nullptr;

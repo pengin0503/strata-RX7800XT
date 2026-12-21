@@ -23,6 +23,9 @@
 #include "glimmer_config.hpp"
 
 #include <algorithm>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -299,11 +302,71 @@ namespace detail {
   const bool use_gate = cfg.apply_attn_gate && !attn_gate.empty();
   const float neg_inf = -std::numeric_limits<float>::infinity();
 
-  std::vector<float> acc(static_cast<size_t>(br) * static_cast<size_t>(d), 0.0f);
-  std::vector<float> m_row(br, neg_inf);
-  std::vector<float> l_row(br, 0.0f);
-  std::vector<float> scores(bc, neg_inf);
-  std::vector<float> probs(bc, 0.0f);
+  // Wave s11p37: zero-alloc thread_local scratch + contiguous [c_begin, c_end) clamp + AVX2/FMA dot/scale/axpy.
+  struct FlashPrefillScratch {
+    std::vector<float> acc, m_row, l_row, scores, probs;
+    void ensure(uint32_t br_in, uint32_t bc_in, uint32_t d_in) {
+      const size_t acc_n = static_cast<size_t>(br_in) * static_cast<size_t>(d_in);
+      if (acc.size() < acc_n) acc.resize(acc_n);
+      if (m_row.size() < br_in) m_row.resize(br_in);
+      if (l_row.size() < br_in) l_row.resize(br_in);
+      if (scores.size() < bc_in) scores.resize(bc_in);
+      if (probs.size() < bc_in) probs.resize(bc_in);
+    }
+  };
+  thread_local FlashPrefillScratch scratch;
+  scratch.ensure(br, bc, d);
+  auto& acc = scratch.acc;
+  auto& m_row = scratch.m_row;
+  auto& l_row = scratch.l_row;
+  auto& scores = scratch.scores;
+  auto& probs = scratch.probs;
+  const bool use_swa = !cfg.is_global_layer && cfg.swa_window > 0U;
+  const uint64_t swa_w = static_cast<uint64_t>(cfg.swa_window);
+  auto dot_f32 = [](const float* a, const float* b, uint32_t n) noexcept -> float {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+    uint32_t i = 0U;
+    for (; i + 16U <= n; i += 16U) {
+      v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), v0);
+      v1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8U), _mm256_loadu_ps(b + i + 8U), v1);
+    }
+    for (; i + 8U <= n; i += 8U) {
+      v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), v0);
+    }
+    v0 = _mm256_add_ps(v0, v1);
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v0), _mm256_extractf128_ps(v0, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    float sum = _mm_cvtss_f32(s);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#else
+    float sum = 0.0f;
+    for (uint32_t i = 0U; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#endif
+  };
+  auto scale_f32 = [](float* dst, float s, uint32_t n) noexcept {
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 vs = _mm256_set1_ps(s);
+    uint32_t i = 0U;
+    for (; i + 8U <= n; i += 8U) _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(dst + i), vs));
+    for (; i < n; ++i) dst[i] *= s;
+#else
+    for (uint32_t i = 0U; i < n; ++i) dst[i] *= s;
+#endif
+  };
+  auto axpy_f32 = [](float* dst, float p, const float* src, uint32_t n) noexcept {
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 vp = _mm256_set1_ps(p);
+    uint32_t i = 0U;
+    for (; i + 8U <= n; i += 8U) _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(vp, _mm256_loadu_ps(src + i), _mm256_loadu_ps(dst + i)));
+    for (; i < n; ++i) dst[i] += p * src[i];
+#else
+    for (uint32_t i = 0U; i < n; ++i) dst[i] += p * src[i];
+#endif
+  };
 
   for (uint32_t h_q = 0U; h_q < h_q_total; ++h_q) {
     const uint32_t h_kv = h_q / gqa;
@@ -348,20 +411,34 @@ namespace detail {
           const size_t q_base =
               (static_cast<size_t>(q_idx) * h_q_total + h_q) * d;
 
-          float m_ij = neg_inf;
-          for (uint32_t c = 0U; c < kv_tile_len; ++c) {
-            const uint32_t k_idx = kv_tile_start + c;
-            const uint64_t k_pos = k_idx;
-            if (!is_position_allowed(q_pos, k_pos, cfg)) {
-              scores[c] = neg_inf;
-              continue;
+          const uint64_t kv_abs_start = static_cast<uint64_t>(kv_tile_start);
+          uint32_t c_begin = 0U;
+          if (use_swa && q_pos + 1ULL > swa_w) {
+            const uint64_t k_min = q_pos + 1ULL - swa_w;
+            if (k_min > kv_abs_start) {
+              const uint64_t diff = k_min - kv_abs_start;
+              c_begin = (diff >= kv_tile_len) ? kv_tile_len : static_cast<uint32_t>(diff);
             }
+          }
+          uint32_t c_end = kv_tile_len;
+          if (cfg.causal) {
+            if (q_pos < kv_abs_start) {
+              c_end = 0U;
+            } else {
+              const uint64_t diff = (q_pos - kv_abs_start) + 1ULL;
+              c_end = (diff >= kv_tile_len) ? kv_tile_len : static_cast<uint32_t>(diff);
+            }
+          }
+          if (c_begin >= c_end) {
+            continue;
+          }
+
+          float m_ij = neg_inf;
+          for (uint32_t c = c_begin; c < c_end; ++c) {
+            const uint32_t k_idx = kv_tile_start + c;
             const size_t k_base =
                 (static_cast<size_t>(k_idx) * h_kv_total + h_kv) * d;
-            float dot = 0.0f;
-            for (uint32_t dim = 0U; dim < d; ++dim) {
-              dot += Q[q_base + dim] * K[k_base + dim];
-            }
+            const float dot = dot_f32(Q.data() + q_base, K.data() + k_base, d);
             const float s = dot * cfg.attn_scale;
             if (!std::isfinite(s)) {
               scores[c] = neg_inf;
@@ -382,10 +459,11 @@ namespace detail {
           const float m_old = m_row[r];
           const float l_old = l_row[r];
           const float m_new = std::max(m_old, m_ij);
-          const float alpha = (l_old > 0.0f) ? std::exp(m_old - m_new) : 0.0f;
+          const bool need_rescale = (l_old > 0.0f);
+          const float alpha = need_rescale ? std::exp(m_old - m_new) : 0.0f;
 
           float sum_p = 0.0f;
-          for (uint32_t c = 0U; c < kv_tile_len; ++c) {
+          for (uint32_t c = c_begin; c < c_end; ++c) {
             if (!std::isfinite(scores[c])) {
               probs[c] = 0.0f;
               continue;
@@ -402,10 +480,10 @@ namespace detail {
 
           const float l_new = alpha * l_old + sum_p;
           float* row_acc = acc.data() + static_cast<size_t>(r) * d;
-          for (uint32_t dim = 0U; dim < d; ++dim) {
-            row_acc[dim] *= alpha;
+          if (need_rescale && alpha != 1.0f) {
+            scale_f32(row_acc, alpha, d);
           }
-          for (uint32_t c = 0U; c < kv_tile_len; ++c) {
+          for (uint32_t c = c_begin; c < c_end; ++c) {
             const float p = probs[c];
             if (p == 0.0f) {
               continue;
@@ -413,9 +491,7 @@ namespace detail {
             const uint32_t v_idx = kv_tile_start + c;
             const size_t v_base =
                 (static_cast<size_t>(v_idx) * h_kv_total + h_kv) * d;
-            for (uint32_t dim = 0U; dim < d; ++dim) {
-              row_acc[dim] += p * V[v_base + dim];
-            }
+            axpy_f32(row_acc, p, V.data() + v_base, d);
           }
 
           m_row[r] = m_new;

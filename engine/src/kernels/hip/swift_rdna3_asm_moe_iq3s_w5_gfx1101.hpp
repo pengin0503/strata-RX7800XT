@@ -48,6 +48,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -122,43 +124,7 @@ static_assert(offsetof(BlockQ8_1W5, qs) == 4u, "qs must be at offset 4");
     __builtin_memcpy(&bits, &h, sizeof(bits));
     return bits;
 #else
-    const uint32_t x = std::bit_cast<uint32_t>(v);
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    const uint32_t absx = x & 0x7fffffffu;
-
-    if (absx >= 0x7f800000u) {
-        if (absx > 0x7f800000u) {
-            return static_cast<uint16_t>(sign | 0x7e00u);  // canonical qNaN
-        }
-        return static_cast<uint16_t>(sign | 0x7c00u);      // +/- Inf
-    }
-    if (absx >= 0x47800000u) {
-        return static_cast<uint16_t>(sign | 0x7c00u);
-    }
-    if (absx < 0x38800000u) {
-        if (absx < 0x33000000u) {
-            return static_cast<uint16_t>(sign);
-        }
-        const uint32_t exp = absx >> 23;
-        const uint32_t mant = (absx & 0x007fffffu) | 0x00800000u;
-        const uint32_t shift = 113u - exp;
-        const uint32_t base = mant >> shift;
-        const uint32_t rem = mant & ((1u << shift) - 1u);
-        const uint32_t half = 1u << (shift - 1u);
-        uint32_t res = base;
-        if (rem > half || (rem == half && (base & 1u) != 0u)) {
-            res += 1u;
-        }
-        return static_cast<uint16_t>(sign | res);
-    }
-    const uint32_t exp = (absx >> 23) - 127u + 15u;
-    const uint32_t mant = absx & 0x007fffffu;
-    uint32_t res = (exp << 10) | (mant >> 13);
-    const uint32_t rem = mant & 0x1fffu;
-    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u) != 0u)) {
-        res += 1u;
-    }
-    return static_cast<uint16_t>(sign | res);
+    return strata::rdna3::f32_to_f16(v);
 #endif
 }
 
@@ -168,26 +134,7 @@ static_assert(offsetof(BlockQ8_1W5, qs) == 4u, "qs must be at offset 4");
     __builtin_memcpy(&hv, &h, sizeof(hv));
     return __half2float(hv);
 #else
-    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
-    const uint32_t exp  = (static_cast<uint32_t>(h) >> 10) & 0x1fu;
-    const uint32_t mant = static_cast<uint32_t>(h) & 0x03ffu;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            return std::bit_cast<float>(sign);
-        }
-        uint32_t m = mant;
-        uint32_t e = 113u;
-        while ((m & 0x0400u) == 0u) {
-            m <<= 1;
-            --e;
-        }
-        m &= 0x03ffu;
-        return std::bit_cast<float>(sign | (e << 23) | (m << 13));
-    }
-    if (exp == 31u) {
-        return std::bit_cast<float>(sign | 0x7f800000u | (mant << 13));
-    }
-    return std::bit_cast<float>(sign | ((exp + 112u) << 23) | (mant << 13));
+    return strata::rdna3::f16_to_f32(h);
 #endif
 }
 
@@ -376,15 +323,7 @@ static_assert(offsetof(BlockQ8_1W5, qs) == 4u, "qs must be at offset 4");
     uint32_t src,
     uint32_t bit_offset,
     uint32_t width) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    uint32_t out;
-    asm("v_bfe_u32 %0, %1, %2, %3" : "=v"(out) : "v"(src), "v"(bit_offset), "v"(width));
-    return out;
-#else
-    if (width == 0u) return 0u;
-    const uint32_t mask = (width >= 32u) ? 0xffffffffu : ((1u << width) - 1u);
-    return (src >> (bit_offset & 31u)) & mask;
-#endif
+    return strata::rdna3::bfe_u32(src, bit_offset & 31u, width);
 }
 
 [[nodiscard]] STRATA_W5_T3_HD int32_t rdna3_iq3s_dot4_iu8(

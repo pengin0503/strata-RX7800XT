@@ -71,13 +71,15 @@ inline constexpr float kSafeNonFiniteLogitFloor = -1e30f;
 /// Any non-finite value (NaN, +Inf, -Inf) is sanitized to -FLT_MAX so top-k
 /// selection and top-p/min-p normalization never propagate NaN or Inf.
 inline uint32_t float_to_ordered_u32(float x) noexcept {
-    if (!std::isfinite(x)) {
-        x = -std::numeric_limits<float>::max();
-    } else if (x == 0.0f) {
-        x = 0.0f;  // Canonicalize -0.0f to +0.0f for strict tie-breaking.
-    }
+    // Wave s11p38: single-memcpy bit-level finiteness + -0.0f canonicalization.
     uint32_t u = 0U;
     std::memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7F800000U) == 0x7F800000U) {
+        constexpr uint32_t kNegFltMaxBits = 0xFF7FFFFFU;  // -FLT_MAX
+        u = kNegFltMaxBits;
+    } else if ((u & 0x7FFFFFFFU) == 0U) {
+        u = 0U;  // Canonicalize -0.0f to +0.0f for strict tie-breaking.
+    }
     return (u & 0x80000000U) ? ~u : (u ^ 0x80000000U);
 }
 
@@ -261,21 +263,66 @@ inline SafeSampleDistribution safe_topk_topp_normalize(const float* logits,
                                                        float min_p,
                                                        float temperature) {
     SafeSampleDistribution out;
-    if (logits == nullptr || n == 0U) {
+    if (logits == nullptr || n == 0U ||
+        n > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
         return out;
     }
 
+    // Wave s11p34: O(n) single-pass greedy fast-path before copying/3-pass radix top-k.
+    if (!std::isfinite(temperature) || temperature <= 0.0f || top_k == 1U) {
+        size_t sanitized = 0U;
+        uint32_t best_idx = 0U;
+        float best_val = kSafeNonFiniteLogitFloor;
+        bool has_best = false;
+        for (size_t i = 0U; i < n; ++i) {
+            float v = logits[i];
+            if (!std::isfinite(v)) {
+                ++sanitized;
+                v = kSafeNonFiniteLogitFloor;
+            }
+            if (!has_best || v > best_val) {
+                best_val = v;
+                best_idx = static_cast<uint32_t>(i);
+                has_best = true;
+            }
+        }
+        out.sanitized_count = sanitized;
+        out.all_nonfinite_fallback = (sanitized == n);
+        out.indices.assign(1U, best_idx);
+        out.probs.assign(1U, 1.0f);
+        return out;
+    }
+
+    // Wave s11p38: zero-copy non-finite count (eliminates 808 KiB/step safe_logits heap alloc).
     const uint32_t n32 = static_cast<uint32_t>(n);
-    std::vector<float> safe_logits(n);
-    std::copy_n(logits, n, safe_logits.data());
-    out.sanitized_count = sanitize_logits_inplace(safe_logits.data(), n);
-    out.all_nonfinite_fallback = (out.sanitized_count == n);
+    size_t sanitized = 0U;
+    for (size_t i = 0U; i < n; ++i) {
+        uint32_t u = 0U;
+        std::memcpy(&u, &logits[i], sizeof(u));
+        sanitized += static_cast<size_t>((u & 0x7F800000U) == 0x7F800000U);
+    }
+    out.sanitized_count = sanitized;
+    out.all_nonfinite_fallback = (sanitized == n);
 
     const uint32_t k = (top_k == 0U || top_k > n32) ? n32 : top_k;
     out.indices.resize(k);
     std::vector<float> cand_vals(k);
-    const uint32_t m = deterministic_radix_topk_11_11_10(
-        safe_logits.data(), n32, k, out.indices.data(), cand_vals.data());
+    uint32_t m = 0U;
+    if (out.all_nonfinite_fallback) {
+        m = k;
+        for (uint32_t i = 0U; i < m; ++i) {
+            out.indices[i] = i;
+            cand_vals[i] = 0.0f;
+        }
+    } else {
+        m = deterministic_radix_topk_11_11_10(
+            logits, n32, k, out.indices.data(), cand_vals.data());
+        for (uint32_t i = 0U; i < m; ++i) {
+            if (!std::isfinite(logits[out.indices[i]])) {
+                cand_vals[i] = kSafeNonFiniteLogitFloor;
+            }
+        }
+    }
     out.indices.resize(m);
     cand_vals.resize(m);
 
@@ -283,19 +330,18 @@ inline SafeSampleDistribution safe_topk_topp_normalize(const float* logits,
         return out;
     }
 
-    // Greedy or invalid temperature -> deterministic argmax on top-1.
-    if (!std::isfinite(temperature) || temperature <= 0.0f || m == 1U) {
+    if (m == 1U) {
         out.indices.resize(1U);
         out.probs.assign(1U, 1.0f);
         return out;
     }
 
-    const double temp = static_cast<double>(temperature);
+    const double inv_temp = 1.0 / static_cast<double>(temperature);
     const double mx = static_cast<double>(cand_vals[0]);
     std::vector<double> p(m, 0.0);
     double sum = 0.0;
     for (uint32_t i = 0U; i < m; ++i) {
-        const double w = std::exp((static_cast<double>(cand_vals[i]) - mx) / temp);
+        const double w = std::exp((static_cast<double>(cand_vals[i]) - mx) * inv_temp);
         p[i] = std::isfinite(w) && w >= 0.0 ? w : 0.0;
         sum += p[i];
     }

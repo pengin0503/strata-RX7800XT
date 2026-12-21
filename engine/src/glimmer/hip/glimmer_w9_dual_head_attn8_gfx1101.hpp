@@ -35,6 +35,8 @@
 #include <limits>
 #include <vector>
 
+#include "../../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -99,24 +101,12 @@ static_assert(kWorkgroupReductionFactor == 2U, "Must halve workgroup count");
 // ============================================================================
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W9_DUAL_HEAD_ATTN8";
 
-[[nodiscard]] inline bool parse_env_default_on(const char* val) noexcept {
-  if (val == nullptr || val[0] == '\0') {
-    return true;
-  }
-  if (std::strcmp(val, "0") == 0 ||
-      std::strcmp(val, "false") == 0 ||
-      std::strcmp(val, "FALSE") == 0 ||
-      std::strcmp(val, "no") == 0 ||
-      std::strcmp(val, "NO") == 0 ||
-      std::strcmp(val, "off") == 0 ||
-      std::strcmp(val, "OFF") == 0) {
+[[nodiscard]] inline bool w9_dual_head_attn8_enabled() noexcept {
+  if (const char* v = std::getenv(kEnvVar);
+      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
     return false;
   }
-  return true;
-}
-
-[[nodiscard]] inline bool w9_dual_head_attn8_enabled() noexcept {
-  return parse_env_default_on(std::getenv(kEnvVar));
+  return strata::rdna3::env_enabled(kEnvVar, true);
 }
 
 // ============================================================================
@@ -382,6 +372,23 @@ __device__ __forceinline__ float8_t wmma_f32_16x16x16_f16_w32(
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, c_frag);
 }
 
+// Wave s11p37: RDNA3 zero-LDS cross-half-wave XOR-16 exchange + single-instruction v_exp_f32.
+__device__ __forceinline__ float permlanex16_f32_w9(float v) noexcept {
+  uint32_t bits = 0U;
+  std::memcpy(&bits, &v, sizeof(bits));
+  bits = __builtin_amdgcn_permlanex16(
+      0U, bits, 0x76543210U, 0xfedcba98U, false, false);
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
+__device__ __forceinline__ float v_exp2_f32_w9(float x) noexcept {
+  float y = 0.0f;
+  __asm__("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
+  return y;
+}
+
 // Device Wave32 kernel for Dual-Head Short Attention Wave Packing.
 // Grid:  (cfg.packed_workgroups(), 1, 1)  -- half of single-head workgroups!
 // Block: (32, 1, 1)                       -- 1 Wave32 per workgroup.
@@ -469,25 +476,25 @@ __global__ __launch_bounds__(32, 4) void glimmer_w9_dual_head_attn8_kernel(
       score_acc[i] = s;
       tile_max = fmaxf(tile_max, s);
     }
-    // Reduce tile_max across the two row-half lanes sharing the same column (XOR 16)
-    const float peer_max = __shfl_xor_sync(0xffffffffU, tile_max, 16);
+    // Reduce tile_max across the two row-half lanes sharing the same column (XOR 16 via RDNA3 permlanex16)
+    const float peer_max = permlanex16_f32_w9(tile_max);
     tile_max = fmaxf(tile_max, peer_max);
 
     if (tile_max > -__builtin_inff()) {
       const float m_new = fmaxf(m_col, tile_max);
-      const float alpha = (m_col == -__builtin_inff()) ? 0.0f : exp2f((m_col - m_new) * kLog2E);
+      const float alpha = (m_col == -__builtin_inff()) ? 0.0f : v_exp2_f32_w9((m_col - m_new) * kLog2E);
 
       float l_tile = 0.0f;
       half16_t p_frag{};
       for (int i = 0; i < 8; ++i) {
         const float p = (score_acc[i] == -__builtin_inff())
                             ? 0.0f
-                            : exp2f((score_acc[i] - m_new) * kLog2E);
+                            : v_exp2_f32_w9((score_acc[i] - m_new) * kLog2E);
         l_tile += p;
         p_frag[i * 2] = static_cast<_Float16>(p);
         p_frag[i * 2 + 1] = static_cast<_Float16>(0.0f);
       }
-      const float peer_l = __shfl_xor_sync(0xffffffffU, l_tile, 16);
+      const float peer_l = permlanex16_f32_w9(l_tile);
       l_col = l_col * alpha + (l_tile + peer_l);
       m_col = m_new;
 
@@ -519,7 +526,7 @@ __global__ __launch_bounds__(32, 4) void glimmer_w9_dual_head_attn8_kernel(
 
   // Normalize and store outputs for active columns.
   if (active && row_half == 0) {
-    const float inv_l = (l_col > 0.0f) ? (1.0f / l_col) : 0.0f;
+    const float inv_l = (l_col > 0.0f && isfinite(l_col)) ? (1.0f / l_col) : 0.0f;
     const std::size_t o_base =
         (static_cast<std::size_t>(q_head) * cfg.batch_tokens + tok) * cfg.head_dim;
     for (int r = 0; r < d_per_lane && r < 8; ++r) {

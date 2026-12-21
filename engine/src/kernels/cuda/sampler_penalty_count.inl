@@ -18,10 +18,14 @@ STRATA_PENALTY_FN int history_count(const int* h, int n, int v) {
 }
 
 STRATA_PENALTY_FN float apply_penalties(float logit, int count, const SamplerParams& p) {
-    if (count <= 0) return logit;
-    if (logit <= 0.0f) logit *= p.penalty_repeat;
-    else if (p.penalty_repeat > 0.0f) logit /= p.penalty_repeat;
-    logit -= (float) count * p.penalty_freq + p.penalty_present;
+    // Wave s11p33: guard non-finite logits and repeat <= 0 (prevents -Inf*0=NaN and negative-logit boost).
+    if (count <= 0 || !isfinite(logit)) return logit;
+    if (isfinite(p.penalty_repeat) && p.penalty_repeat > 0.0f) {
+        logit = (logit <= 0.0f) ? (logit * p.penalty_repeat) : (logit / p.penalty_repeat);
+    }
+    const float freq = isfinite(p.penalty_freq) ? p.penalty_freq : 0.0f;
+    const float pres = isfinite(p.penalty_present) ? p.penalty_present : 0.0f;
+    logit -= (float) count * freq + pres;
     return logit;
 }
 

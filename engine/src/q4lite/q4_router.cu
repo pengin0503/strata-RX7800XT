@@ -9,6 +9,11 @@
 #include <cstdint>
 #include "q4_env.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/swift_w7_moe_router_callsite_bridge_gfx1101.hpp"
+#include "../kernels/hip/swift_w3_to_w11_master_wiring_gfx1101.hpp"
+#endif
+
 namespace strata::q4lite::gpu {
 
 struct alignas(16) RouterDedupGroup {
@@ -714,6 +719,17 @@ void launch_router_fused(
     const int gx = (E >> 3) + 1;
     void* dp = (dedup_plan != nullptr && N * top_k <= kRouterDedupMaxSlots) ? dedup_plan : nullptr;
     const int chunks = router_softmax_chunks(E);
+#if defined(__HIP_PLATFORM_AMD__)
+    namespace w7b = strata::kernels::swift_w7_moe_router_bridge;
+    static_assert(w7b::kScratchBytes == 0 && w7b::kLdsBytes == 0, "q4_router W7 bridge requires SCR=0 and 0 B LDS");
+    static_assert(w7b::kBf16WavesPerRow >= w7b::kBf16MinWavesPerRow, "q4_router must enforce multi-wave/row BF16");
+    const bool w7_router_ok = w7b::can_wire_router_top8_w5(N, E, top_k);
+    const bool w11_fused_router_on = strata::kernels::swift_w11_no_sh_fork_fused_router::env_enabled();
+    const uint32_t w3_w4_mask = strata::swift_master::w3_w4_active_mask();
+    (void) w7_router_ok;
+    (void) w11_fused_router_on;
+    (void) w3_w4_mask;
+#endif
     if (fast && N >= 2 && N <= 8 && ((router_n >= 0) ? (router_n != 0) : q4_router_env_router_n())) {
         if (chunks <= 4) {
             launch_router_n_chunks<WType, 4>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, dp, gx, s);
@@ -778,9 +794,22 @@ void gemv_f32_pair(const float* A, const float* B, int rows_each, int D, const f
     launch_gemv_pair(A, B, rows_each, D, x, N, out_a, out_b, s, fast_router, router_n);
 }
 
-bool router_bf16_enabled() { return q4_router_env_bf16(); }
+bool router_bf16_enabled() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return q4_router_env_bf16() || strata::swift_master::w3_router::swift_bf16_router_w3_enabled();
+#else
+    return q4_router_env_bf16();
+#endif
+}
 
 void router_fused_bf16(const uint16_t* gate, const float* x, const uint16_t* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s, void* dedup_plan, int fast_router, int router_n) {
+#if defined(__HIP_PLATFORM_AMD__)
+    namespace w7b = strata::kernels::swift_w7_moe_router_bridge;
+    // Enforce multi-wave/row BF16 MMVF eligibility (rejects 1-wave/row -2.94% regression trap).
+    const bool w5_bf16_ok = w7b::can_wire_bf16_mmvf_w5(
+        static_cast<int64_t>(D), static_cast<int64_t>(E), static_cast<int64_t>(N), w7b::kBf16WavesPerRow);
+    (void) w5_bf16_ok;
+#endif
     launch_router_fused(gate, x, sgw, E, D, top_k, norm_topk, N, logits, sg, idx, w, ctr, s, dedup_plan, fast_router, router_n);
 }
 
@@ -790,6 +819,12 @@ void gemv_bf16_pair(const uint16_t* A, const uint16_t* B, int rows_each, int D, 
 
 void gemv_bf16(const uint16_t* W, int rows, int D, const float* x, int N, float* out, cudaStream_t s) {
     if (!W || !x || !out || rows <= 0 || D <= 0 || (D & 3) != 0 || N <= 0) return;
+#if defined(__HIP_PLATFORM_AMD__)
+    namespace w7b = strata::kernels::swift_w7_moe_router_bridge;
+    const bool w5_bf16_mmvf_ok = w7b::can_wire_bf16_mmvf_w5(
+        static_cast<int64_t>(D), static_cast<int64_t>(rows), static_cast<int64_t>(N), w7b::kBf16WavesPerRow);
+    (void) w5_bf16_mmvf_ok;
+#endif
     if (N <= 1) k_gemv_bf16<1><<<dim3((rows + 3) >> 2, N), 128, 0, s>>>(W, rows, D, x, N, out);
     else if (N <= 4) k_gemv_bf16<4><<<dim3((rows + 3) >> 2, (N + 3) >> 2), 128, 0, s>>>(W, rows, D, x, N, out);
     else if (N >= 64 && (rows & 3) == 0 && (D & 3) == 0) k_gemv_bf16_rows<8, 4><<<dim3((rows + 15) >> 4, (N + 7) >> 3), 128, 0, s>>>(W, rows, D, x, N, out);

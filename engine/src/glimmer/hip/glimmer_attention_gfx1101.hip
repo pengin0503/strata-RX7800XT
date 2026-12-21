@@ -24,6 +24,7 @@
 #endif
 #include "strata/quant/strata-quant-common.h"
 #include "glimmer_w7_hotpath_dispatch_gfx1101.hpp"
+#include "glimmer_mall_tile_swizzle_gfx1101.hpp"
 
 namespace strata::glimmer::hip_kernels {
 
@@ -278,13 +279,15 @@ void glimmer_qknorm_rope_kvstore_kernel(
   x3 *= inv_rms;
 
   if (apply_rope) {
-    const double freq0 = pow(double(ROPE_THETA_LOCAL), -2.0 * double(lane) / double(HEAD_DIM));
-    const double freq1 = pow(double(ROPE_THETA_LOCAL), -2.0 * double(lane + 32) / double(HEAD_DIM));
+    // Wave s11p36: eliminate 2x device FP64 pow() per lane; -2.0 * log2(500000.0) / 128.0
+    constexpr float kNegLog2ThetaOverHalfD = -0.2958077865451672f;
+    const float freq0 = exp2f(kNegLog2ThetaOverHalfD * static_cast<float>(lane));
+    const float freq1 = exp2f(kNegLog2ThetaOverHalfD * static_cast<float>(lane + 32));
     float s0 = 0.0f, c0 = 1.0f, s1 = 0.0f, c1 = 1.0f;
     strata::gfx1101::math::sincos_turns_f32(
-        strata::gfx1101::math::angle_f64_to_frac_turns(double(abs_pos) * freq0), s0, c0);
+        strata::gfx1101::math::angle_f64_to_frac_turns(double(abs_pos) * double(freq0)), s0, c0);
     strata::gfx1101::math::sincos_turns_f32(
-        strata::gfx1101::math::angle_f64_to_frac_turns(double(abs_pos) * freq1), s1, c1);
+        strata::gfx1101::math::angle_f64_to_frac_turns(double(abs_pos) * double(freq1)), s1, c1);
     const float r0 = x0 * c0 - x2 * s0;
     const float r2 = x0 * s0 + x2 * c0;
     const float r1 = x1 * c1 - x3 * s1;
@@ -339,8 +342,8 @@ void glimmer_qknorm_rope_kvstore_kernel(
       const float vamax = wave32_reduce_max(fabsf(vv));
       const float kd = fminf(kamax / 127.0f, 515.5f);
       const float vd = fminf(vamax / 127.0f, 515.5f);
-      const float kinv = (kd > 0.0f) ? (1.0f / kd) : 0.0f;
-      const float vinv = (vd > 0.0f) ? (1.0f / vd) : 0.0f;
+      const float kinv = (kd > 1e-7f && isfinite(1.0f / kd)) ? (1.0f / kd) : 0.0f;
+      const float vinv = (vd > 1e-7f && isfinite(1.0f / vd)) ? (1.0f / vd) : 0.0f;
       if (lane == 0) {
         k_global_q8_0[blk_base + b].d = __float2half(kd);
         v_global_q8_0[blk_base + b].d = __float2half(vd);
@@ -354,8 +357,8 @@ void glimmer_qknorm_rope_kvstore_kernel(
       const float vamax = wave32_reduce_max(fabsf(vv));
       const float kd = fminf(kamax / 7.0f, 8188.0f);
       const float vd = fminf(vamax / 7.0f, 8188.0f);
-      const float kinv = (kd > 0.0f) ? (1.0f / kd) : 0.0f;
-      const float vinv = (vd > 0.0f) ? (1.0f / vd) : 0.0f;
+      const float kinv = (kd > 1e-7f && isfinite(1.0f / kd)) ? (1.0f / kd) : 0.0f;
+      const float vinv = (vd > 1e-7f && isfinite(1.0f / vd)) ? (1.0f / vd) : 0.0f;
       const uint32_t kq = static_cast<uint32_t>(max(0, min(15, __float2int_rn(kv * kinv + 8.0f))));
       const uint32_t vq = static_cast<uint32_t>(max(0, min(15, __float2int_rn(vv * vinv + 8.0f))));
       const uint32_t kq_hi = __shfl_xor(kq, 16, WAVE_SIZE);
@@ -394,8 +397,8 @@ void glimmer_qknorm_rope_kvstore_kernel(
       const float vmax = wave32_reduce_max(vv);
       const float kd = fminf((kmax - kmin) / 15.0f, 8188.0f);
       const float vd = fminf((vmax - vmin) / 15.0f, 8188.0f);
-      const float kinv = (kd > 0.0f) ? (1.0f / kd) : 0.0f;
-      const float vinv = (vd > 0.0f) ? (1.0f / vd) : 0.0f;
+      const float kinv = (kd > 1e-7f && isfinite(1.0f / kd)) ? (1.0f / kd) : 0.0f;
+      const float vinv = (vd > 1e-7f && isfinite(1.0f / vd)) ? (1.0f / vd) : 0.0f;
       const uint32_t kq = static_cast<uint32_t>(max(0, min(15, __float2int_rn((kv - kmin) * kinv))));
       const uint32_t vq = static_cast<uint32_t>(max(0, min(15, __float2int_rn((vv - vmin) * vinv))));
       const uint32_t kq_hi = __shfl_xor(kq, 16, WAVE_SIZE);
@@ -1375,6 +1378,25 @@ void glimmer_tree_verify_mask_attn_gfx1101(
     op[lane + 64] = __float2half(strata::gfx1101::math::sanitize_finite_f32(acc2 * inv_l));
     op[lane + 96] = __float2half(strata::gfx1101::math::sanitize_finite_f32(acc3 * inv_l));
   }
+}
+
+// Active MALL 32 MiB Infinity Cache 2D tile swizzle & group_m helper (gfx1101, SCR=0 B).
+[[nodiscard]] inline uint32_t attention_mall_group_m_gfx1101(
+    uint32_t tiles_m, uint32_t tiles_n, uint64_t tile_bytes_b) noexcept {
+  return strata::glimmer::mall_swizzle::recommend_mall_group_m(
+      tiles_m, tiles_n, tile_bytes_b);
+}
+
+[[nodiscard]] inline strata::glimmer::mall_swizzle::MallTileCoord
+attention_mall_swizzle_tile_gfx1101(
+    uint32_t linear_id, uint32_t tiles_m, uint32_t tiles_n, uint32_t group_m) noexcept {
+  return strata::glimmer::mall_swizzle::swizzle_mall_tile_2d(
+      linear_id, tiles_m, tiles_n, group_m);
+}
+
+[[nodiscard]] inline bool attention_w7_local_attn_enabled_gfx1101() noexcept {
+  return strata::glimmer::w7_hotpath::route_enabled(
+      strata::glimmer::w7_hotpath::W7RouteId::kVerifyLocalAttnW6);
 }
 
 }  // namespace strata::glimmer::hip_kernels

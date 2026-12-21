@@ -8,6 +8,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_mall_hint.hpp"
+#include "../hip/kv_stream_disk_gfx1101.hpp"
 
 #include <cuda_runtime.h>
 #include "strata/core/hip_wave32_primitives.cuh"

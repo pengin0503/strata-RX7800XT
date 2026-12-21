@@ -50,6 +50,8 @@
 #include <queue>
 #include <vector>
 
+#include "rdna3_gfx1101_common.hpp"
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #define STRATA_W6_PERSIST_HD __host__ __device__ __forceinline__
@@ -136,7 +138,7 @@ STRATA_W6_PERSIST_D void rdna3_stage_wait_vmcnt0() noexcept {
 /// cross-CU stage outputs without a kernel launch boundary.
 STRATA_W6_PERSIST_D void rdna3_stage_buffer_gl0_inv() noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("buffer_gl0_inv" ::: "memory");
+    strata::rdna3::gl0_inv();
 #else
     std::atomic_thread_fence(std::memory_order_acq_rel);
 #endif
@@ -147,7 +149,7 @@ STRATA_W6_PERSIST_D void rdna3_stage_buffer_gl0_inv() noexcept {
 STRATA_W6_PERSIST_D void rdna3_stage_sleep_backoff(uint32_t sleep_units = 1u) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     if (sleep_units <= 1u) {
-        asm volatile("s_sleep 1" ::: "memory");
+        strata::rdna3::sleep_wave();
     } else if (sleep_units <= 2u) {
         asm volatile("s_sleep 2" ::: "memory");
     } else if (sleep_units <= 4u) {

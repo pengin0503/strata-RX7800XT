@@ -24,6 +24,7 @@
 #endif
 #if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
 #include "../hip/swift_w7_kq_gr_callsite_bridge_gfx1101.hpp"
+#include "../hip/swift_w8_to_w11_unified_bridge_gfx1101.hpp"
 #endif
 #include <atomic>
 #include <cstdint>
@@ -907,7 +908,13 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
     const bool kq_all = (env_bits & kEnvKqAll) != 0u;
     const bool use_ds_y = (env_bits & kEnvKqUseDsY) != 0u;
 #if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
-    if (type == 12 && ncols == 1 &&
+    const uint32_t w8_11_kq_mask = strata::swift_bridge::w8_to_w11_active_mask();
+    const bool w8_mul24_on = (w8_11_kq_mask & (1u << strata::swift_bridge::kW8Mul24KquantWmma)) != 0u;
+    const bool w9_split_gu_on = (w8_11_kq_mask & (1u << strata::swift_bridge::kW9SplitGateUpMmvq)) != 0u;
+    (void) w8_mul24_on;
+    (void) w9_split_gu_on;
+    if (strata::kernels::swift_w7_kq_gr_bridge::w7_kq_bridge_eligible(type, n_in, n_out, ncols) &&
+        type == 12 && ncols == 1 &&
         strata::kernels::swift_w7_kq_gr_bridge::try_launch_swift_w7_kq_q4k_4row(
             wb, x, y, n_in, n_out, ncols, s)) {
         return true;
@@ -950,6 +957,11 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
     const int xs = n_in / 32;
     const bool use_v2 = (env_bits & kEnvQ6kV2) != 0u;
     const bool use_nt = rdna3_use_nt_weights((size_t) n_out * (size_t) (n_in / QK) * BB_Q6K, env_bits, arch_flags);
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    const bool w7_q6k_eligible =
+        strata::kernels::swift_w7_kq_gr_bridge::w7_kq_bridge_eligible(14, n_in, n_out, ncols);
+    (void) w7_q6k_eligible;
+#endif
     if (use_nt && !use_head_w32 && !use_v2 && n_out >= 65536 && (arch_flags & 8u)) {
         namespace qr = q6_head_reduce;
         const char* mode = std::getenv("STRATA_RDNA3_Q6K_HEAD_WIDE");

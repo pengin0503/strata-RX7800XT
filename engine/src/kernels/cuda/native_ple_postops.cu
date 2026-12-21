@@ -24,7 +24,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_ple_postops requires gfx110
 #endif
 
 __device__ __forceinline__ float warp_sum(float x) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     x += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
     x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x168, 0xF, 0xF, true));
     x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x164, 0xF, 0xF, true));
@@ -46,26 +46,30 @@ __device__ __forceinline__ void ple_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 
+// Wave s11p37: cache STRATA_UNIVERSAL_FUSED_ACT (0 dynamic toggles in tests).
 inline bool universal_fused_act_enabled() {
-    const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
-    if (!e || !e[0]) return false;
-    auto eq_ci = [](const char* a, const char* b) {
-        for (; *a && *b; ++a, ++b) {
-            const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + ('a' - 'A')) : *a;
-            if (ca != *b) return false;
-        }
-        return *a == '\0' && *b == '\0';
-    };
-    return eq_ci(e, "1") || eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
+    static const bool s_on = []() {
+        const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
+        if (!e || !e[0]) return false;
+        auto eq_ci = [](const char* a, const char* b) {
+            for (; *a && *b; ++a, ++b) {
+                const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + ('a' - 'A')) : *a;
+                if (ca != *b) return false;
+            }
+            return *a == '\0' && *b == '\0';
+        };
+        return eq_ci(e, "1") || eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
+    }();
+    return s_on;
 }
 
 template<bool FastAct>
 __device__ __forceinline__ float silu_ple_op(float x) {
+    if (isnan(x)) return x;
+    if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
+    if (x >= 88.0f) return x;
+    if (x <= -88.0f) return 0.0f;
     if constexpr (FastAct) {
-        if (isnan(x)) return x;
-        if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
-        if (x >= 88.0f) return x;
-        if (x <= -88.0f) return 0.0f;
         return __fdividef(x, 1.0f + __expf(-x));
     } else {
         return x / (1.0f + expf(-x));

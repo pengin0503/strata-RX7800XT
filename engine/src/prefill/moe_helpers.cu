@@ -14,6 +14,10 @@
 #include <cstdio>
 #include <cstdlib>
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/gfx1101_moe_smallbatch_bitmask_csr.cuh"
+#endif
+
 namespace strata::prefill::mmq {
 namespace {
 
@@ -164,39 +168,39 @@ swiglu_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows,
 }
 
 #if defined(__HIPCC__)
-// RX 7800 XT (gfx1101) 128-bit vectorized SwiGLU kernels: 4 elements/thread via float4 loads/stores.
+// RX 7800 XT (gfx1101) 128-bit vectorized SwiGLU kernels (Wave s11p35: zero 64-bit div, row-hoisted expert lookup).
 __global__ void __launch_bounds__(kHelperThreads)
 swiglu_vec4_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff4) {
-    const int64_t total = rows * n_ff4;
-    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
     const float4* gu4 = reinterpret_cast<const float4*>(gu);
     float4* h4 = reinterpret_cast<float4*>(h);
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
-        const int64_t r = i / n_ff4, k4 = i - r * n_ff4;
+    for (int64_t r = (int64_t) blockIdx.x; r < rows; r += (int64_t) gridDim.x) {
         const float4* row4 = gu4 + r * 2 * n_ff4;
-        const float4 gv = row4[k4];
-        const float4 uv = row4[n_ff4 + k4];
-        h4[i] = make_float4(safe_swiglu(gv.x, uv.x), safe_swiglu(gv.y, uv.y),
-                            safe_swiglu(gv.z, uv.z), safe_swiglu(gv.w, uv.w));
+        float4* out4 = h4 + r * n_ff4;
+        for (int64_t k4 = (int64_t) threadIdx.x; k4 < n_ff4; k4 += (int64_t) blockDim.x) {
+            const float4 gv = row4[k4];
+            const float4 uv = row4[n_ff4 + k4];
+            out4[k4] = make_float4(safe_swiglu(gv.x, uv.x), safe_swiglu(gv.y, uv.y),
+                                   safe_swiglu(gv.z, uv.z), safe_swiglu(gv.w, uv.w));
+        }
     }
 }
 
 __global__ void __launch_bounds__(kHelperThreads)
 swiglu_scaled_vec4_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff4,
                           const int32_t* __restrict__ bounds, int n, const float* __restrict__ tails, int64_t row0) {
-    const int64_t total = rows * n_ff4;
-    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
     const float4* gu4 = reinterpret_cast<const float4*>(gu);
     float4* h4 = reinterpret_cast<float4*>(h);
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
-        const int64_t r = i / n_ff4, k4 = i - r * n_ff4;
+    for (int64_t r = (int64_t) blockIdx.x; r < rows; r += (int64_t) gridDim.x) {
         const int q = find_expert_slot(bounds, n, row0 + r);
         const float sg = tails[4 * q], su = tails[4 * q + 1];
         const float4* row4 = gu4 + r * 2 * n_ff4;
-        const float4 gv = row4[k4];
-        const float4 uv = row4[n_ff4 + k4];
-        h4[i] = make_float4(safe_swiglu(gv.x * sg, uv.x * su), safe_swiglu(gv.y * sg, uv.y * su),
-                            safe_swiglu(gv.z * sg, uv.z * su), safe_swiglu(gv.w * sg, uv.w * su));
+        float4* out4 = h4 + r * n_ff4;
+        for (int64_t k4 = (int64_t) threadIdx.x; k4 < n_ff4; k4 += (int64_t) blockDim.x) {
+            const float4 gv = row4[k4];
+            const float4 uv = row4[n_ff4 + k4];
+            out4[k4] = make_float4(safe_swiglu(gv.x * sg, uv.x * su), safe_swiglu(gv.y * sg, uv.y * su),
+                                   safe_swiglu(gv.z * sg, uv.z * su), safe_swiglu(gv.w * sg, uv.w * su));
+        }
     }
 }
 #endif
@@ -338,7 +342,8 @@ void swiglu_scaled(const float* gu, float* h, int64_t rows, int64_t n_ff, const 
 #if defined(__HIPCC__)
     if ((n_ff & 3) == 0 && ((((uintptr_t) gu) | ((uintptr_t) h)) & 15u) == 0) {
         const int64_t n_ff4 = n_ff >> 2;
-        swiglu_scaled_vec4_kernel<<<blocks_60cu(rows * n_ff4), kHelperThreads, 0, (cudaStream_t) stream>>>(
+        const unsigned grid = (unsigned) (rows < (int64_t) kGfx1101GridCap ? rows : (int64_t) kGfx1101GridCap);
+        swiglu_scaled_vec4_kernel<<<grid, kHelperThreads, 0, (cudaStream_t) stream>>>(
             gu, h, rows, n_ff4, bounds, n, tails, row0);
         ck(cudaGetLastError(), "swiglu_scaled");
         return;
@@ -363,7 +368,8 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
 #if defined(__HIPCC__)
     if (!interleaved && (n_ff & 3) == 0 && ((((uintptr_t) gu) | ((uintptr_t) h)) & 15u) == 0) {
         const int64_t n_ff4 = n_ff >> 2;
-        swiglu_vec4_kernel<<<blocks_60cu(rows * n_ff4), kHelperThreads, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff4);
+        const unsigned grid = (unsigned) (rows < (int64_t) kGfx1101GridCap ? rows : (int64_t) kGfx1101GridCap);
+        swiglu_vec4_kernel<<<grid, kHelperThreads, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff4);
         ck(cudaGetLastError(), "swiglu");
         return;
     }
@@ -382,5 +388,22 @@ void iota(int32_t* dst, int64_t n, void* stream) {
     iota_kernel<<<grid, kHelperThreads, 0, (cudaStream_t) stream>>>(dst, n);
     ck(cudaGetLastError(), "iota");
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+size_t smallbatch_bitmask_csr_workspace_bytes(int max_experts, int max_slots) noexcept {
+    return strata::kernels::gfx1101_moe::moe_bitmask_csr_workspace_bytes(max_experts, max_slots);
+}
+
+bool try_dispatch_smallbatch_bitmask_csr(
+    const int32_t* expert_ids,
+    strata::kernels::gfx1101_moe::MoeBitmaskCsrWorkspace& ws,
+    int n_slots,
+    int n_expert,
+    void* stream) noexcept {
+    if (!strata::kernels::gfx1101_moe::moe_bitmask_csr_enabled()) return false;
+    return strata::kernels::gfx1101_moe::dispatch_moe_smallbatch_csr_wave32(
+        expert_ids, ws, n_slots, n_expert, static_cast<hipStream_t>(stream));
+}
+#endif
 
 }  // namespace strata::prefill::mmq

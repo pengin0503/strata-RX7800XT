@@ -5,6 +5,7 @@
 // initializer at namespace scope (#391, 016ea2e), the switches are read on first use.
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "ple_avx2_wired_bridge.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -61,7 +62,10 @@ struct AlignedScratch {
     }
 };
 
-inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
+inline float h2f(uint16_t h) {
+    if ((h & 0x7C00u) == 0x7C00u) return 0.0f;
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
+}
 inline uint32_t u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 inline uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 inline uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
@@ -167,12 +171,15 @@ inline float hsum8(__m256 v) {
 }
 
 int prefetch_distance() {
-    const char* v = std::getenv("STRATA_IQ_PREFETCH");
-    if (!v || !*v) return 2048;
-    char* end = nullptr;
-    const long d = std::strtol(v, &end, 10);
-    if (end == v) return 2048;
-    return d < 0 ? 0 : (d > 65536 ? 65536 : static_cast<int>(d));
+    static const int kCached = []() {
+        const char* v = std::getenv("STRATA_IQ_PREFETCH");
+        if (!v || !*v) return 2048;
+        char* end = nullptr;
+        const long d = std::strtol(v, &end, 10);
+        if (end == v) return 2048;
+        return d < 0 ? 0 : (d > 65536 ? 65536 : static_cast<int>(d));
+    }();
+    return kCached;
 }
 
 // Dual-level Zen 5 L1D (48 KiB) + L2 (1 MiB) software prefetch.
@@ -204,7 +211,7 @@ template <> struct Fmt32<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-
     static constexpr int bytes = 74;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
-        alignas(64) uint16_t v[8];
+        alignas(16) uint16_t v[8];
         std::memcpy(v, b + 2 + 16 * j, 16);
         const int o = 4 * half;
         g = _mm256_set_epi64x((long long) iq2xs_grid[v[o + 3] & 511], (long long) iq2xs_grid[v[o + 2] & 511],
@@ -221,7 +228,7 @@ template <> struct Fmt32<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign byt
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
-        alignas(64) uint16_t sp[8];
+        alignas(16) uint16_t sp[8];
         grid_indices(b + 2 + 8 * j + 4 * half, hi_spread.iq2s[b[66 + 2 * j + half]], sp);
         g = _mm256_set_epi64x((long long) iq2s_grid[sp[3]], (long long) iq2s_grid[sp[2]],
                               (long long) iq2s_grid[sp[1]], (long long) iq2s_grid[sp[0]]);
@@ -249,7 +256,7 @@ template <> struct Fmt32<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         const uint32_t h = b[66 + 2 * j + half];
-        alignas(64) uint16_t sp[8];
+        alignas(16) uint16_t sp[8];
         grid_indices(q, hi_spread.iq3s[h], sp);
         g = _mm256_set_epi32((int) iq3s_grid[sp[7]], (int) iq3s_grid[sp[6]], (int) iq3s_grid[sp[5]], (int) iq3s_grid[sp[4]],
                              (int) iq3s_grid[sp[3]], (int) iq3s_grid[sp[2]], (int) iq3s_grid[sp[1]], (int) iq3s_grid[sp[0]]);
@@ -735,6 +742,24 @@ void iq4nl_reference_rows(const uint8_t* w, size_t row_bytes, int n, const void*
             default: singleton_iq4nl::rows<4>(w, row_bytes, n, hq + at, out + at, r0, r1); break;
         }
     }
+}
+
+// Runtime-dispatched cold-expert IQ4_NL x Q8_0 dot wired to ple_avx2_wired_bridge.hpp.
+// Uses AVX2+FMA software-prefetched microkernel when compiled with __AVX2__ && __FMA__
+// (and STRATA_PLE_AVX2_GATHER != "0"), otherwise exact scalar fallback.
+bool ple_cold_expert_avx2_enabled() noexcept {
+    return ple_bridge::kHaveAvx2Fma && ple_bridge::ple_avx2_gather_enabled();
+}
+
+const char* ple_cold_expert_backend_name() noexcept {
+    return ple_cold_expert_avx2_enabled() ? ple_bridge::kActiveBackendName : "scalar-fallback";
+}
+
+float ple_cold_expert_dot_iq4nl_q8_0(const void* x, const void* y, size_t n_blocks) noexcept {
+    return ple_bridge::cold_expert_dot_iq4nl_q8_0(
+        static_cast<const ple_bridge::t9::block_iq4_nl_t*>(x),
+        static_cast<const ple_bridge::t9::block_q8_0_t*>(y),
+        n_blocks);
 }
 
 }  // namespace strata::kernels::cpu

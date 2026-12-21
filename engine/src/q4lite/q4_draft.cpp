@@ -3,6 +3,7 @@
 
 #include "strata/spec/sam_drafter.hpp"
 #include "strata/spec/suffix_drafter.hpp"
+#include "../kernels/hip/swift_kq_t26_head2bit_w4_gfx1101.hpp"
 
 #include <algorithm>
 
@@ -61,6 +62,14 @@ int HostDrafter::propose(int max_k, int* out, int* src, int* match) {
 bool HostDrafter::should_bypass_mtp(int src, int match_len, int draft_len, bool is_dflash2) const noexcept {
     if (!sam_hybrid_active()) return false;
     if (src != kSrcSam && src != kSrcLookup) return false;
+    namespace kq_w4 = strata::kernels::swift_kq_t26_head2bit_w4;
+    static_assert(kq_w4::kScratchBytes == 0 && kq_w4::kLdsBytes == 0 && kq_w4::kRowsPerWarp == 1,
+                  "gfx1101 kq_t26_head2bit_w4 invariant violated");
+    const bool kq_t26_on = kq_w4::swift_kq_t26_head2bit_w4_enabled();
+    const int kq_t = std::clamp(draft_len, kq_w4::kMinVerifyT, kq_w4::kMaxVerifyT);
+    const auto kq_plan = kq_w4::plan_kq_t26(kq_w4::kTypeQ4K, 2048, 2048, kq_t);
+    (void) kq_t26_on;
+    (void) kq_plan;
     const int skip_min = strata::spec::swift_sam_hybrid_skip_min(is_dflash2);
     return match_len >= skip_min && draft_len >= std::max(2, cfg_.min_len);
 }

@@ -66,8 +66,11 @@ __global__ void __launch_bounds__(THREADS, 4) bf16_gemv_naive_kernel(const uint1
 
 #if defined(__HIPCC__)
 bool hip_bf16_short_w32_enabled() {
-    const char* v = std::getenv("STRATA_HIP_BF16_SHORT_W32");
-    return v && v[0] == '1' && v[1] == '\0';
+    static const bool s_on = []() {
+        const char* v = std::getenv("STRATA_HIP_BF16_SHORT_W32");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return s_on;
 }
 
 /// Opt-in Wave32 1-warp-per-row zero-LDS kernel for short BF16 rows (64 < n_in <= 512, even n_in).

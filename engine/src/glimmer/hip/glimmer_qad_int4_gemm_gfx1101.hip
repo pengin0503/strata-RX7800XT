@@ -19,6 +19,7 @@
 #include "strata/gfx1101/fast_math_asm.cuh"
 #include "strata/gfx1101/wave32_dpp.cuh"
 #include "strata/gfx1101/wmma_tile.cuh"
+#include "glimmer_w7_hotpath_dispatch_gfx1101.hpp"
 #ifndef GGML_COMMON_DECL_HIP
 #define GGML_COMMON_DECL_HIP
 #endif
@@ -485,7 +486,7 @@ void glimmer_lora_q8_0_indirect_w32_kernel(
     int M) {
   static_assert(K % 32 == 0 && N % 32 == 0, "K and N must be multiples of 32");
   const float eff_scale = (d_eff_scale != nullptr) ? *d_eff_scale : 0.0f;
-  if (eff_scale == 0.0f || M <= 0) return;
+  if (!isfinite(eff_scale) || eff_scale == 0.0f || M <= 0) return;
 
   const int tok = blockIdx.y;
   if (tok >= M) return;
@@ -507,7 +508,8 @@ void glimmer_lora_q8_0_indirect_w32_kernel(
       float bsum = 0.0f;
 #pragma unroll
       for (int j = 0; j < 32; ++j) {
-        bsum += static_cast<float>(static_cast<int8_t>(blk[2 + j])) * static_cast<float>(x_ptr[j]);
+        bsum += static_cast<float>(static_cast<int8_t>(blk[2 + j])) *
+              strata::gfx1101::math::sanitize_finite_f32(static_cast<float>(x_ptr[j]));
       }
       acc += d_a * bsum;
     }
@@ -530,8 +532,10 @@ void glimmer_lora_q8_0_indirect_w32_kernel(
     y_acc += s_mid[r] * w_val;
   }
   const int col = n_blk * 32 + lane;
-  Y[static_cast<size_t>(tok) * N + col] =
-      static_cast<_Float16>(static_cast<float>(Y[static_cast<size_t>(tok) * N + col]) + y_acc);
+  const float y_old = strata::gfx1101::math::sanitize_finite_f32(
+      static_cast<float>(Y[static_cast<size_t>(tok) * N + col]));
+  Y[static_cast<size_t>(tok) * N + col] = static_cast<_Float16>(
+      strata::gfx1101::math::sanitize_finite_f32(y_old + y_acc));
 }
 
 // ============================================================================
@@ -734,4 +738,22 @@ template __global__ void glimmer_prefill_wmma_iq3_xxs_f16_gfx1101<6656>(
     const _Float16*, const uint8_t*, _Float16*, int, int);
 template __global__ void glimmer_prefill_wmma_iq3_xxs_f16_gfx1101<19968>(
     const _Float16*, const uint8_t*, _Float16*, int, int);
+
+// Active W7-W11 MALL swizzle & head-tile selection helpers (gfx1101, Wave32, SCR = 0 B)
+[[nodiscard]] inline uint32_t qad_w7_mall_group_m(
+    uint32_t tiles_m, uint32_t tiles_n, uint64_t tile_bytes_b) noexcept {
+  return strata::glimmer::w7_hotpath::mall_recommend_group_m_w7(
+      tiles_m, tiles_n, tile_bytes_b);
+}
+
+[[nodiscard]] inline uint32_t qad_w7_persistent_grid(
+    uint64_t total_tiles, uint32_t wgs_per_wgp = 1U) noexcept {
+  return strata::glimmer::w7_hotpath::mall_persistent_grid_size_w7(
+      total_tiles, wgs_per_wgp);
+}
+
+[[nodiscard]] inline int qad_w9_head_tile_rows(int n_rows) noexcept {
+  return strata::glimmer::w7_hotpath::select_head_tile_rows_w9_via_w7(n_rows);
+}
+
 }  // namespace strata::glimmer::hip_kernels

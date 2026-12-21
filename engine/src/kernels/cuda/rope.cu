@@ -148,7 +148,11 @@ void build_rope_table(int n_rot, const RopeScaling& sc, int max_pos, float* cos_
     for (int i = 0; i < half; ++i) {
         inv[i] = std::pow(safe_base, -2.0 * (double) i / (double) n_rot);
         if (correct) {
-            ramp[i] = (double) rope_yarn_ramp((float) cd[0], (float) cd[1], i) * sc.ext_factor;
+            // Wave s11p33: keep YaRN ramp in FP64 throughout build_rope_table.
+            const double span = (cd[1] - cd[0] > 0.001) ? (cd[1] - cd[0]) : 0.001;
+            double y = ((double) i - cd[0]) / span;
+            y = (y < 0.0) ? 0.0 : ((y > 1.0) ? 1.0 : y);
+            ramp[i] = (1.0 - y) * sc.ext_factor;
         }
     }
     for (int p = 0; p < max_pos; ++p) {

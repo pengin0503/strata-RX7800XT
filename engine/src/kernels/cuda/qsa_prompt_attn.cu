@@ -438,7 +438,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
             float sum = 0.0f;
 #pragma unroll
             for (int j = 0; j < PER; ++j) {
-                const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
+                const float de = x[j] - m_new; const float e = (isfinite(x[j]) && isfinite(m_new) && de >= -126.0f) ? exp2f(fminf(de, 0.0f)) : 0.0f;
                 S.s[r][sub * PER + j] = e;
                 sum += e;
             }
@@ -447,7 +447,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
             __syncwarp();
 #endif
             if (sub == 0) {
-                const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
+                const float da = m_old - m_new; const float a = (isfinite(m_old) && isfinite(m_new) && da >= -126.0f) ? exp2f(fminf(da, 0.0f)) : 0.0f;
                 S.alpha[r] = a;
                 S.lsum[r] = fmaf(S.lsum[r], a, sum);
                 S.mrow[r] = m_new;
@@ -471,8 +471,9 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
 #pragma unroll
             for (int c = lane; c < CH; c += 32) vmax = fmaxf(vmax, fabsf(S.vs[c][vg]));
             vmax = qsa_pa_warp_max_desc(vmax);
-            const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f;
-            vdown_g[gi] = vmax * (1.0f / 16384.0f);
+            const bool v_ok = isfinite(vmax) && vmax > 0.0f;
+            const float vup = v_ok ? (16384.0f / vmax) : 0.0f;
+            vdown_g[gi] = v_ok ? (vmax * (1.0f / 16384.0f)) : 0.0f;
 #pragma unroll
             for (int ks = 0; ks < CH / 16; ++ks) {
                 const int cA = ks * 16 + 2 * tig, cB = cA + 8;
@@ -531,7 +532,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
     }
     STRATA_HIP_LDS_BARRIER();
     const float l0 = S.lsum[gid], l1 = S.lsum[gid + 8];
-    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    const float i0 = (l0 > 0.0f && isfinite(l0)) ? (1.0f / l0) : 0.0f;
+    const float i1 = (l1 > 0.0f && isfinite(l1)) ? (1.0f / l1) : 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = warp * 64 + j * 8 + 2 * tig;

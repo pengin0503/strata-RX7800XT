@@ -991,11 +991,12 @@ bool AleshaV3LoopRuntime::execute_40_layers_batched(int n_tokens, float* R_batch
         if (!step_fn(l, 0, l, n_tokens, R_batch_Tx8192, err)) return false;
     }
 
-    std::vector<float> a_prelude;
-    std::vector<float> s_prev;
+    // Wave s11p36: grow-only thread_local scratch eliminates 64 KiB/token heap churn
+    thread_local std::vector<float> a_prelude;
+    thread_local std::vector<float> s_prev;
     try {
-        a_prelude.resize(total_floats);
-        s_prev.resize(total_floats);
+        if (a_prelude.size() < total_floats) a_prelude.resize(total_floats);
+        if (s_prev.size() < total_floats) s_prev.resize(total_floats);
     } catch (const std::bad_alloc&) {
         err = "alesha-v3 execute_40_layers_batched: scratch allocation failed";
         return false;

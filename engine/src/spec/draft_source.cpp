@@ -2,6 +2,7 @@
 // Zen 5 optimized: zero per-call heap allocations (256-entry L1D stack scratch + monotonic thread_local fallback).
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/sam_drafter.hpp"
+#include "swift_spec_unified_dispatch.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -83,8 +84,20 @@ int propose_hybrid_from_sources(DraftSource& own, const int32_t* tail, int n_tai
         if (k < 2 || local_match < (std::max)(1, min_match)) {
             *bypass_mtp = false;
         } else {
+            // Wave s11p37: evaluate SAM hybrid first; only scan active_module_mask() when bypass && is_dflash2.
             const auto decision = evaluate_sam_hybrid(local_match, k, min_match, is_dflash2);
-            *bypass_mtp = (decision.mode == HybridDraftMode::BypassMtp);
+            bool bypass = (decision.mode == HybridDraftMode::BypassMtp);
+            if (bypass && is_dflash2) {
+                const uint32_t active_mask = unified_dispatch::active_module_mask();
+                const bool policy_active = (active_mask & (1u << unified_dispatch::kSpec0236Policy)) != 0u;
+                const bool df2_overlap = (active_mask & (1u << unified_dispatch::kSwiftDf2OverlapW3)) != 0u;
+                if (policy_active && df2_overlap) {
+                    const bool full_span = unified_dispatch::Spec0236Context::should_skip_rollback(
+                        static_cast<uint32_t>(k), static_cast<uint32_t>(max_k));
+                    bypass = full_span || (local_match >= static_cast<int>(DualOrderSuffixDrafter::kLongOrder));
+                }
+            }
+            *bypass_mtp = bypass;
         }
     }
     return k;

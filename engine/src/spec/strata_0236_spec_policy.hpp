@@ -48,8 +48,9 @@ public:
     ConfidenceCalibrator8Bin() noexcept = default;
 
     explicit ConfidenceCalibrator8Bin(double prior_strength, double decay = kDefaultDecay) noexcept
-        : prior_strength_(prior_strength > 0.0 ? prior_strength : kDefaultPriorStrength),
-          decay_(std::clamp(decay, 0.0, 1.0)) {}
+        : prior_strength_(std::isfinite(prior_strength) && prior_strength > 0.0
+                              ? prior_strength : kDefaultPriorStrength),
+          decay_(std::isfinite(decay) ? std::clamp(decay, 0.0, 1.0) : kDefaultDecay) {}
 
     /// Map a raw draft confidence probability p in [0, 1] to bin index in [0, 7].
     /// NaN and values below 0.25 map safely to bin 0; values >= 0.975 map to bin 7.
@@ -176,10 +177,10 @@ public:
                                        bool next_size_fresh = true,
                                        double probe_survival_min = kDefaultProbeSurvivalMin) noexcept {
         Decision out{};
-        const double safe_spent = spent_draft_ms > 0.0 ? spent_draft_ms : 0.0;
-        const double safe_step = step_draft_ms > 0.0 ? step_draft_ms : 0.0;
-        const double safe_surv = survival_cur > 0.0 ? survival_cur : 0.0;
-        const double safe_p = std::clamp(p_hat_next, 0.0, 1.0);
+        const double safe_spent = (std::isfinite(spent_draft_ms) && spent_draft_ms > 0.0) ? spent_draft_ms : 0.0;
+        const double safe_step = (std::isfinite(step_draft_ms) && step_draft_ms > 0.0) ? step_draft_ms : 0.0;
+        const double safe_surv = (std::isfinite(survival_cur) && survival_cur > 0.0) ? survival_cur : 0.0;
+        const double safe_p = std::isfinite(p_hat_next) ? std::clamp(p_hat_next, 0.0, 1.0) : 0.0;
 
         out.rate_current = throughput_rate(expected_tokens_cur, verify_cur_ms, safe_spent);
         out.rate_next = throughput_rate(expected_tokens_cur + safe_surv * safe_p,
@@ -230,7 +231,8 @@ public:
         int best_k = 0;
 
         for (int k = 1; k <= limit; ++k) {
-            const double qk = std::clamp(calibrated_probs[k - 1], 0.0, 1.0);
+            const double raw_q = calibrated_probs[k - 1];
+            const double qk = std::isfinite(raw_q) ? std::clamp(raw_q, 0.0, 1.0) : 0.0;
             survival *= qk;
             e_tokens += survival;
             const double r = throughput_rate(e_tokens, verify_ms_by_k[k - 1], safe_spent);
@@ -244,7 +246,7 @@ public:
     }
 
     void update_step_ms(double observed_step_ms) noexcept {
-        if (observed_step_ms >= 0.0) {
+        if (std::isfinite(observed_step_ms) && observed_step_ms >= 0.0) {
             step_draft_ms_ = 0.8 * step_draft_ms_ + 0.2 * observed_step_ms;
         }
     }
@@ -269,11 +271,14 @@ inline constexpr bool should_skip_spec_rollback(uint32_t accepted_draft_tokens,
 ///   - returns 1 for "1"
 ///   - returns -1 when unset or not explicitly 0/1
 inline int spec_cpu_env_override() noexcept {
-    const char* v = std::getenv("STRATA_SPEC_CPU");
-    if (v == nullptr || v[0] == '\0' || v[1] != '\0') return -1;
-    if (v[0] == '0') return 0;
-    if (v[0] == '1') return 1;
-    return -1;
+    static const int cached = []() noexcept {
+        const char* v = std::getenv("STRATA_SPEC_CPU");
+        if (v == nullptr || v[0] == '\0' || v[1] != '\0') return -1;
+        if (v[0] == '0') return 0;
+        if (v[0] == '1') return 1;
+        return -1;
+    }();
+    return cached;
 }
 
 /// Strata 0.2.36 adaptive CPU-expert speculative policy (`spec_allow_cpu_experts`).

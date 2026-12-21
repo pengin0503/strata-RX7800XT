@@ -173,12 +173,18 @@ __global__ void __launch_bounds__(256) conv_kernel(const float* __restrict__ x, 
     out[i] = resid ? __ldg(resid + i) + acc : acc;
 }
 
-__device__ __forceinline__ void df2_rope_write_cos_sin(double inv, int32_t pos_r, float* __restrict__ table, int r, int i) {
-    double ang = (double) pos_r * inv;
-    const double two_pi = 6.283185307179586476925286766559;
-    ang -= two_pi * rint(ang / two_pi);   // [-pi, pi]
+// Wave s11p35: Pure-FP32 TwoProd FMA Cody-Waite 2pi phase reduction (zero FP64 ALU on RDNA3, <3e-7 rad at 1M ctx).
+__device__ __forceinline__ void df2_rope_write_cos_sin_f32(float inv_f, int32_t pos_r, float* __restrict__ table, int r, int i) {
+    constexpr float kInvTwoPi = 0.15915494309189533577f;
+    constexpr float kTwoPiHi  = 6.2831854820251465f;
+    constexpr float kTwoPiLo  = -1.7484555314695172e-7f;
+    const float pf = static_cast<float>(pos_r);
+    const float p_hi = pf * inv_f;
+    const float p_lo = fmaf(pf, inv_f, -p_hi);
+    const float k = rintf(p_hi * kInvTwoPi);
+    const float ang = fmaf(-k, kTwoPiLo, fmaf(-k, kTwoPiHi, p_hi) + p_lo);
     float s, c;
-    sincosf((float) ang, &s, &c);
+    sincosf(ang, &s, &c);
     table[((size_t) r * 2 + 0) * 64 + i] = c;
     table[((size_t) r * 2 + 1) * 64 + i] = s;
 }
@@ -186,13 +192,14 @@ __device__ __forceinline__ void df2_rope_write_cos_sin(double inv, int32_t pos_r
 __global__ void __launch_bounds__(64) rope_table_kernel(const int32_t* __restrict__ pos, int rows, float theta, float* __restrict__ table) {
     const int r = blockIdx.x, i = threadIdx.x;   // 64 threads
     if (r >= rows) return;
-    const double inv = pow((double) theta, -(double) (2 * i) / (double) HD);
-    df2_rope_write_cos_sin(inv, pos[r], table, r, i);
+    const float inv_f = exp2f(-log2f(theta) * (static_cast<float>(2 * i) * (1.0f / static_cast<float>(HD))));
+    df2_rope_write_cos_sin_f32(inv_f, pos[r], table, r, i);
 }
 
 __global__ void __launch_bounds__(64) rope_inv_kernel(float theta, double* __restrict__ inv) {
-    const int i = threadIdx.x;   // 64 threads
-    inv[i] = pow((double) theta, -(double) (2 * i) / (double) HD);
+    const int i = threadIdx.x;   // 64 threads (ABI-compatible double* slot; pure-FP32 exp2f on RDNA3)
+    const float inv_f = exp2f(-log2f(theta) * (static_cast<float>(2 * i) * (1.0f / static_cast<float>(HD))));
+    inv[i] = static_cast<double>(inv_f);
 }
 
 __global__ void __launch_bounds__(256) iota_pos_kernel(int32_t* __restrict__ pos, int32_t pos0, int rows) {
@@ -203,7 +210,7 @@ __global__ void __launch_bounds__(256) iota_pos_kernel(int32_t* __restrict__ pos
 __global__ void __launch_bounds__(64) rope_table_inv_kernel(const int32_t* __restrict__ pos, int rows, const double* __restrict__ inv_tab, float* __restrict__ table) {
     const int r = blockIdx.x, i = threadIdx.x;   // 64 threads
     if (r >= rows) return;
-    df2_rope_write_cos_sin(inv_tab[i], pos[r], table, r, i);
+    df2_rope_write_cos_sin_f32(static_cast<float>(inv_tab[i]), pos[r], table, r, i);
 }
 
 // ---- attention.  grid (8 K/V heads, kDf2MaxChunks), 128 threads.  The 32 queries (4 heads x 8 rows) of a K/V head share each key tile;

@@ -11,6 +11,10 @@
 #include <string_view>
 #include <thread>
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../kernels/hip/rdna3_w10_gpu_flag_sync_sdma_q8_gfx1101.hpp"
+#endif
+
 namespace strata::core {
 
 namespace {
@@ -385,6 +389,22 @@ DeviceInfo device_info(int ordinal) {
         throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) +
                             "." + std::to_string(d.cc_minor) + "; Strata needs compute capability " + kNeed,
                         -1);
+    }
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+    if (d.arch == "gfx1101") {
+        static std::atomic<bool> w10_gfs_logged{false};
+        if (!w10_gfs_logged.exchange(true, std::memory_order_relaxed)) {
+            namespace gfs = strata::kernels::w10_gpu_flag_sync_sdma_q8;
+            const bool enabled = gfs::env_enabled();
+            const bool capture_safe = gfs::GpuAtomicFlagRing::is_capture_safe();
+            std::fprintf(stderr,
+                         "strata: [w10_gpu_flag_sync_sdma_q8][device] enabled=%d capture_safe=%d "
+                         "flag_bytes=%zu host_poll_syncs=%u SCR=%zuB\n",
+                         enabled ? 1 : 0, capture_safe ? 1 : 0,
+                         gfs::GpuAtomicFlagRing::total_flag_bytes(),
+                         gfs::kHostPollSyncs, gfs::kScratchBytes);
+        }
     }
 #endif
     return d;

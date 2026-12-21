@@ -62,7 +62,8 @@ template<int O>
 __device__ __forceinline__ uint32_t iq_shfl_xor_u32(uint32_t v) {
 #if STRATA_HIP_DEVICE_WAVE32
     if constexpr (O == 16) {
-        return (uint32_t) __builtin_amdgcn_permlanex16((int) v, (int) v, 0x76543210u, 0xfedcba98u, false, false);
+        // Wave s11p39: Match old=0, bound_ctrl=true contract used for O in {1,2,4,8}.
+        return (uint32_t) __builtin_amdgcn_permlanex16(0, (int) v, 0x76543210u, 0xfedcba98u, false, true);
     } else if constexpr (O == 1 || O == 2 || O == 4 || O == 8) {
 #if STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12
         return (uint32_t) __builtin_amdgcn_update_dpp(0, (int) v, 0x160 | O, 0xF, 0xF, true);
@@ -85,7 +86,7 @@ __device__ __forceinline__ uint64_t iq_dpp_sum_u64_step(uint64_t h) {
     return h + (((uint64_t) hi << 32) | (uint64_t) lo);
 }
 __device__ __forceinline__ uint64_t iq_dpp_sum_u64(uint64_t h) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
     h = iq_dpp_sum_u64_step<16>(h);
     h = iq_dpp_sum_u64_step<8>(h);
     h = iq_dpp_sum_u64_step<4>(h);

@@ -20,6 +20,10 @@
 //       #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
 //     with exact C++20 host fallbacks.
 
+#include "prefill_tail_fusion_gfx1101.hpp"
+#include "qsa_prompt_attn_wave2_gfx1101.hpp"
+#include "rdna3_w8_branchless_overfetch_pipe_gfx1101.hpp"
+#include "swift_prefill_w3w4_unified_wiring_gfx1101.hpp"
 #include "swift_rdna3_asm_pf_gdn_kvq_w6_gfx1101.hpp"
 #include "swift_rdna3_asm_wmma_prefill_w5_gfx1101.hpp"
 
@@ -29,11 +33,17 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace strata::prefill::w7_bridge {
 
-namespace w5 = strata::prefill::wmma_asm_w5;
-namespace w6 = strata::prefill::gdn_kvq_asm_w6;
+namespace w3w4      = strata::prefill::w3w4_wiring;
+namespace w5        = strata::prefill::wmma_asm_w5;
+namespace w6        = strata::prefill::gdn_kvq_asm_w6;
+namespace w8_pipe   = strata::prefill::w8_overfetch;
+namespace tail_vec4 = strata::prefill::tail_vec4;
+namespace qsa_w2    = strata::prefill::qsa_pair_w2;
 
 #if defined(__HIPCC__) || defined(__CUDA_ARCH__)
 #define STRATA_W7_HD __host__ __device__ __forceinline__
@@ -378,6 +388,128 @@ inline bool w7_fused_qknorm_rope_kvq8_dispatch(
         q_out, k_q8_out, v_q8_out,
         n_tokens, n_q_heads, n_kv_heads, head_dim,
         pos_offset, eps, rope_theta, out_clamped);
+}
+
+// ============================================================================
+// Unified Prefill Runtime Wiring Facade (W2 QSA / Tail Vec4 / W3-W4 / W8)
+// Preserves SCR == 0 B, zero legacy dot4, zero static s_scratch, zero hipMalloc.
+// ============================================================================
+static_assert(tail_vec4::kMaxScratchBytes == 0,
+              "tail_vec4 requires SCR == 0 B");
+static_assert(w8_pipe::kW8MaxScratchBytes == 0,
+              "w8_overfetch requires SCR == 0 B");
+static_assert(w8_pipe::kDefaultNativeH11pOverfetchContract.is_valid(),
+              "W8 native_h11p overfetch contract must be valid");
+static_assert(w3w4::kW3W4ArmCount == 3u,
+              "Unified W3/W4 facade must expose exactly 3 arms");
+
+inline uint32_t w7_w3w4_active_mask() noexcept {
+    return w3w4::w3w4_active_mask();
+}
+
+inline uint32_t w7_w3w4_active_mask_uncached() noexcept {
+    return w3w4::w3w4_active_mask_uncached();
+}
+
+inline std::string w7_w3w4_summary() {
+    return w3w4::w3w4_summary();
+}
+
+inline bool w7_tail_vec4_active() noexcept {
+    return tail_vec4::pf_tail_vec4_enabled();
+}
+
+inline bool w7_qsa_prompt_attn_w2_active() noexcept {
+    return qsa_w2::env_enabled();
+}
+
+inline bool w7_w8_branchless_overfetch_active() noexcept {
+    return w8_pipe::w8_branchless_overfetch_enabled_uncached();
+}
+
+inline bool w7_dispatch_shared_epilogue_sigmoid_w3(
+    const float* shared_out,
+    const float* sg,
+    float* acc_out,
+    int M, int N, int lds_in, int lds_out,
+    bool wire_on = swift_w7_prefill_wire_enabled(),
+    bool arm_on = w3w4::pfg_w3::pfg_w3_enabled()) noexcept {
+    if (!wire_on) {
+        return false;
+    }
+    return w3w4::dispatch_shared_epilogue_sigmoid_w3(
+        shared_out, sg, acc_out, M, N, lds_in, lds_out, arm_on);
+}
+
+inline bool w7_dispatch_hcdown_silu_w3_ref(
+    const uint16_t* X, int ldx,
+    const uint16_t* Wd, const uint16_t* Wi,
+    int nd, int ni,
+    uint16_t* lo_bf16, float* inj,
+    int M, int K, float inv_hc,
+    bool wire_on = swift_w7_prefill_wire_enabled(),
+    bool arm_on = w3w4::pfg_w3::pfg_w3_enabled()) noexcept {
+    if (!wire_on) {
+        return false;
+    }
+    return w3w4::dispatch_hcdown_silu_w3_ref(
+        X, ldx, Wd, Wi, nd, ni, lo_bf16, inj, M, K, inv_hc, arm_on);
+}
+
+inline w3w4::longctx_w4::TrimRingDecision w7_dispatch_evaluate_kvg_trim_budget(
+    const w3w4::longctx_w4::TrimRingConfig& cfg) noexcept {
+    return w3w4::dispatch_evaluate_kvg_trim_budget(cfg);
+}
+
+inline w3w4::longctx_w4::CoalesceResult w7_dispatch_coalesce_sdma_page_spans(
+    const std::vector<uint32_t>& page_ids,
+    uint32_t max_span_pages = w3w4::longctx_w4::kDefaultMaxSpanPages,
+    uint32_t max_stride_pages = 1u) {
+    return w3w4::dispatch_coalesce_sdma_page_spans(page_ids, max_span_pages, max_stride_pages);
+}
+
+inline bool w7_dispatch_gdn_chunk_prefix_w4(
+    const float* g_chunk,
+    float* out_g_cumsum,
+    int chunk_len,
+    int* out_clamped_count = nullptr,
+    bool wire_on = swift_w7_prefill_wire_enabled(),
+    bool arm_on = w3w4::gdn_kvq_w4::gdn_kvq_w4_env_enabled()) noexcept {
+    if (!wire_on) {
+        return false;
+    }
+    return w3w4::dispatch_gdn_chunk_prefix_w4(
+        g_chunk, out_g_cumsum, chunk_len, out_clamped_count, arm_on);
+}
+
+inline bool w7_dispatch_fused_qknorm_rope_kvq8_w4(
+    const float* q_in,
+    const float* k_in,
+    const float* v_in,
+    const float* q_weight,
+    const float* k_weight,
+    w3w4::gdn_kvq_w4::Float4* q_out_vec4,
+    w3w4::gdn_kvq_w4::Q8_0Block* k_q8_out,
+    w3w4::gdn_kvq_w4::Q8_0Block* v_q8_out,
+    int n_tokens,
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    int pos_offset,
+    float eps,
+    float rope_theta,
+    int* out_clamped_count = nullptr,
+    std::size_t* out_vec4_stores = nullptr,
+    bool wire_on = swift_w7_prefill_wire_enabled(),
+    bool arm_on = w3w4::gdn_kvq_w4::gdn_kvq_w4_env_enabled()) noexcept {
+    if (!wire_on) {
+        return false;
+    }
+    return w3w4::dispatch_fused_qknorm_rope_kvq8_w4(
+        q_in, k_in, v_in, q_weight, k_weight,
+        q_out_vec4, k_q8_out, v_q8_out,
+        n_tokens, n_q_heads, n_kv_heads, head_dim,
+        pos_offset, eps, rope_theta, out_clamped_count, out_vec4_stores, arm_on);
 }
 
 }  // namespace strata::prefill::w7_bridge

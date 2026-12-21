@@ -33,6 +33,11 @@ import subprocess
 import sys
 from typing import Any, Mapping, Sequence
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+import rx7800xt_ab_orchestrator_common as _common
+
 SCHEMA_VERSION: str = "1.0"
 SESSION_TAG: str = "session11_part15"
 TARGET_GPU: str = "gfx1101"
@@ -61,13 +66,7 @@ _RE_KERNEL_NAME = re.compile(
 _RE_VMSTAT_LINE = re.compile(r"^(pswpin|pswpout)\s+(\d+)\s*$", re.MULTILINE)
 
 
-class InvariantViolationError(ValueError):
-    """Raised when a locked RX 7800 XT measurement invariant is violated."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
+InvariantViolationError = _common.InvariantViolationError
 
 
 @dataclass(frozen=True)
@@ -171,14 +170,7 @@ AB_ARMS: tuple[AbArmSpec, ...] = (
 )
 
 
-@dataclass
-class ScrAuditResult:
-    ok: bool
-    source: str
-    kernels_checked: int = 0
-    max_scratch_bytes: int = 0
-    offenders: list[dict[str, Any]] = field(default_factory=list)
-    error: str | None = None
+ScrAuditResult = _common.ScrAuditResult
 
 
 @dataclass
@@ -210,189 +202,45 @@ class ArmPlanResult:
 
 def select_arms(engine: str) -> list[AbArmSpec]:
     """Filter A/B arms by engine ('swift', 'glimmer', or 'all')."""
-    norm = engine.strip().lower()
-    if norm == "mix":
-        raise InvariantViolationError(
-            "FORBIDDEN_ENGINE_MIX",
-            "Engine 'mix' is explicitly excluded from Session 11 Part 15.",
-        )
-    if norm not in ("swift", "glimmer", "all"):
-        raise InvariantViolationError(
-            "INVALID_ENGINE",
-            f"Unsupported engine '{engine}'. Expected one of: swift, glimmer, all.",
-        )
-    if norm == "all":
-        return list(AB_ARMS)
-    return [arm for arm in AB_ARMS if arm.engine == norm]
+    return _common.select_arms_for_pool(engine, AB_ARMS, part_label="Session 11 Part 15", check_strata_mix=False)
 
 
-def assert_no_mix_references(arms: Sequence[AbArmSpec], cmds: Sequence[Sequence[str]] = ()) -> None:
-    """Guarantee ZERO mix targets appear in arm specs or generated commands."""
-    for arm in arms:
-        if arm.engine not in ALLOWED_ENGINES:
-            raise InvariantViolationError(
-                "FORBIDDEN_ENGINE_MIX",
-                f"Arm '{arm.arm_id}' has disallowed engine '{arm.engine}'.",
-            )
-        combined = f"{arm.arm_id} {arm.env_var} {arm.description}".lower()
-        for tok in FORBIDDEN_PATH_TOKENS:
-            if tok.lower() in combined:
-                raise InvariantViolationError(
-                    "FORBIDDEN_PATH_MIX",
-                    f"Arm '{arm.arm_id}' references forbidden mix token '{tok}'.",
-                )
-    for cmd in cmds:
-        joined = " ".join(cmd).lower()
-        for tok in FORBIDDEN_PATH_TOKENS:
-            if tok.lower() in joined:
-                raise InvariantViolationError(
-                    "FORBIDDEN_PATH_MIX",
-                    f"Command references forbidden mix token '{tok}': {joined}",
-                )
+def assert_no_mix_references(arms: Sequence[Any], cmds: Sequence[Sequence[str]] = ()) -> None:
+    """Guarantee ZERO mix / strata-mix targets appear in arm specs or generated commands."""
+    _common.assert_no_mix_references(
+        arms,
+        cmds,
+        allowed_engines=ALLOWED_ENGINES,
+        forbidden_path_tokens=FORBIDDEN_PATH_TOKENS,
+    )
 
 
 def enforce_locked_env(base_env: Mapping[str, str], arm_env_var: str, arm_value: str) -> dict[str, str]:
     """Validate locked invariants (STRATA_KV_FP8=0, STRATA_HC_Q8=0) and build arm env."""
-    env = dict(base_env)
-    for key, required_val in LOCKED_ENV_INVARIANTS.items():
-        if key in env and str(env[key]).strip() != required_val:
-            raise InvariantViolationError(
-                f"INVARIANT_{key}",
-                f"Locked invariant violated: {key}={env[key]!r} (required {required_val!r}).",
-            )
-        env[key] = required_val
-    if arm_env_var in LOCKED_ENV_INVARIANTS and str(arm_value) != LOCKED_ENV_INVARIANTS[arm_env_var]:
-        raise InvariantViolationError(
-            f"INVARIANT_{arm_env_var}",
-            f"Arm attempts to override locked invariant {arm_env_var}={arm_value!r}.",
-        )
-    env[arm_env_var] = str(arm_value)
-    return env
-
-
-def read_vmstat_swap(vmstat_path: str | Path = "/proc/vmstat") -> tuple[int, int]:
-    """Read (pswpin, pswpout) counters from /proc/vmstat."""
-    path = Path(vmstat_path)
-    text = path.read_text(encoding="utf-8")
-    values: dict[str, int] = {}
-    for match in _RE_VMSTAT_LINE.finditer(text):
-        values[match.group(1)] = int(match.group(2))
-    if "pswpin" not in values or "pswpout" not in values:
-        raise InvariantViolationError(
-            "VMSTAT_PARSE_ERROR",
-            f"Could not find pswpin/pswpout in {path}.",
-        )
-    return values["pswpin"], values["pswpout"]
-
-
-def check_swap_delta(
-    before: tuple[int, int],
-    after: tuple[int, int],
-) -> tuple[int, int]:
-    """Compute SWAP_DELTA=(in_delta, out_delta) and hard-fail unless (0, 0)."""
-    delta = (after[0] - before[0], after[1] - before[1])
-    if delta != (0, 0):
-        raise InvariantViolationError(
-            "SWAP_DELTA_NONZERO",
-            f"Locked invariant violated: SWAP_DELTA={delta} (required (0, 0)).",
-        )
-    return delta
-
-
-def hash_token_ids(token_ids: Sequence[int]) -> str:
-    """Compute deterministic SHA-256 hash of a greedy token ID sequence."""
-    payload = json.dumps([int(t) for t in token_ids], separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
-def verify_token_hash_parity(
-    control_hash: str,
-    candidate_hash: str,
-    arm_id: str,
-) -> bool:
-    """Hard-fail if greedy token ID SHA-256 hashes differ between A and B arms."""
-    if not control_hash or not candidate_hash:
-        raise InvariantViolationError(
-            "TOKEN_HASH_MISSING",
-            f"Arm '{arm_id}' missing greedy token ID hash.",
-        )
-    if control_hash != candidate_hash:
-        raise InvariantViolationError(
-            "TOKEN_HASH_MISMATCH",
-            f"Arm '{arm_id}' greedy token ID hash mismatch: control={control_hash} != candidate={candidate_hash}.",
-        )
-    return True
-
-
-def parse_llvm_readelf_notes_scr(notes_text: str, source: str = "llvm-readelf --notes") -> ScrAuditResult:
-    """Parse llvm-readelf --notes output and enforce SCR == 0 B for every kernel."""
-    current_kernel = "<unknown>"
-    kernels_checked = 0
-    max_scratch = 0
-    offenders: list[dict[str, Any]] = []
-
-    for raw_line in notes_text.splitlines():
-        line = raw_line.strip()
-        kmatch = _RE_KERNEL_NAME.search(line)
-        if kmatch:
-            current_kernel = kmatch.group(1)
-        smatch = _RE_SCRATCH_KV.search(line)
-        if smatch:
-            scr_bytes = int(smatch.group(1))
-            kernels_checked += 1
-            if scr_bytes > max_scratch:
-                max_scratch = scr_bytes
-            if scr_bytes > 0:
-                offenders.append({"kernel": current_kernel, "scratch_bytes": scr_bytes})
-
-    ok = len(offenders) == 0
-    error = None
-    if offenders:
-        first = offenders[0]
-        error = (
-            f"SCR>0 detected in {len(offenders)} kernel(s); "
-            f"first={first['kernel']} ({first['scratch_bytes']} B)."
-        )
-    return ScrAuditResult(
-        ok=ok,
-        source=source,
-        kernels_checked=kernels_checked,
-        max_scratch_bytes=max_scratch,
-        offenders=offenders,
-        error=error,
+    return _common.enforce_locked_env(
+        base_env,
+        {arm_env_var: str(arm_value)},
+        forbidden_env_vars=(),
+        locked_env_invariants=LOCKED_ENV_INVARIANTS,
     )
 
 
-def run_llvm_readelf_scr_audit(elf_path: str | Path) -> ScrAuditResult:
-    """Run `llvm-readelf --notes <elf_path>` and enforce SCR == 0 B."""
-    path = Path(elf_path)
-    if not path.is_file():
-        return ScrAuditResult(
-            ok=False,
-            source=str(path),
-            error=f"ELF binary not found: {path}",
-        )
-    readelf = shutil.which("llvm-readelf")
-    if readelf is None:
-        return ScrAuditResult(
-            ok=False,
-            source=str(path),
-            error="llvm-readelf not found in PATH.",
-        )
-    proc = subprocess.run(
-        [readelf, "--notes", str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    if proc.returncode != 0:
-        return ScrAuditResult(
-            ok=False,
-            source=str(path),
-            error=f"llvm-readelf failed (rc={proc.returncode}): {proc.stderr.strip()}",
-        )
-    return parse_llvm_readelf_notes_scr(proc.stdout, source=str(path))
+read_vmstat_swap = _common.read_vmstat_swap
+
+
+check_swap_delta = _common.check_swap_delta
+
+
+hash_token_ids = _common.hash_token_ids
+
+
+verify_token_hash_parity = _common.verify_token_hash_parity
+
+
+parse_llvm_readelf_notes_scr = _common.parse_llvm_readelf_notes_scr
+
+
+run_llvm_readelf_scr_audit = _common.run_llvm_readelf_scr_audit
 
 
 def build_arm_command(
@@ -407,34 +255,17 @@ def build_arm_command(
     prompt_file: str,
 ) -> list[str]:
     """Construct the exact command line for an arm (Swift or Glimmer only)."""
-    if arm.engine == "swift":
-        return [
-            swift_bin,
-            "--model",
-            swift_model,
-            "--tokens-file",
-            prompt_file,
-            "--ctx",
-            str(arm.default_context),
-        ]
-    if arm.engine == "glimmer":
-        cmd = [
-            glimmer_bin,
-            "--model",
-            glimmer_model,
-            "--drafter",
-            glimmer_drafter,
-            "--prompt",
-            prompt_file,
-            "--ctx",
-            str(arm.default_context),
-        ]
-        if arm.arm_id == "glimmer_lora_packed":
-            cmd.extend(["--lora", glimmer_lora])
-        return cmd
-    raise InvariantViolationError(
-        "FORBIDDEN_ENGINE_MIX",
-        f"Unsupported engine '{arm.engine}' for arm '{arm.arm_id}'.",
+    return _common.build_arm_command(
+        arm.engine,
+        default_context=arm.default_context,
+        include_lora=(arm.arm_id in ('glimmer_lora_packed',)),
+        swift_bin=swift_bin,
+        glimmer_bin=glimmer_bin,
+        swift_model=swift_model,
+        glimmer_model=glimmer_model,
+        glimmer_drafter=glimmer_drafter,
+        glimmer_lora=glimmer_lora,
+        prompt_file=prompt_file,
     )
 
 
@@ -665,11 +496,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _write_optional_outputs(report: Mapping[str, Any], md: str, json_out: str, md_out: str) -> None:
-    if json_out:
-        Path(json_out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    if md_out:
-        Path(md_out).write_text(md, encoding="utf-8")
+_write_optional_outputs = _common.write_optional_outputs
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "rdna3_gfx1101_common.hpp"
 #include <cstring>
 
 #if defined(__HIPCC__)
@@ -84,9 +85,7 @@ inline constexpr std::size_t kScratchBytes = 0u;
 //   - "0" -> disabled.
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_W11_LDS_ONLY_BARRIER_SHUF_T");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_W11_LDS_ONLY_BARRIER_SHUF_T", true);
 }
 
 // ============================================================================
@@ -97,7 +96,7 @@ inline bool env_enabled() noexcept {
 // ============================================================================
 STRATA_W11_LOB_HD void rdna3_lds_only_barrier() noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    strata::rdna3::lds_only_barrier();
 #else
     __atomic_thread_fence(__ATOMIC_ACQ_REL);
 #endif

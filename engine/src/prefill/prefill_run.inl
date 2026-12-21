@@ -300,7 +300,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // Hoist per-run_impl dynamic env switches once (zero per-layer/per-half/per-GEMM getenv() overhead, zero stale static const caches).
     const env_cfg::ScopedRunEnv run_env_scope;
     const bool run_trace = env_cfg::trace();
-    [[maybe_unused]] const bool run_cold_trace = std::getenv("STRATA_COLD_TRACE") != nullptr;
+    [[maybe_unused]] const bool run_cold_trace = env_cfg::active_run_env() ? env_cfg::active_run_env()->cold_trace : env_cfg::flag_default_off("STRATA_COLD_TRACE");
 #if defined(STRATA_MIXED_SPLIT)
     const bool run_mixed_pf_ahead = remote_consumer && mixed_prefill_ahead_enabled(std::getenv("STRATA_MIXED_PF_AHEAD"));
 #endif

@@ -35,6 +35,8 @@
 //   - SCR = 0 B (kScratchBytes == 0), 0 B LDS (kLdsBytes == 0).
 #pragma once
 
+#include "../kernels/hip/rdna3_gfx1101_common.hpp"
+
 #include <array>
 #include <atomic>
 #include <bit>
@@ -110,8 +112,8 @@ inline std::atomic<int>& env_w6_t2_flag_cache_storage() noexcept {
     std::atomic<int>& cached = env_w6_t2_flag_cache_storage();
     int state = cached.load(std::memory_order_acquire);
     if (state == -1) {
-        const int parsed = env_w6_t2_enabled_value(
-            std::getenv("STRATA_SWIFT_ASM_QSA_K5V4_W6")) ? 1 : 0;
+        const int parsed = strata::rdna3::env_enabled(
+            "STRATA_SWIFT_ASM_QSA_K5V4_W6", kDefaultEnabled) ? 1 : 0;
         int expected = -1;
         if (cached.compare_exchange_strong(expected, parsed,
                                              std::memory_order_release,
@@ -135,23 +137,7 @@ inline void reset_swift_rdna3_asm_qsa_k5v4_w6_env_cache_for_test() noexcept {
 // Bitfield extract: v_bfe_u32
 STRATA_W6_T2_HD uint32_t rdna3_bfe_u32(
     uint32_t src, uint32_t offset, uint32_t width) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    uint32_t out = 0u;
-    asm volatile(
-        "v_bfe_u32 %0, %1, %2, %3"
-        : "=v"(out)
-        : "v"(src), "v"(offset), "v"(width));
-    return out;
-#else
-    if (width == 0u || offset >= 32u) {
-        return 0u;
-    }
-    const uint32_t shifted = src >> offset;
-    if (width >= 32u) {
-        return shifted;
-    }
-    return shifted & ((1u << width) - 1u);
-#endif
+    return strata::rdna3::bfe_u32(src, offset, width);
 }
 
 // Byte permute: v_perm_b32
@@ -195,15 +181,7 @@ STRATA_W6_T2_HD uint32_t rdna3_perm_b32(
 STRATA_W6_T2_HD void rdna3_vopd_dual_fmac_f32(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile(
-        "v_dual_fmac_f32 %0, %2, %3 :: v_dual_fmac_f32 %1, %4, %5"
-        : "+v"(acc0), "+v"(acc1)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
-#else
-    acc0 = std::fmaf(a0, b0, acc0);
-    acc1 = std::fmaf(a1, b1, acc1);
-#endif
+    strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
 // ---------------------------------------------------------------------------
@@ -357,23 +335,7 @@ inline void pack_k5_v4_block(
 // ---------------------------------------------------------------------------
 STRATA_W6_T2_HD int32_t rdna3_k5_q8_dot4_iu8(
     uint32_t k5_u8x4, int32_t q8_i8x4, int32_t acc) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    int32_t out = acc;
-    asm volatile(
-        "v_dot4_i32_iu8 %0, %1, %2, %0 neg_lo:[0,0,0] neg_hi:[0,0,0]"
-        : "+v"(out)
-        : "v"(q8_i8x4), "v"(k5_u8x4));
-    return out;
-#else
-    const uint32_t uq = static_cast<uint32_t>(q8_i8x4);
-    uint32_t uacc = static_cast<uint32_t>(acc);
-    for (unsigned int i = 0u; i < 4u; ++i) {
-        const int32_t sq = static_cast<int32_t>(static_cast<int8_t>((uq >> (i * 8u)) & 0xFFu));
-        const int32_t uk = static_cast<int32_t>((k5_u8x4 >> (i * 8u)) & 0xFFu);
-        uacc += static_cast<uint32_t>(sq * uk);
-    }
-    return static_cast<int32_t>(uacc);
-#endif
+    return strata::rdna3::dot4_iu8(static_cast<uint32_t>(q8_i8x4), k5_u8x4, acc);
 }
 
 // Helper to pack 4 unsigned bytes into uint32_t for rdna3_k5_q8_dot4_iu8.

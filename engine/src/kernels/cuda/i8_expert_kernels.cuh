@@ -32,7 +32,7 @@ __global__ void __launch_bounds__(256, 4) i8_tiles_kernel(const int32_t* __restr
 
     // Wave32 inclusive prefix sum: DPP on RDNA3/4 HIP, __shfl_up_sync on CUDA (sm_86+).
     int v = sum;
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))
     int t;
     t = __builtin_amdgcn_update_dpp(0, v, 0x111, 0xf, 0xf, true); if ((lane & 15) >= 1) v += t;
     t = __builtin_amdgcn_update_dpp(0, v, 0x112, 0xf, 0xf, true); if ((lane & 15) >= 2) v += t;
@@ -340,12 +340,20 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
                     const int e = e_lo + ey + 8 * j;
                     const float2 u = *(const float2*) (ex + ((j * 8 + ey) * 16 + tx) * 2);
                     const float g0 = acc[j][0], g1 = acc[j][1];
-                    const float h0 = (g0 / (1.0f + __expf(-g0))) * u.x;
-                    const float h1 = (g1 / (1.0f + __expf(-g1))) * u.y;
+                    auto i8_silu_safe = [](float g) -> float {
+                        if (!isfinite(g)) return 0.0f;
+                        if (g <= -80.0f) return 0.0f;
+                        if (g >= 80.0f) return g;
+                        return g / (1.0f + __expf(-g));
+                    };
+                    const float h0_raw = i8_silu_safe(g0) * (isfinite(u.x) ? u.x : 0.0f);
+                    const float h1_raw = i8_silu_safe(g1) * (isfinite(u.y) ? u.y : 0.0f);
+                    const float h0 = isfinite(h0_raw) ? h0_raw : 0.0f;
+                    const float h1 = isfinite(h1_raw) ? h1_raw : 0.0f;
                     float amax = fmaxf(fabsf(h0), fabsf(h1));
                     amax = i8_dpp_max_f32<8>(amax);
                     if (e < e_hi) {
-                        const float d_inv = 127.0f / amax;
+                        const float d_inv = (amax > 0.0f && isfinite(amax)) ? (127.0f / amax) : 0.0f;
                         block_q8_1* hb = hq + (size_t) e * nb + blockIdx.y;
                         hb->qs[tx] = i8_code(h0, d_inv, amax);
                         hb->qs[tx + 16] = i8_code(h1, d_inv, amax);
@@ -373,12 +381,22 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
             if (16 * j >= nv) break;   // uniform
             const int e = e_lo + ty + 16 * j;
             const float g0 = acc[j][0], g1 = acc[j][1];
-            const float h0 = (g0 / (1.0f + __expf(-g0))) * acc[j][2];
-            const float h1 = (g1 / (1.0f + __expf(-g1))) * acc[j][3];
+            auto i8_silu_safe = [](float g) -> float {
+                if (!isfinite(g)) return 0.0f;
+                if (g <= -80.0f) return 0.0f;
+                if (g >= 80.0f) return g;
+                return g / (1.0f + __expf(-g));
+            };
+            const float u0 = isfinite(acc[j][2]) ? acc[j][2] : 0.0f;
+            const float u1 = isfinite(acc[j][3]) ? acc[j][3] : 0.0f;
+            const float h0_raw = i8_silu_safe(g0) * u0;
+            const float h1_raw = i8_silu_safe(g1) * u1;
+            const float h0 = isfinite(h0_raw) ? h0_raw : 0.0f;
+            const float h1 = isfinite(h1_raw) ? h1_raw : 0.0f;
             float amax = fmaxf(fabsf(h0), fabsf(h1));
             amax = i8_dpp_max_f32<8>(amax);
             if (e < e_hi) {
-                const float d_inv = 127.0f / amax;
+                const float d_inv = (amax > 0.0f && isfinite(amax)) ? (127.0f / amax) : 0.0f;
                 block_q8_1* hb = hq + (size_t) e * nb + blockIdx.y;
                 hb->qs[tx] = i8_code(h0, d_inv, amax);
                 hb->qs[tx + 16] = i8_code(h1, d_inv, amax);
@@ -630,11 +648,13 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
             const int e = e_lo + ebase + j;
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
-                const float g0 = acc[j][half], u0 = acc[j][2 + half];
-                const float h0 = (g0 / (1.0f + __expf(-g0))) * u0;
+                const float g0 = acc[j][half], u0 = isfinite(acc[j][2 + half]) ? acc[j][2 + half] : 0.0f;
+                const float silu0 = (!isfinite(g0) || g0 <= -80.0f) ? 0.0f : (g0 >= 80.0f ? g0 : (g0 / (1.0f + __expf(-g0))));
+                const float h0_raw = silu0 * u0;
+                const float h0 = isfinite(h0_raw) ? h0_raw : 0.0f;
                 float amax = fabsf(h0);
                 amax = i8_dpp_max_f32<16>(amax);
-                const float d_inv = 127.0f / amax;
+                const float d_inv = (amax > 0.0f && isfinite(amax)) ? (127.0f / amax) : 0.0f;
                 block_q8_1* hb = hq + (size_t) e * nb + 2 * blockIdx.y + half;
                 hb->qs[lane] = i8_code(h0, d_inv, amax);
                 if (lane == 0) i8_put_scale(hb, amax, d_inv);

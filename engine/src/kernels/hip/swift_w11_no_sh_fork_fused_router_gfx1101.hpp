@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "rdna3_gfx1101_common.hpp"
 #include <cstring>
 #include <limits>
 
@@ -76,9 +77,7 @@ inline constexpr float       kLog2e                    = 1.44269504088896340736f
 //   - "0" -> disabled (falls back to unfused sh_fork=true path).
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_SWIFT_W11_NO_SH_FORK_FUSED_ROUTER");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    return strata::rdna3::env_enabled("STRATA_SWIFT_W11_NO_SH_FORK_FUSED_ROUTER", true);
 }
 
 // ============================================================================
@@ -159,61 +158,16 @@ STRATA_W11_HD float sanitize_f32(float x) noexcept {
 STRATA_W11_HD std::uint16_t fp32_to_fp16_rne_safe(float f) noexcept {
     f = sanitize_f32(f);
     if (f == 0.0f) return 0u;
-    std::uint32_t bits = 0u;
-    std::memcpy(&bits, &f, sizeof(bits));
-    const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16u) & 0x8000u);
-    const std::int32_t  exp  = static_cast<std::int32_t>((bits >> 23u) & 0xFFu) - 127;
-    std::uint32_t       mant = bits & 0x007FFFFFu;
-
-    if (exp > 15) {
-        return static_cast<std::uint16_t>(sign | 0x7BFFu);
+    const std::uint16_t h = strata::rdna3::f32_to_f16(f);
+    if ((h & 0x7C00u) == 0x7C00u) {
+        return static_cast<std::uint16_t>((h & 0x8000u) | 0x7BFFu);
     }
-    if (exp < -25) {
-        return 0u;
-    }
-    if (exp < -14) {
-        mant |= 0x00800000u;
-        const std::uint32_t shift    = static_cast<std::uint32_t>(-14 - exp + 13);
-        const std::uint32_t rem_mask = (1u << shift) - 1u;
-        const std::uint32_t half     = 1u << (shift - 1u);
-        const std::uint32_t rem      = mant & rem_mask;
-        std::uint32_t       sub      = mant >> shift;
-        if (rem > half || (rem == half && (sub & 1u) != 0u)) {
-            ++sub;
-        }
-        return static_cast<std::uint16_t>(sign | sub);
-    }
-    const std::uint32_t h_exp = static_cast<std::uint32_t>(exp + 15);
-    const std::uint32_t rem   = mant & 0x00001FFFu;
-    std::uint32_t       h_man = mant >> 13u;
-    if (rem > 0x1000u || (rem == 0x1000u && (h_man & 1u) != 0u)) {
-        ++h_man;
-        if (h_man == 0x0400u) {
-            h_man = 0u;
-            if (h_exp + 1u >= 31u) {
-                return static_cast<std::uint16_t>(sign | 0x7BFFu);
-            }
-            return static_cast<std::uint16_t>(sign | ((h_exp + 1u) << 10u));
-        }
-    }
-    return static_cast<std::uint16_t>(sign | (h_exp << 10u) | h_man);
+    return h;
 }
 
 STRATA_W11_HD float fp16_to_fp32_safe(std::uint16_t h) noexcept {
-    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16u;
-    const std::uint32_t exp  = static_cast<std::uint32_t>((h >> 10u) & 0x1Fu);
-    const std::uint32_t mant = static_cast<std::uint32_t>(h & 0x03FFu);
-    if (exp == 0x1Fu) return 0.0f;
-    if (exp == 0u) {
-        if (mant == 0u) return 0.0f;
-        constexpr float kSubnormalScale = 5.9604644775390625e-08f;  // 2^-24
-        const float val = static_cast<float>(mant) * kSubnormalScale;
-        return (sign != 0u) ? -val : val;
-    }
-    const std::uint32_t f32_bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
-    float out = 0.0f;
-    std::memcpy(&out, &f32_bits, sizeof(out));
-    return sanitize_f32(out);
+    if (((h >> 10u) & 0x1Fu) == 0x1Fu || (h & 0x7FFFu) == 0u) return 0.0f;
+    return sanitize_f32(strata::rdna3::f16_to_f32(h));
 }
 
 // ============================================================================
@@ -227,29 +181,11 @@ STRATA_W11_HD std::int32_t rdna3_dot4_i8_exact(
     std::int32_t a_packed,
     std::int32_t b_packed,
     std::int32_t acc) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    const std::uint32_t b_u8 = static_cast<std::uint32_t>(b_packed) ^ 0x80808080u;
-    constexpr std::uint32_t kOnesU8 = 0x01010101u;
-    std::int32_t dot_biased = 0;
-    std::int32_t sum_a = 0;
-    asm volatile("v_dot4_i32_iu8 %0, %1, %2, %3"
-                 : "=v"(dot_biased)
-                 : "v"(a_packed), "v"(b_u8), "v"(acc));
-    asm volatile("v_dot4_i32_iu8 %0, %1, %2, %3"
-                 : "=v"(sum_a)
-                 : "v"(a_packed), "v"(kOnesU8), "v"(0));
-    return dot_biased - (sum_a * 128);
-#else
-    std::int32_t res = acc;
     const auto ua = static_cast<std::uint32_t>(a_packed);
-    const auto ub = static_cast<std::uint32_t>(b_packed);
-    for (std::uint32_t lane = 0u; lane < 4u; ++lane) {
-        const auto sa = static_cast<std::int8_t>((ua >> (lane * 8u)) & 0xFFu);
-        const auto sb = static_cast<std::int8_t>((ub >> (lane * 8u)) & 0xFFu);
-        res += static_cast<std::int32_t>(sa) * static_cast<std::int32_t>(sb);
-    }
-    return res;
-#endif
+    const std::uint32_t b_u8 = static_cast<std::uint32_t>(b_packed) ^ 0x80808080u;
+    const std::int32_t dot_biased = strata::rdna3::dot4_iu8(ua, b_u8, acc);
+    const std::int32_t sum_a = strata::rdna3::dot4_iu8(ua, 0x01010101u, 0);
+    return dot_biased - (sum_a * 128);
 }
 
 /// Wave32 butterfly absmax reduction via `ds_swizzle_b32` on gfx1101 (0 B LDS).
@@ -296,7 +232,8 @@ STRATA_W11_HD float rdna3_wave32_sum_swizzle(float val) noexcept {
 
 STRATA_W11_HD float host_sigmoid_f32(float x) noexcept {
     const float sx = sanitize_f32(x);
-    return 1.0f / (1.0f + std::exp(-sx));
+    const float cx = sx < -80.0f ? -80.0f : (sx > 80.0f ? 80.0f : sx);
+    return 1.0f / (1.0f + std::exp(-cx));
 }
 
 STRATA_W11_HD float host_silu_f32(float x) noexcept {
@@ -324,7 +261,7 @@ STRATA_W11_HD BlockQ8_1 quantize_tile_to_q8_1(const float x[kQ8BlockSize]) noexc
         }
     }
     const float amax = m[0];
-    if (amax == 0.0f) {
+    if (!(amax > 1.0e-35f) || !std::isfinite(amax)) {
         blk.d_bits = 0u;
         blk.s_bits = 0u;
         for (std::size_t i = 0u; i < kQ8BlockSize; ++i) {

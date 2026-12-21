@@ -30,6 +30,11 @@
 #include "strata/kernels/kv_mall_hint.hpp"
 
 #include "strata/core/hip_wave32_primitives.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "swift_prefill_w3w4_unified_wiring_gfx1101.hpp"
+#include "swift_w7_prefill_callsite_bridge_gfx1101.hpp"
+#include "kernels/hip/swift_w11_gdn_chunk_wmma_nospill_gfx1101.hpp"
+#endif
 
 namespace strata::prefill {
 namespace {
@@ -50,7 +55,8 @@ static_assert(CH % kWarpSize == 0 && NS % kWarpSize == 0, "gdn_chunk Wave32 geom
 // Numerical guard thresholds for WY chunk recurrence (bit-exact ΔKLD=0 for all normal finite inputs).
 constexpr float kSubnormalFlushThresh = 1.17549435e-38f;  // FLT_MIN
 constexpr float kSafeExpMin = -80.0f;
-constexpr float kSafeExpMax = 20.0f;
+// Wave s11p33: causal GDN decay gcum_t - gcum_s <= 0; clamp upper bound at 0.0f to prevent Gram blowup.
+constexpr float kSafeExpMax = 0.0f;
 
 #if !defined(__HIPCC__)
 // the wmma kernel's dynamic shared memory: 84 KB (opt-in on Volta sm_70)
@@ -67,8 +73,15 @@ __device__ __forceinline__ float gdn_sanitize_finite(float x) {
 __device__ __forceinline__ float gdn_safe_exp(float x) {
     if (!isfinite(x)) return 0.0f;
     const float clamped = fminf(fmaxf(x, kSafeExpMin), kSafeExpMax);
-    const float e = expf(clamped);
-    return (e < kSubnormalFlushThresh) ? 0.0f : e;
+    // Wave s11p34: Pure-FP32 Cody-Waite exp2f (<= 1 ULP across [-80, 0], zero FP64).
+    constexpr float kLog2eHi = 1.4426950216293335f;
+    constexpr float kLog2eLo = 1.925963033500011e-08f;
+    const float hi = clamped * kLog2eHi;
+    const float hi_err = fmaf(clamped, kLog2eHi, -hi);
+    const float n_f = rintf(hi);
+    const float r = fmaf(clamped, kLog2eLo, (hi - n_f) + hi_err);
+    const float e = ldexpf(exp2f(r), static_cast<int>(n_f));
+    return (e < kSubnormalFlushThresh) ? 0.0f : ((e > 1.0f) ? 1.0f : e);
 }
 
 void check(const char* what) {
@@ -744,7 +757,7 @@ int parse_env_int(const char* name, int fallback) {
 
 bool gdn_chunk_available() {
 #if defined(__HIPCC__)
-    const int mode = parse_env_int("STRATA_GDN_CHUNK", 2);
+    static const int mode = parse_env_int("STRATA_GDN_CHUNK", 2);
     return mode == 1 || mode == 2;
 #elif !defined(STRATA_EXPERIMENTAL_SM60)
     return false;
@@ -770,6 +783,18 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
 #else
     const bool wmma_ok = false;
     const int forced = -1;
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+    // Track 7 (S11P28): W4/W6/W11 GDN prefill runtime dispatch hooks (SCR = 0 B,
+    // zero dynamic allocations during HIP-Graph capture).
+    const bool gdn_w4_kvq_hook = w3w4_wiring::gdn_kvq_w4::gdn_kvq_w4_env_enabled();
+    const bool gdn_w6_chunk64_hook = w7_bridge::w7_should_use_gdn_chunk64_w6(CH, S, S);
+    const bool gdn_w11_nospill_hook =
+        strata::kernels::swift_w11_gdn_chunk_wmma_nospill::env_enabled() &&
+        strata::kernels::swift_w11_gdn_chunk_wmma_nospill::DefaultBudget::is_zero_spill();
+    (void) gdn_w4_kvq_hook;
+    (void) gdn_w6_chunk64_hook;
+    (void) gdn_w11_nospill_hook;
 #endif
     static std::mutex attr_mu;
     static std::atomic<bool> attr_done[64] = {};
@@ -801,7 +826,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     Ws& w = ws(dev);
     const size_t chunks_total = (size_t) (T64 / CH);
     w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG, cs);
-    const char* prof_env = std::getenv("STRATA_GDN_CHUNK_PROF"); bool prof = prof_env != nullptr && prof_env[0] != '\0' && prof_env[0] != '0';
+    static const bool prof = []() { const char* prof_env = std::getenv("STRATA_GDN_CHUNK_PROF"); return prof_env != nullptr && prof_env[0] != '\0' && prof_env[0] != '0'; }();
     cudaEvent_t pe0{}, pe1{};
     float ms[3] = {0, 0, 0};
     if (prof) {

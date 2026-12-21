@@ -535,8 +535,8 @@ __global__ void __launch_bounds__(256, 2) moe_small_batch_csr_wave32(
     int n_expert) {
     static_assert(N_WORDS >= 1 && N_WORDS <= 8, "N_WORDS must be 1..8 (n_slots <= 256)");
     constexpr int kWg = 256;
-    __shared__ uint32_t s_bm[512 * N_WORDS];
-    __shared__ uint32_t s_wave_sum[8];
+    __shared__ __align__(16) uint32_t s_bm[512 * N_WORDS];
+    __shared__ __align__(16) uint32_t s_wave_sum[8];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int total_words = n_expert * N_WORDS;
@@ -612,8 +612,8 @@ __global__ void __launch_bounds__(256, 2) moe_direct_pack_unique_bitmask_wave32(
     uint32_t n_expert) {
     static_assert(N_WORDS == 2 || N_WORDS == 4, "N_WORDS must be 2 (<=64) or 4 (<=128)");
     constexpr uint32_t kWg = 256u;
-    __shared__ uint32_t s_bm[513 * N_WORDS];
-    __shared__ uint32_t s_wave_sum[8];
+    __shared__ __align__(16) uint32_t s_bm[513 * N_WORDS];
+    __shared__ __align__(16) uint32_t s_wave_sum[8];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t total_words = (n_expert + 1u) * static_cast<uint32_t>(N_WORDS);
@@ -651,8 +651,8 @@ __global__ void __launch_bounds__(256, 2) moe_route_and_pack_dedup_wave32(
     static_assert(NPL >= 1 && NPL <= 16, "NPL must cover n_expert <= 512 on wave32");
     constexpr uint32_t kWg = 256u;
     constexpr int kWaves = 8; // 256 / 32
-    __shared__ uint32_t s_bm[513 * N_WORDS];
-    __shared__ uint32_t s_wave_sum[8];
+    __shared__ __align__(16) uint32_t s_bm[513 * N_WORDS];
+    __shared__ __align__(16) uint32_t s_wave_sum[8];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t ne = static_cast<uint32_t>(n_expert);

@@ -65,6 +65,8 @@ out.chmod(0o700)
                     "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                     "-fno-omit-frame-pointer", "-I.", "-Iengine/include", "-Iengine/src/mix",
+                    "-Iengine/src/core", "-Iengine/src/kernels/hip", "-Iengine/src/glimmer/hip",
+                    "-Iengine/src/glimmer", "-Iengine/src/prefill", "-Iengine/src/q4lite", "-Iengine/src/spec",
                 ])
 
     def test_compile_and_test_failure_nonzero_and_no_empty_pass(self):

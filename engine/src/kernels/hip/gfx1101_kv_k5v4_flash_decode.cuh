@@ -355,9 +355,9 @@ k5v4_flash_decode_stage1_kernel(K5v4Pools pools,
         }
     } else {
         // Multi-wave split reduction via <= 8 KiB LDS (4128 B @ HD=256, W=4).
-        __shared__ float s_m[WavesPerBlock];
-        __shared__ float s_l[WavesPerBlock];
-        __shared__ float s_o[WavesPerBlock][HD];
+        __shared__ __align__(16) float s_m[WavesPerBlock];
+        __shared__ __align__(16) float s_l[WavesPerBlock];
+        __shared__ __align__(16) float s_o[WavesPerBlock][HD];
 
         if (lane == 0) {
             s_m[wave_id] = m_acc;

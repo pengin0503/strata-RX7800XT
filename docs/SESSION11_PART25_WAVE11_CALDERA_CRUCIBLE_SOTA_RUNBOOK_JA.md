@@ -90,7 +90,7 @@ bash tools/FAST-BUILD-GLIMMER-LINUX.sh strata-glimmer
 
 # RDNA3 (gfx1101) 逆アセンブル書き出し
 llvm-objdump -d --mcpu=gfx1101 build-rx7800xt-fast/strata > /tmp/s11p25_swift.s
-llvm-objdump -d --mcpu=gfx1101 build-rx7800xt-fast/strata-glimmer > /tmp/s11p25_glimmer.s
+llvm-objdump -d --mcpu=gfx1101 build-glimmer-ninja/strata-glimmer > /tmp/s11p25_glimmer.s
 
 # SCR=0 B 監査 + RDNA3 ISA 監査付き dry-run
 python3 tools/rx7800xt_s11p25_ab_orchestrator.py \
@@ -101,22 +101,31 @@ python3 tools/rx7800xt_s11p25_ab_orchestrator.py \
 
 python3 tools/rx7800xt_s11p25_ab_orchestrator.py \
   --dry-run --engine glimmer \
-  --audit-elf build-rx7800xt-fast/strata-glimmer \
+  --audit-elf build-glimmer-ninja/strata-glimmer \
   --audit-disasm /tmp/s11p25_glimmer.s \
   --json-out /tmp/s11p25_glimmer_audit.json
 ```
 
-## 7. ステップ 5：実測結果の差分計算
+## 7. ステップ 5：既存の重みで短い一組を確認してから実測結果を取り込む
 
-実機計測結果を `/tmp/s11p25_measured.json` に保存したら、以下で差分と安全ゲート検証を実行します。
+まず Glimmer の `glimmer_w11_dflash2_flat_qsa` だけを、4K コンテキスト・出力 16 トークンで比較します。モデル、ドラフター、入力本文は OFF/ON で共通にし、変更するのは対象の環境変数だけです。下記は**プラン生成のみ**で、未計測の結果は PLANNED のままです。入力本文は Glimmer の `--prompt` に渡すためローカルの計画 JSON に含まれます。公開しないファイルや機微な入力は使わないでください。
 
 ```bash
 python3 tools/rx7800xt_s11p25_ab_orchestrator.py \
-  --engine all \
-  --measurements-json /tmp/s11p25_measured.json \
-  --json-out /tmp/s11p25_compare.json \
-  --markdown-out /tmp/s11p25_compare.md
+  --engine glimmer --dry-run \
+  --glimmer-model "$GLIMMER_GGUF" --glimmer-drafter "$DFLASH2_GGUF" \
+  --prompt-file "$PROMPT_TXT" --json-out /tmp/s11p25_glimmer_plan.json
 ```
+
+この Arm の `control_cmd` / `candidate_cmd` と対応する `*_env` を使用してください。先に `GPU_MAX_HW_QUEUES` を外し、プロファイラを併用せず、両側の終了コード・全出力 ID・同じ区間の tok/s を記録します。短く終了して 16 ID に届かない場合や、Glimmer の `Prompt IDs` が BOS と既定トークンだけなら、その回は比較に使わないでください。これで正式な品質・長文検証を置き換えることはできません。
+
+`--measurements-json` は arm ID をキーとするオブジェクトを受け取ります。各受領記録には次が必要です。
+
+- `control_*` と `candidate_*` の両方: `tok_s`、`exit_code` (0)、`token_ids` (16 個)、`argv_sha256` (実行した argv を Python の `json.dumps(argv, separators=(",", ":"))` で表して SHA-256)、`binary_sha256`、`prompt_sha256` (入力ファイルの元バイト列)。
+- `swap_before` / `swap_after`: ペア前後の `[pswpin, pswpout]`。加えて `swap_used_kib_before` / `swap_used_kib_after` は観測した 0。
+- `scr_max_bytes` (0)、`scr_kernels_checked` (正の件数)、`scr_binary_sha256` (監査対象のビルド済み実行ファイル)。カーネルメタデータがない出力を SCR=0 の証拠にしないでください。
+
+取り込み時にも同じ `--engine`・モデル・ドラフター・`--prompt-file`・バイナリを指定し、`--measurements-json /tmp/s11p25_measured.json` を追加します。Swift の入力ファイルは本文ではなく事前トークン化 ID です。`--engine all` はプレースホルダーを使った計画表示に限ります。過去の台帳値は参考で、改善量は同条件の OFF/ON ペアから判断してください。
 
 ## 8. よくあるエラーと対処法
 

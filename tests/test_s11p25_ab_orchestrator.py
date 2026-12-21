@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -174,30 +175,78 @@ class TestS11P25AbOrchestrator(unittest.TestCase):
             orch.verify_token_hash_parity(h1, h3, "w11_lds_only_barrier_shuf_t")
         self.assertEqual(ctx.exception.code, "TOKEN_HASH_MISMATCH")
 
-        plan = orch.build_plan(engine="swift", base_env={})
-        orch.apply_measurements(
-            plan,
-            {
-                "w11_lds_only_barrier_shuf_t": {
-                    "control_tok_s": 4866.41,
-                    "candidate_tok_s": 5109.73,
-                    "control_ms": 1683.0,
-                    "candidate_ms": 1602.8,
-                    "swap_before": [0, 0],
-                    "swap_after": [0, 0],
-                    "scr_max_bytes": 0,
-                    "control_token_ids": [1, 2, 3],
-                    "candidate_token_ids": [1, 2, 3],
-                }
-            },
-        )
-        arm = next(a for a in plan if a.arm_id == "w11_lds_only_barrier_shuf_t")
-        self.assertEqual(arm.status, "PASS")
-        self.assertEqual(arm.delta_vs_baseline_tok_s, 243.32)
-        self.assertEqual(arm.delta_vs_baseline_pct, 5.0)
-        self.assertEqual(arm.swap_delta, [0, 0])
-        self.assertEqual(arm.scr_max_bytes, 0)
-        self.assertTrue(arm.token_parity_ok)
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "strata"
+            binary.write_bytes(b"fixture binary")
+            prompt = Path(tmp) / "prompt.ids"
+            prompt.write_bytes(b"10 20 30")
+            model = Path(tmp) / "swift.gguf"
+            model.touch()
+            plan = orch.build_plan(engine="swift", base_env={}, swift_bin=str(binary),
+                                   swift_model=str(model), prompt_file=str(prompt))
+            arm = next(a for a in plan if a.arm_id == "w11_lds_only_barrier_shuf_t")
+            binary_sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+            prompt_sha = hashlib.sha256(prompt.read_bytes()).hexdigest()
+            receipt = {
+                "control_tok_s": 4866.41, "candidate_tok_s": 5109.73,
+                "control_ms": 1683.0, "candidate_ms": 1602.8,
+                "swap_before": [0, 0], "swap_after": [0, 0],
+                "swap_used_kib_before": 0, "swap_used_kib_after": 0,
+                "scr_max_bytes": 0, "scr_kernels_checked": 1,
+                "scr_binary_sha256": binary_sha,
+            }
+            for side in ("control", "candidate"):
+                receipt[f"{side}_token_ids"] = list(range(orch.AB_OUTPUT_TOKENS))
+                receipt[f"{side}_binary_sha256"] = binary_sha
+                receipt[f"{side}_prompt_sha256"] = prompt_sha
+                receipt[f"{side}_argv_sha256"] = arm.argv_sha256
+                receipt[f"{side}_exit_code"] = 0
+            for field, value in (
+                ("control_tok_s", float("nan")), ("candidate_tok_s", 0),
+                ("candidate_token_ids", []), ("control_token_ids", [0]),
+                ("swap_after", [0]), ("scr_kernels_checked", 0),
+                ("scr_binary_sha256", "0" * 64), ("candidate_prompt_sha256", "0" * 64),
+                ("candidate_argv_sha256", "0" * 64), ("control_exit_code", 2),
+            ):
+                with self.subTest(field=field), self.assertRaises(orch.InvariantViolationError):
+                    orch.apply_measurements(plan, {arm.arm_id: dict(receipt, **{field: value})})
+                self.assertEqual(arm.status, "PLANNED")
+            orch.apply_measurements(plan, {arm.arm_id: receipt})
+            self.assertEqual(arm.status, "PASS")
+            self.assertEqual(arm.delta_vs_control_tok_s, 243.32)
+            self.assertEqual(arm.delta_vs_control_pct, 5.0)
+            self.assertEqual(arm.swap_delta, [0, 0])
+            self.assertTrue(arm.token_parity_ok)
+
+    def test_plan_matches_native_cli_and_passes_glimmer_text_not_path(self) -> None:
+        swift = orch.build_arm_command("swift", default_context=4096)
+        swift_src = (REPO_ROOT / "engine/src/program/generate.cpp").read_text()
+        self.assertNotIn("--ctx", swift)
+        for flag in ("--native", "--tokens-file", "--max-context", "--max-new"):
+            self.assertIn(flag, swift)
+            self.assertIn(f'a == "{flag}"', swift_src)
+        glimmer_src = (REPO_ROOT / "engine/src/glimmer/glimmer_main.cpp").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "with spaces.txt"
+            prompt = "日本語で strata-mix と比較。\r\n二行目"
+            p.write_bytes(prompt.encode())
+            plan = orch.build_plan(engine="glimmer", base_env={}, prompt_file=str(p))
+            cmd = plan[0].control_cmd
+            self.assertEqual(cmd[0], "build-glimmer-ninja/strata-glimmer")
+            self.assertEqual(cmd[cmd.index("--prompt") + 1], prompt)
+            for flag in ("--run-gpu", "--dflash-model", "--max-tokens", "--ctx", "--prompt"):
+                self.assertIn(flag, cmd)
+                self.assertIn(f'arg == "{flag}"', glimmer_src)
+
+    def test_empty_receipt_is_rejected_by_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "empty-receipt.json"
+            path.write_text('{"glimmer_w11_dflash2_flat_qsa": {}}')
+            proc = subprocess.run([sys.executable, str(SCRIPT_PATH), "--engine", "glimmer",
+                                   "--measurements-json", str(path), "--json"], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(json.loads(proc.stdout)["error_code"], "INCOMPLETE_MEASUREMENT")
+        self.assertFalse(orch.parse_llvm_readelf_notes_scr("no device code notes").ok)
 
     def test_cli_json_plan_integrates_rocm_verify_and_no_fabricated_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

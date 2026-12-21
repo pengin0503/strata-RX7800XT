@@ -79,6 +79,13 @@ void test_env_flag_default_zero() {
   assert(ml::parse_multilora_w4_env("Y"));
   assert(ml::parse_multilora_w4_env("t"));
   assert(ml::parse_multilora_w4_env("T"));
+#if !defined(_WIN32)
+  assert(setenv("STRATA_GLIMMER_MULTILORA_W4", "1", 1) == 0);
+  assert(ml::glimmer_multilora_w4_enabled());
+  assert(setenv("STRATA_GLIMMER_MULTILORA_W4", "0", 1) == 0);
+  assert(!ml::glimmer_multilora_w4_enabled());
+  assert(unsetenv("STRATA_GLIMMER_MULTILORA_W4") == 0);
+#endif
   std::printf("[PASS] env flag default=0 and parsing\n");
 }
 

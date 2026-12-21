@@ -52,6 +52,11 @@ inline cudaError_t attn_sync_stream(cudaStream_t st) {
 constexpr float kEps = 1e-6f;
 constexpr int kTail = 3;   // ixb - 1
 
+inline int kv_sink_env_tokens() {
+    const int n = env_int("STRATA_KV_SINK", 0);
+    return n == 1 ? 4 : (n >= 2 && n <= 16 ? n : 0);
+}
+
 inline size_t al16(size_t x) { return (x + 15) & ~size_t(15); }
 inline bool is_aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; }
 inline bool is_aligned8(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0u; }
@@ -299,11 +304,7 @@ size_t kv_pool_bytes(const AttnShape& s, size_t pages, int fmt) {
 #if defined(STRATA_USE_HIP)
         const size_t kb = (size_t) strata::kernels::hip_k5v4::k5v4_k_row_bytes(s.hd);
         const size_t vb = (size_t) strata::kernels::hip_k5v4::k5v4_v_row_bytes(s.hd);
-        int n_sink = 0;
-        if (const char* ev = std::getenv("STRATA_KV_SINK")) {
-            const int v = std::atoi(ev);
-            n_sink = (v == 1) ? 4 : ((v >= 2 && v <= 16) ? v : 0);
-        }
+        const int n_sink = kv_sink_env_tokens();
         const size_t sb = n_sink > 0 ? 2 * al16((size_t) strata::kernels::hip_k5v4::kv_sink_plane_bytes(s.nkv, s.hd, n_sink)) : 0;
         return al16(cells * kb) + al16(cells * vb) + sb;
 #else
@@ -448,11 +449,7 @@ bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o
             const size_t vb = (size_t) strata::kernels::hip_k5v4::k5v4_v_row_bytes(s.hd);
             o.k_k5 = p; p += al16(cells * kb);
             o.v_k4 = p; p += al16(cells * vb);
-            int n_sink = 0;
-            if (const char* ev = std::getenv("STRATA_KV_SINK")) {
-                const int v = std::atoi(ev);
-                n_sink = (v == 1) ? 4 : ((v >= 2 && v <= 16) ? v : 0);
-            }
+            const int n_sink = kv_sink_env_tokens();
             o.kv_sink_tokens = n_sink;
             if (o.kv_sink_tokens > 0) {
                 const size_t sb = al16((size_t) strata::kernels::hip_k5v4::kv_sink_plane_bytes(s.nkv, s.hd, o.kv_sink_tokens));

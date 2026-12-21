@@ -30,7 +30,9 @@ printf '%s\0' "${sources[@]}" | xargs -0 -n 1 -P "$jobs" bash -ec '
     printf "=== Compiling %s ===\n" "$src"
     g++ -std=c++20 -O2 -Wall -Wextra -Werror \
         -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-        -I. -Iengine/include -Iengine/src/mix "$src" -o "$bin"
+        -I. -Iengine/include -Iengine/src/mix -Iengine/src/core \
+        -Iengine/src/kernels/hip -Iengine/src/glimmer/hip -Iengine/src/glimmer \
+        -Iengine/src/prefill -Iengine/src/q4lite -Iengine/src/spec "$src" -o "$bin"
 ' bash "$out"
 for src in "${sources[@]}"; do
     printf '=== Running %s ===\n' "$src"

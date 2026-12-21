@@ -23,8 +23,12 @@ EXPECTED_GATE_IDS = (
     "frontier_200b_gate",
     "spec_curvek_sam",
     "untouched_dirs",
+    "glimmer_static_boundaries",
     "universal_packer_tests",
     "day0_eval_harness_tests",
+    "streaming_gap_gate",
+    "qwen4_rx7800xt_recipe_gate",
+    "rdna3_elf_scr_audit_gate",
     "python_unittests",
     "node_esm_tests",
 )
@@ -82,12 +86,27 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def extend_stub_with_required_gates(root: Path) -> None:
+    """Files and tiny subprocess fixtures for the newer required gates."""
+    mod = _load_orchestrator_module()
+    for rel in mod.GLIMMER_STATIC_TARGET_FILES:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("// fixture\n", encoding="utf-8")
+    lean = root / mod.LEAN_PROOFS_REL_PATH
+    lean.parent.mkdir(parents=True, exist_ok=True)
+    lean.write_text("".join(f"theorem t{i} : True := True.intro\n" for i in range(mod.MIN_LEAN_THEOREMS)))
+    for name in ("streaming_gap_gate.py", "qwen4_rx7800xt_recipe_bench.py", "rdna3_elf_scr_audit.py"):
+        (root / "tools" / name).write_text("import sys\nassert sys.argv[1:] == ['--self-test']\nprint('PASS')\n")
+
+
 def _create_stub_passing_repo(root: Path) -> None:
     """Create a minimal synthetic repo where all 5 gate scripts return valid passing JSON."""
     tools_dir = root / "tools"
     patches_dir = tools_dir / "patches" / "hip_prototypes"
     patches_dir.mkdir(parents=True, exist_ok=True)
     (patches_dir / "dummy.cuh").write_text("#pragma once\n", encoding="utf-8")
+    extend_stub_with_required_gates(root)
 
     (tools_dir / "verify_hip_prototypes.py").write_text(
         "import json\n"
@@ -390,7 +409,7 @@ class TestCiHardwareFreeAll(unittest.TestCase):
             self.assertIsInstance(gate["errors"], list)
 
     def _stage(self):
-        # Exercise the complete ten-gate contract without depending on another
+        # Exercise the complete gate contract without depending on another
         # developer's /tmp checkout or recursively running the enclosing suite.
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _create_stub_passing_repo(root)
@@ -414,12 +433,12 @@ class TestCiHardwareFreeAll(unittest.TestCase):
         self.assertEqual(gate_ids, EXPECTED_GATE_IDS)
 
         by_id = {g["id"]: g for g in payload["gates"]}
-        for required_id in EXPECTED_GATE_IDS[:8]:
+        for required_id in EXPECTED_GATE_IDS[:-2]:
             self.assertEqual(by_id[required_id]["status"], "PASS", msg=f"{required_id} failed")
             self.assertTrue(by_id[required_id]["ok"])
         self.assertEqual(by_id["python_unittests"]["status"], "SKIPPED")
         self.assertEqual(by_id["node_esm_tests"]["status"], "SKIPPED")
-        self.assertEqual(payload["summary"]["passed"], 8)
+        self.assertEqual(payload["summary"]["passed"], len(EXPECTED_GATE_IDS) - 2)
         self.assertEqual(payload["summary"]["failed"], 0)
         self.assertEqual(payload["summary"]["skipped"], 2)
         self.assertEqual(payload["summary"]["missing_gates"], 0)
@@ -475,8 +494,8 @@ class TestCiHardwareFreeAll(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self._assert_valid_schema(payload)
             self.assertFalse(payload["ok"])
-            self.assertEqual(payload["summary"]["missing_gates"], 5)
-            self.assertEqual(payload["summary"]["failed"], 5)
+            self.assertEqual(payload["summary"]["missing_gates"], 8)
+            self.assertEqual(payload["summary"]["failed"], 9)
             # untouched_dirs still passes in an empty overlay
             by_id = {g["id"]: g for g in payload["gates"]}
             self.assertEqual(by_id["untouched_dirs"]["status"], "PASS")

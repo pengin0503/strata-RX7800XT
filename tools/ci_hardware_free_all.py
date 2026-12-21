@@ -1277,81 +1277,43 @@ def run_universal_packer_tests_gate(
     )
 
 
+def _run_required_self_test_gate(
+    repo_root: Path, gate_id: str, name: str, script_name: str, timeout_sec: int,
+) -> GateResult:
+    script = repo_root / "tools" / script_name
+    if not script.is_file():
+        return _missing_gate(gate_id, name, script)
+    cmd = [sys.executable, str(script), "--self-test"]
+    rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+    if err_code is not None:
+        return _exec_fail(gate_id, name, err_code, rc, elapsed_ms, cmd, stderr, {})
+    lines = (stdout.strip() or stderr.strip()).splitlines()
+    return _finalize_gate(
+        gate_id, name, rc, elapsed_ms, cmd, lines[-1] if lines else f"exit {rc}", {},
+        [] if rc == 0 else [stderr.strip() or stdout.strip() or f"exit {rc}"],
+        fail_error_code="EXEC_FAILED",
+    )
+
+
 def run_qwen4_rx7800xt_recipe_gate(
     repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
 ) -> GateResult:
-    script = repo_root / "tools" / "qwen4_rx7800xt_recipe_bench.py"
-    gate_id = "qwen4_rx7800xt_recipe_gate"
-    name = "Qwen4-35B RX 7800 XT 16GB Recipe Gate"
-    cmd = [sys.executable, str(script), "--self-test"]
-    if not script.is_file():
-        return _missing_gate(gate_id, name, str(script), strict=strict)
-    rc, out, err, elapsed_ms, timed_out = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
-    msg = (out.strip().splitlines()[-1] if out.strip() else (err.strip().splitlines()[-1] if err.strip() else ""))
-    if timed_out or rc != 0:
-        return GateResult(
-            id=gate_id, name=name, required=True, status="FAIL", ok=False,
-            error_code="TIMEOUT" if timed_out else "EXEC_FAILED",
-            returncode=rc, elapsed_ms=elapsed_ms, command=cmd,
-            message=f"timed out after {timeout_sec}s" if timed_out else (msg or f"exit {rc}"),
-            errors=[err.strip() or out.strip() or f"exit {rc}"],
-        )
-    return GateResult(
-        id=gate_id, name=name, required=True, status="PASS", ok=True,
-        returncode=0, elapsed_ms=elapsed_ms, command=cmd,
-        message=msg or "ok",
-    )
+    return _run_required_self_test_gate(repo_root, "qwen4_rx7800xt_recipe_gate",
+        "Qwen4-35B RX 7800 XT 16GB Recipe Gate", "qwen4_rx7800xt_recipe_bench.py", timeout_sec)
 
 
 def run_rdna3_elf_scr_audit_gate(
     repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
 ) -> GateResult:
-    script = repo_root / "tools" / "rdna3_elf_scr_audit.py"
-    gate_id = "rdna3_elf_scr_audit_gate"
-    name = "RDNA3 ELF/ASM SCR=0B Static Auditor Gate"
-    cmd = [sys.executable, str(script), "--self-test"]
-    if not script.is_file():
-        return _missing_gate(gate_id, name, str(script), strict=strict)
-    rc, out, err, elapsed_ms, timed_out = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
-    msg = (out.strip().splitlines()[-1] if out.strip() else (err.strip().splitlines()[-1] if err.strip() else ""))
-    if timed_out or rc != 0:
-        return GateResult(
-            id=gate_id, name=name, required=True, status="FAIL", ok=False,
-            error_code="TIMEOUT" if timed_out else "EXEC_FAILED",
-            returncode=rc, elapsed_ms=elapsed_ms, command=cmd,
-            message=f"timed out after {timeout_sec}s" if timed_out else (msg or f"exit {rc}"),
-            stdout_tail=out.splitlines()[-20:], stderr_tail=err.splitlines()[-20:],
-        )
-    return GateResult(
-        id=gate_id, name=name, required=True, status="PASS", ok=True,
-        error_code="", returncode=0, elapsed_ms=elapsed_ms, command=cmd,
-        message=msg or "PASS",
-    )
+    return _run_required_self_test_gate(repo_root, "rdna3_elf_scr_audit_gate",
+        "RDNA3 ELF/ASM SCR=0B Static Auditor Gate", "rdna3_elf_scr_audit.py", timeout_sec)
+
 
 def run_streaming_gap_gate(
     repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
 ) -> GateResult:
-    script = repo_root / "tools" / "streaming_gap_gate.py"
-    gate_id = "streaming_gap_gate"
-    name = "Streaming 300ms Gap Gate"
-    cmd = [sys.executable, str(script), "--self-test"]
-    if not script.is_file():
-        return _missing_gate(gate_id, name, str(script), strict=strict)
-    rc, out, err, elapsed_ms, timed_out = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
-    msg = (out.strip().splitlines()[-1] if out.strip() else (err.strip().splitlines()[-1] if err.strip() else ""))
-    if timed_out or rc != 0:
-        return GateResult(
-            id=gate_id, name=name, required=True, status="FAIL", ok=False,
-            error_code="TIMEOUT" if timed_out else "EXEC_FAILED",
-            returncode=rc, elapsed_ms=elapsed_ms, command=cmd,
-            message=f"timed out after {timeout_sec}s" if timed_out else (msg or f"exit {rc}"),
-            errors=[err.strip() or out.strip() or f"exit {rc}"],
-        )
-    return GateResult(
-        id=gate_id, name=name, required=True, status="PASS", ok=True,
-        returncode=0, elapsed_ms=elapsed_ms, command=cmd,
-        message=msg or "ok",
-    )
+    return _run_required_self_test_gate(repo_root, "streaming_gap_gate",
+        "Streaming 300ms Gap Gate", "streaming_gap_gate.py", timeout_sec)
 
 
 def run_day0_eval_harness_tests_gate(

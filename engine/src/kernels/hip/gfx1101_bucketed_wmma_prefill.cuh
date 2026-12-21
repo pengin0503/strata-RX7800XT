@@ -351,9 +351,9 @@ __global__ void __launch_bounds__(1024) k_group_pairs_bucket_gfx1101(
     int* __restrict__ wl_c,
     int stride,
     int* __restrict__ ng5) {
-    __shared__ int cnt[512];
-    __shared__ int start[512];
-    __shared__ int fill[512];
+    __shared__ __align__(16) int cnt[512];
+    __shared__ __align__(16) int start[512];
+    __shared__ __align__(16) int fill[512];
     const int tid = static_cast<int>(threadIdx.x);
     for (int e = tid; e < 512; e += static_cast<int>(blockDim.x)) {
         cnt[e] = 0;

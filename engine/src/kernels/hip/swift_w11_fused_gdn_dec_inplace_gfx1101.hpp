@@ -642,10 +642,10 @@ __global__ STRATA_W11_LB_512_1 void gdn_dec_inplace_w11_kernel(
     const int k_dim = num_k_heads * head_k_dim;
     const int Km1   = conv_kernel - 1;
 
-    __shared__ float s_q[kMaxHeadDim];
-    __shared__ float s_k[kMaxHeadDim];
-    __shared__ float s_y[kMaxHeadDim];
-    __shared__ float s_reduce[kWavesPerCta];
+    __shared__ __align__(16) float s_q[kMaxHeadDim];
+    __shared__ __align__(16) float s_k[kMaxHeadDim];
+    __shared__ __align__(16) float s_y[kMaxHeadDim];
+    __shared__ __align__(16) float s_reduce[kWavesPerCta];
 
     const float raw_a = alpha_proj[hv];
     const float raw_b = beta_proj[hv];

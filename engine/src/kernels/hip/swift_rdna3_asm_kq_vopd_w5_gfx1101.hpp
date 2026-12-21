@@ -216,20 +216,19 @@ STRATA_W5_HD uint32_t rdna3_perm_b32(
         : "v"(hi), "v"(lo), "v"(sel));
     return out;
 #else
-    uint8_t bytes[8];
-    for (unsigned int i = 0u; i < 4u; ++i) {
-        bytes[i]      = static_cast<uint8_t>((lo >> (i * 8u)) & 0xFFu);
-        bytes[i + 4u] = static_cast<uint8_t>((hi >> (i * 8u)) & 0xFFu);
-    }
     uint32_t out = 0u;
     for (unsigned int i = 0u; i < 4u; ++i) {
         const uint32_t s = (sel >> (i * 8u)) & 0xFFu;
         uint8_t b = 0u;
         if (s < 8u) {
-            b = bytes[s];
+            const uint32_t word = (s & 4u) ? hi : lo;
+            b = static_cast<uint8_t>(word >> ((s & 3u) * 8u));
         } else if (s < 12u) {
-            const uint8_t sign_src = bytes[(s - 8u) * 2u + 1u];
-            b = (sign_src & 0x80u) ? 0xFFu : 0x00u;
+            // Sign extend byte 1, 3, 5 or 7. Use bounded bit shifts
+            // instead of indexing a temporary byte array.
+            const uint32_t word = (s & 2u) ? hi : lo;
+            const uint32_t sign = (word >> ((s & 1u) * 16u + 15u)) & 1u;
+            b = sign ? 0xFFu : 0x00u;
         } else if (s == 12u) {
             b = 0x00u;
         } else {

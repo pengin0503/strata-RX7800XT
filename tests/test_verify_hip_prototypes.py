@@ -313,10 +313,12 @@ class CiHardwareFreeParallelAndChangedOnlyTest(unittest.TestCase):
         cls.ci = mod
 
     def _create_stub_repo(self, root: Path) -> None:
+        from test_ci_hardware_free_all import extend_stub_with_required_gates
         tools_dir = root / "tools"
         patches_dir = tools_dir / "patches" / "hip_prototypes"
         patches_dir.mkdir(parents=True, exist_ok=True)
         (patches_dir / "dummy.cuh").write_text("#pragma once\n", encoding="utf-8")
+        extend_stub_with_required_gates(root)
         (tools_dir / "verify_hip_prototypes.py").write_text(
             "import json\n"
             "print(json.dumps({'status': 'PASS', 'files_checked': 1, 'passed_files': 1, "

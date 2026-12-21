@@ -116,6 +116,18 @@ void test_rdna3_perm_b32() {
     assert(w5::rdna3_perm_b32(hi, lo, 0x0D0C0401u) == 0xFF005522u);
     // Sign-extension selectors 0x08..0x0B on bytes 1,3,5,7 (0x22+, 0x44+, 0x66+, 0x88-)
     assert(w5::rdna3_perm_b32(hi, lo, 0x0B0A0908u) == 0xFF000000u);
+    // All selector bytes, at all four output positions, on mixed-sign input.
+    constexpr uint32_t mx_lo = 0x017F8002u, mx_hi = 0x80020381u;
+    constexpr uint8_t bytes[] = {0x02, 0x80, 0x7F, 0x01, 0x81, 0x03, 0x02, 0x80};
+    for (uint32_t s = 0; s < 256; ++s) {
+        const uint32_t expected = s < 8 ? bytes[s] : s < 12 ?
+            ((bytes[2 * (s - 8) + 1] & 0x80u) ? 255u : 0u) : (s == 12 ? 0u : 255u);
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            const uint32_t shift = 8u * lane;
+            const uint32_t selectors = (0x0C0C0C0Cu & ~(0xFFu << shift)) | (s << shift);
+            assert(w5::rdna3_perm_b32(mx_hi, mx_lo, selectors) == (expected << shift));
+        }
+    }
     std::printf("[PASS] rdna3_perm_b32\n");
 }
 

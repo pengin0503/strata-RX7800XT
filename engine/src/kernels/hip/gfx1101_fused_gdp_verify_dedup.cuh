@@ -779,7 +779,7 @@ __global__ void __launch_bounds__(256) k_gfx1101_fused_gdp_t1_to_8_wave32(
     __shared__ __align__(16) __hip_bfloat16 s_k[kGdpNk];
     __shared__ __align__(16) __hip_bfloat16 s_v[kGdpNv];
     __shared__ __align__(16) __hip_bfloat16 s_o[kGdpDv];
-    __shared__ float s_w[2];
+    __shared__ __align__(16) float s_w[2];
 
     const int h = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);

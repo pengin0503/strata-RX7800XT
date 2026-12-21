@@ -50,6 +50,7 @@ import argparse
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -58,7 +59,9 @@ import subprocess
 import sys
 from typing import Any, Mapping, Sequence
 
-SCHEMA_VERSION: str = "1.0"
+SCHEMA_VERSION: str = "2.0"
+AB_OUTPUT_TOKENS = 16
+PROMPT_PLACEHOLDER = "<PROMPT_FILE>"
 SESSION_TAG: str = "session11_part25"
 TARGET_GPU: str = "gfx1101"
 ALLOWED_ENGINES: tuple[str, ...] = ("swift", "glimmer")
@@ -359,6 +362,7 @@ class ArmPlanResult:
     candidate_env: dict[str, str]
     control_cmd: list[str]
     candidate_cmd: list[str]
+    argv_sha256: str
     swap_delta: list[int] | None = None
     scr_max_bytes: int | None = None
     control_token_hash: str | None = None
@@ -412,7 +416,10 @@ def assert_no_mix_references(arms: Sequence[Any], cmds: Sequence[Sequence[str]] 
                     f"Arm '{arm.arm_id}' references forbidden mix token '{tok}'.",
                 )
     for cmd in cmds:
-        joined = " ".join(cmd).lower()
+        # The argument following --prompt is literal input, not a model
+        # path or a command. Keep it out of validation diagnostics as well.
+        joined = " ".join(arg for i, arg in enumerate(cmd)
+                          if i == 0 or cmd[i - 1] != "--prompt").lower()
         for tok in FORBIDDEN_PATH_TOKENS:
             if tok.lower() in joined:
                 raise InvariantViolationError(
@@ -523,8 +530,8 @@ def parse_llvm_readelf_notes_scr(notes_text: str, source: str = "llvm-readelf --
             if scr_bytes > 0:
                 offenders.append({"kernel": current_kernel, "scratch_bytes": scr_bytes})
 
-    ok = len(offenders) == 0
-    error = None
+    ok = kernels_checked > 0 and not offenders
+    error = None if kernels_checked else "No kernel scratch metadata found."
     if offenders:
         first = offenders[0]
         error = (
@@ -634,7 +641,7 @@ def build_arm_command(
     default_context: int,
     include_lora: bool = False,
     swift_bin: str = "build-rx7800xt-fast/strata",
-    glimmer_bin: str = "build-rx7800xt-fast/strata-glimmer",
+    glimmer_bin: str = "build-glimmer-ninja/strata-glimmer",
     swift_model: str = "<SWIFT_GGUF>",
     glimmer_model: str = "<GLIMMER_GGUF>",
     glimmer_drafter: str = "<DFLASH2_GGUF>",
@@ -645,24 +652,43 @@ def build_arm_command(
     if engine == "swift":
         return [
             swift_bin,
-            "--model",
+            "--native",
             swift_model,
             "--tokens-file",
             prompt_file,
-            "--ctx",
+            "--max-context",
             str(default_context),
+            "--greedy",
+            "--max-new",
+            str(AB_OUTPUT_TOKENS),
         ]
     if engine == "glimmer":
+        if prompt_file == PROMPT_PLACEHOLDER:
+            prompt = "<PROMPT_TEXT>"
+        else:
+            try:
+                # Glimmer takes a literal argv value, not a path. Bound it
+                # below Linux's per-argument limit; preserve CRLF and newlines.
+                with Path(prompt_file).open("rb") as fh:
+                    raw = fh.read(120_001)
+                if not raw.strip() or len(raw) > 120_000 or b"\0" in raw:
+                    raise ValueError("use nonempty UTF-8 text up to 120,000 bytes without NUL")
+                prompt = raw.decode("utf-8")
+            except (OSError, ValueError) as exc:
+                raise InvariantViolationError("BAD_GLIMMER_PROMPT", f"{prompt_file}: {exc}") from exc
         cmd = [
             glimmer_bin,
+            "--run-gpu",
             "--model",
             glimmer_model,
-            "--drafter",
+            "--dflash-model",
             glimmer_drafter,
             "--prompt",
-            prompt_file,
+            prompt,
             "--ctx",
             str(default_context),
+            "--max-tokens",
+            str(AB_OUTPUT_TOKENS),
         ]
         if include_lora:
             cmd.extend(["--lora", glimmer_lora])
@@ -692,7 +718,7 @@ def build_plan(
     engine: str = "all",
     base_env: Mapping[str, str] | None = None,
     swift_bin: str = "build-rx7800xt-fast/strata",
-    glimmer_bin: str = "build-rx7800xt-fast/strata-glimmer",
+    glimmer_bin: str = "build-glimmer-ninja/strata-glimmer",
     swift_model: str = "<SWIFT_GGUF>",
     glimmer_model: str = "<GLIMMER_GGUF>",
     glimmer_drafter: str = "<DFLASH2_GGUF>",
@@ -749,6 +775,7 @@ def build_plan(
                 candidate_env={k: cand_env[k] for k in toggle_keys},
                 control_cmd=list(cmd),
                 candidate_cmd=list(cmd),
+                argv_sha256=hashlib.sha256(json.dumps(cmd, separators=(",", ":")).encode()).hexdigest(),
             )
         )
     return results
@@ -759,7 +786,7 @@ def build_cumulative_pairs(
     engine: str = "all",
     base_env: Mapping[str, str] | None = None,
     swift_bin: str = "build-rx7800xt-fast/strata",
-    glimmer_bin: str = "build-rx7800xt-fast/strata-glimmer",
+    glimmer_bin: str = "build-glimmer-ninja/strata-glimmer",
     swift_model: str = "<SWIFT_GGUF>",
     glimmer_model: str = "<GLIMMER_GGUF>",
     glimmer_drafter: str = "<DFLASH2_GGUF>",
@@ -860,55 +887,100 @@ def apply_measurements(
     plan: Sequence[ArmPlanResult],
     measurements: Mapping[str, Mapping[str, Any]],
 ) -> list[ArmPlanResult]:
-    """Attach real measured values and auto-compute deltas against ledger baselines."""
-    for item in plan:
-        meas = measurements.get(item.arm_id)
-        if meas is None:
-            continue
-        c_tps = meas.get("control_tok_s")
-        n_tps = meas.get("candidate_tok_s")
-        c_ms = meas.get("control_ms")
-        n_ms = meas.get("candidate_ms")
-        item.control_tok_s = float(c_tps) if c_tps is not None else None
-        item.candidate_tok_s = float(n_tps) if n_tps is not None else None
-        item.control_ms = float(c_ms) if c_ms is not None else None
-        item.candidate_ms = float(n_ms) if n_ms is not None else None
+    """Import a same-workload pair; a planned arm is not a passing arm."""
+    def fail(arm: str, reason: str) -> None:
+        raise InvariantViolationError("INCOMPLETE_MEASUREMENT", f"{arm}: {reason}")
 
-        if "swap_before" in meas and "swap_after" in meas:
-            sb = tuple(int(x) for x in meas["swap_before"])
-            sa = tuple(int(x) for x in meas["swap_after"])
-            delta = check_swap_delta((sb[0], sb[1]), (sa[0], sa[1]))
-            item.swap_delta = [delta[0], delta[1]]
+    if not isinstance(measurements, dict) or not measurements:
+        fail("input", "expected a nonempty object keyed by arm ID")
+    by_id = {item.arm_id: item for item in plan}
+    hashes: dict[str, str] = {}
+    for arm, meas in measurements.items():
+        if arm not in by_id:
+            fail(arm, "unknown or unselected arm")
+        item = by_id[arm]
+        if not isinstance(meas, dict):
+            fail(arm, "expected a receipt object")
 
-        if "scr_max_bytes" in meas and meas["scr_max_bytes"] is not None:
-            scr = int(meas["scr_max_bytes"])
-            if scr > 0:
-                raise InvariantViolationError(
-                    "SCR_AUDIT_FAILED",
-                    f"Arm '{item.arm_id}' reported SCR={scr} B (> 0).",
-                )
-            item.scr_max_bytes = scr
+        def number(key: str) -> float:
+            v = meas.get(key)
+            try:
+                v = float(v) if type(v) in (int, float) else 0.0
+            except OverflowError:
+                v = 0.0
+            if not math.isfinite(v) or v <= 0:
+                fail(arm, f"{key} must be positive and finite")
+            return v
 
-        if "control_token_ids" in meas and "candidate_token_ids" in meas:
-            item.control_token_hash = hash_token_ids(meas["control_token_ids"])
-            item.candidate_token_hash = hash_token_ids(meas["candidate_token_ids"])
-            item.token_parity_ok = verify_token_hash_parity(
-                item.control_token_hash,
-                item.candidate_token_hash,
-                item.arm_id,
-            )
+        c_tps, n_tps = number("control_tok_s"), number("candidate_tok_s")
+        for side in ("control", "candidate"):
+            if type(meas.get(f"{side}_exit_code")) is not int or meas[f"{side}_exit_code"] != 0:
+                fail(arm, f"{side} did not record a successful exit")
+            if meas.get(f"{side}_argv_sha256") != item.argv_sha256:
+                fail(arm, f"{side} argv differs from the planned workload")
+        has_ms = "control_ms" in meas or "candidate_ms" in meas
+        c_ms, n_ms = (number("control_ms"), number("candidate_ms")) if has_ms else (None, None)
+        for key in ("control_token_ids", "candidate_token_ids"):
+            ids = meas.get(key)
+            if (not isinstance(ids, list) or len(ids) != AB_OUTPUT_TOKENS
+                    or any(type(x) is not int or not 0 <= x <= 2147483647 for x in ids)):
+                fail(arm, f"{key} must contain all {AB_OUTPUT_TOKENS} generated token IDs")
+        ctrl_hash, cand_hash = (hash_token_ids(meas[k]) for k in ("control_token_ids", "candidate_token_ids"))
+        verify_token_hash_parity(ctrl_hash, cand_hash, arm)
 
-        base_d = compute_delta(
-            item.baseline_tok_s,
-            item.candidate_tok_s,
-            item.baseline_ms,
-            item.candidate_ms,
-        )
+        for key in ("swap_before", "swap_after"):
+            ns = meas.get(key)
+            if not isinstance(ns, list) or len(ns) != 2 or any(type(x) is not int or x < 0 for x in ns):
+                fail(arm, f"{key} needs nonnegative pswpin/pswpout counters")
+        swap = check_swap_delta(tuple(meas["swap_before"]), tuple(meas["swap_after"]))
+        for key in ("swap_used_kib_before", "swap_used_kib_after"):
+            if type(meas.get(key)) is not int or meas[key] != 0:
+                fail(arm, f"{key} must be observed zero")
+        if (type(meas.get("scr_max_bytes")) is not int or meas["scr_max_bytes"] != 0
+                or type(meas.get("scr_kernels_checked")) is not int or meas["scr_kernels_checked"] <= 0):
+            fail(arm, "scratch audit must cover at least one kernel and report SCR=0")
+
+        cmd = item.control_cmd
+        for flag in ("--native", "--model", "--dflash-model"):
+            if flag in cmd and not Path(cmd[cmd.index(flag) + 1]).is_file():
+                fail(arm, f"{flag} must identify the existing measurement file")
+        try:
+            if cmd[0] not in hashes:
+                with Path(cmd[0]).open("rb") as fh:
+                    hashes[cmd[0]] = hashlib.file_digest(fh, "sha256").hexdigest()
+            if item.engine == "swift":
+                prompt_file = cmd[cmd.index("--tokens-file") + 1]
+                if prompt_file == PROMPT_PLACEHOLDER:
+                    fail(arm, "provide the actual Swift token file")
+                with Path(prompt_file).open("rb") as fh:
+                    prompt_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+            else:
+                prompt_text = cmd[cmd.index("--prompt") + 1]
+                if prompt_text == "<PROMPT_TEXT>":
+                    fail(arm, "provide the actual Glimmer prompt file")
+                prompt_sha = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+        except OSError as exc:
+            fail(arm, f"cannot read planned input or binary: {exc}")
+        for key in ("control_binary_sha256", "candidate_binary_sha256", "scr_binary_sha256"):
+            if meas.get(key) != hashes[cmd[0]]:
+                fail(arm, f"{key} does not match the selected binary")
+        for key in ("control_prompt_sha256", "candidate_prompt_sha256"):
+            if meas.get(key) != prompt_sha:
+                fail(arm, f"{key} does not match the selected prompt")
+
+        base_d = compute_delta(item.baseline_tok_s, n_tps, item.baseline_ms, n_ms)
+        ctrl_d = compute_delta(c_tps, n_tps)
+        if any(v is not None and not math.isfinite(v) for v in (*base_d.values(), *ctrl_d.values())):
+            fail(arm, "reported metrics overflow the comparison")
+        item.control_tok_s, item.candidate_tok_s = c_tps, n_tps
+        item.control_ms, item.candidate_ms = c_ms, n_ms
+        item.swap_delta = list(swap)
+        item.scr_max_bytes = 0
+        item.control_token_hash, item.candidate_token_hash = ctrl_hash, cand_hash
+        item.token_parity_ok = True
         item.delta_vs_baseline_tok_s = base_d["delta_tok_s"]
         item.delta_vs_baseline_pct = base_d["delta_pct"]
         item.delta_vs_baseline_ms = base_d["delta_ms"]
-
-        ctrl_d = compute_delta(item.control_tok_s, item.candidate_tok_s)
         item.delta_vs_control_tok_s = ctrl_d["delta_tok_s"]
         item.delta_vs_control_pct = ctrl_d["delta_pct"]
         item.status = "PASS"
@@ -926,7 +998,7 @@ def render_markdown_ledger(report: Mapping[str, Any]) -> str:
         "- Locked invariants: `STRATA_KV_FP8=0`, `STRATA_HC_Q8=0`, `GPU_MAX_HW_QUEUES` unset, `SWAP_DELTA=(0,0)`, bit-exact token SHA-256, `SCR=0`",
         f"- ROCm 10.2 ASM verify: `{ROCM102_ASM_VERIFY_TOOL} --rocm-compile`",
         "",
-        "| Arm | Engine | Source | Env Toggle(s) (0=kill/1=ON) | Baseline (tok/s, ms) | Status | Control tok/s | Candidate tok/s | Δ vs Baseline | SWAP_DELTA | SCR (B) | Token Parity |",
+        "| Arm | Engine | Source | Env Toggle(s) (0=kill/1=ON) | Baseline (tok/s, ms) | Status | Control tok/s | Candidate tok/s | Paired Δ vs OFF | SWAP_DELTA | SCR (B) | Token Parity |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for arm in report.get("arms", []):
@@ -943,8 +1015,8 @@ def render_markdown_ledger(report: Mapping[str, Any]) -> str:
         base_str = f"{arm['baseline_tok_s']:.2f}{b_ms} ({arm['baseline_label']})"
         c_tps = f"{arm['control_tok_s']:.2f}" if arm.get("control_tok_s") is not None else "UNMEASURED"
         n_tps = f"{arm['candidate_tok_s']:.2f}" if arm.get("candidate_tok_s") is not None else "UNMEASURED"
-        if arm.get("delta_vs_baseline_tok_s") is not None and arm.get("delta_vs_baseline_pct") is not None:
-            d_str = f"{arm['delta_vs_baseline_tok_s']:+.2f} ({arm['delta_vs_baseline_pct']:+.2f}%)"
+        if arm.get("delta_vs_control_tok_s") is not None and arm.get("delta_vs_control_pct") is not None:
+            d_str = f"{arm['delta_vs_control_tok_s']:+.2f} ({arm['delta_vs_control_pct']:+.2f}%)"
         else:
             d_str = "PENDING"
         swap = f"({arm['swap_delta'][0]},{arm['swap_delta'][1]})" if arm.get("swap_delta") is not None else "PENDING"
@@ -1179,7 +1251,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--vmstat-path", type=str, default="/proc/vmstat")
     parser.add_argument("--swift-bin", type=str, default="build-rx7800xt-fast/strata")
-    parser.add_argument("--glimmer-bin", type=str, default="build-rx7800xt-fast/strata-glimmer")
+    parser.add_argument("--glimmer-bin", type=str, default="build-glimmer-ninja/strata-glimmer")
     parser.add_argument("--swift-model", type=str, default="<SWIFT_GGUF>")
     parser.add_argument("--glimmer-model", type=str, default="<GLIMMER_GGUF>")
     parser.add_argument("--glimmer-drafter", type=str, default="<DFLASH2_GGUF>")
@@ -1217,6 +1289,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             return 0 if report["ok"] else 1
 
+        if args.engine.strip().lower() == "all" and args.prompt_file != PROMPT_PLACEHOLDER:
+            raise InvariantViolationError("SELECT_ONE_ENGINE", "Plan one engine at a time for real prompts: Swift IDs and Glimmer text are different inputs.")
         plan = build_plan(
             engine=args.engine,
             base_env=os.environ,
@@ -1242,7 +1316,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         ablation = build_ablation_matrix(engine=args.engine, base_env=os.environ)
 
         if args.measurements_json:
-            meas_data = json.loads(Path(args.measurements_json).read_text(encoding="utf-8"))
+            try:
+                meas_data = json.loads(Path(args.measurements_json).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise InvariantViolationError("BAD_MEASUREMENT_JSON", str(exc)) from exc
             apply_measurements(plan, meas_data)
 
         scr_result: ScrAuditResult | None = None
@@ -1250,7 +1327,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             scr_result = run_llvm_readelf_scr_audit(args.audit_elf)
             if not scr_result.ok:
                 raise InvariantViolationError("SCR_AUDIT_FAILED", scr_result.error or "SCR audit failed.")
-            for item in plan:
+            audited = Path(args.audit_elf).resolve()
+            matched = [item for item in plan if Path(item.control_cmd[0]).resolve() == audited]
+            if not matched:
+                raise InvariantViolationError("SCR_BINARY_MISMATCH", "The audit ELF does not match any planned binary.")
+            for item in matched:
                 item.scr_max_bytes = scr_result.max_scratch_bytes
 
         asm_result: AsmDisasmAuditResult | None = None

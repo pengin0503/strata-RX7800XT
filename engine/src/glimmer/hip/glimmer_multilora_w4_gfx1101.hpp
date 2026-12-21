@@ -57,8 +57,7 @@ static_assert(kLdsIntermMaxBytes == 16384U, "LDS intermediate budget must be 16 
 }
 
 [[nodiscard]] inline bool glimmer_multilora_w4_enabled() noexcept {
-  static const bool s_enabled = parse_multilora_w4_env(std::getenv("STRATA_GLIMMER_MULTILORA_W4"));
-  return s_enabled;
+  return parse_multilora_w4_env(std::getenv("STRATA_GLIMMER_MULTILORA_W4"));
 }
 
 // ============================================================================

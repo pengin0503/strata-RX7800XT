@@ -1,0 +1,558 @@
+#pragma once
+// ============================================================================
+// Muse Glimmer 1.5 30B — OpenAI-Compatible SSE & Stop-Sequence Utilities
+// Pure C++20 header-only helpers (zero HIP / external dependencies, CPU-testable).
+//
+// Provides:
+//   1. Top-level JSON helpers + OpenAI `stop` parser (string or string[<=4])
+//      and `stream_options.include_usage` parser.
+//   2. StreamingStopMatcher: incremental stop-string matcher that holds back at
+//      most (max_stop_len - 1) trailing bytes on ASCII (plus any incomplete
+//      trailing UTF-8 codepoint sequence) so stop tokens never leak into SSE
+//      deltas.
+//   3. StreamMetrics + OpenAI SSE final-chunk formatter emitting `timings`
+//      (always) and `usage` (when `include_usage` is requested).
+// ============================================================================
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <iomanip>
+#include <locale>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace strata::glimmer::serve_sse {
+
+inline double finite_or_zero(double v) noexcept {
+  return std::isfinite(v) ? v : 0.0;
+}
+
+inline void append_utf8_codepoint(std::string& out, uint32_t cp) {
+  if (cp <= 0x7FU) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7FFU) {
+    out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  } else if (cp <= 0xFFFFU) {
+    out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  } else {
+    out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+    out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  }
+}
+
+// Replaces invalid or truncated UTF-8 byte sequences with U+FFFD (EF BF BD).
+inline std::string utf8_sanitize(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  size_t i = 0U;
+  while (i < s.size()) {
+    const unsigned char c0 = static_cast<unsigned char>(s[i]);
+    if (c0 < 0x80U) {
+      out.push_back(static_cast<char>(c0));
+      ++i;
+      continue;
+    }
+    if (c0 >= 0xC2U && c0 <= 0xDFU && i + 2U <= s.size()) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1U]);
+      if ((c1 & 0xC0U) == 0x80U) {
+        out.append(s.data() + i, 2U);
+        i += 2U;
+        continue;
+      }
+    } else if (c0 >= 0xE0U && c0 <= 0xEFU && i + 3U <= s.size()) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1U]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2U]);
+      const bool valid_lead = (c0 != 0xE0U || c1 >= 0xA0U) && (c0 != 0xEDU || c1 < 0xA0U);
+      if (valid_lead && (c1 & 0xC0U) == 0x80U && (c2 & 0xC0U) == 0x80U) {
+        out.append(s.data() + i, 3U);
+        i += 3U;
+        continue;
+      }
+    } else if (c0 >= 0xF0U && c0 <= 0xF4U && i + 4U <= s.size()) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1U]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2U]);
+      const unsigned char c3 = static_cast<unsigned char>(s[i + 3U]);
+      const bool valid_lead = (c0 != 0xF0U || c1 >= 0x90U) && (c0 != 0xF4U || c1 < 0x90U);
+      if (valid_lead && (c1 & 0xC0U) == 0x80U && (c2 & 0xC0U) == 0x80U &&
+          (c3 & 0xC0U) == 0x80U) {
+        out.append(s.data() + i, 4U);
+        i += 4U;
+        continue;
+      }
+    }
+    out += "\xEF\xBF\xBD";
+    ++i;
+  }
+  return out;
+}
+
+inline std::string json_escape(std::string_view s) {
+  const std::string clean = utf8_sanitize(s);
+  std::string out;
+  out.reserve(clean.size() + 16U);
+  for (unsigned char ch : clean) {
+    switch (ch) {
+      case '"':  out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (ch < 0x20U) {
+          static constexpr char kHex[] = "0123456789abcdef";
+          out += "\\u00";
+          out.push_back(kHex[(ch >> 4U) & 0x0FU]);
+          out.push_back(kHex[ch & 0x0FU]);
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+inline bool is_json_ws(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+inline bool match_json_literal(
+    std::string_view s, size_t pos, std::string_view lit) noexcept {
+  if (pos + lit.size() > s.size()) return false;
+  if (s.compare(pos, lit.size(), lit) != 0) return false;
+  const size_t end = pos + lit.size();
+  return end == s.size() || is_json_ws(s[end]) ||
+         s[end] == ',' || s[end] == '}' || s[end] == ']';
+}
+
+inline bool parse_hex4(std::string_view src, size_t& pos, uint32_t& out) noexcept {
+  if (pos + 4U > src.size()) return false;
+  uint32_t val = 0U;
+  for (int k = 0; k < 4; ++k) {
+    const char h = src[pos++];
+    val <<= 4U;
+    if (h >= '0' && h <= '9') val |= static_cast<uint32_t>(h - '0');
+    else if (h >= 'a' && h <= 'f') val |= static_cast<uint32_t>(10 + h - 'a');
+    else if (h >= 'A' && h <= 'F') val |= static_cast<uint32_t>(10 + h - 'A');
+    else return false;
+  }
+  out = val;
+  return true;
+}
+
+inline bool parse_json_string(std::string_view src, size_t& pos, std::string& out) {
+  if (pos >= src.size() || src[pos] != '"') return false;
+  ++pos;
+  out.clear();
+  while (pos < src.size()) {
+    const char c = src[pos++];
+    if (c == '"') return true;
+    if (c == '\\') {
+      if (pos >= src.size()) return false;
+      const char e = src[pos++];
+      switch (e) {
+        case '"':
+        case '\\':
+        case '/':
+          out.push_back(e);
+          break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'u': {
+          uint32_t cp = 0U;
+          if (!parse_hex4(src, pos, cp)) return false;
+          if (cp >= 0xD800U && cp <= 0xDBFFU) {
+            // High surrogate must be followed by \uXXXX low surrogate.
+            if (pos + 2U > src.size() || src[pos] != '\\' || src[pos + 1U] != 'u') {
+              return false;
+            }
+            pos += 2U;
+            uint32_t lo = 0U;
+            if (!parse_hex4(src, pos, lo) || lo < 0xDC00U || lo > 0xDFFFU) {
+              return false;
+            }
+            cp = 0x10000U + (((cp - 0xD800U) << 10U) | (lo - 0xDC00U));
+          } else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
+            // Reject lone low surrogate.
+            return false;
+          }
+          append_utf8_codepoint(out, cp);
+          break;
+        }
+        default:
+          out.push_back(e);
+          break;
+      }
+    } else {
+      out.push_back(c);
+    }
+  }
+  return false;
+}
+
+// Finds the value start offset for a key at depth 1 inside a JSON object.
+// Ignores keys nested inside sub-objects, arrays, or string literals.
+inline size_t find_top_level_key(std::string_view json, std::string_view key) {
+  int obj_depth = 0;
+  int arr_depth = 0;
+  size_t i = 0;
+  std::string parsed_key;
+  while (i < json.size()) {
+    const char c = json[i];
+    if (c == '"') {
+      if (obj_depth == 1 && arr_depth == 0) {
+        size_t pos = i;
+        if (!parse_json_string(json, pos, parsed_key)) return std::string_view::npos;
+        while (pos < json.size() && is_json_ws(json[pos])) ++pos;
+        if (pos < json.size() && json[pos] == ':') {
+          ++pos;
+          while (pos < json.size() && is_json_ws(json[pos])) ++pos;
+          if (parsed_key == key) return pos;
+          i = pos;
+          continue;
+        }
+        i = pos;
+        continue;
+      }
+      // Skip string literal at any other depth
+      ++i;
+      while (i < json.size()) {
+        if (json[i] == '\\') {
+          i += 2U;
+          continue;
+        }
+        if (json[i] == '"') {
+          ++i;
+          break;
+        }
+        ++i;
+      }
+      continue;
+    }
+    if (c == '{') ++obj_depth;
+    else if (c == '}') --obj_depth;
+    else if (c == '[') ++arr_depth;
+    else if (c == ']') --arr_depth;
+    ++i;
+  }
+  return std::string_view::npos;
+}
+
+struct StopSequenceConfig {
+  static constexpr size_t kMaxStopStrings = 4U;
+  std::vector<std::string> sequences;
+
+  [[nodiscard]] bool empty() const noexcept { return sequences.empty(); }
+};
+
+// Parses OpenAI `"stop": "..."` or `"stop": ["...", "..."]` (up to 4 unique strings).
+// Absent or `null` leaves `out.sequences` empty and returns true.
+inline bool parse_openai_stop_sequences(std::string_view json_body, StopSequenceConfig& out) {
+  out.sequences.clear();
+  size_t p = find_top_level_key(json_body, "stop");
+  if (p == std::string_view::npos) return true;
+  if (p >= json_body.size()) return false;
+
+  if (match_json_literal(json_body, p, "null")) return true;
+
+  if (json_body[p] == '"') {
+    std::string s;
+    if (!parse_json_string(json_body, p, s)) return false;
+    if (!s.empty()) out.sequences.push_back(std::move(s));
+    return true;
+  }
+
+  if (json_body[p] == '[') {
+    ++p;
+    while (p < json_body.size()) {
+      while (p < json_body.size() && is_json_ws(json_body[p])) ++p;
+      if (p >= json_body.size()) return false;
+      if (json_body[p] == ']') return true;
+      if (json_body[p] != '"') return false;
+      std::string s;
+      if (!parse_json_string(json_body, p, s)) return false;
+      if (!s.empty() &&
+          std::find(out.sequences.begin(), out.sequences.end(), s) == out.sequences.end()) {
+        if (out.sequences.size() >= StopSequenceConfig::kMaxStopStrings) {
+          return false;  // Reject >4 unique stop strings (matches OpenAI 400).
+        }
+        out.sequences.push_back(std::move(s));
+      }
+      while (p < json_body.size() && is_json_ws(json_body[p])) ++p;
+      if (p >= json_body.size()) return false;
+      if (json_body[p] == ',') {
+        ++p;
+        continue;
+      }
+      if (json_body[p] == ']') return true;
+      return false;
+    }
+    return false;
+  }
+
+  return false;
+}
+
+// Parses OpenAI `"stream_options": {"include_usage": true|false}`.
+inline bool parse_openai_include_usage(std::string_view json_body) {
+  size_t p = find_top_level_key(json_body, "stream_options");
+  if (p == std::string_view::npos || p >= json_body.size() || json_body[p] != '{') {
+    return false;
+  }
+  const size_t obj_start = p;
+  int depth = 0;
+  bool in_str = false;
+  for (; p < json_body.size(); ++p) {
+    const char c = json_body[p];
+    if (in_str) {
+      if (c == '\\') ++p;
+      else if (c == '"') in_str = false;
+    } else {
+      if (c == '"') in_str = true;
+      else if (c == '{') ++depth;
+      else if (c == '}') {
+        --depth;
+        if (depth == 0) break;
+      }
+    }
+  }
+  if (p >= json_body.size()) return false;
+  const std::string_view sub = json_body.substr(obj_start, p - obj_start + 1U);
+  const size_t up = find_top_level_key(sub, "include_usage");
+  if (up == std::string_view::npos) return false;
+  return match_json_literal(sub, up, "true");
+}
+
+// Returns the largest prefix length of `s` that does not end mid-UTF-8 codepoint.
+inline size_t utf8_safe_prefix_len(std::string_view s) noexcept {
+  size_t safe_end = s.size();
+  size_t scan = s.size();
+  size_t trail = 0U;
+  while (trail < 4U && scan > 0U) {
+    const unsigned char c = static_cast<unsigned char>(s[scan - 1U]);
+    if ((c & 0x80U) == 0U) break;  // ASCII byte
+    if ((c & 0xC0U) == 0xC0U) {    // Potential UTF-8 leading byte
+      size_t need = 0U;
+      if (c >= 0xC2U && c <= 0xDFU) need = 2U;
+      else if (c >= 0xE0U && c <= 0xEFU) need = 3U;
+      else if (c >= 0xF0U && c <= 0xF4U) need = 4U;
+      else break;  // Invalid lead byte (0xC0, 0xC1, 0xF5-0xFF); do not hold back
+      if (trail + 1U < need) safe_end = scan - 1U;
+      break;
+    }
+    ++trail;
+    --scan;
+  }
+  return safe_end;
+}
+
+// Incremental stop-string matcher buffering at most (max_stop_len - 1) trailing
+// bytes (plus any incomplete UTF-8 lead/continuation tail) so stop strings never
+// leak into streamed SSE deltas.
+class StreamingStopMatcher {
+ public:
+  struct StepResult {
+    std::string emit;
+    bool stopped = false;
+    std::string matched_stop;
+  };
+
+  explicit StreamingStopMatcher(const StopSequenceConfig& cfg = {}) {
+    stops_.reserve(std::min(cfg.sequences.size(), StopSequenceConfig::kMaxStopStrings));
+    for (const auto& s : cfg.sequences) {
+      if (s.empty()) continue;
+      if (std::find(stops_.begin(), stops_.end(), s) != stops_.end()) continue;
+      if (stops_.size() >= StopSequenceConfig::kMaxStopStrings) break;
+      stops_.push_back(s);
+      max_len_ = std::max(max_len_, s.size());
+    }
+  }
+
+  [[nodiscard]] size_t max_holdback() const noexcept {
+    return (max_len_ > 1U) ? (max_len_ - 1U) : 0U;
+  }
+
+  [[nodiscard]] bool stopped() const noexcept { return stopped_; }
+  [[nodiscard]] const std::string& matched_stop() const noexcept { return matched_stop_; }
+  [[nodiscard]] size_t buffered_bytes() const noexcept { return pending_.size(); }
+
+  StepResult push(std::string_view delta) {
+    StepResult res;
+    if (stopped_) {
+      res.stopped = true;
+      res.matched_stop = matched_stop_;
+      return res;
+    }
+
+    pending_.append(delta);
+
+    if (!stops_.empty()) {
+      size_t best_pos = std::string::npos;
+      size_t best_len = 0U;
+      const std::string* best_seq = nullptr;
+
+      for (const auto& seq : stops_) {
+        const size_t pos = pending_.find(seq);
+        if (pos == std::string::npos) continue;
+        if (pos < best_pos || (pos == best_pos && seq.size() > best_len)) {
+          best_pos = pos;
+          best_len = seq.size();
+          best_seq = &seq;
+        }
+      }
+
+      if (best_pos != std::string::npos && best_seq != nullptr) {
+        res.emit = pending_.substr(0U, best_pos);
+        pending_.clear();
+        stopped_ = true;
+        matched_stop_ = *best_seq;
+        res.stopped = true;
+        res.matched_stop = matched_stop_;
+        return res;
+      }
+    }
+
+    const size_t hold = max_holdback();
+    if (pending_.size() <= hold) return res;
+
+    const size_t candidate_end = pending_.size() - hold;
+    const size_t safe_end = utf8_safe_prefix_len(
+        std::string_view(pending_.data(), candidate_end));
+    if (safe_end == 0U) return res;
+
+    res.emit = pending_.substr(0U, safe_end);
+    pending_.erase(0U, safe_end);
+    return res;
+  }
+
+  std::string flush() {
+    if (stopped_) {
+      pending_.clear();
+      return {};
+    }
+    std::string tail = utf8_sanitize(pending_);
+    pending_.clear();
+    return tail;
+  }
+
+ private:
+  std::vector<std::string> stops_;
+  size_t max_len_ = 0U;
+  std::string pending_;
+  bool stopped_ = false;
+  std::string matched_stop_;
+};
+
+struct StreamMetrics {
+  size_t prompt_tokens = 0U;
+  size_t completion_tokens = 0U;
+  size_t cached_tokens = 0U;
+  double prefill_ms = 0.0;
+  double decode_ms = 0.0;
+  double df2_avg_accept = 0.0;
+
+  [[nodiscard]] size_t total_tokens() const noexcept {
+    return prompt_tokens + completion_tokens;
+  }
+
+  [[nodiscard]] double tok_per_s() const noexcept {
+    if (!std::isfinite(decode_ms) || decode_ms <= 0.0) return 0.0;
+    return finite_or_zero((static_cast<double>(completion_tokens) * 1000.0) / decode_ms);
+  }
+};
+
+inline std::string format_timings_json(const StreamMetrics& m) {
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << std::fixed << std::setprecision(2)
+      << "{\"cached_tokens\":" << m.cached_tokens
+      << ",\"prefill_ms\":" << finite_or_zero(m.prefill_ms)
+      << ",\"decode_ms\":" << finite_or_zero(m.decode_ms)
+      << ",\"tok_per_s\":" << m.tok_per_s()
+      << ",\"df2_avg_accept\":" << finite_or_zero(m.df2_avg_accept)
+      << "}";
+  return oss.str();
+}
+
+inline std::string format_usage_json(const StreamMetrics& m) {
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << "{\"prompt_tokens\":" << m.prompt_tokens
+      << ",\"completion_tokens\":" << m.completion_tokens
+      << ",\"total_tokens\":" << m.total_tokens()
+      << ",\"prompt_tokens_details\":{\"cached_tokens\":" << m.cached_tokens << "}}";
+  return oss.str();
+}
+
+inline std::string format_sse_delta_chunk(
+    std::string_view cid,
+    std::string_view model,
+    std::string_view delta) {
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << "data: {\"id\":\"" << json_escape(cid)
+      << "\",\"object\":\"chat.completion.chunk\""
+      << ",\"model\":\"" << json_escape(model) << "\""
+      << ",\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
+      << json_escape(delta) << "\"},\"finish_reason\":null}]}\n\n";
+  return oss.str();
+}
+
+inline std::string format_sse_final_chunk(
+    std::string_view cid,
+    std::string_view model,
+    std::string_view finish_reason,
+    const StreamMetrics& m,
+    bool include_usage,
+    bool append_done = true) {
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << "data: {\"id\":\"" << json_escape(cid)
+      << "\",\"object\":\"chat.completion.chunk\""
+      << ",\"model\":\"" << json_escape(model) << "\""
+      << ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
+      << json_escape(finish_reason) << "\"}]";
+  if (include_usage) {
+    oss << ",\"usage\":" << format_usage_json(m);
+  }
+  oss << ",\"timings\":" << format_timings_json(m) << "}\n\n";
+  if (append_done) {
+    oss << "data: [DONE]\n\n";
+  }
+  return oss.str();
+}
+
+inline std::string format_non_stream_completion(
+    std::string_view cid,
+    std::string_view model,
+    std::string_view content,
+    std::string_view finish_reason,
+    const StreamMetrics& m) {
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << "{\"id\":\"" << json_escape(cid)
+      << "\",\"object\":\"chat.completion\""
+      << ",\"model\":\"" << json_escape(model) << "\""
+      << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+      << json_escape(content) << "\"},\"finish_reason\":\""
+      << json_escape(finish_reason) << "\"}]"
+      << ",\"usage\":" << format_usage_json(m)
+      << ",\"timings\":" << format_timings_json(m) << "}";
+  return oss.str();
+}
+
+}  // namespace strata::glimmer::serve_sse

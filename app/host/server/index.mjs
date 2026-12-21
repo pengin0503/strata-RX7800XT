@@ -81,6 +81,7 @@ import { createCoreApiRoutes } from './index-routes-core.mjs';
 import { createWorkspaceApiRoutes } from './index-routes-workspace.mjs';
 import { createAgentAndOpenAiRoutes } from './index-routes-agent.mjs';
 import { createRx7800xtRouter } from './rx7800xt/router.mjs';
+import { createDesktopEngineReloadHook, buildEffectiveDesktopOptEnv } from './rx7800xt/desktop-engine-bridge.mjs';
 import { mountLocalRlhfMiddleware } from './local-rlhf-wiring.mjs';
 
 const READ_ONLY_METHODS = new Set(['GET', 'OPTIONS']);
@@ -623,7 +624,30 @@ const { handleAgentApi, openai } = createAgentAndOpenAiRoutes({
   savedChat, chatHelperRow, runTurn, clientName, trialByChat, stopTrial, state,
 });
 
-const handleRx7800xtApi = createRx7800xtRouter({ workspaceRoot: WORKSPACE });
+const rx7800xtReloadHook = createDesktopEngineReloadHook({
+  logger: console,
+  onPresetUpdated: ({ reason, flags }) => {
+    const effectiveEnv = buildEffectiveDesktopOptEnv(process.env, { env: flags });
+    Object.assign(process.env, {
+      STRATA_KV_FP8: effectiveEnv.STRATA_KV_FP8,
+      STRATA_NO_ARENA_THP: effectiveEnv.STRATA_NO_ARENA_THP,
+      STRATA_RX7800XT_AUTO_OPT: effectiveEnv.STRATA_RX7800XT_AUTO_OPT,
+    });
+    hub.send('rx7800xt-preset-updated', { reason, effectiveEnv });
+  },
+  getActiveRuntime: () => {
+    const ready = native.readyInstances();
+    if (!ready.length) return null;
+    const preferredId = native.defaultInstanceId();
+    return ready.find(i => i.id === preferredId) ?? ready[0];
+  },
+  restartRuntime: async ({ active }) => {
+    if (!active?.id) return;
+    await native.unload(active.id);
+    await native.operation('load', active.loadArgs ?? { model: active.model });
+  },
+});
+const handleRx7800xtApi = createRx7800xtRouter({ workspaceRoot: WORKSPACE, engineReloadHook: rx7800xtReloadHook });
 const localRlhf = mountLocalRlhfMiddleware({ dataDir: store.DATA_DIR });
 
 async function api(req, res, path, method, url) {

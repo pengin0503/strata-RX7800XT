@@ -1517,3 +1517,198 @@ export function buildDesktopMixRuntimeConfig({
     summaryBadgeJa: `${preset.labelJa} | KV:${budget.kvFormat.toUpperCase()} | 思考:${targetThink === 0 ? '上限なし' : targetThink} | Temp:${targetTemp.toFixed(2)} | Chunk:${budget.prefillChunk}${loraBadge} | MIX-S予測`,
   };
 }
+
+// Track 11: Curated 1-click RX 7800 XT (gfx1101, 16GB VRAM) optimized model presets.
+// Aligned with configs/qwen4_35b_rx7800xt_16gb.json and docs/QWEN4_35B_RX7800XT_16GB_RECIPE.md.
+export const RX7800XT_OPTIMIZED_PRESETS = Object.freeze({
+  qwen4_35b_k5v4_262k: Object.freeze({
+    id: "qwen4_35b_k5v4_262k",
+    labelJa: "Qwen4-35B-A3B 262K 推奨",
+    labelEn: "Qwen4-35B-A3B 262K Recommended",
+    family: "qwen4",
+    badgeJa: "おすすめ・普段使い",
+    kvFormat: "k5v4",
+    kvFallback: "k8v4",
+    maxContext: 262144,
+    pleIo: "direct",
+    pleIoFallback: "auto",
+    maxRunningShallow: 8,
+    maxRunningDeep64k: 4,
+    maxRunningUltra: 1,
+    drafter: "hybrid-dmtp",
+    visionMode: "cpu",
+    vramReserveMib: 512,
+    vramReserveMibWin11: 1280,
+    singleStreamOnly: false,
+    recommendedForJa: "チャット・コーディング・長文読解（最大262K）",
+    descriptionJa:
+      "RX 7800 XT 16GBの標準推奨構成。k5v4 KVキャッシュ（262Kで約1.52 GiB）とNVMeダイレクトPLE（--ple-io direct）、CPU Vision（0.00 GiB VRAM）により、ホットExpert帯域を守りながら快適に動作します。",
+  }),
+  muse_glimmer_15_30b_dflash2_256k: Object.freeze({
+    id: "muse_glimmer_15_30b_dflash2_256k",
+    labelJa: "Muse Glimmer 1.5 30B DFlash-2 256K",
+    labelEn: "Muse Glimmer 1.5 30B DFlash-2 256K",
+    family: "muse-glimmer",
+    badgeJa: "高速ドラフト・256K",
+    kvFormat: "q8_0",
+    kvFallback: "k8v4",
+    maxContext: 262144,
+    pleIo: "auto",
+    pleIoFallback: "none",
+    maxRunningShallow: 4,
+    maxRunningDeep64k: 2,
+    maxRunningUltra: 1,
+    drafter: "dflash2",
+    visionMode: "cpu",
+    vramReserveMib: 512,
+    vramReserveMibWin11: 1280,
+    singleStreamOnly: false,
+    recommendedForJa: "高速応答・創作・マルチターン対話（256K）",
+    descriptionJa:
+      "Muse Glimmer 1.5 30B向けの256K最適化構成。q8_0 KVキャッシュとDFlash-2投機デコード、CPU Vision（0.00 GiB VRAM）で安定性と応答速度を両立します。",
+  }),
+  qwen4_35b_k5v4_512k_single: Object.freeze({
+    id: "qwen4_35b_k5v4_512k_single",
+    labelJa: "Qwen4-35B-A3B 512K 単一ストリーム",
+    labelEn: "Qwen4-35B-A3B 512K Single-Stream",
+    family: "qwen4",
+    badgeJa: "超長文・1セッション専用",
+    kvFormat: "k5v4",
+    kvFallback: "k8v4",
+    maxContext: 524288,
+    pleIo: "direct",
+    pleIoFallback: "auto",
+    maxRunningShallow: 1,
+    maxRunningDeep64k: 1,
+    maxRunningUltra: 1,
+    drafter: "hybrid-dmtp",
+    visionMode: "cpu",
+    vramReserveMib: 512,
+    vramReserveMibWin11: 1280,
+    singleStreamOnly: true,
+    recommendedForJa: "リポジトリ全体解析・巨大ドキュメント読解（512K）",
+    descriptionJa:
+      "512K超長文を単一ストリームで安全に扱う構成。複数スロットのKV競合を防ぐため同時実行数を1に制限し、k5v4 + --ple-io direct + CPU Vision（0.00 GiB VRAM）でVRAM枯渇を回避します。",
+  }),
+  nemochonk_95b_compact_16gb_hybrid: Object.freeze({
+    id: "nemochonk_95b_compact_16gb_hybrid",
+    labelJa: "NemoChonk-Nano-95B-A7B Compact 16GB ハイブリッド",
+    labelEn: "NemoChonk-Nano-95B-A7B Compact (35.53 GiB) 16 GB Hybrid",
+    family: "nemochonk",
+    badgeJa: "0.2.36・Fast Partial-MTP",
+    kvFormat: "k5v4",
+    kvFallback: "k8v4",
+    maxContext: 131072,
+    pleIo: "auto",
+    pleIoFallback: "none",
+    maxRunningShallow: 2,
+    maxRunningDeep64k: 1,
+    maxRunningUltra: 1,
+    drafter: "dmtp5-partial",
+    visionMode: "cpu",
+    vramReserveMib: 512,
+    vramReserveMibWin11: 1280,
+    singleStreamOnly: false,
+    recommendedForJa: "95B-A7B 16GB Hybrid・マルチモーダル（最大128K）",
+    descriptionJa:
+      "Strata 0.2.36 NemoChonk-Nano-95B-A7B Compact（35.53 GiB）向けの16GBハイブリッド構成。k5v4 KVキャッシュ（128K）、Fast Partial-MTP（--drafter dmtp5-partial）、およびCPU Vision（--vision-mode cpu、VRAM 0.00 GiB）で省VRAM動作を実現します。",
+  }),
+});
+
+function resolveOptimizedPreset(presetId) {
+  const key = typeof presetId === "string" ? presetId.trim() : "";
+  if (!key || !Object.prototype.hasOwnProperty.call(RX7800XT_OPTIMIZED_PRESETS, key)) {
+    throw new RangeError(
+      `Unknown RX 7800 XT optimized preset '${presetId}' (expected one of: ${Object.keys(RX7800XT_OPTIMIZED_PRESETS).join(", ")})`
+    );
+  }
+  return RX7800XT_OPTIMIZED_PRESETS[key];
+}
+
+export function applyOptimizedPreset(currentConfig, presetId) {
+  const preset = resolveOptimizedPreset(presetId);
+  const base =
+    currentConfig && typeof currentConfig === "object" && !Array.isArray(currentConfig)
+      ? currentConfig
+      : {};
+  const isWin11 = base.osProfile === "windows_11_wddm";
+  const vramReserveMib = isWin11 ? preset.vramReserveMibWin11 : preset.vramReserveMib;
+  const prevEnv =
+    base.env && typeof base.env === "object" && !Array.isArray(base.env) ? base.env : {};
+
+  return {
+    ...base,
+    optimizedPresetId: preset.id,
+    kvFormat: preset.kvFormat,
+    maxContext: preset.maxContext,
+    nCtx: preset.maxContext,
+    pleIo: preset.pleIo,
+    maxRunningShallow: preset.maxRunningShallow,
+    maxRunningDeep64k: preset.maxRunningDeep64k,
+    maxRunningUltra: preset.maxRunningUltra,
+    drafter: preset.drafter,
+    ...(preset.visionMode ? { visionMode: preset.visionMode } : {}),
+    vramReserveMib,
+    singleStreamOnly: preset.singleStreamOnly,
+    env: {
+      ...prevEnv,
+      STRATA_NO_ARENA_THP: "1",
+      STRATA_KV_FP8: "0",
+    },
+  };
+}
+
+export function getPresetLaunchArgs(presetId, paths = {}) {
+  const preset = resolveOptimizedPreset(presetId);
+  const opts = paths && typeof paths === "object" && !Array.isArray(paths) ? paths : {};
+  const isWin11 = opts.osProfile === "windows_11_wddm";
+  const vramReserveMib = isWin11 ? preset.vramReserveMibWin11 : preset.vramReserveMib;
+  const visionMode =
+    typeof opts.visionMode === "string" && opts.visionMode.trim()
+      ? opts.visionMode.trim()
+      : preset.visionMode;
+  const args = [];
+
+  if (typeof opts.mixPath === "string" && opts.mixPath.trim()) {
+    args.push("--mix", opts.mixPath.trim());
+  } else if (typeof opts.modelPath === "string" && opts.modelPath.trim()) {
+    const cleanModel = opts.modelPath.trim();
+    args.push(/\.mix$/i.test(cleanModel) ? "--mix" : "--model", cleanModel);
+  }
+
+  if (typeof opts.plePath === "string" && opts.plePath.trim()) {
+    args.push("--ple", opts.plePath.trim());
+  }
+
+  args.push(
+    "--ple-io",
+    preset.pleIo,
+    "--kv",
+    preset.kvFormat,
+    "--max-ctx",
+    String(preset.maxContext),
+    "--vram-reserve-mib",
+    String(vramReserveMib),
+    "--max-running-shallow",
+    String(preset.maxRunningShallow),
+    "--max-running-deep-64k",
+    String(preset.maxRunningDeep64k),
+    "--drafter",
+    preset.drafter
+  );
+
+  if (typeof visionMode === "string" && visionMode.trim()) {
+    args.push("--vision-mode", visionMode.trim());
+  }
+
+  if (Array.isArray(opts.loras) && opts.loras.length > 0) {
+    args.push(...formatDesktopMixCliFlags(opts.loras));
+  }
+
+  if (opts.serve !== false) {
+    args.push("--serve");
+  }
+
+  return args;
+}
+

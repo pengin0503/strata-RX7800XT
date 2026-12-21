@@ -26,6 +26,7 @@ export const KNOWN_KEYS = new Set([
   'elastic', 'elastic_idle_s', 'elastic_mib', 'min_free_vram_mib', 'vram_segment_mib', 'slot_save_path', 'telemetry_read_key', 'batch_telemetry',
   'reasoning_effort', 'inkling_thinking_budget', 'inkling_budget_cap', 'reasoning_close_retry', 'reasoning_loop_recovery', 'repeat_stop_tokens', 'tool_call_recovery', 'codex_compaction_cache',
   'codex_thread_titles', 'expert_profile_save', 'expert_profile_save_every', 'images', 'vision', 'mmproj', 'draft_vocab', 'ui_resource_profile',
+  'nemochonk_dmtp5', 'nemochonk_vision', 'nemochonk_vision_device', 'vision_device', 'vision_mode', 'family', 'nemochonk_plan', 'nemochonk_vision_ram_gib', 'nemochonk_tier', 'conversation_cache_mib',
   'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
 ]);
 
@@ -33,7 +34,7 @@ const NATIVE_FIELD_MAP = new Map(NATIVE_FIELDS.map(f => [f.id, f]));
 const MANAGED_ARGS = new Set(['--host', '--port', '--api-key']);
 const MANAGED_ARG_PREFIXES = [...MANAGED_ARGS].map(f => `${f}=`);
 const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'reasoning_loop_recovery', 'inkling_budget_cap']);
-const NUMBERS = { port: [1, 65535], max_queue: [0, 4096], queue_timeout: [0.1, 600], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7] };
+const NUMBERS = { port: [1, 65535], max_queue: [0, 4096], queue_timeout: [0.1, 600], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7], conversation_cache_mib: [0, 1e7] };
 const REASONING = ['low', 'medium', 'high', 'none', 'off'];
 const HY4_REASONING = ['none', 'off', 'high', 'max'];
 // The hand-edited file additionally accepts llama.cpp aliases and unsigned 32-bit seeds.
@@ -216,7 +217,19 @@ function validateRunConfig(text, opts) {
       if (typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, `"${key}" must be true or false, not ${show(value)}.`);
     } else if (Object.hasOwn(NUMBERS, key)) {
       if (key === 'queue_timeout' && config.max_queue == null) add('error', 'requires', key, { key, needs: 'max_queue' }, '"queue_timeout" requires "max_queue".');
-      checkNumber(key, key, value, NUMBERS[key], key === 'max_queue');
+      checkNumber(key, key, value, NUMBERS[key], key === 'max_queue' || key === 'conversation_cache_mib');
+    } else if (key === 'nemochonk_dmtp5' || key === 'nemochonk_vision') {   // NemoChonk-Nano-95B-A7B: drafting and vision shard paths
+      if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, `"${key}" must be the path of the ${key === 'nemochonk_dmtp5' ? 'DMTP5' : 'Vision'} shard file, in quotes.`);
+    } else if (key === 'nemochonk_vision_device' || key === 'vision_device') {   // CPU default on discrete <40 GB (or <22 GiB in RX 7800 XT auto mode); explicit override allowed
+      if (!['cpu', 'gpu'].includes(value)) add('error', 'choice', key, { key, choices: 'cpu, gpu', value: show(value) }, `"${key}" must be one of cpu, gpu, not ${show(value)}.`);
+    } else if (key === 'vision_mode') {   // Strata 0.2.36 smart vision mode selector
+      if (!['auto', 'cpu', 'gpu'].includes(value)) add('error', 'choice', key, { key, choices: 'auto, cpu, gpu', value: show(value) }, `"vision_mode" must be one of auto, cpu, gpu, not ${show(value)}.`);
+    } else if (key === 'nemochonk_vision_ram_gib') {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) add('error', 'number-range', key, { key, min: 0, max: 1024, value: show(value) }, `"nemochonk_vision_ram_gib" must be a non-negative number, not ${show(value)}.`);
+    } else if (key === 'nemochonk_plan') {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) add('error', 'object', key, { key }, '"nemochonk_plan" must be an object.');
+    } else if (key === 'family' || key === 'nemochonk_tier') {
+      if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, `"${key}" must be non-empty text.`);
     } else if (key === 'reasoning_effort') {
       const allowed = !isInkling(config) && isHy4(config) ? HY4_REASONING : REASONING;
       if (!allowed.includes(value)) add('error', 'choice', key, { key, choices: allowed.join(', '), value: show(value) }, `"reasoning_effort" must be one of ${allowed.join(', ')}, not ${show(value)}.`);

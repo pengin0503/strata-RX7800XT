@@ -179,6 +179,19 @@ unsigned native_mmvq_fused(const NativeMmvqProjection* p, int count, const void*
 
     if (ncols == 1) {
         if (dense_i8_tc_min_t() <= 1 && dense_i8_tc_type_ok(plan.a.type) && dense_i8_tc_decode_enabled()) return 0;
+#if defined(__HIP_PLATFORM_AMD__)
+        if ((plan.a.type == 12 || plan.a.type == 13) && rdna_q6k_enabled() &&
+            mmvq_env_flag("STRATA_RDNA_KQ_W2", false) &&
+            rdna_kq_fused_mmvq(plan.a.type,
+                               plan.a.weights, plan.a.y, plan.a.rows,
+                               plan.b.weights, plan.b.y, plan.b.rows,
+                               plan.c.weights, plan.c.y, plan.c.rows,
+                               x_q8_1, n_in, 1, stream)) {
+            strata::dispatch::kernel(strata::dispatch::kDense, plan.c.rows ? 35 : 34, plan.a.type, n_in,
+                                     plan.a.rows + plan.b.rows + plan.c.rows, 1);
+            return plan.mask;
+        }
+#endif
         return launch_fused_t1(plan, static_cast<const Q81Block*>(x_q8_1), static_cast<cudaStream_t>(stream));
     }
 

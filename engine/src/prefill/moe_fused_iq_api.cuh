@@ -675,6 +675,15 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                     return;
                 }
 #endif
+                if constexpr (T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ3_XXS || T == T_IQ3_S) {
+                    if (h11p_w2_on()) {
+                        const unsigned grid_w2 = (unsigned) std::min<int64_t>(
+                            items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false, false, false, false, false, false, false, true>());
+                        native_h11p_kernel<T, GU, false, false, false, false, false, false, false, true><<<grid_w2, NW_THREADS, 0, s>>>(
+                            b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
+                        return;
+                    }
+                }
                 native_h11p_kernel<T, GU, false><<<grid, NW_THREADS, 0, s>>>(
                     b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
             };

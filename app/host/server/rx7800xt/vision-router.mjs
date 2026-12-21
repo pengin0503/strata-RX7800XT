@@ -468,3 +468,88 @@ export function createVisionRouter(options = {}) {
     dispose: () => unload('dispose'),
   };
 }
+
+/**
+ * Strata 0.2.36 Smart Vision Mode Auto-Routing Policy (--vision-mode auto|cpu|gpu).
+ * - On `auto`:
+ *   - Unified-memory hosts -> `gpu` (1.75 GiB shared VRAM)
+ *   - Discrete GPUs >= 24 GiB -> `gpu` (1.75 GiB VRAM)
+ *   - Discrete GPUs < 22 GiB (including RX 7800 XT 16 GB) or unknown/tight VRAM -> `cpu` (0.00 GiB VRAM)
+ * - Explicit `cpu` or `gpu` overrides are always honored.
+ */
+export const VISION_MODE_VALUES = Object.freeze(['auto', 'cpu', 'gpu']);
+export const DISCRETE_CPU_VISION_MAX_VRAM_GIB = 22;
+export const DISCRETE_GPU_VISION_MIN_VRAM_GIB = 24;
+export const GPU_VISION_ESTIMATED_VRAM_GIB = 1.75;
+export const CPU_VISION_ESTIMATED_VRAM_GIB = 0.00;
+
+export function resolveVisionMode({ vramGib = 0, unifiedMemory = false, requestedMode = 'auto' } = {}) {
+  const rawMode = typeof requestedMode === 'string' ? requestedMode.trim().toLowerCase() : '';
+  const mode = rawMode || 'auto';
+
+  if (mode === 'cpu') {
+    return {
+      mode: 'cpu',
+      requestedMode: 'cpu',
+      gpu: false,
+      estimatedVramGib: CPU_VISION_ESTIMATED_VRAM_GIB,
+      overridden: true,
+      reason: 'explicit_cpu_override',
+    };
+  }
+  if (mode === 'gpu') {
+    return {
+      mode: 'gpu',
+      requestedMode: 'gpu',
+      gpu: true,
+      estimatedVramGib: GPU_VISION_ESTIMATED_VRAM_GIB,
+      overridden: true,
+      reason: 'explicit_gpu_override',
+    };
+  }
+  if (mode !== 'auto') {
+    return {
+      mode: 'cpu',
+      requestedMode: mode,
+      gpu: false,
+      estimatedVramGib: CPU_VISION_ESTIMATED_VRAM_GIB,
+      overridden: false,
+      reason: 'invalid_mode_fallback_cpu',
+    };
+  }
+
+  if (unifiedMemory === true) {
+    return {
+      mode: 'gpu',
+      requestedMode: 'auto',
+      gpu: true,
+      estimatedVramGib: GPU_VISION_ESTIMATED_VRAM_GIB,
+      overridden: false,
+      reason: 'auto_unified_memory_gpu',
+    };
+  }
+
+  const normalizedVramGib = typeof vramGib === 'number' && Number.isFinite(vramGib) ? vramGib : 0;
+  if (normalizedVramGib >= DISCRETE_GPU_VISION_MIN_VRAM_GIB) {
+    return {
+      mode: 'gpu',
+      requestedMode: 'auto',
+      gpu: true,
+      estimatedVramGib: GPU_VISION_ESTIMATED_VRAM_GIB,
+      overridden: false,
+      reason: 'auto_discrete_24gib_plus_gpu',
+    };
+  }
+
+  return {
+    mode: 'cpu',
+    requestedMode: 'auto',
+    gpu: false,
+    estimatedVramGib: CPU_VISION_ESTIMATED_VRAM_GIB,
+    overridden: false,
+    reason: normalizedVramGib < DISCRETE_CPU_VISION_MAX_VRAM_GIB
+      ? 'auto_discrete_under_22gib_cpu'
+      : 'auto_discrete_conservative_cpu',
+  };
+}
+

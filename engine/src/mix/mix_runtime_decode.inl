@@ -27,7 +27,24 @@
         }
     }
 
-    void enqueue_40l_verify_body(int N, const DecodeStepEnvSnapshot* pre_env = nullptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // Opt-in Track 2/8 small-batch (B <= 16) Wave32 bitmask CSR + dedup router hook.
+    // Default-OFF unless STRATA_MOE_BITMASK_CSR=1 AND caller supplies a preallocated workspace.
+    bool try_dispatch_moe_bitmask_csr_route_and_pack(
+        int B,
+        int eff_top_k,
+        bool norm_topk,
+        float scale,
+        strata::kernels::gfx1101_moe::MoeBitmaskCsrWorkspace* ws) const noexcept {
+        if (!ws || B < 1 || B > strata::kernels::gfx1101_moe::kMaxSmallBatch || B > kMaxN) return false;
+        if (!strata::kernels::gfx1101_moe::moe_bitmask_csr_enabled()) return false;
+        return strata::kernels::gfx1101_moe::dispatch_moe_route_and_pack_dedup_wave32(
+            d_rlog, d_ridx, d_rw, *ws, B, kNExp, eff_top_k, norm_topk, scale, stream);
+    }
+#endif
+
+    void enqueue_40l_verify_body(int N, const DecodeStepEnvSnapshot* pre_env = nullptr,
+                                 strata::kernels::gfx1101_moe::MoeBitmaskCsrWorkspace* bitmask_csr_ws = nullptr) {
         if (N <= 0 || N > kMaxN) return;
         const DecodeStepEnvSnapshot step_env = pre_env ? *pre_env : DecodeStepEnvSnapshot::capture();
         runtime_err_.clear();
@@ -197,6 +214,19 @@
             if (need_mass_prune) {
                 strata::kernels::mix_router_prune_mass_f32(d_ridx, d_rw, N, eff_top_k, step_env.mass_min_k, step_env.mass_th, stream);
             }
+
+#if defined(__HIP_PLATFORM_AMD__)
+            // Optional Track 2/8 small-batch (B <= 16) CSR dispatch using caller-owned workspace.
+            // Zero hipMalloc, zero static scratch, default-OFF (STRATA_MOE_BITMASK_CSR=0|unset).
+            if (bitmask_csr_ws != nullptr && !need_mass_prune &&
+                N >= 1 && N <= strata::kernels::gfx1101_moe::kMaxSmallBatch &&
+                strata::kernels::gfx1101_moe::moe_bitmask_csr_enabled()) {
+                (void)strata::kernels::gfx1101_moe::dispatch_moe_smallbatch_csr_wave32(
+                    d_ridx, *bitmask_csr_ws, N * eff_top_k, kNExp, stream);
+            }
+#else
+            (void)bitmask_csr_ws;
+#endif
 
             if (use_dedup_here) {
                 const int32_t* plan_top_ids = fuse_dedup_in_router ? nullptr : d_ridx;

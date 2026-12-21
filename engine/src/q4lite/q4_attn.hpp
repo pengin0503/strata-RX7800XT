@@ -59,14 +59,20 @@ struct AttnState {
     uint16_t* v_scale = nullptr;
     uint8_t* v_q4 = nullptr;
     uint8_t* k_q4 = nullptr;           // q4_0: K and V both rotated q4_0 (k_q4, v_q4), queries rotated, output rotated back
+    // --kv k5v4 (4.75 bpw rotated K5/V4, g=32 6-bit hierarchical scale) + optional BF16 Sink-16
+    uint8_t* k_k5 = nullptr;           // [rows, 168 B @ HD=256]
+    uint8_t* v_k4 = nullptr;           // [rows, 136 B @ HD=256]
+    uint16_t* k_sink = nullptr;        // [kv_sink_tokens, nkv, hd] rotated BF16
+    uint16_t* v_sink = nullptr;        // [kv_sink_tokens, nkv, hd] rotated BF16
+    int kv_sink_tokens = 0;            // 0 (disabled) or 2..16 (STRATA_KV_SINK)
 };
-inline bool attn_state_present(const AttnState& s) noexcept { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr; }   // a carved attention layer (any KV format)
-enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4 };
+inline bool attn_state_present(const AttnState& s) noexcept { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr || s.k_k5 != nullptr; }   // a carved attention layer (any KV format)
+enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4, kKvK5V4 = 5 };
 // the process-wide KV format of every attention layer (set once before attn_state_bytes / attn_state_assign; default fp16 = the code as it was).  fp8 also flips the
 // kernels' E4M3 switch (respects STRATA_KV_FP8=0).  Returns false for an unknown value.
 bool attn_set_kv_format(int fmt);
 int attn_kv_format();
-bool attn_parse_kv_format(const char* name, int& fmt);   // fp16 | int8 | fp8 | k8v4 | q4_0
+bool attn_parse_kv_format(const char* name, int& fmt);   // fp16 | int8 | fp8 | k8v4 | q4_0 | k5v4
 const char* attn_kv_format_name(int fmt);
 size_t attn_state_bytes(const AttnShape& s, int max_ctx);               // all of the above (16 B aligned parts)
 bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& out);   // carve; also fills the page table (needs a stream sync by the caller)

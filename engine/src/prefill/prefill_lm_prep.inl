@@ -63,7 +63,13 @@ int64_t lm_margin_bytes(bool by_default) {
             return clamped << 20;
         }
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    // Enforce >= 256 MiB floor on HIP even when STRATA_PREFILL_LAYER_MAJOR=1 (by_default == false)
+    // so hipBLASLt 1.5.0 / GDN probes do not hit hipErrorOutOfMemory under tight 16 GiB budgets.
+    return (int64_t) (by_default ? 512 : 256) << 20;
+#else
     return (int64_t) (by_default ? 512 : 96) << 20;
+#endif
 }
 constexpr int64_t kLmDefaultTokens = 8192;
 // the super-chunk target when the walk is on by default and STRATA_PREFILL_LM_TOKENS is not set: the size measured (2x RTX A4000, 32K prompts)

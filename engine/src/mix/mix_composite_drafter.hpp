@@ -10,6 +10,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../spec/hybrid_ngram_ctrl.hpp"
+#include "../spec/shared_ngram8_cache.hpp"
+
 namespace strata::mix {
 
 using TokenId = int32_t;
@@ -474,6 +477,35 @@ class CompositeDrafterPolicy {
                        bool mtp_available = true,
                        bool dflash2_available = true) const noexcept {
     return select_best(StepContext{suffix_available_k, mtp_available, dflash2_available, kMaxDraftLen});
+  }
+
+  // Opt-in Track 3 hybrid arbitration wrapper (zero-cost no-op when ctrl == nullptr
+  // or STRATA_NGRAM_HYBRID_CTRL != "1").
+  Decision select_best_hybrid(const StepContext& ctx,
+                              const strata::spec::HybridNgramControl* ctrl,
+                              int suffix_match_len,
+                              bool suffix_contiguous,
+                              bool is_greedy) const noexcept {
+    if (ctrl == nullptr || !strata::spec::HybridNgramControl::enabled()) {
+      return select_best(ctx);
+    }
+    StepContext gated = ctx;
+    if (!ctrl->should_probe_copy(suffix_match_len, suffix_contiguous)) {
+      gated.suffix_available_k = 0;
+    } else if (ctrl->should_preempt_neural(ctx.suffix_available_k, suffix_match_len,
+                                           suffix_contiguous, is_greedy)) {
+      const int k = strata::spec::HybridNgramControl::discretize_copy_rows(
+          ctx.suffix_available_k, 2, std::min(ctx.max_k, kMaxDraftLen), /*wmma_mode=*/false);
+      if (k > 0) {
+        const double a = stats_[drafter_index(DrafterKind::SuffixV3)].alpha_hat;
+        const double e_tau = expected_accepted_tokens(k, a);
+        const double c_d = config_.suffix_v3_draft_cost[static_cast<std::size_t>(k)];
+        const double c_v = config_.verify_cost[static_cast<std::size_t>(k)];
+        const double sp = (c_d + c_v > 0.0) ? (e_tau / (c_d + c_v)) : 0.0;
+        return Decision{DrafterKind::SuffixV3, k, a, e_tau, c_d, c_v, sp, kAllowTreeVerify};
+      }
+    }
+    return select_best(gated);
   }
 
  private:

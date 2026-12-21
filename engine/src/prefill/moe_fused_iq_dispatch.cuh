@@ -156,6 +156,10 @@ bool q6k_hip_requested() {
     const char* v = std::getenv("STRATA_PF_FUSED_Q6K");
     return v != nullptr && v[0] == '1';
 }
+
+bool h11p_w2_on() {
+    return strata::prefill::h11p_w2::w2_env_enabled();
+}
 #endif
 
 bool d_covered_on(int t, const DevInfo& d) {

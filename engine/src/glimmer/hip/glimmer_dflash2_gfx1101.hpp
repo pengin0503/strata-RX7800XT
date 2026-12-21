@@ -7,13 +7,15 @@
 //      non-causal block-diffusion drafter + Top-16 Markov candidate selector)
 //   2. WMMA Batched Prefill (M=16..512+ prompt prefill)
 //
-// Lean 4 Verified Invariants: Theorems 72-76 in proofs/lean/StrataOptProofs.lean
+// Lean 4 Verified Invariants: Theorems 72-102 in proofs/lean/StrataOptProofs.lean
 // ============================================================================
 
+#include <cstddef>
 #include <cstdint>
 
 #ifdef STRATA_ENABLE_HIP
 #include <hip/hip_runtime.h>
+#include "glimmer_lora_packed_gfx1101.hpp"
 #endif
 
 namespace strata::glimmer::df2_hip {
@@ -87,6 +89,15 @@ void launch_gemm_wmma_q8_0(
     const uint8_t* d_w_q8_0,
     const uint16_t* d_x_f16,
     float* d_y_f32,
+    int M, int N, int K,
+    hipStream_t stream);
+
+void launch_gemm_wmma_q8_0_kv_pair(
+    const uint8_t* d_wk_q8_0,
+    const uint8_t* d_wv_q8_0,
+    const uint16_t* d_x_f16,
+    float* d_yk_f32,
+    float* d_yv_f32,
     int M, int N, int K,
     hipStream_t stream);
 
@@ -221,6 +232,12 @@ void launch_qknorm_kvstore_q8_batched(
     hipStream_t stream,
     const int32_t* d_pos_ptr = nullptr);
 
+// Dedicated Q8_0 Split-K workspace constants (Lean Theorem 92: 66,560 B exact).
+inline constexpr int         kQ8SplitKDefaultSplits = 4;
+inline constexpr std::size_t kQ8SplitKMLFloats      = static_cast<std::size_t>(kQ8SplitKDefaultSplits) * 32ULL;  // 128
+inline constexpr std::size_t kQ8SplitKOFloats       = kQ8SplitKMLFloats * 128ULL;                                 // 16,384
+inline constexpr std::size_t kQ8SplitKWsFloats      = 2ULL * kQ8SplitKMLFloats + kQ8SplitKOFloats;                // 16,640 (66,560 B)
+
 void launch_gqa_attn_causal_gated_q8_batched(
     const float* d_q,        // [M, 32 * 128]
     const float* d_gate,     // [M, 32 * 128]
@@ -232,7 +249,144 @@ void launch_gqa_attn_causal_gated_q8_batched(
     int start_pos,
     int kv_cap,
     hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr,
+    float* d_splitk_ws = nullptr);  // optional [kQ8SplitKWsFloats] (66,560 B); required for Split-K
+
+// --- Q8_0 256K Tiled FlashAttention-2 Prefill & Split-K Decode (Session 11 Part 4/5) ---
+void launch_gqa_attn_flash2_q8_prefill(
+    const float* d_q,            // [M, 32 * 128]
+    const float* d_gate,         // [M, 32 * 128]
+    const uint8_t* d_k_cache_q8, // [kv_cap, 2, 136]
+    const uint8_t* d_v_cache_q8, // [kv_cap, 2, 136]
+    float* d_out_f32,            // optional (may be nullptr)
+    uint16_t* d_out_f16,         // optional (may be nullptr)
+    int M,
+    int start_pos,
+    int kv_cap,
+    hipStream_t stream,
     const int32_t* d_pos_ptr = nullptr);
+
+void launch_gqa_attn_q8_splitk_decode(
+    const float* d_q,            // [1, 32 * 128]
+    const float* d_gate,         // [1, 32 * 128]
+    const uint8_t* d_k_cache_q8, // [kv_cap, 2, 136]
+    const uint8_t* d_v_cache_q8, // [kv_cap, 2, 136]
+    float* d_part_m,             // [0..128)      (512 B; required, non-null)
+    float* d_part_l,             // [128..256)    (512 B; required, non-null)
+    float* d_part_o,             // [256..16640)  (65,536 B; required, non-null)
+    float* d_out_f32,            // optional (may be nullptr)
+    uint16_t* d_out_f16,         // optional (may be nullptr)
+    int start_pos,
+    int kv_cap,
+    hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr);
+
+// --- 16-Node Zero-Entropy Tree Verification Ops (Wave32, 0 B LDS) ---
+
+void launch_qknorm_rope_tree_batched(
+    float* d_q,                      // [M, n_q_heads * 128]
+    float* d_k,                      // [M, n_kv_heads * 128]
+    const float* d_v,                // [M, n_kv_heads * 128]
+    const float* d_q_norm,           // [128] (may be nullptr)
+    const float* d_k_norm,           // [128] (may be nullptr)
+    uint16_t* d_k_tree_cache,        // [>= tree_kv_base + M, n_kv_heads, 128] FP16
+    uint16_t* d_v_tree_cache,        // [>= tree_kv_base + M, n_kv_heads, 128] FP16
+    const int32_t* d_tree_depth,     // [M] per-node depth relative to base_pos
+    int M,                           // 1..16
+    int base_pos,                    // ignored if d_pos_ptr != nullptr
+    int n_q_heads,
+    int n_kv_heads,
+    int tree_kv_base,                // scratch base slot (e.g. kv_cap or 0)
+    int apply_rope,
+    int is_neox,                     // 0 = Interleaved (Glimmer target), 1 = NeoX
+    float rope_theta,
+    float eps,
+    hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr);
+
+void launch_qknorm_tree_kvstore_q8_batched(
+    float* d_q,                      // [M, n_q_heads * 128]
+    float* d_k,                      // [M, n_kv_heads * 128]
+    const float* d_v,                // [M, n_kv_heads * 128]
+    const float* d_q_norm,           // [128] (may be nullptr)
+    const float* d_k_norm,           // [128] (may be nullptr)
+    uint8_t* d_k_tree_cache_q8,      // [>= tree_kv_base + M, n_kv_heads, 136] Q8_0
+    uint8_t* d_v_tree_cache_q8,      // [>= tree_kv_base + M, n_kv_heads, 136] Q8_0
+    int M,                           // 1..16
+    int n_q_heads,
+    int n_kv_heads,
+    int tree_kv_base,                // scratch base slot (e.g. kv_cap or 0)
+    float eps,
+    hipStream_t stream);
+
+void launch_gqa_attn_tree_gated_batched(
+    const float* d_q,                // [M, 32 * 128]
+    const float* d_gate,             // [M, 32 * 128]
+    const uint16_t* d_k_cache,       // prefix KV ring [kv_cap, 2, 128] FP16
+    const uint16_t* d_v_cache,       // prefix KV ring [kv_cap, 2, 128] FP16
+    const uint16_t* d_k_tree_cache,  // tree KV scratch [>= tree_kv_base + M, 2, 128] FP16
+    const uint16_t* d_v_tree_cache,  // tree KV scratch [>= tree_kv_base + M, 2, 128] FP16
+    const int32_t* d_tree_depth,     // [M] per-node depth relative to base_pos
+    const uint16_t* d_tree_masks,    // [M] bit c (0..M-1) = node m attends to tree node c
+    float* d_out_f32,                // optional (may be nullptr)
+    uint16_t* d_out_f16,             // optional (may be nullptr)
+    int M,                           // 1..16
+    int base_pos,                    // ignored if d_pos_ptr != nullptr
+    int is_swa,
+    int swa_window,
+    int kv_cap,
+    int tree_kv_base,
+    hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr);
+
+void launch_gqa_attn_tree_gated_q8_batched(
+    const float* d_q,                // [M, 32 * 128]
+    const float* d_gate,             // [M, 32 * 128]
+    const uint8_t* d_k_cache_q8,     // prefix KV [kv_cap, 2, 136] Q8_0
+    const uint8_t* d_v_cache_q8,     // prefix KV [kv_cap, 2, 136] Q8_0
+    const uint8_t* d_k_tree_q8,      // tree KV scratch [>= tree_kv_base + M, 2, 136] Q8_0
+    const uint8_t* d_v_tree_q8,      // tree KV scratch [>= tree_kv_base + M, 2, 136] Q8_0
+    const uint16_t* d_tree_masks,    // [M] bit c (0..M-1) = node m attends to tree node c
+    float* d_out_f32,                // optional (may be nullptr)
+    uint16_t* d_out_f16,             // optional (may be nullptr)
+    int M,                           // 1..16
+    int base_pos,                    // ignored if d_pos_ptr != nullptr
+    int kv_cap,
+    int tree_kv_base,
+    hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr);
+
+void launch_tree_kv_compact_accepted(
+    uint16_t* d_k_cache,             // dst prefix KV ring [kv_cap, n_kv_heads, 128] FP16
+    uint16_t* d_v_cache,             // dst prefix KV ring [kv_cap, n_kv_heads, 128] FP16
+    const uint16_t* d_k_tree_cache,  // src tree KV scratch [>= tree_kv_base + 16, n_kv_heads, 128]
+    const uint16_t* d_v_tree_cache,  // src tree KV scratch [>= tree_kv_base + 16, n_kv_heads, 128]
+    const int32_t* d_accepted_nodes, // [L] indices in 0..15 along accepted path
+    int accepted_len,                // ignored if d_accepted_len != nullptr
+    int base_pos,                    // ignored if d_pos_ptr != nullptr
+    int n_kv_heads,
+    int is_swa,
+    int kv_cap,
+    int tree_kv_base,
+    hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr,
+    const int32_t* d_accepted_len = nullptr);
+
+void launch_tree_kv_compact_accepted_q8(
+    uint8_t* d_k_cache_q8,           // dst prefix KV [kv_cap, n_kv_heads, 136] Q8_0
+    uint8_t* d_v_cache_q8,           // dst prefix KV [kv_cap, n_kv_heads, 136] Q8_0
+    const uint8_t* d_k_tree_q8,      // src tree KV scratch [>= tree_kv_base + 16, n_kv_heads, 136]
+    const uint8_t* d_v_tree_q8,      // src tree KV scratch [>= tree_kv_base + 16, n_kv_heads, 136]
+    const int32_t* d_accepted_nodes, // [L] indices in 0..15 along accepted path
+    int accepted_len,                // ignored if d_accepted_len != nullptr
+    int base_pos,                    // ignored if d_pos_ptr != nullptr
+    int n_kv_heads,
+    int kv_cap,
+    int tree_kv_base,
+    hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr,
+    const int32_t* d_accepted_len = nullptr);
+
 
 void launch_silu_mul_batched_f16(
     const float* d_gate,
@@ -258,6 +412,45 @@ void launch_lora_add_batched_f16(
     float* d_tmp,            // [M * rank]
     float* d_y,
     int M, int in_dim, int out_dim, int rank, float scale,
+    hipStream_t stream);
+
+struct LoraQkvgSlotA {
+  const void* d_a;   // const uint16_t* if is_f16!=0, const float* if is_f16==0; nullptr=inactive
+  float* d_tmp;      // pre-allocated [M * rank] scratch slice (e.g. inside d_blora_tmp_)
+  int rank;          // 1..16
+  int is_f16;        // 1=FP16 A, 0=FP32 A
+};
+
+void launch_lora_phase_b_wmma_f16(
+    const uint16_t* d_b,
+    const float* d_tmp,
+    float* d_y,
+    int out_dim, int rank, float scale,
+    hipStream_t stream);
+
+void launch_lora_phase_b_wmma_f32(
+    const float* d_b,
+    const float* d_tmp,
+    float* d_y,
+    int out_dim, int rank, float scale,
+    hipStream_t stream);
+
+// NOTE: caller must pre-zero each non-null slot's `d_tmp` before calling
+// because Phase-A accumulates split-K partials with atomicAdd.
+void launch_lora_qkvg_phase_a_shared_x_mixed(
+    const LoraQkvgSlotA& s0,
+    const LoraQkvgSlotA& s1,
+    const LoraQkvgSlotA& s2,
+    const LoraQkvgSlotA& s3,
+    const float* d_x,
+    int M, int in_dim,
+    hipStream_t stream);
+
+bool launch_lora_packed_group_gfx1101(
+    const strata::glimmer::lora_packed::GlimmerPackedLoraGroup& group,
+    const float* d_x,
+    float* d_tmp,
+    std::size_t tmp_cap_floats,
     hipStream_t stream);
 
 void launch_lora_embd_batched_f32(
@@ -295,6 +488,20 @@ void launch_df2_conv(
     float* d_res_f32,         // [M, H] (in/out when side==1; nullptr when side==0)
     uint16_t* d_out_f16,      // [M, H] (out when side==0; nullptr when side==1)
     int M, int H, int side,
+    hipStream_t stream);
+
+// DFlash-2 Drafter Fusion (STRATA_GLIMMER_DF2_DRAFT_FUSE=0/1; defined in glimmer_df2_draft_fused_gfx1101.hpp)
+bool df2_draft_fuse_enabled() noexcept;
+
+void launch_df2_conv_s1_res_rmsnorm_f16(
+    const float* d_x_f32,
+    const float* d_dyn_f32,
+    const float* d_base_f32,
+    float* d_res_f32,
+    const float* d_w_next,
+    float* d_out_f32,
+    uint16_t* d_out_f16,
+    int M, int H, float eps,
     hipStream_t stream);
 
 // DFlash-2 context KV injection: K-norm + NeoX RoPE + store into 2064-slot ring
@@ -339,6 +546,139 @@ void launch_df2_topk16_and_select(
     hipStream_t stream,
     const int32_t* d_anchor_ptr = nullptr);
 
+// --- Session 11 Part 5/6: Fused M<=16 Q4_K LM-Head + Argmax-Per-Tile (STRATA_GLIMMER_LMHEAD_SPLIT=1/0, BN=64|32) ---
+void launch_lmhead_wmma_q4k_argmax(
+    const uint8_t* d_w_q4k,
+    const uint16_t* d_x_f16,
+    float* d_logits_fallback,     // used only when STRATA_GLIMMER_LMHEAD_SPLIT=0 or M > 16
+    float* d_part_val,            // [M * ((V + 31) / 32)] FP32
+    int32_t* d_part_idx,          // [M * ((V + 31) / 32)] int32_t
+    int32_t* d_out_ids,           // [M] int32_t
+    int M, int V, int K,
+    float output_mult,
+    float softcap,
+    hipStream_t stream,
+    bool repacked16 = false);
+
+// --- Session 11 Part 6: DFlash-2 M=15 Direct-A & Fused Top-2 Q4_K LM-Head (STRATA_GLIMMER_DF2_LMHEAD_FUSED=0|1|2) ---
+void launch_gemm_wmma_q4k_direct_a(
+    const uint8_t* d_w_q4k,
+    const uint16_t* d_x_f16,
+    float* d_logits_out,
+    int M, int N, int K,
+    float output_mult,
+    float softcap,
+    hipStream_t stream,
+    bool repacked16 = false);
+
+void launch_df2_lmhead_q4k_top2_and_select(
+    const uint8_t* d_w_q4k,
+    const uint16_t* d_x_f16,
+    float* d_logits_scratch,        // unused logits buffer aliased for Top-2 partials (>= M_slots * ((V+31)/32) * 4 floats)
+    const float* d_gate_f32,
+    const uint16_t* d_pred_cb_bf16,
+    const uint16_t* d_succ_cb_bf16,
+    int32_t anchor_tok,
+    int M_slots,                    // 15
+    int V,                          // 202048
+    int K,                          // 6656
+    int rank,                       // 256
+    float output_mult,
+    float* d_top16_val,             // [M_slots * 16]
+    int32_t* d_top16_idx,           // [M_slots * 16]
+    int32_t* d_out_draft_toks,      // [M_slots + 1]
+    int use_selector,
+    hipStream_t stream,
+    bool repacked16 = false,
+    const int32_t* d_anchor_ptr = nullptr);
+
+
+// --- Track 2: 2-Stage INT4-G16 Draft Head (FWHT-128/64 + g-major INT8, 0 LDS / 0 barriers) ---
+
+inline constexpr int kDf2Int4Group = 16;
+inline constexpr int kDf2Int4HadBlock128 = 128;
+inline constexpr int kDf2Int4HadBlock64 = 64;
+inline constexpr int kDf2Int4MaxBatch = 8;
+
+inline constexpr size_t df2_align256(size_t n) noexcept {
+  return (n + 255ULL) & ~size_t{255};
+}
+
+inline constexpr size_t df2_int4_g16_xq_bytes(int n_in, int max_batch) noexcept {
+  const size_t slots = static_cast<size_t>(n_in / kDf2Int4Group) * static_cast<size_t>(max_batch);
+  return df2_align256(slots * 4ULL * sizeof(int32_t));
+}
+
+inline constexpr size_t df2_int4_g16_xsum_bytes(int n_in, int max_batch) noexcept {
+  const size_t slots = static_cast<size_t>(n_in / kDf2Int4Group) * static_cast<size_t>(max_batch);
+  return df2_align256(slots * sizeof(int32_t));
+}
+
+inline constexpr size_t df2_int4_g16_sx_bytes(int n_in, int max_batch) noexcept {
+  const size_t slots = static_cast<size_t>(n_in / kDf2Int4Group) * static_cast<size_t>(max_batch);
+  return df2_align256(slots * sizeof(float));
+}
+
+// Total caller-owned scratch size (48 KiB = 49152 B for n_in=4096, max_batch=8).
+inline constexpr size_t df2_int4_g16_scratch_bytes(int n_in, int max_batch) noexcept {
+  return df2_int4_g16_xq_bytes(n_in, max_batch) +
+         df2_int4_g16_xsum_bytes(n_in, max_batch) +
+         df2_int4_g16_sx_bytes(n_in, max_batch);
+}
+
+// Non-owning, caller-owned preallocated scratch views (ZERO hipMalloc during capture,
+// ZERO static float* s_scratch). Slice a single 256 B-aligned device allocation of
+// size df2_int4_g16_scratch_bytes(n_in, max_batch) via Df2Int4G16Scratch::from_arena().
+struct Df2Int4G16Scratch {
+  int32_t* d_xq = nullptr;    // [n_groups, max_batch, 4] packed int8x4 (g-major)
+  int32_t* d_xsum = nullptr;  // [n_groups, max_batch]    sum(xq_i8) per 16-elem group
+  float* d_sx = nullptr;      // [n_groups, max_batch]    amax / 127.0f per 16-elem group
+  int max_n_in = 0;
+  int max_batch = 0;
+
+  [[nodiscard]] bool valid(int n_in, int n_batch) const noexcept {
+    return d_xq != nullptr && d_xsum != nullptr && d_sx != nullptr &&
+           n_in > 0 && n_in <= max_n_in && n_batch > 0 && n_batch <= max_batch &&
+           ((reinterpret_cast<uintptr_t>(d_xq) & 255ULL) == 0ULL) &&
+           ((reinterpret_cast<uintptr_t>(d_xsum) & 255ULL) == 0ULL) &&
+           ((reinterpret_cast<uintptr_t>(d_sx) & 255ULL) == 0ULL);
+  }
+
+  static Df2Int4G16Scratch from_arena(void* base_256b, int n_in, int max_batch) noexcept {
+    Df2Int4G16Scratch s{};
+    if (base_256b == nullptr || n_in <= 0 || max_batch <= 0) return s;
+    auto* p = static_cast<uint8_t*>(base_256b);
+    const size_t xq_b = df2_int4_g16_xq_bytes(n_in, max_batch);
+    const size_t xsum_b = df2_int4_g16_xsum_bytes(n_in, max_batch);
+    s.d_xq = reinterpret_cast<int32_t*>(p);
+    s.d_xsum = reinterpret_cast<int32_t*>(p + xq_b);
+    s.d_sx = reinterpret_cast<float*>(p + xq_b + xsum_b);
+    s.max_n_in = n_in;
+    s.max_batch = max_batch;
+    return s;
+  }
+};
+
+// Dispatches 2-stage INT4-G16 draft head GEMM (FWHT-128/64 + group INT8 prep ->
+// g-major 2-col/thread 0-LDS 0-barrier compute). Returns false if arguments or
+// scratch are invalid or n_batch is outside [2, 8] (no internal allocation ever).
+bool launch_df2_draft_head_int4_g16(
+    const uint32_t* d_q_pack,
+    const uint16_t* d_u_pack,
+    const float* d_d_row,
+    const int8_t* d_signs,
+    const float* d_x,
+    float* d_out,
+    int n_in,
+    int64_t n_out,
+    int64_t stride_n,
+    int n_batch,
+    const Df2Int4G16Scratch& scratch,
+    hipStream_t stream);
+
+
 #endif  // STRATA_ENABLE_HIP
 
 }  // namespace strata::glimmer::df2_hip
+
+#include "glimmer_df2_int4_dispatch_gfx1101.hpp"

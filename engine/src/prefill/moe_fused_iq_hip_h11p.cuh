@@ -16,6 +16,11 @@
 #ifndef STRATA_NH_WPE
 #define STRATA_NH_WPE 1
 #endif
+#include "moe_fused_iq_h11p_wave2.hpp"
+#include "h11p_boverlap_qsa_scan_w3_gfx1101.hpp"
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#include "swift_w7_prefill_callsite_bridge_gfx1101.hpp"
+#endif
 // The HIP host pass has no __gfx*__ target macros. Check every device pass.
 #if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
 static_assert(STRATA_NAT_W11 != 0, "RX 7800 XT (gfx1101) requires STRATA_NAT_W11=1");
@@ -31,7 +36,9 @@ typedef float nh_f8 __attribute__((ext_vector_type(8)));
 constexpr int HLD = 72;   // 64 halves + 8 pad for bank-conflict-free 32B loads
 
 __device__ __forceinline__ nh_f8 nh_wmma(nh_h16 a, nh_h16 b, nh_f8 c) {
-#if STRATA_F16_DEVICE
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__) && defined(__HIP_DEVICE_COMPILE__)
+    return strata::prefill::w7_bridge::w7_native_h11p_wmma_step(a, b, c);
+#elif STRATA_F16_DEVICE
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     (void) a; (void) b;
@@ -232,7 +239,7 @@ __host__ __device__ constexpr int nh_wpe(int t, bool gu) {
     return 1;
 }
 
-template <int WT, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool PAIR_PREFIX = false, bool FOLD = false, bool TAILZERO = false, bool IQ3SCALE = false>
+template <int WT, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool PAIR_PREFIX = false, bool FOLD = false, bool TAILZERO = false, bool IQ3SCALE = false, bool W2_DB = false>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(nh_wpe(WT, GU))))
 native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
                    const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
@@ -381,24 +388,38 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             else ::strata::prefill::h11p_copy_b_stage(dst, input, stage);
         };
         uint32_t raw[raw_words(WT)] = {};
+        uint32_t raw_db[W2_DB ? 2 : 1][raw_words(WT)] = {};
         static_assert(!IQ3SCALE || (BSHORT && WIDE_IQ3 && (WT == T_IQ3_S || WT == T_IQ3_XXS)));
-        nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(0), sub(0), raw);
+        static_assert(!W2_DB || (!BSHORT && !FOLD && !TAILZERO && !IQ3SCALE &&
+                                 (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S ||
+                                  WT == T_IQ3_XXS || WT == T_IQ3_S)),
+                      "native_h11p_kernel: W2_DB requires BSHORT=false, standard non-folded IQ2/IQ3 path");
         uint4* bdst = reinterpret_cast<uint4*>(&bt[ur][32 * uj]);
         uint4 b0{}, b1{}, b2{}, b3{};
-        if constexpr (BSHORT) {
-            // Put the same B vectors directly into LDS for the upcoming
-            // stage. Keeping four uint4s across the WMMA body can turn
-            // the legacy prefetch into compiler private scratch accesses.
-            put(raw);
-            if (b_on) h11p_copy_b_stage(bdst, bsrc, 0);
-            if (NS > 1) nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(1), sub(1), raw);
-        } else {
+        if constexpr (W2_DB) {
+            nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(0), sub(0), raw_db[0]);
             if (b_on) { b0 = bsrc[0]; b1 = bsrc[1]; b2 = bsrc[2]; b3 = bsrc[3]; }
-            put(raw);
+            if (NS > 1) nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(1), sub(1), raw_db[1]);
+            put(raw_db[0]);
             if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
-            if (NS > 1) {
-                nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(1), sub(1), raw);
-                if (b_on) { b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11]; }
+            if (NS > 1 && b_on) { b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11]; }
+        } else {
+            nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(0), sub(0), raw);
+            if constexpr (BSHORT) {
+                // Put the same B vectors directly into LDS for the upcoming
+                // stage. Keeping four uint4s across the WMMA body can turn
+                // the legacy prefetch into compiler private scratch accesses.
+                put(raw);
+                if (b_on) h11p_copy_b_stage(bdst, bsrc, 0);
+                if (NS > 1) nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(1), sub(1), raw);
+            } else {
+                if (b_on) { b0 = bsrc[0]; b1 = bsrc[1]; b2 = bsrc[2]; b3 = bsrc[3]; }
+                put(raw);
+                if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
+                if (NS > 1) {
+                    nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(1), sub(1), raw);
+                    if (b_on) { b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11]; }
+                }
             }
         }
         const bool on = 64 * wn < nrows;
@@ -466,7 +487,14 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             }
             if (s + 1 < NS) {
                 STRATA_HIP_LDS_BARRIER();
-                if constexpr (BSHORT) {
+                if constexpr (W2_DB) {
+                    if (s + 2 < NS) nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(s + 2), sub(s + 2), raw_db[s & 1]);
+                    put(raw_db[(s + 1) & 1]);
+                    if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
+                    if (s + 2 < NS && b_on) {
+                        b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
+                    }
+                } else if constexpr (BSHORT) {
                     if (b_on) h11p_copy_b_stage(bdst, bsrc, s + 1);
                     put(raw);
                     if (s + 2 < NS) nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(s + 2), sub(s + 2), raw);
@@ -597,7 +625,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 }
 
 // Resident blocks per WGP on RX 7800 XT (gfx1101: 30 WGPs, 128 KiB LDS/WGP, 1536 VGPRs/SIMD, 24-VGPR granularity).
-template <int T, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool FOLD = false, bool TAILZERO = false, bool IQ3SCALE = false, bool PREFIX = false>
+template <int T, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool FOLD = false, bool TAILZERO = false, bool IQ3SCALE = false, bool PREFIX = false, bool W2_DB = false>
 int nh_blocks_wgp() {
     static std::atomic<int> cache[32]{};
     int dev = 0;
@@ -608,7 +636,7 @@ int nh_blocks_wgp() {
     const int cached = cache[dev].load(std::memory_order_acquire);
     if (cached > 0) return cached;
     hipFuncAttributes fa{};
-    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16, BSHORT, WIDE_IQ3, PREFIX, FOLD, TAILZERO, IQ3SCALE>)) != hipSuccess || fa.numRegs <= 0) {
+    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16, BSHORT, WIDE_IQ3, PREFIX, FOLD, TAILZERO, IQ3SCALE, W2_DB>)) != hipSuccess || fa.numRegs <= 0) {
         (void) hipGetLastError();
         cache[dev].store(2, std::memory_order_release);
         return 2;

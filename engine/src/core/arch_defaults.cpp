@@ -10,6 +10,7 @@
 #include "strata/core/sota_profile_presets.hpp"
 #include "strata/core/sota_runtime_orchestrator.hpp"
 #include "strata/core/sota_universal_profile_bridge.hpp"
+#include "swift_1m_resident_planner.hpp"
 #endif
 
 #include "strata/kernels/gfx_arch.hpp"
@@ -466,6 +467,77 @@ void apply_sota_universal_profile_defaults(std::vector<std::string>& set) {
                  static_cast<int>(res.spec.display_name.size()), res.spec.display_name.data(),
                  univ_set.size(), res.spec.modules.enabled_count());
 }
+
+/// Opt-in RX 7800 XT (gfx1101) Session 11 Swift 1M residency & Session 9 winning flag profile:
+///   - Default OFF (no-op unless STRATA_GFX1101_SWIFT_S11_DEFAULTS=1 or STRATA_SWIFT_1M_PLAN=1).
+///   - Fails closed if STRATA_KV_FP8!=0, STRATA_HC_Q8!=0, STRATA_ALLOW_SSD_KV_SPILL!=0,
+///     STRATA_DRIVE_TEMP is set, or rejected Session 9 flags (STRATA_GDN_COMMIT_FACTORS=1) are set.
+///   - Applies planner-selected DFlash2 head mode (M2_248K for ctx >= 512K, M1_K256 otherwise)
+///     and Session 9 wins (STRATA_RDNA_KQ_FUSED=1, STRATA_GU_FUSED_N64=1, STRATA_ONE_TOKEN_COMMIT=1)
+///     without overwriting explicit user env vars.
+void apply_gfx1101_swift_s11_defaults(const char* gcn_arch,
+                                      bool integrated,
+                                      bool windows,
+                                      std::vector<std::string>& set) {
+    if (windows || integrated || !strata::kernels::gfx_arch_is(gcn_arch, "gfx1101")) {
+        return;
+    }
+    auto env_is_one = [](const char* name) noexcept {
+        const char* v = std::getenv(name);
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    };
+    if (!env_is_one("STRATA_GFX1101_SWIFT_S11_DEFAULTS") && !env_is_one("STRATA_SWIFT_1M_PLAN")) {
+        return;
+    }
+    auto env_int_default = [](const char* name, int def) noexcept {
+        const char* v = std::getenv(name);
+        if (v == nullptr || v[0] == '\0') return def;
+        return std::atoi(v);
+    };
+    std::uint64_t ctx_tokens = swift1m::kCtx32K;
+    if (const char* ctx_env = std::getenv("STRATA_SWIFT_PLAN_CTX"); ctx_env != nullptr && ctx_env[0] != '\0') {
+        errno = 0;
+        char* endp = nullptr;
+        const unsigned long long parsed = std::strtoull(ctx_env, &endp, 10);
+        if (errno == 0 && endp != ctx_env && *endp == '\0' && parsed > 0) {
+            ctx_tokens = static_cast<std::uint64_t>(parsed);
+        }
+    }
+    const bool plain_t1 = env_is_one("STRATA_SWIFT_PLAIN_T1");
+    const swift1m::WorkloadKind workload =
+        plain_t1 ? swift1m::WorkloadKind::PlainT1 : swift1m::WorkloadKind::DFlash2Spec;
+    swift1m::EnvFlagsInput flags{};
+    flags.kv_fp8 = env_int_default("STRATA_KV_FP8", 0);
+    flags.hc_q8 = env_int_default("STRATA_HC_Q8", 0);
+    flags.allow_ssd_kv_spill = env_is_one("STRATA_ALLOW_SSD_KV_SPILL");
+    flags.drive_temp_set = env_is_nonempty("STRATA_DRIVE_TEMP");
+    flags.zero_ssd_pass = env_int_default("STRATA_ZERO_SSD_PASS", 1);
+    flags.gdn_commit_factors = env_int_default("STRATA_GDN_COMMIT_FACTORS", 0);
+    flags.ple_fused_wait_copy = env_int_default("STRATA_PLE_FUSED_WAIT_COPY", 0);
+    flags.max_scratch_bytes = 0;
+
+    const swift1m::SafetyReport sr = swift1m::validate_runtime_flags(flags, workload);
+    if (!sr.ok) {
+        std::fprintf(stderr,
+                     "strata: WARNING: gfx1101 Swift S11 profile blocked (fail-closed): %s\n",
+                     sr.violations.empty() ? "invariant violation" : sr.violations.front().c_str());
+        return;
+    }
+
+    const swift1m::DisplayMode dm =
+        linux_display_active() ? swift1m::DisplayMode::Display15360 : swift1m::DisplayMode::Headless15872;
+    const swift1m::PlanResult plan = swift1m::build_plan(dm, ctx_tokens, workload);
+    const std::vector<std::string> applied = apply_env_table(plan.recommended_env);
+    set.insert(set.end(), applied.begin(), applied.end());
+    std::fprintf(stderr,
+                 "strata: gfx1101 Swift S11 plan mode=%s ctx=%llu head=%s (+%zu env, headroom=%lld MiB, 10240_fits=%d)\n",
+                 swift1m::display_mode_name(dm),
+                 static_cast<unsigned long long>(ctx_tokens),
+                 swift1m::df2_head_mode_name(plan.selected_head_mode),
+                 applied.size(),
+                 static_cast<long long>(plan.estimate.all_resident_headroom_mib),
+                 plan.estimate.all_resident_10240_fits ? 1 : 0);
+}
 #endif
 
 }  // namespace
@@ -739,6 +811,7 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     apply_sota_profile_defaults(set);
     apply_sota_universal_profile_defaults(set);
+    apply_gfx1101_swift_s11_defaults(gcn_arch, integrated, kWinHost, set);
     if (hipblaslt_algo_cache_enabled()) {
         std::fprintf(stderr,
                      "strata: hipBLASLt shape-keyed algo cache enabled (LRU cap=%zu, M-bucketed, quantization-agnostic)\n",

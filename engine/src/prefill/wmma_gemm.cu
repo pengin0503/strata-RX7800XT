@@ -879,6 +879,53 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     return hipGetLastError() == hipSuccess;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+bool strata_pf_fuse_qkvz_enabled() {
+    return parse_env_int("STRATA_PF_FUSE_QKVZ", 0) > 0;
+}
+
+bool strata_pf_gemm_f16_dual_n_ld(const uint16_t* X, int64_t ldx,
+                                  const uint16_t* W0, int64_t ldw0, float* Y0, int64_t N0, int64_t ldy0,
+                                  const uint16_t* W1, int64_t ldw1, float* Y1, int64_t N1, int64_t ldy1,
+                                  int64_t T, int64_t K, float beta, void* stream) {
+    if (!X || !W0 || !Y0 || !W1 || !Y1 || T < 64 || N0 < 256 || N1 < 256 || K < 64 || (K % 64) != 0)
+        return false;
+    if ((N0 % 256) != 0) return false;
+    if (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(W0) | reinterpret_cast<uintptr_t>(W1)) & 15u) != 0u)
+        return false;
+    if (beta != 0.0f && beta != 1.0f) return false;
+    if (ldy0 <= 0) ldy0 = N0;
+    if (ldy1 <= 0) ldy1 = N1;
+    if (ldx < K || ldw0 < K || ldw1 < K || (ldx % 8) != 0 || (ldw0 % 8) != 0 || (ldw1 % 8) != 0) return false;
+    if (ldx > (1LL << 30) || ldw0 > (1LL << 30) || ldw1 > (1LL << 30) ||
+        ldy0 < N0 || ldy1 < N1 || ldy0 > (1LL << 30) || ldy1 > (1LL << 30) ||
+        T > (1LL << 30) || N0 > (1LL << 30) || N1 > (1LL << 30) || (N0 + N1) > (1LL << 30) || K > (1LL << 30))
+        return false;
+    if (!strata_wmma_gfx11_device()) return false;
+    const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
+    const int64_t grid64 = mt * ((N0 + N1 + 255) / 256);
+    if (grid64 <= 0 || grid64 > 0x7FFFFFFFLL) return false;
+    const unsigned grid = (unsigned) grid64;
+    const int acc = beta == 1.0f ? 1 : 0;
+    const bool setprio = rdna3_wmma_swizzle_mode() >= 2;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    if (setprio) {
+        pfg::kernel_bk64_dual_n<true><<<grid, 256, 0, s>>>(
+            (const _Float16*) X, (int) ldx,
+            (const _Float16*) W0, (int) ldw0, Y0, (int) N0, (int) ldy0,
+            (const _Float16*) W1, (int) ldw1, Y1, (int) N1, (int) ldy1,
+            (int) T, (int) K, acc);
+    } else {
+        pfg::kernel_bk64_dual_n<false><<<grid, 256, 0, s>>>(
+            (const _Float16*) X, (int) ldx,
+            (const _Float16*) W0, (int) ldw0, Y0, (int) N0, (int) ldy0,
+            (const _Float16*) W1, (int) ldw1, Y1, (int) N1, (int) ldy1,
+            (int) T, (int) K, acc);
+    }
+    return hipGetLastError() == hipSuccess;
+}
+#endif
+
 bool strata_pf_gdn_ab_wmma_launch(const uint16_t* X, const uint16_t* A, const uint16_t* B,
                                   float* Y, int64_t T, void* stream) {
     if (!X || !A || !B || !Y || T <= 0 || T > (1 << 20)) return false;
@@ -956,6 +1003,17 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     return false;
 #endif
 }
+#if defined(__HIP_PLATFORM_AMD__)
+bool strata_pf_fuse_qkvz_enabled() {
+    return false;
+}
+bool strata_pf_gemm_f16_dual_n_ld(const uint16_t*, int64_t,
+                                  const uint16_t*, int64_t, float*, int64_t, int64_t,
+                                  const uint16_t*, int64_t, float*, int64_t, int64_t,
+                                  int64_t, int64_t, float, void*) {
+    return false;
+}
+#endif
 bool strata_pf_gemm_bf16_ld(const uint16_t*, int64_t, const uint16_t*, int64_t, float*, int64_t,
                             int64_t, int64_t, int64_t, float, void*) {
     return false;

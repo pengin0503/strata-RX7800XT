@@ -500,6 +500,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const char* kv_compare = std::getenv("STRATA_PF_KV_AB_PROBE");
     const bool kv_compare_chunks = kv_compare && std::strcmp(kv_compare, "1") == 0;
     const GdnRunEnv run_gdn_env = GdnRunEnv::load(kv_compare, true);
+#if defined(__HIP_PLATFORM_AMD__)
+    // Track 4 (Session 11 Part 15, opt-in default 0): dual-N PFG GEMM flag for in_proj_qkv + in_proj_z fusion.
+    const bool run_pf_fuse_qkvz = strata_pf_fuse_qkvz_enabled();
+    (void) run_pf_fuse_qkvz;
+#endif
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     const char* run_moe_combine_reuse = std::getenv("STRATA_PF_MOE_COMBINE_REUSE");
     const int run_moe_direct_ids = moe_metadata_mode(std::getenv("STRATA_PF_MOE_DIRECT_IDS"));

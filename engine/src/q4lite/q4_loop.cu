@@ -1,5 +1,8 @@
 // src/q4lite/q4_loop.cu - see q4_loop.hpp.  Self-contained: a safetensors reader (BF16 -> fp32), the weights on the device and five small kernels.
 #include "q4_loop.hpp"
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#include "swift_w7_q4lite_callsite_bridge_gfx1101.hpp"
+#endif
 #include "strata/core/hip_wave32_primitives.cuh"
 
 #include <algorithm>

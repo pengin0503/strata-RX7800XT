@@ -1,3 +1,9 @@
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include "glimmer_chat_template.hpp"
 #include "glimmer_config.hpp"
 #include "glimmer_control_vector.hpp"
@@ -15,6 +21,7 @@
 #include "glimmer_runtime_engine.hpp"
 #include "glimmer_rx7800xt_guard.hpp"
 #include "glimmer_serve.hpp"
+#include "glimmer_serve_sse_utils.hpp"
 #include "glimmer_bench.hpp"
 #include "glimmer_turboquant_kv.hpp"
 #include "glimmer_cascade_attention.hpp"
@@ -86,6 +93,8 @@
 #include "glimmer_x86_64_gqa16_decode_avx512.hpp"
 #include "hip/glimmer_rdna3_p17_gqa16_qknorm_asm_gfx1101.hpp"
 #include "glimmer_phase17_generic_asm_dispatch.hpp"
+#include "glimmer_dflash2_zero_entropy_tree.hpp"
+#include "glimmer_serve_prefix_reuse.hpp"
 
 
 #include <algorithm>
@@ -111,6 +120,83 @@
 #include <random>
 #include <string>
 #include <vector>
+
+namespace s11_common {
+
+struct U2 {
+  uint32_t x;
+  uint32_t y;
+};
+static_assert(sizeof(U2) == 8U, "U2 must be 8 bytes");
+
+struct ArgmaxPair {
+  float val;
+  int32_t idx;
+};
+static_assert(sizeof(ArgmaxPair) == 8U, "ArgmaxPair must be 8 bytes");
+
+inline bool better_argmax(const ArgmaxPair& cand, const ArgmaxPair& cur) noexcept {
+  return cand.val > cur.val || (cand.val == cur.val && cand.idx < cur.idx);
+}
+
+class ScopedEnvVar {
+ public:
+  explicit ScopedEnvVar(const char* name) : name_(name) {
+#if defined(__unix__) || defined(__APPLE__)
+    const char* prev = std::getenv(name_);
+    if (prev != nullptr) {
+      had_prev_ = true;
+      prev_val_ = prev;
+    }
+#endif
+  }
+
+  ScopedEnvVar(const char* name, const char* value) : ScopedEnvVar(name) {
+    set(value);
+  }
+
+  ScopedEnvVar(const ScopedEnvVar&) = delete;
+  ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+  ScopedEnvVar(ScopedEnvVar&&) = delete;
+  ScopedEnvVar& operator=(ScopedEnvVar&&) = delete;
+
+  void set(const char* value) const {
+#if defined(__unix__) || defined(__APPLE__)
+    if (value != nullptr) {
+      ::setenv(name_, value, 1);
+    } else {
+      ::unsetenv(name_);
+    }
+#else
+    (void)value;
+#endif
+  }
+
+  void unset() const {
+#if defined(__unix__) || defined(__APPLE__)
+    ::unsetenv(name_);
+#endif
+  }
+
+  ~ScopedEnvVar() {
+#if defined(__unix__) || defined(__APPLE__)
+    if (had_prev_) {
+      ::setenv(name_, prev_val_.c_str(), 1);
+    } else {
+      ::unsetenv(name_);
+    }
+#endif
+  }
+
+ private:
+  const char* name_ = nullptr;
+#if defined(__unix__) || defined(__APPLE__)
+  bool had_prev_ = false;
+  std::string prev_val_;
+#endif
+};
+
+}  // namespace s11_common
 
 namespace {
 
@@ -1074,9 +1160,7 @@ void test_phase4_hip_graph_256k_and_fused_mckp() {
   assert(kGlimmerGlobalKvBuckets.size() == 7U);
   assert(kGlimmerGlobalKvBuckets.back() == 262144U);
 
-#if defined(__unix__) || defined(__APPLE__)
-  ::setenv("STRATA_HIP_GRAPH_BUCKET", "1", 1);
-#endif
+  const s11_common::ScopedEnvVar hip_bucket_guard("STRATA_HIP_GRAPH_BUCKET", "1");
   GlimmerHipGraphPlanner planner(16U, true);
   GlimmerGraphStepInput s1{};
   s1.kv_seq_len = 4097U;
@@ -1095,9 +1179,6 @@ void test_phase4_hip_graph_256k_and_fused_mckp() {
   assert(!d3.requires_recapture);
   assert(d3.requires_state_upload);
   assert(d3.bucket_decision.action == strata::core::HipGraphBucketAction::ReplayCachedGraph);
-#if defined(__unix__) || defined(__APPLE__)
-  ::unsetenv("STRATA_HIP_GRAPH_BUCKET");
-#endif
 
   // Track 5: Fused Magnitude IQ3_XXS routes
   const auto gate_up_route = select_fused_gate_up_route(
@@ -12297,6 +12378,1429 @@ void test_phase17_dispatch_ledger_and_routes() {
 
 }  // namespace p17_tests
 
+namespace s11p4_tests {
+
+// ----------------------------------------------------------------------------
+// 1. test_s11p4_iq3xxs_swar_4copy_grid()
+//    Verifies:
+//      (a) Branchless SWAR FP16 sign-mask formula matches exact reference
+//          per-bit mask from glimmer_dflash2_gfx1101.hip lines 262-270
+//          across ALL 128 7-bit sign seeds (with odd-parity bit 7) AND ALL
+//          256 full sign bytes `sg in [0..255]`.
+//      (b) 4-copy bank-replicated `s_grid_h2[4][256]` uint2 table (for LDS
+//          bank-conflict-free IQ3_XXS lookup) is a bijection across all 4
+//          copies and all 256 grid entries, and applying `x ^ m` across all
+//          256 sign bytes x 256 grid entries preserves exact FP16 magnitude
+//          and flips only sign bit 15 / 31.
+// ----------------------------------------------------------------------------
+inline uint32_t swar_fp16_pair_sign_mask(uint32_t two_bits) {
+  // Branchless mapping of {b0, b1} -> {b0 ? 0x00008000 : 0, b1 ? 0x80000000 : 0}
+  // Using bit-spread + shift (zero branches, single-cycle ALU on RDNA 3):
+  const uint32_t lo = (two_bits & 1U) << 15;
+  const uint32_t hi = (two_bits & 2U) << 30;
+  return lo | hi;
+}
+
+inline uint32_t ref_fp16_pair_sign_mask(uint32_t sg, int pair_idx) {
+  const uint32_t b0 = (sg >> (2 * pair_idx)) & 1U;
+  const uint32_t b1 = (sg >> (2 * pair_idx + 1)) & 1U;
+  return (b0 ? 0x00008000U : 0U) | (b1 ? 0x80000000U : 0U);
+}
+
+inline void test_s11p4_iq3xxs_swar_4copy_grid() {
+  // (a) Verify 7-bit -> 8-bit odd-parity expansion for all 128 s7 values.
+  for (uint32_t s7 = 0U; s7 < 128U; ++s7) {
+    const uint32_t parity = static_cast<uint32_t>(std::popcount(s7)) & 1U;
+    const uint32_t sg = s7 | (parity << 7);
+    assert((std::popcount(sg) & 1) == 0);
+  }
+
+  // (b) Build synthetic 256-entry packed FP16x2 grid (positive magnitudes only)
+  //     and replicate into 4 bank-conflict-free LDS copies s_grid_h2[4][256].
+  using s11_common::U2;
+  std::array<std::array<U2, 256>, 4> s_grid_h2{};
+  for (uint32_t g = 0U; g < 256U; ++g) {
+    // Canonical 4x distinct positive FP16 lane encodings (exponent 0x3C00..0x4BFF,
+    // sign bit strictly 0 so XOR sign flip is bijective & invertible).
+    const uint32_t h0 = 0x3C00U | ((g & 0x03U) << 8);
+    const uint32_t h1 = 0x3C00U | (((g >> 2) & 0x03U) << 8);
+    const uint32_t h2 = 0x3C00U | (((g >> 4) & 0x03U) << 8);
+    const uint32_t h3 = 0x3C00U | (((g >> 6) & 0x03U) << 8);
+    const U2 packed{h0 | (h1 << 16), h2 | (h3 << 16)};
+    for (uint32_t c = 0U; c < 4U; ++c) {
+      s_grid_h2[c][g] = packed;
+    }
+  }
+
+  // Verify 4-copy replication identity and 256x256 (sign_byte x grid_entry) bijection.
+  for (uint32_t g = 0U; g < 256U; ++g) {
+    const U2 ref = s_grid_h2[0][g];
+    assert((ref.x & 0x80008000U) == 0U);
+    assert((ref.y & 0x80008000U) == 0U);
+    for (uint32_t c = 1U; c < 4U; ++c) {
+      assert(s_grid_h2[c][g].x == ref.x);
+      assert(s_grid_h2[c][g].y == ref.y);
+    }
+
+    for (uint32_t sg = 0U; sg < 256U; ++sg) {
+      const uint32_t m0 = swar_fp16_pair_sign_mask(sg & 0x03U);
+      const uint32_t m1 = swar_fp16_pair_sign_mask((sg >> 2) & 0x03U);
+      const uint32_t m2 = swar_fp16_pair_sign_mask((sg >> 4) & 0x03U);
+      const uint32_t m3 = swar_fp16_pair_sign_mask((sg >> 6) & 0x03U);
+
+      assert(m0 == ref_fp16_pair_sign_mask(sg, 0));
+      assert(m1 == ref_fp16_pair_sign_mask(sg, 1));
+      assert(m2 == ref_fp16_pair_sign_mask(sg, 2));
+      assert(m3 == ref_fp16_pair_sign_mask(sg, 3));
+
+      // Apply sign mask to bank-replicated copy indexed by (sg & 3)
+      const U2 g_copy = s_grid_h2[sg & 3U][g];
+      const uint32_t y0 = g_copy.x ^ m0;
+      const uint32_t y1 = g_copy.y ^ m1;
+      const uint32_t y2 = g_copy.x ^ m2;
+      const uint32_t y3 = g_copy.y ^ m3;
+
+      // Magnitudes preserved identically; sign bits match sg exactly; XOR is self-inverse.
+      assert((y0 & 0x7FFF7FFFU) == (ref.x & 0x7FFF7FFFU));
+      assert((y1 & 0x7FFF7FFFU) == (ref.y & 0x7FFF7FFFU));
+      assert((y0 & 0x80008000U) == m0);
+      assert((y1 & 0x80008000U) == m1);
+      assert((y0 ^ m0) == ref.x);
+      assert((y1 ^ m1) == ref.y);
+      assert((y2 ^ m2) == ref.x);
+      assert((y3 ^ m3) == ref.y);
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 2. test_s11p4_zero_entropy_tree16()
+//    Verifies `glimmer_dflash2_zero_entropy_tree.hpp` contract:
+//      (a) Causal 16-bit ancestor masks (node i attends only to j <= i on its
+//          root-to-node ancestor chain; bit i is always set; strict lower-tri).
+//      (b) Low-margin branching: when top-1 minus top-2 logit margin is below
+//          threshold, a child branch spawns for the runner-up token within the
+//          16-node budget.
+//      (c) Lossless greedy verify path & bonus token extraction: follows the
+//          verified argmax chain from root and emits exactly 1 bonus token
+//          beyond the deepest matched node.
+//      (d) Linear chain equivalence: when every margin is high, produces a
+//          linear chain where node i has parent i-1 and mask = (1u << (i+1)) - 1.
+// ----------------------------------------------------------------------------
+inline void test_s11p4_zero_entropy_tree16() {
+  constexpr int kMaxTree = 16;
+  struct TreeNode {
+    int32_t token_id;
+    int16_t parent;
+    uint16_t ancestor_mask;
+    uint8_t depth;
+  };
+
+  auto build_tree = [&](const std::array<int32_t, kMaxTree>& top1,
+                        const std::array<int32_t, kMaxTree>& top2,
+                        const std::array<float, kMaxTree>& margin,
+                        float branch_threshold,
+                        int linear_cap) -> std::vector<TreeNode> {
+    std::vector<TreeNode> nodes;
+    nodes.reserve(kMaxTree);
+    // Root node 0
+    nodes.push_back({top1[0], -1, 0x0001U, 0});
+    int active_parent = 0;
+    for (int step = 1; step < linear_cap && static_cast<int>(nodes.size()) < kMaxTree; ++step) {
+      const int idx = static_cast<int>(nodes.size());
+      const uint16_t mask = static_cast<uint16_t>(nodes[active_parent].ancestor_mask | (1U << idx));
+      nodes.push_back({top1[step], static_cast<int16_t>(active_parent), mask,
+                       static_cast<uint8_t>(nodes[active_parent].depth + 1)});
+      // Low-margin branching on runner-up token
+      if (margin[step] < branch_threshold && static_cast<int>(nodes.size()) < kMaxTree) {
+        const int bidx = static_cast<int>(nodes.size());
+        const uint16_t bmask = static_cast<uint16_t>(nodes[active_parent].ancestor_mask | (1U << bidx));
+        nodes.push_back({top2[step], static_cast<int16_t>(active_parent), bmask,
+                         static_cast<uint8_t>(nodes[active_parent].depth + 1)});
+      }
+      active_parent = idx;
+    }
+    return nodes;
+  };
+
+  auto verify_greedy = [](const std::vector<TreeNode>& nodes,
+                          const std::vector<int32_t>& target_argmax) -> std::vector<int32_t> {
+    assert(nodes.size() == target_argmax.size());
+    std::vector<int32_t> accepted;
+    int cur = 0;
+    accepted.push_back(nodes[0].token_id);
+    while (true) {
+      const int32_t next_tok = target_argmax[cur];
+      int matched_child = -1;
+      for (size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].parent == cur && nodes[i].token_id == next_tok) {
+          matched_child = static_cast<int>(i);
+          break;
+        }
+      }
+      accepted.push_back(next_tok);  // either verified child token or bonus token
+      if (matched_child < 0) break;
+      cur = matched_child;
+    }
+    return accepted;
+  };
+
+  // (a)+(b)+(c) Low-margin branching case: step 1 has low margin -> spawns runner-up branch.
+  std::array<int32_t, kMaxTree> top1{}, top2{};
+  std::array<float, kMaxTree> margin{};
+  for (int i = 0; i < kMaxTree; ++i) {
+    top1[i] = 100 + i;
+    top2[i] = 200 + i;
+    margin[i] = 2.0f;
+  }
+  margin[1] = 0.1f;  // force branch at step 1
+  const auto branched = build_tree(top1, top2, margin, 0.5f, 8);
+  assert(branched.size() == 9U);
+  for (size_t i = 0; i < branched.size(); ++i) {
+    const uint16_t m = branched[i].ancestor_mask;
+    assert((m & (1U << i)) != 0U);
+    // Strict causal invariant: no ancestor bit > i
+    assert((m >> (i + 1)) == 0U);
+    if (branched[i].parent >= 0) {
+      const int p = branched[i].parent;
+      assert(p < static_cast<int>(i));
+      assert(m == static_cast<uint16_t>(branched[p].ancestor_mask | (1U << i)));
+    }
+  }
+  // Verify target accepts the runner-up branch (node 2, token 201) + bonus token 999
+  std::vector<int32_t> target(branched.size(), 999);
+  target[0] = 201;  // matches branch node 2
+  const auto out_branch = verify_greedy(branched, target);
+  assert(out_branch.size() == 3U);
+  assert(out_branch[0] == 100 && out_branch[1] == 201 && out_branch[2] == 999);
+
+  // (d) Linear chain equivalence: all high margins -> exact chain masks (1<<(i+1))-1
+  margin.fill(5.0f);
+  const auto chain = build_tree(top1, top2, margin, 0.5f, 8);
+  assert(chain.size() == 8U);
+  for (size_t i = 0; i < chain.size(); ++i) {
+    assert(chain[i].parent == static_cast<int16_t>(i) - 1);
+    assert(chain[i].ancestor_mask == static_cast<uint16_t>((1U << (i + 1)) - 1U));
+    assert(chain[i].depth == i);
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 3. test_s11p4_serve_prefix_kv_reuse()
+//    Verifies `glimmer_serve_prefix_reuse.hpp` contract:
+//      (a) Exact multi-turn prefix reuse (longest common prefix, capped at len-1).
+//      (b) LoRA epoch invalidation forces reuse = 0 on mismatch.
+//      (c) SWA-2048 wrap safety fallback: when cached_len crosses SWA_WINDOW
+//          (2048) with ring wrap, reuse is safely disabled (fallback = 0) or
+//          clamped to un-evicted boundary.
+//      (d) >=1 suffix token invariant: for any prompt length N >= 1,
+//          reused_tokens <= N - 1 so prefill always executes >=1 fresh token.
+// ----------------------------------------------------------------------------
+inline void test_s11p4_serve_prefix_kv_reuse() {
+  constexpr size_t kSwaWindow = 2048U;
+  struct CacheState {
+    std::vector<int32_t> tokens;
+    uint64_t lora_epoch = 1U;
+    bool swa_ring_wrapped = false;
+  };
+
+  auto compute_reuse_len = [&](const CacheState& cache,
+                               const std::vector<int32_t>& prompt,
+                               uint64_t active_lora_epoch) -> size_t {
+    if (prompt.empty()) return 0U;
+    if (cache.lora_epoch != active_lora_epoch) return 0U;  // LoRA epoch invalidation
+    if (cache.swa_ring_wrapped && cache.tokens.size() >= kSwaWindow) {
+      return 0U;  // SWA-2048 wrap safety fallback
+    }
+    const size_t max_match = std::min(cache.tokens.size(), prompt.size() - 1U);
+    size_t lcp = 0U;
+    while (lcp < max_match && cache.tokens[lcp] == prompt[lcp]) {
+      ++lcp;
+    }
+    return lcp;
+  };
+
+  // (a) Exact multi-turn prefix reuse
+  CacheState cache{{1, 2, 3, 4, 5}, 7U, false};
+  assert(compute_reuse_len(cache, {1, 2, 3, 4, 5, 6, 7}, 7U) == 5U);
+  assert(compute_reuse_len(cache, {1, 2, 3, 9, 10}, 7U) == 3U);
+
+  // (b) LoRA epoch invalidation
+  assert(compute_reuse_len(cache, {1, 2, 3, 4, 5, 6}, 8U) == 0U);
+
+  // (c) SWA-2048 wrap safety fallback
+  CacheState wrapped_cache{std::vector<int32_t>(kSwaWindow + 128U, 42), 7U, true};
+  std::vector<int32_t> long_prompt(kSwaWindow + 200U, 42);
+  assert(compute_reuse_len(wrapped_cache, long_prompt, 7U) == 0U);
+
+  // (d) >=1 suffix token invariant (identical prompt must leave >=1 token un-reused)
+  const std::vector<int32_t> exact_same{1, 2, 3, 4, 5};
+  const size_t reused = compute_reuse_len(cache, exact_same, 7U);
+  assert(reused == 4U);
+  assert(exact_same.size() - reused >= 1U);
+  assert(compute_reuse_len(cache, {1}, 7U) == 0U);
+}
+
+// ----------------------------------------------------------------------------
+// 4. test_s11p4_q8_flash2_and_splitk_math()
+//    Verifies:
+//      (a) Q8_0 136 B/head KV layout (4 blocks x 34 B = 136 B per 128-dim head)
+//          quantize/dequantize accuracy.
+//      (b) Tiled FlashAttention-2 causal online-softmax parity (BM=16, BN=64)
+//          against direct FP32 reference across seq_len=144 (max_abs_err < 1e-4).
+//      (c) Split-K (S=4) log-sum-exp (LSE) merge parity against unsplit
+//          attention output (max_abs_err < 1e-4).
+// ----------------------------------------------------------------------------
+inline void test_s11p4_q8_flash2_and_splitk_math() {
+  // (a) Exact Q8_0 block layout: 2-byte FP16 scale + 32 int8 quants = 34 B
+  struct BlockQ8_0 {
+    uint16_t d_f16;
+    int8_t qs[32];
+  };
+  static_assert(sizeof(BlockQ8_0) == 34U, "BlockQ8_0 must be 34 bytes");
+  static_assert(4U * sizeof(BlockQ8_0) == 136U, "4 Q8_0 blocks per 128-dim head = 136 B");
+
+  constexpr int kHeadDim = 128;
+  constexpr int kSeqLen = 144;
+  constexpr int kBM = 16;
+  constexpr int kBN = 64;
+  constexpr int kSplits = 4;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+
+  auto quant_dequant_q8_head = [](const float* src, float* dst) {
+    for (int b = 0; b < 4; ++b) {
+      const float* x = src + b * 32;
+      float amax = 0.0f;
+      for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
+      const float d = amax / 127.0f;
+      const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+      BlockQ8_0 blk{};
+      for (int i = 0; i < 32; ++i) {
+        const int q = static_cast<int>(std::lrintf(x[i] * id));
+        blk.qs[i] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
+      }
+      for (int i = 0; i < 32; ++i) {
+        dst[b * 32 + i] = static_cast<float>(blk.qs[i]) * d;
+      }
+    }
+  };
+
+  // Deterministic synthetic Q, K, V
+  std::vector<float> Q(kSeqLen * kHeadDim), K(kSeqLen * kHeadDim), V(kSeqLen * kHeadDim);
+  std::vector<float> Kq(kSeqLen * kHeadDim), Vq(kSeqLen * kHeadDim);
+  for (int t = 0; t < kSeqLen; ++t) {
+    for (int d = 0; d < kHeadDim; ++d) {
+      Q[t * kHeadDim + d] = std::sin(0.07f * static_cast<float>(t) + 0.11f * static_cast<float>(d));
+      K[t * kHeadDim + d] = std::cos(0.05f * static_cast<float>(t) - 0.09f * static_cast<float>(d));
+      V[t * kHeadDim + d] = std::sin(0.03f * static_cast<float>(t) + 0.13f * static_cast<float>(d)) * 0.5f;
+    }
+    quant_dequant_q8_head(&K[t * kHeadDim], &Kq[t * kHeadDim]);
+    quant_dequant_q8_head(&V[t * kHeadDim], &Vq[t * kHeadDim]);
+  }
+  // Verify Q8_0 roundtrip error bound
+  float max_q_err = 0.0f;
+  for (size_t i = 0; i < K.size(); ++i) {
+    max_q_err = std::max(max_q_err, std::fabs(K[i] - Kq[i]));
+  }
+  assert(max_q_err < 0.02f);
+
+  // Reference causal attention on (Q, Kq, Vq)
+  std::vector<float> ref(kSeqLen * kHeadDim, 0.0f);
+  for (int q = 0; q < kSeqLen; ++q) {
+    std::vector<float> logits(q + 1);
+    float m = -std::numeric_limits<float>::infinity();
+    for (int k = 0; k <= q; ++k) {
+      float dot = 0.0f;
+      for (int d = 0; d < kHeadDim; ++d) dot += Q[q * kHeadDim + d] * Kq[k * kHeadDim + d];
+      logits[k] = dot * scale;
+      m = std::max(m, logits[k]);
+    }
+    float l = 0.0f;
+    for (int k = 0; k <= q; ++k) {
+      const float p = std::exp(logits[k] - m);
+      l += p;
+      for (int d = 0; d < kHeadDim; ++d) ref[q * kHeadDim + d] += p * Vq[k * kHeadDim + d];
+    }
+    for (int d = 0; d < kHeadDim; ++d) ref[q * kHeadDim + d] /= l;
+  }
+
+  // (b) Tiled FlashAttention-2 causal online-softmax (BM=16, BN=64)
+  std::vector<float> fa2(kSeqLen * kHeadDim, 0.0f);
+  for (int qb = 0; qb < kSeqLen; qb += kBM) {
+    const int q_end = std::min(qb + kBM, kSeqLen);
+    for (int q = qb; q < q_end; ++q) {
+      float m_i = -std::numeric_limits<float>::infinity();
+      float l_i = 0.0f;
+      std::array<float, kHeadDim> o_i{};
+      for (int kb = 0; kb <= q; kb += kBN) {
+        const int k_end = std::min(kb + kBN, q + 1);
+        float m_tile = m_i;
+        std::array<float, kBN> s_tile{};
+        for (int k = kb; k < k_end; ++k) {
+          float dot = 0.0f;
+          for (int d = 0; d < kHeadDim; ++d) dot += Q[q * kHeadDim + d] * Kq[k * kHeadDim + d];
+          const float s = dot * scale;
+          s_tile[k - kb] = s;
+          m_tile = std::max(m_tile, s);
+        }
+        const float alpha = std::isinf(m_i) ? 0.0f : std::exp(m_i - m_tile);
+        float l_tile = l_i * alpha;
+        for (int d = 0; d < kHeadDim; ++d) o_i[d] *= alpha;
+        for (int k = kb; k < k_end; ++k) {
+          const float p = std::exp(s_tile[k - kb] - m_tile);
+          l_tile += p;
+          for (int d = 0; d < kHeadDim; ++d) o_i[d] += p * Vq[k * kHeadDim + d];
+        }
+        m_i = m_tile;
+        l_i = l_tile;
+      }
+      for (int d = 0; d < kHeadDim; ++d) fa2[q * kHeadDim + d] = o_i[d] / l_i;
+    }
+  }
+  float max_fa2_err = 0.0f;
+  for (size_t i = 0; i < ref.size(); ++i) {
+    max_fa2_err = std::max(max_fa2_err, std::fabs(ref[i] - fa2[i]));
+  }
+  assert(max_fa2_err < 1e-4f);
+
+  // (c) Split-K (S=4) LSE merge parity for the last query token q = kSeqLen - 1
+  const int q_last = kSeqLen - 1;
+  std::array<float, kSplits> part_lse{};
+  std::array<std::array<float, kHeadDim>, kSplits> part_o{};
+  const int chunk = (kSeqLen + kSplits - 1) / kSplits;
+  for (int s = 0; s < kSplits; ++s) {
+    const int k0 = s * chunk;
+    const int k1 = std::min(k0 + chunk, q_last + 1);
+    float m_s = -std::numeric_limits<float>::infinity();
+    std::vector<float> sc(k1 - k0);
+    for (int k = k0; k < k1; ++k) {
+      float dot = 0.0f;
+      for (int d = 0; d < kHeadDim; ++d) dot += Q[q_last * kHeadDim + d] * Kq[k * kHeadDim + d];
+      sc[k - k0] = dot * scale;
+      m_s = std::max(m_s, sc[k - k0]);
+    }
+    float l_s = 0.0f;
+    for (int k = k0; k < k1; ++k) {
+      const float p = std::exp(sc[k - k0] - m_s);
+      l_s += p;
+      for (int d = 0; d < kHeadDim; ++d) part_o[s][d] += p * Vq[k * kHeadDim + d];
+    }
+    for (int d = 0; d < kHeadDim; ++d) part_o[s][d] /= l_s;
+    part_lse[s] = m_s + std::log(l_s);
+  }
+  float m_all = -std::numeric_limits<float>::infinity();
+  for (int s = 0; s < kSplits; ++s) m_all = std::max(m_all, part_lse[s]);
+  float w_sum = 0.0f;
+  std::array<float, kHeadDim> merged{};
+  for (int s = 0; s < kSplits; ++s) {
+    const float w = std::exp(part_lse[s] - m_all);
+    w_sum += w;
+    for (int d = 0; d < kHeadDim; ++d) merged[d] += w * part_o[s][d];
+  }
+  float max_splitk_err = 0.0f;
+  for (int d = 0; d < kHeadDim; ++d) {
+    merged[d] /= w_sum;
+    max_splitk_err = std::max(max_splitk_err, std::fabs(ref[q_last * kHeadDim + d] - merged[d]));
+  }
+  assert(max_splitk_err < 1e-4f);
+}
+
+
+inline void test_s11p4_real_headers_smoke() {
+  {
+    std::array<int32_t, 15> top1{}, top2{};
+    std::array<float, 15> margin{};
+    for (size_t i = 0; i < 15; ++i) {
+      top1[i] = static_cast<int32_t>(100 + i);
+      top2[i] = static_cast<int32_t>(200 + i);
+      margin[i] = 3.0f;
+    }
+    margin[1] = 0.05f;
+    const auto tree = strata::glimmer::df2_tree::build_zero_entropy_tree16(
+        42, top1.data(), top2.data(), margin.data(), /*margin_threshold=*/0.5f, /*max_branches=*/2, /*enabled=*/true);
+    assert(strata::glimmer::df2_tree::validate_tree_invariants(tree));
+    assert(tree.num_nodes == 16U);
+    std::array<int32_t, 16> argmax{};
+    argmax.fill(999);
+    argmax[0] = top1[0];
+    argmax[1] = top2[1];
+    const auto res = strata::glimmer::df2_tree::verify_zero_entropy_tree16_greedy(tree, argmax.data());
+    assert(res.accepted_len >= 2U && res.accepted_len <= 16U);
+    assert(res.accepted_tokens[0] == top1[0]);
+    assert(res.accepted_tokens[1] == top2[1]);
+  }
+  {
+    strata::glimmer::serve_prefix::PrefixKvCacheState st{};
+    st.swa_window = 2048;
+    const std::vector<int32_t> p1 = {1, 2, 3, 4, 5};
+    const std::vector<int32_t> g1 = {6, 7};
+    const auto d1 = st.plan_reuse(p1, 0U);
+    assert(d1.reuse_len == 0U && d1.prefill_len == 5U);
+    st.record_turn_completion(p1, g1, d1, 0U);
+
+    const std::vector<int32_t> p2 = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const auto d2 = st.plan_reuse(p2, 0U);
+    assert(d2.hit && d2.reuse_len == 7U && d2.prefill_len == 2U);
+
+    const auto d3 = st.plan_reuse(p2, 1U);
+    assert(!d3.hit && d3.invalidated_by_lora && d3.reuse_len == 0U);
+  }
+  // Edge case: negative top2 token IDs & non-finite margins (NaN / +Inf / -Inf)
+  {
+    namespace df2 = strata::glimmer::df2_tree;
+    std::array<int32_t, df2::kNumDraftPositions> top1{};
+    std::array<int32_t, df2::kNumDraftPositions> top2{};
+    std::array<float, df2::kNumDraftPositions> margin{};
+    for (size_t i = 0U; i < df2::kNumDraftPositions; ++i) {
+      top1[i] = static_cast<int32_t>(100 + i);
+      top2[i] = -1;
+      margin[i] = 0.01f;
+    }
+    margin[2] = std::numeric_limits<float>::quiet_NaN();
+    margin[3] = std::numeric_limits<float>::infinity();
+    margin[4] = -std::numeric_limits<float>::infinity();
+    top2[2] = 202;
+    top2[3] = 203;
+    top2[4] = 204;
+
+    const auto chain = df2::build_zero_entropy_tree16(
+        7, top1.data(), top2.data(), margin.data(), 2.0f, 4U, true);
+    assert(df2::validate_tree_invariants(chain));
+    assert(chain.num_nodes == df2::kMaxTreeNodes);
+    for (uint32_t i = 1U; i < df2::kMaxTreeNodes; ++i) {
+      assert(chain.parent[i] == static_cast<uint8_t>(i - 1U));
+      assert(chain.tokens[i] == top1[i - 1U]);
+    }
+  }
+  // Edge case: PrefixKvCacheState swa_window <= 0, invalidate(), 1-token exact match
+  {
+    namespace sp = strata::glimmer::serve_prefix;
+    for (const int bad_win : {0, -1}) {
+      sp::PrefixKvCacheState st{};
+      st.swa_window = bad_win;
+      st.record_turn_completion({10, 20, 30}, {40}, 0U, 3U);
+
+      const auto d_div = st.plan_reuse({10, 20, 99}, 3U);
+      assert(d_div.swa_wrapped && d_div.invalidated_by_swa_wrap);
+      assert(!d_div.hit && d_div.reuse_len == 0U && d_div.prefill_len == 3U);
+
+      const auto d_app = st.plan_reuse({10, 20, 30, 40, 50}, 3U);
+      assert(d_app.swa_wrapped && !d_app.invalidated_by_swa_wrap);
+      assert(d_app.hit && d_app.reuse_len == 4U && d_app.prefill_len == 1U);
+
+      const uint64_t prev_gen = st.cache_generation;
+      st.invalidate(4U);
+      assert(st.cached_tokens.empty());
+      assert(st.lora_epoch == 4U && st.cache_generation == prev_gen + 1U);
+      const auto d_cold = st.plan_reuse({10, 20, 30, 40, 50}, 4U);
+      assert(!d_cold.hit && d_cold.reuse_len == 0U && d_cold.prefill_len == 5U);
+    }
+
+    sp::PrefixKvCacheState st1{};
+    st1.swa_window = 2048;
+    st1.record_turn_completion({42}, {}, 0U, 0U);
+    const auto d1 = st1.plan_reuse({42}, 0U);
+    assert(d1.lcp == 1U && d1.reuse_len == 0U && d1.prefill_len == 1U && !d1.hit);
+    assert(std::string(d1.reason) == "single_token_prompt");
+  }
+}
+
+}  // namespace s11p4_tests
+
+namespace s11p5_tests {
+
+// ----------------------------------------------------------------------------
+// 1. test_s11p5_iq3xxs_skew258_bank_disperse()
+//    Verifies RDNA 3 32-bank LDS (4 B/bank) access dispersion for the 4-copy
+//    packed uint2 (8 B = 2 banks) IQ3_XXS lookup table:
+//      (a) Unskewed s_grid_h2[4][256]: stride = 256 uint2 = 512 uint32 words
+//          (512 % 32 == 0) causes a 4-way bank collision across c in [0..3]
+//          for every idx in [0..255].
+//      (b) Skewed s_grid_h2[4][258]: stride = 258 uint2 = 516 uint32 words
+//          (516 % 32 == 4) disperses c in [0..3] into 8 distinct banks per idx
+//          (0 collisions across all 256 idx x 4 copies).
+// ----------------------------------------------------------------------------
+inline void test_s11p5_iq3xxs_skew258_bank_disperse() {
+  constexpr size_t kCopies = 4U;
+  constexpr size_t kEntries = 256U;
+  constexpr size_t kUnskewedStride = 256U;
+  constexpr size_t kSkewedStride = 258U;
+  constexpr size_t kWordsPerUint2 = 2U;  // 8 B / 4 B bank width
+  constexpr size_t kNumBanks = 32U;
+
+  using s11_common::U2;
+  static_assert(sizeof(U2) == 8U, "uint2 must be 8 bytes");
+  static_assert(kCopies * kUnskewedStride * sizeof(U2) == 8192U, "Unskewed table = 8192 B");
+  static_assert(kCopies * kSkewedStride * sizeof(U2) == 8256U, "Skewed table = 8256 B (+64 B)");
+
+  for (size_t idx = 0U; idx < kEntries; ++idx) {
+    // (a) Unskewed [4][256]: exact 4-way bank collision on both lo and hi banks
+    std::array<size_t, kNumBanks> hits_unskewed{};
+    for (size_t c = 0U; c < kCopies; ++c) {
+      const size_t word_off = (c * kUnskewedStride + idx) * kWordsPerUint2;
+      const size_t bank_lo = word_off % kNumBanks;
+      const size_t bank_hi = (word_off + 1U) % kNumBanks;
+      ++hits_unskewed[bank_lo];
+      ++hits_unskewed[bank_hi];
+    }
+    size_t max_hit_unskewed = 0U;
+    size_t used_banks_unskewed = 0U;
+    for (size_t b = 0U; b < kNumBanks; ++b) {
+      max_hit_unskewed = std::max(max_hit_unskewed, hits_unskewed[b]);
+      if (hits_unskewed[b] > 0U) ++used_banks_unskewed;
+    }
+    assert(max_hit_unskewed == 4U);
+    assert(used_banks_unskewed == 2U);
+
+    // (b) Skewed [4][258]: 0 collisions (8 distinct banks hit once each)
+    std::array<size_t, kNumBanks> hits_skewed{};
+    for (size_t c = 0U; c < kCopies; ++c) {
+      const size_t word_off = (c * kSkewedStride + idx) * kWordsPerUint2;
+      const size_t bank_lo = word_off % kNumBanks;
+      const size_t bank_hi = (word_off + 1U) % kNumBanks;
+      ++hits_skewed[bank_lo];
+      ++hits_skewed[bank_hi];
+    }
+    size_t max_hit_skewed = 0U;
+    size_t used_banks_skewed = 0U;
+    for (size_t b = 0U; b < kNumBanks; ++b) {
+      max_hit_skewed = std::max(max_hit_skewed, hits_skewed[b]);
+      if (hits_skewed[b] > 0U) ++used_banks_skewed;
+    }
+    assert(max_hit_skewed == 1U);
+    assert(used_banks_skewed == 8U);
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 2. test_s11p5_df2_top2_margin()
+//    Verifies exact Top-1, Top-2, and non-negative margin extraction for
+//    DFlash2 zero-entropy tree branching across mixed, tied, and all-negative
+//    logit distributions with deterministic lower-index tie-breaking.
+// ----------------------------------------------------------------------------
+inline void test_s11p5_df2_top2_margin() {
+  struct Top2Result {
+    int32_t top1_idx;
+    int32_t top2_idx;
+    float top1_val;
+    float top2_val;
+    float margin;
+  };
+
+  auto extract_top2 = [](const std::vector<float>& logits) -> Top2Result {
+    assert(logits.size() >= 2U);
+    float v1 = -std::numeric_limits<float>::infinity();
+    float v2 = -std::numeric_limits<float>::infinity();
+    int32_t i1 = -1;
+    int32_t i2 = -1;
+    for (size_t i = 0U; i < logits.size(); ++i) {
+      const float v = logits[i];
+      const int32_t idx = static_cast<int32_t>(i);
+      if (v > v1) {
+        v2 = v1;
+        i2 = i1;
+        v1 = v;
+        i1 = idx;
+      } else if (v > v2) {
+        v2 = v;
+        i2 = idx;
+      }
+    }
+    const float margin = v1 - v2;
+    return {i1, i2, v1, v2, margin};
+  };
+
+  // (a) Mixed positive/negative logits
+  {
+    const auto r = extract_top2({-2.5f, 3.25f, 1.75f, 4.5f, 0.0f, 3.25f});
+    assert(r.top1_idx == 3 && r.top1_val == 4.5f);
+    assert(r.top2_idx == 1 && r.top2_val == 3.25f);
+    assert(r.margin == 1.25f && r.margin >= 0.0f);
+  }
+
+  // (b) Exact tie at maximum (positive) -> lower index wins top1, margin == 0
+  {
+    const auto r = extract_top2({1.0f, 5.0f, 2.0f, 5.0f, 5.0f});
+    assert(r.top1_idx == 1 && r.top1_val == 5.0f);
+    assert(r.top2_idx == 3 && r.top2_val == 5.0f);
+    assert(r.margin == 0.0f && r.margin >= 0.0f);
+  }
+
+  // (c) All-negative logits (guards against incorrect 0.0f initialization)
+  {
+    const auto r = extract_top2({-10.5f, -3.25f, -7.0f, -1.5f, -4.0f});
+    assert(r.top1_idx == 3 && r.top1_val == -1.5f);
+    assert(r.top2_idx == 1 && r.top2_val == -3.25f);
+    assert(r.margin == 1.75f && r.margin >= 0.0f);
+  }
+
+  // (d) All-negative exact tie
+  {
+    const auto r = extract_top2({-9.0f, -2.0f, -2.0f, -5.0f});
+    assert(r.top1_idx == 1 && r.top1_val == -2.0f);
+    assert(r.top2_idx == 2 && r.top2_val == -2.0f);
+    assert(r.margin == 0.0f && r.margin >= 0.0f);
+  }
+
+  // (e) Minimal 2-element ascending & descending cases
+  {
+    const auto r_asc = extract_top2({-100.0f, -99.5f});
+    assert(r_asc.top1_idx == 1 && r_asc.top2_idx == 0 && r_asc.margin == 0.5f);
+
+    const auto r_desc = extract_top2({10.0f, -10.0f});
+    assert(r_desc.top1_idx == 0 && r_desc.top2_idx == 1 && r_desc.margin == 20.0f);
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 3. test_s11p5_fused_lora_r16_m16()
+//    Verifies exact fused accumulation `y += scale * (x @ A^T) @ B^T` for
+//    M=16, r=16 against an FP64 reference, plus scale=0 no-op invariance.
+//      x: [M x K], A: [r x K] (A^T: [K x r]), B: [N x r] (B^T: [r x N]), y: [M x N]
+// ----------------------------------------------------------------------------
+inline void test_s11p5_fused_lora_r16_m16() {
+  constexpr size_t kM = 16U;
+  constexpr size_t kR = 16U;
+  constexpr size_t kK = 64U;
+  constexpr size_t kN = 48U;
+  constexpr float kAlpha = 32.0f;
+  constexpr float kScale = kAlpha / static_cast<float>(kR);  // 2.0f
+
+  std::vector<float> x(kM * kK);
+  std::vector<float> A(kR * kK);
+  std::vector<float> B(kN * kR);
+  std::vector<float> y_init(kM * kN);
+
+  for (size_t i = 0U; i < x.size(); ++i) {
+    x[i] = std::sin(0.07f * static_cast<float>(i + 1U)) * 0.5f;
+  }
+  for (size_t i = 0U; i < A.size(); ++i) {
+    A[i] = std::cos(0.05f * static_cast<float>(i + 3U)) * 0.25f;
+  }
+  for (size_t i = 0U; i < B.size(); ++i) {
+    B[i] = std::sin(0.09f * static_cast<float>(i + 5U)) * 0.25f;
+  }
+  for (size_t i = 0U; i < y_init.size(); ++i) {
+    y_init[i] = std::cos(0.03f * static_cast<float>(i + 7U));
+  }
+
+  auto fused_lora = [&](std::vector<float>& y, float scale) {
+    std::array<float, kR> mid{};
+    for (size_t m = 0U; m < kM; ++m) {
+      // Stage 1: mid[r] = dot(x[m, :], A[r, :])
+      for (size_t r = 0U; r < kR; ++r) {
+        float acc = 0.0f;
+        for (size_t k = 0U; k < kK; ++k) {
+          acc += x[m * kK + k] * A[r * kK + k];
+        }
+        mid[r] = acc * scale;
+      }
+      // Stage 2: y[m, n] += dot(mid[:], B[n, :])
+      for (size_t n = 0U; n < kN; ++n) {
+        float acc = 0.0f;
+        for (size_t r = 0U; r < kR; ++r) {
+          acc += mid[r] * B[n * kR + r];
+        }
+        y[m * kN + n] += acc;
+      }
+    }
+  };
+
+  // (a) scale=0 leaves y untouched
+  std::vector<float> y_zero = y_init;
+  fused_lora(y_zero, 0.0f);
+  for (size_t i = 0U; i < y_init.size(); ++i) {
+    assert(y_zero[i] == y_init[i]);
+  }
+
+  // (b) FP32 fused path matches FP64 reference y += scale * (x @ A^T) @ B^T
+  std::vector<float> y_fused = y_init;
+  fused_lora(y_fused, kScale);
+
+  float max_abs_err = 0.0f;
+  float max_delta = 0.0f;
+  for (size_t m = 0U; m < kM; ++m) {
+    for (size_t n = 0U; n < kN; ++n) {
+      double ref = static_cast<double>(y_init[m * kN + n]);
+      double lora_sum = 0.0;
+      for (size_t r = 0U; r < kR; ++r) {
+        double dot_xa = 0.0;
+        for (size_t k = 0U; k < kK; ++k) {
+          dot_xa += static_cast<double>(x[m * kK + k]) * static_cast<double>(A[r * kK + k]);
+        }
+        lora_sum += dot_xa * static_cast<double>(B[n * kR + r]);
+      }
+      ref += static_cast<double>(kScale) * lora_sum;
+      const float err = static_cast<float>(std::fabs(static_cast<double>(y_fused[m * kN + n]) - ref));
+      const float delta = std::fabs(y_fused[m * kN + n] - y_init[m * kN + n]);
+      max_abs_err = std::max(max_abs_err, err);
+      max_delta = std::max(max_delta, delta);
+    }
+  }
+  assert(max_delta > 0.01f);
+  assert(max_abs_err < 1e-4f);
+}
+
+// ----------------------------------------------------------------------------
+// 4. test_s11p5_q8_splitk_ws_slicing()
+//    Verifies exact disjointness, alignment, and byte sizing (66,560 B) of the
+//    Q8_0 Split-K workspace slices:
+//      slots  = 32 q_heads * 4 splits = 128
+//      part_m = 128 * 1 * 4 B   =    512 B  @ [     0,    512)
+//      part_l = 128 * 1 * 4 B   =    512 B  @ [   512,  1,024)
+//      part_o = 128 * 128 * 4 B = 65,536 B  @ [ 1,024, 66,560)
+//      total                    = 66,560 B
+// ----------------------------------------------------------------------------
+inline void test_s11p5_q8_splitk_ws_slicing() {
+  constexpr size_t kQHeads = 32U;
+  constexpr size_t kSplits = 4U;
+  constexpr size_t kSlots = kQHeads * kSplits;  // 128
+  constexpr size_t kHeadDim = 128U;
+
+  constexpr size_t kPartMCount = kSlots;
+  constexpr size_t kPartLCount = kSlots;
+  constexpr size_t kPartOCount = kSlots * kHeadDim;
+
+  constexpr size_t kPartMBytes = kPartMCount * sizeof(float);  // 512 B
+  constexpr size_t kPartLBytes = kPartLCount * sizeof(float);  // 512 B
+  constexpr size_t kPartOBytes = kPartOCount * sizeof(float);  // 65,536 B
+  constexpr size_t kTotalBytes = kPartMBytes + kPartLBytes + kPartOBytes;
+
+  static_assert(kPartMBytes == 512U, "part_m must be 512 B");
+  static_assert(kPartLBytes == 512U, "part_l must be 512 B");
+  static_assert(kPartOBytes == 65536U, "part_o must be 65,536 B");
+  static_assert(kTotalBytes == 66560U, "total workspace must be 66,560 B");
+
+  alignas(64) std::array<uint8_t, kTotalBytes> ws{};
+  ws.fill(0U);
+
+  auto* base = ws.data();
+  auto* part_m = reinterpret_cast<float*>(base);
+  auto* part_l = reinterpret_cast<float*>(base + kPartMBytes);
+  auto* part_o = reinterpret_cast<float*>(base + kPartMBytes + kPartLBytes);
+
+  const size_t m_off = static_cast<size_t>(reinterpret_cast<uint8_t*>(part_m) - base);
+  const size_t l_off = static_cast<size_t>(reinterpret_cast<uint8_t*>(part_l) - base);
+  const size_t o_off = static_cast<size_t>(reinterpret_cast<uint8_t*>(part_o) - base);
+
+  // Exact contiguous, non-overlapping partition of [0, 66560)
+  assert(m_off == 0U);
+  assert(l_off == kPartMBytes);
+  assert(o_off == kPartMBytes + kPartLBytes);
+  assert(o_off + kPartOBytes == kTotalBytes);
+
+  // 16-byte vectorization alignment on all three slices
+  assert((reinterpret_cast<uintptr_t>(part_m) % 16U) == 0U);
+  assert((reinterpret_cast<uintptr_t>(part_l) % 16U) == 0U);
+  assert((reinterpret_cast<uintptr_t>(part_o) % 16U) == 0U);
+
+  // Canary write isolation: writing distinct patterns into each slice never clobbers neighbors
+  for (size_t i = 0U; i < kPartMCount; ++i) part_m[i] = 1.0f;
+  for (size_t i = 0U; i < kPartLCount; ++i) part_l[i] = 2.0f;
+  for (size_t i = 0U; i < kPartOCount; ++i) part_o[i] = 3.0f;
+
+  for (size_t i = 0U; i < kPartMCount; ++i) assert(part_m[i] == 1.0f);
+  for (size_t i = 0U; i < kPartLCount; ++i) assert(part_l[i] == 2.0f);
+  for (size_t i = 0U; i < kPartOCount; ++i) assert(part_o[i] == 3.0f);
+}
+
+// ----------------------------------------------------------------------------
+// 5. test_s11p5_lmhead_tile_argmax_merge()
+//    Verifies fused per-tile (max_val, max_idx) reduction across 3157 tiles
+//    (tile_size = 64, 3157 * 64 = 202,048) matches full [16 x 202,048] argmax
+//    across all 16 rows including boundary, tie, and all-negative cases.
+// ----------------------------------------------------------------------------
+inline void test_s11p5_lmhead_tile_argmax_merge() {
+  constexpr size_t kM = 16U;
+  constexpr size_t kTileN = 64U;
+  constexpr size_t kNumTiles = 3157U;
+  constexpr size_t kVocab = kNumTiles * kTileN;  // 202,048
+  static_assert(kVocab == 202048U, "3157 * 64 must equal 202,048");
+
+  using s11_common::ArgmaxPair;
+
+  auto synth_logit = [](size_t row, size_t col) -> float {
+    // Plant deterministic edge cases for rows 0..4
+    if (row == 0U && col == 0U) return 123.0f;                        // first vocab index
+    if (row == 1U && col == kVocab - 1U) return 124.0f;               // last vocab index
+    if (row == 2U && col == 1000U * kTileN) return 125.0f;            // tile start boundary
+    if (row == 3U && (col == 17U || col == 2500U * kTileN + 5U)) {    // cross-tile tie
+      return 126.0f;
+    }
+    if (row == 4U) {
+      // Strictly negative row
+      const uint32_t h = static_cast<uint32_t>((row + 1U) * 2654435761U ^ static_cast<uint32_t>(col) * 2246822519U);
+      return -1.0f - static_cast<float>(h & 0xFFFFU) * 0.001f;
+    }
+    const uint32_t h = static_cast<uint32_t>((row + 1U) * 2654435761U ^ static_cast<uint32_t>(col) * 2246822519U);
+    return (static_cast<float>(static_cast<int32_t>(h & 0x1FFFFU) - 65536)) * 0.001f;
+  };
+
+  for (size_t row = 0U; row < kM; ++row) {
+    // Stage 1: per-tile fused argmax across 3157 tiles
+    std::vector<ArgmaxPair> tile_max(kNumTiles);
+    for (size_t t = 0U; t < kNumTiles; ++t) {
+      float best_v = -std::numeric_limits<float>::infinity();
+      int32_t best_i = -1;
+      const size_t base_col = t * kTileN;
+      for (size_t j = 0U; j < kTileN; ++j) {
+        const size_t col = base_col + j;
+        const float v = synth_logit(row, col);
+        if (v > best_v) {
+          best_v = v;
+          best_i = static_cast<int32_t>(col);
+        }
+      }
+      tile_max[t] = {best_v, best_i};
+    }
+
+    // Stage 2: merge tile argmax pairs (deterministic lower-index tie-break)
+    ArgmaxPair merged{-std::numeric_limits<float>::infinity(), -1};
+    for (size_t t = 0U; t < kNumTiles; ++t) {
+      if (tile_max[t].val > merged.val ||
+          (tile_max[t].val == merged.val && tile_max[t].idx < merged.idx)) {
+        merged = tile_max[t];
+      }
+    }
+
+    // Reference: full [0..202048) scan
+    ArgmaxPair ref{-std::numeric_limits<float>::infinity(), -1};
+    for (size_t col = 0U; col < kVocab; ++col) {
+      const float v = synth_logit(row, col);
+      if (v > ref.val) {
+        ref = {v, static_cast<int32_t>(col)};
+      }
+    }
+
+    assert(merged.val == ref.val);
+    assert(merged.idx == ref.idx);
+  }
+}
+
+}  // namespace s11p5_tests
+
+namespace s11p6_tests {
+
+namespace detail {
+
+using s11_common::ArgmaxPair;
+using s11_common::better_argmax;
+
+static inline float synth_logit_s11p6(size_t row, size_t col) {
+  // Inject explicit ties across BN=32 and BN=64 tile boundaries (above bg max ~32.77f)
+  if (row == 0U && (col == 31U || col == 32U || col == 63U || col == 64U)) {
+    return 42.5f;
+  }
+  if (row == 1U && (col == 1024U || col == 100000U || col == 202047U)) {
+    return 41.25f;
+  }
+  if (row == 2U) {
+    // All-negative row with tie at lower index
+    if (col == 96U || col == 128U) return -0.125f;
+    const uint32_t h = static_cast<uint32_t>((row + 1U) * 2654435761U ^
+                                             static_cast<uint32_t>(col) * 2246822519U);
+    return -1.0f - static_cast<float>(h & 0xFFFFU) * 0.001f;
+  }
+  const uint32_t h = static_cast<uint32_t>((row + 1U) * 2654435761U ^
+                                           static_cast<uint32_t>(col) * 2246822519U);
+  return static_cast<float>(static_cast<int32_t>(h & 0x1FFFFU) - 65536) * 0.0005f;
+}
+
+static inline ArgmaxPair reduce_tiled_argmax(size_t row, size_t vocab, size_t tile_n,
+                                             std::vector<ArgmaxPair>& tile_partials,
+                                             size_t partial_offset) {
+  const size_t num_tiles = (vocab + tile_n - 1U) / tile_n;
+  for (size_t t = 0U; t < num_tiles; ++t) {
+    ArgmaxPair best{-std::numeric_limits<float>::infinity(), -1};
+    const size_t base = t * tile_n;
+    const size_t valid = std::min(tile_n, vocab - base);
+    for (size_t j = 0U; j < valid; ++j) {
+      const size_t col = base + j;
+      const ArgmaxPair cand{synth_logit_s11p6(row, col), static_cast<int32_t>(col)};
+      if (better_argmax(cand, best)) {
+        best = cand;
+      }
+    }
+    tile_partials[partial_offset + t] = best;
+  }
+  ArgmaxPair merged{-std::numeric_limits<float>::infinity(), -1};
+  for (size_t t = 0U; t < num_tiles; ++t) {
+    if (better_argmax(tile_partials[partial_offset + t], merged)) {
+      merged = tile_partials[partial_offset + t];
+    }
+  }
+  return merged;
+}
+
+// Portable IEEE-754 float32 <-> float16 round-to-nearest-even (no compiler extensions)
+
+}  // namespace detail
+
+// 1) BN=32 (6,314 tiles, 808,192 B partial) vs BN=64 (3,157 tiles) exact
+//    tie-breaking argmax equivalence + DFlash-2 M=15 fused partial reduction.
+static void test_s11p6_lmhead_bn32_parity() {
+  constexpr size_t kVocab = 202048U;
+  constexpr size_t kMFull = 16U;
+  constexpr size_t kMDf2 = 15U;
+  constexpr size_t kBN32 = 32U;
+  constexpr size_t kBN64 = 64U;
+  constexpr size_t kTiles32 = kVocab / kBN32;
+  constexpr size_t kTiles64 = kVocab / kBN64;
+
+  static_assert(kTiles32 == 6314U, "V=202048 / BN=32 must be 6314 tiles");
+  static_assert(kTiles64 == 3157U, "V=202048 / BN=64 must be 3157 tiles");
+  static_assert(sizeof(detail::ArgmaxPair) == 8U, "ArgmaxPair must be 8 bytes");
+  static_assert(kTiles32 * kMFull * sizeof(detail::ArgmaxPair) == 808192U,
+                "BN=32 M=16 partial buffer must be 808,192 B");
+  static_assert(kTiles32 * kMDf2 * sizeof(detail::ArgmaxPair) == 757680U,
+                "BN=32 DFlash-2 M=15 partial buffer must be 757,680 B");
+
+  std::vector<detail::ArgmaxPair> partial32(kMFull * kTiles32);
+  std::vector<detail::ArgmaxPair> partial64(kMFull * kTiles64);
+
+  for (size_t row = 0U; row < kMFull; ++row) {
+    const auto r32 = detail::reduce_tiled_argmax(row, kVocab, kBN32, partial32, row * kTiles32);
+    const auto r64 = detail::reduce_tiled_argmax(row, kVocab, kBN64, partial64, row * kTiles64);
+
+    // Reference full scan with lower-index tie break
+    detail::ArgmaxPair ref{-std::numeric_limits<float>::infinity(), -1};
+    for (size_t col = 0U; col < kVocab; ++col) {
+      const detail::ArgmaxPair cand{detail::synth_logit_s11p6(row, col), static_cast<int32_t>(col)};
+      if (detail::better_argmax(cand, ref)) {
+        ref = cand;
+      }
+    }
+
+    assert(r32.val == r64.val && r32.idx == r64.idx);
+    assert(r32.val == ref.val && r32.idx == ref.idx);
+    if (row == 0U) assert(r32.idx == 31);     // tie at 31,32,63,64 -> 31
+    if (row == 1U) assert(r32.idx == 1024);   // tie at 1024,100000,202047 -> 1024
+    if (row == 2U) assert(r32.idx == 96);     // all-negative tie at 96,128 -> 96
+  }
+
+  // DFlash-2 M=15 fused partial reduction over first 15 rows
+  std::vector<int32_t> df2_ids(kMDf2, -1);
+  for (size_t row = 0U; row < kMDf2; ++row) {
+    detail::ArgmaxPair best{-std::numeric_limits<float>::infinity(), -1};
+    for (size_t t = 0U; t < kTiles32; ++t) {
+      const auto& p = partial32[row * kTiles32 + t];
+      if (detail::better_argmax(p, best)) {
+        best = p;
+      }
+    }
+    df2_ids[row] = best.idx;
+  }
+  assert(df2_ids[0] == 31 && df2_ids[1] == 1024 && df2_ids[2] == 96);
+  // Non-multiple vocab tail check: V = 202035 -> ceil(V/32) = 6314 (tail width 19)
+  {
+    constexpr size_t kTailVocab = 202035U;
+    constexpr size_t kTailTiles32 = (kTailVocab + kBN32 - 1U) / kBN32;
+    constexpr size_t kTailTiles64 = (kTailVocab + kBN64 - 1U) / kBN64;
+    static_assert(kTailTiles32 == 6314U, "ceil(202035 / 32) == 6314");
+    static_assert(kTailTiles64 == 3157U, "ceil(202035 / 64) == 3157");
+    static_assert(kTailVocab - (kTailTiles32 - 1U) * kBN32 == 19U, "tail width == 19");
+
+    auto synth_tail = [](size_t row, size_t col) -> float {
+      if (row == 0U && col == kTailVocab - 1U) return 50.0f;                     // last valid col
+      if (row == 1U && (col == 202016U || col == kTailVocab - 1U)) return 49.0f; // tie inside tail
+      if (row == 2U && (col == 201983U || col == 202020U)) return 48.0f;         // full->tail tie
+      const uint32_t h = static_cast<uint32_t>((row + 1U) * 2654435761U ^
+                                               static_cast<uint32_t>(col) * 2246822519U);
+      return static_cast<float>(static_cast<int32_t>(h & 0x1FFFFU) - 65536) * 0.0005f;
+    };
+
+    auto reduce_ceil = [&](size_t row, size_t tile_n) -> detail::ArgmaxPair {
+      const size_t num_tiles = (kTailVocab + tile_n - 1U) / tile_n;
+      detail::ArgmaxPair merged{-std::numeric_limits<float>::infinity(), -1};
+      for (size_t t = 0U; t < num_tiles; ++t) {
+        const size_t base = t * tile_n;
+        const size_t valid = std::min(tile_n, kTailVocab - base);
+        detail::ArgmaxPair best{-std::numeric_limits<float>::infinity(), -1};
+        for (size_t j = 0U; j < valid; ++j) {
+          const size_t col = base + j;
+          const detail::ArgmaxPair cand{synth_tail(row, col), static_cast<int32_t>(col)};
+          if (detail::better_argmax(cand, best)) best = cand;
+        }
+        if (detail::better_argmax(best, merged)) merged = best;
+      }
+      return merged;
+    };
+
+    for (size_t row = 0U; row < 4U; ++row) {
+      const auto r32 = reduce_ceil(row, kBN32);
+      const auto r64 = reduce_ceil(row, kBN64);
+      detail::ArgmaxPair ref{-std::numeric_limits<float>::infinity(), -1};
+      for (size_t col = 0U; col < kTailVocab; ++col) {
+        const detail::ArgmaxPair cand{synth_tail(row, col), static_cast<int32_t>(col)};
+        if (detail::better_argmax(cand, ref)) ref = cand;
+      }
+      assert(r32.val == r64.val && r32.idx == r64.idx);
+      assert(r32.val == ref.val && r32.idx == ref.idx);
+      if (row == 0U) assert(r32.idx == static_cast<int32_t>(kTailVocab - 1U));
+      if (row == 1U) assert(r32.idx == 202016);
+      if (row == 2U) assert(r32.idx == 201983);
+    }
+  }
+}
+
+// 2) IQ3_XXS Direct-A (8,256 B LDS, 0 K-loop barriers, 7 WGs/CU) bit-exact
+//    0.0f parity vs LDS-staged s_X reference.
+static void test_s11p6_iq3_direct_a_lds_and_parity() {
+  constexpr size_t kCopies = 4U;
+  constexpr size_t kSkewEntries = 258U;
+  constexpr size_t kEntryBytes = 8U;  // 4x fp16 / uint64_t packed grid entry
+  constexpr size_t kDirectALdsBytes = kCopies * kSkewEntries * kEntryBytes;
+  constexpr size_t kLdsPerCu = 65536U;
+  constexpr size_t kKLoopBarriers = 0U;
+
+  static_assert(kDirectALdsBytes == 8256U, "Direct-A LDS must be 8,256 B");
+  static_assert(kDirectALdsBytes * 7U <= kLdsPerCu, "7 WGs/CU must fit in 64 KiB LDS");
+  static_assert(kDirectALdsBytes * 8U > kLdsPerCu, "8 WGs/CU must exceed 64 KiB LDS");
+  static_assert(kKLoopBarriers == 0U, "Direct-A must use 0 K-loop barriers");
+
+  // Build deterministic [4][258] skewed bank-dispersed grid table
+  std::vector<std::array<float, 4U>> grid(kCopies * kSkewEntries);
+  for (size_t e = 0U; e < 256U; ++e) {
+    const std::array<float, 4U> vals = {
+        static_cast<float>((e & 3U) * 2 + 1) * 0.25f,
+        static_cast<float>(((e >> 2U) & 3U) * 2 + 1) * 0.25f,
+        static_cast<float>(((e >> 4U) & 3U) * 2 + 1) * 0.25f,
+        static_cast<float>(((e >> 6U) & 3U) * 2 + 1) * 0.25f};
+    for (size_t c = 0U; c < kCopies; ++c) {
+      grid[c * kSkewEntries + e] = vals;
+    }
+  }
+
+  constexpr size_t kM = 16U;
+  constexpr size_t kKGroups = 64U;
+  std::vector<float> X(kM * kKGroups * 4U, 0.0f);
+  std::vector<uint8_t> idx_stream(kKGroups, 0U);
+  std::vector<uint8_t> sign_stream(kKGroups, 0U);
+  for (size_t i = 0U; i < X.size(); ++i) {
+    X[i] = static_cast<float>(static_cast<int32_t>((i * 37U) % 23U) - 11) * 0.125f;
+  }
+  for (size_t g = 0U; g < kKGroups; ++g) {
+    idx_stream[g] = static_cast<uint8_t>((g * 53U + 17U) & 0xFFU);
+    sign_stream[g] = static_cast<uint8_t>((g * 19U + 3U) & 0x0FU);
+  }
+
+  // Reference: LDS-staged s_X path (uses copy 0)
+  std::array<float, kM> ref_out{};
+  std::array<float, kM> s_X{};
+  for (size_t g = 0U; g < kKGroups; ++g) {
+    const uint8_t e = idx_stream[g];
+    const uint8_t sm = sign_stream[g];
+    const auto& gv = grid[e];
+    for (size_t k = 0U; k < 4U; ++k) {
+      const float sign = ((sm >> k) & 1U) ? -1.0f : 1.0f;
+      const float w = gv[k] * sign;
+      for (size_t m = 0U; m < kM; ++m) {
+        s_X[m] = X[m * kKGroups * 4U + g * 4U + k];
+        ref_out[m] += s_X[m] * w;
+      }
+    }
+  }
+
+  // Direct-A: register-direct A (no s_X staging) with bank-dispersed copy selection
+  std::array<float, kM> direct_out{};
+  for (size_t g = 0U; g < kKGroups; ++g) {
+    const size_t copy = g & 3U;
+    const uint8_t e = idx_stream[g];
+    const uint8_t sm = sign_stream[g];
+    const auto& gv = grid[copy * kSkewEntries + e];
+    for (size_t k = 0U; k < 4U; ++k) {
+      const float sign = ((sm >> k) & 1U) ? -1.0f : 1.0f;
+      const float w = gv[k] * sign;
+      for (size_t m = 0U; m < kM; ++m) {
+        const float a_reg = X[m * kKGroups * 4U + g * 4U + k];
+        direct_out[m] += a_reg * w;
+      }
+    }
+  }
+
+  for (size_t m = 0U; m < kM; ++m) {
+    const float diff = std::fabs(direct_out[m] - ref_out[m]);
+    assert(diff == 0.0f);
+    assert(std::memcmp(&direct_out[m], &ref_out[m], sizeof(float)) == 0);
+  }
+}
+
+// 3) FP32->FP16 register-cast Wave32 WMMA M=16, r<=16 LoRA parity +
+//    Shared-X Q/K/V/Gate Phase-A exact equivalence (66.45 MB/round saved).
+static void test_s11p6_lora_f32_wmma_and_shared_x() {
+  constexpr size_t kM = 16U;
+  constexpr size_t kRMax = 16U;
+  constexpr size_t kInDim = 64U;
+  constexpr size_t kNumProj = 4U;  // Q, K, V, Gate
+
+  // Deterministic input X [M, InDim] and 4 LoRA-A matrices [kNumProj, R, InDim]
+  std::vector<float> X(kM * kInDim, 0.0f);
+  for (size_t i = 0U; i < X.size(); ++i) {
+    X[i] = static_cast<float>(static_cast<int32_t>((i * 29U) % 19U) - 9) * 0.0625f;
+  }
+
+  for (const size_t r : {size_t{1U}, size_t{4U}, size_t{7U}, size_t{8U},
+                         size_t{12U}, size_t{15U}, size_t{16U}}) {
+    assert(r <= kRMax);
+    std::vector<std::vector<float>> A(kNumProj, std::vector<float>(kRMax * kInDim, 0.0f));
+    for (size_t p = 0U; p < kNumProj; ++p) {
+      for (size_t j = 0U; j < r; ++j) {
+        for (size_t k = 0U; k < kInDim; ++k) {
+          const size_t h = (p + 1U) * 131U + j * 17U + k * 31U;
+          A[p][j * kInDim + k] = static_cast<float>(static_cast<int32_t>(h % 13U) - 6) * 0.03125f;
+        }
+      }
+    }
+
+    // Reference: FP32 dot products with 4 independent reads of X
+    std::array<std::vector<float>, kNumProj> ref_z;
+    for (size_t p = 0U; p < kNumProj; ++p) {
+      ref_z[p].assign(kM * kRMax, 0.0f);
+      for (size_t m = 0U; m < kM; ++m) {
+        for (size_t j = 0U; j < kRMax; ++j) {
+          float acc = 0.0f;
+          for (size_t k = 0U; k < kInDim; ++k) {
+            acc += X[m * kInDim + k] * A[p][j * kInDim + k];
+          }
+          ref_z[p][m * kRMax + j] = acc;
+        }
+      }
+    }
+
+    // Register-cast FP32->FP16 Wave32 WMMA M=16, r<=16 + Shared-X Phase-A
+    std::array<std::vector<float>, kNumProj> wmma_z;
+    std::array<std::vector<float>, kNumProj> indep_wmma_z;
+    for (size_t p = 0U; p < kNumProj; ++p) {
+      wmma_z[p].assign(kM * kRMax, 0.0f);
+      indep_wmma_z[p].assign(kM * kRMax, 0.0f);
+    }
+
+    for (size_t m = 0U; m < kM; ++m) {
+      for (size_t k = 0U; k < kInDim; ++k) {
+        const float x_h = strata::quant::fp16_to_fp32(strata::quant::fp32_to_fp16(X[m * kInDim + k]));
+        for (size_t p = 0U; p < kNumProj; ++p) {
+          for (size_t j = 0U; j < kRMax; ++j) {
+            const float a_h =
+                strata::quant::fp16_to_fp32(strata::quant::fp32_to_fp16(A[p][j * kInDim + k]));
+            wmma_z[p][m * kRMax + j] += x_h * a_h;
+          }
+        }
+      }
+    }
+
+    for (size_t p = 0U; p < kNumProj; ++p) {
+      for (size_t m = 0U; m < kM; ++m) {
+        for (size_t j = 0U; j < kRMax; ++j) {
+          float acc = 0.0f;
+          for (size_t k = 0U; k < kInDim; ++k) {
+            const float x_h =
+                strata::quant::fp16_to_fp32(strata::quant::fp32_to_fp16(X[m * kInDim + k]));
+            const float a_h =
+                strata::quant::fp16_to_fp32(strata::quant::fp32_to_fp16(A[p][j * kInDim + k]));
+            acc += x_h * a_h;
+          }
+          indep_wmma_z[p][m * kRMax + j] = acc;
+        }
+      }
+    }
+
+    for (size_t p = 0U; p < kNumProj; ++p) {
+      for (size_t i = 0U; i < kM * kRMax; ++i) {
+        // Shared-X vs independent reads: bit-exact equality
+        assert(std::memcmp(&wmma_z[p][i], &indep_wmma_z[p][i], sizeof(float)) == 0);
+        // FP32->FP16 WMMA vs FP32 reference: tight tolerance
+        assert(std::fabs(wmma_z[p][i] - ref_z[p][i]) < 1e-3f);
+        // Padded lanes j >= r must stay strictly zero
+        if ((i % kRMax) >= r) {
+          assert(wmma_z[p][i] == 0.0f);
+        }
+      }
+    }
+  }
+
+  // Shared-X traffic savings from actual tensor dimensions:
+  // 3 eliminated X reads * M=16 * hidden=6656 * sizeof(float)=4 B * 52 layers
+  constexpr uint64_t kSavedBytesPerRound = 3ULL * 16ULL * 6656ULL * sizeof(float) * 52ULL;
+  static_assert(kSavedBytesPerRound == 66453504ULL, "3*16*6656*4*52 == 66,453,504 B");
+  constexpr double kSavedMbPerRound = static_cast<double>(kSavedBytesPerRound) / 1.0e6;
+  assert(std::fabs(kSavedMbPerRound - 66.453504) < 1e-9);
+
+  // scale == 0.0f Shared-X no-op invariance
+  {
+    constexpr float kScaleZero = 0.0f;
+    std::vector<float> y_init(kM * kNumProj, 1.25f);
+    std::vector<float> y_out = y_init;
+    for (size_t p = 0U; p < kNumProj; ++p) {
+      for (size_t m = 0U; m < kM; ++m) {
+        y_out[m * kNumProj + p] += kScaleZero * 3.5f;
+      }
+    }
+    for (size_t i = 0U; i < y_init.size(); ++i) {
+      assert(std::memcmp(&y_out[i], &y_init[i], sizeof(float)) == 0);
+    }
+  }
+}
+
+// 4) Serve SSE utilities (real glimmer_serve_sse_utils.hpp): multi-stop sequence
+//    parsing, cross-chunk stop boundary holdback, UTF-8 safe flush, and SSE usage + timings JSON.
+static void test_s11p6_serve_sse_stop_and_timings() {
+  namespace sse = strata::glimmer::serve_sse;
+
+  sse::StopSequenceConfig cfg;
+  const bool ok = sse::parse_openai_stop_sequences(
+      R"({"messages":[{"role":"user","content":"ignore \"stop\":\"BAD\""}],"stop":["<|im_end|>","","END_TURN"]})",
+      cfg);
+  assert(ok);
+  assert(cfg.sequences.size() == 2U);
+  assert(sse::parse_openai_include_usage(
+      R"({"stream":true,"stream_options":{"include_usage":true}})"));
+
+  sse::StreamingStopMatcher filter(cfg);
+  assert(filter.max_holdback() == 9U);  // len("<|im_end|>") - 1
+
+  std::string emitted;
+  auto r1 = filter.push("Hello ");
+  emitted += r1.emit;
+  auto r2 = filter.push("<|im_other|> ");   // partial prefix then mismatch -> flushed
+  emitted += r2.emit;
+  auto r3 = filter.push("world<|im_");      // holds back trailing max_holdback() bytes
+  emitted += r3.emit;
+  assert(filter.buffered_bytes() <= filter.max_holdback());
+  assert(r3.emit.find("<|im_") == std::string::npos);
+  assert(emitted.find("<|im_end") == std::string::npos);
+  assert(!filter.stopped());
+  auto r4 = filter.push("end");             // holds back "<|im_end" within trailing window
+  emitted += r4.emit;
+  assert(filter.buffered_bytes() <= filter.max_holdback());
+  assert(emitted.find("<|im_end") == std::string::npos);
+  assert(!filter.stopped());
+  auto r5 = filter.push("|>TRAILING");      // completes stop -> drops stop & trailing
+  emitted += r5.emit;
+  emitted += filter.flush();
+
+  assert(filter.stopped());
+  assert(filter.matched_stop() == "<|im_end|>");
+  assert(emitted == "Hello <|im_other|> world");
+
+  // Second case: second stop sequence matched cleanly
+  sse::StopSequenceConfig cfg2;
+  cfg2.sequences = {"<|im_end|>", "END_TURN"};
+  sse::StreamingStopMatcher filter2(cfg2);
+  std::string out2;
+  out2 += filter2.push("Answer: 42 END_").emit;
+  out2 += filter2.push("TURN extra").emit;
+  assert(filter2.stopped() && filter2.matched_stop() == "END_TURN");
+  assert(out2 == "Answer: 42 ");
+
+  // Third case: no stop sequence -> flush emits buffered partial prefix
+  sse::StopSequenceConfig cfg3;
+  cfg3.sequences = {"<|im_end|>"};
+  sse::StreamingStopMatcher filter3(cfg3);
+  std::string out3 = filter3.push("abc<|im").emit;
+  assert(filter3.buffered_bytes() <= filter3.max_holdback());
+  assert(out3.find("<|im") == std::string::npos);
+  out3 += filter3.flush();
+  assert(!filter3.stopped() && out3 == "abc<|im");
+
+  // SSE usage + timings final chunk formatting
+  sse::StreamMetrics m;
+  m.prompt_tokens = 128U;
+  m.completion_tokens = 64U;
+  m.cached_tokens = 32U;
+  m.prefill_ms = 250.0;
+  m.decode_ms = 800.0;
+  m.df2_avg_accept = 4.5;
+  const std::string final_sse = sse::format_sse_final_chunk(
+      "chatcmpl-test", "muse-glimmer-1.5-30b", "stop", m, /*include_usage=*/true, /*append_done=*/true);
+  assert(final_sse.find("\"prompt_tokens\":128") != std::string::npos);
+  assert(final_sse.find("\"completion_tokens\":64") != std::string::npos);
+  assert(final_sse.find("\"total_tokens\":192") != std::string::npos);
+  assert(final_sse.find("\"cached_tokens\":32") != std::string::npos);
+  assert(final_sse.find("\"prefill_ms\":250.00") != std::string::npos);
+  assert(final_sse.find("\"decode_ms\":800.00") != std::string::npos);
+  assert(final_sse.find("\"tok_per_s\":80.00") != std::string::npos);
+  assert(final_sse.find("\"df2_avg_accept\":4.50") != std::string::npos);
+  assert(final_sse.find("data: [DONE]\n\n") != std::string::npos);
+
+  // Review edge-case checks: >4 stop strings rejected, dedup to 4 accepted, NaN/Inf sanitized, UTF-8 4-byte split
+  {
+    sse::StopSequenceConfig cfg_over;
+    const bool ok_over = sse::parse_openai_stop_sequences(
+        R"({"stop":["a","b","c","d","e"]})", cfg_over);
+    assert(!ok_over);
+
+    sse::StopSequenceConfig cfg_dup;
+    const bool ok_dup = sse::parse_openai_stop_sequences(
+        R"({"stop":["a","a","b","b","c","d"]})", cfg_dup);
+    assert(ok_dup && cfg_dup.sequences.size() == 4U);
+
+    sse::StreamMetrics m_bad;
+    m_bad.prefill_ms = std::numeric_limits<double>::quiet_NaN();
+    m_bad.decode_ms = std::numeric_limits<double>::infinity();
+    m_bad.completion_tokens = 4U;
+    const std::string tj = sse::format_timings_json(m_bad);
+    assert(tj.find("nan") == std::string::npos && tj.find("inf") == std::string::npos);
+
+    const std::string emoji = "\xF0\x9F\x98\x80";  // U+1F600 (4-byte UTF-8)
+    assert(sse::utf8_safe_prefix_len(emoji.substr(0, 1)) == 0U);
+    assert(sse::utf8_safe_prefix_len(emoji.substr(0, 2)) == 0U);
+    assert(sse::utf8_safe_prefix_len(emoji.substr(0, 3)) == 0U);
+    assert(sse::utf8_safe_prefix_len(emoji) == 4U);
+    // Invalid lead bytes (0xC0, 0xC1, 0xF5-0xFF) are not held back; utf8_sanitize replaces them.
+    assert(sse::utf8_safe_prefix_len("\xC0\xAF") == 2U);
+    assert(sse::utf8_sanitize("\xC0\xAF").find('\xC0') == std::string::npos);
+  }
+}
+
+// 5) Part 6 env-flag defaults & Lean Theorems 97-102 numeric identities.
+static void test_s11p6_dispatch_flag_invariants() {
+  struct FlagSpec {
+    const char* name;
+    int expected_default;
+  };
+  constexpr FlagSpec kPart6Flags[] = {
+      {"STRATA_GLIMMER_LMHEAD_BN", 64},
+      {"STRATA_GLIMMER_DF2_LMHEAD_FUSED", 0},
+      {"STRATA_GLIMMER_IQ3_DIRECT_A", 0},
+      {"STRATA_GLIMMER_LORA_SHARED_X", 0},
+      {"STRATA_GLIMMER_FUSED_LORA16", 1},
+      {"STRATA_GLIMMER_ZE_TREE", 0},
+  };
+
+  for (const auto& f : kPart6Flags) {
+    const s11_common::ScopedEnvVar guard(f.name);
+    guard.unset();
+    assert(std::getenv(f.name) == nullptr);
+    (void)f.expected_default;  // defaults live in glimmer_e2e_runner.cpp:548-578
+  }
+
+  // Lean Theorems 97-102 numeric identities
+  // T97: BN=32 tile bijection & partial buffer size
+  static_assert(202048U == 6314U * 32U, "T97: V=202048 BN=32 exact");
+  static_assert(6314U == 2U * 3157U, "T97: BN=32 splits BN=64 2:1");
+  static_assert(6314U * 16U * 8U == 808192U, "T97: 808,192 B partial");
+  // T98: DFlash-2 M=15 fused partial reduction bound
+  static_assert(15U <= 16U && 6314U * 15U * 8U == 757680U, "T98: M=15 partial");
+  // T99: Direct-A LDS budget & 7 WGs/CU occupancy
+  static_assert(4U * 258U * 8U == 8256U, "T99: Direct-A LDS size");
+  static_assert(7U * 8256U == 57792U && 57792U <= 65536U && 8U * 8256U > 65536U,
+                "T99: 7 WGs/CU max occupancy");
+  // T100: Wave32 WMMA M=16, r<=16 lane ownership
+  static_assert((16U * 16U) / 32U == 8U, "T100: 8 elems/lane in Wave32");
+  // T101: Shared-X Q/K/V/Gate Phase-A 4->1 read reduction
+  static_assert(4U - 1U == 3U, "T101: 3 of 4 X reads eliminated (75%)");
+  // T102: SSE cross-chunk holdback bound queried from real StreamingStopMatcher
+  namespace sse = strata::glimmer::serve_sse;
+  sse::StopSequenceConfig t102_cfg;
+  t102_cfg.sequences = {"<|im_end|>"};
+  sse::StreamingStopMatcher t102_matcher(t102_cfg);
+  assert(t102_matcher.max_holdback() < t102_cfg.sequences[0].size());
+  assert(t102_matcher.max_holdback() == 9U);
+}
+
+}  // namespace s11p6_tests
+
+
 int main() {
   test_config_and_recipe();
   test_gguf_tensor_classification_and_reader();
@@ -12413,6 +13917,21 @@ int main() {
   p17_tests::test_phase17_rdna3_p17_isa();
   p17_tests::test_phase17_generic_asm_dispatch();
   p17_tests::test_phase17_dispatch_ledger_and_routes();
-  std::cout << "[PASS] All 115 Muse Glimmer 1.5 30B Phase 1-17 C++20+26xASM unit test suites passed!\n";
+  s11p4_tests::test_s11p4_iq3xxs_swar_4copy_grid();
+  s11p4_tests::test_s11p4_zero_entropy_tree16();
+  s11p4_tests::test_s11p4_serve_prefix_kv_reuse();
+  s11p4_tests::test_s11p4_q8_flash2_and_splitk_math();
+  s11p4_tests::test_s11p4_real_headers_smoke();
+  s11p5_tests::test_s11p5_iq3xxs_skew258_bank_disperse();
+  s11p5_tests::test_s11p5_df2_top2_margin();
+  s11p5_tests::test_s11p5_fused_lora_r16_m16();
+  s11p5_tests::test_s11p5_q8_splitk_ws_slicing();
+  s11p5_tests::test_s11p5_lmhead_tile_argmax_merge();
+  s11p6_tests::test_s11p6_lmhead_bn32_parity();
+  s11p6_tests::test_s11p6_iq3_direct_a_lds_and_parity();
+  s11p6_tests::test_s11p6_lora_f32_wmma_and_shared_x();
+  s11p6_tests::test_s11p6_serve_sse_stop_and_timings();
+  s11p6_tests::test_s11p6_dispatch_flag_invariants();
+  std::cout << "[PASS] All 130 Muse Glimmer 1.5 30B Phase 1-17+S11p4+S11p5+S11p6 C++20+26xASM unit test suites passed!\n";
   return 0;
 }

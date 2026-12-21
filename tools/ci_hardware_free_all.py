@@ -10,6 +10,7 @@ Single-command hardware-free CI runner orchestrating:
   6. Overlay and patch isolation (split and Inkling)
   7. Universal RX 7800 XT packer unittests (`tools/test_universal_rx7800xt_packer.py`)
   8. Day-0 universal eval harness unittests (`tools/test_day0_universal_eval_harness.py`)
+  8b. Glimmer static/boundary verification gate (in-process, pure stdlib, runs in --quick)
   9. Optional full Python unittest suite (`tests/test_*.py`, skipped with `--quick`)
   10. Optional full Node ESM test suite (`tests/*.test.mjs`, skipped with `--quick`)
 
@@ -52,12 +53,23 @@ WDDM_VRAM_CAP_MIB: float = 14848.0
 HEAVY_PROFILE_MIN_FREE_RAM_GIB: float = 8.5
 EXPECTED_MTP_REF: str = "e45bb952"
 EXPECTED_WARM_STATE_LUT_BYTES: int = 448
+GLIMMER_UNTOUCHED_HEADER_DIR: str = "engine/include/strata/"
+GLIMMER_STATIC_TARGET_FILES: tuple[str, ...] = (
+    "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip",
+    "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hpp",
+    "engine/src/glimmer/glimmer_e2e_runner.cpp",
+    "engine/src/glimmer/glimmer_serve_sse_utils.hpp",
+    "engine/src/glimmer/glimmer_serve_prefix_reuse.hpp",
+    "engine/src/glimmer/glimmer_dflash2_zero_entropy_tree.hpp",
+)
+LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataOptProofs.lean"
+MIN_LEAN_THEOREMS: int = 123
 
 DEFAULT_GATE_TIMEOUT_SEC: int = 120
 DEFAULT_TEST_TIMEOUT_SEC: int = 300
 MAX_SUBPROCESS_OUTPUT_BYTES: int = 4 * 1024 * 1024
 
-ALWAYS_RUN_GATE_IDS: frozenset[str] = frozenset({"untouched_dirs"})
+ALWAYS_RUN_GATE_IDS: frozenset[str] = frozenset({"untouched_dirs", "glimmer_static_boundaries"})
 GATE_WATCHED_PATHS: dict[str, tuple[str, ...]] = {
     "hip_prototypes": (
         "tools/verify_hip_prototypes.py",
@@ -86,6 +98,16 @@ GATE_WATCHED_PATHS: dict[str, tuple[str, ...]] = {
         "tools/test_day0_universal_eval_harness.py",
         "tools/day0_universal_eval_harness.py",
     ),
+    "streaming_gap_gate": (
+        "tools/streaming_gap_gate.py",
+    ),
+    "qwen4_rx7800xt_recipe_gate": (
+        "tools/qwen4_rx7800xt_recipe_bench.py",
+        "configs/qwen4_35b_rx7800xt_16gb.json",
+    ),
+    "rdna3_elf_scr_audit_gate": (
+        "tools/rdna3_elf_scr_audit.py",
+    ),
     "python_unittests": (
         "tests/",
         "tools/",
@@ -93,6 +115,17 @@ GATE_WATCHED_PATHS: dict[str, tuple[str, ...]] = {
         "configs/",
         "terminal/",
         ".github/workflows/",
+    ),
+    "glimmer_static_boundaries": (
+        "engine/include/strata/",
+        "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip",
+        "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hpp",
+        "engine/src/glimmer/glimmer_e2e_runner.cpp",
+        "engine/src/glimmer/glimmer_serve_sse_utils.hpp",
+        "engine/src/glimmer/glimmer_serve_prefix_reuse.hpp",
+        "engine/src/glimmer/glimmer_dflash2_zero_entropy_tree.hpp",
+        "proofs/lean/StrataOptProofs.lean",
+        "tools/ci_hardware_free_all.py",
     ),
     "node_esm_tests": (
         "tests/",
@@ -114,6 +147,12 @@ _RE_NODE_TAP_STAT = re.compile(r"(?m)^# (tests|pass|fail|cancelled|skipped)\s+(\
 _RE_HEAVY_CPP_COMPILE = re.compile(r"-std=c\+\+|-fsanitize=(?:address|undefined)|(?:\bg\+\+|\bclang\+\+)\b")
 _RE_ASAN_COMPILE = re.compile(r"-fsanitize=(?:address|undefined)")
 _RE_SUBPROCESS_TEST = re.compile(r"\bsubprocess\b")
+_RE_GLIMMER_VDOT4 = re.compile(r"\bv_dot4_i32_i8\b")
+_RE_GLIMMER_INLINE_ASM = re.compile(r"\b(?:__asm__|asm)\b")
+_RE_GLIMMER_STATIC_SCRATCH = re.compile(r"\bstatic\s+float\s*\*\s*s_scratch\b")
+_RE_GLIMMER_SPLICE_MARKER = re.compile(r"(?:\bSECTION\s+[0-9]+:|^\s*#\s*PART\s+D:)", re.MULTILINE)
+_RE_LEAN_SORRY = re.compile(r"\bsorry\b")
+_RE_LEAN_THEOREM = re.compile(r"(?m)^\s*(?:(?:private|protected)\s+)?theorem\s+[A-Za-z_][A-Za-z0-9_']*")
 _FIXTURE_HOOK_NAMES: frozenset[str] = frozenset({"setUpClass", "tearDownClass", "setUpModule", "tearDownModule"})
 _GATE_RUN_PRIORITY: dict[str, int] = {
     "python_unittests": 0,
@@ -927,6 +966,223 @@ def run_untouched_dirs_gate(
     )
 
 
+def _strip_cpp_comments(src: str, *, strip_strings: bool) -> str:
+    """Strip C/C++ // and /* */ comments (and optionally string/char literals), preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if c == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+        if c == "R" and nxt == '"' and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            j = src.find("(", i + 2)
+            if j != -1:
+                delim = src[i + 2 : j]
+                end_tok = ")" + delim + '"'
+                k = src.find(end_tok, j + 1)
+                if k != -1:
+                    seg = src[i : k + len(end_tok)]
+                    out.append("\n" * seg.count("\n") if strip_strings else seg)
+                    i = k + len(end_tok)
+                    continue
+        if c in ('"', "'"):
+            quote = c
+            j = i + 1
+            while j < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if src[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            seg = src[i:j]
+            out.append("\n" * seg.count("\n") if strip_strings else seg)
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _strip_lean_comments_and_strings(src: str) -> str:
+    """Strip Lean 4 `--` line comments, nested `/- ... -/` block comments, and string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    block_depth = 0
+    while i < n:
+        c = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if c == "/" and nxt == "-":
+                block_depth += 1
+                i += 2
+                continue
+            if c == "-" and nxt == "/":
+                block_depth -= 1
+                i += 2
+                continue
+            if c == "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if c == "/" and nxt == "-":
+            block_depth = 1
+            i += 2
+            continue
+        if c == "-" and nxt == "-":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if src[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append("\n" * src[i:j].count("\n"))
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def run_glimmer_static_boundaries_gate(
+    repo_root: Path, *, strict: bool = False, timeout_sec: int = 30
+) -> GateResult:
+    """Verify untouched strata headers, Glimmer static hygiene, brace/paren balance, and Lean proofs."""
+    gate_id = "glimmer_static_boundaries"
+    name = "Glimmer Static & Boundary Verification"
+    t0 = time.perf_counter()
+    errors: list[str] = []
+    strata_mode = "unavailable"
+    file_stats: dict[str, dict[str, int]] = {}
+
+    # 1. Verify engine/include/strata/ is untouched
+    if (repo_root / ".git").exists():
+        target = GLIMMER_UNTOUCHED_HEADER_DIR.rstrip("/")
+        rc, stdout, stderr, _, err_code = _run_subprocess(
+            ["git", "status", "--porcelain", "--", target], cwd=repo_root, timeout_sec=timeout_sec
+        )
+        if err_code is None and rc == 0:
+            strata_mode = "git"
+            for ln in stdout.splitlines():
+                if ln.strip():
+                    errors.append(f"Untouched-header violation under {GLIMMER_UNTOUCHED_HEADER_DIR}: {ln.strip()}")
+        else:
+            errors.append(f"git status check failed for {GLIMMER_UNTOUCHED_HEADER_DIR}: {stderr.strip() or err_code}")
+    else:
+        strata_mode = "patch_scan"
+        patches_dir = repo_root / "tools" / "patches"
+        if patches_dir.is_dir():
+            for patch_file in sorted(patches_dir.glob("*.patch")):
+                try:
+                    patch_text = patch_file.read_text(encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    errors.append(f"Unable to read patch {patch_file.name}: {exc}")
+                    continue
+                for rel_target in _extract_patch_touched_paths(patch_text):
+                    norm = _normalize_rel_posix_path(rel_target)
+                    if norm == GLIMMER_UNTOUCHED_HEADER_DIR.rstrip("/") or norm.startswith(GLIMMER_UNTOUCHED_HEADER_DIR):
+                        errors.append(f"{patch_file.name}: touches forbidden path '{norm}'")
+
+    # 2. Verify Glimmer static hygiene & exact brace/paren balance
+    for rel in GLIMMER_STATIC_TARGET_FILES:
+        path = repo_root / rel
+        if not path.is_file():
+            errors.append(f"Missing required Glimmer source file: {rel}")
+            continue
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        no_comments = _strip_cpp_comments(raw, strip_strings=False)
+        code_only = _strip_cpp_comments(raw, strip_strings=True)
+
+        vdot4_hits = len(_RE_GLIMMER_VDOT4.findall(no_comments))
+        asm_hits = len(_RE_GLIMMER_INLINE_ASM.findall(code_only))
+        scratch_hits = len(_RE_GLIMMER_STATIC_SCRATCH.findall(no_comments))
+        splice_hits = len(_RE_GLIMMER_SPLICE_MARKER.findall(code_only))
+        brace_diff = code_only.count("{") - code_only.count("}")
+        paren_diff = code_only.count("(") - code_only.count(")")
+
+        file_stats[rel] = {
+            "v_dot4_i32_i8": vdot4_hits,
+            "inline_asm": asm_hits,
+            "static_s_scratch": scratch_hits,
+            "splice_markers": splice_hits,
+            "brace_diff": brace_diff,
+            "paren_diff": paren_diff,
+        }
+        if vdot4_hits > 0:
+            errors.append(f"{rel}: found {vdot4_hits} forbidden v_dot4_i32_i8 reference(s)")
+        if asm_hits > 0:
+            errors.append(f"{rel}: found {asm_hits} forbidden __asm__/asm occurrence(s)")
+        if scratch_hits > 0:
+            errors.append(f"{rel}: found {scratch_hits} forbidden `static float* s_scratch` declaration(s)")
+        if splice_hits > 0:
+            errors.append(f"{rel}: found {splice_hits} un-commented splice marker(s)")
+        if brace_diff != 0 or paren_diff != 0:
+            errors.append(f"{rel}: unbalanced delimiters (brace_diff={brace_diff}, paren_diff={paren_diff})")
+
+    # 3. Verify Lean proofs
+    lean_path = repo_root / LEAN_PROOFS_REL_PATH
+    lean_sorry = 0
+    lean_theorems = 0
+    if not lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {LEAN_PROOFS_REL_PATH}")
+    else:
+        lean_raw = lean_path.read_text(encoding="utf-8", errors="replace")
+        lean_code = _strip_lean_comments_and_strings(lean_raw)
+        lean_sorry = len(_RE_LEAN_SORRY.findall(lean_code))
+        lean_theorems = len(_RE_LEAN_THEOREM.findall(lean_code))
+        if lean_sorry > 0:
+            errors.append(f"{LEAN_PROOFS_REL_PATH}: found {lean_sorry} `sorry` tactic(s) outside comments")
+        if lean_theorems < MIN_LEAN_THEOREMS:
+            errors.append(
+                f"{LEAN_PROOFS_REL_PATH}: theorem count {lean_theorems} < required {MIN_LEAN_THEOREMS}"
+            )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return _finalize_gate(
+        gate_id,
+        name,
+        0 if not errors else 1,
+        elapsed_ms,
+        [],
+        (
+            f"{len(file_stats)}/{len(GLIMMER_STATIC_TARGET_FILES)} Glimmer files PASS "
+            f"(strata={strata_mode}, brace/paren=0/0, lean_sorry={lean_sorry}, lean_theorems={lean_theorems})"
+        ),
+        {
+            "strata_check_mode": strata_mode,
+            "files_checked": len(file_stats),
+            "lean_sorry_count": lean_sorry,
+            "lean_theorem_count": lean_theorems,
+            "file_stats": file_stats,
+        },
+        errors,
+        fail_error_code="GLIMMER_BOUNDARY_VIOLATION",
+    )
+
+
 def _missing_test_suite_result(
     gate_id: str, name: str, msg: str, strict: bool, metrics: dict[str, Any]
 ) -> GateResult:
@@ -1018,6 +1274,83 @@ def run_universal_packer_tests_gate(
         rel_test_path="tools/test_universal_rx7800xt_packer.py",
         strict=strict,
         timeout_sec=timeout_sec,
+    )
+
+
+def run_qwen4_rx7800xt_recipe_gate(
+    repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
+) -> GateResult:
+    script = repo_root / "tools" / "qwen4_rx7800xt_recipe_bench.py"
+    gate_id = "qwen4_rx7800xt_recipe_gate"
+    name = "Qwen4-35B RX 7800 XT 16GB Recipe Gate"
+    cmd = [sys.executable, str(script), "--self-test"]
+    if not script.is_file():
+        return _missing_gate(gate_id, name, str(script), strict=strict)
+    rc, out, err, elapsed_ms, timed_out = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+    msg = (out.strip().splitlines()[-1] if out.strip() else (err.strip().splitlines()[-1] if err.strip() else ""))
+    if timed_out or rc != 0:
+        return GateResult(
+            id=gate_id, name=name, required=True, status="FAIL", ok=False,
+            error_code="TIMEOUT" if timed_out else "EXEC_FAILED",
+            returncode=rc, elapsed_ms=elapsed_ms, command=cmd,
+            message=f"timed out after {timeout_sec}s" if timed_out else (msg or f"exit {rc}"),
+            errors=[err.strip() or out.strip() or f"exit {rc}"],
+        )
+    return GateResult(
+        id=gate_id, name=name, required=True, status="PASS", ok=True,
+        returncode=0, elapsed_ms=elapsed_ms, command=cmd,
+        message=msg or "ok",
+    )
+
+
+def run_rdna3_elf_scr_audit_gate(
+    repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
+) -> GateResult:
+    script = repo_root / "tools" / "rdna3_elf_scr_audit.py"
+    gate_id = "rdna3_elf_scr_audit_gate"
+    name = "RDNA3 ELF/ASM SCR=0B Static Auditor Gate"
+    cmd = [sys.executable, str(script), "--self-test"]
+    if not script.is_file():
+        return _missing_gate(gate_id, name, str(script), strict=strict)
+    rc, out, err, elapsed_ms, timed_out = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+    msg = (out.strip().splitlines()[-1] if out.strip() else (err.strip().splitlines()[-1] if err.strip() else ""))
+    if timed_out or rc != 0:
+        return GateResult(
+            id=gate_id, name=name, required=True, status="FAIL", ok=False,
+            error_code="TIMEOUT" if timed_out else "EXEC_FAILED",
+            returncode=rc, elapsed_ms=elapsed_ms, command=cmd,
+            message=f"timed out after {timeout_sec}s" if timed_out else (msg or f"exit {rc}"),
+            stdout_tail=out.splitlines()[-20:], stderr_tail=err.splitlines()[-20:],
+        )
+    return GateResult(
+        id=gate_id, name=name, required=True, status="PASS", ok=True,
+        error_code="", returncode=0, elapsed_ms=elapsed_ms, command=cmd,
+        message=msg or "PASS",
+    )
+
+def run_streaming_gap_gate(
+    repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
+) -> GateResult:
+    script = repo_root / "tools" / "streaming_gap_gate.py"
+    gate_id = "streaming_gap_gate"
+    name = "Streaming 300ms Gap Gate"
+    cmd = [sys.executable, str(script), "--self-test"]
+    if not script.is_file():
+        return _missing_gate(gate_id, name, str(script), strict=strict)
+    rc, out, err, elapsed_ms, timed_out = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+    msg = (out.strip().splitlines()[-1] if out.strip() else (err.strip().splitlines()[-1] if err.strip() else ""))
+    if timed_out or rc != 0:
+        return GateResult(
+            id=gate_id, name=name, required=True, status="FAIL", ok=False,
+            error_code="TIMEOUT" if timed_out else "EXEC_FAILED",
+            returncode=rc, elapsed_ms=elapsed_ms, command=cmd,
+            message=f"timed out after {timeout_sec}s" if timed_out else (msg or f"exit {rc}"),
+            errors=[err.strip() or out.strip() or f"exit {rc}"],
+        )
+    return GateResult(
+        id=gate_id, name=name, required=True, status="PASS", ok=True,
+        returncode=0, elapsed_ms=elapsed_ms, command=cmd,
+        message=msg or "ok",
     )
 
 
@@ -1482,8 +1815,12 @@ def run_all_gates(
         ("frontier_200b_gate", "Sub-200B Frontier Pareto Quality Gate", lambda: run_frontier_200b_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("spec_curvek_sam", "Speculative CurveK/SAM Invariant Check", lambda: run_spec_curvek_sam_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("untouched_dirs", "Overlay and Patch Isolation", lambda: run_untouched_dirs_gate(resolved_root, strict=strict)),
+        ("glimmer_static_boundaries", "Glimmer Static & Boundary Verification", lambda: run_glimmer_static_boundaries_gate(resolved_root, strict=strict)),
         ("universal_packer_tests", "Universal RX 7800 XT Packer Unittests", lambda: run_universal_packer_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("day0_eval_harness_tests", "Day-0 Universal Eval Harness Unittests", lambda: run_day0_eval_harness_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("streaming_gap_gate", "Streaming 300ms Gap Gate", lambda: run_streaming_gap_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("qwen4_rx7800xt_recipe_gate", "Qwen4-35B RX 7800 XT 16GB Recipe Gate", lambda: run_qwen4_rx7800xt_recipe_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("rdna3_elf_scr_audit_gate", "RDNA3 ELF/ASM SCR=0B Static Auditor Gate", lambda: run_rdna3_elf_scr_audit_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),
         ("node_esm_tests", "Node ESM Test Suite", lambda: run_node_esm_tests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),
     ]

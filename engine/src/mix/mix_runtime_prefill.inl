@@ -196,10 +196,19 @@
                 take(p_shar, C * kIShared * sizeof(float));
             }
             take(p_shy, C * kD * sizeof(float));
-            if (pf_ws.lora_or_unfused()) take(p_moe_in, C * kTopK * kD * sizeof(float));
-            take(p_gu, C * kTopK * 2ULL * kIMoe * sizeof(float));
-            if (pf_ws.rotation()) take(p_hrot, C * kTopK * kIMoe * sizeof(float));
-            take(p_dn_out, C * kTopK * kD * sizeof(float));
+            {
+                const auto ul = strata::kernels::gfx1101_moe::compute_moe_union_layout(
+                    C, kTopK, kD, kIMoe, sizeof(float),
+                    pf_ws.lora_or_unfused(), pf_ws.rotation(), !pf_ws.can_union_dn_gu());
+                if (base) {
+                    uint8_t* ub = base + off;
+                    p_gu = reinterpret_cast<float*>(ub + ul.gu_off);
+                    p_dn_out = reinterpret_cast<float*>(ub + ul.dn_off);
+                    if (pf_ws.lora_or_unfused()) p_moe_in = reinterpret_cast<float*>(ub + ul.moe_in_off);
+                    if (pf_ws.rotation()) p_hrot = reinterpret_cast<float*>(ub + ul.hrot_off);
+                }
+                off += ul.total_bytes;
+            }
             if (pf_ws.scatter()) take(p_moe_out, C * kD * sizeof(float));
             if (has_ple) {
                 take(p_ple_emb, C * kPleDim * sizeof(float));
@@ -825,7 +834,12 @@
         }
 
         const size_t final_gpu_cap = reused_gpu_arena ? pf_ws_cache_.gpu_cap : pf_gpu_bytes;
-        if (strata::mix::PrefillWorkspaceReusePolicy::should_retain_after_prefill(
+        size_t post_free = 0, post_total = 0;
+        const uint64_t free_after = (hipMemGetInfo(&post_free, &post_total) == hipSuccess)
+                                        ? static_cast<uint64_t>(post_free) : 0ULL;
+        const bool drop_now = strata::mix::should_release_prefill_ws_immediately(
+            static_cast<uint64_t>(final_gpu_cap), free_after, static_cast<uint64_t>(gpu_retain_cap_b));
+        if (!drop_now && strata::mix::PrefillWorkspaceReusePolicy::should_retain_after_prefill(
                 final_gpu_cap, gpu_retain_cap_b, reuse_pf_ws)) {
             pf_ws_cache_.gpu_arena = pf_gpu_arena;
             pf_ws_cache_.gpu_cap = final_gpu_cap;

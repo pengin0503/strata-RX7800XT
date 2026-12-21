@@ -32,9 +32,39 @@
         }
     }
 
+    // Portable available host RAM query (Linux /proc/meminfo, Windows GlobalMemoryStatusEx).
+    static bool query_available_host_bytes(uint64_t& out_bytes) noexcept {
+#if defined(__linux__)
+        std::ifstream f("/proc/meminfo");
+        std::string key, unit;
+        uint64_t kb = 0;
+        while (f >> key >> kb >> unit) {
+            if (key == "MemAvailable:") { out_bytes = kb * 1024ULL; return true; }
+        }
+        return false;
+#elif defined(_WIN32)
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (!GlobalMemoryStatusEx(&ms)) return false;
+        out_bytes = static_cast<uint64_t>(ms.ullAvailPhys);
+        return true;
+#else
+        (void)out_bytes;
+        return false;
+#endif
+    }
+
+    static bool should_auto_pagecache_mmap(uint64_t experts_ram, uint64_t ple_bytes,
+                                           bool has_avail, uint64_t avail_bytes) noexcept {
+        constexpr uint64_t kHeadroomBytes = 32ULL << 30;  // 32 GiB headroom above PLE table
+        return experts_ram == 0 && ple_bytes > 0 && has_avail &&
+               avail_bytes >= ple_bytes + kHeadroomBytes;
+    }
+
     void init(const std::string& mix_path, const std::string& ple_path, int ctx_len, uint64_t cap_mib,
               bool enable_spec = false,
-              const strata::kernels::PleIoOptions& ple_io = strata::kernels::PleIoOptions{}) {
+              const strata::kernels::PleIoOptions& ple_io = strata::kernels::PleIoOptions{},
+              bool ple_io_auto = false) {
         spec_enabled = enable_spec;
         const int clamped_ctx = std::clamp(ctx_len, 4, std::numeric_limits<int>::max() - 3);
         max_ctx = ((clamped_ctx + 3) / 4) * 4;
@@ -64,6 +94,7 @@
             use_kv_hybrid_res ? 2ULL :
             (cur_kv_fmt == strata::q4lite::kKvInt8) ? 11ULL :
             (cur_kv_fmt == strata::q4lite::kKvK8V4 || cur_kv_fmt == strata::q4lite::kKvQ4) ? 8ULL :
+            (cur_kv_fmt == strata::q4lite::kKvK5V4) ? 6ULL :
             20ULL;
         const uint64_t kv_res_mib = static_cast<uint64_t>(enable_spec ? (use_kv_hybrid_res ? 950 : 1200) : (use_kv_hybrid_res ? 500 : 700)) +
                                     ((static_cast<uint64_t>(max_ctx) + 1023ULL) / 1024ULL) * kv_mib_per_1k;
@@ -77,9 +108,34 @@
         if (!ple_path.empty()) {
             std::string err;
             ple_table = std::make_unique<strata::kernels::PleTable>();
-            if (!ple_table->open(ple_path, err, ple_io)) {
-                std::fprintf(stderr, "ERROR: PleTable::open(%s): %s\n", ple_path.c_str(), err.c_str());
-                std::exit(1);
+            strata::kernels::PleIoOptions eff_io = ple_io;
+            bool used_auto_mmap = false;
+            if (ple_io_auto) {
+                std::error_code ec;
+                const uint64_t ple_bytes = std::filesystem::file_size(ple_path, ec);
+                uint64_t avail = 0;
+                const bool has_avail = query_available_host_bytes(avail);
+                const uint64_t experts_ram = 0;
+                if (!ec && should_auto_pagecache_mmap(experts_ram, ple_bytes, has_avail, avail)) {
+                    eff_io.mode = strata::kernels::PleIo::Mmap;
+                    eff_io.lock = false;
+                    eff_io.keepalive_ms = 0;
+                    used_auto_mmap = true;
+                }
+            }
+            if (!ple_table->open(ple_path, err, eff_io)) {
+                if (used_auto_mmap) {
+                    std::fprintf(stderr, "WARN: auto unlocked mmap failed (%s); falling back to direct reads\n",
+                                 err.c_str());
+                    err.clear();
+                    eff_io = ple_io;
+                    eff_io.mode = strata::kernels::PleIo::Direct;
+                    eff_io.lock = false;
+                }
+                if (!used_auto_mmap || !ple_table->open(ple_path, err, eff_io)) {
+                    std::fprintf(stderr, "ERROR: PleTable::open(%s): %s\n", ple_path.c_str(), err.c_str());
+                    std::exit(1);
+                }
             }
             if (model.ple_mult().size() == 3 && model.ple_offsets().size() == 16 && model.ple_vocabs().size() == 16) {
                 ple_hash.ngram = 3;

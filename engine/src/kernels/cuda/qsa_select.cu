@@ -615,6 +615,13 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
             if (observed_masks) *observed_masks = trial;
             return;
         }
+        if (trial < 0 && counted && nq <= TS_MAXQ && reach > 28672 && hip_topk_sample_on()) {
+            block_topk_sample_hip_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+                scores, steps, max_blocks, cap, ids);
+            block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+                scores, steps, max_blocks, cap, ids);
+            return;
+        }
         if (trial < 0 && (long_decode || (counted && reach >= 32768)) &&
             try_qsa_block_topk_wide_masks(scores, steps, nq, max_blocks, cap, s, ids, stream)) {
             static thread_local bool reported[2]{};

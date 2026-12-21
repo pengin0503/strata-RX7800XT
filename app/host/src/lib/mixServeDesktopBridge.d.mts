@@ -383,3 +383,78 @@ export function buildDesktopMixRuntimeConfig(opts?: {
   frspecProfile?: string;
   loras?: readonly Partial<DesktopMixLoraEntry>[];
 }): DesktopMixRuntimeConfig;
+
+export type Rx7800XtOptimizedPresetId =
+  | "qwen4_35b_k5v4_262k"
+  | "muse_glimmer_15_30b_dflash2_256k"
+  | "qwen4_35b_k5v4_512k_single"
+  | "nemochonk_95b_compact_16gb_hybrid";
+
+export type Rx7800XtOptimizedKvFormat = "k5v4" | "q8_0" | "k8v4";
+export type Rx7800XtPleIoMode = "direct" | "auto" | "none";
+export type Rx7800XtVisionMode = "cpu" | "gpu" | "auto" | "off";
+
+export interface Rx7800XtOptimizedPreset {
+  readonly id: Rx7800XtOptimizedPresetId;
+  readonly labelJa: string;
+  readonly labelEn: string;
+  readonly family: "qwen4" | "muse-glimmer" | "nemochonk";
+  readonly badgeJa: string;
+  readonly kvFormat: Rx7800XtOptimizedKvFormat;
+  readonly kvFallback: Rx7800XtOptimizedKvFormat;
+  readonly maxContext: number;
+  readonly pleIo: Rx7800XtPleIoMode;
+  readonly pleIoFallback: Rx7800XtPleIoMode;
+  readonly maxRunningShallow: number;
+  readonly maxRunningDeep64k: number;
+  readonly maxRunningUltra: number;
+  readonly drafter: string;
+  readonly visionMode?: Rx7800XtVisionMode;
+  readonly vramReserveMib: number;
+  readonly vramReserveMibWin11: number;
+  readonly singleStreamOnly: boolean;
+  readonly recommendedForJa: string;
+  readonly descriptionJa: string;
+}
+
+export interface Rx7800XtPresetLaunchPaths {
+  mixPath?: string | null;
+  modelPath?: string | null;
+  plePath?: string | null;
+  osProfile?: DesktopOsProfileId | string;
+  visionMode?: Rx7800XtVisionMode | string;
+  loras?: readonly Partial<DesktopMixLoraEntry>[];
+  serve?: boolean;
+}
+
+export type Rx7800XtOptimizedConfigRecord = Record<string, unknown> & {
+  osProfile?: DesktopOsProfileId | string;
+  env?: Record<string, string>;
+  optimizedPresetId: Rx7800XtOptimizedPresetId;
+  kvFormat: Rx7800XtOptimizedKvFormat;
+  maxContext: number;
+  nCtx: number;
+  pleIo: Rx7800XtPleIoMode;
+  maxRunningShallow: number;
+  maxRunningDeep64k: number;
+  maxRunningUltra: number;
+  drafter: string;
+  visionMode?: Rx7800XtVisionMode;
+  vramReserveMib: number;
+  singleStreamOnly: boolean;
+};
+
+export const RX7800XT_OPTIMIZED_PRESETS: Readonly<
+  Record<Rx7800XtOptimizedPresetId, Rx7800XtOptimizedPreset>
+>;
+
+export function applyOptimizedPreset(
+  currentConfig: Record<string, unknown> | null | undefined,
+  presetId: Rx7800XtOptimizedPresetId | string
+): Rx7800XtOptimizedConfigRecord;
+
+export function getPresetLaunchArgs(
+  presetId: Rx7800XtOptimizedPresetId | string,
+  paths?: Rx7800XtPresetLaunchPaths
+): string[];
+

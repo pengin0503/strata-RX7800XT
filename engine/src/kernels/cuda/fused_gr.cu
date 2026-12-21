@@ -49,6 +49,9 @@ namespace strata::kernels {
 #include "fused_gr_split_amd.cuh"
 #include "fused_gr_q8_part1.cuh"
 #include "fused_gr_q8_part2.cuh"
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#include "../hip/gfx1101_fused_gr_wmma.cuh"
+#endif
 
 static void check_fgr_launch(const char* tag) {
     const cudaError_t e = cudaGetLastError();
@@ -230,7 +233,11 @@ static int gr_variant_for(GrReadDevice device) {
 // memory, the by-value launch argument), whatever the window is.
 static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                       unsigned long long* stamp_buf, int stamp_i0, int window_rows, bool* fold_once = nullptr,
-                                      HcInputStage* input = nullptr) {
+                                      HcInputStage* input = nullptr
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+                                      , const hip::wmma_gr::FusedGrWmmaWorkspace* wmma_ws = nullptr
+#endif
+                                      ) {
     if (a == nullptr || n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
@@ -296,6 +303,66 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.T = n_tok;
     m.vec4_sum = q8 && mmvq_env_flag("STRATA_Q81_VEC4", true);
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    // Opt-in RDNA3 (gfx1101) Wave32 WMMA BF16 HC write/norm/down/up path (default 0).
+    // Strictly caller-owned workspace (SCR = 0 B, zero static float* s_scratch, zero hipMalloc in graph capture).
+    if (wmma_ws != nullptr && fgr_env_bool_tri("STRATA_GR_WMMA") == 1 && n_tok >= 16 &&
+        m.a[0].q8_down == nullptr && m.a[0].q8_up == nullptr &&
+        m.a[0].s_down == nullptr && m.a[0].s_up == nullptr &&
+        m.a[0].w_down != nullptr && m.a[0].w_up != nullptr &&
+        !m.a[0].up_fp16 && !m.a[0].up_exact_q8 && !m.a[0].down_exact_q8 &&
+        (m.a[0].w_inject == nullptr || (m.a[0].q8_inject == nullptr && m.a[0].inject_out != nullptr)) &&
+        wmma_ws->is_valid(static_cast<int64_t>(n_tok), N, LR)) {
+        const bool do_apply = m.a[0].apply;
+        bool contig_ok = true;
+        for (int t = 0; t < n_tok && contig_ok; ++t) {
+            const FusedGrArgs& x = m.a[t];
+            if (x.apply != do_apply) { contig_ok = false; break; }
+            if (x.R != m.a[0].R + static_cast<size_t>(t) * D) { contig_ok = false; break; }
+            if (x.mixed != m.a[0].mixed + static_cast<size_t>(t) * N) { contig_ok = false; break; }
+            if (x.rs != m.a[0].rs + static_cast<size_t>(t) * HC) { contig_ok = false; break; }
+            if (m.a[0].w_inject != nullptr &&
+                x.inject_out != m.a[0].inject_out + static_cast<size_t>(t) * HC) { contig_ok = false; break; }
+            if (do_apply) {
+                if (x.R_out != x.R ||
+                    x.bo_prev != m.a[0].bo_prev + static_cast<size_t>(t) * N ||
+                    x.inj_prev != m.a[0].inj_prev + static_cast<size_t>(t) * HC) {
+                    contig_ok = false;
+                    break;
+                }
+            }
+        }
+        if (contig_ok) {
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
+            const int mode = do_apply ? 1 : 0;
+            const bool wmma_ok = hip::wmma_gr::launch_fused_gr_wmma_pipeline<N, LR>(
+                *wmma_ws,
+                const_cast<float*>(m.a[0].R),
+                do_apply ? m.a[0].bo_prev : nullptr,
+                do_apply ? m.a[0].inj_prev : nullptr,
+                do_apply ? static_cast<int64_t>(HC) : 0,
+                m.a[0].w_norm,
+                m.a[0].w_inject,
+                m.a[0].w_down,
+                m.a[0].w_up,
+                m.a[0].rs,
+                (m.a[0].w_inject != nullptr) ? m.a[0].inject_out : nullptr,
+                m.a[0].mixed,
+                /*mixed16=*/nullptr,
+                /*mixed_h=*/nullptr,
+                /*mixed16_lo=*/nullptr,
+                m.a[0].eps,
+                static_cast<int64_t>(n_tok),
+                mode,
+                st);
+            if (wmma_ok) {
+                if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+                check_fgr_launch("fused_gr_read_multi wmma");
+                return false;  // WMMA path emits FP32 mixed, not q8_1
+            }
+        }
+    }
+#endif
     if (m.a[0].q8_down != nullptr && m.a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         check_fgr_launch("fused_gr_read_multi q8");
@@ -529,6 +596,82 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     }
     return q8;
 }
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+// Caller-owned WMMA entry point (no edit to engine/include/strata/kernels/fused_gr.hpp).
+// Dispatches HcWriteWm -> FusedGrDownSiluWm -> FusedGrUpMixWm directly for any T >= 1
+// (no kFusedGrMaxT=8 ceiling) when STRATA_GR_WMMA=1 and workspace/alignment/contiguity pass;
+// cleanly falls back to fused_gr_read_multi otherwise. SCR = 0 B, zero hipMalloc.
+bool fused_gr_read_multi_wmma(
+    const FusedGrArgs* a, int n_tok, float* xn_scratch,
+    const hip::wmma_gr::FusedGrWmmaWorkspace* wmma_ws, void* stream,
+    unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0, bool* fold_once = nullptr) {
+    if (fold_once) *fold_once = false;
+    if (a != nullptr && n_tok >= 16 && wmma_ws != nullptr &&
+        fgr_env_bool_tri("STRATA_GR_WMMA") == 1 &&
+        a[0].q8_down == nullptr && a[0].q8_up == nullptr &&
+        a[0].s_down == nullptr && a[0].s_up == nullptr &&
+        a[0].w_down != nullptr && a[0].w_up != nullptr &&
+        !a[0].up_fp16 && !a[0].up_exact_q8 && !a[0].down_exact_q8 &&
+        a[0].R != nullptr && a[0].w_norm != nullptr &&
+        a[0].rs != nullptr && a[0].mixed != nullptr &&
+        (a[0].w_inject == nullptr || (a[0].q8_inject == nullptr && a[0].inject_out != nullptr)) &&
+        wmma_ws->is_valid(static_cast<int64_t>(n_tok), N, LR)) {
+        const bool do_apply = a[0].apply;
+        bool contig_ok = true;
+        for (int t = 0; t < n_tok && contig_ok; ++t) {
+            const FusedGrArgs& x = a[t];
+            if (x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
+                x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm ||
+                x.q8_down != nullptr || x.q8_up != nullptr ||
+                x.q8_inject != a[0].q8_inject || x.s_down != nullptr || x.s_up != nullptr ||
+                x.up_fp16 || x.up_exact_q8 || x.down_exact_q8 ||
+                x.apply != do_apply ||
+                x.R != a[0].R + static_cast<size_t>(t) * D ||
+                x.mixed != a[0].mixed + static_cast<size_t>(t) * N ||
+                x.rs != a[0].rs + static_cast<size_t>(t) * HC ||
+                (a[0].w_inject != nullptr &&
+                 x.inject_out != a[0].inject_out + static_cast<size_t>(t) * HC) ||
+                (do_apply && (x.R_out != x.R ||
+                              x.bo_prev != a[0].bo_prev + static_cast<size_t>(t) * N ||
+                              x.inj_prev != a[0].inj_prev + static_cast<size_t>(t) * HC))) {
+                contig_ok = false;
+                break;
+            }
+        }
+        if (contig_ok) {
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
+            const int mode = do_apply ? 1 : 0;
+            const bool wmma_ok = hip::wmma_gr::launch_fused_gr_wmma_pipeline<N, LR>(
+                *wmma_ws,
+                const_cast<float*>(a[0].R),
+                do_apply ? a[0].bo_prev : nullptr,
+                do_apply ? a[0].inj_prev : nullptr,
+                do_apply ? static_cast<int64_t>(HC) : 0,
+                a[0].w_norm,
+                a[0].w_inject,
+                a[0].w_down,
+                a[0].w_up,
+                a[0].rs,
+                (a[0].w_inject != nullptr) ? a[0].inject_out : nullptr,
+                a[0].mixed,
+                /*mixed16=*/nullptr,
+                /*mixed_h=*/nullptr,
+                /*mixed16_lo=*/nullptr,
+                a[0].eps,
+                static_cast<int64_t>(n_tok),
+                mode,
+                reinterpret_cast<cudaStream_t>(stream));
+            if (wmma_ok) {
+                if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+                check_fgr_launch("fused_gr_read_multi_wmma");
+                return false;  // WMMA path emits FP32 mixed, not q8_1
+            }
+        }
+    }
+    return fused_gr_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, fold_once);
+}
+#endif
 
 // STRATA_HC_Q8 on a bf16 pack: one warp a Q8_0 block, ggml's reference rounding (d = amax / 127 as fp16, q = round(x * (1 / d)))
 __global__ void __launch_bounds__(256, 4) gr_quantize_q8_0_kernel(const uint16_t* __restrict__ w, uint8_t* __restrict__ out, int64_t nb) {

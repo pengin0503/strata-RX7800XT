@@ -85,6 +85,32 @@ template <int T, int NT>
 __device__ __forceinline__ void q8_up_reduce_rs_lo(const GrMulti& m, const float* __restrict__ part,
                                                    const float* __restrict__ ssg,
                                                    float (&rsS)[T][HC], float (&lo)[T][LR], int t) {
+#if defined(__HIP_PLATFORM_AMD__)
+    float rs_l[HC] = {};
+    if constexpr (T == 1) {
+        // Compute all HC rms scales directly in registers from L1-resident ssg[HC*Q8_CPS] (64 B):
+        // eliminates Barrier 1 at T == 1.
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float ss = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) ss += ssg[c * Q8_CPS + j];
+            rs_l[c] = rsqrtf(ss / (float) N + m.a[0].eps);
+        }
+        if (blockIdx.x == 0 && t < HC) m.a[0].rs[t] = rs_l[t];
+    } else {
+        if (t < T * HC) {
+            const int k = t / HC, c = t - k * HC;
+            float ss = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
+            const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+            rsS[k][c] = r;
+            if (blockIdx.x == 0) m.a[k].rs[c] = r;
+        }
+        gr_lds_barrier();
+    }
+#else
     if (t < T * HC) {
         const int k = t / HC, c = t - k * HC;
         float ss = 0.0f;
@@ -95,6 +121,7 @@ __device__ __forceinline__ void q8_up_reduce_rs_lo(const GrMulti& m, const float
         if (blockIdx.x == 0) m.a[k].rs[c] = r;
     }
     gr_lds_barrier();
+#endif
     for (int i = t; i < T * PR; i += NT) {
         const int k = i / PR, r = i - k * PR;
         if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
@@ -104,7 +131,12 @@ __device__ __forceinline__ void q8_up_reduce_rs_lo(const GrMulti& m, const float
             float p = 0.0f;
 #pragma unroll
             for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+#if defined(__HIP_PLATFORM_AMD__)
+            const float rsc = (T == 1) ? rs_l[c] : rsS[k][c];
+            sum = fmaf(rsc, p, sum);
+#else
             sum = fmaf(rsS[k][c], p, sum);
+#endif
         }
         if (r < LR) {
             const float x = sum / (float) HC;
@@ -192,6 +224,18 @@ __global__ void __launch_bounds__(THREADS, 2) gr_up_q8_kernel(GrMulti m, const f
     __shared__ __align__(16) float g[T][HC][UPM_COLS + 1];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UPM_COLS;
+#if defined(__HIP_PLATFORM_AMD__)
+    float rs_l[HC] = {};
+    if constexpr (T == 1) {
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float ss = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) ss += ssg[c * Q8_CPS + j];
+            rs_l[c] = rsqrtf(ss / (float) N + m.a[0].eps);
+        }
+    }
+#endif
     q8_up_reduce_rs_lo<T, THREADS>(m, part, ssg, rsS, lo, t);
     constexpr int RPW8 = HC * UPM_COLS / WARPS;     // 8 rows per warp
 #pragma unroll 1
@@ -227,14 +271,60 @@ __global__ void __launch_bounds__(THREADS, 2) gr_up_q8_kernel(GrMulti m, const f
             if (lane == k) mine = acc;
         }
         if (lane < T) {
+#if defined(__HIP_PLATFORM_AMD__)
+            if constexpr (T == 1) {
+                // Stage raw gate logit; epilogue fuses R/bo_prev/w_norm.
+                g[0][c][dd] = mine;
+            } else {
+                if (apply) {
+                    rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+                    m.a[lane].R_out[i] = rv;
+                }
+                const float x = rv * wn * rsS[lane][c];
+                g[lane][c][dd] = x * sigmoidf_(mine);
+            }
+#else
             if (apply) {
                 rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
                 m.a[lane].R_out[i] = rv;
             }
             const float x = rv * wn * rsS[lane][c];
             g[lane][c][dd] = x * sigmoidf_(mine);
+#endif
         }
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    if constexpr (T == 1) {
+        // Cross-warp safety note: thread t < UPM_COLS reads g[0][c][t] written by
+        // warp == (c * UPM_COLS + dd) % WARPS, lane == 0. Keep gr_lds_barrier() here
+        // until warp-to-column ownership is strictly 1:1 (zero cross-warp LDS read).
+        gr_lds_barrier();
+        if (t < UPM_COLS) {
+            const float bo = m.a[0].apply ? m.a[0].bo_prev[d0 + t] : 0.0f;
+            float sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const int idx = c * N + d0 + t;
+                float rv = m.a[0].R[idx];
+                if (m.a[0].apply) {
+                    rv = fmaf(bo, 2.0f * sigmoidf_(m.a[0].inj_prev[c] / (float) HC), rv);
+                    m.a[0].R_out[idx] = rv;
+                }
+                sum = fmaf(rv * m.a[0].w_norm[idx] * rs_l[c], sigmoidf_(g[0][c][t]), sum);
+            }
+            m.a[0].mixed[d0 + t] = sum / (float) HC;
+        }
+    } else {
+        gr_lds_barrier();
+        for (int i = t; i < T * UPM_COLS; i += THREADS) {
+            const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+            float sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) sum += g[k][c][col];
+            m.a[k].mixed[d0 + col] = sum / (float) HC;
+        }
+    }
+#else
     gr_lds_barrier();
     for (int i = t; i < T * UPM_COLS; i += THREADS) {
         const int k = i / UPM_COLS, col = i - k * UPM_COLS;
@@ -243,6 +333,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_up_q8_kernel(GrMulti m, const f
         for (int c = 0; c < HC; ++c) sum += g[k][c][col];
         m.a[k].mixed[d0 + col] = sum / (float) HC;
     }
+#endif
     if (m.a[0].q8_mixed != nullptr) gr_q8_tail(m, d0);   // S26 STRATA_QFUSE
 }
 

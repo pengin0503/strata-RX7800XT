@@ -81,7 +81,7 @@ __device__ __forceinline__ void gr_norm_rs_body(
         ss += x * x;
     }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
-    if (threadIdx.x == 0) rs_out[row] = rs;
+    if (threadIdx.x == 0 && rs_out != nullptr) rs_out[row] = rs;
     k = 0;
 #pragma unroll
     for (int d = threadIdx.x; d < N; d += 256, ++k) {
@@ -118,7 +118,7 @@ __global__ void __launch_bounds__(256) gr_norm_rs_kernel(const float* __restrict
     float ss = 0.0f;
     for (int d = threadIdx.x; d < N; d += blockDim.x) ss += r[d] * r[d];
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
-    if (threadIdx.x == 0) rs_out[row] = rs;
+    if (threadIdx.x == 0 && rs_out != nullptr) rs_out[row] = rs;
     for (int d = threadIdx.x; d < N; d += blockDim.x) {
         const float v = r[d] * rs * w[c * N + d];
         const uint16_t h = act16(v);
@@ -171,6 +171,7 @@ __global__ void __launch_bounds__(256) gr_mix_r_kernel(const float* __restrict__
 // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
 // the same bits, and R is not read back
+template <bool R_F16 = false>
 __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo,
                                                                const float* __restrict__ inj, int64_t inj_ld,
                                                                const float* __restrict__ w, float eps,
@@ -185,14 +186,20 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int64_t t = row / HC;
     const int c = (int) (row % HC);
+    void* r_void = R_F16
+        ? static_cast<void*>(reinterpret_cast<uint16_t*>(R) + row * N)
+        : static_cast<void*>(R + row * N);
     float* r = R + row * N;
     const int64_t xo = t * ldx + (int64_t) c * N;
     const float sc = 2.0f * sigm(gr_div_hc(inj[t * inj_ld + c]));
     if constexpr ((N & 3) == 0) {
-        if ((((uintptr_t) r | (uintptr_t) (bo + t * N) | (uintptr_t) (w + c * N)) & 15u) == 0 &&
+        constexpr uintptr_t kRMask = R_F16 ? 7u : 15u;
+        if (((uintptr_t) r_void & kRMask) == 0 &&
+            (((uintptr_t) (bo + t * N) | (uintptr_t) (w + c * N)) & 15u) == 0 &&
             (((uintptr_t) (xn16 + xo)) & 7u) == 0 && (xn16_lo == nullptr || (((uintptr_t) (xn16_lo + xo)) & 7u) == 0)) {
             constexpr int N4 = N / 4;
-            float4* r4 = reinterpret_cast<float4*>(r);
+            float4* r4 = reinterpret_cast<float4*>(r_void);
+            ushort4* rh4 = reinterpret_cast<ushort4*>(r_void);
             const float4* bo4 = reinterpret_cast<const float4*>(bo + t * N);
             const float4* w4 = reinterpret_cast<const float4*>(w + c * N);
             uint2* x4 = reinterpret_cast<uint2*>(xn16 + xo);
@@ -205,24 +212,41 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
             int k = 0;
 #pragma unroll
             for (int d4 = threadIdx.x; d4 < N4; d4 += 256, ++k) {
+                float4 rv;
+                if constexpr (R_F16) {
+                    const ushort4 ru = rh4[d4];
+                    rv = make_float4(__half2float(__ushort_as_half(ru.x)),
+                                     __half2float(__ushort_as_half(ru.y)),
+                                     __half2float(__ushort_as_half(ru.z)),
+                                     __half2float(__ushort_as_half(ru.w)));
+                } else {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
-                typedef uint32_t gr_u4 __attribute__((ext_vector_type(4)));
-                const gr_u4 ru = __builtin_nontemporal_load(reinterpret_cast<const gr_u4*>(r4 + d4));
-                const float4 rv = make_float4(__uint_as_float(ru[0]), __uint_as_float(ru[1]),
-                                              __uint_as_float(ru[2]), __uint_as_float(ru[3]));
+                    typedef uint32_t gr_u4 __attribute__((ext_vector_type(4)));
+                    const gr_u4 ru = __builtin_nontemporal_load(reinterpret_cast<const gr_u4*>(r4 + d4));
+                    rv = make_float4(__uint_as_float(ru[0]), __uint_as_float(ru[1]),
+                                     __uint_as_float(ru[2]), __uint_as_float(ru[3]));
 #else
-                const float4 rv = r4[d4];
+                    rv = r4[d4];
 #endif
+                }
                 const float4 bv = bo4[d4];
                 const float4 xv = make_float4(fmaf(bv.x, sc, rv.x), fmaf(bv.y, sc, rv.y),
                                               fmaf(bv.z, sc, rv.z), fmaf(bv.w, sc, rv.w));
+                if constexpr (R_F16) {
+                    rh4[d4] = make_ushort4(__half_as_ushort(__float2half_rn(xv.x)),
+                                           __half_as_ushort(__float2half_rn(xv.y)),
+                                           __half_as_ushort(__float2half_rn(xv.z)),
+                                           __half_as_ushort(__float2half_rn(xv.w)));
+                } else {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
-                const gr_u4 xu = {__float_as_uint(xv.x), __float_as_uint(xv.y),
-                                  __float_as_uint(xv.z), __float_as_uint(xv.w)};
-                __builtin_nontemporal_store(xu, reinterpret_cast<gr_u4*>(r4 + d4));
+                    typedef uint32_t gr_u4 __attribute__((ext_vector_type(4)));
+                    const gr_u4 xu = {__float_as_uint(xv.x), __float_as_uint(xv.y),
+                                      __float_as_uint(xv.z), __float_as_uint(xv.w)};
+                    __builtin_nontemporal_store(xu, reinterpret_cast<gr_u4*>(r4 + d4));
 #else
-                r4[d4] = xv;
+                    r4[d4] = xv;
 #endif
+                }
                 v[k] = xv;
                 reinterpret_cast<float4*>(xs)[d4] = xv;
             }
@@ -231,7 +255,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
 #pragma unroll
             for (int d = threadIdx.x; d < N; d += 256) ss += xs[d] * xs[d];
             const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
-            if (threadIdx.x == 0) rs_out[row] = rs;
+            if (threadIdx.x == 0 && rs_out != nullptr) rs_out[row] = rs;
             k = 0;
 #pragma unroll
             for (int d4 = threadIdx.x; d4 < N4; d4 += 256, ++k) {
@@ -263,7 +287,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         ss += x * x;
     }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
-    if (threadIdx.x == 0) rs_out[row] = rs;
+    if (threadIdx.x == 0 && rs_out != nullptr) rs_out[row] = rs;
     k = 0;
 #pragma unroll
     for (int d = threadIdx.x; d < N; d += 256, ++k) {
@@ -348,7 +372,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_4s_kernel(
         const float tot = (sh[c][0] + sh[c][1]) + (sh[c][2] + sh[c][3]) +
                           (sh[c][4] + sh[c][5]) + (sh[c][6] + sh[c][7]);
         const float rs = rsqrtf(tot * (1.0f / (float) N) + eps);
-        if (tid == 0) rs_out[t * HC + c] = rs;
+        if (tid == 0 && rs_out != nullptr) rs_out[t * HC + c] = rs;
         const float4* w4 = reinterpret_cast<const float4*>(w + (int64_t) c * N);
         uint2* x4 = reinterpret_cast<uint2*>(xn16 + x_base + (int64_t) c * N);
         const float4 wv0 = w4[tid];
@@ -373,6 +397,124 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_4s_kernel(
             const uint16_t o3 = f16img ? bf_to_hf_conv(h3) : h3;
             x4[tid + 256] = make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16), (uint32_t) o2 | ((uint32_t) o3 << 16));
         }
+    }
+}
+#endif
+
+// Session 11 Part 15 Track 3 (opt-in STRATA_PF_GR_UPMIX_4S=1, default 0):
+// 4-stream single-block HC upmix for gfx1101 (Wave32).
+// Consolidates all HC=4 streams of token t into 1 block: loads lo16[t, k] ONCE into registers
+// across all 4 streams (4x less lo16 traffic vs 4 separate per-stream blocks), uses 128-bit
+// vectorized loads on lo16/w_up, optional nontemporal loads on R, 0 B LDS (<= 32 B, zero
+// __syncthreads barriers), and exact PR #39 H07 nullptr guard on `mixed` / `mixed16` / `mixed_h`.
+// Note: gr_upmix_v2_kernel (kernels_moe_qsa.cuh) is a WMMA GEMM that already fuses HC=4 streams
+// using 27 KiB LDS; keep STRATA_PF_GR_UPMIX_4S=0 by default until gfx1101 A/B benchmarked.
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIPCC__)
+__device__ __forceinline__ float gr_upmix_4s_u16_to_f32(uint16_t u, bool f16) {
+    return f16 ? __half2float(__ushort_as_half(u)) : __uint_as_float((uint32_t) u << 16);
+}
+
+__device__ __forceinline__ float gr_upmix_4s_load_r(const float* p, bool nt_r) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+    if (nt_r) return __builtin_nontemporal_load(p);
+#else
+    (void) nt_r;
+#endif
+    return *p;
+}
+
+template <bool NT_R, bool F16>
+__global__ void __launch_bounds__(256, 4) gr_upmix_4s_kernel(
+    const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
+    const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
+    float* __restrict__ mixed, uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
+    int64_t T) {
+    if (T <= 0) return;
+    static_assert(HC == 4, "gr_upmix_4s_kernel expects HC == 4");
+    const int64_t t = (int64_t) blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x;
+    const uint16_t* a_row = lo16 + t * LR;
+    const float* rsb = rs + t * HC;
+    const bool vec_k = ((LR & 7) == 0) &&
+                       (((reinterpret_cast<uintptr_t>(a_row) | reinterpret_cast<uintptr_t>(wu)) & 15u) == 0u);
+
+    for (int d = tid; d < N; d += blockDim.x) {
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        const uint16_t* b0 = wu + (size_t) (0 * N + d) * LR;
+        const uint16_t* b1 = wu + (size_t) (1 * N + d) * LR;
+        const uint16_t* b2 = wu + (size_t) (2 * N + d) * LR;
+        const uint16_t* b3 = wu + (size_t) (3 * N + d) * LR;
+
+        if (vec_k) {
+            const uint4* a4 = reinterpret_cast<const uint4*>(a_row);
+            const uint4* b04 = reinterpret_cast<const uint4*>(b0);
+            const uint4* b14 = reinterpret_cast<const uint4*>(b1);
+            const uint4* b24 = reinterpret_cast<const uint4*>(b2);
+            const uint4* b34 = reinterpret_cast<const uint4*>(b3);
+            const int lr8 = LR >> 3;
+            for (int k8 = 0; k8 < lr8; ++k8) {
+                // Single 128-bit read of lo16[t, k..k+7], reused across all HC=4 streams.
+                const uint4 av = a4[k8];
+                const uint4 v0 = b04[k8];
+                const uint4 v1 = b14[k8];
+                const uint4 v2 = b24[k8];
+                const uint4 v3 = b34[k8];
+                const uint32_t ap[4] = {av.x, av.y, av.z, av.w};
+                const uint32_t bp0[4] = {v0.x, v0.y, v0.z, v0.w};
+                const uint32_t bp1[4] = {v1.x, v1.y, v1.z, v1.w};
+                const uint32_t bp2[4] = {v2.x, v2.y, v2.z, v2.w};
+                const uint32_t bp3[4] = {v3.x, v3.y, v3.z, v3.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float af0 = gr_upmix_4s_u16_to_f32((uint16_t) (ap[i] & 0xffffu), false);
+                    const float af1 = gr_upmix_4s_u16_to_f32((uint16_t) (ap[i] >> 16), false);
+                    const float bf0_0 = gr_upmix_4s_u16_to_f32((uint16_t) (bp0[i] & 0xffffu), F16);
+                    const float bf0_1 = gr_upmix_4s_u16_to_f32((uint16_t) (bp0[i] >> 16), F16);
+                    const float bf1_0 = gr_upmix_4s_u16_to_f32((uint16_t) (bp1[i] & 0xffffu), F16);
+                    const float bf1_1 = gr_upmix_4s_u16_to_f32((uint16_t) (bp1[i] >> 16), F16);
+                    const float bf2_0 = gr_upmix_4s_u16_to_f32((uint16_t) (bp2[i] & 0xffffu), F16);
+                    const float bf2_1 = gr_upmix_4s_u16_to_f32((uint16_t) (bp2[i] >> 16), F16);
+                    const float bf3_0 = gr_upmix_4s_u16_to_f32((uint16_t) (bp3[i] & 0xffffu), F16);
+                    const float bf3_1 = gr_upmix_4s_u16_to_f32((uint16_t) (bp3[i] >> 16), F16);
+                    acc0 = fmaf(af0, bf0_0, acc0);
+                    acc0 = fmaf(af1, bf0_1, acc0);
+                    acc1 = fmaf(af0, bf1_0, acc1);
+                    acc1 = fmaf(af1, bf1_1, acc1);
+                    acc2 = fmaf(af0, bf2_0, acc2);
+                    acc2 = fmaf(af1, bf2_1, acc2);
+                    acc3 = fmaf(af0, bf3_0, acc3);
+                    acc3 = fmaf(af1, bf3_1, acc3);
+                }
+            }
+        } else {
+            for (int k = 0; k < LR; ++k) {
+                const float af = gr_upmix_4s_u16_to_f32(a_row[k], false);
+                acc0 = fmaf(af, gr_upmix_4s_u16_to_f32(b0[k], F16), acc0);
+                acc1 = fmaf(af, gr_upmix_4s_u16_to_f32(b1[k], F16), acc1);
+                acc2 = fmaf(af, gr_upmix_4s_u16_to_f32(b2[k], F16), acc2);
+                acc3 = fmaf(af, gr_upmix_4s_u16_to_f32(b3[k], F16), acc3);
+            }
+        }
+
+        const float* rb = R + t * D + d;
+        const float r0 = gr_upmix_4s_load_r(rb + 0 * N, NT_R);
+        const float r1 = gr_upmix_4s_load_r(rb + 1 * N, NT_R);
+        const float r2 = gr_upmix_4s_load_r(rb + 2 * N, NT_R);
+        const float r3 = gr_upmix_4s_load_r(rb + 3 * N, NT_R);
+        const float w0 = w[(size_t) 0 * N + d];
+        const float w1 = w[(size_t) 1 * N + d];
+        const float w2 = w[(size_t) 2 * N + d];
+        const float w3 = w[(size_t) 3 * N + d];
+
+        float s = fmaf(r0 * rsb[0] * w0, sigm(acc0), 0.0f);
+        s = fmaf(r1 * rsb[1] * w1, sigm(acc1), s);
+        s = fmaf(r2 * rsb[2] * w2, sigm(acc2), s);
+        s = fmaf(r3 * rsb[3] * w3, sigm(acc3), s);
+        s = gr_div_hc(s);
+        if (mixed) mixed[t * N + d] = s;
+        if (mixed16) mixed16[t * N + d] = act16(s);
+        if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
 }
 #endif
@@ -434,7 +576,7 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
         ss += xv * xv;
     }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
-    if (threadIdx.x == 0) rs_out[row] = rs;
+    if (threadIdx.x == 0 && rs_out != nullptr) rs_out[row] = rs;
     k = 0;
 #pragma unroll
     for (int d = threadIdx.x; d < N; d += 256, ++k) {

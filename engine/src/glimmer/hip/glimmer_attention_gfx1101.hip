@@ -23,6 +23,7 @@
 #define GGML_COMMON_DECL_HIP
 #endif
 #include "strata/quant/strata-quant-common.h"
+#include "glimmer_w7_hotpath_dispatch_gfx1101.hpp"
 
 namespace strata::glimmer::hip_kernels {
 

@@ -24,6 +24,9 @@ struct PrefillWorkspace {
     constexpr bool slots() const noexcept { return !compact || combine; }
     constexpr bool scatter() const noexcept { return !compact || !combine; }
     constexpr bool host_plan() const noexcept { return !compact || !gpu_router; }
+    // When layer_lora == true, apply_moe_down_lora reads p_gu AFTER down-proj writes p_dn_out,
+    // so p_dn_out MUST NOT alias p_gu. Safe to union only when !layer_lora.
+    constexpr bool can_union_dn_gu() const noexcept { return !layer_lora; }
 
     constexpr bool operator==(const PrefillWorkspace& o) const noexcept {
         return compact == o.compact && fused == o.fused && combine == o.combine &&

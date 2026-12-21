@@ -2,6 +2,9 @@
 // q4_lite geometry with STRATA_GDN_PAIR_GROUPED; this file adds the small glue kernels whose contract differs from the GGUF engine's (gates from raw projections,
 // a prefill-form conv + silu + l2 kernel, the gated norm of the chunk path).  Plain CUDA: no tensor cores, no PTX, warp size 32 only in the reductions.
 #include "q4_gdn.hpp"
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#include "swift_w7_q4lite_callsite_bridge_gfx1101.hpp"
+#endif
 #include "q4_gdn_tc.hpp"
 
 #include "strata/core/geometry.hpp"
@@ -14,6 +17,9 @@
 #include <cmath>
 #include <cstdint>
 #include "q4_env.hpp"
+#if defined(STRATA_USE_HIP)
+#include "swift_decode_gdn_qsa_gfx1101.hpp"
+#endif
 
 namespace strata::q4lite {
 namespace {
@@ -281,6 +287,7 @@ struct GdnEnvCfg {
     bool conv_fold = true;
     int conv_tile = 0;
     bool legacy_double_tail = false;
+    bool state_bf16 = false;
 };
 GdnEnvCfg g_gdn_env;
 
@@ -293,6 +300,11 @@ void gdn_refresh_env() {
     g_gdn_env.conv_fold = cf_v >= 0 ? (cf_v != 0) : (env_int("STRATA_GDN_FUSE_GFX11", 1) != 0);
     g_gdn_env.conv_tile = env_int("STRATA_Q4_CONV_TILE", 0);
     g_gdn_env.legacy_double_tail = env_int("STRATA_Q4_GDN_LEGACY_DOUBLE_TAIL", 0) != 0;
+#if defined(STRATA_USE_HIP)
+    g_gdn_env.state_bf16 = env_int("STRATA_Q4_GDN_STATE_BF16", 0) != 0;
+#else
+    g_gdn_env.state_bf16 = false;
+#endif
     g_gdn_env.initialized = true;
 }
 
@@ -301,12 +313,120 @@ inline const GdnEnvCfg& gdn_env() {
     return g_gdn_env;
 }
 
+#if defined(STRATA_USE_HIP)
+__device__ __forceinline__ float gdn_bf16_to_f32(uint16_t b) {
+    return __uint_as_float((uint32_t) b << 16);
+}
+__device__ __forceinline__ uint16_t gdn_f32_to_bf16_rne(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return (uint16_t) ((u >> 16) | 0x0040u);
+    const uint32_t round_bias = 0x00007FFFu + ((u >> 16) & 1u);
+    return (uint16_t) ((u + round_bias) >> 16);
+}
+
+// Named Wave32 split-K T=1 GDN recurrence functor (gfx1101 / RDNA3):
+//   kRg = 8 (1 wave32 per rg slice), kRpg = 128/8 = 16 rows/thread, GS_COLS = 32 cols/WG
+//   256 threads/WG = 8 wave32 waves; ~3.125 KiB LDS (sk[128]+sq[128]+sv[32]+redk[256]+redo[256]);
+//   halves per-thread state registers (32 -> 16 FP32 VGPRs) vs RG=4.
+template <bool BF16_STATE>
+struct GdnStepSplitT1W32Kernel {
+    static constexpr int kRg = 8;
+    static constexpr int kGsCols = 32;
+    static constexpr int kRpg = S / kRg;   // 16 rows/thread
+
+    __device__ __forceinline__ void operator()(
+        float* __restrict__ state, const float* __restrict__ hbuf,
+        const float* __restrict__ gate, const float* __restrict__ beta,
+        float* __restrict__ y, int h_k, int h_v, bool grouped,
+        float* __restrict__ sk, float* __restrict__ sq, float* __restrict__ sv,
+        float* __restrict__ redk, float* __restrict__ redo) const {
+        const int grp = (int) blockIdx.x;
+        const int head = grp / (S / kGsCols);
+        const int c0 = (grp % (S / kGsCols)) * kGsCols;
+        const int tid = (int) threadIdx.x;
+        const int lc = tid & (kGsCols - 1);   // lane within wave32 (0..31)
+        const int rg = tid >> 5;              // wave32 id (0..7)
+        const int col = c0 + lc;
+        const int qh = grouped ? (head / (h_v / h_k)) : (head % h_k);
+        const int qk = S * h_k;
+        if (tid < S) {
+            sk[tid] = hbuf[(size_t) (qk + qh * S + tid)];
+            sq[tid] = hbuf[(size_t) (qh * S + tid)];
+        } else if (tid < S + kGsCols) {
+            const int l = tid - S;
+            sv[l] = hbuf[(size_t) (2 * qk + head * S + c0 + l)];
+        }
+        float s[kRpg];
+        const size_t row_stride = (size_t) h_v * (size_t) S;
+        const size_t st_off = ((size_t) (rg * kRpg) * (size_t) h_v + (size_t) head) * (size_t) S + (size_t) col;
+        if constexpr (BF16_STATE) {
+            const uint16_t* base16 = reinterpret_cast<const uint16_t*>(state) + st_off;
+#pragma unroll
+            for (int r = 0; r < kRpg; ++r) s[r] = gdn_bf16_to_f32(base16[(size_t) r * row_stride]);
+        } else {
+            const float* base = state + st_off;
+#pragma unroll
+            for (int r = 0; r < kRpg; ++r) s[r] = base[(size_t) r * row_stride];
+        }
+        __syncthreads();
+        const float g = __expf(gate[head]);
+        const float bt = beta[head];
+        const float* kt = sk + rg * kRpg;
+        const float* qt = sq + rg * kRpg;
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kRpg; ++r) kv = fmaf(s[r], kt[r], kv);
+        redk[rg * kGsCols + lc] = kv;
+        __syncthreads();
+        const float kv_col =
+            ((redk[lc] + redk[kGsCols + lc]) + (redk[2 * kGsCols + lc] + redk[3 * kGsCols + lc])) +
+            ((redk[4 * kGsCols + lc] + redk[5 * kGsCols + lc]) + (redk[6 * kGsCols + lc] + redk[7 * kGsCols + lc]));
+        const float delta = (sv[lc] - g * kv_col) * bt;
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kRpg; ++r) {
+            s[r] = fmaf(g, s[r], kt[r] * delta);
+            o = fmaf(s[r], qt[r], o);
+        }
+        redo[rg * kGsCols + lc] = o;
+        __syncthreads();
+        if (rg == 0) {
+            const float o_col =
+                ((redo[lc] + redo[kGsCols + lc]) + (redo[2 * kGsCols + lc] + redo[3 * kGsCols + lc])) +
+                ((redo[4 * kGsCols + lc] + redo[5 * kGsCols + lc]) + (redo[6 * kGsCols + lc] + redo[7 * kGsCols + lc]));
+            y[(size_t) (head * S + col)] = o_col * rsqrtf((float) S);
+        }
+        if constexpr (BF16_STATE) {
+            uint16_t* wb16 = reinterpret_cast<uint16_t*>(state) + st_off;
+#pragma unroll
+            for (int r = 0; r < kRpg; ++r) wb16[(size_t) r * row_stride] = gdn_f32_to_bf16_rne(s[r]);
+        } else {
+            float* wb = state + st_off;
+#pragma unroll
+            for (int r = 0; r < kRpg; ++r) wb[(size_t) r * row_stride] = s[r];
+        }
+    }
+};
+
+template <bool BF16_STATE>
+__global__ void __launch_bounds__(256, 2) gdn_step_split_t1_w32_kernel(
+    float* __restrict__ state, const float* __restrict__ hbuf,
+    const float* __restrict__ gate, const float* __restrict__ beta,
+    float* __restrict__ y, int h_k, int h_v, bool grouped) {
+    __shared__ alignas(16) float sk[S], sq[S], sv[32], redk[8 * 32], redo[8 * 32];
+    GdnStepSplitT1W32Kernel<BF16_STATE>{}(state, hbuf, gate, beta, y, h_k, h_v, grouped, sk, sq, sv, redk, redo);
+}
+#endif  // STRATA_USE_HIP
+
 __global__ void __launch_bounds__(1) set_keep_kernel(int32_t* keep, int n) { keep[0] = n; }
 void set_keep(GdnScratch& sc, int n, cudaStream_t st) { set_keep_kernel<<<1, 1, 0, st>>>(sc.keep, n); }   // no host copy: nothing synchronises the stream
 
 }  // namespace
 
-size_t gdn_state_bytes(const GdnShape& s) { return (size_t) s.hv * s.S * s.S * sizeof(float); }
+bool gdn_state_bf16_enabled() { return gdn_env().state_bf16; }
+size_t gdn_state_bytes(const GdnShape& s) {
+    return (size_t) s.hv * s.S * s.S * (gdn_env().state_bf16 ? sizeof(uint16_t) : sizeof(float));
+}
 size_t gdn_hist_bytes(const GdnShape& s) { return (size_t) s.conv_dim() * (s.conv_k - 1) * sizeof(float); }
 
 size_t gdn_scratch_bytes(const GdnShape& s, int max_n) {
@@ -364,6 +484,16 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     namespace K = strata::kernels;
     gates(s, w, a, b, sc.gate, sc.beta, N, stream);
     if (N == 1) {   // decode: the fused Flash-Next kernels
+#if defined(STRATA_USE_HIP)
+        if (gdn_env().state_bf16) {
+            K::fused_gdn_conv_l2(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps, stream);
+            const int blocks = s.hv * (S / 32);
+            gdn_step_split_t1_w32_kernel<true><<<blocks, 256, 0, stream>>>(
+                st.S, sc.h, sc.gate, sc.beta, sc.oc, s.hk, s.hv, /*grouped=*/true);
+            out_norm_kernel<<<s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);
+            return launch_ok(err, "gdn_run(decode_bf16_w32)");
+        }
+#endif
         K::fused_gdn_conv_l2(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps, stream);
         K::fused_gdn_step_norm(st.S, sc.h, sc.h + (size_t) s.hk * S, sc.h + (size_t) 2 * s.hk * S, sc.gate, sc.beta, z, w.norm, kEps, y, s.hk, s.hv, stream);
         return launch_ok(err, "gdn_run(decode)");

@@ -73,10 +73,46 @@
         std::string model_base = mix_path;
         auto slash = model_base.find_last_of("/\\");
         if (slash != std::string::npos) model_base = model_base.substr(slash + 1);
-        proto("INFO engine=strata-mix-serve-0 arch=qwen4exp_mix1 backend=hip model=%s layers=40 vocab=%zu chunk=%d session_reuse=1 kv=%s spec=%s images=0 loras=%d lora_active=%d",
+        auto parse_serve_kv_cap_tokens = [](const char* raw, uint64_t fallback) noexcept -> uint64_t {
+            if (!raw || raw[0] == '\0') return fallback;
+            // Reject leading whitespace or sign characters so negative overrides never wrap.
+            if (raw[0] < '0' || raw[0] > '9') return fallback;
+            errno = 0;
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(raw, &end, 10);
+            if (end == raw || *end != '\0' || errno == ERANGE || parsed == 0ULL) return fallback;
+            return static_cast<uint64_t>(parsed);
+        };
+        auto parse_kv_format_kind = [](const std::string& name) noexcept -> strata::mix::KvFormatKind {
+            if (name == "k5v4") return strata::mix::KvFormatKind::K5V4;
+            if (name == "k8v4") return strata::mix::KvFormatKind::K8V4;
+            if (name == "int8") return strata::mix::KvFormatKind::Int8;
+            if (name == "fp16") return strata::mix::KvFormatKind::Fp16;
+            return strata::mix::KvFormatKind::Int8;
+        };
+        const uint64_t default_serve_kv_cap =
+            rt.max_ctx > 0 ? static_cast<uint64_t>(rt.max_ctx) : strata::mix::kQwen4ProdContextCapTokens;
+        const uint64_t serve_kv_cap_tokens =
+            parse_serve_kv_cap_tokens(std::getenv("STRATA_SERVE_KV_CAP_TOKENS"), default_serve_kv_cap);
+        strata::mix::ServeCumulativeKvLedger kv_ledger(serve_kv_cap_tokens);
+        strata::mix::DepthAwareConcurrencyGuard depth_guard;
+        depth_guard.kv_format = parse_kv_format_kind(kv_name);
+        uint64_t active_session_id = 1ULL;
+        const uint32_t ready_rec_slots = depth_guard.max_slots_for_depth(
+            rt.max_ctx > 0 ? static_cast<uint64_t>(rt.max_ctx) : serve_kv_cap_tokens);
+
+        proto("INFO engine=strata-mix-serve-0 arch=qwen4exp_mix1 backend=hip model=%s layers=40 vocab=%zu chunk=%d session_reuse=1 kv=%s spec=%s images=0 loras=%d lora_active=%d kv_cap_tokens=%llu kv_resident_tokens=%llu kv_evicted_sessions=%zu kv_rec_max_slots=%u",
               model_base.c_str(), vocab.size(), prefill_chunk, kv_name.c_str(), enable_spec ? "mtp" : "off",
-              rt.loaded_lora_count, rt.active_lora_count());
-        proto("READY %d stop", rt.max_ctx);
+              rt.loaded_lora_count, rt.active_lora_count(),
+              static_cast<unsigned long long>(kv_ledger.cap_tokens()),
+              static_cast<unsigned long long>(kv_ledger.total_resident_tokens()),
+              kv_ledger.evicted_sessions(),
+              static_cast<unsigned>(ready_rec_slots));
+        proto("READY %d stop kv_resident_tokens=%llu kv_evicted_sessions=%zu kv_rec_max_slots=%u",
+              rt.max_ctx,
+              static_cast<unsigned long long>(kv_ledger.total_resident_tokens()),
+              kv_ledger.evicted_sessions(),
+              static_cast<unsigned>(ready_rec_slots));
 
         struct AdaptiveSpecLenController {
             float p_ewma = 0.65f;
@@ -215,6 +251,7 @@
                     mtp.invalidate_graphs();
                 }
                 resident.clear();
+                kv_ledger.remove(active_session_id);
                 proto("OK LORA_SCALE idx=%d scale=%.6f", idx, new_scale);
                 continue;
             }
@@ -245,6 +282,7 @@
                     continue;
                 }
                 resident.clear();
+                kv_ledger.remove(active_session_id);
                 proto("OK LORA_LAYER_MASK idx=%d start=%d end=%d scale=%.6f", idx, start_layer, end_layer, new_scale);
                 continue;
             }
@@ -333,9 +371,11 @@
                 if (enable_spec) mtp.reset();
                 adaptive_spec.initialized = false;
                 resident.clear();
+                ++active_session_id;
             } else {
                 proto("RESUME %zu", reused);
             }
+            (void)kv_ledger.admit_or_update(active_session_id, static_cast<uint64_t>(req_ids.size()));
 
             const auto turn_env = MixRuntime::DecodeStepEnvSnapshot::capture();
             const double tp0 = now_s();
@@ -506,10 +546,22 @@
             if (resident.size() != static_cast<size_t>(rt.pos)) {
                 resident.clear();
             }
+            if (prefill_cancelled || resident.empty()) {
+                kv_ledger.remove(active_session_id);
+            } else {
+                (void)kv_ledger.admit_or_update(active_session_id, static_cast<uint64_t>(resident.size()));
+            }
+            const uint64_t stat_depth_tokens =
+                resident.empty() ? static_cast<uint64_t>(req_ids.size()) : static_cast<uint64_t>(resident.size());
+            const uint32_t stat_rec_slots = depth_guard.max_slots_for_depth(stat_depth_tokens);
             const double td1 = now_s();
             const double decode_ms = (td1 - td0) * 1000.0;
             const double decode_tps = (decode_ms > 0.0 && made > 0) ? (made / (decode_ms / 1000.0)) : 0.0;
-            proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.2f", decode_tps, prefill_tps);
+            proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.2f kv_resident_tokens=%llu kv_evicted_sessions=%zu kv_rec_max_slots=%u",
+                  decode_tps, prefill_tps,
+                  static_cast<unsigned long long>(kv_ledger.total_resident_tokens()),
+                  kv_ledger.evicted_sessions(),
+                  static_cast<unsigned>(stat_rec_slots));
             proto("DONE %d %zu %.1f %.1f %s 0 0 %zu 0 0", made, req_ids.size(), prompt_ms, decode_ms, reason, reused);
         }
         if (proto_out != stdout) std::fclose(proto_out);

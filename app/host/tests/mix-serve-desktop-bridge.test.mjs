@@ -7,6 +7,8 @@ import {
   DESKTOP_LORA_PRESETS,
   DESKTOP_LORA_STACK_PRESETS,
   DESKTOP_LORA_TASK_ROUTES,
+  RX7800XT_OPTIMIZED_PRESETS,
+  applyOptimizedPreset,
   buildAutoTuneSuperLoraCliCommand,
   buildDesktopMixRuntimeConfig,
   buildLoraMergeCliCommand,
@@ -26,6 +28,7 @@ import {
   formatDesktopMixCliFlags,
   formatDesktopMixLorasEnv,
   formatThinkingSpeedSummary,
+  getPresetLaunchArgs,
   normalizeDesktopMixLoras,
   loadDesktopMixUiPrefs,
   loadLastLoadedModel,
@@ -1278,3 +1281,189 @@ test("the desktop no-cap sentinel survives preferences, runtime configuration an
   assert.equal(extendThinkingBudget(0), 0, "an unlimited budget cannot be extended");
   assert.equal(buildDesktopMixRuntimeConfig({ thinkBudget: 100 }).thinkBudget, 256);
 });
+
+test("RX7800XT_OPTIMIZED_PRESETS exposes 4 frozen curated presets with required fields and visionMode cpu", () => {
+  assert.equal(Object.isFrozen(RX7800XT_OPTIMIZED_PRESETS), true);
+  const ids = Object.keys(RX7800XT_OPTIMIZED_PRESETS);
+  assert.deepEqual(ids, [
+    "qwen4_35b_k5v4_262k",
+    "muse_glimmer_15_30b_dflash2_256k",
+    "qwen4_35b_k5v4_512k_single",
+    "nemochonk_95b_compact_16gb_hybrid",
+  ]);
+
+  for (const id of ids) {
+    assert.equal(Object.isFrozen(RX7800XT_OPTIMIZED_PRESETS[id]), true);
+    assert.equal(RX7800XT_OPTIMIZED_PRESETS[id].visionMode, "cpu");
+  }
+
+  const qwen262 = RX7800XT_OPTIMIZED_PRESETS.qwen4_35b_k5v4_262k;
+  assert.equal(qwen262.kvFormat, "k5v4");
+  assert.equal(qwen262.maxContext, 262144);
+  assert.equal(qwen262.pleIo, "direct");
+  assert.equal(qwen262.maxRunningShallow, 8);
+  assert.equal(qwen262.maxRunningDeep64k, 4);
+  assert.equal(qwen262.drafter, "hybrid-dmtp");
+  assert.equal(qwen262.vramReserveMib, 512);
+  assert.ok(qwen262.descriptionJa.includes("k5v4"));
+
+  const muse = RX7800XT_OPTIMIZED_PRESETS.muse_glimmer_15_30b_dflash2_256k;
+  assert.equal(muse.kvFormat, "q8_0");
+  assert.equal(muse.maxContext, 262144);
+  assert.equal(muse.drafter, "dflash2");
+  assert.equal(muse.vramReserveMib, 512);
+
+  const qwen512 = RX7800XT_OPTIMIZED_PRESETS.qwen4_35b_k5v4_512k_single;
+  assert.equal(qwen512.kvFormat, "k5v4");
+  assert.equal(qwen512.maxContext, 524288);
+  assert.equal(qwen512.pleIo, "direct");
+  assert.equal(qwen512.maxRunningShallow, 1);
+  assert.equal(qwen512.maxRunningDeep64k, 1);
+  assert.equal(qwen512.singleStreamOnly, true);
+
+  const nemochonk = RX7800XT_OPTIMIZED_PRESETS.nemochonk_95b_compact_16gb_hybrid;
+  assert.equal(nemochonk.family, "nemochonk");
+  assert.equal(nemochonk.kvFormat, "k5v4");
+  assert.equal(nemochonk.maxContext, 131072);
+  assert.equal(nemochonk.pleIo, "auto");
+  assert.equal(nemochonk.maxRunningShallow, 2);
+  assert.equal(nemochonk.maxRunningDeep64k, 1);
+  assert.equal(nemochonk.maxRunningUltra, 1);
+  assert.equal(nemochonk.drafter, "dmtp5-partial");
+  assert.equal(nemochonk.visionMode, "cpu");
+  assert.equal(nemochonk.vramReserveMib, 512);
+  assert.equal(nemochonk.vramReserveMibWin11, 1280);
+  assert.match(nemochonk.descriptionJa, /Fast Partial-MTP/);
+  assert.match(nemochonk.descriptionJa, /0\.00 GiB/);
+});
+
+test("applyOptimizedPreset merges config safely, enforces STRATA_KV_FP8=0, sets visionMode, and adapts VRAM reserve by OS", () => {
+  const prev = {
+    alwaysShowMixBar: true,
+    temperature: 0.4,
+    modelPath: "models/qwen4-35b-a3b.mix",
+    osProfile: "ubuntu_2404_display",
+    env: { STRATA_KV_FP8: "1", CUSTOM_FLAG: "yes" },
+  };
+  const next = applyOptimizedPreset(prev, "qwen4_35b_k5v4_262k");
+  assert.equal(next.alwaysShowMixBar, true);
+  assert.equal(next.temperature, 0.4);
+  assert.equal(next.modelPath, "models/qwen4-35b-a3b.mix");
+  assert.equal(next.optimizedPresetId, "qwen4_35b_k5v4_262k");
+  assert.equal(next.kvFormat, "k5v4");
+  assert.equal(next.maxContext, 262144);
+  assert.equal(next.nCtx, 262144);
+  assert.equal(next.pleIo, "direct");
+  assert.equal(next.visionMode, "cpu");
+  assert.equal(next.vramReserveMib, 512);
+  assert.equal(next.env.STRATA_KV_FP8, "0");
+  assert.equal(next.env.STRATA_NO_ARENA_THP, "1");
+  assert.equal(next.env.CUSTOM_FLAG, "yes");
+  // Does not mutate input object
+  assert.equal(prev.env.STRATA_KV_FP8, "1");
+
+  const winNext = applyOptimizedPreset(
+    { osProfile: "windows_11_wddm" },
+    "qwen4_35b_k5v4_512k_single"
+  );
+  assert.equal(winNext.vramReserveMib, 1280);
+  assert.equal(winNext.maxContext, 524288);
+  assert.equal(winNext.maxRunningShallow, 1);
+  assert.equal(winNext.visionMode, "cpu");
+
+  const nemoWin = applyOptimizedPreset(
+    { osProfile: "windows_11_wddm" },
+    "nemochonk_95b_compact_16gb_hybrid"
+  );
+  assert.equal(nemoWin.optimizedPresetId, "nemochonk_95b_compact_16gb_hybrid");
+  assert.equal(nemoWin.kvFormat, "k5v4");
+  assert.equal(nemoWin.maxContext, 131072);
+  assert.equal(nemoWin.pleIo, "auto");
+  assert.equal(nemoWin.drafter, "dmtp5-partial");
+  assert.equal(nemoWin.visionMode, "cpu");
+  assert.equal(nemoWin.vramReserveMib, 1280);
+
+  assert.throws(() => applyOptimizedPreset({}, "nonexistent_preset"), RangeError);
+});
+
+test("getPresetLaunchArgs generates exact CLI flags including --vision-mode cpu, optional paths, LoRAs, and OS reserve", () => {
+  const args = getPresetLaunchArgs("qwen4_35b_k5v4_262k", {
+    modelPath: "models/qwen4-35b-a3b.mix",
+    plePath: "models/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+    loras: [{ path: "loras/ja-fix.gguf", scale: 1.0, enabled: true }],
+  });
+  assert.deepEqual(args, [
+    "--mix",
+    "models/qwen4-35b-a3b.mix",
+    "--ple",
+    "models/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+    "--ple-io",
+    "direct",
+    "--kv",
+    "k5v4",
+    "--max-ctx",
+    "262144",
+    "--vram-reserve-mib",
+    "512",
+    "--max-running-shallow",
+    "8",
+    "--max-running-deep-64k",
+    "4",
+    "--drafter",
+    "hybrid-dmtp",
+    "--vision-mode",
+    "cpu",
+    "--lora",
+    "loras/ja-fix.gguf",
+    "--serve",
+  ]);
+
+  const museArgs = getPresetLaunchArgs("muse_glimmer_15_30b_dflash2_256k", {
+    modelPath: "models/muse-glimmer-1.5-30b.gguf",
+    osProfile: "windows_11_wddm",
+    serve: false,
+  });
+  assert.ok(museArgs.includes("--model"));
+  assert.ok(museArgs.includes("q8_0"));
+  assert.ok(museArgs.includes("dflash2"));
+  assert.ok(museArgs.includes("--vision-mode"));
+  assert.ok(museArgs.includes("cpu"));
+  assert.ok(museArgs.includes("1280"));
+  assert.equal(museArgs.includes("--serve"), false);
+
+  const nemoArgs = getPresetLaunchArgs("nemochonk_95b_compact_16gb_hybrid", {
+    modelPath: "models/nemochonk-nano-95b-a7b-compact.gguf",
+  });
+  assert.deepEqual(nemoArgs, [
+    "--model",
+    "models/nemochonk-nano-95b-a7b-compact.gguf",
+    "--ple-io",
+    "auto",
+    "--kv",
+    "k5v4",
+    "--max-ctx",
+    "131072",
+    "--vram-reserve-mib",
+    "512",
+    "--max-running-shallow",
+    "2",
+    "--max-running-deep-64k",
+    "1",
+    "--drafter",
+    "dmtp5-partial",
+    "--vision-mode",
+    "cpu",
+    "--serve",
+  ]);
+
+  const overrideArgs = getPresetLaunchArgs("nemochonk_95b_compact_16gb_hybrid", {
+    visionMode: "gpu",
+  });
+  const vmIdx = overrideArgs.indexOf("--vision-mode");
+  assert.ok(vmIdx >= 0);
+  assert.equal(overrideArgs[vmIdx + 1], "gpu");
+
+  assert.throws(() => getPresetLaunchArgs("unknown_preset"), RangeError);
+});
+
+

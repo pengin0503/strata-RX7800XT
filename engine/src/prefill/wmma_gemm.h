@@ -60,6 +60,23 @@ bool strata_pf_hcdown_exact_bf16(const uint16_t* X, int64_t ldx, const uint16_t*
                                  int64_t K, void* stream = nullptr);
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+/// Opt-in (STRATA_PF_FUSE_QKVZ=1, default 0, HIP-only): dual-output FP16 WMMA PFG GEMM (BK=64, BN=256).
+/// Routes grouped tiles with n0 < N0 to (W0, Y0) and n0 >= N0 to (W1, Y1) in one launch, requiring
+/// N0 % 256 == 0 so every block stays purely on one operand pair with zero extra VGPRs and SCR=0.
+/// Returns false (nothing launched) on unsupported shape/device so caller falls back safely.
+#if defined(__HIP_PLATFORM_AMD__)
+bool strata_pf_fuse_qkvz_enabled();
+bool strata_pf_gemm_f16_dual_n_ld(const uint16_t* X, int64_t ldx,
+                                  const uint16_t* W0, int64_t ldw0, float* Y0, int64_t N0, int64_t ldy0,
+                                  const uint16_t* W1, int64_t ldw1, float* Y1, int64_t N1, int64_t ldy1,
+                                  int64_t T, int64_t K, float beta, void* stream = nullptr);
+#else
+inline bool strata_pf_fuse_qkvz_enabled() { return false; }
+inline bool strata_pf_gemm_f16_dual_n_ld(const uint16_t*, int64_t,
+                                         const uint16_t*, int64_t, float*, int64_t, int64_t,
+                                         const uint16_t*, int64_t, float*, int64_t, int64_t,
+                                         int64_t, int64_t, float, void* = nullptr) { return false; }
+#endif
 /// RDNA3 (gfx1101) BF16 WMMA PFG GEMM: replaces slow rocBLAS MT64x32x8 BF16 fallbacks (router, QSA indexer, PLE).
 #if defined(STRATA_USE_HIP)
 bool strata_pf_gemm_bf16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,

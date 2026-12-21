@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "recipe_name": "qwen4-35b-a3b-rx7800xt-16gb",
+  "source_reference": "https://github.com/ouroborosofficial/qwen4-35b-16gb-recipe",
+  "target_hardware": {
+    "gpu": "AMD Radeon RX 7800 XT",
+    "arch": "gfx1101",
+    "vram_gib": 16,
+    "rocm_version": "10.2",
+    "ram_gib_min": 32,
+    "ram_gib_recommended": 48,
+    "storage": "NVMe SSD"
+  },
+  "models": [
+    {
+      "model": "models/qwen4-35b-a3b-trunk40.gguf",
+      "pack": "models/pack-trunk40",
+      "ple_gguf": "models/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+      "alias": "qwen4-rx7800xt",
+      "kv": "k5v4",
+      "kv_fallback": "k8v4",
+      "kv_forbidden": ["fp8", "nvfp4"],
+      "max_context": 262144,
+      "single_stream_max_context_test_only": 1048576,
+      "ple_io": "direct",
+      "ple_io_fallback": "auto",
+      "vision": "dynamic",
+      "vision_idle_s": 120,
+      "vision_reader": "cpu",
+      "video_max_tokens": 4096,
+      "video_screen_recording_fps": 0.5,
+      "drafter": "hybrid-dmtp",
+      "drafter_notes": "Keep hybrid MTP+DFlash2 (or --track14-composite-drafter); do not force pure MTP.",
+      "concurrency": {
+        "max_running_shallow_le_32k": 8,
+        "max_running_deep_64k": 4,
+        "max_running_ultra_128k_256k": 1,
+        "cumulative_resident_kv_cap_tokens": 262144,
+        "proactive_stale_deep_session_eviction": true
+      },
+      "vram_guard": {
+        "vram_reserve_mib_linux_rocm": 512,
+        "vram_reserve_mib_win11_wddm": 1280,
+        "hip_headroom_margin_mib": 256,
+        "hip_max_alloc_probe_cap_mib": 4096,
+        "min_hot_expert_cache_mib": 6144
+      },
+      "env": {
+        "STRATA_NO_ARENA_THP": "1",
+        "STRATA_KV_FP8": "0"
+      }
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

@@ -34,6 +34,13 @@
  *   - POST /api/rx7800xt/optin-ab/run     -> optin-control.mjs (start paired A/B benchmark)
  *   - GET  /api/rx7800xt/optin-ab/status  -> optin-control.mjs (A/B benchmark async state)
  *   - POST /api/rx7800xt/optin-ab/apply-winners -> optin-control.mjs (persist A/B winners + optional reload)
+ * 1-click optimized presets routes:
+ *   - GET  /api/rx7800xt/optimized-presets             -> optimized-presets-store.mjs
+ *   - POST /api/rx7800xt/optimized-presets/apply       -> optimized-presets-store.mjs (persist + optional reload)
+ *   - POST /api/rx7800xt/optimized-presets/preview-cli -> optimized-presets-store.mjs (non-mutating CLI preview)
+ * Linux-first ROCm 10.2 preflight & local model auto-discovery routes:
+ *   - GET  /api/rx7800xt/linux-preflight               -> linux-rocm-preflight.mjs
+ *   - GET  /api/rx7800xt/linux-models                  -> linux-model-discovery.mjs
  */
 import {
   VRAM_CAP_GIB,
@@ -57,7 +64,35 @@ import {
   normalizeOptinFlagsWithDefaults,
   createOptinAbRunner,
 } from './optin-control.mjs';
+import {
+  createOptimizedPresetsStore,
+  resolveOptimizedPresetsStorePath,
+} from './optimized-presets-store.mjs';
+import { collectLinuxRocmPreflight } from './linux-rocm-preflight.mjs';
+import {
+  getDefaultLinuxModelDirs,
+  discoverLinuxModels,
+  matchDiscoveredPathsForPreset,
+} from './linux-model-discovery.mjs';
 import { LINUX_ROCM_RX7800XT_DEFAULTS, linuxRocmCapEnv } from '../native-control-spawn.mjs';
+import {
+  runGuiFixTtm,
+  runNativePicker,
+  getAutostartStatus,
+  setAutostartEnabled,
+  openFolderInFileManager,
+} from './linux-gui-actions.mjs';
+import { createZeroCliJobRunner } from './zero-cli-job-runner.mjs';
+import {
+  buildZeroCliDoctorReport,
+  runZeroCliAutoRepair,
+  buildSanitizedSupportBundle,
+} from './zero-cli-doctor.mjs';
+import {
+  createZeroCliSettingsStore,
+  resolveZeroCliSettingsPath,
+  inspectPatchFile,
+} from './zero-cli-settings-store.mjs';
 
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost']);
 const DEFAULT_JPY_PER_KWH = 31;
@@ -217,10 +252,22 @@ export function createRx7800xtRouter({
   telemetryCacheTtlMs = null,
   tunerController = null,
   optinStorePath = null,
+  optimizedPresetsStorePath = null,
+  optimizedPresetsStore = null,
+  linuxPreflightCollector = null,
+  linuxModelDiscoverer = null,
+  linuxModelDirsProvider = null,
   engineReloadHook = null,
   onEngineReload = null,
   optinAbRunner = null,
   workspaceRoot = process.cwd(),
+  zeroCliSettingsPath = null,
+  zeroCliSettingsStore = null,
+  zeroCliJobRunner = null,
+  autostartHomeDir = null,
+  execFileImpl = null,
+  spawnImpl = null,
+  preflightFn = null,
   telemetryLoader = () => import('./hwinfo-vsb.mjs'),
   linuxTelemetryLoader = () => import('./linux-rocm-telemetry.mjs'),
   securityLoader = () => import('./security/sandbox.mjs'),
@@ -280,9 +327,19 @@ export function createRx7800xtRouter({
     ? engineReloadHook
     : (typeof onEngineReload === 'function' ? onEngineReload : null);
   let abRunnerInstance = optinAbRunner ?? null;
+  let optimizedPresetsStoreInstance = optimizedPresetsStore ?? null;
 
   function currentOptinStorePath() {
     return optinStorePath ?? resolveOptinStorePath(env);
+  }
+
+  function getOptimizedPresetsStore() {
+    if (!optimizedPresetsStoreInstance) {
+      optimizedPresetsStoreInstance = createOptimizedPresetsStore({
+        statePath: optimizedPresetsStorePath ?? resolveOptimizedPresetsStorePath(env),
+      });
+    }
+    return optimizedPresetsStoreInstance;
   }
 
   async function triggerEngineReload(reason, flags) {
@@ -470,6 +527,32 @@ export function createRx7800xtRouter({
   }
 
   // O(1) route dispatch tables (replaces linear if/else chain over 30 routes)
+  let cachedZeroCliSettingsStore = zeroCliSettingsStore || null;
+  function getZeroCliSettingsStore() {
+    if (!cachedZeroCliSettingsStore) {
+      const filePath = zeroCliSettingsPath || resolveZeroCliSettingsPath({ workspaceRoot, env });
+      cachedZeroCliSettingsStore = createZeroCliSettingsStore({ filePath, workspaceRoot, env });
+    }
+    return cachedZeroCliSettingsStore;
+  }
+
+  let cachedZeroCliJobRunner = zeroCliJobRunner || null;
+  function getZeroCliJobRunner() {
+    if (!cachedZeroCliJobRunner) {
+      cachedZeroCliJobRunner = createZeroCliJobRunner({
+        workspaceRoot,
+        ...(typeof spawnImpl === 'function' ? { spawnImpl } : {}),
+      });
+    }
+    return cachedZeroCliJobRunner;
+  }
+
+  const effectivePreflightFn = typeof preflightFn === 'function'
+    ? preflightFn
+    : (typeof linuxPreflightCollector === 'function'
+      ? linuxPreflightCollector
+      : () => collectLinuxRocmPreflight({ env }));
+
   const getRoutes = new Map([
     ['/api/rx7800xt/health', async (_req, res) => {
       const ram = ramGuard.status();
@@ -1127,6 +1210,163 @@ export function createRx7800xtRouter({
         ...runner.getState(),
       });
     }],
+
+    ['/api/rx7800xt/optimized-presets', async (_req, res) => {
+      const store = getOptimizedPresetsStore();
+      const status = store.getStatus();
+      return sendJson(res, 200, {
+        ok: true,
+        presets: status.presets,
+        activePresetId: status.activePresetId,
+        osProfile: status.osProfile,
+        paths: status.paths,
+        effectiveConfig: status.effectiveConfig,
+        launchArgs: status.launchArgs,
+        lastAppliedAt: status.lastAppliedAt,
+        linuxTtmPinnedCapNote: status.linuxTtmPinnedCapNote,
+        statePath: status.statePath,
+      });
+    }],
+
+    ['/api/rx7800xt/linux-preflight', async (_req, res) => {
+      const raw = typeof linuxPreflightCollector === 'function'
+        ? await linuxPreflightCollector({ env })
+        : collectLinuxRocmPreflight({ env });
+      const ttmCapGib = raw?.ttm?.pinnedRamCap85Gib ?? raw?.ttmPinnedCapGib ?? null;
+      const vramTotalGib = raw?.vram?.totalGib ?? raw?.vramTotalGib ?? null;
+      const rocmVersion = raw?.rocm?.rocmVersion ?? raw?.rocm?.hipccVersion ?? raw?.rocmVersion ?? null;
+      const kvFp8Disabled = raw?.envChecks?.strataKvFp8?.ok ?? (env?.STRATA_KV_FP8 !== '1');
+      const cpuVisionVramGib = raw?.vram?.recommendedVisionMode === 'cpu' ? 0 : 0;
+      return sendJson(res, 200, {
+        ...raw,
+        ok: true,
+        rocmVersion,
+        ttmPinnedCapGib: ttmCapGib,
+        ttmPinnedPct: 85,
+        vramTotalGib,
+        kvFp8Disabled,
+        cpuVisionVramGib,
+        checkedAt: new Date().toISOString(),
+      });
+    }],
+
+    ['/api/rx7800xt/linux-models', async (_req, res, url) => {
+      const presetId = url?.searchParams?.get('preset')?.trim() || '';
+      const dirParam = url?.searchParams?.get('dir')?.trim() || '';
+      const baseDirs = dirParam
+        ? [dirParam]
+        : (typeof linuxModelDirsProvider === 'function'
+          ? await linuxModelDirsProvider({ env })
+          : getDefaultLinuxModelDirs({ env }));
+      const customDirs = dirParam ? [] : (getZeroCliSettingsStore().load()?.customModelDirs || []);
+      const dirs = Array.from(new Set([...(Array.isArray(baseDirs) ? baseDirs : []), ...customDirs]));
+      const rawItems = typeof linuxModelDiscoverer === 'function'
+        ? await linuxModelDiscoverer({ dirs })
+        : discoverLinuxModels({ dirs });
+      const discovered = Array.isArray(rawItems) ? rawItems : [];
+      const suggestedPaths = presetId
+        ? matchDiscoveredPathsForPreset(discovered, presetId)
+        : null;
+      const uiPaths = suggestedPaths
+        ? {
+            ...(suggestedPaths.model ? { modelPath: suggestedPaths.model } : {}),
+            ...(suggestedPaths.model && suggestedPaths.model.toLowerCase().endsWith('.mix1')
+              ? { mixPath: suggestedPaths.model }
+              : {}),
+            ...(suggestedPaths.ple ? { plePath: suggestedPaths.ple } : {}),
+            ...(suggestedPaths.drafter ? { drafterPath: suggestedPaths.drafter } : {}),
+          }
+        : {};
+      const modelEntries = discovered
+        .filter((item) => item && item.kind === 'model')
+        .map((item) => {
+          const isMix = typeof item.path === 'string' && item.path.toLowerCase().endsWith('.mix1');
+          const sizeGib = typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes)
+            ? Number((item.sizeBytes / (1024 ** 3)).toFixed(2))
+            : null;
+          return {
+            ...item,
+            id: item.path,
+            label: item.name,
+            sizeGib,
+            modelPath: item.path,
+            ...(isMix ? { mixPath: item.path } : {}),
+            ...(suggestedPaths?.ple && suggestedPaths.model === item.path ? { plePath: suggestedPaths.ple } : {}),
+            ...(suggestedPaths?.drafter && suggestedPaths.model === item.path ? { drafterPath: suggestedPaths.drafter } : {}),
+          };
+        });
+      return sendJson(res, 200, {
+        ok: true,
+        presetId: presetId || null,
+        dirs,
+        models: modelEntries,
+        items: discovered,
+        suggestedPaths,
+        paths: uiPaths,
+      });
+    }],
+    ['/api/rx7800xt/gui-actions/autostart', async (_req, res) => {
+      const status = getAutostartStatus({
+        ...(autostartHomeDir ? { homeDir: autostartHomeDir } : {}),
+      });
+      return sendJson(res, 200, { ok: true, ...status });
+    }],
+
+    ['/api/rx7800xt/jobs', async (_req, res) => {
+      const jobs = getZeroCliJobRunner().listJobs();
+      return sendJson(res, 200, { ok: true, jobs });
+    }],
+
+    ['/api/rx7800xt/doctor/report', async (_req, res) => {
+      const autostartStatus = getAutostartStatus({
+        ...(autostartHomeDir ? { homeDir: autostartHomeDir } : {}),
+      });
+      const report = await buildZeroCliDoctorReport({
+        workspaceRoot,
+        env,
+        preflightFn: effectivePreflightFn,
+        presetStore: getOptimizedPresetsStore(),
+        discoverModelsFn: async () => {
+          const customDirs = getZeroCliSettingsStore().load()?.customModelDirs || [];
+          const baseDirs = typeof linuxModelDirsProvider === 'function'
+            ? await linuxModelDirsProvider({ env })
+            : getDefaultLinuxModelDirs({ env });
+          const dirs = Array.from(new Set([...(Array.isArray(baseDirs) ? baseDirs : []), ...customDirs]));
+          return typeof linuxModelDiscoverer === 'function'
+            ? await linuxModelDiscoverer({ dirs })
+            : discoverLinuxModels({ dirs });
+        },
+        autostartStatus,
+      });
+      return sendJson(res, 200, { ...report, ok: true, healthy: Boolean(report?.ok) });
+    }],
+
+    ['/api/rx7800xt/doctor/export', async (_req, res) => {
+      const autostartStatus = getAutostartStatus({
+        ...(autostartHomeDir ? { homeDir: autostartHomeDir } : {}),
+      });
+      const presetStore = getOptimizedPresetsStore();
+      const report = await buildZeroCliDoctorReport({
+        workspaceRoot,
+        env,
+        preflightFn: effectivePreflightFn,
+        presetStore,
+        autostartStatus,
+      });
+      const bundle = buildSanitizedSupportBundle({
+        report,
+        presetStatus: presetStore.getStatus(),
+        jobsSummary: getZeroCliJobRunner().listJobs().map((j) => ({
+          id: j.id, type: j.type, status: j.status, exitCode: j.exitCode, startedAt: j.startedAt, finishedAt: j.finishedAt,
+        })),
+      });
+      return sendJson(res, 200, { ok: true, bundle });
+    }],
+
+    ['/api/rx7800xt/zero-cli/settings', async (_req, res) => {
+      const settings = getZeroCliSettingsStore().load();
+      return sendJson(res, 200, { ok: true, settings, ...settings });
+    }],
   ]);
 
   const postRoutes = new Map([
@@ -1557,6 +1797,218 @@ export function createRx7800xtRouter({
       }
       return sendJson(res, 200, applied);
     }],
+
+    ['/api/rx7800xt/optimized-presets/apply', async (req, res) => {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body;
+      const store = getOptimizedPresetsStore();
+      let applied;
+      try {
+        applied = store.applyPreset({
+          presetId: body.presetId,
+          osProfile: body.osProfile,
+          paths: body.paths,
+          currentConfig: body.currentConfig,
+        });
+      } catch (err) {
+        if (err?.code === 'INVALID_PRESET' || err instanceof RangeError) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_preset',
+            detail: err.message,
+            ...(Array.isArray(err.allowedPresets) ? { allowedPresets: err.allowedPresets } : {}),
+          });
+        }
+        throw err;
+      }
+      const reloadResult = body.reload === true
+        ? await triggerEngineReload('optimized_preset_apply', applied.effectiveConfig?.env ?? {})
+        : { reloaded: false, reloadNote: null };
+      return sendJson(res, 200, {
+        ok: true,
+        activePresetId: applied.activePresetId,
+        osProfile: applied.osProfile,
+        effectiveConfig: applied.effectiveConfig,
+        launchArgs: applied.launchArgs,
+        lastAppliedAt: applied.lastAppliedAt,
+        linuxTtmPinnedCapNote: applied.linuxTtmPinnedCapNote,
+        reloaded: reloadResult.reloaded,
+        reloadNote: reloadResult.reloadNote,
+      });
+    }],
+
+    ['/api/rx7800xt/optimized-presets/preview-cli', async (req, res) => {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body;
+      const store = getOptimizedPresetsStore();
+      let preview;
+      try {
+        preview = store.previewCli({
+          presetId: body.presetId,
+          osProfile: body.osProfile,
+          paths: body.paths,
+        });
+      } catch (err) {
+        if (err?.code === 'INVALID_PRESET' || err instanceof RangeError) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_preset',
+            detail: err.message,
+            ...(Array.isArray(err.allowedPresets) ? { allowedPresets: err.allowedPresets } : {}),
+          });
+        }
+        throw err;
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        presetId: preview.presetId,
+        osProfile: preview.osProfile,
+        args: preview.args,
+        commandLine: preview.commandLine,
+        linuxTtmPinnedCapNote: preview.linuxTtmPinnedCapNote,
+      });
+    }],
+    ['/api/rx7800xt/gui-actions/fix-ttm', async (req, res) => {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body || {};
+      const result = await runGuiFixTtm({
+        ...(typeof body.totalRamBytes === 'number' ? { totalRamBytes: body.totalRamBytes } : {}),
+        dryRun: Boolean(body.dryRun),
+        ...(typeof execFileImpl === 'function' ? { execFileImpl } : {}),
+      });
+      return sendJson(res, 200, result);
+    }],
+
+    ['/api/rx7800xt/gui-actions/pick-folder', async (req, res) => {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body || {};
+      const result = await runNativePicker({
+        mode: 'folder',
+        title: typeof body.title === 'string' ? body.title : 'モデルフォルダを選択',
+        initialDir: typeof body.initialDir === 'string' ? body.initialDir : undefined,
+        ...(typeof execFileImpl === 'function' ? { execFileImpl } : {}),
+      });
+      return sendJson(res, 200, result);
+    }],
+
+    ['/api/rx7800xt/gui-actions/pick-file', async (req, res) => {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body || {};
+      const filters = Array.isArray(body.filters)
+        ? body.filters
+        : (Array.isArray(body.extensions) ? body.extensions : undefined);
+      const result = await runNativePicker({
+        mode: 'file',
+        title: typeof body.title === 'string' ? body.title : 'ファイルを選択',
+        initialDir: typeof body.initialDir === 'string' ? body.initialDir : undefined,
+        filters,
+        ...(typeof execFileImpl === 'function' ? { execFileImpl } : {}),
+      });
+      return sendJson(res, 200, result);
+    }],
+
+    ['/api/rx7800xt/gui-actions/autostart', async (req, res) => {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body || {};
+      if (typeof body.enabled !== 'boolean') {
+        return sendJson(res, 400, { ok: false, error: 'invalid_enabled' });
+      }
+      const result = setAutostartEnabled({
+        enabled: body.enabled,
+        workspaceRoot,
+        ...(autostartHomeDir ? { homeDir: autostartHomeDir } : {}),
+      });
+      return sendJson(res, 200, { ok: true, ...result });
+    }],
+
+    ['/api/rx7800xt/gui-actions/open-folder', async (req, res) => {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body || {};
+      const fallbackDir = (getZeroCliSettingsStore().load()?.customModelDirs || [])[0]
+        || getDefaultLinuxModelDirs({ env })[0]
+        || workspaceRoot;
+      const targetPath = typeof body.path === 'string' && body.path.trim()
+        ? body.path.trim()
+        : fallbackDir;
+      const result = openFolderInFileManager({
+        targetPath,
+        ...(typeof spawnImpl === 'function' ? { spawnImpl } : {}),
+      });
+      return sendJson(res, result.ok ? 200 : 400, result);
+    }],
+
+    ['/api/rx7800xt/jobs/start', async (req, res) => {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body || {};
+      const rawType = typeof body.type === 'string' ? body.type : (typeof body.jobType === 'string' ? body.jobType : '');
+      const jobType = rawType === 'launch_preset' ? 'quick_bench' : rawType;
+      const params = (body.params && typeof body.params === 'object') ? body.params : body;
+      try {
+        const job = getZeroCliJobRunner().startJob(jobType, params);
+        return sendJson(res, 200, { ok: true, job, id: job.id });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err?.code || 'invalid_job', message: err?.message || String(err) });
+      }
+    }],
+
+    ['/api/rx7800xt/doctor/auto-repair', async (_req, res) => {
+      const result = await runZeroCliAutoRepair({
+        workspaceRoot,
+        env,
+        presetStore: getOptimizedPresetsStore(),
+        settingsStore: getZeroCliSettingsStore(),
+        preflightFn: effectivePreflightFn,
+      });
+      return sendJson(res, 200, result);
+    }],
+
+    ['/api/rx7800xt/zero-cli/settings', async (req, res) => {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body || {};
+      const store = getZeroCliSettingsStore();
+      const updated = body.onboardingCompleted === true
+        ? store.completeOnboarding()
+        : store.save(body);
+      return sendJson(res, 200, { ok: true, settings: updated, ...updated });
+    }],
+
+    ['/api/rx7800xt/zero-cli/model-dirs', async (req, res) => {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body || {};
+      const dir = typeof body.dir === 'string' ? body.dir : (typeof body.path === 'string' ? body.path : '');
+      const action = body.action === 'remove' ? 'remove' : 'add';
+      const store = getZeroCliSettingsStore();
+      try {
+        const updated = action === 'remove' ? store.removeModelDir(dir) : store.addModelDir(dir);
+        return sendJson(res, 200, { ok: true, settings: updated, customModelDirs: updated.customModelDirs, modelDirs: updated.customModelDirs, dirs: updated.customModelDirs });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err?.code || 'invalid_model_dir', message: err?.message || String(err) });
+      }
+    }],
+
+    ['/api/rx7800xt/zero-cli/reset', async (_req, res) => {
+      const updated = getZeroCliSettingsStore().resetToSafeDefaults();
+      return sendJson(res, 200, { ok: true, settings: updated, ...updated });
+    }],
+
+    ['/api/rx7800xt/zero-cli/inspect-patch', async (req, res) => {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body || {};
+      const patchPath = typeof body.patchPath === 'string' ? body.patchPath : (typeof body.path === 'string' ? body.path : '');
+      const info = inspectPatchFile(patchPath);
+      return sendJson(res, info.ok ? 200 : 400, info);
+    }],
   ]);
 
   return async function handleRx7800xtRoute(req, res) {
@@ -1588,6 +2040,23 @@ export function createRx7800xtRouter({
 
     try {
       if (!handler) {
+        // Dynamic Zero-CLI job routes: GET /api/rx7800xt/jobs/:id & POST /api/rx7800xt/jobs/:id/cancel
+        if (method === 'GET' && path.startsWith('/api/rx7800xt/jobs/')) {
+          const jobId = decodeURIComponent(path.slice('/api/rx7800xt/jobs/'.length));
+          if (jobId && !jobId.includes('/')) {
+            const job = getZeroCliJobRunner().getJob(jobId);
+            if (!job) return sendJson(res, 404, { ok: false, error: 'job_not_found', id: jobId });
+            return sendJson(res, 200, { ok: true, job, ...job });
+          }
+        }
+        if (method === 'POST' && path.startsWith('/api/rx7800xt/jobs/') && path.endsWith('/cancel')) {
+          const jobId = decodeURIComponent(path.slice('/api/rx7800xt/jobs/'.length, -'/cancel'.length));
+          if (jobId && !jobId.includes('/')) {
+            const job = getZeroCliJobRunner().cancelJob(jobId);
+            if (!job) return sendJson(res, 404, { ok: false, error: 'job_not_found', id: jobId });
+            return sendJson(res, 200, { ok: true, job, ...job });
+          }
+        }
         return sendJson(res, 404, { error: 'not_found', path });
       }
       return await handler(req, res, url);

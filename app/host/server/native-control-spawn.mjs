@@ -9,6 +9,7 @@ import { saferStart } from './native-resources.mjs';
 import { plainError, PHASE_TEXT, UPDATE_WAITING_FOR_LOCK, APP_UPDATER_NOT_READY, APP_CHECK_FAILED, CONTROL_UPDATED } from './update-messages.mjs';
 import { engineRefusal } from './engine-version.mjs';
 import { loadOptinFlags } from './rx7800xt/optin-control.mjs';
+import { applyRx7800xtLinuxOptimizations } from './rx7800xt/linux-spawn-optimizer.mjs';
 
 const MAX_MCP_BUFFER_BYTES = 16 * 1024 * 1024;
 const DIGITS_ONLY_RE = /^[0-9]+$/;
@@ -125,6 +126,10 @@ export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
       const pair = LINUX_ROCM_NON_CAP_DEFAULTS[i];
       if (next[pair[0]] === undefined) next[pair[0]] = pair[1];
     }
+    // Enforce STRATA_KV_FP8=0 (unless STRATA_ALLOW_UNSAFE_FP8_KV='1') and
+    // STRATA_NO_ARENA_THP='1', STRATA_HC_Q8='0', STRATA_HIP_VMM='0'.
+    const forced = applyRx7800xtLinuxOptimizations({ args: [], env: next });
+    Object.assign(next, forced.env);
     // Generic control processes may later launch CUDA or CPU. Only a known
     // HIP server gets the implicit cap here; Terminal also checks its backend.
     const capEnv = linuxRocmCapEnv(baseEnv, backend === 'hip');
@@ -332,10 +337,13 @@ export function spawnProgramProcess(spawnProcess, job, append, emit, command, ar
       delete job.process;
       fn(value);
     };
-    const env = linuxRocmEnv({ ...process.env, PYTHONUNBUFFERED: '1', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' });
-    const proc = spawnProcess(command, args, {
+    const opt = applyRx7800xtLinuxOptimizations({
+      args,
+      env: linuxRocmEnv({ ...process.env, PYTHONUNBUFFERED: '1', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }),
+    });
+    const proc = spawnProcess(command, opt.args, {
       cwd, windowsHide: true, detached: process.platform !== 'win32',
-      stdio: ['ignore', 'pipe', 'pipe'], env,
+      stdio: ['ignore', 'pipe', 'pipe'], env: opt.env,
     });
     job.process = proc;
     for (const stream of [proc.stdout, proc.stderr]) {

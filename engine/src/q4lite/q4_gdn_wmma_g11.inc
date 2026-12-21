@@ -79,26 +79,32 @@ __global__ void __launch_bounds__(32 * GW_VPK, 2) gdn_wmma_prep_kernel(const flo
                                                                  const float* __restrict__ beta, _Float16* __restrict__ tp,
                                                                  int64_t T) {
     __shared__ alignas(16) float sa[GW_VPK][GW_CK * GW_CK], sg[GW_VPK][GW_CK], sb[GW_VPK][GW_CK];
+    __shared__ alignas(16) float s_kk[GW_VPK > 1 ? GW_CK * GW_CK : 1];
+    __shared__ alignas(16) float s_qk[GW_VPK > 1 ? GW_CK * GW_CK : 1];
     const int qh = blockIdx.x, ch = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
     const int vh = Q4_GDN_VH(qh, w);
     const int64_t t0 = (int64_t) ch * GW_CK;
     gw_f8 kk = {}, qk = {};   // k_t.k_i and q_t.k_i (lane: column i = c, rows t = 2v + hi)
-    {
+    if (GW_VPK == 1 || w == 0) {
         const bool ok = t0 + c < T;   // past the end: zero rows
+        const int64_t tok_c = (t0 + c < T) ? (t0 + c) : (T - 1);
         if constexpr (H16) {
-            const _Float16* ht = h16 + (ok ? t0 + c : 0) * C;
+            const _Float16* ht = h16 + tok_c * C;
 #pragma unroll
             for (int j = 0; j < S / 16; ++j) {
-                gw_h16 ka = {}, qa = {};
-                if (ok) {
-                    ka = gw_ld(ht + HK * S + qh * S + 16 * j);
-                    qa = gw_ld(ht + qh * S + 16 * j);
+                const gw_h16 ka_raw = gw_ld(ht + HK * S + qh * S + 16 * j);
+                const gw_h16 qa_raw = gw_ld(ht + qh * S + 16 * j);
+                gw_h16 ka, qa;
+#pragma unroll
+                for (int e = 0; e < 16; ++e) {
+                    ka[e] = ok ? ka_raw[e] : (_Float16) 0.0f;
+                    qa[e] = ok ? qa_raw[e] : (_Float16) 0.0f;
                 }
                 kk = gw_mma(ka, ka, kk);
                 qk = gw_mma(qa, ka, qk);
             }
         } else {
-            const float* ht = h + (ok ? t0 + c : 0) * C;
+            const float* ht = h + tok_c * C;
 #pragma unroll
             for (int j = 0; j < S / 16; ++j) {
                 gw_h16 ka, qa;
@@ -116,6 +122,14 @@ __global__ void __launch_bounds__(32 * GW_VPK, 2) gdn_wmma_prep_kernel(const flo
                 qk = gw_mma(qa, ka, qk);
             }
         }
+        if constexpr (GW_VPK > 1) {
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int t = 2 * v + hi;
+                s_kk[t * GW_CK + c] = kk[v];
+                s_qk[t * GW_CK + c] = qk[v];
+            }
+        }
     }
     if (l < GW_CK) {   // past the end: gate 0, beta 0
         const bool ok = t0 + l < T;
@@ -123,16 +137,19 @@ __global__ void __launch_bounds__(32 * GW_VPK, 2) gdn_wmma_prep_kernel(const flo
         sg[w][l] = g;
         sb[w][l] = ok ? beta[(t0 + l) * HV + vh] : 0.0f;
     }
-    gw_lds_wait();   // the wave's own LDS writes, read across its lanes
+    if constexpr (GW_VPK > 1) gw_lds_barrier();
+    else gw_lds_wait();   // the wave's own LDS writes, read across its lanes
     _Float16* out = tp + ((int64_t) ch * HV + vh) * (2 * GW_CK * GW_CK);
     const float g_c = sg[w][c];
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
         const int t = 2 * v + hi;
+        const float kk_v = (GW_VPK == 1 || w == 0) ? kk[v] : s_kk[t * GW_CK + c];
+        const float qk_v = (GW_VPK == 1 || w == 0) ? qk[v] : s_qk[t * GW_CK + c];
         if (c <= t) {
             const float decay = __expf(sg[w][t] - g_c);
-            sa[w][t * GW_CK + c] = c < t ? sb[w][t] * decay * kk[v] : 0.0f;
-            out[GW_CK * GW_CK + t * GW_CK + c] = (_Float16) (decay * qk[v]);
+            sa[w][t * GW_CK + c] = c < t ? sb[w][t] * decay * kk_v : 0.0f;
+            out[GW_CK * GW_CK + t * GW_CK + c] = (_Float16) (decay * qk_v);
         } else {
             sa[w][t * GW_CK + c] = 0.0f;
             out[GW_CK * GW_CK + t * GW_CK + c] = (_Float16) 0.0f;

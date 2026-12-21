@@ -7,6 +7,9 @@
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/gfx_arch.hpp"
 #include "s26_tsum.cuh"
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#include "../hip/swift_rdna3_asm_df2_head_q6k_w7_gfx1101.hpp"
+#endif
 
 #if !defined(__HIPCC__)
 #include <cuda_bf16.h>

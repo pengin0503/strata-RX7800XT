@@ -24,6 +24,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include "../spec/shared_ngram8_cache.hpp"
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -565,7 +566,11 @@ public:
           if (enabled_opt.has_value()) a.enabled = *enabled_opt;
           if (has_scale) a.scale = next_scale;
           a.layer_range = nr;
-          adapter_epoch_.fetch_add(1ULL, std::memory_order_acq_rel);
+          const uint64_t next_epoch =
+              adapter_epoch_.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+          if (strata::spec::SharedNgram8Cache::enabled()) {
+            strata::spec::SharedNgram8Cache::global().set_epoch(next_epoch);
+          }
           return {200, "application/json", serialize_adapters_locked()};
         }
       }

@@ -12,6 +12,48 @@ const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8088;
 const DEFAULT_CTX = 262144;
 
+/**
+ * Verified RX 7800 XT (16 GB) Linux (Ubuntu 24.04 + ROCm 10.2) environment defaults
+ * for `strata-glimmer`.
+ */
+export const RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS = Object.freeze({
+  STRATA_KV_FP8: '0',
+  STRATA_NO_ARENA_THP: '1',
+  STRATA_GLIMMER_FUSED_LORA16: '1',
+  STRATA_GLIMMER_IQ3_NOBANK: '1',
+  STRATA_GLIMMER_LMHEAD_BN: '64',
+});
+
+/**
+ * Build the child process environment for launching `strata-glimmer`.
+ * On Linux with `autoOpt` enabled, merges `RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS`
+ * without overriding explicit caller values, while always enforcing `STRATA_KV_FP8='0'`.
+ */
+export function buildGlimmerLinuxLaunchEnv(
+  baseEnv = process.env,
+  { platform = process.platform, autoOpt = true } = {},
+) {
+  const env = { ...baseEnv };
+  delete env.STRATA_DRIVE_TEMP;
+  delete env.GPU_MAX_HW_QUEUES;
+  delete env.HSA_OVERRIDE_GFX_VERSION;
+  const rocmLibs = '/opt/rocm/lib:/opt/rocm/core-10.2/lib';
+  env.LD_LIBRARY_PATH = env.LD_LIBRARY_PATH ? `${rocmLibs}:${env.LD_LIBRARY_PATH}` : rocmLibs;
+
+  if (platform === 'linux') {
+    if (autoOpt) {
+      for (const [key, value] of Object.entries(RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS)) {
+        if (key === 'STRATA_KV_FP8') continue;
+        if (env[key] === undefined || env[key] === '') {
+          env[key] = value;
+        }
+      }
+    }
+    env.STRATA_KV_FP8 = '0';
+  }
+  return env;
+}
+
 function findGlimmerBinary(repoRoot) {
   const envBin = process.env.STRATA_GLIMMER_BIN;
   if (envBin && existsSync(envBin)) return envBin;
@@ -165,12 +207,10 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       }
     }
 
-    const env = { ...process.env };
-    delete env.STRATA_DRIVE_TEMP;
-    delete env.GPU_MAX_HW_QUEUES;
-    delete env.HSA_OVERRIDE_GFX_VERSION;
-    const rocmLibs = '/opt/rocm/lib:/opt/rocm/core-10.2/lib';
-    env.LD_LIBRARY_PATH = env.LD_LIBRARY_PATH ? `${rocmLibs}:${env.LD_LIBRARY_PATH}` : rocmLibs;
+    const env = buildGlimmerLinuxLaunchEnv(process.env, {
+      platform: opts.platform ?? process.platform,
+      autoOpt: opts.autoOpt !== false,
+    });
 
     lastError = '';
     activeConfig = { port, ctx, modelPath, dflashPath, loras: loras.map(l => (typeof l === 'string' ? { path: l, scale: 1.0 } : l)) };

@@ -19,6 +19,12 @@
 #include <cuda_runtime.h>
 #include "strata/kernels/q6_head_dpp.hpp"
 #include "strata/kernels/q6_head_reduce.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../hip/rdna_kq_wave2_gfx1101.hpp"
+#endif
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#include "../hip/swift_w7_kq_gr_callsite_bridge_gfx1101.hpp"
+#endif
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -900,6 +906,13 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
     const int xs = n_in / 32;
     const bool kq_all = (env_bits & kEnvKqAll) != 0u;
     const bool use_ds_y = (env_bits & kEnvKqUseDsY) != 0u;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    if (type == 12 && ncols == 1 &&
+        strata::kernels::swift_w7_kq_gr_bridge::try_launch_swift_w7_kq_q4k_4row(
+            wb, x, y, n_in, n_out, ncols, s)) {
+        return true;
+    }
+#endif
     if ((type == 12 || type == 13) && ncols < 4 && !kq_all) return false;
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
@@ -1203,7 +1216,13 @@ bool rdna_kq_fused_mmvq(int type,
                         const void* x_q8_1, int n_in, int ncols, void* stream) {
     if ((type != 12 && type != 13) || !w0 || !y0 || r0 <= 0 || !w1 || !y1 || r1 <= 0 ||
         (r2 > 0 && (!w2 || !y2)) || r2 < 0 ||
-        !x_q8_1 || !stream || n_in <= 0 || (n_in % QK) != 0 || ncols < 2 || ncols > 8) return false;
+        !x_q8_1 || !stream || n_in <= 0 || (n_in % QK) != 0 ||
+#if defined(__HIP_PLATFORM_AMD__)
+        ncols < (strata::kernels::kq_w2::kq_w2_enabled() ? 1 : 2) ||
+#else
+        ncols < 2 ||
+#endif
+        ncols > 8) return false;
     if (!rdna_q6k_enabled()) return false;
     const uint64_t b0_u = ((uint64_t) r0 + 7u) / 8u;
     const uint64_t b1_u = b0_u + ((uint64_t) r1 + 7u) / 8u;
@@ -1222,6 +1241,9 @@ bool rdna_kq_fused_mmvq(int type,
     const bool use_ds_y = (load_rdna_mmvq_env_bits() & kEnvKqUseDsY) != 0u;
     auto launch = [&]<int FMT, bool DsY>() {
         switch (ncols) {
+#if defined(__HIP_PLATFORM_AMD__)
+            case 1: rdna_kq_fused_kernel<FMT, 1, DsY><<<(unsigned) total, 256, 0, s>>>(args, x, n_in); break;
+#endif
             case 2: rdna_kq_fused_kernel<FMT, 2, DsY><<<(unsigned) total, 256, 0, s>>>(args, x, n_in); break;
             case 3: rdna_kq_fused_kernel<FMT, 3, DsY><<<(unsigned) total, 256, 0, s>>>(args, x, n_in); break;
             case 4: rdna_kq_fused_kernel<FMT, 4, DsY><<<(unsigned) total, 256, 0, s>>>(args, x, n_in); break;

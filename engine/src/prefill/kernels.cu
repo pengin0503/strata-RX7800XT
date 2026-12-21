@@ -18,6 +18,7 @@
 #include "strata/kernels/hc_up_exact_q8.hpp"
 #include "strata/kernels/hc_exact_q8.hpp"
 #include "strata/core/dispatch_stats.hpp"
+#include "prefill_tail_fusion_gfx1101.hpp"
 #endif
 #include "strata/kernels/router_top10.hpp"
 #if !defined(__HIPCC__)
@@ -370,6 +371,22 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     });
     if (!gfx11) return false;
     const char* v2_env = std::getenv("STRATA_PF_GR_UPMIX_V2");
+#if defined(__HIP_PLATFORM_AMD__)
+    const char* u4s_env = std::getenv("STRATA_PF_GR_UPMIX_4S");
+    if (u4s_env && u4s_env[0] == '1' && HC == 4 && T > 0 && T <= 0xffffffffLL) {
+        const bool nt_r = !(v2_env && v2_env[0] == '2');
+        const bool f16_act = (dev >= 0 && dev < 64) && g_act_f16_host[dev].load(std::memory_order_acquire) != 0;
+        if (f16_act) {
+            if (nt_r) gr_upmix_4s_kernel<true, true><<<(unsigned) T, 256, 0, (GpuStream) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+            else      gr_upmix_4s_kernel<false, true><<<(unsigned) T, 256, 0, (GpuStream) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        } else {
+            if (nt_r) gr_upmix_4s_kernel<true, false><<<(unsigned) T, 256, 0, (GpuStream) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+            else      gr_upmix_4s_kernel<false, false><<<(unsigned) T, 256, 0, (GpuStream) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        }
+        check("gr_upmix_4s");
+        return true;
+    }
+#endif
     const int64_t v2_grid_y = (T + UM2_T - 1) / UM2_T;
     const bool use_v2 = (!v2_env || v2_env[0] != '0') && (N % UM2_D == 0) && (LR % UM2_BK == 0) &&
                         v2_grid_y > 0 && v2_grid_y <= 65535 &&
@@ -1317,6 +1334,15 @@ void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, co
         std::fprintf(stderr, "strata prefill: moe_combine16 requires 16-byte aligned shared and bo buffers\n");
         std::exit(1);
     }
+#if defined(__HIPCC__) && defined(__linux__)
+    if (strata::prefill::tail_vec4::pf_tail_vec4_enabled()) {
+        const unsigned grid_v4 = (unsigned) ((T * (N / 4) + 255) / 256);
+        strata::prefill::tail_vec4::moe_combine16_vec4_kernel<<<grid_v4, 256, 0, (GpuStream) stream>>>(
+            reinterpret_cast<const _Float16*>(Dm16), slot, w, shared, sg, bo, T, N);
+        check("moe_combine16_vec4");
+        return;
+    }
+#endif
     moe_combine16_kernel<<<blocks_for(T * (N / 4)), 256, 0, (GpuStream) stream>>>(
         Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
     check("moe_combine16");

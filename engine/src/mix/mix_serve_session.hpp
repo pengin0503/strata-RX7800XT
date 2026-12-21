@@ -1,5 +1,7 @@
 #pragma once
 
+#include "mix_vram_guard.hpp"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -701,6 +703,94 @@ class StartupSlabCoalescer {
 
   std::uint32_t max_layers_;
   std::size_t alignment_bytes_;
+};
+
+
+/// Thread-safe LRU tracker for cumulative resident KV tokens across active and
+/// prefix-cached sessions on 16 GiB RX 7800 XT serving. Prevents stale deep
+/// sessions from accumulating past the 16 GiB cap and wedging new prompts.
+class ServeCumulativeKvLedger {
+ public:
+  explicit ServeCumulativeKvLedger(
+      std::uint64_t cap_tokens = kQwen4ProdContextCapTokens) noexcept
+      : guard_{cap_tokens} {}
+
+  /// Records or updates `session_id` with `resident_tokens`, proactively
+  /// evicting the stalest other sessions until cumulative resident tokens fit
+  /// within `cap_tokens`. Returns evicted session IDs in eviction order.
+  std::vector<std::uint64_t> admit_or_update(
+      std::uint64_t session_id, std::uint64_t resident_tokens) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::uint64_t> evicted;
+
+    // Remove existing entry for session_id first (if any) so we recompute cleanly.
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+      if (it->session_id == session_id) {
+        total_tokens_ -= it->tokens;
+        entries_.erase(it);
+        break;
+      }
+    }
+
+    const std::uint64_t deficit = guard_.deficit_for(total_tokens_, resident_tokens);
+    std::uint64_t freed = 0;
+    while (freed < deficit && !entries_.empty()) {
+      const auto oldest = entries_.front();
+      entries_.erase(entries_.begin());
+      total_tokens_ -= oldest.tokens;
+      freed += oldest.tokens;
+      evicted.push_back(oldest.session_id);
+      ++evicted_sessions_;
+    }
+
+    if (resident_tokens > 0) {
+      entries_.push_back(Entry{session_id, resident_tokens});
+      total_tokens_ += resident_tokens;
+    }
+    return evicted;
+  }
+
+  void remove(std::uint64_t session_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+      if (it->session_id == session_id) {
+        total_tokens_ -= it->tokens;
+        entries_.erase(it);
+        break;
+      }
+    }
+  }
+
+  std::uint64_t total_resident_tokens() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_tokens_;
+  }
+
+  std::size_t session_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return entries_.size();
+  }
+
+  std::size_t evicted_sessions() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return evicted_sessions_;
+  }
+
+  std::uint64_t cap_tokens() const noexcept {
+    return guard_.max_cumulative_resident_tokens;
+  }
+
+ private:
+  struct Entry {
+    std::uint64_t session_id = 0;
+    std::uint64_t tokens = 0;
+  };
+
+  CumulativeKvSessionGuard guard_;
+  mutable std::mutex mu_;
+  std::vector<Entry> entries_;
+  std::uint64_t total_tokens_ = 0;
+  std::size_t evicted_sessions_ = 0;
 };
 
 }  // namespace strata::mix

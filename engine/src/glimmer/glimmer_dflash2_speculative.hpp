@@ -22,6 +22,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include "../spec/hybrid_ngram_ctrl.hpp"
 #include <random>
 #include <span>
 #include <vector>
@@ -305,6 +306,7 @@ class AdaptiveSpecController {
     cooldown_ = 0;
     bypassed_ = false;
     width_ctrl_.reset();
+    hybrid_ctrl_.reset_request();
   }
 
   [[nodiscard]] uint32_t next_draft_len() noexcept {
@@ -337,6 +339,25 @@ class AdaptiveSpecController {
   [[nodiscard]] const strata::common::AdaptiveDraftWidthController& common_controller() const noexcept {
     return width_ctrl_;
   }
+  [[nodiscard]] bool hybrid_enabled() const noexcept {
+    return strata::spec::HybridNgramControl::enabled();
+  }
+  void record_ngram_shadow(const int32_t* cand, int n) noexcept {
+    if (hybrid_enabled() && bypassed_) hybrid_ctrl_.record_shadow(cand, n);
+  }
+  bool check_ngram_shadow_resume(const int32_t* emitted, int n_emitted) noexcept {
+    if (!hybrid_enabled() || !bypassed_) return false;
+    if (hybrid_ctrl_.check_shadow_resume(emitted, n_emitted)) {
+      bypassed_ = false;
+      cooldown_ = 0;
+      return true;
+    }
+    return false;
+  }
+  [[nodiscard]] uint32_t discretize_wmma_draft(int raw_len) const noexcept {
+    return static_cast<uint32_t>(strata::spec::HybridNgramControl::discretize_copy_rows(
+        raw_len, 4, static_cast<int>(cfg_.max_draft_len), /*wmma_mode=*/true));
+  }
 
  private:
   static strata::common::AdaptiveDraftConfig make_common_cfg(const Config& c) noexcept {
@@ -358,6 +379,7 @@ class AdaptiveSpecController {
   float ema_rho_ = 1.25f;
   uint32_t cooldown_ = 0;
   bool bypassed_ = false;
+  strata::spec::HybridNgramControl hybrid_ctrl_;
 };
 
 // ============================================================================

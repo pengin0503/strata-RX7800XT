@@ -21,6 +21,9 @@
 #include <type_traits>
 
 #include "strata/core/hip_wave32_primitives.cuh"
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#include "../hip/swift_w7_moe_router_callsite_bridge_gfx1101.hpp"
+#endif
 
 namespace strata::kernels {
 namespace {

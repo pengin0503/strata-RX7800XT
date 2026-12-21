@@ -33,7 +33,8 @@ struct GdnShape {
 inline constexpr int kGdnVerifyMax = 16;   // tokens of a verify window (kernels/window_limits.hpp: kWindowMaxT on CUDA)
 
 // bytes of the carried state of one layer
-size_t gdn_state_bytes(const GdnShape& s);   // recurrent S: hv * S * S * 4
+bool gdn_state_bf16_enabled();               // STRATA_Q4_GDN_STATE_BF16 (default 0; HIP opt-in)
+size_t gdn_state_bytes(const GdnShape& s);   // recurrent S: hv * S * S * (bf16 ? 2 : 4)
 size_t gdn_hist_bytes(const GdnShape& s);    // conv history: conv_dim * (conv_k - 1) * 4
 
 struct GdnWeights {                          // device pointers, all fp32

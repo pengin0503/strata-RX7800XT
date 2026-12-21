@@ -8,6 +8,9 @@
 namespace {
 
 #if defined(__HIPCC__)
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../../prefill/qsa_prompt_attn_wave2_gfx1101.hpp"
+#endif
 constexpr int PA_KL = 16;
 #define PA_ROW(i, half) (2 * (i) + (half))
 
@@ -1277,6 +1280,132 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     }
     return true;
 }
+
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+
+// Internal HIP epilogue descriptor (avoids any edit to engine/include/strata/).
+struct QsaHipEpiArgs {
+    const float* xform_smooth_inv = nullptr; // optional [n_head * 256], 16B aligned
+    const uint8_t* xform_sign = nullptr;     // optional packed 1-bit signs [(n_head * 256) / 8]
+    int8_t* out_xq = nullptr;                // [n_q * n_head * 256], 16B aligned
+    float* out_xs = nullptr;                 // [n_q * n_head * 2] (per-128-dim-half scale)
+    float act_scale = 1.0f;
+    uint32_t flags = 0u; // bit 1: rot128, bit 3: rot256, bit 4: zero_empty_scale
+};
+
+// In-register Wave32 FWHT-128 (32 lanes x 4 floats/lane = 128 dims, zero LDS barriers).
+__device__ __forceinline__ void hip_fwht128_wave32_vec4(float (&v)[4]) {
+    // Stage 0 & 1: local 4-point butterfly
+    {
+        const float a0 = v[0] + v[1], a1 = v[0] - v[1];
+        const float a2 = v[2] + v[3], a3 = v[2] - v[3];
+        v[0] = a0 + a2; v[1] = a1 + a3;
+        v[2] = a0 - a2; v[3] = a1 - a3;
+    }
+    // Stages 2..6: across 32 lanes via in-register DPP / shuffle XOR
+    const int lane = threadIdx.x & 31;
+    auto bfly = [&](int offset) {
+        const bool hi = (lane & offset) != 0;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float p = __shfl_xor_sync(kQsaWarpFullMask, v[c], offset);
+            v[c] = hi ? (p - v[c]) : (v[c] + p);
+        }
+    };
+    bfly(1);
+    bfly(2);
+    bfly(4);
+    bfly(8);
+    bfly(16);
+}
+
+// Splice inside prompt_attn_wmma_body after line 509 (when EPI == 2 and epi != nullptr):
+// Stages normalized acc[j][i] * inv[i] into static __shared__ float s_epi[kEpiRows][HD]
+// (for G <= 8, kEpiRows = 4 -> 4 KiB; reused/disjoint from KV stage barrier), then each
+// wave loads a FULL 256-dim head (v0[4], v1[4]) in registers:
+template <int kEpiRows>
+__device__ __forceinline__ void hip_wmma_epi2_store(
+    float* __restrict__ s_epi, const QsaHipEpiArgs& epi,
+    int qi, int kvh, int n_head, int nr, int r_base,
+    int warp, int lane, int n_warps) {
+    const bool rot128 = (epi.flags & 2u) != 0u;
+    const bool rot256 = (epi.flags & 8u) != 0u;
+    const bool zero_empty = (epi.flags & 16u) != 0u;
+
+    for (int r_loc = warp; r_loc < kEpiRows; r_loc += n_warps) {
+        const int r = r_base + r_loc;
+        if (r >= nr) continue;
+        const float4 f0 = *reinterpret_cast<const float4*>(s_epi + (size_t) r_loc * HD + (size_t) lane * 4u);
+        const float4 f1 = *reinterpret_cast<const float4*>(s_epi + (size_t) r_loc * HD + 128u + (size_t) lane * 4u);
+        float v0[4] = {f0.x, f0.y, f0.z, f0.w};
+        float v1[4] = {f1.x, f1.y, f1.z, f1.w};
+
+        if (rot128 || rot256) {
+            const size_t col0 = (size_t)(kvh * G + r) * 256u + (size_t) lane * 4u;
+            const size_t col1 = col0 + 128u;
+            if (epi.xform_smooth_inv != nullptr) {
+                const float4 sm0 = *reinterpret_cast<const float4*>(epi.xform_smooth_inv + col0);
+                const float4 sm1 = *reinterpret_cast<const float4*>(epi.xform_smooth_inv + col1);
+                v0[0] *= sm0.x; v0[1] *= sm0.y; v0[2] *= sm0.z; v0[3] *= sm0.w;
+                v1[0] *= sm1.x; v1[1] *= sm1.y; v1[2] *= sm1.z; v1[3] *= sm1.w;
+            }
+            if (epi.xform_sign != nullptr) {
+                const uint32_t sb0 = epi.xform_sign[col0 >> 3];
+                const uint32_t sb1 = epi.xform_sign[col1 >> 3];
+                const int bshift = (lane & 1) * 4;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const uint32_t m0 = ((sb0 >> (bshift + c)) & 1u) << 31u;
+                    const uint32_t m1 = ((sb1 >> (bshift + c)) & 1u) << 31u;
+                    v0[c] = __uint_as_float(__float_as_uint(v0[c]) ^ m0);
+                    v1[c] = __uint_as_float(__float_as_uint(v1[c]) ^ m1);
+                }
+            }
+            hip_fwht128_wave32_vec4(v0);
+            hip_fwht128_wave32_vec4(v1);
+            if (rot256) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float a0 = v0[c], a1 = v1[c];
+                    v0[c] = a0 + a1;
+                    v1[c] = a0 - a1;
+                }
+            }
+            if (epi.act_scale != 1.0f) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    v0[c] *= epi.act_scale;
+                    v1[c] *= epi.act_scale;
+                }
+            }
+        }
+
+        const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t)(kvh * G + r);
+        auto quant_store_half = [&](const float (&vh)[4], size_t half_b) {
+            float amax = fmaxf(fmaxf(fabsf(vh[0]), fabsf(vh[1])),
+                               fmaxf(fabsf(vh[2]), fabsf(vh[3])));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1)
+                amax = fmaxf(amax, __shfl_xor_sync(kQsaWarpFullMask, amax, o));
+            const float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : (zero_empty ? 0.0f : 1.0f);
+            const float inv_s = (amax > 0.0f) ? (1.0f / sc) : 0.0f;
+            auto q_u8 = [](float x) -> uint32_t {
+                const int qi8 = (int) rintf(x);
+                const int cl = (qi8 < -127) ? -127 : ((qi8 > 127) ? 127 : qi8);
+                return (uint32_t)(uint8_t)(int8_t) cl;
+            };
+            const uint32_t p4 = q_u8(vh[0] * inv_s) | (q_u8(vh[1] * inv_s) << 8) |
+                                (q_u8(vh[2] * inv_s) << 16) | (q_u8(vh[3] * inv_s) << 24);
+            *reinterpret_cast<uint32_t*>(epi.out_xq + head_idx * HD + half_b * 128u + (size_t) lane * 4u) = p4;
+            if (lane == 0) epi.out_xs[head_idx * 2u + half_b] = sc;
+        };
+        quant_store_half(v0, 0u);
+        quant_store_half(v1, 1u);
+    }
+}
+
+#endif // defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 
 #endif  // defined(__HIPCC__)
 

@@ -1,0 +1,117 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS,
+  buildGlimmerLinuxLaunchEnv,
+  createGlimmerLauncher,
+} from '../server/glimmer-launcher.mjs';
+
+test('exports expected symbols and frozen RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS', () => {
+  assert.equal(typeof createGlimmerLauncher, 'function');
+  assert.equal(typeof buildGlimmerLinuxLaunchEnv, 'function');
+  assert.equal(Object.isFrozen(RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS), true);
+  assert.deepEqual(RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS, {
+    STRATA_KV_FP8: '0',
+    STRATA_NO_ARENA_THP: '1',
+    STRATA_GLIMMER_FUSED_LORA16: '1',
+    STRATA_GLIMMER_IQ3_NOBANK: '1',
+    STRATA_GLIMMER_LMHEAD_BN: '64',
+  });
+});
+
+test('injects all RX 7800 XT defaults on Linux without mutating baseEnv', () => {
+  const baseEnv = {
+    PATH: '/usr/bin',
+    STRATA_DRIVE_TEMP: '1',
+    GPU_MAX_HW_QUEUES: '4',
+    HSA_OVERRIDE_GFX_VERSION: '11.0.0',
+  };
+  const env = buildGlimmerLinuxLaunchEnv(baseEnv, { platform: 'linux', autoOpt: true });
+
+  // Defaults injected
+  for (const [k, v] of Object.entries(RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS)) {
+    assert.equal(env[k], v, `expected ${k}=${v}`);
+  }
+
+  // Conflicting legacy vars removed
+  assert.equal('STRATA_DRIVE_TEMP' in env, false);
+  assert.equal('GPU_MAX_HW_QUEUES' in env, false);
+  assert.equal('HSA_OVERRIDE_GFX_VERSION' in env, false);
+
+  // ROCm library paths prepended
+  assert.equal(env.LD_LIBRARY_PATH, '/opt/rocm/lib:/opt/rocm/core-10.2/lib');
+
+  // baseEnv not mutated
+  assert.equal(baseEnv.STRATA_DRIVE_TEMP, '1');
+  assert.equal(baseEnv.STRATA_NO_ARENA_THP, undefined);
+});
+
+test('preserves explicit caller overrides while forcing STRATA_KV_FP8=0 on Linux', () => {
+  const baseEnv = {
+    LD_LIBRARY_PATH: '/custom/lib',
+    STRATA_KV_FP8: '1',
+    STRATA_NO_ARENA_THP: '0',
+    STRATA_GLIMMER_FUSED_LORA16: '0',
+    STRATA_GLIMMER_IQ3_NOBANK: '0',
+    STRATA_GLIMMER_LMHEAD_BN: '128',
+  };
+  const env = buildGlimmerLinuxLaunchEnv(baseEnv, { platform: 'linux', autoOpt: true });
+
+  // STRATA_KV_FP8 invariant enforced
+  assert.equal(env.STRATA_KV_FP8, '0');
+
+  // Explicit caller values preserved
+  assert.equal(env.STRATA_NO_ARENA_THP, '0');
+  assert.equal(env.STRATA_GLIMMER_FUSED_LORA16, '0');
+  assert.equal(env.STRATA_GLIMMER_IQ3_NOBANK, '0');
+  assert.equal(env.STRATA_GLIMMER_LMHEAD_BN, '128');
+
+  // Existing LD_LIBRARY_PATH retained after ROCm libs
+  assert.equal(env.LD_LIBRARY_PATH, '/opt/rocm/lib:/opt/rocm/core-10.2/lib:/custom/lib');
+});
+
+test('fills empty-string env values with Linux defaults while still forcing STRATA_KV_FP8=0', () => {
+  const env = buildGlimmerLinuxLaunchEnv(
+    {
+      STRATA_KV_FP8: '1',
+      STRATA_GLIMMER_LMHEAD_BN: '',
+    },
+    { platform: 'linux', autoOpt: true },
+  );
+  assert.equal(env.STRATA_KV_FP8, '0');
+  assert.equal(env.STRATA_GLIMMER_LMHEAD_BN, '64');
+  assert.equal(env.STRATA_NO_ARENA_THP, '1');
+});
+
+test('autoOpt=false skips default injection on Linux but still enforces STRATA_KV_FP8=0', () => {
+  const env = buildGlimmerLinuxLaunchEnv(
+    { STRATA_KV_FP8: '1' },
+    { platform: 'linux', autoOpt: false },
+  );
+  assert.equal(env.STRATA_KV_FP8, '0');
+  assert.equal(env.STRATA_NO_ARENA_THP, undefined);
+  assert.equal(env.STRATA_GLIMMER_FUSED_LORA16, undefined);
+  assert.equal(env.STRATA_GLIMMER_IQ3_NOBANK, undefined);
+  assert.equal(env.STRATA_GLIMMER_LMHEAD_BN, undefined);
+});
+
+test('non-Linux platforms do not inject RX 7800 XT Linux defaults', () => {
+  const env = buildGlimmerLinuxLaunchEnv(
+    { STRATA_KV_FP8: '1' },
+    { platform: 'win32', autoOpt: true },
+  );
+  assert.equal(env.STRATA_KV_FP8, '1');
+  assert.equal(env.STRATA_NO_ARENA_THP, undefined);
+  assert.equal(env.STRATA_GLIMMER_FUSED_LORA16, undefined);
+  assert.equal(env.STRATA_GLIMMER_IQ3_NOBANK, undefined);
+  assert.equal(env.STRATA_GLIMMER_LMHEAD_BN, undefined);
+});
+
+test('createGlimmerLauncher exposes expected API surface', () => {
+  const launcher = createGlimmerLauncher({ rootDir: '/tmp/nonexistent-strata' });
+  assert.equal(typeof launcher.status, 'function');
+  assert.equal(typeof launcher.start, 'function');
+  assert.equal(typeof launcher.stop, 'function');
+  assert.equal(typeof launcher.updateLoraScale, 'function');
+  assert.equal(typeof launcher.basename, 'function');
+});

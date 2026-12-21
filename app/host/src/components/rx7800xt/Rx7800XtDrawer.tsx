@@ -6,6 +6,11 @@ import { useStore } from '../../lib/store';
 import en from '../../locales/rx7800xt-en.json';
 import ja from '../../locales/rx7800xt-ja.json';
 import type { Rx7800XtHealth, Rx7800XtHealthLevel } from './Rx7800XtHeaderPill';
+import { Rx7800XtMixDesktopBar } from './Rx7800XtMixDesktopBar';
+import { Rx7800XtActiveOptStrip } from './Rx7800XtActiveOptStrip';
+import { Rx7800XtZeroCliWizard } from './Rx7800XtZeroCliWizard';
+import { Rx7800XtZeroCliJobsPanel } from './Rx7800XtZeroCliJobsPanel';
+import { Rx7800XtZeroCliDoctorPanel } from './Rx7800XtZeroCliDoctorPanel';
 
 type DrawerTab = 'health' | 'tune' | 'tools';
 type UltraKpiLevel = 'GREEN' | 'YELLOW' | 'RED' | 'UNKNOWN';
@@ -905,6 +910,15 @@ export function Rx7800XtDrawer({
       }
     >
       <div className="stack" style={STACK_GAP_14}>
+        <Rx7800XtZeroCliWizard onApplied={() => { onRefreshHealth(); }} />
+        <Rx7800XtMixDesktopBar
+          selfWireApi
+          defaultOpenGuide
+          onApplied={() => {
+            onRefreshHealth();
+          }}
+        />
+        <Rx7800XtActiveOptStrip />
         <Seg<DrawerTab>
           value={tab}
           onChange={setTab}
@@ -929,6 +943,7 @@ export function Rx7800XtDrawer({
         >
           {tab === 'health' ? (
             <>
+              <Rx7800XtZeroCliDoctorPanel onRepaired={() => { onRefreshHealth(); void loadBootCheck(); void loadGovernorStatus(); }} />
               <section aria-label={t('healthCardTitle')}>
                 <Panel pad>
                   <PanelHead title={t('healthCardTitle')} sub={t('healthCardSub')} icon="activity" />
@@ -1286,6 +1301,7 @@ export function Rx7800XtDrawer({
 
           {tab === 'tools' ? (
             <>
+              <Rx7800XtZeroCliJobsPanel />
               <section aria-label={t('profilesTitle')}>
                 <Panel pad>
                   <div className="row row--between">

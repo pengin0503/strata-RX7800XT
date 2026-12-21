@@ -887,6 +887,24 @@ bool gdn_chunked_split_on() {
     const char* v = std::getenv("STRATA_GDN_CHUNKED_SPLIT");
     return v != nullptr && v[0] == '1';
 }
+#if defined(__HIP_PLATFORM_AMD__)
+// Opt-in zero-hipMalloc D_v=128 -> 2x64 split (64 blocks across 60 CUs on RX 7800 XT gfx1101).
+// Default OFF (0) for safe A/B comparison; ΔKLD=0.0 when unset.
+inline bool gdn_wmma_dv_split_on() {
+    const char* v = std::getenv("STRATA_PF_GDN_WMMA_DV_SPLIT");
+    return v != nullptr && v[0] != '\0' && gdn_parse_env_int(v, 0) > 0;
+}
+inline int64_t gdn_wmma_dv_split_tile_t(int64_t T, int dv = S) {
+    if (dv != 128 || T < GW_CK) return 0;
+    // tp occupies (1/8) of a tile's y buffer (2*16*16*2 B / 16 = 64 B vs 128*4 B = 512 B per token/head).
+    // Reserve tp at y[0..tp_floats) and unnormalized o at y[tp_floats..): (9/8)*tile_T <= T.
+    const int64_t max_tile = ((T * 8) / 9 / GW_CK) * GW_CK;
+    return max_tile >= GW_CK ? max_tile : 0;
+}
+inline bool gdn_wmma_dv_split_eligible(int dv, int hv, int64_t T) {
+    return dv == 128 && hv > 0 && gdn_wmma_dv_split_tile_t(T, dv) > 0;
+}
+#endif
 __global__ void __launch_bounds__(S, 8) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
                                                          int64_t ld16);
@@ -945,6 +963,46 @@ void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, co
             return;
         }
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    // Zero-hipMalloc D_v=128 -> 2x64 split (64 blocks on 60 CUs, 21.1 KiB LDS/block, 2 WG/CU).
+    // Safe during HIP-Graph capture: aliases tp at y[0..tp_floats) and unnormalized o at y[tp_floats..).
+    if (gdn_wmma_dv_split_on() && gdn_wmma_dv_split_eligible(S, HV, T)) {
+        const int64_t tile_cap = gdn_wmma_dv_split_tile_t(T, S);
+        const int64_t max_tile_ch = (tile_cap + GW_CK - 1) / GW_CK;
+        const size_t tp_floats = (size_t) max_tile_ch * (size_t) HV *
+                                 ((2u * GW_CK * GW_CK * sizeof(ElemT) + sizeof(float) - 1u) / sizeof(float));
+        if (tp_floats + (size_t) tile_cap * (size_t) HV * (size_t) S <= (size_t) T * (size_t) HV * (size_t) S) {
+            ElemT* tp_in = reinterpret_cast<ElemT*>(y);
+            float* y_tile_buf = y + tp_floats;
+            for (int64_t t_base = 0; t_base < T; t_base += tile_cap) {
+                const int64_t t_tile = std::min<int64_t>(tile_cap, T - t_base);
+                const int64_t nch_tile = (t_tile + GW_CK - 1) / GW_CK;
+                const float* h_tile = h ? h + t_base * C : nullptr;
+                const _Float16* h16_tile = h16 ? h16 + t_base * C : nullptr;
+                const float* gate_tile = gate + t_base * HV;
+                const float* beta_tile = beta + t_base * HV;
+                const float* z_tile = z + (size_t) t_base * HV * S;
+                uint16_t* y16_tile = y16 + (size_t) t_base * ld16;
+                if (swizzle) {
+                    gdn_wmma_prep_kernel<H16, BF16, true><<<dim3(HK, (unsigned) nch_tile), 32 * GW_VPK, 0, s>>>(
+                        h_tile, h16_tile, gate_tile, beta_tile, tp_in, t_tile);
+                    gdn_wmma_scan_split_kernel<H16, BF16, true><<<dim3(HV, 2), 128, 0, s>>>(
+                        state, h_tile, h16_tile, gate_tile, beta_tile, reinterpret_cast<const unsigned*>(tp_in),
+                        y_tile_buf, t_tile);
+                } else {
+                    gdn_wmma_prep_kernel<H16, BF16, false><<<dim3(HK, (unsigned) nch_tile), 32 * GW_VPK, 0, s>>>(
+                        h_tile, h16_tile, gate_tile, beta_tile, tp_in, t_tile);
+                    gdn_wmma_scan_split_kernel<H16, BF16, false><<<dim3(HV, 2), 128, 0, s>>>(
+                        state, h_tile, h16_tile, gate_tile, beta_tile, reinterpret_cast<const unsigned*>(tp_in),
+                        y_tile_buf, t_tile);
+                }
+                gdn_out_norm_kernel<<<dim3((unsigned) t_tile, HV), S, 0, s>>>(
+                    z_tile, gamma, eps, y_tile_buf, y16_tile, ld16);
+            }
+            return;
+        }
+    }
+#endif
     ElemT* tp = reinterpret_cast<ElemT*>(y);
     GdnGramRoute route = GdnGramRoute::other;
     GdnOnceRoute scan = GdnOnceRoute::other;
@@ -1180,6 +1238,13 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     {
         if (job && gram_gate != GdnOnceRoute::once)
             gdn_gates(job->ab, job->dt, job->ssm_a, job->gate, job->beta, T, stream);
+#if defined(__HIPCC__) && defined(__linux__)
+        if (strata::prefill::tail_vec4::pf_tail_vec4_enabled()) {
+            const dim3 vec4_grid((unsigned) ((T + 15) / 16), (unsigned) (C / 128));
+            strata::prefill::tail_vec4::gdn_conv_l2_h16_vec4_kernel<<<vec4_grid, 32, 0, s>>>(
+                history, qkv, conv_w, reinterpret_cast<_Float16*>(h16), T, C, HK, l2eps);
+        } else
+#endif
         if (norm == GdnOnceRoute::once)
             gdn_conv_l2_h16_kernel<true><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
         else

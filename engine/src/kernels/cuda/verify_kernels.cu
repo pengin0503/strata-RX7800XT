@@ -2,6 +2,9 @@
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../../spec/swift_df2_overlap_w3_gfx1101.hpp"
+#endif
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/fetch_tiles.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
@@ -987,6 +990,13 @@ void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* ds
 
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
     if (!flag) return;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (strata::spec::swift_df2_overlap_w3_enabled() &&
+        strata::spec::launch_wait_flag_backoff_w3(flag, value, stream)) {
+        check("wait_flag_backoff_w3");
+        return;
+    }
+#endif
     wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
     check("wait_flag_ge");
 }

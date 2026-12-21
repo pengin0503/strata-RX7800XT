@@ -2,6 +2,12 @@
 // geometry; this file wires them to the HF semantics of Qwen4 (gammas 1 + w, selection width 512 groups + tail, projection layouts) and adds the small
 // glue kernels (index_qk split, batched fp16 KV append, rope position fill).  Plain CUDA, no tensor-core or PTX code of its own.
 #include "q4_attn.hpp"
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#include "swift_w7_q4lite_callsite_bridge_gfx1101.hpp"
+#endif
+#if defined(STRATA_USE_HIP)
+#include "../kernels/hip/gfx1101_kv_k5v4_hadamard.cuh"
+#endif
 #include "q4_env.hpp"
 
 #include "strata/core/geometry.hpp"
@@ -289,6 +295,21 @@ size_t kv_pool_bytes(const AttnShape& s, size_t pages, int fmt) {
     if (fmt == kKvInt8 || fmt == kKvFp8) return 2 * al16(cells * s.hd) + 2 * al16(cells * (s.hd / 64) * 2);
     if (fmt == kKvQ4) return 2 * al16(cells * K::kv_q4_bytes_per_head(s.hd));
     if (fmt == kKvK8V4) return al16(cells * s.hd) + al16(cells * (s.hd / 64) * 2) + al16(cells * K::kv_q4_bytes_per_head(s.hd));
+    if (fmt == kKvK5V4) {
+#if defined(STRATA_USE_HIP)
+        const size_t kb = (size_t) strata::kernels::hip_k5v4::k5v4_k_row_bytes(s.hd);
+        const size_t vb = (size_t) strata::kernels::hip_k5v4::k5v4_v_row_bytes(s.hd);
+        int n_sink = 0;
+        if (const char* ev = std::getenv("STRATA_KV_SINK")) {
+            const int v = std::atoi(ev);
+            n_sink = (v == 1) ? 4 : ((v >= 2 && v <= 16) ? v : 0);
+        }
+        const size_t sb = n_sink > 0 ? 2 * al16((size_t) strata::kernels::hip_k5v4::kv_sink_plane_bytes(s.nkv, s.hd, n_sink)) : 0;
+        return al16(cells * kb) + al16(cells * vb) + sb;
+#else
+        return al16(cells * 168ULL) + al16(cells * 136ULL);
+#endif
+    }
     return 2 * al16(cells * s.hd * 2);
 }
 
@@ -377,7 +398,7 @@ void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& s
 }  // namespace
 
 bool attn_set_kv_format(int fmt) {
-    if (fmt < kKvFp16 || fmt > kKvQ4 || (fmt == kKvFp8 && !K::kKvFp8Built)) return false;
+    if (fmt < kKvFp16 || fmt > kKvK5V4 || (fmt == kKvFp8 && !K::kKvFp8Built)) return false;
     if (fmt == kKvFp8 && !env_default_on("STRATA_KV_FP8")) return false;
     g_kv_fmt = fmt;
     K::kv_set_fp8(fmt == kKvFp8);
@@ -391,10 +412,11 @@ bool attn_parse_kv_format(const char* name, int& fmt) {
     else if (std::strcmp(name, "fp8") == 0) fmt = kKvFp8;
     else if (std::strcmp(name, "k8v4") == 0) fmt = kKvK8V4;
     else if (std::strcmp(name, "q4_0") == 0 || std::strcmp(name, "q4") == 0) fmt = kKvQ4;
+    else if (std::strcmp(name, "k5v4") == 0) fmt = kKvK5V4;
     else return false;
     return true;
 }
-const char* attn_kv_format_name(int fmt) { return fmt == kKvInt8 ? "int8" : fmt == kKvFp8 ? "fp8" : fmt == kKvK8V4 ? "k8v4" : fmt == kKvQ4 ? "q4_0" : "fp16"; }
+const char* attn_kv_format_name(int fmt) { return fmt == kKvInt8 ? "int8" : fmt == kKvFp8 ? "fp8" : fmt == kKvK8V4 ? "k8v4" : fmt == kKvQ4 ? "q4_0" : fmt == kKvK5V4 ? "k5v4" : "fp16"; }
 size_t attn_state_bytes(const AttnShape& s, int max_ctx) {
     if (max_ctx <= 0) return 0;
     const size_t pages = (size_t) max_ctx / 4;
@@ -420,6 +442,27 @@ bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o
         } else if (g_kv_fmt == kKvQ4) {
             o.k_q4 = (uint8_t*) p;    p += al16(cells * K::kv_q4_bytes_per_head(s.hd));
             o.v_q4 = (uint8_t*) p;    p += al16(cells * K::kv_q4_bytes_per_head(s.hd));
+        } else if (g_kv_fmt == kKvK5V4) {
+#if defined(STRATA_USE_HIP)
+            const size_t kb = (size_t) strata::kernels::hip_k5v4::k5v4_k_row_bytes(s.hd);
+            const size_t vb = (size_t) strata::kernels::hip_k5v4::k5v4_v_row_bytes(s.hd);
+            o.k_k5 = p; p += al16(cells * kb);
+            o.v_k4 = p; p += al16(cells * vb);
+            int n_sink = 0;
+            if (const char* ev = std::getenv("STRATA_KV_SINK")) {
+                const int v = std::atoi(ev);
+                n_sink = (v == 1) ? 4 : ((v >= 2 && v <= 16) ? v : 0);
+            }
+            o.kv_sink_tokens = n_sink;
+            if (o.kv_sink_tokens > 0) {
+                const size_t sb = al16((size_t) strata::kernels::hip_k5v4::kv_sink_plane_bytes(s.nkv, s.hd, o.kv_sink_tokens));
+                o.k_sink = (uint16_t*) p; p += sb;
+                o.v_sink = (uint16_t*) p; p += sb;
+            }
+#else
+            o.k_k5 = p; p += al16(cells * 168ULL);
+            o.v_k4 = p; p += al16(cells * 136ULL);
+#endif
         } else {
             o.k_q = (int8_t*) p;      p += al16(cells * s.hd);
             o.k_scale = (uint16_t*) p; p += al16(cells * (s.hd / 64) * 2);
@@ -446,6 +489,16 @@ int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]) {
     if (g_kv_fmt == kKvFp16) { put(0, nkv * hd * 2); put(1, nkv * hd * 2); return 2; }
     if (g_kv_fmt == kKvInt8 || g_kv_fmt == kKvFp8) { put(0, nkv * hd); put(1, nkv * hd); put(2, scale); put(3, scale); return 4; }
     if (g_kv_fmt == kKvQ4) { put(0, q4); put(1, q4); return 2; }
+    if (g_kv_fmt == kKvK5V4) {
+#if defined(STRATA_USE_HIP)
+        put(0, (uint64_t) s.nkv * (uint64_t) strata::kernels::hip_k5v4::k5v4_k_row_bytes(s.hd));
+        put(1, (uint64_t) s.nkv * (uint64_t) strata::kernels::hip_k5v4::k5v4_v_row_bytes(s.hd));
+#else
+        put(0, (uint64_t) s.nkv * 168ULL);
+        put(1, (uint64_t) s.nkv * 136ULL);
+#endif
+        return 2;
+    }
     put(0, nkv * hd); put(1, scale); put(2, q4); return 3;   // k8v4: K int8 + its scales, V q4_0
 }
 
@@ -462,6 +515,8 @@ bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t*
         o.k_q = (int8_t*) pools[0]; o.v_q = (int8_t*) pools[1]; o.k_scale = (uint16_t*) pools[2]; o.v_scale = (uint16_t*) pools[3];
     } else if (g_kv_fmt == kKvQ4) {
         o.k_q4 = pools[0]; o.v_q4 = pools[1];
+    } else if (g_kv_fmt == kKvK5V4) {
+        o.k_k5 = pools[0]; o.v_k4 = pools[1];
     } else {
         o.k_q = (int8_t*) pools[0]; o.k_scale = (uint16_t*) pools[1]; o.v_q4 = pools[2];
     }

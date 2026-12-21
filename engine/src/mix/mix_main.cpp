@@ -22,9 +22,12 @@
 #include "mix_auto_sam.hpp"
 #include "mix_l2_pf.hpp"
 #include "mix_prefill_workspace.hpp"
+#include "mix_vram_guard.hpp"
+#include "../kernels/hip/gfx1101_moe_smallbatch_bitmask_csr.cuh"
 #include "mix_mtp_drafter.hpp"
 #include "mix_spec_prob.hpp"
 #include "mix_track1_4_runtime_facade.hpp"
+#include "mix_desktop_cli_compat.hpp"
 
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
@@ -917,6 +920,7 @@ struct MixRuntime {
 int main(int argc, char** argv) {
     std::string mix_path;
     std::string ple_path;
+    std::string ple_io_mode = "auto";  // direct | mmap | ram | auto
     std::string mtp_path;
     std::vector<strata::mix::GgufLoraSpec> lora_specs;
     std::string lora_info_path;
@@ -954,6 +958,10 @@ int main(int argc, char** argv) {
     uint32_t cli_track14_yarn_target_ctx = 262144u;
     uint64_t track14_seed = 0ULL;
     bool track14_status = false;
+    strata::mix_cli::DesktopCliOptConfig desktop_cli_cfg{};
+    uint64_t vram_reserve_mib = 0;
+    int max_running_shallow = 0;
+    int max_running_deep_64k = 0;
 
     auto parse_cli_int = [](const char* s, const char* flag, int& out) -> bool {
         if (!s || !*s) {
@@ -1008,6 +1016,7 @@ int main(int argc, char** argv) {
         if ((a == "--mix" || a == "--model") && i + 1 < argc) mix_path = argv[++i];
         else if (a == "--serve") serve_mode = true;
         else if (a == "--ple" && i + 1 < argc) ple_path = argv[++i];
+        else if (a == "--ple-io" && i + 1 < argc) ple_io_mode = argv[++i];
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
         else if (a == "--lora" && i + 1 < argc) {
             float sc = has_pending_lora_scale ? pending_lora_scale : 1.0f;
@@ -1104,6 +1113,24 @@ int main(int argc, char** argv) {
             if (!parse_cli_u64(argv[++i], "--track14-seed", track14_seed)) return 2;
         }
         else if (a == "--track14-status") track14_status = true;
+        else if (a == "--vram-reserve-mib" && i + 1 < argc) {
+            if (!parse_cli_u64(argv[++i], "--vram-reserve-mib", vram_reserve_mib)) return 2;
+        }
+        else if (a == "--max-running-shallow" && i + 1 < argc) {
+            if (!parse_cli_int(argv[++i], "--max-running-shallow", max_running_shallow)) return 2;
+        }
+        else if (a == "--max-running-deep-64k" && i + 1 < argc) {
+            if (!parse_cli_int(argv[++i], "--max-running-deep-64k", max_running_deep_64k)) return 2;
+        }
+        else {
+            std::string desktop_cli_err;
+            const int dc = strata::mix_cli::try_parse_desktop_cli_flag(
+                i, argc, argv, desktop_cli_cfg, desktop_cli_err);
+            if (dc < 0) {
+                std::fprintf(stderr, "ERROR: %s\n", desktop_cli_err.c_str());
+                return 2;
+            }
+        }
     }
     if (!lora_info_path.empty()) {
         strata::mix::GgufLoraInspectReport rep{};
@@ -1203,13 +1230,14 @@ int main(int argc, char** argv) {
             prefill_chunk = static_cast<int>(v);
         }
     }
+    if (kv_name == "q8_0") kv_name = "int8";
     int kv_fmt = strata::q4lite::kKvFp16;
     if (!strata::q4lite::attn_parse_kv_format(kv_name.c_str(), kv_fmt)) {
-        std::fprintf(stderr, "ERROR: unknown --kv format '%s' (supported: fp16, int8, k8v4)\n", kv_name.c_str());
+        std::fprintf(stderr, "ERROR: unknown --kv format '%s' (supported: fp16, int8, k8v4, k5v4)\n", kv_name.c_str());
         return 2;
     }
     if (kv_fmt == strata::q4lite::kKvFp8) {
-        std::fprintf(stderr, "ERROR: --kv fp8 is forbidden (STRATA_KV_FP8=0 invariant). Use fp16, int8, or k8v4.\n");
+        std::fprintf(stderr, "ERROR: --kv fp8 is forbidden (STRATA_KV_FP8=0 invariant). Use fp16, int8, k8v4, or k5v4.\n");
         return 2;
     }
     strata::q4lite::attn_set_kv_format(kv_fmt);
@@ -1236,7 +1264,7 @@ int main(int argc, char** argv) {
         }
     }
     if (mix_path.empty() || (!serve_mode && ids_csv.empty())) {
-        std::fprintf(stderr, "Usage: strata-mix --mix <file.mix> [--ple <ple.gguf>] [--lora <file.gguf>] [--lora-scaled <file@scale>] [--lora-info <file.gguf>] [--mtp <mtp.strata> --spec 1..3|auto] (--serve | --ids <id1,id2,...>) [--max-tokens 64] [--max-ctx 4096] [--graph 1]\n");
+        std::fprintf(stderr, "Usage: strata-mix --mix <file.mix> [--ple <ple.gguf>] [--ple-io direct|mmap|ram|auto] [--lora <file.gguf>] [--lora-scaled <file@scale>] [--lora-info <file.gguf>] [--mtp <mtp.strata> --spec 1..3|auto] (--serve | --ids <id1,id2,...>) [--max-tokens 64] [--max-ctx 4096] [--graph 1]\n");
         return 2;
     }
     if (!spec_auto && (spec_k < 0 || spec_k > 4)) {
@@ -1295,6 +1323,26 @@ int main(int argc, char** argv) {
     const size_t used0 = (total0 >= free0) ? (total0 - free0) : 0;
     std::printf("PRE-LOAD VRAM: used=%.1f MiB, free=%.1f MiB / total=%.1f MiB\n",
                 used0 / 1048576.0, free0 / 1048576.0, total0 / 1048576.0);
+    const std::string_view effective_vision =
+        strata::mix_cli::resolve_effective_vision_mode(
+            desktop_cli_cfg, static_cast<uint64_t>(total0));
+    if (debug || desktop_cli_cfg.conversation_cache_mib > 0 ||
+        desktop_cli_cfg.drafter_mode != "auto" ||
+        desktop_cli_cfg.vision_mode != "auto" ||
+        desktop_cli_cfg.spec_cpu_experts >= 0 ||
+        vram_reserve_mib > 0 || max_running_shallow > 0 || max_running_deep_64k > 0) {
+        std::printf(
+            "DESKTOP CLI: vision=%.*s (req=%s) conv_cache=%llu MiB drafter=%s "
+            "spec_cpu=%d vram_reserve=%llu MiB max_run_shallow=%d max_run_deep64k=%d\n",
+            static_cast<int>(effective_vision.size()), effective_vision.data(),
+            desktop_cli_cfg.vision_mode.c_str(),
+            static_cast<unsigned long long>(desktop_cli_cfg.conversation_cache_mib),
+            desktop_cli_cfg.drafter_mode.c_str(),
+            desktop_cli_cfg.spec_cpu_experts,
+            static_cast<unsigned long long>(vram_reserve_mib),
+            max_running_shallow,
+            max_running_deep_64k);
+    }
 
     if (lora_specs.empty()) {
         lora_specs = strata::mix::parse_lora_env_specs(std::getenv("STRATA_MIX_LORAS"));
@@ -1331,7 +1379,22 @@ int main(int argc, char** argv) {
     rt.kv_hybrid_enabled = kv_hybrid;
     rt.kv_cold_q4_enabled = kv_cold_q4;
     rt.kv_hybrid_vram_layers = kv_hybrid_vram_layers;
-    rt.init(mix_path, ple_path, max_ctx, cap_mib, enable_spec);
+    strata::kernels::PleIoOptions ple_io;
+    if (ple_io_mode == "direct") {
+        ple_io.mode = strata::kernels::PleIo::Direct;
+        ple_io.lock = false;
+    } else if (ple_io_mode == "mmap") {
+        ple_io.mode = strata::kernels::PleIo::Mmap;
+        ple_io.lock = false;
+    } else if (ple_io_mode == "ram") {
+        ple_io.mode = strata::kernels::PleIo::Mmap;
+        ple_io.lock = true;
+    } else if (ple_io_mode != "auto") {
+        std::fprintf(stderr, "ERROR: unknown --ple-io mode '%s' (expected direct|mmap|ram|auto)\n",
+                     ple_io_mode.c_str());
+        return 1;
+    }
+    rt.init(mix_path, ple_path, max_ctx, cap_mib, enable_spec, ple_io, /*ple_io_auto=*/(ple_io_mode == "auto"));
 
     for (const auto& sp : lora_specs) {
         std::string lerr;

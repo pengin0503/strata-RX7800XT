@@ -9,6 +9,12 @@
 #include <cstdint>
 
 #include "glimmer_e2e_gfx1101.hpp"
+#include "glimmer_rdna3_asm_e2e_megagraph_w7_gfx1101.hpp"
+#include "../glimmer_w8_exclusive_vram_arena_gfx1101.hpp"
+#include "../glimmer_w9_q4k_scale_probe_bf16_sel_gfx1101.hpp"
+#include "../glimmer_w9_sse_keepalive_pcache_4g_gfx1101.hpp"
+#include "../glimmer_w10_vram_reserve_curve_pinned_load_gfx1101.hpp"
+#include "../glimmer_w11_qsa_gen_skip_fadvise_gfx1101.hpp"
 
 #ifndef GGML_COMMON_DECL_HIP
 #define GGML_COMMON_DECL_HIP

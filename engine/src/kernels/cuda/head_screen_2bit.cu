@@ -2,9 +2,15 @@
 // Inspired by ROCm/plasm 2-bit head_screen: cuts LM-head VRAM from 795.8 MiB (duplicate Q6_K) to 136.4 MiB
 // The screen is approximate: a true full-Q6_K winner can be absent from its bucket shortlist.
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../../spec/swift_df2_overlap_w3_gfx1101.hpp"
+#endif
 #include "strata/kernels/head_screen_2bit.hpp"
 #include "strata/kernels/head_screen_math.hpp"
 #include "head_screen_parity.hpp"
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#include "../../q4lite/swift_w7_q4lite_callsite_bridge_gfx1101.hpp"
+#endif
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 
@@ -1199,8 +1205,18 @@ bool head_screen_2bit_topk16(HeadScreen2BitHandle* h, const void* x_q8_1, int T,
         head_rescore_q6k_kernel<false><<<grid, 64, 0, cs>>>(
             rows, xq, h->d_top_ids, h->d_top_scores, h->n_in, h->top_k);
     }
-    head_rescore_topk16_kernel<<<(unsigned)T, 256, 0, cs>>>(
-        h->d_top_scores, h->d_top_ids, out_val, out_tok, h->top_k);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (strata::spec::swift_df2_overlap_w3_enabled() &&
+        strata::spec::Df2ScreenTop16FusedPlan::is_supported_k(h->top_k) &&
+        strata::spec::Df2ScreenTop16FusedPlan::is_supported_slots(T)) {
+        strata::spec::launch_df2_rescore_topk16_fused_w32(
+            h->d_top_scores, h->d_top_ids, out_val, out_tok, h->top_k, T, cs);
+    } else
+#endif
+    {
+        head_rescore_topk16_kernel<<<(unsigned)T, 256, 0, cs>>>(
+            h->d_top_scores, h->d_top_ids, out_val, out_tok, h->top_k);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

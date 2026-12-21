@@ -46,3 +46,26 @@ strata-RX7800XT — License Notice and Additional Permissions
    Microsoft Universal C Runtime, and Visual C++ Redistributable), and to
    distribute the resulting linked executables, provided that all other terms of
    the GNU LGPL v3 or later are satisfied for the covered work itself.
+
+5. Track 10 Ported Components & Third-Party Attributions
+   - MistVVK/XeStrata (commits 3e1d2041c833241da6ab9e5318ad79071f3172c7,
+     0f29d16ac1a6a1c0fbc31e19fb6039aa6f20359b,
+     53da26c4db455da72baf97915c5ca949abd723df,
+     56253eba5da656417677d34fc490acdc85ba2eba):
+     Copyright 2026 Deadcode and the radiance contributors;
+     Copyright 2026 MistVVK and the XeStrata contributors.
+     Dual-licensed LGPL-3.0-or-later AND Apache-2.0 for
+     engine/src/kernels/cpu/fwht_quant_avx2.{hpp,cpp}.
+   - kusuriya-labs/shelf (commit 0a70273cc1c2a86bfe54079f9fde51d755da6916):
+     Copyright (c) 2026 kusuriya-labs (MIT License).
+     Empirical RDNA4 VGPR occupancy bounds (engine/src/glimmer/rdna3_vgpr_audit.hpp)
+     and streaming 300 ms inter-token gap gate (tools/streaming_gap_gate.py)
+     retain their MIT notice alongside LGPL-3.0-or-later as a combined work.
+   - ouroborosofficial/qwen4-35b-16gb-recipe:
+     Operational 16 GiB Qwen4-35B-A3B serving findings (depth-dependent
+     concurrency limits, cumulative resident KV session eviction, dynamic
+     vision, direct PLE I/O, and two-methodology benchmarking) adapted for
+     AMD RX 7800 XT (gfx1101 / ROCm 10.2) in configs/qwen4_35b_rx7800xt_16gb.json,
+     docs/QWEN4_35B_RX7800XT_16GB_RECIPE.md, engine/src/mix/mix_vram_guard.hpp,
+     engine/src/mix/mix_serve_session.hpp, proofs/lean/Qwen4RecipeRx7800xt.lean,
+     and tools/qwen4_rx7800xt_recipe_bench.py.

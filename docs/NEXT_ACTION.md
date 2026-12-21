@@ -1,5 +1,206 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## Session 11 Part 7 Update (on top of Part 6 — 10-Parallel Review Fixes, CI Cleanup, Lean 123/123)
+
+> Baseline (`2c82284`, Part 3 measured on RX 7800 XT `gfx1101`, `Display 15360 MiB`, `SWAP = (0, 0)`): DFlash-2 Code **`84.16 tok/s`** (`verify = 54.53 ms`, `draft = 7.67 ms`, `ctx = 0.92 ms`), Fable 5.1 Coder LoRA **`77.60 tok/s`**, 256K + 2 Stacked LoRAs **`58.22 tok/s`**, `PF64` prefill **`532.16 tok/s`** (674 tok) / **`437.81 tok/s`** (2,690 tok), Lean 4 **`97/97 PASS`**.
+> Prior patches: Part 4 (`105/105` Lean), Part 5 (`113/113` Lean, `124/124` unit tests), and Part 6 (`119/119` Lean, `130/130` unit tests) — pending RX 7800 XT board A/B.
+> **No Part 7 (or Part 4/5/6) GPU `tok/s` or `ms` numbers are claimed yet** — run the A/B commands below on the RX 7800 XT board after applying the patch.
+
+### Summary of Changes (10-Parallel Review Fixes + Part 7 CI / Cleanup / Lean 4)
+
+1. **`IQ3_XXS` Direct-A Exact LDS Accounting (`glimmer_dflash2_gfx1101.hip`):**
+   - Confirmed `[DIRECT_A ? 1 : BM][DIRECT_A ? 1 : X_STRIDE]` with `s_grid_h2_4x[4][256/258]` (`uint2`, 8 B/entry): `8,192 B` unskewed / `8,256 B` skewed + `s_X[1][1] = 2 B` = `8,258 B < 16,704 B`, `65,536 / 8,258 = 7` WGs/CU.
+2. **Repack Ceiling Group Coverage & Tail Safety:**
+   - Verified `((N + 15) / 16) * 16` covers every positive `N` with strictly less than 16 tail elements of padding.
+3. **`--serve` SSE UTF-8 Holdback & Stop-List Deduplication (`glimmer_serve_sse_utils.hpp`):**
+   - Verified UTF-8 clamped flush `f <= buf_len - (max_len - 1)` preserves at least `max_len - 1` trailing bytes for cross-chunk stop detection, with deduplicated stop list bounded to `<= 4`.
+4. **LoRA Vectorized Row-Stride Alignment (`in_dim ∈ {6656, 19968, 4096}`):**
+   - Verified all Glimmer 30B projection input dimensions are divisible by `8` (FP16 `uint4`) and `4` (FP32 `float4`) for safe vectorized loads.
+5. **10-Parallel Review Fixes & CI / Cleanup:**
+   - Consolidated review fixes and Part 7 CI/cleanup gates ahead of RX 7800 XT board validation.
+6. **Lean 4 Formal Proofs (`proofs/lean/StrataOptProofs.lean`, Theorems 103–106):**
+   - Added Theorems 103–106 (`iq3_direct_a_reduced_lds_exact`, `repack_n_groups_ceil_covers_tail`, `serve_sse_utf8_holdback_and_dedup_bound`, `lora_in_dim_vec_alignment_safe`), advancing **`119 → 123` theorems** (`0` errors, `0` warnings, `0` `sorry`).
+
+### Quick Hardware-Free Verification
+
+```bash
+~/.elan/bin/lean proofs/lean/StrataOptProofs.lean   # 123/123 theorems, 0 errors, 0 warnings, 0 sorry
+python3 tools/ci_hardware_free_all.py --quick
+```
+
+## Session 11 Part 6 Update (on top of Part 5 — Implemented, Pending RX 7800 XT Board A/B)
+
+> Baseline (`2c82284`, Part 3 measured on RX 7800 XT `gfx1101`, `Display 15360 MiB`, `SWAP = (0, 0)`): DFlash-2 Code **`84.16 tok/s`** (`verify = 54.53 ms`, `draft = 7.67 ms`, `ctx = 0.92 ms`), Fable 5.1 Coder LoRA **`77.60 tok/s`**, 256K + 2 Stacked LoRAs **`58.22 tok/s`**, `PF64` prefill **`532.16 tok/s`** (674 tok) / **`437.81 tok/s`** (2,690 tok), Lean 4 **`97/97 PASS`**.
+> Prior patches: Part 4 (`105/105` Lean) and Part 5 (`113/113` Lean, `124/124` unit tests) — pending RX 7800 XT board A/B.
+> **No Part 6 (or Part 4/5) GPU `tok/s` or `ms` numbers are claimed yet** — run the A/B commands below on the RX 7800 XT board after applying the patch.
+
+### Summary of Changes (4 Tracks + Serve SSE + Lean 4 + Unit Tests)
+
+1. **`lm_head` BN=32 Split & DFlash-2 `M=15` Fused Partial (`STRATA_GLIMMER_LMHEAD_BN=64/32`, `STRATA_GLIMMER_DF2_LMHEAD_FUSED=0/1/2`):**
+   - Adds BN=32 (`6,314` tiles, `808,192 B` partial for `M=16`) with exact deterministic lower-index tie-breaking equivalence vs BN=64 (`3,157` tiles), plus DFlash-2 `M=15` Direct-A (`=1`) and fused Top-2 partial reduction (`=2`, `757,680 B` at `BN=64` / `1,515,360 B` at `BN=32`, active when `STRATA_GLIMMER_DF2_SELECTOR=0` and `softcap <= 0`).
+2. **`IQ3_XXS` Direct-A Kernel (`STRATA_GLIMMER_IQ3_DIRECT_A=0/1`, `STRATA_GLIMMER_IQ3_NOBANK=1/0`, `STRATA_GLIMMER_IQ3_COPY_MODE=s/w`):**
+   - Eliminates `s_X` LDS staging (`8,258 B` LDS total, `0` K-loop barriers, `1` init barrier, `7 WGs/CU` max occupancy on 64 KiB LDS) with bit-exact `0.0f` parity vs LDS-staged `s_X` reference.
+3. **LoRA FP32→FP16 Wave32 WMMA & Shared-`X` Phase-A (`STRATA_GLIMMER_FUSED_LORA16=1/0`, `STRATA_GLIMMER_LORA_SHARED_X=0/1`):**
+   - Adds register-cast FP32→FP16 Wave32 WMMA `M=16, r<=16` LoRA path and Shared-`X` Q/K/V/Gate Phase-A reuse (`66.45 MB`/round saved when all 4 Q/K/V/G slots are active).
+4. **`--serve` SSE Utilities (`glimmer_serve_sse_utils.hpp`):**
+   - Multi-stop sequence parsing, cross-chunk stop boundary holdback, UTF-8 safe flush, and SSE `usage` + `timings` JSON output.
+5. **Lean 4 Formal Proofs (`proofs/lean/StrataOptProofs.lean`, Theorems 97–102):**
+   - Added Theorems 97–102 on top of Part 5's `113` theorems; status: **`119/119 PASS`**.
+6. **Unit Tests (`engine/src/glimmer/tests/test_glimmer_suite.cpp`, `namespace s11p6_tests`):**
+   - Added 5 new C++20 unit tests; status: **`130/130 PASS`** (`-Wall -Wextra -Werror` clean).
+
+### Exact RX 7800 XT (`gfx1101`) Post-Patch Verification & A/B Commands
+
+Run from the repository root after applying the Session 11 Part 6 patch (keep `SWAP = (0, 0)` and record `verify`/`draft`/`ctx`/`tok/s`/VRAM free + bit-exact token ID parity for every pair):
+
+```bash
+# 0. Hardware-free gates & Lean 4 verification (119/119 PASS, before board timing)
+~/.elan/bin/lean proofs/lean/StrataOptProofs.lean
+python3 tools/ci_hardware_free_all.py --quick
+
+# 1. Fast incremental build on RX 7800 XT
+bash tools/FAST-BUILD-GLIMMER-LINUX.sh strata-glimmer
+
+# 2. Functional & numerical parity gates (130/130 unit tests)
+strata-glimmer --self-test
+strata-glimmer --verify-gpu-cpu
+
+# 3. A/B: lm_head BN=64 vs BN=32 + DFlash-2 M=15 fused partial reduction (mode 0/1/2)
+STRATA_GLIMMER_LMHEAD_BN=64 STRATA_GLIMMER_DF2_LMHEAD_FUSED=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+STRATA_GLIMMER_LMHEAD_BN=32 STRATA_GLIMMER_DF2_LMHEAD_FUSED=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+STRATA_GLIMMER_LMHEAD_BN=32 STRATA_GLIMMER_DF2_LMHEAD_FUSED=2 STRATA_GLIMMER_DF2_SELECTOR=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+
+# 4. A/B: IQ3_XXS Direct-A (8,258 B LDS, 0 K-loop barriers, 7 WGs/CU)
+STRATA_GLIMMER_IQ3_DIRECT_A=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+STRATA_GLIMMER_IQ3_DIRECT_A=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+
+# 5. A/B: Shared-X Q/K/V/Gate Phase-A + Fused LoRA16 (Fable 5.1 Coder, 66.45 MB/round saved)
+STRATA_GLIMMER_FUSED_LORA16=1 STRATA_GLIMMER_LORA_SHARED_X=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --lora <FABLE_CODER_LORA> --prompt <CODE_PROMPT>
+STRATA_GLIMMER_FUSED_LORA16=1 STRATA_GLIMMER_LORA_SHARED_X=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --lora <FABLE_CODER_LORA> --prompt <CODE_PROMPT>
+
+# 6. A/B: ZE Tree Verify default-off sanity check
+STRATA_GLIMMER_ZE_TREE=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+STRATA_GLIMMER_ZE_TREE=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+
+# 7. --serve SSE multi-stop, cross-chunk holdback, usage & timings JSON smoke
+strata-glimmer --serve --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --ctx 262144
+# Verify streaming stop sequences, no partial stop leakage, and final SSE usage + timings payload
+```
+
+## Session 11 Part 5 Update (on top of Part 4 / `2c82284` — Implemented, Pending RX 7800 XT Board A/B)
+
+> Baseline (`2c82284`, Part 3 measured on RX 7800 XT `gfx1101`, `Display 15360 MiB`, `SWAP = (0, 0)`): DFlash-2 Code **`84.16 tok/s`** (`verify = 54.53 ms`, `draft = 7.67 ms`, `ctx = 0.92 ms`), Fable 5.1 Coder LoRA **`77.60 tok/s`**, 256K + 2 Stacked LoRAs **`58.22 tok/s`**, `PF64` prefill **`532.16 tok/s`** (674 tok) / **`437.81 tok/s`** (2,690 tok), Lean 4 **`97/97 PASS`**.
+> Prior patch: Session 11 Part 4 (`STRATA_GLIMMER_IQ3_NOBANK=1/0`, `STRATA_GLIMMER_OVERLAP_CTX=1/0`, `STRATA_GLIMMER_Q8_FLASH2_PREFILL=1/0`, `STRATA_GLIMMER_Q8_SPLITK_DECODE=1/0`, `--serve` prefix KV reuse, Lean 4 Theorems 81–88 **`105/105 PASS`** — pending RX 7800 XT board A/B).
+> **No Part 5 (or Part 4) GPU `tok/s` or `ms` numbers are claimed yet** — run the A/B commands below on the RX 7800 XT board after applying the patch.
+
+### Summary of Changes (5 Tracks + Lean 4)
+
+1. **`IQ3_XXS` Skewed Bank-Dispersed LDS Table (`STRATA_GLIMMER_IQ3_SKEW=1/0`):**
+   - Replaces unskewed replicated lookup with a `[4][258]` true bank-dispersed LDS table to eliminate residual bank conflicts across lanes while keeping an explicit A/B toggle (`1` = skewed `[4][258]` path, `0` = baseline).
+2. **Real E2E 16-Node Zero-Entropy Tree Verify (`STRATA_GLIMMER_ZE_TREE=0/1`):**
+   - Wires real end-to-end 16-node Zero-Entropy speculative tree verification plus Top-2 margin kernel behind an explicit A/B toggle (`0` = off / linear baseline, `1` = E2E ZE tree verify + Top-2 margin).
+3. **`M=16, r=16` Fused LoRA Fast-Path (`STRATA_GLIMMER_FUSED_LORA16=1/0`):**
+   - Adds a fused LoRA fast-path for `M=16, r=16` targeting the `+15.36 ms` Fable 5.1 Coder gap with an explicit A/B toggle (`1` = fused path, `0` = baseline).
+4. **Fused Per-Tile `lm_head` Argmax (`STRATA_GLIMMER_LMHEAD_SPLIT=1/0`):**
+   - Fuses per-tile argmax reduction to avoid the `12.93 MiB` HBM logit dump for `V=202048` (`1` = fused per-tile argmax, `0` = baseline full logit writeout).
+5. **Dedicated `Q8_0` Split-K Workspace (`d_q8_splitk_ws_`):**
+   - Allocates a dedicated `66,560 B` `Q8_0` Split-K workspace (`d_q8_splitk_ws_`) that is HIP-Graph safe (stable device pointer across graph capture and replay).
+6. **Lean 4 Formal Proofs (`proofs/lean/StrataOptProofs.lean`, Theorems 89–96):**
+   - Added Theorems 89–96 on top of Part 4's `105` theorems; status: **`113/113 PASS`**.
+
+### Exact RX 7800 XT (`gfx1101`) Post-Patch Verification & A/B Commands
+
+Run from the repository root after applying the Session 11 Part 5 patch (keep `SWAP = (0, 0)` and record `verify`/`draft`/`ctx`/`tok/s`/VRAM free + bit-exact token ID parity for every pair):
+
+```bash
+# 0. Hardware-free gates & Lean 4 verification (before board timing)
+~/.elan/bin/lean proofs/lean/StrataOptProofs.lean
+python3 tools/ci_hardware_free_all.py --quick
+
+# 1. Fast incremental build on RX 7800 XT
+bash tools/FAST-BUILD-GLIMMER-LINUX.sh strata-glimmer
+
+# 2. Functional & numerical parity gates
+strata-glimmer --self-test
+strata-glimmer --verify-gpu-cpu
+
+# 3. A/B: IQ3_XXS [4][258] true bank-dispersed LDS table
+STRATA_GLIMMER_IQ3_SKEW=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+STRATA_GLIMMER_IQ3_SKEW=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+
+# 4. A/B: E2E 16-node Zero-Entropy tree verify + Top-2 margin kernel
+STRATA_GLIMMER_ZE_TREE=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+STRATA_GLIMMER_ZE_TREE=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+
+# 5. A/B: M=16, r=16 fused LoRA fast-path (Fable 5.1 Coder, targeting +15.36 ms gap)
+STRATA_GLIMMER_FUSED_LORA16=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --lora <FABLE_CODER_LORA> --prompt <CODE_PROMPT>
+STRATA_GLIMMER_FUSED_LORA16=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --lora <FABLE_CODER_LORA> --prompt <CODE_PROMPT>
+
+# 6. A/B: Fused per-tile lm_head argmax (V=202048, avoids 12.93 MiB HBM logit dump)
+STRATA_GLIMMER_LMHEAD_SPLIT=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+STRATA_GLIMMER_LMHEAD_SPLIT=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+
+# 7. Q8_0 Split-K Decode smoke (dedicated 66,560 B d_q8_splitk_ws_, HIP-Graph safe; verify VRAM free > 0 / SWAP = (0, 0))
+STRATA_GLIMMER_Q8_SPLITK_DECODE=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --ctx 262144 --prompt <LONG_PROMPT>
+STRATA_GLIMMER_Q8_SPLITK_DECODE=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --ctx 262144 --prompt <LONG_PROMPT>
+```
+
+## Session 11 Part 4 Update (on top of `2c82284` — Implemented, Pending RX 7800 XT Board A/B)
+
+> Baseline (`2c82284`, Part 3 measured on RX 7800 XT `gfx1101`, `Display 15360 MiB`, `SWAP = (0, 0)`): DFlash-2 Code **`84.16 tok/s`** (`verify = 54.53 ms`, `draft = 7.67 ms`, `ctx = 0.92 ms`), Fable 5.1 Coder LoRA **`77.60 tok/s`**, 256K + 2 Stacked LoRAs **`58.22 tok/s`**, `PF64` prefill **`532.16 tok/s`** (674 tok) / **`437.81 tok/s`** (2,690 tok), Lean 4 **`97/97 PASS`**.
+> **No Part 4 GPU `tok/s` or `ms` numbers are claimed yet** — run the A/B commands below on the RX 7800 XT board after applying the patch.
+
+### Summary of Changes (4 Tracks)
+
+1. **`IQ3_XXS` `M=16` Verify Bank-Conflict Elimination (`STRATA_GLIMMER_IQ3_NOBANK=1/0`):**
+   - Replaced shared `s_grid_h2[256]` lookup with 4-copy bank-replicated `s_grid_h2[4][256]` + branchless SWAR FP16 sign-mask inside `M=16` verify to eliminate random LDS bank conflicts while keeping an explicit A/B toggle (`1` = new path, `0` = Part 3 baseline).
+2. **Overlapped Side-Stream DFlash-2 Context Commit & 16-Node Zero-Entropy Tree (`STRATA_GLIMMER_OVERLAP_CTX=1/0`):**
+   - Added overlapped side-stream DFlash-2 context commit (`STRATA_GLIMMER_OVERLAP_CTX=1/0` A/B toggle) to hide context-commit latency behind the next step.
+   - Added 16-node Zero-Entropy speculative tree builder & HIP verify kernels (`glimmer_dflash2_zero_entropy_tree.hpp`).
+3. **`--serve` Multi-Turn Prefix KV Reuse & `Q8_0` 256K FlashAttention-2 / Split-K:**
+   - Added multi-turn prompt prefix KV reuse for `strata-glimmer --serve` (`glimmer_serve_prefix_reuse.hpp`, SWA-safe + LoRA-epoch-safe) to avoid re-prefilling unchanged conversation history.
+   - Added `Q8_0` 256K Tiled FlashAttention-2 Prefill (`STRATA_GLIMMER_Q8_FLASH2_PREFILL=1/0`) and Split-K Decode (`STRATA_GLIMMER_Q8_SPLITK_DECODE=1/0`).
+4. **Lean 4 Formal Proofs (`proofs/lean/StrataOptProofs.lean`, Theorems 81–88):**
+   - Added Theorems 81–88 on top of Part 3's 97 theorems; status: **`105/105 PASS`**.
+
+### Exact RX 7800 XT (`gfx1101`) Post-Patch Verification & A/B Commands
+
+Run from the repository root after applying the Session 11 Part 4 patch (keep `SWAP = (0, 0)` and record `verify`/`draft`/`ctx`/`tok/s`/VRAM free + bit-exact token ID parity for every pair):
+
+```bash
+# 0. Hardware-free gates & Lean 4 verification (before board timing)
+~/.elan/bin/lean proofs/lean/StrataOptProofs.lean
+python3 tools/ci_hardware_free_all.py --quick
+
+# 1. Fast incremental build on RX 7800 XT
+bash tools/FAST-BUILD-GLIMMER-LINUX.sh strata-glimmer
+
+# 2. Functional & numerical parity gates
+strata-glimmer --self-test
+strata-glimmer --verify-gpu-cpu
+
+# 3. A/B: IQ3_XXS M=16 bank-replicated s_grid_h2[4][256] + branchless SWAR sign-mask
+#    Compare against Part 3 baseline (84.16 tok/s, verify 54.53 ms, exact token IDs)
+STRATA_GLIMMER_IQ3_NOBANK=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+STRATA_GLIMMER_IQ3_NOBANK=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+
+# 4. A/B: Overlapped side-stream DFlash-2 context commit
+STRATA_GLIMMER_OVERLAP_CTX=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+STRATA_GLIMMER_OVERLAP_CTX=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --prompt <CODE_PROMPT>
+
+# 5. A/B: Q8_0 256K Tiled FlashAttention-2 Prefill (test with long prompt, e.g., 32K–256K & 3,112+ tok Needle)
+STRATA_GLIMMER_Q8_FLASH2_PREFILL=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --ctx 262144 --prompt <LONG_PROMPT>
+STRATA_GLIMMER_Q8_FLASH2_PREFILL=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --ctx 262144 --prompt <LONG_PROMPT>
+
+# 6. A/B: Q8_0 256K Split-K Decode (verify no Display TTM eviction / VRAM free > 0 / SWAP = (0, 0))
+STRATA_GLIMMER_Q8_SPLITK_DECODE=0 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --ctx 262144 --prompt <LONG_PROMPT>
+STRATA_GLIMMER_Q8_SPLITK_DECODE=1 strata-glimmer --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --ctx 262144 --prompt <LONG_PROMPT>
+
+# 7. --serve Multi-Turn Prefix KV Reuse smoke (verify SWA safety + LoRA-epoch invalidation via POST /v1/lora)
+strata-glimmer --serve --model <GLIMMER_GGUF> --drafter <DFLASH2_GGUF> --ctx 262144
+# Send turn 1 -> turn 2 (shared prefix) -> POST /v1/lora scale change -> turn 3 (confirm epoch invalidation & exact output)
+```
+
 > **Owner Directive (2026-12-17 — Mandatory Practice):** Proactively formalize and prove optimization invariants from first-principle axioms in **Lean 4** (`proofs/lean/StrataOptProofs.lean`, zero `sorry`, zero `axiom`, verified with `~/.elan/bin/lean proofs/lean/StrataOptProofs.lean`) — covering tile bijections, LDS/VGPR budgets, bit-tricks, sorted-merge/mask soundness, sync/barrier protocols, and quantization algebra — before or alongside kernel implementation and debugging.
 
 ## Active Priority (2026-12-20): Muse Glimmer 1.5-30B (`IQ3_XXS` + DFlash-2 + LoRAs) on RX 7800 XT (`gfx1101`)
@@ -8,7 +209,7 @@
   - Fast incremental build (`bash tools/FAST-BUILD-GLIMMER-LINUX.sh strata-glimmer`): **`1.06s`** (`.hip`) / **`2.77s`** (`.hip` + `.cpp`), model load **`0.88s`**.
   - Plain decode (`4K ctx`, `free = 5,140 MiB`, `VGPR 6–64, SCR = 0 B`, CPU FP32 parity `cosine = 1.00000000`): **`39.73 tok/s`** EN (peak `39.77`, `+47.9%` vs v0) / **`40.54 tok/s`** JA (`+49.7%`, `548 GB/s` on `IQ3_XXS` = 87.9% peak HBM BW); Uncensored LoRA (`F32, r=1`) **`37.09 tok/s`**; Fable 5.1 Coder LoRA (`F16, r=16`) **`31.51 tok/s`**.
 - **Immediate Execution Queue (Owner-Approved 2026-12-20, Lean 4 Proofs First + RDNA3 ASM & `lxe/inference-optimization` porting):**
-  1. **Step 1 — DFlash-2 + `REPACK16` + Fast LoRA + 256K `Q8_0` Global KV + Desktop App (LANDED — `84.16 tok/s` Code / `77.60 tok/s` Fable LoRA / `58.22 tok/s` 256K+2-LoRA stacked, `SWAP=(0,0)`, Lean 4 `97/97`, `strata-glimmer --serve` live UTF-8 SSE + Desktop `GlimmerLocalCard`):** Next break past the `IQ3_XXS` LDS bank-conflict ceiling (`~250 GB/s` on `s_grid_h2`) via register/DPP/VALU-only dequant or `Q4_K`/`IQ4_XS` quant comparison + overlapped side-stream DFlash-2 context commit + 16-node Zero-Entropy tree verify (`lxe/inference-optimization`) + FlashAttention-2 tiled prefill for 256K long-context prefill.
+  1. **Step 1 — DFlash-2 + `REPACK16` + Fast LoRA + 256K `Q8_0` Global KV + Desktop App (LANDED — `84.16 tok/s` Code / `77.60 tok/s` Fable LoRA / `58.22 tok/s` 256K+2-LoRA stacked, `SWAP=(0,0)`, Lean 4 `119/119`, `strata-glimmer --serve` live UTF-8 SSE + Desktop `GlimmerLocalCard`):** Next break past the `IQ3_XXS` LDS bank-conflict ceiling (`~250 GB/s` on `s_grid_h2`) via register/DPP/VALU-only dequant or `Q4_K`/`IQ4_XS` quant comparison + overlapped side-stream DFlash-2 context commit + 16-node Zero-Entropy tree verify (`lxe/inference-optimization`) + FlashAttention-2 tiled prefill for 256K long-context prefill.
   2. **Step 2 — Long-Context 256K Prefill & Multi-Turn Prefix KV Reuse:** Add prompt prefix KV reuse in `strata-glimmer --serve` (avoid re-prefilling conversation history on multi-turn Desktop chat!) + tiled FlashAttention-2 prefill for `Q8_0` Global KV so 32K–256K prefill stays fast.
 
 ## Highest-priority next action: shorten the build and RX 7800 XT validation loop

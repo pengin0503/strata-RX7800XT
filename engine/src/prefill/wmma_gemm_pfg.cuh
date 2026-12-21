@@ -235,6 +235,115 @@ __global__ void __launch_bounds__(256, 1) kernel_bk64(const _Float16* __restrict
 #endif
 }
 
+// Track 4 (Session 11 Part 15, opt-in STRATA_PF_FUSE_QKVZ=1):
+// Unified dual-output N0+N1 tile dispatch over a single activation read X.
+// Routes uniform CTA tiles with n0 < N0 to (W0, Y0) and n0 >= N0 to (W1, Y1).
+// Requires N0 % BN == 0 so every block stays purely on one operand pair with
+// zero per-row branch divergence, zero extra VGPRs in the hot K-loop, and SCR=0.
+struct DualNRoute {
+    int n0_local;
+    int N_local;
+    int rhs_idx;
+};
+
+__host__ __device__ __forceinline__ DualNRoute dual_n_route_tile(int n0_global, int N0, int N1) {
+    if (n0_global < N0) return DualNRoute{n0_global, N0, 0};
+    return DualNRoute{n0_global - N0, N1, 1};
+}
+
+template <bool SetPrio = false>
+__global__ void __launch_bounds__(256, 1) kernel_bk64_dual_n(
+    const _Float16* __restrict__ X, int ldx,
+    const _Float16* __restrict__ W0, int ldw0, float* __restrict__ Y0, int N0, int ldy0,
+    const _Float16* __restrict__ W1, int ldw1, float* __restrict__ Y1, int N1, int ldy1,
+    int M, int K, int accumulate) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    if (M <= 0 || N0 <= 0 || N1 <= 0 || K <= 0) return;
+    constexpr int BN = 256, WN = 64, BK64 = 64, LDK64 = BK64 + kLdsPadHalf;
+    __shared__ __align__(16) _Float16 sA[BM][LDK64];
+    __shared__ __align__(16) _Float16 sB[BN][LDK64];
+    static_assert(sizeof(sA) + sizeof(sB) <= kGfx1101LdsMaxBytes, "pfg::kernel_bk64_dual_n LDS exceeds gfx1101 64 KiB/CU");
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    int m0 = 0, n0_global = 0;
+    grouped_tile_origin(blockIdx.x, M, N0 + N1, BM, BN, m0, n0_global);
+    const DualNRoute route = dual_n_route_tile(n0_global, N0, N1);
+    const _Float16* __restrict__ W = route.rhs_idx ? W1 : W0;
+    float* __restrict__ Y = route.rhs_idx ? Y1 : Y0;
+    const int N = route.N_local;
+    const int n0 = route.n0_local;
+    const int ldw = route.rhs_idx ? ldw1 : ldw0;
+    const int ldy = route.rhs_idx ? ldy1 : ldy0;
+    const int sr = tid >> 3, sq = tid & 7;
+    auto ldA = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(W + (size_t) min(n0 + r, N - 1) * ldw + k0 + 8 * sq);
+    };
+    uint4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6, rb7;
+    auto load = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 32); ra2 = ldA(k0, sr + 64); ra3 = ldA(k0, sr + 96);
+        rb0 = ldB(k0, sr); rb1 = ldB(k0, sr + 32); rb2 = ldB(k0, sr + 64); rb3 = ldB(k0, sr + 96);
+        rb4 = ldB(k0, sr + 128); rb5 = ldB(k0, sr + 160); rb6 = ldB(k0, sr + 192); rb7 = ldB(k0, sr + 224);
+    };
+    auto store = [&]() {
+        *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0; *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
+        *reinterpret_cast<uint4*>(&sA[sr + 64][8 * sq]) = ra2; *reinterpret_cast<uint4*>(&sA[sr + 96][8 * sq]) = ra3;
+        *reinterpret_cast<uint4*>(&sB[sr][8 * sq]) = rb0; *reinterpret_cast<uint4*>(&sB[sr + 32][8 * sq]) = rb1;
+        *reinterpret_cast<uint4*>(&sB[sr + 64][8 * sq]) = rb2; *reinterpret_cast<uint4*>(&sB[sr + 96][8 * sq]) = rb3;
+        *reinterpret_cast<uint4*>(&sB[sr + 128][8 * sq]) = rb4; *reinterpret_cast<uint4*>(&sB[sr + 160][8 * sq]) = rb5;
+        *reinterpret_cast<uint4*>(&sB[sr + 192][8 * sq]) = rb6; *reinterpret_cast<uint4*>(&sB[sr + 224][8 * sq]) = rb7;
+    };
+    f8 acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    load(0);
+    store();
+    hip_lds_barrier();
+    const int ar = 64 * wm + l16, br = WN * wn + l16;
+    for (int k0 = 0; k0 < K; k0 += BK64) {
+        const bool more = k0 + BK64 < K;
+        if (more) load(k0 + BK64);
+        if constexpr (SetPrio) { STRATA_RDNA3_WMMA_SETPRIO(1); }
+#pragma unroll
+        for (int ks = 0; ks < BK64; ks += 16) {
+            const h16 a0 = load_vec16<h16>(&sA[ar][ks]), a1 = load_vec16<h16>(&sA[ar + 16][ks]),
+                      a2 = load_vec16<h16>(&sA[ar + 32][ks]), a3 = load_vec16<h16>(&sA[ar + 48][ks]);
+            const h16 b0 = load_vec16<h16>(&sB[br][ks]);
+            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
+            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
+            acc[2][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b0, acc[2][0]);
+            acc[3][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b0, acc[3][0]);
+            const h16 b1 = load_vec16<h16>(&sB[br + 16][ks]);
+            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
+            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
+            acc[2][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b1, acc[2][1]);
+            acc[3][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b1, acc[3][1]);
+            const h16 b2 = load_vec16<h16>(&sB[br + 32][ks]);
+            acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b2, acc[0][2]);
+            acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b2, acc[1][2]);
+            acc[2][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b2, acc[2][2]);
+            acc[3][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b2, acc[3][2]);
+            const h16 b3 = load_vec16<h16>(&sB[br + 48][ks]);
+            acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b3, acc[0][3]);
+            acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b3, acc[1][3]);
+            acc[2][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b3, acc[2][3]);
+            acc[3][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b3, acc[3][3]);
+        }
+        if constexpr (SetPrio) { STRATA_RDNA3_WMMA_SETPRIO(0); }
+        if (more) {
+            hip_lds_barrier();
+            store();
+            hip_lds_barrier();
+        }
+    }
+    store_acc_grid<4>(acc, Y, m0, n0, M, N, ldy, wm, wn, WN, l16, hi, accumulate);
+#endif
+}
+
 __global__ void __launch_bounds__(256, 1) kernel_hcdown(const uint16_t* __restrict__ X, int ldx,
                                                         const uint16_t* __restrict__ Wd, const uint16_t* __restrict__ Wi,
                                                         int nd, int ni, float* __restrict__ lo, float* __restrict__ inj,

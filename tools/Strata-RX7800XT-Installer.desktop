@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Strata RX 7800 XT Easy Installer
+Name[ja]=Strata RX 7800 XT かんたんインストーラー
+GenericName=GUI Installer Wizard
+GenericName[ja]=GUI セットアップウィザード
+Comment=Zero-CLI GUI installer for Strata RX 7800 XT (Ubuntu 24.04 + ROCm 10.2)
+Comment[ja]=コマンド入力なしでパッチ適用・構築・TTM 85%設定・起動ができるウィザード
+Exec=bash -lc 'REPO="${STRATA_REPO_ROOT:-$HOME/strata-RX7800XT}"; exec bash "$REPO/tools/STRATA-RX7800XT-GUI-INSTALLER.sh"'
+Icon=system-software-install
+Terminal=false
+Categories=System;Settings;Development;
+Keywords=Strata;RX7800XT;ROCm;Installer;GUI;LLM;AI;
+StartupNotify=true

@@ -463,3 +463,472 @@ bool topk_sample_on() {
     return p != nullptr && (strata::sm75_default(p->major, p->minor) || sm70_default_on(p->major, p->minor));
 }
 #endif
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+
+// ---- Track 7 (gfx1101 Wave32): zero-sort order-preserving top-k sample kernel ----
+// Ported from MistVVK/XeStrata commits b5d84746 and d60b1ce3.
+// - 8-bank BF16 histogram (kHistBanks = Bf16Sc ? 8 : 4) halves LDS atomic contention
+//   on tied/zero ReLU scores (BF16 total LDS ~32.1 KiB, FP32 total LDS ~36.1 KiB).
+// - Zero-sort ascending filter: exclusive scan over CTA writes strictly ascending
+//   s_idx[0..n-1] with NO atomicAdd(&s_cnt), skipping the 55-66 barrier bitonic sort
+//   whenever tot_gt >= width. Falls back to hybrid wave32-bitonic sort only when
+//   tot_gt < width (rare tie-overflow path).
+// - Constant-weight hoist (b1_full = min(nb, n_bid)) drops per-block weight() checks
+//   inside the full-block loop.
+// - SCR = 0 B: all state lives in static __shared__ LDS (HIP-Graph capture safe).
+// - Toggle: STRATA_HIP_TOPK_SAMPLE=1 (default 0 for Delta-KLD = 0.0 parity).
+
+constexpr int TS_HIP_STRIDE = 32;
+constexpr int TS_HIP_STRIDE_MAX = 128;
+constexpr int TS_HIP_CAP = 4096;
+
+__device__ __forceinline__ uint32_t order_key_bf16_hip(uint16_t raw_bf16) {
+    // Convert BF16 bits to FP32 bits in upper half; NaN -> 0u; canonicalize -0 -> +0.
+    const uint32_t f_bits = static_cast<uint32_t>(raw_bf16) << 16;
+    const float v = __uint_as_float(f_bits) + 0.0f;
+    if (!(v == v)) return 0u;
+    const uint32_t b = __float_as_uint(v) >> 16;
+    return (b & 0x8000u) ? ((~b) & 0xFFFFu) : (b | 0x8000u);
+}
+
+// Exclusive scan across TK_T (1024) threads using ROCm 10.2 64-bit warp mask (kQsaWarpFullMask).
+__device__ __forceinline__ int ts_block_scan_hip(int v, int* s_w, int& out_total) {
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(kQsaWarpFullMask, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) s_w[w] = x;
+    STRATA_HIP_LDS_BARRIER();
+    if (w == 0) {
+        int y = (lane < TK_T / 32) ? s_w[lane] : 0;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int z = __shfl_up_sync(kQsaWarpFullMask, y, o);
+            if (lane >= o) y += z;
+        }
+        if (lane < TK_T / 32) s_w[lane] = y;
+    }
+    STRATA_HIP_LDS_BARRIER();
+    out_total = s_w[TK_T / 32 - 1];
+    const int base = (w > 0) ? s_w[w - 1] : 0;
+    const int r = base + x - v;
+    STRATA_HIP_LDS_BARRIER();
+    return r;
+}
+
+__device__ __forceinline__ int ts_block_reduce_sum_hip(int v, int* s_w) {
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    int x = v;
+    x += qsa_shfl_xor_i32<16>(x);
+    x += qsa_shfl_xor_i32<8>(x);
+    x += qsa_shfl_xor_i32<4>(x);
+    x += qsa_shfl_xor_i32<2>(x);
+    x += qsa_shfl_xor_i32<1>(x);
+    if (lane == 0) s_w[w] = x;
+    STRATA_HIP_LDS_BARRIER();
+    int tot = 0;
+    if (w == 0) {
+        tot = (lane < TK_T / 32) ? s_w[lane] : 0;
+        tot += qsa_shfl_xor_i32<16>(tot);
+        tot += qsa_shfl_xor_i32<8>(tot);
+        tot += qsa_shfl_xor_i32<4>(tot);
+        tot += qsa_shfl_xor_i32<2>(tot);
+        tot += qsa_shfl_xor_i32<1>(tot);
+        if (lane == 0) s_w[0] = tot;
+    }
+    STRATA_HIP_LDS_BARRIER();
+    tot = s_w[0];
+    STRATA_HIP_LDS_BARRIER();
+    return tot;
+}
+
+template <bool Bf16Sc = false>
+__global__ void __launch_bounds__(TK_T) block_topk_sample_hip_kernel(
+    const typename std::conditional<Bf16Sc, uint16_t, float>::type* __restrict__ scores,
+    const int32_t* __restrict__ steps, int64_t max_blocks, int64_t cap,
+    int32_t* __restrict__ ids) {
+    using ScoreT = typename std::conditional<Bf16Sc, uint16_t, float>::type;
+    using KeyT = typename std::conditional<Bf16Sc, uint16_t, uint32_t>::type;
+    constexpr int kHistBanks = Bf16Sc ? 8 : 4;
+    constexpr int kShiftStart = Bf16Sc ? 8 : 24;
+    constexpr int kSampleShiftEnd = Bf16Sc ? 0 : 16;
+
+    __shared__ __align__(16) KeyT s_key[TS_HIP_CAP];
+    __shared__ __align__(16) int32_t s_idx[TS_HIP_CAP];
+    __shared__ __align__(16) int hist[kHistBanks][256];
+    __shared__ __align__(16) int s_w[TK_T / 32];
+    __shared__ int s_digit, s_above;
+
+    const int64_t qi = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    const int t = threadIdx.x;
+    const int bank = t & (kHistBanks - 1);
+
+    if (n_kv <= width) {
+        if (t == 0 && qi < TS_MAXQ) g_tk_fail[qi] = 0;
+        for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
+        return;
+    }
+
+    const ScoreT* sc = scores + qi * max_blocks;
+    const int64_t nb = n_bid + 1;
+    const int64_t b1_full = (nb < n_bid) ? nb : n_bid; // constant weight == R for b < b1_full
+    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
+    auto load_key = [&](int64_t b) -> uint32_t {
+        if constexpr (Bf16Sc) return order_key_bf16_hip(sc[b]);
+        else return order_key(sc[b]);
+    };
+
+    int ts = TS_HIP_STRIDE;
+    while (ts < TS_HIP_STRIDE_MAX && nb > (int64_t) TS_HIP_CAP * ts) ts <<= 1;
+    const int ns = (int) ((nb + ts - 1) / ts);
+    if (ns > TS_HIP_CAP) {
+        if (t == 0 && qi < TS_MAXQ) g_tk_fail[qi] = 1;
+        return;
+    }
+
+    // 1. Sampled bound LB via multi-bank LDS histogram (8 banks for BF16, 4 for FP32).
+    if constexpr (Bf16Sc) {
+        if (((reinterpret_cast<uintptr_t>(sc) & 15u) == 0u) && ns >= 8) {
+            const int64_t n_chunks = (ns + 7) >> 3;
+            const int64_t chunk_stride = (int64_t) ts * 8;
+            for (int64_t c = t; c < n_chunks; c += TK_T) {
+                const int64_t b0 = c * chunk_stride;
+                if (b0 + 8 <= n_bid) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(sc + b0);
+                    s_key[c * 8 + 0] = (KeyT) order_key_bf16_hip((uint16_t)(raw.x & 0xFFFFu));
+                    s_key[c * 8 + 1] = (KeyT) order_key_bf16_hip((uint16_t)(raw.x >> 16));
+                    s_key[c * 8 + 2] = (KeyT) order_key_bf16_hip((uint16_t)(raw.y & 0xFFFFu));
+                    s_key[c * 8 + 3] = (KeyT) order_key_bf16_hip((uint16_t)(raw.y >> 16));
+                    s_key[c * 8 + 4] = (KeyT) order_key_bf16_hip((uint16_t)(raw.z & 0xFFFFu));
+                    s_key[c * 8 + 5] = (KeyT) order_key_bf16_hip((uint16_t)(raw.z >> 16));
+                    s_key[c * 8 + 6] = (KeyT) order_key_bf16_hip((uint16_t)(raw.w & 0xFFFFu));
+                    s_key[c * 8 + 7] = (KeyT) order_key_bf16_hip((uint16_t)(raw.w >> 16));
+                } else {
+                    for (int j = 0; j < 8; ++j) {
+                        const int i = (int)(c * 8 + j);
+                        if (i >= ns) break;
+                        const int64_t b = (int64_t) i * ts;
+                        s_key[i] = (KeyT) ((b < nb && weight(b)) ? load_key(b) : 0u);
+                    }
+                }
+            }
+        } else {
+            for (int i = t; i < ns; i += TK_T) {
+                const int64_t b = (int64_t) i * ts;
+                s_key[i] = (KeyT) (weight(b) ? load_key(b) : 0u);
+            }
+        }
+    } else {
+        for (int i = t; i < ns; i += TK_T) {
+            const int64_t b = (int64_t) i * ts;
+            s_key[i] = (KeyT) (weight(b) ? load_key(b) : 0u);
+        }
+    }
+
+    const int ks_want = (int) (2 * ((width + (int64_t) R * ts - 1) / ((int64_t) R * ts)) + 16);
+    int need = (ks_want < ns) ? ks_want : ns;
+    uint32_t prefix = 0u;
+    for (int shift = kShiftStart; shift >= kSampleShiftEnd; shift -= 8) {
+        for (int i = t; i < kHistBanks * 256; i += TK_T) hist[i >> 8][i & 255] = 0;
+        STRATA_HIP_LDS_BARRIER();
+        const uint32_t hi_mask = (shift == kShiftStart) ? 0u : (0xffffffffu << (shift + 8));
+        for (int i = t; i < ns; i += TK_T) {
+            const uint32_t k = (uint32_t) s_key[i];
+            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[bank][(k >> shift) & 255], 1);
+        }
+        STRATA_HIP_LDS_BARRIER();
+        if (t == 0) {
+            int cum = 0, d = 255;
+            for (; d > 0; --d) {
+                int hsum = 0;
+                #pragma unroll
+                for (int bk = 0; bk < kHistBanks; ++bk) hsum += hist[bk][d];
+                if (cum + hsum >= need) break;
+                cum += hsum;
+            }
+            s_digit = d;
+            s_above = need - cum;
+        }
+        STRATA_HIP_LDS_BARRIER();
+        prefix |= (uint32_t) s_digit << shift;
+        need = s_above;
+        STRATA_HIP_LDS_BARRIER();
+    }
+    const uint32_t lb = prefix;
+
+    // 2. Zero-sort ascending single-pass filter (strictly k > lb written directly in ascending order).
+    int my_gt_cells = 0, my_eq_cells = 0;
+    int base = 0;
+    int64_t tail_start = 0;
+    if constexpr (Bf16Sc) {
+        if (((reinterpret_cast<uintptr_t>(sc) & 15u) == 0u) && b1_full >= 8) {
+            const int64_t nb_v8 = b1_full >> 3;
+            constexpr int kUnroll = 2;
+            constexpr int64_t kStep = (int64_t) TK_T * kUnroll;
+            for (int64_t v0 = 0; v0 < nb_v8; v0 += kStep) {
+                uint32_t gt_mask[kUnroll];
+                uint32_t k8[kUnroll][8];
+                int my_cnt = 0;
+#pragma unroll
+                for (int u = 0; u < kUnroll; ++u) {
+                    const int64_t v = v0 + (int64_t) t * kUnroll + u;
+                    uint32_t gm = 0u;
+                    if (v < nb_v8) {
+                        const uint4 raw = *reinterpret_cast<const uint4*>(sc + v * 8);
+                        const uint16_t h8[8] = {
+                            (uint16_t)(raw.x & 0xFFFFu), (uint16_t)(raw.x >> 16),
+                            (uint16_t)(raw.y & 0xFFFFu), (uint16_t)(raw.y >> 16),
+                            (uint16_t)(raw.z & 0xFFFFu), (uint16_t)(raw.z >> 16),
+                            (uint16_t)(raw.w & 0xFFFFu), (uint16_t)(raw.w >> 16),
+                        };
+                        int eq_c = 0;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const uint32_t kj = order_key_bf16_hip(h8[j]);
+                            k8[u][j] = kj;
+                            if (kj > lb) gm |= (1u << j);
+                            else if (kj == lb) ++eq_c;
+                        }
+                        my_eq_cells += eq_c * R;
+                    }
+                    gt_mask[u] = gm;
+                    my_cnt += __popc(gm);
+                }
+                int step_tot = 0;
+                const int off = ts_block_scan_hip(my_cnt, s_w, step_tot);
+                if (my_cnt > 0) {
+                    int pos = base + off;
+                    my_gt_cells += my_cnt * R;
+#pragma unroll
+                    for (int u = 0; u < kUnroll; ++u) {
+                        const uint32_t gm = gt_mask[u];
+                        if (gm != 0u) {
+                            const int64_t b0 = (v0 + (int64_t) t * kUnroll + u) * 8;
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                if (gm & (1u << j)) {
+                                    if (pos < TS_HIP_CAP) {
+                                        s_key[pos] = (KeyT) k8[u][j];
+                                        s_idx[pos] = (int32_t) (b0 + j);
+                                    }
+                                    ++pos;
+                                }
+                            }
+                        }
+                    }
+                }
+                base += step_tot;
+            }
+            tail_start = nb_v8 * 8;
+        }
+    }
+    // Scalar full-block + partial tail loop (order-preserving, zero atomics).
+    for (int64_t b0 = tail_start; b0 < nb; b0 += TK_T) {
+        const int64_t b = b0 + t;
+        int w = 0;
+        uint32_t k = 0u;
+        bool gt = false;
+        if (b < nb) {
+            w = (b < b1_full) ? R : weight(b); // constant-weight hoist for b < n_bid
+            if (w > 0) {
+                k = load_key(b);
+                if (k > lb) gt = true;
+                else if (k == lb) my_eq_cells += w;
+            }
+        }
+        int step_tot = 0;
+        const int off = ts_block_scan_hip(gt ? 1 : 0, s_w, step_tot);
+        if (gt) {
+            const int pos = base + off;
+            if (pos < TS_HIP_CAP) { s_key[pos] = (KeyT) k; s_idx[pos] = (int32_t) b; }
+            my_gt_cells += w;
+        }
+        base += step_tot;
+    }
+
+    const int tot_gt = ts_block_reduce_sum_hip(my_gt_cells, s_w);
+    const int tot_eq = ts_block_reduce_sum_hip(my_eq_cells, s_w);
+    int n = base;
+    if (n > TS_HIP_CAP || tot_gt + tot_eq < width) {
+        if (t == 0 && qi < TS_MAXQ) g_tk_fail[qi] = 1;
+        return;
+    }
+    if (t == 0 && qi < TS_MAXQ) g_tk_fail[qi] = 0;
+
+    uint32_t thr = 0u;
+    int eq_budget = 0;
+    const bool need_sort = (tot_gt < width);
+    if (need_sort) {
+        // Rare tie-overflow path (e.g. lb == 0.0f ReLU ties): append lowest-index k == lb blocks.
+        thr = lb;
+        eq_budget = (int) (width - tot_gt);
+        int need_cells = eq_budget;
+        for (int64_t b0 = 0; b0 < nb && need_cells > 0; b0 += TK_T) {
+            const int64_t b = b0 + t;
+            int w = 0;
+            bool is_eq = false;
+            if (b < nb) {
+                w = (b < b1_full) ? R : weight(b);
+                if (w > 0 && load_key(b) == lb) is_eq = true;
+            }
+            int step_tot = 0;
+            const int off = ts_block_scan_hip(is_eq ? 1 : 0, s_w, step_tot);
+            if (is_eq) {
+                const int pos = n + off;
+                if (pos < TS_HIP_CAP) { s_key[pos] = (KeyT) lb; s_idx[pos] = (int32_t) b; }
+            }
+            n += step_tot;
+            need_cells -= ts_block_reduce_sum_hip(is_eq ? w : 0, s_w);
+        }
+        if (n > TS_HIP_CAP) {
+            if (t == 0 && qi < TS_MAXQ) g_tk_fail[qi] = 1;
+            return;
+        }
+    } else {
+        // Common path (tot_gt >= width): s_idx[0..n-1] is ALREADY strictly ascending!
+        prefix = 0u;
+        int above = 0;
+        for (int shift = kShiftStart; shift >= 0; shift -= 8) {
+            for (int i = t; i < kHistBanks * 256; i += TK_T) hist[i >> 8][i & 255] = 0;
+            STRATA_HIP_LDS_BARRIER();
+            const uint32_t hi_mask = (shift == kShiftStart) ? 0u : (0xffffffffu << (shift + 8));
+            for (int i = t; i < n; i += TK_T) {
+                const uint32_t k = (uint32_t) s_key[i];
+                if ((k & hi_mask) == (prefix & hi_mask))
+                    atomicAdd(&hist[bank][(k >> shift) & 255], weight(s_idx[i]));
+            }
+            STRATA_HIP_LDS_BARRIER();
+            if (t == 0) {
+                int cum = above, d = 255;
+                for (; d > 0; --d) {
+                    int hsum = 0;
+                    #pragma unroll
+                    for (int bk = 0; bk < kHistBanks; ++bk) hsum += hist[bk][d];
+                    if (cum + hsum >= width) break;
+                    cum += hsum;
+                }
+                s_digit = d;
+                s_above = cum;
+            }
+            STRATA_HIP_LDS_BARRIER();
+            prefix |= (uint32_t) s_digit << shift;
+            above = s_above;
+            STRATA_HIP_LDS_BARRIER();
+        }
+        thr = prefix;
+        eq_budget = (int) (width - above);
+    }
+
+    // 3. Only sort in the rare need_sort == true (tot_gt < width) tie-overflow path.
+    if (need_sort) {
+        int n2 = 1;
+        while (n2 < n) n2 <<= 1;
+        for (int i = n + t; i < n2; i += TK_T) { s_idx[i] = 0x7fffffff; s_key[i] = (KeyT) 0u; }
+        STRATA_HIP_LDS_BARRIER();
+        const int lane = t & 31;
+        // Phase A: in-register Wave32 bitonic sort for kk <= 32
+        for (int b0 = 0; b0 < n2; b0 += TK_T) {
+            const int idx = b0 + t;
+            int my_idx = s_idx[idx];
+            uint32_t my_key = (uint32_t) s_key[idx];
+            for (int kk = 2; kk <= 32; kk <<= 1) {
+                for (int j = kk >> 1; j > 0; j >>= 1) {
+                    const int p_idx = __shfl_xor_sync(kQsaWarpFullMask, my_idx, j);
+                    const uint32_t p_key = __shfl_xor_sync(kQsaWarpFullMask, my_key, j);
+                    const bool hi = (lane & j) != 0;
+                    const bool up = (idx & kk) == 0;
+                    if (my_idx != p_idx && ((my_idx > p_idx) == (up ^ hi))) {
+                        my_idx = p_idx;
+                        my_key = p_key;
+                    }
+                }
+            }
+            s_idx[idx] = my_idx;
+            s_key[idx] = (KeyT) my_key;
+        }
+        STRATA_HIP_LDS_BARRIER();
+        // Phase B: hybrid LDS (j >= 32) + in-register Wave32 (j < 32)
+        for (int kk = 64; kk <= n2; kk <<= 1) {
+            for (int j = kk >> 1; j >= 32; j >>= 1) {
+                for (int i = t; i < n2; i += TK_T) {
+                    const int p = i ^ j;
+                    if (p > i) {
+                        const bool up = (i & kk) == 0;
+                        const int a = s_idx[i], b = s_idx[p];
+                        if ((a > b) == up) {
+                            s_idx[i] = b; s_idx[p] = a;
+                            const KeyT ka = s_key[i]; s_key[i] = s_key[p]; s_key[p] = ka;
+                        }
+                    }
+                }
+                STRATA_HIP_LDS_BARRIER();
+            }
+            for (int b0 = 0; b0 < n2; b0 += TK_T) {
+                const int idx = b0 + t;
+                int my_idx = s_idx[idx];
+                uint32_t my_key = (uint32_t) s_key[idx];
+                for (int j = 16; j > 0; j >>= 1) {
+                    const int p_idx = __shfl_xor_sync(kQsaWarpFullMask, my_idx, j);
+                    const uint32_t p_key = __shfl_xor_sync(kQsaWarpFullMask, my_key, j);
+                    const bool hi = (lane & j) != 0;
+                    const bool up = (idx & kk) == 0;
+                    if (my_idx != p_idx && ((my_idx > p_idx) == (up ^ hi))) {
+                        my_idx = p_idx;
+                        my_key = p_key;
+                    }
+                }
+                s_idx[idx] = my_idx;
+                s_key[idx] = (KeyT) my_key;
+            }
+            STRATA_HIP_LDS_BARRIER();
+        }
+    }
+
+    // 4. Emit selected cell IDs in strict ascending block order.
+    constexpr int PER = TS_HIP_CAP / TK_T;
+    const int per_n = (n + TK_T - 1) / TK_T;
+    const int i0 = t * per_n;
+    int eqc[PER], gtc[PER];
+    int my_eq = 0;
+    for (int r = 0; r < per_n; ++r) {
+        const int i = i0 + r;
+        const int w = (i < n) ? weight(s_idx[i]) : 0;
+        const uint32_t k = (uint32_t) s_key[(i < n) ? i : 0];
+        gtc[r] = (i < n && k > thr) ? w : 0;
+        eqc[r] = (i < n && k == thr) ? w : 0;
+        my_eq += eqc[r];
+    }
+    int dummy_tot = 0;
+    int eq_before = ts_block_scan_hip(my_eq, s_w, dummy_tot);
+    int sel[PER], my_sel = 0;
+    for (int r = 0; r < per_n; ++r) {
+        const int left = eq_budget - eq_before;
+        const int take = (left < 0) ? 0 : ((left > eqc[r]) ? eqc[r] : left);
+        sel[r] = gtc[r] + take;
+        my_sel += sel[r];
+        eq_before += eqc[r];
+    }
+    int pos = ts_block_scan_hip(my_sel, s_w, dummy_tot);
+    for (int r = 0; r < per_n; ++r) {
+        const int i = i0 + r;
+        if (sel[r] > 0) {
+            const int64_t b = s_idx[i];
+            for (int c = 0; c < sel[r]; ++c) out[pos + c] = (int32_t) (b * R + c);
+        }
+        pos += sel[r];
+    }
+}
+
+inline bool hip_topk_sample_on() {
+    static const bool on = env_is_1("STRATA_HIP_TOPK_SAMPLE"); // default 0 (Delta-KLD = 0.0 parity)
+    return on;
+}
+
+#endif // defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)

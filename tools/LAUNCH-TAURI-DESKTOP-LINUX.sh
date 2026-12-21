@@ -5,11 +5,15 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# shellcheck source=tools/lib/rx7800xt_gpu.sh
-source "${REPO_ROOT}/tools/lib/rx7800xt_gpu.sh"
+RX7800XT_GPU_LIB="${REPO_ROOT}/tools/lib/rx7800xt_gpu.sh"
+if [[ -f "${RX7800XT_GPU_LIB}" ]]; then
+  # shellcheck source=tools/lib/rx7800xt_gpu.sh
+  source "${RX7800XT_GPU_LIB}"
+fi
 RELEASE_DIR="${REPO_ROOT}/app/desktop/src-tauri/target/release"
 APP_BIN="${STRATA_DESKTOP_BIN:-}"
 DRY_RUN=0
+PRINT_ENV=0
 BROWSER_MODE=0
 HIP_GRAPH="${STRATA_HIP_GRAPH:-1}"
 PASS_ARGS=()
@@ -18,6 +22,9 @@ for arg in "$@"; do
   case "${arg}" in
     --dry-run)
       DRY_RUN=1
+      ;;
+    --print-env)
+      PRINT_ENV=1
       ;;
     --hip-graph)
       HIP_GRAPH=1
@@ -41,6 +48,15 @@ unset HSA_OVERRIDE_GFX_VERSION || true
 unset STRATA_DRIVE_TEMP || true
 unset PAL_DISABLE_SDMA || true
 
+# Prepend /opt/rocm/bin to PATH when present and not already listed (GUI .desktop entries often omit it).
+ROCM_BIN_DIR="/opt/rocm/bin"
+if [[ -d "${ROCM_BIN_DIR}" ]]; then
+  case ":${PATH:-}:" in
+    *":${ROCM_BIN_DIR}:"*) ;;
+    *) export PATH="${ROCM_BIN_DIR}${PATH:+:${PATH}}" ;;
+  esac
+fi
+
 # Prefer the RX 7800 XT on a mixed AMD/NVIDIA desktop. An explicit
 # alternative backend is still supported; only an explicit AMD UUID
 # makes an unresolved selection fatal for this general desktop launcher.
@@ -50,10 +66,15 @@ case "${backend,,}" in
   *) WANT_RX7800XT=0 ;;
 esac
 if [[ "$WANT_RX7800XT" == 1 || -n "${STRATA_RX7800XT_GPU_UUID:-}" ]]; then
-  if strata_rx7800xt_discover; then
-    strata_rx7800xt_apply
+  if declare -F strata_rx7800xt_discover >/dev/null 2>&1; then
+    if strata_rx7800xt_discover; then
+      strata_rx7800xt_apply
+    elif [[ -n "${STRATA_RX7800XT_GPU_UUID:-}" ]]; then
+      printf '[strata-desktop-launch] Error: %s\n' "$STRATA_RX7800XT_PIN_ERROR" >&2
+      exit 1
+    fi
   elif [[ -n "${STRATA_RX7800XT_GPU_UUID:-}" ]]; then
-    printf '[strata-desktop-launch] Error: %s\n' "$STRATA_RX7800XT_PIN_ERROR" >&2
+    printf '[strata-desktop-launch] Error: missing %s required for STRATA_RX7800XT_GPU_UUID pinning.\n' "${RX7800XT_GPU_LIB}" >&2
     exit 1
   fi
 fi
@@ -115,12 +136,23 @@ export STRATA_HIPBLASLT_TABLE="${STRATA_HIPBLASLT_TABLE:-on}"
 export STRATA_HIPBLASLT_WORKSPACE_GROWTH="${STRATA_HIPBLASLT_WORKSPACE_GROWTH:-1}"
 export HIP_FORCE_DEV_KERNARG="${HIP_FORCE_DEV_KERNARG:-1}"
 export HSA_NO_SCRATCH_RECLAIM="${HSA_NO_SCRATCH_RECLAIM:-1}"
-export STRATA_HC_Q8="0"
-export STRATA_KV_FP8="0"
-export STRATA_HIP_VMM="0"
+export STRATA_KV_FP8=0
+export STRATA_NO_ARENA_THP="${STRATA_NO_ARENA_THP:-1}"
+export STRATA_RX7800XT_AUTO_OPT="${STRATA_RX7800XT_AUTO_OPT:-1}"
+export STRATA_HC_Q8="${STRATA_HC_Q8:-0}"
+export STRATA_HIP_VMM="${STRATA_HIP_VMM:-0}"
 export STRATA_PREFILL_CPU_SHARE="${STRATA_PREFILL_CPU_SHARE:-0}"
 export STRATA_ARENA_RAM_FALLBACK="${STRATA_ARENA_RAM_FALLBACK:-0}"
 export STRATA_SSD_KEEPALIVE="${STRATA_SSD_KEEPALIVE:-0}"
+
+# Auto-export STRATA_MODELS_DIR when unset and standard model mount exists.
+if [[ -z "${STRATA_MODELS_DIR:-}" ]]; then
+  if [[ -d "/mnt/k-drive/Models" ]]; then
+    export STRATA_MODELS_DIR="/mnt/k-drive/Models"
+  elif [[ -d "/mnt/k-drive" ]]; then
+    export STRATA_MODELS_DIR="/mnt/k-drive"
+  fi
+fi
 
 # Verified dKLD=0.0 Wave S/T/U/X/AA gfx1101 prefill & decode speed flags
 export STRATA_WMMA_SPLITK_HINTS="${STRATA_WMMA_SPLITK_HINTS:-1}"
@@ -199,24 +231,45 @@ if [[ "${STRATA_FORCE_CPU_WEBKIT:-0}" == "1" ]]; then
   export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
 fi
 
+print_resolved_env() {
+  echo "APP_BIN=${APP_BIN:-<not-built-yet>}"
+  echo "STRATA_ENGINE_BACKEND=${STRATA_ENGINE_BACKEND:-<auto>}"
+  echo "ROCR_VISIBLE_DEVICES=${ROCR_VISIBLE_DEVICES:-<unset>}"
+  echo "HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-<unset>}"
+  echo "STRATA_OS_PROFILE=${STRATA_OS_PROFILE}"
+  echo "STRATA_HIP_SAFE_CAP_MIB=${STRATA_HIP_SAFE_CAP_MIB}"
+  echo "STRATA_VRAM_CAP_MIB=${STRATA_VRAM_CAP_MIB}"
+  echo "STRATA_HIP_GRAPH=${STRATA_HIP_GRAPH}"
+  echo "STRATA_HIPBLASLT_TABLE=${STRATA_HIPBLASLT_TABLE}"
+  echo "STRATA_HIPBLASLT_WORKSPACE_GROWTH=${STRATA_HIPBLASLT_WORKSPACE_GROWTH}"
+  echo "STRATA_HIPBLASLT_TUNING=${STRATA_HIPBLASLT_TUNING:-<unset>}"
+  echo "HIP_FORCE_DEV_KERNARG=${HIP_FORCE_DEV_KERNARG}"
+  echo "HSA_NO_SCRATCH_RECLAIM=${HSA_NO_SCRATCH_RECLAIM}"
+  echo "STRATA_KV_FP8=${STRATA_KV_FP8}"
+  echo "STRATA_NO_ARENA_THP=${STRATA_NO_ARENA_THP}"
+  echo "STRATA_RX7800XT_AUTO_OPT=${STRATA_RX7800XT_AUTO_OPT}"
+  echo "STRATA_HC_Q8=${STRATA_HC_Q8}"
+  echo "STRATA_HIP_VMM=${STRATA_HIP_VMM}"
+  echo "STRATA_PREFILL_CPU_SHARE=${STRATA_PREFILL_CPU_SHARE}"
+  echo "STRATA_ARENA_RAM_FALLBACK=${STRATA_ARENA_RAM_FALLBACK}"
+  echo "STRATA_SSD_KEEPALIVE=${STRATA_SSD_KEEPALIVE}"
+  echo "STRATA_MODELS_DIR=${STRATA_MODELS_DIR:-<unset>}"
+  echo "WEBKIT_DISABLE_DMABUF_RENDERER=${WEBKIT_DISABLE_DMABUF_RENDERER}"
+  echo "STRATA_FORCE_CPU_WEBKIT=${STRATA_FORCE_CPU_WEBKIT:-0}"
+  echo "STRATA_NODE_BIN=${STRATA_NODE_BIN:-<bundled>}"
+  echo "PATH=${PATH:-<unset>}"
+  echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-<unset>}"
+}
+
+if [[ "${PRINT_ENV}" == "1" ]]; then
+  echo "[strata-desktop-launch] PRINT_ENV=1"
+  print_resolved_env | sed 's/^/  /'
+  exit 0
+fi
+
 if [[ "${DRY_RUN}" == "1" ]]; then
   echo "[strata-desktop-launch] DRY_RUN=1"
-  echo "  APP_BIN=${APP_BIN:-<not-built-yet>}"
-  echo "  STRATA_ENGINE_BACKEND=${STRATA_ENGINE_BACKEND:-<auto>}"
-  echo "  ROCR_VISIBLE_DEVICES=${ROCR_VISIBLE_DEVICES:-<unset>}"
-  echo "  HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-<unset>}"
-  echo "  STRATA_OS_PROFILE=${STRATA_OS_PROFILE}"
-  echo "  STRATA_HIP_SAFE_CAP_MIB=${STRATA_HIP_SAFE_CAP_MIB}"
-  echo "  STRATA_HIP_GRAPH=${STRATA_HIP_GRAPH}"
-  echo "  STRATA_HIPBLASLT_TABLE=${STRATA_HIPBLASLT_TABLE}"
-  echo "  STRATA_HIPBLASLT_WORKSPACE_GROWTH=${STRATA_HIPBLASLT_WORKSPACE_GROWTH}"
-  echo "  STRATA_HIPBLASLT_TUNING=${STRATA_HIPBLASLT_TUNING:-<unset>}"
-  echo "  HIP_FORCE_DEV_KERNARG=${HIP_FORCE_DEV_KERNARG}"
-  echo "  HSA_NO_SCRATCH_RECLAIM=${HSA_NO_SCRATCH_RECLAIM}"
-  echo "  WEBKIT_DISABLE_DMABUF_RENDERER=${WEBKIT_DISABLE_DMABUF_RENDERER}"
-  echo "  STRATA_FORCE_CPU_WEBKIT=${STRATA_FORCE_CPU_WEBKIT:-0}"
-  echo "  STRATA_NODE_BIN=${STRATA_NODE_BIN:-<bundled>}"
-  echo "  LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-<unset>}"
+  print_resolved_env | sed 's/^/  /'
   exit 0
 fi
 

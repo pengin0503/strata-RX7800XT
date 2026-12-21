@@ -75,7 +75,8 @@ void launch_gemm_wmma_iq3xxs_i8_fused_gate_up_silu(
     const uint8_t* d_w_gate, const uint8_t* d_w_up,
     const int8_t* d_xq8, const float* d_xscale,
     float* d_out_f32, uint16_t* d_out_f16,
-    int M, int N, int K, hipStream_t stream);
+    int M, int N, int K, hipStream_t stream,
+    int8_t* d_out_q8 = nullptr, float* d_out_scale = nullptr);
 
 void launch_gemm_wmma_iq3xxs_i8(
     const uint8_t* d_w, const int8_t* d_xq8, const float* d_xscale,
@@ -183,6 +184,31 @@ void launch_post_norm_res_next_norm_batched_f16(
     const float* d_w_next,
     float* d_norm_f32,     // optional (may be nullptr)
     uint16_t* d_norm_f16,
+    int M, int H,
+    float eps_post,
+    float eps_next,
+    hipStream_t stream);
+
+void launch_rmsnorm_batched_f16_i8(
+    const float* d_in_f32,
+    const float* d_w_f32,
+    float* d_out_f32,
+    uint16_t* d_out_f16,
+    int8_t* d_out_q8,
+    float* d_out_scale,
+    int M, int H,
+    float eps,
+    hipStream_t stream);
+
+void launch_post_norm_res_next_norm_batched_f16_i8(
+    float* d_res_f32,
+    const float* d_sub_f32,
+    const float* d_w_post,
+    const float* d_w_next,
+    float* d_norm_f32,
+    uint16_t* d_norm_f16,
+    int8_t* d_norm_q8,
+    float* d_norm_scale,
     int M, int H,
     float eps_post,
     float eps_next,

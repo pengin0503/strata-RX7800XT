@@ -542,4 +542,128 @@ struct GlimmerRuntimeAuditResult {
   };
 }
 
+
+// ============================================================================
+// Wave s11p41: IQ3_XXS INT8-WMMA Verify Policy & Single-Line Flip Switch
+// ============================================================================
+// Keep kDefaultEnableIq3I8Wmma = false until full RX 7800 XT KLD + Needle 3/3
+// quality gate passes (tools/rx7800xt_glimmer_i8_quality_gate.py). Flipping
+// this single constant to true promotes IQ3_XXS INT8-WMMA verify to default-ON
+// without changing any call site or env override semantics.
+inline constexpr bool kDefaultEnableIq3I8Wmma = false;
+inline constexpr const char* kIq3I8WmmaEnvVar = "STRATA_GLIMMER_IQ3_I8_WMMA";
+
+enum class Iq3I8WmmaMode : uint8_t {
+  kOff = 0,
+  kOn = 1,
+  kAuto = 2,
+};
+
+[[nodiscard]] constexpr const char* iq3_i8_wmma_mode_name(Iq3I8WmmaMode m) noexcept {
+  switch (m) {
+    case Iq3I8WmmaMode::kOff:  return "off";
+    case Iq3I8WmmaMode::kOn:   return "on";
+    case Iq3I8WmmaMode::kAuto: return "auto";
+  }
+  return "off";
+}
+
+[[nodiscard]] inline Iq3I8WmmaMode parse_iq3_i8_wmma_mode(
+    const char* env_val,
+    bool default_enabled = kDefaultEnableIq3I8Wmma) noexcept {
+  if (env_val == nullptr || env_val[0] == '\0') {
+    return default_enabled ? Iq3I8WmmaMode::kAuto : Iq3I8WmmaMode::kOff;
+  }
+  std::string_view sv(env_val);
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+  if (sv.empty()) {
+    return default_enabled ? Iq3I8WmmaMode::kAuto : Iq3I8WmmaMode::kOff;
+  }
+  auto eq_ci = [&](std::string_view lit) noexcept {
+    if (sv.size() != lit.size()) return false;
+    for (size_t i = 0; i < sv.size(); ++i) {
+      char c = sv[i];
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      if (c != lit[i]) return false;
+    }
+    return true;
+  };
+  if (sv == "0" || eq_ci("off") || eq_ci("false") || eq_ci("no") || eq_ci("disable")) {
+    return Iq3I8WmmaMode::kOff;
+  }
+  if (sv == "1" || eq_ci("on") || eq_ci("true") || eq_ci("yes") || eq_ci("enable")) {
+    return Iq3I8WmmaMode::kOn;
+  }
+  if (eq_ci("auto")) {
+    return Iq3I8WmmaMode::kAuto;
+  }
+  return default_enabled ? Iq3I8WmmaMode::kAuto : Iq3I8WmmaMode::kOff;
+}
+
+struct Iq3I8WmmaRuntimeContext {
+  bool repacked16 = false;
+  bool use_sudot4_m16 = false;
+  bool i8_buffers_ready = false;
+  bool is_verify_batch = false;  // (logits_all || !compute_last_logit)
+  int batch_m = 0;
+};
+
+struct Iq3I8WmmaPolicy {
+  Iq3I8WmmaMode mode = Iq3I8WmmaMode::kOff;
+  bool default_enabled = kDefaultEnableIq3I8Wmma;
+  bool requested = false;
+  bool active = false;
+  const char* reason = "disabled_by_default";
+};
+
+[[nodiscard]] inline Iq3I8WmmaPolicy resolve_iq3_i8_wmma_policy(
+    Iq3I8WmmaMode mode,
+    const Iq3I8WmmaRuntimeContext& ctx,
+    bool default_enabled = kDefaultEnableIq3I8Wmma) noexcept {
+  Iq3I8WmmaPolicy p{};
+  p.mode = mode;
+  p.default_enabled = default_enabled;
+  p.requested = (mode == Iq3I8WmmaMode::kOn) ||
+                (mode == Iq3I8WmmaMode::kAuto && default_enabled);
+  if (mode == Iq3I8WmmaMode::kOff) {
+    p.active = false;
+    p.reason = default_enabled ? "explicit_env_off" : "disabled_by_default";
+    return p;
+  }
+  if (mode == Iq3I8WmmaMode::kAuto && !default_enabled) {
+    p.active = false;
+    p.reason = "auto_default_off";
+    return p;
+  }
+  if (ctx.use_sudot4_m16) {
+    p.active = false;
+    p.reason = "superseded_by_sudot4_m16";
+    return p;
+  }
+  if (!ctx.repacked16) {
+    p.active = false;
+    p.reason = "requires_repacked16";
+    return p;
+  }
+  if (!ctx.i8_buffers_ready) {
+    p.active = false;
+    p.reason = "i8_buffers_not_ready";
+    return p;
+  }
+  if (ctx.batch_m <= 0 || ctx.batch_m > 16) {
+    p.active = false;
+    p.reason = "batch_m_out_of_range";
+    return p;
+  }
+  if (!ctx.is_verify_batch) {
+    p.active = false;
+    p.reason = "not_verify_batch";
+    return p;
+  }
+  p.active = true;
+  p.reason = (mode == Iq3I8WmmaMode::kOn) ? "active_explicit_on" : "active_auto_default";
+  return p;
+}
+
 }  // namespace strata::glimmer::guard

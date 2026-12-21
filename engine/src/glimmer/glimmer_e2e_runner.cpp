@@ -7,6 +7,7 @@
 #include "glimmer_serve_prefix_reuse.hpp"
 #include "glimmer_serve_sse_utils.hpp"
 #include "glimmer_config.hpp"
+#include "glimmer_rx7800xt_guard.hpp"
 #include "glimmer_quant_dequant.hpp"
 #include "glimmer_tokenizer.hpp"
 #include "hip/glimmer_dflash2_gfx1101.hpp"
@@ -647,8 +648,30 @@ class GlimmerE2EGpuRunner {
     use_lora_shared_x_ = env_default_off("STRATA_GLIMMER_LORA_SHARED_X");
     use_lora_packed_ = env_default_off("STRATA_GLIMMER_LORA_PACKED");
     use_df2_draft_fuse_ = env_default_off("STRATA_GLIMMER_DF2_DRAFT_FUSE");
-    use_iq3_i8_wmma_ = env_default_off("STRATA_GLIMMER_IQ3_I8_WMMA");
+    iq3_i8_wmma_mode_ = strata::glimmer::guard::parse_iq3_i8_wmma_mode(
+        std::getenv(strata::glimmer::guard::kIq3I8WmmaEnvVar),
+        strata::glimmer::guard::kDefaultEnableIq3I8Wmma);
+    use_iq3_i8_wmma_ =
+        (iq3_i8_wmma_mode_ == strata::glimmer::guard::Iq3I8WmmaMode::kOn) ||
+        (iq3_i8_wmma_mode_ == strata::glimmer::guard::Iq3I8WmmaMode::kAuto &&
+         strata::glimmer::guard::kDefaultEnableIq3I8Wmma);
     if (use_iq3_i8_wmma_) df2_hip::init_iq3_signed_grid();
+    {
+      const char* dlp = std::getenv("STRATA_GLIMMER_DUMP_LOGITS_PATH");
+      if (dlp != nullptr && dlp[0] != '\0') {
+        dump_logits_path_ = dlp;
+        const char* dlr = std::getenv("STRATA_GLIMMER_DUMP_LOGITS_MAX_ROUNDS");
+        const int mr = (dlr != nullptr && dlr[0] != '\0') ? std::atoi(dlr) : 1;
+        dump_logits_max_rounds_ = std::max(1, mr);
+        dump_logits_rounds_done_ = 0;
+        dump_logits_rows_written_ = 0;
+      } else {
+        dump_logits_path_.clear();
+        dump_logits_max_rounds_ = 0;
+        dump_logits_rounds_done_ = 0;
+        dump_logits_rows_written_ = 0;
+      }
+    }
     prefix_cache_.swa_window = static_cast<int>(cfg_.swa_window);
     prefix_cache_.has_q8_global_kv = use_q8_global_kv_;
     prefix_cache_.invalidate(lora_epoch_);
@@ -1505,7 +1528,9 @@ class GlimmerE2EGpuRunner {
     if (use_iq3_i8_wmma_) {
       const size_t max_k = std::max(H, I);
       if (!af(d_bq8_i8_, M * max_k) ||
-          !af(d_bq8_scale_, M * (max_k / 32ULL))) {
+          !af(d_bq8_scale_, M * (max_k / 32ULL)) ||
+          !af(d_bffn_q8_i8_, M * I) ||
+          !af(d_bffn_q8_scale_, M * (I / 32ULL))) {
         free_batched_scratch();
         return false;
       }
@@ -1562,6 +1587,7 @@ class GlimmerE2EGpuRunner {
     fp(d_blogits_); fp(d_bargmax_); fp(d_blm_part_v_); fp(d_blm_part_i_);
     fp(d_blora_tmp_); fp(d_btaps_f16_); fp(d_bxq8_);
     fp(d_bq8_i8_); fp(d_bq8_scale_);
+    fp(d_bffn_q8_i8_); fp(d_bffn_q8_scale_);
     fp(d_tree_depth_); fp(d_tree_masks_); fp(d_accepted_nodes_);
     fp(d_btaps_compact_f16_); fp(d_tree_kv_slab_);
     blora_tmp_cap_floats_ = 0;
@@ -1671,7 +1697,8 @@ class GlimmerE2EGpuRunner {
                                     bool run_embed = true,
                                     bool stop_after_tap50 = false,
                                     bool skip_tap_at_begin = false,
-                                    bool use_tree = false) {
+                                    bool use_tree = false,
+                                    bool dump_full_logits = false) {
     const int H = static_cast<int>(cfg_.hidden_size);
     const int Q = static_cast<int>(cfg_.num_q_heads * cfg_.head_dim);
     const int KV = static_cast<int>(cfg_.num_kv_heads * cfg_.head_dim);
@@ -1720,22 +1747,40 @@ class GlimmerE2EGpuRunner {
         return false;
       }();
 
-      if (l == 0) {
-        df2_hip::launch_rmsnorm_batched_f16(d_bx_, lw.attn_norm, has_loras ? d_bnorm_ : nullptr,
-                                            d_bnorm_f16_, M, H, GlimmerConfig::kPreNormEps, stream_);
-      }
-
       static const bool s_sudot4_m16_env = (std::getenv("STRATA_GLIMMER_M16_SUDOT4") != nullptr);
       const bool use_sudot4_m16 = (M <= 16) && s_sudot4_m16_env;
+      const auto iq3_i8_policy = strata::glimmer::guard::resolve_iq3_i8_wmma_policy(
+          iq3_i8_wmma_mode_,
+          strata::glimmer::guard::Iq3I8WmmaRuntimeContext{
+              repacked16_,
+              use_sudot4_m16,
+              (d_bq8_i8_ != nullptr && d_bq8_scale_ != nullptr &&
+               d_bffn_q8_i8_ != nullptr && d_bffn_q8_scale_ != nullptr),
+              (logits_all || !compute_last_logit),
+              M,
+          },
+          strata::glimmer::guard::kDefaultEnableIq3I8Wmma);
+      const bool use_iq3_i8 = iq3_i8_policy.active;
+
+      if (l == 0) {
+        if (use_iq3_i8) {
+          df2_hip::launch_rmsnorm_batched_f16_i8(
+              d_bx_, lw.attn_norm, has_loras ? d_bnorm_ : nullptr,
+              d_bnorm_f16_, d_bq8_i8_, d_bq8_scale_,
+              M, H, GlimmerConfig::kPreNormEps, stream_);
+        } else {
+          df2_hip::launch_rmsnorm_batched_f16(d_bx_, lw.attn_norm, has_loras ? d_bnorm_ : nullptr,
+                                              d_bnorm_f16_, M, H, GlimmerConfig::kPreNormEps, stream_);
+        }
+      }
+
       if (use_sudot4_m16) {
         df2_hip::launch_quantize_f16_to_q8_1_batched(d_bnorm_f16_, d_bxq8_, M, H, stream_);
         df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_q, d_bxq8_, d_bq_, M, Q, H, stream_);
         df2_hip::launch_gemm_wmma_q8_0_kv_pair(lw.w_k, lw.w_v, d_bnorm_f16_, d_bk_, d_bv_, M, KV, H, stream_);
         df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_gate, d_bxq8_, d_bgate_, M, Q, H, stream_);
       } else {
-        if (use_iq3_i8_wmma_ && M <= 16 && repacked16_ && (logits_all || !compute_last_logit)) {
-          df2_hip::launch_quantize_f16_to_i8_packed(
-              d_bnorm_f16_, d_bq8_i8_, d_bq8_scale_, M, H, stream_);
+        if (use_iq3_i8) {
           df2_hip::launch_gemm_wmma_iq3xxs_i8_pair(
               lw.w_q, lw.w_gate, d_bq8_i8_, d_bq8_scale_,
               d_bq_, d_bgate_, M, Q, H, stream_);
@@ -1808,7 +1853,7 @@ class GlimmerE2EGpuRunner {
         }
       }
 
-      if (use_iq3_i8_wmma_ && M <= 16 && repacked16_ && (logits_all || !compute_last_logit)) {
+      if (use_iq3_i8) {
         df2_hip::launch_quantize_f16_to_i8_packed(
             d_battn_f16_, d_bq8_i8_, d_bq8_scale_, M, Q, stream_);
         df2_hip::launch_gemm_wmma_iq3xxs_i8(
@@ -1821,10 +1866,18 @@ class GlimmerE2EGpuRunner {
       }
       if (has_loras) apply_loras_batched(l, 4, d_battn_f32_, d_bproj_, M, Q, H);
 
-      df2_hip::launch_post_norm_res_next_norm_batched_f16(
-          d_bx_, d_bproj_, lw.post_attn_norm, lw.ffn_norm,
-          has_loras ? d_bnorm_ : nullptr, d_bnorm_f16_,
-          M, H, GlimmerConfig::kPostNormEps, GlimmerConfig::kPreNormEps, stream_);
+      if (use_iq3_i8 && !has_ffn_gu_lora) {
+        df2_hip::launch_post_norm_res_next_norm_batched_f16_i8(
+            d_bx_, d_bproj_, lw.post_attn_norm, lw.ffn_norm,
+            has_loras ? d_bnorm_ : nullptr, nullptr,
+            d_bq8_i8_, d_bq8_scale_,
+            M, H, GlimmerConfig::kPostNormEps, GlimmerConfig::kPreNormEps, stream_);
+      } else {
+        df2_hip::launch_post_norm_res_next_norm_batched_f16(
+            d_bx_, d_bproj_, lw.post_attn_norm, lw.ffn_norm,
+            has_loras ? d_bnorm_ : nullptr, d_bnorm_f16_,
+            M, H, GlimmerConfig::kPostNormEps, GlimmerConfig::kPreNormEps, stream_);
+      }
 
       if (use_sudot4_m16) {
         df2_hip::launch_quantize_f16_to_q8_1_batched(d_bnorm_f16_, d_bxq8_, M, H, stream_);
@@ -1859,12 +1912,11 @@ class GlimmerE2EGpuRunner {
         }
         df2_hip::launch_silu_mul_batched_f16(d_bffn_gate_, d_bffn_up_, d_bffn_gate_, d_bffn_f16_, M * I, stream_);
       } else {
-        if (use_iq3_i8_wmma_ && M <= 16 && repacked16_ && (logits_all || !compute_last_logit)) {
-          df2_hip::launch_quantize_f16_to_i8_packed(
-              d_bnorm_f16_, d_bq8_i8_, d_bq8_scale_, M, H, stream_);
+        if (use_iq3_i8) {
           df2_hip::launch_gemm_wmma_iq3xxs_i8_fused_gate_up_silu(
               lw.w_ffn_gate, lw.w_ffn_up, d_bq8_i8_, d_bq8_scale_,
-              has_loras ? d_bffn_gate_ : nullptr, d_bffn_f16_, M, I, H, stream_);
+              has_loras ? d_bffn_gate_ : nullptr, nullptr, M, I, H, stream_,
+              d_bffn_q8_i8_, d_bffn_q8_scale_);
         } else if (use_sudot4_m16) {
           df2_hip::launch_gemm_sudot4_iq3xxs_fused_gu_silu_m16(
               lw.w_ffn_gate, lw.w_ffn_up, d_bxq8_,
@@ -1876,11 +1928,16 @@ class GlimmerE2EGpuRunner {
         }
       }
 
-      if (use_iq3_i8_wmma_ && M <= 16 && repacked16_ && (logits_all || !compute_last_logit)) {
-        df2_hip::launch_quantize_f16_to_i8_packed(
-            d_bffn_f16_, d_bq8_i8_, d_bq8_scale_, M, I, stream_);
-        df2_hip::launch_gemm_wmma_iq3xxs_i8(
-            lw.w_ffn_down, d_bq8_i8_, d_bq8_scale_, d_bproj_, M, H, I, stream_);
+      if (use_iq3_i8) {
+        if (has_ffn_gu_lora) {
+          df2_hip::launch_quantize_f16_to_i8_packed(
+              d_bffn_f16_, d_bq8_i8_, d_bq8_scale_, M, I, stream_);
+          df2_hip::launch_gemm_wmma_iq3xxs_i8(
+              lw.w_ffn_down, d_bq8_i8_, d_bq8_scale_, d_bproj_, M, H, I, stream_);
+        } else {
+          df2_hip::launch_gemm_wmma_iq3xxs_i8(
+              lw.w_ffn_down, d_bffn_q8_i8_, d_bffn_q8_scale_, d_bproj_, M, H, I, stream_);
+        }
       } else if (use_sudot4_m16) {
         df2_hip::launch_quantize_f16_to_q8_1_batched(d_bffn_f16_, d_bxq8_, M, I, stream_);
         df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_ffn_down, d_bxq8_, d_bproj_, M, H, I, stream_);
@@ -1890,10 +1947,18 @@ class GlimmerE2EGpuRunner {
       if (has_loras) apply_loras_batched(l, 7, d_bffn_gate_, d_bproj_, M, I, H);
 
       if (l + 1 < cfg_.num_layers) {
-        df2_hip::launch_post_norm_res_next_norm_batched_f16(
-            d_bx_, d_bproj_, lw.post_ffw_norm, layers_[l + 1].attn_norm,
-            has_loras ? d_bnorm_ : nullptr, d_bnorm_f16_,
-            M, H, GlimmerConfig::kPostNormEps, GlimmerConfig::kPreNormEps, stream_);
+        if (use_iq3_i8) {
+          df2_hip::launch_post_norm_res_next_norm_batched_f16_i8(
+              d_bx_, d_bproj_, lw.post_ffw_norm, layers_[l + 1].attn_norm,
+              has_loras ? d_bnorm_ : nullptr, d_bnorm_f16_,
+              d_bq8_i8_, d_bq8_scale_,
+              M, H, GlimmerConfig::kPostNormEps, GlimmerConfig::kPreNormEps, stream_);
+        } else {
+          df2_hip::launch_post_norm_res_next_norm_batched_f16(
+              d_bx_, d_bproj_, lw.post_ffw_norm, layers_[l + 1].attn_norm,
+              has_loras ? d_bnorm_ : nullptr, d_bnorm_f16_,
+              M, H, GlimmerConfig::kPostNormEps, GlimmerConfig::kPreNormEps, stream_);
+        }
       } else {
         df2_hip::launch_post_norm_add_residual_batched(
             d_bx_, d_bproj_, lw.post_ffw_norm, M, H, GlimmerConfig::kPostNormEps, stream_);
@@ -1903,11 +1968,19 @@ class GlimmerE2EGpuRunner {
     if (logits_all) {
       df2_hip::launch_rmsnorm_batched_f16(d_bx_, d_output_norm_, nullptr, d_bnorm_f16_,
                                           M, H, GlimmerConfig::kPreNormEps, stream_);
-      df2_hip::launch_lmhead_wmma_q4k_argmax(
-          d_lm_head_, d_bnorm_f16_, d_blogits_,
-          d_blm_part_v_, d_blm_part_i_, d_bargmax_,
-          M, V, H, cfg_.output_multiplier, cfg_.final_logit_softcap,
-          stream_, repacked16_);
+      if (dump_full_logits) {
+        df2_hip::launch_gemm_wmma_q4k(
+            d_lm_head_, d_bnorm_f16_, d_blogits_,
+            M, V, H, cfg_.output_multiplier, cfg_.final_logit_softcap,
+            stream_, repacked16_);
+        df2_hip::launch_argmax_batched_f32(d_blogits_, M, V, d_bargmax_, stream_);
+      } else {
+        df2_hip::launch_lmhead_wmma_q4k_argmax(
+            d_lm_head_, d_bnorm_f16_, d_blogits_,
+            d_blm_part_v_, d_blm_part_i_, d_bargmax_,
+            M, V, H, cfg_.output_multiplier, cfg_.final_logit_softcap,
+            stream_, repacked16_);
+      }
     } else if (compute_last_logit) {
       df2_hip::launch_rmsnorm_batched_f16(d_bx_ + static_cast<size_t>(M - 1) * H,
                                           d_output_norm_, nullptr, d_bnorm_f16_,
@@ -1948,7 +2021,9 @@ class GlimmerE2EGpuRunner {
                                  capture_df2_taps && logits_all && (M == 16) &&
                                  (tap50_layer < static_cast<int>(cfg_.num_layers)) &&
                                  stream_ctx_ && ev_tap_ready_ && ev_ctx_done_;
-    const bool can_graph = use_hip_graph_ && capture_df2_taps && logits_all && (M == 16);
+    const bool dump_logits_active = logits_all && !dump_logits_path_.empty() &&
+                                    (dump_logits_rounds_done_ < dump_logits_max_rounds_);
+    const bool can_graph = !dump_logits_active && use_hip_graph_ && capture_df2_taps && logits_all && (M == 16);
 
     if (ctx_inflight_) {
       (void)hipStreamWaitEvent(stream_, ev_ctx_done_, 0);
@@ -2010,7 +2085,8 @@ class GlimmerE2EGpuRunner {
         (void)hipEventRecord(ev_ctx_done_, stream_ctx_);
         ctx_inflight_ = true;
         enqueue_forward_batched_body(16, start_pos, false, true, false, nullptr,
-                                     tap50_layer, -1, false, false, true);
+                                     tap50_layer, -1, false, false, true, false,
+                                     dump_logits_active);
       }
     } else if (can_graph) {
       e2e_hip::StepStateDev st{0, start_pos};
@@ -2035,7 +2111,7 @@ class GlimmerE2EGpuRunner {
       }
     } else {
       enqueue_forward_batched_body(M, start_pos, capture_df2_taps, logits_all, !out_argmax.empty(), nullptr,
-                                   0, -1, true, false, false, use_tree);
+                                   0, -1, true, false, false, use_tree, dump_logits_active);
     }
 
     if (logits_all) {
@@ -2044,6 +2120,26 @@ class GlimmerE2EGpuRunner {
       (void)hipMemcpyAsync(out_argmax.data(), d_bargmax_, copy_m * sizeof(int32_t),
                            hipMemcpyDeviceToHost, stream_);
       (void)hipStreamSynchronize(stream_);
+      if (dump_logits_active) {
+        const size_t V = cfg_.vocab_size;
+        std::vector<float> h_logits(copy_m * V);
+        if (hipMemcpy(h_logits.data(), d_blogits_, h_logits.size() * sizeof(float),
+                      hipMemcpyDeviceToHost) == hipSuccess) {
+          FILE* fp = std::fopen(dump_logits_path_.c_str(),
+                                dump_logits_rows_written_ == 0 ? "wb" : "r+b");
+          if (fp != nullptr) {
+            const int32_t new_rows = dump_logits_rows_written_ + static_cast<int32_t>(copy_m);
+            const int32_t hdr[2] = {static_cast<int32_t>(V), new_rows};
+            std::fseek(fp, 0, SEEK_SET);
+            (void)std::fwrite(hdr, sizeof(int32_t), 2, fp);
+            std::fseek(fp, 0, SEEK_END);
+            (void)std::fwrite(h_logits.data(), sizeof(float), h_logits.size(), fp);
+            std::fclose(fp);
+            dump_logits_rows_written_ = new_rows;
+            ++dump_logits_rounds_done_;
+          }
+        }
+      }
     } else if (!out_argmax.empty()) {
       (void)hipMemcpyAsync(out_argmax.data(), d_bargmax_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
       (void)hipStreamSynchronize(stream_);
@@ -2746,6 +2842,14 @@ class GlimmerE2EGpuRunner {
     return true;
   }
 
+  strata::glimmer::guard::Iq3I8WmmaPolicy iq3_i8_policy_summary() const noexcept {
+    return strata::glimmer::guard::resolve_iq3_i8_wmma_policy(
+        iq3_i8_wmma_mode_,
+        strata::glimmer::guard::Iq3I8WmmaRuntimeContext{
+            repacked16_, false, use_iq3_i8_wmma_, true, 16},
+        strata::glimmer::guard::kDefaultEnableIq3I8Wmma);
+  }
+
   std::string status_json() const {
     size_t free_b = 0, total_b = 0;
     (void)hipMemGetInfo(&free_b, &total_b);
@@ -2771,6 +2875,9 @@ class GlimmerE2EGpuRunner {
         << ",\"lora_shared_x\":" << (use_lora_shared_x_ ? "true" : "false")
         << ",\"lora_packed\":" << (use_lora_packed_ ? "true" : "false")
         << ",\"df2_draft_fuse\":" << (use_df2_draft_fuse_ ? "true" : "false")
+        << ",\"iq3_i8_wmma_mode\":\"" << strata::glimmer::guard::iq3_i8_wmma_mode_name(iq3_i8_wmma_mode_) << "\""
+        << ",\"iq3_i8_wmma_default\":" << (strata::glimmer::guard::kDefaultEnableIq3I8Wmma ? "true" : "false")
+        << ",\"iq3_i8_wmma_active\":" << ((use_iq3_i8_wmma_ && repacked16_) ? "true" : "false")
         << ",\"prefix_reused_tokens\":" << prefix_cache_.total_reused_tokens
         << ",\"prefix_hit_rate\":" << prefix_cache_.prefix_hit_rate()
         << ",\"prefix_token_reuse_rate\":" << prefix_cache_.token_reuse_rate()
@@ -3104,9 +3211,17 @@ class GlimmerE2EGpuRunner {
   bool use_lora_shared_x_ = false;
   bool use_lora_packed_ = false;
   bool use_df2_draft_fuse_ = false;
+  strata::glimmer::guard::Iq3I8WmmaMode iq3_i8_wmma_mode_ =
+      strata::glimmer::guard::Iq3I8WmmaMode::kOff;
   bool use_iq3_i8_wmma_ = false;
   int8_t* d_bq8_i8_ = nullptr;
   float* d_bq8_scale_ = nullptr;
+  int8_t* d_bffn_q8_i8_ = nullptr;
+  float* d_bffn_q8_scale_ = nullptr;
+  std::string dump_logits_path_;
+  int dump_logits_max_rounds_ = 0;
+  int dump_logits_rounds_done_ = 0;
+  int32_t dump_logits_rows_written_ = 0;
   float ze_tree_margin_ = 2.0f;
   uint32_t ze_tree_max_branches_ = 4;
   int32_t* d_tree_depth_ = nullptr;
@@ -3146,6 +3261,11 @@ int run_e2e_gpu_cli(const E2ERunRequest& req) {
     std::cout << "[W7-W11] master=" << (w8_11.master_enabled ? 1 : 0)
               << " active_arms=" << active_arms << "/" << strata::glimmer::w7_hotpath::kW8ToW11HeaderCount
               << " w10_reserve_mib=" << reserve_mib << "\n";
+    const auto i8_pol = runner.iq3_i8_policy_summary();
+    std::cout << "[IQ3_I8_WMMA] mode=" << strata::glimmer::guard::iq3_i8_wmma_mode_name(i8_pol.mode)
+              << " default=" << (i8_pol.default_enabled ? "on" : "off")
+              << " active=" << (i8_pol.active ? 1 : 0)
+              << " reason=" << i8_pol.reason << "\n";
   }
   if (!req.dflash_model_path.empty()) {
     if (!runner.attach_dflash2(req.dflash_model_path, err)) {

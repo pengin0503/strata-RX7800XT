@@ -13799,6 +13799,24 @@ static void test_s11p6_dispatch_flag_invariants() {
 }  // namespace s11p6_tests
 
 
+namespace s11p41_tests {
+void test_iq3_i8_wmma_policy() {
+  using namespace strata::glimmer::guard;
+  static_assert(kDefaultEnableIq3I8Wmma == false);
+  assert(parse_iq3_i8_wmma_mode(nullptr, false) == Iq3I8WmmaMode::kOff);
+  assert(parse_iq3_i8_wmma_mode("1", false) == Iq3I8WmmaMode::kOn);
+  assert(parse_iq3_i8_wmma_mode("auto", false) == Iq3I8WmmaMode::kAuto);
+  assert(parse_iq3_i8_wmma_mode(nullptr, true) == Iq3I8WmmaMode::kAuto);
+  assert(parse_iq3_i8_wmma_mode("0", true) == Iq3I8WmmaMode::kOff);
+  Iq3I8WmmaRuntimeContext ctx{true, false, true, true, 16};
+  assert(!resolve_iq3_i8_wmma_policy(Iq3I8WmmaMode::kOff, ctx, false).active);
+  assert(!resolve_iq3_i8_wmma_policy(Iq3I8WmmaMode::kAuto, ctx, false).active);
+  assert(resolve_iq3_i8_wmma_policy(Iq3I8WmmaMode::kOn, ctx, false).active);
+  assert(resolve_iq3_i8_wmma_policy(Iq3I8WmmaMode::kAuto, ctx, true).active);
+  assert(!resolve_iq3_i8_wmma_policy(Iq3I8WmmaMode::kOff, ctx, true).active);
+}
+}  // namespace s11p41_tests
+
 int main() {
   test_config_and_recipe();
   test_gguf_tensor_classification_and_reader();
@@ -13930,6 +13948,7 @@ int main() {
   s11p6_tests::test_s11p6_lora_f32_wmma_and_shared_x();
   s11p6_tests::test_s11p6_serve_sse_stop_and_timings();
   s11p6_tests::test_s11p6_dispatch_flag_invariants();
+  s11p41_tests::test_iq3_i8_wmma_policy();
   std::cout << "[PASS] All 130 Muse Glimmer 1.5 30B Phase 1-17+S11p4+S11p5+S11p6 C++20+26xASM unit test suites passed!\n";
   return 0;
 }

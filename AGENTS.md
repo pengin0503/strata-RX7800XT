@@ -42,3 +42,5 @@ Never mix OS caps, flags or baselines; follow the [dual-OS rules][os].
 [protocol]: docs/ARCHITECTURE_EXPERIMENT_PROTOCOL.md
 [os]: .agents/rules/dual-os-invariants.md
 [kernels]: .agents/rules/gfx1101-kernels.md
+
+- **OpenCode (`ds`) discipline**: See [docs/OPENCODE_DS_GUIDE.md](docs/OPENCODE_DS_GUIDE.md) (auto-loaded by `opencode.json`) for full-tree `grep` sweeps, post-change VGPR/launch checks, and interrupt-safe `docs/NEXT_ACTION.md` updates.

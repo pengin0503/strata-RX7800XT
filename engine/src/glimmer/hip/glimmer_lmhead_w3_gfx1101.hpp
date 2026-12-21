@@ -403,18 +403,22 @@ lmhead_q4k_fused_softcap_argmax_tile_w3_kernel(
           {
             const half16_t b_own = dequant_q4k_16_u4(q16, d * sc0, dmin * m0, 0);
             const half16_t b_oth = shfl_xor16_half16(b_own);
-            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, is_hi ? b_oth : b_own, acc);
-            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 16);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, is_hi ? b_own : b_oth, acc);
+            const int k0_off = is_hi ? 16 : 0;
+            const int k1_off = is_hi ? 0 : 16;
+            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + k0_off);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc);
+            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + k1_off);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc);
           }
           {
             const half16_t b_own = dequant_q4k_16_u4(q16, d * sc1, dmin * m1, 1);
             const half16_t b_oth = shfl_xor16_half16(b_own);
-            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 32);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, is_hi ? b_oth : b_own, acc);
-            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 48);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, is_hi ? b_own : b_oth, acc);
+            const int k0_off = is_hi ? 16 : 0;
+            const int k1_off = is_hi ? 0 : 16;
+            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 32 + k0_off);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc);
+            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 32 + k1_off);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc);
           }
         }
       } else {
@@ -434,18 +438,22 @@ lmhead_q4k_fused_softcap_argmax_tile_w3_kernel(
           {
             const half16_t b_own = dequant_q4k_16(q32 + is_hi * 16, d * sc0, dmin * m0, 0);
             const half16_t b_oth = shfl_xor16_half16(b_own);
-            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, is_hi ? b_oth : b_own, acc);
-            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 16);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, is_hi ? b_own : b_oth, acc);
+            const int k0_off = is_hi ? 16 : 0;
+            const int k1_off = is_hi ? 0 : 16;
+            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + k0_off);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc);
+            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + k1_off);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc);
           }
           {
             const half16_t b_own = dequant_q4k_16(q32 + is_hi * 16, d * sc1, dmin * m1, 1);
             const half16_t b_oth = shfl_xor16_half16(b_own);
-            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 32);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, is_hi ? b_oth : b_own, acc);
-            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 48);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, is_hi ? b_own : b_oth, acc);
+            const int k0_off = is_hi ? 16 : 0;
+            const int k1_off = is_hi ? 0 : 16;
+            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 32 + k0_off);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc);
+            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 32 + k1_off);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc);
           }
         }
       }

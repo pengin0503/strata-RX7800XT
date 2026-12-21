@@ -278,6 +278,36 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
         for rel, needle in checks:
             self.assertIn(needle, _read(rel), f"Missing {needle!r} in {rel}")
 
+    def test_s11p41_glimmer_100tok_and_i8_gate_wiring(self) -> None:
+        checks = (
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "kDefaultEnableIq3I8Wmma = false"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "resolve_iq3_i8_wmma_policy"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "launch_rmsnorm_batched_f16_i8"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "launch_post_norm_res_next_norm_batched_f16_i8"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "d_bffn_q8_i8_"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "STRATA_GLIMMER_DUMP_LOGITS_PATH"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "[IQ3_I8_WMMA]"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "rmsnorm_batched_f16_i8_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "post_norm_res_next_norm_batched_f16_i8_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "__builtin_amdgcn_readfirstlane"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "d_pos_ptr != nullptr"),
+            ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "const int k0_off = is_hi ? 16 : 0;"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "PASS_DEFAULT_ON_READY"),
+            ("proofs/lean/StrataSpeedQualityS11P41Proofs.lean", "theorem wmma_aswap_covers_both_halves"),
+        )
+        for rel, needle in checks:
+            self.assertIn(needle, _read(rel), f"Missing {needle!r} in {rel}")
+        # Verify Wave32 DPP bound_ctrl:1 bug is eliminated from max_f32 / min_i32 reductions
+        for rel in (
+            "engine/src/glimmer/hip/glimmer_rdna3_asm_global_q8_w5_gfx1101.hpp",
+            "engine/src/glimmer/hip/glimmer_rdna3_p15_pk_f16_kquant_asm_gfx1101.hpp",
+            "engine/src/glimmer/hip/glimmer_rdna3_asm_lmhead_lora_w5_gfx1101.hpp",
+            "engine/src/glimmer/hip/glimmer_rdna3_asm_local_attn_w6_gfx1101.hpp",
+        ):
+            txt = _read(rel)
+            self.assertNotIn("v_max_f32_dpp %0, %0, %0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1", txt, rel)
+            self.assertNotIn("v_min_i32_dpp %0, %0, %0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1", txt, rel)
+
     def test_git_isolation_invariants(self) -> None:
         out = subprocess.check_output(
             ["git", "diff", "--name-status", "s11p25_8464dac_baseline"],

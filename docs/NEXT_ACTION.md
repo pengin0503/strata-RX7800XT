@@ -418,7 +418,7 @@ See [board results](RX7800XT_MEASURED_LEDGER.md#2026-12-16--linux-display-board-
 **CI Status**: check both [hardware-free workflows for the exact revision](https://github.com/pengin0503/strata-RX7800XT/actions); green host checks do not imply a physical GPU run.
 **Active measured configuration**: Use the native `strata` GGUF executable (`q4_lite`), **Swift Qwen4 Heretic GSQ-RCO IQ3_XXS** single-GGUF trunk, direct Q8_0 PLE, the **Swift-matched `mtp-heretic` native Q4_K/Q4_K** pack and the 95,324-ID JA+Code draft vocabulary from [Session 3](RX7800XT_MEASURED_LEDGER.md#2026-12-15-session-3--lean-4-formal-proofs-top-k-first-router_top10-low-vgpr-native_gu_lds_n1n2-mtp-heretic--vram-cap-headroom-recovery). Pin the actual profile and model files with the [in-place receipt](SWIFT_Q4LITE_AB.md#repeat-the-measured-layout-swift-heretic-comparison). The older `mtp-rt-q4` and `strata-mix` / `mix-s.mix` are distinct references, not interchangeable baseline assets. Keep kernels and scheduling independent of the model name where practical.
 
-> **Cold-Start Entry Point**: Starting a fresh coding-agent session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md). For Swift-native PLE (`Q8_0` vs `BF16`), +12 GB RTX 3060, MTP/DFlash2, LoRA, and sampling guidance, see [`RX7800XT_SWIFT_PLE_MTP_LORA_GUIDE.md`](RX7800XT_SWIFT_PLE_MTP_LORA_GUIDE.md).
+> **Cold-Start Entry Point**: Starting a fresh coding-agent session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md). For Swift-native PLE (`Q8_0` vs `BF16`), +12 GB RTX 3060, MTP/DFlash2, LoRA, and sampling guidance, see [`RX7800XT_SWIFT_PLE_MTP_LORA_GUIDE.md`](ARCHIVE_RX7800XT_HISTORICAL_LOGS.md).
 
 ## Current records — 2026-12-16 native LoRA and MTP
 
@@ -624,7 +624,7 @@ These are the recorded WDDM results, not a baseline for Linux A/B. Preserve them
 | **`UD-IQ3_S`** | 96K prefill + needle | **`3,732 tok/s`** (**needle `3/3`**) | 0-SSD verified |
 | **`UD-IQ3_S`** | 192K prefill + needle | **`3,271 tok/s`** (**needle `3/3`**) | 0-SSD verified |
 
-Full historical detail: [`RX7800XT_2026-12-07_SUMMARY.md`](RX7800XT_2026-12-07_SUMMARY.md) and [`RX7800XT_MEASURED_LEDGER.md`](RX7800XT_MEASURED_LEDGER.md).
+Full historical detail: [`RX7800XT_2026-12-07_SUMMARY.md`](ARCHIVE_RX7800XT_HISTORICAL_LOGS.md) and [`RX7800XT_MEASURED_LEDGER.md`](RX7800XT_MEASURED_LEDGER.md).
 
 ## 3. Ubuntu 24.04.5 LTS + apt ROCm 10.2 Environment (`2026-12-09`)
 
@@ -658,7 +658,7 @@ bash tools/ZERO-SPILL-AUDIT-LINUX.sh --json
 python3 tools/agy_pr24_readiness_report.py
 ```
 
-Detailed Linux setup guides: [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md), [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md), [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md), [`WIN11_TO_LINUX_TOOL_MATRIX.md`](WIN11_TO_LINUX_TOOL_MATRIX.md), [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md), [`RX7800XT_WAVE3_OPERATIONS_GUIDE.md`](RX7800XT_WAVE3_OPERATIONS_GUIDE.md), and [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md).
+Detailed Linux setup guides: [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md), [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md), [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md), [`WIN11_TO_LINUX_TOOL_MATRIX.md`](WIN11_TO_LINUX_TOOL_MATRIX.md), [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md), [`RX7800XT_WAVE3_OPERATIONS_GUIDE.md`](RX7800XT_WAVE3_OPERATIONS_GUIDE.md), and [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](ARCHIVE_RX7800XT_HISTORICAL_LOGS.md).
 
 ## 4. Next Action Queue — Swift + PLE Q8_0
 
@@ -708,5 +708,5 @@ T1-6 remains opt-in: the Swift HIP experiment (未収録: `research/STRATA_SWIFT
 - [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md) — Ryzen 7 9700X iGPU display + headless RX 7800 XT (`15872 MiB`) guide
 - [`RX7800XT_WAVE3_OPERATIONS_GUIDE.md`](RX7800XT_WAVE3_OPERATIONS_GUIDE.md) — Day-1→Priority 5 operations & `31 JPY/kWh` telemetry runbook
 - [`RX7800XT_MEASURED_LEDGER.md`](RX7800XT_MEASURED_LEDGER.md) — Canonical Win11 & Linux benchmark ledger
-- [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md) — Ubuntu 24.04.5 LTS + apt ROCm 10.2 setup & dual-OS guide
-- [`RX7800XT_2026-12-07_SUMMARY.md`](RX7800XT_2026-12-07_SUMMARY.md) — Preserved Win11 `2026-12-07` milestone summary
+- [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](ARCHIVE_RX7800XT_HISTORICAL_LOGS.md) — Ubuntu 24.04.5 LTS + apt ROCm 10.2 setup & dual-OS guide
+- [`RX7800XT_2026-12-07_SUMMARY.md`](ARCHIVE_RX7800XT_HISTORICAL_LOGS.md) — Preserved Win11 `2026-12-07` milestone summary

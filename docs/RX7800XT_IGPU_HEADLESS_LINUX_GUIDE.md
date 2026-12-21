@@ -178,5 +178,5 @@ amd-smi monitor -p -t -u -m -v -w 1
 - [AGENTS.md](../AGENTS.md) — プロジェクト全体ルール・OS 別プロファイル分離・`0-SSD` 不変条件
 - [NEXT_ACTION.md](NEXT_ACTION.md) — 現在の最優先タスクと実行順
 - [AGY_LINUX_COLDSTART_PLAYBOOK.md](AGY_LINUX_COLDSTART_PLAYBOOK.md) — Ubuntu 24.04.5 LTS 環境のコールドスタート手順
-- [RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md](RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md) — Windows 11 / Ubuntu 24.04.5 LTS デュアル OS ROCm 10.2 運用詳細
+- [RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md](ARCHIVE_RX7800XT_HISTORICAL_LOGS.md) — Windows 11 / Ubuntu 24.04.5 LTS デュアル OS ROCm 10.2 運用詳細
 - [RX7800XT_MEASURED_LEDGER.md](RX7800XT_MEASURED_LEDGER.md) — RX 7800 XT 実測台帳（VRAM 予算・スループット計測記録）

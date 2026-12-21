@@ -53,7 +53,7 @@ static inline void swift_gdn_runtime_hook_once(int n_tokens, int conv_dim, int c
     cp.kh = conv_k > 0 ? conv_k : 1;
     cp.kw = 1;
     const w8::Conv512Plan cplan = w8::make_conv512_plan(cp, w8_on);
-    if (const char* tel = std::getenv("STRATA_SWIFT_TELEMETRY"); tel && tel[0] == '1' && tel[1] == '\0') {
+    if (env_is_one("STRATA_SWIFT_TELEMETRY")) {
         std::fprintf(stderr,
                      "[q4_gdn] w6_asm=%d w11_dec_inplace=%d w8_conv512=%d(active=%d) SCR=0B\n",
                      w6_on ? 1 : 0, w11_on ? 1 : 0, w8_on ? 1 : 0, cplan.use_conv512 ? 1 : 0);

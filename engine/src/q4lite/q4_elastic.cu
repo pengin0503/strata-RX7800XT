@@ -43,8 +43,7 @@ static inline void elastic_hybrid_attn_traits_hook_once(int n_tokens) noexcept {
     if (s_logged.exchange(true, std::memory_order_relaxed)) return;
     const auto cfg = ha::hybrid_attn_gate_from_env();
     const bool enabled = ha::hybrid_attn_traits_enabled();
-    if (const char* tel = std::getenv("STRATA_SWIFT_TELEMETRY"); tel && tel[0] == '1' && tel[1] == '\0') {
-        s_logged = true;
+    if (env_is_one("STRATA_SWIFT_TELEMETRY")) {
         std::fprintf(stderr,
                      "[q4_elastic] hybrid_attn_traits=%d gate_enabled=%d tokens=%d SCR=0B\n",
                      enabled ? 1 : 0, cfg.enabled ? 1 : 0, n_tokens);

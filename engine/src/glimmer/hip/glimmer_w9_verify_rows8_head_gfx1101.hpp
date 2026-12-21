@@ -87,10 +87,6 @@ static_assert(kVgprBudget <= 64U && kEstimatedTotalVgprs <= kVgprBudget,
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W9_VERIFY_ROWS8_HEAD";
 
 [[nodiscard]] inline bool w9_verify_rows8_head_enabled() noexcept {
-  if (const char* v = std::getenv(kEnvVar);
-      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
-    return false;
-  }
   return strata::rdna3::env_enabled(kEnvVar, true);
 }
 

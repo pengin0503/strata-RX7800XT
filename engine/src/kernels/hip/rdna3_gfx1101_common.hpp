@@ -15,24 +15,29 @@ inline constexpr int kGfx1101WaveSize = 32;
 inline constexpr int kGfx1101CuCount = 60;
 inline constexpr int kGfx1101ScratchBytes = 0;
 
-// Parse boolean environment variable with explicit default.
-// "0", "false", "FALSE", "off", "OFF" -> false;
-// "1", "true", "TRUE", "on", "ON" -> true; otherwise default_val.
-inline bool env_enabled(const char* name, bool default_val = true) noexcept {
-    if (!name) return default_val;
-    const char* v = std::getenv(name);
+// Parse boolean environment string with explicit default.
+// "0", "false", "FALSE", "no", "NO", "off", "OFF" -> false;
+// "1", "true", "TRUE", "yes", "YES", "on", "ON" -> true; otherwise default_val.
+inline bool parse_env_bool(const char* v, bool default_val = true) noexcept {
     if (!v || !*v) return default_val;
     if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
-        std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "off") == 0 ||
+        std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "no") == 0 ||
+        std::strcmp(v, "NO") == 0 || std::strcmp(v, "off") == 0 ||
         std::strcmp(v, "OFF") == 0) {
         return false;
     }
     if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
-        std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
+        std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "yes") == 0 ||
+        std::strcmp(v, "YES") == 0 || std::strcmp(v, "on") == 0 ||
         std::strcmp(v, "ON") == 0) {
         return true;
     }
     return default_val;
+}
+
+inline bool env_enabled(const char* name, bool default_val = true) noexcept {
+    if (!name) return default_val;
+    return parse_env_bool(std::getenv(name), default_val);
 }
 
 inline int env_int(const char* name, int default_val, int min_val, int max_val) noexcept {
@@ -190,13 +195,7 @@ inline void dual_fmac(float& acc0, float a0, float b0,
 inline void dual_fmac_fma(
     float& acc0, float a0, float b0,
     float& acc1, float a1, float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    acc0 = __fmaf_rn(a0, b0, acc0);
-    acc1 = __fmaf_rn(a1, b1, acc1);
-#else
-    acc0 = std::fmaf(a0, b0, acc0);
-    acc1 = std::fmaf(a1, b1, acc1);
-#endif
+    dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
 inline void lds_only_barrier() noexcept {

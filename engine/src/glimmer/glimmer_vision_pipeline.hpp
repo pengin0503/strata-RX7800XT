@@ -22,6 +22,7 @@
 #include "glimmer_perception_encoder.hpp"
 #include "glimmer_rx7800xt_guard.hpp"
 
+#include "strata/common/checked_io.hpp"
 #include "strata/core/vision_preprocess.hpp"
 
 #include <algorithm>
@@ -107,13 +108,7 @@ struct PreprocessedImage {
 };
 
 [[nodiscard]] constexpr bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
-  if (a == 0ULL || b == 0ULL) {
-    out = 0ULL;
-    return true;
-  }
-  if (a > std::numeric_limits<uint64_t>::max() / b) return false;
-  out = a * b;
-  return true;
+  return strata::common::checked_mul_u64(a, b, out);
 }
 
 [[nodiscard]] inline VisionPipelineStatus convert_to_rgba8(

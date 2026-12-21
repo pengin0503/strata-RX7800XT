@@ -47,6 +47,18 @@ ALLOWED_ARCHIVE_DELETION_RES: tuple[re.Pattern[str], ...] = (
 
 
 def _is_allowed_archive_deletion(rel_posix: str) -> bool:
+    # Wave s11p40 consolidated non-engine archives & superseded patch/doc/shim cleanup
+    if rel_posix.startswith(("patches/wave_aa/", "patches/wave_z/")):
+        return True
+    if rel_posix in {
+        "patches/rx7800xt_breakthrough_phase_bc_large_files.patch",
+        "patches/rx7800xt_breakthrough_phase_d_format_agnostic.patch",
+        "tools/RUN-R20-ALL-TESTS-LINUX.sh",
+        "tools/RUN-R20-R21-ALL-TESTS-LINUX.sh",
+    }:
+        return True
+    if rel_posix.startswith("docs/RX7800XT_") and rel_posix.endswith(".md"):
+        return True
     if rel_posix.startswith("engine/"):
         return False
     if rel_posix in EXCLUDED_ARCHIVE_DELETIONS:

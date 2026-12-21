@@ -119,8 +119,7 @@ static inline void swift_gdn_tc_w10_hook_once(int64_t T) noexcept {
     if (s_logged.exchange(true, std::memory_order_relaxed)) return;
     const bool sk_on = sk::env_enabled();
     const bool le_on = le::env_enabled();
-    if (const char* tel = std::getenv("STRATA_SWIFT_TELEMETRY"); tel && tel[0] == '1' && tel[1] == '\0') {
-        s_logged = true;
+    if (env_is_one("STRATA_SWIFT_TELEMETRY")) {
         std::fprintf(stderr,
                      "[q4_gdn_tc] w10_smoothk_chunk=%d w10_lazy_exp=%d T=%lld SCR=0B\n",
                      sk_on ? 1 : 0, le_on ? 1 : 0, static_cast<long long>(T));

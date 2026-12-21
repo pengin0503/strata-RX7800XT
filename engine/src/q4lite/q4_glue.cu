@@ -27,8 +27,7 @@ static inline void glue_fused_t7_qknorm_hook_once(int n_tokens, int head_dim) no
     static std::atomic<bool> s_logged{false};
     if (s_logged.exchange(true, std::memory_order_relaxed)) return;
     const bool hd_match = (head_dim == t7::kHeadDim);
-    if (const char* tel = std::getenv("STRATA_SWIFT_TELEMETRY"); tel && tel[0] == '1' && tel[1] == '\0') {
-        s_logged = true;
+    if (env_is_one("STRATA_SWIFT_TELEMETRY")) {
         std::fprintf(stderr,
                      "[q4_glue] fused_t7_qknorm_rope_kvquant hd=%d hd_match=%d tokens=%d sink=%d SCR=0B\n",
                      head_dim, hd_match ? 1 : 0, n_tokens, t7::kSinkTokens);

@@ -65,10 +65,6 @@ static_assert(kUsesStaticScratchPtr == 0U, "Static scratch pointer is forbidden"
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W8_DFLASH_WIN_INJECT";
 
 [[nodiscard]] inline bool dflash_window_inject_enabled() noexcept {
-  if (const char* v = std::getenv(kEnvVar);
-      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
-    return false;
-  }
   return strata::rdna3::env_enabled(kEnvVar, true);
 }
 

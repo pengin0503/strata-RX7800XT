@@ -102,10 +102,6 @@ static_assert(kWorkgroupReductionFactor == 2U, "Must halve workgroup count");
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W9_DUAL_HEAD_ATTN8";
 
 [[nodiscard]] inline bool w9_dual_head_attn8_enabled() noexcept {
-  if (const char* v = std::getenv(kEnvVar);
-      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
-    return false;
-  }
   return strata::rdna3::env_enabled(kEnvVar, true);
 }
 

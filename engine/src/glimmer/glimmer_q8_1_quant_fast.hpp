@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include "glimmer_quant_dequant.hpp"
+
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -60,9 +62,7 @@ static_assert(sizeof(BlockQ8_1) == kBlockBytes, "block_q8_1 must be exactly 36 b
 // Align-Safe Little-Endian Helpers & High-Precision FP16 Converters
 // ============================================================================
 [[nodiscard]] inline uint16_t read_le_u16(const uint8_t* p) noexcept {
-  uint16_t v = 0U;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
+  return quant::read_le_u16(p);
 }
 
 inline void write_le_u16(uint8_t* p, uint16_t v) noexcept {
@@ -71,35 +71,12 @@ inline void write_le_u16(uint8_t* p, uint16_t v) noexcept {
 
 // Branchless FP32 sanitization: maps NaN / +Inf / -Inf -> 0.0f.
 [[nodiscard]] inline float sanitize_f32(float x) noexcept {
-  uint32_t bits = 0U;
-  std::memcpy(&bits, &x, sizeof(bits));
-  const uint32_t is_finite_mask = ((bits & 0x7F800000U) != 0x7F800000U) ? 0xFFFFFFFFU : 0U;
-  bits &= is_finite_mask;
-  float out = 0.0f;
-  std::memcpy(&out, &bits, sizeof(out));
-  return out;
+  return quant::sanitize_f32(x);
 }
 
 // IEEE-754 binary16 -> binary32 with NaN/Inf/-0.0/subnormal safety.
 [[nodiscard]] inline float fp16_to_fp32_safe(uint16_t h) noexcept {
-  const uint32_t sign = static_cast<uint32_t>(h & 0x8000U) << 16U;
-  const uint32_t exp = static_cast<uint32_t>((h >> 10U) & 0x1FU);
-  const uint32_t mant = static_cast<uint32_t>(h & 0x03FFU);
-
-  if (exp == 0x1FU) {
-    return 0.0f;
-  }
-  if (exp == 0U) {
-    if (mant == 0U) {
-      return 0.0f;
-    }
-    const float val = static_cast<float>(mant) * (1.0f / 16777216.0f);
-    return (sign != 0U) ? -val : val;
-  }
-  const uint32_t f32_bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
-  float out = 0.0f;
-  std::memcpy(&out, &f32_bits, sizeof(out));
-  return sanitize_f32(out);
+  return quant::fp16_to_fp32_safe(h);
 }
 
 // IEEE-754 binary32 -> binary16 using round-to-nearest-even (RNE) with

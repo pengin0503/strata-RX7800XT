@@ -59,6 +59,23 @@ import subprocess
 import sys
 from typing import Any, Mapping, Sequence
 
+try:
+    from rx7800xt_ab_orchestrator_common import (
+        InvariantViolationError,
+        check_swap_delta,
+        compute_delta,
+        run_llvm_readelf_scr_audit,
+        verify_token_hash_parity,
+    )
+except ImportError:
+    from tools.rx7800xt_ab_orchestrator_common import (
+        InvariantViolationError,
+        check_swap_delta,
+        compute_delta,
+        run_llvm_readelf_scr_audit,
+        verify_token_hash_parity,
+    )
+
 SCHEMA_VERSION: str = "2.0"
 AB_OUTPUT_TOKENS = 16
 PROMPT_PLACEHOLDER = "<PROMPT_FILE>"
@@ -126,15 +143,6 @@ _RE_FORBIDDEN_ISA: dict[str, re.Pattern[str]] = {
     tok: re.compile(rf"\b{re.escape(tok)}\b", re.IGNORECASE)
     for tok in FORBIDDEN_RDNA3_ISA_TOKENS
 }
-
-
-class InvariantViolationError(ValueError):
-    """Raised when a locked RX 7800 XT measurement invariant is violated."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
 
 
 @dataclass(frozen=True)
@@ -477,36 +485,10 @@ def read_vmstat_swap(vmstat_path: str | Path = "/proc/vmstat") -> tuple[int, int
     return values["pswpin"], values["pswpout"]
 
 
-def check_swap_delta(before: tuple[int, int], after: tuple[int, int]) -> tuple[int, int]:
-    """Compute SWAP_DELTA=(in_delta, out_delta) and hard-fail unless (0, 0)."""
-    delta = (after[0] - before[0], after[1] - before[1])
-    if delta != (0, 0):
-        raise InvariantViolationError(
-            "SWAP_DELTA_NONZERO",
-            f"Locked invariant violated: SWAP_DELTA={delta} (required (0, 0)).",
-        )
-    return delta
-
-
 def hash_token_ids(token_ids: Sequence[int]) -> str:
     """Compute deterministic SHA-256 hash of a greedy token ID sequence."""
     payload = json.dumps([int(t) for t in token_ids], separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
-
-
-def verify_token_hash_parity(control_hash: str, candidate_hash: str, arm_id: str) -> bool:
-    """Hard-fail if greedy token ID SHA-256 hashes differ between A and B arms."""
-    if not control_hash or not candidate_hash:
-        raise InvariantViolationError(
-            "TOKEN_HASH_MISSING",
-            f"Arm '{arm_id}' missing greedy token ID hash.",
-        )
-    if control_hash != candidate_hash:
-        raise InvariantViolationError(
-            "TOKEN_HASH_MISMATCH",
-            f"Arm '{arm_id}' greedy token ID hash mismatch: control={control_hash} != candidate={candidate_hash}.",
-        )
-    return True
 
 
 def parse_llvm_readelf_notes_scr(notes_text: str, source: str = "llvm-readelf --notes") -> ScrAuditResult:
@@ -591,48 +573,6 @@ def audit_rdna3_asm_disasm(
         forbidden_hits=forbidden_hits,
         error=" ".join(errors) if errors else None,
     )
-
-
-def run_llvm_readelf_scr_audit(elf_path: str | Path) -> ScrAuditResult:
-    """Run `llvm-readelf --notes <elf_path>` and enforce SCR == 0 B."""
-    path = Path(elf_path)
-    if not path.is_file():
-        return ScrAuditResult(ok=False, source=str(path), error=f"ELF binary not found: {path}")
-    readelf = shutil.which("llvm-readelf")
-    if readelf is None:
-        return ScrAuditResult(ok=False, source=str(path), error="llvm-readelf not found in PATH.")
-    proc = subprocess.run(
-        [readelf, "--notes", str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    if proc.returncode != 0:
-        return ScrAuditResult(
-            ok=False,
-            source=str(path),
-            error=f"llvm-readelf failed (rc={proc.returncode}): {proc.stderr.strip()}",
-        )
-    return parse_llvm_readelf_notes_scr(proc.stdout, source=str(path))
-
-
-def compute_delta(
-    reference_tok_s: float | None,
-    candidate_tok_s: float | None,
-    reference_ms: float | None = None,
-    candidate_ms: float | None = None,
-) -> dict[str, float | None]:
-    """Compute exact tok/s and ms deltas against a reference without fabricating values."""
-    d_tps: float | None = None
-    d_pct: float | None = None
-    d_ms: float | None = None
-    if reference_tok_s is not None and candidate_tok_s is not None and reference_tok_s > 0.0:
-        d_tps = round(candidate_tok_s - reference_tok_s, 4)
-        d_pct = round((candidate_tok_s - reference_tok_s) / reference_tok_s * 100.0, 2)
-    if reference_ms is not None and candidate_ms is not None:
-        d_ms = round(candidate_ms - reference_ms, 4)
-    return {"delta_tok_s": d_tps, "delta_pct": d_pct, "delta_ms": d_ms}
 
 
 def build_arm_command(

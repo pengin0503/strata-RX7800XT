@@ -85,10 +85,6 @@ static_assert(kUsesStaticScratchPtr == 0U, "Static scratch pointer is disallowed
 inline constexpr const char* kEnvVar = "STRATA_GLIMMER_W11_DFLASH2_FLAT_QSA";
 
 [[nodiscard]] inline bool w11_dflash2_flat_qsa_enabled() noexcept {
-  if (const char* v = std::getenv(kEnvVar);
-      v && (std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0)) {
-    return false;
-  }
   return strata::rdna3::env_enabled(kEnvVar, true);
 }
 

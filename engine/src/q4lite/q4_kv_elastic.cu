@@ -35,7 +35,7 @@ static inline void kv_elastic_gfx1101_hook_once(int64_t cells) noexcept {
     if (s_logged) return;
     const bool qsa_on = qsa::swift_rdna3_asm_qsa_k5v4_w6_enabled();
     const int k8_splits = k8::compute_gfx1101_splits(static_cast<int>(cells > 0 ? cells : 1), 32);
-    if (const char* tel = std::getenv("STRATA_SWIFT_TELEMETRY"); tel && tel[0] == '1' && tel[1] == '\0') {
+    if (env_is_one("STRATA_SWIFT_TELEMETRY")) {
         s_logged = true;
         std::fprintf(stderr,
                      "[q4_kv_elastic] k5v4_sink=%d k8v4_splits=%d qsa_k5v4_w6=%d SCR=0B STRATA_KV_FP8=0\n",

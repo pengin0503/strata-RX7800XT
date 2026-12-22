@@ -54,3 +54,29 @@ class ThinkEndQuotes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_fenced_code_block_right_after_think_end_never_swallowed_0238():
+    """v0.2.38 (046799b2): a fenced code block right after </think> must transition to content."""
+    from frontend import OutputParser
+    raw = "Let me check `foo` and write code `\n</think>\n```python\nprint(1)\n```"
+    p = OutputParser(thinking=True)
+    evs = []
+    for ch in raw:
+        evs.extend(p.feed(ch))
+    evs.extend(p.finish())
+    content = "".join(e.text for e in evs if e.kind == "content")
+    assert "```python" in content and "print(1)" in content, f"Swallowed fenced code: {evs!r}"
+
+
+def test_qwen4_special_think_end_token_fast_path_0238():
+    """v0.2.38 (046799b2): special </think> token closes reasoning even when immediately adjacent to backtick."""
+    from frontend import OutputParser
+    p = OutputParser(thinking=True)
+    evs = []
+    evs.extend(p.feed_token("Think about `", is_special=False))
+    evs.extend(p.feed_token("</think>", is_special=True))
+    evs.extend(p.feed_token("```js\n1+1\n```", is_special=False))
+    evs.extend(p.finish())
+    content = "".join(e.text for e in evs if e.kind == "content")
+    assert "```js" in content and "1+1" in content, f"Special </think> fast path failed: {evs!r}"

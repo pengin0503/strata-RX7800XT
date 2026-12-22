@@ -12,6 +12,7 @@
 #include "strata/kernels/qsa_page_candidates.hpp"
 #include "strata/kernels/rdna3_bf16_wmma_fa.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/gfx1101/rdna3_external_kernels_adapt.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 
@@ -657,8 +658,15 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
     }
     // splits: up to 20, about two blocks per SM in one wave, never more than the capacity's chunks (the scratch)
     const int64_t chunks_cap = (cap + CH2 - 1) / CH2;
+#if defined(__gfx1101__) || defined(STRATA_QSA_GFX1101_SPLIT_HEURISTIC)
+    int64_t nsp = static_cast<int64_t>(strata::gfx1101::ext_kernels::fa3_num_splits_gfx1101(
+        static_cast<uint32_t>(n_q * s.n_head_kv),
+        static_cast<uint32_t>(std::max<int64_t>(1, chunks_cap)), 20u));
+    nsp = std::max<int64_t>(1, std::min<int64_t>({nsp, 20, chunks_cap}));
+#else
     int64_t nsp = (2 * (int64_t) sms[dev].load(std::memory_order_relaxed) + n_q * s.n_head_kv - 1) / (n_q * s.n_head_kv);
     nsp = std::max<int64_t>(1, std::min<int64_t>({nsp, 20, chunks_cap}));
+#endif
     const uint64_t per_split = (uint64_t) s.n_head * (uint64_t) (HD + 2);
     if ((uint64_t) n_q > scratch_floats / per_split || (uint64_t) nsp > scratch_floats / ((uint64_t) n_q * per_split)) return false;   // the caller's scratch
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);

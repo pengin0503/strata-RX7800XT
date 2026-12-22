@@ -47,6 +47,9 @@ struct ModelParams {
   static constexpr uint64_t kEmbed =
       uint64_t{GlimmerConfig::kVocabSize} * GlimmerConfig::kHiddenSize;        // 1,344,831,488
   static constexpr uint64_t kEmbedBf16Bytes = kEmbed * 2ULL;                   // 2,689,662,976 B (~2.69 GB)
+  static constexpr uint64_t kEmbedQ8_0Bytes = (kEmbed / 32ULL) * 34ULL;        // 1,428,883,456 B (1,362.69 MiB)
+  static constexpr uint64_t kEmbedQ6KBytes  = (kEmbed / 256ULL) * 210ULL;      // 1,103,182,080 B (1,052.08 MiB)
+  static constexpr uint64_t kEmbedQ4KBytes  = (kEmbed / 256ULL) * 144ULL;      //   756,467,712 B (  721.42 MiB)
   static constexpr uint64_t kLmHead = kEmbed;
   static constexpr uint64_t kKvElemsPerTokLayer =
       2ULL * GlimmerConfig::kNumKvHeads * GlimmerConfig::kHeadDim;             // 512
@@ -235,13 +238,17 @@ struct TargetHardware {
   double vram_bw_gbs;
 };
 
+inline constexpr TargetHardware kRx7800XtDisplay{
+    "AMD Radeon RX 7800 XT (Display)", "gfx1101",
+    16ULL * kGiB, 1024ULL * kMiB, 32ULL * kGiB, 512ULL * kMiB, 64ULL * kMiB, 624.0};
+
 inline constexpr TargetHardware kRx7800XtDesktop{
     "AMD Radeon RX 7800 XT (Desktop)", "gfx1101",
     16ULL * kGiB, 768ULL * kMiB, 32ULL * kGiB, 512ULL * kMiB, 64ULL * kMiB, 624.0};
 
 inline constexpr TargetHardware kRx7800XtHeadless{
     "AMD Radeon RX 7800 XT (Headless)", "gfx1101",
-    16ULL * kGiB, 512ULL * kMiB, 64ULL * kGiB, 512ULL * kMiB, 64ULL * kMiB, 624.0};
+    16ULL * kGiB, 512ULL * kMiB, 32ULL * kGiB, 512ULL * kMiB, 64ULL * kMiB, 624.0};
 
 // Preserved untouched per user constraint
 inline constexpr TargetHardware kRtx3060_12G{
@@ -267,6 +274,10 @@ struct PlanRequest {
   // Wave s11p57: optional CPU-resident token_embd (0 GPU VRAM, accounted in ram_pinned).
   Residency token_embd = Residency::kGpuVram;
   uint64_t token_embd_bytes = 0ULL;
+  // Wave s11p64: DDR5 RAM KV tiering & Vision RAM loan controls (0-SSD).
+  Residency global_kv = Residency::kGpuVram;  // kGpuVram | kPinnedHostRam | kAuto
+  uint64_t max_ram_kv_bytes = 0ULL;           // 0 = unlimited up to hw.ram_total_bytes
+  bool vision_ram_loan = false;               // explicit alias forcing mmproj -> kPinnedHostRam
 };
 
 struct ResidencyPlan {
@@ -284,6 +295,9 @@ struct ResidencyPlan {
   Residency resolved_vision = Residency::kDisabled;
   // Wave s11p58: propagated token_embd residency (default kGpuVram; kPinnedHostRam for 0-VRAM BF16).
   Residency resolved_token_embd = Residency::kGpuVram;
+  // Wave s11p64: DDR5 Global KV tier resolution.
+  Residency resolved_global_kv = Residency::kGpuVram;
+  uint64_t kv_glob_ram_bytes = 0ULL;
 };
 
 [[nodiscard]] constexpr ResidencyPlan plan_0ssd(const TargetHardware& hw,
@@ -305,31 +319,69 @@ struct ResidencyPlan {
       (req.lora == Residency::kGpuVram ? req.lora_bytes : 0ULL),
       (req.control_vector == Residency::kGpuVram ? req.control_vector_bytes : 0ULL));
 
-  uint64_t vram_aux = sat_add_u64(p.kv_swa_bytes, p.kv_glob_bytes);
-  vram_aux = sat_add_u64(vram_aux, p.act_bytes);
-  vram_aux = sat_add_u64(vram_aux, p.adapter_vram_bytes);
-  vram_aux = sat_add_u64(vram_aux, req.dflash2 == Residency::kGpuVram ? req.dflash2_bytes : 0ULL);
-
   const uint64_t total_weights = spec.measured_file_bytes;
-  const uint64_t safety_floor =
-      (req.vram_safety_floor_bytes > 0ULL) ? req.vram_safety_floor_bytes : hw.vram_reserve_bytes;
+  // Wave s11p62: usable_vram already subtracted hw.vram_reserve_bytes; only enforce an extra
+  // safety_floor on kAuto when explicitly requested (> 0) to avoid double-counting hw.vram_reserve_bytes.
+  const uint64_t auto_floor = req.vram_safety_floor_bytes;
+
+  const uint64_t vram_base_no_glob_kv = sat_add_u64(
+      sat_add_u64(p.kv_swa_bytes, p.act_bytes),
+      sat_add_u64(p.adapter_vram_bytes,
+                  req.dflash2 == Residency::kGpuVram ? req.dflash2_bytes : 0ULL));
+
+  // Wave s11p64: Resolve Global KV tier (GPU VRAM vs pinned DDR5 RAM).
+  Residency eff_global_kv = req.global_kv;
+  if (req.global_kv == Residency::kAuto) {
+    const uint64_t needed_with_gpu_kv =
+        sat_add_u64(sat_add_u64(vram_base_no_glob_kv, p.kv_glob_bytes), total_weights);
+    if (needed_with_gpu_kv <= usable_vram &&
+        (usable_vram - needed_with_gpu_kv) >= auto_floor) {
+      eff_global_kv = Residency::kGpuVram;
+    } else if (req.max_ram_kv_bytes == 0ULL || p.kv_glob_bytes <= req.max_ram_kv_bytes) {
+      eff_global_kv = Residency::kPinnedHostRam;
+    } else {
+      eff_global_kv = Residency::kGpuVram;
+    }
+  }
+  p.resolved_global_kv = eff_global_kv;
+  const uint64_t kv_glob_vram_bytes =
+      (eff_global_kv == Residency::kGpuVram) ? p.kv_glob_bytes : 0ULL;
+  p.kv_glob_ram_bytes =
+      (eff_global_kv == Residency::kPinnedHostRam) ? p.kv_glob_bytes : 0ULL;
+
+  uint64_t vram_aux = sat_add_u64(vram_base_no_glob_kv, kv_glob_vram_bytes);
+
+  // Wave s11p62: Resolve token_embd Residency (supports kGpuVram, kPinnedHostRam, kAuto)
+  // and charge GPU-resident token_embd_bytes to vram_aux BEFORE resolving vision == kAuto.
+  Residency eff_token_embd = req.token_embd;
+  if (req.token_embd == Residency::kAuto) {
+    const uint64_t needed_with_gpu_embd =
+        sat_add_u64(sat_add_u64(vram_aux, total_weights), req.token_embd_bytes);
+    if (needed_with_gpu_embd <= usable_vram &&
+        (usable_vram - needed_with_gpu_embd) >= auto_floor) {
+      eff_token_embd = Residency::kGpuVram;
+    } else {
+      eff_token_embd = Residency::kPinnedHostRam;
+    }
+  }
+  p.resolved_token_embd = eff_token_embd;
+  vram_aux = sat_add_u64(vram_aux, eff_token_embd == Residency::kGpuVram ? req.token_embd_bytes : 0ULL);
 
   // Resolve Vision (mmproj) Residency::kAuto:
-  // Place mmproj in GPU VRAM iff ALL 52 model layers + aux + mmproj leave >= safety_floor margin;
+  // Place mmproj in GPU VRAM iff ALL 52 model layers + aux (incl. GPU embd) + mmproj leave >= auto_floor margin;
   // otherwise auto-fallback to Pinned Host DDR5 RAM.
-  Residency eff_vision = req.vision;
-  if (req.vision == Residency::kAuto) {
+  Residency eff_vision = req.vision_ram_loan ? Residency::kPinnedHostRam : req.vision;
+  if (!req.vision_ram_loan && req.vision == Residency::kAuto) {
     const uint64_t needed_with_gpu_vision =
         sat_add_u64(sat_add_u64(vram_aux, total_weights), req.vision_bytes);
     if (needed_with_gpu_vision <= usable_vram &&
-        (usable_vram - needed_with_gpu_vision) >= safety_floor) {
+        (usable_vram - needed_with_gpu_vision) >= auto_floor) {
       eff_vision = Residency::kGpuVram;
     } else {
       eff_vision = Residency::kPinnedHostRam;
     }
   }
   p.resolved_vision = eff_vision;
-  p.resolved_token_embd = req.token_embd;
 
   vram_aux = sat_add_u64(vram_aux, eff_vision == Residency::kGpuVram ? req.vision_bytes : 0ULL);
 
@@ -361,7 +413,8 @@ struct ResidencyPlan {
   ram_p = sat_add_u64(ram_p, eff_vision == Residency::kPinnedHostRam ? req.vision_bytes : 0ULL);
   ram_p = sat_add_u64(ram_p, req.lora == Residency::kPinnedHostRam ? req.lora_bytes : 0ULL);
   ram_p = sat_add_u64(ram_p, req.control_vector == Residency::kPinnedHostRam ? req.control_vector_bytes : 0ULL);
-  ram_p = sat_add_u64(ram_p, req.token_embd == Residency::kPinnedHostRam ? req.token_embd_bytes : 0ULL);
+  ram_p = sat_add_u64(ram_p, eff_token_embd == Residency::kPinnedHostRam ? req.token_embd_bytes : 0ULL);
+  ram_p = sat_add_u64(ram_p, p.kv_glob_ram_bytes);
   p.ram_pinned = ram_p;
 
   const bool ram_ok = !req.enforce_zero_ssd || (p.ram_pinned <= hw.ram_total_bytes);
@@ -608,5 +661,214 @@ static_assert(plan_0ssd(kRx7800XtHeadless, build_7800xt_auto_profile(ProfileMode
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs(131072)).feasible);
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs(131072)).gpu_layers == 52);
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs(131072)).ram_pinned >= ModelParams::kEmbedBf16Bytes);
+
+// Wave s11p62: Full-GPU GSQ-RCO presets (BF16 token_embd on GPU + auto/GPU mmproj).
+[[nodiscard]] constexpr PlanRequest preset_7800xt_gsq_rco_iq3xxs_full_gpu(
+    uint32_t context_len = 32768,
+    bool enable_dflash2 = false,
+    Residency vision = Residency::kAuto,
+    Residency token_embd = Residency::kAuto) noexcept {
+  PlanRequest r{};
+  r.quant = WeightQuant::kGsqRcoIq3Xxs;
+  r.context_len = context_len;
+  r.swa_kv_fmt = KvFormat::kFp16;
+  r.global_kv_fmt = (context_len <= 65536U) ? KvFormat::kQ8_0 : KvFormat::kQ4_0;
+  r.dflash2 = enable_dflash2 ? Residency::kGpuVram : Residency::kDisabled;
+  r.dflash2_bytes = kDFlash2Q4_0Bytes;
+  r.vision = vision;
+  r.vision_bytes = kMmprojQ4KMBytes;
+  r.token_embd = token_embd;
+  r.token_embd_bytes = ModelParams::kEmbedBf16Bytes;
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_7800xt_gsq_rco_iq2s_full_gpu(
+    uint32_t context_len = 32768,
+    bool enable_dflash2 = true,
+    Residency vision = Residency::kAuto,
+    Residency token_embd = Residency::kAuto) noexcept {
+  PlanRequest r{};
+  r.quant = WeightQuant::kGsqRcoIq2S;
+  r.context_len = context_len;
+  r.swa_kv_fmt = KvFormat::kFp16;
+  r.global_kv_fmt = (context_len <= 32768U) ? KvFormat::kQ8_0 : KvFormat::kQ4_0;
+  r.dflash2 = enable_dflash2 ? Residency::kGpuVram : Residency::kDisabled;
+  r.dflash2_bytes = kDFlash2Q4_0Bytes;
+  r.vision = vision;
+  r.vision_bytes = kMmprojQ4KMBytes;
+  r.token_embd = token_embd;
+  r.token_embd_bytes = ModelParams::kEmbedBf16Bytes;
+  return r;
+}
+
+// Compile-time proofs for Wave s11p62 full-GPU GSQ-RCO residency:
+// 1. IQ3_XXS + BF16 token_embd + mmproj (no DFlash-2) fits 100% GPU on Desktop 32K Q8.
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_full_gpu(32768, false, Residency::kAuto, Residency::kAuto)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_full_gpu(32768, false, Residency::kAuto, Residency::kAuto)).resolved_token_embd == Residency::kGpuVram);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_full_gpu(32768, false, Residency::kAuto, Residency::kAuto)).resolved_vision == Residency::kGpuVram);
+// 2. IQ2_S all-4 (weights + BF16 token_embd + DFlash-2 Q4_0 + mmproj) fits 100% GPU on Headless 32K Q8.
+static_assert(plan_0ssd(kRx7800XtHeadless, preset_7800xt_gsq_rco_iq2s_full_gpu(32768, true, Residency::kAuto, Residency::kAuto)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtHeadless, preset_7800xt_gsq_rco_iq2s_full_gpu(32768, true, Residency::kAuto, Residency::kAuto)).resolved_token_embd == Residency::kGpuVram);
+static_assert(plan_0ssd(kRx7800XtHeadless, preset_7800xt_gsq_rco_iq2s_full_gpu(32768, true, Residency::kAuto, Residency::kAuto)).resolved_vision == Residency::kGpuVram);
+// 3. IQ3_XXS + BF16 token_embd + DFlash-2 Q4_0 + auto mmproj cleanly offloads mmproj to Pinned RAM on Desktop.
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_full_gpu(32768, true, Residency::kAuto, Residency::kAuto)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_full_gpu(32768, true, Residency::kAuto, Residency::kAuto)).resolved_token_embd == Residency::kGpuVram);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_full_gpu(32768, true, Residency::kAuto, Residency::kAuto)).resolved_vision == Residency::kPinnedHostRam);
+
+
+// Wave s11p63: Quantized token_embd helpers (Q6_K / Q8_0 / Q4_K / BF16) + All-4-on-GPU presets.
+enum class EmbdQuant : uint8_t {
+  kBf16 = 0,
+  kQ8_0 = 1,
+  kQ6_K = 2,
+  kQ4_K = 3
+};
+
+[[nodiscard]] constexpr uint64_t embed_bytes(EmbdQuant q) noexcept {
+  switch (q) {
+    case EmbdQuant::kQ8_0: return ModelParams::kEmbedQ8_0Bytes;
+    case EmbdQuant::kQ6_K: return ModelParams::kEmbedQ6KBytes;
+    case EmbdQuant::kQ4_K: return ModelParams::kEmbedQ4KBytes;
+    case EmbdQuant::kBf16:
+    default:               return ModelParams::kEmbedBf16Bytes;
+  }
+}
+
+[[nodiscard]] inline bool parse_embd_quant(std::string_view sv, EmbdQuant& out) noexcept {
+  if (sv == "bf16" || sv == "BF16") { out = EmbdQuant::kBf16; return true; }
+  if (sv == "q8_0" || sv == "Q8_0" || sv == "q8") { out = EmbdQuant::kQ8_0; return true; }
+  if (sv == "q6_k" || sv == "Q6_K" || sv == "q6") { out = EmbdQuant::kQ6_K; return true; }
+  if (sv == "q4_k" || sv == "Q4_K" || sv == "q4") { out = EmbdQuant::kQ4_K; return true; }
+  return false;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(
+    uint32_t context_len = 131072,
+    KvFormat global_kv_fmt = KvFormat::kK8V4,
+    Residency vision = Residency::kAuto,
+    Residency token_embd = Residency::kAuto) noexcept {
+  PlanRequest r{};
+  r.quant = WeightQuant::kGsqRcoIq3Xxs;
+  r.context_len = context_len;
+  r.swa_kv_fmt = KvFormat::kFp16;
+  r.global_kv_fmt = global_kv_fmt;
+  r.dflash2 = Residency::kGpuVram;
+  r.dflash2_bytes = kDFlash2Q4_0Bytes;
+  r.vision = vision;
+  r.vision_bytes = kMmprojQ4KMBytes;
+  r.token_embd = token_embd;
+  r.token_embd_bytes = ModelParams::kEmbedQ6KBytes;
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_7800xt_gsq_rco_iq3xxs_q8_embd_all4(
+    uint32_t context_len = 131072,
+    KvFormat global_kv_fmt = KvFormat::kK8V4,
+    Residency vision = Residency::kAuto,
+    Residency token_embd = Residency::kAuto) noexcept {
+  PlanRequest r = preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(context_len, global_kv_fmt, vision, token_embd);
+  r.token_embd_bytes = ModelParams::kEmbedQ8_0Bytes;
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_7800xt_gsq_rco_iq3xxs_q4k_embd_all4(
+    uint32_t context_len = 131072,
+    KvFormat global_kv_fmt = KvFormat::kK8V4,
+    Residency vision = Residency::kAuto,
+    Residency token_embd = Residency::kAuto) noexcept {
+  PlanRequest r = preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(context_len, global_kv_fmt, vision, token_embd);
+  r.token_embd_bytes = ModelParams::kEmbedQ4KBytes;
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_7800xt_gsq_rco_iq3s_q6k_embd_all4(
+    uint32_t context_len = 65536,
+    KvFormat global_kv_fmt = KvFormat::kQ8_0,
+    Residency vision = Residency::kAuto,
+    Residency token_embd = Residency::kAuto) noexcept {
+  PlanRequest r = preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(context_len, global_kv_fmt, vision, token_embd);
+  r.quant = WeightQuant::kGsqRcoIq3S;
+  return r;
+}
+
+// Compile-time proofs for Wave s11p63 quantized token_embd all-4-on-GPU residency:
+static_assert(ModelParams::kEmbedBf16Bytes == 2689662976ULL);
+static_assert(ModelParams::kEmbedQ8_0Bytes == 1428883456ULL);
+static_assert(ModelParams::kEmbedQ6KBytes  == 1103182080ULL);
+static_assert(ModelParams::kEmbedQ4KBytes  ==  756467712ULL);
+
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(131072, KvFormat::kK8V4)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(131072, KvFormat::kK8V4)).resolved_token_embd == Residency::kGpuVram);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(131072, KvFormat::kK8V4)).resolved_vision == Residency::kGpuVram);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(131072, KvFormat::kK8V4)).vram_margin >= 813ULL * kMiB);
+
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q8_embd_all4(131072, KvFormat::kK8V4)).resolved_token_embd == Residency::kGpuVram);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q8_embd_all4(131072, KvFormat::kK8V4)).resolved_vision == Residency::kGpuVram);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q8_embd_all4(131072, KvFormat::kK8V4)).vram_margin >= 502ULL * kMiB);
+
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q4k_embd_all4(131072, KvFormat::kK8V4)).resolved_token_embd == Residency::kGpuVram);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q4k_embd_all4(131072, KvFormat::kK8V4)).resolved_vision == Residency::kGpuVram);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q4k_embd_all4(131072, KvFormat::kK8V4)).vram_margin >= 1144ULL * kMiB);
+
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3s_q6k_embd_all4(65536, KvFormat::kQ8_0)).resolved_token_embd == Residency::kGpuVram);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3s_q6k_embd_all4(65536, KvFormat::kQ8_0)).resolved_vision == Residency::kGpuVram);
+
+// ============================================================================
+// Wave s11p64: 512K Cap + Vision RAM Loan + DDR5 Global KV Tiering Presets
+// ============================================================================
+[[nodiscard]] constexpr PlanRequest preset_7800xt_gsq_rco_iq3xxs_q6k_embd_512k_visloan(
+    KvFormat global_kv_fmt = KvFormat::kK8V4) noexcept {
+  PlanRequest r = preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(
+      GlimmerConfig::kMaxContext, global_kv_fmt, Residency::kPinnedHostRam, Residency::kGpuVram);
+  r.vision_ram_loan = true;
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_7800xt_gsq_rco_iq3xxs_q4k_embd_512k_all4_headless() noexcept {
+  PlanRequest r = preset_7800xt_gsq_rco_iq3xxs_q4k_embd_all4(
+      GlimmerConfig::kMaxContext, KvFormat::kQ4_0, Residency::kGpuVram, Residency::kGpuVram);
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_7800xt_gsq_rco_iq3xxs_q8_embd_512k_ddr5_kv(
+    KvFormat global_kv_fmt = KvFormat::kQ8_0) noexcept {
+  PlanRequest r = preset_7800xt_gsq_rco_iq3xxs_q8_embd_all4(
+      GlimmerConfig::kMaxContext, global_kv_fmt, Residency::kGpuVram, Residency::kGpuVram);
+  r.global_kv = Residency::kPinnedHostRam;
+  r.max_ram_kv_bytes = 8ULL * kGiB;
+  return r;
+}
+
+[[nodiscard]] constexpr PlanRequest preset_7800xt_gsq_rco_iq3s_q8_embd_512k_ddr5_kv(
+    KvFormat global_kv_fmt = KvFormat::kQ8_0) noexcept {
+  PlanRequest r = preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(
+      GlimmerConfig::kMaxContext, global_kv_fmt, Residency::kGpuVram, Residency::kGpuVram);
+  r.quant = WeightQuant::kGsqRcoIq3S;
+  r.token_embd_bytes = ModelParams::kEmbedQ8_0Bytes;
+  r.global_kv = Residency::kPinnedHostRam;
+  r.max_ram_kv_bytes = 8ULL * kGiB;
+  return r;
+}
+
+// Compile-time proofs for Wave s11p65 (512K max context + 32 GiB DDR5 RAM safety budget):
+inline constexpr uint64_t kHostOsReserveBytes = 6ULL * kGiB;       // conservative Ubuntu desktop reserve
+inline constexpr uint64_t kUsablePinnedRam32G = 32ULL * kGiB - kHostOsReserveBytes;  // 26 GiB
+
+static_assert(kRx7800XtDisplay.ram_total_bytes == 32ULL * kGiB);
+static_assert(kRx7800XtDesktop.ram_total_bytes == 32ULL * kGiB);
+static_assert(kRx7800XtHeadless.ram_total_bytes == 32ULL * kGiB);
+static_assert(GlimmerConfig::kMaxContext == 524288U);
+static_assert(kRx7800XtDisplay.vram_total_bytes - kRx7800XtDisplay.vram_reserve_bytes == 15360ULL * kMiB);
+static_assert(plan_0ssd(kRx7800XtDisplay, preset_7800xt_gsq_rco_iq3xxs_q6k_embd_512k_visloan(KvFormat::kK8V4)).feasible);
+static_assert(plan_0ssd(kRx7800XtDisplay, preset_7800xt_gsq_rco_iq3xxs_q6k_embd_512k_visloan(KvFormat::kK8V4)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDisplay, preset_7800xt_gsq_rco_iq3xxs_q6k_embd_512k_visloan(KvFormat::kK8V4)).ram_pinned <= kUsablePinnedRam32G);
+static_assert(plan_0ssd(kRx7800XtHeadless, preset_7800xt_gsq_rco_iq3xxs_q4k_embd_512k_all4_headless()).feasible);
+static_assert(plan_0ssd(kRx7800XtHeadless, preset_7800xt_gsq_rco_iq3xxs_q4k_embd_512k_all4_headless()).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtHeadless, preset_7800xt_gsq_rco_iq3xxs_q4k_embd_512k_all4_headless()).ram_pinned <= kUsablePinnedRam32G);
+static_assert(plan_0ssd(kRx7800XtDisplay, preset_7800xt_gsq_rco_iq3s_q8_embd_512k_ddr5_kv(KvFormat::kQ8_0)).feasible);
+static_assert(plan_0ssd(kRx7800XtDisplay, preset_7800xt_gsq_rco_iq3s_q8_embd_512k_ddr5_kv(KvFormat::kQ8_0)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDisplay, preset_7800xt_gsq_rco_iq3s_q8_embd_512k_ddr5_kv(KvFormat::kQ8_0)).resolved_global_kv == Residency::kPinnedHostRam);
+static_assert(plan_0ssd(kRx7800XtDisplay, preset_7800xt_gsq_rco_iq3s_q8_embd_512k_ddr5_kv(KvFormat::kQ8_0)).ram_pinned <= 32ULL * kGiB);
+static_assert(plan_0ssd(kRx7800XtDisplay, preset_7800xt_gsq_rco_iq3s_q8_embd_512k_ddr5_kv(KvFormat::kQ8_0)).ram_pinned + 8ULL * kGiB <= kUsablePinnedRam32G);
 
 }  // namespace strata::glimmer::mem

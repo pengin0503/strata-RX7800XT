@@ -9,6 +9,7 @@
 
 #include "strata/core/geometry.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "../common/device_math.cuh"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
@@ -99,27 +100,19 @@ __device__ __forceinline__ float q4_safe_softplus(float x) {
 }
 
 __device__ __forceinline__ float q4_safe_sigmoid(float x) {
-    if (!isfinite(x)) return x > 0.0f ? 1.0f : 0.0f;
-    if (x >= 88.0f) return 1.0f;
-    if (x <= -88.0f) return 0.0f;
-    return 1.0f / (1.0f + expf(-x));
+    return strata::src_common::safe_sigmoid_88(x);
 }
 
 __device__ __forceinline__ float q4_safe_silu(float x) {
-    if (isnan(x)) return 0.0f;
-    if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
-    if (x >= 88.0f) return x;
-    if (x <= -88.0f) return 0.0f;
-    return x / (1.0f + expf(-x));
+    return strata::src_common::safe_silu_88(x);
 }
 
 __device__ __forceinline__ float q4_safe_rsqrt(float denom) {
-    return (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+    return strata::src_common::safe_rsqrt_f32(denom);
 }
 
 __device__ __forceinline__ float q4_safe_decay_exp(float g) {
-    if (!isfinite(g)) return 0.0f;
-    return __expf(fminf(fmaxf(g, -80.0f), 0.0f));
+    return strata::src_common::safe_decay_exp_f32(g);
 }
 
 // ssm_a = -exp(A_log)
@@ -571,7 +564,7 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     const bool tc_scan = cfg.tc_scan;
     // Wave 18 (Muse #5 GDN conv-fold, default ON on HIP; STRATA_Q4_GDN_CONV_FOLD=0 disables):
     // folds conv+SiLU+L2 into compact FP16 hbuf (2x lower h VRAM bandwidth) + H16 WMMA prep/scan for full 64-token chunks.
-    if (tc_scan && !no_chunk && N >= 64 && (N & 63) == 0) {
+    if (tc_scan && !no_chunk && N >= 64) {
         if (cfg.conv_fold && gdn_wmma_conv_scan(st.hist, qkv, w.conv, sc.h, st.S, sc.gate, sc.beta, z, w.norm, kEps, kEps, sc.oc, N, y, stream)) {
             conv_hist_kernel<<<(C + 127) >> 7, 128, 0, stream>>>(st.hist, qkv, N, C);
             return launch_ok(err, "gdn_run(wmma conv-fold)");

@@ -10,15 +10,28 @@
 #include "glimmer_config.hpp"
 #include "glimmer_rx7800xt_guard.hpp"
 #include "glimmer_quant_dequant.hpp"
+#include "strata/quant/fp16.hpp"
 #include "glimmer_tokenizer.hpp"
 #include "hip/glimmer_dflash2_gfx1101.hpp"
 #include "hip/glimmer_e2e_gfx1101.hpp"
 #include "glimmer_runner_w2_wiring.hpp"
 #include "hip/glimmer_w7_hotpath_dispatch_gfx1101.hpp"
 #include "glimmer_cpu_embd_lookup.hpp"
+#include "glimmer_vision_pipeline.hpp"
 
 #ifdef STRATA_ENABLE_HIP
 #include <hip/hip_runtime.h>
+// ROCm 7+/10.2 deprecation guard (ported from upstream v0.2.38 664b737c): use hipFreeHost on HIP >= 7.
+#ifndef STRATA_GLIMMER_HIP_FREE_HOST_DEFINED
+#define STRATA_GLIMMER_HIP_FREE_HOST_DEFINED
+static inline hipError_t strata_glimmer_hip_free_host(void* ptr) noexcept {
+#if defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 7
+  return hipFreeHost(ptr);
+#else
+  return hipHostFree(ptr);
+#endif
+}
+#endif
 #endif
 
 #include <arpa/inet.h>
@@ -34,6 +47,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -44,6 +58,12 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+
+// Wave s11p77: 16 GiB HIP Graph capture bucket cap & skippable node invariants.
+static_assert(::strata::gfx1101::ext_wave5::compute_capture_buckets(16u, true).count == 4u);
+static_assert(::strata::gfx1101::ext_wave5::is_skippable_graph_node_kind(
+                  ::strata::gfx1101::ext_wave5::GraphNodeKind::Kernel));
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -227,6 +247,10 @@ struct GgufParsedFile {
         }
         ne *= e.dims[d];
       }
+      // Ported from upstream v0.2.38 (cfa9ebd3): trim trailing singleton dims on 4D GGUF tensors.
+      while (e.n_dims > 1 && e.dims[e.n_dims - 1] == 1ULL) {
+        --e.n_dims;
+      }
       if (!rd_u32(e.qtype) || !rd_u64(e.offset)) return false;
       e.n_bytes = tensor_nbytes(e.qtype, ne);
       tensors.emplace(e.name, std::move(e));
@@ -384,6 +408,7 @@ struct DFlash2GpuModel {
   float* d_g_f32 = nullptr;
   uint16_t* d_g_f16 = nullptr;
   float* d_logits = nullptr;
+  bool logits_aliased = false;  // Wave s11p65: aliases runner d_blogits_ (-11.56 MiB)
   float* d_sel_gate = nullptr;
   float* d_part_v = nullptr;
   int32_t* d_part_i = nullptr;
@@ -421,10 +446,13 @@ struct DFlash2GpuModel {
   void release() {
     auto fp = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     fp(d_slab); fp(d_kv_slab);
-    if (h_slab_pinned) { (void)hipHostFree(h_slab_pinned); h_slab_pinned = nullptr; }
+    if (h_slab_pinned) { (void)strata_glimmer_hip_free_host(h_slab_pinned); h_slab_pinned = nullptr; }
     fp(d_toks); fp(d_h); fp(d_norm); fp(d_norm_f16); fp(d_dyn); fp(d_conv_f16);
     fp(d_q); fp(d_k); fp(d_v); fp(d_attn_f16); fp(d_proj); fp(d_ffn_f16);
-    fp(d_g_f32); fp(d_g_f16); fp(d_logits); fp(d_sel_gate);
+    fp(d_g_f32); fp(d_g_f16);
+    if (!logits_aliased) { fp(d_logits); } else { d_logits = nullptr; }
+    logits_aliased = false;
+    fp(d_sel_gate);
     fp(d_part_v); fp(d_part_i); fp(d_top16_v); fp(d_top16_i);
     d_fc = nullptr; d_enc_norm = nullptr; d_out_norm = nullptr;
     d_sel_hidden = nullptr; d_sel_pred = nullptr; d_sel_succ = nullptr;
@@ -474,7 +502,7 @@ class GlimmerE2EGpuRunner {
     if (gguf_.kv_f32.count("muse-glimmer.final_logit_softcapping"))
       cfg_.final_logit_softcap = gguf_.kv_f32["muse-glimmer.final_logit_softcapping"];
 
-    max_ctx_ = std::max<uint32_t>(max_ctx, cfg_.swa_window);
+    max_ctx_ = std::clamp<uint32_t>(max_ctx, cfg_.swa_window, GlimmerConfig::kMaxContext);
 
     // Load embedded BPE tokenizer from GGUF (allow large chat_template & 439,802 merges)
     std::string tok_err;
@@ -496,14 +524,29 @@ class GlimmerE2EGpuRunner {
       return fail("hipStreamCreateWithFlags / hipEventCreateWithFlags (ctx overlap) failed");
     }
 
-    // Wave s11p58: opt-in CPU-resident token_embd (0 B GPU VRAM, strict exact "1", default OFF).
-    // BF16 token_embd (GSQ-RCO builds) cannot use the Q4_K GPU embedding kernel, so keep it CPU-resident.
+    // Wave s11p62: GPU-resident BF16 token_embd supported via launch_embd_bf16*.
+    // STRATA_GLIMMER_EMBD_CPU=1 forces CPU residency; =0 forces GPU residency;
+    // unset (auto) keeps BF16 token_embd on GPU when free VRAM fits all weights + 512 MiB headroom.
     const char* embd_cpu_env = std::getenv("STRATA_GLIMMER_EMBD_CPU");
-    embd_cpu_resident_ = (embd_cpu_env != nullptr && embd_cpu_env[0] == '1' && embd_cpu_env[1] == '\0');
-    if (!embd_cpu_resident_) {
+    const bool embd_cpu_force_on =
+        (embd_cpu_env != nullptr && embd_cpu_env[0] == '1' && embd_cpu_env[1] == '\0');
+    const bool embd_cpu_force_off =
+        (embd_cpu_env != nullptr && embd_cpu_env[0] == '0' && embd_cpu_env[1] == '\0');
+    embd_cpu_resident_ = embd_cpu_force_on;
+    if (!embd_cpu_force_on && !embd_cpu_force_off) {
       auto te_it = gguf_.tensors.find("token_embd.weight");
-      if (te_it != gguf_.tensors.end() && te_it->second.qtype == 30U) {
-        embd_cpu_resident_ = true;
+      if (te_it != gguf_.tensors.end() && strata::glimmer::embd::is_supported_qtype(te_it->second.qtype)) {
+        size_t total_with_embd = 0;
+        for (const auto& [name, e] : gguf_.tensors) {
+          total_with_embd = (total_with_embd + 255ULL) & ~255ULL;
+          total_with_embd += e.n_bytes;
+        }
+        size_t free_vram = 0, total_vram = 0;
+        constexpr size_t kMinAutoHeadroomBytes = 512ULL * 1024ULL * 1024ULL;
+        if (hipMemGetInfo(&free_vram, &total_vram) == hipSuccess &&
+            free_vram < total_with_embd + kMinAutoHeadroomBytes) {
+          embd_cpu_resident_ = true;
+        }
       }
     }
     h_tok_embd_ = nullptr;
@@ -562,6 +605,15 @@ class GlimmerE2EGpuRunner {
     if ((!d_tok_embd_ && !h_tok_embd_) || !d_output_norm_ || !d_lm_head_) {
       return fail("missing core embedding/output tensors");
     }
+    const bool tok_embd_gpu_ok =
+        (qtype_tok_embd_ == 8U || qtype_tok_embd_ == 12U ||
+         qtype_tok_embd_ == 14U || qtype_tok_embd_ == 30U);
+    if (!embd_cpu_resident_ && !tok_embd_gpu_ok) {
+      return fail("unsupported GPU token_embd.weight qtype=" + std::to_string(qtype_tok_embd_));
+    }
+    if (embd_cpu_resident_ && !strata::glimmer::embd::is_supported_qtype(qtype_tok_embd_)) {
+      return fail("unsupported CPU token_embd.weight qtype=" + std::to_string(qtype_tok_embd_));
+    }
 
     layers_.resize(cfg_.num_layers);
     for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
@@ -611,7 +663,9 @@ class GlimmerE2EGpuRunner {
     }
     const char* lmhead_w3_env = std::getenv("STRATA_GLIMMER_LMHEAD_W3");
     const bool lmhead_w3_opt_in = (lmhead_w3_env != nullptr && lmhead_w3_env[0] == '1' && lmhead_w3_env[1] == '\0');
-    use_lmhead_w3_quant_ = (qtype_lm_head_ == 23U || qtype_lm_head_ == 21U || qtype_lm_head_ == 11U) ||
+    // Wave s11p65: Enable W3 quantized LM-Head for Q8_0 (8U) and Q6_K (14U) in addition to IQ4_XS/IQ3_S/Q3_K
+    use_lmhead_w3_quant_ = (qtype_lm_head_ == 8U || qtype_lm_head_ == 14U ||
+                            qtype_lm_head_ == 23U || qtype_lm_head_ == 21U || qtype_lm_head_ == 11U) ||
                            (lmhead_w3_opt_in && qtype_lm_head_ == 12U);
 
     const char* kvq4_env = std::getenv("STRATA_GLIMMER_GLOBAL_KV_Q4");
@@ -622,7 +676,7 @@ class GlimmerE2EGpuRunner {
     } else if (kvq8_env != nullptr) {
       use_q8_global_kv_ = (kvq8_env[0] != '0');
     } else {
-      use_q8_global_kv_ = (max_ctx_ > 32768U);  // Auto-enable Q8_0 Global KV above 32K (256K = 1,768 MiB, Lean Thm 78)
+      use_q8_global_kv_ = (max_ctx_ > 8192U);   // Wave s11p63: Auto-enable Q8_0 Global KV above 8K (saves 195 MiB @ 32K)
     }
 
     const size_t kv_dim = static_cast<size_t>(cfg_.num_kv_heads) * cfg_.head_dim;
@@ -729,8 +783,12 @@ class GlimmerE2EGpuRunner {
     use_fdot2_ = (fdot2_env != nullptr && fdot2_env[0] == '1') && is_uniform_iq3xxs_q4k_;
     const char* graph_env = std::getenv("STRATA_GLIMMER_HIP_GRAPH");
     const bool graph_env_on = (graph_env == nullptr || graph_env[0] != '0');
-    // Wave s11p59: HIP Graph capture is safe iff token_embd is GPU-resident and weights are uniform IQ3_XXS+Q4_K.
-    use_hip_graph_ = graph_env_on && !embd_cpu_resident_ && is_uniform_iq3xxs_q4k_;
+    // Wave s11p62: Main-model HIP Graph unlocked for GPU-resident Q4_K (12) and BF16 (30) token_embd
+    // including GSQ-RCO mixed 10-type models (all mixed kernels are capture-safe; KV grow hoisted).
+    use_hip_graph_ = graph_env_on && !embd_cpu_resident_ &&
+                     (qtype_tok_embd_ == 8U || qtype_tok_embd_ == 12U ||
+                      qtype_tok_embd_ == 14U || qtype_tok_embd_ == 30U);
+    use_df2_draft_graph_ = graph_env_on && !embd_cpu_resident_;
     const char* overlap_ctx_env = std::getenv("STRATA_GLIMMER_OVERLAP_CTX");
     use_overlap_ctx_ = (overlap_ctx_env == nullptr || overlap_ctx_env[0] != '0');
     const char* ze_env = std::getenv("STRATA_GLIMMER_ZE_TREE");
@@ -768,7 +826,7 @@ class GlimmerE2EGpuRunner {
     {
       const char* f_env = std::getenv("STRATA_GLIMMER_DF2_LMHEAD_FUSED");
       const int v = (f_env != nullptr && f_env[0] != '\0') ? std::atoi(f_env) : 0;
-      df2_lmhead_fused_ = std::max(0, std::min(2, v));
+      df2_lmhead_fused_ = (qtype_lm_head_ == 12U) ? std::max(0, std::min(2, v)) : 0;
     }
     use_fused_lora16_ = env_default_on("STRATA_GLIMMER_FUSED_LORA16");
     use_lora_shared_x_ = env_default_off("STRATA_GLIMMER_LORA_SHARED_X");
@@ -810,14 +868,21 @@ class GlimmerE2EGpuRunner {
   bool alloc_or_grow_global_kv(uint32_t new_cap, std::string& err) {
     if (new_cap <= glob_kv_cap_ && d_kv_slab_ != nullptr) return true;
     const size_t kv_dim = static_cast<size_t>(cfg_.num_kv_heads) * cfg_.head_dim;
-    const size_t per_tok_bytes = use_q4_global_kv_
+    // Wave s11p65: Asymmetric K/V per-token byte strides (ready for K8V4 asymmetric Global KV)
+    const size_t per_tok_k_bytes = use_q4_global_kv_
+        ? (static_cast<size_t>(cfg_.num_kv_heads) * df2_hip::kKvQ4HeadBytes)
+        : (use_q8_global_kv_
+               ? (static_cast<size_t>(cfg_.num_kv_heads) * 136ULL)
+               : (kv_dim * sizeof(uint16_t)));
+    const size_t per_tok_v_bytes = use_q4_global_kv_
         ? (static_cast<size_t>(cfg_.num_kv_heads) * df2_hip::kKvQ4HeadBytes)
         : (use_q8_global_kv_
                ? (static_cast<size_t>(cfg_.num_kv_heads) * 136ULL)
                : (kv_dim * sizeof(uint16_t)));
     auto align256 = [](size_t n) { return (n + 255ULL) & ~255ULL; };
-    const size_t new_stride = align256(static_cast<size_t>(new_cap) * per_tok_bytes);
-    const size_t new_bytes = static_cast<size_t>(GlimmerConfig::kNumGlobalLayers) * new_stride * 2ULL;
+    const size_t new_k_stride = align256(static_cast<size_t>(new_cap) * per_tok_k_bytes);
+    const size_t new_v_stride = align256(static_cast<size_t>(new_cap) * per_tok_v_bytes);
+    const size_t new_bytes = static_cast<size_t>(GlimmerConfig::kNumGlobalLayers) * (new_k_stride + new_v_stride);
 
     void* new_slab = nullptr;
     if (hipMalloc(&new_slab, new_bytes) != hipSuccess) {
@@ -826,22 +891,23 @@ class GlimmerE2EGpuRunner {
     }
     hipError_t kv_err = hipMemsetAsync(new_slab, 0, new_bytes, stream_);
 
-    const size_t old_copy_bytes = static_cast<size_t>(glob_kv_cap_) * per_tok_bytes;
+    const size_t old_copy_k_bytes = static_cast<size_t>(glob_kv_cap_) * per_tok_k_bytes;
+    const size_t old_copy_v_bytes = static_cast<size_t>(glob_kv_cap_) * per_tok_v_bytes;
     const bool use_quant_global_kv = (use_q8_global_kv_ || use_q4_global_kv_);
     auto* dst_u8 = static_cast<uint8_t*>(new_slab);
     size_t off = 0;
     for (uint32_t l = 0; l < cfg_.num_layers && kv_err == hipSuccess; ++l) {
       if (!GlimmerConfig::is_global_layer(l)) continue;
-      uint8_t* nk = dst_u8 + off; off += new_stride;
-      uint8_t* nv = dst_u8 + off; off += new_stride;
-      if (d_kv_slab_ != nullptr && old_copy_bytes > 0) {
+      uint8_t* nk = dst_u8 + off; off += new_k_stride;
+      uint8_t* nv = dst_u8 + off; off += new_v_stride;
+      if (d_kv_slab_ != nullptr && old_copy_k_bytes > 0) {
         const void* ok = use_quant_global_kv ? static_cast<const void*>(d_k_caches_q8_[l])
                                              : static_cast<const void*>(d_k_caches_[l]);
         const void* ov = use_quant_global_kv ? static_cast<const void*>(d_v_caches_q8_[l])
                                              : static_cast<const void*>(d_v_caches_[l]);
-        kv_err = hipMemcpyAsync(nk, ok, old_copy_bytes, hipMemcpyDeviceToDevice, stream_);
+        kv_err = hipMemcpyAsync(nk, ok, old_copy_k_bytes, hipMemcpyDeviceToDevice, stream_);
         if (kv_err == hipSuccess) {
-          kv_err = hipMemcpyAsync(nv, ov, old_copy_bytes, hipMemcpyDeviceToDevice, stream_);
+          kv_err = hipMemcpyAsync(nv, ov, old_copy_v_bytes, hipMemcpyDeviceToDevice, stream_);
         }
       }
     }
@@ -856,8 +922,8 @@ class GlimmerE2EGpuRunner {
     off = 0;
     for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
       if (!GlimmerConfig::is_global_layer(l)) continue;
-      uint8_t* nk = dst_u8 + off; off += new_stride;
-      uint8_t* nv = dst_u8 + off; off += new_stride;
+      uint8_t* nk = dst_u8 + off; off += new_k_stride;
+      uint8_t* nv = dst_u8 + off; off += new_v_stride;
       if (use_quant_global_kv) {
         d_k_caches_q8_[l] = nk;
         d_v_caches_q8_[l] = nv;
@@ -949,14 +1015,21 @@ class GlimmerE2EGpuRunner {
       auto itb = dev_map.find(base + ".lora_b");
       if (ita == dev_map.end() || itb == dev_map.end()) return;
       const auto* ea = ita->second.second;
-      int rank = static_cast<int>(std::min(ea->dims[0], ea->dims[1]));
-      if (rank <= 0) rank = 1;
-      if (rank > 128) return;
+      const auto* eb = itb->second.second;
+      if (ea->n_dims != 2 || eb->n_dims != 2) return;
+      if (ea->qtype != eb->qtype || (ea->qtype != 0 && ea->qtype != 1)) return;
+      if (base == "token_embd.weight" && ea->qtype == 1) {
+        std::fprintf(stderr, "[glimmer] Warning: skipping unsupported F16 token_embd LoRA pair\n");
+        return;
+      }
+      const int rank_a = static_cast<int>(std::min(ea->dims[0], ea->dims[1]));
+      const int rank_b = static_cast<int>(std::min(eb->dims[0], eb->dims[1]));
+      if (rank_a <= 0 || rank_a != rank_b || rank_a > 128) return;
       dst_pair.d_a = ita->second.first;
       dst_pair.d_b = itb->second.first;
-      dst_pair.rank = rank;
+      dst_pair.rank = rank_a;
       dst_pair.is_f16 = (ea->qtype == 1);
-      dst_pair.scale = user_scale * (adapter->alpha / static_cast<float>(rank));
+      dst_pair.scale = user_scale * (adapter->alpha / static_cast<float>(rank_a));
     };
 
     bind_pair("token_embd.weight", adapter->tok_embd);
@@ -976,6 +1049,10 @@ class GlimmerE2EGpuRunner {
     if (stream_ctx_) { (void)hipStreamSynchronize(stream_ctx_); ctx_inflight_ = false; }
     loras_.push_back(std::move(adapter));
     destroy_target_graphs();
+    // Wave s11p65: Re-allocate batched scratch if LoRA-gated buffers were omitted
+    if (batched_cap_ > 0 && (!d_bnorm_ || !d_blora_tmp_ || !d_bffn_gate_ || !d_bffn_up_)) {
+      free_batched_scratch();
+    }
     ++lora_epoch_;
     prefix_cache_.invalidate(lora_epoch_);
     return true;
@@ -1016,7 +1093,7 @@ class GlimmerE2EGpuRunner {
       if (embd_cpu_resident_) {
         upload_cpu_embd_row(token_id, d_x_);
       } else {
-        e2e_hip::launch_embd_q4k(d_tok_embd_, token_id, d_x_, H, stream_);
+        dispatch_embd_gpu(token_id, d_x_, H);
       }
       for (const auto& lora : loras_) {
         if (lora->tok_embd.d_a && lora->tok_embd.d_b && !lora->tok_embd.is_f16) {
@@ -1031,9 +1108,25 @@ class GlimmerE2EGpuRunner {
     }
 
     if (use_q8_1_) {
+      // Wave s11p62: Hoist dynamic global KV grow BEFORE HIP-Graph capture/launch so hipMalloc/hipFree
+      // never executes inside hipStreamBeginCapture.
+      if (use_q8_global_kv_ || use_q4_global_kv_) {
+        const int needed_pos_end = pos + 1;
+        if (needed_pos_end > static_cast<int>(glob_kv_cap_) && glob_kv_cap_ < max_ctx_) {
+          uint32_t new_cap = glob_kv_cap_;
+          while (new_cap < static_cast<uint32_t>(needed_pos_end) && new_cap < max_ctx_) {
+            const uint32_t step = (new_cap < 65536U) ? new_cap : 65536U;
+            new_cap = std::min<uint32_t>(max_ctx_, new_cap + step);
+          }
+          std::string grow_err;
+          if (!alloc_or_grow_global_kv(new_cap, grow_err)) {
+            std::fprintf(stderr, "ERROR: global KV grow failed: %s\n", grow_err.c_str());
+          }
+        }
+      }
       auto emit_q8_1_body = [&](bool indirect) {
         if (indirect) {
-          e2e_hip::launch_embd_q4k_indirect(d_tok_embd_, d_step_state_, d_x_, H, stream_);
+          dispatch_embd_gpu_indirect(d_step_state_, d_x_, H);
           for (const auto& lora : loras_) {
             if (lora->tok_embd.d_a && lora->tok_embd.d_b && !lora->tok_embd.is_f16) {
               e2e_hip::launch_lora_embd_f32_indirect(
@@ -1078,17 +1171,6 @@ class GlimmerE2EGpuRunner {
           apply_lora_proj(l, 3, d_norm_, d_gate_, H, Q);
 
           if (is_global && (use_q8_global_kv_ || use_q4_global_kv_)) {
-            const int needed_pos_end = pos + 1;
-            if (needed_pos_end > static_cast<int>(glob_kv_cap_) && glob_kv_cap_ < max_ctx_) {
-              uint32_t new_cap = glob_kv_cap_;
-              while (new_cap < static_cast<uint32_t>(needed_pos_end) && new_cap < max_ctx_) {
-                new_cap = std::min<uint32_t>(max_ctx_, new_cap * 2U);
-              }
-              std::string grow_err;
-              if (!alloc_or_grow_global_kv(new_cap, grow_err)) {
-                std::fprintf(stderr, "ERROR: global KV grow failed: %s\n", grow_err.c_str());
-              }
-            }
             const int32_t* pos_ptr = indirect ? &d_step_state_->pos : nullptr;
             if (use_q4_global_kv_) {
               df2_hip::launch_qknorm_kvstore_q4_batched(
@@ -1218,17 +1300,19 @@ class GlimmerE2EGpuRunner {
           emit_q8_1_body(true);
         }
         int32_t next_id = 0;
-        (void)hipMemcpyAsync(&next_id, d_argmax_id_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
+        int32_t* dst_argmax = h_verify_argmax_pinned_ ? &h_verify_argmax_pinned_[0] : &next_id;
+        (void)hipMemcpyAsync(dst_argmax, d_argmax_id_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
         (void)hipStreamSynchronize(stream_);
-        return next_id;
+        return *dst_argmax;
       }
 
       emit_q8_1_body(false);
       if (!compute_logits) return -1;
       int32_t next_id = 0;
-      (void)hipMemcpyAsync(&next_id, d_argmax_id_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
+      int32_t* dst_argmax = h_verify_argmax_pinned_ ? &h_verify_argmax_pinned_[0] : &next_id;
+      (void)hipMemcpyAsync(dst_argmax, d_argmax_id_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
       (void)hipStreamSynchronize(stream_);
-      return next_id;
+      return *dst_argmax;
     }
 
     // Wave 3 RDNA3 fdot2 + 4 KiB FP16-LUT + Branchless XOR-Sign Path (default ON)
@@ -1384,16 +1468,21 @@ class GlimmerE2EGpuRunner {
     const int KV = static_cast<int>(cfg_.num_kv_heads * cfg_.head_dim);
     const float eps = cfg_.pre_norm_eps;
 
-    e2e_hip::launch_embd_q4k(d_tok_embd_, token_id, d_x_, H, stream_);
+    if (embd_cpu_resident_) {
+      upload_cpu_embd_row(token_id, d_x_);
+    } else {
+      dispatch_embd_gpu(token_id, d_x_, H);
+    }
     std::vector<float> gpu_emb(H);
     (void)hipMemcpyAsync(gpu_emb.data(), d_x_, H * sizeof(float), hipMemcpyDeviceToHost, stream_);
     (void)hipStreamSynchronize(stream_);
 
     std::vector<float> cpu_emb(H, 0.0f);
     const auto& emb_e = gguf_.tensors.at("token_embd.weight");
-    const uint8_t* emb_row = gguf_.tensor_host_ptr(emb_e) +
-        static_cast<size_t>(token_id) * (static_cast<size_t>(H) / 256ULL) * 144ULL;
-    quant::dequantize_row_q4_k(emb_row, cpu_emb.data(), static_cast<size_t>(H));
+    const strata::glimmer::embd::HostEmbdTable ref_tbl{
+        gguf_.tensor_host_ptr(emb_e), emb_e.n_bytes, qtype_tok_embd_, cfg_.vocab_size, cfg_.hidden_size};
+    (void)strata::glimmer::embd::lookup_embd_row(
+        ref_tbl, token_id, std::span<float>(cpu_emb.data(), cpu_emb.size()));
 
     auto cmp = [](const char* label, const std::vector<float>& a, const std::vector<float>& b) {
       double max_err = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
@@ -1548,13 +1637,36 @@ class GlimmerE2EGpuRunner {
     }
     df2_.kv_cap = df2_.swa_window + df2_.block_size;  // 2064 (Lean Thm 75)
 
+    // Ported from upstream v0.2.38 (cfa9ebd3): official DFlash-2 GGUFs store selector weights in Q4_K/Q8_0
+    // (or F16/F32) rather than BF16. Size the device slab for BF16 output and dequantize on load so get_u16()
+    // never interprets raw quantized bytes as BF16.
+    auto is_bf16_selector_tensor = [](const std::string& n) -> bool {
+      return n == "selector_hidden.weight" ||
+             n == "selector_predecessor.weight" ||
+             n == "selector_successor.weight";
+    };
+    auto tensor_numel = [](const GgufTensorEntry& e) -> uint64_t {
+      uint64_t ne = 1ULL;
+      for (uint32_t d = 0; d < e.n_dims; ++d) ne *= e.dims[d];
+      return ne;
+    };
+
     size_t total_bytes = 0;
     std::vector<std::pair<std::string, size_t>> layout;
     layout.reserve(df.tensors.size());
     for (const auto& [name, e] : df.tensors) {
       total_bytes = (total_bytes + 255ULL) & ~255ULL;
       layout.emplace_back(name, total_bytes);
-      total_bytes += e.n_bytes;
+      if (is_bf16_selector_tensor(name) && e.qtype != 30U) {
+        const uint64_t ne = tensor_numel(e);
+        if (ne > (std::numeric_limits<size_t>::max() / sizeof(uint16_t))) {
+          err = "DFlash-2 selector tensor element count overflow: " + name;
+          return false;
+        }
+        total_bytes += static_cast<size_t>(ne) * sizeof(uint16_t);
+      } else {
+        total_bytes += e.n_bytes;
+      }
     }
     if (hipMalloc(&df2_.d_slab, total_bytes) != hipSuccess) {
       err = "hipMalloc failed for DFlash-2 weights (" + std::to_string(total_bytes / (1024 * 1024)) + " MiB)";
@@ -1567,10 +1679,66 @@ class GlimmerE2EGpuRunner {
     for (const auto& [name, off] : layout) {
       const auto& e = df.tensors.at(name);
       uint8_t* dst = slab_u8 + off;
-      if (hipMemcpy(dst, df.tensor_host_ptr(e), e.n_bytes, hipMemcpyHostToDevice) != hipSuccess) {
-        err = "hipMemcpy failed for DFlash-2 tensor: " + name;
-        df2_.release();
-        return false;
+      if (is_bf16_selector_tensor(name) && e.qtype != 30U) {
+        const uint64_t ne = tensor_numel(e);
+        const uint64_t cols = (e.n_dims >= 1 && e.dims[0] > 0ULL) ? e.dims[0] : ne;
+        const uint64_t rows = (cols > 0ULL) ? (ne / cols) : 0ULL;
+        const uint8_t* src = df.tensor_host_ptr(e);
+        std::vector<uint16_t> bf16_buf(static_cast<size_t>(ne));
+        if (e.qtype == 0U) {  // F32
+          const auto* f32 = reinterpret_cast<const float*>(src);
+          for (size_t idx = 0; idx < bf16_buf.size(); ++idx) {
+            bf16_buf[idx] = strata::quant::fp32_to_bf16_rne(f32[idx]);
+          }
+        } else if (e.qtype == 1U) {  // F16
+          const auto* f16 = reinterpret_cast<const uint16_t*>(src);
+          for (size_t idx = 0; idx < bf16_buf.size(); ++idx) {
+            bf16_buf[idx] = strata::quant::fp32_to_bf16_rne(strata::quant::fp16_to_fp32(f16[idx]));
+          }
+        } else if (e.qtype == 8U) {  // Q8_0
+          if (cols % 32ULL != 0ULL) {
+            err = "DFlash-2 Q8_0 selector cols not multiple of 32: " + name;
+            df2_.release();
+            return false;
+          }
+          std::vector<float> row_f32(static_cast<size_t>(cols));
+          const size_t row_bytes = static_cast<size_t>((cols / 32ULL) * 34ULL);
+          for (uint64_t r = 0; r < rows; ++r) {
+            quant::dequantize_row_q8_0(src + static_cast<size_t>(r) * row_bytes, row_f32.data(), static_cast<int>(cols));
+            for (uint64_t c = 0; c < cols; ++c) {
+              bf16_buf[static_cast<size_t>(r * cols + c)] = strata::quant::fp32_to_bf16_rne(row_f32[static_cast<size_t>(c)]);
+            }
+          }
+        } else if (e.qtype == 12U) {  // Q4_K
+          if (cols % 256ULL != 0ULL) {
+            err = "DFlash-2 Q4_K selector cols not multiple of 256: " + name;
+            df2_.release();
+            return false;
+          }
+          std::vector<float> row_f32(static_cast<size_t>(cols));
+          const size_t row_bytes = static_cast<size_t>((cols / 256ULL) * 144ULL);
+          for (uint64_t r = 0; r < rows; ++r) {
+            quant::dequantize_row_q4_k(src + static_cast<size_t>(r) * row_bytes, row_f32.data(), static_cast<int>(cols));
+            for (uint64_t c = 0; c < cols; ++c) {
+              bf16_buf[static_cast<size_t>(r * cols + c)] = strata::quant::fp32_to_bf16_rne(row_f32[static_cast<size_t>(c)]);
+            }
+          }
+        } else {
+          err = "unsupported DFlash-2 selector qtype " + std::to_string(e.qtype) + " for " + name;
+          df2_.release();
+          return false;
+        }
+        if (hipMemcpy(dst, bf16_buf.data(), bf16_buf.size() * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) {
+          err = "hipMemcpy failed for dequantized DFlash-2 selector: " + name;
+          df2_.release();
+          return false;
+        }
+      } else {
+        if (hipMemcpy(dst, df.tensor_host_ptr(e), e.n_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+          err = "hipMemcpy failed for DFlash-2 tensor: " + name;
+          df2_.release();
+          return false;
+        }
       }
       dev_ptrs[name] = dst;
     }
@@ -1650,10 +1818,10 @@ class GlimmerE2EGpuRunner {
     auto af = [](auto*& p, size_t n) -> bool { return hipMalloc(&p, n * sizeof(*p)) == hipSuccess; };
     if (!af(df2_.d_toks, M) || !af(df2_.d_h, M * H) || !af(df2_.d_norm, M * H) ||
         !af(df2_.d_norm_f16, M * H) || !af(df2_.d_dyn, M * 1664ULL) || !af(df2_.d_conv_f16, M * H) ||
-        !af(df2_.d_q, M * 4096ULL) || !af(df2_.d_k, 512ULL * 1024ULL) || !af(df2_.d_v, 512ULL * 1024ULL) ||
+        !af(df2_.d_q, M * 4096ULL) || !af(df2_.d_k, 320ULL * 1024ULL) || !af(df2_.d_v, 320ULL * 1024ULL) ||
         !af(df2_.d_attn_f16, M * 4096ULL) || !af(df2_.d_proj, M * H) || !af(df2_.d_ffn_f16, M * I) ||
-        !af(df2_.d_g_f32, 512ULL * H) || !af(df2_.d_g_f16, 512ULL * H) ||
-        !af(df2_.d_logits, (M - 1ULL) * V) || !af(df2_.d_sel_gate, (M - 1ULL) * 256ULL) ||
+        !af(df2_.d_g_f32, 64ULL * H) || !af(df2_.d_g_f16, 64ULL * H) ||
+        !af(df2_.d_sel_gate, (M - 1ULL) * 256ULL) ||
         !af(df2_.d_part_v, (M - 1ULL) * 64ULL * 16ULL) || !af(df2_.d_part_i, (M - 1ULL) * 64ULL * 16ULL) ||
         !af(df2_.d_top16_v, (M - 1ULL) * 16ULL) || !af(df2_.d_top16_i, (M - 1ULL) * 16ULL)) {
       err = "hipMalloc failed for DFlash-2 scratch";
@@ -1661,7 +1829,13 @@ class GlimmerE2EGpuRunner {
       return false;
     }
 
+    // Wave s11p65: Alias df2_.d_logits onto runner d_blogits_ (-11.56 MiB, strictly disjoint phases)
+    if (d_blogits_ != nullptr && batched_cap_ >= static_cast<int>(M)) {
+      df2_.d_logits = d_blogits_;
+      df2_.logits_aliased = true;
+    }
     df2_.loaded = true;
+    if (batched_cap_ > 0 && d_btaps_f16_ == nullptr) { free_batched_scratch(); }
     prefix_cache_.invalidate(lora_epoch_);
     const char* rep_env = std::getenv("STRATA_GLIMMER_REPACK16");
     if (rep_env == nullptr || rep_env[0] != '0') {
@@ -1774,20 +1948,44 @@ class GlimmerE2EGpuRunner {
     const size_t M_logits = std::min<size_t>(M, 16ULL);
     const size_t lm_tiles = (V + 31ULL) / 32ULL;
     const size_t kv_part_elems = static_cast<size_t>(df2_hip::kKvPairPartSplitK) * M_logits * KV;
+    // Wave s11p65: Zero-loss VRAM scratch gating & disjoint-phase aliasing (-115.06 MiB @ M=512 uniform)
+    const bool has_loras = !loras_.empty();
+    const bool need_bnorm_f32 = has_loras || !is_uniform_iq3xxs_q4k_ || use_lmhead_w3_quant_;
+    const bool need_ffn_gu = has_loras || !is_uniform_iq3xxs_q4k_;
+    const bool need_blora_tmp = has_loras;
+    const size_t attn_f32_elems = M * (3ULL * Q + 2ULL * KV);
+    const bool alias_attn_into_ffn_gate = need_ffn_gu && (M * I >= attn_f32_elems);
+    battn_f16_aliased_ = (I >= Q);
     auto af = [](auto*& p, size_t n) -> bool { return hipMalloc(&p, n * sizeof(*p)) == hipSuccess; };
-    if (!af(d_btoks_, M) || !af(d_bx_, M * H) || !af(d_bnorm_, M * H) || !af(d_bnorm_f16_, M * H) ||
-        !af(d_bq_, M * Q) || !af(d_bk_, M * KV) || !af(d_bv_, M * KV) ||
-        !af(d_bk_part_, kv_part_elems) || !af(d_bv_part_, kv_part_elems) || !af(d_bgate_, M * Q) ||
-        !af(d_battn_f32_, M * Q) || !af(d_battn_f16_, M * Q) || !af(d_bproj_, M * H) ||
-        !af(d_bffn_gate_, M * I) || !af(d_bffn_up_, M * I) || !af(d_bffn_f16_, M * I) ||
+    if (!af(d_btoks_, M) || !af(d_bx_, M * H) ||
+        (need_bnorm_f32 && !af(d_bnorm_, M * H)) || !af(d_bnorm_f16_, M * H) ||
+        !af(d_bk_part_, kv_part_elems) || !af(d_bv_part_, kv_part_elems) ||
+        (!battn_f16_aliased_ && !af(d_battn_f16_, M * Q)) || !af(d_bproj_, M * H) ||
+        (need_ffn_gu && (!af(d_bffn_gate_, M * I) || !af(d_bffn_up_, M * I))) ||
+        (!alias_attn_into_ffn_gate && !af(d_battn_pool_, attn_f32_elems)) ||
+        !af(d_bffn_f16_, M * I) ||
         !af(d_blogits_, M_logits * V) || !af(d_bargmax_, M_logits) ||
         !af(d_blm_part_v_, M_logits * lm_tiles) || !af(d_blm_part_i_, M_logits * lm_tiles) ||
-        !af(d_blora_tmp_, M * runner_w2::kBloraTmpFloatsPerM) || !af(d_btaps_f16_, M * 5ULL * H) ||
-        !af(d_bxq8_, M * (std::max(H, I) / 32ULL) * 36ULL)) {
+        (need_blora_tmp && !af(d_blora_tmp_, M * runner_w2::kBloraTmpFloatsPerM)) ||
+        (df2_.loaded && !af(d_btaps_f16_, M * 5ULL * H)) ||
+        !af(d_bxq8_, M_logits * (std::max(H, I) / 32ULL) * 36ULL)) {
       free_batched_scratch();
       return false;
     }
-    blora_tmp_cap_floats_ = M * runner_w2::kBloraTmpFloatsPerM;
+    float* attn_base = alias_attn_into_ffn_gate ? d_bffn_gate_ : d_battn_pool_;
+    d_bq_        = attn_base;
+    d_bgate_     = attn_base + M * Q;
+    d_battn_f32_ = attn_base + M * (2ULL * Q);
+    d_bk_        = attn_base + M * (3ULL * Q);
+    d_bv_        = attn_base + M * (3ULL * Q + KV);
+    if (battn_f16_aliased_) {
+      d_battn_f16_ = d_bffn_f16_;
+    }
+    if (df2_.loaded && M_logits >= static_cast<size_t>(df2_.block_size)) {
+      df2_.d_logits = d_blogits_;
+      df2_.logits_aliased = true;
+    }
+    blora_tmp_cap_floats_ = need_blora_tmp ? (M * runner_w2::kBloraTmpFloatsPerM) : 0ULL;
     if (use_iq3_i8_wmma_) {
       const size_t max_k = std::max(H, I);
       if (!af(d_bq8_i8_, M * max_k) ||
@@ -1811,12 +2009,13 @@ class GlimmerE2EGpuRunner {
       const size_t f16_bytes = align256(kTreeNodes * static_cast<size_t>(cfg_.num_kv_heads) * 128ULL * sizeof(uint16_t));
       const size_t q8_bytes  = align256(kTreeNodes * static_cast<size_t>(cfg_.num_kv_heads) * 136ULL);
       const size_t q4_bytes  = align256(kTreeNodes * static_cast<size_t>(cfg_.num_kv_heads) * df2_hip::kKvQ4HeadBytes);
-      const size_t quant_bytes = use_q4_global_kv_ ? q4_bytes : q8_bytes;
+      const size_t quant_k_bytes = use_q4_global_kv_ ? q4_bytes : q8_bytes;
+      const size_t quant_v_bytes = use_q4_global_kv_ ? q4_bytes : q8_bytes;
       const bool use_quant_global_kv = (use_q8_global_kv_ || use_q4_global_kv_);
       size_t total = 0;
       for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
         const bool is_glob = GlimmerConfig::is_global_layer(l);
-        total += 2ULL * ((is_glob && use_quant_global_kv) ? quant_bytes : f16_bytes);
+        total += (is_glob && use_quant_global_kv) ? (quant_k_bytes + quant_v_bytes) : (2ULL * f16_bytes);
       }
       if (hipMalloc(&d_tree_kv_slab_, total) != hipSuccess) {
         free_batched_scratch();
@@ -1832,8 +2031,8 @@ class GlimmerE2EGpuRunner {
       for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
         const bool is_glob = GlimmerConfig::is_global_layer(l);
         if (is_glob && use_quant_global_kv) {
-          d_k_tree_q8_[l] = u8 + off; off += quant_bytes;
-          d_v_tree_q8_[l] = u8 + off; off += quant_bytes;
+          d_k_tree_q8_[l] = u8 + off; off += quant_k_bytes;
+          d_v_tree_q8_[l] = u8 + off; off += quant_v_bytes;
         } else {
           d_k_tree_f16_[l] = reinterpret_cast<uint16_t*>(u8 + off); off += f16_bytes;
           d_v_tree_f16_[l] = reinterpret_cast<uint16_t*>(u8 + off); off += f16_bytes;
@@ -1847,9 +2046,16 @@ class GlimmerE2EGpuRunner {
   void free_batched_scratch() {
     auto fp = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     fp(d_btoks_); fp(d_bx_); fp(d_bnorm_); fp(d_bnorm_f16_);
-    fp(d_bq_); fp(d_bk_); fp(d_bv_); fp(d_bk_part_); fp(d_bv_part_); fp(d_bgate_);
-    fp(d_battn_f32_); fp(d_battn_f16_); fp(d_bproj_);
+    // Aliased attention pointers are owned by d_bffn_gate_ or d_battn_pool_
+    d_bq_ = nullptr; d_bk_ = nullptr; d_bv_ = nullptr;
+    d_bgate_ = nullptr; d_battn_f32_ = nullptr;
+    fp(d_battn_pool_);
+    fp(d_bk_part_); fp(d_bv_part_);
+    if (!battn_f16_aliased_) { fp(d_battn_f16_); } else { d_battn_f16_ = nullptr; }
+    battn_f16_aliased_ = false;
+    fp(d_bproj_);
     fp(d_bffn_gate_); fp(d_bffn_up_); fp(d_bffn_f16_);
+    if (df2_.logits_aliased) { df2_.d_logits = nullptr; df2_.logits_aliased = false; }
     fp(d_blogits_); fp(d_bargmax_); fp(d_blm_part_v_); fp(d_blm_part_i_);
     fp(d_blora_tmp_); fp(d_btaps_f16_); fp(d_bxq8_);
     fp(d_bq8_i8_); fp(d_bq8_scale_);
@@ -1964,7 +2170,8 @@ class GlimmerE2EGpuRunner {
                                     bool stop_after_tap50 = false,
                                     bool skip_tap_at_begin = false,
                                     bool use_tree = false,
-                                    bool dump_full_logits = false) {
+                                    bool dump_full_logits = false,
+                                    const int32_t* h_tokens = nullptr) {
     const int H = static_cast<int>(cfg_.hidden_size);
     const int Q = static_cast<int>(cfg_.num_q_heads * cfg_.head_dim);
     const int KV = static_cast<int>(cfg_.num_kv_heads * cfg_.head_dim);
@@ -1974,15 +2181,20 @@ class GlimmerE2EGpuRunner {
 
     if (run_embed) {
       if (embd_cpu_resident_) {
-        std::vector<int32_t> htoks(static_cast<size_t>(M));
-        (void)hipMemcpyAsync(htoks.data(), d_btoks_,
-                             static_cast<size_t>(M) * sizeof(int32_t),
-                             hipMemcpyDeviceToHost, stream_);
-        (void)hipStreamSynchronize(stream_);
+        std::vector<int32_t> htoks_buf;
+        const int32_t* tok_ptr = h_tokens;
+        if (tok_ptr == nullptr) {
+          htoks_buf.resize(static_cast<size_t>(M));
+          (void)hipMemcpyAsync(htoks_buf.data(), d_btoks_,
+                               static_cast<size_t>(M) * sizeof(int32_t),
+                               hipMemcpyDeviceToHost, stream_);
+          (void)hipStreamSynchronize(stream_);
+          tok_ptr = htoks_buf.data();
+        }
         h_bx_embd_.resize(static_cast<size_t>(M) * static_cast<size_t>(H));
         for (int m = 0; m < M; ++m) {
           const auto lk = strata::glimmer::embd::lookup_embd_row(
-              h_tok_embd_tbl_, htoks[static_cast<size_t>(m)],
+              h_tok_embd_tbl_, tok_ptr[static_cast<size_t>(m)],
               std::span<float>(h_bx_embd_.data() + static_cast<size_t>(m) * static_cast<size_t>(H),
                                static_cast<size_t>(H)));
           if (lk != strata::glimmer::embd::LookupStatus::kOk) {
@@ -1994,9 +2206,9 @@ class GlimmerE2EGpuRunner {
                              h_bx_embd_.size() * sizeof(float),
                              hipMemcpyHostToDevice, stream_);
       } else {
-        df2_hip::launch_embd_q4k_batched(d_tok_embd_, d_btoks_, d_bx_, M, H,
-                                         /*apply_embd_norm=*/has_loras ? 0 : 1,
-                                         GlimmerConfig::kPreNormEps, stream_);
+        dispatch_embd_gpu_batched(d_btoks_, d_bx_, M, H,
+                                  /*apply_embd_norm=*/has_loras ? 0 : 1,
+                                  GlimmerConfig::kPreNormEps, stream_);
       }
       if (has_loras) {
         for (const auto& ad : loras_) {
@@ -2015,6 +2227,30 @@ class GlimmerE2EGpuRunner {
                                             GlimmerConfig::kPreNormEps, stream_);
       }
     }
+
+    static const bool s_sudot4_m16_env = []() {
+      const char* e = std::getenv("STRATA_GLIMMER_M16_SUDOT4");
+      return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    static const bool s_attn_fused_i8_epilogue = []() {
+      const char* e = std::getenv("STRATA_GLIMMER_ATTN_FUSED_I8_EPILOGUE");
+      return e != nullptr && e[0] == '1';
+    }();
+    static const bool s_diag_enabled = (std::getenv("STRATA_GLIMMER_DIAG") != nullptr);
+    const bool use_sudot4_m16 = is_uniform_iq3xxs_q4k_ && (M <= 16) && s_sudot4_m16_env;
+    const auto iq3_i8_policy = strata::glimmer::guard::resolve_iq3_i8_wmma_policy(
+        iq3_i8_wmma_mode_,
+        strata::glimmer::guard::Iq3I8WmmaRuntimeContext{
+            repacked16_,
+            use_sudot4_m16,
+            (d_bq8_i8_ != nullptr && d_bq8_scale_ != nullptr &&
+             d_bffn_q8_i8_ != nullptr && d_bffn_q8_scale_ != nullptr),
+            (logits_all || !compute_last_logit),
+            M,
+        },
+        strata::glimmer::guard::kDefaultEnableIq3I8Wmma);
+    const bool use_iq3_i8 = is_uniform_iq3xxs_q4k_ && iq3_i8_policy.active;
+    const bool need_f32_norm = has_loras || !is_uniform_iq3xxs_q4k_;
 
     const uint32_t l_end = (layer_end < 0)
         ? cfg_.num_layers
@@ -2038,30 +2274,6 @@ class GlimmerE2EGpuRunner {
         }
         return false;
       }();
-
-      static const bool s_sudot4_m16_env = []() {
-        const char* e = std::getenv("STRATA_GLIMMER_M16_SUDOT4");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
-      }();
-      static const bool s_attn_fused_i8_epilogue = []() {
-        const char* e = std::getenv("STRATA_GLIMMER_ATTN_FUSED_I8_EPILOGUE");
-        return e != nullptr && e[0] == '1';
-      }();
-      static const bool s_diag_enabled = (std::getenv("STRATA_GLIMMER_DIAG") != nullptr);
-      const bool use_sudot4_m16 = is_uniform_iq3xxs_q4k_ && (M <= 16) && s_sudot4_m16_env;
-      const auto iq3_i8_policy = strata::glimmer::guard::resolve_iq3_i8_wmma_policy(
-          iq3_i8_wmma_mode_,
-          strata::glimmer::guard::Iq3I8WmmaRuntimeContext{
-              repacked16_,
-              use_sudot4_m16,
-              (d_bq8_i8_ != nullptr && d_bq8_scale_ != nullptr &&
-               d_bffn_q8_i8_ != nullptr && d_bffn_q8_scale_ != nullptr),
-              (logits_all || !compute_last_logit),
-              M,
-          },
-          strata::glimmer::guard::kDefaultEnableIq3I8Wmma);
-      const bool use_iq3_i8 = is_uniform_iq3xxs_q4k_ && iq3_i8_policy.active;
-      const bool need_f32_norm = has_loras || !is_uniform_iq3xxs_q4k_;
 
       if (l == 0) {
         if (use_iq3_i8) {
@@ -2467,7 +2679,8 @@ class GlimmerE2EGpuRunner {
     if (needed_pos_end > static_cast<int>(glob_kv_cap_) && glob_kv_cap_ < max_ctx_) {
       uint32_t new_cap = glob_kv_cap_;
       while (new_cap < static_cast<uint32_t>(needed_pos_end) && new_cap < max_ctx_) {
-        new_cap = std::min<uint32_t>(max_ctx_, new_cap * 2U);
+        const uint32_t step = (new_cap < 65536U) ? new_cap : 65536U;
+        new_cap = std::min<uint32_t>(max_ctx_, new_cap + step);
       }
       std::string grow_err;
       if (!alloc_or_grow_global_kv(new_cap, grow_err)) {
@@ -2611,7 +2824,7 @@ class GlimmerE2EGpuRunner {
       }
     } else {
       enqueue_forward_batched_body(M, start_pos, capture_df2_taps, logits_all, !out_argmax.empty(), nullptr,
-                                   0, -1, true, false, false, use_tree, dump_logits_active);
+                                   0, -1, true, false, false, use_tree, dump_logits_active, tokens);
     }
 
     if (logits_all) {
@@ -2672,20 +2885,29 @@ class GlimmerE2EGpuRunner {
     const size_t V = cfg_.vocab_size;
     const size_t M_logits = std::min<size_t>(M, 16ULL);
     const size_t lm_tiles = (V + 31ULL) / 32ULL;
+    const bool has_loras = !loras_.empty();
+    const bool need_bnorm_f32 = has_loras || !is_uniform_iq3xxs_q4k_ || use_lmhead_w3_quant_;
+    const bool need_ffn_gu = has_loras || !is_uniform_iq3xxs_q4k_;
+    const bool need_blora_tmp = has_loras;
+    const size_t attn_f32_per_m = (3ULL * Q + 2ULL * KV) * sizeof(float);
+    const size_t ffn_or_attn_f32_per_m = need_ffn_gu
+        ? (2ULL * I * sizeof(float) + ((I >= (3ULL * Q + 2ULL * KV)) ? 0ULL : attn_f32_per_m))
+        : attn_f32_per_m;
+    const size_t attn_f16_per_m = (I >= Q) ? 0ULL : (Q * sizeof(uint16_t));
     const size_t lin =
         M * (sizeof(int32_t) +
-             H * (2ULL * sizeof(float) + sizeof(uint16_t) + sizeof(float)) +
-             Q * (3ULL * sizeof(float) + sizeof(uint16_t)) +
-             KV * (2ULL * sizeof(float)) +
-             I * (2ULL * sizeof(float) + sizeof(uint16_t)) +
-             runner_w2::kBloraTmpFloatsPerM * sizeof(float) +
-             5ULL * H * sizeof(uint16_t) +
-             (std::max(H, I) / 32ULL) * 36ULL);
+             H * ((need_bnorm_f32 ? 2ULL : 1ULL) * sizeof(float) + sizeof(uint16_t) + sizeof(float)) +
+             attn_f16_per_m +
+             ffn_or_attn_f32_per_m +
+             I * sizeof(uint16_t) +
+             (need_blora_tmp ? (runner_w2::kBloraTmpFloatsPerM * sizeof(float)) : 0ULL) +
+             (df2_.loaded ? (5ULL * H * sizeof(uint16_t)) : 0ULL));
     const size_t kv_part_bytes =
         2ULL * static_cast<size_t>(df2_hip::kKvPairPartSplitK) * M_logits * KV * sizeof(float);
     const size_t fixed_logits =
         M_logits * (V * sizeof(float) + sizeof(int32_t) +
-                    lm_tiles * (sizeof(float) + sizeof(int32_t))) +
+                    lm_tiles * (sizeof(float) + sizeof(int32_t)) +
+                    (std::max(H, I) / 32ULL) * 36ULL) +
         kv_part_bytes;
     size_t extra_bytes = 0ULL;
     if (use_iq3_i8_wmma_) {
@@ -2699,12 +2921,13 @@ class GlimmerE2EGpuRunner {
       const size_t f16_bytes = align256(kTreeNodes * static_cast<size_t>(cfg_.num_kv_heads) * 128ULL * sizeof(uint16_t));
       const size_t q8_bytes = align256(kTreeNodes * static_cast<size_t>(cfg_.num_kv_heads) * 136ULL);
       const size_t q4_bytes = align256(kTreeNodes * static_cast<size_t>(cfg_.num_kv_heads) * df2_hip::kKvQ4HeadBytes);
-      const size_t quant_bytes = use_q4_global_kv_ ? q4_bytes : q8_bytes;
+      const size_t quant_k_bytes = use_q4_global_kv_ ? q4_bytes : q8_bytes;
+      const size_t quant_v_bytes = use_q4_global_kv_ ? q4_bytes : q8_bytes;
       const bool use_quant_global_kv = (use_q8_global_kv_ || use_q4_global_kv_);
       size_t tree_kv = 0ULL;
       for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
         const bool is_glob = GlimmerConfig::is_global_layer(l);
-        tree_kv += 2ULL * ((is_glob && use_quant_global_kv) ? quant_bytes : f16_bytes);
+        tree_kv += (is_glob && use_quant_global_kv) ? (quant_k_bytes + quant_v_bytes) : (2ULL * f16_bytes);
       }
       extra_bytes += kTreeNodes * (sizeof(int32_t) + sizeof(uint16_t) + sizeof(int32_t) + 5ULL * H * sizeof(uint16_t)) +
                      tree_kv;
@@ -2749,8 +2972,28 @@ class GlimmerE2EGpuRunner {
     return 64;
   }
 
-  // Wave s11p39: Offload DFlash-2 weights (~1.74 GiB) to pinned host RAM during long prefill.
+  // Wave s11p65: Optional hook for VisionPipeline RAM-loan eviction under W10 VRAM pressure.
+  void attach_vision_pipeline(VisionPipeline* vp, IVisionEncoderBackend* backend) noexcept {
+    vision_pipeline_ = vp;
+    vision_gpu_backend_ = backend;
+  }
+
+  // Wave s11p39 + s11p65: Offload DFlash-2 (~1.48 GiB Q4_0) and idle Vision mmproj (~1.55 GiB)
+  // to pinned host RAM during long prefill or when live VRAM drops below W10 reserve curve.
   void offload_df2_weights_for_prefill(int uncached_prompt_tokens) {
+    size_t live_free_b = 0ULL, live_total_b = 0ULL;
+    bool low_vram = false;
+    if (hipMemGetInfo(&live_free_b, &live_total_b) == hipSuccess && live_total_b > 0ULL) {
+      const uint64_t total_mib = static_cast<uint64_t>(live_total_b >> 20);
+      const uint64_t w10_reserve_b =
+          w7_hotpath::compute_vram_reserve_mib_w10_via_w7(total_mib) * (1024ULL * 1024ULL);
+      low_vram = (live_free_b < w10_reserve_b);
+      if (vision_pipeline_ != nullptr && vision_gpu_backend_ != nullptr) {
+        (void)vision_pipeline_->evict_if_idle_or_low_vram(
+            vision_gpu_backend_, static_cast<uint64_t>(live_free_b),
+            static_cast<uint64_t>(live_total_b), nullptr);
+      }
+    }
     if (!df2_.loaded || df2_.slab_offloaded || !df2_.d_slab || df2_.slab_bytes == 0) return;
     int min_tokens = df2_.swa_window + 2048;
     if (const char* ev = std::getenv("STRATA_GLIMMER_DF2_PREFILL_OFFLOAD_MIN")) {
@@ -2758,7 +3001,7 @@ class GlimmerE2EGpuRunner {
       if (parsed <= 0) return;
       min_tokens = parsed;
     }
-    if (uncached_prompt_tokens < min_tokens) return;
+    if (uncached_prompt_tokens < min_tokens && !low_vram) return;
     if (ctx_inflight_) { (void)hipStreamSynchronize(stream_ctx_); ctx_inflight_ = false; }
     (void)hipStreamSynchronize(stream_);
     if (!df2_.h_slab_pinned) {
@@ -2767,7 +3010,7 @@ class GlimmerE2EGpuRunner {
         return;
       }
       if (hipMemcpy(df2_.h_slab_pinned, df2_.d_slab, df2_.slab_bytes, hipMemcpyDeviceToHost) != hipSuccess) {
-        (void)hipHostFree(df2_.h_slab_pinned);
+        (void)strata_glimmer_hip_free_host(df2_.h_slab_pinned);
         df2_.h_slab_pinned = nullptr;
         return;
       }
@@ -2795,8 +3038,9 @@ class GlimmerE2EGpuRunner {
       free_batched_scratch();
     }
     size_t vram_free_b = 0U, vram_total_b = 0U;
+    const size_t min_scratch_b = estimate_batched_scratch_bytes(64);
     if (hipMemGetInfo(&vram_free_b, &vram_total_b) == hipSuccess &&
-        vram_free_b < df2_.slab_bytes + (64ULL << 20)) {
+        vram_free_b < df2_.slab_bytes + min_scratch_b + (64ULL << 20)) {
       return false;
     }
     void* new_slab = nullptr;
@@ -2818,6 +3062,13 @@ class GlimmerE2EGpuRunner {
 
   void df2_commit_context_on_stream(int L, int start_pos, int tap_row_offset, hipStream_t s) {
     if (!df2_.loaded || df2_.slab_offloaded || !df2_.d_slab || !d_btaps_f16_ || L <= 0) return;
+    if (L > 64) {
+      for (int off = 0; off < L; off += 64) {
+        const int chunk = std::min(64, L - off);
+        df2_commit_context_on_stream(chunk, start_pos + off, tap_row_offset + off, s);
+      }
+      return;
+    }
     const int H = static_cast<int>(cfg_.hidden_size);
     const uint16_t* taps_ptr = d_btaps_f16_ + static_cast<size_t>(tap_row_offset) * (5ULL * H);
     df2_hip::launch_gemm_wmma_q4k(df2_.d_fc, taps_ptr, df2_.d_g_f32, L, H, 5 * H, 1.0f, 0.0f, s, repacked16_);
@@ -2827,7 +3078,7 @@ class GlimmerE2EGpuRunner {
       const char* e = std::getenv("STRATA_GLIMMER_DF2_CTX_KV_BATCH5");
       return (e != nullptr && e[0] == '1');
     }();
-    if (s_ctx_kv_batch5 && df2_.num_layers == 5 && (5 * L <= 64)) {
+    if (s_ctx_kv_batch5 && df2_.num_layers == 5 && (5 * L <= 320)) {
       const size_t layer_kv_stride = static_cast<size_t>(L) * 1024ULL;
       df2_hip::Df2KvInject5Args args{};
       for (int l = 0; l < 5; ++l) {
@@ -2894,7 +3145,7 @@ class GlimmerE2EGpuRunner {
   }
 
   void df2_commit_tree_context(const df2_tree::TreeVerifyResult& vr, int base_pos) {
-    if (!df2_.loaded || vr.accepted_len == 0) return;
+    if (!df2_.loaded || !d_btaps_f16_ || !d_btaps_compact_f16_ || vr.accepted_len == 0) return;
     const size_t row_bytes = 5ULL * static_cast<size_t>(cfg_.hidden_size) * sizeof(uint16_t);
     const int L = static_cast<int>(vr.accepted_len);
     for (int i = 0; i < L; ++i) {
@@ -3036,8 +3287,8 @@ class GlimmerE2EGpuRunner {
                                             M, H, df2_.eps, stream_);
       }
     } else {
-      df2_hip::launch_embd_q4k_batched(d_tok_embd_, df2_.d_toks, df2_.d_h, M, H,
-                                       apply_emb_norm, df2_.eps, stream_);
+      dispatch_embd_gpu_batched(df2_.d_toks, df2_.d_h, M, H,
+                                apply_emb_norm, df2_.eps, stream_);
     }
 
     static const int df2_neox = (std::getenv("STRATA_GLIMMER_DF2_ROPE_NORM") != nullptr) ? 0 : 1;
@@ -3126,13 +3377,13 @@ class GlimmerE2EGpuRunner {
       const char* sel_env = std::getenv("STRATA_GLIMMER_DF2_SELECTOR");
       return (sel_env == nullptr || sel_env[0] != '0') ? 1 : 0;
     }();
-    if (df2_lmhead_fused_ == 2 && !use_selector && lm_cap <= 0.0f) {
+    if (df2_lmhead_fused_ == 2 && qtype_lm_head_ == 12U && !use_selector && lm_cap <= 0.0f) {
       df2_hip::launch_df2_lmhead_q4k_top2_and_select(
           d_lm_head_, slots_f16, df2_.d_logits, df2_.d_sel_gate,
           df2_.d_sel_pred, df2_.d_sel_succ, anchor_tok, M_slots, V, H,
           df2_.selector_rank, lm_mult, df2_.d_top16_v, df2_.d_top16_i,
           df2_.d_toks, use_selector, stream_, repacked16_, d_anchor_ptr);
-    } else if (df2_lmhead_fused_ >= 1) {
+    } else if (df2_lmhead_fused_ >= 1 && qtype_lm_head_ == 12U) {
       df2_hip::launch_gemm_wmma_q4k_direct_a(
           d_lm_head_, slots_f16, df2_.d_logits, M_slots, V, H, lm_mult, lm_cap, stream_, repacked16_);
       df2_hip::launch_gemm_wmma_bf16(df2_.d_sel_hidden, slots_f16, df2_.d_sel_gate,
@@ -3166,6 +3417,10 @@ class GlimmerE2EGpuRunner {
       out_block16.assign(1, anchor_tok);
       return;
     }
+    if (!df2_.d_logits && !ensure_batched_scratch(std::max(16, df2_.block_size))) {
+      out_block16.assign(1, anchor_tok);
+      return;
+    }
     if (ctx_inflight_) {
       (void)hipStreamWaitEvent(stream_, ev_ctx_done_, 0);
       ctx_inflight_ = false;
@@ -3182,7 +3437,7 @@ class GlimmerE2EGpuRunner {
     (void)hipMemcpyAsync(df2_.d_toks, df2_inp_src, static_cast<size_t>(M) * sizeof(int32_t),
                          hipMemcpyHostToDevice, stream_);
 
-    if (use_hip_graph_) {
+    if (use_df2_draft_graph_) {
       e2e_hip::StepStateDev st{anchor_tok, ctx_len};
       {
       const e2e_hip::StepStateDev* st_src = &st;
@@ -3330,6 +3585,52 @@ class GlimmerE2EGpuRunner {
     }
   }
 
+  // Wave s11p67: Shared chunked prefill loop (used by both generate_and_bench and generate_stream).
+  bool run_prefill_chunks(
+      const std::vector<int32_t>& prompt_ids,
+      int start_off,
+      int32_t& next_tok,
+      const std::function<bool()>& on_prefill_keepalive,
+      bool warn_restore_skip) {
+    const int total_p = static_cast<int>(prompt_ids.size());
+    offload_df2_weights_for_prefill(total_p - start_off);
+    int chunk_sz = select_prefill_chunk_sz(total_p - start_off);
+    const int df2_commit_start = std::max(0, total_p - df2_.swa_window);
+    auto last_keepalive = std::chrono::steady_clock::now();
+    for (int off = start_off; off < total_p; ) {
+      if (on_prefill_keepalive) {
+        const auto now_ka = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now_ka - last_keepalive).count() >= 5) {
+          last_keepalive = now_ka;
+          if (!on_prefill_keepalive()) return false;
+        }
+      }
+      int cur_m = std::min(chunk_sz, total_p - off);
+      bool need_taps = df2_.loaded && (off + cur_m > df2_commit_start);
+      if (need_taps && df2_.slab_offloaded) {
+        if (restore_df2_weights_from_ram()) {
+          chunk_sz = select_prefill_chunk_sz(total_p - off);
+          cur_m = std::min(chunk_sz, total_p - off);
+        } else if (warn_restore_skip) {
+          std::fprintf(stderr, "[glimmer] WARN: DFlash-2 VRAM restore skipped (insufficient headroom); falling back to AR decode\n");
+        }
+        need_taps = df2_.loaded && !df2_.slab_offloaded && (off + cur_m > df2_commit_start);
+      }
+      const bool last_chunk = (off + cur_m == total_p);
+      std::vector<int32_t> argmax_out(last_chunk ? 1 : 0);
+      if (!forward_batched(prompt_ids.data() + off, cur_m, off, need_taps, false, argmax_out)) {
+        return false;
+      }
+      if (need_taps && !df2_.slab_offloaded && df2_.d_slab != nullptr) {
+        const int c_beg = std::max(off, df2_commit_start);
+        df2_commit_context(off + cur_m - c_beg, c_beg, c_beg - off);
+      }
+      if (last_chunk && !argmax_out.empty()) next_tok = argmax_out[0];
+      off += cur_m;
+    }
+    return true;
+  }
+
   void generate_and_bench(const std::string& prompt, uint32_t max_new_tokens, bool show_text = true) {
     if (std::getenv("STRATA_GLIMMER_GSQ_WMMA_TEST") != nullptr) run_gsq_wmma_selftest();
     prefix_cache_.invalidate(lora_epoch_);
@@ -3363,25 +3664,7 @@ class GlimmerE2EGpuRunner {
     auto t_pf0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
     if (use_wmma_pf) {
-      const int total_p = static_cast<int>(prompt_ids.size());
-      offload_df2_weights_for_prefill(total_p);
-      const int chunk_sz = select_prefill_chunk_sz(total_p);
-      const int df2_commit_start = std::max(0, total_p - df2_.swa_window);
-      for (int off = 0; off < total_p; off += chunk_sz) {
-        const int cur_m = std::min(chunk_sz, total_p - off);
-        const bool last_chunk = (off + cur_m == total_p);
-        const bool need_taps = df2_.loaded && (off + cur_m > df2_commit_start);
-        if (need_taps && df2_.slab_offloaded) {
-          restore_df2_weights_from_ram();
-        }
-        std::vector<int32_t> argmax_out(last_chunk ? 1 : 0);
-        forward_batched(prompt_ids.data() + off, cur_m, off, need_taps, false, argmax_out);
-        if (need_taps) {
-          const int c_beg = std::max(off, df2_commit_start);
-          df2_commit_context(off + cur_m - c_beg, c_beg, c_beg - off);
-        }
-        if (last_chunk && !argmax_out.empty()) next_tok = argmax_out[0];
-      }
+      (void)run_prefill_chunks(prompt_ids, 0, next_tok, nullptr, false);
     } else {
       for (size_t i = 0; i < prompt_ids.size(); ++i) {
         const bool last = (i + 1 == prompt_ids.size());
@@ -3699,44 +3982,9 @@ class GlimmerE2EGpuRunner {
     const auto reuse = prefix_cache_.plan_reuse(active_prompt, lora_epoch_);
     const int start_off = static_cast<int>(reuse.reuse_len);
 
-    offload_df2_weights_for_prefill(total_p - start_off);
-    const int chunk_sz = select_prefill_chunk_sz(total_p - start_off);
-    const int df2_commit_start = std::max(0, total_p - df2_.swa_window);
-
     const auto t_prefill_start = std::chrono::steady_clock::now();
-    auto last_keepalive = t_prefill_start;
     int32_t next_tok = 0;
-    bool prefill_ok = true;
-    for (int off = start_off; off < total_p; off += chunk_sz) {
-      if (on_prefill_keepalive) {
-        const auto now_ka = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::seconds>(now_ka - last_keepalive).count() >= 5) {
-          last_keepalive = now_ka;
-          if (!on_prefill_keepalive()) {
-            prefill_ok = false;
-            break;
-          }
-        }
-      }
-      const int cur_m = std::min(chunk_sz, total_p - off);
-      const bool last_chunk = (off + cur_m == total_p);
-      const bool need_taps = df2_.loaded && (off + cur_m > df2_commit_start);
-      if (need_taps && df2_.slab_offloaded) {
-        if (!restore_df2_weights_from_ram()) {
-        std::fprintf(stderr, "[glimmer] WARN: DFlash-2 VRAM restore skipped (insufficient headroom); falling back to AR decode\n");
-      }
-      }
-      std::vector<int32_t> argmax_out(last_chunk ? 1 : 0);
-      if (!forward_batched(active_prompt.data() + off, cur_m, off, need_taps, false, argmax_out)) {
-        prefill_ok = false;
-        break;
-      }
-      if (need_taps && !df2_.slab_offloaded && df2_.d_slab != nullptr) {
-        const int c_beg = std::max(off, df2_commit_start);
-        df2_commit_context(off + cur_m - c_beg, c_beg, c_beg - off);
-      }
-      if (last_chunk && !argmax_out.empty()) next_tok = argmax_out[0];
-    }
+    const bool prefill_ok = run_prefill_chunks(active_prompt, start_off, next_tok, on_prefill_keepalive, true);
     (void)hipStreamSynchronize(stream_);
     if (!prefill_ok) {
       prefix_cache_.invalidate(lora_epoch_);
@@ -3917,7 +4165,7 @@ class GlimmerE2EGpuRunner {
     free_ptr(d_xf16_);
     free_ptr(d_step_state_);
     auto free_host_pinned = [](auto*& hp) {
-      if (hp) { (void)hipHostFree(hp); hp = nullptr; }
+      if (hp) { (void)strata_glimmer_hip_free_host(hp); hp = nullptr; }
     };
     free_host_pinned(h_block16_pinned_);
     free_host_pinned(h_verify_argmax_pinned_);
@@ -3965,6 +4213,71 @@ class GlimmerE2EGpuRunner {
   std::vector<float> h_bx_embd_;
   float* d_lmhead_part_val_ = nullptr;
   int32_t* d_lmhead_part_idx_ = nullptr;
+
+  // Wave s11p63: Multi-format GPU token_embd dispatch (Q4_K=12, Q6_K=14, Q8_0=8, BF16=30).
+  void dispatch_embd_gpu(int32_t token_id, float* d_dst, int H) const {
+    switch (qtype_tok_embd_) {
+      case 30U:
+        e2e_hip::launch_embd_bf16(
+            reinterpret_cast<const uint16_t*>(d_tok_embd_), token_id, d_dst, H, stream_);
+        return;
+      case 14U:
+        e2e_hip::launch_embd_q6k(d_tok_embd_, token_id, d_dst, H, stream_);
+        return;
+      case 8U:
+        e2e_hip::launch_embd_q8_0(d_tok_embd_, token_id, d_dst, H, stream_);
+        return;
+      case 12U:
+      default:
+        e2e_hip::launch_embd_q4k(d_tok_embd_, token_id, d_dst, H, stream_);
+        return;
+    }
+  }
+
+  void dispatch_embd_gpu_indirect(
+      const e2e_hip::StepStateDev* d_state, float* d_dst, int H) const {
+    switch (qtype_tok_embd_) {
+      case 30U:
+        e2e_hip::launch_embd_bf16_indirect(
+            reinterpret_cast<const uint16_t*>(d_tok_embd_), d_state, d_dst, H, stream_);
+        return;
+      case 14U:
+        e2e_hip::launch_embd_q6k_indirect(d_tok_embd_, d_state, d_dst, H, stream_);
+        return;
+      case 8U:
+        e2e_hip::launch_embd_q8_0_indirect(d_tok_embd_, d_state, d_dst, H, stream_);
+        return;
+      case 12U:
+      default:
+        e2e_hip::launch_embd_q4k_indirect(d_tok_embd_, d_state, d_dst, H, stream_);
+        return;
+    }
+  }
+
+  void dispatch_embd_gpu_batched(
+      const int32_t* d_toks, float* d_dst, int M, int H,
+      int apply_embd_norm, float eps, hipStream_t s) const {
+    switch (qtype_tok_embd_) {
+      case 30U:
+        df2_hip::launch_embd_bf16_batched(
+            reinterpret_cast<const uint16_t*>(d_tok_embd_), d_toks, d_dst, M, H,
+            apply_embd_norm, eps, s);
+        return;
+      case 14U:
+        df2_hip::launch_embd_q6k_batched(
+            d_tok_embd_, d_toks, d_dst, M, H, apply_embd_norm, eps, s);
+        return;
+      case 8U:
+        df2_hip::launch_embd_q8_0_batched(
+            d_tok_embd_, d_toks, d_dst, M, H, apply_embd_norm, eps, s);
+        return;
+      case 12U:
+      default:
+        df2_hip::launch_embd_q4k_batched(
+            d_tok_embd_, d_toks, d_dst, M, H, apply_embd_norm, eps, s);
+        return;
+    }
+  }
 
   void upload_cpu_embd_row(int32_t tok, float* d_dst) {
     if (h_emb_row_f32_.size() < cfg_.hidden_size) {
@@ -4100,6 +4413,7 @@ class GlimmerE2EGpuRunner {
   bool use_q8_1_ = true;
   bool use_fdot2_ = false;
   bool use_hip_graph_ = true;
+  bool use_df2_draft_graph_ = true;
   bool use_overlap_ctx_ = true;
   uint64_t lora_epoch_ = 0U;
   serve_prefix::PrefixKvCacheState prefix_cache_{};
@@ -4121,6 +4435,10 @@ class GlimmerE2EGpuRunner {
   float* d_battn_f32_ = nullptr;
   uint16_t* d_battn_f16_ = nullptr;
   float* d_bproj_ = nullptr;
+  float* d_battn_pool_ = nullptr;
+  bool battn_f16_aliased_ = false;
+  VisionPipeline* vision_pipeline_ = nullptr;
+  IVisionEncoderBackend* vision_gpu_backend_ = nullptr;
   float* d_bffn_gate_ = nullptr;
   float* d_bffn_up_ = nullptr;
   uint16_t* d_bffn_f16_ = nullptr;
@@ -4238,51 +4556,9 @@ int run_e2e_gpu_cli(const E2ERunRequest& req) {
 
 namespace {
 
-[[maybe_unused]] std::string serve_json_escape(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 16U);
-  for (unsigned char ch : s) {
-    switch (ch) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (ch < 0x20U) {
-          static constexpr char kHex[] = "0123456789abcdef";
-          out += "\\u00";
-          out.push_back(kHex[(ch >> 4U) & 0x0FU]);
-          out.push_back(kHex[ch & 0x0FU]);
-        } else {
-          out.push_back(static_cast<char>(ch));
-        }
-        break;
-    }
-  }
-  return out;
-}
-
-bool serve_send_all(int fd, std::string_view data) {
-  size_t sent = 0U;
-  while (sent < data.size()) {
-    const int flags =
-#ifdef MSG_NOSIGNAL
-        MSG_NOSIGNAL
-#else
-        0
-#endif
-        ;
-    const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, flags);
-    if (n <= 0) {
-      if (n < 0 && errno == EINTR) continue;
-      return false;
-    }
-    sent += static_cast<size_t>(n);
-  }
-  return true;
+// Wave s11p67: dead serve_json_escape removed; socket send loop delegated to glimmer_serve_sse_utils.hpp.
+inline bool serve_send_all(int fd, std::string_view data) noexcept {
+  return strata::glimmer::serve_sse::send_all(fd, data);
 }
 
 [[maybe_unused]] void serve_send_json(int fd, int status, std::string_view status_text, std::string_view body) {
@@ -4475,6 +4751,10 @@ int run_e2e_gpu_serve(const E2EServeRequest& req) {
     rcv_tv.tv_sec = 5;
     rcv_tv.tv_usec = 0;
     (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+    timeval snd_tv{};
+    snd_tv.tv_sec = 30;
+    snd_tv.tv_usec = 0;
+    (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 
     // Read full HTTP request (headers + Content-Length body)
     std::string raw;
@@ -4484,6 +4764,7 @@ int run_e2e_gpu_serve(const E2EServeRequest& req) {
     size_t content_len = 0;
     while (raw.size() < 4U * 1024U * 1024U) {
       ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n < 0 && errno == EINTR) continue;
       if (n <= 0) break;
       raw.append(buf, static_cast<size_t>(n));
       if (header_end == std::string::npos) {

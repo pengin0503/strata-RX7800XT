@@ -14,10 +14,29 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <type_traits>
 
 #include "strata/gfx1101/arch_and_mem.cuh"
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
 
 namespace strata::gfx1101::cvt {
+
+// Wave s11p74: Marlin/EXL2 INT4->FP16 magic-bias & RDNA3 v_and_or_b32 helpers.
+using ::strata::gfx1101::ext_wave3::kInt4Fp16MagicExp;
+using ::strata::gfx1101::ext_wave3::kInt4Fp16MagicBias;
+using ::strata::gfx1101::ext_wave3::kInt4LoNibbleMask;
+using ::strata::gfx1101::ext_wave3::rdna3_and_or_b32;
+using ::strata::gfx1101::ext_wave3::extract_int4x2_to_fp16x2_magic;
+
+// Wave s11p75 (Wave 4 Track 6): MXFP4 E2M1 / E8M0 / nibble / nested-absmax / grid resonance guard.
+using ::strata::gfx1101::ext_wave4::mxfp4_e2m1_to_f32_branchless;
+using ::strata::gfx1101::ext_wave4::e8m0_to_f32;
+using ::strata::gfx1101::ext_wave4::e8m0_to_rcp_f32;
+using ::strata::gfx1101::ext_wave4::pack_nibble_bnb;
+using ::strata::gfx1101::ext_wave4::pack_nibble_ao;
+using ::strata::gfx1101::ext_wave4::decode_nested_absmax;
+using ::strata::gfx1101::ext_wave4::rdna3_guard_grid_n;
 
 // ============================================================================
 // 1. IEEE-754 FP32 <-> FP16 (Binary16, RNE)
@@ -212,14 +231,15 @@ STRATA_GFX1101_HD float e8m0_to_f32_safe(uint8_t e) noexcept {
     if (e == 255u) {
         return 0.0f;
     }
-    if (e == 0u) {
-        return 5.877471754111438e-39f;  // 2^-127
-    }
-    return std::bit_cast<float>(static_cast<uint32_t>(e) << 23u);
+    return ::strata::gfx1101::ext_wave4::e8m0_to_f32(e);
 }
 
 /// Branchless OCP MXFP4 E2M1 4-bit nibble -> FP32 decode via 16-entry LUT.
 STRATA_GFX1101_HD constexpr float e2m1_decode_f32(uint8_t nibble) noexcept {
+    if (!std::is_constant_evaluated()) {
+        return ::strata::gfx1101::ext_wave4::mxfp4_e2m1_to_f32_branchless(
+            static_cast<uint32_t>(nibble) & 0x0Fu);
+    }
     constexpr float kE2m1Lut[16] = {
          0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
         -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,

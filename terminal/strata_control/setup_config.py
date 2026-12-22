@@ -557,7 +557,11 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
                     ]
                     for folder in search_dirs:
                         if folder.is_dir():
-                            matches = sorted(folder.glob("gfx1101-hipblaslt-*.txt"), reverse=True)
+                            matches = sorted(
+                                folder.glob("gfx1101-hipblaslt-*.txt"),
+                                key=lambda p: tuple(int(x) for x in re.findall(r"\d+", p.name)),
+                                reverse=True,
+                            )
                             if matches:
                                 table = matches[0]
                                 break

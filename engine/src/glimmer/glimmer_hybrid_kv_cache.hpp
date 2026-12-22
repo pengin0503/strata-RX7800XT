@@ -33,6 +33,15 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+#if defined(__has_include)
+#if __has_include("strata/gfx1101/rdna3_external_wave3_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#else
+#include "../../include/strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#endif
+#else
+#include "../../include/strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#endif
 
 namespace strata::glimmer::kv {
 
@@ -308,12 +317,25 @@ struct SpecRollbackToken {
   bool active = false;
 };
 
+enum class EvictionMode : uint8_t {
+  kDrop = 0,
+  kDemoteToHost = 1,  // Wave s11p64: 0-SSD demotion to pinned DDR5 slab
+};
+
 struct HybridKvConfig {
   GlobalKvDtype global_dtype = GlobalKvDtype::kQ4_1;
   uint32_t max_vram_blocks = 2048;   // ~520 MiB VRAM @ 260 KiB/page (128K ctx)
-  uint32_t max_host_blocks = 16384;  // Up to 1M ctx in pinned DDR5 (~4.06 GiB)
+  uint32_t max_host_blocks = 8192;   // Wave s11p64: up to 512K ctx in pinned DDR5 (~2.03 GiB Q4_1 / ~2.64 GiB K8V4)
   size_t dflash2_working_bytes = kMallDFlash2Bytes;  // 8 MiB unified with glimmer_rx7800xt_guard
   bool enable_prefix_cache = true;
+  bool enable_host_backing = true;   // Wave s11p64: allocate pinned DDR5 tier backing
+  EvictionMode eviction_mode = EvictionMode::kDemoteToHost;
+  uint64_t host_budget_bytes = 0ULL; // 0 => derived from max_host_blocks * page_bytes
+  // Wave s11p74: Hybrid SWA pool floor & lookahead drop guard (default ON)
+  uint32_t target_concurrency = 1U;
+  float min_swa_fraction = 0.15f;
+  bool enable_swa_lookahead_drop_guard = true;
+  uint32_t swa_lookahead_shift = 1U;
 };
 
 class HybridKvCacheManager {
@@ -343,14 +365,33 @@ class HybridKvCacheManager {
     }
   }
 
+  // Wave s11p74: Hybrid SWA/Full pool sizing delegating to ext_wave3::size_hybrid_pools.
+  [[nodiscard]] ::strata::gfx1101::ext_wave3::HybridPoolSizing compute_hybrid_pool_sizing(
+      uint64_t swa_bytes_per_req, uint64_t total_budget_bytes) const noexcept {
+    const uint32_t conc = std::max<uint32_t>(cfg_.target_concurrency, 1U);
+    return ::strata::gfx1101::ext_wave3::size_hybrid_pools(
+        total_budget_bytes, conc, swa_bytes_per_req, cfg_.min_swa_fraction);
+  }
+
+  // Wave s11p74: SWA lookahead drop guard delegating to ext_wave3::should_cache_swa_block.
+  [[nodiscard]] bool should_cache_swa_block_for_seq(
+      uint32_t block_end_token, uint32_t seq_len,
+      uint32_t swa_window = GlimmerConfig::kSwaWindow) const noexcept {
+    if (!cfg_.enable_swa_lookahead_drop_guard) return true;
+    return ::strata::gfx1101::ext_wave3::should_cache_swa_block(
+        block_end_token, seq_len, swa_window, cfg_.swa_lookahead_shift);
+  }
+
   [[nodiscard]] static PrefixHash hash_page_tokens(PrefixHash parent_hash,
                                                    std::span<const int32_t> tokens,
-                                                   GlobalKvDtype dtype) noexcept {
+                                                   GlobalKvDtype dtype,
+                                                   uint64_t lora_epoch = 0ULL) noexcept {
     const uint64_t salt = (dtype == GlobalKvDtype::kQ4_1)   ? 0x51345F31ULL
                           : (dtype == GlobalKvDtype::kQ4_0) ? 0x51345F30ULL
                           : (dtype == GlobalKvDtype::kK8V4) ? 0x4B385634ULL
                                                             : 0x51385F30ULL;
-    const uint64_t seed = strata::common::splitmix64_mix(parent_hash ^ salt);
+    const uint64_t epoch_salt = strata::common::splitmix64_mix(lora_epoch ^ 0x4C6F5241ULL);
+    const uint64_t seed = strata::common::splitmix64_mix(parent_hash ^ salt ^ epoch_salt);
     return strata::common::splitmix64_mix(
         seed ^ strata::common::hash_token_chunk_splitmix64(tokens.data(), tokens.size()));
   }
@@ -420,7 +461,7 @@ class HybridKvCacheManager {
   [[nodiscard]] bool evict_oldest_prefix_page() {
     // Wave s11p39: Avoid head-of-line eviction stall when the oldest prefix page is still
     // referenced (ref_count > 0): bump its tick to the back of LRU and check the next candidate.
-    const size_t max_probes = std::min<size_t>(prefix_lru_.size(), 16U);
+    const size_t max_probes = prefix_lru_.size();
     uint64_t tick = 0ULL;
     BlockId bid = kInvalidBlock;
     bool found = false;
@@ -660,9 +701,9 @@ class HybridKvCacheManager {
     if (!tail_hash_dirty_ && tail_tokens_buf_.size() == kGlobalPageTokens &&
         cfg_.enable_prefix_cache) {
       const PrefixHash h = hash_page_tokens(last_sealed_hash_, tail_tokens_buf_, cfg_.global_dtype);
-      meta.prefix_hash = h;
-      meta.state = BlockState::kSealedShared;
       if (prefix_index_.find(h) == prefix_index_.end()) {
+        meta.prefix_hash = h;
+        meta.state = BlockState::kSealedShared;
         prefix_index_[h] = meta.block_id;
         prefix_lru_.insert(meta.last_use_tick, meta.block_id);
       }
@@ -807,5 +848,111 @@ struct PrefixSnapshot {
   out.payload.assign(payload_span.begin(), payload_span.end());
   return true;
 }
+
+
+// ============================================================================
+// Wave s11p65: 32 GiB DDR5 Pinned Global KV Backing + 2-Slot VRAM Staging Ring
+// Host-only compilation safe (opaque stream/event handles, strict 0-SSD).
+// ============================================================================
+inline constexpr uint64_t kDdr5TargetRamBytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kDdr5OsReserveBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kDdr5DefaultSlabCap = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr uint32_t kStagingRingSlots = 2U;
+
+enum class DmaDirection : uint8_t { kNone = 0, kHostToDevice = 1, kDeviceToHost = 2 };
+
+struct Ddr5RamBudgetInputs {
+  uint64_t total_ram_bytes = kDdr5TargetRamBytes;
+  uint64_t os_reserve_bytes = kDdr5OsReserveBytes;
+  uint64_t pcache_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+  uint64_t vision_loan_bytes = 1664299827ULL;
+  uint64_t dflash2_loan_bytes = 1589137900ULL;
+  uint64_t extra_pinned_bytes = 0ULL;
+
+  [[nodiscard]] constexpr uint64_t fixed_overhead_bytes() const noexcept {
+    return os_reserve_bytes + pcache_bytes + vision_loan_bytes +
+           dflash2_loan_bytes + extra_pinned_bytes;
+  }
+
+  [[nodiscard]] constexpr uint64_t available_for_kv_bytes() const noexcept {
+    const uint64_t fixed = fixed_overhead_bytes();
+    return (total_ram_bytes > fixed) ? (total_ram_bytes - fixed) : 0ULL;
+  }
+};
+
+struct StagingSlotDesc {
+  void* d_ptr = nullptr;
+  void* ev_ready = nullptr;
+  uint64_t host_offset = 0ULL;
+  uint32_t page_begin = 0U;
+  uint32_t page_count = 0U;
+  DmaDirection pending_dir = DmaDirection::kNone;
+  bool in_flight = false;
+};
+
+struct PinnedHostGlobalKvTier {
+  void* h_slab_pinned = nullptr;
+  uint64_t slab_bytes = 0ULL;
+  uint64_t cap_bytes = kDdr5DefaultSlabCap;
+  uint32_t max_pages = 0U;
+  GlobalKvDtype dtype = GlobalKvDtype::kK8V4;
+
+  std::array<StagingSlotDesc, kStagingRingSlots> ring{};
+  uint32_t ring_slot_pages = 64U;
+  uint64_t ring_slot_bytes = 0ULL;
+  uint32_t next_slot = 0U;
+
+  void* dma_stream = nullptr;
+  bool zero_ssd_enforced = true;
+  bool in_hip_graph_capture = false;
+
+  [[nodiscard]] constexpr bool can_fit_in_ram(const Ddr5RamBudgetInputs& in) const noexcept {
+    return zero_ssd_enforced &&
+           slab_bytes <= cap_bytes &&
+           slab_bytes <= in.available_for_kv_bytes();
+  }
+
+  [[nodiscard]] constexpr bool can_issue_async_dma() const noexcept {
+    return !in_hip_graph_capture &&
+           h_slab_pinned != nullptr &&
+           dma_stream != nullptr &&
+           ring_slot_bytes > 0ULL;
+  }
+
+  [[nodiscard]] constexpr bool allow_hip_graph_capture() const noexcept {
+    return !ring[0].in_flight && !ring[1].in_flight && !in_hip_graph_capture;
+  }
+
+  [[nodiscard]] constexpr uint64_t page_offset_bytes(uint32_t host_page_idx) const noexcept {
+    return static_cast<uint64_t>(host_page_idx) * global_bytes_per_page_all_layers(dtype);
+  }
+
+  [[nodiscard]] constexpr uint32_t advance_ring_slot() noexcept {
+    const uint32_t s = next_slot;
+    next_slot = (next_slot + 1U) % kStagingRingSlots;
+    return s;
+  }
+
+  [[nodiscard]] static constexpr uint64_t clamped_slab_bytes(
+      GlobalKvDtype dt,
+      uint32_t requested_pages,
+      const Ddr5RamBudgetInputs& in,
+      uint64_t hard_cap = kDdr5DefaultSlabCap) noexcept {
+    const uint64_t page_b = global_bytes_per_page_all_layers(dt);
+    const uint64_t req_b = static_cast<uint64_t>(requested_pages) * page_b;
+    const uint64_t avail = in.available_for_kv_bytes();
+    const uint64_t lim = (hard_cap < avail) ? hard_cap : avail;
+    return (req_b <= lim) ? req_b : (lim / page_b) * page_b;
+  }
+};
+
+static_assert(8192ULL * global_bytes_per_page_all_layers(GlobalKvDtype::kQ8_0) == 3707764736ULL);
+static_assert(8192ULL * global_bytes_per_page_all_layers(GlobalKvDtype::kK8V4) == 2835349504ULL);
+static_assert(8192ULL * global_bytes_per_page_all_layers(GlobalKvDtype::kQ4_1) == 2181038080ULL);
+static_assert(8192ULL * global_bytes_per_page_all_layers(GlobalKvDtype::kQ4_0) == 1962934272ULL);
+static_assert(PinnedHostGlobalKvTier::clamped_slab_bytes(
+                  GlobalKvDtype::kQ8_0, 8192U, Ddr5RamBudgetInputs{}) == 3707764736ULL);
+static_assert(PinnedHostGlobalKvTier::clamped_slab_bytes(
+                  GlobalKvDtype::kK8V4, 8192U, Ddr5RamBudgetInputs{}) == 2835349504ULL);
 
 }  // namespace strata::glimmer::kv

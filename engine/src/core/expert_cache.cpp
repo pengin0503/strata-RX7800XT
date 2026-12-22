@@ -48,6 +48,13 @@
 #include <windows.h>
 #define STRATA_EC_NVML_FREE 1
 #endif
+#include "strata/core/rdna3_gfx1101_v0238_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+
+// Wave s11p77: Zen 5 VNNI (no VPDPBSSD) & 16 GiB RX 7800 XT v0238 bounds invariants.
+static_assert(::strata::gfx1101::ext_wave5::Zen5VnniBudget::kHasVpdpbusd &&
+              !::strata::gfx1101::ext_wave5::Zen5VnniBudget::kHasVpdpbssd);
+static_assert(::strata::core::rdna3_v0238::kRx7800XtVramBytes == (16ULL << 30));
 
 namespace strata::core {
 
@@ -190,7 +197,7 @@ uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
 struct LfuGuardState {
     static constexpr uint8_t kMaxFreq = 255u;
     static constexpr uint8_t kMinAdmitFreq = 2u;          // require >= 2 sightings before evicting a resident slot
-    static constexpr uint32_t kVictimProbeCount = 4u;     // O(1) bounded clock-LFU probe (no linear scan)
+    static constexpr uint32_t kVictimProbeCount = 8u;     // O(1) bounded clock-LFU probe (no linear scan)
     static constexpr uint64_t kRecentProtectTicks = 16u;  // protect slots touched in the active top-K token
 
     int64_t n_layers = 0;
@@ -214,7 +221,7 @@ struct LfuGuardState {
         n_expert = ne;
         n_slots = ns;
         tick = 0;
-        decay_window = std::max<uint64_t>(256u, static_cast<uint64_t>(ns > 0 ? ns : 1) * 4u);
+        decay_window = std::max<uint64_t>(4096u, static_cast<uint64_t>(ns > 0 ? ns : 1) * 32u);
         next_decay_tick = decay_window;
         blocked_cold_evictions = 0;
         guarded_evictions = 0;
@@ -971,6 +978,7 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
         }
         if (next_free_ < 0 || next_free_ >= live_slots_ || next_free_ > (std::numeric_limits<int32_t>::max)()) return kNotResident;   // full: no eviction, deliberately - see the header
         residency_[at] = (int32_t) next_free_;
+        ++admitted_;
         return (int32_t) next_free_++;
     }
 
@@ -1003,6 +1011,7 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     } else if (next_free_ >= 0 && next_free_ < live_slots_ && next_free_ <= (std::numeric_limits<int32_t>::max)()) {
         const int32_t slot = (int32_t) next_free_++;
         residency_[at] = slot;
+        ++admitted_;
         st->bind_slot(slot, at);
         return slot;
     }

@@ -436,6 +436,7 @@ bool tc_split(GroupWork& w, const float* x, size_t n_rows, int K, int mode, cuda
     const size_t elems = n_rows * static_cast<size_t>(K);
     const bool want_mid = (mode & 1) != 0;
     if (elems > w.x_cap || (want_mid && !w.xm)) {
+        if (w.xh || w.xl || w.xm || w.xs) (void) cudaStreamSynchronize(s);
         cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs);
         w.xh = w.xl = w.xm = nullptr;
         w.xs = nullptr;

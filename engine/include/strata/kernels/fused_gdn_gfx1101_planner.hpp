@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::kernels {
 
@@ -628,6 +629,35 @@ inline GdnWave32DispatchPlan build_gdn_wave32_dispatch_plan(
     const bool env_on = is_fused_gdn_env_enabled(env_value_override);
     dp.active = env_on && dp.lds_fit_decode && dp.lds_fit_prefill && dp.hip_graph_policy_ok;
     return dp;
+}
+
+
+// Wave s11p76: FLA gfx1101 Wave32 linear-attention chunk config & exp2 decay helper.
+[[nodiscard]] constexpr ::strata::gfx1101::ext_wave5::LinearAttnChunkConfig
+make_gdn_wave5_chunk_config(
+    int bt = 64,
+    int bc = 16,
+    int bk = 32,
+    int bv = 32,
+    int stages = 1,
+    int num_waves = 2,
+    int elem_bytes = 2) noexcept {
+    return ::strata::gfx1101::ext_wave5::LinearAttnChunkConfig{
+        bt, bc, bk, bv, stages, num_waves, elem_bytes};
+}
+
+[[nodiscard]] constexpr bool gdn_wave5_chunk_fits_gfx1101(
+    const ::strata::gfx1101::ext_wave5::LinearAttnChunkConfig& cfg) noexcept {
+    return cfg.fits_gfx1101();
+}
+
+[[nodiscard]] inline float gdn_wave5_safe_exp2_decay_ln(
+    float g_last_ln,
+    float g_tok_ln,
+    bool token_valid) noexcept {
+    constexpr float kRcpLn2 = ::strata::gfx1101::ext_wave5::kRcpLn2;
+    return ::strata::gfx1101::ext_wave5::safe_exp2_decay(
+        g_last_ln * kRcpLn2, g_tok_ln * kRcpLn2, token_valid);
 }
 
 } // namespace strata::kernels

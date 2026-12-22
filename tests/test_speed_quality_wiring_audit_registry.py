@@ -11,6 +11,7 @@ import subprocess
 import unittest
 
 REPO = Path(__file__).resolve().parent.parent
+REPO_ROOT = REPO
 
 
 def _read(rel: str) -> str:
@@ -211,7 +212,8 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
         self.assertNotEqual(fn_start, -1)
         fn_body = gdn_base[fn_start : gdn_base.find("}", fn_start) + 1]
         self.assertNotIn("return gdn_base_safe_silu(s);", fn_body)
-        self.assertIn("return s / (1.0f + __expf(-s));", fn_body)
+        self.assertIn("strata::src_common::safe_silu_80_fast(s)", fn_body)
+        self.assertIn("return xc / (1.0f + __expf(-xc));", _read("engine/src/common/device_math.cuh"))
 
         self.assertNotIn('std::getenv("STRATA_COLD_TRACE") != nullptr', _read("engine/src/prefill/prefill_run.inl"))
         pf_kern = _read("engine/src/prefill/kernels.cu")
@@ -221,7 +223,8 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
 
         q4_gdn = _read("engine/src/q4lite/q4_gdn_wmma.cu")
         idx_gw = q4_gdn.find("gw_safe_decay_exp")
-        self.assertIn("0.0f", q4_gdn[idx_gw : idx_gw + 220])
+        self.assertIn("strata::src_common::safe_decay_exp_f32(x)", q4_gdn[idx_gw : idx_gw + 220])
+        self.assertIn("safe_exp_f32(g, -80.0f, 0.0f)", _read("engine/src/common/device_math.cuh"))
 
         common_hip = _read("engine/src/kernels/hip/rdna3_gfx1101_common.hpp")
         self.assertIn('"+v"(dst)', common_hip)
@@ -238,7 +241,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
         self.assertIn("_mm256_fmadd_ps", _read("engine/src/glimmer/glimmer_vocab_shortlist_lmhead.hpp"))
         self.assertIn("StackFrontier", _read("engine/src/glimmer/glimmer_mtp_tree_spec.hpp"))
         self.assertIn("scratch_hidden_", _read("engine/src/glimmer/glimmer_runtime_engine.hpp"))
-        self.assertIn("__builtin_amdgcn_permlanex16", _read("engine/src/glimmer/hip/glimmer_e2e_gfx1101.hip"))
+        self.assertIn("__builtin_amdgcn_permlanex16", _read("engine/src/glimmer/hip/glimmer_device_common.cuh"))
         self.assertIn("__builtin_amdgcn_update_dpp", _read("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip"))
 
     def test_s11p39_ram_offload_and_safety_wiring(self) -> None:
@@ -503,9 +506,9 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             ("terminal/serve/test_vision_elastic.py", "test_an_invalid_picture_never_starts_the_reader"),
             ("terminal/serve/test_vision_tool_image.py", "test_an_invalid_tool_picture_never_starts_the_reader"),
             ("engine/src/glimmer/hip/glimmer_e2e_gfx1101.hip", "s_sum2[8]"),
-            ("engine/src/glimmer/hip/glimmer_e2e_gfx1101.hip", "0xff800000u"),
+            ("engine/src/glimmer/hip/glimmer_device_common.cuh", "0xff800000u"),
             ("engine/src/glimmer/hip/glimmer_global_q8_w3_gfx1101.hpp", "isfinite(dot)"),
-            ("engine/src/glimmer/hip/glimmer_df2_draft_fused_gfx1101.hpp", "inline void launch_df2_conv_s1_res_rmsnorm_f16"),
+            ("engine/src/glimmer/hip/glimmer_df2_draft_fused_gfx1101.hpp", "df2_conv_s1_res_rmsnorm_f16_kernel"),
             ("engine/src/glimmer/hip/glimmer_verify_w3_iq3_gfx1101.hpp", "tile_valid"),
             ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "isfinite"),
             ("engine/src/glimmer/hip/glimmer_pf64_kv_q8_gfx1101.hpp", "safe_n_row"),
@@ -694,7 +697,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             ("engine/src/glimmer/glimmer_json_grammar_masker.hpp", "utf8_rem_"),
             ("engine/src/glimmer/glimmer_hybrid_kv_cache.hpp", "page_bytes <= (cap - pinned_hot_kv_bytes)"),
             ("engine/src/glimmer/glimmer_memory_planner.hpp", "(deficit / per_layer) + ((deficit % per_layer) != 0ULL ? 1ULL : 0ULL)"),
-            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "__hip_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "__threadfence()"),
             ("tests/test_speed_quality_s11p55.cpp", "test_radix_cache_no_self_cycle_on_eviction"),
             ("terminal/serve/test_s11p55_optimizations.py", "TestS11P55Optimizations"),
             ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p55"'),
@@ -843,5 +846,577 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
         theorems = re.findall(r"\btheorem\s+[A-Za-z0-9_]+", cleaned)
         self.assertGreaterEqual(len(theorems), 20)
 
+
+    def test_s11p60_wiring_and_safety_invariants(self) -> None:
+        """Wave s11p60: 10-track adversarial perf & correctness wave."""
+        checks = [
+            ("engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp", "i += WARPS * 32"),
+            ("engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp", "kXStride = kStageX ? 256 : 16"),
+            ("engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp", "hipGetLastError() == hipSuccess"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "use_df2_draft_graph_"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "df2_lmhead_fused_ == 2 && qtype_lm_head_ == 12U"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "(5 * L <= 320)"),
+            ("engine/src/glimmer/hip/glimmer_global_q8_w3_gfx1101.hpp", "if (p > 0.0f)"),
+            ("engine/src/glimmer/hip/glimmer_device_common.cuh", "0x108, 0xf, 0xf, false"),
+            ("engine/src/glimmer/hip/glimmer_e2e_gfx1101.hip", "rope_theta > 0.0f"),
+            ("engine/src/glimmer/glimmer_http_server.hpp", "send_iov_all"),
+            ("engine/src/prefill/gdn_chunk.cu", "bool prof = prof_init;"),
+            ("engine/src/prefill/qsa_prompt_attn_wave2_gfx1101.hpp", "STRATA_QSA_W2_HD"),
+            ("engine/src/q4lite/q4_attn.cu", "std::min(256, max_n)"),
+            ("engine/src/q4lite/q4_attn.cu", "if (pos_i < 0) return;"),
+            ("engine/src/core/verify_runtime.inl", "std::atomic<bool> g_commit_async{false};"),
+            ("engine/src/core/verify.cpp", "SpecQGuard"),
+            ("terminal/strata_control/gguf_preflight.py", '"IQ3_S", "Q3_K"'),
+        ]
+        for rel, needle in checks:
+            text = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+            self.assertIn(needle, text, f"missing {needle!r} in {rel}")
+
+
+    def test_s11p61_wiring_and_safety_invariants(self) -> None:
+        # 1. Glimmer attention 1-exp2f online softmax + hoisted SWA modulo
+        g_e2e = _read("engine/src/glimmer/hip/glimmer_e2e_gfx1101.hip")
+        self.assertIn("if (is_swa && slot >= swa_window)", g_e2e)
+        self.assertIn("else if (score > m_loc)", g_e2e)
+
+        # 2. Global Q8 float4 part_o + register-cached pm/pl
+        g_q8 = _read("engine/src/glimmer/hip/glimmer_global_q8_w3_gfx1101.hpp")
+        self.assertIn("const float4 po = *reinterpret_cast<const float4*>(part_o + po_off);", g_q8)
+        self.assertIn("float pm[kSplits];", g_q8)
+
+        # 3. PF64 KV Q8 scale clamp + wave2 K%256 guard
+        g_pfkv = _read("engine/src/glimmer/hip/glimmer_pf64_kv_q8_gfx1101.hpp")
+        self.assertIn("fminf(fmaxf(d_raw, -511.75f), 511.75f)", g_pfkv)
+        g_pfw2 = _read("engine/src/glimmer/hip/glimmer_pf64_wave2_gfx1101.hpp")
+        self.assertEqual(g_pfw2.count("|| (K & 255) != 0"), 3)
+
+        # 4. LM-Head W3 wave-shuffle argmax & factored Q4_K dot
+        g_lm = _read("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp")
+        self.assertIn("for (int stride = 128; stride >= 32; stride >>= 1)", g_lm)
+        self.assertIn("(d0 * sum_qx0 - dm0 * sum_x0) + (d1 * sum_qx1 - dm1 * sum_x1)", g_lm)
+
+        # 5. DFlash-2 vec4 topk16 zero-extra-barrier + selector pred<0 guard
+        g_df2 = _read("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip")
+        self.assertNotIn("s_win_v", g_df2)
+        self.assertIn("pred >= 0 && tid < rank", g_df2)
+
+        # 6. Qwen4 GDN conv-fold unlocked for arbitrary N >= 64 + double-launch fix
+        q_gdn = _read("engine/src/q4lite/q4_gdn.cu")
+        self.assertIn("if (tc_scan && !no_chunk && N >= 64)", q_gdn)
+        pf_wmma = _read("engine/src/prefill/kernels_gdn_hip_wmma.cuh")
+        self.assertIn("if (route != GdnGramRoute::once)", pf_wmma)
+        q_g11 = _read("engine/src/q4lite/q4_gdn_wmma_g11.inc")
+        self.assertIn("constexpr int GW_SA_LD = GW_CK + 1;", q_g11)
+        self.assertIn("constexpr int GW_SKT_LD = GW_CK + 8;", q_g11)
+
+        # 7. Qwen4 MoE direct VGPR spill fix + HIP volatile L0-bypass q4_ldcg4
+        q_dir = _read("engine/src/q4lite/q4_moe_i8_direct.inc")
+        self.assertIn("1 q-tile at a time cuts cg 64 -> 16 VGPRs and skips dead q >= ntv", q_dir)
+        q_gemv = _read("engine/src/q4lite/q4_gemv.cu")
+        self.assertIn("const volatile f32x4*", q_gemv)
+        self.assertIn("atomicExch(&g_sw_fwht_ctr[slot], 0u)", q_gemv)
+
+        # 8. Core/Spec: HIP system-scope acquire load + templated topk16 + fast-path verify commit
+        s_ov = _read("engine/src/spec/swift_df2_overlap_w3_gfx1101.hpp")
+        self.assertIn("__hip_atomic_load", s_ov)
+        self.assertIn("template <int NItems>", s_ov)
+        v_rt = _read("engine/src/core/verify_runtime.inl")
+        self.assertIn('if (!verify_env_starts_with_one("STRATA_COMMIT_TIMING"))', v_rt)
+
+        # 9. Control plane & Build/CI
+        b_sh = _read("tools/BUILD-STRATA-LINUX-ROCM102.sh")
+        self.assertIn("-DSTRATA_HOST_ZEN5=ON", b_sh)
+        hip_cm = _read("engine/cmake/hip_backend.cmake")
+        self.assertIn("DEFINED ENV{HIPFLAGS}", hip_cm)
+
+
+    def test_s11p62_wiring_and_safety_invariants(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        e2e_hpp = (root / "engine/src/glimmer/hip/glimmer_e2e_gfx1101.hpp").read_text(encoding="utf-8")
+        e2e_hip = (root / "engine/src/glimmer/hip/glimmer_e2e_gfx1101.hip").read_text(encoding="utf-8")
+        df2_hpp = (root / "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hpp").read_text(encoding="utf-8")
+        df2_hip = (root / "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip").read_text(encoding="utf-8")
+        runner = (root / "engine/src/glimmer/glimmer_e2e_runner.cpp").read_text(encoding="utf-8")
+        planner = (root / "engine/src/glimmer/glimmer_memory_planner.hpp").read_text(encoding="utf-8")
+        pe = (root / "engine/src/glimmer/glimmer_perception_encoder.hpp").read_text(encoding="utf-8")
+        main_cpp = (root / "engine/src/glimmer/glimmer_main.cpp").read_text(encoding="utf-8")
+        gsq = (root / "engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp").read_text(encoding="utf-8")
+
+        # 1. GPU BF16 token_embd kernels & runner dispatch + HIP-Graph unlock
+        self.assertIn("launch_embd_bf16(", e2e_hpp)
+        self.assertIn("launch_embd_bf16_indirect(", e2e_hpp)
+        self.assertIn("embd_bf16_kernel(", e2e_hip)
+        self.assertIn("embd_bf16_indirect_kernel(", e2e_hip)
+        self.assertIn("launch_embd_bf16_batched(", df2_hpp)
+        self.assertIn("embd_bf16_batched_kernel(", df2_hip)
+        self.assertIn("qtype_tok_embd_ == 8U || qtype_tok_embd_ == 12U ||", runner)
+        self.assertIn("launch_embd_bf16_indirect(", runner)
+        self.assertIn("launch_embd_bf16_batched(", runner)
+        self.assertIn("Hoist dynamic global KV grow BEFORE HIP-Graph capture/launch", runner)
+
+        # 2. Full-GPU GSQ-RCO planner + CLI + realistic mmproj VRAM floor
+        self.assertIn("preset_7800xt_gsq_rco_iq3xxs_full_gpu", planner)
+        self.assertIn("preset_7800xt_gsq_rco_iq2s_full_gpu", planner)
+        self.assertIn("kOfficialMmprojQ4Bytes + 512ULL * 1024ULL * 1024ULL", pe)
+        self.assertIn("--embd-gpu", main_cpp)
+        self.assertIn("--embd-cpu", main_cpp)
+        self.assertIn("--embd-auto", main_cpp)
+
+        # 3. GSQ-RCO mixed 10-type MTILE=2 staging + IQ1 __hfma2 + gridY chunking
+        self.assertIn("constexpr bool kStageX = (MTILE == 1 || MTILE == 2);", gsq)
+        self.assertIn("if (kb + 1 < nb) __syncthreads();", gsq)
+        self.assertIn("__hfma2(gsq_h2_nib2(", gsq)
+        self.assertIn("kMaxChunkM = 65535 * 64", gsq)
+
+        # 4. Budget-aware preflight recommendation
+        import sys
+        term_dir = str(Path(__file__).resolve().parents[1] / 'terminal')
+        if term_dir not in sys.path:
+            sys.path.insert(0, term_dir)
+        from strata_control.gguf_preflight import recommend_gsq_rco_runtime_env
+        fit_res = recommend_gsq_rco_runtime_env(
+            ["IQ3_XXS", "IQ2_S", "Q4_K"],
+            "BF16",
+            16.0,
+            opt_in=True,
+            model_gpu_bytes=9_940_000_000,
+            token_embd_bytes=2_689_662_976,
+            dflash2_bytes=0,
+            mmproj_bytes=1_664_299_827,
+            kv_act_bytes=700_000_000,
+            reserve_mib=768,
+        )
+        self.assertEqual(fit_res["recommended_env"]["STRATA_GLIMMER_EMBD_CPU"], "0")
+        overflow_res = recommend_gsq_rco_runtime_env(
+            ["IQ3_XXS", "IQ2_S", "Q4_K"],
+            "BF16",
+            16.0,
+            opt_in=True,
+            model_gpu_bytes=9_940_000_000,
+            token_embd_bytes=2_689_662_976,
+            dflash2_bytes=1_589_137_900,
+            mmproj_bytes=1_664_299_827,
+            kv_act_bytes=700_000_000,
+            reserve_mib=768,
+        )
+        self.assertEqual(overflow_res["recommended_env"]["STRATA_GLIMMER_EMBD_CPU"], "1")
+
+    def test_s11p63_compact_quality_invariants(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        e2e_hpp = (root / "engine/src/glimmer/hip/glimmer_e2e_gfx1101.hpp").read_text(encoding="utf-8")
+        e2e_hip = (root / "engine/src/glimmer/hip/glimmer_e2e_gfx1101.hip").read_text(encoding="utf-8")
+        df2_hpp = (root / "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hpp").read_text(encoding="utf-8")
+        df2_hip = (root / "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip").read_text(encoding="utf-8")
+        cpu_emb = (root / "engine/src/glimmer/glimmer_cpu_embd_lookup.hpp").read_text(encoding="utf-8")
+        runner = (root / "engine/src/glimmer/glimmer_e2e_runner.cpp").read_text(encoding="utf-8")
+        planner = (root / "engine/src/glimmer/glimmer_memory_planner.hpp").read_text(encoding="utf-8")
+        main_cpp = (root / "engine/src/glimmer/glimmer_main.cpp").read_text(encoding="utf-8")
+        preflight = (root / "terminal/strata_control/gguf_preflight.py").read_text(encoding="utf-8")
+
+        # 1. Q6_K & Q8_0 GPU token_embd single, indirect, and batched kernels
+        for fn in (
+            "launch_embd_q6k(",
+            "launch_embd_q6k_indirect(",
+            "launch_embd_q8_0(",
+            "launch_embd_q8_0_indirect(",
+        ):
+            self.assertIn(fn, e2e_hpp)
+            self.assertIn(fn, e2e_hip)
+        for fn in ("launch_embd_q6k_batched(", "launch_embd_q8_0_batched("):
+            self.assertIn(fn, df2_hpp)
+            self.assertIn(fn, df2_hip)
+
+        # 2. CPU fallback Q8_0 parity
+        self.assertIn("kQ8_0   = 8U", cpu_emb)
+        self.assertIn("dequant_row_q8_0(", cpu_emb)
+
+        # 3. Runner 4-format GPU dispatch + zero-loss VRAM reductions
+        for tok in (
+            "dispatch_embd_gpu(",
+            "dispatch_embd_gpu_indirect(",
+            "dispatch_embd_gpu_batched(",
+            "use_q8_global_kv_ = (max_ctx_ > 8192U)",
+            ": 65536U",
+            "M_logits",
+            "df2_.loaded",
+        ):
+            self.assertIn(tok, runner)
+
+        # 4. Planner EmbdQuant + all-4-on-GPU presets + CLI --embd-quant
+        for tok in (
+            "kEmbedQ8_0Bytes",
+            "kEmbedQ6KBytes",
+            "kEmbedQ4KBytes",
+            "enum class EmbdQuant",
+            "preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4",
+            "preset_7800xt_gsq_rco_iq3xxs_q8_embd_all4",
+            "preset_7800xt_gsq_rco_iq3xxs_q4k_embd_all4",
+            "preset_7800xt_gsq_rco_iq3s_q6k_embd_all4",
+        ):
+            self.assertIn(tok, planner)
+        self.assertIn("--embd-quant", main_cpp)
+        self.assertIn("_EMBD_QUANT_TYPES", preflight)
+        self.assertTrue((root / "tools/requant_glimmer_embd_gguf.py").is_file())
+
+
+
+    def test_s11p69_v0238_port_invariants(self):
+        # Wave s11p69: Upstream v0.2.38 RX 7800 XT port invariants
+        self.assertIn(
+            "row < reach && row < hi_nbid && row < max_blocks",
+            (REPO_ROOT / "engine/src/kernels/cuda/qsa_select_scores_gemm.cuh").read_text(),
+        )
+        self.assertIn(
+            "is_bf16_selector_tensor",
+            (REPO_ROOT / "engine/src/glimmer/glimmer_e2e_runner.cpp").read_text(),
+        )
+        self.assertIn(
+            "strata_glimmer_hip_free_host",
+            (REPO_ROOT / "engine/src/glimmer/glimmer_e2e_runner.cpp").read_text(),
+        )
+        self.assertIn(
+            "dims.back() == 1ULL",
+            (REPO_ROOT / "engine/src/glimmer/glimmer_gguf_schema.hpp").read_text(),
+        )
+        self.assertIn(
+            "float m_max = -INFINITY;",
+            (REPO_ROOT / "engine/src/glimmer/hip/glimmer_attention_gfx1101.hip").read_text(),
+        )
+        self.assertTrue((REPO_ROOT / "engine/src/glimmer/glimmer_suffix.hpp").exists())
+        self.assertTrue((REPO_ROOT / "engine/src/glimmer/hip/glimmer_iq_repack_gfx1101.hpp").exists())
+        self.assertTrue((REPO_ROOT / "engine/include/strata/core/mtp_slim.hpp").exists())
+        self.assertTrue((REPO_ROOT / "engine/include/strata/core/ckpt_cow.hpp").exists())
+        self.assertTrue((REPO_ROOT / "engine/include/strata/program/kv_auto_spill.hpp").exists())
+        self.assertIn(
+            "STRATA_HIP_LTO_PARTITIONS",
+            (REPO_ROOT / "engine/cmake/hip_backend.cmake").read_text(),
+        )
+        self.assertIn(
+            "nemochonk_ttm_pinned_cap_bytes",
+            (REPO_ROOT / "engine/src/nemochonk/hip/nemochonk_hip_backend.hpp").read_text(),
+        )
+        self.assertIn(
+            "def feed_token(",
+            (REPO_ROOT / "terminal/serve/frontend.py").read_text(),
+        )
+        self.assertIn(
+            "def live_local_servers(",
+            (REPO_ROOT / "terminal/setup.py").read_text(),
+        )
+        self.assertTrue((REPO_ROOT / "terminal/data/glimmer-sources.json").exists())
+        self.assertIn(
+            '"linux-x86_64": {"cuda": True, "hip": True',
+            (REPO_ROOT / "terminal/strata_control/glimmer_family.py").read_text(),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
+
+def test_s11p64_512k_ram_tier_invariants() -> None:
+    """Wave s11p64: verify 512K cap, DDR5 RAM tiering, Vision RAM loan, and scratch estimator fix."""
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+    cfg = (REPO_ROOT / "engine/src/glimmer/glimmer_config.hpp").read_text(encoding="utf-8")
+    assert "kMaxContext = 524288" in cfg
+
+    planner = (REPO_ROOT / "engine/src/glimmer/glimmer_memory_planner.hpp").read_text(encoding="utf-8")
+    for token in (
+        "kRx7800XtDisplay",
+        "global_kv",
+        "max_ram_kv_bytes",
+        "vision_ram_loan",
+        "resolved_global_kv",
+        "kv_glob_ram_bytes",
+        "preset_7800xt_gsq_rco_iq3xxs_q6k_embd_512k_visloan",
+        "preset_7800xt_gsq_rco_iq3xxs_q4k_embd_512k_all4_headless",
+        "preset_7800xt_gsq_rco_iq3s_q8_embd_512k_ddr5_kv",
+    ):
+        assert token in planner, f"missing {token} in glimmer_memory_planner.hpp"
+
+    main_cpp = (REPO_ROOT / "engine/src/glimmer/glimmer_main.cpp").read_text(encoding="utf-8")
+    for flag in ("--vision-ram-loan", "--global-kv-tier", "--max-ram-kv-gib", "rx7800xt-display", "1..524288"):
+        assert flag in main_cpp, f"missing {flag} in glimmer_main.cpp"
+
+    hkv = (REPO_ROOT / "engine/src/glimmer/glimmer_hybrid_kv_cache.hpp").read_text(encoding="utf-8")
+    assert "max_host_blocks = 8192" in hkv
+    assert "EvictionMode" in hkv
+    assert "kDemoteToHost" in hkv
+    assert "uint64_t lora_epoch = 0ULL" in hkv
+
+    radix = (REPO_ROOT / "engine/src/glimmer/glimmer_prefix_radix_cache.hpp").read_text(encoding="utf-8")
+    assert "max_pages = 8192U" in radix
+    assert "uint64_t lora_epoch = 0ULL" in radix
+
+    wload = (REPO_ROOT / "engine/src/glimmer/glimmer_weight_loader.hpp").read_text(encoding="utf-8")
+    assert "mlock_weights" in wload
+    assert "POSIX_MADV_WILLNEED" in wload
+    assert "::mlock(" in wload
+    assert "::munlock(" in wload
+
+    prefetch = (REPO_ROOT / "engine/src/glimmer/glimmer_layer_offload_prefetch.hpp").read_text(encoding="utf-8")
+    assert "uint32_t k_dma = k_hidden_dma;" in prefetch
+
+    w9 = (REPO_ROOT / "engine/src/glimmer/glimmer_w9_sse_keepalive_pcache_4g_gfx1101.hpp").read_text(encoding="utf-8")
+    assert "STRATA_GLIMMER_PCACHE_BUDGET_MIB" in w9
+    assert "env_pcache_budget_bytes" in w9
+
+    vis = (REPO_ROOT / "engine/src/glimmer/glimmer_vision_pipeline.hpp").read_text(encoding="utf-8")
+    assert "w10_vram_reserve_bytes" in vis
+    assert "evict_if_idle_or_low_vram" in vis
+
+    reuse = (REPO_ROOT / "engine/src/glimmer/glimmer_serve_prefix_reuse.hpp").read_text(encoding="utf-8")
+    assert "max_cached_tokens = 524288U" in reuse
+
+    guard = (REPO_ROOT / "engine/src/glimmer/glimmer_rx7800xt_guard.hpp").read_text(encoding="utf-8")
+    assert "/*allow_k8v4_kv=*/true" in guard
+
+    runner = (REPO_ROOT / "engine/src/glimmer/glimmer_e2e_runner.cpp").read_text(encoding="utf-8")
+    assert "std::clamp<uint32_t>(max_ctx, cfg_.swa_window, GlimmerConfig::kMaxContext)" in runner
+    assert "df2_.loaded ? (5ULL * H * sizeof(uint16_t)) : 0ULL" in runner
+
+
+def test_s11p65_32gib_ram_vram_invariants() -> None:
+    """Wave s11p65: Verify 32 GiB DDR5 RAM budgets, LM-Head Q8_0/Q6_K W3, scratch aliasing, and W10 RAM loan."""
+    REPO_ROOT = REPO
+    mp = (REPO_ROOT / "engine/src/glimmer/glimmer_memory_planner.hpp").read_text(encoding="utf-8")
+    assert "32ULL * kGiB" in mp
+    assert "kHostOsReserveBytes" in mp
+    assert "kUsablePinnedRam32G" in mp
+
+    main_cpp = (REPO_ROOT / "engine/src/glimmer/glimmer_main.cpp").read_text(encoding="utf-8")
+    assert "20.0" in main_cpp
+    assert 'if (name == "rx7800xt-display")' in main_cpp
+
+    w9 = (REPO_ROOT / "engine/src/glimmer/glimmer_w9_sse_keepalive_pcache_4g_gfx1101.hpp").read_text(encoding="utf-8")
+    assert "kMaxPcacheBudgetBytes = 8ULL * kGiB" in w9
+
+    wl = (REPO_ROOT / "engine/src/glimmer/glimmer_weight_loader.hpp").read_text(encoding="utf-8")
+    assert "kDefaultMlockMaxBytes" in wl
+    assert "RLIMIT_MEMLOCK" in wl
+
+    hkv = (REPO_ROOT / "engine/src/glimmer/glimmer_hybrid_kv_cache.hpp").read_text(encoding="utf-8")
+    assert "struct PinnedHostGlobalKvTier" in hkv
+    assert "clamped_slab_bytes" in hkv
+
+    lmw3 = (REPO_ROOT / "engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp").read_text(encoding="utf-8")
+    assert "kQ8_0  = 8U" in lmw3
+    assert "kQ6K   = 14U" in lmw3
+    assert "return 272U;" in lmw3
+    assert "return 210U;" in lmw3
+
+    df2_hip = (REPO_ROOT / "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip").read_text(encoding="utf-8")
+    assert "LmHeadQuantW3::kQ8_0" in df2_hip
+    assert "LmHeadQuantW3::kQ6K" in df2_hip
+
+    runner = (REPO_ROOT / "engine/src/glimmer/glimmer_e2e_runner.cpp").read_text(encoding="utf-8")
+    for needle in (
+        "qtype_lm_head_ == 8U || qtype_lm_head_ == 14U",
+        "bool logits_aliased = false;",
+        "d_battn_pool_",
+        "battn_f16_aliased_",
+        "per_tok_k_bytes",
+        "per_tok_v_bytes",
+        "attach_vision_pipeline",
+        "compute_vram_reserve_mib_w10_via_w7",
+    ):
+        assert needle in runner, f"missing {needle!r} in glimmer_e2e_runner.cpp"
+
+    pf = (REPO_ROOT / "terminal/strata_control/gguf_preflight.py").read_text(encoding="utf-8")
+    assert "ram_gib: float = 32.0" in pf
+    assert "DEFAULT_OS_RESERVE_MIB: int = 4096" in (REPO_ROOT / "terminal/strata_control/rx7800xt_budget.py").read_text(encoding="utf-8")
+
+    vl = (REPO_ROOT / "terminal/serve/vram_ledger.py").read_text(encoding="utf-8")
+    assert "total_ram_mib: int = DEFAULT_TOTAL_RAM_MIB" in vl
+    assert "os_reserve_mib: int = DEFAULT_OS_RESERVE_MIB" in vl
+
+
+def test_s11p66_wide_opt_invariants() -> None:
+    """Wave s11p66: wide-ranging correctness, numerical safety, and perf invariants."""
+    runner = (REPO_ROOT / "engine/src/glimmer/glimmer_e2e_runner.cpp").read_text(encoding="utf-8")
+    assert "#include <cerrno>" in runner
+    assert "dump_logits_active, tokens);" in runner
+    assert "estimate_batched_scratch_bytes(64)" in runner
+    assert "SO_SNDTIMEO" in runner
+    assert "errno == EINTR" in runner
+    assert "chunk_sz = select_prefill_chunk_sz(total_p - off);" in runner
+
+    tok = (REPO_ROOT / "engine/src/glimmer/glimmer_tokenizer.hpp").read_text(encoding="utf-8")
+    assert "clim.max_string_bytes = 4ULL * 1024ULL * 1024ULL;" in tok
+
+    embd = (REPO_ROOT / "engine/src/glimmer/glimmer_cpu_embd_lookup.hpp").read_text(encoding="utf-8")
+    assert "const float dl0 = d * static_cast<float>(static_cast<int8_t>(sc_p[is + 0U]));" in embd
+
+    e2e_hip = (REPO_ROOT / "engine/src/glimmer/hip/glimmer_e2e_gfx1101.hip").read_text(encoding="utf-8")
+    assert "fminf(d_raw, 65504.0f)" in e2e_hip
+    assert "if (out_q8 != nullptr) wave32_quantize_q8_1_store" in e2e_hip
+    assert "if (K <= 0 || !d_in || !d_out_q8_1) return;" in e2e_hip
+
+    df2_hip = (REPO_ROOT / "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip").read_text(encoding="utf-8")
+    assert "if (prefix_len < 0 || kv_cap <= 0) prefix_len = 0;" in df2_hip
+    assert "kv_cap > 0 && kp < ctx_len" in df2_hip
+    assert "kv_cap > 0 && kb < ctx_len" in df2_hip
+    assert "if (ia < 0 || isnan(va)) return false;" in df2_hip
+
+    snap = (REPO_ROOT / "engine/src/core/conversation_snapshot.cpp").read_text(encoding="utf-8")
+    assert "hipPointerGetAttributes(&at, p)" in snap
+    assert "for (int p_idx = 0; p_idx < 5; ++p_idx)" in snap
+
+    gdn = (REPO_ROOT / "engine/src/kernels/cuda/fused_gdn.cu").read_text(encoding="utf-8")
+    assert gdn.count("float4 s_reg[RPG];") == 2
+    assert "fminf(fmaxf(z[idx], -80.0f), 80.0f)" in gdn
+    assert 'static const bool step_split = env_eq1("STRATA_GDN_STEP_SPLIT");' in gdn
+
+    pf_cu = (REPO_ROOT / "engine/src/prefill/kernels.cu").read_text(encoding="utf-8")
+    assert 'static strata::src_common::CachedEnvInt c; return c.get("STRATA_PF_QSA_PAIR_RELOAD", 0) == 1;' in pf_cu
+    assert "qsa_w2_on" not in pf_cu
+
+    pf_gdn = (REPO_ROOT / "engine/src/prefill/kernels_gdn_base.cuh").read_text(encoding="utf-8")
+    assert "gdn_base_safe_rsqrt(ss * (1.0f / (float) S), eps)" in pf_gdn
+    assert pf_gdn.count("const float g = gdn_base_safe_exp(cg);") == 2
+
+    q4_hc = (REPO_ROOT / "engine/src/q4lite/q4_hc_kernels.cuh").read_text(encoding="utf-8")
+    assert "strata::src_common::safe_sigmoid_88" in q4_hc
+
+    q4_mtp = (REPO_ROOT / "engine/src/q4lite/q4_mtp_kernels.cuh").read_text(encoding="utf-8")
+    assert "mtp_safe_silu" in q4_mtp
+    assert "mtp_safe_sigmoid" in q4_mtp
+
+    vl = (REPO_ROOT / "terminal/serve/vram_ledger.py").read_text(encoding="utf-8")
+    assert "with self._locked(write_on_clean=False) as state:" in vl
+
+    pf = (REPO_ROOT / "terminal/strata_control/gguf_preflight.py").read_text(encoding="utf-8")
+    assert "compute_glimmer_ddr5_ram_budget(" in pf
+
+    srv = (REPO_ROOT / "terminal/serve/server.py").read_text(encoding="utf-8")
+    assert "_COMPACT_ASCII_SAFE_JSON_ENCODE" in srv
+
+
+def test_s11p67_dedup_ssot_invariants() -> None:
+    """Wave s11p67: verify codebase-wide SSOT headers/modules, caller delegations, and mandatory docs policy."""
+    # 1. All 5 new SSOT files exist
+    ssot_paths = [
+        "engine/src/common/device_math.cuh",
+        "engine/src/common/env_util.hpp",
+        "engine/src/glimmer/hip/glimmer_device_common.cuh",
+        "terminal/strata_control/json_helpers.py",
+        "terminal/strata_control/rx7800xt_budget.py",
+    ]
+    for rel in ssot_paths:
+        assert (REPO_ROOT / rel).is_file(), f"Missing SSOT file: {rel}"
+
+    # 2. Engine C++/CUDA/HIP callers delegate to common/device_math.cuh & common/env_util.hpp
+    for rel in [
+        "engine/src/q4lite/q4_hc_kernels.cuh",
+        "engine/src/q4lite/q4_mtp_kernels.cuh",
+        "engine/src/q4lite/q4_gdn.cu",
+        "engine/src/q4lite/q4_gdn_wmma.cu",
+        "engine/src/prefill/kernels.cu",
+    ]:
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "../common/device_math.cuh" in txt, f"{rel} must include ../common/device_math.cuh"
+
+    fused_gdn = (REPO_ROOT / "engine/src/kernels/cuda/fused_gdn.cu").read_text(encoding="utf-8")
+    assert "../../common/device_math.cuh" in fused_gdn
+    assert "../../common/env_util.hpp" in fused_gdn
+    assert "strata::core::wave32_reduce_sum_f32(v)" in fused_gdn
+
+    verify_cpp = (REPO_ROOT / "engine/src/core/verify.cpp").read_text(encoding="utf-8")
+    assert 'static const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP")' not in verify_cpp
+
+    # 3. Glimmer HIP & host callers delegate to glimmer_device_common.cuh / glimmer_quant_dequant.hpp / serve_sse
+    for rel in [
+        "engine/src/glimmer/hip/glimmer_e2e_gfx1101.hip",
+        "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip",
+    ]:
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert '#include "glimmer_device_common.cuh"' in txt
+        assert "strata::glimmer::hip_common::" in txt
+
+    for rel in [
+        "engine/src/glimmer/glimmer_cpu_embd_lookup.hpp",
+        "engine/src/glimmer/hip/glimmer_global_q8_w3_gfx1101.hpp",
+        "engine/src/glimmer/hip/glimmer_pf64_kv_q8_gfx1101.hpp",
+    ]:
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "glimmer_quant_dequant.hpp" in txt
+        assert "strata::glimmer::quant::" in txt
+
+    runner = (REPO_ROOT / "engine/src/glimmer/glimmer_e2e_runner.cpp").read_text(encoding="utf-8")
+    assert "serve_json_escape(" not in runner
+    assert "strata::glimmer::serve_sse::send_all(" in runner
+    assert runner.count("run_prefill_chunks(") >= 3
+
+    # 4. Python callers delegate to json_helpers & rx7800xt_budget
+    for rel in [
+        "terminal/serve/frontend.py",
+        "terminal/serve/responses.py",
+        "terminal/serve/server_parts/http_api.py",
+        "terminal/serve/structured.py",
+        "terminal/serve/agent_harness.py",
+        "terminal/serve/server.py",
+        "terminal/strata_cli/cli.py",
+        "terminal/strata_control/drafting.py",
+        "terminal/strata_control/updater.py",
+        "terminal/strata_control/management.py",
+    ]:
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "json_helpers" in txt, f"{rel} must import from json_helpers"
+
+    for rel in [
+        "terminal/strata_control/gguf_preflight.py",
+        "terminal/serve/vram_ledger.py",
+        "terminal/serve/server_parts/engines_mix.py",
+        "terminal/serve/server_parts/http_sampling.py",
+        "terminal/strata_cli/cli.py",
+        "terminal/strata_control/updater.py",
+    ]:
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "rx7800xt_budget" in txt, f"{rel} must import from rx7800xt_budget"
+
+    # 5. Mandatory ongoing deduplication policy recorded in docs
+    dedup_doc = (REPO_ROOT / "docs/MODEL_DEDUP_ARCHITECTURE.md").read_text(encoding="utf-8")
+    assert "Mandatory Ongoing Deduplication Policy" in dedup_doc
+    assert "Wave s11p67" in dedup_doc
+    agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "MODEL_DEDUP_ARCHITECTURE.md" in agents_md
+    ai_ref = (REPO_ROOT / "docs/AI_REFERENCE.md").read_text(encoding="utf-8")
+    assert "MODEL_DEDUP_ARCHITECTURE.md" in ai_ref
+
+def test_s11p68_full_dedup_and_ci_guard_invariants() -> None:
+    """Wave s11p68: full-repo SSOT deduplication (incl. strata/, mix/, split/, inkling2/) & CI guard."""
+    # 1. Canonical BF16 RNE & SOTA common primitives
+    fp16_hdr = (REPO_ROOT / "engine/include/strata/quant/fp16.hpp").read_text(encoding="utf-8")
+    assert "fp32_to_bf16_rne" in fp16_hdr and "bf16_to_fp32" in fp16_hdr
+    mix_mtp = (REPO_ROOT / "engine/src/mix/mix_mtp_drafter.hpp").read_text(encoding="utf-8")
+    assert "strata::quant::fp32_to_bf16_rne" in mix_mtp
+    wave_hdr = (REPO_ROOT / "engine/include/strata/common/rdna3_wave32_primitives.hpp").read_text(encoding="utf-8")
+    assert "ascii_iequals" in wave_hdr
+
+    # 2. Safe device math & alignment SSOT across split/, inkling2/, q4lite/, kernels/
+    for rel in [
+        "engine/src/split/src/moe_mma.cu",
+        "engine/src/inkling2/ep_dual_gpu.cu",
+        "engine/src/inkling2/hip/ink_hip_common.hip.h",
+        "engine/src/glimmer/glimmer_cpu_backend.cpp",
+        "engine/src/q4lite/q4_attn.cu",
+        "engine/src/kernels/cuda/qsa_pattn.cu",
+    ]:
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "strata::src_common::" in txt, f"{rel} must delegate to strata::src_common"
+
+    # 3. Python atomic/json/rx7800xt_budget SSOT + allow_nan=False fixes
+    http_api = (REPO_ROOT / "terminal/serve/server_parts/http_api.py").read_text(encoding="utf-8")
+    assert '_SSE_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)' in http_api
+    tune_cmd = (REPO_ROOT / "terminal/strata_cli/tune_commands.py").read_text(encoding="utf-8")
+    assert "_atomic_mod.write_json(" in tune_cmd
+    engines_mix = (REPO_ROOT / "terminal/serve/server_parts/engines_mix.py").read_text(encoding="utf-8")
+    assert "validate_yarn_target_ctx" in engines_mix
+    assert 'out.get("ROCM_PATH")' not in engines_mix  # dead unreachable code removed
+
+    # 4. Permanent CI guard & docs
+    checker = (REPO_ROOT / "tools/check_kernel_dedup.py").read_text(encoding="utf-8")
+    assert "DUP_SSOT_HELPER" in checker
+    assert '"engine/src/mix"' in checker
+    dedup_doc = (REPO_ROOT / "docs/MODEL_DEDUP_ARCHITECTURE.md").read_text(encoding="utf-8")
+    assert "Wave s11p68" in dedup_doc
+

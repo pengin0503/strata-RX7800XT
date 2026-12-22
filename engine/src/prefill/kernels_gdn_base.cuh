@@ -8,19 +8,15 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kernels_gdn_base.cuh requires RDNA
 static_assert(S == 128 && S % 32 == 0, "kernels_gdn_base.cuh: expected S == 128 for RX 7800 XT Wave32 layout");
 
 // ---------------------------------------------------------------- GDN
-// Wave s11p37: finite-guarded exp/SiLU/rsqrt helpers for active gfx1101 GDN base kernels.
+// Wave s11p67: delegate finite-guarded exp/SiLU/rsqrt helpers to common/device_math.cuh.
 __device__ __forceinline__ float gdn_base_safe_exp(float x) {
-    if (!isfinite(x)) return 0.0f;
-    return __expf(fminf(fmaxf(x, -80.0f), 80.0f));
+    return strata::src_common::safe_exp_f32(x);
 }
 __device__ __forceinline__ float gdn_base_safe_silu(float s) {
-    if (!isfinite(s) || s <= -80.0f) return 0.0f;
-    if (s >= 80.0f) return s;
-    return s / (1.0f + __expf(-s));
+    return strata::src_common::safe_silu_80_fast(s);
 }
 __device__ __forceinline__ float gdn_base_safe_rsqrt(float ss, float eps) {
-    const float d = ss + fmaxf(eps, 1e-12f);
-    return (d > 0.0f && isfinite(d)) ? rsqrtf(d) : 0.0f;
+    return strata::src_common::safe_rsqrt_norm_f32(ss, eps);
 }
 struct GdnGatePair { float gate, beta; };
 __device__ __forceinline__ GdnGatePair gdn_make_gate(const float* ab, const float* dt, const float* ssm_a,
@@ -383,7 +379,7 @@ __global__ void __launch_bounds__(S * RG, 2) gdn_rec_kernel(float* __restrict__ 
         if (rg == 0) {
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const size_t y_off = (size_t) t * rs + (size_t) head * S + col;
-            const float v = oc * rsqrtf(ss / (float) S + eps) * g_col * sigm(z[y_off]);
+            const float v = oc * gdn_base_safe_rsqrt(ss * (1.0f / (float) S), eps) * g_col * sigm(z[y_off]);
             y[y_off] = v;
             y16[(size_t) t * (size_t) ld16 + (size_t) head * S + col] = hf(v);
         }
@@ -491,7 +487,7 @@ __global__ void __launch_bounds__(CB * RG, 4) gdn_rec_cols_pipe_kernel(float* __
             STRATA_HIP_LDS_BARRIER();
         }
         if (t + 1 < T) fetch(t + 1);
-        const float g = __expf(cg);
+        const float g = gdn_base_safe_exp(cg);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {
@@ -580,7 +576,7 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_fast_kernel(float* 
         for (int u = 0; u < LPT; ++u) { sq[tid + u * NT] = cq[u]; sk[tid + u * NT] = ck[u]; }
         __syncthreads();
         if (t + 1 < T) fetch(t + 1);
-        const float g = __expf(cg);
+        const float g = gdn_base_safe_exp(cg);
         float kv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv[r & 3] = fmaf(s[r], sk[rg * RPG + r], kv[r & 3]);

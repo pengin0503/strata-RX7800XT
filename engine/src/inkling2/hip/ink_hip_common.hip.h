@@ -232,8 +232,10 @@ __device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
 }
 
 // ---- SITU(beta=4.0, lb=25.0) double-softcapped MoE activation ----
+// Wave s11p68: delegate sigmoid to strata::src_common::safe_sigmoid_80_fast (fixes unclamped __expf overflow/NaN).
 __device__ __forceinline__ float situ_f32(float g, float u, float beta = 4.0f, float lb = 25.0f) {
-    const float sig = 1.0f / (1.0f + __expf(-g));
+    if (!isfinite(g) || !isfinite(u)) return 0.0f;
+    const float sig = ::strata::src_common::safe_sigmoid_80_fast(g);
     const float g_act = beta * tanhf(g / beta) * sig;
     const float u_act = lb * tanhf(u / lb);
     return g_act * u_act;

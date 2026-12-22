@@ -301,6 +301,23 @@ public:
         reset_index();
     }
 
+    /// ExLlamaV3 BC_SAM rewind guard: if speculative rejection or KV rollback shrinks
+    /// committed history below `tokens_.size()`, rebuild the suffix automaton cleanly
+    /// over the surviving prefix `tokens_[0..total-1]` so `match_state_` never points
+    /// past valid history.
+    void rewind_to(size_t total) {
+        if (total >= tokens_.size()) return;
+        if (total == 0) {
+            reset();
+            return;
+        }
+        tokens_.resize(total);
+        reset_index();
+        for (size_t i = 0; i < total; ++i) {
+            extend_index(tokens_[i], static_cast<int>(i));
+        }
+    }
+
     void append(const int32_t* toks, size_t n) {
         if (!toks || n == 0) return;
         const size_t rem = (tokens_.size() < max_tokens_) ? (max_tokens_ - tokens_.size()) : 0u;

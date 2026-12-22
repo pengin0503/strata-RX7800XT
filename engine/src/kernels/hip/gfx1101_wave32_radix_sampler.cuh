@@ -35,6 +35,12 @@
 #include <limits>
 #include <span>
 #include <vector>
+#if defined(__has_include)
+#if __has_include("strata/gfx1101/rdna3_external_wave3_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#define STRATA_RADIX_SAMPLER_HAS_EXT_WAVE3 1
+#endif
+#endif
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
@@ -58,6 +64,33 @@ namespace strata::gfx1101::sampler {
 inline constexpr int32_t  kWaveSize                = 32;
 inline constexpr int32_t  kBlockThreads            = 256;
 inline constexpr int32_t  kWavesPerBlock           = kBlockThreads / kWaveSize;
+
+// Wave s11p74: FP32 default Gumbel-keyed score (avoids RDNA3 1/32 FP64 rate)
+// and host-side SenseReversingGridBarrier epoch tracker for multi-WG launches.
+[[nodiscard]] inline float gumbel_keyed_score_f32(float logit, float u_uniform_01) noexcept {
+#if defined(STRATA_RADIX_SAMPLER_HAS_EXT_WAVE3)
+    return static_cast<float>(
+        ::strata::gfx1101::ext_wave3::gumbel_keyed_score<false>(logit, u_uniform_01));
+#else
+    const float u = std::clamp(u_uniform_01, 1e-7f, 1.0f - 1e-7f);
+    return logit - std::log(-std::log(u));
+#endif
+}
+
+struct SamplerLaunchEpochBarrier {
+#if defined(STRATA_RADIX_SAMPLER_HAS_EXT_WAVE3)
+    ::strata::gfx1101::ext_wave3::SenseReversingGridBarrier barrier{};
+    [[nodiscard]] constexpr bool arrive_is_last() noexcept { return barrier.arrive_is_last(); }
+#else
+    uint32_t expected_wgs = 1U;
+    uint32_t arrived = 0U;
+    uint32_t sense = 0U;
+    [[nodiscard]] constexpr bool arrive_is_last() noexcept {
+        if (++arrived >= expected_wgs) { arrived = 0U; sense ^= 1U; return true; }
+        return false;
+    }
+#endif
+};
 inline constexpr int32_t  kRadixBits               = 8;
 inline constexpr int32_t  kRadixBins               = 1 << kRadixBits;  // 256
 inline constexpr int32_t  kNemoChonkVocabSize      = 262144;

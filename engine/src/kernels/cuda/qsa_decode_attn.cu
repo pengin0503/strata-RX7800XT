@@ -23,19 +23,24 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include "../../common/env_util.hpp"
 #include <cstring>
 #include <type_traits>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+
+// Wave s11p77: LMQ cubic / midpoint KV quant & content-hash invariants.
+static_assert(::strata::gfx1101::ext_wave5::kv_midpoint_quant(0.0f, 4) >= 0);
+static_assert(::strata::gfx1101::ext_wave5::is_kv_content_hash(0xCAFEBABEULL));
 
 namespace strata::kernels {
 namespace {
 
+// Wave s11p68: delegate to strata::src_common::{env_starts1, env_eq1} (preserves exact semantics).
 inline bool env_eq1(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr && v[0] == '1';
+    return ::strata::src_common::env_starts1(name);
 }
 inline bool env_is_1(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    return ::strata::src_common::env_eq1(name);
 }
 inline bool env_parse_nonzero(const char* v) noexcept {
     if (v == nullptr || v[0] == '\0') return false;

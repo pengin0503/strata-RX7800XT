@@ -427,7 +427,8 @@ bool available() {
 }
 
 bool enabled() {
-    static const char* v = std::getenv("STRATA_PF_DENSE_FP4");
+    // Wave s11p68: avoid static const char* getenv latch (prevents stale pointer/test freeze).
+    const char* v = std::getenv("STRATA_PF_DENSE_FP4");
     bool env_on = true;
     if (v != nullptr && v[0] != '\0') {
         errno = 0;

@@ -1114,11 +1114,8 @@ class Runner:
         if self.components_dir:
             env["STRATA_COMPONENTS_DIR"] = self.components_dir
         if _on_linux():
-            rocm_root = (env.get("ROCM_PATH") or os.environ.get("ROCM_PATH") or "").strip() or "/opt/rocm"
-            rocm_dirs = [d for d in (os.path.join(rocm_root, "lib"), os.path.join(rocm_root, "lib64")) if os.path.isdir(d)]
-            if rocm_dirs:
-                existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
-                env["LD_LIBRARY_PATH"] = os.pathsep.join(rocm_dirs + [p for p in existing if p not in rocm_dirs])
+            from strata_control.rx7800xt_budget import preserve_rocm_env
+            preserve_rocm_env(env, inplace=True, prepend=True)
         return env
 
     def _spawn(self, argv: list[str], *, env: dict | None = None, cwd: str | None = None) -> subprocess.Popen:

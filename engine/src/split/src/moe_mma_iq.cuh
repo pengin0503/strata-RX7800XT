@@ -6,7 +6,8 @@
 // First version: the raw bytes are read with 16- and 32-bit loads (the blocks of 110, 98 and 82 bytes are only 2-byte aligned) and the
 // grids come from ggml's tables in global memory (cached); not yet tuned for speed.
 
-__device__ __forceinline__ uint32_t mq_ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
+// Wave s11p68: align-safe 16-bit LE load (avoids UB on unaligned block offsets).
+__device__ __forceinline__ uint32_t mq_ld16(const uint8_t* p) { return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u); }
 __device__ __forceinline__ uint32_t mq_ld32(const uint8_t* p) { return mq_ld16(p) | (mq_ld16(p + 2) << 16); }
 __device__ __forceinline__ float mq_half(uint32_t h) { return __half2float(__ushort_as_half((uint16_t) h)); }
 // 32 f32 values to f16 pairs and into the tile row

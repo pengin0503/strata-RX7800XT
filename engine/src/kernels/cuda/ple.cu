@@ -1,3 +1,4 @@
+#include "../../common/device_math.cuh"
 // src/kernels/cuda/ple.cu - P2.S4: the PLE block's GPU half.
 // RX 7800 XT (gfx1101, Wave32, ROCm 10.2 HIP) + sm_86 CUDA parity; Delta-KLD = 0.
 #include "strata/kernels/ple.hpp"
@@ -51,7 +52,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "ple.cu gfx1101 path requires Wave3
 #define STRATA_PLE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
-inline bool is_aligned16(const void* p) { return ((uintptr_t) p & 15u) == 0; }
+inline bool is_aligned16(const void* p) { return ::strata::src_common::is_aligned16(p); }
 
 template <int O>
 __device__ __forceinline__ int ple_shfl_xor_i32(int v) {

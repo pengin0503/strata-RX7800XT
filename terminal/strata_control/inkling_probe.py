@@ -138,12 +138,11 @@ class Engine:
         except ImportError:                                                      # run by hand as a script outside the package
             env = dict(os.environ if env is None else env)
             env.setdefault("GGML_NO_BACKTRACE", "1")
-        if sys.platform.startswith("linux"):
-            rocm_root = env.get("ROCM_PATH") or "/opt/rocm"
-            rocm_dirs = [os.path.join(rocm_root, sub) for sub in ("lib", "lib64") if os.path.isdir(os.path.join(rocm_root, sub))]
-            if rocm_dirs:
-                existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
-                env["LD_LIBRARY_PATH"] = os.pathsep.join(existing + [d for d in rocm_dirs if d not in existing])
+        try:
+            from strata_control.rx7800xt_budget import preserve_rocm_env
+            preserve_rocm_env(env, inplace=True)
+        except ImportError:
+            pass
         kw = ({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
               if os.name == "nt" else {"start_new_session": True})
         self.p = subprocess.Popen([exe, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

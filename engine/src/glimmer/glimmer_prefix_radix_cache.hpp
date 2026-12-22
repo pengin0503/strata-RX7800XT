@@ -75,8 +75,9 @@ inline constexpr uint32_t kGlobalNoPeLayers = GlimmerConfig::kNumGlobalLayers;  
 struct RadixCacheConfig {
   uint32_t page_tokens = kDefaultPageTokens;     // 64 tokens per Global KV page
   uint32_t num_global_layers = kGlobalNoPeLayers;  // 13 Global NoPE layers
-  size_t max_pages = 4096U;                      // Hard page capacity triggering O(1) LRU eviction
-  size_t max_nodes = 8192U;                      // Hard node cap (DoS guard)
+  size_t max_pages = 8192U;                      // Wave s11p64: 512K-safe page capacity (was 4096=256K cliff)
+  size_t max_nodes = 16384U;                     // Wave s11p64: node cap matched to 8192 pages
+  uint64_t lora_epoch = 0ULL;                    // Wave s11p64: LoRA epoch fence salt
 };
 
 struct PrefixMatchResult {
@@ -253,9 +254,10 @@ class RadixPrefixCache {
       }
 
       const size_t child_edge_len = nodes_[child_id].edge_tokens.size();
-      const size_t raw_lcp = strata::common::common_prefix_length(
-          nodes_[child_id].edge_tokens.data(), child_edge_len,
-          tokens.data() + pos, usable_tokens - pos);
+      const size_t skip = std::min<size_t>(cfg_.page_tokens, std::min(child_edge_len, usable_tokens - pos));
+      const size_t raw_lcp = skip + strata::common::common_prefix_length(
+          nodes_[child_id].edge_tokens.data() + skip, child_edge_len - skip,
+          tokens.data() + pos + skip, (usable_tokens - pos) - skip);
       const size_t aligned_lcp = align_down_page(raw_lcp);
       if (aligned_lcp == 0U) {
         return res;

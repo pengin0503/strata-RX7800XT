@@ -88,10 +88,7 @@ int propose_hybrid_from_sources(DraftSource& own, const int32_t* tail, int n_tai
             const auto decision = evaluate_sam_hybrid(local_match, k, min_match, is_dflash2);
             bool bypass = (decision.mode == HybridDraftMode::BypassMtp);
             if (bypass && is_dflash2) {
-                const uint32_t active_mask = unified_dispatch::active_module_mask();
-                const bool policy_active = (active_mask & (1u << unified_dispatch::kSpec0236Policy)) != 0u;
-                const bool df2_overlap = (active_mask & (1u << unified_dispatch::kSwiftDf2OverlapW3)) != 0u;
-                if (policy_active && df2_overlap) {
+                if (swift_df2_overlap_w3_enabled()) {
                     const bool full_span = unified_dispatch::Spec0236Context::should_skip_rollback(
                         static_cast<uint32_t>(k), static_cast<uint32_t>(max_k));
                     bypass = full_span || (local_match >= static_cast<int>(DualOrderSuffixDrafter::kLongOrder));

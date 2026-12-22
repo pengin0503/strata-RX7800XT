@@ -126,8 +126,7 @@ _NATIVE_ERROR = re.compile(r"out of memory|cuda(?:malloc|error)|hip(?:malloc|err
 _NATIVE_OOM = re.compile(r"out of memory|cudamalloc|hipmalloc|bad_alloc|cannot allocate", re.I)
 
 
-def _is_finite_num(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+from strata_control.json_helpers import is_finite_number as _is_finite_num
 
 
 def parse_facts(text: str) -> dict[str, Any]:

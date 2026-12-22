@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include "strata/quant/fp16.hpp"
 #include <fstream>
 #include <limits>
 #include <map>
@@ -189,11 +190,9 @@ struct TensorMeta {
     uint64_t end   = 0;
 };
 
+// Wave s11p68: delegate to canonical strata::quant::bf16_to_fp32 (strata/quant/fp16.hpp).
 float bf16_to_f32(uint16_t b) noexcept {
-    const uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(float));
-    return f;
+    return ::strata::quant::bf16_to_fp32(b);
 }
 
 bool decode_tensor_f32(const uint8_t* data_base, size_t data_size, const TensorMeta& meta,

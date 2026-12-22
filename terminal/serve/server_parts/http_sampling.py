@@ -584,7 +584,7 @@ def with_history_tools(tools, req) -> list:
 
 _TRACK14_SAMPLER_PRESETS = ("exact_greedy", "code_json", "ja_chat", "think_reasoning")
 _TRACK14_SAMPLER_PRESET_SET = frozenset(_TRACK14_SAMPLER_PRESETS)
-_TRACK14_YARN_TARGET_CTXS = (262144, 524288, 1048576)
+from strata_control.rx7800xt_budget import TRACK14_YARN_TARGET_CTXS as _TRACK14_YARN_TARGET_CTXS
 _TRACK14_YARN_TARGET_CTX_SET = frozenset(_TRACK14_YARN_TARGET_CTXS)
 _TRACK14_BOOL_KEYS = (
     "enable_lossless_sampler",
@@ -692,23 +692,8 @@ def extract_mix_track1_4_request_options(req: dict) -> dict:
 
     raw_ctx = merged.get("yarn_target_ctx") if "yarn_target_ctx" in merged else merged.get("yarnTargetCtx")
     if raw_ctx is not None:
-        if isinstance(raw_ctx, bool):
-            raise ValueError("Invalid YaRN target context: boolean is not allowed.")
-        if isinstance(raw_ctx, float) and (not math.isfinite(raw_ctx) or raw_ctx != int(raw_ctx)):
-            raise ValueError(
-                f"Invalid YaRN target context {raw_ctx!r}; expected 262144, 524288, or 1048576."
-            )
-        try:
-            ctx_val = int(raw_ctx)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(
-                f"Invalid YaRN target context {raw_ctx!r}; expected 262144, 524288, or 1048576."
-            ) from exc
-        if ctx_val not in _TRACK14_YARN_TARGET_CTX_SET:
-            raise ValueError(
-                f"Invalid YaRN target context {raw_ctx!r}; expected 262144, 524288, or 1048576."
-            )
-        out["yarn_target_ctx"] = ctx_val
+        from strata_control.rx7800xt_budget import validate_yarn_target_ctx
+        out["yarn_target_ctx"] = validate_yarn_target_ctx(raw_ctx)
 
     raw_adapters = merged.get("lora_adapters") if "lora_adapters" in merged else merged.get("loraAdapters")
     if raw_adapters is not None:

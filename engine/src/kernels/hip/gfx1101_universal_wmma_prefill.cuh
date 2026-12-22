@@ -25,6 +25,8 @@
 #include <atomic>
 #include <cstddef>
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/core/external_wave2_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -50,6 +52,12 @@ constexpr int kTileN = 64;   // output rows per block
 constexpr int kTileK = 32;   // K elements per LDS stage (4 x uint4 = 64 B/row)
 constexpr int kThreads = 128; // 4 Wave32s (2 along M x 2 along N -> 32x32 per wave)
 constexpr int kSwizzleGroupM = 4;
+
+// Wave s11p74: compile-time RDNA3 LDS & VGPR pipeline budget verification (2 stages x 8 KiB = 16 KiB)
+inline constexpr ::strata::gfx1101::ext_wave3::LdsPipePlan kUniversalWmmaLdsPlan{
+    2U, 8192U, ::strata::gfx1101::ext_wave3::kMaxVgprsPerThreadGuard};
+static_assert(kUniversalWmmaLdsPlan.fits_gfx1101(),
+              "Universal WMMA double-buffered LDS plan must fit gfx1101 64 KiB LDS / 64 VGPR guard");
 
 enum class WeightFormat : int {
     F16       = 0,  // dense row-major FP16 [N, ldw]
@@ -158,7 +166,7 @@ __device__ __forceinline__ void wait_vmcnt1() {
 
 __device__ __forceinline__ void wait_lgkmcnt0() {
 #if defined(__HIP_DEVICE_COMPILE__) && STRATA_UWMMA_GFX11
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    ::strata::core::hip_lds_wait_lgkm0();
 #endif
 }
 
@@ -197,7 +205,9 @@ __device__ __forceinline__ uint2 global_load_b64_dlc(const void* ptr) {
 /// Row pairs (2k, 2k+1) span 32 banks (16 dwords each). XORing chunk q in [0..3] with
 /// ((row >> 1) & 3) maps every 8-row load group to all 8 disjoint 4-bank slots (32/32 banks).
 __device__ __forceinline__ int swz_q(int row, int q) {
-    return q ^ ((row >> 1) & 3);
+    constexpr ::strata::gfx1101::ext_wave3::SwizzledTileLayout kSwz512{512U};
+    const uint32_t addr = (static_cast<uint32_t>(row) << 6U) | (static_cast<uint32_t>(q) << 4U);
+    return static_cast<int>((kSwz512.swizzle_offset(addr) >> 4U) & 3U);
 }
 
 __device__ __forceinline__ int wmma_d_row(int elem_i, int hi) {
@@ -481,15 +491,24 @@ __global__ void STRATA_UWMMA_LAUNCH_BOUNDS universal_wmma_prefill_kernel(
     const int num_m = (T + kTileM - 1) / kTileM;
     const int num_n = (N + kTileN - 1) / kTileN;
 
-    // 60-CU MALL-friendly M-group tile swizzle (GM = 4)
+    // 60-CU MALL-friendly tile swizzle: N-major remap when num_m <= GM, else M-group (GM = 4)
     const int bid = static_cast<int>(blockIdx.x);
-    const int grp_tiles = kSwizzleGroupM * num_n;
-    const int grp = bid / grp_tiles;
-    const int first_m = grp * kSwizzleGroupM;
-    const int cur_gm = min(kSwizzleGroupM, num_m - first_m);
-    const int rem = bid - grp * grp_tiles;
-    const int m0 = (first_m + (rem % cur_gm)) * kTileM;
-    const int n0 = (rem / cur_gm) * kTileN;
+    int m0 = 0;
+    int n0 = 0;
+    if (num_m <= kSwizzleGroupM) {
+        const auto tc = ::strata::gfx1101::ext_wave3::remap_n_major_2d_tile(
+            static_cast<uint32_t>(bid), static_cast<uint32_t>(num_m), static_cast<uint32_t>(num_n));
+        m0 = static_cast<int>(tc.m) * kTileM;
+        n0 = static_cast<int>(tc.n) * kTileN;
+    } else {
+        const int grp_tiles = kSwizzleGroupM * num_n;
+        const int grp = bid / grp_tiles;
+        const int first_m = grp * kSwizzleGroupM;
+        const int cur_gm = min(kSwizzleGroupM, num_m - first_m);
+        const int rem = bid - grp * grp_tiles;
+        m0 = (first_m + (rem % cur_gm)) * kTileM;
+        n0 = (rem / cur_gm) * kTileN;
+    }
     if (m0 >= T || n0 >= N) return;
 
     // Split-K range (aligned to kTileK = 32; caller aligns to 256 for S_K/Q4_K if needed)
@@ -566,7 +585,8 @@ __global__ void STRATA_UWMMA_LAUNCH_BOUNDS universal_wmma_prefill_kernel(
 
     const int ar0 = wm * 32 + l16;
     const int br0 = wn * 32 + l16;
-    int buf = 0;
+    ::strata::gfx1101::ext_wave3::PhaseBitRing pipe_ring{0U, 0U, 2U};
+    int buf = static_cast<int>(pipe_ring.slot);
 
     // Main double-buffered pipeline:
     //   1) Issue next K-stage global loads + fused dequant into registers (overlaps with WMMA)
@@ -593,7 +613,8 @@ __global__ void STRATA_UWMMA_LAUNCH_BOUNDS universal_wmma_prefill_kernel(
         }
 
         if (has_next) {
-            const int nb = buf ^ 1;
+            pipe_ring.advance();
+            const int nb = static_cast<int>(pipe_ring.slot);
             wait_vmcnt1();
             store_regs_to_lds(nb, ra_next, rb_next);
             lds_barrier();
@@ -713,6 +734,7 @@ inline bool launch_typed(const UniversalPrefillArgs& a, ActLoader al, WeightLoad
 
     const std::size_t rblocks_64 = (slice_elems + 255u) / 256u;
     if (a.splitk_scratch != nullptr && max_z > 1 && base_blocks < kGfx1101TargetBlocks &&
+        ::strata::core::ext_wave2::trtllm_splitk_allowed_60cu(static_cast<uint32_t>(a.N)) &&
         rblocks_64 > 0u && rblocks_64 <= static_cast<std::size_t>(UINT32_MAX)) {
         while (nz * 2 <= max_z &&
                base_blocks * nz < kGfx1101TargetBlocks &&

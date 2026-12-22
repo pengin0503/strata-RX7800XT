@@ -34,9 +34,33 @@
 #include <hip/hip_runtime.h>
 #endif
 
+#if __has_include("strata/gfx1101/rdna3_external_kernels_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_kernels_adapt.hpp"
+#endif
+#if __has_include("strata/gfx1101/rdna3_external_wave3_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#define STRATA_MOE_HAS_EXT_WAVE3 1
+#endif
+
 namespace strata::kernels::gfx1101_moe {
 
 constexpr size_t align_up_256(size_t x) noexcept { return (x + 255u) & ~size_t(255u); }
+
+// Wave s11p74: non-negative post-expf weight atomicMax key (strictly for v >= 0.0f, NOT raw signed logits).
+[[nodiscard]] inline int32_t moe_pos_weight_atomic_max_key_host(float non_neg_weight) noexcept {
+#if defined(STRATA_MOE_HAS_EXT_WAVE3)
+    return ::strata::gfx1101::ext_wave3::pos_f32_atomic_max_key(non_neg_weight);
+#else
+    if (!(non_neg_weight > 0.0f)) return 0;
+    return std::bit_cast<int32_t>(non_neg_weight);
+#endif
+}
+
+#if defined(__HIPCC__)
+__device__ __forceinline__ int32_t moe_pos_weight_atomic_max_key_dev(float non_neg_weight) noexcept {
+    return (non_neg_weight > 0.0f) ? __float_as_int(non_neg_weight) : 0;
+}
+#endif
 
 // Opt-in runtime gate (default-OFF = false / 0).
 // Honors STRATA_MOE_BITMASK_CSR=0|1 strictly when set; falls back to legacy
@@ -103,6 +127,16 @@ constexpr size_t moe_bitmask_csr_workspace_bytes(int max_experts, int max_slots)
     const size_t ent_b = align_up_256(static_cast<size_t>(max_slots) * sizeof(MoeDedupEntry));
     return e_off_b + 3u * slot_b + n_ent_b + ent_b;
 }
+
+#if __has_include("strata/gfx1101/rdna3_external_kernels_adapt.hpp")
+[[nodiscard]] constexpr uint32_t moe_small_batch_sort_lds_bytes(uint32_t num_experts) noexcept {
+    return strata::gfx1101::ext_kernels::moe_sort_lds_bytes(num_experts);
+}
+
+[[nodiscard]] constexpr uint32_t moe_pack_sorted_token_id(uint32_t topk_id, uint32_t token_id) noexcept {
+    return strata::gfx1101::ext_kernels::pack_moe_sorted_id(topk_id, token_id);
+}
+#endif
 
 inline MoeBitmaskCsrWorkspace moe_bitmask_csr_workspace_init_from_slab(
     void* slab,
@@ -778,6 +812,11 @@ inline bool dispatch_moe_route_and_pack_dedup_wave32(
     static_assert(K_CAP == 2 || K_CAP == 4 || K_CAP == 8, "K_CAP must be 2, 4, or 8");
     if (!moe_bitmask_csr_enabled()) return false;
     if (!logits || !ids || !weights || !ws.valid_for_dedup(B, n_expert, top_k)) return false;
+#if defined(STRATA_MOE_HAS_EXT_WAVE3)
+    const auto gate_plan = ::strata::gfx1101::ext_wave3::plan_moe_gate_wave32(
+        static_cast<uint32_t>(n_expert), static_cast<uint32_t>(top_k));
+    if (gate_plan.threads_per_block == 0U) return false;
+#endif
     const int n_slots = B * top_k;
     const bool nw2 = (n_slots <= 64);
 

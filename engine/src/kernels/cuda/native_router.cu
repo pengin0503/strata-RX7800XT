@@ -251,8 +251,8 @@ inline void decoupled_env_params(int n_expert, int k, bool& active, int& k1, int
         if (end == s) return 0;
         return parsed > INT32_MAX ? INT32_MAX : (parsed < INT32_MIN ? INT32_MIN : static_cast<int>(parsed));
     };
-    static const int env_k1 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K1"));
-    static const int env_k2 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K2"));
+    const int env_k1 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K1"));
+    const int env_k2 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K2"));
     active = (env_k1 > 0 || env_k2 > 0);
     if (!active) return;
     k1 = (env_k1 > 0 && env_k1 <= k) ? env_k1 : k;

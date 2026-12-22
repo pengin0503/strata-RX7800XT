@@ -6,6 +6,8 @@
 
 #include <cuda_runtime.h>
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "../../common/device_math.cuh"
+#include "../../common/env_util.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -15,10 +17,7 @@
 namespace strata::kernels {
 namespace {
 
-inline bool env_eq1(const char* name) {
-    const char* e = std::getenv(name);
-    return e != nullptr && e[0] == '1' && e[1] == '\0';
-}
+using strata::src_common::env_eq1;
 
 constexpr int S = 128;          // state size (rows = cols = 128)
 static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "fused_gdn is compiled for core/geometry.hpp");
@@ -43,24 +42,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "fused_gdn requires Wave32 on RX 78
 // on GFX11/GFX12 when warpSize == 32 (safe even when ROCm 10.2 Clang 24 omits __AMDGCN_WAVEFRONT_SIZE),
 // falling back to 5-step __shfl_xor(..., 32) on other HIP targets and __shfl_xor_sync on CUDA.
 __device__ __forceinline__ float gdn_wave32_sum(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__GFX11__) || defined(__gfx1101__) || STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    if (warpSize == 32) {
-        v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-        v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, true));
-        v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, true));
-        v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, true));
-        v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, true));
-        return v;
-    }
-#endif
-#if defined(__HIP_PLATFORM_AMD__)
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
-#else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-#endif
-    return v;
+    return strata::core::wave32_reduce_sum_f32(v);
 }
 
 // SILU: the output gate is SiLU(z) (Qwen3.6, qwen35moe) instead of sigmoid(z) (Flash-Next); a compile-time flag, so
@@ -129,8 +111,8 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S * RG, 2) gdn_step_norm_kernel(float* 
         const float scale = isfinite(denom) ? rsqrtf(denom) : 0.0f;
         const float zz = z[head * S + col];
         const float gate_z = SILU
-            ? ((!isfinite(zz) || zz <= -80.0f) ? 0.0f : (zz >= 80.0f ? zz : (zz / (1.0f + __expf(-zz)))))
-            : (!isfinite(zz) ? 0.0f : (zz <= -80.0f ? 0.0f : (zz >= 80.0f ? 1.0f : (1.0f / (1.0f + __expf(-zz))))));
+            ? strata::src_common::safe_silu_80_fast(zz)
+            : strata::src_common::safe_sigmoid_80_fast(zz);
         y[head * S + col] = oc * scale * gamma[col] * gate_z;
     }
 }
@@ -147,7 +129,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S, 4) gdn_conv_l2_kernel(float* __restr
     hist[c * 3] = v1;
     hist[c * 3 + 1] = v2;
     hist[c * 3 + 2] = x;
-    float y = (!isfinite(sum) || sum <= -80.0f) ? 0.0f : (sum >= 80.0f ? sum : (sum / (1.0f + __expf(-sum))));
+    float y = strata::src_common::safe_silu_80_fast(sum);
     if ((int) blockIdx.x < qk_heads) {
         const float sq = gdn_wave32_sum(y * y);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
@@ -180,7 +162,7 @@ __device__ __forceinline__ void gdn_ab_row_impl(int row, int lane, const float* 
     acc = gdn_wave32_sum(acc);
     if (lane != 0) return;
     if (is_beta) {
-        beta[r] = !isfinite(acc) ? 0.0f : (acc <= -80.0f ? 0.0f : (acc >= 80.0f ? 1.0f : (1.0f / (1.0f + __expf(-acc)))));
+        beta[r] = strata::src_common::safe_sigmoid_80_fast(acc);
     } else {
         const float v = acc + dt[r];
         const float sp = !isfinite(v) ? 0.0f : (v > 20.0f ? v : (v < -88.0f ? 0.0f : log1pf(__expf(v))));
@@ -305,9 +287,10 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S, 4) gdn_step_out_norm_128_kernel(
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
     const float denom = fmaxf(ss / (float) S + eps, kGdnSubnormalFloor);
     const float scale = isfinite(denom) ? rsqrtf(denom) : 0.0f;
-    const float zz = z[idx];
-    if constexpr (SILU) y[idx] = oc * scale * gamma[col] * (zz / (1.0f + __expf(-zz)));
-    else y[idx] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+    const float zz = isfinite(z[idx]) ? fminf(fmaxf(z[idx], -80.0f), 80.0f) : 0.0f;
+    const float ez = __expf(-zz);
+    if constexpr (SILU) y[idx] = oc * scale * gamma[col] * (zz / (1.0f + ez));
+    else y[idx] = oc * scale * gamma[col] * (1.0f / (1.0f + ez));
 }
 
 // Opt-in STRATA_GDN_STATE_VEC2=1 (Wave T8, vLLM #72290-style, Delta-KLD=0.0):
@@ -405,9 +388,10 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kVec2Cols * RG, 2) gdn_step_norm_vec2_k
         const float denom = fmaxf(ss / (float) S + eps, kGdnSubnormalFloor);
         const float scale = isfinite(denom) ? rsqrtf(denom) : 0.0f;
         const size_t idx = (size_t) head * S + tid;
-        const float zz = z[idx];
-        if constexpr (SILU) y[idx] = oc * scale * gamma[tid] * (zz / (1.0f + __expf(-zz)));
-        else y[idx] = oc * scale * gamma[tid] * (1.0f / (1.0f + __expf(-zz)));
+        const float zz = isfinite(z[idx]) ? fminf(fmaxf(z[idx], -80.0f), 80.0f) : 0.0f;
+        const float ez = __expf(-zz);
+        if constexpr (SILU) y[idx] = oc * scale * gamma[tid] * (zz / (1.0f + ez));
+        else y[idx] = oc * scale * gamma[tid] * (1.0f / (1.0f + ez));
     }
 }
 
@@ -523,10 +507,12 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kVec4Cols * RG, 4) gdn_step_norm_vec4_k
     const size_t row_stride4 = (size_t) h_v * kVec4Cols;
     const float g_raw = __expf(gate[head]);
     const float g = isfinite(g_raw) ? g_raw : 0.0f;
+    float4 s_reg[RPG];
     float kv0 = 0.0f, kv1 = 0.0f, kv2 = 0.0f, kv3 = 0.0f;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) {
         const float4 sv = base4[r * row_stride4];
+        s_reg[r] = sv;
         const float kr = sk[rg * RPG + r];
         kv0 = fmaf(sv.x, kr, kv0);
         kv1 = fmaf(sv.y, kr, kv1);
@@ -555,7 +541,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kVec4Cols * RG, 4) gdn_step_norm_vec4_k
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) {
-        float4 sv = base4[r * row_stride4];
+        float4 sv = s_reg[r];
         const float kr = sk[rg * RPG + r];
         const float qr = sq[rg * RPG + r];
         sv.x = fmaf(g, sv.x, kr * delta0);
@@ -586,9 +572,10 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kVec4Cols * RG, 4) gdn_step_norm_vec4_k
     const float denom = fmaxf(ss / (float) S + eps, kGdnSubnormalFloor);
     const float scale = isfinite(denom) ? rsqrtf(denom) : 0.0f;
     const size_t idx = (size_t) head * S + tid;
-    const float zz = z[idx];
-    if constexpr (SILU) y[idx] = oc * scale * gamma[tid] * (zz / (1.0f + __expf(-zz)));
-    else y[idx] = oc * scale * gamma[tid] * (1.0f / (1.0f + __expf(-zz)));
+    const float zz = isfinite(z[idx]) ? fminf(fmaxf(z[idx], -80.0f), 80.0f) : 0.0f;
+    const float ez = __expf(-zz);
+    if constexpr (SILU) y[idx] = oc * scale * gamma[tid] * (zz / (1.0f + ez));
+    else y[idx] = oc * scale * gamma[tid] * (1.0f / (1.0f + ez));
 }
 
 constexpr int kSplitVec4Cols = kSplitCols / 4;
@@ -620,10 +607,12 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitVec4Cols * RG, 4) gdn_step_split2
     const size_t row_stride4 = (size_t) h_v * kVec4Cols;
     const float g_raw = __expf(gate[head]);
     const float g = isfinite(g_raw) ? g_raw : 0.0f;
+    float4 s_reg[RPG];
     float kv0 = 0.0f, kv1 = 0.0f, kv2 = 0.0f, kv3 = 0.0f;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) {
         const float4 sv = base4[r * row_stride4];
+        s_reg[r] = sv;
         const float kr = sk[rg * RPG + r];
         kv0 = fmaf(sv.x, kr, kv0);
         kv1 = fmaf(sv.y, kr, kv1);
@@ -648,7 +637,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitVec4Cols * RG, 4) gdn_step_split2
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) {
-        float4 sv = base4[r * row_stride4];
+        float4 sv = s_reg[r];
         const float kr = sk[rg * RPG + r];
         const float qr = sq[rg * RPG + r];
         sv.x = fmaf(g, sv.x, kr * delta0);
@@ -685,14 +674,16 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
         std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
         std::exit(1);
     }
-    const bool step_split = env_eq1("STRATA_GDN_STEP_SPLIT");
+    static const bool step_split = env_eq1("STRATA_GDN_STEP_SPLIT");
+    static const bool want_vec4 = env_eq1("STRATA_GDN_STATE_VEC4");
+    static const bool want_vec2 = env_eq1("STRATA_GDN_STATE_VEC2");
     const std::uintptr_t align16_mask = reinterpret_cast<std::uintptr_t>(state) |
                                         reinterpret_cast<std::uintptr_t>(q) |
                                         reinterpret_cast<std::uintptr_t>(k) |
                                         reinterpret_cast<std::uintptr_t>(v) |
                                         reinterpret_cast<std::uintptr_t>(y);
-    const bool use_vec4 = env_eq1("STRATA_GDN_STATE_VEC4") && ((align16_mask & 15u) == 0u);
-    const bool use_vec2 = !use_vec4 && env_eq1("STRATA_GDN_STATE_VEC2") &&
+    const bool use_vec4 = want_vec4 && ((align16_mask & 15u) == 0u);
+    const bool use_vec2 = !use_vec4 && want_vec2 &&
                           (((reinterpret_cast<std::uintptr_t>(state) | reinterpret_cast<std::uintptr_t>(v) |
                              reinterpret_cast<std::uintptr_t>(y)) & 7u) == 0u);
     if (step_split) {

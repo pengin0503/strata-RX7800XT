@@ -253,8 +253,8 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     return detail::write_logprob_rows(h, n_vocab_, targets, T, pos0, extra_id, topk, out, err);
 }
 
-namespace { bool g_commit_async = false; }
-void Verifier::set_commit_async(bool on) { g_commit_async = on && !::strata::platform::env_flag("STRATA_COMMIT_SYNC"); }
+namespace { std::atomic<bool> g_commit_async{false}; }
+void Verifier::set_commit_async(bool on) { g_commit_async.store(on && !::strata::platform::env_flag("STRATA_COMMIT_SYNC"), std::memory_order_release); }
 
 bool Verifier::commit(int n_keep, std::string& err) {
 #if defined(STRATA_GPU_METAL)
@@ -308,10 +308,13 @@ bool Verifier::commit(int n_keep, std::string& err) {
         static std::mutex ct_mu;
         static std::map<int, CommitTiming> ct_by_dev;
         cudaError_t le = cudaSuccess;
-        {
+        if (!verify_env_starts_with_one("STRATA_COMMIT_TIMING")) {
+            if (commit_exec_ == nullptr) { err = "verify: commit graph not captured"; return false; }
+            le = cudaGraphLaunch(commit_exec_, cs_);
+        } else {
             std::lock_guard<std::mutex> ct_lk(ct_mu);
             CommitTiming& ct = ct_by_dev[device_];
-            const bool timing_on = !ct.failed && verify_env_starts_with_one("STRATA_COMMIT_TIMING");
+            const bool timing_on = !ct.failed;
             if (timing_on && ct.b == nullptr &&
                 (cudaEventCreate(&ct.b) != cudaSuccess || cudaEventCreate(&ct.e) != cudaSuccess)) {
                 if (ct.b != nullptr) { (void) cudaEventDestroy(ct.b); ct.b = nullptr; }
@@ -354,7 +357,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
         // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
-        if (!g_commit_async || next_ != nullptr
+        if (!g_commit_async.load(std::memory_order_acquire) || next_ != nullptr
 #if defined(STRATA_MIXED_SPLIT)
             || front_step.active()  // the next front window must not overtake this commit
 #endif

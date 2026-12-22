@@ -120,8 +120,7 @@ def _unlink_quiet(path: Path) -> None:
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic.write_bytes(path, data)
+    atomic.write_bytes(path, data, mkdir=True)
 
 
 REACH_SECONDS = 6.0

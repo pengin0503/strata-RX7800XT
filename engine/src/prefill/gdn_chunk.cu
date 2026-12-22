@@ -34,6 +34,10 @@
 #include "swift_prefill_w3w4_unified_wiring_gfx1101.hpp"
 #include "swift_w7_prefill_callsite_bridge_gfx1101.hpp"
 #include "kernels/hip/swift_w11_gdn_chunk_wmma_nospill_gfx1101.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+
+// Wave s11p77: FLA gfx1101 Wave32 chunk config invariant (single-stage, 2-wave safe default).
+static_assert(::strata::gfx1101::ext_wave5::LinearAttnChunkConfig{64, 16, 32, 32, 1, 2, 2}.fits_gfx1101());
 #endif
 
 namespace strata::prefill {
@@ -826,7 +830,8 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     Ws& w = ws(dev);
     const size_t chunks_total = (size_t) (T64 / CH);
     w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG, cs);
-    static const bool prof = []() { const char* prof_env = std::getenv("STRATA_GDN_CHUNK_PROF"); return prof_env != nullptr && prof_env[0] != '\0' && prof_env[0] != '0'; }();
+    static const bool prof_init = []() { const char* prof_env = std::getenv("STRATA_GDN_CHUNK_PROF"); return prof_env != nullptr && prof_env[0] != '\0' && prof_env[0] != '0'; }();
+    bool prof = prof_init;
     cudaEvent_t pe0{}, pe1{};
     float ms[3] = {0, 0, 0};
     if (prof) {

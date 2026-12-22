@@ -3,13 +3,14 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
 enum class WorkspaceAllocation { Success, OutOfMemory, Error };
 
 struct HipblasLtWorkspace {
-    static constexpr size_t kCap = 128ull << 20;
+    static constexpr size_t kCap = ::strata::gfx1101::ext_wave5::kStreamKMaxWsBytes;
     static constexpr size_t kStep = 4ull << 20;
     void* ptr = nullptr;
     size_t capacity = 0;
@@ -67,6 +68,31 @@ struct HipblasLtWorkspace {
         out = ptr;
         out_bytes = capacity;
         return true;
+    }
+
+    // Wave s11p76: gfx1101 Stream-K workspace sizing & 60-CU grid selection (default ON).
+    [[nodiscard]] static constexpr size_t streamk_bytes(
+        uint32_t mt_m,
+        uint32_t mt_n,
+        size_t grid,
+        ::strata::gfx1101::ext_wave5::ReductionMode mode,
+        uint32_t partial_elem_bytes = 4u) noexcept {
+        return ::strata::gfx1101::ext_wave5::streamk_workspace_bytes(
+            mt_m, mt_n, grid, mode, partial_elem_bytes);
+    }
+
+    [[nodiscard]] static inline size_t select_streamk_grid(
+        size_t m,
+        size_t n,
+        size_t k,
+        size_t batch = 1u,
+        uint32_t mt_m = 128u,
+        uint32_t mt_n = 128u,
+        uint32_t mt_k = 32u,
+        uint32_t occupancy_per_cu = 2u,
+        size_t workspace_cap_bytes = kCap) noexcept {
+        return ::strata::gfx1101::ext_wave5::select_streamk_grid_60cu(
+            m, n, k, batch, mt_m, mt_n, mt_k, occupancy_per_cu, workspace_cap_bytes);
     }
 };
 

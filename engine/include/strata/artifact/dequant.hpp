@@ -26,39 +26,27 @@
 #include <string>
 #include <vector>
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/quant/fp16.hpp"
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
 
 namespace strata {
 
+// Wave s11p75 (Wave 4 Track 6): MXFP4 E2M1 / E8M0 / nibble polarity / nested absmax primitives.
+using ::strata::gfx1101::ext_wave4::mxfp4_e2m1_to_f32_branchless;
+using ::strata::gfx1101::ext_wave4::e8m0_to_f32;
+using ::strata::gfx1101::ext_wave4::e8m0_to_rcp_f32;
+using ::strata::gfx1101::ext_wave4::pack_nibble_bnb;
+using ::strata::gfx1101::ext_wave4::pack_nibble_ao;
+using ::strata::gfx1101::ext_wave4::decode_nested_absmax;
+
 // ---- fp16/bf16 -> fp32. Both handle subnormals and infinities; naive shifts do not.
+// Wave s11p68: delegate to canonical strata::quant::{fp16_to_fp32, bf16_to_fp32} (strata/quant/fp16.hpp).
 inline float fp16_to_fp32(uint16_t h) {
-    const uint32_t sign = (uint32_t)(h >> 15) & 1u;
-    uint32_t exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu, f;
-    if (exp == 0) {
-        if (man == 0)
-            f = sign << 31;
-        else {
-            exp = 127 - 15 + 1;
-            while (!(man & 0x400u)) {
-                man <<= 1;
-                --exp;
-            }
-            man &= 0x3FFu;
-            f = (sign << 31) | (exp << 23) | (man << 13);
-        }
-    } else if (exp == 31)
-        f = (sign << 31) | 0x7F800000u | (man << 13);
-    else
-        f = (sign << 31) | ((exp - 15 + 127) << 23) | (man << 13);
-    float out;
-    std::memcpy(&out, &f, 4);
-    return out;
+    return ::strata::quant::fp16_to_fp32(h);
 }
 
 inline float bf16_to_fp32(uint16_t h) {
-    const uint32_t f = (uint32_t)h << 16;
-    float out;
-    std::memcpy(&out, &f, 4);
-    return out;
+    return ::strata::quant::bf16_to_fp32(h);
 }
 
 inline uint16_t read_u16(const uint8_t* p) {

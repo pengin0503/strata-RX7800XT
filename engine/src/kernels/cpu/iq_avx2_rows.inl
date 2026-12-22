@@ -145,7 +145,10 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
         rows_ahead(blk, pf);
         if (i + 1 < nblocks) {
-            for (int t = 0; t < NT; ++t) _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+            for (int t = 0; t < NT; ++t) {
+                _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+                _mm_prefetch((const char*) (y[t][i + 1].qs + 128), _MM_HINT_T0);
+            }
         }
         // EX: independent integer accumulators a token (A of them) cut the dependent madd+add chain from eight steps to 8/A -
         // few tokens have too little else in flight to hide it (integer sums, the same bits)
@@ -223,7 +226,10 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
         const uint8_t* blk = row + (size_t) i * 74;
         rows_ahead(blk, pf);
         if (i + 1 < nblocks) {
-            for (int t = 0; t < NT; ++t) _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+            for (int t = 0; t < NT; ++t) {
+                _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+                _mm_prefetch((const char*) (y[t][i + 1].qs + 128), _MM_HINT_T0);
+            }
         }
         // the 8 scale bytes -> 16 half-scales of 2*s+1, interleaved [a0, b0, a1, b1, ...] (ggml's unpack)
         __m128i st = _mm_set1_epi64x((long long) u64(blk + 66));

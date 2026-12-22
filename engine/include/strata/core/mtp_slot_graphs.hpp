@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -61,11 +62,28 @@ public:
         decltype(graphs_) doomed;
         doomed.swap(graphs_);
         tick_ = 0;
+        cycle_meta_gate_ = {};
         for (auto& kv : doomed) retire(kv.second.exec);
+    }
+
+    // Wave s11p76: Draft-extend cycle metadata dedup gate & shift barrier check.
+    [[nodiscard]] bool should_stage_cycle_metadata(uint64_t cycle_id) const noexcept {
+        return cycle_meta_gate_.should_stage(cycle_id);
+    }
+
+    void mark_cycle_metadata_staged(uint64_t cycle_id) noexcept {
+        cycle_meta_gate_.mark_staged(cycle_id);
+    }
+
+    [[nodiscard]] static constexpr bool shift_requires_wg_barrier(
+        uint32_t seq_len,
+        uint32_t wave_size = ::strata::gfx1101::ext_wave5::kWaveSize) noexcept {
+        return ::strata::gfx1101::ext_wave5::in_place_shift_requires_wg_barrier(seq_len, wave_size);
     }
 private:
     std::map<Key, Entry> graphs_;
     uint64_t tick_ = 0;
+    ::strata::gfx1101::ext_wave5::DraftExtendCycleMetadataGate cycle_meta_gate_{};
 };
 
 }  // namespace strata::core

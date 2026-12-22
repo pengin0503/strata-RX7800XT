@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -841,6 +842,30 @@ private:
     AdaptiveAttnTuneCacheStats stats_{};
     std::uint64_t tick_ = 0u;
 };
+
+
+// Wave s11p76: RDNA3 (gfx1101) FlashAttention WMMA vs scalar preference heuristic.
+[[nodiscard]] constexpr bool adaptive_attn_tune_rdna3_fa_prefer_wmma(
+    std::uint32_t head_dim_k,
+    std::uint32_t head_dim_v,
+    std::uint32_t batch_size,
+    bool is_gqa,
+    bool has_logit_softcap = false) noexcept {
+    return ::strata::gfx1101::ext_wave5::rdna3_fa_prefer_wmma(
+        static_cast<int>(head_dim_k),
+        static_cast<int>(head_dim_v),
+        static_cast<int>(batch_size),
+        is_gqa,
+        has_logit_softcap);
+}
+
+[[nodiscard]] constexpr bool adaptive_attn_tune_rdna3_fa_prefer_wmma(
+    const AdaptiveAttnTuneGeometry& geom,
+    bool has_logit_softcap = false) noexcept {
+    const bool is_gqa = (geom.n_kv_heads > 0u) && (geom.n_q_heads > geom.n_kv_heads);
+    return adaptive_attn_tune_rdna3_fa_prefer_wmma(
+        geom.head_dim, geom.head_dim, geom.batch_size, is_gqa, has_logit_softcap);
+}
 
 }  // namespace strata::core
 

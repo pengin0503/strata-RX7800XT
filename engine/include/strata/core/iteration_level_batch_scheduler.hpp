@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -355,6 +356,22 @@ public:
     [[nodiscard]] const IterBatchSchedulerStats& stats() const noexcept { return stats_; }
     [[nodiscard]] std::uint64_t current_iteration() const noexcept { return current_iter_; }
     [[nodiscard]] std::uint32_t used_gpu_kv_blocks() const noexcept { return used_gpu_kv_blocks_; }
+
+    // Wave s11p76: Zero-copy mixed speculative-decode + prefill slice plan.
+    [[nodiscard]] static constexpr ::strata::gfx1101::ext_wave5::MixedBatchSlicePlan
+    plan_mixed_batch_slice(
+        const IterBatchStepResult& step_res,
+        std::uint32_t num_spec_decodes,
+        std::uint32_t num_spec_steps,
+        bool all_prefix_masks_true) noexcept {
+        return ::strata::gfx1101::ext_wave5::MixedBatchSlicePlan::plan(
+            num_spec_decodes,
+            step_res.scheduled_decode_tokens,
+            step_res.scheduled_prefill_tokens,
+            step_res.total_scheduled_tokens,
+            num_spec_steps,
+            all_prefix_masks_true);
+    }
     [[nodiscard]] std::uint32_t free_gpu_kv_blocks() const noexcept {
         return cfg_.total_gpu_kv_blocks > used_gpu_kv_blocks_ ? (cfg_.total_gpu_kv_blocks - used_gpu_kv_blocks_) : 0u;
     }
@@ -970,5 +987,24 @@ private:
         result.preemptions.push_back(ev);
     }
 };
+
+
+// Wave s11p76: Free-function mixed-batch slice planner for zero-copy spec prefix slicing.
+[[nodiscard]] constexpr ::strata::gfx1101::ext_wave5::MixedBatchSlicePlan
+iter_batch_plan_mixed_slice(
+    std::uint32_t num_spec_decodes,
+    std::uint32_t num_spec_decode_tokens,
+    std::uint32_t num_prefill_tokens,
+    std::uint32_t num_actual_tokens,
+    std::uint32_t num_spec_steps,
+    bool all_prefix_masks_true) noexcept {
+    return ::strata::gfx1101::ext_wave5::MixedBatchSlicePlan::plan(
+        num_spec_decodes,
+        num_spec_decode_tokens,
+        num_prefill_tokens,
+        num_actual_tokens,
+        num_spec_steps,
+        all_prefix_masks_true);
+}
 
 }  // namespace strata::core

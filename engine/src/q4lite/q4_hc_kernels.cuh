@@ -2,6 +2,7 @@
 #pragma once
 
 #include "strata/kernels/fwht.cuh"
+#include "../common/device_math.cuh"
 
 namespace strata::q4lite::gpu {
 
@@ -26,7 +27,7 @@ static __device__ __forceinline__ uint32_t q4_hc_ld_u32(uintptr_t a) {
 #define Q4_HC_LD_U2(p)  q4_hc_ld_u2(p)
 
 static __device__ __forceinline__ bool hc_is_aligned16(const void* p) {
-    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+    return strata::src_common::is_aligned16(p);
 }
 
 static __device__ __forceinline__ float4 hc_load_f4(const float* p, bool aligned16) {
@@ -62,8 +63,8 @@ static __device__ __forceinline__ int hc_lds_swiz(int idx) {
     return idx ^ ((idx >> 5) & 7);
 }
 
-__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
-__device__ __forceinline__ float siluf_(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigmoidf_(float x) { return strata::src_common::safe_sigmoid_88(x); }
+__device__ __forceinline__ float siluf_(float x) { return strata::src_common::safe_silu_88(x); }
 
 static __device__ __forceinline__ void hc_trot_fwht(const float* t, float inv_hc, int warp, int lane, float* trot) {
     const bool t_vec4 = hc_is_aligned16(t);

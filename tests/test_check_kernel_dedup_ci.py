@@ -124,5 +124,16 @@ class TestCheckKernelDedupCI(unittest.TestCase):
         self.assertEqual(payload["violations"], [])
         self.assertEqual(payload["stale_allowlist"], [])
 
+    def test_ssot_helper_guard_flags_redefinition_and_allows_forwarding(self) -> None:
+        mod = _load_checker()
+        self.assertIn("engine/src/mix", mod.DEFAULT_CORE_HYGIENE_DIRS)
+        bad_src = "static inline bool is_aligned16(const void* p) { return (((uintptr_t)p) & 15u) == 0; }\n"
+        good_src = "static inline bool is_aligned16(const void* p) { return strata::src_common::is_aligned16(p); }\n"
+        call_src = "void f(const void* p) { if (is_aligned16(p)) { return; } }\n"
+        self.assertEqual(len(mod.check_ssot_helper_duplication("engine/src/q4lite/foo.cu", bad_src)), 1)
+        self.assertEqual(mod.check_ssot_helper_duplication("engine/src/q4lite/foo.cu", good_src), [])
+        self.assertEqual(mod.check_ssot_helper_duplication("engine/src/q4lite/foo.cu", call_src), [])
+        self.assertEqual(mod.check_ssot_helper_duplication("engine/src/common/device_math.cuh", bad_src), [])
+
 if __name__ == "__main__":
     unittest.main()

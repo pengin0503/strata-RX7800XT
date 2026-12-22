@@ -45,6 +45,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -1098,5 +1099,41 @@ private:
     std::uint64_t next_handle_id_ = 1u;
     HipGraphBucketCacheStats stats_{};
 };
+
+
+// Wave s11p76: 16 GiB tight-VRAM HIP Graph capture buckets & skippable node filter.
+inline constexpr ::strata::gfx1101::ext_wave5::CaptureBucketList
+    kHipGraphBucketWave5DefaultBuckets16GiB =
+        ::strata::gfx1101::ext_wave5::compute_capture_buckets(16u, true, 1u);
+
+[[nodiscard]] constexpr ::strata::gfx1101::ext_wave5::CaptureBucketList
+hip_graph_bucket_compute_wave5_capture_buckets(
+    std::uint32_t max_num_seqs,
+    bool tight_16gb_vram = true,
+    std::uint32_t spec_align = 1u) noexcept {
+    return ::strata::gfx1101::ext_wave5::compute_capture_buckets(
+        max_num_seqs, tight_16gb_vram, spec_align);
+}
+
+[[nodiscard]] constexpr std::uint32_t hip_graph_bucket_select_wave5_batch_bucket(
+    std::uint32_t actual_batch,
+    std::uint32_t max_num_seqs = 16u,
+    bool tight_16gb_vram = true,
+    std::uint32_t spec_align = 1u) noexcept {
+    const auto list = ::strata::gfx1101::ext_wave5::compute_capture_buckets(
+        max_num_seqs, tight_16gb_vram, spec_align);
+    const std::uint32_t want = (actual_batch == 0u) ? 1u : actual_batch;
+    for (std::size_t i = 0u; i < list.count; ++i) {
+        if (list.values[i] >= want) {
+            return list.values[i];
+        }
+    }
+    return (list.count > 0u) ? list.values[list.count - 1u] : want;
+}
+
+[[nodiscard]] constexpr bool hip_graph_bucket_is_skippable_node(
+    ::strata::gfx1101::ext_wave5::GraphNodeKind kind) noexcept {
+    return ::strata::gfx1101::ext_wave5::is_skippable_graph_node_kind(kind);
+}
 
 } // namespace strata::core

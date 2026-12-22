@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "sota_common_primitives.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -287,6 +288,7 @@ public:
             gpu_exec_us, &telemetry_.invalid_timing_samples_guarded);
         slot.gpu_exec_us = clean_gpu_us;
         slot.state = OverlapSlotState::AwaitingResolve;
+        step_gate_.advance();
         telemetry_.record_step(slot.cpu_prep_us, clean_gpu_us, slot.overlapped_with_gpu);
         return OverlapStatus::Ok;
     }
@@ -400,7 +402,21 @@ public:
         for (std::size_t i = 0u; i < kNumSlots; ++i) slots_[i].reset(i);
         has_completed_any_step_ = false;
         last_completed_step_id_ = 0u;
+        step_gate_ = {};
         if (reset_telemetry) telemetry_.reset();
+    }
+
+    // Wave s11p76: Dual-event ping-pong input slot gate (default ON).
+    [[nodiscard]] ::strata::gfx1101::ext_wave5::DualEventStepGate dual_event_step_gate() const {
+        std::lock_guard<std::recursive_mutex> lock(mu_);
+        return step_gate_;
+    }
+
+    [[nodiscard]] static constexpr bool can_enqueue_continuing_step(
+        bool decision_ready_signaled,
+        bool any_block_done) noexcept {
+        return ::strata::gfx1101::ext_wave5::DualEventStepGate{}.can_enqueue_continuing_immediately(
+            decision_ready_signaled, any_block_done);
     }
 
 private:
@@ -532,6 +548,7 @@ private:
     OverlapPipelineTelemetry telemetry_{};
     bool has_completed_any_step_ = false;
     std::uint64_t last_completed_step_id_ = 0u;
+    ::strata::gfx1101::ext_wave5::DualEventStepGate step_gate_{};
 };
 
 }  // namespace strata::core

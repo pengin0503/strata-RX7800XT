@@ -30,6 +30,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if defined(__has_include)
+#if __has_include("strata/core/hip_wave32_primitives.cuh")
+#include "strata/core/hip_wave32_primitives.cuh"
+#define STRATA_T7_HAS_WAVE32_PRIM 1
+#endif
+#if __has_include("strata/gfx1101/rdna3_external_wave3_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#define STRATA_T7_HAS_EXT_WAVE3 1
+#endif
+#if __has_include("strata/gfx1101/rdna3_external_wave4_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
+#define STRATA_T7_HAS_EXT_WAVE4 1
+#endif
+#endif
 
 #ifndef STRATA_KV_FP8
 #define STRATA_KV_FP8 0
@@ -57,6 +71,15 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "gfx1101_fused_qknorm_rope_kvquant.
 #endif
 
 namespace strata::kernels::hip_fused_t7 {
+
+// Wave s11p74: non-power-of-2 partial RoPE partner lane helper (delegates to ext_wave3).
+STRATA_T7_HD constexpr uint32_t rope_partner_index(uint32_t idx, uint32_t rotary_half_dim) noexcept {
+#if defined(STRATA_T7_HAS_EXT_WAVE3)
+    return ::strata::gfx1101::ext_wave3::partial_rope_partner_lane(idx, rotary_half_dim);
+#else
+    return (idx < rotary_half_dim) ? (idx + rotary_half_dim) : (idx - rotary_half_dim);
+#endif
+}
 
 // -----------------------------------------------------------------------------
 // Architectural & Format Constants
@@ -93,6 +116,14 @@ inline constexpr float kQ4ScaleMaxFinite    = 8188.0f; // 8 * 8188 == 65504
 inline constexpr float kInvSqrt128          = 0.08838834764831845f; // 1 / sqrt(128)
 
 static_assert(kKernelLdsBytes <= kMaxLdsBytes, "LDS usage must be <= 4 KiB");
+#if defined(STRATA_T7_HAS_EXT_WAVE4)
+static_assert(
+    ::strata::gfx1101::ext_wave4::check_gfx1101_occupancy(
+        ::strata::gfx1101::ext_wave4::kMaxVgprsPerThread,
+        static_cast<uint32_t>(kKernelLdsBytes),
+        8u).pass(),
+    "gfx1101 fused QK-Norm kernel must meet occupancy guardrail (<=64 VGPRs, 8 WGs/CU by LDS)");
+#endif
 static_assert(kK5v4KRowBytes == 88 && (kK5v4KRowBytes % 8 == 0), "k5v4 K row must be 88 B (8-byte aligned)");
 static_assert(kK5v4VRowBytes == 72 && (kK5v4VRowBytes % 8 == 0), "k5v4 V row must be 72 B (8-byte aligned)");
 
@@ -194,7 +225,12 @@ STRATA_T7_HD constexpr bool is_sink_pos(int64_t pos, int32_t n_sink = kSinkToken
 
 STRATA_T7_HD constexpr int64_t kv_row_index(int64_t layer, int64_t head, int64_t pos,
                                             int64_t n_kv_heads, int64_t stride_pos) noexcept {
+#if defined(STRATA_T7_HAS_EXT_WAVE4)
+    const int64_t lh = ::strata::gfx1101::ext_wave4::safe_row_offset(layer, n_kv_heads) + head;
+    return ::strata::gfx1101::ext_wave4::safe_row_offset(lh, stride_pos) + pos;
+#else
     return (layer * n_kv_heads + head) * stride_pos + pos;
+#endif
 }
 
 STRATA_T7_HD constexpr int64_t sink_bf16_byte_offset(int64_t layer, int64_t head, int64_t pos,
@@ -211,9 +247,22 @@ STRATA_T7_HD constexpr int64_t k5v4_k_byte_offset(int64_t layer, int64_t head, i
 
 STRATA_T7_HD constexpr int64_t k5v4_v_byte_offset(int64_t layer, int64_t head, int64_t pos,
                                                   const KvLayout& layout) noexcept {
+#if defined(STRATA_T7_HAS_EXT_WAVE4)
+    return ::strata::gfx1101::ext_wave4::safe_row_offset(
+        kv_row_index(layer, head, pos, layout.n_kv_heads, layout.max_pos),
+        static_cast<int64_t>(kK5v4VRowBytes));
+#else
     return kv_row_index(layer, head, pos, layout.n_kv_heads, layout.max_pos) *
            static_cast<int64_t>(kK5v4VRowBytes);
+#endif
 }
+
+#if defined(STRATA_T7_HAS_EXT_WAVE4)
+STRATA_T7_HD constexpr ::strata::gfx1101::ext_wave4::RmsNormLaunchConfig qknorm_launch_config(
+    uint32_t n_cols = static_cast<uint32_t>(kHeadDim), uint32_t elem_bytes = sizeof(float)) noexcept {
+    return ::strata::gfx1101::ext_wave4::rmsnorm_launch_config(n_cols, elem_bytes);
+}
+#endif
 
 // -----------------------------------------------------------------------------
 // Portable Math & Bit-Conversion Helpers
@@ -674,52 +723,43 @@ inline constexpr unsigned long long kWave32Mask = 0xffffffffull;
 
 template <int MASK>
 STRATA_T7_DEV float wave32_xor_dpp(float v) noexcept {
-#if STRATA_T7_GFX11_DPP
-    const int x = __float_as_int(v);
-    if constexpr (MASK == 16) {
-        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    } else {
-        static_assert(MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8, "invalid DPP row_xmask");
-        return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | MASK, 0xF, 0xF, false));
-    }
+#if defined(STRATA_T7_HAS_WAVE32_PRIM)
+    return ::strata::core::wave32_shfl_xor_f32<MASK>(v);
 #else
     return __shfl_xor_sync(kWave32Mask, v, MASK, 32);
 #endif
 }
 
 STRATA_T7_DEV float wave32_sum_dpp(float v) noexcept {
+#if defined(STRATA_T7_HAS_WAVE32_PRIM)
+    return ::strata::core::wave32_reduce_sum_f32(v);
+#else
     v += wave32_xor_dpp<16>(v);
     v += wave32_xor_dpp<8>(v);
     v += wave32_xor_dpp<4>(v);
     v += wave32_xor_dpp<2>(v);
     v += wave32_xor_dpp<1>(v);
     return v;
+#endif
 }
 
 STRATA_T7_DEV float wave32_max_dpp(float v) noexcept {
+#if defined(STRATA_T7_HAS_WAVE32_PRIM)
+    return ::strata::core::wave32_reduce_max_f32(v);
+#else
     v = fmaxf(v, wave32_xor_dpp<16>(v));
     v = fmaxf(v, wave32_xor_dpp<8>(v));
     v = fmaxf(v, wave32_xor_dpp<4>(v));
     v = fmaxf(v, wave32_xor_dpp<2>(v));
     v = fmaxf(v, wave32_xor_dpp<1>(v));
     return v;
+#endif
 }
 
 template <int MASK>
 STRATA_T7_DEV float fwht_dpp_stage(float a, int lane) noexcept {
     const bool hi = (lane & MASK) != 0;
-#if STRATA_T7_GFX11_DPP
-    const int ai = __float_as_int(a);
-    float b;
-    if constexpr (MASK == 16) {
-        b = __int_as_float(__builtin_amdgcn_permlanex16(0, ai, 0x76543210u, 0xfedcba98u, false, true));
-    } else {
-        static_assert(MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8, "invalid FWHT DPP row_xmask");
-        b = __int_as_float(__builtin_amdgcn_update_dpp(0, ai, 0x160 | MASK, 0xF, 0xF, true));
-    }
-#else
-    const float b = __shfl_xor_sync(kWave32Mask, a, MASK, 32);
-#endif
+    const float b = wave32_xor_dpp<MASK>(a);
     return hi ? (b - a) : (a + b);
 }
 
@@ -812,10 +852,12 @@ fused_qknorm_rope_hadamard_kv_wave32_kernel(
                 const float ang = rope_angle_cody_waite_f32(pos, freq);
                 float s, c;
                 __sincosf(ang, &s, &c);
+                const uint32_t partner_dim = rope_partner_index(static_cast<uint32_t>(i), static_cast<uint32_t>(kHalfDim));
+                const int j_partner = static_cast<int>(partner_dim >> 5);
                 const float x0 = reg[j];
-                const float x1 = reg[j + 2];
-                reg[j]     = fmaf(x0, c, -x1 * s);
-                reg[j + 2] = fmaf(x0, s,  x1 * c);
+                const float x1 = reg[j_partner];
+                reg[j]         = fmaf(x0, c, -x1 * s);
+                reg[j_partner] = fmaf(x0, s,  x1 * c);
             }
         } else {
             // Interleaved: pair adjacent lanes (2*k, 2*k+1) within each 32-lane slice
@@ -875,8 +917,8 @@ fused_qknorm_rope_hadamard_kv_wave32_kernel(
             const uint32_t u = static_cast<uint32_t>(q + q_bias);
             const uint32_t u_lo = u & 0x0Fu;
             // Wave s11p34: avoid DS-pipe shuffle for adjacent-lane XOR=1 nibble pair.
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-            const uint32_t partner_lo = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(u_lo), 0xB1, 0xF, 0xF, true));
+#if defined(STRATA_T7_HAS_WAVE32_PRIM)
+            const uint32_t partner_lo = ::strata::core::wave32_shfl_xor_u32<1>(u_lo);
 #else
             const uint32_t partner_lo = static_cast<uint32_t>(__shfl_xor_sync(kWave32Mask, static_cast<int>(u_lo), 1, 32));
 #endif
@@ -948,10 +990,8 @@ fused_qknorm_rope_hadamard_kv_wave32_kernel(
                 const float inv_d = (df != 0.0f) ? (1.0f / df) : 0.0f;
                 const uint32_t qc = static_cast<uint32_t>(clamp_i32(__float2int_rz(xf * inv_d + 8.5f), 0, 15));
                 // Wave s11p34: RDNA3 v_permlanex16_b32 avoids DS-pipe cross-half shuffle.
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-                const uint32_t qhi = static_cast<uint32_t>(
-                    __builtin_amdgcn_permlanex16(static_cast<int>(qc), static_cast<int>(qc),
-                                                 0x76543210u, 0xfedcba98u, false, false));
+#if defined(STRATA_T7_HAS_WAVE32_PRIM)
+                const uint32_t qhi = ::strata::core::wave32_shfl_xor_u32<16>(qc);
 #else
                 const uint32_t qhi = __shfl_down_sync(kWave32Mask, qc, 16, 32);
 #endif

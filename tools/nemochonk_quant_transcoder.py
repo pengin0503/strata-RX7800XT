@@ -239,30 +239,8 @@ def atomic_write_json(target_path: str | Path, payload: Dict[str, Any]) -> Path:
     _assert_no_non_finite_recursive(payload, "manifest")
     serialized = json.dumps(payload, indent=2, sort_keys=False, allow_nan=False) + "\n"
 
-    parent = resolved.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[str] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(parent),
-            prefix=".tmp_nemochonk_manifest_",
-            suffix=".json",
-            delete=False,
-        ) as handle:
-            tmp_path = handle.name
-            handle.write(serialized)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, str(resolved))
-        tmp_path = None
-    finally:
-        if tmp_path is not None and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    from _rx7800xt_common import atomic_write_text
+    atomic_write_text(resolved, serialized)
     return resolved
 
 

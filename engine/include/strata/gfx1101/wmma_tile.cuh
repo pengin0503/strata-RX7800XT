@@ -16,6 +16,7 @@
 #include "strata/common/rdna3_wave32_primitives.hpp"
 #include "strata/gfx1101/arch_and_mem.cuh"
 #include "strata/gfx1101/quant_cvt.cuh"
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
 
 namespace strata::gfx1101::wmma {
 
@@ -47,13 +48,21 @@ STRATA_GFX1101_HD constexpr int wmma_d_row(int i, int lane) noexcept {
 #if defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__)
     return (lane >> 4) * 8 + i;
 #else
-    return 2 * i + (lane >> 4);
+    return static_cast<int>(ext_wave4::wmma_v1_acc_coord(static_cast<uint32_t>(lane), static_cast<uint32_t>(i)).m);
 #endif
 }
 
 /// Column index in the 16x16 WMMA C/D output tile for lane in [0..31].
 STRATA_GFX1101_HD constexpr int wmma_d_col(int lane) noexcept {
-    return lane & 15;
+    return static_cast<int>(ext_wave4::wmma_v1_acc_coord(static_cast<uint32_t>(lane), 0u).n);
+}
+
+STRATA_GFX1101_HD constexpr uint32_t wmma_operand_nonk(uint32_t lane) noexcept {
+    return ext_wave4::wmma_v1_operand_nonk(lane);
+}
+
+STRATA_GFX1101_HD constexpr uint32_t wmma_operand_k_dup_half(uint32_t lane) noexcept {
+    return ext_wave4::wmma_v1_operand_k_dup_half(lane);
 }
 
 // ============================================================================

@@ -63,26 +63,7 @@ def _sha256(payload: bytes) -> str:
 
 def _atomic_write(path: Path, payload: bytes) -> None:
     """Replace a file's contents in one step, so a crash cannot leave it half-written."""
-    descriptor, temp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
-    fd_owned = True
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            fd_owned = False
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        _atomic_mod.replace(temp, path)
-    finally:
-        if fd_owned:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
-        if os.path.exists(temp):
-            try:
-                os.unlink(temp)
-            except OSError:
-                pass
+    _atomic_mod.write_bytes(path, payload, fsync=True, prefix=f".{path.name}-")
 
 
 # --------------------------------------------------------------------------- args and configs

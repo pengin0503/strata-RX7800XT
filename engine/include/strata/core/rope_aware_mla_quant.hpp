@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "sota_common_primitives.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -470,6 +471,30 @@ struct MlaBandwidthStats {
         static_cast<double>(fp16_per_tok) / static_cast<double>(quant_per_tok);
   }
   return RopeAwareMlaStatus::kOk;
+}
+
+
+// Wave s11p76: RoPE-aware MLA absorbed tile budget verification for gfx1101 (FP8 rejected).
+using RopeAwareMlaTileConfig = ::strata::gfx1101::ext_wave5::MlaAbsorbedTileConfig;
+
+[[nodiscard]] constexpr RopeAwareMlaTileConfig rope_aware_mla_tile_config(
+    int d_latent = 512,
+    int d_rope = 64,
+    int elem_bytes = 2) noexcept {
+    RopeAwareMlaTileConfig cfg{};
+    cfg.d_latent = (d_latent > 0) ? d_latent : 512;
+    cfg.d_rope = (d_rope > 0) ? d_rope : 64;
+    cfg.elem_bytes = (elem_bytes >= 2) ? elem_bytes : 2;
+    return cfg;
+}
+
+[[nodiscard]] constexpr bool rope_aware_mla_tile_fits_gfx1101(
+    RopeAwareNopeFormat nope_fmt,
+    int d_latent = 512,
+    int d_rope = 64,
+    int elem_bytes = 2) noexcept {
+    if (is_rope_aware_fp8_format(nope_fmt)) return false;
+    return rope_aware_mla_tile_config(d_latent, d_rope, elem_bytes).fits_gfx1101();
 }
 
 }  // namespace strata::core

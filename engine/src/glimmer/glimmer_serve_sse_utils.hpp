@@ -25,6 +25,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#if !defined(_WIN32)
+#include <cerrno>
+#include <sys/socket.h>
+#endif
 
 namespace strata::glimmer::serve_sse {
 
@@ -569,5 +573,28 @@ inline std::string format_non_stream_completion(
       << ",\"timings\":" << format_timings_json(m) << "}";
   return oss.str();
 }
+
+#if !defined(_WIN32)
+// Wave s11p67: shared EINTR/MSG_NOSIGNAL-safe socket send loop (SSOT for glimmer_e2e_runner).
+inline bool send_all(int fd, std::string_view data) noexcept {
+  size_t sent = 0U;
+  while (sent < data.size()) {
+    const int flags =
+#ifdef MSG_NOSIGNAL
+        MSG_NOSIGNAL
+#else
+        0
+#endif
+        ;
+    const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, flags);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      return false;
+    }
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+#endif
 
 }  // namespace strata::glimmer::serve_sse

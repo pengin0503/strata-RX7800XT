@@ -589,14 +589,7 @@ def _reject_constant(_: str) -> None:
     raise ProfileError("management request has a nonfinite number")
 
 
-def _sanitize_json(obj: Any) -> Any:
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {k: _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_json(v) for v in obj]
-    return obj
+from .json_helpers import sanitize_json_value as _sanitize_json
 
 
 def main() -> int:

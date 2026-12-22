@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -74,14 +75,9 @@ struct SpeculativeResult {
 
 namespace detail {
 
+// Wave s11p68: delegate to C++20 std::countr_zero.
 inline unsigned ctz32(unsigned mask) noexcept {
-#if defined(_MSC_VER)
-    unsigned long idx = 0;
-    _BitScanForward(&idx, mask);
-    return static_cast<unsigned>(idx);
-#else
-    return static_cast<unsigned>(__builtin_ctz(mask));
-#endif
+    return static_cast<unsigned>(std::countr_zero(mask));
 }
 
 inline double pow_int_clamped(double base, int exp, double max_val) noexcept {

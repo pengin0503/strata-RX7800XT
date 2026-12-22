@@ -4338,12 +4338,12 @@ void test_phase8_chunked_prefill_scheduler() {
   assert(rep.trace[0].prefill_tokens == 510U);
   assert(rep.trace[0].total_tokens == 512U);
 
-  // 5. Extreme 1M context prompt test (1,048,576 tokens)
+  // 5. Max 512K context prompt test (524,288 tokens, Wave s11p64)
   const std::vector<SimulationRequestSpec> one_m_specs = {
-      {.seq_id = 201ULL, .is_prefill = false, .total_prompt_tokens = 1048576U, .arrival_step = 0U, .decode_steps = 2050U},
+      {.seq_id = 201ULL, .is_prefill = false, .total_prompt_tokens = 524288U, .arrival_step = 0U, .decode_steps = 2050U},
       {.seq_id = 202ULL,
        .is_prefill = true,
-       .total_prompt_tokens = 1048576U,
+       .total_prompt_tokens = 524288U,
        .suffix_start_offset = 0U,
        .arrival_step = 0U,
        .priority = 0U},
@@ -4352,7 +4352,7 @@ void test_phase8_chunked_prefill_scheduler() {
       run_chunked_prefill_simulation(cfg, one_m_specs, 50000U, false);
   assert(one_m_rep.all_passed());
   assert(one_m_rep.max_peak_scratchpad_bytes <= cfg.max_scratchpad_bytes);
-  assert(one_m_rep.total_scheduled_prefill_tokens == 1048576U);
+  assert(one_m_rep.total_scheduled_prefill_tokens == 524288U);
 
   std::cout << "[PASS] test_phase8_chunked_prefill_scheduler: "
             << "steps=" << rep.total_steps

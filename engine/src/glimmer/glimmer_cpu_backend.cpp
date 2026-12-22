@@ -1,8 +1,15 @@
 #include "glimmer_cpu_backend.hpp"
+#if __has_include("strata/core/external_wave2_adapt.hpp")
+#include "strata/core/external_wave2_adapt.hpp"
+#define STRATA_GLIMMER_CPU_HAS_EXT_WAVE2 1
+#else
+#define STRATA_GLIMMER_CPU_HAS_EXT_WAVE2 0
+#endif
 #include "rdna3_vgpr_audit.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include "../common/device_math.cuh"
 #include <limits>
 #include <string>
 #if defined(__AVX2__) && defined(__FMA__)
@@ -62,18 +69,19 @@ namespace {
   return std::exp(d);
 }
 
+// Wave s11p68: delegate to canonical strata::src_common::safe_{sigmoid,silu}_80_fast.
 [[nodiscard]] inline float safe_sigmoid(float x) noexcept {
   if (std::isnan(x)) return 0.5f;
   if (x >= 80.0f) return 1.0f;
   if (x <= -80.0f) return 0.0f;
-  return 1.0f / (1.0f + std::exp(-x));
+  return ::strata::src_common::safe_sigmoid_80_fast(x);
 }
 
 [[nodiscard]] inline float safe_silu(float g) noexcept {
   if (std::isnan(g)) return 0.0f;
   if (g < -80.0f) return 0.0f;
   if (g > 80.0f) return g;
-  return g / (1.0f + std::exp(-g));
+  return ::strata::src_common::safe_silu_80_fast(g);
 }
 
 }  // namespace
@@ -407,6 +415,19 @@ void apply_final_logit_softcap(std::span<float> logits,
   }
 }
 
+CpuZen5Schedule plan_zen5_matmul_schedule(size_t in_dim) noexcept {
+  CpuZen5Schedule s{};
+#if STRATA_GLIMMER_CPU_HAS_EXT_WAVE2
+  const uint32_t row_bytes = static_cast<uint32_t>(std::min<size_t>(in_dim * sizeof(float), 0xFFFFFFFFU));
+  s.l2_row_tile = strata::core::ext_wave2::compute_zen5_l2_row_tile(row_bytes, row_bytes);
+  s.nta_prefetch_lines = strata::core::ext_wave2::Zen5Avx512Profile::kDdr5NtaMinLines;
+  s.has_vpdpbssd = strata::core::ext_wave2::Zen5Avx512Profile::kHasVpdpbssd;
+#else
+  (void)in_dim;
+#endif
+  return s;
+}
+
 void matmul_f32(std::span<const float> w_row_major,
                 std::span<const float> x,
                 std::span<float> y,
@@ -417,15 +438,20 @@ void matmul_f32(std::span<const float> w_row_major,
       w_row_major.size() < out_dim * in_dim) {
     return;
   }
-  for (size_t o = 0; o < out_dim; ++o) {
-    const float* row = w_row_major.data() + o * in_dim;
-    double acc = 0.0;
-    for (size_t k = 0; k < in_dim; ++k) {
-      const float wk = std::isfinite(row[k]) ? row[k] : 0.0f;
-      const float xk = std::isfinite(x[k]) ? x[k] : 0.0f;
-      acc += static_cast<double>(wk) * static_cast<double>(xk);
+  const CpuZen5Schedule sched = plan_zen5_matmul_schedule(in_dim);
+  const size_t tile = std::max<size_t>(1U, sched.l2_row_tile);
+  for (size_t o0 = 0; o0 < out_dim; o0 += tile) {
+    const size_t o_end = std::min(out_dim, o0 + tile);
+    for (size_t o = o0; o < o_end; ++o) {
+      const float* row = w_row_major.data() + o * in_dim;
+      double acc = 0.0;
+      for (size_t k = 0; k < in_dim; ++k) {
+        const float wk = std::isfinite(row[k]) ? row[k] : 0.0f;
+        const float xk = std::isfinite(x[k]) ? x[k] : 0.0f;
+        acc += static_cast<double>(wk) * static_cast<double>(xk);
+      }
+      y[o] = std::isfinite(acc) ? static_cast<float>(acc) : 0.0f;
     }
-    y[o] = std::isfinite(acc) ? static_cast<float>(acc) : 0.0f;
   }
 }
 

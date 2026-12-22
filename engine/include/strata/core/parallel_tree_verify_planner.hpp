@@ -50,6 +50,7 @@
 #include <limits>
 #include <utility>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -1335,6 +1336,28 @@ public:
     const ParallelTreeVerifyStats& stats() const noexcept { return stats_; }
 
     void reset_stats() noexcept { stats_ = {}; }
+
+    // Wave s11p76: Multi-CTA verify config, post-verify pool presize & shift barrier guard.
+    [[nodiscard]] static constexpr ::strata::gfx1101::ext_wave5::MultiCtaVerifyConfig
+    multi_cta_verify_config(
+        std::uint32_t batch_size,
+        std::uint32_t draft_tokens,
+        std::uint32_t vocab_size,
+        std::uint32_t tree_threads = ::strata::gfx1101::ext_wave5::MultiCtaVerifyConfig::kRdna3TreeThreads) noexcept {
+        return ::strata::gfx1101::ext_wave5::MultiCtaVerifyConfig::compute(
+            batch_size, draft_tokens, vocab_size, tree_threads);
+    }
+
+    [[nodiscard]] static constexpr std::uint64_t post_verify_presize_bytes(
+        const ::strata::gfx1101::ext_wave5::PostVerifyPresizeInput& in) noexcept {
+        return ::strata::gfx1101::ext_wave5::post_verify_pool_presize_bytes(in);
+    }
+
+    [[nodiscard]] static constexpr bool shift_requires_wg_barrier(
+        std::uint32_t seq_len,
+        std::uint32_t wave_size = ::strata::gfx1101::ext_wave5::kWaveSize) noexcept {
+        return ::strata::gfx1101::ext_wave5::in_place_shift_requires_wg_barrier(seq_len, wave_size);
+    }
 
     bool validate_invariants() noexcept {
         const bool ok = config_.config_invariants_ok() &&

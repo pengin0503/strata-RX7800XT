@@ -25,6 +25,7 @@
 #include <limits>
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #endif
 
 namespace strata::core {
@@ -443,6 +444,23 @@ inline std::vector<float> Wave32FusedNormQuantDequantizeHostRow(
         0.0f);
   }
   return out;
+}
+
+
+// Wave s11p76: gfx1101 Wave32 fused norm/SwiGLU kernel plan & CU-mode occupancy hints.
+[[nodiscard]] constexpr ::strata::gfx1101::ext_wave5::FusedNormKernelPlan
+Wave32FusedNormQuantWave5Gfx1101Hint(std::uint32_t hidden_size) noexcept {
+    return ::strata::gfx1101::ext_wave5::plan_fused_norm_or_swiglu_w32(hidden_size);
+}
+
+[[nodiscard]] constexpr std::uint32_t Wave32FusedNormQuantWave5Gfx1101Occupancy(
+    std::uint32_t vgprs_per_thread,
+    std::uint32_t lds_bytes_per_wg,
+    std::uint32_t waves_per_wg = 4u) noexcept {
+    return ::strata::gfx1101::ext_wave5::estimated_waves_per_simd_cu_mode(
+        waves_per_wg * ::strata::gfx1101::ext_wave5::kWaveSize,
+        vgprs_per_thread,
+        lds_bytes_per_wg);
 }
 
 #endif  // !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)

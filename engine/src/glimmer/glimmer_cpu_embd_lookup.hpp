@@ -33,6 +33,7 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include "glimmer_quant_dequant.hpp"
 
 namespace strata::glimmer::embd {
 
@@ -40,6 +41,7 @@ namespace strata::glimmer::embd {
 enum class EmbQType : uint32_t {
   kF32    = 0U,
   kF16    = 1U,
+  kQ8_0   = 8U,
   kQ4_K   = 12U,
   kQ6_K   = 14U,
   kIQ4_XS = 23U,
@@ -76,6 +78,7 @@ struct HostEmbdTable {
     case EmbQType::kF32:    return {1U, 4U};
     case EmbQType::kF16:    return {1U, 2U};
     case EmbQType::kBF16:   return {1U, 2U};
+    case EmbQType::kQ8_0:   return {32U,  34U};
     case EmbQType::kQ4_K:   return {256U, 144U};
     case EmbQType::kQ6_K:   return {256U, 210U};
     case EmbQType::kIQ4_XS: return {256U, 136U};
@@ -154,11 +157,8 @@ inline constexpr std::array<int8_t, 16> kValuesIq4Nl = {
        1,   13,  25,  38,  53,  69,  89, 113
 };
 
-[[nodiscard]] inline uint16_t read_le_u16(const uint8_t* p) noexcept {
-  uint16_t v = 0U;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
+// Wave s11p67: delegate align-safe LE reads and FP16/BF16 converters to glimmer_quant_dequant.hpp.
+using strata::glimmer::quant::read_le_u16;
 
 [[nodiscard]] inline float sanitize_f32(float x) noexcept {
   if (!std::isfinite(x) || x == 0.0f) {
@@ -168,46 +168,15 @@ inline constexpr std::array<int8_t, 16> kValuesIq4Nl = {
 }
 
 [[nodiscard]] inline float read_le_f32_safe(const uint8_t* p) noexcept {
-  float v = 0.0f;
-  std::memcpy(&v, p, sizeof(v));
-  return sanitize_f32(v);
+  return sanitize_f32(strata::glimmer::quant::read_le_f32(p));
 }
 
-// IEEE-754 binary16 -> binary32 with NaN/Inf/-0.0f/subnormal safety (no libm).
 [[nodiscard]] inline float fp16_to_fp32_safe(uint16_t h) noexcept {
-  const uint32_t sign = static_cast<uint32_t>(h & 0x8000U) << 16U;
-  const uint32_t exp  = static_cast<uint32_t>((h >> 10U) & 0x1FU);
-  const uint32_t mant = static_cast<uint32_t>(h & 0x03FFU);
-
-  if (exp == 0x1FU) {
-    return 0.0f;  // NaN / +/-Inf -> +0.0f
-  }
-  if (exp == 0U) {
-    if (mant == 0U) {
-      return 0.0f;  // +/-0.0 -> +0.0f
-    }
-    const float val = static_cast<float>(mant) * (1.0f / 16777216.0f);
-    return (sign != 0U) ? -val : val;
-  }
-  const uint32_t bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
-  float out = 0.0f;
-  std::memcpy(&out, &bits, sizeof(out));
-  return sanitize_f32(out);
+  return sanitize_f32(strata::glimmer::quant::fp16_to_fp32_safe(h));
 }
 
-// BF16 -> binary32 with NaN/Inf/-0.0f safety.
 [[nodiscard]] inline float bf16_to_fp32_safe(uint16_t b) noexcept {
-  const uint32_t exp = static_cast<uint32_t>((b >> 7U) & 0xFFU);
-  if (exp == 0xFFU) {
-    return 0.0f;  // NaN / +/-Inf -> +0.0f
-  }
-  if (exp == 0U && (b & 0x7FU) == 0U) {
-    return 0.0f;  // +/-0.0 -> +0.0f
-  }
-  const uint32_t bits = static_cast<uint32_t>(b) << 16U;
-  float out = 0.0f;
-  std::memcpy(&out, &bits, sizeof(out));
-  return sanitize_f32(out);
+  return sanitize_f32(strata::glimmer::quant::bf16_to_fp32_safe(b));
 }
 
 inline void dequant_row_f32(const uint8_t* src, float* dst, std::size_t n) noexcept {
@@ -225,6 +194,22 @@ inline void dequant_row_f16(const uint8_t* src, float* dst, std::size_t n) noexc
 inline void dequant_row_bf16(const uint8_t* src, float* dst, std::size_t n) noexcept {
   for (std::size_t i = 0U; i < n; ++i) {
     dst[i] = bf16_to_fp32_safe(read_le_u16(src + i * 2U));
+  }
+}
+
+inline void dequant_row_q8_0(
+    const uint8_t* src, float* dst, std::size_t n) noexcept {
+  constexpr std::size_t kBlockElems = 32U;
+  constexpr std::size_t kBlockBytes = 34U;
+  const std::size_t nb = n / kBlockElems;
+  for (std::size_t b = 0; b < nb; ++b) {
+    const uint8_t* blk = src + b * kBlockBytes;
+    const float d = fp16_to_fp32_safe(read_le_u16(blk));
+    const uint8_t* qs = blk + 2U;
+    float* out = dst + b * kBlockElems;
+    for (std::size_t j = 0; j < kBlockElems; ++j) {
+      out[j] = (d * static_cast<float>(static_cast<int8_t>(qs[j]))) + 0.0f;
+    }
   }
 }
 
@@ -261,9 +246,10 @@ inline void dequant_row_q4_k(const uint8_t* src, float* dst, std::size_t n) noex
       const float d2  = sanitize_f32(d * static_cast<float>(sc2));
       const float dm2 = sanitize_f32(dmin * static_cast<float>(m2));
       const uint8_t* q = qs + (j / 2U);
+      // d1/dm1/d2/dm2 are finite FP16-derived scales (<= 65504 * 63), so outputs stay finite.
       for (std::size_t l = 0U; l < 32U; ++l) {
-        out[j + l]       = sanitize_f32(d1 * static_cast<float>(q[l] & 0x0FU) - dm1);
-        out[j + 32U + l] = sanitize_f32(d2 * static_cast<float>(q[l] >> 4U) - dm2);
+        out[j + l]       = (d1 * static_cast<float>(q[l] & 0x0FU) - dm1) + 0.0f;
+        out[j + 32U + l] = (d2 * static_cast<float>(q[l] >> 4U) - dm2) + 0.0f;
       }
       is += 2U;
     }
@@ -288,16 +274,22 @@ inline void dequant_row_q6_k(const uint8_t* src, float* dst, std::size_t n) noex
       const uint8_t* qh_p = qh + (n128 / 4U);
       const uint8_t* sc_p = sc_raw + (n128 / 16U);
       float* y = out + n128;
-      for (std::size_t l = 0U; l < 32U; ++l) {
-        const std::size_t is = l / 16U;
-        const int32_t q1 = static_cast<int32_t>((ql_p[l] & 0x0FU)       | (((qh_p[l] >> 0U) & 3U) << 4U)) - 32;
-        const int32_t q2 = static_cast<int32_t>((ql_p[l + 32U] & 0x0FU) | (((qh_p[l] >> 2U) & 3U) << 4U)) - 32;
-        const int32_t q3 = static_cast<int32_t>((ql_p[l] >> 4U)         | (((qh_p[l] >> 4U) & 3U) << 4U)) - 32;
-        const int32_t q4 = static_cast<int32_t>((ql_p[l + 32U] >> 4U)   | (((qh_p[l] >> 6U) & 3U) << 4U)) - 32;
-        y[l + 0U]  = sanitize_f32(d * static_cast<float>(static_cast<int8_t>(sc_p[is + 0U])) * static_cast<float>(q1));
-        y[l + 32U] = sanitize_f32(d * static_cast<float>(static_cast<int8_t>(sc_p[is + 2U])) * static_cast<float>(q2));
-        y[l + 64U] = sanitize_f32(d * static_cast<float>(static_cast<int8_t>(sc_p[is + 4U])) * static_cast<float>(q3));
-        y[l + 96U] = sanitize_f32(d * static_cast<float>(static_cast<int8_t>(sc_p[is + 6U])) * static_cast<float>(q4));
+      for (std::size_t is = 0U; is < 2U; ++is) {
+        const float dl0 = d * static_cast<float>(static_cast<int8_t>(sc_p[is + 0U]));
+        const float dl1 = d * static_cast<float>(static_cast<int8_t>(sc_p[is + 2U]));
+        const float dl2 = d * static_cast<float>(static_cast<int8_t>(sc_p[is + 4U]));
+        const float dl3 = d * static_cast<float>(static_cast<int8_t>(sc_p[is + 6U]));
+        const std::size_t l0 = is * 16U;
+        for (std::size_t l = l0; l < l0 + 16U; ++l) {
+          const int32_t q1 = static_cast<int32_t>((ql_p[l] & 0x0FU)       | (((qh_p[l] >> 0U) & 3U) << 4U)) - 32;
+          const int32_t q2 = static_cast<int32_t>((ql_p[l + 32U] & 0x0FU) | (((qh_p[l] >> 2U) & 3U) << 4U)) - 32;
+          const int32_t q3 = static_cast<int32_t>((ql_p[l] >> 4U)         | (((qh_p[l] >> 4U) & 3U) << 4U)) - 32;
+          const int32_t q4 = static_cast<int32_t>((ql_p[l + 32U] >> 4U)   | (((qh_p[l] >> 6U) & 3U) << 4U)) - 32;
+          y[l + 0U]  = (dl0 * static_cast<float>(q1)) + 0.0f;
+          y[l + 32U] = (dl1 * static_cast<float>(q2)) + 0.0f;
+          y[l + 64U] = (dl2 * static_cast<float>(q3)) + 0.0f;
+          y[l + 96U] = (dl3 * static_cast<float>(q4)) + 0.0f;
+        }
       }
     }
   }
@@ -322,8 +314,8 @@ inline void dequant_row_iq4_xs(const uint8_t* src, float* dst, std::size_t n) no
       const int32_t ls  = static_cast<int32_t>(sl | sh) - 32;
       const float dl = sanitize_f32(d * static_cast<float>(ls));
       for (std::size_t j = 0U; j < 16U; ++j) {
-        y[j]       = sanitize_f32(dl * static_cast<float>(kValuesIq4Nl[qs[j] & 0x0FU]));
-        y[j + 16U] = sanitize_f32(dl * static_cast<float>(kValuesIq4Nl[qs[j] >> 4U]));
+        y[j]       = (dl * static_cast<float>(kValuesIq4Nl[qs[j] & 0x0FU])) + 0.0f;
+        y[j + 16U] = (dl * static_cast<float>(kValuesIq4Nl[qs[j] >> 4U])) + 0.0f;
       }
       y  += 32U;
       qs += 16U;
@@ -339,6 +331,7 @@ inline void dispatch_dequant_row(uint32_t qtype,
     case EmbQType::kF32:    dequant_row_f32(src, dst, hidden_size);    return;
     case EmbQType::kF16:    dequant_row_f16(src, dst, hidden_size);    return;
     case EmbQType::kBF16:   dequant_row_bf16(src, dst, hidden_size);   return;
+    case EmbQType::kQ8_0:   dequant_row_q8_0(src, dst, hidden_size);   return;
     case EmbQType::kQ4_K:   dequant_row_q4_k(src, dst, hidden_size);   return;
     case EmbQType::kQ6_K:   dequant_row_q6_k(src, dst, hidden_size);   return;
     case EmbQType::kIQ4_XS: dequant_row_iq4_xs(src, dst, hidden_size); return;
@@ -411,10 +404,8 @@ inline void dispatch_dequant_row(uint32_t qtype,
   }
   for (std::size_t t = 0U; t < m; ++t) {
     const std::size_t tid = static_cast<std::size_t>(static_cast<uint32_t>(token_ids[t]));
-    std::size_t byte_off = 0U;
-    if (!checked_mul(tid, row_stride, byte_off)) {
-      return LookupStatus::kOverflow;
-    }
+    // validate_table() already proved vocab_size * row_stride <= table.n_bytes and tid < vocab_size.
+    const std::size_t byte_off = tid * row_stride;
     detail::dispatch_dequant_row(table.qtype,
                                  table.data + byte_off,
                                  dst_staging.data() + t * h,

@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <cfloat>
+#include "../../common/device_math.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -75,8 +76,9 @@ constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int NSC = HD / KV_Q8_GROUP;   // scales per row (4)
 
+// Wave s11p68: delegate to clamped strata::src_common::safe_exp_f32 (fixes finite diff > 88.72 overflow).
 __device__ __forceinline__ float safe_expf_fast(float diff) {
-    return isfinite(diff) ? __expf(diff) : (diff > 0.0f ? FLT_MAX : 0.0f);
+    return ::strata::src_common::safe_exp_f32(diff, -80.0f, 80.0f);
 }
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \

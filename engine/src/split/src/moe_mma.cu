@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include "../../common/device_math.cuh"
 #include <string>
 
 #include "qdot.cuh"   // block layouts and codebook tables (strata-quant-common.h)
@@ -20,7 +21,8 @@ void ck_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
-__device__ __forceinline__ float silu_(float x) { return x / (1.0f + __expf(-x)); }
+// Wave s11p68: delegate to overflow/NaN-safe strata::src_common::safe_silu_80_fast.
+__device__ __forceinline__ float silu_(float x) { return ::strata::src_common::safe_silu_80_fast(x); }
 
 #include "moe_w.cuh"
 #include "moe_mma.cuh"

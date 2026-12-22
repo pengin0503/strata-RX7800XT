@@ -30,6 +30,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -381,5 +382,44 @@ private:
     std::uint64_t misses_ = 0;
     std::uint64_t evictions_ = 0;
 };
+
+
+// Wave s11p76: gfx1101 Navi 32 WGM / Stream-K dispatch hint for HipblasLtShapeKey.
+struct HipblasLtWave5Hint {
+    uint32_t wgm = ::strata::gfx1101::ext_wave5::kDefaultWGMNavi32;
+    ::strata::gfx1101::ext_wave5::ReductionMode reduction_mode =
+        ::strata::gfx1101::ext_wave5::ReductionMode::Tree;
+    size_t streamk_grid = 0u;
+    size_t streamk_workspace_bytes = 0u;
+};
+
+[[nodiscard]] inline HipblasLtWave5Hint compute_hipblaslt_wave5_hint(
+    const HipblasLtShapeKey& key,
+    uint32_t mt0 = 128u,
+    uint32_t mt1 = 128u,
+    uint32_t depth_u = 32u,
+    size_t workspace_cap_bytes = ::strata::gfx1101::ext_wave5::kStreamKMaxWsBytes) noexcept {
+    namespace w5 = ::strata::gfx1101::ext_wave5;
+    HipblasLtWave5Hint hint{};
+    const uint32_t m = (key.m_bucket > 0) ? static_cast<uint32_t>(key.m_bucket) : 1u;
+    const uint32_t n = (key.n > 0) ? static_cast<uint32_t>(key.n) : 1u;
+    const uint32_t k = (key.k > 0) ? static_cast<uint32_t>(key.k) : 1u;
+    const uint32_t safe_mt0 = (mt0 > 0u) ? mt0 : 128u;
+    const uint32_t safe_mt1 = (mt1 > 0u) ? mt1 : 128u;
+    const uint32_t safe_du = (depth_u > 0u) ? depth_u : 32u;
+    const size_t tiles_m = w5::ceil_div_sz(m, safe_mt0);
+    const size_t tiles_n = w5::ceil_div_sz(n, safe_mt1);
+    const size_t num_tiles = tiles_m * tiles_n;
+    const size_t iters_per_tile = w5::ceil_div_sz(k, safe_du);
+    const uint32_t out_elem_bytes = (key.dtype == HipblasLtDtype::FP32) ? 4u : 2u;
+
+    hint.wgm = w5::select_wgm_navi32(tiles_m, tiles_n);
+    hint.reduction_mode = w5::select_streamk_reduction_60cu(num_tiles, iters_per_tile);
+    hint.streamk_grid = w5::select_streamk_grid_60cu(
+        m, n, k, 1u, safe_mt0, safe_mt1, safe_du, 2u, workspace_cap_bytes);
+    hint.streamk_workspace_bytes = w5::streamk_workspace_bytes(
+        safe_mt0, safe_mt1, hint.streamk_grid, hint.reduction_mode, out_elem_bytes);
+    return hint;
+}
 
 }  // namespace strata::core

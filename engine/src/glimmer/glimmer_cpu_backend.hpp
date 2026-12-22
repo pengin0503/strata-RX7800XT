@@ -10,6 +10,14 @@
 
 namespace strata::glimmer::cpu {
 
+struct CpuZen5Schedule {
+  uint32_t l2_row_tile = 16U;
+  uint32_t nta_prefetch_lines = 12U;
+  bool has_vpdpbssd = false;
+};
+
+[[nodiscard]] CpuZen5Schedule plan_zen5_matmul_schedule(size_t in_dim) noexcept;
+
 // Centered RMSNorm: y[i] = (x[i] / rms(x, eps)) * (weight_shift + w[i])
 // For Muse Glimmer 1.5:
 //   - Pre-attention / pre-FFN norms: eps = 1e-5, weight_shift = 1.0f

@@ -127,3 +127,6 @@ See [connection instructions and limits](TERMINAL_LAUNCH.md#connect-your-apps-st
 - Mark missing or unverified information explicitly. Never invent measurements, test results or download links.
 - For contribution evidence, follow [CONTRIBUTING.md](../.github/CONTRIBUTING.md). For video assets and narration,
   follow [MEDIA_KIT.md](MEDIA_KIT.md).
+- **Mandatory ongoing code deduplication**: Before adding helpers in `engine/src/`, `terminal/`, or `tools/`, consult
+  [MODEL_DEDUP_ARCHITECTURE.md](MODEL_DEDUP_ARCHITECTURE.md) (§0, §7 & §8) and delegate to canonical SSOT headers/modules
+  instead of re-implementing shared logic individually.

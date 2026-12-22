@@ -55,6 +55,13 @@
 #if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
 #include "../hip/swift_w7_kq_gr_callsite_bridge_gfx1101.hpp"
 #include "../hip/swift_w8_to_w11_unified_bridge_gfx1101.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+
+// Wave s11p77: RDNA3 MMVQ/MMQ dispatch threshold invariants.
+static_assert(::strata::gfx1101::ext_wave5::rdna3_mmvq_mmid_max_batch(
+                  ::strata::gfx1101::ext_wave5::GgmlQuantTag::Q4_K) > 0);
+static_assert(::strata::gfx1101::ext_wave5::rdna3_0_mmvq_ncols1_rows(
+                  ::strata::gfx1101::ext_wave5::GgmlQuantTag::Q4_K) > 0);
 #endif
 
 namespace strata::kernels {
@@ -578,6 +585,10 @@ bool q8_wave_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, i
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+    if (native_q8_0_is_inplace(weights)) {
+        std::fprintf(stderr, "strata q8 inplace: packed kernel declined in-place tensor (%d x %d, ncols=%d)\n", n_out, n_in, ncols);
+        std::abort();
+    }
     if (q8_wave_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_WAVE=1
     if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);

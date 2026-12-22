@@ -12,7 +12,9 @@
 //   - RX 7800 XT <= 52 MiB safe MALL cap.
 
 #include "strata/core/sota_common_primitives.hpp"
+#include "strata/core/external_wave2_adapt.hpp"
 #include "strata/core/strata_opt_common.hpp"
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -520,20 +522,16 @@ inline CascadeLseMergeResult merge_lse_states(const CascadeLseState& a,
         return res;
     }
 
-    const double la = static_cast<double>(a.lse);
-    const double lb = static_cast<double>(b.lse);
-    const double merged_lse_d = std::max(la, lb) + std::log1p(std::exp(-std::fabs(la - lb)));
-    if (!std::isfinite(merged_lse_d)) return fail_nonfinite();
-
-    const double wa = std::exp(la - merged_lse_d);
-    const double wb = std::exp(lb - merged_lse_d);
-    res.state.lse = static_cast<float>(merged_lse_d);
-    if (!std::isfinite(res.state.lse)) return fail_nonfinite();
-
-    res.weight_a = static_cast<float>(wa);
-    res.weight_b = static_cast<float>(wb);
+    constexpr float kLog2E = 1.44269504088896340736f;
+    constexpr float kLn2 = 0.69314718055994530942f;
+    const auto w2 = strata::core::ext_wave2::flashinfer_base2_lse_merge(a.lse * kLog2E, b.lse * kLog2E);
+    const float merged_lse_f = w2.lse_out_log2 * kLn2;
+    if (!std::isfinite(merged_lse_f)) return fail_nonfinite();
+    res.state.lse = merged_lse_f;
+    res.weight_a = w2.w_a;
+    res.weight_b = w2.w_b;
     for (std::size_t k = 0u; k < dim; ++k) {
-        const float fval = static_cast<float>(wa * static_cast<double>(a.out[k]) + wb * static_cast<double>(b.out[k]));
+        const float fval = w2.w_a * a.out[k] + w2.w_b * b.out[k];
         if (!std::isfinite(fval)) return fail_nonfinite();
         res.state.out[k] = fval;
     }
@@ -817,7 +815,13 @@ inline CascadeDispatchPlan build_cascade_dispatch_plan(const CascadePrefixTree& 
 
         const std::uint32_t base_wgs = cascade_detail::sat_mul_u32(d.grid_x, d.grid_z);
         const std::uint32_t max_splits = std::max<std::uint32_t>(1u, cascade_detail::ceil_div_u32(node.token_count, kv_chunk));
-        const std::uint32_t desired_splits = (base_wgs < target_wgs) ? cascade_detail::ceil_div_u32(target_wgs, base_wgs) : 1u;
+        const std::uint32_t pages_per_node = cascade_detail::ceil_div_u32(node.token_count, kv_chunk);
+        const std::vector<std::uint32_t> req_pages(d.batch_fanout, std::max<std::uint32_t>(1u, pages_per_node));
+        const std::uint32_t min_pages_per_batch = strata::core::ext_wave2::partition_paged_kv_binary_search(
+            req_pages, std::max<std::uint32_t>(1u, d.grid_z), kv_chunk, target_wgs);
+        const std::uint32_t bs_splits = cascade_detail::ceil_div_u32(std::max<std::uint32_t>(1u, pages_per_node),
+                                                                     std::max<std::uint32_t>(1u, min_pages_per_batch));
+        const std::uint32_t desired_splits = (base_wgs < target_wgs) ? std::max(bs_splits, cascade_detail::ceil_div_u32(target_wgs, base_wgs)) : 1u;
         d.num_kv_splits = std::min<std::uint32_t>(32u, std::min(max_splits, desired_splits));
         d.grid_y = d.num_kv_splits;
         d.uses_lse_split_merge = (d.num_kv_splits > 1u);
@@ -826,6 +830,14 @@ inline CascadeDispatchPlan build_cascade_dispatch_plan(const CascadePrefixTree& 
             sota_common::saturating_mul_u64(kv_chunk, cfg.head_dim), 2ULL);
         d.shared_mem_bytes = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(smem_need, spec.max_shared_mem_per_block_bytes));
+        if (cfg.hardware == CascadeHardwareTarget::Rx7800Xt) {
+            const auto occ = strata::gfx1101::ext_wave4::check_gfx1101_occupancy(
+                strata::gfx1101::ext_wave4::kMaxVgprsPerThread, d.shared_mem_bytes, 1u);
+            if (!occ.lds_ok) {
+                d.shared_mem_bytes = std::min<std::uint32_t>(
+                    d.shared_mem_bytes, strata::gfx1101::ext_wave4::kLdsBytesPerCU);
+            }
+        }
 
         d.total_workgroups = cascade_detail::sat_mul_u32(cascade_detail::sat_mul_u32(d.grid_x, d.grid_y), d.grid_z);
         if (spec.secondary_compute_units > 0u && spec.compute_units > 0u && d.total_workgroups > 0u) {
@@ -949,6 +961,17 @@ inline CascadeAttentionPlan plan_cascade_shared_prefix_attention(
     if (plan.prefix_tree.l0_nodes.empty() && plan.prefix_tree.l1_nodes.empty()) {
         return finish(CascadePlanStatus::FallbackNoSharedPrefix,
                       "No shared L0/L1 prefix found; using standard L2 split-KV dispatch");
+    }
+    const std::uint32_t gqa_ratio = cfg.num_q_heads / cfg.num_kv_heads;
+    const std::uint32_t kv_bytes_per_tok_head = static_cast<std::uint32_t>(bpt / cfg.num_kv_heads);
+    const std::uint32_t shared_len = plan.prefix_tree.l0_nodes.empty()
+        ? plan.prefix_tree.l1_nodes.front().token_count
+        : plan.prefix_tree.l0_nodes.front().token_count;
+    const bool breakeven = strata::core::ext_wave2::cascade_attention_breakeven_ok(
+        static_cast<std::uint32_t>(requests.size()), shared_len, kv_bytes_per_tok_head, gqa_ratio, cfg.head_dim);
+    if (!breakeven && requests.size() > 1u && shared_len < cfg.page_align_tokens * 2u) {
+        return finish(CascadePlanStatus::FallbackNoSharedPrefix,
+                      "Shared prefix below FlashInfer cascade break-even threshold");
     }
 
     plan.cascade_active = true;

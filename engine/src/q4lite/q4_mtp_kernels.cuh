@@ -1,6 +1,8 @@
 // src/q4lite/q4_mtp_kernels.cuh - MTP device kernels, Impl state, lifecycle, and body() split from q4_mtp.cu.
 #pragma once
 
+#include "../common/device_math.cuh"
+
 namespace strata::q4lite {
 
 namespace L = strata::ling32::gpu;
@@ -40,7 +42,7 @@ inline bool mtp_vram_tight_enabled() {
 }
 
 inline bool is_aligned16(const void* ptr) {
-    return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
+    return strata::src_common::is_aligned16(ptr);
 }
 
 __device__ __forceinline__ void mtp_lds_barrier() {
@@ -169,9 +171,15 @@ __global__ void __launch_bounds__(256, 2) clamp_ids_kernel(const int* __restrict
 __global__ void __launch_bounds__(32, 1) gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
     if (threadIdx.x == 0) *out = ids[*idx];
 }
+__device__ __forceinline__ float mtp_safe_sigmoid(float x) {
+    return strata::src_common::safe_sigmoid_88(x);
+}
+__device__ __forceinline__ float mtp_safe_silu(float x) {
+    return strata::src_common::safe_silu_88(x);
+}
 __global__ void __launch_bounds__(256, 4) swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) { const float a = g[i]; out[i] = a / (1.0f + expf(-a)) * u[i]; }
+    if (i < n) { out[i] = mtp_safe_silu(g[i]) * u[i]; }
 }
 // Opt-in Wave32 vectorized SwiGLU (STRATA_Q4_MTP_WAVE32=1): 128-bit float4 loads/stores, bit-identical math.
 __global__ void __launch_bounds__(256, 4) swiglu_w32_kernel(const float* __restrict__ g, const float* __restrict__ u, int n4, float* __restrict__ out) {
@@ -180,10 +188,10 @@ __global__ void __launch_bounds__(256, 4) swiglu_w32_kernel(const float* __restr
     const float4 gv = reinterpret_cast<const float4*>(g)[i];
     const float4 uv = reinterpret_cast<const float4*>(u)[i];
     reinterpret_cast<float4*>(out)[i] = make_float4(
-        gv.x / (1.0f + expf(-gv.x)) * uv.x,
-        gv.y / (1.0f + expf(-gv.y)) * uv.y,
-        gv.z / (1.0f + expf(-gv.z)) * uv.z,
-        gv.w / (1.0f + expf(-gv.w)) * uv.w);
+        mtp_safe_silu(gv.x) * uv.x,
+        mtp_safe_silu(gv.y) * uv.y,
+        mtp_safe_silu(gv.z) * uv.z,
+        mtp_safe_silu(gv.w) * uv.w);
 }
 // Opt-in Wave32 fused hc_down_act + w_up GEMV + hc_mix (STRATA_Q4_MTP_WAVE32=1):
 // 1 Wave32 per output feature d, coalesced reads of w_up along hc_rank, zero LDS bank conflicts on st[256], eliminates u[n, hc*D] global traffic (3 launches -> 1).
@@ -197,7 +205,7 @@ __global__ void __launch_bounds__(256, 4) hc_up_mix_f32_w32_kernel(
     const float* t_row = t_in + static_cast<size_t>(tok) * hc_rank;
     for (int r = threadIdx.x; r < hc_rank; r += 256) {
         const float v = t_row[r] * inv_hc;
-        st[r] = v / (1.0f + expf(-v));
+        st[r] = mtp_safe_silu(v);
     }
     mtp_lds_barrier();
     const int wid = threadIdx.x >> 5;
@@ -229,7 +237,7 @@ __global__ void __launch_bounds__(256, 4) hc_up_mix_f32_w32_kernel(
             }
             uv = mtp_warp32_reduce_sum(uv);
             if (lane == 0) {
-                const float sig = 1.0f / (1.0f + expf(-uv));
+                const float sig = mtp_safe_sigmoid(uv);
                 mix += sig * hn[tok_hd + row];
             }
         }

@@ -273,6 +273,40 @@ class GlimmerPosixHttpServer {
 
  private:
 #if defined(__unix__) || defined(__APPLE__)
+  static bool send_iov_all(int fd, struct iovec* iov, int iovcnt) noexcept {
+    const int flags =
+#ifdef MSG_NOSIGNAL
+        MSG_NOSIGNAL
+#else
+        0
+#endif
+        ;
+    int idx = 0;
+    while (idx < iovcnt) {
+      if (iov[idx].iov_len == 0U) { ++idx; continue; }
+      msghdr msg{};
+      msg.msg_iov = iov + idx;
+      msg.msg_iovlen = static_cast<size_t>(iovcnt - idx);
+      const ssize_t n = ::sendmsg(fd, &msg, flags);
+      if (n <= 0) {
+        if (n < 0 && errno == EINTR) continue;
+        return false;
+      }
+      size_t rem = static_cast<size_t>(n);
+      while (idx < iovcnt && rem > 0U) {
+        if (rem >= iov[idx].iov_len) {
+          rem -= iov[idx].iov_len;
+          ++idx;
+        } else {
+          iov[idx].iov_base = static_cast<char*>(iov[idx].iov_base) + rem;
+          iov[idx].iov_len -= rem;
+          rem = 0U;
+        }
+      }
+    }
+    return true;
+  }
+
   static bool send_all(int fd, std::string_view data) noexcept {
     size_t sent = 0U;
     while (sent < data.size()) {
@@ -500,10 +534,16 @@ class GlimmerPosixHttpServer {
         char hex[32];
         const int hlen = std::snprintf(hex, sizeof(hex), "%zx\r\n", frame.size());
         if (hlen <= 0) return false;
-        // Wave s11p39: Avoid per-frame heap allocation on SSE chunks.
-        const bool ok = send_all(fd, std::string_view(hex, static_cast<size_t>(hlen))) &&
-                        send_all(fd, frame) &&
-                        send_all(fd, "\r\n");
+        // Wave s11p39/s11p60: Single scatter-gather sendmsg per SSE chunk (3 syscalls -> 1).
+        static constexpr char kCrlf[2] = {'\r', '\n'};
+        struct iovec iov[3];
+        iov[0].iov_base = hex;
+        iov[0].iov_len = static_cast<size_t>(hlen);
+        iov[1].iov_base = const_cast<char*>(frame.data());
+        iov[1].iov_len = frame.size();
+        iov[2].iov_base = const_cast<char*>(kCrlf);
+        iov[2].iov_len = 2U;
+        const bool ok = send_iov_all(fd, iov, 3);
         if (!ok) client_alive.store(false, std::memory_order_relaxed);
         return ok;
       };

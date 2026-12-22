@@ -412,8 +412,7 @@ def estimate_vision_loan_mib(max_tokens: int, batch_size: int = 1) -> float:
     return round(VISION_LOAN_BASE_MIB + scratch, 2)
 
 
-def _is_finite_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+from strata_control.json_helpers import is_finite_number as _is_finite_number
 
 
 def _close_proc_pipes(proc: Any) -> None:

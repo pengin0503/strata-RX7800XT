@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -194,6 +195,14 @@ inline std::uint32_t compute_waves_per_simd_occupancy(std::uint32_t estimated_vg
                                                       std::uint32_t waves_per_wg,
                                                       const WmmaArchProfile& arch) noexcept {
     if (estimated_vgprs == 0U || waves_per_wg == 0U) return 0U;
+    if (arch.vendor == WmmaGpuVendor::AmdRdna3) {
+        return (std::min)(
+            arch.max_waves_per_simd,
+            ::strata::gfx1101::ext_wave5::estimated_waves_per_simd_cu_mode(
+                waves_per_wg * ::strata::gfx1101::ext_wave5::kWaveSize,
+                estimated_vgprs,
+                lds_bytes));
+    }
     const std::uint32_t waves_by_vgpr = static_cast<std::uint32_t>(std::min<std::uint64_t>(
         arch.max_waves_per_simd,
         (static_cast<std::uint64_t>(arch.max_vgprs_for_4waves) * 4ULL) / static_cast<std::uint64_t>(estimated_vgprs)));
@@ -415,6 +424,25 @@ inline std::uint32_t count_lds_bank_conflicts(const std::vector<std::uint32_t>& 
                                               std::uint32_t elem_bytes,
                                               std::uint32_t lds_banks = 32U) noexcept {
     return count_lds_bank_conflicts(elem_offsets.data(), elem_offsets.size(), elem_bytes, lds_banks);
+}
+
+
+// Wave s11p76: gfx1101 FP16 LDS XOR swizzle & VGPR/LDS occupancy primitives.
+[[nodiscard]] constexpr std::uint32_t wave5_swizzled_fp16_lds_offset(
+    std::uint32_t row,
+    std::uint32_t col_b128,
+    std::uint32_t row_stride_b128) noexcept {
+    return ::strata::gfx1101::ext_wave5::swizzled_fp16_lds_offset(row, col_b128, row_stride_b128);
+}
+
+[[nodiscard]] constexpr std::uint32_t wave5_vgpr_waves_per_simd_gfx1101(
+    std::uint32_t vgprs_per_thread) noexcept {
+    return ::strata::gfx1101::ext_wave5::waves_per_simd_from_vgpr_gfx1101(vgprs_per_thread);
+}
+
+[[nodiscard]] constexpr std::uint32_t wave5_lds_workgroups_per_cu_gfx1101(
+    std::uint32_t lds_bytes_per_wg) noexcept {
+    return ::strata::gfx1101::ext_wave5::workgroups_per_cu_from_lds_gfx1101(lds_bytes_per_wg);
 }
 
 }  // namespace strata::core

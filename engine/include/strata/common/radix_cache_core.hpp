@@ -15,6 +15,9 @@
 #include <set>
 #include <type_traits>
 #include <utility>
+#if __cplusplus >= 202002L
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+#endif
 
 namespace strata::common {
 
@@ -128,6 +131,28 @@ class LruLeafIndex {
  private:
   std::set<Entry> entries_;
 };
+
+#if __cplusplus >= 202002L
+// Wave s11p76: StateCostPolicy, MonotonicArcBatchState, PrefixRetentionPolicy & KV content-hash guard.
+using Wave5StateCostPolicy = ::strata::gfx1101::ext_wave5::StateCostPolicy;
+using Wave5MonotonicArcBatchState = ::strata::gfx1101::ext_wave5::MonotonicArcBatchState;
+using Wave5PrefixRetentionPolicy = ::strata::gfx1101::ext_wave5::PrefixRetentionPolicy;
+
+[[nodiscard]] constexpr bool is_valid_kv_content_hash(std::uint64_t hi64) noexcept {
+    return ::strata::gfx1101::ext_wave5::is_kv_content_hash(hi64);
+}
+
+[[nodiscard]] constexpr bool evaluate_state_cost_pop(
+    Wave5StateCostPolicy& policy,
+    double heap_priority,
+    double cost_stamp,
+    std::uint64_t fallback_depth,
+    std::uint64_t node_depth,
+    double& out_new_priority) noexcept {
+    return policy.evaluate_pop(
+        heap_priority, cost_stamp, fallback_depth, node_depth, out_new_priority);
+}
+#endif
 
 }  // namespace strata::common
 

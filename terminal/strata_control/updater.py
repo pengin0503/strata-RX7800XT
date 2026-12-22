@@ -63,49 +63,11 @@ _CMAKE_VER_RE = re.compile(r"^\s*project\([^)]*?VERSION\s+([0-9]+(?:\.[0-9]+)+)"
 
 
 def _atomic_write_text(path: Path, text: str, *, prefix: str, fsync: bool = True) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temp = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
-    try:
-        try:
-            stream = os.fdopen(descriptor, "w", encoding="utf-8")
-        except BaseException:
-            os.close(descriptor)
-            raise
-        with stream:
-            stream.write(text)
-            stream.flush()
-            if fsync:
-                os.fsync(stream.fileno())
-        _atomic_mod.replace(temp, path)
-    finally:
-        try:
-            if os.path.exists(temp):
-                os.unlink(temp)
-        except OSError:
-            pass
+    _atomic_mod.write_text(path, text, mkdir=True, fsync=fsync, prefix=prefix)
 
 
 def _atomic_write_bytes(path: Path, data: bytes, *, prefix: str, fsync: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temp = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
-    try:
-        try:
-            stream = os.fdopen(descriptor, "wb")
-        except BaseException:
-            os.close(descriptor)
-            raise
-        with stream:
-            stream.write(data)
-            stream.flush()
-            if fsync:
-                os.fsync(stream.fileno())
-        _atomic_mod.replace(temp, path)
-    finally:
-        try:
-            if os.path.exists(temp):
-                os.unlink(temp)
-        except OSError:
-            pass
+    _atomic_mod.write_bytes(path, data, mkdir=True, fsync=fsync, prefix=prefix)
 
 
 def _hardlink_replace(src: Path, dst: Path) -> bool:
@@ -260,32 +222,15 @@ def library_hint(library: str, family: str | None = None) -> str:
 
 # ---------------------------------------------------------------------------------------------- state
 
-def _reject_json_constant(val: str):
-    raise ValueError(f"invalid JSON constant: {val}")
-
-
-def _json_loads(raw: str):
-    return json.loads(raw, parse_constant=_reject_json_constant)
+from .json_helpers import (
+    reject_json_constant as _reject_json_constant,
+    strict_json_loads as _json_loads,
+)
+from .rx7800xt_budget import preserve_rocm_env as _preserve_rocm_env_ssot
 
 
 def _preserve_rocm_env(env: dict[str, str]) -> dict[str, str]:
-    """On Linux, preserve $ROCM_PATH/lib and $ROCM_PATH/lib64 in LD_LIBRARY_PATH."""
-    if os.name == "nt" or sys.platform == "darwin":
-        return env
-    rocm_root = env.get("ROCM_PATH") or os.environ.get("ROCM_PATH")
-    if not rocm_root and Path("/opt/rocm").is_dir():
-        rocm_root = "/opt/rocm"
-    if not rocm_root:
-        return env
-    extras = [str(Path(rocm_root) / sub) for sub in ("lib", "lib64") if (Path(rocm_root) / sub).is_dir()]
-    if not extras:
-        return env
-    existing = [p for p in (env.get("LD_LIBRARY_PATH") or "").split(os.pathsep) if p]
-    for d in extras:
-        if d not in existing:
-            existing.append(d)
-    env["LD_LIBRARY_PATH"] = os.pathsep.join(existing)
-    return env
+    return _preserve_rocm_env_ssot(env, inplace=True)
 
 
 def _read_tail_bytes(path: Path, limit: int) -> bytes:

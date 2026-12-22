@@ -35,6 +35,17 @@
 
 #ifdef STRATA_ENABLE_HIP
 #include <hip/hip_runtime.h>
+// ROCm 7+/10.2 deprecation guard (ported from upstream v0.2.38 664b737c): use hipFreeHost on HIP >= 7.
+#ifndef STRATA_GLIMMER_HIP_FREE_HOST_DEFINED
+#define STRATA_GLIMMER_HIP_FREE_HOST_DEFINED
+static inline hipError_t strata_glimmer_hip_free_host(void* ptr) noexcept {
+#if defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 7
+  return hipFreeHost(ptr);
+#else
+  return hipHostFree(ptr);
+#endif
+}
+#endif
 #endif
 
 namespace strata::glimmer::hip_backend {
@@ -344,7 +355,7 @@ class GlimmerHipBackend final : public runtime::IGlimmerBackend {
       ++trace_.device_free_calls;
     }
     if (h_state_pinned_ != nullptr) {
-      (void)hipHostFree(h_state_pinned_);
+      (void)strata_glimmer_hip_free_host(h_state_pinned_);
       h_state_pinned_ = nullptr;
     }
     if (state_ready_event_ != nullptr) {

@@ -18,6 +18,8 @@
 #include <vector>
 
 #include "sota_common_primitives.hpp"
+#include "strata/core/external_runtime_sched_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
 
 namespace strata::core {
 
@@ -90,6 +92,7 @@ struct PagedKvBlockMeta {
     float       attention_score_ema = 0.0f;
     uint64_t    last_access_step   = 0;
     bool        pinned_hot         = false;  // Sink / needle / local-window pin
+    gfx1101::ext_wave4::PutFenceToken put_fence{};
 };
 
 struct PagedKvCowResult {
@@ -159,6 +162,28 @@ public:
     uint32_t free_blocks() const noexcept { return total_blocks_ - total_used_blocks_; }
     uint32_t watermark_blocks() const noexcept { return watermark_blocks_; }
     size_t active_sequence_count() const noexcept { return sequences_.size(); }
+    gfx1101::ext_wave4::PutFenceToken current_put_fence() const noexcept { return put_fence_; }
+
+    /// Max PinnedRam blocks allowed under 0-SSD (32 GiB host RAM - 2 GiB OS headroom).
+    static constexpr uint32_t max_pinned_ram_blocks_for_host_budget(
+        uint64_t block_bytes,
+        uint64_t active_process_bytes = 0ull,
+        uint64_t host_ram_bytes = gfx1101::ext_wave4::kHostRamBytes,
+        uint64_t os_headroom_bytes = gfx1101::ext_wave4::kOsHeadroomSwapZeroBytes) noexcept {
+        if (block_bytes == 0ull) return 0u;
+        const uint64_t cap = gfx1101::ext_wave4::ring_slab_capacity(
+            host_ram_bytes, os_headroom_bytes, active_process_bytes);
+        const uint64_t max_b = cap / block_bytes;
+        return (max_b > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
+                   ? std::numeric_limits<uint32_t>::max()
+                   : static_cast<uint32_t>(max_b);
+    }
+
+    uint32_t count_loadable_prefix_blocks(const std::vector<uint32_t>& sorted_block_ids) const noexcept {
+        if (sorted_block_ids.empty()) return 0u;
+        return gfx1101::ext_wave4::loadable_prefix_blocks(
+            sorted_block_ids.data(), static_cast<uint32_t>(sorted_block_ids.size()));
+    }
 
     PagedKvTierStats tier_stats(PagedKvTier tier) const noexcept {
         const size_t idx = paged_kv_tier_index(tier);
@@ -168,7 +193,7 @@ public:
             pool.capacity,
             pool.used,
             pool.capacity - pool.used,
-            static_cast<uint32_t>(pool.uncached_free.size()),
+            static_cast<uint32_t>(pool.free_queue.size()),
             static_cast<uint32_t>(pool.evictable_lru.size()),
         };
     }
@@ -269,7 +294,9 @@ public:
                                           ? static_cast<uint32_t>(total_blocks_needed - cur_blocks)
                                           : 0;
         const bool tail_is_partial = (seq.num_tokens % config_.block_tokens != 0) && !seq.block_table.empty();
-        const bool need_tail_cow = tail_is_partial && (blocks_[seq.block_table.back()].meta.ref_count > 1);
+        const bool need_tail_cow = tail_is_partial && !ext_sched::is_kv_page_writable(
+            blocks_[seq.block_table.back()].meta.ref_count,
+            blocks_[seq.block_table.back()].meta.has_content_hash);
 
         const uint64_t total_new_phys = static_cast<uint64_t>(extra_blocks) + (need_tail_cow ? 1ULL : 0ULL);
         if (total_new_phys > available_blocks_for_allocation()) {
@@ -370,7 +397,7 @@ public:
         const uint32_t old_bid = seq.block_table[logical_block_idx];
         BlockSlot& old_slot = blocks_[old_bid];
 
-        if (old_slot.meta.ref_count <= 1) {
+        if (ext_sched::is_kv_page_writable(old_slot.meta.ref_count, false)) {
             invalidate_block_hash(old_bid);
             if (out_result != nullptr) {
                 *out_result = PagedKvCowResult{false, old_bid, old_bid, old_slot.meta.tier, old_slot.meta.tier};
@@ -446,6 +473,8 @@ public:
         hash_to_block_.emplace(content_hash, cur_bid);
         cur_slot.meta.content_hash = content_hash;
         cur_slot.meta.has_content_hash = true;
+        ++put_fence_.generation;
+        cur_slot.meta.put_fence = put_fence_;
         return PagedKvStatus::Ok;
     }
 
@@ -657,7 +686,7 @@ public:
         for (size_t t = 0; t < kPagedKvTierCount; ++t) {
             const auto& pool = tiers_[t];
             const uint64_t accounted = static_cast<uint64_t>(pool.used) +
-                                       static_cast<uint64_t>(pool.uncached_free.size()) +
+                                       static_cast<uint64_t>(pool.free_queue.size()) +
                                        static_cast<uint64_t>(pool.evictable_lru.size());
             if (accounted != static_cast<uint64_t>(pool.capacity)) return false;
             sum_used += pool.used;
@@ -677,7 +706,7 @@ private:
     struct TierPool {
         uint32_t capacity = 0;
         uint32_t used = 0;
-        std::vector<uint32_t> uncached_free;
+        ext_sched::ApcThreeTierFreeQueue free_queue;
         std::list<uint32_t> evictable_lru;
     };
 
@@ -777,7 +806,6 @@ private:
             TierPool& pool = tiers_[t];
             pool.capacity = caps[t];
             pool.used = 0;
-            pool.uncached_free.reserve(caps[t]);
             const auto tier = static_cast<PagedKvTier>(t);
             for (uint32_t local = caps[t]; local > 0; --local) {
                 const uint32_t local_idx = local - 1;
@@ -785,7 +813,7 @@ private:
                 BlockSlot& slot = blocks_[gid];
                 slot.meta = PagedKvBlockMeta{gid, local_idx, tier, 0, 0, 0, false};
                 slot.in_evictable_lru = false;
-                pool.uncached_free.push_back(gid);
+                pool.free_queue.push_uncached(gid);
             }
             next_global_id += caps[t];
         }
@@ -821,9 +849,7 @@ private:
     uint32_t acquire_block_from_tier(size_t tier_idx) noexcept {
         TierPool& pool = tiers_[tier_idx];
         uint32_t bid = kPagedKvInvalidBlockId;
-        if (!pool.uncached_free.empty()) {
-            bid = pool.uncached_free.back();
-            pool.uncached_free.pop_back();
+        if (pool.free_queue.pop_one(bid)) {
         } else if (!pool.evictable_lru.empty()) {
             bid = pool.evictable_lru.front();
             pool.evictable_lru.pop_front();
@@ -879,7 +905,7 @@ private:
             }
         }
         slot.meta.num_filled_tokens = 0;
-        pool.uncached_free.push_back(bid);
+        pool.free_queue.push_uncached(bid);
     }
 
     void rollback_acquired_blocks(const std::vector<uint32_t>& acquired) noexcept {
@@ -896,6 +922,8 @@ private:
         if (it != hash_to_block_.end() && it->second == bid) hash_to_block_.erase(it);
         slot.meta.content_hash = 0;
         slot.meta.has_content_hash = false;
+        ++put_fence_.epoch;
+        slot.meta.put_fence = gfx1101::ext_wave4::PutFenceToken{};
     }
 
     PagedKvBlockConfig config_{};
@@ -916,6 +944,7 @@ private:
     uint64_t prefix_cache_hits_ = 0;
     uint64_t prefix_cache_evictions_ = 0;
     uint64_t oom_rollbacks_ = 0;
+    gfx1101::ext_wave4::PutFenceToken put_fence_{1u, 0u};
 };
 
 }  // namespace strata::core

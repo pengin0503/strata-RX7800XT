@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include "../../common/device_math.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -72,9 +73,7 @@ constexpr int D_ROWS = 64;                       // down rows per block: 8 per w
 static_assert((2 * FF) % GU_ROWS == 0 && H % D_ROWS == 0 && H % 32 == 0 && FF % 32 == 0,
               "s2_expert_grouped requires geometry divisible by tile/block sizes");
 
-inline bool is_aligned16(const void* p) {
-    return ((uintptr_t) p & 15u) == 0;
-}
+inline bool is_aligned16(const void* p) { return ::strata::src_common::is_aligned16(p); }
 
 #include "s2_expert_grouped_kernels.cuh"
 

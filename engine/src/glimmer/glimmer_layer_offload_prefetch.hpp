@@ -150,7 +150,9 @@ struct DispatchPlan {
           : 0.0;
   const uint32_t k_hidden_dma = static_cast<uint32_t>(clamped_ratio);
 
-  uint32_t k_dma = 0;
+  // Wave s11p64: even during decode (batch_m < 8), hide up to k_hidden_dma overflow
+  // layers behind resident GPU compute using pinned DDR5 async H2D prefetch.
+  uint32_t k_dma = k_hidden_dma;
   if (batch_m >= 8U) {
     const double t_all_dma =
         std::max(static_cast<double>(GlimmerConfig::kNumLayers) * t_gpu,

@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include "strata/platform/host_helpers.hpp"
 #include <cstring>
 #include <string>
 
@@ -66,11 +67,15 @@ inline const char* env_get(const char* n) { return std::getenv(n); }
 /// new name first, then the old (5060 Ti hand-over) alias
 inline const char* env2(const char* n, const char* old_name) { const char* e = std::getenv(n); return (e && *e) ? e : std::getenv(old_name); }
 
+// Wave s11p68: delegate to strata::platform::parse_env_int (eliminates unsafe std::atoi).
 inline int env_int(const char* name, const char* alias, int def, int lo, int hi) {
     const char* e = std::getenv(name);
-    if ((!e || !*e) && alias) e = std::getenv(alias);
-    if (!e || !*e) return def;
-    return std::max(lo, std::min(hi, std::atoi(e)));
+    if (e && *e) return std::max(lo, std::min(hi, ::strata::platform::parse_env_int(name, def)));
+    if (alias) {
+        const char* a = std::getenv(alias);
+        if (a && *a) return std::max(lo, std::min(hi, ::strata::platform::parse_env_int(alias, def)));
+    }
+    return def;
 }
 inline float env_f32(const char* name, const char* alias, float def, float lo, float hi) {
     const char* e = std::getenv(name);

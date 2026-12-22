@@ -35,6 +35,12 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#if __has_include("strata/core/external_wave2_adapt.hpp")
+#include "strata/core/external_wave2_adapt.hpp"
+#define STRATA_GLIMMER_PREFILL_HAS_EXT_WAVE2 1
+#else
+#define STRATA_GLIMMER_PREFILL_HAS_EXT_WAVE2 0
+#endif
 
 namespace strata::glimmer::chunked {
 
@@ -476,7 +482,19 @@ class ChunkedPrefillScheduler {
         }
 
         const uint32_t max_take = std::min(cfg_.chunk_size, budget_left);
-        const uint32_t take = static_cast<uint32_t>(std::min<size_t>(rem, max_take));
+        uint32_t take = static_cast<uint32_t>(std::min<size_t>(rem, max_take));
+#if STRATA_GLIMMER_PREFILL_HAS_EXT_WAVE2
+        if (rem > max_take && max_take >= 16U) {
+          take = strata::core::ext_wave2::splitfuse_equal_chunk_tokens(
+              static_cast<uint32_t>(rem), max_take, 16U);
+        }
+        if (req.next_offset == req.prefix_cached_tokens && req.prefix_cached_tokens > 0U) {
+          take = strata::core::ext_wave2::reuse_adjusted_compute(
+              take, static_cast<uint32_t>(req.prefix_cached_tokens),
+              static_cast<uint32_t>(req.total_prompt_tokens), true);
+          if (take == 0U) take = static_cast<uint32_t>(std::min<size_t>(rem, max_take));
+        }
+#endif
 
         PrefillSlice slice{};
         slice.seq_id = sid;

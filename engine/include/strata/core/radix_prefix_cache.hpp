@@ -4,8 +4,13 @@
 
 #include "sota_common_primitives.hpp"
 #include "strata/common/radix_cache_core.hpp"
+#include "strata/core/external_runtime_sched_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -51,10 +56,12 @@ struct RadixPrefixCacheConfig {
     std::size_t vram_block_capacity = 4096u;
     std::size_t ram_block_capacity = 16384u;
     bool respect_env_toggle = false;
+    std::uint32_t prefix_chunk_tokens = 64u;  // Wave s11p74: incremental chunk prefix granularity
+    std::uint64_t prefetch_cooldown_us = 250000u;
 
     static RadixPrefixCacheConfig from_env(
         std::size_t vram_cap = 4096u, std::size_t ram_cap = 16384u) noexcept {
-        return RadixPrefixCacheConfig{vram_cap, ram_cap, true};
+        return RadixPrefixCacheConfig{vram_cap, ram_cap, true, 64u, 250000u};
     }
 };
 
@@ -71,6 +78,9 @@ struct RadixMatchResult {
     std::size_t vram_matched_tokens = 0u;
     std::size_t ram_matched_tokens = 0u;
     NodeId last_node_id = kRootNodeId;
+    ::strata::gfx1101::ext_wave3::ChunkPrefixState chunk_prefix{};
+    ::strata::gfx1101::ext_wave3::ContiguousHitBitmap hit_bitmap{};
+    int leading_hit_chunks = 0;
     std::vector<BlockId> kv_blocks;
     std::vector<BlockId> vram_blocks;
     std::vector<BlockId> ram_blocks;
@@ -128,6 +138,11 @@ public:
         ram_used_blocks_ = 0u;
         next_node_id_ = kRootNodeId + 1u;
         access_tick_ = 0u;
+        ++put_fence_.epoch;
+        put_fence_.generation = 0u;
+        cms_table_.fill(0u);
+        cms_ops_ = 0u;
+        last_prefetch_us_ = 0u;
         init_root();
     }
 
@@ -157,6 +172,8 @@ public:
             auto& child = nodes_.at(child_id);
             const std::size_t lcp = common_prefix_len(tokens.subspan(pos), child.edge_tokens);
             child.last_access_tick = next_tick();
+            child.slru.record_hit();
+            cms_record(child_id);
 
             if (lcp == child.edge_tokens.size()) {
                 pos += lcp;
@@ -240,6 +257,9 @@ public:
         leaf.kv_blocks.assign(kv_blocks.begin() + static_cast<std::ptrdiff_t>(pos), kv_blocks.end());
         leaf.tier = actual_tier;
         leaf.last_access_tick = next_tick();
+        ++put_fence_.generation;
+        leaf.put_fence = put_fence_;
+        cms_record(new_id);
 
         const TokenId first_tok = leaf.edge_tokens.front();
         nodes_.emplace(new_id, std::move(leaf));
@@ -280,6 +300,8 @@ public:
             auto& child = nodes_.at(child_id);
             const std::size_t lcp = common_prefix_len(tokens.subspan(pos), child.edge_tokens);
             child.last_access_tick = next_tick();
+            child.slru.record_hit();
+            cms_record(child_id);
 
             const auto blk_end = child.kv_blocks.begin() + static_cast<std::ptrdiff_t>(lcp);
             res.kv_blocks.insert(res.kv_blocks.end(), child.kv_blocks.begin(), blk_end);
@@ -311,12 +333,39 @@ public:
             telemetry_.ram_tokens_reused += res.ram_matched_tokens;
             telemetry_.prefix_tokens_reused += res.matched_tokens;
             if (auto_promote_to_vram && res.ram_matched_tokens > 0u &&
-                res.last_node_id != kRootNodeId && res.last_node_id != kInvalidNodeId) {
+                res.last_node_id != kRootNodeId && res.last_node_id != kInvalidNodeId &&
+                !gfx1101::ext_wave4::prefetch_in_cooldown(
+                    access_tick_, last_prefetch_us_, config_.prefetch_cooldown_us)) {
+                last_prefetch_us_ = access_tick_;
                 (void)promote_to_vram(res.last_node_id);
             }
         } else {
             ++telemetry_.total_misses;
         }
+        // Wave s11p74: populate incremental ChunkPrefixState & ContiguousHitBitmap (bounded c < 64)
+        const std::uint32_t chunk_sz = std::max<std::uint32_t>(config_.prefix_chunk_tokens, 1u);
+        const std::size_t full_chunks = res.matched_tokens / chunk_sz;
+        const std::size_t tail_tokens = res.matched_tokens % chunk_sz;
+        std::uint64_t running_h = 0x9E3779B97F4A7C15ULL;
+        const std::size_t capped_chunks = std::min<std::size_t>(full_chunks, 64u);
+        for (std::size_t c = 0u; c < capped_chunks; ++c) {
+            const std::size_t base = c * chunk_sz;
+            for (std::size_t k = 0u; k < chunk_sz && (base + k) < tokens.size(); ++k) {
+                running_h = strata::common::splitmix64_mix(
+                    running_h ^ static_cast<std::uint64_t>(tokens[base + k]));
+            }
+            res.chunk_prefix.push_full_chunk(running_h);
+            res.hit_bitmap.bits |= (1ULL << c);
+        }
+        if (tail_tokens > 0u) {
+            const std::size_t base = full_chunks * chunk_sz;
+            for (std::size_t k = 0u; k < tail_tokens && (base + k) < tokens.size(); ++k) {
+                running_h = strata::common::splitmix64_mix(
+                    running_h ^ static_cast<std::uint64_t>(tokens[base + k]));
+            }
+            res.chunk_prefix.set_partial_tail(running_h, static_cast<std::uint32_t>(tail_tokens));
+        }
+        res.leading_hit_chunks = res.hit_bitmap.leading_contiguous_hits();
         return res;
     }
 
@@ -451,6 +500,9 @@ private:
         std::uint32_t self_pin_count = 0u;
         std::uint32_t subtree_pin_count = 0u;
         std::uint64_t last_access_tick = 0u;
+        ext_sched::SlruEntry slru{};
+        std::size_t branch_high_water = 0u;
+        gfx1101::ext_wave4::PutFenceToken put_fence{};
         std::map<TokenId, NodeId> children;
     };
 
@@ -518,6 +570,8 @@ private:
         mid.tier = child.tier;
         mid.subtree_pin_count = child.subtree_pin_count;
         mid.last_access_tick = child.last_access_tick;
+        mid.slru = child.slru;
+        mid.branch_high_water = std::max<std::size_t>(child.branch_high_water, 1u);
         mid.children.emplace(suffix_first_tok, child_id);
 
         child.edge_tokens.erase(child.edge_tokens.begin(), child.edge_tokens.begin() + off);
@@ -564,14 +618,30 @@ private:
 
     template <typename EligiblePred>
     [[nodiscard]] NodeId select_lru_victim(EligiblePred&& eligible) const noexcept {
+        // Wave s11p72: S3-FIFO / SLRU scan-resistant victim selection (probationary before protected).
         NodeId victim_id = kInvalidNodeId;
+        bool victim_is_protected = true;
+        float victim_keep_score = std::numeric_limits<float>::infinity();
         std::uint64_t best_tick = (std::numeric_limits<std::uint64_t>::max)();
         for (const auto& kv : nodes_) {
             const Node& n = kv.second;
             if (!eligible(n)) continue;
-            if (victim_id == kInvalidNodeId || n.last_access_tick < best_tick ||
-                (n.last_access_tick == best_tick && n.id < victim_id)) {
+            const bool is_prot = (n.slru.segment == ext_sched::SlruSegment::kProtected);
+            const auto w4_tier = (n.tier == CacheTier::Vram)
+                                     ? gfx1101::ext_wave4::KvTierKind::kVram
+                                     : gfx1101::ext_wave4::KvTierKind::kPinnedRam;
+            const float keep_score = gfx1101::ext_wave4::prefix_eviction_keep_score(
+                w4_tier, static_cast<float>(cms_estimate(n.id)));
+            const bool better_tier = (!is_prot && victim_is_protected);
+            const bool same_tier = (is_prot == victim_is_protected);
+            if (victim_id == kInvalidNodeId || better_tier ||
+                (same_tier && (keep_score < victim_keep_score ||
+                               (keep_score == victim_keep_score &&
+                                (n.last_access_tick < best_tick ||
+                                 (n.last_access_tick == best_tick && n.id < victim_id)))))) {
                 victim_id = n.id;
+                victim_is_protected = is_prot;
+                victim_keep_score = keep_score;
                 best_tick = n.last_access_tick;
             }
         }
@@ -656,6 +726,39 @@ private:
     std::size_t ram_used_blocks_ = 0u;
     NodeId next_node_id_ = kRootNodeId + 1u;
     std::uint64_t access_tick_ = 0u;
+    static constexpr std::uint32_t kCmsRows = 4u;
+    static constexpr std::uint32_t kCmsWidth = 256u;
+    static constexpr std::uint32_t kCmsWidthMask = kCmsWidth - 1u;
+    std::array<std::uint8_t, kCmsRows * kCmsWidth> cms_table_{};
+    std::uint64_t cms_ops_ = 0u;
+    std::uint64_t last_prefetch_us_ = 0u;
+    gfx1101::ext_wave4::PutFenceToken put_fence_{1u, 0u};
+
+    void cms_record(NodeId id) noexcept {
+        for (std::uint32_t r = 0u; r < kCmsRows; ++r) {
+            const std::uint32_t idx = r * kCmsWidth + gfx1101::ext_wave4::cms_row_hash(id, r, kCmsWidthMask);
+            if (cms_table_[idx] < 255u) ++cms_table_[idx];
+        }
+        if ((++cms_ops_ & 0xFFFu) == 0u) cms_decay();
+    }
+
+    [[nodiscard]] std::uint8_t cms_estimate(NodeId id) const noexcept {
+        std::uint8_t mn = 255u;
+        for (std::uint32_t r = 0u; r < kCmsRows; ++r) {
+            const std::uint32_t idx = r * kCmsWidth + gfx1101::ext_wave4::cms_row_hash(id, r, kCmsWidthMask);
+            if (cms_table_[idx] < mn) mn = cms_table_[idx];
+        }
+        return mn;
+    }
+
+    void cms_decay() noexcept {
+        for (std::size_t i = 0u; i < cms_table_.size(); i += 8u) {
+            std::uint64_t packed = 0u;
+            std::memcpy(&packed, &cms_table_[i], sizeof(packed));
+            packed = gfx1101::ext_wave4::cms_swar_halve_u8x8(packed);
+            std::memcpy(&cms_table_[i], &packed, sizeof(packed));
+        }
+    }
 };
 
 }  // namespace strata::core

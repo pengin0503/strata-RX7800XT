@@ -21,6 +21,7 @@
 #include <sstream>
 #include <cstdio>
 #include <cstdlib>
+#include "strata/platform/host_helpers.hpp"
 #include <cstring>
 #include <string>
 #include <vector>
@@ -456,8 +457,8 @@ static void sync_cards() {
     }
 }
 static int env_ctx(int need) {
-    const char* c = std::getenv("FNX_MAX_CTX");
-    return std::max(c ? static_cast<int>(std::strtol(c, nullptr, 10)) : 0, need);
+    // Wave s11p68: delegate to strata::platform::parse_env_int (rejects invalid garbage safely).
+    return std::max(::strata::platform::parse_env_int("FNX_MAX_CTX", 0), need);
 }
 static int lab_check(fnx::Model& m, int argc, char** argv) {
     const std::string mode = argv[2];

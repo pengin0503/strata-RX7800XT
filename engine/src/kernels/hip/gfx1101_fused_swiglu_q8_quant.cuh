@@ -51,6 +51,10 @@
 #define STRATA_SWIGLU_Q8_HAS_CANONICAL_DPP 0
 #endif
 
+#if __has_include("strata/gfx1101/rdna3_external_kernels_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_kernels_adapt.hpp"
+#endif
+
 namespace strata::gfx1101::swiglu_q8 {
 
 // ============================================================================
@@ -241,6 +245,17 @@ template <InputDType Dtype>
 
 [[nodiscard]] STRATA_SWIGLU_Q8_HD float swiglu_f32(float gate, float up) noexcept {
     return sanitize_f32(silu_f32(gate) * sanitize_f32(up));
+}
+
+[[nodiscard]] STRATA_SWIGLU_Q8_HD float swiglu_clamped_f32(float gate, float up, float limit) noexcept {
+#if !defined(__HIP_DEVICE_COMPILE__) && __has_include("strata/gfx1101/rdna3_external_kernels_adapt.hpp")
+    return sanitize_f32(strata::gfx1101::ext_kernels::clamped_swiglu_f32(
+        sanitize_f32(gate), sanitize_f32(up), limit));
+#else
+    const float g_clamped = (gate > limit) ? limit : gate;
+    const float u_clamped = (up < -limit) ? -limit : ((up > limit) ? limit : up);
+    return sanitize_f32(silu_f32(g_clamped) * u_clamped);
+#endif
 }
 
 // ============================================================================

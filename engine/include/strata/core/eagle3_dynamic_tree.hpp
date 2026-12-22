@@ -13,6 +13,7 @@
 #include <limits>
 #include <utility>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -625,6 +626,29 @@ inline TreeVerifyResult verify_tree_lossless(
     std::uint64_t seed) {
     Eagle3TreeRng rng(seed);
     return verify_tree_lossless(tree, topology, target_probs, rng);
+}
+
+
+// Wave s11p76: EAGLE-3 multi-CTA verify, post-verify presize & in-place shift barrier helpers.
+[[nodiscard]] constexpr ::strata::gfx1101::ext_wave5::MultiCtaVerifyConfig
+eagle3_multi_cta_verify_config(
+    std::uint32_t batch_size,
+    std::uint32_t draft_tokens,
+    std::uint32_t vocab_size,
+    std::uint32_t tree_threads = ::strata::gfx1101::ext_wave5::MultiCtaVerifyConfig::kRdna3TreeThreads) noexcept {
+    return ::strata::gfx1101::ext_wave5::MultiCtaVerifyConfig::compute(
+        batch_size, draft_tokens, vocab_size, tree_threads);
+}
+
+[[nodiscard]] constexpr std::uint64_t eagle3_post_verify_presize_bytes(
+    const ::strata::gfx1101::ext_wave5::PostVerifyPresizeInput& in) noexcept {
+    return ::strata::gfx1101::ext_wave5::post_verify_pool_presize_bytes(in);
+}
+
+[[nodiscard]] constexpr bool eagle3_in_place_shift_requires_wg_barrier(
+    std::uint32_t seq_len,
+    std::uint32_t wave_size = ::strata::gfx1101::ext_wave5::kWaveSize) noexcept {
+    return ::strata::gfx1101::ext_wave5::in_place_shift_requires_wg_barrier(seq_len, wave_size);
 }
 
 }  // namespace strata::core

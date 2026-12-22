@@ -39,8 +39,7 @@ _PRESET_ID_RE = re.compile(r"[0-9a-f]{32}")
 _INVALID_NAME_RE = re.compile(r"[\r\n\0]")
 
 
-def _is_finite_num(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+from strata_control.json_helpers import is_finite_number as _is_finite_num
 
 
 class PresetError(ValueError):
@@ -58,28 +57,7 @@ def preset_dir() -> Path:
 
 
 def _atomic(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
-    try:
-        fh = os.fdopen(fd, "wb")
-    except BaseException:
-        os.close(fd)
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    try:
-        with fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        _atomic_mod.replace(tmp, path)
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+    _atomic_mod.write_bytes(path, payload, mkdir=True, fsync=True, prefix=f".{path.name}-")
 
 
 def _write_json(path: Path, obj: Any) -> None:

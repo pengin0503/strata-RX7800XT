@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -457,5 +458,24 @@ public:
 private:
     MallCacheProfile profile_;
 };
+
+
+// Wave s11p76: Bounds-checked Navi 32 MALL grouped-tile coordinate mapper.
+[[nodiscard]] inline constexpr WorkgroupTileCoord swizzle_workgroup_tile_wave5_grouped(
+    std::uint64_t linear_wg_id,
+    std::uint32_t grid_m,
+    std::uint32_t grid_n,
+    std::uint32_t group_m = ::strata::gfx1101::ext_wave5::kDefaultWGMNavi32) noexcept {
+    if (grid_m == 0u || grid_n == 0u) return {0u, 0u, false};
+    const std::uint64_t total_tiles =
+        static_cast<std::uint64_t>(grid_m) * static_cast<std::uint64_t>(grid_n);
+    if (linear_wg_id >= total_tiles || linear_wg_id > 0xFFFFFFFFULL) {
+        return {0u, 0u, false};
+    }
+    const std::uint32_t eff_group = (group_m == 0u) ? 1u : group_m;
+    const auto c = ::strata::gfx1101::ext_wave5::map_block_to_tile_grouped(
+        static_cast<std::uint32_t>(linear_wg_id), grid_m, grid_n, 1u, 1u, eff_group);
+    return {c.row, c.col, true};
+}
 
 }  // namespace strata::core

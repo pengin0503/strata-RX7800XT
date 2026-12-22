@@ -642,6 +642,7 @@ class GlimmerVisionPipeline {
     }
 
     if (active_mode_ == vision::VisionMode::kGpu && preferred_gpu_backend != nullptr) {
+      (void)ensure_loaded_for_image_turn(preferred_gpu_backend, err);
       if (preferred_gpu_backend->encode_and_project(prep, cfg_, out, stats_, err)) {
         return VisionPipelineStatus::kOk;
       }
@@ -665,6 +666,34 @@ class GlimmerVisionPipeline {
       evicted_bytes_last_ = freed;
       ++dynamic_evict_count_;
       return freed;
+    }
+    return 0ULL;
+  }
+
+  // Wave s11p64: W10 VRAM reserve curve threshold trigger for Vision RAM loan.
+  // Reserve curve = clamp(total_vram / 16, 128 MiB, 512 MiB).
+  [[nodiscard]] static constexpr uint64_t w10_vram_reserve_bytes(
+      uint64_t total_vram_bytes) noexcept {
+    constexpr uint64_t kMinReserve = 128ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMaxReserve = 512ULL * 1024ULL * 1024ULL;
+    const uint64_t curve = total_vram_bytes / 16ULL;
+    return (curve < kMinReserve) ? kMinReserve : ((curve > kMaxReserve) ? kMaxReserve : curve);
+  }
+
+  [[nodiscard]] uint64_t evict_if_idle_or_low_vram(IVisionEncoderBackend* gpu_backend,
+                                                   uint64_t free_vram_bytes,
+                                                   uint64_t total_vram_bytes,
+                                                   std::string* err = nullptr) noexcept {
+    if (gpu_backend == nullptr || !gpu_backend->is_gpu_resident()) return 0ULL;
+    if (vision_dynamic_offload_enabled() ||
+        free_vram_bytes < w10_vram_reserve_bytes(total_vram_bytes)) {
+      const uint64_t freed = gpu_backend->resident_vram_bytes();
+      if (gpu_backend->evict_to_host_ram(err)) {
+        evicted_to_ram_ = true;
+        evicted_bytes_last_ = freed;
+        ++dynamic_evict_count_;
+        return freed;
+      }
     }
     return 0ULL;
   }

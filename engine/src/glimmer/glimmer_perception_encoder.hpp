@@ -28,7 +28,9 @@ inline constexpr uint32_t kSpatialMergeSize = 2; // 2x2 pixel-shuffle
 inline constexpr uint32_t kMaxImageTokens = 4096;
 inline constexpr uint32_t kMaxVideoFrames = 600;
 inline constexpr uint64_t kOfficialMmprojQ4Bytes = 1664299827ULL; // 1.55 GiB Q4_K_M
-inline constexpr uint64_t kMinFreeVramForGpuVision = 4500000000ULL;
+// Wave s11p62: mmproj Q4_K_M (1.55 GiB) + 512 MiB activation/guardband (~2.05 GiB) so valid
+// full-GPU GSQ-RCO plans with ~1-2 GiB margin after mmproj are not spuriously downgraded to CPU.
+inline constexpr uint64_t kMinFreeVramForGpuVision = kOfficialMmprojQ4Bytes + 512ULL * 1024ULL * 1024ULL;
 
 enum class VisionMode : uint8_t {
   kDisabled = 0,   // --vision off / --no-vision: zero VRAM/RAM cost

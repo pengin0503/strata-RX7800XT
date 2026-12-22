@@ -29,6 +29,16 @@
 #include <limits>
 #include <span>
 #include <string_view>
+#include <vector>
+#if defined(__has_include)
+#if __has_include("strata/gfx1101/rdna3_external_wave3_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#else
+#include "../../include/strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#endif
+#else
+#include "../../include/strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#endif
 
 namespace strata::glimmer::adaptive_tree {
 
@@ -233,6 +243,61 @@ emit_parent_array(TreeTopologyPreset preset) noexcept {
   return true;
 }
 
+// Wave s11p74: ancestor-closed tree pruning wrapping ext_wave3::trim_ancestor_closed.
+// Always preserves root 0 and remaps parent indices into a compact topological parent[16].
+[[nodiscard]] inline uint32_t prune_parent_array_ancestor_closed(
+    std::array<int32_t, TreeTopologyShape::kMaxWmmaNodes>& parent,
+    uint32_t node_count,
+    std::span<const float> node_scores,
+    uint32_t max_keep) noexcept {
+  const uint32_t n = std::min<uint32_t>(node_count, TreeTopologyShape::kMaxWmmaNodes);
+  if (n <= 1U || max_keep <= 1U) {
+    parent.fill(tree_spec::SpecTokenTree::kNoParent);
+    return n > 0U ? 1U : 0U;
+  }
+  const uint32_t k = std::min<uint32_t>(max_keep, n);
+  std::vector<int32_t> pvec(parent.begin(), parent.begin() + static_cast<std::ptrdiff_t>(n));
+  // Select top-k nodes by score (always including root 0) to form keep_mask, then close ancestors.
+  std::vector<uint32_t> order(n);
+  for (uint32_t i = 0U; i < n; ++i) order[i] = i;
+  std::stable_sort(order.begin() + 1, order.end(), [&](uint32_t a, uint32_t b) {
+    const float sa = (a < node_scores.size() && std::isfinite(node_scores[a])) ? node_scores[a] : 0.0f;
+    const float sb = (b < node_scores.size() && std::isfinite(node_scores[b])) ? node_scores[b] : 0.0f;
+    return sa > sb;
+  });
+  std::vector<uint8_t> keep_mask(n, 0U);
+  keep_mask[0] = 1U;
+  for (uint32_t idx = 1U; idx < k; ++idx) {
+    int32_t cur = static_cast<int32_t>(order[idx]);
+    while (cur >= 0 && static_cast<uint32_t>(cur) < n && keep_mask[static_cast<size_t>(cur)] == 0U) {
+      keep_mask[static_cast<size_t>(cur)] = 1U;
+      cur = pvec[static_cast<size_t>(cur)];
+    }
+  }
+  const auto kept = ::strata::gfx1101::ext_wave3::trim_ancestor_closed(pvec, keep_mask, k);
+  std::array<int32_t, TreeTopologyShape::kMaxWmmaNodes> remap{};
+  remap.fill(tree_spec::SpecTokenTree::kNoParent);
+  std::array<int32_t, TreeTopologyShape::kMaxWmmaNodes> out{};
+  out.fill(tree_spec::SpecTokenTree::kNoParent);
+  uint32_t out_n = 0U;
+  for (int32_t old_idx : kept) {
+    if (old_idx < 0 || static_cast<uint32_t>(old_idx) >= n) continue;
+    if (out_n >= TreeTopologyShape::kMaxWmmaNodes) break;
+    remap[static_cast<size_t>(old_idx)] = static_cast<int32_t>(out_n);
+    const int32_t old_p = parent[static_cast<size_t>(old_idx)];
+    out[out_n] = (old_p >= 0 && static_cast<uint32_t>(old_p) < n)
+                     ? remap[static_cast<size_t>(old_p)]
+                     : tree_spec::SpecTokenTree::kNoParent;
+    ++out_n;
+  }
+  if (out_n == 0U) {
+    out[0] = tree_spec::SpecTokenTree::kNoParent;
+    out_n = 1U;
+  }
+  parent = out;
+  return out_n;
+}
+
 // Helper: constructs a SpecTokenTree directly from a preset and draft tokens.
 [[nodiscard]] inline tree_spec::SpecTokenTree build_spec_tree_from_preset(
     TreeTopologyPreset preset,
@@ -276,6 +341,9 @@ struct AdaptiveControllerConfig {
   // Wave s11p53: opt-in Specter Cost-Model K* depth controller (default OFF)
   bool enable_specter_cost_model = specter_cost::kDefaultEnableSpecterCostModel;
   int32_t specter_max_depth = specter_cost::kMaxDraftDepth;
+  // Wave s11p74: default-ON IRLS online slope telemetry & ancestor-closed trim
+  bool enable_tree_irls_bank = true;
+  bool enable_ancestor_closed_trim = true;
 };
 
 struct TopologyDecision {
@@ -375,7 +443,14 @@ class AdaptiveTreeTopologyController {
                     (1.0f - cfg_.ema_alpha_accept) * ema_accept_;
     }
     ema_accept_ = std::clamp(ema_accept_, 0.0f, 1.0f);
+    if (cfg_.enable_tree_irls_bank) {
+      irls_bank_.update_sample(ema_accept_, clamped, 1.0f);
+    }
     ++update_count_;
+  }
+
+  [[nodiscard]] const ::strata::gfx1101::ext_wave3::TreeIrlsBank& irls_bank() const noexcept {
+    return irls_bank_;
   }
 
   // Updates EMA acceptance rate from accepted vs drafted token counts.
@@ -648,6 +723,7 @@ class AdaptiveTreeTopologyController {
   bool has_accept_sample_ = false;
   bool has_entropy_sample_ = false;
   specter_cost::SpecterCostModel specter_model_{};
+  ::strata::gfx1101::ext_wave3::TreeIrlsBank irls_bank_{};
 };
 
 }  // namespace strata::glimmer::adaptive_tree

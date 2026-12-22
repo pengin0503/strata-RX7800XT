@@ -933,7 +933,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     profiles_to_run: List[str] = (
-        ["s11p41", "s11p42", "s11p43", "s11p44", "s11p45", "s11p46", "s11p47", "s11p48", "s11p49", "s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58"] if args.profile == "all" else [args.profile]
+        list(PROFILE_CANDIDATE_ENV.keys()) if args.profile == "all" else [args.profile]
     )
     repo_root = Path(__file__).resolve().parent.parent
 

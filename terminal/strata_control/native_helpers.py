@@ -84,8 +84,7 @@ def _strict_object(pairs):
     return out
 
 
-def _no_constants(name):
-    raise ValueError(f"{name} is not JSON")
+from strata_control.json_helpers import reject_json_constant as _no_constants
 
 
 def parse(text: str) -> dict:

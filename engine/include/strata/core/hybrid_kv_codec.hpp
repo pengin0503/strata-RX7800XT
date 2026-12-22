@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdlib>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -22,6 +23,29 @@ static_assert((kHybridFormatBase & (kHybridFormatRotBit | kHybridFormatQ4Bit | k
 
 constexpr int hybrid_snapshot_format(bool rotated, bool tq4) {
     return kHybridFormatBase | (rotated ? kHybridFormatRotBit : 0) | (tq4 ? kHybridFormatTq4Bit : kHybridFormatQ4Bit);
+}
+
+
+// Wave s11p76: Hybrid K8V4 / V-TQ4 midpoint & 4-bit LMQ cubic companding helpers.
+inline constexpr float kHybridKvInvSqrt32 = ::strata::gfx1101::ext_wave5::kInvSqrt32;
+inline constexpr float kHybridKvLmqDefaultA = ::strata::gfx1101::ext_wave5::kLmqDefaultA;
+
+[[nodiscard]] constexpr int hybrid_kv_midpoint_quant_w5(float x_norm, int bits) noexcept {
+    return ::strata::gfx1101::ext_wave5::kv_midpoint_quant(x_norm, bits);
+}
+
+[[nodiscard]] inline int hybrid_v_tq4_lmq_encode_w5(
+    float x_norm,
+    float a = kHybridKvLmqDefaultA) noexcept {
+    const ::strata::gfx1101::ext_wave5::LmqCubic<4> codec(a);
+    return codec.encode(x_norm);
+}
+
+[[nodiscard]] constexpr float hybrid_v_tq4_lmq_decode_w5(
+    int q,
+    float a = kHybridKvLmqDefaultA) noexcept {
+    const ::strata::gfx1101::ext_wave5::LmqCubic<4> codec(a);
+    return codec.decode(q);
 }
 
 } // namespace strata::core

@@ -21,6 +21,7 @@
 
 #include "strata/core/defaults_026.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
 
 namespace strata::core {
 
@@ -56,8 +57,13 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_Q8_PACKED", "1"},
         {"STRATA_Q6_PACKED", "1"},
         {"STRATA_MMVF_ROWS", "1"},
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
+        // Disabled in HIP Qwen4 (q4_lite) build (ported from upstream v0.2.38 642d27b6): +17-29% decode without it.
         {"STRATA_ATTN_LANECELL", "1"},
+#endif
         {"STRATA_ATTN_MERGE_V2", "1"},
+        {"STRATA_ATTN_V3", "1"},
+        {"STRATA_SELECT_LONG", "1"},
         {"STRATA_EXPERT_V2", "1"},
         {"STRATA_EXPERT_V2K", "1"},
         {"STRATA_EXPDEC", "1"},
@@ -121,6 +127,7 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_wmma_env(
         {"STRATA_PA_FAST", "1"},
         {"STRATA_SELECT_WMMA", "1"},
         {"STRATA_PF_GEMM", "1"},
+        {"STRATA_PF_HCDOWN", "1"},
         {"STRATA_HC_UPMIX", "1"},
         {"STRATA_PF_FUSED", "1"},
         {"STRATA_PF_F16", "2"},
@@ -160,6 +167,21 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_parallel_
     return gfx11_discrete_parallel_env(gcn_arch, batch_slots, strata::qwen_defaults_026());
 }
 
+/// Cost-aware MTP window (STRATA_SPEC_COST) for discrete RDNA3 in HIP Qwen4 (q4_lite) builds (ported from upstream v0.2.38 642d27b6).
+inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_spec_env(const char* gcn_arch, bool defaults026) {
+    std::vector<std::pair<std::string, std::string>> t;
+    if (!strata::kernels::gfx_arch_is_discrete_rdna3(gcn_arch)) return t;
+    if (gfx11_defaults_disabled(defaults026)) return t;
+#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
+    t.push_back({"STRATA_SPEC_COST", "1"});
+#endif
+    return t;
+}
+
+inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_spec_env(const char* gcn_arch) {
+    return gfx11_discrete_spec_env(gcn_arch, strata::qwen_defaults_026());
+}
+
 /// Single-GPU CPU prefill share default on discrete RDNA3 (up to share_rules::default_share_limit = 3,072 tokens).
 inline bool gfx11_prefill_share_default(const char* gcn_arch, bool defaults026) noexcept {
     if (!strata::kernels::gfx_arch_is_discrete_rdna3(gcn_arch)) return false;
@@ -177,6 +199,32 @@ inline int64_t gfx11_chunk_ceiling(const char* env, bool defaults026 = false) no
     if (std::strcmp(env, "16") == 0) return 16384;
     if (env[0] == '0' && env[1] == '\0') return 0;
     return 32768;
+}
+
+static_assert(::strata::gfx1101::ext_wave4::kWaveSize == 32u, "gfx1101 must be Wave32");
+static_assert(::strata::gfx1101::ext_wave4::kNumCUs == 60u, "RX 7800 XT must be 60 CUs");
+static_assert(::strata::gfx1101::ext_wave4::kLdsBytesPerCU == 64u * 1024u, "gfx1101 LDS must be 64 KiB/CU");
+static_assert(::strata::gfx1101::ext_wave4::kMallBytes == 64ull * 1024ull * 1024ull, "RX 7800 XT MALL must be 64 MiB");
+
+/// Wave s11p75 (Wave 4 Track 7): default-ON discrete RDNA3 MM policy & split-K query.
+[[nodiscard]] inline ::strata::gfx1101::ext_wave4::Rdna3MmPolicy gfx11_mm_policy_default(
+    const char* gcn_arch, uint32_t batch_n, uint32_t n_interleaved = 1u,
+    bool defaults026 = false) noexcept {
+    if (!strata::kernels::gfx_arch_is_discrete_rdna3(gcn_arch) || gfx11_defaults_disabled(defaults026)) {
+        return ::strata::gfx1101::ext_wave4::Rdna3MmPolicy{1u, n_interleaved, false, false};
+    }
+    return ::strata::gfx1101::ext_wave4::select_rdna3_mm_policy(batch_n, n_interleaved);
+}
+
+[[nodiscard]] inline uint32_t gfx11_split_k_default(
+    const char* gcn_arch, uint32_t out_tiles_mn, uint32_t k_blocks,
+    uint32_t target_waves_per_cu = 2u, uint32_t max_split_k = 8u,
+    bool defaults026 = false) noexcept {
+    if (!strata::kernels::gfx_arch_is_discrete_rdna3(gcn_arch) || gfx11_defaults_disabled(defaults026)) {
+        return 1u;
+    }
+    return ::strata::gfx1101::ext_wave4::compute_rdna3_split_k(
+        out_tiles_mn, k_blocks, target_waves_per_cu, max_split_k);
 }
 
 }  // namespace strata::core

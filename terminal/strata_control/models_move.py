@@ -299,25 +299,7 @@ def _read_state(new: Path) -> dict:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    tmp = Path(tmp_name)
-    fd_owned = True
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            fd_owned = False
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        atomic.replace(tmp, path)
-    except BaseException:
-        if fd_owned:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        _quiet_remove(tmp)
-        raise
+    atomic.write_text(path, text, mkdir=True, fsync=True)
 
 
 def _write_state(new: Path, **fields) -> None:

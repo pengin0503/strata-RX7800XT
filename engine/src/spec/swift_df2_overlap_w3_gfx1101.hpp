@@ -121,8 +121,13 @@ wait_flag_backoff_w3_kernel(const volatile uint32_t* flag,
 #else
     uint32_t iter = 0u;
     constexpr uint32_t kLinuxMaxPollIters = 1u << 24;
+#if defined(__HIP_PLATFORM_AMD__)
+    while (static_cast<int32_t>(__hip_atomic_load(
+               const_cast<uint32_t*>(flag), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - value) < 0) {
+#else
     while (static_cast<int32_t>(__atomic_load_n(
                const_cast<const uint32_t*>(flag), __ATOMIC_ACQUIRE) - value) < 0) {
+#endif
         w3_sleep_units(sleep_units);
         sleep_units = WaitFlagBackoffPolicy::next_sleep_units(sleep_units, cap);
         if (++iter >= kLinuxMaxPollIters) {
@@ -217,6 +222,7 @@ __device__ __forceinline__ void w32_topk16_shfl_step(float& bv, int32_t& bi, int
 /// Single-pass Wave32 register Top-16 selector directly consuming K in {64, 128, 256}
 /// rescored logits per slot (0 B LDS, 0 B flat scratch, 0 B dynamic alloc).
 /// Exact deterministic tie-breaking by smaller token ID + token-ID deduplication.
+template <int NItems>
 __global__ void __launch_bounds__(32, 1)
 df2_rescore_topk16_fused_w32_kernel(const float* __restrict__ top_scores,
                                     const int32_t* __restrict__ top_ids,
@@ -225,38 +231,31 @@ df2_rescore_topk16_fused_w32_kernel(const float* __restrict__ top_scores,
                                     int top_k) {
     constexpr int kOutK = Df2ScreenTop16FusedPlan::kOutK;
     constexpr int kWave = Df2ScreenTop16FusedPlan::kWaveSize;
-    constexpr int kMaxItems = Df2ScreenTop16FusedPlan::kMaxItemsPerLane;
     constexpr int32_t kInvalidId = 0x7fffffff;
 
     const int slot = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
     const size_t in_base = static_cast<size_t>(slot) * static_cast<size_t>(top_k);
     const size_t out_base = static_cast<size_t>(slot) * static_cast<size_t>(kOutK);
-    const int n_items = top_k / kWave;
 
-    float reg_v[kMaxItems];
-    int32_t reg_i[kMaxItems];
+    float reg_v[NItems];
+    int32_t reg_i[NItems];
 
     #pragma unroll
-    for (int j = 0; j < kMaxItems; ++j) {
-        if (j < n_items) {
-            const int idx = lane + j * kWave;
-            const float s = top_scores[in_base + static_cast<size_t>(idx)];
-            const int32_t id = top_ids[in_base + static_cast<size_t>(idx)];
-            const bool ok = (id >= 0) && !isnan(s) && !isinf(s);
-            reg_v[j] = ok ? s : -INFINITY;
-            reg_i[j] = ok ? id : kInvalidId;
-        } else {
-            reg_v[j] = -INFINITY;
-            reg_i[j] = kInvalidId;
-        }
+    for (int j = 0; j < NItems; ++j) {
+        const int idx = lane + j * kWave;
+        const float s = top_scores[in_base + static_cast<size_t>(idx)];
+        const int32_t id = top_ids[in_base + static_cast<size_t>(idx)];
+        const bool ok = (id >= 0) && !isnan(s) && !isinf(s);
+        reg_v[j] = ok ? s : -INFINITY;
+        reg_i[j] = ok ? id : kInvalidId;
     }
 
     for (int k = 0; k < kOutK; ++k) {
         float bv = -INFINITY;
         int32_t bi = kInvalidId;
         #pragma unroll
-        for (int j = 0; j < kMaxItems; ++j) {
+        for (int j = 0; j < NItems; ++j) {
             if (reg_i[j] != kInvalidId) {
                 if (reg_v[j] > bv || (reg_v[j] == bv && reg_i[j] < bi)) {
                     bv = reg_v[j];
@@ -283,7 +282,7 @@ df2_rescore_topk16_fused_w32_kernel(const float* __restrict__ top_scores,
 #endif
         if (picked != kInvalidId) {
             #pragma unroll
-            for (int j = 0; j < kMaxItems; ++j) {
+            for (int j = 0; j < NItems; ++j) {
                 if (reg_i[j] == picked) {
                     reg_i[j] = kInvalidId;
                     reg_v[j] = -INFINITY;
@@ -422,10 +421,15 @@ inline bool launch_df2_rescore_topk16_fused_w32(const float* top_scores,
     const auto plan = Df2ScreenTop16FusedPlan::make(top_k, m_slots, true);
     if (!plan.valid()) return false;
     auto cs = static_cast<hipStream_t>(stream);
-    df2_rescore_topk16_fused_w32_kernel<<<static_cast<unsigned>(plan.grid_x()),
-                                          static_cast<unsigned>(plan.block_x()),
-                                          0, cs>>>(
-        top_scores, top_ids, out_val, out_tok, plan.top_k);
+    const unsigned gx = static_cast<unsigned>(plan.grid_x());
+    const unsigned bx = static_cast<unsigned>(plan.block_x());
+    if (plan.items_per_lane == 2) {
+        df2_rescore_topk16_fused_w32_kernel<2><<<gx, bx, 0, cs>>>(top_scores, top_ids, out_val, out_tok, plan.top_k);
+    } else if (plan.items_per_lane == 4) {
+        df2_rescore_topk16_fused_w32_kernel<4><<<gx, bx, 0, cs>>>(top_scores, top_ids, out_val, out_tok, plan.top_k);
+    } else {
+        df2_rescore_topk16_fused_w32_kernel<8><<<gx, bx, 0, cs>>>(top_scores, top_ids, out_val, out_tok, plan.top_k);
+    }
     return hipGetLastError() == hipSuccess;
 }
 #endif

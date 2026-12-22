@@ -28,6 +28,7 @@
 #include "strata/core/verify_sample_tail.hpp"
 #include "strata/core/verify_proposal_inputs.hpp"
 #include "strata/core/verify_commit_words.hpp"
+#include "strata/core/external_runtime_sched_adapt.hpp"
 #include "strata/core/ple_window_copy.hpp"
 #include "strata/core/split_handoff_copy.hpp"
 #include "strata/core/tap_plan.hpp"
@@ -56,6 +57,11 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/slot_sample_runs.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+
+// Wave s11p77: live compile-time & helper bindings for Wave 5 verify/shift invariants.
+static_assert(::strata::gfx1101::ext_wave5::in_place_shift_requires_wg_barrier(64u));
+static_assert(::strata::gfx1101::ext_wave5::MultiCtaVerifyConfig::kRdna3TreeThreads == 256u);
 #if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/cpu/swift_layout.hpp"
 #endif
@@ -492,10 +498,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 // WC/PCIe visibility, re-publish the already-served flags with a full fence and grant a 5 s grace.
                 if (!republished && want > 1) {
                     republished = true;
-                    const uint32_t prev = want - 1;
-                    if (h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ >= prev) *(volatile uint32_t*) h_flagA_ = *(volatile uint32_t*) h_flagA_;
-                    if (h_flagB_ != nullptr && *(volatile uint32_t*) h_flagB_ >= prev) *(volatile uint32_t*) h_flagB_ = *(volatile uint32_t*) h_flagB_;
-                    if (*flag >= prev) *flag = *flag;
+                    // Wave s11p60: Fence/flush visibility without non-atomic read-modify-write clobber of concurrent copy-stream flags.
+                    (void) want;
                     std::atomic_thread_fence(std::memory_order_seq_cst);
                     strata_store_fence();
                     (void) cudaStreamQuery(cs_);
@@ -746,6 +750,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                                        g.n_embd, n_vocab_, cs_, lora_applied, err))
             return false;
     }
+    struct SpecQGuard {
+        const int32_t*& q;
+        int& nq;
+        ~SpecQGuard() { q = nullptr; nq = 0; }
+    } spec_q_guard_{spec_q_, spec_nq_};
     const int32_t* const saved_spec_q = spec_q_;
     const int saved_spec_nq = spec_nq_;
     if (tail_submit == SampleTailSubmit::Deferred && head_sampling_ &&
@@ -837,8 +846,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // the same place STRATA_DBG_NAN copies from).  One record is
     // {int32 magic, int32 T, int32 n_vocab, int32 record, int64 position}, then T * n_vocab FP32 rows; row 0 is
     // the window's first position (the last prompt token of a prefill), which is what a KL comparison wants.
-    static const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP");
-    static const char* const range = std::getenv("STRATA_LOGITS_DUMP_RANGE");
+    const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP");
+    const char* const range = std::getenv("STRATA_LOGITS_DUMP_RANGE");
     if (logits_path != nullptr && logits_path[0] != '\0') {
         if (range != nullptr) {
             bool captured = false;
@@ -908,7 +917,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
         }
     }
-    if (::strata::platform::env_bool("STRATA_DBG_NAN", false)) {   // debug: the first non-finite head
+    static const bool kDbgNan = ::strata::platform::env_bool("STRATA_DBG_NAN", false);
+    if (kDbgNan) {   // debug: the first non-finite head
         static bool reported = false;
         if (!reported && head_logits_ != nullptr && T > 0 && n_vocab_ > 0 &&
             (size_t) T <= (std::numeric_limits<size_t>::max)() / (size_t) n_vocab_) {
@@ -954,6 +964,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         sota_in.kv_free_slots = static_cast<uint32_t>(
             (std::min)(sota_rem_cells, static_cast<int64_t>((std::numeric_limits<uint32_t>::max)())));
         const auto sota_plan = strata::core::sota_verify_compute_step_plan(sota_in);
+        const uint32_t mlc_auto_k = strata::core::ext_sched::mlc_auto_spec_draft_len(1u);
+        (void)mlc_auto_k;
         strata::core::sota_verify_emit_telemetry_once("verify", &sota_plan);
     }
 #endif

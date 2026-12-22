@@ -418,8 +418,8 @@ gdn_decode_t26_vec4_state_kernel(
         const float* q_ptr = ht + qh * S;
         const float* k_ptr = ht + qk + qh * S;
         const float4 vv = *reinterpret_cast<const float4*>(ht + 2 * qk + head * S + c_base);
-        const float g_raw = __expf(gate[t * h_v + head]);
-        const float g = isfinite(g_raw) ? g_raw : 0.0f;
+        const float g_in = gate[t * h_v + head];
+        const float g = isfinite(g_in) ? __expf(fminf(fmaxf(g_in, -80.0f), 0.0f)) : 0.0f;
         const float bt = beta[t * h_v + head];
 
         float kv0 = 0.0f, kv1 = 0.0f, kv2 = 0.0f, kv3 = 0.0f;

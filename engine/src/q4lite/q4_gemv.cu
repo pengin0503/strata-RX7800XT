@@ -30,10 +30,12 @@ __device__ __forceinline__ bool q4_is_aligned_16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
-// 128-bit coalesced cached load on AMD HIP (preserves L0/L1/MALL residency on RDNA3 gfx1101; no SLC bypass).
+// 128-bit coalesced L0-bypassing load on AMD HIP (avoids stale L0 reads across cross-CTA global barrier).
 __device__ __forceinline__ float4 q4_ldcg4(const float* p) {
 #if defined(__HIP_PLATFORM_AMD__)
-    return *reinterpret_cast<const float4*>(p);
+    using f32x4 = float __attribute__((ext_vector_type(4)));
+    const f32x4 v = *reinterpret_cast<const volatile f32x4*>(p);
+    return make_float4(v[0], v[1], v[2], v[3]);
 #else
     return __ldcg(reinterpret_cast<const float4*>(p));
 #endif
@@ -423,7 +425,7 @@ __global__ void __launch_bounds__(128, NT <= 4 ? 4 : 2) k_gemv2_swiglu_fwht128_s
         if (lane == 0) {
             __threadfence();
             last = (atomicAdd(&g_sw_fwht_ctr[slot], 1u) == static_cast<unsigned>(kSwFwhtBpt - 1)) ? 1 : 0;
-            if (last) g_sw_fwht_ctr[slot] = 0u;
+            if (last) atomicExch(&g_sw_fwht_ctr[slot], 0u);
         }
         last = q4_w32_bcast0_i32(last);
         if (!last) return;
@@ -441,7 +443,7 @@ __global__ void __launch_bounds__(128, NT <= 4 ? 4 : 2) k_gemv2_swiglu_fwht128_s
         if (threadIdx.x == 0) {
             __threadfence();
             const int last = (atomicAdd(&g_sw_fwht_ctr[slot], 1u) == static_cast<unsigned>(kSwFwhtBpt - 1)) ? 1 : 0;
-            if (last) g_sw_fwht_ctr[slot] = 0u;
+            if (last) atomicExch(&g_sw_fwht_ctr[slot], 0u);
             is_last = last;
         }
         STRATA_HIP_LDS_BARRIER();
@@ -491,7 +493,7 @@ void gemv2_swiglu_fwht128_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int
     (void) w11_vec4_combine_on;
 #endif
     const int tiles = rows >> 7;
-    if (tiles <= 0) return;
+    if (tiles <= 0 || (rows & 127) != 0) return;
     const int grid_y = (N <= 1) ? N : ((N <= 4) ? (N + 3) / 4 : (N + 7) / 8);
     const bool can_fuse = static_cast<int64_t>(tiles) * grid_y <= kSwFwhtMaxSlots;
     const dim3 grid(tiles * kSwFwhtBpt, grid_y);

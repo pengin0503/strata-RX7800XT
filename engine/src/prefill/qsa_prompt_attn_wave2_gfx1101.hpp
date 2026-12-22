@@ -53,8 +53,14 @@ inline bool env_enabled() noexcept {
 // ---------------------------------------------------------------------------
 // Helpers: branchless binary search bounds on sorted 32-element arrays.
 // ---------------------------------------------------------------------------
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRATA_QSA_W2_HD __host__ __device__
+#else
+#define STRATA_QSA_W2_HD
+#endif
+
 template <typename ArrayT>
-inline int lower_bound_32(const ArrayT& arr, int len, int32_t key) noexcept {
+STRATA_QSA_W2_HD inline int lower_bound_32(const ArrayT& arr, int len, int32_t key) noexcept {
     int lo = 0;
     int hi = len;
     while (lo < hi) {
@@ -66,7 +72,7 @@ inline int lower_bound_32(const ArrayT& arr, int len, int32_t key) noexcept {
 }
 
 template <typename ArrayT>
-inline int upper_bound_32(const ArrayT& arr, int len, int32_t key) noexcept {
+STRATA_QSA_W2_HD inline int upper_bound_32(const ArrayT& arr, int len, int32_t key) noexcept {
     int lo = 0;
     int hi = len;
     while (lo < hi) {
@@ -77,7 +83,7 @@ inline int upper_bound_32(const ArrayT& arr, int len, int32_t key) noexcept {
     return lo;
 }
 
-constexpr uint32_t low_mask_u32(int count) noexcept {
+STRATA_QSA_W2_HD constexpr uint32_t low_mask_u32(int count) noexcept {
     if (count <= 0) return 0u;
     if (count >= 32) return 0xFFFFFFFFu;
     return (1u << count) - 1u;
@@ -364,6 +370,9 @@ __device__ __forceinline__ void sparse_merge_wave32_lds(
     const uint32_t emit_b_mask = static_cast<uint32_t>(__ballot(b_emit));
 
     u_cell[lane] = -1;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_wave_barrier();
+#endif
 
     bool keep_a = false;
     bool paired_a_kept = false;

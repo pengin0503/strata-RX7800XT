@@ -6,6 +6,7 @@
 // warms the RX 7800 XT 64 MiB Infinity Cache without thrashing active working sets.
 
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/platform/host_helpers.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -21,15 +22,12 @@ struct MixL2PfConfig {
 
     static MixL2PfConfig from_env() {
         MixL2PfConfig c;
-        if (const char* v = std::getenv("STRATA_MIX_L2_PF")) {
-            c.mode = std::atoi(v);
-        }
-        if (const char* v = std::getenv("STRATA_L2_PF_MIB")) {
-            const long mib = std::atol(v);
-            if (mib > 0) {
-                const uint64_t clamped_mib = std::min<uint64_t>(static_cast<uint64_t>(mib), 52ull);
-                c.cap_bytes = clamped_mib << 20;
-            }
+        // Wave s11p68: delegate to strata::platform::parse_env_int (eliminates unsafe atoi/atol).
+        c.mode = strata::platform::parse_env_int("STRATA_MIX_L2_PF", 0);
+        const int mib = strata::platform::parse_env_int("STRATA_L2_PF_MIB", 0);
+        if (mib > 0) {
+            const uint64_t clamped_mib = std::min<uint64_t>(static_cast<uint64_t>(mib), 52ull);
+            c.cap_bytes = clamped_mib << 20;
         }
         return c;
     }

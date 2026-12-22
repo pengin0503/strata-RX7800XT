@@ -173,7 +173,11 @@ def sanitize_rx7800xt_env(
         out.pop(key, None)
     for key, val in FORBIDDEN_ENV_DEFAULTS.items():
         out[key] = val
-    out["STRATA_HIP_SAFE_CAP_MIB"] = str(preset.safe_cap_mib)
+    existing_cap = _finite_float(out.get("STRATA_HIP_SAFE_CAP_MIB"))
+    if existing_cap is not None and 0 < int(existing_cap) < preset.safe_cap_mib:
+        out["STRATA_HIP_SAFE_CAP_MIB"] = str(int(existing_cap))
+    else:
+        out["STRATA_HIP_SAFE_CAP_MIB"] = str(preset.safe_cap_mib)
     out["STRATA_VRAM_CEILING_MIB"] = str(preset.usable_ceiling_mib)
     return out
 
@@ -679,6 +683,7 @@ class Ledger:
         if gone:
             self._drop(state, gone, now)
             state["entries"] = kept
+            self._tx_dirty = True
 
     def _effective_free(self, device_free_mib: int | None) -> int | None:
         clean = _finite_float(device_free_mib)
@@ -767,7 +772,7 @@ class Ledger:
             return None
         mib_i = max(0, int(mib_f))
         clean_until = _finite_float(until)
-        with self._locked() as state:
+        with self._locked(write_on_clean=False) as state:
             self._purge(state, now)
             room = self._room(state, device_free_mib, now)
             if room is not None and mib_i > room:
@@ -787,6 +792,7 @@ class Ledger:
                     "base": 0,
                 }
             )
+            self._tx_dirty = True
             return eid
 
     def hold(
@@ -809,7 +815,7 @@ class Ledger:
             return None
         mib_i = max(0, int(mib_f))
         clean_until = _finite_float(until)
-        with self._locked() as state:
+        with self._locked(write_on_clean=False) as state:
             self._purge(state, now)
             for e in state["entries"]:
                 if e.get("purpose") == purpose and int(e["pid"]) == pid:
@@ -822,8 +828,10 @@ class Ledger:
                     }
                     if any(e.get(k) != v for k, v in changes.items()):
                         e.update(changes, time=now)
+                        self._tx_dirty = True
                     return str(e["id"])
             eid = uuid.uuid4().hex
+            self._tx_dirty = True
             state["entries"].append(
                 {
                     "id": eid,
@@ -891,7 +899,7 @@ class Ledger:
     def entries(self) -> list[dict]:
         """Return all live ledger entries after purging dead owners."""
         now = time.time()
-        with self._locked() as state:
+        with self._locked(write_on_clean=False) as state:
             self._purge(state, now)
             return [dict(e) for e in state["entries"]]
 
@@ -956,3 +964,45 @@ class MultiGpuLedgerPool:
 
     def total_room_mib(self, device_free_by_key: Mapping[str, int | None]) -> int:
         return sum(r for r in self.rooms(device_free_by_key).values() if r is not None)
+
+
+from strata_control.rx7800xt_budget import (
+    DEFAULT_HOST_RUNTIME_MIB,
+    DEFAULT_OS_RESERVE_MIB,
+    DEFAULT_PCACHE_MIB,
+    DEFAULT_TOTAL_RAM_MIB,
+)
+
+
+@dataclass(frozen=True)
+class Ddr5RamBudget:
+    """Wave s11p64: advisory 0-SSD DDR5 RAM pool breakdown (separate from GPU VRAM ledger)."""
+
+    total_ram_mib: int = DEFAULT_TOTAL_RAM_MIB
+    os_reserve_mib: int = DEFAULT_OS_RESERVE_MIB
+    host_runtime_mib: int = DEFAULT_HOST_RUNTIME_MIB
+    kv_tier_mib: int = 0
+    pcache_mib: int = DEFAULT_PCACHE_MIB
+    vision_loan_mib: int = 0
+    df2_loan_mib: int = 0
+    pinned_weights_mib: int = 0
+
+    @property
+    def reserved_mib(self) -> int:
+        return (
+            self.os_reserve_mib
+            + self.host_runtime_mib
+            + self.kv_tier_mib
+            + self.pcache_mib
+            + self.vision_loan_mib
+            + self.df2_loan_mib
+            + self.pinned_weights_mib
+        )
+
+    @property
+    def free_mib(self) -> int:
+        return max(0, self.total_ram_mib - self.reserved_mib)
+
+    @property
+    def fits(self) -> bool:
+        return self.reserved_mib <= self.total_ram_mib

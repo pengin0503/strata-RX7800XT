@@ -1,3 +1,4 @@
+#include "../common/device_math.cuh"
 // src/q4lite/q4_attn.cu - see q4_attn.hpp.  The heavy kernels (norm + rope, indexer pooling / scores / top-k, attention) are Flash-Next's, compiled at the q4_lite
 // geometry; this file wires them to the HF semantics of Qwen4 (gammas 1 + w, selection width 512 groups + tail, projection layouts) and adds the small
 // glue kernels (index_qk split, batched fp16 KV append, rope position fill).  Plain CUDA, no tensor-core or PTX code of its own.
@@ -66,7 +67,7 @@ inline int kv_sink_env_tokens() {
 }
 
 inline size_t al16(size_t x) { return (x + 15) & ~size_t(15); }
-inline bool is_aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; }
+inline bool is_aligned16(const void* p) { return ::strata::src_common::is_aligned16(p); }
 inline bool is_aligned8(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0u; }
 
 #if defined(__HIP_PLATFORM_AMD__)
@@ -572,9 +573,10 @@ size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx) {
     const K::QsaShapes q = qshapes(s);
     const int cap = (int) K::qsa_selection_width(K::kTopkMaxCells, q);
     const int max_blocks = max_ctx / 4 + 2;
+    const int sel_batch = std::min(256, max_n);
     const size_t attn_scr = (size_t) 32 * K::qsa_decode_attn_scratch_floats(cap, q) * 4;
     return 2 * al16((size_t) max_n * s.q_width() * 4) + al16((size_t) max_n * s.kv_width() * 4) + al16((size_t) max_n * s.ixh * s.ixd * 4) +
-           al16((size_t) max_n * s.ixd * 4) + al16((size_t) max_n * s.nh * 4) + al16((size_t) max_n * K::kStepCount * 4) + al16((size_t) 256 * max_blocks * 4) +
+           al16((size_t) max_n * s.ixd * 4) + al16((size_t) max_n * s.nh * 4) + al16((size_t) max_n * K::kStepCount * 4) + al16((size_t) sel_batch * max_blocks * 4) +
            al16((size_t) max_n * cap * 4) + al16(attn_scr) + ((g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) ? al16((size_t) max_n * s.kv_width() * 4) : 0) + 64;
 }
 
@@ -584,7 +586,7 @@ bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base,
     o.max_n = max_n;
     o.cap = (int) K::qsa_selection_width(K::kTopkMaxCells, q);
     o.max_blocks = max_ctx / 4 + 2;
-    o.sel_batch = 256;
+    o.sel_batch = std::min(256, max_n);
     o.attn_batch = 32;
     uint8_t* p = (uint8_t*) base;
     o.q = (float*) p;      p += al16((size_t) max_n * s.q_width() * 4);
@@ -594,7 +596,7 @@ bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base,
     o.raw = (float*) p;    p += al16((size_t) max_n * s.ixd * 4);
     o.pos = (int32_t*) p;  p += al16((size_t) max_n * s.nh * 4);
     o.steps = (int32_t*) p; p += al16((size_t) max_n * K::kStepCount * 4);
-    o.sel_scores = (float*) p; p += al16((size_t) 256 * o.max_blocks * 4);
+    o.sel_scores = (float*) p; p += al16((size_t) o.sel_batch * o.max_blocks * 4);
     o.sel_ids = (int32_t*) p;  p += al16((size_t) max_n * o.cap * 4);
     o.attn_scratch = (float*) p;
     if (g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) o.v_rot = (float*) (p + al16((size_t) 32 * K::qsa_decode_attn_scratch_floats(o.cap, q) * 4));
@@ -873,7 +875,9 @@ __global__ void __launch_bounds__(256, 4) kv_append_win_kernel(uint16_t* __restr
     const size_t t = i / nkv_hd;
     const int r = (int) (i - t * nkv_hd);
     const int h = r / hd, dd = r - h * hd;
-    const size_t cell = (size_t) steps[t * K::kStepCount + K::kStepPos];
+    const int32_t pos_i = steps[t * K::kStepCount + K::kStepPos];
+    if (pos_i < 0) return;
+    const size_t cell = (size_t) pos_i;
     const size_t row = ((cell >> 2) * nkv + h) * 4 + (cell & 3);
     kp[row * hd + dd] = K::f16_from_f32(k[i]);
     vp[row * hd + dd] = K::f16_from_f32(v[i]);
@@ -890,10 +894,12 @@ __global__ void __launch_bounds__(256, 4) kv_append_win_vec4_kernel(uint16_t* __
     ushort4* __restrict__ kp4 = reinterpret_cast<ushort4*>(kp);
     ushort4* __restrict__ vp4 = reinterpret_cast<ushort4*>(vp);
     for (int t = blockIdx.y; t < n; t += gridDim.y) {
+        const int32_t pos_i = steps[(size_t) t * K::kStepCount + K::kStepPos];
+        if (pos_i < 0) continue;
         const size_t src = ((size_t) t * nkv + h) * hd4 + d4;
         const float4 kv = k4[src];
         const float4 vv = v4[src];
-        const size_t cell = (size_t) steps[(size_t) t * K::kStepCount + K::kStepPos];
+        const size_t cell = (size_t) pos_i;
         const size_t dst = (((cell >> 2) * nkv + h) * 4 + (cell & 3)) * hd4 + d4;
         kp4[dst] = make_ushort4(K::f16_from_f32(kv.x), K::f16_from_f32(kv.y), K::f16_from_f32(kv.z), K::f16_from_f32(kv.w));
         vp4[dst] = make_ushort4(K::f16_from_f32(vv.x), K::f16_from_f32(vv.y), K::f16_from_f32(vv.z), K::f16_from_f32(vv.w));

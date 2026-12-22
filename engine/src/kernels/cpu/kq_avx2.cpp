@@ -114,6 +114,7 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
         if (i + 2 < nb) {
             _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
             _mm_prefetch((const char*) &x[i + 2] + 64, _MM_HINT_T0);
+            _mm_prefetch((const char*) &x[i + 2] + 128, _MM_HINT_T0);
         }
         float xd, xdmin; half2_at(&x[i], xd, xdmin);
         __m128i mins;

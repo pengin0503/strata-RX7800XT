@@ -742,7 +742,7 @@ gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel(
           const float v = isfinite(v_raw) ? v_raw : 0.0f;
           const size_t idx = static_cast<size_t>(gm) * N + n_row;
           if (out_f32) out_f32[idx] = v;
-          if (out_f16) out_f16[idx] = __half_as_ushort(__float2half(v));
+          if (out_f16) out_f16[idx] = __half_as_ushort(__float2half(fminf(fmaxf(v, -65504.0f), 65504.0f)));
         }
       }
     }
@@ -753,7 +753,7 @@ gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel(
 inline void launch_gemm_wmma_iq3xxs_pf64_w2(
     const uint8_t* w, const uint16_t* x, float* y,
     int M, int N, int K, hipStream_t stream, bool skew = true, bool wave_copy = false, int bn = 0, bool nt_stagger = false) {
-  if (w == nullptr || x == nullptr || y == nullptr || M <= 0 || N <= 0 || K < 256) return;
+  if (w == nullptr || x == nullptr || y == nullptr || M <= 0 || N <= 0 || K < 256 || (K & 255) != 0) return;
   const int use_bn = is_valid_bn(bn) ? bn : pf64_w2_bn();
   dim3 grid((N + use_bn - 1) / use_bn, (M + kBM - 1) / kBM);
   auto go = [&](auto bn_c, auto nt_c) {
@@ -782,7 +782,7 @@ inline void launch_gemm_wmma_iq3xxs_pf64_w2(
 inline void launch_gemm_wmma_iq3xxs_pair_pf64_w2(
     const uint8_t* w0, const uint8_t* w1, const uint16_t* x, float* y0, float* y1,
     int M, int N, int K, hipStream_t stream, bool skew = true, bool wave_copy = false, int bn = 0, bool nt_stagger = false) {
-  if (w0 == nullptr || w1 == nullptr || x == nullptr || y0 == nullptr || y1 == nullptr || M <= 0 || N <= 0 || K < 256) return;
+  if (w0 == nullptr || w1 == nullptr || x == nullptr || y0 == nullptr || y1 == nullptr || M <= 0 || N <= 0 || K < 256 || (K & 255) != 0) return;
   const int use_bn = is_valid_bn(bn) ? bn : pf64_w2_bn();
   dim3 grid(((N + use_bn - 1) / use_bn) * 2, (M + kBM - 1) / kBM);
   auto go = [&](auto bn_c, auto nt_c) {
@@ -811,7 +811,7 @@ inline void launch_gemm_wmma_iq3xxs_pair_pf64_w2(
 inline void launch_gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2(
     const uint8_t* wg, const uint8_t* wu, const uint16_t* x, float* out_f32, uint16_t* out_f16,
     int M, int N, int K, hipStream_t stream, bool skew = true, bool wave_copy = false, int bn = 0, bool nt_stagger = false) {
-  if (wg == nullptr || wu == nullptr || x == nullptr || (out_f32 == nullptr && out_f16 == nullptr) || M <= 0 || N <= 0 || K < 256) return;
+  if (wg == nullptr || wu == nullptr || x == nullptr || (out_f32 == nullptr && out_f16 == nullptr) || M <= 0 || N <= 0 || K < 256 || (K & 255) != 0) return;
   const int use_bn = is_valid_bn(bn) ? bn : pf64_w2_bn();
   dim3 grid((N + use_bn - 1) / use_bn, (M + kBM - 1) / kBM);
   auto go = [&](auto bn_c, auto nt_c) {

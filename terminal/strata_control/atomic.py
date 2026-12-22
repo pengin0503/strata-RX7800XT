@@ -8,11 +8,12 @@ to wait that split second and try again; any other error, and a PermissionError 
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
 from pathlib import Path
-from typing import Union
+from typing import Any, Callable, Union
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -35,16 +36,36 @@ def replace(src: PathLike, dst: PathLike, *, patience: float = PATIENCE_S, sleep
             step = min(step * 1.5, 0.25)
 
 
-def write_text(path: PathLike, text: str, *, encoding: str = "utf-8") -> None:
+def write_text(
+    path: PathLike,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    mkdir: bool = False,
+    fsync: bool = False,
+    prefix: str | None = None,
+    mode: int | None = None,
+) -> None:
     """Write `text` to `path` through a neighbouring temporary file, so a reader never sees half a record."""
     target = Path(path)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    if mkdir:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_prefix = f".{target.name}." if prefix is None else prefix
+    fd, tmp_name = tempfile.mkstemp(prefix=tmp_prefix, suffix=".tmp", dir=target.parent)
     tmp = Path(tmp_name)
     fd_owned = True
     try:
         with os.fdopen(fd, "w", encoding=encoding) as fh:
             fd_owned = False
             fh.write(text)
+            if fsync:
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+        if mode is not None and os.name != "nt":
+            os.chmod(tmp, mode)
         replace(tmp, target)
     except BaseException:
         if fd_owned:
@@ -59,16 +80,35 @@ def write_text(path: PathLike, text: str, *, encoding: str = "utf-8") -> None:
         raise
 
 
-def write_bytes(path: PathLike, data: bytes) -> None:
+def write_bytes(
+    path: PathLike,
+    data: bytes,
+    *,
+    mkdir: bool = False,
+    fsync: bool = False,
+    prefix: str | None = None,
+    mode: int | None = None,
+) -> None:
     """Write `data` to `path` through a neighbouring temporary file, so a reader never sees half a file."""
     target = Path(path)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    if mkdir:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_prefix = f".{target.name}." if prefix is None else prefix
+    fd, tmp_name = tempfile.mkstemp(prefix=tmp_prefix, suffix=".tmp", dir=target.parent)
     tmp = Path(tmp_name)
     fd_owned = True
     try:
         with os.fdopen(fd, "wb") as fh:
             fd_owned = False
             fh.write(data)
+            if fsync:
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+        if mode is not None and os.name != "nt":
+            os.chmod(tmp, mode)
         replace(tmp, target)
     except BaseException:
         if fd_owned:
@@ -81,3 +121,31 @@ def write_bytes(path: PathLike, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def write_json(
+    path: PathLike,
+    payload: Any,
+    *,
+    indent: int | None = None,
+    ensure_ascii: bool = False,
+    sort_keys: bool = False,
+    default: Callable[[Any], Any] | None = None,
+    allow_nan: bool = False,
+    mkdir: bool = False,
+    fsync: bool = True,
+    prefix: str | None = None,
+    trailing_newline: bool = False,
+) -> None:
+    """Serialize `payload` to strict RFC 8259 JSON (`allow_nan=False` default) and write atomically."""
+    text = json.dumps(
+        payload,
+        indent=indent,
+        ensure_ascii=ensure_ascii,
+        sort_keys=sort_keys,
+        default=default,
+        allow_nan=allow_nan,
+    )
+    if trailing_newline:
+        text += "\n"
+    write_text(path, text, mkdir=mkdir, fsync=fsync, prefix=prefix)

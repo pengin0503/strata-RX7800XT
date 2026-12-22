@@ -45,7 +45,7 @@ struct PrefixKvCacheState {
   int swa_window = 2048;
   bool has_q8_global_kv = false;
   // Wave s11p51: optional max_ctx cap to prevent unbounded cached_tokens growth.
-  size_t max_cached_tokens = 0U;
+  size_t max_cached_tokens = 524288U;  // Wave s11p64: 512K cap
 
   // Cumulative serving telemetry
   uint64_t total_requests = 0U;

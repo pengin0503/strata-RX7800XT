@@ -52,8 +52,7 @@ _USER_MANAGER = re.compile(r"/user@(\d+)\.service(?=/|$)")
 _AVG10_RE = re.compile(r"\s*some\s+avg10=([0-9.]+)")
 
 
-def _is_finite_number(val) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+from strata_control.json_helpers import is_finite_number as _is_finite_number
 
 
 def manager_cgroup(cgroup_text: str | None = None) -> str | None:

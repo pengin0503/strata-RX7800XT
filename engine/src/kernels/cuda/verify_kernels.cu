@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include "../../common/env_util.hpp"
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -57,9 +58,9 @@ inline int vk_parse_env_int(const char* name, int def) noexcept {
     if (parsed < INT_MIN) return INT_MIN;
     return static_cast<int>(parsed);
 }
+// Wave s11p68: delegate to strata::src_common::env_eq1 (engine/src/common/env_util.hpp).
 inline bool env_eq1(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    return ::strata::src_common::env_eq1(name);
 }
 inline int env_tristate(const char* name) {
     const char* v = std::getenv(name);

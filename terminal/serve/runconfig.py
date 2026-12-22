@@ -62,12 +62,7 @@ _VIEW_NOTE = "Saved to the run config; used from the next start of the model."
 _SAVE_ENCODER = json.JSONEncoder(indent=1, allow_nan=False)
 
 
-def _clone_json(v):
-    if isinstance(v, dict):
-        return {k: _clone_json(val) for k, val in v.items()}
-    if isinstance(v, list):
-        return [_clone_json(x) for x in v]
-    return v
+from strata_control.json_helpers import clone_json_value as _clone_json
 
 
 def _arg(cfg: dict, flag: str):

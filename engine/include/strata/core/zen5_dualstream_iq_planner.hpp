@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -585,5 +586,22 @@ private:
         return pf;
     }
 };
+
+
+// Wave s11p76: Zen 5 AVX-512 VNNI invariant (VPDPBUSD present, VPDPBSSD strictly absent) & 48 KiB L1D gate.
+using Zen5Wave5VnniBudget = ::strata::gfx1101::ext_wave5::Zen5VnniBudget;
+static_assert(Zen5Wave5VnniBudget::kHasVpdpbusd && !Zen5Wave5VnniBudget::kHasVpdpbssd,
+              "Zen 5 supports VPDPBUSD but strictly lacks VPDPBSSD");
+
+inline constexpr std::size_t kZen5Wave5L1DBytes = Zen5Wave5VnniBudget::kL1DBytes;
+inline constexpr std::size_t kZen5Wave5TargetTileL1DBytes = Zen5Wave5VnniBudget::kTargetTileBytes;
+inline constexpr std::int32_t kZen5Wave5SignedShiftBias = Zen5Wave5VnniBudget::kSignedShiftBias;
+
+[[nodiscard]] constexpr bool zen5_wave5_tile_fits_l1d(
+    std::size_t weight_tile_bytes,
+    std::size_t act_tile_bytes,
+    std::size_t lut_bytes = 0u) noexcept {
+    return Zen5Wave5VnniBudget::tile_fits_l1d(weight_tile_bytes, act_tile_bytes, lut_bytes);
+}
 
 }  // namespace strata::core

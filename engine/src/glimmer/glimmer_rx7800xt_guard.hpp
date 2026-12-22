@@ -219,7 +219,10 @@ class GlimmerMall64MiBManager {
     const uint64_t cv = take(cfg.control_vec_b);
     const uint64_t lora_req =
         (cfg.lora_slot_b > kMallTotalBytes / 2ULL) ? kMallTotalBytes : (cfg.lora_slot_b * 2ULL);
-    const uint64_t lora = take(lora_req);
+    const uint64_t raw_lora = take(lora_req);
+    const uint64_t lora_slot = align_down_256(raw_lora / 2ULL);
+    const uint64_t lora = lora_slot * 2ULL;
+    rem += (raw_lora - lora);
     const uint64_t sink = take(cfg.global_sink_b);
     const uint64_t df2 = take(cfg.dflash2_b);
     const uint64_t swa = align_down_256(rem);
@@ -237,7 +240,7 @@ class GlimmerMall64MiBManager {
     set_r(GlimmerMallRegion::kDFlash2Scratch, df2, 0ULL, true);
     set_r(GlimmerMallRegion::kSafetyGuardband, guard, guard, false);
 
-    lora_slot_bytes_ = lora / 2ULL;
+    lora_slot_bytes_ = lora_slot;
     lora_layer_in_slot_ = {-1, -1};
     active_lora_slot_ = 0U;
   }
@@ -533,7 +536,7 @@ struct GlimmerRuntimeAuditResult {
       /*allow_f16_kv=*/true,
       /*allow_q8_kv=*/true,
       /*allow_q4_kv=*/true,
-      /*allow_k8v4_kv=*/false,
+      /*allow_k8v4_kv=*/true,  // Wave s11p64: K8V4 AoS global KV allowed
       /*allow_octave_polar_3_0=*/false,
       /*allow_octave_polar_3_5=*/false,
       /*allow_hierarchical_semigroup=*/false,

@@ -22,6 +22,8 @@
 #define STRATA_ZERO_SYNC_HD
 #endif
 
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+
 namespace strata::core {
 
 inline constexpr std::size_t kZeroSyncCacheLineBytes = 64u;
@@ -423,6 +425,25 @@ inline Rx7800XtRooflineModel estimate_rx7800xt_roofline(const Rx7800XtRooflinePa
         out.gap_to_ceiling_tok_s = out.physical_ceiling_tok_s - out.tok_per_s_mtp_off;
     }
     return out;
+}
+
+
+// Wave s11p76: Zero-sync prefill host-length guard & async draft D2H plan.
+[[nodiscard]] STRATA_ZERO_SYNC_HD constexpr bool zero_sync_can_avoid_prefill_d2h_sync(
+    bool has_host_seq_lens,
+    bool has_host_extend_seq_lens) noexcept {
+    const ::strata::gfx1101::ext_wave5::PrefillHostLengthGuard guard{
+        has_host_seq_lens, has_host_extend_seq_lens};
+    return guard.can_avoid_d2h_sync();
+}
+
+[[nodiscard]] STRATA_ZERO_SYNC_HD constexpr ::strata::gfx1101::ext_wave5::AsyncDraftD2HPlan
+zero_sync_build_async_draft_d2h_plan(
+    bool pin_memory_available,
+    bool has_non_chunked_req,
+    bool has_dsa_indices = false) noexcept {
+    return ::strata::gfx1101::ext_wave5::AsyncDraftD2HPlan::build(
+        pin_memory_available, has_non_chunked_req, has_dsa_indices);
 }
 
 }  // namespace strata::core

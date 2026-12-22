@@ -36,15 +36,12 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 LOGGER = logging.getLogger(__name__)
 
 
-def _reject_json_constant(val: str):
-    raise ValueError(f"invalid JSON constant: {val}")
-
+from strata_control.json_helpers import (
+    reject_json_constant as _reject_json_constant,
+    strict_json_loads as _json_loads,
+)
 
 _JSON_UTF8_ENCODER = json.JSONEncoder(ensure_ascii=False)
-
-
-def _json_loads(raw: str):
-    return json.loads(raw, parse_constant=_reject_json_constant)
 
 
 # ------------------------------------------------------------------------------------------------ template
@@ -2193,6 +2190,8 @@ class OutputParser:
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
+        self._final = False
+        self._special_think_tail: int | None = None
         self.schemas = {t.get("name"): t for t in tools or []}
         # #4663: the request defers tools (Anthropic's tool search, see anthropic_tools): the client holds back more tools
         # than it declares, so a call for an undeclared name is a call too - Claude Code runs it, where text ended the turn.
@@ -2529,23 +2528,52 @@ class OutputParser:
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
         if before not in _QUOTE_CHARS:
-            # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
-            # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
+            # #6218 + v0.2.38 (046799b2): a backtick span the model opened (an odd count in the paragraph so far) that
+            # the tag sits inside; never swallow a fenced code block (```) starting right after </think>.
             if (head.rstrip().endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
-                if not after.strip():
+                after_s = after.lstrip()
+                if not after_s:
                     return None
-                return after.lstrip().startswith("`")
+                if not self._final and after_s in ("`", "``"):
+                    return None
+                return after_s.startswith("`") and not after_s.startswith("```")
             return False
-        # #5605: a quote that CLOSES a sentence ("... said "Reply with the number only."" + tag + answer) is not the opening of a quotation the tag
-        # is in: a quote right after a non-space character (a full stop, a letter) closes one.  A quote after a space, a bracket, an `=` or at the
-        # start of a line opens one, as in `returns "</think>`.
-        # (Two lanes fixed #5605; the merge keeps both rules: the pair rule of the app lane, then the closing-quote rule of FIX-ENG.)
+        # #5605 + v0.2.38 (046799b2): a quote that CLOSES a sentence is not the opening of a quotation the tag is in,
+        # and a fenced code block (```) right after </think> is always the start of the answer, never a closing backtick.
         if not after:
             return None
+        after_s = after.lstrip(" \t")
+        if before == "`":
+            if not self._final and after_s in ("`", "``"):
+                return None
+            if after_s.startswith("```"):
+                return False
+        def _count_unescaped(s: str, ch: str) -> int:
+            n = 0
+            i = 0
+            while i < len(s):
+                if s[i] == "\\":
+                    i += 2
+                    continue
+                if s[i] == ch:
+                    n += 1
+                i += 1
+            return n
+
+        if before == "`":
+            run = len(head) - len(head.rstrip("`"))
+            code_closed = after_s.startswith("`" * run) and not after_s.startswith("```")
+            if run == 2 and after_s.startswith("``") and after_s.count("`") > run:
+                code_closed = False
+            if code_closed:
+                return True
         if after[0] == before:                       # "</think>" / `</think>`: the tag inside a pair of quotes
+            if before in ('"', "'") and _count_unescaped(head, before) % 2 == 0:
+                return False
             return True
         prev = head[-2:-1]
-        if prev and not prev.isspace() and prev not in _OPEN_QUOTE_PREV:
+        is_str_prefix = (before in ('"', "'") and prev.lower() in ("r", "u", "b", "f") and (len(head) < 3 or not head[-3].isalnum()))
+        if prev and not is_str_prefix and not prev.isspace() and prev not in _OPEN_QUOTE_PREV:
             return False
         return after[0] not in "\r\n"
 
@@ -2986,6 +3014,16 @@ class OutputParser:
             self.buf += self._body_tail.getvalue()
             self._body_tail = None
 
+    def feed_token(self, piece: str, *, is_special: bool = False) -> list[Event]:
+        """v0.2.38 (046799b2): fast path when the tokenizer emits </think> as its dedicated special token."""
+        prev = self._special_think_tail
+        if is_special and THINK_END in piece:
+            self._special_think_tail = len(piece) - piece.index(THINK_END)
+        try:
+            return self.feed(piece)
+        finally:
+            self._special_think_tail = prev
+
     def feed(self, delta: str) -> list[Event]:
         # A clean text token with no markup or line breaks cannot make a
         # state transition. Keep potential indented bare-call tails in the
@@ -3128,7 +3166,8 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
-                quoted = self._quoted_think_end(i)
+                is_special_end = self._special_think_tail is not None and (len(self.buf) - i) == self._special_think_tail
+                quoted = False if is_special_end else self._quoted_think_end(i)
                 if quoted is None:                   # held like a partial tag until the character after it is here
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))

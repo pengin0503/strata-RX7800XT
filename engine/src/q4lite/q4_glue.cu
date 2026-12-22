@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include "../common/device_math.cuh"
 
 #include "q4_env.hpp"
 
@@ -70,9 +71,7 @@ inline bool spec_wave32_enabled() {
     return dev_is_warp32(dev);
 }
 
-inline bool is_aligned16(const void* p) {
-    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
-}
+inline bool is_aligned16(const void* p) { return ::strata::src_common::is_aligned16(p); }
 
 __device__ __forceinline__ void glue_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();

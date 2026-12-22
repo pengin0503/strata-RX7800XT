@@ -395,6 +395,19 @@ COALESCE_MIN_REQS = _int_env("STRATA_COALESCE_MIN_REQS", 3, 2)
 COALESCE_BURST_MS = _int_env("STRATA_COALESCE_BURST_MS", 250, 10)
 
 
+def compute_chunked_prefill_budget(max_num_batched_tokens: int, num_decode_reqs: int) -> int:
+    """Mirrors C++ ext_sched::compute_chunked_prefill_budget (vLLM V1 / DeepSpeed FastGen)."""
+    budget = int(max_num_batched_tokens) - max(0, int(num_decode_reqs))
+    return budget if budget > 0 else 0
+
+
+def should_dispatch_coalesce_now(buffered_tokens: int, waited_ms: float, active_reqs: int) -> bool:
+    """Mirrors C++ ext_sched::should_dispatch_coalesce_now for adaptive prompt coalescing."""
+    if active_reqs < COALESCE_MIN_REQS:
+        return True
+    return buffered_tokens >= COALESCE_TOKENS or waited_ms >= float(COALESCE_WAIT_MS)
+
+
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen
 
 

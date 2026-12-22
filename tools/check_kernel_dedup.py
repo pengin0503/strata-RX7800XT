@@ -70,6 +70,23 @@ DEFAULT_CANONICAL_DIRS: tuple[str, ...] = (
 
 DEFAULT_CORE_HYGIENE_DIRS: tuple[str, ...] = (
     "engine/src/core",
+    "engine/src/mix",
+)
+
+# Canonical SSOT helper definitions guarded against non-forwarding redefinition
+# under `--check-env-hygiene` (Wave s11p68 permanent CI guard).
+SSOT_GUARDED_HELPERS: dict[str, tuple[str, str]] = {
+    "is_aligned16": ("engine/src/common/device_math.cuh", "strata::src_common::"),
+    "safe_silu_88": ("engine/src/common/device_math.cuh", "strata::src_common::"),
+    "safe_sigmoid_88": ("engine/src/common/device_math.cuh", "strata::src_common::"),
+    "safe_silu_80_fast": ("engine/src/common/device_math.cuh", "strata::src_common::"),
+    "safe_sigmoid_80_fast": ("engine/src/common/device_math.cuh", "strata::src_common::"),
+    "rdna3_fdot2_u32": ("engine/src/glimmer/hip/glimmer_device_common.cuh", "strata::glimmer::hip_common::"),
+    "swar_sign_negate_i8x4": ("engine/src/glimmer/hip/glimmer_device_common.cuh", "strata::glimmer::hip_common::"),
+}
+_RE_SSOT_HELPER_DEF = re.compile(
+    r"(?:\b(?:bool|float|double|int|uint32_t|uint64_t|int32_t|int64_t|void|auto|unsigned)\b[\s*&]+)"
+    r"(" + "|".join(re.escape(k) for k in SSOT_GUARDED_HELPERS) + r")\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?\{",
 )
 
 DEFAULT_ALLOWLIST_REL: str = "tools/kernel_dedup_allowlist.json"
@@ -517,6 +534,39 @@ def _collect_source_files(root: Path, rel_dirs: Sequence[str], *, skip_tests: bo
     return results
 
 
+def check_ssot_helper_duplication(rel_file: str, raw_src: str) -> list[DedupViolation]:
+    """Flag non-forwarding local redefinitions of canonical SSOT helpers outside their SSOT header."""
+    cleaned = _strip_comments_and_strings(raw_src)
+    violations: list[DedupViolation] = []
+    for m in _RE_SSOT_HELPER_DEF.finditer(cleaned):
+        sym = m.group(1)
+        canon_file, canon_ns = SSOT_GUARDED_HELPERS[sym]
+        if rel_file == canon_file:
+            continue
+        brace_idx = m.end() - 1
+        end_idx = _skip_balanced(cleaned, brace_idx, "{", "}")
+        if end_idx < 0:
+            continue
+        body = cleaned[brace_idx + 1 : end_idx - 1]
+        if canon_ns in body and body.count(";") <= 2:
+            continue
+        line_no = cleaned.count("\n", 0, m.start()) + 1
+        violations.append(
+            DedupViolation(
+                rule_id="DUP_SSOT_HELPER",
+                file=rel_file,
+                line=line_no,
+                symbol=sym,
+                message=(
+                    f"Non-forwarding local redefinition of canonical SSOT helper `{sym}`; "
+                    f"delegate to `{canon_ns}{sym}` in `{canon_file}`"
+                ),
+                matched_ref=f"{canon_file}:{sym}",
+            )
+        )
+    return violations
+
+
 def check_wave_primitives(device_funcs: Sequence[ExtractedFunc]) -> list[DedupViolation]:
     """Detect duplicated Wave32/DPP/shuffle-butterfly primitives inside model dirs."""
     violations: list[DedupViolation] = []
@@ -892,6 +942,8 @@ def run_audit(
                 include_static_getenv=check_env_hygiene,
             )
         )
+        if check_env_hygiene:
+            all_violations.extend(check_ssot_helper_duplication(rel_posix, raw))
 
     for abs_path, rel_posix, _ in core_hygiene_files:
         try:
@@ -906,6 +958,7 @@ def run_audit(
                 include_static_getenv=True,
             )
         )
+        all_violations.extend(check_ssot_helper_duplication(rel_posix, raw))
 
     for abs_path, rel_posix, _ in canon_files:
         try:
@@ -951,6 +1004,7 @@ def run_audit(
     }
     if check_env_hygiene:
         counts["DUP_STATIC_GETENV"] = 0
+        counts["DUP_SSOT_HELPER"] = 0
     for v in active_violations:
         counts[v.rule_id] = counts.get(v.rule_id, 0) + 1
 
@@ -962,6 +1016,7 @@ def run_audit(
     }
     if check_env_hygiene:
         raw_counts["DUP_STATIC_GETENV"] = 0
+        raw_counts["DUP_SSOT_HELPER"] = 0
     for v in deduped_all:
         raw_counts[v.rule_id] = raw_counts.get(v.rule_id, 0) + 1
 
@@ -999,7 +1054,7 @@ def _format_human_report(report: dict[str, Any]) -> str:
             f"DUP_WAVE_PRIMITIVE={c['DUP_WAVE_PRIMITIVE']} DUP_LOADER_IMPL={c['DUP_LOADER_IMPL']} "
             f"DUP_RAW_ATOI_GETENV={c.get('DUP_RAW_ATOI_GETENV', 0)}"
             + (
-                f" DUP_STATIC_GETENV={c.get('DUP_STATIC_GETENV', 0)}"
+                f" DUP_STATIC_GETENV={c.get('DUP_STATIC_GETENV', 0)} DUP_SSOT_HELPER={c.get('DUP_SSOT_HELPER', 0)}"
                 if report.get("env_hygiene_enabled")
                 else ""
             )

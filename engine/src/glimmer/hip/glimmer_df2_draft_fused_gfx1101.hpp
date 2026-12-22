@@ -396,7 +396,11 @@ __global__ void __launch_bounds__(256) df2_conv_s0_vec4_f16_kernel(
   const float d1 = (b > 0) ? d_row[n_groups + g] : 0.0f;
 
   const size_t row_off = static_cast<size_t>(b) * H;
-  if (c4 + 3 < H) {
+  const bool vec4_ok = ((H & 3) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(x) & 15ULL) == 0ULL) &&
+                       ((reinterpret_cast<uintptr_t>(base) & 15ULL) == 0ULL) &&
+                       ((reinterpret_cast<uintptr_t>(out_f16) & 7ULL) == 0ULL);
+  if (vec4_ok && c4 + 3 < H) {
     const float4 xv = *reinterpret_cast<const float4*>(x + row_off + c4);
     const float4 b0 = *reinterpret_cast<const float4*>(base + c4);
     float4 acc;
@@ -459,7 +463,10 @@ __global__ void __launch_bounds__(256) df2_conv_s1_res_rmsnorm_f16_kernel(
   const bool vec4_ok = ((H & 3) == 0) &&
       ((reinterpret_cast<uintptr_t>(x) & 15ULL) == 0ULL) &&
       ((reinterpret_cast<uintptr_t>(b_side) & 15ULL) == 0ULL) &&
-      ((reinterpret_cast<uintptr_t>(r_row) & 15ULL) == 0ULL);
+      ((reinterpret_cast<uintptr_t>(r_row) & 15ULL) == 0ULL) &&
+      ((reinterpret_cast<uintptr_t>(w_next) & 15ULL) == 0ULL) &&
+      (out_f32 == nullptr || ((reinterpret_cast<uintptr_t>(out_f32 + row_off) & 15ULL) == 0ULL)) &&
+      (out_f16 == nullptr || ((reinterpret_cast<uintptr_t>(out_f16 + row_off) & 7ULL) == 0ULL));
   const int H4 = vec4_ok ? (H & ~3) : 0;
   float ss = 0.0f;
 

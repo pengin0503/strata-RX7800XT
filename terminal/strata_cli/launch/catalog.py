@@ -56,8 +56,7 @@ def _finite_float(val: Any, default: float = 0.0) -> float:
     return default
 
 
-def _reject_non_finite_json(token: str) -> Any:
-    raise ValueError(f"non-finite JSON constant: {token}")
+from strata_control.json_helpers import reject_json_constant as _reject_non_finite_json
 
 
 def _disp_width(text: str) -> int:

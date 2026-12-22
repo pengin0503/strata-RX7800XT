@@ -6,6 +6,7 @@ does not read tensor payloads or establish provenance.
 
 from __future__ import annotations
 
+import math
 import os
 import stat
 import struct
@@ -29,9 +30,10 @@ GSQ_RCO_14_TYPES: tuple[str, ...] = (
 )
 _GSQ_RCO_ALLOWED_SET = frozenset(GSQ_RCO_14_TYPES) | frozenset({"F32", "F16", "BF16", "Q8_0", "Q4_0"})
 _GSQ_RCO_NEW_LOWBIT_TYPES = frozenset({
-    "IQ1_S", "IQ1_M", "IQ2_XXS", "Q2_0", "IQ2_XS", "IQ2_S", "Q2_K", "IQ4_XS",
+    "IQ1_S", "IQ1_M", "IQ2_XXS", "Q2_0", "IQ2_XS", "IQ2_S", "Q2_K", "IQ4_XS", "IQ3_S", "Q3_K",
 })
 _EMBD_CPU_RECOMMEND_TYPES = frozenset({"BF16", "F16", "F32"})
+_EMBD_QUANT_TYPES = frozenset({"Q8_0", "Q6_K", "Q4_K"})
 _LMHEAD_W3_QUANT_TYPES = frozenset({"Q4_K", "IQ4_XS", "IQ3_S", "Q3_K"})
 GSQ_RCO_OPT_IN_FLAGS: tuple[str, ...] = (
     "STRATA_GLIMMER_GSQ_RCO_MIXED",
@@ -60,12 +62,27 @@ def estimate_gsq_rco_vram_split(
     }
 
 
+from .rx7800xt_budget import (
+    GLIMMER_BF16_EMBD_REF_BYTES,
+    GLIMMER_DEFAULT_MAX_CTX,
+    compute_glimmer_ddr5_ram_budget,
+)
+
+
 def recommend_gsq_rco_runtime_env(
     tensor_qtypes,
     token_embd_qtype: str | None,
     vram_gib: float = 16.0,
     *,
     opt_in: bool = False,
+    model_gpu_bytes: int = 0,
+    token_embd_bytes: int = 0,
+    dflash2_bytes: int = 0,
+    mmproj_bytes: int = 0,
+    kv_act_bytes: int = 0,
+    reserve_mib: int = 768,
+    max_ctx: int = GLIMMER_DEFAULT_MAX_CTX,
+    ram_gib: float = 32.0,
 ) -> dict:
     """Recommend strictly opt-in Wave s11p59 GSQ-RCO runtime env flags.
 
@@ -84,14 +101,36 @@ def recommend_gsq_rco_runtime_env(
         if token_embd_qtype is not None and str(token_embd_qtype).strip()
         else None
     )
-    vram = float(vram_gib) if not isinstance(vram_gib, bool) else 0.0
+    if vram_gib is None or isinstance(vram_gib, bool):
+        vram = 0.0
+    else:
+        try:
+            vram = float(vram_gib)
+        except (TypeError, ValueError):
+            vram = 0.0
+        if not math.isfinite(vram) or vram < 0.0:
+            vram = 0.0
 
     lowbit_hits = tuple(sorted(norm_types & _GSQ_RCO_NEW_LOWBIT_TYPES))
     all_known = all(t in _GSQ_RCO_ALLOWED_SET for t in norm_types)
     lmhead_hits = tuple(sorted(norm_types & _LMHEAD_W3_QUANT_TYPES))
 
     rec_mixed = bool(lowbit_hits)
-    rec_embd_cpu = (embd_norm in _EMBD_CPU_RECOMMEND_TYPES) and (0.0 < vram <= 16.0)
+    if model_gpu_bytes > 0 and vram > 0.0:
+        usable_vram_bytes = max(0, int(vram * (1024 ** 3)) - max(0, int(reserve_mib)) * (1024 ** 2))
+        total_with_embd = (
+            max(0, int(model_gpu_bytes))
+            + max(0, int(token_embd_bytes))
+            + max(0, int(dflash2_bytes))
+            + max(0, int(mmproj_bytes))
+            + max(0, int(kv_act_bytes))
+        )
+        rec_embd_cpu = (
+            (embd_norm in _EMBD_CPU_RECOMMEND_TYPES or embd_norm in _EMBD_QUANT_TYPES)
+            and (total_with_embd > usable_vram_bytes)
+        )
+    else:
+        rec_embd_cpu = (embd_norm in _EMBD_CPU_RECOMMEND_TYPES) and (0.0 < vram <= 16.0)
     rec_lmhead_w3 = bool(lmhead_hits) and ((0.0 < vram <= 16.0) or bool(lowbit_hits))
 
     recommended_env = {
@@ -107,7 +146,7 @@ def recommend_gsq_rco_runtime_env(
             else "no GSQ-RCO low-bit tensor types detected (default OFF)"
         ),
         "STRATA_GLIMMER_EMBD_CPU": (
-            f"token_embd is {embd_norm} on {vram:g} GiB VRAM; CPU residency saves ~2.5 GiB VRAM"
+            f"token_embd is {embd_norm} on {vram:g} GiB VRAM; CPU residency saves "f"~{(token_embd_bytes / (1024 ** 3)) if token_embd_bytes > 0 else 2.5:.2f} GiB VRAM"
             if rec_embd_cpu
             else f"CPU-resident token_embd not required (token_embd={embd_norm or 'unknown'}, vram_gib={vram:g})"
         ),
@@ -117,17 +156,32 @@ def recommend_gsq_rco_runtime_env(
             else "quantized LM-Head W3 fusion not triggered (default OFF)"
         ),
     }
+    eff_max_ctx = max(2048, min(int(max_ctx or GLIMMER_DEFAULT_MAX_CTX), GLIMMER_DEFAULT_MAX_CTX))
+    eff_ram_gib = max(0.0, float(ram_gib or 0.0))
+    recommended_kv_fmt = "k8v4" if eff_max_ctx >= 131072 else "q8_0"
+    kv_bytes_per_tok = {"q8_0": 7072, "k8v4": 5408, "q4_0": 3744}[recommended_kv_fmt]
+    embd_saved_bytes = (
+        max(0, GLIMMER_BF16_EMBD_REF_BYTES - int(token_embd_bytes))
+        if int(token_embd_bytes) > 0 and embd_norm in _EMBD_QUANT_TYPES
+        else 0
+    )
+    ddr5_ram_budget = compute_glimmer_ddr5_ram_budget(max_ctx=eff_max_ctx, ram_gib=eff_ram_gib)
     return {
         "default_off": not bool(opt_in),
         "recommended_env": recommended_env,
         "effective_env": effective_env,
         "reasons": reasons,
+        "ddr5_ram_budget": ddr5_ram_budget,
         "detected": {
             "new_lowbit_qtypes": lowbit_hits,
             "lmhead_quant_qtypes": lmhead_hits,
             "all_gsq_rco_known": all_known,
             "token_embd_qtype": embd_norm,
+            "token_embd_bytes": int(max(0, int(token_embd_bytes))),
+            "token_embd_saved_vs_bf16_bytes": embd_saved_bytes,
+            "token_embd_is_quantized": bool(embd_norm in _EMBD_QUANT_TYPES),
             "vram_gib": vram,
+            "max_ctx": eff_max_ctx,
         },
     }
 SCALAR_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,

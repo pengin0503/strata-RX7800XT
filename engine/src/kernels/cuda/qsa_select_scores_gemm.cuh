@@ -232,7 +232,7 @@ __global__ void __launch_bounds__(128, 2) block_scores_wmma_kernel(const float* 
         const int64_t b0 = (((int64_t) blockIdx.x * WITER + it) * 4 + warp) * 16;
         if (b0 >= reach || b0 >= hi_nbid) break;          // warp-uniform; later tiles start higher
         const int64_t row = b0 + l16;
-        const bool rv = row < hi_nbid && row < max_blocks;
+        const bool rv = row < reach && row < hi_nbid && row < max_blocks;
         const float* kp = pooled + (rv ? row : 0) * IDX_DIM + SEL_KOFF(g);
         // acc: the hi*hi products; cor: the five smaller ones (<= 2^-8 of it). Kept apart and added once at the end: a
         // correction summed into the big accumulator is rounded to ITS ulp at every one of the 48 steps (measured: 8e-7

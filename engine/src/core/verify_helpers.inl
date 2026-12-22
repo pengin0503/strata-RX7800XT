@@ -52,9 +52,12 @@ inline int env_opt_bool(const char* name) {
     return ::strata::platform::parse_env_int(name, 0) != 0 ? 1 : 0;
 }
 inline std::chrono::seconds verify_timeout_s() {
-    constexpr int kDefSec = 30;   // #5718: ROCm/Linux memory-pressure reclaim can delay a layer past 20 s
-    const int s = ::strata::platform::parse_env_int("STRATA_VERIFY_TIMEOUT_S", kDefSec);
-    return std::chrono::seconds(s > 0 ? s : kDefSec);
+    static const std::chrono::seconds kCached = []() {
+        constexpr int kDefSec = 30;   // #5718: ROCm/Linux memory-pressure reclaim can delay a layer past 20 s
+        const int s = ::strata::platform::parse_env_int("STRATA_VERIFY_TIMEOUT_S", kDefSec);
+        return std::chrono::seconds(s > 0 ? s : kDefSec);
+    }();
+    return kCached;
 }
 inline bool verify_strict_fence() {
     return ::strata::platform::env_bool("STRATA_VERIFY_STRICT_FENCE", false);

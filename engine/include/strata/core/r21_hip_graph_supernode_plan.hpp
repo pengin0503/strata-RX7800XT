@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core::r21 {
 
@@ -513,5 +514,39 @@ private:
     SchedulerStats stats_{};
     uint64_t next_seq_id_ = 0;
 };
+
+
+// Wave s11p76: Supernode graph node cache keys, skippable filter & 16 GiB capture buckets.
+using Wave5GraphNodeKind = ::strata::gfx1101::ext_wave5::GraphNodeKind;
+using Wave5GraphNodeCacheKey = ::strata::gfx1101::ext_wave5::GraphNodeCacheKey;
+using Wave5CaptureBucketList = ::strata::gfx1101::ext_wave5::CaptureBucketList;
+
+struct Wave5GraphNodeCacheKeyHash {
+    std::size_t operator()(const Wave5GraphNodeCacheKey& k) const noexcept {
+        std::uint64_t x = static_cast<std::uint64_t>(k.raw_handle) ^ (k.capture_id * 0x9e3779b97f4a7c15ULL);
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        return static_cast<std::size_t>(x);
+    }
+};
+
+[[nodiscard]] constexpr bool is_skippable_supernode_node_kind(Wave5GraphNodeKind kind) noexcept {
+    return ::strata::gfx1101::ext_wave5::is_skippable_graph_node_kind(kind);
+}
+
+[[nodiscard]] constexpr Wave5GraphNodeCacheKey make_wave5_node_cache_key(
+    uintptr_t raw_handle,
+    uint64_t capture_id) noexcept {
+    return Wave5GraphNodeCacheKey{raw_handle, capture_id};
+}
+
+[[nodiscard]] constexpr Wave5CaptureBucketList compute_supernode_capture_buckets(
+    uint32_t max_num_seqs,
+    bool tight_16gb_vram = true,
+    uint32_t spec_align = 1u) noexcept {
+    return ::strata::gfx1101::ext_wave5::compute_capture_buckets(
+        max_num_seqs, tight_16gb_vram, spec_align);
+}
 
 }  // namespace strata::core::r21

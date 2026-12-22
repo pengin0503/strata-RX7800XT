@@ -16,6 +16,8 @@ from serve.structured import extract_json
 # chunk sends exactly one PP, that one: a client would see a bar that appears already full.  Such a line is dropped, and
 # the answer's first token ends the progress for the client anyway.
 PP_DONE_TAIL = 64
+#: #8535: non-empty signature on /v1/messages thinking blocks so strict clients (pi-ai) keep them as thinking.
+THINKING_SIGNATURE = "strata"
 
 
 class LPLines(collections.deque):
@@ -424,6 +426,11 @@ def anthropic_collect(events) -> dict:
                 key, part = "thinking", d["thinking"]
             elif dtype == "input_json_delta":      # input_json_delta pieces: parsed when complete
                 key, part = "_json", d["partial_json"]
+            elif dtype == "signature_delta":       # #8535: thinking block signature emitted before stop
+                target = cur_block if cur_block is not None else (blocks[-1] if blocks else None)
+                if target is not None:
+                    target["signature"] = d["signature"]
+                continue
             else:
                 continue
             if key == cur_key and cur_buf is not None:

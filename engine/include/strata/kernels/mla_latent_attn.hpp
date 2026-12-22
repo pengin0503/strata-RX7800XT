@@ -24,6 +24,7 @@
 #include <cstdint>
 
 #include <cuda_runtime.h>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::kernels {
 
@@ -129,5 +130,24 @@ cudaError_t mla_latent_attn_partials(const MlaLatentArgs& a, cudaStream_t stream
 
 // Only the merge of existing partials (n_split taken from the plan of `a`).
 cudaError_t mla_latent_attn_merge(const MlaLatentArgs& a, cudaStream_t stream);
+
+
+// Wave s11p76: FlashMLA absorbed tile config & split-KV metadata aliases for gfx1101.
+using MlaWave5AbsorbedTileConfig = ::strata::gfx1101::ext_wave5::MlaAbsorbedTileConfig;
+using MlaWave5DecodingSchedMeta = ::strata::gfx1101::ext_wave5::DecodingSchedMeta;
+using MlaWave5SplitKvMetaParams = ::strata::gfx1101::ext_wave5::SplitKvMetaParams;
+
+inline constexpr MlaWave5AbsorbedTileConfig kDefaultMlaWave5TileConfig{};
+
+[[nodiscard]] constexpr MlaWave5AbsorbedTileConfig mla_wave5_tile_config_for(
+    int d_latent,
+    int d_rope,
+    int elem_bytes = 2) noexcept {
+    MlaWave5AbsorbedTileConfig cfg{};
+    cfg.d_latent = (d_latent > 0) ? d_latent : 512;
+    cfg.d_rope = (d_rope > 0) ? d_rope : 64;
+    cfg.elem_bytes = (elem_bytes >= 2) ? elem_bytes : 2;
+    return cfg;
+}
 
 }  // namespace strata::kernels

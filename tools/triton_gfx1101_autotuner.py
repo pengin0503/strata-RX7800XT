@@ -2,7 +2,7 @@
 """Triton / MLIR ROCm gfx1101 Auto-Tuner for NemoChonk DSA/MoE + Qwen4 GDN/MoE.
 
 Hardware target: AMD Radeon RX 7800 XT (RDNA3 / gfx1101) on Ubuntu 24.04.5 LTS + ROCm 10.2.
-- 60 CU / 30 WGP, Wave32, 32 KiB LDS per CU (64 KiB per WGP), 64 MiB MALL
+- 60 CU / 30 WGP, Wave32, 64 KiB LDS per CU (128 KiB per WGP), 64 MiB MALL
 - 624 GB/s peak GDDR6 (~510 GB/s sustained), 74.6 TFLOPS peak / 67.1 TFLOPS @ 212W PPT
 
 Supports:

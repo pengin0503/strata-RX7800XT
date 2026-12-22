@@ -32,6 +32,15 @@
 #include <limits>
 #include <span>
 #include <vector>
+#if defined(__has_include)
+#if __has_include("strata/gfx1101/rdna3_external_wave3_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#else
+#include "../../include/strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#endif
+#else
+#include "../../include/strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#endif
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
@@ -51,6 +60,13 @@ inline constexpr uint32_t kDefaultVocabSize = GlimmerConfig::kVocabSize;      //
 inline constexpr uint32_t kMaxBlockTokens = DFlash2Config::kBlockSize;        // 16
 inline constexpr uint32_t kMaxDraftTokens = DFlash2Config::kMaxDraftTokens;   // 15
 inline constexpr uint32_t kWaveSizeGfx1101 = 32U;                             // RDNA3 Wave32
+
+// Wave s11p74: FP32 Gumbel-keyed score helper & host-side SenseReversingGridBarrier
+[[nodiscard]] inline float gumbel_keyed_score_f32(float logit, float u_uniform_01) noexcept {
+  return static_cast<float>(
+      ::strata::gfx1101::ext_wave3::gumbel_keyed_score<false>(logit, u_uniform_01));
+}
+using SamplerGridBarrier = ::strata::gfx1101::ext_wave3::SenseReversingGridBarrier;
 
 // Exact D2H payload sizes:
 //   accepted_tokens[16] (64 B) + accepted_count (4 B) = 68 B core payload

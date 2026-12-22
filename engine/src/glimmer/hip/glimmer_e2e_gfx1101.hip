@@ -25,85 +25,26 @@
 #define GGML_COMMON_IMPL_HIP
 #endif
 #include "strata/quant/strata-quant-common.h"
+#include "glimmer_device_common.cuh"
 
 namespace strata::glimmer::e2e_hip {
 
 namespace {
 
-__device__ __forceinline__ float wave32_sum(float v) {
-  // gfx1101 Wave32 permlanex16 + DPP suffix scan, then broadcast lane 0 (1 ds_bpermute).
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
-  v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x108, 0xf, 0xf, true));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x104, 0xf, 0xf, true));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x102, 0xf, 0xf, true));
-  v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x101, 0xf, 0xf, true));
-  // DPP sequence is a per-16-lane suffix scan; lane 0 holds the full wave sum.
-  v = __shfl(v, 0, 32);
-#else
-  v += __shfl_xor(v, 16, 32);
-  v += __shfl_xor(v, 8, 32);
-  v += __shfl_xor(v, 4, 32);
-  v += __shfl_xor(v, 2, 32);
-  v += __shfl_xor(v, 1, 32);
-#endif
-  return v;
-}
-
-__device__ __forceinline__ float wave32_max(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
-  constexpr int kNegInf = static_cast<int>(0xff800000u);
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(kNegInf, __float_as_int(v), 0x108, 0xf, 0xf, true)));
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(kNegInf, __float_as_int(v), 0x104, 0xf, 0xf, true)));
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(kNegInf, __float_as_int(v), 0x102, 0xf, 0xf, true)));
-  v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(kNegInf, __float_as_int(v), 0x101, 0xf, 0xf, true)));
-  // DPP suffix scan; broadcast the reduced maximum from lane 0.
-  v = __shfl(v, 0, 32);
-#else
-  v = fmaxf(v, __shfl_xor(v, 16, 32));
-  v = fmaxf(v, __shfl_xor(v, 8, 32));
-  v = fmaxf(v, __shfl_xor(v, 4, 32));
-  v = fmaxf(v, __shfl_xor(v, 2, 32));
-  v = fmaxf(v, __shfl_xor(v, 1, 32));
-#endif
-  return v;
-}
-
-__device__ __forceinline__ uint16_t ld_u16_unaligned(const uint8_t* p) {
-  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8U);
-}
-
-__device__ __forceinline__ uint32_t ld_u32_unaligned(const uint8_t* p) {
-  return static_cast<uint32_t>(p[0]) |
-         (static_cast<uint32_t>(p[1]) << 8U) |
-         (static_cast<uint32_t>(p[2]) << 16U) |
-         (static_cast<uint32_t>(p[3]) << 24U);
-}
-
-__device__ __forceinline__ float f16_bits_to_f32(uint16_t h) {
-  __half hh;
-  __builtin_memcpy(&hh, &h, sizeof(h));
-  return __half2float(hh);
-}
-
-__device__ __forceinline__ uint16_t f32_to_f16_bits(float v) {
-  __half hh = __float2half(v);
-  uint16_t bits;
-  __builtin_memcpy(&bits, &hh, sizeof(bits));
-  return bits;
-}
-
-__device__ __forceinline__ void get_scale_min_k4_dev(
-    int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
-  if (j < 4) {
-    d = q[j] & 63U;
-    m = q[j + 4] & 63U;
-  } else {
-    d = (q[j + 4] & 0x0FU) | ((q[j - 4] >> 6U) << 4U);
-    m = (q[j + 4] >> 4U) | ((q[j] >> 6U) << 4U);
-  }
-}
+// Wave s11p67: delegate Wave32 reductions, align-safe loads, FP16 bit conv, and Q4_K scale/min to glimmer_device_common.cuh.
+using strata::glimmer::hip_common::wave32_sum;
+using strata::glimmer::hip_common::wave32_max;
+using strata::glimmer::hip_common::ld_u16_unaligned;
+using strata::glimmer::hip_common::ld_u32_unaligned;
+using strata::glimmer::hip_common::fast_ld_u16;
+using strata::glimmer::hip_common::fast_ld_u32_align2;
+using strata::glimmer::hip_common::fast_ld_u32_align4;
+using strata::glimmer::hip_common::f16_bits_to_f32;
+using strata::glimmer::hip_common::f32_to_f16_bits;
+using strata::glimmer::hip_common::get_scale_min_k4_dev;
+using strata::glimmer::hip_common::swar_sign_negate_i8x4;
+using strata::glimmer::hip_common::rdna3_sudot4_su;
+using strata::glimmer::hip_common::rdna3_sudot4_ss;
 
 // ----------------------------------------------------------------------------
 // 1. Embedding Lookup (Q4_K -> F32[H])
@@ -139,6 +80,131 @@ void embd_q4k_kernel(
     out[b * 256 + tid] = d * static_cast<float>(sc_u8) * static_cast<float>(qval) -
                          dmin * static_cast<float>(m_u8);
   }
+}
+
+// Wave s11p62: GPU-resident BF16 Token Embedding Lookup (uint4 vectorized)
+__global__ __launch_bounds__(256)
+void embd_bf16_kernel(
+    const uint16_t* __restrict__ w_bf16,
+    int32_t token_id,
+    float* __restrict__ out,
+    int H) {
+  const int tid = static_cast<int>(threadIdx.x);
+  if (w_bf16 == nullptr || out == nullptr || H <= 0) return;
+  if (token_id < 0) {
+    for (int i = tid; i < H; i += 256) out[i] = 0.0f;
+    return;
+  }
+  const uint16_t* row = w_bf16 + static_cast<size_t>(token_id) * static_cast<size_t>(H);
+  const bool aligned16 =
+      ((H & 7) == 0) &&
+      ((reinterpret_cast<uintptr_t>(row) & 15U) == 0U) &&
+      ((reinterpret_cast<uintptr_t>(out) & 15U) == 0U);
+  if (aligned16) {
+    const int nvec = H >> 3;
+    const uint4* row4 = reinterpret_cast<const uint4*>(row);
+    float4* out4 = reinterpret_cast<float4*>(out);
+    for (int i = tid; i < nvec; i += 256) {
+      const uint4 v = row4[i];
+      out4[i * 2 + 0] = make_float4(
+          __uint_as_float((v.x & 0xFFFFU) << 16U),
+          __uint_as_float(v.x & 0xFFFF0000U),
+          __uint_as_float((v.y & 0xFFFFU) << 16U),
+          __uint_as_float(v.y & 0xFFFF0000U));
+      out4[i * 2 + 1] = make_float4(
+          __uint_as_float((v.z & 0xFFFFU) << 16U),
+          __uint_as_float(v.z & 0xFFFF0000U),
+          __uint_as_float((v.w & 0xFFFFU) << 16U),
+          __uint_as_float(v.w & 0xFFFF0000U));
+    }
+  } else {
+    for (int i = tid; i < H; i += 256) {
+      out[i] = __uint_as_float(static_cast<uint32_t>(row[i]) << 16U);
+    }
+  }
+}
+
+// Wave s11p63: GPU-resident Q6_K (qtype == 14U, 210 B / 256 elems) token_embd -> F32[H]
+__device__ __forceinline__ void embd_q6k_row_to_f32(
+    const uint8_t* __restrict__ w_q6k,
+    int32_t token_id,
+    float* __restrict__ out,
+    int H) {
+  const int tid = static_cast<int>(threadIdx.x);
+  if (token_id < 0) {
+    for (int i = tid; i < H; i += 256) out[i] = 0.0f;
+    return;
+  }
+  const int nb = H >> 8;
+  const uint8_t* row = w_q6k +
+      static_cast<uint64_t>(token_id) * static_cast<uint64_t>(nb) * 210ULL;
+  const int n128     = tid >> 7;
+  const int quarter  = (tid >> 5) & 3;
+  const int l        = tid & 31;
+  const int is       = l >> 4;
+  const int ql_idx   = n128 * 64 + ((quarter & 1) << 5) + l;
+  const int ql_shift = (quarter >> 1) << 2;
+  const int qh_idx   = 128 + n128 * 32 + l;
+  const int qh_shift = quarter << 1;
+  const int sc_idx   = 192 + n128 * 8 + quarter * 2 + is;
+  for (int b = 0; b < nb; ++b) {
+    const uint8_t* blk = row + static_cast<uint64_t>(b) * 210ULL;
+    const float d_raw = f16_bits_to_f32(ld_u16_unaligned(blk + 208));
+    const float d = isfinite(d_raw) ? d_raw : 0.0f;
+    const uint32_t low = (static_cast<uint32_t>(blk[ql_idx]) >> ql_shift) & 0x0FU;
+    const uint32_t hi  = (static_cast<uint32_t>(blk[qh_idx]) >> qh_shift) & 0x03U;
+    const int32_t  q   = static_cast<int32_t>(low | (hi << 4U)) - 32;
+    const int8_t   sc  = static_cast<int8_t>(blk[sc_idx]);
+    out[b * 256 + tid] = d * static_cast<float>(sc) * static_cast<float>(q);
+  }
+}
+
+__global__ __launch_bounds__(256)
+void embd_q6k_kernel(
+    const uint8_t* __restrict__ w_q6k,
+    int32_t token_id,
+    float* __restrict__ out,
+    int H) {
+  if (w_q6k == nullptr || out == nullptr || H <= 0 || ((H & 255) != 0)) return;
+  embd_q6k_row_to_f32(w_q6k, token_id, out, H);
+}
+
+// Wave s11p63: GPU-resident Q8_0 (qtype == 8U, 34 B / 32 elems, align-safe) token_embd -> F32[H]
+__device__ __forceinline__ void embd_q8_0_row_to_f32(
+    const uint8_t* __restrict__ w_q8_0,
+    int32_t token_id,
+    float* __restrict__ out,
+    int H) {
+  const int tid = static_cast<int>(threadIdx.x);
+  if (token_id < 0) {
+    for (int i = tid; i < H; i += 256) out[i] = 0.0f;
+    return;
+  }
+  const int nb = (H + 31) >> 5;
+  const uint8_t* row = w_q8_0 +
+      static_cast<uint64_t>(token_id) * static_cast<uint64_t>(nb) * 34ULL;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  for (int b = warp; b < nb; b += 8) {
+    const uint8_t* blk = row + static_cast<uint64_t>(b) * 34ULL;
+    const float d_raw = f16_bits_to_f32(ld_u16_unaligned(blk));
+    const float d = isfinite(d_raw) ? d_raw : 0.0f;
+    const int8_t q = static_cast<int8_t>(blk[2 + lane]);
+    const int out_idx = (b << 5) + lane;
+    if (out_idx < H) {
+      out[out_idx] = d * static_cast<float>(q);
+    }
+  }
+}
+
+__global__ __launch_bounds__(256)
+void embd_q8_0_kernel(
+    const uint8_t* __restrict__ w_q8_0,
+    int32_t token_id,
+    float* __restrict__ out,
+    int H) {
+  if (w_q8_0 == nullptr || out == nullptr || H <= 0) return;
+  embd_q8_0_row_to_f32(w_q8_0, token_id, out, H);
 }
 
 // ----------------------------------------------------------------------------
@@ -520,8 +586,11 @@ void gqa16_attn_gated_kernel(
   float l_loc = 0.0f;
   float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
+  int slot = t_start + warp;
+  if (is_swa) {
+    slot = swa_pow2 ? (slot & (swa_window - 1)) : (slot % swa_window);
+  }
   for (int t = t_start + warp; t < t_end; t += 4) {
-    const int slot = is_swa ? (swa_pow2 ? (t & (swa_window - 1)) : (t % swa_window)) : t;
     const size_t base = (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(kvh)) * 128ULL;
     const uint16_t* kc = k_cache + base;
     const uint16_t* vc = v_cache + base;
@@ -532,18 +601,40 @@ void gqa16_attn_gated_kernel(
                 q3 * f16_bits_to_f32(kc[lane + 96]);
     const float score = wave32_sum(dot) * inv_sqrt_d_log2e;
 
-    if (!isfinite(score)) continue;
-    const float m_new = fmaxf(m_loc, score);
-    const float d_old = m_loc - m_new;
-    const float d_cur = score - m_new;
-    const float alpha = (l_loc > 0.0f && isfinite(d_old) && d_old > -126.9f) ? exp2f(d_old) : 0.0f;
-    const float p = (isfinite(d_cur) && d_cur > -126.9f) ? exp2f(d_cur) : 0.0f;
-    l_loc = l_loc * alpha + p;
-    o0 = o0 * alpha + p * f16_bits_to_f32(vc[lane]);
-    o1 = o1 * alpha + p * f16_bits_to_f32(vc[lane + 32]);
-    o2 = o2 * alpha + p * f16_bits_to_f32(vc[lane + 64]);
-    o3 = o3 * alpha + p * f16_bits_to_f32(vc[lane + 96]);
-    m_loc = m_new;
+    if (isfinite(score)) {
+      if (l_loc == 0.0f) {
+        m_loc = score;
+        l_loc = 1.0f;
+        o0 = f16_bits_to_f32(vc[lane]);
+        o1 = f16_bits_to_f32(vc[lane + 32]);
+        o2 = f16_bits_to_f32(vc[lane + 64]);
+        o3 = f16_bits_to_f32(vc[lane + 96]);
+      } else if (score > m_loc) {
+        const float d_old = m_loc - score;
+        const float alpha = (isfinite(d_old) && d_old > -126.9f) ? exp2f(d_old) : 0.0f;
+        l_loc = l_loc * alpha + 1.0f;
+        o0 = o0 * alpha + f16_bits_to_f32(vc[lane]);
+        o1 = o1 * alpha + f16_bits_to_f32(vc[lane + 32]);
+        o2 = o2 * alpha + f16_bits_to_f32(vc[lane + 64]);
+        o3 = o3 * alpha + f16_bits_to_f32(vc[lane + 96]);
+        m_loc = score;
+      } else {
+        const float d_cur = score - m_loc;
+        if (isfinite(d_cur) && d_cur > -126.9f) {
+          const float p = exp2f(d_cur);
+          l_loc += p;
+          o0 = fmaf(p, f16_bits_to_f32(vc[lane]), o0);
+          o1 = fmaf(p, f16_bits_to_f32(vc[lane + 32]), o1);
+          o2 = fmaf(p, f16_bits_to_f32(vc[lane + 64]), o2);
+          o3 = fmaf(p, f16_bits_to_f32(vc[lane + 96]), o3);
+        }
+      }
+    }
+    slot += 4;
+    if (is_swa && slot >= swa_window) {
+      slot -= swa_window;
+      if (slot >= swa_window) slot %= swa_window;
+    }
   }
 
   // Merge 4 warps in LDS
@@ -826,6 +917,28 @@ void launch_embd_q4k(
   hipLaunchKernelGGL(embd_q4k_kernel, dim3(1), dim3(256), 0, stream, d_tok_embd_q4k, token_id, d_out, H);
 }
 
+void launch_embd_bf16(
+    const uint16_t* d_tok_embd_bf16, int32_t token_id, float* d_out, int H, hipStream_t stream) {
+  if (d_tok_embd_bf16 == nullptr || d_out == nullptr || H <= 0) return;
+  hipLaunchKernelGGL(embd_bf16_kernel, dim3(1), dim3(256), 0, stream, d_tok_embd_bf16, token_id, d_out, H);
+}
+
+void launch_embd_q6k(
+    const uint8_t* d_tok_embd_q6k, int32_t token_id,
+    float* d_out, int H, hipStream_t stream) {
+  if (d_tok_embd_q6k == nullptr || d_out == nullptr || H <= 0 || ((H & 255) != 0)) return;
+  hipLaunchKernelGGL(embd_q6k_kernel, dim3(1), dim3(256), 0, stream,
+                     d_tok_embd_q6k, token_id, d_out, H);
+}
+
+void launch_embd_q8_0(
+    const uint8_t* d_tok_embd_q8_0, int32_t token_id,
+    float* d_out, int H, hipStream_t stream) {
+  if (d_tok_embd_q8_0 == nullptr || d_out == nullptr || H <= 0) return;
+  hipLaunchKernelGGL(embd_q8_0_kernel, dim3(1), dim3(256), 0, stream,
+                     d_tok_embd_q8_0, token_id, d_out, H);
+}
+
 void launch_lora_embd_f32(
     const float* d_lora_a, const float* d_lora_b, int32_t token_id, float scale,
     float* d_out, int H, int /*V*/, int rank, hipStream_t stream) {
@@ -928,63 +1041,24 @@ struct alignas(4) block_q8_1_e2e {
 };
 static_assert(sizeof(block_q8_1_e2e) == 36, "block_q8_1_e2e must be 36 bytes");
 
-// Fast 2-byte aligned loads (block_iq3_xxs = 98 B, block_q8_0 = 34 B are 2-byte aligned;
-// block_q4_K = 144 B is 16-byte aligned). Avoid byte-level __builtin_nontemporal_load!
-__device__ __forceinline__ uint16_t fast_ld_u16(const uint8_t* p) {
-  return *reinterpret_cast<const uint16_t*>(p);
-}
-
-__device__ __forceinline__ uint32_t fast_ld_u32_align2(const uint8_t* p) {
-  const uint16_t lo = *reinterpret_cast<const uint16_t*>(p);
-  const uint16_t hi = *reinterpret_cast<const uint16_t*>(p + 2);
-  return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16U);
-}
-
-__device__ __forceinline__ uint32_t fast_ld_u32_align4(const uint8_t* p) {
-  return *reinterpret_cast<const uint32_t*>(p);
-}
-
-__device__ __forceinline__ int32_t rdna3_sudot4_su(int32_t a_signed, uint32_t b_unsigned, int32_t acc) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__gfx1101__))
-  return __builtin_amdgcn_sudot4(true, a_signed, false, static_cast<int32_t>(b_unsigned), acc, false);
-#else
-  int32_t s = acc;
-  for (int i = 0; i < 4; ++i) {
-    int8_t av = static_cast<int8_t>((a_signed >> (i * 8)) & 0xFF);
-    uint8_t bv = static_cast<uint8_t>((b_unsigned >> (i * 8)) & 0xFF);
-    s += static_cast<int32_t>(av) * static_cast<int32_t>(bv);
-  }
-  return s;
-#endif
-}
-
-__device__ __forceinline__ int32_t rdna3_sudot4_ss(int32_t a_signed, int32_t b_signed, int32_t acc) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__gfx1101__))
-  return __builtin_amdgcn_sudot4(true, a_signed, true, b_signed, acc, false);
-#else
-  int32_t s = acc;
-  for (int i = 0; i < 4; ++i) {
-    int8_t av = static_cast<int8_t>((a_signed >> (i * 8)) & 0xFF);
-    int8_t bv = static_cast<int8_t>((b_signed >> (i * 8)) & 0xFF);
-    s += static_cast<int32_t>(av) * static_cast<int32_t>(bv);
-  }
-  return s;
-#endif
-}
+// Wave s11p67: fast_ld_u16/u32_align{2,4} and rdna3_sudot4_{su,ss} imported from glimmer_device_common.cuh.
 
 // Quantize 32 elements (1 per lane of a Wave32) into a block_q8_1_e2e
 __device__ __forceinline__ void wave32_quantize_q8_1_store(
     float val, int lane, block_q8_1_e2e* dst) {
-  const float amax = wave32_max(fabsf(val));
-  const float d = amax * (1.0f / 127.0f);
-  const float inv_d = (d > 0.0f) ? (127.0f / amax) : 0.0f;
-  int q = __float2int_rn(val * inv_d);
+  const float safe_val = isfinite(val) ? val : 0.0f;
+  const float amax = wave32_max(fabsf(safe_val));
+  const float d_raw = (isfinite(amax) && amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  const float d = fminf(d_raw, 65504.0f);
+  const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+  int q = __float2int_rn(safe_val * inv_d);
   q = max(-127, min(127, q));
   dst->qs[lane] = static_cast<int8_t>(q);
   const float qsum = wave32_sum(static_cast<float>(q));
   if (lane == 0) {
-    dst->d_bits = f32_to_f16_bits(d);
-    dst->s_bits = f32_to_f16_bits(d * qsum);
+    const uint16_t d_bits = f32_to_f16_bits(d);
+    dst->d_bits = d_bits;
+    dst->s_bits = f32_to_f16_bits(f16_bits_to_f32(d_bits) * qsum);
   }
 }
 
@@ -1036,7 +1110,7 @@ void rmsnorm_q8_1_kernel(
     const float sc = (w != nullptr) ? w[idx] : 1.0f;
     const float v = in[idx] * inv_rms * sc;
     if (out_f32 != nullptr) out_f32[idx] = v;
-    wave32_quantize_q8_1_store(v, lane, out_q8 + b);
+    if (out_q8 != nullptr) wave32_quantize_q8_1_store(v, lane, out_q8 + b);
   }
 }
 
@@ -1076,7 +1150,8 @@ void post_norm_res_next_norm_q8_1_kernel(
   float tot1 = (lane < 8) ? s_sum1[lane] : 0.0f;
   tot1 = wave32_sum(tot1);
   if (H <= 0) return;
-  const float inv_rms1 = rsqrtf(fmaxf(tot1 / static_cast<float>(H) + eps_post, 1.0e-12f));
+  const float rms1_raw = tot1 / static_cast<float>(H) + eps_post;
+  const float inv_rms1 = isfinite(rms1_raw) ? rsqrtf(fmaxf(rms1_raw, 1.0e-12f)) : 0.0f;
 
   // Pass 2: res += sub * inv_rms1 * w_post, cache in LDS s_res4, accumulate ss2
   float ss2 = 0.0f;
@@ -1097,7 +1172,8 @@ void post_norm_res_next_norm_q8_1_kernel(
   __syncthreads();
   float tot2 = (lane < 8) ? s_sum2[lane] : 0.0f;
   tot2 = wave32_sum(tot2);
-  const float inv_rms2 = rsqrtf(fmaxf(tot2 / static_cast<float>(H) + eps_next, 1.0e-12f));
+  const float rms2_raw = tot2 / static_cast<float>(H) + eps_next;
+  const float inv_rms2 = isfinite(rms2_raw) ? rsqrtf(fmaxf(rms2_raw, 1.0e-12f)) : 0.0f;
 
   // Pass 3: Read res from LDS (0 HBM read!), write optional F32 + Q8_1
   const float* s_res = reinterpret_cast<const float*>(s_res4);
@@ -1123,13 +1199,7 @@ __device__ __forceinline__ int32_t apply_4signs_pack_i8x4(const int8_t* xp, uint
       (static_cast<uint32_t>(static_cast<uint8_t>(x3)) << 24U));
 }
 
-// Wave 4: 3-op branchless SWAR 4-byte 2's complement sign negate (Lean 4 Thm 70 proved!)
-// Valid for all iq3xxs_grid entries (all bytes in {1,3,5,7,9,11,13,15} >= 1 -> zero inter-byte carry).
-__device__ __forceinline__ int32_t swar_sign_negate_i8x4(uint32_t g, uint32_t s4) {
-  const uint32_t ones = (s4 * 0x00204081U) & 0x01010101U;
-  const uint32_t mask = ones * 0xFFU;
-  return static_cast<int32_t>((g ^ mask) + ones);
-}
+// Wave s11p67: swar_sign_negate_i8x4 imported from glimmer_device_common.cuh.
 
 // Wave 4: 1 lane processes 1 full 32-elem sub-group (ib32) of 1 block_iq3_xxs!
 // -> 1 Wave32 processes 4 blocks (1,024 weights = 392 B) per iteration!
@@ -1328,11 +1398,22 @@ __device__ __forceinline__ float q4k_w5_sub32_lane(
   const uint8_t* qp = blk + 16 + j64 * 32;
 
   int32_t sumi = 0;
+  if ((reinterpret_cast<uintptr_t>(qp) & 15U) == 0U) {
+    const uint4 v0 = *reinterpret_cast<const uint4*>(qp);
+    const uint4 v1 = *reinterpret_cast<const uint4*>(qp + 16);
+    const uint32_t qw[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
 #pragma unroll
-  for (int q = 0; q < 8; ++q) {
-    const uint32_t q4 = fast_ld_u32_align4(qp + q * 4);
-    const uint32_t w4 = is_hi ? ((q4 >> 4U) & 0x0F0F0F0FU) : (q4 & 0x0F0F0F0FU);
-    sumi = rdna3_sudot4_su(x_qs[q], w4, sumi);
+    for (int q = 0; q < 8; ++q) {
+      const uint32_t w4 = is_hi ? ((qw[q] >> 4U) & 0x0F0F0F0FU) : (qw[q] & 0x0F0F0F0FU);
+      sumi = rdna3_sudot4_su(x_qs[q], w4, sumi);
+    }
+  } else {
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+      const uint32_t q4 = fast_ld_u32_align4(qp + q * 4);
+      const uint32_t w4 = is_hi ? ((q4 >> 4U) & 0x0F0F0F0FU) : (q4 & 0x0F0F0F0FU);
+      sumi = rdna3_sudot4_su(x_qs[q], w4, sumi);
+    }
   }
   return d * static_cast<float>(sc_u8) * xd * static_cast<float>(sumi) -
          dmin * static_cast<float>(m_u8) * xs;
@@ -1394,7 +1475,8 @@ void lmhead_q4k_q8_1_softcap_kernel(
 
 void launch_quantize_f32_to_q8_1(
     const float* d_in, uint8_t* d_out_q8_1, int K, hipStream_t stream) {
-  const int nwarps = K / 32;
+  if (K <= 0 || !d_in || !d_out_q8_1) return;
+  const int nwarps = (K + 31) / 32;
   const int blocks = (nwarps + 7) / 8;
   hipLaunchKernelGGL(quantize_f32_to_q8_1_kernel, dim3(blocks), dim3(256), 0, stream,
                      d_in, reinterpret_cast<block_q8_1_e2e*>(d_out_q8_1), K);
@@ -1479,7 +1561,8 @@ void post_norm_res_next_norm_f32_kernel(
   float tot1 = (lane < 8) ? s_sum1[lane] : 0.0f;
   tot1 = wave32_sum(tot1);
   if (H <= 0) return;
-  const float inv_rms1 = rsqrtf(fmaxf(tot1 / static_cast<float>(H) + eps_post, 1.0e-12f));
+  const float rms1_raw = tot1 / static_cast<float>(H) + eps_post;
+  const float inv_rms1 = isfinite(rms1_raw) ? rsqrtf(fmaxf(rms1_raw, 1.0e-12f)) : 0.0f;
 
   float ss2 = 0.0f;
   for (int i = tid; i < H4; i += 256) {
@@ -1499,7 +1582,8 @@ void post_norm_res_next_norm_f32_kernel(
   __syncthreads();
   float tot2 = (lane < 8) ? s_sum2[lane] : 0.0f;
   tot2 = wave32_sum(tot2);
-  const float inv_rms2 = rsqrtf(fmaxf(tot2 / static_cast<float>(H) + eps_next, 1.0e-12f));
+  const float rms2_raw = tot2 / static_cast<float>(H) + eps_next;
+  const float inv_rms2 = isfinite(rms2_raw) ? rsqrtf(fmaxf(rms2_raw, 1.0e-12f)) : 0.0f;
 
   for (int i = tid; i < H4; i += 256) {
     const float4 r = s_res4[i];
@@ -1578,19 +1662,8 @@ void launch_lmhead_q4k_q8_1_softcap(
 // ============================================================================
 namespace {
 
-using f16x2_v = _Float16 __attribute__((ext_vector_type(2)));
-
-__device__ __forceinline__ float rdna3_fdot2_u32(uint32_t a_h2, uint32_t b_h2, float acc) {
-  f16x2_v va, vb;
-  __builtin_memcpy(&va, &a_h2, 4);
-  __builtin_memcpy(&vb, &b_h2, 4);
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__gfx1101__))
-  return __builtin_amdgcn_fdot2(va, vb, acc, false);
-#else
-  return acc + static_cast<float>(va[0]) * static_cast<float>(vb[0]) +
-               static_cast<float>(va[1]) * static_cast<float>(vb[1]);
-#endif
-}
+// Wave s11p68: delegate rdna3_fdot2_u32 to glimmer_device_common.cuh.
+using strata::glimmer::hip_common::rdna3_fdot2_u32;
 
 __device__ __forceinline__ uint32_t pack_f16x2_from_f32(float a, float b) {
   const uint32_t lo = static_cast<uint32_t>(f32_to_f16_bits(a));
@@ -1647,7 +1720,8 @@ void post_norm_res_next_norm_f16_kernel(
   float tot1 = (lane < 8) ? s_sum1[lane] : 0.0f;
   tot1 = wave32_sum(tot1);
   if (H <= 0) return;
-  const float inv_rms1 = rsqrtf(fmaxf(tot1 / static_cast<float>(H) + eps_post, 1.0e-12f));
+  const float rms1_raw = tot1 / static_cast<float>(H) + eps_post;
+  const float inv_rms1 = isfinite(rms1_raw) ? rsqrtf(fmaxf(rms1_raw, 1.0e-12f)) : 0.0f;
 
   float ss2 = 0.0f;
   for (int i = tid; i < H4; i += 256) {
@@ -1667,7 +1741,8 @@ void post_norm_res_next_norm_f16_kernel(
   __syncthreads();
   float tot2 = (lane < 8) ? s_sum2[lane] : 0.0f;
   tot2 = wave32_sum(tot2);
-  const float inv_rms2 = rsqrtf(fmaxf(tot2 / static_cast<float>(H) + eps_next, 1.0e-12f));
+  const float rms2_raw = tot2 / static_cast<float>(H) + eps_next;
+  const float inv_rms2 = isfinite(rms2_raw) ? rsqrtf(fmaxf(rms2_raw, 1.0e-12f)) : 0.0f;
 
   for (int i = tid; i < H4; i += 256) {
     const float4 r = s_res4[i];
@@ -1864,6 +1939,69 @@ void launch_gemv_iq3xxs_fdot2_fused_gate_up_silu(
 // ============================================================================
 namespace {
 
+// Wave s11p62: Capture-safe indirect BF16 Token Embedding Lookup
+__global__ __launch_bounds__(256)
+void embd_bf16_indirect_kernel(
+    const uint16_t* __restrict__ w_bf16,
+    const StepStateDev* __restrict__ st,
+    float* __restrict__ out,
+    int H) {
+  const int tid = static_cast<int>(threadIdx.x);
+  if (w_bf16 == nullptr || st == nullptr || out == nullptr || H <= 0) return;
+  const int32_t token_id = st->token_id;
+  if (token_id < 0) {
+    for (int i = tid; i < H; i += 256) out[i] = 0.0f;
+    return;
+  }
+  const uint16_t* row = w_bf16 + static_cast<size_t>(token_id) * static_cast<size_t>(H);
+  const bool aligned16 =
+      ((H & 7) == 0) &&
+      ((reinterpret_cast<uintptr_t>(row) & 15U) == 0U) &&
+      ((reinterpret_cast<uintptr_t>(out) & 15U) == 0U);
+  if (aligned16) {
+    const int nvec = H >> 3;
+    const uint4* row4 = reinterpret_cast<const uint4*>(row);
+    float4* out4 = reinterpret_cast<float4*>(out);
+    for (int i = tid; i < nvec; i += 256) {
+      const uint4 v = row4[i];
+      out4[i * 2 + 0] = make_float4(
+          __uint_as_float((v.x & 0xFFFFU) << 16U),
+          __uint_as_float(v.x & 0xFFFF0000U),
+          __uint_as_float((v.y & 0xFFFFU) << 16U),
+          __uint_as_float(v.y & 0xFFFF0000U));
+      out4[i * 2 + 1] = make_float4(
+          __uint_as_float((v.z & 0xFFFFU) << 16U),
+          __uint_as_float(v.z & 0xFFFF0000U),
+          __uint_as_float((v.w & 0xFFFFU) << 16U),
+          __uint_as_float(v.w & 0xFFFF0000U));
+    }
+  } else {
+    for (int i = tid; i < H; i += 256) {
+      out[i] = __uint_as_float(static_cast<uint32_t>(row[i]) << 16U);
+    }
+  }
+}
+
+__global__ __launch_bounds__(256)
+void embd_q6k_indirect_kernel(
+    const uint8_t* __restrict__ w_q6k,
+    const StepStateDev* __restrict__ st,
+    float* __restrict__ out,
+    int H) {
+  if (w_q6k == nullptr || st == nullptr || out == nullptr || H <= 0 || ((H & 255) != 0)) return;
+  embd_q6k_row_to_f32(w_q6k, st->token_id, out, H);
+}
+
+__global__ __launch_bounds__(256)
+void embd_q8_0_indirect_kernel(
+    const uint8_t* __restrict__ w_q8_0,
+    const StepStateDev* __restrict__ st,
+    float* __restrict__ out,
+    int H) {
+  if (w_q8_0 == nullptr || st == nullptr || out == nullptr || H <= 0) return;
+  embd_q8_0_row_to_f32(w_q8_0, st->token_id, out, H);
+}
+
 __global__ __launch_bounds__(256)
 void embd_q4k_indirect_kernel(
     const uint8_t* __restrict__ w_q4k,
@@ -1872,7 +2010,10 @@ void embd_q4k_indirect_kernel(
     int H) {
   if (st == nullptr || w_q4k == nullptr || out == nullptr || H <= 0) return;
   const int32_t token_id = st->token_id;
-  if (token_id < 0) return;
+  if (token_id < 0) {
+    for (int i = static_cast<int>(threadIdx.x); i < H; i += static_cast<int>(blockDim.x)) out[i] = 0.0f;
+    return;
+  }
   const int nb = H / 256;
   const uint8_t* row = w_q4k + static_cast<size_t>(token_id) * static_cast<size_t>(nb) * 144ULL;
   const int tid = static_cast<int>(threadIdx.x);
@@ -2019,8 +2160,11 @@ void gqa16_attn_gated_indirect_kernel(
   float l_loc = 0.0f;
   float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
+  int slot = t_start + warp;
+  if (is_swa) {
+    slot = swa_pow2 ? (slot & (swa_window - 1)) : (slot % swa_window);
+  }
   for (int t = t_start + warp; t < t_end; t += 4) {
-    const int slot = is_swa ? (swa_pow2 ? (t & (swa_window - 1)) : (t % swa_window)) : t;
     const size_t base = (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(kvh)) * 128ULL;
     const uint16_t* kc = k_cache + base;
     const uint16_t* vc = v_cache + base;
@@ -2031,18 +2175,40 @@ void gqa16_attn_gated_indirect_kernel(
                 q3 * f16_bits_to_f32(kc[lane + 96]);
     const float score = wave32_sum(dot) * inv_sqrt_d_log2e;
 
-    if (!isfinite(score)) continue;
-    const float m_new = fmaxf(m_loc, score);
-    const float d_old = m_loc - m_new;
-    const float d_cur = score - m_new;
-    const float alpha = (l_loc > 0.0f && isfinite(d_old) && d_old > -126.9f) ? exp2f(d_old) : 0.0f;
-    const float p = (isfinite(d_cur) && d_cur > -126.9f) ? exp2f(d_cur) : 0.0f;
-    l_loc = l_loc * alpha + p;
-    o0 = o0 * alpha + p * f16_bits_to_f32(vc[lane]);
-    o1 = o1 * alpha + p * f16_bits_to_f32(vc[lane + 32]);
-    o2 = o2 * alpha + p * f16_bits_to_f32(vc[lane + 64]);
-    o3 = o3 * alpha + p * f16_bits_to_f32(vc[lane + 96]);
-    m_loc = m_new;
+    if (isfinite(score)) {
+      if (l_loc == 0.0f) {
+        m_loc = score;
+        l_loc = 1.0f;
+        o0 = f16_bits_to_f32(vc[lane]);
+        o1 = f16_bits_to_f32(vc[lane + 32]);
+        o2 = f16_bits_to_f32(vc[lane + 64]);
+        o3 = f16_bits_to_f32(vc[lane + 96]);
+      } else if (score > m_loc) {
+        const float d_old = m_loc - score;
+        const float alpha = (isfinite(d_old) && d_old > -126.9f) ? exp2f(d_old) : 0.0f;
+        l_loc = l_loc * alpha + 1.0f;
+        o0 = o0 * alpha + f16_bits_to_f32(vc[lane]);
+        o1 = o1 * alpha + f16_bits_to_f32(vc[lane + 32]);
+        o2 = o2 * alpha + f16_bits_to_f32(vc[lane + 64]);
+        o3 = o3 * alpha + f16_bits_to_f32(vc[lane + 96]);
+        m_loc = score;
+      } else {
+        const float d_cur = score - m_loc;
+        if (isfinite(d_cur) && d_cur > -126.9f) {
+          const float p = exp2f(d_cur);
+          l_loc += p;
+          o0 = fmaf(p, f16_bits_to_f32(vc[lane]), o0);
+          o1 = fmaf(p, f16_bits_to_f32(vc[lane + 32]), o1);
+          o2 = fmaf(p, f16_bits_to_f32(vc[lane + 64]), o2);
+          o3 = fmaf(p, f16_bits_to_f32(vc[lane + 96]), o3);
+        }
+      }
+    }
+    slot += 4;
+    if (is_swa && slot >= swa_window) {
+      slot -= swa_window;
+      if (slot >= swa_window) slot %= swa_window;
+    }
   }
 
   __shared__ float s_m[4];
@@ -2086,6 +2252,29 @@ void launch_embd_q4k_indirect(
   hipLaunchKernelGGL(embd_q4k_indirect_kernel, dim3(1), dim3(256), 0, stream, d_tok_embd_q4k, d_state, d_out, H);
 }
 
+void launch_embd_bf16_indirect(
+    const uint16_t* d_tok_embd_bf16, const StepStateDev* d_state, float* d_out, int H, hipStream_t stream) {
+  if (d_tok_embd_bf16 == nullptr || d_state == nullptr || d_out == nullptr || H <= 0) return;
+  hipLaunchKernelGGL(embd_bf16_indirect_kernel, dim3(1), dim3(256), 0, stream, d_tok_embd_bf16, d_state, d_out, H);
+}
+
+void launch_embd_q6k_indirect(
+    const uint8_t* d_tok_embd_q6k, const StepStateDev* d_state,
+    float* d_out, int H, hipStream_t stream) {
+  if (d_tok_embd_q6k == nullptr || d_state == nullptr || d_out == nullptr ||
+      H <= 0 || ((H & 255) != 0)) return;
+  hipLaunchKernelGGL(embd_q6k_indirect_kernel, dim3(1), dim3(256), 0, stream,
+                     d_tok_embd_q6k, d_state, d_out, H);
+}
+
+void launch_embd_q8_0_indirect(
+    const uint8_t* d_tok_embd_q8_0, const StepStateDev* d_state,
+    float* d_out, int H, hipStream_t stream) {
+  if (d_tok_embd_q8_0 == nullptr || d_state == nullptr || d_out == nullptr || H <= 0) return;
+  hipLaunchKernelGGL(embd_q8_0_indirect_kernel, dim3(1), dim3(256), 0, stream,
+                     d_tok_embd_q8_0, d_state, d_out, H);
+}
+
 void launch_lora_embd_f32_indirect(
     const float* d_lora_a, const float* d_lora_b, const StepStateDev* d_state, float scale,
     float* d_out, int H, int /*V*/, int rank, hipStream_t stream) {
@@ -2098,7 +2287,7 @@ void launch_qknorm_rope_kvstore_indirect(
     float* d_q, float* d_k, const float* d_v, const float* d_q_norm, const float* d_k_norm,
     uint16_t* d_k_cache, uint16_t* d_v_cache, const StepStateDev* d_state,
     int is_swa, int swa_window, float rope_theta, float eps, hipStream_t stream) {
-  const float neg_log2_theta_div64 = is_swa ? (-log2f(rope_theta) * (1.0f / 64.0f)) : 0.0f;
+  const float neg_log2_theta_div64 = (is_swa && rope_theta > 0.0f) ? (-log2f(rope_theta) * (1.0f / 64.0f)) : 0.0f;
   hipLaunchKernelGGL(qknorm_rope_kvstore_indirect_kernel, dim3(34), dim3(64), 0, stream,
                      d_q, d_k, d_v, d_q_norm, d_k_norm, d_k_cache, d_v_cache,
                      d_state, is_swa, swa_window, neg_log2_theta_div64, eps);

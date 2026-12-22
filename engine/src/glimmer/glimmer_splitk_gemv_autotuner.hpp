@@ -16,6 +16,7 @@
 
 #include "glimmer_config.hpp"
 #include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/gfx1101/rdna3_external_kernels_adapt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -428,6 +429,15 @@ namespace detail {
 
 }  // namespace detail
 
+// vLLM ROCm wvSplitK MALL guard (gfx1101 64 MiB MALL):
+// Bypass skinny Split-K GEMV when 1 < m <= 5 and weight_bytes > 64 MiB
+// (e.g. LM head V=202,048), where streaming weight reloads thrash MALL.
+[[nodiscard]] constexpr bool mall_guard_permits_skinny_gemv(
+    uint64_t weight_bytes, uint32_t m) noexcept {
+  return strata::gfx1101::ext_kernels::plan_wv_splitk_gfx1101(
+      /*m_out_rows=*/1U, m, weight_bytes).use_skinny_path;
+}
+
 // Select optimal Split-K and Wave32 launch configuration for gfx1101.
 [[nodiscard]] inline GemvLaunchConfig select_optimal_gemv_launch(
     uint32_t n,
@@ -441,6 +451,9 @@ namespace detail {
     return best;
   }
 
+  const uint64_t w_bytes = matrix_bytes(n, k, quant_type);
+  const bool allow_skinny_splitk = mall_guard_permits_skinny_gemv(w_bytes, m);
+
   // Baseline naive launch without Split-K uses 16-row tiles (WMMA-aligned tile size).
   constexpr uint32_t kNaiveRowsPerWg = 16U;
   const uint32_t naive_grid_x = detail::div_ceil_u32(n, kNaiveRowsPerWg);
@@ -449,7 +462,7 @@ namespace detail {
   // Small-N projections (e.g. Glimmer K/V: N=256, K=6656) have only 16 WGs at rows_per_wg=16.
   // Use Split-K {8, 16} with 16-row tiles to saturate all 60 CUs cleanly without shrinking
   // the per-WG row tile.
-  if (under_sat_no_splitk) {
+  if (under_sat_no_splitk && allow_skinny_splitk) {
     constexpr std::array<uint32_t, 2> kSmallNWarps = {4U, 8U};
     constexpr std::array<uint32_t, 2> kSmallNSplitK = {8U, 16U};
     const uint32_t fixed_rows = (n >= 16U) ? 16U : n;
@@ -487,6 +500,7 @@ namespace detail {
       // Avoid launching > 64K WGs when smaller row tiling is unnecessary.
       if (detail::div_ceil_u32(n, rows) > 65536U && rows < 8U) continue;
       for (uint32_t sk : kSplitKCandidates) {
+        if (!allow_skinny_splitk && sk > 1U) continue;
         // For saturated large-N GEMV, Split-K adds reduce overhead; only allow sk > 1
         // when grid_x alone is close to or below 2x CU count.
         if (sk > 1U && detail::div_ceil_u32(n, rows) >= Gfx1101HardwareModel::kNumCus * 2U) {

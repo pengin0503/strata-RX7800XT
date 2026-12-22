@@ -17,7 +17,13 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const uint8_t* xq, const 
         const bool first_tag = l == 0 || !publish_once;
         df2_kv_ring(kc_, vc_, lp.k_norm, pos, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs, first_tag ? tag_ : nullptr, d_meta_ + 18);
         stamp("df2_kv_ring");
-        if (fork_) cudaEventRecord(ev_ctx_[l], cs);   // layer l's keys and values are in the ring
+        if (fork_) {
+            const cudaError_t ev_err = cudaEventRecord(ev_ctx_[l], cs);
+            if (ev_err != cudaSuccess) {
+                err = std::string("dflash2: ctx event record: ") + cudaGetErrorString(ev_err);
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -633,7 +639,7 @@ bool Dflash2Drafter::context_impl(const float* taps, int64_t n, int64_t pos0, st
         for (int i = 0; i < m; ++i) h_meta_[i] = (int32_t) (pos0 + r0 + i);
         df2_publish_meta(h_meta_, d_meta_, m_meta_, epoch_, cs_);
         log_stage(pos0 + r0, m);
-        if (!record_context(taps + (size_t) r0 * (size_t) tap_n, m, cs_, err)) return false;
+        if (!record_context(taps + (size_t) r0 * (size_t) tap_n, m, cs_, err)) { (void) df2_stream_sync(cs_); pend_pos0_ = -1; pend_n_ = 0; invalidate_ring(); return false; }
         if (const cudaError_t ss = df2_stream_sync(cs_); ss != cudaSuccess) { pend_pos0_ = -1; pend_n_ = 0; invalidate_ring(); err = std::string("dflash2: ") + cudaGetErrorString(ss); return false; }
         log_flush();
     }
@@ -650,7 +656,7 @@ bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, s
     for (int i = 0; i < (int) n; ++i) h_meta_[i] = (int32_t) (pos0 + i);
     df2_publish_meta(h_meta_, d_meta_, m_meta_, epoch_, cs_);
     log_stage(pos0, (int) n);
-    if (!record_context(taps, (int) n, cs_, err)) return false;
+    if (!record_context(taps, (int) n, cs_, err)) { (void) df2_stream_sync(cs_); pend_pos0_ = -1; pend_n_ = 0; invalidate_ring(); return false; }
     ctx_pending_ = true;
     have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
     ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
@@ -703,7 +709,11 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    std::atomic_thread_fence(std::memory_order_release);
+#else
     std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
     log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
     if (prof_) {   // the same round without its graph, an event after every stage

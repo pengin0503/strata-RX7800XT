@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include "strata/core/sota_common_primitives.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include <string_view>
 
 #include "strata/common/rx7800xt_env_guard.hpp"
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
 
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -83,8 +85,8 @@ inline constexpr uint32_t kWin32MemLargePages      = 0x20000000u;
 
 namespace detail {
 
-inline constexpr uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
-    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+inline std::uint64_t sat_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
+  return ::strata::core::sota_common::saturating_add_u64(a, b);
 }
 
 inline constexpr uint64_t sat_sub_u64(uint64_t a, uint64_t b) noexcept {
@@ -97,15 +99,7 @@ inline constexpr uint64_t sat_mul_u64(uint64_t a, uint64_t b) noexcept {
 }
 
 inline bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        char ca = a[i];
-        char cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
-        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
-        if (ca != cb) return false;
-    }
-    return true;
+  return ::strata::core::sota_common::ascii_iequals(a, b);
 }
 
 inline bool parse_bool_str(const char* raw, bool default_value) noexcept {
@@ -838,6 +832,11 @@ struct Rx7800XtOsBudgetProfile {
     uint64_t          ram_zero_ssd_mib   = kLinuxZeroSsdRamCapMib;
     uint64_t          wddm_reserve_mib   = kWddmDefaultReserveMib;
     bool              hip_graph_disabled = false;
+    uint32_t          arch_id            = strata::gfx1101::ext_wave4::kGfx1101ArchId;
+    bool              is_gfx1101         = true;
+    bool              uses_wmma_256b     = true;
+    uint64_t          graph_idle_evict_us  = strata::gfx1101::ext_wave4::kGraphIdleEvictUs;
+    uint64_t          graph_evict_sweep_us = strata::gfx1101::ext_wave4::kGraphEvictSweepUs;
     OsMemEnvConfig    env{};
 };
 
@@ -853,7 +852,8 @@ inline OsMemPlatform detect_os_mem_platform() noexcept {
 
 inline Rx7800XtOsBudgetProfile build_os_budget_profile(
     TargetModelFamily model_family,
-    OsMemPlatform platform = detect_os_mem_platform()) noexcept {
+    OsMemPlatform platform = detect_os_mem_platform(),
+    uint32_t arch_id = strata::gfx1101::ext_wave4::kGfx1101ArchId) noexcept {
     Rx7800XtOsBudgetProfile p{};
     p.platform     = platform;
     p.model_family = model_family;
@@ -863,7 +863,39 @@ inline Rx7800XtOsBudgetProfile build_os_budget_profile(
     p.vram_cap_mib       = is_wddm ? kWddmDefaultCeilingMib : kLinuxRocmVramCapMib;
     p.wddm_reserve_mib   = is_wddm ? kWddmDefaultReserveMib : 0ULL;
     p.hip_graph_disabled = p.env.hip_graph_disabled || (is_wddm && p.env.wddm_anti_sawtooth);
+    p.arch_id            = arch_id;
+    p.is_gfx1101         = strata::gfx1101::ext_wave4::is_gfx1101(arch_id);
+    p.uses_wmma_256b     = strata::gfx1101::ext_wave4::uses_wmma_256b(arch_id);
     return p;
+}
+
+// Default-ON Wave s11p75 (Wave 4 Track 10) VRAM residency / auto-batch / idle-graph helpers.
+inline constexpr bool fits_os_vram_residency_gate(
+    uint64_t model_bytes, uint64_t kv_bytes, uint32_t n_batch,
+    uint64_t vram_cap_bytes = kLinuxRocmVramCapBytes) noexcept {
+    const uint64_t reserve = strata::gfx1101::ext_wave4::generation_batch_reserve_bytes(n_batch);
+    const uint64_t mk = (model_bytes > UINT64_MAX - kv_bytes) ? UINT64_MAX : (model_bytes + kv_bytes);
+    const uint64_t predicted = (mk > UINT64_MAX - reserve) ? UINT64_MAX : (mk + reserve);
+    if (predicted > (UINT64_MAX / 100ULL) || vram_cap_bytes > (UINT64_MAX / 80ULL)) return false;
+    return strata::gfx1101::ext_wave4::fits_residency_gate(predicted, vram_cap_bytes);
+}
+
+inline constexpr uint32_t select_os_auto_generation_batch(
+    uint64_t model_and_kv_bytes,
+    uint64_t vram_cap_bytes = kLinuxRocmVramCapBytes) noexcept {
+    if (model_and_kv_bytes > (UINT64_MAX / 100ULL)) return 256u;
+    return strata::gfx1101::ext_wave4::select_auto_generation_batch(model_and_kv_bytes, vram_cap_bytes);
+}
+
+inline constexpr bool should_evict_os_idle_hip_graph(
+    uint64_t now_us, uint64_t last_used_us,
+    uint64_t idle_threshold_us = strata::gfx1101::ext_wave4::kGraphIdleEvictUs) noexcept {
+    return strata::gfx1101::ext_wave4::should_evict_idle_hip_graph(now_us, last_used_us, idle_threshold_us);
+}
+
+inline constexpr uint64_t estimate_os_f16_kv_bytes(
+    uint32_t n_layers, uint32_t n_kv_heads, uint32_t head_dim, uint32_t n_ctx) noexcept {
+    return strata::gfx1101::ext_wave4::estimate_f16_kv_bytes(n_layers, n_kv_heads, head_dim, n_ctx);
 }
 
 } // namespace strata::common

@@ -138,8 +138,7 @@ fi
 
 if [[ "${USE_ZNVER5}" -eq 1 ]]; then
   CMAKE_ARGS+=(
-    "-DCMAKE_C_FLAGS=-march=znver5"
-    "-DCMAKE_CXX_FLAGS=-march=znver5"
+    "-DSTRATA_HOST_ZEN5=ON"
   )
 fi
 

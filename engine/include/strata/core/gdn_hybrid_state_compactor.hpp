@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -554,5 +555,32 @@ public:
         return result;
     }
 };
+
+
+// Wave s11p76: GDN compactor Wave 5 chunk-budget & exp2 decay wiring (FP32/BF16 only).
+static_assert(gdn_state_precision_is_valid(GdnStatePrecision::FP32) &&
+                  gdn_state_precision_is_valid(GdnStatePrecision::BF16),
+              "GDN state precision invariant: FP32 and BF16 must remain valid");
+
+[[nodiscard]] constexpr ::strata::gfx1101::ext_wave5::LinearAttnChunkConfig
+default_gdn_wave5_chunk_config(GdnStatePrecision state_prec = GdnStatePrecision::BF16) noexcept {
+    const int elem_bytes = (state_prec == GdnStatePrecision::FP32) ? 4 : 2;
+    return ::strata::gfx1101::ext_wave5::LinearAttnChunkConfig{64, 16, 32, 32, 1, 2, elem_bytes};
+}
+
+[[nodiscard]] constexpr bool gdn_wave5_chunk_fits_gfx1101(
+    GdnStatePrecision state_prec = GdnStatePrecision::BF16) noexcept {
+    if (!gdn_state_precision_is_valid(state_prec)) return false;
+    return default_gdn_wave5_chunk_config(state_prec).fits_gfx1101();
+}
+
+[[nodiscard]] inline float gdn_compactor_safe_exp2_decay_ln(
+    float g_last_ln,
+    float g_tok_ln,
+    bool token_valid) noexcept {
+    constexpr float kRcpLn2 = ::strata::gfx1101::ext_wave5::kRcpLn2;
+    return ::strata::gfx1101::ext_wave5::safe_exp2_decay(
+        g_last_ln * kRcpLn2, g_tok_ln * kRcpLn2, token_valid);
+}
 
 }  // namespace strata::core

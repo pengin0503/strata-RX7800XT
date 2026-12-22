@@ -133,35 +133,12 @@ _STUCK_ALLOW_UNSET = StuckCheckResult(GuardAction.ALLOW, "unset")
 _STUCK_ALLOW_UNCHANGED = StuckCheckResult(GuardAction.ALLOW, "unchanged")
 
 
-def _is_finite_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
-
-
-def _sanitize_json_value(obj: Any) -> Any:
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {k: _sanitize_json_value(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_json_value(v) for v in obj]
-    return obj
-
-
-def canonical_json(obj: Any) -> str:
-    try:
-        return _CANONICAL_JSON_ENCODE(obj)
-    except ValueError:
-        return _CANONICAL_JSON_ENCODE(_sanitize_json_value(obj))
-
-
-def _clone_json_value(val: Any) -> Any:
-    if val is None or isinstance(val, (str, int, float, bool)):
-        return val
-    if isinstance(val, dict):
-        return {k: _clone_json_value(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_clone_json_value(v) for v in val]
-    return copy.deepcopy(val)
+from strata_control.json_helpers import (
+    canonical_json_dumps as canonical_json,
+    clone_json_value as _clone_json_value,
+    is_finite_number as _is_finite_number,
+    sanitize_json_value as _sanitize_json_value,
+)
 
 
 def _strip_combinators(node: Any) -> Any:

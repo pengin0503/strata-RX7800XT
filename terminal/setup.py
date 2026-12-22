@@ -8823,6 +8823,56 @@ def move_over_old_layout() -> list:
 
 
 
+def _probe_strata_health(port: int, timeout: float = 0.35) -> bool:
+    """v0.2.38 (046799b2): lightweight 127.0.0.1 /health probe to detect a running Strata server."""
+    import http.client
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+        conn.request("GET", "/health")
+        resp = conn.getresponse()
+        body = resp.read(2048)
+        if resp.status not in (200, 503):
+            return False
+        srv = (resp.getheader("Server") or "").lower()
+        if "strata" in srv:
+            return True
+        data = json.loads(body.decode("utf-8", "ignore") or "{}")
+        return isinstance(data, dict) and any(k in data for k in ("status", "model", "engine", "slots", "version"))
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def live_local_servers(have: list) -> list[int]:
+    """v0.2.38 (046799b2): return sorted local ports where a Strata server is currently alive."""
+    ports: set[int] = set()
+    for cfg_path in have or []:
+        try:
+            cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+            p = int(cfg.get("port") or 8080)
+            if 1 <= p <= 65535:
+                ports.add(p)
+        except Exception:
+            pass
+    try:
+        from strata_control import profiles as _profiles
+        from strata_control import runtime as _runtime
+        for pid in (_runtime.active_managed_instances() or []):
+            prof = _profiles.load(pid) or {}
+            p = int(prof.get("port") or 0)
+            if 1 <= p <= 65535:
+                ports.add(p)
+    except Exception:
+        pass
+    return sorted(p for p in ports if _probe_strata_health(p))
+
+
 def update_install(have: list, a) -> int:
     """#475: `setup.py --update` (START-HERE.bat --update, ./setup.sh --update, after update_pull): what a plain START-HERE.bat does to
     an install before it starts the model, without starting it - the Python packages, the ready-made engine when this
@@ -8855,6 +8905,8 @@ def update_install(have: list, a) -> int:
         say(f"  Next step: check the internet connection (and that the model window is closed), then run {'START-HERE.bat --update' if WIN else './setup.sh --update'} again; "
             "the line above this one says why the engine was not fetched.")
         return 0
+    for live_port in live_local_servers(have):
+        warn(f"A Strata server is still running on 127.0.0.1:{live_port} using the previous version — restart it to apply this update.")
     ok("Strata is updated" + (f" (engine {'.'.join(map(str, ver))})" if any(ver) else "") +
        f". Start the model with {start} when you want it.")
     return 0

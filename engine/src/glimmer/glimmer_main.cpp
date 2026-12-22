@@ -119,7 +119,10 @@ struct CliOptions {
   std::string prompt_text = "Explain AMD RDNA3 Wave32 in one sentence:";
   uint32_t max_tokens = 32U;
   uint32_t e2e_repeat = 1U;
-  std::string gpu_target = "rx7800xt"; // rx7800xt | rx7800xt-headless | rtx3060
+  std::string gpu_target = "rx7800xt"; // rx7800xt | rx7800xt-display | rx7800xt-headless | rtx3060
+  bool vision_ram_loan = false;
+  strata::glimmer::mem::Residency global_kv_tier = strata::glimmer::mem::Residency::kGpuVram;
+  uint64_t max_ram_kv_bytes = 0ULL;
   std::optional<strata::glimmer::GlimmerPreset> preset;
   strata::glimmer::GlimmerMode mode = strata::glimmer::GlimmerMode::kCoder;
   std::optional<std::string> quant_name;
@@ -133,6 +136,10 @@ struct CliOptions {
   bool flash_attn = true;
   strata::glimmer::vision::VisionMode vision_mode =
       strata::glimmer::vision::VisionMode::kDisabled;
+  bool vision_explicit = false;
+  strata::glimmer::mem::Residency embd_mode = strata::glimmer::mem::Residency::kAuto;
+  bool embd_explicit = false;
+  std::optional<strata::glimmer::mem::EmbdQuant> embd_quant;
   bool no_mmproj_offload = false;
   std::vector<strata::glimmer::AdapterEntry> adapters;
   strata::glimmer::LayerRange cv_layer_range{};
@@ -195,11 +202,14 @@ void print_help() {
       << "  --bench-prompt N | --bench-gen N | --bench-repeat N  Benchmark sizing\n"
       << "  --inspect-gguf PATH                  Inspect GGUF v2/v3 metadata & Muse Glimmer tensors\n"
       << "  --strata-manifest                    Print JSON architecture & optimization manifest\n"
-      << "  --gpu TARGET                         rx7800xt (default) | rx7800xt-headless | rtx3060\n"
+      << "  --gpu TARGET                         rx7800xt (default) | rx7800xt-display | rx7800xt-headless | rtx3060\n"
+      << "  --vision-ram-loan                    Loan mmproj weights to pinned DDR5 RAM (0-SSD)\n"
+      << "  --global-kv-tier TIER                gpu | ram | auto (default: gpu)\n"
+      << "  --max-ram-kv-gib F                   Max pinned DDR5 GiB for Global KV tier (0 = auto)\n"
       << "  --preset NAME                        magnitude-iq3xxs | kldq-q3km | kldq-iq3s-dflash | unsloth-q3kxl | auto\n"
       << "  --mode NAME                          chat | coder (default: coder)\n"
       << "  --quant NAME                         Magnitude-IQ3_XXS | MCKP-Q3_K_M | MCKP-IQ3_S | UD-Q3_K_XL | IQ3_S | Q4_K | ...\n"
-      << "  --ctx N                              Context length up to 1048576 (default: 32768 or 131072)\n"
+      << "  --ctx N                              Context length up to 524288 (default: 32768 or 131072)\n"
       << "  --effort LEVEL                       low | medium | high | xhigh\n"
       << "  --dflash2 on|off                     Enable/disable DFlash-2 speculative drafter\n"
       << "  --dflash-model PATH                  Path to dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf\n"
@@ -214,6 +224,10 @@ void print_help() {
       << "  --port N                             Bind port for --serve (default: 8080)\n"
       << "  --vision MODE                        off (default) | auto | cpu | gpu\n"
       << "  --no-vision                          Disable ViT-G/14 perception encoder (default)\n"
+      << "  --embd-gpu                           Force GPU VRAM residency for token_embd (BF16/Q8_0/Q6_K/Q4_K)\n"
+      << "  --embd-cpu                           Force Pinned CPU RAM residency for token_embd\n"
+      << "  --embd-auto                          Auto-place token_embd in GPU VRAM if budget allows\n"
+      << "  --embd-quant TYPE                    Planner token_embd quant: bf16 | q8_0 | q6_k | q4_k\n"
       << "  --vision-cpu | --no-mmproj-offload   Offload mmproj Q4_K_M to pinned DDR5 RAM (0 VRAM)\n"
       << "  --temp F | --top-p F | --top-k N     Sampling defaults (default: 1.0 / 0.95 / 64)\n"
       << "  --kv-turbo3                          Enable Phase 6 TurboQuant 3.25 bpw Global KV (2-bit PQ + 1-bit QJL)\n"
@@ -348,6 +362,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.vision_mode = vm;
+      opts.vision_explicit = true;
       opts.no_mmproj_offload = (vm == strata::glimmer::vision::VisionMode::kCpuOffload);
     } else if (arg == "--kv-turbo3") {
       opts.kv_turbo3 = true;
@@ -448,15 +463,51 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.rdna3_gated_swa = true;
     } else if (arg == "--no-vision") {
       opts.vision_mode = strata::glimmer::vision::VisionMode::kDisabled;
+      opts.vision_explicit = true;
+    } else if (arg == "--embd-gpu") {
+      opts.embd_mode = strata::glimmer::mem::Residency::kGpuVram;
+      opts.embd_explicit = true;
+    } else if (arg == "--embd-cpu") {
+      opts.embd_mode = strata::glimmer::mem::Residency::kPinnedHostRam;
+      opts.embd_explicit = true;
+    } else if (arg == "--embd-auto") {
+      opts.embd_mode = strata::glimmer::mem::Residency::kAuto;
+      opts.embd_explicit = true;
       opts.no_mmproj_offload = false;
-    } else if (arg == "--vision-cpu" || arg == "--no-mmproj-offload") {
+    } else if (arg == "--embd-quant" && i + 1 < argc) {
+      strata::glimmer::mem::EmbdQuant eq{};
+      if (!strata::glimmer::mem::parse_embd_quant(argv[++i], eq)) {
+        err = "invalid --embd-quant value (expected bf16|q8_0|q6_k|q4_k)";
+        return false;
+      }
+      opts.embd_quant = eq;
+    } else if (arg == "--vision-cpu" || arg == "--no-mmproj-offload" || arg == "--vision-ram-loan") {
       opts.vision_mode = strata::glimmer::vision::VisionMode::kCpuOffload;
+      opts.vision_explicit = true;
       opts.no_mmproj_offload = true;
+      if (arg == "--vision-ram-loan") opts.vision_ram_loan = true;
+    } else if (arg == "--global-kv-tier" && i + 1 < argc) {
+      const std::string_view v(argv[++i]);
+      if (v == "gpu") opts.global_kv_tier = strata::glimmer::mem::Residency::kGpuVram;
+      else if (v == "ram") opts.global_kv_tier = strata::glimmer::mem::Residency::kPinnedHostRam;
+      else if (v == "auto") opts.global_kv_tier = strata::glimmer::mem::Residency::kAuto;
+      else { err = "invalid --global-kv-tier value (expected gpu|ram|auto)"; return false; }
+    } else if (arg == "--max-ram-kv-gib" && i + 1 < argc) {
+      double gib = 0.0;
+      if (!strata::common::parse_f64_strict(argv[++i], 0.0, 20.0, gib)) {
+        err = "invalid --max-ram-kv-gib value (expected 0..20)";
+        return false;
+      }
+      opts.max_ram_kv_bytes = static_cast<uint64_t>(gib * static_cast<double>(strata::glimmer::mem::kGiB));
+      if (opts.max_ram_kv_bytes > 0ULL &&
+          opts.global_kv_tier == strata::glimmer::mem::Residency::kGpuVram) {
+        opts.global_kv_tier = strata::glimmer::mem::Residency::kAuto;
+      }
     } else if (arg == "--gpu" && i + 1 < argc) {
       opts.gpu_target = argv[++i];
-      if (opts.gpu_target != "rx7800xt" && opts.gpu_target != "rx7800xt-headless" &&
-          opts.gpu_target != "rtx3060") {
-        err = "invalid --gpu target (expected rx7800xt|rx7800xt-headless|rtx3060)";
+      if (opts.gpu_target != "rx7800xt" && opts.gpu_target != "rx7800xt-display" &&
+          opts.gpu_target != "rx7800xt-headless" && opts.gpu_target != "rtx3060") {
+        err = "invalid --gpu target (expected rx7800xt|rx7800xt-display|rx7800xt-headless|rtx3060)";
         return false;
       }
     } else if (arg == "--preset" && i + 1 < argc) {
@@ -478,7 +529,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--ctx" && i + 1 < argc) {
       uint64_t val = 0;
       if (!strata::common::parse_u64_strict(argv[++i], 1ULL, strata::glimmer::GlimmerConfig::kMaxContext, val)) {
-        err = "invalid --ctx value (expected 1..1048576)";
+        err = "invalid --ctx value (expected 1..524288)";
         return false;
       }
       opts.context_len = static_cast<uint32_t>(val);
@@ -628,6 +679,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
 }
 
 strata::glimmer::mem::TargetHardware resolve_hw(std::string_view name) {
+  if (name == "rx7800xt-display") return strata::glimmer::mem::kRx7800XtDisplay;
   if (name == "rx7800xt-headless") return strata::glimmer::mem::kRx7800XtHeadless;
   if (name == "rtx3060") return strata::glimmer::mem::kRtx3060_12G;
   return strata::glimmer::mem::kRx7800XtDesktop;
@@ -1496,11 +1548,47 @@ int main(int argc, char** argv) {
     req.dflash2 = *opts.dflash2 ? strata::glimmer::mem::Residency::kGpuVram
                                 : strata::glimmer::mem::Residency::kDisabled;
     if (!opts.dflash_model_path.empty()) {
-      req.dflash2_bytes = strata::glimmer::mem::kDFlash2Q4_0Bytes;
+      const bool is_q4k =
+          (opts.dflash_model_path.find("Q4_K") != std::string::npos) ||
+          (opts.dflash_model_path.find("q4_k") != std::string::npos);
+      req.dflash2_bytes = is_q4k ? strata::glimmer::mem::kDFlash2Q4_KBytes
+                                 : strata::glimmer::mem::kDFlash2Q4_0Bytes;
     }
   }
-  if (opts.vision_mode != strata::glimmer::vision::VisionMode::kDisabled) {
-    req.vision = (opts.vision_mode == strata::glimmer::vision::VisionMode::kAuto)
+  if (opts.embd_quant.has_value()) {
+    req.token_embd_bytes = strata::glimmer::mem::embed_bytes(*opts.embd_quant);
+  } else if (!opts.model_path.empty()) {
+    std::string mp_low = opts.model_path;
+    for (char& ch : mp_low) {
+      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (mp_low.find("embd-q6_k") != std::string::npos ||
+        mp_low.find("embd_q6_k") != std::string::npos ||
+        mp_low.find("embd-q6k") != std::string::npos ||
+        mp_low.find("q6_k_embd") != std::string::npos) {
+      req.token_embd_bytes = strata::glimmer::mem::ModelParams::kEmbedQ6KBytes;
+    } else if (mp_low.find("embd-q8_0") != std::string::npos ||
+               mp_low.find("embd_q8_0") != std::string::npos ||
+               mp_low.find("embd-q8") != std::string::npos ||
+               mp_low.find("q8_0_embd") != std::string::npos) {
+      req.token_embd_bytes = strata::glimmer::mem::ModelParams::kEmbedQ8_0Bytes;
+    } else if (mp_low.find("embd-q4_k") != std::string::npos ||
+               mp_low.find("embd_q4_k") != std::string::npos ||
+               mp_low.find("embd-q4k") != std::string::npos ||
+               mp_low.find("q4_k_embd") != std::string::npos) {
+      req.token_embd_bytes = strata::glimmer::mem::ModelParams::kEmbedQ4KBytes;
+    }
+  }
+  if (opts.embd_explicit) {
+    req.token_embd = opts.embd_mode;
+    if (req.token_embd_bytes == 0ULL) {
+      req.token_embd_bytes = strata::glimmer::mem::ModelParams::kEmbedBf16Bytes;
+    }
+  }
+  if (opts.vision_explicit || opts.vision_mode != strata::glimmer::vision::VisionMode::kDisabled) {
+    req.vision = (opts.vision_mode == strata::glimmer::vision::VisionMode::kDisabled)
+                     ? strata::glimmer::mem::Residency::kDisabled
+                 : (opts.vision_mode == strata::glimmer::vision::VisionMode::kAuto)
                      ? strata::glimmer::mem::Residency::kAuto
                  : (opts.vision_mode == strata::glimmer::vision::VisionMode::kGpu)
                      ? strata::glimmer::mem::Residency::kGpuVram
@@ -1604,7 +1692,17 @@ int main(int argc, char** argv) {
             << (plan.resolved_vision == strata::glimmer::mem::Residency::kGpuVram        ? "GPU-VRAM"
                 : plan.resolved_vision == strata::glimmer::mem::Residency::kPinnedHostRam ? "CPU-RAM"
                                                                                           : "OFF")
-            << "\n"
+            << " | token_embd: "
+            << (plan.resolved_token_embd == strata::glimmer::mem::Residency::kGpuVram        ? "GPU-VRAM"
+                : plan.resolved_token_embd == strata::glimmer::mem::Residency::kPinnedHostRam ? "CPU-RAM"
+                                                                                              : "OFF")
+            << " (" << ((plan.resolved_token_embd == strata::glimmer::mem::Residency::kGpuVram)
+                            ? ((req.token_embd_bytes > 0ULL
+                                    ? req.token_embd_bytes
+                                    : strata::glimmer::mem::ModelParams::kEmbedBf16Bytes) /
+                               strata::glimmer::mem::kMiB)
+                            : 0ULL)
+            << " MiB VRAM)\n"
             << "  Hybrid KV:    SWA FP16=" << (plan.kv_swa_bytes / strata::glimmer::mem::kMiB)
             << " MiB + Global " << gkv_name << "=" << (plan.kv_glob_bytes / strata::glimmer::mem::kMiB)
             << " MiB\n"

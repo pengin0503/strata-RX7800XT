@@ -23,33 +23,15 @@ _RE_REQUIRED_SUBCMD = re.compile(r"required: \w+_command$")
 _RE_JOB_ID = re.compile(r"[0-9a-f]{8,64}")
 
 
-def _reject_json_constant(val: str):
-    raise ValueError(f"invalid JSON constant: {val}")
-
-
-def _json_loads(raw: str):
-    return json.loads(raw, parse_constant=_reject_json_constant)
+from strata_control.json_helpers import (
+    reject_json_constant as _reject_json_constant,
+    strict_json_loads as _json_loads,
+)
+from strata_control.rx7800xt_budget import preserve_rocm_env as _preserve_rocm_env_ssot
 
 
 def _preserve_rocm_env(env: dict[str, str]) -> dict[str, str]:
-    """Preserve $ROCM_PATH/lib and $ROCM_PATH/lib64 in LD_LIBRARY_PATH on Linux."""
-    if os.name == "nt" or sys.platform == "darwin":
-        return env
-    rocm_root = env.get("ROCM_PATH") or os.environ.get("ROCM_PATH")
-    if not rocm_root and Path("/opt/rocm").is_dir():
-        rocm_root = "/opt/rocm"
-    if not rocm_root:
-        return env
-    base = Path(rocm_root)
-    extras = [str(p) for sub in ("lib", "lib64") if (p := base / sub).is_dir()]
-    if not extras:
-        return env
-    existing = [p for p in (env.get("LD_LIBRARY_PATH") or "").split(os.pathsep) if p]
-    for d in extras:
-        if d not in existing:
-            existing.append(d)
-    env["LD_LIBRARY_PATH"] = os.pathsep.join(existing)
-    return env
+    return _preserve_rocm_env_ssot(env, inplace=True)
 
 
 def _kill_proc_group(proc: subprocess.Popen) -> None:

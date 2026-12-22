@@ -25,7 +25,7 @@ namespace strata::common {
 // ============================================================================
 
 inline constexpr std::size_t kPrefetchCacheLineBytes = 64U;
-inline constexpr std::size_t kPrefetchDefaultLookaheadLines = 8U;
+inline constexpr std::size_t kPrefetchDefaultLookaheadLines = 12U;  // 768 B (Zen 5 DDR5-5600 Little's Law)
 
 inline void prefetch_nta_line(const void* ptr) noexcept {
   if (!ptr) return;

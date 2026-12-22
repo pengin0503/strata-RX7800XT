@@ -8,6 +8,8 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/ple_q8_groups.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "../common/device_math.cuh"
+#include "../common/env_util.hpp"
 #if !defined(__HIPCC__)
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/prefill/gdn_probe.hpp"
@@ -76,66 +78,29 @@ static_assert(kGfx1101WaveSize == 32, "RX 7800 XT (gfx1101) Wave32 exclusive");
 #include "kernels_gdn_hip_wmma.cuh"
 #include "kernels_moe_qsa.cuh"
 
-inline int pf_parse_env_int(const char* v, int def) {
-    if (v == nullptr || v[0] == '\0') return def;
-    errno = 0;
-    char* end = nullptr;
-    const long parsed = std::strtol(v, &end, 10);
-    if (end == v) return def;
-    if ((errno == ERANGE && parsed == LONG_MAX) || parsed > (long) INT_MAX) return INT_MAX;
-    if ((errno == ERANGE && parsed == LONG_MIN) || parsed < (long) INT_MIN) return INT_MIN;
-    return (int) parsed;
-}
-inline bool pf_env_present_cached(std::atomic<int>& slot, const char* name) {
-    int c = slot.load(std::memory_order_relaxed);
-    if (c < 0) {
-        c = std::getenv(name) != nullptr ? 1 : 0;
-        slot.store(c, std::memory_order_relaxed);
-    }
-    return c != 0;
-}
-inline bool pf_env_flag_cached(std::atomic<int>& slot, const char* name, bool def) {
-    int c = slot.load(std::memory_order_relaxed);
-    if (c < 0) {
-        const char* v = std::getenv(name);
-        c = (v != nullptr ? (pf_parse_env_int(v, 0) != 0) : def) ? 1 : 0;
-        slot.store(c, std::memory_order_relaxed);
-    }
-    return c != 0;
-}
-inline int pf_env_int_cached(std::atomic<int>& slot, const char* name, int def) {
-    int c = slot.load(std::memory_order_relaxed);
-    if (c == INT_MIN) {
-        const char* v = std::getenv(name);
-        c = v != nullptr ? pf_parse_env_int(v, def) : def;
-        if (c == INT_MIN) c = INT_MIN + 1;
-        slot.store(c, std::memory_order_relaxed);
-    }
-    return c;
-}
-inline bool pf_env_gdn_conv_serial() { static std::atomic<int> c{-1}; return pf_env_present_cached(c, "STRATA_GDN_CONV_SERIAL"); }
-inline int pf_env_gdn_convl2() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_CONVL2", 0); }
-inline bool pf_env_gdn_rec_heads() { static std::atomic<int> c{-1}; return pf_env_present_cached(c, "STRATA_GDN_REC_HEADS"); }
-inline bool pf_env_gdn_pipeline() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_PIPELINE", true); }
-inline bool pf_env_gdn_head() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_HEAD", false); }
-// Wave s11p37: cached dispatch env helpers (0 dynamic toggles in tests).
-inline bool pf_env_gr_upmix_4s() { static std::atomic<int> c{-1}; return pf_env_int_cached(c, "STRATA_PF_GR_UPMIX_4S", 0) == 1; }
-inline int  pf_env_gr_upmix_v2() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_PF_GR_UPMIX_V2", 1); }
-inline bool pf_env_gr_write_4s() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_PF_GR_WRITE_4S", true); }
-inline bool pf_env_gdn_reg_l2()  { static std::atomic<int> c{-1}; return pf_env_int_cached(c, "STRATA_PF_GDN_REG_L2", 0) == 1; }
-inline bool pf_env_kv_ab_probe() { static std::atomic<int> c{-1}; return pf_env_int_cached(c, "STRATA_PF_KV_AB_PROBE", 0) == 1; }
-inline bool pf_env_qsa_pair_reload() { const char* e = std::getenv("STRATA_PF_QSA_PAIR_RELOAD"); return e && e[0] == '1'; }
+// Wave s11p67: delegate cached env parsing to common/env_util.hpp (also fixes sentinel bug on 4 flags).
+inline bool pf_env_gdn_conv_serial() { static std::atomic<int> c{-1}; return strata::src_common::env_present_cached(c, "STRATA_GDN_CONV_SERIAL"); }
+inline int pf_env_gdn_convl2() { static strata::src_common::CachedEnvInt c; return c.get("STRATA_GDN_CONVL2", 0); }
+inline bool pf_env_gdn_rec_heads() { static std::atomic<int> c{-1}; return strata::src_common::env_present_cached(c, "STRATA_GDN_REC_HEADS"); }
+inline bool pf_env_gdn_pipeline() { static std::atomic<int> c{-1}; return strata::src_common::env_flag_cached(c, "STRATA_GDN_PIPELINE", true); }
+inline bool pf_env_gdn_head() { static std::atomic<int> c{-1}; return strata::src_common::env_flag_cached(c, "STRATA_GDN_HEAD", false); }
+inline bool pf_env_gr_upmix_4s() { static strata::src_common::CachedEnvInt c; return c.get("STRATA_PF_GR_UPMIX_4S", 0) == 1; }
+inline int  pf_env_gr_upmix_v2() { static strata::src_common::CachedEnvInt c; return c.get("STRATA_PF_GR_UPMIX_V2", 1); }
+inline bool pf_env_gr_write_4s() { static std::atomic<int> c{-1}; return strata::src_common::env_flag_cached(c, "STRATA_PF_GR_WRITE_4S", true); }
+inline bool pf_env_gdn_reg_l2()  { static strata::src_common::CachedEnvInt c; return c.get("STRATA_PF_GDN_REG_L2", 0) == 1; }
+inline bool pf_env_kv_ab_probe() { static strata::src_common::CachedEnvInt c; return c.get("STRATA_PF_KV_AB_PROBE", 0) == 1; }
+inline bool pf_env_qsa_pair_reload() { static strata::src_common::CachedEnvInt c; return c.get("STRATA_PF_QSA_PAIR_RELOAD", 0) == 1; }
 #if defined(__HIPCC__)
-inline int pf_env_gdn_pp() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_PP", 0); }
-inline bool pf_env_gdn_noy() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_NOY", false); }
+inline int pf_env_gdn_pp() { static strata::src_common::CachedEnvInt c; return c.get("STRATA_GDN_PP", 0); }
+inline bool pf_env_gdn_noy() { static std::atomic<int> c{-1}; return strata::src_common::env_flag_cached(c, "STRATA_GDN_NOY", false); }
 #else
-inline bool pf_env_gdn_chunked() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_CHUNKED", false); }
-inline bool pf_env_gdn_tc() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_TC", false); }
-inline bool pf_env_gdn_tc_fuse() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_TC_FUSE", true); }
-inline int pf_env_gdn_tc_np() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_TC_NP", 3); }
+inline bool pf_env_gdn_chunked() { static std::atomic<int> c{-1}; return strata::src_common::env_flag_cached(c, "STRATA_GDN_CHUNKED", false); }
+inline bool pf_env_gdn_tc() { static std::atomic<int> c{-1}; return strata::src_common::env_flag_cached(c, "STRATA_GDN_TC", false); }
+inline bool pf_env_gdn_tc_fuse() { static std::atomic<int> c{-1}; return strata::src_common::env_flag_cached(c, "STRATA_GDN_TC_FUSE", true); }
+inline int pf_env_gdn_tc_np() { static strata::src_common::CachedEnvInt c; return c.get("STRATA_GDN_TC_NP", 3); }
 #if defined(STRATA_EXPERIMENTAL_SM60)
-inline int pf_env_gdn_chunk() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_CHUNK", -1); }
-inline int pf_env_gdn_rec_warp() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_REC_WARP", 0); }
+inline int pf_env_gdn_chunk() { static strata::src_common::CachedEnvInt c; return c.get("STRATA_GDN_CHUNK", -1); }
+inline int pf_env_gdn_rec_warp() { static strata::src_common::CachedEnvInt c; return c.get("STRATA_GDN_REC_WARP", 0); }
 #endif
 #endif
 inline unsigned blocks_capped(int64_t n, int64_t cap) {
@@ -149,13 +114,6 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage, int64_t stage_page0) {
     if (T <= 0 || page_size <= 0 || !K || !V || !page_table) return;
-#if defined(__HIP_PLATFORM_AMD__)
-    const bool qsa_w2_on = strata::prefill::qsa_pair_w2::env_enabled();
-    const bool kvq_w4_on = strata::prefill::gdn_kvq_w4::gdn_kvq_w4_env_enabled();
-    const bool gdn_w6_on = strata::prefill::gdn_kvq_asm_w6::swift_asm_pf_gdn_kvq_w6_enabled() &&
-                           strata::prefill::gdn_kvq_asm_w6::kDefaultContractW6.is_valid();
-    (void) qsa_w2_on; (void) kvq_w4_on; (void) gdn_w6_on;
-#endif
     const dim3 grid((unsigned) T, 2, 8);
     const auto h = host ? *host : strata::kernels::KvHostPools{};
     const auto s = stage ? *stage : strata::kernels::KvHostPools{};

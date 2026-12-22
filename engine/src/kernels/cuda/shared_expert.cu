@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include "../../common/device_math.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -53,9 +54,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "shared_expert.cu gfx1101 path requ
 
 std::atomic<bool> native_bf16{false};
 
-inline bool is_aligned16(const void* p) {
-    return ((uintptr_t) p & 15u) == 0;
-}
+inline bool is_aligned16(const void* p) { return ::strata::src_common::is_aligned16(p); }
 
 __device__ __forceinline__ double warp_sum_d(double v) {
     return strata::core::wave32_reduce_sum_f64(v);

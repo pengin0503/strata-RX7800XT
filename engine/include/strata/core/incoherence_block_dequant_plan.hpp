@@ -15,6 +15,7 @@
 #include <limits>
 #include <string_view>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -754,6 +755,47 @@ inline double compute_incoherence_mse_f32(const float* a, const float* b, std::s
         acc += d * d;
     }
     return acc / static_cast<double>(count);
+}
+
+
+// Wave s11p76: ExLlamaV3 trellis codebooks, funnel-shift & LMQ cubic companding adapters.
+using IncoherenceTrellisLaneMeta = ::strata::gfx1101::ext_wave5::TrellisLaneMeta3Dword;
+inline constexpr float kIncoherenceInvSqrt32 = ::strata::gfx1101::ext_wave5::kInvSqrt32;
+inline constexpr float kIncoherenceLmqDefaultA = ::strata::gfx1101::ext_wave5::kLmqDefaultA;
+
+[[nodiscard]] constexpr std::uint32_t incoherence_exl3_cb0_bits_w5(std::uint32_t idx) noexcept {
+    return ::strata::gfx1101::ext_wave5::exl3_cb0_3inst_bits(idx);
+}
+
+[[nodiscard]] constexpr std::uint32_t incoherence_exl3_cb1_mcg_bits_w5(std::uint32_t idx) noexcept {
+    return ::strata::gfx1101::ext_wave5::exl3_cb1_mcg_bits(idx);
+}
+
+[[nodiscard]] constexpr std::uint32_t incoherence_exl3_cb2_byte_sum_w5(std::uint32_t idx) noexcept {
+    return ::strata::gfx1101::ext_wave5::exl3_cb2_mul1_byte_sum(idx);
+}
+
+[[nodiscard]] constexpr std::uint32_t incoherence_trellis_funnel_shift_r_w5(
+    std::uint32_t lo,
+    std::uint32_t hi,
+    int shift) noexcept {
+    return ::strata::gfx1101::ext_wave5::funnel_shift_r(lo, hi, shift);
+}
+
+template <int Bits>
+[[nodiscard]] inline int incoherence_lmq_cubic_encode_w5(
+    float x_norm,
+    float a = kIncoherenceLmqDefaultA) noexcept {
+    const ::strata::gfx1101::ext_wave5::LmqCubic<Bits> codec(a);
+    return codec.encode(x_norm);
+}
+
+template <int Bits>
+[[nodiscard]] constexpr float incoherence_lmq_cubic_decode_w5(
+    int q,
+    float a = kIncoherenceLmqDefaultA) noexcept {
+    const ::strata::gfx1101::ext_wave5::LmqCubic<Bits> codec(a);
+    return codec.decode(q);
 }
 
 }  // namespace strata::core

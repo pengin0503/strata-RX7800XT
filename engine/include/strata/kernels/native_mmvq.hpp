@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::kernels {
 
@@ -201,5 +202,42 @@ void native_mmvq_il_tune(int rows);
 // Tests and benchmarks: the P1 / P2 kernel variant for every native_mmvq_il call (0: today's kernel, 2-6 as
 // STRATA_MMVQ_IL_PF; -1: the environment).
 void native_mmvq_il_pf(int pf);
+
+
+// Wave s11p76: RDNA3 (gfx1101) GGML MMVQ/MMQ dispatch thresholds & ncols1 row sizing.
+[[nodiscard]] constexpr bool native_mmvq_wave5_tag(
+    int ggml_type,
+    ::strata::gfx1101::ext_wave5::GgmlQuantTag& out_tag) noexcept {
+    using Tag = ::strata::gfx1101::ext_wave5::GgmlQuantTag;
+    switch (ggml_type) {
+        case 2:  out_tag = Tag::Q4_0;    return true;
+        case 6:  out_tag = Tag::Q5_0;    return true;
+        case 8:  out_tag = Tag::Q8_0;    return true;
+        case 12: out_tag = Tag::Q4_K;    return true;
+        case 13: out_tag = Tag::Q5_K;    return true;
+        case 14: out_tag = Tag::Q6_K;    return true;
+        case 20: out_tag = Tag::IQ4_NL;  return true;
+        case 23: out_tag = Tag::IQ4_XS;  return true;
+        default: return false;
+    }
+}
+
+[[nodiscard]] constexpr int native_mmvq_rdna3_mmid_max_batch(int ggml_type) noexcept {
+    ::strata::gfx1101::ext_wave5::GgmlQuantTag tag{};
+    if (!native_mmvq_wave5_tag(ggml_type, tag)) return 0;
+    return ::strata::gfx1101::ext_wave5::rdna3_mmvq_mmid_max_batch(tag);
+}
+
+[[nodiscard]] constexpr int native_mmvq_rdna3_ncols1_rows(int ggml_type) noexcept {
+    ::strata::gfx1101::ext_wave5::GgmlQuantTag tag{};
+    if (!native_mmvq_wave5_tag(ggml_type, tag)) return 0;
+    return ::strata::gfx1101::ext_wave5::rdna3_0_mmvq_ncols1_rows(tag);
+}
+
+[[nodiscard]] constexpr bool native_mmvq_rdna3_prefer_mmq(int ggml_type, int ne11) noexcept {
+    ::strata::gfx1101::ext_wave5::GgmlQuantTag tag{};
+    if (!native_mmvq_wave5_tag(ggml_type, tag)) return false;
+    return ::strata::gfx1101::ext_wave5::rdna3_0_prefer_mmq(tag, ne11);
+}
 
 } // namespace strata::kernels

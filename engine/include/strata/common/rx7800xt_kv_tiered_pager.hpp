@@ -16,6 +16,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include "strata/core/sota_common_primitives.hpp"
+#include "strata/core/external_runtime_sched_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#include <unordered_set>
 #include <cstdlib>
 #include <limits>
 #include <string_view>
@@ -23,6 +27,7 @@
 #include <vector>
 
 #include "strata/common/rx7800xt_env_guard.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata {
 namespace common {
@@ -63,8 +68,8 @@ inline int parse_env_tribool(const char* raw) noexcept {
     return 0;
 }
 
-inline constexpr uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
-    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+inline std::uint64_t sat_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
+  return ::strata::core::sota_common::saturating_add_u64(a, b);
 }
 
 inline float sanitize_salience(float s) noexcept {
@@ -313,6 +318,9 @@ struct KvPageDescriptor {
     float attention_salience = 0.0f;
     uint64_t last_access_step = 0;
     bool pinned_tier0 = false;
+    uint64_t content_hash = 0ULL;
+    bool has_committed_hash = false;
+    uint32_t ref_count = 1U;
 };
 
 constexpr bool is_tier0_protected(
@@ -448,6 +456,12 @@ struct WaterFillerConfig {
     float nms_max_penalty = 0.90f;          // Cap on cumulative NMS suppression
     uint64_t min_layer_quota_bytes = 0ULL;  // Per-layer floor before water-fill surplus
     bool coalesce_h2d_dma_runs = true;
+    // Wave s11p74: 0-SSD RAM-only pinned segment & prefetch guards (default ON)
+    ::strata::gfx1101::ext_wave3::PinnedSegmentSpanGuard host_segment_guard{kTier2CapLinuxBytes};
+    ::strata::gfx1101::ext_wave3::PrefetchGateConfig prefetch_gate{};
+    // Wave s11p76: Prefix retention & state-cost eviction policies (default ON)
+    ::strata::gfx1101::ext_wave5::PrefixRetentionPolicy retention_policy{};
+    ::strata::gfx1101::ext_wave5::StateCostPolicy state_cost_policy{};
 };
 
 struct WaterFillPlanResult {
@@ -469,10 +483,16 @@ public:
         const std::vector<KvPageDescriptor>& all_pages,
         uint64_t vram_promotion_budget_bytes,
         uint64_t tier1_capacity_bytes,
-        uint64_t current_tier1_used_bytes) const {
+        uint64_t current_tier1_used_bytes,
+        const std::unordered_set<uint64_t>* protected_hashes = nullptr) const {
         WaterFillPlanResult result{};
-        if (vram_promotion_budget_bytes == 0ULL || all_pages.empty()) {
+        // Wave s11p74: hard-reject disk tier (0-SSD invariant) and cap H2D budget to RAM prefetch limit
+        if (cfg_.prefetch_gate.allow_disk_tier || vram_promotion_budget_bytes == 0ULL || all_pages.empty()) {
             return result;
+        }
+        if (cfg_.prefetch_gate.max_ram_prefetch_bytes > 0ULL &&
+            vram_promotion_budget_bytes > cfg_.prefetch_gate.max_ram_prefetch_bytes) {
+            vram_promotion_budget_bytes = cfg_.prefetch_gate.max_ram_prefetch_bytes;
         }
 
         // Partition Tier 2 promotion candidates by layer and collect Tier 1 evictables.
@@ -664,10 +684,13 @@ public:
                 const bool vram_contiguous =
                     back.total_bytes <= (UINT64_MAX - back.vram_dst_offset_bytes) &&
                     back.vram_dst_offset_bytes + back.total_bytes == p->vram_offset_bytes;
+                const uint64_t merged_bytes = kv_pager_detail::sat_add_u64(back.total_bytes, p->byte_size);
+                const bool span_ok = (cfg_.host_segment_guard.seg_size_bytes == 0ULL) ||
+                    cfg_.host_segment_guard.span_valid(back.host_src_offset_bytes, merged_bytes);
                 if (back.layer_id == p->layer_id &&
-                    pid_contiguous && host_contiguous && vram_contiguous) {
+                    pid_contiguous && host_contiguous && vram_contiguous && span_ok) {
                     back.page_count += 1u;
-                    back.total_bytes = kv_pager_detail::sat_add_u64(back.total_bytes, p->byte_size);
+                    back.total_bytes = merged_bytes;
                     back.page_ids.push_back(p->page_id);
                     continue;
                 }
@@ -699,10 +722,40 @@ public:
                           return a->page_id < b->page_id;
                       });
             uint64_t freed = 0ULL;
-            for (const KvPageDescriptor* p : tier1_evictable) {
-                if (freed >= deficit) break;
-                result.evicted_tier1_page_ids.push_back(p->page_id);
-                freed = kv_pager_detail::sat_add_u64(freed, p->byte_size);
+            if (protected_hashes != nullptr && !protected_hashes->empty()) {
+                std::vector<bool> picked(tier1_evictable.size(), false);
+                while (freed < deficit) {
+                    std::vector<strata::core::ext_sched::KvEvictCandidate> cands;
+                    std::vector<size_t> orig_idx;
+                    cands.reserve(tier1_evictable.size());
+                    orig_idx.reserve(tier1_evictable.size());
+                    for (size_t i = 0; i < tier1_evictable.size(); ++i) {
+                        if (picked[i]) continue;
+                        const KvPageDescriptor* p = tier1_evictable[i];
+                        const auto tier_kind = (p->ref_count == 0u)
+                            ? strata::core::ext_sched::KvPageTier::kOrphaned
+                            : strata::core::ext_sched::KvPageTier::kRooted;
+                        cands.push_back(strata::core::ext_sched::KvEvictCandidate{
+                            p->page_id,
+                            (p->has_committed_hash && ::strata::gfx1101::ext_wave5::is_kv_content_hash(p->content_hash)) ? p->content_hash : 0ULL,
+                            tier_kind,
+                            p->last_access_step});
+                        orig_idx.push_back(i);
+                    }
+                    const int chosen = strata::core::ext_sched::select_evict_candidate_idx(
+                        cands, *protected_hashes);
+                    if (chosen < 0) break;
+                    const size_t idx = orig_idx[static_cast<size_t>(chosen)];
+                    picked[idx] = true;
+                    result.evicted_tier1_page_ids.push_back(tier1_evictable[idx]->page_id);
+                    freed = kv_pager_detail::sat_add_u64(freed, tier1_evictable[idx]->byte_size);
+                }
+            } else {
+                for (const KvPageDescriptor* p : tier1_evictable) {
+                    if (freed >= deficit) break;
+                    result.evicted_tier1_page_ids.push_back(p->page_id);
+                    freed = kv_pager_detail::sat_add_u64(freed, p->byte_size);
+                }
             }
             result.evicted_bytes = freed;
         }
@@ -713,6 +766,18 @@ public:
 private:
     WaterFillerConfig cfg_{};
 };
+
+
+// Wave s11p76: Reclaim-before-alloc admission check for hybrid window + full KV slots.
+[[nodiscard]] constexpr ::strata::gfx1101::ext_wave5::ReclaimBeforeSlotAllocResult
+try_admit_kv_slot_pages(
+    uint32_t need_window_pages,
+    uint32_t avail_window_pages,
+    uint32_t need_full_pages,
+    uint32_t avail_full_pages) noexcept {
+    return ::strata::gfx1101::ext_wave5::ReclaimBeforeSlotAllocResult::try_admit(
+        need_window_pages, avail_window_pages, need_full_pages, avail_full_pages);
+}
 
 }  // namespace common
 }  // namespace strata

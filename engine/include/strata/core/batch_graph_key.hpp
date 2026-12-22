@@ -13,6 +13,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -494,6 +495,53 @@ private:
     std::uint64_t current_vram_bytes_ = 0u;
     std::uint64_t peak_vram_bytes_ = 0u;
     ShapeGraphCacheStats stats_{};
+};
+
+
+// Wave s11p76: 16 GiB capture bucket generator & graph-node cache key helpers.
+[[nodiscard]] constexpr ::strata::gfx1101::ext_wave5::CaptureBucketList
+shape_graph_wave5_capture_buckets(
+    std::uint32_t max_num_seqs,
+    bool tight_16gb_vram = true,
+    std::uint32_t spec_align = 1u) noexcept {
+    return ::strata::gfx1101::ext_wave5::compute_capture_buckets(
+        max_num_seqs, tight_16gb_vram, spec_align);
+}
+
+[[nodiscard]] constexpr std::uint32_t shape_graph_wave5_batch_bucket(
+    std::uint32_t actual_batch,
+    std::uint32_t max_num_seqs = 16u,
+    bool tight_16gb_vram = true,
+    std::uint32_t spec_align = 1u) noexcept {
+    const auto list = ::strata::gfx1101::ext_wave5::compute_capture_buckets(
+        max_num_seqs, tight_16gb_vram, spec_align);
+    const std::uint32_t want = (actual_batch == 0u) ? 1u : actual_batch;
+    for (std::size_t i = 0u; i < list.count; ++i) {
+        if (list.values[i] >= want) {
+            return list.values[i];
+        }
+    }
+    return (list.count > 0u) ? list.values[list.count - 1u] : want;
+}
+
+[[nodiscard]] constexpr bool shape_graph_is_skippable_node_kind(
+    ::strata::gfx1101::ext_wave5::GraphNodeKind kind) noexcept {
+    return ::strata::gfx1101::ext_wave5::is_skippable_graph_node_kind(kind);
+}
+
+[[nodiscard]] constexpr ::strata::gfx1101::ext_wave5::GraphNodeCacheKey
+make_shape_graph_node_cache_key(uintptr_t raw_handle, std::uint64_t capture_id) noexcept {
+    return ::strata::gfx1101::ext_wave5::GraphNodeCacheKey{raw_handle, capture_id};
+}
+
+struct ShapeGraphNodeCacheKeyHash {
+    std::size_t operator()(
+        const ::strata::gfx1101::ext_wave5::GraphNodeCacheKey& k) const noexcept {
+        std::uint64_t h = shape_graph_detail::hash_mix64(
+            0xcbf29ce484222325ULL, static_cast<std::uint64_t>(k.raw_handle));
+        return static_cast<std::size_t>(
+            shape_graph_detail::hash_mix64(h, k.capture_id));
+    }
 };
 
 }  // namespace strata::core

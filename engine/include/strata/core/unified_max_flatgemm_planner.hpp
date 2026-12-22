@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <limits>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -562,6 +563,12 @@ struct UnifiedMaxFlatGemmPlan {
     std::uint32_t grid_x = 0u;
     std::uint32_t grid_y = 0u;
     std::uint32_t grid_z = 0u;
+
+    // Wave s11p76: gfx1101 TensileLite/Origami LDS padding, WGP occupancy & Navi 32 WGM hints.
+    std::uint32_t w5_lds_pad_elems = 0u;
+    std::uint32_t w5_tile_lds_bytes = 0u;
+    std::uint32_t w5_max_wgs_per_wgp = 0u;
+    std::uint32_t w5_wgm = 0u;
     std::uint32_t split_k = 1u;
 
     std::uint32_t shared_mem_bytes = 0u;
@@ -716,6 +723,17 @@ inline UnifiedMaxFlatGemmPlan unified_max_flat_plan_gemm(
     plan.valid = (plan.shared_mem_bytes <= smem_cap) &&
                  (plan.threads_per_block % wave_size == 0u) &&
                  (plan.grid_x > 0u && plan.grid_y > 0u && plan.grid_z > 0u);
+    if (plan.arch == UnifiedMaxFlatGpuArch::Gfx1101Rx7800Xt && plan.tile_m > 0u && plan.tile_n > 0u && plan.tile_k > 0u) {
+        namespace w5 = ::strata::gfx1101::ext_wave5;
+        const std::uint32_t elem_bytes = (req.input_dtype == UnifiedMaxFlatDType::Fp32) ? 4u : 2u;
+        plan.w5_lds_pad_elems = w5::recommended_lds_pad_elems(elem_bytes);
+        plan.w5_tile_lds_bytes = w5::align_lds_tensile_gfx11(w5::gemm_tile_lds_bytes(
+            plan.tile_m, plan.tile_n, plan.tile_k, elem_bytes, plan.w5_lds_pad_elems));
+        const std::uint32_t wg_threads = (plan.threads_per_block > 0u) ? plan.threads_per_block : 128u;
+        plan.w5_max_wgs_per_wgp = w5::max_wgs_per_wgp_gfx1101(
+            wg_threads, plan.w5_tile_lds_bytes, w5::kTargetMaxVgpr);
+        plan.w5_wgm = w5::select_wgm_navi32(plan.grid_x, plan.grid_y);
+    }
     return plan;
 }
 

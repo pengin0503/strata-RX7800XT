@@ -22,6 +22,13 @@
 
 #include "glimmer_config.hpp"
 #include "glimmer_lora_adapter.hpp"
+#include <algorithm>
+#if __has_include("strata/core/external_wave2_adapt.hpp")
+#include "strata/core/external_wave2_adapt.hpp"
+#define STRATA_LORA_SGMV_HAS_EXT_WAVE2 1
+#else
+#define STRATA_LORA_SGMV_HAS_EXT_WAVE2 0
+#endif
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #endif
@@ -30,6 +37,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 
 namespace strata::glimmer::batched_lora {
@@ -192,8 +200,16 @@ namespace detail {
 inline void expand_fp32_avx2(const float* zm, const uint8_t* b_ptr, float* ym,
                              uint32_t out_dim, uint32_t rank,
                              float eff_scale, uint32_t& san) noexcept {
+#if STRATA_LORA_SGMV_HAS_EXT_WAVE2
+  static_assert(strata::core::ext_wave2::Zen5Avx512Profile::kMinAccumChains == 6U);
+  static_assert(strata::core::ext_wave2::Zen5Avx512Profile::kDdr5NtaMinLines == 12U);
+  static_assert(!strata::core::ext_wave2::Zen5Avx512Profile::kHasVpdpbssd);
+#endif
   const __m256 v_exp_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000));
   for (uint32_t o = 0; o < out_dim; ++o) {
+    if (o + 12U < out_dim) {
+      _mm_prefetch(reinterpret_cast<const char*>(b_ptr + static_cast<std::size_t>(o + 12U) * rank * sizeof(float)), _MM_HINT_NTA);
+    }
     const uint8_t* br = b_ptr + static_cast<std::size_t>(o) * rank * sizeof(float);
     __m256 acc = _mm256_setzero_ps();
     uint32_t r = 0;

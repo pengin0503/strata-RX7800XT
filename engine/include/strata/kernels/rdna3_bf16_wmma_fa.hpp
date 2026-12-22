@@ -19,8 +19,10 @@
 #define STRATA_KERNELS_RDNA3_BF16_WMMA_FA_HPP
 
 #include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/gfx1101/wmma_tile.cuh"
 #include "strata/common/rx7800xt_env_guard.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -58,17 +60,14 @@ inline constexpr int kGfx12FragElems = 8;
 inline constexpr int kAccElemsPerLane = 8;
 
 /// Row index in the 16x16 WMMA C/D output tile for lane [0..31] and element i [0..7].
+// Wave s11p68: delegate to canonical strata::gfx1101::wmma::{wmma_d_row, wmma_d_col} (also covers __GFX12__).
 STRATA_BF16_FA_HD inline constexpr int wmma_d_row(int i, int lane) noexcept {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    return (lane >> 4) * 8 + i;
-#else
-    return 2 * i + (lane >> 4);
-#endif
+    return ::strata::gfx1101::wmma::wmma_d_row(i, lane);
 }
 
 /// Column index in the 16x16 WMMA C/D output tile for lane [0..31].
 STRATA_BF16_FA_HD inline constexpr int wmma_d_col(int lane) noexcept {
-    return lane & 15;
+    return ::strata::gfx1101::wmma::wmma_d_col(lane);
 }
 
 /// Row (for A) or column (for B) index mapped to a lane in Wave32 WMMA.
@@ -181,6 +180,26 @@ inline bool bf16_fa_eligible(const char* gcn_arch, int head_dim, int n_kv_heads)
 /// Combined dispatch predicate: requires BOTH opt-in env flag AND eligible GPU/geometry.
 inline bool bf16_fa_should_dispatch(const char* gcn_arch, int head_dim, int n_kv_heads) noexcept {
     return bf16_fa_env_enabled() && bf16_fa_eligible(gcn_arch, head_dim, n_kv_heads);
+}
+
+// Wave s11p74: Wave 3 dispatch planner (quant-tile FA, maskless wide WMMA, 2-pass SDPA).
+struct Bf16FaWave3DispatchPlan {
+    bool use_quant_tile_fa = false;
+    bool allow_maskless_kv = false;
+    ::strata::gfx1101::ext_wave3::Wave32Sdpa2PassConfig sdpa2{};
+};
+
+[[nodiscard]] inline constexpr Bf16FaWave3DispatchPlan make_bf16_fa_wave3_plan(
+    uint32_t head_dim, uint32_t seq_q, uint32_t seq_kv, uint32_t kv_tile_n,
+    bool is_quant_kv, bool is_causal) noexcept {
+    Bf16FaWave3DispatchPlan plan{};
+    (void)seq_q;
+    plan.use_quant_tile_fa = ::strata::gfx1101::ext_wave3::should_use_quant_tile_fa_rdna3(
+        head_dim, seq_kv, is_quant_kv);
+    plan.allow_maskless_kv =
+        ::strata::gfx1101::ext_wave3::allow_maskless_wide_wmma_fa(seq_kv, kv_tile_n, is_causal);
+    plan.sdpa2 = ::strata::gfx1101::ext_wave3::Wave32Sdpa2PassConfig::make(head_dim);
+    return plan;
 }
 
 // ---------------------------------------------------------------------------
@@ -303,13 +322,18 @@ flash_attn_bf16_wmma_w32_kernel(
         ? ((q_offset + q_block_start + kWmmaM < seq_kv) ? (q_offset + q_block_start + kWmmaM) : seq_kv)
         : seq_kv;
 
+    const bool maskless_kv_aligned =
+        ::strata::gfx1101::ext_wave3::allow_maskless_wide_wmma_fa(
+            static_cast<uint32_t>(seq_kv > 0 ? seq_kv : 0), static_cast<uint32_t>(kWmmaN), causal);
+
     for (int kv_start = 0; kv_start < max_kv_pos; kv_start += kWmmaN) {
         // 1. Load K tile [16, kHeadDim] into LDS.
         for (int idx = lane; idx < kWmmaN * kHeadDim; idx += kWaveSize) {
             const int r = idx / kHeadDim;
             const int d = idx % kHeadDim;
             const int kv_row = kv_start + r;
-            s_k[idx] = (kv_row < seq_kv) ? k_base[static_cast<std::size_t>(kv_row) * kHeadDim + d] : 0u;
+            s_k[idx] = (maskless_kv_aligned || kv_row < seq_kv)
+                ? k_base[static_cast<std::size_t>(kv_row) * kHeadDim + d] : 0u;
         }
         wgp_lds_barrier();
 
@@ -345,7 +369,7 @@ flash_attn_bf16_wmma_w32_kernel(
             const int r = wmma_d_row(i, lane);
             const int q_pos = q_offset + q_block_start + r;
             float score = s_acc[i] * scale;
-            const bool masked = (kv_pos >= seq_kv) || (causal && kv_pos > q_pos);
+            const bool masked = (!maskless_kv_aligned) && ((kv_pos >= seq_kv) || (causal && kv_pos > q_pos));
             if (masked) {
                 score = -3.402823466e+38f;
             }
@@ -372,7 +396,8 @@ flash_attn_bf16_wmma_w32_kernel(
             const int r = idx / kHeadDim;
             const int d = idx % kHeadDim;
             const int kv_row = kv_start + r;
-            s_k[idx] = (kv_row < seq_kv) ? v_base[static_cast<std::size_t>(kv_row) * kHeadDim + d] : 0u;
+            s_k[idx] = (maskless_kv_aligned || kv_row < seq_kv)
+                ? v_base[static_cast<std::size_t>(kv_row) * kHeadDim + d] : 0u;
         }
         wgp_lds_barrier();
 

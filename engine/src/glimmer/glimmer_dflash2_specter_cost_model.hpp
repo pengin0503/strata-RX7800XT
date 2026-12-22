@@ -8,6 +8,15 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#if defined(__has_include)
+#if __has_include("strata/gfx1101/rdna3_external_wave3_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#else
+#include "../../include/strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#endif
+#else
+#include "../../include/strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#endif
 
 namespace strata::glimmer::specter_cost {
 
@@ -187,6 +196,20 @@ struct SpecterCostModel {
       const size_t di = static_cast<size_t>(acc_clamped);
       p_cond[di] = (1.0f - alpha_p) * p_cond[di];
     }
+  }
+
+  // Wave s11p74: CommitCostModel adapter (ms -> us) for tree commit gating.
+  [[nodiscard]] ::strata::gfx1101::ext_wave3::CommitCostModel make_commit_cost_model(int32_t k) const noexcept {
+    const int32_t kc = std::clamp(k, 1, kMaxDraftDepth);
+    const float per_tok_us = (std::max(t_verify[static_cast<size_t>(kc + 1)], kMinTimeMs) /
+                              static_cast<float>(kc + 1)) * 1000.0f;
+    const float overhead_us = std::max(t_draft_tok, 0.01f) * static_cast<float>(kc) * 1000.0f;
+    return ::strata::gfx1101::ext_wave3::CommitCostModel{
+        per_tok_us, overhead_us};
+  }
+
+  [[nodiscard]] bool worth_committing_tree(uint32_t expected_acc, uint32_t num_candidates, int32_t k = kMaxDraftDepth) const noexcept {
+    return make_commit_cost_model(k).worth_committing(expected_acc, num_candidates);
   }
 };
 

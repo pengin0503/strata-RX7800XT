@@ -4,6 +4,8 @@
 #define STRATA_GDN_WMMA 1   // device pass with the gfx11 WMMA intrinsic (the list of gfx_arch_is_gfx11_wmma)
 #endif
 constexpr int GW_CK = 16;          // tokens per chunk (a WMMA tile)
+constexpr int GW_SA_LD = GW_CK + 1;
+constexpr int GW_SKT_LD = GW_CK + 8;
 constexpr int GW_NW = S / 16;      // the scan's waves per block: one per 16 value columns
 constexpr int GW_VPK = HV / HK;    // value heads per key head: the prep's waves per block
 constexpr int GW_KP = S + 8;       // the scan's padded FP16 k / q rows
@@ -74,11 +76,11 @@ __device__ __forceinline__ void gw_lds_barrier() {
 // that walked the key heads' slices of far-apart rows took 14 ms against 2.2 ms for 16K tokens on gfx1151) - and a wave per value head of the key head.
 // T then P, FP16 row-major (1 KB), at tp[(chunk * HV + value head) * 512].
 template<bool H16 = false>
-__global__ void __launch_bounds__(32 * GW_VPK, 2) gdn_wmma_prep_kernel(const float* __restrict__ h, const _Float16* __restrict__ h16,
+__global__ void __launch_bounds__(32 * GW_VPK, 4) gdn_wmma_prep_kernel(const float* __restrict__ h, const _Float16* __restrict__ h16,
                                                                  const float* __restrict__ gate,
                                                                  const float* __restrict__ beta, _Float16* __restrict__ tp,
                                                                  int64_t T) {
-    __shared__ alignas(16) float sa[GW_VPK][GW_CK * GW_CK], sg[GW_VPK][GW_CK], sb[GW_VPK][GW_CK];
+    __shared__ alignas(16) float sa[GW_VPK][GW_CK * GW_SA_LD], sg[GW_VPK][GW_CK], sb[GW_VPK][GW_CK];
     __shared__ alignas(16) float s_kk[GW_VPK > 1 ? GW_CK * GW_CK : 1];
     __shared__ alignas(16) float s_qk[GW_VPK > 1 ? GW_CK * GW_CK : 1];
     const int qh = blockIdx.x, ch = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
@@ -148,10 +150,10 @@ __global__ void __launch_bounds__(32 * GW_VPK, 2) gdn_wmma_prep_kernel(const flo
         const float qk_v = (GW_VPK == 1 || w == 0) ? qk[v] : s_qk[t * GW_CK + c];
         if (c <= t) {
             const float decay = gw_safe_decay_exp(sg[w][t] - g_c);
-            sa[w][t * GW_CK + c] = c < t ? sb[w][t] * decay * kk_v : 0.0f;
+            sa[w][t * GW_SA_LD + c] = c < t ? sb[w][t] * decay * kk_v : 0.0f;
             out[GW_CK * GW_CK + t * GW_CK + c] = (_Float16) (decay * qk_v);
         } else {
-            sa[w][t * GW_CK + c] = 0.0f;
+            sa[w][t * GW_SA_LD + c] = 0.0f;
             out[GW_CK * GW_CK + t * GW_CK + c] = (_Float16) 0.0f;
         }
     }
@@ -162,7 +164,7 @@ __global__ void __launch_bounds__(32 * GW_VPK, 2) gdn_wmma_prep_kernel(const flo
         for (int t = 0; t < GW_CK; ++t) {
             float v = t == c ? 1.0f : 0.0f;
 #pragma unroll
-            for (int k = 0; k < t; ++k) v = fmaf(-sa[w][t * GW_CK + k], tc[k], v);
+            for (int k = 0; k < t; ++k) v = fmaf(-sa[w][t * GW_SA_LD + k], tc[k], v);
             tc[t] = v;
             out[t * GW_CK + c] = (_Float16) v;
         }
@@ -261,7 +263,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
                                                                    const float* __restrict__ z, const float* __restrict__ gamma,
                                                                    const unsigned* __restrict__ tp, float eps,
                                                                    uint16_t* __restrict__ y16, int64_t T, int64_t ld16) {
-    __shared__ alignas(16) _Float16 sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_CK],
+    __shared__ alignas(16) _Float16 sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_SKT_LD],
         stp[2 * GW_CK * GW_CK];
     __shared__ alignas(16) float sv[GW_CK * S], so[GW_CK * S], sn[GW_CK * GW_NW];
     __shared__ alignas(16) float sg[GW_CK], sb[GW_CK], sgam[S];
@@ -309,7 +311,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
                 kh = cur.kh;
                 qq = cur.qh;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) skt[(sr + i) * GW_CK + st] = kh[i];
+                for (int i = 0; i < 8; ++i) skt[(sr + i) * GW_SKT_LD + st] = kh[i];
                 gw_f4 v0, v1;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -323,7 +325,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
                 for (int i = 0; i < 8; ++i) {
                     kh[i] = (_Float16) (i < 4 ? cur.k0[i] : cur.k1[i - 4]);
                     qq[i] = (_Float16) (i < 4 ? cur.q0[i] : cur.q1[i - 4]);
-                    skt[(sr + i) * GW_CK + st] = kh[i];
+                    skt[(sr + i) * GW_SKT_LD + st] = kh[i];
                 }
                 *reinterpret_cast<gw_f4*>(&sv[st * S + sr]) = cur.v0;
                 *reinterpret_cast<gw_f4*>(&sv[st * S + sr + 4]) = cur.v1;
@@ -393,7 +395,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
         const gw_h16 db = gw_acc_to_b(dd, ps);
         const float eg = gw_safe_decay_exp(gl);
 #pragma unroll
-        for (int j = 0; j < S / 16; ++j) s[j] = gw_mma(gw_ld(skt + (16 * j + c) * GW_CK), db, s[j] * eg);
+        for (int j = 0; j < S / 16; ++j) s[j] = gw_mma(gw_ld(skt + (16 * j + c) * GW_SKT_LD), db, s[j] * eg);
         gw_lds_barrier();   // (2) the sums of o^2
         const float g_col = sgam[col];
 #pragma unroll

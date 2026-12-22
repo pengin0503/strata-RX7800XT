@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "strata/gfx1101/rdna3_external_kernels_adapt.hpp"
 
 namespace strata::glimmer::mall_swizzle {
 
@@ -195,6 +196,19 @@ persistent_grid_size_gfx1101(uint64_t total_tiles,
         static_cast<uint64_t>((wgs_per_wgp == 0U) ? 1U : wgs_per_wgp);
     return static_cast<uint32_t>(
         (total_tiles < max_persistent) ? total_tiles : max_persistent);
+}
+
+/// Stream-K 60-CU partition wrapper with DP-balanced bypass (ROCm/composable_kernel).
+[[nodiscard]] GLIMMER_MALL_SWIZZLE_HD constexpr
+strata::gfx1101::ext_kernels::StreamK60CuPlan
+plan_streamk_dispatch_gfx1101(uint32_t total_tiles, uint32_t wgs_per_cu = 1U) noexcept {
+    return strata::gfx1101::ext_kernels::plan_streamk_60cu(total_tiles, wgs_per_cu);
+}
+
+/// Bank-staggered 2D LDS row stride guaranteeing (row_bytes + pad) % 128 == 32.
+[[nodiscard]] GLIMMER_MALL_SWIZZLE_HD constexpr uint32_t
+lds_epilogue_row_stride_bytes(uint32_t row_bytes) noexcept {
+    return row_bytes + strata::gfx1101::ext_kernels::lds_shuffle_2d_pad_bytes(row_bytes);
 }
 
 #undef GLIMMER_MALL_SWIZZLE_HD

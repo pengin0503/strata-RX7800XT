@@ -188,6 +188,36 @@ void launch_embd_q4k_batched(
     float eps,
     hipStream_t stream);
 
+// Wave s11p62: Batched GPU-resident BF16 token_embd lookup + optional weightless RMSNorm.
+void launch_embd_bf16_batched(
+    const uint16_t* d_tok_embd_bf16,
+    const int32_t* d_tokens,
+    float* d_out_f32,
+    int M, int H,
+    int apply_embd_norm,
+    float eps,
+    hipStream_t stream);
+
+// Wave s11p63: Batched GPU-resident Q6_K (qtype == 14U) token_embd + optional weightless RMSNorm.
+void launch_embd_q6k_batched(
+    const uint8_t* d_tok_embd_q6k,
+    const int32_t* d_tokens,
+    float* d_out_f32,
+    int M, int H,
+    int apply_embd_norm,
+    float eps,
+    hipStream_t stream);
+
+// Wave s11p63: Batched GPU-resident Q8_0 (qtype == 8U) token_embd + optional weightless RMSNorm.
+void launch_embd_q8_0_batched(
+    const uint8_t* d_tok_embd_q8_0,
+    const int32_t* d_tokens,
+    float* d_out_f32,
+    int M, int H,
+    int apply_embd_norm,
+    float eps,
+    hipStream_t stream);
+
 void launch_f32_to_f16_batched(
     const float* d_in,
     uint16_t* d_out,

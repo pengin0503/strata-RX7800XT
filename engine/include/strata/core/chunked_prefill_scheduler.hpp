@@ -14,6 +14,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "strata/core/external_wave2_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
 
 namespace strata::core {
 
@@ -140,6 +142,9 @@ struct RequestSpec {
     std::uint32_t spec_k = 0u;
     std::uint32_t priority = 0u;
     std::uint32_t initial_kv_vram_mib = 0u;
+    float prefix_hit_ratio = 0.0f;
+    double estimated_h2d_ms = 0.0;
+    double estimated_recompute_ms = 0.0;
 };
 
 struct RequestState {
@@ -161,6 +166,9 @@ struct RequestState {
     double kv_vram_frac_mib = 0.0;
     std::uint32_t preemption_count = 0u;
     PreemptionMode last_preemption_mode = PreemptionMode::None;
+    float prefix_hit_ratio = 0.0f;
+    double estimated_h2d_ms = 0.0;
+    double estimated_recompute_ms = 0.0;
 
     std::uint32_t remaining_prefill_tokens() const noexcept {
         return detail::saturating_sub_u32(effective_prompt_tokens, prefill_done);
@@ -249,6 +257,9 @@ public:
         st.priority = spec.priority;
         st.kv_vram_mib = spec.initial_kv_vram_mib;
         st.kv_vram_frac_mib = static_cast<double>(spec.initial_kv_vram_mib);
+        st.prefix_hit_ratio = sota_common::clamp_finite_f32(spec.prefix_hit_ratio, 0.0f, 1.0f, 0.0f);
+        st.estimated_h2d_ms = sota_common::sanitize_finite_f64(spec.estimated_h2d_ms, 0.0);
+        st.estimated_recompute_ms = sota_common::sanitize_finite_f64(spec.estimated_recompute_ms, 0.0);
 
         if (spec.prompt_tokens == 0u) {
             st.phase = (spec.max_new_tokens > 0u) ? RequestPhase::RunningDecode : RequestPhase::Completed;
@@ -446,6 +457,12 @@ public:
 
             std::uint32_t chunk = std::min({prefill_budget, rem_prompt, max_tokens_by_vram});
             if (chunk == 0u) continue;
+            const bool inline_prefill = gfx1101::ext_wave4::should_inline_prefill(
+                rem_prompt, st->prefix_hit_ratio);
+            if (!inline_prefill && rem_prompt > chunk && cfg_.tile_alignment > 0u && chunk >= cfg_.tile_alignment) {
+                chunk = strata::core::ext_wave2::splitfuse_equal_chunk_tokens(
+                    rem_prompt, chunk, cfg_.tile_alignment);
+            }
 
             if (cfg_.align_prefill_chunks_to_tile && cfg_.tile_alignment > 1u && chunk < rem_prompt) {
                 const std::uint32_t aligned = (chunk / cfg_.tile_alignment) * cfg_.tile_alignment;
@@ -668,7 +685,13 @@ private:
         for (RequestState* victim : scratch_ptrs_) {
             if (headroom >= cfg_.vram_safety_floor_mib) break;
             const std::uint32_t reclaimed = victim->kv_vram_mib;
-            const PreemptionMode mode = cfg_.default_preemption_mode;
+            PreemptionMode mode = cfg_.default_preemption_mode;
+            if (victim->estimated_h2d_ms > 0.0 && victim->estimated_recompute_ms > 0.0) {
+                mode = gfx1101::ext_wave4::prefer_h2d_over_recompute(
+                           victim->estimated_h2d_ms, victim->estimated_recompute_ms)
+                           ? PreemptionMode::SwapToHostRam
+                           : PreemptionMode::Recompute;
+            }
             if (mode == PreemptionMode::SwapToHostRam) {
                 victim->host_ram_kv_mib = detail::saturating_add_u32(victim->host_ram_kv_mib, reclaimed);
             } else {

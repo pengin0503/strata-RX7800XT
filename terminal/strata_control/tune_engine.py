@@ -53,8 +53,7 @@ DEFAULT_WORKLOAD = {
 }
 
 
-def _is_finite_num(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+from strata_control.json_helpers import is_finite_number as _is_finite_num
 
 
 def _descendants(root_pid: int, pairs: Sequence[tuple[int, int]]) -> set[int]:

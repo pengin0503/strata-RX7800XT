@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "../common/device_math.cuh"
 #include "strata/kernels/gfx_arch.hpp"
 
 #include <cstdint>
@@ -29,20 +30,16 @@ constexpr int S = strata::core::kCompiledGeometry.ssm_state_size, HK = strata::c
 constexpr int64_t CONV_TILE = 64;
 #define Q4_GDN_VH(qh, j) ((qh) * (HV / HK) + (j))   // Qwen4 (HF order): the value heads of key head qh are qh * VPK .. qh * VPK + VPK - 1
 #define Q4_GDN_QH(vh) ((vh) / (HV / HK))
-__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }   // as src/prefill/kernels.cu
-// Wave s11p37: finite-guarded exp/rsqrt/SiLU helpers shared by gfx11/gfx12 GDN WMMA kernels.
+__device__ __forceinline__ float sigm(float x) { if (!isfinite(x)) return 0.5f; return 1.0f / (1.0f + __expf(-fminf(fmaxf(x, -88.0f), 88.0f))); }   // finite-guarded sigmoid
+// Wave s11p67: delegate finite-guarded exp/rsqrt/SiLU helpers to common/device_math.cuh.
 __device__ __forceinline__ float gw_safe_decay_exp(float x) {
-    if (!isfinite(x)) return 0.0f;
-    return __expf(fminf(fmaxf(x, -80.0f), 0.0f));
+    return strata::src_common::safe_decay_exp_f32(x);
 }
 __device__ __forceinline__ float gw_safe_rsqrt(float ss, float eps) {
-    const float d = ss + fmaxf(eps, 1e-12f);
-    return (d > 0.0f && isfinite(d)) ? rsqrtf(d) : 0.0f;
+    return strata::src_common::safe_rsqrt_norm_f32(ss, eps);
 }
 __device__ __forceinline__ float gw_safe_silu(float s) {
-    if (!isfinite(s) || s <= -80.0f) return 0.0f;
-    if (s >= 80.0f) return s;
-    return s / (1.0f + __expf(-s));
+    return strata::src_common::safe_silu_80_fast(s);
 }
 #include "q4_gdn_wmma_g11.inc"
 #include "q4_gdn_wmma_g12.inc"

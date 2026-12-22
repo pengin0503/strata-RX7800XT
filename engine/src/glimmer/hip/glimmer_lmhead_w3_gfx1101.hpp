@@ -107,8 +107,10 @@ inline constexpr double lmhead_w3_traffic_reduction_ratio(
                                     static_cast<double>(part);
 }
 
-// --- Wave s11p57: GSQ-RCO LM-Head Quant Support (Q4_K, IQ4_XS, IQ3_S, Q3_K) ---
+// --- Wave s11p57 + s11p65: GSQ-RCO LM-Head Quant Support (Q8_0, Q6_K, Q4_K, IQ4_XS, IQ3_S, Q3_K) ---
 enum class LmHeadQuantW3 : uint32_t {
+  kQ8_0  = 8U,   // 272 B / 256 elems (8 x 34 B; saves 1,202.37 MiB vs BF16)
+  kQ6K   = 14U,  // 210 B / 256 elems (saves 1,512.99 MiB vs BF16)
   kQ4K   = 12U,  // 144 B / 256 elems
   kIQ4XS = 23U,  // 136 B / 256 elems (GSQ-RCO IQ3_XXS & IQ3_S output.weight)
   kIQ3S  = 21U,  // 110 B / 256 elems (GSQ-RCO IQ2_S output.weight)
@@ -117,6 +119,8 @@ enum class LmHeadQuantW3 : uint32_t {
 
 [[nodiscard]] constexpr std::size_t lmhead_w3_block_bytes(LmHeadQuantW3 q) noexcept {
   switch (q) {
+    case LmHeadQuantW3::kQ8_0:  return 272U;
+    case LmHeadQuantW3::kQ6K:   return 210U;
     case LmHeadQuantW3::kQ4K:   return 144U;
     case LmHeadQuantW3::kIQ4XS: return 136U;
     case LmHeadQuantW3::kIQ3S:  return 110U;
@@ -270,6 +274,8 @@ LMW3_HD inline void lmw3_get_scale_min_k4_safe(
 #ifndef STRATA_ENABLE_HIP
 [[nodiscard]] constexpr mckp::GgmlType lmhead_w3_to_ggml_type(LmHeadQuantW3 q) noexcept {
   switch (q) {
+    case LmHeadQuantW3::kQ8_0:  return mckp::GgmlType::kQ8_0;
+    case LmHeadQuantW3::kQ6K:   return mckp::GgmlType::kQ6_K;
     case LmHeadQuantW3::kQ4K:   return mckp::GgmlType::kQ4_K;
     case LmHeadQuantW3::kIQ4XS: return mckp::GgmlType::kIQ4_XS;
     case LmHeadQuantW3::kIQ3S:  return mckp::GgmlType::kIQ3_S;
@@ -766,7 +772,7 @@ lmhead_q4k_fused_softcap_argmax_final_w3_kernel(
   s_i[tid] = bi;
   __syncthreads();
 
-  for (int stride = 128; stride >= 1; stride >>= 1) {
+  for (int stride = 128; stride >= 32; stride >>= 1) {
     if (tid < stride) {
       if (is_better_argmax_w3(s_v[tid + stride], s_i[tid + stride], s_v[tid], s_i[tid])) {
         s_v[tid] = s_v[tid + stride];
@@ -775,8 +781,21 @@ lmhead_q4k_fused_softcap_argmax_final_w3_kernel(
     }
     __syncthreads();
   }
-  if (tid == 0) {
-    out_ids[m] = (s_i[0] >= 0) ? s_i[0] : 0;
+  if (tid < 32) {
+    float wv = s_v[tid];
+    int32_t wi = s_i[tid];
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+      const float ov = __shfl_xor(wv, off, 32);
+      const int32_t oi = __shfl_xor(wi, off, 32);
+      if (is_better_argmax_w3(ov, oi, wv, wi)) {
+        wv = ov;
+        wi = oi;
+      }
+    }
+    if (tid == 0) {
+      out_ids[m] = (wi >= 0) ? wi : 0;
+    }
   }
 }
 
@@ -864,10 +883,51 @@ __device__ __forceinline__ float lmw3_dequant_block_dot(
       const float d1 = d * static_cast<float>(s1);
       const float dm1 = dmin * static_cast<float>(m1);
       const uint8_t* q32 = qs + j64 * 32;
+      float sum_qx0 = 0.0f, sum_x0 = 0.0f;
+      float sum_qx1 = 0.0f, sum_x1 = 0.0f;
 #pragma unroll
       for (int l = 0; l < 32; ++l) {
-        bsum += (d0 * static_cast<float>(q32[l] & 0x0FU) - dm0) * xb[j64 * 64 + l];
-        bsum += (d1 * static_cast<float>(q32[l] >> 4U) - dm1) * xb[j64 * 64 + 32 + l];
+        const uint8_t qb = q32[l];
+        const float x0 = xb[j64 * 64 + l];
+        const float x1 = xb[j64 * 64 + 32 + l];
+        sum_qx0 += static_cast<float>(qb & 0x0FU) * x0;
+        sum_x0  += x0;
+        sum_qx1 += static_cast<float>(qb >> 4U) * x1;
+        sum_x1  += x1;
+      }
+      bsum += (d0 * sum_qx0 - dm0 * sum_x0) + (d1 * sum_qx1 - dm1 * sum_x1);
+    }
+  } else if constexpr (Q == LmHeadQuantW3::kQ8_0) {
+    // Wave s11p65: 8 x Q8_0 sub-blocks (34 B each = 272 B / 256 elems)
+    for (int sb = 0; sb < 8; ++sb) {
+      const uint8_t* p = blk + sb * 34;
+      const float d = lmw3_fp16_to_f32_safe(lmw3_read_le_u16(p));
+      const int8_t* qs = reinterpret_cast<const int8_t*>(p + 2);
+      const float* xs = xb + sb * 32;
+      float s = 0.0f;
+#pragma unroll
+      for (int l = 0; l < 32; ++l) {
+        s += static_cast<float>(qs[l]) * xs[l];
+      }
+      bsum += d * s;
+    }
+  } else if constexpr (Q == LmHeadQuantW3::kQ6K) {
+    // Wave s11p65: Q6_K super-block (210 B / 256 elems: ql[128], qh[64], sc[16], d[2])
+    const uint8_t* ql = blk;
+    const uint8_t* qh = blk + 128;
+    const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
+    const float d = lmw3_fp16_to_f32_safe(lmw3_read_le_u16(blk + 208));
+    for (int n128 = 0; n128 < 256; n128 += 128, ql += 64, qh += 32, sc += 8) {
+      for (int l = 0; l < 32; ++l) {
+        const int is = l >> 4;
+        const int q1 = static_cast<int>((ql[l] & 0x0FU) | (((qh[l] >> 0U) & 3U) << 4U)) - 32;
+        const int q2 = static_cast<int>((ql[l + 32] & 0x0FU) | (((qh[l] >> 2U) & 3U) << 4U)) - 32;
+        const int q3 = static_cast<int>((ql[l] >> 4U) | (((qh[l] >> 4U) & 3U) << 4U)) - 32;
+        const int q4 = static_cast<int>((ql[l + 32] >> 4U) | (((qh[l] >> 6U) & 3U) << 4U)) - 32;
+        bsum += d * (static_cast<float>(sc[is + 0]) * static_cast<float>(q1) * xb[n128 + l] +
+                     static_cast<float>(sc[is + 2]) * static_cast<float>(q2) * xb[n128 + l + 32] +
+                     static_cast<float>(sc[is + 4]) * static_cast<float>(q3) * xb[n128 + l + 64] +
+                     static_cast<float>(sc[is + 6]) * static_cast<float>(q4) * xb[n128 + l + 96]);
       }
     }
   } else if constexpr (Q == LmHeadQuantW3::kQ3K) {
@@ -953,8 +1013,8 @@ __device__ __forceinline__ float lmw3_dequant_block_dot(
         for (int j = 0; j < 4; ++j) {
           const float m0 = static_cast<float>((g0 >> (8 * j)) & 0xFFU);
           const float m1 = static_cast<float>((g1 >> (8 * j)) & 0xFFU);
-          gsum += (((sg & kmask_iq2xs[j]) != 0U) ? -m0 : m0) * xl[j];
-          gsum += (((sg & kmask_iq2xs[j + 4]) != 0U) ? -m1 : m1) * xl[j + 4];
+          gsum += (((sg & (1U << j)) != 0U) ? -m0 : m0) * xl[j];
+          gsum += (((sg & (1U << (j + 4))) != 0U) ? -m1 : m1) * xl[j + 4];
         }
         bsum += db * gsum;
       }
@@ -1056,6 +1116,16 @@ inline bool launch_lmhead_quant_fused_softcap_argmax_w3(
   const dim3 grid(static_cast<unsigned int>(num_tiles), static_cast<unsigned int>(M));
   const dim3 block(128);
   switch (q) {
+    case LmHeadQuantW3::kQ8_0:
+      lmhead_quant_fused_softcap_argmax_tile_w3_kernel<LmHeadQuantW3::kQ8_0>
+          <<<grid, block, 0, stream>>>(
+              d_w_bytes, d_x_f32, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
+      break;
+    case LmHeadQuantW3::kQ6K:
+      lmhead_quant_fused_softcap_argmax_tile_w3_kernel<LmHeadQuantW3::kQ6K>
+          <<<grid, block, 0, stream>>>(
+              d_w_bytes, d_x_f32, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
+      break;
     case LmHeadQuantW3::kQ4K:
       lmhead_quant_fused_softcap_argmax_tile_w3_kernel<LmHeadQuantW3::kQ4K>
           <<<grid, block, 0, stream>>>(

@@ -1,5 +1,18 @@
 # Strata Model Deduplication Architecture / モデル共通化アーキテクチャ
 
+## 0. Mandatory Ongoing Deduplication Policy / 今後の共通化必須ルール (全開発・AIエージェント厳守)
+
+**Policy (Owner Directive, Permanent / 恒久ルール):**
+今後もすべての新機能追加・最適化・バグ修正・モデル対応・スクリプト作成において、**共通化できるロジックを個別ファイルへ再実装・コピペすることを禁止する**。
+
+1. **Search Before Writing / 書く前に必ず既存 SSOT を確認する**: 新しいヘルパーやプリミティブを書く前に、§2 および §7 の SSOT レジストリを確認し、既存の共通ヘッダ／共通モジュールを `#include` / `import` して委譲すること。
+2. **Promote on 2nd Use / 2箇所目で即共通層へ昇格する**: 同じまたは同等のロジック（Wave32 reduction、safe SiLU/sigmoid/exp/rsqrt、16B alignment check、FP16/BF16 bit 変換、SWAR/sudot4、env パース、ソケット送信、strict JSON パース/サニタイズ、RX 7800 XT VRAM/DDR5 予算・ROCm env 設定、prefill chunk loop 等）が 2 箇所に現れた時点で、即座に正規 SSOT ヘッダ／モジュールへ抽出し、両呼び出し元から委譲すること。
+3. **Never Fork Per-Model or Per-File / モデル別・ファイル別に複製しない**: `engine/src/{q4lite,prefill,kernels,glimmer,core}/`、`terminal/{serve,strata_control,strata_cli}/`、`tools/` のいずれでも、ローカルに同名・類似ヘルパーを再定義せず、必要なら薄いエイリアス（`using` / 1行委譲 / re-export）のみを残すこと。
+4. **Keep Allowlist at Zero / Allowlist は常に 0 件を維持する**: `tools/kernel_dedup_allowlist.json` に新規例外を追加せず、マージ前に必ず以下 2 コマンドが **0 violations (PASS)** であることを確認すること:
+   - `python3 tools/check_kernel_dedup.py`
+   - `python3 tools/check_kernel_dedup.py --check-env-hygiene`
+5. **Update This Registry / 新規 SSOT 追加時は本書を更新する**: 新たに共通モジュールを作成した場合は、§7 の SSOT レジストリ表に配置先と責務を追記し、将来の開発者・AIエージェントが迷わず再利用できるようにすること。
+
 ## 1. 3-Layer Separation / 3層分離アーキテクチャ
 
 Strata separates GPU/CPU math, runtime orchestration, and model-specific geometry into three strict layers so new model families never fork kernels or loaders.  
@@ -68,3 +81,34 @@ python3 tools/check_kernel_dedup.py --check-env-hygiene
 
 - Fails if forbidden duplicate device primitives (e.g., private Wave32 DPP shuffle loops, FWHT copies, raw `atoi(getenv(...))` (`DUP_RAW_ATOI_GETENV`) or cached `getenv`, duplicate FP16/BF16 converters, forked GGUF loaders, or copied WMMA/PDL wrappers) are introduced outside canonical shared headers.
 - Run alongside RDNA3 invariant checks (e.g., `python3 tools/test_rx7800xt_ling32_core_p0_invariants.py`) and Gate 9 (`tests/test_check_kernel_dedup_ci.py`) to confirm `P0=0` hygiene across all 6 model directories.
+
+
+## 7. Wave s11p67 Engine / Glimmer / Python SSOT Registry / 全層共通化レジストリ
+
+In addition to Layer 1/2 headers under `engine/include/strata/` (§2), Wave s11p67 established header-only C++/HIP SSOT files under `engine/src/` (zero CMake edits required) and shared Python SSOT modules under `terminal/strata_control/`:
+
+| Domain / 領域 | Canonical SSOT Path / 正規配置先 | Consolidated Symbols & Responsibilities / 共通化対象 | Delegating Callers / 委譲元 |
+|---|---|---|---|
+| **Engine Device Math** | `engine/src/common/device_math.cuh` | `is_aligned16`, `all_aligned16`, `safe_exp_f32`, `safe_decay_exp_f32`, `safe_sigmoid_88`, `safe_silu_88`, `safe_sigmoid_80_fast`, `safe_silu_80_fast`, `safe_rsqrt_f32`, `safe_rsqrt_norm_f32` | `q4lite/q4_hc_kernels.cuh`, `q4lite/q4_mtp_kernels.cuh`, `q4lite/q4_gdn.cu`, `q4lite/q4_gdn_wmma.cu`, `prefill/kernels_gdn_base.cuh`, `kernels/cuda/fused_gdn.cu` |
+| **Engine Env Parsing** | `engine/src/common/env_util.hpp` | `env_eq1`, `env_starts1`, `env_present_cached`, `env_flag_cached`, `CachedEnvInt` (also fixed 4 sentinel-mismatch flags in `prefill/kernels.cu`) | `prefill/kernels.cu`, `kernels/cuda/fused_gdn.cu` (`core/verify.cpp` also cleaned of static `getenv` so `--check-env-hygiene` passes with 0 violations) |
+| **Glimmer HIP Device Primitives** | `engine/src/glimmer/hip/glimmer_device_common.cuh` | `wave32_sum`, `wave32_max`, `ld_u16_unaligned`, `ld_u32_unaligned`, `fast_ld_u16`, `fast_ld_u32_align{2,4}`, `f16_bits_to_f32`, `f32_to_f16_bits`, `bf16_to_f32`, `get_scale_min_k4_dev`, `swar_sign_negate_i8x4`, `rdna3_sudot4_{su,ss}` | `glimmer/hip/glimmer_e2e_gfx1101.hip`, `glimmer/hip/glimmer_dflash2_gfx1101.hip` |
+| **Glimmer Host Quant / FP16** | `engine/src/glimmer/glimmer_quant_dequant.hpp` | `read_le_u16`, `read_le_f32`, `fp16_to_fp32_safe`, `bf16_to_fp32_safe`, `fp32_to_fp16_safe` (also fixed finite overflow → NaN bug in `glimmer_pf64_kv_q8_gfx1101.hpp`) | `glimmer/glimmer_cpu_embd_lookup.hpp`, `glimmer/hip/glimmer_global_q8_w3_gfx1101.hpp`, `glimmer/hip/glimmer_pf64_kv_q8_gfx1101.hpp` |
+| **Glimmer SSE / Socket & Prefill** | `engine/src/glimmer/glimmer_serve_sse_utils.hpp` + `glimmer_e2e_runner.cpp::run_prefill_chunks` | `serve_sse::send_all`, `serve_sse::json_escape` (removed dead duplicate `serve_json_escape`), shared chunked prefill loop `run_prefill_chunks` | `glimmer/glimmer_e2e_runner.cpp` (`generate_and_bench` & `generate_stream`) |
+| **Python Strict JSON & Sanitization** | `terminal/strata_control/json_helpers.py` | `reject_json_constant`, `strict_json_loads`, `sanitize_json_value`, `encode_compact_json_safe`, `json_dumps_safe` | `serve/{frontend,responses,structured,agent_harness,server}.py`, `serve/server_parts/http_api.py`, `strata_cli/cli.py`, `strata_control/{drafting,updater,management}.py` |
+| **Python RX 7800 XT Budget & ROCm Env** | `terminal/strata_control/rx7800xt_budget.py` | `DEFAULT_TOTAL_RAM_MIB`, `DEFAULT_OS_RESERVE_MIB`, `DEFAULT_HOST_RUNTIME_MIB`, `DEFAULT_PCACHE_MIB`, `GLIMMER_DEFAULT_MAX_CTX`, `GLIMMER_BF16_EMBD_REF_BYTES`, `TRACK14_YARN_TARGET_CTXS`, `align_ctx_64`, `compute_glimmer_ddr5_ram_budget`, `preserve_rocm_env` | `strata_control/gguf_preflight.py`, `serve/vram_ledger.py`, `serve/server_parts/{engines_mix,http_sampling}.py`, `strata_cli/cli.py`, `strata_control/updater.py` |
+
+## 8. Wave s11p68 Full-Repo SSOT Registry & `DUP_SSOT_HELPER` CI Guard
+
+With owner authorization, Wave s11p68 extended SSOT consolidation into `engine/include/strata/`, `engine/src/mix/`, `engine/src/split/`, `engine/src/inkling2/`, remaining `engine/src/{glimmer,kernels,prefill,q4lite,core}/`, `terminal/`, and `tools/`, and upgraded `tools/check_kernel_dedup.py` with permanent `DUP_SSOT_HELPER` enforcement and `engine/src/mix/` hygiene monitoring:
+
+| Domain / 領域 | Canonical SSOT Path / 正規配置先 | Consolidated Symbols & Fixes / 共通化・バグ修正内容 | Delegating Callers / 委譲元 |
+|---|---|---|---|
+| **FP16 / BF16 RNE Conversion** | `engine/include/strata/quant/fp16.hpp` | `fp16_to_fp32`, `bf16_to_fp32`, NaN-safe `fp32_to_bf16_rne` (fixes `0x7FFFxxxx` wrap-to-`-0.0bf16` bug) | `strata/artifact/dequant.hpp`, `mix/mix_mtp_drafter.hpp`, `mix/mix_longctx_yarn_leansparse.hpp`, `split/src/engine_common.cu`, `core/alesha_v3_loop.cpp` |
+| **Core Primitives & Case-Insensitive Env** | `engine/include/strata/core/sota_common_primitives.hpp` + `strata/kernels/rdna3_bf16_wmma_fa.hpp` | `sat_add_u64`, `ascii_iequals`, `clamp_unit`, `is_finite_positive`, `ceil_div_u32`, `is_power_of_two_u32`, `sub_clamped_u64` (fixes mixed-case `env_flag_tristate` bug in `rdna3_wave32_primitives.hpp` and missing `__GFX12__` WMMA guard) | `strata/common/{rdna3_wave32_primitives,rx7800xt_kv_tiered_pager,rx7800xt_os_mem_guard,zen5_hybrid_scheduler}.hpp`, `strata/kernels/rdna3_bf16_wmma_fa.hpp` |
+| **Safe Device Math & Alignment (`DUP_SSOT_HELPER`)** | `engine/src/common/device_math.cuh` | `is_aligned16`, `safe_exp_f32` (fixes finite `diff > 88.72` overflow), `safe_sigmoid_80_fast`, `safe_silu_80_fast` (adds `isfinite` guards in `inkling2/`) | `split/src/moe_mma.cu`, `inkling2/{ep_dual_gpu.cu,hip/ink_hip_common.hip.h}`, `glimmer/glimmer_cpu_backend.cpp`, `kernels/cuda/{qsa_pattn,ple,s2_expert_grouped,shared_expert}.cu`, `kernels/hip/gfx1101_kv_k8v4_hadamard.cuh`, `q4lite/{q4_attn,q4_glue,q4_hc,q4_mixers_fn,q4_spec}.cu` |
+| **Env Parsing & Static Latch Hygiene** | `engine/include/strata/platform/env_parse.hpp` + `engine/src/common/env_util.hpp` | `parse_env_int`, `env_eq1`, `env_starts1` (fixes `std::atoi`/`strtol` and static `getenv` latches in `mix/`, `split/`, `inkling2/`, `prefill/`, `kernels/`) | `mix/mix_l2_pf.hpp`, `split/tools/fnx_run.cpp`, `inkling2/cuda/ink_sm120_cfg.cuh`, `prefill/dense_fp4_tc.cu`, `kernels/cuda/{dequant_bf16,verify_kernels,qsa_decode_attn}.cu`, `kernels/cuda/iq_kernels_dequant.cuh` |
+| **Glimmer HIP Device Primitives** | `engine/src/glimmer/hip/glimmer_device_common.cuh` | Added `nt_ld<NT, T>`, `rdna3_fdot2_u32`; wired remaining `swar_sign_negate_i8x4` & unaligned loads | `glimmer/hip/{glimmer_e2e_gfx1101,glimmer_dflash2_gfx1101,glimmer_mckp_q3k_iq3s_gfx1101}.hip` |
+| **Python Atomic File & Strict JSON I/O** | `terminal/strata_control/atomic.py` + `terminal/strata_control/json_helpers.py` | `atomic.{write_text,write_bytes,write_json}` (`mkdir`/`fsync`/`prefix`/`mode`, RFC 8259 `allow_nan=False`), `json_helpers.{is_finite_number,clone_json_value,canonical_json_dumps}` (also fixed missing `allow_nan=False` in `http_api.py` SSE encoder & `tune_commands.py`) | `strata_control/{models_move,updater,presets,tune_apply,drafting_fetch,feed,native_helpers,drafting,tune_engine,tune_session,runtime,vram_fit}.py`, `strata_cli/{tune_commands,launch/catalog}.py`, `serve/{responses,runconfig,agent_harness,context_compress,oomd_pacer,thinking_budget_v2,vision_dynamic_policy}.py`, `tools/nemochonk_quant_transcoder.py` |
+| **Python YaRN & ROCm Env SSOT** | `terminal/strata_control/rx7800xt_budget.py` | `validate_yarn_target_ctx`, `preserve_rocm_env(..., include_cuda, scan_versioned_rocm)` (also removed dead unreachable code in `engines_mix.py`) | `serve/server_parts/{engines_mix,http_sampling}.py`, `strata_control/{runtime,inkling_probe}.py`, `strata_cli/launch/runner.py` |
+| **Permanent CI Enforcement** | `tools/check_kernel_dedup.py` | Added `DUP_SSOT_HELPER` rule + `engine/src/mix` in `DEFAULT_CORE_HYGIENE_DIRS` (verified 0 violations across 889 scanned files) | Enforced automatically by `tests/test_check_kernel_dedup_ci.py` (Gate 9) |
+

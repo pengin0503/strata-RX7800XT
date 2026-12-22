@@ -13,6 +13,8 @@
 #pragma once
 
 #include "strata/core/sota_common_primitives.hpp"
+#include "strata/core/external_runtime_sched_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -183,6 +185,8 @@ struct PagedKvDefragPlan {
     std::vector<PagedKvDefragMove> moves{};
     std::uint64_t total_copy_bytes = 0u;
     std::uint64_t effective_copy_budget_bytes = 0u, effective_mall_pin_cap_bytes = 0u;
+    std::uint64_t slab_rounded_block_bytes = 0u;
+    gfx1101::ext_wave4::TransferChunkPlan transfer_plan{};
     std::uint32_t tail_blocks_reclaimed = 0u;
     bool bounded_by_step_limit = false, bounded_by_copy_budget = false;
 };
@@ -391,6 +395,8 @@ class PagedKvDefragCompactor {
             plan.status = PagedKvDefragStatus::InvalidConfig;
             return plan;
         }
+        const std::uint32_t slab_bin = gfx1101::ext_wave4::small_float_bin_round_up(block_bytes);
+        plan.slab_rounded_block_bytes = gfx1101::ext_wave4::small_float_bin_to_size(slab_bin);
 
         plan.effective_mall_pin_cap_bytes = plan.before.mall_safe_pin_cap_bytes;
         plan.effective_copy_budget_bytes =
@@ -404,6 +410,23 @@ class PagedKvDefragCompactor {
         if (plan.before.internal_hole_blocks == 0u || plan.before.external_fragmentation_ratio < trigger) {
             plan.status = PagedKvDefragStatus::NoCompactionNeeded;
             return plan;
+        }
+
+        // Wave s11p72: Modal shift skip-gate (llama.cpp-style 10% threshold) avoids low-ROI PCIe/VRAM churn.
+        {
+            std::vector<int> live_phys_ids;
+            live_phys_ids.reserve(plan.before.live_blocks);
+            for (const auto& b : blocks) {
+                if (b.tier == tier && !b.is_free()) {
+                    live_phys_ids.push_back(static_cast<int>(b.physical_block_id));
+                }
+            }
+            const int modal_shift = ext_sched::compute_modal_defrag_shift(
+                live_phys_ids, static_cast<int>(blocks.size()));
+            if (modal_shift == 0 && plan.before.external_fragmentation_ratio < 0.25f) {
+                plan.status = PagedKvDefragStatus::NoCompactionNeeded;
+                return plan;
+            }
         }
 
         std::vector<std::size_t> free_idx, live_idx;
@@ -454,6 +477,7 @@ class PagedKvDefragCompactor {
         if (plan.before.high_water_mark > plan.projected_after.high_water_mark) {
             plan.tail_blocks_reclaimed = plan.before.high_water_mark - plan.projected_after.high_water_mark;
         }
+        plan.transfer_plan = gfx1101::ext_wave4::plan_transfer_chunks(plan.total_copy_bytes);
         plan.status = PagedKvDefragStatus::Ok;
         return plan;
         } catch (...) {
@@ -535,6 +559,7 @@ class PagedKvDefragCompactor {
         struct Cand {
             std::uint32_t bid;
             float ema;
+            float keep_score;
             std::uint64_t step;
         };
         if (std::isnan(needle_score_floor)) return out;
@@ -547,9 +572,14 @@ class PagedKvDefragCompactor {
             if (!std::isfinite(b.attention_score_ema)) continue;
             const float ema = b.attention_score_ema;
             if (ema >= needle_score_floor) continue;
-            cands.push_back(Cand{b.physical_block_id, ema, b.last_access_step});
+            const auto w4_tier = (b.tier == PagedKvDefragTier::PinnedRam)
+                                     ? gfx1101::ext_wave4::KvTierKind::kPinnedRam
+                                     : gfx1101::ext_wave4::KvTierKind::kVram;
+            const float keep = gfx1101::ext_wave4::prefix_eviction_keep_score(w4_tier, ema);
+            cands.push_back(Cand{b.physical_block_id, ema, keep, b.last_access_step});
         }
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) noexcept {
+            if (a.keep_score != b.keep_score) return a.keep_score < b.keep_score;
             if (a.ema != b.ema) return a.ema < b.ema;
             if (a.step != b.step) return a.step < b.step;
             return a.bid > b.bid;

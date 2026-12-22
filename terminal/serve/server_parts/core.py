@@ -584,8 +584,13 @@ class ToolMarkupHold:
         self._nheld, self._near, self.closed = 0, "", False
         return events
 
+    _EMPTY_ENVELOPES = re.compile(r"\s*(?:<tool_call>\s*</tool_call>\s*)+")
+
     def release(self) -> list:
-        return [self._send(ev) for ev in self._take_held()]
+        held = self._take_held()
+        if self.calls and held and self._EMPTY_ENVELOPES.fullmatch("".join(ev.text or "" for ev in held)):
+            return []
+        return [self._send(ev) for ev in held]
 
     def drop(self) -> str:
         return "".join(ev.text or "" for ev in self._take_held())
@@ -1411,6 +1416,7 @@ def request_timings(
             "predicted_per_second": _tok_s(decoded, decode_ms, min_tokens=2),
             **think_split_metrics(last, generated, budget_v2=budget_v2),
             # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
+            **({"wrapup_ms": round(float(last["wrapup_ms"]), 1)} if _finite_nonneg(last.get("wrapup_ms")) is not None else {}),
             **({"draft_n": int(offered), "draft_n_accepted": int(accepted)}
                if offered is not None and accepted is not None and accepted <= offered else {})}
 
@@ -1426,10 +1432,23 @@ def request_stats(segments: list[dict]) -> dict:
         else:
             result.pop(key, None)
     work = {}
+    wrapup_ms = 0.0
+    has_wrapup = False
     for segment in segments:
-        _accumulate(work, segment, _REQUEST_STATS_KEYS)
+        is_later = segment.get("pass_n", 1) > 1
+        if is_later:
+            pms = _finite_nonneg(segment.get("prompt_ms"))
+            if pms is not None:
+                wrapup_ms += pms
+                has_wrapup = True
+            seg_keys = tuple(k for k in _REQUEST_STATS_KEYS if k != "prompt_ms")
+        else:
+            seg_keys = _REQUEST_STATS_KEYS
+        _accumulate(work, segment, seg_keys)
         if "ttfa_ms" not in work and _finite_nonneg(segment.get("ttfa_ms")) is not None:
             work["ttfa_ms"] = segment["ttfa_ms"]
+    if has_wrapup:
+        work["wrapup_ms"] = wrapup_ms
     result.update(work)
     return result
 

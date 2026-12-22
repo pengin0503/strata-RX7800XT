@@ -181,4 +181,27 @@ inline float clamp_finite_f32(float v, float lo, float hi, float fallback) noexc
   return s;
 }
 
+
+// Wave s11p68: canonical small numeric / alignment / saturating helpers (SSOT).
+inline constexpr double clamp_unit(double v) noexcept {
+  if (!(v > 0.0)) return 0.0;
+  return (v < 1.0) ? v : 1.0;
+}
+
+inline bool is_finite_positive(double v) noexcept {
+  return std::isfinite(v) && v > 0.0;
+}
+
+inline constexpr std::uint32_t ceil_div_u32(std::uint32_t a, std::uint32_t b) noexcept {
+  return (b == 0u) ? 0u : ((a + b - 1u) / b);
+}
+
+inline constexpr bool is_power_of_two_u32(std::uint32_t v) noexcept {
+  return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+inline constexpr std::uint64_t sub_clamped_u64(std::uint64_t a, std::uint64_t b) noexcept {
+  return (a > b) ? (a - b) : 0ULL;
+}
+
 }  // namespace strata::core::sota_common

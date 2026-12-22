@@ -73,7 +73,12 @@ class TestWaveS11P59Optimizations(unittest.TestCase):
     def test_runner_e2e_wiring_and_hip_graph_guard(self) -> None:
         runner = (REPO_ROOT / "engine/src/glimmer/glimmer_e2e_runner.cpp").read_text(encoding="utf-8")
         self.assertIn('#include "glimmer_cpu_embd_lookup.hpp"', runner)
-        self.assertIn("use_hip_graph_ = graph_env_on && !embd_cpu_resident_ && is_uniform_iq3xxs_q4k_;", runner)
+        self.assertIn(
+            "use_hip_graph_ = graph_env_on && !embd_cpu_resident_ &&\n"
+            "                     (qtype_tok_embd_ == 8U || qtype_tok_embd_ == 12U ||\n"
+            "                      qtype_tok_embd_ == 14U || qtype_tok_embd_ == 30U);",
+            runner,
+        )
         self.assertIn("upload_cpu_embd_row(", runner)
         self.assertIn("dispatch_gemv_mixed_f32(", runner)
         self.assertIn("dispatch_proj_batched_by_qtype(", runner)

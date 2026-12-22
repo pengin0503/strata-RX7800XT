@@ -60,26 +60,15 @@ _JSON_STRICT_ENCODE = json.JSONEncoder(allow_nan=False).encode
 _JSON_SCALAR_TYPES = frozenset((str, int, float, bool, type(None)))
 
 
-def _clone_json_value(obj):
-    t = type(obj)
-    if t in _JSON_SCALAR_TYPES:
-        return obj
-    if t is dict:
-        return {k: _clone_json_value(v) for k, v in obj.items()}
-    if t is list:
-        return [_clone_json_value(v) for v in obj]
-    return copy.deepcopy(obj)
+from strata_control.json_helpers import clone_json_value as _clone_json_value
 
 
-def _reject_json_constant(val: str):
-    raise ValueError(f"invalid JSON constant: {val}")
-
+from strata_control.json_helpers import (
+    reject_json_constant as _reject_json_constant,
+    strict_json_loads as _json_loads,
+)
 
 _JSON_STRICT_DECODE = json.JSONDecoder(parse_constant=_reject_json_constant).decode
-
-
-def _json_loads(raw: str):
-    return _JSON_STRICT_DECODE(raw)
 
 
 def _decode_encrypted_text(enc: str) -> str:

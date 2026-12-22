@@ -268,18 +268,19 @@ __device__ __forceinline__ int gfx11_iq_sign_negate(uint32_t grid, uint32_t s4) 
 }
 
 // Zero-LDS Wave32 DPP subwarp butterfly sum for SUBWARP in {8, 16, 32}.
+// Delegates to SSOT strata::core::wave32_shfl_xor_f32_sum<Offset>.
 template <int SUBWARP>
 __device__ __forceinline__ float dpp_subwarp_sum(float v) {
     static_assert(SUBWARP == 8 || SUBWARP == 16 || SUBWARP == 32, "SUBWARP must be 8, 16, or 32");
 #if defined(__HIP_DEVICE_COMPILE__)
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, true));
+    v = ::strata::core::wave32_shfl_xor_f32_sum<1>(v);
+    v = ::strata::core::wave32_shfl_xor_f32_sum<2>(v);
+    v = ::strata::core::wave32_shfl_xor_f32_sum<4>(v);
     if constexpr (SUBWARP >= 16) {
-        v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, true));
+        v = ::strata::core::wave32_shfl_xor_f32_sum<8>(v);
     }
     if constexpr (SUBWARP == 32) {
-        v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, true));
+        v = ::strata::core::wave32_shfl_xor_f32_sum<16>(v);
     }
 #else
     for (int off = 1; off < SUBWARP; off <<= 1) {

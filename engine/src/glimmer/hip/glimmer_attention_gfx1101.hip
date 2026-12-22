@@ -18,6 +18,7 @@
 #include "strata/gfx1101/fast_math_asm.cuh"
 #include "strata/gfx1101/quant_cvt.cuh"
 #include "strata/gfx1101/wave32_dpp.cuh"
+#include "strata/gfx1101/rdna3_external_kernels_adapt.hpp"
 
 #ifndef GGML_COMMON_DECL_HIP
 #define GGML_COMMON_DECL_HIP
@@ -461,7 +462,7 @@ void glimmer_swa_decode_w32_kernel(
   const float q2 = strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 64]));
   const float q3 = strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 96]));
 
-  float m_max = -1e30f;
+  float m_max = -INFINITY;
   float l_sum = 0.0f;
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
@@ -539,7 +540,7 @@ void glimmer_global_flashdecode_splitk_t(
       strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 96])),
   };
 
-  float m_max = -1e30f;
+  float m_max = -INFINITY;
   float l_sum = 0.0f;
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
@@ -656,7 +657,7 @@ void glimmer_flashdecode_combine_gate(
   const int qh = blockIdx.x;
   const int lane = threadIdx.x;
 
-  float m_global = -1e30f;
+  float m_global = -INFINITY;
   for (int s = 0; s < num_splits; ++s) {
     const size_t idx = static_cast<size_t>(s) * NUM_Q_HEADS + qh;
     if (partial_l[idx] > 0.0f && isfinite(partial_l[idx]) && isfinite(partial_m[idx])) {
@@ -699,7 +700,8 @@ void glimmer_final_logit_softcap_kernel(
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= vocab_size) return;
   const float x = strata::gfx1101::math::sanitize_finite_f32(logits[idx]);
-  logits[idx] = FINAL_LOGIT_CAP * tanhf((x * OUTPUT_MULTIPLIER) / FINAL_LOGIT_CAP);
+  constexpr float kPreFoldedSoftcapScale = OUTPUT_MULTIPLIER / FINAL_LOGIT_CAP;
+  logits[idx] = FINAL_LOGIT_CAP * tanhf(x * kPreFoldedSoftcapScale);
 }
 
 // ============================================================================
@@ -735,8 +737,12 @@ void glimmer_global_flashdecode_kvstat_splitk_t(
                             ? (t_start + chunk)
                             : static_cast<int64_t>(seq_len);
 
-  __shared__ float s_k[HEAD_DIM];
-  __shared__ float s_v[HEAD_DIM];
+  // Wave s11p72: Double-buffered cooperative TILE_T=4 LDS staging (PAD_DIM=132, 8,448 B/WG)
+  // All 512 threads cooperatively load 4 tokens x 128 dims (1 K + 1 V elem/thread), 8x fewer barriers.
+  constexpr int TILE_T = 4;
+  constexpr int PAD_DIM = HEAD_DIM + 4;  // +16 B bank-conflict padding for 32-bank LDS
+  __shared__ float s_k[2][TILE_T][PAD_DIM];
+  __shared__ float s_v[2][TILE_T][PAD_DIM];
 
   const __half* qp = q_in + static_cast<size_t>(qh) * HEAD_DIM;
   const float q_reg[4] = {
@@ -746,100 +752,125 @@ void glimmer_global_flashdecode_kvstat_splitk_t(
       strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 96])),
   };
 
-  float m_max = -1e30f;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int load_t = tid >> 7;
+  const int load_b = (tid >> 5) & 3;
+  const int load_lane = tid & 31;
+
+  auto load_tile = [&](int buf_idx, int64_t tile_base) {
+    const int64_t t_idx = tile_base + load_t;
+    if (t_idx < t_end) {
+      const size_t blk_base =
+          (static_cast<size_t>(t_idx) * NUM_KV_HEADS + static_cast<size_t>(kvh)) * 4ULL +
+          static_cast<size_t>(load_b);
+      const int d_idx = load_b * 32 + load_lane;
+      if constexpr (DTYPE == GlobalKvKernelDtype::kQ8_0) {
+        const auto* kb = static_cast<const block_q8_0*>(k_global) + blk_base;
+        const auto* vb = static_cast<const block_q8_0*>(v_global) + blk_base;
+        const float kd = strata::gfx1101::math::sanitize_finite_f32(
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->d)));
+        const float vd = strata::gfx1101::math::sanitize_finite_f32(
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->d)));
+        s_k[buf_idx][load_t][d_idx] = static_cast<float>(ld_stream_i8(&kb->qs[load_lane])) * kd;
+        s_v[buf_idx][load_t][d_idx] = static_cast<float>(ld_stream_i8(&vb->qs[load_lane])) * vd;
+      } else if constexpr (DTYPE == GlobalKvKernelDtype::kK8V4) {
+        const auto* kb = static_cast<const block_q8_0*>(k_global) + blk_base;
+        const auto* vb = static_cast<const block_q4_0*>(v_global) + blk_base;
+        const float kd = strata::gfx1101::math::sanitize_finite_f32(
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->d)));
+        const float vd = strata::gfx1101::math::sanitize_finite_f32(
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->d)));
+        s_k[buf_idx][load_t][d_idx] = static_cast<float>(ld_stream_i8(&kb->qs[load_lane])) * kd;
+        const uint8_t vbyte = ld_stream_u8(&vb->qs[load_lane & 15]);
+        const int vq = (load_lane < 16) ? static_cast<int>(vbyte & 0x0FU)
+                                        : static_cast<int>((vbyte >> 4U) & 0x0FU);
+        s_v[buf_idx][load_t][d_idx] = static_cast<float>(vq - 8) * vd;
+      } else if constexpr (DTYPE == GlobalKvKernelDtype::kQ4_0) {
+        const auto* kb = static_cast<const block_q4_0*>(k_global) + blk_base;
+        const auto* vb = static_cast<const block_q4_0*>(v_global) + blk_base;
+        const float kd = strata::gfx1101::math::sanitize_finite_f32(
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->d)));
+        const float vd = strata::gfx1101::math::sanitize_finite_f32(
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->d)));
+        const uint8_t kbyte = ld_stream_u8(&kb->qs[load_lane & 15]);
+        const uint8_t vbyte = ld_stream_u8(&vb->qs[load_lane & 15]);
+        const int kq = (load_lane < 16) ? static_cast<int>(kbyte & 0x0FU)
+                                        : static_cast<int>((kbyte >> 4U) & 0x0FU);
+        const int vq = (load_lane < 16) ? static_cast<int>(vbyte & 0x0FU)
+                                        : static_cast<int>((vbyte >> 4U) & 0x0FU);
+        s_k[buf_idx][load_t][d_idx] = static_cast<float>(kq - 8) * kd;
+        s_v[buf_idx][load_t][d_idx] = static_cast<float>(vq - 8) * vd;
+      } else {
+        const auto* kb = static_cast<const block_q4_1*>(k_global) + blk_base;
+        const auto* vb = static_cast<const block_q4_1*>(v_global) + blk_base;
+        const float kd = strata::gfx1101::math::sanitize_finite_f32(
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->data.d)));
+        const float km = strata::gfx1101::math::sanitize_finite_f32(
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->data.m)));
+        const float vd = strata::gfx1101::math::sanitize_finite_f32(
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->data.d)));
+        const float vm = strata::gfx1101::math::sanitize_finite_f32(
+            strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->data.m)));
+        const uint8_t kbyte = ld_stream_u8(&kb->qs[load_lane & 15]);
+        const uint8_t vbyte = ld_stream_u8(&vb->qs[load_lane & 15]);
+        const int kq = (load_lane < 16) ? static_cast<int>(kbyte & 0x0FU)
+                                        : static_cast<int>((kbyte >> 4U) & 0x0FU);
+        const int vq = (load_lane < 16) ? static_cast<int>(vbyte & 0x0FU)
+                                        : static_cast<int>((vbyte >> 4U) & 0x0FU);
+        s_k[buf_idx][load_t][d_idx] = static_cast<float>(kq) * kd + km;
+        s_v[buf_idx][load_t][d_idx] = static_cast<float>(vq) * vd + vm;
+      }
+    }
+  };
+
+  float m_max = -INFINITY;
   float l_sum = 0.0f;
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   constexpr float kLog2E = 1.4426950408889634f;
 
-  for (int64_t t = t_start; t < t_end; ++t) {
-    if (warp_id == 0) {
-      const size_t blk_base =
-          (static_cast<size_t>(t) * NUM_KV_HEADS + static_cast<size_t>(kvh)) * 4ULL;
-#pragma unroll
-      for (int b = 0; b < 4; ++b) {
-        if constexpr (DTYPE == GlobalKvKernelDtype::kQ8_0) {
-          const auto* kb = static_cast<const block_q8_0*>(k_global) + blk_base + b;
-          const auto* vb = static_cast<const block_q8_0*>(v_global) + blk_base + b;
-          const float kd = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->d)));
-          const float vd = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->d)));
-          s_k[b * 32 + lane] = static_cast<float>(ld_stream_i8(&kb->qs[lane])) * kd;
-          s_v[b * 32 + lane] = static_cast<float>(ld_stream_i8(&vb->qs[lane])) * vd;
-        } else if constexpr (DTYPE == GlobalKvKernelDtype::kK8V4) {
-          const auto* kb = static_cast<const block_q8_0*>(k_global) + blk_base + b;
-          const auto* vb = static_cast<const block_q4_0*>(v_global) + blk_base + b;
-          const float kd = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->d)));
-          const float vd = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->d)));
-          s_k[b * 32 + lane] = static_cast<float>(ld_stream_i8(&kb->qs[lane])) * kd;
-          const uint8_t vbyte = ld_stream_u8(&vb->qs[lane & 15]);
-          const int vq = (lane < 16) ? static_cast<int>(vbyte & 0x0FU)
-                                     : static_cast<int>((vbyte >> 4U) & 0x0FU);
-          s_v[b * 32 + lane] = static_cast<float>(vq - 8) * vd;
-        } else if constexpr (DTYPE == GlobalKvKernelDtype::kQ4_0) {
-          const auto* kb = static_cast<const block_q4_0*>(k_global) + blk_base + b;
-          const auto* vb = static_cast<const block_q4_0*>(v_global) + blk_base + b;
-          const float kd = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->d)));
-          const float vd = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->d)));
-          const uint8_t kbyte = ld_stream_u8(&kb->qs[lane & 15]);
-          const uint8_t vbyte = ld_stream_u8(&vb->qs[lane & 15]);
-          const int kq = (lane < 16) ? static_cast<int>(kbyte & 0x0FU)
-                                     : static_cast<int>((kbyte >> 4U) & 0x0FU);
-          const int vq = (lane < 16) ? static_cast<int>(vbyte & 0x0FU)
-                                     : static_cast<int>((vbyte >> 4U) & 0x0FU);
-          s_k[b * 32 + lane] = static_cast<float>(kq - 8) * kd;
-          s_v[b * 32 + lane] = static_cast<float>(vq - 8) * vd;
-        } else {
-          const auto* kb = static_cast<const block_q4_1*>(k_global) + blk_base + b;
-          const auto* vb = static_cast<const block_q4_1*>(v_global) + blk_base + b;
-          const float kd = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->data.d)));
-          const float km = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&kb->data.m)));
-          const float vd = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->data.d)));
-          const float vm = strata::gfx1101::math::sanitize_finite_f32(
-              strata::gfx1101::cvt::f16_to_f32(ld_u16_safe(&vb->data.m)));
-          const uint8_t kbyte = ld_stream_u8(&kb->qs[lane & 15]);
-          const uint8_t vbyte = ld_stream_u8(&vb->qs[lane & 15]);
-          const int kq = (lane < 16) ? static_cast<int>(kbyte & 0x0FU)
-                                     : static_cast<int>((kbyte >> 4U) & 0x0FU);
-          const int vq = (lane < 16) ? static_cast<int>(vbyte & 0x0FU)
-                                     : static_cast<int>((vbyte >> 4U) & 0x0FU);
-          s_k[b * 32 + lane] = static_cast<float>(kq) * kd + km;
-          s_v[b * 32 + lane] = static_cast<float>(vq) * vd + vm;
-        }
-      }
-    }
+  if (t_start < t_end) {
+    int cur_buf = 0;
+    load_tile(cur_buf, t_start);
     __syncthreads();
 
-    float dot_part = q_reg[0] * s_k[lane] + q_reg[1] * s_k[lane + 32] +
-                     q_reg[2] * s_k[lane + 64] + q_reg[3] * s_k[lane + 96];
-    const float score = strata::gfx1101::wave32::reduce_sum_f32(dot_part);
-    if (isfinite(score)) {
-      const float m_new = (score > m_max) ? score : m_max;
-      const float d_old = m_max - m_new;
-      const float d_cur = score - m_new;
-      const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old * kLog2E) : 0.0f;
-      const float beta = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur * kLog2E) : 0.0f;
-      l_sum = l_sum * alpha + beta;
-      m_max = m_new;
-      acc[0] *= alpha;
-      acc[1] *= alpha;
-      acc[2] *= alpha;
-      acc[3] *= alpha;
-      if (beta > 0.0f) {
-        acc[0] += beta * strata::gfx1101::math::sanitize_finite_f32(s_v[lane]);
-        acc[1] += beta * strata::gfx1101::math::sanitize_finite_f32(s_v[lane + 32]);
-        acc[2] += beta * strata::gfx1101::math::sanitize_finite_f32(s_v[lane + 64]);
-        acc[3] += beta * strata::gfx1101::math::sanitize_finite_f32(s_v[lane + 96]);
+    for (int64_t tile_base = t_start; tile_base < t_end; tile_base += TILE_T) {
+      const int next_buf = cur_buf ^ 1;
+      if (tile_base + TILE_T < t_end) {
+        load_tile(next_buf, tile_base + TILE_T);
       }
+      const int valid_t = static_cast<int>(
+          (t_end - tile_base < TILE_T) ? (t_end - tile_base) : TILE_T);
+#pragma unroll
+      for (int tt = 0; tt < TILE_T; ++tt) {
+        if (tt >= valid_t) break;
+        const float* sk = s_k[cur_buf][tt];
+        const float* sv = s_v[cur_buf][tt];
+        float dot_part = q_reg[0] * sk[lane] + q_reg[1] * sk[lane + 32] +
+                         q_reg[2] * sk[lane + 64] + q_reg[3] * sk[lane + 96];
+        const float score = strata::gfx1101::wave32::reduce_sum_f32(dot_part);
+        if (isfinite(score)) {
+          const float m_new = (score > m_max) ? score : m_max;
+          const float d_old = m_max - m_new;
+          const float d_cur = score - m_new;
+          const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old * kLog2E) : 0.0f;
+          const float beta = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur * kLog2E) : 0.0f;
+          l_sum = l_sum * alpha + beta;
+          m_max = m_new;
+          acc[0] *= alpha;
+          acc[1] *= alpha;
+          acc[2] *= alpha;
+          acc[3] *= alpha;
+          if (beta > 0.0f) {
+            acc[0] += beta * strata::gfx1101::math::sanitize_finite_f32(sv[lane]);
+            acc[1] += beta * strata::gfx1101::math::sanitize_finite_f32(sv[lane + 32]);
+            acc[2] += beta * strata::gfx1101::math::sanitize_finite_f32(sv[lane + 64]);
+            acc[3] += beta * strata::gfx1101::math::sanitize_finite_f32(sv[lane + 96]);
+          }
+        }
+      }
+      __syncthreads();
+      cur_buf = next_buf;
     }
-    __syncthreads();
   }
 
   if (num_splits == 1 && direct_out != nullptr && gate_in != nullptr) {
@@ -875,11 +906,12 @@ void glimmer_flashdecode_lse_combine_gate(
     const float* __restrict__ partial_lse,
     const __half* __restrict__ gate_in,
     __half* __restrict__ out,
-    int num_splits) {
+    int num_splits,
+    const float* __restrict__ sink_logits = nullptr) {
   if (num_splits <= 0) return;
   const int qh = blockIdx.x;
   const int lane = threadIdx.x;
-  float lse_max = -1e30f;
+  float lse_max = -INFINITY;
   bool any_valid = false;
   for (int s = 0; s < num_splits; ++s) {
     const float v = partial_lse[static_cast<size_t>(s) * NUM_Q_HEADS + static_cast<size_t>(qh)];
@@ -906,7 +938,13 @@ void glimmer_flashdecode_lse_combine_gate(
       acc[3] += w * strata::gfx1101::math::sanitize_finite_f32(po[lane + 96]);
     }
   }
-  const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+  float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+  if (sink_logits != nullptr && any_valid && denom > 0.0f) {
+    const float lse_final = lse_max + logf(denom);
+    const float sink_scale = strata::gfx1101::ext_kernels::fold_attention_sink_log2(
+        lse_final * 1.4426950408889634f, sink_logits[qh]);
+    inv_d *= sink_scale;
+  }
   const __half* gp = gate_in + static_cast<size_t>(qh) * HEAD_DIM;
   __half* op = out + static_cast<size_t>(qh) * HEAD_DIM;
 #pragma unroll
@@ -1000,7 +1038,7 @@ void glimmer_swa_ring_flashdecode_gfx1101(
   load_tile(0, t_begin);
   strata::gfx1101::isa::lds_barrier();
 
-  float m_max = -1e30f;
+  float m_max = -INFINITY;
   float l_sum = 0.0f;
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
@@ -1175,7 +1213,7 @@ void glimmer_global_flashdecode_turbo3_gfx1101(
   };
   wave32_fwht128_f32(q_rot);
 
-  float m_max = -1e30f;
+  float m_max = -INFINITY;
   float l_sum = 0.0f;
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   constexpr float kLog2E = 1.4426950408889634f;
@@ -1248,7 +1286,8 @@ void glimmer_cascade_lse_combine_gfx1101(
     const float* __restrict__ suffix_lse,   // [NUM_Q_HEADS]
     const __half* __restrict__ gate_in,     // optional [NUM_Q_HEADS, HEAD_DIM]
     __half* __restrict__ merged_out,        // [NUM_Q_HEADS, HEAD_DIM]
-    float* __restrict__ merged_lse) {       // optional [NUM_Q_HEADS]
+    float* __restrict__ merged_lse,         // optional [NUM_Q_HEADS]
+    const float* __restrict__ sink_logits = nullptr) {
   if (prefix_out == nullptr || prefix_lse == nullptr ||
       suffix_out == nullptr || suffix_lse == nullptr || merged_out == nullptr) {
     return;
@@ -1263,7 +1302,7 @@ void glimmer_cascade_lse_combine_gfx1101(
 
   float wp = 0.0f;
   float ws = 0.0f;
-  float out_lse = -1e30f;
+  float out_lse = -INFINITY;
   if (valid_p && valid_s) {
     const float smax = fmaxf(sp, ss);
     const float dp = sp - smax;
@@ -1284,6 +1323,12 @@ void glimmer_cascade_lse_combine_gfx1101(
     out_lse = ss;
   }
 
+  if (sink_logits != nullptr && isfinite(out_lse)) {
+    const float sink_scale = strata::gfx1101::ext_kernels::fold_attention_sink_log2(
+        out_lse * 1.4426950408889634f, sink_logits[qh]);
+    wp *= sink_scale;
+    ws *= sink_scale;
+  }
   const size_t base = static_cast<size_t>(qh) * HEAD_DIM;
   const float* po = prefix_out + base;
   const float* so = suffix_out + base;
@@ -1349,17 +1394,19 @@ void glimmer_tree_verify_mask_attn_gfx1101(
   const float q2 = strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 64]));
   const float q3 = strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 96]));
 
-  float m_max = -1e30f;
+  float m_max = -INFINITY;
   float l_sum = 0.0f;
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
   // Stage A: Committed KV prefix (optionally bounded by SWA window)
   if (committed_len > 0 && k_committed_fp16 != nullptr && v_committed_fp16 != nullptr) {
-    int t_start = 0;
-    if (swa_window > 0 && committed_len > swa_window) {
-      t_start = committed_len - swa_window;
-    }
-    for (int t = t_start; t < committed_len; ++t) {
+    const auto kv_bounds = strata::gfx1101::ext_kernels::compute_reverse_causal_bounds(
+        /*q_block_start=*/committed_len, /*q_block_len=*/1,
+        /*seqlen_q=*/committed_len + 1, /*seqlen_k=*/committed_len,
+        /*window_left=*/(swa_window > 0) ? swa_window : -1, /*window_right=*/0);
+    const int t_start = (kv_bounds.n_begin > 0) ? kv_bounds.n_begin : 0;
+    const int t_limit = (kv_bounds.n_end < committed_len) ? kv_bounds.n_end : committed_len;
+    for (int t = t_start; t < t_limit; ++t) {
       const size_t kv_off =
           (static_cast<size_t>(t) * NUM_KV_HEADS + static_cast<size_t>(kvh)) * HEAD_DIM;
       const __half* kp = k_committed_fp16 + kv_off;
@@ -1445,6 +1492,41 @@ attention_mall_swizzle_tile_gfx1101(
 [[nodiscard]] inline bool attention_w7_local_attn_enabled_gfx1101() noexcept {
   return strata::glimmer::w7_hotpath::route_enabled(
       strata::glimmer::w7_hotpath::W7RouteId::kVerifyLocalAttnW6);
+}
+
+// FlashAttention-2/3 Split-KV wave-efficiency heuristic tuned for RX 7800 XT (60 CUs).
+[[nodiscard]] constexpr int recommend_num_splits_gfx1101(
+    int total_mblocks, int num_n_blocks, bool kv_stationary, int max_splits = 64) noexcept {
+  if (total_mblocks <= 0 || num_n_blocks <= 4 || max_splits <= 1) return 1;
+  if (kv_stationary) {
+    return static_cast<int>(strata::gfx1101::ext_kernels::fa3_num_splits_gfx1101(
+        static_cast<uint32_t>(total_mblocks), static_cast<uint32_t>(num_n_blocks),
+        static_cast<uint32_t>(max_splits)));
+  }
+  const int num_cus = 240;  // 240 Wave32 slots
+  if (total_mblocks >= (num_cus * 4) / 5) return 1;
+  const int cap = (num_n_blocks < max_splits) ? num_n_blocks : max_splits;
+  float max_eff = 0.0f;
+  for (int s = 1; s <= cap; ++s) {
+    const int c_cur = (num_n_blocks + s - 1) / s;
+    const int c_prev = (s == 1) ? 0 : (num_n_blocks + s - 2) / (s - 1);
+    if (s > 1 && c_cur == c_prev) continue;
+    const int total_wgs = total_mblocks * s;
+    const int waves = (total_wgs + num_cus - 1) / num_cus;
+    const float eff = static_cast<float>(total_wgs) / static_cast<float>(waves * num_cus);
+    if (eff > max_eff) max_eff = eff;
+  }
+  const float threshold = 0.85f * max_eff;
+  for (int s = 1; s <= cap; ++s) {
+    const int c_cur = (num_n_blocks + s - 1) / s;
+    const int c_prev = (s == 1) ? 0 : (num_n_blocks + s - 2) / (s - 1);
+    if (s > 1 && c_cur == c_prev) continue;
+    const int total_wgs = total_mblocks * s;
+    const int waves = (total_wgs + num_cus - 1) / num_cus;
+    const float eff = static_cast<float>(total_wgs) / static_cast<float>(waves * num_cus);
+    if (eff >= threshold) return s;
+  }
+  return 1;
 }
 
 }  // namespace strata::glimmer::hip_kernels

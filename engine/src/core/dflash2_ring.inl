@@ -159,7 +159,11 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     }
     std::memcpy(cb->rb_hpos, pos.data(), rows * sizeof(int32_t));
     h_meta_[18] = epoch_;
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    std::atomic_thread_fence(std::memory_order_release);
+#else
     std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     // Reusable pinned host staging buffers: stream-ordered async H2D without an intermediate cudaStreamSynchronize()
     cudaError_t up_e = cudaMemcpyAsync(rb_q_, cb->rb_hq, rows * n_b, cudaMemcpyHostToDevice, cs_);

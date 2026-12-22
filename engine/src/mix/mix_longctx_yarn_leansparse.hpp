@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "strata/quant/fp16.hpp"
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -42,29 +43,9 @@ inline uint16_t float_to_fp16(float value) noexcept {
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(new_exp) << 10) | (rounded_mant >> 13));
 }
 
+// Wave s11p68: delegate to canonical strata::quant::fp16_to_fp32.
 inline float fp16_to_float(uint16_t h) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x03FFu;
-
-    uint32_t bits = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            uint32_t m = mant;
-            int32_t e = -14;
-            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
-            bits = sign | (static_cast<uint32_t>(e + 127) << 23) | ((m & 0x03FFu) << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp - 15u + 127u) << 23) | (mant << 13);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
+    return ::strata::quant::fp16_to_fp32(h);
 }
 
 namespace longctx_detail {

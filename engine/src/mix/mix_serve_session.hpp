@@ -6,6 +6,7 @@
 #include <array>
 #include <charconv>
 #include <cstddef>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -36,14 +37,9 @@ inline constexpr std::size_t kDefaultSlabAlignment = 256;
 
 namespace serve_detail {
 
+// Wave s11p68: delegate to C++20 std::countr_zero.
 inline unsigned ctz32(unsigned mask) noexcept {
-#if defined(_MSC_VER)
-  unsigned long idx = 0;
-  _BitScanForward(&idx, mask);
-  return static_cast<unsigned>(idx);
-#else
-  return static_cast<unsigned>(__builtin_ctz(mask));
-#endif
+    return static_cast<unsigned>(std::countr_zero(mask));
 }
 
 }  // namespace serve_detail

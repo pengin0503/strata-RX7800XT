@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include "../common/device_math.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -93,8 +94,10 @@ __device__ __forceinline__ float d_ue8m0(uint8_t e) {
     return __uint_as_float(static_cast<uint32_t>(e) << 23);
 }
 
+// Wave s11p68: delegate sigmoid to strata::src_common::safe_sigmoid_80_fast (fixes unclamped __expf overflow/NaN).
 __device__ __forceinline__ float d_situ(float g, float u) {
-    const float sig = 1.0f / (1.0f + __expf(-g));
+    if (!isfinite(g) || !isfinite(u)) return 0.0f;
+    const float sig = ::strata::src_common::safe_sigmoid_80_fast(g);
     const float ga = 4.0f * tanhf(g * 0.25f) * sig;
     const float ua = 25.0f * tanhf(u * 0.04f);
     return ga * ua;

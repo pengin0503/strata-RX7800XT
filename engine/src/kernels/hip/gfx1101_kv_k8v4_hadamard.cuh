@@ -11,6 +11,7 @@
 
 #include <cfloat>
 #include <cmath>
+#include "../../common/device_math.cuh"
 #include <cstdint>
 #include <type_traits>
 
@@ -155,8 +156,9 @@ __device__ __forceinline__ float f16_bits_to_f32(uint16_t bits) {
     return __half2float(__ushort_as_half(bits));
 }
 
+// Wave s11p68: delegate to clamped strata::src_common::safe_exp_f32 (fixes finite diff > 88.72 overflow).
 __device__ __forceinline__ float safe_expf(float diff) {
-    return isfinite(diff) ? __expf(diff) : (diff > 0.0f ? FLT_MAX : 0.0f);
+    return ::strata::src_common::safe_exp_f32(diff, -80.0f, 80.0f);
 }
 
 __device__ __forceinline__ int clamp_i32(int v, int lo, int hi) {

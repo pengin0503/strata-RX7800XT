@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include "strata/platform/host_helpers.hpp"
 #include <cstdlib>
 #include <limits>
 #include <list>
@@ -21,8 +22,9 @@ namespace strata::mix {
 // Constants
 // ---------------------------------------------------------------------------
 
-inline constexpr uint64_t kFnv1aOffsetBasis64 = 14695981039346656037ULL;
-inline constexpr uint64_t kFnv1aPrime64 = 1099511628211ULL;
+// Wave s11p68: reuse canonical FNV-1a constants from strata/platform/host_helpers.hpp.
+inline constexpr uint64_t kFnv1aOffsetBasis64 = ::strata::platform::kFnv1a64OffsetBasis;
+inline constexpr uint64_t kFnv1aPrime64 = ::strata::platform::kFnv1a64Prime;
 inline constexpr size_t kDefaultImagePrefixCacheEntries = 64;
 inline constexpr uint64_t kDefaultCpuVisionMaxWorkspaceBytes = 256ULL * 1024ULL * 1024ULL;  // 256 MiB host RAM
 

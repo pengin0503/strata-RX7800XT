@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::core {
 
@@ -435,5 +437,47 @@ struct SplitKvCombineReference {
         return true;
     }
 };
+
+
+// Wave s11p76: FlashMLA 60-CU split-KV metadata schedule builder (FP8 strictly rejected).
+using FlashMlaDecodingSchedMeta = ::strata::gfx1101::ext_wave5::DecodingSchedMeta;
+using FlashMlaSplitKvMetaParams = ::strata::gfx1101::ext_wave5::SplitKvMetaParams;
+
+[[nodiscard]] constexpr FlashMlaSplitKvMetaParams make_flash_mla_splitkv_meta_params(
+    int batch_size,
+    int s_q,
+    int h_q,
+    int block_size_topk = 64,
+    int cu_count = static_cast<int>(::strata::gfx1101::ext_wave5::kNumCUs)) noexcept {
+    return FlashMlaSplitKvMetaParams{
+        batch_size > 0 ? batch_size : 1,
+        s_q > 0 ? s_q : 1,
+        h_q > 0 ? h_q : 64,
+        block_size_topk > 0 ? block_size_topk : 64,
+        cu_count > 0 ? cu_count : static_cast<int>(::strata::gfx1101::ext_wave5::kNumCUs),
+    };
+}
+
+[[nodiscard]] inline int build_flash_mla_splitkv_schedule_wave5(
+    KvFormat kv_format,
+    const FlashMlaSplitKvMetaParams& params,
+    std::span<const int32_t> topk_lengths,
+    std::span<FlashMlaDecodingSchedMeta> out_meta,
+    std::span<int32_t> out_num_splits) noexcept {
+    if (kv_format == KvFormat::Fp8 || params.batch_size <= 0 || params.s_q <= 0 ||
+        params.block_size_topk <= 0 || params.cu_count <= 0) {
+        return 0;
+    }
+    const std::size_t b = static_cast<std::size_t>(params.batch_size);
+    const std::size_t parts = static_cast<std::size_t>(params.num_sm_parts());
+    if (topk_lengths.size() < b || out_num_splits.size() < (b + 1u) || out_meta.size() < parts) {
+        return 0;
+    }
+    for (std::size_t i = 0u; i < b; ++i) {
+        if (topk_lengths[i] < 0) return 0;
+    }
+    return ::strata::gfx1101::ext_wave5::build_split_kv_schedule(
+        params, topk_lengths, out_meta, out_num_splits);
+}
 
 }  // namespace strata::core

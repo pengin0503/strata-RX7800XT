@@ -582,8 +582,7 @@ def _resolve_tool_names(messages: list[dict[str, Any]]) -> list[str | None]:
     return resolved
 
 
-def _is_finite_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+from strata_control.json_helpers import is_finite_number as _is_finite_number
 
 
 def _estimate_text_tokens(text: str, count_tokens: Callable[[str], int] | None = None) -> int:

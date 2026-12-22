@@ -367,7 +367,7 @@ class GlimmerBpeTokenizer {
     }
 
     strata::common::GgufCursorLimits clim{};
-    clim.max_string_bytes = limits.max_merge_bytes;
+    clim.max_string_bytes = 4ULL * 1024ULL * 1024ULL;
     clim.max_array_elements = std::max(limits.max_vocab_size, limits.max_merges);
     clim.max_total_kv_bytes = limits.max_total_kv_bytes;
 

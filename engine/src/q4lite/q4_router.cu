@@ -429,7 +429,43 @@ __device__ __forceinline__ void row_dot_router_n(const uint16_t* __restrict__ w,
     const uint4* wp = reinterpret_cast<const uint4*>(w);
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-    for (int i = lane; i < (D >> 3); i += 32) {
+    const int n8 = D >> 3;
+    int i = lane;
+    for (; i + 32 < n8; i += 64) {
+        const uint4 a0 = q4_router_ld_u4(wp + i);
+        const uint4 a1 = q4_router_ld_u4(wp + i + 32);
+        const float4 w0_03 = unpack_bf16x4(make_uint2(a0.x, a0.y));
+        const float4 w0_47 = unpack_bf16x4(make_uint2(a0.z, a0.w));
+        const float4 w1_03 = unpack_bf16x4(make_uint2(a1.x, a1.y));
+        const float4 w1_47 = unpack_bf16x4(make_uint2(a1.z, a1.w));
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4* xbase = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * D);
+            const float4* xp0 = xbase + (i * 2);
+            const float4* xp1 = xbase + ((i + 32) * 2);
+            const float4 b0 = xp0[0];
+            const float4 b1 = xp0[1];
+            const float4 b2 = xp1[0];
+            const float4 b3 = xp1[1];
+            float s = fmaf(w0_03.x, b0.x, acc[t]);
+            s = fmaf(w0_03.y, b0.y, s);
+            s = fmaf(w0_03.z, b0.z, s);
+            s = fmaf(w0_03.w, b0.w, s);
+            s = fmaf(w0_47.x, b1.x, s);
+            s = fmaf(w0_47.y, b1.y, s);
+            s = fmaf(w0_47.z, b1.z, s);
+            s = fmaf(w0_47.w, b1.w, s);
+            s = fmaf(w1_03.x, b2.x, s);
+            s = fmaf(w1_03.y, b2.y, s);
+            s = fmaf(w1_03.z, b2.z, s);
+            s = fmaf(w1_03.w, b2.w, s);
+            s = fmaf(w1_47.x, b3.x, s);
+            s = fmaf(w1_47.y, b3.y, s);
+            s = fmaf(w1_47.z, b3.z, s);
+            acc[t] = fmaf(w1_47.w, b3.w, s);
+        }
+    }
+    if (i < n8) {
         const uint4 a = q4_router_ld_u4(wp + i);
         const float4 w03 = unpack_bf16x4(make_uint2(a.x, a.y));
         const float4 w47 = unpack_bf16x4(make_uint2(a.z, a.w));
@@ -457,32 +493,37 @@ __device__ __forceinline__ void row_dot_pair_n(const float* __restrict__ w, cons
 
 template <int NT>
 __device__ __forceinline__ void row_dot_pair_n(const uint16_t* __restrict__ w, const float* __restrict__ x, int D, int lane, float (&acc)[NT]) {
-    const uint2* wp = reinterpret_cast<const uint2*>(w);
     const float4* xp[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
         acc[t] = 0.0f;
         xp[t] = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * D);
     }
-    const int d4 = D >> 2;
-#if defined(__HIP_DEVICE_COMPILE__)
-    if ((D & 255) == 0) {
-        for (int i = lane; i < d4; i += 64) {
-            const uint2 a0 = q4_router_ld_u2(wp + i);
-            const uint2 a1 = q4_router_ld_u2(wp + i + 32);
-            const float4 wf0 = unpack_bf16x4(a0);
-            const float4 wf1 = unpack_bf16x4(a1);
+    if ((D & 7) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0u) {
+        const uint4* wp = reinterpret_cast<const uint4*>(w);
+        const int n8 = D >> 3;
+        for (int i = lane; i < n8; i += 32) {
+            const uint4 a = q4_router_ld_u4(wp + i);
+            const float4 w03 = unpack_bf16x4(make_uint2(a.x, a.y));
+            const float4 w47 = unpack_bf16x4(make_uint2(a.z, a.w));
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
-                const float4 b0 = xp[t][i];
-                const float4 b1 = xp[t][i + 32];
-                acc[t] += wf0.x * b0.x + wf0.y * b0.y + wf0.z * b0.z + wf0.w * b0.w;
-                acc[t] += wf1.x * b1.x + wf1.y * b1.y + wf1.z * b1.z + wf1.w * b1.w;
+                const float4 b0 = xp[t][i * 2];
+                const float4 b1 = xp[t][i * 2 + 1];
+                float s = fmaf(w03.x, b0.x, acc[t]);
+                s = fmaf(w03.y, b0.y, s);
+                s = fmaf(w03.z, b0.z, s);
+                s = fmaf(w03.w, b0.w, s);
+                s = fmaf(w47.x, b1.x, s);
+                s = fmaf(w47.y, b1.y, s);
+                s = fmaf(w47.z, b1.z, s);
+                acc[t] = fmaf(w47.w, b1.w, s);
             }
         }
         return;
     }
-#endif
+    const uint2* wp = reinterpret_cast<const uint2*>(w);
+    const int d4 = D >> 2;
     for (int i = lane; i < d4; i += 32) {
         const float4 wf = unpack_bf16x4(q4_router_ld_u2(wp + i));
 #pragma unroll
@@ -636,24 +677,56 @@ __global__ void __launch_bounds__(128, 4) k_gemv_bf16(const uint16_t* __restrict
     const int row = blockIdx.x * 4 + warp;
     const int t0 = blockIdx.y * NT;
     if (row >= rows) return;
-    const uint2* wr = reinterpret_cast<const uint2*>(W + static_cast<size_t>(row) * D);
+    const int nt_valid = min(NT, N - t0);
+    const uint16_t* w_row = W + static_cast<size_t>(row) * D;
+    const float4* xp[NT];
     float acc[NT];
 #pragma unroll
-    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-    for (int i = lane; i < (D >> 2); i += 32) {
-        const float4 wf = unpack_bf16x4(q4_router_ld_u2(wr + i));
+    for (int t = 0; t < NT; ++t) {
+        acc[t] = 0.0f;
+        xp[t] = reinterpret_cast<const float4*>(x + static_cast<size_t>(min(t0 + t, N - 1)) * D);
+    }
+    if ((D & 7) == 0 && (reinterpret_cast<uintptr_t>(w_row) & 15u) == 0u) {
+        const uint4* wr4 = reinterpret_cast<const uint4*>(w_row);
+        for (int i = lane; i < (D >> 3); i += 32) {
+            const uint4 a = q4_router_ld_u4(wr4 + i);
+            const float4 w03 = unpack_bf16x4(make_uint2(a.x, a.y));
+            const float4 w47 = unpack_bf16x4(make_uint2(a.z, a.w));
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            if (t0 + t < N) {
-                const float4 b = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + t) * D)[i];
-                acc[t] += wf.x * b.x + wf.y * b.y + wf.z * b.z + wf.w * b.w;
+            for (int t = 0; t < NT; ++t) {
+                if (t < nt_valid) {
+                    const float4 b0 = xp[t][i * 2];
+                    const float4 b1 = xp[t][i * 2 + 1];
+                    float s = fmaf(w03.x, b0.x, acc[t]);
+                    s = fmaf(w03.y, b0.y, s);
+                    s = fmaf(w03.z, b0.z, s);
+                    s = fmaf(w03.w, b0.w, s);
+                    s = fmaf(w47.x, b1.x, s);
+                    s = fmaf(w47.y, b1.y, s);
+                    s = fmaf(w47.z, b1.z, s);
+                    acc[t] = fmaf(w47.w, b1.w, s);
+                }
+            }
+        }
+    } else {
+        const uint2* wr = reinterpret_cast<const uint2*>(w_row);
+        for (int i = lane; i < (D >> 2); i += 32) {
+            const float4 wf = unpack_bf16x4(q4_router_ld_u2(wr + i));
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t < nt_valid) {
+                    const float4 b = xp[t][i];
+                    acc[t] += wf.x * b.x + wf.y * b.y + wf.z * b.z + wf.w * b.w;
+                }
             }
         }
     }
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
-        acc[t] = warp_sum(acc[t]);
-        if (lane == 0 && t0 + t < N) out[static_cast<size_t>(t0 + t) * rows + row] = acc[t];
+        if (t < nt_valid) {
+            acc[t] = warp_sum(acc[t]);
+            if (lane == 0) out[static_cast<size_t>(t0 + t) * rows + row] = acc[t];
+        }
     }
 }
 
@@ -667,19 +740,55 @@ __global__ void __launch_bounds__(128, 4) k_gemv_bf16_rows(const uint16_t* __res
     for (int r = 0; r < NR; ++r)
 #pragma unroll
         for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
-    const uint2* wr[NR];
+    const int nt_valid = min(NT, N - t0);
+    const float4* xp[NT];
 #pragma unroll
-    for (int r = 0; r < NR; ++r) wr[r] = reinterpret_cast<const uint2*>(W + static_cast<size_t>(min(row0 + r, rows - 1)) * D);
-    for (int i = lane; i < (D >> 2); i += 32) {
-        float4 wf[NR];
+    for (int t = 0; t < NT; ++t) xp[t] = reinterpret_cast<const float4*>(x + static_cast<size_t>(min(t0 + t, N - 1)) * D);
+    if ((D & 7) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0u) {
+        const uint4* wr4[NR];
 #pragma unroll
-        for (int r = 0; r < NR; ++r) wf[r] = unpack_bf16x4(q4_router_ld_u2(wr[r] + i));
+        for (int r = 0; r < NR; ++r) wr4[r] = reinterpret_cast<const uint4*>(W + static_cast<size_t>(min(row0 + r, rows - 1)) * D);
+        for (int i = lane; i < (D >> 3); i += 32) {
+            float4 w03[NR], w47[NR];
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            if (t0 + t >= N) break;
-            const float4 b = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + t) * D)[i];
+            for (int r = 0; r < NR; ++r) {
+                const uint4 a = q4_router_ld_u4(wr4[r] + i);
+                w03[r] = unpack_bf16x4(make_uint2(a.x, a.y));
+                w47[r] = unpack_bf16x4(make_uint2(a.z, a.w));
+            }
 #pragma unroll
-            for (int r = 0; r < NR; ++r) acc[r][t] += wf[r].x * b.x + wf[r].y * b.y + wf[r].z * b.z + wf[r].w * b.w;
+            for (int t = 0; t < NT; ++t) {
+                if (t >= nt_valid) break;
+                const float4 b0 = xp[t][i * 2];
+                const float4 b1 = xp[t][i * 2 + 1];
+#pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    float s = fmaf(w03[r].x, b0.x, acc[r][t]);
+                    s = fmaf(w03[r].y, b0.y, s);
+                    s = fmaf(w03[r].z, b0.z, s);
+                    s = fmaf(w03[r].w, b0.w, s);
+                    s = fmaf(w47[r].x, b1.x, s);
+                    s = fmaf(w47[r].y, b1.y, s);
+                    s = fmaf(w47[r].z, b1.z, s);
+                    acc[r][t] = fmaf(w47[r].w, b1.w, s);
+                }
+            }
+        }
+    } else {
+        const uint2* wr[NR];
+#pragma unroll
+        for (int r = 0; r < NR; ++r) wr[r] = reinterpret_cast<const uint2*>(W + static_cast<size_t>(min(row0 + r, rows - 1)) * D);
+        for (int i = lane; i < (D >> 2); i += 32) {
+            float4 wf[NR];
+#pragma unroll
+            for (int r = 0; r < NR; ++r) wf[r] = unpack_bf16x4(q4_router_ld_u2(wr[r] + i));
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t >= nt_valid) break;
+                const float4 b = xp[t][i];
+#pragma unroll
+                for (int r = 0; r < NR; ++r) acc[r][t] += wf[r].x * b.x + wf[r].y * b.y + wf[r].z * b.z + wf[r].w * b.w;
+            }
         }
     }
 #pragma unroll

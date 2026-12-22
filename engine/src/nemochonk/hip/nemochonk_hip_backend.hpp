@@ -47,6 +47,12 @@
 
 #ifdef NEMOCHONK_ENABLE_HIP
 #include <hip/hip_runtime.h>
+#include "../nemochonk_rdna3_v0238_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+
+// Wave s11p77: NemoChonk RDNA3 v0238 memory policy & Wave 5 CU-mode occupancy invariants.
+static_assert(::strata::nemochonk::rdna3_v0238::kPpPoolMaxChunk == 4096U);
+static_assert(::strata::gfx1101::ext_wave5::estimated_waves_per_simd_cu_mode(128u, 64u, 32768u) >= 2u);
 #endif
 
 namespace strata::nemochonk::hip {
@@ -205,6 +211,23 @@ struct PromotionTicket {
   bool deferred_sdma_blackout = false;
 };
 
+// Linux AMDGPU TTM pinned-memory cap (85% of /sys/module/ttm/parameters/pages_limit, 4 KiB pages;
+// ported from upstream v0.2.38 cc50e59). Returns 0 when unavailable (non-Linux or sysfs unreadable).
+inline uint64_t nemochonk_ttm_pinned_cap_bytes() noexcept {
+#if defined(__linux__)
+  FILE* fp = std::fopen("/sys/module/ttm/parameters/pages_limit", "r");
+  if (!fp) return 0ULL;
+  unsigned long long pages = 0ULL;
+  const int ok = std::fscanf(fp, "%llu", &pages);
+  std::fclose(fp);
+  if (ok == 1 && pages > 0ULL) {
+    const double cap = static_cast<double>(pages) * 4096.0 * 0.85;
+    if (cap > 0.0) return static_cast<uint64_t>(cap);
+  }
+#endif
+  return 0ULL;
+}
+
 class PinnedH2DRingBuffer {
  public:
   PinnedH2DRingBuffer() = default;
@@ -218,6 +241,12 @@ class PinnedH2DRingBuffer {
         num_slots > slots_.max_size()) {
       return BackendStatus::InvalidArgument;
     }
+#ifdef NEMOCHONK_ENABLE_HIP
+    const uint64_t ttm_cap = nemochonk_ttm_pinned_cap_bytes();
+    if (ttm_cap > 0ULL && static_cast<uint64_t>(num_slots) * slot_bytes > ttm_cap) {
+      return BackendStatus::BudgetExceeded;
+    }
+#endif
     if (in_flight_count_ != 0U) return BackendStatus::RingBufferFull;
     release();
     const size_t bytes = static_cast<size_t>(slot_bytes);
@@ -1619,6 +1648,10 @@ class HybridBackendCoordinator {
   }
 
   void shutdown() {
+#ifdef NEMOCHONK_ENABLE_HIP
+    if (compute_stream_) (void)hipStreamSynchronize(compute_stream_);
+    if (h2d_stream_) (void)hipStreamSynchronize(h2d_stream_);
+#endif
     h2d_ring_.release();
 #ifdef NEMOCHONK_ENABLE_HIP
     if (compute_stream_) { (void)hipStreamDestroy(compute_stream_); compute_stream_ = nullptr; }

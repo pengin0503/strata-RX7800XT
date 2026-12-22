@@ -31,6 +31,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include "../common/device_math.cuh"
 #include <cstdio>
 #include "q4_env.hpp"
 #include <mutex>
@@ -56,9 +57,7 @@ inline bool mixers_dev_is_warp32(int dev) {
     return ok;
 }
 
-inline bool is_aligned16(const void* p) {
-    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
-}
+inline bool is_aligned16(const void* p) { return ::strata::src_common::is_aligned16(p); }
 
 __global__ void __launch_bounds__(32, 8)
 fwht128_wave32_kernel(const float* __restrict__ x, float* __restrict__ y, int n128) {

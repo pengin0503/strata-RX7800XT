@@ -51,12 +51,10 @@ _DEFAULT_BLOCKERS = frozenset(("--batch", "--slots", "--pipeline-windows", "--pa
 _SYCL_BLOCKERS = _DEFAULT_BLOCKERS | frozenset(("--layer-split", "--split-device"))
 
 
-def _reject_json_constant(val: str):
-    raise ValueError(f"invalid JSON constant: {val}")
-
-
-def _json_loads(raw: str):
-    return json.loads(raw, parse_constant=_reject_json_constant)
+from .json_helpers import (
+    reject_json_constant as _reject_json_constant,
+    strict_json_loads as _json_loads,
+)
 
 
 def _atomic_copy(src: Path, dst: Path) -> None:
@@ -1055,8 +1053,7 @@ def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | 
     return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{DRAFT_CONF:g}")
 
 
-def _is_finite_num(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+from strata_control.json_helpers import is_finite_number as _is_finite_num
 
 
 def blackwell_w8(backend: str | None, archs: Any = None, vram_mib: float | None = None, slots: int | float | None = None) -> bool:

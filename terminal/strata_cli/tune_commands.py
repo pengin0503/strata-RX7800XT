@@ -236,27 +236,7 @@ def report(a: argparse.Namespace) -> int:
 
 
 def _atomic_write_json(dest: Path, payload: Any, *, indent: int | None = None, default=None) -> None:
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp",
-            mode="w", encoding="utf-8", delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-            json.dump(payload, fh, indent=indent, ensure_ascii=False, default=default)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        _atomic_mod.replace(tmp_path, dest)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    _atomic_mod.write_json(dest, payload, indent=indent, ensure_ascii=False, default=default, allow_nan=False, fsync=True)
 
 
 def _write_status(path: str | None, payload: dict[str, Any]) -> None:

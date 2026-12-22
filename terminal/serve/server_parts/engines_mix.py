@@ -126,7 +126,10 @@ TRACK14_SAMPLER_PRESETS: tuple[str, ...] = (
     "ja_chat",
     "think_reasoning",
 )
-TRACK14_YARN_TARGET_CTXS: tuple[int, ...] = (262144, 524288, 1048576)
+from strata_control.rx7800xt_budget import (
+    TRACK14_YARN_TARGET_CTXS,
+    preserve_rocm_env as _preserve_rocm_env_ssot,
+)
 
 
 def _parse_track14_bool(raw: object, key: str) -> bool:
@@ -158,24 +161,7 @@ def _validate_sampler_preset(raw: object) -> str:
     return preset
 
 
-def _validate_yarn_ctx(raw: object) -> int:
-    if isinstance(raw, bool):
-        raise ValueError("Invalid YaRN target context: boolean is not allowed.")
-    if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
-        raise ValueError(
-            f"Invalid YaRN target context {raw!r}; expected 262144, 524288, or 1048576."
-        )
-    try:
-        ctx_val = int(raw.strip() if isinstance(raw, str) else raw)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(
-            f"Invalid YaRN target context {raw!r}; expected 262144, 524288, or 1048576."
-        ) from exc
-    if ctx_val not in TRACK14_YARN_TARGET_CTXS:
-        raise ValueError(
-            f"Invalid YaRN target context {raw!r}; expected 262144, 524288, or 1048576."
-        )
-    return ctx_val
+from strata_control.rx7800xt_budget import validate_yarn_target_ctx as _validate_yarn_ctx
 
 
 def _validate_lora_adapters(raw: object) -> list[str]:
@@ -351,32 +337,4 @@ def validate_resume_prefix_extension(
 
 def ensure_rocm_ld_library_path(env: dict[str, str], exe: str | None = None) -> dict[str, str]:
     """Ensure Linux ROCm ``$ROCM_PATH/lib`` (or ``/opt/rocm/lib``) is present in ``LD_LIBRARY_PATH``."""
-    out = dict(env)
-    if not sys.platform.startswith("linux"):
-        return out
-    rocm_path = (out.get("ROCM_PATH") or os.environ.get("ROCM_PATH") or "").strip()
-    candidates: list[str] = []
-    if rocm_path and ":" not in rocm_path and "\0" not in rocm_path and os.path.isabs(rocm_path):
-        candidates.append(os.path.join(rocm_path, "lib"))
-        lib64 = os.path.join(rocm_path, "lib64")
-        if os.path.isdir(lib64):
-            candidates.append(lib64)
-    elif os.path.isdir("/opt/rocm/lib"):
-        candidates.append("/opt/rocm/lib")
-        if os.path.isdir("/opt/rocm/lib64"):
-            candidates.append("/opt/rocm/lib64")
-    if exe:
-        exe_dir = os.path.dirname(os.path.abspath(exe)) if os.path.sep in exe else ""
-        if exe_dir and os.path.isdir(exe_dir):
-            candidates.append(exe_dir)
-    if not candidates:
-        return out
-    existing = [p for p in out.get("LD_LIBRARY_PATH", "").split(":") if p]
-    merged: list[str] = []
-    seen: set[str] = set()
-    for p in (*candidates, *existing):
-        if p and p not in seen:
-            seen.add(p)
-            merged.append(p)
-    out["LD_LIBRARY_PATH"] = ":".join(merged)
-    return out
+    return _preserve_rocm_env_ssot(env, inplace=False, exe=exe, prepend=True)

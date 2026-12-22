@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
 
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 #ifdef _WIN32
@@ -84,6 +85,55 @@ inline size_t release_mapped_pages(const void* p, size_t n) noexcept {
     return madvise(reinterpret_cast<void*>(b), static_cast<size_t>(e - b), MADV_DONTNEED) == 0 ? static_cast<size_t>(e - b) : 0;
 #endif
 #endif
+}
+
+// Opt-in read-only file-mapping page release for 32 GiB RAM ceilings (ported from upstream v0.2.38 642d27b6).
+inline bool file_release_opt_in() noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return false;
+#else
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_FILE_RELEASE");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+#endif
+}
+
+inline size_t mapped_page_size() noexcept {
+    return static_cast<size_t>(mapped_page_size_bytes());
+}
+
+inline void release_readonly_mapped_pages(const void* ptr, size_t bytes) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    (void)ptr;
+    (void)bytes;
+#else
+    if (!file_release_opt_in() || ptr == nullptr || bytes == 0) return;
+    const uintptr_t page = mapped_page_size_bytes();
+    const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
+    if (bytes > std::numeric_limits<uintptr_t>::max() - base) return;
+    const uintptr_t end = base + static_cast<uintptr_t>(bytes);
+    if (base > std::numeric_limits<uintptr_t>::max() - (page - 1)) return;
+    const uintptr_t aligned_start = (base + (page - 1)) & ~(page - 1);
+    const uintptr_t aligned_end = end & ~(page - 1);
+    if (aligned_end <= aligned_start) return;
+    const size_t len = static_cast<size_t>(aligned_end - aligned_start);
+#ifdef _WIN32
+    (void)DiscardVirtualMemory(reinterpret_cast<void*>(aligned_start), len);
+#else
+    (void)madvise(reinterpret_cast<void*>(aligned_start), len, MADV_DONTNEED);
+#endif
+#endif
+}
+
+// Default-ON Wave s11p75 (Wave 4 Track 10) ROCm HIP mmap DMA hang guard (llama.cpp #19482).
+inline constexpr uint64_t kHipStagedH2dMinBytes   = strata::gfx1101::ext_wave4::kHipStagedH2dMinBytes;
+inline constexpr uint32_t kHipStagedH2dChunkBytes = strata::gfx1101::ext_wave4::kHipStagedH2dChunkBytes;
+
+inline constexpr bool should_stage_hip_h2d_copy(
+    uint64_t copy_bytes, bool is_mmap_backed = true) noexcept {
+    return strata::gfx1101::ext_wave4::should_stage_hip_h2d_copy(copy_bytes, is_mmap_backed);
 }
 
 }  // namespace strata::core

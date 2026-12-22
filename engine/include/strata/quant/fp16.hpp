@@ -53,4 +53,24 @@ inline uint16_t fp32_to_fp16(float f) {
     return (uint16_t) ((sign >> 16) | (shl1_w > 0xFF000000u ? 0x7E00u : nonsign));
 }
 
+
+// Canonical BF16 <-> FP32 bit conversions (Wave s11p68 SSOT; NaN-safe RNE).
+inline float bf16_to_fp32(std::uint16_t h) noexcept {
+    const std::uint32_t bits = static_cast<std::uint32_t>(h) << 16u;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline std::uint16_t fp32_to_bf16_rne(float f) noexcept {
+    std::uint32_t u = 0u;
+    std::memcpy(&u, &f, sizeof(u));
+    // Guard NaN payloads so rounding never wraps 0x7FFFxxxx into -0.0bf16 / +0.0bf16.
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<std::uint16_t>((u >> 16u) | 0x0040u);
+    }
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return static_cast<std::uint16_t>(u >> 16u);
+}
+
 }  // namespace strata::quant

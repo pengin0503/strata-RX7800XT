@@ -360,6 +360,10 @@ struct GlimmerGgufSummary {
     for (uint32_t d = 0; d < ndims; ++d) {
       if (!cursor.read_u64(dims[d], &err)) return false;
     }
+    // Ported from upstream v0.2.38 (cfa9ebd3): trim trailing singleton dims (e.g. 4D GGUF [K,N,1,1] -> [K,N]).
+    while (dims.size() > 1 && dims.back() == 1ULL) {
+      dims.pop_back();
+    }
     uint32_t ggml_type = 0;
     uint64_t rel_offset = 0;
     if (!cursor.read_u32(ggml_type, &err)) return false;

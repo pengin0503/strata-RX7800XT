@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include "../glimmer_quant_dequant.hpp"
 
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
@@ -235,55 +236,13 @@ class GlimmerKvAutoGrowGuard {
 };
 
 // --- Pure C++ FP16 <-> FP32 helpers for host tests & parity -----------------
+// Wave s11p67: delegate host FP16 helpers to glimmer_quant_dequant.hpp (also fixes finite overflow -> NaN bug).
 inline float fp16_bits_to_f32(uint16_t h) {
-  const uint32_t sign = static_cast<uint32_t>(h & 0x8000U) << 16;
-  const uint32_t exp = (h >> 10) & 0x1FU;
-  const uint32_t mant = h & 0x03FFU;
-  uint32_t f_bits = 0U;
-  if (exp == 0U) {
-    if (mant == 0U) {
-      f_bits = sign;
-    } else {
-      uint32_t m = mant;
-      int32_t e = -14;
-      while ((m & 0x0400U) == 0U) {
-        m <<= 1;
-        --e;
-      }
-      m &= 0x03FFU;
-      f_bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
-    }
-  } else if (exp == 31U) {
-    f_bits = sign | 0x7F800000U | (mant << 13);
-  } else {
-    f_bits = sign | ((exp + 112U) << 23) | (mant << 13);
-  }
-  float f = 0.0f;
-  std::memcpy(&f, &f_bits, sizeof(f));
-  return f;
+  return strata::glimmer::quant::fp16_to_fp32_safe(h);
 }
 
 inline uint16_t f32_to_fp16_bits(float f) {
-  uint32_t x = 0U;
-  std::memcpy(&x, &f, sizeof(x));
-  const uint32_t sign = (x >> 16) & 0x8000U;
-  int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFU) - 127 + 15;
-  uint32_t mant = x & 0x007FFFFFU;
-  if (exp <= 0) {
-    if (exp < -10) return static_cast<uint16_t>(sign);
-    mant = (mant | 0x00800000U) >> (1 - exp);
-    return static_cast<uint16_t>(sign | ((mant + 0x00001000U) >> 13));
-  }
-  if (exp >= 31) {
-    return static_cast<uint16_t>(sign | 0x7C00U | (mant ? 0x0200U : 0U));
-  }
-  const uint32_t half_mant = (mant + 0x00001000U) >> 13;
-  if (half_mant == 0x0400U) {
-    ++exp;
-    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00U);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10));
-  }
-  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | half_mant);
+  return strata::glimmer::quant::fp32_to_fp16_safe(f);
 }
 
 // Host reference fused Q8_0 K+V GEMM (reads X once across K and V)
@@ -371,13 +330,15 @@ __device__ __forceinline__ pf64_kv_half16_t pf64_kv_dequant_q8_16(
   uint16_t d_bits;
   memcpy(&d_bits, blk, 2);
   const float d_raw = __half2float(__ushort_as_half(d_bits));
-  const float d = isfinite(d_raw) ? d_raw : 0.0f;
-  const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2 + is_hi * 16);
+  // Clamp scale once so d * int8_t([-128, 127]) always fits inside finite FP16 [-65504, 65504].
+  const float d = isfinite(d_raw) ? fminf(fmaxf(d_raw, -511.75f), 511.75f) : 0.0f;
+  const uint16_t* qs16 = reinterpret_cast<const uint16_t*>(blk + 2 + is_hi * 16);
   pf64_kv_half16_t b_own;
 #pragma unroll
-  for (int j = 0; j < 16; ++j) {
-    const float w = fminf(fmaxf(d * static_cast<float>(qs[j]), -65504.0f), 65504.0f);
-    b_own[j] = static_cast<_Float16>(w);
+  for (int j = 0; j < 8; ++j) {
+    const uint16_t packed = qs16[j];
+    b_own[2 * j + 0] = static_cast<_Float16>(d * static_cast<float>(static_cast<int8_t>(packed & 0xFFU)));
+    b_own[2 * j + 1] = static_cast<_Float16>(d * static_cast<float>(static_cast<int8_t>(packed >> 8U)));
   }
   return b_own;
 }

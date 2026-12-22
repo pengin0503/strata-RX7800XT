@@ -39,11 +39,16 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 namespace strata::glimmer::loader {
+
+// Wave s11p65: default mlock ceiling for 32 GiB DDR5 desktop safety.
+// Larger mappings or RLIMIT_MEMLOCK-constrained environments fall back to POSIX_MADV_WILLNEED.
+inline constexpr uint64_t kDefaultMlockMaxBytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
 
 enum class ArtifactKind : uint8_t {
   kTargetModel = 0,
@@ -145,7 +150,9 @@ class MappedGgufFile {
 
   [[nodiscard]] bool open(const std::string& path,
                           bool sequential_hint = true,
-                          std::string* err = nullptr) {
+                          std::string* err = nullptr,
+                          bool mlock_weights = false,
+                          size_t mlock_max_bytes = static_cast<size_t>(kDefaultMlockMaxBytes)) {
     close();
     path_ = path;
 #if defined(__unix__) || defined(__APPLE__)
@@ -172,12 +179,33 @@ class MappedGgufFile {
 #else
     (void)sequential_hint;
 #endif
+    mlocked_ = false;
+    if (mlock_weights) {
+#if defined(POSIX_MADV_WILLNEED)
+      (void)::posix_madvise(ptr, sz, POSIX_MADV_WILLNEED);
+#endif
+      // Wave s11p65: guard mlock against 32 GiB DDR5 pressure and RLIMIT_MEMLOCK.
+      bool allow_mlock = (sz <= mlock_max_bytes);
+#if defined(RLIMIT_MEMLOCK)
+      if (allow_mlock) {
+        struct rlimit rl{};
+        if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+          allow_mlock = (sz <= static_cast<size_t>(rl.rlim_cur));
+        }
+      }
+#endif
+      if (allow_mlock && ::mlock(ptr, sz) == 0) {
+        mlocked_ = true;
+      }
+    }
     mapped_ptr_ = static_cast<const uint8_t*>(ptr);
     mapped_size_ = sz;
     using_mmap_ = true;
     return true;
 #else
     (void)sequential_hint;
+    (void)mlock_weights;
+    (void)mlock_max_bytes;
     strata::common::RoFileDescriptor fd;
     if (!fd.open(path)) {
       if (err) *err = "failed to open GGUF file: " + path;
@@ -214,18 +242,23 @@ class MappedGgufFile {
   void close() noexcept {
 #if defined(__unix__) || defined(__APPLE__)
     if (using_mmap_ && mapped_ptr_ != nullptr && mapped_size_ > 0U) {
+      if (mlocked_) {
+        (void)::munlock(const_cast<uint8_t*>(mapped_ptr_), mapped_size_);
+      }
       ::munmap(const_cast<uint8_t*>(mapped_ptr_), mapped_size_);
     }
 #endif
     mapped_ptr_ = nullptr;
     mapped_size_ = 0U;
     using_mmap_ = false;
+    mlocked_ = false;
     owned_buf_.clear();
     path_.clear();
   }
 
   [[nodiscard]] bool is_open() const noexcept { return mapped_ptr_ != nullptr && mapped_size_ > 0U; }
   [[nodiscard]] bool is_mmap() const noexcept { return using_mmap_; }
+  [[nodiscard]] bool is_mlocked() const noexcept { return mlocked_; }
   [[nodiscard]] const uint8_t* data() const noexcept { return mapped_ptr_; }
   [[nodiscard]] size_t size() const noexcept { return mapped_size_; }
   [[nodiscard]] std::span<const uint8_t> bytes() const noexcept {
@@ -237,6 +270,8 @@ class MappedGgufFile {
   void move_from(MappedGgufFile&& other) noexcept {
     path_ = std::move(other.path_);
     owned_buf_ = std::move(other.owned_buf_);
+    mlocked_ = other.mlocked_;
+    other.mlocked_ = false;
     mapped_ptr_ = other.mapped_ptr_;
     mapped_size_ = other.mapped_size_;
     using_mmap_ = other.using_mmap_;
@@ -250,6 +285,7 @@ class MappedGgufFile {
   const uint8_t* mapped_ptr_ = nullptr;
   size_t mapped_size_ = 0U;
   bool using_mmap_ = false;
+  bool mlocked_ = false;
 };
 
 // ============================================================================

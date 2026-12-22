@@ -54,6 +54,7 @@
 #pragma once
 
 #include <cstdint>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 namespace strata::prefill {
 
@@ -74,5 +75,25 @@ bool gdn_chunk_available();
 /// Scratch (A, P and the cumsum) is a grow-only static workspace, segmented so a 32k prompt does not size it.
 void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
                           int64_t T, void* stream);
+
+
+// Wave s11p76: Prefill GDN chunk gfx1101 Wave32 tile config & masked exp2 decay helper.
+inline constexpr ::strata::gfx1101::ext_wave5::LinearAttnChunkConfig
+    kGdnChunkWave5DefaultConfig{64, 16, 32, 32, 1, 2, 2};
+
+[[nodiscard]] constexpr bool gdn_chunk_wave5_fits_gfx1101(
+    const ::strata::gfx1101::ext_wave5::LinearAttnChunkConfig& cfg =
+        kGdnChunkWave5DefaultConfig) noexcept {
+    return cfg.fits_gfx1101();
+}
+
+[[nodiscard]] inline float gdn_chunk_safe_exp2_decay_ln(
+    float g_last_ln,
+    float g_tok_ln,
+    bool token_valid) noexcept {
+    constexpr float kRcpLn2 = ::strata::gfx1101::ext_wave5::kRcpLn2;
+    return ::strata::gfx1101::ext_wave5::safe_exp2_decay(
+        g_last_ln * kRcpLn2, g_tok_ln * kRcpLn2, token_valid);
+}
 
 }  // namespace strata::prefill

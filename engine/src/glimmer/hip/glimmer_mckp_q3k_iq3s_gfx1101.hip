@@ -2,6 +2,7 @@
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include "glimmer_device_common.cuh"
 
 #include "glimmer_rdna3_isa_asm_gfx1101.hpp"
 #include "glimmer_rdna3_dpp_vopd_asm_gfx1101.hpp"
@@ -56,14 +57,13 @@ using v16half = _Float16 __attribute__((ext_vector_type(16)));
 using v8float = float __attribute__((ext_vector_type(8)));
 
 // Align-2 safe little-endian loads (110 B Q3_K/IQ3_S and 98 B IQ3_XXS are NOT 4-byte aligned!)
+// Wave s11p68: delegate align-safe LE loads to glimmer_device_common.cuh.
 __device__ __forceinline__ uint16_t nt_ld_u16(const uint8_t* p) {
-  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8U);
+  return strata::glimmer::hip_common::ld_u16_unaligned(p);
 }
 
 __device__ __forceinline__ uint32_t nt_ld_b2_u32(const uint8_t* p) {
-  const uint32_t lo = static_cast<uint32_t>(nt_ld_u16(p));
-  const uint32_t hi = static_cast<uint32_t>(nt_ld_u16(p + 2));
-  return lo | (hi << 16U);
+  return strata::glimmer::hip_common::ld_u32_unaligned(p);
 }
 
 // Safe packed int8x4 sign-negation helper matching IQ3_S / IQ3_XXS 4-element grid entries

@@ -22,6 +22,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
+#include "strata/core/rdna3_gfx1101_v0238_adapt.hpp"
 
 namespace strata::core {
 
@@ -149,6 +151,56 @@ inline bool l3_pf_auto_default(const char* env, uint64_t total_vram_bytes, int64
     if (total_vram_bytes == 0 || total_vram_bytes > kLowVram13GiB) return false;
     if (total_experts <= 0 || resident_slots < 0 || resident_slots >= total_experts - resident_slots) return false;
     return pool_workers >= 8;
+}
+
+/// #10531 (ported from upstream v0.2.38 642d27b6): On tight GPUs, suggesting a larger `--vram-reserve-mib` that meets or
+/// exceeds the VRAM free before expert-cache sizing (or when the cache already landed on 0 slots) forces a 0-slot cache
+/// instead of helping. Return false when advice should recommend lowering `--max-context` / `--prefill` instead.
+inline bool vram_reserve_advice_safe(int64_t suggested_reserve_mib, int64_t free_before_cache_mib,
+                                     int64_t cache_slots) noexcept {
+    if (cache_slots <= 0) return false;
+    if (free_before_cache_mib > 0 && suggested_reserve_mib >= free_before_cache_mib) return false;
+    return true;
+}
+
+/// Wave s11p75 (Wave 4 Track 7): default-ON Zen 5 (48 KiB L1D) TL2 working-set / workspace helpers.
+[[nodiscard]] constexpr size_t low_vram_tl2_tile_bytes(
+    uint32_t bm, uint32_t bk, uint32_t batch = 1u) noexcept {
+    return ::strata::gfx1101::ext_wave4::tl2_tile_working_set_bytes(bm, bk, batch);
+}
+
+[[nodiscard]] constexpr bool low_vram_tl2_fits_zen5_l1d(
+    uint32_t bm, uint32_t bk, uint32_t batch = 1u,
+    size_t reserve_bytes = 8u * 1024u) noexcept {
+    return ::strata::gfx1101::ext_wave4::fits_zen5_l1d(bm, bk, batch, reserve_bytes);
+}
+
+[[nodiscard]] constexpr size_t low_vram_tl2_workspace_bytes(
+    size_t k, size_t batch, size_t elem_size = sizeof(float)) noexcept {
+    return ::strata::gfx1101::ext_wave4::tl2_workspace_bytes(k, batch, elem_size);
+}
+
+
+// Wave s11p77: Live wiring of rdna3_gfx1101_v0238_adapt helpers for 16 GiB RX 7800 XT.
+[[nodiscard]] inline bool low_vram_v0238_auto_host_selector(double vram_gib, bool is_uma) noexcept {
+    return rdna3_v0238::should_auto_host_selector(vram_gib, is_uma);
+}
+
+[[nodiscard]] constexpr bool low_vram_v0238_keep_ple_direct(
+    std::uint64_t avail_bytes,
+    std::uint64_t total_vram_bytes,
+    bool is_uma = false) noexcept {
+    return rdna3_v0238::rdna23_keep_ple_direct(avail_bytes, total_vram_bytes, is_uma);
+}
+
+[[nodiscard]] inline int64_t low_vram_v0238_dynamic_swa_ring_tokens(
+    int64_t prefill_chunk,
+    int64_t swa_window = 2048) noexcept {
+    return rdna3_v0238::dynamic_swa_ring_tokens(prefill_chunk, swa_window);
+}
+
+[[nodiscard]] inline uint32_t low_vram_v0238_qsa_h16_safe_bin(uint16_t raw_h16_bits) noexcept {
+    return rdna3_v0238::qsa_h16_safe_hist_bin(raw_h16_bits);
 }
 
 }  // namespace strata::core

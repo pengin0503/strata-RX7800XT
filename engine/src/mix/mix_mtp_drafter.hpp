@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "strata/quant/fp16.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -141,10 +142,9 @@ struct MixMtpDrafter {
     double load_sec = 0.0;
     bool loaded = false;
 
+    // Wave s11p68: delegate to NaN-safe strata::quant::fp32_to_bf16_rne (fixes 0x7FFFxxxx wrap bug).
     static uint16_t f32_to_bf16(float f) {
-        uint32_t u = 0;
-        std::memcpy(&u, &f, sizeof(uint32_t));
-        return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        return ::strata::quant::fp32_to_bf16_rne(f);
     }
 
     static bool env_opt_in_enabled(const char* name) noexcept {

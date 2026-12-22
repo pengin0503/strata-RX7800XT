@@ -35,6 +35,7 @@ Never mix OS caps, flags or baselines; follow the [dual-OS rules][os].
 - `STRATA_HC_Q8=0` and `STRATA_KV_FP8=0` are reference settings, not experimental restrictions.
 - Experimental branches may enable or replace implementations. Adopt only reproducible target-hardware gains with **KLD ≤ 0.006**, **Needle 3/3**, stability and zero unintended spill. Do not bypass correctness, quality or safety. Remove superseded paths after validation; keep Git rollback.
 - Never delete `docs/bench-results/`, `docs/history/`, `docs/research/` or `PROGRESS.md`.
+- **Mandatory ongoing deduplication (共通化必須 — permanent owner rule):** never copy-paste or individually re-implement shared math, Wave32, FP16/BF16, env-parsing, socket/SSE, JSON, RX 7800 XT budget, or ROCm env helpers. Always check and delegate to the canonical SSOT modules in [docs/MODEL_DEDUP_ARCHITECTURE.md](docs/MODEL_DEDUP_ARCHITECTURE.md) (including `atomic.py`, `json_helpers.py`, `rx7800xt_budget.py`, `device_math.cuh`, `env_util.hpp`, `fp16.hpp`, and `glimmer_device_common.cuh`, enforced permanently by `DUP_SSOT_HELPER`) (promoting any logic reused in 2+ places into the shared layer and updating the registry), and keep both `python3 tools/check_kernel_dedup.py` and `python3 tools/check_kernel_dedup.py --check-env-hygiene` at **0 violations**.
 
 [Dual-OS rules][os] are always-on; [kernel rules][kernels] apply to `engine/**`. See [.agents/skills](.agents/skills) and next actions for optional commands and helper tools.
 

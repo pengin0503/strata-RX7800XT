@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include "../common/device_math.cuh"
 
 #include "q4_env.hpp"
 #include "../spec/swift_spec_unified_dispatch.hpp"
@@ -33,9 +34,7 @@ inline bool spec_wave32_enabled() {
     return spec_dev_is_warp32(dev);
 }
 
-inline bool is_aligned16(const void* p) {
-    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
-}
+inline bool is_aligned16(const void* p) { return ::strata::src_common::is_aligned16(p); }
 
 template <int M>
 __device__ __forceinline__ float w32_shfl_xor_f32(float v) {

@@ -33,9 +33,24 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#if defined(__has_include)
+#if __has_include("strata/gfx1101/rdna3_external_wave3_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#else
+#include "../../../include/strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#endif
+#else
+#include "../../../include/strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#endif
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#if __has_include("strata/gfx1101/rdna3_external_kernels_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_kernels_adapt.hpp"
+#define STRATA_LORA_PACKED_HAS_EXT_KERNELS 1
+#else
+#define STRATA_LORA_PACKED_HAS_EXT_KERNELS 0
+#endif
 
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
@@ -50,7 +65,11 @@ inline constexpr int kMaxPackedRank = 16;
 inline constexpr int kVerifyM = 16;
 inline constexpr int kKTile = 256;
 inline constexpr int kBTile = 64;
+#if STRATA_LORA_PACKED_HAS_EXT_KERNELS
+inline constexpr int kMaxGridA = static_cast<int>(strata::gfx1101::ext_kernels::kNumCus);
+#else
 inline constexpr int kMaxGridA = 60;  // RX 7800 XT (gfx1101) = 60 CUs
+#endif
 inline constexpr std::size_t kSlotTmpStrideFloats =
     static_cast<std::size_t>(kVerifyM) * static_cast<std::size_t>(kMaxPackedRank);
 
@@ -174,6 +193,8 @@ struct GlimmerPackedLaunchPlan {
   std::size_t tmp_floats_needed = 0U;
   bool all_f16 = true;
   bool skipped = false;
+  // Wave s11p74: 60-CU Stream-K v2 schedule metadata
+  ::strata::gfx1101::ext_wave3::StreamK60CuPlanV2 streamk_plan{};
 
   [[nodiscard]] constexpr int total_ops() const noexcept {
     return memset_calls + phase_a_launches + phase_b_launches;
@@ -211,6 +232,14 @@ struct GlimmerPackedLaunchPlan {
   plan.tmp_floats_needed = GlimmerPackedLoraGroup::required_tmp_floats(g.num_adapters);
   plan.all_f16 = g.all_f16();
   plan.skipped = false;
+  const uint32_t total_out_tiles =
+      static_cast<uint32_t>(plan.grid_b_x) * static_cast<uint32_t>(plan.grid_b_y);
+  plan.streamk_plan = ::strata::gfx1101::ext_wave3::plan_streamk_60cu_v2(
+      total_out_tiles, static_cast<uint32_t>(std::max(num_ktiles, 1)));
+#if defined(__HIPCC__) && defined(__gfx1101__)
+  static_assert(::strata::gfx1101::ext_wave3::hipblaslt_wave32_arch_ok(1101U, 32U),
+                "gfx1101 packed LoRA requires Wave32 hipBLASLt architecture match");
+#endif
   return plan;
 }
 

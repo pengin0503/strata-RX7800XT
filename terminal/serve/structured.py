@@ -287,8 +287,7 @@ def _no_duplicate_pairs(items):
     return obj
 
 
-def _reject_json_constant(value):
-    raise ValueError(f"invalid JSON constant: {value}")
+from strata_control.json_helpers import reject_json_constant as _reject_json_constant
 
 
 def validated_json(text, validator, finish):

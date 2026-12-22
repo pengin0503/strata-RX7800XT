@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <cstdlib>
 #include <list>
 #include <string_view>
@@ -32,6 +33,10 @@ inline constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;
 
 inline constexpr const char* kEnvSsePcache4G = "STRATA_GLIMMER_W9_SSE_PCACHE_4G";
+inline constexpr const char* kEnvPcacheBudgetMib = "STRATA_GLIMMER_PCACHE_BUDGET_MIB";
+inline constexpr uint64_t kMinPcacheBudgetBytes = 1ULL * kGiB;
+inline constexpr uint64_t kDefaultPcacheBudgetBytes = 4ULL * kGiB;
+inline constexpr uint64_t kMaxPcacheBudgetBytes = 8ULL * kGiB;  // Wave s11p65: 32 GiB DDR5-safe cap
 
 // Default-ON kill-switch: returns true unless STRATA_GLIMMER_W9_SSE_PCACHE_4G == "0".
 [[nodiscard]] inline bool env_sse_pcache_4g_enabled() noexcept {
@@ -40,6 +45,18 @@ inline constexpr const char* kEnvSsePcache4G = "STRATA_GLIMMER_W9_SSE_PCACHE_4G"
     return true;
   }
   return !(val[0] == '0' && val[1] == '\0');
+}
+
+// Wave s11p65: Configurable DDR5 prompt/radix cache budget clamped to [1 GiB, 8 GiB] for 32 GiB RAM.
+[[nodiscard]] inline uint64_t env_pcache_budget_bytes() noexcept {
+  const char* val = std::getenv(kEnvPcacheBudgetMib);
+  if (val == nullptr || val[0] == '\0') {
+    return env_sse_pcache_4g_enabled() ? kDefaultPcacheBudgetBytes : kMinPcacheBudgetBytes;
+  }
+  const long long mib = std::atoll(val);
+  if (mib <= 0) return kDefaultPcacheBudgetBytes;
+  const uint64_t bytes = static_cast<uint64_t>(mib) * kMiB;
+  return std::clamp<uint64_t>(bytes, kMinPcacheBudgetBytes, kMaxPcacheBudgetBytes);
 }
 
 // ============================================================================

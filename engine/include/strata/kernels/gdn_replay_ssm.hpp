@@ -14,6 +14,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
+#endif
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define STRATA_GDN_REPLAY_HD __host__ __device__ __forceinline__
@@ -128,12 +131,20 @@ struct GdnReplayRing {
     int head = 0;                // Index of oldest unflushed committed slot
     int committed = 0;           // Number of accepted tokens currently buffered [0..L]
     int spec_len = 0;            // Number of speculative tokens staged past `committed` [0..L-committed]
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    ::strata::gfx1101::ext_wave3::ReplaySsmRingMeta<static_cast<uint32_t>(L)> replay_meta{};
+    uint64_t next_step_id = 0ULL;
+#endif
 
     STRATA_GDN_REPLAY_HD void init(float* checkpoint_h0, bool zero_h0 = false) noexcept {
         h0 = checkpoint_h0;
         head = 0;
         committed = 0;
         spec_len = 0;
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+        replay_meta = {};
+        next_step_id = 0ULL;
+#endif
         if (zero_h0 && h0 != nullptr) {
             const int total = S * S;
             for (int i = 0; i < total; ++i) h0[i] = 0.0f;
@@ -178,6 +189,9 @@ struct GdnReplayRing {
         dst.beta = beta;
         ++committed;
         spec_len = 0;
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+        replay_meta.record(++next_step_id, static_cast<uint32_t>(committed));
+#endif
         return true;
     }
 
@@ -246,6 +260,11 @@ struct GdnReplayRing {
         if (n_accepted > spec_len) n_accepted = spec_len;
         committed += n_accepted;
         spec_len = 0;
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+        for (int a = 0; a < n_accepted; ++a) {
+            replay_meta.record(++next_step_id, static_cast<uint32_t>(committed));
+        }
+#endif
         return n_accepted;
     }
 };

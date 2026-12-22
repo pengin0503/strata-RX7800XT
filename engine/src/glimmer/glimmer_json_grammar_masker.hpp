@@ -22,6 +22,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <vector>
+#if __has_include("strata/core/external_wave2_adapt.hpp")
+#include "strata/core/external_wave2_adapt.hpp"
+#define STRATA_JSON_MASK_HAS_EXT_WAVE2 1
+#else
+#define STRATA_JSON_MASK_HAS_EXT_WAVE2 0
+#endif
 #include <span>
 #include <string_view>
 
@@ -106,19 +113,25 @@ struct VocabBitmask202k {
     if (!any_in_range) {
       return false;
     }
+#if STRATA_JSON_MASK_HAS_EXT_WAVE2
+    // Strict-aliasing-safe split from 64-bit words to 32-bit words for XGrammar 3-way mask apply.
+    std::array<uint32_t, kBitmaskWords * 2U> words32{};
+    const size_t n_u64 = std::min<size_t>(kBitmaskWords, (n + 63U) >> 6U);
+    for (size_t wi = 0U; wi < n_u64; ++wi) {
+      words32[wi * 2U] = static_cast<uint32_t>(words[wi] & 0xFFFFFFFFULL);
+      words32[wi * 2U + 1U] = static_cast<uint32_t>(words[wi] >> 32U);
+    }
+    strata::core::ext_wave2::apply_uint32_bitmask_3way(logits.data(), words32.data(), n);
+    return true;
+#else
     const float neg_inf = -std::numeric_limits<float>::infinity();
-
     const size_t full_words = n >> 6U;
     for (size_t wi = 0; wi < full_words; ++wi) {
       const uint64_t w = words[wi];
-      if (w == ~0ULL) {
-        continue;
-      }
+      if (w == ~0ULL) continue;
       const size_t base = wi << 6U;
       if (w == 0ULL) {
-        for (size_t b = 0; b < 64U; ++b) {
-          logits[base + b] = neg_inf;
-        }
+        for (size_t b = 0; b < 64U; ++b) logits[base + b] = neg_inf;
       } else {
         uint64_t disallowed = ~w;
         while (disallowed != 0ULL) {
@@ -128,21 +141,30 @@ struct VocabBitmask202k {
         }
       }
     }
-
-    // Handle trailing partial word when logits.size() is not a multiple of 64.
     const size_t rem_start = full_words << 6U;
     if (rem_start < n) {
       const uint64_t w = words[full_words];
       for (size_t i = rem_start; i < n; ++i) {
-        if (((w >> (i & 63U)) & 1ULL) == 0ULL) {
-          logits[i] = neg_inf;
-        }
+        if (((w >> (i & 63U)) & 1ULL) == 0ULL) logits[i] = neg_inf;
       }
     }
-
     return true;
+#endif
   }
+
+#if STRATA_JSON_MASK_HAS_EXT_WAVE2
+  [[nodiscard]] constexpr strata::core::ext_wave2::AdaptiveMaskStoreType
+  recommended_store_type(uint32_t accepted_count, uint32_t rejected_count) const noexcept {
+    return strata::core::ext_wave2::select_adaptive_mask_store(accepted_count, rejected_count);
+  }
+#endif
 };
+
+#if STRATA_JSON_MASK_HAS_EXT_WAVE2
+inline void heal_forced_json_tokens(std::vector<int32_t>& forced_tokens, bool last_is_prefix) {
+  strata::core::ext_wave2::heal_jump_forward_tokens(forced_tokens, last_is_prefix);
+}
+#endif
 
 static_assert(sizeof(VocabBitmask202k) == kBitmaskBytes,
               "VocabBitmask202k must have zero padding beyond 25,256 bytes");
@@ -693,5 +715,60 @@ class IncrementalJsonFsm {
   }
   return allowed;
 }
+
+// ============================================================================
+// 4. Wave s11p72: Zero-Heap Fixed-Size Speculative Rollback Stack
+//    (Inspired by mlc-ai/xgrammar & guidance-ai/llguidance rollback semantics)
+// ============================================================================
+struct JsonFsmRollbackStack {
+  static constexpr size_t kMaxHistory = 64U;
+
+  IncrementalJsonFsm current{};
+  std::array<IncrementalJsonFsm, kMaxHistory> history{};
+  size_t depth = 0U;
+
+  constexpr void reset() noexcept {
+    current = IncrementalJsonFsm{};
+    depth = 0U;
+  }
+
+  // Advances FSM by a single token piece, pushing prior state onto the fixed rollback stack.
+  [[nodiscard]] constexpr bool accept_token(std::string_view piece) noexcept {
+    IncrementalJsonFsm next = current;
+    if (!next.advance_bytes(piece)) {
+      return false;
+    }
+    if (depth < kMaxHistory) {
+      history[depth++] = current;
+    } else {
+      for (size_t i = 1U; i < kMaxHistory; ++i) {
+        history[i - 1U] = history[i];
+      }
+      history[kMaxHistory - 1U] = current;
+    }
+    current = next;
+    return true;
+  }
+
+  // Speculatively validates a sequence of draft token pieces; returns count accepted.
+  [[nodiscard]] constexpr size_t try_accept_tokens(
+      std::span<const std::string_view> pieces) noexcept {
+    size_t accepted = 0U;
+    for (std::string_view p : pieces) {
+      if (!accept_token(p)) break;
+      ++accepted;
+    }
+    return accepted;
+  }
+
+  // Rolls back up to `k` accepted tokens in O(1) without heap allocation.
+  constexpr size_t rollback(size_t k) noexcept {
+    if (k == 0U || depth == 0U) return 0U;
+    const size_t steps = (k < depth) ? k : depth;
+    depth -= steps;
+    current = history[depth];
+    return steps;
+  }
+};
 
 } // namespace strata::glimmer::grammar

@@ -24,6 +24,12 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+
+// Wave s11p77: KV snapshot content-hash & prefix retention invariants.
+static_assert(::strata::gfx1101::ext_wave5::is_kv_content_hash(1ULL));
+static_assert(!::strata::gfx1101::ext_wave5::is_kv_content_hash(0ULL));
+static_assert(::strata::gfx1101::ext_wave5::PrefixRetentionPolicy{}.is_valid());
 
 namespace strata::core {
 namespace {
@@ -304,7 +310,11 @@ bool park_async_on() {
 #endif
 }
 bool on_device(const void* p) {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP)
+    hipPointerAttribute_t at{};
+    if (hipPointerGetAttributes(&at, p) != hipSuccess) { (void) hipGetLastError(); return false; }
+    return at.type == hipMemoryTypeDevice;
+#elif defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     (void) p;   // (no pointer-attribute query in the shims: the slot takes no part, as when the query fails)
     return false;
 #else
@@ -624,7 +634,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 if (old_tag != 0) {
                     auto it = s.layer_parts.find(old_tag);
                     if (it != s.layer_parts.end()) {
-                        for (int p_idx = 0; p_idx < 3; ++p_idx) {
+                        for (int p_idx = 0; p_idx < 5; ++p_idx) {
                             if ((it->second.present_mask & static_cast<uint8_t>(1u << p_idx)) != 0u &&
                                 it->second.bytes[p_idx] <= s.used) {
                                 s.used -= it->second.bytes[p_idx];

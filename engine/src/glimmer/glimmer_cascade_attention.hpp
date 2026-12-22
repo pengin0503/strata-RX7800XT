@@ -45,6 +45,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#if __has_include("strata/core/external_wave2_adapt.hpp")
+#include "strata/core/external_wave2_adapt.hpp"
+#define STRATA_GLIMMER_CASCADE_HAS_EXT_WAVE2 1
+#else
+#define STRATA_GLIMMER_CASCADE_HAS_EXT_WAVE2 0
+#endif
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -721,6 +727,25 @@ struct CascadeAttentionSplit {
     return true;
   }
 
+#if STRATA_GLIMMER_CASCADE_HAS_EXT_WAVE2
+  constexpr float kLog2E = 1.44269504088896340736f;
+  constexpr float kLn2 = 0.69314718055994530942f;
+  const auto w2 = strata::core::ext_wave2::flashinfer_base2_lse_merge(lse_pre * kLog2E, lse_suf * kLog2E);
+  const float merged_lse = w2.lse_out_log2 * kLn2;
+  if (!std::isfinite(merged_lse) || (w2.w_a + w2.w_b) <= 0.0f) {
+    for (size_t d = 0U; d < head_dim; ++d) o_out[d] = 0.0f;
+    if (lse_out != nullptr) *lse_out = -std::numeric_limits<float>::infinity();
+    return false;
+  }
+  for (size_t d = 0U; d < head_dim; ++d) {
+    const float vp = std::isfinite(o_pre[d]) ? o_pre[d] : 0.0f;
+    const float vs = std::isfinite(o_suf[d]) ? o_suf[d] : 0.0f;
+    o_out[d] = w2.w_a * vp + w2.w_b * vs;
+  }
+  if (lse_out != nullptr) {
+    *lse_out = merged_lse;
+  }
+#else
   // Both stages valid — accumulate weights in double for maximal precision.
   const double lp = static_cast<double>(lse_pre);
   const double ls = static_cast<double>(lse_suf);
@@ -744,6 +769,7 @@ struct CascadeAttentionSplit {
   if (lse_out != nullptr) {
     *lse_out = static_cast<float>(m + std::log(denom));
   }
+#endif
   return true;
 }
 

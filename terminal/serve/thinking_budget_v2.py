@@ -259,8 +259,7 @@ def _tokenize_bilingual(text: str) -> list[str]:
     return tokens
 
 
-def _is_finite_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+from strata_control.json_helpers import is_finite_number as _is_finite_number
 
 
 # ---------------------------------------------------------------------------

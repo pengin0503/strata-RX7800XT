@@ -281,7 +281,8 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     with_current_reader,
     with_history_tools,
 )
-from serve.server_parts.chat_api import (  # noqa: F401
+from serve.server_parts.chat_api import (
+    THINKING_SIGNATURE,  # noqa: F401
     LPLines,
     LogprobEntries,
     PP_DONE_TAIL,
@@ -4650,7 +4651,7 @@ def _rx7800xt_linux_conversation_cache_args(
         return args
     if os.environ.get("STRATA_RX7800XT_AUTO_OPT") == "0" or os.environ.get("STRATA_DEFAULTS") == "026":
         return args
-    if (cfg.get("env") or {}).get("STRATA_RX7800XT_AUTO_OPT") == "0":
+    if (cfg.get("env") or {}).get("STRATA_RX7800XT_AUTO_OPT") == "0" or (cfg.get("env") or {}).get("STRATA_DEFAULTS") == "026":
         return args
     if any(a == "--conversation-cache-mib" or a.startswith("--conversation-cache-mib=") for a in args):
         return args
@@ -5093,8 +5094,12 @@ def child_env(cfg: dict, *, offline: bool = False, mixed_replica: bool = False) 
         rec = gguf_preflight.recommend_gsq_rco_runtime_env(
             cfg.get("tensor_qtypes") or (),
             cfg.get("token_embd_qtype"),
-            vram_gib=cfg.get("vram_gib", 16.0),
+            vram_gib=(16.0 if cfg.get("vram_gib") is None else cfg.get("vram_gib")),
             opt_in=True,
+            model_gpu_bytes=int(cfg.get("model_gpu_bytes") or 0),
+            token_embd_bytes=int(cfg.get("token_embd_bytes") or 0),
+            max_ctx=int(cfg.get("max_ctx") or gguf_preflight.GLIMMER_DEFAULT_MAX_CTX),
+            ram_gib=(32.0 if cfg.get("ram_gib") is None else float(cfg.get("ram_gib"))),
         )
         for k, v in rec["effective_env"].items():
             env.setdefault(k, v)
@@ -5637,6 +5642,11 @@ class Service:
 
     def model_names(self) -> list[str]:
         return [self.model, *self.aliases]
+
+    wrap_up = None
+
+    def wrap_up_text(self, parser) -> str:
+        return getattr(parser, "wrap_up", None) or self.wrap_up or REASONING_WRAP_UP.replace(THINK_END, self.think_end)
 
     def model_for(self, req) -> str:
         """The name to answer with: the request's own when it is the model's name or an alias (#297), else the model's.
@@ -7370,6 +7380,15 @@ class Service:
                     i for i, ty in enumerate(types)
                     if ty == 3 and i < len(toks) and toks[i] in inkling_dialect.ALL_CHANNEL_TAGS
                 }
+        think_end_special_id = None
+        if self.family == "qwen4" and hasattr(parser, "feed_token") and getattr(self, "think_end", None):
+            try:
+                te_special = self.tok.encode(self.think_end, parse_special=True)
+                te_plain = self.tok.encode(self.think_end, parse_special=False)
+                if len(te_special) == 1 and te_special != te_plain:
+                    think_end_special_id = te_special[0]
+            except Exception:
+                think_end_special_id = None
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -7623,7 +7642,7 @@ class Service:
                             has_reasoning_now = hasattr(parser, "reasoning_now")
                             detok_push = detok.push
                             detok_pending = detok.pending
-                            parser_feed = parser.feed_token if inkling_special_ids is not None else parser.feed
+                            parser_feed = parser.feed_token if (inkling_special_ids is not None or think_end_special_id is not None) else parser.feed
                             filter_evs = cut if stops is not None else (hold.push if declared else None)
                             stream_clock_token = stream_clock.token
                             note_fn = self._note
@@ -7674,7 +7693,11 @@ class Service:
                                     tail = (tail + piece)[-2:]
                                 if landing is not None:
                                     ltail = (ltail + piece)[-16:]
-                                raw_evs = parser_feed(piece, is_special=(t in inkling_special_ids)) if inkling_special_ids is not None else parser_feed(piece)
+                                raw_evs = (
+                                    parser_feed(piece, is_special=(t in inkling_special_ids))
+                                    if inkling_special_ids is not None
+                                    else (parser_feed(piece, is_special=(t == think_end_special_id)) if think_end_special_id is not None else parser_feed(piece))
+                                )
                                 evs = filter_evs(raw_evs) if filter_evs is not None else raw_evs
                                 stream_clock_token(evs, piece, parser)
                                 now_t = time_time()
@@ -7992,7 +8015,7 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            text = self.wrap_up_text(parser) + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -8651,7 +8674,10 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     index, open_kind, used_tool = -1, None, False
 
     def close():
-        return ("content_block_stop", {"type": "content_block_stop", "index": index})
+        if open_kind == "thinking":        # #8535: Anthropic sends signature last, before block stop
+            yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                          "delta": {"type": "signature_delta", "signature": THINKING_SIGNATURE}}
+        yield "content_block_stop", {"type": "content_block_stop", "index": index}
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
     run = svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True, deferred=deferred)
@@ -8678,13 +8704,13 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 used_tool = True
             if open_kind != want or want == "tool_use":
                 if open_kind is not None:
-                    yield close()
+                    yield from close()
                 index += 1
                 open_kind = want
                 if want == "text":
                     block = {"type": "text", "text": ""}
                 elif want == "thinking":
-                    block = {"type": "thinking", "thinking": "", "signature": ""}
+                    block = {"type": "thinking", "thinking": "", "signature": THINKING_SIGNATURE}
                 else:
                     block = {"type": "tool_use", "id": ev.call.id if ev.call else "",
                              "name": ev.call.name if ev.call else "", "input": {}}
@@ -8704,7 +8730,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         elif kind == "done":
             answered_done = True
             if open_kind is not None:
-                yield close()
+                yield from close()
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
                 "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
                 _ANTHROPIC_STOP_REASON[x["finish"]]
@@ -8748,16 +8774,11 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
-def _sanitize_json_value(obj):
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {k: _sanitize_json_value(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_sanitize_json_value(v) for v in obj]
-    if isinstance(obj, tuple):
-        return [_sanitize_json_value(v) for v in obj]
-    return obj
+from strata_control.json_helpers import (
+    encode_compact_json_safe as _encode_compact_json_safe,
+    json_dumps_safe as _json_dumps_safe,
+    sanitize_json_value as _sanitize_json_value,
+)
 
 
 _COMPACT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -8767,6 +8788,7 @@ _DEFAULT_JSON_ENCODE = _DEFAULT_JSON_ENCODER.encode
 _TOOL_ARGS_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 _ERROR_JSON_ENCODE = json.JSONEncoder().encode
 _COMPACT_ASCII_JSON_ENCODE = json.JSONEncoder(separators=(",", ":")).encode
+_COMPACT_ASCII_SAFE_JSON_ENCODE = json.JSONEncoder(ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode
 
 _SSE_DATA_PREFIX = b"data: "
 _SSE_FRAME_SUFFIX = b"\n\n"
@@ -8792,11 +8814,7 @@ _SSE_EVENT_PREFIX_CACHE: dict[str, bytes] = {
 }
 
 
-def _encode_compact_json_safe(obj) -> str:
-    try:
-        return _COMPACT_JSON_ENCODE(obj)
-    except ValueError:
-        return _COMPACT_JSON_ENCODE(_sanitize_json_value(obj))
+# Wave s11p67: _encode_compact_json_safe imported from strata_control.json_helpers.
 
 
 def _format_sse_data_frame(payload) -> bytes:
@@ -8812,20 +8830,7 @@ def _format_sse_event_frame(event_name: str, payload) -> bytes:
     return prefix + _encode_compact_json_safe(payload).encode("utf-8") + _SSE_FRAME_SUFFIX
 
 
-def _json_dumps_safe(obj, *, ensure_ascii: bool = False, separators=None) -> str:
-    if not ensure_ascii:
-        if separators == (",", ":"):
-            return _encode_compact_json_safe(obj)
-        if separators is None:
-            try:
-                return _DEFAULT_JSON_ENCODE(obj)
-            except ValueError:
-                return _DEFAULT_JSON_ENCODE(_sanitize_json_value(obj))
-    try:
-        return json.dumps(obj, ensure_ascii=ensure_ascii, separators=separators, allow_nan=False)
-    except ValueError:
-        return json.dumps(_sanitize_json_value(obj), ensure_ascii=ensure_ascii, separators=separators, allow_nan=False)
-
+# Wave s11p67: _json_dumps_safe imported from strata_control.json_helpers.
 
 def _load_request_json(body):
     """Reject non-JSON constants, naming the offending request field when known."""
@@ -10875,9 +10880,9 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     fb = cfg.get("split_fallback")
     if str((env or os.environ).get("STRATA_VRAM_LEDGER", "")).strip().lower() in ("1", "true", "yes", "on"):
         from . import vram_ledger as _vram_ledger
-        _vram_ledger.assert_no_forbidden_flags(env if isinstance(env, dict) else os.environ)
         if isinstance(env, dict):
             env = _vram_ledger.sanitize_rx7800xt_env(env)
+        _vram_ledger.assert_no_forbidden_flags(env if isinstance(env, dict) else os.environ)
     if is_mix_serve_config(cfg, exe):
         mix_args, mix_env = prepare_mix_serve_launch(cfg, exe, env)
         return StrataEngine(exe, mix_args + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"), env=mix_env, lazy=lazy,

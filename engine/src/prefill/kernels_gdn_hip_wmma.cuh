@@ -657,7 +657,8 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
             float ss = sn[t];
 #pragma unroll
             for (int j = 1; j < GW_NW; ++j) ss += sn[gdn_rms_offset(j, t)];
-            const float inv = rsqrtf(ss * (1.0f / S) + eps);
+            const float denom = ss * (1.0f / S) + eps;
+            const float inv = (isfinite(denom) && denom > 0.0f) ? rsqrtf(denom) : 0.0f;
             const gw_f8 norm = {gw_rms_share<0>(inv), gw_rms_share<1>(inv), gw_rms_share<2>(inv), gw_rms_share<3>(inv),
                                 gw_rms_share<4>(inv), gw_rms_share<5>(inv), gw_rms_share<6>(inv), gw_rms_share<7>(inv)};
 #pragma unroll
@@ -686,12 +687,14 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
                 if constexpr (DirectOut) {
                     const int64_t row = t0 + gdn_out_row(threadIdx.x, v);
                     if (row < T) {
-                        const float value = o[v] * rsqrtf(ss * (1.0f / S) + eps) * g_col;
+                        const float denom = ss * (1.0f / S) + eps;
+                        const float value = o[v] * ((isfinite(denom) && denom > 0.0f) ? rsqrtf(denom) : 0.0f) * g_col;
                         y16[row * ld16 + vh_out_col] =
                             __builtin_bit_cast(uint16_t, (_Float16)(value * sigm(z[row * (int64_t) rs + vh_out_col])));
                     }
                 } else {
-                    so[t * S + col] = o[v] * rsqrtf(ss * (1.0f / S) + eps) * g_col;
+                    const float denom = ss * (1.0f / S) + eps;
+                    so[t * S + col] = o[v] * ((isfinite(denom) && denom > 0.0f) ? rsqrtf(denom) : 0.0f) * g_col;
                 }
             }
         }
@@ -1052,10 +1055,11 @@ void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, co
 #else
     (void) gfx1101_wave32; (void) planned; (void) gram_job;
 #endif
-    if (swizzle) {
-        gdn_wmma_prep_kernel<H16, BF16, true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, h16, gate, beta, tp, T);
-    } else if (route != GdnGramRoute::once) {
-        gdn_wmma_prep_kernel<H16, BF16, false><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, h16, gate, beta, tp, T);
+    if (route != GdnGramRoute::once) {
+        if (swizzle)
+            gdn_wmma_prep_kernel<H16, BF16, true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, h16, gate, beta, tp, T);
+        else
+            gdn_wmma_prep_kernel<H16, BF16, false><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, h16, gate, beta, tp, T);
     }
     if (gram) *gram = route;
     if (decay) *decay = scan;
@@ -1248,13 +1252,12 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
         if (job && gram_gate != GdnOnceRoute::once)
             gdn_gates(job->ab, job->dt, job->ssm_a, job->gate, job->beta, T, stream);
 #if defined(__HIPCC__) && defined(__linux__)
-        if (strata::prefill::tail_vec4::pf_tail_vec4_enabled()) {
-            const int64_t conv_tiles = (T + strata::prefill::tail_vec4::kConvTile - 1) / strata::prefill::tail_vec4::kConvTile;
-            if (C > 0 && (C % 128) == 0 && conv_tiles > 0 && conv_tiles <= 65535) {
-                const dim3 vec4_grid((unsigned) (C / 128), (unsigned) conv_tiles);
-                strata::prefill::tail_vec4::gdn_conv_l2_h16_vec4_kernel<<<vec4_grid, 32, 0, s>>>(
-                    history, qkv, conv_w, reinterpret_cast<_Float16*>(h16), T, C, HK, l2eps);
-            }
+        const int64_t conv_tiles = (T + strata::prefill::tail_vec4::kConvTile - 1) / strata::prefill::tail_vec4::kConvTile;
+        if (strata::prefill::tail_vec4::pf_tail_vec4_enabled() &&
+            C > 0 && (C % 128) == 0 && conv_tiles > 0 && conv_tiles <= 65535) {
+            const dim3 vec4_grid((unsigned) (C / 128), (unsigned) conv_tiles);
+            strata::prefill::tail_vec4::gdn_conv_l2_h16_vec4_kernel<<<vec4_grid, 32, 0, s>>>(
+                history, qkv, conv_w, reinterpret_cast<_Float16*>(h16), T, C, HK, l2eps);
         } else
 #endif
         if (norm == GdnOnceRoute::once)

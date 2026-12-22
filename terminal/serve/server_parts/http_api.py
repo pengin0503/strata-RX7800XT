@@ -645,12 +645,11 @@ def _maybe_auto_route_request(engine, req: dict, *, validate_only=False) -> dict
 
 
 _COMPACT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-_SSE_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+_SSE_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 _SSE_JSON_ENCODE = _SSE_JSON_ENCODER.encode
 
 
-def _reject_json_constant(c: str):
-    raise ValueError(f"invalid JSON constant {c!r}")
+from strata_control.json_helpers import reject_json_constant as _reject_json_constant
 
 
 def _send_lora_json(handler, code: int, obj: dict) -> None:
@@ -791,6 +790,32 @@ def format_sse_frame(payload, event: str | None = None) -> bytes:
                 _SSE_EVENT_PREFIX_CACHE[ev_str] = prefix
         return prefix + data_bytes + _SSE_FRAME_END
     return _SSE_DATA_PREFIX + data_bytes + _SSE_FRAME_END
+
+
+def find_printable_utf8_boundary(buf: bytes | bytearray | memoryview) -> int:
+    """Mirrors C++ ext_sched::find_printable_utf8_boundary to prevent splitting multi-byte UTF-8 across SSE chunks."""
+    n = len(buf)
+    if n == 0:
+        return 0
+    i = n - 1
+    cont = 0
+    while i >= 0 and (buf[i] & 0xC0) == 0x80 and cont < 3:
+        cont += 1
+        i -= 1
+    if i < 0:
+        return 0
+    lead = buf[i]
+    if (lead & 0x80) == 0:
+        need = 1
+    elif (lead & 0xE0) == 0xC0:
+        need = 2
+    elif (lead & 0xF0) == 0xE0:
+        need = 3
+    elif (lead & 0xF8) == 0xF0:
+        need = 4
+    else:
+        return i
+    return n if (n - i) >= need else i
 
 
 class _CoalescingSseWfile:

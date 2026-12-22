@@ -13,6 +13,22 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
+#if defined(__has_include)
+#if __has_include("strata/core/sota_common_primitives.hpp")
+#include "strata/core/sota_common_primitives.hpp"
+#else
+#include "../core/sota_common_primitives.hpp"
+#endif
+#else
+#include "../core/sota_common_primitives.hpp"
+#endif
+#if __cplusplus >= 202002L && defined(__has_include)
+#if __has_include("strata/gfx1101/rdna3_external_wave4_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
+#define STRATA_RDNA3_HAS_EXT_WAVE4 1
+#endif
+#endif
 #include <type_traits>
 
 namespace strata::common {
@@ -48,11 +64,20 @@ struct Gfx1101HardwareSpec {
     static constexpr uint32_t kVgprOccupancyCliff = 97U;
 
     static constexpr bool vgpr_within_guardrail(uint32_t vgprs_per_thread) noexcept {
+#if defined(STRATA_RDNA3_HAS_EXT_WAVE4)
+        return vgprs_per_thread > 0U &&
+               strata::gfx1101::ext_wave4::check_gfx1101_occupancy(vgprs_per_thread, 0U, 1U).vgpr_ok;
+#else
         return vgprs_per_thread > 0U && vgprs_per_thread <= kMaxVgprsPerThreadGuardrail;
+#endif
     }
 
     static constexpr bool fits_lds_per_cu(uint32_t lds_bytes) noexcept {
+#if defined(STRATA_RDNA3_HAS_EXT_WAVE4)
+        return strata::gfx1101::ext_wave4::check_gfx1101_occupancy(0U, lds_bytes, 1U).lds_ok;
+#else
         return lds_bytes <= kLdsBytesPerCu;
+#endif
     }
 
     static constexpr uint32_t max_ctas_per_cu_by_lds(uint32_t lds_bytes_per_cta) noexcept {
@@ -96,16 +121,18 @@ inline int env_flag_tristate(const char* name) noexcept {
     if (!val || !*val) {
         return -1;
     }
-    if (std::strcmp(val, "1") == 0 || std::strcmp(val, "true") == 0 ||
-        std::strcmp(val, "TRUE") == 0 || std::strcmp(val, "on") == 0 ||
-        std::strcmp(val, "ON") == 0 || std::strcmp(val, "yes") == 0 ||
-        std::strcmp(val, "YES") == 0) {
+    // Wave s11p68: delegate case-insensitive ASCII matching to sota_common::ascii_iequals (fixes "True"/"Yes"/"On").
+    const std::string_view sv(val);
+    if (sv == "1" ||
+        strata::core::sota_common::ascii_iequals(sv, "true") ||
+        strata::core::sota_common::ascii_iequals(sv, "on") ||
+        strata::core::sota_common::ascii_iequals(sv, "yes")) {
         return 1;
     }
-    if (std::strcmp(val, "0") == 0 || std::strcmp(val, "false") == 0 ||
-        std::strcmp(val, "FALSE") == 0 || std::strcmp(val, "off") == 0 ||
-        std::strcmp(val, "OFF") == 0 || std::strcmp(val, "no") == 0 ||
-        std::strcmp(val, "NO") == 0) {
+    if (sv == "0" ||
+        strata::core::sota_common::ascii_iequals(sv, "false") ||
+        strata::core::sota_common::ascii_iequals(sv, "off") ||
+        strata::core::sota_common::ascii_iequals(sv, "no")) {
         return 0;
     }
     return -1;
@@ -317,7 +344,14 @@ inline constexpr uint32_t lds_swizzle_col_dw(
     uint32_t row,
     uint32_t col_dw,
     uint32_t bank_mask = Gfx1101HardwareSpec::kLdsBanks - 1U) noexcept {
+#if defined(STRATA_RDNA3_HAS_EXT_WAVE4)
+    const uint32_t eff_mask = bank_mask & (Gfx1101HardwareSpec::kLdsBanks - 1U);
+    const uint32_t row_bytes = (eff_mask + 1U) * Gfx1101HardwareSpec::kLdsBankWidthBytes;
+    return strata::gfx1101::ext_wave4::lds_swizzle_col(
+        row, col_dw, row_bytes, Gfx1101HardwareSpec::kLdsBankWidthBytes);
+#else
     return col_dw ^ (row & bank_mask);
+#endif
 }
 
 inline constexpr uint32_t lds_bank_for_dw(uint32_t dword_offset) noexcept {
@@ -394,7 +428,12 @@ public:
             plan.num_head_chunks = 1U;
             plan.lds_pad_elems = 8U;
             // 16-row K+V FP16 staging: 2 * 16 * (128 + 8) * 2 = 8704 B (<= 16 KiB).
+            #if defined(STRATA_RDNA3_HAS_EXT_WAVE4)
+            plan.lds_bytes_per_cta =
+                2U * 16U * strata::gfx1101::ext_wave4::lds_padded_row_bytes(128U * 2U, plan.lds_pad_elems * 2U);
+#else
             plan.lds_bytes_per_cta = 2U * 16U * (128U + plan.lds_pad_elems) * 2U;
+#endif
             return plan;
         }
 
@@ -407,7 +446,12 @@ public:
             plan.num_head_chunks = 1U;
             plan.lds_pad_elems = 8U;
             // Chunked 128x16x2 K+V FP16 staging: 2 * 16 * (128 + 8) * 2 = 8704 B.
+            #if defined(STRATA_RDNA3_HAS_EXT_WAVE4)
+            plan.lds_bytes_per_cta =
+                2U * 16U * strata::gfx1101::ext_wave4::lds_padded_row_bytes(128U * 2U, plan.lds_pad_elems * 2U);
+#else
             plan.lds_bytes_per_cta = 2U * 16U * (128U + plan.lds_pad_elems) * 2U;
+#endif
             return plan;
         }
 

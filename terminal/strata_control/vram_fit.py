@@ -106,8 +106,7 @@ def _norm_vendor(vendor: str | None) -> str:
     return _VENDOR_ALIASES.get(low, low)
 
 
-def _is_finite_number(val) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+from strata_control.json_helpers import is_finite_number as _is_finite_number
 
 
 def base_mib(model: str) -> int:

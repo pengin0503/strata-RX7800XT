@@ -15,6 +15,7 @@
 #include "glimmer_gguf_quant_calibrator.hpp"
 #include "glimmer_streaming_gguf_repacker.hpp"
 #include "strata/common/checked_io.hpp"
+#include "strata/core/external_runtime_sched_adapt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -200,7 +201,8 @@ namespace detail {
   }
 
   const bool use_wave32 =
-      !cpu_resident && repack_wave32 && is_wave32_eligible(rows, cols, block_elems, is_norm);
+      !cpu_resident && repack_wave32 && is_wave32_eligible(rows, cols, block_elems, is_norm) &&
+      !strata::core::ext_sched::is_forbidden_repack_tensor(name);
 
   uint64_t repacked_bytes = 0ULL;
   if (!compute_repacked_bytes(rows, cols, block_elems, block_bytes,

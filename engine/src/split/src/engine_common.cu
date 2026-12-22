@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "strata/quant/fp16.hpp"
 #include <exception>
 #include <functional>
 #include <mutex>
@@ -30,22 +31,9 @@ void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+// Wave s11p68: delegate to canonical strata::quant::fp16_to_fp32.
 float h2f(uint16_t h) {
-    const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
-    uint32_t u;
-    if (e == 0) {
-        if (m == 0) u = s << 31;
-        else {
-            int ee = 0;
-            uint32_t mm = m;
-            while (!(mm & 1024)) { mm <<= 1; --ee; }
-            u = (s << 31) | ((uint32_t) (ee + 127 - 14) << 23) | ((mm & 1023) << 13);
-        }
-    } else if (e == 31) u = (s << 31) | 0x7f800000u | (m << 13);
-    else u = (s << 31) | ((e + 112) << 23) | (m << 13);
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
+    return ::strata::quant::fp16_to_fp32(h);
 }
 
 namespace {

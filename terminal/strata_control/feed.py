@@ -380,8 +380,7 @@ def _shape_engine_package(item: dict, skipped: list | None = None) -> EnginePack
     return dataclasses.replace(pkg, shape=shape) if pkg is not None else None
 
 
-def _reject_non_finite_json(token: str):
-    raise ValueError(f"non-finite JSON constant: {token}")
+from strata_control.json_helpers import reject_json_constant as _reject_non_finite_json
 
 
 def _control_package(item: dict, version: str, skipped: list | None = None) -> ControlPackage | None:

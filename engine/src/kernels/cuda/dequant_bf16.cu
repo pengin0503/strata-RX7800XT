@@ -356,8 +356,8 @@ inline bool parse_env_nonzero(const char* v, bool dflt) {
 }
 #if defined(__HIPCC__)
 bool hip_dequant_wide_env() {
-    static const bool s_hip_wide = parse_env_nonzero(std::getenv("STRATA_HIP_DEQUANT_WIDE"), true);  // RDNA3 (gfx1101) Wave32: default ON
-    return s_hip_wide;
+    // Wave s11p68: read dynamically (avoids static getenv latch in runtime/parity tests).
+    return parse_env_nonzero(std::getenv("STRATA_HIP_DEQUANT_WIDE"), true);  // RDNA3 (gfx1101) Wave32: default ON
 }
 #endif
 bool dequant_wide_on() {

@@ -27,6 +27,8 @@
 #define STRATA_TQ_X86_SIMD 0
 #endif
 
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+
 namespace strata::core {
 
 inline constexpr const char* kTurboQuantKvEnvVar = "STRATA_TURBOQUANT_KV";
@@ -1604,6 +1606,31 @@ inline RotatedQ4ErrorBounds evaluate_rotated_q4_roundtrip(const float* ref,
   b.within_kld_budget = (b.nmse <= 0.012 && b.cosine_similarity >= 0.992 &&
                          b.estimated_kld_upper_bound <= 0.006);
   return b;
+}
+
+
+// Wave s11p76: LMQ cubic companding & midpoint KV quantization adapters.
+inline constexpr float kTurboQuantWave5InvSqrt32 = ::strata::gfx1101::ext_wave5::kInvSqrt32;
+inline constexpr float kTurboQuantWave5LmqDefaultA = ::strata::gfx1101::ext_wave5::kLmqDefaultA;
+
+[[nodiscard]] constexpr int turboquant_kv_midpoint_quant_w5(float x_norm, int bits) noexcept {
+    return ::strata::gfx1101::ext_wave5::kv_midpoint_quant(x_norm, bits);
+}
+
+template <int Bits>
+[[nodiscard]] inline int turboquant_lmq_cubic_encode_w5(
+    float x_norm,
+    float a = kTurboQuantWave5LmqDefaultA) noexcept {
+    const ::strata::gfx1101::ext_wave5::LmqCubic<Bits> codec(a);
+    return codec.encode(x_norm);
+}
+
+template <int Bits>
+[[nodiscard]] constexpr float turboquant_lmq_cubic_decode_w5(
+    int q,
+    float a = kTurboQuantWave5LmqDefaultA) noexcept {
+    const ::strata::gfx1101::ext_wave5::LmqCubic<Bits> codec(a);
+    return codec.decode(q);
 }
 
 }  // namespace strata::core

@@ -71,37 +71,11 @@ def _version_sort_key(name: str) -> tuple[int, ...]:
 def _preserve_rocm_ld_library_path(env: dict[str, str]) -> dict[str, str]:
     """On Linux, keep ROCm ($ROCM_PATH, /opt/rocm, or latest /opt/rocm-*) and CUDA ($CUDA_HOME, /usr/local/cuda)
     library directories on LD_LIBRARY_PATH without duplicating or clobbering existing entries."""
-    if not sys.platform.startswith("linux"):
-        return env
-    rocm_root = (env.get("ROCM_PATH") or os.environ.get("ROCM_PATH") or "").strip()
-    if not rocm_root:
-        if os.path.isdir("/opt/rocm"):
-            rocm_root = "/opt/rocm"
-        else:
-            opt = Path("/opt")
-            try:
-                versioned = sorted(
-                    (c for c in opt.glob("rocm-*") if c.is_dir()),
-                    key=lambda c: (_version_sort_key(c.name), c.name),
-                    reverse=True,
-                )
-            except OSError:
-                versioned = []
-            rocm_root = str(versioned[0]) if versioned else "/opt/rocm"
-    extra_dirs = [d for d in (os.path.join(rocm_root, "lib"), os.path.join(rocm_root, "lib64")) if os.path.isdir(d)]
-    cuda_root = (env.get("CUDA_HOME") or os.environ.get("CUDA_HOME") or env.get("CUDA_PATH") or os.environ.get("CUDA_PATH") or "").strip() or "/usr/local/cuda"
-    for d in (os.path.join(cuda_root, "lib64"), os.path.join(cuda_root, "lib")):
-        if os.path.isdir(d) and d not in extra_dirs:
-            extra_dirs.append(d)
-    if extra_dirs:
-        existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
-        merged = existing + [d for d in extra_dirs if d not in existing]
-        env["LD_LIBRARY_PATH"] = os.pathsep.join(merged)
-    return env
+    from strata_control.rx7800xt_budget import preserve_rocm_env
+    return preserve_rocm_env(env, inplace=True, include_cuda=True, scan_versioned_rocm=True)
 
 
-def _is_finite_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+from strata_control.json_helpers import is_finite_number as _is_finite_number
 
 #: what a person reads when the helper process that owns the engine is gone (T21); the launch adds the next step (strata_cli/launch/runner.py)
 HELPER_GONE = "The helper program that runs this model stopped by itself, or does not answer."

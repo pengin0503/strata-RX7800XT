@@ -493,8 +493,13 @@ void SuffixDrafter::sync_shadow_sam() {
     if (sam_synced_ != hist_.size() && sam_holder_.use_count() > 1)
         sam_holder_ = std::make_shared<SamHolder>(*sam_holder_);
     if (sam_synced_ > hist_.size()) {
-        sam_holder_->sam.reset();
-        sam_synced_ = 0;
+        if (sam_synced_ == sam_holder_->sam.size()) {
+            sam_holder_->sam.rewind_to(hist_.size());
+            sam_synced_ = hist_.size();
+        } else {
+            sam_holder_->sam.reset();
+            sam_synced_ = 0;
+        }
     }
     if (sam_synced_ < hist_.size()) {
         sam_holder_->sam.append(hist_.data() + sam_synced_, hist_.size() - sam_synced_);

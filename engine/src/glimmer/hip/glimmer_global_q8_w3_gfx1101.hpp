@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include "../glimmer_quant_dequant.hpp"
 
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
@@ -314,69 +315,13 @@ struct GlimmerCtxOverlapPlan {
 #endif
 };
 
-// --- Portable FP16 Helpers (host verification, exact IEEE-754 half) ---------
+// --- Portable FP16 Helpers (Wave s11p67: delegated to glimmer_quant_dequant.hpp) ---
 inline float fp16_bits_to_f32(uint16_t h) {
-  const uint32_t sign = static_cast<uint32_t>(h & 0x8000U) << 16;
-  uint32_t exp = (h >> 10) & 0x1FU;
-  uint32_t mant = h & 0x03FFU;
-  uint32_t bits = 0;
-  if (exp == 0) {
-    if (mant == 0) {
-      bits = sign;
-    } else {
-      exp = 1;
-      while ((mant & 0x0400U) == 0) {
-        mant <<= 1;
-        --exp;
-      }
-      mant &= 0x03FFU;
-      bits = sign | ((exp + 112U) << 23) | (mant << 13);
-    }
-  } else if (exp == 31) {
-    bits = sign | 0x7F800000U | (mant << 13);
-  } else {
-    bits = sign | ((exp + 112U) << 23) | (mant << 13);
-  }
-  float out = 0.0f;
-  std::memcpy(&out, &bits, sizeof(out));
-  return out;
+  return strata::glimmer::quant::fp16_to_fp32_safe(h);
 }
 
 inline uint16_t f32_to_fp16_bits(float f) {
-  uint32_t x = 0;
-  std::memcpy(&x, &f, sizeof(x));
-  const uint16_t sign = static_cast<uint16_t>((x >> 16) & 0x8000U);
-  int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFU) - 127 + 15;
-  uint32_t mant = x & 0x007FFFFFU;
-  if (exp <= 0) {
-    if (exp < -10) return sign;
-    mant |= 0x00800000U;
-    const uint32_t shift = static_cast<uint32_t>(14 - exp);
-    uint32_t half_mant = mant >> shift;
-    const uint32_t rem = mant & ((1U << shift) - 1U);
-    const uint32_t half = 1U << (shift - 1U);
-    if (rem > half || (rem == half && (half_mant & 1U) != 0)) {
-      ++half_mant;
-    }
-    return static_cast<uint16_t>(sign | half_mant);
-  }
-  if (exp >= 31) {
-    if (((x >> 23) & 0xFFU) == 0xFFU && mant != 0) {
-      return static_cast<uint16_t>(sign | 0x7E00U);
-    }
-    return static_cast<uint16_t>(sign | 0x7C00U);
-  }
-  uint32_t half_mant = mant >> 13;
-  const uint32_t rem = mant & 0x1FFFU;
-  if (rem > 0x1000U || (rem == 0x1000U && (half_mant & 1U) != 0)) {
-    ++half_mant;
-    if (half_mant == 0x0400U) {
-      half_mant = 0;
-      ++exp;
-      if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00U);
-    }
-  }
-  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | half_mant);
+  return strata::glimmer::quant::fp32_to_fp16_safe(f);
 }
 
 // --- Host Q8_0 Pack / Reference / Split-K Parity Simulation -----------------
@@ -690,28 +635,40 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_adaptive_vec4_kernel(
     dot = w3_warp_sum32(dot);
 
     if (isfinite(dot)) {
-      const float new_max = (l_sum == 0.0f) ? dot : fmaxf(m_max, dot);
-      const float a_exp = (m_max - new_max) * kQ8Log2E;
-      const float p_exp = (dot - new_max) * kQ8Log2E;
-      const float alpha = (l_sum == 0.0f || !isfinite(a_exp) || a_exp < -126.9f) ? 0.0f : exp2f(a_exp);
-      const float p = (!isfinite(p_exp) || p_exp < -126.9f) ? 0.0f : exp2f(p_exp);
-      l_sum = l_sum * alpha + p;
-      o0 *= alpha;
-      o1 *= alpha;
-      o2 *= alpha;
-      o3 *= alpha;
-      m_max = new_max;
+      // Wave s11p60: Wave-uniform 1-exp2f online softmax + zero-weight V-cache skip
+      float p = 0.0f;
+      if (l_sum == 0.0f) {
+        m_max = dot;
+        l_sum = 1.0f;
+        p = 1.0f;
+      } else if (dot > m_max) {
+        const float a_exp = (m_max - dot) * kQ8Log2E;
+        const float alpha = (!isfinite(a_exp) || a_exp < -126.9f) ? 0.0f : exp2f(a_exp);
+        l_sum = l_sum * alpha + 1.0f;
+        o0 *= alpha;
+        o1 *= alpha;
+        o2 *= alpha;
+        o3 *= alpha;
+        m_max = dot;
+        p = 1.0f;
+      } else {
+        const float p_exp = (dot - m_max) * kQ8Log2E;
+        p = (!isfinite(p_exp) || p_exp < -126.9f) ? 0.0f : exp2f(p_exp);
+        l_sum += p;
+      }
 
-      const uint8_t* v_ptr = v_cache_q8 + head_off;
-      const float dv_raw = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(v_ptr)[grp]));
-      const float dv = isfinite(dv_raw) ? dv_raw : 0.0f;
-      const float p_dv = p * dv;
-      const uint32_t vw = *reinterpret_cast<const uint32_t*>(v_ptr + 8 + lane * 4);
+      if (p > 0.0f) {
+        const uint8_t* v_ptr = v_cache_q8 + head_off;
+        const float dv_raw = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(v_ptr)[grp]));
+        const float dv = isfinite(dv_raw) ? dv_raw : 0.0f;
+        const float p_dv = p * dv;
+        const uint32_t vw = *reinterpret_cast<const uint32_t*>(v_ptr + 8 + lane * 4);
 
-      o0 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>(vw & 0xFFU)), o0);
-      o1 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((vw >> 8) & 0xFFU)), o1);
-      o2 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((vw >> 16) & 0xFFU)), o2);
-      o3 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((vw >> 24) & 0xFFU)), o3);
+        o0 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>(vw & 0xFFU)), o0);
+        o1 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((vw >> 8) & 0xFFU)), o1);
+        o2 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((vw >> 16) & 0xFFU)), o2);
+        o3 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((vw >> 24) & 0xFFU)), o3);
+      }
     }
   }
 
@@ -719,10 +676,7 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_adaptive_vec4_kernel(
     part_m[ml_idx] = m_max;
     part_l[ml_idx] = l_sum;
   }
-  part_o[po_off + 0] = o0;
-  part_o[po_off + 1] = o1;
-  part_o[po_off + 2] = o2;
-  part_o[po_off + 3] = o3;
+  *reinterpret_cast<float4*>(part_o + po_off) = make_float4(o0, o1, o2, o3);
 }
 
 template <int kSplits>
@@ -736,12 +690,18 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_reduce_w3_kernel(
   const int qh = blockIdx.x;    // 0..31
   const int lane = threadIdx.x; // 0..31
 
+  float pm[kSplits];
+  float pl[kSplits];
   float global_max = -INFINITY;
 #pragma unroll
   for (int s = 0; s < kSplits; ++s) {
     const size_t ml_idx = static_cast<size_t>(s) * 32ULL + static_cast<size_t>(qh);
-    if (part_l[ml_idx] > 0.0f && std::isfinite(part_m[ml_idx])) {
-      global_max = fmaxf(global_max, part_m[ml_idx]);
+    const float l = part_l[ml_idx];
+    const float m = part_m[ml_idx];
+    pl[s] = l;
+    pm[s] = m;
+    if (l > 0.0f && std::isfinite(part_m[ml_idx])) {
+      global_max = fmaxf(global_max, m);
     }
   }
 
@@ -749,16 +709,19 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_reduce_w3_kernel(
   float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 #pragma unroll
   for (int s = 0; s < kSplits; ++s) {
-    const size_t ml_idx = static_cast<size_t>(s) * 32ULL + static_cast<size_t>(qh);
-    const float l = part_l[ml_idx];
-    if (!(l > 0.0f) || !std::isfinite(part_m[ml_idx])) continue;
-    const float w_exp = (part_m[ml_idx] - global_max) * kQ8Log2E; const float w = (isfinite(w_exp) && w_exp > -126.9f) ? exp2f(w_exp) : 0.0f;
+    const float l = pl[s];
+    const float m = pm[s];
+    if (!(l > 0.0f) || !std::isfinite(m)) continue;
+    const float w_exp = (m - global_max) * kQ8Log2E;
+    const float w = (isfinite(w_exp) && w_exp > -126.9f) ? exp2f(w_exp) : 0.0f;
     global_l += l * w;
+    const size_t ml_idx = static_cast<size_t>(s) * 32ULL + static_cast<size_t>(qh);
     const size_t po_off = ml_idx * 128ULL + static_cast<size_t>(lane * 4);
-    o0 = fmaf(part_o[po_off + 0], w, o0);
-    o1 = fmaf(part_o[po_off + 1], w, o1);
-    o2 = fmaf(part_o[po_off + 2], w, o2);
-    o3 = fmaf(part_o[po_off + 3], w, o3);
+    const float4 po = *reinterpret_cast<const float4*>(part_o + po_off);
+    o0 = fmaf(po.x, w, o0);
+    o1 = fmaf(po.y, w, o1);
+    o2 = fmaf(po.z, w, o2);
+    o3 = fmaf(po.w, w, o3);
   }
 
   const float inv_l = (global_l > 0.0f && std::isfinite(global_l)) ? (1.0f / global_l) : 0.0f;

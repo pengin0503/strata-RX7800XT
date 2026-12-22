@@ -14,6 +14,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#if __has_include("strata/core/external_wave2_adapt.hpp")
+#include "strata/core/external_wave2_adapt.hpp"
+#define STRATA_DFLASH2_AW_HAS_EXT_WAVE2 1
+#else
+#define STRATA_DFLASH2_AW_HAS_EXT_WAVE2 0
+#endif
 
 namespace strata::glimmer::adaptive_width {
 
@@ -50,6 +56,23 @@ class AdaptiveDraftWidthController {
     const int safe_max = std::max(0, max_block_size);
     if (!cfg_.enabled || safe_max < kWidthFull) return safe_max;
     return current_width_;
+  }
+  [[nodiscard]] int current_width_bounded(int max_block_size, uint32_t total_batch_size,
+                                          uint32_t chunk_size = 0U, uint32_t kv_page_size = 0U) const noexcept {
+    int w = current_width(max_block_size);
+#if STRATA_DFLASH2_AW_HAS_EXT_WAVE2
+    // Never cap single-request DFlash-2 width (15/16) down to batch schedule (3).
+    if (total_batch_size > 1U) {
+      w = std::min<int>(w, static_cast<int>(strata::core::ext_wave2::batch_keyed_draft_len(total_batch_size)));
+    }
+    if (kv_page_size > 0U && chunk_size > 0U) {
+      const uint32_t fit = strata::core::ext_wave2::fit_draft_tokens_in_page(chunk_size, kv_page_size);
+      if (fit > 0U) w = std::min<int>(w, static_cast<int>(fit));
+    }
+#else
+    (void)total_batch_size; (void)chunk_size; (void)kv_page_size;
+#endif
+    return w;
   }
   [[nodiscard]] float ema_accept_len() const noexcept { return ema_accept_len_; }
   [[nodiscard]] uint64_t round_count() const noexcept { return rounds_; }

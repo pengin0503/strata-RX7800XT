@@ -21,6 +21,30 @@ void launch_embd_q4k(
     int H,
     hipStream_t stream);
 
+// Wave s11p62: GPU-resident BF16 token_embd lookup (vectorized uint4 fast path).
+void launch_embd_bf16(
+    const uint16_t* d_tok_embd_bf16,
+    int32_t token_id,
+    float* d_out,
+    int H,
+    hipStream_t stream);
+
+// Wave s11p63: GPU-resident Q6_K (qtype == 14U, 210 B / 256 elems) token_embd lookup.
+void launch_embd_q6k(
+    const uint8_t* d_tok_embd_q6k,
+    int32_t token_id,
+    float* d_out,
+    int H,
+    hipStream_t stream);
+
+// Wave s11p63: GPU-resident Q8_0 (qtype == 8U, 34 B / 32 elems) token_embd lookup.
+void launch_embd_q8_0(
+    const uint8_t* d_tok_embd_q8_0,
+    int32_t token_id,
+    float* d_out,
+    int H,
+    hipStream_t stream);
+
 void launch_lora_embd_f32(
     const float* d_lora_a,   // [rank, V] or [V, rank] — GGUF dims (1, V) -> contiguous V floats per rank
     const float* d_lora_b,   // [H, rank] — GGUF dims (1, H) -> contiguous H floats per rank
@@ -280,6 +304,30 @@ struct StepStateDev {
 
 void launch_embd_q4k_indirect(
     const uint8_t* d_tok_embd_q4k,
+    const StepStateDev* d_state,
+    float* d_out,
+    int H,
+    hipStream_t stream);
+
+// Wave s11p62: Capture-safe indirect BF16 token_embd lookup for HIP-Graph decode.
+void launch_embd_bf16_indirect(
+    const uint16_t* d_tok_embd_bf16,
+    const StepStateDev* d_state,
+    float* d_out,
+    int H,
+    hipStream_t stream);
+
+// Wave s11p63: Capture-safe indirect Q6_K token_embd lookup for HIP-Graph decode.
+void launch_embd_q6k_indirect(
+    const uint8_t* d_tok_embd_q6k,
+    const StepStateDev* d_state,
+    float* d_out,
+    int H,
+    hipStream_t stream);
+
+// Wave s11p63: Capture-safe indirect Q8_0 token_embd lookup for HIP-Graph decode.
+void launch_embd_q8_0_indirect(
+    const uint8_t* d_tok_embd_q8_0,
     const StepStateDev* d_state,
     float* d_out,
     int H,

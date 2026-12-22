@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include "strata/core/sota_common_primitives.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -26,8 +27,18 @@
 
 #include <set>
 #include <vector>
+#include "strata/core/external_runtime_sched_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave4_adapt.hpp"
 
 namespace strata::common {
+
+// Wave s11p75 (Wave 4 Track 6): RX 7800 XT gfx1101 resonance guard & Zen 5 VPDPBUSD-only helpers.
+static_assert(::strata::gfx1101::ext_wave4::kZen5HasVpdpbusd &&
+                  !::strata::gfx1101::ext_wave4::kZen5HasVpdpbssd,
+              "Zen 5 target supports VPDPBUSD only (NO VPDPBSSD)");
+using ::strata::gfx1101::ext_wave4::rdna3_guard_grid_n;
+using ::strata::gfx1101::ext_wave4::vpdpbusd_clamp_s8_for_sign;
+using ::strata::gfx1101::ext_wave4::vpdpbusd_epilogue_zp;
 
 // ============================================================================
 // 1. Opt-in default-OFF environment guards
@@ -42,8 +53,8 @@ inline constexpr const char* kEnvMiniCpm5DualStream    = "STRATA_MINICPM5_DUAL_S
 
 namespace zen5_detail {
 
-inline constexpr uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
-    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+inline std::uint64_t sat_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
+  return ::strata::core::sota_common::saturating_add_u64(a, b);
 }
 
 inline constexpr uint64_t sat_mul_u64(uint64_t a, uint64_t b) noexcept {
@@ -278,7 +289,7 @@ struct PlatformMemoryCaps {
     TargetPlatform platform = TargetPlatform::LinuxRocm102;
     uint64_t vram_total_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;   // RX 7800 XT 16 GiB
     uint64_t vram_budget_bytes = 15892ULL * 1024ULL * 1024ULL;         // ~15.5 GiB usable on ROCm 10.2
-    uint64_t host_ram_budget_bytes = 48ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t host_ram_budget_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL; // Ryzen 7 9700X 32 GiB DDR5, 0-SSD (swap=0)
     uint64_t swap_used_bytes = 0;                                      // Enforced == 0
     double pcie_bw_gbps = 24.0;
     double cpu_mem_bw_gbps = 75.0;
@@ -291,7 +302,7 @@ inline constexpr PlatformMemoryCaps make_platform_caps(TargetPlatform platform) 
     constexpr uint64_t kGiB = 1024ULL * kMiB;
     return (platform == TargetPlatform::Win11Wddm)
         ? PlatformMemoryCaps{TargetPlatform::Win11Wddm,    16ULL * kGiB, 13824ULL * kMiB, 28ULL * kGiB, 0ULL, 20.0, 70.0, 45.0, 18.0}
-        : PlatformMemoryCaps{TargetPlatform::LinuxRocm102, 16ULL * kGiB, 15155ULL * kMiB, 48ULL * kGiB, 0ULL, 24.0, 78.0, 12.0,  4.0};
+        : PlatformMemoryCaps{TargetPlatform::LinuxRocm102, 16ULL * kGiB, 15155ULL * kMiB, 32ULL * kGiB, 0ULL, 24.0, 78.0, 12.0,  4.0};
 }
 
 // Reference model geometry presets (all within kMaxHiddenDim = 4096, kMaxTopK = 16)
@@ -813,6 +824,12 @@ public:
 
         uint32_t cold_count = 0;
         for (uint32_t k = 0; k < slot.top_k; ++k) {
+            const int32_t eid = slot.expert_ids[k];
+            if (eid >= 0 && strata::core::ext_sched::should_skip_cpu_expert(
+                    gpu_experts_mask_, static_cast<uint32_t>(eid))) {
+                slot.is_cold_expert[k] = 0u;
+                continue;
+            }
             cold_count += (slot.is_cold_expert[k] != 0) ? 1u : 0u;
         }
         const uint32_t hot_count = slot.top_k - cold_count;
@@ -864,6 +881,7 @@ public:
 
 private:
     ColdWorkerPoolHarness* cold_pool_ = nullptr;
+    uint64_t gpu_experts_mask_ = 0ULL;
     Zen5EnvGuards env_{};
     DualStreamDispatchStats stats_{};
 };

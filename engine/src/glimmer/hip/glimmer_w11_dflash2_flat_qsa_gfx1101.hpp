@@ -33,6 +33,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <cstdlib>
 #include <cstring>
 #include <span>
@@ -329,6 +330,10 @@ class DFlash2MultiSlotBatcher {
 
     for (std::size_t s = 0ULL; s < active_n; ++s) {
       const auto& req = requests[s];
+      if (block.hidden_dim == 0ULL || req.hidden_dim != block.hidden_dim) {
+        block.rejected_request_count += 1U;
+        continue;
+      }
       active_flags[s] = 1U;
       block.request_ids[s] = req.request_id;
 
@@ -562,7 +567,7 @@ class ContiguousFlatFlashView {
     }
     const uint32_t page_idx = token_idx / page_size_tokens;
     const uint32_t page_off = token_idx % page_size_tokens;
-    if (page_idx >= page_bases.size()) {
+    if (page_idx >= page_bases.size() || page_bases[page_idx] == 0ULL) {
       return 0ULL;
     }
     const uint64_t stride =
@@ -655,7 +660,7 @@ class SharedQsaPageLookup {
       const uint64_t phys_offset =
           static_cast<uint64_t>(page_id) * page_size_bytes_ + in_page_byte_offset;
 
-      out.valid = (flags & kPageFlagValid) != 0U;
+      out.valid = ((flags & kPageFlagValid) != 0U) && (k_pool_base_ != 0ULL) && (v_pool_base_ != 0ULL);
       out.page_id = page_id;
       out.slot_id = slot_id;
       out.flags = flags;
@@ -674,7 +679,7 @@ class SharedQsaPageLookup {
       const uint32_t v_page_id = unpack_page_id(v_entry);
       const uint32_t flags = unpack_page_flags(k_entry);
 
-      out.valid = (flags & kPageFlagValid) != 0U;
+      out.valid = ((flags & kPageFlagValid) != 0U) && (k_pool_base_ != 0ULL) && (v_pool_base_ != 0ULL);
       out.page_id = k_page_id;
       out.slot_id = unpack_slot_id(k_entry);
       out.flags = flags;

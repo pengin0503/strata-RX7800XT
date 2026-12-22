@@ -1650,9 +1650,9 @@ class GlimmerE2EGpuRunner {
     auto af = [](auto*& p, size_t n) -> bool { return hipMalloc(&p, n * sizeof(*p)) == hipSuccess; };
     if (!af(df2_.d_toks, M) || !af(df2_.d_h, M * H) || !af(df2_.d_norm, M * H) ||
         !af(df2_.d_norm_f16, M * H) || !af(df2_.d_dyn, M * 1664ULL) || !af(df2_.d_conv_f16, M * H) ||
-        !af(df2_.d_q, M * 4096ULL) || !af(df2_.d_k, 64ULL * 1024ULL) || !af(df2_.d_v, 64ULL * 1024ULL) ||
+        !af(df2_.d_q, M * 4096ULL) || !af(df2_.d_k, 512ULL * 1024ULL) || !af(df2_.d_v, 512ULL * 1024ULL) ||
         !af(df2_.d_attn_f16, M * 4096ULL) || !af(df2_.d_proj, M * H) || !af(df2_.d_ffn_f16, M * I) ||
-        !af(df2_.d_g_f32, 64ULL * H) || !af(df2_.d_g_f16, 64ULL * H) ||
+        !af(df2_.d_g_f32, 512ULL * H) || !af(df2_.d_g_f16, 512ULL * H) ||
         !af(df2_.d_logits, (M - 1ULL) * V) || !af(df2_.d_sel_gate, (M - 1ULL) * 256ULL) ||
         !af(df2_.d_part_v, (M - 1ULL) * 64ULL * 16ULL) || !af(df2_.d_part_i, (M - 1ULL) * 64ULL * 16ULL) ||
         !af(df2_.d_top16_v, (M - 1ULL) * 16ULL) || !af(df2_.d_top16_i, (M - 1ULL) * 16ULL)) {
@@ -3256,42 +3256,77 @@ class GlimmerE2EGpuRunner {
       const size_t rb = strata::glimmer::mckp::row_bytes(type, static_cast<size_t>(sm.K));
       if (rb == 0) continue;
       const int n_test = std::min(sm.N, 16);
-      const int M = 16;
       const int K = sm.K;
       std::vector<uint8_t> hw(rb * static_cast<size_t>(n_test));
       (void)hipMemcpy(hw.data(), sm.d, hw.size(), hipMemcpyDeviceToHost);
-      std::vector<uint16_t> xh(static_cast<size_t>(M) * static_cast<size_t>(K));
-      std::vector<float> xf(xh.size());
-      for (int m = 0; m < M; ++m)
-        for (int k = 0; k < K; ++k) {
-          const float v = std::sin(0.013f * static_cast<float>((k + 1) * (m + 2))) * 0.5f;
-          const uint16_t bits = strata::glimmer::quant::fp32_to_fp16_safe(v);
-          xh[static_cast<size_t>(m) * K + k] = bits;
-          xf[static_cast<size_t>(m) * K + k] = strata::glimmer::quant::fp16_to_fp32_safe(bits);
+      for (int M : {2, 16, 19, 40, 65}) {
+        std::vector<uint16_t> xh(static_cast<size_t>(M) * static_cast<size_t>(K));
+        std::vector<float> xf(xh.size());
+        for (int m = 0; m < M; ++m)
+          for (int k = 0; k < K; ++k) {
+            const float v = std::sin(0.013f * static_cast<float>((k + 1) * (m + 2))) * 0.5f;
+            const uint16_t bits = strata::glimmer::quant::fp32_to_fp16_safe(v);
+            xh[static_cast<size_t>(m) * K + k] = bits;
+            xf[static_cast<size_t>(m) * K + k] = strata::glimmer::quant::fp16_to_fp32_safe(bits);
+          }
+        uint16_t* dx = nullptr; float* dy = nullptr;
+        if (hipMalloc(&dx, xh.size() * 2) != hipSuccess ||
+            hipMalloc(&dy, static_cast<size_t>(M) * n_test * 4) != hipSuccess) {
+          continue;
         }
-      uint16_t* dx = nullptr; float* dy = nullptr;
-      if (hipMalloc(&dx, xh.size() * 2) != hipSuccess || hipMalloc(&dy, static_cast<size_t>(M) * n_test * 4) != hipSuccess) continue;
-      (void)hipMemcpy(dx, xh.data(), xh.size() * 2, hipMemcpyHostToDevice);
-      const bool ok = df2_hip::launch_gsq_rco_gemm_f16_wave32(
-          qt, sm.d, dx, dy, M, n_test, K, stream_);
-      (void)hipStreamSynchronize(stream_);
-      std::vector<float> gy(static_cast<size_t>(M) * n_test, 0.0f);
-      (void)hipMemcpy(gy.data(), dy, gy.size() * 4, hipMemcpyDeviceToHost);
-      double max_err = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
-      for (int r = 0; r < n_test; ++r) {
-        for (int m = 0; m < M; ++m) {
-          float ref = 0.0f;
-          (void)strata::glimmer::quant::vec_dot_quant_f32(
-              type, hw.data() + static_cast<size_t>(r) * rb, rb,
-              xf.data() + static_cast<size_t>(m) * K, static_cast<size_t>(K), ref);
-          const float g = gy[static_cast<size_t>(m) * n_test + r];
-          max_err = std::max(max_err, std::abs(static_cast<double>(ref) - g));
-          dot += static_cast<double>(ref) * g; na += static_cast<double>(ref) * ref; nb += static_cast<double>(g) * g;
+        (void)hipMemcpy(dx, xh.data(), xh.size() * 2, hipMemcpyHostToDevice);
+        const bool ok = df2_hip::launch_gsq_rco_gemm_f16_wave32(
+            qt, sm.d, dx, dy, M, n_test, K, stream_);
+        (void)hipStreamSynchronize(stream_);
+        std::vector<float> gy(static_cast<size_t>(M) * n_test, 0.0f);
+        (void)hipMemcpy(gy.data(), dy, gy.size() * 4, hipMemcpyDeviceToHost);
+        double max_err = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        for (int r = 0; r < n_test; ++r) {
+          for (int m = 0; m < M; ++m) {
+            float ref = 0.0f;
+            (void)strata::glimmer::quant::vec_dot_quant_f32(
+                type, hw.data() + static_cast<size_t>(r) * rb, rb,
+                xf.data() + static_cast<size_t>(m) * K, static_cast<size_t>(K), ref);
+            const float g = gy[static_cast<size_t>(m) * n_test + r];
+            max_err = std::max(max_err, std::abs(static_cast<double>(ref) - g));
+            dot += static_cast<double>(ref) * g; na += static_cast<double>(ref) * ref; nb += static_cast<double>(g) * g;
+          }
         }
+        const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+        std::printf("[GSQWMMA] type=%d M=%d ok=%d max_err=%.3e cos=%.8f\n",
+                    qt, M, ok ? 1 : 0, max_err, cos);
+        if (M == 16) {
+          float* dxf = nullptr; float* dys = nullptr;
+          if (hipMalloc(&dxf, xf.size() * 4) == hipSuccess &&
+              hipMalloc(&dys, static_cast<size_t>(M) * n_test * 4) == hipSuccess) {
+            (void)hipMemcpy(dxf, xf.data(), xf.size() * 4, hipMemcpyHostToDevice);
+            const bool oks = df2_hip::launch_gsq_rco_gemm_wave32(
+                qt, sm.d, dxf, dys, M, n_test, K, stream_);
+            (void)hipStreamSynchronize(stream_);
+            std::vector<float> gys(static_cast<size_t>(M) * n_test, 0.0f);
+            (void)hipMemcpy(gys.data(), dys, gys.size() * 4, hipMemcpyDeviceToHost);
+            double smax = 0.0, sdot = 0.0, sna = 0.0, snb = 0.0, wmax = 0.0;
+            for (int r = 0; r < n_test; ++r) {
+              for (int m = 0; m < M; ++m) {
+                float ref = 0.0f;
+                (void)strata::glimmer::quant::vec_dot_quant_f32(
+                    type, hw.data() + static_cast<size_t>(r) * rb, rb,
+                    xf.data() + static_cast<size_t>(m) * K, static_cast<size_t>(K), ref);
+                const float gs = gys[static_cast<size_t>(m) * n_test + r];
+                const float gw = gy[static_cast<size_t>(m) * n_test + r];
+                smax = std::max(smax, std::abs(static_cast<double>(ref) - gs));
+                wmax = std::max(wmax, std::abs(static_cast<double>(gs) - gw));
+                sdot += static_cast<double>(ref) * gs; sna += static_cast<double>(ref) * ref; snb += static_cast<double>(gs) * gs;
+              }
+            }
+            const double scos = (sna > 0 && snb > 0) ? sdot / std::sqrt(sna * snb) : 0.0;
+            std::printf("[GSQSCALAR] type=%d ok=%d max_err=%.3e cos=%.8f wmma_vs_scalar_max=%.3e\n",
+                        qt, oks ? 1 : 0, smax, scos, wmax);
+            (void)hipFree(dxf); (void)hipFree(dys);
+          }
+        }
+        (void)hipFree(dx); (void)hipFree(dy);
       }
-      const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
-      std::printf("[GSQWMMA] type=%d ok=%d max_err=%.3e cos=%.8f\n", qt, ok ? 1 : 0, max_err, cos);
-      (void)hipFree(dx); (void)hipFree(dy);
     }
   }
 

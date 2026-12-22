@@ -85,8 +85,19 @@ IQ2_S=48, IQ2_XXS=19, IQ1_M=13, IQ1_S=11, IQ4_XS=9 (lm_head 含む), Q2_0=8, Q4_
 - `MTILE=1`（verify / LM-head `M<=16`）で X 断片を 16x264 の共有メモリへ 1 回ステージし、
   4 warps 共有でグローバル A 再読込（従来 8 重）を廃止。`M=19` prefill（`MTILE=2`）は direct-A のまま。
 - 大型 LUT 型（IQ2_S/IQ1_S/IQ1_M）は `WARPS=8` ブロックで共有メモリ当たりの occupancy を改善。
-- 10 型すべて実モデル重みで CPU 参照照合 PASS（FP16 WMMA 誤差 `max_err 1.5e-5..3.3e-4`, `cos >= 0.99999985`）。
-  固定プロンプト 64 tok の token IDs は scalar 混合経路と完全一致、出力も正常。
+- 10 型すべて実モデル重みで CPU FP32 参照照合 PASS（WMMA: M=2/16/19/40/65 の 50/50、`max_err 9.1e-6..3.5e-4`, `cos >= 0.99999978`。
+  scalar GPU 混合 GEMM も `max_err <= 1.6e-7`, `cos = 1.00000000` で CPU 参照と一致）。M=65 は `grid.y=2`（MTILE=4）も検証。
+- 実モデル全体の greedy 出力は scalar f32 混合経路と token 5 付近で分岐する（WMMA 経路は活性化 X を FP16 化するため、
+  FP16 WMMA を使う均一 IQ3_XXS カーネルと同種の数値差。単一 GEMM の忠実度は上記の通り）。出力文は正常・一貫。
+- 既存バグ修正（DFlash-2 prefill tap commit）: `df2_.d_g_f32/d_g_f16`（64×H）と `d_k/d_v`（64×1024）が
+  prefill チャンク >64 トークンであふれ、M>64 の長文プロンプトがハング/出力破損していた（均一モデルでも再現）。
+  512 行分（約 +25 MiB）へ拡張し、86 tok と 653 tok のデフォルトチャンク実行が両モデルで正常終了。
+  長文 prefill（デフォルトチャンク）: GSQ-RCO 319 tok 838 ms (381 tok/s), 653 tok 1895 ms (345 tok/s), 521 tok 1533 ms (340 tok/s)。
+  均一 IQ3_XXS: 319 tok 570 ms (560 tok/s), 653 tok 1285 ms (508 tok/s), 521 tok 971 ms (536 tok/s)。
+- Needle 簡易確認（`tools/rx7800xt_glimmer_i8_quality_gate.py` の 3 プロンプトを raw prompt / `--max-tokens 24` / `--ctx 4096`）:
+  GSQ-RCO-WMMA **2/3 PASS**（early/middle 成功、late は反復文になる）、均一 IQ3_XXS **1/3 PASS**（early のみ）。
+  公式の Needle 3/3 ゲートは未達（チャットテンプレート/トークン長/公式スイートでの再評価が必要）。
+  KLD は FP16 WMMA を基準にした比較が必要（scalar f32 経路は FP16 活性化差で基準にならない）。
 
 ### 実測（RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2, `/proc/swaps` empty）
 | 条件 | Prefill 19 tok | verify ms/r | draft ms/r | round ms/r | avg_accept | tok/s |

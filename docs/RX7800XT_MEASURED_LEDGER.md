@@ -12,7 +12,9 @@
 
 - **Full Report:** [docs/research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md](research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md)（Section 4）
 - **実装:** 混合10型の M-batched FP16 WMMA GEMM + f16 launcher（`glimmer_gsq_rco_mixed_gfx1101.hpp`, `glimmer_dflash2_gfx1101.{hpp,hip}`, `glimmer_e2e_runner.cpp`, `STRATA_GLIMMER_GSQ_NO_WMMA` で A/B）。均一カーネルと同じ `lane16/is_hi` + `shfl_xor16`、共有 LUT（IQ3_S は事前 half2 `uint2`）、wide load + HW fp16 変換、IQ4_XS half2 + shared half LUT、`MTILE=1` の X 断片 16x264 LDS ステージ（4 warps 共有）、IQ2_S/IQ1_S/IQ1_M は 8-warp ブロック。
-- **正当性:** 10 型 WMMA selftest 10/10 PASS（max_err 1.5e-5..3.3e-4, cos>=0.99999985）、64 tok token IDs は scalar 混合経路と一致。
+- **正当性:** 10 型 WMMA selftest M=2/16/19/40/65 の 50/50 PASS（WMMA max_err 9.1e-6..3.5e-4, cos>=0.99999978）; scalar GPU 混合 GEMM も CPU FP32 参照に max_err<=1.6e-7 で一致（計 60/60 checks）。実モデル greedy 出力は scalar f32 混合経路と token 5 付近で分岐（FP16 活性化 X のため。均一 IQ3_XXS の FP16 WMMA と同種の数値差）。
+- **既存バグ修正:** DFlash-2 prefill tap commit バッファを 64→512 行へ拡張（`d_g_f32/d_g_f16` 512*H, `d_k/d_v` 512*1024, 約+25 MiB）。M>64 prefill で均一モデルもハング/破損していたのを修正。長文 prefill デフォルトチャンク: GSQ-RCO 319 tok 838ms (381 tok/s), 653 tok 1895ms (345 tok/s); 均一 653 tok 1285ms (508 tok/s)。
+- **Needle 簡易 (raw prompt, max-tokens 24, ctx 4096):** GSQ-RCO-WMMA 2/3 PASS (early/middle), 均一 IQ3_XXS 1/3 PASS (early のみ)。公式 Needle 3/3 は未達・要再評価（チャットテンプレート/トークン長）。
 - **実測 GSQ-RCO:** prefill 19 tok **810 → 96.1 ms (197.7 tok/s)**。65 tok 64 tok Decode **verify 722 → 57.24 ms/r**, draft 7.25, round 64.50, avg_accept 3.94, **1.37 → 61.05 tok/s**。128 tok: prefill 96.6 ms, verify 58.12 ms/r, round 65.50, avg_accept 5.77, **88.14 tok/s**。
 - **均一同条件（IQ3_XXS + DFlash INT4 Q4_K）:** 64 tok prefill 74.5 ms (255.2 tok/s), verify 48.81, draft 6.83, round 55.64, acc 3.32, 59.59 tok/s。128 tok prefill 73.2 ms, verify 49.24, draft 6.90, round 56.14, acc 5.08, 90.49 tok/s。GSQ は 128 tok で -2.6%（verify は 58.1 vs 49.2 だが高 acceptance/少 rounds でほぼ相殺）。出力内容は量子化差あり、KLD/Needle 未実施。
 - **型別 verify 内訳:** IQ3_S 10.54ms (227 GB/s, 均一 226 GB/s 相当), IQ2_S 8.71, IQ4_XS 5.65, Q3_K 4.23, Q2_K 2.99, IQ2_XS 2.79, IQ2_XXS 1.93, IQ1_M 1.50, IQ1_S 1.34, Q2_0 1.03 ms。

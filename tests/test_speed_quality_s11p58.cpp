@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 //
 // Wave s11p58 Host Verification Suite (C++20, -Wall -Wextra -Werror, ASan+UBSan):
-//   1. gsq_rco_mixed_dispatch_spec() for all 8 GSQ-RCO Wave32 types + non-Wave32 types
+//   1. gsq_rco_mixed_dispatch_spec() for all 10 GSQ-RCO Wave32 types + non-Wave32 types
 //   2. dequant_lmhead_row_dot_f32_host() & lmhead_quant_fused_softcap_argmax_w3_host()
 //      for Q4_K, IQ4_XS, IQ3_S, Q3_K (including softcap tie-breaking & invalid dim guards)
 //   3. StreamingLoadPlan CPU-resident token_embd VRAM=0 & 128B alignment integrity
@@ -45,7 +45,7 @@ void test_gsq_rco_dispatch_specs() {
     uint16_t bb;
     uint16_t qk;
   };
-  const std::array<Expected, 8> kWave32Types{{
+  const std::array<Expected, 10> kWave32Types{{
       {T::kQ2_0, 18U, 64U},
       {T::kQ2_K, 84U, 256U},
       {T::kIQ2_XXS, 66U, 256U},
@@ -54,6 +54,8 @@ void test_gsq_rco_dispatch_specs() {
       {T::kIQ1_S, 50U, 256U},
       {T::kIQ1_M, 56U, 256U},
       {T::kIQ4_XS, 136U, 256U},
+      {T::kIQ3_S, 110U, 256U},
+      {T::kQ3_K, 110U, 256U},
   }};
   for (const auto& e : kWave32Types) {
     const auto spec = gsq_rco_mixed_dispatch_spec(e.type);

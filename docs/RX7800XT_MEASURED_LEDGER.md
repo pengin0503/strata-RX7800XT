@@ -8,6 +8,14 @@
 
 ---
 
+### Session 11 Part 8b (2026-12-22) — P59 回帰修正 + GSQ-RCO IQ3_XXS E2E 対応（混在10型カーネル検証, IQ1 grid修正, BF16 CPU embd, drafter LM-head型dispatch）
+
+- **Full Report:** [docs/research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md](research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md)
+- **P59 fixes (`521403b96`):** `launch_qknorm_rope_kvstore_batched` の null-cache ガードで drafter の Q/K norm+RoPE がスキップされ acceptance 5.08→1.12 に低下していた。両方 nullptr を許可し復旧。uniform 128 tok: default `verify=49.14 ms/r, draft=6.91, acc=5.08, 90.65 tok/s`; i8 opt-in `verify=45.86, acc=5.08, 96.39 tok/s`。ビルド修正（`.qtype`, `__threadfence`, 64-bit shfl mask, forward decl, host verify_w2 helper, epoch初回）も同時に実施。
+- **GSQ-RCO IQ3_XXS:** `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF` 12.63 GB を取得。IQ3_S(65)/Q3_K(30) 未実装のため Wave32 GEMV/GEMM を追加、`iq1s_grid_gpu` のバイト内 low/high ニブル交互配置バグ（IQ1_S/IQ1_M）を修正。実モデル重みで 10 型すべて CPU 参照一致（max err ≤1.5e-7, cos=1.0）。BF16 `token_embd` の自動 CPU 常駐 + batched/drafter CPU embedding + drafter LM-head の IQ4_XS dispatch + `forward_batched`/`forward_token` 混合経路の type dispatch を追加。
+- **GSQ-RCO measured:** weights 9465.2 MiB, free 4546/16368 MiB。出力は正常。prefill 19 tok **810 ms (23.4 tok/s)**、32 tok free-run **15.8 tok/s**、DFlash verify **722 ms/r (15x uniform)**, draft 7.5 ms/r, acc 1.00 → **1.37 tok/s**。ボトルネックは混合 10 型の scalar M=16 GEMM（重みを16回再読込）。次は M-batched shared-weight WMMA/DP4A カーネル。
+- **Gates:** self-test 20/20, glimmer_test_suite 130/130, --verify-gpu-cpu 8/8 (uniform), ci_hardware_free_all --quick 12 PASS / 0 FAIL / 2 SKIPPED, SWAP = (0, 0).
+
 ## 1. Confirmed Mainline Baseline (`rx7800xt-opt`, Wave 21–24)
 
 Measured on Qwen4-35B-A3B (`UD-IQ3_S`, `--mtp mtp-rt-q4 --spec 3 --kv int8 --prefill 8192`, frequency expert profile, **`GPU_MAX_HW_QUEUES` UNSET**):

@@ -1,5 +1,15 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## Session 11 Part 8b Update (2026-12-22 — P59 回帰修正 + GSQ-RCO IQ3_XXS E2E)
+
+> Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2, fixed prompt, `--ctx 4096 --temp 0`, `SWAP = (0, 0)`.
+
+- **Report:** [docs/research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md](research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md)
+- **P59 regression fixed (`521403b96`):** `launch_qknorm_rope_kvstore_batched` null-cache guard skipped drafter norm+RoPE (acceptance 1.12). Allowed both-null caches. Uniform default 128 tok `verify 49.14 ms/r, acc 5.08, 90.65 tok/s`; i8 opt-in `verify 45.86, acc 5.08, 96.39 tok/s`.
+- **GSQ-RCO IQ3_XXS enabled:** `IQ3_S`/`Q3_K` GEMV+GEMM added to mixed header; `iq1s_grid_gpu` nibble-order bug fixed (IQ1_S/IQ1_M); all 10 mixed types GPU vs CPU max err ≤1.5e-7. BF16 token_embd auto CPU-resident + batch/drafter CPU embedding; drafter LM-head dispatch by target `output.weight` type (IQ4_XS); mixed dispatch for w_o/FFN in `forward_batched` and `forward_token`.
+- **Current GSQ-RCO speed (unoptimized):** prefill 19 tok 810 ms (23.4 tok/s), 32 tok free-run 15.8 tok/s, DFlash verify 722 ms/r (draft 7.5), acc 1.00 → 1.37 tok/s. VRAM weights 9465 MiB, free 4546/16368.
+- **Next:** (1) M-batched shared-weight WMMA/DP4A kernels for the 10 mixed types (dominant 722 ms verify; scalar per-token GEMM rereads weights 16x); (2) reuse existing `glimmer_mckp_q3k_iq3s_gfx1101.hip` Q3_K/IQ3_S WMMA; (3) enable HIP Graph for mixed model after validation; (4) full KLD/Needle 3/3 gate for GSQ-RCO vs uniform IQ3_XXS.
+
 ## Session 11 Part 8 Update (2026-12-21 — DPP Reduction Fix + FP16 A-Swap + Opt-in int8-WMMA IQ3 Verify)
 
 > Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2, Muse Glimmer 1.5-30B IQ3_XXS + DFlash-2 INT4 Q4_K, fixed prompt (`Write a C++20 function...`), `--ctx 4096 --temp 0`, `SWAP = (0, 0)`.

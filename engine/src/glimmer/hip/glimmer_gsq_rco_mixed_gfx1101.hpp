@@ -175,6 +175,8 @@ struct GsqRcoDispatchSpec {
     case mckp::GgmlType::kIQ1_S:   return {type,  50U, 256U, true, 0U};
     case mckp::GgmlType::kIQ1_M:   return {type,  56U, 256U, true, 0U};
     case mckp::GgmlType::kIQ4_XS:  return {type, 136U, 256U, true, 0U};
+    case mckp::GgmlType::kIQ3_S:   return {type, 110U, 256U, true, 0U};
+    case mckp::GgmlType::kQ3_K:    return {type, 110U, 256U, true, 0U};
     default: {
       const auto s = mckp::quant_spec(type);
       return {type, static_cast<uint16_t>(s.block_bytes), static_cast<uint16_t>(s.qk), false, 0U};
@@ -586,9 +588,11 @@ __device__ __forceinline__ void gsq_rco_gemv_iq1_s_wave32_impl(
         const float* xl = xb + ib * 32 + l * 8;
         float gsum = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          const int gv = static_cast<int>((g32 >> (4 * j)) & 0x0FU) - 1;
-          gsum += (static_cast<float>(gv) + delta) * xl[j];
+        for (int j = 0; j < 4; ++j) {
+          const int gv_lo = static_cast<int>((g32 >> (8 * j)) & 0x0FU) - 1;
+          const int gv_hi = static_cast<int>((g32 >> (8 * j + 4)) & 0x0FU) - 1;
+          gsum += (static_cast<float>(gv_lo) + delta) * xl[j];
+          gsum += (static_cast<float>(gv_hi) + delta) * xl[j + 4];
         }
         bsum += dl * gsum;
       }
@@ -656,9 +660,11 @@ __device__ __forceinline__ void gsq_rco_gemv_iq1_m_wave32_impl(
         const float* xl = xb + ib * 32 + l * 8;
         float gsum = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          const int gv = static_cast<int>((g32 >> (4 * j)) & 0x0FU) - 1;
-          gsum += (static_cast<float>(gv) + delta[l]) * xl[j];
+        for (int j = 0; j < 4; ++j) {
+          const int gv_lo = static_cast<int>((g32 >> (8 * j)) & 0x0FU) - 1;
+          const int gv_hi = static_cast<int>((g32 >> (8 * j + 4)) & 0x0FU) - 1;
+          gsum += (static_cast<float>(gv_lo) + delta[l]) * xl[j];
+          gsum += (static_cast<float>(gv_hi) + delta[l]) * xl[j + 4];
         }
         bsum += ((l < 2) ? dl1 : dl2) * gsum;
       }
@@ -716,6 +722,135 @@ __device__ __forceinline__ void gsq_rco_gemv_iq4_xs_wave32_impl(
     y[row] = isfinite(acc) ? acc : 0.0f;
   }
 }
+
+// 9. Wave32 Q3_K GEMV kernel (110 B / 256 elems: hmask[32], qs[64], scales[12], d[2]).
+__device__ __forceinline__ void gsq_rco_gemv_q3_k_wave32_impl(
+    const uint8_t* __restrict__ w_bytes,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int32_t n_out,
+    int32_t k_dim) {
+  const int32_t wave_id = static_cast<int32_t>(threadIdx.x >> 5);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+  const int32_t row = static_cast<int32_t>(blockIdx.x) * 4 + wave_id;
+  if (row >= n_out) return;
+
+  const int32_t nb = k_dim / 256;
+  const uint8_t* row_ptr =
+      w_bytes + static_cast<std::size_t>(row) * static_cast<std::size_t>(nb) * 110U;
+  float acc = 0.0f;
+  for (int32_t b = lane; b < nb; b += 32) {
+    const uint8_t* blk = row_ptr + static_cast<std::size_t>(b) * 110U;
+    const uint8_t* hmask = blk;
+    const uint8_t* qs = blk + 32;
+    const uint8_t* sc_raw = blk + 96;
+    const float d = gsq_fp16_to_f32(gsq_read_le_u16(blk + 108));
+    const uint32_t kmask1 = 0x03030303U;
+    const uint32_t kmask2 = 0x0F0F0F0FU;
+    const uint32_t aux0 = gsq_read_le_u32(sc_raw + 0);
+    const uint32_t aux1 = gsq_read_le_u32(sc_raw + 4);
+    const uint32_t aux2 = gsq_read_le_u32(sc_raw + 8);
+    const uint32_t sc_words[4] = {
+        (aux0 & kmask2) | (((aux2 >> 0U) & kmask1) << 4U),
+        (aux1 & kmask2) | (((aux2 >> 2U) & kmask1) << 4U),
+        ((aux0 >> 4U) & kmask2) | (((aux2 >> 4U) & kmask1) << 4U),
+        ((aux1 >> 4U) & kmask2) | (((aux2 >> 6U) & kmask1) << 4U),
+    };
+    const float* xb = x + static_cast<std::size_t>(b) * 256U;
+    float bsum = 0.0f;
+    for (int ks = 0; ks < 16; ++ks) {
+      const int32_t sc_i =
+          static_cast<int32_t>((sc_words[ks >> 2] >> ((ks & 3) * 8)) & 0xFFU) - 32;
+      const float dl = d * static_cast<float>(sc_i);
+      const int k_off = ks * 16;
+      const int half128 = k_off >> 7;
+      const int within128 = k_off & 127;
+      const int shift_q = (within128 >> 5) * 2;
+      const int q_off = half128 * 32 + (within128 & 31);
+      const uint8_t hm_bit = static_cast<uint8_t>(1U << (half128 * 4 + (within128 >> 5)));
+      const float* xl = xb + k_off;
+      float gsum = 0.0f;
+#pragma unroll
+      for (int e = 0; e < 16; ++e) {
+        const int idx = q_off + e;
+        const int32_t low2 = static_cast<int32_t>((qs[idx] >> shift_q) & 3U);
+        const int32_t high = ((hmask[idx & 31] & hm_bit) != 0U) ? 0 : 4;
+        gsum += static_cast<float>(low2 - high) * xl[e];
+      }
+      bsum += dl * gsum;
+    }
+    acc += bsum;
+  }
+  acc = wave32_reduce_sum(acc);
+  if (lane == 0) {
+    y[row] = isfinite(acc) ? acc : 0.0f;
+  }
+}
+
+// 10. Wave32 IQ3_S GEMV kernel (110 B / 256 elems: d[2], qs[64], qh[8], signs[32], scales[4]).
+__device__ __forceinline__ void gsq_rco_gemv_iq3_s_wave32_impl(
+    const uint8_t* __restrict__ w_bytes,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int32_t n_out,
+    int32_t k_dim) {
+  const int32_t wave_id = static_cast<int32_t>(threadIdx.x >> 5);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+  const int32_t row = static_cast<int32_t>(blockIdx.x) * 4 + wave_id;
+  if (row >= n_out) return;
+
+  const int32_t nb = k_dim / 256;
+  const uint8_t* row_ptr =
+      w_bytes + static_cast<std::size_t>(row) * static_cast<std::size_t>(nb) * 110U;
+  float acc = 0.0f;
+  for (int32_t b = lane; b < nb; b += 32) {
+    const uint8_t* blk = row_ptr + static_cast<std::size_t>(b) * 110U;
+    const float d = gsq_fp16_to_f32(gsq_read_le_u16(blk));
+    const uint8_t* qs = blk + 2;
+    const uint8_t* qh = blk + 66;
+    const uint8_t* signs = blk + 74;
+    const uint8_t* scales = blk + 106;
+    const float* xb = x + static_cast<std::size_t>(b) * 256U;
+    float bsum = 0.0f;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+      const uint8_t sc_byte = scales[ib32 >> 1];
+      const int32_t sc_nib = ((ib32 & 1) == 0) ? static_cast<int32_t>(sc_byte & 0x0FU)
+                                               : static_cast<int32_t>(sc_byte >> 4U);
+      const float db = d * static_cast<float>(1 + 2 * sc_nib);
+      const uint8_t qh_b = qh[ib32];
+      for (int l = 0; l < 4; ++l) {
+        const uint8_t sign_b = signs[ib32 * 4 + l];
+        const uint32_t idx1 =
+            static_cast<uint32_t>(qs[ib32 * 8 + 2 * l]) |
+            ((static_cast<uint32_t>(qh_b) << (8 - 2 * l)) & 256U);
+        const uint32_t idx2 =
+            static_cast<uint32_t>(qs[ib32 * 8 + 2 * l + 1]) |
+            ((static_cast<uint32_t>(qh_b) << (7 - 2 * l)) & 256U);
+        const uint32_t g1 = iq3s_grid[idx1 & 511U];
+        const uint32_t g2 = iq3s_grid[idx2 & 511U];
+        const float* xl = xb + ib32 * 32 + l * 8;
+        float gsum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float mag = static_cast<float>((g1 >> (8 * j)) & 0xFFU);
+          gsum += (((sign_b & (1U << j)) != 0U) ? -mag : mag) * xl[j];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float mag = static_cast<float>((g2 >> (8 * j)) & 0xFFU);
+          gsum += (((sign_b & (1U << (j + 4))) != 0U) ? -mag : mag) * xl[j + 4];
+        }
+        bsum += db * gsum;
+      }
+    }
+    acc += bsum;
+  }
+  acc = wave32_reduce_sum(acc);
+  if (lane == 0) {
+    y[row] = isfinite(acc) ? acc : 0.0f;
+  }
+}
+
 #endif  // GGML_COMMON_IMPL_HIP
 
 
@@ -749,6 +884,8 @@ __device__ __forceinline__ void gsq_rco_gemv_iq4_xs_wave32_impl(
 GSQ_DEFINE_WAVE32_GEMV_GEMM_WRAPPERS(q2_0)
 GSQ_DEFINE_WAVE32_GEMV_GEMM_WRAPPERS(q2_k)
 #ifdef GGML_COMMON_IMPL_HIP
+GSQ_DEFINE_WAVE32_GEMV_GEMM_WRAPPERS(q3_k)
+GSQ_DEFINE_WAVE32_GEMV_GEMM_WRAPPERS(iq3_s)
 GSQ_DEFINE_WAVE32_GEMV_GEMM_WRAPPERS(iq2_xxs)
 GSQ_DEFINE_WAVE32_GEMV_GEMM_WRAPPERS(iq2_xs)
 GSQ_DEFINE_WAVE32_GEMV_GEMM_WRAPPERS(iq2_s)
@@ -832,6 +969,14 @@ inline bool launch_gsq_rco_gemv_wave32(
       gsq_rco_gemv_iq4_xs_wave32_kernel<<<grid, block, spec.lds_bytes, stream>>>(
           d_w_bytes, d_x, d_y, n_out, k_dim);
       return true;
+    case mckp::GgmlType::kQ3_K:
+      gsq_rco_gemv_q3_k_wave32_kernel<<<grid, block, spec.lds_bytes, stream>>>(
+          d_w_bytes, d_x, d_y, n_out, k_dim);
+      return true;
+    case mckp::GgmlType::kIQ3_S:
+      gsq_rco_gemv_iq3_s_wave32_kernel<<<grid, block, spec.lds_bytes, stream>>>(
+          d_w_bytes, d_x, d_y, n_out, k_dim);
+      return true;
 #endif
     default:
       return false;
@@ -910,6 +1055,14 @@ inline bool launch_gsq_rco_gemm_wave32(
         break;
       case mckp::GgmlType::kIQ4_XS:
         gsq_rco_gemm_iq4_xs_wave32_kernel<<<grid, block, spec.lds_bytes, stream>>>(
+            d_w, d_x_c, d_y_c, m_chunk, N, K);
+        break;
+      case mckp::GgmlType::kQ3_K:
+        gsq_rco_gemm_q3_k_wave32_kernel<<<grid, block, spec.lds_bytes, stream>>>(
+            d_w, d_x_c, d_y_c, m_chunk, N, K);
+        break;
+      case mckp::GgmlType::kIQ3_S:
+        gsq_rco_gemm_iq3_s_wave32_kernel<<<grid, block, spec.lds_bytes, stream>>>(
             d_w, d_x_c, d_y_c, m_chunk, N, K);
         break;
 #endif

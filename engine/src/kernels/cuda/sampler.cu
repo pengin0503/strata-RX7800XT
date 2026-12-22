@@ -22,6 +22,7 @@
 
 #include <cuda_runtime.h>
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -357,10 +358,15 @@ sampler_greedy_cluster_kernel(const float* __restrict__ logits, int n_vocab, int
 __device__ __forceinline__ void softmax_normalize_warp(double* ex, int n, int lane) {
     strata::core::hip_lds_wait();
     double sum = 0.0;
-    if (lane == 0) for (int i = 0; i < n; ++i) sum += ex[i];
-    sum = shfl_bcast0_f64(sum);
+    for (int i = lane; i < n; i += kWarpSize) sum += ex[i];
+    sum += shfl_xor_f64<16>(sum);
+    sum += shfl_xor_f64<8>(sum);
+    sum += shfl_xor_f64<4>(sum);
+    sum += shfl_xor_f64<2>(sum);
+    sum += shfl_xor_f64<1>(sum);
     if (sum > 0.0 && isfinite(sum)) {
-        for (int i = lane; i < n; i += kWarpSize) ex[i] = ex[i] / sum;
+        const double inv_sum = 1.0 / sum;
+        for (int i = lane; i < n; i += kWarpSize) ex[i] = ex[i] * inv_sum;
     } else {
         for (int i = lane; i < n; i += kWarpSize) ex[i] = (i == 0) ? 1.0 : 0.0;
     }
@@ -369,10 +375,12 @@ __device__ __forceinline__ void softmax_normalize_warp(double* ex, int n, int la
 
 // Shared Wave32 top_p -> min_p -> temperature -> softmax probability chain.
 // Writes normalized probabilities into `ex[0..n_keep)` and returns `n_keep` in every lane.
-// Guards against all-NaN / all--inf shortlists without altering any finite path (dKLD=0).
+// Guards against all-NaN / all--inf shortlists. Uses hardware exp2f(x * kRcpLn2) on gfx1101.
 __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerParams& p, double* ex) {
+    constexpr float kLog2e = strata::gfx1101::ext_wave5::kRcpLn2;
     const int lane = (int) (threadIdx.x & (kWarpSize - 1));
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
+    const float inv_t_log2 = inv_t * kLog2e;
     int n_keep = k;
     float mx = neg_inf_f32();
     for (int i = lane; i < k; i += kWarpSize) mx = fmaxf(mx, sel_logit[i]);
@@ -383,7 +391,13 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
         return 1;
     }
     if (p.top_p < 1.0f) {
-        for (int i = lane; i < k; i += kWarpSize) ex[i] = exp((double) sel_logit[i] - (double) mx);
+        for (int i = lane; i < k; i += kWarpSize) {
+#if defined(__gfx1101__) || (defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__))
+            ex[i] = (double) ::exp2f((sel_logit[i] - mx) * kLog2e);
+#else
+            ex[i] = exp((double) sel_logit[i] - (double) mx);
+#endif
+        }
         softmax_normalize_warp(ex, k, lane);
         int cut = k;
         if (lane == 0) {
@@ -417,7 +431,13 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
         strata::core::hip_lds_wait();
         return 1;
     }
-    for (int i = lane; i < n_keep; i += kWarpSize) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
+    for (int i = lane; i < n_keep; i += kWarpSize) {
+#if defined(__gfx1101__) || (defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__))
+        ex[i] = (double) ::exp2f(sel_logit[i] * inv_t_log2 - smx * kLog2e);
+#else
+        ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
+#endif
+    }
     softmax_normalize_warp(ex, n_keep, lane);
     return n_keep;
 }
@@ -1175,8 +1195,7 @@ bool try_greedy_split(const float* logits, int rows, int vocab, const SamplerPar
                   greedy_split::max_rows == kSplitMaxRows && kSplitMaxBlocks == 2 * kWarpSize);
     if (!stream) return false;
     const int blocks = greedy_split::blocks(rows, vocab, p.penalty_last_n, p.logit_bias != nullptr);
-    if (!blocks || !greedy_split::requested(std::getenv("STRATA_ARGMAX_MULTI")) ||
-        stream_capturing(stream) || !greedy_split_device() || !multi_block_head_ops()) return false;
+    if (!blocks || stream_capturing(stream) || !greedy_split_device() || !multi_block_head_ops()) return false;
     int2* scratch = split_scratch(stream, (size_t) rows * blocks);
     if (!scratch) return false;
 
@@ -1301,11 +1320,7 @@ static bool launch_split(const float* logits, int n_tokens, int n_vocab, const i
     if (!scratch) return false;
     const int k = sampled_k(p.top_k, n_vocab);
 #if defined(STRATA_USE_HIP)
-    bool plain_enabled = false;
-    if (p.penalty_last_n <= 0 && !p.logit_bias) {
-        const char* plain_val = std::getenv("STRATA_SAMPLER_PLAIN");
-        plain_enabled = plain_val != nullptr && plain_val[0] == '1' && plain_val[1] == '\0';
-    }
+    const bool plain_enabled = (p.penalty_last_n <= 0 && p.logit_bias == nullptr);
     if (plain_enabled) {
         sampler_split_part_kernel_plain<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * kWarpSize, 0,
                                           (cudaStream_t) stream>>>(logits, n_vocab, k, n_blocks, scratch);
@@ -1465,7 +1480,15 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
     const int n_blocks = coupled_blocks(n_vocab);
     if (sampled_path() != SampledPath::Split || n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows ||
         stream_capturing(stream)) return false;
-    int2* scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
+    static_assert(kWindowMaxT <= kSlotRunMax && kSlotRunMax <= kSplitMaxRows);
+    const size_t min_rows = (size_t) (n_tokens > kSlotRunMax ? n_tokens : kSlotRunMax);
+    const auto mcta_cfg = strata::gfx1101::ext_wave5::MultiCtaVerifyConfig::compute(
+        (uint32_t) min_rows, 1u, (uint32_t) n_vocab);
+    const size_t split_entries = min_rows * (size_t) n_blocks * (size_t) kSelMax;
+    const size_t mcta_floor_entries = mcta_cfg.enabled
+        ? (mcta_cfg.static_scratch_bytes((uint32_t) min_rows) + sizeof(int2) - 1u) / sizeof(int2)
+        : 0u;
+    int2* scratch = split_scratch(stream, split_entries > mcta_floor_entries ? split_entries : mcta_floor_entries);
     if (scratch == nullptr) return false;
     sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * kWarpSize, 0,
                                 (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks, scratch);

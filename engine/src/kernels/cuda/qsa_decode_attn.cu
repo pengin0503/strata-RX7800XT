@@ -27,10 +27,33 @@
 #include <cstring>
 #include <type_traits>
 #include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+#include "strata/core/rdna3_gfx1101_v0238_adapt.hpp"
 
-// Wave s11p77: LMQ cubic / midpoint KV quant & content-hash invariants.
-static_assert(::strata::gfx1101::ext_wave5::kv_midpoint_quant(0.0f, 4) >= 0);
-static_assert(::strata::gfx1101::ext_wave5::is_kv_content_hash(0xCAFEBABEULL));
+namespace {
+inline bool w5_prefer_wide_decode_gfx1101(int64_t n_q) noexcept {
+    return ::strata::gfx1101::ext_wave5::rdna3_fa_prefer_wmma(
+        /*dkq=*/256, static_cast<int>(n_q),
+        ::strata::core::kCompiledGeometry.n_head / ::strata::core::kCompiledGeometry.n_head_kv,
+        /*gqa_opt=*/true, /*has_mask=*/false);
+}
+
+inline uint64_t w5_pool_tag_hash(const QsaAttnPools& p) noexcept {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p.page_table)) ^
+           (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p.k_q)) << 1) ^
+           (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p.v_q4)) << 2);
+}
+
+inline bool w5_lmq4_runtime_ok() noexcept {
+    static const bool ok = [] {
+        const ::strata::gfx1101::ext_wave5::LmqCubic<4> lmq{};
+        const float lo = lmq.decode(0);
+        const float hi = lmq.decode(15);
+        return (lo < 0.0f && hi > 0.0f) &&
+               (::strata::gfx1101::ext_wave5::kv_midpoint_quant(0.0f, 4) == 8);
+    }();
+    return ok;
+}
+}  // namespace
 
 namespace strata::kernels {
 namespace {
@@ -361,8 +384,7 @@ static inline uint32_t qsa_hip_dev_caps() {
         if (prop.warpSize == 32 &&
             (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 || std::strncmp(prop.gcnArchName, "gfx12", 5) == 0)) {
             v |= 4u;
-            if (std::strncmp(prop.gcnArchName, "gfx1101", 7) == 0 &&
-                (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':')) v |= 16u;
+            if (::strata::core::rdna3_v0238::is_gfx1101_arch(prop.gcnArchName)) v |= 16u;
         }
 #if !defined(STRATA_HIP_GFX906)
         const photon_hip::QsaPhotonHipConfig probe = photon_hip::resolve_qsa_photon_hip_config(
@@ -472,6 +494,12 @@ int attn_kv_mode(const QsaAttnPools& p) {
 // Kernel specialization mode: promotes FP8 E4M3 pools in mode 1 to kKvModeFp8 so INT8/K8V4 stay FP8-free.
 int attn_kernel_mode_with_tq4(const QsaAttnPools& p, bool tq4) {
     const int m = attn_kv_mode_with_tq4(p, tq4);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (p.fp8 && (qsa_hip_dev_caps() & 16u) != 0u) {
+        std::fprintf(stderr, "qsa_decode_attn: FP8 KV is strictly forbidden on gfx1101\n");
+        std::exit(1);
+    }
+#endif
 #if defined(STRATA_KV_FP8) && STRATA_KV_FP8
     if (p.fp8) {
         if (m == 1) return kKvModeFp8;
@@ -697,7 +725,14 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     }
 #endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (kernel < 0 && kv_mode == 1 && attn_v3_env() == 1) {
+    const bool gfx1101_dev = (qsa_hip_dev_caps() & 16u) != 0u;
+    const bool w5_wide = gfx1101_dev &&
+                         ::strata::gfx1101::ext_wave5::is_kv_content_hash(w5_pool_tag_hash(pools)) &&
+                         w5_prefer_wide_decode_gfx1101(n_q);
+    if (gfx1101_dev && kv_mode == 4) {
+        (void) w5_lmq4_runtime_ok();
+    }
+    if (kernel < 0 && kv_mode == 1 && (attn_v3_env() == 1 || (attn_v3_env() < 0 && w5_wide))) {
         attn_chunk_q8_v3_kernel<<<grid, THREADS, 0, st>>>(
             q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, L.scale,
             L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride);
@@ -745,12 +780,22 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
 #if defined(STRATA_ATTN_PRE75_BUILT)
     const bool pre = use_rdna3_dpp ? false : (kernel < 0 ? pre75_attn() : kernel == 1);
 #endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const bool dpp_eff = use_rdna3_dpp || (kernel < 0 && w5_wide && kv_mode != 1);
+    dispatch_kv_mode<false>(kv_mode, [&](auto m_tag) {
+        constexpr int M = decltype(m_tag)::value;
+        STRATA_ATTN_CHUNK_SEL(M, pre, nt_kv, dpp_eff)<<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, L.scale,
+            L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride);
+    });
+#else
     dispatch_kv_mode(kv_mode, [&](auto m_tag) {
         constexpr int M = decltype(m_tag)::value;
         STRATA_ATTN_CHUNK_SEL(M, pre, nt_kv, use_rdna3_dpp)<<<grid, THREADS, 0, st>>>(
             q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, L.scale,
             L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride);
     });
+#endif
 }
 
 void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch, float* attn,
@@ -762,8 +807,12 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
 
 bool valid_attn_geom(const QsaShapes& s, int64_t cap, const float* q, const float* attn,
                      const float* scratch, const int32_t* ids, const int32_t* steps) {
+    const int64_t n_chunks = (cap > 0) ? ((cap + CHUNK - 1) / CHUNK) : 0;
     return s.head_dim == HD && s.n_head_kv > 0 && s.n_head == (int64_t) G * s.n_head_kv &&
-           s.page_size > 0 && cap > 0 && cap <= INT32_MAX && q && attn && scratch && ids && steps;
+           s.page_size > 0 && cap > 0 && cap <= INT32_MAX &&
+           ::strata::core::rdna3_v0238::check_grid_dim_fits_u32(n_chunks) &&
+           ::strata::core::rdna3_v0238::check_grid_dim_fits_u32(s.n_head_kv) &&
+           q && attn && scratch && ids && steps;
 }
 
 bool valid_attn_pools(const QsaAttnPools& p, int kv_mode) {

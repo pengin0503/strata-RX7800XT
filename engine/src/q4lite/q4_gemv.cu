@@ -8,6 +8,7 @@
 #include "ling32_dev.cuh"
 #include "q4_env.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 #include <cuda_fp16.h>
 
@@ -265,15 +266,26 @@ void launch_s8(const void* qv, const float* ep, int rows, int K, const float* x,
     (void) nt_hip;
     const int nsb = K >> 8;
     constexpr int kRB = NT >= 9 ? 4 : 2;
+#if defined(STRATA_USE_HIP)
+    namespace w5 = strata::gfx1101::ext_wave5;
+    const size_t base_tiles = w5::ceil_div_sz(static_cast<size_t>(rows), static_cast<size_t>(NT > 4 ? kRB : 1));
+    const size_t sk_grid = w5::select_streamk_grid_60cu(
+        static_cast<size_t>(rows), static_cast<size_t>(NT), static_cast<size_t>(nsb > 0 ? nsb : 1),
+        /*batch=*/1u, static_cast<uint32_t>(NT > 4 ? kRB : 1), static_cast<uint32_t>(NT),
+        /*mt_k=*/1u, /*occupancy_per_cu=*/(NT <= 4 ? 4u : 2u));
+    const bool want_more_splitk = (sk_grid > base_tiles);
+#else
+    const bool want_more_splitk = false;
+#endif
     if constexpr (NT > 4) {
-        if (nsb >= 16) k_s8_nt<4, NT, kRB, FILE><<<(rows + kRB - 1) / kRB, 128, 0, s>>>(qv, ep, rows, K, x, out, out_stride);
-        else if (nsb >= 4) k_s8_nt<2, NT, kRB, FILE><<<(rows + 2 * kRB - 1) / (2 * kRB), 128, 0, s>>>(qv, ep, rows, K, x, out, out_stride);
+        if (nsb >= 16 || (want_more_splitk && nsb >= 4)) k_s8_nt<4, NT, kRB, FILE><<<(rows + kRB - 1) / kRB, 128, 0, s>>>(qv, ep, rows, K, x, out, out_stride);
+        else if (nsb >= 4 || (want_more_splitk && nsb >= 2)) k_s8_nt<2, NT, kRB, FILE><<<(rows + 2 * kRB - 1) / (2 * kRB), 128, 0, s>>>(qv, ep, rows, K, x, out, out_stride);
         else k_s8_nt<1, NT, kRB, FILE><<<(rows + 4 * kRB - 1) / (4 * kRB), 128, 0, s>>>(qv, ep, rows, K, x, out, out_stride);
         return;
     } else {
 #if defined(STRATA_USE_HIP)
         if constexpr (NT >= 2) {
-            if (nt_hip) {
+            if (nt_hip && !want_more_splitk) {
                 if (nsb >= 16 && rows >= 1024) {
                     k_s8_nt<4, NT, 2, FILE><<<(rows + 1) / 2, 128, 0, s>>>(qv, ep, rows, K, x, out, out_stride);
                     return;
@@ -285,8 +297,8 @@ void launch_s8(const void* qv, const float* ep, int rows, int K, const float* x,
             }
         }
 #endif
-        if (nsb >= 16) k_s8_split<4, 8, NT, FILE><<<rows, 128, 0, s>>>(qv, ep, rows, K, x, out, out_stride);
-        else if (nsb >= 4) k_s8_split<2, 8, NT, FILE><<<(rows + 1) / 2, 128, 0, s>>>(qv, ep, rows, K, x, out, out_stride);
+        if (nsb >= 16 || (want_more_splitk && nsb >= 4)) k_s8_split<4, 8, NT, FILE><<<rows, 128, 0, s>>>(qv, ep, rows, K, x, out, out_stride);
+        else if (nsb >= 4 || (want_more_splitk && nsb >= 2)) k_s8_split<2, 8, NT, FILE><<<(rows + 1) / 2, 128, 0, s>>>(qv, ep, rows, K, x, out, out_stride);
         else k_s8_split<1, 4, NT, FILE><<<(rows + 3) / 4, 128, 0, s>>>(qv, ep, rows, K, x, out, out_stride);
     }
 }
@@ -294,7 +306,7 @@ void launch_s8(const void* qv, const float* ep, int rows, int K, const float* x,
 template <bool FILE>
 void dispatch_s8(const void* qv, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s, int nt_hip_opt) {
 #if defined(STRATA_USE_HIP)
-    static const bool s_nt_hip_env = env_is_one("STRATA_Q4_GEMV_NT_HIP");
+    static const bool s_nt_hip_env = env_default_on("STRATA_Q4_GEMV_NT_HIP");
     const bool nt_hip = (nt_hip_opt >= 0) ? (nt_hip_opt != 0) : s_nt_hip_env;
 #else
     (void) nt_hip_opt;
@@ -370,11 +382,21 @@ template <int NT, bool FUSED = true>
 __global__ void __launch_bounds__(128, NT <= 4 ? 4 : 2) k_gemv2_swiglu_fwht128_s8(
     const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu,
     int rows, int K, const float* __restrict__ act, int N,
-    float* __restrict__ tmp, float* __restrict__ out, int out_stride) {
-    const int tile = blockIdx.x >> 3;
-    const int sub  = blockIdx.x & 7;
+    float* __restrict__ tmp, float* __restrict__ out, int out_stride,
+    uint32_t wgm = 1u) {
+    int tile = blockIdx.x >> 3;
+    int sub  = blockIdx.x & 7;
+    int t_grp = blockIdx.y;
+    if (wgm > 1u && gridDim.y > 1u) {
+        const uint32_t lin = static_cast<uint32_t>(blockIdx.y) * gridDim.x + static_cast<uint32_t>(blockIdx.x);
+        const auto coord = strata::gfx1101::ext_wave5::map_block_to_tile_grouped(
+            lin, gridDim.x, gridDim.y, 1u, 1u, wgm);
+        tile  = static_cast<int>(coord.row >> 3);
+        sub   = static_cast<int>(coord.row & 7u);
+        t_grp = static_cast<int>(coord.col);
+    }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int t0   = blockIdx.y * NT;
+    const int t0   = t_grp * NT;
     const int nsb  = K >> 8;
     const int r_base = tile * 128 + sub * 16 + warp * 4;
     const size_t row_bytes = static_cast<size_t>(nsb) * 262;
@@ -415,7 +437,7 @@ __global__ void __launch_bounds__(128, NT <= 4 ? 4 : 2) k_gemv2_swiglu_fwht128_s
         }
     }
     if constexpr (!FUSED) return;
-    const int slot = blockIdx.y * (rows >> 7) + tile;
+    const int slot = t_grp * (rows >> 7) + tile;
     if (slot < 0 || slot >= kSwFwhtMaxSlots) return;
     __syncthreads();
     if constexpr (NT == 1) {
@@ -497,14 +519,20 @@ void gemv2_swiglu_fwht128_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int
     const int grid_y = (N <= 1) ? N : ((N <= 4) ? (N + 3) / 4 : (N + 7) / 8);
     const bool can_fuse = static_cast<int64_t>(tiles) * grid_y <= kSwFwhtMaxSlots;
     const dim3 grid(tiles * kSwFwhtBpt, grid_y);
+#if defined(STRATA_USE_HIP)
+    const uint32_t wgm = strata::gfx1101::ext_wave5::select_wgm_navi32(
+        static_cast<size_t>(grid.x), static_cast<size_t>(grid.y));
+#else
+    const uint32_t wgm = 1u;
+#endif
     if (can_fuse) {
-        if (N <= 1) k_gemv2_swiglu_fwht128_s8<1, true><<<grid, 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
-        else if (N <= 4) k_gemv2_swiglu_fwht128_s8<4, true><<<grid, 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
-        else k_gemv2_swiglu_fwht128_s8<8, true><<<grid, 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
+        if (N <= 1) k_gemv2_swiglu_fwht128_s8<1, true><<<grid, 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride, wgm);
+        else if (N <= 4) k_gemv2_swiglu_fwht128_s8<4, true><<<grid, 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride, wgm);
+        else k_gemv2_swiglu_fwht128_s8<8, true><<<grid, 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride, wgm);
     } else {
-        if (N <= 1) k_gemv2_swiglu_fwht128_s8<1, false><<<grid, 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
-        else if (N <= 4) k_gemv2_swiglu_fwht128_s8<4, false><<<grid, 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
-        else k_gemv2_swiglu_fwht128_s8<8, false><<<grid, 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
+        if (N <= 1) k_gemv2_swiglu_fwht128_s8<1, false><<<grid, 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride, wgm);
+        else if (N <= 4) k_gemv2_swiglu_fwht128_s8<4, false><<<grid, 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride, wgm);
+        else k_gemv2_swiglu_fwht128_s8<8, false><<<grid, 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride, wgm);
         k_fwht128_tile<<<dim3((tiles + 3) / 4, N), 128, 0, s>>>(tmp, rows, N, out, out_stride);
     }
 }

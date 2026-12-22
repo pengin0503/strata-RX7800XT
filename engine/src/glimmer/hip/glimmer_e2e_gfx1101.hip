@@ -25,6 +25,8 @@
 #define GGML_COMMON_IMPL_HIP
 #endif
 #include "strata/quant/strata-quant-common.h"
+#include "strata/gfx1101/fast_math_asm.cuh"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #include "glimmer_device_common.cuh"
 
 namespace strata::glimmer::e2e_hip {
@@ -237,20 +239,21 @@ void lora_embd_f32_kernel(
 // 2. RMSNorm (F32, shift=0.0 since GGUF already baked +1.0)
 // Grid: (1, 1, 1), Block: (256, 1, 1)
 // ----------------------------------------------------------------------------
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(512)
 void rmsnorm_kernel(
     const float* __restrict__ in,
     const float* __restrict__ w,
     float* __restrict__ out,
     int H,
     float eps) {
-  __shared__ float s_sum[8];
+  __shared__ float s_sum[16];
   const int tid = static_cast<int>(threadIdx.x);
+  const int num_warps = static_cast<int>(blockDim.x) >> 5;
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
   float ss = 0.0f;
-  for (int i = tid; i < H; i += 256) {
+  for (int i = tid; i < H; i += static_cast<int>(blockDim.x)) {
     const float v = in[i];
     ss += v * v;
   }
@@ -258,12 +261,12 @@ void rmsnorm_kernel(
   if (lane == 0) s_sum[warp] = ss;
   __syncthreads();
 
-  float total = (lane < 8) ? s_sum[lane] : 0.0f;
+  float total = (lane < num_warps) ? s_sum[lane] : 0.0f;
   total = wave32_sum(total);
   if (H <= 0) return;
   const float rms_raw = total / static_cast<float>(H) + eps; const float inv_rms = isfinite(rms_raw) ? rsqrtf(fmaxf(rms_raw, 1.0e-12f)) : 0.0f;
 
-  for (int i = tid; i < H; i += 256) {
+  for (int i = tid; i < H; i += static_cast<int>(blockDim.x)) {
     const float sc = (w != nullptr) ? w[i] : 1.0f;
     out[i] = in[i] * inv_rms * sc;
   }
@@ -896,17 +899,19 @@ void lora_stage2_f16_kernel(
   y[o] += scale * acc;
 }
 
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(512)
 void silu_mul_kernel(
     const float* __restrict__ gate,
     const float* __restrict__ up,
     float* __restrict__ out,
     int N) {
-  const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                static_cast<int>(threadIdx.x);
   if (i >= N) return;
   const float g = gate[i];
-  constexpr float kLog2E = 1.44269504088896340736f;
-  const float silu_g = (g < -88.0f) ? 0.0f : ((g > 88.0f) ? g : (g / (1.0f + exp2f(-g * kLog2E))));
+  constexpr float kLog2E = strata::gfx1101::ext_wave5::kRcpLn2;
+  const float silu_g =
+      (g < -88.0f) ? 0.0f : ((g > 88.0f) ? g : (g / (1.0f + strata::gfx1101::math::exp2_f32(-g * kLog2E))));
   out[i] = silu_g * up[i];
 }
 
@@ -949,7 +954,10 @@ void launch_lora_embd_f32(
 
 void launch_rmsnorm(
     const float* d_in, const float* d_w, float* d_out, int H, float eps, hipStream_t stream) {
-  hipLaunchKernelGGL(rmsnorm_kernel, dim3(1), dim3(256), 0, stream, d_in, d_w, d_out, H, eps);
+  const auto plan = strata::gfx1101::ext_wave5::plan_fused_norm_or_swiglu_w32(
+      static_cast<uint32_t>(H > 0 ? H : 1));
+  hipLaunchKernelGGL(rmsnorm_kernel, dim3(1), dim3(plan.threads_per_wg), 0, stream,
+                     d_in, d_w, d_out, H, eps);
 }
 
 void launch_post_norm_add_residual(
@@ -1025,8 +1033,11 @@ void launch_lora_add_f16(
 
 void launch_silu_mul_inplace(
     const float* d_gate, const float* d_up, float* d_out, int N, hipStream_t stream) {
-  const int blocks = (N + 255) / 256;
-  hipLaunchKernelGGL(silu_mul_kernel, dim3(blocks), dim3(256), 0, stream, d_gate, d_up, d_out, N);
+  if (N <= 0) return;
+  const uint32_t wg = strata::gfx1101::ext_wave5::plan_fused_norm_or_swiglu_w32(
+                          static_cast<uint32_t>(N)).threads_per_wg;
+  const uint32_t blocks = (static_cast<uint32_t>(N) + wg - 1u) / wg;
+  hipLaunchKernelGGL(silu_mul_kernel, dim3(blocks), dim3(wg), 0, stream, d_gate, d_up, d_out, N);
 }
 
 // ============================================================================
@@ -2147,7 +2158,7 @@ void gqa16_attn_gated_indirect_kernel(
 
   const int t_start = (is_swa && (pos + 1 > swa_window)) ? (pos + 1 - swa_window) : 0;
   const int t_end = pos + 1;
-  constexpr float kLog2E = 1.44269504088896340736f;
+  constexpr float kLog2E = strata::gfx1101::ext_wave5::kRcpLn2;
   const float inv_sqrt_d_log2e = 0.08838834764831845f * kLog2E;
 
   const float* qh_ptr = q + qh * 128;
@@ -2185,7 +2196,7 @@ void gqa16_attn_gated_indirect_kernel(
         o3 = f16_bits_to_f32(vc[lane + 96]);
       } else if (score > m_loc) {
         const float d_old = m_loc - score;
-        const float alpha = (isfinite(d_old) && d_old > -126.9f) ? exp2f(d_old) : 0.0f;
+        const float alpha = (isfinite(d_old) && d_old > -126.9f) ? strata::gfx1101::math::exp2_f32(d_old) : 0.0f;
         l_loc = l_loc * alpha + 1.0f;
         o0 = o0 * alpha + f16_bits_to_f32(vc[lane]);
         o1 = o1 * alpha + f16_bits_to_f32(vc[lane + 32]);
@@ -2195,7 +2206,7 @@ void gqa16_attn_gated_indirect_kernel(
       } else {
         const float d_cur = score - m_loc;
         if (isfinite(d_cur) && d_cur > -126.9f) {
-          const float p = exp2f(d_cur);
+          const float p = strata::gfx1101::math::exp2_f32(d_cur);
           l_loc += p;
           o0 = fmaf(p, f16_bits_to_f32(vc[lane]), o0);
           o1 = fmaf(p, f16_bits_to_f32(vc[lane + 32]), o1);
@@ -2233,14 +2244,14 @@ void gqa16_attn_gated_indirect_kernel(
     for (int w = 0; w < 4; ++w) {
       if (s_l[w] > 0.0f) {
         const float dm = s_m[w] - m_all;
-        const float c = (isfinite(dm) && dm > -126.9f) ? exp2f(dm) : 0.0f;
+        const float c = (isfinite(dm) && dm > -126.9f) ? strata::gfx1101::math::exp2_f32(dm) : 0.0f;
         l_all += s_l[w] * c;
         o_all += s_o[w][tid] * c;
       }
     }
     const float val = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
     const float g = gate[qh * 128 + tid];
-    const float sig = !isfinite(g) ? 0.0f : ((g < -88.0f) ? 0.0f : ((g > 88.0f) ? 1.0f : (1.0f / (1.0f + exp2f(-g * kLog2E)))));
+    const float sig = !isfinite(g) ? 0.0f : ((g < -88.0f) ? 0.0f : ((g > 88.0f) ? 1.0f : (1.0f / (1.0f + strata::gfx1101::math::exp2_f32(-g * kLog2E)))));
     out[qh * 128 + tid] = val * sig;
   }
 }

@@ -40,6 +40,10 @@
 #include "strata/gfx1101/rdna3_external_wave3_adapt.hpp"
 #define STRATA_RADIX_SAMPLER_HAS_EXT_WAVE3 1
 #endif
+#if __has_include("strata/gfx1101/rdna3_external_wave5_adapt.hpp")
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+#define STRATA_RADIX_SAMPLER_HAS_EXT_WAVE5 1
+#endif
 #endif
 
 #if defined(__HIPCC__)
@@ -521,7 +525,7 @@ wave32_ballot_mbcnt_prefix_emulated(
 
 #if defined(__HIPCC__)
 
-__global__ void __launch_bounds__(kBlockThreads)
+__global__ void __launch_bounds__(kBlockThreads, 4)
 gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
                                    SamplerConfig cfg,
                                    int32_t* __restrict__ out_token_id) {
@@ -529,6 +533,7 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
     // Total LDS footprint: ~3.6 KiB (well below 32 KiB single-buffer sweetspot).
     __shared__ __align__(16) uint32_t sh_bin_count[kRadixBins];
     __shared__ __align__(16) unsigned long long sh_bin_mass_bits[kRadixBins];
+    __shared__ __align__(16) float              sh_bin_mass_f32[kRadixBins];
     __shared__ __align__(16) float    sh_wave_max[kWavesPerBlock];
     __shared__ __align__(16) int32_t  sh_wave_idx[kWavesPerBlock];
     __shared__ __align__(16) double   sh_wave_sum[kWavesPerBlock];
@@ -692,22 +697,27 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
     // ------------------------------------------------------------------------
     // Pass 1: min_p Cutoff + Exact FP64 Partition Function Z_minp (Wave32 DPP)
     // ------------------------------------------------------------------------
-    const double inv_temp = 1.0 / static_cast<double>(cfg.temperature);
-    const bool   use_minp = is_finite_f32(cfg.min_p) && (cfg.min_p > 0.0f) && (cfg.min_p < 1.0f);
-    const double min_p_thresh = use_minp ? static_cast<double>(cfg.min_p) : 0.0;
+#if defined(STRATA_RADIX_SAMPLER_HAS_EXT_WAVE5)
+    constexpr float kLog2e_f32 = ::strata::gfx1101::ext_wave5::kRcpLn2;
+#else
+    constexpr float kLog2e_f32 = 1.44269504088896340736f;
+#endif
+    const float  inv_temp_f32  = 1.0f / cfg.temperature;
+    const float  inv_temp_log2 = inv_temp_f32 * kLog2e_f32;
+    const bool   use_minp      = is_finite_f32(cfg.min_p) && (cfg.min_p > 0.0f) && (cfg.min_p < 1.0f);
+    const float  minp_logit_lo = use_minp ? (max_logit + cfg.temperature * logf(cfg.min_p)) : bits_to_float(0xFF800000u);
+
+    auto passes_minp_key = [&](int32_t idx, float x) -> bool {
+        return is_finite_f32(x) && (idx == argmax_id || !use_minp || x >= minp_logit_lo);
+    };
 
     auto passes_minp = [&](int32_t idx, float x, double& out_w) -> bool {
-        if (!is_finite_f32(x)) {
+        if (!passes_minp_key(idx, x)) {
             out_w = 0.0;
             return false;
         }
-        const double w = exp_f64((static_cast<double>(x) - static_cast<double>(max_logit)) * inv_temp);
-        if (idx == argmax_id || !use_minp || w >= min_p_thresh) {
-            out_w = w;
-            return true;
-        }
-        out_w = 0.0;
-        return false;
+        out_w = static_cast<double>(::exp2f((x - max_logit) * inv_temp_log2));
+        return true;
     };
 
     double   local_z    = 0.0;
@@ -774,12 +784,14 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
 
             for (int32_t base = 0; base < V; base += kBlockThreads) {
                 const int32_t idx = base + tid;
-                double w = 0.0;
-                if (idx < V && passes_minp(idx, logits[idx], w)) {
-                    const uint32_t key = float_to_ordered_u32(logits[idx]);
-                    if ((key & prefix_mask) == prefix_key) {
-                        const uint32_t bin = (key >> shift) & 0xFFu;
-                        atomicAdd(&sh_bin_count[bin], 1u);
+                if (idx < V) {
+                    const float x = logits[idx];
+                    if (passes_minp_key(idx, x)) {
+                        const uint32_t key = float_to_ordered_u32(x);
+                        if ((key & prefix_mask) == prefix_key) {
+                            const uint32_t bin = (key >> shift) & 0xFFu;
+                            atomicAdd(&sh_bin_count[bin], 1u);
+                        }
                     }
                 }
             }
@@ -904,7 +916,7 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
                 (pass == 0) ? 0u : (0xFFFFFFFFu << static_cast<uint32_t>(32 - pass * 8));
 
             sh_bin_count[tid] = 0u;
-            sh_bin_mass_bits[tid] = 0ULL;
+            sh_bin_mass_f32[tid] = 0.0f;
             __syncthreads();
 
             for (int32_t base = 0; base < V; base += kBlockThreads) {
@@ -915,7 +927,7 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
                     if ((key & prefix_mask) == prefix_key) {
                         const uint32_t bin = (key >> shift) & 0xFFu;
                         atomicAdd(&sh_bin_count[bin], 1u);
-                        detail::lds_atomic_add_f64(&sh_bin_mass_bits[bin], w);
+                        atomicAdd(&sh_bin_mass_f32[bin], static_cast<float>(w));
                     }
                 }
             }
@@ -930,7 +942,7 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
                     if (sh_bin_count[b] > 0u) {
                         last_nonempty = static_cast<uint32_t>(b);
                     }
-                    const double bm = __longlong_as_double(static_cast<long long>(sh_bin_mass_bits[b]));
+                    const double bm = static_cast<double>(sh_bin_mass_f32[b]);
                     if (sh_bin_count[b] > 0u && (cum_mass + bm >= remaining_mass)) {
                         chosen_bin = static_cast<uint32_t>(b);
                         remaining_mass -= cum_mass;

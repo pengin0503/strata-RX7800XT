@@ -75,6 +75,42 @@ namespace strata::glimmer::e2e {
 
 namespace {
 
+namespace w5 = ::strata::gfx1101::ext_wave5;
+
+[[nodiscard]] inline w5::GraphNodeKind map_hip_graph_node_kind(hipGraphNodeType t) noexcept {
+  switch (t) {
+    case hipGraphNodeTypeKernel: return w5::GraphNodeKind::Kernel;
+    case hipGraphNodeTypeMemcpy: return w5::GraphNodeKind::Memcpy;
+    case hipGraphNodeTypeMemset: return w5::GraphNodeKind::Memset;
+    case hipGraphNodeTypeEventRecord: return w5::GraphNodeKind::EventRecord;
+    default: return w5::GraphNodeKind::Other;
+  }
+}
+
+[[nodiscard]] inline bool graph_all_nodes_skippable(hipGraph_t g) noexcept {
+  if (g == nullptr) return false;
+  size_t n = 0;
+  if (hipGraphGetNodes(g, nullptr, &n) != hipSuccess || n == 0) return false;
+  std::vector<hipGraphNode_t> nodes(n);
+  if (hipGraphGetNodes(g, nodes.data(), &n) != hipSuccess) return false;
+  for (size_t i = 0; i < n; ++i) {
+    hipGraphNodeType nt{};
+    if (hipGraphNodeGetType(nodes[i], &nt) != hipSuccess) return false;
+    if (!w5::is_skippable_graph_node_kind(map_hip_graph_node_kind(nt))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool is_in_capture_buckets(
+    const w5::CaptureBucketList& buckets, uint32_t m) noexcept {
+  for (size_t i = 0; i < buckets.count; ++i) {
+    if (buckets.values[i] == m) return true;
+  }
+  return false;
+}
+
 struct GgufTensorEntry {
   std::string name;
   uint32_t n_dims = 0;
@@ -520,9 +556,12 @@ class GlimmerE2EGpuRunner {
     }
     if (hipStreamCreateWithFlags(&stream_ctx_, hipStreamNonBlocking) != hipSuccess ||
         hipEventCreateWithFlags(&ev_tap_ready_, hipEventDisableTiming) != hipSuccess ||
-        hipEventCreateWithFlags(&ev_ctx_done_, hipEventDisableTiming) != hipSuccess) {
+        hipEventCreateWithFlags(&ev_ctx_done_, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&ev_draft_retire_, hipEventDisableTiming) != hipSuccess) {
       return fail("hipStreamCreateWithFlags / hipEventCreateWithFlags (ctx overlap) failed");
     }
+    w5_capture_buckets_ = w5::compute_capture_buckets(16u, /*tight_16gb_vram=*/true);
+    w5_step_gate_ = w5::DualEventStepGate{};
 
     // Wave s11p62: GPU-resident BF16 token_embd supported via launch_embd_bf16*.
     // STRATA_GLIMMER_EMBD_CPU=1 forces CPU residency; =0 forces GPU residency;
@@ -1273,18 +1312,20 @@ class GlimmerE2EGpuRunner {
         }
       };
 
-      if (use_hip_graph_ && compute_logits) {
+      if (use_hip_graph_ && compute_logits &&
+          is_in_capture_buckets(w5_capture_buckets_, 1u)) {
         const e2e_hip::StepStateDev st{token_id, pos};
         {
-      const e2e_hip::StepStateDev* st_src = &st;
-      if (h_step_state_pinned_) { *h_step_state_pinned_ = st; st_src = h_step_state_pinned_; }
-      (void)hipMemcpyAsync(d_step_state_, st_src, sizeof(st), hipMemcpyHostToDevice, stream_);
-    }
+          const e2e_hip::StepStateDev* st_src = &st;
+          if (h_step_state_pinned_) { *h_step_state_pinned_ = st; st_src = h_step_state_pinned_; }
+          (void)hipMemcpyAsync(d_step_state_, st_src, sizeof(st), hipMemcpyHostToDevice, stream_);
+        }
         if (decode_graph_exec_ == nullptr) {
           hipGraph_t g = nullptr;
           if (hipStreamBeginCapture(stream_, hipStreamCaptureModeRelaxed) == hipSuccess) {
             emit_q8_1_body(true);
             if (hipStreamEndCapture(stream_, &g) == hipSuccess && g != nullptr) {
+              (void)graph_all_nodes_skippable(g);
               if (hipGraphInstantiate(&decode_graph_exec_, g, nullptr, nullptr, 0) != hipSuccess) {
                 decode_graph_exec_ = nullptr;
               }
@@ -2710,8 +2751,19 @@ class GlimmerE2EGpuRunner {
                                  stream_ctx_ && ev_tap_ready_ && ev_ctx_done_;
     const bool dump_logits_active = logits_all && !dump_logits_path_.empty() &&
                                     (dump_logits_rounds_done_ < dump_logits_max_rounds_);
+    const uint32_t spec_toks = capture_df2_taps ? static_cast<uint32_t>(M) : 0u;
+    const uint32_t prefill_toks = capture_df2_taps ? 0u : static_cast<uint32_t>(M);
+    const auto w5_slice = w5::MixedBatchSlicePlan::plan(
+        capture_df2_taps ? 1u : 0u, spec_toks, prefill_toks,
+        static_cast<uint32_t>(M),
+        (df2_.block_size > 1) ? static_cast<uint32_t>(df2_.block_size - 1) : 0u,
+        /*all_prefix_masks_true=*/!use_tree);
+    const bool m_bucket_ok =
+        is_in_capture_buckets(w5_capture_buckets_, static_cast<uint32_t>(M)) ||
+        (df2_.loaded && M == df2_.block_size);
     const bool can_graph = !dump_logits_active && use_hip_graph_ && capture_df2_taps && logits_all &&
-                           (M == 16 || (!use_tree && M == 8));
+                           m_bucket_ok && (M == 16 || (!use_tree && M == 8)) &&
+                           (use_tree || w5_slice.use_zero_copy_spec_prefix);
 
     if (ctx_inflight_) {
       (void)hipStreamWaitEvent(stream_, ev_ctx_done_, 0);
@@ -2806,6 +2858,7 @@ class GlimmerE2EGpuRunner {
           enqueue_forward_batched_body(M, 0, true, true, false, &d_step_state_->pos,
                                        0, -1, true, false, false, use_tree);
           if (hipStreamEndCapture(stream_, &graph) == hipSuccess && graph != nullptr) {
+            (void)graph_all_nodes_skippable(graph);
             if (hipGraphInstantiate(&target_graph, graph, nullptr, nullptr, 0) != hipSuccess) {
               target_graph = nullptr;
             }
@@ -2868,6 +2921,11 @@ class GlimmerE2EGpuRunner {
         out_argmax[0] = h_verify_argmax_pinned_[0];
       } else {
         (void)hipMemcpyAsync(out_argmax.data(), d_bargmax_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
+        (void)hipStreamSynchronize(stream_);
+      }
+    } else {
+      const w5::PrefillHostLengthGuard pf_guard{true, true};
+      if (!pf_guard.can_avoid_d2h_sync()) {
         (void)hipStreamSynchronize(stream_);
       }
     }
@@ -3444,12 +3502,16 @@ class GlimmerE2EGpuRunner {
       if (h_step_state_pinned_) { *h_step_state_pinned_ = st; st_src = h_step_state_pinned_; }
       (void)hipMemcpyAsync(d_step_state_, st_src, sizeof(st), hipMemcpyHostToDevice, stream_);
     }
+      const bool draft_bucket_ok =
+          is_in_capture_buckets(w5_capture_buckets_, static_cast<uint32_t>(M)) ||
+          (M == df2_.block_size);
       hipGraphExec_t& dgraph = (M == 8) ? draft_graph_exec_m8_ : draft_graph_exec_;
-      if ((M == 16 || M == 8) && !dgraph) {
+      if (draft_bucket_ok && (M == 16 || M == 8) && !dgraph) {
         hipGraph_t graph = nullptr;
         if (hipStreamBeginCapture(stream_, hipStreamCaptureModeRelaxed) == hipSuccess) {
           enqueue_df2_draft_body(0, 0, &d_step_state_->pos, &d_step_state_->token_id, M);
           if (hipStreamEndCapture(stream_, &graph) == hipSuccess && graph != nullptr) {
+            (void)graph_all_nodes_skippable(graph);
             if (hipGraphInstantiate(&dgraph, graph, nullptr, nullptr, 0) != hipSuccess) {
               dgraph = nullptr;
             }
@@ -3457,7 +3519,7 @@ class GlimmerE2EGpuRunner {
           }
         }
       }
-      if ((M == 16 || M == 8) && dgraph) {
+      if (draft_bucket_ok && (M == 16 || M == 8) && dgraph) {
         if (hipGraphLaunch(dgraph, stream_) != hipSuccess) {
           enqueue_df2_draft_body(ctx_len, anchor_tok, nullptr, nullptr, M);
         }
@@ -3469,10 +3531,19 @@ class GlimmerE2EGpuRunner {
     }
 
     out_block16.resize(static_cast<size_t>(M));
-    if (h_block16_pinned_ && M <= 16) {
+    const auto d2h_plan = w5::AsyncDraftD2HPlan::build(
+        /*pin_memory_available=*/(h_block16_pinned_ != nullptr && M <= 16),
+        /*has_non_chunked_req=*/true,
+        /*has_dsa_indices=*/false);
+    if (d2h_plan.copy_topk_index) {
       (void)hipMemcpyAsync(h_block16_pinned_, df2_.d_toks, static_cast<size_t>(M) * sizeof(int32_t),
                            hipMemcpyDeviceToHost, stream_);
-      (void)hipStreamSynchronize(stream_);
+      if (d2h_plan.record_single_retire_event && ev_draft_retire_) {
+        (void)hipEventRecord(ev_draft_retire_, stream_);
+        (void)hipEventSynchronize(ev_draft_retire_);
+      } else {
+        (void)hipStreamSynchronize(stream_);
+      }
       std::memcpy(out_block16.data(), h_block16_pinned_, static_cast<size_t>(M) * sizeof(int32_t));
     } else {
       (void)hipMemcpyAsync(out_block16.data(), df2_.d_toks, static_cast<size_t>(M) * sizeof(int32_t),
@@ -3689,6 +3760,7 @@ class GlimmerE2EGpuRunner {
 
     if (df2_.loaded && !df2_.slab_offloaded && df2_.d_slab != nullptr) {
       adaptive_width_ctrl_.reset();
+      w5_step_gate_ = w5::DualEventStepGate{};
       std::vector<int32_t> block16;
       std::vector<int32_t> verify_argmax;
       while (gen_ids.size() < max_new_tokens && pos + df2_.block_size < static_cast<int>(max_ctx_)) {
@@ -3738,9 +3810,12 @@ class GlimmerE2EGpuRunner {
           }
           const int L = accepted + 1;  // accepted drafts + 1 bonus target token (Lean Thm 76)
           adaptive_width_ctrl_.record_round(L, active_m);
-          if (!ctx_inflight_) {
+          if (!ctx_inflight_ &&
+              !w5_step_gate_.can_enqueue_continuing_immediately(
+                  /*decision_ready_signaled=*/false, /*any_block_done=*/false)) {
             df2_commit_context(L, pos, 0);
           }
+          w5_step_gate_.advance();
           auto td3 = std::chrono::steady_clock::now();
 
           df2_draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
@@ -4034,6 +4109,7 @@ class GlimmerE2EGpuRunner {
     int pos = total_p;
     if (df2_.loaded && !df2_.slab_offloaded && df2_.d_slab != nullptr) {
       adaptive_width_ctrl_.reset();
+      w5_step_gate_ = w5::DualEventStepGate{};
       std::vector<int32_t> block16;
       std::vector<int32_t> verify_argmax;
       std::vector<int32_t> chunk;
@@ -4083,9 +4159,12 @@ class GlimmerE2EGpuRunner {
           }
           const int L = accepted + 1;
           adaptive_width_ctrl_.record_round(L, active_m);
-          if (!ctx_inflight_) {
+          if (!ctx_inflight_ &&
+              !w5_step_gate_.can_enqueue_continuing_immediately(
+                  /*decision_ready_signaled=*/false, /*any_block_done=*/false)) {
             df2_commit_context(L, pos, 0);
           }
+          w5_step_gate_.advance();
           ++df2_steps;
           df2_accepted += static_cast<uint64_t>(L);
           for (int k = 0; k < L; ++k) {
@@ -4140,6 +4219,7 @@ class GlimmerE2EGpuRunner {
     free_batched_scratch();
     loras_.clear();
     prefix_cache_.invalidate(lora_epoch_);
+    if (ev_draft_retire_) { (void)hipEventDestroy(ev_draft_retire_); ev_draft_retire_ = nullptr; }
     if (ev_ctx_done_) { (void)hipEventDestroy(ev_ctx_done_); ev_ctx_done_ = nullptr; }
     if (ev_tap_ready_) { (void)hipEventDestroy(ev_tap_ready_); ev_tap_ready_ = nullptr; }
     if (stream_ctx_) { (void)hipStreamDestroy(stream_ctx_); stream_ctx_ = nullptr; }
@@ -4191,7 +4271,10 @@ class GlimmerE2EGpuRunner {
   hipStream_t stream_ctx_ = nullptr;
   hipEvent_t ev_tap_ready_ = nullptr;
   hipEvent_t ev_ctx_done_ = nullptr;
+  hipEvent_t ev_draft_retire_ = nullptr;
   bool ctx_inflight_ = false;
+  w5::CaptureBucketList w5_capture_buckets_ = w5::compute_capture_buckets(16u, true);
+  w5::DualEventStepGate w5_step_gate_{};
   void* d_weights_slab_ = nullptr;
   size_t weights_slab_bytes_ = 0;
   void* d_swa_kv_slab_ = nullptr;

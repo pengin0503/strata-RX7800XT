@@ -418,16 +418,15 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
                     }
                 }
             }
-            const unsigned m_act = qsa_ballot(full_match);
-            if (m_act) {
+            unsigned m_act = qsa_ballot(full_match);
+            while (m_act) {
                 const int leader = __ffs((int) m_act) - 1;
                 const int lbin = qsa_readlane(bin, leader);
-                const unsigned m_same = qsa_ballot(full_match && bin == lbin);
+                const unsigned m_same = m_act & qsa_ballot(bin == lbin);
                 if (lane == leader) {
                     atomicAdd(&hist[warp][lbin], __popc(m_same) * R);
-                } else if (full_match && bin != lbin) {
-                    atomicAdd(&hist[warp][bin], R);
                 }
+                m_act &= ~m_same;
             }
         }
         STRATA_HIP_LDS_BARRIER();
@@ -918,13 +917,13 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_hist_kernel(const fl
         const unsigned same = __match_any_sync(0xffffffffu, bin);
         if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&h[warp][bin], __popc(same) * R);
 #elif defined(__HIP_PLATFORM_AMD__) &&(defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)))        // Wave32 warp-aggregated leader bin via __ballot + v_readlane_b32 (zero ds_bpermute)
-        const unsigned pend = static_cast<unsigned>(__ballot(bin >= 0));
-        if (pend) {
-            const int leader = __ffs(pend) - 1;
+        unsigned pend = static_cast<unsigned>(__ballot(bin >= 0));
+        while (pend) {
+            const int leader = __ffs((int) pend) - 1;
             const int lb = __builtin_amdgcn_readlane(bin, leader);
-            const unsigned same = static_cast<unsigned>(__ballot(bin == lb));
+            const unsigned same = pend & static_cast<unsigned>(__ballot(bin == lb));
             if (lane == leader) atomicAdd(&h[warp][lb], __popc(same) * R);
-            else if (bin >= 0 && bin != lb) atomicAdd(&h[warp][bin], R);
+            pend &= ~same;
         }
 #elif defined(__HIP_PLATFORM_AMD__)
         // Wave64 half-wave warp-aggregated leader bin via qsa_ballot + qsa_readlane (avoids 64-bit mask truncation & double-counting)

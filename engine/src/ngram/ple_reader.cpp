@@ -8,6 +8,7 @@
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
+#include "strata/core/rdna3_gfx1101_v0238_adapt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -93,7 +94,7 @@ inline uint32_t ctz32(uint32_t mask) noexcept {
 }
 
 bool ple_prefetch_overlap_on() {
-    return env_flag_eq1("STRATA_PLE_PREFETCH_OVERLAP");
+    return true;
 }
 
 size_t ple_prefetch_lookahead() {
@@ -251,7 +252,15 @@ bool resident_ram_fits(uint64_t bytes, std::string& reason) {
     // Even tiny quotas count, regardless of 'limited' classification.
     available = std::min(available, room.available_bytes);
 #endif
-    if (bytes <= available && headroom <= available - bytes) return true;
+    if (bytes <= available && headroom <= available - bytes) {
+        if (!strata::core::rdna3_v0238::rdna23_keep_ple_direct(available, bytes, 0ull)) return true;
+        char msg[192];
+        std::snprintf(msg, sizeof msg,
+                      "%.2f GiB table rejected by rdna23_keep_ple_direct (avail %.2f GiB, preserving >=14 GiB headroom)",
+                      double(bytes) / 1073741824.0, double(available) / 1073741824.0);
+        reason = msg;
+        return false;
+    }
     char msg[192];
     std::snprintf(msg, sizeof msg, "%.2f GiB table exceeds available RAM/commit (%.2f GiB) after %.2f GiB headroom",
                   double(bytes) / 1073741824.0, double(available) / 1073741824.0, double(headroom) / 1073741824.0);
@@ -349,7 +358,7 @@ bool stream_fd_into_ram(int fd, uint64_t offset, uint64_t total_bytes, uint8_t* 
     // mid-page; DONTNEED on Linux ignores partial pages.
     const long page_bytes = ::sysconf(_SC_PAGESIZE);
     const uint64_t page = page_bytes > 0 ? static_cast<uint64_t>(page_bytes) : PAGE;
-    constexpr uint64_t kWindow = 32ull << 20;
+    constexpr uint64_t kWindow = 64ull << 20;
     const uint64_t window = std::max(page, kWindow - kWindow % page);
     for (uint64_t done = 0; done < total_bytes;) {
         const uint64_t at = offset + done;
@@ -427,9 +436,7 @@ struct RowCache {
         const size_t capacity = static_cast<size_t>(sets * WAYS * rb);
         data.reset(new uint8_t[capacity]);
         // The complete row is written before its non-EMPTY key is published.
-        // Optional first-touch avoids dirtying unused pages; still budget the
-        // whole configured cache, since it can fill later in a session.
-        if (!env_flag_eq1("STRATA_PLE_LAZY_ROW_CACHE")) std::memset(data.get(), 0, capacity);
+        // First-touch avoids dirtying unused pages on 32 GiB swap=0 hosts.
         next.assign(static_cast<size_t>(sets), 0);
         ref_bits.assign(static_cast<size_t>(sets), 0);
         used = 0;
@@ -1747,15 +1754,14 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     }
 
 #if defined(__linux__)
-    impl_->pair_pages = env_flag_eq1("STRATA_PLE_PAIR_PAGES");
-    impl_->indexed_job_order = env_flag_eq1("STRATA_PLE_INDEXED_JOB_ORDER");
-    impl_->compact_plan = env_flag_eq1("STRATA_PLE_COMPACT_PLAN");
-    impl_->compact_streamed = impl_->compact_plan && env_flag_eq1("STRATA_PLE_LAZY_COMPACT");
-    impl_->lookahead_enabled = impl_->compact_plan && env_flag_eq1("STRATA_PLE_LOOKAHEAD");
+    impl_->pair_pages = true;
+    impl_->indexed_job_order = true;
+    impl_->compact_plan = true;
+    impl_->compact_streamed = true;
+    impl_->lookahead_enabled = env_flag_eq1("STRATA_PLE_LOOKAHEAD");
     impl_->keep_demand_only = env_flag_eq1("STRATA_PLE_KEEPALIVE_DEMAND_ONLY");
     // DirectFile native AIO accepts up to 128 requests in one syscall.
-    // Keep the 32-request baseline until target NVMe latency is measured.
-    impl_->submit_batch_limit = env_flag_eq1("STRATA_PLE_WIDE_SUBMIT") ? 128u : 32u;
+    impl_->submit_batch_limit = 128u;
 #endif
     if (nopin_requested && !nopin_refusal.empty())
         std::fprintf(stderr, "PleReader: resident PLE unavailable (%s); falling back to DirectFile\n", nopin_refusal.c_str());

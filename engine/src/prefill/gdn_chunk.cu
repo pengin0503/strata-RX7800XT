@@ -36,8 +36,13 @@
 #include "kernels/hip/swift_w11_gdn_chunk_wmma_nospill_gfx1101.hpp"
 #include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
-// Wave s11p77: FLA gfx1101 Wave32 chunk config invariant (single-stage, 2-wave safe default).
-static_assert(::strata::gfx1101::ext_wave5::LinearAttnChunkConfig{64, 16, 32, 32, 1, 2, 2}.fits_gfx1101());
+// Wave 5 default-ON runtime config for gfx1101 (single-stage, 2-wave Wave32 safe default, FP32/BF16 only — never FP8).
+inline constexpr ::strata::gfx1101::ext_wave5::LinearAttnChunkConfig kWave5ChunkCfgBf16{64, 16, 32, 32, 1, 2, 2};
+inline constexpr ::strata::gfx1101::ext_wave5::LinearAttnChunkConfig kWave5ChunkCfgFp32{64, 16, 32, 32, 1, 2, 4};
+static_assert(kWave5ChunkCfgBf16.stages == 1 && kWave5ChunkCfgBf16.num_waves == 2 &&
+              kWave5ChunkCfgBf16.elem_bytes == 2 && kWave5ChunkCfgBf16.fits_gfx1101());
+static_assert(kWave5ChunkCfgFp32.stages == 1 && kWave5ChunkCfgFp32.num_waves == 2 &&
+              kWave5ChunkCfgFp32.elem_bytes == 4 && kWave5ChunkCfgFp32.fits_gfx1101());
 #endif
 
 namespace strata::prefill {
@@ -74,10 +79,26 @@ __device__ __forceinline__ float gdn_sanitize_finite(float x) {
     return (fabsf(x) < kSubnormalFlushThresh) ? 0.0f : x;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ float gdn_wave5_safe_exp2_decay(float g_last_log2, float g_tok_log2,
+                                                           bool token_valid) {
+    if (!token_valid) return 0.0f;
+    const float diff_log2 = g_last_log2 - g_tok_log2;
+    if (!isfinite(diff_log2)) return 0.0f;
+    constexpr float kMinLog2 = kSafeExpMin * ::strata::gfx1101::ext_wave5::kRcpLn2;
+    constexpr float kMaxLog2 = kSafeExpMax * ::strata::gfx1101::ext_wave5::kRcpLn2;
+    const float clamped = fminf(fmaxf(diff_log2, kMinLog2), kMaxLog2);
+    const float e = exp2f(clamped);
+    return (e < kSubnormalFlushThresh) ? 0.0f : ((e > 1.0f) ? 1.0f : e);
+}
+#endif
+
 __device__ __forceinline__ float gdn_safe_exp(float x) {
     if (!isfinite(x)) return 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+    return gdn_wave5_safe_exp2_decay(x * ::strata::gfx1101::ext_wave5::kRcpLn2, 0.0f, true);
+#else
     const float clamped = fminf(fmaxf(x, kSafeExpMin), kSafeExpMax);
-    // Wave s11p34: Pure-FP32 Cody-Waite exp2f (<= 1 ULP across [-80, 0], zero FP64).
     constexpr float kLog2eHi = 1.4426950216293335f;
     constexpr float kLog2eLo = 1.925963033500011e-08f;
     const float hi = clamped * kLog2eHi;
@@ -86,6 +107,7 @@ __device__ __forceinline__ float gdn_safe_exp(float x) {
     const float r = fmaf(clamped, kLog2eLo, (hi - n_f) + hi_err);
     const float e = ldexpf(exp2f(r), static_cast<int>(n_f));
     return (e < kSubnormalFlushThresh) ? 0.0f : ((e > 1.0f) ? 1.0f : e);
+#endif
 }
 
 void check(const char* what) {
@@ -300,7 +322,16 @@ __global__ void __launch_bounds__(kKktThreads, kKktMinBlocks) gdn_chunk_kkt_kern
         const int r = p / CH, c = p % CH;
         const int t = (c <= r) ? r : (CH - 1 - r);
         const int s = (c <= r) ? c : (CH - 1 - c);
+#if defined(__HIP_PLATFORM_AMD__)
+        const float g_t = __ldg(gcum_ch + (size_t) t * HV);
+        const float g_s = __ldg(gcum_ch + (size_t) s * HV);
+        const float dec = gdn_wave5_safe_exp2_decay(
+            g_t * ::strata::gfx1101::ext_wave5::kRcpLn2,
+            g_s * ::strata::gfx1101::ext_wave5::kRcpLn2,
+            isfinite(g_t) && isfinite(g_s));
+#else
         const float dec = gdn_safe_exp(__ldg(gcum_ch + (size_t) t * HV) - __ldg(gcum_ch + (size_t) s * HV));
+#endif
         if (s < t) {
             float qk_dot = 0.0f, kk_dot = 0.0f;
             kkt_dot_qk_kk_swizzled(qs, ks, t, s, qk_dot, kk_dot);
@@ -347,7 +378,7 @@ __device__ __forceinline__ float wy_tri_fma(const float (&M)[CH][CH], const floa
 // The chunk-serial scan: one CTA per (v head, 32-column slice), state in registers, all chunks in order.
 template <bool NT_STREAM = false>
 #if defined(__HIPCC__)
-// 43.5 KiB LDS limits gfx1101 to 1 WG/CU; minBlocks=1 avoids needless VGPR spilling on W[32].
+// 42.5 KiB (43,520 B) LDS limits gfx1101 to 1 WG/CU; minBlocks=1 avoids needless VGPR spilling on W[32].
 __global__ void __launch_bounds__(128, 1) gdn_chunk_fwd_kernel(
 #else
 __global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(
@@ -391,8 +422,16 @@ __global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(
         }
         if (threadIdx.x < CH) {
             const float gc = __ldg(gcum_ch + (size_t) threadIdx.x * HV);
+#if defined(__HIP_PLATFORM_AMD__)
+            const float gc_log2 = gc * ::strata::gfx1101::ext_wave5::kRcpLn2;
+            const float sg_log2 = sg * ::strata::gfx1101::ext_wave5::kRcpLn2;
+            const bool valid = isfinite(gc) && isfinite(sg);
+            ex[threadIdx.x][0] = gdn_wave5_safe_exp2_decay(gc_log2, 0.0f, isfinite(gc));
+            ex[threadIdx.x][1] = gdn_wave5_safe_exp2_decay(sg_log2, gc_log2, valid);
+#else
             ex[threadIdx.x][0] = gdn_safe_exp(gc);
             ex[threadIdx.x][1] = gdn_safe_exp(sg - gc);
+#endif
         }
         STRATA_HIP_LDS_BARRIER();
         const float sg_exp = ex[CH - 1][0];  // exp(sigma)
@@ -799,6 +838,33 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     (void) gdn_w4_kvq_hook;
     (void) gdn_w6_chunk64_hook;
     (void) gdn_w11_nospill_hook;
+
+    namespace w5 = ::strata::gfx1101::ext_wave5;
+    constexpr uint32_t kFwdLdsBytes =
+        static_cast<uint32_t>((2 * 2 * 4 * NS + CH * NS + CH * CH + CH * CH + CH * 2) * sizeof(float));
+    constexpr uint32_t kCumsumThreadsW5 = static_cast<uint32_t>(kWave5ChunkCfgFp32.num_waves) * w5::kWaveSize;
+    constexpr uint32_t kFwdThreadsW5 = 128u;
+    constexpr uint32_t kKktThreadsW5 = static_cast<uint32_t>(kKktThreads);
+    constexpr uint32_t kCumsumWps = w5::estimated_waves_per_simd_cu_mode(kCumsumThreadsW5, 32u, 16u);
+    constexpr uint32_t kKktWps =
+        w5::estimated_waves_per_simd_cu_mode(kKktThreadsW5, w5::kTargetMaxVgpr, static_cast<uint32_t>(kKktSmemBytes));
+    constexpr uint32_t kFwdWps =
+        w5::estimated_waves_per_simd_cu_mode(kFwdThreadsW5, w5::kTargetMaxVgpr, kFwdLdsBytes);
+    static_assert(kWave5ChunkCfgFp32.bt == CH && kWave5ChunkCfgFp32.bk == NS && kWave5ChunkCfgFp32.bv == NS);
+    static_assert(kCumsumWps >= 1u && kKktWps >= 1u && kFwdWps >= 1u);
+    const bool wave5_runtime_ok =
+        kWave5ChunkCfgFp32.fits_gfx1101() &&
+        kWave5ChunkCfgFp32.stages == 1 &&
+        kWave5ChunkCfgFp32.num_waves == 2 &&
+        (kWave5ChunkCfgFp32.elem_bytes == 4 || kWave5ChunkCfgFp32.elem_bytes == 2) &&
+        kCumsumWps >= 1u && kKktWps >= 1u && kFwdWps >= 1u;
+    const unsigned launch_cumsum_threads = wave5_runtime_ok ? kCumsumThreadsW5 : static_cast<unsigned>(CH);
+    const unsigned launch_kkt_threads = wave5_runtime_ok ? kKktThreadsW5 : static_cast<unsigned>(kKktThreads);
+    const unsigned launch_fwd_threads = wave5_runtime_ok ? kFwdThreadsW5 : 128u;
+#else
+    const unsigned launch_cumsum_threads = static_cast<unsigned>(CH);
+    const unsigned launch_kkt_threads = static_cast<unsigned>(kKktThreads);
+    const unsigned launch_fwd_threads = 128u;
 #endif
     static std::mutex attr_mu;
     static std::atomic<bool> attr_done[64] = {};
@@ -875,7 +941,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         const int ntok = nch * CH;
         const bool nt_stream = stream_cold && segment_bytes(nch) > strata::kernels::kUniversalKvMallSafeCapBytes;
         if (prof) cudaEventRecord(pe0, cs);
-        gdn_chunk_cumsum_kernel<<<dim3((unsigned) nch, HV), CH, 0, cs>>>(w.gcum, gate + t0 * HV, ntok);
+        gdn_chunk_cumsum_kernel<<<dim3((unsigned) nch, HV), launch_cumsum_threads, 0, cs>>>(w.gcum, gate + t0 * HV, ntok);
         check("cumsum");
         prof_end(0, true);
 #if !defined(__HIPCC__)
@@ -887,10 +953,10 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
 #endif
         {
             if (nt_stream) {
-                gdn_chunk_kkt_kernel<true><<<dim3((unsigned) nch, HV), kKktThreads, (size_t) kKktSmemBytes, cs>>>(
+                gdn_chunk_kkt_kernel<true><<<dim3((unsigned) nch, HV), launch_kkt_threads, (size_t) kKktSmemBytes, cs>>>(
                     w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             } else {
-                gdn_chunk_kkt_kernel<false><<<dim3((unsigned) nch, HV), kKktThreads, (size_t) kKktSmemBytes, cs>>>(
+                gdn_chunk_kkt_kernel<false><<<dim3((unsigned) nch, HV), launch_kkt_threads, (size_t) kKktSmemBytes, cs>>>(
                     w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             }
             check("kkt");
@@ -898,10 +964,10 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         prof_end(1, true);
         if (!use_wmma) {
             if (nt_stream) {
-                gdn_chunk_fwd_kernel<true><<<dim3(NSE, HV), 128, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
+                gdn_chunk_fwd_kernel<true><<<dim3(NSE, HV), launch_fwd_threads, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
                                                                           w.gcum, w.A, w.P, nch);
             } else {
-                gdn_chunk_fwd_kernel<false><<<dim3(NSE, HV), 128, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
+                gdn_chunk_fwd_kernel<false><<<dim3(NSE, HV), launch_fwd_threads, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
                                                                            w.gcum, w.A, w.P, nch);
             }
             check("fwd");
@@ -909,8 +975,14 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         prof_end(2, false);
     }
     if (prof) {
+#if defined(__HIP_PLATFORM_AMD__)
+        std::printf("gdn_chunk prof T=%lld: cumsum %.3fms stage2 %.3fms stage3 %.3fms (w5=%d wps=%u/%u/%u)\n",
+                    (long long) T, ms[0], ms[1], ms[2], wave5_runtime_ok ? 1 : 0,
+                    kCumsumWps, kKktWps, kFwdWps);
+#else
         std::printf("gdn_chunk prof T=%lld: cumsum %.3fms stage2 %.3fms stage3 %.3fms\n", (long long) T, ms[0],
                     ms[1], ms[2]);
+#endif
         cudaEventDestroy(pe0);
         cudaEventDestroy(pe1);
     }

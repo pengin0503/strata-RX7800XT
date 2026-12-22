@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include "q4_env.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #if defined(STRATA_USE_HIP)
 #include "swift_decode_gdn_qsa_gfx1101.hpp"
 #endif
@@ -354,7 +355,7 @@ void gdn_refresh_env() {
     g_gdn_env.tc_scan = env_int("STRATA_Q4_PF_GDN_TC", 1) != 0;
     const int cf_v = env_int("STRATA_Q4_GDN_CONV_FOLD", -1);
     g_gdn_env.conv_fold = cf_v >= 0 ? (cf_v != 0) : (env_int("STRATA_GDN_FUSE_GFX11", 1) != 0);
-    g_gdn_env.conv_tile = env_int("STRATA_Q4_CONV_TILE", 0);
+    g_gdn_env.conv_tile = env_int("STRATA_Q4_CONV_TILE", -1);
     g_gdn_env.legacy_double_tail = env_int("STRATA_Q4_GDN_LEGACY_DOUBLE_TAIL", 0) != 0;
 #if defined(STRATA_USE_HIP)
     g_gdn_env.state_bf16 = env_int("STRATA_Q4_GDN_STATE_BF16", 0) != 0;
@@ -558,21 +559,45 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         return launch_ok(err, "gdn_run(decode)");
     }
     const GdnEnvCfg& cfg = gdn_env();
+    namespace w5 = strata::gfx1101::ext_wave5;
+    const w5::LinearAttnChunkConfig w5_chunk{
+        /*bt=*/(N >= 64 ? 64 : 32), /*bc=*/16, /*bk=*/32, /*bv=*/32,
+        /*stages=*/1, /*num_waves=*/2, /*elem_bytes=*/2};
+    const bool w5_chunk_ok = w5_chunk.fits_gfx1101();
 #if defined(STRATA_USE_HIP)
     // HIP (gfx11 / gfx12): hoisted env config (zero per-layer std::getenv); STRATA_Q4_HIP_NO_CHUNK=1 forces window kernels.
-    const bool no_chunk = cfg.hip_no_chunk;
-    const bool tc_scan = cfg.tc_scan;
+    const bool no_chunk = cfg.hip_no_chunk || !w5_chunk_ok;
+    const bool tc_scan = cfg.tc_scan && w5_chunk_ok;
     // Wave 18 (Muse #5 GDN conv-fold, default ON on HIP; STRATA_Q4_GDN_CONV_FOLD=0 disables):
-    // folds conv+SiLU+L2 into compact FP16 hbuf (2x lower h VRAM bandwidth) + H16 WMMA prep/scan for full 64-token chunks.
-    if (tc_scan && !no_chunk && N >= 64) {
+    // folds conv+SiLU+L2 into compact FP16 hbuf (2x lower h VRAM bandwidth) + H16 WMMA prep/scan for full chunk_bt chunks.
+    if (tc_scan && !no_chunk && N >= w5_chunk.bt && w5_chunk.bt == 64) {
         if (cfg.conv_fold && gdn_wmma_conv_scan(st.hist, qkv, w.conv, sc.h, st.S, sc.gate, sc.beta, z, w.norm, kEps, kEps, sc.oc, N, y, stream)) {
             conv_hist_kernel<<<(C + 127) >> 7, 128, 0, stream>>>(st.hist, qkv, N, C);
             return launch_ok(err, "gdn_run(wmma conv-fold)");
         }
     }
 #endif
-    const int conv_tile = cfg.conv_tile;  // opt-in (default 0=OFF); valid: 8, 16, 32, 64
     const int c_blocks = C >> 7;
+    int conv_tile = cfg.conv_tile;
+#if defined(STRATA_USE_HIP)
+    if (conv_tile < 0) {
+        conv_tile = 0;
+        if (N >= 8 && c_blocks > 0) {
+            constexpr int kCands[4] = {64, 32, 16, 8};
+            for (int cand : kCands) {
+                if (cand <= w5_chunk.bt && N >= cand) {
+                    const uint32_t nt = w5::ceil_div_u32(static_cast<uint32_t>(N), static_cast<uint32_t>(cand));
+                    if (static_cast<uint32_t>(c_blocks) * nt >= w5::kNumCUs || cand == 8) {
+                        conv_tile = cand;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+#else
+    if (conv_tile < 0) conv_tile = 0;
+#endif
     if (conv_tile == 64) {
         conv_l2_temporal_tiled_kernel<64><<<dim3((N + 63) >> 6, c_blocks), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
     } else if (conv_tile == 32) {
@@ -588,7 +613,7 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     if (!launch_ok(err, "gdn_run(conv)")) return false;
     // the 64-token chunks (FP32 chunk-parallel scan, prefill/gdn_chunk.cu) then the remainder through the window kernels in groups of <= 16
 #if defined(STRATA_USE_HIP)
-    const int T64 = no_chunk ? 0 : (N & ~63);
+    const int T64 = (no_chunk || w5_chunk.bt < 64) ? 0 : (N & ~(w5_chunk.bt - 1));
 #else
     // Pascal (sm_60 / sm_61) cannot give prefill/gdn_chunk.cu its dynamic shared memory (> 48 KB per block: "gdn_chunk kkt: invalid argument"): below compute capability 7 every token goes through the
     // window kernels, as on HIP.  STRATA_Q4_NO_CHUNK=1 forces that path on any card (A/B)

@@ -167,6 +167,10 @@ struct VramKvSlot {
     size_t cap = 0, used = 0;
     uint64_t tag = 0;   // 0: free (kept for reuse by size)
     int dev = -1;
+    mutable uint64_t last_hit_epoch = 0;
+    mutable uint64_t access_count = 0;
+    uint64_t cost_depth = 0;
+    double cost_stamp = 0.0;
     struct LayerParts {
         std::array<size_t, 5> offset{};
         std::array<size_t, 5> bytes{};
@@ -177,7 +181,9 @@ struct VramKvSlot {
 struct VramKv {
     std::vector<std::unique_ptr<VramKvSlot>> slots;
     std::unordered_map<uint64_t, VramKvSlot*> slot_by_layer_tag;   // O(1) layer dev_tag -> live slot
-    uint64_t next_tag = 1;   // slot and layer tags, never reused
+    uint64_t next_tag = 1;       // slot and layer tags, never reused
+    uint64_t access_epoch = 1;   // monotonic LRU/ARC access clock
+    ::strata::gfx1101::ext_wave5::StateCostPolicy cost_policy{};
 };
 VramKv& vram_kv() { static VramKv v; return v; }
 size_t park_vram_budget() {
@@ -201,6 +207,10 @@ void vram_kv_release(VramKvSlot& s) {
     vram_kv_unlink_layers(s);
     s.tag = 0;
     s.used = 0;
+    s.last_hit_epoch = 0;
+    s.access_count = 0;
+    s.cost_depth = 0;
+    s.cost_stamp = 0.0;
 }   // free, kept for reuse
 void vram_kv_free(VramKvSlot& s) {
     vram_kv_release(s);
@@ -217,17 +227,19 @@ void vram_kv_free(VramKvSlot& s) {
 // to 64 MiB so a growing conversation's next parks reuse it, while the slots' total stays within the budget and
 // 1.5 GB of VRAM stays free beside it.  nullptr, with `why`, otherwise.
 VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
+    namespace w5 = ::strata::gfx1101::ext_wave5;
     VramKv& v = vram_kv();
     if (need == 0) { why = "empty"; return nullptr; }
     const size_t budget = park_vram_budget();
     if (budget == 0) { why = "off"; return nullptr; }
     VramKvSlot* best = nullptr;
     for (auto& s : v.slots)
-        if (s->tag == 0 && s->dev == dev && s->cap >= need && (best == nullptr || s->cap < best->cap)) best = s.get();
+        if (!w5::is_kv_content_hash(s->tag) && s->dev == dev && s->cap >= need &&
+            (best == nullptr || s->cap < best->cap)) best = s.get();
     if (best == nullptr) {
         size_t held = 0;
         for (size_t i = 0; i < v.slots.size();) {
-            if (v.slots[i]->tag != 0) {
+            if (w5::is_kv_content_hash(v.slots[i]->tag)) {
                 if (!conversation_detail::add(held, v.slots[i]->cap)) { why = "overflow"; return nullptr; }
                 ++i;
                 continue;
@@ -236,13 +248,80 @@ VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
             v.slots.erase(v.slots.begin() + (std::ptrdiff_t) i);
         }
         constexpr size_t kAlign64M = (size_t) 64 << 20;
+        constexpr size_t kReserve = (size_t) 3 << 29;
+        constexpr size_t kPageUnit = (size_t) 1 << 20;
+        auto to_pages = [&](size_t bytes) -> uint32_t {
+            const size_t p = (bytes + (kPageUnit - 1)) / kPageUnit;
+            return static_cast<uint32_t>((std::min)(p, static_cast<size_t>((std::numeric_limits<uint32_t>::max)())));
+        };
         if (need > (std::numeric_limits<size_t>::max)() - (kAlign64M - 1)) { why = "overflow"; return nullptr; }
         const size_t want = (need + (kAlign64M - 1)) & ~(kAlign64M - 1);
-        if (held > budget || want > budget - held) { why = "budget"; return nullptr; }
+        const uint32_t need_pages = to_pages(want);
+
         size_t fr = 0, tot = 0;
-        constexpr size_t kReserve = (size_t) 3 << 29;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < kReserve || fr - kReserve < want) {
-            (void) cudaGetLastError();
+        const bool mem_ok = (cudaMemGetInfo(&fr, &tot) == cudaSuccess);
+        if (!mem_ok) { (void) cudaGetLastError(); }
+        size_t avail_budget = (held <= budget) ? (budget - held) : 0;
+        size_t avail_vram = (mem_ok && fr >= kReserve) ? (fr - kReserve) : 0;
+
+        auto admit = w5::ReclaimBeforeSlotAllocResult::try_admit(
+            need_pages, to_pages(avail_budget), need_pages, to_pages(avail_vram));
+
+        if (!admit.can_alloc_slot && !v.slots.empty()) {
+            struct Victim {
+                size_t idx;
+                double priority;
+                uint64_t last_hit;
+            };
+            std::vector<Victim> t1, t2;
+            t1.reserve(v.slots.size());
+            t2.reserve(v.slots.size());
+            for (size_t i = 0; i < v.slots.size(); ++i) {
+                VramKvSlot& s = *v.slots[i];
+                if (!w5::is_kv_content_hash(s.tag) || s.dev != dev) continue;
+                double prio = s.cost_stamp;
+                (void) v.cost_policy.evaluate_pop(prio, s.cost_stamp, 0u, s.cost_depth, prio);
+                Victim vic{i, prio, s.last_hit_epoch};
+                if (s.access_count >= 2u) t2.push_back(vic);
+                else t1.push_back(vic);
+            }
+            auto cmp = [](const Victim& a, const Victim& b) {
+                return a.priority < b.priority || (a.priority == b.priority && a.last_hit < b.last_hit);
+            };
+            std::sort(t1.begin(), t1.end(), cmp);
+            std::sort(t2.begin(), t2.end(), cmp);
+
+            w5::MonotonicArcBatchState arc{};
+            arc.virtual_t1_size = t1.size();
+            arc.target_t1_size = (t1.size() + t2.size()) / 2u;
+            std::vector<size_t> victims;
+            while (!admit.can_alloc_slot && (arc.t1_idx < t1.size() || arc.t2_idx < t2.size())) {
+                const bool pick_t1 = arc.pick_t1(arc.t1_idx < t1.size(), arc.t2_idx < t2.size(), false);
+                const size_t v_idx = pick_t1 ? t1[arc.t1_idx++].idx : t2[arc.t2_idx++].idx;
+                if (pick_t1 && arc.virtual_t1_size > 0u) --arc.virtual_t1_size;
+                const size_t freed_cap = v.slots[v_idx]->cap;
+                victims.push_back(v_idx);
+                if (!conversation_detail::add(avail_budget, freed_cap)) avail_budget = budget;
+                if (!conversation_detail::add(avail_vram, freed_cap)) avail_vram = (std::numeric_limits<size_t>::max)();
+                admit = w5::ReclaimBeforeSlotAllocResult::try_admit(
+                    need_pages, to_pages(avail_budget), need_pages, to_pages(avail_vram));
+            }
+            std::sort(victims.begin(), victims.end(), std::greater<size_t>());
+            for (size_t v_idx : victims) {
+                held = (v.slots[v_idx]->cap <= held) ? (held - v.slots[v_idx]->cap) : 0;
+                vram_kv_free(*v.slots[v_idx]);
+                v.slots.erase(v.slots.begin() + (std::ptrdiff_t) v_idx);
+            }
+            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
+                avail_vram = (fr >= kReserve) ? (fr - kReserve) : 0;
+            } else {
+                (void) cudaGetLastError();
+                avail_vram = 0;
+            }
+        }
+
+        if (held > budget || want > budget - held) { why = "budget"; return nullptr; }
+        if (!mem_ok || avail_vram < want) {
             why = "vram";
             return nullptr;
         }
@@ -256,17 +335,26 @@ VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
     vram_kv_unlink_layers(*best);
     best->tag = v.next_tag++;
     best->used = 0;
+    best->last_hit_epoch = v.access_epoch++;
+    best->access_count = 1u;
+    best->cost_depth = static_cast<uint64_t>(best->cap >> 12);
+    best->cost_stamp = v.cost_policy.restore_cost(0u, best->cost_depth);
     return best;
 }
-// The live slot on the current device holding parts under `tag` (nullptr: none, or tag 0)
+// The live slot on the current device holding parts under `tag` (nullptr: none, or invalid/zero tag)
 const VramKvSlot* vram_kv_find(uint64_t tag) {
-    if (tag == 0) return nullptr;
-    const auto& index = vram_kv().slot_by_layer_tag;
+    namespace w5 = ::strata::gfx1101::ext_wave5;
+    if (!w5::is_kv_content_hash(tag)) return nullptr;
+    VramKv& v = vram_kv();
+    const auto& index = v.slot_by_layer_tag;
     const auto it = index.find(tag);
-    if (it == index.end() || it->second == nullptr || it->second->tag == 0) return nullptr;
+    if (it == index.end() || it->second == nullptr || !w5::is_kv_content_hash(it->second->tag)) return nullptr;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
-    return it->second->dev == dev ? it->second : nullptr;
+    if (it->second->dev != dev) return nullptr;
+    it->second->last_hit_epoch = v.access_epoch++;
+    ++it->second->access_count;
+    return it->second;
 }
 // Whether the slot holds, under `tag`, at least sizes[i] bytes of every part i that has any; `at` gets the offsets
 bool vram_kv_locate(const VramKvSlot& s, uint64_t tag, const std::array<size_t,5>& sizes, std::array<size_t,5>& at) {
@@ -540,7 +628,23 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         error = "conversation snapshot: invalid unchanged prefix";
         return false;
     }
-    const int64_t whole_cells = (unchanged_tokens / l.page_size) * l.page_size;
+    namespace w5 = ::strata::gfx1101::ext_wave5;
+    const bool hybrid_kv = st.kv_hybrid;
+    const uint32_t block_sz = static_cast<uint32_t>(std::clamp<int64_t>(l.page_size, 0, UINT32_MAX));
+    const int64_t aligned_cells = (unchanged_tokens / l.page_size) * l.page_size;
+    const uint32_t policy_interval =
+        (hybrid_kv && block_sz > 0u) ? static_cast<uint32_t>(std::clamp<int64_t>(aligned_cells, 0, UINT32_MAX)) : 0u;
+    const w5::PrefixRetentionPolicy retention_policy{
+        policy_interval,
+        block_sz,
+        hybrid_kv,
+        /*eagle_or_mtp_enabled=*/(st.kv_mode == 2)};
+    if (!retention_policy.is_valid()) {
+        error = "conversation snapshot: invalid prefix retention policy";
+        return false;
+    }
+    const int64_t proof_backoff = static_cast<int64_t>(retention_policy.extra_swa_proof_blocks()) * l.page_size;
+    const int64_t whole_cells = std::max<int64_t>(0, aligned_cells - proof_backoff);
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
@@ -631,7 +735,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                               (st.kv_mode == 0 || on_device(src[i]));
             const auto rollback_slot_tag = [&]() {
                 const uint64_t old_tag = image.dev_tag;
-                if (old_tag != 0) {
+                if (::strata::gfx1101::ext_wave5::is_kv_content_hash(old_tag)) {
                     auto it = s.layer_parts.find(old_tag);
                     if (it != s.layer_parts.end()) {
                         for (int p_idx = 0; p_idx < 5; ++p_idx) {

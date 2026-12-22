@@ -4,6 +4,7 @@
 // Included exclusively by mix_mad1_gfx1101.cu at file scope.
 
 #include "strata/core/hipblaslt_algo_cache.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 #include <atomic>
 
@@ -86,7 +87,7 @@ __device__ __forceinline__ uint32_t f32x2_to_f16x2(float a, float b) {
 }
 
 template <int B, bool GROUP_BF16_SCALE>
-__global__ void __launch_bounds__(32, 8)
+__global__ void __launch_bounds__(32, 16)
 mix_mad1_dequant_to_f16_kernel(
     const uint8_t* __restrict__ codes,
     const void* __restrict__ scale_ptr,
@@ -117,7 +118,7 @@ mix_mad1_dequant_to_f16_kernel(
     for (int m = kSpan - 1; m >= 1; --m) {
         const int r_in_run = (chunk_in_run - m + kRunRows) & (kRunRows - 1);
         const uint8_t* rp = codes + static_cast<size_t>(run_base + r_in_run) * row_bytes + blk_byte_off;
-        const uint32_t c4 = load_4codes<B>(rp, lane);
+        const uint32_t c4 = unpack_4codes_prefill<B>(load_raw_word_prefill<B>(rp, lane), lane);
         s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
         s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
         s2 = ((s2 << B) | ((c4 >> (2 * B)) & kCodeMask)) & kStateMask;
@@ -127,7 +128,7 @@ mix_mad1_dequant_to_f16_kernel(
     for (int r = 0; r < kDqRows; ++r) {
         const int row = chunk_base + r;
         const uint8_t* rp = codes + static_cast<size_t>(row) * row_bytes + blk_byte_off;
-        const uint32_t c4 = load_4codes<B>(rp, lane);
+        const uint32_t c4 = unpack_4codes_prefill<B>(load_raw_word_prefill<B>(rp, lane), lane);
 
         s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
         s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
@@ -764,20 +765,27 @@ static inline bool env_mix_pf_wmma_v3() {
 }
 
 __device__ __forceinline__ void mix_wmma_swizzle_2d(int& pid_m, int& pid_n) {
-    const int num_pid_n = static_cast<int>(gridDim.x);
-    const int num_pid_m = static_cast<int>(gridDim.y);
-    const int pid = static_cast<int>(blockIdx.y) * num_pid_n + static_cast<int>(blockIdx.x);
-    constexpr int kGroupM = 8;
-    const int num_pid_in_group = kGroupM * num_pid_n;
-    const int group_id = pid / num_pid_in_group;
-    const int first_pid_m = group_id * kGroupM;
-    const int group_size_m = min(num_pid_m - first_pid_m, kGroupM);
-    const int rem = pid % num_pid_in_group;
-    pid_m = first_pid_m + (rem % group_size_m);
-    pid_n = rem / group_size_m;
+    const uint32_t tiles_n = static_cast<uint32_t>(gridDim.x);
+    const uint32_t tiles_m = static_cast<uint32_t>(gridDim.y);
+    const uint32_t pid = static_cast<uint32_t>(blockIdx.y) * tiles_n + static_cast<uint32_t>(blockIdx.x);
+    const auto coord = strata::gfx1101::ext_wave5::map_block_to_tile_grouped(
+        pid, tiles_m, tiles_n, 1u, 1u, strata::gfx1101::ext_wave5::kDefaultWGMNavi32);
+    pid_m = static_cast<int>(coord.row);
+    pid_n = static_cast<int>(coord.col);
 }
 
-template <int STRIDE, int BK>
+__device__ __forceinline__ int mix_wmma_b128_swizzle_col(int row, int col) {
+    return col ^ (((row >> 1) & 3) << 3);  // 16B-aligned in [0, 31], 2-way bank-conflict bound @ BK=32
+}
+
+__device__ __forceinline__ mix_h16 mix_wmma_ld16_swizzled(const uint16_t* row_ptr, int row, int kk) {
+    const uint4 a = *reinterpret_cast<const uint4*>(row_ptr + mix_wmma_b128_swizzle_col(row, kk));
+    const uint4 b = *reinterpret_cast<const uint4*>(row_ptr + mix_wmma_b128_swizzle_col(row, kk + 8));
+    const uint4 ab[2] = {a, b};
+    return __builtin_bit_cast(mix_h16, ab);
+}
+
+template <int STRIDE, int BK, bool SWIZZLE_B128 = false>
 __device__ __forceinline__ void mix_wmma_accum_2x4(
     const uint16_t (&sX)[128][STRIDE],
     const uint16_t (&sW)[128][STRIDE],
@@ -786,12 +794,15 @@ __device__ __forceinline__ void mix_wmma_accum_2x4(
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #pragma unroll
     for (int kk = 0; kk < BK; kk += 16) {
-        const mix_h16 a0 = mix_wmma_ld16(&sX[wm * 32 + sub][kk]);
-        const mix_h16 a1 = mix_wmma_ld16(&sX[wm * 32 + 16 + sub][kk]);
-        const mix_h16 b0 = mix_wmma_ld16(&sW[wn * 64 + sub][kk]);
-        const mix_h16 b1 = mix_wmma_ld16(&sW[wn * 64 + 16 + sub][kk]);
-        const mix_h16 b2 = mix_wmma_ld16(&sW[wn * 64 + 32 + sub][kk]);
-        const mix_h16 b3 = mix_wmma_ld16(&sW[wn * 64 + 48 + sub][kk]);
+        const int rx0 = wm * 32 + sub;
+        const int rx1 = rx0 + 16;
+        const int rw0 = wn * 64 + sub;
+        const mix_h16 a0 = SWIZZLE_B128 ? mix_wmma_ld16_swizzled(sX[rx0], rx0, kk) : mix_wmma_ld16(&sX[rx0][kk]);
+        const mix_h16 a1 = SWIZZLE_B128 ? mix_wmma_ld16_swizzled(sX[rx1], rx1, kk) : mix_wmma_ld16(&sX[rx1][kk]);
+        const mix_h16 b0 = SWIZZLE_B128 ? mix_wmma_ld16_swizzled(sW[rw0], rw0, kk) : mix_wmma_ld16(&sW[rw0][kk]);
+        const mix_h16 b1 = SWIZZLE_B128 ? mix_wmma_ld16_swizzled(sW[rw0 + 16], rw0 + 16, kk) : mix_wmma_ld16(&sW[rw0 + 16][kk]);
+        const mix_h16 b2 = SWIZZLE_B128 ? mix_wmma_ld16_swizzled(sW[rw0 + 32], rw0 + 32, kk) : mix_wmma_ld16(&sW[rw0 + 32][kk]);
+        const mix_h16 b3 = SWIZZLE_B128 ? mix_wmma_ld16_swizzled(sW[rw0 + 48], rw0 + 48, kk) : mix_wmma_ld16(&sW[rw0 + 48][kk]);
 
         acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
         acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
@@ -811,12 +822,27 @@ __device__ __forceinline__ void mix_wmma_store_2x4(
     float* __restrict__ Y,
     const mix_f8 (&acc)[2][4],
     int M, int N, int m0, int n0, int wm, int wn, int sub, int half) {
-    mix_wmma_store_2x4(Y, acc, M, N, m0, n0, wm, wn, sub, half);
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int col = n0 + wn * 64 + ni * 16 + sub;
+            if (col < N) {
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int row = m0 + wm * 32 + mi * 16 + 2 * v + half;
+                    if (row < M) {
+                        Y[static_cast<size_t>(row) * N + col] = acc[mi][ni][v];
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Wave 12: Double-buffered LDS 128x128 WMMA GEMM (STRATA_MIX_PF_WMMA_V3, default ON, =0 opt-out).
-// Cuts __syncthreads() in half (1 barrier per BK=32 tile instead of 2) using 40 KiB ping-pong LDS.
-__global__ void __launch_bounds__(256, 1)
+// Cuts __syncthreads() in half (1 barrier per BK=32 tile) using 32 KiB XOR-swizzled ping-pong LDS (2 WGs/CU on gfx1101).
+__global__ void __launch_bounds__(256, 2)
 mix_f16_wmma_gemm_128x128_v3_kernel(
     const uint16_t* __restrict__ X,
     const uint16_t* __restrict__ W,
@@ -824,11 +850,13 @@ mix_f16_wmma_gemm_128x128_v3_kernel(
     int M,
     int N,
     int K) {
-    constexpr int BM = 128, BN = 128, BK = 32, PAD = 8;
-    constexpr int STRIDE = BK + PAD;
+    constexpr int BM = 128, BN = 128, BK = 32;
+    constexpr int STRIDE = BK;
     __shared__ __align__(16) uint16_t sX[2][BM][STRIDE];
     __shared__ __align__(16) uint16_t sW[2][BN][STRIDE];
-    static_assert(sizeof(sX) + sizeof(sW) <= 65536u, "WMMA v3 ping-pong LDS exceeds gfx1101 64 KiB/CU");
+    static_assert(
+        strata::gfx1101::ext_wave5::align_lds_tensile_gfx11(sizeof(sX) + sizeof(sW)) <= 32768u,
+        "WMMA v3 ping-pong LDS must fit 2 WGs/CU in gfx1101 64 KiB/WG");
 
     int pid_m, pid_n;
     mix_wmma_swizzle_2d(pid_m, pid_n);
@@ -864,14 +892,20 @@ mix_f16_wmma_gemm_128x128_v3_kernel(
     const bool vn0 = (gn0 < N);
     const bool vn1 = (gn1 < N);
 
+    const int sw_col = mix_wmma_b128_swizzle_col(ld_row0, ld_col);
+    const bool fast_k =
+        ((K & 7) == 0) &&
+        (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(W)) & 15u) == 0u);
+    const size_t k_stride = static_cast<size_t>(K);
+
     int buf = 0;
-    *reinterpret_cast<uint4*>(&sX[0][ld_row0][ld_col]) =
+    *reinterpret_cast<uint4*>(&sX[0][ld_row0][sw_col]) =
         vm0 ? mix_wmma_load_u4_checked(X, gm0, K, ld_col) : make_uint4(0, 0, 0, 0);
-    *reinterpret_cast<uint4*>(&sX[0][ld_row1][ld_col]) =
+    *reinterpret_cast<uint4*>(&sX[0][ld_row1][sw_col]) =
         vm1 ? mix_wmma_load_u4_checked(X, gm1, K, ld_col) : make_uint4(0, 0, 0, 0);
-    *reinterpret_cast<uint4*>(&sW[0][ld_row0][ld_col]) =
+    *reinterpret_cast<uint4*>(&sW[0][ld_row0][sw_col]) =
         vn0 ? mix_wmma_load_u4_checked(W, gn0, K, ld_col) : make_uint4(0, 0, 0, 0);
-    *reinterpret_cast<uint4*>(&sW[0][ld_row1][ld_col]) =
+    *reinterpret_cast<uint4*>(&sW[0][ld_row1][sw_col]) =
         vn1 ? mix_wmma_load_u4_checked(W, gn1, K, ld_col) : make_uint4(0, 0, 0, 0);
     mix_lds_barrier();
 
@@ -881,18 +915,25 @@ mix_f16_wmma_gemm_128x128_v3_kernel(
         uint4 nx0 = make_uint4(0, 0, 0, 0), nx1 = make_uint4(0, 0, 0, 0);
         uint4 nw0 = make_uint4(0, 0, 0, 0), nw1 = make_uint4(0, 0, 0, 0);
         if (kn < K) {
-            if (vm0) nx0 = mix_wmma_load_u4_checked(X, gm0, K, kn + ld_col);
-            if (vm1) nx1 = mix_wmma_load_u4_checked(X, gm1, K, kn + ld_col);
-            if (vn0) nw0 = mix_wmma_load_u4_checked(W, gn0, K, kn + ld_col);
-            if (vn1) nw1 = mix_wmma_load_u4_checked(W, gn1, K, kn + ld_col);
+            if (fast_k && kn + BK <= K) {
+                if (vm0) nx0 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * k_stride + kn + ld_col);
+                if (vm1) nx1 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * k_stride + kn + ld_col);
+                if (vn0) nw0 = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * k_stride + kn + ld_col);
+                if (vn1) nw1 = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * k_stride + kn + ld_col);
+            } else {
+                if (vm0) nx0 = mix_wmma_load_u4_checked(X, gm0, K, kn + ld_col);
+                if (vm1) nx1 = mix_wmma_load_u4_checked(X, gm1, K, kn + ld_col);
+                if (vn0) nw0 = mix_wmma_load_u4_checked(W, gn0, K, kn + ld_col);
+                if (vn1) nw1 = mix_wmma_load_u4_checked(W, gn1, K, kn + ld_col);
+            }
         }
 
-        mix_wmma_accum_2x4<STRIDE, BK>(sX[buf], sW[buf], acc, wm, wn, sub);
+        mix_wmma_accum_2x4<STRIDE, BK, true>(sX[buf], sW[buf], acc, wm, wn, sub);
         if (kn < K) {
-            *reinterpret_cast<uint4*>(&sX[nbuf][ld_row0][ld_col]) = nx0;
-            *reinterpret_cast<uint4*>(&sX[nbuf][ld_row1][ld_col]) = nx1;
-            *reinterpret_cast<uint4*>(&sW[nbuf][ld_row0][ld_col]) = nw0;
-            *reinterpret_cast<uint4*>(&sW[nbuf][ld_row1][ld_col]) = nw1;
+            *reinterpret_cast<uint4*>(&sX[nbuf][ld_row0][sw_col]) = nx0;
+            *reinterpret_cast<uint4*>(&sX[nbuf][ld_row1][sw_col]) = nx1;
+            *reinterpret_cast<uint4*>(&sW[nbuf][ld_row0][sw_col]) = nw0;
+            *reinterpret_cast<uint4*>(&sW[nbuf][ld_row1][sw_col]) = nw1;
             mix_lds_barrier();
             buf = nbuf;
         }
@@ -1037,7 +1078,7 @@ mix_f16_wmma_gemm_128x128_v2_kernel(
 
 // JartX/vllm WMMA v4 64x32 tile (128 threads = 4 Wave32s, 7.5 KiB LDS = up to 4-5 WG/CU, register-prefetched next K-tile).
 // Eliminates 60-CU underfill & Tail Effect on small-N / small-M dense prefill shapes (hc_down, router, sh_gate/up, attn.k/v, 192K M=256).
-__global__ void __launch_bounds__(128, 4)
+__global__ void __launch_bounds__(128, 6)
 mix_f16_wmma_gemm_64x32_v2_kernel(
     const uint16_t* __restrict__ X,
     const uint16_t* __restrict__ W,

@@ -292,8 +292,17 @@ bool Verifier::commit(int n_keep, std::string& err) {
             err = "verify: invalid commit descriptor state";
             return false;
         }
+        const bool w5_commit_barrier =
+            ::strata::gfx1101::ext_wave5::in_place_shift_requires_wg_barrier(
+                ::strata::gfx1101::ext_wave5::MultiCtaVerifyConfig::kRdna3TreeThreads,
+                ::strata::gfx1101::ext_wave5::kWaveSize);
 #if defined(__linux__) && defined(STRATA_USE_HIP)
-        std::atomic_thread_fence(std::memory_order_release);
+        if (w5_commit_barrier) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            strata_store_fence();
+        } else {
+            std::atomic_thread_fence(std::memory_order_release);
+        }
 #else
         std::atomic_thread_fence(std::memory_order_seq_cst);
 #endif
@@ -365,11 +374,13 @@ bool Verifier::commit(int n_keep, std::string& err) {
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
         } else {
+            auto& w5 = verify_wave5_state(this);
             const cudaError_t re = cudaEventRecord(commit_done_, cs_);
             if (re != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
 #if defined(_WIN32)
             (void) cudaStreamQuery(cs_);
 #endif
+            w5.commit_gate.advance();
             commit_pending_ = true;
         }
     }

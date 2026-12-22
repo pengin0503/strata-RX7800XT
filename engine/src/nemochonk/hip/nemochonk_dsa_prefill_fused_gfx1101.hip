@@ -50,10 +50,12 @@
 #include "strata/gfx1101/arch_and_mem.cuh"
 #include "strata/gfx1101/wave32_dpp.cuh"
 #include "strata/gfx1101/fast_math_asm.cuh"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #else
 #include "../../../include/strata/gfx1101/arch_and_mem.cuh"
 #include "../../../include/strata/gfx1101/wave32_dpp.cuh"
 #include "../../../include/strata/gfx1101/fast_math_asm.cuh"
+#include "../../../include/strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #endif
 
 #ifdef __HIPCC__
@@ -168,7 +170,11 @@ __device__ __forceinline__ void prefill_rdna3_waitcnt_vmcnt4() noexcept {
   strata::gfx1101::isa::waitcnt_vmcnt<4>();
 }
 
-// Single-instruction RDNA3 v_exp_f32: exp(x) = exp2(x * 1.4426950408889634f).
+// Single-instruction RDNA3 v_exp_f32: exp(x) = exp2(x * ext_wave5::kRcpLn2).
+__device__ __forceinline__ float prefill_rdna3_exp2_f32(float x_log2) noexcept {
+  return strata::gfx1101::math::exp2_f32(x_log2);
+}
+
 __device__ __forceinline__ float prefill_rdna3_exp_f32(float x) noexcept {
   return strata::gfx1101::math::exp_f32(x);
 }
@@ -273,6 +279,7 @@ void dsa_sparse_mqa_prefill_w32(
   const uint64_t idx_row_base = static_cast<uint64_t>(tok) * topk;
   const uint32_t q_pos = q_offset + tok;
 
+  const float sm_scale_log2 = sm_scale * ::strata::gfx1101::ext_wave5::kRcpLn2;
   float m_running = -FLT_MAX;
   float l_running = 0.0f;
 
@@ -334,10 +341,10 @@ void dsa_sparse_mqa_prefill_w32(
         dot_local = fmaf(q_reg[6], khi.z, dot_local);
         dot_local = fmaf(q_reg[7], khi.w, dot_local);
 
-        const float score = prefill_wave32_sum(dot_local) * sm_scale;
+        const float score = prefill_wave32_sum(dot_local) * sm_scale_log2;
         const float m_new = fmaxf(m_running, score);
-        const float alpha = (l_running > 0.0f) ? prefill_rdna3_exp_f32(m_running - m_new) : 0.0f;
-        const float beta = prefill_rdna3_exp_f32(score - m_new);
+        const float alpha = (l_running > 0.0f) ? prefill_rdna3_exp2_f32(m_running - m_new) : 0.0f;
+        const float beta = prefill_rdna3_exp2_f32(score - m_new);
 
         const float4 vlo = v_tile_lo[buf];
         const float4 vhi = v_tile_hi[buf];
@@ -433,7 +440,7 @@ void dsa_sparse_mqa_prefill_w32(
     for (uint32_t w = 0u; w < kPrefillWavesPerBlock; ++w) {
       const float lw = s_l[w];
       if (lw > 0.0f) {
-        const float scale_w = prefill_rdna3_exp_f32(s_m[w] - m_global);
+        const float scale_w = prefill_rdna3_exp2_f32(s_m[w] - m_global);
         l_global = fmaf(lw, scale_w, l_global);
 #pragma unroll
         for (uint32_t j = 0u; j < kMaxElemsPerLane; ++j) {
@@ -511,6 +518,7 @@ void dsa_sparse_mqa_prefill_mtp_fast_w32(
   const uint64_t idx_row_base = static_cast<uint64_t>(tok) * topk;
   const uint32_t q_pos = q_offset + tok;
 
+  const float sm_scale_log2 = sm_scale * ::strata::gfx1101::ext_wave5::kRcpLn2;
   float m_running = -FLT_MAX;
   float l_running = 0.0f;
 
@@ -570,10 +578,10 @@ void dsa_sparse_mqa_prefill_mtp_fast_w32(
         dot_local = fmaf(q_reg[6], khi.z, dot_local);
         dot_local = fmaf(q_reg[7], khi.w, dot_local);
 
-        const float score = prefill_wave32_sum(dot_local) * sm_scale;
+        const float score = prefill_wave32_sum(dot_local) * sm_scale_log2;
         const float m_new = fmaxf(m_running, score);
-        const float alpha = (l_running > 0.0f) ? prefill_rdna3_exp_f32(m_running - m_new) : 0.0f;
-        const float beta = prefill_rdna3_exp_f32(score - m_new);
+        const float alpha = (l_running > 0.0f) ? prefill_rdna3_exp2_f32(m_running - m_new) : 0.0f;
+        const float beta = prefill_rdna3_exp2_f32(score - m_new);
 
         const float4 vlo = v_tile_lo[buf];
         const float4 vhi = v_tile_hi[buf];
@@ -748,6 +756,64 @@ void dsa_indexer_scores_tiled_w32(
       ((reinterpret_cast<uintptr_t>(k_idx) & 15u) == 0u);
 #endif
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+  if (k_vec128_aligned) {
+    const uint32_t max_k = (causal != 0u && q_pos + 1ull < static_cast<uint64_t>(t_all))
+                               ? static_cast<uint32_t>(q_pos + 1ull)
+                               : t_all;
+    const uint32_t k_base = k_tile_start + slot_begin;
+    const uint64_t lane_off = static_cast<uint64_t>(lane) * kMaxCompsPerLane;
+    if (k_base < max_k) {
+      float4 k_buf[2];
+      k_buf[0] = prefill_rdna3_global_load_b128_dlc(
+          k_idx + static_cast<uint64_t>(k_base) * idx_head_dim + lane_off);
+      uint32_t cur = 0u;
+      for (uint32_t t = 0u; t < kKeysPerWave && (k_base + t) < max_k; ++t) {
+        const uint32_t k_pos = k_base + t;
+        const bool has_next = (t + 1u < kKeysPerWave) && (k_pos + 1u < max_k);
+        const uint32_t nxt = cur ^ 1u;
+        if (has_next) {
+          k_buf[nxt] = prefill_rdna3_global_load_b128_dlc(
+              k_idx + static_cast<uint64_t>(k_pos + 1u) * idx_head_dim + lane_off);
+          strata::gfx1101::isa::waitcnt_vmcnt<1>();
+        } else {
+          prefill_rdna3_waitcnt_vmcnt0();
+        }
+        const float4 kv = k_buf[cur];
+        const float k_reg[4] = {kv.x, kv.y, kv.z, kv.w};
+        float total_score = 0.0f;
+        for (uint32_t h = 0u; h < num_idx_heads; ++h) {
+          float dot_h = 0.0f;
+#pragma unroll
+          for (uint32_t c = 0u; c < kMaxCompsPerLane; ++c) {
+            dot_h = fmaf(s_q[h][c][lane], k_reg[c], dot_h);
+          }
+          dot_h = prefill_wave32_sum(dot_h);
+          if (lane == 0u) {
+            if (use_relu != 0u) {
+              dot_h = fmaxf(0.0f, dot_h);
+            }
+            total_score = fmaf(s_w[h], dot_h, total_score);
+          }
+        }
+        if (lane == 0u) {
+          tile_scores_out[static_cast<uint64_t>(q_local) * t_all + k_pos] = total_score;
+        }
+        cur = nxt;
+      }
+    }
+    if (causal != 0u && lane == 0u) {
+      for (uint32_t t = 0u; t < kKeysPerWave; ++t) {
+        const uint32_t k_pos = k_base + t;
+        if (k_pos >= t_all) break;
+        if (k_pos > q_pos) {
+          tile_scores_out[static_cast<uint64_t>(q_local) * t_all + k_pos] = -FLT_MAX;
+        }
+      }
+    }
+    return;
+  }
+#endif
   for (uint32_t t = 0u; t < kKeysPerWave; ++t) {
     const uint32_t k_pos = k_tile_start + slot_begin + t;
     if (k_pos >= t_all) {
@@ -764,16 +830,6 @@ void dsa_indexer_scores_tiled_w32(
         k_idx + static_cast<uint64_t>(k_pos) * idx_head_dim +
         static_cast<uint64_t>(lane) * comps_per_lane;
     float k_reg[kMaxCompsPerLane];
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-    if (k_vec128_aligned) {
-      const float4 kv = prefill_rdna3_global_load_b128_dlc(k_ptr);
-      prefill_rdna3_waitcnt_vmcnt0();
-      k_reg[0] = kv.x;
-      k_reg[1] = kv.y;
-      k_reg[2] = kv.z;
-      k_reg[3] = kv.w;
-    } else
-#endif
     {
 #pragma unroll
       for (uint32_t c = 0u; c < kMaxCompsPerLane; ++c) {

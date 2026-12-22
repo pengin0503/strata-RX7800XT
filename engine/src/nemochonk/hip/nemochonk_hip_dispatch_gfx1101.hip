@@ -1466,6 +1466,14 @@ hipError_t dispatch_dsa_prefill_fused_gfx1101(
           (desc.idx_head_dim % kDispatchWave32) != 0U) {
         return hipErrorInvalidValue;
       }
+      const uint32_t bounded_q_tile = hip_gfx1101::compute_bounded_indexer_q_tile(desc.t_all);
+      const uint32_t max_q_tile =
+          std::min(bounded_q_tile, ::strata::nemochonk::rdna3_v0238::kPpPoolMaxChunk);
+      if (desc.q_tile_len > max_q_tile ||
+          hip_gfx1101::compute_indexer_tiled_scratch_bytes(desc.q_tile_len, desc.t_all) >
+              hip_gfx1101::kIndexerMaxScratchBytes) {
+        return hipErrorInvalidValue;
+      }
       const uint32_t num_kv_tiles =
           (desc.t_all + hip_gfx1101::kIndexerKvTile - 1U) / hip_gfx1101::kIndexerKvTile;
       const dim3 grid(num_kv_tiles, desc.q_tile_len, 1U);
@@ -1668,9 +1676,28 @@ hipError_t dispatch_gdp_wmma_chunk_prefill(
   if (!validate_gdp_wmma_config(desc.cfg)) {
     return hipErrorInvalidValue;
   }
+  const GdpWmmaLdsBudget lds_budget = compute_gdp_wmma_lds_budget(
+      desc.cfg.chunk_size, desc.cfg.k_dim, desc.cfg.v_dim, desc.cfg.force_scalar);
   if (desc.lds_budget_out != nullptr) {
-    *desc.lds_budget_out = compute_gdp_wmma_lds_budget(
-        desc.cfg.chunk_size, desc.cfg.k_dim, desc.cfg.v_dim, desc.cfg.force_scalar);
+    *desc.lds_budget_out = lds_budget;
+  }
+  const uint32_t waves_per_simd =
+      ::strata::gfx1101::ext_wave5::estimated_waves_per_simd_cu_mode(
+          kDispatchBlock256, 64U, lds_budget.peak_bytes);
+  if (waves_per_simd == 0U) {
+    return hipErrorInvalidConfiguration;
+  }
+  const int pair_count = (desc.num_chunks > 0) ? desc.num_chunks : desc.cfg.chunk_size;
+  const uint32_t wmma_bucket = static_cast<uint32_t>(
+      ::strata::nemochonk::rdna3_v0238::select_wmma_prefill_bucket(pair_count));
+  if (stats != nullptr) {
+    stats->wave5_last_waves_per_simd = waves_per_simd;
+    stats->v0238_last_wmma_prefill_bucket = wmma_bucket;
+  }
+  {
+    std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
+    global_hip_dispatch_stats().wave5_last_waves_per_simd = waves_per_simd;
+    global_hip_dispatch_stats().v0238_last_wmma_prefill_bucket = wmma_bucket;
   }
   if (desc.num_seqs <= 0 || desc.num_chunks <= 0) {
     return hipSuccess;
@@ -1981,6 +2008,30 @@ hipError_t dispatch_moe_wmma_mxfp4_rdna3(
     return hipErrorInvalidValue;
   }
   const MoeWmmaMxfp4Path path = select_moe_wmma_mxfp4_path(desc.num_tokens_m);
+  const uint32_t tm = (path == MoeWmmaMxfp4Path::Wmma16x16x16MGe16) ? 16U
+                      : (path == MoeWmmaMxfp4Path::NarrowTiledM6To15) ? 8U : 1U;
+  const Wave5GemmRuntimePlan gemm_plan = build_wave5_gemm_plan_gfx1101(
+      desc.num_tokens_m, desc.out_features_n, desc.in_features_k,
+      tm, 16U, 16U, 128U, 64U, 32768U);
+  {
+    std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
+    auto& g = global_hip_dispatch_stats();
+    ++g.wave5_gemm_plan_calls;
+    g.wave5_last_wgm = gemm_plan.wgm;
+    g.wave5_last_waves_per_simd = gemm_plan.waves_per_simd;
+    if (gemm_plan.streamk_workspace_bytes > g.wave5_streamk_workspace_peak_bytes) {
+      g.wave5_streamk_workspace_peak_bytes = gemm_plan.streamk_workspace_bytes;
+    }
+  }
+  if (stats != nullptr && stats != &global_hip_dispatch_stats()) {
+    ++stats->wave5_gemm_plan_calls;
+    stats->wave5_last_wgm = gemm_plan.wgm;
+    stats->wave5_last_waves_per_simd = gemm_plan.waves_per_simd;
+    if (gemm_plan.streamk_workspace_bytes > stats->wave5_streamk_workspace_peak_bytes) {
+      stats->wave5_streamk_workspace_peak_bytes = gemm_plan.streamk_workspace_bytes;
+    }
+  }
+  hipError_t err = hipErrorNotSupported;
   if (path == MoeWmmaMxfp4Path::SkinnyDecodeMLe5) {
     const uint64_t n_blocks = (static_cast<uint64_t>(desc.out_features_n) + 3ULL) / 4ULL;
     if (n_blocks > kGfx1101MaxGridX || desc.num_tokens_m > kGfx1101MaxGridY) {
@@ -1988,8 +2039,7 @@ hipError_t dispatch_moe_wmma_mxfp4_rdna3(
     }
     // Skinny-decode kernel requires non-null device routed_expert_ids and routed_token_ids metadata.
     (void)stream;
-    (void)stats;
-    return hipErrorNotSupported;
+    return err;
   } else {
     const uint64_t block_n = (desc.out_features_n >= 128U) ? 128ULL : 64ULL;
     const uint64_t n_tiles = (static_cast<uint64_t>(desc.out_features_n) + block_n - 1ULL) / block_n;
@@ -1999,8 +2049,7 @@ hipError_t dispatch_moe_wmma_mxfp4_rdna3(
     }
     // Prefill WMMA kernel requires non-null device sorted-block metadata arrays.
     (void)stream;
-    (void)stats;
-    return hipErrorNotSupported;
+    return err;
   }
 
   if (err == hipSuccess) {

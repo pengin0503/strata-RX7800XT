@@ -34,6 +34,7 @@
 #include "strata/gfx1101/arch_and_mem.cuh"
 #include "strata/gfx1101/fast_math_asm.cuh"
 #include "strata/gfx1101/quant_cvt.cuh"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #include "strata/gfx1101/wave32_dpp.cuh"
 #include "strata/gfx1101/wmma_tile.cuh"
 
@@ -83,7 +84,7 @@ __device__ __forceinline__ int32_t pack_i8x4_signed(uint32_t grid_u32, uint8_t s
 // Grid: ((N + 3) / 4, M, 1), Block: (128, 1, 1) -> 4 Wave32 warps = 4 rows/WG
 // ============================================================================
 template <int K>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128, (K <= 8192 ? 4 : 2))
 void glimmer_dp4a_gemv_q3_k_gfx1101(
     const uint8_t* __restrict__ W_q3k,
     const block_q8_1* __restrict__ X_q8_1,
@@ -95,14 +96,22 @@ void glimmer_dp4a_gemv_q3_k_gfx1101(
 
   constexpr int NB = K / 256;
   constexpr int Q8_PER_ROW = K / 32;
-  const int warp_id = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  const int row = blockIdx.x * 4 + warp_id;
-  const int tok = blockIdx.y;
-  if (row >= N || tok >= M) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int row = static_cast<int>(blockIdx.x) * 4 + warp_id;
+  const int tok = static_cast<int>(blockIdx.y);
+  if (tok >= M) return;
+
+  const block_q8_1* x_row = X_q8_1 + static_cast<size_t>(tok) * static_cast<size_t>(Q8_PER_ROW);
+  __shared__ block_q8_1 s_x[Q8_PER_ROW];
+  for (int i = tid; i < Q8_PER_ROW; i += 128) {
+    s_x[i] = x_row[i];
+  }
+  strata::gfx1101::isa::lds_barrier();
+  if (row >= N) return;
 
   const uint8_t* w_row = W_q3k + static_cast<size_t>(row) * static_cast<size_t>(NB) * sizeof(block_q3_K);
-  const block_q8_1* x_row = X_q8_1 + static_cast<size_t>(tok) * static_cast<size_t>(Q8_PER_ROW);
 
   float acc = 0.0f;
   // Each lane handles 1 sub-group of 8 elements per 256-elem super-block (32 * 8 = 256)
@@ -156,13 +165,12 @@ void glimmer_dp4a_gemv_q3_k_gfx1101(
       w_pack[k] = static_cast<int32_t>(pk);
     }
 
-    const block_q8_1& xblk = x_row[b * 8 + q8_sub];
+    const block_q8_1& xblk = s_x[b * 8 + q8_sub];
     const float dx = strata::gfx1101::math::sanitize_finite_f32(__half2float(__low2half(xblk.ds)));
     int32_t x_pack0 = 0;
     int32_t x_pack1 = 0;
-    const uint8_t* xp = reinterpret_cast<const uint8_t*>(&xblk.qs[sub_lane * 8]);
-    x_pack0 = static_cast<int32_t>(nt_ld_b2_u32(xp + 0));
-    x_pack1 = static_cast<int32_t>(nt_ld_b2_u32(xp + 4));
+    __builtin_memcpy(&x_pack0, &xblk.qs[sub_lane * 8 + 0], sizeof(int32_t));
+    __builtin_memcpy(&x_pack1, &xblk.qs[sub_lane * 8 + 4], sizeof(int32_t));
 
     int32_t idot = 0;
     idot = strata::gfx1101::cvt::sudot4_safe(w_pack[0], x_pack0, idot);
@@ -182,7 +190,7 @@ void glimmer_dp4a_gemv_q3_k_gfx1101(
 // Grid: ((N + 3) / 4, M, 1), Block: (128, 1, 1)
 // ============================================================================
 template <int K>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128, 8)
 void glimmer_dp4a_gemv_iq3_s_gfx1101(
     const uint8_t* __restrict__ W_iq3s,
     const block_q8_1* __restrict__ X_q8_1,
@@ -277,7 +285,7 @@ void glimmer_wmma_iq3_xxs_gfx1101(
   constexpr int NB = K / 256;
   __shared__ uint32_t s_grid[256];     // 1024 B
   __shared__ uint8_t s_signs[128];     // 128 B
-  __shared__ _Float16 sA[16][256];     // 8 KiB
+  __shared__ _Float16 sA[16 * 256];  // 8 KiB, XOR-swizzled for bank-conflict-free WMMA
 
   const int tid = threadIdx.x;
   for (int i = tid; i < 256; i += 128) s_grid[i] = iq3xxs_grid[i];
@@ -298,12 +306,18 @@ void glimmer_wmma_iq3_xxs_gfx1101(
 
   for (int b = 0; b < NB; ++b) {
     // Cooperative safe load of A[m_base..m_base+15, b*256..b*256+255]
-    for (int idx = tid; idx < 16 * 256; idx += 128) {
-      const int r = idx >> 8;
-      const int c = idx & 255;
+    for (int idx8 = tid; idx8 < (16 * 256) / 8; idx8 += 128) {
+      const int r = idx8 >> 5;
+      const int c = (idx8 & 31) * 8;
       const int gm = m_base + r;
-      sA[r][c] = (gm < M) ? A[static_cast<size_t>(gm) * K + static_cast<size_t>(b) * 256 + c]
-                          : static_cast<_Float16>(0.0f);
+      uint4 v{0U, 0U, 0U, 0U};
+      if (gm < M) {
+        const auto* src = A + static_cast<size_t>(gm) * K + static_cast<size_t>(b) * 256 + c;
+        __builtin_memcpy(&v, src, sizeof(uint4));
+      }
+      const uint32_t s_base = strata::gfx1101::ext_wave5::swizzled_fp16_lds_offset(
+          static_cast<uint32_t>(r), static_cast<uint32_t>(c), 256u);
+      __builtin_memcpy(&sA[s_base], &v, sizeof(uint4));
     }
     strata::gfx1101::isa::lds_barrier();
 
@@ -327,7 +341,7 @@ void glimmer_wmma_iq3_xxs_gfx1101(
         v16half b_frag;
 #pragma unroll
         for (int e = 0; e < 16; ++e) {
-          a_frag[e] = sA[lane16][k_off + e];
+          a_frag[e] = sA[strata::gfx1101::ext_wave5::swizzled_fp16_lds_offset(static_cast<uint32_t>(lane16), static_cast<uint32_t>(k_off + e), 256u)];
         }
 #pragma unroll
         for (int l_sub = 0; l_sub < 2; ++l_sub) {
@@ -388,7 +402,7 @@ void glimmer_wmma_iq3_s_gfx1101(
 #if GLIMMER_MCKP_GFX11_WMMA
   constexpr int NB = K / 256;
   __shared__ uint32_t s_grid[512];  // 2 KiB
-  __shared__ _Float16 sA[16][256];  // 8 KiB
+  __shared__ _Float16 sA[16 * 256];  // 8 KiB, XOR-swizzled for bank-conflict-free WMMA
 
   const int tid = threadIdx.x;
   for (int i = tid; i < 512; i += 128) s_grid[i] = iq3s_grid[i];
@@ -407,12 +421,18 @@ void glimmer_wmma_iq3_s_gfx1101(
       W_iq3s + static_cast<size_t>(safe_col) * static_cast<size_t>(NB) * sizeof(block_iq3_s);
 
   for (int b = 0; b < NB; ++b) {
-    for (int idx = tid; idx < 16 * 256; idx += 128) {
-      const int r = idx >> 8;
-      const int c = idx & 255;
+    for (int idx8 = tid; idx8 < (16 * 256) / 8; idx8 += 128) {
+      const int r = idx8 >> 5;
+      const int c = (idx8 & 31) * 8;
       const int gm = m_base + r;
-      sA[r][c] = (gm < M) ? A[static_cast<size_t>(gm) * K + static_cast<size_t>(b) * 256 + c]
-                          : static_cast<_Float16>(0.0f);
+      uint4 v{0U, 0U, 0U, 0U};
+      if (gm < M) {
+        const auto* src = A + static_cast<size_t>(gm) * K + static_cast<size_t>(b) * 256 + c;
+        __builtin_memcpy(&v, src, sizeof(uint4));
+      }
+      const uint32_t s_base = strata::gfx1101::ext_wave5::swizzled_fp16_lds_offset(
+          static_cast<uint32_t>(r), static_cast<uint32_t>(c), 256u);
+      __builtin_memcpy(&sA[s_base], &v, sizeof(uint4));
     }
     strata::gfx1101::isa::lds_barrier();
 
@@ -439,7 +459,7 @@ void glimmer_wmma_iq3_s_gfx1101(
         v16half b_frag;
 #pragma unroll
         for (int e = 0; e < 16; ++e) {
-          a_frag[e] = sA[lane16][k_off + e];
+          a_frag[e] = sA[strata::gfx1101::ext_wave5::swizzled_fp16_lds_offset(static_cast<uint32_t>(lane16), static_cast<uint32_t>(k_off + e), 256u)];
         }
 #pragma unroll
         for (int l_sub = 0; l_sub < 2; ++l_sub) {
@@ -505,7 +525,7 @@ void glimmer_wmma_q3_k_gfx1101(
 
 #if GLIMMER_MCKP_GFX11_WMMA
   constexpr int NB = K / 256;
-  __shared__ _Float16 sA[16][256];  // 8 KiB
+  __shared__ _Float16 sA[16 * 256];  // 8 KiB, XOR-swizzled for bank-conflict-free WMMA
 
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5;
@@ -521,12 +541,18 @@ void glimmer_wmma_q3_k_gfx1101(
       W_q3k + static_cast<size_t>(safe_col) * static_cast<size_t>(NB) * sizeof(block_q3_K);
 
   for (int b = 0; b < NB; ++b) {
-    for (int idx = tid; idx < 16 * 256; idx += 128) {
-      const int r = idx >> 8;
-      const int c = idx & 255;
+    for (int idx8 = tid; idx8 < (16 * 256) / 8; idx8 += 128) {
+      const int r = idx8 >> 5;
+      const int c = (idx8 & 31) * 8;
       const int gm = m_base + r;
-      sA[r][c] = (gm < M) ? A[static_cast<size_t>(gm) * K + static_cast<size_t>(b) * 256 + c]
-                          : static_cast<_Float16>(0.0f);
+      uint4 v{0U, 0U, 0U, 0U};
+      if (gm < M) {
+        const auto* src = A + static_cast<size_t>(gm) * K + static_cast<size_t>(b) * 256 + c;
+        __builtin_memcpy(&v, src, sizeof(uint4));
+      }
+      const uint32_t s_base = strata::gfx1101::ext_wave5::swizzled_fp16_lds_offset(
+          static_cast<uint32_t>(r), static_cast<uint32_t>(c), 256u);
+      __builtin_memcpy(&sA[s_base], &v, sizeof(uint4));
     }
     strata::gfx1101::isa::lds_barrier();
 
@@ -565,7 +591,7 @@ void glimmer_wmma_q3_k_gfx1101(
       v16half b_frag;
 #pragma unroll
       for (int e = 0; e < 16; ++e) {
-        a_frag[e] = sA[lane16][k_off + e];
+        a_frag[e] = sA[strata::gfx1101::ext_wave5::swizzled_fp16_lds_offset(static_cast<uint32_t>(lane16), static_cast<uint32_t>(k_off + e), 256u)];
         const int idx = q_off + e;
         const int32_t low2 = static_cast<int32_t>((qs[idx] >> shift_q) & 3U);
         const int32_t high = ((hmask[idx & 31] & hm_bit) != 0U) ? 0 : 4;
@@ -1100,15 +1126,23 @@ __device__ __forceinline__ float q3k_dot8_lane_nt(
   const int q_off = half128 * 32 + (within128 & 31);
   const uint8_t hm_bit = static_cast<uint8_t>(1U << (half128 * 4 + (within128 >> 5)));
 
+  const uint32_t qs_w[2] = {
+      nt_load_u32(qs + q_off + 0),
+      nt_load_u32(qs + q_off + 4),
+  };
+  const uint32_t hm_w[2] = {
+      nt_load_u32(hmask + ((q_off + 0) & 31)),
+      nt_load_u32(hmask + ((q_off + 4) & 31)),
+  };
+
   int32_t w_pack[2] = {0, 0};
 #pragma unroll
   for (int k = 0; k < 2; ++k) {
     uint32_t pk = 0U;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const int idx = q_off + k * 4 + j;
-      const int32_t low2 = static_cast<int32_t>((nt_load_u8(qs + idx) >> shift_q) & 3U);
-      const int32_t high = ((nt_load_u8(hmask + (idx & 31)) & hm_bit) != 0U) ? 0 : 4;
+      const int32_t low2 = static_cast<int32_t>(((qs_w[k] >> (j * 8 + shift_q)) & 3U));
+      const int32_t high = ((((hm_w[k] >> (j * 8)) & 0xFFU) & hm_bit) != 0U) ? 0 : 4;
       const int8_t w = static_cast<int8_t>(low2 - high);
       pk |= (static_cast<uint32_t>(static_cast<uint8_t>(w)) << (j * 8));
     }
@@ -1128,7 +1162,7 @@ __device__ __forceinline__ float q3k_dot8_lane_nt(
 
 // 10. Phase 6 Fused FFN Gate+Up+SiLU (Q3_K, MALL-bypass NT weight loads)
 template <int K = 6656>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128, 4)
 void glimmer_fused_ffn_gate_up_silu_q3k_gfx1101(
     const uint8_t* __restrict__ W_gate_q3k,
     const uint8_t* __restrict__ W_up_q3k,
@@ -1180,7 +1214,7 @@ void glimmer_fused_ffn_gate_up_silu_q3k_gfx1101(
 
 // 11. Phase 6 Fused FFN Gate+Up+SiLU (IQ3_XXS, MALL-bypass NT weight loads)
 template <int K = 6656>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128, 4)
 void glimmer_fused_ffn_gate_up_silu_iq3xxs_gfx1101(
     const uint8_t* __restrict__ W_gate_iq3xxs,
     const uint8_t* __restrict__ W_up_iq3xxs,
@@ -1263,7 +1297,7 @@ void glimmer_fused_ffn_gate_up_silu_iq3xxs_gfx1101(
 
 // 12. Phase 6 Fused Q+K+V+AttnGate (IQ3_XXS, MALL-bypass NT weight loads)
 template <int K = 6656>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128, 4)
 void glimmer_fused_qkv_attngate_iq3xxs_gfx1101(
     const uint8_t* __restrict__ W_q_iq3xxs,
     const uint8_t* __restrict__ W_k_iq3xxs,

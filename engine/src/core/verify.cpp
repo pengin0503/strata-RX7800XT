@@ -168,10 +168,67 @@ inline int verify_env_int_clamped(const char* name, int fallback, int lo, int hi
 
 // High-water-mark host scratch buffer for logit readback: eliminates per-step
 // heap allocations and avoids shrink/zero-fill churn as T varies across windows.
-inline float* verify_scratch_logits_buf(size_t need) {
+inline std::vector<float>& verify_scratch_logits_vec() {
     thread_local std::vector<float> buf;
+    return buf;
+}
+
+inline float* verify_scratch_logits_buf(size_t need) {
+    auto& buf = verify_scratch_logits_vec();
     if (buf.size() < need) buf.resize(need);
     return buf.data();
+}
+
+inline uint64_t verify_wave5_cycle_key(int64_t pos0, int T, const int32_t* tokens) noexcept {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) noexcept { h ^= v; h *= 1099511628211ull; };
+    mix(static_cast<uint64_t>(pos0));
+    mix(static_cast<uint64_t>(T));
+    if (tokens != nullptr && T > 0) {
+        for (int i = 0; i < T; ++i) mix(static_cast<uint64_t>(static_cast<uint32_t>(tokens[i])));
+    }
+    return h;
+}
+
+struct VerifierWave5State {
+    ::strata::gfx1101::ext_wave5::DraftExtendCycleMetadataGate meta_gate{};
+    ::strata::gfx1101::ext_wave5::DualEventStepGate commit_gate{};
+    bool presized_pool{false};
+};
+
+inline VerifierWave5State& verify_wave5_state(const Verifier* self) noexcept {
+    thread_local std::map<const Verifier*, VerifierWave5State> states;
+    return states[self];
+}
+
+inline void verify_wave5_presize_post_verify_pool(
+    VerifierWave5State& w5,
+    int max_t,
+    int64_t n_vocab,
+    bool sampled,
+    bool has_max_top_k) {
+    if (w5.presized_pool || !sampled || n_vocab <= 0 || max_t <= 0) return;
+    w5.presized_pool = true;
+    size_t free_vram = 0, total_vram = 0;
+    if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    ::strata::gfx1101::ext_wave5::PostVerifyPresizeInput in{};
+    in.max_requests = 1u;
+    in.tokens_per_request = static_cast<uint32_t>(max_t);
+    in.sampled_vocab = static_cast<uint32_t>(
+        (std::min)(n_vocab, static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
+    in.num_buffers = 2u;
+    in.free_vram_bytes = static_cast<uint64_t>(free_vram);
+    in.all_greedy = !sampled;
+    in.has_max_top_k = has_max_top_k;
+    const uint64_t presize_bytes = ::strata::gfx1101::ext_wave5::post_verify_pool_presize_bytes(in);
+    if (presize_bytes > 0ull) {
+        const size_t target_floats = static_cast<size_t>(presize_bytes / sizeof(float));
+        auto& buf = verify_scratch_logits_vec();
+        if (buf.capacity() < target_floats) buf.reserve(target_floats);
+    }
 }
 
 }  // namespace
@@ -304,8 +361,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
+    auto& w5 = verify_wave5_state(this);
+    const uint64_t w5_cycle_key = verify_wave5_cycle_key(pos0, T, tokens);
     const bool own_window_inputs = !pre && !staged_;
-    if (own_window_inputs) stage_inputs(T, tokens, pos0);
+    if (own_window_inputs) {
+        if (w5.meta_gate.should_stage(w5_cycle_key)) {
+            stage_inputs(T, tokens, pos0);
+            w5.meta_gate.mark_staged(w5_cycle_key);
+        }
+    } else {
+        w5.meta_gate.mark_staged(w5_cycle_key);
+    }
     staged_ = false;
     const bool do_ple = ss.ple.ready() && ple_stage();
     if (do_ple && T > kVerifyLongT) { err = "verify: PLE window exceeds kVerifyLongT"; return false; }
@@ -462,6 +528,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     refresh_p2p_scatter_env();
     // G == 1 (all standard decode windows T <= 8): plan pointers and env state are invariant across layers.
     if (G == 1) set_plan_slot(0);
+    ::strata::gfx1101::ext_wave5::DualEventStepGate w5_step_gate{};
+    const bool w5_wg_barrier =
+        ::strata::gfx1101::ext_wave5::in_place_shift_requires_wg_barrier(
+            ::strata::gfx1101::ext_wave5::MultiCtaVerifyConfig::kRdna3TreeThreads,
+            ::strata::gfx1101::ext_wave5::kWaveSize);
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t step_idx = k / G;
         int64_t l = lb_ + step_idx;
@@ -553,7 +624,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (g_trace) trace_ev((h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ == want) ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
                               (int64_t) ms_since(b));   // aux: ms the CPU experts took
         progress_tick();
-        verify_publish_store_fence(strict_fence);
+        verify_publish_store_fence(strict_fence || w5_wg_barrier);
         if (h_bal_ != nullptr) {   // set_pcie_balance: the step's plan, its CPU and its PCIe experts
             const size_t bi = (size_t) ((k / G) * 2 + grp);
             if (bi < bal_ok_.size() && bi < bal_nc_.size() && bi < bal_np_.size()) {
@@ -591,7 +662,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             strata_store_fence();
             ms_host += ms_since(tp);
         }
-        if (!(test_stall && k + 1 == steps)) verify_write_doorbell(flag, want);
+        const bool w5_continue_now =
+            w5_step_gate.can_enqueue_continuing_immediately(true, (k + 1 == steps));
+        if (!(test_stall && k + 1 == steps)) {
+            if (w5_continue_now) strata_store_fence();
+            verify_write_doorbell(flag, want);
+        }
+        w5_step_gate.advance();
         if (k != 0 || !do_ple) pool_ms = ms_since(b);
         if (h_bal_ != nullptr) {
             const size_t bi = (size_t) ((k / G) * 2 + grp);
@@ -759,6 +836,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const int saved_spec_nq = spec_nq_;
     if (tail_submit == SampleTailSubmit::Deferred && head_sampling_ &&
         (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || lora_applied)) {
+        verify_wave5_presize_post_verify_pool(w5, max_t_, n_vocab_, sampled, sampling_.top_k > 0);
+        const auto w5_mcta = ::strata::gfx1101::ext_wave5::MultiCtaVerifyConfig::compute(
+            1u,
+            static_cast<uint32_t>(T),
+            static_cast<uint32_t>(n_vocab_),
+            ::strata::gfx1101::ext_wave5::MultiCtaVerifyConfig::kRdna3TreeThreads);
+        if (w5_mcta.enabled) {
+            const size_t w5_scratch_floats =
+                ::strata::gfx1101::ext_wave5::ceil_div_sz(w5_mcta.static_scratch_bytes(1u), sizeof(float));
+            auto& buf = verify_scratch_logits_vec();
+            if (buf.capacity() < w5_scratch_floats) buf.reserve(w5_scratch_floats);
+        }
         if (!ensure_full_logits(err)) return false;
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;

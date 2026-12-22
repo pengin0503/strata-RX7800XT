@@ -654,22 +654,31 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_hip_kernel(
             if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[bank][(k >> shift) & 255], 1);
         }
         STRATA_HIP_LDS_BARRIER();
-        if (t == 0) {
-            int cum = 0, d = 255;
-            for (; d > 0; --d) {
-                int hsum = 0;
-                #pragma unroll
-                for (int bk = 0; bk < kHistBanks; ++bk) hsum += hist[bk][d];
-                if (cum + hsum >= need) break;
-                cum += hsum;
+        {
+            const int lane = t & 31, warp = t >> 5;
+            int v = 0, x = 0;
+            if (t < 256) {
+                const int bin = 255 - t;
+#pragma unroll
+                for (int bk = 0; bk < kHistBanks; ++bk) v += hist[bk][bin];
+                x = ts_wave32_scan_inc_i32(v, lane);
+                if (lane == 31) s_w[warp] = x;
             }
-            s_digit = d;
-            s_above = need - cum;
+            STRATA_HIP_LDS_BARRIER();
+            if (t < 256) {
+                int inc = x;
+                for (int w2 = 0; w2 < warp; ++w2) inc += s_w[w2];
+                const int before = inc - v;
+                if (before < need && (inc >= need || t == 255)) {
+                    s_digit = 255 - t;
+                    s_above = need - before;
+                }
+            }
         }
         STRATA_HIP_LDS_BARRIER();
         prefix |= (uint32_t) s_digit << shift;
         need = s_above;
-        STRATA_HIP_LDS_BARRIER();
+        if (shift > kSampleShiftEnd) STRATA_HIP_LDS_BARRIER();
     }
     const uint32_t lb = prefix;
 
@@ -815,22 +824,34 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_hip_kernel(
                     atomicAdd(&hist[bank][(k >> shift) & 255], weight(s_idx[i]));
             }
             STRATA_HIP_LDS_BARRIER();
-            if (t == 0) {
-                int cum = above, d = 255;
-                for (; d > 0; --d) {
-                    int hsum = 0;
-                    #pragma unroll
-                    for (int bk = 0; bk < kHistBanks; ++bk) hsum += hist[bk][d];
-                    if (cum + hsum >= width) break;
-                    cum += hsum;
+            {
+                const int lane = t & 31, warp = t >> 5;
+                int v = 0, x = 0;
+                if (t < 256) {
+                    const int bin = 255 - t;
+#pragma unroll
+                    for (int bk = 0; bk < kHistBanks; ++bk) v += hist[bk][bin];
+                    x = ts_wave32_scan_inc_i32(v, lane);
+                    if (lane == 31) s_w[warp] = x;
                 }
-                s_digit = d;
-                s_above = cum;
+                STRATA_HIP_LDS_BARRIER();
+                if (t < 256) {
+                    int inc = x;
+                    for (int w2 = 0; w2 < warp; ++w2) inc += s_w[w2];
+                    const int before = above + inc - v;
+                    if (before < width && (above + inc >= width || t == 255)) {
+                        s_digit = 255 - t;
+                        s_above = before;
+                    } else if (t == 0 && above >= width) {
+                        s_digit = 255;
+                        s_above = above;
+                    }
+                }
             }
             STRATA_HIP_LDS_BARRIER();
             prefix |= (uint32_t) s_digit << shift;
             above = s_above;
-            STRATA_HIP_LDS_BARRIER();
+            if (shift > 0) STRATA_HIP_LDS_BARRIER();
         }
         thr = prefix;
         eq_budget = (int) (width - above);
@@ -850,8 +871,16 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_hip_kernel(
             uint32_t my_key = (uint32_t) s_key[idx];
             for (int kk = 2; kk <= 32; kk <<= 1) {
                 for (int j = kk >> 1; j > 0; j >>= 1) {
-                    const int p_idx = __shfl_xor_sync(kQsaWarpFullMask, my_idx, j);
-                    const uint32_t p_key = __shfl_xor_sync(kQsaWarpFullMask, my_key, j);
+                    const int p_idx = (j == 16) ? qsa_shfl_xor_i32<16>(my_idx)
+                                    : (j == 8)  ? qsa_shfl_xor_i32<8>(my_idx)
+                                    : (j == 4)  ? qsa_shfl_xor_i32<4>(my_idx)
+                                    : (j == 2)  ? qsa_shfl_xor_i32<2>(my_idx)
+                                                : qsa_shfl_xor_i32<1>(my_idx);
+                    const uint32_t p_key = (j == 16) ? qsa_shfl_xor_u32<16>(my_key)
+                                         : (j == 8)  ? qsa_shfl_xor_u32<8>(my_key)
+                                         : (j == 4)  ? qsa_shfl_xor_u32<4>(my_key)
+                                         : (j == 2)  ? qsa_shfl_xor_u32<2>(my_key)
+                                                     : qsa_shfl_xor_u32<1>(my_key);
                     const bool hi = (lane & j) != 0;
                     const bool up = (idx & kk) == 0;
                     if (my_idx != p_idx && ((my_idx > p_idx) == (up ^ hi))) {
@@ -885,8 +914,16 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_hip_kernel(
                 int my_idx = s_idx[idx];
                 uint32_t my_key = (uint32_t) s_key[idx];
                 for (int j = 16; j > 0; j >>= 1) {
-                    const int p_idx = __shfl_xor_sync(kQsaWarpFullMask, my_idx, j);
-                    const uint32_t p_key = __shfl_xor_sync(kQsaWarpFullMask, my_key, j);
+                    const int p_idx = (j == 16) ? qsa_shfl_xor_i32<16>(my_idx)
+                                    : (j == 8)  ? qsa_shfl_xor_i32<8>(my_idx)
+                                    : (j == 4)  ? qsa_shfl_xor_i32<4>(my_idx)
+                                    : (j == 2)  ? qsa_shfl_xor_i32<2>(my_idx)
+                                                : qsa_shfl_xor_i32<1>(my_idx);
+                    const uint32_t p_key = (j == 16) ? qsa_shfl_xor_u32<16>(my_key)
+                                         : (j == 8)  ? qsa_shfl_xor_u32<8>(my_key)
+                                         : (j == 4)  ? qsa_shfl_xor_u32<4>(my_key)
+                                         : (j == 2)  ? qsa_shfl_xor_u32<2>(my_key)
+                                                     : qsa_shfl_xor_u32<1>(my_key);
                     const bool hi = (lane & j) != 0;
                     const bool up = (idx & kk) == 0;
                     if (my_idx != p_idx && ((my_idx > p_idx) == (up ^ hi))) {
@@ -937,8 +974,10 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_hip_kernel(
 }
 
 inline bool hip_topk_sample_on() {
-    static const bool on = env_is_1("STRATA_HIP_TOPK_SAMPLE"); // default 0 (Delta-KLD = 0.0 parity)
-    return on;
+    static const int env = env_tristate("STRATA_HIP_TOPK_SAMPLE");
+    if (env >= 0) return env != 0;
+    const QsaDevicePropsCacheEntry* p = qsa_current_device_props();
+    return p != nullptr && p->warp_size == 32 && gfx_arch_is(p->gcn_arch_name, "gfx1101");
 }
 
 #endif // defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)

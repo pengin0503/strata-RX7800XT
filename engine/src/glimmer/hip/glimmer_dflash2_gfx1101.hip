@@ -28,6 +28,7 @@ static inline bool read_env_bool(const char* name, bool default_val) {
 #define GGML_COMMON_IMPL_HIP
 #endif
 #include "strata/quant/strata-quant-common.h"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #include "glimmer_pf64_wave2_gfx1101.hpp"
 #include "glimmer_df2_draft_fused_gfx1101.hpp"
 #include "glimmer_lora_packed_gfx1101.hpp"
@@ -3227,8 +3228,7 @@ __global__ void __launch_bounds__(32) gqa_attn_causal_gated_batched_kernel(
 
   const size_t q_off = (static_cast<size_t>(m) * 32 + qh) * 128ULL + lane * 4;
   float q0 = Q[q_off + 0], q1 = Q[q_off + 1], q2 = Q[q_off + 2], q3 = Q[q_off + 3];
-  constexpr float kLog2E = 1.44269504088896340736f;
-  const float scale = 0.08838834764831845f * kLog2E;  // (1 / sqrt(128)) * log2(e)
+  const float scale = 0.08838834764831845f * strata::gfx1101::ext_wave5::kRcpLn2;  // (1 / sqrt(128)) * log2(e)
   q0 *= scale; q1 *= scale; q2 *= scale; q3 *= scale;
 
   float m_max = -1e30f;
@@ -3392,8 +3392,7 @@ __global__ void __launch_bounds__(32) gqa_attn_causal_gated_q8_batched_kernel(
   if (pos >= kv_cap) pos = kv_cap - 1;
 
   const size_t q_off = (static_cast<size_t>(m) * 32 + qh) * 128ULL + lane * 4;
-  constexpr float kLog2E = 1.44269504088896340736f;
-  const float scale = 0.08838834764831845f * kLog2E;  // (1 / sqrt(128)) * log2(e)
+  const float scale = 0.08838834764831845f * strata::gfx1101::ext_wave5::kRcpLn2;  // (1 / sqrt(128)) * log2(e)
   const float q0 = Q[q_off + 0] * scale;
   const float q1 = Q[q_off + 1] * scale;
   const float q2 = Q[q_off + 2] * scale;
@@ -5490,8 +5489,7 @@ __global__ void __launch_bounds__(32) gqa_attn_causal_gated_q4_batched_kernel(
   int pos = (d_pos_ptr ? *d_pos_ptr : start_pos) + m;
   if (pos >= kv_cap) pos = kv_cap - 1;
   const size_t q_off = (static_cast<size_t>(m) * 32 + qh) * 128ULL + lane * 4;
-  constexpr float kLog2E = 1.44269504088896340736f;
-  const float scale = 0.08838834764831845f * kLog2E;
+  const float scale = 0.08838834764831845f * strata::gfx1101::ext_wave5::kRcpLn2;
   const float4 qv = *reinterpret_cast<const float4*>(Q + q_off);
   const float q0 = qv.x * scale, q1 = qv.y * scale, q2 = qv.z * scale, q3 = qv.w * scale;
 
@@ -5582,8 +5580,7 @@ __global__ void __launch_bounds__(128) gqa_attn_flash2_q4_prefill_kernel(
   if (max_pos >= kv_cap) max_pos = kv_cap - 1;
   const int total_kv = (max_pos >= 0) ? (max_pos + 1) : 0;
 
-  constexpr float kLog2E = 1.44269504088896340736f;
-  const float scale = 0.08838834764831845f * kLog2E;
+  const float scale = 0.08838834764831845f * strata::gfx1101::ext_wave5::kRcpLn2;
 
   float q0[kBM], q1[kBM], q2[kBM], q3[kBM];
   float m_max[kBM], l_sum[kBM];
@@ -5643,10 +5640,10 @@ __global__ void __launch_bounds__(128) gqa_attn_flash2_q4_prefill_kernel(
         float dot = warp_sum32(q0[mi] * k0 + q1[mi] * k1 + q2[mi] * k2 + q3[mi] * k3);
         if (!isfinite(dot)) continue;
         const float new_max = fmaxf(m_max[mi], dot);
-        const float d_old = m_max[mi] - new_max;
-        const float d_cur = dot - new_max;
-        const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old) : 0.0f;
-        const float p = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur) : 0.0f;
+        const float alpha = strata::gfx1101::ext_wave5::safe_exp2_decay(
+            m_max[mi], new_max, isfinite(m_max[mi]) && (m_max[mi] - new_max) > -126.0f);
+        const float p = strata::gfx1101::ext_wave5::safe_exp2_decay(
+            dot, new_max, (dot - new_max) > -126.0f);
         l_sum[mi] = l_sum[mi] * alpha + p;
         o0[mi] *= alpha;
         o1[mi] *= alpha;
@@ -5724,8 +5721,7 @@ __global__ void __launch_bounds__(128) gqa_attn_flash2_q4_verify_splitk_kernel(
   const int tile_start = split * tiles_per_split;
   const int tile_end = (tile_start + tiles_per_split < total_tiles) ? (tile_start + tiles_per_split) : total_tiles;
 
-  constexpr float kLog2E = 1.44269504088896340736f;
-  const float scale = 0.08838834764831845f * kLog2E;
+  const float scale = 0.08838834764831845f * strata::gfx1101::ext_wave5::kRcpLn2;
 
   float q0[kBM], q1[kBM], q2[kBM], q3[kBM];
   float m_max[kBM], l_sum[kBM];
@@ -5786,10 +5782,10 @@ __global__ void __launch_bounds__(128) gqa_attn_flash2_q4_verify_splitk_kernel(
         float dot = warp_sum32(q0[mi] * k0 + q1[mi] * k1 + q2[mi] * k2 + q3[mi] * k3);
         if (!isfinite(dot)) continue;
         const float new_max = fmaxf(m_max[mi], dot);
-        const float d_old = m_max[mi] - new_max;
-        const float d_cur = dot - new_max;
-        const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old) : 0.0f;
-        const float p = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur) : 0.0f;
+        const float alpha = strata::gfx1101::ext_wave5::safe_exp2_decay(
+            m_max[mi], new_max, isfinite(m_max[mi]) && (m_max[mi] - new_max) > -126.0f);
+        const float p = strata::gfx1101::ext_wave5::safe_exp2_decay(
+            dot, new_max, (dot - new_max) > -126.0f);
         l_sum[mi] = l_sum[mi] * alpha + p;
         o0[mi] *= alpha;
         o1[mi] *= alpha;
@@ -5867,8 +5863,7 @@ __global__ void __launch_bounds__(128) gqa_attn_flash2_q4_verify_splitk_single_l
   const int tile_start = split * tiles_per_split;
   const int tile_end = (tile_start + tiles_per_split < total_tiles) ? (tile_start + tiles_per_split) : total_tiles;
 
-  constexpr float kLog2E = 1.44269504088896340736f;
-  const float scale = 0.08838834764831845f * kLog2E;
+  const float scale = 0.08838834764831845f * strata::gfx1101::ext_wave5::kRcpLn2;
 
   float q0[kBM], q1[kBM], q2[kBM], q3[kBM];
   float m_max[kBM], l_sum[kBM];
@@ -5924,10 +5919,10 @@ __global__ void __launch_bounds__(128) gqa_attn_flash2_q4_verify_splitk_single_l
         float dot = warp_sum32(q0[mi] * k0 + q1[mi] * k1 + q2[mi] * k2 + q3[mi] * k3);
         if (!isfinite(dot)) continue;
         const float new_max = fmaxf(m_max[mi], dot);
-        const float d_old = m_max[mi] - new_max;
-        const float d_cur = dot - new_max;
-        const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old) : 0.0f;
-        const float p = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur) : 0.0f;
+        const float alpha = strata::gfx1101::ext_wave5::safe_exp2_decay(
+            m_max[mi], new_max, isfinite(m_max[mi]) && (m_max[mi] - new_max) > -126.0f);
+        const float p = strata::gfx1101::ext_wave5::safe_exp2_decay(
+            dot, new_max, (dot - new_max) > -126.0f);
         l_sum[mi] = l_sum[mi] * alpha + p;
         o0[mi] *= alpha; o1[mi] *= alpha; o2[mi] *= alpha; o3[mi] *= alpha;
         if (p > 0.0f) {
@@ -6369,8 +6364,7 @@ __global__ void __launch_bounds__(32) gqa_attn_tree_gated_q4_batched_kernel(
   if (prefix_len > kv_cap) prefix_len = kv_cap;
 
   const size_t q_off = (static_cast<size_t>(m) * 32 + qh) * 128ULL + lane * 4;
-  constexpr float kLog2E = 1.44269504088896340736f;
-  const float scale = 0.08838834764831845f * kLog2E;
+  const float scale = 0.08838834764831845f * strata::gfx1101::ext_wave5::kRcpLn2;
   const float4 qv = *reinterpret_cast<const float4*>(Q + q_off);
   const float q0 = qv.x * scale, q1 = qv.y * scale, q2 = qv.z * scale, q3 = qv.w * scale;
 
@@ -6638,8 +6632,7 @@ __global__ void __launch_bounds__(32) df2_bidir_attn_gqa4_kernel(
   const int kvh = qh >> 2;     // 32Q / 8KV = 4:1
 
   const size_t q_off = (static_cast<size_t>(m) * 32 + qh) * 128ULL + lane * 4;
-  constexpr float kLog2E = 1.44269504088896340736f;
-  const float scale = 0.08838834764831845f * kLog2E;
+  const float scale = 0.08838834764831845f * strata::gfx1101::ext_wave5::kRcpLn2;
   const float4 qv = *reinterpret_cast<const float4*>(Q + q_off);
   const float q0 = qv.x * scale;
   const float q1 = qv.y * scale;
@@ -6744,8 +6737,7 @@ __global__ void __launch_bounds__(128) df2_bidir_attn_flash2_gqa4_kernel(
   const int m_cnt = (m0 + kBM <= M) ? kBM : (M - m0);
   if (m_cnt <= 0) return;
 
-  constexpr float kLog2E = 1.44269504088896340736f;
-  const float scale = 0.08838834764831845f * kLog2E;
+  const float scale = 0.08838834764831845f * strata::gfx1101::ext_wave5::kRcpLn2;
 
   float q0[kBM], q1[kBM], q2[kBM], q3[kBM];
   float m_max[kBM], l_sum[kBM];
@@ -6805,10 +6797,10 @@ __global__ void __launch_bounds__(128) df2_bidir_attn_flash2_gqa4_kernel(
         float dot = warp_sum32(dots[mi]);
         if (!isfinite(dot)) continue;
         const float new_max = fmaxf(m_max[mi], dot);
-        const float d_old = m_max[mi] - new_max;
-        const float d_cur = dot - new_max;
-        const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old) : 0.0f;
-        const float p = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur) : 0.0f;
+        const float alpha = strata::gfx1101::ext_wave5::safe_exp2_decay(
+            m_max[mi], new_max, isfinite(m_max[mi]) && (m_max[mi] - new_max) > -126.0f);
+        const float p = strata::gfx1101::ext_wave5::safe_exp2_decay(
+            dot, new_max, (dot - new_max) > -126.0f);
         l_sum[mi] = l_sum[mi] * alpha + p;
         o0[mi] *= alpha;
         o1[mi] *= alpha;
@@ -6846,10 +6838,10 @@ __global__ void __launch_bounds__(128) df2_bidir_attn_flash2_gqa4_kernel(
       float dot = warp_sum32(dots[mi]);
       if (!isfinite(dot)) continue;
       const float new_max = fmaxf(m_max[mi], dot);
-      const float d_old = m_max[mi] - new_max;
-      const float d_cur = dot - new_max;
-      const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old) : 0.0f;
-      const float p = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur) : 0.0f;
+      const float alpha = strata::gfx1101::ext_wave5::safe_exp2_decay(
+          m_max[mi], new_max, isfinite(m_max[mi]) && (m_max[mi] - new_max) > -126.0f);
+      const float p = strata::gfx1101::ext_wave5::safe_exp2_decay(
+          dot, new_max, (dot - new_max) > -126.0f);
       l_sum[mi] = l_sum[mi] * alpha + p;
       o0[mi] = fmaf(p, vv.x, o0[mi] * alpha);
       o1[mi] = fmaf(p, vv.y, o1[mi] * alpha);
@@ -8068,7 +8060,10 @@ void launch_f32_to_f16_batched(const float* d_in, uint16_t* d_out, int total_ele
 void launch_rmsnorm_batched_f16(
     const float* d_in_f32, const float* d_w_f32, float* d_out_f32, uint16_t* d_out_f16,
     int M, int H, float eps, hipStream_t stream) {
-  rmsnorm_batched_f16_kernel<<<M, 256, 0, stream>>>(d_in_f32, d_w_f32, d_out_f32, d_out_f16, H, eps);
+  const auto plan = strata::gfx1101::ext_wave5::plan_fused_norm_or_swiglu_w32(
+      static_cast<uint32_t>(H > 0 ? H : 1));
+  rmsnorm_batched_f16_kernel<<<M, plan.threads_per_wg, 0, stream>>>(
+      d_in_f32, d_w_f32, d_out_f32, d_out_f16, H, eps);
 }
 
 void launch_post_norm_res_next_norm_batched_f16(
@@ -8083,7 +8078,7 @@ void launch_rmsnorm_batched_f16_i8(
     float* d_out_f32, uint16_t* d_out_f16,
     int8_t* d_out_q8, float* d_out_scale,
     int M, int H, float eps, hipStream_t stream) {
-  static const bool s_norm_i8_vec4 = read_env_bool("STRATA_GLIMMER_NORM_I8_VEC4", false);
+  static const bool s_norm_i8_vec4 = read_env_bool("STRATA_GLIMMER_NORM_I8_VEC4", true);
   if (s_norm_i8_vec4 && (H & 31) == 0) {
     rmsnorm_batched_f16_i8_vec4_kernel<<<M, 256, 0, stream>>>(
         d_in, d_w, d_out_f32, d_out_f16, d_out_q8, d_out_scale, M, H, eps);
@@ -8098,7 +8093,7 @@ void launch_post_norm_res_next_norm_batched_f16_i8(
     float* d_norm_f32, uint16_t* d_norm_f16,
     int8_t* d_norm_q8, float* d_norm_scale,
     int M, int H, float eps_post, float eps_next, hipStream_t stream) {
-  static const bool s_norm_i8_vec4 = read_env_bool("STRATA_GLIMMER_NORM_I8_VEC4", false);
+  static const bool s_norm_i8_vec4 = read_env_bool("STRATA_GLIMMER_NORM_I8_VEC4", true);
   if (s_norm_i8_vec4 && (H & 31) == 0) {
     post_norm_res_next_norm_batched_f16_i8_vec4_kernel<<<M, 256, 0, stream>>>(
         d_res_f32, d_sub_f32, d_w_post, d_w_next, d_norm_f32, d_norm_f16, d_norm_q8, d_norm_scale,
@@ -8142,7 +8137,7 @@ void launch_gqa_attn_causal_gated_batched(
     int M, int start_pos, int is_swa, int swa_window, int kv_cap, hipStream_t stream,
     const int32_t* d_pos_ptr,
     int8_t* d_out_q8, float* d_out_q8_scale) {
-  static const bool s_swa_flash2 = read_env_bool("STRATA_GLIMMER_SWA_FLASH2", false);
+  static const bool s_swa_flash2 = read_env_bool("STRATA_GLIMMER_SWA_FLASH2", true);
   constexpr int kBN = 32;  // 16,384 B LDS -> 4 CTAs/CU on gfx1101
   if (s_swa_flash2 && is_swa && M > 0 && swa_window > 0 && kv_cap >= kBN) {
     dim3 grid(8, static_cast<unsigned int>((M + 15) / 16));
@@ -8200,7 +8195,7 @@ void launch_gqa_attn_flash2_q8_prefill_splitk(
   auto* d_part_l = reinterpret_cast<float*>(base + 532480ULL);
 
   static const bool s_single_launch =
-      read_env_bool("STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH", false);
+      read_env_bool("STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH", true);
   dim3 grid_p1(8, 1, kSplits);
   if (s_single_launch && d_tickets != nullptr) {
     gqa_attn_flash2_q8_verify_splitk_single_launch_kernel<kSplits><<<grid_p1, 128, 0, stream>>>(
@@ -8274,7 +8269,7 @@ void launch_gqa_attn_flash2_q4_prefill_splitk(
   auto* d_part_l = reinterpret_cast<float*>(base + 532480ULL);
 
   static const bool s_single_launch =
-      read_env_bool("STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH", false);
+      read_env_bool("STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH", true);
   dim3 grid_p1(8, 1, kSplits);
   if (s_single_launch && d_tickets != nullptr) {
     gqa_attn_flash2_q4_verify_splitk_single_launch_kernel<kSplits><<<grid_p1, 128, 0, stream>>>(
@@ -9374,7 +9369,9 @@ __global__ void __launch_bounds__(BN_WAVES * 32) gemm_wmma_q4k_direct_a_kernel(
           get_scale_min_k4(2 * j64 + 1, sc_ptr, sc1, m1);
           const uint4 q16 = q4k_ld_u4<NT_STAGGER>(qs_arr + j64 * 32 + lane);
           {
-            const half16_t b_own = dequant_q4k_16_u4(q16, d * sc0, dmin * m0, 0);
+            const __half2 d_sc2 = __half2half2(__float2half(d * sc0));
+            const __half2 neg_dm2 = __half2half2(__float2half(-(dmin * m0)));
+            const half16_t b_own = dequant_q4k_16_u4_h2(q16, d_sc2, neg_dm2, 0);
             const half16_t b_oth = shfl_xor16_half16(b_own);
             const int k0_off = is_hi ? 16 : 0;
             const int k1_off = is_hi ? 0 : 16;
@@ -9384,7 +9381,9 @@ __global__ void __launch_bounds__(BN_WAVES * 32) gemm_wmma_q4k_direct_a_kernel(
             acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc);
           }
           {
-            const half16_t b_own = dequant_q4k_16_u4(q16, d * sc1, dmin * m1, 1);
+            const __half2 d_sc2 = __half2half2(__float2half(d * sc1));
+            const __half2 neg_dm2 = __half2half2(__float2half(-(dmin * m1)));
+            const half16_t b_own = dequant_q4k_16_u4_h2(q16, d_sc2, neg_dm2, 1);
             const half16_t b_oth = shfl_xor16_half16(b_own);
             const int k0_off = is_hi ? 16 : 0;
             const int k1_off = is_hi ? 0 : 16;
@@ -9500,7 +9499,9 @@ __global__ void __launch_bounds__(BN_WAVES * 32) gemm_wmma_q4k_df2_top2_kernel(
           get_scale_min_k4(2 * j64 + 1, sc_ptr, sc1, m1);
           const uint4 q16 = qs_arr[j64 * 32 + lane];
           {
-            const half16_t b_own = dequant_q4k_16_u4(q16, d * sc0, dmin * m0, 0);
+            const __half2 d_sc2 = __half2half2(__float2half(d * sc0));
+            const __half2 neg_dm2 = __half2half2(__float2half(-(dmin * m0)));
+            const half16_t b_own = dequant_q4k_16_u4_h2(q16, d_sc2, neg_dm2, 0);
             const half16_t b_oth = shfl_xor16_half16(b_own);
             const int k0_off = is_hi ? 16 : 0;
             const int k1_off = is_hi ? 0 : 16;
@@ -9510,7 +9511,9 @@ __global__ void __launch_bounds__(BN_WAVES * 32) gemm_wmma_q4k_df2_top2_kernel(
             acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc);
           }
           {
-            const half16_t b_own = dequant_q4k_16_u4(q16, d * sc1, dmin * m1, 1);
+            const __half2 d_sc2 = __half2half2(__float2half(d * sc1));
+            const __half2 neg_dm2 = __half2half2(__float2half(-(dmin * m1)));
+            const half16_t b_own = dequant_q4k_16_u4_h2(q16, d_sc2, neg_dm2, 1);
             const half16_t b_oth = shfl_xor16_half16(b_own);
             const int k0_off = is_hi ? 16 : 0;
             const int k1_off = is_hi ? 0 : 16;
@@ -9906,7 +9909,7 @@ void launch_df2_bidir_attn_gqa4(
     const uint16_t* d_k_ring, const uint16_t* d_v_ring,
     uint16_t* d_out_f16, int M, int ctx_len, int swa_window, int kv_cap, hipStream_t stream,
     const int32_t* d_ctx_len_ptr) {
-  static const bool s_df2_attn_flash2 = read_env_bool("STRATA_GLIMMER_DF2_ATTN_FLASH2", false);
+  static const bool s_df2_attn_flash2 = read_env_bool("STRATA_GLIMMER_DF2_ATTN_FLASH2", true);
   if (s_df2_attn_flash2 && M > 0 && kv_cap > 0) {
     dim3 grid(8, (M + 3) / 4);
     df2_bidir_attn_flash2_gqa4_kernel<32><<<grid, 128, 0, stream>>>(
@@ -9931,7 +9934,7 @@ void launch_df2_topk16_and_select(
     // Reject unsupported vocab size cleanly without touching HIP state / capture stream.
     throw std::invalid_argument("launch_df2_topk16_and_select: V exceeds 64 * 4096 = 262144");
   }
-  static const bool s_topk_vec4 = read_env_bool("STRATA_GLIMMER_DF2_TOPK_VEC4", false);
+  static const bool s_topk_vec4 = read_env_bool("STRATA_GLIMMER_DF2_TOPK_VEC4", true);
   const bool use_vec4 = s_topk_vec4 && ((reinterpret_cast<uintptr_t>(d_logits) & 15u) == 0);
   const dim3 part_grid(M_slots, kTopKParts);
   if (use_vec4) {

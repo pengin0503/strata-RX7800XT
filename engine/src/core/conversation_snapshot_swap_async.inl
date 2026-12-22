@@ -283,6 +283,7 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
             }
         }
     }
+    if (!::strata::gfx1101::ext_wave5::is_kv_content_hash(hash)) hash = 1ULL;
     fingerprint = hash;
     return true;
 }
@@ -468,7 +469,7 @@ bool conversation_park_async_launch(std::shared_future<int>& completion, std::st
 uint64_t conversation_park_slot_tag() { return park_async().slot_tag; }
 
 void conversation_park_slot_release(uint64_t tag) {
-    if (tag == 0) return;
+    if (!::strata::gfx1101::ext_wave5::is_kv_content_hash(tag)) return;
     for (auto& s : vram_kv().slots)
         if (s->tag == tag) { vram_kv_release(*s); return; }
 }

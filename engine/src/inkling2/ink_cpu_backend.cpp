@@ -12,6 +12,7 @@
 #include "strata/core/router_lookahead_v2.hpp"
 #include "strata/inkling2/inkling2_loop.hpp"
 #include "strata/platform/cgroup_mem.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #include "strata/quant/isa.hpp"
 #include "strata/quant/sk_codecs.hpp"
 
@@ -590,8 +591,10 @@ public:
             std::vector<float> k_conv(kv_dim), v_conv(kv_dim), h_tmp(3 * kv_dim);
             std::vector<float> k_mem(kv_dim), v_mem(kv_dim);
             std::vector<float> rel_tab(c_.n_head * (c_.rel_extent + 1));
+            std::vector<float> h_max(c_.n_head), h_sum(c_.n_head);
             const int n_rep = c_.n_head / c_.n_kv;
             const float attn_scale = 1.0f / std::sqrt(static_cast<float>(c_.head_dim));
+            constexpr float kLog2E = strata::gfx1101::ext_wave5::kRcpLn2;
 
             for (int b = 0; b < B; ++b) {
                 auto& sl = slots_[batch.slot_ids[b]];
@@ -691,7 +694,6 @@ public:
                 }
 
                 // GQA attention with online softmax + per-query sink!
-                std::vector<float> h_max(c_.n_head), h_sum(c_.n_head, 1.0f);
                 for (int h = 0; h < c_.n_head; ++h) {
                     // Initialize softmax accumulator with the sink score!
                     h_max[h] = sinks[b * c_.n_head + h];
@@ -711,12 +713,12 @@ public:
                                          rel_tab[h * (c_.rel_extent + 1) + dist];
                         float* oh = ao + h * c_.head_dim;
                         if (sc > h_max[h]) {
-                            const float exp_old = std::exp(h_max[h] - sc);
+                            const float exp_old = std::exp2((h_max[h] - sc) * kLog2E);
                             h_sum[h] = h_sum[h] * exp_old + 1.0f;
                             for (int j = 0; j < c_.head_dim; ++j) oh[j] = oh[j] * exp_old + vh[j];
                             h_max[h] = sc;
                         } else {
-                            const float w = std::exp(sc - h_max[h]);
+                            const float w = std::exp2((sc - h_max[h]) * kLog2E);
                             h_sum[h] += w;
                             for (int j = 0; j < c_.head_dim; ++j) oh[j] += w * vh[j];
                         }
@@ -803,11 +805,12 @@ public:
 
             // Group (token_idx, weight) by expert_id so every expert body is read ONCE across all B=1..64 slots!
             std::vector<std::vector<std::pair<int, float>>> exp_tokens(c_.n_experts);
+            std::vector<std::pair<float, int>> sc(c_.n_experts);
+            std::vector<float> probs(c_.n_experts);
             for (int b = 0; b < B; ++b) {
-                std::vector<std::pair<float, int>> sc(c_.n_experts);
-                std::vector<float> probs(c_.n_experts);
+                const float* rl = r_logits.data() + static_cast<size_t>(b) * c_.n_experts;
                 for (int e = 0; e < c_.n_experts; ++e) {
-                    float pr = 1.0f / (1.0f + std::exp(-r_logits[b * c_.n_experts + e]));
+                    float pr = 1.0f / (1.0f + std::exp2(-rl[e] * kLog2E));
                     probs[e] = pr;
                     sc[e] = {pr + r_bias[e], e};
                 }

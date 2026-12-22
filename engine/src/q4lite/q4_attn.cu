@@ -13,6 +13,7 @@
 #include "../kernels/hip/gfx1101_cuh_kv_k5v4_dp4a_bridge.hpp"
 #endif
 #include "q4_env.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -425,7 +426,11 @@ void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& s
 
 bool attn_set_kv_format(int fmt) {
     if (fmt < kKvFp16 || fmt > kKvK5V4 || (fmt == kKvFp8 && !K::kKvFp8Built)) return false;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    if (fmt == kKvFp8) return false;
+#else
     if (fmt == kKvFp8 && !env_default_on("STRATA_KV_FP8")) return false;
+#endif
     g_kv_fmt = fmt;
     K::kv_set_fp8(fmt == kKvFp8);
     return true;
@@ -728,12 +733,19 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         if (!steps_uploaded) {
             upload_steps(s, sc, N, pos0, stream);
         }
+        namespace w5 = strata::gfx1101::ext_wave5;
         for (int t0 = 0; t0 < N; t0 += sc.sel_batch) {
             const int nb = std::min(sc.sel_batch, N - t0);
             const int32_t* steps0 = sc.steps + (size_t) t0 * K::kStepCount;
             const int64_t active = (int64_t) ((pos0 + t0 + nb) / s.ixb) + 1;
             const float* qi0 = sc.qi + (size_t) t0 * qw;
-            if (!(opt.score_tc && K::qsa_block_scores_tc(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active)))
+#if defined(STRATA_USE_HIP)
+            const bool use_score_wmma = opt.score_tc &&
+                w5::rdna3_fa_prefer_wmma(s.ixd, nb, s.ixh, s.ixh > 1, /*has_mask=*/false);
+#else
+            const bool use_score_wmma = opt.score_tc;
+#endif
+            if (!(use_score_wmma && K::qsa_block_scores_tc(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active)))
                 K::qsa_block_scores(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active);
             K::qsa_block_topk(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, q, sc.sel_ids + (size_t) t0 * sc.cap, stream, active);
         }
@@ -741,7 +753,15 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) N * s.nh, stream);   // <Hq, Hk> = <q, k>
         const K::QsaAttnPools pools = pools_of(st);
         bool done = false;
-        if (opt.prompt_tc && N >= 8)
+#if defined(STRATA_USE_HIP)
+        const int gqa_ratio = (s.nkv > 0) ? (s.nh / s.nkv) : 1;
+        const bool gqa_opt = (s.nkv > 0 && s.nh > s.nkv);
+        const bool use_prompt_wmma = opt.prompt_tc &&
+            w5::rdna3_fa_prefer_wmma(s.hd, N, gqa_ratio, gqa_opt, /*has_mask=*/true);
+#else
+        const bool use_prompt_wmma = opt.prompt_tc && N >= 8;
+#endif
+        if (use_prompt_wmma)
             done = K::qsa_prompt_attn_batch(sc.q, pools, sc.sel_ids, sc.steps, sc.cap, q, sc.attn, N, stream);
         if (!done) {
             for (int t0 = 0; t0 < N; t0 += sc.attn_batch) {

@@ -112,6 +112,11 @@ if((DEFINED CMAKE_HIP_FLAGS AND CMAKE_HIP_FLAGS MATCHES "(^|[ \t])-mwavefrontsiz
     "Strata HIP requires Wave32 on RDNA targets (${STRATA_HIP_ARCHS}); remove -mwavefrontsize64 from CMAKE_HIP_FLAGS/HIPFLAGS.")
 endif()
 
+if(NOT DEFINED CMAKE_HIP_STANDARD OR CMAKE_HIP_STANDARD LESS 20)
+  set(CMAKE_HIP_STANDARD 20)
+endif()
+set(CMAKE_HIP_STANDARD_REQUIRED ON)
+set(CMAKE_HIP_EXTENSIONS OFF)
 enable_language(HIP)
 # Opt-in parallel fatbinary LTO codegen (#9971, ported from upstream v0.2.38 642d27b6): splits per-arch fatbinary
 # codegen over N ld.lld partitions for faster HIP rebuilds on multi-core hosts.

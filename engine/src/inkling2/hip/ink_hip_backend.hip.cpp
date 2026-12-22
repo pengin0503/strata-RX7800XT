@@ -26,6 +26,8 @@
 #include "ink_hip_r9700_state.hpp"
 #include "ink_hip_strixhalo_megakernel.hip.h"
 #include "ink_hip_df2.hip.h"
+#include "strata/core/rdna3_gfx1101_v0238_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #include "strata/hip_uma_guard.hpp"
 #include "strata/inkling2/inkling2_loop.hpp"
 #include "strata/platform/cgroup_mem.hpp"
@@ -1040,9 +1042,10 @@ public:
         // Auto-select FP8_E4M3 KV when high concurrency (>= 16) on <= 32 GiB GPU. The K/V stays FP16 on the 8 / 10 / 12 GB cards (it was FP8 there before 0.2.23: the teacher-forced
         // KL of the CUDA 8 / 12 GB rows shows the FP8 K/V is the costly part of a small-card setup); the post-load check below still picks FP8 when the FP16 K/V does not fit.
         // STRATA_HIP_KV_FP8_SMALL=1 brings the old default back.
+        const bool is_gfx1101_kv = strata::core::rdna3_v0238::is_gfx1101_arch(mem_info_.arch_name);
         default_kv_dtype_ = opts.kv_dtype;
         const bool kv_fp8_small = env_eq1("STRATA_HIP_KV_FP8_SMALL");
-        if (opts.kv_dtype_auto &&
+        if (!is_gfx1101_kv && opts.kv_dtype_auto &&
             ((opts.parallel >= 16 && mem_info_.effective_total_bytes <= 36ULL * 1073741824ULL) ||
              (kv_fp8_small && !mem_info_.is_uma && mem_info_.effective_total_bytes <= 13ULL * 1073741824ULL) ||
              (halo_ && halo_->cfg.fp8_kv_c64 && opts.parallel >= 16))) {
@@ -2112,7 +2115,8 @@ public:
 #else
                 const size_t kv_headroom = (512ULL << 20);
 #endif
-                if (opts.kv_dtype_auto && default_kv_dtype_ == KvDtype::FP16 &&
+                const bool is_gfx1101_post = strata::core::rdna3_v0238::is_gfx1101_arch(mem_info_.arch_name);
+                if (!is_gfx1101_post && opts.kv_dtype_auto && default_kv_dtype_ == KvDtype::FP16 &&
                     post_free < fp16_kv_need + sconv_need + kv_headroom) {
                     default_kv_dtype_ = KvDtype::FP8_E4M3;
                     std::fprintf(stderr,
@@ -7657,12 +7661,18 @@ private:
         // Wave-5 MALL-Swizzled BM=128, BN=128, BK=32 BF16 WMMA on RDNA3/3.5/4 (pre-converts X once -> 32x less W DRAM!)
         if (M >= 64 && N >= 128 && K >= 64 && (K & 31) == 0 &&
             mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
+            const size_t tiles_m = static_cast<size_t>((M + 127) / 128);
+            const size_t tiles_n = static_cast<size_t>((N + 127) / 128);
+            const size_t tiles = tiles_m * tiles_n;
+            const bool gfx1101_saturated = !strata::core::rdna3_v0238::is_gfx1101_arch(mem_info_.arch_name) ||
+                strata::gfx1101::ext_wave5::select_streamk_grid_60cu(
+                    static_cast<size_t>(M), static_cast<size_t>(N), static_cast<size_t>(K),
+                    1u, 128u, 128u, 32u, 2u) <= tiles || tiles >= strata::gfx1101::ext_wave5::kNumWGPs;
             const size_t need = static_cast<size_t>(M) * K * sizeof(uint16_t);
-            if (sc_x_bf16_.bytes >= need) {
+            if (gfx1101_saturated && sc_x_bf16_.bytes >= need) {
                 uint16_t* x_bf = reinterpret_cast<uint16_t*>(sc_x_bf16_.dev_ptr);
                 convert_x_to_bf16(X, x_bf, M * K);
-                const int tiles = ((M + 127) / 128) * ((N + 127) / 128);
-                k_bf16_wmma_bf16_128x128_swiz<<<tiles, 256, 0, stream_>>>(W, x_bf, bias, Y, M, N, K);
+                k_bf16_wmma_bf16_128x128_swiz<<<static_cast<int>(tiles), 256, 0, stream_>>>(W, x_bf, bias, Y, M, N, K);
                 return;
             }
         }
@@ -9386,7 +9396,13 @@ private:
                         sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                 }
                 k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head, ink_ma_loadbatch());
-            } else if (is_contiguous_single_slot && B >= 64 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
+            } else if (is_contiguous_single_slot &&
+                       mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown &&
+                       (B >= 64 || (strata::core::rdna3_v0238::is_gfx1101_arch(mem_info_.arch_name) &&
+                                    B >= 16 &&
+                                    strata::gfx1101::ext_wave5::rdna3_fa_prefer_wmma(
+                                        c_.head_dim, B, c_.n_head / std::max(1, c_.n_kv),
+                                        /*gqa_opt=*/true, /*has_mask=*/true)))) {
                 // Wave32 WMMA FlashAttention-2 Prefill (BQ=64, BK=64, 27 KB LDS = 2 WG/CU, uint2 V + hoisted rel_bias skip!)
                 const dim3 fgrid(c_.n_head, (B + 63) / 64);
                 if (prompt780_ && is_fp8 && fp8_prefill_dense_on && fp8_prefill_dense(kvp, batch.slot_ids[0], batch.pos[0], B, swa_w, swa_r, err)) {

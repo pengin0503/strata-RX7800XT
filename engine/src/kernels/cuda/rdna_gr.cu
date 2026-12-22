@@ -15,6 +15,7 @@
 #include "strata/kernels/hc_exact_q8.hpp"
 #include "strata/kernels/hc_up_pair.hpp"
 #include "strata/kernels/hc_up_exact_q8.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/rdna3_wddm_guard.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -108,7 +109,9 @@ __device__ __forceinline__ uint2 ntload2(const uint2* p) {
     return __ldg(p);
 #endif
 }
-__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigm(float x) {
+    return 1.0f / (1.0f + exp2f((-x) * strata::gfx1101::ext_wave5::kRcpLn2));
+}
 
 #define STRATA_GR_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, true))
 #define STRATA_GR_DPP_MAX(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, true))
@@ -459,8 +462,11 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
 }
 
 template <int T, int RW>
-__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_down_a8(RdnaGr m) {
-    down_a8_body<T, RW>(m, blockIdx.x, blockIdx.y);
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, (T <= 4 ? 4 : 2)) rdna_gr_down_a8(RdnaGr m) {
+    const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t wgm = strata::gfx1101::ext_wave5::select_wgm_navi32(gridDim.x, gridDim.y, 1u);
+    const auto tile = strata::gfx1101::ext_wave5::map_block_to_tile_grouped(lin, gridDim.x, gridDim.y, 1u, 1u, wgm);
+    down_a8_body<T, RW>(m, (int) tile.row, (int) tile.col);
 }
 
 struct RdnaQ81 {
@@ -767,7 +773,7 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 1) rdna_gr_fused(RdnaGr m) {
 // When ExactDown=true, ExactUp=true (STRATA_HC_EXACT_Q8_FUSED=1), reads native GGUF Q8_0 slabs
 // (-46.875% GDDR6 bytes = -305 MiB/round) while reconstructing exact BF16 operands (Delta-KLD = 0).
 template <int T, bool F16 = false, bool ExactDown = false, bool ExactUp = false, bool UpPrefetch = false>
-__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, (T <= 4 ? 2 : 1))
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, (T == 1 ? 4 : (T <= 4 ? 2 : 1)))
 rdna_gr_bf16_fused(RdnaGr m, const uint8_t* exact_down = nullptr, const uint8_t* exact_up = nullptr) {
     constexpr int kUcStride = UC + 1;
     union SharedUnion {
@@ -972,22 +978,28 @@ rdna_gr_bf16_fused(RdnaGr m, const uint8_t* exact_down = nullptr, const uint8_t*
                     }
                     const uint16_t h16 = uint16_t(pairs[u >> 1] >> ((u & 1) * 16));
                     const float sc = __half2float(__ushort_as_half(h16));
-                    const auto bf = [=](uint32_t word, int b) {
-                        return __uint_as_float(hc_up_exact_q8::operand_bits(sc, word, b));
-                    };
-                    const float f0 = bf(wu.x, 0), f1 = bf(wu.x, 1), f2 = bf(wu.x, 2), f3 = bf(wu.x, 3);
-                    const float f4 = bf(wu.y, 0), f5 = bf(wu.y, 1), f6 = bf(wu.y, 2), f7 = bf(wu.y, 3);
                     const int j = (q + 4 * u) * 8;
+                    if constexpr (T == 1) {
+                        const float4 x0 = *reinterpret_cast<const float4*>(&smem.up.lo[0][j]);
+                        const float4 x1 = *reinterpret_cast<const float4*>(&smem.up.lo[0][j + 4]);
+                        acc[0] = dot8_exact_q8(wu, sc, x0, x1, acc[0]);
+                    } else {
+                        const auto bf = [=](uint32_t word, int b) {
+                            return __uint_as_float(hc_up_exact_q8::operand_bits(sc, word, b));
+                        };
+                        const float f0 = bf(wu.x, 0), f1 = bf(wu.x, 1), f2 = bf(wu.x, 2), f3 = bf(wu.x, 3);
+                        const float f4 = bf(wu.y, 0), f5 = bf(wu.y, 1), f6 = bf(wu.y, 2), f7 = bf(wu.y, 3);
 #pragma unroll
-                    for (int k = 0; k < T; ++k) {
-                        const float4 x0 = *reinterpret_cast<const float4*>(&smem.up.lo[k][j]);
-                        const float4 x1 = *reinterpret_cast<const float4*>(&smem.up.lo[k][j + 4]);
-                        float a = acc[k];
-                        a = fmaf(f0, x0.x, a); a = fmaf(f1, x0.y, a);
-                        a = fmaf(f2, x0.z, a); a = fmaf(f3, x0.w, a);
-                        a = fmaf(f4, x1.x, a); a = fmaf(f5, x1.y, a);
-                        a = fmaf(f6, x1.z, a); a = fmaf(f7, x1.w, a);
-                        acc[k] = a;
+                        for (int k = 0; k < T; ++k) {
+                            const float4 x0 = *reinterpret_cast<const float4*>(&smem.up.lo[k][j]);
+                            const float4 x1 = *reinterpret_cast<const float4*>(&smem.up.lo[k][j + 4]);
+                            float a = acc[k];
+                            a = fmaf(f0, x0.x, a); a = fmaf(f1, x0.y, a);
+                            a = fmaf(f2, x0.z, a); a = fmaf(f3, x0.w, a);
+                            a = fmaf(f4, x1.x, a); a = fmaf(f5, x1.y, a);
+                            a = fmaf(f6, x1.z, a); a = fmaf(f7, x1.w, a);
+                            acc[k] = a;
+                        }
                     }
                     if constexpr (UpPrefetch) {
                         if (u + 1 < UP_K) wu_cur = wu_nxt;
@@ -1308,7 +1320,7 @@ int fused_gr_safe_blocks(int dev) {
     if (cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, TH, 0) == hipSuccess &&
         hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(kernel)) == hipSuccess) {
-        if (T == 1 && rdna_gr_env_bool("STRATA_GR_128_BLOCKS", false) && rdna_gr_is_gfx1101(dev) &&
+        if (T == 1 && rdna_gr_is_gfx1101(dev) && rdna_gr_env_bool("STRATA_GR_128_BLOCKS", true) &&
             units > 6 && active >= 6 && attr.numRegs <= 96 && attr.sharedSizeBytes > 0 && attr.sharedSizeBytes <= 8192) {
             // Lean 4 Theorem 51: T==1 only (regs<=96, lds<=8192 B, active>=6/WGP, 6 WGPs reserved -> 24*6=144 >= 128).
             // Runs all UB=128 Phase-2 Up blocks in 1 single wave with exact FP32 xs (Delta-KLD=0). T>=2 keeps compact_blocks.
@@ -1407,10 +1419,10 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
 #endif
     if constexpr (T <= 6 && N == 2048 && LR == 256 && HC == 4) {
         if (m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64 && rw == 2) {
-            const bool bf16_fused_env = rdna_gr_env_bool("STRATA_GR_BF16_FUSED", false);
+            const bool bf16_fused_env = rdna_gr_env_bool("STRATA_GR_BF16_FUSED", is_gfx1101);
             if constexpr (T >= 1) {
                 if (bf16_fused_env && compact && use_exact && !exact_down && !fold_once) {
-                    const bool up_pf = rdna_gr_env_bool("STRATA_GR_EXACT_UP_PREFETCH", false);
+                    const bool up_pf = rdna_gr_env_bool("STRATA_GR_EXACT_UP_PREFETCH", is_gfx1101);
                     auto launch_compact = [&]<bool PF>() -> bool {
                         const int nb = compact_gr_blocks<T, PF>(dev);
                         if (nb <= 0) return false;
@@ -1630,12 +1642,13 @@ bool rdna_gr_up_exact_q8_supported(bool compact) {
 }
 
 void rdna_gr_init() {
-    if (!rdna_gr_env_bool("STRATA_GR_FUSED", false) && !rdna_gr_env_bool("STRATA_GR_BF16_FUSED", false)) return;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return;
     }
+    const bool is_gfx1101 = rdna_gr_is_gfx1101(dev);
+    if (!rdna_gr_env_bool("STRATA_GR_FUSED", false) && !rdna_gr_env_bool("STRATA_GR_BF16_FUSED", is_gfx1101)) return;
     if (g_gr_bar[dev].load(std::memory_order_acquire) != nullptr) return;
     unsigned* bar = nullptr;
     if (cudaMalloc((void**) &bar, 64) == cudaSuccess) {

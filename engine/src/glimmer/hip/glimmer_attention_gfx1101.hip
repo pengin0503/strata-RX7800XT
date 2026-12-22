@@ -19,6 +19,7 @@
 #include "strata/gfx1101/quant_cvt.cuh"
 #include "strata/gfx1101/wave32_dpp.cuh"
 #include "strata/gfx1101/rdna3_external_kernels_adapt.hpp"
+#include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 #ifndef GGML_COMMON_DECL_HIP
 #define GGML_COMMON_DECL_HIP
@@ -744,12 +745,14 @@ void glimmer_global_flashdecode_kvstat_splitk_t(
   __shared__ float s_k[2][TILE_T][PAD_DIM];
   __shared__ float s_v[2][TILE_T][PAD_DIM];
 
+  constexpr float kLog2E = strata::gfx1101::ext_wave5::kRcpLn2;
+  constexpr float kLn2 = 0.69314718055994530942f;
   const __half* qp = q_in + static_cast<size_t>(qh) * HEAD_DIM;
   const float q_reg[4] = {
-      strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane])),
-      strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 32])),
-      strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 64])),
-      strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 96])),
+      strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane])) * kLog2E,
+      strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 32])) * kLog2E,
+      strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 64])) * kLog2E,
+      strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 96])) * kLog2E,
   };
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -826,7 +829,6 @@ void glimmer_global_flashdecode_kvstat_splitk_t(
   float m_max = -INFINITY;
   float l_sum = 0.0f;
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  constexpr float kLog2E = 1.4426950408889634f;
 
   if (t_start < t_end) {
     int cur_buf = 0;
@@ -852,8 +854,10 @@ void glimmer_global_flashdecode_kvstat_splitk_t(
           const float m_new = (score > m_max) ? score : m_max;
           const float d_old = m_max - m_new;
           const float d_cur = score - m_new;
-          const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old * kLog2E) : 0.0f;
-          const float beta = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur * kLog2E) : 0.0f;
+          const float alpha =
+              (isfinite(d_old) && d_old > -126.0f) ? strata::gfx1101::math::exp2_f32(d_old) : 0.0f;
+          const float beta =
+              (isfinite(d_cur) && d_cur > -126.0f) ? strata::gfx1101::math::exp2_f32(d_cur) : 0.0f;
           l_sum = l_sum * alpha + beta;
           m_max = m_new;
           acc[0] *= alpha;
@@ -894,7 +898,7 @@ void glimmer_global_flashdecode_kvstat_splitk_t(
   po[lane + 64] = acc[2] * inv_l;
   po[lane + 96] = acc[3] * inv_l;
   if (lane == 0) {
-    const float lse = (l_sum > 0.0f) ? (m_max + logf(l_sum)) : -1e30f;
+    const float lse = (l_sum > 0.0f) ? (m_max * kLn2 + logf(l_sum)) : -1e30f;
     partial_lse[static_cast<size_t>(split_id) * NUM_Q_HEADS + static_cast<size_t>(qh)] =
         (l_sum > 0.0f && isfinite(lse)) ? lse : -1e30f;
   }
@@ -979,8 +983,8 @@ void glimmer_swa_ring_flashdecode_gfx1101(
   if (seq_len <= 0 || num_splits <= 0) return;
 
   constexpr int TILE_T = 4;
-  constexpr int PAD_DIM = HEAD_DIM + 8;
-  constexpr float kLog2E = 1.4426950408889634f;
+  constexpr float kLog2E = strata::gfx1101::ext_wave5::kRcpLn2;
+  constexpr float kLn2 = 0.69314718055994530942f;
 
   const int kvh = static_cast<int>(blockIdx.x);
   const int split_id = static_cast<int>(blockIdx.y);
@@ -1009,17 +1013,20 @@ void glimmer_swa_ring_flashdecode_gfx1101(
     return;
   }
 
-  __shared__ __half s_k[2][TILE_T][PAD_DIM];
-  __shared__ __half s_v[2][TILE_T][PAD_DIM];
+  __shared__ __half s_k[2][TILE_T * HEAD_DIM];
+  __shared__ __half s_v[2][TILE_T * HEAD_DIM];
 
   const __half* qp = q_in + static_cast<size_t>(qh) * HEAD_DIM;
-  const float q0 = strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane]));
-  const float q1 = strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 32]));
-  const float q2 = strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 64]));
-  const float q3 = strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 96]));
+  const float q0 = strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane])) * kLog2E;
+  const float q1 = strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 32])) * kLog2E;
+  const float q2 = strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 64])) * kLog2E;
+  const float q3 = strata::gfx1101::math::sanitize_finite_f32(__half2float(qp[lane + 96])) * kLog2E;
 
   const int load_t = tid >> 7;
   const int load_d = tid & 127;
+  const uint32_t load_swz = strata::gfx1101::ext_wave5::swizzled_fp16_lds_offset(
+      static_cast<uint32_t>(load_t), static_cast<uint32_t>(load_d),
+      static_cast<uint32_t>(HEAD_DIM));
 
   auto load_tile = [&](int buf, int t_tile_base) {
     const int t_rel = t_tile_base + load_t;
@@ -1027,11 +1034,11 @@ void glimmer_swa_ring_flashdecode_gfx1101(
       const uint32_t slot = static_cast<uint32_t>(win_start_pos + t_rel) & SWA_RING_4096_MASK;
       const size_t off =
           (static_cast<size_t>(slot) * NUM_KV_HEADS + static_cast<size_t>(kvh)) * HEAD_DIM + load_d;
-      s_k[buf][load_t][load_d] = k_ring[off];
-      s_v[buf][load_t][load_d] = v_ring[off];
+      s_k[buf][load_swz] = k_ring[off];
+      s_v[buf][load_swz] = v_ring[off];
     } else {
-      s_k[buf][load_t][load_d] = __float2half(0.0f);
-      s_v[buf][load_t][load_d] = __float2half(0.0f);
+      s_k[buf][load_swz] = __float2half(0.0f);
+      s_v[buf][load_swz] = __float2half(0.0f);
     }
   };
 
@@ -1054,20 +1061,30 @@ void glimmer_swa_ring_flashdecode_gfx1101(
 #pragma unroll
     for (int st = 0; st < TILE_T; ++st) {
       if (st >= valid_t) break;
-      const __half* kp = &s_k[cur][st][0];
-      const __half* vp = &s_v[cur][st][0];
+      const uint32_t o0 = strata::gfx1101::ext_wave5::swizzled_fp16_lds_offset(
+          static_cast<uint32_t>(st), static_cast<uint32_t>(lane), static_cast<uint32_t>(HEAD_DIM));
+      const uint32_t o1 = strata::gfx1101::ext_wave5::swizzled_fp16_lds_offset(
+          static_cast<uint32_t>(st), static_cast<uint32_t>(lane + 32), static_cast<uint32_t>(HEAD_DIM));
+      const uint32_t o2 = strata::gfx1101::ext_wave5::swizzled_fp16_lds_offset(
+          static_cast<uint32_t>(st), static_cast<uint32_t>(lane + 64), static_cast<uint32_t>(HEAD_DIM));
+      const uint32_t o3 = strata::gfx1101::ext_wave5::swizzled_fp16_lds_offset(
+          static_cast<uint32_t>(st), static_cast<uint32_t>(lane + 96), static_cast<uint32_t>(HEAD_DIM));
+      const __half* kp = s_k[cur];
+      const __half* vp = s_v[cur];
       const float dot_part =
-          q0 * strata::gfx1101::math::sanitize_finite_f32(__half2float(kp[lane])) +
-          q1 * strata::gfx1101::math::sanitize_finite_f32(__half2float(kp[lane + 32])) +
-          q2 * strata::gfx1101::math::sanitize_finite_f32(__half2float(kp[lane + 64])) +
-          q3 * strata::gfx1101::math::sanitize_finite_f32(__half2float(kp[lane + 96]));
+          q0 * strata::gfx1101::math::sanitize_finite_f32(__half2float(kp[o0])) +
+          q1 * strata::gfx1101::math::sanitize_finite_f32(__half2float(kp[o1])) +
+          q2 * strata::gfx1101::math::sanitize_finite_f32(__half2float(kp[o2])) +
+          q3 * strata::gfx1101::math::sanitize_finite_f32(__half2float(kp[o3]));
       const float score = wave32_reduce_sum(dot_part);
       if (!isfinite(score)) continue;
       const float m_new = fmaxf(m_max, score);
       const float d_old = m_max - m_new;
       const float d_cur = score - m_new;
-      const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old * kLog2E) : 0.0f;
-      const float beta = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur * kLog2E) : 0.0f;
+      const float alpha =
+          (isfinite(d_old) && d_old > -126.0f) ? strata::gfx1101::math::exp2_f32(d_old) : 0.0f;
+      const float beta =
+          (isfinite(d_cur) && d_cur > -126.0f) ? strata::gfx1101::math::exp2_f32(d_cur) : 0.0f;
       l_sum = l_sum * alpha + beta;
       m_max = m_new;
       acc0 *= alpha;
@@ -1075,10 +1092,10 @@ void glimmer_swa_ring_flashdecode_gfx1101(
       acc2 *= alpha;
       acc3 *= alpha;
       if (beta > 0.0f) {
-        acc0 += beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane]));
-        acc1 += beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 32]));
-        acc2 += beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 64]));
-        acc3 += beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 96]));
+        acc0 += beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[o0]));
+        acc1 += beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[o1]));
+        acc2 += beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[o2]));
+        acc3 += beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[o3]));
       }
     }
     if (tile_idx + 1 < num_tiles) {
@@ -1104,7 +1121,7 @@ void glimmer_swa_ring_flashdecode_gfx1101(
   po[lane + 64] = acc2 * inv_l;
   po[lane + 96] = acc3 * inv_l;
   if (lane == 0) {
-    const float lse = m_max + logf(l_sum);
+    const float lse = m_max * kLn2 + logf(l_sum);
     partial_lse[sh] = (l_sum > 0.0f && isfinite(lse)) ? lse : -1e30f;
   }
 }
@@ -1492,6 +1509,17 @@ attention_mall_swizzle_tile_gfx1101(
 [[nodiscard]] inline bool attention_w7_local_attn_enabled_gfx1101() noexcept {
   return strata::glimmer::w7_hotpath::route_enabled(
       strata::glimmer::w7_hotpath::W7RouteId::kVerifyLocalAttnW6);
+}
+
+[[nodiscard]] constexpr bool attention_prefer_wmma_gfx1101(
+    int ne1_q, int ncols2, bool gqa_opt = true, bool has_mask = false) noexcept {
+  return strata::gfx1101::ext_wave5::rdna3_fa_prefer_wmma(
+      HEAD_DIM, ne1_q, ncols2, gqa_opt, has_mask);
+}
+
+[[nodiscard]] constexpr uint32_t attention_mall_wgm_gfx1101(
+    size_t grid_m, size_t grid_n, size_t batch = 1u) noexcept {
+  return strata::gfx1101::ext_wave5::select_wgm_navi32(grid_m, grid_n, batch);
 }
 
 // FlashAttention-2/3 Split-KV wave-efficiency heuristic tuned for RX 7800 XT (60 CUs).

@@ -52,16 +52,27 @@
 
 #include "native_qsa_gate.cuh"
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
-#include "../hip/swift_w7_kq_gr_callsite_bridge_gfx1101.hpp"
-#include "../hip/swift_w8_to_w11_unified_bridge_gfx1101.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
 #include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 
 // Wave s11p77: RDNA3 MMVQ/MMQ dispatch threshold invariants.
 static_assert(::strata::gfx1101::ext_wave5::rdna3_mmvq_mmid_max_batch(
-                  ::strata::gfx1101::ext_wave5::GgmlQuantTag::Q4_K) > 0);
+                  ::strata::gfx1101::ext_wave5::GgmlQuantTag::Q4_K) == 4);
+static_assert(::strata::gfx1101::ext_wave5::rdna3_mmvq_mmid_max_batch(
+                  ::strata::gfx1101::ext_wave5::GgmlQuantTag::IQ4_XS) == 6);
+static_assert(::strata::gfx1101::ext_wave5::rdna3_mmvq_mmid_max_batch(
+                  ::strata::gfx1101::ext_wave5::GgmlQuantTag::Q8_0) == 8);
 static_assert(::strata::gfx1101::ext_wave5::rdna3_0_mmvq_ncols1_rows(
-                  ::strata::gfx1101::ext_wave5::GgmlQuantTag::Q4_K) > 0);
+                  ::strata::gfx1101::ext_wave5::GgmlQuantTag::Q4_K) == 1);
+static_assert(::strata::gfx1101::ext_wave5::rdna3_0_mmvq_ncols1_rows(
+                  ::strata::gfx1101::ext_wave5::GgmlQuantTag::Q6_K) == 2);
+static_assert(::strata::gfx1101::ext_wave5::rdna3_0_mmvq_ncols1_rows(
+                  ::strata::gfx1101::ext_wave5::GgmlQuantTag::Q8_0) == 8);
+
+#if defined(__gfx1101__)
+#include "../hip/swift_w7_kq_gr_callsite_bridge_gfx1101.hpp"
+#include "../hip/swift_w8_to_w11_unified_bridge_gfx1101.hpp"
+#endif
 #endif
 
 namespace strata::kernels {
@@ -78,6 +89,52 @@ int mmvq_parse_env_int(const char* v, int default_val) {
     if (end == v) return default_val;
     return static_cast<int>(parsed);
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr bool w5_quant_tag(int ggml_type, ::strata::gfx1101::ext_wave5::GgmlQuantTag& out) noexcept {
+    using T = ::strata::gfx1101::ext_wave5::GgmlQuantTag;
+    switch (ggml_type) {
+    case 2:  out = T::Q4_0;    return true;
+    case 6:  out = T::Q5_0;    return true;
+    case 7:  out = T::Q5_1;    return true;
+    case 8:  out = T::Q8_0;    return true;
+    case 12: out = T::Q4_K;    return true;
+    case 13: out = T::Q5_K;    return true;
+    case 14: out = T::Q6_K;    return true;
+    case 16: out = T::IQ2_XXS; return true;
+    case 17: out = T::IQ2_XS;  return true;
+    case 18: out = T::IQ3_XXS; return true;
+    case 20: out = T::IQ4_NL;  return true;
+    case 21: out = T::IQ3_S;   return true;
+    case 22: out = T::IQ2_S;   return true;
+    case 23: out = T::IQ4_XS;  return true;
+    default: return false;
+    }
+}
+
+inline int w5_mmvq_max_batch(int ggml_type, int fallback) noexcept {
+    ::strata::gfx1101::ext_wave5::GgmlQuantTag tag{};
+    if (!w5_quant_tag(ggml_type, tag)) return fallback;
+    const int cap = ::strata::gfx1101::ext_wave5::rdna3_mmvq_mmid_max_batch(tag);
+    return (cap > 0 && cap < fallback) ? cap : fallback;
+}
+
+inline int w5_ncols1_rows(int ggml_type, int fallback) noexcept {
+    ::strata::gfx1101::ext_wave5::GgmlQuantTag tag{};
+    if (!w5_quant_tag(ggml_type, tag)) return fallback;
+    return ::strata::gfx1101::ext_wave5::rdna3_0_mmvq_ncols1_rows(tag);
+}
+
+inline bool w5_prefer_mmq(int ggml_type, int ncols) noexcept {
+    ::strata::gfx1101::ext_wave5::GgmlQuantTag tag{};
+    if (!w5_quant_tag(ggml_type, tag)) return true;
+    return ::strata::gfx1101::ext_wave5::rdna3_0_prefer_mmq(tag, ncols);
+}
+#else
+inline int w5_mmvq_max_batch(int /*ggml_type*/, int fallback) noexcept { return fallback; }
+inline int w5_ncols1_rows(int /*ggml_type*/, int fallback) noexcept { return fallback; }
+inline bool w5_prefer_mmq(int /*ggml_type*/, int /*ncols*/) noexcept { return true; }
+#endif
 }  // namespace
 
 #include "native_mmvq_quant_single.cuh"
@@ -115,6 +172,23 @@ template <typename Traits, typename SingleLaunchFn>
 void dispatch_large_tail(const void* weights, const void* x_q8_1, float* y,
                          int n_in, int n_out, int ncols, void* stream, SingleLaunchFn&& launch_single) {
     if (ncols > 1) {
+        const int max_batch = (dev_class() == 4) ? w5_mmvq_max_batch(Traits::TYPE, MAX_NCOLS) : MAX_NCOLS;
+        if (ncols > max_batch) {
+            const std::size_t x_col_bytes = std::size_t(n_in / Q8K) * sizeof(Q81Block);
+            const auto* xb = static_cast<const uint8_t*>(x_q8_1);
+            for (int c0 = 0; c0 < ncols; c0 += max_batch) {
+                const int nc = (ncols - c0 < max_batch) ? (ncols - c0) : max_batch;
+                if (nc == 1) {
+                    launch_single(reinterpret_cast<const Q81Block*>(xb + std::size_t(c0) * x_col_bytes),
+                                  static_cast<cudaStream_t>(stream), dim3(WARP, WARPS));
+                } else {
+                    launch_multi<Traits>(weights, xb + std::size_t(c0) * x_col_bytes,
+                                         y + std::size_t(c0) * std::size_t(n_out), n_in, n_out, nc, stream);
+                }
+            }
+            launch_check();
+            return;
+        }
         launch_multi<Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
@@ -219,7 +293,10 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     dispatch_large_tail<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream,
         [&](const Q81Block* x, cudaStream_t s, dim3 threads) {
             const auto* w = static_cast<const Q5KBlock*>(weights);
-            if (n_in / QK < VDR * WARPS * WARP / QI)
+            const bool small_k = (dev_class() == 4)
+                                     ? (w5_ncols1_rows(13, 1) > 1 && n_in / QK < VDR * WARPS * WARP / QI)
+                                     : (n_in / QK < VDR * WARPS * WARP / QI);
+            if (small_k)
                 native_q5_k_mmvq_kernel<true><<<unsigned((std::size_t(n_out) + WARPS - 1) / WARPS), threads, 0, s>>>(w, x, y, n_in, n_out);
             else
                 native_q5_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
@@ -370,7 +447,10 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     dispatch_large_tail<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream,
         [&](const Q81Block* x, cudaStream_t s, dim3 threads) {
             const auto* w = static_cast<const IQ4XSBlock*>(weights);
-            if (n_in / 256 < 4 * WARPS * WARP / 32)
+            const bool small_k = (dev_class() == 4)
+                                     ? (w5_ncols1_rows(23, 1) > 1 && n_in / 256 < 4 * WARPS * WARP / 32)
+                                     : (n_in / 256 < 4 * WARPS * WARP / 32);
+            if (small_k)
                 native_iq4_xs_mmvq_kernel<true><<<unsigned((std::size_t(n_out) + WARPS - 1) / WARPS), threads, 0, s>>>(w, x, y, n_in, n_out);
             else
                 native_iq4_xs_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
@@ -393,7 +473,10 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     dispatch_large_tail<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream,
         [&](const Q81Block* x, cudaStream_t s, dim3 threads) {
             const auto* w = static_cast<const Q4KBlock*>(weights);
-            if (n_in / 256 < WARPS * WARP / 16)
+            const bool small_k = (dev_class() == 4)
+                                     ? (w5_ncols1_rows(12, 1) > 1 && n_in / 256 < WARPS * WARP / 16)
+                                     : (n_in / 256 < WARPS * WARP / 16);
+            if (small_k)
                 native_q4_k_mmvq_kernel<true><<<unsigned((std::size_t(n_out) + WARPS - 1) / WARPS), threads, 0, s>>>(w, x, y, n_in, n_out);
             else
                 native_q4_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
@@ -449,7 +532,8 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
                       int n_in, int n_out, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
-    if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
+    const int pair_max_cols = (dev_class() == 4) ? w5_mmvq_max_batch(ggml_type, 8) : 8;
+    if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > pair_max_cols || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
         n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
     const auto& reg = q8_packed_registry();
@@ -553,7 +637,8 @@ void q8_wave_launch(const Q80Block* w, const Q81Block* x, float* y, int n_out, i
 }
 }  // namespace
 bool q8_wave_on() {
-    const bool yes = mmvq_env_flag("STRATA_Q8_WAVE", false);
+    const bool default_on = (dev_class() == 4);
+    const bool yes = mmvq_env_flag("STRATA_Q8_WAVE", default_on);
     if (yes) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true, std::memory_order_relaxed))
@@ -590,7 +675,8 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
         std::abort();
     }
     if (q8_wave_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_WAVE=1
-    if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+    const int q80_wmma_min = (dev_class() == 4) ? w5_mmvq_max_batch(8, 8) : 8;
+    if (ncols >= q80_wmma_min && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
@@ -674,7 +760,9 @@ bool try_q6_head_reduce(const void* w, const void* xq, float* scratch, int n_in,
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
-    if (n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
+    const bool gfx1101 = (dev_class() == 4);
+    const bool prefer_mmq = !gfx1101 || w5_prefer_mmq(ggml_type, ncols);
+    if (prefer_mmq && n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
         !native_q8_0_is_inplace(weights) && !has_swift_q6_rows(weights, ggml_type)) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
@@ -682,15 +770,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             return;
         }
     }
-    // more columns than one launch takes: ceil(ncols / MAX_NCOLS) passes over the same weights.  Every column of a
-    // multi-column pass is bitwise the single-column result (bench/micro/native_mmvq_multi.cpp), so the split changes no
-    // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.
-    if (ncols > MAX_NCOLS) {
+    const int max_chunk = gfx1101 ? w5_mmvq_max_batch(ggml_type, MAX_NCOLS) : MAX_NCOLS;
+    if (ncols > max_chunk) {
         if (!x_q8_1 || !y || n_in <= 0 || n_in % Q8K != 0 || n_out <= 0)
             throw std::invalid_argument("native_mmvq: invalid dimensions or null buffer");
         const std::size_t col_blocks = std::size_t(n_in / Q8K);
-        for (int j = 0; j < ncols; j += MAX_NCOLS) {
-            const int nj = (ncols - j < MAX_NCOLS) ? (ncols - j) : MAX_NCOLS;
+        for (int j = 0; j < ncols; j += max_chunk) {
+            const int nj = (ncols - j < max_chunk) ? (ncols - j) : max_chunk;
             native_mmvq(ggml_type, weights, static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * col_blocks,
                         y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, stream);
         }

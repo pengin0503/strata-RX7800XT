@@ -11,6 +11,12 @@
 #include <utility>
 #include <vector>
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRATA_V0238_HD __host__ __device__
+#else
+#define STRATA_V0238_HD
+#endif
+
 namespace strata::core::rdna3_v0238 {
 
 inline constexpr uint64_t kRx7800XtVramBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -32,8 +38,9 @@ inline bool q8_inplace_eligible(int64_t out_features, int64_t in_features,
 
 /// R9700 QSA H16 wide top-k LDS-safe histogram bin clamp adapted for RDNA3 (64 KiB LDS, Wave32).
 /// Prevents out-of-bounds LDS histogram writes when n_win in (512, 640].
-inline uint32_t qsa_h16_safe_hist_bin(uint16_t raw_h16_bits) noexcept {
-  return std::min<uint32_t>(static_cast<uint32_t>((raw_h16_bits & 0x7FFFu) >> 5), kQsaH16HistBinMax);
+STRATA_V0238_HD constexpr uint32_t qsa_h16_safe_hist_bin(uint16_t raw_h16_bits) noexcept {
+  const uint32_t bin = static_cast<uint32_t>((raw_h16_bits & 0x7FFFu) >> 5);
+  return (bin < kQsaH16HistBinMax) ? bin : kQsaH16HistBinMax;
 }
 
 /// Auto-offload DFlash-2 / selector tables to host RAM on <= 16.5 GiB discrete GPUs (saves ~197.3 MiB VRAM).

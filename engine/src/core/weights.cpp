@@ -35,8 +35,8 @@ namespace {
 
 // Two pinned DMA slots and one shared pageable CPU conversion input (never passed to DMA).
 // Overlaps NVMe/page-cache fread + Zen 5 conversion with async PCIe H2D DMA to RX 7800 XT VRAM.
-constexpr uint64_t CHUNK = 4ull << 20;
-constexpr uint64_t kCoalesceMinSlot = 1ull << 20;  // 1 MiB coalescing floor (bounded by pool) for small adjacent uploads
+constexpr uint64_t CHUNK = 16ull << 20;
+constexpr uint64_t kCoalesceMinSlot = 4ull << 20;  // 4 MiB coalescing floor (bounded by pool) for small adjacent uploads
 constexpr uint64_t kDefaultPrefaultWindow = 64ull << 20;  // 64 MiB bounded lookahead to prevent page-cache/SSD thrash
 
 /// Compute bounded zero-SSD-wear read-ahead window for POSIX prefaulting.
@@ -865,9 +865,16 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     {
         namespace vp = strata::glimmer::w10_vram_pinload;
         if (vp::env_w10_vram_curve_pinload_enabled()) {
+            size_t live_free_b = 0, live_total_b = 0;
+            uint64_t live_free_mib = vp::kRx7800XtTypicalLiveFreeMiB;
+            if (cudaMemGetInfo(&live_free_b, &live_total_b) == cudaSuccess) {
+                live_free_mib = static_cast<uint64_t>(live_free_b) / vp::kMiB;
+            } else {
+                (void) cudaGetLastError();
+            }
             const uint64_t req_mib = (pool + vp::kMiB - 1ULL) / vp::kMiB;
             const vp::VramBudgetReport br =
-                vp::evaluate_vram_budget_w10(vp::kRx7800XtTypicalLiveFreeMiB, req_mib, true);
+                vp::evaluate_vram_budget_w10(live_free_mib, req_mib, true);
             static const bool vp_logged = [&]() noexcept {
                 std::fprintf(stderr,
                              "strata: [glimmer_w10_vram_pinload][weights] curve_reserve=%llu MiB "
@@ -1412,8 +1419,19 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     // Coalesce all quantized codes + scales into one host buffer and issue a single async H2D DMA.
     // Quantization writes all codes and scales. Only the alignment
     // gaps need explicit initialization before the combined upload.
-    std::unique_ptr<uint8_t[]> host_all(new (std::nothrow) uint8_t[(size_t) total]);
-    if (!host_all) {
+    PinnedGuard host_pinned;
+    std::unique_ptr<uint8_t[]> host_pageable;
+    uint8_t* host_buf = nullptr;
+    const uint64_t phys_b = strata::platform::total_physical_memory();
+    if (phys_b > 0 && strata::glimmer::w10_vram_pinload::check_pinned_ram_guardrail(total, phys_b) &&
+        cudaHostAlloc(&host_pinned.p, (size_t) total, cudaHostAllocDefault) == cudaSuccess) {
+        host_buf = static_cast<uint8_t*>(host_pinned.p);
+    } else {
+        (void) cudaGetLastError();
+        host_pageable.reset(new (std::nothrow) uint8_t[(size_t) total]);
+        host_buf = host_pageable.get();
+    }
+    if (!host_buf) {
         err = "STRATA_HC_REQ8: host staging allocation failed";
         return false;
     }
@@ -1449,12 +1467,12 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         const bool raw16 = w->src_bytes == (uint64_t) w->elements * 2;
         const size_t nb = n_elems / 32;
         pc.codes = dev + at;
-        int8_t* h_q = reinterpret_cast<int8_t*>(host_all.get() + at);
+        int8_t* h_q = reinterpret_cast<int8_t*>(host_buf + at);
         uint64_t q_al = 0, sc_al = 0;
         (void) align_up_u64(n_elems, 256, q_al);
         at += q_al;
         pc.scales = reinterpret_cast<float*>(dev + at);
-        float* h_sc = reinterpret_cast<float*>(host_all.get() + at);
+        float* h_sc = reinterpret_cast<float*>(host_buf + at);
         (void) align_up_u64(nb * 4, 256, sc_al);
         at += sc_al;
         if (q_al > n_elems) std::memset(h_q + n_elems, 0, static_cast<size_t>(q_al - n_elems));
@@ -1484,7 +1502,8 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
                     if (a > amax) amax = a;
                 }
                 const float d = non_finite ? 0.f : (amax / 127.f);
-                const float id = (d > 0.f && std::isfinite(1.f / d)) ? (1.f / d) : 0.f;
+                const float inv_d = (d > 0.f) ? (1.f / d) : 0.f;
+                const float id = std::isfinite(inv_d) ? inv_d : 0.f;
                 h_sc[b] = d;
                 if (id == 0.f) {
                     std::memset(h_q + b * 32, 0, 32);
@@ -1505,7 +1524,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     }
     cur.close();
     StreamGuard upload_stream;
-    if (cudaMemcpyAsync(dev, host_all.get(), (size_t) total, cudaMemcpyHostToDevice, upload_stream.s) != cudaSuccess ||
+    if (cudaMemcpyAsync(dev, host_buf, (size_t) total, cudaMemcpyHostToDevice, upload_stream.s) != cudaSuccess ||
         upload_stream.sync() != cudaSuccess) {
         (void) cudaGetLastError();
         err = "STRATA_HC_REQ8: upload failed";

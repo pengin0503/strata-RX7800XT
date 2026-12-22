@@ -41,7 +41,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#if defined(__cpp_lib_span) || __cplusplus >= 202002L
 #include <span>
+#endif
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define STRATA_W5_HD __host__ __device__
@@ -96,6 +98,16 @@ STRATA_W5_HD constexpr uint32_t round_up_u32(uint32_t v, uint32_t mult) noexcept
     return (mult == 0u) ? v : ceil_div_u32(v, mult) * mult;
 }
 
+template <typename T>
+STRATA_W5_HD constexpr T min_v(T a, T b) noexcept {
+    return (a < b) ? a : b;
+}
+
+template <typename T>
+STRATA_W5_HD constexpr T clamp_v(T v, T lo, T hi) noexcept {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
 // ============================================================================
 // 1. Track 6: ROCm/rocm-libraries (hipBLASLt / Origami / TensileLite)
 // ============================================================================
@@ -134,10 +146,10 @@ STRATA_W5_HD constexpr uint32_t max_wgs_per_wgp_gfx1101(
     const uint32_t v_gran = (vgprs_per_thread <= 64u) ? 16u : kVgprAllocGranuleW32;
     const uint32_t alloc_vgprs = round_up_u32(vgprs_per_thread, v_gran);
     const uint32_t by_pool = (alloc_vgprs == 0u) ? kMaxWavesPerSimdHW : (kVgprsPerSimd32 / alloc_vgprs);
-    const uint32_t waves_vgpr = std::min(kMaxWavesPerSimdHW, by_pool);
+    const uint32_t waves_vgpr = min_v(kMaxWavesPerSimdHW, by_pool);
     const uint32_t by_vgpr = (waves_vgpr * kOccupancySimdsPerWGP) / waves_per_wg;
     const uint32_t by_lds = kLdsPerWGPBytes / align_lds_tensile_gfx11(lds_bytes);
-    return std::min(by_vgpr, by_lds);
+    return min_v(by_vgpr, by_lds);
 }
 
 STRATA_W5_HD constexpr uint32_t select_wgm_navi32(
@@ -150,17 +162,17 @@ STRATA_W5_HD constexpr uint32_t select_wgm_navi32(
     }
     const size_t default_wgm = kDefaultWGMNavi32;
     if (batch > 1u) {
-        return static_cast<uint32_t>(std::min(default_wgm, grid_n));
+        return static_cast<uint32_t>(min_v(default_wgm, grid_n));
     }
     constexpr size_t kLargeGridThresh = 7u; // floor(sqrt(60))
     if (grid_m > kLargeGridThresh && grid_n > kLargeGridThresh) {
         return kDefaultWGMNavi32;
     }
-    const size_t num_wgs = std::min(grid_m * grid_n, static_cast<size_t>(active_cus));
+    const size_t num_wgs = min_v(grid_m * grid_n, static_cast<size_t>(active_cus));
     if (num_wgs >= static_cast<size_t>(active_cus / 2u) && grid_n <= 8u) {
         return static_cast<uint32_t>(grid_n);
     }
-    return static_cast<uint32_t>(std::min(default_wgm, grid_n));
+    return static_cast<uint32_t>(min_v(default_wgm, grid_n));
 }
 
 enum class ReductionMode : uint8_t { Tree = 0, Parallel = 1 };
@@ -548,7 +560,9 @@ struct GraphNodeCacheKey {
     uintptr_t raw_handle{0u};
     uint64_t capture_id{0u};
 
-    constexpr bool operator==(const GraphNodeCacheKey&) const noexcept = default;
+    STRATA_W5_HD constexpr bool operator==(const GraphNodeCacheKey& o) const noexcept {
+        return raw_handle == o.raw_handle && capture_id == o.capture_id;
+    }
 };
 
 struct CaptureBucketList {
@@ -598,7 +612,7 @@ STRATA_W5_HD constexpr uint32_t waves_per_simd_from_vgpr_gfx1101(
         return kMaxWavesPerSimdHW;
     }
     const uint32_t alloc = round_up_u32(vgprs_per_thread, kVgprAllocGranuleW32);
-    return std::min(kMaxWavesPerSimdHW, kVgprsPerSimd32 / alloc);
+    return min_v(kMaxWavesPerSimdHW, kVgprsPerSimd32 / alloc);
 }
 
 STRATA_W5_HD constexpr uint32_t workgroups_per_cu_from_lds_gfx1101(
@@ -620,7 +634,7 @@ STRATA_W5_HD constexpr uint32_t estimated_waves_per_simd_cu_mode(
     const uint32_t waves_per_wg = ceil_div_u32(threads_per_wg, kWaveSize);
     const uint32_t wgs_by_lds = workgroups_per_cu_from_lds_gfx1101(lds_bytes_per_wg);
     const uint32_t waves_by_lds = (wgs_by_lds * waves_per_wg) / kSimdsPerCU;
-    return std::min(waves_per_simd_from_vgpr_gfx1101(vgprs_per_thread), waves_by_lds);
+    return min_v(waves_per_simd_from_vgpr_gfx1101(vgprs_per_thread), waves_by_lds);
 }
 
 STRATA_W5_HD constexpr uint32_t swizzled_fp16_lds_offset(
@@ -645,7 +659,7 @@ struct FusedNormKernelPlan {
 STRATA_W5_HD constexpr FusedNormKernelPlan plan_fused_norm_or_swiglu_w32(
     uint32_t hidden_dim) noexcept {
     const uint32_t needed = round_up_u32(ceil_div_u32(hidden_dim, kFp16ElemsPerB128), kWaveSize);
-    const uint32_t wg = std::clamp(needed, 128u, 512u);
+    const uint32_t wg = clamp_v(needed, 128u, 512u);
     const uint32_t lds = round_up_u32(ceil_div_u32(wg, kWaveSize) * 4u, kLdsDescGranuleBytes);
     return FusedNormKernelPlan{wg, kFp16ElemsPerB128, lds, true};
 }
@@ -725,7 +739,7 @@ struct LmqCubic {
     float inv_b;
     float p3_cub;
 
-    constexpr explicit LmqCubic(float a_in = kLmqDefaultA) noexcept
+    STRATA_W5_HD constexpr explicit LmqCubic(float a_in = kLmqDefaultA) noexcept
         : a(a_in),
           b(1.0f - a_in),
           inv_b(1.0f / (1.0f - a_in)),
@@ -733,18 +747,25 @@ struct LmqCubic {
                  (a_in / (1.0f - a_in) / 3.0f) *
                  (a_in / (1.0f - a_in) / 3.0f)) {}
 
-    [[nodiscard]] constexpr float decode(int idx) const noexcept {
+    [[nodiscard]] STRATA_W5_HD constexpr float decode(int idx) const noexcept {
         const float t = (2.0f * static_cast<float>(idx) + 1.0f) * kInvLevels - 1.0f;
         return t * (a + b * t * t);
     }
 
-    [[nodiscard]] inline int encode(float x) const noexcept {
+    [[nodiscard]] STRATA_W5_HD inline int encode(float x) const noexcept {
         const float q_half = x * inv_b * 0.5f;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        const float s = ::sqrtf(q_half * q_half + p3_cub);
+        const float t = ::cbrtf(q_half + s) + ::cbrtf(q_half - s);
+        const int idx = static_cast<int>(::floorf(t * static_cast<float>(kHalfLevels) +
+                                                  static_cast<float>(kHalfLevels)));
+#else
         const float s = std::sqrt(q_half * q_half + p3_cub);
         const float t = std::cbrt(q_half + s) + std::cbrt(q_half - s);
         const int idx = static_cast<int>(std::floor(t * static_cast<float>(kHalfLevels) +
                                                     static_cast<float>(kHalfLevels)));
-        return std::clamp(idx, 0, kLevels - 1);
+#endif
+        return clamp_v(idx, 0, kLevels - 1);
     }
 };
 
@@ -921,6 +942,7 @@ struct SplitKvMetaParams {
     }
 };
 
+#if defined(__cpp_lib_span)
 inline int build_split_kv_schedule(
     const SplitKvMetaParams& p,
     std::span<const int32_t> topk_lengths,
@@ -990,6 +1012,7 @@ inline int build_split_kv_schedule(
     }
     return used_parts;
 }
+#endif
 
 struct LinearAttnChunkConfig {
     int bt{64};
@@ -1026,11 +1049,17 @@ struct LinearAttnChunkConfig {
     }
 };
 
-[[nodiscard]] inline float safe_exp2_decay(
+[[nodiscard]] STRATA_W5_HD inline float safe_exp2_decay(
     float g_last_log2,
     float g_tok_log2,
     bool token_valid) noexcept {
-    return token_valid ? std::exp2(g_last_log2 - g_tok_log2) : 0.0f;
+    if (!token_valid) return 0.0f;
+    const float diff = g_last_log2 - g_tok_log2;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return ::exp2f(diff);
+#else
+    return std::exp2(diff);
+#endif
 }
 
 // ============================================================================

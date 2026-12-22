@@ -45,14 +45,19 @@
 #include <utility>
 #include <vector>
 
-#ifdef NEMOCHONK_ENABLE_HIP
-#include <hip/hip_runtime.h>
 #include "../nemochonk_rdna3_v0238_adapt.hpp"
+#if __has_include("strata/gfx1101/rdna3_external_wave5_adapt.hpp")
 #include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+#else
+#include "../../../include/strata/gfx1101/rdna3_external_wave5_adapt.hpp"
+#endif
 
 // Wave s11p77: NemoChonk RDNA3 v0238 memory policy & Wave 5 CU-mode occupancy invariants.
 static_assert(::strata::nemochonk::rdna3_v0238::kPpPoolMaxChunk == 4096U);
 static_assert(::strata::gfx1101::ext_wave5::estimated_waves_per_simd_cu_mode(128u, 64u, 32768u) >= 2u);
+
+#ifdef NEMOCHONK_ENABLE_HIP
+#include <hip/hip_runtime.h>
 #endif
 
 namespace strata::nemochonk::hip {
@@ -122,6 +127,12 @@ struct HybridBudgetConfig {
   uint32_t cpu_worker_threads = kRyzen9700xDefaultAvx512Workers;
   uint32_t promote_threshold = 2U;
   bool enable_early_layer_sdma_blackout = true;
+  bool enable_rdna3_v0238_policy = true;
+  bool enable_wave5_runtime_tuning = true;
+  bool direct_pin_opt_in = false;
+  uint32_t pp_pool_max_chunk = ::strata::nemochonk::rdna3_v0238::kPpPoolMaxChunk;
+  uint32_t max_num_seqs = 8U;
+  uint32_t spec_align = 1U;
 };
 
 struct HybridBudgetReport {
@@ -138,6 +149,9 @@ struct HybridBudgetReport {
   uint32_t total_routed_experts = 0U;
   uint32_t total_vram_hot_slots = 0U;
   uint32_t total_ram_cold_slots = 0U;
+  ::strata::nemochonk::rdna3_v0238::RuntimeMemoryPolicy memory_policy{};
+  uint32_t prefill_cap_tokens = 0U;
+  uint64_t recommended_pool_chunk_bytes = 0ULL;
   BackendStatus status = BackendStatus::Ok;
   bool zero_ssd_valid = false;
 };
@@ -185,6 +199,20 @@ inline HybridBudgetReport evaluate_zero_ssd_budget(const HybridBudgetConfig& cfg
   r.ram_cold_experts_bytes = sat_mul_u64(static_cast<uint64_t>(r.total_ram_cold_slots), cfg.bytes_per_routed_expert);
   r.ram_pinned_staging_bytes = sat_mul_u64(static_cast<uint64_t>(cfg.h2d_ring_slots), cfg.bytes_per_routed_expert);
   r.ram_total_bytes = sat_add_u64(r.ram_cold_experts_bytes, r.ram_pinned_staging_bytes);
+
+  if (cfg.enable_rdna3_v0238_policy) {
+    r.memory_policy = ::strata::nemochonk::rdna3_v0238::make_gfx1101_memory_policy(
+        cfg.vram_safe_cap_bytes, cfg.direct_pin_opt_in);
+    r.memory_policy.pp_max = std::min(r.memory_policy.pp_max, cfg.pp_pool_max_chunk);
+    r.prefill_cap_tokens = ::strata::nemochonk::rdna3_v0238::select_prefill_cap(r.vram_hot_experts_bytes);
+    r.recommended_pool_chunk_bytes =
+        ::strata::nemochonk::rdna3_v0238::tail_clamped_pool_chunk(r.vram_staging_bytes);
+  } else {
+    r.memory_policy.pp_max = cfg.pp_pool_max_chunk;
+    r.memory_policy.pp_defer = false;
+    r.prefill_cap_tokens = 16384U;
+    r.recommended_pool_chunk_bytes = r.vram_staging_bytes;
+  }
 
   const uint64_t vram_ov = (r.vram_total_bytes > cfg.vram_safe_cap_bytes) ? (r.vram_total_bytes - cfg.vram_safe_cap_bytes) : 0ULL;
   const uint64_t ram_ov = (r.ram_total_bytes > cfg.ram_safe_cap_bytes) ? (r.ram_total_bytes - cfg.ram_safe_cap_bytes) : 0ULL;
@@ -1010,6 +1038,13 @@ struct HipDispatchStats {
   uint64_t phase7_mtp_shortcut_order_checks = 0ULL;
   uint64_t phase7_mtp_shortcut_order_violations = 0ULL;
 
+  uint64_t wave5_gemm_plan_calls = 0ULL;
+  uint64_t wave5_streamk_workspace_peak_bytes = 0ULL;
+  uint32_t wave5_last_wgm = 0U;
+  uint32_t wave5_last_waves_per_simd = 0U;
+  uint32_t v0238_last_wmma_prefill_bucket = 0U;
+  bool v0238_pp_defer_active = false;
+
   void record(HipKernelId id) noexcept {
     switch (id) {
       case HipKernelId::GdpConv4Step: ++gdp_conv4_calls; break;
@@ -1608,6 +1643,40 @@ hipError_t dispatch_moe_wmma_mxfp4_rdna3(const MoeWmmaMxfp4DispatchDesc& desc, h
 hipError_t warmup_rdna3_wmma_tiles(const Rdna3WmmaWarmupConfig& cfg, hipStream_t stream, Rdna3WmmaWarmupReport* out_report, HipDispatchStats* stats);
 #endif
 
+struct Wave5GemmRuntimePlan {
+  uint32_t wgm = 1U;
+  uint32_t waves_per_simd = 0U;
+  uint64_t streamk_grid = 0ULL;
+  uint64_t streamk_workspace_bytes = 0ULL;
+  ::strata::gfx1101::ext_wave5::ReductionMode reduction_mode =
+      ::strata::gfx1101::ext_wave5::ReductionMode::Tree;
+};
+
+inline Wave5GemmRuntimePlan build_wave5_gemm_plan_gfx1101(
+    uint32_t m, uint32_t n, uint32_t k,
+    uint32_t mt_m, uint32_t mt_n, uint32_t mt_k,
+    uint32_t threads_per_wg, uint32_t vgprs_per_thread, uint32_t lds_bytes_per_wg,
+    size_t ws_budget_bytes = ::strata::gfx1101::ext_wave5::kStreamKMaxWsBytes) noexcept {
+  namespace w5 = ::strata::gfx1101::ext_wave5;
+  Wave5GemmRuntimePlan plan{};
+  const uint32_t grid_m = w5::ceil_div_u32(m, mt_m);
+  const uint32_t grid_n = w5::ceil_div_u32(n, mt_n);
+  const size_t tiles = static_cast<size_t>(grid_m) * static_cast<size_t>(grid_n);
+  const size_t iters_per_tile = std::max<size_t>(1U, w5::ceil_div_sz(k, mt_k));
+  plan.wgm = w5::select_wgm_navi32(grid_m, grid_n, 1U, w5::kNumCUs);
+  plan.waves_per_simd =
+      w5::estimated_waves_per_simd_cu_mode(threads_per_wg, vgprs_per_thread, lds_bytes_per_wg);
+  const uint32_t occ_per_cu = std::max<uint32_t>(1U, plan.waves_per_simd);
+  plan.streamk_grid = w5::select_streamk_grid_60cu(
+      m, n, k, 1U, mt_m, mt_n, mt_k, occ_per_cu, ws_budget_bytes, w5::kNumCUs);
+  plan.reduction_mode = w5::select_streamk_reduction_60cu(tiles, iters_per_tile, w5::kNumCUs);
+  plan.streamk_workspace_bytes = (plan.streamk_grid != tiles && plan.streamk_grid > 0ULL)
+      ? static_cast<uint64_t>(w5::streamk_workspace_bytes(
+            mt_m, mt_n, static_cast<size_t>(plan.streamk_grid), plan.reduction_mode, 4U))
+      : 0ULL;
+  return plan;
+}
+
 class HybridBackendCoordinator {
  public:
   HybridBackendCoordinator() = default;
@@ -1642,6 +1711,14 @@ class HybridBackendCoordinator {
     initialized_ = true;
     stats_ = HybridExecutionStats{};
     dispatch_stats_.reset();
+    memory_policy_ = budget_report_.memory_policy;
+    dispatch_stats_.v0238_pp_defer_active = memory_policy_.pp_defer;
+    const bool tight_16gb = (cfg_.vram_safe_cap_bytes <= kRx7800XtTotalVramBytes);
+    capture_buckets_ = cfg_.enable_wave5_runtime_tuning
+        ? ::strata::gfx1101::ext_wave5::compute_capture_buckets(
+              cfg_.max_num_seqs, tight_16gb, cfg_.spec_align)
+        : ::strata::gfx1101::ext_wave5::CaptureBucketList{};
+    last_wave5_gemm_plan_ = Wave5GemmRuntimePlan{};
     phase6_caps_mask_ = resolve_phase6_capabilities(phase6_cfg_);
     wmma_tiles_warmed_ = false;
     return BackendStatus::Ok;
@@ -1687,6 +1764,28 @@ class HybridBackendCoordinator {
   void configure_fp8_paged_mqa_logits(const Fp8PagedMqaLogitsConfig& cfg) noexcept { fp8_mqa_cfg_ = cfg; }
   const Fp8PagedMqaLogitsConfig& fp8_paged_mqa_logits_config() const noexcept { return fp8_mqa_cfg_; }
   bool wmma_tiles_warmed() const noexcept { return wmma_tiles_warmed_; }
+
+  const ::strata::nemochonk::rdna3_v0238::RuntimeMemoryPolicy& memory_policy() const noexcept {
+    return memory_policy_;
+  }
+  const ::strata::gfx1101::ext_wave5::CaptureBucketList& capture_buckets() const noexcept {
+    return capture_buckets_;
+  }
+  uint32_t select_capture_bucket(uint32_t active_seqs) const noexcept {
+    for (size_t i = 0U; i < capture_buckets_.count; ++i) {
+      if (capture_buckets_.values[i] >= active_seqs) return capture_buckets_.values[i];
+    }
+    return 0U;
+  }
+  uint32_t plan_pp_chunk_size(size_t prompt_len, uint64_t disp_tot = 0ULL,
+                              uint64_t disp_unbacked = 0ULL, uint32_t base_chunk = 1024U) const noexcept {
+    namespace v0238 = ::strata::nemochonk::rdna3_v0238;
+    if (!cfg_.enable_rdna3_v0238_policy || !v0238::allow_pp_pool_borrow(disp_tot, disp_unbacked)) {
+      return std::min(base_chunk, memory_policy_.pp_max);
+    }
+    return std::min(v0238::adaptive_pp_chunk_size(prompt_len, base_chunk), memory_policy_.pp_max);
+  }
+  const Wave5GemmRuntimePlan& last_wave5_gemm_plan() const noexcept { return last_wave5_gemm_plan_; }
 
 #ifdef NEMOCHONK_ENABLE_HIP
   hipStream_t compute_stream() const noexcept { return compute_stream_; }
@@ -2054,8 +2153,19 @@ class HybridBackendCoordinator {
     if (!initialized_) return BackendStatus::NotInitialized;
     if (!has_phase6_capability(Phase6CapabilityFlag::GdpWmmaChunkPrefill)) return BackendStatus::UnsupportedCapability;
     if (!validate_gdp_wmma_config(desc.cfg)) return BackendStatus::InvalidArgument;
-    if (desc.lds_budget_out) {
-      *desc.lds_budget_out = compute_gdp_wmma_lds_budget(desc.cfg.chunk_size, desc.cfg.k_dim, desc.cfg.v_dim, desc.cfg.force_scalar);
+    const GdpWmmaLdsBudget lds_budget = compute_gdp_wmma_lds_budget(
+        desc.cfg.chunk_size, desc.cfg.k_dim, desc.cfg.v_dim, desc.cfg.force_scalar);
+    if (desc.lds_budget_out) *desc.lds_budget_out = lds_budget;
+    if (cfg_.enable_wave5_runtime_tuning) {
+      const uint32_t waves_per_simd =
+          ::strata::gfx1101::ext_wave5::estimated_waves_per_simd_cu_mode(256U, 64U, lds_budget.peak_bytes);
+      if (waves_per_simd == 0U) return BackendStatus::InvalidLaunchDims;
+      dispatch_stats_.wave5_last_waves_per_simd = waves_per_simd;
+    }
+    if (cfg_.enable_rdna3_v0238_policy) {
+      const int pair_count = (desc.num_chunks > 0) ? desc.num_chunks : desc.cfg.chunk_size;
+      dispatch_stats_.v0238_last_wmma_prefill_bucket = static_cast<uint32_t>(
+          ::strata::nemochonk::rdna3_v0238::select_wmma_prefill_bucket(pair_count));
     }
 #if !defined(__HIPCC__)
     if (!gdp_chunk_prefill_4stage_host(desc.q_in, desc.k_in, desc.v_in, desc.g_in, desc.beta_in,
@@ -2171,6 +2281,20 @@ class HybridBackendCoordinator {
 
   BackendStatus dispatch_moe_wmma_mxfp4_rdna3(const MoeWmmaMxfp4DispatchDesc& desc) {
     if (!initialized_) return BackendStatus::NotInitialized;
+    const MoeWmmaMxfp4Path path = select_moe_wmma_mxfp4_path(desc.num_tokens_m);
+    if (cfg_.enable_wave5_runtime_tuning) {
+      const uint32_t tm = (path == MoeWmmaMxfp4Path::Wmma16x16x16MGe16) ? 16U
+                          : (path == MoeWmmaMxfp4Path::NarrowTiledM6To15) ? 8U : 1U;
+      last_wave5_gemm_plan_ = build_wave5_gemm_plan_gfx1101(
+          desc.num_tokens_m, desc.out_features_n, desc.in_features_k,
+          tm, 16U, 16U, 128U, 64U, 32768U);
+      ++dispatch_stats_.wave5_gemm_plan_calls;
+      dispatch_stats_.wave5_last_wgm = last_wave5_gemm_plan_.wgm;
+      dispatch_stats_.wave5_last_waves_per_simd = last_wave5_gemm_plan_.waves_per_simd;
+      dispatch_stats_.wave5_streamk_workspace_peak_bytes = std::max(
+          dispatch_stats_.wave5_streamk_workspace_peak_bytes,
+          last_wave5_gemm_plan_.streamk_workspace_bytes);
+    }
 #if !defined(__HIPCC__)
     const BackendStatus st = moe_wmma_mxfp4_rdna3_host_ref(desc);
 #else
@@ -2181,7 +2305,6 @@ class HybridBackendCoordinator {
 #endif
     if (st == BackendStatus::Ok) {
       dispatch_stats_.record(HipKernelId::MoeWmmaMxfp4Rdna3);
-      const MoeWmmaMxfp4Path path = select_moe_wmma_mxfp4_path(desc.num_tokens_m);
       if (path == MoeWmmaMxfp4Path::SkinnyDecodeMLe5) ++dispatch_stats_.phase7_moe_skinny_decode_calls;
       else if (path == MoeWmmaMxfp4Path::NarrowTiledM6To15) ++dispatch_stats_.phase7_moe_narrow_tiled_calls;
       else ++dispatch_stats_.phase7_moe_wmma_16x16x16_calls;
@@ -2247,6 +2370,9 @@ class HybridBackendCoordinator {
   Phase6DispatchHooks phase6_hooks_{};
   Gfx1101ReuseBridgeConfig reuse_cfg_{};
   Fp8PagedMqaLogitsConfig fp8_mqa_cfg_{};
+  ::strata::nemochonk::rdna3_v0238::RuntimeMemoryPolicy memory_policy_{};
+  ::strata::gfx1101::ext_wave5::CaptureBucketList capture_buckets_{};
+  Wave5GemmRuntimePlan last_wave5_gemm_plan_{};
   bool wmma_tiles_warmed_ = false;
   std::unique_ptr<HybridMoeExecutionPlanner> planner_;
   std::unique_ptr<ColdExpertThreadPool> cpu_pool_;

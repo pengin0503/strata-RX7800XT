@@ -139,13 +139,16 @@ constexpr uint64_t kRx7800XtLinuxHeadlessSafeHipCapBytes = 15872ULL * 1024ULL * 
 
 uint64_t rx7800xt_default_safe_hip_cap_bytes() noexcept {
 #if defined(_WIN32)
-    return kRx7800XtWin32SafeHipCapBytes;
+    return std::min<uint64_t>(kRx7800XtWin32SafeHipCapBytes,
+                              ::strata::core::rdna3_v0238::kRx7800XtVramBytes);
 #else
     const char* disp = std::getenv("DISPLAY");
     const char* wayland = std::getenv("WAYLAND_DISPLAY");
     const bool display_active = (disp != nullptr && disp[0] != '\0') ||
                                 (wayland != nullptr && wayland[0] != '\0');
-    return display_active ? kRx7800XtLinuxDisplaySafeHipCapBytes : kRx7800XtLinuxHeadlessSafeHipCapBytes;
+    const uint64_t cap = display_active ? kRx7800XtLinuxDisplaySafeHipCapBytes
+                                        : kRx7800XtLinuxHeadlessSafeHipCapBytes;
+    return std::min<uint64_t>(cap, ::strata::core::rdna3_v0238::kRx7800XtVramBytes);
 #endif
 }
 
@@ -161,11 +164,25 @@ bool pr18_pack_active_env() noexcept {
     };
     return !eq_ci(raw, "off");
 }
+
+bool hip_device_is_16g_discrete(uint64_t* total_b_out = nullptr) noexcept {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || total_b == 0) return false;
+    if (total_b_out != nullptr) *total_b_out = static_cast<uint64_t>(total_b);
+    bool is_uma = false;
+#if defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    int dev = 0, integrated = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess) {
+        is_uma = (integrated != 0);
+    }
+#endif
+    const double vram_gib = static_cast<double>(total_b) / 1073741824.0;
+    return ::strata::core::rdna3_v0238::should_auto_host_selector(vram_gib, is_uma);
+}
 #endif
 
-// Opt-in Safe HIP VRAM cap guard (default OFF => returns 0, zero behavior change).
-// Activates when STRATA_VRAM_CAP_MIB / STRATA_HIP_SAFE_CAP_MIB / STRATA_SAFE_HIP_CAP_MIB is set,
-// or (on HIP: Win32 WDDM and Linux ROCm) when PR18 / elastic VRAM rebalance is opted in.
+// Safe HIP VRAM cap guard (default-ON on discrete <= 16.5 GiB HIP GPUs via rdna3_v0238).
 uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
     const char* cap_env = std::getenv("STRATA_VRAM_CAP_MIB");
     if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
@@ -185,11 +202,66 @@ uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
     }
 #if defined(STRATA_USE_HIP)
     const char* elastic = std::getenv("STRATA_ELASTIC_VRAM_REBALANCE");
-    if ((elastic != nullptr && std::strcmp(elastic, "1") == 0) || pr18_pack_active_env()) {
+    if ((elastic != nullptr && std::strcmp(elastic, "1") == 0) || pr18_pack_active_env() ||
+        hip_device_is_16g_discrete()) {
         return rx7800xt_default_safe_hip_cap_bytes();
     }
 #endif
     return 0ULL;
+}
+
+uint64_t read_host_mem_available_bytes() noexcept {
+#if defined(__linux__)
+    if (FILE* m = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof line, m)) {
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+        }
+        std::fclose(m);
+        return kb <= (std::numeric_limits<uint64_t>::max() >> 10)
+                   ? (kb << 10)
+                   : std::numeric_limits<uint64_t>::max();
+    }
+#endif
+    return 0ULL;
+}
+
+void log_wave5_v0238_policy_once(uint64_t total_b, uint64_t want, int64_t n_expert,
+                                 int64_t blob_bytes, uint64_t safe_cap_b) noexcept {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true, std::memory_order_relaxed)) return;
+    namespace w5 = ::strata::gfx1101::ext_wave5;
+    namespace v38 = ::strata::core::rdna3_v0238;
+#if defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    int dev = 0, integrated = 0;
+    const bool uma_flag = (cudaGetDevice(&dev) == cudaSuccess &&
+                           cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
+                           integrated != 0);
+#else
+    const bool uma_flag = false;
+#endif
+    const double vram_gib = static_cast<double>(total_b) / 1073741824.0;
+    const bool auto_host_sel = v38::should_auto_host_selector(vram_gib, uma_flag);
+    const uint64_t mem_avail_b = read_host_mem_available_bytes();
+    const bool keep_ple_direct = (mem_avail_b > 0ULL) &&
+                                 v38::rdna23_keep_ple_direct(mem_avail_b, want, 0ULL);
+    const double cpu_share_init = auto_host_sel ? v38::rdna23_cpu_share_init_16g() : 0.0;
+    const bool q8_inplace_ok = v38::q8_inplace_eligible(n_expert, blob_bytes, true);
+    const bool blob_fits_zen5_l1d = (blob_bytes > 0) &&
+                                    w5::Zen5VnniBudget::tile_fits_l1d(static_cast<size_t>(blob_bytes), 0u, 0u);
+    std::fprintf(stderr,
+                 "strata: [wave5/v0238][expert_cache] auto_host_sel=%d keep_ple_direct=%d "
+                 "cpu_share_init=%.2f q8_inplace_ok=%d safe_cap_mib=%.0f "
+                 "zen5_l1d_tile_ok=%d vpdpbusd=%d vpdpbssd=%d\n",
+                 auto_host_sel ? 1 : 0,
+                 keep_ple_direct ? 1 : 0,
+                 cpu_share_init,
+                 q8_inplace_ok ? 1 : 0,
+                 static_cast<double>(safe_cap_b) / 1048576.0,
+                 blob_fits_zen5_l1d ? 1 : 0,
+                 w5::Zen5VnniBudget::kHasVpdpbusd ? 1 : 0,
+                 w5::Zen5VnniBudget::kHasVpdpbssd ? 1 : 0);
 }
 
 #include "expert_cache_lfu_env.inl"
@@ -681,6 +753,7 @@ bool ExpertCache::open_storage(uint64_t want, int64_t n_slots, int64_t n_layers,
 #else
         free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
 #endif
+        log_wave5_v0238_policy_once(static_cast<uint64_t>(total_b), want, n_expert, blob_bytes, safe_cap_b);
         if (safe_cap_b > 0) {
             const uint64_t used_b = (total_b >= free_b) ? (uint64_t) (total_b - free_b) : 0ULL;
             if (used_b > safe_cap_b || want > safe_cap_b - used_b) {
@@ -1137,7 +1210,15 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         return false;
     }
 #if defined(__GNUC__) || defined(__clang__)
-    for (std::size_t pf = 0; pf < n && pf < 256u; pf += 64u) __builtin_prefetch(host_blob + pf, 0, 1);
+    const bool fits_l1d = ::strata::gfx1101::ext_wave5::Zen5VnniBudget::tile_fits_l1d(n, 0u, 0u);
+    const std::size_t pf_limit = fits_l1d
+        ? std::min<std::size_t>(n, ::strata::gfx1101::ext_wave5::Zen5VnniBudget::kTargetTileBytes)
+        : std::min<std::size_t>(n, 512u);
+    if (fits_l1d) {
+        for (std::size_t pf = 0; pf < pf_limit; pf += 64u) __builtin_prefetch(host_blob + pf, 0, 1);
+    } else {
+        for (std::size_t pf = 0; pf < pf_limit; pf += 64u) __builtin_prefetch(host_blob + pf, 0, 0);
+    }
 #endif
     std::memcpy(blocking_staging_, host_blob, n);
     cudaError_t e = cudaMemcpy(dst, blocking_staging_, n, cudaMemcpyHostToDevice);

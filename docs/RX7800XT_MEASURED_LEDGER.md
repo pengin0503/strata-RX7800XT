@@ -8,6 +8,18 @@
 
 ---
 
+### Session 11 Part 8c (2026-12-22) — GSQ-RCO IQ3_XXS 混合10型 FP16 WMMA + X 共有ステージ最適化（verify 722 → 57 ms/r, 64 tok 1.37 → 61.05 tok/s）
+
+- **Full Report:** [docs/research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md](research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md)（Section 4）
+- **実装:** 混合10型の M-batched FP16 WMMA GEMM + f16 launcher（`glimmer_gsq_rco_mixed_gfx1101.hpp`, `glimmer_dflash2_gfx1101.{hpp,hip}`, `glimmer_e2e_runner.cpp`, `STRATA_GLIMMER_GSQ_NO_WMMA` で A/B）。均一カーネルと同じ `lane16/is_hi` + `shfl_xor16`、共有 LUT（IQ3_S は事前 half2 `uint2`）、wide load + HW fp16 変換、IQ4_XS half2 + shared half LUT、`MTILE=1` の X 断片 16x264 LDS ステージ（4 warps 共有）、IQ2_S/IQ1_S/IQ1_M は 8-warp ブロック。
+- **正当性:** 10 型 WMMA selftest 10/10 PASS（max_err 1.5e-5..3.3e-4, cos>=0.99999985）、64 tok token IDs は scalar 混合経路と一致。
+- **実測 GSQ-RCO:** prefill 19 tok **810 → 96.1 ms (197.7 tok/s)**。65 tok 64 tok Decode **verify 722 → 57.24 ms/r**, draft 7.25, round 64.50, avg_accept 3.94, **1.37 → 61.05 tok/s**。128 tok: prefill 96.6 ms, verify 58.12 ms/r, round 65.50, avg_accept 5.77, **88.14 tok/s**。
+- **均一同条件（IQ3_XXS + DFlash INT4 Q4_K）:** 64 tok prefill 74.5 ms (255.2 tok/s), verify 48.81, draft 6.83, round 55.64, acc 3.32, 59.59 tok/s。128 tok prefill 73.2 ms, verify 49.24, draft 6.90, round 56.14, acc 5.08, 90.49 tok/s。GSQ は 128 tok で -2.6%（verify は 58.1 vs 49.2 だが高 acceptance/少 rounds でほぼ相殺）。出力内容は量子化差あり、KLD/Needle 未実施。
+- **型別 verify 内訳:** IQ3_S 10.54ms (227 GB/s, 均一 226 GB/s 相当), IQ2_S 8.71, IQ4_XS 5.65, Q3_K 4.23, Q2_K 2.99, IQ2_XS 2.79, IQ2_XXS 1.93, IQ1_M 1.50, IQ1_S 1.34, Q2_0 1.03 ms。
+- **棄却/巻き戻し:** IQ2 事前 half2 LUT + 4KB 符号マスク表（57.06 → 60.38 ms/r 悪化）、IQ3_S LUT 4 コピー（70.3 → 70.7）、共有ダミーで occupancy 制限（70.3 → 72.0）。wide load のみの改善は小幅（Q3_K 5.94→5.31 ms）。
+- **ゲート:** `--self-test` 20/20, `glimmer_test_suite` 130/130, uniform `--verify-gpu-cpu` 8/8, `ci_hardware_free_all.py --quick` 12 PASS / 0 FAIL / 2 SKIPPED, `/proc/swaps` empty。混合パスは opt-in default-OFF 継続。
+- **Next:** (1) GSQ-RCO KLD/Needle 3/3 品質ゲート、(2) IQ2/IQ1 decode 残差最適化、(3) `MTILE=2` prefill X ステージ、(4) 混合経路 HIP Graph 検証。
+
 ### Session 11 Part 8b (2026-12-22) — P59 回帰修正 + GSQ-RCO IQ3_XXS E2E 対応（混在10型カーネル検証, IQ1 grid修正, BF16 CPU embd, drafter LM-head型dispatch）
 
 - **Full Report:** [docs/research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md](research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md)

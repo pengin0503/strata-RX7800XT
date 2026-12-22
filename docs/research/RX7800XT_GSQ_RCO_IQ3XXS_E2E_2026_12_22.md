@@ -68,3 +68,61 @@ IQ2_S=48, IQ2_XXS=19, IQ1_M=13, IQ1_S=11, IQ4_XS=9 (lm_head 含む), Q2_0=8, Q4_
 - `engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp`
 - `tests/test_speed_quality_s11p58.cpp`
 - 直前 commit `521403b96` の 5 ファイル（ビルド修正 + qknorm ガード）
+
+## 4. M-Batched Mixed WMMA 最適化（2026-12-22 同日・GSQ-RCO E2E 高速化）
+
+対象: `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` + DFlash-2 `INT4-Q4_K` drafter、
+`STRATA_GLIMMER_GSQ_RCO_MIXED=1`（既定 OFF の opt-in）、`STRATA_GLIMMER_EMBD_CPU=1`、`--ctx 4096 --temp 0`。
+
+### 実装
+- `glimmer_gsq_rco_mixed_gfx1101.hpp` に 10 型（Q2_0/Q2_K/Q3_K/IQ2_XXS/IQ2_XS/IQ2_S/IQ1_S/IQ1_M/IQ4_XS/IQ3_S）の
+  FP16 WMMA batched GEMM カーネル `/ f16 launcher` を追加し、`dispatch_proj_batched_by_qtype` から
+  `STRATA_GLIMMER_GSQ_NO_WMMA` で A/B 可能な形で呼び出し。
+- レイアウトを均一 IQ3_XXS WMMA と同じ `lane16/is_hi` 方式 + `shfl_xor16` に変更し、重複デコードを半減。
+- 共有メモリ LUT を導入（IQ3_S は事前 half2 変換 `uint2`、IQ2/IQ1 系は raw テーブル）、
+  全型 decode16 を u16/u32 ワイドロード + ハードウェア fp16 変換へ変更。
+- IQ4_XS は共有 half 16-entry LUT + half2 ベクトル化。
+- `MTILE=1`（verify / LM-head `M<=16`）で X 断片を 16x264 の共有メモリへ 1 回ステージし、
+  4 warps 共有でグローバル A 再読込（従来 8 重）を廃止。`M=19` prefill（`MTILE=2`）は direct-A のまま。
+- 大型 LUT 型（IQ2_S/IQ1_S/IQ1_M）は `WARPS=8` ブロックで共有メモリ当たりの occupancy を改善。
+- 10 型すべて実モデル重みで CPU 参照照合 PASS（FP16 WMMA 誤差 `max_err 1.5e-5..3.3e-4`, `cos >= 0.99999985`）。
+  固定プロンプト 64 tok の token IDs は scalar 混合経路と完全一致、出力も正常。
+
+### 実測（RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2, `/proc/swaps` empty）
+| 条件 | Prefill 19 tok | verify ms/r | draft ms/r | round ms/r | avg_accept | tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| GSQ-RCO 最適化前 (scalar) | 810 ms (23.4 tok/s) | 722.0 | 7.5 | — | 1.00 | 1.37 (32 tok) |
+| GSQ-RCO 64 tok (本最適化) | **96.1 ms (197.7 tok/s)** | **57.24** | 7.25 | 64.50 | 3.94 | **61.05** |
+| GSQ-RCO 128 tok (本最適化) | **96.6 ms (196.6 tok/s)** | **58.12** | 7.37 | 65.50 | 5.77 | **88.14** |
+| 均一 IQ3_XXS 64 tok (同一条件) | 74.5 ms (255.2 tok/s) | 48.81 | 6.83 | 55.64 | 3.32 | 59.59 |
+| 均一 IQ3_XXS 128 tok (同一条件) | 73.2 ms (259.5 tok/s) | 49.24 | 6.90 | 56.14 | 5.08 | 90.49 |
+
+- GSQ-RCO verify は 722 → 57 ms/r（約 12.6 倍）、decode は 1.37 → 61.05 tok/s（64 tok, 約 45 倍）。
+- 128 tok では均一 IQ3_XXS 比 88.14 vs 90.49 tok/s（-2.6%）。verify は 58.12 vs 49.24 ms/r と未達だが、
+  avg_accept 5.77 vs 5.08・rounds 22 vs 25 で decode はほぼ同等まで到達。出力内容はモデル量子化差あり（品質ゲート未実施）。
+- 型別 verify 内訳（WMMA 化後, M<=16）: IQ3_S 10.54 ms, IQ2_S 8.71, IQ4_XS 5.65,
+  Q3_K 4.23, Q2_K 2.99, IQ2_XS 2.79, IQ2_XXS 1.93, IQ1_M 1.50, IQ1_S 1.34, Q2_0 1.03 ms。
+  IQ3_S は 2.396 GB / 10.54 ms = 227 GB/s で均一 IQ3_XXS REPACK16 カーネル（約 226 GB/s）に並ぶ。
+- prefill は 810 → 96 ms (8.4x)。`MTILE=2` の X ステージング未適用のため、均一 73 ms との差が残る。
+
+### 棄却・巻き戻し（再試行しない）
+- IQ2 系グリッドの共有 half2 事前変換 + 4KB 符号マスク表: verify 57.06 → 60.38 ms/r に悪化（共有メモリ増で occupancy 低下）。
+- IQ3_S LUT 4 コピー化: 70.3 → 70.7 ms/r（横ばい/僅差悪化）。
+- 共有メモリダミー増による occupancy 制限: 70.3 → 72.0 ms/r。
+- 共有 LUT 入替前の wide load みの効果は小幅（Q3_K 5.94→5.31 ms 等）。
+
+### ゲート
+- 10 型 CPU 参照 WMMA selftest (`STRATA_GLIMMER_GSQ_WMMA_TEST=1`): **10/10 PASS**。
+- 均一 IQ3_XXS `--verify-gpu-cpu`: **8/8 PASS**（`cosine 0.99999993..1.00000000`）。
+- `strata-glimmer --self-test`: **20/20 PASS**。
+- `glimmer_test_suite`: **130/130 PASS**。
+- `tools/ci_hardware_free_all.py --quick`: **12 PASS / 0 FAIL / 2 SKIPPED**。
+- `/proc/swaps`: empty（0-SSD）。
+- GSQ-RCO のフル KLD / Needle 3/3 品質ゲートは未実施。混合パスは opt-in default-OFF 継続。
+
+### 次の一手
+1. GSQ-RCO vs 均一 IQ3_XXS の KLD / Needle 3/3 品質ゲートを実行し、品質差を定量化。
+2. verify 残差 8-9 ms/r（均一比）: IQ2_S/IQ2_XS/IQ2_XXS/IQ1_* の decode を削減
+   （例: 共有メモリ使用量を増やさないレジスタ/パック LUT、8-warp 適応選択、重みステージング）。
+3. `MTILE=2` prefill の X ステージング / f16 WMMA 最適化で prefill 96 → <75 ms。
+4. 混合モデル経路の HIP Graph 有効化可否を検証（安全性・決定性確認後）。

@@ -301,17 +301,9 @@ __device__ __forceinline__ float wave32_reduce_sum(float v) noexcept {
 }
 
 __device__ __forceinline__ float gsq_fp16_to_f32(uint16_t h) noexcept {
-  const uint32_t sign = static_cast<uint32_t>(h & 0x8000U) << 16U;
-  const uint32_t exp = static_cast<uint32_t>((h >> 10U) & 0x1FU);
-  const uint32_t mant = static_cast<uint32_t>(h & 0x03FFU);
-  if (exp == 0x1FU) return 0.0f;
-  if (exp == 0U) {
-    if (mant == 0U) return 0.0f;
-    const float val = static_cast<float>(mant) * (1.0f / 16777216.0f);
-    return (sign != 0U) ? -val : val;
-  }
-  const uint32_t bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
-  return __uint_as_float(bits);
+  union { uint16_t u; __half h; } c;
+  c.u = h;
+  return __half2float(c.h);
 }
 
 // 1. Wave32 Q2_0 GEMV kernel (18 B / 64 elems, q in {0,1,2,3} -> {-1,0,+1,+2}).
@@ -854,6 +846,405 @@ __device__ __forceinline__ void gsq_rco_gemv_iq3_s_wave32_impl(
 #endif  // GGML_COMMON_IMPL_HIP
 
 
+// ============================================================================
+// M-Batched FP16 WMMA GEMM for GSQ-RCO 10 mixed types (16 K values decode)
+// ============================================================================
+using gsq_wmma_h16 = _Float16 __attribute__((ext_vector_type(16)));
+using gsq_wmma_f8 = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ __half2 gsq_h2_sub1024(uint32_t raw) {
+  union { __half2 h; uint32_t u; } a;
+  a.u = raw;
+  return __hsub2(a.h, __half2half2(__ushort_as_half(0x6400u)));
+}
+
+__device__ __forceinline__ __half2 gsq_h2_mag2(uint32_t g, int pair) {
+  uint32_t raw;
+  if (pair == 0) {
+    raw = 0x64006400u | (g & 0xFFu) | ((g & 0xFF00u) << 8U);
+  } else {
+    raw = 0x64006400u | ((g >> 16U) & 0xFFu) | ((g >> 8U) & 0x00FF0000u);
+  }
+  return gsq_h2_sub1024(raw);
+}
+
+__device__ __forceinline__ __half2 gsq_h2_nib2(uint32_t g, int shift) {
+  const uint32_t raw = 0x64006400u | ((g >> shift) & 0x0Fu) |
+                       (((g >> (shift + 8)) & 0x0Fu) << 16U);
+  return gsq_h2_sub1024(raw);
+}
+
+__device__ __forceinline__ __half2 gsq_h2_scale_sign(__half2 mag, uint32_t signmask,
+                                                     __half2 scale) {
+  union { __half2 h; uint32_t u; } x;
+  x.h = mag;
+  x.u ^= signmask;
+  return __hmul2(x.h, scale);
+}
+
+__device__ __forceinline__ __half2 gsq_h2_raw_scale_sign(uint32_t rawh, uint32_t signmask,
+                                                         __half2 scale) {
+  union { __half2 h; uint32_t u; } x;
+  x.u = rawh ^ signmask;
+  return __hmul2(x.h, scale);
+}
+
+__device__ __forceinline__ uint32_t gsq_sign_mask2(unsigned bits0, unsigned bits1) {
+  return ((bits0 & 1u) << 15U) | ((bits0 & 2u) << 30U) |
+         ((bits1 & 1u) << 14U) | ((bits1 & 2u) << 29U);
+}
+
+__device__ __forceinline__ gsq_wmma_h16 gsq_shfl_xor16_half16(gsq_wmma_h16 v) noexcept {
+  union { gsq_wmma_h16 h; uint32_t u[8]; } src, dst;
+  src.h = v;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    dst.u[i] = static_cast<uint32_t>(__builtin_amdgcn_permlanex16(
+        static_cast<int>(src.u[i]), static_cast<int>(src.u[i]),
+        0x76543210u, 0xfedcba98u, false, false));
+#else
+    dst.u[i] = static_cast<uint32_t>(__shfl_xor(static_cast<int>(src.u[i]), 16, 32));
+#endif
+  }
+  return dst.h;
+}
+
+template <int TYPE>
+__device__ __forceinline__ void gsq_wmma_decode16(
+    const uint8_t* __restrict__ blk, int k_off, gsq_wmma_h16& out,
+    const uint8_t* __restrict__ s_lut, const uint8_t* __restrict__ s_ksign,
+    const _Float16* __restrict__ s_iq4) noexcept;
+
+template <>
+__device__ __forceinline__ void gsq_wmma_decode16<42>(
+    const uint8_t* __restrict__ blk, int k_off, gsq_wmma_h16& out,
+    const uint8_t* __restrict__ s_lut, const uint8_t* __restrict__ s_ksign,
+    const _Float16* __restrict__ s_iq4) noexcept {
+  // Q2_0: 4 sub-blocks of 64 elems (18 B each) per 256-elem macro-block.
+  const int sub = k_off >> 6;
+  const int off = k_off & 63;
+  const uint8_t* b2 = blk + static_cast<size_t>(sub) * 18U;
+  const float d = gsq_fp16_to_f32(gsq_read_le_u16(b2));
+  const uint32_t w = static_cast<uint32_t>(gsq_read_le_u16(b2 + 2 + (off >> 2))) |
+                     (static_cast<uint32_t>(gsq_read_le_u16(b2 + 4 + (off >> 2))) << 16);
+  const __half2 d2 = __half2half2(__float2half(d));
+  const __half2 m1 = __half2half2(__float2half(-1.0f));
+  union { gsq_wmma_h16 h; __half2 h2[8]; } u;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    const float f0 = static_cast<float>(static_cast<int>((w >> (4 * e)) & 3U) - 1);
+    const float f1 = static_cast<float>(static_cast<int>((w >> (4 * e + 2)) & 3U) - 1);
+    u.h2[e] = __hmul2(__halves2half2(__float2half(f0), __float2half(f1)), d2);
+  }
+  out = u.h;
+  (void)m1;
+}
+
+template <>
+__device__ __forceinline__ void gsq_wmma_decode16<10>(
+    const uint8_t* __restrict__ blk, int k_off, gsq_wmma_h16& out,
+    const uint8_t* __restrict__ s_lut, const uint8_t* __restrict__ s_ksign,
+    const _Float16* __restrict__ s_iq4) noexcept {
+  // Q2_K: scales[16]@0, qs[64]@16, d@80, dmin@82.
+  const float d = gsq_fp16_to_f32(gsq_read_le_u16(blk + 80));
+  const float minv = gsq_fp16_to_f32(gsq_read_le_u16(blk + 82));
+  const int n128 = k_off >> 7;
+  const int within = k_off & 127;
+  const int j = within >> 5;
+  const int which = (within >> 4) & 1;
+  const uint8_t sbyte = blk[n128 * 8 + j * 2 + which];
+  const float dl = d * static_cast<float>(sbyte & 0x0FU);
+  const float ml = minv * static_cast<float>(sbyte >> 4);
+  const uint8_t* qp = blk + 16 + n128 * 32 + (which ? 16 : 0);
+  const uint32_t qw[4] = {
+      gsq_read_le_u32(qp), gsq_read_le_u32(qp + 4),
+      gsq_read_le_u32(qp + 8), gsq_read_le_u32(qp + 12)};
+  const int shift = 2 * j;
+#pragma unroll
+  for (int e = 0; e < 16; ++e) {
+    const int code = static_cast<int>((qw[e >> 2] >> (8 * (e & 3) + shift)) & 3U);
+    out[e] = static_cast<_Float16>(dl * static_cast<float>(code) - ml);
+  }
+}
+
+template <>
+__device__ __forceinline__ void gsq_wmma_decode16<16>(
+    const uint8_t* __restrict__ blk, int k_off, gsq_wmma_h16& out,
+    const uint8_t* __restrict__ s_lut, const uint8_t* __restrict__ s_ksign,
+    const _Float16* __restrict__ s_iq4) noexcept {
+  // IQ2_XXS (half2 packed + shared LUT): d@0, qs[64]@2.
+  const uint64_t* lut64 = reinterpret_cast<const uint64_t*>(s_lut);
+  const float d = gsq_fp16_to_f32(gsq_read_le_u16(blk));
+  const int ib32 = k_off >> 5;
+  const int is_hi = (k_off >> 4) & 1;
+  const int l0 = is_hi * 2;
+  const uint32_t aux0 = gsq_read_le_u32(blk + 2 + ib32 * 8);
+  const uint32_t aux1 = gsq_read_le_u32(blk + 2 + ib32 * 8 + 4);
+  const float db = d * (0.5f + static_cast<float>(aux1 >> 28U)) * 0.25f;
+  const __half2 sc2 = __half2half2(__float2half(db));
+  union { gsq_wmma_h16 h; __half2 h2[8]; } u;
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    const int l = l0 + q;
+    const uint64_t g64 = lut64[(aux0 >> (8 * l)) & 0xFFU];
+    const uint32_t sg = static_cast<uint32_t>(s_ksign[(aux1 >> (7 * l)) & 0x7FU]);
+    const uint32_t glo = static_cast<uint32_t>(g64);
+    const uint32_t ghi = static_cast<uint32_t>(g64 >> 32);
+    u.h2[q * 4 + 0] = gsq_h2_scale_sign(gsq_h2_mag2(glo, 0), ((sg & 1U) << 15) | ((sg & 2U) << 30), sc2);
+    u.h2[q * 4 + 1] = gsq_h2_scale_sign(gsq_h2_mag2(glo, 1), ((sg & 4U) << 13) | ((sg & 8U) << 28), sc2);
+    u.h2[q * 4 + 2] = gsq_h2_scale_sign(gsq_h2_mag2(ghi, 0), ((sg & 16U) << 11) | ((sg & 32U) << 26), sc2);
+    u.h2[q * 4 + 3] = gsq_h2_scale_sign(gsq_h2_mag2(ghi, 1), ((sg & 64U) << 9) | ((sg & 128U) << 24), sc2);
+  }
+  out = u.h;
+}
+
+template <>
+__device__ __forceinline__ void gsq_wmma_decode16<17>(
+    const uint8_t* __restrict__ blk, int k_off, gsq_wmma_h16& out,
+    const uint8_t* __restrict__ s_lut, const uint8_t* __restrict__ s_ksign,
+    const _Float16* __restrict__ s_iq4) noexcept {
+  // IQ2_XS (half2 packed + shared LUT): d@0, qs[64]@2, scales[8]@66.
+  const uint64_t* lut64 = reinterpret_cast<const uint64_t*>(s_lut);
+  const float d = gsq_fp16_to_f32(gsq_read_le_u16(blk));
+  const int ib32 = k_off >> 5;
+  const int is_hi = (k_off >> 4) & 1;
+  const int l0 = is_hi * 2;
+  const uint8_t sbyte = blk[66 + ib32];
+  const int snib = is_hi ? (sbyte >> 4U) : (sbyte & 0x0FU);
+  const __half2 sc2 = __half2half2(__float2half(d * (0.5f + static_cast<float>(snib)) * 0.25f));
+  const uint32_t qw = gsq_read_le_u32(blk + 2 + (4 * ib32 + l0) * 2);
+  union { gsq_wmma_h16 h; __half2 h2[8]; } u;
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    const uint32_t q16 = (qw >> (16 * q)) & 0xFFFFU;
+    const uint64_t g64 = lut64[q16 & 511U];
+    const uint32_t sg = static_cast<uint32_t>(s_ksign[(q16 >> 9) & 0x7FU]);
+    const uint32_t glo = static_cast<uint32_t>(g64);
+    const uint32_t ghi = static_cast<uint32_t>(g64 >> 32);
+    u.h2[q * 4 + 0] = gsq_h2_scale_sign(gsq_h2_mag2(glo, 0), ((sg & 1U) << 15) | ((sg & 2U) << 30), sc2);
+    u.h2[q * 4 + 1] = gsq_h2_scale_sign(gsq_h2_mag2(glo, 1), ((sg & 4U) << 13) | ((sg & 8U) << 28), sc2);
+    u.h2[q * 4 + 2] = gsq_h2_scale_sign(gsq_h2_mag2(ghi, 0), ((sg & 16U) << 11) | ((sg & 32U) << 26), sc2);
+    u.h2[q * 4 + 3] = gsq_h2_scale_sign(gsq_h2_mag2(ghi, 1), ((sg & 64U) << 9) | ((sg & 128U) << 24), sc2);
+  }
+  out = u.h;
+}
+
+template <>
+__device__ __forceinline__ void gsq_wmma_decode16<22>(
+    const uint8_t* __restrict__ blk, int k_off, gsq_wmma_h16& out,
+    const uint8_t* __restrict__ s_lut, const uint8_t* __restrict__ s_ksign,
+    const _Float16* __restrict__ s_iq4) noexcept {
+  // IQ2_S (half2 packed + shared LUT): d@0, qs[32]@2, signs[32]@34, qh[8]@66, sc[8]@74.
+  const uint64_t* lut64 = reinterpret_cast<const uint64_t*>(s_lut);
+  const float d = gsq_fp16_to_f32(gsq_read_le_u16(blk));
+  const int ib32 = k_off >> 5;
+  const int is_hi = (k_off >> 4) & 1;
+  const int l0 = is_hi * 2;
+  const uint8_t sc = blk[74 + ib32];
+  const int snib = is_hi ? (sc >> 4U) : (sc & 0x0FU);
+  const __half2 sc2 = __half2half2(__float2half(d * (0.5f + static_cast<float>(snib)) * 0.25f));
+  const uint8_t qh_b = blk[66 + ib32];
+  const uint16_t qws = gsq_read_le_u16(blk + 2 + ib32 * 4 + l0);
+  const uint16_t sgs = gsq_read_le_u16(blk + 34 + ib32 * 4 + l0);
+  union { gsq_wmma_h16 h; __half2 h2[8]; } u;
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    const int l = l0 + q;
+    const uint32_t gidx = static_cast<uint32_t>((qws >> (8 * q)) & 0xFFU) |
+                          ((static_cast<uint32_t>((qh_b >> (2 * l)) & 3U)) << 8);
+    const uint64_t g64 = lut64[gidx & 1023U];
+    const uint32_t sg = static_cast<uint32_t>((sgs >> (8 * q)) & 0xFFU);
+    const uint32_t glo = static_cast<uint32_t>(g64);
+    const uint32_t ghi = static_cast<uint32_t>(g64 >> 32);
+    u.h2[q * 4 + 0] = gsq_h2_scale_sign(gsq_h2_mag2(glo, 0), ((sg & 1U) << 15) | ((sg & 2U) << 30), sc2);
+    u.h2[q * 4 + 1] = gsq_h2_scale_sign(gsq_h2_mag2(glo, 1), ((sg & 4U) << 13) | ((sg & 8U) << 28), sc2);
+    u.h2[q * 4 + 2] = gsq_h2_scale_sign(gsq_h2_mag2(ghi, 0), ((sg & 16U) << 11) | ((sg & 32U) << 26), sc2);
+    u.h2[q * 4 + 3] = gsq_h2_scale_sign(gsq_h2_mag2(ghi, 1), ((sg & 64U) << 9) | ((sg & 128U) << 24), sc2);
+  }
+  out = u.h;
+}
+
+template <>
+__device__ __forceinline__ void gsq_wmma_decode16<19>(
+    const uint8_t* __restrict__ blk, int k_off, gsq_wmma_h16& out,
+    const uint8_t* __restrict__ s_lut, const uint8_t* __restrict__ s_ksign,
+    const _Float16* __restrict__ s_iq4) noexcept {
+  // IQ1_S (half2 packed + shared LUT): d@0, qs[32]@2, qh[16]@34.
+  const uint32_t* lut32 = reinterpret_cast<const uint32_t*>(s_lut);
+  const float d = gsq_fp16_to_f32(gsq_read_le_u16(blk));
+  const int ib = k_off >> 5;
+  const int is_hi = (k_off >> 4) & 1;
+  const int l0 = is_hi * 2;
+  const uint16_t qh_ib = gsq_read_le_u16(blk + 34 + ib * 2);
+  const __half2 dl2 = __half2half2(__float2half(
+      d * static_cast<float>(2 * static_cast<int>((qh_ib >> 12U) & 7U) + 1)));
+  const float delta = ((qh_ib & 0x8000U) != 0U) ? -IQ1S_DELTA : IQ1S_DELTA;
+  const __half2 off2 = __half2half2(__float2half(delta - 1.0f));
+  const uint16_t qws = gsq_read_le_u16(blk + 2 + ib * 4 + l0);
+  const int shifts[4] = {0, 16, 4, 20};
+  union { gsq_wmma_h16 h; __half2 h2[8]; } u;
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    const int l = l0 + q;
+    const uint32_t gidx = static_cast<uint32_t>((qws >> (8 * q)) & 0xFFU) |
+                          (static_cast<uint32_t>((qh_ib >> (3 * l)) & 7U) << 8U);
+    const uint32_t g32 = lut32[gidx & 2047U];
+#pragma unroll
+    for (int pr = 0; pr < 4; ++pr) {
+      u.h2[q * 4 + pr] = __hmul2(__hadd2(gsq_h2_nib2(g32, shifts[pr]), off2), dl2);
+    }
+  }
+  out = u.h;
+}
+
+template <>
+__device__ __forceinline__ void gsq_wmma_decode16<29>(
+    const uint8_t* __restrict__ blk, int k_off, gsq_wmma_h16& out,
+    const uint8_t* __restrict__ s_lut, const uint8_t* __restrict__ s_ksign,
+    const _Float16* __restrict__ s_iq4) noexcept {
+  // IQ1_M (half2 packed + shared LUT): qs[32]@0, qh[16]@32, scales[4 x u16]@48.
+  const uint32_t* lut32 = reinterpret_cast<const uint32_t*>(s_lut);
+  const int ib = k_off >> 5;
+  const int is_hi = (k_off >> 4) & 1;
+  const int l0 = is_hi * 2;
+  const uint16_t d16 = static_cast<uint16_t>(
+      (gsq_read_le_u16(blk + 48) >> 12U) |
+      ((gsq_read_le_u16(blk + 50) >> 8U) & 0x00F0U) |
+      ((gsq_read_le_u16(blk + 52) >> 4U) & 0x0F00U) |
+      (gsq_read_le_u16(blk + 54) & 0xF000U));
+  const float d = gsq_fp16_to_f32(d16);
+  const uint16_t sw = gsq_read_le_u16(blk + 48 + (ib >> 1) * 2);
+  const int sh = 6 * (ib & 1);
+  const int s3 = is_hi ? static_cast<int>((sw >> (sh + 3)) & 7U)
+                       : static_cast<int>((sw >> sh) & 7U);
+  const __half2 dl = __half2half2(__float2half(d * static_cast<float>(2 * s3 + 1)));
+  const uint16_t qls = gsq_read_le_u16(blk + ib * 4 + l0);
+  const uint8_t qhl = blk[32 + ib * 2 + is_hi];
+  const int shifts[4] = {0, 16, 4, 20};
+  union { gsq_wmma_h16 h; __half2 h2[8]; } u;
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    const uint32_t gidx = static_cast<uint32_t>((qls >> (8 * q)) & 0xFFU) |
+                          ((static_cast<uint32_t>(qhl) << (q == 0 ? 8U : 4U)) & 0x700U);
+    const uint32_t g32 = lut32[gidx & 2047U];
+    const float delta = ((qhl & (q == 0 ? 0x08U : 0x80U)) != 0U) ? -IQ1M_DELTA : IQ1M_DELTA;
+    const __half2 off2 = __half2half2(__float2half(delta - 1.0f));
+#pragma unroll
+    for (int pr = 0; pr < 4; ++pr) {
+      u.h2[q * 4 + pr] = __hmul2(__hadd2(gsq_h2_nib2(g32, shifts[pr]), off2), dl);
+    }
+  }
+  out = u.h;
+}
+
+template <>
+__device__ __forceinline__ void gsq_wmma_decode16<23>(
+    const uint8_t* __restrict__ blk, int k_off, gsq_wmma_h16& out,
+    const uint8_t* __restrict__ s_lut, const uint8_t* __restrict__ s_ksign,
+    const _Float16* __restrict__ s_iq4) noexcept {
+  // IQ4_XS (half2 packed + shared 16-entry half LUT): d@0, scales_h@2, scales_l[4]@4, qs[128]@8.
+  const float d = gsq_fp16_to_f32(gsq_read_le_u16(blk));
+  const uint16_t scales_h = gsq_read_le_u16(blk + 2);
+  const uint8_t* scales_l = blk + 4;
+  const int ib = k_off >> 5;
+  const int hi = (k_off >> 4) & 1;
+  const int ls = ((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0F) |
+                 (((scales_h >> (2 * ib)) & 3) << 4);
+  const float dl = d * static_cast<float>(ls - 32);
+  const __half2 dl2 = __half2half2(__float2half(dl));
+  const uint8_t* q = blk + 8 + ib * 16;
+  union { gsq_wmma_h16 h; __half2 h2[8]; } u;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    const uint8_t b0 = q[2 * e];
+    const uint8_t b1 = q[2 * e + 1];
+    const int n0 = hi ? (b0 >> 4U) : (b0 & 0x0FU);
+    const int n1 = hi ? (b1 >> 4U) : (b1 & 0x0FU);
+    u.h2[e] = __hmul2(__halves2half2(s_iq4[n0], s_iq4[n1]), dl2);
+  }
+  out = u.h;
+}
+
+template <>
+__device__ __forceinline__ void gsq_wmma_decode16<11>(
+    const uint8_t* __restrict__ blk, int k_off, gsq_wmma_h16& out,
+    const uint8_t* __restrict__ s_lut, const uint8_t* __restrict__ s_ksign,
+    const _Float16* __restrict__ s_iq4) noexcept {
+  // Q3_K: hmask[32]@0, qs[64]@32, scales[12]@96, d@108.
+  const float d_all = gsq_fp16_to_f32(gsq_read_le_u16(blk + 108));
+  const uint32_t kmask1 = 0x03030303U;
+  const uint32_t kmask2 = 0x0F0F0F0FU;
+  const uint32_t aux0 = gsq_read_le_u32(blk + 96);
+  const uint32_t aux1 = gsq_read_le_u32(blk + 100);
+  const uint32_t aux2 = gsq_read_le_u32(blk + 104);
+  const uint32_t sc_words[4] = {
+      (aux0 & kmask2) | (((aux2 >> 0U) & kmask1) << 4U),
+      (aux1 & kmask2) | (((aux2 >> 2U) & kmask1) << 4U),
+      ((aux0 >> 4U) & kmask2) | (((aux2 >> 4U) & kmask1) << 4U),
+      ((aux1 >> 4U) & kmask2) | (((aux2 >> 6U) & kmask1) << 4U),
+  };
+  const int ks = k_off >> 4;
+  const int32_t sc_i = static_cast<int32_t>((sc_words[ks >> 2] >> ((ks & 3) * 8)) & 0xFFU) - 32;
+  const float dl = d_all * static_cast<float>(sc_i);
+  const int half128 = k_off >> 7;
+  const int within128 = k_off & 127;
+  const int shift_q = (within128 >> 5) * 2;
+  const int q_off = half128 * 32 + (within128 & 31);
+  const uint8_t hm_bit = static_cast<uint8_t>(1U << (half128 * 4 + (within128 >> 5)));
+  const uint8_t* hmask = blk + (q_off & 31);
+  const uint8_t* qs = blk + 32 + q_off;
+  const uint32_t hw[4] = {
+      gsq_read_le_u32(hmask), gsq_read_le_u32(hmask + 4),
+      gsq_read_le_u32(hmask + 8), gsq_read_le_u32(hmask + 12)};
+  const uint32_t qw[4] = {
+      gsq_read_le_u32(qs), gsq_read_le_u32(qs + 4),
+      gsq_read_le_u32(qs + 8), gsq_read_le_u32(qs + 12)};
+#pragma unroll
+  for (int e = 0; e < 16; ++e) {
+    const int low2 = static_cast<int>((qw[e >> 2] >> (8 * (e & 3) + shift_q)) & 3U);
+    const int high = (((hw[e >> 2] >> (8 * (e & 3))) & hm_bit) != 0U) ? 0 : 4;
+    out[e] = static_cast<_Float16>(dl * static_cast<float>(low2 - high));
+  }
+}
+
+template <>
+__device__ __forceinline__ void gsq_wmma_decode16<21>(
+    const uint8_t* __restrict__ blk, int k_off, gsq_wmma_h16& out,
+    const uint8_t* __restrict__ s_lut, const uint8_t* __restrict__ s_ksign,
+    const _Float16* __restrict__ s_iq4) noexcept {
+  // IQ3_S (pre-converted half2 shared LUT): d@0, qs[64]@2, qh[8]@66, signs[32]@74, scales[4]@106.
+  const uint2* lut2 = reinterpret_cast<const uint2*>(s_lut);
+  const float d = gsq_fp16_to_f32(gsq_read_le_u16(blk));
+  const int ib32 = k_off >> 5;
+  const int is_hi = (k_off >> 4) & 1;
+  const int l0 = is_hi * 2;
+  const uint8_t sc_byte = blk[106 + (ib32 >> 1)];
+  const int sc_nib = ((ib32 & 1) == 0) ? (sc_byte & 0x0FU) : (sc_byte >> 4U);
+  const __half2 db2 = __half2half2(__float2half(d * static_cast<float>(1 + 2 * sc_nib)));
+  const uint8_t qh_b = blk[66 + ib32];
+  const uint32_t qw = gsq_read_le_u32(blk + 2 + ib32 * 8 + (is_hi ? 4 : 0));
+  const uint16_t sgw = gsq_read_le_u16(blk + 74 + ib32 * 4 + (is_hi ? 2 : 0));
+  union { gsq_wmma_h16 h; __half2 h2[8]; } u;
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    const int l = l0 + q;
+    const uint32_t sg = static_cast<uint32_t>((sgw >> (8 * q)) & 0xFFU);
+    const uint32_t idx1 = ((qw >> (16 * q)) & 0xFFU) |
+                          ((static_cast<uint32_t>((qh_b >> (2 * l)) & 1U)) << 8);
+    const uint32_t idx2 = ((qw >> (16 * q + 8)) & 0xFFU) |
+                          ((static_cast<uint32_t>((qh_b >> (2 * l + 1)) & 1U)) << 8);
+    const uint2 g1 = lut2[idx1 & 511U];
+    const uint2 g2 = lut2[idx2 & 511U];
+    u.h2[q * 4 + 0] = gsq_h2_raw_scale_sign(g1.x, ((sg & 1U) << 15) | ((sg & 2U) << 30), db2);
+    u.h2[q * 4 + 1] = gsq_h2_raw_scale_sign(g1.y, ((sg & 4U) << 13) | ((sg & 8U) << 28), db2);
+    u.h2[q * 4 + 2] = gsq_h2_raw_scale_sign(g2.x, ((sg & 16U) << 11) | ((sg & 32U) << 26), db2);
+    u.h2[q * 4 + 3] = gsq_h2_raw_scale_sign(g2.y, ((sg & 64U) << 9) | ((sg & 128U) << 24), db2);
+  }
+  out = u.h;
+}
+
+
 // --- Thin 1D GEMV and 2D-Grid M-Batched GEMM Wave32 Wrappers (Zero LDS, Zero Static Scratch) ---
 #define GSQ_DEFINE_WAVE32_GEMV_GEMM_WRAPPERS(TAG)                               \
   __global__ void __launch_bounds__(128) gsq_rco_gemv_##TAG##_wave32_kernel(    \
@@ -1071,6 +1462,214 @@ inline bool launch_gsq_rco_gemm_wave32(
     }
   }
   return true;
+}
+
+// ============================================================================
+// M-Batched FP16 WMMA GEMM kernel + f16 launcher
+// ============================================================================
+template <int TYPE, int BLK256, int MTILE = 1, int WARPS = 4>
+__global__ void __launch_bounds__(WARPS * 32) gsq_wmma_gemm_kernel(
+    const uint8_t* __restrict__ W,
+    const uint16_t* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int N, int K) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1101__) || defined(__gfx1100__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__GFX11__))
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int lane16 = lane & 15;
+  const int is_hi = lane >> 4;
+  const int m_base = static_cast<int>(blockIdx.y) * (16 * MTILE);
+  const int col = static_cast<int>(blockIdx.x) * (16 * WARPS) + warp_id * 16 + lane16;
+  const bool col_valid = (col < N);
+  const int safe_col = col_valid ? col : 0;
+  const int nb = K >> 8;
+  constexpr int kXRows = (MTILE == 1) ? 16 : 1;
+  constexpr int kXStride = (MTILE == 1) ? 264 : 16;
+  __shared__ __align__(16) _Float16 s_X[kXRows][kXStride];
+  constexpr int kLutBytes = (TYPE == 21) ? 4096 :
+                            (TYPE == 22 || TYPE == 19 || TYPE == 29) ? 8192 :
+                            (TYPE == 17) ? 4096 : (TYPE == 16) ? 2048 : 16;
+  constexpr int kKsignBytes = (TYPE == 16 || TYPE == 17) ? 128 : 16;
+  constexpr int kIq4Elems = (TYPE == 23) ? 16 : 2;
+  __shared__ __align__(16) uint8_t s_lut[kLutBytes];
+  __shared__ __align__(16) uint8_t s_ksign[kKsignBytes];
+  __shared__ __align__(16) _Float16 s_iq4[kIq4Elems];
+  if constexpr (TYPE == 21) {
+    uint2* dst = reinterpret_cast<uint2*>(s_lut);
+    for (int i = tid; i < 512; i += 128) {
+      const uint32_t g = iq3s_grid[i];
+      union { __half2 h; uint32_t u; } x, y;
+      x.h = __halves2half2(__float2half(static_cast<float>(g & 0xFFU)),
+                           __float2half(static_cast<float>((g >> 8) & 0xFFU)));
+      y.h = __halves2half2(__float2half(static_cast<float>((g >> 16) & 0xFFU)),
+                           __float2half(static_cast<float>((g >> 24) & 0xFFU)));
+      dst[i] = make_uint2(x.u, y.u);
+    }
+  } else if constexpr (TYPE == 22) {
+    const uint64_t* src = iq2s_grid;
+    uint64_t* dst = reinterpret_cast<uint64_t*>(s_lut);
+    for (int i = tid; i < 1024; i += 128) dst[i] = src[i];
+  } else if constexpr (TYPE == 17) {
+    const uint64_t* src = iq2xs_grid;
+    uint64_t* dst = reinterpret_cast<uint64_t*>(s_lut);
+    for (int i = tid; i < 512; i += 128) dst[i] = src[i];
+  } else if constexpr (TYPE == 16) {
+    const uint64_t* src = iq2xxs_grid;
+    uint64_t* dst = reinterpret_cast<uint64_t*>(s_lut);
+    for (int i = tid; i < 256; i += 128) dst[i] = src[i];
+  } else if constexpr (TYPE == 19 || TYPE == 29) {
+    const uint32_t* src = iq1s_grid_gpu;
+    uint32_t* dst = reinterpret_cast<uint32_t*>(s_lut);
+    for (int i = tid; i < 2048; i += 128) dst[i] = src[i];
+  }
+  if constexpr (TYPE == 16 || TYPE == 17) {
+    if (tid < 128) s_ksign[tid] = ksigns_iq2xs[tid];
+  }
+  if constexpr (TYPE == 23) {
+    if (tid < 16) s_iq4[tid] = static_cast<_Float16>(kvalues_iq4nl[tid]);
+  }
+  __syncthreads();
+  const uint8_t* w_row = W + static_cast<size_t>(safe_col) * static_cast<size_t>(nb) * BLK256;
+  gsq_wmma_f8 acc[MTILE];
+#pragma unroll
+  for (int mt = 0; mt < MTILE; ++mt) {
+    acc[mt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  }
+  const uint16_t* x_rows[MTILE == 1 ? 1 : MTILE];
+  bool a_valid[MTILE == 1 ? 1 : MTILE];
+  if constexpr (MTILE > 1) {
+#pragma unroll
+    for (int mt = 0; mt < MTILE; ++mt) {
+      const int gm_a = m_base + mt * 16 + lane16;
+      a_valid[mt] = (gm_a < M);
+      x_rows[mt] = X + static_cast<size_t>(a_valid[mt] ? gm_a : 0) * static_cast<size_t>(K);
+    }
+  }
+  auto load_a = [&](int mt, int kb, int k_local) -> gsq_wmma_h16 {
+    union { gsq_wmma_h16 h; uint4 u[2]; } atmp;
+    if constexpr (MTILE == 1) {
+      (void)kb;
+      const uint4* p = reinterpret_cast<const uint4*>(&s_X[lane16][k_local]);
+      atmp.u[0] = p[0];
+      atmp.u[1] = p[1];
+    } else {
+      (void)k_local;
+      const int k_pos = kb * 256 + k_local;
+      if (a_valid[mt]) {
+        const uint4* p = reinterpret_cast<const uint4*>(x_rows[mt] + k_pos);
+        atmp.u[0] = p[0];
+        atmp.u[1] = p[1];
+      } else {
+        atmp.u[0] = {0u, 0u, 0u, 0u};
+        atmp.u[1] = {0u, 0u, 0u, 0u};
+      }
+    }
+    return atmp.h;
+  };
+  for (int kb = 0; kb < nb; ++kb) {
+    if constexpr (MTILE == 1) {
+      const int k_base = kb * 256;
+      for (int i = tid; i < 16 * 32; i += WARPS * 32) {
+        const int mr = i >> 5;
+        const int c8 = (i & 31) * 8;
+        const int gm = m_base + mr;
+        uint4 v = {0u, 0u, 0u, 0u};
+        if (gm < M) {
+          v = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm) * K + k_base + c8);
+        }
+        *reinterpret_cast<uint4*>(&s_X[mr][c8]) = v;
+      }
+      __syncthreads();
+    }
+    const uint8_t* blk = w_row + static_cast<size_t>(kb) * BLK256;
+#pragma unroll
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+      const int k_half = ib32 * 32 + (is_hi ? 16 : 0);
+      gsq_wmma_h16 b_own;
+      gsq_wmma_decode16<TYPE>(blk, k_half, b_own, s_lut, s_ksign, s_iq4);
+      const gsq_wmma_h16 b_oth = gsq_shfl_xor16_half16(b_own);
+      const int k0_local = ib32 * 32 + (is_hi ? 16 : 0);
+      const int k1_local = ib32 * 32 + (is_hi ? 0 : 16);
+#pragma unroll
+      for (int mt = 0; mt < MTILE; ++mt) {
+        const gsq_wmma_h16 a0 = load_a(mt, kb, k0_local);
+        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc[mt]);
+        const gsq_wmma_h16 a1 = load_a(mt, kb, k1_local);
+        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc[mt]);
+      }
+    }
+    if constexpr (MTILE == 1) {
+      __syncthreads();
+    }
+  }
+  if (col_valid) {
+#pragma unroll
+    for (int mt = 0; mt < MTILE; ++mt) {
+#pragma unroll
+      for (int vg = 0; vg < 8; ++vg) {
+        const int gm = m_base + mt * 16 + vg * 2 + is_hi;
+        if (gm < M) Y[static_cast<size_t>(gm) * N + col] = acc[mt][vg];
+      }
+    }
+  }
+#else
+  (void)W; (void)X; (void)Y; (void)M; (void)N; (void)K;
+#endif
+}
+
+// ============================================================================
+// f16 WMMA GEMM launcher for GSQ-RCO mixed types
+// ============================================================================
+inline bool launch_gsq_rco_gemm_f16_wave32(
+    mckp::GgmlType type,
+    const uint8_t* d_w,
+    const uint16_t* d_x_f16,
+    float* d_y_f32,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    hipStream_t stream) noexcept {
+  if (!gsq_rco_mixed_enabled()) return false;
+  if (d_w == nullptr || d_x_f16 == nullptr || d_y_f32 == nullptr ||
+      M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) {
+    return false;
+  }
+#define GSQ_LAUNCH_WMMA(TYPE, BLK)                                             \
+  do {                                                                         \
+    if (M <= 16) {                                                             \
+      constexpr int kWarps = (TYPE == 19 || TYPE == 22 || TYPE == 29) ? 8 : 4;\
+      const unsigned int gxw =                                                  \
+          static_cast<unsigned int>((N + 16 * kWarps - 1) / (16 * kWarps));    \
+      gsq_wmma_gemm_kernel<TYPE, BLK, 1, kWarps>                               \
+          <<<dim3(gxw, 1u), kWarps * 32, 0, stream>>>(                         \
+              d_w, d_x_f16, d_y_f32, M, N, K);                                 \
+    } else if (M <= 32) {                                                      \
+      const unsigned int gx = static_cast<unsigned int>((N + 63) / 64);        \
+      gsq_wmma_gemm_kernel<TYPE, BLK, 2><<<dim3(gx, 1u), 128, 0, stream>>>(    \
+          d_w, d_x_f16, d_y_f32, M, N, K);                                     \
+    } else {                                                                   \
+      const unsigned int gx = static_cast<unsigned int>((N + 63) / 64);        \
+      const unsigned int gy = static_cast<unsigned int>((M + 63) / 64);        \
+      gsq_wmma_gemm_kernel<TYPE, BLK, 4><<<dim3(gx, gy), 128, 0, stream>>>(    \
+          d_w, d_x_f16, d_y_f32, M, N, K);                                     \
+    }                                                                          \
+  } while (0)
+  switch (type) {
+    case mckp::GgmlType::kQ2_0:    GSQ_LAUNCH_WMMA(42, 72);  return true;
+    case mckp::GgmlType::kQ2_K:    GSQ_LAUNCH_WMMA(10, 84);  return true;
+    case mckp::GgmlType::kIQ2_XXS: GSQ_LAUNCH_WMMA(16, 66);  return true;
+    case mckp::GgmlType::kIQ2_XS:  GSQ_LAUNCH_WMMA(17, 74);  return true;
+    case mckp::GgmlType::kIQ2_S:   GSQ_LAUNCH_WMMA(22, 82);  return true;
+    case mckp::GgmlType::kIQ1_S:   GSQ_LAUNCH_WMMA(19, 50);  return true;
+    case mckp::GgmlType::kIQ1_M:   GSQ_LAUNCH_WMMA(29, 56);  return true;
+    case mckp::GgmlType::kIQ4_XS:  GSQ_LAUNCH_WMMA(23, 136); return true;
+    case mckp::GgmlType::kQ3_K:    GSQ_LAUNCH_WMMA(11, 110); return true;
+    case mckp::GgmlType::kIQ3_S:   GSQ_LAUNCH_WMMA(21, 110); return true;
+    default:
+      return false;
+  }
+#undef GSQ_LAUNCH_WMMA
 }
 #endif  // STRATA_ENABLE_HIP
 

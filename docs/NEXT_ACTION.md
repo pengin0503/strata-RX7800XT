@@ -1,5 +1,19 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## Session 11 Part 8c Update (2026-12-22 — GSQ-RCO IQ3_XXS 混合10型 WMMA + X LDS ステージ最適化)
+
+> Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2, fixed prompt, `--ctx 4096 --temp 0`, `SWAP = (0, 0)`.
+
+- **Report:** [docs/research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md](research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md) Section 4
+- **GSQ-RCO 高速化:** 10 型 FP16 WMMA batched GEMM + f16 launcher を配線（`STRATA_GLIMMER_GSQ_NO_WMMA` で A/B、混合パスは `STRATA_GLIMMER_GSQ_RCO_MIXED=1` opt-in default-OFF）。`lane16/is_hi` + `shfl_xor16`、共有 LUT（IQ3_S は事前 half2 `uint2`）、wide load + HW fp16 変換、IQ4_XS half2 + shared half LUT、`MTILE=1` X 断片 16x264 LDS ステージ（4 warps 共有）、IQ2_S/IQ1_S/IQ1_M は 8-warp ブロック。
+- **正当性:** 10 型 WMMA selftest 10/10 PASS（max_err 1.5e-5..3.3e-4, cos>=0.99999985）、64 tok token IDs は scalar 混合経路と一致。
+- **実測 GSQ-RCO:** prefill 19 tok **810 → 96.1 ms (197.7 tok/s)**。64 tok Decode **verify 722 → 57.24 ms/r**, draft 7.25, round 64.50, acc 3.94, **1.37 → 61.05 tok/s**。128 tok: verify 58.12, draft 7.37, round 65.50, acc 5.77, **88.14 tok/s**。
+- **均一同条件 (IQ3_XXS + DFlash INT4):** 64 tok verify 48.81, draft 6.83, acc 3.32, 59.59 tok/s; 128 tok verify 49.24, draft 6.90, acc 5.08, 90.49 tok/s。GSQ-RCO は 128 tok で -2.6%（高 acceptance でほぼ相殺）。出力内容は量子化差あり、品質ゲート未実施。
+- **型別 verify (ms):** IQ3_S 10.54 (227 GB/s = 均一 226 GB/s 相当), IQ2_S 8.71, IQ4_XS 5.65, Q3_K 4.23, Q2_K 2.99, IQ2_XS 2.79, IQ2_XXS 1.93, IQ1_M 1.50, IQ1_S 1.34, Q2_0 1.03。
+- **棄却/巻き戻し:** IQ2 事前 half2 LUT + 4KB 符号表（57.06→60.38 ms/r）、IQ3_S LUT 4 コピー（70.3→70.7）、共有ダミー occupancy 制限（70.3→72.0）。
+- **ゲート:** `--self-test` 20/20, `glimmer_test_suite` 130/130, uniform `--verify-gpu-cpu` 8/8, `ci_hardware_free_all.py --quick` 12 PASS / 0 FAIL / 2 SKIPPED, `/proc/swaps` empty。
+- **Next:** (1) GSQ-RCO の KLD / Needle 3/3 品質ゲートを実行し均一 IQ3_XXS と比較（品質が悪ければ primary にはしない）; (2) 残差 8-9 ms/r の IQ2_S/IQ2_XS/IQ2_XXS/IQ1_* decode 最適化（共有メモリ増なしの LUT/レジスタ/ステージング）; (3) `MTILE=2` prefill の X LDS ステージ・WMMA 最適化（96 → <75 ms）; (4) 混合経路 HIP Graph 検証。
+
 ## Session 11 Part 8b Update (2026-12-22 — P59 回帰修正 + GSQ-RCO IQ3_XXS E2E)
 
 > Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2, fixed prompt, `--ctx 4096 --temp 0`, `SWAP = (0, 0)`.

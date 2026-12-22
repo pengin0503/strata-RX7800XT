@@ -1173,7 +1173,16 @@ class GlimmerE2EGpuRunner {
         }
 
         if (compute_logits) {
-          if (!try_lmhead_quant_argmax_single(d_norm_, V, H)) {
+          bool lm_ok = false;
+          if (qtype_lm_head_ == 23U && d_xf16_ != nullptr) {
+            e2e_hip::launch_f32_to_f16(d_norm_, d_xf16_, H, stream_);
+            lm_ok = df2_hip::launch_gsq_rco_gemm_f16_wave32(
+                23, d_lm_head_, d_xf16_, d_logits_, 1, V, H, stream_);
+            if (lm_ok) {
+              e2e_hip::launch_argmax_f32(d_logits_, V, d_argmax_id_, d_argmax_val_, stream_);
+            }
+          }
+          if (!lm_ok && !try_lmhead_quant_argmax_single(d_norm_, V, H)) {
             e2e_hip::launch_lmhead_q4k_q8_1_softcap(
                 d_lm_head_, d_xq8_, d_logits_, V, H,
                 cfg_.output_multiplier, cfg_.final_logit_softcap, stream_);
@@ -2424,7 +2433,8 @@ class GlimmerE2EGpuRunner {
         }
         df2_hip::launch_argmax_batched_f32(d_blogits_, M, V, d_bargmax_, stream_);
       } else {
-        if (!try_lmhead_quant_argmax_batched(d_bnorm_, M, V, H)) {
+        if (!try_lmhead_wmma_iq4xs(d_bnorm_f16_, M, V, H) &&
+            !try_lmhead_quant_argmax_batched(d_bnorm_, M, V, H)) {
           df2_hip::launch_lmhead_wmma_q4k_argmax(
               d_lm_head_, d_bnorm_f16_, d_blogits_,
               d_blm_part_v_, d_blm_part_i_, d_bargmax_,
@@ -2438,7 +2448,8 @@ class GlimmerE2EGpuRunner {
                                           use_lmhead_w3_quant_ ? d_bnorm_ : nullptr,
                                           d_bnorm_f16_,
                                           1, H, GlimmerConfig::kPreNormEps, stream_);
-      if (!try_lmhead_quant_argmax_batched(d_bnorm_, 1, V, H)) {
+      if (!try_lmhead_wmma_iq4xs(d_bnorm_f16_, 1, V, H) &&
+          !try_lmhead_quant_argmax_batched(d_bnorm_, 1, V, H)) {
         df2_hip::launch_lmhead_wmma_q4k_argmax(
             d_lm_head_, d_bnorm_f16_, d_blogits_,
             d_blm_part_v_, d_blm_part_i_, d_bargmax_,
@@ -3215,7 +3226,77 @@ class GlimmerE2EGpuRunner {
     }
   }
 
+  void run_gsq_wmma_selftest() {
+    struct Sample { const uint8_t* d = nullptr; int N = 0; int K = 0; };
+    std::array<Sample, 64> samples{};
+    auto add = [&](uint32_t qt, const uint8_t* d, int N, int K) {
+      if (qt >= samples.size() || d == nullptr) return;
+      if (qt == 8U || qt == 12U || qt == 18U || qt == 30U || qt == 0U || qt == 1U) return;
+      if (samples[qt].d == nullptr) samples[qt] = Sample{d, N, K};
+    };
+    const int H = static_cast<int>(cfg_.hidden_size);
+    const int Q = static_cast<int>(cfg_.num_q_heads * cfg_.head_dim);
+    const int KV = static_cast<int>(cfg_.num_kv_heads * cfg_.head_dim);
+    const int I = static_cast<int>(cfg_.intermediate_size);
+    for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+      const auto& lw = layers_[l];
+      add(lw.qtype_q, lw.w_q, Q, H);
+      add(lw.qtype_k, lw.w_k, KV, H);
+      add(lw.qtype_v, lw.w_v, KV, H);
+      add(lw.qtype_gate, lw.w_gate, Q, H);
+      add(lw.qtype_o, lw.w_o, H, Q);
+      add(lw.qtype_ffn_gate, lw.w_ffn_gate, I, H);
+      add(lw.qtype_ffn_up, lw.w_ffn_up, I, H);
+      add(lw.qtype_ffn_down, lw.w_ffn_down, H, I);
+    }
+    for (int qt = 0; qt < 64; ++qt) {
+      const auto& sm = samples[static_cast<size_t>(qt)];
+      if (!sm.d) continue;
+      const auto type = static_cast<strata::glimmer::mckp::GgmlType>(qt);
+      const size_t rb = strata::glimmer::mckp::row_bytes(type, static_cast<size_t>(sm.K));
+      if (rb == 0) continue;
+      const int n_test = std::min(sm.N, 16);
+      const int M = 16;
+      const int K = sm.K;
+      std::vector<uint8_t> hw(rb * static_cast<size_t>(n_test));
+      (void)hipMemcpy(hw.data(), sm.d, hw.size(), hipMemcpyDeviceToHost);
+      std::vector<uint16_t> xh(static_cast<size_t>(M) * static_cast<size_t>(K));
+      std::vector<float> xf(xh.size());
+      for (int m = 0; m < M; ++m)
+        for (int k = 0; k < K; ++k) {
+          const float v = std::sin(0.013f * static_cast<float>((k + 1) * (m + 2))) * 0.5f;
+          const uint16_t bits = strata::glimmer::quant::fp32_to_fp16_safe(v);
+          xh[static_cast<size_t>(m) * K + k] = bits;
+          xf[static_cast<size_t>(m) * K + k] = strata::glimmer::quant::fp16_to_fp32_safe(bits);
+        }
+      uint16_t* dx = nullptr; float* dy = nullptr;
+      if (hipMalloc(&dx, xh.size() * 2) != hipSuccess || hipMalloc(&dy, static_cast<size_t>(M) * n_test * 4) != hipSuccess) continue;
+      (void)hipMemcpy(dx, xh.data(), xh.size() * 2, hipMemcpyHostToDevice);
+      const bool ok = df2_hip::launch_gsq_rco_gemm_f16_wave32(
+          qt, sm.d, dx, dy, M, n_test, K, stream_);
+      (void)hipStreamSynchronize(stream_);
+      std::vector<float> gy(static_cast<size_t>(M) * n_test, 0.0f);
+      (void)hipMemcpy(gy.data(), dy, gy.size() * 4, hipMemcpyDeviceToHost);
+      double max_err = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+      for (int r = 0; r < n_test; ++r) {
+        for (int m = 0; m < M; ++m) {
+          float ref = 0.0f;
+          (void)strata::glimmer::quant::vec_dot_quant_f32(
+              type, hw.data() + static_cast<size_t>(r) * rb, rb,
+              xf.data() + static_cast<size_t>(m) * K, static_cast<size_t>(K), ref);
+          const float g = gy[static_cast<size_t>(m) * n_test + r];
+          max_err = std::max(max_err, std::abs(static_cast<double>(ref) - g));
+          dot += static_cast<double>(ref) * g; na += static_cast<double>(ref) * ref; nb += static_cast<double>(g) * g;
+        }
+      }
+      const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+      std::printf("[GSQWMMA] type=%d ok=%d max_err=%.3e cos=%.8f\n", qt, ok ? 1 : 0, max_err, cos);
+      (void)hipFree(dx); (void)hipFree(dy);
+    }
+  }
+
   void generate_and_bench(const std::string& prompt, uint32_t max_new_tokens, bool show_text = true) {
+    if (std::getenv("STRATA_GLIMMER_GSQ_WMMA_TEST") != nullptr) run_gsq_wmma_selftest();
     prefix_cache_.invalidate(lora_epoch_);
     std::vector<int32_t> prompt_ids;
     prompt_ids.push_back(GlimmerConfig::kBosTokenId);
@@ -3897,8 +3978,26 @@ class GlimmerE2EGpuRunner {
       df2_hip::launch_gemm_wmma_q4k(d_w, d_x_f16, d_y_f32, M, N, K, 1.0f, 0.0f, stream_, repacked16_);
       return;
     }
+    if (std::getenv("STRATA_GLIMMER_GSQ_NO_WMMA") == nullptr &&
+        df2_hip::launch_gsq_rco_gemm_f16_wave32(
+            static_cast<int32_t>(qtype), d_w, d_x_f16, d_y_f32, M, N, K, stream_)) {
+      return;
+    }
     (void)df2_hip::launch_gsq_rco_gemm_wave32(
         static_cast<int32_t>(qtype), d_w, d_x_f32, d_y_f32, M, N, K, stream_);
+  }
+
+  [[nodiscard]] bool try_lmhead_wmma_iq4xs(const uint16_t* d_x_f16, int M, int V, int H) {
+    if (qtype_lm_head_ != 23U || d_x_f16 == nullptr || d_blogits_ == nullptr ||
+        M <= 0 || M > 16) {
+      return false;
+    }
+    if (!df2_hip::launch_gsq_rco_gemm_f16_wave32(
+            23, d_lm_head_, d_x_f16, d_blogits_, M, V, H, stream_)) {
+      return false;
+    }
+    df2_hip::launch_argmax_batched_f32(d_blogits_, M, V, d_bargmax_, stream_);
+    return true;
   }
 
   [[nodiscard]] bool try_lmhead_quant_argmax_single(const float* d_x_f32, int V, int H) {

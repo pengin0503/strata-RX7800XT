@@ -897,6 +897,16 @@ bool launch_gsq_rco_gemm_wave32(
     int32_t k_dim,
     hipStream_t stream) noexcept;
 
+bool launch_gsq_rco_gemm_f16_wave32(
+    int32_t ggml_type_id,
+    const uint8_t* d_w_bytes,
+    const uint16_t* d_x_f16,
+    float* d_y,
+    int32_t m_batch,
+    int32_t n_out,
+    int32_t k_dim,
+    hipStream_t stream) noexcept;
+
 bool launch_lmhead_quant_fused_softcap_argmax_w3(
     uint32_t lmhead_quant_id,
     const uint8_t* d_w_bytes,

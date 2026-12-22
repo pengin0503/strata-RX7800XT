@@ -209,9 +209,11 @@ class GlimmerHipBackend final : public runtime::IGlimmerBackend {
       mix_u64(0ULL);
     }
     mix_u64(cvec_rt != nullptr ? cvec_rt->active_cache_key() : 0ULL);
-    if (!has_observed_stack_sig_ || next_sig != observed_stack_sig_) {
+    if (!has_observed_stack_sig_) {
       observed_stack_sig_ = next_sig;
       has_observed_stack_sig_ = true;
+    } else if (next_sig != observed_stack_sig_) {
+      observed_stack_sig_ = next_sig;
       ++adapter_epoch_;
     }
 

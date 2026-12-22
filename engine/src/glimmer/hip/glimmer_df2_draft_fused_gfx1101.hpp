@@ -801,16 +801,6 @@ inline void launch_df2_conv_s0_vec4_f16(
       d_x_f32, d_dyn_f32, d_base_f32, d_out_f16, M, H);
 }
 
-inline void launch_df2_conv_s1_res_rmsnorm_f16(
-    const float* d_x_f32, const float* d_dyn_f32, const float* d_base_f32,
-    float* d_res_f32, const float* d_w_next,
-    float* d_out_f32, uint16_t* d_out_f16,
-    int M, int H, float eps, hipStream_t stream) {
-  if (M <= 0 || H < 16 || !d_x_f32 || !d_dyn_f32 || !d_base_f32 || !d_res_f32) return;
-  df2_conv_s1_res_rmsnorm_f16_kernel<<<M, 256, 0, stream>>>(
-      d_x_f32, d_dyn_f32, d_base_f32, d_res_f32, d_w_next, d_out_f32, d_out_f16, M, H, eps);
-}
-
 inline void launch_df2_gemm_wmma_q4k_m16_direct_a(
     const uint8_t* d_w_q4k, const uint16_t* d_x_f16, float* d_y_f32,
     int M, int N, int K, float output_mult, float softcap,

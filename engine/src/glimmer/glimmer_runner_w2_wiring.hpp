@@ -16,10 +16,22 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "hip/glimmer_lora_packed_gfx1101.hpp"
 
 namespace strata::glimmer::runner_w2 {
+
+// Host-side mirror of df2_hip::verify_w2::verify_w2_enabled() (device header is
+// not host-includable). Opt-in STRATA_GLIMMER_VERIFY_W2, default off.
+inline bool verify_w2_enabled_host() noexcept {
+  const char* v = std::getenv("STRATA_GLIMMER_VERIFY_W2");
+  if (v == nullptr || v[0] == '\0') return false;
+  return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+         std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "yes") == 0 ||
+         std::strcmp(v, "on") == 0;
+}
 
 // Pre-allocated `d_blora_tmp_` sizing: M * 256 floats = 4,096 floats (16 KiB) at M=16.
 // Supports up to 4 stacked adapters x 4 sibling projections x M=16 x rank=16.

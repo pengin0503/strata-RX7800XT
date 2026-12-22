@@ -508,7 +508,7 @@ class GlimmerE2EGpuRunner {
       if (embd_cpu_resident_ && name == "token_embd.weight") {
         h_tok_embd_ = gguf_.tensor_host_ptr(e);
         h_tok_embd_tbl_ = strata::glimmer::embd::HostEmbdTable{
-            h_tok_embd_, e.n_bytes, e.type, cfg_.vocab_size, cfg_.hidden_size};
+            h_tok_embd_, e.n_bytes, e.qtype, cfg_.vocab_size, cfg_.hidden_size};
         continue;
       }
       total_bytes = (total_bytes + 255ULL) & ~255ULL;
@@ -544,7 +544,7 @@ class GlimmerE2EGpuRunner {
 
     auto get_qtype = [&](const std::string& n, uint32_t def_qt) -> uint32_t {
       auto it = gguf_.tensors.find(n);
-      return (it != gguf_.tensors.end()) ? it->second.type : def_qt;
+      return (it != gguf_.tensors.end()) ? it->second.qtype : def_qt;
     };
 
     d_tok_embd_ = get_u8("token_embd.weight");
@@ -2023,7 +2023,7 @@ class GlimmerE2EGpuRunner {
                                (d_bk_part_ != nullptr) && (d_bv_part_ != nullptr);
       const bool use_attn_fused_i8 =
           s_attn_fused_i8_epilogue && use_iq3_i8 && !tree_step && !has_loras &&
-          !df2_hip::verify_w2::verify_w2_enabled() &&
+          !runner_w2::verify_w2_enabled_host() &&
           (d_bq8_i8_ != nullptr && d_bq8_scale_ != nullptr);
       if (use_sudot4_m16) {
         df2_hip::launch_quantize_f16_to_q8_1_batched(d_bnorm_f16_, d_bxq8_, M, H, stream_);

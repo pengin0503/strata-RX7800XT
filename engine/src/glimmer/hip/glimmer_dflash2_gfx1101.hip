@@ -65,10 +65,24 @@ static inline bool read_env_bool(const char* name, bool default_val) {
 
 namespace strata::glimmer::df2_hip {
 
+void launch_df2_conv_s1_res_rmsnorm_f16(
+    const float* d_x_f32, const float* d_dyn_f32, const float* d_base_f32,
+    float* d_res_f32, const float* d_w_next,
+    float* d_out_f32, uint16_t* d_out_f16,
+    int M, int H, float eps, hipStream_t stream) {
+  if (M <= 0 || H < 16 || !d_x_f32 || !d_dyn_f32 || !d_base_f32 || !d_res_f32) return;
+  df2_conv_s1_res_rmsnorm_f16_kernel<<<M, 256, 0, stream>>>(
+      d_x_f32, d_dyn_f32, d_base_f32, d_res_f32, d_w_next, d_out_f32, d_out_f16, M, H, eps);
+}
+
 namespace {
 
 using half16_t = _Float16 __attribute__((ext_vector_type(16)));
 using float8_t = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ void store_head128_q8_i8_packed_w32(
+    const float y[4], int qh, int m, int M, int lane, size_t q_off,
+    int8_t* __restrict__ out_q8, float* __restrict__ out_scale);
 
 __device__ __forceinline__ float warp_sum32(float v) {
   // gfx1101 Wave32 permlanex16 + DPP suffix scan, then broadcast lane 0 (1 ds_bpermute).
@@ -4053,7 +4067,7 @@ __global__ void __launch_bounds__(128) gqa_attn_flash2_q8_verify_splitk_single_l
     }
     is_last = __shfl(is_last, 0, 32);
     if (!is_last) continue;
-    __hip_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    __threadfence();
 
     float global_max = -1e30f;
 #pragma unroll
@@ -5774,7 +5788,7 @@ __global__ void __launch_bounds__(128) gqa_attn_flash2_q4_verify_splitk_single_l
     }
     is_last = __shfl(is_last, 0, 32);
     if (!is_last) continue;
-    __hip_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    __threadfence();
 
     float global_max = -1e30f;
 #pragma unroll
@@ -7890,7 +7904,8 @@ void launch_qknorm_rope_kvstore_batched(
     int apply_rope, int is_neox, float rope_theta, float eps, hipStream_t stream,
     const int32_t* d_pos_ptr,
     const float* d_k_part, const float* d_v_part, int part_stride) {
-  if (M <= 0 || n_q_heads <= 0 || n_kv_heads <= 0 || kv_cap <= 0 || !d_q || !d_k || !d_v || !d_k_cache || !d_v_cache) return;
+  if (M <= 0 || n_q_heads <= 0 || n_kv_heads <= 0 || kv_cap <= 0 ||
+      !d_q || !d_k || !d_v || (!d_k_cache != !d_v_cache)) return;
   const float safe_theta = (std::isfinite(rope_theta) && rope_theta > 0.0f) ? rope_theta : 10000.0f;
   const float neg_log2_theta_div64 = apply_rope ? (-log2f(safe_theta) * (2.0f / 128.0f)) : 0.0f;
   dim3 grid(n_q_heads + n_kv_heads, M);
@@ -9747,7 +9762,7 @@ __device__ __forceinline__ float df2_shfl_xor_f32(float a) {
     return __int_as_float(__builtin_amdgcn_update_dpp(0, ai, 0x160 | MASK, 0xF, 0xF, true));
   }
 #else
-  return __shfl_xor_sync(0xFFFFFFFFu, a, MASK, 32);
+  return __shfl_xor_sync(0xFFFFFFFFull, a, MASK, 32);
 #endif
 }
 
@@ -9762,7 +9777,7 @@ __device__ __forceinline__ int32_t df2_shfl_xor_i32(int32_t ai) {
     return __builtin_amdgcn_update_dpp(0, ai, 0x160 | MASK, 0xF, 0xF, true);
   }
 #else
-  return __shfl_xor_sync(0xFFFFFFFFu, ai, MASK, 32);
+  return __shfl_xor_sync(0xFFFFFFFFull, ai, MASK, 32);
 #endif
 }
 

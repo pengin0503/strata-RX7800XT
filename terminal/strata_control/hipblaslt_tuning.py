@@ -70,7 +70,7 @@ def header_format_version(path: Path, arch: str, version: int) -> int | None:
     try:
         with open(path, encoding="utf-8") as f:
             head = [f.readline().strip(), f.readline().strip()]
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     if f"{HEADER_V2} {arch} {version}" in head:
         return 2
@@ -114,7 +114,7 @@ def stage_tables(stage, archs, version: int | None, source) -> list[str]:
         if path is None:
             continue
         if not header_ok(path, arch, version):
-            raise SystemExit(f"{path}: the second line does not say '{HEADER} {arch} {version}'")
+            raise SystemExit(f"{path}: the second line does not say '{HEADER} {arch} {version}' or '{HEADER_V2} {arch} {version}'")
         (stage / TABLE_DIR).mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, stage / TABLE_DIR / path.name)
         copied.append(path.name)
@@ -145,7 +145,7 @@ def check_stage(stage, archs) -> list[str]:
             elif version is not None and int(m.group(2)) != version:
                 problems.append(f"tuning/{path.name} is for hipBLASLt {m.group(2)}, this package carries {version}")
             elif not header_ok(path, m.group(1), int(m.group(2))):
-                problems.append(f"tuning/{path.name}: the header line does not say '{HEADER} {m.group(1)} {m.group(2)}'")
+                problems.append(f"tuning/{path.name}: the header line does not say '{HEADER} {m.group(1)} {m.group(2)}' or '{HEADER_V2} {m.group(1)} {m.group(2)}'")
     return problems
 
 
@@ -167,6 +167,13 @@ def mode(environ=None, cfg: dict | None = None) -> str:
     if word in ON_WORDS:
         return "on"
     if word in ("", "auto"):
+        cfg_env = (cfg or {}).get("env")
+        if isinstance(cfg_env, dict):
+            cfg_word = str(cfg_env.get(SWITCH, "")).strip().lower()
+            if cfg_word in OFF_WORDS:
+                return "off"
+            if cfg_word in ON_WORDS:
+                return "on"
         value = (cfg or {}).get("hipblaslt_table")
         return "off" if value is False else "on" if value is True else "auto"
     return "auto"
@@ -226,7 +233,7 @@ def _find_table_in(tables: dict[tuple[str, int], Path], arch: str, version: int 
             return path, version
         if version >= MIN_V2_VERSION:
             v2_cands = sorted(((v, p) for (a, v), p in tables.items()
-                               if a == arch and v >= MIN_V2_VERSION and header_format_version(p, arch, v) == 2),
+                               if a == arch and MIN_V2_VERSION <= v <= version and header_format_version(p, arch, v) == 2),
                               key=lambda item: item[0], reverse=True)
             if v2_cands:
                 file_ver, path = v2_cands[0]
@@ -236,7 +243,7 @@ def _find_table_in(tables: dict[tuple[str, int], Path], arch: str, version: int 
     for (a, v), p in tables.items():
         if a == arch and v >= MIN_V2_VERSION:
             fmt = header_format_version(p, arch, v)
-            if fmt is not None:
+            if fmt == 2:
                 cands.append((fmt, v, p))
     if cands:
         cands.sort(key=lambda item: (item[0], item[1]), reverse=True)

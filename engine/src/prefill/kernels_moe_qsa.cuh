@@ -506,8 +506,10 @@ __global__ void __launch_bounds__(64, 8) kv_append_kernel(const float* __restric
     const int kvh = blockIdx.y, g = blockIdx.z >> 1;
     const bool is_v = (blockIdx.z & 1) != 0;
     const int d = g * 64 + threadIdx.x;
-    const float x = (is_v ? V : K)[t * 512 + kvh * 256 + d];
+    const float x_raw = (is_v ? V : K)[t * 512 + kvh * 256 + d];
+    const float x = isfinite(x_raw) ? x_raw : 0.0f;
     const int64_t pos = pos0 + t;
+    if (pos < 0) return;
     const int64_t pg_idx = pos / page_size;
     const int64_t pg_off = pos - pg_idx * page_size;
     const int64_t page = table[pg_idx];
@@ -527,10 +529,10 @@ __global__ void __launch_bounds__(64, 8) kv_append_kernel(const float* __restric
     if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
     qsa_lds_barrier();
     const float amax = fmaxf(wm[0], wm[1]);
-    const uint16_t sb = hf(amax / 127.0f);
+    const uint16_t sb = hf(fminf(amax / 127.0f, 65504.0f));
     const float sf = __half2float(__ushort_as_half(sb));
     int q = 0;
-    if (sf > 0.0f) { q = __float2int_rn(x / sf); q = q < -127 ? -127 : (q > 127 ? 127 : q); }
+    if (isfinite(sf) && sf > 0.0f) { q = __float2int_rn(x / sf); q = q < -127 ? -127 : (q > 127 ? 127 : q); }
     if (host.cold.active())
         q = strata::kernels::kv_cold_store(is_v ? host.v_q : host.k_q, host.cold, row_id * 256 + d, int8_t(q));
     if (page >= 0) {

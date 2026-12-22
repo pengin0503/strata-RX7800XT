@@ -298,7 +298,7 @@ def validated_json(text, validator, finish):
     try:
         value = json.loads(extracted, object_pairs_hook=_no_duplicate_pairs, parse_constant=_reject_json_constant)
         canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         value = None
         if getattr(validator, "repair_escapes", False):      # opt-in (#2893); only after the strict parse failed
             try:
@@ -306,7 +306,7 @@ def validated_json(text, validator, finish):
                                    parse_constant=_reject_json_constant)
                 canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                 print("[strata] structured output: repaired backslashes that were not valid JSON escapes", flush=True)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 value = None
         if value is None:
             raise StructuredOutputError(f"model did not return valid JSON: {exc}") from exc

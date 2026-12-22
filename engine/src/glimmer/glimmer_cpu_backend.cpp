@@ -375,7 +375,9 @@ void swiglu_f32(std::span<const float> gate,
   const __m256 v_pos80 = _mm256_set1_ps(80.0f), v_neg80 = _mm256_set1_ps(-80.0f);
   for (; i + 8U <= n; i += 8U) {
     const __m256 g = _mm256_loadu_ps(gp + i);
-    const __m256 u = _mm256_loadu_ps(up_p + i);
+    __m256 u = _mm256_loadu_ps(up_p + i);
+    const __m256 u_inf_mask = _mm256_cmp_ps(_mm256_sub_ps(u, u), v_zero, _CMP_NEQ_UQ);
+    u = _mm256_blendv_ps(u, v_zero, u_inf_mask);
     const __m256 nan_mask = _mm256_cmp_ps(g, g, _CMP_UNORD_Q);
     __m256 silu = _mm256_div_ps(g, _mm256_add_ps(v_one, fast_exp_avx2(_mm256_sub_ps(v_zero, g))));
     silu = _mm256_blendv_ps(silu, g, _mm256_cmp_ps(g, v_pos80, _CMP_GT_OQ));
@@ -385,7 +387,9 @@ void swiglu_f32(std::span<const float> gate,
   }
 #endif
   for (; i < n; ++i) {
-    op[i] = safe_silu(gp[i]) * up_p[i];
+    const float u_safe = std::isfinite(up_p[i]) ? up_p[i] : 0.0f;
+    const float prod = safe_silu(gp[i]) * u_safe;
+    op[i] = std::isfinite(prod) ? prod : 0.0f;
   }
 }
 
@@ -409,6 +413,7 @@ void matmul_f32(std::span<const float> w_row_major,
                 size_t out_dim,
                 size_t in_dim) noexcept {
   if (out_dim == 0U || in_dim == 0U || x.size() < in_dim || y.size() < out_dim ||
+      out_dim > (std::numeric_limits<size_t>::max() / in_dim) ||
       w_row_major.size() < out_dim * in_dim) {
     return;
   }
@@ -468,7 +473,7 @@ int32_t sample_top_k_top_p(std::span<const float> logits,
                            float top_p,
                            uint64_t& rng_state) noexcept {
   if (logits.empty()) return 0;
-  if (!std::isfinite(temperature) || temperature <= 0.0f) {
+  if (!std::isfinite(temperature) || temperature <= 1e-6f) {
     size_t best = 0U;
     float best_v = -std::numeric_limits<float>::infinity();
     for (size_t i = 0; i < logits.size(); ++i) {

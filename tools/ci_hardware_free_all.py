@@ -41,6 +41,7 @@ from typing import Any, Mapping, Sequence
 SCHEMA_VERSION: str = "1.0"
 
 FORBIDDEN_UNTOUCHED_DIRS: tuple[str, ...] = (
+    "engine/src/mix/",
     "engine/src/split/",
     "engine/src/inkling2/",
 )
@@ -64,6 +65,32 @@ GLIMMER_STATIC_TARGET_FILES: tuple[str, ...] = (
 )
 LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataOptProofs.lean"
 MIN_LEAN_THEOREMS: int = 123
+S11P47_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P47Proofs.lean"
+MIN_S11P47_LEAN_THEOREMS: int = 51
+S11P48_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P48Proofs.lean"
+MIN_S11P48_LEAN_THEOREMS: int = 16
+S11P49_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P49Proofs.lean"
+MIN_S11P49_LEAN_THEOREMS: int = 16
+S11P50_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P50Proofs.lean"
+MIN_S11P50_LEAN_THEOREMS: int = 16
+S11P51_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P51Proofs.lean"
+MIN_S11P51_LEAN_THEOREMS: int = 16
+S11P52_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P52Proofs.lean"
+MIN_S11P52_LEAN_THEOREMS: int = 18
+S11P53_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P53Proofs.lean"
+MIN_S11P53_LEAN_THEOREMS: int = 20
+S11P54_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P54Proofs.lean"
+MIN_S11P54_LEAN_THEOREMS: int = 20
+S11P55_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P55Proofs.lean"
+MIN_S11P55_LEAN_THEOREMS: int = 20
+S11P56_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P56Proofs.lean"
+MIN_S11P56_LEAN_THEOREMS: int = 20
+S11P57_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P57Proofs.lean"
+MIN_S11P57_LEAN_THEOREMS: int = 20
+S11P58_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P58Proofs.lean"
+MIN_S11P58_LEAN_THEOREMS: int = 20
+S11P59_LEAN_PROOFS_REL_PATH: str = "proofs/lean/StrataSpeedQualityS11P59Proofs.lean"
+MIN_S11P59_LEAN_THEOREMS: int = 20
 
 DEFAULT_GATE_TIMEOUT_SEC: int = 120
 DEFAULT_TEST_TIMEOUT_SEC: int = 300
@@ -125,6 +152,19 @@ GATE_WATCHED_PATHS: dict[str, tuple[str, ...]] = {
         "engine/src/glimmer/glimmer_serve_prefix_reuse.hpp",
         "engine/src/glimmer/glimmer_dflash2_zero_entropy_tree.hpp",
         "proofs/lean/StrataOptProofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P47Proofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P48Proofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P49Proofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P50Proofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P51Proofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P52Proofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P53Proofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P54Proofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P55Proofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P56Proofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P57Proofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P58Proofs.lean",
+        "proofs/lean/StrataSpeedQualityS11P59Proofs.lean",
         "tools/ci_hardware_free_all.py",
     ),
     "node_esm_tests": (
@@ -151,7 +191,7 @@ _RE_GLIMMER_VDOT4 = re.compile(r"\bv_dot4_i32_i8\b")
 _RE_GLIMMER_INLINE_ASM = re.compile(r"\b(?:__asm__|asm)\b")
 _RE_GLIMMER_STATIC_SCRATCH = re.compile(r"\bstatic\s+float\s*\*\s*s_scratch\b")
 _RE_GLIMMER_SPLICE_MARKER = re.compile(r"(?:\bSECTION\s+[0-9]+:|^\s*#\s*PART\s+D:)", re.MULTILINE)
-_RE_LEAN_SORRY = re.compile(r"\bsorry\b")
+_RE_LEAN_SORRY = re.compile(r"\b(?:sorry|admit|axiom)\b")
 _RE_LEAN_THEOREM = re.compile(r"(?m)^\s*(?:(?:private|protected)\s+)?theorem\s+[A-Za-z_][A-Za-z0-9_']*")
 _FIXTURE_HOOK_NAMES: frozenset[str] = frozenset({"setUpClass", "tearDownClass", "setUpModule", "tearDownModule"})
 _GATE_RUN_PRIORITY: dict[str, int] = {
@@ -1160,6 +1200,192 @@ def run_glimmer_static_boundaries_gate(
                 f"{LEAN_PROOFS_REL_PATH}: theorem count {lean_theorems} < required {MIN_LEAN_THEOREMS}"
             )
 
+    s11p47_lean_path = repo_root / S11P47_LEAN_PROOFS_REL_PATH
+    if not s11p47_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P47_LEAN_PROOFS_REL_PATH}")
+    else:
+        s47_raw = s11p47_lean_path.read_text(encoding="utf-8", errors="replace")
+        s47_code = _strip_lean_comments_and_strings(s47_raw)
+        s47_sorry = len(_RE_LEAN_SORRY.findall(s47_code))
+        s47_theorems = len(_RE_LEAN_THEOREM.findall(s47_code))
+        if s47_sorry > 0:
+            errors.append(f"{S11P47_LEAN_PROOFS_REL_PATH}: found {s47_sorry} `sorry` tactic(s) outside comments")
+        if s47_theorems < MIN_S11P47_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P47_LEAN_PROOFS_REL_PATH}: theorem count {s47_theorems} < required {MIN_S11P47_LEAN_THEOREMS}"
+            )
+
+    s11p48_lean_path = repo_root / S11P48_LEAN_PROOFS_REL_PATH
+    if not s11p48_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P48_LEAN_PROOFS_REL_PATH}")
+    else:
+        s48_raw = s11p48_lean_path.read_text(encoding="utf-8", errors="replace")
+        s48_code = _strip_lean_comments_and_strings(s48_raw)
+        s48_sorry = len(_RE_LEAN_SORRY.findall(s48_code))
+        s48_theorems = len(_RE_LEAN_THEOREM.findall(s48_code))
+        if s48_sorry > 0:
+            errors.append(f"{S11P48_LEAN_PROOFS_REL_PATH}: found {s48_sorry} `sorry` tactic(s) outside comments")
+        if s48_theorems < MIN_S11P48_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P48_LEAN_PROOFS_REL_PATH}: theorem count {s48_theorems} < required {MIN_S11P48_LEAN_THEOREMS}"
+            )
+
+    s11p49_lean_path = repo_root / S11P49_LEAN_PROOFS_REL_PATH
+    if not s11p49_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P49_LEAN_PROOFS_REL_PATH}")
+    else:
+        s49_raw = s11p49_lean_path.read_text(encoding="utf-8", errors="replace")
+        s49_code = _strip_lean_comments_and_strings(s49_raw)
+        s49_sorry = len(_RE_LEAN_SORRY.findall(s49_code))
+        s49_theorems = len(_RE_LEAN_THEOREM.findall(s49_code))
+        if s49_sorry > 0:
+            errors.append(f"{S11P49_LEAN_PROOFS_REL_PATH}: found {s49_sorry} `sorry` tactic(s) outside comments")
+        if s49_theorems < MIN_S11P49_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P49_LEAN_PROOFS_REL_PATH}: theorem count {s49_theorems} < required {MIN_S11P49_LEAN_THEOREMS}"
+            )
+
+    s11p50_lean_path = repo_root / S11P50_LEAN_PROOFS_REL_PATH
+    if not s11p50_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P50_LEAN_PROOFS_REL_PATH}")
+    else:
+        s50_raw = s11p50_lean_path.read_text(encoding="utf-8", errors="replace")
+        s50_code = _strip_lean_comments_and_strings(s50_raw)
+        s50_sorry = len(_RE_LEAN_SORRY.findall(s50_code))
+        s50_theorems = len(_RE_LEAN_THEOREM.findall(s50_code))
+        if s50_sorry > 0:
+            errors.append(f"{S11P50_LEAN_PROOFS_REL_PATH}: found {s50_sorry} `sorry` tactic(s) outside comments")
+        if s50_theorems < MIN_S11P50_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P50_LEAN_PROOFS_REL_PATH}: theorem count {s50_theorems} < required {MIN_S11P50_LEAN_THEOREMS}"
+            )
+
+    s11p51_lean_path = repo_root / S11P51_LEAN_PROOFS_REL_PATH
+    if not s11p51_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P51_LEAN_PROOFS_REL_PATH}")
+    else:
+        s51_raw = s11p51_lean_path.read_text(encoding="utf-8", errors="replace")
+        s51_code = _strip_lean_comments_and_strings(s51_raw)
+        s51_sorry = len(_RE_LEAN_SORRY.findall(s51_code))
+        s51_theorems = len(_RE_LEAN_THEOREM.findall(s51_code))
+        if s51_sorry > 0:
+            errors.append(f"{S11P51_LEAN_PROOFS_REL_PATH}: found {s51_sorry} `sorry` tactic(s) outside comments")
+        if s51_theorems < MIN_S11P51_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P51_LEAN_PROOFS_REL_PATH}: theorem count {s51_theorems} < required {MIN_S11P51_LEAN_THEOREMS}"
+            )
+    s11p52_lean_path = repo_root / S11P52_LEAN_PROOFS_REL_PATH
+    if not s11p52_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P52_LEAN_PROOFS_REL_PATH}")
+    else:
+        s52_raw = s11p52_lean_path.read_text(encoding="utf-8", errors="replace")
+        s52_code = _strip_lean_comments_and_strings(s52_raw)
+        s52_sorry = len(_RE_LEAN_SORRY.findall(s52_code))
+        s52_theorems = len(_RE_LEAN_THEOREM.findall(s52_code))
+        if s52_sorry > 0:
+            errors.append(f"{S11P52_LEAN_PROOFS_REL_PATH}: found {s52_sorry} `sorry` tactic(s) outside comments")
+        if s52_theorems < MIN_S11P52_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P52_LEAN_PROOFS_REL_PATH}: theorem count {s52_theorems} < required {MIN_S11P52_LEAN_THEOREMS}"
+            )
+    s11p53_lean_path = repo_root / S11P53_LEAN_PROOFS_REL_PATH
+    if not s11p53_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P53_LEAN_PROOFS_REL_PATH}")
+    else:
+        s53_raw = s11p53_lean_path.read_text(encoding="utf-8", errors="replace")
+        s53_code = _strip_lean_comments_and_strings(s53_raw)
+        s53_sorry = len(_RE_LEAN_SORRY.findall(s53_code))
+        s53_theorems = len(_RE_LEAN_THEOREM.findall(s53_code))
+        if s53_sorry > 0:
+            errors.append(f"{S11P53_LEAN_PROOFS_REL_PATH}: found {s53_sorry} `sorry` tactic(s) outside comments")
+        if s53_theorems < MIN_S11P53_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P53_LEAN_PROOFS_REL_PATH}: theorem count {s53_theorems} < required {MIN_S11P53_LEAN_THEOREMS}"
+            )
+    s11p54_lean_path = repo_root / S11P54_LEAN_PROOFS_REL_PATH
+    if not s11p54_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P54_LEAN_PROOFS_REL_PATH}")
+    else:
+        s54_raw = s11p54_lean_path.read_text(encoding="utf-8", errors="replace")
+        s54_code = _strip_lean_comments_and_strings(s54_raw)
+        s54_sorry = len(_RE_LEAN_SORRY.findall(s54_code))
+        s54_theorems = len(_RE_LEAN_THEOREM.findall(s54_code))
+        if s54_sorry > 0:
+            errors.append(f"{S11P54_LEAN_PROOFS_REL_PATH}: found {s54_sorry} `sorry`/`admit`/`axiom` outside comments")
+        if s54_theorems < MIN_S11P54_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P54_LEAN_PROOFS_REL_PATH}: theorem count {s54_theorems} < required {MIN_S11P54_LEAN_THEOREMS}"
+            )
+    s11p55_lean_path = repo_root / S11P55_LEAN_PROOFS_REL_PATH
+    if not s11p55_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P55_LEAN_PROOFS_REL_PATH}")
+    else:
+        s55_raw = s11p55_lean_path.read_text(encoding="utf-8", errors="replace")
+        s55_code = _strip_lean_comments_and_strings(s55_raw)
+        s55_sorry = len(_RE_LEAN_SORRY.findall(s55_code))
+        s55_theorems = len(_RE_LEAN_THEOREM.findall(s55_code))
+        if s55_sorry > 0:
+            errors.append(f"{S11P55_LEAN_PROOFS_REL_PATH}: found {s55_sorry} `sorry`/`admit`/`axiom` outside comments")
+        if s55_theorems < MIN_S11P55_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P55_LEAN_PROOFS_REL_PATH}: theorem count {s55_theorems} < required {MIN_S11P55_LEAN_THEOREMS}"
+            )
+    s11p56_lean_path = repo_root / S11P56_LEAN_PROOFS_REL_PATH
+    if not s11p56_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P56_LEAN_PROOFS_REL_PATH}")
+    else:
+        s56_raw = s11p56_lean_path.read_text(encoding="utf-8", errors="replace")
+        s56_code = _strip_lean_comments_and_strings(s56_raw)
+        s56_sorry = len(_RE_LEAN_SORRY.findall(s56_code))
+        s56_theorems = len(_RE_LEAN_THEOREM.findall(s56_code))
+        if s56_sorry > 0:
+            errors.append(f"{S11P56_LEAN_PROOFS_REL_PATH}: found {s56_sorry} `sorry`/`admit`/`axiom` outside comments")
+        if s56_theorems < MIN_S11P56_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P56_LEAN_PROOFS_REL_PATH}: theorem count {s56_theorems} < required {MIN_S11P56_LEAN_THEOREMS}"
+            )
+    s11p57_lean_path = repo_root / S11P57_LEAN_PROOFS_REL_PATH
+    if not s11p57_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P57_LEAN_PROOFS_REL_PATH}")
+    else:
+        s57_raw = s11p57_lean_path.read_text(encoding="utf-8", errors="replace")
+        s57_code = _strip_lean_comments_and_strings(s57_raw)
+        s57_sorry = len(_RE_LEAN_SORRY.findall(s57_code))
+        s57_theorems = len(_RE_LEAN_THEOREM.findall(s57_code))
+        if s57_sorry > 0:
+            errors.append(f"{S11P57_LEAN_PROOFS_REL_PATH}: found {s57_sorry} `sorry`/`admit`/`axiom` outside comments")
+        if s57_theorems < MIN_S11P57_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P57_LEAN_PROOFS_REL_PATH}: theorem count {s57_theorems} < required {MIN_S11P57_LEAN_THEOREMS}"
+            )
+    s11p58_lean_path = repo_root / S11P58_LEAN_PROOFS_REL_PATH
+    if not s11p58_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P58_LEAN_PROOFS_REL_PATH}")
+    else:
+        s58_raw = s11p58_lean_path.read_text(encoding="utf-8", errors="replace")
+        s58_code = _strip_lean_comments_and_strings(s58_raw)
+        s58_sorry = len(_RE_LEAN_SORRY.findall(s58_code))
+        s58_theorems = len(_RE_LEAN_THEOREM.findall(s58_code))
+        if s58_sorry > 0:
+            errors.append(f"{S11P58_LEAN_PROOFS_REL_PATH}: found {s58_sorry} `sorry`/`admit`/`axiom` outside comments")
+        if s58_theorems < MIN_S11P58_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P58_LEAN_PROOFS_REL_PATH}: theorem count {s58_theorems} < required {MIN_S11P58_LEAN_THEOREMS}"
+            )
+    s11p59_lean_path = repo_root / S11P59_LEAN_PROOFS_REL_PATH
+    if not s11p59_lean_path.is_file():
+        errors.append(f"Missing required Lean proofs file: {S11P59_LEAN_PROOFS_REL_PATH}")
+    else:
+        s59_raw = s11p59_lean_path.read_text(encoding="utf-8", errors="replace")
+        s59_code = _strip_lean_comments_and_strings(s59_raw)
+        s59_sorry = len(_RE_LEAN_SORRY.findall(s59_code))
+        s59_theorems = len(_RE_LEAN_THEOREM.findall(s59_code))
+        if s59_sorry > 0:
+            errors.append(f"{S11P59_LEAN_PROOFS_REL_PATH}: found {s59_sorry} `sorry`/`admit`/`axiom` outside comments")
+        if s59_theorems < MIN_S11P59_LEAN_THEOREMS:
+            errors.append(
+                f"{S11P59_LEAN_PROOFS_REL_PATH}: theorem count {s59_theorems} < required {MIN_S11P59_LEAN_THEOREMS}"
+            )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return _finalize_gate(
         gate_id,

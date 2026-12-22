@@ -12,6 +12,15 @@
 
 namespace Qwen4RecipeRx7800xt
 
+-- Lean 4.16.0 compatibility helpers (missing from Core Nat in 4.16.0)
+private theorem div_pos_compat {a b : Nat} (hba : b ≤ a) (hb : 0 < b) : 0 < a / b := by
+  have h1 : 1 ≤ a / b := (Nat.le_div_iff_mul_le hb).2 (by simpa using hba)
+  omega
+
+private theorem div_le_div_left_compat {a b c : Nat} (hbc : b ≤ c) (hb : 0 < b) : a / c ≤ a / b := by
+  apply (Nat.le_div_iff_mul_le hb).2
+  exact Nat.le_trans (Nat.mul_le_mul_left (a / c) hbc) (Nat.div_mul_le_self a c)
+
 def kMiB : Nat := 1024 * 1024
 def kGiB : Nat := 1024 * kMiB
 
@@ -73,7 +82,7 @@ theorem depth_aware_no_expert_starvation
   have hnotle : ¬ (pool ≤ minExp) := Nat.not_le.mpr hpool
   have hperne : ctx * kvBpt ≠ 0 := Nat.ne_of_gt hper
   have hdivpos : 0 < (pool - minExp) / (ctx * kvBpt) :=
-    Nat.div_pos hfit hper
+    div_pos_compat hfit hper
   have hdivne : (pool - minExp) / (ctx * kvBpt) ≠ 0 := Nat.ne_of_gt hdivpos
   simp only [hne, hnotle, hperne, hdivne, ↓reduceIte]
   have hmin : min cfgMax ((pool - minExp) / (ctx * kvBpt)) ≤ (pool - minExp) / (ctx * kvBpt) :=
@@ -111,7 +120,7 @@ theorem depth_aware_monotone_in_ctx
       simp only [h1ne, h2ne, ↓reduceIte]
       have hmulle : ctx1 * kvBpt ≤ ctx2 * kvBpt := Nat.mul_le_mul_right kvBpt hle
       have hdivle : (pool - minExp) / (ctx2 * kvBpt) ≤ (pool - minExp) / (ctx1 * kvBpt) :=
-        Nat.div_le_div_left hmulle h1pos
+        div_le_div_left_compat hmulle h1pos
       by_cases hf2 : (pool - minExp) / (ctx2 * kvBpt) = 0
       · simp only [hf2, ↓reduceIte]
         by_cases hf1 : (pool - minExp) / (ctx1 * kvBpt) = 0

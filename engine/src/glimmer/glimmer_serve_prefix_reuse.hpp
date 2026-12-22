@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace strata::glimmer::serve_prefix {
@@ -43,6 +44,8 @@ struct PrefixKvCacheState {
   uint64_t lora_epoch = 0U;
   int swa_window = 2048;
   bool has_q8_global_kv = false;
+  // Wave s11p51: optional max_ctx cap to prevent unbounded cached_tokens growth.
+  size_t max_cached_tokens = 0U;
 
   // Cumulative serving telemetry
   uint64_t total_requests = 0U;
@@ -123,6 +126,17 @@ struct PrefixKvCacheState {
       const std::vector<int32_t>& generated_tokens,
       size_t reused_tokens,
       uint64_t current_lora_epoch) {
+    if (current_lora_epoch < lora_epoch) {
+      return;  // Monotonic epoch fence: never roll back past a newer invalidation.
+    }
+    if (generated_tokens.size() > std::numeric_limits<size_t>::max() - prompt_tokens.size()) {
+      return;
+    }
+    std::vector<int32_t> next_tokens;
+    next_tokens.reserve(prompt_tokens.size() + generated_tokens.size());
+    next_tokens.insert(next_tokens.end(), prompt_tokens.begin(), prompt_tokens.end());
+    next_tokens.insert(next_tokens.end(), generated_tokens.begin(), generated_tokens.end());
+
     ++total_requests;
     total_prompt_tokens += static_cast<uint64_t>(prompt_tokens.size());
     const size_t clamped_reused = std::min(reused_tokens, prompt_tokens.size());
@@ -131,11 +145,15 @@ struct PrefixKvCacheState {
       ++prefix_hits;
     }
 
-    cached_tokens.clear();
-    cached_tokens.reserve(prompt_tokens.size() + generated_tokens.size());
-    cached_tokens.insert(cached_tokens.end(), prompt_tokens.begin(), prompt_tokens.end());
-    cached_tokens.insert(cached_tokens.end(), generated_tokens.begin(), generated_tokens.end());
-
+    if (max_cached_tokens > 0U && next_tokens.size() > max_cached_tokens) {
+      // Wave s11p56: if SWA ring already wrapped, never truncate (which would mask wrap on next turn).
+      if (swa_window > 0 && next_tokens.size() > static_cast<size_t>(swa_window)) {
+        next_tokens.clear();
+      } else {
+        next_tokens.resize(max_cached_tokens);
+      }
+    }
+    cached_tokens.swap(next_tokens);
     lora_epoch = current_lora_epoch;
     ++cache_generation;
   }
@@ -145,12 +163,30 @@ struct PrefixKvCacheState {
       const std::vector<int32_t>& generated_tokens,
       const PrefixReuseDecision& decision,
       uint64_t current_lora_epoch) {
+    if (decision.cache_generation != cache_generation ||
+        current_lora_epoch < lora_epoch ||
+        decision.expected_lora_epoch != current_lora_epoch) {
+      return;  // Cache was invalidated or mutated concurrently since plan_reuse().
+    }
     record_turn_completion(prompt_tokens, generated_tokens, decision.reuse_len, current_lora_epoch);
+  }
+
+  // Wave s11p51 (RedStrata 21ce403b): N-1 prompt-end checkpoint planner.
+  // Returns prompt_tokens.size() - 1 when a checkpoint before the final prompt token
+  // is worthwhile (>= min_tokens and strictly beyond cur_start), else 0.
+  [[nodiscard]] static size_t plan_n_minus_1_checkpoint(
+      const std::vector<int32_t>& prompt_tokens,
+      size_t cur_start,
+      size_t min_tokens = 256U) noexcept {
+    if (prompt_tokens.size() <= 1U) return 0U;
+    const size_t cp_pos = prompt_tokens.size() - 1U;
+    if (cp_pos < min_tokens || cp_pos <= cur_start) return 0U;
+    return cp_pos;
   }
 
   void invalidate(uint64_t new_lora_epoch) noexcept {
     cached_tokens.clear();
-    lora_epoch = new_lora_epoch;
+    lora_epoch = std::max(lora_epoch, new_lora_epoch);
     ++cache_generation;
   }
 

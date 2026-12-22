@@ -271,7 +271,7 @@ __global__ void __launch_bounds__(32) merge_q8_splitk_lse_w4_kernel(
       const float m = part_m[ml_idx];
       if (!(l > 0.0f) || !isfinite(m)) continue;
       const float diff = m - global_max;
-      const float w = kUseExp2 ? exp2f(diff * kLog2E) : expf(diff);
+      const float d2 = diff * kLog2E; const float w = (isfinite(d2) && d2 > -126.9f) ? exp2f(d2) : 0.0f;
       global_l += l * w;
       const size_t po_off = ml_idx * 128ULL + static_cast<size_t>(lane * 4);
       o0 = fmaf(part_o[po_off + 0], w, o0);
@@ -283,7 +283,7 @@ __global__ void __launch_bounds__(32) merge_q8_splitk_lse_w4_kernel(
 
   const float inv_l = (global_l > 0.0f && isfinite(global_l)) ? (1.0f / global_l) : 0.0f;
   if (out_lse && lane == 0) {
-    out_lse[qh] = (any_active && global_l > 0.0f)
+    out_lse[qh] = (any_active && global_l > 0.0f && isfinite(global_l))
                       ? (global_max + logf(global_l))
                       : -INFINITY;
   }
@@ -295,8 +295,14 @@ __global__ void __launch_bounds__(32) merge_q8_splitk_lse_w4_kernel(
     float y = vals[j];
     if (Gate) {
       const float g = Gate[q_off + j];
-      y *= 1.0f / (1.0f + expf(-g));
+      if (isfinite(g)) {
+        const float sig = (g < -88.0f) ? 0.0f : ((g > 88.0f) ? 1.0f : (1.0f / (1.0f + exp2f(-g * kLog2E))));
+        y *= sig;
+      } else {
+        y = 0.0f;
+      }
     }
+    if (!isfinite(y)) y = 0.0f;
     if (out_f32) out_f32[q_off + j] = y;
     if (out_f16) out_f16[q_off + j] = __half_as_ushort(__float2half(y));
   }
@@ -333,8 +339,12 @@ inline bool launch_gqa16_global_q8_sk16_w4(
     float* d_out_f32, uint16_t* d_out_f16, float* d_out_lse,
     int start_pos, int kv_cap, hipStream_t stream,
     const int32_t* d_pos_ptr) {
-  if (!d_splitk_ws) return false;
-  const int ctx_len = (start_pos >= 0) ? (start_pos + 1) : 0;
+  if (!d_splitk_ws || !d_q || !d_k_cache_q8 || !d_v_cache_q8 ||
+      (!d_out_f32 && !d_out_f16) || kv_cap <= 0) {
+    return false;
+  }
+  const int clamped_pos = (start_pos >= kv_cap) ? (kv_cap - 1) : start_pos;
+  const int ctx_len = d_pos_ptr ? kv_cap : ((clamped_pos >= 0) ? (clamped_pos + 1) : 0);
   const int sk = select_global_q8_splitk_w4(ctx_len, ws_floats);
   if (sk == 16) {
     launch_gqa16_global_q8_sk16_w4_impl<16>(

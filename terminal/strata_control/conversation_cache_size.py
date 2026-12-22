@@ -18,8 +18,12 @@ container the limit of its memory counts as the RAM (strata_control/cgroup_memor
 """
 from __future__ import annotations
 
+import math
 import os
+import re
 from pathlib import Path
+
+_GGUF_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
 
 ENGINE_AUTO_CAP_MIB = 8192        # the engine's own cap: nothing at or below it is worth a flag
 SHARE_OF_FREE = 0.40              # the engine's share of the RAM left above its floor
@@ -32,10 +36,12 @@ STEP_MIB = 256
 
 def budget_mib(total_mib: float, free_mib: float, model_mib: float, floor_mib: float = DEFAULT_FLOOR_MIB) -> int | None:
     """The budget in MiB when it is above what the engine picks on its own, else None (leave it to the engine)."""
+    if not (math.isfinite(total_mib) and math.isfinite(free_mib) and math.isfinite(model_mib) and math.isfinite(floor_mib)):
+        return None
     if total_mib <= 0 or free_mib <= 0:
         return None
     left = free_mib - max(0.0, model_mib) - MODEL_SLACK_MIB - max(0.0, floor_mib)
-    if left <= 0:
+    if left <= 0 or not math.isfinite(left):
         return None
     mib = int(min(left * SHARE_OF_FREE, total_mib * SHARE_OF_TOTAL, CEILING_MIB))
     mib -= mib % STEP_MIB
@@ -43,19 +49,40 @@ def budget_mib(total_mib: float, free_mib: float, model_mib: float, floor_mib: f
 
 
 def _value(args: list, name: str) -> str | None:
-    for i in range(len(args) - 2, -1, -1):
-        if args[i] == name:
+    prefix = name + "="
+    for i in range(len(args) - 1, -1, -1):
+        tok = str(args[i])
+        if tok == name and i + 1 < len(args):
             return str(args[i + 1])
+        if tok.startswith(prefix):
+            return tok[len(prefix):]
     return None
 
 
 def model_mib(args: list) -> float:
-    """The size of the model file named by `--native`, in MiB (the most RAM the model can take); 0 when it cannot be read."""
+    """The size of the model file (or all split GGUF shards) named by `--native`, in MiB; 0 when it cannot be read."""
     path = _value(list(args), "--native")
     if not path:
         return 0.0
+    p = Path(path)
     try:
-        return Path(path).stat().st_size / (1 << 20)
+        m = _GGUF_SHARD_RE.match(p.name)
+        if m:
+            stem, _idx_s, total_s, ext = m.groups()
+            total_shards = int(total_s)
+            if 1 <= total_shards <= 512:
+                total_bytes = 0
+                found_any = False
+                for shard_i in range(1, total_shards + 1):
+                    shard_p = p.parent / f"{stem}-{shard_i:05d}-of-{total_shards:05d}{ext}"
+                    try:
+                        total_bytes += shard_p.stat().st_size
+                        found_any = True
+                    except OSError:
+                        pass
+                if found_any:
+                    return total_bytes / (1 << 20)
+        return p.stat().st_size / (1 << 20)
     except OSError:
         return 0.0
 
@@ -63,7 +90,7 @@ def model_mib(args: list) -> float:
 def wanted(args: list) -> bool:
     """False when the person set the cache themselves or turned conversation parking off (`--conversation-cache-mib`, `--prompt-cache 0`,
     `--conversation-cache-slots 0`): such a start is not touched."""
-    if "--conversation-cache-mib" in args:
+    if any(str(a) == "--conversation-cache-mib" or str(a).startswith("--conversation-cache-mib=") for a in args):
         return False
     for flag in ("--prompt-cache", "--conversation-cache-slots"):
         value = _value(args, flag)

@@ -157,7 +157,11 @@ class GlimmerDraftEarlyExitW4 {
             cfg.max_steps < (cfg.min_steps < 1 ? 1 : cfg.min_steps)
                 ? (cfg.min_steps < 1 ? 1 : cfg.min_steps)
                 : cfg.max_steps,
-            cfg.tau} {}
+            (cfg.tau == cfg.tau && cfg.tau >= 0.0f && cfg.tau <= 1.0f)
+                ? cfg.tau
+                : ((cfg.tau == cfg.tau)
+                       ? (cfg.tau < 0.0f ? 0.0f : 1.0f)
+                       : kDefaultEarlyExitTau)} {}
 
   void reset() noexcept {
     cum_prob_ = 1.0f;
@@ -260,7 +264,8 @@ glimmer_draft_step_kv_append_w4_kernel(
 
   const std::size_t row_off = static_cast<std::size_t>(step) * static_cast<std::size_t>(H);
   const float* x_row = x_in + row_off;
-  const int32_t H4 = H & ~3;
+  const bool x_vec4_ok = ((H & 3) == 0) && ((reinterpret_cast<uintptr_t>(x_row) & 15ULL) == 0ULL);
+  const int32_t H4 = x_vec4_ok ? (H & ~3) : 0;
 
   // Pass 1: float4 vectorized sum-of-squares for RMSNorm
   float ss = 0.0f;
@@ -282,14 +287,21 @@ glimmer_draft_step_kv_append_w4_kernel(
   __syncthreads();
   float tot = (tid < 8) ? s_red[tid] : 0.0f;
   if (tid < 32) tot = draft_w4_detail::warp_sum32_w4(tot);
-  if (tid == 0) s_red[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+  if (tid == 0) {
+    const float raw = tot / static_cast<float>(H) + eps;
+    s_red[0] = isfinite(raw) ? rsqrtf(fmaxf(raw, 1.0e-12f)) : 0.0f;
+  }
   __syncthreads();
   const float inv = s_red[0];
 
   // Pass 2: RMSNorm output write
   if (norm_out != nullptr) {
     float* o_row = norm_out + row_off;
-    for (int32_t c = tid * 4; c < H4; c += 256 * 4) {
+    const bool out_vec4_ok = x_vec4_ok &&
+        ((reinterpret_cast<uintptr_t>(o_row) & 15ULL) == 0ULL) &&
+        (!norm_w || ((reinterpret_cast<uintptr_t>(norm_w) & 15ULL) == 0ULL));
+    const int32_t OH4 = out_vec4_ok ? (H & ~3) : 0;
+    for (int32_t c = tid * 4; c < OH4; c += 256 * 4) {
       const float4 xv = *reinterpret_cast<const float4*>(x_row + c);
       const float4 wv = norm_w ? *reinterpret_cast<const float4*>(norm_w + c)
                                : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
@@ -297,7 +309,7 @@ glimmer_draft_step_kv_append_w4_kernel(
           xv.x * inv * wv.x, xv.y * inv * wv.y, xv.z * inv * wv.z, xv.w * inv * wv.w);
       *reinterpret_cast<float4*>(o_row + c) = yv;
     }
-    for (int32_t c = H4 + tid; c < H; c += 256) {
+    for (int32_t c = OH4 + tid; c < H; c += 256) {
       const float w = norm_w ? norm_w[c] : 1.0f;
       o_row[c] = x_row[c] * inv * w;
     }
@@ -308,11 +320,13 @@ glimmer_draft_step_kv_append_w4_kernel(
     const std::size_t src_off =
         static_cast<std::size_t>(step) * static_cast<std::size_t>(kv_dim);
     const std::size_t dst_off = swa_kv_ring_offset_w4(pos, step, swa_window, kv_dim);
-    const int32_t K4 = kv_dim & ~3;
-
     if (k_in != nullptr && k_ring != nullptr) {
       const float* ks = k_in + src_off;
       float* kd = k_ring + dst_off;
+      const bool k_vec4_ok = ((kv_dim & 3) == 0) &&
+          ((reinterpret_cast<uintptr_t>(ks) & 15ULL) == 0ULL) &&
+          ((reinterpret_cast<uintptr_t>(kd) & 15ULL) == 0ULL);
+      const int32_t K4 = k_vec4_ok ? (kv_dim & ~3) : 0;
       for (int32_t d = tid * 4; d < K4; d += 256 * 4) {
         *reinterpret_cast<float4*>(kd + d) = *reinterpret_cast<const float4*>(ks + d);
       }
@@ -323,10 +337,14 @@ glimmer_draft_step_kv_append_w4_kernel(
     if (v_in != nullptr && v_ring != nullptr) {
       const float* vs = v_in + src_off;
       float* vd = v_ring + dst_off;
-      for (int32_t d = tid * 4; d < K4; d += 256 * 4) {
+      const bool v_vec4_ok = ((kv_dim & 3) == 0) &&
+          ((reinterpret_cast<uintptr_t>(vs) & 15ULL) == 0ULL) &&
+          ((reinterpret_cast<uintptr_t>(vd) & 15ULL) == 0ULL);
+      const int32_t V4 = v_vec4_ok ? (kv_dim & ~3) : 0;
+      for (int32_t d = tid * 4; d < V4; d += 256 * 4) {
         *reinterpret_cast<float4*>(vd + d) = *reinterpret_cast<const float4*>(vs + d);
       }
-      for (int32_t d = K4 + tid; d < kv_dim; d += 256) {
+      for (int32_t d = V4 + tid; d < kv_dim; d += 256) {
         vd[d] = vs[d];
       }
     }

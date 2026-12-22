@@ -141,6 +141,23 @@ struct ChunkedPrefillConfig {
 //   Attention phase = 13.0 + 4.0 + 4.0 + 0.5 + 4.0 + 0.5 = 26.0 MiB
 //   SwiGLU phase    = 13.0 + 19.5 + 19.5                 = 52.0 MiB
 //   Peak            = 52.0 MiB <= 64.0 MiB (12.0 MiB headroom)
+[[nodiscard]] constexpr size_t sat_mul_sz(size_t a, size_t b) noexcept {
+  if (a == 0U || b == 0U) return 0U;
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  return (a > kMax / b) ? kMax : (a * b);
+}
+
+[[nodiscard]] constexpr size_t sat_add_sz(size_t a, size_t b) noexcept {
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  return (a > kMax - b) ? kMax : (a + b);
+}
+
+[[nodiscard]] constexpr size_t sat_align_up_256(size_t bytes) noexcept {
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  if (bytes > kMax - 255U) return kMax;
+  return align_up_256(bytes);
+}
+
 [[nodiscard]] constexpr size_t estimate_peak_scratchpad_bytes(
     uint32_t wmma_padded_m,
     const ChunkedPrefillConfig& cfg) noexcept {
@@ -148,20 +165,24 @@ struct ChunkedPrefillConfig {
   const size_t m = static_cast<size_t>(wmma_padded_m);
   const size_t elem = static_cast<size_t>(cfg.activation_elem_bytes);
 
-  const size_t residual_and_norm = align_up_256(m * cfg.hidden_size * elem) * 2U;
+  const size_t residual_and_norm =
+      sat_mul_sz(sat_align_up_256(sat_mul_sz(sat_mul_sz(m, cfg.hidden_size), elem)), 2U);
 
   // Phase 1: Gated GQA attention with online-softmax tiling
-  const size_t q_bytes = align_up_256(m * cfg.q_dim * elem);
-  const size_t gate_bytes = align_up_256(m * cfg.q_dim * elem);
-  const size_t kv_bytes = align_up_256(m * cfg.kv_dim * elem) * 2U;
-  const size_t attn_out_bytes = align_up_256(m * cfg.q_dim * elem);
-  const size_t attn_phase = residual_and_norm + q_bytes + gate_bytes + kv_bytes +
-                            attn_out_bytes + align_up_256(cfg.attn_tile_scratch_bytes);
+  const size_t q_bytes = sat_align_up_256(sat_mul_sz(sat_mul_sz(m, cfg.q_dim), elem));
+  const size_t gate_bytes = q_bytes;
+  const size_t kv_bytes =
+      sat_mul_sz(sat_align_up_256(sat_mul_sz(sat_mul_sz(m, cfg.kv_dim), elem)), 2U);
+  const size_t attn_out_bytes = q_bytes;
+  const size_t attn_phase = sat_add_sz(
+      sat_add_sz(sat_add_sz(residual_and_norm, q_bytes), sat_add_sz(gate_bytes, kv_bytes)),
+      sat_add_sz(attn_out_bytes, sat_align_up_256(cfg.attn_tile_scratch_bytes)));
 
   // Phase 2: Dense SwiGLU FFN (reuses attention buffer pool)
-  const size_t ffn_gate_bytes = align_up_256(m * cfg.intermediate_size * elem);
-  const size_t ffn_up_bytes = align_up_256(m * cfg.intermediate_size * elem);
-  const size_t ffn_phase = residual_and_norm + ffn_gate_bytes + ffn_up_bytes;
+  const size_t ffn_gate_bytes =
+      sat_align_up_256(sat_mul_sz(sat_mul_sz(m, cfg.intermediate_size), elem));
+  const size_t ffn_up_bytes = ffn_gate_bytes;
+  const size_t ffn_phase = sat_add_sz(residual_and_norm, sat_add_sz(ffn_gate_bytes, ffn_up_bytes));
 
   return std::max(attn_phase, ffn_phase);
 }
@@ -170,6 +191,7 @@ struct ChunkedPrefillConfig {
 // and max_token_budget_per_step.
 [[nodiscard]] constexpr uint32_t max_tokens_for_scratchpad(
     const ChunkedPrefillConfig& cfg) noexcept {
+  if (cfg.wmma_align == 0U) return 0U;
   const uint32_t upper = align_down_wmma(cfg.max_token_budget_per_step, cfg.wmma_align);
   if (upper == 0U) return 0U;
   if (estimate_peak_scratchpad_bytes(upper, cfg) <= cfg.max_scratchpad_bytes) {

@@ -54,6 +54,9 @@ inline constexpr int kMaxGridA = 60;  // RX 7800 XT (gfx1101) = 60 CUs
 inline constexpr std::size_t kSlotTmpStrideFloats =
     static_cast<std::size_t>(kVerifyM) * static_cast<std::size_t>(kMaxPackedRank);
 
+// NOTE (S11P43 audit): Duplicate env gate with glimmer_e2e_runner.cpp:649
+// (`use_lora_packed_`). Both currently default OFF; flip BOTH together when
+// promoting STRATA_GLIMMER_LORA_PACKED=1 to default ON on RX 7800 XT.
 inline bool glimmer_lora_packed_enabled() noexcept {
   static const bool s_enabled = []() -> bool {
     const char* env = std::getenv("STRATA_GLIMMER_LORA_PACKED");
@@ -393,7 +396,8 @@ __device__ __forceinline__ void packed_load_a_tile_to_lds(
     for (int idx = tid; idx < 16 * (kKTile / 8); idx += 128) {
       const int rr = idx >> 5;
       const int kc = (idx & 31) << 3;
-      if (((in_dim & 7) == 0) && rr < slot.rank && kc + 7 < k_valid) {
+      if (((in_dim & 7) == 0) && ((reinterpret_cast<std::uintptr_t>(A16) & 15u) == 0u) &&
+          rr < slot.rank && kc + 7 < k_valid) {
         const uint4 av = *reinterpret_cast<const uint4*>(
             A16 + static_cast<std::size_t>(rr) * in_dim + k_base + kc);
         *reinterpret_cast<uint4*>(&s_A[rr][kc]) = av;
@@ -411,7 +415,8 @@ __device__ __forceinline__ void packed_load_a_tile_to_lds(
     for (int idx = tid; idx < 16 * (kKTile / 4); idx += 128) {
       const int rr = idx >> 6;
       const int kc = (idx & 63) << 2;
-      if (((in_dim & 3) == 0) && rr < slot.rank && kc + 3 < k_valid) {
+      if (((in_dim & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(A32) & 15u) == 0u) &&
+          rr < slot.rank && kc + 3 < k_valid) {
         const float4 av = *reinterpret_cast<const float4*>(
             A32 + static_cast<std::size_t>(rr) * in_dim + k_base + kc);
         s_A[rr][kc + 0] = static_cast<_Float16>(av.x);
@@ -459,7 +464,8 @@ __global__ void __launch_bounds__(128, 2) lora_packed_phase_a_wmma_kernel(
     for (int idx = tid; idx < 16 * (kKTile / 4); idx += 128) {
       const int mr = idx >> 6;
       const int kc = (idx & 63) << 2;
-      if (((in_dim & 3) == 0) && (kc + 3 < k_valid)) {
+      if (((in_dim & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(X) & 15u) == 0u) &&
+          (kc + 3 < k_valid)) {
         const float4 xv = *reinterpret_cast<const float4*>(
             X + static_cast<std::size_t>(mr) * in_dim + k_base + kc);
         s_X[mr][kc + 0] = static_cast<_Float16>(xv.x);
@@ -476,13 +482,15 @@ __global__ void __launch_bounds__(128, 2) lora_packed_phase_a_wmma_kernel(
       }
     }
 
-    for (int a = 0; a < g.num_adapters; ++a) {
-      for (int p = 0; p < g.num_projs; ++p) {
+    const int n_adapters = (g.num_adapters > kMaxPackedAdapters) ? kMaxPackedAdapters : g.num_adapters;
+    const int n_projs = (g.num_projs > kMaxPackedProjs) ? kMaxPackedProjs : g.num_projs;
+    for (int a = 0; a < n_adapters; ++a) {
+      for (int p = 0; p < n_projs; ++p) {
         const GlimmerPackedLoraSlot slot = g.slots[a][p];
         if (g.d_y[p] == nullptr || g.out_dims[p] <= 0 ||
             slot.d_a == nullptr || slot.d_b == nullptr ||
             slot.rank <= 0 || slot.rank > kMaxPackedRank ||
-            slot.scale == 0.0f) {
+            !isfinite(slot.scale) || slot.scale == 0.0f) {
           continue;
         }
 
@@ -553,11 +561,12 @@ __global__ void __launch_bounds__(128, 2) lora_packed_phase_b_wmma_kernel(
   packed_float8_t acc_total = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   bool any_active = false;
 
-  for (int a = 0; a < g.num_adapters; ++a) {
+  const int n_adapters = (g.num_adapters > kMaxPackedAdapters) ? kMaxPackedAdapters : g.num_adapters;
+  for (int a = 0; a < n_adapters; ++a) {
     const GlimmerPackedLoraSlot slot = g.slots[a][p];
     if (slot.d_a == nullptr || slot.d_b == nullptr ||
         slot.rank <= 0 || slot.rank > kMaxPackedRank ||
-        slot.scale == 0.0f) {
+        !isfinite(slot.scale) || slot.scale == 0.0f) {
       continue;
     }
     any_active = true;
@@ -576,10 +585,10 @@ __global__ void __launch_bounds__(128, 2) lora_packed_phase_b_wmma_kernel(
       const uint16_t* B16 = static_cast<const uint16_t*>(slot.d_b);
       uint4 bv = {0u, 0u, 0u, 0u};
       if (go < out_dim) {
-        if (slot.rank == 16) {
+        if (slot.rank == 16 && ((reinterpret_cast<std::uintptr_t>(B16) & 15u) == 0u)) {
           bv = *reinterpret_cast<const uint4*>(B16 + static_cast<std::size_t>(go) * 16ULL + bc);
         } else {
-          uint16_t tmp_h[8] = {0};
+          alignas(16) uint16_t tmp_h[8] = {0};
           for (int j = 0; j < 8 && (bc + j) < slot.rank; ++j) {
             tmp_h[j] = B16[static_cast<std::size_t>(go) * slot.rank + bc + j];
           }
@@ -589,7 +598,7 @@ __global__ void __launch_bounds__(128, 2) lora_packed_phase_b_wmma_kernel(
       *reinterpret_cast<uint4*>(&s_B[br][bc]) = bv;
     } else {
       const float* B32 = static_cast<const float*>(slot.d_b);
-      if (go < out_dim && slot.rank == 16) {
+      if (go < out_dim && slot.rank == 16 && ((reinterpret_cast<std::uintptr_t>(B32) & 15u) == 0u)) {
         const float* bp = B32 + static_cast<std::size_t>(go) * 16ULL + bc;
         const float4 b0 = *reinterpret_cast<const float4*>(bp);
         const float4 b1 = *reinterpret_cast<const float4*>(bp + 4);
@@ -615,7 +624,9 @@ __global__ void __launch_bounds__(128, 2) lora_packed_phase_b_wmma_kernel(
     const packed_half16_t tf = packed_load_a_frag_lds(&s_T_f16[lane16][0]);
     const packed_half16_t bf = packed_load_a_frag_lds(&s_B[w_o_off + lane16][0]);
     acc_total = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(tf, bf, acc_total);
-    __syncthreads();
+    if (a + 1 < n_adapters) {
+      __syncthreads();
+    }
   }
 
   if (!any_active) return;
@@ -644,7 +655,9 @@ inline bool launch_packed_lora_group(
   if (plan.skipped) return true;  // All zero-scale / inactive: 0 ms hot bypass
   if (tmp_cap_floats < plan.tmp_floats_needed) return false;
 
-  (void)hipMemsetAsync(d_tmp, 0, plan.tmp_floats_needed * sizeof(float), stream);
+  if (hipMemsetAsync(d_tmp, 0, plan.tmp_floats_needed * sizeof(float), stream) != hipSuccess) {
+    return false;
+  }
   const dim3 grid_b(static_cast<unsigned int>(plan.grid_b_x),
                     static_cast<unsigned int>(plan.grid_b_y), 1U);
   if (plan.all_f16) {

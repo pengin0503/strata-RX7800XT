@@ -547,6 +547,9 @@ class MallPrefixPinBudget {
   }
 
   [[nodiscard]] constexpr uint64_t total_prefix_budget_bytes() const noexcept {
+    if (cfg_.mall_sink_budget_bytes >= guard::kMallTotalBytes) {
+      return guard::align_down_256(guard::kMallTotalBytes);
+    }
     const uint64_t sum = (cfg_.extra_mall_prefix_bytes >
                           guard::kMallTotalBytes - cfg_.mall_sink_budget_bytes)
                              ? guard::kMallTotalBytes

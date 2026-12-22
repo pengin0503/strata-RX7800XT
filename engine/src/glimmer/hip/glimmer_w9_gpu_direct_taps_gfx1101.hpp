@@ -122,7 +122,12 @@ __host__ __device__ __forceinline__ uint32_t gfx1101_perm_identity(uint32_t word
 }
 
 __host__ __device__ __forceinline__ Vec4u32 load_vec4_u16_device(const uint16_t* ptr) noexcept {
-  const Vec4u32 raw = *reinterpret_cast<const Vec4u32*>(ptr);
+  Vec4u32 raw{};
+  if ((reinterpret_cast<uintptr_t>(ptr) & 15ULL) == 0ULL) {
+    raw = *reinterpret_cast<const Vec4u32*>(ptr);
+  } else {
+    std::memcpy(&raw, ptr, sizeof(Vec4u32));
+  }
   Vec4u32 out{};
   out.x = gfx1101_perm_identity(raw.x);
   out.y = gfx1101_perm_identity(raw.y);
@@ -285,6 +290,9 @@ static __global__ void glimmer_gpu_direct_gather_taps_w9_kernel(
     const uint16_t* __restrict__ anchor_embed_src,
     uint16_t* __restrict__ anchor_embed_dst,
     std::size_t anchor_row_idx) {
+  if (!binding.is_valid() || drafter_input == nullptr) {
+    return;
+  }
   const std::size_t vec_per_group = binding.hidden / kVecU16Elems;
   const std::size_t total_groups =
       static_cast<std::size_t>(binding.n_committed) * kNumTapGroups;
@@ -292,9 +300,11 @@ static __global__ void glimmer_gpu_direct_gather_taps_w9_kernel(
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
 
-  if (tid == 0ULL) {
+  // Wave s11p56 P0: invalidate L0 vector cache on every workgroup/CU before reading taps.
+  if (threadIdx.x == 0U) {
     gfx1101_gl0_inv();
   }
+  __syncthreads();
 
   // Vectorized 128-bit gather across all 5 tap groups.
   const std::size_t total_vecs = total_groups * vec_per_group;

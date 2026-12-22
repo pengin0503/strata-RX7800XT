@@ -234,7 +234,7 @@ inline KStepPlan h11p_boverlap_kstep_plan(int K, int BK) {
     if (K <= 0 || BK <= 0) {
         return plan;
     }
-    const int ns = (K + BK - 1) / BK;
+    const int ns = ((K - 1) / BK) + 1;
     plan.num_stages = ns;
     plan.has_tail   = (K % BK) != 0;
     plan.stages.reserve(static_cast<size_t>(ns));
@@ -242,19 +242,21 @@ inline KStepPlan h11p_boverlap_kstep_plan(int K, int BK) {
     for (int s = 0; s < ns; ++s) {
         KStepStage st{};
         st.stage   = s;
-        st.k_begin = s * BK;
-        st.k_len   = std::min(BK, K - st.k_begin);
+        const int64_t kb64 = static_cast<int64_t>(s) * static_cast<int64_t>(BK);
+        st.k_begin = static_cast<int>(kb64);
+        st.k_len   = static_cast<int>(std::min<int64_t>(BK, static_cast<int64_t>(K) - kb64));
         st.is_tail = (st.k_len < BK);
         st.w_slot  = s & 1;
         st.b_slot  = s & 1;
 
         if (s + 1 < ns) {
             st.prefetch_b_stage   = s + 1;
-            st.prefetch_k_begin   = (s + 1) * BK;
-            st.prefetch_k_len     = std::min(BK, K - st.prefetch_k_begin);
-            st.prefetch_in_bounds = (st.prefetch_k_begin >= 0 &&
+            const int64_t pkb64   = static_cast<int64_t>(s + 1) * static_cast<int64_t>(BK);
+            st.prefetch_k_begin   = static_cast<int>(pkb64);
+            st.prefetch_k_len     = static_cast<int>(std::min<int64_t>(BK, static_cast<int64_t>(K) - pkb64));
+            st.prefetch_in_bounds = (pkb64 >= 0 &&
                                      st.prefetch_k_len > 0 &&
-                                     st.prefetch_k_begin + st.prefetch_k_len <= K);
+                                     static_cast<int64_t>(st.prefetch_k_len) <= static_cast<int64_t>(K) - pkb64);
         } else {
             st.prefetch_b_stage   = -1;
             st.prefetch_k_begin   = -1;
@@ -295,7 +297,7 @@ struct QsaPageScanPrefetchW3 {
             token_pos < 0 || token_pos >= num_tokens) {
             return out;
         }
-        const int64_t end_tok = std::min(num_tokens, token_pos + needle_len) - 1;
+        const int64_t end_tok = ((needle_len >= num_tokens - token_pos) ? num_tokens : (token_pos + needle_len)) - 1;
         out.first_page = token_pos / page_size;
         out.last_page  = end_tok / page_size;
         out.valid      = true;
@@ -319,8 +321,8 @@ struct QsaPageScanPrefetchW3 {
     static ScanResult reference_scan(const uint8_t* page_active, int64_t num_tokens, int page_size) {
         ScanResult res{};
         if (!is_supported_page_size(page_size) || num_tokens < 0) return res;
-        const int64_t num_pages = (num_tokens + page_size - 1) / page_size;
-        res.ok         = (num_pages == 0 || page_active != nullptr);
+        const int64_t num_pages = (num_tokens == 0) ? 0 : (((num_tokens - 1) / page_size) + 1);
+        res.ok         = (num_pages <= static_cast<int64_t>(INT32_MAX)) && (num_pages == 0 || page_active != nullptr);
         res.page_size  = page_size;
         res.num_tokens = num_tokens;
         res.num_pages  = num_pages;
@@ -348,8 +350,8 @@ struct QsaPageScanPrefetchW3 {
                                      int page_size, int64_t block_pages = 64) {
         ScanResult res{};
         if (!is_supported_page_size(page_size) || num_tokens < 0 || block_pages <= 0) return res;
-        const int64_t num_pages = (num_tokens + page_size - 1) / page_size;
-        res.ok         = (num_pages == 0 || page_active != nullptr);
+        const int64_t num_pages = (num_tokens == 0) ? 0 : (((num_tokens - 1) / page_size) + 1);
+        res.ok         = (num_pages <= static_cast<int64_t>(INT32_MAX)) && (num_pages == 0 || page_active != nullptr);
         res.page_size  = page_size;
         res.num_tokens = num_tokens;
         res.num_pages  = num_pages;
@@ -358,8 +360,8 @@ struct QsaPageScanPrefetchW3 {
         res.page_prefix.assign(static_cast<size_t>(num_pages) + 1u, 0);
         int32_t running = 0;
 
-        for (int64_t blk = 0; blk < num_pages; blk += block_pages) {
-            const int64_t blk_end = std::min(num_pages, blk + block_pages);
+        for (int64_t blk = 0; blk < num_pages; ) {
+            const int64_t blk_end = (block_pages >= num_pages - blk) ? num_pages : (blk + block_pages);
             // Prologue: prime 2-stage lookahead ring within [blk, blk_end).
             uint8_t ring[kLookaheadStages] = {0, 0};
             for (int s = 0; s < kLookaheadStages; ++s) {
@@ -391,6 +393,8 @@ struct QsaPageScanPrefetchW3 {
                     ++running;
                 }
             }
+            if (blk_end >= num_pages) break;
+            blk = blk_end;
         }
         res.page_prefix[static_cast<size_t>(num_pages)] = running;
         res.active_pages = running;

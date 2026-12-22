@@ -13,8 +13,10 @@ from pathlib import Path
 
 
 SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
-               "experimental_speed_projection")
+               "preserve_thinking", "experimental_speed_projection")
 _EFFORT_STD = frozenset(("none", "low", "medium", "high"))
+_FLOAT32_MAX = 3.4028234663852886e38
+_INT64_MAX = (1 << 63) - 1
 _EFFORT_HY4 = _EFFORT_STD | {"max"}
 
 
@@ -107,13 +109,16 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
                 raise ValueError("top_k: an integer 1..64")
             value = int(value)
         elif key in ("seed", "max_tokens"):
-            if not _is_finite_int(value) or value <= 0:
+            if not _is_finite_int(value) or value <= 0 or value > (1 << 63) - 1:
                 raise ValueError(f"{key}: a positive integer")
             value = int(value)
         elif key == "reasoning_budget_tokens":                 # #123: 0 means no budget, so 0 is allowed here
-            if not _is_finite_int(value) or value < 0:
+            if not _is_finite_int(value) or value < 0 or value > _INT64_MAX:
                 raise ValueError("reasoning_budget_tokens: a whole number of tokens (0: no budget)")
             value = int(value)
+        elif key == "preserve_thinking":
+            if not isinstance(value, bool):
+                raise ValueError("preserve_thinking: true or false")
         elif key == "experimental_speed_projection":
             if not isinstance(value, bool):
                 raise ValueError("experimental_speed_projection: true or false")
@@ -264,7 +269,7 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             continue
         number = _is_finite_number(value)
         if key == "temperature":
-            if not number or value < 0:
+            if not number or value < 0 or float(value) > _FLOAT32_MAX:
                 raise SystemExit(f"[strata] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
             out[key] = float(value)
         elif key == "top_p":
@@ -280,19 +285,19 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
             out[key] = int(value)
         elif key in ("presence_penalty", "frequency_penalty"):
-            if not number or value < 0:
+            if not number or value < 0 or float(value) > _FLOAT32_MAX:
                 raise SystemExit(f"[strata] config sampling.{key}={value!r}: expected a number >= 0")
             out[key] = float(value)
         elif key == "repetition_penalty":
-            if not number or value <= 0:
+            if not number or value <= 0 or float(value) > _FLOAT32_MAX:
                 raise SystemExit(f"[strata] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
             out[key] = float(value)
         elif key == "penalty_last_n":
-            if not _is_finite_int(value) or value < 0:
+            if not _is_finite_int(value) or value < 0 or value > _INT64_MAX:
                 raise SystemExit(f"[strata] config sampling.penalty_last_n={value!r}: expected a non-negative integer")
             out[key] = int(value)
         elif key == "seed":
-            if not _is_finite_int(value) or value <= 0:
+            if not _is_finite_int(value) or value <= 0 or value > _INT64_MAX:
                 raise SystemExit(f"[strata] config sampling.seed={value!r}: expected a positive integer")
             out[key] = int(value)
         elif key == "strata_tune":           # a saved tuning's per-request settings (strata_control/presets.py)
@@ -363,6 +368,10 @@ def check_request_sampling(req) -> None:
             value = num
         if not _is_finite_number(value) or (integer and not isinstance(value, int)):
             raise ValueError(f"{source}: {'an integer' if integer else 'a number'}")
+        if integer and (value < -(1 << 63) or value > _INT64_MAX):
+            raise ValueError(f"{source}: integer out of range")
+        if not integer and abs(float(value)) > _FLOAT32_MAX:
+            raise ValueError(f"{source}: float out of range")
         if not alias or value > 0:  # repeat_last_n 0/-1 preserve the default window
             req[key] = value
 
@@ -595,9 +604,13 @@ _TRACK14_HARD_LOCKS = (
 
 def _parse_sampler_preset(container: dict) -> str | None:
     raw_preset = container.get("sampler_preset") if "sampler_preset" in container else container.get("samplerPreset")
-    if raw_preset is None or not str(raw_preset).strip():
+    if raw_preset is None:
         return None
-    preset = str(raw_preset).strip().lower()
+    if not isinstance(raw_preset, str):
+        raise ValueError(f"Invalid sampler preset {raw_preset!r}; expected a string.")
+    if not raw_preset.strip():
+        return None
+    preset = raw_preset.strip().lower()
     if preset not in _TRACK14_SAMPLER_PRESET_SET:
         raise ValueError(f"Invalid sampler preset {raw_preset!r}; expected one of {_TRACK14_SAMPLER_PRESETS}.")
     return preset
@@ -615,7 +628,7 @@ def apply_rx7800xt_autotune_request_overrides(req: dict, sampling: dict) -> dict
         raw_temp = hint.get("temperature")
         if _is_finite_number(raw_temp):
             out["temperature"] = max(0.0, min(2.0, float(raw_temp)))
-    if out.get("sampler_preset") is None and req.get("sampler_preset") is None:
+    if out.get("sampler_preset") is None and req.get("sampler_preset") is None and req.get("samplerPreset") is None:
         preset = _parse_sampler_preset(hint)
         if preset is not None:
             out["sampler_preset"] = preset
@@ -646,23 +659,23 @@ def extract_mix_track1_4_request_options(req: dict) -> dict:
     if not sources:
         return {}
 
+    # Wave s11p56 P0: enforce hard-locks on every source dict BEFORE merging so later dicts cannot overwrite violations.
+    for src_dict in sources:
+        for lock_key, msg in _TRACK14_HARD_LOCKS:
+            if lock_key in src_dict and src_dict[lock_key] is not None:
+                raw_lock = src_dict[lock_key]
+                if not isinstance(raw_lock, bool):
+                    raise ValueError(f"{lock_key} must be a boolean.")
+                if raw_lock:
+                    raise ValueError(msg)
+        if "drive_temp" in src_dict and src_dict["drive_temp"] is not None:
+            if str(src_dict["drive_temp"]).strip():
+                raise ValueError("Hard lock violation: STRATA_DRIVE_TEMP must be unset/empty (strict 0-SSD on mix-s).")
+
     merged = sources[0] if len(sources) == 1 else {}
     if len(sources) > 1:
         for src_dict in sources:
             merged.update(src_dict)
-
-    # Hard-lock rejections
-    for lock_key, msg in _TRACK14_HARD_LOCKS:
-        if lock_key in merged and merged[lock_key] is not None:
-            raw_lock = merged[lock_key]
-            if not isinstance(raw_lock, bool):
-                raise ValueError(f"{lock_key} must be a boolean.")
-            if raw_lock:
-                raise ValueError(msg)
-
-    if "drive_temp" in merged and merged["drive_temp"] is not None:
-        if str(merged["drive_temp"]).strip():
-            raise ValueError("Hard lock violation: STRATA_DRIVE_TEMP must be unset/empty (strict 0-SSD on mix-s).")
 
     out: dict = {}
     for bkey in _TRACK14_BOOL_KEYS:

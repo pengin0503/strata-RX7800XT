@@ -383,13 +383,21 @@ struct GlimmerGgufSummary {
       case 2:  qk = 32;  bb = 18;  return true;  // Q4_0
       case 3:  qk = 32;  bb = 20;  return true;  // Q4_1
       case 8:  qk = 32;  bb = 34;  return true;  // Q8_0
+      case 10: qk = 256; bb = 84;  return true;  // Q2_K
       case 11: qk = 256; bb = 110; return true;  // Q3_K
       case 12: qk = 256; bb = 144; return true;  // Q4_K
       case 13: qk = 256; bb = 176; return true;  // Q5_K
       case 14: qk = 256; bb = 210; return true;  // Q6_K
+      case 16: qk = 256; bb = 66;  return true;  // IQ2_XXS
+      case 17: qk = 256; bb = 74;  return true;  // IQ2_XS
       case 18: qk = 256; bb = 98;  return true;  // IQ3_XXS
+      case 19: qk = 256; bb = 50;  return true;  // IQ1_S
       case 21: qk = 256; bb = 110; return true;  // IQ3_S
+      case 22: qk = 256; bb = 82;  return true;  // IQ2_S
+      case 23: qk = 256; bb = 136; return true;  // IQ4_XS
+      case 29: qk = 256; bb = 56;  return true;  // IQ1_M
       case 30: qk = 1;   bb = 2;   return true;  // BF16
+      case 42: qk = 64;  bb = 18;  return true;  // Q2_0 (GSQ-RCO)
       default: return false;
     }
   };

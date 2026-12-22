@@ -37,6 +37,7 @@ import json
 import math
 import os
 import re
+import shutil
 import statistics
 import struct
 import subprocess
@@ -56,6 +57,370 @@ DEFAULT_NEEDLE_REQUIRED = 3
 
 VERDICT_PASS = "PASS_DEFAULT_ON_READY"
 VERDICT_KEEP = "KEEP_OPT_IN"
+
+PROFILE_CHOICES: Tuple[str, ...] = ("s11p41", "s11p42", "s11p43", "s11p44", "s11p45", "s11p46", "s11p47", "s11p48", "s11p49", "s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")
+
+PROFILE_CANDIDATE_ENV: Dict[str, Dict[str, str]] = {
+    "s11p41": {
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+    },
+    "s11p42": {
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+    },
+    "s11p43": {
+        "STRATA_GLIMMER_LORA_PACKED": "1",
+        "STRATA_GLIMMER_DF2_LMHEAD_FUSED": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+    },
+    "s11p44": {
+        "STRATA_GLIMMER_Q4K_DB_H2": "1",
+        "STRATA_GLIMMER_ATTN_FUSED_I8_EPILOGUE": "1",
+        "STRATA_GLIMMER_LORA_PACKED": "1",
+        "STRATA_GLIMMER_DF2_LMHEAD_FUSED": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+    },
+    "s11p45": {
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+        "STRATA_GLIMMER_NORM_I8_VEC4": "1",
+        "STRATA_GLIMMER_DF2_ATTN_FLASH2": "1",
+        "STRATA_GLIMMER_Q4K_DB_H2": "1",
+        "STRATA_GLIMMER_ATTN_FUSED_I8_EPILOGUE": "1",
+        "STRATA_GLIMMER_LORA_PACKED": "1",
+        "STRATA_GLIMMER_DF2_LMHEAD_FUSED": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+    },
+    "s11p46": {
+        "STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_DF2_TOPK_VEC4": "1",
+        "STRATA_GLIMMER_ADAPTIVE_DRAFT_WIDTH": "1",
+        "STRATA_GLIMMER_DF2_CTX_KV_BATCH5": "1",
+        "STRATA_GLIMMER_IQ3_I8_GRID_CONST": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+        "STRATA_GLIMMER_NORM_I8_VEC4": "1",
+        "STRATA_GLIMMER_DF2_ATTN_FLASH2": "1",
+        "STRATA_GLIMMER_Q4K_DB_H2": "1",
+        "STRATA_GLIMMER_ATTN_FUSED_I8_EPILOGUE": "1",
+        "STRATA_GLIMMER_LORA_PACKED": "1",
+        "STRATA_GLIMMER_DF2_LMHEAD_FUSED": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+    },
+    "s11p47": {
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_ATTN_V3": "1",
+        "STRATA_Q4_ASYNC_ELASTIC": "1",
+        "STRATA_COALESCE_COLD_DF2": "1",
+        "STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_DF2_TOPK_VEC4": "1",
+        "STRATA_GLIMMER_ADAPTIVE_DRAFT_WIDTH": "1",
+        "STRATA_GLIMMER_DF2_CTX_KV_BATCH5": "1",
+        "STRATA_GLIMMER_IQ3_I8_GRID_CONST": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+        "STRATA_GLIMMER_NORM_I8_VEC4": "1",
+        "STRATA_GLIMMER_DF2_ATTN_FLASH2": "1",
+        "STRATA_GLIMMER_Q4K_DB_H2": "1",
+        "STRATA_GLIMMER_ATTN_FUSED_I8_EPILOGUE": "1",
+        "STRATA_GLIMMER_LORA_PACKED": "1",
+        "STRATA_GLIMMER_DF2_LMHEAD_FUSED": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+    },
+    "s11p48": {
+        "STRATA_GLIMMER_IQ3_NT_STAGGER": "1",
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_ATTN_V3": "1",
+        "STRATA_Q4_ASYNC_ELASTIC": "1",
+        "STRATA_COALESCE_COLD_DF2": "1",
+        "STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_DF2_TOPK_VEC4": "1",
+        "STRATA_GLIMMER_ADAPTIVE_DRAFT_WIDTH": "1",
+        "STRATA_GLIMMER_DF2_CTX_KV_BATCH5": "1",
+        "STRATA_GLIMMER_IQ3_I8_GRID_CONST": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+        "STRATA_GLIMMER_NORM_I8_VEC4": "1",
+        "STRATA_GLIMMER_DF2_ATTN_FLASH2": "1",
+        "STRATA_GLIMMER_Q4K_DB_H2": "1",
+        "STRATA_GLIMMER_ATTN_FUSED_I8_EPILOGUE": "1",
+        "STRATA_GLIMMER_LORA_PACKED": "1",
+        "STRATA_GLIMMER_DF2_LMHEAD_FUSED": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+    },
+    "s11p49": {
+        "STRATA_GLIMMER_IQ3_NT_STAGGER": "1",
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+    },
+    "s11p50": {
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+    },
+    "s11p51": {
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+    },
+    "s11p52": {
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+    },
+    "s11p53": {
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_GLIMMER_LMHEAD_W3_NT": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+    },
+    "s11p54": {
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_GLIMMER_LMHEAD_W3_NT": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+    },
+    "s11p55": {
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_GLIMMER_LMHEAD_W3_NT": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+    },
+    "s11p56": {
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_GLIMMER_LMHEAD_W3_NT": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+    },
+    "s11p57": {
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_GLIMMER_LMHEAD_W3_NT": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+        "STRATA_GLIMMER_GSQ_RCO_MIXED": "1",
+    },
+    "s11p58": {
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_GLIMMER_LMHEAD_W3_NT": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+        "STRATA_GLIMMER_GSQ_RCO_MIXED": "1",
+        "STRATA_GLIMMER_EMBD_CPU": "1",
+    },
+    "s11p59": {
+        "STRATA_GLIMMER_IQ3_I8_WMMA": "1",
+        "STRATA_GLIMMER_Q4K_NT_STAGGER": "1",
+        "STRATA_GLIMMER_LMHEAD_W3_NT": "1",
+        "STRATA_GLIMMER_PF64_W2": "1",
+        "STRATA_GLIMMER_DF2_GU_DIRECT_A": "1",
+        "STRATA_GLIMMER_PF64_KV_FUSE": "1",
+        "STRATA_GLIMMER_SWA_FLASH2": "1",
+        "STRATA_GLIMMER_GLOBAL_KV_Q4": "1",
+        "STRATA_GLIMMER_GSQ_RCO_MIXED": "1",
+        "STRATA_GLIMMER_EMBD_CPU": "1",
+        "STRATA_GLIMMER_LMHEAD_W3": "1",
+    },
+}
+
+DEFAULT_HOST_TESTS: Tuple[str, ...] = (
+    "tests/test_speed_quality_s11p41.cpp",
+    "tests/test_speed_quality_s11p42.cpp",
+)
+OPTIONAL_HOST_TEST_S11P43 = "tests/test_speed_quality_s11p43.cpp"
+OPTIONAL_HOST_TEST_S11P44 = "tests/test_speed_quality_s11p44.cpp"
+OPTIONAL_HOST_TEST_S11P45 = "tests/test_speed_quality_s11p45.cpp"
+OPTIONAL_HOST_TEST_S11P46 = "tests/test_speed_quality_s11p46.cpp"
+OPTIONAL_HOST_TEST_S11P47 = "tests/test_speed_quality_s11p47.cpp"
+OPTIONAL_HOST_TEST_S11P48 = "tests/test_speed_quality_s11p48.cpp"
+OPTIONAL_HOST_TEST_S11P49 = "tests/test_speed_quality_s11p49.cpp"
+OPTIONAL_HOST_TEST_S11P50 = "tests/test_speed_quality_s11p50.cpp"
+OPTIONAL_HOST_TEST_S11P51 = "tests/test_speed_quality_s11p51.cpp"
+OPTIONAL_HOST_TEST_S11P52 = "tests/test_speed_quality_s11p52.cpp"
+OPTIONAL_HOST_TEST_S11P53 = "tests/test_speed_quality_s11p53.cpp"
+OPTIONAL_HOST_TEST_S11P54 = "tests/test_speed_quality_s11p54.cpp"
+OPTIONAL_HOST_TEST_S11P55 = "tests/test_speed_quality_s11p55.cpp"
+OPTIONAL_HOST_TEST_S11P56 = "tests/test_speed_quality_s11p56.cpp"
+OPTIONAL_HOST_TEST_S11P57 = "tests/test_speed_quality_s11p57.cpp"
+OPTIONAL_HOST_TEST_S11P58 = "tests/test_speed_quality_s11p58.cpp"
+OPTIONAL_HOST_TEST_S11P59 = "tests/test_speed_quality_s11p59.cpp"
+
+
+def parse_extra_env(items: Sequence[str]) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"Invalid --extra-env {item!r}: expected KEY=VAL")
+        key, val = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Invalid --extra-env {item!r}: empty key")
+        parsed[key] = val
+    return parsed
+
+
+def resolve_profile_env(
+    profile: str,
+    extra_env: Dict[str, str],
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    if profile not in PROFILE_CANDIDATE_ENV:
+        raise ValueError(f"Unknown profile: {profile!r}")
+    cand_env = dict(PROFILE_CANDIDATE_ENV[profile])
+    cand_env.update(extra_env)
+    base_env = {k: "0" for k in cand_env}
+    return base_env, cand_env
+
+
+def run_host_preflight_tests(
+    repo_root: Path,
+    include_s11p43: bool = False,
+    include_s11p44: bool = False,
+    include_s11p45: bool = False,
+    include_s11p46: bool = False,
+    include_s11p47: bool = False,
+    include_s11p48: bool = False,
+    include_s11p49: bool = False,
+    include_s11p50: bool = False,
+    include_s11p51: bool = False,
+    include_s11p52: bool = False,
+    include_s11p53: bool = False,
+    include_s11p54: bool = False,
+    include_s11p55: bool = False,
+    include_s11p56: bool = False,
+    include_s11p57: bool = False,
+    include_s11p58: bool = False,
+    include_s11p59: bool = False,
+) -> None:
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        raise RuntimeError("No C++ compiler (g++ or clang++) found for --run-host-tests")
+    sources: List[Path] = [repo_root / rel for rel in DEFAULT_HOST_TESTS]
+    s11p43_path = repo_root / OPTIONAL_HOST_TEST_S11P43
+    if include_s11p43 and s11p43_path.is_file():
+        sources.append(s11p43_path)
+    s11p44_path = repo_root / OPTIONAL_HOST_TEST_S11P44
+    if include_s11p44 and s11p44_path.is_file():
+        sources.append(s11p44_path)
+    s11p45_path = repo_root / OPTIONAL_HOST_TEST_S11P45
+    if include_s11p45 and s11p45_path.is_file():
+        sources.append(s11p45_path)
+    s11p46_path = repo_root / OPTIONAL_HOST_TEST_S11P46
+    if include_s11p46 and s11p46_path.is_file():
+        sources.append(s11p46_path)
+    s11p47_path = repo_root / OPTIONAL_HOST_TEST_S11P47
+    if include_s11p47 and s11p47_path.is_file():
+        sources.append(s11p47_path)
+    s11p48_path = repo_root / OPTIONAL_HOST_TEST_S11P48
+    if include_s11p48 and s11p48_path.is_file():
+        sources.append(s11p48_path)
+    s11p49_path = repo_root / OPTIONAL_HOST_TEST_S11P49
+    if include_s11p49 and s11p49_path.is_file():
+        sources.append(s11p49_path)
+    s11p50_path = repo_root / OPTIONAL_HOST_TEST_S11P50
+    s11p51_path = repo_root / OPTIONAL_HOST_TEST_S11P51
+    if include_s11p51 and s11p51_path.is_file():
+        sources.append(s11p51_path)
+    s11p52_path = repo_root / OPTIONAL_HOST_TEST_S11P52
+    if include_s11p52 and s11p52_path.is_file():
+        sources.append(s11p52_path)
+    s11p53_path = repo_root / OPTIONAL_HOST_TEST_S11P53
+    if include_s11p53 and s11p53_path.is_file():
+        sources.append(s11p53_path)
+    s11p54_path = repo_root / OPTIONAL_HOST_TEST_S11P54
+    if include_s11p54 and s11p54_path.is_file():
+        sources.append(s11p54_path)
+    s11p55_path = repo_root / OPTIONAL_HOST_TEST_S11P55
+    if include_s11p55 and s11p55_path.is_file():
+        sources.append(s11p55_path)
+    s11p56_path = repo_root / OPTIONAL_HOST_TEST_S11P56
+    if include_s11p56 and s11p56_path.is_file():
+        sources.append(s11p56_path)
+    s11p57_path = repo_root / OPTIONAL_HOST_TEST_S11P57
+    if include_s11p57 and s11p57_path.is_file():
+        sources.append(s11p57_path)
+    s11p58_path = repo_root / OPTIONAL_HOST_TEST_S11P58
+    if include_s11p58 and s11p58_path.is_file():
+        sources.append(s11p58_path)
+    s11p59_path = repo_root / OPTIONAL_HOST_TEST_S11P59
+    if include_s11p59 and s11p59_path.is_file():
+        sources.append(s11p59_path)
+    if include_s11p50 and s11p50_path.is_file():
+        sources.append(s11p50_path)
+    missing = [str(s) for s in sources if not s.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing host test source(s): {', '.join(missing)}")
+    with tempfile.TemporaryDirectory(prefix="glimmer_host_tests_") as td:
+        tdir = Path(td)
+        for src in sources:
+            out_bin = tdir / src.stem
+            compile_cmd = [
+                cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wconversion", "-Werror",
+                f"-I{repo_root / 'engine' / 'src' / 'glimmer'}",
+                f"-I{repo_root / 'engine' / 'include'}",
+                str(src), "-o", str(out_bin),
+            ]
+            print(f"[HOST-TEST] Compiling {src.name}...")
+            subprocess.run(compile_cmd, check=True)
+            print(f"[HOST-TEST] Running {src.name}...")
+            subprocess.run([str(out_bin)], check=True)
 
 KLD_PROMPTS: List[Tuple[str, str]] = [
     (
@@ -526,6 +891,18 @@ def run_self_test() -> int:
         md = render_markdown_report(rep)
         assert "PASS_DEFAULT_ON_READY" in md and "kDefaultEnableIq3I8Wmma = true;" in md
 
+        ex = parse_extra_env(["STRATA_GLIMMER_LORA_PACKED=1", "STRATA_GLIMMER_PF64_W2=0"])
+        assert ex == {"STRATA_GLIMMER_LORA_PACKED": "1", "STRATA_GLIMMER_PF64_W2": "0"}
+        b_env, c_env = resolve_profile_env("s11p43", ex)
+        assert c_env["STRATA_GLIMMER_PF64_W2"] == "0"
+        assert c_env["STRATA_GLIMMER_LORA_PACKED"] == "1"
+        assert all(v == "0" for v in b_env.values())
+        try:
+            parse_extra_env(["NO_EQUALS"])
+            raise AssertionError("Expected ValueError for malformed --extra-env")
+        except ValueError:
+            pass
+
     print("[SELF-TEST] rx7800xt_glimmer_i8_quality_gate.py: ALL CHECKS PASSED")
     return 0
 
@@ -541,15 +918,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--kld-rounds", type=int, default=4, help="Verify rounds to dump per KLD prompt (default: 4)")
     ap.add_argument("--repeats", type=int, default=3, help="Runs per speed arm for median (default: 3)")
     ap.add_argument("--out-dir", default="glimmer_i8_gate_out", help="Output directory for logits & reports")
+    ap.add_argument("--profile", choices=PROFILE_CHOICES, default="s11p41", help="Flag bundle profile to gate (default: s11p41)")
+    ap.add_argument("--extra-env", action="append", default=[], metavar="KEY=VAL", help="Repeatable KEY=VAL env override for candidate runs")
+    ap.add_argument("--run-host-tests", action="store_true", help="Compile and run host C++20 pre-flight tests before GPU runs")
     args = ap.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
 
+    try:
+        extra_env = parse_extra_env(args.extra_env)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    profiles_to_run: List[str] = (
+        ["s11p41", "s11p42", "s11p43", "s11p44", "s11p45", "s11p46", "s11p47", "s11p48", "s11p49", "s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58"] if args.profile == "all" else [args.profile]
+    )
+    repo_root = Path(__file__).resolve().parent.parent
+
     out_dir = Path(args.out_dir)
     if args.dry_run:
+        profile_envs = {
+            prof: {
+                "baseline_env": resolve_profile_env(prof, extra_env)[0],
+                "candidate_env": resolve_profile_env(prof, extra_env)[1],
+            }
+            for prof in profiles_to_run
+        }
         plan = {
             "mode": "dry_run",
+            "profile": args.profile,
+            "profiles_to_run": profiles_to_run,
+            "extra_env": extra_env,
+            "run_host_tests": args.run_host_tests,
+            "profile_envs": profile_envs,
             "binary": args.binary,
             "model": args.model or "<MODEL_GGUF>",
             "dflash_model": args.dflash_model or "<DFLASH2_GGUF>",
@@ -571,6 +974,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.model:
         print("Error: --model is required unless --self-test or --dry-run is set", file=sys.stderr)
         return 2
+
+    if args.run_host_tests:
+        run_host_preflight_tests(
+            repo_root,
+            include_s11p43=(args.profile in ("s11p43", "s11p44", "s11p45", "s11p46", "s11p47", "s11p48", "s11p49", "s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p44=(args.profile in ("s11p44", "s11p45", "s11p46", "s11p47", "s11p48", "s11p49", "s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p45=(args.profile in ("s11p45", "s11p46", "s11p47", "s11p48", "s11p49", "s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p46=(args.profile in ("s11p46", "s11p47", "s11p48", "s11p49", "s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p47=(args.profile in ("s11p47", "s11p48", "s11p49", "s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p48=(args.profile in ("s11p48", "s11p49", "s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p49=(args.profile in ("s11p49", "s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p50=(args.profile in ("s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p51=(args.profile in ("s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p52=(args.profile in ("s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p53=(args.profile in ("s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p54=(args.profile in ("s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p55=(args.profile in ("s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p56=(args.profile in ("s11p56", "s11p57", "s11p58", "s11p59", "all")),
+            include_s11p57=(args.profile in ("s11p57", "s11p58", "s11p59", "all")),
+            include_s11p58=(args.profile in ("s11p58", "s11p59", "all")),
+            include_s11p59=(args.profile in ("s11p59", "all")),
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     swap_before = read_vmstat_swap()

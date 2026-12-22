@@ -81,14 +81,17 @@ inline bool gdn_mma_bf16_on() {
 inline bool rdna3_wmma_swizzle_enabled() {
     return gdn_parse_env_int(std::getenv("STRATA_RDNA3_WMMA_SWIZZLE"), 0) > 0;
 }
-template <int GroupSize = 8>
 __device__ __forceinline__ float gw_safe_exp(float x) {
-    // Wave s11p36: contractive GDN decay clamp prevents NaN/Inf explosion
-    return isfinite(x) ? __expf(fminf(fmaxf(x, -80.0f), 0.0f)) : 0.0f;
+    // Wave s11p36/s11p54: contractive GDN decay clamp + native RDNA3 v_exp_f32
+    constexpr float kLog2E = 1.4426950408889634f;
+    return isfinite(x) ? exp2f(fminf(fmaxf(x, -80.0f), 0.0f) * kLog2E) : 0.0f;
 }
 
+template <int GroupSize = 8>
 __device__ __forceinline__ void rdna3_swizzle_tile_id(
     int bx, int by, int grid_x, int grid_y, int& out_m_blk, int& out_n_blk) {
+    static_assert(GroupSize > 0, "GroupSize must be positive");
+    if (grid_x <= 0 || grid_y <= 0) { out_m_blk = by; out_n_blk = bx; return; }
     const int linear = by * grid_x + bx;
     const int blocks_per_group = GroupSize * grid_x;
     const int group_id = linear / blocks_per_group;
@@ -933,9 +936,10 @@ void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, co
                            GdnOnceRoute* decay = nullptr, GdnOnceRoute* rms = nullptr, GdnOnceRoute* v_half = nullptr,
                            GdnScanRoute* evidence = nullptr, const GdnFactorModes* planned = nullptr,
                            const GdnGateWork* gram_job = nullptr, int pre_swizzle = -1, int pre_split = -1) {
-    if (T <= 0) return;
+    if (T <= 0 || !state || !gate || !beta || !z || !gamma || !y || !y16 || (H16 ? !h16 : !h)) return;
     using ElemT = typename GwTraits<BF16>::elem_t;
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
+    if (nch <= 0 || nch > 65535) return;
     const bool swizzle = pre_swizzle >= 0 ? (pre_swizzle != 0) : rdna3_wmma_swizzle_enabled();
     const bool split = pre_split >= 0 ? (pre_split != 0) : gdn_chunked_split_on();
     if (split) {
@@ -1245,9 +1249,12 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
             gdn_gates(job->ab, job->dt, job->ssm_a, job->gate, job->beta, T, stream);
 #if defined(__HIPCC__) && defined(__linux__)
         if (strata::prefill::tail_vec4::pf_tail_vec4_enabled()) {
-            const dim3 vec4_grid((unsigned) ((T + 15) / 16), (unsigned) (C / 128));
-            strata::prefill::tail_vec4::gdn_conv_l2_h16_vec4_kernel<<<vec4_grid, 32, 0, s>>>(
-                history, qkv, conv_w, reinterpret_cast<_Float16*>(h16), T, C, HK, l2eps);
+            const int64_t conv_tiles = (T + strata::prefill::tail_vec4::kConvTile - 1) / strata::prefill::tail_vec4::kConvTile;
+            if (C > 0 && (C % 128) == 0 && conv_tiles > 0 && conv_tiles <= 65535) {
+                const dim3 vec4_grid((unsigned) (C / 128), (unsigned) conv_tiles);
+                strata::prefill::tail_vec4::gdn_conv_l2_h16_vec4_kernel<<<vec4_grid, 32, 0, s>>>(
+                    history, qkv, conv_w, reinterpret_cast<_Float16*>(h16), T, C, HK, l2eps);
+            }
         } else
 #endif
         if (norm == GdnOnceRoute::once)

@@ -136,7 +136,12 @@ inline float df2_bf16_to_f32_host(uint16_t b) noexcept {
 inline uint16_t df2_f32_to_bf16_host_trunc(float f) noexcept {
   uint32_t u = 0;
   std::memcpy(&u, &f, sizeof(uint32_t));
-  return static_cast<uint16_t>(u >> 16);
+  if ((u & 0x7F800000U) == 0x7F800000U) {
+    const uint16_t upper = static_cast<uint16_t>(u >> 16U);
+    return ((u & 0x007FFFFFU) != 0U) ? static_cast<uint16_t>(upper | 0x0040U) : upper;
+  }
+  const uint32_t round_bias = 0x00007FFFU + ((u >> 16U) & 1U);
+  return static_cast<uint16_t>((u + round_bias) >> 16U);
 }
 
 // Host-side reference for fused conv(side=1) + res + rmsnorm.
@@ -252,7 +257,7 @@ inline void df2_selector_walk_w32_vec8_host(
         }
         score = top16_val[slot * 16 + k] + acc;
       }
-      if (k == 0 || score > best_s) {
+      if (std::isfinite(score) && (k == 0 || !std::isfinite(best_s) || score > best_s)) {
         best_s = score;
         best_k = k;
       }
@@ -384,7 +389,8 @@ __global__ void __launch_bounds__(256) df2_conv_s0_vec4_f16_kernel(
   if (c4 >= H) return;
 
   const int n_groups = H >> 4;
-  const int g = c4 >> 4;  // all 4 channels in [c4..c4+3] belong to group g
+  if (n_groups <= 0) return;
+  const int g = (c4 >> 4) < n_groups ? (c4 >> 4) : (n_groups - 1);  // all 4 channels in [c4..c4+3] belong to group g
   const float* d_row = dyn + static_cast<size_t>(b) * (4 * n_groups);
   const float d0 = d_row[g];
   const float d1 = (b > 0) ? d_row[n_groups + g] : 0.0f;
@@ -441,6 +447,7 @@ __global__ void __launch_bounds__(256) df2_conv_s1_res_rmsnorm_f16_kernel(
   const int b = blockIdx.x;
   if (b >= M) return;
   const int tid = threadIdx.x;
+  if (H <= 0 || (H >> 4) <= 0) return;
 
   const int n_groups = H >> 4;
   const float* d_row = dyn + static_cast<size_t>(b) * (4 * n_groups) + 2 * n_groups;
@@ -449,12 +456,17 @@ __global__ void __launch_bounds__(256) df2_conv_s1_res_rmsnorm_f16_kernel(
   const size_t prev_off = (b > 0) ? (static_cast<size_t>(b - 1) * H) : 0;
   float* r_row = res_f32 + row_off;
 
-  const int H4 = H & ~3;
+  const bool vec4_ok = ((H & 3) == 0) &&
+      ((reinterpret_cast<uintptr_t>(x) & 15ULL) == 0ULL) &&
+      ((reinterpret_cast<uintptr_t>(b_side) & 15ULL) == 0ULL) &&
+      ((reinterpret_cast<uintptr_t>(r_row) & 15ULL) == 0ULL);
+  const int H4 = vec4_ok ? (H & ~3) : 0;
   float ss = 0.0f;
 
   // Pass 1: fused conv(side=1) + res_f32 += acc + sum-of-squares (float4 vectorized)
   for (int c = tid * 4; c < H4; c += 256 * 4) {
-    const int g = c >> 4;
+    const int g_raw = c >> 4;
+    const int g = (g_raw < n_groups) ? g_raw : (n_groups - 1);
     const float d0 = d_row[g];
     const float4 xv = *reinterpret_cast<const float4*>(x + row_off + c);
     const float4 b0 = *reinterpret_cast<const float4*>(b_side + c);
@@ -484,7 +496,8 @@ __global__ void __launch_bounds__(256) df2_conv_s1_res_rmsnorm_f16_kernel(
     ss = fmaf(rv.w, rv.w, ss);
   }
   for (int c = H4 + tid; c < H; c += 256) {
-    const int g = c >> 4;
+    const int g_raw = c >> 4;
+    const int g = (g_raw < n_groups) ? g_raw : (n_groups - 1);
     float acc = (b_side[c] + d_row[g]) * x[row_off + c];
     if (b > 0) {
       acc = fmaf(b_side[H + c] + d_row[n_groups + g], x[prev_off + c], acc);
@@ -500,7 +513,10 @@ __global__ void __launch_bounds__(256) df2_conv_s1_res_rmsnorm_f16_kernel(
   __syncthreads();
   float tot = (tid < 8) ? s_red[tid] : 0.0f;
   if (tid < 32) tot = df2_draft_fuse_detail::warp_sum32_fused(tot);
-  if (tid == 0) s_red[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+  if (tid == 0) {
+    const float raw = tot / static_cast<float>(H) + eps;
+    s_red[0] = isfinite(raw) ? rsqrtf(fmaxf(raw, 1.0e-12f)) : 0.0f;
+  }
   __syncthreads();
   const float inv = s_red[0];
 
@@ -575,8 +591,10 @@ __global__ void __launch_bounds__(BN_WAVES * 32) df2_gemm_wmma_q4k_m16_direct_a_
       const uint8_t* tile = w_base + static_cast<size_t>(kb) * 2304ULL;
       const uint32_t dm_u32 = reinterpret_cast<const uint32_t*>(tile)[lane16];
       const __half2 dm = *reinterpret_cast<const __half2*>(&dm_u32);
-      const float d = __half2float(__low2half(dm));
-      const float dmin = __half2float(__high2half(dm));
+      const float d_raw = __half2float(__low2half(dm));
+      const float dmin_raw = __half2float(__high2half(dm));
+      const float d = isfinite(d_raw) ? d_raw : 0.0f;
+      const float dmin = isfinite(dmin_raw) ? dmin_raw : 0.0f;
       const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tile + 64);
       uint32_t sc_u32[3] = {sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]};
       const uint8_t* sc_ptr = reinterpret_cast<const uint8_t*>(sc_u32);
@@ -608,8 +626,10 @@ __global__ void __launch_bounds__(BN_WAVES * 32) df2_gemm_wmma_q4k_m16_direct_a_
     } else {
       const uint8_t* blk = w_base + static_cast<size_t>(kb) * 144ULL;
       const __half2 dm = *reinterpret_cast<const __half2*>(blk);
-      const float d = __half2float(__low2half(dm));
-      const float dmin = __half2float(__high2half(dm));
+      const float d_raw = __half2float(__low2half(dm));
+      const float dmin_raw = __half2float(__high2half(dm));
+      const float d = isfinite(d_raw) ? d_raw : 0.0f;
+      const float dmin = isfinite(dmin_raw) ? dmin_raw : 0.0f;
       const uint8_t* sc_ptr = blk + 4;
       const uint8_t* qs = blk + 16;
 
@@ -645,7 +665,7 @@ __global__ void __launch_bounds__(BN_WAVES * 32) df2_gemm_wmma_q4k_m16_direct_a_
       const int gm = vg * 2 + is_hi;
       if (gm < M) {
         float v = acc[vg] * output_mult;
-        if (softcap > 0.0f) {
+        if (isfinite(softcap) && softcap > 0.0f) {
           v = softcap * tanhf(v / softcap);
         }
         Y[static_cast<size_t>(gm) * N + n_row] = v;
@@ -688,6 +708,14 @@ __global__ void __launch_bounds__(32) df2_selector_walk_w32_vec8_kernel(
   }
 
   for (int slot = 0; slot < M_slots; ++slot) {
+    if (pred < 0) {
+      if (lane == 0) {
+        for (int s = slot; s < M_slots; ++s) {
+          out_draft_toks[s + 1] = top16_idx[s * 16 + 0];
+        }
+      }
+      break;
+    }
     int best_k = 0;
     float best_s = -INFINITY;
 
@@ -725,7 +753,7 @@ __global__ void __launch_bounds__(32) df2_selector_walk_w32_vec8_kernel(
           acc = df2_draft_fuse_detail::warp_sum32_fused(acc);
           score = top16_val[slot * 16 + k] + acc;
         }
-        if (lane == 0 && (k == 0 || score > best_s)) {
+        if (lane == 0 && isfinite(score) && (k == 0 || !isfinite(best_s) || score > best_s)) {
           best_s = score;
           best_k = k;
         }
@@ -746,7 +774,7 @@ __global__ void __launch_bounds__(32) df2_selector_walk_w32_vec8_kernel(
           acc = df2_draft_fuse_detail::warp_sum32_fused(acc);
           score = top16_val[slot * 16 + k] + acc;
         }
-        if (lane == 0 && (k == 0 || score > best_s)) {
+        if (lane == 0 && isfinite(score) && (k == 0 || !isfinite(best_s) || score > best_s)) {
           best_s = score;
           best_k = k;
         }
@@ -766,17 +794,19 @@ __global__ void __launch_bounds__(32) df2_selector_walk_w32_vec8_kernel(
 inline void launch_df2_conv_s0_vec4_f16(
     const float* d_x_f32, const float* d_dyn_f32, const float* d_base_f32,
     uint16_t* d_out_f16, int M, int H, hipStream_t stream) {
+  if (M <= 0 || H <= 0 || !d_x_f32 || !d_dyn_f32 || !d_base_f32 || !d_out_f16) return;
   const int n_vec4 = (H + 3) / 4;
   dim3 grid((n_vec4 + 255) / 256, M);
   df2_conv_s0_vec4_f16_kernel<<<grid, 256, 0, stream>>>(
       d_x_f32, d_dyn_f32, d_base_f32, d_out_f16, M, H);
 }
 
-void launch_df2_conv_s1_res_rmsnorm_f16(
+inline void launch_df2_conv_s1_res_rmsnorm_f16(
     const float* d_x_f32, const float* d_dyn_f32, const float* d_base_f32,
     float* d_res_f32, const float* d_w_next,
     float* d_out_f32, uint16_t* d_out_f16,
     int M, int H, float eps, hipStream_t stream) {
+  if (M <= 0 || H < 16 || !d_x_f32 || !d_dyn_f32 || !d_base_f32 || !d_res_f32) return;
   df2_conv_s1_res_rmsnorm_f16_kernel<<<M, 256, 0, stream>>>(
       d_x_f32, d_dyn_f32, d_base_f32, d_res_f32, d_w_next, d_out_f32, d_out_f16, M, H, eps);
 }
@@ -785,6 +815,7 @@ inline void launch_df2_gemm_wmma_q4k_m16_direct_a(
     const uint8_t* d_w_q4k, const uint16_t* d_x_f16, float* d_y_f32,
     int M, int N, int K, float output_mult, float softcap,
     hipStream_t stream, bool repacked16) {
+  if (M <= 0 || M > 16 || N <= 0 || K < 256 || (K & 255) != 0 || !d_w_q4k || !d_x_f16 || !d_y_f32) return;
   const dim3 grid((N + 63) / 64);
   if (repacked16) {
     df2_gemm_wmma_q4k_m16_direct_a_kernel<true, 4><<<grid, 128, 0, stream>>>(
@@ -802,6 +833,7 @@ inline void launch_df2_selector_walk_w32_vec8(
     int M_slots, int rank, int use_selector,
     int32_t* d_out_draft_toks, const int32_t* d_anchor_ptr,
     hipStream_t stream) {
+  if (M_slots <= 0 || !d_top16_val || !d_top16_idx || !d_out_draft_toks) return;
   df2_selector_walk_w32_vec8_kernel<<<1, 32, 0, stream>>>(
       d_top16_val, d_top16_idx, d_gate_f32, d_pred_cb_bf16, d_succ_cb_bf16,
       anchor_tok, M_slots, rank, use_selector, d_out_draft_toks, d_anchor_ptr);

@@ -1541,7 +1541,6 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->row_bytes = row_bytes;
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
-    impl_->max_inflight = max_inflight;
     impl_->shared = io_thread;
     impl_->ram_prefetch_ahead = ple_prefetch_overlap_on() ? ple_prefetch_lookahead() : 0;
     if (impl_->tickets.capacity() < 64) impl_->tickets.reserve(64);
@@ -1792,6 +1791,8 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->delayed.reserve(max_inflight);
     impl_->inflight.assign(max_inflight, Job{});
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
+    // Set once every slot is free: close() drains until max_inflight slots are back, so a failure above sees 0.
+    impl_->max_inflight = max_inflight;
 #if defined(__linux__)
     if (impl_->compact_streamed && max_inflight >= 8 && !impl_->subpage_align &&
         env_flag_eq1("STRATA_PLE_DENSE_READ")) {

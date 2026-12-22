@@ -215,11 +215,19 @@ class RadixPrefixCache {
 
       if (child_id == kInvalidNode) {
         const size_t new_pages = usable_pages - page_pos;
+        // Wave s11p55 P0: pin `curr` out of evictable LRU while freeing capacity/nodes
+        // so `curr` cannot be evicted and re-allocated as `new_id` (self-cycle corruption).
+        const bool curr_was_in_lru = (curr != 0U && nodes_[curr].in_lru);
+        if (curr_was_in_lru) {
+          lru_remove(curr);
+        }
         if (!ensure_page_capacity(new_pages, res)) {
+          if (curr_was_in_lru) sync_lru_membership(curr);
           return res;
         }
         const NodeId new_id = allocate_node(res);
         if (new_id == kInvalidNode) {
+          if (curr_was_in_lru) sync_lru_membership(curr);
           return res;
         }
 
@@ -232,7 +240,7 @@ class RadixPrefixCache {
         n.ref_count = 0U;
         n.last_access_tick = ++tick_;
 
-        // Parent is no longer a leaf; remove it from evictable LRU list.
+        // Parent is no longer a leaf; ensure it stays out of evictable LRU list.
         lru_remove(curr);
         nodes_[curr].children[key].push_back(new_id);
         used_pages_ += new_pages;

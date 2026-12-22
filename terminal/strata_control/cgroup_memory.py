@@ -40,7 +40,7 @@ def _number(path: str, v1: bool = False) -> int | None:
             text = stream.read().strip()
     except OSError:
         return None
-    if not text.isdigit():
+    if not text.isascii() or not text.isdigit():
         return None
     value = int(text)
     if v1 and value >= 1 << 62:
@@ -104,7 +104,7 @@ def clean_file_cache(stat_text: str, usage: int, v1: bool = False) -> int:
         name = next((k for k, v in keys.items() if v == key), None)
         if name is None:
             continue
-        ok = value.isdigit()
+        ok = value.isascii() and value.isdigit()
         if name == "inactive":
             if not ok or "inactive" in seen:
                 return 0

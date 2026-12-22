@@ -93,6 +93,9 @@ public:
             return false;
         }
         bool saw_header = false;
+        std::string loaded_arch;
+        std::string loaded_version;
+        std::vector<Row> loaded_rows;
         std::string line;
         size_t line_number = 0;
         while (std::getline(input, line)) {
@@ -115,8 +118,8 @@ public:
                     err = "rocBLAS version mismatch: file=" + version + " runtime=" + expected_version;
                     return false;
                 }
-                arch_ = std::move(arch);
-                version_ = std::move(version);
+                loaded_arch = std::move(arch);
+                loaded_version = std::move(version);
                 saw_header = true;
                 continue;
             }
@@ -138,19 +141,22 @@ public:
                 parsed.tuned = true;
                 parsed.solution = static_cast<int>(value);
             }
-            for (const auto& existing : rows_) {
+            for (const auto& existing : loaded_rows) {
                 if (existing.n == parsed.n && existing.k == parsed.k && existing.ldy == parsed.ldy &&
                     existing.t_bucket == parsed.t_bucket) {
                     err = "duplicate rocBLAS tuning key at line " + std::to_string(line_number);
                     return false;
                 }
             }
-            rows_.push_back(parsed);
+            loaded_rows.push_back(parsed);
         }
         if (!saw_header) {
             err = "rocBLAS tuning file has no header";
             return false;
         }
+        arch_ = std::move(loaded_arch);
+        version_ = std::move(loaded_version);
+        rows_ = std::move(loaded_rows);
         return true;
     }
 

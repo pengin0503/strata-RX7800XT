@@ -77,12 +77,21 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa_decode_attn RDNA3/RDNA4 path r
 
 #include "qsa_decode_attn_kernels.cuh"
 
-#if !defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
+int attn_v3_env() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_ATTN_V3");
+        return (v && v[0] != '\0') ? (v[0] == '0' ? 0 : 1) : -1;
+    }();
+    return env;
+}
 bool attn_v3_on() {
-    static std::atomic<int> per_dev[64]{};   // by device ordinal: 0 unknown, 1 yes, -1 no
-    const char* v_env = std::getenv("STRATA_ATTN_V3");
-    const int env = v_env ? (v_env[0] == '0' ? 0 : 1) : -1;
+    const int env = attn_v3_env();
     if (env >= 0) return env == 1;
+#if defined(__HIPCC__)
+    return false;   // opt-in via STRATA_ATTN_V3=1 on Wave32 HIP (v0.2.37 #9519)
+#else
+    static std::atomic<int> per_dev[64]{};   // by device ordinal: 0 unknown, 1 yes, -1 no
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     int st = per_dev[dev].load(std::memory_order_acquire);
@@ -95,6 +104,7 @@ bool attn_v3_on() {
         per_dev[dev].store(st, std::memory_order_release);
     }
     return st > 0;
+#endif
 }
 #endif
 
@@ -681,6 +691,14 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                      use_query_swizzle, (long long) n_q, (long long) cap, kv_mode, lane_cell);
     }
 #endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (kernel < 0 && kv_mode == 1 && attn_v3_env() == 1) {
+        attn_chunk_q8_v3_kernel<<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, L.scale,
+            L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride);
+        return;
+    }
+#endif
     if (lane_cell) {
         dispatch_kv_mode<false>(kv_mode, [&](auto m_tag) {
             constexpr int M = decltype(m_tag)::value;
@@ -711,7 +729,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         return;
     }
 #endif
-#if !defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
     if (kernel < 0 && kv_mode == 1 && attn_v3_on()) {
         attn_chunk_q8_v3_kernel<<<grid, THREADS, 0, st>>>(
             q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, L.scale,
@@ -1020,7 +1038,7 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const dim3 grid((unsigned) L.n_chunks, (unsigned) s.n_head_kv);
     const bool nt_kv = attn_nt_kv_stream(kv_mode, 1, cap, s);
     cudaStream_t st = (cudaStream_t) stream;
-#if !defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
     if (kv_mode == 1 && attn_v3_on()) {
         attn_chunk_q8_v3_kernel<<<grid, THREADS, 0, st>>>(
             q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, L.scale,

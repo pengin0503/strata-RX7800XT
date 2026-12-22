@@ -223,7 +223,7 @@ def resolve_vision_budget(
         raise ValueError(f"Unsupported vision mode: {vision_mode!r}")
 
     if asked_tokens is not None:
-        if asked_tokens <= 0:
+        if isinstance(asked_tokens, bool) or not isinstance(asked_tokens, (int, float)) or not math.isfinite(asked_tokens) or asked_tokens <= 0:
             raise ValueError("asked_tokens must be positive when provided.")
         cpu_max, cpu_min = VISION_DETAIL_TIERS["low"]["cpu"]
         return {
@@ -361,10 +361,10 @@ def resolve_dynamic_cli_flags(
                     mm = os.path.abspath(os.path.join(str(cfg.get("cwd") or "."), mm))
                 args.extend(("--vision-mmproj", mm))
             mt = vision.get("max_tokens")
-            if isinstance(mt, int) and mt > 0 and "--vision-max-tokens" not in present:
+            if isinstance(mt, int) and not isinstance(mt, bool) and mt > 0 and "--vision-max-tokens" not in present:
                 args.extend(("--vision-max-tokens", str(mt)))
             mn = vision.get("min_tokens")
-            if isinstance(mn, int) and mn > 0 and "--vision-min-tokens" not in present:
+            if isinstance(mn, int) and not isinstance(mn, bool) and mn > 0 and "--vision-min-tokens" not in present:
                 args.extend(("--vision-min-tokens", str(mn)))
     elif vision is None:
         mode, reserve_mib = "none", 0
@@ -404,8 +404,10 @@ def resolve_dynamic_cli_flags(
 
 def estimate_vision_loan_mib(max_tokens: int, batch_size: int = 1) -> float:
     """Estimate transient GPU VRAM required by the in-engine vision encoder."""
-    toks = max(256, int(max_tokens or 1024))
-    n_imgs = max(1, int(batch_size))
+    toks_raw = int(max_tokens) if _is_finite_number(max_tokens) and max_tokens > 0 else 1024
+    imgs_raw = int(batch_size) if _is_finite_number(batch_size) else 1
+    toks = max(256, toks_raw)
+    n_imgs = max(1, imgs_raw)
     scratch = (toks / 1024.0) * VISION_LOAN_SCRATCH_MIB_PER_1K_TOKENS + (n_imgs - 1) * 32.0
     return round(VISION_LOAN_BASE_MIB + scratch, 2)
 
@@ -443,11 +445,11 @@ def evaluate_vram_loan(
 
     canonical = normalize_os_profile(os_profile)
     safe_cap = OS_VRAM_CAPS_MIB[canonical]
-    margin_int = int(margin_mib)
-    usable_ceiling = safe_cap - margin_int
+    margin_int = max(0, int(margin_mib))
+    usable_ceiling = max(0, safe_cap - margin_int)
     resident = float(resident_vram_mib)
     requested = float(requested_loan_mib)
-    borrowable = float(borrowable_tail_mib)
+    borrowable = min(float(borrowable_tail_mib), resident)
 
     headroom = float(usable_ceiling) - resident
     if headroom < 0.0:
@@ -493,7 +495,7 @@ def format_svm1_manifest(handles: Sequence[str]) -> bytes:
     if not handles:
         raise ValueError("SVM1 manifest requires at least one media handle.")
     for h in handles:
-        if not h or _BAD_WIRE_CHARS_RE.search(h):
+        if not isinstance(h, str) or not h or not h.isascii() or _BAD_WIRE_CHARS_RE.search(h):
             raise ValueError(f"Invalid SVM1 media handle: {h!r}")
     return ("SVM1\n" + "\n".join(handles) + "\n").encode("ascii")
 
@@ -1126,6 +1128,7 @@ class DynamicVisionController:
                 self._rollback_cache_keys(added_keys)
                 raise
             except ValueError as e:
+                self._rollback_cache_keys(added_keys)
                 msg = str(e)
                 if any(tok in msg for tok in CPU_FALLBACK_TRIGGERS):
                     self._activate_cpu_fallback(msg)

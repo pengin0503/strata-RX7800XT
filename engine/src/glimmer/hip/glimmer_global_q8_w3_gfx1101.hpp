@@ -80,7 +80,7 @@ static_assert(kKvFp8Enabled == 0, "STRATA_KV_FP8 must remain 0");
 inline bool is_global_q8_w3_enabled() {
   const char* env = std::getenv("STRATA_GLIMMER_GLOBAL_Q8_W3");
   if (env == nullptr || env[0] == '\0') return false;
-  return env[0] == '1';
+  return std::strcmp(env, "1") == 0;
 }
 
 // --- Pre-Allocated Workspace Sizing Helpers (zero hipMalloc) ----------------
@@ -604,27 +604,11 @@ inline void global_q8_splitk_sim(
 inline constexpr float kQ8Log2E = 1.44269504088896340736f;
 
 __device__ __forceinline__ float w3_warp_sum32(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-  float peer = 0.0f;
-  uint32_t bcast = 0u;
-  asm volatile(
-      "v_add_f32_dpp %0, %0, %0 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
-      "v_add_f32_dpp %0, %0, %0 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
-      "v_add_f32_dpp %0, %0, %0 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
-      "v_add_f32_dpp %0, %0, %0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
-      "v_permlanex16_b32 %1, %0, -1, -1\n\t"
-      "v_add_f32 %0, %0, %1\n\t"
-      "v_readlane_b32 %2, %0, 15\n\t"
-      "v_mov_b32 %0, %2\n\t"
-      : "+v"(v), "=&v"(peer), "=&s"(bcast));
-  return v;
-#else
 #pragma unroll
   for (int offset = 16; offset >= 1; offset >>= 1) {
     v += __shfl_xor(v, offset, 32);
   }
   return v;
-#endif
 }
 
 // Loads 16 B (4 x uint32_t) safely from Q8_0 quant payload (ptr = head + 8 + c*16).
@@ -656,10 +640,12 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_adaptive_vec4_kernel(
   const int kvh = qh >> 4;       // 32Q / 2KV = GQA-16
   const int grp = lane >> 3;     // 0..3 (32 elems per Q8_0 sub-block)
 
+  if (kv_cap <= 0) return;
   int pos = d_pos_ptr ? *d_pos_ptr : start_pos;
   if (pos >= kv_cap) pos = kv_cap - 1;
-  const int total_len = (pos >= 0) ? (pos + 1) : 0;
-  const int chunk = (total_len + kSplits - 1) / kSplits;
+  const int64_t total_len64 = (pos >= 0) ? (static_cast<int64_t>(pos) + 1LL) : 0LL;
+  const int total_len = static_cast<int>(total_len64);
+  const int chunk = static_cast<int>((total_len64 + static_cast<int64_t>(kSplits) - 1LL) / static_cast<int64_t>(kSplits));
   const int k_start = split * chunk;
   const int k_end = (k_start + chunk < total_len) ? (k_start + chunk) : total_len;
 
@@ -684,10 +670,7 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_adaptive_vec4_kernel(
   const float q2 = Q[q_off + 2] * kQ8AttnScale;
   const float q3 = Q[q_off + 3] * kQ8AttnScale;
 
-  // Each group of 4 consecutive lanes maps to one 16 B uint4 chunk (8 x uint4 = 128 B exact).
-  const int vec_idx = lane >> 2;  // 0..7
-  const int sub_w = lane & 3;     // 0..3 within uint4
-
+  // Direct coalesced 128 B cache-line load: lane l reads bytes [8 + l*4 .. 8 + l*4 + 3] (zero divergent __shfl).
   float m_max = -1e30f;
   float l_sum = 0.0f;
   float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
@@ -695,19 +678,9 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_adaptive_vec4_kernel(
   for (int kp = k_start; kp < k_end; ++kp) {
     const size_t head_off = (static_cast<size_t>(kp) * 2ULL + static_cast<size_t>(kvh)) * 136ULL;
     const uint8_t* k_ptr = k_cache_q8 + head_off;
-    const float dk = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(k_ptr)[grp]));
-
-    // 128-bit coalesced Q8_0 K load (leader lane fetches 16 B and broadcasts via __shfl).
-    uint4 k16 = make_uint4(0U, 0U, 0U, 0U);
-    if (sub_w == 0) {
-      k16 = load_q8_16b(k_ptr + 8 + vec_idx * 16);
-    }
-    // Broadcast from vec_idx*4 lane so all 4 lanes in the 16B group receive their exact word.
-    const int src_lane = vec_idx << 2;
-    const uint32_t kw = (sub_w == 0) ? __shfl(k16.x, src_lane, 32) :
-                        (sub_w == 1) ? __shfl(k16.y, src_lane, 32) :
-                        (sub_w == 2) ? __shfl(k16.z, src_lane, 32) :
-                                       __shfl(k16.w, src_lane, 32);
+    const float dk_raw = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(k_ptr)[grp]));
+    const float dk = isfinite(dk_raw) ? dk_raw : 0.0f;
+    const uint32_t kw = *reinterpret_cast<const uint32_t*>(k_ptr + 8 + lane * 4);
 
     const float k0 = static_cast<float>(static_cast<int8_t>(kw & 0xFFU));
     const float k1 = static_cast<float>(static_cast<int8_t>((kw >> 8) & 0xFFU));
@@ -716,31 +689,30 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_adaptive_vec4_kernel(
     float dot = dk * (q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
     dot = w3_warp_sum32(dot);
 
-    const float new_max = fmaxf(m_max, dot);
-    const float alpha = exp2f((m_max - new_max) * kQ8Log2E);
-    const float p = exp2f((dot - new_max) * kQ8Log2E);
-    l_sum = l_sum * alpha + p;
-    o0 *= alpha;
-    o1 *= alpha;
-    o2 *= alpha;
-    o3 *= alpha;
-    m_max = new_max;
+    if (isfinite(dot)) {
+      const float new_max = (l_sum == 0.0f) ? dot : fmaxf(m_max, dot);
+      const float a_exp = (m_max - new_max) * kQ8Log2E;
+      const float p_exp = (dot - new_max) * kQ8Log2E;
+      const float alpha = (l_sum == 0.0f || !isfinite(a_exp) || a_exp < -126.9f) ? 0.0f : exp2f(a_exp);
+      const float p = (!isfinite(p_exp) || p_exp < -126.9f) ? 0.0f : exp2f(p_exp);
+      l_sum = l_sum * alpha + p;
+      o0 *= alpha;
+      o1 *= alpha;
+      o2 *= alpha;
+      o3 *= alpha;
+      m_max = new_max;
 
-    const uint8_t* v_ptr = v_cache_q8 + head_off;
-    const float p_dv = p * __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(v_ptr)[grp]));
-    uint4 v16 = make_uint4(0U, 0U, 0U, 0U);
-    if (sub_w == 0) {
-      v16 = load_q8_16b(v_ptr + 8 + vec_idx * 16);
+      const uint8_t* v_ptr = v_cache_q8 + head_off;
+      const float dv_raw = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(v_ptr)[grp]));
+      const float dv = isfinite(dv_raw) ? dv_raw : 0.0f;
+      const float p_dv = p * dv;
+      const uint32_t vw = *reinterpret_cast<const uint32_t*>(v_ptr + 8 + lane * 4);
+
+      o0 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>(vw & 0xFFU)), o0);
+      o1 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((vw >> 8) & 0xFFU)), o1);
+      o2 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((vw >> 16) & 0xFFU)), o2);
+      o3 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((vw >> 24) & 0xFFU)), o3);
     }
-    const uint32_t vw = (sub_w == 0) ? __shfl(v16.x, src_lane, 32) :
-                        (sub_w == 1) ? __shfl(v16.y, src_lane, 32) :
-                        (sub_w == 2) ? __shfl(v16.z, src_lane, 32) :
-                                       __shfl(v16.w, src_lane, 32);
-
-    o0 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>(vw & 0xFFU)), o0);
-    o1 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((vw >> 8) & 0xFFU)), o1);
-    o2 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((vw >> 16) & 0xFFU)), o2);
-    o3 = fmaf(p_dv, static_cast<float>(static_cast<int8_t>((vw >> 24) & 0xFFU)), o3);
   }
 
   if (lane == 0) {
@@ -764,7 +736,7 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_reduce_w3_kernel(
   const int qh = blockIdx.x;    // 0..31
   const int lane = threadIdx.x; // 0..31
 
-  float global_max = -1e30f;
+  float global_max = -INFINITY;
 #pragma unroll
   for (int s = 0; s < kSplits; ++s) {
     const size_t ml_idx = static_cast<size_t>(s) * 32ULL + static_cast<size_t>(qh);
@@ -780,7 +752,7 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_reduce_w3_kernel(
     const size_t ml_idx = static_cast<size_t>(s) * 32ULL + static_cast<size_t>(qh);
     const float l = part_l[ml_idx];
     if (!(l > 0.0f) || !std::isfinite(part_m[ml_idx])) continue;
-    const float w = exp2f((part_m[ml_idx] - global_max) * kQ8Log2E);
+    const float w_exp = (part_m[ml_idx] - global_max) * kQ8Log2E; const float w = (isfinite(w_exp) && w_exp > -126.9f) ? exp2f(w_exp) : 0.0f;
     global_l += l * w;
     const size_t po_off = ml_idx * 128ULL + static_cast<size_t>(lane * 4);
     o0 = fmaf(part_o[po_off + 0], w, o0);
@@ -795,8 +767,9 @@ __global__ void __launch_bounds__(32) gqa16_global_q8_reduce_w3_kernel(
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const float g = Gate[q_off + j];
-    const float sig = 1.0f / (1.0f + expf(-g));
-    const float y = vals[j] * sig;
+    const float sig = (g < -88.0f) ? 0.0f : ((g > 88.0f) ? 1.0f : (1.0f / (1.0f + exp2f(-g * kQ8Log2E))));
+    const float y_raw = vals[j] * sig;
+    const float y = isfinite(y_raw) ? y_raw : 0.0f;
     if (out_f32) out_f32[q_off + j] = y;
     if (out_f16) out_f16[q_off + j] = __half_as_ushort(__float2half(y));
   }
@@ -831,8 +804,12 @@ inline bool launch_gqa16_global_q8_adaptive_w3(
     float* d_out_f32, uint16_t* d_out_f16,
     int start_pos, int kv_cap, hipStream_t stream,
     const int32_t* d_pos_ptr) {
-  if (!d_splitk_ws) return false;
-  const int ctx_len = (start_pos >= 0) ? (start_pos + 1) : 0;
+  if (!d_splitk_ws || !d_q || !d_gate || !d_k_cache_q8 || !d_v_cache_q8 ||
+      (!d_out_f32 && !d_out_f16) || kv_cap <= 0) {
+    return false;
+  }
+  const int clamped_pos = (start_pos >= kv_cap) ? (kv_cap - 1) : start_pos;
+  const int ctx_len = d_pos_ptr ? kv_cap : ((clamped_pos >= 0) ? (clamped_pos + 1) : 0);
   const int sk = adaptive_global_q8_splitk(ctx_len, max_ws_splits);
   if (sk == 16) {
     launch_gqa16_global_q8_splitk_impl<16>(

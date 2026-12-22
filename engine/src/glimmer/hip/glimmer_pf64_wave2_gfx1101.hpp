@@ -147,6 +147,18 @@ inline int pf64_w2_bn() {
 
 namespace detail {
 
+template <bool NT>
+__device__ __forceinline__ uint16_t iq3_ld_u16(const uint16_t* p) {
+  if constexpr (NT) return __builtin_nontemporal_load(p);
+  else return *p;
+}
+
+template <bool NT>
+__device__ __forceinline__ uint32_t iq3_ld_u32(const uint32_t* p) {
+  if constexpr (NT) return __builtin_nontemporal_load(p);
+  else return *p;
+}
+
 using half16_t = _Float16 __attribute__((ext_vector_type(16)));
 using float8_t = float __attribute__((ext_vector_type(8)));
 
@@ -304,7 +316,7 @@ __device__ __forceinline__ void maybe_sync() {
 // ----------------------------------------------------------------------------
 // 1. Single REPACK16 PF64 Wave-2 WMMA IQ3_XXS GEMM (BM=64, BN={16,32,64}, BK=32)
 // ----------------------------------------------------------------------------
-template <int BN, bool SKEW = true, bool WAVE_COPY = false>
+template <int BN, bool SKEW = true, bool WAVE_COPY = false, bool NT_STAGGER = false>
 __global__ void __launch_bounds__(threads_for_bn(BN), (BN == 64 ? 2 : (BN == 32 ? 3 : 4)))
 gemm_wmma_iq3xxs_pf64_w2_kernel(
     const uint8_t* __restrict__ W,
@@ -334,7 +346,7 @@ gemm_wmma_iq3xxs_pf64_w2_kernel(
   const int m_base = blockIdx.y * kBM;
   const int nb = K >> 8;
   const int n_ib = nb << 3;
-  const uint8_t* w_grp = (n_row < N) ? (W + static_cast<size_t>(grp) * nb * kIq3Tile16Bytes) : nullptr;
+  const uint8_t* w_grp = (grp * 16 < N) ? (W + static_cast<size_t>(grp) * nb * kIq3Tile16Bytes) : nullptr;
 
   detail::float8_t acc[4] = {
       {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},
@@ -346,15 +358,22 @@ gemm_wmma_iq3xxs_pf64_w2_kernel(
   if (n_ib <= 0) return;
 
   // Prologue: load first BK=32 tile into s_X[0] and first block's d/aux32/q3
-  detail::stage_x_bk32_to_lds<THREADS>(s_X[0], X, m_base, M, K, 0, tid);
+  const int kb_phase = (NT_STAGGER && nb > 0)
+      ? static_cast<int>((static_cast<uint32_t>(blockIdx.x) * 7u) % static_cast<uint32_t>(nb))
+      : 0;
+  const int kb0 = NT_STAGGER ? kb_phase : 0;
+
+  detail::stage_x_bk32_to_lds<THREADS>(s_X[0], X, m_base, M, K, kb0 << 8, tid);
 
   float d_cur = 0.0f;
   uint32_t aux_cur = 0u;
   uint32_t q3_cur = 0u;
   if (w_grp != nullptr) {
-    d_cur = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(w_grp)[lane16]));
-    aux_cur = reinterpret_cast<const uint32_t*>(w_grp + kIq3Tile16AuxOff)[lane16];
-    q3_cur = reinterpret_cast<const uint32_t*>(w_grp + kIq3Tile16Q3Off)[lane];
+    const uint8_t* tile0 = w_grp + static_cast<size_t>(kb0) * kIq3Tile16Bytes;
+    const float d0_raw = __half2float(__ushort_as_half(detail::iq3_ld_u16<NT_STAGGER>(reinterpret_cast<const uint16_t*>(tile0) + lane16)));
+    d_cur = isfinite(d0_raw) ? d0_raw : 0.0f;
+    aux_cur = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tile0 + kIq3Tile16AuxOff) + lane16);
+    q3_cur = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tile0 + kIq3Tile16Q3Off) + lane);
   }
   detail::maybe_sync<BN>();
 
@@ -368,32 +387,36 @@ gemm_wmma_iq3xxs_pf64_w2_kernel(
 
     if (has_next) {
       const int tn = t + 1;
-      detail::prefetch_x_bk32_regs<THREADS, U4_PER_THR>(x_pref, X, m_base, M, K, tn * kBK, tid);
+      const int kb_n_step = tn >> 3;
+      const int kb_n = NT_STAGGER
+          ? ((kb_n_step + kb_phase < nb) ? (kb_n_step + kb_phase) : (kb_n_step + kb_phase - nb))
+          : kb_n_step;
+      const int ib_n = tn & 7;
+      detail::prefetch_x_bk32_regs<THREADS, U4_PER_THR>(x_pref, X, m_base, M, K, ((kb_n << 3) | ib_n) * kBK, tid);
       if (w_grp != nullptr) {
-        const int kb_n = tn >> 3;
-        const int ib_n = tn & 7;
         const uint8_t* tile_n = w_grp + static_cast<size_t>(kb_n) * kIq3Tile16Bytes;
         if (ib_n == 0) {
-          d_next = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(tile_n)[lane16]));
+          const float dn_raw = __half2float(__ushort_as_half(detail::iq3_ld_u16<NT_STAGGER>(reinterpret_cast<const uint16_t*>(tile_n) + lane16)));
+          d_next = isfinite(dn_raw) ? dn_raw : 0.0f;
         }
-        aux_next = reinterpret_cast<const uint32_t*>(tile_n + kIq3Tile16AuxOff)[ib_n * 16 + lane16];
-        q3_next = reinterpret_cast<const uint32_t*>(tile_n + kIq3Tile16Q3Off)[ib_n * 32 + lane];
+        aux_next = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tile_n + kIq3Tile16AuxOff) + ib_n * 16 + lane16);
+        q3_next = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tile_n + kIq3Tile16Q3Off) + ib_n * 32 + lane);
       }
     }
 
     if (w_grp != nullptr) {
       const float db = d_cur * (0.5f + static_cast<float>(aux_cur >> 28)) * 0.5f;
+      const int k0_off = is_hi ? 16 : 0;
+      const int k1_off = is_hi ? 0 : 16;
       const detail::half16_t b_own = detail::dequant_iq3xxs_16_h2_u32(
           q3_cur, aux_cur, db, is_hi, s_grid_h2_4x[copy_idx]);
       const detail::half16_t b_oth = detail::shfl_xor16_half16(b_own);
-      const detail::half16_t b0 = is_hi ? b_oth : b_own;
-      const detail::half16_t b1 = is_hi ? b_own : b_oth;
 #pragma unroll
       for (int mt = 0; mt < 4; ++mt) {
-        const detail::half16_t a0 = detail::load_a_frag_lds(&s_X[buf][mt * 16 + lane16][0]);
-        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
-        const detail::half16_t a1 = detail::load_a_frag_lds(&s_X[buf][mt * 16 + lane16][16]);
-        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+        const detail::half16_t a0 = detail::load_a_frag_lds(&s_X[buf][mt * 16 + lane16][k0_off]);
+        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc[mt]);
+        const detail::half16_t a1 = detail::load_a_frag_lds(&s_X[buf][mt * 16 + lane16][k1_off]);
+        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc[mt]);
       }
     }
 
@@ -426,7 +449,7 @@ gemm_wmma_iq3xxs_pf64_w2_kernel(
 // 2. Fused Pair (W0 + W1, e.g. Q+Gate or LoRA Gate+Up) REPACK16 PF64 Wave-2
 //    Single launch with grid.x = 2 * ceil(N / BN) -> 2x CU occupancy!
 // ----------------------------------------------------------------------------
-template <int BN, bool SKEW = true, bool WAVE_COPY = false>
+template <int BN, bool SKEW = true, bool WAVE_COPY = false, bool NT_STAGGER = false>
 __global__ void __launch_bounds__(threads_for_bn(BN), (BN == 64 ? 2 : (BN == 32 ? 3 : 4)))
 gemm_wmma_iq3xxs_pair_pf64_w2_kernel(
     const uint8_t* __restrict__ W0,
@@ -464,7 +487,7 @@ gemm_wmma_iq3xxs_pair_pf64_w2_kernel(
   const int m_base = blockIdx.y * kBM;
   const int nb = K >> 8;
   const int n_ib = nb << 3;
-  const uint8_t* w_grp = (n_row < N) ? (W + static_cast<size_t>(grp) * nb * kIq3Tile16Bytes) : nullptr;
+  const uint8_t* w_grp = (grp * 16 < N) ? (W + static_cast<size_t>(grp) * nb * kIq3Tile16Bytes) : nullptr;
 
   detail::float8_t acc[4] = {
       {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},
@@ -475,15 +498,22 @@ gemm_wmma_iq3xxs_pair_pf64_w2_kernel(
 
   if (n_ib <= 0) return;
 
-  detail::stage_x_bk32_to_lds<THREADS>(s_X[0], X, m_base, M, K, 0, tid);
+  const int kb_phase = (NT_STAGGER && nb > 0)
+      ? static_cast<int>((static_cast<uint32_t>(blockIdx.x) * 7u) % static_cast<uint32_t>(nb))
+      : 0;
+  const int kb0 = NT_STAGGER ? kb_phase : 0;
+
+  detail::stage_x_bk32_to_lds<THREADS>(s_X[0], X, m_base, M, K, kb0 << 8, tid);
 
   float d_cur = 0.0f;
   uint32_t aux_cur = 0u;
   uint32_t q3_cur = 0u;
   if (w_grp != nullptr) {
-    d_cur = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(w_grp)[lane16]));
-    aux_cur = reinterpret_cast<const uint32_t*>(w_grp + kIq3Tile16AuxOff)[lane16];
-    q3_cur = reinterpret_cast<const uint32_t*>(w_grp + kIq3Tile16Q3Off)[lane];
+    const uint8_t* tile0 = w_grp + static_cast<size_t>(kb0) * kIq3Tile16Bytes;
+    const float d0_raw = __half2float(__ushort_as_half(detail::iq3_ld_u16<NT_STAGGER>(reinterpret_cast<const uint16_t*>(tile0) + lane16)));
+    d_cur = isfinite(d0_raw) ? d0_raw : 0.0f;
+    aux_cur = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tile0 + kIq3Tile16AuxOff) + lane16);
+    q3_cur = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tile0 + kIq3Tile16Q3Off) + lane);
   }
   detail::maybe_sync<BN>();
 
@@ -497,32 +527,36 @@ gemm_wmma_iq3xxs_pair_pf64_w2_kernel(
 
     if (has_next) {
       const int tn = t + 1;
-      detail::prefetch_x_bk32_regs<THREADS, U4_PER_THR>(x_pref, X, m_base, M, K, tn * kBK, tid);
+      const int kb_n_step = tn >> 3;
+      const int kb_n = NT_STAGGER
+          ? ((kb_n_step + kb_phase < nb) ? (kb_n_step + kb_phase) : (kb_n_step + kb_phase - nb))
+          : kb_n_step;
+      const int ib_n = tn & 7;
+      detail::prefetch_x_bk32_regs<THREADS, U4_PER_THR>(x_pref, X, m_base, M, K, ((kb_n << 3) | ib_n) * kBK, tid);
       if (w_grp != nullptr) {
-        const int kb_n = tn >> 3;
-        const int ib_n = tn & 7;
         const uint8_t* tile_n = w_grp + static_cast<size_t>(kb_n) * kIq3Tile16Bytes;
         if (ib_n == 0) {
-          d_next = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(tile_n)[lane16]));
+          const float dn_raw = __half2float(__ushort_as_half(detail::iq3_ld_u16<NT_STAGGER>(reinterpret_cast<const uint16_t*>(tile_n) + lane16)));
+          d_next = isfinite(dn_raw) ? dn_raw : 0.0f;
         }
-        aux_next = reinterpret_cast<const uint32_t*>(tile_n + kIq3Tile16AuxOff)[ib_n * 16 + lane16];
-        q3_next = reinterpret_cast<const uint32_t*>(tile_n + kIq3Tile16Q3Off)[ib_n * 32 + lane];
+        aux_next = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tile_n + kIq3Tile16AuxOff) + ib_n * 16 + lane16);
+        q3_next = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tile_n + kIq3Tile16Q3Off) + ib_n * 32 + lane);
       }
     }
 
     if (w_grp != nullptr) {
       const float db = d_cur * (0.5f + static_cast<float>(aux_cur >> 28)) * 0.5f;
+      const int k0_off = is_hi ? 16 : 0;
+      const int k1_off = is_hi ? 0 : 16;
       const detail::half16_t b_own = detail::dequant_iq3xxs_16_h2_u32(
           q3_cur, aux_cur, db, is_hi, s_grid_h2_4x[copy_idx]);
       const detail::half16_t b_oth = detail::shfl_xor16_half16(b_own);
-      const detail::half16_t b0 = is_hi ? b_oth : b_own;
-      const detail::half16_t b1 = is_hi ? b_own : b_oth;
 #pragma unroll
       for (int mt = 0; mt < 4; ++mt) {
-        const detail::half16_t a0 = detail::load_a_frag_lds(&s_X[buf][mt * 16 + lane16][0]);
-        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
-        const detail::half16_t a1 = detail::load_a_frag_lds(&s_X[buf][mt * 16 + lane16][16]);
-        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+        const detail::half16_t a0 = detail::load_a_frag_lds(&s_X[buf][mt * 16 + lane16][k0_off]);
+        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc[mt]);
+        const detail::half16_t a1 = detail::load_a_frag_lds(&s_X[buf][mt * 16 + lane16][k1_off]);
+        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc[mt]);
       }
     }
 
@@ -554,7 +588,7 @@ gemm_wmma_iq3xxs_pair_pf64_w2_kernel(
 // ----------------------------------------------------------------------------
 // 3. Fused Gate+Up+SiLU REPACK16 PF64 Wave-2 WMMA IQ3_XXS Kernel
 // ----------------------------------------------------------------------------
-template <int BN, bool SKEW = true, bool WAVE_COPY = false>
+template <int BN, bool SKEW = true, bool WAVE_COPY = false, bool NT_STAGGER = false>
 __global__ void __launch_bounds__(threads_for_bn(BN), (BN == 64 ? 2 : 2))
 gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel(
     const uint8_t* __restrict__ Wg,
@@ -586,8 +620,8 @@ gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel(
   const int m_base = blockIdx.y * kBM;
   const int nb = K >> 8;
   const int n_ib = nb << 3;
-  const uint8_t* wg_grp = (n_row < N) ? (Wg + static_cast<size_t>(grp) * nb * kIq3Tile16Bytes) : nullptr;
-  const uint8_t* wu_grp = (n_row < N) ? (Wu + static_cast<size_t>(grp) * nb * kIq3Tile16Bytes) : nullptr;
+  const uint8_t* wg_grp = (grp * 16 < N) ? (Wg + static_cast<size_t>(grp) * nb * kIq3Tile16Bytes) : nullptr;
+  const uint8_t* wu_grp = (grp * 16 < N) ? (Wu + static_cast<size_t>(grp) * nb * kIq3Tile16Bytes) : nullptr;
 
   detail::float8_t acc_g[4] = {
       {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},
@@ -598,18 +632,27 @@ gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel(
 
   if (n_ib <= 0) return;
 
-  detail::stage_x_bk32_to_lds<THREADS>(s_X[0], X, m_base, M, K, 0, tid);
+  const int kb_phase = (NT_STAGGER && nb > 0)
+      ? static_cast<int>((static_cast<uint32_t>(blockIdx.x) * 7u) % static_cast<uint32_t>(nb))
+      : 0;
+  const int kb0 = NT_STAGGER ? kb_phase : 0;
+
+  detail::stage_x_bk32_to_lds<THREADS>(s_X[0], X, m_base, M, K, kb0 << 8, tid);
 
   float dg_cur = 0.0f, du_cur = 0.0f;
   uint32_t auxg_cur = 0u, auxu_cur = 0u;
   uint32_t qg_cur = 0u, qu_cur = 0u;
   if (wg_grp != nullptr) {
-    dg_cur = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(wg_grp)[lane16]));
-    du_cur = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(wu_grp)[lane16]));
-    auxg_cur = reinterpret_cast<const uint32_t*>(wg_grp + kIq3Tile16AuxOff)[lane16];
-    auxu_cur = reinterpret_cast<const uint32_t*>(wu_grp + kIq3Tile16AuxOff)[lane16];
-    qg_cur = reinterpret_cast<const uint32_t*>(wg_grp + kIq3Tile16Q3Off)[lane];
-    qu_cur = reinterpret_cast<const uint32_t*>(wu_grp + kIq3Tile16Q3Off)[lane];
+    const uint8_t* tg0 = wg_grp + static_cast<size_t>(kb0) * kIq3Tile16Bytes;
+    const uint8_t* tu0 = wu_grp + static_cast<size_t>(kb0) * kIq3Tile16Bytes;
+    const float dg0_raw = __half2float(__ushort_as_half(detail::iq3_ld_u16<NT_STAGGER>(reinterpret_cast<const uint16_t*>(tg0) + lane16)));
+    const float du0_raw = __half2float(__ushort_as_half(detail::iq3_ld_u16<NT_STAGGER>(reinterpret_cast<const uint16_t*>(tu0) + lane16)));
+    dg_cur = isfinite(dg0_raw) ? dg0_raw : 0.0f;
+    du_cur = isfinite(du0_raw) ? du0_raw : 0.0f;
+    auxg_cur = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tg0 + kIq3Tile16AuxOff) + lane16);
+    auxu_cur = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tu0 + kIq3Tile16AuxOff) + lane16);
+    qg_cur = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tg0 + kIq3Tile16Q3Off) + lane);
+    qu_cur = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tu0 + kIq3Tile16Q3Off) + lane);
   }
   detail::maybe_sync<BN>();
 
@@ -623,20 +666,25 @@ gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel(
 
     if (has_next) {
       const int tn = t + 1;
-      detail::prefetch_x_bk32_regs<THREADS, U4_PER_THR>(x_pref, X, m_base, M, K, tn * kBK, tid);
+      const int kb_n_step = tn >> 3;
+      const int kb_n = NT_STAGGER
+          ? ((kb_n_step + kb_phase < nb) ? (kb_n_step + kb_phase) : (kb_n_step + kb_phase - nb))
+          : kb_n_step;
+      const int ib_n = tn & 7;
+      detail::prefetch_x_bk32_regs<THREADS, U4_PER_THR>(x_pref, X, m_base, M, K, ((kb_n << 3) | ib_n) * kBK, tid);
       if (wg_grp != nullptr) {
-        const int kb_n = tn >> 3;
-        const int ib_n = tn & 7;
         const uint8_t* tg = wg_grp + static_cast<size_t>(kb_n) * kIq3Tile16Bytes;
         const uint8_t* tu = wu_grp + static_cast<size_t>(kb_n) * kIq3Tile16Bytes;
         if (ib_n == 0) {
-          dg_next = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(tg)[lane16]));
-          du_next = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(tu)[lane16]));
+          const float dgn_raw = __half2float(__ushort_as_half(detail::iq3_ld_u16<NT_STAGGER>(reinterpret_cast<const uint16_t*>(tg) + lane16)));
+          const float dun_raw = __half2float(__ushort_as_half(detail::iq3_ld_u16<NT_STAGGER>(reinterpret_cast<const uint16_t*>(tu) + lane16)));
+          dg_next = isfinite(dgn_raw) ? dgn_raw : 0.0f;
+          du_next = isfinite(dun_raw) ? dun_raw : 0.0f;
         }
-        auxg_next = reinterpret_cast<const uint32_t*>(tg + kIq3Tile16AuxOff)[ib_n * 16 + lane16];
-        auxu_next = reinterpret_cast<const uint32_t*>(tu + kIq3Tile16AuxOff)[ib_n * 16 + lane16];
-        qg_next = reinterpret_cast<const uint32_t*>(tg + kIq3Tile16Q3Off)[ib_n * 32 + lane];
-        qu_next = reinterpret_cast<const uint32_t*>(tu + kIq3Tile16Q3Off)[ib_n * 32 + lane];
+        auxg_next = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tg + kIq3Tile16AuxOff) + ib_n * 16 + lane16);
+        auxu_next = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tu + kIq3Tile16AuxOff) + ib_n * 16 + lane16);
+        qg_next = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tg + kIq3Tile16Q3Off) + ib_n * 32 + lane);
+        qu_next = detail::iq3_ld_u32<NT_STAGGER>(reinterpret_cast<const uint32_t*>(tu + kIq3Tile16Q3Off) + ib_n * 32 + lane);
       }
     }
 
@@ -644,25 +692,23 @@ gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel(
       const float dbg = dg_cur * (0.5f + static_cast<float>(auxg_cur >> 28)) * 0.5f;
       const float dbu = du_cur * (0.5f + static_cast<float>(auxu_cur >> 28)) * 0.5f;
 
+      const int k0_off = is_hi ? 16 : 0;
+      const int k1_off = is_hi ? 0 : 16;
       const detail::half16_t bg_own = detail::dequant_iq3xxs_16_h2_u32(
           qg_cur, auxg_cur, dbg, is_hi, s_grid_h2_4x[copy_idx]);
       const detail::half16_t bg_oth = detail::shfl_xor16_half16(bg_own);
-      const detail::half16_t bg0 = is_hi ? bg_oth : bg_own;
-      const detail::half16_t bg1 = is_hi ? bg_own : bg_oth;
 
       const detail::half16_t bu_own = detail::dequant_iq3xxs_16_h2_u32(
           qu_cur, auxu_cur, dbu, is_hi, s_grid_h2_4x[copy_idx]);
       const detail::half16_t bu_oth = detail::shfl_xor16_half16(bu_own);
-      const detail::half16_t bu0 = is_hi ? bu_oth : bu_own;
-      const detail::half16_t bu1 = is_hi ? bu_own : bu_oth;
 #pragma unroll
       for (int mt = 0; mt < 4; ++mt) {
-        const detail::half16_t a0 = detail::load_a_frag_lds(&s_X[buf][mt * 16 + lane16][0]);
-        acc_g[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg0, acc_g[mt]);
-        acc_u[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu0, acc_u[mt]);
-        const detail::half16_t a1 = detail::load_a_frag_lds(&s_X[buf][mt * 16 + lane16][16]);
-        acc_g[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg1, acc_g[mt]);
-        acc_u[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu1, acc_u[mt]);
+        const detail::half16_t a0 = detail::load_a_frag_lds(&s_X[buf][mt * 16 + lane16][k0_off]);
+        acc_g[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg_own, acc_g[mt]);
+        acc_u[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu_own, acc_u[mt]);
+        const detail::half16_t a1 = detail::load_a_frag_lds(&s_X[buf][mt * 16 + lane16][k1_off]);
+        acc_g[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg_oth, acc_g[mt]);
+        acc_u[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu_oth, acc_u[mt]);
       }
     }
 
@@ -689,7 +735,11 @@ gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel(
         if (gm < M) {
           const float g = acc_g[mt][vg];
           const float u = acc_u[mt][vg];
-          const float v = (g / (1.0f + expf(-g))) * u;
+          constexpr float kNegLog2E = -1.44269504088896340736f;
+          const float silu_g = (g < -88.0f) ? 0.0f
+                             : ((g > 88.0f) ? g : (g / (1.0f + exp2f(g * kNegLog2E))));
+          const float v_raw = silu_g * u;
+          const float v = isfinite(v_raw) ? v_raw : 0.0f;
           const size_t idx = static_cast<size_t>(gm) * N + n_row;
           if (out_f32) out_f32[idx] = v;
           if (out_f16) out_f16[idx] = __half_as_ushort(__float2half(v));
@@ -702,71 +752,89 @@ gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel(
 // --- Dispatch Helpers -------------------------------------------------------
 inline void launch_gemm_wmma_iq3xxs_pf64_w2(
     const uint8_t* w, const uint16_t* x, float* y,
-    int M, int N, int K, hipStream_t stream, bool skew = true, bool wave_copy = false, int bn = 0) {
+    int M, int N, int K, hipStream_t stream, bool skew = true, bool wave_copy = false, int bn = 0, bool nt_stagger = false) {
+  if (w == nullptr || x == nullptr || y == nullptr || M <= 0 || N <= 0 || K < 256) return;
   const int use_bn = is_valid_bn(bn) ? bn : pf64_w2_bn();
   dim3 grid((N + use_bn - 1) / use_bn, (M + kBM - 1) / kBM);
-  auto go = [&](auto bn_c) {
+  auto go = [&](auto bn_c, auto nt_c) {
     constexpr int B = bn_c.value;
     constexpr int T = threads_for_bn(B);
+    constexpr bool NT = nt_c.value;
     if (skew && !wave_copy) {
-      gemm_wmma_iq3xxs_pf64_w2_kernel<B, true, false><<<grid, T, 0, stream>>>(w, x, y, M, N, K);
+      gemm_wmma_iq3xxs_pf64_w2_kernel<B, true, false, NT><<<grid, T, 0, stream>>>(w, x, y, M, N, K);
     } else if (skew && wave_copy) {
-      gemm_wmma_iq3xxs_pf64_w2_kernel<B, true, true><<<grid, T, 0, stream>>>(w, x, y, M, N, K);
+      gemm_wmma_iq3xxs_pf64_w2_kernel<B, true, true, NT><<<grid, T, 0, stream>>>(w, x, y, M, N, K);
     } else if (!skew && wave_copy) {
-      gemm_wmma_iq3xxs_pf64_w2_kernel<B, false, true><<<grid, T, 0, stream>>>(w, x, y, M, N, K);
+      gemm_wmma_iq3xxs_pf64_w2_kernel<B, false, true, NT><<<grid, T, 0, stream>>>(w, x, y, M, N, K);
     } else {
-      gemm_wmma_iq3xxs_pf64_w2_kernel<B, false, false><<<grid, T, 0, stream>>>(w, x, y, M, N, K);
+      gemm_wmma_iq3xxs_pf64_w2_kernel<B, false, false, NT><<<grid, T, 0, stream>>>(w, x, y, M, N, K);
     }
   };
-  if (use_bn == 16) go(std::integral_constant<int, 16>{});
-  else if (use_bn == 32) go(std::integral_constant<int, 32>{});
-  else go(std::integral_constant<int, 64>{});
+  auto go_bn = [&](auto bn_c) {
+    if (nt_stagger) go(bn_c, std::integral_constant<bool, true>{});
+    else go(bn_c, std::integral_constant<bool, false>{});
+  };
+  if (use_bn == 16) go_bn(std::integral_constant<int, 16>{});
+  else if (use_bn == 32) go_bn(std::integral_constant<int, 32>{});
+  else go_bn(std::integral_constant<int, 64>{});
 }
 
 inline void launch_gemm_wmma_iq3xxs_pair_pf64_w2(
     const uint8_t* w0, const uint8_t* w1, const uint16_t* x, float* y0, float* y1,
-    int M, int N, int K, hipStream_t stream, bool skew = true, bool wave_copy = false, int bn = 0) {
+    int M, int N, int K, hipStream_t stream, bool skew = true, bool wave_copy = false, int bn = 0, bool nt_stagger = false) {
+  if (w0 == nullptr || w1 == nullptr || x == nullptr || y0 == nullptr || y1 == nullptr || M <= 0 || N <= 0 || K < 256) return;
   const int use_bn = is_valid_bn(bn) ? bn : pf64_w2_bn();
   dim3 grid(((N + use_bn - 1) / use_bn) * 2, (M + kBM - 1) / kBM);
-  auto go = [&](auto bn_c) {
+  auto go = [&](auto bn_c, auto nt_c) {
     constexpr int B = bn_c.value;
     constexpr int T = threads_for_bn(B);
+    constexpr bool NT = nt_c.value;
     if (skew && !wave_copy) {
-      gemm_wmma_iq3xxs_pair_pf64_w2_kernel<B, true, false><<<grid, T, 0, stream>>>(w0, w1, x, y0, y1, M, N, K);
+      gemm_wmma_iq3xxs_pair_pf64_w2_kernel<B, true, false, NT><<<grid, T, 0, stream>>>(w0, w1, x, y0, y1, M, N, K);
     } else if (skew && wave_copy) {
-      gemm_wmma_iq3xxs_pair_pf64_w2_kernel<B, true, true><<<grid, T, 0, stream>>>(w0, w1, x, y0, y1, M, N, K);
+      gemm_wmma_iq3xxs_pair_pf64_w2_kernel<B, true, true, NT><<<grid, T, 0, stream>>>(w0, w1, x, y0, y1, M, N, K);
     } else if (!skew && wave_copy) {
-      gemm_wmma_iq3xxs_pair_pf64_w2_kernel<B, false, true><<<grid, T, 0, stream>>>(w0, w1, x, y0, y1, M, N, K);
+      gemm_wmma_iq3xxs_pair_pf64_w2_kernel<B, false, true, NT><<<grid, T, 0, stream>>>(w0, w1, x, y0, y1, M, N, K);
     } else {
-      gemm_wmma_iq3xxs_pair_pf64_w2_kernel<B, false, false><<<grid, T, 0, stream>>>(w0, w1, x, y0, y1, M, N, K);
+      gemm_wmma_iq3xxs_pair_pf64_w2_kernel<B, false, false, NT><<<grid, T, 0, stream>>>(w0, w1, x, y0, y1, M, N, K);
     }
   };
-  if (use_bn == 16) go(std::integral_constant<int, 16>{});
-  else if (use_bn == 32) go(std::integral_constant<int, 32>{});
-  else go(std::integral_constant<int, 64>{});
+  auto go_bn = [&](auto bn_c) {
+    if (nt_stagger) go(bn_c, std::integral_constant<bool, true>{});
+    else go(bn_c, std::integral_constant<bool, false>{});
+  };
+  if (use_bn == 16) go_bn(std::integral_constant<int, 16>{});
+  else if (use_bn == 32) go_bn(std::integral_constant<int, 32>{});
+  else go_bn(std::integral_constant<int, 64>{});
 }
 
 inline void launch_gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2(
     const uint8_t* wg, const uint8_t* wu, const uint16_t* x, float* out_f32, uint16_t* out_f16,
-    int M, int N, int K, hipStream_t stream, bool skew = true, bool wave_copy = false, int bn = 0) {
+    int M, int N, int K, hipStream_t stream, bool skew = true, bool wave_copy = false, int bn = 0, bool nt_stagger = false) {
+  if (wg == nullptr || wu == nullptr || x == nullptr || (out_f32 == nullptr && out_f16 == nullptr) || M <= 0 || N <= 0 || K < 256) return;
   const int use_bn = is_valid_bn(bn) ? bn : pf64_w2_bn();
   dim3 grid((N + use_bn - 1) / use_bn, (M + kBM - 1) / kBM);
-  auto go = [&](auto bn_c) {
+  auto go = [&](auto bn_c, auto nt_c) {
     constexpr int B = bn_c.value;
     constexpr int T = threads_for_bn(B);
+    constexpr bool NT = nt_c.value;
     if (skew && !wave_copy) {
-      gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel<B, true, false><<<grid, T, 0, stream>>>(wg, wu, x, out_f32, out_f16, M, N, K);
+      gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel<B, true, false, NT><<<grid, T, 0, stream>>>(wg, wu, x, out_f32, out_f16, M, N, K);
     } else if (skew && wave_copy) {
-      gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel<B, true, true><<<grid, T, 0, stream>>>(wg, wu, x, out_f32, out_f16, M, N, K);
+      gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel<B, true, true, NT><<<grid, T, 0, stream>>>(wg, wu, x, out_f32, out_f16, M, N, K);
     } else if (!skew && wave_copy) {
-      gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel<B, false, true><<<grid, T, 0, stream>>>(wg, wu, x, out_f32, out_f16, M, N, K);
+      gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel<B, false, true, NT><<<grid, T, 0, stream>>>(wg, wu, x, out_f32, out_f16, M, N, K);
     } else {
-      gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel<B, false, false><<<grid, T, 0, stream>>>(wg, wu, x, out_f32, out_f16, M, N, K);
+      gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernel<B, false, false, NT><<<grid, T, 0, stream>>>(wg, wu, x, out_f32, out_f16, M, N, K);
     }
   };
-  if (use_bn == 16) go(std::integral_constant<int, 16>{});
-  else if (use_bn == 32) go(std::integral_constant<int, 32>{});
-  else go(std::integral_constant<int, 64>{});
+  auto go_bn = [&](auto bn_c) {
+    if (nt_stagger) go(bn_c, std::integral_constant<bool, true>{});
+    else go(bn_c, std::integral_constant<bool, false>{});
+  };
+  if (use_bn == 16) go_bn(std::integral_constant<int, 16>{});
+  else if (use_bn == 32) go_bn(std::integral_constant<int, 32>{});
+  else go_bn(std::integral_constant<int, 64>{});
 }
 
 #endif  // defined(__HIPCC__)

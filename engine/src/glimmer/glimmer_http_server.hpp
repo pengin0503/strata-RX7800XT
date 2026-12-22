@@ -14,11 +14,15 @@
 #include "glimmer_serve.hpp"
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <chrono>
 #include <cctype>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -46,6 +50,7 @@ struct PosixServerConfig {
   uint16_t port = 8080U;
   int backlog = 32;
   int io_timeout_sec = kDefaultSocketTimeoutSec;
+  uint64_t sse_keepalive_interval_ms = 1000ULL;
   int poll_interval_ms = 50;
 };
 
@@ -155,13 +160,14 @@ class GlimmerPosixHttpServer {
   [[nodiscard]] bool bind_and_listen(std::string& err) {
 #if defined(__unix__) || defined(__APPLE__)
     stop_and_close();
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd_ < 0) {
+    const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) {
       err = "socket() failed";
       return false;
     }
+    listen_fd_.store(lfd, std::memory_order_release);
     int opt = 1;
-    (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -171,12 +177,12 @@ class GlimmerPosixHttpServer {
       stop_and_close();
       return false;
     }
-    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
       err = "bind() failed on " + cfg_.host + ":" + std::to_string(cfg_.port);
       stop_and_close();
       return false;
     }
-    if (::listen(listen_fd_, cfg_.backlog) != 0) {
+    if (::listen(lfd, cfg_.backlog) != 0) {
       err = "listen() failed";
       stop_and_close();
       return false;
@@ -184,7 +190,7 @@ class GlimmerPosixHttpServer {
 
     sockaddr_in bound{};
     socklen_t blen = sizeof(bound);
-    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
+    if (::getsockname(lfd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
       bound_port_ = ntohs(bound.sin_port);
     } else {
       bound_port_ = cfg_.port;
@@ -200,21 +206,33 @@ class GlimmerPosixHttpServer {
   void request_stop() noexcept {
     stop_requested_.store(true, std::memory_order_release);
 #if defined(__unix__) || defined(__APPLE__)
-    if (listen_fd_ >= 0) {
-      (void)::shutdown(listen_fd_, SHUT_RDWR);
+    const int fd = listen_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+      (void)::shutdown(fd, SHUT_RDWR);
     }
 #endif
   }
 
   [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
-  [[nodiscard]] bool is_listening() const noexcept { return listen_fd_ >= 0; }
+  [[nodiscard]] bool is_listening() const noexcept {
+    return listen_fd_.load(std::memory_order_acquire) >= 0;
+  }
 
   void serve_loop(volatile std::sig_atomic_t* external_stop_flag = nullptr) {
 #if defined(__unix__) || defined(__APPLE__)
-    while (listen_fd_ >= 0 && !stop_requested_.load(std::memory_order_acquire) &&
+    struct ScopedFd {
+      int fd = -1;
+      ~ScopedFd() {
+        if (fd >= 0) ::close(fd);
+      }
+    };
+    while (listen_fd_.load(std::memory_order_acquire) >= 0 &&
+           !stop_requested_.load(std::memory_order_acquire) &&
            (external_stop_flag == nullptr || *external_stop_flag == 0)) {
+      const int lfd = listen_fd_.load(std::memory_order_acquire);
+      if (lfd < 0) break;
       pollfd pfd{};
-      pfd.fd = listen_fd_;
+      pfd.fd = lfd;
       pfd.events = POLLIN;
       const int pr = ::poll(&pfd, 1, cfg_.poll_interval_ms);
       if (pr <= 0) continue;
@@ -222,10 +240,20 @@ class GlimmerPosixHttpServer {
 
       sockaddr_in peer{};
       socklen_t plen = sizeof(peer);
-      const int client_fd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &plen);
+      const int client_fd = ::accept(lfd, reinterpret_cast<sockaddr*>(&peer), &plen);
       if (client_fd < 0) continue;
-      handle_client_fd(client_fd);
-      ::close(client_fd);
+      ScopedFd guard{client_fd};
+      try {
+        handle_client_fd(client_fd);
+      } catch (const std::bad_alloc&) {
+        static constexpr std::string_view kOomResp =
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: 26\r\n"
+            "Connection: close\r\n\r\n"
+            "{\"error\":\"out_of_memory\"}";
+        (void)send_all(client_fd, kOomResp);
+      }
     }
 #else
     (void)external_stop_flag;
@@ -235,9 +263,9 @@ class GlimmerPosixHttpServer {
   void stop_and_close() noexcept {
     stop_requested_.store(true, std::memory_order_release);
 #if defined(__unix__) || defined(__APPLE__)
-    if (listen_fd_ >= 0) {
-      ::close(listen_fd_);
-      listen_fd_ = -1;
+    const int fd = listen_fd_.exchange(-1, std::memory_order_acq_rel);
+    if (fd >= 0) {
+      ::close(fd);
     }
 #endif
     bound_port_ = 0U;
@@ -266,14 +294,15 @@ class GlimmerPosixHttpServer {
   }
 
   void handle_client_fd(int fd) {
+    const int timeout_sec = std::max(1, cfg_.io_timeout_sec);
     timeval tv{};
-    tv.tv_sec = cfg_.io_timeout_sec;
+    tv.tv_sec = timeout_sec;
     tv.tv_usec = 0;
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     int nodelay = 1;
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    const auto req_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(cfg_.io_timeout_sec);
+    const auto req_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
 
     std::string raw;
     raw.reserve(2048U);
@@ -326,6 +355,24 @@ class GlimmerPosixHttpServer {
     }
     const std::string_view method = req_line.substr(0, sp1);
     std::string_view target = req_line.substr(sp1 + 1U, sp2 - (sp1 + 1U));
+    const std::string_view http_ver = req_line.substr(sp2 + 1U);
+    if (http_ver != "HTTP/1.1" && http_ver != "HTTP/1.0") {
+      (void)send_all(fd, detail::serialize_http_response(
+                             {400, "application/json", "{\"error\":\"invalid_http_version\"}"}));
+      return;
+    }
+    if (target.empty()) {
+      (void)send_all(fd, detail::serialize_http_response(
+                             {400, "application/json", "{\"error\":\"malformed_request_target\"}"}));
+      return;
+    }
+    for (unsigned char ch : target) {
+      if (ch < 0x21U || ch == 0x7FU) {
+        (void)send_all(fd, detail::serialize_http_response(
+                               {400, "application/json", "{\"error\":\"malformed_request_target\"}"}));
+        return;
+      }
+    }
     const size_t qpos = target.find('?');
     if (qpos != std::string_view::npos) target = target.substr(0, qpos);
 
@@ -351,7 +398,20 @@ class GlimmerPosixHttpServer {
                                {400, "application/json", "{\"error\":\"malformed_header\"}"}));
         return;
       }
-      const std::string key = detail::to_lower_ascii(detail::trim_ows(line.substr(0, colon)));
+      const std::string_view raw_key = line.substr(0, colon);
+      bool bad_key = raw_key.empty();
+      for (unsigned char ch : raw_key) {
+        if (ch <= 0x20U || ch == 0x7FU) {
+          bad_key = true;
+          break;
+        }
+      }
+      if (bad_key) {
+        (void)send_all(fd, detail::serialize_http_response(
+                               {400, "application/json", "{\"error\":\"invalid_header_name\"}"}));
+        return;
+      }
+      const std::string key = detail::to_lower_ascii(raw_key);
       const std::string_view val = detail::trim_ows(line.substr(colon + 1U));
       if (key == "content-length") {
         uint64_t parsed = 0ULL;
@@ -391,7 +451,13 @@ class GlimmerPosixHttpServer {
     if (body.size() > static_cast<size_t>(content_length)) {
       body.resize(static_cast<size_t>(content_length));
     }
+    body.reserve(static_cast<size_t>(content_length));
     while (body.size() < static_cast<size_t>(content_length)) {
+      if (std::chrono::steady_clock::now() > req_deadline) {
+        (void)send_all(fd, detail::serialize_http_response(
+                               {408, "application/json", "{\"error\":\"request_deadline_exceeded\"}"}));
+        return;
+      }
       const size_t remain = static_cast<size_t>(content_length) - body.size();
       const ssize_t n = ::recv(fd, buf, std::min(sizeof(buf), remain), 0);
       if (n < 0) {
@@ -424,18 +490,65 @@ class GlimmerPosixHttpServer {
           "Connection: close\r\n"
           "Transfer-Encoding: chunked\r\n\r\n";
       if (!send_all(fd, hdr)) return;
-      auto send_chunk = [&](std::string_view frame) -> bool {
+      std::mutex send_mu;
+      std::atomic<bool> stream_done{false};
+      std::atomic<bool> saw_frame{false};
+      std::atomic<bool> client_alive{true};
+      std::condition_variable ka_cv;
+      auto send_chunk_locked = [&](std::string_view frame) -> bool {
         if (frame.empty()) return true;
         char hex[32];
         const int hlen = std::snprintf(hex, sizeof(hex), "%zx\r\n", frame.size());
         if (hlen <= 0) return false;
         // Wave s11p39: Avoid per-frame heap allocation on SSE chunks.
-        return send_all(fd, std::string_view(hex, static_cast<size_t>(hlen))) &&
-               send_all(fd, frame) &&
-               send_all(fd, "\r\n");
+        const bool ok = send_all(fd, std::string_view(hex, static_cast<size_t>(hlen))) &&
+                        send_all(fd, frame) &&
+                        send_all(fd, "\r\n");
+        if (!ok) client_alive.store(false, std::memory_order_relaxed);
+        return ok;
       };
+      auto send_chunk = [&](std::string_view frame) -> bool {
+        std::lock_guard<std::mutex> lk(send_mu);
+        saw_frame.store(true, std::memory_order_relaxed);
+        return send_chunk_locked(frame);
+      };
+      // Wave s11p51 (RedStrata 21ce403b): emit ": keepalive\n\n" during long prefills.
+      const uint64_t ka_ms = std::max<uint64_t>(1ULL, cfg_.sse_keepalive_interval_ms);
+      std::thread ka_thread([&]() {
+        std::unique_lock<std::mutex> lk(send_mu);
+        while (!stream_done.load(std::memory_order_acquire) &&
+               client_alive.load(std::memory_order_relaxed)) {
+          saw_frame.store(false, std::memory_order_relaxed);
+          if (ka_cv.wait_for(lk, std::chrono::milliseconds(ka_ms), [&]() {
+                return stream_done.load(std::memory_order_acquire) ||
+                       !client_alive.load(std::memory_order_relaxed);
+              })) {
+            break;
+          }
+          if (!saw_frame.load(std::memory_order_relaxed)) {
+            if (!send_chunk_locked(std::string_view(": keepalive\n\n"))) {
+              break;
+            }
+          }
+        }
+      });
+      struct KeepaliveJoinGuard {
+        std::mutex& mu;
+        std::atomic<bool>& done;
+        std::condition_variable& cv;
+        std::thread& th;
+        ~KeepaliveJoinGuard() {
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            done.store(true, std::memory_order_release);
+          }
+          cv.notify_all();
+          if (th.joinable()) th.join();
+        }
+      } ka_guard{send_mu, stream_done, ka_cv, ka_thread};
       const bool completed = router_.handle_chat_completions_stream(body, send_chunk);
-      if (completed) {
+      (void)ka_guard;
+      if (completed && client_alive.load(std::memory_order_relaxed)) {
         (void)send_all(fd, "0\r\n\r\n");
       }
       return;
@@ -447,7 +560,7 @@ class GlimmerPosixHttpServer {
 
   GlimmerHttpRouter& router_;
   PosixServerConfig cfg_;
-  int listen_fd_ = -1;
+  std::atomic<int> listen_fd_{-1};
   uint16_t bound_port_ = 0U;
   std::atomic<bool> stop_requested_{false};
 };

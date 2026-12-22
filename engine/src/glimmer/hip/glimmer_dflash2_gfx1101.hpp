@@ -95,6 +95,20 @@ void launch_gemm_wmma_q4k(
     hipStream_t stream,
     bool repacked16 = false);
 
+// S11P43 Track 3 / S11P44 Track 2+4: Fused DFlash-2 Draft QKV / KV Q4_K WMMA (M<=16)
+void launch_gemm_wmma_q4k_qkv_m16(
+    const uint8_t* d_wq_q4k,
+    const uint8_t* d_wk_q4k,
+    const uint8_t* d_wv_q4k,
+    const uint16_t* d_x_f16,
+    float* d_yq_f32,
+    float* d_yk_f32,
+    float* d_yv_f32,
+    int M, int Nq, int Nk, int Nv, int K,
+    hipStream_t stream,
+    bool repacked16 = false,
+    bool use_bn4 = false);
+
 void launch_gemm_wmma_q4k_fused_gate_up_silu(
     const uint8_t* d_w_gate_q4k,
     const uint8_t* d_w_up_q4k,
@@ -117,6 +131,18 @@ void launch_gemm_wmma_q8_0_kv_pair(
     const uint16_t* d_x_f16,
     float* d_yk_f32,
     float* d_yv_f32,
+    int M, int N, int K,
+    hipStream_t stream);
+
+// S11P43 Track 1 / S11P44 Track 6: Zero-memset, zero-atomic fused W_k + W_v Q8_0 Split-K=4 partial kernel
+inline constexpr int kKvPairPartSplitK = 4;
+
+void launch_gemm_wmma_q8_0_kv_pair_part(
+    const uint8_t* d_wk_q8_0,
+    const uint8_t* d_wv_q8_0,
+    const uint16_t* d_x_f16,
+    float* d_yk_part_f32,   // [4, M, N] FP32
+    float* d_yv_part_f32,   // [4, M, N] FP32
     int M, int N, int K,
     hipStream_t stream);
 
@@ -240,7 +266,10 @@ void launch_qknorm_rope_kvstore_batched(
     float rope_theta,
     float eps,
     hipStream_t stream,
-    const int32_t* d_pos_ptr = nullptr);
+    const int32_t* d_pos_ptr = nullptr,
+    const float* d_k_part = nullptr,
+    const float* d_v_part = nullptr,
+    int part_stride = 0);
 
 void launch_gqa_attn_causal_gated_batched(
     const float* d_q,        // [M, 32 * 128]
@@ -255,7 +284,9 @@ void launch_gqa_attn_causal_gated_batched(
     int swa_window,
     int kv_cap,
     hipStream_t stream,
-    const int32_t* d_pos_ptr = nullptr);
+    const int32_t* d_pos_ptr = nullptr,
+    int8_t* d_out_q8 = nullptr,
+    float* d_out_q8_scale = nullptr);
 
 // --- 256K Global Q8_0 KV Cache Ops (136 B/head = 4x f16 scales + 128x int8, Lean Thm 78) ---
 
@@ -274,7 +305,39 @@ void launch_qknorm_kvstore_q8_batched(
     int kv_cap,
     float eps,
     hipStream_t stream,
-    const int32_t* d_pos_ptr = nullptr);
+    const int32_t* d_pos_ptr = nullptr,
+    const float* d_k_part = nullptr,
+    const float* d_v_part = nullptr,
+    int part_stride = 0);
+
+// S11P43 Track 8A: Split-K=4 Flash2 Q8 Verify (540,672 B <= idle d_logits_ 808,192 B)
+inline constexpr int         kFlash2SplitKDefaultSplits = 4;
+inline constexpr int         kFlash2SplitKMaxM          = 16;
+inline constexpr std::size_t kFlash2SplitKPartOElem     =
+    static_cast<std::size_t>(kFlash2SplitKDefaultSplits) * kFlash2SplitKMaxM * 32ULL * 128ULL;
+inline constexpr std::size_t kFlash2SplitKMLElem        =
+    static_cast<std::size_t>(kFlash2SplitKDefaultSplits) * kFlash2SplitKMaxM * 32ULL;
+inline constexpr std::size_t kFlash2SplitKBytes         =
+    kFlash2SplitKPartOElem * sizeof(uint16_t) + 2ULL * kFlash2SplitKMLElem * sizeof(float);
+inline constexpr std::size_t kFlash2SplitKMinLogitsF32  =
+    (kFlash2SplitKBytes + sizeof(float) - 1ULL) / sizeof(float);
+
+void launch_gqa_attn_flash2_q8_prefill_splitk(
+    const float* d_q,
+    const float* d_gate,
+    const uint8_t* d_k_cache_q8,
+    const uint8_t* d_v_cache_q8,
+    void* d_scratch_540k,
+    float* d_out_f32,
+    uint16_t* d_out_f16,
+    int M,
+    int start_pos,
+    int kv_cap,
+    hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr,
+    int8_t* d_out_q8 = nullptr,
+    float* d_out_q8_scale = nullptr,
+    uint32_t* d_tickets = nullptr);
 
 // Dedicated Q8_0 Split-K workspace constants (Lean Theorem 92: 66,560 B exact).
 inline constexpr int         kQ8SplitKDefaultSplits = 4;
@@ -294,7 +357,9 @@ void launch_gqa_attn_causal_gated_q8_batched(
     int kv_cap,
     hipStream_t stream,
     const int32_t* d_pos_ptr = nullptr,
-    float* d_splitk_ws = nullptr);  // optional [kQ8SplitKWsFloats] (66,560 B); required for Split-K
+    float* d_splitk_ws = nullptr,   // optional [kQ8SplitKWsFloats] (66,560 B); required for Split-K
+    int8_t* d_out_q8 = nullptr,
+    float* d_out_q8_scale = nullptr);
 
 // --- Q8_0 256K Tiled FlashAttention-2 Prefill & Split-K Decode (Session 11 Part 4/5) ---
 void launch_gqa_attn_flash2_q8_prefill(
@@ -346,7 +411,10 @@ void launch_qknorm_rope_tree_batched(
     float rope_theta,
     float eps,
     hipStream_t stream,
-    const int32_t* d_pos_ptr = nullptr);
+    const int32_t* d_pos_ptr = nullptr,
+    const float* d_k_part = nullptr,
+    const float* d_v_part = nullptr,
+    int part_stride = 0);
 
 void launch_qknorm_tree_kvstore_q8_batched(
     float* d_q,                      // [M, n_q_heads * 128]
@@ -361,7 +429,10 @@ void launch_qknorm_tree_kvstore_q8_batched(
     int n_kv_heads,
     int tree_kv_base,                // scratch base slot (e.g. kv_cap or 0)
     float eps,
-    hipStream_t stream);
+    hipStream_t stream,
+    const float* d_k_part = nullptr,
+    const float* d_v_part = nullptr,
+    int part_stride = 0);
 
 void launch_gqa_attn_tree_gated_batched(
     const float* d_q,                // [M, 32 * 128]
@@ -427,6 +498,75 @@ void launch_tree_kv_compact_accepted_q8(
     int n_kv_heads,
     int kv_cap,
     int tree_kv_base,
+    hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr,
+    const int32_t* d_accepted_len = nullptr);
+
+// --- Wave s11p45: Opt-in 256K Global Q4_0 KV Cache Ops (72 B/head = 4x f16 scales + 64 B nibbles) ---
+// Inspired by vLLM PR #76050 (Muse-Glimmer-1.5-30B 13 Global layers with 4-bit KV = 18 KiB/64-tok/L).
+inline constexpr std::size_t kKvQ4HeadBytes = 72ULL;
+
+void launch_qknorm_kvstore_q4_batched(
+    float* d_q, float* d_k, const float* d_v,
+    const float* d_q_norm, const float* d_k_norm,
+    uint8_t* d_k_cache_q4,           // [kv_cap, n_kv_heads, 72] Q4_0
+    uint8_t* d_v_cache_q4,           // [kv_cap, n_kv_heads, 72] Q4_0
+    int M, int start_pos, int n_q_heads, int n_kv_heads, int kv_cap,
+    float eps, hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr,
+    const float* d_k_part = nullptr,
+    const float* d_v_part = nullptr,
+    int part_stride = 0);
+
+void launch_gqa_attn_flash2_q4_prefill_splitk(
+    const float* d_q, const float* d_gate,
+    const uint8_t* d_k_cache_q4, const uint8_t* d_v_cache_q4,
+    void* d_scratch_540k,
+    float* d_out_f32, uint16_t* d_out_f16,
+    int M, int start_pos, int kv_cap, hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr,
+    int8_t* d_out_q8 = nullptr, float* d_out_q8_scale = nullptr,
+    uint32_t* d_tickets = nullptr);
+
+void launch_gqa_attn_flash2_q4_prefill(
+    const float* d_q, const float* d_gate,
+    const uint8_t* d_k_cache_q4, const uint8_t* d_v_cache_q4,
+    float* d_out_f32, uint16_t* d_out_f16,
+    int M, int start_pos, int kv_cap, hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr,
+    int8_t* d_out_q8 = nullptr, float* d_out_q8_scale = nullptr);
+
+void launch_gqa_attn_causal_gated_q4_batched(
+    const float* d_q, const float* d_gate,
+    const uint8_t* d_k_cache_q4, const uint8_t* d_v_cache_q4,
+    float* d_out_f32, uint16_t* d_out_f16,
+    int M, int start_pos, int kv_cap, hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr,
+    float* d_splitk_ws = nullptr,
+    int8_t* d_out_q8 = nullptr, float* d_out_q8_scale = nullptr);
+
+void launch_qknorm_tree_kvstore_q4_batched(
+    float* d_q, float* d_k, const float* d_v,
+    const float* d_q_norm, const float* d_k_norm,
+    uint8_t* d_k_tree_cache_q4, uint8_t* d_v_tree_cache_q4,
+    int M, int n_q_heads, int n_kv_heads, int tree_kv_base,
+    float eps, hipStream_t stream,
+    const float* d_k_part = nullptr, const float* d_v_part = nullptr, int part_stride = 0);
+
+void launch_gqa_attn_tree_gated_q4_batched(
+    const float* d_q, const float* d_gate,
+    const uint8_t* d_k_cache_q4, const uint8_t* d_v_cache_q4,
+    const uint8_t* d_k_tree_q4, const uint8_t* d_v_tree_q4,
+    const uint16_t* d_tree_masks,
+    float* d_out_f32, uint16_t* d_out_f16,
+    int M, int base_pos, int kv_cap, int tree_kv_base,
+    hipStream_t stream, const int32_t* d_pos_ptr = nullptr);
+
+void launch_tree_kv_compact_accepted_q4(
+    uint8_t* d_k_cache_q4, uint8_t* d_v_cache_q4,
+    const uint8_t* d_k_tree_q4, const uint8_t* d_v_tree_q4,
+    const int32_t* d_accepted_nodes, int accepted_len,
+    int base_pos, int n_kv_heads, int kv_cap, int tree_kv_base,
     hipStream_t stream,
     const int32_t* d_pos_ptr = nullptr,
     const int32_t* d_accepted_len = nullptr);
@@ -556,6 +696,21 @@ void launch_df2_inject_kv(
     uint16_t* d_k_ring,       // [kv_cap, 8, 128]
     uint16_t* d_v_ring,       // [kv_cap, 8, 128]
     int M, int start_pos, int kv_cap,
+    float rope_theta, float eps,
+    hipStream_t stream);
+
+// Wave s11p46: 5-layer batched DFlash-2 context KV injection (200 B POD, HIP-graph-safe).
+struct Df2KvInject5Args {
+  const float* k_in[5];
+  const float* v_in[5];
+  const float* k_norm[5];
+  uint16_t* k_ring[5];
+  uint16_t* v_ring[5];
+};
+
+void launch_df2_inject_kv_5layers(
+    const Df2KvInject5Args& args,
+    int num_layers, int M, int start_pos, int kv_cap,
     float rope_theta, float eps,
     hipStream_t stream);
 
@@ -720,6 +875,41 @@ bool launch_df2_draft_head_int4_g16(
     const Df2Int4G16Scratch& scratch,
     hipStream_t stream);
 
+
+// Wave s11p59: Host C++ -> HIP ABI Bridges (GSQ-RCO Mixed Wave32 & Quantized LM-Head W3).
+// Non-inline declarations with single definitions in glimmer_dflash2_gfx1101.hip (zero ODR issues).
+bool launch_gsq_rco_gemv_wave32(
+    int32_t ggml_type_id,
+    const uint8_t* d_w_bytes,
+    const float* d_x,
+    float* d_y,
+    int32_t n_out,
+    int32_t k_dim,
+    hipStream_t stream) noexcept;
+
+bool launch_gsq_rco_gemm_wave32(
+    int32_t ggml_type_id,
+    const uint8_t* d_w_bytes,
+    const float* d_x,
+    float* d_y,
+    int32_t m_batch,
+    int32_t n_out,
+    int32_t k_dim,
+    hipStream_t stream) noexcept;
+
+bool launch_lmhead_quant_fused_softcap_argmax_w3(
+    uint32_t lmhead_quant_id,
+    const uint8_t* d_w_bytes,
+    const float* d_x_f32,
+    float* d_part_val,
+    int32_t* d_part_idx,
+    int32_t* d_out_ids,
+    int32_t M,
+    int32_t V,
+    int32_t K,
+    float output_mult,
+    float softcap,
+    hipStream_t stream) noexcept;
 
 #endif  // STRATA_ENABLE_HIP
 

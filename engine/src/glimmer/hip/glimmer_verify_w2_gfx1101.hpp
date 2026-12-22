@@ -249,7 +249,7 @@ __device__ __forceinline__ vw2_half16_t vw2_dequant_q8_0_half16(
     const uint8_t* blk, int is_hi) {
   uint16_t d_bits;
   memcpy(&d_bits, blk, 2);
-  const float d = __half2float(__ushort_as_half(d_bits));
+  const float d_raw = __half2float(__ushort_as_half(d_bits)); const float d = isfinite(d_raw) ? d_raw : 0.0f;
   const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2 + is_hi * 16);
   vw2_half16_t b_own;
 #pragma unroll
@@ -374,6 +374,10 @@ inline void launch_gemm_wmma_q8_0_kv_pair(
     int split_k,
     hipStream_t stream,
     bool zero_outputs = true) {
+  if (!d_wk_q8_0 || !d_wv_q8_0 || !d_x_f16 || !d_yk_f32 || !d_yv_f32 ||
+      M <= 0 || M > 16 || N <= 0 || K < 32 || (K & 31) != 0) {
+    return;
+  }
   if (split_k < 1) split_k = 1;
   if (split_k > 1 && zero_outputs) {
     const std::size_t bytes =
@@ -410,7 +414,9 @@ __global__ void __launch_bounds__(32) gqa16_swa_verify_vec4_kernel(
   const int kvh = verify_w2_kvh_from_qh(qh);     // 0..1 (paired Q-heads share kvh!)
   const int m = blockIdx.y;                      // 0..M-1
 
-  const int pos = (d_pos_ptr ? *d_pos_ptr : start_pos) + m;
+  if (kv_cap <= 0 || (is_swa && swa_window <= 0)) return;
+  int pos = (d_pos_ptr ? *d_pos_ptr : start_pos) + m;
+  if (!is_swa && pos >= kv_cap) pos = kv_cap - 1;
   const int k_start = verify_w2_swa_k_start(pos, is_swa, swa_window);
 
   const std::size_t q_off =
@@ -436,28 +442,35 @@ __global__ void __launch_bounds__(32) gqa16_swa_verify_vec4_kernel(
     float dot = detail::vw2_dot_f32_h2x4(q, k8);
     dot = detail::vw2_warp_sum16(dot);
 
-    const float new_max = fmaxf(m_max, dot);
-    const float alpha = expf(m_max - new_max);
-    const float p = expf(dot - new_max);
-    l_sum = l_sum * alpha + p;
+    if (isfinite(dot)) {
+      const float new_max = fmaxf(m_max, dot);
+      constexpr float kW2Log2E = 1.4426950408889634f;
+      const float a_exp = (m_max - new_max) * kW2Log2E;
+      const float p_exp = (dot - new_max) * kW2Log2E;
+      const float alpha = (l_sum == 0.0f || !isfinite(a_exp) || a_exp < -126.9f) ? 0.0f : exp2f(a_exp);
+      const float p = (!isfinite(p_exp) || p_exp < -126.9f) ? 0.0f : exp2f(p_exp);
+      l_sum = l_sum * alpha + p;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      o[j] *= alpha;
-    }
-    m_max = new_max;
+      for (int j = 0; j < 8; ++j) {
+        o[j] *= alpha;
+      }
+      m_max = new_max;
 
-    const uint4 v8 = *reinterpret_cast<const uint4*>(v_cache + kv_off);
-    detail::vw2_axpy_p_h2x4(p, v8, o);
+      const uint4 v8 = *reinterpret_cast<const uint4*>(v_cache + kv_off);
+      detail::vw2_axpy_p_h2x4(p, v8, o);
+    }
 
     slot = is_swa ? verify_w2_ring_step(slot, kv_cap) : (slot + 1);
   }
 
-  const float inv_l = 1.0f / l_sum;
+  constexpr float kW2Log2E = 1.4426950408889634f;
+  const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
     const float g = Gate[q_off + j];
-    const float sig = 1.0f / (1.0f + expf(-g));
-    const float y = (o[j] * inv_l) * sig;
+    const float sig = !isfinite(g) ? 0.0f : ((g < -88.0f) ? 0.0f : ((g > 88.0f) ? 1.0f : (1.0f / (1.0f + exp2f(-g * kW2Log2E)))));
+    const float y_raw = (o[j] * inv_l) * sig;
+    const float y = isfinite(y_raw) ? y_raw : 0.0f;
     if (out_f32) out_f32[q_off + j] = y;
     if (out_f16) out_f16[q_off + j] = __half_as_ushort(__float2half(y));
   }
@@ -477,6 +490,10 @@ inline void launch_gqa16_swa_verify_vec4(
     int kv_cap,
     hipStream_t stream,
     const int32_t* d_pos_ptr = nullptr) {
+  if (M <= 0 || kv_cap <= 0 || (is_swa && swa_window <= 0) ||
+      !d_q || !d_gate || !d_k_cache || !d_v_cache || (!d_out_f32 && !d_out_f16)) {
+    return;
+  }
   dim3 grid(kVerifyW2AttnGridX, M);
   gqa16_swa_verify_vec4_kernel<<<grid, 32, 0, stream>>>(
       d_q, d_gate, d_k_cache, d_v_cache, d_out_f32, d_out_f16,

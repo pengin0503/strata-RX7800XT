@@ -52,6 +52,6 @@ printf '[INFO] Safe hipBLASLt Tune | gfx1101 | Cap=%s MiB | Workspace=%s MiB | H
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '[DRY-RUN] HIPBLASLT_WORKSPACE_MIB=%s bash "%s"\n' "${WORKSPACE_MIB}" "${TUNE_SCRIPT}"
 else
-  HIPBLASLT_WORKSPACE_MIB="${WORKSPACE_MIB}" bash "${TUNE_SCRIPT}"
+  bash "${TUNE_SCRIPT}" --workspace-mib "${WORKSPACE_MIB}"
 fi
 printf '[PASS] Safe hipBLASLt wrapper complete\n'

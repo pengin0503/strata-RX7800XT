@@ -786,6 +786,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         if (!q || !e) {   // no packed copy: decode the matrix into a scratch (per call)
             const size_t nq = static_cast<size_t>(rows) * K, ne = static_cast<size_t>(rows) * (K >> 6);
             if (nq > ws->dq_cap) {
+                if (ws->dq) cudaStreamSynchronize(s);
                 cudaFree(ws->dq);
                 ws->dq = nullptr;
                 ws->dq_cap = 0;
@@ -793,6 +794,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
                 ws->dq_cap = nq;
             }
             if (ne > ws->de_cap) {
+                if (ws->de) cudaStreamSynchronize(s);
                 cudaFree(ws->de);
                 ws->de = nullptr;
                 ws->de_cap = 0;

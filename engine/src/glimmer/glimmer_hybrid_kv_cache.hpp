@@ -137,14 +137,16 @@ inline void quantize_q4_1_block(const float* src32, BlockQ4_1& dst) noexcept {
     mn = std::min(mn, v);
     mx = std::max(mx, v);
   }
-  const float d = std::min((mx - mn) / 15.0f, 8188.0f);
+  const float mn_clamped = std::clamp(mn, -65504.0f, 65504.0f);
+  const float d = std::min(sanitize_finite((mx - mn_clamped) / 15.0f), 8188.0f);
   dst.d = strata::quant::fp32_to_fp16(d);
-  dst.m = strata::quant::fp32_to_fp16(mn);
-  const float d_eff = strata::quant::fp16_to_fp32(dst.d);
+  dst.m = strata::quant::fp32_to_fp16(mn_clamped);
+  const float d_eff = sanitize_finite(strata::quant::fp16_to_fp32(dst.d));
+  const float m_eff = sanitize_finite(strata::quant::fp16_to_fp32(dst.m));
   const float inv_d = (d_eff > 0.0f && std::isfinite(1.0f / d_eff)) ? (1.0f / d_eff) : 0.0f;
   for (uint32_t i = 0; i < 16; ++i) {
-    const float v0 = std::clamp((sanitize_finite(src32[i]) - mn) * inv_d, 0.0f, 15.0f);
-    const float v1 = std::clamp((sanitize_finite(src32[i + 16]) - mn) * inv_d, 0.0f, 15.0f);
+    const float v0 = std::clamp(sanitize_finite((sanitize_finite(src32[i]) - m_eff) * inv_d), 0.0f, 15.0f);
+    const float v1 = std::clamp(sanitize_finite((sanitize_finite(src32[i + 16]) - m_eff) * inv_d), 0.0f, 15.0f);
     const uint32_t q0 = static_cast<uint32_t>(std::lround(v0));
     const uint32_t q1 = static_cast<uint32_t>(std::lround(v1));
     dst.qs[i] = static_cast<uint8_t>((q0 & 0x0FU) | ((q1 & 0x0FU) << 4U));
@@ -152,12 +154,12 @@ inline void quantize_q4_1_block(const float* src32, BlockQ4_1& dst) noexcept {
 }
 
 inline void dequantize_q4_1_block(const BlockQ4_1& src, float* dst32) noexcept {
-  const float d = strata::quant::fp16_to_fp32(src.d);
-  const float m = strata::quant::fp16_to_fp32(src.m);
+  const float d = sanitize_finite(strata::quant::fp16_to_fp32(src.d));
+  const float m = sanitize_finite(strata::quant::fp16_to_fp32(src.m));
   for (uint32_t i = 0; i < 16; ++i) {
     const uint8_t packed = src.qs[i];
-    dst32[i] = static_cast<float>(packed & 0x0FU) * d + m;
-    dst32[i + 16] = static_cast<float>((packed >> 4U) & 0x0FU) * d + m;
+    dst32[i] = sanitize_finite(static_cast<float>(packed & 0x0FU) * d + m);
+    dst32[i + 16] = sanitize_finite(static_cast<float>((packed >> 4U) & 0x0FU) * d + m);
   }
 }
 
@@ -186,11 +188,11 @@ inline void quantize_q4_0_block(const float* src32, BlockQ4_0& dst) noexcept {
 }
 
 inline void dequantize_q4_0_block(const BlockQ4_0& src, float* dst32) noexcept {
-  const float d = strata::quant::fp16_to_fp32(src.d);
+  const float d = sanitize_finite(strata::quant::fp16_to_fp32(src.d));
   for (uint32_t i = 0; i < 16; ++i) {
     const uint8_t packed = src.qs[i];
-    dst32[i] = static_cast<float>(static_cast<int>(packed & 0x0FU) - 8) * d;
-    dst32[i + 16] = static_cast<float>(static_cast<int>((packed >> 4U) & 0x0FU) - 8) * d;
+    dst32[i] = sanitize_finite(static_cast<float>(static_cast<int>(packed & 0x0FU) - 8) * d);
+    dst32[i + 16] = sanitize_finite(static_cast<float>(static_cast<int>((packed >> 4U) & 0x0FU) - 8) * d);
   }
 }
 
@@ -210,9 +212,9 @@ inline void quantize_q8_0_block(const float* src32, BlockQ8_0& dst) noexcept {
 }
 
 inline void dequantize_q8_0_block(const BlockQ8_0& src, float* dst32) noexcept {
-  const float d = strata::quant::fp16_to_fp32(src.d);
+  const float d = sanitize_finite(strata::quant::fp16_to_fp32(src.d));
   for (uint32_t i = 0; i < kQuantBlockElems; ++i) {
-    dst32[i] = static_cast<float>(src.qs[i]) * d;
+    dst32[i] = sanitize_finite(static_cast<float>(src.qs[i]) * d);
   }
 }
 
@@ -240,7 +242,9 @@ struct MallResidencyBudget {
   }
 
   [[nodiscard]] bool can_pin_page(GlobalKvDtype dt) const noexcept {
-    return (pinned_hot_kv_bytes + global_bytes_per_page_all_layers(dt)) <= max_hot_kv_bytes();
+    const size_t cap = max_hot_kv_bytes();
+    const size_t page_bytes = global_bytes_per_page_all_layers(dt);
+    return pinned_hot_kv_bytes <= cap && page_bytes <= (cap - pinned_hot_kv_bytes);
   }
 };
 
@@ -363,6 +367,7 @@ class HybridKvCacheManager {
       auto it = prefix_index_.find(h);
       if (it == prefix_index_.end()) break;
       const BlockId bid = it->second;
+      if (bid >= blocks_.size()) break;
       auto& meta = blocks_[bid];
       ++meta.ref_count;
       const uint64_t old_tick = meta.last_use_tick;

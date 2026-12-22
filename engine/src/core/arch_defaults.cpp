@@ -322,6 +322,14 @@ void apply_gfx1101_linux_rocm_guard(const char* gcn_arch, bool integrated, bool 
                      "strata: WARNING: HSA_ENABLE_SDMA=0 is set on RX 7800 XT (gfx1101) Linux ROCm 10.2; "
                      "disabling SDMA forces H2D expert transfers onto compute shaders and hurts PCIe 4.0 x16 DMA overlap\n");
     }
+    for (const char* stale : {"HSA_OVERRIDE_GFX_VERSION", "STRATA_RDNA23_NO_PLE_MMAP", "STRATA_RDNA23_SPEC"}) {
+        if (env_is_nonempty(stale)) {
+            std::fprintf(stderr,
+                         "strata: WARNING: %s is set on RX 7800 XT (gfx1101) Linux ROCm 10.2; "
+                         "keep it unset per RedStrata#1 hygiene\n",
+                         stale);
+        }
+    }
     if (env_is_zero("STRATA_GFX11_DEFAULTS") || strata::qwen_defaults_026()) {
         return;
     }

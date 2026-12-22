@@ -121,6 +121,18 @@
 
 namespace NemoChonkProofs
 
+-- Lean 4.16.0 compatibility helpers (missing from Core Nat in 4.16.0)
+private theorem div_le_div_right_compat {a b c : Nat} (h : a ≤ b) : a / c ≤ b / c := by
+  cases Nat.eq_zero_or_pos c with
+  | inl hc => subst hc; simp
+  | inr hc =>
+    apply (Nat.le_div_iff_mul_le hc).2
+    exact Nat.le_trans (Nat.div_mul_le_self a c) h
+
+private theorem div_pos_compat {a b : Nat} (hba : b ≤ a) (hb : 0 < b) : 0 < a / b := by
+  have h1 : 1 ≤ a / b := (Nat.le_div_iff_mul_le hb).2 (by simpa using hba)
+  omega
+
 -- ============================================================================
 -- Architecture Constants (Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview)
 -- ============================================================================
@@ -264,8 +276,8 @@ theorem quant_packed_bytes_monotone
   have h_mul_bpw : n_elems * bpw1 ≤ n_elems * bpw2 := Nat.mul_le_mul_left n_elems h_bpw
   have h_mul_n : n1 * bpw1 ≤ n2 * bpw1 := Nat.mul_le_mul_right bpw1 h_n
   constructor
-  · exact Nat.div_le_div_right (by omega)
-  · exact Nat.div_le_div_right (by omega)
+  · exact div_le_div_right_compat (by omega)
+  · exact div_le_div_right_compat (by omega)
 
 -- ============================================================================
 -- 8. Quantization-Agnostic Checked Multiplication `u64` Overflow-Freedom
@@ -826,6 +838,29 @@ theorem ryzen9700x_8core_partition_complete (N : Nat) :
       coreChunkLen N 0 + coreChunkLen N 1 + coreChunkLen N 2 + coreChunkLen N 3 +
         coreChunkLen N 4 + coreChunkLen N 5 + coreChunkLen N 6 + coreChunkLen N 7 = N := by
   unfold coreChunkLen coreChunkStart coreChunkEnd kCores9700X
+  have h0 : (N * 0) / 8 = 0 := by simp
+  have h8 : (N * 8) / 8 = N := Nat.mul_div_cancel N (by decide)
+  have h01 : (N * 0) / 8 ≤ (N * 1) / 8 := div_le_div_right_compat (Nat.mul_le_mul_left N (by decide))
+  have h12 : (N * 1) / 8 ≤ (N * 2) / 8 := div_le_div_right_compat (Nat.mul_le_mul_left N (by decide))
+  have h23 : (N * 2) / 8 ≤ (N * 3) / 8 := div_le_div_right_compat (Nat.mul_le_mul_left N (by decide))
+  have h34 : (N * 3) / 8 ≤ (N * 4) / 8 := div_le_div_right_compat (Nat.mul_le_mul_left N (by decide))
+  have h45 : (N * 4) / 8 ≤ (N * 5) / 8 := div_le_div_right_compat (Nat.mul_le_mul_left N (by decide))
+  have h56 : (N * 5) / 8 ≤ (N * 6) / 8 := div_le_div_right_compat (Nat.mul_le_mul_left N (by decide))
+  have h67 : (N * 6) / 8 ≤ (N * 7) / 8 := div_le_div_right_compat (Nat.mul_le_mul_left N (by decide))
+  have h78 : (N * 7) / 8 ≤ (N * 8) / 8 := div_le_div_right_compat (Nat.mul_le_mul_left N (by decide))
+  refine ⟨h0, h8, ?_⟩
+  change ((N * 1) / 8 - (N * 0) / 8) + ((N * 2) / 8 - (N * 1) / 8) +
+    ((N * 3) / 8 - (N * 2) / 8) + ((N * 4) / 8 - (N * 3) / 8) +
+    ((N * 5) / 8 - (N * 4) / 8) + ((N * 6) / 8 - (N * 5) / 8) +
+    ((N * 7) / 8 - (N * 6) / 8) + ((N * 8) / 8 - (N * 7) / 8) = N
+  rw [h0, h8] at *
+  generalize (N * 1) / 8 = a1 at h01 h12 ⊢
+  generalize (N * 2) / 8 = a2 at h12 h23 ⊢
+  generalize (N * 3) / 8 = a3 at h23 h34 ⊢
+  generalize (N * 4) / 8 = a4 at h34 h45 ⊢
+  generalize (N * 5) / 8 = a5 at h45 h56 ⊢
+  generalize (N * 6) / 8 = a6 at h56 h67 ⊢
+  generalize (N * 7) / 8 = a7 at h67 h78 ⊢
   omega
 
 -- ============================================================================
@@ -849,7 +884,7 @@ theorem ryzen9700x_8core_partition_disjoint
   have h_c1 : c1 < 8 := Nat.lt_trans h_lt h_c2
   have h_le : c1 + 1 ≤ c2 := h_lt
   have h_mul : N * (c1 + 1) ≤ N * c2 := Nat.mul_le_mul_left N h_le
-  have h_div : (N * (c1 + 1)) / 8 ≤ (N * c2) / 8 := Nat.div_le_div_right h_mul
+  have h_div : (N * (c1 + 1)) / 8 ≤ (N * c2) / 8 := div_le_div_right_compat h_mul
   refine ⟨h_c1, h_div, ?_⟩
   omega
 
@@ -2187,7 +2222,7 @@ theorem vllm_59628_gfx11_splitk_coverage_past_512
   have h_cov : seq_len ≤ num_splits * ((seq_len + num_splits - 1) / num_splits) := by
     omega
   have h_pos : 0 < (seq_len + num_splits - 1) / num_splits :=
-    Nat.div_pos (by omega) h_splits
+    div_pos_compat (by omega) h_splits
   have h_tok_lt : tok < num_splits * ((seq_len + num_splits - 1) / num_splits) :=
     Nat.lt_of_lt_of_le h_tok h_cov
   have h_div_lt : tok / ((seq_len + num_splits - 1) / num_splits) < num_splits := by
@@ -3527,7 +3562,7 @@ theorem wave32_radix_select_min_p_threshold_monotone
       (minPThreshold p_max min_p2 ≤ prob → minPThreshold p_max min_p1 ≤ prob) := by
   have h_mul : p_max * min_p1 ≤ p_max * min_p2 := Nat.mul_le_mul_left p_max h_le
   have h_div : (p_max * min_p1) / kMinPFixedScale ≤ (p_max * min_p2) / kMinPFixedScale :=
-    Nat.div_le_div_right h_mul
+    div_le_div_right_compat h_mul
   refine ⟨h_div, ?_⟩
   intro h_surv
   exact Nat.le_trans h_div h_surv

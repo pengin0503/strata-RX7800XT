@@ -399,13 +399,19 @@ class KvPageCompactor {
   // Allocates a new physical page and appends it at the end of the logical table.
   // Returns kInvalidPage if the pool is exhausted (caller should compact first).
   [[nodiscard]] PageId append_page(float initial_score = 0.0f) {
+    page_table_.reserve(page_table_.size() + 1U);
     const PageId phys = pool_.allocate();
     if (phys == kInvalidPage) {
       return kInvalidPage;
     }
     const uint32_t logical_idx = static_cast<uint32_t>(page_table_.size());
-    page_table_.push_back(phys);
-    tracker_.register_page(logical_idx, phys, initial_score);
+    try {
+      tracker_.register_page(logical_idx, phys, initial_score);
+      page_table_.push_back(phys);
+    } catch (...) {
+      pool_.free(phys);
+      throw;
+    }
     return phys;
   }
 
@@ -460,6 +466,7 @@ class KvPageCompactor {
                       [this](uint32_t a, uint32_t b) noexcept {
       const auto* ea = tracker_.entry(a);
       const auto* eb = tracker_.entry(b);
+      if (!ea || !eb) return a < b;
       if (ea->heavy_hitter_score != eb->heavy_hitter_score) {
         return ea->heavy_hitter_score < eb->heavy_hitter_score;
       }
@@ -508,7 +515,7 @@ class KvPageCompactor {
     const uint32_t logical_len = static_cast<uint32_t>(page_table_.size());
     for (uint32_t lidx = 0U; lidx < logical_len; ++lidx) {
       const PageId pid = page_table_[lidx];
-      if (pid != kInvalidPage) {
+      if (pid != kInvalidPage && pid < pool_.max_pages()) {
         phys_to_logical[pid] = lidx;
       }
     }

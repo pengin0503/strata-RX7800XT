@@ -30,11 +30,6 @@
 //   - strata/gfx1101/{arch_and_mem,wave32_dpp,fast_math_asm,quant_cvt,wmma_tile}.cuh
 //   - strata/quant/strata-quant-common.h (canonical ggml block layouts & codebooks)
 
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <cmath>
-#include <cstdint>
-
 #include "strata/gfx1101/arch_and_mem.cuh"
 #include "strata/gfx1101/fast_math_asm.cuh"
 #include "strata/gfx1101/quant_cvt.cuh"
@@ -96,7 +91,7 @@ void glimmer_dp4a_gemv_q3_k_gfx1101(
     int M,
     int N) {
   static_assert(K % 256 == 0, "K must be a multiple of 256");
-  if (M <= 0 || N <= 0) return;
+  if (W_q3k == nullptr || X_q8_1 == nullptr || Y == nullptr || M <= 0 || N <= 0) return;
 
   constexpr int NB = K / 256;
   constexpr int Q8_PER_ROW = K / 32;
@@ -195,7 +190,7 @@ void glimmer_dp4a_gemv_iq3_s_gfx1101(
     int M,
     int N) {
   static_assert(K % 256 == 0, "K must be a multiple of 256");
-  if (M <= 0 || N <= 0) return;
+  if (W_iq3s == nullptr || X_q8_1 == nullptr || Y == nullptr || M <= 0 || N <= 0) return;
 
   __shared__ uint32_t s_iq3s_grid[512];  // 2 KiB LDS codebook
   for (int i = threadIdx.x; i < 512; i += blockDim.x) {
@@ -276,7 +271,7 @@ void glimmer_wmma_iq3_xxs_gfx1101(
     int M,
     int N) {
   static_assert(K % 256 == 0, "K must be a multiple of 256");
-  if (M <= 0 || N <= 0) return;
+  if (W_iq3xxs == nullptr || A == nullptr || Y == nullptr || M <= 0 || N <= 0) return;
 
 #if GLIMMER_MCKP_GFX11_WMMA
   constexpr int NB = K / 256;
@@ -344,10 +339,10 @@ void glimmer_wmma_iq3_xxs_gfx1101(
           for (int j = 0; j < 4; ++j) {
             const float v1 = static_cast<float>((g1 >> (8 * j)) & 0xFFU);
             const float v2 = static_cast<float>((g2 >> (8 * j)) & 0xFFU);
-            b_frag[l_sub * 8 + j] =
-                static_cast<_Float16>(db * v1 * (((sg & (1U << j)) != 0U) ? -1.0f : 1.0f));
-            b_frag[l_sub * 8 + j + 4] =
-                static_cast<_Float16>(db * v2 * (((sg & (1U << (j + 4))) != 0U) ? -1.0f : 1.0f));
+            const float fv1 = db * v1 * (((sg & (1U << j)) != 0U) ? -1.0f : 1.0f);
+            const float fv2 = db * v2 * (((sg & (1U << (j + 4))) != 0U) ? -1.0f : 1.0f);
+            b_frag[l_sub * 8 + j] = static_cast<_Float16>(fminf(fmaxf(fv1, -65504.0f), 65504.0f));
+            b_frag[l_sub * 8 + j + 4] = static_cast<_Float16>(fminf(fmaxf(fv2, -65504.0f), 65504.0f));
           }
         }
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc);
@@ -388,7 +383,7 @@ void glimmer_wmma_iq3_s_gfx1101(
     int M,
     int N) {
   static_assert(K % 256 == 0, "K must be a multiple of 256");
-  if (M <= 0 || N <= 0) return;
+  if (W_iq3s == nullptr || A == nullptr || Y == nullptr || M <= 0 || N <= 0) return;
 
 #if GLIMMER_MCKP_GFX11_WMMA
   constexpr int NB = K / 256;
@@ -462,10 +457,10 @@ void glimmer_wmma_iq3_s_gfx1101(
           for (int j = 0; j < 4; ++j) {
             const float v1 = static_cast<float>((g1 >> (8 * j)) & 0xFFU);
             const float v2 = static_cast<float>((g2 >> (8 * j)) & 0xFFU);
-            b_frag[l_sub * 8 + j] =
-                static_cast<_Float16>(db * v1 * (((sg & (1U << j)) != 0U) ? -1.0f : 1.0f));
-            b_frag[l_sub * 8 + j + 4] =
-                static_cast<_Float16>(db * v2 * (((sg & (1U << (j + 4))) != 0U) ? -1.0f : 1.0f));
+            const float fv1 = db * v1 * (((sg & (1U << j)) != 0U) ? -1.0f : 1.0f);
+            const float fv2 = db * v2 * (((sg & (1U << (j + 4))) != 0U) ? -1.0f : 1.0f);
+            b_frag[l_sub * 8 + j] = static_cast<_Float16>(fminf(fmaxf(fv1, -65504.0f), 65504.0f));
+            b_frag[l_sub * 8 + j + 4] = static_cast<_Float16>(fminf(fmaxf(fv2, -65504.0f), 65504.0f));
           }
         }
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc);
@@ -506,7 +501,7 @@ void glimmer_wmma_q3_k_gfx1101(
     int M,
     int N) {
   static_assert(K % 256 == 0, "K must be a multiple of 256");
-  if (M <= 0 || N <= 0) return;
+  if (W_q3k == nullptr || A == nullptr || Y == nullptr || M <= 0 || N <= 0) return;
 
 #if GLIMMER_MCKP_GFX11_WMMA
   constexpr int NB = K / 256;
@@ -574,7 +569,8 @@ void glimmer_wmma_q3_k_gfx1101(
         const int idx = q_off + e;
         const int32_t low2 = static_cast<int32_t>((qs[idx] >> shift_q) & 3U);
         const int32_t high = ((hmask[idx & 31] & hm_bit) != 0U) ? 0 : 4;
-        b_frag[e] = static_cast<_Float16>(dl * static_cast<float>(low2 - high));
+        const float fv = dl * static_cast<float>(low2 - high);
+        b_frag[e] = static_cast<_Float16>(fminf(fmaxf(fv, -65504.0f), 65504.0f));
       }
       acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc);
     }
@@ -651,7 +647,7 @@ void glimmer_fused_gate_up_swiglu_iq3_xxs_gfx1101(
     _Float16* __restrict__ Y_out,
     int N) {
   static_assert(K % 256 == 0, "K must be a multiple of 256");
-  if (N <= 0) return;
+  if (W_gate_iq3xxs == nullptr || W_up_iq3xxs == nullptr || X_q8_1 == nullptr || Y_out == nullptr || N <= 0) return;
 
   constexpr int NB = K / 256;
   constexpr int Q8_PER_ROW = K / 32;
@@ -737,7 +733,9 @@ void glimmer_fused_qkv_gate_iq3_xxs_q8_0_gfx1101(
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
-  if (q_dim <= 0 || kv_dim <= 0) return;
+  if (W_q_iq3xxs == nullptr || W_k_q8_0 == nullptr || W_v_q8_0 == nullptr || W_gate_iq3xxs == nullptr ||
+      X_q8_1 == nullptr || Y_q == nullptr || Y_k == nullptr || Y_v == nullptr ||
+      Y_gate == nullptr || q_dim <= 0 || kv_dim <= 0) return;
   const int64_t global_row = static_cast<int64_t>(blockIdx.x) * 4LL + warp_id;
   const int64_t total_rows = 2LL * static_cast<int64_t>(q_dim) + 2LL * static_cast<int64_t>(kv_dim);
 
@@ -831,6 +829,7 @@ void glimmer_centered_rmsnorm_quant_q8_1_gfx1101(
     block_q8_1* __restrict__ out_q8_1,
     float eps) {
   static_assert(H % 32 == 0, "H must be a multiple of 32");
+  if (x_in == nullptr || norm_w == nullptr || out_q8_1 == nullptr) return;
   constexpr int NBLK = H / 32;
   const int lane = static_cast<int>(threadIdx.x);
   __shared__ float s_x[H];
@@ -903,6 +902,7 @@ void glimmer_post_ffw_norm_res_cvec_hook_q8_1_gfx1101(
     float post_eps,
     float next_eps) {
   static_assert(H % 32 == 0, "H must be a multiple of 32");
+  if (ffw_out == nullptr || post_ffw_norm_w == nullptr || residual_io == nullptr) return;
   constexpr int NBLK = H / 32;
   const int lane = static_cast<int>(threadIdx.x);
   __shared__ float s_buf[H];
@@ -2181,9 +2181,12 @@ void glimmer_flash_prefill_swa_gate_gfx1101(
         continue;
       }
 
+      constexpr float kLog2E = 1.4426950408889634f;
       const float m_new = fmaxf(m_i, score);
-      const float exp_diff = isfinite(m_i) ? expf(m_i - m_new) : 0.0f;
-      const float p = expf(score - m_new);
+      const float dm = m_i - m_new;
+      const float ds = score - m_new;
+      const float exp_diff = (isfinite(dm) && dm > -88.0f) ? exp2f(dm * kLog2E) : 0.0f;
+      const float p = (isfinite(ds) && ds > -88.0f) ? exp2f(ds * kLog2E) : 0.0f;
       const float safe_exp_diff = strata::gfx1101::math::sanitize_finite_f32(exp_diff);
       const float safe_p = strata::gfx1101::math::sanitize_finite_f32(p);
 
@@ -2209,7 +2212,7 @@ void glimmer_flash_prefill_swa_gate_gfx1101(
     float gv = strata::gfx1101::math::sanitize_finite_f32(
         strata::gfx1101::cvt::f16_to_f32(nt_load_u16(attn_gate + g_off)));
     gv = fminf(fmaxf(gv, -80.0f), 80.0f);
-    gate_scale = strata::gfx1101::math::sanitize_finite_f32(1.0f / (1.0f + expf(-gv)), 0.0f);
+    gate_scale = strata::gfx1101::math::safe_sigmoid_f32(gv);
   }
 
   const float final_scale = strata::gfx1101::math::sanitize_finite_f32(inv_l * gate_scale);
@@ -2312,11 +2315,11 @@ void glimmer_rope_fused_qkv_prefill_gfx1101(
   if (is_global_layer == 0) {
     constexpr int HALF_DIM = HEAD_DIM / 2;  // 64 -> 2 pairs per Wave32 lane
     const float pos_f = static_cast<float>(base_pos + tok);
+    const float neg_log2_theta_div64 = -log2f(safe_theta) * (2.0f / static_cast<float>(HEAD_DIM));
 #pragma unroll
     for (int p = 0; p < HALF_DIM / 32; ++p) {
       const int d = lane + p * 32;
-      const float exp_arg = -2.0f * static_cast<float>(d) / static_cast<float>(HEAD_DIM);
-      const float inv_freq = strata::gfx1101::math::sanitize_finite_f32(powf(safe_theta, exp_arg));
+      const float inv_freq = strata::gfx1101::math::sanitize_finite_f32(exp2f(neg_log2_theta_div64 * static_cast<float>(d)));
       const float angle = strata::gfx1101::math::sanitize_finite_f32(pos_f * inv_freq);
       float s_val = 0.0f;
       float c_val = 1.0f;
@@ -2483,9 +2486,12 @@ void glimmer_paged_attn_decode_gqa16_gfx1101(
         continue;
       }
 
+      constexpr float kLog2E = 1.4426950408889634f;
       const float m_new = fmaxf(m_i, score);
-      const float exp_diff = isfinite(m_i) ? expf(m_i - m_new) : 0.0f;
-      const float p = expf(score - m_new);
+      const float dm = m_i - m_new;
+      const float ds = score - m_new;
+      const float exp_diff = (isfinite(dm) && dm > -88.0f) ? exp2f(dm * kLog2E) : 0.0f;
+      const float p = (isfinite(ds) && ds > -88.0f) ? exp2f(ds * kLog2E) : 0.0f;
       const float safe_exp_diff = strata::gfx1101::math::sanitize_finite_f32(exp_diff);
       const float safe_p = strata::gfx1101::math::sanitize_finite_f32(p);
 
@@ -2511,7 +2517,7 @@ void glimmer_paged_attn_decode_gqa16_gfx1101(
     float gv = strata::gfx1101::math::sanitize_finite_f32(
         strata::gfx1101::cvt::f16_to_f32(nt_load_u16(attn_gate + g_off)));
     gv = fminf(fmaxf(gv, -80.0f), 80.0f);
-    gate_scale = strata::gfx1101::math::sanitize_finite_f32(1.0f / (1.0f + expf(-gv)), 0.0f);
+    gate_scale = strata::gfx1101::math::safe_sigmoid_f32(gv);
   }
 
   const float final_scale = strata::gfx1101::math::sanitize_finite_f32(inv_l * gate_scale);
@@ -2906,11 +2912,6 @@ void glimmer_rdna3_wmma_isa_prefill_gfx1101(
   for (int kt = 0; kt < num_k_tiles; ++kt) {
     const int k_base = kt * BK;
 
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
-    // Hint instruction clause grouping for global tile loads
-    asm volatile("s_clause 0x3" :::);
-#endif
-
     // Cooperative align-safe load of A tile [BM, BK] = 512 elems (4 elems/thread)
     for (int idx = tid; idx < BM * BK; idx += 128) {
       const int r = idx / BK;
@@ -2941,10 +2942,6 @@ void glimmer_rdna3_wmma_isa_prefill_gfx1101(
       sB[r][c] = static_cast<_Float16>(v);
     }
 
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
-    // Drain outstanding global memory loads before LDS visibility barrier
-    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-#endif
     strata::gfx1101::isa::lds_barrier();
 
     // Load 16x16 A and B fragments into Wave32 WMMA register layout
@@ -2955,10 +2952,6 @@ void glimmer_rdna3_wmma_isa_prefill_gfx1101(
       frag_a[k] = sA[warp_m + lane_col][k];
       frag_b[k] = sB[k][warp_n + lane_col];
     }
-
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#endif
 
     // Invoke RDNA3 Wave32 16x16x16 FP16->FP32 WMMA ISA tile
 #if GLIMMER_MCKP_GFX11_WMMA
@@ -3263,7 +3256,8 @@ void glimmer_rdna3_bpermute_rope_f32_gfx1101(
   }
 
   const int half_dim = HEAD_DIM >> 1;
-  const int32_t pos = (positions != nullptr) ? positions[tok] : static_cast<int32_t>(tok);
+  const int32_t raw_pos = (positions != nullptr) ? positions[tok] : static_cast<int32_t>(tok);
+  const int32_t pos = (raw_pos > 0) ? raw_pos : 0;
   const size_t base_off =
       (static_cast<size_t>(tok) * static_cast<size_t>(num_heads) + static_cast<size_t>(head)) *
       static_cast<size_t>(HEAD_DIM);
@@ -3744,9 +3738,7 @@ void glimmer_rdna3_dpp_wave32_softmax_gfx1101(
   constexpr float kNegInf = -3.402823466e+38f;
 
   if (N <= 32) {
-    const float logit = (lane < N)
-                            ? strata::gfx1101::math::sanitize_finite_f32(x_row[lane])
-                            : kNegInf;
+    const float logit = (lane < N && isfinite(x_row[lane])) ? x_row[lane] : kNegInf;
     float row_max = 0.0f;
     float row_inv_sum = 0.0f;
     const float prob = rdna3_p15::rdna3_wave32_dpp_softmax_norm(logit, row_max, row_inv_sum);
@@ -3762,25 +3754,28 @@ void glimmer_rdna3_dpp_wave32_softmax_gfx1101(
 
   for (int base = 0; base < N; base += 32) {
     const int idx = base + lane;
-    const float logit = (idx < N)
-                            ? strata::gfx1101::math::sanitize_finite_f32(x_row[idx])
-                            : kNegInf;
+    const float logit = (idx < N && isfinite(x_row[idx])) ? x_row[idx] : kNegInf;
     float tile_max = 0.0f;
     float tile_inv_sum = 0.0f;
     (void)rdna3_p15::rdna3_wave32_dpp_softmax_norm(logit, tile_max, tile_inv_sum);
 
     const float tile_sum = (tile_inv_sum > 0.0f) ? (1.0f / tile_inv_sum) : 0.0f;
+    constexpr float kLog2E = 1.4426950408889634f;
     const float new_max = fmaxf(running_max, tile_max);
-    const float scale_old = (running_max > kNegInf) ? expf(running_max - new_max) : 0.0f;
-    const float scale_tile = (tile_max > kNegInf) ? expf(tile_max - new_max) : 0.0f;
+    const float d_old = running_max - new_max;
+    const float d_tile = tile_max - new_max;
+    const float scale_old = (running_max > kNegInf && isfinite(d_old) && d_old > -88.0f) ? exp2f(d_old * kLog2E) : 0.0f;
+    const float scale_tile = (tile_max > kNegInf && isfinite(d_tile) && d_tile > -88.0f) ? exp2f(d_tile * kLog2E) : 0.0f;
     running_sum = running_sum * scale_old + tile_sum * scale_tile;
     running_max = new_max;
   }
 
   const float inv_total = (running_sum > 0.0f) ? (1.0f / running_sum) : 0.0f;
   for (int idx = lane; idx < N; idx += 32) {
+    constexpr float kLog2E = 1.4426950408889634f;
     const float logit = strata::gfx1101::math::sanitize_finite_f32(x_row[idx]);
-    const float val = expf(logit - running_max) * inv_total;
+    const float dl = logit - running_max;
+    const float val = ((isfinite(dl) && dl > -88.0f) ? exp2f(dl * kLog2E) : 0.0f) * inv_total;
     y_row[idx] = strata::gfx1101::math::sanitize_finite_f32(val);
   }
 }
@@ -3953,7 +3948,7 @@ void glimmer_rdna3_dpp_layernorm_gelu_gfx1101(
 
   const float* x_row = X + static_cast<size_t>(row) * static_cast<size_t>(N);
   float* y_row = Y + static_cast<size_t>(row) * static_cast<size_t>(N);
-  const float safe_eps = (eps > 0.0f) ? eps : 1.0e-5f;
+  const float safe_eps = (isfinite(eps) && eps > 0.0f) ? eps : 1.0e-5f;
 
   // Fast path: exact Wave32 width (N == 32), single-wave zero-LDS DPP fused op.
   if (N == 32) {
@@ -4019,7 +4014,7 @@ template __global__ void glimmer_rdna3_bfe_iq4xs_wave32_gemv_gfx1101<4096>(
 //   - Zero LDS (0 B __shared__) across both kernels
 //   - Uses:
 //       * rdna3_p17::rdna3_wave32_dpp_qknorm_d128_lane(float& x0, float& x1, float& x2, float& x3, float eps)
-//       * rdna3_p17::rdna3_fast_sigmoid_mul_f32(float gate, float val)
+//       * rdna3_p17::rdna3_fast_sigmoid_mul_f32(float attn, float gate)
 //       * rdna3_p17::rdna3_swa_ring_slot(uint32_t pos, uint32_t swa_window)
 //       * rdna3_p14::rdna3_wave32_dpp_reduce_sum_f32(float val)
 // ============================================================================
@@ -4082,24 +4077,26 @@ void glimmer_rdna3_fused_qknorm_rope_gqa16_gfx1101(
   float x2 = strata::gfx1101::math::sanitize_finite_f32(base_ptr[d_base + 2]);
   float x3 = strata::gfx1101::math::sanitize_finite_f32(base_ptr[d_base + 3]);
 
-  const float safe_eps = (eps > 0.0f) ? eps : 1.0e-5f;
+  const float safe_eps = (isfinite(eps) && eps > 0.0f) ? eps : 1.0e-5f;
   rdna3_p17::rdna3_wave32_dpp_qknorm_d128_lane(x0, x1, x2, x3, 1.0f, 1.0f, 1.0f, 1.0f, safe_eps);
 
   if (is_q_head) {
-    x0 *= q_scale;
-    x1 *= q_scale;
-    x2 *= q_scale;
-    x3 *= q_scale;
+    const float safe_q_scale = strata::gfx1101::math::sanitize_finite_f32(q_scale, 1.0f);
+    x0 *= safe_q_scale;
+    x1 *= safe_q_scale;
+    x2 *= safe_q_scale;
+    x3 *= safe_q_scale;
   }
 
   // Conditional interleaved RoPE: enabled for 39 SWA layers, bypassed for 13 Global NoPE layers.
   // Contiguous 4 elems/lane keeps pairs (d_base+0, d_base+1) and (d_base+2, d_base+3) lane-local.
-  if (apply_rope && rope_theta > 0.0f) {
-    const int pos = (positions != nullptr) ? positions[tok] : tok;
+  if (apply_rope && isfinite(rope_theta) && rope_theta > 0.0f) {
+    const int raw_pos = (positions != nullptr) ? positions[tok] : tok;
+    const int pos = (raw_pos > 0) ? raw_pos : 0;
     const float f_pos = static_cast<float>(pos);
+    const float neg_log2_theta_div64 = -log2f(rope_theta) / 64.0f;
 
-    const float exp0 = -static_cast<float>(d_base + 0) / static_cast<float>(kHeadDim);
-    const float angle0 = f_pos * powf(rope_theta, exp0);
+    const float angle0 = f_pos * exp2f(neg_log2_theta_div64 * static_cast<float>(d_base >> 1));
     const float cos0 = cosf(angle0);
     const float sin0 = sinf(angle0);
     const float r0 = fmaf(x0, cos0, -x1 * sin0);
@@ -4107,8 +4104,7 @@ void glimmer_rdna3_fused_qknorm_rope_gqa16_gfx1101(
     x0 = r0;
     x1 = r1;
 
-    const float exp1 = -static_cast<float>(d_base + 2) / static_cast<float>(kHeadDim);
-    const float angle1 = f_pos * powf(rope_theta, exp1);
+    const float angle1 = f_pos * exp2f(neg_log2_theta_div64 * static_cast<float>((d_base >> 1) + 1));
     const float cos1 = cosf(angle1);
     const float sin1 = sinf(angle1);
     const float r2 = fmaf(x2, cos1, -x3 * sin1);
@@ -4185,6 +4181,9 @@ void glimmer_rdna3_fused_gated_attn_swa_decode_gfx1101(
   const float q2 = strata::gfx1101::math::sanitize_finite_f32(q_ptr[d_base + 2]);
   const float q3 = strata::gfx1101::math::sanitize_finite_f32(q_ptr[d_base + 3]);
 
+  if (cur_pos == 0xFFFFFFFFU) return;
+  const float safe_attn_scale =
+      (isfinite(attn_scale) && attn_scale > 0.0f) ? attn_scale : (1.0f / sqrtf(static_cast<float>(kHeadDim)));
   const uint32_t seq_len = cur_pos + 1U;
   const uint32_t start_pos = (seq_len > swa_window) ? (seq_len - swa_window) : 0U;
   const size_t kv_head_stride = static_cast<size_t>(swa_window) * static_cast<size_t>(kHeadDim);
@@ -4215,27 +4214,36 @@ void glimmer_rdna3_fused_gated_attn_swa_decode_gfx1101(
 
     const float score =
         strata::gfx1101::math::sanitize_finite_f32(
-            rdna3_p14::rdna3_wave32_dpp_reduce_sum_f32(partial) * attn_scale);
+            rdna3_p14::rdna3_wave32_dpp_reduce_sum_f32(partial) * safe_attn_scale, -INFINITY);
+    if (!isfinite(score)) continue;
 
+    constexpr float kLog2E = 1.4426950408889634f;
     const float new_max = fmaxf(running_max, score);
-    const float alpha = (running_max > kNegInf) ? expf(running_max - new_max) : 0.0f;
-    const float beta = expf(score - new_max);
+    const float d_old = running_max - new_max;
+    const float d_cur = score - new_max;
+    const float alpha = (running_max > kNegInf && isfinite(d_old) && d_old > -88.0f) ? exp2f(d_old * kLog2E) : 0.0f;
+    const float beta = (isfinite(d_cur) && d_cur > -88.0f) ? exp2f(d_cur * kLog2E) : 0.0f;
 
     running_sum = fmaf(running_sum, alpha, beta);
     running_max = new_max;
 
-    const float v0 = strata::gfx1101::math::sanitize_finite_f32(v_base[off + 0]);
-    const float v1 = strata::gfx1101::math::sanitize_finite_f32(v_base[off + 1]);
-    const float v2 = strata::gfx1101::math::sanitize_finite_f32(v_base[off + 2]);
-    const float v3 = strata::gfx1101::math::sanitize_finite_f32(v_base[off + 3]);
-
-    o0 = fmaf(o0, alpha, beta * v0);
-    o1 = fmaf(o1, alpha, beta * v1);
-    o2 = fmaf(o2, alpha, beta * v2);
-    o3 = fmaf(o3, alpha, beta * v3);
+    o0 *= alpha;
+    o1 *= alpha;
+    o2 *= alpha;
+    o3 *= alpha;
+    if (beta > 0.0f) {
+      const float v0 = strata::gfx1101::math::sanitize_finite_f32(v_base[off + 0]);
+      const float v1 = strata::gfx1101::math::sanitize_finite_f32(v_base[off + 1]);
+      const float v2 = strata::gfx1101::math::sanitize_finite_f32(v_base[off + 2]);
+      const float v3 = strata::gfx1101::math::sanitize_finite_f32(v_base[off + 3]);
+      o0 = fmaf(beta, v0, o0);
+      o1 = fmaf(beta, v1, o1);
+      o2 = fmaf(beta, v2, o2);
+      o3 = fmaf(beta, v3, o3);
+    }
   }
 
-  const float inv_sum = (running_sum > 0.0f) ? (1.0f / running_sum) : 0.0f;
+  const float inv_sum = (running_sum > 0.0f && isfinite(running_sum)) ? (1.0f / running_sum) : 0.0f;
   const float* g_ptr = attn_gate + static_cast<size_t>(q_head) * static_cast<size_t>(kHeadDim);
   float* out_ptr = Out + static_cast<size_t>(q_head) * static_cast<size_t>(kHeadDim);
 

@@ -22787,10 +22787,65 @@ int main(int argc, char** argv) {
                         bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
                     }
                     const auto tco = Clock::now();
-                    std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
-                                 used.size(), (long long) lead.n);
+                    // v0.2.37 #10286: STRATA_COALESCE_COLD_DF2=1 (opt-in, default OFF)
+                    // DFlash2 only consumes prompt taps from [max(0, n - 2047), n). Pausing tap_layers_
+                    // via set_taps({}) for the pre-tail prefix [q, min(r, n - 2047)) unlocks joint
+                    // layer-major prefill (sp.run_multi) while RAII-restoring taps for the <= 2047-token tail.
+                    static const bool coalesce_cold_df2 = [] {
+                        const char* env = std::getenv("STRATA_COALESCE_COLD_DF2");
+                        return env != nullptr && env[0] != '\0' && env[0] != '0';
+                    }();
+                    const bool df2_block_input = (o.draft_tap == "block-input");
+                    struct CoReadDf2SplitPlan {
+                        bool split = false;
+                        int64_t df2_tail_first = 0;
+                        int64_t multi_n = 0;
+                        int64_t tail_pos = 0;
+                        int64_t tail_n = 0;
+                    } df2_split{};
+                    df2_split.df2_tail_first = std::max<int64_t>(0, n - 2047);
+                    df2_split.multi_n = std::max<int64_t>(0, r - q);
+                    df2_split.tail_pos = r;
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (coalesce_cold_df2 && use_df2 && !multi_gpu &&
+                        !df2.tap_layers().empty() && q < r && q < df2_split.df2_tail_first) {
+                        const int64_t split_end = std::min<int64_t>(r, df2_split.df2_tail_first);
+                        df2_split.split = true;
+                        df2_split.multi_n = split_end - q;
+                        df2_split.tail_pos = split_end;
+                        df2_split.tail_n = r - split_end;
+                    }
+#else
+                    (void) coalesce_cold_df2;
+                    (void) df2_block_input;
+#endif
+                    if (df2_split.split) segs[0].n = df2_split.multi_n;
+                    std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens%s\n",
+                                 used.size(), (long long) segs[0].n,
+                                 df2_split.tail_n > 0 ? " (+DF2 tail)" : "");
                     std::fflush(stderr);
-                    if (!sp.run_multi(segs, ce)) {
+                    bool multi_ok = false;
+                    {
+#if defined(STRATA_HAVE_DFLASH2)
+                        struct Df2TapPauseGuard {
+                            strata::prefill::Prefill& pf;
+                            const std::vector<int>& layers;
+                            int64_t first_pos;
+                            bool block_input;
+                            bool active;
+                            Df2TapPauseGuard(strata::prefill::Prefill& p, const std::vector<int>& l,
+                                             int64_t fp, bool bi, bool act)
+                                : pf(p), layers(l), first_pos(fp), block_input(bi), active(act) {
+                                if (active) pf.set_taps({}, 0, 2048, block_input);
+                            }
+                            ~Df2TapPauseGuard() {
+                                if (active) pf.set_taps(layers, first_pos, 2048, block_input);
+                            }
+                        } tap_pause(sp, df2.tap_layers(), df2_split.df2_tail_first, df2_block_input, df2_split.split);
+#endif
+                        multi_ok = sp.run_multi(segs, ce);
+                    }
+                    if (!multi_ok) {
                         if (ce.rfind("prefill: multi-prompt read declined", 0) == 0) {   // nothing was read: the usual run
                             std::fprintf(stderr, "strata batch: co-read of %zu prompt(s) declined (%s)\n", used.size(), ce.c_str());
                             ce.clear();
@@ -22807,9 +22862,15 @@ int main(int argc, char** argv) {
                         std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
                     }
                     std::fflush(stdout);
+                    if (df2_split.tail_n > 0) {
+                        if (!sp.run(ids.data() + df2_split.tail_pos, df2_split.tail_n, df2_split.tail_pos, ce)) {
+                            return false;
+                        }
+                    }
                     std::fprintf(stderr, "strata batch: co-read: %zu more prompt(s) read in the same pass as this request's %lld tokens "
-                                         "(%.0f ms)\n", used.size(), (long long) lead.n,
-                                 std::chrono::duration<double, std::milli>(Clock::now() - tco).count());
+                                         "(%.0f ms%s)\n", used.size(), (long long) segs[0].n,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - tco).count(),
+                                 df2_split.tail_n > 0 ? ", +DF2 tail" : "");
                     return true;
                 };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
@@ -24638,6 +24699,17 @@ int main(int argc, char** argv) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
+                // STRATA_PLE_BONUS_EARLY=1 (opt-in, default OFF; v0.2.37 #10462): issue bonus-token PLE rows before draft.
+                static const bool ple_bonus_early = [] {
+                    const char* v = std::getenv("STRATA_PLE_BONUS_EARLY");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                if (ple_bonus_early && ss.ple.ready() && ss.ple.table != nullptr) {
+                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                    uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                    strata::kernels::ngram_rows(&outv[(size_t) a_], prev, 1, ss.ple.consts, rows16);
+                    ss.ple.table->prefetch_rows(rows16);
+                }
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)

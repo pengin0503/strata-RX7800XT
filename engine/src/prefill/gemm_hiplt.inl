@@ -709,10 +709,12 @@ HipLtCachedAlgo& resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipb
 #if defined(HIPBLASLT_VERSION_MAJOR) && (HIPBLASLT_VERSION_MAJOR * 100000 + HIPBLASLT_VERSION_MINOR * 100 + HIPBLASLT_VERSION_PATCH >= 100500)
     if (!row->kernel_name.empty()) {
         const std::string& actual_name = sol_it->second.kernel_name;
-        if (!actual_name.empty() && actual_name != row->kernel_name) {
+        const bool cross_version = (state.runtime_version != 0 && state.table.version() != 0 &&
+                                    state.runtime_version != state.table.version());
+        if ((actual_name.empty() && cross_version) || (!actual_name.empty() && actual_name != row->kernel_name)) {
             if (verbose) {
-                std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d kernel '%s' != V2 expected '%s'\n",
-                             row->solution_id, actual_name.c_str(), row->kernel_name.c_str());
+                std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d kernel '%s' != V2 expected '%s' (cross_version=%d)\n",
+                             row->solution_id, actual_name.c_str(), row->kernel_name.c_str(), cross_version ? 1 : 0);
             }
             return store_and_return(std::move(resolved));
         }

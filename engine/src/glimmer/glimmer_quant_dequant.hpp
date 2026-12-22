@@ -436,8 +436,23 @@ inline bool dequantize_row_iq3_s(const uint8_t* src, float* dst, size_t n) noexc
     case mckp::GgmlType::kQ6_K:    return dequantize_row_q6_k(src, dst, n);
     case mckp::GgmlType::kIQ3_XXS: return dequantize_row_iq3_xxs(src, dst, n);
     case mckp::GgmlType::kIQ3_S:   return dequantize_row_iq3_s(src, dst, n);
-    case mckp::GgmlType::kIQ4_XS:
-      return false;
+    case mckp::GgmlType::kQ2_0:
+    case mckp::GgmlType::kQ2_K:
+    case mckp::GgmlType::kIQ2_XXS:
+    case mckp::GgmlType::kIQ2_XS:
+    case mckp::GgmlType::kIQ2_S:
+    case mckp::GgmlType::kIQ1_S:
+    case mckp::GgmlType::kIQ1_M:
+    case mckp::GgmlType::kIQ4_XS: {
+      if (!mckp::dequantize_row_f32(
+              type, std::span<const uint8_t>(src, need), std::span<float>(dst, n))) {
+        return false;
+      }
+      for (size_t i = 0; i < n; ++i) {
+        dst[i] = sanitize_f32(dst[i]);
+      }
+      return true;
+    }
   }
   return false;
 }
@@ -461,10 +476,12 @@ inline bool dequantize_row_iq3_s(const uint8_t* src, float* dst, size_t n) noexc
   // Stream in stack-local 256-float chunks (zero heap allocation on hot path)
   float buf[256];
   const auto spec = mckp::quant_spec(type);
-  const size_t chunk_elems = (spec.qk >= 256U) ? 256U : ((spec.qk == 32U) ? 256U : 256U);
+  const size_t qk_sz = static_cast<size_t>(spec.qk);
+  const size_t chunk_elems = (qk_sz == 0U || qk_sz >= 256U) ? 256U : ((256U / qk_sz) * qk_sz);
   size_t pos = 0U;
   while (pos < k) {
-    const size_t step = std::min(chunk_elems, k - pos);
+    const size_t rem = k - pos;
+    const size_t step = (rem >= chunk_elems) ? chunk_elems : rem;
     const size_t byte_off = (pos / spec.qk) * spec.block_bytes;
     const size_t step_bytes = (step / spec.qk) * spec.block_bytes;
     if (!dequantize_row(type, w_row + byte_off, step_bytes, buf, step)) {

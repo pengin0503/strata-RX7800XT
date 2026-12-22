@@ -175,7 +175,7 @@ __global__ void __launch_bounds__(256, 2) pfg_hcdown_silu_w3_kernel(
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     const int N = nd + ni;
-    if (M <= 0 || N <= 0 || K <= 0) return;
+    if (!X || !Wd || !Wi || M <= 0 || nd < 0 || ni < 0 || N <= 0 || K <= 0 || ldx < K) return;
 
     __shared__ __align__(16) uint16_t sA[kW3TileBm][kW3Bk];
     __shared__ __align__(16) uint16_t sB[kW3TileBn][kW3Bk];
@@ -185,6 +185,7 @@ __global__ void __launch_bounds__(256, 2) pfg_hcdown_silu_w3_kernel(
     const int tid = threadIdx.x;
     const int m0 = static_cast<int>(blockIdx.y) * kW3TileBm;
     const int n0 = static_cast<int>(blockIdx.x) * kW3TileBn;
+    if (m0 >= M || n0 >= N) return;
 
     // 256 threads cooperatively load 64x64 uint16_t tile using 16B uint4 (2 chunks/thread).
     // Thread layout: sr = tid >> 3 (0..31), sq = tid & 7 (0..7).
@@ -210,15 +211,26 @@ __global__ void __launch_bounds__(256, 2) pfg_hcdown_silu_w3_kernel(
             const int r = sr + pass * 32;
             const int gm = min(m0 + r, M - 1);
             const int gn = min(n0 + r, N - 1);
-            const uint4 va = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm) * ldx + k0 + col);
+            const int sw_col = pfg_lds_xor_swizzle_col(r, col);
+            const uint16_t* x_ptr = X + static_cast<size_t>(gm) * ldx + k0 + col;
             const uint16_t* w_row = (gn < nd)
                 ? (Wd + static_cast<size_t>(gn) * K)
                 : (Wi + static_cast<size_t>(gn - nd) * K);
-            const uint4 vb = *reinterpret_cast<const uint4*>(w_row + k0 + col);
-
-            const int sw_col = pfg_lds_xor_swizzle_col(r, col);
-            *reinterpret_cast<uint4*>(&sA[r][sw_col]) = va;
-            *reinterpret_cast<uint4*>(&sB[r][sw_col]) = vb;
+            const uint16_t* w_ptr = w_row + k0 + col;
+            const bool vec_ok = (k0 + col + 8 <= K) &&
+                                ((reinterpret_cast<uintptr_t>(x_ptr) & 15u) == 0u) &&
+                                ((reinterpret_cast<uintptr_t>(w_ptr) & 15u) == 0u);
+            if (vec_ok) {
+                *reinterpret_cast<uint4*>(&sA[r][sw_col]) = *reinterpret_cast<const uint4*>(x_ptr);
+                *reinterpret_cast<uint4*>(&sB[r][sw_col]) = *reinterpret_cast<const uint4*>(w_ptr);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const bool in_k = (k0 + col + e) < K;
+                    sA[r][sw_col + e] = in_k ? x_ptr[e] : uint16_t{0};
+                    sB[r][sw_col + e] = in_k ? w_ptr[e] : uint16_t{0};
+                }
+            }
         }
         __syncthreads();
 

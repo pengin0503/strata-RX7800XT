@@ -371,6 +371,8 @@ def check_setting_parts(args: dict[str, Any], env: dict[str, str | None], ctx: C
                 bound_problems.append(f"{flag} {value}: below the safe minimum {bound['min']}")
             if "max" in bound and n > bound["max"]:
                 bound_problems.append(f"{flag} {value}: above the safe maximum {bound['max']}")
+        elif ("min" in bound or "max" in bound) and "choices" not in bound:
+            bound_problems.append(f"{flag} {value}: must be a finite number")
     return problems, bound_problems
 
 

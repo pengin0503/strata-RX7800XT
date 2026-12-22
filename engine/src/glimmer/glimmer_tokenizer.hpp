@@ -169,7 +169,9 @@ class Utf8StreamDecoder {
   // Invalid byte sequences are replaced with U+FFFD; trailing incomplete
   // multi-byte sequences (1..3 bytes) are buffered for the next token.
   [[nodiscard]] std::string feed(std::string_view bytes) {
-    pending_.append(bytes.data(), bytes.size());
+    if (!bytes.empty()) {
+      pending_.append(bytes.data(), bytes.size());
+    }
     std::string out;
     out.reserve(pending_.size());
 

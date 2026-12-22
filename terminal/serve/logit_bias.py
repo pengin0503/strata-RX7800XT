@@ -64,12 +64,6 @@ def _entry(value, vocab_size):
     global _last
     if not isinstance(value, (dict, list)) or len(value) < _CACHE_MIN:
         return [_normalize(value, vocab_size), None]
-    with _lock:
-        last = _last
-        if last is not None and last[0] is value and last[1] == len(value):
-            hit = last[2].get(vocab_size)
-            if hit is not None:
-                return hit
     try:
         key = (vocab_size, json.dumps(value, separators=(",", ":")))
     except (TypeError, ValueError):

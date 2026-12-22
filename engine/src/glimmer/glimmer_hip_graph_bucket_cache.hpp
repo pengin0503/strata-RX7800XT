@@ -53,6 +53,7 @@ struct GraphBucketKey {
   uint64_t adapter_epoch = 0ULL;
   uint32_t kv_format_id = 0u;
   uint64_t pointer_signature = 0ULL;
+  uint32_t kv_bucket = 0u;
 
   [[nodiscard]] constexpr bool operator==(const GraphBucketKey&) const noexcept = default;
 };
@@ -62,13 +63,15 @@ struct GraphBucketKey {
     bool is_tree_verify,
     uint64_t adapter_epoch,
     uint32_t kv_format_id,
-    uint64_t pointer_signature) noexcept {
+    uint64_t pointer_signature,
+    uint32_t kv_bucket = 0u) noexcept {
   return GraphBucketKey{
       .bucket_m = select_power_of_two_bucket(active_tokens),
       .is_tree_verify = is_tree_verify,
       .adapter_epoch = adapter_epoch,
       .kv_format_id = kv_format_id,
       .pointer_signature = pointer_signature,
+      .kv_bucket = kv_bucket,
   };
 }
 
@@ -86,6 +89,7 @@ struct GraphBucketKeyHash {
     h ^= splitmix64(k.adapter_epoch ^ 0xA0761D6478BD642FULL);
     h ^= splitmix64(static_cast<uint64_t>(k.kv_format_id) ^ 0xE7037ED1A0B428DBULL);
     h ^= splitmix64(k.pointer_signature ^ 0x8EBC6AF09C88C6E3ULL);
+    h ^= splitmix64(static_cast<uint64_t>(k.kv_bucket) ^ 0x517CC1B727220A95ULL);
     return static_cast<size_t>(splitmix64(h));
   }
 };

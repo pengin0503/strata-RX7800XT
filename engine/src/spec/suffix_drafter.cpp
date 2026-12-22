@@ -543,23 +543,27 @@ void SuffixDrafter::reset() {
         // occupied run starting at its home. Stopping at an earlier cleared
         // slot is safe: that visit already cleared the rest of the run.
         const size_t n = hist_.size();
-        if (!table_.empty() && n <= table_.size() / 64) {
+        if (!table_.empty() && n <= table_.size() / 8) {
             for (size_t end = 2; end < n; ++end) {
                 size_t i = (key_at(end) >> 1) & mask_;
                 while (table_[i]) { table_[i] = 0; i = (i + 1) & mask_; }
             }
-        } else if (!auto_sam_.empty() && n <= auto_sam_.size() / 64) {
+        } else if (!table_.empty()) {
+            std::fill(table_.begin(), table_.end(), 0u);
+        }
+        if (!auto_sam_.empty() && n <= auto_sam_.size() / 8) {
             for (size_t end = 4; end < n; ++end)
                 auto_sam_[quad_key(hist_[end - 4], hist_[end - 3], hist_[end - 2], hist_[end - 1]) & mask_] = {};
-        } else if (!shelf2_.empty() && n <= kShelfBuckets / 64) {
+        } else if (!auto_sam_.empty()) {
+            std::fill(auto_sam_.begin(), auto_sam_.end(), AutoPair{});
+        }
+        if (!shelf2_.empty() && n <= kShelfBuckets / 8) {
             constexpr size_t mask = kShelfBuckets - 1;
             for (size_t end = 3; end < n; ++end) {
                 shelf2_[quad_key(0, 0, hist_[end - 2], hist_[end - 1]) & mask] = {};
                 if (end >= 4) shelf4_[quad_key(hist_[end - 4], hist_[end - 3], hist_[end - 2], hist_[end - 1]) & mask] = {};
             }
-        } else {
-            std::fill(table_.begin(), table_.end(), 0u);
-            std::fill(auto_sam_.begin(), auto_sam_.end(), AutoPair{});
+        } else if (!shelf2_.empty() || !shelf4_.empty()) {
             std::fill(shelf2_.begin(), shelf2_.end(), ShelfBucket{});
             std::fill(shelf4_.begin(), shelf4_.end(), ShelfBucket{});
         }

@@ -399,6 +399,23 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             cap = (uint64_t) env_gib << 30;
             cap_why = "by STRATA_ARENA_PIN_GIB";
         }
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+        // v0.2.37: Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
+        // Cap auto pinned RAM to 85% of that limit so hipHostRegister never stalls (overflow stays safely in pageable RAM).
+        if (env_gib != 0) {
+            if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
+                unsigned long long pages = 0;
+                if (std::fscanf(tf, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
+                    const uint64_t ttm_cap = static_cast<uint64_t>(0.85 * static_cast<double>(pages) * 4096.0);
+                    if (ttm_cap > 0 && (cap == 0 || ttm_cap < cap)) {
+                        cap = ttm_cap;
+                        cap_why = "by Linux AMDGPU ttm.pages_limit (85% safe cap; overflow uses pageable RAM)";
+                    }
+                }
+                std::fclose(tf);
+            }
+        }
+#endif
         const bool capped = cap > 0 && cap < bytes && bounds.size() >= 2;
         const cudaError_t e = capped ? cudaSuccess :
             register_range(*this, base, bytes);
@@ -542,6 +559,18 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     int refused = 0;
     bool capped = false;
     const bool none = arena_no_register();   // 153-igpu UMA mode: register no range at all; every byte is a locked "hole" below
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    if (!none && env_gib != 0) {
+        if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
+            unsigned long long pages = 0;
+            if (std::fscanf(tf, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
+                const uint64_t ttm_cap = static_cast<uint64_t>(0.85 * static_cast<double>(pages) * 4096.0);
+                if (ttm_cap > 0 && (cap == 0 || ttm_cap < cap)) cap = ttm_cap;
+            }
+            std::fclose(tf);
+        }
+    }
+#endif
     if (!none && !ranges.empty()) {
         std::map<uint64_t, uint64_t> selected;   // priority-selected [start, end), non-overlapping
         uint64_t sel_total = 0;
@@ -717,22 +746,22 @@ PinnedArena::~PinnedArena() {
     if (!base) return;
     if (by_need) {
         for (const auto& r : locked_ranges) strata::platform::unlock_resident((uint8_t*) base + r.first, r.second);
+        forget_registered_ranges(base, pin_ranges);
         for (const auto& r : pin_ranges) {
             void* rp = (uint8_t*) base + r.first;
             pin_unregister(rp);
         }
-        forget_registered_ranges(base, pin_ranges);
     } else {
         if (locked_bytes) strata::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
         if (slice_bytes) {
+            forget_registered_offsets(base, slice_starts);
             for (uint64_t off : slice_starts) {
                 void* sp = (uint8_t*) base + off;
                 pin_unregister(sp);
             }
-            forget_registered_offsets(base, slice_starts);
         } else if (registered_bytes > 0) {
-            pin_unregister(base);
             forget_registered_range(base);
+            pin_unregister(base);
         }
     }
     (void) cudaGetLastError();

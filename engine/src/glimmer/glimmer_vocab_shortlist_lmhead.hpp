@@ -55,6 +55,26 @@ static_assert((kDefaultHiddenSize % kQ6KSuperBlockElems) == 0U,
               "hidden_size must be a multiple of Q6_K super-block size (256)");
 static_assert(kQ6KRowBytes == 5460U, "Q6_K LM-head row size must be 5,460 bytes");
 
+// Wave s11p57: GSQ-RCO LM-head row byte calculator (IQ4_XS=136B, IQ3_S/Q3_K=110B, Q4_K=144B, Q6_K=210B).
+[[nodiscard]] constexpr uint32_t lmhead_row_bytes_for_ggml_type(
+    uint32_t ggml_type_id,
+    uint32_t hidden_size = kDefaultHiddenSize) noexcept {
+  if (hidden_size == 0U || (hidden_size % 256U) != 0U) return 0U;
+  uint32_t bb = 0U;
+  switch (ggml_type_id) {
+    case 11U: bb = 110U; break;  // Q3_K
+    case 12U: bb = 144U; break;  // Q4_K
+    case 14U: bb = 210U; break;  // Q6_K
+    case 21U: bb = 110U; break;  // IQ3_S
+    case 23U: bb = 136U; break;  // IQ4_XS
+    default: return 0U;
+  }
+  return (hidden_size / 256U) * bb;
+}
+static_assert(lmhead_row_bytes_for_ggml_type(23U) == 3536U, "IQ4_XS LM-head row size must be 3,536 bytes");
+static_assert(lmhead_row_bytes_for_ggml_type(21U) == 2860U, "IQ3_S LM-head row size must be 2,860 bytes");
+static_assert(lmhead_row_bytes_for_ggml_type(11U) == 2860U, "Q3_K LM-head row size must be 2,860 bytes");
+
 // ============================================================================
 // Numeric & Ordering Helpers
 // ============================================================================
@@ -557,11 +577,15 @@ struct ShortlistScoreResult {
       res.shortlist_top1_prob = static_cast<float>(1.0 / online_sum_exp);
     }
 
+    const bool finite_ok = std::isfinite(res.top1_logit) &&
+                           std::isfinite(res.top1_margin) &&
+                           online_sum_exp > 0.0 &&
+                           std::isfinite(online_sum_exp);
     const bool margin_ok = res.top1_margin >= gate.min_top1_margin;
     const bool logit_ok = res.top1_logit >= gate.min_top1_logit;
     const bool prob_ok = res.shortlist_top1_prob >= gate.min_top1_prob;
 
-    if (res.shortlist_rows_scored >= min_rows && margin_ok && logit_ok && prob_ok) {
+    if (finite_ok && res.shortlist_rows_scored >= min_rows && margin_ok && logit_ok && prob_ok) {
       res.shortlist_accepted = true;
       res.fell_back_to_exact = false;
       res.valid = true;
@@ -652,7 +676,9 @@ struct LmHeadSavingsReport {
   const uint32_t m = std::max(1U, num_tokens);
   const uint32_t k = std::clamp(top_k, 1U, kMaxTopK);
   const uint32_t s = std::min(shortlist_size, hw.vocab_size);
-  const double hit = std::clamp(expected_hit_rate, 0.0, 1.0);
+  const double hit = std::isfinite(expected_hit_rate)
+                         ? std::clamp(expected_hit_rate, 0.0, 1.0)
+                         : 0.0;
   const double bw_bytes_per_ms =
       std::max(1e-9, hw.peak_vram_bw_gb_s * 1e6); // GB/s -> bytes/ms
   const double launch_ms = hw.kernel_launch_overhead_us * 1e-3;

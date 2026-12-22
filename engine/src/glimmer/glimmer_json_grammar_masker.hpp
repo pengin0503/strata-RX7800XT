@@ -238,6 +238,9 @@ class IncrementalJsonFsm {
   bool string_is_key_ = false;
   bool after_comma_ = false;
   uint8_t unicode_hex_remaining_ = 0U;
+  uint8_t utf8_rem_ = 0U;
+  uint8_t utf8_min_next_ = 0x80U;
+  uint8_t utf8_max_next_ = 0xBFU;
   NumPhase num_phase_ = NumPhase::kNone;
   LiteralKind lit_kind_ = LiteralKind::kNone;
   uint8_t lit_pos_ = 0U;
@@ -535,6 +538,15 @@ class IncrementalJsonFsm {
         return step_expect_comma_or_end(c);
 
       case State::kInString:
+        if (utf8_rem_ > 0U) {
+          if (c < utf8_min_next_ || c > utf8_max_next_) {
+            return false; // Invalid UTF-8 continuation byte.
+          }
+          --utf8_rem_;
+          utf8_min_next_ = 0x80U;
+          utf8_max_next_ = 0xBFU;
+          return true;
+        }
         if (c < 0x20U) {
           return false; // Unescaped control characters forbidden by RFC 8259.
         }
@@ -552,7 +564,52 @@ class IncrementalJsonFsm {
           state_ = State::kInStringEscape;
           return true;
         }
-        return true;
+        if (c < 0x80U) {
+          return true;
+        }
+        if (c >= 0xC2U && c <= 0xDFU) {
+          utf8_rem_ = 1U;
+          utf8_min_next_ = 0x80U;
+          utf8_max_next_ = 0xBFU;
+          return true;
+        }
+        if (c == 0xE0U) {
+          utf8_rem_ = 2U;
+          utf8_min_next_ = 0xA0U;
+          utf8_max_next_ = 0xBFU;
+          return true;
+        }
+        if ((c >= 0xE1U && c <= 0xECU) || (c >= 0xEEU && c <= 0xEFU)) {
+          utf8_rem_ = 2U;
+          utf8_min_next_ = 0x80U;
+          utf8_max_next_ = 0xBFU;
+          return true;
+        }
+        if (c == 0xEDU) {
+          utf8_rem_ = 2U;
+          utf8_min_next_ = 0x80U;
+          utf8_max_next_ = 0x9FU; // Reject UTF-16 surrogates U+D800..U+DFFF.
+          return true;
+        }
+        if (c == 0xF0U) {
+          utf8_rem_ = 3U;
+          utf8_min_next_ = 0x90U;
+          utf8_max_next_ = 0xBFU;
+          return true;
+        }
+        if (c >= 0xF1U && c <= 0xF3U) {
+          utf8_rem_ = 3U;
+          utf8_min_next_ = 0x80U;
+          utf8_max_next_ = 0xBFU;
+          return true;
+        }
+        if (c == 0xF4U) {
+          utf8_rem_ = 3U;
+          utf8_min_next_ = 0x80U;
+          utf8_max_next_ = 0x8FU; // Cap at U+10FFFF.
+          return true;
+        }
+        return false;
 
       case State::kInStringEscape:
         if (unicode_hex_remaining_ > 0U) {
@@ -610,7 +667,8 @@ class IncrementalJsonFsm {
 [[nodiscard]] inline uint32_t build_allowed_token_mask(
     const IncrementalJsonFsm& fsm,
     std::span<const std::string_view> vocab_pieces,
-    VocabBitmask202k& out_mask) noexcept {
+    VocabBitmask202k& out_mask,
+    std::span<const uint32_t> stop_token_ids = {}) noexcept {
   out_mask.clear();
   if (fsm.is_error()) {
     return 0U;
@@ -623,6 +681,14 @@ class IncrementalJsonFsm {
     if (!piece.empty() && fsm.can_accept_bytes(piece)) {
       out_mask.allow(static_cast<uint32_t>(tok));
       ++allowed;
+    }
+  }
+  if (fsm.is_complete()) {
+    for (uint32_t stop_id : stop_token_ids) {
+      if (static_cast<size_t>(stop_id) < kVocabSize && !out_mask.is_allowed(stop_id)) {
+        out_mask.allow(stop_id);
+        ++allowed;
+      }
     }
   }
   return allowed;

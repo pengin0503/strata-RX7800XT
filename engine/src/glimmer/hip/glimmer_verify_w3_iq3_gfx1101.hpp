@@ -354,8 +354,10 @@ __global__ void __launch_bounds__(128) iq3xxs_ffndown_splitk2_nomemset_kernel(
   int kb_end = 0;
   verify_w3_splitk2_range(nb, sk, kb_beg, kb_end);
 
-  const uint8_t* w_row = (!REPACK16 && n_row < N) ? (W + static_cast<size_t>(n_row) * nb * 98ULL) : nullptr;
-  const uint8_t* w_grp = (REPACK16 && n_row < N) ? (W + static_cast<size_t>(grp) * nb * 1568ULL) : nullptr;
+  const bool tile_valid = (grp * 16 < N) && (N > 0);
+  const int safe_row = (n_row < N) ? n_row : (N > 0 ? N - 1 : 0);
+  const uint8_t* w_row = (!REPACK16 && tile_valid) ? (W + static_cast<size_t>(safe_row) * nb * 98ULL) : nullptr;
+  const uint8_t* w_grp = (REPACK16 && tile_valid) ? (W + static_cast<size_t>(grp) * nb * 1568ULL) : nullptr;
 
   vw3_float8_t acc[M_TILES];
 #pragma unroll
@@ -382,7 +384,8 @@ __global__ void __launch_bounds__(128) iq3xxs_ffndown_splitk2_nomemset_kernel(
     if constexpr (REPACK16) {
       if (w_grp != nullptr) {
         const uint8_t* tile = w_grp + static_cast<size_t>(kb) * 1568ULL;
-        const float d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(tile)[lane16]));
+        const float d_raw = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(tile)[lane16]));
+        const float d = isfinite(d_raw) ? d_raw : 0.0f;
         const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tile + 32);
         const uint32_t* q3_arr = reinterpret_cast<const uint32_t*>(tile + 544);
 #pragma unroll
@@ -412,7 +415,8 @@ __global__ void __launch_bounds__(128) iq3xxs_ffndown_splitk2_nomemset_kernel(
       const uint8_t* blk = w_row + static_cast<size_t>(kb) * 98ULL;
       uint16_t d_bits;
       memcpy(&d_bits, blk, 2);
-      const float d = __half2float(__ushort_as_half(d_bits));
+      const float d_raw = __half2float(__ushort_as_half(d_bits));
+      const float d = isfinite(d_raw) ? d_raw : 0.0f;
       const uint8_t* q3 = blk + 2;
       const uint8_t* sc_ptr = blk + 66;
 #pragma unroll
@@ -475,6 +479,7 @@ __global__ void __launch_bounds__(256) ffndown_reduce_postnorm_res_prenorm_w3_ke
     float* __restrict__ norm_f32,
     uint16_t* __restrict__ norm_f16,
     int H, float eps_post, float eps_next) {
+  if (H <= 0 || res == nullptr || d_part0 == nullptr || d_part1 == nullptr || w_post == nullptr) return;
   const int m = blockIdx.x;
   const int tid = threadIdx.x;
   float* r_row = res + static_cast<size_t>(m) * H;
@@ -495,7 +500,10 @@ __global__ void __launch_bounds__(256) ffndown_reduce_postnorm_res_prenorm_w3_ke
   const int nwarps = blockDim.x >> 5;
   float tot1 = (tid < nwarps) ? s_red[tid] : 0.0f;
   if (tid < 32) tot1 = vw3_warp_sum32(tot1);
-  if (tid == 0) s_red[0] = rsqrtf(tot1 / static_cast<float>(H) + eps_post);
+  if (tid == 0) {
+    const float raw1 = tot1 / static_cast<float>(H) + eps_post;
+    s_red[0] = isfinite(raw1) ? rsqrtf(fmaxf(raw1, 1.0e-12f)) : 0.0f;
+  }
   __syncthreads();
   const float inv1 = s_red[0];
 
@@ -514,7 +522,10 @@ __global__ void __launch_bounds__(256) ffndown_reduce_postnorm_res_prenorm_w3_ke
   __syncthreads();
   float tot2 = (tid < nwarps) ? s_red[tid] : 0.0f;
   if (tid < 32) tot2 = vw3_warp_sum32(tot2);
-  if (tid == 0) s_red[0] = rsqrtf(tot2 / static_cast<float>(H) + eps_next);
+  if (tid == 0) {
+    const float raw2 = tot2 / static_cast<float>(H) + eps_next;
+    s_red[0] = isfinite(raw2) ? rsqrtf(fmaxf(raw2, 1.0e-12f)) : 0.0f;
+  }
   __syncthreads();
   const float inv2 = s_red[0];
 
@@ -539,6 +550,7 @@ inline void launch_iq3xxs_ffndown_splitk2_nomemset(
     bool skew,
     bool wave_copy,
     bool direct_a) {
+  if (!d_w_iq3xxs || !d_x_f16 || !d_iq3xxs_grid || !d_part0 || !d_part1 || M <= 0 || M > kDefaultMaxVerifyM || N <= 0 || K < kIq3BlockElems || (K & 255) != 0) return;
   dim3 grid((N + 63) / 64, 1, kSplitK);
   if (repacked16) {
     if (nobank) {
@@ -584,6 +596,7 @@ inline void launch_ffndown_reduce_postnorm_res_prenorm_w3(
     uint16_t* d_norm_f16,
     int M, int H, float eps_post, float eps_next,
     hipStream_t stream) {
+  if (M <= 0 || H <= 0 || !d_res_f32 || !d_part0 || !d_part1 || !d_w_post) return;
   ffndown_reduce_postnorm_res_prenorm_w3_kernel<<<M, 256, 0, stream>>>(
       d_res_f32, d_part0, d_part1, d_w_post, d_w_next, d_norm_f32, d_norm_f16,
       H, eps_post, eps_next);

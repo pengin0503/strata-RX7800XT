@@ -31,6 +31,61 @@
 
 namespace strata::glimmer::dflash2 {
 
+// Wave s11p53: Opt-in proposer penalty alignment (RedStrata-inspired, default OFF).
+inline constexpr bool kDefaultEnableProposerPenaltyAlign = false;
+inline constexpr uint32_t kProposerPenaltyWindowTokens = 256U;
+
+struct DFlash2PenaltyConfig {
+  bool enable_proposer_penalty_align = kDefaultEnableProposerPenaltyAlign;
+  float repeat_penalty = 1.0f;
+  float presence_penalty = 0.0f;
+  float frequency_penalty = 0.0f;
+  uint32_t penalty_window = kProposerPenaltyWindowTokens;
+};
+
+inline void apply_proposer_penalties(
+    std::span<float> logits,
+    std::span<const int32_t> reply_history,
+    const DFlash2PenaltyConfig& cfg) noexcept {
+  if (!cfg.enable_proposer_penalty_align || logits.empty() || reply_history.empty()) return;
+  const float rep = (std::isfinite(cfg.repeat_penalty) && cfg.repeat_penalty > 0.0f)
+                        ? cfg.repeat_penalty
+                        : 1.0f;
+  const float pres = std::isfinite(cfg.presence_penalty) ? cfg.presence_penalty : 0.0f;
+  const float freq = std::isfinite(cfg.frequency_penalty) ? cfg.frequency_penalty : 0.0f;
+  if (rep == 1.0f && pres == 0.0f && freq == 0.0f) return;
+  const size_t window = (cfg.penalty_window == 0U)
+                            ? reply_history.size()
+                            : std::min<size_t>(reply_history.size(), cfg.penalty_window);
+  const size_t start = reply_history.size() - window;
+  const size_t vocab = logits.size();
+  // Count unique token occurrences within the bounded window (<= 256 tokens).
+  for (size_t i = start; i < reply_history.size(); ++i) {
+    const int32_t tok = reply_history[i];
+    if (tok < 0 || static_cast<size_t>(tok) >= vocab) continue;
+    // Skip if already processed earlier in the window.
+    bool seen_before = false;
+    for (size_t j = start; j < i; ++j) {
+      if (reply_history[j] == tok) {
+        seen_before = true;
+        break;
+      }
+    }
+    if (seen_before) continue;
+    uint32_t count = 1U;
+    for (size_t j = i + 1U; j < reply_history.size(); ++j) {
+      if (reply_history[j] == tok) ++count;
+    }
+    float& lv = logits[static_cast<size_t>(tok)];
+    if (!std::isfinite(lv)) continue;
+    if (rep != 1.0f) {
+      lv = (lv > 0.0f) ? (lv / rep) : (lv * rep);
+    }
+    lv -= pres + freq * static_cast<float>(count);
+    if (!std::isfinite(lv)) lv = 0.0f;
+  }
+}
+
 // Snaps raw draft length onto the gfx1101 WMMA verify width ladder:
 // draft_len in {0, 4, 7, 11, 15} -> verify width M = draft_len + 1 in {1, 5, 8, 12, 16}.
 [[nodiscard]] constexpr uint32_t snap_draft_len_to_wmma_ladder(uint32_t raw_draft_len) noexcept {
@@ -88,6 +143,37 @@ class GlimmerDFlash2Drafter final : public runtime::IDFlash2Drafter {
                         SharedTargetEmbeddingViews shared_views)
       : weights_(std::move(weights)), shared_(shared_views) {}
 
+  void set_penalty_config(const DFlash2PenaltyConfig& cfg) noexcept { penalty_cfg_ = cfg; }
+  [[nodiscard]] const DFlash2PenaltyConfig& penalty_config() const noexcept { return penalty_cfg_; }
+  void set_reply_history_view(std::span<const int32_t> history) noexcept { reply_history_view_ = history; }
+  void clear_reply_history_view() noexcept { reply_history_view_ = {}; }
+
+  [[nodiscard]] bool weights_valid() const noexcept {
+    if (weights_.hidden_size == 0U || weights_.num_q_heads == 0U ||
+        weights_.num_kv_heads == 0U || weights_.head_dim == 0U ||
+        weights_.intermediate_size == 0U ||
+        (weights_.num_q_heads % weights_.num_kv_heads) != 0U) {
+      return false;
+    }
+    const size_t h = weights_.hidden_size;
+    const size_t q_dim = static_cast<size_t>(weights_.num_q_heads) * weights_.head_dim;
+    const size_t kv_dim = static_cast<size_t>(weights_.num_kv_heads) * weights_.head_dim;
+    const size_t i_dim = weights_.intermediate_size;
+    if (weights_.mask_embed.size() != h || weights_.hook_norm_w.size() != h) {
+      return false;
+    }
+    for (const auto& lw : weights_.layers) {
+      if (lw.norm_w.size() != h || lw.ffn_norm_w.size() != h ||
+          lw.w_q.size() != q_dim * h || lw.w_k.size() != kv_dim * h ||
+          lw.w_v.size() != kv_dim * h || lw.w_o.size() != h * q_dim ||
+          lw.w_gate.size() != i_dim * h || lw.w_up.size() != i_dim * h ||
+          lw.w_down.size() != h * i_dim) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   void draft_block(int32_t last_token,
                    uint32_t draft_len,
                    std::span<const float> hook_features,
@@ -95,7 +181,8 @@ class GlimmerDFlash2Drafter final : public runtime::IDFlash2Drafter {
                    std::vector<float>& out_draft_probs) override {
     out_draft_tokens.clear();
     out_draft_probs.clear();
-    if (!shared_.valid() || draft_len == 0U || weights_.hidden_size != shared_.hidden_size) {
+    if (!shared_.valid() || !weights_valid() || draft_len == 0U ||
+        weights_.hidden_size != shared_.hidden_size) {
       return;
     }
 
@@ -187,15 +274,22 @@ class GlimmerDFlash2Drafter final : public runtime::IDFlash2Drafter {
             const float* kp = k_buf.data() + s * kv_dim + kvh * weights_.head_dim;
             float dot = 0.0f;
             for (size_t d = 0; d < weights_.head_dim; ++d) dot += qp[d] * kp[d];
-            scores[s] = dot * inv_sqrt_d;
-            max_s = std::max(max_s, scores[s]);
+            const float sc = dot * inv_sqrt_d;
+            scores[s] = std::isfinite(sc) ? sc : -std::numeric_limits<float>::infinity();
+            if (std::isfinite(scores[s]) && scores[s] > max_s) max_s = scores[s];
           }
           float sum_e = 0.0f;
-          for (size_t s = 0; s < total_kv; ++s) {
-            scores[s] = std::exp(scores[s] - max_s);
-            sum_e += scores[s];
+          if (std::isfinite(max_s)) {
+            for (size_t s = 0; s < total_kv; ++s) {
+              const float d = scores[s] - max_s;
+              const float e = (std::isfinite(scores[s]) && d > -88.0f) ? std::exp(d) : 0.0f;
+              scores[s] = std::isfinite(e) ? e : 0.0f;
+              sum_e += scores[s];
+            }
+          } else {
+            for (size_t s = 0; s < total_kv; ++s) scores[s] = 0.0f;
           }
-          const float inv_e = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+          const float inv_e = (sum_e > 0.0f && std::isfinite(sum_e)) ? (1.0f / sum_e) : 0.0f;
           float* op = attn_out.data() + t * q_dim + qh * weights_.head_dim;
           for (size_t s = 0; s < total_kv; ++s) {
             const float w = scores[s] * inv_e;
@@ -213,8 +307,9 @@ class GlimmerDFlash2Drafter final : public runtime::IDFlash2Drafter {
         matvec(lw.w_gate, normed.data() + t * h, gate.data(), i_dim, h);
         matvec(lw.w_up, normed.data() + t * h, up.data(), i_dim, h);
         for (size_t j = 0; j < i_dim; ++j) {
-          const float sg = 1.0f / (1.0f + std::exp(-gate[j]));
-          ffn_mid[j] = (gate[j] * sg) * up[j];
+          const float g = std::isfinite(gate[j]) ? std::clamp(gate[j], -88.0f, 88.0f) : 0.0f;
+          const float sg = 1.0f / (1.0f + std::exp(-g));
+          ffn_mid[j] = (g * sg) * (std::isfinite(up[j]) ? up[j] : 0.0f);
         }
         matvec(lw.w_down, ffn_mid.data(), proj_out.data(), h, i_dim);
         for (size_t d = 0; d < h; ++d) seq[t * h + d] += proj_out[d];
@@ -232,17 +327,33 @@ class GlimmerDFlash2Drafter final : public runtime::IDFlash2Drafter {
                             shared_.output_norm_w, final_h, GlimmerConfig::kPreNormEps, GlimmerConfig::kOutputNormWeightShift);
       matvec_span(shared_.lm_head, final_h.data(), logits.data(), shared_.vocab_size, h);
       cpu::apply_final_logit_softcap(logits, GlimmerConfig::kOutputMultiplier, GlimmerConfig::kFinalLogitSoftcap);
+      if (penalty_cfg_.enable_proposer_penalty_align && !reply_history_view_.empty()) {
+        apply_proposer_penalties(
+            std::span<float>(logits.data(), shared_.vocab_size),
+            reply_history_view_,
+            penalty_cfg_);
+      }
 
       int32_t best_id = 0;
-      float max_l = logits[0];
-      for (uint32_t v = 1U; v < shared_.vocab_size; ++v) {
-        if (logits[v] > max_l) {
-          max_l = logits[v];
+      float max_l = -std::numeric_limits<float>::infinity();
+      bool found_finite = false;
+      for (uint32_t v = 0U; v < shared_.vocab_size; ++v) {
+        const float lv = logits[v];
+        if (std::isfinite(lv) && (!found_finite || lv > max_l)) {
+          max_l = lv;
           best_id = static_cast<int32_t>(v);
+          found_finite = true;
         }
       }
       double sum_exp = 0.0;
-      for (float l : logits) sum_exp += std::exp(static_cast<double>(l - max_l));
+      if (found_finite) {
+        for (uint32_t v = 0U; v < shared_.vocab_size; ++v) {
+          const float lv = logits[v];
+          if (std::isfinite(lv)) {
+            sum_exp += std::exp(static_cast<double>(lv) - static_cast<double>(max_l));
+          }
+        }
+      }
       const float prob = (sum_exp > 0.0 && std::isfinite(sum_exp))
                              ? static_cast<float>(1.0 / sum_exp)
                              : 0.0f;
@@ -401,6 +512,8 @@ class GlimmerDFlash2Drafter final : public runtime::IDFlash2Drafter {
 
   DFlash2DrafterWeightsF32 weights_;
   SharedTargetEmbeddingViews shared_;
+  DFlash2PenaltyConfig penalty_cfg_{};
+  std::span<const int32_t> reply_history_view_{};
 
 };
 

@@ -272,13 +272,14 @@ inline SafeSampleDistribution safe_topk_topp_normalize(const float* logits,
     if (!std::isfinite(temperature) || temperature <= 0.0f || top_k == 1U) {
         size_t sanitized = 0U;
         uint32_t best_idx = 0U;
-        float best_val = kSafeNonFiniteLogitFloor;
+        constexpr float kNonFiniteFloor = -std::numeric_limits<float>::max();
+        float best_val = kNonFiniteFloor;
         bool has_best = false;
         for (size_t i = 0U; i < n; ++i) {
             float v = logits[i];
             if (!std::isfinite(v)) {
                 ++sanitized;
-                v = kSafeNonFiniteLogitFloor;
+                v = kNonFiniteFloor;
             }
             if (!has_best || v > best_val) {
                 best_val = v;
@@ -319,7 +320,7 @@ inline SafeSampleDistribution safe_topk_topp_normalize(const float* logits,
             logits, n32, k, out.indices.data(), cand_vals.data());
         for (uint32_t i = 0U; i < m; ++i) {
             if (!std::isfinite(logits[out.indices[i]])) {
-                cand_vals[i] = kSafeNonFiniteLogitFloor;
+                cand_vals[i] = -std::numeric_limits<float>::max();
             }
         }
     }

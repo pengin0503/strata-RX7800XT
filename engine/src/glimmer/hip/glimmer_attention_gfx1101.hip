@@ -105,6 +105,7 @@ void glimmer_centered_rmsnorm_kernel(
     __half* __restrict__ y,
     float eps,
     float weight_shift) {
+  if (x == nullptr || w == nullptr || y == nullptr) return;
   __shared__ float smem[8];
   float sum_sq = 0.0f;
   for (int i = threadIdx.x; i < HIDDEN_SIZE; i += blockDim.x) {
@@ -117,9 +118,11 @@ void glimmer_centered_rmsnorm_kernel(
   }
   strata::gfx1101::isa::lds_barrier();
 
-  float total = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
+  const int lane = threadIdx.x & 31;
+  float total = (lane < 8) ? smem[lane] : 0.0f;
   total = wave32_reduce_sum(total);
-  const float inv_rms = strata::gfx1101::math::rsq_f32(total / float(HIDDEN_SIZE) + eps);
+  const float safe_eps = (isfinite(eps) && eps > 0.0f) ? eps : 1.0e-6f;
+  const float inv_rms = strata::gfx1101::math::rsq_f32(total / float(HIDDEN_SIZE) + safe_eps);
 
   for (int i = threadIdx.x; i < HIDDEN_SIZE; i += blockDim.x) {
     const float xv = strata::gfx1101::math::sanitize_finite_f32(__half2float(x[i]));
@@ -158,12 +161,12 @@ void glimmer_centered_rmsnorm_q8_1_kernel(
   if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = sum_sq;
   strata::gfx1101::isa::lds_barrier();
 
-  float total = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
-  total = wave32_reduce_sum(total);
-  const float inv_rms = strata::gfx1101::math::rsq_f32(total / float(HIDDEN_SIZE) + eps);
-
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
+  float total = (lane < 8) ? smem[lane] : 0.0f;
+  total = wave32_reduce_sum(total);
+  const float safe_eps = (isfinite(eps) && eps > 0.0f) ? eps : 1.0e-6f;
+  const float inv_rms = strata::gfx1101::math::rsq_f32(total / float(HIDDEN_SIZE) + safe_eps);
   // Each Wave32 quantizes one 32-element Q8_1 block per iteration (208 / 8 = 26 exact!)
   for (int b = warp_id; b < NUM_Q8_BLOCKS; b += 8) {
     const int idx = b * 32 + lane;
@@ -174,9 +177,10 @@ void glimmer_centered_rmsnorm_q8_1_kernel(
 
     const float amax = wave32_reduce_max(fabsf(nv));
     const float d = fminf(amax / 127.0f, 515.5f);
-    const float inv_d = (d > 1e-7f && isfinite(1.0f / d)) ? (1.0f / d) : 0.0f;
+    const float raw_inv = (d > 1e-7f) ? (1.0f / d) : 0.0f;
+    const float inv_d = isfinite(raw_inv) ? raw_inv : 0.0f;
     const int q_i = max(-127, min(127, __float2int_rn(nv * inv_d)));
-    const float sum_v = wave32_reduce_sum(nv);
+    const float sum_v = fmaxf(-65504.0f, fminf(65504.0f, wave32_reduce_sum(nv)));
 
     qt[b].qs[lane] = static_cast<int8_t>(q_i);
     if (lane == 0) {
@@ -215,9 +219,11 @@ void glimmer_post_ffw_norm_res_cvec_kernel(
   if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = sum_sq;
   strata::gfx1101::isa::lds_barrier();
 
-  float total = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
+  const int lane = threadIdx.x & 31;
+  float total = (lane < 8) ? smem[lane] : 0.0f;
   total = wave32_reduce_sum(total);
-  const float inv_rms = strata::gfx1101::math::rsq_f32(total / float(HIDDEN_SIZE) + eps);
+  const float safe_eps = (isfinite(eps) && eps > 0.0f) ? eps : 1.0e-6f;
+  const float inv_rms = strata::gfx1101::math::rsq_f32(total / float(HIDDEN_SIZE) + safe_eps);
   const bool do_cv = (apply_cvec != 0) && (cvec_layer != nullptr) &&
                      isfinite(cvec_scale) && (cvec_scale != 0.0f);
 
@@ -259,8 +265,21 @@ void glimmer_qknorm_rope_kvstore_kernel(
   if (abs_pos < 0 || (!is_global_layer && (swa_slot < 0 || swa_slot >= SWA_RING_CAP))) return;
 
   const int head_id = blockIdx.x;
+  if (head_id >= NUM_Q_HEADS + NUM_KV_HEADS) return;
   const int lane = threadIdx.x;
   const bool is_q = (head_id < NUM_Q_HEADS);
+  if (is_q) {
+    if (q_in == nullptr || q_out == nullptr) return;
+  } else {
+    if (k_in == nullptr || v_in == nullptr) return;
+    if (!is_global_layer && (k_ring_fp16 == nullptr || v_ring_fp16 == nullptr)) return;
+    if (is_global_layer) {
+      if (global_dtype == GlobalKvKernelDtype::kQ8_0 && (!k_global_q8_0 || !v_global_q8_0)) return;
+      if (global_dtype == GlobalKvKernelDtype::kQ4_0 && (!k_global_q4_0 || !v_global_q4_0)) return;
+      if (global_dtype == GlobalKvKernelDtype::kQ4_1 && (!k_global_q4_1 || !v_global_q4_1)) return;
+      if (global_dtype == GlobalKvKernelDtype::kK8V4 && (!k_global_q8_0 || !v_global_q4_0)) return;
+    }
+  }
   const int h = is_q ? head_id : (head_id - NUM_Q_HEADS);
   const __half* src = is_q ? (q_in + static_cast<size_t>(h) * HEAD_DIM)
                            : (k_in + static_cast<size_t>(h) * HEAD_DIM);
@@ -279,15 +298,15 @@ void glimmer_qknorm_rope_kvstore_kernel(
   x3 *= inv_rms;
 
   if (apply_rope) {
-    // Wave s11p36: eliminate 2x device FP64 pow() per lane; -2.0 * log2(500000.0) / 128.0
-    constexpr float kNegLog2ThetaOverHalfD = -0.2958077865451672f;
-    const float freq0 = exp2f(kNegLog2ThetaOverHalfD * static_cast<float>(lane));
-    const float freq1 = exp2f(kNegLog2ThetaOverHalfD * static_cast<float>(lane + 32));
+    // Wave s11p50: exact FP64 -2.0 * log2(500000.0) / 128.0 to eliminate 256K+ phase drift
+    constexpr double kNegLog2ThetaOverHalfD = -0.29580575889569022;
+    const double freq0 = exp2(kNegLog2ThetaOverHalfD * static_cast<double>(lane));
+    const double freq1 = exp2(kNegLog2ThetaOverHalfD * static_cast<double>(lane + 32));
     float s0 = 0.0f, c0 = 1.0f, s1 = 0.0f, c1 = 1.0f;
     strata::gfx1101::math::sincos_turns_f32(
-        strata::gfx1101::math::angle_f64_to_frac_turns(double(abs_pos) * double(freq0)), s0, c0);
+        strata::gfx1101::math::angle_f64_to_frac_turns(static_cast<double>(abs_pos) * freq0), s0, c0);
     strata::gfx1101::math::sincos_turns_f32(
-        strata::gfx1101::math::angle_f64_to_frac_turns(double(abs_pos) * double(freq1)), s1, c1);
+        strata::gfx1101::math::angle_f64_to_frac_turns(static_cast<double>(abs_pos) * freq1), s1, c1);
     const float r0 = x0 * c0 - x2 * s0;
     const float r2 = x0 * s0 + x2 * c0;
     const float r1 = x1 * c1 - x3 * s1;
@@ -447,7 +466,7 @@ void glimmer_swa_decode_w32_kernel(
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
   for (int t = 0; t < window_len; ++t) {
-    const int slot = (window_start_slot + t) % SWA_RING_CAP;
+    const int slot = static_cast<int>((static_cast<int64_t>(window_start_slot) + t) % SWA_RING_CAP);
     const size_t off = (static_cast<size_t>(slot) * NUM_KV_HEADS + static_cast<size_t>(kvh)) * HEAD_DIM;
     const __half* kp = k_ring + off;
     const __half* vp = v_ring + off;
@@ -458,18 +477,25 @@ void glimmer_swa_decode_w32_kernel(
         q2 * strata::gfx1101::math::sanitize_finite_f32(__half2float(kp[lane + 64])) +
         q3 * strata::gfx1101::math::sanitize_finite_f32(__half2float(kp[lane + 96]));
     const float score = wave32_reduce_sum(dot_part);
+    if (!isfinite(score)) continue;
     const float m_new = fmaxf(m_max, score);
     const float alpha = safe_exp_diff(m_max, m_new);
     const float p = safe_exp_diff(score, m_new);
     l_sum = l_sum * alpha + p;
-    acc0 = acc0 * alpha + p * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane]));
-    acc1 = acc1 * alpha + p * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 32]));
-    acc2 = acc2 * alpha + p * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 64]));
-    acc3 = acc3 * alpha + p * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 96]));
+    acc0 *= alpha;
+    acc1 *= alpha;
+    acc2 *= alpha;
+    acc3 *= alpha;
+    if (p > 0.0f) {
+      acc0 += p * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane]));
+      acc1 += p * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 32]));
+      acc2 += p * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 64]));
+      acc3 += p * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 96]));
+    }
     m_max = m_new;
   }
 
-  const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+  const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
   const __half* gp = gate_in + static_cast<size_t>(qh) * HEAD_DIM;
   __half* op = out + static_cast<size_t>(qh) * HEAD_DIM;
   op[lane] = __float2half(acc0 * inv_l * fast_sigmoid(__half2float(gp[lane])));
@@ -579,13 +605,16 @@ void glimmer_global_flashdecode_splitk_t(
     }
 
     const float score = wave32_reduce_sum(dot_part);
+    if (!isfinite(score)) continue;
     const float m_new = fmaxf(m_max, score);
     const float alpha = safe_exp_diff(m_max, m_new);
     const float p = safe_exp_diff(score, m_new);
     l_sum = l_sum * alpha + p;
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
-      acc[b] = acc[b] * alpha + p * strata::gfx1101::math::sanitize_finite_f32(v_reg[b]);
+      acc[b] = (p > 0.0f)
+                   ? (acc[b] * alpha + p * strata::gfx1101::math::sanitize_finite_f32(v_reg[b]))
+                   : (acc[b] * alpha);
     }
     m_max = m_new;
   }
@@ -598,7 +627,7 @@ void glimmer_global_flashdecode_splitk_t(
   po[lane + 96] = acc[3];
   if (lane == 0) {
     partial_m[split_head_idx] = m_max;
-    partial_l[split_head_idx] = l_sum;
+    partial_l[split_head_idx] = (isfinite(l_sum) && l_sum > 0.0f) ? l_sum : 0.0f;
   }
 }
 
@@ -607,6 +636,8 @@ template __global__ void glimmer_global_flashdecode_splitk_t<GlobalKvKernelDtype
 template __global__ void glimmer_global_flashdecode_splitk_t<GlobalKvKernelDtype::kQ4_1>(
     const __half*, const void*, const void*, float*, float*, float*, int, int);
 template __global__ void glimmer_global_flashdecode_splitk_t<GlobalKvKernelDtype::kQ8_0>(
+    const __half*, const void*, const void*, float*, float*, float*, int, int);
+template __global__ void glimmer_global_flashdecode_splitk_t<GlobalKvKernelDtype::kK8V4>(
     const __half*, const void*, const void*, float*, float*, float*, int, int);
 
 // ----------------------------------------------------------------------------
@@ -628,7 +659,7 @@ void glimmer_flashdecode_combine_gate(
   float m_global = -1e30f;
   for (int s = 0; s < num_splits; ++s) {
     const size_t idx = static_cast<size_t>(s) * NUM_Q_HEADS + qh;
-    if (partial_l[idx] > 0.0f) {
+    if (partial_l[idx] > 0.0f && isfinite(partial_l[idx]) && isfinite(partial_m[idx])) {
       m_global = fmaxf(m_global, partial_m[idx]);
     }
   }
@@ -638,7 +669,7 @@ void glimmer_flashdecode_combine_gate(
   for (int s = 0; s < num_splits; ++s) {
     const size_t idx = static_cast<size_t>(s) * NUM_Q_HEADS + qh;
     const float ls = partial_l[idx];
-    if (ls <= 0.0f) continue;
+    if (ls <= 0.0f || !isfinite(ls) || !isfinite(partial_m[idx])) continue;
     const float w = safe_exp_diff(partial_m[idx], m_global);
     l_global += ls * w;
     const float* po = partial_out + idx * HEAD_DIM;
@@ -648,7 +679,7 @@ void glimmer_flashdecode_combine_gate(
     acc3 += strata::gfx1101::math::sanitize_finite_f32(po[lane + 96]) * w;
   }
 
-  const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+  const float inv_l = (l_global > 0.0f && isfinite(l_global)) ? (1.0f / l_global) : 0.0f;
   const __half* gp = gate_in + static_cast<size_t>(qh) * HEAD_DIM;
   __half* op = out + static_cast<size_t>(qh) * HEAD_DIM;
   op[lane] = __float2half(acc0 * inv_l * fast_sigmoid(__half2float(gp[lane])));
@@ -664,6 +695,7 @@ __global__ __launch_bounds__(256)
 void glimmer_final_logit_softcap_kernel(
     float* __restrict__ logits,
     int vocab_size) {
+  if (logits == nullptr || vocab_size <= 0) return;
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= vocab_size) return;
   const float x = strata::gfx1101::math::sanitize_finite_f32(logits[idx]);
@@ -788,26 +820,30 @@ void glimmer_global_flashdecode_kvstat_splitk_t(
     float dot_part = q_reg[0] * s_k[lane] + q_reg[1] * s_k[lane + 32] +
                      q_reg[2] * s_k[lane + 64] + q_reg[3] * s_k[lane + 96];
     const float score = strata::gfx1101::wave32::reduce_sum_f32(dot_part);
-    if (!isfinite(score)) {
-      __syncthreads();
-      continue;
+    if (isfinite(score)) {
+      const float m_new = (score > m_max) ? score : m_max;
+      const float d_old = m_max - m_new;
+      const float d_cur = score - m_new;
+      const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old * kLog2E) : 0.0f;
+      const float beta = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur * kLog2E) : 0.0f;
+      l_sum = l_sum * alpha + beta;
+      m_max = m_new;
+      acc[0] *= alpha;
+      acc[1] *= alpha;
+      acc[2] *= alpha;
+      acc[3] *= alpha;
+      if (beta > 0.0f) {
+        acc[0] += beta * strata::gfx1101::math::sanitize_finite_f32(s_v[lane]);
+        acc[1] += beta * strata::gfx1101::math::sanitize_finite_f32(s_v[lane + 32]);
+        acc[2] += beta * strata::gfx1101::math::sanitize_finite_f32(s_v[lane + 64]);
+        acc[3] += beta * strata::gfx1101::math::sanitize_finite_f32(s_v[lane + 96]);
+      }
     }
-    const float m_new = (score > m_max) ? score : m_max;
-    const float d_old = m_max - m_new;
-    const float d_cur = score - m_new;
-    const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old * kLog2E) : 0.0f;
-    const float beta = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur * kLog2E) : 0.0f;
-    l_sum = l_sum * alpha + beta;
-    m_max = m_new;
-    acc[0] = acc[0] * alpha + beta * s_v[lane];
-    acc[1] = acc[1] * alpha + beta * s_v[lane + 32];
-    acc[2] = acc[2] * alpha + beta * s_v[lane + 64];
-    acc[3] = acc[3] * alpha + beta * s_v[lane + 96];
     __syncthreads();
   }
 
   if (num_splits == 1 && direct_out != nullptr && gate_in != nullptr) {
-    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
     const __half* gp = gate_in + static_cast<size_t>(qh) * HEAD_DIM;
     __half* op = direct_out + static_cast<size_t>(qh) * HEAD_DIM;
 #pragma unroll
@@ -819,7 +855,7 @@ void glimmer_global_flashdecode_kvstat_splitk_t(
     return;
   }
 
-  const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+  const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
   float* po = partial_out +
               (static_cast<size_t>(split_id) * NUM_Q_HEADS + static_cast<size_t>(qh)) * HEAD_DIM;
   po[lane] = acc[0] * inv_l;
@@ -827,8 +863,9 @@ void glimmer_global_flashdecode_kvstat_splitk_t(
   po[lane + 64] = acc[2] * inv_l;
   po[lane + 96] = acc[3] * inv_l;
   if (lane == 0) {
+    const float lse = (l_sum > 0.0f) ? (m_max + logf(l_sum)) : -1e30f;
     partial_lse[static_cast<size_t>(split_id) * NUM_Q_HEADS + static_cast<size_t>(qh)] =
-        (l_sum > 0.0f) ? (m_max + logf(l_sum)) : -1e30f;
+        (l_sum > 0.0f && isfinite(lse)) ? lse : -1e30f;
   }
 }
 
@@ -859,7 +896,7 @@ void glimmer_flashdecode_lse_combine_gate(
       const float lse = partial_lse[static_cast<size_t>(s) * NUM_Q_HEADS + static_cast<size_t>(qh)];
       if (!isfinite(lse) || lse <= -1e29f) continue;
       const float diff = lse - lse_max;
-      const float w = (isfinite(diff) && diff > -88.0f) ? expf(diff) : 0.0f;
+      const float w = (isfinite(diff) && diff > -88.0f) ? exp2f(diff * 1.4426950408889634f) : 0.0f;
       denom += w;
       const float* po =
           partial_out + (static_cast<size_t>(s) * NUM_Q_HEADS + static_cast<size_t>(qh)) * HEAD_DIM;
@@ -916,9 +953,10 @@ void glimmer_swa_ring_flashdecode_gfx1101(
 
   const int win_len = (seq_len < SWA_WINDOW) ? seq_len : SWA_WINDOW;
   const int win_start_pos = seq_len - win_len;
-  const int chunk = (win_len + num_splits - 1) / num_splits;
-  const int t_begin = split_id * chunk;
-  const int t_end = (t_begin + chunk < win_len) ? (t_begin + chunk) : win_len;
+  const int64_t chunk64 = (static_cast<int64_t>(win_len) + num_splits - 1) / num_splits;
+  const int64_t t_begin64 = static_cast<int64_t>(split_id) * chunk64;
+  const int t_begin = (t_begin64 < win_len) ? static_cast<int>(t_begin64) : win_len;
+  const int t_end = (t_begin64 + chunk64 < win_len) ? static_cast<int>(t_begin64 + chunk64) : win_len;
 
   if (t_begin >= t_end) {
     if (num_splits > 1 && partial_out != nullptr && partial_lse != nullptr) {
@@ -994,12 +1032,20 @@ void glimmer_swa_ring_flashdecode_gfx1101(
       const float beta = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur * kLog2E) : 0.0f;
       l_sum = l_sum * alpha + beta;
       m_max = m_new;
-      acc0 = acc0 * alpha + beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane]));
-      acc1 = acc1 * alpha + beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 32]));
-      acc2 = acc2 * alpha + beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 64]));
-      acc3 = acc3 * alpha + beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 96]));
+      acc0 *= alpha;
+      acc1 *= alpha;
+      acc2 *= alpha;
+      acc3 *= alpha;
+      if (beta > 0.0f) {
+        acc0 += beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane]));
+        acc1 += beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 32]));
+        acc2 += beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 64]));
+        acc3 += beta * strata::gfx1101::math::sanitize_finite_f32(__half2float(vp[lane + 96]));
+      }
     }
-    strata::gfx1101::isa::lds_barrier();
+    if (tile_idx + 1 < num_tiles) {
+      strata::gfx1101::isa::lds_barrier();
+    }
   }
 
   const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
@@ -1220,8 +1266,10 @@ void glimmer_cascade_lse_combine_gfx1101(
   float out_lse = -1e30f;
   if (valid_p && valid_s) {
     const float smax = fmaxf(sp, ss);
-    const float ep = expf(fmaxf(sp - smax, -88.0f));
-    const float es = expf(fmaxf(ss - smax, -88.0f));
+    const float dp = sp - smax;
+    const float ds = ss - smax;
+    const float ep = (isfinite(dp) && dp > -88.0f) ? exp2f(dp * 1.4426950408889634f) : 0.0f;
+    const float es = (isfinite(ds) && ds > -88.0f) ? exp2f(ds * 1.4426950408889634f) : 0.0f;
     const float d_sum = ep + es;
     if (d_sum > 0.0f && isfinite(d_sum)) {
       wp = ep / d_sum;

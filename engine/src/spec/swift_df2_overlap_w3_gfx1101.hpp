@@ -119,9 +119,15 @@ wait_flag_backoff_w3_kernel(const volatile uint32_t* flag,
         }
     }
 #else
-    while (*flag < value) {
+    uint32_t iter = 0u;
+    constexpr uint32_t kLinuxMaxPollIters = 1u << 24;
+    while (static_cast<int32_t>(__atomic_load_n(
+               const_cast<const uint32_t*>(flag), __ATOMIC_ACQUIRE) - value) < 0) {
         w3_sleep_units(sleep_units);
         sleep_units = WaitFlagBackoffPolicy::next_sleep_units(sleep_units, cap);
+        if (++iter >= kLinuxMaxPollIters) {
+            break;
+        }
     }
 #endif
     __threadfence_system();

@@ -2350,7 +2350,11 @@ class IncrementalPrompts(unittest.TestCase):
             self.assertEqual(self.engine.last_ids, full.encode_prompt(msgs, None, {}))
             if turn:
                 self.assertGreater(self.svc.prompts.last_reused, len(prompt) // 3)
-            msgs.append({"role": "assistant", "content": b["choices"][0]["message"]["content"]})
+            msg = b["choices"][0]["message"]
+            entry = {"role": "assistant", "content": msg["content"]}
+            if msg.get("reasoning_content"):
+                entry["reasoning_content"] = msg["reasoning_content"]
+            msgs.append(entry)
 
     def conversation(self, n):
         """Messages of the n-th conversation: distinct from every other one from the number on."""

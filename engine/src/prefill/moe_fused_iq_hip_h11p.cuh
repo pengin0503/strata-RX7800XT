@@ -267,7 +267,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                   "native_h11p_kernel LDS exceeds gfx1101 64 KiB/CU budget");
     const int ne = b.e1 - b.e0;
     if (ne <= 0 || ne > kMaxBatch) return;
-    if (!act || !tb.ts || !tb.tiles || !tb.off || (PAIR_PREFIX && !tb.cnt) || (GU ? (!src || !out) : !dm)) return;
+    if (!act || !b.blob || !tb.ts || !tb.tiles || !tb.off || (PAIR_PREFIX && !tb.cnt) || (GU ? (!src || !out) : !dm)) return;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
     if constexpr (grid_bytes(WT) > 0) {

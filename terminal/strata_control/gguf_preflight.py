@@ -21,6 +21,115 @@ HINT_HEADER_BYTES = 1024 * 1024
 MAX_STRING_BYTES = 1024 * 1024
 MAX_ARRAY_ITEMS = 500_000
 MAX_TENSORS = 100_000
+
+# Wave s11p57: canonical 14-type GSQ-RCO mixed-precision allowlist (ISTA-DASLab Muse Glimmer 1.5-30B)
+GSQ_RCO_14_TYPES: tuple[str, ...] = (
+    "IQ1_S", "IQ1_M", "IQ2_XXS", "Q2_0", "IQ2_XS", "IQ2_S", "Q2_K",
+    "IQ3_XXS", "IQ3_S", "Q3_K", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K",
+)
+_GSQ_RCO_ALLOWED_SET = frozenset(GSQ_RCO_14_TYPES) | frozenset({"F32", "F16", "BF16", "Q8_0", "Q4_0"})
+_GSQ_RCO_NEW_LOWBIT_TYPES = frozenset({
+    "IQ1_S", "IQ1_M", "IQ2_XXS", "Q2_0", "IQ2_XS", "IQ2_S", "Q2_K", "IQ4_XS",
+})
+_EMBD_CPU_RECOMMEND_TYPES = frozenset({"BF16", "F16", "F32"})
+_LMHEAD_W3_QUANT_TYPES = frozenset({"Q4_K", "IQ4_XS", "IQ3_S", "Q3_K"})
+GSQ_RCO_OPT_IN_FLAGS: tuple[str, ...] = (
+    "STRATA_GLIMMER_GSQ_RCO_MIXED",
+    "STRATA_GLIMMER_EMBD_CPU",
+    "STRATA_GLIMMER_LMHEAD_W3",
+)
+
+
+def estimate_gsq_rco_vram_split(
+    meta: dict,
+    *,
+    token_embd_bytes: int = 0,
+    cpu_resident_embd: bool = True,
+) -> dict:
+    """Estimate GPU VRAM vs CPU RAM split for GSQ-RCO GGUFs with CPU-resident BF16 token_embd."""
+    total = max(0, int(meta.get("payload_bytes_required", 0)))
+    embd = max(0, int(token_embd_bytes))
+    cpu_ram = min(total, embd) if cpu_resident_embd else 0
+    gpu_vram = max(0, total - cpu_ram)
+    tensor_types = meta.get("tensor_types") or {}
+    all_known = all(t in _GSQ_RCO_ALLOWED_SET for t in tensor_types.keys())
+    return {
+        "gpu_vram_bytes": gpu_vram,
+        "cpu_ram_bytes": cpu_ram,
+        "all_gsq_rco_known": all_known,
+    }
+
+
+def recommend_gsq_rco_runtime_env(
+    tensor_qtypes,
+    token_embd_qtype: str | None,
+    vram_gib: float = 16.0,
+    *,
+    opt_in: bool = False,
+) -> dict:
+    """Recommend strictly opt-in Wave s11p59 GSQ-RCO runtime env flags.
+
+    Preserves default-OFF safety: ``effective_env`` keeps all three flags at
+    ``"0"`` unless ``opt_in=True`` is explicitly passed by the caller.
+    """
+    if isinstance(tensor_qtypes, dict):
+        raw_types = tensor_qtypes.keys()
+    else:
+        raw_types = tensor_qtypes or ()
+    norm_types = frozenset(
+        str(t).strip().upper() for t in raw_types if t is not None and str(t).strip()
+    )
+    embd_norm = (
+        str(token_embd_qtype).strip().upper()
+        if token_embd_qtype is not None and str(token_embd_qtype).strip()
+        else None
+    )
+    vram = float(vram_gib) if not isinstance(vram_gib, bool) else 0.0
+
+    lowbit_hits = tuple(sorted(norm_types & _GSQ_RCO_NEW_LOWBIT_TYPES))
+    all_known = all(t in _GSQ_RCO_ALLOWED_SET for t in norm_types)
+    lmhead_hits = tuple(sorted(norm_types & _LMHEAD_W3_QUANT_TYPES))
+
+    rec_mixed = bool(lowbit_hits)
+    rec_embd_cpu = (embd_norm in _EMBD_CPU_RECOMMEND_TYPES) and (0.0 < vram <= 16.0)
+    rec_lmhead_w3 = bool(lmhead_hits) and ((0.0 < vram <= 16.0) or bool(lowbit_hits))
+
+    recommended_env = {
+        "STRATA_GLIMMER_GSQ_RCO_MIXED": "1" if rec_mixed else "0",
+        "STRATA_GLIMMER_EMBD_CPU": "1" if rec_embd_cpu else "0",
+        "STRATA_GLIMMER_LMHEAD_W3": "1" if rec_lmhead_w3 else "0",
+    }
+    effective_env = dict(recommended_env) if opt_in else {k: "0" for k in GSQ_RCO_OPT_IN_FLAGS}
+    reasons = {
+        "STRATA_GLIMMER_GSQ_RCO_MIXED": (
+            f"detected GSQ-RCO low-bit tensor types: {', '.join(lowbit_hits)}"
+            if rec_mixed
+            else "no GSQ-RCO low-bit tensor types detected (default OFF)"
+        ),
+        "STRATA_GLIMMER_EMBD_CPU": (
+            f"token_embd is {embd_norm} on {vram:g} GiB VRAM; CPU residency saves ~2.5 GiB VRAM"
+            if rec_embd_cpu
+            else f"CPU-resident token_embd not required (token_embd={embd_norm or 'unknown'}, vram_gib={vram:g})"
+        ),
+        "STRATA_GLIMMER_LMHEAD_W3": (
+            f"quantized LM-Head types ({', '.join(lmhead_hits)}) benefit from fused softcap+argmax W3"
+            if rec_lmhead_w3
+            else "quantized LM-Head W3 fusion not triggered (default OFF)"
+        ),
+    }
+    return {
+        "default_off": not bool(opt_in),
+        "recommended_env": recommended_env,
+        "effective_env": effective_env,
+        "reasons": reasons,
+        "detected": {
+            "new_lowbit_qtypes": lowbit_hits,
+            "lmhead_quant_qtypes": lmhead_hits,
+            "all_gsq_rco_known": all_known,
+            "token_embd_qtype": embd_norm,
+            "vram_gib": vram,
+        },
+    }
 SCALAR_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
                 10: 8, 11: 8, 12: 8}
 CAPTURE_STRINGS = {"general.architecture", "tokenizer.ggml.model", "clip.projector_type"}
@@ -142,7 +251,8 @@ def model_metadata_hints(path, *, architecture_only: bool = False) -> dict | Non
                             return facts
                 elif kind in (4, 5) and not architecture_only and key.endswith((".block_count", ".embedding_length")):
                     value = struct.unpack("<I" if kind == 4 else "<i", reader.take(4))[0]
-                    facts["layers" if key.endswith(".block_count") else "hidden"] = value
+                    if value > 0:
+                        facts["layers" if key.endswith(".block_count") else "hidden"] = value
                 elif kind in SCALAR_BYTES:
                     size = SCALAR_BYTES[kind]
                     if size > reader.remaining:
@@ -151,7 +261,8 @@ def model_metadata_hints(path, *, architecture_only: bool = False) -> dict | Non
                 elif kind == 9 and not architecture_only:
                     element_type, count = reader.u32(), reader.u64()
                     if key == "tokenizer.ggml.tokens":
-                        facts["vocab"] = count
+                        if element_type == 8 and 0 < count <= MAX_ARRAY_ITEMS:
+                            facts["vocab"] = count
                         break
                     if element_type in SCALAR_BYTES:
                         size = count * SCALAR_BYTES[element_type]

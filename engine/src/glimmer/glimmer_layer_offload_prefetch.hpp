@@ -83,19 +83,29 @@ struct StepTelemetry {
   double ema_cpu_ms_m16 = 9.23;
   double alpha = 0.20;
 
+  [[nodiscard]] double safe_alpha() const noexcept {
+    if (!std::isfinite(alpha) || alpha < 0.0) return 0.0;
+    return std::min(alpha, 1.0);
+  }
   void update_h2d(double ms) noexcept {
     if (!std::isfinite(ms) || ms < 0.0) return;
-    ema_h2d_ms_per_layer += alpha * (ms - ema_h2d_ms_per_layer);
+    const double a = safe_alpha();
+    if (!std::isfinite(ema_h2d_ms_per_layer) || ema_h2d_ms_per_layer < 0.0) ema_h2d_ms_per_layer = ms;
+    else ema_h2d_ms_per_layer += a * (ms - ema_h2d_ms_per_layer);
   }
   void update_gpu(double ms, uint32_t m) noexcept {
     if (!std::isfinite(ms) || ms < 0.0) return;
+    const double a = safe_alpha();
     double& dst = (m >= 8U) ? ema_gpu_ms_m16 : ema_gpu_ms_m1;
-    dst += alpha * (ms - dst);
+    if (!std::isfinite(dst) || dst < 0.0) dst = ms;
+    else dst += a * (ms - dst);
   }
   void update_cpu(double ms, uint32_t m) noexcept {
     if (!std::isfinite(ms) || ms < 0.0) return;
+    const double a = safe_alpha();
     double& dst = (m >= 8U) ? ema_cpu_ms_m16 : ema_cpu_ms_m1;
-    dst += alpha * (ms - dst);
+    if (!std::isfinite(dst) || dst < 0.0) dst = ms;
+    else dst += a * (ms - dst);
   }
 };
 
@@ -120,9 +130,12 @@ struct DispatchPlan {
     plan.route[l] = LayerBackend::kResidentGpu;
   }
 
-  const double t_gpu = (batch_m >= 8U) ? tel.ema_gpu_ms_m16 : tel.ema_gpu_ms_m1;
-  const double t_cpu = (batch_m >= 8U) ? tel.ema_cpu_ms_m16 : tel.ema_cpu_ms_m1;
-  const double t_h2d = std::max(0.1, tel.ema_h2d_ms_per_layer);
+  const double raw_gpu = (batch_m >= 8U) ? tel.ema_gpu_ms_m16 : tel.ema_gpu_ms_m1;
+  const double raw_cpu = (batch_m >= 8U) ? tel.ema_cpu_ms_m16 : tel.ema_cpu_ms_m1;
+  const double raw_h2d = tel.ema_h2d_ms_per_layer;
+  const double t_gpu = (std::isfinite(raw_gpu) && raw_gpu >= 0.0) ? raw_gpu : 0.0;
+  const double t_cpu = (std::isfinite(raw_cpu) && raw_cpu >= 0.0) ? raw_cpu : 0.0;
+  const double t_h2d = (std::isfinite(raw_h2d) && raw_h2d > 0.1) ? raw_h2d : 0.1;
   const double t_res_total = static_cast<double>(k_res) * t_gpu;
 
   if (k_off == 0) {
@@ -130,8 +143,12 @@ struct DispatchPlan {
     return plan;
   }
 
-  const uint32_t k_hidden_dma = std::min(
-      k_off, static_cast<uint32_t>(std::floor(t_res_total / t_h2d)));
+  const double raw_ratio = t_res_total / t_h2d;
+  const double clamped_ratio =
+      (std::isfinite(raw_ratio) && raw_ratio > 0.0)
+          ? std::min(std::floor(raw_ratio), static_cast<double>(k_off))
+          : 0.0;
+  const uint32_t k_hidden_dma = static_cast<uint32_t>(clamped_ratio);
 
   uint32_t k_dma = 0;
   if (batch_m >= 8U) {

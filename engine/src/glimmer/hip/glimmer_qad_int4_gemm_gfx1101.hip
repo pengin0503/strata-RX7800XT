@@ -124,7 +124,7 @@ void glimmer_gemv_qad_int4_w32(
     const _Float16* __restrict__ X,
     _Float16* __restrict__ Y,
     int N) {
-  if (N <= 0) return;
+  if (W == nullptr || X == nullptr || Y == nullptr || N <= 0) return;
   constexpr int NUM_GROUPS = K / 256;
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -174,7 +174,7 @@ void glimmer_fused_swiglu_wmma_qad_int4_gfx1101(
     _Float16* __restrict__ Y,
     int M,
     int N) {
-  if (M <= 0 || N <= 0) return;
+  if (A == nullptr || W_gate == nullptr || W_up == nullptr || Y == nullptr || M <= 0 || N <= 0) return;
 
 #if GLIMMER_GFX11_WMMA
   constexpr int NUM_GROUPS = K / 256;
@@ -297,7 +297,7 @@ void glimmer_gemv_q4_0_w32(
     const _Float16* __restrict__ X,
     _Float16* __restrict__ Y,
     int N) {
-  if (N <= 0) return;
+  if (W == nullptr || X == nullptr || Y == nullptr || N <= 0) return;
   constexpr int NUM_BLOCKS = K / 32;
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -342,7 +342,8 @@ void glimmer_lora_gemv_add_w32(
     _Float16* __restrict__ Y,
     int N,
     float eff_scale) {
-  if (blockIdx.x != 0 || N <= 0 || !isfinite(eff_scale) || eff_scale == 0.0f) return;
+  if (X == nullptr || A_lora == nullptr || B_lora == nullptr || Y == nullptr ||
+      blockIdx.x != 0 || N <= 0 || !isfinite(eff_scale) || eff_scale == 0.0f) return;
 
   __shared__ float sZ[RANK];
   const int warp_id = threadIdx.x >> 5;
@@ -384,7 +385,7 @@ void glimmer_cvec_indirect_w32_kernel(
     _Float16* __restrict__ hidden,
     const DeviceControlState* __restrict__ state,
     uint32_t layer_idx) {
-  if (state == nullptr || state->enabled == 0U || layer_idx >= 52U) return;
+  if (hidden == nullptr || state == nullptr || state->enabled == 0U || layer_idx >= 52U) return;
   const float scale = state->global_scale;
   if (!isfinite(scale) || scale == 0.0f) return;
   if (layer_idx < state->layer_start || layer_idx > state->layer_end) return;
@@ -485,6 +486,7 @@ void glimmer_lora_q8_0_indirect_w32_kernel(
     const float* __restrict__ d_eff_scale,
     int M) {
   static_assert(K % 32 == 0 && N % 32 == 0, "K and N must be multiples of 32");
+  if (X == nullptr || A_q8_0 == nullptr || Bt_q8_0 == nullptr || Y == nullptr) return;
   const float eff_scale = (d_eff_scale != nullptr) ? *d_eff_scale : 0.0f;
   if (!isfinite(eff_scale) || eff_scale == 0.0f || M <= 0) return;
 
@@ -514,7 +516,7 @@ void glimmer_lora_q8_0_indirect_w32_kernel(
       acc += d_a * bsum;
     }
     const float sum = wave32_sum(acc);
-    if (lane == 0) s_mid[r] = sum * eff_scale;
+    if (lane == 0) s_mid[r] = strata::gfx1101::math::sanitize_finite_f32(sum * eff_scale);
   }
   __syncthreads();
 
@@ -534,8 +536,9 @@ void glimmer_lora_q8_0_indirect_w32_kernel(
   const int col = n_blk * 32 + lane;
   const float y_old = strata::gfx1101::math::sanitize_finite_f32(
       static_cast<float>(Y[static_cast<size_t>(tok) * N + col]));
+  const float y_delta = strata::gfx1101::math::sanitize_finite_f32(y_acc);
   Y[static_cast<size_t>(tok) * N + col] = static_cast<_Float16>(
-      strata::gfx1101::math::sanitize_finite_f32(y_old + y_acc));
+      strata::gfx1101::math::sanitize_finite_f32(y_old + y_delta));
 }
 
 // ============================================================================
@@ -551,6 +554,7 @@ void glimmer_cvec_indirect_hook_w32_kernel(
     int32_t hook_slot,
     int M) {
   constexpr int H = 6656;
+  if (h_residual == nullptr || M <= 0) return;
   const int tok = blockIdx.y;
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (tok >= M || idx >= H) return;
@@ -603,7 +607,7 @@ void glimmer_prefill_wmma_iq3_xxs_f16_gfx1101(
     int M,
     int N) {
   static_assert(K % 256 == 0, "K must be a multiple of 256 for IQ3_XXS");
-  if (M <= 0 || N <= 0) return;
+  if (A == nullptr || W_iq3xxs == nullptr || Y == nullptr || M <= 0 || N <= 0) return;
 
 #if GLIMMER_GFX11_WMMA
   constexpr int BM = 64;
@@ -671,8 +675,10 @@ void glimmer_prefill_wmma_iq3_xxs_f16_gfx1101(
         for (int j = 0; j < 4; ++j) {
           const float v1 = static_cast<float>((g1 >> (8 * j)) & 0xFFU);
           const float v2 = static_cast<float>((g2 >> (8 * j)) & 0xFFU);
-          dst[j] = static_cast<_Float16>(db * v1 * (((sg & (1U << j)) != 0U) ? -1.0f : 1.0f));
-          dst[j + 4] = static_cast<_Float16>(db * v2 * (((sg & (1U << (j + 4))) != 0U) ? -1.0f : 1.0f));
+          const float w1 = db * v1 * (((sg & (1U << j)) != 0U) ? -1.0f : 1.0f);
+          const float w2 = db * v2 * (((sg & (1U << (j + 4))) != 0U) ? -1.0f : 1.0f);
+          dst[j] = static_cast<_Float16>(isfinite(w1) ? fminf(fmaxf(w1, -65504.0f), 65504.0f) : 0.0f);
+          dst[j + 4] = static_cast<_Float16>(isfinite(w2) ? fminf(fmaxf(w2, -65504.0f), 65504.0f) : 0.0f);
         }
       } else {
         *reinterpret_cast<uint4*>(&sB[buf][br][l * 8]) = make_uint4(0u, 0u, 0u, 0u);

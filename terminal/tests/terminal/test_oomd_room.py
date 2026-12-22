@@ -65,7 +65,7 @@ class MakeRoom(unittest.TestCase):
         self.assertIn("freed 419 MB of memory that still held copies", self.said[0])
         self.assertNotIn("0 GB", self.said[0])
 
-    def boxed(self, *, free, cache=3 * GIB, in_box=True, env=None):
+    def boxed(self, *, free, cache=3 * GIB, in_box=True, env=None, rootless=True, pressure=0.0, limit=None):
         """make_room as the server inside a container runs it: no user manager cgroup is visible, the figures are the host's /proc/meminfo."""
         self.cache[0] = cache
 
@@ -75,7 +75,8 @@ class MakeRoom(unittest.TestCase):
             return True
         with mock.patch.object(op, "applicable", return_value=None), mock.patch.object(op, "in_container", return_value=in_box):
             return op.make_room(["--pack", str(self.d / "pack"), "--native", str(self.model)], self.said.append, env or {}, drop=drop,
-                                cache_of=lambda: self.cache[0], free_of=lambda: free, sizes=lambda p: 40 * GIB // 3)
+                                cache_of=lambda: self.cache[0], free_of=lambda: free, sizes=lambda p: 40 * GIB // 3,
+                                rootless_of=lambda: rootless, pressure_of=lambda: pressure, limit_of=lambda: limit)
 
     def test_in_a_container_the_cache_is_dropped_when_the_free_memory_does_not_cover_the_model_plus_10_percent(self):
         # 0.2.17, rootless Podman on Ubuntu (p1004): the container is ended by the HOST's systemd-oomd while 43 GB of 62 GB were free and 17 GB held the

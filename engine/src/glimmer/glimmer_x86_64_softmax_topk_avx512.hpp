@@ -82,6 +82,11 @@ inline void f32_to_bf16_scalar_ref(const float* src_f32, uint16_t* dst_bf16,
                                    size_t n) {
   for (size_t i = 0; i < n; ++i) {
     const uint32_t bits = std::bit_cast<uint32_t>(src_f32[i]);
+    if ((bits & 0x7F800000u) == 0x7F800000u) {
+      const uint16_t upper = static_cast<uint16_t>(bits >> 16);
+      dst_bf16[i] = ((bits & 0x007FFFFFu) != 0u) ? static_cast<uint16_t>(upper | 0x0040u) : upper;
+      continue;
+    }
     const uint32_t bias = 0x7FFFu + ((bits >> 16) & 1u);
     dst_bf16[i] = static_cast<uint16_t>((bits + bias) >> 16);
   }

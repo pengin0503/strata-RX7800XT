@@ -550,15 +550,19 @@ __global__ void fused_qknorm_rope_kvq8_w4_kernel(
     int pos_offset,
     float eps,
     float rope_theta) {
+    if (!q_in || !k_in || !v_in || !q_out || !k_q8_out || !v_q8_out ||
+        n_tokens <= 0 || n_q_heads <= 0 || n_kv_heads <= 0 ||
+        head_dim <= 0 || head_dim > 256 || (head_dim % kQ8BlockElems) != 0) {
+        return;
+    }
     const int t = blockIdx.x;
     if (t >= n_tokens) return;
-    const int h = threadIdx.x;
     const int pos = pos_offset + t;
     const int blocks_per_head = head_dim / kQ8BlockElems;
     const int vec4_per_head   = head_dim / 4;
     float reg_buf[256];
 
-    if (h < n_q_heads) {
+    for (int h = threadIdx.x; h < n_q_heads; h += blockDim.x) {
         const float* src = q_in + (static_cast<size_t>(t) * n_q_heads + h) * head_dim;
         for (int d = 0; d < head_dim; ++d) reg_buf[d] = src[d];
         apply_rmsnorm_inplace(reg_buf, q_weight, head_dim, eps);
@@ -569,7 +573,7 @@ __global__ void fused_qknorm_rope_kvq8_w4_kernel(
                                  reg_buf[4 * v + 2], reg_buf[4 * v + 3]);
         }
     }
-    if (h < n_kv_heads) {
+    for (int h = threadIdx.x; h < n_kv_heads; h += blockDim.x) {
         const float* src_k = k_in + (static_cast<size_t>(t) * n_kv_heads + h) * head_dim;
         for (int d = 0; d < head_dim; ++d) reg_buf[d] = src_k[d];
         apply_rmsnorm_inplace(reg_buf, k_weight, head_dim, eps);

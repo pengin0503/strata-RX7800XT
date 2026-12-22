@@ -830,11 +830,12 @@ class Tuner:
                     if d is not None:
                         vals[item][rnd] = d
         ref = {i: statistics.mean(v) for i, v in default.items() if v}
-        ctl = [vals[control][i] / ref[i] for i in range(rounds) if control and i in vals[control] and i in ref] if control else []
+        ctl_by_round = {i: vals[control][i] / ref[i] for i in range(rounds) if control and i in vals[control] and i in ref} if control else {}
+        ctl = [ctl_by_round[i] for i in sorted(ctl_by_round)]
         rows: list[dict[str, Any]] = []
         for pt in points:
             ratios = [vals[pt][i] / ref[i] for i in range(rounds) if i in vals[pt] and i in ref]
-            adj = [ratios[j] / ctl[j] for j in range(min(len(ratios), len(ctl)))] if ctl else ratios
+            adj = [vals[pt][i] / ref[i] / ctl_by_round[i] for i in range(rounds) if i in vals[pt] and i in ref and i in ctl_by_round] if control else ratios
             won = len(ratios) == rounds and len(adj) == rounds and all(x >= 1.0 + self.o.margin for x in adj) \
                 and all(x >= 1.0 + self.o.margin for x in ratios)
             rows.append({"key": pt[0], "value": pt[1], "ratios": [round(x, 4) for x in ratios], "control_ratios": [round(x, 4) for x in ctl],

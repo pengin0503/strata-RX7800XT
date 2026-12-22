@@ -270,11 +270,14 @@ bool parse_path_scale(std::string_view spec, std::string& path_out, float& scale
   // Avoid splitting Windows drive letters like "C:\foo.gguf"
   if (colon != std::string_view::npos && colon > 1) {
     const std::string_view tail = spec.substr(colon + 1);
-    double val = 0.0;
-    if (strata::common::parse_f64_strict(tail, -100.0, 100.0, val)) {
-      path_out = std::string(spec.substr(0, colon));
-      scale_out = static_cast<float>(val);
-      return !path_out.empty();
+    if (tail.find('/') == std::string_view::npos && tail.find('\\') == std::string_view::npos) {
+      double val = 0.0;
+      if (strata::common::parse_f64_strict(tail, -100.0, 100.0, val)) {
+        path_out = std::string(spec.substr(0, colon));
+        scale_out = static_cast<float>(val);
+        return !path_out.empty();
+      }
+      // Wave s11p53: non-numeric colon tail -> treat whole spec as filename with scale=1.0.
     }
   }
   path_out = std::string(spec);
@@ -445,6 +448,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.rdna3_gated_swa = true;
     } else if (arg == "--no-vision") {
       opts.vision_mode = strata::glimmer::vision::VisionMode::kDisabled;
+      opts.no_mmproj_offload = false;
     } else if (arg == "--vision-cpu" || arg == "--no-mmproj-offload") {
       opts.vision_mode = strata::glimmer::vision::VisionMode::kCpuOffload;
       opts.no_mmproj_offload = true;
@@ -487,6 +491,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       else { err = "invalid --dflash2 value (expected on|off)"; return false; }
     } else if (arg == "--dflash-model" && i + 1 < argc) {
       opts.dflash_model_path = argv[++i];
+      if (opts.dflash_model_path.empty()) {
+        err = "empty --dflash-model path";
+        return false;
+      }
       opts.dflash2 = true;
     } else if (arg == "--lora" && i + 1 < argc) {
       if (opts.adapters.size() >= kMaxCliAdapters) {

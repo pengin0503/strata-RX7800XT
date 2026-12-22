@@ -682,6 +682,7 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
     kv_res = unsloth_kv_resident_default(vram, ram, c, kv=kv, uma=False, explicit_kv_resident=kv_resident_override)
     vram_kv_tokens = min(c, kv_res) if kv_res is not None else c
     kv_vram_mib = vram_kv_tokens * 13 * UNSLOTH_KV_BYTES_PER_TOK.get(kv, 1056) / (1024.0 * 1024.0)
+    stream_extra_mib = (c * 144.0 / (1024.0 * 1024.0)) if (kv_res is not None and kv_res < c) else 0.0
     # 4 GB and 6 GB GPUs: drop GPU draft layer (saves ~800 MiB) and use tight reserve so dense trunk + KV always fit
     mtp = vram > 6.5
     mtp_mib = 802.0 if mtp else 0.0
@@ -689,7 +690,7 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
     reserve_mib = 200.0 if vram <= 4.5 else (300.0 if vram <= 8.5 else 512.0)
     # Dense trunk in VRAM (on 4 GB cards, output head moves to pinned host memory if needed, leaving ~2.8 GiB in VRAM)
     dense_vram_mib = (dense_gb * 1024.0 - 420.0) if vram <= 4.5 else (dense_gb * 1024.0)
-    slack_mib = vram * 1024.0 - dense_vram_mib - mtp_mib - kv_vram_mib - runtime_mib - reserve_mib
+    slack_mib = vram * 1024.0 - dense_vram_mib - mtp_mib - kv_vram_mib - stream_extra_mib - runtime_mib - reserve_mib
 
     # 4 GB & 6 GB unlock: 0-slot / dense-streaming when VRAM slack < 160 MiB (never refuse, never OOM!)
     if vram <= 4.5 or slack_mib < 160.0:

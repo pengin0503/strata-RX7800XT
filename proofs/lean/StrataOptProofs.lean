@@ -374,9 +374,10 @@ theorem pcie_fast_link_zero_cpu_barrier
 -- ============================================================================
 
 /-- Monotonicity of natural-number division for a positive divisor `d`. -/
-theorem nat_div_le_div_right (a b d : Nat) (_hd : 0 < d) (hab : a ≤ b) :
+theorem nat_div_le_div_right (a b d : Nat) (hd : 0 < d) (hab : a ≤ b) :
     a / d ≤ b / d := by
-  exact Nat.div_le_div_right hab
+  apply (Nat.le_div_iff_mul_le hd).2
+  exact Nat.le_trans (Nat.div_mul_le_self a d) hab
 
 /--
   RX 7800 XT VRAM Reserve-64 Residency & 0-SSD Headroom Invariant:
@@ -1434,9 +1435,9 @@ theorem kv_page_index_bijection_and_rollback_safe
     rw [Nat.mul_comm] at h
     exact h
   have h_rb_page : new_pos / page_size ≤ pos1 / page_size :=
-    Nat.div_le_div_right h_rb
+    nat_div_le_div_right new_pos pos1 page_size hps h_rb
   have h_rb_cnt : (new_pos + page_size - 1) / page_size ≤ (pos1 + page_size - 1) / page_size :=
-    Nat.div_le_div_right (by omega)
+    nat_div_le_div_right (new_pos + page_size - 1) (pos1 + page_size - 1) page_size hps (by omega)
   have h_cnt_le : (pos1 + page_size - 1) / page_size ≤ max_pages := by
     have h_lt : pos1 + page_size - 1 < (max_pages + 1) * page_size := by
       rw [Nat.succ_mul]

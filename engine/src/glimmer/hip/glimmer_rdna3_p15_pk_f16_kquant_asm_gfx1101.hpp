@@ -196,7 +196,7 @@ GLIMMER_RDNA3_P15_HD float rdna3_wave32_dpp_softmax_norm(float logit,
         "v_max_f32_dpp %0, %0, %0 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
         "v_max_f32_dpp %0, %0, %0 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
         "v_max_f32_dpp %0, %0, %0 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
-        "v_permlanex16_b32 %1, %0, 0, 0\n\t"
+        "v_permlanex16_b32 %1, %0, -1, -1\n\t"
         "v_max_f32 %0, %0, %1\n\t"
         "v_readlane_b32 %2, %0, 31\n\t"
         "v_mov_b32 %0, %2\n\t"
@@ -216,7 +216,7 @@ GLIMMER_RDNA3_P15_HD float rdna3_wave32_dpp_softmax_norm(float logit,
         "v_add_f32_dpp %0, %0, %0 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
         "v_add_f32_dpp %0, %0, %0 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
         "v_add_f32_dpp %0, %0, %0 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
-        "v_permlanex16_b32 %1, %0, 0, 0\n\t"
+        "v_permlanex16_b32 %1, %0, -1, -1\n\t"
         "v_add_f32 %0, %0, %1\n\t"
         "v_readlane_b32 %2, %0, 31\n\t"
         "v_mov_b32 %0, %2\n\t"
@@ -276,7 +276,12 @@ inline std::array<float, kWave32Lanes> simulate_wave32_dpp_softmax(
 
     std::array<float, kWave32Lanes> exps{};
     for (std::size_t lane = 0u; lane < kWave32Lanes; ++lane) {
-        exps[lane] = std::exp(logits[lane] - out_max);
+        const float raw = logits[lane];
+        const float d = raw - out_max;
+        const float e = (std::isfinite(raw) && std::isfinite(out_max) && std::isfinite(d))
+                            ? std::exp(d)
+                            : 0.0f;
+        exps[lane] = std::isfinite(e) ? e : 0.0f;
     }
 
     // 5-stage Wave32 DPP sum reduction: row_shr:{1,2,4,8} + permlanex16 (XOR 16) + broadcast lane 31.
@@ -297,7 +302,7 @@ inline std::array<float, kWave32Lanes> simulate_wave32_dpp_softmax(
         }
     }
     const float wave_sum = sum_buf[31u];
-    out_inv_sum = 1.0f / wave_sum;
+    out_inv_sum = (wave_sum > 0.0f && std::isfinite(wave_sum)) ? (1.0f / wave_sum) : 0.0f;
 
     std::array<float, kWave32Lanes> probs{};
     for (std::size_t lane = 0u; lane < kWave32Lanes; ++lane) {

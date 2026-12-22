@@ -43,7 +43,7 @@ constexpr float kNorm128 = 0.08838834764831845f;
 // so the CPU expert and the GPU experts agree bit for bit through the SwiGLU.  Cephes expf coefficients, about 1 ulp.
 Q4_HD inline float q4_expf(float x) {
     if (!(x == x)) return x;
-    if (x > 88.7228f) { union { uint32_t u; float f; } inf; inf.u = 0x7F800000u; return inf.f; }
+    if (x > 88.37626f) { union { uint32_t u; float f; } inf; inf.u = 0x7F800000u; return inf.f; }
     if (x < -87.3365f) return 0.0f;
     const float z = fmaf(x, 1.44269504088896341f, 0.5f);
     float n = floorf(z);
@@ -63,7 +63,11 @@ Q4_HD inline float q4_expf(float x) {
     sc.u = static_cast<uint32_t>(ni + 127) << 23;
     return y * sc.f;
 }
-Q4_HD inline float q4_silu(float x) { return x / (1.0f + q4_expf(-x)); }
+Q4_HD inline float q4_silu(float x) {
+    if (x < -87.3365f) return 0.0f;
+    if (x > 88.37626f) return x;
+    return x / (1.0f + q4_expf(-x));
+}
 // SwiGLU as the model has it (hidden_act silu): silu(g) * u; lim > 0 selects Ling's clamped forms (kept for the Ling-layout experts of other models)
 Q4_HD inline float q4_swiglu(float g, float u, float lim, int post_silu) {
     if (lim > 0.0f) {

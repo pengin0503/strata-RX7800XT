@@ -104,7 +104,7 @@ double CostModel::step_ms(int k, bool mtp) const {
 
 Controller::Controller(CostModel cost, double min_gain, double ema)
     : cost_(cost),
-      min_gain_((!std::isnan(min_gain) && min_gain >= 0.0) ? min_gain : 0.0),
+      min_gain_(sanitize_nonneg(min_gain, 0.0)),
       ema_((std::isfinite(ema) && ema > 0.0) ? std::clamp(ema, 1e-4, 1.0) : 0.05) {
     // Priors: MTP per-position acceptance from flyweight's measurement on this model (0.86 per draft); lookup by
     // match length from the offline replay (2026-09-23-suffix-lookup). Both are then learned per session.

@@ -232,7 +232,7 @@ inline void expand_fp32_avx2(const float* zm, const uint8_t* b_ptr, float* ym,
                                          uint32_t in_dim,
                                          uint32_t& san) noexcept {
   const __m256 v_exp_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000));
-  const std::size_t n_blocks = (in_dim + lora::kQ8_0BlockElems - 1U) / lora::kQ8_0BlockElems;
+  const std::size_t n_blocks = (static_cast<std::size_t>(in_dim) + lora::kQ8_0BlockElems - 1U) / lora::kQ8_0BlockElems;
   __m256 acc = _mm256_setzero_ps();
   for (std::size_t b = 0; b < n_blocks; ++b) {
     const uint8_t* bp = a_row + b * lora::kQ8_0BlockBytes;
@@ -287,7 +287,7 @@ inline void expand_fp32_avx2(const float* zm, const uint8_t* b_ptr, float* ym,
 inline void expand_q8_0_avx2(const float* zm, const uint8_t* b_ptr, float* ym,
                              uint32_t out_dim, uint32_t rank,
                              float eff_scale, uint32_t& san) noexcept {
-  const std::size_t blocks_per_row = (out_dim + lora::kQ8_0BlockElems - 1U) / lora::kQ8_0BlockElems;
+  const std::size_t blocks_per_row = (static_cast<std::size_t>(out_dim) + lora::kQ8_0BlockElems - 1U) / lora::kQ8_0BlockElems;
   alignas(32) float acc_blk[32];
   for (std::size_t b = 0; b < blocks_per_row; ++b) {
     const std::size_t base = b * lora::kQ8_0BlockElems;
@@ -467,7 +467,7 @@ inline void expand_q8_0_avx2(const float* zm, const uint8_t* b_ptr, float* ym,
       else if (dt == lora::LoraDtype::kQ8_0) {
         const auto* a_q8 = static_cast<const uint8_t*>(a_ptr);
         const std::size_t row_bytes =
-            ((in_dim + lora::kQ8_0BlockElems - 1U) / lora::kQ8_0BlockElems) * lora::kQ8_0BlockBytes;
+            ((static_cast<std::size_t>(in_dim) + lora::kQ8_0BlockElems - 1U) / lora::kQ8_0BlockElems) * lora::kQ8_0BlockBytes;
         for (uint32_t r = 0U; r < rank; ++r) {
           zm[r] = detail::dot_q8_0_avx2(
               xm, a_q8 + static_cast<std::size_t>(r) * row_bytes, in_dim, res.sanitized_nonfinite);

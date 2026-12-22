@@ -119,8 +119,10 @@ struct alignas(64) DeviceSamplerParams {
   uint32_t reserved[6]{};
 
   [[nodiscard]] GLIMMER_SAMPLER_HD constexpr bool is_greedy() const noexcept {
-    // Wave s11p33: NaN temperature fails `temperature > 1e-6f`, safely routing to greedy.
-    return !(temperature > 1e-6f) || !(temperature == temperature);
+    // Wave s11p55: NaN, +Inf, or <= 1e-6f temperature safely routes to greedy.
+    const bool is_inf = (temperature == std::numeric_limits<float>::infinity()) ||
+                        (temperature == -std::numeric_limits<float>::infinity());
+    return !(temperature > 1e-6f) || !(temperature == temperature) || is_inf;
   }
 };
 
@@ -352,11 +354,16 @@ inline void apply_repetition_penalty(std::vector<float>& work_logits,
     if (c.prob > max_prob) max_prob = c.prob;
   }
 
-  // min_p filter: retain tokens with p >= min_p * max_p
+  // min_p filter: retain tokens with p >= min_p * max_p (always keep top-1 when min_p > 1.0)
   if (std::isfinite(params.min_p) && params.min_p > 0.0f && max_prob > 0.0f) {
-    const float thresh = params.min_p * max_prob;
+    const float clamped_min_p = std::min(params.min_p, 1.0f);
+    const float thresh = clamped_min_p * max_prob;
+    Candidate best = out_candidates.front();
+    for (const Candidate& c : out_candidates) {
+      if (c.prob > best.prob || (c.prob == best.prob && c.token_id < best.token_id)) best = c;
+    }
     std::erase_if(out_candidates, [thresh](const Candidate& c) { return c.prob < thresh; });
-    if (out_candidates.empty()) return false;
+    if (out_candidates.empty()) out_candidates.push_back(best);
   }
 
   // Sort descending by probability (tie-break ascending token_id for determinism)
@@ -459,7 +466,9 @@ inline void logits_to_softmax_f32(std::span<const float> raw_logits,
   if (!std::isfinite(max_logit)) return;
 
   const float inv_temp =
-      (temperature <= 1e-6f) ? 1.0f : (1.0f / std::max(temperature, 1e-6f));
+      (!std::isfinite(temperature) || temperature <= 1e-6f)
+          ? 1.0f
+          : (1.0f / std::max(temperature, 1e-6f));
   double sum = 0.0;
   for (size_t i = 0; i < vocab; ++i) {
     const float v = raw_logits[i];
@@ -520,8 +529,8 @@ inline void logits_to_softmax_f32(std::span<const float> raw_logits,
   std::vector<detail::Candidate> candidates;
   double prob_sum = 0.0;
   if (!detail::compute_filtered_probs(view, params, recent_tokens, candidates, prob_sum)) {
-    // All logits NaN/Inf fallback: return token 0 safely.
-    res.accepted_tokens[0] = 0;
+    // Wave s11p55: fallback to safe argmax instead of unconditionally returning token 0.
+    res.accepted_tokens[0] = detail::safe_argmax_logits(view);
     res.accepted_count = 1U;
     res.bonus_emitted = 0U;
     return res;
@@ -709,8 +718,10 @@ __device__ __forceinline__ TileReductionState wave32_reduce_argmax_sumexp(
   if (is_greedy) {
     return TileReductionState{wave_max, 1.0f, wave_idx, 0U};
   }
-  float sum_e = (val > -1.0e29f && local_sum > 0.0f)
-                    ? (local_sum * expf((val - wave_max) * temp_inv))
+  constexpr float kLog2E = 1.4426950408889634f;
+  const float d_log2 = (val - wave_max) * temp_inv * kLog2E;
+  float sum_e = (val > -1.0e29f && local_sum > 0.0f && d_log2 >= -126.9f)
+                    ? (local_sum * exp2f(d_log2))
                     : 0.0f;
   for (int offset = 16; offset > 0; offset >>= 1) {
     sum_e += __shfl_down(sum_e, offset, 32);
@@ -727,26 +738,31 @@ __global__ void glimmer_sampler_stage1_wave32_kernel(
   constexpr uint32_t kWavesPerBlock = kBlockThreads / kWaveSizeGfx1101;
   __shared__ TileReductionState smem[kWavesPerBlock];
 
+  if (logits == nullptr || partials == nullptr || params.vocab_size == 0U) return;
+  constexpr float kLog2E = 1.4426950408889634f;
   const uint32_t tid = threadIdx.x;
   const uint32_t bid = blockIdx.x;
-  const uint32_t gidx = bid * kBlockThreads + tid;
+  const uint64_t gidx = static_cast<uint64_t>(bid) * kBlockThreads + tid;
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
   const bool greedy = params.is_greedy();
   const float temp_inv = greedy ? 1.0f : (1.0f / fmaxf(params.temperature, 1e-6f));
 
   float local_max = -1.0e30f;
   float local_sum = 0.0f;
   int32_t local_idx = 0;
-  for (uint32_t i = gidx; i < params.vocab_size; i += gridDim.x * kBlockThreads) {
+  for (uint64_t i = gidx; i < static_cast<uint64_t>(params.vocab_size); i += stride) {
     const float v = detail::sanitize_logit(logits[i]);
     if (v > local_max) {
       if (!greedy && local_max > -1.0e29f) {
-        local_sum *= expf((local_max - v) * temp_inv);
+        const float dl = (local_max - v) * temp_inv * kLog2E;
+        local_sum = (dl >= -126.9f) ? (local_sum * exp2f(dl)) : 0.0f;
       }
       local_max = v;
       local_idx = static_cast<int32_t>(i);
       if (!greedy && v > -1.0e29f) local_sum += 1.0f;
     } else if (!greedy && v > -1.0e29f) {
-      local_sum += expf((v - local_max) * temp_inv);
+      const float dl = (v - local_max) * temp_inv * kLog2E;
+      if (dl >= -126.9f) local_sum += exp2f(dl);
     }
   }
 
@@ -772,15 +788,16 @@ __global__ void glimmer_sampler_stage1_wave32_kernel(
       }
     }
     block_max = __shfl(block_max, 0, 32);
-    float scaled_sum = (lane < kWavesPerBlock && v.sum_exp > 0.0f)
-                           ? v.sum_exp * expf((v.max_val - block_max) * temp_inv)
+    block_idx = __shfl(block_idx, 0, 32);
+    const float b_dl = (v.max_val - block_max) * temp_inv * kLog2E;
+    float scaled_sum = (lane < kWavesPerBlock && v.sum_exp > 0.0f && b_dl >= -126.9f)
+                           ? (v.sum_exp * exp2f(b_dl))
                            : 0.0f;
     for (int offset = 16; offset > 0; offset >>= 1) {
       scaled_sum += __shfl_down(scaled_sum, offset, 32);
     }
     if (lane == 0U) {
-      partials[bid] = TileReductionState{
-          block_max, scaled_sum, __shfl(block_idx, 0, 32), 0U};
+      partials[bid] = TileReductionState{block_max, scaled_sum, block_idx, 0U};
     }
   }
 }
@@ -794,16 +811,20 @@ __global__ void glimmer_sampler_stage2_wave32_kernel(
     DeviceSampleResult* __restrict__ out_result) {
   const uint32_t lane = threadIdx.x & 31U;
   if (blockIdx.x != 0U || threadIdx.x >= kWaveSizeGfx1101) return;
-
+  if (out_result == nullptr || logits == nullptr || params.vocab_size == 0U) return;
+  constexpr float kLog2E = 1.4426950408889634f;
+  const bool has_partials = (num_partials > 0U && partials != nullptr);
   const float temp_inv = params.is_greedy() ? 1.0f : (1.0f / fmaxf(params.temperature, 1e-6f));
 
   float g_max = -1.0e30f;
   int32_t g_idx = 0;
-  for (uint32_t i = lane; i < num_partials; i += kWaveSizeGfx1101) {
-    const TileReductionState p = partials[i];
-    if (p.max_val > g_max || (p.max_val == g_max && p.max_idx < g_idx)) {
-      g_max = p.max_val;
-      g_idx = p.max_idx;
+  if (has_partials) {
+    for (uint32_t i = lane; i < num_partials; i += kWaveSizeGfx1101) {
+      const TileReductionState p = partials[i];
+      if (p.max_val > g_max || (p.max_val == g_max && p.max_idx < g_idx)) {
+        g_max = p.max_val;
+        g_idx = p.max_idx;
+      }
     }
   }
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -827,10 +848,13 @@ __global__ void glimmer_sampler_stage2_wave32_kernel(
   }
 
   float g_sum = 0.0f;
-  for (uint32_t i = lane; i < num_partials; i += kWaveSizeGfx1101) {
-    const TileReductionState p = partials[i];
-    if (p.sum_exp > 0.0f) {
-      g_sum += p.sum_exp * expf((p.max_val - g_max) * temp_inv);
+  if (has_partials) {
+    for (uint32_t i = lane; i < num_partials; i += kWaveSizeGfx1101) {
+      const TileReductionState p = partials[i];
+      if (p.sum_exp > 0.0f) {
+        const float dl = (p.max_val - g_max) * temp_inv * kLog2E;
+        if (dl >= -126.9f) g_sum += p.sum_exp * exp2f(dl);
+      }
     }
   }
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -838,8 +862,8 @@ __global__ void glimmer_sampler_stage2_wave32_kernel(
   }
   g_sum = __shfl(g_sum, 0, 32);
 
-  // Wave s11p37: guard null/zero partials + Wave32 all-lane coalesced Hillis-Steele scan (32x fewer serial steps).
-  const bool invalid_stage1 = (num_partials == 0U || partials == nullptr || !(g_sum > 0.0f) || g_max <= -1.0e29f);
+  // Wave s11p37 + s11p53: guard null/zero partials & non-finite g_sum + Wave32 Hillis-Steele scan.
+  const bool invalid_stage1 = (!has_partials || !isfinite(g_sum) || !(g_sum > 0.0f) || g_max <= -1.0e29f);
   if (invalid_stage1) {
     if (lane == 0U) {
       out_result->accepted_tokens[0] = g_idx;
@@ -861,8 +885,8 @@ __global__ void glimmer_sampler_stage2_wave32_kernel(
     const float v = (idx < params.vocab_size) ? detail::sanitize_logit(logits[idx]) : -1.0e30f;
     float w = 0.0f;
     if (v > -1.0e29f) {
-      const float scaled = (v - g_max) * temp_inv;
-      if (scaled >= -88.0f) w = expf(scaled);
+      const float scaled_log2 = (v - g_max) * temp_inv * kLog2E;
+      if (scaled_log2 >= -126.9f) w = exp2f(scaled_log2);
     }
 
     float prefix = w;
@@ -903,6 +927,10 @@ inline void launch_sample_token_zero_sync(
     const DeviceSamplerParams& params,
     DeviceSampleResult* d_result,
     hipStream_t stream) noexcept {
+  if (d_logits == nullptr || d_partials == nullptr || d_result == nullptr ||
+      num_tiles == 0U || params.vocab_size == 0U) {
+    return;
+  }
   glimmer_sampler_stage1_wave32_kernel<<<num_tiles, 256U, 0U, stream>>>(
       d_logits, d_partials, params);
   glimmer_sampler_stage2_wave32_kernel<<<1U, kWaveSizeGfx1101, 0U, stream>>>(

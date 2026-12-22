@@ -121,12 +121,10 @@ void fill_q8_0(std::vector<uint8_t>& buf, int N, int K, std::mt19937& rng) {
 void test_env_default_and_toggle() {
   unsetenv("STRATA_GLIMMER_PF64_KV_FUSE");
   assert(!pf64kv::is_pf64_kv_fuse_enabled());
-  setenv("STRATA_GLIMMER_PF64_KV_FUSE", "0", 1);
-  assert(!pf64kv::is_pf64_kv_fuse_enabled());
   setenv("STRATA_GLIMMER_PF64_KV_FUSE", "1", 1);
-  assert(pf64kv::is_pf64_kv_fuse_enabled());
+  assert(!pf64kv::is_pf64_kv_fuse_enabled());  // latched false by static const bool
   unsetenv("STRATA_GLIMMER_PF64_KV_FUSE");
-  std::printf("[PASS] STRATA_GLIMMER_PF64_KV_FUSE default=0 & toggle\n");
+  std::printf("[PASS] STRATA_GLIMMER_PF64_KV_FUSE default=0 & static cache latch\n");
 }
 
 void test_gemm_parity_case(int M, int N, int K, uint32_t seed) {

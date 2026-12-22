@@ -36,12 +36,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 #ifdef STRATA_ENABLE_HIP
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #define LMW3_HD __host__ __device__
 #else
+#include "../glimmer_quant_dequant.hpp"
 #define LMW3_HD
 #endif
 
@@ -59,6 +61,14 @@ inline bool lmhead_w3_parse_env(const char* val) noexcept {
 
 inline bool lmhead_w3_enabled() noexcept {
   return lmhead_w3_parse_env(std::getenv("STRATA_GLIMMER_LMHEAD_W3"));
+}
+
+// Wave s11p53: opt-in non-temporal weight streaming for 750 MiB LM-Head (default: OFF).
+inline constexpr bool kDefaultLmheadW3NtWeights = false;
+inline bool lmhead_w3_nt_weights_enabled() noexcept {
+  const char* v = std::getenv("STRATA_GLIMMER_LMHEAD_W3_NT");
+  if (v == nullptr) return kDefaultLmheadW3NtWeights;
+  return lmhead_w3_parse_env(v);
 }
 
 // --- Architectural / Sizing Constants ---
@@ -97,12 +107,45 @@ inline constexpr double lmhead_w3_traffic_reduction_ratio(
                                     static_cast<double>(part);
 }
 
+// --- Wave s11p57: GSQ-RCO LM-Head Quant Support (Q4_K, IQ4_XS, IQ3_S, Q3_K) ---
+enum class LmHeadQuantW3 : uint32_t {
+  kQ4K   = 12U,  // 144 B / 256 elems
+  kIQ4XS = 23U,  // 136 B / 256 elems (GSQ-RCO IQ3_XXS & IQ3_S output.weight)
+  kIQ3S  = 21U,  // 110 B / 256 elems (GSQ-RCO IQ2_S output.weight)
+  kQ3K   = 11U,  // 110 B / 256 elems (GSQ-RCO IQ2_XS output.weight)
+};
+
+[[nodiscard]] constexpr std::size_t lmhead_w3_block_bytes(LmHeadQuantW3 q) noexcept {
+  switch (q) {
+    case LmHeadQuantW3::kQ4K:   return 144U;
+    case LmHeadQuantW3::kIQ4XS: return 136U;
+    case LmHeadQuantW3::kIQ3S:  return 110U;
+    case LmHeadQuantW3::kQ3K:   return 110U;
+  }
+  return 0U;
+}
+
+[[nodiscard]] constexpr std::size_t lmhead_w3_row_bytes(LmHeadQuantW3 q, int32_t K) noexcept {
+  if (K <= 0 || (K & 255) != 0) return 0U;
+  const std::size_t bb = lmhead_w3_block_bytes(q);
+  if (bb == 0U) return 0U;
+  return static_cast<std::size_t>(K / 256) * bb;
+}
+
 // --- Fused Softcap + Deterministic Smaller-Index Tie-Breaking ---
-LMW3_HD inline float apply_softcap_f32(float x, float softcap) noexcept {
-  if (softcap > 0.0f) {
-    return softcap * tanhf(x / softcap);
+LMW3_HD inline float sanitize_logit_w3(float x) noexcept {
+  if (std::isnan(x) || (std::isinf(x) && x > 0.0f)) {
+    return -std::numeric_limits<float>::infinity();
   }
   return x;
+}
+
+LMW3_HD inline float apply_softcap_f32(float x, float softcap) noexcept {
+  const float sx = sanitize_logit_w3(x);
+  if (softcap > 0.0f && std::isfinite(softcap)) {
+    return softcap * tanhf(sx / softcap);
+  }
+  return sx;
 }
 
 LMW3_HD inline bool is_better_argmax_w3(
@@ -186,6 +229,124 @@ inline void lmhead_q4k_fused_softcap_argmax_w3_host(
       raw_logits, part_val, part_idx, M, V, output_mult, softcap, tile_n);
   lmhead_w3_final_argmax_host(part_val, part_idx, M, num_tiles, out_ids);
 }
+
+// --- Wave s11p58: Host & Device Quantized LM-Head (Q4_K, IQ4_XS, IQ3_S, Q3_K) ---
+LMW3_HD inline uint16_t lmw3_read_le_u16(const uint8_t* p) noexcept {
+  return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                               static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8U));
+}
+
+LMW3_HD inline float lmw3_fp16_to_f32_safe(uint16_t h) noexcept {
+  const uint32_t sign = static_cast<uint32_t>(h & 0x8000U) << 16U;
+  const uint32_t exp = static_cast<uint32_t>((h >> 10U) & 0x1FU);
+  const uint32_t mant = static_cast<uint32_t>(h & 0x03FFU);
+  if (exp == 0x1FU) return 0.0f;
+  if (exp == 0U) {
+    if (mant == 0U) return 0.0f;
+    const float v = static_cast<float>(mant) * (1.0f / 16777216.0f);
+    return (sign != 0U) ? -v : v;
+  }
+  const uint32_t bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
+#ifdef __HIP_DEVICE_COMPILE__
+  return __uint_as_float(bits);
+#else
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return std::isfinite(out) ? out : 0.0f;
+#endif
+}
+
+LMW3_HD inline void lmw3_get_scale_min_k4_safe(
+    int j, const uint8_t* q, uint8_t& sc, uint8_t& m) noexcept {
+  if (j < 4) {
+    sc = static_cast<uint8_t>(q[j] & 63U);
+    m = static_cast<uint8_t>(q[j + 4] & 63U);
+  } else {
+    sc = static_cast<uint8_t>((q[j + 4] & 0x0FU) | ((q[j - 4] >> 6U) << 4U));
+    m = static_cast<uint8_t>((q[j + 4] >> 4U) | ((q[j] >> 6U) << 4U));
+  }
+}
+
+#ifndef STRATA_ENABLE_HIP
+[[nodiscard]] constexpr mckp::GgmlType lmhead_w3_to_ggml_type(LmHeadQuantW3 q) noexcept {
+  switch (q) {
+    case LmHeadQuantW3::kQ4K:   return mckp::GgmlType::kQ4_K;
+    case LmHeadQuantW3::kIQ4XS: return mckp::GgmlType::kIQ4_XS;
+    case LmHeadQuantW3::kIQ3S:  return mckp::GgmlType::kIQ3_S;
+    case LmHeadQuantW3::kQ3K:   return mckp::GgmlType::kQ3_K;
+  }
+  return mckp::GgmlType::kQ4_K;
+}
+
+// Host-callable single-row quantized LM-Head dot product (Q4_K, IQ4_XS, IQ3_S, Q3_K).
+[[nodiscard]] inline bool dequant_lmhead_row_dot_f32_host(
+    LmHeadQuantW3 q,
+    const uint8_t* w_row,
+    const float* x,
+    int32_t K,
+    float& out) noexcept {
+  out = 0.0f;
+  if (w_row == nullptr || x == nullptr || K <= 0 || (K & 255) != 0) return false;
+  const std::size_t rb = lmhead_w3_row_bytes(q, K);
+  if (rb == 0U) return false;
+  return quant::vec_dot_quant_f32(
+      lmhead_w3_to_ggml_type(q), w_row, rb, x, static_cast<std::size_t>(K), out);
+}
+
+// Complete host-callable quantized LM-Head fused softcap + tile-local argmax.
+[[nodiscard]] inline bool lmhead_quant_fused_softcap_argmax_w3_host(
+    LmHeadQuantW3 q,
+    const uint8_t* w_bytes,
+    const float* x_f32,
+    float* part_val,
+    int32_t* part_idx,
+    int32_t* out_ids,
+    int32_t M,
+    int32_t V,
+    int32_t K,
+    float output_mult = 1.0f,
+    float softcap = kGlimmerDefaultSoftcap,
+    int32_t tile_n = kGlimmerTileN) noexcept {
+  if (w_bytes == nullptr || x_f32 == nullptr || part_val == nullptr ||
+      part_idx == nullptr || out_ids == nullptr ||
+      M <= 0 || V <= 0 || K <= 0 || (K & 255) != 0 || tile_n <= 0) {
+    return false;
+  }
+  const std::size_t rb = lmhead_w3_row_bytes(q, K);
+  if (rb == 0U) return false;
+  const int32_t num_tiles = lmhead_w3_num_tiles(V, tile_n);
+  if (num_tiles <= 0) return false;
+
+  for (int32_t m = 0; m < M; ++m) {
+    const float* xm = x_f32 + static_cast<std::size_t>(m) * static_cast<std::size_t>(K);
+    for (int32_t t = 0; t < num_tiles; ++t) {
+      const int32_t n0 = t * tile_n;
+      const int32_t n1 = std::min(n0 + tile_n, V);
+      float bv = -std::numeric_limits<float>::infinity();
+      int32_t bi = -1;
+      for (int32_t n = n0; n < n1; ++n) {
+        float dot = 0.0f;
+        const uint8_t* w_row = w_bytes + static_cast<std::size_t>(n) * rb;
+        if (!dequant_lmhead_row_dot_f32_host(q, w_row, xm, K, dot)) {
+          return false;
+        }
+        const float v = apply_softcap_f32(dot * output_mult, softcap);
+        if (is_better_argmax_w3(v, n, bv, bi)) {
+          bv = v;
+          bi = n;
+        }
+      }
+      const std::size_t off =
+          static_cast<std::size_t>(m) * static_cast<std::size_t>(num_tiles) +
+          static_cast<std::size_t>(t);
+      part_val[off] = bv;
+      part_idx[off] = bi;
+    }
+  }
+  lmhead_w3_final_argmax_host(part_val, part_idx, M, num_tiles, out_ids);
+  return true;
+}
+#endif  // !STRATA_ENABLE_HIP
 
 // --- Adaptive DFlash-2 Draft Verify Mode Controller (EMA + Hysteresis) ---
 enum class VerifyModeW3 : uint8_t {
@@ -275,11 +436,11 @@ using float8_t = float __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ void get_scale_min_k4(
     int j, const uint8_t* q, uint8_t& sc, uint8_t& m) {
   if (j < 4) {
-    sc = q[j] & 63U;
-    m = q[j + 4] & 63U;
+    sc = static_cast<uint8_t>(q[j] & 63U);
+    m = static_cast<uint8_t>(q[j + 4] & 63U);
   } else {
-    sc = (q[j + 4] & 0x0FU) | ((q[j - 4] >> 6) << 4);
-    m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    sc = static_cast<uint8_t>((q[j + 4] & 0x0FU) | ((q[j - 4] >> 6) << 4));
+    m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
   }
 }
 
@@ -303,7 +464,8 @@ __device__ __forceinline__ half16_t load_a_frag_global(
     uint4 u[2];
   } tmp;
   if (gm < M) {
-    const uint4* p = reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm) * K + k_off);
+    const uint4* p = reinterpret_cast<const uint4*>(
+        X + static_cast<size_t>(gm) * static_cast<size_t>(K) + static_cast<size_t>(k_off));
     tmp.u[0] = p[0];
     tmp.u[1] = p[1];
   } else {
@@ -351,7 +513,29 @@ __device__ __forceinline__ half16_t dequant_q4k_16_u4(
 // Device Kernels (gfx1101, Wave32, SCR = 0 B, zero dynamic allocation)
 // ============================================================================
 
-template <bool REPACK16 = true, int BN_WAVES = 4>
+template <bool NT>
+__device__ __forceinline__ uint32_t lmw3_ld_u32(const uint32_t* p) noexcept {
+  if constexpr (NT) {
+    return __builtin_nontemporal_load(p);
+  } else {
+    return *p;
+  }
+}
+
+template <bool NT>
+__device__ __forceinline__ uint4 lmw3_ld_u4(const uint4* p) noexcept {
+  if constexpr (NT) {
+    const uint64_t* q = reinterpret_cast<const uint64_t*>(p);
+    const uint64_t lo = __builtin_nontemporal_load(q);
+    const uint64_t hi = __builtin_nontemporal_load(q + 1);
+    return make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32),
+                      static_cast<uint32_t>(hi), static_cast<uint32_t>(hi >> 32));
+  } else {
+    return *p;
+  }
+}
+
+template <bool REPACK16 = true, int BN_WAVES = 4, bool NT_WEIGHTS = false>
 __global__ void __launch_bounds__(BN_WAVES * 32)
 lmhead_q4k_fused_softcap_argmax_tile_w3_kernel(
     const uint8_t* __restrict__ W,
@@ -378,54 +562,98 @@ lmhead_q4k_fused_softcap_argmax_tile_w3_kernel(
   if (grp * 16 < V) {
     const int safe_row = (n_row < V) ? n_row : (V - 1);
     const uint8_t* w_base = REPACK16
-        ? (W + static_cast<size_t>(grp) * nb * 2304ULL)
-        : (W + static_cast<size_t>(safe_row) * nb * 144ULL);
+        ? (W + static_cast<size_t>(grp) * static_cast<size_t>(nb) * 2304ULL)
+        : (W + static_cast<size_t>(safe_row) * static_cast<size_t>(nb) * 144ULL);
 
-    for (int kb = 0; kb < nb; ++kb) {
-      const int k_base = kb * 256;
-      if constexpr (REPACK16) {
-        const uint8_t* tile = w_base + static_cast<size_t>(kb) * 2304ULL;
-        const uint32_t dm_u32 = reinterpret_cast<const uint32_t*>(tile)[lane16];
-        const __half2 dm = *reinterpret_cast<const __half2*>(&dm_u32);
-        const float d = __half2float(__low2half(dm));
-        const float dmin = __half2float(__high2half(dm));
+    const int k0_off = is_hi ? 16 : 0;
+    const int k1_off = is_hi ? 0 : 16;
+    if constexpr (REPACK16) {
+      if (nb > 0) {
+        const uint8_t* tile = w_base;
+        uint32_t dm_u32 = lmw3_ld_u32<NT_WEIGHTS>(reinterpret_cast<const uint32_t*>(tile) + lane16);
         const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tile + 64);
-        uint32_t sc_u32[3] = {sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]};
-        const uint8_t* sc_ptr = reinterpret_cast<const uint8_t*>(sc_u32);
+        uint32_t sc_u32[3] = {
+            lmw3_ld_u32<NT_WEIGHTS>(sc_arr + lane16),
+            lmw3_ld_u32<NT_WEIGHTS>(sc_arr + 16 + lane16),
+            lmw3_ld_u32<NT_WEIGHTS>(sc_arr + 32 + lane16)};
         const uint4* qs_arr = reinterpret_cast<const uint4*>(tile + 256);
+        uint4 q16_cur = lmw3_ld_u4<NT_WEIGHTS>(qs_arr + lane);
+
+        for (int kb = 0; kb < nb; ++kb) {
+          const int k_base = kb * 256;
+          const __half2 dm = *reinterpret_cast<const __half2*>(&dm_u32);
+          const float d_raw = __half2float(__low2half(dm));
+          const float dmin_raw = __half2float(__high2half(dm));
+          const float d = isfinite(d_raw) ? d_raw : 0.0f;
+          const float dmin = isfinite(dmin_raw) ? dmin_raw : 0.0f;
+          const uint8_t* sc_ptr = reinterpret_cast<const uint8_t*>(sc_u32);
+
+          uint32_t next_dm_u32 = 0u;
+          uint32_t next_sc_u32[3] = {0u, 0u, 0u};
+          const uint4* next_qs_arr = nullptr;
+          if (kb + 1 < nb) {
+            const uint8_t* next_tile = w_base + static_cast<size_t>(kb + 1) * 2304ULL;
+            next_dm_u32 = lmw3_ld_u32<NT_WEIGHTS>(reinterpret_cast<const uint32_t*>(next_tile) + lane16);
+            const uint32_t* next_sc_arr = reinterpret_cast<const uint32_t*>(next_tile + 64);
+            next_sc_u32[0] = lmw3_ld_u32<NT_WEIGHTS>(next_sc_arr + lane16);
+            next_sc_u32[1] = lmw3_ld_u32<NT_WEIGHTS>(next_sc_arr + 16 + lane16);
+            next_sc_u32[2] = lmw3_ld_u32<NT_WEIGHTS>(next_sc_arr + 32 + lane16);
+            next_qs_arr = reinterpret_cast<const uint4*>(next_tile + 256);
+          }
 
 #pragma unroll
-        for (int j64 = 0; j64 < 4; ++j64) {
-          uint8_t sc0, m0, sc1, m1;
-          get_scale_min_k4(2 * j64, sc_ptr, sc0, m0);
-          get_scale_min_k4(2 * j64 + 1, sc_ptr, sc1, m1);
-          const uint4 q16 = qs_arr[j64 * 32 + lane];
-          {
-            const half16_t b_own = dequant_q4k_16_u4(q16, d * sc0, dmin * m0, 0);
-            const half16_t b_oth = shfl_xor16_half16(b_own);
-            const int k0_off = is_hi ? 16 : 0;
-            const int k1_off = is_hi ? 0 : 16;
-            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + k0_off);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc);
-            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + k1_off);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc);
+          for (int j64 = 0; j64 < 4; ++j64) {
+            const uint4 q16 = q16_cur;
+            if (j64 + 1 < 4) {
+              q16_cur = lmw3_ld_u4<NT_WEIGHTS>(qs_arr + (j64 + 1) * 32 + lane);
+            } else if (next_qs_arr != nullptr) {
+              q16_cur = lmw3_ld_u4<NT_WEIGHTS>(next_qs_arr + lane);
+            }
+
+            uint8_t sc0, m0, sc1, m1;
+            get_scale_min_k4(2 * j64, sc_ptr, sc0, m0);
+            get_scale_min_k4(2 * j64 + 1, sc_ptr, sc1, m1);
+
+            {
+              const int k_sub = k_base + j64 * 64;
+              const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_sub + k0_off);
+              const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_sub + k1_off);
+              const half16_t b_own = dequant_q4k_16_u4(
+                  q16, d * static_cast<float>(sc0), dmin * static_cast<float>(m0), 0);
+              const half16_t b_oth = shfl_xor16_half16(b_own);
+              acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc);
+              acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc);
+            }
+            {
+              const int k_sub = k_base + j64 * 64 + 32;
+              const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_sub + k0_off);
+              const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_sub + k1_off);
+              const half16_t b_own = dequant_q4k_16_u4(
+                  q16, d * static_cast<float>(sc1), dmin * static_cast<float>(m1), 1);
+              const half16_t b_oth = shfl_xor16_half16(b_own);
+              acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc);
+              acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc);
+            }
           }
-          {
-            const half16_t b_own = dequant_q4k_16_u4(q16, d * sc1, dmin * m1, 1);
-            const half16_t b_oth = shfl_xor16_half16(b_own);
-            const int k0_off = is_hi ? 16 : 0;
-            const int k1_off = is_hi ? 0 : 16;
-            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 32 + k0_off);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc);
-            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 32 + k1_off);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc);
+
+          if (kb + 1 < nb) {
+            dm_u32 = next_dm_u32;
+            sc_u32[0] = next_sc_u32[0];
+            sc_u32[1] = next_sc_u32[1];
+            sc_u32[2] = next_sc_u32[2];
+            qs_arr = next_qs_arr;
           }
         }
-      } else {
+      }
+    } else {
+      for (int kb = 0; kb < nb; ++kb) {
+        const int k_base = kb * 256;
         const uint8_t* blk = w_base + static_cast<size_t>(kb) * 144ULL;
         const __half2 dm = *reinterpret_cast<const __half2*>(blk);
-        const float d = __half2float(__low2half(dm));
-        const float dmin = __half2float(__high2half(dm));
+        const float d_raw = __half2float(__low2half(dm));
+        const float dmin_raw = __half2float(__high2half(dm));
+        const float d = isfinite(d_raw) ? d_raw : 0.0f;
+        const float dmin = isfinite(dmin_raw) ? dmin_raw : 0.0f;
         const uint8_t* sc_ptr = blk + 4;
         const uint8_t* qs = blk + 16;
 
@@ -436,23 +664,23 @@ lmhead_q4k_fused_softcap_argmax_tile_w3_kernel(
           get_scale_min_k4(2 * j64 + 1, sc_ptr, sc1, m1);
           const uint8_t* q32 = qs + j64 * 32;
           {
-            const half16_t b_own = dequant_q4k_16(q32 + is_hi * 16, d * sc0, dmin * m0, 0);
+            const int k_sub = k_base + j64 * 64;
+            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_sub + k0_off);
+            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_sub + k1_off);
+            const half16_t b_own = dequant_q4k_16(
+                q32 + is_hi * 16, d * static_cast<float>(sc0), dmin * static_cast<float>(m0), 0);
             const half16_t b_oth = shfl_xor16_half16(b_own);
-            const int k0_off = is_hi ? 16 : 0;
-            const int k1_off = is_hi ? 0 : 16;
-            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + k0_off);
             acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc);
-            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + k1_off);
             acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc);
           }
           {
-            const half16_t b_own = dequant_q4k_16(q32 + is_hi * 16, d * sc1, dmin * m1, 1);
+            const int k_sub = k_base + j64 * 64 + 32;
+            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_sub + k0_off);
+            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_sub + k1_off);
+            const half16_t b_own = dequant_q4k_16(
+                q32 + is_hi * 16, d * static_cast<float>(sc1), dmin * static_cast<float>(m1), 1);
             const half16_t b_oth = shfl_xor16_half16(b_own);
-            const int k0_off = is_hi ? 16 : 0;
-            const int k1_off = is_hi ? 0 : 16;
-            const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 32 + k0_off);
             acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc);
-            const half16_t a1 = load_a_frag_global(X, lane16, M, K, k_base + j64 * 64 + 32 + k1_off);
             acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc);
           }
         }
@@ -491,7 +719,7 @@ lmhead_q4k_fused_softcap_argmax_tile_w3_kernel(
   }
   __syncthreads();
 
-  if (tid < M) {
+  if (tid < M && tid < 16) {
     float bv = s_wave_v[tid][0];
     int32_t bi = s_wave_i[tid][0];
 #pragma unroll
@@ -503,7 +731,8 @@ lmhead_q4k_fused_softcap_argmax_tile_w3_kernel(
         bi = ci;
       }
     }
-    const size_t out_off = static_cast<size_t>(tid) * num_tiles + tile_x;
+    const size_t out_off =
+        static_cast<size_t>(tid) * static_cast<size_t>(num_tiles) + static_cast<size_t>(tile_x);
     part_val[out_off] = bv;
     part_idx[out_off] = bi;
   }
@@ -517,8 +746,8 @@ lmhead_q4k_fused_softcap_argmax_final_w3_kernel(
     int32_t* __restrict__ out_ids) {
   const int m = blockIdx.x;
   const int tid = threadIdx.x;
-  const float* rv = part_val + static_cast<size_t>(m) * num_tiles;
-  const int32_t* ri = part_idx + static_cast<size_t>(m) * num_tiles;
+  const float* rv = part_val + static_cast<size_t>(m) * static_cast<size_t>(num_tiles);
+  const int32_t* ri = part_idx + static_cast<size_t>(m) * static_cast<size_t>(num_tiles);
 
   float bv = -INFINITY;
   int32_t bi = -1;
@@ -562,35 +791,299 @@ inline void launch_lmhead_q4k_fused_softcap_argmax_w3(
     float softcap,
     hipStream_t stream,
     bool repacked16 = true,
-    int bn_waves = 4) {
-  if (M <= 0 || M > 16 || V <= 0 || d_part_val == nullptr || d_part_idx == nullptr) {
+    int bn_waves = 4,
+    bool nt_weights = false) {
+  if (M <= 0 || M > 16 || V <= 0 || K < 256 || (K & 255) != 0 || d_w_q4k == nullptr || d_x_f16 == nullptr || d_part_val == nullptr || d_part_idx == nullptr || d_out_ids == nullptr) {
     return;
   }
   const int tile_n = (bn_waves == 2) ? 32 : 64;
   const int num_tiles = (V + tile_n - 1) / tile_n;
   if (bn_waves == 2) {
     if (repacked16) {
-      lmhead_q4k_fused_softcap_argmax_tile_w3_kernel<true, 2>
-          <<<num_tiles, 64, 0, stream>>>(
-              d_w_q4k, d_x_f16, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
+      if (nt_weights) {
+        lmhead_q4k_fused_softcap_argmax_tile_w3_kernel<true, 2, true>
+            <<<num_tiles, 64, 0, stream>>>(
+                d_w_q4k, d_x_f16, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
+      } else {
+        lmhead_q4k_fused_softcap_argmax_tile_w3_kernel<true, 2, false>
+            <<<num_tiles, 64, 0, stream>>>(
+                d_w_q4k, d_x_f16, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
+      }
     } else {
-      lmhead_q4k_fused_softcap_argmax_tile_w3_kernel<false, 2>
+      lmhead_q4k_fused_softcap_argmax_tile_w3_kernel<false, 2, false>
           <<<num_tiles, 64, 0, stream>>>(
               d_w_q4k, d_x_f16, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
     }
   } else {
     if (repacked16) {
-      lmhead_q4k_fused_softcap_argmax_tile_w3_kernel<true, 4>
-          <<<num_tiles, 128, 0, stream>>>(
-              d_w_q4k, d_x_f16, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
+      if (nt_weights) {
+        lmhead_q4k_fused_softcap_argmax_tile_w3_kernel<true, 4, true>
+            <<<num_tiles, 128, 0, stream>>>(
+                d_w_q4k, d_x_f16, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
+      } else {
+        lmhead_q4k_fused_softcap_argmax_tile_w3_kernel<true, 4, false>
+            <<<num_tiles, 128, 0, stream>>>(
+                d_w_q4k, d_x_f16, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
+      }
     } else {
-      lmhead_q4k_fused_softcap_argmax_tile_w3_kernel<false, 4>
+      lmhead_q4k_fused_softcap_argmax_tile_w3_kernel<false, 4, false>
           <<<num_tiles, 128, 0, stream>>>(
               d_w_q4k, d_x_f16, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
     }
   }
   lmhead_q4k_fused_softcap_argmax_final_w3_kernel<<<M, 256, 0, stream>>>(
       d_part_val, d_part_idx, num_tiles, d_out_ids);
+}
+
+// --- Wave s11p58: Wave32 Quantized LM-Head Fused Softcap + Tile-Local Argmax ---
+// Supports Q4_K (144 B), IQ4_XS (136 B), IQ3_S (110 B), Q3_K (110 B) at K % 256 == 0.
+__device__ __forceinline__ float lmw3_wave32_sum(float v) noexcept {
+  v += __shfl_xor(v, 16, 32);
+  v += __shfl_xor(v, 8, 32);
+  v += __shfl_xor(v, 4, 32);
+  v += __shfl_xor(v, 2, 32);
+  v += __shfl_xor(v, 1, 32);
+  return v;
+}
+
+template <LmHeadQuantW3 Q>
+__device__ __forceinline__ float lmw3_dequant_block_dot(
+    const uint8_t* blk, const float* xb) noexcept {
+  float bsum = 0.0f;
+  if constexpr (Q == LmHeadQuantW3::kQ4K) {
+    const float d = lmw3_fp16_to_f32_safe(lmw3_read_le_u16(blk));
+    const float dmin = lmw3_fp16_to_f32_safe(lmw3_read_le_u16(blk + 2));
+    const uint8_t* sc = blk + 4;
+    const uint8_t* qs = blk + 16;
+    for (int j64 = 0; j64 < 4; ++j64) {
+      uint8_t s0 = 0U, m0 = 0U, s1 = 0U, m1 = 0U;
+      lmw3_get_scale_min_k4_safe(2 * j64, sc, s0, m0);
+      lmw3_get_scale_min_k4_safe(2 * j64 + 1, sc, s1, m1);
+      const float d0 = d * static_cast<float>(s0);
+      const float dm0 = dmin * static_cast<float>(m0);
+      const float d1 = d * static_cast<float>(s1);
+      const float dm1 = dmin * static_cast<float>(m1);
+      const uint8_t* q32 = qs + j64 * 32;
+#pragma unroll
+      for (int l = 0; l < 32; ++l) {
+        bsum += (d0 * static_cast<float>(q32[l] & 0x0FU) - dm0) * xb[j64 * 64 + l];
+        bsum += (d1 * static_cast<float>(q32[l] >> 4U) - dm1) * xb[j64 * 64 + 32 + l];
+      }
+    }
+  } else if constexpr (Q == LmHeadQuantW3::kQ3K) {
+    const uint8_t* hmask = blk;
+    const uint8_t* qs = blk + 32;
+    const uint8_t* sc_raw = blk + 96;
+    const float d_all = lmw3_fp16_to_f32_safe(lmw3_read_le_u16(blk + 108));
+    uint32_t aux0 = static_cast<uint32_t>(sc_raw[0]) | (static_cast<uint32_t>(sc_raw[1]) << 8U) |
+                    (static_cast<uint32_t>(sc_raw[2]) << 16U) | (static_cast<uint32_t>(sc_raw[3]) << 24U);
+    uint32_t aux1 = static_cast<uint32_t>(sc_raw[4]) | (static_cast<uint32_t>(sc_raw[5]) << 8U) |
+                    (static_cast<uint32_t>(sc_raw[6]) << 16U) | (static_cast<uint32_t>(sc_raw[7]) << 24U);
+    uint32_t aux2 = static_cast<uint32_t>(sc_raw[8]) | (static_cast<uint32_t>(sc_raw[9]) << 8U) |
+                    (static_cast<uint32_t>(sc_raw[10]) << 16U) | (static_cast<uint32_t>(sc_raw[11]) << 24U);
+    const uint32_t kmask1 = 0x03030303U;
+    const uint32_t kmask2 = 0x0f0f0f0fU;
+    uint32_t sc_u32[4];
+    sc_u32[0] = (aux0 & kmask2) | (((aux2 >> 0U) & kmask1) << 4U);
+    sc_u32[1] = (aux1 & kmask2) | (((aux2 >> 2U) & kmask1) << 4U);
+    sc_u32[2] = ((aux0 >> 4U) & kmask2) | (((aux2 >> 4U) & kmask1) << 4U);
+    sc_u32[3] = ((aux1 >> 4U) & kmask2) | (((aux2 >> 6U) & kmask1) << 4U);
+    const uint8_t* scales = reinterpret_cast<const uint8_t*>(sc_u32);
+    int is = 0;
+    uint8_t m = 1U;
+    const uint8_t* q = qs;
+    for (int n128 = 0; n128 < 256; n128 += 128, q += 32) {
+      int shift = 0;
+      for (int j = 0; j < 4; ++j, shift += 2) {
+        const float dl0 = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+        for (int l = 0; l < 16; ++l) {
+          const int qv = static_cast<int>((q[l] >> shift) & 3U) - ((hmask[l] & m) ? 0 : 4);
+          bsum += dl0 * static_cast<float>(qv) * xb[n128 + j * 32 + l];
+        }
+        const float dl1 = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+        for (int l = 0; l < 16; ++l) {
+          const int qv = static_cast<int>((q[l + 16] >> shift) & 3U) - ((hmask[l + 16] & m) ? 0 : 4);
+          bsum += dl1 * static_cast<float>(qv) * xb[n128 + j * 32 + 16 + l];
+        }
+        m <<= 1U;
+      }
+    }
+#ifdef GGML_COMMON_IMPL_HIP
+  } else if constexpr (Q == LmHeadQuantW3::kIQ4XS) {
+    const float d = lmw3_fp16_to_f32_safe(lmw3_read_le_u16(blk));
+    const uint16_t scales_h = lmw3_read_le_u16(blk + 2);
+    const uint8_t* scales_l = blk + 4;
+    const uint8_t* qs = blk + 8;
+    for (int ib = 0; ib < 8; ++ib) {
+      const int ls = ((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0F) |
+                     (((scales_h >> (2 * ib)) & 3) << 4);
+      const float dl = d * static_cast<float>(ls - 32);
+      const uint8_t* q = qs + ib * 16;
+      const float* xl = xb + ib * 32;
+      float gsum = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        gsum += static_cast<float>(kvalues_iq4nl[q[j] & 0x0FU]) * xl[j];
+        gsum += static_cast<float>(kvalues_iq4nl[q[j] >> 4U]) * xl[j + 16];
+      }
+      bsum += dl * gsum;
+    }
+  } else if constexpr (Q == LmHeadQuantW3::kIQ3S) {
+    const float d = lmw3_fp16_to_f32_safe(lmw3_read_le_u16(blk));
+    const uint8_t* qs = blk + 2;
+    const uint8_t* qh = blk + 66;
+    const uint8_t* signs = blk + 74;
+    const uint8_t* scales = blk + 106;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+      const uint8_t sc_b = scales[ib32 >> 1];
+      const int sc_n = (ib32 & 1) ? (sc_b >> 4U) : (sc_b & 0x0FU);
+      const float db = d * static_cast<float>(1 + 2 * sc_n);
+      const uint8_t qh_b = qh[ib32];
+      for (int l = 0; l < 4; ++l) {
+        const uint32_t idx0 = static_cast<uint32_t>(qs[ib32 * 8 + 2 * l + 0]) |
+                              ((static_cast<uint32_t>((qh_b >> (2 * l + 0)) & 1U)) << 8U);
+        const uint32_t idx1 = static_cast<uint32_t>(qs[ib32 * 8 + 2 * l + 1]) |
+                              ((static_cast<uint32_t>((qh_b >> (2 * l + 1)) & 1U)) << 8U);
+        const uint32_t g0 = iq3s_grid[idx0 & 511U];
+        const uint32_t g1 = iq3s_grid[idx1 & 511U];
+        const uint8_t sg = signs[ib32 * 4 + l];
+        const float* xl = xb + ib32 * 32 + l * 8;
+        float gsum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float m0 = static_cast<float>((g0 >> (8 * j)) & 0xFFU);
+          const float m1 = static_cast<float>((g1 >> (8 * j)) & 0xFFU);
+          gsum += (((sg & kmask_iq2xs[j]) != 0U) ? -m0 : m0) * xl[j];
+          gsum += (((sg & kmask_iq2xs[j + 4]) != 0U) ? -m1 : m1) * xl[j + 4];
+        }
+        bsum += db * gsum;
+      }
+    }
+#endif
+  }
+  return bsum;
+}
+
+template <LmHeadQuantW3 Q>
+__global__ void __launch_bounds__(128)
+lmhead_quant_fused_softcap_argmax_tile_w3_kernel(
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ X_f32,
+    float* __restrict__ part_val,
+    int32_t* __restrict__ part_idx,
+    int32_t M, int32_t V, int32_t K,
+    int32_t num_tiles,
+    float output_mult,
+    float softcap) {
+  const int32_t wave = static_cast<int32_t>(threadIdx.x >> 5);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+  const int32_t tile_x = static_cast<int32_t>(blockIdx.x);
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (m >= M || tile_x >= num_tiles) return;
+
+  const int32_t nb = K >> 8;
+  const std::size_t bb = lmhead_w3_block_bytes(Q);
+  const std::size_t row_stride = static_cast<std::size_t>(nb) * bb;
+  const float* xm = X_f32 + static_cast<std::size_t>(m) * static_cast<std::size_t>(K);
+
+  float best_v = -INFINITY;
+  int32_t best_i = -1;
+
+  // 4 Wave32 per block cover 64 vocab rows (16 rows per wave).
+  for (int32_t r = 0; r < kGlimmerWaveRows; ++r) {
+    const int32_t n_row = tile_x * kGlimmerTileN + wave * kGlimmerWaveRows + r;
+    if (n_row >= V) break;
+    const uint8_t* w_row = W + static_cast<std::size_t>(n_row) * row_stride;
+    float acc = 0.0f;
+    for (int32_t b = lane; b < nb; b += 32) {
+      acc += lmw3_dequant_block_dot<Q>(
+          w_row + static_cast<std::size_t>(b) * bb,
+          xm + static_cast<std::size_t>(b) * 256U);
+    }
+    acc = lmw3_wave32_sum(acc);
+    if (lane == 0) {
+      const float cand_v = apply_softcap_f32(acc * output_mult, softcap);
+      if (is_better_argmax_w3(cand_v, n_row, best_v, best_i)) {
+        best_v = cand_v;
+        best_i = n_row;
+      }
+    }
+  }
+
+  __shared__ float s_wv[4];
+  __shared__ int32_t s_wi[4];
+  if (lane == 0) {
+    s_wv[wave] = best_v;
+    s_wi[wave] = best_i;
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    float bv = s_wv[0];
+    int32_t bi = s_wi[0];
+#pragma unroll
+    for (int w = 1; w < 4; ++w) {
+      if (is_better_argmax_w3(s_wv[w], s_wi[w], bv, bi)) {
+        bv = s_wv[w];
+        bi = s_wi[w];
+      }
+    }
+    const std::size_t off =
+        static_cast<std::size_t>(m) * static_cast<std::size_t>(num_tiles) +
+        static_cast<std::size_t>(tile_x);
+    part_val[off] = bv;
+    part_idx[off] = bi;
+  }
+}
+
+inline bool launch_lmhead_quant_fused_softcap_argmax_w3(
+    LmHeadQuantW3 q,
+    const uint8_t* d_w_bytes,
+    const float* d_x_f32,
+    float* d_part_val,
+    int32_t* d_part_idx,
+    int32_t* d_out_ids,
+    int32_t M, int32_t V, int32_t K,
+    float output_mult,
+    float softcap,
+    hipStream_t stream) noexcept {
+  if (M <= 0 || M > kGlimmerVerifyM || V <= 0 || K < 256 || (K & 255) != 0 ||
+      d_w_bytes == nullptr || d_x_f32 == nullptr || d_part_val == nullptr ||
+      d_part_idx == nullptr || d_out_ids == nullptr) {
+    return false;
+  }
+  const int32_t num_tiles = lmhead_w3_num_tiles(V, kGlimmerTileN);
+  const dim3 grid(static_cast<unsigned int>(num_tiles), static_cast<unsigned int>(M));
+  const dim3 block(128);
+  switch (q) {
+    case LmHeadQuantW3::kQ4K:
+      lmhead_quant_fused_softcap_argmax_tile_w3_kernel<LmHeadQuantW3::kQ4K>
+          <<<grid, block, 0, stream>>>(
+              d_w_bytes, d_x_f32, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
+      break;
+    case LmHeadQuantW3::kQ3K:
+      lmhead_quant_fused_softcap_argmax_tile_w3_kernel<LmHeadQuantW3::kQ3K>
+          <<<grid, block, 0, stream>>>(
+              d_w_bytes, d_x_f32, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
+      break;
+#ifdef GGML_COMMON_IMPL_HIP
+    case LmHeadQuantW3::kIQ4XS:
+      lmhead_quant_fused_softcap_argmax_tile_w3_kernel<LmHeadQuantW3::kIQ4XS>
+          <<<grid, block, 0, stream>>>(
+              d_w_bytes, d_x_f32, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
+      break;
+    case LmHeadQuantW3::kIQ3S:
+      lmhead_quant_fused_softcap_argmax_tile_w3_kernel<LmHeadQuantW3::kIQ3S>
+          <<<grid, block, 0, stream>>>(
+              d_w_bytes, d_x_f32, d_part_val, d_part_idx, M, V, K, num_tiles, output_mult, softcap);
+      break;
+#endif
+    default:
+      return false;
+  }
+  lmhead_q4k_fused_softcap_argmax_final_w3_kernel<<<M, 256, 0, stream>>>(
+      d_part_val, d_part_idx, num_tiles, d_out_ids);
+  return true;
 }
 #endif  // STRATA_ENABLE_HIP
 

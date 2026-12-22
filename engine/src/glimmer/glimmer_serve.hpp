@@ -669,7 +669,7 @@ public:
   // emit_frame() returns false (client disconnect / EPIPE).
   [[nodiscard]] bool handle_chat_completions_stream(std::string_view body,
                                                     const SseChunkSink& emit_frame) {
-    if (!emit_frame) return false;
+    if (!emit_frame || body.empty()) return false;
     std::lock_guard<std::mutex> lock(engine_mu_);
     if (engine_ == nullptr) {
       const HttpResponse fallback = handle("POST", "/v1/chat/completions", body);
@@ -677,7 +677,10 @@ public:
       return emit_frame(fallback.body);
     }
 
-    const auto max_tok_opt = detail::json_extract_u64(body, "max_tokens");
+    const auto max_comp_opt = detail::json_extract_u64(body, "max_completion_tokens");
+    const auto max_tok_opt = max_comp_opt.has_value()
+                                 ? max_comp_opt
+                                 : detail::json_extract_u64(body, "max_tokens");
     const uint32_t max_new =
         max_tok_opt.has_value()
             ? static_cast<uint32_t>(std::min<uint64_t>(*max_tok_opt, 512ULL))
@@ -687,6 +690,14 @@ public:
     greq.prompt_tokens = {1, 2, 3};
     greq.max_new_tokens = std::max(1U, max_new);
     greq.sampling.temperature = 0.0f;
+    greq.sampling.top_p = cfg_.sampling.top_p;
+    greq.sampling.top_k = cfg_.sampling.top_k;
+    if (const auto temp_opt = detail::json_extract_number(body, "temperature"); temp_opt.has_value()) {
+      if (!std::isfinite(*temp_opt) || *temp_opt < 0.0 || *temp_opt > 100.0) {
+        return false;
+      }
+      greq.sampling.temperature = static_cast<float>(*temp_opt);
+    }
     greq.stop_on_eos_eot = true;
 
     GlimmerStreamParser parser;
@@ -721,7 +732,7 @@ public:
 
     std::vector<int32_t> generated;
     runtime::GenerationStats gstats{};
-    (void)engine_->generate(
+    const bool gen_ok = engine_->generate(
         greq, generated, gstats,
         [&](int32_t tok, uint32_t /*step*/) -> bool {
           const std::string piece =
@@ -741,14 +752,15 @@ public:
       (void)emit_events(tail_evs);
     }
     if (client_alive) {
+      const char* finish_str = gen_ok ? "stop" : "error";
       const std::string done_chunk =
-          "data: {\"id\":\"chatcmpl-glimmer-live\",\"object\":\"chat.completion.chunk\","
+          std::string("data: {\"id\":\"chatcmpl-glimmer-live\",\"object\":\"chat.completion.chunk\",") +
           "\"model\":" + strata::common::json_string(GlimmerConfig::kModelName) +
-          ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+          ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_str + "\"}]}\n\n"
           "data: [DONE]\n\n";
       (void)emit_frame(done_chunk);
     }
-    return client_alive;
+    return client_alive && gen_ok;
   }
 
 private:

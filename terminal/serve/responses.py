@@ -735,14 +735,21 @@ def check_request(req: dict) -> None:
     # -1 and 0 mean no cap, as max_tokens does on the chat path (docs/DETAILS.md); anything lower is a mistake
     # (a whole number sent as a float, 4096.0, is one: some clients write their JSON numbers that way, #4037)
     if n is not None and (isinstance(n, bool) or not isinstance(n, (int, float)) or
-                          (isinstance(n, float) and (not math.isfinite(n) or not n.is_integer())) or n < -1):
+                          (isinstance(n, float) and (not math.isfinite(n) or not n.is_integer())) or
+                          n < -1 or n > (1 << 63) - 1):
         raise ResponsesError("max_output_tokens must be a whole number, 1 or more, or -1 or 0 for no cap",
                              "max_output_tokens")
     for fp_name in _FLOAT_PARAMS:
         fp_val = req.get(fp_name)
-        if fp_val is not None and (isinstance(fp_val, bool) or not isinstance(fp_val, (int, float)) or
-                                   (isinstance(fp_val, float) and not math.isfinite(fp_val))):
-            raise ResponsesError(f"{fp_name} must be a finite number", fp_name)
+        if fp_val is not None:
+            if isinstance(fp_val, bool) or not isinstance(fp_val, (int, float)):
+                raise ResponsesError(f"{fp_name} must be a finite number", fp_name)
+            try:
+                fp_f = float(fp_val)
+            except OverflowError:
+                raise ResponsesError(f"{fp_name} must be a finite number", fp_name) from None
+            if not math.isfinite(fp_f):
+                raise ResponsesError(f"{fp_name} must be a finite number", fp_name)
     reasoning = req.get("reasoning")
     if reasoning is not None and not isinstance(reasoning, dict):
         raise ResponsesError("reasoning must be an object", "reasoning")
@@ -810,9 +817,34 @@ class Assembler:
             else:
                 self.item["content"][0]["text"] = text
 
+    @staticmethod
+    def _clone_part(part: dict) -> dict:
+        cloned = dict(part)
+        for key in ("annotations", "logprobs"):
+            if isinstance(cloned.get(key), list):
+                cloned[key] = list(cloned[key])
+        return cloned
+
+    @classmethod
+    def _clone_item(cls, item: dict) -> dict:
+        cloned = dict(item)
+        if isinstance(cloned.get("content"), list):
+            cloned["content"] = [cls._clone_part(p) if isinstance(p, dict) else p for p in cloned["content"]]
+        if isinstance(cloned.get("summary"), list):
+            cloned["summary"] = [dict(p) if isinstance(p, dict) else p for p in cloned["summary"]]
+        if isinstance(cloned.get("arguments"), dict):
+            cloned["arguments"] = _clone_json_value(cloned["arguments"])
+        return cloned
+
     def snapshot(self) -> dict:
         self._materialize()
-        return _clone_json_value(self.response)
+        snap = dict(self.response)
+        snap["output"] = [self._clone_item(it) if isinstance(it, dict) else it for it in self.response["output"]]
+        for key in ("reasoning", "error", "incomplete_details", "usage"):
+            val = self.response.get(key)
+            if isinstance(val, (dict, list)):
+                snap[key] = _clone_json_value(val)
+        return snap
 
     def start(self) -> list[dict]:
         if not self.emit_intermediate:
@@ -832,7 +864,7 @@ class Assembler:
         self.item = item
         out = []
         if self.emit_intermediate:
-            out.append(self.event("response.output_item.added", output_index=idx, item=_clone_json_value(item)))
+            out.append(self.event("response.output_item.added", output_index=idx, item=self._clone_item(item)))
         if item["type"] == "message":
             part = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
             item["content"].append(part)
@@ -869,7 +901,7 @@ class Assembler:
                 out += [self.event("response.output_text.done", item_id=item["id"], output_index=at, content_index=0,
                                    text=part["text"], logprobs=[]),
                         self.event("response.content_part.done", item_id=item["id"], output_index=at, content_index=0,
-                                   part=_clone_json_value(part))]
+                                   part=self._clone_part(part))]
         elif itype == "reasoning":
             content = item.get("content") or []
             text = content[0]["text"] if content else ""
@@ -881,7 +913,7 @@ class Assembler:
         elif itype == "custom_tool_call":
             out.append(self.event("response.custom_tool_call_input.done", item_id=item["id"], output_index=at,
                                   input=item["input"]))
-        out.append(self.event("response.output_item.done", output_index=at, item=_clone_json_value(item)))
+        out.append(self.event("response.output_item.done", output_index=at, item=self._clone_item(item)))
         return out
 
     def _append(self, text):
@@ -1092,6 +1124,7 @@ class Assembler:
             self._fragments = None
             self.item["status"] = "incomplete"
             self.item = None
+        self.json_text.clear()
         self.response["status"] = "failed"
         self.response["error"] = {"code": code, "message": message}
         return self.event("response.failed", response=self.snapshot())

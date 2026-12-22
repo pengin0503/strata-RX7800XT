@@ -301,13 +301,13 @@ inline CoalesceResult coalesce_sdma_page_spans(
             const uint32_t diff = sorted[i + 1u] - start;
             if (diff == 1u || diff <= stride_cap) {
                 stride = diff;
-                uint32_t expected = start + stride;
+                uint64_t expected = static_cast<uint64_t>(start) + static_cast<uint64_t>(stride);
                 size_t j = i + 1u;
-                while (j < sorted.size() && count < cap && sorted[j] == expected) {
+                while (j < sorted.size() && count < cap && static_cast<uint64_t>(sorted[j]) == expected) {
                     ++count;
                     ++j;
                     if (j < sorted.size() && count < cap) {
-                        expected += stride;
+                        expected += static_cast<uint64_t>(stride);
                     }
                 }
                 i = j;

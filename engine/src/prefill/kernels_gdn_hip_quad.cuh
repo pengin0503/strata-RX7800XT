@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(QTH, 3) gdn_rec_quad_kernel(float* __restrict_
                     q[4 * j] = qq.x; q[4 * j + 1] = qq.y; q[4 * j + 2] = qq.z; q[4 * j + 3] = qq.w;
                 }
             }
-            const float g_exp = __expf(sgb[b][0][tt]);
+            const float g_raw = sgb[b][0][tt]; const float g_exp = isfinite(g_raw) ? exp2f(fminf(fmaxf(g_raw, -80.0f), 0.0f) * 1.4426950408889634f) : 0.0f;
             float kv = 0.0f;
 #pragma unroll
             for (int r = 0; r < 32; ++r) kv = fmaf(s[r], k[r], kv);
@@ -232,7 +232,7 @@ __global__ void __launch_bounds__(QTH, 3) gdn_rec_quad_pp_kernel(float* __restri
                     q[4 * j] = qq.x; q[4 * j + 1] = qq.y; q[4 * j + 2] = qq.z; q[4 * j + 3] = qq.w;
                 }
             }
-            const float g_exp = __expf(sgb[b][0][tt]);
+            const float g_raw = sgb[b][0][tt]; const float g_exp = isfinite(g_raw) ? exp2f(fminf(fmaxf(g_raw, -80.0f), 0.0f) * 1.4426950408889634f) : 0.0f;
             float kv = 0.0f;
 #pragma unroll
             for (int r = 0; r < 32; ++r) kv = fmaf(sin[r], k[r], kv);
@@ -356,7 +356,7 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad2c_kernel(float* __restric
                     q[4 * j] = qq.x; q[4 * j + 1] = qq.y; q[4 * j + 2] = qq.z; q[4 * j + 3] = qq.w;
                 }
             }
-            const float g_exp = __expf(sgb[b][0][tt]);
+            const float g_raw = sgb[b][0][tt]; const float g_exp = isfinite(g_raw) ? exp2f(fminf(fmaxf(g_raw, -80.0f), 0.0f) * 1.4426950408889634f) : 0.0f;
             float kv0 = 0.0f, kv1 = 0.0f;
 #pragma unroll
             for (int r = 0; r < 32; ++r) { kv0 = fmaf(s0[r], k[r], kv0); kv1 = fmaf(s1[r], k[r], kv1); }

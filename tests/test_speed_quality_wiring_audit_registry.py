@@ -130,7 +130,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
         self.assertIn("(l_sum > 0.0f && isfinite(l_sum))", df2)
 
         q8_w3 = _read("engine/src/glimmer/hip/glimmer_global_q8_w3_gfx1101.hpp")
-        for tok in ("v_add_f32_dpp", "kQ8Log2E", "isfinite(part_m[ml_idx])"):
+        for tok in ("__shfl_xor", "kQ8Log2E", "isfinite(part_m[ml_idx])"):
             self.assertIn(tok, q8_w3)
 
         p15 = _read("engine/src/glimmer/hip/glimmer_rdna3_p15_pk_f16_kquant_asm_gfx1101.hpp")
@@ -308,7 +308,345 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             self.assertNotIn("v_max_f32_dpp %0, %0, %0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1", txt, rel)
             self.assertNotIn("v_min_i32_dpp %0, %0, %0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1", txt, rel)
 
+    def test_s11p42_wiring_and_safety_invariants(self) -> None:
+        # 1. Core S11P42 kernel & safety fixes must stay wired in live files.
+        checks = [
+            (
+                "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip",
+                "__syncthreads();  // S11P42: guard WAR race before warp 0 overwrites s_red[0]",
+            ),
+            (
+                "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip",
+                "// S11P42: single-buffered LDS (21,248 B/CTA -> 3 CTAs/CU = 63,744 B <= 65,536 B)",
+            ),
+            (
+                "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip",
+                "// Serialize gate then up loads + fragment lifetimes to cut peak VGPR pressure (S11P42).",
+            ),
+            (
+                "engine/src/glimmer/hip/glimmer_rdna3_p15_pk_f16_kquant_asm_gfx1101.hpp",
+                '"v_permlanex16_b32 %1, %0, -1, -1\\n\\t"',
+            ),
+            (
+                "engine/src/glimmer/glimmer_e2e_runner.cpp",
+                "destroy_target_graphs();  // S11P42: avoid dangling graph pointers on scratch growth",
+            ),
+            (
+                "engine/src/glimmer/glimmer_e2e_runner.cpp",
+                "// S11P42: fuse layer-51 post_ffw_norm + residual + final output_norm in one launch.",
+            ),
+            (
+                "proofs/lean/StrataSpeedQualityS11P42Proofs.lean",
+                "theorem i8_single_lds_3cta_fit",
+            ),
+            (
+                "proofs/lean/StrataSpeedQualityS11P42Proofs.lean",
+                "theorem pf64_aswap_bijection",
+            ),
+            (
+                "proofs/lean/StrataSpeedQualityS11P42Proofs.lean",
+                "theorem swa_ring_step_eq_mod",
+            ),
+        ]
+        for rel, needle in checks:
+            txt = (REPO / rel).read_text(encoding="utf-8")
+            self.assertIn(needle, txt, f"Missing S11P42 invariant in {rel}: {needle}")
+
+        # 2. Regression ban on v_permlanex16_b32 0, 0 in p15 ASM header.
+        p15_txt = (
+            REPO / "engine/src/glimmer/hip/glimmer_rdna3_p15_pk_f16_kquant_asm_gfx1101.hpp"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("v_permlanex16_b32 %1, %0, 0, 0", p15_txt)
+
+        # 3. Lean S11P42 proof must have zero sorry/axiom in code.
+        lean_raw = (REPO / "proofs/lean/StrataSpeedQualityS11P42Proofs.lean").read_text(encoding="utf-8")
+        lean_txt = "\n".join(re.sub(r"--.*$", "", ln) for ln in lean_raw.splitlines())
+        self.assertNotIn("sorry", lean_txt)
+        self.assertNotIn("axiom ", lean_txt)
+
+    def test_s11p43_s11p44_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "gemm_wmma_q8_0_kv_pair_part_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "gqa_attn_flash2_swa_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "gemm_wmma_q4k_qkv_m16_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "gqa_attn_flash2_q8_verify_splitk_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "store_head128_q8_i8_packed_w32"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "dequant_q4k_16_u4_h2"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_SWA_FLASH2", false)'),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_Q4K_DB_H2", false)'),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "h_block16_pinned_"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+        )
+        for rel, needle in checks:
+            self.assertIn(needle, _read(rel), f"Missing s11p43/s11p44 invariant in {rel}: {needle}")
+
+    def test_s11p45_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "quantize_store_head128_q4_w32"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "qknorm_kvstore_q4_batched_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "gqa_attn_flash2_q4_prefill_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "gqa_attn_flash2_q4_verify_splitk_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "gqa_attn_q4_splitk_decode_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "tree_kv_compact_accepted_q4_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "rmsnorm_batched_f16_i8_vec4_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "post_norm_res_next_norm_batched_f16_i8_vec4_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "df2_bidir_attn_flash2_gqa4_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "df2_pack_tap_f16_vec4_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_NORM_I8_VEC4", false)'),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_DF2_ATTN_FLASH2", false)'),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hpp", "inline constexpr std::size_t kKvQ4HeadBytes = 72ULL;"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", 'std::getenv("STRATA_GLIMMER_GLOBAL_KV_Q4")'),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "launch_gqa_attn_flash2_q8_prefill("),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "launch_gqa_attn_flash2_q4_prefill("),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("proofs/lean/StrataSpeedQualityS11P45Proofs.lean", "theorem largestPaddedBlockScale_sound"),
+            ("proofs/lean/StrataSpeedQualityS11P45Proofs.lean", "theorem glimmer_nvfp4_vs_dflash2_fp8_padded_scale"),
+            ("proofs/lean/StrataSpeedQualityS11P45Proofs.lean", "theorem glimmer_q4_0_global_kv_bytes"),
+        )
+        for rel, needle in checks:
+            self.assertIn(needle, _read(rel), f"Missing s11p45 invariant in {rel}: {needle}")
+
+    def test_s11p46_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "gqa_attn_q8_splitk_decode_single_launch_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "gqa_attn_q4_splitk_decode_single_launch_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "df2_gemm_wmma_q4k_fused_gu_silu_m16_direct_a_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "df2_topk16_part_vec4_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "df2_inject_kv_5layers_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "neg_log2_theta_div64"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH", false)'),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_DF2_GU_DIRECT_A", false)'),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_DF2_TOPK_VEC4", false)'),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_IQ3_I8_GRID_CONST", false)'),
+            ("engine/src/glimmer/glimmer_dflash2_adaptive_width.hpp", 'std::getenv("STRATA_GLIMMER_ADAPTIVE_DRAFT_WIDTH")'),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", 'std::getenv("STRATA_GLIMMER_DF2_CTX_KV_BATCH5")'),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p46"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P46"),
+        )
+        for rel, needle in checks:
+            self.assertIn(needle, _read(rel), f"Missing s11p46 invariant in {rel}: {needle}")
+
+    def test_s11p47_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "gqa_attn_flash2_q8_verify_splitk_single_launch_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "gqa_attn_flash2_q4_verify_splitk_single_launch_kernel"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_Q4K_NT_STAGGER", false)'),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH", false)'),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "d_verify_splitk_tickets_"),
+            ("engine/src/kernels/cuda/qsa_decode_attn.cu", 'std::getenv("STRATA_ATTN_V3")'),
+            ("engine/src/q4lite/q4_elastic.cu", 'elastic_env_flag_cached(slot, "STRATA_Q4_ASYNC_ELASTIC")'),
+            ("engine/src/program/generate.cpp", 'std::getenv("STRATA_COALESCE_COLD_DF2")'),
+            ("engine/src/core/conversation_copy.hpp", "inline cudaError_t hip_bounce_buffer(void*& out)"),
+            ("terminal/serve/server.py", "self.recent_reasoning"),
+            ("terminal/serve/server.py", "self.think_eos_ban = False"),
+            ("terminal/serve/server.py", "self.reasoning_soft_landing = False"),
+            ("terminal/serve/server_parts/http_sampling.py", '"preserve_thinking"'),
+            ("terminal/serve/oomd_pacer.py", "def in_user_namespace("),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("proofs/lean/StrataSpeedQualityS11P47Proofs.lean", "theorem q4k_phase_bijective"),
+            ("proofs/lean/StrataSpeedQualityS11P47Proofs.lean", "theorem splitCounter_self_rearm_resets"),
+            ("proofs/lean/StrataSpeedQualityS11P47Proofs.lean", "theorem hostPinCeiling_le_all"),
+            ("proofs/lean/StrataSpeedQualityS11P47Proofs.lean", "theorem bounce_chunk_no_cross"),
+            ("proofs/lean/StrataSpeedQualityS11P47Proofs.lean", "theorem no_pressure_no_limit_skips_drop"),
+            ("tests/test_speed_quality_s11p47.cpp", "void test_s11p47_safety_guards()"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p47"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P47"),
+        )
+        for rel, needle in checks:
+            self.assertIn(needle, _read(rel), f"Missing s11p47 invariant in {rel}: {needle}")
+
+        lean_raw = _read("proofs/lean/StrataSpeedQualityS11P47Proofs.lean")
+        lean_no_block = re.sub(r"/-.*?-/", "", lean_raw, flags=re.DOTALL)
+        lean_txt = "\n".join(re.sub(r"--.*$", "", ln) for ln in lean_no_block.splitlines())
+        self.assertNotRegex(lean_txt, r"\bsorry\b")
+        self.assertNotRegex(lean_txt, r"\baxiom\b")
+        self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_txt, flags=re.MULTILINE)), 51)
+
+    def test_s11p48_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_IQ3_NT_STAGGER", false)'),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_Q4K_NT_STAGGER", false)'),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "iq3_ld_u16"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "d_verify_splitk_tickets_"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "draft_graph_exec_m8_"),
+            ("engine/src/glimmer/hip/glimmer_attention_gfx1101.hip", "isfinite(l_sum)"),
+            ("engine/src/glimmer/hip/glimmer_mckp_q3k_iq3s_gfx1101.hip", "exp2f("),
+            ("engine/src/program/generate.cpp", "STRATA_PLE_BONUS_EARLY"),
+            ("terminal/serve/server.py", 'elif path in ("/tokenize", "/v1/tokenize"):'),
+            ("terminal/serve/server.py", "_jpeg_exif_rotated_fast"),
+            ("terminal/serve/responses.py", "def _clone_item("),
+            ("terminal/strata_cli/launch/runner.py", 's.vision == "cpu"'),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("tests/test_speed_quality_s11p48.cpp", "void test_iq3_q4k_kphase_stagger_bijection_full_coverage()"),
+            ("tests/test_speed_quality_s11p48.cpp", "void test_verify_splitk_tickets_bounds_and_zero_aliasing()"),
+            ("tests/test_speed_quality_s11p48.cpp", "void test_nt_stagger_flags_default_off()"),
+            ("tests/test_speed_quality_s11p48.cpp", "void test_suffix_drafter_multitable_clear_and_attn_v3_empty()"),
+            ("tests/test_speed_quality_s11p48.cpp", "void test_v0237_7341_tokenize_detokenize_caps()"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p48"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P48"),
+            ("tools/ci_hardware_free_all.py", "S11P48_LEAN_PROOFS_REL_PATH"),
+        )
+        for rel, needle in checks:
+            txt = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+            self.assertIn(needle, txt, f"{rel} missing {needle}")
+        lean_txt = (REPO / "proofs/lean/StrataSpeedQualityS11P48Proofs.lean").read_text(encoding="utf-8")
+        self.assertNotRegex(lean_txt, r"\bsorry\b")
+        self.assertNotRegex(lean_txt, r"\badmit\b")
+        self.assertNotRegex(lean_txt, r"\baxiom\b")
+        self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_txt, flags=re.MULTILINE)), 16)
+
+    def test_s11p49_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("terminal/serve/server.py", "def all_cached(self, sources: list, *, strict: bool = False)"),
+            ("terminal/serve/server.py", "strict=True"),
+            ("terminal/serve/test_vision_elastic.py", "test_an_invalid_picture_never_starts_the_reader"),
+            ("terminal/serve/test_vision_tool_image.py", "test_an_invalid_tool_picture_never_starts_the_reader"),
+            ("engine/src/glimmer/hip/glimmer_e2e_gfx1101.hip", "s_sum2[8]"),
+            ("engine/src/glimmer/hip/glimmer_e2e_gfx1101.hip", "0xff800000u"),
+            ("engine/src/glimmer/hip/glimmer_global_q8_w3_gfx1101.hpp", "isfinite(dot)"),
+            ("engine/src/glimmer/hip/glimmer_df2_draft_fused_gfx1101.hpp", "inline void launch_df2_conv_s1_res_rmsnorm_f16"),
+            ("engine/src/glimmer/hip/glimmer_verify_w3_iq3_gfx1101.hpp", "tile_valid"),
+            ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "isfinite"),
+            ("engine/src/glimmer/hip/glimmer_pf64_kv_q8_gfx1101.hpp", "safe_n_row"),
+            ("engine/src/glimmer/hip/glimmer_pf64_wave2_gfx1101.hpp", "bool nt_stagger = false"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "/*bn=*/0, nt_stagger"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "const bool grp_valid = (grp * 16 < N) && (N > 0);"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "bool sync_after_commit = true"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "kv_part_bytes"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("tests/test_speed_quality_s11p49.cpp", "void test_partial_n_wmma_safe_row_and_alignment()"),
+            ("tests/test_speed_quality_s11p49.cpp", "void test_pf64_w2_and_direct_a_nt_stagger_bijection()"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p49"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P49"),
+            ("tools/ci_hardware_free_all.py", "S11P49_LEAN_PROOFS_REL_PATH"),
+        )
+        for rel, needle in checks:
+            txt = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+            self.assertIn(needle, txt, f"{rel} missing {needle}")
+        q8_txt = (REPO / "engine/src/glimmer/hip/glimmer_global_q8_w3_gfx1101.hpp").read_text(encoding="utf-8")
+        self.assertNotIn("asm volatile", q8_txt, "glimmer_global_q8_w3_gfx1101.hpp must not contain raw asm volatile")
+        lean_txt = (REPO / "proofs/lean/StrataSpeedQualityS11P49Proofs.lean").read_text(encoding="utf-8")
+        self.assertNotRegex(lean_txt, r"\bsorry\b")
+        self.assertNotRegex(lean_txt, r"\badmit\b")
+        self.assertNotRegex(lean_txt, r"\baxiom\b")
+        self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_txt, flags=re.MULTILINE)), 16)
+
+    def test_s11p50_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/hip/glimmer_attention_gfx1101.hip", "constexpr double kNegLog2ThetaOverHalfD = -0.29580575889569022;"),
+            ("engine/src/glimmer/glimmer_dflash2_drafter.hpp", "weights_valid()"),
+            ("engine/src/glimmer/glimmer_serve_prefix_reuse.hpp", "if (current_lora_epoch < lora_epoch)"),
+            ("engine/src/glimmer/glimmer_http_server.hpp", "std::atomic<int> listen_fd_{-1};"),
+            ("tests/test_speed_quality_s11p50.cpp", "test_dflash2_drafter_validation_and_vocab_loop"),
+            ("terminal/serve/test_s11p50_serve_hardening.py", "TestWaveS11P50ServeHardening"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p50"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P50"),
+            ("tools/ci_hardware_free_all.py", "S11P50_LEAN_PROOFS_REL_PATH"),
+        )
+        for rel, needle in checks:
+            txt = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+            self.assertIn(needle, txt, f"{rel} missing {needle}")
+        mckp_txt = (REPO / "engine/src/glimmer/hip/glimmer_mckp_q3k_iq3s_gfx1101.hip").read_text(encoding="utf-8")
+        self.assertNotIn("asm volatile", mckp_txt, "glimmer_mckp_q3k_iq3s_gfx1101.hip must not contain raw asm volatile")
+        lean_txt = (REPO / "proofs/lean/StrataSpeedQualityS11P50Proofs.lean").read_text(encoding="utf-8")
+        self.assertNotRegex(lean_txt, r"\bsorry\b")
+        self.assertNotRegex(lean_txt, r"\badmit\b")
+        self.assertNotRegex(lean_txt, r"\baxiom\b")
+        self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_txt, flags=re.MULTILINE)), 16)
+
+    def test_s11p51_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("terminal/serve/server.py", "def _rx7800xt_linux_conversation_cache_args("),
+            ("terminal/strata_cli/launch/runner.py", "def check_linux_zram_swappiness("),
+            ("tools/SERVE-RX7800XT-LINUX.sh", "128k-balanced)"),
+            ("tools/TUNE-HIPBLASLT-SAFE-LINUX.sh", "--workspace-mib"),
+            ("tools/rx7800xt_hipblaslt_100500_calibrator.py", "HIPBLASLT_ROCM102_VERSION = 100500"),
+            ("engine/src/glimmer/glimmer_serve_sse_utils.hpp", "format_sse_keepalive()"),
+            ("engine/src/glimmer/glimmer_http_server.hpp", "sse_keepalive_interval_ms"),
+            ("engine/src/glimmer/glimmer_serve_prefix_reuse.hpp", "plan_n_minus_1_checkpoint("),
+            ("engine/src/glimmer/glimmer_w9_sse_keepalive_pcache_4g_gfx1101.hpp", "kDefaultMaxPinned"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", 'std::strcmp(reason, "error") == 0'),
+            ("tests/test_speed_quality_s11p51.cpp", "test_dual_pin_prompt_cache_retention"),
+            ("terminal/serve/test_s11p51_redstrata_linux_opt.py", "TestWaveS11P51RedStrataLinuxOpt"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p51"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P51"),
+            ("tools/ci_hardware_free_all.py", "S11P51_LEAN_PROOFS_REL_PATH"),
+        )
+        for rel, needle in checks:
+            txt = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+            self.assertIn(needle, txt, f"{rel} missing {needle}")
+        lean_txt = (REPO / "proofs/lean/StrataSpeedQualityS11P51Proofs.lean").read_text(encoding="utf-8")
+        lean_code = re.sub(r"/-.*?-/", "", lean_txt, flags=re.S)
+        lean_code = re.sub(r"--.*?$", "", lean_code, flags=re.M)
+        self.assertNotRegex(lean_code, r"\bsorry\b")
+        self.assertNotRegex(lean_code, r"\badmit\b")
+        self.assertNotRegex(lean_code, r"\baxiom\b")
+        self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_code, flags=re.M)), 16)
+
+    def test_s11p52_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/glimmer_dflash2_specter_cost_model.hpp", "kDefaultEnableSpecterCostModel = false;"),
+            ("engine/src/glimmer/glimmer_quest_page_pruner.hpp", "kDefaultEnableQuestPagePrune = false;"),
+            ("tests/test_speed_quality_s11p52.cpp", "test_sampler_full_vocab_top_k"),
+            ("tests/test_speed_quality_s11p52.cpp", "test_cost_model_k_star_monotonicity"),
+            ("tests/test_speed_quality_s11p52.cpp", "test_quest_non_eviction_page_pruner"),
+            ("tests/test_speed_quality_s11p52.cpp", "test_bf16_rne_nan_inf_and_softcap_and_q4_silu"),
+            ("tests/test_speed_quality_s11p52.cpp", "test_zram_vs_disk_swap_policy_partition"),
+            ("terminal/serve/test_s11p52_optimizations.py", "TestWaveS11P52Optimizations"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p52"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P52"),
+            ("tools/ci_hardware_free_all.py", "S11P52_LEAN_PROOFS_REL_PATH"),
+        )
+        for rel, needle in checks:
+            txt = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+            self.assertIn(needle, txt, f"{rel} missing {needle}")
+        lean_txt = (REPO / "proofs/lean/StrataSpeedQualityS11P52Proofs.lean").read_text(encoding="utf-8")
+        lean_code = re.sub(r"/-.*?-/", "", lean_txt, flags=re.S)
+        lean_code = re.sub(r"--.*?$", "", lean_code, flags=re.M)
+        self.assertNotRegex(lean_code, r"\bsorry\b")
+        self.assertNotRegex(lean_code, r"\badmit\b")
+        self.assertNotRegex(lean_code, r"\baxiom\b")
+        self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_code, flags=re.M)), 18)
+
+    def test_s11p53_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "kDefaultLmheadW3NtWeights = false;"),
+            ("engine/src/glimmer/glimmer_dflash2_drafter.hpp", "kDefaultEnableProposerPenaltyAlign = false;"),
+            ("engine/src/glimmer/glimmer_dflash2_adaptive_tree.hpp", "enable_specter_cost_model"),
+            ("engine/src/glimmer/glimmer_turboquant_kv.hpp", "-0.241537f"),
+            ("tests/test_speed_quality_s11p53.cpp", "test_turboquant4_lloyd_max_codebook"),
+            ("tests/test_speed_quality_s11p53.cpp", "test_dflash2_proposer_penalty_alignment"),
+            ("tests/test_speed_quality_s11p53.cpp", "test_sse_wait_window_uint64_max_termination"),
+            ("terminal/serve/test_s11p53_optimizations.py", "TestWaveS11P53Optimizations"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p53"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P53"),
+            ("tools/ci_hardware_free_all.py", "S11P53_LEAN_PROOFS_REL_PATH"),
+        )
+        for rel, needle in checks:
+            txt = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+            self.assertIn(needle, txt, f"{rel} missing {needle}")
+        lean_txt = (REPO / "proofs/lean/StrataSpeedQualityS11P53Proofs.lean").read_text(encoding="utf-8")
+        lean_code = re.sub(r"/-.*?-/", "", lean_txt, flags=re.S)
+        lean_code = re.sub(r"--.*?$", "", lean_code, flags=re.M)
+        self.assertNotRegex(lean_code, r"\bsorry\b")
+        self.assertNotRegex(lean_code, r"\badmit\b")
+        self.assertNotRegex(lean_code, r"\baxiom\b")
+        self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_code, flags=re.M)), 20)
+
     def test_git_isolation_invariants(self) -> None:
+        has_ref = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "s11p25_8464dac_baseline"],
+            cwd=REPO,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        if not has_ref:
+            self.skipTest("baseline ref s11p25_8464dac_baseline not present in shallow clone")
         out = subprocess.check_output(
             ["git", "diff", "--name-status", "s11p25_8464dac_baseline"],
             cwd=REPO,
@@ -323,6 +661,187 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             self.assertFalse(path.startswith("engine/include/strata/"), f"Forbidden public header edit: {path}")
             self.assertFalse(path.startswith("engine/src/mix/"), f"Forbidden mix edit: {path}")
 
+
+    def test_s11p54_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("engine/src/glimmer/glimmer_serve.hpp", "detail::json_extract_number(body, \"temperature\")"),
+            ("engine/src/glimmer/glimmer_http_server.hpp", "KeepaliveJoinGuard"),
+            ("engine/src/glimmer/glimmer_hip_graph_bucket_cache.hpp", "uint32_t kv_bucket = 0u;"),
+            ("engine/src/glimmer/glimmer_w8_exclusive_vram_arena_gfx1101.hpp", "sat_mul_u64"),
+            ("engine/src/prefill/hipblaslt_tuning.hpp", "(file_version / 100000) == (runtime_version / 100000)"),
+            ("tests/test_speed_quality_s11p54.cpp", "test_glimmer_serve_json_extract_number_temperature"),
+            ("tests/test_speed_quality_s11p54.cpp", "test_hip_graph_bucket_key_kv_bucket"),
+            ("terminal/serve/test_s11p54_optimizations.py", "TestS11P54Optimizations"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p54"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P54"),
+            ("tools/ci_hardware_free_all.py", "S11P54_LEAN_PROOFS_REL_PATH"),
+        )
+        for rel, needle in checks:
+            txt = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+            self.assertIn(needle, txt, f"{rel} missing {needle}")
+        lean_txt = (REPO / "proofs/lean/StrataSpeedQualityS11P54Proofs.lean").read_text(encoding="utf-8")
+        lean_code = re.sub(r"/-.*?-/", "", lean_txt, flags=re.S)
+        lean_code = re.sub(r"--.*", "", lean_code)
+        self.assertNotRegex(lean_code, r"\b(?:sorry|admit|axiom)\b")
+        self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_code, flags=re.M)), 20)
+
+    def test_s11p55_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("engine/src/glimmer/glimmer_prefix_radix_cache.hpp", "curr_was_in_lru"),
+            ("engine/src/glimmer/glimmer_hip_backend.hpp", "has_observed_stack_sig_"),
+            ("engine/src/glimmer/glimmer_gpu_sampler.hpp", "clamped_min_p"),
+            ("engine/src/glimmer/glimmer_weight_loader.hpp", "staged_tensors"),
+            ("engine/src/glimmer/glimmer_json_grammar_masker.hpp", "utf8_rem_"),
+            ("engine/src/glimmer/glimmer_hybrid_kv_cache.hpp", "page_bytes <= (cap - pinned_hot_kv_bytes)"),
+            ("engine/src/glimmer/glimmer_memory_planner.hpp", "(deficit / per_layer) + ((deficit % per_layer) != 0ULL ? 1ULL : 0ULL)"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "__hip_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)"),
+            ("tests/test_speed_quality_s11p55.cpp", "test_radix_cache_no_self_cycle_on_eviction"),
+            ("terminal/serve/test_s11p55_optimizations.py", "TestS11P55Optimizations"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p55"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P55"),
+            ("tools/ci_hardware_free_all.py", "S11P55_LEAN_PROOFS_REL_PATH"),
+        )
+        for rel, needle in checks:
+            txt = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+            self.assertIn(needle, txt, f"{rel} missing {needle}")
+        lean_txt = (REPO / "proofs/lean/StrataSpeedQualityS11P55Proofs.lean").read_text(encoding="utf-8")
+        lean_code = re.sub(r"/-.*?-/", "", lean_txt, flags=re.S)
+        lean_code = re.sub(r"--.*", "", lean_code)
+        self.assertNotRegex(lean_code, r"\b(?:sorry|admit|axiom)\b")
+        self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_code, flags=re.M)), 20)
+
+
+    def test_s11p56_wiring_and_safety_invariants(self) -> None:
+        checks = (
+            ("engine/src/glimmer/hip/glimmer_w9_gpu_direct_taps_gfx1101.hpp", "if (!binding.is_valid() || drafter_input == nullptr)"),
+            ("engine/src/glimmer/hip/glimmer_df2_draft_fused_gfx1101.hpp", "(g_raw < n_groups) ? g_raw : (n_groups - 1)"),
+            ("engine/src/glimmer/hip/glimmer_verify_w2_gfx1101.hpp", "if (isfinite(dot))"),
+            ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "(K & 255)"),
+            ("engine/src/glimmer/glimmer_radix_topk_safe_sample.hpp", "kNonFiniteFloor"),
+            ("engine/src/glimmer/glimmer_chunked_prefill_scheduler.hpp", "sat_mul_sz"),
+            ("engine/src/glimmer/glimmer_layer_offload_prefetch.hpp", "safe_alpha"),
+            ("engine/src/glimmer/glimmer_serve_prefix_reuse.hpp", "next_tokens.clear()"),
+            ("engine/src/glimmer/glimmer_control_vector.hpp", "std::vector<float> staged(kHiddenSize)"),
+            ("engine/src/glimmer/glimmer_kv_page_compactor.hpp", "pool_.free(phys)"),
+            ("engine/src/glimmer/glimmer_dflash2_speculative.hpp", "!std::isfinite(temperature)"),
+            ("engine/src/glimmer/glimmer_continuous_batch_manager.hpp", "required_free_u64"),
+            ("terminal/serve/server_parts/http_sampling.py", "for src_dict in sources:"),
+            ("terminal/strata_control/tune_knobs.py", "must be a finite number"),
+            ("terminal/strata_control/hipblaslt_tuning.py", "UnicodeDecodeError"),
+            ("terminal/serve/structured.py", "RecursionError"),
+            ("tests/test_speed_quality_s11p56.cpp", "test_w9_unaligned_vec4_load"),
+            ("terminal/serve/test_s11p56_optimizations.py", "TestS11P56Optimizations"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p56"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P56"),
+            ("tools/ci_hardware_free_all.py", "S11P56_LEAN_PROOFS_REL_PATH"),
+        )
+        for rel, needle in checks:
+            txt = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+            self.assertIn(needle, txt, f"{rel} missing {needle}")
+        lean_txt = (REPO / "proofs/lean/StrataSpeedQualityS11P56Proofs.lean").read_text(encoding="utf-8")
+        lean_code = re.sub(r"/-.*?-/", "", lean_txt, flags=re.S)
+        lean_code = re.sub(r"--.*", "", lean_code)
+        self.assertNotRegex(lean_code, r"\b(?:sorry|admit|axiom)\b")
+        self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_code, flags=re.M)), 20)
+
+    def test_s11p57_wiring_and_safety_invariants(self) -> None:
+        """Wave s11p57: GSQ-RCO 14-type mixed-precision GGUF support, CPU-resident BF16 token_embd,
+        IQ4_XS/IQ3_S/Q3_K LM-Head, opt-in Wave32 HIP header, and 20 pure Core Lean 4 theorems."""
+        checks = (
+            ("engine/src/glimmer/glimmer_mckp_quant_dispatch.hpp", "kQ2_0 = 42"),
+            ("engine/src/glimmer/glimmer_mckp_quant_dispatch.hpp", "is_gsq_rco_14_type"),
+            ("engine/src/glimmer/glimmer_mckp_quant_dispatch.hpp", "sizeof(block_q2_0)"),
+            ("engine/src/glimmer/glimmer_mckp_quant_dispatch.hpp", "sizeof(block_iq1_m)"),
+            ("engine/src/glimmer/glimmer_gguf_schema.hpp", "case 42: qk = 64;  bb = 18;"),
+            ("engine/src/glimmer/glimmer_memory_planner.hpp", "kGsqRcoIq3Xxs"),
+            ("engine/src/glimmer/glimmer_memory_planner.hpp", "preset_7800xt_gsq_rco_iq3xxs"),
+            ("engine/src/glimmer/glimmer_fused_down_residual.hpp", "fused_down_residual_rmsnorm_q8_1_quant"),
+            ("engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp", "kDefaultGsqRcoMixedEnabled = false"),
+            ("engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp", "STRATA_GLIMMER_GSQ_RCO_MIXED"),
+            ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "enum class LmHeadQuantW3"),
+            ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "sanitize_logit_w3"),
+            ("engine/src/glimmer/glimmer_vocab_shortlist_lmhead.hpp", "lmhead_row_bytes_for_ggml_type"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "case 42: return (n_elem / 64ULL) * 18ULL;"),
+            ("terminal/strata_control/gguf_preflight.py", "GSQ_RCO_14_TYPES"),
+            ("terminal/strata_control/gguf_preflight.py", "estimate_gsq_rco_vram_split"),
+            ("tests/test_speed_quality_s11p57.cpp", "test_gsq_rco_14_type_specs_and_alignment"),
+            ("terminal/serve/test_s11p57_optimizations.py", "TestS11P57Optimizations"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p57"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P57"),
+            ("tools/ci_hardware_free_all.py", "S11P57_LEAN_PROOFS_REL_PATH"),
+        )
+        for rel, needle in checks:
+            txt = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+            self.assertIn(needle, txt, f"{rel} missing {needle}")
+        lean_txt = (REPO / "proofs/lean/StrataSpeedQualityS11P57Proofs.lean").read_text(encoding="utf-8")
+        lean_code = re.sub(r"/-.*?-/", "", lean_txt, flags=re.S)
+        lean_code = re.sub(r"--.*", "", lean_code)
+        self.assertNotRegex(lean_code, r"\b(?:sorry|admit|axiom)\b")
+        self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_code, flags=re.M)), 20)
+
+    def test_s11p58_wiring_and_safety_invariants(self) -> None:
+        """Wave s11p58: All 8 GSQ-RCO Wave32 HIP GEMV kernels + unified launcher,
+        quantized LM-Head host/HIP fused softcap+argmax (Q4_K/IQ4_XS/IQ3_S/Q3_K),
+        per-tensor Tile16 repack & sibling fusion guards, CPU-resident token_embd VRAM=0
+        wiring, and 20 pure Core Lean 4 theorems."""
+        checks = (
+            ("engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp", "gsq_rco_mixed_dispatch_spec"),
+            ("engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp", "launch_gsq_rco_gemv_wave32"),
+            ("engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp", "gsq_rco_gemv_iq4_xs_wave32_kernel"),
+            ("engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp", "gsq_rco_gemv_iq1_m_wave32_kernel"),
+            ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "dequant_lmhead_row_dot_f32_host"),
+            ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "lmhead_quant_fused_softcap_argmax_w3_host"),
+            ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "launch_lmhead_quant_fused_softcap_argmax_w3"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "can_fuse_ffn_gu()"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "STRATA_GLIMMER_EMBD_CPU"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "repack_by_qtype"),
+            ("engine/src/glimmer/glimmer_gguf_streaming_bridge.hpp", "bool cpu_resident = false;"),
+            ("engine/src/glimmer/glimmer_gguf_streaming_bridge.hpp", "total_cpu_ram_bytes"),
+            ("engine/src/glimmer/glimmer_memory_planner.hpp", "resolved_token_embd"),
+            ("engine/src/glimmer/glimmer_weight_loader.hpp", "plan.resolved_token_embd == mem::Residency::kPinnedHostRam"),
+            ("tests/test_speed_quality_s11p58.cpp", "test_lmhead_quant_host_all4"),
+            ("terminal/serve/test_s11p58_optimizations.py", "TestS11P58Optimizations"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p58"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P58"),
+            ("tools/ci_hardware_free_all.py", "S11P58_LEAN_PROOFS_REL_PATH"),
+        )
+        for rel, needle in checks:
+            txt = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+            self.assertIn(needle, txt, f"{rel} missing {needle}")
+        lean_txt = (REPO / "proofs/lean/StrataSpeedQualityS11P58Proofs.lean").read_text(encoding="utf-8")
+        lean_code = re.sub(r"/-.*?-/", "", lean_txt, flags=re.S)
+        lean_code = re.sub(r"--.*", "", lean_code)
+        self.assertNotRegex(lean_code, r"\b(?:sorry|admit|axiom)\b")
+        self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_code, flags=re.M)), 20)
+
+    def test_s11p59_wiring_and_safety_invariants(self) -> None:
+        checks = [
+            ("engine/src/glimmer/glimmer_cpu_embd_lookup.hpp", "lookup_embd_row"),
+            ("engine/src/glimmer/glimmer_cpu_embd_lookup.hpp", "lookup_embd_batch"),
+            ("engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp", "gemm_mixed_host_ref"),
+            ("engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp", "launch_gsq_rco_gemm_wave32"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hpp", "launch_gsq_rco_gemv_wave32"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hpp", "launch_gsq_rco_gemm_wave32"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hpp", "launch_lmhead_quant_fused_softcap_argmax_w3"),
+            ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "launch_gsq_rco_gemm_wave32"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "upload_cpu_embd_row"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "dispatch_gemv_mixed_f32"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "dispatch_proj_batched_by_qtype"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "try_lmhead_quant_argmax_batched"),
+            ("terminal/strata_control/gguf_preflight.py", "recommend_gsq_rco_runtime_env"),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p59"'),
+            ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P59"),
+            ("tools/ci_hardware_free_all.py", "S11P59_LEAN_PROOFS_REL_PATH"),
+        ]
+        for rel, needle in checks:
+            text = (REPO / rel).read_text(encoding="utf-8")
+            self.assertIn(needle, text, f"missing {needle!r} in {rel}")
+        lean_text = (REPO / "proofs/lean/StrataSpeedQualityS11P59Proofs.lean").read_text(encoding="utf-8")
+        cleaned = re.sub(r"/-.*?-/", "", lean_text, flags=re.S)
+        cleaned = re.sub(r"--.*", "", cleaned)
+        self.assertNotRegex(cleaned, r"\b(?:sorry|admit|axiom)\b")
+        theorems = re.findall(r"\btheorem\s+[A-Za-z0-9_]+", cleaned)
+        self.assertGreaterEqual(len(theorems), 20)
 
 if __name__ == "__main__":
     unittest.main()

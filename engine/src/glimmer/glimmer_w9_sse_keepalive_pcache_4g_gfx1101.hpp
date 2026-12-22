@@ -210,6 +210,9 @@ class SseKeepaliveTracker {
       if (r.should_emit) {
         on_emit(r);
       }
+      if (t == end_ms) {
+        break;
+      }
     }
 
     // Ensure the final boundary is observed if duration_ms is not a multiple of step.
@@ -269,6 +272,8 @@ struct PromptCacheEntry {
   uint64_t bytes = 0ULL;
   uint64_t lora_epoch = 0ULL;
   uint64_t last_access_seq = 0ULL;
+  // Wave s11p51 (RedStrata 21ce403b): dual-pin retention flag (main + compaction headers).
+  bool pinned = false;
   uint64_t hit_count = 0ULL;
 };
 
@@ -315,6 +320,7 @@ class PromptCacheBudget4GiB {
  public:
   static constexpr uint64_t kDefaultBudgetBytes = 4ULL * kGiB;
   static constexpr uint64_t kLegacyBudgetBytes  = 1ULL * kGiB;
+  static constexpr size_t   kDefaultMaxPinned   = 2U;
 
   explicit PromptCacheBudget4GiB(
       bool enabled = env_sse_pcache_4g_enabled(),
@@ -518,6 +524,47 @@ class PromptCacheBudget4GiB {
     return s;
   }
 
+  // Wave s11p51 (RedStrata 21ce403b): dual-pin retention (main + compaction headers).
+  void enforce_pinned_limit(size_t keep_max, uint64_t exclude_id = 0ULL) noexcept {
+    size_t count = 0U;
+    for (const auto& e : lru_) {
+      if (e.pinned && e.entry_id != exclude_id) ++count;
+    }
+    while (count > keep_max) {
+      auto oldest_it = lru_.end();
+      uint64_t oldest_seq = UINT64_MAX;
+      for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+        if (it->pinned && it->entry_id != exclude_id && it->last_access_seq <= oldest_seq) {
+          oldest_seq = it->last_access_seq;
+          oldest_it = it;
+        }
+      }
+      if (oldest_it == lru_.end()) break;
+      oldest_it->pinned = false;
+      --count;
+    }
+  }
+
+  bool pin_entry(uint64_t entry_id, size_t max_pinned = kDefaultMaxPinned) noexcept {
+    auto it = index_.find(entry_id);
+    if (it == index_.end()) return false;
+    if (!it->second->pinned && max_pinned > 0U) {
+      enforce_pinned_limit(max_pinned - 1U, entry_id);
+      it->second->pinned = true;
+    }
+    it->second->last_access_seq = ++access_seq_;
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return it->second->pinned;
+  }
+
+  [[nodiscard]] size_t pinned_count() const noexcept {
+    size_t c = 0U;
+    for (const auto& e : lru_) {
+      if (e.pinned) ++c;
+    }
+    return c;
+  }
+
  private:
   using EntryList = std::list<PromptCacheEntry>;
 
@@ -533,7 +580,17 @@ class PromptCacheBudget4GiB {
 
   void evict_lru_one() noexcept {
     if (lru_.empty()) return;
-    const auto back_it = std::prev(lru_.end());
+    // Prefer evicting the oldest unpinned entry; fall back to oldest overall only if all are pinned.
+    auto back_it = lru_.end();
+    for (auto rit = lru_.rbegin(); rit != lru_.rend(); ++rit) {
+      if (!rit->pinned) {
+        back_it = std::next(rit).base();
+        break;
+      }
+    }
+    if (back_it == lru_.end()) {
+      back_it = std::prev(lru_.end());
+    }
     const uint64_t id = back_it->entry_id;
     const uint64_t bytes = back_it->bytes;
     if (demote_fn_ != nullptr) {

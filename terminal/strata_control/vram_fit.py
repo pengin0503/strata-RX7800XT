@@ -133,13 +133,31 @@ def known_model(model: str) -> bool:
     return any(k in low for k in BASE_MIB)
 
 
+def _safe_int(val, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else default
+    s = str(val).strip()
+    if s.startswith(("+", "-")):
+        body = s[1:]
+    else:
+        body = s
+    if body.isascii() and body.isdigit():
+        return int(s)
+    return default
+
+
 def session_mib(ctx: int, kv: str = "int8", kv_resident: int = 0) -> float:
     """A session's VRAM.  With KV streaming (kv_resident N, below the context) the KV pool holds max(N, 20480) cells; what scales with the whole
     context beyond that (the rope table, the indexer rows) stays."""
-    ctx = max(0, int(ctx))
+    ctx = max(0, _safe_int(ctx, 0))
+    kv_resident = max(0, _safe_int(kv_resident, 0))
     kv_b = KV_BYTES.get(str(kv or "").lower(), 1056)
     if kv_resident and 0 < kv_resident < ctx:
-        cells = max(int(kv_resident), KV_RESIDENT_MIN)
+        cells = max(kv_resident, KV_RESIDENT_MIN)
         if cells < ctx:
             return SESSION_FIXED_MIB + cells * 13 * kv_b * KV_MEASURED_FACTOR / 1048576 + ctx * STREAM_EXTRA_BYTES / 1048576
     return SESSION_FIXED_MIB + ctx * 13 * kv_b * KV_MEASURED_FACTOR / 1048576
@@ -225,9 +243,11 @@ def plan(model: str, vram_gb: float, ctx: int, kv: str = "int8", reserve_mib: in
     to the end of its steps before the next one (a smaller KV window down to the engine's 20480, a smaller prompt chunk, a smaller reserve down to RESERVE_FLOOR_MIB),
     until the estimate fits; a value the person chose (`*_fixed`) is not touched.  When nothing more can be moved the start is returned as far as it went with
     fits=False: the engine still starts as far as it can, and says what is short."""
-    ctx = max(0, int(ctx))
-    reserve_mib = int(reserve_mib)
-    slots = int(slots) if slots and int(slots) >= 2 else 0
+    ctx = max(0, _safe_int(ctx, 0))
+    reserve_mib = max(0, _safe_int(reserve_mib, 0))
+    slots_i = _safe_int(slots, 0)
+    slots = slots_i if slots_i >= 2 else 0
+    kv_resident = max(0, _safe_int(kv_resident, 0))
     keep = Fit(ctx, reserve_mib, None, False, True, 0.0, slots=slots)
     if not _is_finite_number(vram_gb) or float(vram_gb) < MIN_CARD_GB:
         return keep
@@ -324,17 +344,18 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
         return args[idx + 1] if idx + 1 < len(args) else None
 
     res_s = flag("--kv-resident")
-    kv_resident = int(res_s) if res_s and str(res_s).isdigit() else 0
+    kv_resident = max(0, _safe_int(res_s, 0)) if res_s is not None else 0
     from strata_control import run_context
     ctx = run_context.context_tokens({"arch": cfg.get("arch"), "args": args}) or 131072
     reserve_s = flag("--vram-reserve-mib")
-    reserve = int(reserve_s) if reserve_s and str(reserve_s).isdigit() else 700      # the engine's default reserve
+    reserve = _safe_int(reserve_s, 700) if (reserve_s is not None and str(reserve_s).strip().isascii() and str(reserve_s).strip().isdigit()) else 700      # the engine's default reserve
     user = [str(a) for a in (cfg.get("user_args") or [])]
     model = str(cfg.get("model_name") or flag("--native") or "")
     vendor = {"sycl": "intel", "intel": "intel", "cuda": "cuda", "nvidia": "cuda", "hip": "hip", "rocm": "hip", "amd": "hip"}.get(backend_norm, "other")
     if not n and ("--batch" in args or "--slots" in args):
         b = flag("--batch") or flag("--slots") or "0"
-        n = int(b) if str(b).isdigit() and int(b) >= 2 else 0
+        b_i = _safe_int(b, 0) if (str(b).strip().isascii() and str(b).strip().isdigit()) else 0
+        n = b_i if b_i >= 2 else 0
     pf = flag("--prefill") or "auto"
     fr = plan(model, float(vram_mib) / 1024.0, ctx, flag("--kv") or "int8", reserve, pf, vendor, title=str(cfg.get("model_name") or "This model"),
               ctx_fixed=True, reserve_fixed=(vendor in SINGLE_MEASURED_VENDORS) or ("--vram-reserve-mib" in user),

@@ -192,6 +192,10 @@ inline volatile double g_bench_p16_sink = 0.0;
 [[nodiscard]] inline uint16_t fp32_to_bf16_rne(float x) noexcept {
   uint32_t bits = 0U;
   std::memcpy(&bits, &x, sizeof(bits));
+  if ((bits & 0x7F800000U) == 0x7F800000U) {
+    const uint16_t upper = static_cast<uint16_t>(bits >> 16U);
+    return ((bits & 0x007FFFFFU) != 0U) ? static_cast<uint16_t>(upper | 0x0040U) : upper;
+  }
   const uint32_t rounding_bias = 0x7FFFU + ((bits >> 16U) & 1U);
   return static_cast<uint16_t>((bits + rounding_bias) >> 16U);
 }

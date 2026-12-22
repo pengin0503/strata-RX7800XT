@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from enum import Enum
 import json
 import math
@@ -149,6 +149,10 @@ class CoSchedulerConfig:
         ):
             if not isinstance(_fval, (int, float)) or isinstance(_fval, bool) or not math.isfinite(_fval) or _fval < 0.0:
                 raise ValueError(f"{_fname} must be finite and >= 0.")
+        if self.sam_draft_cost_discount > 1.0:
+            raise ValueError("sam_draft_cost_discount must be <= 1.0.")
+        if self.converge_entropy_threshold > self.explore_entropy_threshold:
+            raise ValueError("converge_entropy_threshold must be <= explore_entropy_threshold.")
 
 
 # DECS / NRP overthink & self-verification phrases
@@ -599,7 +603,7 @@ class EntropySpecCoScheduler:
                 k_draft=k_opt,
                 should_trigger_eat=False,
                 phase_state=CoScheduleState.TOOL_CALL_LOCKED,
-                expected_effective_answer_tok_s=round(raw_tps, 2),
+                expected_effective_answer_tok_s=round(raw_tps, 2) if not in_think else 0.0,
                 diagnostics=diagnostics,
             )
 
@@ -824,13 +828,7 @@ def simulate_turn(
     """Compare uncoupled fixed-K + no-EAT baseline vs EG-STCS on a single turn."""
     cfg_on = config or CoSchedulerConfig(enabled=True)
     if not cfg_on.enabled:
-        cfg_on = CoSchedulerConfig(
-            enabled=True,
-            min_think_max_tokens=cfg_on.min_think_max_tokens,
-            regime=cfg_on.regime,
-            default_fixed_k=cfg_on.default_fixed_k,
-            batch_size=cfg_on.batch_size,
-        )
+        cfg_on = dataclass_replace(cfg_on, enabled=True)
 
     # --- Baseline: uncoupled fixed-K, no EAT, no Auto-SAM tree boost ---
     fixed_k = cfg_on.default_fixed_k

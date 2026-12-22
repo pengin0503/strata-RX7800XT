@@ -220,7 +220,8 @@ inline void collect_top_edges_for_node(
     bool dup = false;
     for (uint32_t j = 0U; j < valid_count; ++j) {
       if (sorted[j].second == dist.token_ids[i]) {
-        if (p > sorted[j].first) sorted[j].first = p;
+        const float p_clamped = std::clamp(p, 0.0f, 1.0f);
+        if (p_clamped > sorted[j].first) sorted[j].first = p_clamped;
         dup = true;
         break;
       }

@@ -677,7 +677,13 @@ def _read_lora_json_body(handler) -> tuple[dict | None, tuple[int, dict] | None]
             raw = handler._read_body()
         else:
             raw_len = handler.headers.get("Content-Length") if handler.headers else None
-            length = int(raw_len) if raw_len is not None and str(raw_len).strip().isdigit() else 0
+            if raw_len is None:
+                length = 0
+            else:
+                s_len = str(raw_len).strip()
+                if not s_len.isascii() or not s_len.isdigit():
+                    raise BadBody(400, "invalid Content-Length header")
+                length = int(s_len)
             if length > _MAX_LORA_BODY_BYTES:
                 raise BadBody(413, f"request body exceeds {_MAX_LORA_BODY_BYTES} bytes")
             raw = handler.rfile.read(length) if length > 0 else b""
@@ -897,7 +903,13 @@ def _wrap_lora_routes(handler_cls):
 
         def _run_with_fifo(self, svc, fifo, fn):
             if fifo is not None and hasattr(fifo, "acquire") and hasattr(fifo, "release"):
-                wait_s = float(getattr(svc, "vram_wait_s", 30.0))
+                raw_wait = getattr(svc, "vram_wait_s", 30.0)
+                try:
+                    wait_s = 30.0 if (raw_wait is None or isinstance(raw_wait, bool)) else float(raw_wait)
+                except (TypeError, ValueError):
+                    wait_s = 30.0
+                if not math.isfinite(wait_s) or wait_s < 0.0:
+                    wait_s = 30.0
                 if not fifo.acquire(timeout=wait_s):
                     return _error_response(
                         503,
@@ -917,7 +929,13 @@ def _wrap_lora_routes(handler_cls):
                     self._body = lambda _b=raw: _b
                 else:
                     raw_len = self.headers.get("Content-Length") if self.headers else None
-                    length = int(raw_len) if raw_len is not None and str(raw_len).strip().isdigit() else 0
+                    if raw_len is None:
+                        length = 0
+                    else:
+                        s_len = str(raw_len).strip()
+                        if not s_len.isascii() or not s_len.isdigit():
+                            raise BadBody(400, "invalid Content-Length header")
+                        length = int(s_len)
                     if length > 16 * 1024 * 1024:
                         raise BadBody(413, "request body too large")
                     raw = self.rfile.read(length) if length > 0 else b""

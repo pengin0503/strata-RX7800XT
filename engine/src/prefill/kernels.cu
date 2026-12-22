@@ -173,7 +173,7 @@ bool kv_append_paged_dma(const float* K, const float* V, int64_t T, int64_t pos0
                          const int32_t* page_table, const strata::kernels::KvHostPools& cache,
                          const strata::kernels::KvHostPools& host, const strata::kernels::KvHostPools& stage, const strata::kernels::QsaShapes& s, void* stream) {
     const auto a = paged_kv_append_span(pos0, T, s.page_size);
-    if (!K || !V || s.n_head_kv != 2 || s.head_dim != 256 || s.page_size != 4 ||
+    if (!K || !V || pos0 < 0 || T <= 0 || s.n_head_kv != 2 || s.head_dim != 256 || s.page_size != 4 ||
         a.body == 0 || T > INT32_MAX || pos0 > INT32_MAX - T ||
         !page_table || !cache.k_q || !cache.v_q || !cache.k_scale || !cache.v_scale ||
         !host.k_q || !host.v_q || !host.k_scale || !host.v_scale || host.cold.active() ||

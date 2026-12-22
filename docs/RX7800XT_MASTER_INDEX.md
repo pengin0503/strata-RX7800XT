@@ -1,7 +1,7 @@
 # `strata-RX7800XT` 統合マスターインデックス & ステータス台帳（SSOT）
 
-- **最終更新**: `2026-12-10`
-- **対象環境**: AMD Radeon RX 7800 XT（`gfx1101`, 16 GiB VRAM, `60 CU`, `L2 4 MiB`, `MALL 64 MiB`）+ Ryzen 7 9700X + 32 GB DDR5-5600 + **Ubuntu 24.04.5 LTS + apt ROCm 10.2**
+- **最終更新**: `2026-12-22`
+- **対象環境**: AMD Radeon RX 7800 XT（`gfx1101`, 16 GiB VRAM, `60 CU`, `L2 4 MiB`, `MALL 64 MiB`）+ Ryzen 7 9700X + 64 GiB DDR5 + **Ubuntu 24.04.5 LTS + apt ROCm 10.2**
 - **目的**: `docs/`（160+ 件）、`docs/research/`（45+ 件）、`tools/`（175 件）、`tests/`（100 件）に点在する資料・コードの現在地を一覧化し、**「まず読むと早い正本」「実装済み」「未実装」「調査・参照」「上流専用」**を一目で判別できるようにする。
 
 ---
@@ -20,6 +20,9 @@
 | --- | --- | --- |
 | **機械可読エージェントマニフェスト** | `docs/rx7800xt_agent_manifest.json` | 1 回の読込でハード仕様・不変条件・正本ツール・Track 1–10・PR #25 差分・大容量目安を取得 |
 | **ドキュメント全体地図（本書）** | `docs/RX7800XT_MASTER_INDEX.md` | 全ドキュメントのステータス分類（実装済み／未実装／調査／上流専用） |
+| **Session 11 マスターランブック** | `docs/SESSION11_MASTER_RUNBOOK_JA.md` | Session 11 全 Wave の環境変数・安全ゲート・ROCm 10.2 検証手順の統合正本 |
+| **Wave `s11p42`–`s11p59` 統合サマリ（最新）** | `docs/SESSION11_WAVE_S11P42_S11P59_SUMMARY_JA.md` | Glimmer 1.5-30B 最適化・GSQ-RCO 14種混合精度 E2E 配線・Lean 4 48ファイル検証・実機適用手順 |
+| **Glimmer IQ3 / i8-WMMA 最適化記録** | `docs/research/RX7800XT_GLIMMER_IQ3_I8_WMMA_2026_12_21.md` | 2026-12-21 実測記録（Wave32 DPP 修正・FP16 A-swap・i8 opt-in 実機数値） |
 | **コード・ツール・テスト・CI 地図** | `docs/RX7800XT_CODE_AND_TOOLS_MAP.md` | `engine/`・`terminal/`・`app/host/`・`tools/`・`tests/`・`.github/workflows/`・`.agents/` の正本とサイズ目安 |
 | **Desktop & `--serve` 配線地図** | `docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md` | PR #25/PR #27 配線済み一覧、Ubuntu Desktop 接続状態、`server_parts/` 分割マップ |
 | **Phase C 公式設計** | `docs/MIX1_WAVE8_10_DESIGN.md` | `mix-s` Stage 1–4（KV `fp16/int8/k8v4`、`--serve` プロトコル、Wave 8–10 設計） |

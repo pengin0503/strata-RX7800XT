@@ -166,6 +166,11 @@ class GlimmerHipBackend final : public runtime::IGlimmerBackend {
     ++slab_binding_epoch_;
     state_block_.slab_binding_epoch = slab_binding_epoch_;
     if (!graph_pool_.empty()) {
+#ifdef STRATA_ENABLE_HIP
+      if (compute_stream_ != nullptr) {
+        (void)hipStreamSynchronize(compute_stream_);
+      }
+#endif
       destroy_graph_pool();
       ++trace_.graph_invalidations;
     }
@@ -186,12 +191,27 @@ class GlimmerHipBackend final : public runtime::IGlimmerBackend {
       return false;
     }
 
-    // Track adapter epoch changes from live stacks without invalidating graph pool
-    const uint32_t next_epoch =
-        (lora_stack ? static_cast<uint32_t>(lora_stack->count) : 0U) ^
-        (cvec_rt && (cvec_rt->active_cache_key() != 0ULL) ? 0x80000000U : 0U);
-    if (next_epoch != observed_stack_sig_) {
-      observed_stack_sig_ = next_epoch;
+    // Wave s11p55: mix full 64-bit cvec cache key and LoRA slot pointers/scales into signature.
+    uint64_t next_sig = 0xCBF29CE484222325ULL;
+    auto mix_u64 = [&](uint64_t v) noexcept {
+      next_sig ^= v;
+      next_sig *= 0x100000001B3ULL;
+    };
+    if (lora_stack != nullptr) {
+      mix_u64(static_cast<uint64_t>(lora_stack->count));
+      for (uint32_t i = 0U; i < lora_stack->count && i < lora::kMaxActiveAdapters; ++i) {
+        mix_u64(reinterpret_cast<uintptr_t>(lora_stack->slots[i].adapter));
+        uint32_t scale_bits = 0U;
+        std::memcpy(&scale_bits, &lora_stack->slots[i].scale, sizeof(uint32_t));
+        mix_u64(static_cast<uint64_t>(scale_bits));
+      }
+    } else {
+      mix_u64(0ULL);
+    }
+    mix_u64(cvec_rt != nullptr ? cvec_rt->active_cache_key() : 0ULL);
+    if (!has_observed_stack_sig_ || next_sig != observed_stack_sig_) {
+      observed_stack_sig_ = next_sig;
+      has_observed_stack_sig_ = true;
       ++adapter_epoch_;
     }
 
@@ -228,6 +248,7 @@ class GlimmerHipBackend final : public runtime::IGlimmerBackend {
       const auto hooks = cpu_fallback_->last_hook_features();
       hook_features_.assign(hooks.begin(), hooks.end());
       seq_len_ = cpu_fallback_->kv_seq_len();
+      published_adapter_epoch_ = state_block_.adapter_epoch;
       ++trace_.d2h_logit_copies;
       return true;
     }
@@ -237,6 +258,7 @@ class GlimmerHipBackend final : public runtime::IGlimmerBackend {
     out_logits[static_cast<size_t>((static_cast<uint32_t>(token_id) + 1U) %
                                    cfg_.model_cfg.vocab_size)] = 1.0f;
     ++seq_len_;
+    published_adapter_epoch_ = state_block_.adapter_epoch;
     ++trace_.d2h_logit_copies;
     return true;
   }
@@ -345,6 +367,10 @@ class GlimmerHipBackend final : public runtime::IGlimmerBackend {
   bool upload_state_block() noexcept {
 #ifdef STRATA_ENABLE_HIP
     if (!trace_.fallback_active && d_state_block_ != nullptr && h_state_pinned_ != nullptr) {
+      // Wave s11p55 P0: wait for prior async H2D copy to finish before overwriting pinned staging buffer.
+      if (state_ready_event_ != nullptr && hipEventSynchronize(state_ready_event_) != hipSuccess) {
+        return false;
+      }
       std::memcpy(h_state_pinned_, &state_block_, sizeof(GlimmerDeviceStateBlock));
       if (hipMemcpyAsync(d_state_block_, h_state_pinned_, sizeof(GlimmerDeviceStateBlock),
                          hipMemcpyHostToDevice, h2d_stream_) != hipSuccess ||
@@ -354,8 +380,6 @@ class GlimmerHipBackend final : public runtime::IGlimmerBackend {
       }
     }
 #endif
-    // Track 10 F-19: commit published_adapter_epoch_ ONLY after H2D upload succeeds.
-    published_adapter_epoch_ = state_block_.adapter_epoch;
     ++trace_.h2d_state_uploads;
     return true;
   }
@@ -404,7 +428,8 @@ class GlimmerHipBackend final : public runtime::IGlimmerBackend {
   uint32_t seq_len_ = 0U;
   uint32_t adapter_epoch_ = 0U;
   uint32_t published_adapter_epoch_ = 0U;
-  uint32_t observed_stack_sig_ = 0U;
+  uint64_t observed_stack_sig_ = 0ULL;
+  bool has_observed_stack_sig_ = false;
   uint64_t slab_binding_epoch_ = 0ULL;
   std::vector<float> hook_features_;
 

@@ -863,7 +863,11 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         # the all-cards split engine: its run config carries --batch N (its lanes); "parallel" (the Terminal's --parallel, the app's Concurrent requests) sets N
         n = cfg.get("parallel")
         if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
-            args[args.index("--batch") + 1] = str(min(n, SPLIT_MAX_LANES))
+            idx = args.index("--batch")
+            if idx + 1 < len(args):
+                args[idx + 1] = str(min(n, SPLIT_MAX_LANES))
+            else:
+                args.append(str(min(n, SPLIT_MAX_LANES)))
         return []
     if cfg.get("arch") in ("inkling2_loop", "inkling2", "inkling2_loop_text"):
         # Inkling-2-Mini supports native 1..64 continuous batching (`--parallel 1|4|8|32|64`)!
@@ -930,7 +934,9 @@ def profile_shape(path: str) -> tuple[int, int] | None:
         return None
     if len(head) < 24 or head[:4] != b"STRP":
         return None
-    _, nl, ne, _, n = struct.unpack("<5I", head[4:])
+    ver, nl, ne, _, n = struct.unpack("<5I", head[4:])
+    if ver == 0 or nl == 0 or ne == 0 or n > nl * ne:
+        return None
     return (nl, ne) if size >= 24 + 4 * n else None
 
 
@@ -1745,7 +1751,8 @@ class MixServeLoraSession:
             except (AttributeError, OSError, ValueError):
                 fd = None
             if isinstance(fd, int) and fd >= 0:
-                eff_wait = max(0.1, float(timeout))
+                raw_wait = float(timeout)
+                eff_wait = max(0.1, raw_wait) if math.isfinite(raw_wait) else 0.1
                 if hasattr(select, "poll"):
                     poller = select.poll()
                     poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)

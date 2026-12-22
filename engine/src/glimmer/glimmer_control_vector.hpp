@@ -219,9 +219,15 @@ class ControlVectorRuntime {
       dir_f32_.assign(static_cast<std::size_t>(kNumLayers) * kHiddenSize, 0.0f);
     }
     const std::size_t base = static_cast<std::size_t>(layer_idx) * kHiddenSize;
+    std::vector<float> staged(kHiddenSize);
     for (uint32_t i = 0; i < kHiddenSize; ++i) {
-      dir_f32_[base + i] += weight * direction[i];
+      const float updated = dir_f32_[base + i] + weight * direction[i];
+      if (!std::isfinite(updated)) {
+        return false;
+      }
+      staged[i] = updated;
     }
+    std::copy(staged.begin(), staged.end(), dir_f32_.begin() + static_cast<std::ptrdiff_t>(base));
     layer_mask_ |= (1ULL << layer_idx);
     loaded_ = true;
     enabled_.store(true, std::memory_order_release);
@@ -274,10 +280,12 @@ class ControlVectorRuntime {
         dot += static_cast<double>(h_residual[i]) * dv;
         norm_sq += dv * dv;
       }
-      if (norm_sq > 1e-24 && std::isfinite(dot)) {
+      if (std::isfinite(norm_sq) && norm_sq > 1e-24 && std::isfinite(dot)) {
         const float coeff = static_cast<float>(static_cast<double>(scale) * (dot / norm_sq));
-        for (uint32_t i = 0; i < kHiddenSize; ++i) {
-          h_residual[i] = std::fma(-coeff, dir_f32_[base + i], h_residual[i]);
+        if (std::isfinite(coeff)) {
+          for (uint32_t i = 0; i < kHiddenSize; ++i) {
+            h_residual[i] = std::fma(-coeff, dir_f32_[base + i], h_residual[i]);
+          }
         }
       }
       return;
@@ -332,10 +340,12 @@ class ControlVectorRuntime {
         dot += static_cast<double>(h_residual[i]) * dv;
         norm_sq += dv * dv;
       }
-      if (norm_sq > 1e-24 && std::isfinite(dot)) {
+      if (std::isfinite(norm_sq) && norm_sq > 1e-24 && std::isfinite(dot)) {
         const float coeff = static_cast<float>(static_cast<double>(scale) * (dot / norm_sq));
-        for (uint32_t i = 0; i < kHiddenSize; ++i) {
-          h_residual[i] = std::fma(-coeff, dir_f32_[base + i], h_residual[i]);
+        if (std::isfinite(coeff)) {
+          for (uint32_t i = 0; i < kHiddenSize; ++i) {
+            h_residual[i] = std::fma(-coeff, dir_f32_[base + i], h_residual[i]);
+          }
         }
       }
     }
@@ -576,7 +586,12 @@ class ControlVectorRuntime {
           err = "non-finite value in control vector payload";
           return false;
         }
-        accum[dst_base + i] += weight * v;
+        const float next_val = accum[dst_base + i] + weight * v;
+        if (!std::isfinite(next_val)) {
+          err = "control vector accumulation overflow";
+          return false;
+        }
+        accum[dst_base + i] = next_val;
       }
       info.layer_mask |= (1ULL << pt.layer);
       ++info.layers_found;

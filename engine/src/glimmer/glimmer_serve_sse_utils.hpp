@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
+#include <limits>
 #include <locale>
 #include <sstream>
 #include <string>
@@ -129,7 +130,7 @@ inline bool is_json_ws(char c) noexcept {
 
 inline bool match_json_literal(
     std::string_view s, size_t pos, std::string_view lit) noexcept {
-  if (pos + lit.size() > s.size()) return false;
+  if (pos > s.size() || s.size() - pos < lit.size()) return false;
   if (s.compare(pos, lit.size(), lit) != 0) return false;
   const size_t end = pos + lit.size();
   return end == s.size() || is_json_ws(s[end]) ||
@@ -137,7 +138,7 @@ inline bool match_json_literal(
 }
 
 inline bool parse_hex4(std::string_view src, size_t& pos, uint32_t& out) noexcept {
-  if (pos + 4U > src.size()) return false;
+  if (pos > src.size() || src.size() - pos < 4U) return false;
   uint32_t val = 0U;
   for (int k = 0; k < 4; ++k) {
     const char h = src[pos++];
@@ -194,10 +195,10 @@ inline bool parse_json_string(std::string_view src, size_t& pos, std::string& ou
           break;
         }
         default:
-          out.push_back(e);
-          break;
+          return false;
       }
     } else {
+      if (static_cast<unsigned char>(c) < 0x20U) return false;
       out.push_back(c);
     }
   }
@@ -232,7 +233,7 @@ inline size_t find_top_level_key(std::string_view json, std::string_view key) {
       ++i;
       while (i < json.size()) {
         if (json[i] == '\\') {
-          i += 2U;
+          i = (i + 1U < json.size()) ? (i + 2U) : json.size();
           continue;
         }
         if (json[i] == '"') {
@@ -278,11 +279,15 @@ inline bool parse_openai_stop_sequences(std::string_view json_body, StopSequence
 
   if (json_body[p] == '[') {
     ++p;
+    constexpr size_t kMaxStopArrayElements = 64U;
+    size_t elem_count = 0U;
     while (p < json_body.size()) {
       while (p < json_body.size() && is_json_ws(json_body[p])) ++p;
       if (p >= json_body.size()) return false;
       if (json_body[p] == ']') return true;
+      if (elem_count >= kMaxStopArrayElements) return false;
       if (json_body[p] != '"') return false;
+      ++elem_count;
       std::string s;
       if (!parse_json_string(json_body, p, s)) return false;
       if (!s.empty() &&
@@ -497,6 +502,15 @@ inline std::string format_usage_json(const StreamMetrics& m) {
       << ",\"total_tokens\":" << m.total_tokens()
       << ",\"prompt_tokens_details\":{\"cached_tokens\":" << m.cached_tokens << "}}";
   return oss.str();
+}
+
+// Wave s11p51 (RedStrata 21ce403b): SSE prefill keepalive comment frame & interval clamp.
+[[nodiscard]] inline constexpr std::string_view format_sse_keepalive() noexcept {
+  return ": keepalive\n\n";
+}
+
+[[nodiscard]] inline constexpr uint64_t clamp_keepalive_interval_ms(uint64_t raw_ms) noexcept {
+  return (raw_ms == 0ULL) ? 1ULL : raw_ms;
 }
 
 inline std::string format_sse_delta_chunk(

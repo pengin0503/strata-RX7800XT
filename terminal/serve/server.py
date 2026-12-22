@@ -48,6 +48,7 @@ import random
 import re
 import select
 import socket
+import struct
 import shutil
 import subprocess
 import sys
@@ -330,6 +331,33 @@ from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
 from serve import image_source as image_source_api  # noqa: E402
+
+
+# Opt-in "reasoning_soft_landing": true (#7148).
+REASONING_LANDING_NOTE = ("\n\nI have about {left} tokens of thinking left: time to finish my plan and get ready to "
+                          "answer.\n\n")
+LANDING_MIN_BUDGET = 256
+LANDING_NOTE_SHARE, LANDING_NOTE_MIN, LANDING_NOTE_MAX = 0.15, 128, 2048
+LANDING_GRACE_SHARE, LANDING_GRACE_MIN, LANDING_GRACE_MAX = 0.05, 32, 512
+LANDING_ENDS = ".!?"
+
+
+def landing_sentence_end(text):
+    """True when the text written so far ends a sentence: its last visible character is . ! or ? (a line break alone,
+    as after a heading such as "Vehicles:", does not count; nor does a digit's point, as in "3.")."""
+    s = text.rstrip()
+    return bool(s) and s[-1] in LANDING_ENDS and not (s[-1] == "." and len(s) > 1 and s[-2].isdigit())
+
+
+def soft_landing_plan(budget, max_new):
+    """(note_at, grace) for a thinking budget, or None below LANDING_MIN_BUDGET."""
+    if not budget or budget < LANDING_MIN_BUDGET:
+        return None
+    note = min(LANDING_NOTE_MAX, max(LANDING_NOTE_MIN, int(budget * LANDING_NOTE_SHARE)))
+    grace = min(LANDING_GRACE_MAX, max(LANDING_GRACE_MIN, int(budget * LANDING_GRACE_SHARE)))
+    if max_new and max_new > 0:
+        grace = min(grace, max(0, (max_new - budget) // 4))
+    return budget - note, grace
 try:
     from strata_control.atomic import replace as _atomic_replace  # noqa: E402
 except ImportError:
@@ -1064,7 +1092,10 @@ class StrataEngine:
         except OSError:                                  # nothing started: the narrator stops, the log handle goes back
             loading.set()
             if log:
-                self.log.close()
+                try:
+                    self.log.close()
+                except OSError:
+                    pass
             raise
         proc = self.proc                                 # THIS start's process: a close() from another thread may set self.proc to None meanwhile (#4792)
         oomd_pacer.start(proc, loading, args=args)                # Linux desktop: keeps systemd-oomd from ending the load (serve/oomd_pacer.py); not on other systems
@@ -1560,10 +1591,11 @@ class StrataEngine:
                     self.__init__(*self.spawn)
                     break
                 except RuntimeError:
-                    try:
-                        self.proc.wait(timeout=60)
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
+                    if self.proc is not None:
+                        try:
+                            self.proc.wait(timeout=60)
+                        except (subprocess.TimeoutExpired, OSError):
+                            pass
                     if i == tries - 1:
                         raise
                     print(f"[strata] the engine did not start (try {i + 1} of {tries}); again in "
@@ -1715,7 +1747,7 @@ class StrataEngine:
             else:
                 append(" penalty_last_n=64")
         seed = sampling.get("seed")
-        if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
+        if isinstance(seed, int) and not isinstance(seed, bool) and 0 < seed <= (1 << 63) - 1:
             append(f" seed={seed}")
         elif seed is None and t_pos:
             append(f" seed={_SYS_RANDOM.randrange(1, 2**31)}")
@@ -3627,6 +3659,9 @@ class Vision:
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
         self.max_tokens = self.token_limit(cfg)
         self.elastic = cfg.get("elastic") is True
+        # A resident CPU reader has its own serialized encoder process and never changes GPU memory.
+        # GPU and elastic readers must still take the engine turn before encoding or changing residency.
+        self.requires_engine_turn = bool(cfg.get("gpu")) or self.elastic
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
         if not lazy and not self.elastic:
@@ -3877,14 +3912,18 @@ class Vision:
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.cpu_note = None
 
-    def all_cached(self, sources: list) -> bool:
-        """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run."""
+    def all_cached(self, sources: list, *, strict: bool = False) -> bool:
+        """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run.
+        `strict` checks every picture and reports an unreadable one instead of treating it as uncached, so an elastic reader is not started for it."""
         try:
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                           for src in sources)
+                hits = (hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
+                        for src in sources)
+                return all(list(hits)) if strict else all(hits)
         except (ValueError, OSError):
+            if strict:
+                raise
             return False                                # encode() says what is wrong with it
 
     @staticmethod
@@ -3918,11 +3957,12 @@ class Vision:
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
-        proc, self.proc = self.proc, None
-        if proc is not None:
-            self._reap_proc(proc)
-        self.stopped = True
-        self._start()
+        with self.lock:
+            proc, self.proc = self.proc, None
+            if proc is not None:
+                self._reap_proc(proc)
+            self.stopped = True
+            self._start()
 
     @staticmethod
     def _validate_public_http_url(url: str) -> tuple[str, int, list[str]]:
@@ -4141,9 +4181,63 @@ class Vision:
         return data
 
     @staticmethod
+    def _jpeg_exif_rotated_fast(data: bytes) -> bool | None:
+        """Pure-byte JPEG APP1 EXIF Orientation check.
+        Returns True (rotated), False (plain or Orientation 0/1), or None (fallback to Pillow)."""
+        n = len(data)
+        if n < 4 or data[:2] != b"\xff\xd8":
+            return None
+        pos = 2
+        while pos < n:
+            if data[pos] != 0xFF:
+                return None
+            while pos < n and data[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                return None
+            marker = data[pos]
+            pos += 1
+            if marker in (0xDA, 0xD9):  # SOS / EOI: no EXIF before image scan
+                return False
+            if marker in (0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8):
+                continue
+            if pos + 2 > n:
+                return None
+            seg_len = struct.unpack_from(">H", data, pos)[0]
+            if seg_len < 2 or pos + seg_len > n:
+                return None
+            if marker == 0xE1 and data[pos + 2:pos + 8] == b"Exif\x00\x00":
+                tiff = pos + 8
+                if tiff + 8 > pos + seg_len:
+                    return None
+                endian = "<" if data[tiff:tiff + 2] == b"II" else (">" if data[tiff:tiff + 2] == b"MM" else None)
+                if endian is None or struct.unpack_from(endian + "H", data, tiff + 2)[0] != 42:
+                    return None
+                ifd = tiff + struct.unpack_from(endian + "I", data, tiff + 4)[0]
+                if ifd + 2 > pos + seg_len:
+                    return None
+                count = struct.unpack_from(endian + "H", data, ifd)[0]
+                for i in range(count):
+                    ent = ifd + 2 + i * 12
+                    if ent + 12 > pos + seg_len:
+                        return None
+                    tag, typ, cnt = struct.unpack_from(endian + "HHI", data, ent)
+                    if tag == 0x0112:
+                        if typ != 3 or cnt != 1:
+                            return None
+                        orient = struct.unpack_from(endian + "H", data, ent + 8)[0]
+                        return orient not in (0, 1)
+                return False
+            pos += seg_len
+        return False
+
+    @staticmethod
     def _exif_rotated(data: bytes) -> bool:
         """A JPEG whose EXIF Orientation says it is stored turned (phones do this for portrait photos): the decoder
         (stb_image) ignores the tag.  False without Pillow, or when the tag is missing, 1 or unreadable (#1229)."""
+        fast = Vision._jpeg_exif_rotated_fast(data)
+        if fast is not None:
+            return fast
         try:
             import io
             from PIL import Image
@@ -4164,6 +4258,8 @@ class Vision:
             import io
             from PIL import Image
         except ImportError:
+            if jpeg and not force:
+                return data
             raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
@@ -4251,7 +4347,16 @@ class Vision:
             if not line.startswith("OK"):
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
-            self.cache[key] = (out, int(line.split()[1]))
+            parts = line.split()
+            if len(parts) < 2:
+                raise ValueError("the image could not be read: invalid encoder response")
+            try:
+                n_img_toks = int(parts[1])
+            except ValueError:
+                raise ValueError("the image could not be read: invalid encoder response") from None
+            if n_img_toks < 0:
+                raise ValueError("the image could not be read: invalid encoder response")
+            self.cache[key] = (out, n_img_toks)
             self.warn_if_over_limit(self.cache[key][1])
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
@@ -4272,41 +4377,43 @@ class Vision:
                   "tokens' from the reader's log with the report", flush=True)
 
     def close(self):
-        proc, self.proc = self.proc, None
-        if proc is None:
-            self.stopped = True
-            return
-        try:
-            proc.stdin.write("QUIT\n")
-            proc.stdin.flush()
-            proc.wait(timeout=10)
-        except Exception:
+        with self.lock:
+            proc, self.proc = self.proc, None
+            if proc is None:
+                self.stopped = True
+                return
             try:
-                proc.terminate()
-                proc.wait(timeout=3)
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+                proc.wait(timeout=10)
             except Exception:
                 try:
-                    proc.kill()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=10)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-        lifeline.release(proc)
-        for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except (OSError, ValueError):
-                    pass
-        self.stopped = True
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=10)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+            lifeline.release(proc)
+            for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except (OSError, ValueError):
+                        pass
+            self.stopped = True
 
     def shutdown(self):
         """#914: close() for good: the server ends, so the encoder's directory (one ~10 MB .sve per image, on a tmpfs
         /tmp that is RAM) goes with it instead of piling up with every start.  unload() keeps it for the restart."""
-        self.close()
-        shutil.rmtree(self.dir, ignore_errors=True)
+        with self.lock:
+            self.close()
+            shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
@@ -4525,12 +4632,37 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = [arg for arg in args if arg != "--prompt-cache-spread"]
         if announce:
             print("[strata] This engine does not support spreading prompt cache checkpoints, so it uses its usual checkpoint policy.", flush=True)
+    args = _rx7800xt_linux_conversation_cache_args(cfg, args, exe or cfg.get("exe"), announce)
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
     args = conversation_cache_budget_args(args, exe or cfg.get("exe"), announce)
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
 
 CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
+
+
+def _rx7800xt_linux_conversation_cache_args(
+    cfg: dict, args: list[str], exe: str | None = None, announce: bool = True
+) -> list[str]:
+    """Wave s11p51 (RedStrata#1): default --conversation-cache-mib 0 on Linux RX 7800 XT
+    to eliminate 227-293 MB snapshot-driven TTM stalls unless the user sets a budget explicitly."""
+    if not _is_rx7800xt_linux_hip_active(cfg):
+        return args
+    if os.environ.get("STRATA_RX7800XT_AUTO_OPT") == "0" or os.environ.get("STRATA_DEFAULTS") == "026":
+        return args
+    if (cfg.get("env") or {}).get("STRATA_RX7800XT_AUTO_OPT") == "0":
+        return args
+    if any(a == "--conversation-cache-mib" or a.startswith("--conversation-cache-mib=") for a in args):
+        return args
+    if not exe or engine_has_text(exe, b"--conversation-cache-mib") is not True:
+        return args
+    if announce:
+        print(
+            "[strata] RX 7800 XT (Linux): defaulting --conversation-cache-mib 0 to avoid TTM stalls "
+            "(pass --conversation-cache-mib N explicitly to re-enable)",
+            flush=True,
+        )
+    return [*args, "--conversation-cache-mib", "0"]
 
 
 def conversation_cache_min_tokens_args(args: list[str], exe: str | None = None) -> list[str]:
@@ -4872,7 +5004,7 @@ def _apply_rx7800xt_linux_opt_env(env: dict, cfg: dict) -> None:
             if 0 < value <= 1048576:
                 caps.append(value)
     cap = str(min(caps, default=_RX7800XT_DISPLAY_CAP_MIB))
-    env["STRATA_VRAM_CAP_MIB"] = env["STRATA_HIP_SAFE_CAP_MIB"] = cap
+    env["STRATA_VRAM_CAP_MIB"] = env["STRATA_HIP_SAFE_CAP_MIB"] = env["STRATA_SAFE_HIP_CAP_MIB"] = cap
     for k, v in _RX7800XT_LINUX_OPT_DEFAULTS:
         env.setdefault(k, v)
     table_mode = str(env.get("STRATA_HIPBLASLT_TABLE") or "").strip().lower()
@@ -4944,7 +5076,7 @@ def child_env(cfg: dict, *, offline: bool = False, mixed_replica: bool = False) 
         rocm_dirs = [d for d in (os.path.join(rocm_root, "lib"), os.path.join(rocm_root, "lib64")) if os.path.isdir(d)]
         if rocm_dirs:
             existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
-            env["LD_LIBRARY_PATH"] = os.pathsep.join(existing + [d for d in rocm_dirs if d not in existing])
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(rocm_dirs + [p for p in existing if p not in rocm_dirs])
     if cfg.get("backend") == "hip":
         hip_env_guard(env, cfg)
         note = sh_stream_warning(env, cfg)
@@ -4955,6 +5087,17 @@ def child_env(cfg: dict, *, offline: bool = False, mixed_replica: bool = False) 
             env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in auto)
     if _is_rx7800xt_linux_hip_active(cfg):
         _apply_rx7800xt_linux_opt_env(env, cfg)
+    # Wave s11p59: propagate GSQ-RCO preflight recommendations only when explicitly opted in.
+    if cfg.get("gsq_rco_opt_in") is True:
+        from strata_control import gguf_preflight
+        rec = gguf_preflight.recommend_gsq_rco_runtime_env(
+            cfg.get("tensor_qtypes") or (),
+            cfg.get("token_embd_qtype"),
+            vram_gib=cfg.get("vram_gib", 16.0),
+            opt_in=True,
+        )
+        for k, v in rec["effective_env"].items():
+            env.setdefault(k, v)
     return env
 
 
@@ -5084,6 +5227,8 @@ class Service:
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
+        # v0.2.37 #10018: the thinking of the latest replies, by their answer's text, each beside the end of the prompt it answered
+        self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -5101,6 +5246,8 @@ class Service:
         self.inkling_cfg = {}                         # the run config (its inkling_image_max_mp and --vision-reader), for the cap that follows the engine's reader
         self.inkling_image_max_px = 0                # #7043: pictures for Inkling's CPU reader are scaled down to this many pixels (0: no cap; set at start-up from the config)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
+        self.think_eos_ban = False                    # #10013/#5839/#9245 (opt-in): reactively ban stop tokens for one step on mid-thinking EOS
+        self.reasoning_soft_landing = False           # #7148 (opt-in): a note before the budget, the wrap-up at a sentence's end
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -5289,6 +5436,24 @@ class Service:
     @has_mtp.setter
     def has_mtp(self, val: bool | None) -> None:
         self._has_mtp = val
+
+    def _think_ban_ids(self) -> tuple[int, ...]:
+        """#10013/#5839/#9245: end-token ids banned during thinking passes when think_eos_ban is on, or () if unsupported."""
+        if not self.think_eos_ban or self.hy4 or self.inkling:
+            return ()
+        info = getattr(self.engine, "info", None)
+        if not isinstance(info, dict) or info.get("logit_bias") != 1:
+            return ()
+        if getattr(self.engine, "split_engine", False):
+            return ()
+        te = self.tok.encode(self.think_end, parse_special=True)
+        think_end_id = te[0] if len(te) == 1 else None
+        tokens = getattr(self.tok, "tokens", None)
+        vocab = len(tokens) if isinstance(tokens, (list, tuple)) and len(tokens) else None
+        return tuple(sorted(
+            i for i in self.stop_ids
+            if isinstance(i, int) and i >= 0 and i != think_end_id and (vocab is None or i < vocab)
+        ))
 
     def admission_limit(self) -> int | None:
         if self.max_queue is None:
@@ -6153,6 +6318,10 @@ class Service:
         req = dict(req)
         if "max_tokens" in s and not req.get("max_tokens") and not req.get("max_completion_tokens"):
             req["max_tokens"] = s["max_tokens"]
+        if "preserve_thinking" in s and req.get("preserve_thinking") is None:
+            ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
+            if api != "openai" or "preserve_thinking" not in ctk:
+                req["preserve_thinking"] = s["preserve_thinking"]
         if effort:
             if api == "openai":
                 ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
@@ -6528,6 +6697,63 @@ class Service:
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
 
+    @staticmethod
+    def _fetch_images(images, fetched, cancel):
+        """An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
+        for as long as urlopen waited.  `fetched`: URLs already downloaded."""
+        def fetch(src):
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            if src.lower().startswith(("http://", "https://")):
+                return fetched[src] if fetched is not None and src in fetched else Vision.download(src)
+            return src
+        return [fetch(src) for src in images]
+
+    def expand_image_tokens(self, images, ids, cancel=None, fetched=None, count_only=False):
+        """-> (ids, encoded).  The rendered prompt's ids with each image placeholder replaced by the run of image
+        tokens its picture takes - shared by `prepare()` and POST /tokenize so both count the same prompt."""
+        if self.offline and any(src.lower().startswith(("http://", "https://")) for src in images):
+            raise ValueError("offline mode cannot download an image URL; send a data: image instead")
+        if self.vision is None:
+            raise ValueError("this server was started without the vision encoder (run setup again and choose "
+                             "'vision'), so it cannot read images")
+        images = self._fetch_images(images, fetched, cancel)
+        pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+        start = self.tok.encode(VISION_START, parse_special=True)[0]
+        encoded = None
+        if count_only and not getattr(self.vision, "requires_engine_turn", True):
+            lock = getattr(self.vision, "lock", None)
+            cached = getattr(self.vision, "all_cached", None)
+            if lock is not None and cached is not None:
+                with lock:
+                    if cached(images):
+                        encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                   else [self.vision.encode(src) for src in images])
+        if encoded is None:
+            with self._turn(cancel), (self.vision.batch() if hasattr(self.vision, "batch") else contextlib.nullcontext()):
+                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images, strict=True)):
+                    self._vision_up()
+                try:
+                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                               else [self.vision.encode(src) for src in images])
+                finally:
+                    self.last_image_at = time.time()
+        literal = self.tok.encode(IMAGE_PAD, parse_special=False)
+        out, k = [], 0
+        for j, t in enumerate(ids):
+            if t == pad and j > 0 and ids[j - 1] == start:
+                if k == len(encoded):
+                    raise ValueError("the prompt and its images do not match")
+                out += [pad] * encoded[k][1]
+                k += 1
+            elif t == pad:
+                out += literal
+            else:
+                out.append(t)
+        if k != len(encoded):
+            raise ValueError("the prompt and its images do not match")
+        return out, encoded
+
     def count_prompt_tokens(self, messages, tools, kwargs) -> int:
         """Token count of the prompt encode_prompt() would return, without building its id list."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
@@ -6588,7 +6814,8 @@ class Service:
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                                self._vision_up()         # an elastic encoder is not running until a picture needs it
+                                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src], strict=True)):
+                                    self._vision_up()     # an elastic encoder is not running until a picture needs it
                                 self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
@@ -6635,6 +6862,8 @@ class Service:
                     else:
                         part["source"] = str(image)
         fetched = self._note_unreadable_tool_images(messages, cancel)
+        if kwargs.get("preserve_thinking") is not False:
+            self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
@@ -6716,7 +6945,7 @@ class Service:
         with (self._turn(cancel) if images else contextlib.nullcontext()), \
                 (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
             if images:
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images, strict=True)):
                     self._vision_up()
                 try:
                     encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
@@ -6973,6 +7202,75 @@ class Service:
                   f"{el:.0f} s", flush=True)
         return now
 
+    @staticmethod
+    def _answer_key(content, calls=()) -> str:
+        if isinstance(content, list):
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+        text = content.strip() if isinstance(content, str) else ""
+        norm = []
+        for c in calls or ():
+            if hasattr(c, "name") and hasattr(c, "arguments"):
+                name, args = c.name, c.arguments
+            elif isinstance(c, dict):
+                f = c.get("function") if isinstance(c.get("function"), dict) else c
+                name, args = f.get("name"), f.get("arguments")
+            else:
+                continue
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    pass
+            norm.append([name, args])
+        return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
+
+    def _remember_reasoning(self, ids, thinking, content, calls, reasoning):
+        key = self._answer_key(content, calls)
+        if key and not reasoning and thinking:
+            print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
+        if not key or not reasoning:
+            return
+        written = self.recent_reasoning.setdefault(key, [])
+        written.append((self.tok.decode(ids[-160:]), reasoning))
+        del written[:-32]
+        self.recent_reasoning.move_to_end(key)
+        while len(self.recent_reasoning) > 4096:
+            self.recent_reasoning.popitem(last=False)
+
+    def _restore_reasoning(self, messages, log=True):
+        if not self.recent_reasoning:
+            return
+        for i, m in enumerate(messages):
+            if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
+                continue
+            key = self._answer_key(m.get("content"), m.get("tool_calls"))
+            r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
+            if r:
+                m["reasoning_content"] = r
+                self.recent_reasoning.move_to_end(key)
+            elif log and key and m is messages[-2 if len(messages) > 1 else -1]:
+                best = max(self.recent_reasoning, key=lambda k: len(os.path.commonprefix([k, key])))
+                n = len(os.path.commonprefix([best, key]))
+                print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) matches none of the "
+                      f"last {len(self.recent_reasoning)}; nearest ({len(best)} chars) differs at char {n}: "
+                      f"sent {key[n:n + 40]!r}, written {best[n:n + 40]!r}", flush=True)
+
+    @staticmethod
+    def _reasoning_for(written, before):
+        if not written or before is None:
+            return None
+        text = before.get("content")
+        if isinstance(text, list):
+            text = "".join(p.get("text", "") for p in text if isinstance(p, dict) and p.get("type") == "text")
+        tail = text.strip()[-48:] if isinstance(text, str) else ""
+        if not tail:
+            return None
+        for ctx, r in reversed(written):
+            at = ctx.rfind(tail)
+            if at >= 0 and len(ctx) - at - len(tail) <= 80:
+                return r
+        return None
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
@@ -6990,7 +7288,15 @@ class Service:
                 gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+            reasoning, content, calls = [], [], []
+            for item in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred):
+                if item[0] == "event" and item[1].kind in ("reasoning", "content"):
+                    (reasoning if item[1].kind == "reasoning" else content).append(item[1].text or "")
+                elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
+                    calls.append(item[1].call)
+                elif item[0] == "done":
+                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip())
+                yield item
         finally:
             if counted:
                 gate.release(getattr(cancel, "_strata_key", None))
@@ -7046,6 +7352,8 @@ class Service:
                     print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                           f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
+        landing = soft_landing_plan(budget, max_new) if (thinking and self.reasoning_soft_landing) else None
+        noted = False                                   # #7148: the landing note was written
         # This request's transcript and declared tool schemas do not change
         # across generation passes; take a single snapshot for classification
         # and for a parser rebuilt after a markup retry.
@@ -7106,6 +7414,7 @@ class Service:
         if force and not thinking:                      # the parser reads it as if the model had written it
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
+        ltail = ""                                      # the last characters written (reasoning_soft_landing)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
@@ -7254,16 +7563,22 @@ class Service:
                             and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
                         te = self.tok.encode(THINK_END, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
+                    ban_ids = self._think_ban_ids()
+                    think_eos_retries = 0           # #10013/#5839/#9245: reactive 1-token banned steps used in this request
+                    ban_next_one = False            # next pass runs 1 token with stop_ids banned, then resumes unbiased
                     for ev in opening:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
-                        held = hold_end is not None and budget is not None
+                        was_banned_step = ban_next_one
+                        ban_next_one = False
+                        held = hold_end is not None and budget is not None and not was_banned_step
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
-                            pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
+                            pass_sampling[HOLD_KEY] = (max(1, int(budget) + (landing[1] if landing else 0) - thought),
+                                                       int(hold_end))   # (soft landing: the grace's end)
                         elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
@@ -7273,18 +7588,25 @@ class Service:
                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
                             # (STRATA_INKLING_PROMPT_CKPT=0: no pass saves one: for an exactness A/B against an engine that has none)
                             pass_sampling = {**(pass_sampling or {}), KEEP_CKPT_KEY: True}
+                        if was_banned_step:
+                            merged_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"))
+                            for tid in ban_ids:
+                                merged_bias[tid] = -100.0
+                            pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
                         pass_n += 1
+                        pass_max = 1 if was_banned_step else (max_new - n)
                         if emb and self.inkling:
                             self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
-                        gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
-                            else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
+                        gen = self.engine.generate(prompt, pass_max, pass_sampling, cancel, embeddings=emb) if emb \
+                            else self.engine.generate(prompt, pass_max, pass_sampling, cancel)
                         recover_prompt = None
                         # Only a possible continuation needs this pass's generated
                         # IDs. Loop recovery and diagnostics use raw_ids separately.
                         can_continue = (held or budget or force or hold.armed or self.inkling or
-                                        (thinking and self.reasoning_close_retry))
+                                        (thinking and (self.reasoning_close_retry or bool(ban_ids))))
                         seg = [] if can_continue else None
                         wrap, leaving = False, False
+                        note = False                    # #7148: the landing note is due (reasoning_soft_landing)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -7350,6 +7672,8 @@ class Service:
                                 piece = detok_push(t)
                                 if force:
                                     tail = (tail + piece)[-2:]
+                                if landing is not None:
+                                    ltail = (ltail + piece)[-16:]
                                 raw_evs = parser_feed(piece, is_special=(t in inkling_special_ids)) if inkling_special_ids is not None else parser_feed(piece)
                                 evs = filter_evs(raw_evs) if filter_evs is not None else raw_evs
                                 stream_clock_token(evs, piece, parser)
@@ -7392,9 +7716,20 @@ class Service:
                                 if budget and (parser.state == "reasoning" or (has_reasoning_now and bool(parser.reasoning_now))):
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
-                                    if thought >= budget and parser.clean and not detok_pending():
-                                        wrap = True
-                                        break
+                                    if parser.clean and not detok_pending():
+                                        if landing is None:
+                                            if thought >= budget:
+                                                wrap = True
+                                                break
+                                        else:
+                                            # soft landing: at the end of a sentence, or once the grace is spent
+                                            ended = landing_sentence_end(ltail)
+                                            if thought >= budget and (ended or thought >= budget + landing[1]):
+                                                wrap = True
+                                                break
+                                            if not noted and thought >= landing[0] and ended:
+                                                note = True
+                                                break
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
@@ -7499,6 +7834,31 @@ class Service:
                                 prompt = prompt + seg
                                 finish = "length"
                                 continue
+                        if (was_banned_step and seg and finish != "stop" and not (wrap or opens) and not cancel.is_set()
+                                and not repeated and not looped and (stops is None or stops.hit is None) and n < max_new):
+                            # #10013/#5839/#9245: the 1-token banned step cleared the EOS position; resume unbiased
+                            if parser.state not in _REASONING_STATES:
+                                budget = st["thinking_budget"] = None
+                            prompt = prompt + seg
+                            finish = "length"
+                            continue
+                        if (ban_ids and thinking and finish == "stop" and not was_banned_step
+                                and think_eos_retries < 16 and not answered and not wrap and not opens
+                                and not repeated and not looped and parser.state == "reasoning"
+                                and not getattr(parser, "pending", None)
+                                and parser.buf != THINK_END         # #537: not after a held </think>, the end
+                                and (stops is None or stops.hit is None) and not cancel.is_set() and n < max_new):
+                            # #10013/#5839/#9245: stop token sampled mid-thinking with no pending tool call; step 1 token
+                            # with stop_ids banned so the model writes ordinary text instead of ending the turn
+                            think_eos_retries += 1
+                            if raw_ids is not None and raw_ids and raw_ids[-1] in self.stop_ids:
+                                raw_ids.pop()
+                            print(f"[strata] end token inside thinking ({think_eos_retries}/16): stepping one token "
+                                  "with stop tokens banned (think_eos_ban)", flush=True)
+                            ban_next_one = True
+                            prompt = prompt + seg
+                            finish = "length"
+                            continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
@@ -7589,6 +7949,29 @@ class Service:
                                     finish = "length"
                                     continue
                             break
+                        if note and not cancel.is_set():
+                            # #7148 reasoning_soft_landing: tell the model how much thinking is left, inside its thinking
+                            noted = True
+                            extra = self.tok.encode(REASONING_LANDING_NOTE.format(left=max(0, budget - thought)),
+                                                    parse_special=True)
+                            if max_new - n - len(extra) >= 1:
+                                print(f"[strata] thinking budget nearly reached ({thought} of {budget} tokens): "
+                                      "landing note written (reasoning_soft_landing)", flush=True)
+                                for t in extra:
+                                    n += 1
+                                    if raw_ids is not None:
+                                        raw_ids.append(t)
+                                    thinking_n += (parser.state in _REASONING_STATES or (has_reasoning_now and bool(parser.reasoning_now)))
+                                    evs = cut(parser.feed(detok.push(t)))
+                                    self._note(n, evs, st, rate)
+                                    for ev in evs:
+                                        yield "event", ev
+                                thought += len(extra)
+                                tail, ltail = "\n\n", ""
+                                prompt = prompt + seg + extra
+                                continue
+                            prompt = prompt + seg       # no room for the note: go on without it
+                            continue
                         if not (wrap or opens) or cancel.is_set():
                             break
                         # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a
@@ -7621,7 +8004,10 @@ class Service:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
-                                  + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
+                                  + (" (a thinking turn the model opened again: the answer is opened too)" if opener else "")
+                                  + ((" at the end of a sentence" if landing_sentence_end(ltail) else
+                                      ": no sentence ended within the grace") + " (reasoning_soft_landing)"
+                                     if landing else ""),
                                   flush=True)
                         for t in extra:
                             n += 1
@@ -9376,6 +9762,10 @@ def make_handler(svc: Service):
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
                     self._count_tokens(req)
+                elif path in ("/tokenize", "/v1/tokenize"):
+                    self._tokenize(req)
+                elif path in ("/detokenize", "/v1/detokenize"):
+                    self._detokenize(req)
                 elif path == "/v1/images/generations":
                     self._images(req)
                 else:
@@ -10136,6 +10526,67 @@ def make_handler(svc: Service):
                                           emit_intermediate=bool(req.get("stream")) or self.record is not None)
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req, force
+
+        def _tokenize(self, req):
+            """POST /tokenize: the prompt this server would read, rendered and tokenized - the model does not run.
+            vLLM's /tokenize shape plus llama.cpp's 'content' alias and 'parse_special' (default true)."""
+            if "content" in req:                        # llama.cpp's name for the plain text
+                if "prompt" in req or "messages" in req:
+                    raise ValueError("send a 'prompt' (or llama.cpp's 'content') or a chat 'messages' conversation - "
+                                     "one of them")
+                req = {**req, "prompt": req["content"]}
+            if bool("prompt" in req) == bool("messages" in req):
+                raise ValueError("send a 'prompt' (a plain text) or a chat 'messages' conversation - not both, not neither")
+            if req.get("continue_final_message"):
+                raise ValueError("continue_final_message is not supported")
+            if "prompt" in req:
+                prompt = req["prompt"]
+                if not isinstance(prompt, str):
+                    raise ValueError("prompt: a text")
+                parse_special = req.get("parse_special", True)
+                if not isinstance(parse_special, bool):
+                    raise ValueError("parse_special: true or false")
+                ids = svc.tok.encode(prompt, parse_special=parse_special)
+            else:
+                req = svc.with_shared(req, "openai")
+                messages, tools, kw = openai_to_messages(req, qwen4_effort=svc.qwen4_effort)
+                require_messages(messages)
+                if req.get("strata_mcp") is True and svc.mcp is not None:
+                    raise ValueError("strata_mcp is not counted: the MCP tools a chat request adds are not part of this "
+                                     "count; send the request without it")
+                if tool_choice_of(req.get("tool_choice"))[0] == "none":
+                    tools = None
+                force = svc.force_text(forced_call(req.get("tool_choice"), tools))
+                messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
+                if validator is not None and req.get("strata_mcp"):
+                    raise ValueError("structured response_format with MCP is not supported")
+                kw["add_generation_prompt"] = bool(req.get("add_generation_prompt", True))
+                ids = svc.encode_prompt(messages, tools, kw, store=False)
+                if force and kw.get("enable_thinking", True) is False:
+                    ids = ids + svc.tok.encode(force, parse_special=True)
+                images = images_of(messages)
+                if images:
+                    ids, _ = svc.expand_image_tokens(images, ids, count_only=True)
+            self._json(200, {"count": len(ids), "tokens": ids,
+                             "max_model_len": svc.reported_ctx(), "token_strs": None})
+
+        def _detokenize(self, req):
+            """POST /detokenize: token ids back to their text - the model does not run.  llama.cpp's and vLLM's shape:
+            'tokens' in; the text out as 'content' (llama.cpp) and 'prompt' (vLLM)."""
+            ids = req.get("tokens")
+            if not isinstance(ids, list) or not all(type(t) is int and t >= 0 for t in ids):
+                raise ValueError("tokens: a list of token ids")
+            n_vocab = len(getattr(svc.tok, "tokens", ())) or None
+            bad = [t for t in ids if (n_vocab and t >= n_vocab) or t > (1 << 31) - 1]
+            if bad:
+                if n_vocab:
+                    raise ValueError(f"tokens: {bad[0]} is outside the vocabulary (0..{n_vocab - 1})")
+                raise ValueError(f"tokens: {bad[0]} is out of range")
+            try:
+                text = svc.tok.decode(ids)
+            except (IndexError, ValueError) as e:
+                raise ValueError(f"tokens: an id this tokenizer does not have ({e})") from None
+            self._json(200, {"content": text, "prompt": text})
 
         def _count_tokens(self, req):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
@@ -11337,6 +11788,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config \"inkling_budget_cap\" must be true or false, not {cfg['inkling_budget_cap']!r}")
         svc.inkling_budget_cap = cfg["inkling_budget_cap"]
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    if cfg.get("think_eos_ban") is not None and not isinstance(cfg["think_eos_ban"], bool):
+        raise SystemExit(f"[strata] config \"think_eos_ban\" must be true or false, not {cfg['think_eos_ban']!r}")
+    svc.think_eos_ban = cfg.get("think_eos_ban") is True                    # #10013/#5839/#9245: opt-in, off by default
+    svc.reasoning_soft_landing = cfg.get("reasoning_soft_landing") is True  # #7148: opt-in, off by default
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)

@@ -329,11 +329,17 @@ inline void gdn_conv_l2_h16_vec4_host(
 #if defined(__HIPCC__) && defined(__linux__)
 
 __device__ __forceinline__ float dev_sigm(float x) {
-    return 1.0f / (1.0f + __expf(-x));
+    if (!isfinite(x)) return (x > 0.0f) ? 1.0f : 0.0f;
+    if (x < -88.0f) return 0.0f;
+    if (x > 88.0f) return 1.0f;
+    return 1.0f / (1.0f + exp2f(-x * 1.4426950408889634f));
 }
 
 __device__ __forceinline__ float dev_silu(float x) {
-    return x / (1.0f + __expf(-x));
+    if (!isfinite(x)) return (x > 0.0f) ? x : 0.0f;
+    if (x < -88.0f) return 0.0f;
+    if (x > 88.0f) return x;
+    return x / (1.0f + exp2f(-x * 1.4426950408889634f));
 }
 
 __device__ __forceinline__ uint4 dev_nt_load_u4(const uint4* ptr) {

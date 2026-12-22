@@ -52,6 +52,7 @@ struct Options {
     std::vector<Shape> shapes;
     std::vector<int> tokens{4096, 8192};
     std::string shapes_file, tuning_out;
+    int format_version = 1;
     bool explicit_shapes = false;
 };
 struct Err { double rel_l2, max_abs; bool finite; size_t padding_writes; };
@@ -206,7 +207,7 @@ void load_shapes(Options &o) {
 }
 void usage(const char *p) {
     std::printf("Usage: %s [--workspace-mib N] [--shape T,N,K]... [--case dtype,T,N,K,ldy]...\n",p);
-    std::printf("       [--shapes-file PATH [--tokens T1,T2,...]] [--tuning-out PATH]\n");
+    std::printf("       [--shapes-file PATH [--tokens T1,T2,...]] [--tuning-out PATH] [--format v1|v2]\n");
     std::printf("Defaults: original three shapes, f16+bf16, T=8192, workspace=32 MiB.\n");
 }
 Options options(int argc,char **argv) {
@@ -224,6 +225,12 @@ Options options(int argc,char **argv) {
         else if(a=="--shapes-file"){o.shapes_file=next();o.explicit_shapes=true;}
         else if(a=="--tokens") o.tokens=parse_tokens(next());
         else if(a=="--tuning-out") o.tuning_out=next();
+        else if(a=="--format"){
+            std::string fmt=next();
+            if(fmt=="v1"||fmt=="1") o.format_version=1;
+            else if(fmt=="v2"||fmt=="2") o.format_version=2;
+            else {std::fprintf(stderr,"bad --format: %s (expected v1 or v2)\n",fmt.c_str());std::exit(2);}
+        }
         else {std::fprintf(stderr,"unknown option: %s\n",a.c_str());usage(argv[0]);std::exit(2);}
     }
     if(!o.shapes_file.empty()) load_shapes(o);
@@ -389,10 +396,24 @@ void run_case(hipblasHandle_t blas,hipblasLtHandle_t lt,const Shape&s,int case_i
     (void)hipblasLtMatrixLayoutDestroy(cd);(void)hipblasLtMatrixLayoutDestroy(bd);(void)hipblasLtMatrixLayoutDestroy(ad);
     (void)hipblasLtMatmulDescDestroy(op);
 }
-void tuning_file(const std::string &path,const std::string &arch,int version,const std::vector<Best>&rows){
+void tuning_file(const std::string &path,const std::string &arch,int version,const std::vector<Best>&rows,int format_version){
     if(path.empty())return;
     std::ofstream f(path);
     if(!f){std::fprintf(stderr,"cannot write tuning output: %s\n",path.c_str());std::exit(2);}
+    if(format_version==2){
+        f<<"# V2: solution IDs + kernel names verified against hipBLASLt runtime\n";
+        f<<"STRATA_HIPBLASLT_TUNING_V2 "<<arch<<" "<<version<<"\n";
+        for(const auto &b:rows){
+            std::string kname=b.kernel;
+            for(char &c:kname) if(c==' '||c=='\t'||c=='\r'||c=='\n') c='_';
+            if(kname.empty()){
+                std::fprintf(stderr,"missing kernel name for V2 tuning row N=%d K=%d T=%d\n",b.s.n,b.s.k,b.s.t);
+                std::exit(2);
+            }
+            f<<dtype(b.s.bf16)<<" "<<b.s.n<<" "<<b.s.k<<" "<<b.s.ldy<<" "<<b.s.t<<" "<<b.solution_id<<" "<<kname<<"\n";
+        }
+        return;
+    }
     f<<"# solution IDs are scoped to this hipBLASLt version and device architecture\n";
     f<<"STRATA_HIPBLASLT_TUNING_V1 "<<arch<<" "<<version<<"\n";
     for(const auto &b:rows)f<<dtype(b.s.bf16)<<" "<<b.s.n<<" "<<b.s.k<<" "<<b.s.ldy<<" "<<b.s.t<<" "<<b.solution_id<<"\n";
@@ -413,7 +434,7 @@ int main(int argc,char **argv){
     hipStream_t stream=nullptr;HIP_CHECK(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
     std::vector<Best>bests;
     for(size_t i=0;i<o.shapes.size();++i)run_case(blas,lt,o.shapes[i],(int)i,o.workspace,stream,arch,version,hipver,bests);
-    tuning_file(o.tuning_out,arch,version,bests);
+    tuning_file(o.tuning_out,arch,version,bests,o.format_version);
     HIP_CHECK(hipStreamSynchronize(stream));HIP_CHECK(hipStreamDestroy(stream));
     LT_CHECK(hipblasLtDestroy(lt));BLAS_CHECK(hipblasDestroy(blas));
     return 0;

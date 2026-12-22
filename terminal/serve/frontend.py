@@ -1000,6 +1000,13 @@ def openai_to_messages(req: dict, *, qwen4_effort: bool = False) -> tuple[list[d
             kwargs.update(effort_kwargs(v, qwen4_effort=qwen4_effort))
     if ctk.get("enable_thinking") is False:
         kwargs = dict(_OFF_KWARGS)
+    pt = req.get("preserve_thinking")
+    if pt is None:
+        pt = ctk.get("preserve_thinking")
+    if pt is not None:
+        if not isinstance(pt, bool):
+            raise ValueError("preserve_thinking must be true or false")
+        kwargs["preserve_thinking"] = pt
     return _env_to_user(messages), tools, kwargs
 
 
@@ -1231,6 +1238,11 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, *, qwen4_effort
         # A config's reasoning_effort still applies: Service.with_shared sets output_config before this runs.  A
         # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs.update(_OFF_KWARGS)
+    pt = req.get("preserve_thinking")
+    if pt is not None:
+        if not isinstance(pt, bool):
+            raise ValueError("preserve_thinking must be true or false")
+        kwargs["preserve_thinking"] = pt
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 

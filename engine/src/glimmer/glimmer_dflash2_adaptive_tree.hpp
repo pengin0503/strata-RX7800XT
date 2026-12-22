@@ -18,6 +18,7 @@
 
 #include "glimmer_config.hpp"
 #include "glimmer_dflash2_speculative.hpp"
+#include "glimmer_dflash2_specter_cost_model.hpp"
 #include "glimmer_mtp_tree_spec.hpp"
 
 #include <algorithm>
@@ -76,20 +77,23 @@ struct TreeTopologyShape {
   }
 
   [[nodiscard]] constexpr uint32_t total_nodes() const noexcept {
-    uint32_t sum = 0U;
+    uint64_t sum = 0ULL;
     for (uint32_t l = 0U; l < kBranchLevels; ++l) {
-      sum += branching_per_level[l];
+      sum += static_cast<uint64_t>(branching_per_level[l]);
     }
     if (is_chain_extension()) {
-      sum += (max_depth - (kBranchLevels - 1U));
+      sum += static_cast<uint64_t>(max_depth - (kBranchLevels - 1U));
     }
-    return sum;
+    return (sum > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : static_cast<uint32_t>(sum);
   }
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     if (max_nodes == 0U || max_nodes > kMaxWmmaNodes) return false;
     if (branching_per_level[0] != 1U) return false;
     if (max_depth >= kMaxWmmaNodes) return false;
+    for (uint32_t l = 0U; l < kBranchLevels; ++l) {
+      if (branching_per_level[l] > kMaxWmmaNodes) return false;
+    }
 
     const uint32_t tot = total_nodes();
     if (tot == 0U || tot > max_nodes || tot > kMaxWmmaNodes) return false;
@@ -269,6 +273,9 @@ struct AdaptiveControllerConfig {
   float max_entropy_nats = 12.0f;
   // Bypass reacts immediately when verify is slower than AR (zero prose regression)
   bool fast_bypass = true;
+  // Wave s11p53: opt-in Specter Cost-Model K* depth controller (default OFF)
+  bool enable_specter_cost_model = specter_cost::kDefaultEnableSpecterCostModel;
+  int32_t specter_max_depth = specter_cost::kMaxDraftDepth;
 };
 
 struct TopologyDecision {
@@ -284,6 +291,7 @@ struct TopologyDecision {
   float expected_selected_tps = 0.0f;
   bool bypassed = false;
   bool switched = false;
+  int32_t specter_recommended_depth = 0;
 };
 
 class AdaptiveTreeTopologyController {
@@ -313,6 +321,24 @@ class AdaptiveTreeTopologyController {
     switch_count_ = 0U;
     has_accept_sample_ = false;
     has_entropy_sample_ = false;
+    specter_model_ = specter_cost::SpecterCostModel{};
+  }
+
+  void update_specter_cost(int32_t drafted, int32_t accepted, float draft_ms, float verify_ms,
+                           float cur_hit_rate, bool used_suffix = false,
+                           bool flushed_pending = false) noexcept {
+    if (!cfg_.enable_specter_cost_model) return;
+    specter_model_.update(drafted, accepted, draft_ms, verify_ms, cur_hit_rate,
+                          used_suffix, flushed_pending);
+  }
+
+  [[nodiscard]] int32_t choose_specter_depth(bool suffix_mode = false) noexcept {
+    if (!cfg_.enable_specter_cost_model) return 0;
+    return specter_model_.choose_depth(cfg_.specter_max_depth, suffix_mode);
+  }
+
+  [[nodiscard]] const specter_cost::SpecterCostModel& specter_cost_model() const noexcept {
+    return specter_model_;
   }
 
   // Computes Shannon entropy H = -sum(p_i * log(p_i)) in nats, sanitizing NaN/Inf/negatives.
@@ -450,8 +476,10 @@ class AdaptiveTreeTopologyController {
       update_entropy(entropy_nats);
     }
 
-    const float ar_ms = (std::isfinite(t_ar_ms) && t_ar_ms > 0.0f) ? t_ar_ms : 1.0f;
-    const float ver_ms = (std::isfinite(t_verify_ms) && t_verify_ms > 0.0f) ? t_verify_ms : ar_ms;
+    const float ar_ms = (std::isfinite(t_ar_ms) && t_ar_ms > 0.0f) ? std::max(t_ar_ms, 1.0e-6f) : 1.0f;
+    const float ver_ms = (std::isfinite(t_verify_ms) && t_verify_ms > 0.0f)
+                             ? std::max(t_verify_ms, 1.0e-6f)
+                             : ar_ms;
     const float ar_tps = 1.0f / ar_ms;
 
     // 1. Evaluate expected accepted drafts & throughput for all speculative presets.
@@ -490,7 +518,7 @@ class AdaptiveTreeTopologyController {
     //    Since total emitted tokens per verify step = 1 (bonus) + E[accepted_drafts],
     //    verify throughput (total / t_verify) <= AR throughput (1 / t_ar)
     //    iff total * t_ar <= t_verify.
-    const float total_tokens = 1.0f + candidate_drafts;
+    const float total_tokens = 1.0f + best_drafts;
     const bool should_bypass = (total_tokens * ar_ms) <= ver_ms;
     if (should_bypass) {
       candidate = TreeTopologyPreset::kBypass;
@@ -557,6 +585,10 @@ class AdaptiveTreeTopologyController {
         .expected_selected_tps = sel_tps,
         .bypassed = (current_preset_ == TreeTopologyPreset::kBypass),
         .switched = switched,
+        .specter_recommended_depth =
+            cfg_.enable_specter_cost_model
+                ? specter_model_.choose_depth(cfg_.specter_max_depth, false)
+                : 0,
     };
   }
 
@@ -593,9 +625,15 @@ class AdaptiveTreeTopologyController {
     if (!std::isfinite(cfg.deep_chain_accept_threshold)) cfg.deep_chain_accept_threshold = 0.75f;
     if (!std::isfinite(cfg.balanced_accept_threshold)) cfg.balanced_accept_threshold = 0.35f;
     if (!std::isfinite(cfg.wide_fan_accept_threshold)) cfg.wide_fan_accept_threshold = 0.20f;
+    cfg.wide_fan_accept_threshold = std::clamp(cfg.wide_fan_accept_threshold, 0.0f, 1.0f);
+    cfg.balanced_accept_threshold =
+        std::clamp(cfg.balanced_accept_threshold, cfg.wide_fan_accept_threshold, 1.0f);
+    cfg.deep_chain_accept_threshold =
+        std::clamp(cfg.deep_chain_accept_threshold, cfg.balanced_accept_threshold, 1.0f);
     if (!std::isfinite(cfg.switch_throughput_margin)) cfg.switch_throughput_margin = 0.01f;
     cfg.switch_throughput_margin = std::clamp(cfg.switch_throughput_margin, 0.0f, 0.5f);
     cfg.hysteresis_steps = std::max<uint32_t>(cfg.hysteresis_steps, 1U);
+    cfg.specter_max_depth = std::clamp(cfg.specter_max_depth, 1, specter_cost::kMaxDraftDepth);
     return cfg;
   }
 
@@ -609,6 +647,7 @@ class AdaptiveTreeTopologyController {
   uint64_t switch_count_ = 0U;
   bool has_accept_sample_ = false;
   bool has_entropy_sample_ = false;
+  specter_cost::SpecterCostModel specter_model_{};
 };
 
 }  // namespace strata::glimmer::adaptive_tree

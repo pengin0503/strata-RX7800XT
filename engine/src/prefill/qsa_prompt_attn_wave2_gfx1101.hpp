@@ -276,7 +276,7 @@ struct KvTileAddr {
 constexpr KvTileAddr compute_kv_tile_addr(
     int64_t row, int head_dim = kHeadDim, int q8_group = kKvQ8Group, int warp_dim0 = 0) noexcept {
     KvTileAddr out{};
-    if (row < 0 || head_dim <= 0 || q8_group <= 0) return out;
+    if (row < 0 || head_dim <= 0 || q8_group <= 0 || warp_dim0 < 0) return out;
     out.row_kv_byte_off = row * static_cast<int64_t>(head_dim) + static_cast<int64_t>(warp_dim0);
     out.row_scale_elem_off = row * static_cast<int64_t>(head_dim / q8_group);
     out.aligned_16b = ((out.row_kv_byte_off % kUint4Bytes) == 0);

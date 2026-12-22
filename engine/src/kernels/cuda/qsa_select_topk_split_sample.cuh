@@ -192,7 +192,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_emit_kernel(const float* __re
         const int w = b < w1 ? weight(b) : 0;
         const uint32_t k = w ? order_key(sc[b]) : 0u;
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;
+        if ((unsigned) __ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;
         int pe = my_eq;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {

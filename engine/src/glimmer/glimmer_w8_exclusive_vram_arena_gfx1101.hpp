@@ -193,39 +193,47 @@ struct ExclusivePromptArenaPlan {
 
 class ExclusivePromptArenaPlanner {
  public:
+  [[nodiscard]] static constexpr uint64_t sat_mul_u64(uint64_t a, uint64_t b) noexcept {
+    if (a == 0ULL || b == 0ULL) return 0ULL;
+    const uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    return (a > kMax / b) ? kMax : (a * b);
+  }
+
   [[nodiscard]] static constexpr uint64_t raw_buffer_bytes(
       ArenaBufferKind kind,
       const GlimmerPromptShape& s) noexcept {
     const uint64_t b = s.batch;
     switch (kind) {
       case ArenaBufferKind::kCoreHiddenAct:
-        return b * uint64_t{s.hidden_size} * 4ULL;
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.hidden_size}), 4ULL);
       case ArenaBufferKind::kCoreQkv:
-        return b * (uint64_t{s.q_dim} + 2ULL * uint64_t{s.kv_dim}) * 4ULL;
+        return sat_mul_u64(
+            sat_mul_u64(b, sat_add_u64(uint64_t{s.q_dim}, sat_mul_u64(2ULL, uint64_t{s.kv_dim}))),
+            4ULL);
       case ArenaBufferKind::kCoreAttnOut:
-        return b * uint64_t{s.q_dim} * 4ULL;
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.q_dim}), 4ULL);
       case ArenaBufferKind::kCoreResidual:
-        return b * uint64_t{s.hidden_size} * 4ULL;
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.hidden_size}), 4ULL);
       case ArenaBufferKind::kFusedGateUpAct:
-        return b * uint64_t{s.intermediate_size} * 4ULL;
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.intermediate_size}), 4ULL);
       case ArenaBufferKind::kUnfusedGate:
-        return b * uint64_t{s.intermediate_size} * 4ULL;
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.intermediate_size}), 4ULL);
       case ArenaBufferKind::kUnfusedUp:
-        return b * uint64_t{s.intermediate_size} * 4ULL;
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.intermediate_size}), 4ULL);
       case ArenaBufferKind::kUnfusedProd:
-        return b * uint64_t{s.intermediate_size} * 4ULL;
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.intermediate_size}), 4ULL);
       case ArenaBufferKind::kUnfusedSiluTmp:
-        return b * uint64_t{s.intermediate_size} * 4ULL;
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.intermediate_size}), 4ULL);
       case ArenaBufferKind::kSwiGluStats:
-        return b * uint64_t{s.intermediate_size} * 8ULL;  // pre/post FP32 activation stats
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.intermediate_size}), 8ULL);  // pre/post FP32 activation stats
       case ArenaBufferKind::kVerifyLogitsPeak:
-        return b * uint64_t{s.vocab_size} * 4ULL;
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.vocab_size}), 4ULL);
       case ArenaBufferKind::kVerifyProbsPeak:
-        return b * uint64_t{s.vocab_size} * 4ULL;
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.vocab_size}), 4ULL);
       case ArenaBufferKind::kVerifyLogProbsPeak:
-        return b * uint64_t{s.vocab_size} * 2ULL;  // FP16 logprobs staging
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.vocab_size}), 2ULL);  // FP16 logprobs staging
       case ArenaBufferKind::kVerifyTopKScratch:
-        return b * uint64_t{s.verify_topk} * 4ULL;
+        return sat_mul_u64(sat_mul_u64(b, uint64_t{s.verify_topk}), 4ULL);
       case ArenaBufferKind::kCount:
         return 0ULL;
     }

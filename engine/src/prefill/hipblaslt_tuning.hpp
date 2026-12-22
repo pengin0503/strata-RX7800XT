@@ -62,7 +62,9 @@ inline bool is_gfx1101_arch(const std::string& arch) {
 }
 
 inline bool v2_version_compatible(int file_version, int runtime_version) {
-    return file_version >= kGfx1101Rocm102MinVersion && runtime_version >= kGfx1101Rocm102MinVersion;
+    return file_version >= kGfx1101Rocm102MinVersion &&
+           runtime_version >= kGfx1101Rocm102MinVersion &&
+           (file_version / 100000) == (runtime_version / 100000);
 }
 
 inline bool arch_family_compatible(const std::string& file_arch, const std::string& runtime_arch) {

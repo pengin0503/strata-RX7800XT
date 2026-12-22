@@ -31,7 +31,7 @@
 
 #include "../../kernels/hip/rdna3_gfx1101_common.hpp"
 
-#ifdef STRATA_ENABLE_HIP
+#if defined(__HIPCC__) || defined(STRATA_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #define GLIMMER_W5_T8_HD __host__ __device__ __forceinline__
@@ -209,7 +209,7 @@ struct ArgmaxPair {
     }
 
     // Stages 1..4: row_shr:{8,4,2,1} within each 16-lane row.
-    // bound_ctrl:1 supplies 0.0f for out-of-bounds lanes on gfx1101;
+    // bound_ctrl:0 leaves out-of-bounds lanes unchanged on gfx1101;
     // since we compare real values, simulate exact partner-max only when
     // row_lane >= shift OR take max with -inf (preserving negative logits).
     for (int32_t shift : {8, 4, 2, 1}) {
@@ -335,6 +335,9 @@ struct ArgmaxPair {
 // Returns FP32 sum of lo + hi partial accumulators.
 [[nodiscard]] GLIMMER_W5_T8_HD float rdna3_pk_dot_f16x2(
     const uint32_t* x_pk, const uint32_t* w_pk, int32_t n_pairs) noexcept {
+    if (x_pk == nullptr || w_pk == nullptr || n_pairs <= 0) {
+        return 0.0f;
+    }
     uint32_t acc = 0u;
     for (int32_t i = 0; i < n_pairs; ++i) {
         acc = rdna3_pk_fma_f16(x_pk[i], w_pk[i], acc);
@@ -412,3 +415,5 @@ inline void multilora_ab_w5_pk_f16_host(
 }
 
 }  // namespace strata::glimmer::rdna3_asm_lmhead_lora_w5
+
+#undef GLIMMER_W5_T8_HD

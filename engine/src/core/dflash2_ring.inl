@@ -39,12 +39,19 @@ void Dflash2Drafter::init_ring_log() {
 
 void Dflash2Drafter::reset() {
     have_ctx_ = 0;
+    pend_pos0_ = -1;
+    pend_n_ = 0;
     cur_ = Lineage{};
     stash_.clear();
     invalidate_ring();
 }
 
 void Dflash2Drafter::copy_log_state_from(const Dflash2Drafter& src) {
+    if (this != &src && log_on_ && !cur_.chunks.empty()) {
+        stash_push(std::move(cur_));
+    }
+    pend_pos0_ = -1;
+    pend_n_ = 0;
     cur_.hist = src.cur_.hist;
     cur_.chunks = src.cur_.chunks;
     std::memcpy(slot_pos_, src.slot_pos_, sizeof(slot_pos_));
@@ -155,10 +162,13 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     std::atomic_thread_fence(std::memory_order_seq_cst);
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     // Reusable pinned host staging buffers: stream-ordered async H2D without an intermediate cudaStreamSynchronize()
-    if (cudaMemcpyAsync(rb_q_, cb->rb_hq, rows * n_b, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaMemcpyAsync(rb_d_, cb->rb_hd, rows * nb32 * sizeof(float), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaMemcpyAsync(rb_pos_, cb->rb_hpos, rows * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-        err = std::string("dflash2: ring rebuild upload: ") + cudaGetErrorString(cudaGetLastError());
+    cudaError_t up_e = cudaMemcpyAsync(rb_q_, cb->rb_hq, rows * n_b, cudaMemcpyHostToDevice, cs_);
+    if (up_e == cudaSuccess) up_e = cudaMemcpyAsync(rb_d_, cb->rb_hd, rows * nb32 * sizeof(float), cudaMemcpyHostToDevice, cs_);
+    if (up_e == cudaSuccess) up_e = cudaMemcpyAsync(rb_pos_, cb->rb_hpos, rows * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+    if (up_e != cudaSuccess) {
+        err = std::string("dflash2: ring rebuild upload: ") + cudaGetErrorString(up_e);
+        (void) cudaStreamSynchronize(cs_);
+        (void) cudaGetLastError();
         return false;
     }
     const bool was_fork = fork_;
@@ -179,6 +189,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     fork_ = was_fork;
     if (!ok) {
         (void) cudaStreamSynchronize(cs_);
+        (void) cudaGetLastError();
         return false;
     }
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2: ring rebuild: ") + cudaGetErrorString(cudaGetLastError()); return false; }
@@ -192,6 +203,8 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
 
 bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold, std::string& err) {
     if (!context_wait(err)) return false;
+    pend_pos0_ = -1;
+    pend_n_ = 0;
     resume = ids != nullptr ? (std::max<int64_t>)(0, (std::min)(resume, n)) : 0;
     if (cold) *cold = false;
     ++ring_stats.requests;
@@ -203,7 +216,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
         // Old condition: lcp < ring_hi_ && lcp < resume. The exact
         // mismatch position does not matter, only this common prefix.
         const bool stale = !cur_.covers(ids, std::min(ring_hi_, resume));
-        if (stale) { ++epoch_; ring_hi_ = 0; }
+        if (stale) { epoch_ = (epoch_ == (std::numeric_limits<int32_t>::max)()) ? 1 : (epoch_ + 1); ring_hi_ = 0; }
         if (cold) *cold = stale;
         if (!resume) cur_.hist.clear();
         else cur_.hist.assign(ids, ids + resume);

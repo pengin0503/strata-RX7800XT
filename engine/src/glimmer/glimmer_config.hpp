@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -137,6 +138,27 @@ struct GlimmerConfig {
     }
     if (global_period == 0) {
       if (err) *err = "global_period must be positive";
+      return false;
+    }
+    if (vocab_size == 0U) {
+      if (err) *err = "vocab_size must be positive";
+      return false;
+    }
+    if (max_context == 0U || max_context > kMaxContext) {
+      if (err) *err = "max_context must be within [1, kMaxContext]";
+      return false;
+    }
+    if (!std::isfinite(qk_scale_factor) || qk_scale_factor <= 0.0f) {
+      if (err) *err = "qk_scale_factor must be finite and positive";
+      return false;
+    }
+    if (!std::isfinite(rope_theta_local) || rope_theta_local < 0.0f) {
+      if (err) *err = "rope_theta_local must be finite and non-negative";
+      return false;
+    }
+    if (num_q_heads > (std::numeric_limits<uint32_t>::max() / head_dim) ||
+        num_kv_heads > (std::numeric_limits<uint32_t>::max() / head_dim)) {
+      if (err) *err = "num_q_heads/num_kv_heads * head_dim overflows uint32_t";
       return false;
     }
     if (!std::isfinite(final_logit_softcap) || final_logit_softcap <= 0.0f ||

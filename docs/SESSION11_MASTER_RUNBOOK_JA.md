@@ -262,3 +262,14 @@ python3 tools/rx7800xt_s11p${N}_ab_orchestrator.py \
 - 必須制約（既存不変条件に追加）: **`INT8` KV のみ**、**`--kv-resident >= 20480`**、**単一アクティブ会話専用**（conversation parking / split mode 非対応）
 - 検証開示: サンドボックス検証は **CPU のみ**（`g++ -std=c++20` / Lean 4 / 静的監査）。RX 7800 XT 実機での `hipcc` ビルド・`llvm-readelf`/`llvm-objdump`・ライブ `tok/s` 計測は未実施（`UNMEASURED`）。
 - 上流参考 RAM 削減（RTX 5070 Ti 16 GB / 32 GB RAM / Qwen4-35B-A3B）: 128k `-1.20 GiB`（`1.29 GiB -> 94.3 MiB`）、256k `-2.45 GiB`、512k `-4.95 GiB`、1M `-9.95 GiB`（`10.31 GiB -> 374.3 MiB`、MoE 用に `13.96 GiB` 維持）。
+
+## 6. Wave `s11p42`–`s11p59` 追補: Glimmer 1.5-30B 最適化 & GSQ-RCO 14種混合精度 E2E 実行（2026-12-22）
+
+- **統合サマリ & 実機検証ランブック正本**: `docs/SESSION11_WAVE_S11P42_S11P59_SUMMARY_JA.md`
+- **実機 RAM 更新**: 64 GiB DDR5（厳格 0-SSD / swap 0 維持）。
+- **主要マイルストーン（`s11p57`–`s11p59`）**:
+  - CPU常駐 `token_embd` ゼロアロケーション逆量子化（`engine/src/glimmer/glimmer_cpu_embd_lookup.hpp`、6形式対応: `F32`/`F16`/`BF16`/`Q4_K`/`Q6_K`/`IQ4_XS`）。
+  - M-Batched Wave32 GSQ-RCO GEMM 8種（`engine/src/glimmer/hip/glimmer_gsq_rco_mixed_gfx1101.hpp`）+ C++/HIP ABIブリッジ（`glimmer_dflash2_gfx1101.{hpp,hip}`）。
+  - `glimmer_e2e_runner.cpp` E2E 配線（非 `Q8_0` K/V & 非融合 Q/Gate フォールバック、量子化 LM-Head W3 argmax、HIP Graph 安全ガード `use_hip_graph_ = graph_env_on && !embd_cpu_resident_ && is_uniform_iq3xxs_q4k_`）。
+  - プリフライト推奨環境変数 `recommend_gsq_rco_runtime_env`（`terminal/strata_control/gguf_preflight.py` / `terminal/serve/server.py`、完全オプトイン既定 OFF）。
+- **形式検証 & CI ステータス（CPU/静的検証）**: Lean 4 全 **48/48 PASS**（`sorry=0`）、C++20 `-Werror` ASan+UBSan **11/11 PASS**、Python ユニットテスト **40 OK**、Quality Gate `--dry-run --profile s11p59` PASS、`ci_hardware_free_all.py --quick` **12 PASS / 0 FAIL**。RX 7800 XT 実機でのライブ `tok/s` / `llvm-readelf` / `llvm-objdump` 計測は未実施（`UNMEASURED`）。

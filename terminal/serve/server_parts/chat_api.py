@@ -242,16 +242,22 @@ def openai_collect(chunks) -> dict:
         smcp = c.get("strata_mcp")
         if smcp:
             mcp_append(smcp)
-        choice = c["choices"][0]
+        choices = c.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            last = c
+            continue
+        choice = choices[0]
         clp = choice.get("logprobs")
-        if clp:
+        if isinstance(clp, dict):
             for k, v in clp.items():
+                if not isinstance(v, (list, tuple)):
+                    continue
                 bucket = lps.get(k)
                 if bucket is None:
                     lps[k] = list(v)
                 else:
                     bucket.extend(v)
-        d = choice["delta"]
+        d = choice.get("delta") or {}
         dc = d.get("content")
         if dc:
             content_append(dc)
@@ -261,7 +267,13 @@ def openai_collect(chunks) -> dict:
         tcs = d.get("tool_calls")
         if tcs:                                    # streamed calls arrive in pieces: merge them by index
             for tc in tcs:
-                index = tc.get("index", len(by_index))
+                if not isinstance(tc, dict):
+                    continue
+                raw_idx = tc.get("index", len(by_index))
+                if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 0:
+                    index = len(by_index)
+                else:
+                    index = raw_idx
                 cur = by_index.get(index)
                 if cur is None:
                     cur = {"id": None, "type": "function", "function": {"name": [], "arguments": []}}
@@ -279,8 +291,17 @@ def openai_collect(chunks) -> dict:
                     if fn_args:
                         cur_fn["arguments"].append(fn_args)
         last = c
+    if last is None:
+        return {
+            "id": "",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": None}],
+        }
     calls = []
-    complete = last["choices"][0]["finish_reason"] == "tool_calls"
+    choices_last = last.get("choices") or []
+    complete = bool(choices_last and choices_last[0].get("finish_reason") == "tool_calls")
     for i in sorted(by_index):
         call = by_index[i]
         fn = call["function"]
@@ -302,9 +323,10 @@ def openai_collect(chunks) -> dict:
         msg["tool_calls"] = calls
     if mcp:
         msg["strata_mcp"] = mcp
-    out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
-           "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
-           "usage": last["usage"]}
+    finish_reason = choices_last[0].get("finish_reason") if (choices_last and isinstance(choices_last[0], dict)) else None
+    out = {"id": last.get("id", ""), "object": "chat.completion", "created": last.get("created", 0), "model": last.get("model", ""),
+           "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+           "usage": last.get("usage")}
     if lps:
         out["choices"][0]["logprobs"] = {"content": lps.get("content", []), "refusal": None, **(
             {"reasoning_content": lps["reasoning_content"]} if lps.get("reasoning_content") else {})}
@@ -400,11 +422,15 @@ def anthropic_collect(events) -> dict:
                 key, part = "text", d["text"]
             elif dtype == "thinking_delta":
                 key, part = "thinking", d["thinking"]
-            else:                                  # input_json_delta pieces: parsed when complete
+            elif dtype == "input_json_delta":      # input_json_delta pieces: parsed when complete
                 key, part = "_json", d["partial_json"]
+            else:
+                continue
             if key == cur_key and cur_buf is not None:
                 cur_buf.append(part)
             else:
+                if cur_block is None and not blocks:
+                    continue
                 b = cur_block if cur_block is not None else blocks[-1]
                 existing = b.get(key)
                 if type(existing) is list:
@@ -433,9 +459,11 @@ def anthropic_collect(events) -> dict:
         elif name == "message_start":
             msg = e["message"]
         elif name == "message_delta":
-            msg["stop_reason"] = e["delta"]["stop_reason"]
+            if msg is None:
+                msg = {"type": "message", "role": "assistant", "content": [], "usage": {}}
+            msg["stop_reason"] = e["delta"].get("stop_reason")
             msg["stop_sequence"] = e["delta"].get("stop_sequence")
-            msg["usage"].update(e["usage"])
+            msg.setdefault("usage", {}).update(e.get("usage") or {})
             if e.get("strata_rejected_tool_calls"):
                 msg["strata_rejected_tool_calls"] = e["strata_rejected_tool_calls"]
             if e.get("strata_unread_tool_markup"):
@@ -450,5 +478,7 @@ def anthropic_collect(events) -> dict:
         if a.get("type") == "thinking" and b.get("type") == "text" and a.get("thinking", "").strip() == b.get("text", "").strip():
             del blocks[i]
             break
+    if msg is None:
+        msg = {"type": "message", "role": "assistant", "content": [], "usage": {}}
     msg["content"] = blocks
     return msg

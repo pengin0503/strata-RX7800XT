@@ -310,6 +310,8 @@ class PagedKvBlockTable {
       }
       return false;
     }
+    // Wave s11p54: pre-validate all physical pages before mutating ref_counts_ so
+    // free_sequence is atomic on corruption (never leaves partial decrements).
     for (uint32_t phys : it->second.pages) {
       if (phys >= max_pages_ || ref_counts_[phys] == 0) {
         if (err) {
@@ -317,6 +319,8 @@ class PagedKvBlockTable {
         }
         return false;
       }
+    }
+    for (uint32_t phys : it->second.pages) {
       --ref_counts_[phys];
       if (ref_counts_[phys] == 0) {
         --used_pages_;

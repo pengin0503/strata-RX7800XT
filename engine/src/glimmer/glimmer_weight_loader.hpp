@@ -308,13 +308,6 @@ struct GlimmerModelWeightMap {
   [[nodiscard]] bool load_from_mapped(MappedGgufFile&& mapped,
                                       ArtifactKind artifact_kind,
                                       std::string& err) {
-    tensors.clear();
-    by_name.clear();
-    total_tensor_bytes = 0ULL;
-    gpu_assigned_bytes = 0ULL;
-    host_assigned_bytes = 0ULL;
-    kind = artifact_kind;
-
     if (!mapped.is_open()) {
       err = "cannot load weight map from unopened MappedGgufFile";
       return false;
@@ -334,13 +327,16 @@ struct GlimmerModelWeightMap {
       size_t idx;
     };
     std::vector<RangeCheck> ranges;
+    std::vector<LoadedTensorView> staged_tensors;
+    std::unordered_map<std::string, size_t> staged_by_name;
+    uint64_t staged_total_bytes = 0ULL;
     ranges.reserve(parsed.tensors.size());
-    tensors.reserve(parsed.tensors.size());
-    by_name.reserve(parsed.tensors.size());
+    staged_tensors.reserve(parsed.tensors.size());
+    staged_by_name.reserve(parsed.tensors.size());
 
     for (size_t i = 0; i < parsed.tensors.size(); ++i) {
       const auto& t = parsed.tensors[i];
-      if (by_name.find(t.name) != by_name.end()) {
+      if (staged_by_name.find(t.name) != staged_by_name.end()) {
         err = "duplicate tensor name in GGUF: " + t.name;
         return false;
       }
@@ -366,11 +362,11 @@ struct GlimmerModelWeightMap {
       }
 
       uint64_t next_total = 0ULL;
-      if (!strata::common::checked_add_u64(total_tensor_bytes, ext.byte_size, next_total)) {
+      if (!strata::common::checked_add_u64(staged_total_bytes, ext.byte_size, next_total)) {
         err = "total tensor bytes overflow";
         return false;
       }
-      total_tensor_bytes = next_total;
+      staged_total_bytes = next_total;
 
       LoadedTensorView view{};
       view.name = t.name;
@@ -385,9 +381,9 @@ struct GlimmerModelWeightMap {
                            ? mem::Residency::kPinnedHostRam
                            : mem::Residency::kGpuVram;
 
-      by_name.emplace(view.name, tensors.size());
-      ranges.push_back(RangeCheck{abs_off, abs_end, tensors.size()});
-      tensors.push_back(std::move(view));
+      staged_by_name.emplace(view.name, staged_tensors.size());
+      ranges.push_back(RangeCheck{abs_off, abs_end, staged_tensors.size()});
+      staged_tensors.push_back(std::move(view));
     }
 
     // Reject overlapping tensor payloads (malformed / aliased GGUF).
@@ -395,17 +391,19 @@ struct GlimmerModelWeightMap {
               [](const RangeCheck& a, const RangeCheck& b) { return a.start < b.start; });
     for (size_t i = 1; i < ranges.size(); ++i) {
       if (ranges[i].start < ranges[i - 1].end) {
-        err = "overlapping tensor payloads between " + tensors[ranges[i - 1].idx].name +
-              " and " + tensors[ranges[i].idx].name;
-        tensors.clear();
-        by_name.clear();
-        total_tensor_bytes = 0ULL;
+        err = "overlapping tensor payloads between " + staged_tensors[ranges[i - 1].idx].name +
+              " and " + staged_tensors[ranges[i].idx].name;
         return false;
       }
     }
 
+    // Wave s11p55: commit atomically only after full validation succeeds.
+    kind = artifact_kind;
     file = std::move(mapped);
     summary = std::move(parsed);
+    tensors = std::move(staged_tensors);
+    by_name = std::move(staged_by_name);
+    total_tensor_bytes = staged_total_bytes;
     recompute_residency_totals();
     return true;
   }
@@ -428,6 +426,10 @@ struct GlimmerModelWeightMap {
         t.residency = (static_cast<uint32_t>(t.layer_idx) < plan.gpu_layers)
                           ? mem::Residency::kGpuVram
                           : mem::Residency::kPinnedHostRam;
+      } else if (t.name == "token_embd.weight" &&
+                 plan.resolved_token_embd == mem::Residency::kPinnedHostRam) {
+        // Wave s11p58: CPU-resident token_embd stays in pinned host RAM (0 B GPU VRAM).
+        t.residency = mem::Residency::kPinnedHostRam;
       } else {
         // Embeddings, output_norm, and lm_head stay resident on GPU when any GPU layers exist.
         t.residency = (plan.gpu_layers > 0U) ? mem::Residency::kGpuVram

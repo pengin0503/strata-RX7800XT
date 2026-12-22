@@ -204,6 +204,44 @@ class OnDemandReader(unittest.TestCase):
         svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
         return svc, engine
 
+    def test_an_invalid_picture_never_starts_the_reader(self):
+        v = self.vision(tempfile.mkdtemp())
+        svc, engine = self.service(v)
+        messages = [{"role": "user", "content": [
+            {"type": "image", "source": "data:image/png;base64,abcde"},
+            {"type": "text", "text": "describe"},
+        ]}]
+        with self.assertRaises(ValueError) as cm:
+            svc.prepare(messages, None, {})
+        self.assertIn("data: URL could not be read", str(cm.exception))
+        self.assertEqual(v.started, [])
+        self.assertEqual(engine.calls, [])
+
+    def test_valid_uncached_followed_by_invalid_never_starts_the_reader(self):
+        v = self.vision(tempfile.mkdtemp())
+        svc, engine = self.service(v)
+        import base64
+        valid_png = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode("ascii")
+        messages = [{"role": "user", "content": [
+            {"type": "image", "source": valid_png},
+            {"type": "image", "source": "data:image/png;base64,abcde"},
+            {"type": "text", "text": "describe"},
+        ]}]
+        with self.assertRaises(ValueError) as cm:
+            svc.prepare(messages, None, {})
+        self.assertIn("data: URL could not be read", str(cm.exception))
+        self.assertEqual(v.started, [])
+        self.assertEqual(engine.calls, [])
+
+    def test_expand_image_tokens_invalid_picture_never_starts_the_reader(self):
+        v = self.vision(tempfile.mkdtemp())
+        svc, engine = self.service(v)
+        with self.assertRaises(ValueError) as cm:
+            svc.expand_image_tokens(["data:image/png;base64,abcde"], [])
+        self.assertIn("data: URL could not be read", str(cm.exception))
+        self.assertEqual(v.started, [])
+        self.assertEqual(engine.calls, [])
+
     def test_a_gpu_reader_that_does_not_start_is_the_cpu_reader_for_this_start_only(self):
         v = self.vision(tempfile.mkdtemp())
         v.gpu_fails = True

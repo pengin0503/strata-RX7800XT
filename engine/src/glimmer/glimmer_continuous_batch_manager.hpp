@@ -498,8 +498,8 @@ class ContinuousBatchManager {
 
   [[nodiscard]] size_t pages_for_tokens(size_t tokens) const noexcept {
     if (tokens == 0U) return 0U;
-    return (tokens + static_cast<size_t>(cfg_.page_tokens) - 1U) /
-           static_cast<size_t>(cfg_.page_tokens);
+    const size_t pt = std::max<size_t>(1U, static_cast<size_t>(cfg_.page_tokens));
+    return ((tokens - 1U) / pt) + 1U;
   }
 
   void acquire_slot() noexcept {
@@ -728,13 +728,16 @@ class ContinuousBatchManager {
 
       // Keep at least watermark headroom when peers are running; if idle, allow
       // admission whenever the physical pool can satisfy the first chunk.
-      const uint32_t required_free =
-          (active_slots_ == 0U) ? first_chunk_pages
-                                : (cfg_.watermark_free_pages + first_chunk_pages);
-      if (free_kv_pages() < required_free) {
-        reclaim_idle_prefix_pages(required_free);
+      const uint64_t required_free_u64 =
+          (active_slots_ == 0U)
+              ? static_cast<uint64_t>(first_chunk_pages)
+              : (static_cast<uint64_t>(cfg_.watermark_free_pages) + static_cast<uint64_t>(first_chunk_pages));
+      const uint32_t reclaim_target =
+          static_cast<uint32_t>(std::min<uint64_t>(required_free_u64, std::numeric_limits<uint32_t>::max()));
+      if (static_cast<uint64_t>(free_kv_pages()) < required_free_u64) {
+        reclaim_idle_prefix_pages(reclaim_target);
       }
-      if (free_kv_pages() < required_free) {
+      if (static_cast<uint64_t>(free_kv_pages()) < required_free_u64) {
         remaining.push_back(sid);
         continue;
       }

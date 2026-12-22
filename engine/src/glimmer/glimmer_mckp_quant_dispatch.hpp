@@ -45,14 +45,21 @@ enum class GgmlType : int32_t {
   kF16 = 1,
   kQ4_0 = 2,
   kQ8_0 = 8,
+  kQ2_K = 10,
   kQ3_K = 11,
   kQ4_K = 12,
   kQ5_K = 13,
   kQ6_K = 14,
+  kIQ2_XXS = 16,
+  kIQ2_XS = 17,
   kIQ3_XXS = 18,
+  kIQ1_S = 19,
   kIQ3_S = 21,
+  kIQ2_S = 22,
   kIQ4_XS = 23,
+  kIQ1_M = 29,
   kBF16 = 30,
+  kQ2_0 = 42,
 };
 
 struct QuantBlockSpec {
@@ -70,6 +77,8 @@ struct QuantBlockSpec {
       return {t, 32, 18, 2, 0, false};
     case GgmlType::kQ8_0:
       return {t, 32, 34, 2, 0, false};
+    case GgmlType::kQ2_K:
+      return {t, 256, 84, 4, 0, true};
     case GgmlType::kQ3_K:
       return {t, 256, 110, 2, 0, false};
     case GgmlType::kQ4_K:
@@ -78,12 +87,24 @@ struct QuantBlockSpec {
       return {t, 256, 176, 16, 0, true};
     case GgmlType::kQ6_K:
       return {t, 256, 210, 2, 0, false};
+    case GgmlType::kIQ2_XXS:
+      return {t, 256, 66, 2, 2176, false};   // 2048 B iq2xxs_grid[256] + 128 B ksigns_iq2xs[128]
+    case GgmlType::kIQ2_XS:
+      return {t, 256, 74, 2, 4224, false};   // 4096 B iq2xs_grid[512] + 128 B ksigns_iq2xs[128]
     case GgmlType::kIQ3_XXS:
-      return {t, 256, 98, 2, 1152, false};  // 1024 B iq3xxs_grid[256] + 128 B ksigns_iq2xs[128]
+      return {t, 256, 98, 2, 1152, false};   // 1024 B iq3xxs_grid[256] + 128 B ksigns_iq2xs[128]
+    case GgmlType::kIQ1_S:
+      return {t, 256, 50, 2, 16384, false};  // 16384 B iq1s_grid[2048]
     case GgmlType::kIQ3_S:
       return {t, 256, 110, 2, 2048, false};
+    case GgmlType::kIQ2_S:
+      return {t, 256, 82, 2, 8192, false};   // 8192 B iq2s_grid[1024]
     case GgmlType::kIQ4_XS:
-      return {t, 256, 136, 8, 0, false};
+      return {t, 256, 136, 2, 0, false};
+    case GgmlType::kIQ1_M:
+      return {t, 256, 56, 1, 16384, false};  // 16384 B iq1s_grid[2048]
+    case GgmlType::kQ2_0:
+      return {t, 64, 18, 2, 0, false};       // Strata GSQ-RCO Q2_0 (64 elems / 18 B)
     case GgmlType::kF16:
       return {t, 1, 2, 2, 0, false};
     case GgmlType::kBF16:
@@ -103,6 +124,13 @@ static_assert(quant_spec(GgmlType::kQ6_K).block_bytes == sizeof(block_q6_K));
 static_assert(quant_spec(GgmlType::kIQ3_XXS).block_bytes == sizeof(block_iq3_xxs));
 static_assert(quant_spec(GgmlType::kIQ3_S).block_bytes == sizeof(block_iq3_s));
 static_assert(quant_spec(GgmlType::kIQ4_XS).block_bytes == sizeof(block_iq4_xs));
+static_assert(quant_spec(GgmlType::kQ2_K).block_bytes == sizeof(block_q2_K));
+static_assert(quant_spec(GgmlType::kIQ2_XXS).block_bytes == sizeof(block_iq2_xxs));
+static_assert(quant_spec(GgmlType::kIQ2_XS).block_bytes == sizeof(block_iq2_xs));
+static_assert(quant_spec(GgmlType::kIQ1_S).block_bytes == sizeof(block_iq1_s));
+static_assert(quant_spec(GgmlType::kIQ2_S).block_bytes == sizeof(block_iq2_s));
+static_assert(quant_spec(GgmlType::kIQ1_M).block_bytes == sizeof(block_iq1_m));
+static_assert(quant_spec(GgmlType::kQ2_0).block_bytes == sizeof(block_q2_0));
 
 // Verify Muse Glimmer 1.5 30B zero-tail geometry across all K-quant and Q4_0/Q8_0 dims
 static_assert(GlimmerConfig::kHiddenSize % 256U == 0U);
@@ -110,20 +138,49 @@ static_assert(GlimmerConfig::kIntermediateSize % 256U == 0U);
 static_assert(GlimmerConfig::kQDim % 256U == 0U);
 static_assert(GlimmerConfig::kKvDim % 256U == 0U);
 
+[[nodiscard]] constexpr bool is_gsq_rco_14_type(GgmlType t) noexcept {
+  switch (t) {
+    case GgmlType::kIQ1_S:
+    case GgmlType::kIQ1_M:
+    case GgmlType::kIQ2_XXS:
+    case GgmlType::kQ2_0:
+    case GgmlType::kIQ2_XS:
+    case GgmlType::kIQ2_S:
+    case GgmlType::kQ2_K:
+    case GgmlType::kIQ3_XXS:
+    case GgmlType::kIQ3_S:
+    case GgmlType::kQ3_K:
+    case GgmlType::kIQ4_XS:
+    case GgmlType::kQ4_K:
+    case GgmlType::kQ5_K:
+    case GgmlType::kQ6_K:
+      return true;
+    default:
+      return false;
+  }
+}
+
 [[nodiscard]] constexpr bool is_supported_ggml_type(uint32_t raw_type) noexcept {
   switch (static_cast<GgmlType>(raw_type)) {
     case GgmlType::kF32:
     case GgmlType::kF16:
     case GgmlType::kQ4_0:
     case GgmlType::kQ8_0:
+    case GgmlType::kQ2_K:
     case GgmlType::kQ3_K:
     case GgmlType::kQ4_K:
     case GgmlType::kQ5_K:
     case GgmlType::kQ6_K:
+    case GgmlType::kIQ2_XXS:
+    case GgmlType::kIQ2_XS:
     case GgmlType::kIQ3_XXS:
+    case GgmlType::kIQ1_S:
     case GgmlType::kIQ3_S:
+    case GgmlType::kIQ2_S:
     case GgmlType::kIQ4_XS:
+    case GgmlType::kIQ1_M:
     case GgmlType::kBF16:
+    case GgmlType::kQ2_0:
       return true;
   }
   return false;
@@ -227,6 +284,8 @@ enum class KernelRoute : uint8_t {
   // Phase 17 ROCm 10.2 RDNA3 Fused QK-Norm+RoPE (GQA 16:1) & Gated-Attn SWA-4096 (zero LDS, zero v_dot4_i32_i8)
   kGlimmerRdna3FusedQkNormRopeGqa16,     // Zero-LDS Wave32 DPP QK-Norm (D=128, 4/lane) + cond. RoPE (32Q+2KV)
   kGlimmerRdna3FusedGatedAttnSwaDecode,  // Zero-LDS Wave32 Gated-Attn + SWA-4096 ring slot (-39 launches/tok)
+  // Wave s11p57: GSQ-RCO 14-Type Mixed-Precision Wave32 GEMV (opt-in)
+  kGlimmerGsqRcoMixedGemv,               // Opt-in Wave32 mixed-precision GEMV (IQ1_S/IQ1_M/IQ2_*/Q2_0/Q2_K/IQ4_XS)
   kCpuFallback,              // Scalar reference via strata/artifact/dequant.hpp + IQ3_S/IQ3_XXS
 };
 
@@ -273,6 +332,10 @@ enum class KernelRoute : uint8_t {
   switch (type) {
     case GgmlType::kF16:
     case GgmlType::kBF16:
+      if ((k_dim % 16) != 0) {
+        return KernelRoute::kCpuFallback;
+      }
+      return KernelRoute::kGfx1101UniversalWmma;
     case GgmlType::kQ8_0:
     case GgmlType::kQ4_K:
       return KernelRoute::kGfx1101UniversalWmma;
@@ -477,8 +540,182 @@ inline void dequantize_iq3_xxs_block(const uint8_t* blk, float* y) noexcept {
         dequantize_iq3_s_block(p + b * spec.block_bytes, dst.data() + b * spec.qk);
       }
       return true;
+    case GgmlType::kQ2_0:
+      for (std::size_t b = 0; b < nb; ++b) {
+        strata::dequantize_q2_0(p + b * spec.block_bytes, dst.data() + b * spec.qk);
+      }
+      return true;
+    case GgmlType::kQ2_K:
+      for (std::size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = p + b * spec.block_bytes;
+        const uint8_t* sc = blk;
+        const uint8_t* q = blk + 16U;
+        const float d = strata::fp16_to_fp32(strata::read_u16(blk + 80U));
+        const float minv = strata::fp16_to_fp32(strata::read_u16(blk + 82U));
+        float* y = dst.data() + b * spec.qk;
+        std::size_t is = 0U;
+        for (std::size_t n128 = 0; n128 < 256U; n128 += 128U, q += 32U) {
+          for (int j = 0, shift = 0; j < 4; ++j, shift += 2) {
+            uint8_t s = sc[is++];
+            float dl = d * static_cast<float>(s & 0x0FU);
+            float ml = minv * static_cast<float>(s >> 4U);
+            for (std::size_t l = 0; l < 16U; ++l) {
+              *y++ = dl * static_cast<float>(static_cast<int8_t>((q[l] >> shift) & 3U)) - ml;
+            }
+            s = sc[is++];
+            dl = d * static_cast<float>(s & 0x0FU);
+            ml = minv * static_cast<float>(s >> 4U);
+            for (std::size_t l = 0; l < 16U; ++l) {
+              *y++ = dl * static_cast<float>(static_cast<int8_t>((q[l + 16U] >> shift) & 3U)) - ml;
+            }
+          }
+        }
+      }
+      return true;
+    case GgmlType::kIQ2_XXS:
+      for (std::size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = p + b * spec.block_bytes;
+        const float d = strata::fp16_to_fp32(strata::read_u16(blk));
+        const uint8_t* qs = blk + 2U;
+        float* y = dst.data() + b * spec.qk;
+        for (std::size_t ib32 = 0; ib32 < 8U; ++ib32) {
+          uint32_t aux32[2] = {};
+          std::memcpy(aux32, qs + ib32 * 8U, 8U);
+          uint8_t aux8[4] = {};
+          std::memcpy(aux8, &aux32[0], 4U);
+          const float db = d * (0.5f + static_cast<float>(aux32[1] >> 28U)) * 0.25f;
+          for (std::size_t l = 0; l < 4U; ++l, y += 8U) {
+            uint8_t grid[8] = {};
+            std::memcpy(grid, iq2xxs_grid + aux8[l], 8U);
+            const uint8_t signs = ksigns_iq2xs[(aux32[1] >> (7U * l)) & 0x7FU];
+            for (std::size_t j = 0; j < 8U; ++j) {
+              y[j] = db * static_cast<float>(grid[j]) *
+                     (((signs & kmask_iq2xs[j]) != 0U) ? -1.0f : 1.0f);
+            }
+          }
+        }
+      }
+      return true;
+    case GgmlType::kIQ2_XS:
+      for (std::size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = p + b * spec.block_bytes;
+        const float d = strata::fp16_to_fp32(strata::read_u16(blk));
+        const uint8_t* qs = blk + 2U;
+        const uint8_t* sc = blk + 66U;
+        float* y = dst.data() + b * spec.qk;
+        for (std::size_t ib32 = 0; ib32 < 8U; ++ib32) {
+          const float db[2] = {
+              d * (0.5f + static_cast<float>(sc[ib32] & 0x0FU)) * 0.25f,
+              d * (0.5f + static_cast<float>(sc[ib32] >> 4U)) * 0.25f,
+          };
+          for (std::size_t l = 0; l < 4U; ++l, y += 8U) {
+            const uint16_t q16 = strata::read_u16(qs + (4U * ib32 + l) * 2U);
+            uint8_t grid[8] = {};
+            std::memcpy(grid, iq2xs_grid + (q16 & 511U), 8U);
+            const uint8_t signs = ksigns_iq2xs[(q16 >> 9U) & 0x7FU];
+            for (std::size_t j = 0; j < 8U; ++j) {
+              y[j] = db[l / 2U] * static_cast<float>(grid[j]) *
+                     (((signs & kmask_iq2xs[j]) != 0U) ? -1.0f : 1.0f);
+            }
+          }
+        }
+      }
+      return true;
+    case GgmlType::kIQ2_S:
+      for (std::size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = p + b * spec.block_bytes;
+        const float d = strata::fp16_to_fp32(strata::read_u16(blk));
+        const uint8_t* qs = blk + 2U;
+        const uint8_t* signs = blk + 34U;
+        const uint8_t* qh = blk + 66U;
+        const uint8_t* sc = blk + 74U;
+        float* y = dst.data() + b * spec.qk;
+        for (std::size_t ib32 = 0; ib32 < 8U; ++ib32, qs += 4U, signs += 4U) {
+          const float db[2] = {
+              d * (0.5f + static_cast<float>(sc[ib32] & 0x0FU)) * 0.25f,
+              d * (0.5f + static_cast<float>(sc[ib32] >> 4U)) * 0.25f,
+          };
+          for (std::size_t l = 0; l < 4U; ++l, y += 8U) {
+            const uint32_t gidx = static_cast<uint32_t>(qs[l]) |
+                                  ((static_cast<uint32_t>(qh[ib32]) << (8U - 2U * l)) & 0x300U);
+            uint8_t grid[8] = {};
+            std::memcpy(grid, iq2s_grid + (gidx & 1023U), 8U);
+            for (std::size_t j = 0; j < 8U; ++j) {
+              y[j] = db[l / 2U] * static_cast<float>(grid[j]) *
+                     (((signs[l] & kmask_iq2xs[j]) != 0U) ? -1.0f : 1.0f);
+            }
+          }
+        }
+      }
+      return true;
+    case GgmlType::kIQ1_S:
+      for (std::size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = p + b * spec.block_bytes;
+        const float d = strata::fp16_to_fp32(strata::read_u16(blk));
+        const uint8_t* qs = blk + 2U;
+        const uint8_t* qh = blk + 34U;
+        float* y = dst.data() + b * spec.qk;
+        for (std::size_t ib = 0; ib < 8U; ++ib, qs += 4U) {
+          const uint16_t qh_ib = strata::read_u16(qh + ib * 2U);
+          const float dl = d * static_cast<float>(2 * static_cast<int>((qh_ib >> 12U) & 7U) + 1);
+          const float delta = ((qh_ib & 0x8000U) != 0U) ? -IQ1S_DELTA : IQ1S_DELTA;
+          for (std::size_t l = 0; l < 4U; ++l, y += 8U) {
+            const uint32_t gidx = static_cast<uint32_t>(qs[l]) |
+                                  ((static_cast<uint32_t>((qh_ib >> (3U * l)) & 7U)) << 8U);
+            int8_t grid[8] = {};
+            std::memcpy(grid, iq1s_grid + (gidx & 2047U), 8U);
+            for (std::size_t j = 0; j < 8U; ++j) {
+              y[j] = dl * (static_cast<float>(grid[j]) + delta);
+            }
+          }
+        }
+      }
+      return true;
+    case GgmlType::kIQ1_M:
+      for (std::size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = p + b * spec.block_bytes;
+        const uint8_t* qs = blk;
+        const uint8_t* qh = blk + 32U;
+        uint16_t sc[4] = {};
+        std::memcpy(sc, blk + 48U, 8U);
+        const uint16_t d16 = static_cast<uint16_t>(
+            (sc[0] >> 12U) | ((sc[1] >> 8U) & 0x00F0U) |
+            ((sc[2] >> 4U) & 0x0F00U) | (sc[3] & 0xF000U));
+        const float d = strata::fp16_to_fp32(d16);
+        float* y = dst.data() + b * spec.qk;
+        for (std::size_t ib = 0; ib < 8U; ++ib, qs += 4U, qh += 2U) {
+          const float dl1 = d * static_cast<float>(
+              2 * static_cast<int>((sc[ib / 2U] >> (6U * (ib % 2U) + 0U)) & 7U) + 1);
+          const float dl2 = d * static_cast<float>(
+              2 * static_cast<int>((sc[ib / 2U] >> (6U * (ib % 2U) + 3U)) & 7U) + 1);
+          const uint32_t idx[4] = {
+              static_cast<uint32_t>(qs[0]) | ((static_cast<uint32_t>(qh[0]) << 8U) & 0x700U),
+              static_cast<uint32_t>(qs[1]) | ((static_cast<uint32_t>(qh[0]) << 4U) & 0x700U),
+              static_cast<uint32_t>(qs[2]) | ((static_cast<uint32_t>(qh[1]) << 8U) & 0x700U),
+              static_cast<uint32_t>(qs[3]) | ((static_cast<uint32_t>(qh[1]) << 4U) & 0x700U),
+          };
+          const float delta[4] = {
+              ((qh[0] & 0x08U) != 0U) ? -IQ1S_DELTA : IQ1S_DELTA,
+              ((qh[0] & 0x80U) != 0U) ? -IQ1S_DELTA : IQ1S_DELTA,
+              ((qh[1] & 0x08U) != 0U) ? -IQ1S_DELTA : IQ1S_DELTA,
+              ((qh[1] & 0x80U) != 0U) ? -IQ1S_DELTA : IQ1S_DELTA,
+          };
+          for (std::size_t l = 0; l < 4U; ++l, y += 8U) {
+            const float dl = (l < 2U) ? dl1 : dl2;
+            int8_t grid[8] = {};
+            std::memcpy(grid, iq1s_grid + (idx[l] & 2047U), 8U);
+            for (std::size_t j = 0; j < 8U; ++j) {
+              y[j] = dl * (static_cast<float>(grid[j]) + delta[l]);
+            }
+          }
+        }
+      }
+      return true;
     case GgmlType::kIQ4_XS:
-      return false;
+      for (std::size_t b = 0; b < nb; ++b) {
+        strata::dequantize_iq4_xs(p + b * spec.block_bytes, dst.data() + b * spec.qk);
+      }
+      return true;
   }
   return false;
 }

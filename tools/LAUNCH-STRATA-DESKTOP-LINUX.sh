@@ -32,6 +32,7 @@ MOCK_ROCMINFO=""
 MOCK_DRM_ROOT=""
 MOCK_KFD_ROOT=""
 MOCK_SWAPPINESS_FILE=""
+MOCK_PROC_SWAPS=""
 MOCK_PROC_MOUNTS=""
 MOCK_MEMLOCK=""
 
@@ -70,6 +71,7 @@ Hardware-free testing options:
   --mock-drm-root <dir>        Use a mock /sys/class/drm directory
   --mock-kfd-root <dir>        Use a mock /sys/class/kfd/kfd/topology/nodes directory
   --mock-swappiness-file <f>   Use a mock /proc/sys/vm/swappiness file
+  --mock-proc-swaps <file>     Use a mock /proc/swaps file
   --mock-proc-mounts <file>    Use a mock /proc/mounts file
   --mock-memlock <val>         Use a mock ulimit -l value (e.g., unlimited or 16777216)
 
@@ -206,6 +208,15 @@ parse_args() {
         ;;
       --mock-swappiness-file=*)
         MOCK_SWAPPINESS_FILE="${1#*=}"
+        shift
+        ;;
+      --mock-proc-swaps)
+        require_arg "$1" "$#"
+        MOCK_PROC_SWAPS="$2"
+        shift 2
+        ;;
+      --mock-proc-swaps=*)
+        MOCK_PROC_SWAPS="${1#*=}"
         shift
         ;;
       --mock-proc-mounts)
@@ -507,14 +518,30 @@ check_memlock_limit() {
 
 check_swappiness() {
   local swap_file="${MOCK_SWAPPINESS_FILE:-/proc/sys/vm/swappiness}"
+  local swaps_proc="${MOCK_PROC_SWAPS:-/proc/swaps}"
   if [[ ! -r "${swap_file}" ]]; then
-    log_warn "Swappiness file not readable (${swap_file}); cannot verify 0-SSD vm.swappiness=0."
+    log_warn "Swappiness file not readable (${swap_file}); cannot verify vm.swappiness."
     return 0
   fi
 
-  local val
+  local val has_zram=0 has_disk=0
   val="$(tr -d '[:space:]' < "${swap_file}")"
-  if [[ "${val}" == "0" ]]; then
+  if [[ -r "${swaps_proc}" ]]; then
+    if awk 'NR>1 && $1 ~ /^\/dev\/zram/ {found=1} END {exit !found}' "${swaps_proc}" 2>/dev/null; then
+      has_zram=1
+    fi
+    if awk 'NR>1 && $1 !~ /^\/dev\/zram/ {found=1} END {exit !found}' "${swaps_proc}" 2>/dev/null; then
+      has_disk=1
+    fi
+  fi
+
+  if [[ "${has_zram}" -eq 1 && "${has_disk}" -eq 0 ]]; then
+    if [[ "${val}" =~ ^[0-9]+$ ]] && (( val >= 100 )); then
+      log_pass "vm.swappiness=${val} with zram-only swap (RedStrata#1 TTM-safe >= 100)"
+    else
+      log_warn "vm.swappiness=${val} with zram-only swap (RedStrata#1 TTM stall risk; run 'sudo sysctl -w vm.swappiness=150')."
+    fi
+  elif [[ "${val}" == "0" ]]; then
     log_pass "vm.swappiness=${val} (0-SSD recommended)"
   else
     log_warn "vm.swappiness=${val} (expected 0 for strict 0-SSD policy; run 'sudo sysctl -w vm.swappiness=0')."

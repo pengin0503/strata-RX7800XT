@@ -542,8 +542,8 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_rows_kernel
                                                                    scratch_stride);
 }
 
-#if !defined(__HIPCC__)
-// Turing (INT8 pools): attn_chunk_kernel<1> bit for bit, rearranged for the SM's shared-memory pipe, which the
+#if !defined(STRATA_HIP_GFX906)
+// Turing (INT8 pools) & opt-in Wave32 HIP (STRATA_ATTN_V3=1, v0.2.37 #9519): attn_chunk_kernel<1> bit for bit, rearranged for the SM's shared-memory pipe, which the
 // default kernel saturates (its time grew with the queries even with the SMs half empty).  Three changes, none to an
 // operand or the order of an operation:
 //   - the lane's slice of the 12 query heads (8 dimensions each) is read from shared memory once, into registers,
@@ -633,7 +633,7 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_q8_v3_kerne
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
-#endif  // !defined(__HIPCC__)
+#endif  // !defined(STRATA_HIP_GFX906)
 
 // PR #540 (sskver): the same attention with fewer shuffles and less shared-memory traffic, bit for bit the kernel
 // above (same operands, same order); +7% prompt speed on a V100, where this kernel reads every prompt chunk.  It

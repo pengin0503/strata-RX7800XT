@@ -154,8 +154,10 @@ public:
 
     explicit RenewalRewardDraftGate(double probe_survival_min = kDefaultProbeSurvivalMin,
                                     double step_draft_ms = kDefaultStepDraftMs) noexcept
-        : probe_survival_min_(probe_survival_min),
-          step_draft_ms_(std::max(0.0, step_draft_ms)) {}
+        : probe_survival_min_(std::isfinite(probe_survival_min)
+                                  ? std::clamp(probe_survival_min, 0.0, 1.0)
+                                  : kDefaultProbeSurvivalMin),
+          step_draft_ms_(std::isfinite(step_draft_ms) && step_draft_ms >= 0.0 ? step_draft_ms : 0.0) {}
 
     /// Renewal-reward throughput rate: expected emitted tokens per ms including spent draft time.
     static constexpr double throughput_rate(double expected_tokens,

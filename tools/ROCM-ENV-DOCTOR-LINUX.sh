@@ -98,10 +98,26 @@ else
 
   swappiness="$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 60)"
   swap_total="$(awk '/^SwapTotal:/ {print $2+0}' /proc/meminfo 2>/dev/null || echo 1)"
-  if [[ "${swappiness}" == "0" && "${swap_total}" == "0" ]]; then
+  has_zram_swap=0
+  has_disk_swap=0
+  if [[ -r /proc/swaps ]]; then
+    if awk 'NR>1 && $1 ~ /^\/dev\/zram/ {found=1} END {exit !found}' /proc/swaps 2>/dev/null; then
+      has_zram_swap=1
+    fi
+    if awk 'NR>1 && $1 !~ /^\/dev\/zram/ {found=1} END {exit !found}' /proc/swaps 2>/dev/null; then
+      has_disk_swap=1
+    fi
+  fi
+  if [[ "${has_zram_swap}" -eq 1 && "${has_disk_swap}" -eq 0 ]]; then
+    if [[ "${swappiness}" =~ ^[0-9]+$ ]] && (( swappiness >= 100 )); then
+      add_check "zero_ssd_swap" 1 "zram-only swap with vm.swappiness=${swappiness} >= 100 (RedStrata#1 TTM-safe)"
+    else
+      add_check "zero_ssd_swap" 0 "zram-only swap with vm.swappiness=${swappiness} < 100 (TTM stall risk; set >= 100)"
+    fi
+  elif [[ "${swappiness}" == "0" && "${swap_total}" == "0" ]]; then
     add_check "zero_ssd_swap" 1 "vm.swappiness=0 and SwapTotal=0 (0-SSD OK)"
   else
-    add_check "zero_ssd_swap" 0 "vm.swappiness=${swappiness}, SwapTotal=${swap_total} kB (expected 0/0)"
+    add_check "zero_ssd_swap" 0 "vm.swappiness=${swappiness}, SwapTotal=${swap_total} kB (expected 0/0 for disk swap or >=100 for zram-only)"
   fi
 
   if awk '$2 == "/mnt/win-k-models" && $4 ~ /(^|,)ro(,|$)/ {found=1} END {exit !found}' /proc/mounts 2>/dev/null; then

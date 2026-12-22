@@ -509,7 +509,8 @@ class Ledger:
         root = private_folder("vram", folder)
         base = root / _SAFE_KEY_RE.sub("_", key)
         self.path, self.lock_path = Path(str(base) + ".json"), Path(str(base) + ".lock")
-        self.margin_mib = max(0, int(margin_mib)) if (margin_mib is not None and not isinstance(margin_mib, bool)) else None
+        clean_margin = _finite_float(margin_mib)
+        self.margin_mib = max(0, int(clean_margin)) if clean_margin is not None else None
         self.total_mib = max(0, int(total_mib)) if (isinstance(total_mib, (int, float)) and not isinstance(total_mib, bool) and math.isfinite(total_mib)) else 0
         self.engine_total = engine_total
         clean_settle = _finite_float(settle_s)

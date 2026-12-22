@@ -291,9 +291,11 @@ struct FusedDownSavingsReport {
   return true;
 }
 
-[[nodiscard]] inline bool fused_down_residual_rmsnorm_q8_1_iq3xxs(
-    std::span<const uint8_t> w_down_iq3xxs, // [H * (I/256) * 98]
-    std::span<const float> ffn_mid,         // [I], I % 256 == 0
+// Wave s11p57: generic quantized fused Down+Residual+RMSNorm+Q8_1 for all 14 GSQ-RCO types.
+[[nodiscard]] inline bool fused_down_residual_rmsnorm_q8_1_quant(
+    mckp::GgmlType type,
+    std::span<const uint8_t> w_down_quant,  // [H * row_bytes(type, I)]
+    std::span<const float> ffn_mid,         // [I], I % qk == 0
     std::span<float> residual_io,           // [H], updated in-place
     std::span<const float> next_norm_w,     // [H]
     std::span<block_q8_1> out_q8_1,         // [H / 32]
@@ -303,11 +305,11 @@ struct FusedDownSavingsReport {
     float weight_shift = GlimmerConfig::kBlockNormWeightShift) noexcept {
   const size_t h = residual_io.size();
   const size_t inter = ffn_mid.size();
-  if (h == 0U || inter == 0U) return false;
-  if ((h % kQ8_1BlockSize) != 0U || (inter % kIq3XxsBlockSize) != 0U) return false;
-  const size_t row_bytes = (inter / kIq3XxsBlockSize) * kIq3XxsBlockBytes;
+  if (h == 0U || inter == 0U || (h % kQ8_1BlockSize) != 0U) return false;
+  const size_t row_bytes = mckp::row_bytes(type, inter);
+  if (row_bytes == 0U) return false;
   if (h > (std::numeric_limits<size_t>::max() / row_bytes)) return false;
-  if (w_down_iq3xxs.size() < h * row_bytes) return false;
+  if (w_down_quant.size() < h * row_bytes) return false;
   if (next_norm_w.size() != h) return false;
   if (out_q8_1.size() != (h / kQ8_1BlockSize)) return false;
   if (!control_vec.empty() && control_vec.size() != h) return false;
@@ -319,8 +321,8 @@ struct FusedDownSavingsReport {
   double sum_sq = 0.0;
   for (size_t row = 0; row < h; ++row) {
     float proj = 0.0f;
-    if (!quant::vec_dot_quant_f32(mckp::GgmlType::kIQ3_XXS,
-                                  w_down_iq3xxs.data() + row * row_bytes,
+    if (!quant::vec_dot_quant_f32(type,
+                                  w_down_quant.data() + row * row_bytes,
                                   row_bytes,
                                   ffn_mid.data(),
                                   inter,
@@ -350,6 +352,22 @@ struct FusedDownSavingsReport {
     quantize_block_q8_1_safe(normed, &out_q8_1[b]);
   }
   return true;
+}
+
+[[nodiscard]] inline bool fused_down_residual_rmsnorm_q8_1_iq3xxs(
+    std::span<const uint8_t> w_down_iq3xxs, // [H * (I/256) * 98]
+    std::span<const float> ffn_mid,         // [I], I % 256 == 0
+    std::span<float> residual_io,           // [H], updated in-place
+    std::span<const float> next_norm_w,     // [H]
+    std::span<block_q8_1> out_q8_1,         // [H / 32]
+    std::span<const float> control_vec = {},// optional [H]
+    float control_scale = 1.0f,
+    float eps = GlimmerConfig::kPreNormEps,
+    float weight_shift = GlimmerConfig::kBlockNormWeightShift) noexcept {
+  return fused_down_residual_rmsnorm_q8_1_quant(
+      mckp::GgmlType::kIQ3_XXS,
+      w_down_iq3xxs, ffn_mid, residual_io, next_norm_w, out_q8_1,
+      control_vec, control_scale, eps, weight_shift);
 }
 
 // ============================================================================

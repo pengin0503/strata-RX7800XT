@@ -83,6 +83,8 @@ Ubuntu 24.04.5 LTS + ROCm 10.2.0 + RX 7800 XT 16 GB + Ryzen 7 9700X + 32 GB RAM.
 
 Profiles:
   --profile NAME        Serving profile (default: 256k-coding):
+                          128k-balanced 128K Linux TTM-zero-stall (RedStrata#1:
+                                        --conversation-cache-mib 0, --vram-reserve-mib 1152)
                           256k-coding   256K VRAM-Fast (K8V4, --spec 3,
                                         --think-temp 0.9 --answer-temp 0.6, Wave S/T/U)
                           512k-zero-ssd 512K Host-RAM KV Offload (20.30 GiB / 32 GB RAM,
@@ -209,7 +211,7 @@ while [[ $# -gt 0 ]]; do
       DRY_RUN=1; shift ;;
     -h|--help)
       usage; exit 0 ;;
-    256k-coding|512k-zero-ssd|japanese-chat|baseline)
+    128k-balanced|256k-coding|512k-zero-ssd|japanese-chat|baseline)
       if [[ ${POSITIONAL_PROFILE_SET} -eq 1 ]]; then
         echo -e "${C_RED}Error: duplicate positional profile '$1'.${C_RESET}" >&2
         exit 2
@@ -224,9 +226,9 @@ done
 
 # --- Validate Inputs ---
 case "${PROFILE}" in
-  256k-coding|512k-zero-ssd|japanese-chat|baseline) ;;
+  128k-balanced|256k-coding|512k-zero-ssd|japanese-chat|baseline) ;;
   *)
-    echo -e "${C_RED}Error: invalid --profile '${PROFILE}' (expected: 256k-coding | 512k-zero-ssd | japanese-chat | baseline).${C_RESET}" >&2
+    echo -e "${C_RED}Error: invalid --profile '${PROFILE}' (expected: 128k-balanced | 256k-coding | 512k-zero-ssd | japanese-chat | baseline).${C_RESET}" >&2
     exit 2 ;;
 esac
 
@@ -447,12 +449,42 @@ case "${PROFILE}" in
       --kv-grow
       --expert-cache auto
       --expert-cache-per-layer
+      --conversation-cache-mib 0
       --vram-reserve-mib "${VRAM_RESERVE_MIB}"
       --max-context 262144
       --prefill 8192
       --spec 3
       --think-temp 0.9
       --answer-temp 0.6
+    )
+    [[ -n "${NATIVE_HEAD_PATH}" ]] && ENGINE_ARGS+=(--stream-token --native-head-gguf "${NATIVE_HEAD_PATH}")
+    [[ -n "${SCRIPT_BAN_PATH}" ]]  && ENGINE_ARGS+=(--script-ban-file "${SCRIPT_BAN_PATH}")
+    [[ -n "${LORA_PATH}" ]]        && add_env "STRATA_LM_HEAD_LORA_PATH" "${LORA_PATH}"
+    ;;
+
+  128k-balanced)
+    PROFILE_DESC="128K Linux RX 7800 XT balanced (RedStrata#1: int8 KV, 0-stall, 1152 MiB reserve)"
+    apply_wave_stu_flags
+    if [[ ${ENABLE_WAVE_X} -eq 1 ]]; then
+      apply_wave_x_flags
+      PROFILE_DESC="${PROFILE_DESC} + RDNA3/Wave X Fast"
+    fi
+    ENGINE_ARGS=(
+      --native "${MODEL_PATH}"
+      --ple-gguf "${NGRAM_PATH}"
+      --ple-io "${PLE_IO_MODE}"
+      --ple-row-cache "${PLE_ROW_CACHE}"
+      --ple-inflight 256
+      --kv int8
+      --kv-resident 20480
+      --max-context 131072
+      --short-read 64
+      --pool-workers 5
+      --host-core last
+      --vram-reserve-mib 1152
+      --conversation-cache-mib 0
+      --expert-cache auto
+      --expert-cache-per-layer
     )
     [[ -n "${NATIVE_HEAD_PATH}" ]] && ENGINE_ARGS+=(--stream-token --native-head-gguf "${NATIVE_HEAD_PATH}")
     [[ -n "${SCRIPT_BAN_PATH}" ]]  && ENGINE_ARGS+=(--script-ban-file "${SCRIPT_BAN_PATH}")
@@ -479,6 +511,7 @@ case "${PROFILE}" in
       --kv-resident "${KV_RESIDENT_512K}"
       --expert-cache auto
       --expert-cache-per-layer
+      --conversation-cache-mib 0
       --vram-reserve-mib "${VRAM_RESERVE_MIB}"
       --max-context 524288
       --prefill 8192
@@ -508,6 +541,7 @@ case "${PROFILE}" in
       --kv-grow
       --expert-cache auto
       --expert-cache-per-layer
+      --conversation-cache-mib 0
       --vram-reserve-mib "${VRAM_RESERVE_MIB}"
       --max-context 262144
       --prefill 8192

@@ -403,8 +403,13 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     elif s.vision == "off":
         args = [a for a in args if a != "--vision"]
         cfg.pop("vision", None)                              # the picture reader's own settings: the server adds --vision for them
-    elif s.vision and "--vision" not in args:
-        args.append("--vision")
+    else:
+        reader = cfg.get("vision")
+        if s.vision == "cpu" and isinstance(reader, dict) and reader.get("gpu"):
+            from strata_control import vision_reader
+            cfg["vision"] = vision_reader.cpu_fallback(reader, same_program=True) or {**reader, "gpu": False}
+        if s.vision and "--vision" not in args:
+            args.append("--vision")
     cfg["args"] = args
     return cfg
 
@@ -1113,7 +1118,7 @@ class Runner:
             rocm_dirs = [d for d in (os.path.join(rocm_root, "lib"), os.path.join(rocm_root, "lib64")) if os.path.isdir(d)]
             if rocm_dirs:
                 existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
-                env["LD_LIBRARY_PATH"] = os.pathsep.join(existing + [d for d in rocm_dirs if d not in existing])
+                env["LD_LIBRARY_PATH"] = os.pathsep.join(rocm_dirs + [p for p in existing if p not in rocm_dirs])
         return env
 
     def _spawn(self, argv: list[str], *, env: dict | None = None, cwd: str | None = None) -> subprocess.Popen:
@@ -3709,9 +3714,9 @@ KNOWN_CAUSES = (
     (re.compile(r"cannot run the expert kernel|needs AVX-?512", re.I),
      "This model folder holds the pack for CPUs with AVX-512, and this PC's CPU does not have it. Run `strata setup` again: on a CPU "
      "without AVX-512 it builds the pack that runs on AVX2 CPUs (Ryzen 3000-5000, Intel Core 12th-14th generation)."),
-    (re.compile(r"no device of requested type|device not found|no (gpu|sycl|level.zero) device|permission denied.*(dri|render)", re.I),
-     "The engine could not open the graphics card. On Linux the account must be allowed to use it: add it to the render group "
-     "(`sudo usermod -aG render $USER`), log in again and start it again."),
+    (re.compile(r"no device of requested type|device not found|no (gpu|sycl|level.zero) device|permission denied.*(dri|render|kfd)", re.I),
+     "The engine could not open the graphics card. On Linux the account must be allowed to use it: add it to the render and video groups "
+     "(`sudo usermod -aG render,video $USER`), log in again and start it again."),
     (re.compile(r"out of memory|not enough (gpu |video |free )?memory|cudaerrormemory|allocation failed", re.I),
      "The card or memory ran out. Close other programs that use the card, or choose a smaller context (`--context 16k`) and start again."),
     (re.compile(r"tqk\d|no kernel|unsupported (quant|type|model)|unknown (quant|tensor) type", re.I),
@@ -3829,7 +3834,7 @@ def explain_engine_exit(result: dict, config: Path | None, marks: dict | None = 
         stage = "The engine stopped while it was loading the model" + (f" (exit code {code})" if code not in (None, 0) else "")
     else:
         stage = f"The server did not become ready ({state}: {why or 'see the engine log'})"
-    hsa = HSA_START.search(" ".join(lines + [str(why or "")]))   # the runtime's own text is kept out of the sentence (it is in the log)
+    hsa = None if vram_cause else HSA_START.search(" ".join(lines + [str(why or "")]))   # the runtime's own text is kept out of the sentence (it is in the log)
     if hsa:
         # a real cause in the same log (out of memory, no permission on the card ...) wins: its line is the cause shown
         real = next((x for x in reversed(lines) if any(p.search(x) for p, _ in KNOWN_CAUSES)), None)
@@ -3897,3 +3902,52 @@ def _log_hint(config: Path | None, error: object = None) -> str:
     if log:
         return "The engine did not get as far as writing its log, so the reason is the message above (`strata logs` has the server's own)."
     return "The engine's log has the reason (strata logs, or the log named in the run config)."
+
+
+def check_linux_zram_swappiness(
+    swaps_text: str | None = None,
+    swappiness: int | None = None,
+) -> dict[str, object]:
+    """Wave s11p51 (RedStrata#1): distinguish disk swap from zram-only swap on Linux.
+    On zram-only hosts, very low vm.swappiness (< 100, e.g. 10) correlates with 11-14 TTM stalls;
+    keeping vm.swappiness >= 100 (e.g. 100-150) avoids stalls."""
+    if swaps_text is None:
+        try:
+            swaps_text = Path("/proc/swaps").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            swaps_text = ""
+    if swappiness is None:
+        try:
+            swappiness = int(Path("/proc/sys/vm/swappiness").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            swappiness = None
+
+    devs: list[str] = []
+    for line in swaps_text.splitlines()[1:]:
+        parts = line.split()
+        if parts:
+            devs.append(parts[0])
+    zram_devs = [d for d in devs if d.startswith("/dev/zram")]
+    disk_devs = [d for d in devs if not d.startswith("/dev/zram")]
+
+    status = "ok"
+    warning = ""
+    if disk_devs and swappiness is not None and swappiness > 1:
+        status = "disk_swap_high_swappiness"
+        warning = (
+            f"Disk swap active ({', '.join(disk_devs)}) with vm.swappiness={swappiness}; "
+            "set vm.swappiness=0 or disable disk swap to avoid SSD spill."
+        )
+    elif zram_devs and not disk_devs and swappiness is not None and swappiness < 100:
+        status = "zram_low_swappiness_ttm_risk"
+        warning = (
+            f"zram-only swap active ({', '.join(zram_devs)}) with low vm.swappiness={swappiness}; "
+            "RedStrata#1 observed 11-14 TTM stalls at swappiness=10 on RX 7800 XT — keep vm.swappiness>=100 (e.g. 150) on zram."
+        )
+    return {
+        "status": status,
+        "zram_devs": zram_devs,
+        "disk_devs": disk_devs,
+        "swappiness": swappiness,
+        "warning": warning,
+    }

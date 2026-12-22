@@ -43,7 +43,7 @@ struct DraftSamplingParams {
   float temperature = 1.0f;
   float top_p = 0.95f;
   uint32_t top_k = 64;
-  [[nodiscard]] bool is_greedy() const noexcept { return temperature <= 1e-6f; }
+  [[nodiscard]] bool is_greedy() const noexcept { return !std::isfinite(temperature) || temperature <= 1e-6f; }
 };
 
 enum class SpecRegime : uint8_t {
@@ -320,10 +320,12 @@ class AdaptiveSpecController {
     if (drafted > 0) {
       const uint32_t clamped_acc = std::min(accepted, drafted);
       const float inst_acc = static_cast<float>(clamped_acc) / static_cast<float>(drafted);
-      const float inst_tau = static_cast<float>(clamped_acc + 1U);
+      const float inst_tau = static_cast<float>(clamped_acc) + 1.0f;
       ema_acc_ = (1.0f - cfg_.ema_alpha) * ema_acc_ + cfg_.ema_alpha * inst_acc;
       ema_tau_ = (1.0f - cfg_.ema_alpha) * ema_tau_ + cfg_.ema_alpha * inst_tau;
-      width_ctrl_.observe(static_cast<int>(clamped_acc), static_cast<int>(drafted));
+      constexpr uint32_t kMaxInt = static_cast<uint32_t>(std::numeric_limits<int>::max());
+      width_ctrl_.observe(static_cast<int>(std::min(clamped_acc, kMaxInt)),
+                          static_cast<int>(std::min(drafted, kMaxInt)));
     }
     if (cooldown_ > 0) {
       --cooldown_;
@@ -392,9 +394,18 @@ class AdaptiveSpecController {
 
  private:
   static Config sanitize_cfg(Config c) noexcept {
-    // Wave s11p38: clamp ema_alpha to (0, 1] so NaN/out-of-range alpha cannot poison EMAs.
+    // Wave s11p38/s11p56: sanitize ema_alpha, max_draft_len, probe_draft_len, and min_speedup_gain.
     if (!std::isfinite(c.ema_alpha) || c.ema_alpha <= 0.0f || c.ema_alpha > 1.0f) {
       c.ema_alpha = 0.15f;
+    }
+    if (c.max_draft_len > DFlash2Config::kMaxDraftTokens) {
+      c.max_draft_len = DFlash2Config::kMaxDraftTokens;
+    }
+    if (c.probe_draft_len > c.max_draft_len) {
+      c.probe_draft_len = c.max_draft_len;
+    }
+    if (!std::isfinite(c.min_speedup_gain) || c.min_speedup_gain < 0.0f) {
+      c.min_speedup_gain = 1.05f;
     }
     return c;
   }

@@ -422,16 +422,16 @@ inline bool env_bool_default_off(const char* name) {
 inline RunEnvSnapshot capture_run_env() {
     RunEnvSnapshot s;
     const char* wmma_v = raw("STRATA_WMMA_GEMM");
-    const bool explicit_off = (wmma_v != nullptr && wmma_v[0] == '0' && wmma_v[1] == '\0');
+    const bool explicit_off = (wmma_v != nullptr && is_false_token(wmma_v));
     const char* wmma_v2_env = raw("STRATA_WMMA_GEMM_V2");
     s.wmma_v2 = (wmma_v2_env != nullptr && parse_int_or_zero(wmma_v2_env) > 0);
-    s.wmma_on = (wmma_v != nullptr && wmma_v[0] != '\0' && wmma_v[0] != '0') || s.wmma_v2;
+    s.wmma_on = value_default_off(wmma_v) || s.wmma_v2;
     if (!s.wmma_on && !explicit_off) {
         const char* wmma_sw = raw("STRATA_RDNA3_WMMA_SWIZZLE");
         s.wmma_on = (wmma_sw != nullptr && parse_int_or_zero(wmma_sw) > 0);
     }
     const char* bf16_v = raw("STRATA_WMMA_BF16");
-    s.wmma_bf16_on = (bf16_v == nullptr) || (bf16_v[0] != '\0' && bf16_v[0] != '0');
+    s.wmma_bf16_on = (bf16_v == nullptr) || value_default_off(bf16_v);
 
     const char* pf_v = raw("STRATA_PF_GEMM");
     const char* pad_v = raw("STRATA_PF_PAD");
@@ -451,11 +451,11 @@ inline RunEnvSnapshot capture_run_env() {
 
     const char* spfg_v = raw("STRATA_PF_SHARED_PFG");
     s.shared_pfg_on = value_default_off(spfg_v);
-    s.shared_pfg_is_zero = (spfg_v != nullptr && std::strcmp(spfg_v, "0") == 0);
+    s.shared_pfg_is_zero = (spfg_v != nullptr && is_false_token(spfg_v));
 
     const char* w16_v = raw("STRATA_PF_W16_CACHE_MIB");
     s.w16_cache_set = (w16_v != nullptr);
-    s.w16_cache_nonzero = (w16_v != nullptr && std::strcmp(w16_v, "0") != 0);
+    s.w16_cache_nonzero = (w16_v != nullptr && !is_false_token(w16_v));
 
     s.qsa_verify_fused = env_bool_default_off("STRATA_QSA_VERIFY_FUSED");
     return s;

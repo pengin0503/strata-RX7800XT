@@ -518,7 +518,8 @@ class ContiguousFlatFlashView {
     }
     const uint64_t required_bytes =
         static_cast<uint64_t>(seg.token_count) * static_cast<uint64_t>(seg.stride_bytes);
-    if (seg.byte_size < required_bytes) {
+    if (seg.byte_size < required_bytes ||
+        required_bytes > (std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(seg.base_addr))) {
       decision_.reason = FlatViewFallbackReason::kInsufficientBytes;
       return decision_;
     }
@@ -547,6 +548,9 @@ class ContiguousFlatFlashView {
       std::span<const uintptr_t> page_bases,
       uint32_t in_token_byte_offset = 0U) const noexcept {
     if (decision_.use_flat_flash) {
+      if (token_idx >= decision_.token_count || in_token_byte_offset >= decision_.stride_bytes) {
+        return 0ULL;
+      }
       ++flat_lookups_;
       return decision_.flat_base_addr +
              static_cast<uint64_t>(token_idx) * static_cast<uint64_t>(decision_.stride_bytes) +

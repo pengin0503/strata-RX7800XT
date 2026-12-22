@@ -916,7 +916,8 @@ class ThinkingBudgetControllerV2:
         skill_memory: ReasoningSkillMemory | None = None,
         close_sequence: str = DEFAULT_CLOSE_SEQUENCE,
     ) -> None:
-        self.min_think_max_tokens = max(DEFAULT_MIN_THINK_MAX_TOKENS, min_think_max_tokens)
+        safe_min_think = int(min_think_max_tokens) if _is_finite_number(min_think_max_tokens) else DEFAULT_MIN_THINK_MAX_TOKENS
+        self.min_think_max_tokens = max(DEFAULT_MIN_THINK_MAX_TOKENS, safe_min_think)
         self.profiles: dict[ThinkingRegime, RegimeProfile] = dict(DEFAULT_REGIME_PROFILES)
         if profiles:
             self.profiles.update(profiles)
@@ -1021,7 +1022,8 @@ class ThinkingBudgetControllerV2:
                     mode="short",
                 )
 
-        enforced_max = max(self.min_think_max_tokens, requested_max_tokens or 0)
+        safe_req_max = int(requested_max_tokens) if _is_finite_number(requested_max_tokens) else 0
+        enforced_max = max(self.min_think_max_tokens, safe_req_max)
         self._decs.reset(profile)
         self._eat.reset(profile)
         self._recent_text_buf = ""
@@ -1062,7 +1064,7 @@ class ThinkingBudgetControllerV2:
             plan = self.prepare_turn(prompt="")
 
         profile = plan.profile
-        think_tokens_used = max(0, int(think_tokens_used))
+        think_tokens_used = max(0, int(think_tokens_used)) if _is_finite_number(think_tokens_used) else 0
 
         if chunk_text:
             if not self._has_struct_marker:
@@ -1275,7 +1277,7 @@ def simulate_reasoning_trace(
         regime_override=regime_override,
     )
 
-    baseline_tokens = sum(max(0, int(c.tokens)) for c in chunks)
+    baseline_tokens = sum(max(0, int(c.tokens)) if _is_finite_number(c.tokens) else 0 for c in chunks)
     critical_total = sum(1 for c in chunks if c.is_critical_step)
     critical_preserved = 0
     used_tokens = 0
@@ -1290,7 +1292,7 @@ def simulate_reasoning_trace(
         else 0.0
     )
     for chunk in chunks:
-        effective_chunk_tokens = max(0, int(chunk.tokens))
+        effective_chunk_tokens = max(0, int(chunk.tokens)) if _is_finite_number(chunk.tokens) else 0
         if skip_clamped > 0.0 and not chunk.is_critical_step and effective_chunk_tokens > 0:
             effective_chunk_tokens = max(1, int(round(effective_chunk_tokens * (1.0 - skip_clamped))))
 

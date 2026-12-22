@@ -16,6 +16,7 @@ inline constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
 
 // Exact add-on byte constants (RX 7800 XT 16 GiB target stack)
 inline constexpr uint64_t kDFlash2Q4_0Bytes = 1589137900ULL;      // 1.48 GiB (bartowski Q4_0)
+inline constexpr uint64_t kDFlash2Q4_KBytes = 1650000000ULL;      // 1.65 GB (dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf)
 inline constexpr uint64_t kMmprojQ4KMBytes = 1664299827ULL;       // 1.55 GiB (Unsloth Q4_K_M)
 inline constexpr uint64_t kCoderDistillLoraBytes = 200ULL * kMiB; // 209,715,200 B (Fable-5.1 Coder LoRA FP16)
 inline constexpr uint64_t kCoderDistillLoraQ8Bytes = 107ULL * kMiB; // ~106.2 MiB (Q8_0 LoRA)
@@ -45,6 +46,7 @@ struct ModelParams {
   static constexpr uint64_t kLayerNorm = 4ULL * GlimmerConfig::kHiddenSize;    // 26,624 (4 block norms)
   static constexpr uint64_t kEmbed =
       uint64_t{GlimmerConfig::kVocabSize} * GlimmerConfig::kHiddenSize;        // 1,344,831,488
+  static constexpr uint64_t kEmbedBf16Bytes = kEmbed * 2ULL;                   // 2,689,662,976 B (~2.69 GB)
   static constexpr uint64_t kLmHead = kEmbed;
   static constexpr uint64_t kKvElemsPerTokLayer =
       2ULL * GlimmerConfig::kNumKvHeads * GlimmerConfig::kHeadDim;             // 512
@@ -69,7 +71,10 @@ enum class WeightQuant : uint8_t {
   kKldqQ3KM,        // Akahsizrr KLDQ-v4 MCKP-Q3_K_M (12.74 GiB, Mean KL 0.0309, Top-1 92.98%)
   kKldqIq3S,        // Akahsizrr KLDQ-v4 MCKP-IQ3_S  (11.66 GiB, pairs with dflash-Q4_0 = 13.14 GiB)
   kUdQ3KXl,         // Unsloth UD-Q3_K_XL            (13.15 GiB, Mean KL 0.0309, Top-1 92.33%)
-  kMagnitudeIq3Xxs  // magnitudedev IQ3_XXS scale-only QAD (11.29 GB, Eval KL 0.06468 vs Q4_K 0.09468, Top-1 92.481%)
+  kMagnitudeIq3Xxs, // magnitudedev IQ3_XXS scale-only QAD (11.29 GB, Eval KL 0.06468 vs Q4_K 0.09468, Top-1 92.481%)
+  kGsqRcoIq3Xxs,    // ISTA-DASLab GSQ-RCO IQ3_XXS (9.94 GB GPU + 2.69 GB BF16 embd CPU RAM = 12.63 GB, 93.66 avg)
+  kGsqRcoIq3S,      // ISTA-DASLab GSQ-RCO IQ3_S   (10.75 GB GPU + 2.69 GB BF16 embd CPU RAM = 13.44 GB, 92.80 avg)
+  kGsqRcoIq2S       // ISTA-DASLab GSQ-RCO IQ2_S   (9.12 GB GPU + 2.69 GB BF16 embd CPU RAM = 11.81 GB, 92.15 avg)
 };
 
 enum class KvFormat : uint8_t {
@@ -122,6 +127,9 @@ struct QuantQualityMeta {
     case WeightQuant::kKldqIq3S:        return {"KLDQ-v4-IQ3_S",     256, 110, 12519829668ULL, true};
     case WeightQuant::kUdQ3KXl:         return {"UD-Q3_K_XL",        256, 114, 14119704986ULL, true};
     case WeightQuant::kMagnitudeIq3Xxs: return {"Magnitude-IQ3_XXS", 256, 98,  11290000000ULL, true};
+    case WeightQuant::kGsqRcoIq3Xxs:    return {"GSQ-RCO-IQ3_XXS",   256, 98,   9940000000ULL, true};
+    case WeightQuant::kGsqRcoIq3S:      return {"GSQ-RCO-IQ3_S",     256, 110, 10750000000ULL, true};
+    case WeightQuant::kGsqRcoIq2S:      return {"GSQ-RCO-IQ2_S",     256, 82,   9120000000ULL, true};
   }
   return {"Q4_K", 256, 144, 15690000000ULL, false};
 }
@@ -165,6 +173,18 @@ struct QuantQualityMeta {
   }
   if (s == "Magnitude-IQ3_XXS" || s == "magnitude-iq3_xxs" || s == "magnitude-iq3xxs") {
     out = WeightQuant::kMagnitudeIq3Xxs;
+    return true;
+  }
+  if (s == "GSQ-RCO-IQ3_XXS" || s == "gsq-rco-iq3_xxs" || s == "gsq-rco-iq3xxs") {
+    out = WeightQuant::kGsqRcoIq3Xxs;
+    return true;
+  }
+  if (s == "GSQ-RCO-IQ3_S" || s == "gsq-rco-iq3_s") {
+    out = WeightQuant::kGsqRcoIq3S;
+    return true;
+  }
+  if (s == "GSQ-RCO-IQ2_S" || s == "gsq-rco-iq2_s") {
+    out = WeightQuant::kGsqRcoIq2S;
     return true;
   }
   return false;
@@ -244,6 +264,9 @@ struct PlanRequest {
   uint32_t ubatch = 512;
   uint64_t vram_safety_floor_bytes = 0ULL;  // 0 => defaults to hw.vram_reserve_bytes
   bool enforce_zero_ssd = true;
+  // Wave s11p57: optional CPU-resident token_embd (0 GPU VRAM, accounted in ram_pinned).
+  Residency token_embd = Residency::kGpuVram;
+  uint64_t token_embd_bytes = 0ULL;
 };
 
 struct ResidencyPlan {
@@ -259,6 +282,8 @@ struct ResidencyPlan {
   uint64_t act_bytes = 0;
   uint64_t adapter_vram_bytes = 0;
   Residency resolved_vision = Residency::kDisabled;
+  // Wave s11p58: propagated token_embd residency (default kGpuVram; kPinnedHostRam for 0-VRAM BF16).
+  Residency resolved_token_embd = Residency::kGpuVram;
 };
 
 [[nodiscard]] constexpr ResidencyPlan plan_0ssd(const TargetHardware& hw,
@@ -304,6 +329,7 @@ struct ResidencyPlan {
     }
   }
   p.resolved_vision = eff_vision;
+  p.resolved_token_embd = req.token_embd;
 
   vram_aux = sat_add_u64(vram_aux, eff_vision == Residency::kGpuVram ? req.vision_bytes : 0ULL);
 
@@ -319,7 +345,8 @@ struct ResidencyPlan {
     p.vram_used = sat_add_u64(vram_aux, total_weights);
   } else {
     const uint64_t deficit = total_weights - vram_for_weights;
-    const uint64_t offload_layers = (deficit + per_layer - 1ULL) / per_layer;
+    const uint64_t offload_layers =
+        (deficit / per_layer) + ((deficit % per_layer) != 0ULL ? 1ULL : 0ULL);
     if (offload_layers > GlimmerConfig::kNumLayers) {
       return p;
     }
@@ -334,6 +361,7 @@ struct ResidencyPlan {
   ram_p = sat_add_u64(ram_p, eff_vision == Residency::kPinnedHostRam ? req.vision_bytes : 0ULL);
   ram_p = sat_add_u64(ram_p, req.lora == Residency::kPinnedHostRam ? req.lora_bytes : 0ULL);
   ram_p = sat_add_u64(ram_p, req.control_vector == Residency::kPinnedHostRam ? req.control_vector_bytes : 0ULL);
+  ram_p = sat_add_u64(ram_p, req.token_embd == Residency::kPinnedHostRam ? req.token_embd_bytes : 0ULL);
   p.ram_pinned = ram_p;
 
   const bool ram_ok = !req.enforce_zero_ssd || (p.ram_pinned <= hw.ram_total_bytes);
@@ -550,5 +578,35 @@ static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_unsloth_ud_q3kxl_mmproj_
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_unsloth_ud_q3kxl_mmproj_cpu(131072)).gpu_layers == 52);
 static_assert(plan_0ssd(kRx7800XtHeadless, build_7800xt_auto_profile(ProfileMode::kCoder, 131072)).gpu_layers == 52);
 static_assert(plan_0ssd(kRx7800XtHeadless, build_7800xt_auto_profile(ProfileMode::kChat, 131072)).gpu_layers == 52);
+
+// Wave s11p57: ISTA-DASLab GSQ-RCO-IQ3_XXS (9.94 GB GPU + 2.69 GB BF16 token_embd CPU RAM)
+// + DFlash-2 Q4_K (1.65 GB GPU) = 11.59 GB GPU weights+drafter, 0-SSD on RX 7800 XT 16 GiB.
+[[nodiscard]] constexpr PlanRequest preset_7800xt_gsq_rco_iq3xxs(
+    uint32_t context_len = 131072,
+    bool enable_dflash2 = true,
+    bool enable_lora = true,
+    bool enable_control_vector = true,
+    bool enable_mmproj_cpu = false) noexcept {
+  PlanRequest r{};
+  r.quant = WeightQuant::kGsqRcoIq3Xxs;
+  r.context_len = context_len;
+  r.swa_kv_fmt = KvFormat::kFp16;
+  r.global_kv_fmt = (context_len <= 131072U) ? KvFormat::kQ8_0 : KvFormat::kQ4_0;
+  r.dflash2 = enable_dflash2 ? Residency::kGpuVram : Residency::kDisabled;
+  r.dflash2_bytes = kDFlash2Q4_KBytes;
+  r.vision = enable_mmproj_cpu ? Residency::kPinnedHostRam : Residency::kDisabled;
+  r.vision_bytes = kMmprojQ4KMBytes;
+  r.lora = enable_lora ? Residency::kGpuVram : Residency::kDisabled;
+  r.lora_bytes = kCoderDistillLoraBytes;
+  r.control_vector = enable_control_vector ? Residency::kGpuVram : Residency::kDisabled;
+  r.control_vector_bytes = kRefusalControlVecBytes;
+  r.token_embd = Residency::kPinnedHostRam;
+  r.token_embd_bytes = ModelParams::kEmbedBf16Bytes;
+  return r;
+}
+
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs(131072)).feasible);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs(131072)).gpu_layers == 52);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs(131072)).ram_pinned >= ModelParams::kEmbedBf16Bytes);
 
 }  // namespace strata::glimmer::mem

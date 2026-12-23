@@ -18,6 +18,7 @@ Evaluates four mandatory gates on real RX 7800 XT (gfx1101) hardware:
 
 Verdict:
   - PASS_DEFAULT_ON_READY : all 4 gates pass -> safe to flip kDefaultEnableIq3I8Wmma = true
+  - PASS_SCREENING_ONLY   : a non-default profile or extra flags pass this short screen
   - KEEP_OPT_IN           : any gate fails or missing -> keep default OFF
 
 Usage:
@@ -25,6 +26,15 @@ Usage:
   python3 tools/rx7800xt_glimmer_i8_quality_gate.py --dry-run \\
       --binary ./build/strata-glimmer --model /path/to/glimmer.gguf \\
       --dflash-model /path/to/dflash2.gguf
+
+W12 short screening (reuse current local model and drafter; no new weights):
+  python3 tools/rx7800xt_glimmer_i8_quality_gate.py --profile w12 --repeats 1 \
+      --binary ./build-glimmer-ninja/strata-glimmer --model /path/to/current.gguf \
+      --dflash-model /path/to/dflash2.gguf --out-dir w12_screen
+  Use --dry-run first. Both arms inherit the same unrelated environment,
+  including ring and KV layout settings. The pair toggles only the two W12 flags.
+  The short Needle fixtures are not 32K/256K qualification, regardless of --ctx.
+  One repeat is screening, not a robust performance measurement.
 """
 
 from __future__ import annotations
@@ -47,7 +57,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 
 DEFAULT_KL_MEAN_MAX = 0.001
 DEFAULT_KL_P95_MAX = 0.005
@@ -57,8 +67,9 @@ DEFAULT_NEEDLE_REQUIRED = 3
 
 VERDICT_PASS = "PASS_DEFAULT_ON_READY"
 VERDICT_KEEP = "KEEP_OPT_IN"
+VERDICT_SCREEN = "PASS_SCREENING_ONLY"
 
-PROFILE_CHOICES: Tuple[str, ...] = ("s11p41", "s11p42", "s11p43", "s11p44", "s11p45", "s11p46", "s11p47", "s11p48", "s11p49", "s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "all")
+PROFILE_CHOICES: Tuple[str, ...] = ("s11p41", "s11p42", "s11p43", "s11p44", "s11p45", "s11p46", "s11p47", "s11p48", "s11p49", "s11p50", "s11p51", "s11p52", "s11p53", "s11p54", "s11p55", "s11p56", "s11p57", "s11p58", "s11p59", "w12", "all")
 
 PROFILE_CANDIDATE_ENV: Dict[str, Dict[str, str]] = {
     "s11p41": {
@@ -279,6 +290,10 @@ PROFILE_CANDIDATE_ENV: Dict[str, Dict[str, str]] = {
         "STRATA_GLIMMER_EMBD_CPU": "1",
         "STRATA_GLIMMER_LMHEAD_W3": "1",
     },
+    "w12": {
+        "STRATA_GLIMMER_SWA_WMMA_PREFILL": "1",
+        "STRATA_GLIMMER_GLOBAL_Q8_WMMA": "1",
+    },
 }
 
 DEFAULT_HOST_TESTS: Tuple[str, ...] = (
@@ -313,6 +328,12 @@ def parse_extra_env(items: Sequence[str]) -> Dict[str, str]:
         key = key.strip()
         if not key:
             raise ValueError(f"Invalid --extra-env {item!r}: empty key")
+        if not re.fullmatch(r"STRATA_[A-Z0-9_]+", key) or key in {
+            "STRATA_GLIMMER_DUMP_LOGITS_PATH",
+            "STRATA_GLIMMER_DUMP_LOGITS_MAX_ROUNDS",
+            "STRATA_GLIMMER_DIAG",
+        }:
+            raise ValueError(f"Unsupported comparison flag {key!r}")
         parsed[key] = val
     return parsed
 
@@ -706,8 +727,14 @@ def evaluate_gate_verdict(
     elif swap_delta != (0, 0):
         reasons.append(f"swap_nonzero:{swap_delta}")
 
-    # Verify 128-tok speed does not regress when both arms exist
     by_tok_arm = {(s.tokens, s.arm): s for s in speed_results}
+    for tokens in (64, 128):
+        for arm in ("default", "i8_wmma"):
+            metric = by_tok_arm.get((tokens, arm))
+            if (metric is None or not metric.tok_s_runs or
+                not all(math.isfinite(v) and v > 0 for v in
+                        [*metric.tok_s_runs, metric.tok_s_median])):
+                reasons.append(f"invalid_speed:{tokens}:{arm}")
     if (128, "default") in by_tok_arm and (128, "i8_wmma") in by_tok_arm:
         base_spd = by_tok_arm[(128, "default")].tok_s_median
         i8_spd = by_tok_arm[(128, "i8_wmma")].tok_s_median
@@ -758,17 +785,53 @@ def parse_speed_output(stdout_text: str) -> Tuple[float, Optional[float], Option
     )
 
 
+# The actual --run-gpu summary distinguishes prefill from decode and reports
+# generated token count. Do not accept prefill or diagnostics as decode.
+_DECODE_RE = re.compile(
+    r"^  Decode : (\d+) tok in ([0-9.]+) ms \(([0-9.]+) tok/s, [0-9.]+ ms/tok\)$",
+    re.MULTILINE,
+)
+
+
+def parse_live_speed(stdout: str, tokens: int) -> float:
+    matches = list(_DECODE_RE.finditer(stdout))
+    if len(matches) != 1:
+        return 0.0
+    count, ms, tok_s = matches[0].groups()
+    try:
+        elapsed, speed = float(ms), float(tok_s)
+    except ValueError:
+        return 0.0
+    if int(count) != tokens or not all(math.isfinite(v) and v > 0 for v in (elapsed, speed)):
+        return 0.0
+    return speed
+
+
+def generated_answer(stdout: str) -> str:
+    parts = stdout.splitlines()
+    markers = [i for i, line in enumerate(parts) if line.startswith("  Output : ")]
+    if len(markers) != 1:
+        return ""
+    i = markers[0]
+    return "\n".join([parts[i][len("  Output : "):], *parts[i+1:]]).strip()
+
+
 def render_markdown_report(report: Dict[str, object]) -> str:
     lines: List[str] = []
-    lines.append("# RX 7800 XT Glimmer 1.5-30B IQ3_XXS INT8-WMMA Quality & Speed Gate")
+    lines.append("# RX 7800 XT Glimmer 1.5-30B Quality & Speed Gate")
     lines.append("")
     lines.append(f"- Timestamp: `{report['timestamp_utc']}`")
     lines.append(f"- Verdict: **`{report['verdict']}`**")
+    if "profile" in report:
+        lines.append(f"- Profile: `{report['profile']}`")
+        lines.append(f"- Pair overrides: `{json.dumps(report['profile_envs'], sort_keys=True)}`")
+    if report["verdict"] == VERDICT_SCREEN:
+        lines.append("- Screening only: no default promotion. Full long-context/held-out qualification remains required.")
     lines.append(f"- Swap Delta `(pswpin, pswpout)`: `{report['swap_delta']}`")
     if report["failure_reasons"]:
         lines.append(f"- Failure Reasons: `{', '.join(report['failure_reasons'])}`")
     lines.append("")
-    lines.append("## KLD Gate (Baseline vs `STRATA_GLIMMER_IQ3_I8_WMMA=1`)")
+    lines.append("## KLD Gate (Baseline vs candidate)")
     lines.append("")
     lines.append("| Case | Rows | KL Mean | KL p95 | KL Max | TV Mean | Top-1 | Top-5 | Pass |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
@@ -779,7 +842,7 @@ def render_markdown_report(report: Dict[str, object]) -> str:
             f"{k['top5_agreement']*100:.2f}% | {'PASS' if k['passed'] else 'FAIL'} |"
         )
     lines.append("")
-    lines.append("## Needle 3/3 Gate (`STRATA_GLIMMER_IQ3_I8_WMMA=1`)")
+    lines.append("## Needle 3/3 Gate (candidate)")
     lines.append("")
     lines.append("| Case | Expected | Found |")
     lines.append("|---|---|---|")
@@ -852,6 +915,8 @@ def run_self_test() -> int:
             NeedleResult(NEEDLE_CASES[2][0], NEEDLE_CASES[2][1], True, NEEDLE_CASES[2][1]),
         ]
         speed_ok = [
+            SpeedArmMetrics(64, "default", [86.0], 86.0, None, None, None),
+            SpeedArmMetrics(64, "i8_wmma", [90.0], 90.0, None, None, None),
             SpeedArmMetrics(128, "default", [86.1, 86.24, 86.4], 86.24, 51.17, 7.73, 5.08),
             SpeedArmMetrics(128, "i8_wmma", [98.5, 99.8, 100.2], 99.8, 40.5, 7.2, 5.08),
         ]
@@ -912,13 +977,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--self-test", action="store_true", help="Run offline synthetic self-test and exit")
     ap.add_argument("--dry-run", action="store_true", help="Print hardware command plan without executing")
     ap.add_argument("--binary", default="./build/strata-glimmer", help="Path to strata-glimmer binary")
-    ap.add_argument("--model", default="", help="Path to Muse Glimmer 1.5-30B IQ3_XXS GGUF")
+    ap.add_argument("--model", default="", help="Path to the selected local Muse Glimmer GGUF")
     ap.add_argument("--dflash-model", default="", help="Path to DFlash-2 INT4 Q4_K GGUF")
     ap.add_argument("--ctx", type=int, default=4096, help="Context length (default: 4096)")
     ap.add_argument("--kld-rounds", type=int, default=4, help="Verify rounds to dump per KLD prompt (default: 4)")
     ap.add_argument("--repeats", type=int, default=3, help="Runs per speed arm for median (default: 3)")
     ap.add_argument("--out-dir", default="glimmer_i8_gate_out", help="Output directory for logits & reports")
-    ap.add_argument("--profile", choices=PROFILE_CHOICES, default="s11p41", help="Flag bundle profile to gate (default: s11p41)")
+    ap.add_argument("--profile", choices=PROFILE_CHOICES, default="s11p41", help="One named flag pair (default: s11p41; all is dry-run only)")
     ap.add_argument("--extra-env", action="append", default=[], metavar="KEY=VAL", help="Repeatable KEY=VAL env override for candidate runs")
     ap.add_argument("--run-host-tests", action="store_true", help="Compile and run host C++20 pre-flight tests before GPU runs")
     args = ap.parse_args(argv)
@@ -960,7 +1025,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "kld_cases": len(KLD_PROMPTS),
             "kld_rounds_per_case": args.kld_rounds,
             "needle_cases": len(NEEDLE_CASES),
-            "speed_arms": ["default (STRATA_GLIMMER_IQ3_I8_WMMA=0)", "i8_wmma (STRATA_GLIMMER_IQ3_I8_WMMA=1)"],
+            "speed_arms": ["default (baseline_env)", "i8_wmma (candidate_env)"],
             "speed_tokens": [64, 128],
             "repeats": args.repeats,
             "sample_kld_cmd": build_runner_cmd(
@@ -970,6 +1035,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0
+
+    if args.profile == "all":
+        ap.error("--profile all is a dry-run inventory; run one named profile per live invocation")
+    if args.repeats <= 0 or args.kld_rounds <= 0 or args.ctx <= 0:
+        ap.error("repeats, kld-rounds and ctx must be positive")
+    base_overrides, candidate_overrides = resolve_profile_env(args.profile, extra_env)
+    if base_overrides == candidate_overrides:
+        ap.error("baseline and candidate overrides are identical")
+    common_env = os.environ.copy()
+    for key in ("GPU_MAX_HW_QUEUES", "STRATA_GLIMMER_DUMP_LOGITS_PATH",
+                "STRATA_GLIMMER_DUMP_LOGITS_MAX_ROUNDS", "STRATA_GLIMMER_DIAG"):
+        common_env.pop(key, None)
+    arm_env = {
+        "0": {**common_env, **base_overrides},
+        "1": {**common_env, **candidate_overrides},
+    }
 
     if not args.model:
         print("Error: --model is required unless --self-test or --dry-run is set", file=sys.stderr)
@@ -1008,27 +1089,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for arm_val, dump_path in (("0", base_file), ("1", i8_file)):
             if dump_path.exists():
                 dump_path.unlink()
-            env = os.environ.copy()
-            env.pop("GPU_MAX_HW_QUEUES", None)
-            env["STRATA_GLIMMER_IQ3_I8_WMMA"] = arm_val
+            env = arm_env[arm_val].copy()
             env["STRATA_GLIMMER_DUMP_LOGITS_PATH"] = str(dump_path)
             env["STRATA_GLIMMER_DUMP_LOGITS_MAX_ROUNDS"] = str(args.kld_rounds)
             cmd = build_runner_cmd(args.binary, args.model, args.dflash_model, prompt, max(64, args.kld_rounds * 16), args.ctx)
             subprocess.run(cmd, env=env, check=True)
         kld_results.append(compare_logit_files(cid, base_file, i8_file))
 
-    # 2. Needle 3/3 Gate (under i8-WMMA=1)
+    # 2. Needle 3/3 Gate (candidate)
     needle_results: List[NeedleResult] = []
     for cid, expected, prompt in NEEDLE_CASES:
-        env = os.environ.copy()
-        env.pop("GPU_MAX_HW_QUEUES", None)
-        env["STRATA_GLIMMER_IQ3_I8_WMMA"] = "1"
-        env.pop("STRATA_GLIMMER_DUMP_LOGITS_PATH", None)
+        env = arm_env["1"].copy()
         cmd = build_runner_cmd(args.binary, args.model, args.dflash_model, prompt, 32, args.ctx)
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
-        combined = proc.stdout + "\n" + proc.stderr
+        answer = generated_answer(proc.stdout)
         needle_results.append(
-            NeedleResult(cid, expected, expected in combined, combined[-240:].replace("\n", " "))
+            NeedleResult(cid, expected, expected == answer, answer[-240:].replace("\n", " "))
         )
 
     # 3. 3-run median speed (64 tok and 128 tok)
@@ -1040,14 +1116,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             d_runs: List[float] = []
             a_runs: List[float] = []
             for _ in range(args.repeats):
-                env = os.environ.copy()
-                env.pop("GPU_MAX_HW_QUEUES", None)
-                env["STRATA_GLIMMER_IQ3_I8_WMMA"] = arm_val
-                env.pop("STRATA_GLIMMER_DUMP_LOGITS_PATH", None)
+                env = arm_env[arm_val].copy()
                 cmd = build_runner_cmd(args.binary, args.model, args.dflash_model, KLD_PROMPTS[0][1], toks, args.ctx)
                 proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
-                ts, vm, dm, ac = parse_speed_output(proc.stdout + "\n" + proc.stderr)
-                tok_runs.append(ts)
+                _, vm, dm, ac = parse_speed_output(proc.stdout + "\n" + proc.stderr)
+                tok_runs.append(parse_live_speed(proc.stdout, toks))
                 if vm is not None:
                     v_runs.append(vm)
                 if dm is not None:
@@ -1072,8 +1145,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         swap_delta = (swap_after.pswpin - swap_before.pswpin, swap_after.pswpout - swap_before.pswpout)
 
     verdict, reasons = evaluate_gate_verdict(kld_results, needle_results, speed_results, swap_delta)
+    if verdict == VERDICT_PASS and (args.profile != "s11p41" or extra_env or
+                                    args.repeats < 3 or args.kld_rounds < 4):
+        verdict = VERDICT_SCREEN
     report = {
         "schema_version": SCHEMA_VERSION,
+        "profile": args.profile,
+        "profile_envs": {"baseline_env": base_overrides, "candidate_env": candidate_overrides},
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "verdict": verdict,
         "swap_delta": list(swap_delta) if swap_delta is not None else None,
@@ -1090,7 +1168,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         render_markdown_report(report), encoding="utf-8"
     )
     print(f"[VERDICT] {verdict} (swap_delta={swap_delta}, report={out_dir / 'glimmer_i8_gate_report.md'})")
-    return 0 if verdict == VERDICT_PASS else 1
+    return 0 if verdict in (VERDICT_PASS, VERDICT_SCREEN) else 1
 
 
 if __name__ == "__main__":

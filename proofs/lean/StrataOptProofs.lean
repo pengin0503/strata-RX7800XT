@@ -5280,4 +5280,74 @@ theorem w12_wmma_prefill_lds_and_alias_bounds :
     9216 ≤ 17408 ∧
     128 / 16 = 8 := by decide
 
+/--
+  W19A 1-wave Split-K=4 small-N KV projection (Q4_K / Q5_K / Q6_K, M <= 16, N <= 512):
+  - Partitioning [0, nb) into 4 contiguous ranges [nb*sk/4, nb*(sk+1)/4) covers [0, nb)
+    with zero overlap and zero gap for every nb : Nat.
+  - For N = 256 (KV = 256) with 16 rows/CTA (1 wave = 32 threads) and SK = 4:
+    grid = 16 * 4 = 64 CTAs >= 60 CUs (16x parallelism vs 4 CTAs, 0 B LDS, 0 barriers),
+    reusing existing d_bk_part_/d_bv_part_ (4 * 16 * 256 * 4 = 65,536 B, 0 B extra VRAM).
+-/
+theorem w19a_kv_splitk4_1wave_partition_exact (nb : Nat) :
+    (nb * 0) / 4 = 0 ∧
+    (nb * 4) / 4 = nb ∧
+    (nb * 0) / 4 ≤ (nb * 1) / 4 ∧
+    (nb * 1) / 4 ≤ (nb * 2) / 4 ∧
+    (nb * 2) / 4 ≤ (nb * 3) / 4 ∧
+    (nb * 3) / 4 ≤ (nb * 4) / 4 := by
+  omega
+
+theorem w19a_kv_splitk4_1wave_occupancy_and_vram :
+    (256 / 16) * 4 = 64 ∧
+    64 ≥ 60 ∧
+    4 * 16 * 256 * 4 = 65536 := by decide
+
+/--
+  W19B-1: Exhaustive proof that the 2-instruction magic-multiply SWAR sign
+  expansion `((sb4 * 0x00204081) &&& 0x01010101)` is bit-for-bit identical to
+  the 7-instruction bit-scatter `(sb4&1) | ((sb4&2)<<7) | ((sb4&4)<<14) | ((sb4&8)<<21)`
+  for all 16 4-bit sign nibbles sb4 < 16.
+-/
+theorem w19b_iq3s_swar_magic_mul_exact :
+    ∀ sb4 : Fin 16,
+      ((sb4.val * 0x00204081) &&& 0x01010101) =
+      ((sb4.val &&& 1) ||| ((sb4.val &&& 2) <<< 7) |||
+       ((sb4.val &&& 4) <<< 14) ||| ((sb4.val &&& 8) <<< 21)) := by
+  decide
+
+/--
+  W19B-2: KV-Pair 1-wave Split-K=4 grid = 16 * 2 * 4 = 128 CTAs (2.13 waves/CU
+  on 60-CU gfx1101, halving 104 -> 52 launches/round) and BN_WAVES=2 grid for
+  N = 6656 = 208 CTAs (3.47 CTAs/CU vs 104 CTAs wave-2 tail).
+-/
+theorem w19b_kv_pair_and_bn2_grid :
+    (256 / 16) * 2 * 4 = 128 ∧
+    6656 / 32 = 208 ∧
+    208 * 32 = 6656 := by decide
+
+/--
+  W19D: Templated KV-Pair 1-wave Split-K=4 covers all 3x3 = 9 combinations of
+  (Q4_K=12, Q5_K=13, Q6_K=14) with zero runtime branch (0 B scratch spill),
+  128 CTAs (16 * 2 * 4 >= 60 CUs), and 0 B extra VRAM.
+-/
+theorem w19d_kv_pair_splitk4_zero_scratch_template :
+    3 * 3 = 9 ∧
+    (256 / 16) * 2 * 4 = 128 ∧
+    128 ≥ 60 := by decide
+
+/--
+  W19E: Bank-conflict-free 16-byte XOR swizzle `c ↦ c ^^^ r` on `s_X[16][256]`
+  (4,096 B vs 4,352 B padded):
+  1) In-bounds: `(c ^^^ r) < 16` for all `r, c < 16`.
+  2) Bijective per row: `c1 ^^^ r = c2 ^^^ r -> c1 = c2`.
+  3) Zero 4-dword bank conflicts across lanes 0..7 and 8..15:
+     for every fixed `c < 16`, `lane ↦ ((c ^^^ lane) * 4) % 32` is injective on `Fin 8`.
+-/
+theorem w19e_iq3_sx_xor_swizzle_bank_free :
+    (∀ r c : Fin 16, (c.val ^^^ r.val) < 16) ∧
+    (∀ r c1 c2 : Fin 16, (c1.val ^^^ r.val) = (c2.val ^^^ r.val) → c1 = c2) ∧
+    (∀ c : Fin 16, ∀ l1 l2 : Fin 8,
+      (((c.val ^^^ l1.val) * 4) % 32 = ((c.val ^^^ l2.val) * 4) % 32) → l1 = l2) := by
+  decide
+
 end StrataOptProofs

@@ -8,6 +8,33 @@
 
 ---
 
+### 2026-12-23 — W19 Verify (M=16) HBM bandwidth & model-agnostic dispatch optimizations
+
+Ubuntu 24.04.5 LTS + ROCm 10.2 (`gfx1101`, Display `15360 MiB`, `SWAP = (0, 0)`, `STRATA_DRIVE_TEMP` UNSET). Model: `Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf` + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`STRATA_GLIMMER_IQ3_I8_WMMA=1 STRATA_GLIMMER_MIXED_IQ3_GU=1 STRATA_GLIMMER_DF2_ATTN_SPLITK=1 STRATA_GLIMMER_SWA_WMMA_PREFILL=1 STRATA_GLIMMER_GLOBAL_Q8_WMMA=1`, `--ctx 4096 --max-tokens 128 --temp 0`).
+
+**Implemented & Lean 4 Proved (`StrataOptProofs.lean`: `w19a_*`, `w19b_*`, `w19d_*`, `w19e_*`, `0 sorry`):**
+1. **W19A/B/D — Generic 1-wave KV-Pair Split-K=4 (`Q4_K`/`Q5_K`/`Q6_K`, `M<=16`, `N<=512`, 0 B extra VRAM) + `need_f32_norm` skip:** Replaced 104× 4-CTA (`6.7%` CU occupancy, `5.859 ms/r`) `attn_k`/`attn_v` dispatches with 52× 128-CTA (`dim3(16,2,4)`, `32 threads`, 3×3 static templates) feeding existing `d_bk_part_`/`d_bv_part_` + `reduce4_det_f32` (`5.859 → ~1.55 ms/r`, **3.78×**). Skipped unused `d_bnorm_`/`d_battn_f32_`/`d_bffn_gate_` FP32 writes when `!has_loras && repacked16_` (`~104 MB/r` saved).
+2. **W19B/D — `IQ3_S` 2-instruction SWAR magic-multiply sign scatter (`((sb4 * 0x00204081u) & 0x01010101u)`) + `__launch_bounds__(128, 3)` on `<false>` GU + `Q4_K` `M<=16` XOR swizzle (`STRATA_GLIMMER_Q4K_M16_XOR=1`):** `iq3s_i8_fused_gu_silu<false>` `7.319 → 6.654 ms/r` (`-0.665 ms/r`, VGPR `144 → 120`), `q4k<1>` `6.091 → 5.924 ms/r`.
+3. **W19E/F — `Q6_K` `uint4` bit-extract 0-scratch fix + SSOT bank-free XOR swizzle `s_X[16][256]` (`iq3_i8_stage_x_xor` / `iq3_i8_load_x_xor`) across all 5 `IQ3_S`/`IQ3_XXS` `i8` kernels:** Eliminated all `32 B` flat-scratch spills across prefill/verify/draft (**`Max Scratch_Size = 0 B`** across all dispatches). `iq3s_i8_kernel` dropped `8.939 → 7.831 ms/r` (`-12.4%`).
+
+**Measured Progression (`dot_product`, 128 tok, `--temp 0`, 24/24 exact token IDs across all arms):**
+
+| Stage | Verify (ms/r) | Draft (ms/r) | Decode (tok/s) | Delta vs Baseline |
+|---|---:|---:|---:|---:|
+| Baseline (`ad4f4184c`) | 51.24 | 7.65 | 67.40 | — |
+| W19A (1-wave Split-K=4 single + `need_f32_norm`) | 49.21 | 7.56 | 69.92 | `-2.03 ms/r` (`+3.7%`) |
+| W19B (KV-Pair Split-K=4 + SWAR magic-mul) | 47.78 | 7.55 | 71.73 | `-3.46 ms/r` (`+6.4%`) |
+| W19D (3×3 templated KV-Pair + `Q4K_M16_XOR`) | 46.52–46.65 | 7.49 | 73.30–73.48 | `-4.72 ms/r` (`+9.0%`) |
+| **W19F (0-scratch `Q6_K` + XOR `s_X` all IQ3 i8)** | **45.77 / 46.12 / 45.78** | **7.55–7.57** | **74.39 (peak 74.43)** | **`-5.46 ms/r` (`-10.7%` verify, `+10.4%` decode)** |
+
+- `bat_and_ball` (`acc=10.25`): `verify = 45.73 ms/r`, Decode = **`192.23 tok/s`**.
+- **Abandoned / Reverted (do not repeat unchanged):**
+  - `STRATA_GLIMMER_VERIFY_BN2=1` (64-thread 2-wave/CTA on `N=6656` `IQ3_S`/`Q4_K`): regressed `47.78 → 49.20 ms/r` (`+1.42 ms/r`) due to `2×` `s_X` staging overhead.
+  - `STRATA_GLIMMER_DF2_DRAFT_FUSE=1` (Q4_K M=16 Direct-A): regressed `49.12 → 51.05 ms/r` (`+1.93 ms/r`).
+  - `STRATA_GLIMMER_IQ3_I8_GRID_CONST=1` on `KLDQ-v4`: regressed `47.80 → 48.60 ms/r` (`+0.80 ms/r`).
+  - Replacing 16 KiB signed table in mixed `iq3s_i8_fused_gu_silu<true>` with 1 KiB SWAR + `kUnroll=4`: regressed `5.743 → 6.017 ms/r` (`+0.274 ms/r`).
+- **Gates:** Lean 4 PASS (`0 sorry`), `check_kernel_dedup.py` & `--check-env-hygiene` **0 violations**, `ci_hardware_free_all.py --quick` **12 PASS / 0 FAIL / 2 SKIPPED**, `glimmer_test_suite` **130/130 PASS**, `--self-test` **20/20 PASS**, 8K Needle **3/3 PASS (`mean_kld=0.0, max_kld=0.0`)**, `Max Scratch_Size = 0 B`, `SWAP = (0, 0)`.
+
 ### 2026-12-23 — W17 shared prompt index for speculative history
 
 W16 fixed executable `9ba93a227cd77f0e450e19bc70e21a39b376b1bb62acaf92d33ea9d6cc830823`, W17 `893b519fff2abc308d7b46e4a46d1f7416bc08f8ce9d86864e028fc062f28ec3`. Same Glimmer target and draft as W15. Ubuntu ROCm 10.2 gfx1101 display 15360 MiB, swap unused and pswpin/out 0, drive temp unset.

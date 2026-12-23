@@ -1,5 +1,14 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## 2026-12-23 — W19 Verify (M=16) HBM bandwidth & model-agnostic optimizations
+
+- **Landed & verified ([ledger](RX7800XT_MEASURED_LEDGER.md)):** Generic 3×3 templated 1-wave KV-Pair Split-K=4 (`Q4_K`/`Q5_K`/`Q6_K`, `5.86 → ~1.55 ms/r`, 0 B extra VRAM), model-agnostic `need_f32_norm` skip (`~104 MB/r` saved), `IQ3_S` 2-inst SWAR magic-multiply + `<false>` GU `__launch_bounds__(128, 3)`, `Q4_K` `M<=16` XOR swizzle, `Q6_K` `uint4` bit-extract **0 B scratch** fix (all dispatches `Max Scratch_Size = 0 B`), and SSOT bank-free XOR `s_X[16][256]` across all 5 `IQ3_S`/`IQ3_XXS` `i8` kernels.
+- **Measured (`KLDQ-v4`, Display `15360 MiB`, `SWAP = (0, 0)`):** `verify 51.24 → 45.78 ms/r` (`-5.46 ms/r`, `-10.7%`), short-ctx Decode `67.40 → 74.39 tok/s` (`+10.4%`, `bat_and_ball` `192.23 tok/s`), 24/24 exact IDs, 8K Needle **3/3 PASS (`max_kld = 0.0`)**, Lean 4 PASS, dedup 0 violations, CI 12/12, `glimmer_test_suite` 130/130, `--self-test` 20/20.
+- **Next:**
+  1. Execute [W18 speculative verification design](research/RX7800XT_W18_SPECULATIVE_VERIFICATION_DESIGN_2026_12_23.md) (candidate-source selection A & verify-width 8/16 selection B) to cut target evaluations per committed token.
+  2. Implement dedicated `M=1` Tile16 GEMV (W16 follow-up) to close the non-speculative AR decode gap (`20.37 → 40+ tok/s`).
+  3. Profile & structurally optimize `IQ3_S PF128` (36.6% of 8K prefill) and `IQ3_S`/`IQ3_XXS` `i8` verify (`32 ms/r` remaining) with `rocprofv3` PMC cache/stall counters.
+
 ## 2026-12-23 — W17 reusable prompt history
 
 - [Results and replay](RX7800XT_MEASURED_LEDGER.md). `STRATA_SPEC_COMPACT_PROMPT=1` changes the shared dual-order lookup when active. Glimmer also requires `STRATA_GLIMMER_HISTORY=1`. Keep opt-in. Qwen4 token traces validate host resource savings only. Verify a second active inference path before broad adoption.

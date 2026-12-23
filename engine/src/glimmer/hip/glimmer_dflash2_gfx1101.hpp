@@ -1035,6 +1035,25 @@ bool launch_lmhead_quant_fused_softcap_argmax_w3(
     float softcap,
     hipStream_t stream) noexcept;
 
+bool launch_gemm_wmma_tile16_f16_splitk_1wave(
+    uint32_t qtype,
+    const uint8_t* d_w,
+    const uint16_t* d_x_f16,
+    float* d_y_part_f32,
+    int M, int N, int K,
+    hipStream_t stream) noexcept;
+
+bool launch_gemm_wmma_tile16_f16_kv_pair_splitk_1wave(
+    uint32_t qtype_k,
+    uint32_t qtype_v,
+    const uint8_t* d_wk,
+    const uint8_t* d_wv,
+    const uint16_t* d_x_f16,
+    float* d_yk_part_f32,
+    float* d_yv_part_f32,
+    int M, int N, int K,
+    hipStream_t stream) noexcept;
+
 #endif  // STRATA_ENABLE_HIP
 
 }  // namespace strata::glimmer::df2_hip

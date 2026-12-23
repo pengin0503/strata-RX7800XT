@@ -866,6 +866,8 @@ class GlimmerE2EGpuRunner {
     constexpr auto env_default_off = strata::src_common::env_starts1;
     use_iq3_nobank_ = env_default_on("STRATA_GLIMMER_IQ3_NOBANK");
     use_iq3_skew_ = env_default_on("STRATA_GLIMMER_IQ3_SKEW");
+    use_kv_splitk4_ = env_default_on("STRATA_GLIMMER_KV_SPLITK4");
+    use_gsq_no_wmma_ = (std::getenv("STRATA_GLIMMER_GSQ_NO_WMMA") != nullptr);
     use_iq3_direct_a_ = env_default_off("STRATA_GLIMMER_IQ3_DIRECT_A");
     {
       const char* cm_env = std::getenv("STRATA_GLIMMER_IQ3_COPY_MODE");
@@ -2402,7 +2404,7 @@ class GlimmerE2EGpuRunner {
     const bool use_iq3_i8 = (is_uniform_iq3xxs_q4k_ && iq3_i8_policy.active) || use_iq3_i8_pf64;
     const bool use_iq3_i8_mixed = (!is_uniform_iq3xxs_q4k_) && iq3_i8_policy.active &&
                                   repacked16_ && i8_bufs_ok && (M <= 16);
-    const bool need_f32_norm = has_loras || !is_uniform_iq3xxs_q4k_;
+    const bool need_f32_norm = has_loras || (!is_uniform_iq3xxs_q4k_ && (!repacked16_ || use_gsq_no_wmma_));
 
     const uint32_t l_end = (layer_end < 0)
         ? cfg_.num_layers
@@ -2443,6 +2445,14 @@ class GlimmerE2EGpuRunner {
                              (d_tree_depth_ != nullptr) && (d_tree_masks_ != nullptr);
       const bool use_kv_part = (!has_loras) && lw.can_fuse_kv() && (M <= 16) && (KV <= 512) &&
                                (d_bk_part_ != nullptr) && (d_bv_part_ != nullptr);
+      const bool can_kv_splitk4 = use_kv_splitk4_ && (!has_loras) && repacked16_ &&
+                                  (M <= 16) && (KV <= 512) && ((H & 255) == 0);
+      const bool use_k_part_q = !use_kv_part && can_kv_splitk4 && (d_bk_part_ != nullptr) &&
+                                (lw.qtype_k == 12U || lw.qtype_k == 13U || lw.qtype_k == 14U);
+      const bool use_v_part_q = !use_kv_part && can_kv_splitk4 && (d_bv_part_ != nullptr) &&
+                                (lw.qtype_v == 12U || lw.qtype_v == 13U || lw.qtype_v == 14U);
+      const bool k_part_active = use_kv_part || use_k_part_q;
+      const bool v_part_active = use_kv_part || use_v_part_q;
       const bool use_attn_fused_i8 =
           s_attn_fused_i8_epilogue && use_iq3_i8 && !tree_step && !has_loras &&
           !runner_w2::verify_w2_enabled_host() &&
@@ -2497,13 +2507,23 @@ class GlimmerE2EGpuRunner {
           df2_hip::launch_gemm_wmma_iq3s_i8_pair(
               lw.w_k, lw.w_v, d_bq8_i8_, d_bq8_scale_,
               d_bk_, d_bv_, M, KV, H, stream_);
+        } else if (use_k_part_q && use_v_part_q) {
+          (void)df2_hip::launch_gemm_wmma_tile16_f16_kv_pair_splitk_1wave(
+              lw.qtype_k, lw.qtype_v, lw.w_k, lw.w_v, d_bnorm_f16_,
+              d_bk_part_, d_bv_part_, M, KV, H, stream_);
         } else {
-          if (use_iq3_i8_mixed && lw.qtype_k == 21U) {
+          if (use_k_part_q) {
+            (void)df2_hip::launch_gemm_wmma_tile16_f16_splitk_1wave(
+                lw.qtype_k, lw.w_k, d_bnorm_f16_, d_bk_part_, M, KV, H, stream_);
+          } else if (use_iq3_i8_mixed && lw.qtype_k == 21U) {
             df2_hip::launch_gemm_wmma_iq3s_i8(lw.w_k, d_bq8_i8_, d_bq8_scale_, d_bk_, M, KV, H, stream_);
           } else {
             dispatch_proj_batched_by_qtype(lw.w_k, lw.qtype_k, d_bnorm_f16_, d_bnorm_, d_bk_, M, KV, H);
           }
-          if (use_iq3_i8_mixed && lw.qtype_v == 21U) {
+          if (use_v_part_q) {
+            (void)df2_hip::launch_gemm_wmma_tile16_f16_splitk_1wave(
+                lw.qtype_v, lw.w_v, d_bnorm_f16_, d_bv_part_, M, KV, H, stream_);
+          } else if (use_iq3_i8_mixed && lw.qtype_v == 21U) {
             df2_hip::launch_gemm_wmma_iq3s_i8(lw.w_v, d_bq8_i8_, d_bq8_scale_, d_bv_, M, KV, H, stream_);
           } else {
             dispatch_proj_batched_by_qtype(lw.w_v, lw.qtype_v, d_bnorm_f16_, d_bnorm_, d_bv_, M, KV, H);
@@ -2516,7 +2536,11 @@ class GlimmerE2EGpuRunner {
 
       bool attn_emitted_i8 = false;
       const int kv_part_stride =
-          use_kv_part ? static_cast<int>(static_cast<size_t>(M) * static_cast<size_t>(KV)) : 0;
+          (k_part_active || v_part_active)
+              ? static_cast<int>(static_cast<size_t>(M) * static_cast<size_t>(KV))
+              : 0;
+      const float* k_part_ptr = k_part_active ? d_bk_part_ : nullptr;
+      const float* v_part_ptr = v_part_active ? d_bv_part_ : nullptr;
       if (is_global && use_q4_global_kv_) {
         if (tree_step) {
           df2_hip::launch_qknorm_tree_kvstore_q4_batched(
@@ -2524,8 +2548,8 @@ class GlimmerE2EGpuRunner {
               d_k_tree_q8_[l], d_v_tree_q8_[l], M,
               static_cast<int>(cfg_.num_q_heads), static_cast<int>(cfg_.num_kv_heads),
               /*tree_kv_base=*/0, GlimmerConfig::kPreNormEps, stream_,
-              use_kv_part ? d_bk_part_ : nullptr,
-              use_kv_part ? d_bv_part_ : nullptr,
+              k_part_ptr,
+              v_part_ptr,
               kv_part_stride);
           df2_hip::launch_gqa_attn_tree_gated_q4_batched(
               d_bq_, d_bgate_,
@@ -2540,8 +2564,8 @@ class GlimmerE2EGpuRunner {
               d_k_caches_q8_[l], d_v_caches_q8_[l], M, start_pos,
               static_cast<int>(cfg_.num_q_heads), static_cast<int>(cfg_.num_kv_heads), kv_cap,
               GlimmerConfig::kPreNormEps, stream_, d_pos_ptr,
-              use_kv_part ? d_bk_part_ : nullptr,
-              use_kv_part ? d_bv_part_ : nullptr,
+              k_part_ptr,
+              v_part_ptr,
               kv_part_stride);
           if (!s_diag_enabled &&
               M == df2_hip::kFlash2SplitKMaxM &&
@@ -2585,8 +2609,8 @@ class GlimmerE2EGpuRunner {
               d_k_tree_q8_[l], d_v_tree_q8_[l], M,
               static_cast<int>(cfg_.num_q_heads), static_cast<int>(cfg_.num_kv_heads),
               /*tree_kv_base=*/0, GlimmerConfig::kPreNormEps, stream_,
-              use_kv_part ? d_bk_part_ : nullptr,
-              use_kv_part ? d_bv_part_ : nullptr,
+              k_part_ptr,
+              v_part_ptr,
               kv_part_stride);
           df2_hip::launch_gqa_attn_tree_gated_q8_batched(
               d_bq_, d_bgate_,
@@ -2601,8 +2625,8 @@ class GlimmerE2EGpuRunner {
               d_k_caches_q8_[l], d_v_caches_q8_[l], M, start_pos,
               static_cast<int>(cfg_.num_q_heads), static_cast<int>(cfg_.num_kv_heads), kv_cap,
               GlimmerConfig::kPreNormEps, stream_, d_pos_ptr,
-              use_kv_part ? d_bk_part_ : nullptr,
-              use_kv_part ? d_bv_part_ : nullptr,
+              k_part_ptr,
+              v_part_ptr,
               kv_part_stride);
           if (!s_diag_enabled &&
               M == df2_hip::kFlash2SplitKMaxM &&
@@ -2646,8 +2670,8 @@ class GlimmerE2EGpuRunner {
               static_cast<int>(cfg_.num_q_heads), static_cast<int>(cfg_.num_kv_heads),
               /*tree_kv_base=*/0, /*apply_rope=*/is_global ? 0 : 1, /*is_neox=*/0,
               cfg_.rope_theta_local, GlimmerConfig::kPreNormEps, stream_, d_pos_ptr,
-              use_kv_part ? d_bk_part_ : nullptr,
-              use_kv_part ? d_bv_part_ : nullptr,
+              k_part_ptr,
+              v_part_ptr,
               kv_part_stride);
           df2_hip::launch_gqa_attn_tree_gated_batched(
               d_bq_, d_bgate_,
@@ -2665,8 +2689,8 @@ class GlimmerE2EGpuRunner {
               static_cast<int>(cfg_.num_q_heads), static_cast<int>(cfg_.num_kv_heads), kv_cap,
               /*apply_rope=*/is_global ? 0 : 1, /*is_neox=*/0,
               cfg_.rope_theta_local, GlimmerConfig::kPreNormEps, stream_, d_pos_ptr,
-              use_kv_part ? d_bk_part_ : nullptr,
-              use_kv_part ? d_bv_part_ : nullptr,
+              k_part_ptr,
+              v_part_ptr,
               kv_part_stride);
 
           df2_hip::launch_gqa_attn_causal_gated_batched(
@@ -4846,6 +4870,8 @@ class GlimmerE2EGpuRunner {
   bool use_hip_graph_ = true;
   bool use_df2_draft_graph_ = true;
   bool use_overlap_ctx_ = true;
+  bool use_kv_splitk4_ = true;
+  bool use_gsq_no_wmma_ = false;
   uint64_t lora_epoch_ = 0U;
   serve_prefix::PrefixKvCacheState prefix_cache_{};
   bool repacked16_ = false;

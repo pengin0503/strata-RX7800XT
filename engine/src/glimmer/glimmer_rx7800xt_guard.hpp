@@ -40,6 +40,26 @@
 
 namespace strata::glimmer::guard {
 
+struct TargetSwaLayout {
+  uint32_t batched;
+  uint32_t ar;
+};
+
+// Retain the historical output baseline until old-target divergence is adjudicated.
+[[nodiscard]] constexpr TargetSwaLayout target_swa_layout(uint32_t window, bool bulk) noexcept {
+  if (!bulk) return {window + DFlash2Config::kBlockSize, window};
+  const auto capacity = GlimmerConfig::target_swa_capacity(window);
+  return {capacity, capacity};
+}
+
+// All quantities are bytes. Charge the full scratch estimate, even on reuse.
+[[nodiscard]] constexpr bool can_keep_draft(uint64_t total, uint64_t free, uint64_t cap,
+                                            uint64_t reserve, uint64_t scratch) noexcept {
+  if (!total || free > total || scratch > free) return false;
+  const uint64_t remaining = free - scratch;
+  return remaining >= reserve && total - remaining <= cap;
+}
+
 inline constexpr uint64_t kMallTotalBytes =
     strata::common::Gfx1101HardwareSpec::kMallBytes;  // 64 MiB = 67,108,864 B
 inline constexpr uint64_t kMallCacheLineBytes = 256ULL;
@@ -602,6 +622,15 @@ enum class Iq3I8WmmaMode : uint8_t {
     return Iq3I8WmmaMode::kAuto;
   }
   return default_enabled ? Iq3I8WmmaMode::kAuto : Iq3I8WmmaMode::kOff;
+}
+
+// The mixed kernel consumes tiled weights and emits one scale per 32 features.
+[[nodiscard]] constexpr bool can_fuse_mixed_iq3_gu(
+    bool enabled, bool mixed_i8_ready, bool has_gu_lora,
+    uint32_t gate, uint32_t up, uint32_t down, int m, int n, int k) noexcept {
+  return enabled && mixed_i8_ready && !has_gu_lora &&
+         gate == 18U && up == 21U && down == 21U &&
+         m > 0 && m <= 16 && n > 0 && n % 32 == 0 && k > 0 && k % 256 == 0;
 }
 
 struct Iq3I8WmmaRuntimeContext {

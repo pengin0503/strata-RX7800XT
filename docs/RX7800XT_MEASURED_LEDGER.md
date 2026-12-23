@@ -8,6 +8,179 @@
 
 ---
 
+### 2026-12-23 — Correct long-prefill SWA writes, share four queries and avoid DF2 transfers
+
+Stock gfx1101 Linux display, MCKP-IQ3_S + DF2 Q4_K. Same environment as history runs below, llama4 splitting, history, IQ3 i8, mixed gate/up and DF2 Split-K enabled. Fresh processes. All speed comparisons here use the corrected target ring on both arms.
+
+**Correctness** — Target prefill stores all rows before reading attention. At base 2048, KV positions 1 and 2065 mapped to the same slot in a 2064-row ring. With a bulk write of 512 tokens, up to 495 still-live positions were lost for the first query. The candidate `STRATA_GLIMMER_SWA_BULK_RING=1` reserves 2048 + 512. The planner conservatively reserves the larger capacity in both modes. Physical capacity is separate from the logical SWA window. Direct and indirect AR use the same physical modulus. The separate DF2 ring remains 2064. Actual target allocation grew by 18.890625 MiB. The planner went from a bare 78 MiB window to 97.5 MiB. The OS cap and thermal/safety floors are unchanged.
+
+- The negative control reproduces the old overwrite on GPU. Linear FP16 KV vs ring produced equal FP32 outputs at (start, rows) = (0,65), (2020,129), (2048,512), (5093,511), with sharing disabled/enabled. Includes direct and indirect AR reads at the last row. Lean proves the 2560-slot bound for the union of active positions.
+- Correcting the ring changed generated IDs on early raw Needle. Previously retrieved digits were followed by repeated text. The corrected model emitted an ATEM final answer after an EOM, which the CLI now selects only with actual control IDs and a complete user turn. All three 3780-token positions retrieved 735291. Only the first was strictly digits-only. The Japanese quotation remained exact and the failed notice still continued from 109. No claim of general task improvement.
+
+**Historical parity REJECT** — Keep the pre-change target layout by default. A fixed pre-change executable (dirty working tree at 573686767, SHA256 `f57047c444723761887310007dd7a2c90ba6581e614cc4d3c10d3dc0b0b0941d`) and the corrected ring at M512 disagreed after the digits on early Needle. Across the three aligned verify distributions before differing input histories, mean KL 0.622062 and max 1.866185 exceed the 0.006 gate. On the Japanese register case, all IDs matched and maximum KL was 1.26e−37. M256 vs M512 on the candidate had identical IDs and zero KL for all 12 Needle and 6 register verify rows. This demonstrates chunk invariance on those examples only. No default promotion. The short-answer retest with all candidates retained 6/12 raw and 8/12 direct. The final binary with the three new switches off reproduced the historical early Needle IDs and 23 verify rows at KL 0. Tests below isolate performance changes within the candidate.
+
+**Independent storage control** — Built a temporary runner from the same final sources replacing only the target layout assignment with `swa_layout_ = {max_ctx_, max_ctx_};`. Kept the causal window at 2048. Context capacity 6144, chunk size 512, direct answer on register only. Compared the full-model linear-cache control without sharing or retention to the bulk ring with both features on. All generated IDs matched. KL 0 on 12 + 23 + 23 emitted verify rows for the three Needle positions and 6 more on register. Same model and weights, no higher-precision comparison. This supports the overwrite diagnosis while leaving the historical gate rejected. SHA256 of the final runner `3d41349bd7d96362bc13fd94e745e14345a06a64da1267f849cf8cf27470c59c`, linear control `83e1990b1d9067fea8b5690d1dd1354cf3dc8e6c559ac8daa1c08d86821e7a6a`.
+
+**SWA traffic** — `STRATA_GLIMMER_SWA_PREFILL_SHARE=1` groups four adjacent SWA queries on the GQA path for M≥64. The existing Flash2 override takes precedence. Each query retains its own causal bounds and online softmax order. The calculated requested KV bytes over 39 layers are `8 * 39 * 512 * sum(i + R - max(0, i - 2047) for i in range(0,8192,R))`. R=1 gives 2184.15 GiB, R=4 gives 546.84 GiB. This counts per-block loads including cache hits. Physical GDDR6 traffic was not measured.
+
+- 8192 fresh synthetic prefill, max tokens 1. ABBA 341.31 / 342.29 / 342.14 / 336.67 tok/s. Medians 338.99 → 342.215 (+0.95%). All anchor IDs 21752. Small effect relative to variance. Separate rocprofv3 trace showed 624 shared SWA calls, 4482.66 ms, 176 VGPR, scratch 0. Q8 global attention still dominated at 6049.26 ms (26.50%). No decode speed claim.
+- Real Japanese quote, 2715 tokens. Median prefill 6075.1 → 6037.65 ms. Complete answer and all 66 generated IDs matched. KL 0 on all 65 emitted verify rows. Three Needle runs matched corrected reference IDs at each position. Keep this switch opt-in.
+
+**Avoid DF2 round trips** — `STRATA_GLIMMER_DF2_KEEP_IF_FITS=1` keeps weights in place if global KV capacity already suffices and full scratch fits below both the display ceiling and reserve. Explicit `STRATA_GLIMMER_DF2_PREFILL_OFFLOAD_MIN` takes precedence. With SWA sharing on, fresh 8192 input and 24 generated IDs, ABBA 342.89 / 347.01 / 346.80 / 340.74 tok/s. Medians 341.815 → 346.905 (+1.49%), 23966.5 → 23614.4 ms. All 24 IDs matched. Avoided one 1,870,902,272-byte copy in each direction and pinned allocation of that size on cold start, derived from executed branches and logged slab size. Warm requests can already have a host mirror. No improvement in decode (97.05 → 96.69 tok/s).
+
+Display cap 15360 MiB. During partial sampling of the 8K residency experiment, 256 DRM fdinfo readings across three processes peaked at 14343.4 MiB for Glimmer, with equal resident and allocated VRAM throughout the samples. Whole-card sysfs readings including display and other clients reached 15672.1 MiB. Process measurements are sampled, not a guaranteed peak. Swap used and kernel pswpin/out remained zero.
+
+The independent Japanese register task requested the part number from record 132 of 230. ABBA latency 12786.0 / 12424.8 / 12411.5 / 12827.6 ms. Median 12806.8 → 12418.15 ms (−3.03%). Both returned the exact expected KX-7406-B and seven matching IDs. Six emitted verify rows had KL 0. This is a small execution parity sample.
+
+Reproduce from the HIP build with the model paths from the history section below. Use `STRATA_GLIMMER_TRACE_ROUNDS=1` to inspect retention decisions. For the 8192 runs use `--ctx 8448 --temp 0`, raw `"The sky is blue.\n" * 1638 + "The"`, toggling one option at a time as above.
+
+```bash
+export HIP_VISIBLE_DEVICES=0 STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_HC_Q8=0 STRATA_KV_FP8=0
+export STRATA_GLIMMER_IQ3_I8_WMMA=1 STRATA_GLIMMER_DF2_ATTN_SPLITK=1 STRATA_GLIMMER_MIXED_IQ3_GU=1
+export STRATA_GLIMMER_HISTORY=1 STRATA_GLIMMER_LLAMA4_SPLIT=1 STRATA_GLIMMER_SWA_BULK_RING=1
+unset STRATA_DRIVE_TEMP STRATA_GLIMMER_DF2_PREFILL_OFFLOAD_MIN
+ninja -C build-glimmer-ninja strata-glimmer glimmer_swa_test
+for share in 0 1; do
+  STRATA_GLIMMER_SWA_PREFILL_SHARE=$share build-glimmer-ninja/glimmer_swa_test
+done
+r=$HOME/muse-glimmer-1.5
+models=(--model "$r"/KLDQ-v4/*MCKP-IQ3_S.gguf --dflash-model "$r"/dflash-Muse*Q4_K.gguf)
+python3 tools/glimmer_history_ab.py "${models[@]}" --case quote --axis swa --kld
+STRATA_GLIMMER_SWA_PREFILL_SHARE=1 python3 tools/glimmer_history_ab.py "${models[@]}" --case register --axis residency --kld
+```
+
+### 2026-12-23 — Linear history proposals and llama4 token boundaries
+
+Stock gfx1101 Ubuntu display, 15360 MiB cap, Muse Glimmer 1.5 KLDQ-v4 MCKP-IQ3_S with DF2 Q4_K. Mixed IQ3 fusion and Split-K4 on. Greedy direct answer, 128 token limit, 8192 context. Each cell is speculative decode tok/s, median of two runs in an ABBA pair per tokenizer. Separate dump runs use tmpfs. Comparisons across tokenizers change prompt IDs.
+
+**First policy, before opening-prefix protection**
+
+| Task | Original | Original + history | llama4 | llama4 + history | llama4 rounds off/on | Drafts skipped | Exact text original → llama4 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Python limit | 187.97 | 200.54 | 226.84 | 245.14 | 5/5 | 3 | yes → yes |
+| Python config | 221.73 | 222.07 | 259.57 | 284.66 | 6/6 | 4 | no → yes |
+| Japanese quote | 171.23 | 185.23 | 171.25 | 185.26 | 5/5 | 3 | yes → yes |
+
+- At fixed llama4 boundaries, history improved decode by 8.07%, 9.67% and 8.18%. Target passes were unchanged. Switching tokenizers reduced the two Python tasks from 6 and 7 rounds to 5 and 6. Quote prefill took 5999–6036 ms for 2715 tokens, dwarfing ~29 ms saved in decode. Short runs and thermals limit precision.
+- Reject the fixed eight-token rule. On the old config prompt it mispredicted twice, increasing rounds from 7 to 9 and reducing speed from 223.01 to 179.18. Require a full-width match after a perfect neural round. The old tokenizer still generated one extra space per indented line. The new split preserved indentation.
+- History off/on gave identical complete generated IDs at fixed tokenizer on all three tasks. Maximum KL 0 for 68 + 94 + 65 emitted verify rows per tokenizer, aligned after the prefill anchor. This measures execution parity only. No comparison of logits between different input IDs or against a higher precision model.
+- Raw Needle at 3780 tokens retrieved 735291 at all three positions with both flags. Generated 24 IDs matched prior mixed-fusion reference for each. Rounds fell 5/4/3 → 3/3/2, including repeated unwanted text after the answer. Retrieval 3/3 does not imply digits-only compliance. OS swap used and pswpin/out stayed zero.
+- Twelve short probes with history and llama4 gave 6/12 raw and 8/12 direct, unchanged totals and item outcomes. Direct Japanese/code/reasoning 3/4, 3/4, 2/4. Two fresh tasks with history on and fixed generation budget scored 1/2 for each tokenizer. Both changed only the TypeScript status. Both continued from notice 109 instead of extracting 108. Count this as failure even though eight drafts were skipped. Confirmed the three original tasks again with whitespace retained. Keep both flags opt-in.
+
+**Final policy** — An additional TypeScript A/B found a regression. Matching the unchanged opening caused a wrong substitution at the edited status. Round 2 committed 7 instead of 16 and rounds increased from 3 to 4, 238.935 → 190.885 tok/s. After a perfect opening, retain neural prediction for one additional round. The TypeScript task is now a regression test. New llama4 ABBA medians follow.
+
+| Task | History off | History on | Change | Rounds off/on | Drafts skipped |
+|---|---:|---:|---:|---:|---:|
+| Python limit | 227.26 | 246.61 | +8.5% | 5/5 | 3 |
+| Python config | 260.89 | 285.95 | +9.6% | 6/6 | 4 |
+| Japanese quote | 172.48 | 181.475 | +5.2% | 5/5 | 2 |
+| TypeScript status | 241.465 | 240.41 | −0.4% | 3/3 | 0 |
+
+All four matched the expected text including whitespace, all IDs matched off/on, and all 270 aligned emitted verify rows had KL 0. Quote lost one bypass compared with the first policy. Its decode saved about 19 ms against roughly 6 seconds of prefill. Earlier separate history off/on early Needle comparison gave maximum KL 4.48e−33 across 23 verify rows despite different boundaries. CPU ASan/UBSan stress exercised 5000 periodic 16-row rounds across index resets. No general stability or new model fidelity claim.
+
+Final retest of the failed notice case produced identical 128 IDs and maximum KL 0 over 127 verify rows. Both arms were incorrect (187.25 → 211.185 tok/s, nine rounds each, eight bypasses). Exclude from successful task speedups. Across all five tasks, 4/5 exact with either draft source under llama4, 397 aligned verify rows. The balanced 12-probe retest and all three Needle positions also retained their prior results.
+
+Reproduce from repo root with the HIP build and libpcre2-8 available at configure time.
+
+```bash
+export HIP_VISIBLE_DEVICES=0 STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_HC_Q8=0 STRATA_KV_FP8=0
+export STRATA_GLIMMER_IQ3_I8_WMMA=1 STRATA_GLIMMER_DF2_ATTN_SPLITK=1 STRATA_GLIMMER_MIXED_IQ3_GU=1
+unset STRATA_DRIVE_TEMP
+r=$HOME/muse-glimmer-1.5
+for split in 0 1; do
+  for task in edit table quote patch notice; do
+    STRATA_GLIMMER_LLAMA4_SPLIT=$split python3 tools/glimmer_history_ab.py \
+      --model "$r"/KLDQ-v4/*MCKP-IQ3_S.gguf --dflash-model "$r"/dflash-Muse*Q4_K.gguf \
+      --case "$task" --kld
+  done
+done
+```
+
+**Weight traffic model** — Sum GGUF matrices excluding token embedding lookups. Target 11,927,302,400 B including 8,858,044,416 B FFN and 1,103,182,080 B output. At an assumed 540 GB/s, a full read costs 22.09 ms. This implies ~45.3 tok/s single-row and ~724 tok/s at 16 perfect commits even before KV, drafting and compute. At 624 GB/s, 16 rows yield ~837 tok/s. Reaching 1000 at 540 GB/s requires at least 23 commits per full target read or reducing bytes. Skipping one draft avoids a nominal 1,539,080,192 B of draft matrices plus the shared head, excluding context projection and selector. These are model estimates, not memory counter readings.
+
+**Fresh 8192 prefill** — Both flags on. Raw prompt `"The sky is blue.\n" * 1638 + "The"`, BOS included, `--ctx 8448 --max-tokens 1`. Two separate normal processes measured 24114.2 and 24149.7 ms (339.72 and 339.22 tok/s). Output ID 21752 both times. Fixed the counter between runs. The prefill anchor is not a timed decode step. The old 2669 tok/s single-anchor display was invalid. Reported free VRAM 1860 MiB is a snapshot, not peak usage. Configured swap unused.
+
+Separate `rocprofv3 --kernel-trace --output-format csv` process, 24264.5 ms prefill, 13119 dispatches across the full process. Percent of 23148.6 ms summed kernel durations including setup and repacking.
+
+| Kernel | Calls | ms | % | VGPR | Scratch bytes |
+|---|---:|---:|---:|---:|---:|
+| gqa_attn_flash2_q8_prefill | 208 | 6067.4 | 26.21 | 200 | 0 |
+| gemm_wmma_iq3s_tile16_f16_pf64 | 1600 | 4907.5 | 21.20 | 200 | 0 |
+| gqa_attn_swa_shared_kv_gqa8x | 624 | 4627.0 | 19.99 | 176 | 0 |
+| gemm_wmma_iq3xxs_pf64 | 1968 | 3480.6 | 15.04 | 224 | 0 |
+| gemm_wmma_iq3xxs_fused_gu_silu_pf64 | 288 | 1905.7 | 8.23 | 224 | 0 |
+
+Attention accounts for 46.20%. Q6_K tile16 reported 32 B scratch and only 21.54 ms. Prioritize sharing SWA KV tiles across adjacent prefill queries (currently one query per block, four heads) and reusing global Q8 unpack across heads. Preserve each row's sliding-window start, ring wrap and causal tail. Reprofile on natural input before broad conclusions.
+
+### 2026-12-23 — KLDQ-v4 mixed IQ3 gate/up fusion and single-turn answers
+
+Ubuntu ROCm 10.2, gfx1101 display, local Muse Glimmer 1.5 MCKP-IQ3_S and DFlash Q4_K. Same reference flags as the Split-K4 entry below, with DF2 Split-K4 enabled in both arms. Swap used and pswpin/out remained 0. The swap file is configured. All speed numbers below are speculative decode.
+
+- GGUF inspection found 16 of 52 layers with (gate, up, down) types (18,21,21). At M=16 the separate path runs two GEMMs, SiLU and FP16-to-packed-i8 quantization. The specialization preserves FP16 rounding in registers, consumes the packed output directly and saves 48 launches per round.
+- rocprofv3 kernel trace on raw dot_product, 48 tokens, 10 rounds. The sum of the 16 four-launch windows averaged 6.657 ms/r. The fused kernel ran 160 times. Unroll 2 regressed to 7.180 ms/r (139 VGPR). Unroll 8 improved to 5.553 ms/r (197 VGPR, zero VGPR/SGPR spills, zero private segment). Revisit unroll 2 only after changing the memory or instruction schedule.
+- Unprofiled dot_product with `--direct-answer`, 61 input tokens, 96 generation limit. ABBA, two repetitions per invocation, four samples per arm. Median verify 52.715 → 52.10 ms/r. Decode 143.21 → 144.63 tok/s (+0.99%). Both accepted 8.64 tok/r. This prompt is particularly predictable. The generated Python function and example parsed as Python, no generated code was executed.
+- 3780-token raw Needle, one pair per position. Early 58.64 → 59.04, middle 73.66 → 74.37, later 97.41 → 98.38 tok/s. Verify 68.93 → 68.38, 68.59 → 67.83, 69.13 → 68.27 ms/r respectively. Both retrieved 3/3, all 72 generated IDs matched. Separate first six direct-answer tasks with fusion off/on and `STRATA_GLIMMER_DUMP_LOGITS_MAX_ROUNDS=2` produced one verify round each (96 × 202048 float32 values in total), byte-identical KLD 0. These results cover target verify logits and this fixture only.
+
+**Answer policy** — 12 short-answer probes with 48 generated tokens maximum, fusion on. Raw CLI now removes a leading generated ATEM user header when framed by actual control IDs. It preserves literal text and generated IDs. The opt-in `--direct-answer` renders one escaped ATEM turn with a user-facing recipient. It added 46 prompt tokens per case. The initial six scored 3/6 raw and 6/6 direct. Follow-up cases scored 3/6 raw and 2/6 direct. The follow-up exposed the header issue, so use fresh cases for future comparisons.
+
+| Exact stripped answer | Raw after header fix | Direct |
+|---|---:|---:|
+| Japanese | 1/4 | 3/4 |
+| Code | 2/4 | 3/4 |
+| Reasoning | 3/4 | 2/4 |
+| Overall | 6/12 | 8/12 |
+
+Do not promote direct answers globally. Direct failed the time change, Python slicing sum, ordering and train questions. Raw got the latter two right. The test mixes formatting and correctness and has unequal input costs. It does not demonstrate general reasoning improvement. Earlier raw scores with leaked headers are not comparable. The original six direct probes added about 84–124 ms of prefill each versus raw.
+
+Reproduce after setting `r` and the environment from the Split-K4 entry below.
+
+```bash
+export STRATA_GLIMMER_DF2_ATTN_SPLITK=1
+for arm in 0 1 1 0; do
+  STRATA_GLIMMER_MIXED_IQ3_GU=$arm build-glimmer-ninja/strata-glimmer --run-gpu \
+    -m "$r"/KLDQ-v4/*MCKP-IQ3_S.gguf --dflash-model "$r"/dflash-Muse*Q4_K.gguf \
+    --temp 0 --ctx 8192 --max-tokens 96 --e2e-repeat 2 --direct-answer \
+    -p 'Write a Python function dot_product(a,b) and include a test.'
+done
+STRATA_GLIMMER_MIXED_IQ3_GU=1 python3 tools/glimmer_short_answer_ab.py \
+  --model "$r"/KLDQ-v4/*MCKP-IQ3_S.gguf --dflash-model "$r"/dflash-Muse*Q4_K.gguf
+```
+
+### 2026-12-23 — Glimmer 1.5 KLDQ-v4 MCKP-IQ3_S, DFlash-2 GQA4 Split-K4 (opt-in)
+
+Ubuntu, ROCm 10.2, gfx1101 display 15360 MiB. Same binary, Q4_K drafter, greedy, IQ3 i8 enabled, only `STRATA_GLIMMER_DF2_ATTN_SPLITK` varied. At M=16 the first pass launches 128 CTAs instead of 32. The 540672 B workspace aliases idle logits. ELF Wave32, 63 VGPR vs 62, private segment and spills zero. No new allocation. The environment doctor flagged package detection, absent Windows mount and enabled disk swap. Models came from local Linux storage. Swappiness, swap used and pswpin/out remained zero.
+
+| Prompt | Draft ms/r off → on | Verify ms/r off → on | Decode tok/s off → on | Accepted tok/r |
+|---|---|---|---|---|
+| 3780 early | 14.16 → 9.43 | 68.06 → 68.88 | 55.94 → 58.74 | 4.60 |
+| 3780 middle | 13.98 → 9.46 | 67.61 → 68.44 | 70.47 → 73.81 | 5.75 |
+| 3780 later | 14.10 → 9.57 | 68.79 → 69.04 | 92.49 → 97.52 | 7.67 |
+| 1155 Japanese code explanation, median of 3 | 10.98 → 8.64 | 59.78 → 60.59 | 30.52 → 31.19 | 2.16 |
+
+One pair per retrieval position, 24 generated IDs equal per pair, code retrieved 3/3 on both arms. Outputs continued after the code. Separate middle-position first verify dump (16 × 202048) exact, KLD 0 via `tools/verify_kld_gate.py`, parity guard PASS. Japanese first displayed text and first 24 IDs matched. No task-quality gain inferred. Verify latency rose in all pairs. Keep default OFF pending broader stability, context and quality tests.
+
+```bash
+r=$HOME/muse-glimmer-1.5
+export HIP_VISIBLE_DEVICES=0 STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_GLIMMER_IQ3_I8_WMMA=1 STRATA_HC_Q8=0 STRATA_KV_FP8=0
+unset STRATA_DRIVE_TEMP
+glimmer_pair() {
+  for arm in 0 1; do
+    grep pswp /proc/vmstat
+    STRATA_GLIMMER_DF2_ATTN_SPLITK=$arm build-glimmer-ninja/strata-glimmer --run-gpu \
+      -m "$r"/KLDQ-v4/*MCKP-IQ3_S.gguf --dflash-model "$r"/dflash-Muse*Q4_K.gguf \
+      --temp 0 --ctx 8192 "$@"
+    grep pswp /proc/vmstat
+  done
+}
+for n in 0 250 500; do
+  glimmer_pair --max-tokens 24 -p "$(python3 -c 'import sys
+n=int(sys.argv[1])
+print("Remember the secret code.\n"+"The sky is blue.\n"*n+"The secret code is 735291.\n"+"The sky is blue.\n"*(750-n)+"What is the secret code? Reply only with the digits.\nThe secret code is")' "$n")"
+done
+glimmer_pair --max-tokens 96 --e2e-repeat 3 -p "$(head -n 65 engine/src/glimmer/glimmer_memory_planner.hpp)
+上記のコードでメモリ使用量をどのように計算しているか、日本語で説明してください。"
+```
+
 ### Session 11 Part 82 (2026-12-23) — `KLDQ-v4 MCKP-IQ3_S` 4段階ボトルネック撃破（`Q5_K`/`Q6_K` Tile-SOA・`Q6_K` `lm_head` 融合・SWA Split-K=4・`IQ3_S` PF64・多形式ドラフター対応）
 
 > Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2 (`Display 15360 MiB`), `STRATA_GLIMMER_IQ3_I8_WMMA=1`, `--temp 0`, `SWAP = (0, 0)`. Non-selected `GSQ-RCO` & `IQ3_XXS` models deleted per owner approval (~23 GiB freed).

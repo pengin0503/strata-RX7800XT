@@ -20,6 +20,7 @@ struct E2ERunRequest {
   uint32_t max_tokens = 32U;
   uint32_t repeat = 1U;
   bool verify_gpu_cpu = false;
+  bool direct_answer = false;
   std::vector<std::pair<std::string, float>> loras;  // (path, user_scale)
 };
 

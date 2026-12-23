@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include "../glimmer_config.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -82,7 +83,7 @@ inline constexpr uint32_t kDefaultGlobalLayers = 13U;
 inline constexpr uint32_t kDefaultSwaLayers = 39U;
 inline constexpr uint32_t kDefaultKvHeads = 2U;
 inline constexpr uint32_t kDefaultHeadDim = 128U;
-inline constexpr uint32_t kDefaultSwaCap = 2064U;  // 2048 + 16 (Lean Thm 75)
+inline constexpr uint32_t kDefaultSwaCap = GlimmerConfig::target_swa_capacity(GlimmerConfig::kSwaWindow);
 inline constexpr std::size_t kQ8KvHeadBytes = 136ULL;  // 8B d_f16[4] + 128B qs[128]
 inline constexpr std::array<uint32_t, 4> kKvAutoGrowTiers = {
     32768U, 65536U, 131072U, 262144U

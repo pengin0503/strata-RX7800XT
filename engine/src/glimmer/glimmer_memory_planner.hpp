@@ -50,6 +50,7 @@ struct ModelParams {
   static constexpr uint64_t kEmbedQ8_0Bytes = (kEmbed / 32ULL) * 34ULL;        // 1,428,883,456 B (1,362.69 MiB)
   static constexpr uint64_t kEmbedQ6KBytes  = (kEmbed / 256ULL) * 210ULL;      // 1,103,182,080 B (1,052.08 MiB)
   static constexpr uint64_t kEmbedQ4KBytes  = (kEmbed / 256ULL) * 144ULL;      //   756,467,712 B (  721.42 MiB)
+  static constexpr uint64_t kEmbedIq3SBytes = (kEmbed / 256ULL) * 110ULL;
   static constexpr uint64_t kLmHead = kEmbed;
   static constexpr uint64_t kKvElemsPerTokLayer =
       2ULL * GlimmerConfig::kNumKvHeads * GlimmerConfig::kHeadDim;             // 512
@@ -294,6 +295,7 @@ struct ResidencyPlan {
   uint64_t adapter_vram_bytes = 0;
   Residency resolved_vision = Residency::kDisabled;
   // Wave s11p58: propagated token_embd residency (default kGpuVram; kPinnedHostRam for 0-VRAM BF16).
+  uint64_t resolved_token_embd_bytes = 0;
   Residency resolved_token_embd = Residency::kGpuVram;
   // Wave s11p64: DDR5 Global KV tier resolution.
   Residency resolved_global_kv = Residency::kGpuVram;
@@ -310,7 +312,7 @@ struct ResidencyPlan {
   const uint64_t per_layer = layer_bytes_exact(req.quant);
 
   p.kv_swa_bytes = kv_bytes(GlimmerConfig::kNumSwaLayers,
-                            GlimmerConfig::kSwaWindow, req.swa_kv_fmt);
+                            GlimmerConfig::target_swa_capacity(GlimmerConfig::kSwaWindow), req.swa_kv_fmt);
   p.kv_glob_bytes = kv_bytes(GlimmerConfig::kNumGlobalLayers,
                              req.context_len, req.global_kv_fmt);
   p.act_bytes = activation_buffer_bytes(
@@ -319,7 +321,11 @@ struct ResidencyPlan {
       (req.lora == Residency::kGpuVram ? req.lora_bytes : 0ULL),
       (req.control_vector == Residency::kGpuVram ? req.control_vector_bytes : 0ULL));
 
-  const uint64_t total_weights = spec.measured_file_bytes;
+  // KLDQ-v4 already includes the IQ3_S embedding. Separate it before
+  // placing it or charging a user-selected replacement format.
+  const uint64_t included = req.quant == WeightQuant::kKldqIq3S ? ModelParams::kEmbedIq3SBytes : 0ULL;
+  p.resolved_token_embd_bytes = req.token_embd_bytes ? req.token_embd_bytes : included;
+  const uint64_t total_weights = spec.measured_file_bytes - included;
   // Wave s11p62: usable_vram already subtracted hw.vram_reserve_bytes; only enforce an extra
   // safety_floor on kAuto when explicitly requested (> 0) to avoid double-counting hw.vram_reserve_bytes.
   const uint64_t auto_floor = req.vram_safety_floor_bytes;
@@ -332,8 +338,10 @@ struct ResidencyPlan {
   // Wave s11p64: Resolve Global KV tier (GPU VRAM vs pinned DDR5 RAM).
   Residency eff_global_kv = req.global_kv;
   if (req.global_kv == Residency::kAuto) {
+    const uint64_t fixed_weights = req.token_embd == Residency::kGpuVram
+        ? sat_add_u64(total_weights, p.resolved_token_embd_bytes) : total_weights;
     const uint64_t needed_with_gpu_kv =
-        sat_add_u64(sat_add_u64(vram_base_no_glob_kv, p.kv_glob_bytes), total_weights);
+        sat_add_u64(sat_add_u64(vram_base_no_glob_kv, p.kv_glob_bytes), fixed_weights);
     if (needed_with_gpu_kv <= usable_vram &&
         (usable_vram - needed_with_gpu_kv) >= auto_floor) {
       eff_global_kv = Residency::kGpuVram;
@@ -356,7 +364,7 @@ struct ResidencyPlan {
   Residency eff_token_embd = req.token_embd;
   if (req.token_embd == Residency::kAuto) {
     const uint64_t needed_with_gpu_embd =
-        sat_add_u64(sat_add_u64(vram_aux, total_weights), req.token_embd_bytes);
+        sat_add_u64(sat_add_u64(vram_aux, total_weights), p.resolved_token_embd_bytes);
     if (needed_with_gpu_embd <= usable_vram &&
         (usable_vram - needed_with_gpu_embd) >= auto_floor) {
       eff_token_embd = Residency::kGpuVram;
@@ -365,7 +373,7 @@ struct ResidencyPlan {
     }
   }
   p.resolved_token_embd = eff_token_embd;
-  vram_aux = sat_add_u64(vram_aux, eff_token_embd == Residency::kGpuVram ? req.token_embd_bytes : 0ULL);
+  vram_aux = sat_add_u64(vram_aux, eff_token_embd == Residency::kGpuVram ? p.resolved_token_embd_bytes : 0ULL);
 
   // Resolve Vision (mmproj) Residency::kAuto:
   // Place mmproj in GPU VRAM iff ALL 52 model layers + aux (incl. GPU embd) + mmproj leave >= auto_floor margin;
@@ -413,7 +421,7 @@ struct ResidencyPlan {
   ram_p = sat_add_u64(ram_p, eff_vision == Residency::kPinnedHostRam ? req.vision_bytes : 0ULL);
   ram_p = sat_add_u64(ram_p, req.lora == Residency::kPinnedHostRam ? req.lora_bytes : 0ULL);
   ram_p = sat_add_u64(ram_p, req.control_vector == Residency::kPinnedHostRam ? req.control_vector_bytes : 0ULL);
-  ram_p = sat_add_u64(ram_p, eff_token_embd == Residency::kPinnedHostRam ? req.token_embd_bytes : 0ULL);
+  ram_p = sat_add_u64(ram_p, eff_token_embd == Residency::kPinnedHostRam ? p.resolved_token_embd_bytes : 0ULL);
   ram_p = sat_add_u64(ram_p, p.kv_glob_ram_bytes);
   p.ram_pinned = ram_p;
 
@@ -721,7 +729,8 @@ enum class EmbdQuant : uint8_t {
   kBf16 = 0,
   kQ8_0 = 1,
   kQ6_K = 2,
-  kQ4_K = 3
+  kQ4_K = 3,
+  kIQ3_S = 4
 };
 
 [[nodiscard]] constexpr uint64_t embed_bytes(EmbdQuant q) noexcept {
@@ -729,12 +738,14 @@ enum class EmbdQuant : uint8_t {
     case EmbdQuant::kQ8_0: return ModelParams::kEmbedQ8_0Bytes;
     case EmbdQuant::kQ6_K: return ModelParams::kEmbedQ6KBytes;
     case EmbdQuant::kQ4_K: return ModelParams::kEmbedQ4KBytes;
+    case EmbdQuant::kIQ3_S: return ModelParams::kEmbedIq3SBytes;
     case EmbdQuant::kBf16:
     default:               return ModelParams::kEmbedBf16Bytes;
   }
 }
 
 [[nodiscard]] inline bool parse_embd_quant(std::string_view sv, EmbdQuant& out) noexcept {
+  if (sv == "iq3_s" || sv == "IQ3_S") { out = EmbdQuant::kIQ3_S; return true; }
   if (sv == "bf16" || sv == "BF16") { out = EmbdQuant::kBf16; return true; }
   if (sv == "q8_0" || sv == "Q8_0" || sv == "q8") { out = EmbdQuant::kQ8_0; return true; }
   if (sv == "q6_k" || sv == "Q6_K" || sv == "q6") { out = EmbdQuant::kQ6_K; return true; }
@@ -800,15 +811,15 @@ static_assert(ModelParams::kEmbedQ4KBytes  ==  756467712ULL);
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(131072, KvFormat::kK8V4)).gpu_layers == 52);
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(131072, KvFormat::kK8V4)).resolved_token_embd == Residency::kGpuVram);
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(131072, KvFormat::kK8V4)).resolved_vision == Residency::kGpuVram);
-static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(131072, KvFormat::kK8V4)).vram_margin >= 813ULL * kMiB);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q6k_embd_all4(131072, KvFormat::kK8V4)).vram_margin == 832410849ULL);
 
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q8_embd_all4(131072, KvFormat::kK8V4)).resolved_token_embd == Residency::kGpuVram);
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q8_embd_all4(131072, KvFormat::kK8V4)).resolved_vision == Residency::kGpuVram);
-static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q8_embd_all4(131072, KvFormat::kK8V4)).vram_margin >= 502ULL * kMiB);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q8_embd_all4(131072, KvFormat::kK8V4)).vram_margin == 506709473ULL);
 
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q4k_embd_all4(131072, KvFormat::kK8V4)).resolved_token_embd == Residency::kGpuVram);
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q4k_embd_all4(131072, KvFormat::kK8V4)).resolved_vision == Residency::kGpuVram);
-static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q4k_embd_all4(131072, KvFormat::kK8V4)).vram_margin >= 1144ULL * kMiB);
+static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3xxs_q4k_embd_all4(131072, KvFormat::kK8V4)).vram_margin == 1179125217ULL);
 
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3s_q6k_embd_all4(65536, KvFormat::kQ8_0)).resolved_token_embd == Residency::kGpuVram);
 static_assert(plan_0ssd(kRx7800XtDesktop, preset_7800xt_gsq_rco_iq3s_q6k_embd_all4(65536, KvFormat::kQ8_0)).resolved_vision == Residency::kGpuVram);

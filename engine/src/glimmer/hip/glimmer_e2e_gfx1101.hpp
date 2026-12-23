@@ -178,7 +178,7 @@ void launch_gqa16_attn_gated(
     float* d_out,            // [32 * 128]
     int pos,
     int is_swa,
-    int swa_window,
+    int swa_window, int swa_cap,
     hipStream_t stream);
 
 void launch_lmhead_q4k_softcap(
@@ -354,7 +354,7 @@ void launch_qknorm_rope_kvstore_indirect(
     uint16_t* d_v_cache,
     const StepStateDev* d_state,
     int is_swa,
-    int swa_window,
+    int swa_cap,
     float rope_theta,
     float eps,
     hipStream_t stream);
@@ -367,7 +367,7 @@ void launch_gqa16_attn_gated_indirect(
     float* d_out,
     const StepStateDev* d_state,
     int is_swa,
-    int swa_window,
+    int swa_window, int swa_cap,
     hipStream_t stream);
 
 #endif  // STRATA_ENABLE_HIP

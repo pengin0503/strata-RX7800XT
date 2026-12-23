@@ -564,15 +564,15 @@ void gqa16_attn_gated_kernel(
     float* __restrict__ out,
     int pos,
     int is_swa,
-    int swa_window) {
+    int swa_window, int swa_cap) {
   const int qh = static_cast<int>(blockIdx.x);
   const int kvh = qh >> 4;  // 16:1 GQA
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  if (pos < 0 || (is_swa && swa_window <= 0)) return;
-  const bool swa_pow2 = is_swa && ((swa_window & (swa_window - 1)) == 0);
+  if (pos < 0 || (is_swa && (swa_window <= 0 || swa_cap < swa_window))) return;
+  const bool swa_pow2 = is_swa && ((swa_cap & (swa_cap - 1)) == 0);
   const int t_start = (is_swa && (pos + 1 > swa_window)) ? (pos + 1 - swa_window) : 0;
   const int t_end = pos + 1;
   constexpr float kLog2E = 1.44269504088896340736f;
@@ -591,7 +591,7 @@ void gqa16_attn_gated_kernel(
 
   int slot = t_start + warp;
   if (is_swa) {
-    slot = swa_pow2 ? (slot & (swa_window - 1)) : (slot % swa_window);
+    slot = swa_pow2 ? (slot & (swa_cap - 1)) : (slot % swa_cap);
   }
   for (int t = t_start + warp; t < t_end; t += 4) {
     const size_t base = (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(kvh)) * 128ULL;
@@ -634,9 +634,9 @@ void gqa16_attn_gated_kernel(
       }
     }
     slot += 4;
-    if (is_swa && slot >= swa_window) {
-      slot -= swa_window;
-      if (slot >= swa_window) slot %= swa_window;
+    if (is_swa && slot >= swa_cap) {
+      slot -= swa_cap;
+      if (slot >= swa_cap) slot %= swa_cap;
     }
   }
 
@@ -997,9 +997,9 @@ void launch_qknorm_rope_kvstore(
 
 void launch_gqa16_attn_gated(
     const float* d_q, const float* d_gate, const uint16_t* d_k_cache, const uint16_t* d_v_cache,
-    float* d_out, int pos, int is_swa, int swa_window, hipStream_t stream) {
+    float* d_out, int pos, int is_swa, int swa_window, int swa_cap, hipStream_t stream) {
   hipLaunchKernelGGL(gqa16_attn_gated_kernel, dim3(32), dim3(128), 0, stream,
-                     d_q, d_gate, d_k_cache, d_v_cache, d_out, pos, is_swa, swa_window);
+                     d_q, d_gate, d_k_cache, d_v_cache, d_out, pos, is_swa, swa_window, swa_cap);
 }
 
 void launch_lmhead_q4k_softcap(
@@ -2080,15 +2080,15 @@ void qknorm_rope_kvstore_indirect_kernel(
     uint16_t* __restrict__ v_cache,
     const StepStateDev* __restrict__ st,
     int is_swa,
-    int swa_window,
+    int swa_cap,
     float neg_log2_theta_div64,
     float eps) {
-  if (st == nullptr || (is_swa && swa_window <= 0)) return;
+  if (st == nullptr || (is_swa && swa_cap <= 0)) return;
   __shared__ float s_w[2];
   const int pos = st->pos;
   if (pos < 0) return;
-  const bool swa_pow2 = is_swa && ((swa_window & (swa_window - 1)) == 0);
-  const int kv_slot = is_swa ? (swa_pow2 ? (pos & (swa_window - 1)) : (pos % swa_window)) : pos;
+  const bool swa_pow2 = is_swa && ((swa_cap & (swa_cap - 1)) == 0);
+  const int kv_slot = is_swa ? (swa_pow2 ? (pos & (swa_cap - 1)) : (pos % swa_cap)) : pos;
   const int b = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -2145,11 +2145,11 @@ void gqa16_attn_gated_indirect_kernel(
     float* __restrict__ out,
     const StepStateDev* __restrict__ st,
     int is_swa,
-    int swa_window) {
-  if (st == nullptr || (is_swa && swa_window <= 0)) return;
+    int swa_window, int swa_cap) {
+  if (st == nullptr || (is_swa && (swa_window <= 0 || swa_cap < swa_window))) return;
   const int pos = st->pos;
   if (pos < 0) return;
-  const bool swa_pow2 = is_swa && ((swa_window & (swa_window - 1)) == 0);
+  const bool swa_pow2 = is_swa && ((swa_cap & (swa_cap - 1)) == 0);
   const int qh = static_cast<int>(blockIdx.x);
   const int kvh = qh >> 4;
   const int tid = static_cast<int>(threadIdx.x);
@@ -2173,7 +2173,7 @@ void gqa16_attn_gated_indirect_kernel(
 
   int slot = t_start + warp;
   if (is_swa) {
-    slot = swa_pow2 ? (slot & (swa_window - 1)) : (slot % swa_window);
+    slot = swa_pow2 ? (slot & (swa_cap - 1)) : (slot % swa_cap);
   }
   for (int t = t_start + warp; t < t_end; t += 4) {
     const size_t base = (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(kvh)) * 128ULL;
@@ -2216,9 +2216,9 @@ void gqa16_attn_gated_indirect_kernel(
       }
     }
     slot += 4;
-    if (is_swa && slot >= swa_window) {
-      slot -= swa_window;
-      if (slot >= swa_window) slot %= swa_window;
+    if (is_swa && slot >= swa_cap) {
+      slot -= swa_cap;
+      if (slot >= swa_cap) slot %= swa_cap;
     }
   }
 
@@ -2297,18 +2297,18 @@ void launch_lora_embd_f32_indirect(
 void launch_qknorm_rope_kvstore_indirect(
     float* d_q, float* d_k, const float* d_v, const float* d_q_norm, const float* d_k_norm,
     uint16_t* d_k_cache, uint16_t* d_v_cache, const StepStateDev* d_state,
-    int is_swa, int swa_window, float rope_theta, float eps, hipStream_t stream) {
+    int is_swa, int swa_cap, float rope_theta, float eps, hipStream_t stream) {
   const float neg_log2_theta_div64 = (is_swa && rope_theta > 0.0f) ? (-log2f(rope_theta) * (1.0f / 64.0f)) : 0.0f;
   hipLaunchKernelGGL(qknorm_rope_kvstore_indirect_kernel, dim3(34), dim3(64), 0, stream,
                      d_q, d_k, d_v, d_q_norm, d_k_norm, d_k_cache, d_v_cache,
-                     d_state, is_swa, swa_window, neg_log2_theta_div64, eps);
+                     d_state, is_swa, swa_cap, neg_log2_theta_div64, eps);
 }
 
 void launch_gqa16_attn_gated_indirect(
     const float* d_q, const float* d_gate, const uint16_t* d_k_cache, const uint16_t* d_v_cache,
-    float* d_out, const StepStateDev* d_state, int is_swa, int swa_window, hipStream_t stream) {
+    float* d_out, const StepStateDev* d_state, int is_swa, int swa_window, int swa_cap, hipStream_t stream) {
   hipLaunchKernelGGL(gqa16_attn_gated_indirect_kernel, dim3(32), dim3(128), 0, stream,
-                     d_q, d_gate, d_k_cache, d_v_cache, d_out, d_state, is_swa, swa_window);
+                     d_q, d_gate, d_k_cache, d_v_cache, d_out, d_state, is_swa, swa_window, swa_cap);
 }
 
 // Active RDNA3 (gfx1101, Wave32, granule=16) VGPR budget & SCR=0 B contract probe.

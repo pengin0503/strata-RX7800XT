@@ -1,5 +1,28 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## 2026-12-23 — Target SWA integrity and reduced prefill transfers
+
+- The default 2064-slot target ring has a confirmed overwrite for M=512. The corrected 2560-slot target ring is experimental (`STRATA_GLIMMER_SWA_BULK_RING=1`). Historical output parity **REJECT** on early Needle, max KL 1.866. Keep the fixed reference. The full-model unwrapped KV control agrees on 64 verify rows across Needle and register. Extend to independent natural long documents and interrupted generation before promotion. DF2 remains separate. Run `glimmer_swa_test` with both sharing settings. The CLI now recognizes a completed final ATEM user turn. See [evidence and reproduction](RX7800XT_MEASURED_LEDGER.md).
+- Keep `STRATA_GLIMMER_SWA_PREFILL_SHARE=1` experimental. A fourfold reduction in nominal KV loads produced only ~1% overall change on synthetic 8K. Measure the softmax dependency chain and Q8 unpack before changing tile sizes. Global Q8 still costs ~6.05 s. Check independent natural 8K and longer retrieval, cancellation and multi-turn reuse.
+- `STRATA_GLIMMER_DF2_KEEP_IF_FITS=1` avoids cold draft copies under the display cap. Validate wider deployment with adapter load, global KV growth, and concurrent display usage. Keep opt-in until then. Do not add the two 8K gains because output limits differ.
+
+## 2026-12-23 — Glimmer history, quality and fresh 8K profile
+
+- See [measurements](RX7800XT_MEASURED_LEDGER.md) and [paired runner](../tools/glimmer_history_ab.py). Keep `STRATA_GLIMMER_HISTORY=1` and `STRATA_GLIMMER_LLAMA4_SPLIT=1` opt-in. Preserve 15360 MiB display cap and quality gates. Do not repeat unconditional 8-token substitution.
+- Fresh 8192 prefill ~339 tok/s. Focus on sharing K/V reads across adjacent SWA prefill queries and reducing global Q8 unpack, together 46.2% of profiled kernel time. Test ring wrap and compare logits before adoption. Keep decode dispatch separate. For speculation at 540 GB/s the full-target traffic model requires ≥23 commits/read or fewer bytes, beyond the current 16-row block.
+- Test extraction on new numbered documents and held-out reasoning with fixed answer budgets. The notice fixture continued the list instead of copying the requested passage. Verify stream cancellation, adapters, very long generations and peak VRAM before enabling history generally. No 1M validation.
+
+## 2026-12-23 — Mixed IQ3 verify and ATEM answer evaluation
+
+- `STRATA_GLIMMER_MIXED_IQ3_GU=1` requires `STRATA_GLIMMER_IQ3_I8_WMMA=1`. Opt-in, M≤16 and validated type order. Full unroll removed 48 launches/r and saved ~1.10 ms/r in the profiled mixed portion. Unprofiled end-to-end decode improved ~1% on the code sample and 0.68–1.00% on 3780-token retrieval. Do not repeat unroll 2 unchanged.
+- Next profile IQ3_S fused gate/up (18 homogeneous layers, ~7.06 ms/r on the short trace) and the separate IQ3_S down projections. Check A/B longer stability, graph replay, adapters and VGPR before changing defaults. The actual model's K/V types include Q6_K in 12 V projections.
+- CLI output now strips only a generated leading ATEM user header. Keep `--direct-answer` optional. The [12-case probe](../tools/glimmer_short_answer_ab.py) improved exact format adherence overall but lost two reasoning answers. Compare full ATEM generation with explicit final-recipient parsing on fresh tasks, equal total budgets and separate semantic scoring. See [measurements and reproduction](RX7800XT_MEASURED_LEDGER.md).
+
+## 2026-12-23 — KLDQ-v4 MCKP-IQ3_S / DF2 Split-K4
+
+- `STRATA_GLIMMER_DF2_ATTN_SPLITK=1` is opt-in. [Ledger and A/B commands](RX7800XT_MEASURED_LEDGER.md) cover 3780-token retrieval (+4.7–5.4% decode) and 1155-token Japanese code explanation (+2.2%). Check longer sustained runs, graph replay, short contexts and independent task scores before promotion. Profile verify (60–69 ms/r, up 0.25–0.83 ms/r) including mixed gate/up projections next.
+- `--plan-only --gpu rx7800xt-display --quant MCKP-IQ3_S --ctx 262144` now reports 551 MiB embedding, counted once inside measured weights. Default 50/52 layers remains correct for that plan. With `--dflash2 on --dflash-model ~/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, Q8_0 estimates 49/52 on GPU, or 52/52 with `--embd-auto` placing the embedding on CPU (+137 MiB). These are estimates only. Validate actual allocations, latency, quality and zero spill before relying on 256K.
+
 ## Session 11 Part 82 Update (2026-12-23 — `KLDQ-v4 MCKP-IQ3_S` 4段階ボトルネック撃破・4.5K Verify `67.7 ms/r`・Prefill `433.9 tok/s`・Needle 3/3 PASS)
 
 > Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2 (`Display 15360 MiB`), `STRATA_GLIMMER_IQ3_I8_WMMA=1`, `--temp 0`, `SWAP = (0, 0)`.

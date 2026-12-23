@@ -37,6 +37,11 @@ struct GlimmerConfig {
   static constexpr uint32_t kNumGlobalLayers = 13;  // layer_idx % 4 == 3
   static constexpr uint32_t kGlobalPeriod = 4;      // [SWA, SWA, SWA, Global]
   static constexpr uint32_t kSwaWindow = 2048;      // power of 2
+  // A batched forward stores all M keys before the first query reads its window.
+  static constexpr int kMaxPrefillRows = 512;
+  static constexpr uint32_t target_swa_capacity(uint32_t window) noexcept {
+    return window + kMaxPrefillRows;
+  }
   static constexpr uint32_t kMaxContext = 524288;   // 512K tokens (Wave s11p64)
 
   static constexpr uint32_t kHiddenSize = 6656;        // 26 * 256 = 416 * 16

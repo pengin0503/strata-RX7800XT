@@ -5213,4 +5213,28 @@ theorem s11p84_df2_multiformat_q6k_tile16_exact :
   dsimp only
   omega
 
+/-- DF2 M=16, four context partitions, one CTA per KV head and four queries. -/
+theorem df2_split4_workspace_and_grid :
+    4 * 16 * 32 * (128 * 2 + 2 * 4) = 540672 ∧
+    540672 ≤ 202048 * 4 ∧ 8 * (16 / 4) * 4 = 128 := by decide
+
+/-- Tile-16 gate/up sizes and last-byte bounds for the mixed FFN specialization. -/
+theorem mixed_iq3_gu_tile_bounds :
+    16 * 98 = 1568 ∧ 16 * 110 = 1760 ∧
+    32 + 8 * 16 * 4 = 544 ∧ 544 + 8 * 32 * 4 = 1568 ∧
+    224 + 8 * 32 * 4 = 1248 ∧ 1248 + 8 * 32 * 2 = 1760 ∧
+    6656 % 256 = 0 ∧ 19968 % 64 = 0 ∧ 16 * (4 - 1) = 48 := by decide
+
+/-- No two live target KV rows alias after storing a complete prefill chunk. -/
+theorem glimmer_target_swa_prefill_injective
+    (base m i j : Nat) (hm : m ≤ 512)
+    (hi : base + 1 - 2048 ≤ i ∧ i < base + m)
+    (hj : base + 1 - 2048 ≤ j ∧ j < base + m)
+    (heq : i % 2560 = j % 2560) : i = j := by
+  omega
+
+/-- The old verify-only guard overwrites key 1 with key 2065 at base 2048. -/
+theorem glimmer_prefill_overwrite_example :
+    1 % 2064 = 2065 % 2064 ∧ 1 % 2560 ≠ 2065 % 2560 := by decide
+
 end StrataOptProofs

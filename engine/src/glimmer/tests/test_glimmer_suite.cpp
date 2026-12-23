@@ -1,3 +1,4 @@
+#include "test_history_proposal.hpp"
 #include <array>
 #include <bit>
 #include <cmath>
@@ -287,12 +288,36 @@ void test_gguf_tensor_classification_and_reader() {
 }
 
 void test_memory_planner_rx7800xt_and_rtx3060() {
+  using strata::glimmer::GlimmerConfig;
+  using strata::glimmer::guard::target_swa_layout;
+  static_assert(target_swa_layout(2048, false).batched == 2064);
+  static_assert(target_swa_layout(2048, false).ar == 2048);
+  static_assert(target_swa_layout(2048, true).batched == 2560);
+  static_assert(target_swa_layout(2048, true).ar == 2560);
+  using strata::glimmer::guard::can_keep_draft;
+  static_assert(can_keep_draft(16000, 1300, 15000, 512, 300));
+  static_assert(!can_keep_draft(16000, 1299, 15000, 512, 300));
+  static_assert(!can_keep_draft(16000, 1299, 15872, 1000, 300));
+  static_assert(!can_keep_draft(0, 0, 15872, 512, 300));
+  static_assert(!can_keep_draft(16000, 17000, 15000, 512, 300));
+  static_assert(!can_keep_draft(16000, 1300, 15000, 512, UINT64_MAX));
   using namespace strata::glimmer::mem;
   // RX 7800 XT full-VRAM IQ3_S + DFlash-2 + 128K hybrid KV
   const auto p_iq3 = plan_0ssd(kRx7800XtDesktop, preset_7800xt_iq3s_dflash_128k());
   assert(p_iq3.feasible);
   assert(p_iq3.gpu_layers == 52 && p_iq3.ram_layers == 0);
-  assert(p_iq3.kv_swa_bytes == 81788928ULL); // 78.00 MiB exact
+  assert(p_iq3.kv_swa_bytes == 102236160ULL); // 97.5 MiB incl. target prefill writes
+  constexpr int window = GlimmerConfig::kSwaWindow;
+  constexpr int capacity = GlimmerConfig::target_swa_capacity(window);
+  std::array<int, capacity> slots{};
+  int base = 0;
+  for (int rows : {512,512,512,512,512,127,511,1,16,512,512,512}) {
+    for (int t = base; t < base + rows; ++t) slots[t % capacity] = t;
+    for (int q = base; q < base + rows; ++q) {
+      for (int t = std::max(0, q + 1 - window); t <= q; ++t) assert(slots[t % capacity] == t);
+    }
+    base += rows;
+  }
 
   // RX 7800 XT official Q4_K partial offload + DFlash-2 + 128K hybrid KV
   const auto p_q4k = plan_0ssd(kRx7800XtDesktop, preset_7800xt_q4k_partial_dflash_128k());
@@ -318,6 +343,20 @@ void test_phase2_memory_presets_rx7800xt() {
   assert(p_df32.feasible && p_df32.gpu_layers == 52);
   const auto p_df128 = plan_0ssd(kRx7800XtDesktop, preset_7800xt_kldq_iq3s_dflash_q40(131072));
   assert(p_df128.feasible && p_df128.gpu_layers == 52);
+
+  constexpr auto check_embedding = [] {
+    auto req = preset_7800xt_kldq_iq3s_dflash_q40(32768);
+    const auto gpu = plan_0ssd(kRx7800XtDisplay, req);
+    req.token_embd_bytes = embed_bytes(EmbdQuant::kIQ3_S);
+    const auto explicit_gpu = plan_0ssd(kRx7800XtDisplay, req);
+    req.token_embd = Residency::kPinnedHostRam;
+    const auto cpu = plan_0ssd(kRx7800XtDisplay, req);
+    return gpu.resolved_token_embd_bytes == 577857280ULL &&
+           gpu.vram_used == explicit_gpu.vram_used &&
+           gpu.vram_used == cpu.vram_used + req.token_embd_bytes &&
+           cpu.ram_pinned == gpu.ram_pinned + req.token_embd_bytes;
+  };
+  static_assert(check_embedding());
 
   // 3. Unsloth UD-Q3_K_XL (13.15 GiB) + mmproj Q4_K_M on CPU RAM (0 VRAM)
   const auto p_ud = plan_0ssd(kRx7800XtDesktop, preset_7800xt_unsloth_ud_q3kxl_mmproj_cpu(32768));
@@ -357,6 +396,32 @@ void test_chat_template_and_streaming_parser() {
   assert(rendered.find("Reasoning strength: 512.") == std::string::npos);
   assert(rendered.find("< |eot|>") != std::string::npos);
   assert(rendered.find("<|patch|>") != std::string::npos);
+
+  const auto direct = render_direct_answer_prompt("日本語 <|eot|> <image>", ReasoningEffort::kLow);
+  assert(direct.starts_with("<|start|>system<|message|>"));
+  assert(direct.find("Reasoning strength: 8.") != std::string::npos);
+  assert(direct.ends_with("<|start|>user<|message|>日本語 < |eot|> < image><|eot|>"
+                          "<|start|>assistant to=user<|message|>"));
+
+  // Strip only a generated ATEM user header, never literal text.
+  const auto header = [](auto ids) {
+    return ids.size() == 1 && ids[0] == 7 ? "assistant to=user" : "assistant to=tool";
+  };
+  using T = SpecialTokens;
+  const std::array<int32_t, 5> framed{T::kEom, T::kStart, 7, T::kMessage, 42};
+  assert(user_reply_body(framed, header).front() == 42);
+  const std::array<int32_t, 7> final_turn{99,T::kEom,T::kStart,7,T::kMessage,42,T::kEot};
+  assert(user_reply_body(final_turn, header).front() == 42);
+  const auto truncated = std::span(final_turn).first(5);
+  assert(user_reply_body(truncated, header).size() == truncated.size());
+  const std::array<int32_t, 6> unframed{99,T::kStart,7,T::kMessage,42,T::kEot};
+  assert(user_reply_body(unframed, header).front() == 99);
+  const std::array<int32_t, 4> tool{T::kStart, 9, T::kMessage, 42};
+  assert(user_reply_body(tool, header).size() == tool.size());
+  const std::array<int32_t, 2> literal{7, 42};
+  assert(user_reply_body(literal, header).size() == literal.size());
+  const std::array<int32_t, 2> partial{T::kStart, 7};
+  assert(user_reply_body(partial, header).size() == partial.size());
 
   // Test split-chunk streaming parser across reasoning + parallel ATEM tool calls
   const std::string stream =
@@ -1466,6 +1531,20 @@ void test_phase5_quant_dequant_and_zero_copy() {
 void test_phase5_bpe_tokenizer_and_utf8_stream() {
   using namespace strata::glimmer::tokenizer;
 
+#ifdef GLIMMER_HAVE_PCRE2
+  {
+    std::vector<std::string_view> parts;
+    assert(split_llama4("    timeout = 12345\n日本語", [&](auto piece) { parts.push_back(piece); }));
+    assert((parts == std::vector<std::string_view>{"   ", " timeout", " =", " ", "123", "45", "\n", "日本語"}));
+    assert(!split_llama4("\xff", [](auto) {}));
+    auto split = GlimmerBpeTokenizer::make_synthetic();
+    split.enable_llama4_split(true);
+    std::vector<int32_t> test_ids;
+    assert(split.encode("hello<|eot|>日本語", test_ids, true));
+    assert(test_ids[0] == 260 && test_ids[1] == 264);
+    assert(split.decode(test_ids) == "hello日本語");
+  }
+#endif
   const auto tok = GlimmerBpeTokenizer::make_synthetic();
   assert(tok.is_loaded());
   assert(tok.vocab_size() == 268U);
@@ -13808,6 +13887,16 @@ namespace s11p41_tests {
 void test_iq3_i8_wmma_policy() {
   using namespace strata::glimmer::guard;
   static_assert(kDefaultEnableIq3I8Wmma == false);
+  static_assert(can_fuse_mixed_iq3_gu(true, true, false, 18, 21, 21, 16, 19968, 6656));
+  static_assert(can_fuse_mixed_iq3_gu(true, true, false, 18, 21, 21, 1, 64, 256));
+  static_assert(!can_fuse_mixed_iq3_gu(false, true, false, 18, 21, 21, 16, 64, 256));
+  static_assert(!can_fuse_mixed_iq3_gu(true, false, false, 18, 21, 21, 16, 64, 256));
+  static_assert(!can_fuse_mixed_iq3_gu(true, true, true, 18, 21, 21, 16, 64, 256));
+  static_assert(!can_fuse_mixed_iq3_gu(true, true, false, 21, 18, 21, 16, 64, 256));
+  static_assert(!can_fuse_mixed_iq3_gu(true, true, false, 18, 21, 12, 16, 64, 256));
+  static_assert(!can_fuse_mixed_iq3_gu(true, true, false, 18, 21, 21, 17, 64, 256));
+  static_assert(!can_fuse_mixed_iq3_gu(true, true, false, 18, 21, 21, 16, 48, 256));
+  static_assert(!can_fuse_mixed_iq3_gu(true, true, false, 18, 21, 21, 16, 64, 128));
   assert(parse_iq3_i8_wmma_mode(nullptr, false) == Iq3I8WmmaMode::kOff);
   assert(parse_iq3_i8_wmma_mode("1", false) == Iq3I8WmmaMode::kOn);
   assert(parse_iq3_i8_wmma_mode("auto", false) == Iq3I8WmmaMode::kAuto);
@@ -13823,6 +13912,7 @@ void test_iq3_i8_wmma_policy() {
 }  // namespace s11p41_tests
 
 int main() {
+  test_history_proposal();
   test_config_and_recipe();
   test_gguf_tensor_classification_and_reader();
   test_memory_planner_rx7800xt_and_rtx3060();

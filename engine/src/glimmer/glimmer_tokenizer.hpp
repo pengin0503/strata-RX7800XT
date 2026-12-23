@@ -34,7 +34,47 @@
 #include <utility>
 #include <vector>
 
+#ifdef GLIMMER_HAVE_PCRE2
+#include <memory>
+#ifndef PCRE2_CODE_UNIT_WIDTH
+#define PCRE2_CODE_UNIT_WIDTH 8
+#endif
+#include <pcre2.h>
+#endif
+
 namespace strata::glimmer::tokenizer {
+
+#ifdef GLIMMER_HAVE_PCRE2
+// Original GPT4O pattern documented in third_party/strata-llama/src/llama-vocab.cpp
+// (tokenizer.ggml.pre = llama4). Keep byte spans in the input, not encoded copies.
+template <typename Emit>
+[[nodiscard]] inline bool split_llama4(std::string_view text, Emit emit) {
+  using Pattern = std::unique_ptr<pcre2_code_8, decltype(&pcre2_code_free_8)>;
+  using Match = std::unique_ptr<pcre2_match_data_8, decltype(&pcre2_match_data_free_8)>;
+  static const Pattern pattern = [] {
+    constexpr char regex[] = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    int error = 0;
+    PCRE2_SIZE offset = 0;
+    return Pattern(pcre2_compile_8(reinterpret_cast<PCRE2_SPTR8>(regex), sizeof(regex) - 1,
+                                  PCRE2_UTF | PCRE2_UCP | PCRE2_ANCHORED,
+                                  &error, &offset, nullptr), pcre2_code_free_8);
+  }();
+  if (!pattern) return false;
+  Match match(pcre2_match_data_create_from_pattern_8(pattern.get(), nullptr), pcre2_match_data_free_8);
+  if (!match) return false;
+  for (size_t pos = 0; pos < text.size();) {
+    // First call validates the entire UTF-8 subject. Advance only by complete matches.
+    const int rc = pcre2_match_8(pattern.get(), reinterpret_cast<PCRE2_SPTR8>(text.data()),
+                                 text.size(), pos, pos ? PCRE2_NO_UTF_CHECK : 0, match.get(), nullptr);
+    if (rc < 1) return false;
+    const auto* bounds = pcre2_get_ovector_pointer_8(match.get());
+    if (bounds[0] != pos || bounds[1] <= pos) return false;
+    emit(text.substr(pos, bounds[1] - pos));
+    pos = bounds[1];
+  }
+  return true;
+}
+#endif
 
 struct TokenizerLimits {
   uint32_t max_vocab_size = 202048U;
@@ -297,6 +337,9 @@ class GlimmerBpeTokenizer {
       }
     }
 
+#ifdef GLIMMER_HAVE_PCRE2
+    llama4_split_ = false;
+#endif
     vocab_ = std::move(tokens);
     token_types_ = std::move(token_types);
     if (token_types_.size() != vocab_.size()) {
@@ -434,6 +477,10 @@ class GlimmerBpeTokenizer {
     return load_from_vocab(std::move(tokens), std::move(merges), std::move(token_types),
                            bos_id, eos_id, limits, err);
   }
+
+#ifdef GLIMMER_HAVE_PCRE2
+  void enable_llama4_split(bool enabled) noexcept { llama4_split_ = enabled; }
+#endif
 
   // Encodes UTF-8 text into BPE token IDs.
   // When allow_special == false, untrusted user text cannot forge control tokens.
@@ -632,7 +679,21 @@ class GlimmerBpeTokenizer {
     }
   };
 
+#ifdef GLIMMER_HAVE_PCRE2
+  bool llama4_split_ = false;
+#endif
   void encode_bpe_segment(std::string_view seg, std::vector<int32_t>& out_ids) const {
+#ifdef GLIMMER_HAVE_PCRE2
+    if (llama4_split_) {
+      const size_t start = out_ids.size();
+      if (split_llama4(seg, [&](std::string_view piece) { merge_bpe_piece(piece, out_ids); })) return;
+      out_ids.resize(start);  // Preserve the original byte path on invalid UTF-8 or a match error.
+    }
+#endif
+    merge_bpe_piece(seg, out_ids);
+  }
+
+  void merge_bpe_piece(std::string_view seg, std::vector<int32_t>& out_ids) const {
     if (seg.empty()) return;
     std::vector<SymbolNode> nodes;
     nodes.reserve(seg.size());

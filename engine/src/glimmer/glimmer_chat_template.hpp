@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -398,6 +399,48 @@ struct TemplateRenderOptions {
     out += "assistant";
   }
   return out;
+}
+
+// Raw completions sometimes generate an entire ATEM header. Check the
+// actual control IDs before decoding, so literal header text is preserved.
+template <class Decode>
+[[nodiscard]] inline std::span<const int32_t> user_reply_body(
+    std::span<const int32_t> ids, Decode decode_header) {
+  using T = SpecialTokens;
+  auto reply = [&](std::span<const int32_t> rest) {
+    if (rest.empty() || rest.front() != T::kStart) return ids;
+    rest = rest.subspan(1);
+    const auto end = std::find(rest.begin(), rest.end(), T::kMessage);
+    if (end == rest.end()) return ids;
+    const auto header = rest.first(static_cast<size_t>(end - rest.begin()));
+    if (std::string_view(decode_header(header)) != "assistant to=user") return ids;
+    return rest.subspan(header.size() + 1);
+  };
+  // Only discard earlier messages if the final recipient and turn are complete.
+  if (!ids.empty() && T::is_stop_token(ids.back())) {
+    const auto last = std::find(ids.rbegin(), ids.rend(), T::kEom);
+    if (last != ids.rend()) {
+      const auto body = reply(ids.subspan(static_cast<size_t>(last.base() - ids.begin())));
+      if (body.size() > 1 && body.size() < ids.size()) return body;
+    }
+  }
+  return reply(!ids.empty() && ids.front() == T::kEom ? ids.subspan(1) : ids);
+}
+
+// The single-turn GPU runner prepends BOS itself. Fix the recipient so
+// a short completion budget is available for the user-facing answer.
+[[nodiscard]] inline std::string render_direct_answer_prompt(
+    const std::string& prompt, ReasoningEffort effort) {
+  ChatMessage user;
+  user.role = "user";
+  user.content.push_back({ContentPart::Type::kText, prompt});
+  TemplateRenderOptions opts;
+  opts.reasoning_effort = effort;
+  std::string text = render_chat_template({user}, {}, opts);
+  text.erase(0, SpecialTokens::kBosStr.size());
+  text += " to=user";
+  text += SpecialTokens::kMessageStr;
+  return text;
 }
 
 // ============================================================================

@@ -115,7 +115,8 @@ void launch_gemm_wmma_iq3s_i8_fused_gate_up_silu(
     const int8_t* d_xq8, const float* d_xscale,
     float* d_out_f32, uint16_t* d_out_f16,
     int M, int N, int K, hipStream_t stream,
-    int8_t* d_out_q8 = nullptr, float* d_out_scale = nullptr);
+    int8_t* d_out_q8 = nullptr, float* d_out_scale = nullptr,
+    bool xxs_gate = false);
 void launch_gemm_wmma_iq3s_tile16_f16(
     const uint8_t* d_w, const uint16_t* d_x_f16,
     float* d_y_f32, int M, int N, int K, hipStream_t stream);
@@ -808,6 +809,9 @@ void launch_df2_inject_kv_5layers(
     hipStream_t stream);
 
 // DFlash-2 non-causal bidirectional GQA-4 (32Q / 8KV) attention over ring + block
+inline constexpr int kSplitHeads = 4 * 16 * 32;
+inline constexpr int kSplitScratchBytes = kSplitHeads * (128 * sizeof(uint16_t) + 2 * sizeof(float));
+
 void launch_df2_bidir_attn_gqa4(
     const float* d_q,         // [M, 32 * 128]
     const float* d_k_blk,     // [M, 8 * 128]
@@ -817,7 +821,8 @@ void launch_df2_bidir_attn_gqa4(
     uint16_t* d_out_f16,      // [M, 32 * 128]
     int M, int ctx_len, int swa_window, int kv_cap,
     hipStream_t stream,
-    const int32_t* d_ctx_len_ptr = nullptr);
+    const int32_t* d_ctx_len_ptr = nullptr,
+    void* split_scratch = nullptr);
 
 // DFlash-2 Top-16 per slot (slots 1..M-1) + BF16 Candidate Selector Markov Walk
 void launch_df2_topk16_and_select(

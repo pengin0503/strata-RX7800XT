@@ -43,9 +43,9 @@
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-#define GLIMMER_W9_INLINE __host__ __device__ __forceinline__
+#define GLIMMER_W9_VERIFY_INLINE GLIMMER_W9_HD __forceinline__
 #else
-#define GLIMMER_W9_INLINE __host__ __device__ inline
+#define GLIMMER_W9_VERIFY_INLINE GLIMMER_W9_HD inline
 #endif
 
 namespace strata::glimmer::w9_verify_rows8_head {
@@ -160,7 +160,7 @@ GLIMMER_W9_HD inline float dequant_q8_0_elem(const BlockQ8_0& blk, int idx) noex
 //    - Dual-issue VOPD pair: v_dual_fmac_f32
 //    - Zero-LDS Wave32 XOR butterfly: ds_swizzle_b32
 // ============================================================================
-GLIMMER_W9_INLINE void vopd_fmac_pair_w9(
+GLIMMER_W9_VERIFY_INLINE void vopd_fmac_pair_w9(
     float& acc0,
     float w,
     float x0,
@@ -175,7 +175,7 @@ GLIMMER_W9_INLINE void vopd_fmac_pair_w9(
 }
 
 template <uint32_t kXorMask>
-GLIMMER_W9_INLINE float ds_swizzle_xor_f32_w9(float val) noexcept {
+GLIMMER_W9_VERIFY_INLINE float ds_swizzle_xor_f32_w9(float val) noexcept {
   static_assert(kXorMask == 16U || kXorMask == 8U || kXorMask == 4U ||
                     kXorMask == 2U || kXorMask == 1U,
                 "Wave32 butterfly xor mask must be in {16,8,4,2,1}");
@@ -214,7 +214,7 @@ GLIMMER_W9_INLINE float ds_swizzle_xor_f32_w9(float val) noexcept {
 }
 
 // Device-callable Wave32 XOR butterfly sum reduction (0 B LDS).
-GLIMMER_W9_INLINE float wave32_reduce_sum_w9(float val) noexcept {
+GLIMMER_W9_VERIFY_INLINE float wave32_reduce_sum_w9(float val) noexcept {
   val += ds_swizzle_xor_f32_w9<16U>(val);
   val += ds_swizzle_xor_f32_w9<8U>(val);
   val += ds_swizzle_xor_f32_w9<4U>(val);
@@ -528,3 +528,5 @@ inline void glimmer_verify_rows16_ref_w9(
 }
 
 }  // namespace strata::glimmer::w9_verify_rows8_head
+
+#undef GLIMMER_W9_VERIFY_INLINE

@@ -114,6 +114,7 @@ struct CliOptions {
   uint16_t port = 8080U;
   std::string inspect_gguf_path;
   bool run_gpu = false;
+  bool direct_answer = false;
   bool verify_gpu_cpu = false;
   std::string model_path;
   std::string prompt_text = "Explain AMD RDNA3 Wave32 in one sentence:";
@@ -198,6 +199,7 @@ void print_help() {
       << "Usage: strata-glimmer [options]\n"
       << "  --plan-only                          Print 0-SSD VRAM/RAM residency & 64 MiB MALL plan\n"
       << "  --self-test                          Run built-in C++20 verification suite\n"
+      << "  --run-gpu --direct-answer            Format --prompt as one ATEM user turn and start a direct reply\n"
       << "  --bench [--bench-json]               Run synthetic TTFT/decode/DFlash-2 benchmark\n"
       << "  --bench-prompt N | --bench-gen N | --bench-repeat N  Benchmark sizing\n"
       << "  --inspect-gguf PATH                  Inspect GGUF v2/v3 metadata & Muse Glimmer tensors\n"
@@ -224,10 +226,10 @@ void print_help() {
       << "  --port N                             Bind port for --serve (default: 8080)\n"
       << "  --vision MODE                        off (default) | auto | cpu | gpu\n"
       << "  --no-vision                          Disable ViT-G/14 perception encoder (default)\n"
-      << "  --embd-gpu                           Force GPU VRAM residency for token_embd (BF16/Q8_0/Q6_K/Q4_K)\n"
+      << "  --embd-gpu                           Force GPU VRAM residency for token_embd (BF16/Q8_0/Q6_K/Q4_K/IQ3_S)\n"
       << "  --embd-cpu                           Force Pinned CPU RAM residency for token_embd\n"
       << "  --embd-auto                          Auto-place token_embd in GPU VRAM if budget allows\n"
-      << "  --embd-quant TYPE                    Planner token_embd quant: bf16 | q8_0 | q6_k | q4_k\n"
+      << "  --embd-quant TYPE                    Planner token_embd quant: bf16 | q8_0 | q6_k | q4_k | iq3_s\n"
       << "  --vision-cpu | --no-mmproj-offload   Offload mmproj Q4_K_M to pinned DDR5 RAM (0 VRAM)\n"
       << "  --temp F | --top-p F | --top-k N     Sampling defaults (default: 1.0 / 0.95 / 64)\n"
       << "  --kv-turbo3                          Enable Phase 6 TurboQuant 3.25 bpw Global KV (2-bit PQ + 1-bit QJL)\n"
@@ -477,7 +479,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--embd-quant" && i + 1 < argc) {
       strata::glimmer::mem::EmbdQuant eq{};
       if (!strata::glimmer::mem::parse_embd_quant(argv[++i], eq)) {
-        err = "invalid --embd-quant value (expected bf16|q8_0|q6_k|q4_k)";
+        err = "invalid --embd-quant value (expected bf16|q8_0|q6_k|q4_k|iq3_s)";
         return false;
       }
       opts.embd_quant = eq;
@@ -642,6 +644,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.sampling.top_k = static_cast<int32_t>(val);
     } else if (arg == "--inspect-gguf" && i + 1 < argc) {
       opts.inspect_gguf_path = argv[++i];
+    } else if (arg == "--direct-answer") {
+      opts.direct_answer = true;
     } else if (arg == "--run-gpu") {
       opts.run_gpu = true;
     } else if (arg == "--verify-gpu-cpu") {
@@ -1144,6 +1148,10 @@ int main(int argc, char** argv) {
     print_help();
     return 0;
   }
+  if (opts.direct_answer && !opts.run_gpu) {
+    std::cerr << "Error: --direct-answer requires --run-gpu\n";
+    return 1;
+  }
   if (opts.self_test) {
     return run_self_test();
   }
@@ -1438,7 +1446,17 @@ int main(int argc, char** argv) {
     strata::glimmer::e2e::E2ERunRequest req{};
     req.model_path = opts.model_path;
     req.dflash_model_path = opts.dflash_model_path;
-    req.prompt_text = opts.prompt_text;
+    req.direct_answer = opts.direct_answer;
+    if (opts.direct_answer) {
+      strata::glimmer::ReasoningEffort effort{};
+      if (!strata::glimmer::parse_reasoning_effort(opts.effort_str, effort, &err)) {
+        std::cerr << "Error: " << err << "\n";
+        return 1;
+      }
+      req.prompt_text = strata::glimmer::render_direct_answer_prompt(opts.prompt_text, effort);
+    } else {
+      req.prompt_text = opts.prompt_text;
+    }
     req.max_ctx = opts.context_len.value_or(4096U);
     req.max_tokens = opts.max_tokens;
     req.repeat = opts.e2e_repeat;
@@ -1581,7 +1599,7 @@ int main(int argc, char** argv) {
   }
   if (opts.embd_explicit) {
     req.token_embd = opts.embd_mode;
-    if (req.token_embd_bytes == 0ULL) {
+    if (req.token_embd_bytes == 0ULL && req.quant != strata::glimmer::mem::WeightQuant::kKldqIq3S) {
       req.token_embd_bytes = strata::glimmer::mem::ModelParams::kEmbedBf16Bytes;
     }
   }
@@ -1697,8 +1715,8 @@ int main(int argc, char** argv) {
                 : plan.resolved_token_embd == strata::glimmer::mem::Residency::kPinnedHostRam ? "CPU-RAM"
                                                                                               : "OFF")
             << " (" << ((plan.resolved_token_embd == strata::glimmer::mem::Residency::kGpuVram)
-                            ? ((req.token_embd_bytes > 0ULL
-                                    ? req.token_embd_bytes
+                            ? ((plan.resolved_token_embd_bytes > 0ULL
+                                    ? plan.resolved_token_embd_bytes
                                     : strata::glimmer::mem::ModelParams::kEmbedBf16Bytes) /
                                strata::glimmer::mem::kMiB)
                             : 0ULL)

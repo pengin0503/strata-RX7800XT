@@ -3756,6 +3756,15 @@ __global__ void __launch_bounds__(128, 4) gqa_attn_swa_shared_kv_gqa8x_splitk_ke
   }
 }
 
+struct SplitScratch {
+  uint16_t* o;
+  float* m;
+  float* l;
+  explicit SplitScratch(void* base) : o(static_cast<uint16_t*>(base)),
+      m(reinterpret_cast<float*>(o + kSplitHeads * 128)), l(m + kSplitHeads) {}
+};
+
+template <bool ApplyGate>
 __global__ void __launch_bounds__(32) gqa_attn_swa_splitk_reduce_kernel(
     const uint16_t* __restrict__ part_o,
     const float* __restrict__ part_m,
@@ -3804,9 +3813,11 @@ __global__ void __launch_bounds__(32) gqa_attn_swa_splitk_reduce_kernel(
   float y_vec[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const float g = Gate[q_off + j];
-    const float sig = 1.0f / (1.0f + exp2f(-g * kLog2E));
-    const float y = vals[j] * sig;
+    float y = vals[j];
+    if constexpr (ApplyGate) {
+      const float g = Gate[q_off + j];
+      y *= 1.0f / (1.0f + exp2f(-g * kLog2E));
+    }
     y_vec[j] = y;
     if (out_f32) out_f32[q_off + j] = y;
     if (out_f16) out_f16[q_off + j] = __half_as_ushort(__float2half(y));
@@ -3822,6 +3833,7 @@ __global__ void __launch_bounds__(32) gqa_attn_swa_splitk_reduce_kernel(
 //     LDS: 16,384 B (s_K[32][128] + s_V[32][128] FP16) -> 4 CTAs/CU = 240 slots
 //     At M=16: 128 CTAs <= 240 concurrent slots (zero Wave-2 tail, 2 MiB in MALL)
 // ============================================================================
+template<int Rows>
 __global__ void __launch_bounds__(128, 4) gqa_attn_swa_shared_kv_gqa8x_kernel(
     const float* __restrict__ Q,
     const float* __restrict__ Gate,
@@ -3829,7 +3841,7 @@ __global__ void __launch_bounds__(128, 4) gqa_attn_swa_shared_kv_gqa8x_kernel(
     const uint16_t* __restrict__ v_cache,
     float* __restrict__ out_f32,
     uint16_t* __restrict__ out_f16,
-    int start_pos,
+    int M, int start_pos,
     int is_swa,
     int swa_window,
     int kv_cap,
@@ -3845,18 +3857,25 @@ __global__ void __launch_bounds__(128, 4) gqa_attn_swa_shared_kv_gqa8x_kernel(
   const int cta_x = static_cast<int>(blockIdx.x);  // 0..7
   const int kvh = cta_x >> 2;  // 0 or 1 (16 Q-heads per KV-head = 4 CTAs/KV-head)
   const int qh = cta_x * 4 + wave;
-  const int m = static_cast<int>(blockIdx.y);
-  const int pos = (d_pos_ptr ? *d_pos_ptr : start_pos) + m;
+  const int first = static_cast<int>(blockIdx.y) * Rows;
+  const int count = min(Rows, M - first);
+  const int pos = (d_pos_ptr ? *d_pos_ptr : start_pos) + first;
   const int k_start = (is_swa && pos >= swa_window) ? (pos - swa_window + 1) : 0;
-  const int total_kv = pos - k_start + 1;
-
+  const int total_kv = pos - k_start + count;
   const float scale = 0.08838834764831845f * strata::gfx1101::ext_wave5::kRcpLn2;
-  const size_t q_off = (static_cast<size_t>(m) * 32 + qh) * 128ULL + lane * 4;
-  const float4 qv = *reinterpret_cast<const float4*>(Q + q_off);
-  const float q0 = qv.x * scale, q1 = qv.y * scale, q2 = qv.z * scale, q3 = qv.w * scale;
-
-  float m_max = -1e30f, l_sum = 0.0f;
-  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+  const size_t first_off = (static_cast<size_t>(first) * 32 + qh) * 128ULL + lane * 4;
+  constexpr size_t stride = 32 * 128;
+  struct Row {
+    float q0, q1, q2, q3;
+    float m_max, l_sum, o0, o1, o2, o3;
+  };
+  Row rows[Rows];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    const float4 qv = *reinterpret_cast<const float4*>(Q + first_off + (r < count ? r : 0) * stride);
+    rows[r] = {qv.x * scale, qv.y * scale, qv.z * scale, qv.w * scale,
+               -1e30f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  }
 
   for (int tile_base = 0; tile_base < total_kv; tile_base += 32) {
     const int tile_len = (total_kv - tile_base < 32) ? (total_kv - tile_base) : 32;
@@ -3879,42 +3898,57 @@ __global__ void __launch_bounds__(128, 4) gqa_attn_swa_shared_kv_gqa8x_kernel(
       const uint2 k4 = *reinterpret_cast<const uint2*>(&s_K[t][lane * 4]);
       const __half2 kh0 = *reinterpret_cast<const __half2*>(&k4.x);
       const __half2 kh1 = *reinterpret_cast<const __half2*>(&k4.y);
-      float dot = warp_sum32(
-          q0 * __half2float(__low2half(kh0)) + q1 * __half2float(__high2half(kh0)) +
-          q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1)));
-      if (!isfinite(dot)) continue;
-      const float new_max = fmaxf(m_max, dot);
-      const float d_old = m_max - new_max;
-      const float d_cur = dot - new_max;
-      const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old) : 0.0f;
-      const float p = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur) : 0.0f;
-      l_sum = l_sum * alpha + p;
       const uint2 v4 = *reinterpret_cast<const uint2*>(&s_V[t][lane * 4]);
       const __half2 vh0 = *reinterpret_cast<const __half2*>(&v4.x);
       const __half2 vh1 = *reinterpret_cast<const __half2*>(&v4.y);
-      o0 = fmaf(p, __half2float(__low2half(vh0)), o0 * alpha);
-      o1 = fmaf(p, __half2float(__high2half(vh0)), o1 * alpha);
-      o2 = fmaf(p, __half2float(__low2half(vh1)), o2 * alpha);
-      o3 = fmaf(p, __half2float(__high2half(vh1)), o3 * alpha);
-      m_max = new_max;
+      // Each wave consumes the same K/V for adjacent causal queries.
+      const int distance = pos - (k_start + tile_base + t);
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        if constexpr (Rows > 1) {
+          if (r >= count || distance + r < 0 || (is_swa && distance + r >= swa_window)) continue;
+        }
+        auto& x = rows[r];
+        const float dot = warp_sum32(
+            x.q0 * __half2float(__low2half(kh0)) + x.q1 * __half2float(__high2half(kh0)) +
+            x.q2 * __half2float(__low2half(kh1)) + x.q3 * __half2float(__high2half(kh1)));
+        if (!isfinite(dot)) continue;
+        const float new_max = fmaxf(x.m_max, dot);
+        const float d_old = x.m_max - new_max;
+        const float d_cur = dot - new_max;
+        const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old) : 0.0f;
+        const float p = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur) : 0.0f;
+        x.l_sum = x.l_sum * alpha + p;
+        x.o0 = fmaf(p, __half2float(__low2half(vh0)), x.o0 * alpha);
+        x.o1 = fmaf(p, __half2float(__high2half(vh0)), x.o1 * alpha);
+        x.o2 = fmaf(p, __half2float(__low2half(vh1)), x.o2 * alpha);
+        x.o3 = fmaf(p, __half2float(__high2half(vh1)), x.o3 * alpha);
+        x.m_max = new_max;
+      }
     }
     __syncthreads();
   }
 
-  const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
-  const float vals[4] = {o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l};
-  float y_vec[4];
 #pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const float g = Gate[q_off + j];
-    const float sig = 1.0f / (1.0f + exp2f(-g * kLog2E));
-    const float y = vals[j] * sig;
-    y_vec[j] = y;
-    if (out_f32) out_f32[q_off + j] = y;
-    if (out_f16) out_f16[q_off + j] = __half_as_ushort(__float2half(y));
-  }
-  if (out_q8 && out_q8_scale) {
-    store_head128_q8_i8_packed_w32(y_vec, qh, m, static_cast<int>(gridDim.y), lane, q_off, out_q8, out_q8_scale);
+  for (int r = 0; r < Rows; ++r) {
+    if (r >= count) break;
+    const size_t q_off = first_off + r * stride;
+    const auto& x = rows[r];
+    const float inv_l = (x.l_sum > 0.0f && isfinite(x.l_sum)) ? (1.0f / x.l_sum) : 0.0f;
+    const float vals[4] = {x.o0 * inv_l, x.o1 * inv_l, x.o2 * inv_l, x.o3 * inv_l};
+    float y_vec[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float g = Gate[q_off + j];
+      const float sig = 1.0f / (1.0f + exp2f(-g * kLog2E));
+      const float y = vals[j] * sig;
+      y_vec[j] = y;
+      if (out_f32) out_f32[q_off + j] = y;
+      if (out_f16) out_f16[q_off + j] = __half_as_ushort(__float2half(y));
+    }
+    if (out_q8 && out_q8_scale) {
+      store_head128_q8_i8_packed_w32(y_vec, qh, first + r, M, lane, q_off, out_q8, out_q8_scale);
+    }
   }
 }
 
@@ -4081,6 +4115,11 @@ __global__ void __launch_bounds__(32) gqa_attn_causal_gated_q8_batched_kernel(
   }
 }
 
+__device__ __forceinline__ float glimmer_silu_mul_exp2(float g, float up) {
+  const float silu = (g < -88.0f) ? 0.0f : ((g > 88.0f) ? g : (g / (1.0f + exp2f(-g * kLog2E))));
+  return silu * up;
+}
+
 __global__ void silu_mul_batched_f16_kernel(
     const float* __restrict__ gate,
     const float* __restrict__ up,
@@ -4089,10 +4128,7 @@ __global__ void silu_mul_batched_f16_kernel(
     int total) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < total) {
-    const float g = gate[i];
-    constexpr float kLog2E = 1.44269504088896340736f;
-    const float silu_g = (g < -88.0f) ? 0.0f : ((g > 88.0f) ? g : (g / (1.0f + exp2f(-g * kLog2E))));
-    const float v = silu_g * up[i];
+    const float v = glimmer_silu_mul_exp2(gate[i], up[i]);
     if (out_f32) out_f32[i] = v;
     if (out_f16) out_f16[i] = __half_as_ushort(__float2half(v));
   }
@@ -7344,7 +7380,7 @@ __global__ void __launch_bounds__(32) df2_bidir_attn_gqa4_kernel(
 // Wave s11p45: DFlash-2 Shared-KV GQA-4 Bidirectional Flash2 Attention
 // Inspired by vllm.ai/blog/2026-12-14-radeon-attention (1.76x GQA KV sharing) & llama.cpp PR #35041.
 // Grid: (8 KV heads, ceil(M/4)), Block: 128 threads (4 Wave32s sharing 1 KV head, 16 KiB LDS).
-template <int kBN = 32>
+template <int kBN, bool Split = false>
 __global__ void __launch_bounds__(128) df2_bidir_attn_flash2_gqa4_kernel(
     const float* __restrict__ Q,
     const float* __restrict__ K_blk,
@@ -7353,7 +7389,8 @@ __global__ void __launch_bounds__(128) df2_bidir_attn_flash2_gqa4_kernel(
     const uint16_t* __restrict__ v_ring,
     uint16_t* __restrict__ out_f16,
     int M, int ctx_len_arg, int swa_window, int kv_cap,
-    const int32_t* __restrict__ d_ctx_len_ptr) {
+    const int32_t* __restrict__ d_ctx_len_ptr,
+    float* __restrict__ part_m = nullptr, float* __restrict__ part_l = nullptr) {
   constexpr int kBM = 4;
   __shared__ uint16_t s_k[kBN][128];  // 8,192 B
   __shared__ uint16_t s_v[kBN][128];  // 8,192 B (Total 16,384 B LDS -> 4 CTAs/CU)
@@ -7387,10 +7424,14 @@ __global__ void __launch_bounds__(128) df2_bidir_attn_flash2_gqa4_kernel(
   }
 
   // 1. Tiled context KV ring (shared across all 4 Q heads x kBM Q tokens = up to 16x reuse)
-  const int k_start = (ctx_len > swa_window) ? (ctx_len - swa_window) : 0;
+  const int window_start = (ctx_len > swa_window) ? (ctx_len - swa_window) : 0;
+  const int sk = Split ? static_cast<int>(blockIdx.z) : 0;
+  const int span = ctx_len - window_start;
+  const int k_start = Split ? window_start + span * sk / 4 : window_start;
+  const int k_end = Split ? window_start + span * (sk + 1) / 4 : ctx_len;
   int tile_slot_base = (kv_cap > 0) ? (k_start % kv_cap) : 0;
-  for (int kb = k_start; kv_cap > 0 && kb < ctx_len; kb += kBN) {
-    const int tile_len = (kb + kBN <= ctx_len) ? kBN : (ctx_len - kb);
+  for (int kb = k_start; kv_cap > 0 && kb < k_end; kb += kBN) {
+    const int tile_len = (kb + kBN <= k_end) ? kBN : (k_end - kb);
     for (int t = wave; t < tile_len; t += 4) {
       int slot = (kv_cap > 0) ? (tile_slot_base + t) : 0;
       if (kv_cap > 0 && slot >= kv_cap) slot -= kv_cap;
@@ -7454,7 +7495,7 @@ __global__ void __launch_bounds__(128) df2_bidir_attn_flash2_gqa4_kernel(
   }
 
   // 2. Non-causal block attention over all M block positions
-  for (int mb = 0; mb < M; ++mb) {
+  for (int mb = 0; mb < (sk == 0 ? M : 0); ++mb) {
     const size_t bk_off = (static_cast<size_t>(mb) * 8 + kvh) * 128ULL + lane * 4;
     const float4 kv = *reinterpret_cast<const float4*>(K_blk + bk_off);
     const float4 vv = *reinterpret_cast<const float4*>(V_blk + bk_off);
@@ -7485,7 +7526,14 @@ __global__ void __launch_bounds__(128) df2_bidir_attn_flash2_gqa4_kernel(
 #pragma unroll
   for (int mi = 0; mi < kBM; ++mi) {
     if (mi >= m_cnt) break;
-    const size_t q_off = (static_cast<size_t>(m0 + mi) * 32 + qh) * 128ULL + lane * 4;
+    const size_t head = (static_cast<size_t>(sk * M + m0 + mi) * 32 + qh);
+    if constexpr (Split) {
+      if (lane == 0) {
+        part_m[head] = m_max[mi];
+        part_l[head] = l_sum[mi];
+      }
+    }
+    const size_t q_off = head * 128ULL + lane * 4;
     const float inv_l = (l_sum[mi] > 0.0f && isfinite(l_sum[mi])) ? (1.0f / l_sum[mi]) : 0.0f;
     const __half2 h0 = __floats2half2_rn(o0[mi] * inv_l, o1[mi] * inv_l);
     const __half2 h1 = __floats2half2_rn(o2[mi] * inv_l, o3[mi] * inv_l);
@@ -8832,26 +8880,28 @@ void launch_gqa_attn_causal_gated_batched(
   static const bool s_swa_splitk = read_env_bool("STRATA_GLIMMER_SWA_SPLITK", true);
   if (s_swa_splitk && d_splitk_scratch_540k != nullptr && M <= 16 && M >= 1 &&
       (d_pos_ptr != nullptr || (start_pos + M) >= 512)) {
-    uint8_t* base = static_cast<uint8_t*>(d_splitk_scratch_540k);
-    auto* d_part_o = reinterpret_cast<uint16_t*>(base);
-    auto* d_part_m = reinterpret_cast<float*>(base + 524288ULL);
-    auto* d_part_l = reinterpret_cast<float*>(base + 532480ULL);
+    const SplitScratch parts(d_splitk_scratch_540k);
     dim3 grid_sk(8, static_cast<unsigned int>(M), 4);
     gqa_attn_swa_shared_kv_gqa8x_splitk_kernel<<<grid_sk, 128, 0, stream>>>(
-        d_q, d_k_cache, d_v_cache, d_part_o, d_part_m, d_part_l,
+        d_q, d_k_cache, d_v_cache, parts.o, parts.m, parts.l,
         M, start_pos, is_swa, swa_window, kv_cap, d_pos_ptr);
     dim3 grid_red(32, static_cast<unsigned int>(M));
-    gqa_attn_swa_splitk_reduce_kernel<<<grid_red, 32, 0, stream>>>(
-        d_part_o, d_part_m, d_part_l, d_gate, d_out_f32, d_out_f16,
+    gqa_attn_swa_splitk_reduce_kernel<true><<<grid_red, 32, 0, stream>>>(
+        parts.o, parts.m, parts.l, d_gate, d_out_f32, d_out_f16,
         M, d_out_q8, d_out_q8_scale);
     return;
   }
   static const bool s_swa_gqa8x = read_env_bool("STRATA_GLIMMER_SWA_GQA8X", true);
   if (s_swa_gqa8x && M >= 16) {
-    dim3 grid(8, static_cast<unsigned int>(M));
-    gqa_attn_swa_shared_kv_gqa8x_kernel<<<grid, 128, 0, stream>>>(
-        d_q, d_gate, d_k_cache, d_v_cache, d_out_f32, d_out_f16,
-        start_pos, is_swa, swa_window, kv_cap, d_pos_ptr, d_out_q8, d_out_q8_scale);
+    static const bool share = read_env_bool("STRATA_GLIMMER_SWA_PREFILL_SHARE", false);
+    auto launch = [&]<int Rows>() {
+      dim3 grid(8, static_cast<unsigned int>((M + Rows - 1) / Rows));
+      gqa_attn_swa_shared_kv_gqa8x_kernel<Rows><<<grid, 128, 0, stream>>>(
+          d_q, d_gate, d_k_cache, d_v_cache, d_out_f32, d_out_f16,
+          M, start_pos, is_swa, swa_window, kv_cap, d_pos_ptr, d_out_q8, d_out_q8_scale);
+    };
+    if (share && M >= 64 && is_swa) launch.template operator()<4>();
+    else launch.template operator()<1>();
     return;
   }
   if (d_out_q8 == nullptr && M <= 16 && verify_w2::verify_w2_enabled()) {
@@ -8897,10 +8947,7 @@ void launch_gqa_attn_flash2_q8_prefill_splitk(
         M, start_pos, kv_cap, d_pos_ptr, d_out_q8, d_out_q8_scale);
     return;
   }
-  uint8_t* base  = static_cast<uint8_t*>(d_scratch_540k);
-  auto* d_part_o = reinterpret_cast<uint16_t*>(base);
-  auto* d_part_m = reinterpret_cast<float*>(base + 524288ULL);
-  auto* d_part_l = reinterpret_cast<float*>(base + 532480ULL);
+  const auto [d_part_o, d_part_m, d_part_l] = SplitScratch(d_scratch_540k);
 
   static const bool s_single_launch =
       read_env_bool("STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH", true);
@@ -8971,10 +9018,7 @@ void launch_gqa_attn_flash2_q4_prefill_splitk(
         M, start_pos, kv_cap, d_pos_ptr, d_out_q8, d_out_q8_scale);
     return;
   }
-  uint8_t* base  = static_cast<uint8_t*>(d_scratch_540k);
-  auto* d_part_o = reinterpret_cast<uint16_t*>(base);
-  auto* d_part_m = reinterpret_cast<float*>(base + 524288ULL);
-  auto* d_part_l = reinterpret_cast<float*>(base + 532480ULL);
+  const auto [d_part_o, d_part_m, d_part_l] = SplitScratch(d_scratch_540k);
 
   static const bool s_single_launch =
       read_env_bool("STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH", true);
@@ -10616,9 +10660,21 @@ void launch_df2_bidir_attn_gqa4(
     const float* d_q, const float* d_k_blk, const float* d_v_blk,
     const uint16_t* d_k_ring, const uint16_t* d_v_ring,
     uint16_t* d_out_f16, int M, int ctx_len, int swa_window, int kv_cap, hipStream_t stream,
-    const int32_t* d_ctx_len_ptr) {
+    const int32_t* d_ctx_len_ptr, void* split_scratch) {
   static const bool s_df2_attn_flash2 = read_env_bool("STRATA_GLIMMER_DF2_ATTN_FLASH2", true);
   if (s_df2_attn_flash2 && M > 0 && kv_cap > 0) {
+    static const bool split = read_env_bool("STRATA_GLIMMER_DF2_ATTN_SPLITK", false);
+    if (split && split_scratch && M <= 16 && (d_ctx_len_ptr || ctx_len >= 512)) {
+      const SplitScratch parts(split_scratch);
+      dim3 grid_sk(8, (M + 3) / 4, 4);
+      df2_bidir_attn_flash2_gqa4_kernel<32, true><<<grid_sk, 128, 0, stream>>>(
+          d_q, d_k_blk, d_v_blk, d_k_ring, d_v_ring, parts.o, M, ctx_len, swa_window, kv_cap,
+          d_ctx_len_ptr, parts.m, parts.l);
+      dim3 grid_red(32, M);
+      gqa_attn_swa_splitk_reduce_kernel<false><<<grid_red, 32, 0, stream>>>(
+          parts.o, parts.m, parts.l, nullptr, nullptr, d_out_f16, M);
+      return;
+    }
     dim3 grid(8, (M + 3) / 4);
     df2_bidir_attn_flash2_gqa4_kernel<32><<<grid, 128, 0, stream>>>(
         d_q, d_k_blk, d_v_blk, d_k_ring, d_v_ring, d_out_f16, M, ctx_len, swa_window, kv_cap, d_ctx_len_ptr);
@@ -11042,7 +11098,14 @@ inline bool dispatch_df2_draft_head_int4_g16_runtime(
 // - int8 WMMA (A=signed Q8_1 activations, B=signed grid weights); per-ib32
 //   FP32 rescale by weight block scale * activation block scale.
 // ============================================================================
-__device__ uint32_t g_iq3_signed_grid[4096];
+__device__ __align__(16) uint32_t g_iq3_signed_grid[4096];
+
+// All callers use four Wave32s and synchronize before the first lookup.
+__device__ __forceinline__ void stage_iq3_signed_grid(void* dst, int tid) {
+  const auto* src = reinterpret_cast<const uint4*>(g_iq3_signed_grid);
+  auto* out = static_cast<uint4*>(dst);
+  for (int i = tid; i < 1024; i += 128) out[i] = src[i];
+}
 
 // Wave s11p46 Track 8 (opt-in STRATA_GLIMMER_IQ3_I8_GRID_CONST=1, default OFF):
 // Eliminates 16 KiB per-CTA LDS grid copy (21,248 B -> 4,864 B LDS/CTA, >526 MiB/round saved).
@@ -11156,9 +11219,7 @@ glimmer_wmma_iq3xxs_i8_fused_gu_silu_kernel(
       GRID_LDS ? reinterpret_cast<const uint32_t*>(s_grid_dyn) : g_grid;
   if constexpr (GRID_LDS) {
     // Copy host-built signed grid table (16 KiB) into LDS.
-    const uint4* gsrc = reinterpret_cast<const uint4*>(g_iq3_signed_grid);
-    uint4* gdst = reinterpret_cast<uint4*>(s_grid_dyn);
-    for (int i = tid; i < 1024; i += 128) gdst[i] = gsrc[i];
+    stage_iq3_signed_grid(s_grid_dyn, tid);
   }
 
   const int grp = static_cast<int>(blockIdx.x) * 4 + wave;
@@ -11387,9 +11448,7 @@ glimmer_wmma_iq3xxs_i8_pf64_kernel(
   const uint32_t* __restrict__ grid_ptr =
       GRID_LDS ? reinterpret_cast<const uint32_t*>(s_grid_dyn) : g_grid;
   if constexpr (GRID_LDS) {
-    const uint4* gsrc = reinterpret_cast<const uint4*>(g_iq3_signed_grid);
-    uint4* gdst = reinterpret_cast<uint4*>(s_grid_dyn);
-    for (int i = tid; i < 1024; i += 128) gdst[i] = gsrc[i];
+    stage_iq3_signed_grid(s_grid_dyn, tid);
   }
 
   const int grp = static_cast<int>(blockIdx.x) * 4 + wave;
@@ -11521,9 +11580,7 @@ glimmer_wmma_iq3xxs_i8_fused_gu_silu_pf64_kernel(
   const uint32_t* __restrict__ grid_ptr =
       GRID_LDS ? reinterpret_cast<const uint32_t*>(s_grid_dyn) : g_grid;
   if constexpr (GRID_LDS) {
-    const uint4* gsrc = reinterpret_cast<const uint4*>(g_iq3_signed_grid);
-    uint4* gdst = reinterpret_cast<uint4*>(s_grid_dyn);
-    for (int i = tid; i < 1024; i += 128) gdst[i] = gsrc[i];
+    stage_iq3_signed_grid(s_grid_dyn, tid);
   }
 
   const int grp = static_cast<int>(blockIdx.x) * 4 + wave;
@@ -11770,9 +11827,7 @@ glimmer_wmma_iq3xxs_i8_kernel(
   const uint32_t* __restrict__ grid_ptr =
       GRID_LDS ? reinterpret_cast<const uint32_t*>(s_grid_dyn) : g_grid;
   if constexpr (GRID_LDS) {
-    const uint4* gsrc = reinterpret_cast<const uint4*>(g_iq3_signed_grid);
-    uint4* gdst = reinterpret_cast<uint4*>(s_grid_dyn);
-    for (int i = tid; i < 1024; i += 128) gdst[i] = gsrc[i];
+    stage_iq3_signed_grid(s_grid_dyn, tid);
   }
   const int grp = static_cast<int>(blockIdx.x) * 4 + wave;
   const int u_grp = __builtin_amdgcn_readfirstlane(grp);
@@ -11875,9 +11930,7 @@ glimmer_wmma_iq3xxs_i8_pair_kernel(
   const uint32_t* __restrict__ grid_ptr =
       GRID_LDS ? reinterpret_cast<const uint32_t*>(s_grid_dyn) : g_grid;
   if constexpr (GRID_LDS) {
-    const uint4* gsrc = reinterpret_cast<const uint4*>(g_iq3_signed_grid);
-    uint4* gdst = reinterpret_cast<uint4*>(s_grid_dyn);
-    for (int i = tid; i < 1024; i += 128) gdst[i] = gsrc[i];
+    stage_iq3_signed_grid(s_grid_dyn, tid);
   }
   const int nb_n = (N + 63) / 64;
   const int is_second = (static_cast<int>(blockIdx.x) >= nb_n) ? 1 : 0;
@@ -12132,6 +12185,7 @@ glimmer_wmma_iq3s_i8_kernel(
   }
 }
 
+template <bool XxsGate>
 __global__ void __launch_bounds__(128, 2)
 glimmer_wmma_iq3s_i8_fused_gu_silu_kernel(
     const uint8_t* __restrict__ Wg,
@@ -12143,7 +12197,7 @@ glimmer_wmma_iq3s_i8_fused_gu_silu_kernel(
     int8_t* __restrict__ out_q8,
     float* __restrict__ out_scale,
     int M, int N, int K) {
-  __shared__ __align__(16) uint32_t s_grid[512];
+  __shared__ __align__(16) uint32_t s_grid[XxsGate ? 512 + 4096 : 512];
   __shared__ __align__(16) int8_t s_X[16][272];
   __shared__ __align__(16) float s_dx[8][2][8];
   __shared__ __align__(16) float s_amax[4][16];
@@ -12158,12 +12212,14 @@ glimmer_wmma_iq3s_i8_fused_gu_silu_kernel(
 #pragma unroll
   for (int i = tid; i < 512; i += 128) s_grid[i] = iq3s_grid[i];
 
+  if constexpr (XxsGate) stage_iq3_signed_grid(s_grid + 512, tid);
+  constexpr size_t gate_stride = XxsGate ? 1568ULL : 1760ULL;
   const int grp = static_cast<int>(blockIdx.x) * 4 + wave;
   const int u_grp = __builtin_amdgcn_readfirstlane(grp);
   const bool grp_valid = (u_grp * 16 < N);
   const int n_row = u_grp * 16 + lane16;
   const int nb = K >> 8;
-  const uint8_t* wg_grp = grp_valid ? (Wg + static_cast<size_t>(u_grp) * nb * 1760ULL) : nullptr;
+  const uint8_t* wg_grp = grp_valid ? (Wg + static_cast<size_t>(u_grp) * nb * gate_stride) : nullptr;
   const uint8_t* wu_grp = grp_valid ? (Wu + static_cast<size_t>(u_grp) * nb * 1760ULL) : nullptr;
   float8_t acc_g = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   float8_t acc_u = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -12189,28 +12245,29 @@ glimmer_wmma_iq3s_i8_fused_gu_silu_kernel(
     __syncthreads();
 
     if (grp_valid) {
-      const uint8_t* tg = wg_grp + static_cast<size_t>(kb) * 1760ULL;
+      const uint8_t* tg = wg_grp + static_cast<size_t>(kb) * gate_stride;
       const uint8_t* tu = wu_grp + static_cast<size_t>(kb) * 1760ULL;
       const float dg = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(tg)[lane16]));
       const float du = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(tu)[lane16]));
-      const uint32_t scg = reinterpret_cast<const uint32_t*>(tg + 32)[lane16];
+      const auto* gate_scales = reinterpret_cast<const uint32_t*>(tg + 32);
       const uint32_t scu = reinterpret_cast<const uint32_t*>(tu + 32)[lane16];
       const uint32_t* qhg_arr = reinterpret_cast<const uint32_t*>(tg + 96);
       const uint32_t* qhu_arr = reinterpret_cast<const uint32_t*>(tu + 96);
-      const uint32_t* qsg_arr = reinterpret_cast<const uint32_t*>(tg + 224);
+      const uint32_t* qsg_arr = reinterpret_cast<const uint32_t*>(tg + (XxsGate ? 544 : 224));
       const uint16_t* sgg_arr = reinterpret_cast<const uint16_t*>(tg + 1248);
       const uint32_t* qsu_arr = reinterpret_cast<const uint32_t*>(tu + 224);
       const uint16_t* sgu_arr = reinterpret_cast<const uint16_t*>(tu + 1248);
-      uint32_t qhg_word = qhg_arr[lane16];
+      uint32_t qhg_word = XxsGate ? 0 : qhg_arr[lane16];
       uint32_t qhu_word = qhu_arr[lane16];
       uint32_t qwg_next = qsg_arr[lane];
-      uint16_t sgwg_next = sgg_arr[lane];
+      uint16_t sgwg_next = XxsGate ? 0 : sgg_arr[lane];
       uint32_t qwu_next = qsu_arr[lane];
       uint16_t sgwu_next = sgu_arr[lane];
-#pragma unroll 2
+      constexpr int kUnroll = XxsGate ? 8 : 2;
+#pragma unroll kUnroll
       for (int ib32 = 0; ib32 < 8; ++ib32) {
         if (ib32 == 4) {
-          qhg_word = qhg_arr[16 + lane16];
+          if constexpr (!XxsGate) qhg_word = qhg_arr[16 + lane16];
           qhu_word = qhu_arr[16 + lane16];
         }
         const uint32_t qwg = qwg_next;
@@ -12219,7 +12276,7 @@ glimmer_wmma_iq3s_i8_fused_gu_silu_kernel(
         const uint16_t sgwu = sgwu_next;
         if (ib32 + 1 < 8) {
           qwg_next = qsg_arr[(ib32 + 1) * 32 + lane];
-          sgwg_next = sgg_arr[(ib32 + 1) * 32 + lane];
+          if constexpr (!XxsGate) sgwg_next = sgg_arr[(ib32 + 1) * 32 + lane];
           qwu_next = qsu_arr[(ib32 + 1) * 32 + lane];
           sgwu_next = sgu_arr[(ib32 + 1) * 32 + lane];
         }
@@ -12232,8 +12289,17 @@ glimmer_wmma_iq3s_i8_fused_gu_silu_kernel(
         const uint32_t qhg_b = (qhg_word >> qh_shift) & 0xFFu;
         const uint32_t qhu_b = (qhu_word >> qh_shift) & 0xFFu;
         {
-          const float dbg = dg * static_cast<float>(1 + 2 * static_cast<int>((scg >> (ib32 * 4)) & 0xFu));
-          const iq3_i8x16_t bg_own = iq3s_i8_decode_fragment(qwg, sgwg, qhg_b, is_hi, s_grid);
+          float dbg;
+          iq3_i8x16_t bg_own;
+          if constexpr (XxsGate) {
+            const uint32_t aux = gate_scales[ib32 * 16 + lane16];
+            dbg = fmaf(dg * 0.5f, static_cast<float>(aux >> 28), dg * 0.25f);
+            bg_own = iq3_i8_decode_fragment(qwg, aux, is_hi, s_grid + 512);
+          } else {
+            const uint32_t scg = gate_scales[lane16];
+            dbg = dg * static_cast<float>(1 + 2 * static_cast<int>((scg >> (ib32 * 4)) & 0xFu));
+            bg_own = iq3s_i8_decode_fragment(qwg, sgwg, qhg_b, is_hi, s_grid);
+          }
           iq3_i32x8_t ivg = {0, 0, 0, 0, 0, 0, 0, 0};
           ivg = iq3_i8_wmma(a0, bg_own, ivg);
           ivg = iq3_i8_wmma(a1, iq3_i8_shfl_xor16(bg_own), ivg);
@@ -12267,11 +12333,14 @@ glimmer_wmma_iq3s_i8_fused_gu_silu_kernel(
       float v = 0.0f;
       if (gm < M && n_row < N) {
         const float g = acc_g[vg];
-        v = (g / (1.0f + exp2f(-g * 1.44269504088896340736f))) * acc_u[vg];
+        v = XxsGate ? glimmer_silu_mul_exp2(g, acc_u[vg])
+                    : (g / (1.0f + exp2f(-g * kLog2E))) * acc_u[vg];
         const size_t idx = static_cast<size_t>(gm) * N + n_row;
         if (out_f32) out_f32[idx] = v;
         if (out_f16) out_f16[idx] = __half_as_ushort(__float2half(v));
       }
+      // Match the separate FP16 SiLU store and packed down-input quantizer.
+      if constexpr (XxsGate) v = __half2float(__float2half(v));
       v_buf[vg] = v;
       float amax16 = fabsf(v);
       amax16 = fmaxf(amax16, __shfl_xor(amax16, 8, 32));
@@ -12295,7 +12364,7 @@ glimmer_wmma_iq3s_i8_fused_gu_silu_kernel(
         }
         if ((wave & 1) == 0 && lane16 == 0 && (blk * 32 < N)) {
           out_scale[static_cast<size_t>(blk) * static_cast<size_t>(M) + static_cast<size_t>(gm)] =
-              (amax32 > 0.0f) ? (amax32 * (1.0f / 127.0f)) : 0.0f;
+              (amax32 > 0.0f) ? (XxsGate ? amax32 / 127.0f : amax32 * (1.0f / 127.0f)) : 0.0f;
         }
       }
     }
@@ -12555,9 +12624,15 @@ void launch_gemm_wmma_iq3s_i8_fused_gate_up_silu(
     const int8_t* d_xq8, const float* d_xscale,
     float* d_out_f32, uint16_t* d_out_f16,
     int M, int N, int K, hipStream_t stream,
-    int8_t* d_out_q8, float* d_out_scale) {
+    int8_t* d_out_q8, float* d_out_scale, bool xxs_gate) {
   dim3 grid((N + 63) / 64, 1);
-  glimmer_wmma_iq3s_i8_fused_gu_silu_kernel<<<grid, 128, 0, stream>>>(
+  if (xxs_gate) {
+    glimmer_wmma_iq3s_i8_fused_gu_silu_kernel<true><<<grid, 128, 0, stream>>>(
+        d_w_gate, d_w_up, d_xq8, d_xscale, d_out_f32, d_out_f16,
+        d_out_q8, d_out_scale, M, N, K);
+    return;
+  }
+  glimmer_wmma_iq3s_i8_fused_gu_silu_kernel<false><<<grid, 128, 0, stream>>>(
       d_w_gate, d_w_up, d_xq8, d_xscale, d_out_f32, d_out_f16,
       d_out_q8, d_out_scale, M, N, K);
 }

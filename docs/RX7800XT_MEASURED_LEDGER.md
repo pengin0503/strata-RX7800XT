@@ -20,6 +20,8 @@ Stock gfx1101 Linux display, MCKP-IQ3_S + DFlash-2 Q4_K, `STRATA_GLIMMER_IQ3_I8_
 
 **Post-WMMA 3.78K Prefill profile (kernel total 6,301.8 ms):** `gemm_wmma_iq3s_tile16_f16_pf64` 2,306.4 ms (36.6%, 800 calls), `gemm_wmma_iq3xxs_pf64` 1,622.1 ms (25.7%, 984), `gemm_wmma_iq3xxs_fused_gu_silu_pf64` 883.5 ms (14.0%, 144), `gemm_wmma_q4k` 586.0 ms (9.3%, 937), `w12_gqa_attn_prefill` 422.2 ms (6.7%, 416), `gemm_wmma_q5k_tile16_f16` 260.8 ms (4.1%, 576). Attention eliminated as leading bottleneck; IQ3_S/IQ3_XXS GEMMs are next. Full report: `docs/research/RX7800XT_WMMA_PREFILL_ATTENTION_2026_12_23.md`.
 
+**Neutral/reverted follow-up (IQ3_S PF64):** pre-converted FP16 grid LUT (`uint2 s_grid_h2[512]`, 4 KiB LDS), 4-subblock `qs/sg` prefetch, half2 `db` multiply, `unroll 1` + `sched_barrier(0)` measured 3.78K prefill 6,541.2/6,562.3 ms → 6,514.6/6,551.8 ms (+0.3–0.4%, within run-to-run noise), token ID 21752 identical. Reverted to keep the validated state. Do not repeat this LUT/prefetch change unchanged; IQ3_S PF64 (36.6%) still needs a structural improvement (bandwidth/FMA schedule or INT8 path).
+
 **Gates:** Lean PASS (+`w12_wmma_prefill_lds_and_alias_bounds`), dedup & env-hygiene 0 violations, `glimmer_swa_test` PASS, `--self-test` 20/20, `glimmer_test_suite` 130/130, CI quick PASS. Flags remain opt-in OFF until 32K/256K/held-out promotion gate.
 
 ---

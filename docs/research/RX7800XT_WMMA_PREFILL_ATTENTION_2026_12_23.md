@@ -58,6 +58,8 @@ New header: `engine/src/glimmer/hip/glimmer_w12_wmma_prefill_gfx1101.hpp`.
 
 Attention is no longer the leading cost. Next targets are IQ3_S PF64 GEMM (`36.6%`), IQ3_XXS PF64 (`25.7%`) and fused gate/up (`14.0%`).
 
+**Neutral/reverted follow-up:** IQ3_S PF64 with pre-converted FP16 grid LUT (`uint2 s_grid_h2[512]`, 4 KiB LDS) + 4-subblock qs/sg prefetch + half2 `db` multiply + `unroll 1`/`sched_barrier(0)` gave 3.78K prefill 6,541.2 / 6,562.3 ms → 6,514.6 / 6,551.8 ms (+0.3–0.4%, within noise), token ID 21752 identical. Reverted; IQ3_S PF64 needs a structural change rather than LUT/prefetch alone.
+
 ## 5. Gates
 
 - `glimmer_swa_test` PASS (including new WMMA f16+q8 cases)

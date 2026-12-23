@@ -39,6 +39,7 @@ class TestTrack4CppModule(unittest.TestCase):
                 "-Wextra",
                 "-Wpedantic",
                 "-Werror",
+                f"-I{REPO_ROOT / 'engine' / 'include'}",
                 str(CPP_TEST_SRC),
                 "-o",
                 str(binary_path),

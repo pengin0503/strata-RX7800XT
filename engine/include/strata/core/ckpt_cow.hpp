@@ -30,8 +30,7 @@ inline bool ckpt_cow_enabled() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
     return false;
 #else
-    static const bool on = ckpt_cow_parse(std::getenv("STRATA_CKPT_COW"));
-    return on;
+    return ckpt_cow_parse(std::getenv("STRATA_CKPT_COW"));
 #endif
 }
 

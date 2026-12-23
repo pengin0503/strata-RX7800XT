@@ -36,8 +36,7 @@ inline int64_t ple_batch_cap_parse(const char* env) {
 
 /// Process-wide STRATA_PLE_BATCH_CAP value (0 = off / byte-identical stock).
 inline int64_t ple_batch_cap() {
-    static const int64_t cap = ple_batch_cap_parse(std::getenv("STRATA_PLE_BATCH_CAP"));
-    return cap;
+    return ple_batch_cap_parse(std::getenv("STRATA_PLE_BATCH_CAP"));
 }
 
 /// Compute Layer-1 PLE sub-batch size SB for a chunk of T tokens and idle scratch region_bytes.

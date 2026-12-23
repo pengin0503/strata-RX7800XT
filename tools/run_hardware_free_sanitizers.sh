@@ -24,57 +24,42 @@ else
     trap 'rm -rf -- "$out"' EXIT
 fi
 
-linked_spec_test=tests/test_spec_runtime_wiring_s11p28.cpp
-linked_spec_deps=(
-    engine/src/spec/controller.cpp
-    engine/src/spec/draft_policy.cpp
-    engine/src/spec/draft_source.cpp
-    engine/src/spec/suffix_drafter.cpp
-)
-run_linked_spec=0
-if [[ -f $linked_spec_test ]]; then
-    run_linked_spec=1
-    for dep in "${linked_spec_deps[@]}"; do
-        if [[ ! -f $dep ]]; then
-            run_linked_spec=0
-            break
-        fi
-    done
-fi
-
-standalone_sources=()
-for src in "${sources[@]}"; do
-    if (( run_linked_spec )) && [[ $src == "$linked_spec_test" ]]; then
-        continue
-    fi
-    standalone_sources+=("$src")
-done
-
-printf '%s\0' "${standalone_sources[@]}" | xargs -0 -n 1 -P "$jobs" bash -ec '
+# A fixture that exercises out-of-line code must link the implementation;
+# no fallback to a standalone build when a required dependency is missing.
+printf '%s\0' "${sources[@]}" | xargs -0 -n 1 -P "$jobs" bash -ec '
     src=$2
     bin="$1/$(basename -- "${src%.cpp}")"
+    deps=()
+    extra=()
+    case "$src" in
+        tests/test_spec_runtime_wiring_s11p28.cpp)
+            deps=(engine/src/spec/controller.cpp engine/src/spec/draft_policy.cpp
+                  engine/src/spec/draft_source.cpp engine/src/spec/suffix_drafter.cpp)
+            extra=(-Iengine/src/kernels/cpu) ;;
+        tests/test_direct_file_rw_s11p31.cpp)
+            deps=(engine/src/platform/direct_file_rw_posix.cpp)
+            extra=(-pthread) ;;
+        tests/test_kv_disk_backing_parity_s11p31.cpp|tests/test_kv_disk_quality_s11p32.cpp|tests/test_kv_disk_verifier_abort_s11p31.cpp)
+            deps=(engine/src/core/kv_disk_backing.cpp engine/src/platform/direct_file_rw_posix.cpp)
+            extra=(-pthread) ;;
+        tests/test_speed_quality_s11p36.cpp)
+            deps=(engine/src/glimmer/glimmer_cpu_backend.cpp) ;;
+    esac
+    for dep in "${deps[@]}"; do
+        if [[ ! -f $dep ]]; then
+            echo "Missing required implementation for $src: $dep" >&2
+            exit 1
+        fi
+    done
     printf "=== Compiling %s ===\n" "$src"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror \
-        -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-        -I. -Iengine/include -Iengine/src/mix -Iengine/src/core \
-        -Iengine/src/kernels/hip -Iengine/src/glimmer/hip -Iengine/src/glimmer \
-        -Iengine/src/prefill -Iengine/src/q4lite -Iengine/src/spec "$src" -o "$bin"
-' bash "$out"
-for src in "${standalone_sources[@]}"; do
-    printf '=== Running %s ===\n' "$src"
-    "$out/$(basename -- "${src%.cpp}")"
-done
-
-if (( run_linked_spec )); then
-    bin="$out/$(basename -- "${linked_spec_test%.cpp}")"
-    printf '=== Compiling (linked) %s ===\n' "$linked_spec_test"
     g++ -std=c++20 -O2 -Wall -Wextra -Werror \
         -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
         -I. -Iengine/include -Iengine/src -Iengine/src/mix -Iengine/src/core \
         -Iengine/src/kernels/hip -Iengine/src/glimmer/hip -Iengine/src/glimmer \
-        -Iengine/src/prefill -Iengine/src/q4lite -Iengine/src/spec -Iengine/src/kernels/cpu \
-        "$linked_spec_test" "${linked_spec_deps[@]}" -o "$bin"
-    printf '=== Running (linked) %s ===\n' "$linked_spec_test"
-    "$bin"
-fi
-
+        -Iengine/src/prefill -Iengine/src/q4lite -Iengine/src/spec "${extra[@]}" \
+        "$src" "${deps[@]}" -o "$bin"
+' bash "$out"
+for src in "${sources[@]}"; do
+    printf '=== Running %s ===\n' "$src"
+    "$out/$(basename -- "${src%.cpp}")"
+done

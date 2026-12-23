@@ -25,7 +25,7 @@ class SanitizerRunner(unittest.TestCase):
         fake.write_text(r"""#!/usr/bin/env python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
-src = args[-3]
+src = next(a for a in args if a.startswith("tests/") and a.endswith(".cpp"))
 out = pathlib.Path(args[-1])
 with open(os.environ["COMPILE_LOG"], "a") as f:
     f.write(json.dumps(args) + "\n")
@@ -64,10 +64,41 @@ out.chmod(0o700)
                 self.assertEqual(a[:-3], [
                     "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-                    "-fno-omit-frame-pointer", "-I.", "-Iengine/include", "-Iengine/src/mix",
+                    "-fno-omit-frame-pointer", "-I.", "-Iengine/include", "-Iengine/src", "-Iengine/src/mix",
                     "-Iengine/src/core", "-Iengine/src/kernels/hip", "-Iengine/src/glimmer/hip",
                     "-Iengine/src/glimmer", "-Iengine/src/prefill", "-Iengine/src/q4lite", "-Iengine/src/spec",
                 ])
+
+    def test_linked_fixtures_get_required_sources_instead_of_standalone_compilation(self):
+        expected = {
+            "tests/test_direct_file_rw_s11p31.cpp": ["engine/src/platform/direct_file_rw_posix.cpp"],
+            "tests/test_kv_disk_backing_parity_s11p31.cpp": [
+                "engine/src/core/kv_disk_backing.cpp", "engine/src/platform/direct_file_rw_posix.cpp"],
+            "tests/test_kv_disk_quality_s11p32.cpp": [
+                "engine/src/core/kv_disk_backing.cpp", "engine/src/platform/direct_file_rw_posix.cpp"],
+            "tests/test_kv_disk_verifier_abort_s11p31.cpp": [
+                "engine/src/core/kv_disk_backing.cpp", "engine/src/platform/direct_file_rw_posix.cpp"],
+            "tests/test_speed_quality_s11p36.cpp": ["engine/src/glimmer/glimmer_cpu_backend.cpp"],
+            "tests/test_spec_runtime_wiring_s11p28.cpp": [
+                "engine/src/spec/controller.cpp", "engine/src/spec/draft_policy.cpp",
+                "engine/src/spec/draft_source.cpp", "engine/src/spec/suffix_drafter.cpp"],
+        }
+        for source, deps in expected.items():
+            (self.root/source).touch()
+            for dep in deps:
+                p = self.root/dep
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.touch()
+        result = self.run_fixture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = [json.loads(line) for line in (self.root/"compile.log").read_text().splitlines()]
+        self.assertEqual(len(argv), len(expected))
+        for a in argv:
+            source = next(x for x in a if x.startswith("tests/") and x.endswith(".cpp"))
+            self.assertEqual(a[a.index(source)+1:-2], expected[source])
+            self.assertIn("-Iengine/src", a)
+            self.assertIn("-fsanitize=address,undefined", a)
+        self.assertCountEqual((self.root/"run.log").read_text().splitlines(), expected)
 
     def test_compile_and_test_failure_nonzero_and_no_empty_pass(self):
         self.assertNotEqual(self.run_fixture().returncode, 0)

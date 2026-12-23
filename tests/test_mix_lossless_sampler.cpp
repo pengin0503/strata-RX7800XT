@@ -341,6 +341,13 @@ void test_speculative_verify_logits_pipeline() {
 }  // namespace
 
 int main() {
+    // Zero must have defined behavior as in C++20 countr_zero; C++17 must compile.
+    if (strata::mix::detail::ctz32(0u) != 32u) return 1;
+    for (unsigned i = 0; i < 32u; ++i) {
+        if (strata::mix::detail::ctz32(1u << i) != i ||
+            strata::mix::detail::ctz32(~0u << i) != i) return 1;
+    }
+
     try {
         test_repeat_window_parity();
         test_presets();

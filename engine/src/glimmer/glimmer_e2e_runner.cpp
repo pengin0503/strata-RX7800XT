@@ -2374,7 +2374,7 @@ class GlimmerE2EGpuRunner {
       const char* e = std::getenv("STRATA_GLIMMER_ATTN_FUSED_I8_EPILOGUE");
       return e != nullptr && e[0] == '1';
     }();
-    static const bool s_diag_enabled = (std::getenv("STRATA_GLIMMER_DIAG") != nullptr);
+    const bool s_diag_enabled = (std::getenv("STRATA_GLIMMER_DIAG") != nullptr);
     static const bool s_iq3_i8_pf64_env = []() {
       const char* e = std::getenv("STRATA_GLIMMER_IQ3_I8_PF64");
       return e != nullptr && e[0] == '1';
@@ -3566,7 +3566,7 @@ class GlimmerE2EGpuRunner {
                                 apply_emb_norm, df2_.eps, stream_);
     }
 
-    static const int df2_neox = (std::getenv("STRATA_GLIMMER_DF2_ROPE_NORM") != nullptr) ? 0 : 1;
+    const int df2_neox = (std::getenv("STRATA_GLIMMER_DF2_ROPE_NORM") != nullptr) ? 0 : 1;
     bool attn_norm_ready = false;
     for (int l = 0; l < df2_.num_layers; ++l) {
       const auto& lw = df2_.layers[static_cast<size_t>(l)];

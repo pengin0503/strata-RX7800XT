@@ -27,6 +27,7 @@ class TestLeanSparse1MRecallParity(unittest.TestCase):
                     "-O2",
                     "-Wall",
                     "-Wextra",
+                    f"-I{REPO_ROOT / 'engine' / 'include'}",
                     str(CPP_TEST),
                     "-o",
                     str(binary),

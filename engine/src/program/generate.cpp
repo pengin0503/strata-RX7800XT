@@ -24700,10 +24700,7 @@ int main(int argc, char** argv) {
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
                 // STRATA_PLE_BONUS_EARLY=1 (opt-in, default OFF; v0.2.37 #10462): issue bonus-token PLE rows before draft.
-                static const bool ple_bonus_early = [] {
-                    const char* v = std::getenv("STRATA_PLE_BONUS_EARLY");
-                    return v != nullptr && std::atoi(v) != 0;
-                }();
+                const bool ple_bonus_early = env_atoi_ne0("STRATA_PLE_BONUS_EARLY");
                 if (ple_bonus_early && ss.ple.ready() && ss.ple.table != nullptr) {
                     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
                     uint32_t rows16[strata::kernels::PLE_N_HEADS];

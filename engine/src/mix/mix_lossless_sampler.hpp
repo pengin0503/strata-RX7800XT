@@ -1,9 +1,10 @@
 #pragma once
 
+#include "mix_bit_ops.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -75,10 +76,7 @@ struct SpeculativeResult {
 
 namespace detail {
 
-// Wave s11p68: delegate to C++20 std::countr_zero.
-inline unsigned ctz32(unsigned mask) noexcept {
-    return static_cast<unsigned>(std::countr_zero(mask));
-}
+using bit_ops::ctz32;
 
 inline double pow_int_clamped(double base, int exp, double max_val) noexcept {
     if (exp <= 0) return 1.0;

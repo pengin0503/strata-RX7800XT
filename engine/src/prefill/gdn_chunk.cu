@@ -896,7 +896,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     Ws& w = ws(dev);
     const size_t chunks_total = (size_t) (T64 / CH);
     w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG, cs);
-    static const bool prof_init = []() { const char* prof_env = std::getenv("STRATA_GDN_CHUNK_PROF"); return prof_env != nullptr && prof_env[0] != '\0' && prof_env[0] != '0'; }();
+    const bool prof_init = []() { const char* prof_env = std::getenv("STRATA_GDN_CHUNK_PROF"); return prof_env != nullptr && prof_env[0] != '\0' && prof_env[0] != '0'; }();
     bool prof = prof_init;
     cudaEvent_t pe0{}, pe1{};
     float ms[3] = {0, 0, 0};

@@ -138,15 +138,16 @@ STRATA_RDNA3_HD inline uint32_t perm_b32(uint32_t hi, uint32_t lo, uint32_t sel)
                  : "=v"(dst) : "v"(hi), "v"(lo), "v"(sel));
     return dst;
 #else
-    auto pick_byte = [&](uint32_t idx) -> uint32_t {
-        if (idx < 4u) return (lo >> (idx * 8u)) & 0xFFu;
-        if (idx < 8u) return (hi >> ((idx - 4u) * 8u)) & 0xFFu;
-        if (idx == 8u) return (lo & 0x80u) ? 0xFFu : 0x00u;
-        if (idx == 9u) return (lo & 0x8000u) ? 0xFFu : 0x00u;
-        if (idx == 10u) return (lo & 0x800000u) ? 0xFFu : 0x00u;
-        if (idx == 11u) return (lo & 0x80000000u) ? 0xFFu : 0x00u;
-        if (idx == 12u) return 0x00u;
-        return 0xFFu;
+    // ISA byte selectors 8..11 sign-extend bytes 1,3,5,7 respectively.
+    // Use a bounded packed-word shift rather than a dynamic byte-array index.
+    const uint64_t bytes = (static_cast<uint64_t>(hi) << 32u) | lo;
+    const auto pick_byte = [&](uint32_t idx) -> uint32_t {
+        if (idx < 8u) return static_cast<uint32_t>((bytes >> (idx * 8u)) & 0xffu);
+        if (idx < 12u) {
+            const unsigned shift = ((idx - 8u) * 2u + 1u) * 8u + 7u;
+            return ((bytes >> shift) & 1u) ? 0xffu : 0u;
+        }
+        return idx == 12u ? 0u : 0xffu;
     };
     uint32_t out = 0;
     for (uint32_t i = 0; i < 4u; ++i) {
@@ -177,13 +178,17 @@ STRATA_RDNA3_HD inline int32_t dot4_iu8(uint32_t a_i8x4, uint32_t b_u8x4, int32_
         : "+v"(dst) : "v"(a_i8x4), "v"(b_u8x4));
     return dst;
 #else
-    int32_t sum = acc;
+    // The unclamped hardware accumulator wraps modulo 2^32. Unsigned
+    // accumulation models this even at INT32_MAX/MIN without C++ signed UB.
+    uint32_t sum = static_cast<uint32_t>(acc);
     for (int i = 0; i < 4; ++i) {
-        const int8_t sa = static_cast<int8_t>((a_i8x4 >> (i * 8)) & 0xFFu);
-        const uint8_t ub = static_cast<uint8_t>((b_u8x4 >> (i * 8)) & 0xFFu);
-        sum += static_cast<int32_t>(sa) * static_cast<int32_t>(ub);
+        const int8_t sa = static_cast<int8_t>((a_i8x4 >> (i * 8)) & 0xffu);
+        const uint8_t ub = static_cast<uint8_t>((b_u8x4 >> (i * 8)) & 0xffu);
+        sum += static_cast<uint32_t>(static_cast<int32_t>(sa) * static_cast<int32_t>(ub));
     }
-    return sum;
+    int32_t result;
+    std::memcpy(&result, &sum, sizeof(result));
+    return result;
 #endif
 }
 

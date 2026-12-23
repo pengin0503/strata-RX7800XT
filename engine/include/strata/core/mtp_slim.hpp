@@ -33,8 +33,7 @@ inline bool mtp_slim_parse(const char* env) {
 
 /// Process-wide STRATA_MTP_SLIM toggle (strictly default OFF).
 inline bool mtp_slim_enabled() {
-    static const bool on = mtp_slim_parse(std::getenv("STRATA_MTP_SLIM"));
-    return on;
+    return mtp_slim_parse(std::getenv("STRATA_MTP_SLIM"));
 }
 
 /// Process-wide STRATA_BATCH_CONCURRENT_READ toggle check (concurrent prompt reader shares solo mtp.arena_

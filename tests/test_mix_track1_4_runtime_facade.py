@@ -31,6 +31,7 @@ class TestMixTrack14RuntimeFacade(unittest.TestCase):
                 "-Wextra",
                 "-Werror",
                 f"-I{cls.repo_root}",
+                f"-I{cls.repo_root / 'engine' / 'include'}",
                 str(cls.cpp_path),
                 "-o",
                 str(cls.binary_path),

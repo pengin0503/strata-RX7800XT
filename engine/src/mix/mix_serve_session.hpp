@@ -1,12 +1,13 @@
 #pragma once
 
+#include "mix_bit_ops.hpp"
+
 #include "mix_vram_guard.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstddef>
-#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -37,10 +38,7 @@ inline constexpr std::size_t kDefaultSlabAlignment = 256;
 
 namespace serve_detail {
 
-// Wave s11p68: delegate to C++20 std::countr_zero.
-inline unsigned ctz32(unsigned mask) noexcept {
-    return static_cast<unsigned>(std::countr_zero(mask));
-}
+using bit_ops::ctz32;
 
 }  // namespace serve_detail
 

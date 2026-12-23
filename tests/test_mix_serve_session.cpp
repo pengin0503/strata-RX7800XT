@@ -303,6 +303,13 @@ void test_startup_slab_coalescer_20480_to_40() {
 }  // namespace
 
 int main() {
+    // Zero must have defined behavior as in C++20 countr_zero; C++17 must compile.
+    if (strata::mix::serve_detail::ctz32(0u) != 32u) return 1;
+    for (unsigned i = 0; i < 32u; ++i) {
+        if (strata::mix::serve_detail::ctz32(1u << i) != i ||
+            strata::mix::serve_detail::ctz32(~0u << i) != i) return 1;
+    }
+
   test_strict_resume_prefix_extension();
   test_gdn_checkpoint_rollback_and_session();
   test_gdn_checkpoint_ram_cap_eviction();

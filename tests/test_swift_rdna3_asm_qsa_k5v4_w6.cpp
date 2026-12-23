@@ -244,6 +244,12 @@ void test_k5_q8_dot4_iu8_and_vopd() {
                std::numeric_limits<int32_t>::max()) ==
            std::numeric_limits<int32_t>::min());
 
+    assert(w6::rdna3_k5_q8_dot4_iu8(
+               w6::pack_u8x4(1, 0, 0, 0),
+               w6::pack_i8x4(-1, 0, 0, 0),
+               std::numeric_limits<int32_t>::min()) ==
+           std::numeric_limits<int32_t>::max());
+
     // VOPD dual FMAC check
     float acc0 = 1.25f, acc1 = -3.5f;
     w6::rdna3_vopd_dual_fmac_f32(acc0, 2.5f, -4.0f, acc1, 0.75f, 8.0f);
@@ -357,6 +363,21 @@ void test_attention_parity_vs_fp64() {
 } // namespace
 
 int main() {
+    // Reference table with alternating signs, including selects outside 0..12.
+    const uint32_t lo = 0x806512ffu, hi = 0x7f34e156u;
+    const std::array<uint8_t, 8> bytes = {0xff,0x12,0x65,0x80,0x56,0xe1,0x34,0x7f};
+    for (unsigned sel = 0; sel < 256; ++sel) {
+        const uint32_t expect = sel < 8 ? bytes[sel] :
+            sel < 12 ? ((bytes[1 + 2 * (sel - 8)] & 0x80u) ? 255u : 0u) :
+            sel == 12 ? 0u : 255u;
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            uint32_t selectors = 0x0c0c0c0cu;
+            selectors = (selectors & ~(255u << (lane * 8))) | (sel << (lane * 8));
+            assert(w6::rdna3_perm_b32(hi,lo,selectors) == (expect << (lane * 8)));
+            assert(strata::rdna3::perm_b32(hi,lo,selectors) == (expect << (lane * 8)));
+        }
+    }
+
     test_env_default_on_and_kill_switch();
     test_fwht32_involution_and_l2_norm();
     test_k5_v4_pack_unpack_bit_exact();

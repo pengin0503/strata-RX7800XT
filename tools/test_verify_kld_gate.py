@@ -14,6 +14,55 @@ else:
 
 
 class FixedBaseline(unittest.TestCase):
+    def test_mapped_dump_matches_reader_and_validates_header(self):
+        import mmap
+        path = self.base / "logits"
+        path.write_bytes(struct.pack("<ii6f", 3, 2, 1, 2, 3, 4, 5, 6))
+        normal = kld.load_logit_dump(path)
+        mapped = kld.load_logit_dump(path, "headered", map_readonly=True)
+        self.assertTrue(mapped.values.readonly)
+        self.assertEqual(mapped.values, normal.values)
+        self.assertEqual(mapped.raw_bytes, normal.raw_bytes)
+        self.assertIsInstance(mapped.raw_bytes.obj, mmap.mmap)
+        del mapped
+        for raw in (b"", b"LOGS", struct.pack("<ii", 3, 2)):
+            path.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                kld.load_logit_dump(path, "headered", map_readonly=True)
+
+    def test_exact_float_rows_validate_without_normalization(self):
+        import array
+        good = memoryview(array.array("f", [1, 2, 3])).toreadonly()
+        with patch.object(kld, "_log_normalizer", side_effect=AssertionError("unneeded exp")):
+            self.assertEqual(kld.compute_row_kl(good, good), 0.0)
+        for bad in (float("inf"), -float("inf"), float("nan")):
+            row = memoryview(array.array("f", [0., bad])).toreadonly()
+            with self.assertRaises(ValueError):
+                kld.compute_row_kl(row, row)
+        with self.assertRaises(ValueError):
+            kld.compute_row_kl([], [])
+
+    def test_glimmer_file_gate_rejects_truncated_pairs_and_nonfinite(self):
+        if __package__:
+            from . import rx7800xt_glimmer_i8_quality_gate as gate
+        else:
+            import rx7800xt_glimmer_i8_quality_gate as gate
+        a, b = self.base / "a", self.cand / "b"
+        a.write_bytes(struct.pack("<ii2f", 2, 1, 1, 0))
+        b.write_bytes(struct.pack("<ii4f", 2, 2, 1, 0, 0, 1))
+        with self.assertRaisesRegex(ValueError, "row"):
+            gate.compare_logit_files("partial", a, b)
+        a.write_bytes(struct.pack("<ii2f", 2, 1, 0, float("nan")))
+        with self.assertRaisesRegex(ValueError, "finite"):
+            gate.compare_logit_files("invalid", a, a)
+
+    def test_tv_shifted_normalization(self):
+        kl, tv, top1, top5, diff = kld.compute_row_kl_tv_top(
+            [1e30, 1e30], [1e30, 0.])
+        self.assertAlmostEqual(tv, 0.5)
+        self.assertEqual(kl, 5e29)
+        self.assertEqual((top1, top5, diff), (True, 1.0, 1e30))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

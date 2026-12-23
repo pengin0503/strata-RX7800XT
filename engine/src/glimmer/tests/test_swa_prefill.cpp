@@ -1,12 +1,14 @@
-// Hardware-only. Compare bulk ring writes to linear, non-overwritten KV.
+// Hardware-only prefill checks. Run both with and without STRATA_GLIMMER_IQ3S_PF128=1 and STRATA_GLIMMER_XXS_XOR=1.
 #include "glimmer_config.hpp"
 #include "hip/glimmer_e2e_gfx1101.hpp"
 #include "hip/glimmer_dflash2_gfx1101.hpp"
 #include "strata/quant/fp16.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#include <string_view>
 
 namespace {
 using strata::glimmer::GlimmerConfig;
@@ -29,6 +31,85 @@ struct Buffer {
     check(hipMemcpy(data, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice));
   }
 };
+
+template<class Launch>
+float time_layer_ms(Launch launch) {
+  constexpr int iters = 8;
+  hipEvent_t start, end;
+  check(hipEventCreate(&start));
+  check(hipEventCreate(&end));
+  check(hipEventRecord(start));
+  for (int i = 0; i < iters; ++i) launch();
+  check(hipEventRecord(end));
+  check(hipEventSynchronize(end));
+  float ms = 0.0f;
+  check(hipEventElapsedTime(&ms, start, end));
+  check(hipEventDestroy(start));
+  check(hipEventDestroy(end));
+  return ms / iters;
+}
+
+// Use the smaller kernel as an independent control. Compare the same packed
+// weights with a single bulk launch, including incomplete N groups and M tails.
+enum class Projection { IQ3S, XXS, FusedXXS, Q4K };
+bool prefill_parity(Projection op, int n = 6672, int k = 768, bool measure = false) {
+  using strata::glimmer::df2_hip::launch_gemm_wmma_iq3xxs;
+  const bool q4 = op == Projection::Q4K;
+  const bool xxs = op == Projection::XXS || op == Projection::FusedXXS;
+  const bool fused = op == Projection::FusedXXS;
+  const int tile = q4 ? 2304 : xxs ? 1568 : 1760;
+  using strata::glimmer::df2_hip::launch_gemm_wmma_iq3s_tile16_f16;
+  // Leave a guard after the first 8-wave tile with an incomplete M tail.
+  const int rows = measure ? 512 : 576;
+  uint32_t seed = 7;
+  auto next = [&]() { return (seed = seed * 1664525U + 1013904223U) >> 16; };
+  const size_t bytes = size_t(n / 16) * (k / 256) * tile;
+  std::vector<uint8_t> weights(fused ? 2 * bytes : bytes);
+  for (auto& byte : weights) byte = static_cast<uint8_t>(next());
+  // One half scale per IQ3 row, two per Q4_K row. Keep both finite.
+  for (size_t off = 0; off < weights.size(); off += tile)
+    for (int j = 1; j < (q4 ? 64 : 32); j += 2) weights[off + j] = 0x12;
+  std::vector<uint16_t> x(rows * k);
+  for (auto& v : x) v = strata::quant::fp32_to_fp16(next() / 32768.f - 1.f);
+  Buffer<uint8_t> dw(weights.size());
+  Buffer<uint16_t> dx(x.size());
+  Buffer<float> dy(rows * n);
+  dw.upload(weights);
+  dx.upload(x);
+  std::vector<float> ref(rows * n), bulk(rows * n);
+  const auto launch = [&](int i, int count) {
+    if (q4)
+      strata::glimmer::df2_hip::launch_gemm_wmma_q4k(
+          dw.data, dx.data + i*k, dy.data + i*n, count, n, k, 1.0f, 0.0f, nullptr, true);
+    else if (fused)
+      strata::glimmer::df2_hip::launch_gemm_wmma_iq3xxs_fused_gate_up_silu(
+          dw.data, dw.data + bytes, dx.data + i*k, dy.data + i*n, nullptr, count, n, k, nullptr, true);
+    else if (xxs)
+      launch_gemm_wmma_iq3xxs(dw.data, dx.data + i*k, dy.data + i*n, count, n, k, nullptr, true);
+    else
+      launch_gemm_wmma_iq3s_tile16_f16(dw.data, dx.data + i*k, dy.data + i*n, count, n, k, nullptr);
+  };
+  const int step = (xxs || q4) ? 32 : 64;
+  for (int i = 0; i < rows; i += step) launch(i, step);
+  check(hipMemcpy(ref.data(), dy.data, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+  if (std::all_of(ref.begin(), ref.end(), [](float v) { return v == 0; })) return false;
+  for (int m : {128, 129, 145, 193, 255, 256, 384, 511, 512, 513, 575}) {
+    if (measure && m % 128 != 0) continue;
+    check(hipMemset(dy.data, 0xff, bulk.size() * sizeof(float)));
+    launch(0, m);
+    check(hipMemcpy(bulk.data(), dy.data, bulk.size() * sizeof(float), hipMemcpyDeviceToHost));
+    if (!std::equal(ref.begin(), ref.begin() + m*n, bulk.begin()) ||
+        !std::all_of(bulk.begin() + m*n, bulk.end(), [](float v) { return std::isnan(v); })) {
+      std::fprintf(stderr, "GEMM bulk mismatch or overrun at M=%d op=%d\n", m, static_cast<int>(op));
+      return false;
+    }
+    if (measure) {
+      const float ms = time_layer_ms([&] { launch(0, m); });
+      std::printf("%s M=%d N=%d K=%d ms=%.4f\n", q4 ? "Q4_K" : fused ? "IQ3_XXS_GU" : xxs ? "IQ3_XXS" : "IQ3_S", m, n, k, ms);
+    }
+  }
+  return true;
+}
 
 bool compare(int base, int rows, int cap, bool negative = false) {
   constexpr int window = GlimmerConfig::kSwaWindow;
@@ -56,24 +137,37 @@ bool compare(int base, int rows, int cap, bool negative = false) {
     (kv ? lv : lk).upload(linear);
     (kv ? rv : rk).upload(ring);
   }
-  // Use groups of 16..31 to stay on the one-query kernel without Split-K.
-  for (int offset = 0; offset < rows;) {
-    const int count = rows - offset < 32 ? rows - offset : 16;
-    launch_gqa_attn_causal_gated_batched(dq.data + offset * qdim, dg.data + offset * qdim,
-        lk.data, lv.data, dr.data + offset * qdim, nullptr, count, base + offset, 1, window, end, nullptr);
-    offset += count;
+  // Ring indexing must be bit-exact within each arithmetic path. Comparing
+  // scalar FP32 queries to WMMA FP16 queries is a separate tolerance test.
+  for (bool wmma : {false, true}) {
+    if (wmma) {
+      using strata::glimmer::df2_hip::launch_gqa_attn_wmma_prefill_f16;
+      launch_gqa_attn_wmma_prefill_f16(dq.data, dg.data, lk.data, lv.data, dr.data, nullptr,
+          rows, base, 1, window, end, nullptr);
+      launch_gqa_attn_wmma_prefill_f16(dq.data, dg.data, rk.data, rv.data, dy.data, nullptr,
+          rows, base, 1, window, cap, nullptr);
+    } else {
+      // Use groups of 16..31 to stay on the one-query kernel without Split-K.
+      for (int offset = 0; offset < rows;) {
+        const int count = rows - offset < 32 ? rows - offset : 16;
+        launch_gqa_attn_causal_gated_batched(dq.data + offset * qdim, dg.data + offset * qdim,
+            lk.data, lv.data, dr.data + offset * qdim, nullptr, count, base + offset, 1, window, end, nullptr);
+        offset += count;
+      }
+      launch_gqa_attn_causal_gated_batched(dq.data, dg.data, rk.data, rv.data, dy.data, nullptr,
+          rows, base, 1, window, cap, nullptr);
+    }
+    check(hipGetLastError());
+    check(hipMemcpy(ref.data(), dr.data, n * sizeof(float), hipMemcpyDeviceToHost));
+    check(hipMemcpy(got.data(), dy.data, n * sizeof(float), hipMemcpyDeviceToHost));
+    const auto bad = std::mismatch(ref.begin(), ref.end(), got.begin()).first;
+    if ((bad != ref.end()) != negative) {
+      std::fprintf(stderr, "base=%d rows=%d cap=%d wmma=%d negative=%d first diff=%td\n",
+                   base, rows, cap, wmma, negative, bad - ref.begin());
+      return false;
+    }
   }
-  launch_gqa_attn_causal_gated_batched(dq.data, dg.data, rk.data, rv.data, dy.data, nullptr,
-      rows, base, 1, window, cap, nullptr);
-  check(hipGetLastError());
-  check(hipMemcpy(ref.data(), dr.data, n * sizeof(float), hipMemcpyDeviceToHost));
-  check(hipMemcpy(got.data(), dy.data, n * sizeof(float), hipMemcpyDeviceToHost));
-  const auto bad = std::mismatch(ref.begin(), ref.end(), got.begin()).first;
-  if (bad != ref.end()) {
-    if (!negative) std::fprintf(stderr, "base=%d rows=%d cap=%d mismatch at %td\n",
-                                base, rows, cap, bad - ref.begin());
-    return false;
-  }
+  if (negative) return true;
   // Batched prefill and both AR readers must use the same physical modulus.
   namespace ar = strata::glimmer::e2e_hip;
   Buffer<ar::StepStateDev> state(1);
@@ -374,47 +468,62 @@ bool wmma_vs_scalar_perf(bool measure) {
     if (max_err >= 6e-2f || rel >= 5e-3) all_ok = false;
   }
   if (measure) {
-    hipEvent_t e0, e1;
-    check(hipEventCreate(&e0));
-    check(hipEventCreate(&e1));
     for (int rows : rows_list) {
-      float ms_w = 0.0f, ms_s = 0.0f;
-      const int iters = 8;
-      for (int i = 0; i < 6; ++i) {
+      const auto wmma = [&] {
         strata::glimmer::df2_hip::launch_gqa_attn_wmma_prefill_f16(
             dq.data, dg.data, dk.data, dv.data, dy.data, nullptr,
             rows, base, 1, window, cap, nullptr, nullptr, nullptr, nullptr);
+      };
+      const auto scalar = [&] {
         launch_gqa_attn_causal_gated_batched(dq.data, dg.data, dk.data, dv.data, dr.data, nullptr,
             rows, base, 1, window, cap, nullptr, nullptr, nullptr, nullptr);
+      };
+      for (int i = 0; i < 6; ++i) {
+        wmma();
+        scalar();
       }
       check(hipDeviceSynchronize());
-      check(hipEventRecord(e0));
-      for (int i = 0; i < iters; ++i)
-        strata::glimmer::df2_hip::launch_gqa_attn_wmma_prefill_f16(
-            dq.data, dg.data, dk.data, dv.data, dy.data, nullptr,
-            rows, base, 1, window, cap, nullptr, nullptr, nullptr, nullptr);
-      check(hipEventRecord(e1)); check(hipEventSynchronize(e1));
-      check(hipEventElapsedTime(&ms_w, e0, e1));
-      check(hipEventRecord(e0));
-      for (int i = 0; i < iters; ++i)
-        launch_gqa_attn_causal_gated_batched(dq.data, dg.data, dk.data, dv.data, dr.data, nullptr,
-            rows, base, 1, window, cap, nullptr, nullptr, nullptr, nullptr);
-      check(hipEventRecord(e1)); check(hipEventSynchronize(e1));
-      check(hipEventElapsedTime(&ms_s, e0, e1));
+      const float ms_w = time_layer_ms(wmma);
+      const float ms_s = time_layer_ms(scalar);
       std::printf("perf rows=%d base=%d wmma=%.3f ms/layer scalar=%.3f ms/layer speedup=%.2fx\n",
-                  rows, base, ms_w / iters, ms_s / iters, ms_s / ms_w);
+                  rows, base, ms_w, ms_s, ms_s / ms_w);
     }
-    check(hipEventDestroy(e0)); check(hipEventDestroy(e1));
   }
   return all_ok;
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--q4k-bench") {
+    for (int k : {4096, 19968})
+      if (!prefill_parity(Projection::Q4K, 6656, k, true)) return 14;
+    return 0;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--iq3s-bench") {
+    for (int n : {4096, 6656, 19968})
+      if (!prefill_parity(Projection::IQ3S, n, 6656, true)) return 14;
+    for (int k : {4096, 19968})
+      if (!prefill_parity(Projection::IQ3S, 6656, k, true)) return 14;
+    return 0;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--xxs-bench") {
+    for (int n : {256, 4096, 6656, 19968})
+      if (!prefill_parity(Projection::XXS, n, 6656, true)) return 14;
+    if (!prefill_parity(Projection::XXS, 6656, 19968, true)) return 14;
+    return prefill_parity(Projection::FusedXXS, 19968, 6656, true) ? 0 : 14;
+  }
+  if (argc != 1) return 16;
+  // Force the scalar control before the dispatcher caches its environment.
+  // The WMMA arm uses the explicit launch API regardless of caller settings.
+  if (setenv("STRATA_GLIMMER_SWA_WMMA_PREFILL", "0", 1) ||
+      setenv("STRATA_GLIMMER_SWA_FLASH2", "0", 1)) return 15;
+  for (auto op : {Projection::IQ3S, Projection::XXS, Projection::FusedXXS, Projection::Q4K})
+    if (!prefill_parity(op)) return 14;
+  std::puts("PASS IQ3_S, IQ3_XXS and Q4_K bulk vs smaller tiles");
   constexpr int cap = GlimmerConfig::target_swa_capacity(GlimmerConfig::kSwaWindow);
   // Negative control. A verify-only guard must fail for a full prefill block.
-  if (compare(2048, 512, 2048 + 16, true)) return 2;
+  if (!compare(2048, 512, 2048 + 16, true)) return 2;
   if (!compare(0, 65, cap) || !compare(2020, 129, cap) ||
       !compare(2048, 512, cap) || !compare(5093, 511, cap)) return 1;
   std::puts("PASS SWA bulk writes vs linear KV");

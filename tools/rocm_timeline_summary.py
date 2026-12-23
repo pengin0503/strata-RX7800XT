@@ -10,18 +10,21 @@ import sys
 from pathlib import Path
 
 COLUMNS = ('Agent_Id', 'Kernel_Name', 'Start_Timestamp', 'End_Timestamp')
+RESOURCES = ('VGPR_Count', 'LDS_Block_Size', 'Scratch_Size')
 
 
-def summarize(stream, agent, start, end):
+def summarize(stream, agent, start, end, *, resources=False):
     if type(start) is not int or type(end) is not int or not 0 <= start < end:
         raise ValueError('invalid observation window')
     if not isinstance(agent, str) or not agent.strip():
         raise ValueError('invalid agent')
     reader = csv.reader(stream, strict=True)
     header = next(reader, [])
-    if any(header.count(c) != 1 for c in COLUMNS):
-        raise ValueError('expected rocprofv3 dispatch CSV columns: ' + ', '.join(COLUMNS))
+    required = COLUMNS + RESOURCES if resources else COLUMNS
+    if any(header.count(c) != 1 for c in required):
+        raise ValueError('expected rocprofv3 dispatch CSV columns: ' + ', '.join(required))
     agent_col, name_col, start_col, end_col = map(header.index, COLUMNS)
+    resource_cols = [(c, header.index(c)) for c in RESOURCES] if resources else []
 
     # Each boundary needs only two deltas: active dispatch count and
     # the sum of their kernel IDs. When exactly one dispatch is active,
@@ -71,6 +74,13 @@ def summarize(stream, agent, start, end):
         entry = stats[index]
         entry['calls'] += 1
         entry['summed_ns'] += b - a
+        if resources:
+            peaks = entry.setdefault('resource_max', {})
+            for field, col in resource_cols:
+                value = row[col].strip()
+                if not value.isdecimal():
+                    raise ValueError('invalid resource field ' + field)
+                peaks[field] = max(peaks.get(field, 0), int(value))
     if not events:
         raise ValueError('no kernel intervals on selected agent within window')
     active_id_sum = count = busy = overlap = 0
@@ -109,7 +119,7 @@ class _HashingRawStream(io.RawIOBase):
         return n
 
 
-def summarize_file(path, agent, start, end):
+def summarize_file(path, agent, start, end, *, resources=False):
     """Hash the exact CSV bytes consumed, without loading the whole file."""
     digest = hashlib.sha256()
     with Path(path).open('rb', buffering=0) as raw_stream:
@@ -117,7 +127,7 @@ def summarize_file(path, agent, start, end):
         buffered = io.BufferedReader(_HashingRawStream(raw_stream, digest), buffer_size=262144)
         text_stream = io.TextIOWrapper(buffered, encoding='utf-8-sig', newline='')
         try:
-            result = summarize(text_stream, agent, start, end)
+            result = summarize(text_stream, agent, start, end, resources=resources)
         finally:
             text_stream.detach()
             buffered.detach()
@@ -134,9 +144,11 @@ def main(argv=None):
     parser.add_argument('--agent', required=True)
     parser.add_argument('--start-ns', type=int, required=True)
     parser.add_argument('--end-ns', type=int, required=True)
+    parser.add_argument('--resources', action='store_true',
+                        help='Include per-kernel maxima for VGPR count, LDS bytes and scratch bytes')
     args = parser.parse_args(argv)
     try:
-        result = summarize_file(args.csv, args.agent, args.start_ns, args.end_ns)
+        result = summarize_file(args.csv, args.agent, args.start_ns, args.end_ns, resources=args.resources)
         print(json.dumps(result, indent=2))
         return 0
     except (OSError, ValueError, TypeError, KeyError, csv.Error) as exc:

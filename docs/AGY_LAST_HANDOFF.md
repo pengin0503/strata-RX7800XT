@@ -1,19 +1,19 @@
 # AGY Last Handoff
 
-- **Timestamp (UTC)**: `2026-12-23T02:52:01+00:00`
+- **Timestamp (UTC)**: `2026-12-23T10:54:14+00:00`
 - **Repository**: `/home/pengin0503/Strata`
 
 ## Git State
 - **Available**: `True`
 - **Branch**: `rx7800xt-opt`
-- **HEAD**: `573686767`
-- **Dirty Files**: `38`
+- **HEAD**: `219a506ea`
+- **Dirty Files**: `35`
 - **Recent Commits**:
-  - `573686767 docs(research): save KLDQ-v4 next-wave roofline analysis & 4-wave design`
-  - `5c5a6a045 perf(glimmer): KLDQ-v4 Q5_K/Q6_K Tile-SOA + Q6_K lm_head argmax + SWA Split-K4 + IQ3_S PF64 + multi-format DF2 (Lean 228/228)`
-  - `04b6cecf6 perf(glimmer): select KLDQ-v4 MCKP-IQ3_S, add IQ3_S Tile-SOA SWAR i8-WMMA & GQA-4x shared-KV SWA (Lean 4 Thm 199-204)`
-  - `a2fcd5f04 feat(glimmer): S11P80 RX 7800 XT 100.82 tok/s decode, 562.6 tok/s prefill, KLDQ-v4 MCKP-IQ3_S GPU support & S11P79 fixes`
-  - `5e8fc08dd S11P79 deep kernel/backend optimisation cumulative patch (287 files from 430e08a; delta on S11P77)`
+  - `219a506ea fix: restore C++17 host builds, RDNA3 reference parity and complete sanitizer inputs`
+  - `cdbd0bdd6 fix(glimmer): run the selected quality-gate pair and reject invalid measurements`
+  - `5f12d6e77 docs: record neutral/reverted IQ3_S PF64 LUT+prefetch experiment`
+  - `b8d3eb2bb perf(glimmer): W12 WMMA FlashAttention-2 prefill (SWA FP16 + Global Q8), +32% prefill`
+  - `d23e8200f glimmer: target SWA ring integrity, history/llama4 split, mixed IQ3 gate/up fusion, DF2 keep-if-fits`
 
 ## OS Profile
 - **Profile ID**: `linux-display` (simulated: `False`)

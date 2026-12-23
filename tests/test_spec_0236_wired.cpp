@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <random>
 #include <vector>
 
 namespace {
@@ -32,6 +33,44 @@ void test_dispatch_metadata() {
     assert(kAllSpecModulesMask == 0x7fu);
     const std::string summary = dispatch_summary();
     assert(summary.find("dual_suffix+partial_mtp+spec_policy") != std::string::npos);
+}
+
+void test_compact_prompt() {
+    using D = DualOrderSuffixDrafter;
+    D reference(false), candidate(true);
+    const auto same = [](D::MatchMeta a, D::MatchMeta b) {
+        return a.match_len == b.match_len && a.end_pos == b.end_pos &&
+               a.used_long_order == b.used_long_order && a.from_cursor == b.from_cursor &&
+               a.in_prompt == b.in_prompt;
+    };
+    std::mt19937 rng(173);
+    for (int n : {0, 1, 2, 3, 7, 8, 9, 16, 512, 16384, 65536, 65537, 3}) {
+        for (int alphabet : {1, 7, 100003}) {
+            std::vector<int32_t> input(n);
+            for (auto& token : input) token = static_cast<int32_t>(rng() % alphabet) - 3;
+            reference.reset(input);
+            candidate.reset(input);
+            assert(candidate.compact_prompt_bytes() <= 32 * input.size());
+            if (alphabet == 1 && n >= 16384) assert(candidate.compact_prompt_bytes() < 12 * input.size());
+            assert((candidate.compact_prompt_bytes() != 0) == (n >= 3));
+            auto snapshot = candidate;
+            candidate.reset();
+            candidate = snapshot;
+            for (int j = 0; j < 180; ++j) {
+                D::MatchMeta a, b;
+                assert(reference.propose(15, &a) == candidate.propose(15, &b));
+                assert(same(a, b));
+                int32_t x[17], y[17];
+                const int len = std::min(j % 10, n);
+                const auto l = reference.propose_after(input.data(), len, x, 17, &a);
+                assert(l == candidate.propose_after(input.data(), len, y, 17, &b));
+                assert(std::equal(x, x + l, y) && same(a, b));
+                const auto t = n && j % 23 ? input[(j + n / 2) % n] : -1;
+                reference.append_token(t);
+                candidate.append_token(t);
+            }
+        }
+    }
 }
 
 void test_dual_suffix_drafter() {
@@ -206,6 +245,7 @@ void test_unified_context_e2e() {
 
 int main() {
     test_dispatch_metadata();
+    test_compact_prompt();
     test_dual_suffix_drafter();
     test_partial_mtp_budget_and_graph_plan();
     test_spec_policy();

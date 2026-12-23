@@ -1921,6 +1921,10 @@ class GlimmerE2EGpuRunner {
     const char* rep_env = std::getenv("STRATA_GLIMMER_REPACK16");
     if (rep_env == nullptr || rep_env[0] != '0') {
       repack_weights_tile16_soa();
+      if (!repacked16_) {
+        err = "Tile16 repack failed";
+        return false;
+      }
     }
     return true;
   }
@@ -2065,6 +2069,7 @@ class GlimmerE2EGpuRunner {
     if (se != hipSuccess && rep_err == hipSuccess) rep_err = se;
     (void)hipFree(d_tmp);
     repacked16_ = (rep_err == hipSuccess);
+    if (!repacked16_) return;
     auto t1 = std::chrono::steady_clock::now();
     const double rep_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     std::printf("[REPACK16] Tile-SOA 16-row repack complete in %.1f ms (0 B extra VRAM)\n", rep_ms);
@@ -3706,11 +3711,15 @@ class GlimmerE2EGpuRunner {
       df2_commit_context(count, pos, 0);
     }
     w5_step_gate_.advance();
+    trace_commit(pos, block.size(), count, history.copied());
+    return count;
+  }
+
+  void trace_commit(int pos, size_t width, int count, bool copied) const {
     if (trace_rounds_) {
       std::fprintf(stderr, "[verify] pos=%d width=%zu commit=%d history=%d\n",
-                   pos, block.size(), count, static_cast<int>(history.copied()));
+                   pos, width, count, static_cast<int>(copied));
     }
-    return count;
   }
 
   // Run 5-layer non-causal DFlash-2 block-diffusion drafter -> 16-token block [anchor, d_1..d_15]
@@ -3947,6 +3956,48 @@ class GlimmerE2EGpuRunner {
     return true;
   }
 
+  // Raw scalar GEMV cannot read Tile16 weights. Keep CLI and streaming
+  // on the same layout, including AR fallback after draft offload.
+  bool prepare_generation_layout() {
+    if (repacked16_) return true;
+    if (repack_failed_) return false;
+    bool required = false;
+    if (!strata::src_common::env_eq1("STRATA_GLIMMER_GSQ_RCO_MIXED")) {
+      for (const auto& lw : layers_) {
+        for (auto qt : {lw.qtype_q, lw.qtype_k, lw.qtype_v, lw.qtype_gate, lw.qtype_o,
+                        lw.qtype_ffn_gate, lw.qtype_ffn_up, lw.qtype_ffn_down}) {
+          required |= guard::needs_mixed_projection_backend(qt);
+        }
+      }
+    }
+    constexpr auto flag = "STRATA_GLIMMER_REPACK16";
+    if (!df2_.loaded && (std::getenv(flag) ? strata::src_common::env_eq1(flag) : required)) {
+      repack_weights_tile16_soa();
+      if (!repacked16_) {
+        repack_failed_ = true;
+        std::fprintf(stderr, "Error: target Tile16 repack failed, reload the model\n");
+        return false;
+      }
+    } else if (required) {
+      std::fprintf(stderr, "Error: mixed projections require STRATA_GLIMMER_REPACK16=1 "
+                           "or an enabled mixed GEMM backend\n");
+      return false;
+    }
+    return true;
+  }
+
+  bool forward_ar(int32_t token, int pos, int32_t& next) {
+    if (!repacked16_) {
+      next = forward_token(token, pos, true);
+      return true;
+    }
+    // A width-one verify shares the fused final norm and optional logits dump.
+    if (!forward_batched(&token, 1, pos, false, true, ar_argmax_)) return false;
+    trace_commit(pos, 1, 1, false);
+    next = ar_argmax_[0];
+    return true;
+  }
+
   bool generate_and_bench(const std::string& prompt, uint32_t max_new_tokens, bool show_text, bool direct_answer) {
     if (std::getenv("STRATA_GLIMMER_GSQ_WMMA_TEST") != nullptr) run_gsq_wmma_selftest();
     prefix_cache_.invalidate(lora_epoch_);
@@ -3981,9 +4032,10 @@ class GlimmerE2EGpuRunner {
       std::printf("\n");
     }
 
+    if (!prepare_generation_layout()) return false;
     const char* pf_env = std::getenv("STRATA_GLIMMER_WMMA_PREFILL");
-    const bool use_wmma_pf = (pf_env == nullptr || pf_env[0] != '0') &&
-                             (df2_.loaded || prompt_ids.size() >= 8);
+    const bool use_wmma_pf = guard::use_batched_prefill(
+        repacked16_, pf_env == nullptr || pf_env[0] != '0', df2_.loaded, prompt_ids.size());
 
     auto t_pf0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
@@ -4098,7 +4150,7 @@ class GlimmerE2EGpuRunner {
     } else {
       for (uint32_t step = 1; step < max_new_tokens && pos + 1 < static_cast<int>(max_ctx_); ++step) {
         if (next_tok == GlimmerConfig::kEosTokenId || next_tok == GlimmerConfig::kEotTokenId) break;
-        next_tok = forward_token(next_tok, pos++, true);
+        if (!forward_ar(next_tok, pos++, next_tok)) return false;
         gen_ids.push_back(next_tok);
       }
     }
@@ -4313,6 +4365,7 @@ class GlimmerE2EGpuRunner {
     out_gen_count = 0;
     if (prompt_ids.empty() || max_new_tokens == 0) return "stop";
 
+    if (!prepare_generation_layout()) return "error";
     // Truncate if prompt exceeds max_ctx_ - 32
     const int max_p = std::max(1, static_cast<int>(max_ctx_) - 32);
     const int total_p = std::min(static_cast<int>(prompt_ids.size()), max_p);
@@ -4448,7 +4501,10 @@ class GlimmerE2EGpuRunner {
       std::vector<int32_t> single_tok(1, 0);
       while (out_gen_count < max_new_tokens && pos + 1 < static_cast<int>(max_ctx_)) {
         const int32_t fed_tok = next_tok;
-        next_tok = forward_token(fed_tok, pos++, true);
+        if (!forward_ar(fed_tok, pos++, next_tok)) {
+          prefix_cache_.invalidate(lora_epoch_);
+          return "error";
+        }
         kv_gen_tokens.push_back(fed_tok);
         if (is_stop(next_tok)) return finish_turn("stop");
         ++out_gen_count;
@@ -4793,6 +4849,8 @@ class GlimmerE2EGpuRunner {
   uint64_t lora_epoch_ = 0U;
   serve_prefix::PrefixKvCacheState prefix_cache_{};
   bool repacked16_ = false;
+  bool repack_failed_ = false;
+  std::vector<int32_t> ar_argmax_{0};
 
   DFlash2GpuModel df2_{};
   const uint8_t* df2_offloaded_old_base_ = nullptr;

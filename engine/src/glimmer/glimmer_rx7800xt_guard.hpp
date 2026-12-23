@@ -566,6 +566,17 @@ struct GlimmerRuntimeAuditResult {
 }
 
 
+// These projection types have Tile16 kernels but no built-in raw
+// projection in the AR path. The optional GSQ backend handles raw weights.
+[[nodiscard]] constexpr bool needs_mixed_projection_backend(uint32_t qt) noexcept {
+  return qt == 21U || qt == 13U || qt == 14U;
+}
+
+[[nodiscard]] constexpr bool use_batched_prefill(
+    bool packed, bool enabled, bool draft, size_t tokens) noexcept {
+  return packed || (enabled && (draft || tokens >= 8));
+}
+
 // ============================================================================
 // Wave s11p41: IQ3_XXS INT8-WMMA Verify Policy & Single-Line Flip Switch
 // ============================================================================

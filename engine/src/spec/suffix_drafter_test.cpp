@@ -2,6 +2,7 @@
 //
 //   suffix_drafter_test                      unit tests
 //   suffix_drafter_test --simulate [--k K] FILE.ids ...
+//   STRATA_SPEC_COMPACT_PROMPT=0|1 suffix_drafter_test --bench-prompt FILE.ids
 //   suffix_drafter_test --bench-reset        isolated host reset timings (no inference)
 //   STRATA_MTP_AUTOSAM=1 suffix_drafter_test --simulate [--k K] FILE.ids ...   (Swift T2-3 arm)
 //
@@ -13,6 +14,7 @@
 //   copy      history = the whole prompt; generate its middle third again (output quoting input: edits)
 // No model runs; this measures the drafter on text, not on the model's own outputs.
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata_0236_dual_suffix_drafter.hpp"
 
 #include <cstdio>
 #include <chrono>
@@ -41,6 +43,37 @@ std::vector<int32_t> read_ids(const char* path) {
     std::vector<int32_t> ids;
     for (int32_t v; in >> v;) ids.push_back(v);
     return ids;
+}
+
+// Process one arm at a time so peak RSS includes only one index.
+int bench_prompt(const char* path) {
+    using Clock = std::chrono::steady_clock;
+    using Index = strata::spec::DualOrderSuffixDrafter;
+    const auto ids = read_ids(path);
+    if (ids.size() <= Index::kLongOrder) return 2;
+    double build[7], query[7];
+    size_t bytes = 0, checksum = 0;
+    for (int run = 0; run < 7; ++run) {
+        Index index;
+        const auto start = Clock::now();
+        index.reset(ids);
+        const auto ready = Clock::now();
+        for (size_t i = 0; i < 4096; ++i) {
+            const auto offset = i * 99991 % (ids.size() - Index::kLongOrder);
+            int32_t out[16];
+            const auto n = index.propose_after(ids.data() + offset, Index::kLongOrder, out, 16);
+            checksum += n + (n ? static_cast<uint32_t>(out[0]) : 0);
+        }
+        const auto end = Clock::now();
+        bytes = index.compact_prompt_bytes();
+        build[run] = std::chrono::duration<double, std::micro>(ready - start).count();
+        query[run] = std::chrono::duration<double, std::micro>(end - ready).count();
+    }
+    std::sort(build, build + 7);
+    std::sort(query, query + 7);
+    std::printf("tokens=%zu compact_bytes=%zu build_us=%.1f [%.1f,%.1f] query4096_us=%.1f checksum=%zu\n",
+                ids.size(), bytes, build[3], build[0], build[6], query[3], checksum);
+    return 0;
 }
 
 struct Sim { long steps = 0, tokens = 0, proposals = 0, accepted = 0; };
@@ -621,6 +654,7 @@ void unit_tests() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--bench-prompt") == 0) return bench_prompt(argv[2]);
     if (argc == 2 && std::strcmp(argv[1], "--bench-reset") == 0) {
         bench_reset();
         return 0;

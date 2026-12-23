@@ -8,6 +8,195 @@
 
 ---
 
+### 2026-12-23 — W17 shared prompt index for speculative history
+
+W16 fixed executable `9ba93a227cd77f0e450e19bc70e21a39b376b1bb62acaf92d33ea9d6cc830823`, W17 `893b519fff2abc308d7b46e4a46d1f7416bc08f8ce9d86864e028fc062f28ec3`. Same Glimmer target and draft as W15. Ubuntu ROCm 10.2 gfx1101 display 15360 MiB, swap unused and pswpin/out 0, drive temp unset.
+
+**Scope.** The shared DualOrderSuffixDrafter can use position-only tables for immutable prompts. Store one head per bucket and one link per token per order. Reuse the first three hash steps when adding the eight-token entry. Resolve collisions using complete keys and verify actual tokens as before. Generated tokens retain separate incremental maps. Up to 65536 prompt tokens use 16-bit positions. Above that use 32 bits. An initial fixed-size version increased 131072-token repetitive input RSS from 6468 to 7416 KiB. Start each table small and expand once based on distinct keys. The same case then used 5500 KiB. Repeated-token lookup in that host probe slowed from 299 to 330 µs per 4096 queries. Keep the switch off by default.
+
+**Host replay.** Source corpus concatenated glimmer_e2e_runner.cpp, glimmer_dflash2_gfx1101.hip and ARCHITECTURE_EXPERIMENT_PROTOCOL.md. Glimmer BPE with llama4 split line by line and Qwen4 PR20 pack-iq3xxs vocab/merges with its pre_pattern and ignore_merges on the full corpus. Replay integer prefixes. SHA256 of space-separated 131072 IDs in order `4525dd8b10dc86ee2b844f261677b5d64b4aa8a2204e2330f0f080f574f92fc5`, `996f10eb186b38565a26e45f362e8dd6b3ce2b2bd5958d2a8736c94cdc864fce`. ABBA fresh processes, seven builds each. Numbers are the mean of the two process medians per arm with full build range, and mean peak process RSS including input and runtime. No inference in this table. Glimmer history uses a 16384 prompt window. The longer runs exercise the shared component directly.
+
+| IDs | Build µs baseline → compact | 4096 lookups µs | Peak RSS KiB |
+|---|---|---|---|
+| Glimmer 16384 | 885 [758–1257] → 387 [371–427] | 215 → 178 | 5426 → 4356 |
+| Qwen4 16384 | 785 [743–1066] → 386 [359–439] | 215 → 181 | 5420 → 4278 |
+| Glimmer 131072 | 5598 [5549–7498] → 3455 [3338–4184] | 320 → 309 | 11928 → 7800 |
+| Qwen4 131072 | 5552 [5438–6804] → 3419 [3297–3811] | 274 → 275 | 11634 → 7836 |
+
+**Glimmer inference.** Both arms used history and the W15 opt-ins. Three fresh cases fixed before implementing the new index. Source edit in the Python timeline tool, Japanese two-sentence transcription after 4100 characters of project notes and a weekday question with Friday off. The source and transcription were exact. The weekday answer was Wednesday in both arms, expected Tuesday. Preserve that failure. Decode ABBA medians for the edit 200.615 → 200.575 tok/s (three bypasses in six rounds), transcription 156.085 → 156.405 (one in four). No demonstrated generation speedup. Timing of the decode loop includes construction of the history index. All IDs and text agreed in the paired checks, maximum KL 0 across 68 + 41 + 2 + 6 rows including three 8K retrieval probes (3/3). The KLD guard passed. No cross-model inference or general reasoning gain established.
+
+**Replay.** Use W15 exports and model paths with both new prefill switches on. The compact axis activates history in both arms. Use UTF-8 prompt and expected files with intentional trailing whitespace. Never pass expected text to the model. New unseen cases should replace the three development examples for the next generalization check.
+
+```bash
+g++ -O3 -std=c++20 -Iengine/include engine/src/spec/suffix_drafter{,_test}.cpp -o /tmp/w17suffix
+for a in 0 1 1 0; do
+  STRATA_SPEC_COMPACT_PROMPT=$a /usr/bin/time -f 'rss=%M' /tmp/w17suffix --bench-prompt "$ids"
+done
+python3 tools/glimmer_history_ab.py "${models[@]}" --reference-binary /tmp/w17base --axis compact --files "$prompt_file" "$expected_file" --kld
+for c in early8k middle8k late8k; do
+  python3 tools/glimmer_history_ab.py "${models[@]}" --reference-binary /tmp/w17base --axis compact --case "$c" --kld-only
+done
+```
+
+### 2026-12-23 — Glimmer W16 target-only correctness and measured decode
+
+Same Ubuntu display profile, cap and model as W15. Frozen W15 DFlash-2 executable SHA256 `6e35c7791ba20fc713215084a30a53276c4ca3b05a8cb4f8e0e5d916deb79e38`. Final W16 SHA256 `9ba93a227cd77f0e450e19bc70e21a39b376b1bb62acaf92d33ea9d6cc830823`.
+
+**Rejected baseline.** With no draft, the raw IQ3_S, Q5_K and Q6_K projections fell through to optional GSQ dispatch. Disabled launchers returned false and the old caller ignored it. A 512-token repeated prompt gave initial ID 10752 instead of 21752 on both W14 and W15. Disabling WMMA prefill reproduced the error. Discard the apparent 23.37 tok/s. Explicit GSQ mixed mode gave the right first ID but diverged at token four. The optional GSQ path remains unqualified.
+
+**Correction.** If these projections lack a raw backend, prepare Tile16 even without a draft. Explicitly disabling both routes fails before inference. A failed conversion cannot fall through to the raw reader. Packed weights always require batched prefill, including short prompts and when the legacy scalar prefill switch is off. CLI and streaming share the target-only step, including the fallback after a draft offload. One token uses the existing batched verification path, with a single logit row per step and no draft taps. Direct CLI tests cover this path. No end-to-end streaming, offload or LoRA validation is implied.
+
+**Validation.** Fixed W15 DFlash vs W16 target-only greedy, identical W15 opt-ins. Output text and full IDs match, exact 8K Needle 3/3, quote 66 IDs and edit 69 IDs. Across the 139 committed logit rows after the anchors, the largest KL was 3.507752e-30, on the quote fixture. Swap used 0, pswpin/out unchanged at 0. Passed the 8K regression guard. Separate default target-only smoke returned the expected first 24 IDs with no experimental Glimmer environment settings. This is execution parity against W15 on the same quantized model. No FP16 quality comparison.
+
+**Decode.** One run each, 512 prompt tokens and 512 generated, 511 timed after the anchor, full ID tracing. Repeated text matched the expected pattern at every ID. AR 20.37 tok/s (25089.6 ms), DFlash 242.98 tok/s (2103.0 ms, 32 rounds, 15.97 tokens per round, 8.29 ms draft and 57.42 ms verify per round). This input strongly favors speculation. Earlier unfused final normalization prototype 17.93 tok/s AR without tracing. These runs are not matched ABBA. Fresh 8192 DFlash recheck on W16 with tracing 659.86 tok/s, same 24 IDs as W14. All three stretch throughput targets remain open, as does native 1M context.
+
+**Replay.** Use the W15 exports with both candidate switches on. For comparisons keep a W15 copy at `/tmp/w15all`. The reference uses the draft. The candidate only loads the target. Both use the same input and direct-answer formatting. Run the two decode commands with the same prompt, requesting all IDs with tracing.
+
+```bash
+unset STRATA_GLIMMER_REPACK16 STRATA_GLIMMER_GSQ_RCO_MIXED
+for c in quote edit early8k middle8k late8k; do
+  python3 tools/glimmer_history_ab.py "${models[@]}" --reference-binary /tmp/w15all --axis ar --kld-only --case "$c"
+done
+prompt=$(python3 -c 'print("The sky is blue.\n"*102+"The")')
+export STRATA_GLIMMER_TRACE_ROUNDS=1
+build-glimmer-ninja/strata-glimmer --run-gpu "${models[@]:0:2}" --dflash2 off --ctx 8192 --temp 0 --max-tokens 512 -p "$prompt"
+build-glimmer-ninja/strata-glimmer --run-gpu "${models[@]}" --ctx 8192 --temp 0 --max-tokens 512 -p "$prompt"
+```
+
+### 2026-12-23 — Glimmer W15 shared activation tiles and logit verification
+
+Ubuntu ROCm 10.2, stock gfx1101 display, 15360 MiB cap. Same MCKP-IQ3_S and Q4_K draft hashes as W14. Frozen W14 SHA256 `201d4a53f8e09c2be422863ff770216a274547fdeadd5de582b0d8c191af9597`, candidate `6e35c7791ba20fc713215084a30a53276c4ca3b05a8cb4f8e0e5d916deb79e38`. Both use llama4 split and W14 attention, residency and IQ3 paths. The two new switches default off.
+
+**Fresh 8192, synthetic repeated text, new process per run.** ABBA with both switches enabled only in B. Rates in tok/s.
+
+| Run | Prefill | Decode (23 tokens) |
+|---|---:|---:|
+| A | 629.41 | 89.75 |
+| B | 664.76 | 89.62 |
+| B | 663.74 | 89.98 |
+| A | 627.21 | 89.95 |
+
+All four sequences of 24 IDs match. Prefill median 628.31 → 664.25 (+5.72%), saving 705.45 ms per prompt. Two runs per arm provide limited precision. No sustained decode claim. The 12000 stretch comparison remains 18.07× away. Earlier IQ3-only build 628.80 → 651.47 (+3.61%) in a separate ABBA.
+
+**Mechanism and rejections.** Eight waves cover 128 output columns using the same 16 KiB of X. Select this for eligible repacked projections at M ≥ 512 or M ≥ 128 with N ≥ 16384. Keep the existing IQ3_S PF128 eligibility and tail checks. Q4_K XOR requires the repacked, non-staggered bulk path with M ≥ 128 and N ≥ 4096. Preserve verify kernels. The 256-row IQ3_S prototype lost up to 8.8% on smaller projections. Eight waves slowed fused XXS gate/up by 7.2–8.0% in all four tests, so that specialization was removed. Forcing full unrolling slowed padded Q4_K by about 10%, while removing it throughout cost up to 30% on XXS. Choose unrolling at compile time by layout.
+
+ABBA microbenchmarks across 20 IQ3_S, 20 IQ3_XXS, four fused and eight Q4_K shapes with parity checks. At M=512, elapsed time fell 3.9–10.1% for IQ3_S and 3.9–16.5% for eligible XXS shapes. Q4_K N=6656 went from 0.86735 to 0.68340 ms at K=4096 and 4.3514 to 3.3963 ms at K=19968. The 256-column XXS output stays on the original path.
+
+**Trace.** Single output token 21752, same synthetic 8192, 12400.3 ms prefill. Whole-run dispatch durations sum to 11936.18 ms including repack, overlap 0.147 ms. For the 100 IQ3_S matrices counted in W14, all 1600 launches use 256 threads. X staging falls from 2715.38 to 1357.69 GiB of logical tile requests. Logical packed weights remain 291.69 GiB. Physical DRAM traffic was not measured. Dense-equivalent IQ3_S throughput is approximately 42.7 TFLOP/s excluding unpack. Use `rocprofv3 --kernel-trace --output-format csv` with the candidate command and one output token, then `tools/rocm_timeline_summary.py --resources` on the dispatch CSV using the trace's GPU agent and observation window.
+
+| Kernel | Calls | Sum ms | VGPR | LDS bytes | Scratch bytes |
+|---|---:|---:|---:|---:|---:|
+| IQ3_S PF128 | 1600 | 4365.32 | 176 | 18432 | 0 |
+| XXS fused gate/up | 288 | 1730.30 | 200 | 18432 | 0 |
+| XXS PF64 | 1568 | 1242.77 | 224 | 18432 | 0 |
+| XXS PF128 | 400 | 1110.62 | 144 | 18432 | 0 |
+| Q4_K XOR | 752 | 850.85 | 136 | 16384 | 0 |
+| Q4_K fallback | 768 | 106.87 | 224 | 16896 | 0 |
+
+IQ3_S accounts for 36.57% of the sum. Unchanged Q6_K reports 32 scratch bytes. The 4096-column XXS PF64 group slowed vs W14 (1153.74 ms), despite faster isolated tests. Reverting just XXS PF64 to 128 threads in W15 slowed this to 1303.24 ms. ABBA W15 versus that restricted build (SHA256 `8e7231015d513fc1678b45afedd26d3fc8406007d47a7c6de66e545ff8d64eed`) measured 663.63 / 658.48 / 657.57 / 660.12 tok/s with identical IDs. Dropped the restriction and verified the restored binary hash. The W14 difference cannot be attributed solely to thread count.
+
+**W15 parity.** Paired W14 and W15 runs with the same split tokenizer and direct-answer policy. Needle 6/6 including leading zero, repetition and distractors. Quote and code edit both exact. IDs and output match across all nine tasks. Maximum and mean KL 0 across 146 committed rows after prefill (12 retrieval, 65 quote, 68 edit, 1 inventory). Inventory still gives 23 instead of 39 on both executables. Swap used 0, pswpin/out unchanged at 0, drive temp unset. The 8K regression guard passed. This comparison does not measure quantization loss against FP16.
+
+**Task policy, W15 executable.** Greedy 48-token cap per arm on 12 short cases. Raw → direct exact Japanese 1/4 → 3/4, code 2/4 → 3/4, reasoning 3/4 → 2/4, total 6/12 → 8/12 with 293 → 43 generated tokens. Ordering and train traversal regressed. Avoid automatic routing on these fixtures. On six separate arithmetic cases (three Japanese and three English), digits-only strict 0/6, last integer including equation chains 4/6, expression-only with the existing calculator 6/6. Generated tokens 148 vs 63. Same outcome on frozen W14. The development probe is excluded. Its expression (8*6-5+2-6) gives 39. Use `tools/glimmer_short_answer_ab.py` with the model arguments and `--calculate QUESTION` for a single integer expression. Unsupported syntax, truncation and invalid tool results fail closed. The calculator does not validate the model's interpretation. Neither intrinsic model improvement nor end-to-end latency follows from this small evaluation.
+
+**Verification cost.** Both Glimmer gates now share the logit reader and stable KL calculation. Private tmpfs dumps can be mapped after the writer exits. Raw comparison rejects unequal row counts. Speculative traces instead align committed rows and reject missing physical rows. Equal read-only f32 rows still require finite logits. For two equal read-only memoryviews of float32 range(202048), median of seven calls to compute_row_kl fell from 41.57 to 1.75 ms. This measures a single row, excluding dump I/O and model execution.
+
+**Replay.** Set up `models`, `prompt` and the exports above the timing loop of the PF128 entry below. Preserve a W14 executable before rebuilding and check both hashes. Use the same build targets as W14.
+
+```bash
+export STRATA_GLIMMER_IQ3S_PF128=1 STRATA_GLIMMER_XXS_XOR=1 STRATA_GLIMMER_XXS_GU_XOR=1 STRATA_GLIMMER_LLAMA4_SPLIT=1
+for arm in 0 1 1 0; do
+  bin=/tmp/w15base
+  if [[ $arm == 1 ]]; then bin=build-glimmer-ninja/strata-glimmer; fi
+  export STRATA_GLIMMER_PREFILL_BN128=$arm STRATA_GLIMMER_Q4K_XOR=$arm
+  "$bin" --run-gpu "${models[@]}" --ctx 8448 --temp 0 --max-tokens 24 -p "$prompt"
+  for op in iq3s xxs q4k; do build-glimmer-ninja/glimmer_swa_test --"$op"-bench; done
+done
+for c in early8k middle8k late8k zero8k repeat8k decoy8k quote edit inventory; do
+  python3 tools/glimmer_history_ab.py "${models[@]}" --reference-binary /tmp/w15base --axis prefill --kld-only --case "$c"
+done
+export STRATA_GLIMMER_PREFILL_BN128=1 STRATA_GLIMMER_Q4K_XOR=1
+python3 tools/glimmer_short_answer_ab.py "${models[@]}" --expression
+```
+
+### 2026-12-23 — IQ3_XXS prefill sharing and long numeric retrieval
+
+Glimmer on Ubuntu ROCm 10.2 gfx1101 display, 15360 MiB, stock, drive temp unset. Qwen4 numerical goals are stretch comparisons for Glimmer. Fixed pre-edit W13 executable SHA256 `37c2f936695f1cfbdd93c99c0d75a71ec51ae5b9cb64456ed1e70a3404cfa55e`, W14 projection executable `c7b6aaf451fa29c28721f0c9e644dc8c7c76c0350c53b94d1448751e47890e28`. Source based on 219a506ea with the PF128 changes already in the working tree. Target and Q4_K draft SHA256 respectively `ba47aae11691b819069a15b79110d75e0d8444dddf0fa4d62d2155dbea3a4e50` and `f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2`.
+
+**Speed.** Fixed W12 attention, bulk ring, keep-if-fits, IQ3_S PF128, default tokenizer. Fresh 8192 ABBA changing only `STRATA_GLIMMER_XXS_XOR`. PF64 padded 571.47 / 567.32 vs XOR 620.39 / 619.24 tok/s, median 569.395 → 619.815 (+8.86%). Same 24 generated IDs in all four runs. Decode 89.90 / 89.56 / 89.63 / 89.73 tok/s over two rounds each. No evidence of a sustained decode speedup. The 12000 stretch comparison is 19.36× away.
+
+- Initial padded PF128 **rejected**. At M512 N=K=6656 the SQ_WAIT_INST_LDS counter rose from 262104175 to 309519187. VGPR 224 → 248. At N256 M512 about 0.17 → 0.30 ms. Fewer weight visits alone did not pay.
+- Updated layout uses a common 16 KiB X tile for IQ3_S and XXS, XOR permutation within eight 16-byte vectors, fully unrolled packed subblocks and no scheduling fence on the experimental path. Both single and paired prefill use one shape dispatcher. PF128 visits packed weights four times per M512 instead of eight. PF64 remains preferable on narrow projections. This is a logical reduction, not measured GDDR traffic.
+- Final single-projection rocprofv3 counters M512 N=K=6656, original PF64 vs XOR PF128. SQC_LDS_BANK_CONFLICT 54894352 → 5296008, SQ_WAIT_INST_LDS 263951762 → 957053, SQ_INSTS_LDS 15232256 → 13846144, SQ_WAVES 3328 → 1664. Counts are raw events, not time fractions. VGPR 224 → 200, LDS 19456 → 18432 B, scratch 0 B both. Intermediate XOR PF64 alone counted 10592016 bank conflicts. Shared primitives registered in MODEL_DEDUP_ARCHITECTURE.
+
+**Quality.** The original six-digit prompt still failed the middle position with an explicit extra instruction to omit spaces. Switching the existing llama4 pre-tokenizer on for both binaries recovered 842617 without filtering output. The original three tasks scored 2/3 off and 3/3 on. Measured same-tokenizer parity and task success separately. Changing the tokenizer changes the prompt IDs, so KL across tokenizers is not inferred.
+
+The three additional synthetic probes contain two distractors each. W13 default tokenizer got 2/3 with `00 48 31` on the leading-zero task. W13 and W14 with `STRATA_GLIMMER_LLAMA4_SPLIT=1` each got 3/3 including `004831`. The repeated-digit and decoy tasks passed both ways. With splitting on, all six retrieval pairs had the same generated IDs, same literal text and zero maximum KL across 12 committed verify rows. Japanese quote (65 rows) and Python edit (68 rows) also passed exactly for 145 rows total. These are short completions over repetitive synthetic long prompts and two copy/edit tasks. No 32K/256K or native 1M claim. The tokenizer is still opt-in. A switch between tokenizer settings is a separate input-policy experiment.
+
+**Fused experiment.** Reuse the same X permutation on the packed IQ3_XXS fused gate/up SiLU kernel, keeping BM=64 and reducing LDS from 19456 to 18432 B. First fused benchmark dispatch (M128 N19968 K6656) SQC_LDS_BANK_CONFLICT 49113542 → 15886790, VGPR 224 → 200, zero scratch. GPU event M512 N19968 K6656 ABBA 6.6513 / 6.1965 / 6.2433 / 6.6959 ms (−6.8%). Compare separately via `STRATA_GLIMMER_XXS_GU_XOR`. The initial independent projection sweep showed 2.4–6.0% slower N256 even with XOR PF64, so the final dispatch retains padding below N4096. Single projection times decreased by 26.7–42.3% on the 16 larger cases in this sweep. No change to draft verification M≤16.
+
+Fused-only 8192 ABBA with llama4 splitting and XXS XOR on (before the narrow projection fallback) 619.51 / 623.63 / 624.13 / 618.08 tok/s, +0.82%. Small effect, two observations per arm, some host compilation overlapped. Japanese quote and code edit IDs and text matched the projection-only executable with KL 0 over 133 rows. Keep opt-in.
+
+**Final combined measurement.** SHA256 `201d4a53f8e09c2be422863ff770216a274547fdeadd5de582b0d8c191af9597`. Both XXS switches on and N < 4096 falling back for single and paired projections. W13 frozen vs final, both with llama4 split, no simultaneous build. ABBA fresh 8192 tokens, ctx 8448 and 24 generated tokens: 581.13 / 624.34 / 623.90 / 576.82 tok/s. Medians 578.975 → 624.12 (+7.80%). Identical generated IDs. Decode 90.08 / 89.75 / 89.78 / 89.83 tok/s. Do not sum improvements across experiments. No new long-run stability or peak VRAM qualification.
+
+Final combined quality with llama4 split fixed on both executables: original three 8K placements and three held-out 8K placements exact, quote and edit exact, 145 committed rows maximum KL 0. The separate inventory reasoning probe returned `23` in both arms instead of `39`, with one aligned row KL 0. No broad reasoning improvement. System swap used and pswpin/out remained zero. No drive-temp path configured.
+
+**Post-change profile.** Final executable, same 8192 synthetic input, one output token (21752), rocprofv3 kernel trace. Prefill 13143.1 ms. Sum of whole-run dispatch durations 12678.53 ms including repack. Individual groups below are kernel sums, not wall-clock shares. The generic bottleneck hunter groups unrelated Glimmer GEMMs together, so use the concrete kernel names.
+
+| Kernel | Calls | ms | Share |
+|---|---:|---:|---:|
+| IQ3_S PF128 | 1600 | 4780.70 | 37.71% |
+| IQ3_XXS fused GU | 288 | 1794.94 | 14.16% |
+| Q4_K | 1520 | 1212.72 | 9.57% |
+| IQ3_XXS XOR PF128 | 400 | 1209.74 | 9.54% |
+| IQ3_XXS XOR PF64 | 1568 | 1153.74 | 9.10% |
+| W12 Q8 + FP16 | 832 | 1580.83 | 12.47% |
+
+Weight and activation traffic model for this run: use `parse_gguf_index` from `tools/requant_glimmer_embd_gguf.py`, filter `blk.*` type 21. There are 34 FFN up, 18 gate, 30 down, 12 attention output and 6 attention Q matrices. The trace agrees with 16 chunks × 100 matrices, including 832 N19968 launches accounting for 2796.44 ms. For P = sum(N×K) over these tensors, weight bytes are P×110/256×(8192/128) = 291.69 GiB of logical tile visits, activation staging is P×2×(8192/64) = 2715.38 GiB and output stores 40.97 GiB. Cache hits and repeated metadata loads preclude interpreting these as GDDR counters. Dense-equivalent 2×8192×P / 4.7807 s = 39.03 TFLOP/s, excluding unpack work. Halving this kernel time would give at most 1.23× on the kernel sum with all else unchanged. Test N-sharing across two adjacent 64-column groups to cut repeated X staging, subject to counters, occupancy and output parity.
+
+**Reproduction.** Use the environment and model paths from the IQ3_S PF128 entry below. Set `STRATA_GLIMMER_IQ3S_PF128=1` throughout. For the projection ABBA, change only `STRATA_GLIMMER_XXS_XOR` in the 8192 loop and leave the fused switch and llama4 split off. For the fused ABBA fix both the projection switch and llama4 split on, varying only the fused switch. Use the following for kernel and task checks. The reference path is a temporary local copy. Verify its hash before reuse. For the combined test substitute `xxs_all` for `xxs_xor` and compare the W13 executable with both XXS switches disabled to the final build with both enabled.
+
+```bash
+CCACHE_DIR=/tmp/strata-ccache ninja -C build-glimmer-ninja -j4 strata-glimmer glimmer_swa_test glimmer_test_suite
+export STRATA_GLIMMER_IQ3S_PF128=1
+for arm in 0 1 1 0; do
+  STRATA_GLIMMER_XXS_XOR=$arm STRATA_GLIMMER_XXS_GU_XOR=$arm build-glimmer-ninja/glimmer_swa_test --xxs-bench
+done
+export STRATA_GLIMMER_LLAMA4_SPLIT=1
+for c in early8k middle8k late8k zero8k repeat8k decoy8k quote edit; do
+  python3 tools/glimmer_history_ab.py "${models[@]}" --axis xxs_xor --reference-binary /tmp/w14base --case "$c" --kld-only
+done
+```
+
+### 2026-12-23 — IQ3_S PF128 weight reuse on W12 and arithmetic policy
+
+On Ubuntu display gfx1101 (15360 MiB cap), KLDQ-v4 MCKP-IQ3_S + DFlash-2 Q4_K, baseline source `219a506ea`. Fixed controls below. Only `STRATA_GLIMMER_IQ3S_PF128` changes in the timing comparison. Default remains off.
+
+- Keep 128 threads, four N waves, 16 KiB X and 2 KiB grid. Switch X from 64×128 to 128×64. Per 512 rows the packed weight tile is visited four times instead of eight. For N=K=6656 that is 76,144,640 vs 152,289,280 logical packed bytes before metadata duplication and cache effects. No physical GDDR reduction inferred. X staging volume is unchanged. More K barriers and fewer workgroups hurt small projections.
+- ROCprof single-dispatch PMC at M=512 N=K=6656, PF64 vs PF128. SQ_WAVES 3328 → 1664, SQC_LDS_BANK_CONFLICT 6460080 → 3230040, SQ_INSTS_LDS 15242240 → 13851136, SQ_WAIT_INST_LDS 811030 → 756678. Both 200 VGPR, 18432 LDS, zero scratch. Warm events ~1.32 → 1.14 ms. Unrestricted M512 N256 K6656 regressed 0.166 → 0.297 ms and M128 N4096 regressed 0.215 → 0.319 ms. Require ≥64 N groups and ≥104 full CTAs. Split tails onto original dispatch. No changes for M≤16.
+- Fresh 8192 synthetic prompt, ctx 8448, temp 0, max 24, ABBA PF64 / PF128 / PF128 / PF64. Prefill 559.03 / 585.17 / 582.72 / 553.52 tok/s. Medians 556.275 → 583.945 (+4.97%). All 24 generated IDs identical. Decode 87.43 / 89.79 / 89.83 / 89.42 tok/s over only two rounds. No sustained decode claim. 12000/583.945 ≈ 20.55× still needed.
+- Japanese quote ABBA 4772.75 → 4546.05 ms (−4.75%), exact 66 IDs. Separate tmpfs logit runs max KL 0 over 65 committed verify rows. Short Needle 3/3 exact both arms. Python edit exact both. Inventory reasoning both answered 23 instead of 39. The timing corpus and these checks do not establish general quality. Swap used and pswpin/out zero, drive temp unset. No new peak-residency qualification.
+- GPU tests cover PF64 vs full/tail/partial N PF128, guard rows, and scalar and WMMA ring parity separately. Previously the ring check under W12 compared scalar FP32 queries to WMMA half queries and the perf check could time WMMA against itself. Explicit WMMA and forced scalar controls now both detect old-ring corruption and pass linear comparisons. CPU tolerance checks retained.
+- **REJECT promotion** on independent long Needle. Frozen pre-edit executable SHA256 `a7f95fa57b73e5d6adcd3a61544d61f27246eaf6d387546333484beef0a29c36` versus PF128. Single paired dump per placement at 8225 / 8226 / 8226 tokens with identical IDs and KL 0 over 2 + 5 + 2 rows. Both exact 2/3. Early 735291 and late 369415 passed. Middle expected 842617, got `84 26 17` on both. No whitespace normalization. Reproduce with the paired runner below adding `--reference-binary /path/to/frozen` and substituting `early8k`, `middle8k`, `late8k` for quote. The CLI includes ABBA timing and returns failure on the middle task even when parity holds.
+- Arithmetic experiment with PF128 enabled, 48-token cap, direct ATEM, alternating order. First six excluding the motivating probe scored digits 0/6 exact and equation RHS 2/6. Some digits outputs contained the correct number with extra text. Fresh six (`--transfer`, three Japanese and three English) scored digits 2/6, equation RHS 2/6, recomputing the same equation using the existing calculator 5/6. The bus digits answer included 25 with extra text. Receipt emitted an incomplete equation and was rejected. This is a harness-only policy for integer +, −, ×. No production routing or intrinsic model gain claimed.
+
+Reproduction from repository root with the HIP build and both GGUFs installed
+
+```bash
+unset STRATA_DRIVE_TEMP
+export HIP_VISIBLE_DEVICES=0 STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_HC_Q8=0 STRATA_KV_FP8=0
+export STRATA_GLIMMER_IQ3_I8_WMMA=1 STRATA_GLIMMER_DF2_ATTN_SPLITK=1 STRATA_GLIMMER_MIXED_IQ3_GU=1
+export STRATA_GLIMMER_SWA_WMMA_PREFILL=1 STRATA_GLIMMER_GLOBAL_Q8_WMMA=1 STRATA_GLIMMER_SWA_BULK_RING=1 STRATA_GLIMMER_DF2_KEEP_IF_FITS=1
+r=$HOME/muse-glimmer-1.5
+models=(--model "$r"/KLDQ-v4/*MCKP-IQ3_S.gguf --dflash-model "$r"/dflash-Muse*Q4_K.gguf)
+prompt=$(python3 -c 'print("The sky is blue.\n"*1638+"The")')
+for arm in 0 1 1 0; do
+  STRATA_GLIMMER_IQ3S_PF128=$arm build-glimmer-ninja/strata-glimmer --run-gpu "${models[@]}" --ctx 8448 --temp 0 --max-tokens 24 -p "$prompt"
+done
+python3 tools/glimmer_history_ab.py "${models[@]}" --axis pf128 --case quote --kld
+STRATA_GLIMMER_IQ3S_PF128=1 python3 tools/glimmer_short_answer_ab.py "${models[@]}" --transfer
+```
+
 ### 2026-12-23 — W12 WMMA FlashAttention-2 Prefill (SWA FP16 + Global Q8)
 
 Stock gfx1101 Linux display, MCKP-IQ3_S + DFlash-2 Q4_K, `STRATA_GLIMMER_IQ3_I8_WMMA=1`, `STRATA_GLIMMER_MIXED_IQ3_GU=1`, `STRATA_GLIMMER_DF2_ATTN_SPLITK=1`, `SWAP=(0,0)`. Opt-in switches `STRATA_GLIMMER_SWA_WMMA_PREFILL=1` and `STRATA_GLIMMER_GLOBAL_Q8_WMMA=1` (M ≥ 32 prefill only; decode M ≤ 16 dispatch unchanged).

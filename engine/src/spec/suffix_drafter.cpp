@@ -2,6 +2,7 @@
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/sam_drafter.hpp"
 #include "swift_spec_unified_dispatch.hpp"
+#include "position_index.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -121,16 +122,10 @@ inline uint64_t quad_key(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
 // to full trigram_key() equality so 63-bit hash collisions still share one chain.
 inline uint32_t* find_head_trigram(uint32_t* tab, const int32_t* h, size_t mask,
                                    uint64_t key, int32_t a, int32_t b, int32_t c) noexcept {
-    for (size_t i = (key >> 1) & mask, probes = 0; probes <= mask; i = (i + 1) & mask, ++probes) {
-        uint32_t& head = tab[i];
-        if (!head) return &head;
-        const size_t hp = head;
-        if ((h[hp] == c && h[hp - 1] == b && h[hp - 2] == a) ||
-            trigram_key(h[hp - 2], h[hp - 1], h[hp]) == key) {
-            return &head;
-        }
-    }
-    return nullptr;  // full table, new key
+    return probe_position(tab, mask, key >> 1, [&](size_t hp) {
+        return (h[hp] == c && h[hp - 1] == b && h[hp - 2] == a) ||
+               trigram_key(h[hp - 2], h[hp - 1], h[hp]) == key;
+    });
 }
 
 template <typename TokAt>
@@ -592,11 +587,8 @@ uint64_t SuffixDrafter::key_at(size_t end) const {
 // Strata's complete legacy hash from the indexed end even on collisions:
 // equal hashes still share one chain, then match_* checks actual IDs.
 uint32_t* SuffixDrafter::find_head(uint64_t key) {
-    for (size_t i = (key >> 1) & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
-        uint32_t& head = table_[i];
-        if (!head || key_at(head) == key) return &head;
-    }
-    return nullptr;  // full table, new key
+    return probe_position(table_.data(), mask_, key >> 1,
+                          [&](size_t end) { return key_at(end) == key; });
 }
 
 SuffixDrafter::CandidateView SuffixDrafter::recent(uint32_t end, int limit, uint32_t* pos) const {

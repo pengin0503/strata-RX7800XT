@@ -1,5 +1,38 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## 2026-12-23 — W17 reusable prompt history
+
+- [Results and replay](RX7800XT_MEASURED_LEDGER.md). `STRATA_SPEC_COMPACT_PROMPT=1` changes the shared dual-order lookup when active. Glimmer also requires `STRATA_GLIMMER_HISTORY=1`. Keep opt-in. Qwen4 token traces validate host resource savings only. Verify a second active inference path before broad adoption.
+- Separate resource improvements from task quality. Use `--axis compact --files PROMPT EXPECTED --kld` for new held-out examples, with stdin-independent answer files kept out of both runner commands. Keep splits frozen before tuning. Both arms failed the weekday question. Avoid tuning an answer or route to the fixture.
+- Index construction saves less than a millisecond in the current Glimmer history window. Move to eliminating unnecessary target passes on low-copy inputs. Measure verify time and committed tokens per pass, with fallback on regressions.
+
+## 2026-12-23 — Glimmer W16 target-only decode
+
+- [W16 measurements and replay](RX7800XT_MEASURED_LEDGER.md). Use `tools/glimmer_history_ab.py --axis ar --kld-only` with a frozen DFlash reference. Reject pre-W16 unconfigured target-only speed for this mixed target. Raw projections were skipped. Keep `STRATA_GLIMMER_REPACK16` and `STRATA_GLIMMER_GSQ_RCO_MIXED` unset in the new default AR check.
+- Compare an M=1 Tile16 GEMV against the width-one batched path using identical weight layout. Prioritize shared packed loads, fewer activations and fewer dispatches. Measure real GDDR reads before attributing the gap to bandwidth. Keep verify and prefill independent. Extend coverage to live streaming, cache reuse, draft offload, LoRA and realistic varied inputs before broader claims. Track exact tasks and KL independently.
+- For speculative decode, measure verify cost per committed token under low acceptance. The repeated sentence is a high-acceptance probe only. The numerical Qwen4 targets remain stretch comparisons here.
+
+## 2026-12-23 — Glimmer shared prefill W15
+
+- See the [W15 ledger](RX7800XT_MEASURED_LEDGER.md) for fixed controls, model hashes and ABBA. New opt-ins `STRATA_GLIMMER_PREFILL_BN128=1 STRATA_GLIMMER_Q4K_XOR=1` on top of W14. Keep reference paths. Use `--axis prefill --kld-only` with the frozen W14 binary. The 8K parity check does not qualify 32K, 256K or 1M.
+- Profile real application traffic before further tile changes. On the 8K trace IQ3_S occupies 36.57% of summed dispatch time after halving logical X staging. Check cache and memory counters, then compare reusing packed weights across consecutive M tiles against pre-decoding scales. Validate independent warm and fresh prompts, VGPR, LDS and scratch with `tools/rocm_timeline_summary.py --resources`. Avoid eight-wave fused XXS gate/up with this layout.
+- For decode, capture a separate sustained trace and count actual target evaluations per committed token for editing, transcription and low-repetition prompts. Preserve ID, KL and exact task scoring. Short synthetic decode remains inconclusive.
+- Keep short answers and calculator routing experimental. Raw reasoning beat direct on the 12-case suite. Test unseen order, unit conversion, irrelevant numbers, unsupported division and incomplete outputs. Report strict format, numeric result and latency separately. The raw inventory failure remains open.
+
+## 2026-12-23 — Glimmer IQ3_XXS W14
+
+- The owner clarified the original numerical specification was for Qwen4. Keep full targets as stretch comparisons for Glimmer, measure the two models separately and keep quality gates unchanged.
+- Use the [W14 ledger](RX7800XT_MEASURED_LEDGER.md) for controls and commands. Both XXS switches remain opt-in on gfx1101. Preserve the fallback for N < 4096, Wave-2, non-repacked, staggered and verify paths. Do not retry padded PF128 unchanged. Use `glimmer_swa_test --xxs-bench` for 20 projection and four fused shapes, then ABBA on the model. Benchmark candidate and frozen reference with identical tokenizer and attention settings.
+- `STRATA_GLIMMER_LLAMA4_SPLIT=1` recovered literal numeric strings without output cleanup. Keep off by default until multilingual regression, tool calls, interrupted cache reuse and natural long documents are covered. The historical ring issue remains separate. Use `tools/glimmer_history_ab.py --axis xxs_all --kld-only` for quick paired checks. Use `--kld` for ABBA plus separate dumps. No new 32K/256K or native 1M qualification.
+
+- Final W13 vs W14 both on llama4 boundaries: 578.975 → 624.12 tok/s at fresh 8192. Next prioritize repeated X loads in IQ3_S (37.71% of profiled dispatch time). Try two N groups per staged tile and measure VGPR, LDS, scratch, cache traffic and useful occupancy against the current BM128 BN64 kernel. X tile requests are 9.31× logical packed weight bytes. Do not infer off-chip bandwidth from that ratio. The inventory probe remains wrong (23 vs 39). Keep task scoring separate from kernel parity.
+
+## 2026-12-23 — PF128 on W12 and exact numeric recall
+
+- Experimental `STRATA_GLIMMER_IQ3S_PF128=1` raised fresh 8192 prefill 556.275 → 583.945 tok/s (+4.97%). Keep off by default. [Ledger and commands](RX7800XT_MEASURED_LEDGER.md). Run `glimmer_swa_test` with PF128 on and off. Preserve narrow-grid fallback. Next profile IQ3_XXS weight reuse under W12 + PF128 with CTA and stall counters. Do not extrapolate the IQ3_S threshold to other layouts.
+- Long Needle **REJECT** at 8225–8226. Fixed old target and candidate both 2/3, identical IDs. Test constrained six-digit generation against the unchanged raw fixture plus fresh codes with leading zeros, repeated digits and distractors. Preserve exact scoring. No 32K/256K or 1M qualification.
+- Calculator-assisted arithmetic reached 5/6 on new tasks, 2/6 by equation RHS alone. Keep this in evaluation. Test expression validity and independent mixed operations before considering integration. Preserve refusals on incomplete expressions and measure total latency under matched budgets.
+
 ## 2026-12-23 — W12 WMMA FlashAttention-2 prefill (SWA FP16 + Global Q8)
 
 - **Implemented & validated:** `glimmer_w12_wmma_prefill_gfx1101.hpp` (BM=16 × BN=16, 4 Q-heads sharing KV, `S^T=KQ^T`, `O^T=V^TP^T`, register P-fragment, f32/f16/fused INT8 epilogue, FP16+Q8 KV). Opt-in `STRATA_GLIMMER_SWA_WMMA_PREFILL=1` / `STRATA_GLIMMER_GLOBAL_Q8_WMMA=1`, dispatch M ≥ 32 only (decode M ≤ 16 untouched). **3.78K Prefill: 433 → 574 tok/s (+32.4%)**, token ID 21752 identical; 4.5K Needle 3/3 both arms with identical 24-token IDs; 64-token decode unchanged (107.99 → 107.96 tok/s); logit dump A/B KL ~7.7e-40. LDS 27,904 B, VGPR 248, 0 B scratch/spill; microbench M=32..512 speedup 1.95–5.42×. Details: [report](research/RX7800XT_WMMA_PREFILL_ATTENTION_2026_12_23.md), [ledger](RX7800XT_MEASURED_LEDGER.md).

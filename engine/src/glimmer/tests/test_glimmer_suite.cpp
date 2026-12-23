@@ -13887,6 +13887,14 @@ namespace s11p41_tests {
 void test_iq3_i8_wmma_policy() {
   using namespace strata::glimmer::guard;
   static_assert(kDefaultEnableIq3I8Wmma == false);
+  static_assert(needs_mixed_projection_backend(21) && needs_mixed_projection_backend(13)
+                && needs_mixed_projection_backend(14));
+  static_assert(!needs_mixed_projection_backend(8) && !needs_mixed_projection_backend(12)
+                && !needs_mixed_projection_backend(18));
+  static_assert(use_batched_prefill(true, false, false, 1));
+  static_assert(use_batched_prefill(false, true, false, 8));
+  static_assert(!use_batched_prefill(false, true, false, 7));
+  static_assert(!use_batched_prefill(false, false, true, 512));
   static_assert(can_fuse_mixed_iq3_gu(true, true, false, 18, 21, 21, 16, 19968, 6656));
   static_assert(can_fuse_mixed_iq3_gu(true, true, false, 18, 21, 21, 1, 64, 256));
   static_assert(!can_fuse_mixed_iq3_gu(false, true, false, 18, 21, 21, 16, 64, 256));

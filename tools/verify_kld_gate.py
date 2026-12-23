@@ -34,6 +34,7 @@ import datetime as dt
 import heapq
 import json
 import math
+import mmap
 import os
 import re
 import struct
@@ -77,7 +78,7 @@ class LogitDump:
     rows: int
     vocab_size: int
     values: memoryview  # native float32 view ('f')
-    raw_bytes: bytes
+    raw_bytes: bytes | memoryview
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,7 @@ def load_logit_dump(
     path: Path,
     fmt: str = "auto",
     vocab_size: Optional[int] = None,
+    *, map_readonly: bool = False,
 ) -> LogitDump:
     """Load a Strata --dump-logits (headered) or raw float32 logit dump."""
     if fmt not in ("auto", "headered", "raw"):
@@ -136,7 +138,12 @@ def load_logit_dump(
         if stream.read(4) in (b"LOGS", b"SLOG"):
             raise ValueError(f"{path}: speculative LOGS needs the Swift A/B committed-row verifier")
         stream.seek(0)
-        raw = stream.read()
+        # Only map completed private dumps whose writer has exited. General
+        # callers keep a snapshot, even if the source is later overwritten.
+        if map_readonly and os.fstat(stream.fileno()).st_size:
+            raw = memoryview(mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ))
+        else:
+            raw = stream.read()
     nbytes = len(raw)
     if nbytes == 0:
         raise ValueError(f"Logit dump is empty: {path}")
@@ -238,13 +245,26 @@ def _topk_indices(row: Sequence[float], k: int) -> List[int]:
     return [-neg_i for _, neg_i in heapq.nlargest(k, ((v, -i) for i, v in enumerate(row)))]
 
 
+def _identical_finite_rows(a: Sequence[float], b: Sequence[float]) -> bool:
+    # Only shortcut immutable, one-dimensional float views from the dump
+    # reader. A matching NaN or infinity must never turn into a passing KL.
+    if not (isinstance(a, memoryview) and isinstance(b, memoryview)
+            and a.readonly and b.readonly and a.ndim == b.ndim == 1
+            and a.format == b.format == "f" and len(a) and a == b):
+        return False
+    if not all(map(math.isfinite, a)):
+        raise ValueError("Non-finite logit encountered")
+    return True
+
+
 def _row_divergence(
     base_row: Sequence[float],
     cand_row: Sequence[float],
     *,
     base_normalizer: Tuple[float, float, int] | None = None,
-) -> Tuple[float, bool, float]:
-    """Compute (kl, top1_match, max_abs_diff) for one vocab row.
+    with_tv: bool = False,
+) -> Tuple[float, bool, float, float]:
+    """Compute (kl, top1_match, max_abs_diff, optional total variation) for one vocab row.
 
     KL(P_base || P_cand) = sum_i P_base(i) * (log P_base(i) - log P_cand(i))
     computed directly in log-probability space to avoid log(0) or exp overflow.
@@ -260,8 +280,10 @@ def _row_divergence(
     max_cand, log_z_cand, top1_cand = _log_normalizer(cand_row)
     max_abs_diff = 0.0
 
+    tv = 0.0
+
     def terms():
-        nonlocal max_abs_diff
+        nonlocal max_abs_diff, tv
         for a, b in zip(base_row, cand_row):
             diff = abs(a - b)
             if diff > max_abs_diff:
@@ -269,19 +291,40 @@ def _row_divergence(
             # Subtract the row maximum first: max + log_z can round to max.
             log_pa = (a - max_base) - log_z_base
             pa = math.exp(log_pa)
+            log_pb = (b - max_cand) - log_z_cand
+            if with_tv:
+                tv += abs(pa - math.exp(log_pb))
             if pa > 0.0:
-                yield pa * (log_pa - ((b - max_cand) - log_z_cand))
+                yield pa * (log_pa - log_pb)
 
     kl = math.fsum(terms())  # do not retain one Python float per vocab item
     if not math.isfinite(kl):
         raise ValueError("Non-finite KL divergence")
     kl = max(0.0, kl)
-    return kl, top1_base == top1_cand, max_abs_diff
+    return kl, top1_base == top1_cand, max_abs_diff, tv * 0.5
 
 
 def compute_row_kl(base_row: Sequence[float], cand_row: Sequence[float]) -> float:
     """KL-only gate: no need for two full-vocabulary top-k searches."""
+    if _identical_finite_rows(base_row, cand_row):
+        return 0.0
     return _row_divergence(base_row, cand_row)[0]
+
+
+def compute_row_kl_tv_top(
+    base_row: Sequence[float], cand_row: Sequence[float]
+) -> Tuple[float, float, bool, float, float]:
+    """KL, TV, top-1 match, top-5 overlap and largest absolute logit change."""
+    if _identical_finite_rows(base_row, cand_row):
+        return 0.0, 0.0, True, 1.0, 0.0
+    kl, top1, diff, tv = _row_divergence(base_row, cand_row, with_tv=True)
+    return kl, tv, top1, _top5_overlap(base_row, cand_row), diff
+
+
+def _top5_overlap(base_row, cand_row, fixed=None):
+    k = min(5, len(base_row))
+    b_top = frozenset(_topk_indices(base_row, k)) if fixed is None else fixed
+    return len(b_top.intersection(_topk_indices(cand_row, k))) / float(k)
 
 
 def compute_row_metrics(
@@ -291,13 +334,9 @@ def compute_row_metrics(
     _fixed: Tuple[Tuple[float, float, int], frozenset[int]] | None = None,
 ) -> Tuple[float, bool, float, float]:
     """Compute (kl, top1_match, top5_overlap, max_abs_diff) for one vocab row."""
-    kl, top1_match, max_abs_diff = _row_divergence(
+    kl, top1_match, max_abs_diff, _ = _row_divergence(
         base_row, cand_row, base_normalizer=_fixed[0] if _fixed is not None else None)
-    k = min(5, len(base_row))
-    top5_base = set(_topk_indices(base_row, k)) if _fixed is None else _fixed[1]
-    top5_cand = set(_topk_indices(cand_row, k))
-    top5_overlap = len(top5_base & top5_cand) / float(k)
-
+    top5_overlap = _top5_overlap(base_row, cand_row, None if _fixed is None else _fixed[1])
     return kl, top1_match, top5_overlap, max_abs_diff
 
 

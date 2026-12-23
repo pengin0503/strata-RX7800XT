@@ -10,6 +10,20 @@ from rocm_timeline_summary import summarize, summarize_file
 
 
 class TimelineTest(unittest.TestCase):
+    def test_resource_peaks_respect_window_agent_and_kernel(self):
+        header = 'Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,Scratch_Size,VGPR_Count,LDS_Block_Size\n'
+        rows = ('1,A,0,20,8,64,1024\n1,A,10,15,0,96,512\n1,B,10,11,0,32,0\n'
+                '2,A,10,11,16,192,2048\n1,A,20,30,32,256,4096\n')
+        result = summarize(io.StringIO(header + rows), '1', 10, 20, resources=True)
+        self.assertEqual(result['kernels']['A']['resource_max'],
+                         {'VGPR_Count': 96, 'LDS_Block_Size': 1024, 'Scratch_Size': 8})
+        self.assertEqual(result['kernels']['B']['resource_max']['Scratch_Size'], 0)
+        self.assertNotIn('resource_max', summarize(io.StringIO(header + rows), '1', 10, 20)['kernels']['A'])
+        for invalid in (header.replace('Scratch_Size', 'other'), header.replace('Scratch_Size', 'VGPR_Count'),
+                        header + '1,A,10,11,,32,0\n'):
+            with self.assertRaises(ValueError):
+                summarize(io.StringIO(invalid + rows), '1', 10, 20, resources=True)
+
     def test_overlap_and_clipping(self):
         result = summarize(io.StringIO('Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp\n'
                             '1,A,90,120\n1,B,110,130\n1,A,140,170\n2,C,100,160\n'), '1', 100, 160)

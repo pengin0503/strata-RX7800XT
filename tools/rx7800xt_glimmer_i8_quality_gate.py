@@ -40,9 +40,7 @@ W12 short screening (reuse current local model and drafter; no new weights):
 from __future__ import annotations
 
 import argparse
-import array
 import datetime as dt
-import heapq
 import json
 import math
 import os
@@ -56,6 +54,11 @@ import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+if __package__:
+    from .verify_kld_gate import compute_row_kl_tv_top, load_logit_dump
+else:
+    from verify_kld_gate import compute_row_kl_tv_top, load_logit_dump
 
 SCHEMA_VERSION = "1.1.0"
 
@@ -561,25 +564,9 @@ def read_vmstat_swap(vmstat_path: Path = Path("/proc/vmstat")) -> Optional[SwapS
     return SwapSnapshot(pswpin=pswpin, pswpout=pswpout)
 
 
-def load_headered_logits(path: Path) -> Tuple[int, int, memoryview]:
-    raw = path.read_bytes()
-    if len(raw) < 8:
-        raise ValueError(f"{path}: file too small ({len(raw)} bytes)")
-    vocab_size, rows = struct.unpack_from("<ii", raw, 0)
-    expected = 8 + 4 * vocab_size * rows
-    if vocab_size <= 0 or rows <= 0 or len(raw) != expected:
-        raise ValueError(
-            f"{path}: invalid headered logit dump (vocab={vocab_size}, rows={rows}, bytes={len(raw)}, expected={expected})"
-        )
-    payload = memoryview(raw)[8:]
-    if sys.byteorder == "little":
-        vals = payload.cast("f")
-    else:
-        arr = array.array("f")
-        arr.frombytes(payload)
-        arr.byteswap()
-        vals = memoryview(arr).toreadonly()
-    return vocab_size, rows, vals
+def load_headered_logits(path: Path, *, map_readonly: bool = False) -> Tuple[int, int, memoryview]:
+    dump = load_logit_dump(path, fmt="headered", map_readonly=map_readonly)
+    return dump.vocab_size, dump.rows, dump.values
 
 
 def _percentile(sorted_vals: Sequence[float], q: float) -> float:
@@ -592,50 +579,6 @@ def _percentile(sorted_vals: Sequence[float], q: float) -> float:
     hi = min(len(sorted_vals) - 1, lo + 1)
     frac = pos - lo
     return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
-
-
-def _row_kl_tv_top(
-    base_row: Sequence[float], cand_row: Sequence[float]
-) -> Tuple[float, float, bool, float, float]:
-    n = len(base_row)
-    b_max = max(base_row)
-    c_max = max(cand_row)
-
-    b_sum = 0.0
-    c_sum = 0.0
-    max_diff = 0.0
-    for i in range(n):
-        bv = base_row[i]
-        cv = cand_row[i]
-        d = abs(bv - cv)
-        if d > max_diff:
-            max_diff = d
-        b_sum += math.exp(bv - b_max)
-        c_sum += math.exp(cv - c_max)
-
-    log_zb = b_max + math.log(b_sum)
-    log_zc = c_max + math.log(c_sum)
-
-    kl = 0.0
-    tv_acc = 0.0
-    for i in range(n):
-        log_pb = base_row[i] - log_zb
-        log_pc = cand_row[i] - log_zc
-        pb = math.exp(log_pb)
-        pc = math.exp(log_pc)
-        if pb > 0.0:
-            kl += pb * (log_pb - log_pc)
-        tv_acc += abs(pb - pc)
-
-    kl = max(0.0, kl)
-    tv = 0.5 * tv_acc
-
-    k = min(5, n)
-    b_top = heapq.nlargest(k, range(n), key=base_row.__getitem__)
-    c_top = heapq.nlargest(k, range(n), key=cand_row.__getitem__)
-    top1_match = b_top[0] == c_top[0]
-    top5_overlap = len(set(b_top).intersection(c_top)) / float(k)
-    return kl, tv, top1_match, top5_overlap, max_diff
 
 
 def compare_logit_files(
@@ -651,9 +594,9 @@ def compare_logit_files(
     c_v, c_r, c_vals = load_headered_logits(cand_path)
     if b_v != c_v:
         raise ValueError(f"{case_id}: vocab mismatch ({b_v} vs {c_v})")
-    rows = min(b_r, c_r)
-    if rows <= 0:
-        raise ValueError(f"{case_id}: zero rows")
+    if b_r != c_r:
+        raise ValueError(f"{case_id}: row count mismatch ({b_r} vs {c_r})")
+    rows = b_r
 
     kls: List[float] = []
     tvs: List[float] = []
@@ -662,7 +605,7 @@ def compare_logit_files(
     max_diff = 0.0
     for r in range(rows):
         off = r * b_v
-        kl, tv, t1, t5, md = _row_kl_tv_top(b_vals[off : off + b_v], c_vals[off : off + b_v])
+        kl, tv, t1, t5, md = compute_row_kl_tv_top(b_vals[off : off + b_v], c_vals[off : off + b_v])
         kls.append(kl)
         tvs.append(tv)
         if t1:

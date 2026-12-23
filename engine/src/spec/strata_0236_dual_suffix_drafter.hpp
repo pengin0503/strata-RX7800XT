@@ -10,6 +10,11 @@
 // Header-only C++20. Zero edits to engine/include/strata/.
 #pragma once
 
+#include "position_index.hpp"
+#include "../common/env_util.hpp"
+#include <bit>
+#include <variant>
+#include <type_traits>
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -64,7 +69,17 @@ public:
         bool in_prompt = false;
     };
 
-    DualOrderSuffixDrafter() = default;
+    DualOrderSuffixDrafter() : DualOrderSuffixDrafter(
+        src_common::env_eq1("STRATA_SPEC_COMPACT_PROMPT")) {}
+    explicit DualOrderSuffixDrafter(bool compact) : compact_(compact) {}
+
+    size_t compact_prompt_bytes() const {
+        auto bytes = [](const auto& index) -> size_t {
+            if constexpr (std::is_same_v<std::decay_t<decltype(index)>, Legacy>) return 0;
+            else return (index.heads.capacity() + index.previous.capacity()) * sizeof(index.heads[0]);
+        };
+        return std::visit(bytes, prompt_short_idx_) + std::visit(bytes, prompt_long_idx_);
+    }
 
     /// Splitmix64-style finalizer matching upstream Strata 0.2.36 SuffixDrafter::mix.
     static uint64_t mix(uint64_t x) noexcept {
@@ -78,19 +93,99 @@ public:
 
     /// Hash an n-gram of length `order` starting at `p`.
     static uint64_t key_n(const int32_t* p, size_t order) noexcept {
-        uint64_t h = 0x9E3779B97F4A7C15ULL;
-        for (size_t i = 0; i < order; ++i) {
+        return extend_key(0x9E3779B97F4A7C15ULL, p, 0, order);
+    }
+
+private:
+    static uint64_t extend_key(uint64_t h, const int32_t* p, size_t start, size_t order) noexcept {
+        for (size_t i = start; i < order; ++i) {
             h = mix(h ^ static_cast<uint32_t>(p[i])) + static_cast<uint64_t>(i);
         }
         return h;
     }
 
+    // Immutable prompt positions need only a head and a backwards link.
+    // No pointer into history survives an append, copy, or reset.
+    template<class Position>
+    struct Compact {
+        std::vector<Position> heads, previous;
+
+        size_t distinct = 0;
+
+        explicit Compact(size_t n)
+            : heads(std::bit_ceil(n < 256 ? n + n / 2 : n / 8)), previous(n) {}
+
+        template<class Self>
+        static auto find(Self& index, const int32_t* history, const int32_t* tokens,
+                         size_t order, uint64_t key) {
+            return probe_position(index.heads.data(), index.heads.size() - 1, key, [&](size_t end) {
+                const auto* p = history + (end + 1 - order);
+                return std::equal(p, p + order, tokens) || key_n(p, order) == key;
+            });
+        }
+
+        void insert(const int32_t* history, size_t end, size_t order, uint64_t key) {
+            auto* head = find(*this, history, history + (end + 1 - order), order, key);
+            // Grow once on diverse prompts. Only the newest positions move,
+            // so all existing occurrence chains remain valid.
+            if (!*head && ++distinct * 2 > heads.size() && heads.size() < previous.size()) {
+                std::vector<Position> old(std::bit_ceil(previous.size() + previous.size() / 2));
+                heads.swap(old);
+                for (size_t pos : old) {
+                    if (!pos) continue;
+                    const auto* p = history + (pos + 1 - order);
+                    *find(*this, history, p, order, key_n(p, order)) = static_cast<Position>(pos);
+                }
+                head = find(*this, history, history + (end + 1 - order), order, key);
+            }
+            previous[end] = *head;
+            *head = static_cast<Position>(end);
+        }
+    };
+
+    using Legacy = std::unordered_map<uint64_t, PosList>;
+    using PromptTable = std::variant<Legacy, Compact<uint16_t>, Compact<uint32_t>>;
+
+    template<class Table>
+    void build_prompt(size_t n) {
+        auto& short_idx = prompt_short_idx_.emplace<Table>(n);
+        auto& long_idx = prompt_long_idx_.emplace<Table>(n);
+        const auto* h = history_.data();
+        for (size_t i = 0; i + kShortOrder <= n; ++i) {
+            const auto sk = key_n(h + i, kShortOrder);
+            short_idx.insert(h, i + kShortOrder - 1, kShortOrder, sk);
+            if (i + kLongOrder <= n) {
+                const auto lk = extend_key(sk, h + i, kShortOrder, kLongOrder);
+                long_idx.insert(h, i + kLongOrder - 1, kLongOrder, lk);
+            }
+        }
+    }
+
+    PosList candidates(const PromptTable& table, const int32_t* tokens, size_t order, uint64_t key) const {
+        return std::visit([&](const auto& index) -> PosList {
+            using T = std::decay_t<decltype(index)>;
+            if constexpr (std::is_same_v<T, Legacy>) {
+                const auto it = index.find(key);
+                return it == index.end() ? PosList{} : it->second;
+            } else {
+                const auto* slot = T::find(index, history_.data(), tokens, order, key);
+                PosList positions;
+                for (auto end = *slot; end && positions.count < kMaxSlots; end = index.previous[end])
+                    positions.push(end);
+                return positions;
+            }
+        }, table);
+    }
+
+public:
     /// Clear all history, indices, and cursor state.
     void reset() {
         history_.clear();
-        prompt_short_idx_.clear();
+        for (auto* table : {&prompt_short_idx_, &prompt_long_idx_}) {
+            if (auto* old = std::get_if<Legacy>(table)) old->clear();
+            else table->emplace<Legacy>();
+        }
         gen_short_idx_.clear();
-        prompt_long_idx_.clear();
         gen_long_idx_.clear();
         prompt_len_ = 0;
         cur_pos_ = -1;
@@ -107,15 +202,22 @@ public:
         history_.assign(prompt, prompt + prompt_len);
         prompt_len_ = prompt_len;
         if (prompt_len >= kShortOrder) {
-            prompt_short_idx_.reserve(prompt_len);
+            if (compact_) {
+                if (prompt_len <= 65536) build_prompt<Compact<uint16_t>>(prompt_len);
+                else build_prompt<Compact<uint32_t>>(prompt_len);
+                return;
+            }
+            auto& short_idx = std::get<Legacy>(prompt_short_idx_);
+            auto& long_idx = std::get<Legacy>(prompt_long_idx_);
+            short_idx.reserve(prompt_len);
             if (prompt_len >= kLongOrder) {
-                prompt_long_idx_.reserve(prompt_len);
+                long_idx.reserve(prompt_len);
             }
             for (size_t i = kShortOrder - 1; i < prompt_len; ++i) {
-                prompt_short_idx_[key_n(history_.data() + i + 1 - kShortOrder, kShortOrder)]
+                short_idx[key_n(history_.data() + i + 1 - kShortOrder, kShortOrder)]
                     .push(static_cast<int32_t>(i));
                 if (i + 1 >= kLongOrder) {
-                    prompt_long_idx_[key_n(history_.data() + i + 1 - kLongOrder, kLongOrder)]
+                    long_idx[key_n(history_.data() + i + 1 - kLongOrder, kLongOrder)]
                         .push(static_cast<int32_t>(i));
                 }
             }
@@ -239,10 +341,7 @@ public:
             }
         };
 
-        auto scan_table = [&](const std::unordered_map<uint64_t, PosList>& tbl, uint64_t key) {
-            const auto it = tbl.find(key);
-            if (it == tbl.end()) return;
-            const PosList& pl = it->second;
+        auto scan_table = [&](const PosList& pl) {
             for (uint8_t c = 0; c < pl.count; ++c) {
                 check_pos(pl.pos[c]);
             }
@@ -257,8 +356,8 @@ public:
                 tail_buf[i] = at(tot - kLongOrder + i);
             }
             const uint64_t lk = key_n(tail_buf.data(), kLongOrder);
-            scan_table(gen_long_idx_, lk);
-            scan_table(prompt_long_idx_, lk);
+            if (const auto it = gen_long_idx_.find(lk); it != gen_long_idx_.end()) scan_table(it->second);
+            scan_table(candidates(prompt_long_idx_, tail_buf.data(), kLongOrder, lk));
             if (best_end >= 0 && best_len >= kLongOrder) {
                 used_long = true;
             }
@@ -270,8 +369,8 @@ public:
                 tail_buf[i] = at(tot - kShortOrder + i);
             }
             const uint64_t sk = key_n(tail_buf.data(), kShortOrder);
-            scan_table(gen_short_idx_, sk);
-            scan_table(prompt_short_idx_, sk);
+            if (const auto it = gen_short_idx_.find(sk); it != gen_short_idx_.end()) scan_table(it->second);
+            scan_table(candidates(prompt_short_idx_, tail_buf.data(), kShortOrder, sk));
         }
 
         if (best_end < 0 || best_len < kShortOrder) {
@@ -334,10 +433,7 @@ private:
         int64_t best_end = -1;
         size_t best_len = 0;
 
-        auto scan_table = [&](const std::unordered_map<uint64_t, PosList>& tbl, uint64_t key) {
-            const auto it = tbl.find(key);
-            if (it == tbl.end()) return;
-            const PosList& pl = it->second;
+        auto scan_table = [&](const PosList& pl) {
             for (uint8_t c = 0; c < pl.count; ++c) {
                 const int32_t end_i32 = pl.pos[c];
                 if (end_i32 < 0) continue;
@@ -361,8 +457,8 @@ private:
         bool used_long = false;
         if (n >= kLongOrder) {
             const uint64_t lk = key_n(history_.data() + n - kLongOrder, kLongOrder);
-            scan_table(gen_long_idx_, lk);
-            scan_table(prompt_long_idx_, lk);
+            if (const auto it = gen_long_idx_.find(lk); it != gen_long_idx_.end()) scan_table(it->second);
+            scan_table(candidates(prompt_long_idx_, history_.data() + n - kLongOrder, kLongOrder, lk));
             if (best_end >= 0 && best_len >= kLongOrder) {
                 used_long = true;
             }
@@ -370,8 +466,8 @@ private:
 
         if (!used_long) {
             const uint64_t sk = key_n(history_.data() + n - kShortOrder, kShortOrder);
-            scan_table(gen_short_idx_, sk);
-            scan_table(prompt_short_idx_, sk);
+            if (const auto it = gen_short_idx_.find(sk); it != gen_short_idx_.end()) scan_table(it->second);
+            scan_table(candidates(prompt_short_idx_, history_.data() + n - kShortOrder, kShortOrder, sk));
         }
 
         if (best_end < 0 || best_len < kShortOrder) {
@@ -400,10 +496,11 @@ private:
     }
 
     std::vector<int32_t> history_;
-    std::unordered_map<uint64_t, PosList> prompt_short_idx_;
+    PromptTable prompt_short_idx_;
     std::unordered_map<uint64_t, PosList> gen_short_idx_;
-    std::unordered_map<uint64_t, PosList> prompt_long_idx_;
+    PromptTable prompt_long_idx_;
     std::unordered_map<uint64_t, PosList> gen_long_idx_;
+    bool compact_;
     size_t prompt_len_ = 0;
     int64_t cur_pos_ = -1;
     size_t cur_len_ = 0;

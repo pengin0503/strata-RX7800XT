@@ -5194,6 +5194,32 @@ theorem s11p83_iq3s_pf64_halfblock_lds_and_bw_cut :
   dsimp only
   omega
 
+/-- Each 16-byte vector in the 16 KiB prefill tile has one thread
+    and loop iteration in both launch configurations. -/
+theorem prefill_x_vector_partition (i : Nat) (h : i < 1024) :
+    (i / 256) * 256 + i % 256 = i ∧ i / 256 < 4 ∧ i % 256 < 256 ∧
+    (i / 128) * 128 + i % 128 = i ∧ i / 128 < 8 ∧ i % 128 < 128 := by
+  omega
+
+/-- The IQ3 staging permutation never crosses an eight-vector group.
+    Reading with the same row mask recovers the original vector index. -/
+theorem iq3_prefill_xor_group (column mask : BitVec 3) :
+    (column ^^^ mask).toNat < 8 ∧
+    ((column ^^^ mask) ^^^ mask) = column ∧
+    64 * 128 * 2 + 256 * 8 = 18432 ∧
+    128 * 64 * 2 + 256 * 8 = 18432 := by
+  exact ⟨(column ^^^ mask).isLt, by simp [BitVec.xor_assoc], rfl, rfl⟩
+
+/-- PF128 quarters each 256-column block and keeps the PF64 LDS footprint.
+    Only full tiles use this path. The remaining rows fit the original dispatch.
+    Counts refer to logical tile visits, independent of hardware cache hits. -/
+theorem iq3s_pf128_partition (m : Nat) :
+    128 * 64 * 2 + 512 * 4 = 18432 ∧
+    4 * 64 = 256 ∧
+    2 * (512 / 128) = 512 / 64 ∧
+    (m / 128) * 128 + m % 128 = m ∧ m % 128 < 128 := by
+  omega
+
 /--
   211. Multi-Format DFlash-2 Drafter (`Q4_K` + `Q6_K`) Exact Block-Size & Alignment Invariant:
   `z-lab DFlash2-Q4_K_M` mixes `Q4_K` (`144 B / 256`) and `Q6_K` (`210 B / 256`) tensors

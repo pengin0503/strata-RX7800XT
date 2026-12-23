@@ -5237,4 +5237,21 @@ theorem glimmer_target_swa_prefill_injective
 theorem glimmer_prefill_overwrite_example :
     1 % 2064 = 2065 % 2064 ∧ 1 % 2560 ≠ 2065 % 2560 := by decide
 
+/--
+  W12 WMMA FlashAttention-2 prefill (BM=16 queries x BN=16 keys, D=128, 4 waves):
+  LDS 17,408 + 4,352 + 6,144 = 27,904 B allows 2 CTAs/CU (55,808 <= 65,536 B),
+  and the 4x16x36 f32 = 9,216 B epilogue staging reuses the 17,408 B s_Q region.
+  Score/value tiles use 16x16x16 WMMA (D/16 = 8 K-slices).
+-/
+theorem w12_wmma_prefill_lds_and_alias_bounds :
+    4 * 16 * 136 * 2 = 17408 ∧
+    16 * 136 * 2 = 4352 ∧
+    128 * 24 * 2 = 6144 ∧
+    17408 + 4352 + 6144 = 27904 ∧
+    2 * 27904 = 55808 ∧
+    55808 ≤ 65536 ∧
+    4 * 16 * 36 * 4 = 9216 ∧
+    9216 ≤ 17408 ∧
+    128 / 16 = 8 := by decide
+
 end StrataOptProofs

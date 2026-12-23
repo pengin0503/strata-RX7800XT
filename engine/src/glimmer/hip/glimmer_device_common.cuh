@@ -58,6 +58,22 @@ __device__ __forceinline__ float wave32_max(float v) {
 }
 
 // ----------------------------------------------------------------------------
+// 16xFP16 WMMA fragment load from 16-byte aligned LDS (two uint4 loads)
+// ----------------------------------------------------------------------------
+using gfx_half16_t = _Float16 __attribute__((ext_vector_type(16)));
+
+__device__ __forceinline__ gfx_half16_t load_half16_lds(const _Float16* src) {
+  union {
+    gfx_half16_t h;
+    uint4 u[2];
+  } tmp;
+  const uint4* q = reinterpret_cast<const uint4*>(src);
+  tmp.u[0] = q[0];
+  tmp.u[1] = q[1];
+  return tmp.h;
+}
+
+// ----------------------------------------------------------------------------
 // Align-safe & fast aligned little-endian loads
 // ----------------------------------------------------------------------------
 __device__ __forceinline__ uint16_t ld_u16_unaligned(const uint8_t* p) {

@@ -382,6 +382,22 @@ void launch_gqa_attn_causal_gated_batched(
     float* d_out_q8_scale = nullptr,
     void* d_splitk_scratch_540k = nullptr);
 
+void launch_gqa_attn_wmma_prefill_f16(
+    const float* d_q, const float* d_gate,
+    const uint16_t* d_k_cache, const uint16_t* d_v_cache,
+    float* d_out_f32, uint16_t* d_out_f16,
+    int M, int start_pos, int is_swa, int swa_window, int kv_cap, hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr,
+    int8_t* d_out_q8 = nullptr, float* d_out_q8_scale = nullptr);
+
+void launch_gqa_attn_wmma_prefill_q8(
+    const float* d_q, const float* d_gate,
+    const uint8_t* d_k_cache, const uint8_t* d_v_cache,
+    float* d_out_f32, uint16_t* d_out_f16,
+    int M, int start_pos, int kv_cap, hipStream_t stream,
+    const int32_t* d_pos_ptr = nullptr,
+    int8_t* d_out_q8 = nullptr, float* d_out_q8_scale = nullptr);
+
 // --- 256K Global Q8_0 KV Cache Ops (136 B/head = 4x f16 scales + 128x int8, Lean Thm 78) ---
 
 void launch_qknorm_kvstore_q8_batched(

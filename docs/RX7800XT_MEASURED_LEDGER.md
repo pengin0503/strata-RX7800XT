@@ -8,6 +8,22 @@
 
 ---
 
+### 2026-12-23 — W12 WMMA FlashAttention-2 Prefill (SWA FP16 + Global Q8)
+
+Stock gfx1101 Linux display, MCKP-IQ3_S + DFlash-2 Q4_K, `STRATA_GLIMMER_IQ3_I8_WMMA=1`, `STRATA_GLIMMER_MIXED_IQ3_GU=1`, `STRATA_GLIMMER_DF2_ATTN_SPLITK=1`, `SWAP=(0,0)`. Opt-in switches `STRATA_GLIMMER_SWA_WMMA_PREFILL=1` and `STRATA_GLIMMER_GLOBAL_Q8_WMMA=1` (M ≥ 32 prefill only; decode M ≤ 16 dispatch unchanged).
+
+**Implementation:** `engine/src/glimmer/hip/glimmer_w12_wmma_prefill_gfx1101.hpp` — BM=16 queries × BN=16 keys, D=128, 4 Wave32 (4 Q-heads sharing one KV-head). Score `S^T = K×Q^T` and value `O^T = V^T×P^T` via `v_wmma_f32_16x16x16_f16_w32`; V loaded transposed to `s_VT[128][24]`; per-lane softmax state is one (m,l) pair with XOR-16 peer exchange; P packed to 4 half2 words and exchanged in registers; epilogue stages 16×32 f32 blocks in freed `s_Q` and emits f32/f16/fused INT8+scale. Supports FP16 and Q8_0 KV. LDS 27,904 B (aligned 28,160), VGPR 248, scratch 0 B, spills 0, 2 CTAs/CU. `load_half16_lds` promoted to `glimmer_device_common.cuh` and shared with existing WMMA kernels.
+
+**Correctness:** `glimmer_swa_test` extended: CPU FP32 references for FP16/Q8 KV, f32/f16/q8 epilogues, rows=19/65 tails, ring cap=2560 and `d_pos_ptr` all PASS (max_abs 1.35e-5..3.45e-4; INT8 dequant 2.07e-4..7.30e-4). Scalar GPU parity M=32..512 max_abs ≤1.235e-5, rel L2 2.11–2.15e-4. Per-layer (base 4096, window 2048): M=32 0.413 vs 0.807 ms (1.95×), 64 0.444 vs 1.508 (3.40×), 128 0.457 vs 2.478 (5.42×), 256 0.874 vs 4.463 (5.10×), 512 1.531 vs 8.183 (5.34×).
+
+**Real model (KLDQ-v4 MCKP-IQ3_S, 3.78K prompt, ctx 6144, `--temp 0`):** Prefill 8,730.6/8,808.6 ms (433.19/429.35 tok/s) → **6,584.2/6,629.7 ms (574.40/570.46 tok/s, +32.4%)**, token ID 21752 identical. 4.5K Needle n=0/250/500 (ctx 8192, max 24): both arms hit 735291 3/3, 24 generated IDs identical per position, prefill 8,736/8,794/8,828 → 6,567/6,595/6,635 ms. 64-token code decode 107.99 → 107.96 tok/s. 3.78K logit dump A/B (16 rows): KL mean 7.7e-40, max 5.6e-39, top1 100% PASS. `pswpin/out = 0`, `/proc/swaps` empty.
+
+**Post-WMMA 3.78K Prefill profile (kernel total 6,301.8 ms):** `gemm_wmma_iq3s_tile16_f16_pf64` 2,306.4 ms (36.6%, 800 calls), `gemm_wmma_iq3xxs_pf64` 1,622.1 ms (25.7%, 984), `gemm_wmma_iq3xxs_fused_gu_silu_pf64` 883.5 ms (14.0%, 144), `gemm_wmma_q4k` 586.0 ms (9.3%, 937), `w12_gqa_attn_prefill` 422.2 ms (6.7%, 416), `gemm_wmma_q5k_tile16_f16` 260.8 ms (4.1%, 576). Attention eliminated as leading bottleneck; IQ3_S/IQ3_XXS GEMMs are next. Full report: `docs/research/RX7800XT_WMMA_PREFILL_ATTENTION_2026_12_23.md`.
+
+**Gates:** Lean PASS (+`w12_wmma_prefill_lds_and_alias_bounds`), dedup & env-hygiene 0 violations, `glimmer_swa_test` PASS, `--self-test` 20/20, `glimmer_test_suite` 130/130, CI quick PASS. Flags remain opt-in OFF until 32K/256K/held-out promotion gate.
+
+---
+
 ### 2026-12-23 — Correct long-prefill SWA writes, share four queries and avoid DF2 transfers
 
 Stock gfx1101 Linux display, MCKP-IQ3_S + DF2 Q4_K. Same environment as history runs below, llama4 splitting, history, IQ3 i8, mixed gate/up and DF2 Split-K enabled. Fresh processes. All speed comparisons here use the corrected target ring on both arms.

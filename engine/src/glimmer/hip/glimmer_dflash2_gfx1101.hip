@@ -60,6 +60,7 @@ static inline bool read_env_bool(const char* name, bool default_val) {
 #include "glimmer_w10_dual_wmma_x2_rope256_gfx1101.hpp"
 #include "glimmer_w11_dflash2_flat_qsa_gfx1101.hpp"
 #include "glimmer_df2_int4_dispatch_gfx1101.hpp"
+#include "glimmer_w12_wmma_prefill_gfx1101.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -117,16 +118,7 @@ __device__ __forceinline__ half16_t shfl_xor16_half16(half16_t v) {
 
 // Helper: load a_frag[16] from padded LDS s_X[m_row][k_off .. k_off+15]
 __device__ __forceinline__ half16_t load_a_frag_lds(const _Float16* s_row) {
-  half16_t a;
-  const uint4* p = reinterpret_cast<const uint4*>(s_row);
-  union {
-    half16_t h;
-    uint4 u[2];
-  } tmp;
-  tmp.u[0] = p[0];
-  tmp.u[1] = p[1];
-  a = tmp.h;
-  return a;
+  return strata::glimmer::hip_common::load_half16_lds(s_row);
 }
 
 // Helper: dequantize 16 Q4_K weights (either low or high nibbles of 16 bytes)
@@ -8856,6 +8848,36 @@ void launch_qknorm_rope_kvstore_batched(
       d_k_part, d_v_part, part_stride);
 }
 
+void launch_gqa_attn_wmma_prefill_f16(
+    const float* d_q, const float* d_gate,
+    const uint16_t* d_k_cache, const uint16_t* d_v_cache,
+    float* d_out_f32, uint16_t* d_out_f16,
+    int M, int start_pos, int is_swa, int swa_window, int kv_cap, hipStream_t stream,
+    const int32_t* d_pos_ptr,
+    int8_t* d_out_q8, float* d_out_q8_scale) {
+  if (M <= 0 || kv_cap <= 0) return;
+  dim3 grid(8, static_cast<unsigned int>((M + 15) / 16));
+  w12::w12_gqa_attn_prefill_kernel<false><<<grid, 128, 0, stream>>>(
+      d_q, d_gate, d_k_cache, d_v_cache, nullptr, nullptr,
+      d_out_f32, d_out_f16, M, start_pos, is_swa, swa_window, kv_cap,
+      d_pos_ptr, d_out_q8, d_out_q8_scale);
+}
+
+void launch_gqa_attn_wmma_prefill_q8(
+    const float* d_q, const float* d_gate,
+    const uint8_t* d_k_cache, const uint8_t* d_v_cache,
+    float* d_out_f32, uint16_t* d_out_f16,
+    int M, int start_pos, int kv_cap, hipStream_t stream,
+    const int32_t* d_pos_ptr,
+    int8_t* d_out_q8, float* d_out_q8_scale) {
+  if (M <= 0 || kv_cap <= 0) return;
+  dim3 grid(8, static_cast<unsigned int>((M + 15) / 16));
+  w12::w12_gqa_attn_prefill_kernel<true><<<grid, 128, 0, stream>>>(
+      d_q, d_gate, nullptr, nullptr, d_k_cache, d_v_cache,
+      d_out_f32, d_out_f16, M, start_pos, 0, 0, kv_cap,
+      d_pos_ptr, d_out_q8, d_out_q8_scale);
+}
+
 void launch_gqa_attn_causal_gated_batched(
     const float* d_q, const float* d_gate,
     const uint16_t* d_k_cache, const uint16_t* d_v_cache,
@@ -8864,6 +8886,14 @@ void launch_gqa_attn_causal_gated_batched(
     const int32_t* d_pos_ptr,
     int8_t* d_out_q8, float* d_out_q8_scale,
     void* d_splitk_scratch_540k) {
+  static const bool s_wmma_f16 = read_env_bool("STRATA_GLIMMER_SWA_WMMA_PREFILL", false);
+  if (s_wmma_f16 && M >= 32 && kv_cap > 0) {
+    launch_gqa_attn_wmma_prefill_f16(
+        d_q, d_gate, d_k_cache, d_v_cache, d_out_f32, d_out_f16,
+        M, start_pos, is_swa, swa_window, kv_cap, stream, d_pos_ptr,
+        d_out_q8, d_out_q8_scale);
+    return;
+  }
   static const bool s_swa_flash2 = read_env_bool("STRATA_GLIMMER_SWA_FLASH2", false);
   constexpr int kBN = 32;  // 16,384 B LDS -> 4 CTAs/CU on gfx1101
   // Wave s11p83: Flash2 tiled attention for M>=128 prefill (both SWA and Global FP16 KV).
@@ -8982,6 +9012,13 @@ void launch_gqa_attn_flash2_q8_prefill(
     float* d_out_f32, uint16_t* d_out_f16,
     int M, int start_pos, int kv_cap, hipStream_t stream,
     const int32_t* d_pos_ptr) {
+  static const bool s_wmma_q8 = read_env_bool("STRATA_GLIMMER_GLOBAL_Q8_WMMA", false);
+  if (s_wmma_q8 && M >= 32 && kv_cap > 0) {
+    launch_gqa_attn_wmma_prefill_q8(
+        d_q, d_gate, d_k_cache_q8, d_v_cache_q8, d_out_f32, d_out_f16,
+        M, start_pos, kv_cap, stream, d_pos_ptr, nullptr, nullptr);
+    return;
+  }
   dim3 grid(8, (M + 15) / 16);
   gqa_attn_flash2_q8_prefill_kernel<<<grid, 128, 0, stream>>>(
       d_q, d_gate, d_k_cache_q8, d_v_cache_q8, d_out_f32, d_out_f16,

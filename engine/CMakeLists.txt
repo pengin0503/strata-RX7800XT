@@ -1355,6 +1355,13 @@ if(STRATA_BUILD_GLIMMER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/CMak
   add_subdirectory(src/glimmer)
 endif()
 
+# ---- strata-glimmer-kfd: Pure C++23 Linux RX 7800 XT (gfx1101) Native KFD/PM4/SDMA Runtime ----
+# Bypasses libamdhip64.so (HIP Runtime) and libhsa-runtime64.so (ROCr Runtime) completely.
+option(STRATA_BUILD_GLIMMER_KFD "Build pure C++23 native KFD/PM4/SDMA runtime for RX 7800 XT (zero HIP/ROCr)" ON)
+if(STRATA_BUILD_GLIMMER_KFD AND UNIX AND NOT APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kfd_native/CMakeLists.txt")
+  add_subdirectory(src/kfd_native)
+endif()
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")

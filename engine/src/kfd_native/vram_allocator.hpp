@@ -1,0 +1,139 @@
+#pragma once
+
+#include "kfd_error.hpp"
+#include "kfd_ioctl_abi.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <sys/mman.h>
+#include <vector>
+
+namespace strata::kfd {
+
+// Coherent host-visible GTT control slot (64B cacheline-aligned).
+// Eliminates ALL per-token hipMemcpyAsync and hipStreamSynchronize in glimmer_e2e_runner.cpp:
+// - Host writes token_id/pos/btoks before ringing a single 64-bit doorbell.
+// - GPU writes argmax/draft_toks directly into GTT + emits RELEASE_MEM(seq_*_done).
+// - Host spins/waits on seq_*_done with acquire semantics -> 0 D2H memcpy, 0 hipStreamSynchronize.
+struct alignas(64) GttControlSlot {
+    // Host -> GPU
+    int32_t  token_id{0};
+    int32_t  pos{0};
+    uint32_t seq_in{0};
+    uint32_t flags{0};       // bit0=capture_taps, bit1=logits_all, bit2=tree
+    int32_t  btoks[16]{};    // replaces d_btoks_ & df2_.d_toks H2D
+    // GPU -> Host
+    int32_t  argmax[16]{};   // replaces d_argmax_id_ & d_bargmax_ D2H
+    int32_t  draft_toks[16]{};
+    uint32_t seq_tap_done{0};    // RELEASE_MEM after tap50 layer (replaces ev_tap_ready_)
+    uint32_t seq_ctx_done{0};    // RELEASE_MEM from ACE queue (replaces ev_ctx_done_)
+    uint32_t seq_draft_done{0};  // RELEASE_MEM after draft head (replaces ev_draft_retire_)
+    uint32_t seq_verify_done{0}; // RELEASE_MEM after final argmax (L2-flushed)
+};
+static_assert(alignof(GttControlSlot) == 64);
+static_assert(sizeof(GttControlSlot) % 64 == 0);
+
+enum class MemoryDomain : uint8_t {
+    VramData = 0,       // Cached VRAM (MTYPE_CC/NC), NO_SUBSTITUTE (0-swap)
+    GttCoherent = 1,    // Host-visible coherent uncached GTT (signals, rings, GttControlSlot)
+    ExecutableHsaco = 2,// EXECUTABLE VRAM/GTT for ELF64 PT_LOAD + 384B s_code_end tail
+    ScratchRing = 3,    // Lazy-allocated ONLY if max(private_segment_fixed_size) > 0
+};
+
+struct VaArenaPartition {
+    uint64_t base_va{0};
+    uint64_t size_bytes{0};
+    uint64_t cursor{0};
+
+    [[nodiscard]] Result<uint64_t> bump_alloc(uint64_t bytes, uint64_t align) noexcept {
+        const uint64_t aligned = abi::align_up(base_va + cursor, align);
+        const uint64_t end = aligned + bytes;
+        if (end > base_va + size_bytes) {
+            return make_error(KfdErrc::VaArenaExhausted, 0, "GPU VA partition exhausted");
+        }
+        cursor = end - base_va;
+        return aligned;
+    }
+};
+
+// 48-bit GPU VA reservation + hard 0-swap VRAM cap ledger (15360/15872 MiB).
+class GpuVaArena {
+public:
+    static constexpr uint64_t kVramSlabBytes  = 16ull << 30;  // 16 GiB VA slice
+    static constexpr uint64_t kGttSlabBytes   = 4ull << 30;   // 4 GiB VA slice
+    static constexpr uint64_t kExecSlabBytes  = 512ull << 20; // 512 MiB VA slice
+    static constexpr uint64_t kScratchBytes   = 512ull << 20; // 512 MiB VA slice (lazy)
+    static constexpr uint64_t kTotalArenaSize =
+        kVramSlabBytes + kGttSlabBytes + kExecSlabBytes + kScratchBytes;
+
+    GpuVaArena() = default;
+    ~GpuVaArena() { release(); }
+
+    GpuVaArena(const GpuVaArena&) = delete;
+    GpuVaArena& operator=(const GpuVaArena&) = delete;
+
+    Result<void> reserve(uint64_t vram_cap_bytes = abi::kVramCapHeadlessMiB << 20) {
+        // Reserve 2 MiB-aligned 48-bit VA range via PROT_NONE MAP_NORESERVE
+        void* raw = ::mmap(nullptr, kTotalArenaSize + abi::kHugePage2MiB, PROT_NONE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (raw == MAP_FAILED) {
+            return make_error(KfdErrc::MmapFailed, errno, "Failed to reserve GPU VA arena");
+        }
+        raw_mmap_ = raw;
+        raw_size_ = kTotalArenaSize + abi::kHugePage2MiB;
+        const uint64_t aligned_base =
+            abi::align_up(reinterpret_cast<uint64_t>(raw), abi::kHugePage2MiB);
+
+        vram_cap_bytes_ = vram_cap_bytes;
+        vram_used_bytes_.store(0, std::memory_order_relaxed);
+
+        uint64_t off = aligned_base;
+        vram_    = {off, kVramSlabBytes, 0}; off += kVramSlabBytes;
+        gtt_     = {off, kGttSlabBytes, 0};  off += kGttSlabBytes;
+        exec_    = {off, kExecSlabBytes, 0}; off += kExecSlabBytes;
+        scratch_ = {off, kScratchBytes, 0};
+        return {};
+    }
+
+    Result<uint64_t> alloc_va(MemoryDomain domain, uint64_t bytes,
+                              uint64_t align = abi::kGpuPageSize) noexcept {
+        const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
+        if (domain == MemoryDomain::VramData) {
+            const uint64_t prev = vram_used_bytes_.fetch_add(sz, std::memory_order_acq_rel);
+            if (prev + sz > vram_cap_bytes_) {
+                vram_used_bytes_.fetch_sub(sz, std::memory_order_acq_rel);
+                return make_error(KfdErrc::VramCapExceeded, 0,
+                                  "Allocation exceeds RX 7800 XT hard 0-swap VRAM cap");
+            }
+            return vram_.bump_alloc(sz, align);
+        }
+        if (domain == MemoryDomain::GttCoherent) return gtt_.bump_alloc(sz, align);
+        if (domain == MemoryDomain::ExecutableHsaco) return exec_.bump_alloc(sz, align);
+        return scratch_.bump_alloc(sz, align);
+    }
+
+    [[nodiscard]] uint64_t vram_used_bytes() const noexcept {
+        return vram_used_bytes_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t vram_cap_bytes() const noexcept { return vram_cap_bytes_; }
+
+    void release() noexcept {
+        if (raw_mmap_ != nullptr) {
+            ::munmap(raw_mmap_, raw_size_);
+            raw_mmap_ = nullptr;
+            raw_size_ = 0;
+        }
+    }
+
+private:
+    void* raw_mmap_{nullptr};
+    size_t raw_size_{0};
+    uint64_t vram_cap_bytes_{abi::kVramCapHeadlessMiB << 20};
+    std::atomic<uint64_t> vram_used_bytes_{0};
+    VaArenaPartition vram_{};
+    VaArenaPartition gtt_{};
+    VaArenaPartition exec_{};
+    VaArenaPartition scratch_{};
+};
+
+} // namespace strata::kfd

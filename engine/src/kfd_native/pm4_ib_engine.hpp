@@ -1,0 +1,238 @@
+#pragma once
+
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <span>
+
+namespace strata::kfd::pm4 {
+
+// Verified GFX11 (gfx1101 / RDNA3) Type-3 PM4 Packet Builder & Static IB Replay Engine.
+// Completely replaces hipGraphExec_t and hipLaunchKernelGGL.
+inline constexpr uint32_t pkt3(uint32_t op, uint32_t n_payload_dw, uint32_t low = 0x02u) noexcept {
+    return (3u << 30) | (((n_payload_dw - 1u) & 0x3FFFu) << 16) | ((op & 0xFFu) << 8) | (low & 0xFFu);
+}
+
+inline constexpr uint32_t OP_NOP             = 0x10u;
+inline constexpr uint32_t OP_DISPATCH_DIRECT = 0x15u;
+inline constexpr uint32_t OP_WAIT_REG_MEM    = 0x3Cu;
+inline constexpr uint32_t OP_INDIRECT_BUFFER = 0x3Fu;
+inline constexpr uint32_t OP_EVENT_WRITE     = 0x46u;
+inline constexpr uint32_t OP_RELEASE_MEM     = 0x49u;
+inline constexpr uint32_t OP_ACQUIRE_MEM     = 0x58u;
+inline constexpr uint32_t OP_SET_SH_REG      = 0x76u;
+
+// Compute SH Registers (base 0x2C00)
+inline constexpr uint32_t SH_REG_BASE              = 0x2C00u;
+inline constexpr uint32_t REG_COMPUTE_START_X      = 0x2E04u;
+inline constexpr uint32_t REG_COMPUTE_NUM_THREAD_X = 0x2E07u;
+inline constexpr uint32_t REG_COMPUTE_PGM_LO       = 0x2E0Cu;
+inline constexpr uint32_t REG_COMPUTE_PGM_RSRC1    = 0x2E12u;
+inline constexpr uint32_t REG_COMPUTE_PGM_RSRC2    = 0x2E13u;
+inline constexpr uint32_t REG_COMPUTE_RES_LIMITS   = 0x2E15u;
+inline constexpr uint32_t REG_COMPUTE_PGM_RSRC3    = 0x2E28u;
+inline constexpr uint32_t REG_COMPUTE_USER_DATA_0  = 0x2E40u;
+
+// Mandatory on GC 11.0.0..11.0.3 (incl. gfx1101); must be 0 on GC 11.0.4
+inline constexpr uint32_t RSRC1_PRIV_GFX1101       = 1u << 20;
+
+// COMPUTE_DISPATCH_INITIATOR bitfields
+inline constexpr uint32_t DI_COMPUTE_SHADER_EN     = 1u << 0;
+inline constexpr uint32_t DI_PARTIAL_TG_EN         = 1u << 1;
+inline constexpr uint32_t DI_FORCE_START_AT_000    = 1u << 2;
+inline constexpr uint32_t DI_USE_THREAD_DIMS       = 1u << 5;
+inline constexpr uint32_t DI_ORDER_UNORDERED       = 1u << 6;
+inline constexpr uint32_t DI_CS_W32_EN             = 1u << 15;
+
+// Events
+inline constexpr uint32_t EV_CS_PARTIAL_FLUSH      = 0x07u;
+inline constexpr uint32_t EV_BOTTOM_OF_PIPE_TS     = 0x28u;
+inline constexpr uint32_t EV_IDX_PARTIAL_FLUSH     = 4u;
+inline constexpr uint32_t EV_IDX_EOP               = 5u;
+
+// ACQUIRE_MEM Word 7 GCR_CNTL
+// CRITICAL PREFILL / MALL RULE: Intra-chain shader->shader barriers MUST only invalidate
+// GLV (L0 vector) + GLK (scalar) — NEVER emit GL2_WB | GL2_INV inside a layer chain!
+inline constexpr uint32_t ACQ_GCR_GLK_INV          = 1u << 7;
+inline constexpr uint32_t ACQ_GCR_GLV_INV          = 1u << 8;
+inline constexpr uint32_t ACQ_GCR_GL1_INV          = 1u << 9;
+inline constexpr uint32_t ACQ_GCR_GL2_INV          = 1u << 14;
+inline constexpr uint32_t ACQ_GCR_GL2_WB           = 1u << 15;
+inline constexpr uint32_t ACQ_GCR_INTRA_SHADER     = ACQ_GCR_GLK_INV | ACQ_GCR_GLV_INV;
+
+// RELEASE_MEM Word 1 GCR_CNTL (note: distinct bit positions from ACQUIRE_MEM!)
+inline constexpr uint32_t REL_GCR_GLM_WB           = 1u << 12;
+inline constexpr uint32_t REL_GCR_GLM_INV          = 1u << 13;
+inline constexpr uint32_t REL_GCR_GLV_INV          = 1u << 14;
+inline constexpr uint32_t REL_GCR_GL1_INV          = 1u << 15;
+inline constexpr uint32_t REL_GCR_GL2_INV          = 1u << 20;
+inline constexpr uint32_t REL_GCR_GL2_WB           = 1u << 21;
+inline constexpr uint32_t REL_GCR_SEQ_FWD          = 1u << 22;
+inline constexpr uint32_t REL_GCR_STEP_EXIT        =
+    REL_GCR_GLM_WB | REL_GCR_GLM_INV | REL_GCR_GLV_INV |
+    REL_GCR_GL1_INV | REL_GCR_GL2_INV | REL_GCR_GL2_WB | REL_GCR_SEQ_FWD;
+
+// RELEASE_MEM Word 2
+inline constexpr uint32_t REL_DATA_32              = 1u;
+inline constexpr uint32_t REL_DATA_64              = 2u;
+inline constexpr uint32_t REL_DATA_GPU_CLK         = 3u;
+inline constexpr uint32_t REL_INT_NONE             = 0u;
+inline constexpr uint32_t REL_INT_IRQ_WC           = 2u;
+inline constexpr uint32_t REL_INT_WC_NO_IRQ        = 3u;
+
+inline constexpr uint32_t rel_w2(uint32_t data_sel, uint32_t int_sel, uint32_t dst_sel = 1u) noexcept {
+    return ((data_sel & 0x7u) << 29) | ((int_sel & 0x7u) << 24) | ((dst_sel & 0x3u) << 16);
+}
+
+// INDIRECT_BUFFER Word 3
+inline constexpr uint32_t IB_CHAIN                 = 1u << 20;
+inline constexpr uint32_t IB_VALID                 = 1u << 23;
+inline constexpr uint32_t IB_SIZE_MASK             = 0xFFFFFu;
+
+// WAIT_REG_MEM comparison functions (nvd.h)
+inline constexpr uint32_t WAIT_FUNC_GE             = 5u;
+inline constexpr uint32_t WAIT_MEM_SPACE_MEMORY    = 1u << 4;
+
+struct KernelDispatchDesc {
+    uint64_t entry_va{0};    // 256B-aligned ISA entry VA
+    uint32_t rsrc1{0};       // OR with RSRC1_PRIV_GFX1101 on gfx1101
+    uint32_t rsrc2{0};       // includes LDS_SIZE << 15 & TRAP_PRESENT if CWSR active
+    uint32_t rsrc3{0};       // copied from AmdhsaKernelDescriptor::compute_pgm_rsrc3
+    uint32_t res_limits{0};
+    bool     wave32{true};
+};
+
+struct alignas(64) StaticIB {
+    uint32_t* cpu_ptr{nullptr};
+    uint64_t  gpu_va{0};
+    uint32_t  size_dw{0};
+    uint32_t  capacity_dw{0};
+
+    constexpr void emit(uint32_t dw) noexcept {
+        assert(size_dw < capacity_dw);
+        cpu_ptr[size_dw++] = dw;
+    }
+
+    constexpr void emit_sh_reg(uint32_t abs_reg, std::span<const uint32_t> vals) noexcept {
+        emit(pkt3(OP_SET_SH_REG, static_cast<uint32_t>(1u + vals.size())));
+        emit(abs_reg - SH_REG_BASE);
+        for (uint32_t v : vals) emit(v);
+    }
+
+    // Minimal shader -> shader barrier: CS_PARTIAL_FLUSH + GLV_INV|GLK_INV (ZERO GL2_WB|GL2_INV)
+    constexpr void emit_intra_chain_barrier() noexcept {
+        emit(pkt3(OP_EVENT_WRITE, 1u));
+        emit((EV_IDX_PARTIAL_FLUSH << 8) | EV_CS_PARTIAL_FLUSH);
+
+        emit(pkt3(OP_ACQUIRE_MEM, 7u));
+        emit(0u);           // reserved MEC
+        emit(0xFFFF'FFFFu); // COHER_SIZE_LO
+        emit(0x0000'00FFu); // COHER_SIZE_HI
+        emit(0u);           // COHER_BASE_LO
+        emit(0u);           // COHER_BASE_HI
+        emit(10u);          // POLL_INTERVAL
+        emit(ACQ_GCR_INTRA_SHADER);
+    }
+
+    // Hardware cross-queue wait (replaces hipStreamWaitEvent)
+    constexpr void emit_wait_mem32_ge(uint64_t addr_va, uint32_t ref_val,
+                                      uint32_t mask = 0xFFFF'FFFFu,
+                                      uint32_t poll_interval = 10u) noexcept {
+        emit(pkt3(OP_WAIT_REG_MEM, 6u, 0x00u));
+        emit(WAIT_MEM_SPACE_MEMORY | WAIT_FUNC_GE);
+        emit(static_cast<uint32_t>(addr_va) & ~3u);
+        emit(static_cast<uint32_t>(addr_va >> 32));
+        emit(ref_val);
+        emit(mask);
+        emit(poll_interval);
+    }
+
+    // Step/tap completion signal (replaces hipEventRecord & hipStreamSynchronize)
+    constexpr void emit_release_mem64(uint64_t fence_va, uint64_t fence_val,
+                                      bool flush_gl2 = true, bool send_irq = false,
+                                      uint32_t int_ctxid = 0u) noexcept {
+        const uint32_t gcr = flush_gl2 ? REL_GCR_STEP_EXIT : (REL_GCR_GLV_INV | REL_GCR_GL1_INV);
+        emit(pkt3(OP_RELEASE_MEM, 7u, 0x00u));
+        emit(gcr | (EV_IDX_EOP << 8) | EV_BOTTOM_OF_PIPE_TS);
+        emit(rel_w2(REL_DATA_64, send_irq ? REL_INT_IRQ_WC : REL_INT_WC_NO_IRQ, 1u));
+        emit(static_cast<uint32_t>(fence_va) & ~7u);
+        emit(static_cast<uint32_t>(fence_va >> 32));
+        emit(static_cast<uint32_t>(fence_val));
+        emit(static_cast<uint32_t>(fence_val >> 32));
+        emit(int_ctxid);
+    }
+
+    constexpr void emit_dispatch(const KernelDispatchDesc& k,
+                                 uint32_t gx, uint32_t gy, uint32_t gz,
+                                 uint32_t bx, uint32_t by, uint32_t bz,
+                                 std::span<const uint32_t> user_sgprs,
+                                 uint32_t* out_dim_patch_idx = nullptr) noexcept {
+        assert((k.entry_va & 0xFFull) == 0);
+        const uint64_t pgm = k.entry_va >> 8;
+        const uint32_t pgm_w[2]   = {static_cast<uint32_t>(pgm), static_cast<uint32_t>(pgm >> 32)};
+        const uint32_t rsrc12[2]  = {k.rsrc1, k.rsrc2};
+        const uint32_t rsrc3_w[1] = {k.rsrc3};
+        const uint32_t lim_w[1]   = {k.res_limits};
+        const uint32_t start_n[6] = {0u, 0u, 0u, bx, by, bz};
+
+        emit_sh_reg(REG_COMPUTE_PGM_LO, pgm_w);
+        emit_sh_reg(REG_COMPUTE_PGM_RSRC1, rsrc12);
+        emit_sh_reg(REG_COMPUTE_PGM_RSRC3, rsrc3_w);
+        emit_sh_reg(REG_COMPUTE_RES_LIMITS, lim_w);
+        emit_sh_reg(REG_COMPUTE_START_X, start_n);
+        if (!user_sgprs.empty()) {
+            emit_sh_reg(REG_COMPUTE_USER_DATA_0, user_sgprs);
+        }
+
+        const uint32_t di = DI_COMPUTE_SHADER_EN | DI_FORCE_START_AT_000 |
+                            DI_ORDER_UNORDERED | (k.wave32 ? DI_CS_W32_EN : 0u);
+        emit(pkt3(OP_DISPATCH_DIRECT, 4u));
+        if (out_dim_patch_idx) *out_dim_patch_idx = size_dw;
+        emit(gx);
+        emit(gy);
+        emit(gz);
+        emit(di);
+    }
+
+    // Pad IB to 8-DWORD (32B) alignment
+    constexpr void finalize() noexcept {
+        while (size_dw & 7u) emit(0xFFFF1000u);
+    }
+
+    constexpr void patch_u32(uint32_t dw_idx, uint32_t val) noexcept { cpu_ptr[dw_idx] = val; }
+};
+
+struct alignas(64) ComputeRing {
+    uint32_t*          ring_dw{nullptr};
+    uint32_t           ring_mask_dw{0};
+    volatile uint64_t* wptr_mem{nullptr};
+    volatile uint64_t* doorbell64{nullptr};
+    uint64_t           put_dw{0};
+
+    // Single 4-DWORD IB push + single step-exit RELEASE_MEM + single 64-bit doorbell write
+    void submit_ib_step(const StaticIB& ib, uint64_t fence_va, uint64_t fence_val,
+                        bool send_irq = false, uint32_t int_ctxid = 0u) noexcept {
+        auto push = [&](uint32_t w) noexcept {
+            ring_dw[put_dw++ & ring_mask_dw] = w;
+        };
+        push(pkt3(OP_INDIRECT_BUFFER, 3u, 0x00u));
+        push(static_cast<uint32_t>(ib.gpu_va) & ~3u);
+        push(static_cast<uint32_t>(ib.gpu_va >> 32));
+        push((ib.size_dw & IB_SIZE_MASK) | IB_VALID);
+
+        push(pkt3(OP_RELEASE_MEM, 7u, 0x00u));
+        push(REL_GCR_STEP_EXIT | (EV_IDX_EOP << 8) | EV_BOTTOM_OF_PIPE_TS);
+        push(rel_w2(REL_DATA_64, send_irq ? REL_INT_IRQ_WC : REL_INT_WC_NO_IRQ, 1u));
+        push(static_cast<uint32_t>(fence_va) & ~7u);
+        push(static_cast<uint32_t>(fence_va >> 32));
+        push(static_cast<uint32_t>(fence_val));
+        push(static_cast<uint32_t>(fence_val >> 32));
+        push(int_ctxid);
+
+        std::atomic_thread_fence(std::memory_order_release);
+        *wptr_mem   = put_dw;
+        *doorbell64 = put_dw;
+    }
+};
+
+} // namespace strata::kfd::pm4

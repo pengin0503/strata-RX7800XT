@@ -8,6 +8,26 @@
 
 ---
 
+### Session 11 Part 80 (2026-12-23) — S11P79 実機修正・Uniform `100.82 tok/s` 突破・690 tok Prefill `+6.7%`・`KLDQ-v4 MCKP-IQ3_S` ネイティブ GPU 対応
+
+> Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2 (`Display 15360 MiB`), fixed prompt (`Write a C++20 function that computes the dot product of two std::vector<float>.`), `--ctx 4096 --temp 0`, `SWAP = (0, 0)`.
+
+- **S11P77/S11P79 実機ビルド＆回帰修正:**
+  - コンパイルエラー修正（`glimmer_attention_gfx1101.hip`, `glimmer_lora_packed_gfx1101.hpp`, `glimmer_dflash2_gfx1101.hip` `kLog2E`, `glimmer_e2e_runner.cpp` `GlimmerVisionPipeline`, HIP TU `fp16.hpp` 衝突解消）＋S11P77 で巻き戻っていた DFlash-2 prefill tap commit バッファ 512 行復元＋`test_glimmer_suite.cpp:661` S11P64 仕様整合。
+  - **`STRATA_GLIMMER_SWA_FLASH2` 既定 ON 回帰修正（Lean 4 Thm 195）:** `grid=(8, ceil(M/16))` により `M=16` verify で 52/60 CU がアイドルになり `+4.8 ms/r`（690 tok 後 `+55 ms/r`）悪化していた。既定 `false`＋`M >= 128` ガードを追加し、Uniform default **`83.47 → 90.38 tok/s (+8.3%)`**、GSQ-RCO **`84.17 → 91.33 tok/s (+8.5%)`**、690 tok verify **`121.22 → 66.17 ms/r (1.83x)`** を回復。
+- **新規カーネル最適化（Lean 4 Thm 195–198, 計 215/215 PASS, `0 sorry`）:**
+  - **Uniform `IQ3_XXS` `100.82 tok/s` 突破:** `i8_fused_gu_silu` Gate/Up オーバーラップロード + `i8` single/pair & `Q4_K` drafter 先読み + **1024 スレッド＋レジスタ/LDS キャッシュ化 `post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel`**（`sub`/`res` グローバルリード各 2→1 回）により、`IQ3_I8_WMMA=1` 128 tok が **`97.58 → 100.82 tok/s`（3回計測: `100.05 / 100.82 / 100.77`, 中央値 `100.77 tok/s`, `verify 43.43 ms/r`, `draft 6.96`, `acc 5.08`）** に到達。
+  - **長文 Prefill (`690 tok`) 高速化:** `gemm_wmma_iq3xxs_pf64_kernel` / `fused_gu_silu_pf64_kernel` に 4-way グローバルロード先行発行を導入し、**`1,308.4 ms (527.36 tok/s) → 1,226.4 ms (562.61 tok/s)`（`+6.7%`, 16/16 トークン ID 完全一致）**。
+  - **GSQ-RCO 混合 `IQ3_XXS i8-WMMA` 開放:** 混合モデル内の 61 個の `IQ3_XXS` テンソルでも `IQ3_I8_WMMA=1` を有効化し、**`88.62 → 92.53 tok/s`（`verify 57.67 → 55.02 ms/r`, 24/24 トークン ID 完全一致）**。
+  - **`KLDQ-v4 MCKP-IQ3_S`（11.66 GiB, Eval KL ~0.0309）ネイティブ GPU 対応:** `embd_iq3s_batched_kernel`（GPU 常駐＋HIP Graph 対応）、`gsq_wmma_decode16<13/14>`（`Q5_K`/`Q6_K` FP16 WMMA）、`w_k`/`w_v` Tile-SOA repack、`try_lmhead_wmma_iq4xs` の `Q6_K(14)`/`Q5_K(13)` 開放により、`verify` **`325.85 → 52.79 ms/r`（6.2 倍速）**、**`67.36 tok/s`**（`acc 4.10`, `VRAM free 2,068 MiB`, 24/24 一致）、690 tok Prefill **`388.87 tok/s`**。
+- **棄却/学び（再試行しない）:**
+  - `ib32` の `#pragma unroll 1` 化: ソフトウェアパイプライニング消失で `i8` verify `45.10 → 58.80 ms/r`、GSQ-RCO `55.76 → 69.39 ms/r` 悪化（ロールバック済み）。
+  - `PF64 IQ3_XXS i8-WMMA` (`M>16`, opt-in `STRATA_GLIMMER_IQ3_I8_PF64=1` 残置): `SCR=0 B` でも `M=64` では `int→float`＋`db*dx` スケーリングが 4 倍（96 VALU/ib32）になり 690 tok `2,364 ms` vs FP16 `1,226 ms`（`M<=16` は INT8、`M>16` は FP16 が最適）。
+  - `z-lab/Muse-Glimmer-30B-DFlash2-Q4_K_M.gguf`（1.53 GiB）: `conv_proj`/`selector` が `Q4_K`＋`Q6_K` 混在のため既存 BF16+Q4_K ドラフターローダーでは `acc=1.00`（手元の `INT4-Q4_K` を継続）。
+- **ゲート:** Lean 4 **215/215 PASS** (`0 sorry`), `check_kernel_dedup.py` & `--check-env-hygiene` **0 violations**, `ci_hardware_free_all.py --quick` **12 PASS / 0 FAIL / 2 SKIPPED**, `glimmer_test_suite` **130/130 PASS**, `--self-test` **20/20 PASS**, `--verify-gpu-cpu` **8/8 PASS** (`cosine >= 0.99999993`), `SWAP = (0, 0)`.
+
+---
+
 ### Session 11 Part 8c (2026-12-22) — GSQ-RCO IQ3_XXS 混合10型 FP16 WMMA + X 共有ステージ最適化（verify 722 → 57 ms/r, 64 tok 1.37 → 61.05 tok/s）
 
 - **Full Report:** [docs/research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md](research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md)（Section 4）

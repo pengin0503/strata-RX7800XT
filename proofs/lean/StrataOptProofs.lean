@@ -4854,4 +4854,80 @@ theorem s11p25_wave5_to_11_cumulative_arms_and_211_theorems :
   dsimp only
   omega
 
+/--
+  195. SWA Flash2 CU Utilization Guard (`grid = (8, ceil(M/16))`):
+  At decode/verify `M = 16`, `grid` launches only `8` workgroups (`52` of `60`
+  RX 7800 XT CUs idle), whereas at prefill `M ≥ 128` (`ceil(M/16) ≥ 8`),
+  `8 * ceil(M/16) ≥ 64 ≥ 60` saturates all `60` CUs.
+-/
+theorem s11p80_swa_flash2_cu_utilization_guard (M : Nat) (hM : M ≥ 128) :
+    let cus := 60
+    let verify_wgs := 8 * ((16 + 15) / 16)
+    let prefill_wgs := 8 * ((M + 15) / 16)
+    verify_wgs = 8 ∧
+      verify_wgs < cus ∧
+      cus - verify_wgs = 52 ∧
+      prefill_wgs ≥ cus := by
+  dsimp only
+  omega
+
+/--
+  196. PF64 IQ3_XXS `i8-WMMA` LDS & Fragment Register Halving (`BM=64, BK=128`):
+  Replacing FP16 `s_X[64][136]` (`17,408 B`) + `half16_t` (`8 VGPR`) with INT8
+  `s_X[64][136]` (`8,704 B`) + `s_dx[4][64]` (`1,024 B`) + `iq3_i8x16_t`
+  (`4 VGPR`) cuts X staging LDS by `50%`, cuts fragment VGPRs by `50%`, and
+  fits `2` CTAs/CU within RDNA3's `65,536 B` LDS even with `16,384 B` signed
+  grid LUT (`2 * (8704 + 1024 + 16384) = 52,224 ≤ 65,536`).
+-/
+theorem s11p80_iq3_i8_pf64_lds_and_frag_halving :
+    let fp16_sx_bytes := 64 * 136 * 2
+    let i8_sx_bytes := 64 * 136 * 1
+    let i8_sdx_bytes := 4 * 64 * 4
+    let i8_grid_bytes := 4096 * 4
+    let i8_total_lds := i8_sx_bytes + i8_sdx_bytes + i8_grid_bytes
+    let fp16_frag_vgprs := 8
+    let i8_frag_vgprs := 4
+    let rdna3_cu_lds := 65536
+    fp16_sx_bytes = 2 * i8_sx_bytes ∧
+      fp16_frag_vgprs = 2 * i8_frag_vgprs ∧
+      i8_total_lds = 26112 ∧
+      2 * i8_total_lds ≤ rdna3_cu_lds := by
+  dsimp only
+  omega
+
+/--
+  197. `glimmer_wmma_iq3xxs_i8_kernel` Unroll-Controlled VGPR Occupancy Bound:
+  Reducing per-thread VGPRs from `241` (`1` CTA/CU = `4` waves/CU on 128-thread
+  WG) to `≤ 128` doubles occupancy to `2` CTAs/CU (`8` waves/CU) while staying
+  within RDNA3's `256` VGPR/SIMD budget per 2 concurrent waves (`2 * 128 ≤ 256`).
+-/
+theorem s11p80_iq3_i8_unroll_vgpr_occupancy_bound (vgprs : Nat) (h : vgprs ≤ 128) :
+    let waves_per_cta := 4
+    let old_ctas_per_cu := 1
+    let new_ctas_per_cu := 2
+    let simd_vgpr_budget := 256
+    new_ctas_per_cu * waves_per_cta = 2 * (old_ctas_per_cu * waves_per_cta) ∧
+      2 * vgprs ≤ simd_vgpr_budget := by
+  dsimp only
+  omega
+
+/--
+  198. GSQ-RCO GPU BF16 Embedding + HIP Graph Display VRAM Fit:
+  `9,465 MiB` (GSQ weights) + `2,565 MiB` (BF16 `token_embd`) + `1,825 MiB`
+  (DFlash-2) + `131 MiB` (4K KV) = `13,986 MiB ≤ 15,360 MiB` (Display safe cap),
+  leaving `1,374 MiB` headroom for HIP Graph verify/draft execution.
+-/
+theorem s11p80_gsq_rco_gpu_embd_hip_graph_vram_fit :
+    let weights_mib := 9465
+    let embd_bf16_mib := 2565
+    let df2_mib := 1825
+    let kv_4k_mib := 131
+    let display_cap_mib := 15360
+    let total_mib := weights_mib + embd_bf16_mib + df2_mib + kv_4k_mib
+    total_mib = 13986 ∧
+      total_mib ≤ display_cap_mib ∧
+      display_cap_mib - total_mib = 1374 := by
+  dsimp only
+  omega
+
 end StrataOptProofs

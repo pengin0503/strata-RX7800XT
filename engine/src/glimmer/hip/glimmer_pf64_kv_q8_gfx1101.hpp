@@ -31,7 +31,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#ifdef STRATA_ENABLE_HIP
+#include "strata/quant/fp16.hpp"
+#else
 #include "../glimmer_quant_dequant.hpp"
+#endif
 
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
@@ -236,13 +240,22 @@ class GlimmerKvAutoGrowGuard {
 };
 
 // --- Pure C++ FP16 <-> FP32 helpers for host tests & parity -----------------
-// Wave s11p67: delegate host FP16 helpers to glimmer_quant_dequant.hpp (also fixes finite overflow -> NaN bug).
+// Wave s11p67: delegate host FP16 helpers to glimmer_quant_dequant.hpp (or SSOT fp16.hpp in HIP TUs).
 inline float fp16_bits_to_f32(uint16_t h) {
+#ifdef STRATA_ENABLE_HIP
+  const float v = strata::quant::fp16_to_fp32(h);
+  return std::isfinite(v) ? v : 0.0f;
+#else
   return strata::glimmer::quant::fp16_to_fp32_safe(h);
+#endif
 }
 
 inline uint16_t f32_to_fp16_bits(float f) {
+#ifdef STRATA_ENABLE_HIP
+  return strata::quant::fp32_to_fp16(std::isfinite(f) ? f : 0.0f);
+#else
   return strata::glimmer::quant::fp32_to_fp16_safe(f);
+#endif
 }
 
 // Host reference fused Q8_0 K+V GEMM (reads X once across K and V)

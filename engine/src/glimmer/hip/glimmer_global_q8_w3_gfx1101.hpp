@@ -40,7 +40,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#ifdef STRATA_ENABLE_HIP
+#include "strata/quant/fp16.hpp"
+#else
 #include "../glimmer_quant_dequant.hpp"
+#endif
 
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
@@ -315,13 +319,22 @@ struct GlimmerCtxOverlapPlan {
 #endif
 };
 
-// --- Portable FP16 Helpers (Wave s11p67: delegated to glimmer_quant_dequant.hpp) ---
+// --- Portable FP16 Helpers (Wave s11p67: delegated to glimmer_quant_dequant.hpp / SSOT fp16.hpp) ---
 inline float fp16_bits_to_f32(uint16_t h) {
+#ifdef STRATA_ENABLE_HIP
+  const float v = strata::quant::fp16_to_fp32(h);
+  return std::isfinite(v) ? v : 0.0f;
+#else
   return strata::glimmer::quant::fp16_to_fp32_safe(h);
+#endif
 }
 
 inline uint16_t f32_to_fp16_bits(float f) {
+#ifdef STRATA_ENABLE_HIP
+  return strata::quant::fp32_to_fp16(std::isfinite(f) ? f : 0.0f);
+#else
   return strata::glimmer::quant::fp32_to_fp16_safe(f);
+#endif
 }
 
 // --- Host Q8_0 Pack / Reference / Split-K Parity Simulation -----------------

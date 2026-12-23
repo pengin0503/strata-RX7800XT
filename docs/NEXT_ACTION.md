@@ -1,5 +1,26 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## Session 11 Part 80 Update (2026-12-23 — S11P79 修正・Uniform `100.82 tok/s` 突破・690 tok Prefill `562.6 tok/s`・`KLDQ-v4 MCKP-IQ3_S` GPU 対応)
+
+> Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2 (`Display 15360 MiB`), fixed prompt (`Write a C++20 function that computes the dot product of two std::vector<float>.`), `--ctx 4096 --temp 0`, `SWAP = (0, 0)`.
+
+- **3モデル実測サマリ（すべて `SWAP = (0, 0)`）:**
+  - **Uniform `IQ3_XXS`（主軸・最速）:** `IQ3_I8_WMMA=1` 128 tok **`100.82 tok/s`**（3回中央値 **`100.77 tok/s`**, `verify 43.43 ms/r`, `draft 6.96`, `acc 5.08`, `VRAM free 3,252 MiB`）、690 tok Prefill **`562.61 tok/s`**（`1,226.4 ms`, `+6.7%`）。
+  - **`KLDQ-v4 MCKP-IQ3_S`（11.66 GiB, Eval KL ~0.0309 誤差半減）:** `STRATA_GLIMMER_GSQ_RCO_MIXED=1 STRATA_GLIMMER_IQ3_I8_WMMA=1` 128 tok **`67.36 tok/s`**（`verify 52.79 ms/r`, `draft 8.02`, `acc 4.10`, `VRAM free 2,068 MiB`）、690 tok Prefill **`388.87 tok/s`**（`1,774.4 ms`, 690 tok 後 `acc 5.00`）。
+  - **GSQ-RCO `IQ3_XXS`（10型混合）:** `MIXED=1 IQ3_I8_WMMA=1 EMBD_CPU=1` 128 tok **`92.53 tok/s`**（`verify 55.02 ms/r`, `draft 7.36`, `acc 5.77`, `VRAM free 4,534 MiB`）。
+- **実施した修正・最適化:**
+  1. S11P77/S11P79 のコンパイルエラー 4 ファイル修正＋DFlash-2 prefill tap commit バッファ 512 行復元＋`test_glimmer_suite.cpp:661` S11P64 仕様整合。
+  2. `STRATA_GLIMMER_SWA_FLASH2` 既定 `false`＋`M >= 128` ガード（Lean 4 Thm 195）で verify +4.8 ms/r・長文 +55 ms/r 回帰を解消。
+  3. 1024 スレッド＋レジスタ/LDS キャッシュ化 `post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel`＋`i8_fused_gu_silu` Gate/Up オーバーラップロード＋`i8`/`Q4_K` 先読みで Uniform **100+ tok/s 突破**。
+  4. FP16 `PF64` 4-way グローバルロード先行発行で 690 tok Prefill **527 → 562.6 tok/s (+6.7%)**。
+  5. `embd_iq3s_batched_kernel`＋`Q5_K`/`Q6_K` FP16 WMMA＋`w_k`/`w_v` Tile-SOA repack＋`Q6_K` WMMA `lm_head` 開放で `KLDQ-v4 MCKP-IQ3_S` を完全 GPU 常駐・HIP Graph 対応。
+- **ゲート:** Lean 4 **215/215 PASS** (`0 sorry`), `check_kernel_dedup.py` & `--check-env-hygiene` **0 violations**, `ci_hardware_free_all.py --quick` **12 PASS / 0 FAIL / 2 SKIPPED**, `glimmer_test_suite` **130/130 PASS**, `--self-test` **20/20 PASS**, `--verify-gpu-cpu` **8/8 PASS**, `SWAP = (0, 0)`.
+- **Next:**
+  1. `KLDQ-v4 MCKP-IQ3_S` の `IQ3_S` 101 テンソル向け Tile-SOA 16-row repack＋INT8 WMMA 化（`verify 52.79 → ~45 ms/r`, 品質最高＋速度 100 tok/s 級の両立）。
+  2. 690 tok〜256K 長文向け GQA-16 共有 K/V Attention カーネル改善（690 tok verify `+17 ms/r` 増と prefill Attention `173.6 ms` の削減）。
+  3. Uniform `IQ3_I8_WMMA=1` および `KLDQ-v4 MCKP-IQ3_S` の公式 KLD / Needle 3/3 品質ゲート実施と `IQ3_I8_WMMA` 既定 ON 昇格判断。
+  4. `z-lab` 等の `Q4_K` `conv_proj` / `Q6_K` 混在 DFlash-2 ドラフター向けローダー対応（-300 MiB VRAM 節約）。
+
 ## Session 11 Part 8c Update (2026-12-22 — GSQ-RCO IQ3_XXS 混合10型 WMMA + X LDS ステージ最適化)
 
 > Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2, fixed prompt, `--ctx 4096 --temp 0`, `SWAP = (0, 0)`.

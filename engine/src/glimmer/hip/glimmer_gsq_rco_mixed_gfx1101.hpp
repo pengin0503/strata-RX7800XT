@@ -1249,6 +1249,69 @@ __device__ __forceinline__ void gsq_wmma_decode16<21>(
   out = u.h;
 }
 
+// Q5_K (type 13, 176 B / 256 elems): d(2) + dmin(2) + scales(12) + qh(32) + qs(128)
+template <>
+__device__ __forceinline__ void gsq_wmma_decode16<13>(
+    const uint8_t* __restrict__ blk, int k_half, gsq_wmma_h16& out,
+    const uint8_t*, const uint8_t*, const _Float16*) noexcept {
+  const float d = gsq_fp16_to_f32(gsq_read_le_u16(blk));
+  const float dmin = gsq_fp16_to_f32(gsq_read_le_u16(blk + 2));
+  const uint8_t* sc_ptr = blk + 4;
+  const uint8_t* qh = blk + 16;
+  const uint8_t* qs = blk + 48;
+  const int j64 = k_half >> 6;         // 0..3 (each j64 covers 64 elems)
+  const int sub32 = (k_half >> 5) & 1; // 0 = low nibbles, 1 = high nibbles
+  const int off16 = k_half & 16;       // 0 or 16 within 32-elem sub-block
+  const int is = 2 * j64 + sub32;
+  uint8_t sc = 0, m = 0;
+  if (is < 4) {
+    sc = sc_ptr[is] & 63U;
+    m = sc_ptr[is + 4] & 63U;
+  } else {
+    sc = (sc_ptr[is + 4] & 0x0FU) | ((sc_ptr[is - 4] >> 6) << 4);
+    m = (sc_ptr[is + 4] >> 4) | ((sc_ptr[is] >> 6) << 4);
+  }
+  const float ds = d * static_cast<float>(sc);
+  const float dm = dmin * static_cast<float>(m);
+  const uint8_t hm_bit = static_cast<uint8_t>(1U << is);
+  const uint8_t* q_ptr = qs + j64 * 32 + off16;
+  const uint8_t* h_ptr = qh + off16;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const uint32_t ql = sub32 ? (static_cast<uint32_t>(q_ptr[i]) >> 4)
+                              : (static_cast<uint32_t>(q_ptr[i]) & 0x0FU);
+    const uint32_t q5 = ql | ((h_ptr[i] & hm_bit) ? 16U : 0U);
+    out[i] = static_cast<_Float16>(fmaf(ds, static_cast<float>(q5), -dm));
+  }
+}
+
+// Q6_K (type 14, 210 B / 256 elems): ql(128) + qh(64) + scales(16) + d(2)
+template <>
+__device__ __forceinline__ void gsq_wmma_decode16<14>(
+    const uint8_t* __restrict__ blk, int k_half, gsq_wmma_h16& out,
+    const uint8_t*, const uint8_t*, const _Float16*) noexcept {
+  const uint8_t* ql = blk;
+  const uint8_t* qh = blk + 128;
+  const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192);
+  const float d = gsq_fp16_to_f32(gsq_read_le_u16(blk + 208));
+  const int n128 = k_half >> 7;         // 0 or 1
+  const int local128 = k_half & 127;    // 0,16,32,48,64,80,96,112
+  const int q_grp = local128 >> 5;      // 0..3 (which 32-elem quadrant of 128)
+  const int off16 = local128 & 16;      // 0 or 16
+  const int sc_idx = n128 * 8 + (local128 >> 4);
+  const float ds = d * static_cast<float>(scales[sc_idx]);
+  const uint8_t* ql_p = ql + n128 * 64 + ((q_grp & 1) ? 32 : 0) + off16;
+  const uint8_t* qh_p = qh + n128 * 32 + off16;
+  const int ql_shift = (q_grp >= 2) ? 4 : 0;
+  const int qh_shift = 2 * q_grp;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const int q6 = static_cast<int>(((ql_p[i] >> ql_shift) & 0x0FU) |
+                                    (((qh_p[i] >> qh_shift) & 0x03U) << 4)) - 32;
+    out[i] = static_cast<_Float16>(ds * static_cast<float>(q6));
+  }
+}
+
 
 // --- Thin 1D GEMV and 2D-Grid M-Batched GEMM Wave32 Wrappers (Zero LDS, Zero Static Scratch) ---
 #define GSQ_DEFINE_WAVE32_GEMV_GEMM_WRAPPERS(TAG)                               \
@@ -1697,6 +1760,8 @@ inline bool launch_gsq_rco_gemm_f16_wave32(
     case mckp::GgmlType::kIQ1_M:   GSQ_LAUNCH_WMMA(29, 56);  break;
     case mckp::GgmlType::kIQ4_XS:  GSQ_LAUNCH_WMMA(23, 136); break;
     case mckp::GgmlType::kQ3_K:    GSQ_LAUNCH_WMMA(11, 110); break;
+    case mckp::GgmlType::kQ5_K:    GSQ_LAUNCH_WMMA(13, 176); break;
+    case mckp::GgmlType::kQ6_K:    GSQ_LAUNCH_WMMA(14, 210); break;
     case mckp::GgmlType::kIQ3_S:   GSQ_LAUNCH_WMMA(21, 110); break;
     default:
       return false;

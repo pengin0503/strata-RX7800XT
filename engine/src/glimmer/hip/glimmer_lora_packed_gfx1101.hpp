@@ -237,7 +237,7 @@ struct GlimmerPackedLaunchPlan {
   plan.streamk_plan = ::strata::gfx1101::ext_wave3::plan_streamk_60cu_v2(
       total_out_tiles, static_cast<uint32_t>(std::max(num_ktiles, 1)));
 #if defined(__HIPCC__) && defined(__gfx1101__)
-  static_assert(::strata::gfx1101::ext_wave3::hipblaslt_wave32_arch_ok(1101U, 32U),
+  static_assert(::strata::gfx1101::ext_wave3::hipblaslt_wave32_arch_ok(32U, true),
                 "gfx1101 packed LoRA requires Wave32 hipBLASLt architecture match");
 #endif
   return plan;

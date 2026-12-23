@@ -945,8 +945,9 @@ void glimmer_flashdecode_lse_combine_gate(
   float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
   if (sink_logits != nullptr && any_valid && denom > 0.0f) {
     const float lse_final = lse_max + logf(denom);
-    const float sink_scale = strata::gfx1101::ext_kernels::fold_attention_sink_log2(
-        lse_final * 1.4426950408889634f, sink_logits[qh]);
+    const auto sink_st = strata::gfx1101::ext_kernels::fold_attention_sink_log2(
+        lse_final * 1.4426950408889634f, 1.0f, sink_logits[qh]);
+    const float sink_scale = (sink_st.row_sum > 0.0f) ? (sink_st.acc_scale / sink_st.row_sum) : 1.0f;
     inv_d *= sink_scale;
   }
   const __half* gp = gate_in + static_cast<size_t>(qh) * HEAD_DIM;
@@ -1341,8 +1342,9 @@ void glimmer_cascade_lse_combine_gfx1101(
   }
 
   if (sink_logits != nullptr && isfinite(out_lse)) {
-    const float sink_scale = strata::gfx1101::ext_kernels::fold_attention_sink_log2(
-        out_lse * 1.4426950408889634f, sink_logits[qh]);
+    const auto sink_st = strata::gfx1101::ext_kernels::fold_attention_sink_log2(
+        out_lse * 1.4426950408889634f, 1.0f, sink_logits[qh]);
+    const float sink_scale = (sink_st.row_sum > 0.0f) ? (sink_st.acc_scale / sink_st.row_sum) : 1.0f;
     wp *= sink_scale;
     ws *= sink_scale;
   }
@@ -1418,11 +1420,12 @@ void glimmer_tree_verify_mask_attn_gfx1101(
   // Stage A: Committed KV prefix (optionally bounded by SWA window)
   if (committed_len > 0 && k_committed_fp16 != nullptr && v_committed_fp16 != nullptr) {
     const auto kv_bounds = strata::gfx1101::ext_kernels::compute_reverse_causal_bounds(
-        /*q_block_start=*/committed_len, /*q_block_len=*/1,
-        /*seqlen_q=*/committed_len + 1, /*seqlen_k=*/committed_len,
-        /*window_left=*/(swa_window > 0) ? swa_window : -1, /*window_right=*/0);
-    const int t_start = (kv_bounds.n_begin > 0) ? kv_bounds.n_begin : 0;
-    const int t_limit = (kv_bounds.n_end < committed_len) ? kv_bounds.n_end : committed_len;
+        /*m_block=*/committed_len, /*k_block_m=*/1, /*k_block_n=*/1,
+        /*sq=*/committed_len + 1, /*sk=*/committed_len,
+        /*window_left=*/(swa_window > 0) ? swa_window : -1, /*window_right=*/0,
+        /*is_local=*/(swa_window > 0));
+    const int t_start = (kv_bounds.n_block_min > 0) ? kv_bounds.n_block_min : 0;
+    const int t_limit = (kv_bounds.n_block_max < committed_len) ? kv_bounds.n_block_max : committed_len;
     for (int t = t_start; t < t_limit; ++t) {
       const size_t kv_off =
           (static_cast<size_t>(t) * NUM_KV_HEADS + static_cast<size_t>(kvh)) * HEAD_DIM;
@@ -1527,9 +1530,10 @@ attention_mall_swizzle_tile_gfx1101(
     int total_mblocks, int num_n_blocks, bool kv_stationary, int max_splits = 64) noexcept {
   if (total_mblocks <= 0 || num_n_blocks <= 4 || max_splits <= 1) return 1;
   if (kv_stationary) {
-    return static_cast<int>(strata::gfx1101::ext_kernels::fa3_num_splits_gfx1101(
-        static_cast<uint32_t>(total_mblocks), static_cast<uint32_t>(num_n_blocks),
-        static_cast<uint32_t>(max_splits)));
+    const uint64_t kv_head_bytes =
+        static_cast<uint64_t>(num_n_blocks) * 64ULL * static_cast<uint64_t>(HEAD_DIM) * 2ULL;
+    return strata::gfx1101::ext_kernels::fa3_num_splits_gfx1101(
+        total_mblocks, num_n_blocks, kv_head_bytes, /*is_causal_or_local=*/false, max_splits);
   }
   const int num_cus = 240;  // 240 Wave32 slots
   if (total_mblocks >= (num_cus * 4) / 5) return 1;

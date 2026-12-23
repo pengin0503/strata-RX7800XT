@@ -208,6 +208,23 @@ void launch_embd_q6k_batched(
     float eps,
     hipStream_t stream);
 
+// Wave s11p80: Batched & single GPU-resident IQ3_S (qtype == 21U) token_embd (KLDQ-v4 MCKP-IQ3_S).
+void launch_embd_iq3s_batched(
+    const uint8_t* d_tok_embd_iq3s,
+    const int32_t* d_tokens,
+    float* d_out_f32,
+    int M, int H,
+    int apply_embd_norm,
+    float eps,
+    hipStream_t stream);
+
+void launch_embd_iq3s_single(
+    const uint8_t* d_tok_embd_iq3s,
+    int32_t token_id,
+    float* d_out_f32,
+    int H,
+    hipStream_t stream);
+
 // Wave s11p63: Batched GPU-resident Q8_0 (qtype == 8U) token_embd + optional weightless RMSNorm.
 void launch_embd_q8_0_batched(
     const uint8_t* d_tok_embd_q8_0,

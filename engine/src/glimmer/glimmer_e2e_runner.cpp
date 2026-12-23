@@ -646,7 +646,8 @@ class GlimmerE2EGpuRunner {
     }
     const bool tok_embd_gpu_ok =
         (qtype_tok_embd_ == 8U || qtype_tok_embd_ == 12U ||
-         qtype_tok_embd_ == 14U || qtype_tok_embd_ == 30U);
+         qtype_tok_embd_ == 14U || qtype_tok_embd_ == 21U ||
+         qtype_tok_embd_ == 30U);
     if (!embd_cpu_resident_ && !tok_embd_gpu_ok) {
       return fail("unsupported GPU token_embd.weight qtype=" + std::to_string(qtype_tok_embd_));
     }
@@ -826,7 +827,8 @@ class GlimmerE2EGpuRunner {
     // including GSQ-RCO mixed 10-type models (all mixed kernels are capture-safe; KV grow hoisted).
     use_hip_graph_ = graph_env_on && !embd_cpu_resident_ &&
                      (qtype_tok_embd_ == 8U || qtype_tok_embd_ == 12U ||
-                      qtype_tok_embd_ == 14U || qtype_tok_embd_ == 30U);
+                      qtype_tok_embd_ == 14U || qtype_tok_embd_ == 21U ||
+                      qtype_tok_embd_ == 30U);
     use_df2_draft_graph_ = graph_env_on && !embd_cpu_resident_;
     const char* overlap_ctx_env = std::getenv("STRATA_GLIMMER_OVERLAP_CTX");
     use_overlap_ctx_ = (overlap_ctx_env == nullptr || overlap_ctx_env[0] != '0');
@@ -1855,13 +1857,12 @@ class GlimmerE2EGpuRunner {
     const size_t M = static_cast<size_t>(df2_.block_size);  // 16
     const size_t H = cfg_.hidden_size;
     const size_t I = cfg_.intermediate_size;
-    const size_t V = cfg_.vocab_size;
     auto af = [](auto*& p, size_t n) -> bool { return hipMalloc(&p, n * sizeof(*p)) == hipSuccess; };
     if (!af(df2_.d_toks, M) || !af(df2_.d_h, M * H) || !af(df2_.d_norm, M * H) ||
         !af(df2_.d_norm_f16, M * H) || !af(df2_.d_dyn, M * 1664ULL) || !af(df2_.d_conv_f16, M * H) ||
-        !af(df2_.d_q, M * 4096ULL) || !af(df2_.d_k, 320ULL * 1024ULL) || !af(df2_.d_v, 320ULL * 1024ULL) ||
+        !af(df2_.d_q, M * 4096ULL) || !af(df2_.d_k, 512ULL * 1024ULL) || !af(df2_.d_v, 512ULL * 1024ULL) ||
         !af(df2_.d_attn_f16, M * 4096ULL) || !af(df2_.d_proj, M * H) || !af(df2_.d_ffn_f16, M * I) ||
-        !af(df2_.d_g_f32, 64ULL * H) || !af(df2_.d_g_f16, 64ULL * H) ||
+        !af(df2_.d_g_f32, 512ULL * H) || !af(df2_.d_g_f16, 512ULL * H) ||
         !af(df2_.d_sel_gate, (M - 1ULL) * 256ULL) ||
         !af(df2_.d_part_v, (M - 1ULL) * 64ULL * 16ULL) || !af(df2_.d_part_i, (M - 1ULL) * 64ULL * 16ULL) ||
         !af(df2_.d_top16_v, (M - 1ULL) * 16ULL) || !af(df2_.d_top16_i, (M - 1ULL) * 16ULL)) {
@@ -1928,10 +1929,11 @@ class GlimmerE2EGpuRunner {
 
     const int H = static_cast<int>(cfg_.hidden_size);
     const int Q = static_cast<int>(cfg_.num_q_heads * cfg_.head_dim);
+    const int KV = static_cast<int>(cfg_.num_kv_heads * cfg_.head_dim);
     const int I = static_cast<int>(cfg_.intermediate_size);
     const int V = static_cast<int>(cfg_.vocab_size);
 
-    // Wave s11p58: per-tensor Tile16 repack gate (only IQ3_XXS=18 and Q4_K=12 repack; others pass through).
+    // Wave s11p58 + s11p80: per-tensor Tile16 repack gate (IQ3_XXS=18 and Q4_K=12, incl. K/V for KLDQ-v4).
     auto repack_by_qtype = [&](const uint8_t* w, uint32_t qt, int N, int K) {
       if (qt == 18U) {
         repack_iq3(w, N, K);
@@ -1942,6 +1944,8 @@ class GlimmerE2EGpuRunner {
     for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
       const auto& lw = layers_[l];
       repack_by_qtype(lw.w_q, lw.qtype_q, Q, H);
+      repack_by_qtype(lw.w_k, lw.qtype_k, KV, H);
+      repack_by_qtype(lw.w_v, lw.qtype_v, KV, H);
       repack_by_qtype(lw.w_gate, lw.qtype_gate, Q, H);
       repack_by_qtype(lw.w_o, lw.qtype_o, H, Q);
       repack_by_qtype(lw.w_ffn_gate, lw.qtype_ffn_gate, I, H);
@@ -2278,19 +2282,28 @@ class GlimmerE2EGpuRunner {
       return e != nullptr && e[0] == '1';
     }();
     static const bool s_diag_enabled = (std::getenv("STRATA_GLIMMER_DIAG") != nullptr);
+    static const bool s_iq3_i8_pf64_env = []() {
+      const char* e = std::getenv("STRATA_GLIMMER_IQ3_I8_PF64");
+      return e != nullptr && e[0] == '1';
+    }();
+    const bool i8_bufs_ok = (d_bq8_i8_ != nullptr && d_bq8_scale_ != nullptr &&
+                             d_bffn_q8_i8_ != nullptr && d_bffn_q8_scale_ != nullptr);
     const bool use_sudot4_m16 = is_uniform_iq3xxs_q4k_ && (M <= 16) && s_sudot4_m16_env;
     const auto iq3_i8_policy = strata::glimmer::guard::resolve_iq3_i8_wmma_policy(
         iq3_i8_wmma_mode_,
         strata::glimmer::guard::Iq3I8WmmaRuntimeContext{
             repacked16_,
             use_sudot4_m16,
-            (d_bq8_i8_ != nullptr && d_bq8_scale_ != nullptr &&
-             d_bffn_q8_i8_ != nullptr && d_bffn_q8_scale_ != nullptr),
+            i8_bufs_ok,
             (logits_all || !compute_last_logit),
             M,
         },
         strata::glimmer::guard::kDefaultEnableIq3I8Wmma);
-    const bool use_iq3_i8 = is_uniform_iq3xxs_q4k_ && iq3_i8_policy.active;
+    const bool use_iq3_i8_pf64 = s_iq3_i8_pf64_env && use_iq3_i8_wmma_ && repacked16_ &&
+                                 i8_bufs_ok && !use_sudot4_m16 && (M > 16) && is_uniform_iq3xxs_q4k_;
+    const bool use_iq3_i8 = (is_uniform_iq3xxs_q4k_ && iq3_i8_policy.active) || use_iq3_i8_pf64;
+    const bool use_iq3_i8_mixed = (!is_uniform_iq3xxs_q4k_) && iq3_i8_policy.active &&
+                                  repacked16_ && i8_bufs_ok && (M <= 16);
     const bool need_f32_norm = has_loras || !is_uniform_iq3xxs_q4k_;
 
     const uint32_t l_end = (layer_end < 0)
@@ -2317,9 +2330,9 @@ class GlimmerE2EGpuRunner {
       }();
 
       if (l == 0) {
-        if (use_iq3_i8) {
+        if (use_iq3_i8 || use_iq3_i8_mixed) {
           df2_hip::launch_rmsnorm_batched_f16_i8(
-              d_bx_, lw.attn_norm, has_loras ? d_bnorm_ : nullptr,
+              d_bx_, lw.attn_norm, need_f32_norm ? d_bnorm_ : nullptr,
               d_bnorm_f16_, d_bq8_i8_, d_bq8_scale_,
               M, H, GlimmerConfig::kPreNormEps, stream_);
         } else {
@@ -2348,7 +2361,7 @@ class GlimmerE2EGpuRunner {
         df2_hip::launch_gemm_sudot4_iq3xxs_m16(lw.w_gate, d_bxq8_, d_bgate_, M, Q, H, stream_);
       } else {
         if (lw.can_fuse_qg()) {
-          if (use_iq3_i8) {
+          if (use_iq3_i8 || use_iq3_i8_mixed) {
             df2_hip::launch_gemm_wmma_iq3xxs_i8_pair(
                 lw.w_q, lw.w_gate, d_bq8_i8_, d_bq8_scale_,
                 d_bq_, d_bgate_, M, Q, H, stream_);
@@ -2356,8 +2369,16 @@ class GlimmerE2EGpuRunner {
             df2_hip::launch_gemm_wmma_iq3xxs_pair(lw.w_q, lw.w_gate, d_bnorm_f16_, d_bq_, d_bgate_, M, Q, H, stream_, repacked16_);
           }
         } else {
-          dispatch_proj_batched_by_qtype(lw.w_q, lw.qtype_q, d_bnorm_f16_, d_bnorm_, d_bq_, M, Q, H);
-          dispatch_proj_batched_by_qtype(lw.w_gate, lw.qtype_gate, d_bnorm_f16_, d_bnorm_, d_bgate_, M, Q, H);
+          if (use_iq3_i8_mixed && lw.qtype_q == 18U) {
+            df2_hip::launch_gemm_wmma_iq3xxs_i8(lw.w_q, d_bq8_i8_, d_bq8_scale_, d_bq_, M, Q, H, stream_);
+          } else {
+            dispatch_proj_batched_by_qtype(lw.w_q, lw.qtype_q, d_bnorm_f16_, d_bnorm_, d_bq_, M, Q, H);
+          }
+          if (use_iq3_i8_mixed && lw.qtype_gate == 18U) {
+            df2_hip::launch_gemm_wmma_iq3xxs_i8(lw.w_gate, d_bq8_i8_, d_bq8_scale_, d_bgate_, M, Q, H, stream_);
+          } else {
+            dispatch_proj_batched_by_qtype(lw.w_gate, lw.qtype_gate, d_bnorm_f16_, d_bnorm_, d_bgate_, M, Q, H);
+          }
         }
         if (lw.can_fuse_kv()) {
           if (use_kv_part) {
@@ -2542,7 +2563,7 @@ class GlimmerE2EGpuRunner {
         }
       }
 
-      if (use_iq3_i8) {
+      if (use_iq3_i8 || (use_iq3_i8_mixed && lw.qtype_o == 18U)) {
         if (!attn_emitted_i8) {
           df2_hip::launch_quantize_f16_to_i8_packed(
               d_battn_f16_, d_bq8_i8_, d_bq8_scale_, M, Q, stream_);
@@ -2560,10 +2581,10 @@ class GlimmerE2EGpuRunner {
       }
       if (has_loras) apply_loras_batched(l, 4, d_battn_f32_, d_bproj_, M, Q, H);
 
-      if (use_iq3_i8 && !has_ffn_gu_lora) {
+      if ((use_iq3_i8 && !has_ffn_gu_lora) || use_iq3_i8_mixed) {
         df2_hip::launch_post_norm_res_next_norm_batched_f16_i8(
             d_bx_, d_bproj_, lw.post_attn_norm, lw.ffn_norm,
-            has_loras ? d_bnorm_ : nullptr, nullptr,
+            need_f32_norm ? d_bnorm_ : nullptr, use_iq3_i8_mixed ? d_bnorm_f16_ : nullptr,
             d_bq8_i8_, d_bq8_scale_,
             M, H, GlimmerConfig::kPostNormEps, GlimmerConfig::kPreNormEps, stream_);
       } else {
@@ -2584,10 +2605,18 @@ class GlimmerE2EGpuRunner {
           df2_hip::launch_gemm_wmma_iq3xxs_pair(
               lw.w_ffn_gate, lw.w_ffn_up, d_bnorm_f16_, d_bffn_gate_, d_bffn_up_, M, I, H, stream_, repacked16_);
         } else {
-          dispatch_proj_batched_by_qtype(lw.w_ffn_gate, lw.qtype_ffn_gate, d_bnorm_f16_, d_bnorm_,
-                                         d_bffn_gate_, M, I, H);
-          dispatch_proj_batched_by_qtype(lw.w_ffn_up, lw.qtype_ffn_up, d_bnorm_f16_, d_bnorm_,
-                                         d_bffn_up_, M, I, H);
+          if (use_iq3_i8_mixed && lw.qtype_ffn_gate == 18U) {
+            df2_hip::launch_gemm_wmma_iq3xxs_i8(lw.w_ffn_gate, d_bq8_i8_, d_bq8_scale_, d_bffn_gate_, M, I, H, stream_);
+          } else {
+            dispatch_proj_batched_by_qtype(lw.w_ffn_gate, lw.qtype_ffn_gate, d_bnorm_f16_, d_bnorm_,
+                                           d_bffn_gate_, M, I, H);
+          }
+          if (use_iq3_i8_mixed && lw.qtype_ffn_up == 18U) {
+            df2_hip::launch_gemm_wmma_iq3xxs_i8(lw.w_ffn_up, d_bq8_i8_, d_bq8_scale_, d_bffn_up_, M, I, H, stream_);
+          } else {
+            dispatch_proj_batched_by_qtype(lw.w_ffn_up, lw.qtype_ffn_up, d_bnorm_f16_, d_bnorm_,
+                                           d_bffn_up_, M, I, H);
+          }
         }
         bool ffn_gu_packed_done = false;
         if (use_lora_packed_ && d_blora_tmp_ != nullptr) {
@@ -2611,11 +2640,15 @@ class GlimmerE2EGpuRunner {
         }
         df2_hip::launch_silu_mul_batched_f16(d_bffn_gate_, d_bffn_up_, d_bffn_gate_, d_bffn_f16_, M * I, stream_);
       } else {
-        if (use_iq3_i8) {
+        if (use_iq3_i8 || use_iq3_i8_mixed) {
+          const bool need_ffn_q8 = use_iq3_i8 || (use_iq3_i8_mixed && lw.qtype_ffn_down == 18U);
           df2_hip::launch_gemm_wmma_iq3xxs_i8_fused_gate_up_silu(
               lw.w_ffn_gate, lw.w_ffn_up, d_bq8_i8_, d_bq8_scale_,
-              has_loras ? d_bffn_gate_ : nullptr, nullptr, M, I, H, stream_,
-              d_bffn_q8_i8_, d_bffn_q8_scale_);
+              need_f32_norm ? d_bffn_gate_ : nullptr,
+              (use_iq3_i8_mixed && lw.qtype_ffn_down != 18U) ? d_bffn_f16_ : nullptr,
+              M, I, H, stream_,
+              need_ffn_q8 ? d_bffn_q8_i8_ : nullptr,
+              need_ffn_q8 ? d_bffn_q8_scale_ : nullptr);
         } else if (use_sudot4_m16) {
           df2_hip::launch_gemm_sudot4_iq3xxs_fused_gu_silu_m16(
               lw.w_ffn_gate, lw.w_ffn_up, d_bxq8_,
@@ -2627,8 +2660,8 @@ class GlimmerE2EGpuRunner {
         }
       }
 
-      if (use_iq3_i8) {
-        if (has_ffn_gu_lora) {
+      if (use_iq3_i8 || (use_iq3_i8_mixed && lw.qtype_ffn_down == 18U)) {
+        if (has_ffn_gu_lora || (use_iq3_i8_mixed && !lw.can_fuse_ffn_gu())) {
           df2_hip::launch_quantize_f16_to_i8_packed(
               d_bffn_f16_, d_bq8_i8_, d_bq8_scale_, M, I, stream_);
           df2_hip::launch_gemm_wmma_iq3xxs_i8(
@@ -2649,10 +2682,10 @@ class GlimmerE2EGpuRunner {
       if (has_loras) apply_loras_batched(l, 7, d_bffn_gate_, d_bproj_, M, I, H);
 
       if (l + 1 < cfg_.num_layers) {
-        if (use_iq3_i8) {
+        if (use_iq3_i8 || use_iq3_i8_mixed) {
           df2_hip::launch_post_norm_res_next_norm_batched_f16_i8(
               d_bx_, d_bproj_, lw.post_ffw_norm, layers_[l + 1].attn_norm,
-              has_loras ? d_bnorm_ : nullptr, d_bnorm_f16_,
+              need_f32_norm ? d_bnorm_ : nullptr, d_bnorm_f16_,
               d_bq8_i8_, d_bq8_scale_,
               M, H, GlimmerConfig::kPostNormEps, GlimmerConfig::kPreNormEps, stream_);
         } else {
@@ -3031,7 +3064,8 @@ class GlimmerE2EGpuRunner {
   }
 
   // Wave s11p65: Optional hook for VisionPipeline RAM-loan eviction under W10 VRAM pressure.
-  void attach_vision_pipeline(VisionPipeline* vp, IVisionEncoderBackend* backend) noexcept {
+  void attach_vision_pipeline(vision_pipeline::GlimmerVisionPipeline* vp,
+                              vision_pipeline::IVisionEncoderBackend* backend) noexcept {
     vision_pipeline_ = vp;
     vision_gpu_backend_ = backend;
   }
@@ -4304,6 +4338,9 @@ class GlimmerE2EGpuRunner {
         e2e_hip::launch_embd_bf16(
             reinterpret_cast<const uint16_t*>(d_tok_embd_), token_id, d_dst, H, stream_);
         return;
+      case 21U:
+        df2_hip::launch_embd_iq3s_single(d_tok_embd_, token_id, d_dst, H, stream_);
+        return;
       case 14U:
         e2e_hip::launch_embd_q6k(d_tok_embd_, token_id, d_dst, H, stream_);
         return;
@@ -4323,6 +4360,10 @@ class GlimmerE2EGpuRunner {
       case 30U:
         e2e_hip::launch_embd_bf16_indirect(
             reinterpret_cast<const uint16_t*>(d_tok_embd_), d_state, d_dst, H, stream_);
+        return;
+      case 21U:
+        df2_hip::launch_embd_iq3s_batched(
+            d_tok_embd_, &d_state->token_id, d_dst, 1, H, 0, 1.0e-5f, stream_);
         return;
       case 14U:
         e2e_hip::launch_embd_q6k_indirect(d_tok_embd_, d_state, d_dst, H, stream_);
@@ -4345,6 +4386,10 @@ class GlimmerE2EGpuRunner {
         df2_hip::launch_embd_bf16_batched(
             reinterpret_cast<const uint16_t*>(d_tok_embd_), d_toks, d_dst, M, H,
             apply_embd_norm, eps, s);
+        return;
+      case 21U:
+        df2_hip::launch_embd_iq3s_batched(
+            d_tok_embd_, d_toks, d_dst, M, H, apply_embd_norm, eps, s);
         return;
       case 14U:
         df2_hip::launch_embd_q6k_batched(
@@ -4419,12 +4464,13 @@ class GlimmerE2EGpuRunner {
   }
 
   [[nodiscard]] bool try_lmhead_wmma_iq4xs(const uint16_t* d_x_f16, int M, int V, int H) {
-    if (qtype_lm_head_ != 23U || d_x_f16 == nullptr || d_blogits_ == nullptr ||
+    if ((qtype_lm_head_ != 23U && qtype_lm_head_ != 14U && qtype_lm_head_ != 13U) ||
+        d_x_f16 == nullptr || d_blogits_ == nullptr ||
         M <= 0 || M > 16) {
       return false;
     }
     if (!df2_hip::launch_gsq_rco_gemm_f16_wave32(
-            23, d_lm_head_, d_x_f16, d_blogits_, M, V, H, stream_)) {
+            static_cast<int32_t>(qtype_lm_head_), d_lm_head_, d_x_f16, d_blogits_, M, V, H, stream_)) {
       return false;
     }
     df2_hip::launch_argmax_batched_f32(d_blogits_, M, V, d_bargmax_, stream_);
@@ -4520,8 +4566,8 @@ class GlimmerE2EGpuRunner {
   float* d_bproj_ = nullptr;
   float* d_battn_pool_ = nullptr;
   bool battn_f16_aliased_ = false;
-  VisionPipeline* vision_pipeline_ = nullptr;
-  IVisionEncoderBackend* vision_gpu_backend_ = nullptr;
+  vision_pipeline::GlimmerVisionPipeline* vision_pipeline_ = nullptr;
+  vision_pipeline::IVisionEncoderBackend* vision_gpu_backend_ = nullptr;
   float* d_bffn_gate_ = nullptr;
   float* d_bffn_up_ = nullptr;
   uint16_t* d_bffn_f16_ = nullptr;

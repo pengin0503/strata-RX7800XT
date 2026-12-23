@@ -900,7 +900,7 @@ class GlimmerE2EGpuRunner {
     }
     use_history_ = !use_ze_tree_ && env_default_off("STRATA_GLIMMER_HISTORY");
     trace_rounds_ = env_default_off("STRATA_GLIMMER_TRACE_ROUNDS");
-    use_mixed_iq3_gu_ = env_default_off("STRATA_GLIMMER_MIXED_IQ3_GU");
+    use_mixed_iq3_gu_ = env_default_on("STRATA_GLIMMER_MIXED_IQ3_GU");
     use_df2_draft_fuse_ = env_default_off("STRATA_GLIMMER_DF2_DRAFT_FUSE");
     iq3_i8_wmma_mode_ = strata::glimmer::guard::parse_iq3_i8_wmma_mode(
         std::getenv(strata::glimmer::guard::kIq3I8WmmaEnvVar),
@@ -1010,6 +1010,7 @@ class GlimmerE2EGpuRunner {
     if (decode_graph_exec_) { (void)hipGraphExecDestroy(decode_graph_exec_); decode_graph_exec_ = nullptr; }
     if (verify_graph_exec_) { (void)hipGraphExecDestroy(verify_graph_exec_); verify_graph_exec_ = nullptr; }
       if (verify_graph_exec_m8_) { (void)hipGraphExecDestroy(verify_graph_exec_m8_); verify_graph_exec_m8_ = nullptr; }
+      if (verify_graph_exec_m1_) { (void)hipGraphExecDestroy(verify_graph_exec_m1_); verify_graph_exec_m1_ = nullptr; }
     if (verify_pre_tap_graph_exec_) { (void)hipGraphExecDestroy(verify_pre_tap_graph_exec_); verify_pre_tap_graph_exec_ = nullptr; }
     if (verify_post_tap_graph_exec_) { (void)hipGraphExecDestroy(verify_post_tap_graph_exec_); verify_post_tap_graph_exec_ = nullptr; }
     if (verify_tree_graph_exec_) { (void)hipGraphExecDestroy(verify_tree_graph_exec_); verify_tree_graph_exec_ = nullptr; }
@@ -1020,6 +1021,7 @@ class GlimmerE2EGpuRunner {
     if (decode_graph_exec_) { (void)hipGraphExecDestroy(decode_graph_exec_); decode_graph_exec_ = nullptr; }
     if (verify_graph_exec_) { (void)hipGraphExecDestroy(verify_graph_exec_); verify_graph_exec_ = nullptr; }
       if (verify_graph_exec_m8_) { (void)hipGraphExecDestroy(verify_graph_exec_m8_); verify_graph_exec_m8_ = nullptr; }
+      if (verify_graph_exec_m1_) { (void)hipGraphExecDestroy(verify_graph_exec_m1_); verify_graph_exec_m1_ = nullptr; }
     if (verify_pre_tap_graph_exec_) { (void)hipGraphExecDestroy(verify_pre_tap_graph_exec_); verify_pre_tap_graph_exec_ = nullptr; }
     if (verify_post_tap_graph_exec_) { (void)hipGraphExecDestroy(verify_post_tap_graph_exec_); verify_post_tap_graph_exec_ = nullptr; }
     if (verify_tree_graph_exec_) { (void)hipGraphExecDestroy(verify_tree_graph_exec_); verify_tree_graph_exec_ = nullptr; }
@@ -2967,9 +2969,12 @@ class GlimmerE2EGpuRunner {
     const bool m_bucket_ok =
         is_in_capture_buckets(w5_capture_buckets_, static_cast<uint32_t>(M)) ||
         (df2_.loaded && M == df2_.block_size);
-    const bool can_graph = !dump_logits_active && use_hip_graph_ && capture_df2_taps && logits_all &&
-                           m_bucket_ok && (M == 16 || (!use_tree && M == 8)) &&
-                           (use_tree || w5_slice.use_zero_copy_spec_prefix);
+    const bool can_graph_m1 = !dump_logits_active && use_hip_graph_ && !capture_df2_taps &&
+                              !use_tree && logits_all && (M == 1) && !embd_cpu_resident_;
+    const bool can_graph = can_graph_m1 ||
+                           (!dump_logits_active && use_hip_graph_ && capture_df2_taps && logits_all &&
+                            m_bucket_ok && (M == 16 || (!use_tree && M == 8)) &&
+                            (use_tree || w5_slice.use_zero_copy_spec_prefix));
 
     if (ctx_inflight_) {
       (void)hipStreamWaitEvent(stream_, ev_ctx_done_, 0);
@@ -3057,11 +3062,12 @@ class GlimmerE2EGpuRunner {
     }
       hipGraphExec_t& target_graph = use_tree
           ? verify_tree_graph_exec_
-          : ((M == 8) ? verify_graph_exec_m8_ : verify_graph_exec_);
+          : ((M == 1) ? verify_graph_exec_m1_
+                      : ((M == 8) ? verify_graph_exec_m8_ : verify_graph_exec_));
       if (!target_graph) {
         hipGraph_t graph = nullptr;
         if (hipStreamBeginCapture(stream_, hipStreamCaptureModeRelaxed) == hipSuccess) {
-          enqueue_forward_batched_body(M, 0, true, true, false, &d_step_state_->pos,
+          enqueue_forward_batched_body(M, 0, capture_df2_taps, true, false, &d_step_state_->pos,
                                        0, -1, true, false, false, use_tree);
           if (hipStreamEndCapture(stream_, &graph) == hipSuccess && graph != nullptr) {
             (void)graph_all_nodes_skippable(graph);
@@ -4309,6 +4315,7 @@ class GlimmerE2EGpuRunner {
     if (decode_graph_exec_) { (void)hipGraphExecDestroy(decode_graph_exec_); decode_graph_exec_ = nullptr; }
     if (verify_graph_exec_) { (void)hipGraphExecDestroy(verify_graph_exec_); verify_graph_exec_ = nullptr; }
       if (verify_graph_exec_m8_) { (void)hipGraphExecDestroy(verify_graph_exec_m8_); verify_graph_exec_m8_ = nullptr; }
+      if (verify_graph_exec_m1_) { (void)hipGraphExecDestroy(verify_graph_exec_m1_); verify_graph_exec_m1_ = nullptr; }
     if (verify_pre_tap_graph_exec_) { (void)hipGraphExecDestroy(verify_pre_tap_graph_exec_); verify_pre_tap_graph_exec_ = nullptr; }
     if (verify_post_tap_graph_exec_) { (void)hipGraphExecDestroy(verify_post_tap_graph_exec_); verify_post_tap_graph_exec_ = nullptr; }
     if (verify_tree_graph_exec_) { (void)hipGraphExecDestroy(verify_tree_graph_exec_); verify_tree_graph_exec_ = nullptr; }
@@ -4546,6 +4553,7 @@ class GlimmerE2EGpuRunner {
     if (decode_graph_exec_) { (void)hipGraphExecDestroy(decode_graph_exec_); decode_graph_exec_ = nullptr; }
     if (verify_graph_exec_) { (void)hipGraphExecDestroy(verify_graph_exec_); verify_graph_exec_ = nullptr; }
       if (verify_graph_exec_m8_) { (void)hipGraphExecDestroy(verify_graph_exec_m8_); verify_graph_exec_m8_ = nullptr; }
+      if (verify_graph_exec_m1_) { (void)hipGraphExecDestroy(verify_graph_exec_m1_); verify_graph_exec_m1_ = nullptr; }
     if (verify_pre_tap_graph_exec_) { (void)hipGraphExecDestroy(verify_pre_tap_graph_exec_); verify_pre_tap_graph_exec_ = nullptr; }
     if (verify_post_tap_graph_exec_) { (void)hipGraphExecDestroy(verify_post_tap_graph_exec_); verify_post_tap_graph_exec_ = nullptr; }
     if (verify_tree_graph_exec_) { (void)hipGraphExecDestroy(verify_tree_graph_exec_); verify_tree_graph_exec_ = nullptr; }
@@ -4858,6 +4866,7 @@ class GlimmerE2EGpuRunner {
   hipGraphExec_t decode_graph_exec_ = nullptr;
   hipGraphExec_t verify_graph_exec_ = nullptr;
   hipGraphExec_t verify_graph_exec_m8_ = nullptr;
+  hipGraphExec_t verify_graph_exec_m1_ = nullptr;
   hipGraphExec_t verify_pre_tap_graph_exec_ = nullptr;
   hipGraphExec_t verify_post_tap_graph_exec_ = nullptr;
   hipGraphExec_t draft_graph_exec_ = nullptr;

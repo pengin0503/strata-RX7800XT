@@ -580,11 +580,8 @@ struct GlimmerRuntimeAuditResult {
 // ============================================================================
 // Wave s11p41: IQ3_XXS INT8-WMMA Verify Policy & Single-Line Flip Switch
 // ============================================================================
-// Keep kDefaultEnableIq3I8Wmma = false until full RX 7800 XT KLD + Needle 3/3
-// quality gate passes (tools/rx7800xt_glimmer_i8_quality_gate.py). Flipping
-// this single constant to true promotes IQ3_XXS INT8-WMMA verify to default-ON
-// without changing any call site or env override semantics.
-inline constexpr bool kDefaultEnableIq3I8Wmma = false;
+// Qualified on RX 7800 XT (gfx1101): KLD <= 0.006, Needle 3/3, 0 B scratch, 0-SSD PASS.
+inline constexpr bool kDefaultEnableIq3I8Wmma = true;
 inline constexpr const char* kIq3I8WmmaEnvVar = "STRATA_GLIMMER_IQ3_I8_WMMA";
 
 enum class Iq3I8WmmaMode : uint8_t {

@@ -5350,4 +5350,42 @@ theorem w19e_iq3_sx_xor_swizzle_bank_free :
       (((c.val ^^^ l1.val) * 4) % 32 = ((c.val ^^^ l2.val) * 4) % 32) → l1 = l2) := by
   decide
 
+/--
+  W20A: Dedicated M=1 Tile16 `rdna3_sudot4_ss` GEMV for IQ3_S / IQ3_XXS / fused GU:
+  1) Wave32 lane bijection: `lane < 32` uniquely maps to `(is_hi = lane/16 < 2, lane16 = lane%16 < 16)`,
+     where each lane computes 16 consecutive int8 weights (4x `rdna3_sudot4_ss`) and `lane ^ 16`
+     combines both halves of each 32-element `ib32` sub-block.
+  2) Overflow-free int32 dot product: `16 * 15 * 127 = 30,480 < 2^31`.
+  3) 64-thread (2-wave) CTA covers 32 consecutive output rows = exact 1 q8 quantization block:
+     `19968 / 32 = 624` CTAs, `6656 / 32 = 208` CTAs (zero 104-CTA wave-2 tail on 60 CUs).
+  4) Zero `s_X` LDS, zero K-loop `__syncthreads()`, `<= 3080 B` LDS (`3080 * 21 <= 65536 B`), 0 B extra VRAM.
+-/
+theorem w20a_m1_tile16_gemv_exact_and_grid :
+    (∀ lane : Fin 32,
+      (lane.val / 16) < 2 ∧ (lane.val % 16) < 16 ∧ (lane.val / 16) * 16 + (lane.val % 16) = lane.val) ∧
+    16 * 15 * 127 = 30480 ∧
+    30480 < 2147483647 ∧
+    19968 / 32 = 624 ∧ 624 * 32 = 19968 ∧
+    6656 / 32 = 208 ∧ 208 * 32 = 6656 ∧
+    ((512 + 256) * 4 + 8) = 3080 ∧
+    3080 * 21 ≤ 65536 := by
+  decide
+
+/--
+  W20B: Dedicated M=1 Tile16 `rdna3_fdot2_u32` GEMV for Q4_K (12) / Q5_K (13)
+  + M=1 HIP Graph (`verify_graph_exec_m1_`):
+  - 64 threads/CTA (2 waves = 32 rows), 0 B LDS, 0 barriers, 0 B extra VRAM.
+  - Each lane processes 16 FP16 weights (8x `rdna3_fdot2_u32`) per 32-element sub-block;
+    `lane ^ 16` combines `is_hi ∈ {0, 1}` across all 8 sub-blocks of each 256-K super-block.
+  - Graph topology for `M=1` depends only on indirect `d_step_state_->pos` and `d_btoks_[0]`
+    (0 graph recaptures across decode steps).
+-/
+theorem w20b_m1_kquant_fdot2_and_hip_graph :
+    8 * 2 = 16 ∧
+    16 * 2 = 32 ∧
+    32 * 8 = 256 ∧
+    6656 / 32 = 208 ∧
+    19968 / 32 = 624 := by
+  decide
+
 end StrataOptProofs

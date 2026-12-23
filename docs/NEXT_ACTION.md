@@ -1,5 +1,19 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## 2026-12-23 — W20 Dedicated M=1 Tile16 GEMV (`+42.2%` AR) + 10-Flag Default-ON Promotion
+
+- **Landed & verified ([ledger](RX7800XT_MEASURED_LEDGER.md)):**
+  - Dedicated `M=1` Tile16 GEMV (`STRATA_GLIMMER_M1_TILE16_GEMV=1` default ON): `rdna3_sudot4_ss` for `IQ3_S` / `IQ3_XXS` / Fused `Gate+Up+SiLU` + `rdna3_fdot2_u32` for `Q4_K` / `Q5_K` + `forward_batched(M=1)` HIP Graph (`verify_graph_exec_m1_`).
+  - Promoted 10 validated opt-in flags (`IQ3_I8_WMMA`, `MIXED_IQ3_GU`, `DF2_ATTN_SPLITK`, `SWA_WMMA_PREFILL`, `GLOBAL_Q8_WMMA`, `PREFILL_BN128`, `XXS_XOR`, `XXS_GU_XOR`, `Q4K_XOR`, `IQ3S_PF128`) to **default ON** (`0` env vars required).
+- **Measured (Zero Env Vars Default, Display `15360 MiB`, `SWAP = (0, 0)`, `Max Scratch_Size = 0 B`):**
+  - Non-speculative AR Decode: **`23.62 → 33.58 tok/s`** (`42.34 → 29.78 ms/tok`, **`+42.2%`**, `EXACT OUTPUT MATCH`, GPU kernel time `28.24 ms/tok` = 78.3% HBM peak).
+  - Speculative Decode (`dot_product`): **`120.01 tok/s`** (`verify = 45.35 ms/r`), Fresh 4K Prefill: **`703.19 tok/s`**.
+  - 8K Needle **3/3 PASS (`exact_task=True, mean_kld=0.0, max_kld=0.0`)**, Lean 4 PASS (244 theorems, 0 sorry), dedup 0 violations, CI 12/12, `glimmer_test_suite` 130/130, `--self-test` 20/20.
+- **Next:**
+  1. Execute [W18 speculative verification design](research/RX7800XT_W18_SPECULATIVE_VERIFICATION_DESIGN_2026_12_23.md) (candidate-source selection A & adaptive verify width 8/16 B) to cut target evaluations per committed token across editing, coding, Japanese, and low-copy prompts.
+  2. Qualify 32K / 256K Needle 3/3 + KLD under the new default-ON stack and explore `PF128` (128-row) weight-reusing `IQ3_S` `half2` vector dequant or double-buffered `s_X` prefill (do not retry `i8` prefill or `PF64` fused GU).
+  3. Investigate DFlash-2 `Q6_K` `lm_head` fused top-16 / selector optimization (`2.21 ms/r` draft tail) and headless `15872 MiB` profile.
+
 ## 2026-12-23 — W19 Verify (M=16) HBM bandwidth & model-agnostic optimizations
 
 - **Landed & verified ([ledger](RX7800XT_MEASURED_LEDGER.md)):** Generic 3×3 templated 1-wave KV-Pair Split-K=4 (`Q4_K`/`Q5_K`/`Q6_K`, `5.86 → ~1.55 ms/r`, 0 B extra VRAM), model-agnostic `need_f32_norm` skip (`~104 MB/r` saved), `IQ3_S` 2-inst SWAR magic-multiply + `<false>` GU `__launch_bounds__(128, 3)`, `Q4_K` `M<=16` XOR swizzle, `Q6_K` `uint4` bit-extract **0 B scratch** fix (all dispatches `Max Scratch_Size = 0 B`), and SSOT bank-free XOR `s_X[16][256]` across all 5 `IQ3_S`/`IQ3_XXS` `i8` kernels.

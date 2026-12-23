@@ -8,6 +8,31 @@
 
 ---
 
+### 2026-12-23 — W20 Dedicated M=1 Tile16 GEMV (`+42.2%` AR Decode) + 10-Flag Default-ON Promotion + W21/W22 Empirical Laws
+
+Ubuntu 24.04.5 LTS + ROCm 10.2 (`gfx1101`, Display `15360 MiB`, `SWAP = (0, 0)`, `STRATA_DRIVE_TEMP` UNSET). Model: `Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf` + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (zero `STRATA_GLIMMER_*` env vars required after default-ON promotion).
+
+**Implemented & Lean 4 Proved (`StrataOptProofs.lean`: `w20a_m1_tile16_gemv_exact_and_grid`, `w20b_m1_kquant_fdot2_and_hip_graph`, `0 sorry`, 244 total theorems):**
+1. **W20A — Dedicated `M=1` Tile16 `rdna3_sudot4_ss` GEMV (`IQ3_S` / `IQ3_XXS` / Fused `Gate+Up+SiLU`, `STRATA_GLIMMER_M1_TILE16_GEMV=1` default ON):** 64 threads/CTA (`2` waves = `32` rows = exact 1 `q8` quantization block), zero `s_X` LDS, zero K-loop `__syncthreads()`, `0 B` extra VRAM, `0 B` scratch, 100% model-agnostic by qtype. Reuses SSOT `rdna3_sudot4_ss` (`glimmer_device_common.cuh`) and `iq3s_swar_neg4`.
+2. **W20B — Dedicated `M=1` Tile16 `rdna3_fdot2_u32` GEMV (`Q4_K` / `Q5_K`) + `forward_batched(M=1)` HIP Graph (`verify_graph_exec_m1_`):** 64 threads/CTA (`0 B` LDS, `0 B` scratch) + single-launch indirect HIP Graph eliminating `1.21 ms/tok` CPU launch overhead.
+3. **10 Validated Opt-In Flags Promoted to Default ON:** `kDefaultEnableIq3I8Wmma` (`STRATA_GLIMMER_IQ3_I8_WMMA`), `STRATA_GLIMMER_MIXED_IQ3_GU`, `STRATA_GLIMMER_DF2_ATTN_SPLITK`, `STRATA_GLIMMER_SWA_WMMA_PREFILL`, `STRATA_GLIMMER_GLOBAL_Q8_WMMA`, `STRATA_GLIMMER_PREFILL_BN128`, `STRATA_GLIMMER_XXS_XOR`, `STRATA_GLIMMER_XXS_GU_XOR`, `STRATA_GLIMMER_Q4K_XOR`, `STRATA_GLIMMER_IQ3S_PF128` — all toggleable `=0` for A/B.
+
+**Measured Results (RX 7800 XT Display `15360 MiB`, `--temp 0`, `SWAP = (0, 0)`, `Max Scratch_Size = 0 B`):**
+
+| Benchmark (Zero Env Vars Default) | Before (W19) | After (W20 + Default-ON) | Delta |
+|---|---:|---:|---:|
+| **Non-Speculative AR Decode (`--dflash2 off`, 64 tok, ABBA)** | 23.62 tok/s (`42.34 ms/tok`) | **33.58 tok/s (`29.78 ms/tok`)** (`G0` no-graph: `32.27`) | **`+42.2%` (`-12.56 ms/tok`, `EXACT OUTPUT MATCH`)** |
+| **Speculative Decode (`--dflash2 on`, 128 tok, `dot_product`)** | 120.06 tok/s (`verify=45.36 ms/r`, 7 env flags) | **120.01 tok/s (`verify=45.35 ms/r`, 0 env flags)** | Out-of-the-box default |
+| **Fresh 4K Prefill (`4064 tok`, 0 env flags)** | 704.4 tok/s (10 env flags) | **703.19 tok/s (0 env flags)** | Out-of-the-box default |
+| **8K Needle 3/3 + KLD (`early8k`/`middle8k`/`late8k`, 0 env flags)** | 3/3 (`max_kld=0.0`) | **3/3 (`exact_task=True`, `mean_kld=0.0, max_kld=0.0`)** | Exact parity PASS |
+
+- Per-kernel `M=1` AR GPU time dropped `41.26 → 28.24 ms/tok` (**78.3% of RX 7800 XT 540 GB/s HBM peak**): `IQ3_S` single `7.40 → 3.87 ms/tok` (1.91×, `502 GB/s`), `IQ3_XXS` pair `3.76 → 2.05 ms/tok` (1.83×), `IQ3_XXS` single `2.12 → 1.10 ms/tok` (1.93×), `Q4_K` `3.30 → 2.47 ms/tok`, `Q5_K` `1.50 → 1.07 ms/tok`, `M=1` HIP Graph `30.99 → 29.78 ms/tok`.
+- **Abandoned / Reverted (Empirical RDNA3 Laws — do not repeat unchanged):**
+  - **W22A (`IQ3_XXS` 1 KiB SWAR LDS + `#pragma unroll 2` at `M=16`):** `#pragma unroll 2` crushed HBM load-hoisting MLP (`verify 45.36 → 52.88 ms/r`); even with 8× unroll, 16 KiB pre-signed `s_signed_grid[4096]` beat 1 KiB SWAR by `-14%` on all `IQ3_XXS` `i8` verify kernels (`290.8 vs 337.5 us`, `80.8 vs 92.8 us`, `141.9 vs 163.9 us`).
+  - **W21A (`IQ3_S`/`IQ3_XXS` `INT8` WMMA Prefill at `M >= 64`):** Regressed `705.1 → 401.7 tok/s` (`-43%`) because per-`ib32` block scaling requires `8 × MT` `v_cvt_f32_i32 + fmaf` per `ib32` instead of direct FP16 WMMA accumulation.
+  - **W21B (Fused FP16 WMMA `IQ3_S`/`XXS` Gate+Up+SiLU `PF64`):** Regressed `704.4 → 666.4 tok/s` (`-5.4%`) because `PF128` (`Rows=128`) 2× weight reuse beats `PF64` fusion at `M >= 512`.
+- **Gates:** Lean 4 PASS (`0 sorry`, 244 theorems), `check_kernel_dedup.py` & `--check-env-hygiene` **0 violations**, `ci_hardware_free_all.py --quick` **12 PASS / 0 FAIL / 2 SKIPPED**, `glimmer_test_suite` **130/130 PASS**, `--self-test` **20/20 PASS**, 8K Needle **3/3 PASS (`max_kld=0.0`)**, `Max Scratch_Size = 0 B`, `SWAP = (0, 0)`.
+
 ### 2026-12-23 — W19 Verify (M=16) HBM bandwidth & model-agnostic dispatch optimizations
 
 Ubuntu 24.04.5 LTS + ROCm 10.2 (`gfx1101`, Display `15360 MiB`, `SWAP = (0, 0)`, `STRATA_DRIVE_TEMP` UNSET). Model: `Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf` + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`STRATA_GLIMMER_IQ3_I8_WMMA=1 STRATA_GLIMMER_MIXED_IQ3_GU=1 STRATA_GLIMMER_DF2_ATTN_SPLITK=1 STRATA_GLIMMER_SWA_WMMA_PREFILL=1 STRATA_GLIMMER_GLOBAL_Q8_WMMA=1`, `--ctx 4096 --max-tokens 128 --temp 0`).

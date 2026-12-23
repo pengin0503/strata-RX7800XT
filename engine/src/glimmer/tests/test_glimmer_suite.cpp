@@ -13886,7 +13886,7 @@ static void test_s11p6_dispatch_flag_invariants() {
 namespace s11p41_tests {
 void test_iq3_i8_wmma_policy() {
   using namespace strata::glimmer::guard;
-  static_assert(kDefaultEnableIq3I8Wmma == false);
+  static_assert(kDefaultEnableIq3I8Wmma == true);
   static_assert(needs_mixed_projection_backend(21) && needs_mixed_projection_backend(13)
                 && needs_mixed_projection_backend(14));
   static_assert(!needs_mixed_projection_backend(8) && !needs_mixed_projection_backend(12)

@@ -8,6 +8,28 @@
 
 ---
 
+### Session 11 Part 81 (2026-12-23) — 3モデル品質・速度比較で `KLDQ-v4 MCKP-IQ3_S` 選定・`IQ3_S` Tile-SOA SWAR i8-WMMA & 共有KV GQA-4x SWA 実装
+
+> Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2 (`Display 15360 MiB`), `--temp 0`, `SWAP = (0, 0)`.
+
+- **3モデル実機品質・速度評価（チャットテンプレート統一、推論・C++20バグ修正・日本語・4.5K Needle 3/3）:**
+  - **`KLDQ-v4 MCKP-IQ3_S`（選定・最優秀）:** 4.5K Needle **3/3 完答**（全位置簡潔・正確）、C++20 `a.size() - 1` 符号なしアンダーフロー即検出、Mean KL **`~0.0309`**（Uniform の半分以下の誤差）。
+  - **Uniform `IQ3_XXS`:** 4.5K Needle 3/3（early で思考過多・未完）、Eval KL `0.0647`。
+  - **`GSQ-RCO IQ3_XXS`（不採用）:** **4.5K Needle 1/3 失格**（`cpp_bugfix`・`needle_mid/late` でプロンプト無限反復崩壊）。1/2-bit 混在による反復劣化を確認。
+- **新規最適化（Lean 4 Thm 199–204, 計 221/221 PASS, `0 sorry`）:**
+  - **`IQ3_S` 16行 Tile-SOA インプレースリパック（0 B 追加 VRAM, Thm 199）＋ゼロテーブル SWAR 符号反転 INT8/FP16 WMMA ＋ Gate+Up+SiLU 融合（Thm 200–202）:** `KLDQ-v4` の最大ボトルネック（GPU 時間の 29.8%）だった `IQ3_S` 101 テンソルを coalesced Tile-SOA 化。初期実装の `fused_gu_silu` `188 B` スクラッチスピル（`955 us`）をゼロテーブル SWAR + レジスタ分離 + `#pragma unroll 2` で **`0 B` スピル**へ解消。
+  - **共有 K/V GQA-4x SWA アテンション（`gqa_attn_swa_shared_kv_gqa8x_kernel`, `grid=(8, M)`, `16,384 B` LDS, 4 CTAs/CU = 240 スロット >= 128 CTAs, Thm 203–204）:** 39 層の SWA-2048 で発生していた 256× 重複 K/V リードおよび 64/60 CU の Wave-2 テールを解消（`STRATA_GLIMMER_SWA_GQA8X=1` 既定 ON）。
+- **実測成果（すべて `SWAP = (0, 0)`、24/24 トークン ID 完全一致）:**
+  - **`KLDQ-v4 MCKP-IQ3_S` 4.5K 長文（Needle 3/3 PASS）:**
+    - 4.5K Prefill: **`304.76 → 374.78 tok/s`（`+23.0%`）**
+    - 4.5K Verify: **`130.67 → 78.11–78.66 ms/r`（`-52.5 ms/r`, `1.67x`）**
+    - 4.5K Decode: **`25.57 → 39.91 / 45.43 / 48.46 tok/s`（mid `+56.1%`, early/late `45–48 tok/s`）**
+  - **`KLDQ-v4 MCKP-IQ3_S` 短文:** `dot_product` **`107.69 → 111.66 tok/s`**（`verify 54.59 → 52.77 ms/r`, 24/24 一致）、`hard_logic` **`88.56 → 105.66 tok/s`（`+19.3%`, `FINAL: 17`）**。
+  - **Uniform `IQ3_XXS` 4.5K 長文（共有 SWA 恩恵）:** 4.5K Mid Verify **`120.14 → 68.56 ms/r`（`-51.58 ms/r`, `1.75x`）**、Decode **`41.89 → 55.05 tok/s`（`+31.4%`）**。
+- **ゲート:** Lean 4 **221/221 PASS** (`0 sorry`), `check_kernel_dedup.py` & `--check-env-hygiene` **0 violations**, `ci_hardware_free_all.py --quick` **12 PASS / 0 FAIL / 2 SKIPPED**, `glimmer_test_suite` **130/130 PASS**, `--self-test` **20/20 PASS**, 4.5K Needle **3/3 PASS**, `SWAP = (0, 0)`.
+
+---
+
 ### Session 11 Part 80 (2026-12-23) — S11P79 実機修正・Uniform `100.82 tok/s` 突破・690 tok Prefill `+6.7%`・`KLDQ-v4 MCKP-IQ3_S` ネイティブ GPU 対応
 
 > Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2 (`Display 15360 MiB`), fixed prompt (`Write a C++20 function that computes the dot product of two std::vector<float>.`), `--ctx 4096 --temp 0`, `SWAP = (0, 0)`.

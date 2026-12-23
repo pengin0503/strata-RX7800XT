@@ -36,6 +36,12 @@ void launch_repack_q4k_tile16_soa(
     int N, int K,
     hipStream_t stream);
 
+void launch_repack_iq3s_tile16_soa(
+    const uint8_t* d_src_iq3s,
+    uint8_t* d_dst_repack16,
+    int N, int K,
+    hipStream_t stream);
+
 // --- Unified Batched RDNA3 FP16 WMMA GEMM Kernels (X: [M, K] FP16, Y: [M, N] FP32) ---
 
 void launch_gemm_wmma_iq3xxs(
@@ -85,6 +91,18 @@ void launch_gemm_wmma_iq3xxs_i8_pair(
     const uint8_t* d_w0, const uint8_t* d_w1,
     const int8_t* d_xq8, const float* d_xscale,
     float* d_y0, float* d_y1, int M, int N, int K, hipStream_t stream);
+void launch_gemm_wmma_iq3s_i8(
+    const uint8_t* d_w, const int8_t* d_xq8, const float* d_xscale,
+    float* d_y_f32, int M, int N, int K, hipStream_t stream);
+void launch_gemm_wmma_iq3s_i8_fused_gate_up_silu(
+    const uint8_t* d_w_gate, const uint8_t* d_w_up,
+    const int8_t* d_xq8, const float* d_xscale,
+    float* d_out_f32, uint16_t* d_out_f16,
+    int M, int N, int K, hipStream_t stream,
+    int8_t* d_out_q8 = nullptr, float* d_out_scale = nullptr);
+void launch_gemm_wmma_iq3s_tile16_f16(
+    const uint8_t* d_w, const uint16_t* d_x_f16,
+    float* d_y_f32, int M, int N, int K, hipStream_t stream);
 void launch_gemm_wmma_q4k(
     const uint8_t* d_w_q4k,
     const uint16_t* d_x_f16,

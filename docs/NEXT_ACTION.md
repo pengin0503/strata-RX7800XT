@@ -1,5 +1,23 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## Session 11 Part 81 Update (2026-12-23 — 最優秀モデル `KLDQ-v4 MCKP-IQ3_S` 選定・`IQ3_S` Tile-SOA SWAR i8-WMMA & GQA-4x 共有KV SWA 実装)
+
+> Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2 (`Display 15360 MiB`), `--temp 0`, `SWAP = (0, 0)`.
+
+- **モデル選定結果:** 3モデルの実機品質比較（チャットテンプレート統一、推論・C++20バグ修正・日本語・4.5K Needle 3/3）により、**`KLDQ-v4 MCKP-IQ3_S`** を最優秀・主軸モデルに決定（Needle 3/3 完答、Mean KL `~0.0309` で Uniform の半分以下の誤差。`GSQ-RCO` は 1/2-bit 混在による無限反復崩壊で Needle 1/3 失格）。
+- **今回の最適化・実測成果（Lean 4 Thm 199–204, 計 221/221 PASS, `0 sorry`, 24/24 トークン ID 完全一致）:**
+  - `IQ3_S` 16行 Tile-SOA インプレースリパック（0 B 追加 VRAM）＋ゼロテーブル SWAR 符号反転 INT8/FP16 WMMA＋Gate+Up+SiLU 融合（`0 B` スクラッチスピル）。
+  - 共有 K/V GQA-4x SWA アテンション（`grid=(8, M)`, `16,384 B` LDS, 60 CU 飽和・Wave-2 テールゼロ、`STRATA_GLIMMER_SWA_GQA8X=1` 既定 ON）。
+  - **`KLDQ-v4 MCKP-IQ3_S` 4.5K 長文（Needle 3/3 PASS）:** Prefill **`304.76 → 374.78 tok/s` (`+23.0%`)**、Verify **`130.67 → 78.11–78.66 ms/r` (`1.67x`)**、Decode **`25.57 → 39.91–48.46 tok/s` (`+56%〜+89%`)**。
+  - **`KLDQ-v4 MCKP-IQ3_S` 短文:** `dot_product` **`111.66 tok/s`**（`verify 52.77 ms/r`）、`hard_logic` **`105.66 tok/s`**（`+19.3%`）。
+  - **Uniform `IQ3_XXS` 4.5K 長文（共有 SWA 恩恵）:** Verify **`120.14 → 68.56 ms/r` (`1.75x`)**、Decode **`41.89 → 55.05 tok/s` (`+31.4%`)**。
+- **ゲート:** Lean 4 **221/221**, `check_kernel_dedup.py` & `--check-env-hygiene` **0 violations**, `ci_hardware_free_all.py --quick` **12 PASS / 0 FAIL / 2 SKIPPED**, `glimmer_test_suite` **130/130**, `--self-test` **20/20**, 4.5K Needle **3/3**, `SWAP = (0, 0)`.
+- **Next:**
+  1. **`KLDQ-v4` `Q6_K` (`84 ms`, 13 tensors + `lm_head`) & `Q5_K` (`73 ms`, 72 tensors) 高速化:** `Q6_K` `lm_head` の split-argmax 融合（`12.93 MiB` `d_blogits_` 書き出し削減）＋`Q5_K`/`Q6_K` 16行 Tile-SOA リパック（0 B 追加 VRAM）＋`MTILE=4` prefill X ステージング。
+  2. **SWA Split-K（`total_kv >= 512`）および 13 層 Global Q8_0 Attention 高速化:** 4.5K 時の残差 `+25 ms/r`（`52.8 → 78.1 ms/r`）をさらに半減し、長文 Decode 60–80+ tok/s を狙う。
+  3. **`IQ3_S` 事前符号適用 LUT 化検討（`512×16` または `iq3s_i8_pair` Q/Gate 融合）:** `IQ3_S` `190 us` → `~130 us` へ短縮し、`KLDQ-v4` 短文 verify を `52.8 → ~45 ms/r`（120–130+ tok/s 級）へ引き上げ。
+  4. **`z-lab` `DFlash2-Q4_K_M`（1.53 GiB）向け多形式ドラフターローダー対応:** `Q4_K` `conv_proj`/`selector` + `Q6_K` テンソル対応で `-300 MiB` VRAM 節約＆ドラフト高速化。
+
 ## Session 11 Part 80 Update (2026-12-23 — S11P79 修正・Uniform `100.82 tok/s` 突破・690 tok Prefill `562.6 tok/s`・`KLDQ-v4 MCKP-IQ3_S` GPU 対応)
 
 > Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2 (`Display 15360 MiB`), fixed prompt (`Write a C++20 function that computes the dot product of two std::vector<float>.`), `--ctx 4096 --temp 0`, `SWAP = (0, 0)`.

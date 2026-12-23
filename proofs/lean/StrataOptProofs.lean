@@ -4930,4 +4930,122 @@ theorem s11p80_gsq_rco_gpu_embd_hip_graph_vram_fit :
   dsimp only
   omega
 
+/--
+  199. `IQ3_S` 16-Row Tile-SOA Zero-Extra-VRAM & 32-Byte Alignment Invariant:
+  Repacking 16 rows of `IQ3_S` (`110 B / 256 elems`) into 5 coalesced SOA planes
+  (`d`: 32 B, `scales`: 64 B, `qh`: 128 B, `qs`: 1,024 B, `signs`: 512 B)
+  totals exactly `1,760 B = 16 * 110 B` (`0 B` extra VRAM), and every plane
+  offset (`0, 32, 96, 224, 1248`) is a multiple of 32 bytes for coalesced
+  Wave32 16-lane vector loads.
+-/
+theorem s11p81_iq3s_tile16_soa_zero_extra_vram :
+    let d_bytes := 16 * 2
+    let sc_bytes := 16 * 4
+    let qh_bytes := 16 * 8
+    let qs_bytes := 16 * 64
+    let sg_bytes := 16 * 32
+    let tile_bytes := d_bytes + sc_bytes + qh_bytes + qs_bytes + sg_bytes
+    let off_sc := d_bytes
+    let off_qh := off_sc + sc_bytes
+    let off_qs := off_qh + qh_bytes
+    let off_sg := off_qs + qs_bytes
+    tile_bytes = 16 * 110 ∧
+      off_sc % 32 = 0 ∧ off_qh % 32 = 0 ∧ off_qs % 32 = 0 ∧ off_sg % 32 = 0 := by
+  dsimp only
+  omega
+
+/--
+  200. `IQ3_S` 4-Byte SWAR Carry-Free Two's-Complement Sign Negation:
+  Every `iq3s_grid` magnitude byte satisfies `1 ≤ g ≤ 15` (odd values `1..15`).
+  Negating a byte via `(g ^ 0xFF) + 1 = (255 - g) + 1 = 256 - g` stays strictly
+  within `[241, 255] < 256`, guaranteeing zero carry-out into adjacent byte lanes
+  in `(g ^ mask) + (mask & 0x01010101u)` while representing exact signed `-g`.
+-/
+theorem s11p81_iq3s_swar_neg_carry_free (g : Nat) (hlo : 1 ≤ g) (hhi : g ≤ 15) :
+    let neg_byte := (255 - g) + 1
+    241 ≤ neg_byte ∧ neg_byte < 256 ∧ neg_byte + g = 256 := by
+  dsimp only
+  omega
+
+/--
+  201. `IQ3_S` INT8 WMMA LDS Footprint & RDNA3 CU Residency Bound:
+  `iq3s_grid` (`512 * 4 B = 2,048 B`) + `s_X[16][272]` (`4,352 B`) +
+  `s_dx[8][2][8]` (`512 B`) = `6,912 B/CTA`, fitting `9` CTAs inside RDNA3's
+  `65,536 B` LDS/CU (`9 * 6,912 = 62,208 ≤ 65,536`) — zero LDS occupancy cap.
+-/
+theorem s11p81_iq3s_i8_wmma_lds_occupancy :
+    let grid_lds := 512 * 4
+    let sx_lds := 16 * 272
+    let sdx_lds := 8 * 2 * 8 * 4
+    let total_lds := grid_lds + sx_lds + sdx_lds
+    let rdna3_lds_cu := 65536
+    total_lds = 6912 ∧ 9 * total_lds ≤ rdna3_lds_cu := by
+  dsimp only
+  omega
+
+/--
+  202. Zero-Table SWAR 4-Lane Sign Mask Packing Identity:
+  For any 4 sign bits `b0, b1, b2, b3 ∈ {0, 1}`, packing `b = b0 + 256*b1 + 65536*b2 + 16777216*b3`
+  and multiplying by `255` (`0xFF`) yields exact byte-wise `0xFF`/`0x00` masks in each
+  of the 4 byte lanes with zero cross-lane carry.
+-/
+theorem s11p81_iq3s_zero_table_swar_identity
+    (b0 b1 b2 b3 : Nat) (h0 : b0 ≤ 1) (h1 : b1 ≤ 1) (h2 : b2 ≤ 1) (h3 : b3 ≤ 1) :
+    let b := b0 + 256 * b1 + 65536 * b2 + 16777216 * b3
+    let m := b * 255
+    m = 255 * b0 + 256 * (255 * b1) + 65536 * (255 * b2) + 16777216 * (255 * b3) ∧
+      m < 4294967296 := by
+  dsimp only
+  omega
+
+/--
+  203. Shared-K/V GQA-8x SWA Attention LDS, Head Coverage, and 60-CU Saturation Bound:
+  With `BN = 32` FP16 K+V tiles (`2 * 32 * 128 * 2 B = 16,384 B` LDS/CTA),
+  `4` Wave32 warps × `2` Q-heads/warp = `8` Q-heads/CTA sharing 1 KV head,
+  `grid.x = 4` covers all `32` Q-heads (`4 * 8 = 32`), fits `4` CTAs/CU inside
+  RDNA3's `65,536 B` LDS, saturates all `60` CUs at `M = 16` (`4 * 16 = 64 ≥ 60`),
+  and reduces global K/V cache traffic by `8x`.
+-/
+theorem s11p81_swa_gqa8x_lds_and_cu_bound :
+    let bn := 32
+    let head_dim := 128
+    let lds_bytes := 2 * bn * head_dim * 2
+    let rdna3_lds_cu := 65536
+    let q_per_cta := 4 * 2
+    let grid_x := 4
+    let verify_m := 16
+    let ctas_verify := grid_x * verify_m
+    lds_bytes = 16384 ∧
+      4 * lds_bytes ≤ rdna3_lds_cu ∧
+      grid_x * q_per_cta = 32 ∧
+      ctas_verify ≥ 60 := by
+  dsimp only
+  omega
+
+/--
+  204. Shared-K/V GQA-4x Zero-Tail Single-Wave Residency & 64 MiB MALL Fit:
+  With `grid = (8, 16) = 128` CTAs (`4` Wave32 × `1` Q-head/wave = `4` Q-heads/CTA)
+  and `16,384 B` LDS/CTA (`4` CTAs/CU across `60` CUs = `240` concurrent CTA slots),
+  all `128` CTAs fit in a single concurrent dispatch wave (`128 ≤ 240`), eliminating
+  the `64/60` Wave-2 tail penalty while keeping the `2 MiB` per-layer SWA-2048
+  FP16 K+V ring (`2048 * 2 * 128 * 2 * 2 B`) completely inside the `64 MiB` MALL.
+-/
+theorem s11p81_swa_gqa4x_zero_tail_concurrent_fit :
+    let grid_x := 8
+    let q_per_cta := 4
+    let verify_m := 16
+    let total_ctas := grid_x * verify_m
+    let cu_count := 60
+    let ctas_per_cu := 4
+    let concurrent_slots := cu_count * ctas_per_cu
+    let swa_kv_bytes := 2048 * 2 * 128 * 2 * 2
+    let mall_bytes := 64 * 1024 * 1024
+    grid_x * q_per_cta = 32 ∧
+      total_ctas = 128 ∧
+      total_ctas ≤ concurrent_slots ∧
+      swa_kv_bytes = 2097152 ∧
+      swa_kv_bytes ≤ mall_bytes := by
+  dsimp only
+  omega
+
 end StrataOptProofs

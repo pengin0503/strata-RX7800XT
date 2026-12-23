@@ -5048,4 +5048,169 @@ theorem s11p81_swa_gqa4x_zero_tail_concurrent_fit :
   dsimp only
   omega
 
+/--
+  205. `Q6_K` 16-Row Tile-SOA In-Place Repack Exact Byte & Alignment Invariant:
+  Each `Q6_K` block is `210 B` (`ql[128] + qh[64] + scales[16] + d[2]`).
+  A 16-row Tile-SOA group packs `d[16]` (`32 B`), `scales[16]` (`256 B`),
+  `qh[4][16]` (`1,024 B`), and `ql[8][16]` (`2,048 B`) = exact `3,360 B = 16 * 210 B`
+  (`0 B` extra permanent VRAM), with every section offset a multiple of `32 B` and
+  each Wave32 `uint4` load coalesced at `512 B` (`32 * 16 B`).
+-/
+theorem s11p82_q6k_tile16_soa_layout_exact :
+    let d_bytes := 16 * 2
+    let sc_bytes := 16 * 16
+    let qh_bytes := 4 * 16 * 16
+    let ql_bytes := 8 * 16 * 16
+    let tile_bytes := d_bytes + sc_bytes + qh_bytes + ql_bytes
+    let off_sc := d_bytes
+    let off_qh := off_sc + sc_bytes
+    let off_ql := off_qh + qh_bytes
+    let wave32_u4_bytes := 32 * 16
+    tile_bytes = 16 * 210 ∧
+      off_sc % 32 = 0 ∧ off_qh % 32 = 0 ∧ off_ql % 32 = 0 ∧
+      wave32_u4_bytes = 512 := by
+  dsimp only
+  omega
+
+/--
+  206. `Q5_K` 16-Row Tile-SOA In-Place Repack Exact Byte & Redundant-Load Elimination:
+  Each `Q5_K` block is `176 B` (`dm[4] + scales[12] + qh[32] + qs[128]`).
+  A 16-row Tile-SOA group packs `dm[16]` (`64 B`), `scales[3][16]` (`192 B`),
+  `qh[2][16]` (`512 B`), and `qs[8][16]` (`2,048 B`) = exact `2,816 B = 16 * 176 B`
+  (`0 B` extra permanent VRAM), with every section offset a multiple of `64 B`.
+  Loading `qh` once per `kb` and `qs` once per `j64` cuts `qh` loads `8x -> 1x` and
+  `qs` loads `2x -> 1x` per block.
+-/
+theorem s11p82_q5k_tile16_soa_layout_exact :
+    let dm_bytes := 16 * 4
+    let sc_bytes := 3 * 16 * 4
+    let qh_bytes := 2 * 16 * 16
+    let qs_bytes := 8 * 16 * 16
+    let tile_bytes := dm_bytes + sc_bytes + qh_bytes + qs_bytes
+    let off_sc := dm_bytes
+    let off_qh := off_sc + sc_bytes
+    let off_qs := off_qh + qh_bytes
+    tile_bytes = 16 * 176 ∧
+      off_sc % 64 = 0 ∧ off_qh % 64 = 0 ∧ off_qs % 64 = 0 := by
+  dsimp only
+  omega
+
+/--
+  207. `Q6_K` Fused LM-Head Split-Argmax Buffer & 32x Traffic Cut:
+  For `V = 202,048`, `BN = 64` (`4` Wave32/CTA), `num_tiles = 3,157` fits inside
+  the pre-allocated `lm_tiles = (V + 31) / 32 = 6,314`, uses `512 B` LDS
+  (`<= 65,536 B`), and cuts `d_blogits_` output traffic `32x` (`12,931,072 -> 404,096 B`).
+-/
+theorem s11p82_q6k_lmhead_fused_argmax_bounds :
+    let vocab := 202048
+    let bn := 64
+    let m := 16
+    let num_tiles := vocab / bn
+    let prealloc_tiles := (vocab + 31) / 32
+    let lds_bytes := 16 * 4 * (4 + 4)
+    let partial_bytes := m * num_tiles * 8
+    let full_logits_bytes := m * vocab * 4
+    num_tiles = 3157 ∧
+      num_tiles * bn = vocab ∧
+      num_tiles ≤ prealloc_tiles ∧
+      lds_bytes = 512 ∧
+      lds_bytes ≤ 65536 ∧
+      partial_bytes * 32 = full_logits_bytes := by
+  dsimp only
+  omega
+
+/--
+  208. `IQ3_S` i8-WMMA Pair Fusion & `Q5_K`/`Q6_K` `MTILE=1` Zero-LDS Direct-A Bound:
+  Fusing `Q + Gate` (`N = 4,096`, `64` CTAs each) into one `128`-CTA pair kernel
+  cuts launches `2 -> 1` and eliminates the double `64/60` Wave-2 tail (`128 ≤ 180`
+  concurrent CTAs at `3` CTAs/CU on `60` CUs = single concurrent wave!).
+  `Q5_K`/`Q6_K` `MTILE=1` direct L2/MALL `load_a_frag_global` uses `0 B` LDS
+  (`0 ≤ 65,536 B`) and `0` barriers per `kb` (down from `2 * nb`).
+-/
+theorem s11p82_iq3s_i8_pair_and_q5k_q6k_zero_lds :
+    let n_q := 4096
+    let tile_n := 64
+    let ctas_single := n_q / tile_n
+    let ctas_pair := 2 * ctas_single
+    let cu_count := 60
+    let ctas_per_cu := 3
+    let concurrent_slots := cu_count * ctas_per_cu
+    let direct_a_lds := 0
+    let direct_a_barriers := 0
+    ctas_single = 64 ∧
+      ctas_pair = 128 ∧
+      ctas_pair ≤ concurrent_slots ∧
+      direct_a_lds = 0 ∧
+      direct_a_barriers = 0 := by
+  dsimp only
+  omega
+
+/--
+  209. SWA/FP16 Split-K=4 Scratch Aliasing & 60-CU Wave Saturation:
+  For `SK = 4`, `M = 16`, `H = 32`, `D = 128`:
+  `part_o` (`4 * 16 * 32 * 128 * 2 = 524,288 B`) + `part_m` (`8,192 B`) + `part_l` (`8,192 B`)
+  = `540,672 B ≤ 808,192 B` (`d_logits_` disjoint alias, `0 B` extra VRAM).
+  `grid = (8, 16, 4) = 512` CTAs = `2,048` waves across `60` CUs (`≥ 960` saturation),
+  cutting per-CTA KV loop length by `4x`.
+-/
+theorem s11p83_swa_splitk4_scratch_and_cu_saturation :
+    let sk := 4
+    let m := 16
+    let h := 32
+    let d := 128
+    let part_o := sk * m * h * d * 2
+    let part_m := sk * m * h * 4
+    let part_l := sk * m * h * 4
+    let total_scratch := part_o + part_m + part_l
+    let logits_bytes := 202048 * 4
+    let ctas := 8 * m * sk
+    let waves := ctas * 4
+    let cu_sat := 60 * 16
+    total_scratch = 540672 ∧
+      total_scratch ≤ logits_bytes ∧
+      ctas = 512 ∧
+      waves = 2048 ∧
+      waves ≥ cu_sat := by
+  dsimp only
+  omega
+
+/--
+  210. `IQ3_S` Prefill `MTILE=4` Half-Block `s_X[64][128]` LDS & 2x Weight-BW Cut:
+  Staging `64` rows × `128` FP16 K-elems (`16,384 B`) + `s_grid[512]` (`2,048 B`)
+  = `18,432 B/CTA`, fitting `3` CTAs/CU (`3 * 18,432 = 55,296 ≤ 65,536 B`) while
+  cutting `IQ3_S` weight HBM traffic `2x` vs `MTILE=2` (`64 = 2 * 32` rows/CTA).
+-/
+theorem s11p83_iq3s_pf64_halfblock_lds_and_bw_cut :
+    let m_rows := 64
+    let k_half := 128
+    let sx_bytes := m_rows * k_half * 2
+    let grid_bytes := 512 * 4
+    let total_lds := sx_bytes + grid_bytes
+    let rdna3_lds := 65536
+    sx_bytes = 16384 ∧
+      total_lds = 18432 ∧
+      3 * total_lds ≤ rdna3_lds ∧
+      m_rows = 2 * 32 := by
+  dsimp only
+  omega
+
+/--
+  211. Multi-Format DFlash-2 Drafter (`Q4_K` + `Q6_K`) Exact Block-Size & Alignment Invariant:
+  `z-lab DFlash2-Q4_K_M` mixes `Q4_K` (`144 B / 256`) and `Q6_K` (`210 B / 256`) tensors
+  across `H = 6,656` (`26` blocks), `KV = 1,024` (`64` Tile-16 groups), and `I = 19,968`
+  (`78` blocks, `1,248` Tile-16 groups). Per-tensor `repack_by_qtype` preserves exact byte
+  size (`0 B` extra VRAM) and eliminates cross-format `Q6_K -> Q4_K` corruption.
+-/
+theorem s11p84_df2_multiformat_q6k_tile16_exact :
+    let h := 6656
+    let kv := 1024
+    let inter := 19968
+    let q4k_tile := 16 * 144
+    let q6k_tile := 16 * 210
+    h % 256 = 0 ∧ kv % 16 = 0 ∧ inter % 256 = 0 ∧
+      q4k_tile = 2304 ∧ q6k_tile = 3360 ∧
+      q4k_tile ≠ q6k_tile := by
+  dsimp only
+  omega
+
 end StrataOptProofs

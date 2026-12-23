@@ -1,5 +1,25 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## Session 11 Part 82 Update (2026-12-23 — `KLDQ-v4 MCKP-IQ3_S` 4段階ボトルネック撃破・4.5K Verify `67.7 ms/r`・Prefill `433.9 tok/s`・Needle 3/3 PASS)
+
+> Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2 (`Display 15360 MiB`), `STRATA_GLIMMER_IQ3_I8_WMMA=1`, `--temp 0`, `SWAP = (0, 0)`.
+
+- **モデル整理:** オーナー承認のもと不採用モデル（`GSQ-RCO`, `IQ3_XXS`, 計 ~23 GiB）を削除し、`KLDQ-v4 MCKP-IQ3_S` + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` を主軸に統一。
+- **4段階の実装・実測成果（Lean 4 Thm 205–211, 計 228/228 PASS, `0 sorry`）:**
+  1. `Q5_K`/`Q6_K` 16行 Tile-SOA リパック（0 B 追加 VRAM）＋ `Q6_K` `lm_head` 分割 argmax 融合（`2.04 ms` = `538 GB/s`, 持続 HBM 帯域 97.8%）。
+  2. `Q6_K` `MTILE=1` Zero-LDS Direct-A（`Q6_K` GEMM `-22.3%`）＋ `IQ3_S` `fused_gu_silu` `qh` キャッシュ/先読み ＋ `IQ3_S` `i8_pair` カーネル。
+  3. SWA/FP16 Split-K=4（`d_logits_` エイリアス, 0 B 追加 VRAM, 512 CTA）＋ `IQ3_S` `MTILE=4` 半ブロック `s_X[64][128]` Prefill（3 CTA/CU, 重み帯域 2× 削減）。
+  4. 多形式 `Q4_K`/`Q5_K`/`Q6_K` DFlash-2 ドラフターローダー実装（`z-lab DFlash2-Q4_K_M` は v1.0 向けのため v1.5 では `acc=1.00` と確定）。
+- **実測サマリ（`KLDQ-v4`, `SWAP = (0, 0)`, 24/24 トークン一致）:**
+  - **4.5K 長文（Needle 3/3 PASS）:** Prefill **`433.86 tok/s`**（`+42.4%` vs `304.76`）、Verify **`67.71–67.97 ms/r`**（`1.93x` vs `130.67`）、Decode **`61.11 (mid) / 64.36 (late) tok/s`**（mid `2.39x` vs `25.57`）。
+  - **短文:** `dot_product` `verify 51.33 ms/r`（`76.54 tok/s`, 24/24 一致）、`hard_logic` `84.45 tok/s`（`FINAL: 3` PASS）。
+- **ゲート:** Lean 4 **228/228**, `check_kernel_dedup.py` & `--check-env-hygiene` **0 violations**, `ci_hardware_free_all.py --quick` **12 PASS / 0 FAIL / 2 SKIPPED**, `glimmer_test_suite` **130/130**, `--self-test` **20/20**, 4.5K Needle **3/3**, `SWAP = (0, 0)`.
+- **Next:**
+  1. **真の WMMA FlashAttention-2 SWA/FP16 Prefill（`M >= 128`）:** 現在 4.5K Prefill の最大残差である SWA アテンション（`~2.7s` = 40%+）を `v_wmma_f32_16x16x16_f16` 化し、4.5K Prefill を `434 → 750+ tok/s` へ引き上げ。
+  2. **256K 長文（Global Q8_0 KV + SWA Split-K=4）ベンチ＆Needle 3/3 検証:** `KLDQ-v4` の 32K/128K/256K 0-SSD 検証と `STRATA_GLIMMER_IQ3_I8_WMMA` 既定 ON 昇格（KLD 計測付き）。
+  3. **DFlash-2 受理率向上（`avg_accept 4.5–5.3 → 7+`）& `draft=14 ms → <8 ms`（4.5K 時）:** `df2_bidir_attn_flash2_gqa4_kernel` の長文最適化および Tree-Spec (`--tree-spec`) の `KLDQ-v4` A/B 検証。
+  4. **デスクトップアプリでの `KLDQ-v4` + LoRA 動作確認:** Uncensored / Fable-5.1-Coder LoRA 併用時の速度・品質検証。
+
 ## Session 11 Part 81 Update (2026-12-23 — 最優秀モデル `KLDQ-v4 MCKP-IQ3_S` 選定・`IQ3_S` Tile-SOA SWAR i8-WMMA & GQA-4x 共有KV SWA 実装)
 
 > Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2 (`Display 15360 MiB`), `--temp 0`, `SWAP = (0, 0)`.

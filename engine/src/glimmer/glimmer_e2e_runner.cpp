@@ -381,13 +381,20 @@ struct LoadedLoraGpu {
 };
 
 struct DFlash2LayerDevicePtrs {
-  const uint8_t* wq = nullptr;             // Q4_K [4096, H]
-  const uint8_t* wk = nullptr;             // Q4_K [1024, H]
-  const uint8_t* wv = nullptr;             // Q4_K [1024, H]
-  const uint8_t* wo = nullptr;             // Q4_K [H, 4096]
-  const uint8_t* ffn_gate = nullptr;       // Q4_K [I, H]
-  const uint8_t* ffn_up = nullptr;         // Q4_K [I, H]
-  const uint8_t* ffn_down = nullptr;       // Q4_K [H, I]
+  const uint8_t* wq = nullptr;             // Q4_K/Q5_K/Q6_K [4096, H]
+  const uint8_t* wk = nullptr;             // Q4_K/Q5_K/Q6_K [1024, H]
+  const uint8_t* wv = nullptr;             // Q4_K/Q5_K/Q6_K [1024, H]
+  const uint8_t* wo = nullptr;             // Q4_K/Q5_K/Q6_K [H, 4096]
+  const uint8_t* ffn_gate = nullptr;       // Q4_K/Q5_K/Q6_K [I, H]
+  const uint8_t* ffn_up = nullptr;         // Q4_K/Q5_K/Q6_K [I, H]
+  const uint8_t* ffn_down = nullptr;       // Q4_K/Q5_K/Q6_K [H, I]
+  uint32_t qtype_wq = 12U;
+  uint32_t qtype_wk = 12U;
+  uint32_t qtype_wv = 12U;
+  uint32_t qtype_wo = 12U;
+  uint32_t qtype_ffn_gate = 12U;
+  uint32_t qtype_ffn_up = 12U;
+  uint32_t qtype_ffn_down = 12U;
   const float* attn_norm = nullptr;        // F32 [H]
   const float* ffn_norm = nullptr;         // F32 [H]
   const float* q_norm = nullptr;           // F32 [128]
@@ -418,7 +425,8 @@ struct DFlash2GpuModel {
   void* d_kv_slab = nullptr;
   size_t kv_bytes = 0;
 
-  const uint8_t* d_fc = nullptr;           // Q4_K [H, 5*H]
+  const uint8_t* d_fc = nullptr;           // Q4_K/Q5_K/Q6_K [H, 5*H]
+  uint32_t qtype_fc = 12U;
   const float* d_enc_norm = nullptr;       // F32 [H]
   const float* d_out_norm = nullptr;       // F32 [H]
   const uint16_t* d_sel_hidden = nullptr;  // BF16 [256, H]
@@ -1686,7 +1694,8 @@ class GlimmerE2EGpuRunner {
     auto is_bf16_selector_tensor = [](const std::string& n) -> bool {
       return n == "selector_hidden.weight" ||
              n == "selector_predecessor.weight" ||
-             n == "selector_successor.weight";
+             n == "selector_successor.weight" ||
+             n.find("_conv_proj.weight") != std::string::npos;
     };
     auto tensor_numel = [](const GgufTensorEntry& e) -> uint64_t {
       uint64_t ne = 1ULL;
@@ -1795,8 +1804,12 @@ class GlimmerE2EGpuRunner {
     auto get_f32 = [&](const std::string& n) -> const float* {
       auto it = dev_ptrs.find(n); return it == dev_ptrs.end() ? nullptr : static_cast<const float*>(it->second);
     };
+    auto get_qt = [&](const std::string& n) -> uint32_t {
+      auto it = df.tensors.find(n); return it == df.tensors.end() ? 12U : it->second.qtype;
+    };
 
     df2_.d_fc = get_u8("fc.weight");
+    df2_.qtype_fc = get_qt("fc.weight");
     df2_.d_enc_norm = get_f32("enc.output_norm.weight");
     df2_.d_out_norm = get_f32("output_norm.weight");
     df2_.d_sel_hidden = get_u16("selector_hidden.weight");
@@ -1820,6 +1833,13 @@ class GlimmerE2EGpuRunner {
       lw.ffn_gate = get_u8(p + "ffn_gate.weight");
       lw.ffn_up = get_u8(p + "ffn_up.weight");
       lw.ffn_down = get_u8(p + "ffn_down.weight");
+      lw.qtype_wq = get_qt(p + "attn_q.weight");
+      lw.qtype_wk = get_qt(p + "attn_k.weight");
+      lw.qtype_wv = get_qt(p + "attn_v.weight");
+      lw.qtype_wo = get_qt(p + "attn_output.weight");
+      lw.qtype_ffn_gate = get_qt(p + "ffn_gate.weight");
+      lw.qtype_ffn_up = get_qt(p + "ffn_up.weight");
+      lw.qtype_ffn_down = get_qt(p + "ffn_down.weight");
       lw.attn_norm = get_f32(p + "attn_norm.weight");
       lw.ffn_norm = get_f32(p + "ffn_norm.weight");
       lw.q_norm = get_f32(p + "attn_q_norm.weight");
@@ -1943,18 +1963,54 @@ class GlimmerE2EGpuRunner {
       }
     };
 
+    auto repack_q5k = [&](const uint8_t* w_const, int N, int K) {
+      auto* w = const_cast<uint8_t*>(w_const);
+      const size_t nb = static_cast<size_t>(K >> 8);
+      const size_t row_bytes = nb * 176ULL;
+      int chunk_rows = static_cast<int>(kTmpBytes / row_bytes) & ~15;
+      if (chunk_rows < 16) chunk_rows = 16;
+      for (int r0 = 0; r0 < N; r0 += chunk_rows) {
+        const int cur_n = std::min(chunk_rows, N - r0);
+        const size_t off = static_cast<size_t>(r0) * row_bytes;
+        const size_t bytes = static_cast<size_t>(cur_n) * row_bytes;
+        df2_hip::launch_repack_q5k_tile16_soa(w + off, d_tmp, cur_n, K, stream_);
+        const hipError_t ce = hipMemcpyAsync(w + off, d_tmp, bytes, hipMemcpyDeviceToDevice, stream_);
+        if (ce != hipSuccess && rep_err == hipSuccess) rep_err = ce;
+      }
+    };
+
+    auto repack_q6k = [&](const uint8_t* w_const, int N, int K) {
+      auto* w = const_cast<uint8_t*>(w_const);
+      const size_t nb = static_cast<size_t>(K >> 8);
+      const size_t row_bytes = nb * 210ULL;
+      int chunk_rows = static_cast<int>(kTmpBytes / row_bytes) & ~15;
+      if (chunk_rows < 16) chunk_rows = 16;
+      for (int r0 = 0; r0 < N; r0 += chunk_rows) {
+        const int cur_n = std::min(chunk_rows, N - r0);
+        const size_t off = static_cast<size_t>(r0) * row_bytes;
+        const size_t bytes = static_cast<size_t>(cur_n) * row_bytes;
+        df2_hip::launch_repack_q6k_tile16_soa(w + off, d_tmp, cur_n, K, stream_);
+        const hipError_t ce = hipMemcpyAsync(w + off, d_tmp, bytes, hipMemcpyDeviceToDevice, stream_);
+        if (ce != hipSuccess && rep_err == hipSuccess) rep_err = ce;
+      }
+    };
+
     const int H = static_cast<int>(cfg_.hidden_size);
     const int Q = static_cast<int>(cfg_.num_q_heads * cfg_.head_dim);
     const int KV = static_cast<int>(cfg_.num_kv_heads * cfg_.head_dim);
     const int I = static_cast<int>(cfg_.intermediate_size);
     const int V = static_cast<int>(cfg_.vocab_size);
 
-    // Wave s11p58 + s11p80 + s11p81: per-tensor Tile16 repack gate (IQ3_XXS=18, Q4_K=12, IQ3_S=21).
+    // Wave s11p58 + s11p80 + s11p81 + s11p82: per-tensor Tile16 repack gate (IQ3_XXS=18, Q4_K=12, Q5_K=13, Q6_K=14, IQ3_S=21).
     auto repack_by_qtype = [&](const uint8_t* w, uint32_t qt, int N, int K) {
       if (qt == 18U) {
         repack_iq3(w, N, K);
       } else if (qt == 12U) {
         repack_q4k(w, N, K);
+      } else if (qt == 13U) {
+        repack_q5k(w, N, K);
+      } else if (qt == 14U) {
+        repack_q6k(w, N, K);
       } else if (qt == 21U) {
         repack_iq3s(w, N, K);
       }
@@ -1973,16 +2029,16 @@ class GlimmerE2EGpuRunner {
     repack_by_qtype(d_lm_head_, qtype_lm_head_, V, H);
 
     if (df2_.loaded) {
-      repack_q4k(df2_.d_fc, H, 5 * H);
+      repack_by_qtype(df2_.d_fc, df2_.qtype_fc, H, 5 * H);
       for (int l = 0; l < df2_.num_layers; ++l) {
         const auto& lw = df2_.layers[static_cast<size_t>(l)];
-        repack_q4k(lw.wq, 4096, H);
-        repack_q4k(lw.wk, 1024, H);
-        repack_q4k(lw.wv, 1024, H);
-        repack_q4k(lw.wo, H, 4096);
-        repack_q4k(lw.ffn_gate, I, H);
-        repack_q4k(lw.ffn_up, I, H);
-        repack_q4k(lw.ffn_down, H, I);
+        repack_by_qtype(lw.wq, lw.qtype_wq, 4096, H);
+        repack_by_qtype(lw.wk, lw.qtype_wk, 1024, H);
+        repack_by_qtype(lw.wv, lw.qtype_wv, 1024, H);
+        repack_by_qtype(lw.wo, lw.qtype_wo, H, 4096);
+        repack_by_qtype(lw.ffn_gate, lw.qtype_ffn_gate, I, H);
+        repack_by_qtype(lw.ffn_up, lw.qtype_ffn_up, I, H);
+        repack_by_qtype(lw.ffn_down, lw.qtype_ffn_down, H, I);
       }
     }
 
@@ -2386,6 +2442,10 @@ class GlimmerE2EGpuRunner {
           } else {
             df2_hip::launch_gemm_wmma_iq3xxs_pair(lw.w_q, lw.w_gate, d_bnorm_f16_, d_bq_, d_bgate_, M, Q, H, stream_, repacked16_);
           }
+        } else if (use_iq3_i8_mixed && lw.qtype_q == 21U && lw.qtype_gate == 21U) {
+          df2_hip::launch_gemm_wmma_iq3s_i8_pair(
+              lw.w_q, lw.w_gate, d_bq8_i8_, d_bq8_scale_,
+              d_bq_, d_bgate_, M, Q, H, stream_);
         } else {
           if (use_iq3_i8_mixed && lw.qtype_q == 18U) {
             df2_hip::launch_gemm_wmma_iq3xxs_i8(lw.w_q, d_bq8_i8_, d_bq8_scale_, d_bq_, M, Q, H, stream_);
@@ -2409,6 +2469,10 @@ class GlimmerE2EGpuRunner {
           } else {
             df2_hip::launch_gemm_wmma_q8_0_kv_pair(lw.w_k, lw.w_v, d_bnorm_f16_, d_bk_, d_bv_, M, KV, H, stream_);
           }
+        } else if (use_iq3_i8_mixed && lw.qtype_k == 21U && lw.qtype_v == 21U) {
+          df2_hip::launch_gemm_wmma_iq3s_i8_pair(
+              lw.w_k, lw.w_v, d_bq8_i8_, d_bq8_scale_,
+              d_bk_, d_bv_, M, KV, H, stream_);
         } else {
           if (use_iq3_i8_mixed && lw.qtype_k == 21U) {
             df2_hip::launch_gemm_wmma_iq3s_i8(lw.w_k, d_bq8_i8_, d_bq8_scale_, d_bk_, M, KV, H, stream_);
@@ -2588,7 +2652,8 @@ class GlimmerE2EGpuRunner {
               M, start_pos, is_global ? 0 : 1, static_cast<int>(cfg_.swa_window), kv_cap, stream_,
               d_pos_ptr,
               use_attn_fused_i8 ? d_bq8_i8_ : nullptr,
-              use_attn_fused_i8 ? d_bq8_scale_ : nullptr);
+              use_attn_fused_i8 ? d_bq8_scale_ : nullptr,
+              d_logits_);
           attn_emitted_i8 = use_attn_fused_i8;
         }
       }
@@ -3209,6 +3274,20 @@ class GlimmerE2EGpuRunner {
     return true;
   }
 
+  void df2_proj_by_qtype(const uint8_t* d_w, uint32_t qtype, const uint16_t* d_x_f16,
+                         float* d_y_f32, int M, int N, int K, hipStream_t s) {
+    if (qtype == 12U) {
+      df2_hip::launch_gemm_wmma_q4k(d_w, d_x_f16, d_y_f32, M, N, K, 1.0f, 0.0f, s, repacked16_);
+    } else if (qtype == 13U && repacked16_) {
+      df2_hip::launch_gemm_wmma_q5k_tile16_f16(d_w, d_x_f16, d_y_f32, M, N, K, s);
+    } else if (qtype == 14U && repacked16_) {
+      df2_hip::launch_gemm_wmma_q6k_tile16_f16(d_w, d_x_f16, d_y_f32, M, N, K, s);
+    } else {
+      (void)df2_hip::launch_gsq_rco_gemm_f16_wave32(
+          static_cast<int32_t>(qtype), d_w, d_x_f16, d_y_f32, M, N, K, s);
+    }
+  }
+
   void df2_commit_context_on_stream(int L, int start_pos, int tap_row_offset, hipStream_t s) {
     if (!df2_.loaded || df2_.slab_offloaded || !df2_.d_slab || !d_btaps_f16_ || L <= 0) return;
     if (L > 64) {
@@ -3220,7 +3299,7 @@ class GlimmerE2EGpuRunner {
     }
     const int H = static_cast<int>(cfg_.hidden_size);
     const uint16_t* taps_ptr = d_btaps_f16_ + static_cast<size_t>(tap_row_offset) * (5ULL * H);
-    df2_hip::launch_gemm_wmma_q4k(df2_.d_fc, taps_ptr, df2_.d_g_f32, L, H, 5 * H, 1.0f, 0.0f, s, repacked16_);
+    df2_proj_by_qtype(df2_.d_fc, df2_.qtype_fc, taps_ptr, df2_.d_g_f32, L, H, 5 * H, s);
     df2_hip::launch_rmsnorm_batched_f16(df2_.d_g_f32, df2_.d_enc_norm, nullptr, df2_.d_g_f16,
                                         L, H, df2_.eps, s);
     static const bool s_ctx_kv_batch5 = []() {
@@ -3234,9 +3313,14 @@ class GlimmerE2EGpuRunner {
         const auto& lw = df2_.layers[static_cast<size_t>(l)];
         float* k_l = df2_.d_k + static_cast<size_t>(l) * layer_kv_stride;
         float* v_l = df2_.d_v + static_cast<size_t>(l) * layer_kv_stride;
-        df2_hip::launch_gemm_wmma_q4k_qkv_m16(
-            nullptr, lw.wk, lw.wv, df2_.d_g_f16,
-            nullptr, k_l, v_l, L, 0, 1024, 1024, H, s, repacked16_, /*use_bn4=*/false);
+        if (lw.qtype_wk == 12U && lw.qtype_wv == 12U) {
+          df2_hip::launch_gemm_wmma_q4k_qkv_m16(
+              nullptr, lw.wk, lw.wv, df2_.d_g_f16,
+              nullptr, k_l, v_l, L, 0, 1024, 1024, H, s, repacked16_, /*use_bn4=*/false);
+        } else {
+          df2_proj_by_qtype(lw.wk, lw.qtype_wk, df2_.d_g_f16, k_l, L, 1024, H, s);
+          df2_proj_by_qtype(lw.wv, lw.qtype_wv, df2_.d_g_f16, v_l, L, 1024, H, s);
+        }
         args.k_in[l] = k_l;
         args.v_in[l] = v_l;
         args.k_norm[l] = lw.k_norm;
@@ -3248,9 +3332,14 @@ class GlimmerE2EGpuRunner {
     } else {
       for (int l = 0; l < df2_.num_layers; ++l) {
         const auto& lw = df2_.layers[static_cast<size_t>(l)];
-        df2_hip::launch_gemm_wmma_q4k_qkv_m16(
-            nullptr, lw.wk, lw.wv, df2_.d_g_f16,
-            nullptr, df2_.d_k, df2_.d_v, L, 0, 1024, 1024, H, s, repacked16_, /*use_bn4=*/false);
+        if (lw.qtype_wk == 12U && lw.qtype_wv == 12U) {
+          df2_hip::launch_gemm_wmma_q4k_qkv_m16(
+              nullptr, lw.wk, lw.wv, df2_.d_g_f16,
+              nullptr, df2_.d_k, df2_.d_v, L, 0, 1024, 1024, H, s, repacked16_, /*use_bn4=*/false);
+        } else {
+          df2_proj_by_qtype(lw.wk, lw.qtype_wk, df2_.d_g_f16, df2_.d_k, L, 1024, H, s);
+          df2_proj_by_qtype(lw.wv, lw.qtype_wv, df2_.d_g_f16, df2_.d_v, L, 1024, H, s);
+        }
         df2_hip::launch_df2_inject_kv(df2_.d_k, df2_.d_v, lw.k_norm,
                                       df2_.d_k_ring[static_cast<size_t>(l)],
                                       df2_.d_v_ring[static_cast<size_t>(l)],
@@ -3453,9 +3542,20 @@ class GlimmerE2EGpuRunner {
       df2_hip::launch_df2_conv(df2_.d_norm, df2_.d_dyn, lw.attn_conv_base,
                                nullptr, df2_.d_conv_f16, M, H, 0, stream_);
 
-      df2_hip::launch_gemm_wmma_q4k_qkv_m16(
-          lw.wq, lw.wk, lw.wv, df2_.d_conv_f16, df2_.d_q, df2_.d_k, df2_.d_v,
-          M, 4096, 1024, 1024, H, stream_, repacked16_);
+      if (lw.qtype_wq == 12U && lw.qtype_wk == 12U && lw.qtype_wv == 12U) {
+        df2_hip::launch_gemm_wmma_q4k_qkv_m16(
+            lw.wq, lw.wk, lw.wv, df2_.d_conv_f16, df2_.d_q, df2_.d_k, df2_.d_v,
+            M, 4096, 1024, 1024, H, stream_, repacked16_);
+      } else if (lw.qtype_wq == 12U && lw.qtype_wk == 12U) {
+        df2_hip::launch_gemm_wmma_q4k_qkv_m16(
+            lw.wq, lw.wk, nullptr, df2_.d_conv_f16, df2_.d_q, df2_.d_k, nullptr,
+            M, 4096, 1024, 0, H, stream_, repacked16_);
+        df2_proj_by_qtype(lw.wv, lw.qtype_wv, df2_.d_conv_f16, df2_.d_v, M, 1024, H, stream_);
+      } else {
+        df2_proj_by_qtype(lw.wq, lw.qtype_wq, df2_.d_conv_f16, df2_.d_q, M, 4096, H, stream_);
+        df2_proj_by_qtype(lw.wk, lw.qtype_wk, df2_.d_conv_f16, df2_.d_k, M, 1024, H, stream_);
+        df2_proj_by_qtype(lw.wv, lw.qtype_wv, df2_.d_conv_f16, df2_.d_v, M, 1024, H, stream_);
+      }
 
       df2_hip::launch_qknorm_rope_kvstore_batched(
           df2_.d_q, df2_.d_k, df2_.d_v, lw.q_norm, lw.k_norm, nullptr, nullptr,
@@ -3467,7 +3567,7 @@ class GlimmerE2EGpuRunner {
           df2_.d_k_ring[static_cast<size_t>(l)], df2_.d_v_ring[static_cast<size_t>(l)],
           df2_.d_attn_f16, M, ctx_len, df2_.swa_window, df2_.kv_cap, stream_, d_ctx_ptr);
 
-      df2_hip::launch_gemm_wmma_q4k(lw.wo, df2_.d_attn_f16, df2_.d_proj, M, H, 4096, 1.0f, 0.0f, stream_, repacked16_);
+      df2_proj_by_qtype(lw.wo, lw.qtype_wo, df2_.d_attn_f16, df2_.d_proj, M, H, 4096, stream_);
       if (runner_w2::can_fuse_df2_conv_s1_res_rmsnorm(
               use_df2_draft_fuse_, M, H, df2_.d_proj, df2_.d_dyn, lw.attn_conv_base,
               df2_.d_h, lw.ffn_norm, df2_.d_norm, df2_.d_norm_f16)) {
@@ -3487,7 +3587,7 @@ class GlimmerE2EGpuRunner {
 
       df2_hip::launch_gemm_wmma_q4k_fused_gate_up_silu(
           lw.ffn_gate, lw.ffn_up, df2_.d_conv_f16, df2_.d_ffn_f16, M, I, H, stream_, repacked16_);
-      df2_hip::launch_gemm_wmma_q4k(lw.ffn_down, df2_.d_ffn_f16, df2_.d_proj, M, H, I, 1.0f, 0.0f, stream_, repacked16_);
+      df2_proj_by_qtype(lw.ffn_down, lw.qtype_ffn_down, df2_.d_ffn_f16, df2_.d_proj, M, H, I, stream_);
 
       const bool has_next_layer = (l + 1 < df2_.num_layers);
       const float* next_norm_w = has_next_layer
@@ -4515,6 +4615,14 @@ class GlimmerE2EGpuRunner {
       df2_hip::launch_gemm_wmma_iq3s_tile16_f16(d_w, d_x_f16, d_y_f32, M, N, K, stream_);
       return;
     }
+    if (qtype == 13U && repacked16_) {
+      df2_hip::launch_gemm_wmma_q5k_tile16_f16(d_w, d_x_f16, d_y_f32, M, N, K, stream_);
+      return;
+    }
+    if (qtype == 14U && repacked16_) {
+      df2_hip::launch_gemm_wmma_q6k_tile16_f16(d_w, d_x_f16, d_y_f32, M, N, K, stream_);
+      return;
+    }
     if (std::getenv("STRATA_GLIMMER_GSQ_NO_WMMA") == nullptr &&
         df2_hip::launch_gsq_rco_gemm_f16_wave32(
             static_cast<int32_t>(qtype), d_w, d_x_f16, d_y_f32, M, N, K, stream_)) {
@@ -4529,6 +4637,18 @@ class GlimmerE2EGpuRunner {
         d_x_f16 == nullptr || d_blogits_ == nullptr ||
         M <= 0 || M > 16) {
       return false;
+    }
+    if (qtype_lm_head_ == 14U && repacked16_) {
+      df2_hip::launch_lmhead_wmma_q6k_argmax(
+          d_lm_head_, d_x_f16, d_blogits_,
+          d_blm_part_v_, d_blm_part_i_, d_bargmax_,
+          M, V, H, cfg_.output_multiplier, cfg_.final_logit_softcap, stream_);
+      return true;
+    }
+    if (qtype_lm_head_ == 13U && repacked16_) {
+      df2_hip::launch_gemm_wmma_q5k_tile16_f16(d_lm_head_, d_x_f16, d_blogits_, M, V, H, stream_);
+      df2_hip::launch_argmax_batched_f32(d_blogits_, M, V, d_bargmax_, stream_);
+      return true;
     }
     if (!df2_hip::launch_gsq_rco_gemm_f16_wave32(
             static_cast<int32_t>(qtype_lm_head_), d_lm_head_, d_x_f16, d_blogits_, M, V, H, stream_)) {

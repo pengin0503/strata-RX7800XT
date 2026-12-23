@@ -8,6 +8,25 @@
 
 ---
 
+### Session 11 Part 82 (2026-12-23) — `KLDQ-v4 MCKP-IQ3_S` 4段階ボトルネック撃破（`Q5_K`/`Q6_K` Tile-SOA・`Q6_K` `lm_head` 融合・SWA Split-K=4・`IQ3_S` PF64・多形式ドラフター対応）
+
+> Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2 (`Display 15360 MiB`), `STRATA_GLIMMER_IQ3_I8_WMMA=1`, `--temp 0`, `SWAP = (0, 0)`. Non-selected `GSQ-RCO` & `IQ3_XXS` models deleted per owner approval (~23 GiB freed).
+
+- **新規最適化（Lean 4 Thm 205–211, 計 228/228 PASS, `0 sorry`）:**
+  - **Stage 1 (`Q5_K`/`Q6_K` 16行 Tile-SOA インプレースリパック + `Q6_K` `lm_head` 分割 argmax 融合, Thm 205–207):** `Q5_K` (`16×176=2,816 B/tile`)・`Q6_K` (`16×210=3,360 B/tile`) を 0 B 追加 VRAM で coalesced `uint4` 化。`Q6_K` `lm_head` (`V=202,048`) の `12.93 MiB` `d_blogits_` 書き出しを `404 KB`（32× 削減）へ融合し **`2.04 ms`（`538 GB/s` = 持続 HBM 帯域の 97.8%）** に到達。
+  - **Stage 2 (`Q6_K` `MTILE=1` Zero-LDS Direct-A + `IQ3_S` `fused_gu_silu` `qh` キャッシュ/先読み + `IQ3_S` pair, Thm 208):** `Q6_K` GEMM を `49.01 → 40.07 ms` (**`-22.3%`**)、`IQ3_S` `fused_gu_silu` を `399.9 → 391.6 us` へ短縮（`Q5_K` `MTILE=1` は LDS 共有が有利だったため `kStageX=true` 維持）。
+  - **Stage 3 (SWA/FP16 Split-K=4 + `IQ3_S` `MTILE=4` 半ブロック `s_X[64][128]` Prefill, Thm 209–210):** `d_logits_`（`808 KB`, 非重複フェーズ）を `540,672 B` Split-K ワークスペースへエイリアス（0 B 追加 VRAM）し、`grid=(8, M, 4) = 512` CTA（2,048 wave）で 4.5K verify を **`78.66 → 67.71–67.97 ms/r`（`-10.8 ms/r`, 初期比 `1.93x`）** へ大幅短縮。`IQ3_S` PF64 (`18,432 B` LDS, 3 CTA/CU, 重み帯域 2× 削減) で 4.5K Prefill を **`374.78 → 433.86 tok/s`（初期比 `+42.4%`）** へ高速化（`STRATA_GLIMMER_SWA_FLASH2` は A/B で `0` が `+11.2%` 速いため既定 `false` 維持）。
+  - **Stage 4 (多形式 DFlash-2 ドラフターローダー + `conv_proj` BF16 展開, Thm 211):** `Q4_K`/`Q5_K`/`Q6_K` 混在ドラフター対応を実装。実測 A/B により `z-lab/Muse-Glimmer-30B-DFlash2-Q4_K_M` は v1.0 (`Muse Glimmer 30B`, `ctx=131072`) 向けであり v1.5 では `acc=1.00` となることを確定（手元の `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` を主軸継続）。
+- **実測成果（`KLDQ-v4 MCKP-IQ3_S` + `INT4-Q4_K`, `SWAP = (0, 0)`, 24/24 トークン一致）:**
+  - **4.5K 長文（Needle 3/3 PASS, `--max-tokens 96`）:**
+    - Prefill: **`304.76 → 374.78 → 433.12–433.86 tok/s`（累計 `+42.4%`）**
+    - Verify: **`130.67 → 78.66 → 67.71–67.97 ms/r`（累計 `-62.9 ms/r`, `1.93x`）**
+    - Decode: **`25.57 → 39.91–48.46 → 44.78 (early) / 61.11 (mid) / 64.36 (late) tok/s`（mid 累計 `2.39x`）**
+  - **短文:** `dot_product` `verify` **`52.77 → 51.33 ms/r`**（`76.54 tok/s`, 24/24 完全一致）、`hard_logic` **`84.45 tok/s`**（`verify 51.59 ms/r`, `FINAL: 3` PASS）。
+- **ゲート:** Lean 4 **228/228 PASS** (`0 sorry`), `check_kernel_dedup.py` & `--check-env-hygiene` **0 violations**, `ci_hardware_free_all.py --quick` **12 PASS / 0 FAIL / 2 SKIPPED**, `glimmer_test_suite` **130/130 PASS**, `--self-test` **20/20 PASS**, 4.5K Needle **3/3 PASS**, `SWAP = (0, 0)`.
+
+---
+
 ### Session 11 Part 81 (2026-12-23) — 3モデル品質・速度比較で `KLDQ-v4 MCKP-IQ3_S` 選定・`IQ3_S` Tile-SOA SWAR i8-WMMA & 共有KV GQA-4x SWA 実装
 
 > Measured on RX 7800 XT `gfx1101`, Ubuntu 24.04.5 LTS + ROCm 10.2 (`Display 15360 MiB`), `--temp 0`, `SWAP = (0, 0)`.

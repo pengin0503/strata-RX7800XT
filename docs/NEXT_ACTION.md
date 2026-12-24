@@ -1,5 +1,21 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## 2026-12-24 — 0-HIP / 0-ROCr KFD Native DFlash-2 Speculative Decode Beats HIP + Wave A–D Deep Design
+
+- **Landed & verified on headless RX 7800 XT (`15872 MiB`, iGPU `gfx1036` display, `SWAP=(0,0)`, `0-scratch`, `LEAN4_PASS`, commits `bcb4deb` / `84339da`):**
+  - Pure C++23 `/dev/kfd` + PM4 + SDMA v6 runner (`strata-glimmer-kfd`, `ldd`: 0 `libamdhip64`, 0 `libhsa-runtime64`) with **Split KFD Cache Policy** (VRAM=NONCOHERENT 64 MiB MALL + GTT=COHERENT), **RDNA3 cross-SE `ACQ_GCR_GL1_INV`**, **2nd ACE async compute queue (`ctx=0.00 ms` overlap)**, **K+V Split-K 1-wave**, **FR-Spec 65K Draft shortlist (0 B extra VRAM)**, and **N-gram HistoryCopy**.
+  - **Measured:**
+    - M=1 AR Decode: **`35.11 tok/s`** (`28.48 ms/tok`) vs HIP `33.46 tok/s` (**+4.9%**, 24/24 bit-exact).
+    - DFlash-2 Speculative Decode (64 tok, full 202K): **`57.32 tok/s`** (`52.34 ms/r`, `draft=7.28`, `verify=45.06`, `ctx=0.00`) vs HIP `57.22 tok/s` (`52.43 ms/r`, 24/24 bit-exact).
+    - FR-Spec 65K Draft Shortlist + K+V Split-K: **`49.93 ms/r`** (`draft=5.77 ms`, `verify=44.17 ms`, 0 `avg_accept` drop).
+    - C++23 Code (128 tok): **`53.67 tok/s`** (`+16.8%`); Code Refactor (128 tok + HistoryCopy): **`77.77 tok/s`** (`avg_accept=4.10`, `draft=4.52 ms`).
+  - **Rejected (measured & rolled back):** `GRID_LDS=false` (`verify 49.6 → 262.9 ms/r`) and `#pragma unroll 2` on `iq3*_i8` (`verify 44.17 → 51.30 ms/r`, destroyed `ib32` memory ILP).
+- **Next (complete hardware-grounded blueprint saved in [RX7800XT_KFD_NATIVE_VERIFY25_DRAFT3_TREE_DESIGN_2026_12_24.md](research/RX7800XT_KFD_NATIVE_VERIFY25_DRAFT3_TREE_DESIGN_2026_12_24.md)):**
+  1. **Wave A (Verify `44.17 → 31–34 ms/r`):** SWAR-on-1KiB-LDS (`16 KiB → 1 KiB` grid, 2→6 CTAs/CU) + `s_X[2][16][256]` double-buffering (halves `__syncthreads()`, preserves 8× `ib32` ILP) + Lean 4 equivalence proof.
+  2. **Wave C (KFD Native `DDTree + TDVB` 16-Node Tree Speculation, `avg_accept 3.0 → 5.0+`):** Wire already-compiled 0-scratch `qknorm_rope_tree` / `gqa_attn_tree_gated` / `tree_kv_compact_accepted` + 2-stage ACE overlap → target **`130–185+ tok/s`**.
+  3. **Wave B (Draft `5.77 → 3.0–3.5 ms/r`):** Fused Q6_K Top-2 Shortlist LM-Head (32K fixed + 16K dynamic ATEM/JP/prompt) + Draft `Q4_K` INT8 WMMA.
+  4. **Wave D (1M 0-SSD & Coequal Practical Quality):** KFD Native PF64 Prefill + 2-bit OSKAR/KIVI Global KV (`1,048,576` tokens in `15,857 MiB <= 15,872 MiB` VRAM, 0-SSD) + GPU LoRA / Thinking Budget / 0-copy grammar.
+
 ## 2026-12-23 — W20 Dedicated M=1 Tile16 GEMV (`+42.2%` AR) + 10-Flag Default-ON Promotion
 
 - **Landed & verified ([ledger](RX7800XT_MEASURED_LEDGER.md)):**

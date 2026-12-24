@@ -109,6 +109,7 @@ struct LoadedHsaco {
     uint64_t alloc_size{0};
     uint8_t* host_ptr{nullptr};
     uint64_t min_vaddr{0};
+    mutable std::vector<std::pair<std::string, uint64_t>> objects{};
 };
 
 // Loads all PT_LOAD segments into KFD EXECUTABLE memory with 256B ISA align + 384B prefetch tail.
@@ -178,6 +179,7 @@ Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAl
         .alloc_size  = alloc_size,
         .host_ptr    = host_ptr,
         .min_vaddr   = min_vaddr,
+        .objects     = {},
     };
 }
 
@@ -325,7 +327,12 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
                 std::memcpy(&sym, elf_bytes.data() + s_off, sizeof(sym));
                 if (sym.st_name >= str_sh.sh_size) continue;
                 const std::string_view name(strtab + sym.st_name);
-                if (name.size() < 3 || name.substr(name.size() - 3) != ".kd") continue;
+                if (name.size() < 3 || name.substr(name.size() - 3) != ".kd") {
+                    if ((sym.st_info & 0xFu) == 1u /*STT_OBJECT*/ && sym.st_value >= img.min_vaddr) {
+                        img.objects.emplace_back(std::string(name), img.load_bias + sym.st_value);
+                    }
+                    continue;
+                }
 
                 const uint64_t kd_off = sym.st_value - img.min_vaddr;
                 if (kd_off + sizeof(AmdhsaKernelDescriptor) > img.alloc_size) {

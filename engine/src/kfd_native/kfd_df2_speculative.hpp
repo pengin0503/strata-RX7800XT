@@ -1,0 +1,743 @@
+#pragma once
+
+#include "kfd_driver.hpp"
+#include "kfd_hsaco_registry.hpp"
+#include "pm4_ib_engine.hpp"
+#include "vram_allocator.hpp"
+#include "glimmer_weight_loader.hpp"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace strata::kfd {
+
+// ============================================================================
+// Pure 0-HIP / 0-ROCr DFlash-2 Speculative Drafter + ACE Async Context Queue
+// Targets dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf on RX 7800 XT (gfx1101)
+// ============================================================================
+
+struct alignas(8) Df2RmsNormBatchedF16Args {
+    uint64_t d_in;
+    uint64_t d_w;
+    uint64_t d_out_f32;
+    uint64_t d_out_f16;
+    int32_t  H;
+    float    eps;
+};
+
+struct alignas(8) Df2EmbdIq3sBatchedArgs {
+    uint64_t d_tok_embd;
+    uint64_t d_tokens;
+    int32_t  single_tok;
+    int32_t  pad0;
+    uint64_t d_out_f32;
+    int32_t  M;
+    int32_t  H;
+    int32_t  apply_embd_norm;
+    float    eps;
+};
+
+struct alignas(8) Df2GemmWmmaQ4kArgs {
+    uint64_t d_w;
+    uint64_t d_x_f16;
+    uint64_t d_y_f32;
+    int32_t  M;
+    int32_t  N;
+    int32_t  K;
+    float    output_mult;
+    float    softcap;
+};
+
+struct alignas(8) Df2GemmWmmaQ4kQkvM16Args {
+    uint64_t d_wq;
+    uint64_t d_wk;
+    uint64_t d_wv;
+    uint64_t d_x_f16;
+    uint64_t d_yq;
+    uint64_t d_yk;
+    uint64_t d_yv;
+    int32_t  M;
+    int32_t  Nq;
+    int32_t  Nk;
+    int32_t  Nv;
+    int32_t  K;
+};
+
+struct alignas(8) Df2GemmWmmaQ4kFusedGuSiluArgs {
+    uint64_t d_w_gate;
+    uint64_t d_w_up;
+    uint64_t d_x_f16;
+    uint64_t d_out_f16;
+    int32_t  M;
+    int32_t  N;
+    int32_t  K;
+};
+
+struct alignas(8) Df2GemmWmmaBf16Args {
+    uint64_t d_w_bf16;
+    uint64_t d_x_f16;
+    uint64_t d_y_f32;
+    int32_t  M;
+    int32_t  N;
+    int32_t  K;
+};
+
+struct alignas(8) Df2GemmWmmaQ6kTile16Args {
+    uint64_t d_w;
+    uint64_t d_x_f16;
+    uint64_t d_y_f32;
+    int32_t  M;
+    int32_t  N;
+    int32_t  K;
+};
+
+struct alignas(8) Df2ConvS0Vec4Args {
+    uint64_t d_x_f32;
+    uint64_t d_dyn_f32;
+    uint64_t d_base_f32;
+    uint64_t d_out_f16;
+    int32_t  M;
+    int32_t  H;
+};
+
+struct alignas(8) Df2ConvS1ResRmsNormArgs {
+    uint64_t d_x_f32;
+    uint64_t d_dyn_f32;
+    uint64_t d_base_f32;
+    uint64_t d_res_f32;
+    uint64_t d_w_next;
+    uint64_t d_out_f32;
+    uint64_t d_out_f16;
+    int32_t  M;
+    int32_t  H;
+    float    eps;
+};
+
+struct alignas(8) Df2KvInject5Pod {
+    uint64_t k_in[5];
+    uint64_t v_in[5];
+    uint64_t k_norm[5];
+    uint64_t k_ring[5];
+    uint64_t v_ring[5];
+};
+static_assert(sizeof(Df2KvInject5Pod) == 200);
+
+struct alignas(8) Df2InjectKv5LayersArgs {
+    Df2KvInject5Pod pod;
+    int32_t         start_pos;
+    int32_t         kv_cap;
+    int32_t         is_neox;
+    float           neg_log2_theta_div64;
+    float           eps;
+};
+static_assert(sizeof(Df2InjectKv5LayersArgs) == 224);
+
+struct alignas(8) Df2QkNormRopeBatchedArgs {
+    uint64_t d_q;
+    uint64_t d_k;
+    uint64_t d_v;
+    uint64_t d_q_norm;
+    uint64_t d_k_norm;
+    uint64_t d_k_cache;
+    uint64_t d_v_cache;
+    int32_t  start_pos;
+    int32_t  n_q_heads;
+    int32_t  n_kv_heads;
+    int32_t  kv_cap;
+    int32_t  apply_rope;
+    int32_t  is_neox;
+    float    neg_log2_theta_div64;
+    float    eps;
+    uint64_t d_pos_ptr;
+    uint64_t d_k_part;
+    uint64_t d_v_part;
+    int32_t  part_stride;
+};
+
+struct alignas(8) Df2BidirAttnGqa4Args {
+    uint64_t d_q;
+    uint64_t d_k_blk;
+    uint64_t d_v_blk;
+    uint64_t d_k_ring;
+    uint64_t d_v_ring;
+    uint64_t d_out_f16;
+    int32_t  M;
+    int32_t  ctx_len;
+    int32_t  swa_window;
+    int32_t  kv_cap;
+    uint64_t d_ctx_len_ptr;
+};
+
+struct alignas(8) Df2TopK16PartArgs {
+    uint64_t d_logits;
+    int32_t  V;
+    int32_t  pad0;
+    uint64_t d_part_val;
+    uint64_t d_part_idx;
+};
+
+struct alignas(8) Df2TopK16MergeArgs {
+    uint64_t d_part_val;
+    uint64_t d_part_idx;
+    uint64_t d_top16_val;
+    uint64_t d_top16_idx;
+};
+
+struct alignas(8) Df2SelectorWalkArgs {
+    uint64_t d_top16_val;
+    uint64_t d_top16_idx;
+    uint64_t d_gate_f32;
+    uint64_t d_pred_cb_bf16;
+    uint64_t d_succ_cb_bf16;
+    int32_t  anchor_tok;
+    int32_t  M_slots;
+    int32_t  rank;
+    int32_t  use_selector;
+    uint64_t d_out_draft_toks;
+    uint64_t d_anchor_ptr;
+};
+
+class Df2KfdEngine {
+public:
+    static constexpr int32_t kNumLayers     = 5;
+    static constexpr int32_t kBlockSize     = 16;
+    static constexpr int32_t kSwaWindow     = 2048;
+    static constexpr int32_t kKvCap         = 2064;
+    static constexpr int32_t kMaskTokenId   = 201818;
+    static constexpr int32_t kSelectorRank  = 256;
+    static constexpr int32_t kFfnInter      = 19968;
+    static constexpr int32_t kTopKParts     = 64;
+    static constexpr float   kRopeTheta     = 500000.0f;
+    static constexpr float   kEps           = 1.0e-5f;
+
+    struct LayerVram {
+        uint64_t wq{0}, wk{0}, wv{0}, wo{0};
+        uint64_t ffn_gate{0}, ffn_up{0}, ffn_down{0};
+        uint64_t attn_norm{0}, ffn_norm{0}, q_norm{0}, k_norm{0};
+        uint64_t attn_conv_base{0}, attn_conv_proj{0};
+        uint64_t ffn_conv_base{0}, ffn_conv_proj{0};
+        uint64_t k_ring{0}, v_ring{0};
+    };
+
+    using RepackFn = std::function<bool(uint64_t w_va, uint32_t qt, int32_t N, int32_t K, uint64_t bytes)>;
+
+    bool load_and_repack(KfdDriver& drv,
+                         pm4::ComputeRing& main_cq_ring,
+                         GttControlSlot* gtt_slot,
+                         uint64_t gtt_gpu_va,
+                         uint64_t target_out_w_va,
+                         uint64_t target_tok_embd_va,
+                         uint64_t d_btaps_f16_va,
+                         int32_t V,
+                         int32_t H,
+                         const std::string& df2_path,
+                         const RepackFn& repack_fn) {
+        drv_ = &drv;
+        main_cq_ = &main_cq_ring;
+        slot_ = gtt_slot;
+        gtt_va_ = gtt_gpu_va;
+        target_out_w_va_ = target_out_w_va;
+        target_tok_embd_va_ = target_tok_embd_va;
+        d_btaps_f16_va_ = d_btaps_f16_va;
+        V_ = V;
+        H_ = H;
+
+        // 1. Load DFlash-2 GGUF (pure C++, 0 HIP) & upload single VRAM slab
+        std::string err;
+        glimmer::loader::MappedGgufFile mapped;
+        if (!mapped.open(df2_path, true, &err)) {
+            std::cerr << "[FAIL] Df2KfdEngine MappedGgufFile::open: " << err << "\n";
+            return false;
+        }
+        glimmer::loader::GlimmerModelWeightMap wmap;
+        if (!wmap.load_from_mapped(std::move(mapped), glimmer::loader::ArtifactKind::kDFlash2Drafter, err)) {
+            std::cerr << "[FAIL] Df2KfdEngine load_from_mapped: " << err << "\n";
+            return false;
+        }
+        auto req = [&](const std::string& n) -> const glimmer::loader::LoadedTensorView* {
+            const auto* tv = wmap.find(n);
+            if (!tv) std::cerr << "[FAIL] Df2 missing tensor: " << n << "\n";
+            return tv;
+        };
+
+        std::vector<std::pair<const glimmer::loader::LoadedTensorView*, uint64_t*>> plan;
+        uint64_t slab_sz = 0;
+        auto add_t = [&](const std::string& n, uint64_t* out_va) -> bool {
+            const auto* tv = req(n);
+            if (!tv) return false;
+            slab_sz = abi::align_up(slab_sz, 256ull);
+            *out_va = slab_sz;
+            slab_sz += tv->byte_size;
+            plan.push_back({tv, out_va});
+            return true;
+        };
+
+        if (!add_t("fc.weight", &w_fc_) ||
+            !add_t("enc.output_norm.weight", &w_enc_norm_) ||
+            !add_t("output_norm.weight", &w_out_norm_) ||
+            !add_t("selector_hidden.weight", &w_sel_hidden_) ||
+            !add_t("selector_predecessor.weight", &w_sel_pred_) ||
+            !add_t("selector_successor.weight", &w_sel_succ_)) return false;
+
+        for (int l = 0; l < kNumLayers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            auto& lv = layers_[static_cast<size_t>(l)];
+            if (!add_t(p + "attn_q.weight", &lv.wq) ||
+                !add_t(p + "attn_k.weight", &lv.wk) ||
+                !add_t(p + "attn_v.weight", &lv.wv) ||
+                !add_t(p + "attn_output.weight", &lv.wo) ||
+                !add_t(p + "ffn_gate.weight", &lv.ffn_gate) ||
+                !add_t(p + "ffn_up.weight", &lv.ffn_up) ||
+                !add_t(p + "ffn_down.weight", &lv.ffn_down) ||
+                !add_t(p + "attn_norm.weight", &lv.attn_norm) ||
+                !add_t(p + "ffn_norm.weight", &lv.ffn_norm) ||
+                !add_t(p + "attn_q_norm.weight", &lv.q_norm) ||
+                !add_t(p + "attn_k_norm.weight", &lv.k_norm) ||
+                !add_t(p + "attn_conv_base", &lv.attn_conv_base) ||
+                !add_t(p + "attn_conv_proj.weight", &lv.attn_conv_proj) ||
+                !add_t(p + "ffn_conv_base", &lv.ffn_conv_base) ||
+                !add_t(p + "ffn_conv_proj.weight", &lv.ffn_conv_proj)) return false;
+        }
+
+        auto wslab = drv.alloc_buffer(MemoryDomain::VramData, slab_sz, /*cpu_map=*/true);
+        if (!wslab) {
+            std::cerr << "[FAIL] Df2 weight VRAM alloc (" << (slab_sz >> 20) << " MiB): "
+                      << wslab.error().message << "\n";
+            return false;
+        }
+        weight_slab_ = *wslab;
+        auto* wbase = static_cast<uint8_t*>(weight_slab_.host_ptr);
+        for (auto& [tv, out_va] : plan) {
+            const uint64_t off = *out_va;
+            std::memcpy(wbase + off, tv->host_ptr, tv->byte_size);
+            *out_va = weight_slab_.gpu_va + off;
+        }
+
+        // 3. Tile16-repack all 36 Q4_K drafter linear weights via PM4+SDMA6!
+        auto rp0 = std::chrono::steady_clock::now();
+        auto do_rp = [&](const std::string& n, uint64_t va, int32_t N, int32_t K) -> bool {
+            const auto* tv = req(n);
+            return tv && repack_fn(va, static_cast<uint32_t>(tv->ggml_type), N, K, tv->byte_size);
+        };
+        if (!do_rp("fc.weight", w_fc_, H, 5 * H)) return false;
+        for (int l = 0; l < kNumLayers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const auto& lv = layers_[static_cast<size_t>(l)];
+            if (!do_rp(p + "attn_q.weight", lv.wq, 4096, H) ||
+                !do_rp(p + "attn_k.weight", lv.wk, 1024, H) ||
+                !do_rp(p + "attn_v.weight", lv.wv, 1024, H) ||
+                !do_rp(p + "attn_output.weight", lv.wo, H, 4096) ||
+                !do_rp(p + "ffn_gate.weight", lv.ffn_gate, kFfnInter, H) ||
+                !do_rp(p + "ffn_up.weight", lv.ffn_up, kFfnInter, H) ||
+                !do_rp(p + "ffn_down.weight", lv.ffn_down, H, kFfnInter)) return false;
+        }
+        auto rp1 = std::chrono::steady_clock::now();
+        repack_ms_ = std::chrono::duration<double, std::milli>(rp1 - rp0).count();
+        slab_sz_ = slab_sz;
+        return true;
+    }
+
+    bool build_ibs(HsacoRegistry& reg, KernargArena& arena) {
+        KfdDriver& drv = *drv_;
+        const int32_t V = V_;
+        const int32_t H = H_;
+        const uint64_t target_out_w_va = target_out_w_va_;
+        const uint64_t target_tok_embd_va = target_tok_embd_va_;
+        const uint64_t d_btaps_f16_va = d_btaps_f16_va_;
+        const uint64_t slab_sz = slab_sz_;
+
+        // Resolve all DFlash-2 .hsaco kernels (all Wave32, 0 B scratch)
+        const auto* k_embd      = reg.find("24embd_iq3s_batched_kernel");
+        const auto* k_rms_f16   = reg.find("26rmsnorm_batched_f16_kernelEPKfS4_PfPtif.kd");
+        const auto* k_q4k       = reg.find("20gemm_wmma_q4k_kernelILi1ELb1ELb0ELb1ELi128E");
+        const auto* k_q4k_qkv4  = reg.find("28gemm_wmma_q4k_qkv_m16_kernelILb1ELi4ELb0ELb0EEEv");
+        const auto* k_q4k_qkv2  = reg.find("28gemm_wmma_q4k_qkv_m16_kernelILb1ELi2ELb0ELb0EEEv");
+        const auto* k_q4k_gu    = reg.find("34gemm_wmma_q4k_fused_gu_silu_kernelILb1ELb0EEEv");
+        const auto* k_bf16      = reg.find("21gemm_wmma_bf16_kernelEPKtS4_Pfiii.kd");
+        const auto* k_q6k       = reg.find("31gemm_wmma_q6k_tile16_f16_kernelILi1E");
+        const auto* k_conv_s0   = reg.find("27df2_conv_s0_vec4_f16_kernelEPKfS3_S3_Ptii.kd");
+        const auto* k_conv_s1   = reg.find("34df2_conv_s1_res_rmsnorm_f16_kernelEPKfS3_S3_PfS3_S4_Ptiif.kd");
+        const auto* k_inj5      = reg.find("28df2_inject_kv_5layers_kernelENS1_16Df2KvInject5ArgsEiiiff.kd");
+        const auto* k_qk_b      = reg.find("34qknorm_rope_kvstore_batched_kernelEPfS3_PKfS5_S5_PtS6_iiiiiiffPKiS5_S5_i.kd");
+        const auto* k_bidir     = reg.find("26df2_bidir_attn_gqa4_kernelEPKfS4_S4_PKtS6_PtiiiiPKi.kd");
+        const auto* k_topk_p13  = reg.find("27df2_topk16_part_vec4_kernelILi13EEEv");
+        const auto* k_topk_p16  = reg.find("27df2_topk16_part_vec4_kernelILi16EEEv");
+        const auto* k_topk_mrg  = reg.find("23df2_topk16_merge_kernelEPKfPKiPfPi.kd");
+        const auto* k_sel_w32   = reg.find("33df2_selector_walk_w32_vec8_kernelEPKfPKiS3_PKtS7_iiiiPiS5_.kd");
+        if (!k_embd || !k_rms_f16 || !k_q4k || !k_q4k_qkv4 || !k_q4k_qkv2 || !k_q4k_gu ||
+            !k_bf16 || !k_q6k || !k_conv_s0 || !k_conv_s1 || !k_inj5 || !k_qk_b ||
+            !k_bidir || !k_topk_p13 || !k_topk_p16 || !k_topk_mrg || !k_sel_w32) {
+            std::cerr << "[FAIL] Df2KfdEngine: missing required DFlash-2 .hsaco symbol\n";
+            return false;
+        }
+
+        // 4. Allocate DFlash-2 KV ring (40.3 MiB) + scratch (~24 MiB) + 3 StaticIBs
+        const uint64_t per_kv = abi::align_up(static_cast<uint64_t>(kKvCap) * 8ull * 128ull * 2ull, 256ull);
+        auto kv = drv.alloc_buffer(MemoryDomain::VramData, per_kv * 2ull * kNumLayers, false);
+        if (!kv) return false;
+        kv_slab_ = *kv;
+        for (int l = 0; l < kNumLayers; ++l) {
+            layers_[static_cast<size_t>(l)].k_ring = kv_slab_.gpu_va + static_cast<uint64_t>(l * 2) * per_kv;
+            layers_[static_cast<size_t>(l)].v_ring = kv_slab_.gpu_va + static_cast<uint64_t>(l * 2 + 1) * per_kv;
+        }
+
+        auto alloc_v = [&](uint64_t bytes, bool map = false, bool exec = false) -> uint64_t {
+            auto r = drv.alloc_buffer(MemoryDomain::VramData, bytes, map, abi::kGpuPageSize, exec);
+            if (!r) return 0ull;
+            scratch_bufs_.push_back(*r);
+            return r->gpu_va;
+        };
+        const uint64_t d_g_f32     = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 4);
+        const uint64_t d_g_f16     = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 2);
+        const uint64_t d_ctx_k     = alloc_v(static_cast<uint64_t>(kNumLayers) * kBlockSize * 1024 * 4);
+        const uint64_t d_ctx_v     = alloc_v(static_cast<uint64_t>(kNumLayers) * kBlockSize * 1024 * 4);
+        const uint64_t d_h         = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 4);
+        const uint64_t d_norm      = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 4);
+        const uint64_t d_norm_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 2);
+        const uint64_t d_dyn       = alloc_v(static_cast<uint64_t>(kBlockSize) * 1664 * 4);
+        const uint64_t d_conv_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 2);
+        const uint64_t d_q         = alloc_v(static_cast<uint64_t>(kBlockSize) * 4096 * 4);
+        const uint64_t d_k         = alloc_v(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
+        const uint64_t d_v         = alloc_v(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
+        const uint64_t d_attn_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * 4096 * 2);
+        const uint64_t d_proj      = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 4);
+        const uint64_t d_ffn_f16   = alloc_v(static_cast<uint64_t>(kBlockSize) * kFfnInter * 2);
+        const uint64_t d_logits    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * V * 4);
+        const uint64_t d_sel_gate  = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kSelectorRank * 4);
+        const uint64_t d_part_v    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
+        const uint64_t d_part_i    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
+        const uint64_t d_top16_v   = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * 16 * 4, /*map=*/true);
+        const uint64_t d_top16_i   = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * 16 * 4, /*map=*/true);
+        top16_v_host_ = static_cast<const float*>(scratch_bufs_[scratch_bufs_.size() - 2].host_ptr);
+        top16_i_host_ = static_cast<const int32_t*>(scratch_bufs_[scratch_bufs_.size() - 1].host_ptr);
+
+        auto b_ctx1   = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
+        auto b_ctx16  = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
+        auto b_draft  = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true, abi::kGpuPageSize, true);
+        if (!d_g_f32 || !d_logits || !d_top16_i || !b_ctx1 || !b_ctx16 || !b_draft) {
+            std::cerr << "[FAIL] Df2 scratch/IB VRAM alloc failed\n";
+            return false;
+        }
+        ib_ctx1_buf_  = *b_ctx1;
+        ib_ctx16_buf_ = *b_ctx16;
+        ib_draft_buf_ = *b_draft;
+
+        // 5. Create 2nd KFD Compute Queue (ACE async context queue!)
+        auto ace_res = drv.create_compute_queue(65536u, 7u);
+        if (!ace_res) {
+            std::cerr << "[FAIL] Df2 ACE create_compute_queue: " << ace_res.error().message << "\n";
+            return false;
+        }
+        ace_q_ = *ace_res;
+        ace_ring_ = ace_q_.as_compute_ring();
+
+        const float neg_log2_theta_div64 = -std::log2(kRopeTheta) * (1.0f / 64.0f);
+
+        // 6. Build ib_ctx1 (L=1 prefill commit) & ib_ctx16 (L=16 ACE overlapped commit)
+        auto build_ctx_ib = [&](pm4::StaticIB& ib, int32_t L, int32_t*& out_start_pos_ptr) -> bool {
+            ib.emit_intra_chain_barrier();
+            // fc.weight: [H, 5*H] Q4_K * d_btaps_f16[L, 5*H] -> d_g_f32[L, H]
+            (void)HsacoRegistry::emit_kernel(
+                ib, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                Df2GemmWmmaQ4kArgs{w_fc_, d_btaps_f16_va, d_g_f32, L, H, 5 * H, 1.0f, 0.0f});
+            ib.emit_intra_chain_barrier();
+            // enc.output_norm -> d_g_f16[L, H]
+            (void)HsacoRegistry::emit_kernel(
+                ib, arena, drv, *k_rms_f16, static_cast<uint32_t>(L), 1u, 1u, 256u, 1u, 1u,
+                Df2RmsNormBatchedF16Args{d_g_f32, w_enc_norm_, 0ull, d_g_f16, H, kEps});
+            ib.emit_intra_chain_barrier();
+
+            // 5-layer K+V projections (all Q4_K, fused K+V via q4k_qkv_m16_kernel<true, 2, true, true>)
+            Df2KvInject5Pod pod{};
+            const uint64_t kv_stride_bytes = static_cast<uint64_t>(L) * 1024ull * 4ull;
+            const uint32_t kv_grid = ((1024u + 31u) / 32u) * 2u; // 64 CTAs (bn=2 -> 64 threads)
+            for (int l = 0; l < kNumLayers; ++l) {
+                const auto& lv = layers_[static_cast<size_t>(l)];
+                const uint64_t kl = d_ctx_k + static_cast<uint64_t>(l) * kv_stride_bytes;
+                const uint64_t vl = d_ctx_v + static_cast<uint64_t>(l) * kv_stride_bytes;
+                (void)HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_q4k_qkv2, kv_grid, 1u, 1u, 64u, 1u, 1u,
+                    Df2GemmWmmaQ4kQkvM16Args{
+                        0ull, lv.wk, lv.wv, d_g_f16, 0ull, kl, vl, L, 0, 1024, 1024, H});
+                pod.k_in[l]   = kl;
+                pod.v_in[l]   = vl;
+                pod.k_norm[l] = lv.k_norm;
+                pod.k_ring[l] = lv.k_ring;
+                pod.v_ring[l] = lv.v_ring;
+            }
+            ib.emit_intra_chain_barrier();
+
+            // Single 5-layer KV inject kernel; save host pointer to start_pos in GTT KernargArena!
+            uint8_t* karg_base = arena.peek_next_host_ptr();
+            out_start_pos_ptr = reinterpret_cast<int32_t*>(karg_base + offsetof(Df2InjectKv5LayersArgs, start_pos));
+            (void)HsacoRegistry::emit_kernel(
+                ib, arena, drv, *k_inj5, 8u, static_cast<uint32_t>(L), 5u, 64u, 1u, 1u,
+                Df2InjectKv5LayersArgs{pod, 0, kKvCap, /*is_neox=*/1, neg_log2_theta_div64, kEps});
+            ib.finalize();
+            return true;
+        };
+
+        ib_ctx1_  = pm4::StaticIB{static_cast<uint32_t*>(ib_ctx1_buf_.host_ptr), ib_ctx1_buf_.gpu_va, 0u, (64u << 10) / 4u};
+        ib_ctx16_ = pm4::StaticIB{static_cast<uint32_t*>(ib_ctx16_buf_.host_ptr), ib_ctx16_buf_.gpu_va, 0u, (64u << 10) / 4u};
+        if (!build_ctx_ib(ib_ctx1_, 1, p_ctx1_start_pos_) ||
+            !build_ctx_ib(ib_ctx16_, kBlockSize, p_ctx16_start_pos_)) return false;
+
+        // 7. Build ib_draft16 (5-layer DFlash-2 Draft + Q6_K LM-Head + Top16 + Selector Walk)
+        ib_draft_ = pm4::StaticIB{static_cast<uint32_t*>(ib_draft_buf_.host_ptr), ib_draft_buf_.gpu_va, 0u, (256u << 10) / 4u};
+        const uint64_t btoks_va      = gtt_va_ + offsetof(GttControlSlot, btoks);
+        const uint64_t draft_toks_va = gtt_va_ + offsetof(GttControlSlot, draft_toks);
+        const uint64_t pos_va        = gtt_va_ + offsetof(GttControlSlot, pos);
+        const uint64_t anchor_va     = gtt_va_ + offsetof(GttControlSlot, token_id);
+
+        ib_draft_.emit_intra_chain_barrier();
+        // Embed M=16 ([anchor, mask..mask]) using Target's IQ3_S token_embd (NO weightless norm for DFlash-2!)
+        (void)HsacoRegistry::emit_kernel(
+            ib_draft_, arena, drv, *k_embd, kBlockSize, 1u, 1u, 256u, 1u, 1u,
+            Df2EmbdIq3sBatchedArgs{target_tok_embd_va, btoks_va, 0, 0, d_h, kBlockSize, H, /*apply_embd_norm=*/0, kEps});
+        ib_draft_.emit_intra_chain_barrier();
+        // Layer 0 attn_norm -> d_norm, d_norm_f16
+        (void)HsacoRegistry::emit_kernel(
+            ib_draft_, arena, drv, *k_rms_f16, kBlockSize, 1u, 1u, 256u, 1u, 1u,
+            Df2RmsNormBatchedF16Args{d_h, layers_[0].attn_norm, d_norm, d_norm_f16, H, kEps});
+        ib_draft_.emit_intra_chain_barrier();
+
+        const uint32_t conv_s0_gx = static_cast<uint32_t>((((H + 3) / 4) + 255) / 256);
+        const uint32_t qkv_gx = ((4096u + 63u) / 64u) + ((1024u + 63u) / 64u) + ((1024u + 63u) / 64u);
+        for (int l = 0; l < kNumLayers; ++l) {
+            const auto& lv = layers_[static_cast<size_t>(l)];
+            // Attn conv_proj (BF16) + conv_s0 -> d_conv_f16
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((1664 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                Df2GemmWmmaBf16Args{lv.attn_conv_proj, d_norm_f16, d_dyn, kBlockSize, 1664, H});
+            ib_draft_.emit_intra_chain_barrier();
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_conv_s0, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
+                Df2ConvS0Vec4Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H});
+            ib_draft_.emit_intra_chain_barrier();
+
+            // Fused Q+K+V Q4_K WMMA
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_q4k_qkv4, qkv_gx, 1u, 1u, 128u, 1u, 1u,
+                Df2GemmWmmaQ4kQkvM16Args{
+                    lv.wq, lv.wk, lv.wv, d_conv_f16, d_q, d_k, d_v, kBlockSize, 4096, 1024, 1024, H});
+            ib_draft_.emit_intra_chain_barrier();
+
+            // QK-Norm + NeoX RoPE (32 Q + 8 KV = 40 heads, pos from GttControlSlot::pos)
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_qk_b, 40u, kBlockSize, 1u, 64u, 1u, 1u,
+                Df2QkNormRopeBatchedArgs{
+                    d_q, d_k, d_v, lv.q_norm, lv.k_norm, 0ull, 0ull,
+                    0, 32, 8, kKvCap, /*apply_rope=*/1, /*is_neox=*/1,
+                    neg_log2_theta_div64, kEps, pos_va, 0ull, 0ull, 0});
+            ib_draft_.emit_intra_chain_barrier();
+
+            // Bidirectional GQA-4 Attention over [ctx_ring(0..pos-1) | block(0..15)]
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_bidir, 32u, kBlockSize, 1u, 32u, 1u, 1u,
+                Df2BidirAttnGqa4Args{
+                    d_q, d_k, d_v, lv.k_ring, lv.v_ring, d_attn_f16,
+                    kBlockSize, 0, kSwaWindow, kKvCap, pos_va});
+            ib_draft_.emit_intra_chain_barrier();
+
+            // O-proj (Q4_K) + fused conv_s1 + residual + ffn_norm
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                Df2GemmWmmaQ4kArgs{lv.wo, d_attn_f16, d_proj, kBlockSize, H, 4096, 1.0f, 0.0f});
+            ib_draft_.emit_intra_chain_barrier();
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_conv_s1, kBlockSize, 1u, 1u, 256u, 1u, 1u,
+                Df2ConvS1ResRmsNormArgs{
+                    d_proj, d_dyn, lv.attn_conv_base, d_h, lv.ffn_norm, d_norm, d_norm_f16,
+                    kBlockSize, H, kEps});
+            ib_draft_.emit_intra_chain_barrier();
+
+            // FFN conv_proj (BF16) + conv_s0 -> d_conv_f16
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((1664 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                Df2GemmWmmaBf16Args{lv.ffn_conv_proj, d_norm_f16, d_dyn, kBlockSize, 1664, H});
+            ib_draft_.emit_intra_chain_barrier();
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_conv_s0, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
+                Df2ConvS0Vec4Args{d_norm, d_dyn, lv.ffn_conv_base, d_conv_f16, kBlockSize, H});
+            ib_draft_.emit_intra_chain_barrier();
+
+            // Fused FFN Gate+Up+SiLU (Q4_K) -> d_ffn_f16
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_q4k_gu, static_cast<uint32_t>((kFfnInter + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                Df2GemmWmmaQ4kFusedGuSiluArgs{
+                    lv.ffn_gate, lv.ffn_up, d_conv_f16, d_ffn_f16, kBlockSize, kFfnInter, H});
+            ib_draft_.emit_intra_chain_barrier();
+
+            // FFN Down (Q4_K) + fused conv_s1 + residual + next layer norm (or output_norm)
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                Df2GemmWmmaQ4kArgs{lv.ffn_down, d_ffn_f16, d_proj, kBlockSize, H, kFfnInter, 1.0f, 0.0f});
+            ib_draft_.emit_intra_chain_barrier();
+            const bool has_next = (l + 1 < kNumLayers);
+            const uint64_t next_norm_va = has_next ? layers_[static_cast<size_t>(l + 1)].attn_norm : w_out_norm_;
+            const uint64_t next_norm_f32 = has_next ? d_norm : 0ull;
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_conv_s1, kBlockSize, 1u, 1u, 256u, 1u, 1u,
+                Df2ConvS1ResRmsNormArgs{
+                    d_proj, d_dyn, lv.ffn_conv_base, d_h, next_norm_va, next_norm_f32, d_norm_f16,
+                    kBlockSize, H, kEps});
+            ib_draft_.emit_intra_chain_barrier();
+        }
+
+        // Draft Head: M_slots = 15 (slots 1..15 at d_norm_f16 + H*2)
+        constexpr int32_t kMSlots = kBlockSize - 1;
+        const uint64_t slots_f16_va = d_norm_f16 + static_cast<uint64_t>(H) * 2ull;
+        // 1) Shared Target Q6_K LM-Head -> d_logits[15, V]
+        (void)HsacoRegistry::emit_kernel(
+            ib_draft_, arena, drv, *k_q6k, static_cast<uint32_t>((V + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+            Df2GemmWmmaQ6kTile16Args{target_out_w_va, slots_f16_va, d_logits, kMSlots, V, H});
+        // 2) Selector hidden gate (BF16) -> d_sel_gate[15, 256] (runs concurrently with LM-Head!)
+        (void)HsacoRegistry::emit_kernel(
+            ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((kSelectorRank + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+            Df2GemmWmmaBf16Args{w_sel_hidden_, slots_f16_va, d_sel_gate, kMSlots, kSelectorRank, H});
+        ib_draft_.emit_intra_chain_barrier();
+
+        // 3) Top-16 part + merge + Wave32 Selector Markov Walk -> GttControlSlot::draft_toks[0..15]!
+        const int32_t chunk = (V + kTopKParts - 1) / kTopKParts;
+        const auto* k_topk_p = (chunk <= 3328) ? k_topk_p13 : k_topk_p16;
+        (void)HsacoRegistry::emit_kernel(
+            ib_draft_, arena, drv, *k_topk_p, kMSlots, kTopKParts, 1u, 256u, 1u, 1u,
+            Df2TopK16PartArgs{d_logits, V, 0, d_part_v, d_part_i});
+        ib_draft_.emit_intra_chain_barrier();
+        (void)HsacoRegistry::emit_kernel(
+            ib_draft_, arena, drv, *k_topk_mrg, kMSlots, 1u, 1u, 256u, 1u, 1u,
+            Df2TopK16MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i});
+        ib_draft_.emit_intra_chain_barrier();
+        (void)HsacoRegistry::emit_kernel(
+            ib_draft_, arena, drv, *k_sel_w32, 1u, 1u, 1u, 32u, 1u, 1u,
+            Df2SelectorWalkArgs{
+                d_top16_v, d_top16_i, d_sel_gate, w_sel_pred_, w_sel_succ_,
+                0, kMSlots, kSelectorRank, /*use_selector=*/1, draft_toks_va, anchor_va});
+        ib_draft_.finalize();
+
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        (void)*reinterpret_cast<const volatile uint32_t*>(ib_ctx1_buf_.host_ptr);
+        (void)*reinterpret_cast<const volatile uint32_t*>(ib_ctx16_buf_.host_ptr);
+        (void)*reinterpret_cast<const volatile uint32_t*>(ib_draft_buf_.host_ptr);
+
+        ctx_seq_   = slot_->seq_ctx_done;
+        draft_seq_ = slot_->seq_draft_done;
+
+        std::cout << "[KFD DFLASH2] Loaded " << (static_cast<double>(slab_sz) / (1024.0 * 1024.0))
+                  << " MiB + KV " << (static_cast<double>(kv_slab_.size) / (1024.0 * 1024.0))
+                  << " MiB | repack36=" << repack_ms_
+                  << " ms | ACE queue ready | ib_ctx16=" << ib_ctx16_.size_dw
+                  << " DW, ib_draft16=" << ib_draft_.size_dw << " DW\n";
+        initialized_ = true;
+        return true;
+    }
+
+    // Synchronous L=1 context commit during M=1 prefill
+    bool commit_ctx1(int32_t pos) {
+        *p_ctx1_start_pos_ = pos;
+        std::atomic_thread_fence(std::memory_order_release);
+        const uint32_t target = ++ctx_seq_;
+        const uint64_t ctx_fva = gtt_va_ + offsetof(GttControlSlot, seq_ctx_done);
+        main_cq_->submit_ib_step(ib_ctx1_, ctx_fva, target, /*send_irq=*/false, 0u, /*flush_gl2=*/false);
+        return spin_wait_gtt_seq(&slot_->seq_ctx_done, target, 500'000'000u);
+    }
+
+    // Asynchronous L=16 context commit on ACE queue (hardware-waits for tap50 on cq_ring!)
+    uint32_t launch_ctx16_async(uint32_t wait_tap_seq, int32_t start_pos) {
+        *p_ctx16_start_pos_ = start_pos;
+        std::atomic_thread_fence(std::memory_order_release);
+        const uint32_t target = ++ctx_seq_;
+        const uint64_t tap_fva = gtt_va_ + offsetof(GttControlSlot, seq_tap_done);
+        const uint64_t ctx_fva = gtt_va_ + offsetof(GttControlSlot, seq_ctx_done);
+        ace_ring_.submit_wait_ib_step(
+            tap_fva, wait_tap_seq, ib_ctx16_, ctx_fva, target,
+            /*send_irq=*/false, 0u, /*flush_gl2=*/false);
+        return target;
+    }
+
+    // Run 5-layer DFlash-2 Draft M=16 on cq_ring (hardware-waits for ACE ctx_seq!)
+    double run_draft16(uint32_t wait_ctx_seq, int32_t ctx_len, int32_t anchor_tok) {
+        slot_->token_id = anchor_tok;
+        slot_->pos      = ctx_len;
+        slot_->btoks[0] = anchor_tok;
+        for (int i = 1; i < kBlockSize; ++i) slot_->btoks[i] = kMaskTokenId;
+        std::atomic_thread_fence(std::memory_order_release);
+
+        const uint32_t target = ++draft_seq_;
+        const uint64_t ctx_fva   = gtt_va_ + offsetof(GttControlSlot, seq_ctx_done);
+        const uint64_t draft_fva = gtt_va_ + offsetof(GttControlSlot, seq_draft_done);
+        auto t0 = std::chrono::steady_clock::now();
+        main_cq_->submit_wait_ib_step(
+            wait_ctx_seq ? ctx_fva : 0ull, wait_ctx_seq,
+            ib_draft_, draft_fva, target,
+            /*send_irq=*/false, 0u, /*flush_gl2=*/false);
+        if (!spin_wait_gtt_seq(&slot_->seq_draft_done, target, 500'000'000u)) {
+            std::cerr << "[FAIL] Df2 draft16 timeout (ctx=" << slot_->seq_ctx_done
+                      << "/" << wait_ctx_seq << " draft=" << slot_->seq_draft_done << "/" << target << ")\n";
+            return -1.0;
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+
+    void debug_print_top16() const {
+        if (!top16_v_host_ || !top16_i_host_) return;
+        std::cout << "  [DBG top16 slot0]";
+        for (int k = 0; k < 4; ++k) std::cout << " " << top16_i_host_[k] << "(" << top16_v_host_[k] << ")";
+        std::cout << "\n";
+    }
+
+    void destroy() {
+        if (!initialized_ || !drv_) return;
+        drv_->destroy_queue(ace_q_);
+        initialized_ = false;
+    }
+
+private:
+    KfdDriver*       drv_{nullptr};
+    pm4::ComputeRing* main_cq_{nullptr};
+    GttControlSlot*  slot_{nullptr};
+    uint64_t         gtt_va_{0};
+    uint64_t         target_out_w_va_{0};
+    uint64_t         target_tok_embd_va_{0};
+    uint64_t         d_btaps_f16_va_{0};
+    uint64_t         slab_sz_{0};
+    double           repack_ms_{0.0};
+    int32_t          V_{0};
+    int32_t          H_{0};
+    bool             initialized_{false};
+
+    KfdBuffer weight_slab_{};
+    KfdBuffer kv_slab_{};
+    KfdBuffer ib_ctx1_buf_{};
+    KfdBuffer ib_ctx16_buf_{};
+    KfdBuffer ib_draft_buf_{};
+    std::vector<KfdBuffer> scratch_bufs_;
+
+    KfdQueue         ace_q_{};
+    pm4::ComputeRing ace_ring_{};
+    pm4::StaticIB    ib_ctx1_{};
+    pm4::StaticIB    ib_ctx16_{};
+    pm4::StaticIB    ib_draft_{};
+
+    uint64_t w_fc_{0}, w_enc_norm_{0}, w_out_norm_{0};
+    uint64_t w_sel_hidden_{0}, w_sel_pred_{0}, w_sel_succ_{0};
+    std::array<LayerVram, kNumLayers> layers_{};
+
+    int32_t* p_ctx1_start_pos_{nullptr};
+    int32_t* p_ctx16_start_pos_{nullptr};
+    const float* top16_v_host_{nullptr};
+    const int32_t* top16_i_host_{nullptr};
+    uint32_t ctx_seq_{0};
+    uint32_t draft_seq_{0};
+};
+
+} // namespace strata::kfd

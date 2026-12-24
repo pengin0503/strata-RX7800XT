@@ -116,6 +116,8 @@ public:
         return vram_used_bytes_.load(std::memory_order_acquire);
     }
     [[nodiscard]] uint64_t vram_cap_bytes() const noexcept { return vram_cap_bytes_; }
+    [[nodiscard]] uint64_t gtt_base() const noexcept { return gtt_.base_va; }
+    [[nodiscard]] uint64_t gtt_size() const noexcept { return kGttSlabBytes; }
 
     void release() noexcept {
         if (raw_mmap_ != nullptr) {

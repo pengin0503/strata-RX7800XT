@@ -51,14 +51,15 @@ inline constexpr uint32_t EV_IDX_PARTIAL_FLUSH     = 4u;
 inline constexpr uint32_t EV_IDX_EOP               = 5u;
 
 // ACQUIRE_MEM Word 7 GCR_CNTL
-// CRITICAL PREFILL / MALL RULE: Intra-chain shader->shader barriers MUST only invalidate
-// GLV (L0 vector) + GLK (scalar) — NEVER emit GL2_WB | GL2_INV inside a layer chain!
+// CRITICAL PREFILL / MALL RULE: Intra-chain shader->shader barriers MUST invalidate
+// GLV (L0 vector) + GLK (scalar) + GL1 (per-SE L1, required for cross-SE coherence on RDNA3!)
+// — NEVER emit GL2_WB | GL2_INV inside a layer chain!
 inline constexpr uint32_t ACQ_GCR_GLK_INV          = 1u << 7;
 inline constexpr uint32_t ACQ_GCR_GLV_INV          = 1u << 8;
 inline constexpr uint32_t ACQ_GCR_GL1_INV          = 1u << 9;
 inline constexpr uint32_t ACQ_GCR_GL2_INV          = 1u << 14;
 inline constexpr uint32_t ACQ_GCR_GL2_WB           = 1u << 15;
-inline constexpr uint32_t ACQ_GCR_INTRA_SHADER     = ACQ_GCR_GLK_INV | ACQ_GCR_GLV_INV;
+inline constexpr uint32_t ACQ_GCR_INTRA_SHADER     = ACQ_GCR_GLK_INV | ACQ_GCR_GLV_INV | ACQ_GCR_GL1_INV;
 
 // RELEASE_MEM Word 1 GCR_CNTL (note: distinct bit positions from ACQUIRE_MEM!)
 inline constexpr uint32_t REL_GCR_GLM_WB           = 1u << 12;
@@ -211,7 +212,8 @@ struct alignas(64) ComputeRing {
 
     // Single 4-DWORD IB push + single step-exit RELEASE_MEM (32-bit seq) + single 64-bit doorbell write
     void submit_ib_step(const StaticIB& ib, uint64_t fence_va, uint32_t fence_val,
-                        bool send_irq = false, uint32_t int_ctxid = 0u) noexcept {
+                        bool send_irq = false, uint32_t int_ctxid = 0u,
+                        bool flush_gl2 = true) noexcept {
         auto push = [&](uint32_t w) noexcept {
             ring_dw[put_dw++ & ring_mask_dw] = w;
         };
@@ -220,8 +222,48 @@ struct alignas(64) ComputeRing {
         push(static_cast<uint32_t>(ib.gpu_va >> 32));
         push((ib.size_dw & IB_SIZE_MASK) | IB_VALID);
 
+        const uint32_t gcr = flush_gl2 ? REL_GCR_STEP_EXIT
+                                       : (REL_GCR_GLV_INV | REL_GCR_GL1_INV);
         push(pkt3(OP_RELEASE_MEM, 7u, 0x00u));
-        push(REL_GCR_STEP_EXIT | (EV_IDX_EOP << 8) | EV_BOTTOM_OF_PIPE_TS);
+        push(gcr | (EV_IDX_EOP << 8) | EV_BOTTOM_OF_PIPE_TS);
+        push(rel_w2(REL_DATA_32, send_irq ? REL_INT_IRQ_WC : REL_INT_WC_NO_IRQ, 1u));
+        push(static_cast<uint32_t>(fence_va) & ~3u);
+        push(static_cast<uint32_t>(fence_va >> 32));
+        push(fence_val);
+        push(0u);
+        push(int_ctxid);
+
+        std::atomic_thread_fence(std::memory_order_release);
+        *wptr_mem   = put_dw;
+        *doorbell64 = put_dw;
+    }
+
+    // Hardware cross-queue WAIT_REG_MEM(wait_va >= wait_val) + IB + RELEASE_MEM + 1 doorbell!
+    void submit_wait_ib_step(uint64_t wait_va, uint32_t wait_val,
+                             const StaticIB& ib, uint64_t fence_va, uint32_t fence_val,
+                             bool send_irq = false, uint32_t int_ctxid = 0u,
+                             bool flush_gl2 = false) noexcept {
+        auto push = [&](uint32_t w) noexcept {
+            ring_dw[put_dw++ & ring_mask_dw] = w;
+        };
+        if (wait_va != 0ull && wait_val != 0u) {
+            push(pkt3(OP_WAIT_REG_MEM, 6u, 0x00u));
+            push(WAIT_MEM_SPACE_MEMORY | WAIT_FUNC_GE);
+            push(static_cast<uint32_t>(wait_va) & ~3u);
+            push(static_cast<uint32_t>(wait_va >> 32));
+            push(wait_val);
+            push(0xFFFF'FFFFu);
+            push(10u);
+        }
+        push(pkt3(OP_INDIRECT_BUFFER, 3u, 0x00u));
+        push(static_cast<uint32_t>(ib.gpu_va) & ~3u);
+        push(static_cast<uint32_t>(ib.gpu_va >> 32));
+        push((ib.size_dw & IB_SIZE_MASK) | IB_VALID);
+
+        const uint32_t gcr = flush_gl2 ? REL_GCR_STEP_EXIT
+                                       : (REL_GCR_GLV_INV | REL_GCR_GL1_INV);
+        push(pkt3(OP_RELEASE_MEM, 7u, 0x00u));
+        push(gcr | (EV_IDX_EOP << 8) | EV_BOTTOM_OF_PIPE_TS);
         push(rel_w2(REL_DATA_32, send_irq ? REL_INT_IRQ_WC : REL_INT_WC_NO_IRQ, 1u));
         push(static_cast<uint32_t>(fence_va) & ~3u);
         push(static_cast<uint32_t>(fence_va >> 32));

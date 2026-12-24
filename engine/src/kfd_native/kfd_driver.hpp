@@ -275,12 +275,18 @@ public:
         // default=NONCOHERENT, alternate=COHERENT spanning [0x200000, 0x800000000000)
         // plus RUNTIME_ENABLE(mode_mask=1). Without alternate_aperture, GFX11 CPF hits
         // PERMISSION_FAULTS=0x3 on GTT wptr polling.
+        auto res = drv->arena_.reserve(vram_cap_bytes);
+        if (!res) return Unexpected(res.error());
+
+        // Split cache policy cleanly:
+        //   - default_policy   = NONCOHERENT (MTYPE_NC: full 64 MiB MALL + GL2 on all VRAM & HSACO!)
+        //   - alternate_policy = COHERENT    (ONLY on the 4 GiB GTT slab: rings, wptr, GttControlSlot, KernargArena!)
         kfd_ioctl_set_memory_policy_args pol{};
         pol.gpu_id                  = drv->topo_.gpu_id;
         pol.default_policy          = KFD_IOC_CACHE_POLICY_NONCOHERENT;
         pol.alternate_policy        = KFD_IOC_CACHE_POLICY_COHERENT;
-        pol.alternate_aperture_base = 0x200000ull;
-        pol.alternate_aperture_size = 0x7fffffe00000ull;
+        pol.alternate_aperture_base = drv->arena_.gtt_base();
+        pol.alternate_aperture_size = drv->arena_.gtt_size();
         if (::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_SET_MEMORY_POLICY, &pol) != 0) {
             return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_SET_MEMORY_POLICY failed");
         }
@@ -290,9 +296,6 @@ public:
             rte.mode_mask = 1u;
             (void)::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_RUNTIME_ENABLE, &rte);
         }
-
-        auto res = drv->arena_.reserve(vram_cap_bytes);
-        if (!res) return Unexpected(res.error());
 
         // Initialize KFD event page (matches ROCr & tinygrad KFDIface)
         auto ev_page = drv->alloc_buffer(MemoryDomain::GttCoherent, 0x8000u, true);
@@ -332,7 +335,7 @@ public:
                 flags |= abi::kAllocGtt | abi::kAllocCoherent | abi::kAllocUncached;
                 break;
             case MemoryDomain::ExecutableHsaco:
-                flags |= abi::kAllocGtt | abi::kAllocCoherent | abi::kAllocExecutable;
+                flags |= abi::kAllocVram | abi::kAllocPublic | abi::kAllocExecutable;
                 break;
             case MemoryDomain::ScratchRing:
                 flags |= abi::kAllocVram;

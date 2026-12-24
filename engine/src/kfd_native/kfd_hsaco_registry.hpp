@@ -34,6 +34,10 @@ public:
 
     void reset() noexcept { cursor_ = 0; }
 
+    [[nodiscard]] uint8_t* peek_next_host_ptr() noexcept {
+        return static_cast<uint8_t*>(buf_.host_ptr) + abi::align_up(cursor_, 64ull);
+    }
+
     struct PackedArg {
         uint64_t gpu_va{0};
         const uint32_t* cpu_u32{nullptr};
@@ -136,6 +140,15 @@ public:
             }
         }
         return nullptr;
+    }
+
+    [[nodiscard]] uint64_t find_object_va(std::string_view substr) const noexcept {
+        for (const auto& m : modules_) {
+            for (const auto& [name, va] : m.image.objects) {
+                if (name.find(substr) != std::string::npos) return va;
+            }
+        }
+        return 0ull;
     }
 
     // Packs explicit + COv5 implicit args and emits PM4 dispatch into a StaticIB.

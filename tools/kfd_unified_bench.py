@@ -499,7 +499,12 @@ def main() -> int:
     fixed_runs = [run_case(p["id"], p["prompt"], ["--max-tokens", "129"]) for p in fixed_prompts]
     chat_runs = [run_case(p["id"], p["prompt"], ["--chat", "--max-tokens", "96"]) for p in chat_prompts]
     needle_runs = [
-        run_case(f"needle_{i}", c["prompt"], ["--chat", "--max-tokens", "64"], expect_substr=c.get("expected"))
+        run_case(
+            f"needle_{i}",
+            c["prompt"] if isinstance(c, dict) else c[2],
+            ["--chat", "--max-tokens", "64"],
+            expect_substr=c.get("expected") if isinstance(c, dict) else c[1],
+        )
         for i, c in enumerate(NEEDLE_CASES)
     ]
     wrap_runs = [run_case("swa_wrap_2132", WRAP_PROMPT, ["--chat", "--max-tokens", "32"])] if args.include_wrap else []

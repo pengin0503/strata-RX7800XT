@@ -814,8 +814,8 @@ inline bool dispatch_moe_route_and_pack_dedup_wave32(
     if (!logits || !ids || !weights || !ws.valid_for_dedup(B, n_expert, top_k)) return false;
 #if defined(STRATA_MOE_HAS_EXT_WAVE3)
     const auto gate_plan = ::strata::gfx1101::ext_wave3::plan_moe_gate_wave32(
-        static_cast<uint32_t>(n_expert), static_cast<uint32_t>(top_k));
-    if (gate_plan.threads_per_block == 0U) return false;
+        static_cast<uint32_t>(B), static_cast<uint32_t>(n_expert));
+    if (gate_plan.waves_needed == 0U) return false;
 #endif
     const int n_slots = B * top_k;
     const bool nw2 = (n_slots <= 64);

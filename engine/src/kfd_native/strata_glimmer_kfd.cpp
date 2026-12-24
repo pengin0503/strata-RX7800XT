@@ -845,8 +845,13 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] Insufficient SWA slack for 16-row linear batch (swa_cap=" << swa_cap << ")\n";
         return 1;
     }
+    const int32_t glob_fp16_cap = kv_2bit
+        ? static_cast<int32_t>(std::min<uint32_t>(
+              static_cast<uint32_t>(ctx_len),
+              kv2bit::OskarKivi2BitConfig::kSinkTokens + kv2bit::OskarKivi2BitConfig::kRecentTokens))
+        : ctx_len;
     const uint64_t swa_kv_bytes  = static_cast<uint64_t>(swa_cap) * KV * sizeof(uint16_t);
-    const uint64_t glob_kv_bytes = static_cast<uint64_t>(ctx_len) * KV * sizeof(uint16_t);
+    const uint64_t glob_kv_bytes = static_cast<uint64_t>(glob_fp16_cap) * KV * sizeof(uint16_t);
     uint64_t total_kv_bytes = 0;
     for (uint32_t l = 0; l < L; ++l) {
         const uint64_t per = GlimmerConfig::is_global_layer(l) ? glob_kv_bytes : swa_kv_bytes;

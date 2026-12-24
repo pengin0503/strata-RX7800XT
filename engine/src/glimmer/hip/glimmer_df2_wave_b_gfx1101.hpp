@@ -13,7 +13,7 @@
 // engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip under STRATA_NATIVE_KFD_ONLY.
 
 // Helper: merge (v, idx) into a per-lane Top-2 pair (v0 >= v1).
-__device__ __forceinline__ void df2_top2_insert(
+__device__ __forceinline__ void df2_waveb_top2_insert(
     float v, int32_t idx, float& v0, int32_t& i0, float& v1, int32_t& i1) {
   if (v > v0 || (v == v0 && idx < i0)) {
     v1 = v0;
@@ -53,7 +53,7 @@ __device__ __forceinline__ void df2_wave32_top2_reduce(
 //    ABI: strata::kfd::Df2Q6kTop2ShortlistArgs (64 B)
 //    Grid: (num_tiles, 1, 1), Block: (128, 1, 1)  [4 waves x 32 lanes]
 // ----------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(128) gemm_wmma_q6k_df2_top2_shortlist_kernel(
+extern "C" __global__ void __launch_bounds__(128, 1) gemm_wmma_q6k_df2_top2_shortlist_kernel(
     const uint8_t* __restrict__ d_w_q6k_rep16,
     const uint16_t* __restrict__ d_x_f16,
     const int32_t* __restrict__ d_slot_to_tok,
@@ -82,10 +82,10 @@ extern "C" __global__ void __launch_bounds__(128) gemm_wmma_q6k_df2_top2_shortli
   const int grp_end = static_cast<int>((static_cast<int64_t>(tile_id + 1) * total_grps) / num_tiles);
 
   for (int m_base = 0; m_base < M_slots; m_base += 4) {
-    float best_v0[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-    float best_v1[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-    int32_t best_i0[4] = {-1, -1, -1, -1};
-    int32_t best_i1[4] = {-1, -1, -1, -1};
+    float bv0_0 = -INFINITY, bv0_1 = -INFINITY, bv0_2 = -INFINITY, bv0_3 = -INFINITY;
+    float bv1_0 = -INFINITY, bv1_1 = -INFINITY, bv1_2 = -INFINITY, bv1_3 = -INFINITY;
+    int32_t bi0_0 = -1, bi0_1 = -1, bi0_2 = -1, bi0_3 = -1;
+    int32_t bi1_0 = -1, bi1_1 = -1, bi1_2 = -1, bi1_3 = -1;
 
     for (int grp = grp_beg + wave; grp < grp_end; grp += 4) {
       const int n_row = grp * 16 + lane16;
@@ -102,12 +102,12 @@ extern "C" __global__ void __launch_bounds__(128) gemm_wmma_q6k_df2_top2_shortli
         const uint4* qh_arr = reinterpret_cast<const uint4*>(tile + 288);
         const uint4* ql_arr = reinterpret_cast<const uint4*>(tile + 1312);
 
-#pragma unroll
+#pragma unroll 1
         for (int n128 = 0; n128 < 2; ++n128) {
           const uint4 qh_u4 = qh_arr[n128 * 32 + lane];
           const uint4 ql0_u4 = ql_arr[(n128 * 2 + 0) * 32 + lane];
           const uint4 ql1_u4 = ql_arr[(n128 * 2 + 1) * 32 + lane];
-#pragma unroll
+#pragma unroll 1
           for (int q_grp = 0; q_grp < 4; ++q_grp) {
             const uint4 ql_u4 = (q_grp & 1) ? ql1_u4 : ql0_u4;
             const int ql_shift = (q_grp >= 2) ? 4 : 0;
@@ -132,27 +132,21 @@ extern "C" __global__ void __launch_bounds__(128) gemm_wmma_q6k_df2_top2_shortli
         const int32_t tok_id = (use_remap && d_slot_to_tok != nullptr)
                                    ? d_slot_to_tok[n_row]
                                    : n_row;
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-          if (m_base + r < M_slots) {
-            const int vg = r >> 1;
-            const int want_hi = r & 1;
-            if (is_hi == want_hi) {
-              const float val = acc[vg] * output_mult;
-              df2_top2_insert(val, tok_id, best_v0[r], best_i0[r], best_v1[r], best_i1[r]);
-            }
-          }
+        const float v_even = acc[0] * output_mult;
+        const float v_odd  = acc[1] * output_mult;
+        if (!is_hi) {
+          if (m_base + 0 < M_slots) df2_waveb_top2_insert(v_even, tok_id, bv0_0, bi0_0, bv1_0, bi1_0);
+          if (m_base + 2 < M_slots) df2_waveb_top2_insert(v_odd,  tok_id, bv0_2, bi0_2, bv1_2, bi1_2);
+        } else {
+          if (m_base + 1 < M_slots) df2_waveb_top2_insert(v_even, tok_id, bv0_1, bi0_1, bv1_1, bi1_1);
+          if (m_base + 3 < M_slots) df2_waveb_top2_insert(v_odd,  tok_id, bv0_3, bi0_3, bv1_3, bi1_3);
         }
       }
     }
 
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
+    const auto emit_row = [&](int r, float wv0, int32_t wi0, float wv1, int32_t wi1) {
       const int row = m_base + r;
-      if (row >= M_slots) break;
-
-      float wv0 = best_v0[r], wv1 = best_v1[r];
-      int32_t wi0 = best_i0[r], wi1 = best_i1[r];
+      if (row >= M_slots) return;
       df2_wave32_top2_reduce(wv0, wi0, wv1, wi1);
       if (lane == 0) {
         s_wave_v[wave][0] = wv0;
@@ -167,8 +161,8 @@ extern "C" __global__ void __launch_bounds__(128) gemm_wmma_q6k_df2_top2_shortli
         int32_t fi0 = -1, fi1 = -1;
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
-          df2_top2_insert(s_wave_v[w][0], s_wave_i[w][0], fv0, fi0, fv1, fi1);
-          df2_top2_insert(s_wave_v[w][1], s_wave_i[w][1], fv0, fi0, fv1, fi1);
+          df2_waveb_top2_insert(s_wave_v[w][0], s_wave_i[w][0], fv0, fi0, fv1, fi1);
+          df2_waveb_top2_insert(s_wave_v[w][1], s_wave_i[w][1], fv0, fi0, fv1, fi1);
         }
         const size_t out_off = (static_cast<size_t>(row) * num_tiles + tile_id) * 2ULL;
         d_part_val[out_off + 0] = fv0;
@@ -177,7 +171,11 @@ extern "C" __global__ void __launch_bounds__(128) gemm_wmma_q6k_df2_top2_shortli
         d_part_idx[out_off + 1] = fi1;
       }
       __syncthreads();
-    }
+    };
+    emit_row(0, bv0_0, bi0_0, bv1_0, bi1_0);
+    emit_row(1, bv0_1, bi0_1, bv1_1, bi1_1);
+    emit_row(2, bv0_2, bi0_2, bv1_2, bi1_2);
+    emit_row(3, bv0_3, bi0_3, bv1_3, bi1_3);
   }
 }
 
@@ -206,8 +204,8 @@ extern "C" __global__ void __launch_bounds__(32) df2_top2_merge_kernel(
 
   for (int t = lane; t < num_tiles; t += 32) {
     const size_t p = row_off + static_cast<size_t>(t) * 2ULL;
-    df2_top2_insert(d_part_val[p + 0], d_part_idx[p + 0], v0, i0, v1, i1);
-    df2_top2_insert(d_part_val[p + 1], d_part_idx[p + 1], v0, i0, v1, i1);
+    df2_waveb_top2_insert(d_part_val[p + 0], d_part_idx[p + 0], v0, i0, v1, i1);
+    df2_waveb_top2_insert(d_part_val[p + 1], d_part_idx[p + 1], v0, i0, v1, i1);
   }
 
   df2_wave32_top2_reduce(v0, i0, v1, i1);

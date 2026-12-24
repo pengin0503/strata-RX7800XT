@@ -75,7 +75,7 @@ function findModelDir() {
   return existsSync(homeDir) ? homeDir : '';
 }
 
-function discoverAssets(modelDir) {
+export function discoverGlimmerAssets(modelDir) {
   const assets = {
     modelDir,
     baseModel: '',
@@ -83,8 +83,33 @@ function discoverAssets(modelDir) {
     loras: [],
   };
   if (!modelDir || !existsSync(modelDir)) return assets;
-  const baseCandidate = join(modelDir, 'IQ3_XXS', 'Muse-Glimmer-1.5-30B-IQ3_XXS.gguf');
-  if (existsSync(baseCandidate)) assets.baseModel = baseCandidate;
+  const preferredBaseCandidates = [
+    join(modelDir, 'KLDQ-v4', 'Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf'),
+    join(modelDir, 'IQ3_XXS', 'Muse-Glimmer-1.5-30B-IQ3_XXS.gguf'),
+  ];
+  for (const candidate of preferredBaseCandidates) {
+    if (existsSync(candidate)) {
+      assets.baseModel = candidate;
+      break;
+    }
+  }
+  if (!assets.baseModel) {
+    const scanDirs = [join(modelDir, 'KLDQ-v4'), modelDir];
+    for (const dir of scanDirs) {
+      if (!existsSync(dir)) continue;
+      try {
+        const match = readdirSync(dir)
+          .filter(e => /\.gguf$/i.test(e) && !/(?:dflash|lora|mmproj)/i.test(e))
+          .sort()[0];
+        if (match) {
+          assets.baseModel = join(dir, match);
+          break;
+        }
+      } catch {
+        // ignore read errors
+      }
+    }
+  }
   const dfCandidate = join(modelDir, 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf');
   if (existsSync(dfCandidate)) assets.dflashModel = dfCandidate;
 
@@ -103,6 +128,8 @@ function discoverAssets(modelDir) {
   assets.loras.sort((a, b) => a.name.localeCompare(b.name));
   return assets;
 }
+
+const discoverAssets = discoverGlimmerAssets;
 
 export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
   const repoRoot = resolve(rootDir || join(process.cwd(), '..', '..'));

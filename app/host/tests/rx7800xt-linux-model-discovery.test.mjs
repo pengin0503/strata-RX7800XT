@@ -28,6 +28,7 @@ describe("getDefaultLinuxModelDirs", () => {
     assert.deepEqual(dirs, [
       "/mnt/nvme/strata-models",
       "/home/tester/models",
+      "/home/tester/muse-glimmer-1.5",
       "/home/tester/.cache/strata/models",
       "/home/tester/.local/share/strata/models",
       "/home/tester/Strata/models",
@@ -52,6 +53,7 @@ describe("getDefaultLinuxModelDirs", () => {
       "/mnt/k-drive/Models",
       "/data/llm-cache",
       "/home/tester/models",
+      "/home/tester/muse-glimmer-1.5",
       "/home/tester/.cache/strata/models",
       "/home/tester/.local/share/strata/models",
       "/home/tester/Strata/models",
@@ -68,6 +70,7 @@ describe("getDefaultLinuxModelDirs", () => {
 
     assert.deepEqual(dirs, [
       "/home/tester/models",
+      "/home/tester/muse-glimmer-1.5",
       "/home/tester/.cache/strata/models",
       "/home/tester/.local/share/strata/models",
       "/home/tester/Strata/models",
@@ -85,6 +88,7 @@ describe("getDefaultLinuxModelDirs", () => {
 
     assert.deepEqual(dirs, [
       "/home/tester/models",
+      "/home/tester/muse-glimmer-1.5",
       "/home/tester/.cache/strata/models",
       "/home/tester/.local/share/strata/models",
       "/home/tester/Strata/models",

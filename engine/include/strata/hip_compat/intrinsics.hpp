@@ -6,6 +6,7 @@
 
 #if defined(__HIPCC__)
 #include <hip/hip_version.h>
+#include <hip/hip_bf16.h>
 
 #include <cstdint>
 

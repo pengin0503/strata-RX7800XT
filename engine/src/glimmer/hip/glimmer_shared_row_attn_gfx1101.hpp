@@ -84,9 +84,12 @@ glimmer_shared_row_attn_split64_f16_kernel(
   if (base_pos < 0) base_pos = 0;
   if (!is_swa && base_pos >= kv_cap) base_pos = kv_cap - 1;
 
-  // Shared KV tile staging (4,352 B + 6,144 B = 10,496 B; well under 32 KiB for 2 CTAs/CU)
+  // Shared KV tile staging (4,352 B + 6,144 B + 192 B = 10,688 B; well under 32 KiB)
   __shared__ uint16_t s_K[kTileKeys][kKStride];
   __shared__ uint16_t s_VT[kHeadDim][kVStride];
+  __shared__ int      s_q_lo[kTileKeys];
+  __shared__ int      s_q_hi[kTileKeys];
+  __shared__ unsigned s_q_mask[kTileKeys];
 
   // Determine CTA-wide visible absolute key range [k_min, k_limit]
   int q_min_pos = base_pos + (is_tree ? depth[m_base] : m_base);
@@ -116,26 +119,22 @@ glimmer_shared_row_attn_split64_f16_kernel(
     o_acc[r][3] = 0.0f;
   }
 
-  float q_reg[kTileKeys][4];
-  int   q_lo[kTileKeys];
-  int   q_hi[kTileKeys];
-  unsigned q_mask[kTileKeys];
   const unsigned node_mask = (M >= 32) ? ~0u : ((1u << M) - 1u);
-#pragma unroll
-  for (int r = 0; r < kTileKeys; ++r) {
-    if (r >= cur_m) break;
-    const int row = m_base + r;
-    int rp = base_pos + (is_tree ? depth[row] : row);
-    if (!is_swa && rp >= kv_cap) rp = kv_cap - 1;
-    q_hi[r] = rp;
-    q_lo[r] = (is_swa && rp >= swa_window) ? (rp - swa_window + 1) : 0;
-    q_mask[r] = is_tree ? (static_cast<unsigned>(masks[row]) & node_mask) : 0u;
-    const size_t q_off = (static_cast<size_t>(row) * kNumQHeads + static_cast<size_t>(qh)) * kHeadDim + d_base;
-    q_reg[r][0] = Q[q_off + 0] * kAttnScale;
-    q_reg[r][1] = Q[q_off + 1] * kAttnScale;
-    q_reg[r][2] = Q[q_off + 2] * kAttnScale;
-    q_reg[r][3] = Q[q_off + 3] * kAttnScale;
+  if (tid < kTileKeys) {
+    if (tid < cur_m) {
+      const int row = m_base + tid;
+      int rp = base_pos + (is_tree ? depth[row] : row);
+      if (!is_swa && rp >= kv_cap) rp = kv_cap - 1;
+      s_q_hi[tid] = rp;
+      s_q_lo[tid] = (is_swa && rp >= swa_window) ? (rp - swa_window + 1) : 0;
+      s_q_mask[tid] = is_tree ? (static_cast<unsigned>(masks[row]) & node_mask) : 0u;
+    } else {
+      s_q_hi[tid] = -1;
+      s_q_lo[tid] = 0;
+      s_q_mask[tid] = 0u;
+    }
   }
+  __syncthreads();
 
   // Absolute split ownership: (s % num_splits) == split_id
   const int rem = s_begin % num_splits;
@@ -171,72 +170,79 @@ glimmer_shared_row_attn_split64_f16_kernel(
       __syncthreads();
 
       // Per-query-row accumulation with exact Masked-V zeroing for partially visible tiles.
-    #pragma unroll
-  for (int r = 0; r < kTileKeys; ++r) {
-    if (r >= cur_m) break;
-        if (k_end < q_lo[r] || k_start > q_hi[r]) continue;
-        const bool is_partial = (k_start < q_lo[r]) || (k_end > q_hi[r]);
-        for (int kr = 0; kr < kTileKeys; ++kr) {
-          const int kp = k_start + kr;
-          if (kp < q_lo[r] || kp > q_hi[r]) continue;
+#pragma unroll
+      for (int r = 0; r < kTileKeys; ++r) {
+        if (r < cur_m) {
+          const int qlo = s_q_lo[r];
+          const int qhi = s_q_hi[r];
+          if (!(k_end < qlo || k_start > qhi)) {
+            const bool is_partial = (k_start < qlo) || (k_end > qhi);
+            const size_t q_off = (static_cast<size_t>(m_base + r) * kNumQHeads + static_cast<size_t>(qh)) * kHeadDim + d_base;
+            const float qr0 = Q[q_off + 0] * kAttnScale;
+            const float qr1 = Q[q_off + 1] * kAttnScale;
+            const float qr2 = Q[q_off + 2] * kAttnScale;
+            const float qr3 = Q[q_off + 3] * kAttnScale;
+            const unsigned qm = s_q_mask[r];
+            for (int kr = 0; kr < kTileKeys; ++kr) {
+              const int kp = k_start + kr;
+              if (kp < qlo || kp > qhi) continue;
 
-          float k0, k1, k2, k3;
-          float v0, v1, v2, v3;
-          if (is_tree && kp >= base_pos) {
-            // Tree path: resolve ancestor slot at depth (kp - base_pos) from q_mask[r]
-            const int target_depth = kp - base_pos;
-            int tree_slot = -1;
-            unsigned act = q_mask[r];
-            while (act) {
-              const int cand = __ffs(act) - 1;
-              act &= act - 1;
-              if (depth[cand] == target_depth) {
-                tree_slot = cand;
-                break;
+              float k0, k1, k2, k3;
+              float v0, v1, v2, v3;
+              if (is_tree && kp >= base_pos) {
+                const int target_depth = kp - base_pos;
+                int tree_slot = -1;
+                unsigned act = qm;
+                while (act) {
+                  const int cand = __ffs(act) - 1;
+                  act &= act - 1;
+                  if (depth[cand] == target_depth) {
+                    tree_slot = cand;
+                    break;
+                  }
+                }
+                if (tree_slot < 0) continue;
+                const size_t toff = (static_cast<size_t>(tree_slot) * kNumKvHeads + static_cast<size_t>(kvh)) * kHeadDim + d_base;
+                k0 = sr_f16_to_f32(tree_k_f16[toff + 0]);
+                k1 = sr_f16_to_f32(tree_k_f16[toff + 1]);
+                k2 = sr_f16_to_f32(tree_k_f16[toff + 2]);
+                k3 = sr_f16_to_f32(tree_k_f16[toff + 3]);
+                v0 = sr_f16_to_f32(tree_v_f16[toff + 0]);
+                v1 = sr_f16_to_f32(tree_v_f16[toff + 1]);
+                v2 = sr_f16_to_f32(tree_v_f16[toff + 2]);
+                v3 = sr_f16_to_f32(tree_v_f16[toff + 3]);
+              } else {
+                k0 = sr_f16_to_f32(s_K[kr][d_base + 0]);
+                k1 = sr_f16_to_f32(s_K[kr][d_base + 1]);
+                k2 = sr_f16_to_f32(s_K[kr][d_base + 2]);
+                k3 = sr_f16_to_f32(s_K[kr][d_base + 3]);
+                v0 = (is_partial && (kp > qhi || kp < qlo)) ? 0.0f : sr_f16_to_f32(s_VT[d_base + 0][kr]);
+                v1 = (is_partial && (kp > qhi || kp < qlo)) ? 0.0f : sr_f16_to_f32(s_VT[d_base + 1][kr]);
+                v2 = (is_partial && (kp > qhi || kp < qlo)) ? 0.0f : sr_f16_to_f32(s_VT[d_base + 2][kr]);
+                v3 = (is_partial && (kp > qhi || kp < qlo)) ? 0.0f : sr_f16_to_f32(s_VT[d_base + 3][kr]);
+              }
+
+              float dot = qr0 * k0 + qr1 * k1 + qr2 * k2 + qr3 * k3;
+              dot += __shfl_xor(dot, 16, 32);
+              dot += __shfl_xor(dot, 8, 32);
+              dot += __shfl_xor(dot, 4, 32);
+              dot += __shfl_xor(dot, 2, 32);
+              dot += __shfl_xor(dot, 1, 32);
+
+              if (isfinite(dot)) {
+                const float new_max = fmaxf(m_acc[r], dot);
+                const float a_exp = (m_acc[r] - new_max) * kLog2E;
+                const float p_exp = (dot - new_max) * kLog2E;
+                const float alpha = (l_acc[r] == 0.0f || a_exp < -126.9f) ? 0.0f : exp2f(a_exp);
+                const float p = (p_exp < -126.9f) ? 0.0f : exp2f(p_exp);
+                l_acc[r] = l_acc[r] * alpha + p;
+                o_acc[r][0] = o_acc[r][0] * alpha + p * v0;
+                o_acc[r][1] = o_acc[r][1] * alpha + p * v1;
+                o_acc[r][2] = o_acc[r][2] * alpha + p * v2;
+                o_acc[r][3] = o_acc[r][3] * alpha + p * v3;
+                m_acc[r] = new_max;
               }
             }
-            if (tree_slot < 0) continue;
-            const size_t toff = (static_cast<size_t>(tree_slot) * kNumKvHeads + static_cast<size_t>(kvh)) * kHeadDim + d_base;
-            k0 = sr_f16_to_f32(tree_k_f16[toff + 0]);
-            k1 = sr_f16_to_f32(tree_k_f16[toff + 1]);
-            k2 = sr_f16_to_f32(tree_k_f16[toff + 2]);
-            k3 = sr_f16_to_f32(tree_k_f16[toff + 3]);
-            v0 = sr_f16_to_f32(tree_v_f16[toff + 0]);
-            v1 = sr_f16_to_f32(tree_v_f16[toff + 1]);
-            v2 = sr_f16_to_f32(tree_v_f16[toff + 2]);
-            v3 = sr_f16_to_f32(tree_v_f16[toff + 3]);
-          } else {
-            k0 = sr_f16_to_f32(s_K[kr][d_base + 0]);
-            k1 = sr_f16_to_f32(s_K[kr][d_base + 1]);
-            k2 = sr_f16_to_f32(s_K[kr][d_base + 2]);
-            k3 = sr_f16_to_f32(s_K[kr][d_base + 3]);
-            // Masked-V zeroing guaranteed: only valid (kp in [q_lo, q_hi]) enter PV accumulation.
-            v0 = (is_partial && (kp > q_hi[r] || kp < q_lo[r])) ? 0.0f : sr_f16_to_f32(s_VT[d_base + 0][kr]);
-            v1 = (is_partial && (kp > q_hi[r] || kp < q_lo[r])) ? 0.0f : sr_f16_to_f32(s_VT[d_base + 1][kr]);
-            v2 = (is_partial && (kp > q_hi[r] || kp < q_lo[r])) ? 0.0f : sr_f16_to_f32(s_VT[d_base + 2][kr]);
-            v3 = (is_partial && (kp > q_hi[r] || kp < q_lo[r])) ? 0.0f : sr_f16_to_f32(s_VT[d_base + 3][kr]);
-          }
-
-          float dot = q_reg[r][0] * k0 + q_reg[r][1] * k1 + q_reg[r][2] * k2 + q_reg[r][3] * k3;
-          // Wave32 full-head reduction across 32 lanes
-          dot += __shfl_xor(dot, 16, 32);
-          dot += __shfl_xor(dot, 8, 32);
-          dot += __shfl_xor(dot, 4, 32);
-          dot += __shfl_xor(dot, 2, 32);
-          dot += __shfl_xor(dot, 1, 32);
-
-          if (isfinite(dot)) {
-            const float new_max = fmaxf(m_acc[r], dot);
-            const float a_exp = (m_acc[r] - new_max) * kLog2E;
-            const float p_exp = (dot - new_max) * kLog2E;
-            const float alpha = (l_acc[r] == 0.0f || a_exp < -126.9f) ? 0.0f : exp2f(a_exp);
-            const float p = (p_exp < -126.9f) ? 0.0f : exp2f(p_exp);
-            l_acc[r] = l_acc[r] * alpha + p;
-            o_acc[r][0] = o_acc[r][0] * alpha + p * v0;
-            o_acc[r][1] = o_acc[r][1] * alpha + p * v1;
-            o_acc[r][2] = o_acc[r][2] * alpha + p * v2;
-            o_acc[r][3] = o_acc[r][3] * alpha + p * v3;
-            m_acc[r] = new_max;
           }
         }
       }
@@ -247,18 +253,19 @@ glimmer_shared_row_attn_split64_f16_kernel(
   // Write partial outputs for (row, qh, split_id)
 #pragma unroll
   for (int r = 0; r < kTileKeys; ++r) {
-    if (r >= cur_m) break;
-    const int row = m_base + r;
-    const size_t ml_idx = (static_cast<size_t>(row) * kNumQHeads + static_cast<size_t>(qh)) * static_cast<size_t>(num_splits) + static_cast<size_t>(split_id);
-    if (lane == 0) {
-      part_m[ml_idx] = m_acc[r];
-      part_l[ml_idx] = l_acc[r];
+    if (r < cur_m) {
+      const int row = m_base + r;
+      const size_t ml_idx = (static_cast<size_t>(row) * kNumQHeads + static_cast<size_t>(qh)) * static_cast<size_t>(num_splits) + static_cast<size_t>(split_id);
+      if (lane == 0) {
+        part_m[ml_idx] = m_acc[r];
+        part_l[ml_idx] = l_acc[r];
+      }
+      const size_t o_base = ml_idx * kHeadDim + d_base;
+      part_o[o_base + 0] = o_acc[r][0];
+      part_o[o_base + 1] = o_acc[r][1];
+      part_o[o_base + 2] = o_acc[r][2];
+      part_o[o_base + 3] = o_acc[r][3];
     }
-    const size_t o_base = ml_idx * kHeadDim + d_base;
-    part_o[o_base + 0] = o_acc[r][0];
-    part_o[o_base + 1] = o_acc[r][1];
-    part_o[o_base + 2] = o_acc[r][2];
-    part_o[o_base + 3] = o_acc[r][3];
   }
 }
 

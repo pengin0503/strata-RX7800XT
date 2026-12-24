@@ -1,7 +1,7 @@
 import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { Screen } from './layout';
-import { Btn, ErrorNotice, Icon } from './ui';
+import { Btn, ErrorNotice, Icon, Select } from './ui';
 import { api } from '../lib/client';
 import { useImeKeys } from '../lib/ime-keys';
 import { parseLocation } from '../lib/router';
@@ -10,11 +10,91 @@ import { nativeCatalogModels, catalogVersionLabel } from '../lib/native-catalog'
 import { sizeGb } from '../lib/format';
 import { NativeProgress } from './NativeModels';
 import { ownFilesVision } from '../lib/own-files-vision';
+import { GlimmerLocalCard } from './GlimmerLocalCard';
 
 import { cleanDisplayName, customTarget, suggestedDisplayName } from '../lib/custom-models';
 
 /** `custom`: the files are not a build Strata publishes (a fine-tune, a merge, another maker's quantization) but have the layout of a model its engines run: they are used in place under a name the person chooses. */
 interface Preview { path: string; preview: { model_dir?: string; file_kind?: 'gguf' | 'strata' | 'mix'; plain_issues?: string[]; already_set_up?: { data_dir?: string | null; pack?: string | null } | null; file_count: number; total_bytes: number; file_set_status: string; issues: string[]; messages?: string[]; projectors?: { name: string; status: string; pinned: boolean; plain: string }[]; reads_pictures?: boolean; candidate_selection: { family: string; model: string; custom?: boolean; launch_only?: boolean; suggested_label?: string; family_title?: string; base_family?: string; base_model?: string } | null } }
+
+interface DiscoveredItem {
+    kind: 'model' | 'ple' | 'drafter' | 'lora';
+    family: string;
+    name: string;
+    path: string;
+    sizeBytes?: number;
+    sizeGib?: number | null;
+    recommendedPresetId?: string | null;
+}
+
+interface LinuxModelsPayload {
+    ok: boolean;
+    models?: DiscoveredItem[];
+    items?: DiscoveredItem[];
+}
+
+interface OptimizedPresetItem {
+    id: string;
+    labelJa?: string;
+    labelEn?: string;
+    family?: string;
+    badgeJa?: string;
+    kvFormat?: string;
+    maxContext?: number;
+    pleIo?: string;
+    drafter?: string;
+    visionMode?: string;
+    descriptionJa?: string;
+}
+
+interface OptimizedPresetsPayload {
+    ok: boolean;
+    presets?: Record<string, OptimizedPresetItem>;
+    activePresetId?: string | null;
+    osProfile?: string | null;
+    paths?: Record<string, string>;
+}
+
+const CONTEXT_OPTIONS = [
+    { value: '8192', label: '8K (8,192)' },
+    { value: '32768', label: '32K (32,768)' },
+    { value: '65536', label: '64K (65,536)' },
+    { value: '131072', label: '128K (131,072)' },
+    { value: '262144', label: '256K (262,144 · 推奨)' },
+    { value: '524288', label: '512K (524,288 · 単一ストリーム)' },
+];
+
+const KV_OPTIONS = [
+    { value: 'k5v4', label: 'k5v4 (RX 7800 XT 推奨 · 262K 1.52 GiB)' },
+    { value: 'k8v4', label: 'k8v4 (高精度省VRAM)' },
+    { value: 'q8_0', label: 'q8_0 (Glimmer 256K 推奨)' },
+    { value: 'int8', label: 'int8 (標準)' },
+    { value: 'fp16', label: 'fp16 (短文・最高精度)' },
+];
+
+const DRAFTER_OPTIONS = [
+    { value: 'auto', label: '自動 (auto)' },
+    { value: 'hybrid-dmtp', label: 'Hybrid DMTP (Qwen4 推奨)' },
+    { value: 'dflash2', label: 'DFlash-2 (Muse Glimmer / 高速投機)' },
+    { value: 'off', label: 'オフ (投機デコードなし)' },
+];
+
+const PLE_IO_OPTIONS = [
+    { value: 'direct', label: 'NVMe ダイレクト (direct · 推奨)' },
+    { value: 'auto', label: '自動 (auto)' },
+    { value: 'none', label: 'なし / RAM (none)' },
+];
+
+const VISION_OPTIONS = [
+    { value: 'cpu', label: 'CPU Vision (0 GiB VRAM · 推奨)' },
+    { value: 'auto', label: '自動 (モデル付属プロジェクター使用)' },
+    { value: 'no', label: 'オフ (テキストのみ)' },
+];
+
+const OS_PROFILE_OPTIONS = [
+    { value: 'ubuntu_2404_headless', label: 'Ubuntu Headless (15,872 MiB · iGPU出力)' },
+    { value: 'ubuntu_2404_display', label: 'Ubuntu Display (15,360 MiB · dGPU出力)' },
+];
 
 /** Supported local model file formats and families for Strata's local loader. */
 export const SUPPORTED_FAMILIES_TEXT = 'Choose a complete local .gguf, .strata, or .mix model file (or a folder containing one complete model, such as Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash, Inkling-2-Mini, or other local GGUF/Strata/Mix builds).';
@@ -44,8 +124,118 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const job = native?.jobs?.find(j => j.id === jobId);
     const active = native?.jobs?.find(j => j.state === 'running');
     const [label, setLabel] = useState('');
+
+    // Model loading & RX 7800 XT optimization options
+    const [discoveredItems, setDiscoveredItems] = useState<DiscoveredItem[]>([]);
+    const [discovering, setDiscovering] = useState(false);
+    const [presets, setPresets] = useState<Record<string, OptimizedPresetItem>>({});
+    const [selectedPresetId, setSelectedPresetId] = useState<string>('qwen4_35b_k5v4_262k');
+    const [activePresetId, setActivePresetId] = useState<string | null>(null);
+    const [presetBusy, setPresetBusy] = useState(false);
+    const [presetNotice, setPresetNotice] = useState('');
+
+    const [contextLen, setContextLen] = useState<number>(262144);
+    const [kvFormat, setKvFormat] = useState<string>('k5v4');
+    const [drafting, setDrafting] = useState<string>('hybrid-dmtp');
+    const [pleIo, setPleIo] = useState<string>('direct');
+    const [visionChoice, setVisionChoice] = useState<string>('cpu');
+    const [osProfile, setOsProfile] = useState<string>('ubuntu_2404_headless');
+    const [plePath, setPlePath] = useState<string>('');
+    const [drafterPath, setDrafterPath] = useState<string>('');
+    const [loadAfter, setLoadAfter] = useState<boolean>(true);
+
+    const discoveredModels = discoveredItems
+        .filter(i => i.kind === 'model' && !/^(?:mmproj|dense\.bin|experts\.bin|expert-profile|draft_vocab|ref_base)/i.test(i.name))
+        .sort((a, b) => {
+            const rank = (f: string) => (f === 'qwen4' ? 0 : f === 'glimmer' ? 1 : f === 'nemochonk' ? 2 : 3);
+            const r = rank(a.family) - rank(b.family);
+            return r !== 0 ? r : a.name.localeCompare(b.name);
+        });
+    const discoveredPles = discoveredItems.filter(i => i.kind === 'ple');
+    const discoveredDrafters = discoveredItems.filter(i => i.kind === 'drafter');
+
+    async function refreshDiscoveryAndPresets() {
+        setDiscovering(true);
+        try {
+            const [modelsRes, presetsRes] = await Promise.all([
+                api.get<LinuxModelsPayload>('/api/rx7800xt/linux-models').catch(() => null),
+                api.get<OptimizedPresetsPayload>('/api/rx7800xt/optimized-presets').catch(() => null),
+            ]);
+            if (!mountedRef.current) return;
+            if (modelsRes?.ok && Array.isArray(modelsRes.items)) {
+                setDiscoveredItems(modelsRes.items);
+                const firstPle = modelsRes.items.find(i => i.kind === 'ple' && /q8_0/i.test(i.name))
+                    ?? modelsRes.items.find(i => i.kind === 'ple');
+                const firstDrafter = modelsRes.items.find(i => i.kind === 'drafter' && /dflash2/i.test(i.name))
+                    ?? modelsRes.items.find(i => i.kind === 'drafter');
+                if (firstPle && !plePath) setPlePath(firstPle.path);
+                if (firstDrafter && !drafterPath) setDrafterPath(firstDrafter.path);
+            }
+            if (presetsRes?.ok && presetsRes.presets) {
+                setPresets(presetsRes.presets);
+                if (presetsRes.activePresetId) {
+                    setActivePresetId(presetsRes.activePresetId);
+                    setSelectedPresetId(presetsRes.activePresetId);
+                }
+                if (presetsRes.osProfile) {
+                    setOsProfile(presetsRes.osProfile);
+                }
+            }
+        } finally {
+            if (mountedRef.current) setDiscovering(false);
+        }
+    }
+
+    useEffect(() => {
+        void refreshDiscoveryAndPresets();
+    }, []);
+
+    function selectPresetLocal(id: string) {
+        setSelectedPresetId(id);
+        const p = presets[id];
+        if (!p) return;
+        if (typeof p.maxContext === 'number' && p.maxContext > 0) setContextLen(p.maxContext);
+        if (p.kvFormat) setKvFormat(p.kvFormat);
+        if (p.drafter) setDrafting(p.drafter);
+        if (p.pleIo) setPleIo(p.pleIo);
+        if (p.visionMode) setVisionChoice(p.visionMode);
+    }
+
+    async function applyOptimizationPreset() {
+        setPresetBusy(true);
+        setPresetNotice('');
+        setError('');
+        try {
+            const res = await api.post<{ ok: boolean; activePresetId?: string }>('/api/rx7800xt/optimized-presets/apply', {
+                presetId: selectedPresetId,
+                osProfile,
+                paths: {
+                    ...(typed.trim() ? { model: typed.trim() } : {}),
+                    ...(plePath ? { ple: plePath } : {}),
+                    ...(drafterPath ? { drafter: drafterPath } : {}),
+                },
+                currentConfig: {
+                    kvFormat,
+                    maxContext: contextLen,
+                    pleIo,
+                    drafter: drafting,
+                    visionMode: visionChoice,
+                    osProfile,
+                },
+            });
+            if (!mountedRef.current) return;
+            if (res?.activePresetId) setActivePresetId(res.activePresetId);
+            setPresetNotice(`RX 7800 XT 最適化設定を保存しました (${kvFormat} / ${Math.round(contextLen / 1024)}K / ${drafting} / ${osProfile})`);
+        } catch (e) {
+            if (mountedRef.current) setError(e instanceof Error ? e.message : String(e));
+        } finally {
+            if (mountedRef.current) setPresetBusy(false);
+        }
+    }
+
     const selection = checked?.preview?.candidate_selection;
     const isCustom = selection?.custom === true;
+    const launchOnly = selection?.launch_only === true;
     const previewIssues = Array.isArray(checked?.preview?.issues) ? checked.preview.issues : [];
     const hasStructuralFileError = previewIssues.some(i => /multiple_model_groups|incomplete_or_invalid_shard_set/.test(i));
     const usable = !!checked?.preview && !!selection && !hasStructuralFileError;
@@ -81,7 +271,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
      * folder, so the prepared data is not made a second time. A folder the installer would not accept as a data folder is not passed. */
     const ownDataFolder = (() => { const d = checked?.preview?.already_set_up?.pack ? checked.preview.already_set_up.data_dir : null; return d && /strata/i.test(d.split(/[\\/]/).filter(Boolean).pop() ?? '') ? d : null; })();
     async function prepare() {
-        if (!usable || !selection || !checked)
+        if (!usable || !selection || !checked || launchOnly)
             return;
         setPending(true);
         setError('');
@@ -92,7 +282,26 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
             const customName = isCustom ? cleanDisplayName(label) : '';
             if (isCustom && !customName)
                 throw new Error('Give this model a name.');
-            const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: { family: selection.family, model: selection.model, gguf_dir: localTarget, ...(isCustom ? { custom_label: customName, drafting: 'auto' } : {}), ...(ownDataFolder && !isCustom ? { data_dir: ownDataFolder } : {}), context: isInkling ? 32768 : (native?.catalog?.recommendation?.context ?? 32768), vision: ownFilesVision(checked.preview.projectors, native?.visionReader, native?.installed?.models, selection.family), kv: 'int8', loadAfter: true } });
+            const resolvedDrafting = drafting === 'hybrid-dmtp' ? 'auto' : drafting;
+            const result = await nativeAction<NativeJob>('operations', {
+                kind: 'install',
+                args: {
+                    family: selection.family,
+                    model: selection.model,
+                    gguf_dir: localTarget,
+                    ...(isCustom ? { custom_label: customName } : {}),
+                    ...(ownDataFolder && !isCustom ? { data_dir: ownDataFolder } : {}),
+                    context: isInkling ? Math.min(contextLen, 32768) : contextLen,
+                    vision: ownFilesVision(checked.preview.projectors, native?.visionReader, native?.installed?.models, selection.family),
+                    ...(visionChoice !== 'auto' ? { vision: visionChoice } : {}),
+                    kv: kvFormat,
+                    drafting: resolvedDrafting,
+                    ...(pleIo && pleIo !== 'none' ? { ple_io: pleIo } : {}),
+                    ...(plePath ? { ple_path: plePath } : {}),
+                    ...(drafterPath && drafting !== 'off' ? { drafter_path: drafterPath } : {}),
+                    loadAfter,
+                },
+            });
             if (!mountedRef.current)
                 return;
             setJobId(result.id);
@@ -111,6 +320,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const fileCount = typeof checked?.preview?.file_count === 'number' && Number.isFinite(checked.preview.file_count) && checked.preview.file_count >= 0 ? checked.preview.file_count : 0;
     const ramGb = typeof native?.hardware?.ram_gb === 'number' && Number.isFinite(native.hardware.ram_gb) && native.hardware.ram_gb > 0 ? native.hardware.ram_gb : '—';
     const gpus = native?.hardware?.gpus ?? [];
+    const presetList = Object.values(presets);
     return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
   <div className="native-model-layout">
    <div className="stack stack--lg">
@@ -128,6 +338,130 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
      }}/></label>
      <div className="native-settings-actions"><Btn icon="folder" disabled={pending || !!active} onClick={() => void check('')}>{tr("Choose folder")}</Btn><Btn disabled={pending || !typed.trim() || !!active} onClick={() => void check(typed)}>{tr(pending && !jobId ? 'Checking…' : 'Check files')}</Btn></div>
     </section>
+
+    <section className="st-card native-choice" aria-label="検出済みローカルモデル">
+     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+      <h2 className="h4" style={{ margin: 0 }}>このPCで検出されたローカルモデル</h2>
+      <Btn size="sm" variant="secondary" disabled={discovering} onClick={() => void refreshDiscoveryAndPresets()}>
+       {discovering ? 'スキャン中…' : '再スキャン'}
+      </Btn>
+     </div>
+     {discoveredModels.length > 0 ? (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+       {discoveredModels.map(m => {
+         const gib = typeof m.sizeBytes === 'number' && m.sizeBytes > 0 ? `${(m.sizeBytes / (1024 ** 3)).toFixed(2)} GiB` : '';
+         const isSelected = typed === m.path;
+         return (
+          <div key={m.path} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', padding: '8px 10px', borderRadius: '8px', border: isSelected ? '1px solid var(--st-accent, #5b8cff)' : '1px solid var(--st-border, rgba(255,255,255,0.12))', background: isSelected ? 'rgba(91,140,255,0.08)' : 'transparent' }}>
+           <div style={{ minWidth: 0, flex: 1 }}>
+            <div className="small" style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.name}</div>
+            <div className="xs muted" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.family.toUpperCase()}{gib ? ` · ${gib}` : ''} · {m.path}</div>
+           </div>
+           <Btn size="sm" variant={isSelected ? 'primary' : 'secondary'} disabled={pending || !!active} onClick={() => {
+             setTyped(m.path);
+             if (m.recommendedPresetId && presets[m.recommendedPresetId]) {
+               selectPresetLocal(m.recommendedPresetId);
+             }
+             void check(m.path);
+           }}>選択して確認</Btn>
+          </div>
+         );
+       })}
+      </div>
+     ) : (
+      <p className="xs muted" style={{ margin: 0 }}>
+       ~/models や ~/muse-glimmer-1.5 配下の .gguf / .strata / .mix ファイルを自動検出します。
+      </p>
+     )}
+    </section>
+
+    <section className="st-card native-choice" aria-label="モデル読み込み・RX 7800 XT 最適化オプション">
+     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+      <h2 className="h4" style={{ margin: 0 }}>読み込み設定・RX 7800 XT 最適化オプション</h2>
+      {activePresetId ? <span className="xs muted">適用中: {activePresetId}</span> : null}
+     </div>
+
+     {presetList.length > 0 ? (
+      <label className="input-field">
+       <span>1-Click 最適化プリセット</span>
+       <Select
+        ariaLabel="1-Click 最適化プリセット"
+        value={selectedPresetId}
+        options={presetList.map(p => ({ value: p.id, label: `${p.labelJa ?? p.labelEn ?? p.id}${p.badgeJa ? ` (${p.badgeJa})` : ''}` }))}
+        onChange={selectPresetLocal}
+       />
+       {presets[selectedPresetId]?.descriptionJa ? <small className="muted">{presets[selectedPresetId].descriptionJa}</small> : null}
+      </label>
+     ) : null}
+
+     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+      <label className="input-field">
+       <span>コンテキスト長</span>
+       <Select ariaLabel="コンテキスト長" value={String(contextLen)} options={CONTEXT_OPTIONS} onChange={v => setContextLen(Number(v))} />
+      </label>
+      <label className="input-field">
+       <span>KV キャッシュ形式 (FP8 禁止)</span>
+       <Select ariaLabel="KV キャッシュ形式" value={kvFormat} options={KV_OPTIONS} onChange={setKvFormat} />
+      </label>
+      <label className="input-field">
+       <span>投機デコード (ドラフター)</span>
+       <Select ariaLabel="投機デコード" value={drafting} options={DRAFTER_OPTIONS} onChange={setDrafting} />
+      </label>
+      <label className="input-field">
+       <span>PLE I/O モード</span>
+       <Select ariaLabel="PLE I/O モード" value={pleIo} options={PLE_IO_OPTIONS} onChange={setPleIo} />
+      </label>
+      <label className="input-field">
+       <span>Vision 読み込みモード</span>
+       <Select ariaLabel="Vision 読み込みモード" value={visionChoice} options={VISION_OPTIONS} onChange={setVisionChoice} />
+      </label>
+      <label className="input-field">
+       <span>GPU VRAM 上限プロファイル</span>
+       <Select ariaLabel="GPU VRAM 上限プロファイル" value={osProfile} options={OS_PROFILE_OPTIONS} onChange={setOsProfile} />
+      </label>
+     </div>
+
+     {discoveredPles.length > 0 || discoveredDrafters.length > 0 ? (
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+       {discoveredPles.length > 0 ? (
+        <label className="input-field">
+         <span>PLE ファイル (任意)</span>
+         <Select
+          ariaLabel="PLE ファイル"
+          value={plePath}
+          options={[{ value: '', label: '自動 / 指定なし' }, ...discoveredPles.map(p => ({ value: p.path, label: p.name }))]}
+          onChange={setPlePath}
+         />
+        </label>
+       ) : null}
+       {discoveredDrafters.length > 0 ? (
+        <label className="input-field">
+         <span>ドラフターファイル (任意)</span>
+         <Select
+          ariaLabel="ドラフターファイル"
+          value={drafterPath}
+          options={[{ value: '', label: '自動 / 指定なし' }, ...discoveredDrafters.map(d => ({ value: d.path, label: d.name }))]}
+          onChange={setDrafterPath}
+         />
+        </label>
+       ) : null}
+      </div>
+     ) : null}
+
+     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+      <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
+       <input type="checkbox" checked={loadAfter} onChange={e => setLoadAfter(e.target.checked)} />
+       <span>準備完了後に自動でモデルを読み込む</span>
+      </label>
+      <Btn size="sm" variant="secondary" disabled={presetBusy} onClick={() => void applyOptimizationPreset()}>
+       {presetBusy ? '保存中…' : 'RX 7800 XT 最適化設定を保存'}
+      </Btn>
+     </div>
+     {presetNotice ? <p className="xs" style={{ margin: 0, color: 'var(--st-ok, #34c759)' }}>{presetNotice}</p> : null}
+    </section>
+
+    <GlimmerLocalCard />
+
     {tr(checked ? <section className="st-card native-choice">{tr(usable ? <>
       <h2 className="h3">{tr(selection?.family_title ?? family?.title ?? 'Model found')}{tr(isCustom ? <> <span className="version-tag">{tr("Custom")}</span></> : null)}</h2>
       <p><strong>{tr(isCustom ? 'Custom build' : version ? catalogVersionLabel(version) : selection?.model ?? '')}</strong> · {tr(isCustom ? (version ? `${tr('Closest build:')} ${catalogVersionLabel(version)}` : selection?.model ?? '') : selection?.model ?? '')}</p>
@@ -139,14 +473,14 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
               }
               return;
           }
-          if (e.key === 'Enter' && !pending && !active && cleanDisplayName(label)) {
+          if (e.key === 'Enter' && !launchOnly && !pending && !active && cleanDisplayName(label)) {
               e.preventDefault();
               void prepare();
           }
       }}/><small className="muted">{tr("This is how the model is listed in Strata. Your files stay where they are.")}</small></label> : null)}
-      <p className="small muted">{tr("{0} files · {1}", [fileCount, sizeGb(totalBytes / 1024 ** 3)])}</p>
+      <p className="small muted">{tr("{0} files · {1}", [fileCount, sizeGb(totalBytes / 1024 ** 3)])} · {Math.round(contextLen / 1024)}K · KV: {kvFormat} · ドラフター: {drafting}</p>
       {tr(checked.preview?.messages?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
-      <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn></div>
+      {launchOnly ? null : <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn></div>}
      </> : <>
       <h2 className="h3">{tr(found!.message)}</h2>
       <p className="small muted">{tr(found!.next)}</p>

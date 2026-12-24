@@ -3239,7 +3239,7 @@ post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel(
     int8_t* __restrict__ norm_q8,
     float* __restrict__ norm_scale,
     int M, int H, float eps_post, float eps_next) {
-  if (H <= 0 || H > 8192) return;
+  if (H <= 0 || H > 8160) return;
   const int m = blockIdx.x;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -3253,9 +3253,9 @@ post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel(
   uint16_t* n16 = norm_f16 ? (norm_f16 + static_cast<size_t>(m) * H) : nullptr;
   int8_t* nq8 = norm_q8 + static_cast<size_t>(m) * H;
 
-  const int H4 = H >> 2;  // <= 2048 -> at most 2 float4 per thread for 1024 threads!
+  const int H4 = H >> 2;  // <= 2040 -> at most 2 float4 per thread for 1024 threads!
   __shared__ float s_red[32];
-  __shared__ float s_nr[8192];
+  __shared__ float s_nr[8160];
   float4* s_nr4 = reinterpret_cast<float4*>(s_nr);
 
   // Pass 1: Read sub once into registers (2 float4/thread max) and compute sum-of-squares.
@@ -6158,6 +6158,7 @@ __global__ void __launch_bounds__(32) gqa_attn_causal_gated_q4_batched_kernel(
   }
 }
 
+#ifndef STRATA_NATIVE_KFD_ONLY
 __global__ void __launch_bounds__(128) gqa_attn_flash2_q4_prefill_kernel(
     const float* __restrict__ Q,
     const float* __restrict__ Gate,
@@ -6637,6 +6638,7 @@ __global__ void __launch_bounds__(128) gqa_attn_flash2_q4_verify_splitk_single_l
     }
   }
 }
+#endif  // !STRATA_NATIVE_KFD_ONLY
 
 template <int kSplits = 4>
 __global__ void __launch_bounds__(32) gqa_attn_q4_splitk_decode_kernel(
@@ -9058,6 +9060,7 @@ void launch_qknorm_kvstore_q4_batched(
       d_k_part, d_v_part, part_stride);
 }
 
+#ifndef STRATA_NATIVE_KFD_ONLY
 void launch_gqa_attn_flash2_q4_prefill_splitk(
     const float* d_q, const float* d_gate,
     const uint8_t* d_k_cache_q4, const uint8_t* d_v_cache_q4,
@@ -9109,6 +9112,7 @@ void launch_gqa_attn_flash2_q4_prefill(
       d_q, d_gate, d_k_cache_q4, d_v_cache_q4, d_out_f32, d_out_f16,
       M, start_pos, kv_cap, d_pos_ptr, d_out_q8, d_out_q8_scale);
 }
+#endif  // !STRATA_NATIVE_KFD_ONLY
 
 void launch_gqa_attn_causal_gated_q4_batched(
     const float* d_q, const float* d_gate,
@@ -11882,6 +11886,7 @@ void launch_gemm_wmma_iq3xxs_i8_fused_gate_up_silu(
     return;
   }
   dim3 grid((N + 63) / 64, 1);
+#ifndef STRATA_NATIVE_KFD_ONLY
   if (glimmer_iq3_i8_grid_const_enabled() && g_grid != nullptr) {
     glimmer_wmma_iq3xxs_i8_fused_gu_silu_kernel<false><<<grid, 128, 0, stream>>>(
         d_w_gate, d_w_up, d_xq8, d_xscale, g_grid, d_out_f32, d_out_f16,
@@ -11891,6 +11896,11 @@ void launch_gemm_wmma_iq3xxs_i8_fused_gate_up_silu(
         d_w_gate, d_w_up, d_xq8, d_xscale, g_grid, d_out_f32, d_out_f16,
         d_out_q8, d_out_scale, M, N, K);
   }
+#else
+  glimmer_wmma_iq3xxs_i8_fused_gu_silu_kernel<true><<<grid, 128, 4096 * sizeof(uint32_t), stream>>>(
+      d_w_gate, d_w_up, d_xq8, d_xscale, g_grid, d_out_f32, d_out_f16,
+      d_out_q8, d_out_scale, M, N, K);
+#endif
 }
 
 

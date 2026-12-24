@@ -485,7 +485,8 @@ inline bool fused_gdn_dec_inplace_step(
                 for (; d + 1 < dk; d += 2) {
                     const float s0 = row_in[d] * decay;
                     const float s1 = row_in[d + 1] * decay;
-                    rdna3_dual_fmac_f32(stk0, s0, k_vec[d], stk1, s1, k_vec[d + 1]);
+                    stk0 = std::fma(s0, k_vec[d], stk0);
+                    stk1 = std::fma(s1, k_vec[d + 1], stk1);
                 }
                 if (d < dk) {
                     stk0 = std::fma(row_in[d] * decay, k_vec[d], stk0);
@@ -501,7 +502,8 @@ inline bool fused_gdn_dec_inplace_step(
                     const float sn1 = std::fma(delta, k_vec[d + 1], row_in[d + 1] * decay);
                     row_out[d]     = sn0;
                     row_out[d + 1] = sn1;
-                    rdna3_dual_fmac_f32(y0, sn0, q_vec[d], y1, sn1, q_vec[d + 1]);
+                    y0 = std::fma(sn0, q_vec[d], y0);
+                    y1 = std::fma(sn1, q_vec[d + 1], y1);
                 }
                 if (d < dk) {
                     const float sn0 = std::fma(delta, k_vec[d], row_in[d] * decay);

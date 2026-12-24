@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const SUPPORTED_EXTENSIONS = new Set([".gguf", ".strata", ".mix1", ".bin"]);
+const SUPPORTED_EXTENSIONS = new Set([".gguf", ".strata", ".mix1", ".bin", ".df2p"]);
 
 const COMMON_LINUX_MOUNT_DIRS = Object.freeze([
   "/mnt/k-drive/Models",
@@ -22,17 +22,17 @@ const RECOMMENDED_PRESET_BY_FAMILY = Object.freeze({
 const PRESET_MATCH_SPECS = Object.freeze({
   qwen4_35b_k5v4_262k: Object.freeze({
     family: "qwen4",
-    modelTokens: Object.freeze(["k5v4", "35b", "a3b", "262k", "mix"]),
+    modelTokens: Object.freeze(["k5v4", "35b", "a3b", "262k", "mix", "swift", "heretic", "iq3_xxs", "trunk40"]),
     preferredExts: Object.freeze([".mix1", ".strata", ".gguf", ".bin"]),
-    drafterTokens: Object.freeze(["dmtp", "mtp", "qwen4"]),
+    drafterTokens: Object.freeze(["dmtp", "mtp", "qwen4", "dflash2", "df2p"]),
     allowDrafter: true,
     allowPle: true,
   }),
   muse_glimmer_15_30b_dflash2_256k: Object.freeze({
     family: "glimmer",
-    modelTokens: Object.freeze(["30b", "1.5", "15", "glimmer", "muse"]),
+    modelTokens: Object.freeze(["30b", "1.5", "15", "glimmer", "muse", "kldq", "mckp", "iq3_s"]),
     preferredExts: Object.freeze([".strata", ".mix1", ".gguf", ".bin"]),
-    drafterTokens: Object.freeze(["dflash2", "dflash-2", "dflash"]),
+    drafterTokens: Object.freeze(["1.5", "int4", "dflash2", "dflash-2", "dflash"]),
     allowDrafter: true,
     allowPle: true,
   }),
@@ -98,6 +98,7 @@ export function getDefaultLinuxModelDirs({ env = process.env, homedir = os.homed
 
   candidates.push(
     path.join(safeHome, "models"),
+    path.join(safeHome, "muse-glimmer-1.5"),
     path.join(safeHome, ".cache", "strata", "models"),
     path.join(safeHome, ".local", "share", "strata", "models"),
     path.join(safeHome, "Strata", "models"),

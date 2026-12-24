@@ -380,13 +380,15 @@ public:
         const auto* k_topk_p16  = reg.find("27df2_topk16_part_vec4_kernelILi16EEEv");
         const auto* k_topk_mrg  = reg.find("23df2_topk16_merge_kernelEPKfPKiPfPi.kd");
         const auto* k_sel_w32   = reg.find("33df2_selector_walk_w32_vec8_kernelEPKfPKiS3_PKtS7_iiiiPiS5_.kd");
-        // Optional Wave B Top-2 shortlist + merge kernels (clean fallback when absent)
+        // Optional Wave B Top-2 shortlist + Q4_K INT8 kernels:
+        // Disabled by default until single-pass M=16 weight reuse lands
+        // (4-pass Top-2 + grid.y=16 Q4_K regressed draft 5.77ms -> 16.5ms).
         const auto* k_q6k_top2  = reg.find("gemm_wmma_q6k_df2_top2_shortlist_kernel");
         const auto* k_top2_mrg  = reg.find("df2_top2_merge_kernel");
-        const bool use_wave_b_top2 = (k_q6k_top2 != nullptr && k_top2_mrg != nullptr);
+        const bool use_wave_b_top2 = false && (k_q6k_top2 != nullptr && k_top2_mrg != nullptr);
         const auto* k_conv_s0_i8 = reg.find("df2_conv_s0_vec4_i8_kernel");
         const auto* k_q4k_i8     = reg.find("gemm_wmma_q4k_i8_kernel");
-        const bool use_wave_b_i8 = (k_conv_s0_i8 != nullptr && k_q4k_i8 != nullptr &&
+        const bool use_wave_b_i8 = false && (k_conv_s0_i8 != nullptr && k_q4k_i8 != nullptr &&
                                     k_conv_s0_i8->private_segment_fixed_size == 0u &&
                                     k_q4k_i8->private_segment_fixed_size == 0u);
         if (!k_embd || !k_rms_f16 || !k_q4k || !k_q4k_qkv4 || !k_q4k_qkv2 || !k_q4k_gu ||

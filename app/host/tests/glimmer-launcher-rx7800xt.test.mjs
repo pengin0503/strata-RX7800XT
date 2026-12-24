@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS,
   buildGlimmerLinuxLaunchEnv,
   createGlimmerLauncher,
+  discoverGlimmerAssets,
 } from '../server/glimmer-launcher.mjs';
 
 test('exports expected symbols and frozen RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS', () => {
@@ -114,4 +118,24 @@ test('createGlimmerLauncher exposes expected API surface', () => {
   assert.equal(typeof launcher.stop, 'function');
   assert.equal(typeof launcher.updateLoraScale, 'function');
   assert.equal(typeof launcher.basename, 'function');
+});
+
+test('discoverGlimmerAssets prefers KLDQ-v4 MCKP-IQ3_S base model and v1.5 DFlash-2 drafter', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-glimmer-assets-'));
+  try {
+    mkdirSync(join(dir, 'KLDQ-v4'), { recursive: true });
+    const kldqPath = join(dir, 'KLDQ-v4', 'Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf');
+    const dfPath = join(dir, 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf');
+    const loraPath = join(dir, 'Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf');
+    writeFileSync(kldqPath, 'stub');
+    writeFileSync(dfPath, 'stub');
+    writeFileSync(loraPath, 'stub');
+    const assets = discoverGlimmerAssets(dir);
+    assert.equal(assets.baseModel, kldqPath);
+    assert.equal(assets.dflashModel, dfPath);
+    assert.equal(assets.loras.length, 1);
+    assert.equal(assets.loras[0].path, loraPath);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

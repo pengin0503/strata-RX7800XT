@@ -16,7 +16,6 @@
   const LANGUAGES = [["en", "English"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"], ["ja", "日本語"], ["ko", "한국어"],
                      ["pt", "Português"], ["ru", "Русский"], ["zh", "中文"], ["he", "עברית"]];
   const RTL = ["he"];                                   // the languages written right to left
-  let selection = 0;
   let lang = "en", catalog = null, rules = null;
 
   const fill = (s, vars) => String(s).replace(/\{(\w+)\}/g, (m, k) => (vars && k in vars ? String(vars[k]) : m));
@@ -59,8 +58,9 @@
 
   const known = (code) => LANGUAGES.some((l) => l[0] === code);
   // load a catalog; English, or a catalog that cannot be read, leaves the English text in the code
+  let revision = 0;
   async function setLanguage(code) {
-    const ticket = ++selection;
+    const request = ++revision;
     code = known(code) ? code : "en";
     let next = null;
     if (code !== "en") {
@@ -71,7 +71,7 @@
       } catch (e) { /* the English text stays */ }
       if (!next) code = "en";
     }
-    if (ticket !== selection) return lang;   // an earlier download finished last
+    if (request !== revision) return lang;
     lang = code; catalog = next; rules = null;
     try { rules = new Intl.PluralRules(lang); } catch (e) { /* other */ }
     apply();

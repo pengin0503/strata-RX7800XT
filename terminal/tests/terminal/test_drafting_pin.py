@@ -94,3 +94,22 @@ class PinnedDrafter(Base):
         decision = self.apply_cuda(cfg)
         self.assertEqual((decision.drafter, decision.note), ("dflash2", ""))
         self.assertEqual(flag(cfg["args"], "--draft-model"), str(path))
+
+    def test_11127_user_args_spec_pin_without_spec_in_args_is_applied(self):
+        """#11127: standalone drafting.apply() with user_args=['--spec', '8'] and no --spec in args must emit --spec 8."""
+        self.put_stock()
+        cfg = self.cfg(V31, drafting="dflash2", user_args=["--spec", "8"])
+        # Remove any --spec from base args (mirrors a run config where only user_args carries the pin).
+        cfg["args"] = drafting._without_flag(cfg["args"], "--spec")
+        decision = self.apply_cuda(cfg)
+        self.assertEqual(decision.drafter, "dflash2")
+        self.assertEqual(flag(cfg["args"], "--spec"), "8")
+        self.assertEqual(cfg["args"].count("--spec"), 1)
+
+        # Stale --spec in args is replaced cleanly by the user_args pin with no duplicates.
+        cfg_stale = self.cfg(V31, drafting="dflash2", user_args=["--spec", "8"])
+        cfg_stale["args"] = drafting._without_flag(cfg_stale["args"], "--spec") + ["--spec", "2"]
+        decision_stale = self.apply_cuda(cfg_stale)
+        self.assertEqual(decision_stale.drafter, "dflash2")
+        self.assertEqual(flag(cfg_stale["args"], "--spec"), "8")
+        self.assertEqual(cfg_stale["args"].count("--spec"), 1)

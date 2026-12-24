@@ -1,3 +1,4 @@
+import { memoryToolResult } from './cognitive-memory.mjs';
 /**
  * Turn execution, cognitive memory tools, skills registry, workspace listing,
  * Time-skip trial watchers, and tuning CLI wrapper for the Strata host.
@@ -165,7 +166,7 @@ function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPA
       citedFiles: Array.isArray(args.cited_files) ? args.cited_files : [],
       source: 'tool',
     });
-    return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}` };
+    return memoryToolResult(out);
   }
   if (name === 'memory_recall') {
     const hits = cognitiveMemoryStore.recall({

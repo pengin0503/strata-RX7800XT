@@ -470,6 +470,21 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
     if not whole and have > size:
         partial.unlink()
         have = 0
+    if not whole and have < size and kind_of(location) in ("http", "https"):
+        # #10926: reuse a verified file from the local Hugging Face Hub cache without hitting the network.
+        from strata_control import discovery as _disc
+        cached = _disc.find_in_hf_cache(location, expected_size=size, expected_sha256=sha256,
+                                        hash_fn=lambda p, _s: sha256_file(p))
+        if cached is not None:
+            try:
+                with cached.open("rb") as src:
+                    _copy(src, partial, "wb", 0, size, progress, cancel)
+                have = partial.stat().st_size if partial.exists() else 0
+                if have == size:
+                    whole = True
+            except OSError:
+                partial.unlink(missing_ok=True)
+                have = 0
     if not whole and have < size:
         what = what or "the download"
         clock = netpolicy.StallClock()

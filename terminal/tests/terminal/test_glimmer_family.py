@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import unittest
+
 import sys
 from pathlib import Path
 
@@ -39,3 +41,29 @@ def test_rx7800xt_16gb_32gb_fit_plan():
     assert p.build in fam.GSQ_BUILDS
     assert p.vision_mode == "cpu"
     assert p.use_dflash is True
+
+
+class Port0241GlimmerTests(unittest.TestCase):
+    def test_encode_path_handles_spaces_and_percent_signs(self):
+        from urllib.parse import unquote
+        from serve import glimmer_kind, muse_kind
+        samples = [
+            ("/tmp/my dir/100%20done.png", "/tmp/my%20dir/100%2520done.png"),
+            ("/tmp/space name/img 1.png", "/tmp/space%20name/img%201.png"),
+            ("/tmp/plain.png", "/tmp/plain.png"),
+        ]
+        for raw, expected in samples:
+            self.assertEqual(muse_kind.encode_path(raw), expected)
+            self.assertEqual(glimmer_kind.encode_path(raw), expected)
+            self.assertNotIn(" ", glimmer_kind.encode_path(raw))
+            self.assertEqual(unquote(glimmer_kind.encode_path(raw)), raw)
+
+    def test_kujirachan_chips_abliterated_catalog_and_fit(self):
+        from strata_control import glimmer_family as fam, glimmer_fit
+        self.assertEqual(fam.KUJIRACHAN_GSQ_REPO, "Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF")
+        self.assertEqual(fam.KUJIRACHAN_UNSLOTH_REPO, "Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF")
+        self.assertIn("GSQ-RCO-CHiPS-IQ2_XS", fam.BUILDS)
+        self.assertEqual(fam.resolve_build("GSQ-RCO-CHiPS-Abliterated-IQ2_XS"), "GSQ-RCO-CHiPS-IQ2_XS")
+        self.assertEqual(fam.build_repo("GSQ-RCO-CHiPS-IQ2_XS")[0], fam.KUJIRACHAN_GSQ_REPO)
+        plan = glimmer_fit.plan(12, 32, build="GSQ-RCO-CHiPS-IQ2_XS")
+        self.assertTrue(plan.use_dflash)

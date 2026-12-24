@@ -647,6 +647,14 @@ void test_zen5_nta_streaming_prefetch_and_staging_boundaries() {
 
 } // namespace
 
+static_assert(strata::nemochonk::decide_cpu_expert_policy(24.0, false, false).calibrate_against_pcie);
+static_assert(!strata::nemochonk::decide_cpu_expert_policy(24.0, false, true).calibrate_against_pcie &&
+              strata::nemochonk::decide_cpu_expert_policy(24.0, false, true).disable_cpu_pool);
+static_assert(!strata::nemochonk::decide_cpu_expert_policy(16.0, false, false).calibrate_against_pcie &&
+              !strata::nemochonk::decide_cpu_expert_policy(16.0, false, false).disable_cpu_pool);
+static_assert(!strata::nemochonk::decide_cpu_expert_policy(24.0, true, false).calibrate_against_pcie &&
+              !strata::nemochonk::decide_cpu_expert_policy(24.0, true, false).disable_cpu_pool);
+
 int main() {
   test_hybrid_windows_and_dma_model();
   test_ping_pong_state_machine_and_race_freedom();

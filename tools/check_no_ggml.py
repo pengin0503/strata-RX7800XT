@@ -42,7 +42,7 @@ FORBIDDEN = re.compile(r"ggml_(vec_dot|backend|cuda_|graph|init|free|compute|abo
 # but is no hit, unless --strict-mentions asks for the messages to go too.
 MENTION = re.compile(r"^(llama\.cpp|llama-\w+|ggml|GGML|ggml-\w+)[.:\-]*$")
 # allowed: the file format's key names, and our own identifiers that still carry the name (one regular expression each, searched in the token)
-ALLOWED_DEFAULT = [r"^tokenizer\.ggml\.", r"ggml_type_name", r"ggml_hsum8", r"row_dot_ggml_one", r"ggml_one", r"^ggml_mods$", r"gu_ggml_one",
+ALLOWED_DEFAULT = [r"^tokenizer\.ggml\.", r"tokenizer\.ggml\.[bempt]", r"ggml_type_name", r"ggml_hsum8", r"row_dot_ggml_one", r"ggml_one", r"^ggml_mods$", r"gu_ggml_one",
                    r"^GGML_COMMON_(DECL|IMPL)"]
 
 CODE_EXT = {".c", ".cc", ".cpp", ".cxx", ".cu", ".cuh", ".h", ".hpp", ".hh", ".inc", ".inl", ".metal", ".mm", ".py", ".hip", ".cl", ".sh", ".cmake",

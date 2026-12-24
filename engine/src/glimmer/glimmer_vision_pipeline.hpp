@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <span>
 #include <string>
@@ -221,7 +222,8 @@ class IVisionEncoderBackend {
       const vision::PerceptionConfig& cfg,
       strata::core::VisionOut& out,
       VisionDispatchStats& stats,
-      std::string* err = nullptr) = 0;
+      std::string* err = nullptr,
+      const std::function<bool()>& should_cancel = nullptr) = 0;
 
   // Wave s11p39: Dynamic runtime Vision RAM offload hooks (RX 7800 XT 16 GB).
   // When text-only / idle, GPU-resident mmproj (~1.55 GiB Q4) can be evicted to host RAM
@@ -248,7 +250,12 @@ class SyntheticCpuVisionBackend final : public IVisionEncoderBackend {
       const vision::PerceptionConfig& cfg,
       strata::core::VisionOut& out,
       VisionDispatchStats& stats,
-      std::string* err = nullptr) override {
+      std::string* err = nullptr,
+      const std::function<bool()>& should_cancel = nullptr) override {
+    if (should_cancel && should_cancel()) {
+      if (err) *err = "cancelled";
+      return false;
+    }
     if (vision::validate_mmproj_compatibility(cfg.use_ij_pos_encoding) !=
         vision::PerceptionStatus::kOk) {
       if (err) *err = "incompatible mmproj (requires use_ij_pos_encoding=true)";

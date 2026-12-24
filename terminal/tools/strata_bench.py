@@ -603,7 +603,7 @@ def gpu_info_local() -> dict:
         drv = {e.get("gpu"): ((e.get("driver") or {}).get("version") or "") for e in amd_json(["--driver"])}
         for e in amd_json(["--asic"]):
             name = ((e.get("asic") or {}).get("market_name") or "").strip()
-            if not name:
+            if not name or name.upper() in ("N/A", "UNKNOWN", "NONE"):
                 continue
             d = drv.get(e.get("gpu"), "")
             d = d if d.upper() not in ("", "N/A") else None

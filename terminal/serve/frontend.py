@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import io
 import json
+import unicodedata
 import math
 import logging
 import os
@@ -2181,9 +2182,80 @@ def unwrap_arguments(args: dict, props: dict) -> bool:
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
 
 
+
+class _AliasMap(dict):
+    """#5904 + #10785 + #10919: tool-name alias map that normalizes invisible Unicode format characters
+    (category Cf, e.g. U+200B ZERO WIDTH SPACE) on lookup while rejecting ambiguous collisions."""
+    _INVISIBLE_CHARS = frozenset("\u200b\u200c\u200d\u2060\ufeff\u00ad")
+
+    def __init__(self, mapping=(), *, declared=()):
+        super().__init__(mapping)
+        self._declared = frozenset(k for k in declared if isinstance(k, str))
+
+    @classmethod
+    def _is_invisible(cls, ch: str) -> bool:
+        return ch in cls._INVISIBLE_CHARS or unicodedata.category(ch) == "Cf"
+
+    @classmethod
+    def _candidates(cls, name):
+        if not isinstance(name, str):
+            return (name,)
+        if not any(cls._is_invisible(c) for c in name):
+            return (name,)
+        stripped = "".join(c for c in name if not cls._is_invisible(c))
+        out = [name]
+        if stripped not in out:
+            out.append(stripped)
+        for sep in (".", "_", " "):
+            parts: list[str] = []
+            in_cf = False
+            for ch in name:
+                if cls._is_invisible(ch):
+                    if not in_cf:
+                        parts.append(sep)
+                        in_cf = True
+                else:
+                    parts.append(ch)
+                    in_cf = False
+            cand = "".join(parts)
+            if cand not in out:
+                out.append(cand)
+        return tuple(out)
+
+    def _resolve_invisible(self, name):
+        if not isinstance(name, str):
+            return None
+        if name in self._declared:
+            return name
+        exact = dict.get(self, name, None)
+        if exact is not None:
+            return exact
+        cands = self._candidates(name)
+        if len(cands) <= 1:
+            return None
+        targets: set[str] = set()
+        for c in cands[1:]:
+            if c in self._declared:
+                targets.add(c)
+            else:
+                value = dict.get(self, c, None)
+                if value is not None:
+                    targets.add(value)
+        return next(iter(targets)) if len(targets) == 1 else None
+
+    def get(self, name, default=None):
+        resolved = self._resolve_invisible(name)
+        return resolved if resolved is not None else default
+
+    def __contains__(self, name):
+        return self._resolve_invisible(name) is not None
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
+
+    display_filter = None
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False):
@@ -2238,8 +2310,8 @@ class OutputParser:
                             aliases.setdefault("mcp__" + rest.rsplit("__", 1)[1], set()).add(name)
                     elif not has_dunder:
                         aliases.setdefault("mcp__" + name, set()).add(name)
-        self.aliases = {alias: next(iter(names)) for alias, names in aliases.items()
-                        if len(names) == 1 and alias not in self.schemas}
+        self.aliases = _AliasMap({alias: next(iter(names)) for alias, names in aliases.items()
+                        if len(names) == 1 and alias not in self.schemas}, declared=self.schemas)
         self._schema_names = tuple(schema_names)
         self._callable_names = self._schema_names + tuple(self.aliases)
         self.unread = 0              # #3441: `<tool_call>` blocks that opened like a call and were returned as text
@@ -2598,7 +2670,7 @@ class OutputParser:
         out = []
         for raw, call, space in self.pending:
             if call is not None and deliver:
-                out.append(Event("tool_call", call=call))
+                out.append(self._emit_call(call))
                 self.rescued += 1
             elif call is None or not deliver:
                 if call is not None:
@@ -2627,6 +2699,8 @@ class OutputParser:
         self.spname = None
         self.sraw_pname = ""
         self.svstart = 0
+        self._sstream = None
+        self._sstream_prefix = ""
         self.sraw_checked = 0        # characters of the current raw value checked for an end tag
 
     def _restore_scan_body(self) -> None:
@@ -2795,6 +2869,8 @@ class OutputParser:
                         declared = self.sdeclared.get(pname) if pname else None
                         v = coerce_value(inline, declared) if pname else _SKIP
                         if v is not _SKIP and declared == "string":
+                            if self.display_filter is not None:
+                                v = self.display_filter.convert_value(pname, v)
                             args(("" if self.sfirst else ",") + _JSON_UTF8_ENCODER.encode(pname) + ":"
                                  + _JSON_UTF8_ENCODER.encode(v))
                             self.sfirst = False
@@ -2809,6 +2885,10 @@ class OutputParser:
                         args(("" if self.sfirst else ",") + _JSON_UTF8_ENCODER.encode(pname) + ':"')
                         self.sfirst = False
                         self.ss, self.sval_started = "str", False
+                        self._sstream = (self.display_filter.new_stream()
+                                         if self.display_filter is not None and self.display_filter.is_display_field(pname)
+                                         else None)
+                        self._sstream_prefix = ""
                     else:
                         self.ss = "raw"
                         self.sraw_checked = 0
@@ -2835,7 +2915,8 @@ class OutputParser:
                     value = rest[:end]
                     if value.endswith("\n"):
                         value = value[:-1]
-                    args(_JSON_UTF8_ENCODER.encode(value)[1:-1] + '"')
+                    piece = self._stream_display_finish(value) if self._sstream is not None else value
+                    args(_JSON_UTF8_ENCODER.encode(piece)[1:-1] + '"')
                     self.sp += end + close_len(rest, end, self.scloser)
                     self.ss = "between"
                     continue
@@ -2845,7 +2926,11 @@ class OutputParser:
                 if safe > 0 and rest[safe - 1] == "\n":   # may be the trailing newline before </parameter>
                     safe -= 1
                 if safe > 0:
-                    args(_JSON_UTF8_ENCODER.encode(rest[:safe])[1:-1])
+                    chunk = rest[:safe]
+                    if self._sstream is not None:
+                        chunk = self._stream_display_feed(chunk)
+                    if chunk:
+                        args(_JSON_UTF8_ENCODER.encode(chunk)[1:-1])
                     self.sp += safe
                 return out
             elif self.ss == "raw":
@@ -2897,6 +2982,10 @@ class OutputParser:
             return out
         parts = []
         if self.ss == "str":
+            if self._sstream is not None:
+                flushed = self._stream_display_finish("")
+                if flushed:
+                    parts.append(_JSON_UTF8_ENCODER.encode(flushed)[1:-1])
             parts.append('"')
         elif self.ss == "raw" and self.sraw_pname is not None:   # a value the output ended inside: its text, as before
             self.sheld.pop(self.sraw_pname, None)
@@ -2905,6 +2994,8 @@ class OutputParser:
         if self.recover and self.sfirst and unwrap_arguments(held, self.sdeclared):   # #5804: a lone `<parameter=arguments>` object is the call's arguments
             held = held["arguments"]
         for k, v in held.items():               # #5493: the non-string parameters, each once, the later write
+            if self.display_filter is not None:
+                v = self.display_filter.convert_value(k, v)
             parts.append(("" if self.sfirst else ",") + json.dumps(k) + ":" + _JSON_UTF8_ENCODER.encode(v))
             self.sfirst = False
         self.sheld = {}
@@ -3394,7 +3485,7 @@ class OutputParser:
                     self.unread += 1
                     out.append(Event("content", self._track(lead_nl + CALL_START + self.buf[:i + len(CALL_END)])))
                 else:
-                    out.append(Event("tool_call", call=call))
+                    out.append(self._emit_call(call))
                 self.buf = self.buf[i + len(CALL_END):]
                 self.state, self.lead = "content", call is not None
             elif self.state == "invoke":
@@ -3424,7 +3515,7 @@ class OutputParser:
                 if call is None:
                     out.append(Event("content", self._track(CALL_START + raw + (CALL_END if drop else ""))))
                 else:
-                    out.append(Event("tool_call", call=call))
+                    out.append(self._emit_call(call))
                 self.buf = self.buf[m.end() + drop:]
                 self.state, self.lead = "content", call is not None
             else:
@@ -3526,7 +3617,7 @@ class OutputParser:
                     if "no readable parameter" in str(e):
                         call = None             # #6032 R5: never run with no arguments (it stays announced, unfinished)
                 if call is not None:
-                    out.append(Event("tool_call", call=call))
+                    out.append(self._emit_call(call))
             elif self.ss == "function_done":
                 out.append(Event("content", self._track(CALL_START + self.buf)))
             self.buf = ""
@@ -3564,7 +3655,39 @@ class OutputParser:
             call.id = self.scall.id
         self._reset_scan()
         self.state, self.lead = "content", True
-        return [Event("tool_call", call=call)]
+        return [self._emit_call(call)]
+
+    def _stream_display_feed(self, chunk: str) -> str:
+        from serve.server_parts.opencc_filter import _looks_like_path
+        if self._sstream_prefix is not None:
+            buf = self._sstream_prefix + chunk
+            if len(buf) < 8 and buf.isascii() and not _looks_like_path(buf) and " " not in buf:
+                self._sstream_prefix = buf
+                return ""
+            self._sstream_prefix = None
+            if _looks_like_path(buf):
+                self._sstream = None
+                return buf
+            return self._sstream.feed(buf)
+        return self._sstream.feed(chunk)
+
+    def _stream_display_finish(self, tail: str) -> str:
+        from serve.server_parts.opencc_filter import _looks_like_path
+        filt = self._sstream
+        prefix = self._sstream_prefix
+        self._sstream = None
+        self._sstream_prefix = None
+        if prefix is not None:
+            whole = prefix + tail
+            if _looks_like_path(whole):
+                return whole
+            return filt.feed(whole) + filt.flush()
+        return filt.feed(tail) + filt.flush()
+
+    def _emit_call(self, call: ToolCall) -> Event:
+        if self.display_filter is not None and call is not None and isinstance(call.arguments, dict):
+            call.arguments = self.display_filter.convert_obj(call.arguments)
+        return Event("tool_call", call=call)
 
 
 class JsonOutputParser(OutputParser):

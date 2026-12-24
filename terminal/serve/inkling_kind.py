@@ -366,6 +366,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
     args = fit_vision_reader(args, cfg, info, announce)
+    args = [a for a in args if a != "--prompt-cache-spread"]
     return args
 
 

@@ -420,15 +420,71 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
     return out
 
 
+def cpu_missing_avx2(*, platform_name: str | None = None, machine: str | None = None,
+                     cpuinfo: str | None = None) -> tuple[bool, list[str]]:
+    """#10591: pre-download x86-64 CPU ISA check (AVX2 + FMA + F16C required by prebuilt engines).
+    Returns (missing, missing_flags). Never false-positives on ARM64 or when CPU flags cannot be read."""
+    import platform as _plat
+    import sys as _sys
+    plat = (platform_name or _sys.platform).lower()
+    mach = (machine or _plat.machine() or "").lower()
+    if mach not in ("x86_64", "amd64", "x64"):
+        return False, []
+    if plat.startswith("linux"):
+        text = cpuinfo
+        if text is None:
+            try:
+                text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return False, []
+        for line in text.splitlines():
+            if line.lower().startswith("flags") and ":" in line:
+                flags = set(line.split(":", 1)[1].lower().split())
+                missing = [f for f in ("avx2", "fma", "f16c") if f not in flags]
+                return bool(missing), missing
+        return False, []
+    return False, []
+
+
+def check_cpu_isa(*, platform_name: str | None = None, machine: str | None = None,
+                  cpuinfo: str | None = None) -> list[Notice]:
+    """#10591: warn before downloading tens of GB on a pre-AVX2 x86-64 CPU (e.g. Xeon E5 v2)."""
+    bad, missing = cpu_missing_avx2(platform_name=platform_name, machine=machine, cpuinfo=cpuinfo)
+    if not bad:
+        return []
+    flags = ", ".join(f.upper() for f in missing)
+    return [Notice(
+        "warn",
+        f"This CPU does not report {flags}, which prebuilt Strata engines require (Intel Haswell 2013+ / AMD Zen 2017+).",
+        'Prebuilt engines will fail to start after downloading; see "Older CPUs" in docs/INSTALL.md (STRATA_ISA_FLOOR).',
+    )]
+
+
+def trained_context(s: LaunchSettings) -> int | None:
+    """The context the selected model was trained on when the family module declares MAX_CONTEXT."""
+    try:
+        if s.family == "inkling-2-mini":
+            from strata_control import inkling_fit
+            return int(inkling_fit.MAX_CONTEXT)
+        if s.family in ("muse-glimmer", "glimmer"):
+            from strata_control import glimmer_family
+            return int(glimmer_family.MAX_CONTEXT)
+    except Exception:                                        # noqa: BLE001
+        return None
+    return None
+
+
 def check_context(s: LaunchSettings, *, max_fit_tokens: int | None = None) -> list[Notice]:
     out: list[Notice] = []
     if is_hy4_gguf(s):
         if s.context and s.context > 131072:
             out.append(Notice("warn", f"{context_label(s.context)} is more than Hy4-Flash is set up for (128K).", ""))
         return out
-    if s.context is not None and s.context > 262144:
-        out.append(Notice("warn", f"{context_label(s.context)} is more than the model was trained on (256K).",
-                          "Setup adds rope scaling for it (experimental); answers may get less reliable."))
+    declared = trained_context(s)
+    trained = declared if declared is not None else 262144
+    if s.context is not None and s.context > trained:
+        out.append(Notice("warn", f"{context_label(s.context)} is more than the model was trained on ({context_label(trained)}).",
+                          "" if declared is not None else "Setup adds rope scaling for it (experimental); answers may get less reliable."))
     if max_fit_tokens and s.context and s.context > max_fit_tokens:
         out.append(Notice("warn", f"{context_label(s.context)} is bigger than this computer's memory comfortably holds.",
                           f"{context_label(max_fit_tokens)} is the recommended size."))

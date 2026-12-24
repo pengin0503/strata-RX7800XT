@@ -768,14 +768,22 @@ def engine_binary(exe: str, cfg: dict | None = None) -> str:
     """The file that holds the engine's own option strings, for a feature check that reads it.  The Intel launcher
     (sycl/serve/strata-sycl.sh) is a shell script that runs its repo's STRATA_SYCL_BIN (default build-sycl-aot/strata)
     in a container, so the check reads that binary, not the script.  Any other `exe` is the engine itself."""
-    p = Path(exe)
+    text = str(exe or "")
+    if engine_component.is_reference(text):
+        try:
+            resolved = engine_component.expand(text, cfg, full=False)
+            if resolved:
+                text = str(resolved)
+        except Exception:  # noqa: BLE001 - unresolved component falls back cleanly
+            pass
+    p = Path(text)
     if p.name == "strata-sycl.sh":
         rel = ((cfg or {}).get("env") or {}).get("STRATA_SYCL_BIN") or os.environ.get("STRATA_SYCL_BIN") \
             or "build-sycl-aot/strata"
         b = p.resolve().parents[2] / rel
         if b.is_file():
             return str(b)
-    return exe
+    return text
 
 
 def engine_silence_s(cfg: dict) -> float:

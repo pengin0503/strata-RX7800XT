@@ -449,6 +449,42 @@ class StartScreen(Base):
         if not it or it.key[0] != "preset":
             return
         name = it.key[1]
+        preset = next((p for p in self.presets if p.name == name), None)
+        disk_plan = None
+        if preset is not None and preset.family and preset.model:
+            try:
+                from strata_control import model_delete
+                tag = self.ctx.catalog.tag_of(preset.family, preset.model, getattr(preset, "custom_id", None))
+                cfg = self.ctx.catalog.installed_config(tag)
+                if cfg is not None:
+                    cand = model_delete.plan_delete(Path(cfg))
+                    if cand.get("can_delete_disk"):
+                        disk_plan = cand
+            except Exception:                                # noqa: BLE001 - best-effort lookup; preset deletion still works
+                disk_plan = None
+
+        def done_disk(choice: str | None) -> None:
+            if choice != "confirm_disk" or disk_plan is None:
+                return
+            from strata_control import model_delete
+            try:
+                res = model_delete.apply_delete(disk_plan, delete_files=True)
+            except model_delete.ModelDeleteError as e:
+                self.say(str(e), True)
+                return
+            try:
+                store.delete(name)
+            except store.PresetError as e:
+                self.say(str(e), True)
+                return
+            try:
+                self.ctx.rows = self.ctx.catalog.rows(self.ctx.computer.raw)
+                self.ctx.refresh_disk()
+            except Exception:                                # noqa: BLE001
+                pass
+            self.reload()
+            freed = model_delete.format_bytes(int(res.get("bytes_freed") or 0))
+            self.say(f"Deleted preset '{name}' and its local model files ({freed} freed).")
 
         def done(choice: str | None) -> None:
             if choice == "yes":
@@ -458,10 +494,28 @@ class StartScreen(Base):
                     self.say(str(e), True)
                 self.reload()
                 self.say(f"Deleted '{name}'. Models and tuning results were not touched.")
+            elif choice == "disk" and disk_plan is not None:
+                from strata_control import model_delete
+                size_str = model_delete.format_bytes(int(disk_plan["disk_bytes"]))
+                where = ", ".join(disk_plan["display_paths"][:2]) or str(disk_plan["config"])
+                self.app.push_screen(
+                    ConfirmScreen(
+                        f"Delete local model files for '{name}' from disk?",
+                        f"Removes {where} ({size_str}). Shared files (drafters, other models) are never touched.",
+                        [("no", "Cancel (keep everything)"),
+                         ("confirm_disk", f"Delete preset and model files (frees {size_str})")],
+                    ),
+                    done_disk,
+                )
 
+        options = [("yes", "Delete it"), ("no", "Keep it")]
+        if disk_plan is not None:
+            from strata_control import model_delete
+            size_str = model_delete.format_bytes(int(disk_plan["disk_bytes"]))
+            options.append(("disk", f"Delete preset and local model files (frees {size_str})"))
         self.app.push_screen(ConfirmScreen(f"Delete the preset '{name}'?",
                                            "Only the saved choices go. The model files and tuning results stay.",
-                                           [("yes", "Delete it"), ("no", "Keep it")]), done)
+                                           options), done)
 
     def action_back(self) -> None:
         self.app.exit(None)
@@ -521,7 +575,25 @@ class ModelScreen(Base):
     help_text = ("Pick the model. 'Needs' is the RAM + graphics memory the model's files take (the app's figure; the n-gram table stays on your SSD and is not counted). 'fits' means they fit the RAM and "
                  "the graphics memory together; 'may run slower' means part streams directly from your NVMe SSD (GPU + SSD or CPU + SSD with a bounded RAM ring and 0 swap). Neither is a block: you can still try it.")
 
-    BINDINGS = Base.BINDINGS + [Binding("o", "own", "Own files", show=False)]
+    BINDINGS = Base.BINDINGS + [
+        Binding("o", "own", "Own files", show=False),
+        Binding("d", "delete_model", "Delete model", show=False),
+        Binding("delete", "delete_model", "Delete model", show=False),
+    ]
+
+    def update_row(self):
+        m = self.menu()
+        cur = m.current if m else None
+        if cur is None or not hasattr(self, "rows"):
+            return None
+        return next((x for x in self.rows if row_key(x) == cur.key), None)
+
+    def hints_text(self) -> str:
+        text = self.hints
+        r = self.update_row()
+        if r is not None and r.installed:
+            text = text.replace("   Esc back", "   d delete   Esc back")
+        return text.replace("↑↓", self.g.updown)
 
     def body(self) -> ComposeResult:
         yield Static("", id="question", markup=False)
@@ -717,6 +789,252 @@ class ModelScreen(Base):
         if sel.get("handoff"):
             self.say(sel["handoff"], True)
             return
+        if sel.get("family") and sel.get("model") and not plan.get("issues"):
+            s = self.ctx.settings
+            s.model_path, s.family, s.model = models.import_target(path, plan), sel["family"], sel["model"]
+            custom.clear(s)
+            from strata_cli.launch import modelstate
+            s.drafting = modelstate.drafting_for_family(s.drafting, s.family)
+            if s.family in ("hy4-flash", "inkling-2-mini"):
+                if s.family == "hy4-flash":
+                    s.parallel = None
+                s.tune = "skip"
+                s.kv = None
+                s.extra = {}
+            self.ctx.picked_in_list = False
+            self._own_plan = (plan, sel)
+            if sel.get("custom"):                            # not a build Strata has tested: the person's own build asks for the name it is listed under
+                self.close_field("own")
+                self.open_field("label", str(sel.get("suggested_label") or Path(s.model_path).stem), "Display name for your build")
+                self.say(f"These files are your own build of {sel.get('family_title') or sel['family']} ({plan['file_count']} file(s), "
+                         f"{plan.get('total_bytes', 0) / 1e9:.0f} GB); they run with the settings of {sel['model']}. Type the name to list it under, then press Enter.")
+                return
+            self.ctx.refresh_disk()                          # N1: these files need no download, so the list stops marking the row (and the Save screen its "!" line)
+            self.build_menu()
+            self.close_field("own")
+            gb = plan.get("total_bytes", 0) / 1e9
+            self.say(f"These files are {sel['family']} {sel['model']} ({plan['file_count']} file(s), {gb:.0f} GB). Press Enter to use them.")
+            self.menu().select((sel["family"], sel["model"]))
+            self.paint()
+        else:
+            why = models.problem_words(plan.get("issues") or [], missing=plan.get("missing_shards")) or "they are not a model Strata knows"
+            holds = next((m for m in plan.get("messages") or [] if "holds" in m), "")
+            self.say(f"These files cannot be used as they are ({why}). " + (holds + " " if holds else "") +
+                     "Check that every shard is in the folder, or pick a model from the list. " + custom.UNSUPPORTED_WORDS, True)
+
+    def finish_custom(self, text: str) -> None:
+        """The person named their own build: it is used with a run config of its own (never the official one's), listed under its family."""
+        s = self.ctx.settings
+        plan, sel = getattr(self, "_own_plan", (None, None))
+        if not plan or not s.model_path:
+            self.close_field("label")
+            return
+        label = custom.clean_label(text)
+        if not label:
+            self.say("Give the build a name (letters, digits, spaces and dashes), or press Esc to go back.", True)
+            return
+        custom.use_import(s, self.ctx.catalog, label)
+        self.ctx.refresh_disk()
+        self.build_menu()
+        self.close_field("label")
+        self.say(f"Your build is called '{s.custom_label}' (settings of {s.model}). Press Enter to use it; the official {s.model} is not touched and your files are not copied.")
+        self.paint()
+
+    def action_back(self) -> None:
+        if self.input_open():
+            self.close_field("own")
+            self.close_field("label")
+            self.say("")
+            return
+        super().action_back()
+
+
+# ------------------------------------------------------------------------------------------------ 2 cards (only with 2+ cards)
+
+    def action_delete_model(self) -> None:
+        """#10925: delete an installed model's Strata entry and (when Strata-managed) its local files from disk."""
+        if self.input_open():
+            return
+        r = self.update_row()
+        if r is None or not r.installed:
+            self.say("This model is not installed on this computer.")
+            return
+        cfg = self.ctx.catalog.installed_config(r.id)
+        if cfg is None:
+            self.say("This model's run settings were not found, so it cannot be deleted from here.", True)
+            return
+        from strata_control import model_delete
+        try:
+            plan = model_delete.plan_delete(Path(cfg))
+        except model_delete.ModelDeleteError as e:
+            self.say(str(e), True)
+            return
+
+        def done(choice: str | None) -> None:
+            if choice not in ("config", "disk"):
+                return
+            delete_files = choice == "disk"
+            try:
+                res = model_delete.apply_delete(plan, delete_files=delete_files)
+            except model_delete.ModelDeleteError as e:
+                self.say(str(e), True)
+                return
+            try:
+                self.ctx.rows = self.ctx.catalog.rows(self.ctx.computer.raw)
+                self.rows = self.ctx.rows
+                self.ctx.refresh_disk()
+                self.build_menu()
+            except Exception:                                # noqa: BLE001 - the list is read again at the next start
+                pass
+            if delete_files:
+                freed = model_delete.format_bytes(int(res.get("bytes_freed") or 0))
+                self.say(f"Deleted {r.title} from disk ({freed} freed).")
+            else:
+                self.say(f"Removed {r.title} from Strata. Model files stay on disk.")
+
+        if plan["can_delete_disk"]:
+            size_str = model_delete.format_bytes(int(plan["disk_bytes"]))
+            where = ", ".join(plan["display_paths"][:2]) or str(plan["config"])
+            detail = f"Files: {where} ({size_str}). Shared files (drafters, other models) are never touched."
+            options = [
+                ("no", "Cancel (keep everything)"),
+                ("config", "Remove from Strata only (keep model files on disk)"),
+                ("disk", f"Delete model files from disk (frees {size_str})"),
+            ]
+            self.app.push_screen(ConfirmScreen(f"Delete {r.title}?", detail, options), done)
+        else:
+            detail = "Only Strata's run settings are removed. Your own model files on disk are not touched."
+            options = [
+                ("no", "Cancel (keep everything)"),
+                ("config", "Remove from Strata (keep model files on disk)"),
+            ]
+            self.app.push_screen(ConfirmScreen(f"Remove {r.title} from Strata?", detail, options), done)
+
+    def start_update(self, r, cfg: Path) -> None:
+        import threading
+        from strata_cli import tier_update_cmd
+        self._updating = True
+        app = self.app
+        say = lambda text, warn=False: app.call_from_thread(self.say, text, warn)      # noqa: E731
+
+        def work() -> None:
+            res: dict = {}
+            try:
+                def on_event(ev: dict) -> None:
+                    if ev.get("event") == "progress" and ev.get("total"):
+                        engine_step = "engine" in str(ev.get("step") or "").lower()
+                        say(f"Updating the Qwen4 engine: {ev['done'] / 1e9:.2f} of {ev['total'] / 1e9:.2f} GB" if engine_step else f"Updating {r.title}: {ev['done'] / 1e9:.1f} of {ev['total'] / 1e9:.1f} GB")
+                    elif ev.get("event") == "line" and ev.get("text"):
+                        say(str(ev["text"])[:200])
+                res = tier_update_cmd.run_update(cfg, on_event)
+            except Exception as e:                           # noqa: BLE001 - the model keeps running as before
+                res = {"updated": False, "note": f"The update could not run ({e}). Nothing was changed."}
+            finally:
+                self._updating = False
+            if res.get("updated"):
+                app.call_from_thread(self.after_update, r, True, "")
+            else:
+                app.call_from_thread(self.after_update, r, False, str(res.get("note") or "The update did not finish. Nothing was changed."))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.say(f"Updating {r.title} to the v3 file ... (Esc leaves it running; the old file stays until the new one is checked)")
+
+    def after_update(self, r, ok: bool, note: str) -> None:
+        if ok:
+            try:
+                self.ctx.rows = self.ctx.catalog.rows(self.ctx.computer.raw)
+                self.rows = self.ctx.rows
+                self.ctx.refresh_disk()
+                self.build_menu()
+            except Exception:                                # noqa: BLE001 - the list is read again at the next start
+                pass
+            self.say(f"{r.title} is now the v3 file.")
+        else:
+            self.say(note, True)
+
+    def flow(self) -> list[str]:
+        """S1: "Step 1 of 10" counts the steps of the model under the cursor, so the number is the one every later step shows (the Drafting step
+        exists only for some families); it changes while the cursor moves, never after the model is chosen."""
+        m = self.menu()
+        cur = m.current if m is not None else None
+        return flow_for(self.ctx, cur.key[0] if cur is not None and isinstance(cur.key, tuple) else None)
+
+    def commit(self) -> None:
+        if self.input_open():
+            return
+        cur = self.menu().current
+        if cur is not None:
+            s = self.ctx.settings
+            fam, model, *more = cur.key
+            if more:                                         # a custom build of this family: its base model's settings, its own files and run config
+                entry = next((e for e in custom.entries(self.ctx.catalog) if e["id"] == more[0]), None)
+                if entry is not None:
+                    custom.use_installed(s, entry)
+            else:
+                if (s.family, s.model) != (fam, model) or s.model_path or s.custom_id:
+                    s.model_path = None
+                custom.clear(s)
+                s.family, s.model = fam, model
+            self.ctx.refresh_disk()
+            from strata_cli.launch import modelstate
+            s.drafting = modelstate.drafting_for_family(s.drafting, fam)         # the other families have no Drafting choice: back to Auto
+            if fam in ("hy4-flash", "inkling-2-mini"):
+                if fam == "hy4-flash":
+                    s.parallel = None
+                s.tune = "skip"
+                s.kv = None
+                s.extra = {}
+            r = next(x for x in self.rows if row_key(x) == cur.key)
+            if r.verdict == "no":
+                self.ctx.notes.append(f"{r.title} does not fit this computer; it may be slow or run out of memory.")
+
+    def action_next(self) -> None:
+        if self.input_open():
+            return
+        if self.ctx.settings.model_path and not self.ctx.picked_in_list:
+            self.app.advance()           # type: ignore[attr-defined]
+            return
+        super().action_next()
+
+    def action_move(self, step: int) -> None:
+        if self.input_open():
+            return
+        self.ctx.picked_in_list = True
+        super().action_move(step)
+
+    # ---- own files
+    def action_own(self) -> None:
+        self.open_field("own", self.ctx.settings.model_path or "", "Folder with the model files, or one .gguf or .strata file")
+        self.say("Type or paste the folder (or the .gguf or .strata file of your own build), then press Enter.")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "label":
+            self.finish_custom(event.value)
+            return
+        if event.input.id != "own":
+            return
+        path = event.value.strip().strip('"')
+        if not path:
+            self.close_field("own")
+            return
+        self.check_own(path)
+
+    def check_own(self, path: str) -> None:
+        from strata_control import models
+        problem = models.own_path_problem(path)
+        if problem:
+            self.say(f"{problem[0]} {problem[1]}", True)
+            return
+        from strata_control import retired
+        if retired.folder_reason(models.absolute(path)):   # DeepSeek files: named, never used (strata_control/retired.py)
+            self.say(retired.own_files(models.absolute(path)), True)
+            return
+        try:
+            plan = models.plan_import(models.absolute(path))
+        except Exception as e:                               # noqa: BLE001
+            self.say(f"These files cannot be used: {e}. Pick the folder with every shard of one model, or a .gguf file of it.", True)
+            return
+        sel = plan.get("candidate_selection") or {}
         if sel.get("family") and sel.get("model") and not plan.get("issues"):
             s = self.ctx.settings
             s.model_path, s.family, s.model = models.import_target(path, plan), sel["family"], sel["model"]
@@ -1111,16 +1429,18 @@ class ContextScreen(Base):
         s, cat = self.ctx.settings, self.ctx.catalog
         items = []
         sel = 0
+        trained = S.trained_context(s)
+        trained_limit = trained if trained is not None else 262144
         sizes = cat.contexts_for(s.family, s.model)
         for i, c in enumerate(sizes):
             kvgb = self._kv_gb(c)
             note, style = "", ""
             if c == self.rec:
                 note = "recommended"
-            elif c > max(self.rec * 2, 131072) and c <= 262144:
+            elif c > max(self.rec * 2, 131072) and c <= trained_limit:
                 note, style = "tight on this computer", WARN
-            elif c > 262144:
-                note, style = "experimental: rope scaling", WARN
+            elif c > trained_limit:
+                note, style = ("experimental: rope scaling" if trained is None else "past what the model was trained on"), WARN
             items.append(Item([S.context_label(c), S.words_for(c), f"+{kvgb:.1f} GB", Cell(note, style)], key=c))
             if c == s.context:
                 sel = i
@@ -1176,8 +1496,10 @@ class ContextScreen(Base):
         cur = self.menu().current if self.menu() else None
         out = Text("More context lets agents read bigger projects. It uses more memory and the first reply of a long chat is slower. "
                    "The memory shown is only the extra for the conversation itself.", style=MUTE)
-        if cur is not None and isinstance(cur.key, int) and cur.key > 262144:
-            out.append("\nThis is past what the model was trained on; setup adds rope scaling and answers may get less reliable.", style=WARN)
+        trained = S.trained_context(self.ctx.settings)
+        trained_limit = trained if trained is not None else 262144
+        if cur is not None and isinstance(cur.key, int) and cur.key > trained_limit:
+            out.append("\nThis is past what the model was trained on" + ("; setup adds rope scaling and answers may get less reliable." if trained is None else "."), style=WARN)
         return out
 
     def action_memory(self) -> None:

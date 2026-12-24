@@ -5721,6 +5721,27 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
     }
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    else {
+        // #10603: validate HIP device visibility before any host-pin / arena allocation so a stale
+        // --gpu / HIP_VISIBLE_DEVICES index or unsupported driver fails with a clear diagnostic
+        // instead of a later pin error ("no ROCm-capable device is detected").
+        int n_vis = 0;
+        const cudaError_t hip_rc = cudaGetDeviceCount(&n_vis);
+        if (hip_rc != cudaSuccess || n_vis < 1) {
+            (void) cudaGetLastError();
+            const char* hvd = std::getenv("HIP_VISIBLE_DEVICES");
+            std::fprintf(stderr,
+                         "strata generate: no ROCm/HIP GPU is visible (%s)%s%s. "
+                         "Check that your AMD driver supports ROCm/HIP and that --gpu / HIP_VISIBLE_DEVICES "
+                         "does not select a disabled or removed GPU index (#10603).\n",
+                         hip_rc != cudaSuccess ? cudaGetErrorString(hip_rc) : "0 devices",
+                         (hvd && hvd[0]) ? " with HIP_VISIBLE_DEVICES=" : "",
+                         (hvd && hvd[0]) ? hvd : "");
+            return 2;
+        }
+    }
+#endif
     // ---- STRATA_EXPERT_NIBBLE=1 keeps the gate/up experts of IQ2_S / IQ3_XXS / IQ3_S layers as 4-bit codes in their VRAM
     // slots (strata/core/expert_nibble.hpp).  Unset or 0: nothing here runs, no table is set, and every slot size below is
     // the GGUF blob's, as before.  On: if anything would read a converted slot as GGUF blocks or write GGUF bytes into
@@ -12577,6 +12598,14 @@ int main(int argc, char** argv) {
     // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
     auto kvg_trim = [&](int64_t cells, int64_t longest_parked_tokens) -> bool {
         if (!kvg.on || !kvg.from_cache) return true;   // new VRAM only: nothing to hand back to the cache
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+        // #7884 / #10938: match q4lite STRATA_Q4_ELASTIC_KEEP rule on Linux HIP (STRATA_Q4_ELASTIC_KEEP=0 restores hand-back).
+        static const bool hip_keep_kv = []() {
+            const char* v = std::getenv("STRATA_Q4_ELASTIC_KEEP");
+            return !(v != nullptr && v[0] == '0');
+        }();
+        if (hip_keep_kv) return true;
+#endif
         // #1128 (opt-in STRATA_KV_GROW_HOLD=1, default OFF): when enabled, hold at least longest_parked_tokens + 256 cells.
         const strata::core::KvTrimTargetDecision td = strata::core::kv_grow_trim_target(
             cells, kvg.cells, kvg.step, kvg.lo, kvg.top, kvg.opt_in.hold, longest_parked_tokens);

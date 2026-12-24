@@ -73,6 +73,14 @@ class Binaries(unittest.TestCase):
         self.assertEqual(self.bin(os.path.join(self.dir, "nope")).returncode, 2)
 
 
+    def test_gcc11_rodata_cst16_adjacent_tokenizer_ggml_literal_passes(self):
+        # GCC 11 -O3 packs 16-byte XMM string literals back-to-back without NUL separators in .rodata.cst16.
+        p = self.write("cst16", b"muse-glimmer.logtokenizer.ggml.b\0prefixtokenizer.ggml.tokens\0")
+        self.assertEqual(self.bin(p).returncode, 0)
+        bad = self.write("cst16_bad", b"muse-glimmer.logtokenizer.ggml.zzz\0")
+        self.assertEqual(self.bin(bad).returncode, 1)
+
+
 class Sources(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -209,6 +217,7 @@ class Similar(unittest.TestCase):
         self.put("engine/src/copy.cpp", _code("mine"))
         Path(self.root, "allow.txt").write_text("derived: engine/src/copy.cpp\n", encoding="utf-8")
         self.assertEqual(self.run_sim().returncode, 0)
+
 
 
 if __name__ == "__main__":

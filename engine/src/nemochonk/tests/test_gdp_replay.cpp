@@ -430,6 +430,8 @@ void test_multi_round_ring_wraparound_and_gqa() {
 
 } // namespace
 
+static_assert(strata::nemochonk::kGdpQkvProjDim == 16896U);
+
 int main() {
   test_buffer_sizing_and_guards();
   test_upstream_gdp_math_invariants();

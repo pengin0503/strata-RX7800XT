@@ -459,6 +459,12 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
                 raise
             return find(shape, components, full=False, title=title)
     name = shown(shape, title)
+    if automatic and have and str(os.environ.get("STRATA_NO_AUTO_UPDATE") or "").strip().lower() in ("1", "true", "yes"):
+        # #10274: explicit opt-out from automatic launch-time shape engine updates (keeps installed engine offline).
+        try:
+            return _find_installed().exe
+        except ec.EngineMissing:
+            pass
     if not have:
         emit(WORDS["fetching"].format(model=name))
     ctx = updater.Context(components=components, source=source, trusted=signing.load_trusted_keys(), hardware=hw, cancel=cancel,

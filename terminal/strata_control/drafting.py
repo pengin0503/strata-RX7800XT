@@ -1844,12 +1844,17 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         held = slots_of(base, vram_mib)
         card_conf = big_blackwell_conf_for(backend, name, archs, vram_mib, held) if tuned_here else None      # large-VRAM Blackwell, IQ3_S, tuned pack: the measured 0.55; Strix keeps 0.35 and only widens the window
         flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held):g}"
-        flags[flags.index("--spec") + 1] = str(window_for(backend, archs, vram_mib, held))
-        if _flag_value(mine, "--spec") is None:
+        kept_spec = _flag_value(mine, "--spec")
+        if kept_spec is None:
+            flags[flags.index("--spec") + 1] = str(window_for(backend, archs, vram_mib, held))
             base = _without_flag(base, "--spec")              # the DFlash2 window; the person's own --spec stays
-        else:
+        elif _flag_value(base, "--spec") == kept_spec:
             i = flags.index("--spec")
             del flags[i:i + 2]
+        else:
+            # #11127: apply the user's --spec pin even when base has no --spec (or a stale one).
+            base = _without_flag(base, "--spec")
+            flags[flags.index("--spec") + 1] = kept_spec
         cfg["args"] = base + flags
     return decision
 

@@ -160,6 +160,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         del args[at:at + 2]                      # --vision <Vision shard>
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
+    args = [a for a in args if a != "--prompt-cache-spread"]
     return args
 
 

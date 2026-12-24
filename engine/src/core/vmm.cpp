@@ -679,23 +679,32 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
 
     if (access_dev_ == dev) {
         return access_bits_.for_each_unset_run(lo, hi, [&](int64_t run_lo, int64_t run_hi) -> bool {
-            const hipError_t e = hipMemSetAccess(
-                (void*) (uintptr_t) (base_ + (uint64_t) run_lo * gran),
-                (size_t) ((uint64_t) (run_hi - run_lo) * gran), &d, 1);
-            if (e != hipSuccess) {
-                fail("hipMemSetAccess", e);
-                return false;
+            // #10938: map_one() maps each granule individually via hipMemMap; set RW access
+            // per granule on ROCm/HIP so every newly mapped chunk updates its GPU page-table permissions.
+            for (int64_t i = run_lo; i < run_hi; ++i) {
+                const hipError_t e = hipMemSetAccess(
+                    (void*) (uintptr_t) (base_ + (uint64_t) i * gran),
+                    (size_t) gran, &d, 1);
+                if (e != hipSuccess) {
+                    fail("hipMemSetAccess", e);
+                    return false;
+                }
+                access_bits_.set_range(i, i + 1);
             }
-            access_bits_.set_range(run_lo, run_hi);
             return true;
         });
     }
 
-    const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * gran),
-                                         (size_t) ((uint64_t) (hi - lo) * gran), &d, 1);
-    const bool ok = e == hipSuccess;
-    if (!ok) fail("hipMemSetAccess", e);
-    return ok;
+    for (int64_t i = lo; i < hi; ++i) {
+        const hipError_t e = hipMemSetAccess(
+            (void*) (uintptr_t) (base_ + (uint64_t) i * gran),
+            (size_t) gran, &d, 1);
+        if (e != hipSuccess) {
+            fail("hipMemSetAccess", e);
+            return false;
+        }
+    }
+    return true;
 }
 
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {

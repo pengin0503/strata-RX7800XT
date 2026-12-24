@@ -46,7 +46,7 @@ struct GdpReplayConfig {
     const uint64_t sz_max = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
     const uint64_t pend_tok = static_cast<uint64_t>(n_rs_seq) + 1ULL;
     uint64_t pend_upd = 0ULL;
-    uint64_t qk_tot = 0ULL, v_tot = 0ULL, two_qk = 0ULL, qkv_tot = 0ULL;
+    uint64_t qk_tot = 0ULL, v_tot = 0ULL, k_tot = 0ULL, v_upd_tot = 0ULL, qkv_tot = 0ULL;
     uint64_t state_plane = 0ULL, state_tot = 0ULL, conv_tot = 0ULL;
     uint64_t w_qkv_tot = 0ULL, w_out_tot = 0ULL, w_head_tot = 0ULL;
     uint64_t pend_k_tot = 0ULL, pend_v_tot = 0ULL;
@@ -56,11 +56,13 @@ struct GdpReplayConfig {
     }
     if (!checked_mul(num_qk_heads, qk_dim, qk_tot) || qk_tot > u32_max ||
         !checked_mul(num_v_heads, v_dim, v_tot) || v_tot > u32_max ||
-        !checked_mul(2ULL, qk_tot, two_qk) ||
-        two_qk > u32_max - v_tot) {
+        !checked_mul(static_cast<uint64_t>(n_upd), qk_tot, k_tot) || k_tot > u32_max ||
+        !checked_mul(static_cast<uint64_t>(n_upd), v_tot, v_upd_tot) || v_upd_tot > u32_max ||
+        qk_tot > u32_max - k_tot ||
+        (qk_tot + k_tot) > u32_max - v_upd_tot) {
       return false;
     }
-    qkv_tot = two_qk + v_tot;
+    qkv_tot = qk_tot + k_tot + v_upd_tot;
     if (!checked_mul(qk_dim, v_dim, state_plane) ||
         !checked_mul(num_v_heads, state_plane, state_tot) || state_tot > sz_max ||
         !checked_mul(qkv_tot, static_cast<uint64_t>(conv_kernel - 1U), conv_tot) || conv_tot > sz_max ||

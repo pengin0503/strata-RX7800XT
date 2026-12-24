@@ -14,7 +14,10 @@ export interface InstalledEngine {
   variant: string;
   bytes: number;
   /** In use: the one a model starts on. */
+  /** Active family default: the one a model starts on. */
   active: boolean;
+  /** Whether a running process is currently executing from this engine folder. */
+  running?: boolean;
   /** The newest one that can run on this computer. */
   newest: boolean;
   fits: boolean;

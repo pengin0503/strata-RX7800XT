@@ -39,6 +39,13 @@ inline constexpr uint32_t kGdpQkDim = 128;
 inline constexpr uint32_t kGdpVDim = 64;
 inline constexpr uint32_t kGdpConvKernel = 4;
 inline constexpr uint32_t kGdpHouseholderOrder = 3;
+inline constexpr uint32_t kGdpQProjDim = kGdpNumQkHeads * kGdpQkDim;                          // 3072
+inline constexpr uint32_t kGdpKProjDim = kGdpHouseholderOrder * kGdpNumQkHeads * kGdpQkDim;   // 9216
+inline constexpr uint32_t kGdpVProjDim = kGdpHouseholderOrder * kGdpNumVHeads * kGdpVDim;     // 4608
+inline constexpr uint32_t kGdpQkvProjDim = kGdpQProjDim + kGdpKProjDim + kGdpVProjDim;        // 16896
+static_assert(kGdpQProjDim == 3072U && kGdpKProjDim == 9216U && kGdpVProjDim == 4608U &&
+                  kGdpQkvProjDim == 16896U,
+              "GDP Householder-3 QKV projection width must equal 16896 (3072 + 9216 + 4608)");
 
 // DSA (Sparse-MQA Attention + FP8 Indexer) parameters
 inline constexpr uint32_t kDsaNumHeads = 16;

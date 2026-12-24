@@ -210,3 +210,5 @@ To report a security problem, use GitHub's private reporting (the repository's *
 | Web tools and the agent's approvals | `app/host/server/agent/plugins/strata-gate.mjs`, `agent/profile.mjs`, `web-search-ddg.mjs`, `web-search-bing.mjs`, `web-search-keyed.mjs` |
 | Outside model services | `app/host/server/model-providers.mjs` |
 | Sharing, tunnel | `app/host/server/local-share.mjs`, `cloudflare.mjs`, `terminal/strata_cli/launch/access.py` |
+
+  model download never replace or remove the main engine. For model-shape engines (such as Qwen4-35B-A3B, NemoChonk, Ling-3.2-Air, Inkling-2-Mini, and Hy4-Flash), `strata launch` checks the signed feed and installs a newer matching shape engine automatically when one is published (keeping the previous copy; set `STRATA_NO_AUTO_UPDATE=1` to skip automatic shape-engine updates at launch while still allowing model downloads). The desktop app sets `STRATA_NO_ACQUIRE=1` so it never auto-updates engines on launch. Manual updates use `strata update`

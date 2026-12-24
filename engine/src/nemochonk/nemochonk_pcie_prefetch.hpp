@@ -38,6 +38,28 @@ inline constexpr uint64_t kDefaultVramHotExpertBudgetBytes = 1782ULL * 1024ULL *
 // PCIe Gen4 x16 effective unidirectional H2D DMA bandwidth (~24 GB/s).
 inline constexpr double kDefaultPcieGen4x16BandwidthGBps = 24.0;
 
+// Strata 0.2.41 (#10876): on fast PCIe links (>= 20 GB/s), calibrate AMD HIP CPU experts
+// against PCIe slab copy rather than unconditionally disabling the CPU pool.
+struct CpuExpertCalibDecision {
+  bool calibrate_against_pcie = false;
+  bool disable_cpu_pool = false;
+};
+
+inline constexpr double kFastPcieLinkThresholdGBps = 20.0;
+
+inline constexpr CpuExpertCalibDecision decide_cpu_expert_policy(
+    double measured_h2d_gbps,
+    bool cpu_explicit,
+    bool env_disable_calib) noexcept {
+  if (cpu_explicit || measured_h2d_gbps < kFastPcieLinkThresholdGBps) {
+    return CpuExpertCalibDecision{false, false};
+  }
+  if (!env_disable_calib) {
+    return CpuExpertCalibDecision{true, false};
+  }
+  return CpuExpertCalibDecision{false, true};
+}
+
 // Default packed size of one NemoChonk-Nano routed expert in MXFP4 (4.25 bpw, 64B aligned).
 // 72.352B routed params / (28 MoE layers * 512 experts) = 5,046,875 params/expert -> ~2.56 MiB.
 inline constexpr uint64_t kDefaultExpertBytesMxfp4 = 2681216ULL;

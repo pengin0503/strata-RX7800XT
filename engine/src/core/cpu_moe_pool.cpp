@@ -281,11 +281,15 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
     // so concurrent CPU-miss execution NEVER slows down a fast PCIe 5.0 link!
     // Conversely, under wide batches (C8/C16/C32 where active_batch_rows > batch_dma_max_rows), per-layer
     // misses exceed staging_cap so keeping CPU workers concurrently active ALWAYS adds throughput.
+    // Strata 0.2.41 (#11104): on very fast PCIe 4/5 links (>= 20 GB/s) use fast_link_ratio (0.80);
+    // on mid-PCIe 10-20 GB/s links require link >= 1.50 * cpu_gbs so competitive CPU pools stay hybrid.
+    const bool link_beats_cpu = (link_gbs_ >= 20.0)
+        ? (link_gbs_ >= thr_.fast_link_ratio * cpu_gbs && (cpu_gbs < 18.0 || link_gbs_ >= 1.35 * cpu_gbs))
+        : (link_gbs_ >= 1.50 * cpu_gbs);
     const bool fast_dma_wins = discrete_ && !defaults_026_ && !force_cpu_on_ &&
                                link_gbs_ >= thr_.cpu_off_link_gbs &&
                                avg_rows <= (double) thr_.batch_dma_max_rows &&
-                               link_gbs_ >= thr_.fast_link_ratio * cpu_gbs &&
-                               (cpu_gbs < 18.0 || link_gbs_ >= 1.35 * cpu_gbs);
+                               link_beats_cpu;
 
     double next_frac = 0.0;
     if (fast_dma_wins) {

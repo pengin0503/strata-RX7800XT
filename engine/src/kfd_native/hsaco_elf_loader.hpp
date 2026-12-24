@@ -333,8 +333,11 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
                 }
                 AmdhsaKernelDescriptor kd{};
                 std::memcpy(&kd, img.host_ptr + kd_off, sizeof(kd));
-                auto vr = validate_gfx1101_descriptor(kd, 0u);
-                if (!vr) return Unexpected(vr.error());
+                // Note: 0-scratch gate is enforced per-dispatched kernel in HsacoRegistry::emit_kernel
+                // so a multi-kernel .hsaco containing unused legacy kernels can still load cleanly.
+                if (kd.group_segment_fixed_size > abi::kGfx1101LdsMaxBytes) {
+                    return make_error(KfdErrc::LdsExceeded, 0, "Kernel static LDS exceeds 64 KiB on gfx1101");
+                }
 
                 const uint64_t kd_va = img.load_bias + sym.st_value;
                 const uint64_t entry_va = static_cast<uint64_t>(

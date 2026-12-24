@@ -44,6 +44,20 @@ set_target_properties(bench_kfd_glimmer_52layer_gfx1101 PROPERTIES
 )
 target_link_libraries(bench_kfd_glimmer_52layer_gfx1101 PRIVATE strata_kfd_native)
 
+# Full 0-HIP / 0-ROCr Native KFD Muse-Glimmer-1.5-30B E2E Inference Binary
+add_executable(strata-glimmer-kfd strata_glimmer_kfd.cpp)
+set_target_properties(strata-glimmer-kfd PROPERTIES
+  CXX_STANDARD 23
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+)
+target_include_directories(strata-glimmer-kfd PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../glimmer"
+  "${CMAKE_CURRENT_SOURCE_DIR}/.."
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+)
+target_link_libraries(strata-glimmer-kfd PRIVATE strata_kfd_native)
+
 # Offline .hsaco code object compilation pipeline (amdclang++ --cuda-device-only)
 option(STRATA_BUILD_OFFLINE_HSACO "Compile Glimmer gfx1101 .hip kernels offline to standalone .hsaco ELFs" OFF)
 if(STRATA_BUILD_OFFLINE_HSACO)

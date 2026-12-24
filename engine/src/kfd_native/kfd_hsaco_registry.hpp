@@ -18,8 +18,9 @@ namespace strata::kfd {
 // Zero per-step allocations; all 52 layers of a StaticIB point directly into this arena.
 class KernargArena {
 public:
-    Result<void> init(KfdDriver& drv, uint64_t bytes = 4ull << 20) {
-        auto b = drv.alloc_buffer(MemoryDomain::GttCoherent, bytes, /*cpu_map=*/true);
+    Result<void> init(KfdDriver& drv, uint64_t bytes = 4ull << 20,
+                      MemoryDomain domain = MemoryDomain::GttCoherent) {
+        auto b = drv.alloc_buffer(domain, bytes, /*cpu_map=*/true);
         if (!b) return Unexpected(b.error());
         buf_ = *b;
         cursor_ = 0;
@@ -147,6 +148,9 @@ public:
                                     uint32_t bx, uint32_t by, uint32_t bz,
                                     const ExplicitArgsT& explicit_args,
                                     uint32_t dynamic_lds_bytes = 0u) noexcept {
+        if (rk.private_segment_fixed_size != 0u) {
+            return make_error(KfdErrc::ScratchNonZero, 0, "Refusing to dispatch kernel with non-zero scratch spill");
+        }
         if (rk.group_segment_fixed_size + dynamic_lds_bytes > abi::kGfx1101LdsMaxBytes) {
             return make_error(KfdErrc::LdsExceeded, 0, "Dynamic + static LDS exceeds 64 KiB");
         }

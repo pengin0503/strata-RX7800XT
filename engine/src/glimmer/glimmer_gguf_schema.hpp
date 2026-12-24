@@ -310,6 +310,9 @@ struct GlimmerGgufSummary {
       if (!read_u32_or_u64(out.parsed_config.num_layers)) return false;
     } else if (key == GgufKeys::kContextLength) {
       if (!read_u32_or_u64(out.parsed_config.max_context)) return false;
+      if (out.parsed_config.max_context > GlimmerConfig::kMaxContext) {
+        out.parsed_config.max_context = GlimmerConfig::kMaxContext;
+      }
     } else if (key == GgufKeys::kEmbeddingLength) {
       if (!read_u32_or_u64(out.parsed_config.hidden_size)) return false;
     } else if (key == GgufKeys::kFeedForwardLength) {

@@ -35,6 +35,15 @@ set_target_properties(bench_kfd_hsaco_dispatch_gfx1101 PROPERTIES
 )
 target_link_libraries(bench_kfd_hsaco_dispatch_gfx1101 PRIVATE strata_kfd_native)
 
+# Real RX 7800 XT 52-layer production Glimmer .hsaco StaticIB benchmark (0 HIP, 0 ROCr)
+add_executable(bench_kfd_glimmer_52layer_gfx1101 bench/bench_kfd_glimmer_52layer_gfx1101.cpp)
+set_target_properties(bench_kfd_glimmer_52layer_gfx1101 PROPERTIES
+  CXX_STANDARD 23
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+)
+target_link_libraries(bench_kfd_glimmer_52layer_gfx1101 PRIVATE strata_kfd_native)
+
 # Offline .hsaco code object compilation pipeline (amdclang++ --cuda-device-only)
 option(STRATA_BUILD_OFFLINE_HSACO "Compile Glimmer gfx1101 .hip kernels offline to standalone .hsaco ELFs" OFF)
 if(STRATA_BUILD_OFFLINE_HSACO)

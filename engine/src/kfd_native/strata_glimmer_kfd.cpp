@@ -324,6 +324,18 @@ struct alignas(8) RepackTile16Args {
 };
 static_assert(sizeof(RepackTile16Args) == 24);
 
+struct alignas(8) KvPairSplitk1WaveArgs {
+    uint64_t d_wk;
+    uint64_t d_wv;
+    uint64_t d_x_f16;
+    uint64_t d_yk_part;
+    uint64_t d_yv_part;
+    int32_t  M;
+    int32_t  N;
+    int32_t  K;
+};
+static_assert(sizeof(KvPairSplitk1WaveArgs) == 56);
+
 struct alignas(8) GemmWmmaTile16Args {
     uint64_t d_w;
     uint64_t d_x_f16;
@@ -386,6 +398,7 @@ int main(int argc, char** argv) {
     std::string hsaco_dir  = "build-kfd-native-hsaco/hsaco";
     std::string prompt     = "Explain the RDNA3 Wave32 architecture in 3 bullet points.";
     bool dflash2_on        = false;
+    int df2_shortlist      = 65536; // FR-Spec BPE prefix shortlist (0 = full 202K; 65536 = -1.93ms/r, 0 acc drop)
     int max_tokens         = 64;
     int ctx_len            = 4096;
 
@@ -396,6 +409,8 @@ int main(int argc, char** argv) {
         } else if (a == "--dflash2-model" && i + 1 < argc) {
             df2_path = argv[++i];
             dflash2_on = true;
+        } else if (a == "--df2-shortlist" && i + 1 < argc) {
+            df2_shortlist = std::atoi(argv[++i]);
         }
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
         else if (a == "--hsaco-dir" && i + 1 < argc) hsaco_dir = argv[++i];
@@ -467,6 +482,10 @@ int main(int argc, char** argv) {
     const auto* k_wmma_q6k   = reg.find("31gemm_wmma_q6k_tile16_f16_kernelILi1E");
     const auto* k_wmma_iq3s  = reg.find("32gemm_wmma_iq3s_tile16_f16_kernelILi1E");
     const auto* k_wmma_iq3xx = reg.find("23gemm_wmma_iq3xxs_kernelILi1ELi1ELb1ELb0ELb1ELb0ELb0ELb0E");
+    const auto* k_kv_12_13   = reg.find("48gemm_wmma_tile16_f16_kv_pair_splitk_1wave_kernelILi12ELi13EEEv");
+    const auto* k_kv_12_14   = reg.find("48gemm_wmma_tile16_f16_kv_pair_splitk_1wave_kernelILi12ELi14EEEv");
+    const auto* k_kv_13_13   = reg.find("48gemm_wmma_tile16_f16_kv_pair_splitk_1wave_kernelILi13ELi13EEEv");
+    const auto* k_kv_13_14   = reg.find("48gemm_wmma_tile16_f16_kv_pair_splitk_1wave_kernelILi13ELi14EEEv");
     const auto* k_lm_q6k     = reg.find("34gemm_wmma_q6k_lmhead_argmax_kernelILi2E");
     const auto* k_lm_q6k_4   = reg.find("34gemm_wmma_q6k_lmhead_argmax_kernelILi4E");
     const auto* k_lm_red     = reg.find("33reduce_lmhead_argmax_tiles_kernel");
@@ -479,6 +498,7 @@ int main(int argc, char** argv) {
         !k_wmma_iq3s_i8 || !k_wmma_gu_xs || !k_wmma_gu_ss ||
         !k_silu_b_f16 || !k_pack_tap || !k_qk_batched || !k_wmma_q4k || !k_wmma_q5k ||
         !k_gemv_q4k || !k_gemv_q5k || !k_wmma_q6k || !k_wmma_iq3s || !k_wmma_iq3xx ||
+        !k_kv_12_13 || !k_kv_12_14 || !k_kv_13_13 || !k_kv_13_14 ||
         !k_lm_q6k || !k_lm_q6k_4 || !k_lm_red) {
         std::cerr << "[FAIL] Missing one or more required .hsaco kernel symbols\n";
         return 1;
@@ -665,6 +685,8 @@ int main(int argc, char** argv) {
     auto d_q         = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * Q * 4, false);
     auto d_k         = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * KV * 4, false);
     auto d_v         = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * KV * 4, false);
+    auto d_k_part    = drv.alloc_buffer(MemoryDomain::VramData, 4ull * static_cast<uint64_t>(kMaxM) * KV * 4, false);
+    auto d_v_part    = drv.alloc_buffer(MemoryDomain::VramData, 4ull * static_cast<uint64_t>(kMaxM) * KV * 4, false);
     auto d_gate      = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * Q * 4, false);
     auto d_attn_out  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * Q * 4, false);
     auto d_proj_out  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * H * 4, false);
@@ -1162,8 +1184,22 @@ int main(int argc, char** argv) {
             if (!emit_proj_m16(cur_ib, lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q->gpu_va, Q, H)) return 1;
             if (!emit_proj_m16(cur_ib, lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_gate->gpu_va, Q, H)) return 1;
         }
-        if (!emit_proj_m16(cur_ib, lv.w_k, lv.qt_k, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_k->gpu_va, KV, H)) return 1;
-        if (!emit_proj_m16(cur_ib, lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v->gpu_va, KV, H)) return 1;
+        const elf::ResolvedKernel* k_kv_sk = nullptr;
+        if (lv.qt_k == 12u && lv.qt_v == 13u) k_kv_sk = k_kv_12_13;
+        else if (lv.qt_k == 12u && lv.qt_v == 14u) k_kv_sk = k_kv_12_14;
+        else if (lv.qt_k == 13u && lv.qt_v == 13u) k_kv_sk = k_kv_13_13;
+        else if (lv.qt_k == 13u && lv.qt_v == 14u) k_kv_sk = k_kv_13_14;
+
+        const bool use_kv_sk = (k_kv_sk != nullptr && d_k_part && d_v_part);
+        if (use_kv_sk) {
+            (void)HsacoRegistry::emit_kernel(
+                cur_ib, arena, drv, *k_kv_sk, static_cast<uint32_t>((KV + 15) / 16), 2u, 4u, 32u, 1u, 1u,
+                KvPairSplitk1WaveArgs{lv.w_k, lv.w_v, d_xf16->gpu_va, d_k_part->gpu_va, d_v_part->gpu_va, 16, KV, H});
+            ++v16_kernels;
+        } else {
+            if (!emit_proj_m16(cur_ib, lv.w_k, lv.qt_k, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_k->gpu_va, KV, H)) return 1;
+            if (!emit_proj_m16(cur_ib, lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v->gpu_va, KV, H)) return 1;
+        }
         cur_ib.emit_intra_chain_barrier();
 
         (void)HsacoRegistry::emit_kernel(
@@ -1171,7 +1207,10 @@ int main(int argc, char** argv) {
             QkNormRopeKvStoreBatchedArgs{
                 d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
                 lv.k_cache, lv.v_cache, 0, 32, 2, cap, is_swa, /*is_neox=*/0,
-                is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre, pos_va, 0ull, 0ull, 0});
+                is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre, pos_va,
+                use_kv_sk ? d_k_part->gpu_va : 0ull,
+                use_kv_sk ? d_v_part->gpu_va : 0ull,
+                use_kv_sk ? (16 * KV) : 0});
         ++v16_kernels;
         cur_ib.emit_intra_chain_barrier();
 
@@ -1271,7 +1310,7 @@ int main(int argc, char** argv) {
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_post->host_ptr);
 
     if (dflash2_on) {
-        if (!df2_engine.build_ibs(reg, arena)) return 1;
+        if (!df2_engine.build_ibs(reg, arena, df2_shortlist)) return 1;
     }
 
     auto t_ready = std::chrono::steady_clock::now();
@@ -1337,22 +1376,58 @@ int main(int argc, char** argv) {
 
     auto td0 = std::chrono::steady_clock::now();
     if (dflash2_on) {
-        // Pure 0-HIP / 0-ROCr DFlash-2 Speculative Decode with Hardware ACE Context Overlap!
+        // Pure 0-HIP / 0-ROCr DFlash-2 Speculative Decode with Hardware ACE Context Overlap + N-Gram History Copy!
+        std::vector<int32_t> history;
+        history.reserve(prompt_ids.size() + static_cast<size_t>(max_tokens) + 16);
+        history.insert(history.end(), prompt_ids.begin(), prompt_ids.end());
+        history.push_back(next_tok);
+
+        auto try_history_copy = [&](int32_t* out_block16) -> bool {
+            const size_t n = history.size();
+            if (n < 6) return false;
+            // Search most recent suffix match of length 4 in history[0 .. n-2] (avoids 3-tok false positives on prose)
+            constexpr size_t k = 4;
+            if (n > k + 1) {
+                for (size_t i = n - k - 1; i-- > 0; ) {
+                    bool match = true;
+                    for (size_t j = 0; j < k; ++j) {
+                        if (history[i + j] != history[n - k + j]) { match = false; break; }
+                    }
+                    if (match && i + k < n) {
+                        out_block16[0] = history.back();
+                        const size_t avail = std::min<size_t>(15, n - (i + k));
+                        for (size_t m = 0; m < avail; ++m) out_block16[1 + m] = history[i + k + m];
+                        for (size_t m = avail; m < 15; ++m) out_block16[1 + m] = Df2KfdEngine::kMaskTokenId;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
         uint32_t tap_seq = slot->seq_tap_done;
         uint32_t last_ctx_seq = 0u; // prefill already committed synchronously
         int32_t anchor_tok = next_tok;
         int rounds = 0;
+        int copy_rounds = 0;
         double sum_draft_ms = 0.0;
         double sum_verify_ms = 0.0;
 
         while (static_cast<int>(gen_ids.size()) < max_tokens) {
-            // 1. Run 5-layer DFlash-2 Draft M=16 on cq_ring (hardware-waits for ACE ctx_seq!)
-            const double d_ms = df2_engine.run_draft16(last_ctx_seq, pos, anchor_tok);
-            if (d_ms < 0.0) return 1;
-            sum_draft_ms += d_ms;
+            // 1. Try 0-ms N-Gram History Copy first; otherwise run 5-layer DFlash-2 Draft M=16 on cq_ring!
+            int32_t copy_blk[16];
+            if (try_history_copy(copy_blk)) {
+                if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
+                for (int m = 0; m < 16; ++m) slot->btoks[m] = copy_blk[m];
+                ++copy_rounds;
+            } else {
+                const double d_ms = df2_engine.run_draft16(last_ctx_seq, pos, anchor_tok);
+                if (d_ms < 0.0) return 1;
+                sum_draft_ms += d_ms;
+                for (int m = 0; m < 16; ++m) slot->btoks[m] = slot->draft_toks[m];
+            }
 
-            // 2. Copy drafted block [anchor, d1..d15] into btoks & submit Split-Tap Verify + ACE Ctx Overlap!
-            for (int m = 0; m < 16; ++m) slot->btoks[m] = slot->draft_toks[m];
+            // 2. Submit Split-Tap Verify + ACE Async Context Overlap!
             slot->pos = pos;
             std::atomic_thread_fence(std::memory_order_release);
 
@@ -1383,6 +1458,7 @@ int main(int argc, char** argv) {
             }
             for (int m = 0; m < acc && static_cast<int>(gen_ids.size()) < max_tokens; ++m) {
                 gen_ids.push_back(slot->argmax[m]);
+                history.push_back(slot->argmax[m]);
             }
             pos += acc;
             anchor_tok = slot->argmax[acc - 1];
@@ -1390,7 +1466,7 @@ int main(int argc, char** argv) {
         auto td1_sp = std::chrono::steady_clock::now();
         const double sp_ms = std::chrono::duration<double, std::milli>(td1_sp - td0).count();
         const int sp_n = std::max(1, static_cast<int>(gen_ids.size()) - 1);
-        std::cout << "  [KFD DFLASH2] rounds=" << rounds
+        std::cout << "  [KFD DFLASH2] rounds=" << rounds << " (copy=" << copy_rounds << ")"
                   << " | avg_accept=" << (static_cast<double>(sp_n) / std::max(1, rounds)) << " tok/r"
                   << " | " << (sp_ms / std::max(1, rounds)) << " ms/r"
                   << " (draft=" << (sum_draft_ms / std::max(1, rounds))

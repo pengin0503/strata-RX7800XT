@@ -345,9 +345,12 @@ public:
         return true;
     }
 
-    bool build_ibs(HsacoRegistry& reg, KernargArena& arena) {
+    bool build_ibs(HsacoRegistry& reg, KernargArena& arena, int32_t draft_vocab_limit = 0) {
         KfdDriver& drv = *drv_;
         const int32_t V = V_;
+        const int32_t V_draft = (draft_vocab_limit >= 1024 && draft_vocab_limit < V)
+                                    ? ((draft_vocab_limit + 63) & ~63)
+                                    : V;
         const int32_t H = H_;
         const uint64_t target_out_w_va = target_out_w_va_;
         const uint64_t target_tok_embd_va = target_tok_embd_va_;
@@ -368,13 +371,14 @@ public:
         const auto* k_inj5      = reg.find("28df2_inject_kv_5layers_kernelENS1_16Df2KvInject5ArgsEiiiff.kd");
         const auto* k_qk_b      = reg.find("34qknorm_rope_kvstore_batched_kernelEPfS3_PKfS5_S5_PtS6_iiiiiiffPKiS5_S5_i.kd");
         const auto* k_bidir     = reg.find("26df2_bidir_attn_gqa4_kernelEPKfS4_S4_PKtS6_PtiiiiPKi.kd");
+        const auto* k_topk_p8   = reg.find("27df2_topk16_part_vec4_kernelILi8EEEv");
         const auto* k_topk_p13  = reg.find("27df2_topk16_part_vec4_kernelILi13EEEv");
         const auto* k_topk_p16  = reg.find("27df2_topk16_part_vec4_kernelILi16EEEv");
         const auto* k_topk_mrg  = reg.find("23df2_topk16_merge_kernelEPKfPKiPfPi.kd");
         const auto* k_sel_w32   = reg.find("33df2_selector_walk_w32_vec8_kernelEPKfPKiS3_PKtS7_iiiiPiS5_.kd");
         if (!k_embd || !k_rms_f16 || !k_q4k || !k_q4k_qkv4 || !k_q4k_qkv2 || !k_q4k_gu ||
             !k_bf16 || !k_q6k || !k_conv_s0 || !k_conv_s1 || !k_inj5 || !k_qk_b ||
-            !k_bidir || !k_topk_p13 || !k_topk_p16 || !k_topk_mrg || !k_sel_w32) {
+            !k_bidir || !k_topk_p8 || !k_topk_p13 || !k_topk_p16 || !k_topk_mrg || !k_sel_w32) {
             std::cerr << "[FAIL] Df2KfdEngine: missing required DFlash-2 .hsaco symbol\n";
             return false;
         }
@@ -593,12 +597,13 @@ public:
         }
 
         // Draft Head: M_slots = 15 (slots 1..15 at d_norm_f16 + H*2)
+        // Optional FR-Spec BPE-frequency prefix shortlist (V_draft <= V, 0 extra VRAM, exact Target Verify!)
         constexpr int32_t kMSlots = kBlockSize - 1;
         const uint64_t slots_f16_va = d_norm_f16 + static_cast<uint64_t>(H) * 2ull;
-        // 1) Shared Target Q6_K LM-Head -> d_logits[15, V]
+        // 1) Shared Target Q6_K LM-Head -> d_logits[15, V_draft]
         (void)HsacoRegistry::emit_kernel(
-            ib_draft_, arena, drv, *k_q6k, static_cast<uint32_t>((V + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-            Df2GemmWmmaQ6kTile16Args{target_out_w_va, slots_f16_va, d_logits, kMSlots, V, H});
+            ib_draft_, arena, drv, *k_q6k, static_cast<uint32_t>((V_draft + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+            Df2GemmWmmaQ6kTile16Args{target_out_w_va, slots_f16_va, d_logits, kMSlots, V_draft, H});
         // 2) Selector hidden gate (BF16) -> d_sel_gate[15, 256] (runs concurrently with LM-Head!)
         (void)HsacoRegistry::emit_kernel(
             ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((kSelectorRank + 63) / 64), 1u, 1u, 128u, 1u, 1u,
@@ -606,11 +611,11 @@ public:
         ib_draft_.emit_intra_chain_barrier();
 
         // 3) Top-16 part + merge + Wave32 Selector Markov Walk -> GttControlSlot::draft_toks[0..15]!
-        const int32_t chunk = (V + kTopKParts - 1) / kTopKParts;
-        const auto* k_topk_p = (chunk <= 3328) ? k_topk_p13 : k_topk_p16;
+        const int32_t chunk = (V_draft + kTopKParts - 1) / kTopKParts;
+        const auto* k_topk_p = (chunk <= 2048) ? k_topk_p8 : ((chunk <= 3328) ? k_topk_p13 : k_topk_p16);
         (void)HsacoRegistry::emit_kernel(
             ib_draft_, arena, drv, *k_topk_p, kMSlots, kTopKParts, 1u, 256u, 1u, 1u,
-            Df2TopK16PartArgs{d_logits, V, 0, d_part_v, d_part_i});
+            Df2TopK16PartArgs{d_logits, V_draft, 0, d_part_v, d_part_i});
         ib_draft_.emit_intra_chain_barrier();
         (void)HsacoRegistry::emit_kernel(
             ib_draft_, arena, drv, *k_topk_mrg, kMSlots, 1u, 1u, 256u, 1u, 1u,
@@ -686,6 +691,12 @@ public:
         }
         auto t1 = std::chrono::steady_clock::now();
         return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+
+    // Wait for ACE async context commit when Draft IB is skipped (e.g. N-gram HistoryProposal copy hit)
+    bool wait_ctx_done(uint32_t wait_ctx_seq) const {
+        if (wait_ctx_seq == 0u) return true;
+        return spin_wait_gtt_seq(&slot_->seq_ctx_done, wait_ctx_seq, 500'000'000u);
     }
 
     void debug_print_top16() const {

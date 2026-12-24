@@ -68,6 +68,7 @@
 | **未実装（中優先・投機）** | Track 6: 複合ドラフタ（`MTP + Auto-SAM/suffix-v3 + DFlash2`）コストモデル + `<think>` ループ防止 | 同上 §Track 6 |
 | **PR #27 配線完了（実機確認待ち）** | Track 9–10: `NativeModels.tsx`/`ChatModelPicker.tsx` の前回モデル記憶・再ロード受信、`ReasoningBlock.tsx` への `Rx7800XtThinkingPanel` 接続、`server.py` ↔ `mix_serve_adapter.py`、Ubuntu `.desktop` ランチャー（PR #27 にて配線完了） | `docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md` |
 | **任意（BIOS 設定時）** | 9700X iGPU Headless 出力切替（VRAM `15,360 → 15,872 MiB`） | `docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md` |
+| **設計完了（Wave M1–M5 実装待ち）** | 統一メディア推論エンジン（`kfd_native` 画像 `Qwen-Image-2.1` + 動画 `Wan 2.2` + 音声同時生成 `LTX-2.5`、16 GB VRAM / 32 GB RAM / 0 B スワップ厳守、Lean 4 16定理証明済） | `docs/RX7800XT_UNIFIED_MEDIA_ENGINE_DESIGN.md`, `docs/MEDIA_MODEL_SPEC_*.md`, `proofs/lean/StrataMediaEngineProofs.lean` |
 
 ---
 

@@ -14,6 +14,24 @@
 | **SDMA v6 Double-Buffer** | Default weight upload (`kfd_sdma_pipeline.hpp`) | Overlap host-to-GTT copy with SDMA v6 `COPY_LINEAR` | `32 MiB` staging ring cap, monotonic `sdma_seq` |
 
 
+## 2026-12-24 (Late) — IQ3 ISA Bottleneck Audit, `--dflash2 tree32` M=32 Fix, & <=256K Focus
+
+- **Landed & verified on headless RX 7800 XT (`15872 MiB`, iGPU `gfx1036`, `SWAP=(0,0)`, `0 B` scratch, `0-HIP / 0-ROCr`, Lean 4 Theorems 51–53 PASS):**
+  - **`iq3s_swar_neg4_fast` + `qh4` in `glimmer_wmma_iq3s_i8_fused_gu_silu_kernel`:** Forced full-rate `v_lshlrev_b32 + v_sub_nc_u32` (eliminating 32× quarter-rate 4-cycle `v_mul_lo_u32`) and pre-shifted `qh4` (`ffn_gu_iq3s_iq3s`: `6.91 → 6.71 ms`, `-0.20 ms`, `16/16` bit-exact parity, `ΔKLD = 0`).
+  - **Fixed `--dflash2 tree32` timeout:** Added `blockIdx.y` (`m_base = blockIdx.y * 16`, `m_rem = min(16, M - m_base)`) to all 6 M=16 verify/LM-head kernels + `verify_gy = (verify_m + 15) / 16` + `verify_m` tap-packing in `strata_glimmer_kfd.cpp`. `--dflash2 tree32` now completes cleanly (`branch hits=27`, `hybrid_copy_wins=24`), while M=16 `--dflash2 tree` holds **`41.87 ms/r` (`16/16` exact, `105.95 tok/s` on C++23 radix sort)**.
+- **Measured Dead-Ends / Hardware Boundaries (DO NOT REPEAT):**
+  - **Direct L0V `Xq`/`Xs` (removing `s_X`/`s_dx` LDS on `iq3s_i8_kernel`):** Regressed `ffn_down_iq3s` `5.74 → 7.28 ms` (`+1.54 ms`) due to L0V/`vmcnt` contention with HBM weight loads.
+  - **1 KiB `iq3xxs_grid[256]` + SWAR sign-negate on `IQ3_XXS` M=16:** Regressed `41.82 → 43.99 ms/r` (`+2.17 ms`) — proved IQ3 M=16 is **VALU-dequantization bound**, not LDS-bound.
+  - **`Q8_K` shared activation scales across 256 or 128 elements (`v_mad_i32_i24`):** Slashed verify to **`38.22–39.69 ms/r` (`-3.60 ms/r`)**, confirming VALU `v_cvt/v_mul/v_fma` is the core bottleneck, **but** Muse-Glimmer-1.5-30B's RMSNorm outlier channels caused precision collapse (`Argmax 4/16` at 256, `7/16` at 128). Per-32 scales must be preserved unless outlier channels are split/protected.
+  - **2-wave/WG (`64t, 512 WGs`) on `ffn_gu`:** Regressed `41.82 → 44.01 ms/r` (halved `s_X`/`s_grid` reuse).
+  - **Existing FP16 WMMA `gemm_wmma_iq3xxs_pair_kernel` (62 VGPR) on `qkv_xxs_pair`:** `+1.55–3.00 ms` slower than INT8 WMMA.
+  - **`tree32` via `gy=2`:** Re-reads weights >64 MiB MALL (`verify=76.50 ms/r` vs `42.41 ms/r`); needs `M_TILES=2` (single HBM weight read for 32 rows) to beat `tree16`.
+- **Next (Context target <= 256K; 1M deferred per owner):**
+  1. **256K + DFlash-2 VRAM fit (`15,872 MiB`):** Size `--kv-2bit` slab dynamically to `--ctx` (`262144` → ~300 MiB instead of fixed 1M `1,895 MiB` slab) so `--kv-2bit --ctx 262144 --dflash2 tree` fits inside `15,872 MiB` with `SWAP=(0,0)`.
+  2. **Break `41.87 ms/r` Verify (`ΔKLD <= 0.001`):** Investigate **Outlier-Protected `Q8_K` (or Per-64 `2×32`)** with `v_mad_i32_i24`, or fused `M_TILES=2` for `tree32` (`~44 ms/r` verify × higher `avg_accept`).
+  3. **DFlash-2 Draft (`5.50 ms/r` → `< 4.2 ms/r`):** Profile `ib_draft16` per-stage with `emit_gpu_timestamp` and optimize the 5-layer Q4_K/BF16 kernels (`shortlist 16K/32K/65K` all measured `5.50 ms/r`, confirming the 5 layers dominate over LM-Head).
+  4. **Muse-Glimmer-1.5-30B Derivatives:** Surveyed `KLDQ-v4-MCKP-Q3_K_M` (12.74 GiB), `ISTA-DASLab/GSQ-RCO-GGUF` (IQ3_S 12.52 GiB), `Kujirachan/CHiPS-Abliterated-GGUF`, and `OpenUncensored` — ready for A/B quality evaluation if requested.
+
 ## 2026-12-24 — Row-parallel KFD prefill is the default
 
 - [Measurements](RX7800XT_MEASURED_LEDGER.md#kfd-row) · [reproduction](bench-results/kfd-row-prefill-20261224/README.md) · [RDNA3 and CUDA port decisions](research/RX7800XT_RDNA3_PORTS_2026_12_24.md). Rebuild the KFD executable and HSACOs together. Use `--prefill1` for the scalar reference. The older `--prefill16` is still an explicit, rejected WMMA experiment.

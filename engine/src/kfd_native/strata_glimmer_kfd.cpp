@@ -1916,27 +1916,28 @@ int main(int argc, char** argv) {
                              uint64_t y_f32_va, int32_t N, int32_t K, int32_t M = 16, uint32_t sk = 1u) -> bool {
         Result<void> r{};
         const uint32_t gx = static_cast<uint32_t>((N + 63) / 64);
+        const uint32_t gy = static_cast<uint32_t>((M + 15) / 16);
         const uint32_t gz = (sk == 2u || sk == 4u) ? sk : 1u;
         if (qt == 18u) {
             r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_xxs_i8, gx, 1u, gz, 128u, 1u, 1u,
+                dst_ib, arena, drv, *k_wmma_xxs_i8, gx, gy, gz, 128u, 1u, 1u,
                 WmmaIq3xxsI8Args{w_va, x_i8_va, x_sc_va, 0ull, y_f32_va, M, N, K},
                 /*dynamic_lds_bytes=*/4096u * 4u);
         } else if (qt == 21u) {
             r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_iq3s_i8, gx, 1u, gz, 128u, 1u, 1u,
+                dst_ib, arena, drv, *k_wmma_iq3s_i8, gx, gy, gz, 128u, 1u, 1u,
                 WmmaIq3sI8Args{w_va, x_i8_va, x_sc_va, y_f32_va, M, N, K});
         } else if (qt == 12u) {
             r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_q4k, gx, 1u, gz, 128u, 1u, 1u,
+                dst_ib, arena, drv, *k_wmma_q4k, gx, gy, gz, 128u, 1u, 1u,
                 GemmWmmaQ4kArgs{w_va, x_f16_va, y_f32_va, M, N, K, 1.0f, 0.0f});
         } else if (qt == 13u) {
             r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_q5k, gx, 1u, gz, 128u, 1u, 1u,
+                dst_ib, arena, drv, *k_wmma_q5k, gx, gy, gz, 128u, 1u, 1u,
                 GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, M, N, K});
         } else if (qt == 14u) {
             r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_q6k, gx, 1u, 1u, 128u, 1u, 1u,
+                dst_ib, arena, drv, *k_wmma_q6k, gx, gy, 1u, 128u, 1u, 1u,
                 GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, M, N, K});
         } else {
             return false;
@@ -2004,24 +2005,25 @@ int main(int argc, char** argv) {
     ib_pre.emit_intra_chain_barrier();
     prof_rec("embed+norm0", prof_t_start, prof_mark(ib_pre));
 
+    const uint32_t verify_gy = static_cast<uint32_t>((verify_m + 15) / 16);
     int tap_idx = 0;
     for (uint32_t l = 0; l < L; ++l) {
         pm4::StaticIB& cur_ib = (l < kTapLayers[4]) ? ib_pre : ib_post;
         if (l == kTapLayers[4]) {
             // Capture final tap[4] at layer 49 input at the end of ib_pre (before switching to ib_post!)
-            const uint32_t tb = static_cast<uint32_t>((16 * H + 255) / 256);
+            const uint32_t tb = static_cast<uint32_t>((verify_m * H + 255) / 256);
             (void)HsacoRegistry::emit_kernel(
                 ib_pre, arena, drv, *k_pack_tap, tb, 1u, 1u, 256u, 1u, 1u,
-                Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, 4, 16, H});
+                Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, 4, verify_m, H});
             ++v16_kernels;
             ib_pre.finalize();
             ib_post.emit_intra_chain_barrier();
             tap_idx = 5;
         } else if (tap_idx < 4 && l == kTapLayers[static_cast<size_t>(tap_idx)]) {
-            const uint32_t tb = static_cast<uint32_t>((16 * H + 255) / 256);
+            const uint32_t tb = static_cast<uint32_t>((verify_m * H + 255) / 256);
             (void)HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_pack_tap, tb, 1u, 1u, 256u, 1u, 1u,
-                Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, tap_idx, 16, H});
+                Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, tap_idx, verify_m, H});
             ++v16_kernels;
             ++tap_idx;
         }
@@ -2035,7 +2037,7 @@ int main(int argc, char** argv) {
         if (lv.qt_q == 18u && lv.qt_gate == 18u) {
             const uint32_t nb_n = static_cast<uint32_t>((Q + 63) / 64);
             (void)HsacoRegistry::emit_kernel(
-                cur_ib, arena, drv, *k_wmma_xxs_p, nb_n * 2u, 1u, 1u, 128u, 1u, 1u,
+                cur_ib, arena, drv, *k_wmma_xxs_p, nb_n * 2u, verify_gy, 1u, 128u, 1u, 1u,
                 WmmaIq3xxsI8PairArgs{
                     lv.w_q, lv.w_gate, d_xi8->gpu_va, d_xscale->gpu_va, 0ull,
                     d_q->gpu_va, d_gate->gpu_va, verify_m, Q, H},
@@ -2051,7 +2053,7 @@ int main(int argc, char** argv) {
         else if (lv.qt_k == 13u && lv.qt_v == 13u) k_kv_sk = k_kv_13_13;
         else if (lv.qt_k == 13u && lv.qt_v == 14u) k_kv_sk = k_kv_13_14;
 
-        const bool use_kv_sk = (k_kv_sk != nullptr && d_k_part && d_v_part);
+        const bool use_kv_sk = (!tree32_mode && k_kv_sk != nullptr && d_k_part && d_v_part);
         if (use_kv_sk) {
             (void)HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_kv_sk, static_cast<uint32_t>((KV + 15) / 16), 2u, 4u, 32u, 1u, 1u,
@@ -2177,7 +2179,7 @@ int main(int argc, char** argv) {
             if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) {
                 gu_tag = "ffn_gu_xxs_xxs";
                 (void)HsacoRegistry::emit_kernel(
-                    cur_ib, arena, drv, *k_wmma_gu_xx, gx_i, 1u, 1u, 128u, 1u, 1u,
+                    cur_ib, arena, drv, *k_wmma_gu_xx, gx_i, verify_gy, 1u, 128u, 1u, 1u,
                     WmmaIq3xxsI8FusedGuArgs{
                         lv.w_ffn_gate, lv.w_ffn_up, d_xi8->gpu_va, d_xscale->gpu_va, 0ull,
                         0ull, gu_f16_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, verify_m, I, H},
@@ -2187,7 +2189,7 @@ int main(int argc, char** argv) {
                 gu_tag = (lv.qt_ffn_gate == 18u) ? "ffn_gu_xxs_iq3s" : "ffn_gu_iq3s_iq3s";
                 const auto* k_gu = (lv.qt_ffn_gate == 18u) ? k_wmma_gu_xs : k_wmma_gu_ss;
                 (void)HsacoRegistry::emit_kernel(
-                    cur_ib, arena, drv, *k_gu, gx_i, 1u, 1u, 128u, 1u, 1u,
+                    cur_ib, arena, drv, *k_gu, gx_i, verify_gy, 1u, 128u, 1u, 1u,
                     WmmaIq3sI8FusedGuArgs{
                         lv.w_ffn_gate, lv.w_ffn_up, d_xi8->gpu_va, d_xscale->gpu_va,
                         0ull, gu_f16_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, verify_m, I, H});
@@ -2230,7 +2232,7 @@ int main(int argc, char** argv) {
     const uint32_t ps_lm0 = prof_mark(ib_post);
     const int32_t lm_tiles_4 = (V + 63) / 64;
     (void)HsacoRegistry::emit_kernel(
-        ib_post, arena, drv, *k_lm_q6k_4, static_cast<uint32_t>(lm_tiles_4), 1u, 1u, 128u, 1u, 1u,
+        ib_post, arena, drv, *k_lm_q6k_4, static_cast<uint32_t>(lm_tiles_4), verify_gy, 1u, 128u, 1u, 1u,
         LmHeadQ6kArgmaxArgs{
             out_w_buf->gpu_va, d_xf16->gpu_va, d_part_val->gpu_va, d_part_idx->gpu_va,
             verify_m, V, H, lm_tiles_4, out_mult});

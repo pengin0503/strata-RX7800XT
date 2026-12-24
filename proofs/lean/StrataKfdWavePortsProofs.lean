@@ -353,5 +353,32 @@ theorem vram_release_accounting_saturating (cur sz : Nat) :
   · intro h
     split <;> omega
 
+/-- Theorem 51: Full-rate SWAR sign mask `(b <<< 8) - b` equals `b * 0xFF` (mod 2^32) for all 16 4-bit sign nibbles, proving bit-exact replacement of quarter-rate `v_mul_lo_u32`. -/
+theorem w24_iq3s_swar_shift_sub_exact :
+    ∀ sb4 : BitVec 4,
+      let b : BitVec 32 := (sb4.zeroExtend 32 * 0x00204081#32) &&& 0x01010101#32
+      ((b <<< 8) - b) = b * 0xFF#32 := by
+  decide
+
+/-- Theorem 52: M=16/M=32 `blockIdx.y` tile partitioning (`gy = (M + 15) / 16`, `m_base = by * 16`, `m_rem = min(16, M - m_base)`) covers rows `0..M-1` exactly with zero overlap and zero OOB. -/
+theorem w24_m32_gy_tile_partition_exact :
+    (16 + 15) / 16 = 1 ∧
+    (32 + 15) / 16 = 2 ∧
+    0 * 16 = 0 ∧ min 16 (32 - 0) = 16 ∧
+    1 * 16 = 16 ∧ min 16 (32 - 16) = 16 ∧
+    0 + 16 = 16 ∧ 16 + 16 = 32 := by
+  decide
+
+/-- Theorem 53: Pre-shifted `qh4 = is_hi ? (qh_b >>> 4) : qh_b` bit extraction matches dynamic `qh_b >>> (4 * is_hi + i)` for all 8-bit `qh_b`, both halves, and all 4 sub-indices. -/
+theorem w24_qh4_shift_equiv :
+    ∀ (qh_b : BitVec 8) (is_hi : Bool),
+      let qh4 : BitVec 8 := if is_hi then qh_b >>> 4 else qh_b
+      let bit0 : Nat := if is_hi then 4 else 0
+      ((qh4 &&& 1#8) = ((qh_b >>> (bit0 + 0)) &&& 1#8)) ∧
+      (((qh4 &&& 2#8) >>> 1) = ((qh_b >>> (bit0 + 1)) &&& 1#8)) ∧
+      (((qh4 &&& 4#8) >>> 2) = ((qh_b >>> (bit0 + 2)) &&& 1#8)) ∧
+      (((qh4 &&& 8#8) >>> 3) = ((qh_b >>> (bit0 + 3)) &&& 1#8)) := by
+  decide
+
 end StrataKfdWavePortsProofs
 

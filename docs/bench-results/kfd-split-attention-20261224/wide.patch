@@ -1,0 +1,20 @@
+--- runner.cpp
++++ runner.cpp
+@@ -1788,7 +1788,7 @@
+             ib.emit_intra_chain_barrier();
+ 
+             uint64_t down_x_f16_va = d_xf16->gpu_va;
+-            if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) {
++            if (rows < 256u && lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) {
+                 const uint32_t gx = static_cast<uint32_t>((I + 63) / 64);
+                 down_x_f16_va = d_ffn_gate->gpu_va;
+                 if (!HsacoRegistry::emit_kernel(
+@@ -1797,7 +1797,7 @@
+                         lv.w_ffn_gate, lv.w_ffn_up, d_xf16->gpu_va, 0ull, down_x_f16_va, m, I, H})) return 1;
+                 ++dispatches;
+                 ib.emit_intra_chain_barrier();
+-            } else if (lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u && (k_wmma_iq3s_gu64_256 || k_wmma_iq3s_gu64)) {
++            } else if (rows < 256u && lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u && (k_wmma_iq3s_gu64_256 || k_wmma_iq3s_gu64)) {
+                 down_x_f16_va = d_ffn_gate->gpu_va;
+                 if (k_wmma_iq3s_gu64_256 && rows >= 128u) {
+                     const uint32_t gx128 = static_cast<uint32_t>((I + 127) / 128);

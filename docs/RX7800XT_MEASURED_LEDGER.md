@@ -1,12 +1,45 @@
 # RX 7800 XT (`gfx1101`) Measured Optimization Ledger (Wins, Failures & Traps)
 
-**Last Updated:** 2026-12-24 (KFD row prefill — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101`)
+**Last Updated:** 2026-12-24 (KFD Split-K and wide FFN — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101`)
 **Active Consolidated Branch:** `rx7800xt-opt`  
 **Active Target Machine (Stock-Clocked, No OC):** Ubuntu 24.04.5 LTS · Ryzen 7 9700X (8C/16T Zen 5 AVX-512) · 32 GB DDR5-5600 · Radeon RX 7800 XT (`gfx1101`, 60 CUs, 16 GB VRAM, Display `15360 MiB` / Headless `15872 MiB`; historical Win11 `14848 MiB` preserved below as separate reference)
 
 > **Purpose:** Single source of truth for `agy` and future optimization sessions. Every entry below is backed by real silicon measurements on the target PC or verified upstream data. **Update this ledger after every real-hardware run (both wins and failures).**
 
 ---
+
+<a id="split-ffn"></a>
+
+## 2026-12-24 — KFD tree16 Split-K and wide FFN prefill [Linux-ROCm10.2-headless]
+
+[Measurements, probes, profile and reproduction](bench-results/kfd-split-attention-20261224/README.md). Starting from the corrected ordered-attention state immediately below. Same Muse Glimmer 1.5 MCKP IQ3_S model and Q4_K draft, tree16, 49152 shortlist. Auto prefill on both sides for the long tasks. Reversed the order for a second pair on each main case.
+
+- **Keep** four-wave attention for requests starting at 512+ tokens, one wave for shorter prompts. Each wave computes its part of the online softmax before a single LDS merge. Separate short symbols retain 0 B LDS. All four entries compile with 0 B private scratch. Gate+Up reuses weights across 128 rows in the wide 256/512-row FFN dispatches. The isolated FFN change improved 512-row prefill by about 5–6% on the same attention build.
+- **Fresh 8192 tokens**, 42 decode, identical middle extraction. Prefill 671.65 → 709.75 tok/s, committed decode 88.09 → 128.37 tok/s, total 12673.52 → 11869.28 ms. At 2060 tokens Japanese transcription decode 142.01 → 183.35 tok/s, total −8.31%. At 1840 tokens safe_ratio edit 145.51 → 193.08 tok/s, total −5.97%. Full text hashes agree on all seven long cases. Short unified PF64 fixed/chat decode −0.80% / −0.88% on one pair.
+- **Quality**. Four waves had 216/216 top-1 matches in PF64 probes, peak KL 0.00349090. The automatic-width follow-up matched 80/80 including 17 predictions at 8K. 14/14 unified hashes, short Needle 3/3. Peak observed across automatic-width timing pairs 15558.54 MiB of 15872. Swap 0 B. No direct block I/O trace. The original inventory error and passphrase truncation remain. The 8K result is far from the 12000 tok/s objective.
+- **Reject** unconditional four waves for changing c4 and c5. Eight waves reached 187.39 tok/s in transcription but exceeded the KL limit on arithmetic at 0.007828. See the rejection ledger. Full project CI still fails in Python and Node on HEAD and the working tree. The targeted KFD suites and quick CI passed.
+
+<a id="ordered-kv"></a>
+
+## 2026-12-24 — Ordered attention [Linux-ROCm10.2-headless]
+
+[Raw records and reproduction](bench-results/kfd-ordered-attention-20261224/README.md). Corrected Q6_K baseline, tree16, PF64, 49152, IQ3_S MCKP target and Q4_K draft. No prompt-specific branches.
+
+- **Keep**. Eight scores/values in flight, contiguous ring spans, ordered online accumulation, one exponential per update. Full Japanese transcription 2060 input / 88 decode, same 11.0 tok/r. Verify 110.935 → 70.875 ms/r, draft 12.991 → 6.811 ms/r. Decode 88.73 → 141.51 tok/s. Prefill plus decode 5379.58 → 5027.08 ms. Python edit 99.22 → 145.63 tok/s. Record lookup at 4483 tokens 32.47 → 54.48 tok/s. Same token IDs on all six case budgets, 153/153 exact full-vocab rows, KL 0. Intermediate 8-key version already reached 140.05 tok/s on full transcription. The extra single-exponential change is a minor part of the gain.
+- **Unified**. The 4K unified run matched all 14 output hashes. Fixed-length decode (512 tokens) went from 117.234 to 120.539 tok/s and chat (359 tokens) from 85.376 to 88.612 tok/s. Short Needle 3/3, peak VRAM 15247.21 MiB of 15872 MiB, no OS swap. The parity guard passed with KL from the separate full-vocabulary probe.
+- **Experiment only**. Four-wave in-workgroup Split-K 179.34 tok/s on the same transcription, 189.82 tok/s on the edit. Same IDs on these cases and 153/153 top-1, but just 9/153 exact rows. Peak KL 0.003741. Reproduce separately using the saved patch. Do not mix the host and GPU variants.
+- **Limits**. Short controls show smaller gains. Record lookup saved 1.01% over both stages. The repeated passphrase miss persists. No direct SSD trace, no full 256K execution and no cross-GPU claim.
+
+<a id="kfd-budget"></a>
+
+## 2026-12-24 — KFD adaptively sized KV and full Q6_K row coverage [Linux-ROCm10.2-headless]
+
+[Evidence, hashes and commands](bench-results/kfd-kv-budget-20261224/README.md). Base 30e1e14e5. Muse Glimmer KLDQ-v4 MCKP IQ3_S + DFlash2 Q4_K, tree16, PF64, shortlist 49152. Device-wide 50 ms telemetry. No swap delta, no direct SSD trace.
+
+- **Capacity win**. Global 2-bit slab 1895.04 → 491.04 MiB at 262144 capacity. Explicitly exercised full slab with 40000 output budget and short chat stops. Peak observed 15686.32 MiB of 15872 MiB. Real prompts 2111, 2132 and 2182. First compressed M16 implementation vs PF64 on 2132 was 17810.1 → 4628.63 ms. This comparison is internal to the new path. The old binary had no safe compressed tree execution across this boundary.
+- **Exact path**. Request lengths up to 38679 global rows fit in FP16 within that budget. Corrected executable at 4096 FP16 vs 262144 adaptive returned identical text hashes 14/14. Fixed prefill 180.53 → 180.19 tok/s, decode 117.234 → 117.220 tok/s. Chat prefill 329.207 → 329.115 and decode 85.376 → 85.445. Neutral throughput. Separate instrumented probe exact 153/153 full rows, peak KL 0. Short Needle 3/3, guard PASS. No 256K-length pass claimed.
+- **Experimental only**. Early compression plus different attention arithmetic reached peak KL 0.031074 and 0.166570 with one and two evicted groups under forced continuation, guard REJECT. All paths missed the full passphrase. The explicit 2-bit option warns on entering this stream.
+- **Correctness**. M32 Q6_K now projects the second 16-row tile and computes only the final LM row. Restoring only the old projection grid recreated the old hashes for r0, r2 and c3. Scalar output differs on these cases too. Exclude legacy comparisons across changed outputs. The separate 32-token terminal check matches scalar 6/6. Unified schema 2 now checks real output, short Needle and the requested draft path. Prior parser mixed timing logs into hashes and reported unmeasured KL as passing.
 
 <a id="kfd-row"></a>
 

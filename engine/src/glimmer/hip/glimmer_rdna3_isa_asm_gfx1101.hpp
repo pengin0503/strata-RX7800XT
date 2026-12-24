@@ -177,6 +177,19 @@ struct Rdna3OccupancyReport {
 #define GLIMMER_RDNA3_INLINE inline
 #endif
 
+// Keep the sign mask on full-rate shift/subtract instead of v_mul_lo_u32.
+GLIMMER_RDNA3_INLINE uint32_t expand_byte_flags(uint32_t b) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+  uint32_t b8, m;
+  asm("v_lshlrev_b32 %0, 8, %1" : "=v"(b8) : "v"(b));
+  asm("v_sub_nc_u32 %0, %1, %2" : "=v"(m) : "v"(b8), "v"(b));
+#else
+  const uint32_t m = (b << 8) - b;
+#endif
+  return m;
+}
+
+
 // ----------------------------------------------------------------------------
 // 4a. Dual-Issue VOPD: v_dual_fmac_f32 (2 FMAs/cycle per Wave32 SIMD on gfx11)
 // ----------------------------------------------------------------------------

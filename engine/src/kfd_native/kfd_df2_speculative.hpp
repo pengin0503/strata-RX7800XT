@@ -348,7 +348,8 @@ public:
         return true;
     }
 
-    bool build_ibs(HsacoRegistry& reg, KernargArena& arena, int32_t draft_vocab_limit = 0,
+    bool build_ibs(HsacoRegistry& reg, KernargArena& arena, unsigned attn_threads,
+                   int32_t draft_vocab_limit = 0,
                    pm4::StaticIB* tree_commit = nullptr) {
         KfdDriver& drv = *drv_;
         const int32_t V = V_;
@@ -376,7 +377,8 @@ public:
         const auto* k_conv_s1_sk4 = reg.find("41df2_conv_s1_res_rmsnorm_f16_splitk_kernelILi4E");
         const auto* k_inj5      = reg.find("28df2_inject_kv_5layers_kernelENS1_16Df2KvInject5ArgsEiiiff.kd");
         const auto* k_qk_b      = reg.find("34qknorm_rope_kvstore_batched_kernelEPfS3_PKfS5_S5_PtS6_iiiiiiffPKiS5_S5_i.kd");
-        const auto* k_bidir     = reg.find("26df2_bidir_attn_gqa4_kernelEPKfS4_S4_PKtS6_PtiiiiPKi.kd");
+        const auto* k_bidir     = reg.find(attn_threads == 32 ? "26df2_bidir_attn_gqa4_kernelILi1E"
+                                                           : "26df2_bidir_attn_gqa4_kernelILi4E");
         const auto* k_topk_p8   = reg.find("27df2_topk16_part_vec4_kernelILi8EEEv");
         const auto* k_topk_p13  = reg.find("27df2_topk16_part_vec4_kernelILi13EEEv");
         const auto* k_topk_p16  = reg.find("27df2_topk16_part_vec4_kernelILi16EEEv");
@@ -613,11 +615,11 @@ public:
             ib_draft_.emit_intra_chain_barrier();
 
             // Bidirectional GQA-4 Attention over [ctx_ring(0..pos-1) | block(0..15)]
-            (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_bidir, 32u, kBlockSize, 1u, 32u, 1u, 1u,
+            if (!HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_bidir, 32u, kBlockSize, 1u, attn_threads, 1u, 1u,
                 Df2BidirAttnGqa4Args{
                     d_q, d_k, d_v, lv.k_ring, lv.v_ring, d_attn_f16,
-                    kBlockSize, 0, kSwaWindow, kKvCap, pos_va});
+                    kBlockSize, 0, kSwaWindow, kKvCap, pos_va})) return false;
             ib_draft_.emit_intra_chain_barrier();
 
             // O-proj (Q4_K, Split-K=2 -> 208 WGs) + fused conv_s1 + residual + ffn_norm

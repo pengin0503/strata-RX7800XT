@@ -22,6 +22,7 @@ static inline bool read_env_bool(const char* name, bool default_val) {
 }
 #include <hip/hip_runtime.h>
 #include "glimmer_device_common.cuh"
+#include "glimmer_rdna3_isa_asm_gfx1101.hpp"
 
 #ifndef GGML_COMMON_DECL_HIP
 #define GGML_COMMON_DECL_HIP
@@ -3705,7 +3706,68 @@ __global__ void qknorm_rope_kvstore_batched_kernel(
 // 9. Batched Causal GQA-16 Attention + Sigmoid Gate (Target M=1..512)
 //    Grid: (32, M), Block: 32 threads (1 Wave32 per (head, token), 4 dims/lane)
 // ============================================================================
-template<bool Tree>
+// Four channels per lane, shared by target verification and draft GQA.
+// Each wave uses the ordered recurrence over a disjoint prefix range.
+template<int Heads, bool Draft, bool CanSplit>
+__device__ __forceinline__ void ordered_attention4(
+    const uint16_t* keys, const uint16_t* values, int kvh, int lane,
+    int start, int count, int capacity, float q0, float q1, float q2, float q3,
+    float& m_max, float& l_sum, float& o0, float& o1, float& o2, float& o3,
+    const uint16_t* tree_k = nullptr, const uint16_t* tree_v = nullptr,
+    unsigned active = 0, int tree_base = 0) {
+  auto read = [&](const uint16_t* cache, int slot) {
+    const size_t offset = (static_cast<size_t>(slot) * Heads + kvh) * 128 + lane * 4;
+    return *reinterpret_cast<const uint2*>(cache + offset);
+  };
+  auto score = [&](uint2 k4) {
+    const __half2 kh0 = *reinterpret_cast<const __half2*>(&k4.x);
+    const __half2 kh1 = *reinterpret_cast<const __half2*>(&k4.y);
+    float dot = q0 * __half2float(__low2half(kh0)) + q1 * __half2float(__high2half(kh0)) +
+                q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1));
+    return warp_sum32(dot);
+  };
+  auto update = [&](float dot, uint2 v4) {
+    if (!isfinite(dot)) return;
+    const float new_max = fmaxf(m_max, dot);
+    // One of exp2(old - max) and exp2(dot - max) is always one.
+    const float gap = -fabsf(dot - m_max);
+    const float weight = gap > -126.0f ? exp2f(gap) : 0.0f;
+    const float alpha = dot > m_max ? weight : 1.0f;
+    const float p = dot > m_max ? 1.0f : weight;
+    l_sum = l_sum * alpha + p;
+    o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+    m_max = new_max;
+
+    if constexpr (Draft) {
+      if (!(p > 0.0f)) return;
+    }
+    const __half2 vh0 = *reinterpret_cast<const __half2*>(&v4.x);
+    const __half2 vh1 = *reinterpret_cast<const __half2*>(&v4.y);
+    o0 = fmaf(p, __half2float(__low2half(vh0)), o0);
+    o1 = fmaf(p, __half2float(__high2half(vh0)), o1);
+    o2 = fmaf(p, __half2float(__low2half(vh1)), o2);
+    o3 = fmaf(p, __half2float(__high2half(vh1)), o3);
+  };
+  const bool split = CanSplit && count >= verify_w2::kSplitMinKeys;
+  const int wave = CanSplit ? threadIdx.x >> 5 : 0;
+  if (!split && wave) return;
+  const auto part = verify_w2::attention_partition(count, wave, split ? verify_w2::kAttentionWaves : 1);
+  verify_w2::ordered_kv_prefix<8, uint2>(start + part.begin, part.count, capacity,
+      [&](int slot) { return score(read(keys, slot)); },
+      [&](int slot) { return read(values, slot); }, update);
+  if (split) {
+    float out[4] = {o0, o1, o2, o3};
+    if (!verify_w2::merge_attention(m_max, l_sum, out)) return;
+    o0 = out[0]; o1 = out[1]; o2 = out[2]; o3 = out[3];
+  }
+  while (active) {
+    const int node = tree_base + __ffs(active) - 1;
+    active &= active - 1;
+    update(score(read(tree_k, node)), read(tree_v, node));
+  }
+}
+
+template<bool Tree, bool CanSplit = false>
 __device__ __forceinline__ void verify_gated_attention(
     const float* __restrict__ Q,
     const float* __restrict__ Gate,
@@ -3724,7 +3786,7 @@ __device__ __forceinline__ void verify_gated_attention(
     const int32_t* depth, const uint16_t* masks, int tree_base, int nodes) {
   const int qh = blockIdx.x;  // 0..31
   const int m = blockIdx.y;   // 0..M-1
-  const int lane = threadIdx.x;  // 0..31
+  const int lane = threadIdx.x & 31;  // 0..31
   const int kvh = qh >> 4;    // 32Q / 2KV = 16:1
   int base = d_pos_ptr ? *d_pos_ptr : start_pos;
   if constexpr (Tree) {
@@ -3742,56 +3804,12 @@ __device__ __forceinline__ void verify_gated_attention(
   float m_max = -1e30f;
   float l_sum = 0.0f;
   float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-  int slot = is_swa ? ((kv_cap > 0) ? (k_start % kv_cap) : 0) : k_start;
-
-  // Both paths reduce keys in causal order. For a tree only the suffix
-  // addresses differ, with one set bit for each ancestor and the node itself.
   unsigned active = 0;
   if constexpr (Tree) active = masks[m] & ((1u << nodes) - 1u);
-  const int end = Tree ? base + __popc(active) : pos + 1;
-  for (int kp = k_start; kp < end; ++kp) {
-    int cur_slot = slot;
-    const uint16_t* keys = k_cache;
-    const uint16_t* values = v_cache;
-    if constexpr (Tree) {
-      if (kp >= base) {
-        cur_slot = tree_base + __ffs(active) - 1;
-        active &= active - 1;
-        keys = tree_k;
-        values = tree_v;
-      }
-    }
-    if (is_swa) {
-      if (++slot == kv_cap) slot = 0;
-    } else {
-      ++slot;
-    }
-    const size_t kv_off = (static_cast<size_t>(cur_slot) * 2 + kvh) * 128ULL + lane * 4;
-    const uint2 k4 = *reinterpret_cast<const uint2*>(keys + kv_off);
-    const __half2 kh0 = *reinterpret_cast<const __half2*>(&k4.x);
-    const __half2 kh1 = *reinterpret_cast<const __half2*>(&k4.y);
-    float dot = q0 * __half2float(__low2half(kh0)) + q1 * __half2float(__high2half(kh0)) +
-                q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1));
-    dot = warp_sum32(dot);
-
-    if (!isfinite(dot)) continue;
-    const float new_max = fmaxf(m_max, dot);
-    const float d_old = m_max - new_max;
-    const float d_cur = dot - new_max;
-    const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old) : 0.0f;
-    const float p = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur) : 0.0f;
-    l_sum = l_sum * alpha + p;
-    o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
-    m_max = new_max;
-
-    const uint2 v4 = *reinterpret_cast<const uint2*>(values + kv_off);
-    const __half2 vh0 = *reinterpret_cast<const __half2*>(&v4.x);
-    const __half2 vh1 = *reinterpret_cast<const __half2*>(&v4.y);
-    o0 = fmaf(p, __half2float(__low2half(vh0)), o0);
-    o1 = fmaf(p, __half2float(__high2half(vh0)), o1);
-    o2 = fmaf(p, __half2float(__low2half(vh1)), o2);
-    o3 = fmaf(p, __half2float(__high2half(vh1)), o3);
-  }
+  ordered_attention4<2, false, CanSplit>(k_cache, v_cache, kvh, lane, k_start,
+      (Tree ? base : pos + 1) - k_start, is_swa ? kv_cap : 0,
+      q0, q1, q2, q3, m_max, l_sum, o0, o1, o2, o3, tree_k, tree_v, active, tree_base);
+  if (CanSplit && threadIdx.x >= 32) return;
 
   const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
   const float vals[4] = {o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l};
@@ -5654,8 +5672,9 @@ __global__ void __launch_bounds__(32) qknorm_tree_kvstore_q8_batched_kernel(
 }
 
 // FP16 SWA Tree-Masked GQA-16 Attention + Sigmoid Gate (M <= 16)
-// Grid: (32, M), Block: 32 threads (1 Wave32 per (head, tree_node), 4 dims/lane, 0 B LDS)
-__global__ void __launch_bounds__(32) gqa_attn_tree_gated_batched_kernel(
+// One wave for short requests or a workgroup splitting the committed prefix.
+template<int Waves = 1>
+__global__ void __launch_bounds__(32 * Waves) gqa_attn_tree_gated_batched_kernel(
     const float* __restrict__ Q,
     const float* __restrict__ Gate,
     const uint16_t* __restrict__ k_cache,
@@ -5676,15 +5695,26 @@ __global__ void __launch_bounds__(32) gqa_attn_tree_gated_batched_kernel(
     int8_t* __restrict__ out_q8 = nullptr, float* __restrict__ out_q8_scale = nullptr,
     int use_vec4 = 0) {
   if (use_vec4) {
-    verify_w2::verify_vec4_attention<true>(Q, Gate, k_cache, v_cache, out_f32, out_f16,
+    verify_w2::verify_vec4_attention<true, (Waves > 1)>(Q, Gate, k_cache, v_cache, out_f32, out_f16,
         base_pos_arg, is_swa, swa_window, kv_cap, d_pos_ptr,
         k_tree_cache, v_tree_cache, d_tree_depth, d_tree_masks);
     return;
   }
-  verify_gated_attention<true>(Q, Gate, k_cache, v_cache, out_f32, out_f16,
+  verify_gated_attention<true, (Waves > 1)>(Q, Gate, k_cache, v_cache, out_f32, out_f16,
       base_pos_arg, is_swa, swa_window, kv_cap, d_pos_ptr, out_q8, out_q8_scale,
       k_tree_cache, v_tree_cache, d_tree_depth, d_tree_masks, tree_kv_base, M);
 }
+
+#ifdef STRATA_NATIVE_KFD_ONLY
+template __global__ void gqa_attn_tree_gated_batched_kernel<1>(
+    const float*, const float*, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const int32_t*, const uint16_t*, float*, uint16_t*, int, int, int, int, int, int,
+    const int32_t*, int8_t*, float*, int);
+template __global__ void gqa_attn_tree_gated_batched_kernel<verify_w2::kAttentionWaves>(
+    const float*, const float*, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const int32_t*, const uint16_t*, float*, uint16_t*, int, int, int, int, int, int,
+    const int32_t*, int8_t*, float*, int);
+#endif
 
 // Q8_0 Global 256K Tree-Masked GQA-16 Attention + Sigmoid Gate (M <= 16)
 // Grid: (32, M), Block: 32 threads (1 Wave32 per (head, tree_node), 4 dims/lane, 0 B LDS)
@@ -5843,7 +5873,7 @@ __global__ void __launch_bounds__(32) tree_kv_compact_accepted_kernel(
   const int base_pos = d_pos_ptr ? *d_pos_ptr : base_pos_arg;
   const int src_slot = tree_kv_base + d_accepted_nodes[i];
   const int dst_pos = base_pos + i;
-  const int dst_slot = is_swa ? (dst_pos % kv_cap) : dst_pos;
+  const int dst_slot = is_swa ? (dst_pos % kv_cap) : glimmer_global_store_slot(dst_pos, kv_cap);
   if (!is_swa && dst_slot >= kv_cap) return;
 
   const size_t src_off = (static_cast<size_t>(src_slot) * n_kv_heads + hd) * 128ULL + lane * 4;
@@ -7380,8 +7410,9 @@ __global__ void __launch_bounds__(64) df2_inject_tree_path_kernel(
 }
 
 // DFlash-2 Non-Causal Bidirectional GQA-4 (32Q / 8KV) Attention over [ring, block]
-// Grid: (32, M), Block: 32 threads (1 Wave32 per (head, token))
-__global__ void __launch_bounds__(32) df2_bidir_attn_gqa4_kernel(
+// One wave for short requests or a workgroup splitting the committed prefix.
+template<int Waves = 1>
+__global__ void __launch_bounds__(32 * Waves) df2_bidir_attn_gqa4_kernel(
     const float* __restrict__ Q,
     const float* __restrict__ K_blk,
     const float* __restrict__ V_blk,
@@ -7393,7 +7424,7 @@ __global__ void __launch_bounds__(32) df2_bidir_attn_gqa4_kernel(
   const int ctx_len = d_ctx_len_ptr ? *d_ctx_len_ptr : ctx_len_arg;
   const int qh = blockIdx.x;   // 0..31
   const int m = blockIdx.y;    // 0..M-1
-  const int lane = threadIdx.x;  // 0..31
+  const int lane = threadIdx.x & 31;  // 0..31
   const int kvh = qh >> 2;     // 32Q / 8KV = 4:1
 
   const size_t q_off = (static_cast<size_t>(m) * 32 + qh) * 128ULL + lane * 4;
@@ -7410,37 +7441,10 @@ __global__ void __launch_bounds__(32) df2_bidir_attn_gqa4_kernel(
 
   // 1. Attend over committed context KV ring within SWA window
   const int k_start = (ctx_len > swa_window) ? (ctx_len - swa_window) : 0;
-  int slot = (kv_cap > 0) ? (k_start % kv_cap) : 0;
-  for (int kp = k_start; kv_cap > 0 && kp < ctx_len; ++kp) {
-    const size_t kv_off = (static_cast<size_t>(slot) * 8 + kvh) * 128ULL + lane * 4;
-    const uint2 k4 = *reinterpret_cast<const uint2*>(k_ring + kv_off);
-    const __half2 kh0 = *reinterpret_cast<const __half2*>(&k4.x);
-    const __half2 kh1 = *reinterpret_cast<const __half2*>(&k4.y);
-    float dot = q0 * __half2float(__low2half(kh0)) + q1 * __half2float(__high2half(kh0)) +
-                q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1));
-    dot = warp_sum32(dot);
-
-    if (!isfinite(dot)) continue;
-    const float new_max = fmaxf(m_max, dot);
-    const float d_old = m_max - new_max;
-    const float d_cur = dot - new_max;
-    const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old) : 0.0f;
-    const float p = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur) : 0.0f;
-    l_sum = l_sum * alpha + p;
-    o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
-    m_max = new_max;
-
-    if (p > 0.0f) {
-      const uint2 v4 = *reinterpret_cast<const uint2*>(v_ring + kv_off);
-      const __half2 vh0 = *reinterpret_cast<const __half2*>(&v4.x);
-      const __half2 vh1 = *reinterpret_cast<const __half2*>(&v4.y);
-      o0 = fmaf(p, __half2float(__low2half(vh0)), o0);
-      o1 = fmaf(p, __half2float(__high2half(vh0)), o1);
-      o2 = fmaf(p, __half2float(__low2half(vh1)), o2);
-      o3 = fmaf(p, __half2float(__high2half(vh1)), o3);
-    }
-    if (++slot == kv_cap) slot = 0;
-  }
+  if (kv_cap > 0)
+    ordered_attention4<8, true, (Waves > 1)>(k_ring, v_ring, kvh, lane, k_start, ctx_len - k_start,
+        kv_cap, q0, q1, q2, q3, m_max, l_sum, o0, o1, o2, o3);
+  if (Waves > 1 && threadIdx.x >= 32) return;
 
   // 2. Attend non-causally over ALL M block positions (0..M-1)
   for (int mb = 0; mb < M; ++mb) {
@@ -7474,6 +7478,15 @@ __global__ void __launch_bounds__(32) df2_bidir_attn_gqa4_kernel(
   out_u2.y = *reinterpret_cast<const uint32_t*>(&h1);
   *reinterpret_cast<uint2*>(out_f16 + q_off) = out_u2;
 }
+
+#ifdef STRATA_NATIVE_KFD_ONLY
+template __global__ void df2_bidir_attn_gqa4_kernel<1>(
+    const float*, const float*, const float*, const uint16_t*, const uint16_t*,
+    uint16_t*, int, int, int, int, const int32_t*);
+template __global__ void df2_bidir_attn_gqa4_kernel<verify_w2::kAttentionWaves>(
+    const float*, const float*, const float*, const uint16_t*, const uint16_t*,
+    uint16_t*, int, int, int, int, const int32_t*);
+#endif
 
 // Wave s11p45: DFlash-2 Shared-KV GQA-4 Bidirectional Flash2 Attention
 // Inspired by vllm.ai/blog/2026-12-14-radeon-attention (1.76x GQA KV sharing) & llama.cpp PR #35041.
@@ -12305,13 +12318,7 @@ void launch_gemm_wmma_iq3xxs_i8_pair(
 __device__ __forceinline__ uint32_t iq3s_swar_neg4_fast(uint32_t g, uint32_t sb4) noexcept {
   // Force full-rate v_lshlrev_b32 + v_sub_nc_u32 so LLVM cannot fold to quarter-rate v_mul_lo_u32.
   const uint32_t b = (sb4 * 0x00204081u) & 0x01010101u;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-  uint32_t b8, m;
-  asm("v_lshlrev_b32 %0, 8, %1" : "=v"(b8) : "v"(b));
-  asm("v_sub_nc_u32 %0, %1, %2" : "=v"(m) : "v"(b8), "v"(b));
-#else
-  const uint32_t m = (b << 8) - b;
-#endif
+  const uint32_t m = strata::glimmer::rdna3_isa::expand_byte_flags(b);
   return (g ^ m) + b;
 }
 

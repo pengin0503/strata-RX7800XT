@@ -205,3 +205,9 @@ __device__ __forceinline__ float rdna3_fdot2_u32(uint32_t a_h2, uint32_t b_h2, f
 }
 
 }  // namespace strata::glimmer::hip_common
+
+// A negative global capacity selects the pinned 64-token sink + 2048-token
+// recent ring. Only the native 2-bit command stream passes this sentinel.
+__device__ __forceinline__ int glimmer_global_store_slot(int pos, int cap) {
+  return cap < 0 && pos >= 64 ? 64 + ((pos - 64) & 2047) : pos;
+}

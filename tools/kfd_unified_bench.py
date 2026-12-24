@@ -129,7 +129,12 @@ def run_with_telemetry(
 
 def parse_stats(stdout: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for line in stdout.splitlines():
+    marker = re.search(r"(?m)^[ \t]*Output[ \t]*: ?", stdout)
+    if not marker:
+        raise ValueError("Missing KFD output marker")
+    for line in stdout[:marker.start()].splitlines():
+        if m := re.search(r"Global KV budget=(\d+) fp16_rows=(\d+) compressed=([01])", line):
+            out.update(global_budget_bytes=int(m[1]), fp16_rows=int(m[2]), compressed=bool(int(m[3])))
         if m := PREFILL_RE.search(line):
             out.update(prefill_tok=int(m.group(1)), prefill_ms=float(m.group(2)), prefill_tok_s=float(m.group(3)))
         elif m := DECODE_RE.search(line):
@@ -141,14 +146,9 @@ def parse_stats(stdout: str) -> dict[str, Any]:
                 draft_ms=float(m.group(3)),
                 verify_ms=float(m.group(4)),
             )
-    marker = "Output:"
-    if marker in stdout:
-        body = stdout.split(marker, 1)[1]
-        out["output_sha256"] = hashlib.sha256(body.encode("utf-8")).hexdigest()
-        out["output_text"] = body
-    else:
-        out["output_sha256"] = hashlib.sha256(stdout.encode("utf-8")).hexdigest()
-        out["output_text"] = ""
+    body = stdout[marker.end():].removesuffix("\n")
+    out["output_sha256"] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    out["output_text"] = body
     return out
 
 
@@ -263,12 +263,14 @@ def evaluate_report_gates(
     baseline_mismatches: list[str],
     kl_results: list[dict[str, Any]],
     max_vram_mib: float = 15872.0,
-) -> dict[str, bool]:
+) -> dict[str, bool | None]:
     base = evaluate_run_gates(all_runs, max_vram_mib=max_vram_mib)
     return {
         **base,
         "hash_parity_ok": len(baseline_mismatches) == 0,
-        "kl_ok": all(bool(r.get("pass", False)) for r in kl_results) if kl_results else True,
+        "kl_ok": all(bool(r.get("pass", False)) for r in kl_results) if kl_results else None,
+        "needle_ok": all(r["needle_ok"] for r in all_runs if "needle_ok" in r)
+            if any("needle_ok" in r for r in all_runs) else None,
     }
 
 
@@ -290,7 +292,7 @@ def build_report(
 ) -> dict[str, Any]:
     all_runs = [*fixed_runs, *chat_runs, *needle_runs, *wrap_runs]
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "variant": variant,
         "dflash2": dflash2,
@@ -335,6 +337,10 @@ def run_self_test() -> int:
     assert compute_row_kl(memoryview(a), memoryview(c)) > 0.1
 
     # Aggregate rates & gate evaluation (pass + fail cases)
+    assert parse_stats("time 10\n  Output : a\nb\n")["output_text"] == "a\nb"
+    assert parse_stats("Output: a\nb\n")["output_sha256"] == parse_stats("  Output : a\nb\n")["output_sha256"]
+    failed = evaluate_report_gates([{"needle_ok": False}], baseline_mismatches=[], kl_results=[])
+    assert failed["needle_ok"] is False and failed["kl_ok"] is None
     good_runs = [
         {
             "id": "p0",
@@ -367,7 +373,7 @@ def run_self_test() -> int:
         hashes={"model": EXPECTED_TARGET_SHA256, "draft_model": EXPECTED_DRAFT_SHA256},
         fixed_runs=good_runs,
         chat_runs=[],
-        needle_runs=[],
+        needle_runs=[{"needle_ok": True}],
         wrap_runs=[],
         kl_results=[{"case": "c0", "max_kl": 0.0, "pass": True}],
         baseline_mismatches=[],
@@ -463,7 +469,7 @@ def main() -> int:
             str(args.binary),
             "--model",
             str(args.model),
-            "--draft-model",
+            "--dflash2-model",
             str(args.draft_model),
             "--hsaco-dir",
             str(args.hsaco_dir),
@@ -496,6 +502,8 @@ def main() -> int:
             rec["needle_ok"] = expect_substr in stats.get("output_text", "")
         return rec
 
+    if len(NEEDLE_CASES) != 3:
+        raise RuntimeError("Expected all three Needle cases")
     fixed_runs = [run_case(p["id"], p["prompt"], ["--max-tokens", "129"]) for p in fixed_prompts]
     chat_runs = [run_case(p["id"], p["prompt"], ["--chat", "--max-tokens", "96"]) for p in chat_prompts]
     needle_runs = [
@@ -510,11 +518,13 @@ def main() -> int:
     wrap_runs = [run_case("swa_wrap_2132", WRAP_PROMPT, ["--chat", "--max-tokens", "32"])] if args.include_wrap else []
 
     baseline_mismatches: list[str] = []
-    if args.baseline_json and args.baseline_json.exists():
+    if args.baseline_json:
         base = json.loads(args.baseline_json.read_text())
-        base_map = {r["id"]: r.get("output_sha256") for k in ("fixed", "chat") for r in base.get(k, [])}
-        for r in [*fixed_runs, *chat_runs]:
-            if r["id"] in base_map and base_map[r["id"]] != r["output_sha256"]:
+        if base.get("schema_version") != 2:
+            raise ValueError("Regenerate baseline with output-only hashes (schema 2)")
+        base_map = {r["id"]: r.get("output_sha256") for k in ("fixed", "chat", "needle", "wrap") for r in base.get(k, [])}
+        for r in [*fixed_runs, *chat_runs, *needle_runs, *wrap_runs]:
+            if base_map.get(r["id"]) != r["output_sha256"]:
                 baseline_mismatches.append(r["id"])
 
     kl_results = (
@@ -523,35 +533,18 @@ def main() -> int:
         else []
     )
 
-    all_runs = [*fixed_runs, *chat_runs, *needle_runs, *wrap_runs]
-    report = {
-        "schema_version": 1,
-        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "variant": args.variant,
-        "dflash2": args.dflash2,
-        "ctx": args.ctx,
-        "shortlist": args.shortlist,
-        "kv_2bit": args.kv_2bit,
-        "hashes": hashes,
-        "fixed": fixed_runs,
-        "fixed_aggregate": aggregate_rates(fixed_runs),
-        "chat": chat_runs,
-        "chat_aggregate": aggregate_rates(chat_runs),
-        "needle": needle_runs,
-        "wrap": wrap_runs,
-        "kl_probe": kl_results,
-        "baseline_hash_mismatches": baseline_mismatches,
-        "gates": {
-            "vram_ok": all(r["vram_ok"] for r in all_runs),
-            "swap_ok": all(r["swap_ok"] for r in all_runs),
-            "hash_parity_ok": len(baseline_mismatches) == 0,
-            "kl_ok": all(r["pass"] for r in kl_results) if kl_results else True,
-        },
-    }
+    report = build_report(
+        variant=args.variant, dflash2=args.dflash2, ctx=args.ctx, shortlist=args.shortlist,
+        kv_2bit=args.kv_2bit, hashes=hashes, fixed_runs=fixed_runs, chat_runs=chat_runs,
+        needle_runs=needle_runs, wrap_runs=wrap_runs, kl_results=kl_results,
+        baseline_mismatches=baseline_mismatches, max_vram_mib=args.max_vram_mib,
+    )
+    if not args.baseline_json:
+        report["gates"]["hash_parity_ok"] = None
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({"fixed_aggregate": report["fixed_aggregate"], "chat_aggregate": report["chat_aggregate"], "gates": report["gates"]}, indent=2))
-    return 0 if all(report["gates"].values()) else 1
+    return 0 if False not in report["gates"].values() else 1
 
 
 if __name__ == "__main__":

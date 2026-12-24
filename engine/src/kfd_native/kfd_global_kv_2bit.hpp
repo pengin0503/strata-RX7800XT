@@ -84,6 +84,26 @@ struct alignas(64) GlobalKvPool2BitLayout {
     static constexpr uint64_t kPerLayerBytes = kPerKvBytes * 2ull;                                                                       // 152,853,504 B
     static constexpr uint64_t kTotal13LBytes = kPerLayerBytes * OskarKivi2BitConfig::kNumGlobalLayers;                                   // 1,987,095,552 B
 
+    using Config = OskarKivi2BitConfig;
+    static constexpr uint32_t kHot = Config::kSinkTokens + Config::kRecentTokens;
+    static constexpr uint32_t blocks_for(uint32_t ctx) noexcept {
+        return ctx <= kHot ? 0 : 1 + (ctx - kHot - 1) / Config::kGroupSize;
+    }
+    static constexpr uint64_t kQBlock = Config::kGroupSize * Config::kKvWidth / 4;
+    static constexpr uint64_t kSBlock = Config::kKvWidth * sizeof(uint16_t);
+    static constexpr uint64_t bytes_for(uint32_t ctx) noexcept {
+        if (!ctx || ctx > Config::kMaxCtx) return 0;
+        return (kSinkBytes + kRecentBytes + blocks_for(ctx) * (kQBlock + kSBlock))
+             * 2 * Config::kNumGlobalLayers;
+    }
+
+    // A single-shot request has a known maximum number of committed K/V
+    // rows. Spend the same budget on exact FP16 when the entire request fits.
+    static constexpr uint32_t fp16_capacity(uint32_t ctx) noexcept {
+        constexpr auto row = 2 * Config::kNumGlobalLayers * Config::kKvWidth * sizeof(uint16_t);
+        return std::min(ctx, static_cast<uint32_t>(bytes_for(ctx) / row));
+    }
+
     static_assert(kPerKvBytes == 76426752ull);
     static_assert(kPerKvBytes % OskarKivi2BitConfig::kAlignBytes == 0ull);
     static_assert(kTotal13LBytes == 1987095552ull);
@@ -99,18 +119,21 @@ struct alignas(64) GlobalKvPool2BitLayout {
 };
 
 // Initialize planar GPU VA descriptors for all 13 Global NoPE layers from a single slab VA.
-[[nodiscard]] inline GlobalKvPool2BitLayout init_global_kv_2bit_layout(uint64_t slab_base_va) noexcept {
+[[nodiscard]] inline GlobalKvPool2BitLayout init_global_kv_2bit_layout(
+    uint64_t slab_base_va, uint32_t ctx = OskarKivi2BitConfig::kMaxCtx) noexcept {
     GlobalKvPool2BitLayout layout{};
     layout.slab_base_va = slab_base_va;
-    layout.slab_bytes = GlobalKvPool2BitLayout::kTotal13LBytes;
+    layout.slab_bytes = GlobalKvPool2BitLayout::bytes_for(ctx);
+    if (!layout.slab_bytes) return layout;
+    const auto blocks = GlobalKvPool2BitLayout::blocks_for(ctx);
     uint64_t off = slab_base_va;
     auto bind_one = [&](GlobalKvLayer2BitDesc& d) noexcept {
         // Place sink [0..63] and recent [64..2111] contiguously so Global layers can
         // alias layers[l].k_cache / v_cache directly onto sink_fp16_va (0 duplicate FP16 KV).
         d.sink_fp16_va   = off; off += GlobalKvPool2BitLayout::kSinkBytes;
         d.recent_fp16_va = off; off += GlobalKvPool2BitLayout::kRecentBytes;
-        d.cold_q_va      = off; off += GlobalKvPool2BitLayout::kColdQBytes;
-        d.cold_scale_va  = off; off += GlobalKvPool2BitLayout::kColdSBytes;
+        d.cold_q_va      = off; off += blocks * GlobalKvPool2BitLayout::kQBlock;
+        d.cold_scale_va  = off; off += blocks * GlobalKvPool2BitLayout::kSBlock;
         d.cold_blocks_valid = 0;
         d.recent_head = 0;
         d.recent_count = 0;
@@ -231,21 +254,17 @@ struct alignas(8) Gqa16Global2BitArgs {
     uint64_t k_cold_scale;
     uint64_t v_cold_q;
     uint64_t v_cold_scale;
-    uint64_t k_recent_fp16;
-    uint64_t v_recent_fp16;
     uint64_t out_f32;
-    uint32_t sink_len;
-    uint32_t cold_blocks;
-    uint32_t recent_head;
-    uint32_t recent_count;
+    uint64_t base_pos;
+    uint64_t tree_k;
+    uint64_t tree_v;
+    uint64_t masks;
     float    attn_scale;
     uint32_t pad0;
 };
 static_assert(alignof(Gqa16Global2BitArgs) == 8);
-static_assert(offsetof(Gqa16Global2BitArgs, sink_len) == 88);
-static_assert(offsetof(Gqa16Global2BitArgs, cold_blocks) == 92);
-static_assert(offsetof(Gqa16Global2BitArgs, recent_head) == 96);
-static_assert(offsetof(Gqa16Global2BitArgs, recent_count) == 100);
+static_assert(offsetof(Gqa16Global2BitArgs, base_pos) == 72);
+static_assert(offsetof(Gqa16Global2BitArgs, masks) == 96);
 static_assert(offsetof(Gqa16Global2BitArgs, attn_scale) == 104);
 static_assert(sizeof(Gqa16Global2BitArgs) == 112);
 

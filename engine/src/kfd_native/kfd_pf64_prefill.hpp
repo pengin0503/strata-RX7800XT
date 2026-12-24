@@ -30,6 +30,12 @@ struct Pf64PrefillConfig {
     return window + ((context > window) ? max_tile : 0);
 }
 
+// The separate 128-row WMMA projections halve repeated weight tile reads
+// versus fused 64-row Gate+Up. Small and narrow grids still favor fusion.
+[[nodiscard]] constexpr bool use_wide_ffn_projection(uint32_t rows, int32_t width) noexcept {
+    return rows >= 256 && rows % 128 == 0 && width >= 16384;
+}
+
 // Snap live tail rows to the smallest pre-built StaticIB width in {8, 16, 32, 64, 128, 256, 512}.
 [[nodiscard]] constexpr int32_t pf64_tile_width(int32_t live, int32_t max_prefill_m = 64) noexcept {
     if (live <= 8) return 8;

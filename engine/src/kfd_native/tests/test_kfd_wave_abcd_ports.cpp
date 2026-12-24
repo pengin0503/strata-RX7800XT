@@ -1,6 +1,7 @@
 // Hardware-free C++23 verification suite for RX 7800 XT (gfx1101) KFD Native Wave A-D Ports
 // Zero HIP, Zero ROCr linkage — tests production headers directly on CPU-only Linux hosts.
 
+#include "../glimmer/hip/glimmer_verify_w2_gfx1101.hpp"
 #include "kfd_df2_wave_bc.hpp"
 #include "kfd_global_kv_2bit.hpp"
 #include "kfd_pf64_prefill.hpp"
@@ -59,8 +60,60 @@ void test_swa_2048_wrap_boundaries() {
     }
 }
 
+void test_attention_split_ranges() {
+    using namespace strata::glimmer::df2_hip::verify_w2;
+    static_assert(attention_threads(511) == 32);
+    static_assert(attention_threads(512) == 128);
+    static_assert(attention_threads(1048576) == 32 * kAttentionWaves);
+    for (int count : {0, 1, 7, 8, 511, 512, 513, 2047, 2048, 2060, 1048575}) {
+        for (int waves : {1, kAttentionWaves}) {
+            int cursor = 0;
+            for (int wave = 0; wave < waves; ++wave) {
+                const auto part = attention_partition(count, wave, waves);
+                KFD_CHECK(part.begin == cursor && part.count >= 0);
+                KFD_CHECK(part.count == count / waves || part.count == count / waves + 1);
+                ordered_kv_prefix<8, int>(2109 + part.begin, part.count, 2112,
+                    [](int slot) { return slot; }, [](int slot) { return slot; },
+                    [&](int k, int v) {
+                        KFD_CHECK(k == v && k == (2109 + cursor) % 2112);
+                        ++cursor;
+                    });
+            }
+            KFD_CHECK(cursor == count);
+        }
+    }
+}
+
 // 2. 64-key Shared-Row Attention + Masked-V Zeroing parity vs scalar reference with NaN/Inf poison
 void test_shared_row_masked_v_64key_parity() {
+    // A wrapped prefix must consume K and V from the same physical
+    // slot, in logical order, without reading padding or the tree suffix.
+    using strata::glimmer::df2_hip::verify_w2::ordered_kv_prefix;
+    int linear = 2112;
+    ordered_kv_prefix<8, int>(linear, 17, 0,
+        [](int slot) { return slot; }, [](int slot) { return -slot; },
+        [&](int score, int value) {
+            KFD_CHECK(score == linear && value == -linear);
+            ++linear;
+        });
+    KFD_CHECK(linear == 2129);
+    for (int cap : {3, 8, 2048, 2112}) {
+        for (int start : {0, 1, cap - 1, cap * 2 - 5}) {
+            for (int count : {0, 1, 3, 4, 7, 8, 9, cap - 1, cap}) {
+                if (count > cap) continue;
+                int seen = 0;
+                ordered_kv_prefix<8, int>(start, count, cap,
+                    [=](int slot) { KFD_CHECK(slot >= 0 && slot < cap); return slot; },
+                    [](int slot) { return slot + 1; },
+                    [&](int score, int value) {
+                        KFD_CHECK(score == (start + seen) % cap);
+                        KFD_CHECK(value == score + 1);
+                        ++seen;
+                    });
+                KFD_CHECK(seen == count);
+            }
+        }
+    }
     static_assert(sizeof(SharedRowAttnSplitArgs) == 120);
     static_assert(sizeof(SharedRowAttnCombineArgs) == 56);
     static_assert(select_shared_row_splits(1, 2048, 4096) == 16);
@@ -135,6 +188,12 @@ void test_shared_row_masked_v_64key_parity() {
 
 // 3. PF64 multi-tier tile alignment & buffer budget
 void test_pf64_prefill_planner() {
+    static_assert(!use_wide_ffn_projection(64, 19968));
+    static_assert(!use_wide_ffn_projection(128, 19968));
+    static_assert(!use_wide_ffn_projection(256, 256));
+    static_assert(!use_wide_ffn_projection(257, 19968));
+    static_assert(use_wide_ffn_projection(256, 19968));
+    static_assert(use_wide_ffn_projection(512, 19968));
     static_assert(pf64_tile_width(5, 64) == 8);
     static_assert(pf64_tile_width(12, 64) == 16);
     static_assert(pf64_tile_width(24, 64) == 32);
@@ -263,6 +322,47 @@ void test_wave_d_2bit_global_kv() {
               layout.k_desc[0].recent_fp16_va);
     KFD_CHECK(layout.v_desc[12].cold_scale_va + GlobalKvPool2BitLayout::kColdSBytes ==
               0x100000000ull + GlobalKvPool2BitLayout::kTotal13LBytes);
+
+    // Each eviction writes a whole 64-token block, even for ctx=2113.
+    for (auto ctx : {1u, 2112u, 2113u, 2176u, 2177u, 262144u, 1048576u}) {
+        auto sized = init_global_kv_2bit_layout(0x100000000ull, ctx);
+        const uint64_t blocks = ctx <= 2112 ? 0 : (ctx - 2112 + 63) / 64;
+        uint64_t cursor = sized.slab_base_va;
+        for (int l = 0; l < 13; ++l) {
+            for (const auto& plane : {sized.k_desc[l], sized.v_desc[l]}) {
+                KFD_CHECK(plane.sink_fp16_va == cursor);
+                KFD_CHECK(plane.recent_fp16_va == cursor + 32768);
+                KFD_CHECK(plane.cold_q_va == cursor + 2112 * 512);
+                KFD_CHECK(plane.cold_scale_va == plane.cold_q_va + blocks * 4096);
+                cursor = plane.cold_scale_va + blocks * 512;
+                KFD_CHECK(cursor % 256 == 0);
+            }
+        }
+        KFD_CHECK(cursor - sized.slab_base_va == sized.slab_bytes);
+        KFD_CHECK(sized.slab_bytes == GlobalKvPool2BitLayout::bytes_for(ctx));
+    }
+    KFD_CHECK(GlobalKvPool2BitLayout::bytes_for(1048577) == 0);
+    KFD_CHECK(GlobalKvPool2BitLayout::bytes_for(0) == 0);
+    static_assert(GlobalKvPool2BitLayout::fp16_capacity(262144) == 38679);
+    static_assert(GlobalKvPool2BitLayout::fp16_capacity(2111) == 2111);
+    for (uint32_t ctx : {2112u, 2113u, 4096u, 262144u, 1048576u}) {
+        const auto limit = GlobalKvPool2BitLayout::fp16_capacity(ctx);
+        const auto budget = GlobalKvPool2BitLayout::bytes_for(ctx);
+        KFD_CHECK(limit * 26ull * 512 <= budget);
+        KFD_CHECK(limit == ctx || (limit + 1) * 26ull * 512 > budget);
+    }
+    // All supported tiles divide the eviction group. No speculative
+    // padding is permitted to evict an additional block.
+    for (int n = 2100; n < 2250; ++n) {
+        for (int pos = 0; pos < n;) {
+            const int live = select_pf64_prefill_rows(n-pos, 4096-pos, 64, true);
+            const int tile = live == 1 ? 1 : pf64_tile_width(live, 64);
+            KFD_CHECK(live <= 16 || live == tile);
+            KFD_CHECK(GlobalKvPool2BitLayout::blocks_for(pos+tile) ==
+                      GlobalKvPool2BitLayout::blocks_for(pos+live));
+            pos += live;
+        }
+    }
 
     // Verify FWHT-128 preserves inner products: <Hq, Hk> == <q, k>
     std::array<float, 128> q{}, k{};
@@ -588,16 +688,38 @@ void test_wave3_kv2bit_abi_and_eviction_trigger() {
     constexpr uint32_t kMaxBlks = kv2bit::OskarKivi2BitConfig::kColdTokens / kGrp;
     static_assert(kSink == 64u && kRecent == 2048u && kGrp == 64u && kMaxBlks == 16351u);
 
-    // Simulate eviction trigger across pos = 0 .. 2304
-    uint32_t cold_blocks = 0u;
-    for (uint32_t pos = 0u; pos <= 2304u; ++pos) {
-        const uint32_t cur_len = pos + 1u;
-        while (cur_len > (kSink + kRecent) + cold_blocks * kGrp && cold_blocks < kMaxBlks) {
-            ++cold_blocks;
+    // Trace actual token identities through PF64, a partial tile, then
+    // variable accepted paths. The decoder must never evict rejected nodes.
+    using Layout = kv2bit::GlobalKvPool2BitLayout;
+    std::array<uint32_t, kRecent> ring{};
+    ring.fill(UINT32_MAX);
+    uint32_t stored = 0, evicted = 0;
+    auto commit = [&](uint32_t count) {
+        const uint32_t end = stored + count;
+        while (evicted < Layout::blocks_for(end)) {
+            for (uint32_t j = 0; j < kGrp; ++j) {
+                const auto t = evicted * kGrp + j;
+                KFD_CHECK(ring[t % kRecent] == kSink + t);
+            }
+            ++evicted;
         }
-    }
-    // cur_len = 2305 => 2305 - 2112 = 193 => ceil(193 / 64) = 4 cold blocks evicted
-    KFD_CHECK(cold_blocks == 4u);
+        for (uint32_t t = std::max(kSink, stored); t < end; ++t)
+            ring[(t - kSink) % kRecent] = t;
+        stored = end;
+        const auto first = kSink + evicted * kGrp;
+        const auto count_recent = stored - first;
+        KFD_CHECK(count_recent <= kRecent);
+        const auto head = (stored - kSink) % kRecent;
+        const auto start = (head + kRecent - count_recent) % kRecent;
+        for (uint32_t i = 0; i < count_recent; ++i)
+            KFD_CHECK(ring[(start + i) % kRecent] == first + i);
+    };
+    for (unsigned i = 0; i < 34; ++i) commit(64);
+    commit(15);
+    while (stored < 8192) commit(1 + stored % 16);
+    KFD_CHECK(evicted == Layout::blocks_for(stored));
+    KFD_CHECK(Layout::blocks_for(2305) == 4);
+    KFD_CHECK(Layout::blocks_for(1048576) == kMaxBlks);
 }
 
 // 14. Wave 3 — Tree32 UB-free 32-bit mask & alignas(8) ABI checks
@@ -714,6 +836,7 @@ void test_wave3_shared_row_lds_invariant() {
 
 int main() {
     test_swa_2048_wrap_boundaries();
+    test_attention_split_ranges();
     test_shared_row_masked_v_64key_parity();
     test_pf64_prefill_planner();
     test_dynamic_48k_shortlist();
@@ -731,6 +854,6 @@ int main() {
     test_wave3_tree32_copy_branch_and_linear_guard();
     test_wave3_tree32_vram_budget();
     test_wave3_shared_row_lds_invariant();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (18/18, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (19/19, 0 HIP, 0 ROCr)\n";
     return 0;
 }

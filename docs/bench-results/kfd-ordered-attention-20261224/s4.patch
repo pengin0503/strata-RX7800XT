@@ -1,0 +1,203 @@
+--- a/engine/src/glimmer/hip/glimmer_verify_w2_gfx1101.hpp
++++ b/engine/src/glimmer/hip/glimmer_verify_w2_gfx1101.hpp
+@@ -120,7 +120,6 @@
+ template<int Tile, class Value, class Score, class Load, class Update>
+ VW2_HD inline __attribute__((always_inline)) void ordered_kv_prefix(
+     int start, int count, int capacity, Score score, Load load, Update update) {
+-  static_assert(Tile > 0);
+   int slot = capacity ? start % capacity : start;
+   while (count > 0) {
+     const int span = capacity && capacity - slot < count ? capacity - slot : count;
+@@ -428,6 +427,29 @@
+ //    128-bit uint4 (8x FP16) coalesced KV ring loads, 16-lane online softmax,
+ //    branchless exact ring wrap modulo kv_cap, LDS: 0 B, SCR: 0 B.
+ // ============================================================================
++template<int Channels>
++__device__ __forceinline__ bool merge_splits(float& m, float& l, float* o) {
++  __shared__ float parts[4][Channels+2][32];
++  const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
++  parts[w][0][lane] = m;
++  parts[w][1][lane] = l;
++#pragma unroll
++  for (int j=0; j<Channels; ++j) parts[w][j+2][lane] = o[j];
++  __syncthreads();
++  if (w) return false;
++#pragma unroll
++  for (int i=1; i<4; ++i) {
++    const float other = parts[i][0][lane], mx = fmaxf(m, other);
++    const float scale = Channels == 4 ? 1.0f : 1.4426950408889634f;
++    const float a = exp2f((m-mx)*scale), b = exp2f((other-mx)*scale);
++    l = a*l + b*parts[i][1][lane];
++    m = mx;
++#pragma unroll
++    for (int j=0; j<Channels; ++j) o[j] = o[j]*a + b*parts[i][j+2][lane];
++  }
++  return true;
++}
++
+ template<bool Tree>
+ __device__ __forceinline__ void verify_vec4_attention(
+     const float* __restrict__ Q,
+@@ -443,7 +465,7 @@
+     const int32_t* __restrict__ d_pos_ptr,
+     const uint16_t* tree_k, const uint16_t* tree_v,
+     const int32_t* depth, const uint16_t* masks) {
+-  const int lane = threadIdx.x;                  // 0..31
++  const int lane = threadIdx.x & 31;                  // 0..31
+   const int sub_lane = lane & 15;                // 0..15 (8 fp16/lane -> 128 dims)
+   const int qh = verify_w2_q_head_from_wave(blockIdx.x, lane);  // 0..31
+   const int kvh = verify_w2_kvh_from_qh(qh);     // 0..1 (paired Q-heads share kvh!)
+@@ -483,10 +505,10 @@
+     if (isfinite(dot)) {
+       const float new_max = fmaxf(m_max, dot);
+       constexpr float kW2Log2E = 1.4426950408889634f;
+-      const float gap = -fabsf(dot - m_max) * kW2Log2E;
+-      const float weight = gap < -126.9f ? 0.0f : exp2f(gap);
+-      const float alpha = l_sum == 0.0f ? 0.0f : (dot > m_max ? weight : 1.0f);
+-      const float p = dot > m_max ? 1.0f : weight;
++      const float a_exp = (m_max - new_max) * kW2Log2E;
++      const float p_exp = (dot - new_max) * kW2Log2E;
++      const float alpha = (l_sum == 0.0f || !isfinite(a_exp) || a_exp < -126.9f) ? 0.0f : exp2f(a_exp);
++      const float p = (!isfinite(p_exp) || p_exp < -126.9f) ? 0.0f : exp2f(p_exp);
+       l_sum = l_sum * alpha + p;
+ #pragma unroll
+       for (int j = 0; j < 8; ++j) {
+@@ -497,12 +519,16 @@
+       detail::vw2_axpy_p_h2x4(p, v8, o);
+     }
+   };
+-  ordered_kv_prefix<8, uint4>(k_start, (Tree ? base : pos + 1) - k_start, is_swa ? kv_cap : 0,
++  const int n = (Tree ? base : pos + 1) - k_start;
++  const int wave = threadIdx.x >> 5;
++  const int first = wave * n / (blockDim.x / 32);
++  const int last = (wave+1) * n / (blockDim.x / 32);
++  ordered_kv_prefix<8, uint4>(k_start + first, last - first, is_swa ? kv_cap : 0,
+       [&](int slot) { return score(read(k_cache, slot)); },
+       [&](int slot) { return read(v_cache, slot); }, update);
+   if constexpr (Tree) {
+-    const unsigned node_mask = gridDim.y >= 32 ? ~0u : (1u << gridDim.y) - 1u;
+-    unsigned active = masks[m] & node_mask;
++    if (blockDim.x == 128 && !merge_splits<8>(m_max, l_sum, o)) return;
++    unsigned active = masks[m] & ((1u << gridDim.y) - 1u);
+     for (int kp = base; active && kp <= pos; ++kp) {
+       const int node = __ffs(active) - 1;
+       active &= active - 1;
+--- a/engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip
++++ b/engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip
+@@ -3729,18 +3729,15 @@
+   auto update = [&](float dot, uint2 v4) {
+     if (!isfinite(dot)) return;
+     const float new_max = fmaxf(m_max, dot);
+-    // One of exp2(old - max) and exp2(dot - max) is always one.
+-    const float gap = -fabsf(dot - m_max);
+-    const float weight = gap > -126.0f ? exp2f(gap) : 0.0f;
+-    const float alpha = dot > m_max ? weight : 1.0f;
+-    const float p = dot > m_max ? 1.0f : weight;
++    const float d_old = m_max - new_max;
++    const float d_cur = dot - new_max;
++    const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old) : 0.0f;
++    const float p = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur) : 0.0f;
+     l_sum = l_sum * alpha + p;
+     o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+     m_max = new_max;
+ 
+-    if constexpr (Draft) {
+-      if (!(p > 0.0f)) return;
+-    }
++    if constexpr (Draft) if (!(p > 0.0f)) return;
+     const __half2 vh0 = *reinterpret_cast<const __half2*>(&v4.x);
+     const __half2 vh1 = *reinterpret_cast<const __half2*>(&v4.y);
+     o0 = fmaf(p, __half2float(__low2half(vh0)), o0);
+@@ -3748,9 +3745,17 @@
+     o2 = fmaf(p, __half2float(__low2half(vh1)), o2);
+     o3 = fmaf(p, __half2float(__high2half(vh1)), o3);
+   };
+-  verify_w2::ordered_kv_prefix<8, uint2>(start, count, capacity,
++  const int wave = threadIdx.x >> 5;
++  const int first = wave * count / (blockDim.x / 32);
++  const int last = (wave + 1) * count / (blockDim.x / 32);
++  verify_w2::ordered_kv_prefix<8, uint2>(start + first, last - first, capacity,
+       [&](int slot) { return score(read(keys, slot)); },
+       [&](int slot) { return read(values, slot); }, update);
++  if (blockDim.x == 128) {
++    float o[4] = {o0, o1, o2, o3};
++    if (!verify_w2::merge_splits<4>(m_max, l_sum, o)) return;
++    o0=o[0]; o1=o[1]; o2=o[2]; o3=o[3];
++  }
+   while (active) {
+     const int node = tree_base + __ffs(active) - 1;
+     active &= active - 1;
+@@ -3777,7 +3782,7 @@
+     const int32_t* depth, const uint16_t* masks, int tree_base, int nodes) {
+   const int qh = blockIdx.x;  // 0..31
+   const int m = blockIdx.y;   // 0..M-1
+-  const int lane = threadIdx.x;  // 0..31
++  const int lane = threadIdx.x & 31;  // 0..31
+   const int kvh = qh >> 4;    // 32Q / 2KV = 16:1
+   int base = d_pos_ptr ? *d_pos_ptr : start_pos;
+   if constexpr (Tree) {
+@@ -3800,6 +3805,7 @@
+   ordered_attention4<2, false>(k_cache, v_cache, kvh, lane, k_start,
+       (Tree ? base : pos + 1) - k_start, is_swa ? kv_cap : 0,
+       q0, q1, q2, q3, m_max, l_sum, o0, o1, o2, o3, tree_k, tree_v, active, tree_base);
++  if (threadIdx.x >= 32) return;
+ 
+   const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
+   const float vals[4] = {o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l};
+@@ -5663,7 +5669,7 @@
+ 
+ // FP16 SWA Tree-Masked GQA-16 Attention + Sigmoid Gate (M <= 16)
+ // Grid: (32, M), Block: 32 threads (1 Wave32 per (head, tree_node), 4 dims/lane, 0 B LDS)
+-__global__ void __launch_bounds__(32) gqa_attn_tree_gated_batched_kernel(
++__global__ void __launch_bounds__(128) gqa_attn_tree_gated_batched_kernel(
+     const float* __restrict__ Q,
+     const float* __restrict__ Gate,
+     const uint16_t* __restrict__ k_cache,
+@@ -7389,7 +7395,7 @@
+ 
+ // DFlash-2 Non-Causal Bidirectional GQA-4 (32Q / 8KV) Attention over [ring, block]
+ // Grid: (32, M), Block: 32 threads (1 Wave32 per (head, token))
+-__global__ void __launch_bounds__(32) df2_bidir_attn_gqa4_kernel(
++__global__ void __launch_bounds__(128) df2_bidir_attn_gqa4_kernel(
+     const float* __restrict__ Q,
+     const float* __restrict__ K_blk,
+     const float* __restrict__ V_blk,
+@@ -7401,7 +7407,7 @@
+   const int ctx_len = d_ctx_len_ptr ? *d_ctx_len_ptr : ctx_len_arg;
+   const int qh = blockIdx.x;   // 0..31
+   const int m = blockIdx.y;    // 0..M-1
+-  const int lane = threadIdx.x;  // 0..31
++  const int lane = threadIdx.x & 31;  // 0..31
+   const int kvh = qh >> 2;     // 32Q / 8KV = 4:1
+ 
+   const size_t q_off = (static_cast<size_t>(m) * 32 + qh) * 128ULL + lane * 4;
+@@ -7421,6 +7427,7 @@
+   if (kv_cap > 0)
+     ordered_attention4<8, true>(k_ring, v_ring, kvh, lane, k_start, ctx_len - k_start,
+         kv_cap, q0, q1, q2, q3, m_max, l_sum, o0, o1, o2, o3);
++  if (threadIdx.x >= 32) return;
+ 
+   // 2. Attend non-causally over ALL M block positions (0..M-1)
+   for (int mb = 0; mb < M; ++mb) {
+--- a/engine/src/kfd_native/strata_glimmer_kfd.cpp
++++ b/engine/src/kfd_native/strata_glimmer_kfd.cpp
+@@ -2117,7 +2117,7 @@
+                                 QuantizeF16ToI8Args{d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, 16, Q})) return 1;
+                         ++v16_kernels;
+                     }
+-                } else if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree_attn, packed ? 32u : 16u, 16, 1, 32, 1, 1,
++                } else if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree_attn, packed ? 32u : 16u, 16, 1, 128, 1, 1,
+                         TreeAttentionArgs{d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
+                             tk, tv, depth_va, masks_va, 0, packed ? 0 : d_xf16->gpu_va, 16, 0, is_swa, swa_ar, cap, 0, pos_va,
+                             packed ? d_xi8->gpu_va : 0, packed ? d_xscale->gpu_va : 0, !packed}))
+--- a/engine/src/kfd_native/kfd_df2_speculative.hpp
++++ b/engine/src/kfd_native/kfd_df2_speculative.hpp
+@@ -614,7 +614,7 @@
+ 
+             // Bidirectional GQA-4 Attention over [ctx_ring(0..pos-1) | block(0..15)]
+             (void)HsacoRegistry::emit_kernel(
+-                ib_draft_, arena, drv, *k_bidir, 32u, kBlockSize, 1u, 32u, 1u, 1u,
++                ib_draft_, arena, drv, *k_bidir, 32u, kBlockSize, 1u, 128u, 1u, 1u,
+                 Df2BidirAttnGqa4Args{
+                     d_q, d_k, d_v, lv.k_ring, lv.v_ring, d_attn_f16,
+                     kBlockSize, 0, kSwaWindow, kKvCap, pos_va});

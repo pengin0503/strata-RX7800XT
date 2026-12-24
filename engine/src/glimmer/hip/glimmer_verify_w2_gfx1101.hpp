@@ -114,6 +114,53 @@ VW2_HD inline constexpr int verify_w2_ring_step(int slot, int kv_cap) noexcept {
   return (next >= kv_cap) ? 0 : next;
 }
 
+// Static KFD IBs choose a block width once per request. Keep short prompts
+// on a single wave to avoid extra reductions and LDS synchronization.
+inline constexpr int kAttentionWaves = 4;
+inline constexpr int kSplitMinKeys = 512;
+inline constexpr unsigned attention_threads(std::size_t prompt_size) noexcept {
+  return prompt_size < kSplitMinKeys ? 32u : 32u * kAttentionWaves;
+}
+
+struct AttentionRange { int begin, count; };
+
+VW2_HD inline constexpr AttentionRange attention_partition(int count, int wave, int waves) noexcept {
+  const int begin = wave * count / waves;
+  return {begin, (wave + 1) * count / waves - begin};
+}
+
+// Split at the physical ring boundary, then compute independent scores
+// and load values ahead of the serial softmax. No reassociation of keys.
+// A zero capacity denotes a linear, contiguous global prefix.
+template<int Tile, class Value, class Score, class Load, class Update>
+VW2_HD inline __attribute__((always_inline)) void ordered_kv_prefix(
+    int start, int count, int capacity, Score score, Load load, Update update) {
+  static_assert(Tile > 0);
+  int slot = capacity ? start % capacity : start;
+  while (count > 0) {
+    const int span = capacity && capacity - slot < count ? capacity - slot : count;
+    const int end = slot + span;
+    for (; slot + Tile <= end; slot += Tile) {
+      decltype(score(0)) scores[Tile];
+      Value values[Tile];
+#if defined(__clang__)
+#pragma unroll
+#endif
+      for (int j = 0; j < Tile; ++j) {
+        values[j] = load(slot + j);
+        scores[j] = score(slot + j);
+      }
+#if defined(__clang__)
+#pragma unroll
+#endif
+      for (int j = 0; j < Tile; ++j) update(scores[j], values[j]);
+    }
+    for (; slot < end; ++slot) update(score(slot), load(slot));
+    count -= span;
+    slot = 0;
+  }
+}
+
 VW2_HD inline constexpr int verify_w2_q_head_from_wave(int block_x, int lane) noexcept {
   return block_x * kVerifyW2QHeadsPerWave + (lane >> 4);
 }
@@ -392,11 +439,44 @@ inline void launch_gemm_wmma_q8_0_kv_pair(
 
 // ============================================================================
 // 2. Vectorized M<=16 GQA-16 SWA Verify Attention + Sigmoid Gate
-//    Grid: (16, M), Block: 32 (1 Wave32 = 2 adjacent Q-heads sharing 1 KV head)
-//    128-bit uint4 (8x FP16) coalesced KV ring loads, 16-lane online softmax,
-//    branchless exact ring wrap modulo kv_cap, LDS: 0 B, SCR: 0 B.
+//    Grid (16, M). Two adjacent Q-heads share one KV head per Wave32.
+//    One wave handles short prefixes without LDS. Long tree requests use
+//    four waves with LDS for the merge. Both use 128-bit vector loads.
 // ============================================================================
-template<bool Tree>
+// Merge unnormalized wave-local softmax states before processing the suffix.
+// The packed path uses base-2 scores and the two-head path uses natural scores.
+// All waves enter the barrier. Only wave zero consumes LDS and writes outputs.
+template<int Channels>
+__device__ __forceinline__ bool merge_attention(float& m, float& sum, float (&out)[Channels]) {
+  static_assert(Channels == 4 || Channels == 8);
+  __shared__ float partial[kAttentionWaves - 1][Channels + 2][32];
+  const int w = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  if (w != 0) {
+    partial[w - 1][0][lane] = m;
+    partial[w - 1][1][lane] = sum;
+#pragma unroll
+    for (int j = 0; j < Channels; ++j) partial[w - 1][j + 2][lane] = out[j];
+  }
+  __syncthreads();
+  if (w != 0) return false;
+  constexpr float scale = Channels == 4 ? 1.0f : 1.4426950408889634f;
+#pragma unroll
+  for (int i = 0; i < kAttentionWaves - 1; ++i) {
+    const float other = partial[i][0][lane];
+    const float weight = exp2f(-fabsf(m - other) * scale);
+    const float a = other > m ? weight : 1.0f;
+    const float b = other > m ? 1.0f : weight;
+    m = fmaxf(m, other);
+    sum = sum * a + partial[i][1][lane] * b;
+#pragma unroll
+    for (int j = 0; j < Channels; ++j)
+      out[j] = out[j] * a + partial[i][j + 2][lane] * b;
+  }
+  return true;
+}
+
+template<bool Tree, bool CanSplit = false>
 __device__ __forceinline__ void verify_vec4_attention(
     const float* __restrict__ Q,
     const float* __restrict__ Gate,
@@ -411,7 +491,7 @@ __device__ __forceinline__ void verify_vec4_attention(
     const int32_t* __restrict__ d_pos_ptr,
     const uint16_t* tree_k, const uint16_t* tree_v,
     const int32_t* depth, const uint16_t* masks) {
-  const int lane = threadIdx.x;                  // 0..31
+  const int lane = threadIdx.x & 31;             // 0..31
   const int sub_lane = lane & 15;                // 0..15 (8 fp16/lane -> 128 dims)
   const int qh = verify_w2_q_head_from_wave(blockIdx.x, lane);  // 0..31
   const int kvh = verify_w2_kvh_from_qh(qh);     // 0..1 (paired Q-heads share kvh!)
@@ -441,34 +521,20 @@ __device__ __forceinline__ void verify_vec4_attention(
   float l_sum = 0.0f;
   float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-  int slot = verify_w2_ring_slot(k_start, is_swa, kv_cap);
-  const unsigned node_mask = (gridDim.y >= 32) ? ~0u : ((1u << gridDim.y) - 1u);
-  unsigned active = Tree ? (static_cast<unsigned>(masks[m]) & node_mask) : 0u;
-  for (int kp = k_start; kp <= pos; ++kp) {
-    int cur_slot = slot;
-    const uint16_t* keys = k_cache;
-    const uint16_t* values = v_cache;
-    if constexpr (Tree) {
-      if (kp >= base) {
-        if (!active) break;
-        cur_slot = __ffs(active) - 1;
-        active &= active - 1;
-        keys = tree_k;
-        values = tree_v;
-      }
-    }
-    const std::size_t kv_off = verify_w2_kv_vec4_offset(cur_slot, kvh, sub_lane);
-    const uint4 k8 = *reinterpret_cast<const uint4*>(keys + kv_off);
-    float dot = detail::vw2_dot_f32_h2x4(q, k8);
-    dot = detail::vw2_warp_sum16(dot);
-
+  auto read = [&](const uint16_t* cache, int slot) {
+    return *reinterpret_cast<const uint4*>(cache + verify_w2_kv_vec4_offset(slot, kvh, sub_lane));
+  };
+  auto score = [&](uint4 k8) {
+    return detail::vw2_warp_sum16(detail::vw2_dot_f32_h2x4(q, k8));
+  };
+  auto update = [&](float dot, uint4 v8) {
     if (isfinite(dot)) {
       const float new_max = fmaxf(m_max, dot);
       constexpr float kW2Log2E = 1.4426950408889634f;
-      const float a_exp = (m_max - new_max) * kW2Log2E;
-      const float p_exp = (dot - new_max) * kW2Log2E;
-      const float alpha = (l_sum == 0.0f || !isfinite(a_exp) || a_exp < -126.9f) ? 0.0f : exp2f(a_exp);
-      const float p = (!isfinite(p_exp) || p_exp < -126.9f) ? 0.0f : exp2f(p_exp);
+      const float gap = -fabsf(dot - m_max) * kW2Log2E;
+      const float weight = gap < -126.9f ? 0.0f : exp2f(gap);
+      const float alpha = l_sum == 0.0f ? 0.0f : (dot > m_max ? weight : 1.0f);
+      const float p = dot > m_max ? 1.0f : weight;
       l_sum = l_sum * alpha + p;
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
@@ -476,12 +542,25 @@ __device__ __forceinline__ void verify_vec4_attention(
       }
       m_max = new_max;
 
-      const uint4 v8 = *reinterpret_cast<const uint4*>(values + kv_off);
       detail::vw2_axpy_p_h2x4(p, v8, o);
     }
-
-    if (!Tree || kp < base) {
-      slot = is_swa ? verify_w2_ring_step(slot, kv_cap) : (slot + 1);
+  };
+  const int count = (Tree ? base : pos + 1) - k_start;
+  const bool split = CanSplit && count >= kSplitMinKeys;
+  const int wave = CanSplit ? threadIdx.x >> 5 : 0;
+  if (!split && wave) return;
+  const auto part = attention_partition(count, wave, split ? kAttentionWaves : 1);
+  ordered_kv_prefix<8, uint4>(k_start + part.begin, part.count, is_swa ? kv_cap : 0,
+      [&](int slot) { return score(read(k_cache, slot)); },
+      [&](int slot) { return read(v_cache, slot); }, update);
+  if constexpr (Tree) {
+    if (split && !merge_attention(m_max, l_sum, o)) return;
+    const unsigned node_mask = gridDim.y >= 32 ? ~0u : (1u << gridDim.y) - 1u;
+    unsigned active = masks[m] & node_mask;
+    for (int kp = base; active && kp <= pos; ++kp) {
+      const int node = __ffs(active) - 1;
+      active &= active - 1;
+      update(score(read(tree_k, node)), read(tree_v, node));
     }
   }
 

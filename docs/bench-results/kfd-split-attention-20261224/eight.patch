@@ -1,0 +1,226 @@
+--- a/engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip
++++ b/engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip
+@@ -3748,8 +3748,9 @@
+     o2 = fmaf(p, __half2float(__low2half(vh1)), o2);
+     o3 = fmaf(p, __half2float(__high2half(vh1)), o3);
+   };
+-  const bool split = CanSplit && count >= verify_w2::kSplitMinKeys;
+-  const int wave = CanSplit ? threadIdx.x >> 5 : 0;
++  const bool split = CanSplit && blockDim.x == 32 * verify_w2::kAttentionWaves &&
++                     count >= verify_w2::kSplitMinKeys;
++  const int wave = threadIdx.x >> 5;
+   if (!split && wave) return;
+   const auto part = verify_w2::attention_partition(count, wave, split ? verify_w2::kAttentionWaves : 1);
+   verify_w2::ordered_kv_prefix<8, uint2>(start + part.begin, part.count, capacity,
+@@ -3767,7 +3768,7 @@
+   }
+ }
+ 
+-template<bool Tree, bool CanSplit = false>
++template<bool Tree>
+ __device__ __forceinline__ void verify_gated_attention(
+     const float* __restrict__ Q,
+     const float* __restrict__ Gate,
+@@ -3806,10 +3807,10 @@
+   float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+   unsigned active = 0;
+   if constexpr (Tree) active = masks[m] & ((1u << nodes) - 1u);
+-  ordered_attention4<2, false, CanSplit>(k_cache, v_cache, kvh, lane, k_start,
++  ordered_attention4<2, false, Tree>(k_cache, v_cache, kvh, lane, k_start,
+       (Tree ? base : pos + 1) - k_start, is_swa ? kv_cap : 0,
+       q0, q1, q2, q3, m_max, l_sum, o0, o1, o2, o3, tree_k, tree_v, active, tree_base);
+-  if (CanSplit && threadIdx.x >= 32) return;
++  if (threadIdx.x >= 32) return;
+ 
+   const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
+   const float vals[4] = {o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l};
+@@ -5673,8 +5674,7 @@
+ 
+ // FP16 SWA Tree-Masked GQA-16 Attention + Sigmoid Gate (M <= 16)
+ // One wave for short requests or a workgroup splitting the committed prefix.
+-template<int Waves = 1>
+-__global__ void __launch_bounds__(32 * Waves) gqa_attn_tree_gated_batched_kernel(
++__global__ void __launch_bounds__(32 * verify_w2::kAttentionWaves) gqa_attn_tree_gated_batched_kernel(
+     const float* __restrict__ Q,
+     const float* __restrict__ Gate,
+     const uint16_t* __restrict__ k_cache,
+@@ -5695,26 +5695,15 @@
+     int8_t* __restrict__ out_q8 = nullptr, float* __restrict__ out_q8_scale = nullptr,
+     int use_vec4 = 0) {
+   if (use_vec4) {
+-    verify_w2::verify_vec4_attention<true, (Waves > 1)>(Q, Gate, k_cache, v_cache, out_f32, out_f16,
++    verify_w2::verify_vec4_attention<true>(Q, Gate, k_cache, v_cache, out_f32, out_f16,
+         base_pos_arg, is_swa, swa_window, kv_cap, d_pos_ptr,
+         k_tree_cache, v_tree_cache, d_tree_depth, d_tree_masks);
+     return;
+   }
+-  verify_gated_attention<true, (Waves > 1)>(Q, Gate, k_cache, v_cache, out_f32, out_f16,
++  verify_gated_attention<true>(Q, Gate, k_cache, v_cache, out_f32, out_f16,
+       base_pos_arg, is_swa, swa_window, kv_cap, d_pos_ptr, out_q8, out_q8_scale,
+       k_tree_cache, v_tree_cache, d_tree_depth, d_tree_masks, tree_kv_base, M);
+ }
+-
+-#ifdef STRATA_NATIVE_KFD_ONLY
+-template __global__ void gqa_attn_tree_gated_batched_kernel<1>(
+-    const float*, const float*, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+-    const int32_t*, const uint16_t*, float*, uint16_t*, int, int, int, int, int, int,
+-    const int32_t*, int8_t*, float*, int);
+-template __global__ void gqa_attn_tree_gated_batched_kernel<verify_w2::kAttentionWaves>(
+-    const float*, const float*, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+-    const int32_t*, const uint16_t*, float*, uint16_t*, int, int, int, int, int, int,
+-    const int32_t*, int8_t*, float*, int);
+-#endif
+ 
+ // Q8_0 Global 256K Tree-Masked GQA-16 Attention + Sigmoid Gate (M <= 16)
+ // Grid: (32, M), Block: 32 threads (1 Wave32 per (head, tree_node), 4 dims/lane, 0 B LDS)
+@@ -7411,8 +7400,7 @@
+ 
+ // DFlash-2 Non-Causal Bidirectional GQA-4 (32Q / 8KV) Attention over [ring, block]
+ // One wave for short requests or a workgroup splitting the committed prefix.
+-template<int Waves = 1>
+-__global__ void __launch_bounds__(32 * Waves) df2_bidir_attn_gqa4_kernel(
++__global__ void __launch_bounds__(32 * verify_w2::kAttentionWaves) df2_bidir_attn_gqa4_kernel(
+     const float* __restrict__ Q,
+     const float* __restrict__ K_blk,
+     const float* __restrict__ V_blk,
+@@ -7442,9 +7430,9 @@
+   // 1. Attend over committed context KV ring within SWA window
+   const int k_start = (ctx_len > swa_window) ? (ctx_len - swa_window) : 0;
+   if (kv_cap > 0)
+-    ordered_attention4<8, true, (Waves > 1)>(k_ring, v_ring, kvh, lane, k_start, ctx_len - k_start,
++    ordered_attention4<8, true, true>(k_ring, v_ring, kvh, lane, k_start, ctx_len - k_start,
+         kv_cap, q0, q1, q2, q3, m_max, l_sum, o0, o1, o2, o3);
+-  if (Waves > 1 && threadIdx.x >= 32) return;
++  if (threadIdx.x >= 32) return;
+ 
+   // 2. Attend non-causally over ALL M block positions (0..M-1)
+   for (int mb = 0; mb < M; ++mb) {
+@@ -7478,15 +7466,6 @@
+   out_u2.y = *reinterpret_cast<const uint32_t*>(&h1);
+   *reinterpret_cast<uint2*>(out_f16 + q_off) = out_u2;
+ }
+-
+-#ifdef STRATA_NATIVE_KFD_ONLY
+-template __global__ void df2_bidir_attn_gqa4_kernel<1>(
+-    const float*, const float*, const float*, const uint16_t*, const uint16_t*,
+-    uint16_t*, int, int, int, int, const int32_t*);
+-template __global__ void df2_bidir_attn_gqa4_kernel<verify_w2::kAttentionWaves>(
+-    const float*, const float*, const float*, const uint16_t*, const uint16_t*,
+-    uint16_t*, int, int, int, int, const int32_t*);
+-#endif
+ 
+ // Wave s11p45: DFlash-2 Shared-KV GQA-4 Bidirectional Flash2 Attention
+ // Inspired by vllm.ai/blog/2026-12-14-radeon-attention (1.76x GQA KV sharing) & llama.cpp PR #35041.
+--- a/engine/src/glimmer/hip/glimmer_verify_w2_gfx1101.hpp
++++ b/engine/src/glimmer/hip/glimmer_verify_w2_gfx1101.hpp
+@@ -116,7 +116,7 @@
+ 
+ // Static KFD IBs choose a block width once per request. Keep short prompts
+ // on a single wave to avoid extra reductions and LDS synchronization.
+-inline constexpr int kAttentionWaves = 4;
++inline constexpr int kAttentionWaves = 8;
+ inline constexpr int kSplitMinKeys = 512;
+ inline constexpr unsigned attention_threads(std::size_t prompt_size) noexcept {
+   return prompt_size < kSplitMinKeys ? 32u : 32u * kAttentionWaves;
+@@ -439,9 +439,9 @@
+ 
+ // ============================================================================
+ // 2. Vectorized M<=16 GQA-16 SWA Verify Attention + Sigmoid Gate
+-//    Grid (16, M). Two adjacent Q-heads share one KV head per Wave32.
+-//    One wave handles short prefixes without LDS. Long tree requests use
+-//    four waves with LDS for the merge. Both use 128-bit vector loads.
++//    Grid: (16, M), Block: 32 (1 Wave32 = 2 adjacent Q-heads sharing 1 KV head)
++//    128-bit uint4 (8x FP16) coalesced KV ring loads, 16-lane online softmax,
++//    branchless exact ring wrap modulo kv_cap, LDS: 0 B, SCR: 0 B.
+ // ============================================================================
+ // Merge unnormalized wave-local softmax states before processing the suffix.
+ // The packed path uses base-2 scores and the two-head path uses natural scores.
+@@ -476,7 +476,7 @@
+   return true;
+ }
+ 
+-template<bool Tree, bool CanSplit = false>
++template<bool Tree>
+ __device__ __forceinline__ void verify_vec4_attention(
+     const float* __restrict__ Q,
+     const float* __restrict__ Gate,
+@@ -491,7 +491,7 @@
+     const int32_t* __restrict__ d_pos_ptr,
+     const uint16_t* tree_k, const uint16_t* tree_v,
+     const int32_t* depth, const uint16_t* masks) {
+-  const int lane = threadIdx.x & 31;             // 0..31
++  const int lane = threadIdx.x & 31;                  // 0..31
+   const int sub_lane = lane & 15;                // 0..15 (8 fp16/lane -> 128 dims)
+   const int qh = verify_w2_q_head_from_wave(blockIdx.x, lane);  // 0..31
+   const int kvh = verify_w2_kvh_from_qh(qh);     // 0..1 (paired Q-heads share kvh!)
+@@ -546,8 +546,8 @@
+     }
+   };
+   const int count = (Tree ? base : pos + 1) - k_start;
+-  const bool split = CanSplit && count >= kSplitMinKeys;
+-  const int wave = CanSplit ? threadIdx.x >> 5 : 0;
++  const bool split = Tree && blockDim.x == 32 * kAttentionWaves && count >= kSplitMinKeys;
++  const int wave = threadIdx.x >> 5;
+   if (!split && wave) return;
+   const auto part = attention_partition(count, wave, split ? kAttentionWaves : 1);
+   ordered_kv_prefix<8, uint4>(k_start + part.begin, part.count, is_swa ? kv_cap : 0,
+--- a/engine/src/kfd_native/kfd_df2_speculative.hpp
++++ b/engine/src/kfd_native/kfd_df2_speculative.hpp
+@@ -377,8 +377,7 @@
+         const auto* k_conv_s1_sk4 = reg.find("41df2_conv_s1_res_rmsnorm_f16_splitk_kernelILi4E");
+         const auto* k_inj5      = reg.find("28df2_inject_kv_5layers_kernelENS1_16Df2KvInject5ArgsEiiiff.kd");
+         const auto* k_qk_b      = reg.find("34qknorm_rope_kvstore_batched_kernelEPfS3_PKfS5_S5_PtS6_iiiiiiffPKiS5_S5_i.kd");
+-        const auto* k_bidir     = reg.find(attn_threads == 32 ? "26df2_bidir_attn_gqa4_kernelILi1E"
+-                                                           : "26df2_bidir_attn_gqa4_kernelILi4E");
++        const auto* k_bidir     = reg.find("26df2_bidir_attn_gqa4_kernelEPKfS4_S4_PKtS6_PtiiiiPKi.kd");
+         const auto* k_topk_p8   = reg.find("27df2_topk16_part_vec4_kernelILi8EEEv");
+         const auto* k_topk_p13  = reg.find("27df2_topk16_part_vec4_kernelILi13EEEv");
+         const auto* k_topk_p16  = reg.find("27df2_topk16_part_vec4_kernelILi16EEEv");
+@@ -615,11 +614,11 @@
+             ib_draft_.emit_intra_chain_barrier();
+ 
+             // Bidirectional GQA-4 Attention over [ctx_ring(0..pos-1) | block(0..15)]
+-            if (!HsacoRegistry::emit_kernel(
++            (void)HsacoRegistry::emit_kernel(
+                 ib_draft_, arena, drv, *k_bidir, 32u, kBlockSize, 1u, attn_threads, 1u, 1u,
+                 Df2BidirAttnGqa4Args{
+                     d_q, d_k, d_v, lv.k_ring, lv.v_ring, d_attn_f16,
+-                    kBlockSize, 0, kSwaWindow, kKvCap, pos_va})) return false;
++                    kBlockSize, 0, kSwaWindow, kKvCap, pos_va});
+             ib_draft_.emit_intra_chain_barrier();
+ 
+             // O-proj (Q4_K, Split-K=2 -> 208 WGs) + fused conv_s1 + residual + ffn_norm
+--- a/engine/src/kfd_native/strata_glimmer_kfd.cpp
++++ b/engine/src/kfd_native/strata_glimmer_kfd.cpp
+@@ -1788,8 +1788,7 @@
+             ib.emit_intra_chain_barrier();
+ 
+             uint64_t down_x_f16_va = d_xf16->gpu_va;
+-            const bool wide_ffn = use_wide_ffn_projection(rows, I);
+-            if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u && !(wide_ffn && k_wmma_xxs_xor128_256)) {
++            if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) {
+                 const uint32_t gx = static_cast<uint32_t>((I + 63) / 64);
+                 down_x_f16_va = d_ffn_gate->gpu_va;
+                 if (!HsacoRegistry::emit_kernel(
+@@ -1798,8 +1797,7 @@
+                         lv.w_ffn_gate, lv.w_ffn_up, d_xf16->gpu_va, 0ull, down_x_f16_va, m, I, H})) return 1;
+                 ++dispatches;
+                 ib.emit_intra_chain_barrier();
+-            } else if (lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u &&
+-                       !(wide_ffn && k_wmma_iq3s_pf128_256) && (k_wmma_iq3s_gu64_256 || k_wmma_iq3s_gu64)) {
++            } else if (lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u && (k_wmma_iq3s_gu64_256 || k_wmma_iq3s_gu64)) {
+                 down_x_f16_va = d_ffn_gate->gpu_va;
+                 if (k_wmma_iq3s_gu64_256 && rows >= 128u) {
+                     const uint32_t gx128 = static_cast<uint32_t>((I + 127) / 128);
+@@ -1958,10 +1956,7 @@
+ 
+     const auto* tree_norm = reg.find("31qknorm_rope_tree_batched_kernel");
+     const auto attn_threads = df2_hip::verify_w2::attention_threads(prompt_ids.size());
+-    // The symbol encodes the wave count. Fail lookup with stale one-wave HSACOs.
+-    static_assert(df2_hip::verify_w2::kAttentionWaves == 4);
+-    const auto* tree_attn = reg.find(attn_threads == 32 ? "34gqa_attn_tree_gated_batched_kernelILi1E"
+-                                                       : "34gqa_attn_tree_gated_batched_kernelILi4E");
++    const auto* tree_attn = reg.find("34gqa_attn_tree_gated_batched_kernel");
+     const auto* tree_copy = reg.find("31tree_kv_compact_accepted_kernel");
+     const auto* tree32_norm = (tree32_mode && has_attn_hsaco) ? reg.find("qknorm_rope_tree32_kernel") : nullptr;
+     const auto* tree32_attn = (tree32_mode && has_attn_hsaco) ? reg.find("gqa_attn_tree32_gated_kernel") : nullptr;

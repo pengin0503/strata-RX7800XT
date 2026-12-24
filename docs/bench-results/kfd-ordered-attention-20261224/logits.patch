@@ -1,0 +1,46 @@
+--- runner.cpp
++++ runner.cpp
+@@ -1025,7 +1025,7 @@
+     auto d_proj_out  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(proj_out_rows) * H * 4, false);
+     auto d_ffn_gate  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * I * 4, false);
+     auto d_ffn_up    = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * I * 4, false);
+-    auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * lm_tiles * 4, false);
++    auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * (lm_tiles + V) * 4, true);
+     auto d_part_idx  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * lm_tiles * 4, false);
+     auto d_btaps_f16 = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * 5 * H * 2, false);
+     auto ib_decode   = drv.alloc_buffer(MemoryDomain::VramData, 1u << 20, true, abi::kGpuPageSize, true);
+@@ -2485,8 +2485,23 @@
+             if (last) next_tok = slot->argmax[rows - 1];
+             ++blocks;
+         }
++        if (last) {
++            const auto* ptr = static_cast<const float*>(d_part_val->host_ptr) + 64 * lm_tiles;
++            const int row = rows > 16 ? 0 : rows - 1;
++            std::fwrite(ptr + row * V, sizeof(float), V, stderr);
++        }
+         pos += rows;
+     }
++    int32_t seq[16];
++    if (std::fread(seq, sizeof(int32_t), 16, stdin) != 16) return 1;
++    publish_tree(df2_tree::build_chain_tree16(seq[0], seq+1));
++    slot->pos = pos;
++    std::atomic_thread_fence(std::memory_order_release);
++    cq_ring.submit_ib_step(ib_pre, tap_fva, ++tap_seq, false, 0u, false);
++    cq_ring.submit_ib_step(ib_post, fence_va, ++step_seq, false);
++    if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) return 1;
++    const auto* ptr = static_cast<const float*>(d_part_val->host_ptr) + 64 * lm_tiles_4;
++    std::fwrite(ptr, sizeof(float), 16 * V, stderr);
+     auto tp1 = std::chrono::steady_clock::now();
+ 
+     if (row_prefill) std::cout << "  [ROW PREFILL] full_kernels=" << row_dispatches
+--- df2.hip
++++ df2.hip
+@@ -13915,6 +13915,8 @@
+   for (int vg = 0; vg < 8; ++vg) {
+     const int lm = vg * 2 + is_hi;
+     const int gm = m_base + lm;
++    if (gm < M && n_row < V)
++      part_val[64 * num_tiles + gm * V + n_row] = acc[vg] * output_mult;
+     float bv = (n_row < V && gm < M) ? (acc[vg] * sign_mul) : -INFINITY;
+     int32_t bi = (n_row < V && gm < M) ? n_row : -1;
+ #pragma unroll

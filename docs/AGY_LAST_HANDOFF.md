@@ -1,32 +1,27 @@
 # AGY Last Handoff
 
-- **Timestamp (UTC)**: `2026-12-23T10:54:14+00:00`
+- **Timestamp (UTC)**: `2026-12-24T12:29:21+00:00`
 - **Repository**: `/home/pengin0503/Strata`
 
 ## Git State
 - **Available**: `True`
 - **Branch**: `rx7800xt-opt`
-- **HEAD**: `219a506ea`
-- **Dirty Files**: `35`
+- **HEAD**: `30e1e14e5`
+- **Dirty Files**: `23`
 - **Recent Commits**:
-  - `219a506ea fix: restore C++17 host builds, RDNA3 reference parity and complete sanitizer inputs`
-  - `cdbd0bdd6 fix(glimmer): run the selected quality-gate pair and reject invalid measurements`
-  - `5f12d6e77 docs: record neutral/reverted IQ3_S PF64 LUT+prefetch experiment`
-  - `b8d3eb2bb perf(glimmer): W12 WMMA FlashAttention-2 prefill (SWA FP16 + Global Q8), +32% prefill`
-  - `d23e8200f glimmer: target SWA ring integrity, history/llama4 split, mixed IQ3 gate/up fusion, DF2 keep-if-fits`
+  - `30e1e14e5 kfd(glimmer): fix --dflash2 tree32 M=32 tile dispatch, add full-rate SWAR IQ3_S decode & Lean 4 proofs`
+  - `c91124c11 kfd(glimmer): M=16 verify/draft Split-K (41.8ms/r, Chat 98.1 tok/s), PM4 GPU profiler & 1M kv-2bit exact parity`
+  - `40e91c5c0 perf(gfx1101): unlock 100% VRAM residency for Qwen4 (+46.9% decode) and add fused IQ3_S Gate+Up+SiLU PF64 256t (+4.73x Glimmer prefill)`
+  - `5b5e6b517 perf(gfx1101): wire FP16 WMMA PF64-PF512 + W12 FA2 in KFD Native (+4.5x prefill) and fix Qwen4 HIP build`
+  - `b58b85019 fix(kfd,desktop): fix Wave A-D strict-gfx1101/draft-16.5ms/1M-KV and add full local model options UI for Qwen4 Swift & Glimmer KLDQ-v4`
 
 ## OS Profile
-- **Profile ID**: `linux-display` (simulated: `False`)
-- **Platform**: Ubuntu 24.04.5 LTS (Display) (ROCm KFD native)
-- **Safe VRAM Cap**: `STRATA_HIP_SAFE_CAP_MIB=15360` (15.00 GiB)
+- **Profile ID**: `linux-headless` (simulated: `True`)
+- **Platform**: Ubuntu 24.04.5 LTS (Headless) (ROCm KFD native)
+- **Safe VRAM Cap**: `STRATA_HIP_SAFE_CAP_MIB=15872` (15.50 GiB)
 - **HIP Graph Policy**: `STRATA_HIP_GRAPH=opt-in A/B`
-- **Note**: KFD native memory management with desktop compositor VRAM reserve (~1.00 GiB).
+- **Note**: KFD native headless reference budget (~0.50 GiB reserve, 15872 MiB); retune only with measured safe headroom.
 - **Note**: STRATA_HIP_GRAPH is opt-in A/B only (default OFF, requires KLD gate).
-
-## Linux Live Probes
-- **ROCm**: available=`True`, hipcc=`/usr/bin/hipcc`, dirs=`['/opt/rocm']`
-- **Model Mount (`/mnt/win-k-models`)**: mounted=`False`, read_only=`False`, fstype=`None`
-- **Swap (0-SSD Check)**: ok=`False`, swappiness=`0`, active_swaps=`['/swap.img']`
 
 ## Hard Invariants
 - **0-SSD**: Zero unintended SSD spill and OS swap; deliberate PLE SSD placement is allowed.

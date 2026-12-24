@@ -2,6 +2,30 @@
 
 > **Codex / AGY Sync Guard**: Before starting any experiment or benchmark, check [`docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md`](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) (do-not-repeat ledger) and run [`tools/kfd_unified_bench.py`](../tools/kfd_unified_bench.py) so both agents enforce identical GGUF SHA-256, identical prompts, individual+summed tok/s, KL=0, and 0-swap VRAM gates.
 
+## 2026-12-24 — Four-wave Split-K and wide FFN prefill
+
+[Measured ledger](RX7800XT_MEASURED_LEDGER.md#split-ffn) · [A/B, forced logits and replay](bench-results/kfd-split-attention-20261224/README.md). Supersedes the ordered-attention decision below. Rebuild both strata-glimmer-kfd and glimmer_hsaco_offline. The new runner resolves separate one-wave and four-wave kernels. Short prompts retain one wave. 512+ prompt tokens select four waves, with an ordered fallback for live prefixes shorter than 512. Auto prefill uses wide Gate and Up projections at 256/512 rows. No new user flags.
+
+- **Next** — Prioritize FFN weight reuse. At 512 rows, Gate+Up and Down accounted for about 75% of sampled ticks before this prefill change. Re-profile after the change. Try 128-row mixed Gate+Up fusion with a single activation read, preserving the wide weight tile. Check LDS, private scratch, actual weight traffic and whole-request time. Avoid the rejected 64-row fusion on large tiles.
+- Extend quality testing to fresh numerical reasoning and edits, new sequence lengths and multi-round teacher forcing. The answer 175 instead of 178 and the STONE-4057 truncation predate this change. Track task success separately from logit fidelity. Eight-wave attention failed KL even with matching answers. The owner's approximate 0.003 tolerance does not lift the 0.006 hard cap.
+- Check sustained context growth past 512 for initially short requests before introducing another IB. Short fixed and chat controls were 0.8–0.9% lower in one pair. Retain the corrected ordered reference and both PF64 and automatic-width comparisons. The forced-accuracy probe does not validate compressed KV.
+
+## 2026-12-24 — Ordered K/V prefetch for tree16 and Draft
+
+[Measurements](RX7800XT_MEASURED_LEDGER.md#ordered-kv) · [commands and experimental Split-K patch](bench-results/kfd-ordered-attention-20261224/README.md). Rebuild glimmer_hsaco_offline. The 8-key ordered path replaces the previous attention loop. No new runtime flags.
+
+- **Next** — Prefill now dominates short-answer wall time. Profile PF64 weight reads, dequantization and W12 attention over 2K–8K. Try physical K/V reuse across adjacent queries with identical reductions. Compare total time as well as committed decode. At 4483 tokens the final lookup takes 9.88 s prefill vs 0.165 s decode.
+- Keep four-wave Split-K separate. Peak forced KL 0.003741 exceeds the 0.001 research goal and fails exact replay. Investigate ordered score production with a serial consumer, keeping the current output packing and matching the actual next-token distribution. The K/V prefetch result does not resolve compressed attention drift or the STONE-4057 miss below.
+- Reuse the recorded Japanese and Python tasks as checks, then add unseen edits and retrieval positions. Run the corrected schema 2 benchmark with the same prompt width and shortlist. The original M32 bug invalidates comparisons to older grids.
+
+## 2026-12-24 — KFD global KV budget and 32-row projection repair
+
+[Measured results](RX7800XT_MEASURED_LEDGER.md#kfd-budget) · [reproduction](bench-results/kfd-kv-budget-20261224/README.md). Supersedes the fixed 1M allocation item below. Rebuild the host and HSACOs together. Regenerate unified benchmark baselines with schema 2.
+
+- 256K capacity with tree16 fits on headless gfx1101. The single-shot runner keeps requests fitting the KV budget in FP16. Full-length 256K, long retrieval quality and sustained speed remain unverified.
+- **Next** — separate numerical drift in the compressed attention kernel from the actual quantization loss. Match tree output packing, Q lane order and softmax arithmetic before testing protected channels. Compare zero, one, two and many evictions on natural continuations and exact transcription. Early eviction failed the quality gate. Preserve the exact path.
+- Profile the roughly 109 ms verification and 13 ms draft rounds near 2K. Investigate shared K/V reads across tree queries and split-K prefix attention. Recheck Japanese repetition on raw r0 and task success in chat. Compare changes against the corrected Q6_K grid. Never count the change in output length or acceptance from fixing missing rows as a throughput win.
+
 ### Wave 2 Hardware A/B Execution Matrix (`rx7800xt-opt`, Cumulative v2)
 
 | Track | Flag / Mode | Hardware A/B Target | Quality / Memory Gate |

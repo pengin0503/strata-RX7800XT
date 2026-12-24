@@ -1,0 +1,80 @@
+--- runner.cpp
++++ runner.cpp
+@@ -1625,6 +1625,9 @@
+         ib.finalize();
+         return 0;
+     };
++    auto trace = drv.alloc_buffer(MemoryDomain::GttCoherent, 16384, true);
++    if (!trace) return 1;
++    std::vector<std::string> spans;
+     // High-throughput FP16 WMMA PF64/PF128 + W12 FlashAttention-2 prefill StaticIB
+     auto build_wmma_prefill = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches, bool compressed = false) -> int {
+         const int m = static_cast<int>(rows);
+@@ -1710,6 +1713,12 @@
+         ++dispatches;
+         ib.emit_intra_chain_barrier();
+ 
++        auto mark = [&](const char* stage) {
++            if (rows != static_cast<uint32_t>(max_prefill_m)) return;
++            ib.emit_gpu_timestamp(trace->gpu_va + 8 * spans.size());
++            spans.emplace_back(stage);
++        };
++        mark("start");
+         int tap_idx = 0;
+         for (uint32_t l = 0; l < L; ++l) {
+             if (dflash2_on && tap_idx < 5 && l == kTapLayers[static_cast<size_t>(tap_idx)]) {
+@@ -1748,6 +1757,7 @@
+             ++dispatches;
+             ib.emit_intra_chain_barrier();
+ 
++            mark("qkv_rope");
+             if (l + 1 == L && kv_out != nullptr) cut_after_kv(ib, *kv_out);
+ 
+             // W12 WMMA FlashAttention-2 -> writes FP16 directly to d_xf16 (0 f32->f16 launch!)
+@@ -1767,6 +1777,7 @@
+             ++dispatches;
+             ib.emit_intra_chain_barrier();
+ 
++            mark(is_global ? "global" : "swa");
+             if (!emit_wmma_proj(lv.w_o, lv.qt_o, d_xf16->gpu_va, d_proj_out->gpu_va, H, Q)) return 1;
+             ib.emit_intra_chain_barrier();
+ 
+@@ -1787,6 +1798,7 @@
+             ++dispatches;
+             ib.emit_intra_chain_barrier();
+ 
++            mark("o_norm");
+             uint64_t down_x_f16_va = d_xf16->gpu_va;
+             if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) {
+                 const uint32_t gx = static_cast<uint32_t>((I + 63) / 64);
+@@ -1825,9 +1837,11 @@
+                 ib.emit_intra_chain_barrier();
+             }
+ 
++            mark(lv.qt_ffn_gate != lv.qt_ffn_up ? "mixed_gu" : lv.qt_ffn_up == 21u ? "iq3s_gu" : "xxs_gu");
+             if (!emit_wmma_proj(lv.w_ffn_down, lv.qt_ffn_down, down_x_f16_va, d_proj_out->gpu_va, H, I)) return 1;
+             ib.emit_intra_chain_barrier();
+ 
++            mark("down");
+             const uint64_t next_norm_va = (l + 1u < L) ? layers[l + 1u].attn_norm : out_norm_buf->gpu_va;
+             if (k_post_b_f16) {
+                 if (!HsacoRegistry::emit_kernel(
+@@ -2424,6 +2438,18 @@
+                 (dflash2_on && tile <= 16 && !df2_engine.wait_ctx_done(ctx))) {
+                 std::cerr << "[FAIL] Row prefill timeout at pos=" << pos << "\n";
+                 return 1;
++            }
++            if (tile == max_prefill_m && !spans.empty()) {
++                const auto* ticks = static_cast<volatile uint64_t*>(trace->host_ptr);
++                std::map<std::string, uint64_t> totals;
++                // Incomplete final layer on KV-only submissions.
++                for (size_t k = 1; k < spans.size() && (last || k+6 < spans.size()); ++k) {
++                    if (ticks[k] <= ticks[k-1]) return 1;
++                    totals[spans[k]] += ticks[k] - ticks[k-1];
++                }
++                std::cout << "PFT " << pos << " " << rows;
++                for (const auto& [name, count] : totals) std::cout << " " << name << "=" << count;
++                std::cout << "\n";
+             }
+             if (dflash2_on && tile > 16) {
+                 for (int sub = 0; sub < rows; sub += 16) {

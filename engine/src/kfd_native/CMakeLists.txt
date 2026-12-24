@@ -91,8 +91,12 @@ if(STRATA_BUILD_OFFLINE_HSACO)
     get_filename_component(_stem "${_src}" NAME_WE)
     set(_out "${_hsaco_dir}/${_stem}.gfx1101.hsaco")
     set(_verify_headers "")
+    if(_stem MATCHES "^glimmer_(dflash2|e2e)_gfx1101$")
+      list(APPEND _verify_headers "${_glimmer_dir}/hip/glimmer_device_common.cuh")
+    endif()
     if(_stem STREQUAL "glimmer_dflash2_gfx1101")
       list(APPEND _verify_headers
+        "${_glimmer_dir}/hip/glimmer_rdna3_isa_asm_gfx1101.hpp"
         "${_glimmer_dir}/hip/glimmer_verify_w2_gfx1101.hpp"
         "${_glimmer_dir}/hip/glimmer_pf64_batch_gfx1101.hpp"
         "${_glimmer_dir}/hip/glimmer_df2_wave_b_gfx1101.hpp")

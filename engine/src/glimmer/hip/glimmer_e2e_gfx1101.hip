@@ -2088,7 +2088,7 @@ void qknorm_rope_kvstore_indirect_kernel(
   const int pos = st->pos;
   if (pos < 0) return;
   const bool swa_pow2 = is_swa && ((swa_cap & (swa_cap - 1)) == 0);
-  const int kv_slot = is_swa ? (swa_pow2 ? (pos & (swa_cap - 1)) : (pos % swa_cap)) : pos;
+  const int kv_slot = is_swa ? (swa_pow2 ? (pos & (swa_cap - 1)) : (pos % swa_cap)) : glimmer_global_store_slot(pos, swa_cap);
   const int b = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;

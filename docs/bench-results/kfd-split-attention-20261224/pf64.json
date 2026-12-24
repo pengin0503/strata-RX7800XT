@@ -1,0 +1,110 @@
+{
+  "auto": false,
+  "hashes": [
+    {
+      "runner": "e381a2a83d9263a578c4357f0de5aa6da0d0ff783ff61ff3c2665414d85168d1",
+      "glimmer_attention_gfx1101.gfx1101.hsaco": "896387b368b972d783e99d15e57e2d14a8a8b79471d87b62668c7771953ddb41",
+      "glimmer_dflash2_gfx1101.gfx1101.hsaco": "420f59fb9f14187a9c29b13c0f6157f38c26c70e30dc1bf445c9bb65789f51dd",
+      "glimmer_e2e_gfx1101.gfx1101.hsaco": "9ff68241345ffbfdabb06dd56d081715c77587f23e50f09be20418d31f3240b5",
+      "glimmer_mckp_q3k_iq3s_gfx1101.gfx1101.hsaco": "55413197d04acfee5b281ef695d7b894a6d7f6a114cd2d4d59ae0d4bb37a4858",
+      "glimmer_qad_int4_gemm_gfx1101.gfx1101.hsaco": "138b2f6c43fed3b21d1b6b931a420ed495a96d3d1032729c2b0db6deb3ce0bef"
+    },
+    {
+      "runner": "fb45723778fe1e486839bda6a17c3df673c2f2c8411251272d649b34ccafb0ff",
+      "glimmer_attention_gfx1101.gfx1101.hsaco": "896387b368b972d783e99d15e57e2d14a8a8b79471d87b62668c7771953ddb41",
+      "glimmer_dflash2_gfx1101.gfx1101.hsaco": "a53e3da5fa029347d788b233c5f60fc5231ff5206d41a595201fa9ac02b1cf75",
+      "glimmer_e2e_gfx1101.gfx1101.hsaco": "9ff68241345ffbfdabb06dd56d081715c77587f23e50f09be20418d31f3240b5",
+      "glimmer_mckp_q3k_iq3s_gfx1101.gfx1101.hsaco": "55413197d04acfee5b281ef695d7b894a6d7f6a114cd2d4d59ae0d4bb37a4858",
+      "glimmer_qad_int4_gemm_gfx1101.gfx1101.hsaco": "138b2f6c43fed3b21d1b6b931a420ed495a96d3d1032729c2b0db6deb3ce0bef"
+    }
+  ],
+  "runs": {
+    "3": {
+      "ref": {
+        "avg_accept": 11.0,
+        "round_ms": 77.5526,
+        "draft_ms": 6.7573,
+        "verify_ms": 70.7526,
+        "prefill_tok": 2060,
+        "prefill_ms": 4431.11,
+        "prefill_tok_s": 464.895,
+        "decode_tok": 88,
+        "decode_ms": 620.434,
+        "decode_tok_s": 141.836,
+        "output_sha256": "c21f401c6ff8fcc33af5b6650b6a17bb294a92b1083aa9d0bc98e8aeb5fe2fa3",
+        "output_text": "第45便　出発地は福岡、到着地は大阪、担当は岡田。\n第46便　出発地は福岡、到着地は大阪、担当は岡田。\n第47便　出発地は福岡、到着地は大阪、担当は岡田。\n第48便　出発地は福岡、到着地は大阪、担当は岡田。",
+        "vram_bytes": 15895080960,
+        "gtt_bytes": 49651712,
+        "rss_bytes": 14086209536,
+        "pswpin_delta": 0,
+        "pswpout_delta": 0,
+        "ids": "Token IDs: 4838 2127 12452 2694 2498 13578 3028 2301 17793 34864 942 2756 6554 3028 2301 98451 942 91844 2301 34864 14262 2053 4838 3441"
+      },
+      "candidate": {
+        "avg_accept": 11.0,
+        "round_ms": 60.1056,
+        "draft_ms": 6.77645,
+        "verify_ms": 53.2861,
+        "prefill_tok": 2060,
+        "prefill_ms": 4431.22,
+        "prefill_tok_s": 464.884,
+        "decode_tok": 88,
+        "decode_ms": 480.857,
+        "decode_tok_s": 183.007,
+        "output_sha256": "c21f401c6ff8fcc33af5b6650b6a17bb294a92b1083aa9d0bc98e8aeb5fe2fa3",
+        "output_text": "第45便　出発地は福岡、到着地は大阪、担当は岡田。\n第46便　出発地は福岡、到着地は大阪、担当は岡田。\n第47便　出発地は福岡、到着地は大阪、担当は岡田。\n第48便　出発地は福岡、到着地は大阪、担当は岡田。",
+        "vram_bytes": 15895113728,
+        "gtt_bytes": 49651712,
+        "rss_bytes": 14432923648,
+        "pswpin_delta": 0,
+        "pswpout_delta": 0,
+        "ids": "Token IDs: 4838 2127 12452 2694 2498 13578 3028 2301 17793 34864 942 2756 6554 3028 2301 98451 942 91844 2301 34864 14262 2053 4838 3441"
+      },
+      "same_text": true
+    },
+    "4": {
+      "candidate": {
+        "avg_accept": 11.5,
+        "round_ms": 60.0214,
+        "draft_ms": 6.55847,
+        "verify_ms": 53.396,
+        "prefill_tok": 1840,
+        "prefill_ms": 4085.06,
+        "prefill_tok_s": 450.422,
+        "decode_tok": 23,
+        "decode_ms": 120.053,
+        "decode_tok_s": 191.582,
+        "output_sha256": "30b477dd54ab54dceb1dd883d17c4f9d75fe82c04b26fcdbed81ae33857ab99b",
+        "output_text": "def safe_ratio(a, b):\n    if b == 0:\n        return None\n    return a / b",
+        "vram_bytes": 15895117824,
+        "gtt_bytes": 49651712,
+        "rss_bytes": 14432964608,
+        "pswpin_delta": 0,
+        "pswpout_delta": 0,
+        "ids": "Token IDs: 1251 12374 47490 5134 24 297 1960 277 563 297 1062 220 28 600 322 677 4748 198 277 677 262 756 297 200008"
+      },
+      "ref": {
+        "avg_accept": 11.5,
+        "round_ms": 78.9886,
+        "draft_ms": 6.59141,
+        "verify_ms": 72.3331,
+        "prefill_tok": 1840,
+        "prefill_ms": 4086.22,
+        "prefill_tok_s": 450.294,
+        "decode_tok": 23,
+        "decode_ms": 157.988,
+        "decode_tok_s": 145.581,
+        "output_sha256": "30b477dd54ab54dceb1dd883d17c4f9d75fe82c04b26fcdbed81ae33857ab99b",
+        "output_text": "def safe_ratio(a, b):\n    if b == 0:\n        return None\n    return a / b",
+        "vram_bytes": 15895080960,
+        "gtt_bytes": 49651712,
+        "rss_bytes": 14432931840,
+        "pswpin_delta": 0,
+        "pswpout_delta": 0,
+        "ids": "Token IDs: 1251 12374 47490 5134 24 297 1960 277 563 297 1062 220 28 600 322 677 4748 198 277 677 262 756 297 200008"
+      },
+      "same_text": true
+    }
+  },
+  "quality": {}
+}

@@ -1,0 +1,273 @@
+--- a/engine/src/glimmer/hip/glimmer_verify_w2_gfx1101.hpp
++++ b/engine/src/glimmer/hip/glimmer_verify_w2_gfx1101.hpp
+@@ -114,38 +114,6 @@
+   return (next >= kv_cap) ? 0 : next;
+ }
+ 
+-// Split at the physical ring boundary, then compute independent scores
+-// and load values ahead of the serial softmax. No reassociation of keys.
+-// A zero capacity denotes a linear, contiguous global prefix.
+-template<int Tile, class Value, class Score, class Load, class Update>
+-VW2_HD inline __attribute__((always_inline)) void ordered_kv_prefix(
+-    int start, int count, int capacity, Score score, Load load, Update update) {
+-  static_assert(Tile > 0);
+-  int slot = capacity ? start % capacity : start;
+-  while (count > 0) {
+-    const int span = capacity && capacity - slot < count ? capacity - slot : count;
+-    const int end = slot + span;
+-    for (; slot + Tile <= end; slot += Tile) {
+-      decltype(score(0)) scores[Tile];
+-      Value values[Tile];
+-#if defined(__clang__)
+-#pragma unroll
+-#endif
+-      for (int j = 0; j < Tile; ++j) {
+-        values[j] = load(slot + j);
+-        scores[j] = score(slot + j);
+-      }
+-#if defined(__clang__)
+-#pragma unroll
+-#endif
+-      for (int j = 0; j < Tile; ++j) update(scores[j], values[j]);
+-    }
+-    for (; slot < end; ++slot) update(score(slot), load(slot));
+-    count -= span;
+-    slot = 0;
+-  }
+-}
+-
+ VW2_HD inline constexpr int verify_w2_q_head_from_wave(int block_x, int lane) noexcept {
+   return block_x * kVerifyW2QHeadsPerWave + (lane >> 4);
+ }
+@@ -473,20 +441,34 @@
+   float l_sum = 0.0f;
+   float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+ 
+-  auto read = [&](const uint16_t* cache, int slot) {
+-    return *reinterpret_cast<const uint4*>(cache + verify_w2_kv_vec4_offset(slot, kvh, sub_lane));
+-  };
+-  auto score = [&](uint4 k8) {
+-    return detail::vw2_warp_sum16(detail::vw2_dot_f32_h2x4(q, k8));
+-  };
+-  auto update = [&](float dot, uint4 v8) {
++  int slot = verify_w2_ring_slot(k_start, is_swa, kv_cap);
++  const unsigned node_mask = (gridDim.y >= 32) ? ~0u : ((1u << gridDim.y) - 1u);
++  unsigned active = Tree ? (static_cast<unsigned>(masks[m]) & node_mask) : 0u;
++  for (int kp = k_start; kp <= pos; ++kp) {
++    int cur_slot = slot;
++    const uint16_t* keys = k_cache;
++    const uint16_t* values = v_cache;
++    if constexpr (Tree) {
++      if (kp >= base) {
++        if (!active) break;
++        cur_slot = __ffs(active) - 1;
++        active &= active - 1;
++        keys = tree_k;
++        values = tree_v;
++      }
++    }
++    const std::size_t kv_off = verify_w2_kv_vec4_offset(cur_slot, kvh, sub_lane);
++    const uint4 k8 = *reinterpret_cast<const uint4*>(keys + kv_off);
++    float dot = detail::vw2_dot_f32_h2x4(q, k8);
++    dot = detail::vw2_warp_sum16(dot);
++
+     if (isfinite(dot)) {
+       const float new_max = fmaxf(m_max, dot);
+       constexpr float kW2Log2E = 1.4426950408889634f;
+-      const float gap = -fabsf(dot - m_max) * kW2Log2E;
+-      const float weight = gap < -126.9f ? 0.0f : exp2f(gap);
+-      const float alpha = l_sum == 0.0f ? 0.0f : (dot > m_max ? weight : 1.0f);
+-      const float p = dot > m_max ? 1.0f : weight;
++      const float a_exp = (m_max - new_max) * kW2Log2E;
++      const float p_exp = (dot - new_max) * kW2Log2E;
++      const float alpha = (l_sum == 0.0f || !isfinite(a_exp) || a_exp < -126.9f) ? 0.0f : exp2f(a_exp);
++      const float p = (!isfinite(p_exp) || p_exp < -126.9f) ? 0.0f : exp2f(p_exp);
+       l_sum = l_sum * alpha + p;
+ #pragma unroll
+       for (int j = 0; j < 8; ++j) {
+@@ -494,19 +476,12 @@
+       }
+       m_max = new_max;
+ 
++      const uint4 v8 = *reinterpret_cast<const uint4*>(values + kv_off);
+       detail::vw2_axpy_p_h2x4(p, v8, o);
+     }
+-  };
+-  ordered_kv_prefix<8, uint4>(k_start, (Tree ? base : pos + 1) - k_start, is_swa ? kv_cap : 0,
+-      [&](int slot) { return score(read(k_cache, slot)); },
+-      [&](int slot) { return read(v_cache, slot); }, update);
+-  if constexpr (Tree) {
+-    const unsigned node_mask = gridDim.y >= 32 ? ~0u : (1u << gridDim.y) - 1u;
+-    unsigned active = masks[m] & node_mask;
+-    for (int kp = base; active && kp <= pos; ++kp) {
+-      const int node = __ffs(active) - 1;
+-      active &= active - 1;
+-      update(score(read(tree_k, node)), read(tree_v, node));
++
++    if (!Tree || kp < base) {
++      slot = is_swa ? verify_w2_ring_step(slot, kv_cap) : (slot + 1);
+     }
+   }
+ 
+--- a/engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip
++++ b/engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip
+@@ -3706,58 +3706,6 @@
+ // 9. Batched Causal GQA-16 Attention + Sigmoid Gate (Target M=1..512)
+ //    Grid: (32, M), Block: 32 threads (1 Wave32 per (head, token), 4 dims/lane)
+ // ============================================================================
+-// Four channels per lane, shared by target verification and draft GQA.
+-// Keep the original wave reduction and one online update per logical key.
+-template<int Heads, bool Draft>
+-__device__ __forceinline__ void ordered_attention4(
+-    const uint16_t* keys, const uint16_t* values, int kvh, int lane,
+-    int start, int count, int capacity, float q0, float q1, float q2, float q3,
+-    float& m_max, float& l_sum, float& o0, float& o1, float& o2, float& o3,
+-    const uint16_t* tree_k = nullptr, const uint16_t* tree_v = nullptr,
+-    unsigned active = 0, int tree_base = 0) {
+-  auto read = [&](const uint16_t* cache, int slot) {
+-    const size_t offset = (static_cast<size_t>(slot) * Heads + kvh) * 128 + lane * 4;
+-    return *reinterpret_cast<const uint2*>(cache + offset);
+-  };
+-  auto score = [&](uint2 k4) {
+-    const __half2 kh0 = *reinterpret_cast<const __half2*>(&k4.x);
+-    const __half2 kh1 = *reinterpret_cast<const __half2*>(&k4.y);
+-    float dot = q0 * __half2float(__low2half(kh0)) + q1 * __half2float(__high2half(kh0)) +
+-                q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1));
+-    return warp_sum32(dot);
+-  };
+-  auto update = [&](float dot, uint2 v4) {
+-    if (!isfinite(dot)) return;
+-    const float new_max = fmaxf(m_max, dot);
+-    // One of exp2(old - max) and exp2(dot - max) is always one.
+-    const float gap = -fabsf(dot - m_max);
+-    const float weight = gap > -126.0f ? exp2f(gap) : 0.0f;
+-    const float alpha = dot > m_max ? weight : 1.0f;
+-    const float p = dot > m_max ? 1.0f : weight;
+-    l_sum = l_sum * alpha + p;
+-    o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+-    m_max = new_max;
+-
+-    if constexpr (Draft) {
+-      if (!(p > 0.0f)) return;
+-    }
+-    const __half2 vh0 = *reinterpret_cast<const __half2*>(&v4.x);
+-    const __half2 vh1 = *reinterpret_cast<const __half2*>(&v4.y);
+-    o0 = fmaf(p, __half2float(__low2half(vh0)), o0);
+-    o1 = fmaf(p, __half2float(__high2half(vh0)), o1);
+-    o2 = fmaf(p, __half2float(__low2half(vh1)), o2);
+-    o3 = fmaf(p, __half2float(__high2half(vh1)), o3);
+-  };
+-  verify_w2::ordered_kv_prefix<8, uint2>(start, count, capacity,
+-      [&](int slot) { return score(read(keys, slot)); },
+-      [&](int slot) { return read(values, slot); }, update);
+-  while (active) {
+-    const int node = tree_base + __ffs(active) - 1;
+-    active &= active - 1;
+-    update(score(read(tree_k, node)), read(tree_v, node));
+-  }
+-}
+-
+ template<bool Tree>
+ __device__ __forceinline__ void verify_gated_attention(
+     const float* __restrict__ Q,
+@@ -3795,11 +3743,56 @@
+   float m_max = -1e30f;
+   float l_sum = 0.0f;
+   float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
++  int slot = is_swa ? ((kv_cap > 0) ? (k_start % kv_cap) : 0) : k_start;
++
++  // Both paths reduce keys in causal order. For a tree only the suffix
++  // addresses differ, with one set bit for each ancestor and the node itself.
+   unsigned active = 0;
+   if constexpr (Tree) active = masks[m] & ((1u << nodes) - 1u);
+-  ordered_attention4<2, false>(k_cache, v_cache, kvh, lane, k_start,
+-      (Tree ? base : pos + 1) - k_start, is_swa ? kv_cap : 0,
+-      q0, q1, q2, q3, m_max, l_sum, o0, o1, o2, o3, tree_k, tree_v, active, tree_base);
++  const int end = Tree ? base + __popc(active) : pos + 1;
++  for (int kp = k_start; kp < end; ++kp) {
++    int cur_slot = slot;
++    const uint16_t* keys = k_cache;
++    const uint16_t* values = v_cache;
++    if constexpr (Tree) {
++      if (kp >= base) {
++        cur_slot = tree_base + __ffs(active) - 1;
++        active &= active - 1;
++        keys = tree_k;
++        values = tree_v;
++      }
++    }
++    if (is_swa) {
++      if (++slot == kv_cap) slot = 0;
++    } else {
++      ++slot;
++    }
++    const size_t kv_off = (static_cast<size_t>(cur_slot) * 2 + kvh) * 128ULL + lane * 4;
++    const uint2 k4 = *reinterpret_cast<const uint2*>(keys + kv_off);
++    const __half2 kh0 = *reinterpret_cast<const __half2*>(&k4.x);
++    const __half2 kh1 = *reinterpret_cast<const __half2*>(&k4.y);
++    float dot = q0 * __half2float(__low2half(kh0)) + q1 * __half2float(__high2half(kh0)) +
++                q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1));
++    dot = warp_sum32(dot);
++
++    if (!isfinite(dot)) continue;
++    const float new_max = fmaxf(m_max, dot);
++    const float d_old = m_max - new_max;
++    const float d_cur = dot - new_max;
++    const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old) : 0.0f;
++    const float p = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur) : 0.0f;
++    l_sum = l_sum * alpha + p;
++    o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
++    m_max = new_max;
++
++    const uint2 v4 = *reinterpret_cast<const uint2*>(values + kv_off);
++    const __half2 vh0 = *reinterpret_cast<const __half2*>(&v4.x);
++    const __half2 vh1 = *reinterpret_cast<const __half2*>(&v4.y);
++    o0 = fmaf(p, __half2float(__low2half(vh0)), o0);
++    o1 = fmaf(p, __half2float(__high2half(vh0)), o1);
++    o2 = fmaf(p, __half2float(__low2half(vh1)), o2);
++    o3 = fmaf(p, __half2float(__high2half(vh1)), o3);
++  }
+ 
+   const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
+   const float vals[4] = {o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l};
+@@ -7418,9 +7411,37 @@
+ 
+   // 1. Attend over committed context KV ring within SWA window
+   const int k_start = (ctx_len > swa_window) ? (ctx_len - swa_window) : 0;
+-  if (kv_cap > 0)
+-    ordered_attention4<8, true>(k_ring, v_ring, kvh, lane, k_start, ctx_len - k_start,
+-        kv_cap, q0, q1, q2, q3, m_max, l_sum, o0, o1, o2, o3);
++  int slot = (kv_cap > 0) ? (k_start % kv_cap) : 0;
++  for (int kp = k_start; kv_cap > 0 && kp < ctx_len; ++kp) {
++    const size_t kv_off = (static_cast<size_t>(slot) * 8 + kvh) * 128ULL + lane * 4;
++    const uint2 k4 = *reinterpret_cast<const uint2*>(k_ring + kv_off);
++    const __half2 kh0 = *reinterpret_cast<const __half2*>(&k4.x);
++    const __half2 kh1 = *reinterpret_cast<const __half2*>(&k4.y);
++    float dot = q0 * __half2float(__low2half(kh0)) + q1 * __half2float(__high2half(kh0)) +
++                q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1));
++    dot = warp_sum32(dot);
++
++    if (!isfinite(dot)) continue;
++    const float new_max = fmaxf(m_max, dot);
++    const float d_old = m_max - new_max;
++    const float d_cur = dot - new_max;
++    const float alpha = (isfinite(d_old) && d_old > -126.0f) ? exp2f(d_old) : 0.0f;
++    const float p = (isfinite(d_cur) && d_cur > -126.0f) ? exp2f(d_cur) : 0.0f;
++    l_sum = l_sum * alpha + p;
++    o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
++    m_max = new_max;
++
++    if (p > 0.0f) {
++      const uint2 v4 = *reinterpret_cast<const uint2*>(v_ring + kv_off);
++      const __half2 vh0 = *reinterpret_cast<const __half2*>(&v4.x);
++      const __half2 vh1 = *reinterpret_cast<const __half2*>(&v4.y);
++      o0 = fmaf(p, __half2float(__low2half(vh0)), o0);
++      o1 = fmaf(p, __half2float(__high2half(vh0)), o1);
++      o2 = fmaf(p, __half2float(__low2half(vh1)), o2);
++      o3 = fmaf(p, __half2float(__high2half(vh1)), o3);
++    }
++    if (++slot == kv_cap) slot = 0;
++  }
+ 
+   // 2. Attend non-causally over ALL M block positions (0..M-1)
+   for (int mb = 0; mb < M; ++mb) {

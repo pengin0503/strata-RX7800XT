@@ -10,6 +10,7 @@
 #include "kfd_sdma_pipeline.hpp"
 
 #include "glimmer_config.hpp"
+#include "hip/glimmer_verify_w2_gfx1101.hpp"
 #include "glimmer_chat_template.hpp"
 #include "glimmer_cpu_embd_lookup.hpp"
 #include "glimmer_tokenizer.hpp"
@@ -491,44 +492,12 @@ struct alignas(8) Pf64BatchedGqa16Args {
 };
 static_assert(sizeof(Pf64BatchedGqa16Args) == 64);
 
-struct alignas(8) KvEvictFp16To2BitArgs {
-    uint64_t recent_fp16;
-    uint64_t cold_q;
-    uint64_t cold_scale;
-    uint32_t recent_read_head;
-    uint32_t cold_block_idx;
-    int32_t  apply_fwht;
-    int32_t  pad0;
-};
-static_assert(sizeof(KvEvictFp16To2BitArgs) == 40);
-
-struct alignas(8) Gqa16Global2BitArgs {
-    uint64_t q_in;
-    uint64_t gate_in;
-    uint64_t k_sink_fp16;
-    uint64_t v_sink_fp16;
-    uint64_t k_cold_q;
-    uint64_t k_cold_scale;
-    uint64_t v_cold_q;
-    uint64_t v_cold_scale;
-    uint64_t k_recent_fp16;
-    uint64_t v_recent_fp16;
-    uint64_t out_f32;
-    uint32_t sink_len;
-    uint32_t cold_blocks;
-    uint32_t recent_head;
-    uint32_t recent_count;
-    float    attn_scale;
-    uint32_t pad0;
-};
-static_assert(sizeof(Gqa16Global2BitArgs) == 112);
-
 struct GlobalKv2BitSlabSpec {
     uint64_t fixed_subtotal_bytes = uint64_t{kv2bit::OskarKivi2BitConfig::kFixedSubtotalMiB} << 20;
-    uint64_t slab_bytes           = kv2bit::GlobalKvPool2BitLayout::kTotal13LBytes;
+    uint64_t slab_bytes{};
     uint64_t vram_cap_bytes       = uint64_t{kv2bit::OskarKivi2BitConfig::kHeadlessVramMiB} << 20;
     [[nodiscard]] bool fits_headless_budget() const noexcept {
-        return slab_bytes <= (uint64_t{kv2bit::OskarKivi2BitConfig::kGlobalKvCapMiB} << 20) &&
+        return slab_bytes && slab_bytes <= (uint64_t{kv2bit::OskarKivi2BitConfig::kGlobalKvCapMiB} << 20) &&
                (fixed_subtotal_bytes + slab_bytes) <= vram_cap_bytes;
     }
 };
@@ -565,7 +534,7 @@ int main(int argc, char** argv) {
     int df2_shortlist      = Df2ShortlistTable::kTotalRows; // Dynamic 48K shortlist (32K fixed + 16K dynamic = 49,152; 0 = full 202K)
     int max_tokens         = 64;
     int ctx_len            = 4096;
-    int32_t max_prefill_m  = 0; // 0 = auto (512 for ctx<=32K, 128 for >32K, 16 for kv-2bit)
+    int32_t max_prefill_m  = 0; // 0 = auto (512 for ctx<=32K, 128 for >32K, 64 for kv-2bit)
     bool kv_2bit           = false;
     uint32_t v16_sk_down   = 4u;
     uint32_t v16_sk_o      = 2u;
@@ -610,7 +579,7 @@ int main(int argc, char** argv) {
 
     const bool row_prefill = !scalar_prefill && !prefill16;
     if (max_prefill_m == 0) {
-        max_prefill_m = kv_2bit ? 16 : (ctx_len <= 32768 ? 512 : 128);
+        max_prefill_m = kv_2bit ? 64 : (ctx_len <= 32768 ? 512 : 128);
     }
     if (scalar_prefill && prefill16) {
         std::cerr << "[FAIL] Choose one prefill mode\n";
@@ -688,7 +657,7 @@ int main(int argc, char** argv) {
         (k_sr_split->private_segment_fixed_size == 0u) &&
         (k_sr_combine->private_segment_fixed_size == 0u);
     const auto* k_kv2b_evict = (kv_2bit && has_attn_hsaco) ? reg.find("glimmer_kv_evict_fp16_to_2bit_kernel") : nullptr;
-    const auto* k_kv2b_attn  = (kv_2bit && has_attn_hsaco) ? reg.find("glimmer_gqa16_global_2bit_kernel") : nullptr;
+    const auto* k_kv2b_attn  = (kv_2bit && has_attn_hsaco) ? reg.find("glimmer_gqa16_global_2bit_rows_kernel") : nullptr;
     if (kv_2bit && (!k_kv2b_evict || !k_kv2b_attn)) {
         std::cerr << "[FAIL] --kv-2bit requires offline glimmer_attention_gfx1101.gfx1101.hsaco built with STRATA_NATIVE_KFD_ONLY=1\n";
         return 1;
@@ -781,6 +750,41 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] tokenizer load: " << err << "\n";
         return 1;
     }
+
+    // Size command streams from the maximum live prefix, including speculative stores.
+    std::vector<int32_t> prompt_ids;
+    if (chat) prompt = render_direct_answer_prompt(prompt, ReasoningEffort::kLow);
+    if (!tok.encode(prompt, prompt_ids, chat, &err)) {
+        std::cerr << "[FAIL] tokenize: " << err << "\n";
+        return 1;
+    }
+    prompt_ids.insert(prompt_ids.begin(), SpecialTokens::kBos); // BOS matching strata-glimmer
+    std::cout << "  Prompt IDs (" << prompt_ids.size() << "):";
+    for (int32_t id : prompt_ids) std::cout << " " << id;
+    std::cout << "\n";
+
+    // The last linear verification may write another 15 speculative slots.
+    const size_t reserve = dflash2_on && !tree_mode && max_tokens > 1 ? 15 : 0;
+    if (prompt_ids.size() + static_cast<size_t>(max_tokens - 1) + reserve > static_cast<size_t>(ctx_len) ||
+        (bench_v16 && max_tokens >= 17 && prompt_ids.size() + 16 > static_cast<size_t>(ctx_len))) {
+        std::cerr << "[FAIL] Insufficient --ctx for prompt, decode and verification\n";
+        return 1;
+    }
+    using KvLayout = kv2bit::GlobalKvPool2BitLayout;
+    const size_t live_bound = prompt_ids.size() + max_tokens - 1 + reserve;
+    const auto fp16_limit = kv_2bit ? KvLayout::fp16_capacity(ctx_len) : static_cast<uint32_t>(ctx_len);
+    const bool cold = live_bound > fp16_limit;
+    if (kv_2bit && !KvLayout::bytes_for(ctx_len)) {
+        std::cerr << "[FAIL] --kv-2bit requires --ctx <= " << KvLayout::Config::kMaxCtx << "\n";
+        return 1;
+    }
+    if (cold && (tree32_mode || (dflash2_on && !tree_mode) || bench_v16 || prefill16)) {
+        std::cerr << "[FAIL] Compressed prefix requires --dflash2 off|tree|tree-chain with row or scalar prefill, no verify replay\n";
+        return 1;
+    }
+    // Bound a compressed tile to one eviction group. Every row in the
+    // tile sees the same cold block count and its own causal hot prefix.
+    if (cold) max_prefill_m = std::min(max_prefill_m, int(KvLayout::Config::kGroupSize));
 
     const int32_t H = static_cast<int32_t>(GlimmerConfig::kHiddenSize);
     const int32_t Q = static_cast<int32_t>(GlimmerConfig::kNumQHeads * GlimmerConfig::kHeadDim);
@@ -944,13 +948,16 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] Insufficient SWA slack for 16-row linear batch (swa_cap=" << swa_cap << ")\n";
         return 1;
     }
-    const int32_t glob_fp16_cap = kv_2bit
-        ? static_cast<int32_t>(std::min<uint32_t>(
-              static_cast<uint32_t>(ctx_len),
-              kv2bit::OskarKivi2BitConfig::kSinkTokens + kv2bit::OskarKivi2BitConfig::kRecentTokens))
-        : ctx_len;
+    // Round up for the padded tail IB, without exceeding the exact budget.
+    const int32_t glob_fp16_cap = cold ? static_cast<int32_t>(KvLayout::kHot) :
+        kv_2bit ? static_cast<int32_t>(std::min<uint64_t>(fp16_limit, abi::align_up(live_bound, 16))) : ctx_len;
+    if (kv_2bit) {
+        std::cout << "  Global KV budget=" << KvLayout::bytes_for(ctx_len)
+                  << " fp16_rows=" << glob_fp16_cap << " compressed=" << cold << "\n";
+        if (cold) std::cout << "  [EXPERIMENTAL] Lossy global KV beyond the FP16 budget. Long-context KL gate pending.\n";
+    }
     const uint64_t swa_kv_bytes  = static_cast<uint64_t>(swa_cap) * KV * sizeof(uint16_t);
-    const uint64_t glob_kv_bytes = kv_2bit ? 0ull : (static_cast<uint64_t>(glob_fp16_cap) * KV * sizeof(uint16_t));
+    const uint64_t glob_kv_bytes = cold ? 0ull : (static_cast<uint64_t>(glob_fp16_cap) * KV * sizeof(uint16_t));
     uint64_t total_kv_bytes = 0;
     for (uint32_t l = 0; l < L; ++l) {
         const uint64_t per = GlimmerConfig::is_global_layer(l) ? glob_kv_bytes : swa_kv_bytes;
@@ -964,7 +971,7 @@ int main(int argc, char** argv) {
     {
         uint64_t ko = 0;
         for (uint32_t l = 0; l < L; ++l) {
-            if (kv_2bit && GlimmerConfig::is_global_layer(l)) continue;
+            if (cold && GlimmerConfig::is_global_layer(l)) continue;
             const uint64_t per = abi::align_up(GlimmerConfig::is_global_layer(l) ? glob_kv_bytes : swa_kv_bytes, 256ull);
             layers[l].k_cache = kv_slab->gpu_va + ko; ko += per;
             layers[l].v_cache = kv_slab->gpu_va + ko; ko += per;
@@ -973,15 +980,11 @@ int main(int argc, char** argv) {
 
     kv2bit::GlobalKvPool2BitLayout kv2bit_layout{};
     KfdBuffer kv2bit_slab{};
-    GlobalKv2BitSlabSpec kv2bit_spec{};
+    GlobalKv2BitSlabSpec kv2bit_spec{.slab_bytes = KvLayout::bytes_for(ctx_len)};
     KfdBuffer ib_kv2b_evict_buf{};
-    if (kv_2bit) {
+    if (cold) {
         if (!kv2bit_spec.fits_headless_budget()) {
             std::cerr << "[FAIL] GlobalKv2BitSlabSpec exceeds 15,872 MiB headless VRAM budget\n";
-            return 1;
-        }
-        if (static_cast<uint32_t>(ctx_len) > kv2bit::OskarKivi2BitConfig::kMaxCtx) {
-            std::cerr << "[FAIL] --kv-2bit supports --ctx <= " << kv2bit::OskarKivi2BitConfig::kMaxCtx << "\n";
             return 1;
         }
         auto ev_res = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
@@ -1178,8 +1181,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Allocate 1M 2-bit Global KV slab AFTER tmp_rp (~90 MiB) is freed so peak VRAM stays <= 15,872 MiB!
-    if (kv_2bit) {
+    // Allocate context-sized 2-bit Global KV slab AFTER tmp_rp (~90 MiB) is freed so peak VRAM stays <= 15,872 MiB!
+    if (cold) {
         auto s_res = drv.alloc_buffer(MemoryDomain::VramData, kv2bit_spec.slab_bytes, false);
         if (!s_res) {
             std::cerr << "[FAIL] Global 2-bit KV slab alloc failed (used="
@@ -1187,7 +1190,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         kv2bit_slab = *s_res;
-        kv2bit_layout = kv2bit::init_global_kv_2bit_layout(kv2bit_slab.gpu_va);
+        kv2bit_layout = kv2bit::init_global_kv_2bit_layout(kv2bit_slab.gpu_va, ctx_len);
+        std::cout << "  Global KV slab bytes=" << kv2bit_layout.slab_bytes << " cold_stream=" << cold << "\n";
         for (uint32_t l = 0; l < L; ++l) {
             if (GlimmerConfig::is_global_layer(l)) {
                 const uint32_t g_idx = l / 4u;
@@ -1265,34 +1269,32 @@ int main(int argc, char** argv) {
     const uint64_t pf64_am_va = gtt_buf->gpu_va + offsetof(GttControlSlot, pf64_argmax);
     const uint64_t states_va  = gtt_buf->gpu_va + offsetof(GttControlSlot, prompt_states);
     const uint64_t pos_va_top = gtt_buf->gpu_va + offsetof(GttControlSlot, pos);
-    // 4 x 512 KiB slices in dedicated 2 MiB ib_prefill pool for {64, 32, 16, 8}
+    // Each prebuilt prompt stream owns one 512 KiB slice.
     constexpr uint32_t slice = (256u << 10) / sizeof(uint32_t);
     ib.capacity_dw = slice;
     pm4::StaticIB tail_ib{ib.cpu_ptr + slice, ib.gpu_va + sizeof(uint32_t) * slice, 0, slice};
     pm4::StaticIB row_ib{ib.cpu_ptr + 2 * slice, ib.gpu_va + 2 * sizeof(uint32_t) * slice, 0, 2 * slice};
     constexpr uint32_t pf_slice_dw = (512u << 10) / sizeof(uint32_t);
     auto* pf_cpu = static_cast<uint32_t*>(ib_prefill->host_ptr);
-    pm4::StaticIB row_ib64{pf_cpu + 0 * pf_slice_dw, ib_prefill->gpu_va + 0ull * (512ull << 10), 0u, pf_slice_dw};
-    pm4::StaticIB row_ib32{pf_cpu + 1 * pf_slice_dw, ib_prefill->gpu_va + 1ull * (512ull << 10), 0u, pf_slice_dw};
-    pm4::StaticIB row_ib128{pf_cpu + 2 * pf_slice_dw, ib_prefill->gpu_va + 2ull * (512ull << 10), 0u, pf_slice_dw};
-    pm4::StaticIB row_ib256{pf_cpu + 3 * pf_slice_dw, ib_prefill->gpu_va + 3ull * (512ull << 10), 0u, pf_slice_dw};
-    pm4::StaticIB row_ib512{pf_cpu + 4 * pf_slice_dw, ib_prefill->gpu_va + 4ull * (512ull << 10), 0u, pf_slice_dw};
-    pm4::StaticIB row_kv{}, row_kv32{}, row_kv64{}, row_kv128{}, row_kv256{}, row_kv512{};
-    struct Kv2BitAttnPatch {
-        uint32_t* sink_len{nullptr};
-        uint32_t* cold_blocks{nullptr};
-        uint32_t* recent_head{nullptr};
-        uint32_t* recent_count{nullptr};
+    auto pf_slice = [&](uint32_t index) {
+        const uint32_t offset = index * pf_slice_dw;
+        if ((offset + pf_slice_dw) * sizeof(uint32_t) > ib_prefill->size) return pm4::StaticIB{};
+        return pm4::StaticIB{pf_cpu + offset, ib_prefill->gpu_va + offset * sizeof(uint32_t), 0u, pf_slice_dw};
     };
+    auto row_ib64 = pf_slice(0), row_ib32 = pf_slice(1), row_ib128 = pf_slice(2);
+    auto row_ib256 = pf_slice(3), row_ib512 = pf_slice(4);
+    // Cold streams cap at 64 rows, leaving slice 2 free for the hot W12 prefix.
+    auto hot_ib64 = pf_slice(2);
+    pm4::StaticIB hot_kv64{};
+    pm4::StaticIB row_kv{}, row_kv32{}, row_kv64{}, row_kv128{}, row_kv256{}, row_kv512{};
     struct Kv2BitEvictPatch {
         uint32_t* recent_read_head{nullptr};
         uint32_t* cold_block_idx{nullptr};
     };
-    std::array<Kv2BitAttnPatch, kv2bit::OskarKivi2BitConfig::kNumGlobalLayers> kv2b_attn_patches{};
     std::array<Kv2BitEvictPatch, kv2bit::OskarKivi2BitConfig::kNumGlobalLayers * 2u> kv2b_evict_patches{};
     pm4::StaticIB ib_kv2b_evict{};
     uint32_t kv2b_cold_blocks = 0u;
-    if (kv_2bit) {
+    if (cold) {
         ib_kv2b_evict = pm4::StaticIB{
             static_cast<uint32_t*>(ib_kv2b_evict_buf.host_ptr),
             ib_kv2b_evict_buf.gpu_va, 0u, (64u << 10) / sizeof(uint32_t)};
@@ -1331,6 +1333,15 @@ int main(int argc, char** argv) {
         }
         ib_kv2b_evict.finalize();
     }
+    auto emit_cold_attention = [&](pm4::StaticIB& stream, uint32_t layer, uint32_t rows,
+                                   uint64_t tk = 0, uint64_t tv = 0, uint64_t masks = 0) {
+        const auto& k = kv2bit_layout.k_desc[layer / 4];
+        const auto& v = kv2bit_layout.v_desc[layer / 4];
+        return HsacoRegistry::emit_kernel(stream, arena, drv, *k_kv2b_attn, 32u, rows, 1u, 32u, 1u, 1u,
+            kv2bit::Gqa16Global2BitArgs{d_q->gpu_va, d_gate->gpu_va, k.sink_fp16_va, v.sink_fp16_va,
+                k.cold_q_va, k.cold_scale_va, v.cold_q_va, v.cold_scale_va,
+                d_attn_out->gpu_va, pos_va_top, tk, tv, masks, 0.08838834764831845f, 0u});
+    };
     auto build_rows = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches) -> int {
         const int m = static_cast<int>(rows);
         const uint32_t iq_groups = rows == 1 ? 1u : pf64_iq3_groups(static_cast<int32_t>(rows), 8);
@@ -1368,7 +1379,7 @@ int main(int argc, char** argv) {
                     GemvTile16KQuantArgs{w_va, x_f16_va, y_f32_va, N, K, 1.0f, 0.0f});
             } else if (qt == 14u) {
                 r = HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_wmma_q6k, static_cast<uint32_t>((N + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                    ib, arena, drv, *k_wmma_q6k, static_cast<uint32_t>((N + 63) / 64), (rows + 15u) / 16u, 1u, 128u, 1u, 1u,
                     GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
             } else if (qt == 21u) {
                 r = HsacoRegistry::emit_kernel(
@@ -1431,7 +1442,7 @@ int main(int argc, char** argv) {
             const auto& lv = layers[l];
             const bool is_global = GlimmerConfig::is_global_layer(l);
             const int32_t is_swa = is_global ? 0 : 1;
-            const int32_t cap    = is_global ? ctx_len : swa_cap;
+            const int32_t cap    = is_global ? (cold ? -1 : glob_fp16_cap) : swa_cap;
 
             // Q, K, V, Gate (fuse Q+Gate into single W20A pair kernel when both IQ3_XXS!)
             if (lv.qt_q == 18u && lv.qt_gate == 18u) {
@@ -1473,32 +1484,12 @@ int main(int argc, char** argv) {
 
             if (l + 1 == L && kv_out != nullptr) cut_after_kv(ib, *kv_out);
             // GQA-16 Gated Attention (Shared-Row split64 or PF64 batched or legacy per-row)
-            if (kv_2bit && is_global && rows == 1u) {
-                const uint32_t g_idx = l / 4u;
-                const auto& kd = kv2bit_layout.k_desc[g_idx];
-                const auto& vd = kv2bit_layout.v_desc[g_idx];
-                uint8_t* ap = arena.peek_next_host_ptr();
-                kv2b_attn_patches[g_idx] = {
-                    reinterpret_cast<uint32_t*>(ap + offsetof(kv2bit::Gqa16Global2BitArgs, sink_len)),
-                    reinterpret_cast<uint32_t*>(ap + offsetof(kv2bit::Gqa16Global2BitArgs, cold_blocks)),
-                    reinterpret_cast<uint32_t*>(ap + offsetof(kv2bit::Gqa16Global2BitArgs, recent_head)),
-                    reinterpret_cast<uint32_t*>(ap + offsetof(kv2bit::Gqa16Global2BitArgs, recent_count)),
-                };
-                if (!HsacoRegistry::emit_kernel(
-                        ib, arena, drv, *k_kv2b_attn, 32u, 1u, 1u, 32u, 1u, 1u,
-                        kv2bit::Gqa16Global2BitArgs{
-                            d_q->gpu_va, d_gate->gpu_va,
-                            kd.sink_fp16_va, vd.sink_fp16_va,
-                            kd.cold_q_va, kd.cold_scale_va,
-                            vd.cold_q_va, vd.cold_scale_va,
-                            kd.recent_fp16_va, vd.recent_fp16_va,
-                            d_attn_out->gpu_va,
-                            0u, 0u, 0u, 0u, 0.08838834764831845f, 0u})) {
-                    return 1;
-                }
+            if (cold && is_global) {
+                if (!emit_cold_attention(ib, l, rows)) return 1;
                 ++dispatches;
             } else if (use_shared_row && rows <= 16) {
-                const int32_t ns = select_shared_row_splits(is_swa, swa_ar, cap);
+                // Allocation length must not change the floating-point reduction order.
+                const int32_t ns = select_shared_row_splits(is_swa, swa_ar, ctx_len);
                 SharedRowAttnSplitArgs sargs{};
                 sargs.q = d_q->gpu_va; sargs.k_cache_f16 = lv.k_cache; sargs.v_cache_f16 = lv.v_cache;
                 sargs.part_o = sr_scratch.part_o; sargs.part_m = sr_scratch.part_m; sargs.part_l = sr_scratch.part_l;
@@ -1615,24 +1606,27 @@ int main(int argc, char** argv) {
             ib.emit_intra_chain_barrier();
         }
 
-        // Fused Q6_K LM-Head (bn_waves=2, 64 threads) + Tiled Argmax -> GttControlSlot::argmax[0]!
+        // Wide tiles are always full. Project only the last hidden row:
+        // one LM workgroup in Y covers at most 16 rows, not 32 or 64.
+        const uint32_t logits_rows = rows > 16 ? 1u : rows;
+        const uint64_t logits_in = d_xf16->gpu_va + uint64_t(rows - logits_rows) * H * sizeof(uint16_t);
         if (!HsacoRegistry::emit_kernel(
             ib, arena, drv, *k_lm_q6k, static_cast<uint32_t>(lm_tiles), 1u, 1u, 64u, 1u, 1u,
             LmHeadQ6kArgmaxArgs{
-                out_w_buf->gpu_va, d_xf16->gpu_va, d_part_val->gpu_va, d_part_idx->gpu_va,
-                m, V, H, lm_tiles, out_mult})) return 1;
+                out_w_buf->gpu_va, logits_in, d_part_val->gpu_va, d_part_idx->gpu_va,
+                static_cast<int32_t>(logits_rows), V, H, lm_tiles, out_mult})) return 1;
         ++dispatches;
         ib.emit_intra_chain_barrier();
 
         if (!HsacoRegistry::emit_kernel(
-            ib, arena, drv, *k_lm_red, rows, 1u, 1u, 256u, 1u, 1u,
+            ib, arena, drv, *k_lm_red, logits_rows, 1u, 1u, 256u, 1u, 1u,
             ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, lm_tiles, 0, out_am_va})) return 1;
         ++dispatches;
         ib.finalize();
         return 0;
     };
     // High-throughput FP16 WMMA PF64/PF128 + W12 FlashAttention-2 prefill StaticIB
-    auto build_wmma_prefill = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches) -> int {
+    auto build_wmma_prefill = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches, bool compressed = false) -> int {
         const int m = static_cast<int>(rows);
         const uint32_t gy64 = (rows + 63u) / 64u;
         const uint32_t gy32 = (rows + 31u) / 32u;
@@ -1729,7 +1723,7 @@ int main(int argc, char** argv) {
             const auto& lv = layers[l];
             const bool is_global = GlimmerConfig::is_global_layer(l);
             const int32_t is_swa = is_global ? 0 : 1;
-            const int32_t cap    = is_global ? ctx_len : swa_cap;
+            const int32_t cap    = is_global ? (compressed ? -1 : glob_fp16_cap) : swa_cap;
 
             if (lv.qt_q == 18u && lv.qt_gate == 18u && rows < 256u) {
                 const uint32_t gx = static_cast<uint32_t>((Q + 63) / 64);
@@ -1757,7 +1751,14 @@ int main(int argc, char** argv) {
             if (l + 1 == L && kv_out != nullptr) cut_after_kv(ib, *kv_out);
 
             // W12 WMMA FlashAttention-2 -> writes FP16 directly to d_xf16 (0 f32->f16 launch!)
-            if (!HsacoRegistry::emit_kernel(
+            if (compressed && is_global) {
+                if (!emit_cold_attention(ib, l, rows)) return 1;
+                ib.emit_intra_chain_barrier();
+                ++dispatches;
+                if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_f32_to_f16,
+                        (rows * Q + 511) / 512, 1, 1, 256, 1, 1,
+                        F32ToF16Args{d_attn_out->gpu_va, d_xf16->gpu_va, m * Q})) return 1;
+            } else if (!HsacoRegistry::emit_kernel(
                 ib, arena, drv, *k_w12_attn_f16, 8u, (rows + 15u) / 16u, 1u, 128u, 1u, 1u,
                 W12GqaAttnPrefillArgs{
                     d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache, 0ull, 0ull,
@@ -1787,7 +1788,8 @@ int main(int argc, char** argv) {
             ib.emit_intra_chain_barrier();
 
             uint64_t down_x_f16_va = d_xf16->gpu_va;
-            if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) {
+            const bool wide_ffn = use_wide_ffn_projection(rows, I);
+            if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u && !(wide_ffn && k_wmma_xxs_xor128_256)) {
                 const uint32_t gx = static_cast<uint32_t>((I + 63) / 64);
                 down_x_f16_va = d_ffn_gate->gpu_va;
                 if (!HsacoRegistry::emit_kernel(
@@ -1796,7 +1798,8 @@ int main(int argc, char** argv) {
                         lv.w_ffn_gate, lv.w_ffn_up, d_xf16->gpu_va, 0ull, down_x_f16_va, m, I, H})) return 1;
                 ++dispatches;
                 ib.emit_intra_chain_barrier();
-            } else if (lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u && (k_wmma_iq3s_gu64_256 || k_wmma_iq3s_gu64)) {
+            } else if (lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u &&
+                       !(wide_ffn && k_wmma_iq3s_pf128_256) && (k_wmma_iq3s_gu64_256 || k_wmma_iq3s_gu64)) {
                 down_x_f16_va = d_ffn_gate->gpu_va;
                 if (k_wmma_iq3s_gu64_256 && rows >= 128u) {
                     const uint32_t gx128 = static_cast<uint32_t>((I + 127) / 128);
@@ -1864,11 +1867,14 @@ int main(int argc, char** argv) {
     };
 
     uint32_t row_dispatches = 0, tail_dispatches = 0, d32 = 0, d64 = 0, d128 = 0, d256 = 0, d512 = 0;
+    const bool split_hot = cold && row_prefill && max_prefill_m == 64 && has_wmma_pf_kernels;
+    uint32_t hot_dispatches = 0;
     if (build_rows(ib, 1, &kv1, total_kernels) ||
         (row_prefill && tree_mode && build_rows(tail_ib, 8, nullptr, tail_dispatches)) ||
         (row_prefill && build_rows(row_ib, 16, &row_kv, row_dispatches)) ||
         (row_prefill && max_prefill_m >= 32 && build_rows(row_ib32, 32, &row_kv32, d32)) ||
-        (row_prefill && max_prefill_m >= 64 && (has_wmma_pf_kernels ? build_wmma_prefill(row_ib64, 64, &row_kv64, d64) : build_rows(row_ib64, 64, &row_kv64, d64))) ||
+        (split_hot && build_wmma_prefill(hot_ib64, 64, &hot_kv64, hot_dispatches)) ||
+        (row_prefill && max_prefill_m >= 64 && (has_wmma_pf_kernels ? build_wmma_prefill(row_ib64, 64, &row_kv64, d64, cold) : build_rows(row_ib64, 64, &row_kv64, d64))) ||
         (row_prefill && max_prefill_m >= 128 && has_wmma_pf_kernels && build_wmma_prefill(row_ib128, 128, &row_kv128, d128)) ||
         (row_prefill && max_prefill_m >= 256 && has_wmma_pf_kernels && build_wmma_prefill(row_ib256, 256, &row_kv256, d256)) ||
         (row_prefill && max_prefill_m >= 512 && has_wmma_pf_kernels && build_wmma_prefill(row_ib512, 512, &row_kv512, d512))) return 1;
@@ -1951,7 +1957,11 @@ int main(int argc, char** argv) {
     const uint64_t tap_fva  = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_tap_done);
 
     const auto* tree_norm = reg.find("31qknorm_rope_tree_batched_kernel");
-    const auto* tree_attn = reg.find("34gqa_attn_tree_gated_batched_kernel");
+    const auto attn_threads = df2_hip::verify_w2::attention_threads(prompt_ids.size());
+    // The symbol encodes the wave count. Fail lookup with stale one-wave HSACOs.
+    static_assert(df2_hip::verify_w2::kAttentionWaves == 4);
+    const auto* tree_attn = reg.find(attn_threads == 32 ? "34gqa_attn_tree_gated_batched_kernelILi1E"
+                                                       : "34gqa_attn_tree_gated_batched_kernelILi4E");
     const auto* tree_copy = reg.find("31tree_kv_compact_accepted_kernel");
     const auto* tree32_norm = (tree32_mode && has_attn_hsaco) ? reg.find("qknorm_rope_tree32_kernel") : nullptr;
     const auto* tree32_attn = (tree32_mode && has_attn_hsaco) ? reg.find("gqa_attn_tree32_gated_kernel") : nullptr;
@@ -2031,7 +2041,7 @@ int main(int argc, char** argv) {
         const auto& lv = layers[l];
         const bool is_global = GlimmerConfig::is_global_layer(l);
         const int32_t is_swa = is_global ? 0 : 1;
-        const int32_t cap    = is_global ? ctx_len : swa_cap;
+        const int32_t cap    = is_global ? (cold ? -1 : glob_fp16_cap) : swa_cap;
 
         const uint32_t ps_qkv0 = prof_mark(cur_ib);
         if (lv.qt_q == 18u && lv.qt_gate == 18u) {
@@ -2100,7 +2110,21 @@ int main(int argc, char** argv) {
                             use_kv_sk ? 16 * KV : 0})) return 1;
                 cur_ib.emit_intra_chain_barrier();
                 if (l + 1 == L) cut_after_kv(cur_ib, kv16_post);
-                if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree_attn, packed ? 32u : 16u, 16, 1, 32, 1, 1,
+                if (cold && is_global) {
+                    if (!emit_cold_attention(cur_ib, l, 16, tk, tv, masks_va)) return 1;
+                    cur_ib.emit_intra_chain_barrier();
+                    if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *k_f32_to_f16,
+                            (16 * Q + 511) / 512, 1, 1, 256, 1, 1,
+                            F32ToF16Args{d_attn_out->gpu_va, d_xf16->gpu_va, 16 * Q})) return 1;
+                    ++v16_kernels;
+                    if (packed) {
+                        cur_ib.emit_intra_chain_barrier();
+                        if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *k_quant_i8,
+                                (Q + 127) / 128, 16, 1, 32, 4, 1,
+                                QuantizeF16ToI8Args{d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, 16, Q})) return 1;
+                        ++v16_kernels;
+                    }
+                } else if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree_attn, packed ? 32u : 16u, 16, 1, attn_threads, 1, 1,
                         TreeAttentionArgs{d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
                             tk, tv, depth_va, masks_va, 0, packed ? 0 : d_xf16->gpu_va, 16, 0, is_swa, swa_ar, cap, 0, pos_va,
                             packed ? d_xi8->gpu_va : 0, packed ? d_xscale->gpu_va : 0, !packed}))
@@ -2261,7 +2285,7 @@ int main(int argc, char** argv) {
             inject_rows.capacity_dw -= commit.size_dw;
             commit.emit_intra_chain_barrier();
         }
-        if (!df2_engine.build_ibs(reg, arena, df2_shortlist, tree_mode ? &commit : nullptr)) return 1;
+        if (!df2_engine.build_ibs(reg, arena, attn_threads, df2_shortlist, tree_mode ? &commit : nullptr)) return 1;
         if (tree_mode) commit.finalize();
         if (tree_mode && row_prefill) inject_rows.size_dw = commit.size_dw - inject_rows.size_dw;
     }
@@ -2276,25 +2300,6 @@ int main(int argc, char** argv) {
     std::cout << "  StaticIB M=16 Verify: " << v16_kernels << " kernels (pre=" << ib_pre.size_dw
               << " DW, post=" << ib_post.size_dw << " DW)\n";
 
-    // 9. Tokenize once and choose the prompt command stream.
-    std::vector<int32_t> prompt_ids;
-    if (chat) prompt = render_direct_answer_prompt(prompt, ReasoningEffort::kLow);
-    if (!tok.encode(prompt, prompt_ids, chat, &err)) {
-        std::cerr << "[FAIL] tokenize: " << err << "\n";
-        return 1;
-    }
-    prompt_ids.insert(prompt_ids.begin(), SpecialTokens::kBos); // BOS matching strata-glimmer
-    std::cout << "  Prompt IDs (" << prompt_ids.size() << "):";
-    for (int32_t id : prompt_ids) std::cout << " " << id;
-    std::cout << "\n";
-
-    // The last linear verification may write another 15 speculative slots.
-    const size_t reserve = dflash2_on && !tree_mode && max_tokens > 1 ? 15 : 0;
-    if (prompt_ids.size() + static_cast<size_t>(max_tokens - 1) + reserve > static_cast<size_t>(ctx_len) ||
-        (bench_v16 && max_tokens >= 17 && prompt_ids.size() + 16 > static_cast<size_t>(ctx_len))) {
-        std::cerr << "[FAIL] Insufficient --ctx for prompt, decode and verification\n";
-        return 1;
-    }
     auto publish_tree = [&](const df2_tree::TreeSpec16& tree) {
         for (unsigned i = 0; i < 16; ++i) {
             slot->btoks[i] = tree.tokens[i];
@@ -2316,43 +2321,30 @@ int main(int argc, char** argv) {
     };
 
     uint32_t step_seq = slot->seq_verify_done;
-    auto run_step = [&](int32_t token_id, int32_t pos, bool logits = true) -> int32_t {
-        if (kv_2bit) {
-            const uint32_t cur_len = static_cast<uint32_t>(pos + 1);
-            constexpr uint32_t kSink = kv2bit::OskarKivi2BitConfig::kSinkTokens;
-            constexpr uint32_t kRecent = kv2bit::OskarKivi2BitConfig::kRecentTokens;
-            constexpr uint32_t kGrp = kv2bit::OskarKivi2BitConfig::kGroupSize;
-            constexpr uint32_t kMaxColdBlks = kv2bit::OskarKivi2BitConfig::kColdTokens / kGrp;
-            while (cur_len > (kSink + kRecent) + kv2b_cold_blocks * kGrp &&
-                   kv2b_cold_blocks < kMaxColdBlks) {
-                const uint32_t read_head = (kv2b_cold_blocks * kGrp) & (kRecent - 1u);
-                for (auto& ep : kv2b_evict_patches) {
-                    *ep.recent_read_head = read_head;
-                    *ep.cold_block_idx   = kv2b_cold_blocks;
-                }
-                std::atomic_thread_fence(std::memory_order_release);
-                const uint32_t ev_target = ++step_seq;
-                cq_ring.submit_ib_step(ib_kv2b_evict, fence_va, ev_target, /*send_irq=*/false);
-                if (!spin_wait_gtt_seq(&slot->seq_verify_done, ev_target, 500'000'000u)) {
-                    std::cerr << "[FAIL] KV 2-bit eviction timeout at pos=" << pos << "\n";
-                    return -1;
-                }
-                ++kv2b_cold_blocks;
+    auto evict_before_store = [&](uint32_t end) {
+        const auto needed = KvLayout::blocks_for(end);
+        if (needed > KvLayout::blocks_for(ctx_len)) return false;
+        constexpr auto kGrp = KvLayout::Config::kGroupSize;
+        constexpr auto kRecent = KvLayout::Config::kRecentTokens;
+        while (kv2b_cold_blocks < needed) {
+            const uint32_t read_head = (kv2b_cold_blocks * kGrp) & (kRecent - 1u);
+            for (auto& ep : kv2b_evict_patches) {
+                *ep.recent_read_head = read_head;
+                *ep.cold_block_idx   = kv2b_cold_blocks;
             }
-            const uint32_t sink_len = std::min(cur_len, kSink);
-            const uint32_t post_sink = (cur_len > kSink) ? (cur_len - kSink) : 0u;
-            const uint32_t cold_toks = kv2b_cold_blocks * kGrp;
-            const uint32_t recent_cnt = (post_sink > cold_toks) ? std::min(post_sink - cold_toks, kRecent) : 0u;
-            const uint32_t recent_hd = post_sink & (kRecent - 1u);
-            for (auto& ap : kv2b_attn_patches) {
-                if (ap.sink_len) {
-                    *ap.sink_len     = sink_len;
-                    *ap.cold_blocks  = kv2b_cold_blocks;
-                    *ap.recent_head  = recent_hd;
-                    *ap.recent_count = recent_cnt;
-                }
+            std::atomic_thread_fence(std::memory_order_release);
+            const uint32_t ev_target = ++step_seq;
+            cq_ring.submit_ib_step(ib_kv2b_evict, fence_va, ev_target, /*send_irq=*/false);
+            if (!spin_wait_gtt_seq(&slot->seq_verify_done, ev_target, 500'000'000u)) {
+                std::cerr << "[FAIL] KV 2-bit eviction timeout before end=" << end << "\n";
+                return false;
             }
+            ++kv2b_cold_blocks;
         }
+        return true;
+    };
+    auto run_step = [&](int32_t token_id, int32_t pos, bool logits = true) -> int32_t {
+        if (cold && !evict_before_store(pos + 1)) return -1;
         slot->token_id = token_id;
         slot->pos      = pos;
         std::atomic_thread_fence(std::memory_order_release);
@@ -2390,7 +2382,7 @@ int main(int argc, char** argv) {
     uint32_t tap_seq = slot->seq_tap_done;
     int blocks = 0;
     while (pos < prompt_n) {
-        const int rows = row_prefill ? select_pf64_prefill_rows(prompt_n - pos, ctx_len - pos, max_prefill_m, tree_mode) :
+        const int rows = row_prefill ? select_pf64_prefill_rows(prompt_n - pos, (cold ? ctx_len : glob_fp16_cap) - pos, max_prefill_m, tree_mode) :
                          prefill16 ? prefill_rows(prompt_n - pos, pos, swa_ar, tree_mode) : 1;
         const bool last = pos + rows == prompt_n;
         if (rows == 1) {
@@ -2403,6 +2395,10 @@ int main(int argc, char** argv) {
             // Only live rows enter draft history. Unused target slots are
             // outside the causal prefix and are overwritten before use.
             const int tile = pf64_tile_width(rows, max_prefill_m);
+            // Tiles start on 16-token boundaries. Padding cannot advance a
+            // 64-token eviction past the last live row.
+            if (cold && (KvLayout::blocks_for(pos + tile) != KvLayout::blocks_for(pos + rows) ||
+                         !evict_before_store(pos + tile))) return 1;
             if (tile <= 16) {
                 for (int i = 0; i < 16; ++i) {
                     slot->btoks[i] = i < rows ? prompt_ids[pos + i] : 0;
@@ -2417,7 +2413,9 @@ int main(int argc, char** argv) {
             slot->accepted_len = rows;
             slot->pos = pos;
             std::atomic_thread_fence(std::memory_order_release);
+            const bool hot_tile = split_hot && tile == 64 && pos + tile <= glob_fp16_cap;
             const auto& stream =
+                hot_tile ? (last ? hot_ib64 : hot_kv64) :
                 !last      ? (tile == 512 ? row_kv512 : tile == 256 ? row_kv256 : tile == 128 ? row_kv128 : tile == 64 ? row_kv64 : tile == 32 ? row_kv32 : row_kv) :
                 tile == 512 ? row_ib512 :
                 tile == 256 ? row_ib256 :
@@ -2461,7 +2459,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (last) next_tok = (tile <= 16) ? slot->argmax[rows - 1]
-                                              : ((tile >= 64 && has_wmma_pf_kernels) ? slot->pf64_argmax[0] : slot->pf64_argmax[rows - 1]);
+                                              : slot->pf64_argmax[0];
             ++blocks;
         } else {
             // Pad only the temporary tree. Causality isolates earlier rows.
@@ -2507,6 +2505,7 @@ int main(int argc, char** argv) {
     gen_ids.push_back(next_tok);
     const auto finished = [&]() { return chat && SpecialTokens::is_stop_token(gen_ids.back()); };
 
+    if (cold) std::cout << "  Global KV cold blocks after prompt=" << kv2b_cold_blocks << "\n";
     auto td0 = std::chrono::steady_clock::now();
     if (dflash2_on) {
         // Pure 0-HIP / 0-ROCr DFlash-2 Speculative Decode with Wave B Dynamic 48K Shortlist,
@@ -2653,6 +2652,7 @@ int main(int argc, char** argv) {
                 if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
                 last_ctx_seq = 0;
                 const int32_t capped_acc = std::min(acc, max_tokens - static_cast<int>(gen_ids.size()));
+                if (cold && !evict_before_store(pos + capped_acc)) return 1;
                 slot->accepted_len = capped_acc;
                 if (tree32_mode) tree32_slot->accepted_len = capped_acc;
                 std::atomic_thread_fence(std::memory_order_release);
@@ -2814,8 +2814,8 @@ int main(int argc, char** argv) {
     std::cout << "  Output : " << decoded << "\n";
 
     if (sr_scratch.valid()) drv.free_buffer(sr_scratch.slab);
-    if (kv_2bit && kv2bit_slab.size) drv.free_buffer(kv2bit_slab);
-    if (kv_2bit && ib_kv2b_evict_buf.size) drv.free_buffer(ib_kv2b_evict_buf);
+    if (kv2bit_slab.size) drv.free_buffer(kv2bit_slab);
+    if (ib_kv2b_evict_buf.size) drv.free_buffer(ib_kv2b_evict_buf);
     if (tree32_mode && gtt_tree32_buf.size) drv.free_buffer(gtt_tree32_buf);
     df2_engine.destroy();
     drv.destroy_queue(*sq_res);

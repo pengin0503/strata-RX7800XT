@@ -6,6 +6,14 @@
 
 ---
 
+## KFD eight-wave tree attention (2026-12-24)
+
+Eight waves on the committed FP16 prefix passed all 14 text hashes but the inventory calculation peaked at KL 0.00782753. Separate compiled entry points reproduced the same drift. Four waves with short-prompt gating peaked at 0.00349090 across the same forced inputs. Reopen eight waves with a different accumulation/merge strategy and new unseen continuations. Unconditional four-wave dispatch also changed two short chats. [Evidence](bench-results/kfd-split-attention-20261224/README.md)
+
+## KFD global KV accuracy (2026-12-24)
+
+Early 2-bit eviction plus the changed global attention path exceeded KL 0.006. Peak 0.166570 on forced rows at 2182 prompt tokens, despite identical decoded text. Keep this experimental. Reopen for measured improvements in attention parity, protected outlier channels or mixed precision. Compare zero, one and two evictions separately. [Evidence](bench-results/kfd-kv-budget-20261224/README.md)
+
 ## 1. W12–W22 Rejected & Neutral Experiments (HIP / ROCm 10.2 Display `15,360 MiB`)
 
 | Wave | Experiment / Switch | Commit / Base / Date | Measured Regression or Neutrality | Root Cause | Status | Reopen Condition |
